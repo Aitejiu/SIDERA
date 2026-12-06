@@ -3,9 +3,10 @@ import {
   AlertTriangle,
   Archive,
   ArrowLeft,
+  Copy,
   MessageSquare,
-  RefreshCw,
-  SlidersHorizontal
+  MoreHorizontal,
+  RefreshCw
 } from 'lucide-react';
 
 import type {
@@ -20,41 +21,32 @@ import type {
 import { chatApi } from '../../shared/api/client.js';
 import { ErrorNotice, LoadingState, StatusBadge } from '../config/layout.js';
 import { RowMenu } from '../config/RowMenu.js';
-import { isManagedMemoryResource } from './resources/resourceRefs.js';
-import { RoleOverview } from './RoleOverview.js';
-import { RoleWork } from './RoleWork.js';
-import { RoleCapabilities } from './RoleCapabilities.js';
-import { RoleSettings } from './RoleSettings.js';
-import { formatEffortLabel } from './RuntimeModelSelectors.js';
+import { ActorAvatar, AvatarPickerPopover } from './ActorAvatar.js';
+import { NewAgentDialog } from './NewAgentDialog.js';
+import { RoleGeneralTab } from './RoleGeneralTab.js';
+import { RoleInstructionsTab } from './RoleInstructionsTab.js';
+import { RoleMcpTab } from './RoleMcpTab.js';
+import { RoleSkillsTab } from './RoleSkillsTab.js';
+import { useRoleAutoSaveQueue } from './useRoleAutoSaveQueue.js';
 import { RuntimeBrandIcon } from '../runtimes/RuntimeBrandIcon.js';
-import {
-  formatRuntimeVersion,
-  runtimeDisplayName
-} from '../runtimes/runtimeCatalog.js';
+import { runtimeDisplayName } from '../runtimes/runtimeCatalog.js';
+import { isManagedMemoryResource } from './resources/resourceRefs.js';
 
-type RoleView = 'overview' | 'settings' | 'instructions' | 'skills' | 'mcp' | 'memory' | 'work';
+export type RoleView = 'general' | 'instructions' | 'skills' | 'mcp';
 
 const VIEWS: readonly { readonly key: RoleView; readonly label: string }[] = [
-  { key: 'overview', label: '概览' },
-  { key: 'settings', label: '运行与模型' },
-  { key: 'instructions', label: '系统指令' },
-  { key: 'skills', label: 'Skills' },
-  { key: 'mcp', label: 'MCP' },
-  { key: 'memory', label: '记忆' },
-  { key: 'work', label: '工作队列' }
+  { key: 'general', label: '通用与模型' },
+  { key: 'instructions', label: '角色指令' },
+  { key: 'skills', label: '技能 Skills' },
+  { key: 'mcp', label: 'MCP 服务' }
 ];
 
 function readView(): RoleView {
   const raw = new URLSearchParams(window.location.search).get('view');
+  if (raw === 'instructions' || raw === 'skills' || raw === 'mcp') return raw;
   if (raw === 'capabilities') return 'skills';
-  return raw === 'work' ||
-    raw === 'instructions' ||
-    raw === 'skills' ||
-    raw === 'mcp' ||
-    raw === 'memory' ||
-    raw === 'settings'
-    ? raw
-    : 'overview';
+  if (raw === 'memory') return 'mcp';
+  return 'general';
 }
 
 interface RoleDetailPageProps {
@@ -79,15 +71,102 @@ interface RoleDetailPageProps {
   readonly onConfigChanged?: (config: RuntimeConfigSummary) => void;
   readonly onOpenConnections?: () => void;
   readonly onOpenMemoryConnections?: () => void;
+  readonly onOpenSkills?: () => void;
   readonly onObjectTitle: (title: string) => void;
   readonly launchError?: string | null;
   readonly onDismissLaunchError?: () => void;
 }
 
-export function RoleDetailPage({
-  roleId,
+export function RoleDetailPage(props: RoleDetailPageProps) {
+  const { roleId, onBack, onObjectTitle, onRoleChanged } = props;
+  const [role, setRole] = useState<RoleSummary | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const request = useRef(0);
+
+  const load = useCallback(async () => {
+    const requestId = ++request.current;
+    setLoading(true);
+    setError(null);
+    try {
+      const next = await chatApi.getRole(roleId);
+      if (requestId !== request.current || next.roleId !== roleId) return null;
+      setRole(next);
+      onObjectTitle(next.name || '未命名智能体');
+      return next;
+    } catch (loadError) {
+      if (requestId !== request.current) return null;
+      setRole(null);
+      setError(loadError instanceof Error ? loadError.message : String(loadError));
+      return null;
+    } finally {
+      if (requestId === request.current) setLoading(false);
+    }
+  }, [onObjectTitle, roleId]);
+
+  useEffect(() => {
+    setRole(null);
+    setError(null);
+    void load();
+    return () => {
+      request.current += 1;
+    };
+  }, [load]);
+
+  useEffect(() => {
+    const latest = props.roles.find((candidate) => candidate.roleId === roleId);
+    if (latest === undefined) return;
+    setRole((current) =>
+      current === null || latest.revision > current.revision ? latest : current
+    );
+    if (latest.name.trim() !== '') onObjectTitle(latest.name);
+  }, [onObjectTitle, props.roles, roleId]);
+
+  if (loading) {
+    return (
+      <section className="config-page">
+        <LoadingState label="正在读取智能体…" />
+      </section>
+    );
+  }
+
+  if (error !== null || role === null) {
+    return (
+      <section className="config-page">
+        <button type="button" className="config-back" onClick={onBack}>
+          <ArrowLeft size={14} aria-hidden="true" />
+          返回智能体目录
+        </button>
+        <ErrorNotice
+          message={error ?? '找不到这个智能体。'}
+          onRetry={() => void load()}
+          retryLabel="重新读取"
+        />
+      </section>
+    );
+  }
+
+  return (
+    <RoleDetailLoaded
+      {...props}
+      role={role}
+      onReload={load}
+      onRoleChanged={(next) => {
+        setRole(next);
+        onRoleChanged(next);
+      }}
+    />
+  );
+}
+
+interface RoleDetailLoadedProps extends Omit<RoleDetailPageProps, 'roleId'> {
+  readonly role: RoleSummary;
+  readonly onReload: () => Promise<RoleSummary | null>;
+}
+
+function RoleDetailLoaded({
+  role: loadedRole,
   configs,
-  roles,
   runtimes,
   runtimePreferences = {},
   runtimeStatuses = {},
@@ -106,54 +185,43 @@ export function RoleDetailPage({
   onConfigChanged,
   onOpenConnections,
   onOpenMemoryConnections,
+  onOpenSkills,
   onObjectTitle,
   launchError = null,
-  onDismissLaunchError
-}: RoleDetailPageProps) {
-  const [role, setRole] = useState<RoleSummary | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+  onDismissLaunchError,
+  onReload
+}: RoleDetailLoadedProps) {
   const [view, setView] = useState<RoleView>(readView);
   const [archiveBusy, setArchiveBusy] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
-  const request = useRef(0);
+  const [duplicateOpen, setDuplicateOpen] = useState(false);
 
-  const load = useCallback(async () => {
-    const requestId = ++request.current;
-    setLoading(true);
-    setError(null);
-    try {
-      const next = await chatApi.getRole(roleId);
-      if (requestId !== request.current || next.roleId !== roleId) return null;
-      setRole(next);
-      onObjectTitle(next.name || '未命名角色');
-      return next;
-    } catch (loadError) {
-      if (requestId !== request.current) return null;
-      setRole(null);
-      setError(loadError instanceof Error ? loadError.message : String(loadError));
-      return null;
-    } finally {
-      if (requestId === request.current) setLoading(false);
+  const queue = useRoleAutoSaveQueue({
+    role: loadedRole,
+    configs,
+    runtimes,
+    runtimeStatuses,
+    onRoleChanged,
+    ...(onConfigChanged === undefined ? {} : { onConfigChanged }),
+    ...(onRuntimeStatusUpdated === undefined ? {} : { onRuntimeStatusUpdated })
+  });
+  const role = queue.role;
+
+  useEffect(() => {
+    onObjectTitle(role.name || '未命名智能体');
+  }, [onObjectTitle, role.name]);
+
+  useEffect(() => {
+    if (
+      loadedRole.roleId === role.roleId &&
+      loadedRole.revision > role.revision &&
+      queue.status !== 'saving'
+    ) {
+      queue.adoptRole(loadedRole);
     }
-  }, [onObjectTitle, roleId]);
-
-  useEffect(() => {
-    setRole(null);
-    setError(null);
-    setView(readView());
-    void load();
-    return () => {
-      request.current += 1;
-    };
-  }, [load]);
-
-  useEffect(() => {
-    const latest = roles.find((candidate) => candidate.roleId === roleId);
-    if (!latest || (role !== null && latest.revision <= role.revision)) return;
-    setRole(latest);
-    onObjectTitle(latest.name || '未命名角色');
-  }, [onObjectTitle, role?.revision, roleId, roles]);
+    // The parent only advances after an ACK or an explicit external refresh.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [loadedRole.revision]);
 
   useEffect(() => {
     const sync = () => setView(readView());
@@ -168,132 +236,82 @@ export function RoleDetailPage({
   const selectView = (next: RoleView) => {
     setView(next);
     const url = new URL(window.location.href);
-    if (next === 'overview') url.searchParams.delete('view');
+    if (next === 'general') url.searchParams.delete('view');
     else url.searchParams.set('view', next);
     window.history.pushState({}, '', `${url.pathname}${url.search}${url.hash}`);
   };
 
+  const roleConfig = configs.find((config) => config.runtimeConfigId === role.runtimeConfigId);
+  const roleRuntime = runtimes.find((runtime) => runtime.runtimeId === roleConfig?.runtimeId);
   const roleChats = useMemo(
     () =>
       chats
-        .filter((chat) => chat.roleId === roleId)
+        .filter((chat) => chat.roleId === role.roleId)
         .slice()
         .sort((left, right) => right.updatedAt.localeCompare(left.updatedAt)),
-    [chats, roleId]
+    [chats, role.roleId]
   );
 
-  const changed = useCallback(
-    (next: RoleSummary) => {
-      setRole(next);
-      onRoleChanged(next);
-      onObjectTitle(next.name || '未命名角色');
-    },
-    [onObjectTitle, onRoleChanged]
-  );
+  const resourceById = new Map(resources.map((item) => [item.resourceId, item]));
+  let skillsCount = 0;
+  let mcpCount = 0;
+  for (const ref of role.resources) {
+    const resource = resourceById.get(ref.resourceId);
+    if (resource === undefined) continue;
+    if (isManagedMemoryResource(resource)) mcpCount += 1;
+    else if (resource.kind === 'skill') skillsCount += 1;
+    else if (resource.kind === 'mcp') mcpCount += 1;
+  }
+  const countByView: Partial<Readonly<Record<RoleView, number>>> = {
+    skills: skillsCount,
+    mcp: mcpCount
+  };
+
+  const startChat = async () => {
+    const latest = await queue.flush();
+    if (latest === null) return;
+    onChatWithRole(latest.roleId);
+  };
 
   const archive = async () => {
-    if (!role || archiveBusy) return;
-    if (!window.confirm(`归档「${role.name || role.roleId}」？已有聊天和记录会保留，目录默认不再显示。`)) return;
+    if (archiveBusy) return;
+    if (!window.confirm(`归档「${role.name || role.roleId}」？已有聊天和记录会保留，目录默认不再显示。`)) {
+      return;
+    }
     setArchiveBusy(true);
     setActionError(null);
     try {
-      const next = await chatApi.archiveRole(role.roleId, role.revision);
-      changed(next);
+      const latest = await queue.flush();
+      if (latest === null) return;
+      const next = await chatApi.archiveRole(latest.roleId, latest.revision);
+      queue.adoptRole(next);
+      onRoleChanged(next);
     } catch (archiveError) {
-      setActionError(archiveError instanceof Error ? archiveError.message : String(archiveError));
+      setActionError(
+        archiveError instanceof Error ? archiveError.message : String(archiveError)
+      );
     } finally {
       setArchiveBusy(false);
     }
   };
 
-  if (loading) {
-    return (
-      <section className="config-page">
-        <LoadingState label="正在读取智能体…" />
-      </section>
-    );
-  }
-
-  if (error || role === null) {
-    return (
-      <section className="config-page">
-        <button type="button" className="config-back" onClick={onBack}>
-          <ArrowLeft size={14} aria-hidden="true" />
-          返回智能体目录
-        </button>
-        <ErrorNotice message={error ?? '找不到这个智能体。'} onRetry={() => void load()} retryLabel="重新读取" />
-      </section>
-    );
-  }
-
-  const roleConfig = configs.find((config) => config.runtimeConfigId === role.runtimeConfigId);
-  const roleRuntime = runtimes.find((runtime) => runtime.runtimeId === roleConfig?.runtimeId);
-  const effectiveModel = role.model ?? roleConfig?.model ?? roleConfig?.nativeDefaults?.model;
-  const effectiveThinking =
-    role.thinking?.variant ??
-    roleConfig?.thinking?.variant ??
-    roleConfig?.nativeDefaults?.thinking?.variant;
-  const resourcesCapability = roleRuntime?.capabilities.resources;
-  const resourcesUnavailableReason =
-    resourcesCapability?.status === 'unsupported'
-      ? resourcesCapability.reasonCode?.endsWith('_version_unsupported')
-        ? '所选 Runtime 版本不支持当前适配器的 Skill、MCP 或记忆资源绑定；请升级或选择另一个安装。'
-        : `${roleRuntime?.kind ?? '该'} 适配器未实现 Skill、MCP 或记忆资源绑定。`
-      : undefined;
-  const mcpCredentialsRefused =
-    resourcesCapability?.status === 'supported' &&
-    resourcesCapability.constraints?.mcpServerCredentialsRefused === true;
-  const skillUnavailableReason =
-    resourcesUnavailableReason ??
-    (mcpCredentialsRefused
-      ? '当前 Runtime（如 Antigravity）暂不支持工作台会话级按需 Skill 投递；可切换至 OpenCode / Codex / Claude Code / Pi 使用 Skill 挂载，或将规则直接写入「系统指令」。'
-      : undefined);
-  const mcpInfoNotice =
-    resourcesUnavailableReason === undefined && mcpCredentialsRefused
-      ? '当前 Runtime 不支持携带环境变量或请求头凭据的会话级 MCP；无凭据的本地 stdio / HTTP MCP 仍可正常使用。'
-      : undefined;
-
-  const resourceById = new Map(resources.map((item) => [item.resourceId, item]));
-  let skillsCount = 0;
-  let mcpCount = 0;
-  let memoryCount = 0;
-  for (const ref of role.resources) {
-    const res = resourceById.get(ref.resourceId);
-    if (res === undefined) continue;
-    if (isManagedMemoryResource(res)) {
-      memoryCount += 1;
-    } else if (res.kind === 'skill') {
-      skillsCount += 1;
-    } else if (res.kind === 'mcp') {
-      mcpCount += 1;
-    }
-  }
-  const countByView: Partial<Readonly<Record<RoleView, number>>> = {
-    skills: skillsCount,
-    mcp: mcpCount,
-    memory: memoryCount
-  };
+  const saveLabel =
+    queue.status === 'saving'
+      ? '正在保存…'
+      : queue.status === 'error'
+        ? '保存失败'
+        : queue.status === 'saved'
+          ? '✓ 已保存'
+          : '';
 
   return (
     <section className="config-page role-detail" aria-labelledby="role-title">
-      <div className="config-breadcrumb">
-        <button type="button" className="config-link" onClick={onBack}>
-          智能体
-        </button>
-        <span aria-hidden="true">/</span>
-        <span title={role.name}>{role.name || '未命名智能体'}</span>
-      </div>
-
       {launchError ? (
         <div className="config-notice config-notice--attention role-launch-error" role="alert">
           <AlertTriangle size={15} aria-hidden="true" />
           <span>{launchError}</span>
           {onDismissLaunchError ? (
-            <button
-              type="button"
-              className="quiet-button"
-              onClick={onDismissLaunchError}
-            >
+            <button type="button" className="quiet-button" onClick={onDismissLaunchError}>
               关闭
             </button>
           ) : null}
@@ -301,88 +319,92 @@ export function RoleDetailPage({
       ) : null}
 
       <header className="role-detail-header">
-        <span className="role-detail-avatar" aria-hidden="true">
-          {role.name.trim().charAt(0) || '?'}
-        </span>
+        <button type="button" className="config-back role-detail-back" onClick={onBack}>
+          <ArrowLeft size={15} aria-hidden="true" />
+          智能体
+        </button>
+
+        <AvatarPickerPopover
+          name={role.name}
+          {...(role.avatar === undefined ? {} : { avatar: role.avatar })}
+          onChange={(avatar) => {
+            queue.patch({ avatar }, { immediate: true });
+          }}
+        />
 
         <div className="role-detail-identity">
           <div className="role-detail-titleline">
             <h1 id="role-title">{role.name || '未命名智能体'}</h1>
             {role.archived ? (
               <StatusBadge tone="neutral">已归档</StatusBadge>
-            ) : role.runnable ? (
-              <span className="role-status-text">已就绪</span>
             ) : (
-              <StatusBadge tone="attention">待补全配置</StatusBadge>
+              <span
+                className={`role-ready-dot${role.runnable ? ' is-ready' : ''}`}
+                title={role.runnable ? '就绪' : '待补全配置'}
+              >
+                {role.runnable ? '就绪' : '待补全'}
+              </span>
             )}
           </div>
-          {role.description ? (
-            <p className="role-detail-desc">{role.description}</p>
-          ) : null}
-          <div className="role-detail-config-strip" aria-label="生效配置">
+          <div className="role-detail-runtime">
             {roleRuntime ? (
-              <span className="role-detail-config-strip__item">
-                <RuntimeBrandIcon kind={roleRuntime.kind} brand={roleRuntime.brand} size={14} />
-                <strong>{runtimeDisplayName(roleRuntime.kind, roleRuntime.brand)}</strong>
-                <span className="role-detail-config-strip__ver tabular-nums">
-                  {formatRuntimeVersion(roleRuntime.version)}
-                </span>
-              </span>
-            ) : (
-              <span className="role-detail-config-strip__item role-detail-config-strip__muted">
-                未绑定 Runtime
-              </span>
-            )}
-            <span className="role-detail-config-strip__sep" aria-hidden="true">·</span>
-            <span className="role-detail-config-strip__item role-detail-config-strip__mono">
-              {effectiveModel
-                ? `${effectiveModel.providerId} / ${effectiveModel.modelId}`
-                : '未设置模型'}
-            </span>
-            {effectiveThinking ? (
               <>
-                <span className="role-detail-config-strip__sep" aria-hidden="true">·</span>
-                <span className="role-detail-config-strip__item">
-                  思考：{formatEffortLabel(effectiveThinking)}
-                </span>
+                <RuntimeBrandIcon kind={roleRuntime.kind} brand={roleRuntime.brand} size={14} />
+                <span>{runtimeDisplayName(roleRuntime.kind, roleRuntime.brand)}</span>
               </>
-            ) : null}
+            ) : (
+              <span className="config-muted">未绑定运行环境</span>
+            )}
           </div>
         </div>
 
         <div className="role-detail-actions">
+          <span
+            className={`role-save-state role-save-state--${queue.status}`}
+            role="status"
+            aria-live="polite"
+          >
+            {queue.status === 'error' && queue.errorMessage !== null ? (
+              <button
+                type="button"
+                className="role-save-state__retry"
+                onClick={() => queue.retry()}
+                title={queue.errorMessage}
+              >
+                保存失败 · 点击重试
+              </button>
+            ) : (
+              saveLabel
+            )}
+          </span>
           <button
             type="button"
-            className={view === 'overview' ? 'primary-button' : 'quiet-button'}
+            className="primary-button"
             disabled={role.archived}
-            onClick={() => onChatWithRole(role.roleId)}
+            onClick={() => void startChat()}
           >
             <MessageSquare size={14} aria-hidden="true" />
             开始对话
-          </button>
-          <button
-            type="button"
-            className="quiet-button"
-            onClick={() => selectView('settings')}
-            hidden={view === 'settings'}
-          >
-            <SlidersHorizontal size={14} aria-hidden="true" />
-            编辑设置
           </button>
           <RowMenu
             label={role.name || role.roleId}
             items={[
               {
+                label: '复制智能体',
+                icon: <Copy size={13} aria-hidden="true" />,
+                onSelect: () => setDuplicateOpen(true)
+              },
+              {
                 label: '刷新',
                 icon: <RefreshCw size={13} aria-hidden="true" />,
-                disabled: loading,
-                onSelect: () => void load()
+                disabled: archiveBusy,
+                onSelect: () => void onReload()
               },
               ...(role.archived
                 ? []
                 : [
                     {
-                      label: archiveBusy ? '正在归档…' : '归档',
+                      label: archiveBusy ? '正在归档…' : '归档智能体',
                       icon: <Archive size={13} aria-hidden="true" />,
                       danger: true,
                       disabled: archiveBusy,
@@ -394,7 +416,7 @@ export function RoleDetailPage({
         </div>
       </header>
 
-      <nav className="config-subtabs" aria-label="智能体视图">
+      <nav className="role-tabs" role="tablist" aria-label="智能体配置">
         {VIEWS.map((item) => {
           const active = view === item.key;
           const badgeCount = countByView[item.key];
@@ -402,12 +424,14 @@ export function RoleDetailPage({
             <button
               key={item.key}
               type="button"
+              role="tab"
+              aria-selected={active}
               aria-current={active ? 'page' : undefined}
               onClick={() => selectView(item.key)}
             >
-              <span>{item.label}</span>
+              {item.label}
               {badgeCount !== undefined ? (
-                <small className="config-subtab-count tabular-nums">{badgeCount}</small>
+                <small className="role-tab-count tabular-nums">{badgeCount}</small>
               ) : null}
             </button>
           );
@@ -415,56 +439,87 @@ export function RoleDetailPage({
       </nav>
 
       {actionError ? <ErrorNotice message={actionError} /> : null}
+      {queue.status === 'error' && queue.errorMessage !== null ? (
+        <div className="role-save-error" role="alert">
+          <MoreHorizontal size={14} aria-hidden="true" />
+          <span>{queue.errorMessage}</span>
+          <button type="button" className="quiet-button" onClick={() => queue.retry()}>
+            重试
+          </button>
+        </div>
+      ) : null}
 
-      {view === 'overview' ? (
-        <RoleOverview
+      {view === 'general' ? (
+        <RoleGeneralTab
           role={role}
           configs={configs}
           runtimes={runtimes}
+          runtimeStatuses={runtimeStatuses}
           chats={roleChats}
+          {...(onRuntimeStatusUpdated === undefined ? {} : { onRuntimeStatusUpdated })}
+          patch={(fields) => queue.patch(fields)}
+          switchRoleRuntime={queue.switchRoleRuntime}
+          flush={queue.flush}
           onOpenChat={onOpenChat}
-          onStartChat={() => onChatWithRole(role.roleId)}
-          onEditSettings={() => selectView('settings')}
+          onChatWithRole={onChatWithRole}
         />
-      ) : view === 'work' ? (
-        <RoleWork role={role} chats={roleChats} onOpenChat={onOpenChat} />
-      ) : view === 'instructions' || view === 'skills' || view === 'mcp' || view === 'memory' ? (
-        <RoleCapabilities
+      ) : view === 'instructions' ? (
+        <RoleInstructionsTab
           role={role}
+          patch={(fields) => queue.patch(fields)}
+          flush={queue.flush}
+        />
+      ) : view === 'skills' ? (
+        <RoleSkillsTab
+          role={role}
+          {...(roleRuntime === undefined ? {} : { runtime: roleRuntime })}
           resources={resources}
           resourcesError={resourcesError}
           {...(onReloadResources === undefined ? {} : { onReloadResources })}
+          onRoleChanged={(next) => queue.adoptRole(next)}
+          {...(onOpenSkills === undefined ? {} : { onOpenSkillsPage: onOpenSkills })}
+          setResourceEnabled={queue.setResourceEnabled}
+        />
+      ) : (
+        <RoleMcpTab
+          role={role}
+          {...(roleRuntime === undefined ? {} : { runtime: roleRuntime })}
+          resources={resources}
+          resourcesError={resourcesError}
           credentials={credentials}
           credentialsLoading={credentialsLoading}
           credentialsError={credentialsError}
-          onChanged={changed}
-          onReload={load}
-          view={view}
+          {...(onReloadResources === undefined ? {} : { onReloadResources })}
+          {...(onOpenConnections === undefined ? {} : { onOpenConnections })}
           {...(onOpenMemoryConnections === undefined ? {} : { onOpenMemoryConnections })}
-          {...(view === 'skills' && skillUnavailableReason !== undefined
-            ? { resourcesUnavailableReason: skillUnavailableReason }
-            : resourcesUnavailableReason !== undefined
-              ? { resourcesUnavailableReason }
-              : {})}
-          {...(view === 'mcp' && mcpInfoNotice !== undefined ? { mcpNotice: mcpInfoNotice } : {})}
+          setResourceEnabled={queue.setResourceEnabled}
         />
-      ) : (
-        <RoleSettings
-          role={role}
-          roles={roles}
-          configs={configs}
+      )}
+
+      {duplicateOpen ? (
+        <NewAgentDialog
+          template={role}
           runtimes={runtimes}
           runtimePreferences={runtimePreferences}
           runtimeStatuses={runtimeStatuses}
           {...(onRuntimeStatusUpdated === undefined ? {} : { onRuntimeStatusUpdated })}
+          resources={resources}
+          discovery={null}
+          discoveryLoading={false}
+          discoveryError={null}
           credentials={credentials}
-          credentialsLoading={credentialsLoading}
-          credentialsError={credentialsError}
-          onChanged={changed}
-          {...(onConfigChanged === undefined ? {} : { onConfigChanged })}
-          {...(onOpenConnections === undefined ? {} : { onOpenConnections })}
+          onClose={() => setDuplicateOpen(false)}
+          onCreated={(created) => {
+            setDuplicateOpen(false);
+            onChatWithRole(created.roleId);
+          }}
+          onRefreshDiscovery={() => undefined}
+          onRuntimeRegistered={() => undefined}
+          onOpenConnections={onOpenConnections ?? (() => undefined)}
+          onOpenRuntimes={() => undefined}
+          onOpenRuntimeConfigs={() => undefined}
         />
-      )}
+      ) : null}
     </section>
   );
 }

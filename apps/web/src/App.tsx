@@ -70,7 +70,7 @@ import {
   isChatRunning,
   projectNameFromPath
 } from './features/chat/chatOverview.js';
-import { groupRuntimesByKind } from './features/runtimes/runtimeCatalog.js';
+import { groupRuntimesByKind, setGlobalRuntimeBrands } from './features/runtimes/runtimeCatalog.js';
 import { RolesPage } from './features/roles/RolesPage.js';
 import { RoleDetailPage } from './features/roles/RoleDetailPage.js';
 import type { RoleCreatedOptions } from './features/roles/NewAgentDialog.js';
@@ -299,6 +299,19 @@ export function App() {
     lastSavedPrefsRef.current = layoutPrefs;
     saveWorkbenchLayoutPrefs(layoutPrefs);
   }, [layoutPrefs]);
+
+  useEffect(() => {
+    let active = true;
+    void chatApi
+      .runtimeBrands()
+      .then((brands) => {
+        if (active) setGlobalRuntimeBrands(brands);
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, []);
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
@@ -2131,6 +2144,7 @@ export function App() {
             onOpenConnections={handleOpenConnections}
             onOpenRuntimes={handleOpenRuntimes}
             onOpenRuntimeConfigs={handleOpenRuntimeConfigs}
+            onReloadResources={() => void refreshResources()}
           />
         );
       case 'role': {
@@ -2159,6 +2173,7 @@ export function App() {
             onConfigChanged={handleConfigChanged}
             onOpenConnections={handleOpenConnections}
             onOpenMemoryConnections={handleOpenMemoryConnections}
+            onOpenSkills={handleOpenSkills}
             onObjectTitle={renameRoleTitle}
             launchError={roleLaunchError?.roleId === roleId ? roleLaunchError.message : null}
             onDismissLaunchError={() => setRoleLaunchError(null)}
@@ -2312,6 +2327,9 @@ export function App() {
             roles={roles}
             rolesLoading={loadingRoles}
             rolesError={roleError}
+            resources={resources}
+            resourcesError={resourcesError}
+            onReloadResources={() => void refreshResources()}
           />
         );
       case 'unknown':

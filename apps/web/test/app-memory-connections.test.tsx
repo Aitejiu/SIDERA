@@ -142,18 +142,15 @@ describe('memory creation to role binding journey', () => {
     window.history.pushState({}, '', `/roles/${roleId}?view=capabilities`);
     window.dispatchEvent(new PopStateEvent('popstate'));
     await screen.findByRole('heading', { name: 'Memory journey role' });
-    await user.click(screen.getByRole('button', { name: /记忆/ }));
-    await screen.findByRole('heading', { name: '记忆绑定' });
-    const select = await screen.findByRole('combobox', { name: '添加记忆候选' });
-    await waitFor(() => expect(select).toHaveTextContent('Created memory'));
+    await user.click(screen.getByRole('tab', { name: /MCP 服务/ }));
+    await screen.findByRole('heading', { name: '记忆连接' });
+    expect(await screen.findByText('Created memory')).toBeVisible();
     resolveInitialResources([]);
     await new Promise((done) => setTimeout(done, 20));
-    expect(select).toHaveTextContent('Created memory');
     expect(api.updateRole).not.toHaveBeenCalled();
-    await user.selectOptions(select, createdId);
-    await user.click(screen.getByRole('button', { name: '添加绑定' }));
-    expect(api.updateRole).not.toHaveBeenCalled();
-    await user.click(screen.getByRole('button', { name: '保存资源绑定' }));
+    await user.click(
+      screen.getByRole('switch', { name: '挂载记忆 Created memory' })
+    );
     await waitFor(() => expect(api.updateRole).toHaveBeenCalledTimes(1));
     expect(api.updateRole.mock.calls[0]?.[2]).toEqual({
       resources: [{ resourceId: createdId, revision: 1 }]

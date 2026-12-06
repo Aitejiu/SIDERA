@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react';
-import { Boxes, Plus, RefreshCw, Search } from 'lucide-react';
+import { Boxes, Download, Plus, RefreshCw, Search } from 'lucide-react';
 
 import type {
   ResourceSummary,
@@ -17,6 +17,7 @@ import {
   type StatusTone
 } from '../config/layout.js';
 import { SkillCreateDialog } from './SkillCreateDialog.js';
+import { HostSkillsImportDialog } from '../roles/HostSkillsImportDialog.js';
 
 interface SkillsPageProps {
   readonly resources: readonly ResourceSummary[];
@@ -51,6 +52,7 @@ export function SkillsPage({
   const [search, setSearch] = useState('');
   const [scope, setScope] = useState<'current' | 'archived'>('current');
   const [createOpen, setCreateOpen] = useState(false);
+  const [importOpen, setImportOpen] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
 
@@ -110,6 +112,10 @@ export function SkillsPage({
             <button type="button" className="quiet-button" onClick={onRetry} disabled={loading}>
               <RefreshCw size={14} aria-hidden="true" />
               刷新目录
+            </button>
+            <button type="button" className="secondary-button" onClick={() => setImportOpen(true)}>
+              <Download size={14} aria-hidden="true" />
+              从本机导入技能
             </button>
             <button type="button" className="primary-button" onClick={() => setCreateOpen(true)}>
               <Plus size={14} aria-hidden="true" />
@@ -267,6 +273,16 @@ export function SkillsPage({
           </table>
         </div>
       )}
+
+      {importOpen ? (
+        <HostSkillsImportDialog
+          onClose={() => setImportOpen(false)}
+          onImported={() => {
+            setImportOpen(false);
+            onChanged();
+          }}
+        />
+      ) : null}
 
       {createOpen ? (
         <SkillCreateDialog

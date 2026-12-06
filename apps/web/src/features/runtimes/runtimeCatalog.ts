@@ -219,11 +219,12 @@ const WORKBENCH_CREDENTIAL_PROVIDERS: ReadonlyMap<string, ReadonlySet<string>> =
 );
 
 export function runtimeDisplayName(kind: string, brand?: RuntimeBrandInfo): string {
+  const resolved = brand ?? getGlobalRuntimeBrand(kind);
   const catalogName = META_BY_KIND.get(kind)?.displayName;
-  if (brand?.name && brand.name.trim() !== '') {
-    if (kind === 'codex' && brand.name.toLowerCase() === 'codex') return 'Codex CLI';
-    if (kind === 'pi' && brand.name.toLowerCase() === 'pi') return 'Pi coding agent';
-    return brand.name;
+  if (resolved?.name && resolved.name.trim() !== '') {
+    if (kind === 'codex' && resolved.name.toLowerCase() === 'codex') return 'Codex CLI';
+    if (kind === 'pi' && resolved.name.toLowerCase() === 'pi') return 'Pi coding agent';
+    return resolved.name;
   }
   return catalogName ?? kind;
 }
@@ -231,8 +232,31 @@ export function runtimeDisplayName(kind: string, brand?: RuntimeBrandInfo): stri
 export function runtimeShortBadge(kind: string, brand?: RuntimeBrandInfo): string {
   const known = META_BY_KIND.get(kind)?.shortBadge;
   if (known) return known;
-  const source = (brand?.name || kind).replace(/[^A-Za-z0-9]/g, '').toUpperCase();
+  const resolved = brand ?? getGlobalRuntimeBrand(kind);
+  const source = (resolved?.name || kind).replace(/[^A-Za-z0-9]/g, '').toUpperCase();
   return source.slice(0, 2) || 'RT';
+}
+
+let globalRuntimeBrands: Readonly<Record<string, RuntimeBrandInfo>> = {};
+
+/**
+ * Installs the official CLI brand catalog fetched from `GET /api/runtime-brands`.
+ * Kept module-level so every existing `RuntimeBrandIcon` call site upgrades
+ * without threading new props through the whole app. Failure to load simply
+ * leaves the short badge fallback in place.
+ */
+export function setGlobalRuntimeBrands(
+  brands: Readonly<Record<string, RuntimeBrandInfo>>
+): void {
+  globalRuntimeBrands = brands;
+}
+
+export function getGlobalRuntimeBrand(kind: string): RuntimeBrandInfo | undefined {
+  return globalRuntimeBrands[kind] ?? globalRuntimeBrands[kind.trim().toLowerCase()];
+}
+
+export function globalRuntimeBrandsSnapshot(): Readonly<Record<string, RuntimeBrandInfo>> {
+  return globalRuntimeBrands;
 }
 
 export function isExternalCredentialRuntime(kind: string): boolean {
@@ -254,9 +278,25 @@ export function supportsWorkbenchCredentialMode(kind: string, providerId?: strin
  * into a sandboxed `data:image/svg+xml;utf8,...` image URI.
  * Never returns raw markup for `dangerouslySetInnerHTML`; browsers disable
  * scripts inside `<img src="data:image/svg+xml,...">`.
+ * The theme-aware variant prefers the official light/dark SVG for the
+ * current document theme and falls back to the neutral icon.
  */
-export function brandIconDataUri(brand?: RuntimeBrandInfo): string | null {
-  const raw = brand?.icons?.light ?? brand?.icon ?? null;
+export function brandIconDataUri(
+  brand?: RuntimeBrandInfo,
+  theme?: 'light' | 'dark',
+  kind?: string
+): string | null {
+  const resolvedBrand = brand ?? (kind === undefined ? undefined : getGlobalRuntimeBrand(kind));
+  const currentTheme =
+    theme ??
+    (typeof document !== 'undefined' &&
+    document.documentElement?.dataset?.theme === 'dark'
+      ? 'dark'
+      : 'light');
+  const raw =
+    currentTheme === 'dark'
+      ? resolvedBrand?.dark ?? resolvedBrand?.icons?.dark ?? resolvedBrand?.icon ?? null
+      : resolvedBrand?.light ?? resolvedBrand?.icons?.light ?? resolvedBrand?.icon ?? null;
   if (typeof raw !== 'string') return null;
   const trimmed = raw.trim();
   if (trimmed === '') return null;

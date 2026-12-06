@@ -12,6 +12,7 @@ import {
 import type {
   CredentialSummary,
   CredentialUsage,
+  ResourceSummary,
   RoleSummary,
   RuntimeConfigSummary,
   RuntimeInstallation
@@ -20,6 +21,7 @@ import { ApiError, chatApi } from '../../shared/api/client.js';
 import { Dialog } from '../../shared/ui/Dialog.js';
 import { sourceLabel, statusLabel } from '../config/format.js';
 import { MemoryConnectionsPanel } from './MemoryConnectionsPanel.js';
+import { ConnectionsMcpPanel } from './ConnectionsMcpPanel.js';
 import {
   STANDARD_CREDENTIAL_PROVIDERS,
   compatibleRuntimeBrandsForProvider
@@ -48,6 +50,9 @@ interface ConnectionsPageProps {
   readonly roles?: readonly RoleSummary[];
   readonly rolesLoading?: boolean;
   readonly rolesError?: string | null;
+  readonly resources?: readonly ResourceSummary[];
+  readonly resourcesError?: string | null;
+  readonly onReloadResources?: () => void;
 }
 
 type DialogState =
@@ -122,8 +127,11 @@ function credentialUsageLabel(usage: CredentialUsage | undefined): string {
   return usage === 'model-provider' ? '模型提供方' : '模型提供方（旧记录）';
 }
 
-function connectionView(): 'credentials' | 'memory' {
-  return new URLSearchParams(window.location.search).get('view') === 'memory' ? 'memory' : 'credentials';
+function connectionView(): 'credentials' | 'memory' | 'mcp' {
+  const raw = new URLSearchParams(window.location.search).get('view');
+  if (raw === 'memory') return 'memory';
+  if (raw === 'mcp') return 'mcp';
+  return 'credentials';
 }
 
 export function ConnectionsPage({
@@ -140,9 +148,12 @@ export function ConnectionsPage({
   onOpenRuntimes,
   roles,
   rolesLoading = false,
-  rolesError = null
+  rolesError = null,
+  resources = [],
+  resourcesError = null,
+  onReloadResources
 }: ConnectionsPageProps) {
-  const [view, setView] = useState<'credentials' | 'memory'>(connectionView);
+  const [view, setView] = useState<'credentials' | 'memory' | 'mcp'>(connectionView);
   const [scope, setScope] = useState<'current' | 'revoked'>('current');
   const [search, setSearch] = useState('');
   const [dialog, setDialog] = useState<DialogState | null>(null);
@@ -158,9 +169,14 @@ export function ConnectionsPage({
     };
   }, []);
 
-  const selectView = (next: 'credentials' | 'memory') => {
+  const selectView = (next: 'credentials' | 'memory' | 'mcp') => {
     setView(next);
-    const target = next === 'memory' ? '/connections?view=memory' : '/connections';
+    const target =
+      next === 'memory'
+        ? '/connections?view=memory'
+        : next === 'mcp'
+          ? '/connections?view=mcp'
+          : '/connections';
     if (`${window.location.pathname}${window.location.search}` !== target) {
       window.history.pushState({}, '', target);
     }
@@ -189,7 +205,9 @@ export function ConnectionsPage({
         {...(view === 'credentials' ? { count: credentials.length } : {})}
         description={view === 'memory'
           ? '托管记忆连接与角色绑定入口；此页只读取/创建/归档连接，不启动引擎或读取正文。'
-          : '已在终端完成登录的本机 CLI 可在智能体中直接沿用账号，无需重复录入密钥；仅在需要独立供应商 API Key、MCP 凭据或托管记忆连接时在此管理。'}
+          : view === 'mcp'
+            ? '管理共享 MCP 服务定义；支持表单 / JSON 双模编辑与当场测试连接，不启动或执行工具。'
+            : '已在终端完成登录的本机 CLI 可在智能体中直接沿用账号，无需重复录入密钥；仅在需要独立供应商 API Key、MCP 凭据或托管记忆连接时在此管理。'}
         actions={view === 'credentials' ? (
           <>
             {onOpenRuntimes ? (
@@ -231,6 +249,14 @@ export function ConnectionsPage({
         >
           记忆连接
         </button>
+        <button
+          type="button"
+          aria-pressed={view === 'mcp'}
+          data-connections-view="mcp"
+          onClick={() => selectView('mcp')}
+        >
+          MCP 服务
+        </button>
       </div>
 
       {view === 'memory' ? (
@@ -239,6 +265,13 @@ export function ConnectionsPage({
           rolesLoading={rolesLoading}
           rolesError={rolesError}
           onChanged={onMemoryChanged}
+        />
+      ) : view === 'mcp' ? (
+        <ConnectionsMcpPanel
+          resources={resources}
+          resourcesError={resourcesError}
+          credentials={credentials}
+          {...(onReloadResources === undefined ? {} : { onReloadResources })}
         />
       ) : (
         <>

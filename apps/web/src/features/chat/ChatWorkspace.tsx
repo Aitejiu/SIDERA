@@ -7835,6 +7835,7 @@ function ChatWorkspaceSession({
                 turns={timeline.turns}
                 records={visibleRecords}
                 executionModels={executionModels}
+                runtimes={runtimes}
                 isStreaming={running}
                 onOpenDiffInDrawer={openTurnDiffInDrawer}
               />
@@ -8045,6 +8046,7 @@ function ChatWorkspaceSession({
           currentRole={role}
           roles={roles}
           configs={configs}
+          runtimes={runtimes}
           inputs={data.inputs}
           busy={roleSwitchBusy}
           error={roleSwitchError}

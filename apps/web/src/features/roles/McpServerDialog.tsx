@@ -1,0 +1,675 @@
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { Plus, Save, Trash2, Zap } from 'lucide-react';
+
+import type {
+  CredentialSummary,
+  McpDefinition,
+  McpProbeResult,
+  McpTransport,
+  McpValue,
+  ResourceOwnership,
+  ResourceSummary,
+  RoleSummary
+} from '../chat/types.js';
+import { ApiError, chatApi } from '../../shared/api/client.js';
+import { Dialog } from '../../shared/ui/Dialog.js';
+
+interface ValueRow {
+  readonly key: string;
+  readonly kind: 'literal' | 'secret';
+  readonly value: string;
+  readonly credentialId: string;
+}
+
+interface FormState {
+  readonly transport: McpTransport;
+  readonly command: string;
+  readonly cwd: string;
+  readonly url: string;
+  readonly environment: readonly ValueRow[];
+  readonly headers: readonly ValueRow[];
+}
+
+const BLANK_FORM: FormState = {
+  transport: 'stdio',
+  command: 'npx -y @modelcontextprotocol/server-filesystem .',
+  cwd: '',
+  url: '',
+  environment: [],
+  headers: []
+};
+
+function rowsFromValues(
+  values: Readonly<Record<string, McpValue>> | undefined
+): ValueRow[] {
+  return Object.entries(values ?? {}).map(([key, value]) =>
+    value.kind === 'secret'
+      ? { key, kind: 'secret', value: '', credentialId: value.credentialId }
+      : { key, kind: 'literal', value: value.value, credentialId: '' }
+  );
+}
+
+function formFromDefinition(definition: McpDefinition): FormState {
+  if (definition.transport === 'stdio') {
+    return {
+      transport: 'stdio',
+      command: definition.command.join(' '),
+      cwd: definition.cwd ?? '',
+      url: '',
+      environment: rowsFromValues(definition.environment),
+      headers: []
+    };
+  }
+  return {
+    transport: 'http',
+    command: '',
+    cwd: '',
+    url: definition.url,
+    environment: [],
+    headers: rowsFromValues(definition.headers)
+  };
+}
+
+function valuesFromRows(
+  rows: readonly ValueRow[]
+): { readonly values?: Readonly<Record<string, McpValue>>; readonly error?: string } {
+  const values: Record<string, McpValue> = {};
+  for (const row of rows) {
+    const key = row.key.trim();
+    if (key === '') {
+      if (row.value !== '' || row.credentialId !== '') {
+        return { error: '环境变量 / Header 名称不能为空。' };
+      }
+      continue;
+    }
+    if (values[key] !== undefined) return { error: `重复的名称：${key}` };
+    if (row.kind === 'secret') {
+      if (row.credentialId === '') return { error: `${key} 需要选择一个 MCP 凭据。` };
+      values[key] = { kind: 'secret', credentialId: row.credentialId };
+    } else {
+      values[key] = { kind: 'literal', value: row.value };
+    }
+  }
+  return Object.keys(values).length === 0 ? {} : { values };
+}
+
+function splitCommand(command: string): string[] {
+  const trimmed = command.trim();
+  if (trimmed === '') return [];
+  return trimmed.match(/(?:[^\s"']+|"[^"]*"|'[^']*')+/g)?.map((part) =>
+    part.replace(/^["']|["']$/g, '')
+  ) ?? [];
+}
+
+function definitionFromForm(form: FormState): {
+  readonly definition?: McpDefinition;
+  readonly error?: string;
+} {
+  if (form.transport === 'stdio') {
+    const command = splitCommand(form.command);
+    if (command.length === 0) return { error: '请填写启动命令。' };
+    const environment = valuesFromRows(form.environment);
+    if (environment.error !== undefined) return { error: environment.error };
+    return {
+      definition: {
+        format: 'workbench-mcp-v1',
+        transport: 'stdio',
+        enabled: true,
+        command,
+        ...(form.cwd.trim() === '' ? {} : { cwd: form.cwd.trim() }),
+        ...(environment.values === undefined || Object.keys(environment.values).length === 0
+          ? {}
+          : { environment: environment.values })
+      }
+    };
+  }
+  const url = form.url.trim();
+  if (url === '') return { error: '请填写 HTTP URL。' };
+  const headers = valuesFromRows(form.headers);
+  if (headers.error !== undefined) return { error: headers.error };
+  return {
+    definition: {
+      format: 'workbench-mcp-v1',
+      transport: 'http',
+      enabled: true,
+      url,
+      ...(headers.values === undefined || Object.keys(headers.values).length === 0
+        ? {}
+        : { headers: headers.values })
+    }
+  };
+}
+
+function credentialLabel(credential: CredentialSummary): string {
+  return `${credential.alias} · V${credential.version}`;
+}
+
+function ValueRows({
+  label,
+  rows,
+  credentials,
+  onChange
+}: {
+  readonly label: string;
+  readonly rows: readonly ValueRow[];
+  readonly credentials: readonly CredentialSummary[];
+  readonly onChange: (rows: readonly ValueRow[]) => void;
+}) {
+  const usable = credentials.filter(
+    (credential) => credential.usage === 'mcp' && credential.status === 'active'
+  );
+  const update = (index: number, patch: Partial<ValueRow>) => {
+    onChange(rows.map((row, rowIndex) => (rowIndex === index ? { ...row, ...patch } : row)));
+  };
+  return (
+    <div className="mcp-value-rows">
+      <div className="mcp-value-rows__header">
+        <span>{label}</span>
+        <button
+          type="button"
+          className="quiet-button"
+          onClick={() => onChange([...rows, { key: '', kind: 'literal', value: '', credentialId: '' }])}
+        >
+          <Plus size={13} aria-hidden="true" />
+          添加
+        </button>
+      </div>
+      {rows.length === 0 ? (
+        <p className="config-muted-block">没有 {label}。</p>
+      ) : (
+        rows.map((row, index) => {
+          const invalidCredential =
+            row.kind === 'secret' &&
+            row.credentialId !== '' &&
+            !usable.some((credential) => credential.credentialId === row.credentialId);
+          return (
+            <div className="mcp-value-row" key={`${label}:${index}`}>
+              <input
+                aria-label={`${label}名称 ${index + 1}`}
+                placeholder="名称"
+                value={row.key}
+                autoComplete="off"
+                spellCheck={false}
+                onChange={(event) => update(index, { key: event.target.value })}
+              />
+              <select
+                aria-label={`${label}类型 ${index + 1}`}
+                value={row.kind}
+                onChange={(event) =>
+                  update(index, { kind: event.target.value as 'literal' | 'secret' })
+                }
+              >
+                <option value="literal">明文值</option>
+                <option value="secret">受控密钥</option>
+              </select>
+              {row.kind === 'literal' ? (
+                <input
+                  aria-label={`${label}值 ${index + 1}`}
+                  placeholder="值"
+                  value={row.value}
+                  autoComplete="off"
+                  spellCheck={false}
+                  onChange={(event) => update(index, { value: event.target.value })}
+                />
+              ) : (
+                <select
+                  aria-label={`${label}凭据 ${index + 1}`}
+                  value={row.credentialId}
+                  onChange={(event) => update(index, { credentialId: event.target.value })}
+                >
+                  <option value="">选择 MCP 凭据</option>
+                  {usable.map((credential) => (
+                    <option key={credential.credentialId} value={credential.credentialId}>
+                      {credentialLabel(credential)}
+                    </option>
+                  ))}
+                  {invalidCredential ? (
+                    <option value={row.credentialId}>原引用不可用 · {row.credentialId}</option>
+                  ) : null}
+                </select>
+              )}
+              <button
+                type="button"
+                className="icon-button"
+                aria-label={`移除 ${label} ${index + 1}`}
+                onClick={() => onChange(rows.filter((_, rowIndex) => rowIndex !== index))}
+              >
+                <Trash2 size={14} aria-hidden="true" />
+              </button>
+            </div>
+          );
+        })
+      )}
+      <p className="config-footnote">
+        秘密只以受控凭据引用保存，不会写入普通配置或在页面回显明文。
+      </p>
+    </div>
+  );
+}
+
+export interface McpServerDialogResult {
+  readonly resources: readonly ResourceSummary[];
+}
+
+interface McpServerDialogProps {
+  readonly role?: RoleSummary;
+  readonly resource?: ResourceSummary;
+  readonly credentials: readonly CredentialSummary[];
+  readonly onClose: () => void;
+  readonly onSaved: (result: McpServerDialogResult) => void;
+}
+
+export function McpServerDialog({
+  role,
+  resource,
+  credentials,
+  onClose,
+  onSaved
+}: McpServerDialogProps) {
+  const editing = resource !== undefined;
+  const [tab, setTab] = useState<'form' | 'json'>('form');
+  const [name, setName] = useState(resource?.name ?? '');
+  const [form, setForm] = useState<FormState>(BLANK_FORM);
+  const [jsonText, setJsonText] = useState('');
+  const [jsonServers, setJsonServers] = useState<
+    readonly { name: string; definition: McpDefinition }[] | null
+  >(null);
+  const [loading, setLoading] = useState(editing);
+  const [busy, setBusy] = useState(false);
+  const [probeBusy, setProbeBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [probe, setProbe] = useState<McpProbeResult | null>(null);
+  const request = useRef(0);
+
+  useEffect(() => {
+    if (resource === undefined) return;
+    if (resource.missing.includes('body') || resource.package === undefined) {
+      setLoading(false);
+      return;
+    }
+    const requestId = ++request.current;
+    const roleId = resource.ownership?.kind === 'role' ? resource.ownership.roleId : undefined;
+    setLoading(true);
+    void chatApi
+      .getMcpDefinition(resource.resourceId, resource.revision, roleId)
+      .then((read) => {
+        if (requestId !== request.current) return;
+        setForm(formFromDefinition(read.definition));
+        setName(resource.name);
+      })
+      .catch((readError) => {
+        if (requestId !== request.current) return;
+        if (
+          readError instanceof ApiError &&
+          readError.reasonCode === 'resource_package_missing'
+        ) {
+          return;
+        }
+        setError(readError instanceof Error ? readError.message : String(readError));
+      })
+      .finally(() => {
+        if (requestId === request.current) setLoading(false);
+      });
+    return () => {
+      request.current += 1;
+    };
+  }, [resource]);
+
+  const currentDefinition = useMemo(() => definitionFromForm(form), [form]);
+
+  const buildEntries = async (): Promise<
+    readonly { name: string; definition: McpDefinition }[]
+  > => {
+    if (tab === 'form') {
+      const built = currentDefinition;
+      if (built.definition === undefined) {
+        throw new Error(built.error ?? 'MCP 配置不完整。');
+      }
+      if (name.trim() === '') throw new Error('请填写 MCP 服务名称。');
+      if (!editing && jsonServers !== null && jsonServers.length > 1) {
+        return [
+          { name: name.trim(), definition: built.definition },
+          ...jsonServers.slice(1)
+        ];
+      }
+      return [{ name: name.trim(), definition: built.definition }];
+    }
+    const parsed = await chatApi.parseMcpJson({
+        json: jsonText,
+        ...(name.trim() === '' ? {} : { fallbackName: name.trim() })
+      });
+      if (editing && parsed.servers.length !== 1) {
+        throw new Error('编辑现有 MCP 时，JSON 中只能包含一个 server。');
+      }
+      return parsed.servers.map((server) => ({
+        name: server.name,
+        definition: server.definition
+      }));
+  };
+
+  const probeDraft = async () => {
+    if (probeBusy || busy) return;
+    setProbeBusy(true);
+    setError(null);
+    setProbe(null);
+    try {
+      const entries = await buildEntries();
+      const first = entries[0];
+      if (first === undefined) throw new Error('没有可测试的 MCP 配置。');
+      const result = await chatApi.probeMcp({ definition: first.definition, timeoutMs: 12_000 });
+      setProbe(result);
+    } catch (probeError) {
+      setError(probeError instanceof Error ? probeError.message : String(probeError));
+    } finally {
+      setProbeBusy(false);
+    }
+  };
+
+  const saveResourceDefinition = async (
+    target: ResourceSummary,
+    definition: McpDefinition
+  ): Promise<ResourceSummary> => {
+    const roleId = target.ownership?.kind === 'role' ? target.ownership.roleId : undefined;
+    try {
+      return await chatApi.saveMcpDefinition(target.resourceId, target.revision, {
+        ...(roleId === undefined ? {} : { roleId }),
+        definition
+      });
+    } catch (saveError) {
+      if (saveError instanceof ApiError && saveError.reasonCode === 'revision_conflict') {
+        const latest = await chatApi.getResource(target.resourceId);
+        return chatApi.saveMcpDefinition(latest.resourceId, latest.revision, {
+          ...(latest.ownership?.kind === 'role' ? { roleId: latest.ownership.roleId } : {}),
+          definition
+        });
+      }
+      throw saveError;
+    }
+  };
+
+  const save = async () => {
+    if (busy) return;
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const entries = await buildEntries();
+      if (entries.length === 0) throw new Error('没有可保存的 MCP 配置。');
+      const saved: ResourceSummary[] = [];
+      if (editing && resource !== undefined) {
+        saved.push(await saveResourceDefinition(resource, entries[0]!.definition));
+      } else {
+        for (const entry of entries) {
+          const ownership: ResourceOwnership = { kind: 'shared' };
+          const created = await chatApi.createResource({
+            kind: 'mcp',
+            name: entry.name,
+            description: '',
+            ownership
+          });
+          saved.push(await saveResourceDefinition(created, entry.definition));
+        }
+      }
+      onSaved({ resources: saved });
+    } catch (saveError) {
+      setError(saveError instanceof Error ? saveError.message : String(saveError));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const switchToJson = async () => {
+    if (tab === 'json') return;
+    setError(null);
+    setNotice(null);
+    try {
+      if (currentDefinition.definition === undefined) {
+        throw new Error(currentDefinition.error ?? 'MCP 配置不完整。');
+      }
+      const formatted = await chatApi.formatMcpJson({
+        servers: [{ name: name.trim() || 'mcp-server', definition: currentDefinition.definition }]
+      });
+      setJsonText(formatted.json);
+      setJsonServers(null);
+      setTab('json');
+    } catch (formatError) {
+      setError(formatError instanceof Error ? formatError.message : String(formatError));
+    }
+  };
+
+  const switchToForm = async () => {
+    if (tab === 'form') return;
+    setError(null);
+    setNotice(null);
+    try {
+      const parsed = await chatApi.parseMcpJson({
+        json: jsonText,
+        ...(name.trim() === '' ? {} : { fallbackName: name.trim() })
+      });
+      if (parsed.servers.length === 0) throw new Error('JSON 中没有可用的 MCP server。');
+      if (editing && parsed.servers.length !== 1) {
+        throw new Error('编辑现有 MCP 时，JSON 中只能包含一个 server。');
+      }
+      setJsonServers(parsed.servers.map((server) => ({ name: server.name, definition: server.definition })));
+      setName(parsed.servers[0]!.name);
+      setForm(formFromDefinition(parsed.servers[0]!.definition));
+      setTab('form');
+      if (parsed.servers.length > 1) {
+        setNotice(`已解析 ${parsed.servers.length} 个 MCP server；保存时会全部创建并挂载。`);
+      }
+    } catch (parseError) {
+      setError(parseError instanceof Error ? parseError.message : String(parseError));
+    }
+  };
+
+  return (
+    <Dialog
+      title={editing ? `编辑 ${resource?.name ?? 'MCP 服务'}` : '添加 MCP 服务'}
+      description="支持表单与标准 JSON 互转；保存前可以当场测试连接。"
+      onClose={busy || probeBusy ? () => undefined : onClose}
+      busy={busy || probeBusy}
+      className="mcp-server-dialog"
+      footer={
+        <>
+          <button
+            type="button"
+            className="quiet-button mcp-server-dialog__probe"
+            disabled={busy || probeBusy || loading}
+            onClick={() => void probeDraft()}
+          >
+            <Zap size={14} aria-hidden="true" />
+            {probeBusy ? '正在测试…' : '测试连接'}
+          </button>
+          <button type="button" className="quiet-button" onClick={onClose} disabled={busy}>
+            取消
+          </button>
+          <button
+            type="button"
+            className="primary-button"
+            disabled={busy || probeBusy || loading}
+            onClick={() => void save()}
+          >
+            <Save size={14} aria-hidden="true" />
+            {busy ? '正在保存…' : '保存并挂载'}
+          </button>
+        </>
+      }
+    >
+      <div className="segmented" role="tablist" aria-label="MCP 配置方式">
+        <button
+          type="button"
+          role="tab"
+          aria-selected={tab === 'form'}
+          onClick={() => void switchToForm()}
+        >
+          表单配置
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={tab === 'json'}
+          onClick={() => void switchToJson()}
+        >
+          JSON 配置
+        </button>
+      </div>
+
+      {loading ? (
+        <p className="config-loading" role="status">正在读取 MCP 定义…</p>
+      ) : tab === 'form' ? (
+        <div className="config-form">
+          <label className="field">
+            <span>服务名称</span>
+            <input
+              value={name}
+              maxLength={200}
+              autoComplete="off"
+              placeholder="例如：filesystem"
+              onChange={(event) => setName(event.target.value)}
+            />
+          </label>
+          <div className="segmented" role="group" aria-label="传输方式">
+            <button
+              type="button"
+              aria-pressed={form.transport === 'stdio'}
+              onClick={() => setForm((current) => ({ ...current, transport: 'stdio' }))}
+            >
+              STDIO
+            </button>
+            <button
+              type="button"
+              aria-pressed={form.transport === 'http'}
+              onClick={() => setForm((current) => ({ ...current, transport: 'http' }))}
+            >
+              HTTP
+            </button>
+          </div>
+          {form.transport === 'stdio' ? (
+            <>
+              <label className="field">
+                <span>启动命令</span>
+                <input
+                  value={form.command}
+                  autoComplete="off"
+                  spellCheck={false}
+                  placeholder="npx -y @modelcontextprotocol/server-filesystem ."
+                  onChange={(event) =>
+                    setForm((current) => ({ ...current, command: event.target.value }))
+                  }
+                />
+              </label>
+              <label className="field">
+                <span>工作目录（可选）</span>
+                <input
+                  value={form.cwd}
+                  autoComplete="off"
+                  spellCheck={false}
+                  placeholder="留空使用默认目录"
+                  onChange={(event) =>
+                    setForm((current) => ({ ...current, cwd: event.target.value }))
+                  }
+                />
+              </label>
+              <ValueRows
+                label="环境变量"
+                rows={form.environment}
+                credentials={credentials}
+                onChange={(rows) => setForm((current) => ({ ...current, environment: rows }))}
+              />
+            </>
+          ) : (
+            <>
+              <label className="field">
+                <span>URL</span>
+                <input
+                  value={form.url}
+                  autoComplete="off"
+                  spellCheck={false}
+                  placeholder="https://example.com/mcp"
+                  onChange={(event) =>
+                    setForm((current) => ({ ...current, url: event.target.value }))
+                  }
+                />
+              </label>
+              <ValueRows
+                label="Headers"
+                rows={form.headers}
+                credentials={credentials}
+                onChange={(rows) => setForm((current) => ({ ...current, headers: rows }))}
+              />
+            </>
+          )}
+        </div>
+      ) : (
+        <div className="config-form">
+          <label className="field">
+            <span>标准 JSON 配置</span>
+            <textarea
+              className="mcp-json-editor"
+              value={jsonText}
+              spellCheck={false}
+              rows={16}
+              aria-label="MCP JSON 配置"
+              placeholder={'{\n  "mcpServers": {\n    "filesystem": {\n      "command": "npx",\n      "args": ["-y", "@modelcontextprotocol/server-filesystem", "."]\n    }\n  }\n}'}
+              onChange={(event) => {
+                setJsonText(event.target.value);
+                setJsonServers(null);
+              }}
+            />
+          </label>
+          {jsonServers !== null && jsonServers.length > 1 ? (
+            <p className="config-subline" role="status">
+              已解析 {jsonServers.length} 个 server，保存时会全部创建并挂载。
+            </p>
+          ) : null}
+          <p className="config-footnote">
+            支持标准 <code>{'{"mcpServers": {...}}'}</code> 与 OpenCode <code>{'{"mcp": {...}}'}</code> 格式；
+            {'{"$secret":"<credentialId>"}'} 会无损转换为受控密钥引用。
+          </p>
+        </div>
+      )}
+
+      {probe !== null ? (
+        <div
+          className={`mcp-probe-result${probe.ok ? ' is-ok' : ' is-error'}`}
+          role="status"
+        >
+          {probe.ok ? (
+            <>
+              <strong>✓ {probe.tools.length} 个工具可用</strong>
+              <span className="config-subline">
+                {probe.transport.toUpperCase()} · {probe.latencyMs} ms
+                {probe.serverInfo?.name ? ` · ${probe.serverInfo.name}` : ''}
+              </span>
+              {probe.tools.length > 0 ? (
+                <details>
+                  <summary>查看工具清单</summary>
+                  <ul>
+                    {probe.tools.map((tool) => (
+                      <li key={tool.name}>
+                        <code>{tool.name}</code>
+                        {tool.description ? <span>{tool.description}</span> : null}
+                      </li>
+                    ))}
+                  </ul>
+                </details>
+              ) : null}
+            </>
+          ) : (
+            <>
+              <strong>连接失败</strong>
+              <span className="config-subline">{probe.error?.message ?? '未知错误'}</span>
+            </>
+          )}
+        </div>
+      ) : null}
+
+      {error ? <p className="form-error" role="alert">{error}</p> : null}
+      {notice ? <p className="config-success" role="status">{notice}</p> : null}
+      <p className="config-subline">
+        {role === undefined ? '保存到共享库。' : `${role.name} · 保存后立即挂载到当前智能体。`}
+      </p>
+    </Dialog>
+  );
+}

@@ -1,16 +1,9 @@
 import { useEffect, useMemo, useRef, useState, type MouseEvent } from 'react';
-import {
-  Archive,
-  MessageSquare,
-  Plus,
-  RefreshCw,
-  Search
-} from 'lucide-react';
+import { Archive, Copy, MessageSquare, Plus, Search, SlidersHorizontal } from 'lucide-react';
 
 import type {
   ChatSummary,
   CredentialSummary,
-  ResolvedExecutionAssignment,
   ResourceSummary,
   RoleSummary,
   RuntimeConfigSummary,
@@ -26,19 +19,19 @@ import {
   readCreateAgentSave
 } from './createAgentSession.js';
 import { NewAgentDialog, type RoleCreatedOptions } from './NewAgentDialog.js';
-import { formatEffortLabel } from './RuntimeModelSelectors.js';
+import { ActorAvatar } from './ActorAvatar.js';
 import { RuntimeBrandIcon } from '../runtimes/RuntimeBrandIcon.js';
-import { formatRuntimeVersion, runtimeDisplayName } from '../runtimes/runtimeCatalog.js';
+import { runtimeDisplayName } from '../runtimes/runtimeCatalog.js';
 import { RowMenu } from '../config/RowMenu.js';
-import { missingLabel, modelLabel } from '../config/format.js';
+import { modelLabel } from '../config/format.js';
 import {
   EmptyState,
   ErrorNotice,
   LoadingState,
   PageHeader,
-  StatusBadge,
-  type StatusTone
+  StatusBadge
 } from '../config/layout.js';
+import { isManagedMemoryResource } from './resources/resourceRefs.js';
 
 interface RolesPageProps {
   readonly roles: readonly RoleSummary[];
@@ -67,14 +60,7 @@ interface RolesPageProps {
   readonly onOpenConnections: () => void;
   readonly onOpenRuntimes: () => void;
   readonly onOpenRuntimeConfigs: () => void;
-}
-
-type Resolution = { readonly value?: ResolvedExecutionAssignment; readonly error?: string };
-
-function readiness(role: RoleSummary): { label: string; tone: StatusTone } {
-  if (role.archived) return { label: '已归档', tone: 'neutral' };
-  if (role.runnable) return { label: '已就绪', tone: 'neutral' };
-  return { label: '待补全配置', tone: 'attention' };
+  readonly onReloadResources?: () => void;
 }
 
 export function RolesPage({
@@ -103,12 +89,12 @@ export function RolesPage({
   onRuntimeRegistered,
   onOpenConnections,
   onOpenRuntimes,
-  onOpenRuntimeConfigs
+  onOpenRuntimeConfigs,
+  onReloadResources
 }: RolesPageProps) {
   const [search, setSearch] = useState('');
   const [scope, setScope] = useState<'current' | 'archived'>('current');
-  const [resolutions, setResolutions] = useState<ReadonlyMap<string, Resolution>>(new Map());
-  const [createOpen, setCreateOpen] = useState(false);
+  const [dialog, setDialog] = useState<{ readonly template?: RoleSummary } | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const createTriggerRef = useRef<HTMLButtonElement | null>(null);
@@ -120,14 +106,16 @@ export function RolesPage({
     if (createSave?.roleId !== null && createSave?.roleId !== undefined) onRolesChanged();
   }, [createSave?.roleId, onRolesChanged]);
 
-  const openCreate = (event: MouseEvent<HTMLButtonElement>) => {
+  const openCreate = (trigger: HTMLElement | null, template?: RoleSummary) => {
     if (savingCreate) return;
-    createTriggerRef.current = event.currentTarget;
+    createTriggerRef.current =
+      trigger instanceof HTMLButtonElement ? trigger : null;
     if (createSave?.roleId !== null && createSave?.roleId !== undefined) clearCreateAgentSession();
-    setCreateOpen(true);
+    setDialog(template === undefined ? {} : { template });
   };
-  const closeCreate = () => {
-    setCreateOpen(false);
+
+  const closeDialog = () => {
+    setDialog(null);
     requestAnimationFrame(() => createTriggerRef.current?.focus());
   };
 
@@ -155,45 +143,26 @@ export function RolesPage({
     }
     return map;
   }, [chats]);
+  const resourcesById = useMemo(
+    () => new Map(resources.map((resource) => [resource.resourceId, resource])),
+    [resources]
+  );
 
-  useEffect(() => {
-    const active = visible.filter((role) => !role.archived);
-    if (active.length === 0) return;
-    let cancelled = false;
-    setResolutions((previous) => {
-      const next = new Map(previous);
-      for (const role of active) next.delete(role.roleId);
-      return next;
-    });
-    void Promise.all(
-      active.map(async (role) => {
-        try {
-          const value = await chatApi.resolveRole(role.roleId, role.revision);
-          return [role.roleId, { value }] as const;
-        } catch (resolutionError) {
-          return [
-            role.roleId,
-            {
-              error:
-                resolutionError instanceof Error
-                  ? resolutionError.message
-                  : String(resolutionError)
-            }
-          ] as const;
-        }
-      })
-    ).then((entries) => {
-      if (cancelled) return;
-      setResolutions((previous) => {
-        const next = new Map(previous);
-        for (const [id, resolution] of entries) next.set(id, resolution);
-        return next;
-      });
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [visible]);
+  const capabilityLabel = (role: RoleSummary): string => {
+    let skills = 0;
+    let mcp = 0;
+    for (const ref of role.resources) {
+      const resource = resourcesById.get(ref.resourceId);
+      if (resource === undefined) continue;
+      if (isManagedMemoryResource(resource)) mcp += 1;
+      else if (resource.kind === 'skill') skills += 1;
+      else if (resource.kind === 'mcp') mcp += 1;
+    }
+    if (skills === 0 && mcp === 0) return '未挂载能力';
+    return [skills > 0 ? `${skills} 技能` : '', mcp > 0 ? `${mcp} MCP` : '']
+      .filter((part) => part !== '')
+      .join(' · ');
+  };
 
   const archive = async (role: RoleSummary) => {
     if (!window.confirm(`归档「${role.name || role.roleId}」？已有聊天和记录会保留，目录默认不再显示。`)) return;
@@ -214,7 +183,7 @@ export function RolesPage({
       <section
         className="config-page roles-directory"
         aria-labelledby="roles-title"
-        hidden={createOpen}
+        hidden={dialog !== null}
       >
         {createSave?.roleId !== null && createSave?.roleId !== undefined ? (
           <div className="config-notice config-success" role="status">
@@ -260,7 +229,7 @@ export function RolesPage({
               type="button"
               className="quiet-button"
               disabled={savingCreate}
-              onClick={() => setCreateOpen(true)}
+              onClick={(event) => openCreate(event.currentTarget)}
             >
               继续未完成创建
             </button>
@@ -269,28 +238,21 @@ export function RolesPage({
 
         <PageHeader
           title="智能体"
-          count={scoped.length}
-          description="管理本机智能体的运行时、模型、指令与能力挂载；点击行查看详情，或直接开始对话。"
+          count={current.length}
           actions={
-            <>
-              <button type="button" className="quiet-button" onClick={onRetry} disabled={loading}>
-                <RefreshCw size={14} aria-hidden="true" />
-                刷新目录
-              </button>
-              <button
-                type="button"
-                className="primary-button"
-                onClick={openCreate}
-                disabled={savingCreate}
-              >
-                <Plus size={14} aria-hidden="true" />
-                新建智能体
-              </button>
-            </>
+            <button
+              type="button"
+              className="primary-button"
+              onClick={(event) => openCreate(event.currentTarget)}
+              disabled={savingCreate}
+            >
+              <Plus size={14} aria-hidden="true" />
+              新建智能体
+            </button>
           }
         />
 
-        <div className="config-toolbar" role="search">
+        <div className="config-toolbar roles-toolbar" role="search">
           <label className="config-search">
             <Search size={14} aria-hidden="true" />
             <input
@@ -307,7 +269,7 @@ export function RolesPage({
               aria-pressed={scope === 'current'}
               onClick={() => setScope('current')}
             >
-              当前 <span>{current.length}</span>
+              使用中 <span>{current.length}</span>
             </button>
             <button
               type="button"
@@ -350,7 +312,7 @@ export function RolesPage({
                 <button
                   type="button"
                   className="primary-button"
-                  onClick={openCreate}
+                  onClick={(event) => openCreate(event.currentTarget)}
                   disabled={savingCreate}
                 >
                   <Plus size={14} aria-hidden="true" />
@@ -360,42 +322,28 @@ export function RolesPage({
             />
           )
         ) : (
-          <div className="config-table-wrap">
-            <table className="config-table roles-directory__table">
+          <div className="config-table-wrap roles-list-wrap">
+            <table className="config-table roles-list">
               <thead>
                 <tr>
                   <th scope="col">智能体</th>
-                  <th scope="col">状态</th>
-                  <th scope="col">Runtime</th>
-                  <th scope="col">有效模型</th>
+                  <th scope="col">运行环境与模型</th>
+                  <th scope="col">能力</th>
                   <th scope="col">最近对话</th>
                   <th scope="col"><span className="sr-only">操作</span></th>
                 </tr>
               </thead>
               <tbody>
                 {visible.map((role) => {
-                  const state = readiness(role);
-                  const resolution = resolutions.get(role.roleId);
                   const roleConfig = configs.find(
                     (config) => config.runtimeConfigId === role.runtimeConfigId
                   );
                   const roleRuntime = runtimes.find(
-                    (runtime) =>
-                      runtime.runtimeId === (resolution?.value?.runtimeId ?? roleConfig?.runtimeId)
+                    (runtime) => runtime.runtimeId === roleConfig?.runtimeId
                   );
                   const effectiveModel =
-                    resolution?.value?.settings.model ??
-                    role.model ??
-                    roleConfig?.model ??
-                    roleConfig?.nativeDefaults?.model;
-                  const effectiveThinking =
-                    resolution?.value?.settings.thinking?.variant ??
-                    role.thinking?.variant ??
-                    roleConfig?.thinking?.variant ??
-                    roleConfig?.nativeDefaults?.thinking?.variant;
-                  const modelText =
-                    effectiveModel !== undefined ? modelLabel(effectiveModel) : '未配置模型';
-
+                    role.model ?? roleConfig?.model ?? roleConfig?.nativeDefaults?.model;
+                  const latestChat = latestChats.get(role.roleId);
                   return (
                     <tr
                       key={role.roleId}
@@ -425,10 +373,12 @@ export function RolesPage({
                       }}
                     >
                       <td>
-                        <div className="config-identity">
-                          <span className="config-avatar" aria-hidden="true">
-                            {role.name.trim().charAt(0) || '?'}
-                          </span>
+                        <div className="role-list-identity">
+                          <ActorAvatar
+                            name={role.name}
+                            {...(role.avatar === undefined ? {} : { avatar: role.avatar })}
+                            size={34}
+                          />
                           <div>
                             <button
                               type="button"
@@ -438,25 +388,11 @@ export function RolesPage({
                             >
                               {role.name || '未命名智能体'}
                             </button>
-                            {role.description ? (
-                              <span className="config-subline" title={role.description}>
-                                {role.description}
-                              </span>
-                            ) : null}
+                            <span className="config-subline" title={role.description}>
+                              {role.description || '没有简介'}
+                            </span>
                           </div>
                         </div>
-                      </td>
-                      <td>
-                        {role.runnable && !role.archived ? (
-                          <span className="role-status-text">已就绪</span>
-                        ) : (
-                          <StatusBadge tone={state.tone}>{state.label}</StatusBadge>
-                        )}
-                        {role.missing.length > 0 ? (
-                          <span className="config-subline">
-                            {role.missing.map(missingLabel).join('、')}
-                          </span>
-                        ) : null}
                       </td>
                       <td>
                         {roleRuntime ? (
@@ -464,36 +400,40 @@ export function RolesPage({
                             <RuntimeBrandIcon
                               kind={roleRuntime.kind}
                               brand={roleRuntime.brand}
-                              size={15}
+                              size={16}
                             />
                             <span>
-                              <strong>{runtimeDisplayName(roleRuntime.kind, roleRuntime.brand)}</strong>
-                              <span className="config-subline tabular-nums">
-                                {formatRuntimeVersion(roleRuntime.version)}
+                              <strong>
+                                {runtimeDisplayName(roleRuntime.kind, roleRuntime.brand)}
+                              </strong>
+                              <span className="config-subline">
+                                {effectiveModel ? modelLabel(effectiveModel) : '未配置模型'}
                               </span>
                             </span>
+                            <span
+                              className={`runtime-choice__dot${
+                                role.runnable ? ' is-ready' : ''
+                              }`}
+                              title={role.runnable ? '已就绪' : '待补全配置'}
+                              aria-hidden="true"
+                            />
                           </span>
                         ) : (
-                          <span className="config-muted">未绑定</span>
+                          <span className="config-muted">未绑定运行环境</span>
                         )}
                       </td>
                       <td>
-                        <span className="config-truncate config-mono" title={modelText}>
-                          {modelText}
-                        </span>
-                        {effectiveThinking ? (
-                          <span className="config-subline">
-                            思考：{formatEffortLabel(effectiveThinking)}
-                          </span>
+                        <span className="config-subline">{capabilityLabel(role)}</span>
+                        {role.archived ? (
+                          <StatusBadge tone="neutral">已归档</StatusBadge>
+                        ) : !role.runnable ? (
+                          <StatusBadge tone="attention">待补全配置</StatusBadge>
                         ) : null}
                       </td>
                       <td>
-                        {latestChats.get(role.roleId) ? (
-                          <span
-                            className="config-truncate"
-                            title={latestChats.get(role.roleId)?.title}
-                          >
-                            {latestChats.get(role.roleId)?.title}
+                        {latestChat ? (
+                          <span className="config-truncate" title={latestChat.title}>
+                            {latestChat.title}
                           </span>
                         ) : chatsLoading ? (
                           <span className="config-muted">正在读取</span>
@@ -505,26 +445,33 @@ export function RolesPage({
                       </td>
                       <td className="config-row-actions">
                         <div className="roles-row-action-group">
-                          {role.runnable && !role.archived && onChatWithRole ? (
+                          {!role.archived && onChatWithRole ? (
                             <button
                               type="button"
                               className="quiet-button roles-quick-chat"
+                              disabled={!role.runnable}
                               onClick={() => onChatWithRole(role.roleId)}
                             >
                               <MessageSquare size={13} aria-hidden="true" />
-                              对话
+                              开始对话
                             </button>
                           ) : null}
                           <RowMenu
                             label={role.name || role.roleId}
                             items={[
                               {
-                                label: '打开',
+                                label: '设置',
+                                icon: <SlidersHorizontal size={13} aria-hidden="true" />,
                                 onSelect: () => onOpenRole(role.roleId)
                               },
                               ...(role.archived
                                 ? []
                                 : [
+                                    {
+                                      label: '复制智能体',
+                                      icon: <Copy size={13} aria-hidden="true" />,
+                                      onSelect: () => openCreate(null, role)
+                                    },
                                     {
                                       label: '归档',
                                       icon: <Archive size={13} aria-hidden="true" />,
@@ -546,8 +493,10 @@ export function RolesPage({
         )}
       </section>
 
-      {createOpen ? (
+      {dialog !== null ? (
         <NewAgentDialog
+          template={dialog.template ?? null}
+          configs={configs}
           runtimes={runtimes}
           runtimePreferences={runtimePreferences}
           runtimeStatuses={runtimeStatuses}
@@ -557,10 +506,10 @@ export function RolesPage({
           discoveryLoading={discoveryLoading}
           discoveryError={discoveryError}
           credentials={credentials}
-          onClose={closeCreate}
+          onClose={closeDialog}
           onCreated={(role, options) => {
             clearCreateAgentSession();
-            setCreateOpen(false);
+            setDialog(null);
             if (onRoleCreated) {
               onRoleCreated(role, options);
             } else {
@@ -573,6 +522,7 @@ export function RolesPage({
           onOpenConnections={onOpenConnections}
           onOpenRuntimes={onOpenRuntimes}
           onOpenRuntimeConfigs={onOpenRuntimeConfigs}
+          {...(onReloadResources === undefined ? {} : { onReloadResources })}
         />
       ) : null}
     </>

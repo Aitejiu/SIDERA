@@ -362,6 +362,7 @@ export interface RoleSummary {
   readonly name: string;
   readonly description: string;
   readonly instructions: string;
+  readonly avatar?: string;
   readonly revision: number;
   readonly createdAt: string;
   readonly updatedAt: string;
@@ -379,6 +380,7 @@ export interface RoleDraft {
   readonly name?: string;
   readonly description?: string;
   readonly instructions?: string;
+  readonly avatar?: string | null;
   readonly runtimeConfigId?: string | null;
   readonly model?: ModelSelection | null;
   readonly thinking?: ThinkingSelection | null;
@@ -626,12 +628,56 @@ export interface CapabilitySupport {
 }
 
 export interface RuntimeBrandInfo {
+  readonly kind?: string;
   readonly name: string;
-  readonly icon: string | null;
+  readonly icon?: string | null;
+  readonly light?: string | null;
+  readonly dark?: string | null;
   readonly icons?: {
     readonly light?: string;
     readonly dark?: string;
   };
+}
+
+export interface DiscoveredHostSkill {
+  readonly key: string;
+  readonly name: string;
+  readonly skillSlug: string;
+  readonly description: string;
+  readonly sources: readonly string[];
+  readonly fileCount: number;
+  readonly totalBytes: number;
+  readonly packageHash?: string;
+  readonly importable: boolean;
+  readonly skipReason?: string;
+  readonly status: 'new' | 'already_up_to_date' | 'update_available';
+  readonly existingResourceId?: string;
+}
+
+export interface ImportHostSkillsResult {
+  readonly imported: readonly ResourceSummary[];
+  readonly role?: RoleSummary;
+}
+
+export interface ParsedMcpServerDto {
+  readonly name: string;
+  readonly definition: McpDefinition;
+  readonly formattedJson: string;
+}
+
+export interface McpProbedTool {
+  readonly name: string;
+  readonly description?: string;
+}
+
+export interface McpProbeResult {
+  readonly ok: boolean;
+  readonly transport: 'stdio' | 'http';
+  readonly latencyMs: number;
+  readonly protocolVersion?: string;
+  readonly serverInfo?: { readonly name: string; readonly version?: string };
+  readonly tools: readonly McpProbedTool[];
+  readonly error?: { readonly code: string; readonly message: string };
 }
 
 export interface RuntimeInstallation {

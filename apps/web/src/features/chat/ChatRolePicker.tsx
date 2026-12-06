@@ -5,8 +5,12 @@ import type {
   ChatInput,
   ChatSummary,
   RoleSummary,
-  RuntimeConfigSummary
+  RuntimeConfigSummary,
+  RuntimeInstallation
 } from './types.js';
+import { ActorAvatar } from '../roles/ActorAvatar.js';
+import { RuntimeBrandIcon } from '../runtimes/RuntimeBrandIcon.js';
+import { runtimeDisplayName } from '../runtimes/runtimeCatalog.js';
 
 export interface RoleSwitchEligibility {
   readonly allowed: boolean;
@@ -16,18 +20,21 @@ export interface RoleSwitchEligibility {
   readonly filteredCount: number;
 }
 
-const MESSAGE_BLOCKING_STATUSES: ReadonlySet<string> = new Set([
+const NON_TERMINAL_STATUSES: ReadonlySet<string> = new Set([
   'pending',
   'preparing',
   'accepted',
   'waiting',
   'running',
-  'unknown',
-  'succeeded',
-  'failed',
-  'interrupted'
+  'unknown'
 ]);
 
+/**
+ * A role can be swapped whenever this chat is idle, even across runtime
+ * installations: the backend hands the prior transcript over to the new
+ * native session on the next explicit message. Only genuinely occupied chats
+ * are blocked.
+ */
 export function roleSwitchEligibility(
   chat: ChatSummary,
   currentRole: RoleSummary | undefined,
@@ -48,9 +55,7 @@ export function roleSwitchEligibility(
       !role.archived &&
       role.runnable &&
       config !== undefined &&
-      config.runtimeId !== undefined &&
-      currentRuntimeId !== undefined &&
-      config.runtimeId === currentRuntimeId;
+      config.runtimeId !== undefined;
     if (selectable) candidates.push(role);
     else filteredCount += 1;
   }
@@ -65,24 +70,17 @@ export function roleSwitchEligibility(
     chat.currentExecutionId !== undefined ||
     chat.currentExecutionState !== undefined
   ) {
-    reason = '当前聊天有输入或执行占用，首轮前才能更换智能体。';
-  } else if (chat.nativeSessionRef !== undefined) {
-    reason = '该聊天已关联原生会话，首轮前才能更换智能体。';
+    reason = '当前聊天有输入或执行占用；等这一轮结束即可更换智能体。';
   } else if (
     inputs.some(
-      (input) =>
-        input.kind === 'message' && MESSAGE_BLOCKING_STATUSES.has(input.status)
+      (input) => input.kind === 'message' && NON_TERMINAL_STATUSES.has(input.status)
     )
   ) {
-    reason = '该聊天已有消息提交或记录，首轮前才能更换智能体。';
-  } else if (currentRole === undefined) {
-    reason = '当前智能体未载入，暂时无法确认同一运行安装。';
-  } else if (currentRuntimeId === undefined) {
-    reason = '当前智能体没有可确认的运行安装，不能安全切换。';
+    reason = '还有未完成的消息；等它结束后即可更换智能体。';
   } else if (candidates.length === 0) {
     reason =
       filteredCount > 0
-        ? '没有同一运行安装下可用的其他智能体；归档、不可运行或跨安装角色不可选。'
+        ? '没有其他可用的智能体；归档或不可运行的智能体不可选。'
         : '没有其他可用的智能体。';
   }
 
@@ -100,6 +98,7 @@ interface ChatRolePickerProps {
   readonly currentRole: RoleSummary | undefined;
   readonly roles: readonly RoleSummary[];
   readonly configs: readonly RuntimeConfigSummary[];
+  readonly runtimes?: readonly RuntimeInstallation[];
   readonly inputs: readonly ChatInput[];
   readonly busy: boolean;
   readonly error: string | null;
@@ -115,6 +114,7 @@ export function ChatRolePicker({
   currentRole,
   roles,
   configs,
+  runtimes = [],
   inputs,
   busy,
   error,
@@ -225,6 +225,11 @@ export function ChatRolePicker({
     if (busy) dialogRef.current?.focus();
   }, [busy]);
 
+  const runtimeForRole = (role: RoleSummary): RuntimeInstallation | undefined => {
+    const config = configs.find((item) => item.runtimeConfigId === role.runtimeConfigId);
+    return runtimes.find((runtime) => runtime.runtimeId === config?.runtimeId);
+  };
+
   return (
     <div
       className="dialog-backdrop"
@@ -260,14 +265,17 @@ export function ChatRolePicker({
         </header>
 
         <div className="role-switch-current" aria-label="当前智能体">
-          <span className="role-switch-current__avatar" aria-hidden="true">
-            {currentRole?.name.trim().charAt(0) || 'A'}
-          </span>
+          <ActorAvatar
+            name={currentRole?.name ?? '当前智能体'}
+            {...(currentRole?.avatar === undefined ? {} : { avatar: currentRole.avatar })}
+            size={34}
+          />
           <div>
             <strong>{currentRole?.name ?? '未识别角色'}</strong>
             <p>
-              {currentRole ? `角色修订 r${currentRole.revision}` : '当前智能体未载入'}
-              {eligibility.currentRuntimeId === undefined ? ' · 运行安装未确认' : ''}
+              {eligibility.currentRuntimeId === undefined
+                ? '当前运行环境未确认'
+                : '空闲对话可以切换任意运行环境下的智能体'}
             </p>
           </div>
         </div>
@@ -278,42 +286,68 @@ export function ChatRolePicker({
           </p>
         ) : (
           <fieldset className="role-switch-options">
-            <legend>同一运行安装下可用的智能体</legend>
-            {eligibility.candidates.map((role) => (
-              <label className="role-switch-option" key={role.roleId}>
-                <input
-                  type="radio"
-                  name="role-switch-target"
-                  value={role.roleId}
-                  checked={selectedRoleId === role.roleId}
-                  onChange={() => {
-                    setSelectedRoleId(role.roleId);
-                    onSelectionChange?.(role);
-                  }}
-                  disabled={busy}
-                />
-                <span className="role-switch-option__body">
-                  <strong>{role.name}</strong>
-                  <span>
-                    {role.description || '没有描述'}
-                    {role.runtimeConfigId === undefined
-                      ? ''
-                      : ` · ${configs.find((config) => config.runtimeConfigId === role.runtimeConfigId)?.name ?? '运行配置'}`}
+            <legend>可用的智能体</legend>
+            {eligibility.candidates.map((role) => {
+              const runtime = runtimeForRole(role);
+              const roleConfig = configs.find(
+                (config) => config.runtimeConfigId === role.runtimeConfigId
+              );
+              const crossRuntime =
+                roleConfig?.runtimeId !== undefined &&
+                eligibility.currentRuntimeId !== undefined &&
+                roleConfig.runtimeId !== eligibility.currentRuntimeId;
+              return (
+                <label className="role-switch-option" key={role.roleId}>
+                  <input
+                    type="radio"
+                    name="role-switch-target"
+                    value={role.roleId}
+                    checked={selectedRoleId === role.roleId}
+                    onChange={() => {
+                      setSelectedRoleId(role.roleId);
+                      onSelectionChange?.(role);
+                    }}
+                    disabled={busy}
+                  />
+                  <ActorAvatar
+                    name={role.name}
+                    {...(role.avatar === undefined ? {} : { avatar: role.avatar })}
+                    size={30}
+                  />
+                  <span className="role-switch-option__body">
+                    <strong>{role.name}</strong>
+                    <span>{role.description || '没有描述'}</span>
+                    <span className="role-switch-option__runtime">
+                      {runtime === undefined ? (
+                        '运行环境未确认'
+                      ) : (
+                        <>
+                          <RuntimeBrandIcon
+                            kind={runtime.kind}
+                            brand={runtime.brand}
+                            size={12}
+                          />
+                          {runtimeDisplayName(runtime.kind, runtime.brand)}
+                        </>
+                      )}
+                      {crossRuntime ? (
+                        <span className="role-switch-cross">跨 Runtime · 自动衔接历史</span>
+                      ) : null}
+                    </span>
                   </span>
-                  <small>角色修订 r{role.revision}</small>
-                </span>
-              </label>
-            ))}
+                </label>
+              );
+            })}
             {eligibility.filteredCount > 0 ? (
               <p className="role-switch-filtered">
-                {eligibility.filteredCount} 个角色因归档、不可运行或不同运行安装不可选。
+                {eligibility.filteredCount} 个智能体因归档或不可运行不可选。
               </p>
             ) : null}
           </fieldset>
         )}
 
         <p className="settings-dialog__note" id="role-switch-impact">
-          确认后只改变本对话的负责智能体，并清除本对话的模型/思考覆盖；目录、记录和草稿保留。切换本身不会启动模型，首条消息仍由你显式发送。
+          确认后只改变本对话的负责智能体，并清除本对话的模型/思考覆盖；目录、记录和草稿保留。跨运行环境时，下一轮消息会自动衔接前序对话。
         </p>
 
         {error ? (

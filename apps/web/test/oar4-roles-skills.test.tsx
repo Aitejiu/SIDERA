@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
 
-import { cleanup, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -125,7 +125,7 @@ afterEach(() => {
 });
 
 describe('OAR-4 R2 RoleDetailPage work toggle & SkillDetailPage directory path titles', () => {
-  it('provides flat 概览 / 工作队列 tabs in RoleDetailPage and syncs ?view=work (OAR4-R1-07)', async () => {
+  it('provides the four intent tabs in RoleDetailPage and maps legacy ?view values (AGT-M3)', async () => {
     const user = userEvent.setup();
     render(
       <RoleDetailPage
@@ -146,19 +146,29 @@ describe('OAR-4 R2 RoleDetailPage work toggle & SkillDetailPage directory path t
     );
 
     expect(await screen.findByRole('heading', { name: '最近对话' })).toBeVisible();
-    const overviewBtn = screen.getByRole('button', { name: '概览' });
-    const workBtn = screen.getByRole('button', { name: '工作队列' });
-    expect(overviewBtn).toHaveAttribute('aria-current', 'page');
-    expect(workBtn).not.toHaveAttribute('aria-current');
+    const generalBtn = screen.getByRole('tab', { name: /通用与模型/ });
+    const instructionsBtn = screen.getByRole('tab', { name: /角色指令/ });
+    const skillsBtn = screen.getByRole('tab', { name: /技能 Skills/ });
+    const mcpBtn = screen.getByRole('tab', { name: /MCP 服务/ });
+    expect(generalBtn).toHaveAttribute('aria-selected', 'true');
+    expect(instructionsBtn).not.toHaveAttribute('aria-selected', 'true');
+    expect(skillsBtn).toBeVisible();
+    expect(mcpBtn).toBeVisible();
 
-    await user.click(workBtn);
-    await waitFor(() => expect(screen.getByLabelText('搜索角色工作')).toBeVisible());
-    expect(window.location.search).toBe('?view=work');
-    expect(workBtn).toHaveAttribute('aria-current', 'page');
+    await user.click(instructionsBtn);
+    await waitFor(() => expect(screen.getByLabelText('角色指令')).toBeVisible());
+    expect(window.location.search).toBe('?view=instructions');
+    expect(instructionsBtn).toHaveAttribute('aria-selected', 'true');
 
-    await user.click(overviewBtn);
+    await user.click(generalBtn);
     await waitFor(() => expect(screen.getByRole('heading', { name: '最近对话' })).toBeVisible());
     expect(window.location.search).toBe('');
+
+    window.history.replaceState({}, '', `/roles/${role.roleId}?view=capabilities`);
+    act(() => {
+      window.dispatchEvent(new Event('workbench:navigate'));
+    });
+    await waitFor(() => expect(screen.getByRole('tab', { name: /技能 Skills/ })).toHaveAttribute('aria-selected', 'true'));
   });
 
   it('sets full relative path title on directory nodes in SkillDetailPage package tree (OAR4-R1-09)', async () => {

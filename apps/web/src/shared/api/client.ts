@@ -43,11 +43,14 @@ import type {
   ChatWorkspaceTreeResult,
   CredentialSummary,
   CredentialUsage,
+  DiscoveredHostSkill,
   ExecutionPermissionMode,
   ExecutionSnapshot,
+  ImportHostSkillsResult,
   LocalAppsResult,
   McpDefinition,
   McpDefinitionRead,
+  McpProbeResult,
   MemoryConnectionDraft,
   MemoryConnectionSummary,
   ModelInspectionRequest,
@@ -70,8 +73,10 @@ import type {
   RuntimeNativeStatus,
   RuntimePreferenceUpdateResult,
   RuntimeSyncResult,
+  RuntimeBrandInfo,
   RuntimeUsageDays,
   RuntimeUsageSummaryWithRoles,
+  ParsedMcpServerDto,
   SkillPackageInput,
   SkillPackageRead,
   ThinkingSelection,
@@ -709,6 +714,35 @@ export const chatApi = {
       expectedRevision,
       ...draft
     }),
+  runtimeBrands: () =>
+    request<Readonly<Record<string, RuntimeBrandInfo>>>('/api/runtime-brands'),
+  listHostDiscoveredSkills: () =>
+    request<readonly DiscoveredHostSkill[]>('/api/skills/host-discovered'),
+  importHostSkills: (body: { readonly keys: readonly string[]; readonly roleId?: string }) =>
+    request<ImportHostSkillsResult>('/api/skills/import-host', { method: 'POST' }, body),
+  parseMcpJson: (body: { readonly json: string; readonly fallbackName?: string }) =>
+    request<{ readonly servers: readonly ParsedMcpServerDto[] }>(
+      '/api/mcp/parse-json',
+      { method: 'POST' },
+      body
+    ),
+  formatMcpJson: (body: {
+    readonly servers: readonly { readonly name: string; readonly definition: McpDefinition }[];
+  }) => request<{ readonly json: string }>('/api/mcp/format-json', { method: 'POST' }, body),
+  probeMcp: (
+    body: {
+      readonly resourceId?: string;
+      readonly revision?: number;
+      readonly definition?: McpDefinition;
+      readonly timeoutMs?: number;
+    },
+    signal?: AbortSignal
+  ) =>
+    request<McpProbeResult>(
+      '/api/mcp/probe',
+      { method: 'POST', ...(signal === undefined ? {} : { signal }) },
+      body
+    ),
   archiveRole: (roleId: string, expectedRevision: number) =>
     request<RoleSummary>(`/api/roles/${encodeURIComponent(roleId)}/archive`, { method: 'POST' }, {
       expectedRevision

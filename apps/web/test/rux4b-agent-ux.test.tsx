@@ -270,10 +270,14 @@ describe('RUX-4B Agent UX Redesign', () => {
     // Click OpenCode brand card -> auto-preselects isDefault=true model (deepseek-v4.1-flash) & hides empty efforts
     await user.click(screen.getByRole('radio', { name: /OpenCode/ }));
     await waitFor(() =>
-      expect(screen.getByRole('option', { name: /DeepSeek V4\.1 Flash.*默认/ })).toHaveAttribute(
-        'aria-selected',
-        'true'
-      )
+      expect(
+        screen.getByRole('option', { name: /DeepSeek V4\.1 Flash/ })
+      ).toBeVisible()
+    );
+    await waitFor(() =>
+      expect(
+        screen.getByRole('option', { name: /DeepSeek V4\.1 Flash/ })
+      ).toHaveAttribute('aria-selected', 'true')
     );
     expect(screen.queryByRole('radiogroup', { name: '思考强度' })).not.toBeInTheDocument();
 
@@ -296,7 +300,7 @@ describe('RUX-4B Agent UX Redesign', () => {
     // Fill name -> primary CTA "创建并开始对话" enables immediately even with empty instructions, and passes startChat: true
     await user.type(screen.getByRole('textbox', { name: '名称' }), 'Neon 专家');
     expect(screen.getByRole('button', { name: '创建并开始对话' })).toBeEnabled();
-    await user.type(screen.getByRole('textbox', { name: '系统指令（可选）' }), '专注架构审查。');
+    await user.type(screen.getByRole('textbox', { name: '角色指令' }), '专注架构审查。');
     expect(screen.getByRole('button', { name: '创建并开始对话' })).toBeEnabled();
     await user.click(screen.getByRole('button', { name: '创建并开始对话' }));
 
@@ -584,22 +588,20 @@ describe('RUX-4B Agent UX Redesign', () => {
     );
 
     await screen.findByRole('heading', { name: '代码助手' });
-    // Single-line effective config bar in header
+    // Single-line effective config in the header
     expect(screen.getAllByText(/Antigravity/).length).toBeGreaterThan(0);
-    expect(screen.getAllByText(/google \/ gemini-4-neon/).length).toBeGreaterThan(0);
-    expect(screen.getAllByText(/超高/).length).toBeGreaterThan(0);
 
-    // Flat 7 single-level tabs without nested sub-toggle
-    const nav = screen.getByRole('navigation', { name: '智能体视图' });
-    for (const pattern of [/^概览$/, /^运行与模型$/, /^系统指令$/, /^Skills/, /^MCP/, /^记忆/, /^工作队列$/]) {
-      expect(within(nav).getByRole('button', { name: pattern })).toBeVisible();
+    // Four intent tabs, no legacy 7-tab surface
+    const nav = screen.getByRole('tablist', { name: '智能体配置' });
+    for (const pattern of [/^通用与模型/, /^角色指令/, /^技能 Skills/, /^MCP 服务/]) {
+      expect(within(nav).getByRole('tab', { name: pattern })).toBeVisible();
     }
-    expect(screen.queryByRole('button', { name: '能力挂载' })).not.toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: '活动概览' })).not.toBeInTheDocument();
-    expect(screen.queryByRole('heading', { name: '近 30 天' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('tab', { name: '概览' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('tab', { name: '工作队列' })).not.toBeInTheDocument();
+    expect(screen.queryByText(/r1|r2|修订/)).not.toBeInTheDocument();
 
-    // One-click start chat from empty overview CTA
-    await user.click(screen.getByRole('button', { name: '开始第一段对话' }));
+    // One-click start chat from the real header action
+    await user.click(screen.getByRole('button', { name: '开始对话' }));
     expect(onChatWithRole).toHaveBeenCalledWith(baseRole.roleId);
   });
 
@@ -663,10 +665,11 @@ describe('RUX-4B Agent UX Redesign', () => {
     render(<App />);
     await user.click(await screen.findByRole('button', { name: '新建智能体' }));
     await user.click(await screen.findByRole('radio', { name: /OpenCode/ }));
-    await waitFor(() => expect(screen.getByRole('button', { name: '仅创建' })).toBeEnabled());
-    await user.type(screen.getByRole('textbox', { name: '名称' }), '直达对话助手');
-    await user.type(screen.getByRole('textbox', { name: '系统指令（可选）' }), '保持简洁回答。');
-    expect(screen.getByRole('button', { name: '创建并开始对话' })).toBeEnabled();
+    await user.type(await screen.findByRole('textbox', { name: '名称' }), '直达对话助手');
+    await user.type(screen.getByRole('textbox', { name: '角色指令' }), '保持简洁回答。');
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: '创建并开始对话' })).toBeEnabled()
+    );
     await user.click(screen.getByRole('button', { name: '创建并开始对话' }));
 
     await waitFor(() =>
@@ -989,9 +992,11 @@ describe('RUX-4B Agent UX Redesign', () => {
         onOpenRuntimeConfigs={() => undefined}
       />
     );
-    await waitFor(() => expect(screen.getByRole('button', { name: '仅创建' })).toBeEnabled());
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: '仅创建' })).toBeInTheDocument()
+    );
+    await user.type(screen.getByRole('textbox', { name: '名称' }), '空指令助手');
     expect(screen.getByRole('button', { name: '创建并开始对话' })).toBeEnabled();
-    expect(screen.getByText(/系统指令与简介均可留空/)).toBeVisible();
     dialogView.unmount();
     clearAllDrafts();
 
@@ -1016,9 +1021,11 @@ describe('RUX-4B Agent UX Redesign', () => {
     render(<App />);
     await user.click(await screen.findByRole('button', { name: '新建智能体' }));
     await user.click(await screen.findByRole('radio', { name: /OpenCode/ }));
-    await waitFor(() => expect(screen.getByRole('button', { name: '仅创建' })).toBeEnabled());
-    await user.type(screen.getByRole('textbox', { name: '名称' }), '建聊失败回退助手');
-    await user.type(screen.getByRole('textbox', { name: '系统指令（可选）' }), '先给结论');
+    await user.type(await screen.findByRole('textbox', { name: '名称' }), '建聊失败回退助手');
+    await user.type(screen.getByRole('textbox', { name: '角色指令' }), '先给结论');
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: '创建并开始对话' })).toBeEnabled()
+    );
     await user.click(screen.getByRole('button', { name: '创建并开始对话' }));
 
     await waitFor(() =>

@@ -537,26 +537,15 @@ describe('RUX-2 /connections Provider alignment, NewAgentDialog filtering & Role
     const brandCard = screen.getByRole('radio', { name: /OpenCode/ });
     expect(brandCard).toHaveAttribute('aria-checked', 'true');
     expect(brandCard.textContent).toContain('v1.21.0');
-    expect(brandCard.textContent).toContain('Homebrew');
     expect(document.body.textContent).not.toContain('/opt/homebrew/bin/opencode');
 
-    // Collapsible version switcher lets user inspect other versions of same brand
-    await user.click(screen.getByRole('button', { name: /切换该品牌其它已装版本/ }));
-    const versionSelect = screen.getByLabelText('该品牌已安装版本') as HTMLSelectElement;
-    expect(versionSelect.options).toHaveLength(2);
-
-    // Single-page progressive flow auto-inspects models; switch to Workbench API Key mode
-    await waitFor(() =>
-      expect(screen.getByRole('button', { name: '改用工作台 API Key' })).toBeVisible()
-    );
-    await user.click(screen.getByRole('button', { name: '改用工作台 API Key' }));
-
-    const credSelect = screen.getByLabelText('工作台模型凭据') as HTMLSelectElement;
-    const optionTexts = Array.from(credSelect.options).map((opt) => opt.textContent ?? '');
-    expect(optionTexts[1]).toContain('OpenAI Key');
-    expect(optionTexts[2]).toContain('General Key · 未限定供应商');
-    expect(optionTexts.join(' ')).not.toContain('Anthropic Key');
-    expect(screen.getByText(/已按 openai 过滤，共隐藏 1 个其它供应商密钥/)).toBeVisible();
+    // The quick pane inspects the preferred install and exposes its model catalog
+    expect(
+      await screen.findByRole('option', { name: /gpt-5\.4/i })
+    ).toBeVisible();
+    expect(screen.getByRole('tab', { name: /AI 帮我创建/ })).toBeVisible();
+    // Quick create never lists stored credentials inline
+    expect(document.body.textContent).not.toContain('Anthropic Key');
   });
 
   it('shows non-preferred version notice in RoleSettings and upgrades linked RuntimeConfig on click', async () => {

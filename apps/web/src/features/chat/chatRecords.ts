@@ -933,6 +933,56 @@ export interface RoleSwitchRecordMatch {
   readonly revision: number;
 }
 
+export type RuntimeHandoffReason =
+  | 'runtime_switched'
+  | 'role_switched'
+  | 'native_session_lost'
+  | string;
+
+export interface RuntimeHandoffInfo {
+  readonly record: ChatRecord;
+  readonly sequence: number;
+  readonly createdAt: string;
+  readonly reason: RuntimeHandoffReason;
+  readonly fromRuntimeId?: string;
+  readonly toRuntimeId?: string;
+  readonly handoffId?: string;
+}
+
+/**
+ * Parse the backend's `chat.runtime_handoff` marker. These records are only a
+ * quiet divider in the conversation; unknown reason codes are still rendered
+ * without guessing a runtime name.
+ */
+export function parseRuntimeHandoff(record: ChatRecord): RuntimeHandoffInfo | undefined {
+  if (record.kind !== 'chat.runtime_handoff') return undefined;
+  const data = recordData(record);
+  const reason =
+    typeof data.reason === 'string' && data.reason !== '' ? data.reason : 'runtime_switched';
+  return {
+    record,
+    sequence: record.sequence,
+    createdAt: record.createdAt,
+    reason,
+    ...(typeof data.fromRuntimeId === 'string' ? { fromRuntimeId: data.fromRuntimeId } : {}),
+    ...(typeof data.toRuntimeId === 'string' ? { toRuntimeId: data.toRuntimeId } : {}),
+    ...(typeof data.handoffId === 'string' ? { handoffId: data.handoffId } : {})
+  };
+}
+
+export function collectRuntimeHandoffs(
+  records: readonly ChatRecord[],
+  chatId: string
+): readonly RuntimeHandoffInfo[] {
+  const result: RuntimeHandoffInfo[] = [];
+  for (const record of records) {
+    if (record.chatId !== chatId) continue;
+    const parsed = parseRuntimeHandoff(record);
+    if (parsed !== undefined) result.push(parsed);
+  }
+  return result.sort((left, right) => left.sequence - right.sequence);
+}
+
 /**
  * Exact `chat.role_switched` projection for read-only reconciliation. A target
  * roleId match alone is never accepted: the operation id, chat, both role ids

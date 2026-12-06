@@ -124,12 +124,19 @@ describe('role route object ownership', () => {
     window.history.replaceState({}, '', '/roles/role-b?view=settings');
     api.getRole.mockResolvedValue(roleB);
     render(<RoleDetailPage roleId={roleB.roleId} {...props} />);
-    expect(await screen.findByText('有效设置')).toBeVisible();
+    expect(await screen.findByRole('heading', { name: '基本信息' })).toBeVisible();
     window.history.replaceState({}, '', '/roles/role-b');
     act(() => {
       window.dispatchEvent(new Event('workbench:navigate'));
     });
-    await waitFor(() => expect(screen.getByRole('heading', { name: '最近对话' })).toBeVisible());
-    expect(screen.queryByText('有效设置')).not.toBeInTheDocument();
+    await waitFor(() =>
+      expect(screen.getByRole('tab', { name: /通用与模型/ })).toHaveAttribute(
+        'aria-selected',
+        'true'
+      )
+    );
+    expect(
+      screen.queryByRole('tab', { name: /角色指令/, selected: true })
+    ).not.toBeInTheDocument();
   });
 });

@@ -14,7 +14,7 @@ export function RuntimeBrandIcon({
   size = 20,
   className = ''
 }: RuntimeBrandIconProps) {
-  const uri = brandIconDataUri(brand);
+  const uri = brandIconDataUri(brand, undefined, kind);
   if (uri !== null) {
     return (
       <span

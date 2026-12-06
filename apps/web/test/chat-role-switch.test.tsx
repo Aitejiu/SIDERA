@@ -240,10 +240,11 @@ describe('first-turn role switch', () => {
     expect(screen.getByRole('dialog', { name: '更换智能体' })).toBeVisible();
     expect(screen.getAllByText('角色 A').length).toBeGreaterThan(0);
     expect(screen.getByRole('radio', { name: /角色 B/ })).toBeEnabled();
-    expect(screen.queryByRole('radio', { name: /角色 C/ })).not.toBeInTheDocument();
+    expect(screen.getByRole('radio', { name: /角色 C/ })).toBeEnabled();
+    expect(screen.getByText('跨 Runtime · 自动衔接历史')).toBeVisible();
     expect(screen.queryByRole('radio', { name: /角色 D/ })).not.toBeInTheDocument();
     expect(screen.queryByRole('radio', { name: /角色 E/ })).not.toBeInTheDocument();
-    expect(screen.getByText(/3 个角色因归档、不可运行或不同运行安装不可选/)).toBeVisible();
+    expect(screen.getByText(/2 个智能体因归档或不可运行不可选/)).toBeVisible();
     expect(screen.getByText(/清除本对话的模型\/思考覆盖/)).toBeVisible();
     expect(switchSpy).not.toHaveBeenCalled();
     expect(screen.getByRole('button', { name: '确认更换' })).toBeDisabled();
@@ -1046,12 +1047,30 @@ describe('first-turn role switch', () => {
         updatedAt: at
       }
     ]);
-    expect(used.allowed).toBe(false);
-    expect(used.reason).toContain('已有消息');
+    expect(used.allowed).toBe(true);
 
-    const cross = roleSwitchEligibility(chatA, roleA, [roleA, roleB, roleC], configs, []);
-    expect(cross.candidates.map((candidate) => candidate.roleId)).toEqual([roleBId]);
-    expect(cross.filteredCount).toBe(1);
+    const pending = roleSwitchEligibility(chatA, roleA, [roleA, roleB], configs, [
+      {
+        inputId: 'pending-input',
+        chatId,
+        kind: 'message',
+        text: '还在运行',
+        status: 'running',
+        queueOrder: 1,
+        revision: 1,
+        createdAt: at,
+        updatedAt: at
+      }
+    ]);
+    expect(pending.allowed).toBe(false);
+    expect(pending.reason).toContain('未完成的消息');
+
+    const cross = roleSwitchEligibility(chatA, roleA, [roleA, roleB, roleC, roleD, roleE], configs, []);
+    expect(cross.candidates.map((candidate) => candidate.roleId)).toEqual([
+      roleBId,
+      roleCId
+    ]);
+    expect(cross.filteredCount).toBe(2);
   });
 
   it('replays the exact original tuple once without allocating a new operation id', async () => {

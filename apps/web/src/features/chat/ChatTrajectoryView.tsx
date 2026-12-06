@@ -34,12 +34,15 @@ import { OpenInAppButton } from './OpenInAppButton.js';
 import type { TurnDiffReviewRequest } from './TurnChangesCard.js';
 import { UnifiedDiffView } from './UnifiedDiffView.js';
 import type { ChatTurn } from './chatRecords.js';
+import { collectRuntimeHandoffs } from './chatRecords.js';
 import { applyExecutionSnapshot, type TracePreview } from './trace.js';
+import { runtimeDisplayName } from '../runtimes/runtimeCatalog.js';
 import type {
   ChatRecord,
   ChatTurnChangesSummary,
   ChatTurnSnapshot,
-  ExecutionSnapshot
+  ExecutionSnapshot,
+  RuntimeInstallation
 } from './types.js';
 
 export type TrajectoryCategory =
@@ -62,7 +65,7 @@ export type TrajectoryEventStatus =
 
 type TrajectoryFilter = 'all' | 'tools' | 'files' | 'thoughts';
 
-type TrajectoryGroupKind = 'turn' | 'command' | 'system';
+type TrajectoryGroupKind = 'turn' | 'command' | 'system' | 'handoff';
 
 type InspectorMode = 'overview' | 'patch' | 'json';
 
@@ -125,6 +128,7 @@ interface ChatTrajectoryViewProps {
   readonly turns: readonly ChatTurn[];
   readonly records: readonly ChatRecord[];
   readonly executionModels: Readonly<Record<string, ExecutionSnapshot>>;
+  readonly runtimes?: readonly RuntimeInstallation[];
   readonly isStreaming?: boolean;
   readonly onOpenDiffInDrawer: (request: TurnDiffReviewRequest) => void;
 }
@@ -466,6 +470,7 @@ export function ChatTrajectoryView({
   turns,
   records,
   executionModels,
+  runtimes = [],
   onOpenDiffInDrawer
 }: ChatTrajectoryViewProps) {
   const [categoryFilter, setCategoryFilter] = useState<TrajectoryFilter>('all');
@@ -1077,6 +1082,46 @@ export function ChatTrajectoryView({
       });
     }
 
+    for (const handoff of collectRuntimeHandoffs(records, chatId)) {
+      const targetRuntime =
+        handoff.toRuntimeId === undefined
+          ? undefined
+          : runtimes.find((runtime) => runtime.runtimeId === handoff.toRuntimeId);
+      const targetLabel =
+        targetRuntime === undefined
+          ? '新的运行环境'
+          : runtimeDisplayName(targetRuntime.kind, targetRuntime.brand);
+      const title =
+        handoff.reason === 'native_session_lost'
+          ? '原 CLI 会话缓存已过期，已从工作台历史自动恢复上下文'
+          : `已切换至 ${targetLabel} · 已自动衔接前序对话`;
+      groups.push({
+        turnNumber: groups.length + 1,
+        inputId: `handoff:${handoff.sequence}`,
+        executionId: null,
+        title,
+        status: 'completed',
+        statusLabel: '已衔接',
+        startIso: handoff.createdAt,
+        endIso: null,
+        durationMs: null,
+        timeKind: 'recorded_at',
+        modelLabel: '',
+        snapshot: undefined,
+        events: [],
+        groupKind: 'handoff'
+      });
+    }
+
+    groups.sort((left, right) => {
+      const leftMs = parseTimeMs(left.startIso);
+      const rightMs = parseTimeMs(right.startIso);
+      if (leftMs === null && rightMs === null) return 0;
+      if (leftMs === null) return 1;
+      if (rightMs === null) return -1;
+      return leftMs - rightMs;
+    });
+
     return groups;
   }, [
     turns,
@@ -1086,7 +1131,9 @@ export function ChatTrajectoryView({
     compactionRecords,
     roleName,
     directory,
-    records
+    records,
+    chatId,
+    runtimes
   ]);
 
   const allEvents = useMemo(
@@ -1128,7 +1175,12 @@ export function ChatTrajectoryView({
           return true;
         })
       }))
-      .filter((group) => group.events.length > 0);
+      .filter((group) =>
+        group.groupKind === 'handoff'
+          ? categoryFilter === 'all' &&
+            (normalizedQuery === '' || group.title.toLowerCase().includes(normalizedQuery))
+          : group.events.length > 0
+      );
   }, [turnGroups, categoryFilter, searchQuery, showSystemEvents]);
 
   const visibleEvents = useMemo(
@@ -1443,7 +1495,10 @@ export function ChatTrajectoryView({
   ]);
 
   const hasControlRecords = records.some(
-    (record) => record.kind === 'local_command' || record.kind === 'chat.role_switched'
+    (record) =>
+      record.kind === 'local_command' ||
+      record.kind === 'chat.role_switched' ||
+      record.kind === 'chat.runtime_handoff'
   );
   if (turns.length === 0 && compactionRecords.length === 0 && !hasControlRecords) {
     return (
@@ -1626,6 +1681,19 @@ export function ChatTrajectoryView({
               </div>
             ) : (
               filteredTurnGroups.map((group) => {
+                if (group.groupKind === 'handoff') {
+                  return (
+                    <div
+                      key={group.inputId}
+                      className="trajectory-handoff"
+                      role="separator"
+                      aria-label={group.title}
+                    >
+                      <span>{group.title}</span>
+                    </div>
+                  );
+                }
+
                 if (group.groupKind === 'command') {
                   return (
                     <div key={group.inputId} className="trajectory-command-group">
