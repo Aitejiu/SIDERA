@@ -6197,33 +6197,17 @@
   white-space: nowrap;
 }
 
-.trajectory-turn__status--failed {
-  color: var(--blocked);
-  font-weight: 600;
-}
-
-.trajectory-turn__status--in_progress {
-  color: var(--dispatch);
-  font-weight: 600;
-}
-
-.trajectory-turn__status--interrupted,
-.trajectory-turn__status--unknown {
-  color: var(--attention);
-  font-weight: 600;
-}
-
 .trajectory-event-list {
   position: relative;
   margin: 0;
-  padding: 0 0 0 22px;
+  padding: 0 0 0 20px;
   list-style: none;
 }
 
 .trajectory-event-list::before {
   content: "";
   position: absolute;
-  left: 7px;
+  left: 7.5px;
   top: 4px;
   bottom: 4px;
   width: 1px;
@@ -6236,7 +6220,7 @@
   align-items: flex-start;
   gap: 10px;
   width: 100%;
-  padding: 7px 8px 7px 0;
+  padding: 7px 8px;
   border: 0;
   border-radius: var(--radius-sm);
   background: transparent;
@@ -6256,7 +6240,7 @@
 
 .trajectory-event-row__icon {
   position: absolute;
-  left: -21px;
+  left: -20px;
   top: 7px;
   z-index: 1;
   display: grid;
@@ -6557,25 +6541,34 @@
 }
 
 .trajectory-inspector__meta-line {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: start;
   gap: 6px;
   padding: 10px 0 2px;
   color: var(--muted);
   font-size: 12px;
 }
 
-.trajectory-inspector__meta-line .mono {
+.trajectory-inspector__meta-line > svg {
+  margin-top: 2px;
+}
+
+.trajectory-inspector__meta-line > .mono {
+  min-width: 0;
   overflow-wrap: anywhere;
 }
 
 .trajectory-inspector__path {
+  grid-column: 2;
+  justify-self: start;
+  min-width: 0;
   padding: 1px 5px;
   border-radius: var(--radius-sm);
   background: var(--inset);
   font-family: var(--font-mono);
   font-size: 12px;
+  overflow-wrap: anywhere;
 }
 
 .trajectory-inspector__section {
@@ -6615,6 +6608,22 @@
   padding: 14px 0;
   color: var(--muted);
   font-size: 13px;
+}
+
+.trajectory-inspector__note {
+  margin: 0;
+  padding: 4px 0;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 19px;
+}
+
+.trajectory-inspector__note code {
+  font-size: 12px;
+}
+
+.trajectory-inspector .diff-table {
+  font-size: 12px;
 }
 
 .trajectory-inspector__diff-actions {
@@ -6733,7 +6742,8 @@
     grid-template-columns: minmax(0, 1fr) auto;
     grid-template-areas:
       "summary toggle"
-      "segment search";
+      "segment segment"
+      "search search";
     gap: 8px;
     height: auto;
     min-height: 0;
@@ -6764,12 +6774,13 @@
   }
 
   .trajectory-segment__tab {
-    flex: 0 0 auto;
+    flex: 1 1 0;
     min-width: 0;
     min-height: 30px;
-    padding: 0 5px;
+    padding: 0 4px;
     overflow: hidden;
     font-size: 12px;
+    text-align: center;
     text-overflow: ellipsis;
   }
 
@@ -6779,9 +6790,9 @@
 
   .trajectory-search {
     grid-area: search;
-    min-width: 100px;
-    max-width: 100px;
-    width: 100px;
+    width: 100%;
+    min-width: 0;
+    max-width: none;
   }
 
   .trajectory-system-toggle {

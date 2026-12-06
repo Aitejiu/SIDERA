@@ -12,7 +12,6 @@ import {
   ArrowLeft,
   ArrowUpRight,
   Bot,
-  Braces,
   Clock,
   FileDiff,
   FolderGit2,
@@ -84,7 +83,6 @@ interface TrajectoryEventItem {
   readonly endIso: string | null;
   readonly durationMs: number | null;
   readonly timeKind: TrajectoryTimeKind;
-  readonly isSingleTimestamp: boolean;
   readonly workspaceDirectoryChanged: boolean;
   readonly targetPath: string | null;
   readonly inputPreview: TracePreview | null;
@@ -114,8 +112,6 @@ interface TrajectoryTurnGroup {
   readonly durationMs: number | null;
   readonly timeKind: TrajectoryTimeKind;
   readonly modelLabel: string;
-  readonly tokenLabel: string;
-  readonly contextLabel: string;
   readonly snapshot: ExecutionSnapshot | undefined;
   readonly events: readonly TrajectoryEventItem[];
   readonly groupKind: TrajectoryGroupKind;
@@ -129,7 +125,7 @@ interface ChatTrajectoryViewProps {
   readonly turns: readonly ChatTurn[];
   readonly records: readonly ChatRecord[];
   readonly executionModels: Readonly<Record<string, ExecutionSnapshot>>;
-  readonly isStreaming: boolean;
+  readonly isStreaming?: boolean;
   readonly onOpenDiffInDrawer: (request: TurnDiffReviewRequest) => void;
 }
 
@@ -169,12 +165,12 @@ function useNarrowTrajectoryViewport(): boolean {
       );
     };
     update();
-    query?.addEventListener?.('change', update);
+    if (query !== null) {
+      query.addEventListener?.('change', update);
+      return () => query.removeEventListener?.('change', update);
+    }
     window.addEventListener('resize', update);
-    return () => {
-      query?.removeEventListener?.('change', update);
-      window.removeEventListener('resize', update);
-    };
+    return () => window.removeEventListener('resize', update);
   }, []);
 
   return isNarrow;
@@ -397,28 +393,6 @@ function terminalStateFromSnapshot(
   return TERMINAL_SNAPSHOT_STATES.has(snapshot.state) ? snapshot.state : null;
 }
 
-function usageContextFromRecords(
-  records: readonly ChatRecord[]
-): { readonly tokens: number; readonly window: number } | null {
-  for (let index = records.length - 1; index >= 0; index -= 1) {
-    const record = records[index]!;
-    if (record.kind !== 'usage') continue;
-    const data = asRecord(record.data);
-    const tokens = data?.contextTokens;
-    const window = data?.contextWindow;
-    if (
-      typeof tokens === 'number' &&
-      Number.isFinite(tokens) &&
-      typeof window === 'number' &&
-      Number.isFinite(window) &&
-      window > 0
-    ) {
-      return { tokens, window };
-    }
-  }
-  return null;
-}
-
 function formatModelLabel(
   model: ExecutionSnapshot['requestedModel'] | undefined
 ): string {
@@ -492,7 +466,6 @@ export function ChatTrajectoryView({
   turns,
   records,
   executionModels,
-  isStreaming,
   onOpenDiffInDrawer
 }: ChatTrajectoryViewProps) {
   const [categoryFilter, setCategoryFilter] = useState<TrajectoryFilter>('all');
@@ -508,6 +481,7 @@ export function ChatTrajectoryView({
   const [snapshotErrors, setSnapshotErrors] = useState<Readonly<Record<string, string>>>({});
   const isNarrow = useNarrowTrajectoryViewport();
   const [mobileDetailOpen, setMobileDetailOpen] = useState(false);
+  const mobileBackButtonRef = useRef<HTMLButtonElement | null>(null);
   const eventRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
   const restoreMobileDetailFocusRef = useRef(false);
   const activeChatRef = useRef(chatId);
@@ -581,21 +555,12 @@ export function ChatTrajectoryView({
       const turnEndIso = turnSpan?.endIso ?? null;
       const turnDurationMs = turnSpan?.durationMs ?? null;
       const turnTimeKind = timeKindFor(turnDurationMs, turnStartIso);
-      const terminalRecord = [...execRecords].reverse().find((r) => r.kind === 'terminal');
-      const usage = traceView?.usage;
       const model =
         snapshot?.reportedModel ??
         snapshot?.requestedModel ??
         traceView?.reportedModel ??
         traceView?.requestedModel;
       const modelLabel = formatModelLabel(model);
-      const tokenLabel = usage?.tokens
-        ? `入 ${formatUsageNumber(usage.tokens.input)} / 出 ${formatUsageNumber(usage.tokens.output)}`
-        : 'Token 未提供';
-      const contextUsage = usageContextFromRecords(execRecords);
-      const contextLabel = contextUsage
-        ? `${Math.round((contextUsage.tokens / contextUsage.window) * 100)}%`
-        : '未知';
 
       const trimmedInput = turn.input.text.trim();
       const inputRecords = records.filter((record) => {
@@ -631,7 +596,6 @@ export function ChatTrajectoryView({
         endIso: null,
         durationMs: null,
         timeKind: timeKindFor(null, inputTimeIso),
-        isSingleTimestamp: true,
         workspaceDirectoryChanged,
         targetPath: null,
         inputPreview: null,
@@ -672,7 +636,6 @@ export function ChatTrajectoryView({
             endIso: reasoningSpan?.endIso ?? null,
             durationMs: reasoningDurationMs,
             timeKind: timeKindFor(reasoningDurationMs, reasoningStartIso),
-            isSingleTimestamp: reasoningDurationMs === null,
             workspaceDirectoryChanged,
             targetPath: null,
             inputPreview: null,
@@ -754,7 +717,6 @@ export function ChatTrajectoryView({
               endIso: toolEndIso,
               durationMs: toolDurationMs,
               timeKind: timeKindFor(toolDurationMs, toolStartIso),
-              isSingleTimestamp: toolDurationMs === null,
               workspaceDirectoryChanged,
               targetPath: validTarget,
               inputPreview: tool.input,
@@ -812,7 +774,6 @@ export function ChatTrajectoryView({
               endIso: null,
               durationMs: null,
               timeKind: timeKindFor(null, systemStartIso),
-              isSingleTimestamp: true,
               workspaceDirectoryChanged,
               targetPath: null,
               inputPreview: null,
@@ -859,7 +820,6 @@ export function ChatTrajectoryView({
             endIso: null,
             durationMs: null,
             timeKind: timeKindFor(null, summaryStartIso),
-            isSingleTimestamp: true,
             workspaceDirectoryChanged,
             targetPath: summary.files[0]?.file ?? null,
             inputPreview: null,
@@ -916,7 +876,6 @@ export function ChatTrajectoryView({
             endIso: assistantSpan?.endIso ?? null,
             durationMs: assistantDurationMs,
             timeKind: timeKindFor(assistantDurationMs, assistantStartIso),
-            isSingleTimestamp: assistantDurationMs === null,
             workspaceDirectoryChanged,
             targetPath: null,
             inputPreview: null,
@@ -965,7 +924,6 @@ export function ChatTrajectoryView({
             endIso: null,
             durationMs: null,
             timeKind: timeKindFor(null, comp.createdAt),
-            isSingleTimestamp: true,
             workspaceDirectoryChanged,
             targetPath: null,
             inputPreview: null,
@@ -997,8 +955,6 @@ export function ChatTrajectoryView({
         durationMs: turnDurationMs,
         timeKind: turnTimeKind,
         modelLabel,
-        tokenLabel,
-        contextLabel,
         snapshot,
         events,
         groupKind: isDirectoryCommand ? 'command' : 'turn'
@@ -1020,8 +976,6 @@ export function ChatTrajectoryView({
         durationMs: null,
         timeKind: 'recorded_at',
         modelLabel: '模型未核验',
-        tokenLabel: 'Token 未提供',
-        contextLabel: '上下文未知',
         snapshot: undefined,
         events: unplaced.map((comp) => ({
           id: `record:${comp.sequence}:${comp.kind}`,
@@ -1039,7 +993,6 @@ export function ChatTrajectoryView({
           endIso: null,
           durationMs: null,
           timeKind: timeKindFor(null, comp.createdAt),
-          isSingleTimestamp: true,
           workspaceDirectoryChanged: false,
           targetPath: null,
           inputPreview: null,
@@ -1077,8 +1030,6 @@ export function ChatTrajectoryView({
         durationMs: null,
         timeKind: 'recorded_at',
         modelLabel: '模型未核验',
-        tokenLabel: 'Token 未提供',
-        contextLabel: '上下文未知',
         snapshot: undefined,
         events: controlRecords.map((record) => {
           const data = asRecord(record.data);
@@ -1105,7 +1056,6 @@ export function ChatTrajectoryView({
             endIso: null,
             durationMs: null,
             timeKind: timeKindFor(null, startIso),
-            isSingleTimestamp: true,
             workspaceDirectoryChanged: false,
             targetPath: null,
             inputPreview: null,
@@ -1194,9 +1144,6 @@ export function ChatTrajectoryView({
   // Metrics & Token aggregation (strictly honest: never fabricate missing values)
   const metrics = useMemo(() => {
     let toolTotal = 0;
-    let toolCompleted = 0;
-    let toolFailed = 0;
-    let toolActive = 0;
     let inputTokensTotal = 0;
     let outputTokensTotal = 0;
     let hasKnownUsage = false;
@@ -1204,9 +1151,6 @@ export function ChatTrajectoryView({
     for (const event of allEvents) {
       if (event.category === 'tool_call') {
         toolTotal += 1;
-        if (event.status === 'completed') toolCompleted += 1;
-        else if (event.status === 'failed') toolFailed += 1;
-        else if (event.status === 'in_progress') toolActive += 1;
       }
     }
 
@@ -1314,15 +1258,11 @@ export function ChatTrajectoryView({
     return {
       turnCount: turnGroups.filter((group) => group.groupKind === 'turn').length,
       toolTotal,
-      toolCompleted,
-      toolFailed,
-      toolActive,
       changedFilesCount,
       changedFilesApproximate,
       totalAdditions,
       totalDeletions,
       failureCount,
-      compactionCount: compactionRecords.filter((r) => r.kind === 'chat.compacted').length,
       hasKnownUsage,
       inputTokensTotal,
       outputTokensTotal
@@ -1336,8 +1276,8 @@ export function ChatTrajectoryView({
     compactionRecords
   ]);
 
-  const handleSelectEvent = useCallback(
-    (eventId: string) => {
+  const selectEvent = useCallback(
+    (eventId: string, openMobileDetail: boolean) => {
       setSelectedEventId(eventId);
       const event = allEvents.find((item) => item.id === eventId);
       if (event) {
@@ -1353,7 +1293,7 @@ export function ChatTrajectoryView({
             : 'overview'
         );
       }
-      if (isNarrow) {
+      if (openMobileDetail && isNarrow) {
         setMobileDetailOpen(true);
       }
       window.requestAnimationFrame(() => {
@@ -1361,6 +1301,11 @@ export function ChatTrajectoryView({
       });
     },
     [allEvents, isNarrow]
+  );
+
+  const handleSelectEvent = useCallback(
+    (eventId: string) => selectEvent(eventId, true),
+    [selectEvent]
   );
 
   const closeMobileDetail = useCallback(() => {
@@ -1375,13 +1320,30 @@ export function ChatTrajectoryView({
   useEffect(() => {
     if (!mobileDetailOpen) return;
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape') return;
+      if (event.key !== 'Escape' || event.defaultPrevented) return;
+      const active = document.activeElement;
+      if (
+        active instanceof Element &&
+        active.closest(
+          '[role="dialog"], [role="menu"], [data-open-in-app-menu="true"]'
+        )
+      ) {
+        return;
+      }
       event.preventDefault();
       closeMobileDetail();
     };
     document.addEventListener('keydown', onKeyDown);
     return () => document.removeEventListener('keydown', onKeyDown);
   }, [mobileDetailOpen, closeMobileDetail]);
+
+  useEffect(() => {
+    if (!isNarrow || !mobileDetailOpen) return;
+    const frame = window.requestAnimationFrame(() => {
+      mobileBackButtonRef.current?.focus();
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [isNarrow, mobileDetailOpen]);
 
   useEffect(() => {
     if (mobileDetailOpen || !restoreMobileDetailFocusRef.current) return;
@@ -1410,15 +1372,11 @@ export function ChatTrajectoryView({
               : (currentIndex - 1 + visibleEvents.length) % visibleEvents.length;
       const next = visibleEvents[nextIndex];
       if (next === undefined) return;
-      handleSelectEvent(next.id);
+      selectEvent(next.id, false);
       window.requestAnimationFrame(() => eventRefs.current.get(next.id)?.focus());
     },
-    [selectedEvent, visibleEvents, handleSelectEvent]
+    [selectedEvent, visibleEvents, selectEvent]
   );
-
-  const expandAll = () => setCollapsedTurns(new Set());
-  const collapseAll = () =>
-    setCollapsedTurns(new Set(filteredTurnGroups.map((group) => group.inputId)));
 
   const loadSnapshotForExecution = useCallback(
     async (executionId: string, force = false) => {
@@ -1467,13 +1425,7 @@ export function ChatTrajectoryView({
   useEffect(() => {
     const event = selectedEvent;
     if (!event?.executionId) return;
-    const needsPatch =
-      event.category === 'file_change' ||
-      event.fileSummary?.source === 'authoritative';
-    if (!needsPatch) return;
-    if (event.fileSummary !== null && event.fileSummary.source !== 'authoritative') {
-      return;
-    }
+    if (event.fileSummary?.source !== 'authoritative') return;
     if (snapshotsByExecution[event.executionId] !== undefined) return;
     if (
       snapshotLoadingId === event.executionId ||
@@ -1627,7 +1579,7 @@ export function ChatTrajectoryView({
             <input
               type="search"
               aria-label="搜索轨迹事件"
-              placeholder="搜索工具名、路径、内容…"
+              placeholder="搜索事件或路径…"
               value={searchQuery}
               spellCheck={false}
               onChange={(event) => setSearchQuery(event.target.value)}
@@ -1697,6 +1649,14 @@ export function ChatTrajectoryView({
                             <span className="trajectory-command-row__title">
                               {event.title}
                             </span>
+                            {event.status !== 'completed' ? (
+                              <span
+                                className={`trajectory-status trajectory-status--${event.status}`}
+                              >
+                                {statusPillIcon(event.status)}
+                                <span>{event.statusLabel}</span>
+                              </span>
+                            ) : null}
                             <span className="trajectory-command-row__time tabular-nums">
                               {eventTimeLabel(event)}
                             </span>
@@ -1742,7 +1702,7 @@ export function ChatTrajectoryView({
                       <span className="trajectory-turn__meta tabular-nums">
                         {showStatus ? (
                           <span
-                            className={`trajectory-turn__status trajectory-status--${group.status}`}
+                            className={`trajectory-status trajectory-status--${group.status}`}
                           >
                             {group.statusLabel}
                           </span>
@@ -1788,6 +1748,7 @@ export function ChatTrajectoryView({
                 {isNarrow ? (
                   <button
                     type="button"
+                    ref={mobileBackButtonRef}
                     className="trajectory-inspector__back"
                     onClick={closeMobileDetail}
                   >
@@ -1873,6 +1834,17 @@ export function ChatTrajectoryView({
                   ))}
                 </div>
 
+                {inspectorMode !== 'json' &&
+                selectedEvent.workspaceDirectoryChanged &&
+                selectedEventTouchesWorkspaceFile ? (
+                  <p className="trajectory-inspector__notice" role="status">
+                    <AlertCircle size={13} aria-hidden="true" />
+                    <span>
+                      工作区目录已变更，无法在当前目录打开历史轮次文件；仅展示历史快照补丁。
+                    </span>
+                  </p>
+                ) : null}
+
                 {inspectorMode === 'json' ? (
                   <div className="trajectory-inspector__json-wrap">
                     <div className="trajectory-inspector__section-head">
@@ -1899,39 +1871,36 @@ export function ChatTrajectoryView({
                           {selectedEvent.executionId &&
                           selectedEvent.fileSummary.source === 'authoritative' ? (
                             <div className="trajectory-inspector__diff-actions">
-                              <button
-                                type="button"
-                                className="quiet-button"
-                                onClick={() => {
-                                  if (!selectedEvent.executionId) return;
-                                  if (
-                                    snapshotErrors[selectedEvent.executionId] !==
-                                    undefined
-                                  ) {
+                              {selectedSnapshot?.status !== 'ready' ? (
+                                <button
+                                  type="button"
+                                  className="quiet-button"
+                                  onClick={() => {
+                                    if (!selectedEvent.executionId) return;
+                                    const force =
+                                      snapshotErrors[
+                                        selectedEvent.executionId
+                                      ] !== undefined ||
+                                      selectedSnapshot !== undefined;
                                     void loadSnapshotForExecution(
                                       selectedEvent.executionId,
-                                      true
+                                      force
                                     );
-                                    return;
+                                  }}
+                                  disabled={
+                                    snapshotLoadingId === selectedEvent.executionId
                                   }
-                                  void loadSnapshotForExecution(
-                                    selectedEvent.executionId
-                                  );
-                                }}
-                                disabled={
-                                  snapshotLoadingId === selectedEvent.executionId ||
-                                  selectedSnapshot?.status === 'ready'
-                                }
-                              >
-                                {snapshotLoadingId === selectedEvent.executionId
-                                  ? '加载补丁中…'
-                                  : selectedSnapshot?.status === 'ready'
-                                    ? '已加载补丁'
+                                >
+                                  {snapshotLoadingId === selectedEvent.executionId
+                                    ? '加载补丁中…'
                                     : snapshotErrors[selectedEvent.executionId] !==
                                         undefined
                                       ? '重试读取补丁'
-                                      : '加载本轮补丁'}
-                              </button>
+                                      : selectedSnapshot !== undefined
+                                        ? '重新读取补丁'
+                                        : '加载本轮补丁'}
+                                </button>
+                              ) : null}
                               <button
                                 type="button"
                                 className="quiet-button"
@@ -1997,25 +1966,25 @@ export function ChatTrajectoryView({
 
                         {selectedEvent.executionId &&
                         snapshotErrors[selectedEvent.executionId] ? (
-                          <p className="trace-note" role="status">
+                          <p className="trajectory-inspector__note" role="status">
                             {snapshotErrors[selectedEvent.executionId]}
                           </p>
                         ) : null}
                         {selectedSnapshot && selectedSnapshot.status !== 'ready' ? (
-                          <p className="trace-note" role="status">
+                          <p className="trajectory-inspector__note" role="status">
                             当前执行快照暂不可用（{selectedSnapshot.reasonCode}）。
                           </p>
                         ) : null}
                         {selectedSnapshot?.status === 'ready' &&
                         (selectedSnapshot.truncated ||
                           selectedSnapshotFile?.patchStatus === 'truncated') ? (
-                          <p className="trace-note" role="status">
+                          <p className="trajectory-inspector__note" role="status">
                             补丁内容过长已截断，完整变更请在本地编辑器查看。
                           </p>
                         ) : null}
                         {selectedSnapshot?.status === 'ready' &&
                         selectedSnapshotFile?.patchStatus === 'omitted' ? (
-                          <p className="trace-note" role="status">
+                          <p className="trajectory-inspector__note" role="status">
                             补丁正文已省略（二进制文件或超过单轮快照上限）。
                           </p>
                         ) : null}
@@ -2060,16 +2029,6 @@ export function ChatTrajectoryView({
                           </code>
                         ) : null}
                       </div>
-                    ) : null}
-
-                    {selectedEvent.workspaceDirectoryChanged &&
-                    selectedEventTouchesWorkspaceFile ? (
-                      <p className="trajectory-inspector__notice" role="status">
-                        <AlertCircle size={13} aria-hidden="true" />
-                        <span>
-                          工作区目录已变更，无法在当前目录打开历史轮次文件；仅展示历史快照补丁。
-                        </span>
-                      </p>
                     ) : null}
 
                     {selectedEvent.fileSummary ? (

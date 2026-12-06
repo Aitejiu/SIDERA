@@ -56,6 +56,13 @@ const SNAPSHOT_READY: ChatTurnSnapshot = {
   truncated: false
 };
 
+const SNAPSHOT_PENDING: ChatTurnSnapshot = {
+  executionId: EXEC_1,
+  source: 'native-turn-snapshot',
+  status: 'pending',
+  reasonCode: 'turn_in_progress'
+};
+
 function fixture(): {
   readonly inputs: ChatInput[];
   readonly records: ChatRecord[];
@@ -96,6 +103,17 @@ function fixture(): {
       revision: 1,
       createdAt: '2026-12-06T10:00:09.000Z',
       updatedAt: '2026-12-06T10:00:10.000Z'
+    },
+    {
+      inputId: 'in-4',
+      chatId: CHAT_ID,
+      kind: 'directory_command',
+      text: '/cd /tmp/denied',
+      status: 'rejected',
+      queueOrder: 4,
+      revision: 1,
+      createdAt: '2026-12-06T10:00:10.000Z',
+      updatedAt: '2026-12-06T10:00:11.000Z'
     }
   ];
 
@@ -245,6 +263,17 @@ function fixture(): {
         text: '/cd /tmp/workspace-next'
       },
       createdAt: '2026-12-06T10:00:09.000Z'
+    },
+    {
+      chatId: CHAT_ID,
+      sequence: 13,
+      kind: 'input.submitted',
+      data: {
+        inputId: 'in-4',
+        kind: 'directory_command',
+        text: '/cd /tmp/denied'
+      },
+      createdAt: '2026-12-06T10:00:10.000Z'
     }
   ];
 
@@ -312,6 +341,14 @@ function stubViewport(width: number) {
   );
 }
 
+function eventRow(name: RegExp): HTMLButtonElement {
+  const row = screen
+    .getAllByRole('button', { name })
+    .find((element) => element.classList.contains('trajectory-event-row'));
+  if (row === undefined) throw new Error(`Trajectory event row not found: ${name}`);
+  return row as HTMLButtonElement;
+}
+
 beforeEach(() => {
   vi.clearAllMocks();
   stubViewport(1440);
@@ -328,15 +365,17 @@ afterEach(() => {
 });
 
 describe('UXR1-M2 trajectory causal stream', () => {
-  it('never shows the directory-change warning for an unbound chat, while a real later /cd keeps the open gate', () => {
+  it('never shows the directory-change warning for an unbound chat, while a real later /cd keeps the open gate', async () => {
     const unbound = renderTrajectory({
       directory: undefined,
       hasWorkspaceDirectory: false
     });
     fireEvent.click(screen.getByRole('button', { name: '文件改动' }));
-    expect(
-      screen.getByRole('button', { name: /本轮改动 2 个文件/ })
-    ).toBeVisible();
+    fireEvent.click(screen.getByRole('button', { name: /本轮改动 2 个文件/ }));
+    expect(await screen.findByRole('tab', { name: '补丁对比' })).toHaveAttribute(
+      'aria-selected',
+      'true'
+    );
     expect(screen.queryByText(/工作区目录已变更/)).toBeNull();
     expect(screen.queryByRole('button', { name: '选择打开方式' })).toBeNull();
     unbound.unmount();
@@ -346,13 +385,16 @@ describe('UXR1-M2 trajectory causal stream', () => {
       hasWorkspaceDirectory: true
     });
     fireEvent.click(screen.getByRole('button', { name: '文件改动' }));
+    fireEvent.click(screen.getByRole('button', { name: /本轮改动 2 个文件/ }));
+    expect(await screen.findByRole('tab', { name: '补丁对比' })).toHaveAttribute(
+      'aria-selected',
+      'true'
+    );
     expect(screen.getByText(/工作区目录已变更/)).toBeVisible();
     expect(screen.queryByRole('button', { name: '选择打开方式' })).toBeNull();
 
     fireEvent.click(screen.getByRole('button', { name: '全部' }));
-    fireEvent.click(
-      screen.getByRole('button', { name: /第 1 轮.*调整轨迹因果时间线/ })
-    );
+    fireEvent.click(eventRow(/调整轨迹因果时间线/));
     expect(screen.queryByText(/工作区目录已变更/)).toBeNull();
   });
 
@@ -379,6 +421,11 @@ describe('UXR1-M2 trajectory causal stream', () => {
     expect(within(ledger).queryByText('执行终止：succeeded')).toBeNull();
     expect(within(ledger).queryByText('已记录')).toBeNull();
     expect(within(ledger).queryByText('已完成')).toBeNull();
+    expect(within(ledger).getByText('已拒绝')).toBeVisible();
+    expect(within(ledger).getByText('目录切换 /cd /tmp/denied')).toBeVisible();
+    expect(
+      ledger.querySelector('.trajectory-turn .trajectory-status--failed')
+    ).not.toBeNull();
 
     fireEvent.click(within(toolbar).getByRole('button', { name: '系统事件' }));
     expect(within(toolbar).getByRole('button', { name: '系统事件' })).toHaveAttribute(
@@ -419,7 +466,31 @@ describe('UXR1-M2 trajectory causal stream', () => {
     );
   });
 
-  it('opens a full-width inspector on 390x844, returns with the back button and restores focus with Escape', async () => {
+  it('forces a fresh snapshot request when the auto-loaded snapshot is not ready', async () => {
+    api.getChatTurnSnapshot
+      .mockResolvedValueOnce(SNAPSHOT_PENDING)
+      .mockResolvedValueOnce(SNAPSHOT_READY);
+    renderTrajectory({
+      directory: '/tmp/workspace',
+      hasWorkspaceDirectory: true
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: '文件改动' }));
+    fireEvent.click(screen.getByRole('button', { name: /本轮改动 2 个文件/ }));
+    expect(await screen.findByText(/当前执行快照暂不可用/)).toBeVisible();
+    const retry = screen.getByRole('button', { name: '重新读取补丁' });
+
+    fireEvent.click(retry);
+    await waitFor(() =>
+      expect(api.getChatTurnSnapshot).toHaveBeenCalledTimes(2)
+    );
+    expect(await screen.findByText(/const count = 42/)).toBeVisible();
+    expect(
+      screen.queryByRole('button', { name: /已加载补丁/ })
+    ).toBeNull();
+  });
+
+  it('opens a full-width inspector on 390x844, focuses the back button, returns and restores focus with Escape', async () => {
     stubViewport(390);
     renderTrajectory({
       directory: '/tmp/workspace',
@@ -431,15 +502,7 @@ describe('UXR1-M2 trajectory causal stream', () => {
       screen.queryByRole('complementary', { name: '事件详情检查器' })
     ).toBeNull();
 
-    const eventRow = (): HTMLButtonElement => {
-      const row = screen
-        .getAllByRole('button', { name: /调整轨迹因果时间线/ })
-        .find((element) => element.classList.contains('trajectory-event-row'));
-      if (row === undefined) throw new Error('Trajectory event row not found');
-      return row as HTMLButtonElement;
-    };
-
-    fireEvent.click(eventRow());
+    fireEvent.click(eventRow(/调整轨迹因果时间线/));
     const inspector = await screen.findByRole('complementary', {
       name: '事件详情检查器'
     });
@@ -447,13 +510,15 @@ describe('UXR1-M2 trajectory causal stream', () => {
     expect(
       screen.queryByRole('region', { name: '分轮次事件台账' })
     ).toBeNull();
-    fireEvent.click(screen.getByRole('button', { name: '返回轨迹列表' }));
+    const back = screen.getByRole('button', { name: '返回轨迹列表' });
+    await waitFor(() => expect(back).toHaveFocus());
+    fireEvent.click(back);
     expect(screen.getByRole('region', { name: '分轮次事件台账' })).toBeVisible();
     expect(
       screen.queryByRole('complementary', { name: '事件详情检查器' })
     ).toBeNull();
 
-    fireEvent.click(eventRow());
+    fireEvent.click(eventRow(/调整轨迹因果时间线/));
     await screen.findByRole('complementary', { name: '事件详情检查器' });
     fireEvent.keyDown(document, { key: 'Escape' });
     await waitFor(() =>
@@ -461,6 +526,58 @@ describe('UXR1-M2 trajectory causal stream', () => {
         screen.getByRole('region', { name: '分轮次事件台账' })
       ).toBeVisible()
     );
-    expect(document.activeElement).toBe(eventRow());
+    expect(document.activeElement).toBe(eventRow(/调整轨迹因果时间线/));
+  });
+
+  it('keeps ledger arrow navigation inside the list without opening the mobile detail', async () => {
+    stubViewport(390);
+    renderTrajectory({
+      directory: '/tmp/workspace',
+      hasWorkspaceDirectory: true
+    });
+    const ledger = screen.getByRole('region', { name: '分轮次事件台账' });
+    const rows = within(ledger)
+      .getAllByRole('button')
+      .filter((element) => element.classList.contains('trajectory-event-row'));
+    expect(rows.length).toBeGreaterThan(1);
+    rows[0]!.focus();
+
+    fireEvent.keyDown(ledger, { key: 'ArrowDown' });
+
+    await waitFor(() => expect(document.activeElement).toBe(rows[1]));
+    expect(
+      screen.getByRole('region', { name: '分轮次事件台账' })
+    ).toBeVisible();
+    expect(
+      screen.queryByRole('complementary', { name: '事件详情检查器' })
+    ).toBeNull();
+  });
+
+  it('does not close the mobile detail with Escape while an upper dialog owns focus', async () => {
+    stubViewport(390);
+    renderTrajectory({
+      directory: '/tmp/workspace',
+      hasWorkspaceDirectory: true
+    });
+    fireEvent.click(eventRow(/调整轨迹因果时间线/));
+    const inspector = await screen.findByRole('complementary', {
+      name: '事件详情检查器'
+    });
+
+    const dialog = document.createElement('div');
+    dialog.setAttribute('role', 'dialog');
+    dialog.tabIndex = -1;
+    document.body.appendChild(dialog);
+    dialog.focus();
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(inspector).toBeInTheDocument();
+
+    dialog.remove();
+    fireEvent.keyDown(document, { key: 'Escape' });
+    await waitFor(() =>
+      expect(
+        screen.queryByRole('complementary', { name: '事件详情检查器' })
+      ).toBeNull()
+    );
   });
 });
