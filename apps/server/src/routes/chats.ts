@@ -223,7 +223,7 @@ export function registerChatRoutes(app: FastifyInstance, chat: ChatModule): void
     };
   });
 
-  app.post('/api/chats/:chatId/role', async (request) => {
+  const switchRoleHandler = async (request: { body: unknown; params: unknown }) => {
     const body = bodyObject(request.body);
     assertKeys(body, ['operationId', 'expectedRevision', 'roleId']);
     return {
@@ -236,7 +236,9 @@ export function registerChatRoutes(app: FastifyInstance, chat: ChatModule): void
         }
       )
     };
-  });
+  };
+  app.post('/api/chats/:chatId/role', switchRoleHandler);
+  app.post('/api/chats/:chatId/switch-role', switchRoleHandler);
 
   app.post('/api/chats/:chatId/context-restart', async (request) => {
     const body = bodyObject(request.body);

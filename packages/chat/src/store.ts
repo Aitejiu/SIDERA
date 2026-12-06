@@ -1,4 +1,5 @@
 import type { RuntimeCompactionReceipt } from '@workbench/runtime';
+import { randomUUID } from 'node:crypto';
 import type {
   ChatDatabase,
   ChatApprovalReplyReceipt,
@@ -23,6 +24,15 @@ import type {
   ChatProjectRefView
 } from './contracts.js';
 
+export interface ChatPendingHandoff {
+  readonly handoffId: string;
+  readonly reason: 'runtime_switched' | 'role_switched' | 'session_lost';
+  readonly coveredThroughInputId?: string;
+  readonly fromRuntimeId?: string;
+  readonly originalReasonCode?: string;
+  readonly createdAt: string;
+}
+
 export interface ChatRow {
   readonly chatId: string;
   readonly roleId: string;
@@ -36,6 +46,7 @@ export interface ChatRow {
   readonly currentExecutionId?: string;
   readonly currentExecutionState?: string;
   readonly nativeSessionRef?: { readonly runtimeId: string; readonly sessionId: string };
+  readonly pendingHandoff?: ChatPendingHandoff;
   readonly runtimeCursor: number;
   readonly busyAttempts: number;
   readonly resumeCurrentExecution: boolean;
@@ -143,8 +154,7 @@ export type RoleSwitchStoreResult =
   | {
       readonly status: 'busy';
       readonly reasonCode: 'chat_busy' | 'queue_not_empty' | 'unknown_pending' | 'control_pending';
-    }
-  | { readonly status: 'session_unverified' };
+    };
 
 export type ContextRestartStoreResult =
   | {
@@ -211,6 +221,39 @@ function parseJson(value: unknown): unknown {
   return JSON.parse(value);
 }
 
+function pendingHandoffFrom(value: unknown): ChatPendingHandoff | undefined {
+  const parsed = parseJson(value);
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return undefined;
+  const raw = parsed as Record<string, unknown>;
+  if (
+    typeof raw.handoffId !== 'string' ||
+    raw.handoffId === '' ||
+    (raw.reason !== 'runtime_switched' &&
+      raw.reason !== 'role_switched' &&
+      raw.reason !== 'session_lost') ||
+    typeof raw.createdAt !== 'string' ||
+    raw.createdAt === '' ||
+    (raw.coveredThroughInputId !== undefined &&
+      typeof raw.coveredThroughInputId !== 'string') ||
+    (raw.fromRuntimeId !== undefined && typeof raw.fromRuntimeId !== 'string') ||
+    (raw.originalReasonCode !== undefined && typeof raw.originalReasonCode !== 'string')
+  ) {
+    return undefined;
+  }
+  return {
+    handoffId: raw.handoffId,
+    reason: raw.reason,
+    ...(raw.coveredThroughInputId === undefined
+      ? {}
+      : { coveredThroughInputId: raw.coveredThroughInputId }),
+    ...(raw.fromRuntimeId === undefined ? {} : { fromRuntimeId: raw.fromRuntimeId }),
+    ...(raw.originalReasonCode === undefined
+      ? {}
+      : { originalReasonCode: raw.originalReasonCode }),
+    createdAt: raw.createdAt
+  };
+}
+
 function chatRow(value: unknown): ChatRow {
   const row = record(value);
   return {
@@ -228,6 +271,7 @@ function chatRow(value: unknown): ChatRow {
     nativeSessionRef: parseJson(row.native_session_ref_json) as
       | { runtimeId: string; sessionId: string }
       | undefined,
+    pendingHandoff: pendingHandoffFrom(row.pending_handoff_json),
     runtimeCursor: number(row.runtime_cursor),
     busyAttempts: number(row.busy_attempts ?? 0),
     resumeCurrentExecution: bool(row.resume_current_execution ?? 0),
@@ -746,6 +790,41 @@ export class ChatStore {
       )
       .run(JSON.stringify(settings), now, chatId, expectedRevision);
     return result.changes === 1 ? this.getChat(chatId) : undefined;
+  }
+
+  /**
+   * Atomically arms the chat's one pending cross-Runtime handoff: the old
+   * native-session pointer is no longer authoritative, so it is cleared and
+   * the next start must carry Workbench history instead.
+   */
+  armRuntimeHandoff(input: {
+    readonly chatId: string;
+    readonly handoff: ChatPendingHandoff;
+    readonly clearModelOverrides?: boolean;
+  }): ChatRow | undefined {
+    return this.#db.transaction((): ChatRow | undefined => {
+      const chat = this.getChat(input.chatId);
+      if (chat === undefined) return undefined;
+      const settings: {
+        model?: ChatSettingsOverrides['model'];
+        thinking?: ChatSettingsOverrides['thinking'];
+        permissionMode?: ChatSettingsOverrides['permissionMode'];
+      } = { ...chat.settings };
+      if (input.clearModelOverrides === true) {
+        delete settings.model;
+        delete settings.thinking;
+      }
+      const now = this.#now();
+      const updated = this.#db
+        .prepare(
+          `UPDATE chat_chats
+           SET native_session_ref_json = NULL, pending_handoff_json = ?,
+               settings_json = ?, revision = revision + 1, updated_at = ?
+           WHERE chat_id = ?`
+        )
+        .run(JSON.stringify(input.handoff), JSON.stringify(settings), now, input.chatId);
+      return updated.changes === 1 ? this.getChat(input.chatId) : undefined;
+    })();
   }
 
   setQueuePaused(chatId: string, paused: boolean, stopOperationId?: string): ChatRow | undefined {
@@ -1617,7 +1696,11 @@ export class ChatStore {
     inputId: string,
     operationId: string,
     executionId: string,
-    nativeSessionRef?: { runtimeId: string; sessionId: string }
+    nativeSessionRef?: { runtimeId: string; sessionId: string },
+    options: {
+      readonly consumeHandoffId?: string;
+      readonly replaceNativeSessionRef?: boolean;
+    } = {}
   ): ChatInputRow | undefined {
     const now = this.#now();
     const applied = this.#db.transaction(() => {
@@ -1629,21 +1712,34 @@ export class ChatStore {
            WHERE input_id = ? AND chat_id = ?`
         )
         .run(executionId, now, inputId, chatId);
+      const nativeJson =
+        nativeSessionRef === undefined ? null : JSON.stringify(nativeSessionRef);
       this.#db
         .prepare(
           `UPDATE chat_chats
            SET current_execution_id = ?, current_execution_state = 'preparing',
-               native_session_ref_json = COALESCE(?, native_session_ref_json),
+               native_session_ref_json = CASE WHEN ? = 1 THEN ? ELSE COALESCE(?, native_session_ref_json) END,
                runtime_cursor = 0, dispatch_after = NULL, busy_attempts = 0,
                updated_at = ?
            WHERE chat_id = ?`
         )
         .run(
           executionId,
-          nativeSessionRef === undefined ? null : JSON.stringify(nativeSessionRef),
+          options.replaceNativeSessionRef === true ? 1 : 0,
+          nativeJson,
+          nativeJson,
           now,
           chatId
         );
+      if (
+        options.consumeHandoffId !== undefined &&
+        nativeSessionRef !== undefined &&
+        this.getChat(chatId)?.pendingHandoff?.handoffId === options.consumeHandoffId
+      ) {
+        this.#db
+          .prepare('UPDATE chat_chats SET pending_handoff_json = NULL, updated_at = ? WHERE chat_id = ?')
+          .run(now, chatId);
+      }
       const admitted = this.getInput(inputId);
       if (admitted?.priorityOperationId !== undefined) {
         const priorityOperationId = admitted.priorityOperationId;
@@ -1919,6 +2015,101 @@ export class ChatStore {
         )
         .get(chatId) !== undefined
     );
+  }
+
+  latestCompletedMessageInputId(chatId: string, beforeQueueOrder?: number): string | undefined {
+    const row =
+      beforeQueueOrder === undefined
+        ? this.#db
+            .prepare(
+              `SELECT input_id FROM chat_inputs
+               WHERE chat_id = ? AND kind = 'message' AND status = 'succeeded'
+               ORDER BY queue_order DESC LIMIT 1`
+            )
+            .get(chatId)
+        : this.#db
+            .prepare(
+              `SELECT input_id FROM chat_inputs
+               WHERE chat_id = ? AND kind = 'message' AND status = 'succeeded'
+                 AND queue_order < ?
+               ORDER BY queue_order DESC LIMIT 1`
+            )
+            .get(chatId, beforeQueueOrder);
+    return row === undefined ? undefined : string(record(row).input_id);
+  }
+
+  handoffInputs(chatId: string): ChatInputRow[] {
+    return this.#db
+      .prepare(
+        `SELECT * FROM chat_inputs
+         WHERE chat_id = ? AND kind = 'message'
+         ORDER BY queue_order ASC`
+      )
+      .all(chatId)
+      .map((row) => inputRow(row));
+  }
+
+  handoffRecords(chatId: string): ChatRecord[] {
+    return this.#db
+      .prepare(
+        `SELECT * FROM chat_records
+         WHERE chat_id = ? AND kind IN ('reply.delta','terminal')
+         ORDER BY sequence ASC`
+      )
+      .all(chatId)
+      .map(recordRow);
+  }
+
+  latestKnownContextWindow(chatId: string): number | undefined {
+    const row = this.#db
+      .prepare(
+        `SELECT data_json FROM chat_records
+         WHERE chat_id = ? AND kind = 'usage'
+         ORDER BY sequence DESC LIMIT 1`
+      )
+      .get(chatId);
+    if (row === undefined) return undefined;
+    const data = parseJson(record(row).data_json);
+    if (typeof data !== 'object' || data === null) return undefined;
+    const contextWindow = (data as Record<string, unknown>).contextWindow;
+    return typeof contextWindow === 'number' &&
+      Number.isFinite(contextWindow) &&
+      contextWindow > 0
+      ? Math.floor(contextWindow)
+      : undefined;
+  }
+
+  /**
+   * Re-binds an in-flight admission to the deterministically derived handoff
+   * operation after the original resume was definitively lost.
+   */
+  rebindInputOperation(
+    chatId: string,
+    inputId: string,
+    expectedOperationId: string,
+    nextOperationId: string
+  ): boolean {
+    const result = this.#db
+      .prepare(
+        `UPDATE chat_inputs
+         SET operation_id = ?, revision = revision + 1, updated_at = ?
+         WHERE chat_id = ? AND input_id = ? AND operation_id = ?
+           AND status = 'preparing'
+           AND EXISTS (
+             SELECT 1 FROM chat_chats
+             WHERE chat_id = ? AND current_input_id = ? AND current_execution_id IS NULL
+           )`
+      )
+      .run(
+        nextOperationId,
+        this.#now(),
+        chatId,
+        inputId,
+        expectedOperationId,
+        chatId,
+        inputId
+      );
+    return result.changes === 1;
   }
 
   hasMessageDispatchEvidence(chatId: string): boolean {
@@ -2721,7 +2912,6 @@ export class ChatStore {
     readonly expectedNativeSessionRef: { readonly runtimeId: string; readonly sessionId: string };
     readonly expectedDirectory: string;
     readonly unavailableInputId: string;
-    readonly runtimeId: string;
   }):
     | { readonly status: 'none' }
     | { readonly status: 'duplicate'; readonly receipt: ChatContextRestartReceipt }
@@ -2747,7 +2937,6 @@ export class ChatStore {
       readonly unavailableInputId: string;
       readonly unavailableExecutionId?: string;
       readonly roleId?: string;
-      readonly runtimeId: string;
     }
   ):
     | { readonly status: 'duplicate'; readonly receipt: ChatContextRestartReceipt }
@@ -2769,7 +2958,6 @@ export class ChatStore {
         ? {}
         : { unavailableExecutionId: expected.unavailableExecutionId }),
       ...(expected.roleId === undefined ? {} : { roleId: expected.roleId }),
-      runtimeId: expected.runtimeId,
       directory: expected.expectedDirectory
     });
     if (receipt === undefined) return { status: 'conflict' };
@@ -2801,8 +2989,7 @@ export class ChatStore {
           revision: input.expectedRevision + 1,
           expectedNativeSessionRef: input.expectedNativeSessionRef,
           expectedDirectory: input.expectedDirectory,
-          unavailableInputId: input.unavailableInputId,
-          runtimeId: input.runtimeId
+          unavailableInputId: input.unavailableInputId
         });
         return replay.status === 'conflict' ? { status: 'conflict' } : replay;
       }
@@ -2888,7 +3075,7 @@ export class ChatStore {
         latest.reasonCode !== 'session_resume_not_found' ||
         latest.operationId !== input.unavailableOperationId ||
         latest.responsibleRoleId !== input.roleId ||
-        latest.responsibleRuntimeId !== input.runtimeId ||
+        latest.responsibleRuntimeId !== input.expectedNativeSessionRef.runtimeId ||
         latest.responsibleRoleRevision === undefined ||
         (latest.executionId !== undefined &&
           latest.executionId !== input.unavailableExecutionId)
@@ -3264,6 +3451,7 @@ export class ChatStore {
     readonly targetRoleId: string;
     readonly targetRoleRevision: number;
     readonly runtimeId: string;
+    readonly sourceRuntimeId?: string;
     readonly requestHash: string;
   }): RoleSwitchStoreResult {
     return this.#db.transaction((): RoleSwitchStoreResult => {
@@ -3346,20 +3534,58 @@ export class ChatStore {
       if (openControl !== undefined || priority !== undefined || openDirectory !== undefined) {
         return { status: 'busy', reasonCode: 'control_pending' };
       }
-      if (chat.nativeSessionRef !== undefined || this.hasMessageDispatchEvidence(input.chatId)) {
-        return { status: 'session_unverified' };
-      }
       const now = this.#now();
+      const coveredThroughInputId = this.latestCompletedMessageInputId(input.chatId);
+      const hasHistory =
+        chat.nativeSessionRef !== undefined || coveredThroughInputId !== undefined;
+      const sourceRuntimeId =
+        chat.nativeSessionRef?.runtimeId ??
+        input.sourceRuntimeId ??
+        (() => {
+          const row = this.#db
+            .prepare(
+              `SELECT responsible_runtime_id FROM chat_inputs
+               WHERE chat_id = ? AND responsible_runtime_id IS NOT NULL
+               ORDER BY queue_order DESC LIMIT 1`
+            )
+            .get(input.chatId);
+          return row === undefined
+            ? undefined
+            : optionalString(record(row).responsible_runtime_id);
+        })();
+      const pendingHandoff: ChatPendingHandoff | undefined = hasHistory
+        ? {
+            handoffId: randomUUID(),
+            reason: 'role_switched',
+            ...(coveredThroughInputId === undefined ? {} : { coveredThroughInputId }),
+            ...(sourceRuntimeId === undefined ? {} : { fromRuntimeId: sourceRuntimeId }),
+            createdAt: now
+          }
+        : undefined;
+      const nextSettings: {
+        model?: ChatSettingsOverrides['model'];
+        thinking?: ChatSettingsOverrides['thinking'];
+        permissionMode?: ChatSettingsOverrides['permissionMode'];
+      } = { ...chat.settings };
+      delete nextSettings.model;
+      delete nextSettings.thinking;
       const updated = this.#db
         .prepare(
           `UPDATE chat_chats
-           SET role_id = ?, settings_json = '{}', native_session_ref_json = NULL,
-               revision = revision + 1, updated_at = ?
+           SET role_id = ?, settings_json = ?, native_session_ref_json = NULL,
+               pending_handoff_json = ?, revision = revision + 1, updated_at = ?
            WHERE chat_id = ? AND revision = ? AND status = 'active' AND queue_paused = 0
              AND current_input_id IS NULL AND current_execution_id IS NULL
              AND current_execution_state IS NULL`
         )
-        .run(input.targetRoleId, now, input.chatId, input.expectedRevision);
+        .run(
+          input.targetRoleId,
+          JSON.stringify(nextSettings),
+          pendingHandoff === undefined ? null : JSON.stringify(pendingHandoff),
+          now,
+          input.chatId,
+          input.expectedRevision
+        );
       if (updated.changes !== 1) {
         return readExisting() ?? { status: 'revision' };
       }
@@ -3392,7 +3618,19 @@ export class ChatStore {
           fromRevision: chat.revision,
           revision,
           targetRoleRevision: input.targetRoleRevision,
-          runtimeId: input.runtimeId
+          runtimeId: input.runtimeId,
+          ...(pendingHandoff === undefined
+            ? {}
+            : {
+                handoffId: pendingHandoff.handoffId,
+                handoffReason: pendingHandoff.reason,
+                ...(pendingHandoff.coveredThroughInputId === undefined
+                  ? {}
+                  : { coveredThroughInputId: pendingHandoff.coveredThroughInputId }),
+                ...(pendingHandoff.fromRuntimeId === undefined
+                  ? {}
+                  : { fromRuntimeId: pendingHandoff.fromRuntimeId })
+              })
         }
       });
       if (switchedRecord === undefined) throw new Error('role switch record was not persisted');

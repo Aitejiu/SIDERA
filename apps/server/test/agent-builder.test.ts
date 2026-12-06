@@ -634,7 +634,7 @@ describe('RUX-5 isolated /api/agent-builder/turns API', () => {
     });
   });
 
-  it('RUX5-R2-01/02/07/08: enforces codex+claude builderReadOnly and 409 for unsupported carriers, deterministic concurrent route admission, raw skillId length limit, and targetRuntime supportsSkills filtering', async () => {
+  it('RUX5-R2-01/02/07/08: accepts all six main builder carriers, enforces builder_readonly, deterministic concurrent route admission, raw skillId length limit, and targetRuntime supportsSkills filtering', async () => {
     const gateway = new ScriptedBuilderGateway();
     const { workbench, runtimeId, codexRuntimeId, opencodeRuntimeId, antigravityRuntimeId } =
       await createBuilderTestApp(gateway);
@@ -647,21 +647,22 @@ describe('RUX-5 isolated /api/agent-builder/turns API', () => {
       ownership: { kind: 'shared' }
     });
 
-    // RUX5-R2-02: opencode and antigravity fail closed with 409 builder_readonly_unsupported before start;
-    // codex is accepted with permissionProfile='builder_readonly'
-    for (const unsupportedRuntimeId of [opencodeRuntimeId, antigravityRuntimeId]) {
-      const unsupportedCarrierRes = await injectJson(workbench, 'POST', '/api/agent-builder/turns', {
+    // RUX5-R2-02: the widened six-main-CLI set accepts opencode and
+    // antigravity; codex is also accepted with permissionProfile='builder_readonly'
+    for (const carrierRuntimeId of [opencodeRuntimeId, antigravityRuntimeId]) {
+      const carrierRes = await injectJson(workbench, 'POST', '/api/agent-builder/turns', {
         sessionId: randomUUID(),
         operationId: randomUUID(),
-        runtimeId: unsupportedRuntimeId,
+        runtimeId: carrierRuntimeId,
         model: { providerId: 'openai', modelId: 'gpt-6.2-sol' },
         authSource: 'native_current',
         userRequest: '设计一个助手'
       });
-      expect(unsupportedCarrierRes.statusCode).toBe(409);
-      expect(unsupportedCarrierRes.json().error).toBe('builder_readonly_unsupported');
+      expect(carrierRes.statusCode).toBe(202);
     }
-    expect(gateway.requests).toHaveLength(0);
+    expect(gateway.requests).toHaveLength(2);
+    expect(gateway.requests.every((request) => request.settings.permissionProfile === 'builder_readonly')).toBe(true);
+    gateway.requests.length = 0;
 
     const codexAcceptedRes = await injectJson(workbench, 'POST', '/api/agent-builder/turns', {
       sessionId: randomUUID(),

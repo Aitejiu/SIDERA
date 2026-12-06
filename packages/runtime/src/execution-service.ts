@@ -30,6 +30,7 @@ import {
   type RuntimeCompactionReceipt,
   type RuntimeCompactionRequest,
   type RuntimeExecutionRequest,
+  type RuntimeHandoffTurn,
   type RuntimeInputImage,
   type RuntimeKindUsageSummaryRequest,
   type RuntimeNativeHistoricalUsageOptions,
@@ -104,6 +105,8 @@ const UUID_PATTERN =
 const PNG_MAGIC = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 const MAX_INPUT_IMAGES = 16;
 const MAX_INPUT_IMAGE_TOTAL_BYTES = 8 * 1024 * 1024;
+const MAX_HANDOFF_TURNS = 500;
+const MAX_HANDOFF_TEXT_CHARS = 1_000_000;
 const TERMINAL_STATES = new Set<ExecutionState>(['succeeded', 'failed', 'interrupted']);
 const DEFAULT_DISPOSE_TIMEOUT_MS = 15_000;
 const GLOBAL_USAGE_SCOPE_ID = '00000000-0000-4000-8000-000000000000';
@@ -126,8 +129,7 @@ function validateInputImages(images: readonly RuntimeInputImage[] | undefined): 
   readonly mimeType: 'image/png';
   readonly bytes: number;
   readonly sha256: string;
-}[] {
-  if (images === undefined || images.length === 0) return [];
+}[] {  if (images === undefined || images.length === 0) return [];
   if (images.length > MAX_INPUT_IMAGES) {
     throw new RuntimeModuleError(
       'runtime_unavailable',
@@ -180,6 +182,59 @@ function validateInputImages(images: readonly RuntimeInputImage[] | undefined): 
     });
   }
   return descriptors;
+}
+
+function validateHandoffHistory(
+  turns: readonly RuntimeHandoffTurn[] | undefined
+): readonly RuntimeHandoffTurn[] | undefined {
+  if (turns === undefined) return undefined;
+  if (!Array.isArray(turns)) {
+    throw new RuntimeModuleError(
+      'runtime_unavailable',
+      "'handoffHistory' must be an array.",
+      'invalid_request'
+    );
+  }
+  if (turns.length > MAX_HANDOFF_TURNS) {
+    throw new RuntimeModuleError(
+      'runtime_unavailable',
+      `At most ${MAX_HANDOFF_TURNS} handoff turns are supported.`,
+      'invalid_request'
+    );
+  }
+  return turns.map((turn) => {
+    if (
+      typeof turn !== 'object' ||
+      turn === null ||
+      !Number.isInteger(turn.turnNumber) ||
+      turn.turnNumber < 1 ||
+      typeof turn.inputId !== 'string' ||
+      !UUID_PATTERN.test(turn.inputId) ||
+      typeof turn.userText !== 'string' ||
+      turn.userText.length > MAX_HANDOFF_TEXT_CHARS ||
+      typeof turn.assistantText !== 'string' ||
+      turn.assistantText.length > MAX_HANDOFF_TEXT_CHARS ||
+      (turn.fileChangesSummary !== undefined &&
+        typeof turn.fileChangesSummary !== 'string') ||
+      typeof turn.createdAt !== 'string'
+    ) {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        'A handoff turn is malformed.',
+        'invalid_request'
+      );
+    }
+    return {
+      turnNumber: turn.turnNumber,
+      inputId: turn.inputId,
+      userText: turn.userText,
+      assistantText: turn.assistantText,
+      ...(turn.fileChangesSummary === undefined
+        ? {}
+        : { fileChangesSummary: turn.fileChangesSummary }),
+      createdAt: turn.createdAt
+    };
+  });
 }
 
 interface TurnTokenDelta {
@@ -744,14 +799,16 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
 
     const text = request.input.text;
     const images = request.input.images ?? [];
+    const handoffHistory = validateHandoffHistory(request.handoffHistory);
     const canonicalRequest: RuntimeExecutionRequest = {
       ...request,
-      workspaceDirectory
+      workspaceDirectory,
+      ...(handoffHistory === undefined ? {} : { handoffHistory })
     };
     // R1-11: Exact OAR-1 baseline requestHash compatibility for persisted SQLite
     // `runtime_operations` rows (default `prompt` omits `delivery`).
     const requestHash = stableHash({
-      ...request,
+      ...canonicalRequest,
       workspaceDirectory,
       input: {
         text,
@@ -1129,7 +1186,10 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
     let createdNewSessionHandle = false;
     if (resumeRef === undefined) {
       const created = await this.#nativeSessions.createSession({
-        preparationId: preparation.preparationId
+        preparationId: preparation.preparationId,
+        ...(request.handoffHistory === undefined
+          ? {}
+          : { handoffHistory: request.handoffHistory })
       });
       const existing = this.#ports.getExistingLiveSession(created.nativeSessionId);
       if (existing === undefined) {

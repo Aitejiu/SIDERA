@@ -3847,8 +3847,11 @@ describe('W05 chat HTTP API', () => {
         expectedRevision: chat.revision,
         roleId: ROLE_B_ID
       });
-      expect(otherRuntime.statusCode).toBe(409);
-      expect(otherRuntime.json().error).toBe('runtime_incompatible');
+      expect(otherRuntime.statusCode).toBe(200);
+      expect(otherRuntime.json().data).toMatchObject({
+        toRoleId: ROLE_B_ID,
+        runtimeId: OTHER_RUNTIME_ID
+      });
     } finally {
       catalogTargetRuntimeId = undefined;
     }

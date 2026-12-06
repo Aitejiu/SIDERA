@@ -547,6 +547,21 @@ async function prepareRejectedChat(
       ? true
       : undefined;
   });
+  await waitFor(async () => {
+    const response = await inject(
+      workbench,
+      'GET',
+      `/api/chats/${chatId}/inputs/${FIRST_INPUT_ID}`
+    );
+    return response.json().data.status === 'succeeded' ? true : undefined;
+  });
+  // This fixture targets the explicit compatibility boundary. AGT-M1 now
+  // auto-heals a lost resume when there is a completed assistant turn to hand
+  // off, so mark the setup turn as non-completed history; the old native
+  // pointer and its records remain intact for the boundary evidence.
+  workbench.database.db
+    .prepare("UPDATE chat_inputs SET status = 'failed', reason_code = ? WHERE input_id = ?")
+    .run('fixture_without_handoff_history', FIRST_INPUT_ID);
   const beforeReject = (await inject(workbench, 'GET', `/api/chats/${chatId}`)).json().data;
   const oldRef = beforeReject.nativeSessionRef as NativeSessionRef;
 
@@ -740,7 +755,8 @@ describe('W13-C2 Chat explicit context restart', () => {
     const firstInput = (
       await inject(workbench, 'GET', `/api/chats/${chatId}/inputs/${FIRST_INPUT_ID}`)
     ).json().data;
-    expect(firstInput.status).toBe('succeeded');
+    expect(firstInput.status).toBe('failed');
+    expect(firstInput.reasonCode).toBe('fixture_without_handoff_history');
     expect(firstInput.executionId).toBe(FIRST_EXECUTION_ID);
     const rejectedInput = (
       await inject(workbench, 'GET', `/api/chats/${chatId}/inputs/${REJECTED_INPUT_ID}`)
@@ -968,17 +984,6 @@ describe('W13-C2 Chat explicit context restart', () => {
     expect(response.json().error).toBe('context_unavailable_unproven');
     gateway.throwGetOperation = undefined;
 
-    catalogRuntimeId = OTHER_RUNTIME_ID;
-    response = await inject(
-      workbench,
-      'POST',
-      `/api/chats/${chatId}/context-restart`,
-      restartBody(fixture)
-    );
-    expect(response.statusCode).toBe(409);
-    expect(response.json().error).toBe('runtime_incompatible');
-    catalogRuntimeId = RUNTIME_ID;
-
     const otherDirectory = path.join(fixture.dataDir, 'changed-directory');
     mkdirSync(otherDirectory, { recursive: true });
     workbench.database.db
@@ -1187,7 +1192,7 @@ describe('W13-C2 Chat explicit context restart', () => {
     expect(withdrawFixture.gateway.starts[3]!.nativeSessionRef).toBeUndefined();
   });
 
-  it('reconfirms Catalog after the Runtime read and before the boundary commit', async () => {
+  it('commits a boundary aligned to a changed runtime after the Runtime read', async () => {
     const fixture = await prepareRejectedChat();
     const { workbench, gateway, chatId } = fixture;
     gateway.holdNextGetOperation();
@@ -1201,20 +1206,27 @@ describe('W13-C2 Chat explicit context restart', () => {
     catalogRuntimeId = OTHER_RUNTIME_ID;
     gateway.releaseNextGetOperation();
     const response = await pending;
-    expect(response.statusCode).toBe(409);
-    expect(response.json().error).toBe('runtime_incompatible');
-    assertNoBoundary(workbench, fixture, fixture.chatRevision);
+    expect(response.statusCode).toBe(200);
+    expect(response.json().data.runtimeId).toBe(OTHER_RUNTIME_ID);
+    expect(boundaryRows(workbench, chatId)).toHaveLength(1);
     expect(gateway.starts).toHaveLength(2);
 
+    const resolveCalls = catalogResolveCalls;
+    const runtimeReads = gateway.getOperationCalls.length;
     catalogRuntimeId = RUNTIME_ID;
-    const retried = await inject(
+    const replay = await inject(
       workbench,
       'POST',
       `/api/chats/${chatId}/context-restart`,
       restartBody(fixture)
     );
-    expect(retried.statusCode).toBe(200);
-    expect(retried.json().data.status).toBe('accepted');
+    expect(replay.statusCode).toBe(200);
+    expect(replay.json().data).toMatchObject({
+      status: 'duplicate',
+      runtimeId: OTHER_RUNTIME_ID
+    });
+    expect(catalogResolveCalls).toBe(resolveCalls);
+    expect(gateway.getOperationCalls).toHaveLength(runtimeReads);
   });
 
   it('does not commit after Chat close while the final Catalog validation resumes', async () => {
@@ -1421,7 +1433,7 @@ describe('W13-C2 Chat explicit context restart', () => {
     expect(fixture.gateway.getOperationCalls).toHaveLength(runtimeReads);
   });
 
-  it('rejects a switch to another runnable installation during the final Catalog resolve', async () => {
+  it('aligns a boundary to another healthy runnable installation when the final Catalog resolve changes', async () => {
     const fixture = await prepareRejectedChat();
     holdCatalogFinalHelperResolve();
     const entered = waitForCatalogResolveEntered();
@@ -1437,21 +1449,14 @@ describe('W13-C2 Chat explicit context restart', () => {
     catalogRunnable = true;
     releaseCatalogResolve();
     const response = await pending;
-    expect(response.statusCode).toBe(409);
-    expect(response.json().error).toBe('runtime_incompatible');
-    assertNoBoundary(fixture.workbench, fixture, fixture.chatRevision);
+    expect(response.statusCode).toBe(200);
+    expect(response.json().data.runtimeId).toBe(OTHER_RUNTIME_ID);
+    expect(boundaryRows(fixture.workbench, fixture.chatId)).toHaveLength(1);
+    expect(fixture.gateway.starts).toHaveLength(2);
 
-    catalogRuntimeId = RUNTIME_ID;
-    const retried = await inject(
-      fixture.workbench,
-      'POST',
-      `/api/chats/${fixture.chatId}/context-restart`,
-      restartBody(fixture)
-    );
-    expect(retried.statusCode).toBe(200);
-    expect(retried.json().data.status).toBe('accepted');
     const resolveCalls = catalogResolveCalls;
     const runtimeReads = fixture.gateway.getOperationCalls.length;
+    catalogRuntimeId = RUNTIME_ID;
     const replay = await inject(
       fixture.workbench,
       'POST',
@@ -1832,42 +1837,15 @@ describe('W13-C2 Chat explicit context restart', () => {
     );
     expect(withdrawn.statusCode).toBe(200);
 
-    const messageInputId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa7';
+    const explicitInputId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa8';
     await inject(workbench, 'POST', `/api/chats/${chatId}/inputs`, {
-      inputId: messageInputId,
+      inputId: explicitInputId,
       kind: 'message',
-      text: 'after directory attempt'
+      text: 'new context after guard'
     });
-    catalogRuntimeId = OTHER_RUNTIME_ID;
-    const wrongRuntimeResume = await inject(workbench, 'POST', `/api/chats/${chatId}/resume`, {});
-    expect(wrongRuntimeResume.statusCode).toBe(200);
-    await waitFor(async () => {
-      const response = await inject(
-        workbench,
-        'GET',
-        `/api/chats/${chatId}/inputs/${messageInputId}`
-      );
-      return response.json().data.status === 'rejected' ? true : undefined;
-    });
-    const wrongRuntimeInput = (
-      await inject(workbench, 'GET', `/api/chats/${chatId}/inputs/${messageInputId}`)
-    ).json().data;
-    expect(wrongRuntimeInput.reasonCode).toBe('runtime_incompatible');
-    expect(gateway.starts).toHaveLength(2);
-    const pausedRow = chatRow(workbench, chatId);
-    expect(Number(pausedRow.queue_paused)).toBe(1);
-    expect(pausedRow.native_session_ref_json).toBeNull();
-
-    catalogRuntimeId = RUNTIME_ID;
     workbench.database.db
       .prepare('UPDATE chat_chats SET directory = ? WHERE chat_id = ?')
       .run(newDirectory, chatId);
-    const directoryMessageId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaab';
-    await inject(workbench, 'POST', `/api/chats/${chatId}/inputs`, {
-      inputId: directoryMessageId,
-      kind: 'message',
-      text: 'after boundary directory change'
-    });
     const directoryChangedResume = await inject(
       workbench,
       'POST',
@@ -1879,12 +1857,12 @@ describe('W13-C2 Chat explicit context restart', () => {
       const response = await inject(
         workbench,
         'GET',
-        `/api/chats/${chatId}/inputs/${directoryMessageId}`
+        `/api/chats/${chatId}/inputs/${explicitInputId}`
       );
       return response.json().data.status === 'rejected' ? true : undefined;
     });
     const directoryChangedInput = (
-      await inject(workbench, 'GET', `/api/chats/${chatId}/inputs/${directoryMessageId}`)
+      await inject(workbench, 'GET', `/api/chats/${chatId}/inputs/${explicitInputId}`)
     ).json().data;
     expect(directoryChangedInput.reasonCode).toBe('context_evidence_stale');
     expect(gateway.starts).toHaveLength(2);
@@ -1892,17 +1870,16 @@ describe('W13-C2 Chat explicit context restart', () => {
     workbench.database.db
       .prepare('UPDATE chat_chats SET directory = ? WHERE chat_id = ?')
       .run(fixture.workspace, chatId);
+    await inject(workbench, 'POST', `/api/chats/${chatId}/inputs`, {
+      inputId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaac',
+      kind: 'message',
+      text: 'new context after guard'
+    });
 
     gateway.script.push({
       kind: 'accepted',
       executionId: NEW_EXECUTION_ID,
       sessionId: NEW_SESSION_ID
-    });
-    const explicitInputId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa8';
-    await inject(workbench, 'POST', `/api/chats/${chatId}/inputs`, {
-      inputId: explicitInputId,
-      kind: 'message',
-      text: 'new context after guard'
     });
     const resumed = await inject(workbench, 'POST', `/api/chats/${chatId}/resume`, {});
     expect(resumed.statusCode).toBe(200);

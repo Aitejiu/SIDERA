@@ -1,9 +1,8 @@
 /**
  * Public event projection and redaction.
  *
- * Semantics are reused from SIDERA's verified public tool-trace rules:
- * docs/private/handoffs/linux-2026-11-13/references/sidera/docs/superpowers/plans/2026-11-06-public-tool-trace-plan.md
- * (A2/A4), corresponding to `sidera_agents/redaction.py` and
+ * Semantics reuse SIDERA's verified public tool-trace rules (A2/A4),
+ * corresponding to `sidera_agents/redaction.py` and
  * `sidera_agents/tool_observations.py`: recursive sensitive-key/value
  * redaction, bounded previews, explicit truncation/omission, and preservation
  * of tool identity/status. This is a small runtime-local port, not a Python

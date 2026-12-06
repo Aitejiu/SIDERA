@@ -193,12 +193,21 @@ export function upgradeTransitionalOarCapabilities(
   };
 }
 
+const BUILDER_READONLY_KINDS: ReadonlySet<string> = new Set([
+  'claude',
+  'codex',
+  'opencode',
+  'antigravity',
+  'pi',
+  'dsh'
+]);
+
 function stripUnsupportedBuilderReadOnly(
   kind: string,
   capabilities: RuntimeInstallation['capabilities']
 ): RuntimeInstallation['capabilities'] {
   const execution = capabilities.execution;
-  if (kind === 'claude' || kind === 'codex' || execution?.constraints?.builderReadOnly === undefined) {
+  if (BUILDER_READONLY_KINDS.has(kind) || execution?.constraints?.builderReadOnly === undefined) {
     return capabilities;
   }
   const restConstraints = { ...execution.constraints };
@@ -218,7 +227,7 @@ function withBuilderReadOnlyConstraint(
   options?: { readonly addClaudeIfMissing?: boolean }
 ): RuntimeInstallation['capabilities'] {
   const stripped = stripUnsupportedBuilderReadOnly(kind, capabilities);
-  if (kind !== 'codex' && kind !== 'claude') {
+  if (!BUILDER_READONLY_KINDS.has(kind)) {
     return stripped;
   }
   if (kind === 'claude' && options?.addClaudeIfMissing === false) {
@@ -543,8 +552,8 @@ function capabilitiesFromOar(
   const executionConstraints: Record<string, unknown> = {
     ...(sessionCaps.steer === undefined ? {} : { steer: sessionCaps.steer }),
     ...(sessionCaps.images === undefined ? {} : { images: sessionCaps.images }),
-    ...(kind === 'codex' ||
-    (kind === 'claude' && sessionCaps.refusedSessionOptions?.userConfiguration === undefined)
+    ...(BUILDER_READONLY_KINDS.has(kind) &&
+    (kind !== 'claude' || sessionCaps.refusedSessionOptions?.userConfiguration === undefined)
       ? { builderReadOnly: true }
       : {})
   };

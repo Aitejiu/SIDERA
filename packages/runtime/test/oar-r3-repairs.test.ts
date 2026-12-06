@@ -1560,7 +1560,14 @@ process.stdin.resume();
       expect(upgraded.capabilities.execution.constraints).toEqual({
         ...(expectedCaps.steer === undefined ? {} : { steer: expectedCaps.steer }),
         ...(expectedCaps.images === undefined ? {} : { images: expectedCaps.images }),
-        ...(item.kind === 'claude' || item.kind === 'codex' ? { builderReadOnly: true } : {})
+        ...(item.kind === 'claude' ||
+        item.kind === 'codex' ||
+        item.kind === 'opencode' ||
+        item.kind === 'antigravity' ||
+        item.kind === 'pi' ||
+        item.kind === 'dsh'
+          ? { builderReadOnly: true }
+          : {})
       });
 
       const expectedTransports = expectedCaps.mcpTransports ?? [];

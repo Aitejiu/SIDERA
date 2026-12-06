@@ -1,4 +1,5 @@
 export * from './contracts.js';
+export * from './handoff-budget.js';
 export * from './localCommand.js';
 export * from './module.js';
 export * from './migrations.js';

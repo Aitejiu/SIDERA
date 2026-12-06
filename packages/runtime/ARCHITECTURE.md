@@ -135,6 +135,12 @@ W01 默认 gateway 明确返回 `runtime_unavailable` / `not_implemented`，不�
 - W04B 已接受持久执行及 owned Session 控制范围。真实 Go/DeepSeek/max 的续聊、配置更新、工具、停止/审批和双 snapshot 有分段旅程证据；最终恢复修复增量使用 provider-free fake，未重跑真实在途旅程。UI/人工体验、跨进程及主机/daemon 重启恢复等边界仍未验，不能由工程或分段事实推断全部通过。
 
 
+### AGT-M1 on-demand history MCP and full-CLI builderReadOnly
+
+- `RuntimeHandoffTurn` (`turnNumber`, `inputId`, `userText`, `assistantText`, optional `fileChangesSummary`, `createdAt`) is an optional `RuntimeExecutionRequest.handoffHistory` and `RuntimeNativeSessionService.createSession` input. `RuntimeExecutionService` validates bounds (max 500 turns, 1,000,000 chars per text field) before the operation hash and passes it only to a new Session open, never to a resume.
+- `startRoleSkillMcpServer(skills, {handoffHistory?})` reuses the existing lazy loopback `serveMcpTools` instance. It keeps `read_role_skill`/`read_role_skill_file` when skills exist and adds read-only `read_earlier_chat_turns({beforeTurn?, limit?})` (default 10, max 25, newest page first, `hasMore`/`oldestTurnNumber`/`nextBeforeTurn`) when history exists. The server is started only when the target advertises HTTP MCP (`mcpTransports` absent or includes `http`) and neither the preparation context nor live probe refuses `mcpServers`/`mcpServerCredentials`; otherwise it is silently skipped so a CLI such as antigravity still opens. The server is bound to the session handle and closed on dispose and failure paths.
+- `builderReadOnly` expands from claude/codex to `claude`, `codex`, `opencode`, `antigravity`, `pi` and `dsh`, projected only while execution is supported; legacy persisted rows are normalized to the same set. Codex keeps the isolated builder home and read-only sandbox. Claude uses `{ exclude: ['instructions', 'mcp'] }` to preserve native `settings` authentication env, falling back to `'exclude'` only when the installed OAR version refuses partial exclusions, and continues to pass `--permission-mode plan` plus the disallowed tool list. Antigravity/pi disable write/execute tools when accepted; all builder sessions remain in the builder route's isolated `0700` empty workspace with no role resources/MCP.
+
 ### W02-F1 安全探针边界
 
 - `probe-policy.ts` 提供方法/路径 allowlist：仅 GET 元数据与 POST create/move/model/agent/interrupt；prompt、command、synthetic、shell、审批、inbox/resume、fork、compact、revert、event 等在 fetch 前拒绝。探针没有任意 URL/原生操作入口。

@@ -24,6 +24,7 @@ import {
   type RuntimeAuthorizer,
   type RuntimeCompactionReceipt,
   type RuntimeCompactionRequest,
+  type RuntimeHandoffTurn,
   type RuntimeInstallation,
   type RuntimeNativeSession,
   type RuntimeNativeSessionService,
@@ -315,6 +316,15 @@ export async function defaultProbeFifoAvailable(): Promise<boolean> {
   return probeStrictFifoAvailable();
 }
 
+const BUILDER_READONLY_KINDS: ReadonlySet<string> = new Set([
+  'claude',
+  'codex',
+  'opencode',
+  'antigravity',
+  'pi',
+  'dsh'
+]);
+
 const BUILDER_READONLY_DISALLOWED_CLAUDE_TOOLS: readonly string[] = [
   'Bash',
   'Edit',
@@ -332,10 +342,22 @@ const BUILDER_READONLY_DISALLOWED_CLAUDE_TOOLS: readonly string[] = [
   'TodoWrite'
 ];
 
+const BUILDER_READONLY_DISALLOWED_WRITE_TOOLS: readonly string[] = [
+  'Bash',
+  'Edit',
+  'Write',
+  'NotebookEdit',
+  'MultiEdit'
+];
+
+type UserConfigurationExclusion = 'instructions' | 'mcp' | 'settings';
+
 interface PermissionModeSessionConfig {
   readonly codexSandboxMode?: 'read-only' | 'workspace-write';
   readonly nativePermissions?: 'inherit';
-  readonly userConfiguration?: 'exclude';
+  readonly userConfiguration?:
+    | 'exclude'
+    | { readonly exclude: readonly UserConfigurationExclusion[] };
   readonly launchArgs?: readonly string[];
   readonly disallowedTools?: readonly string[];
   readonly env?: Readonly<Record<string, string | null>>;
@@ -344,15 +366,27 @@ interface PermissionModeSessionConfig {
 function resolvePermissionModeSessionConfig(
   kind: OarRuntimeKind,
   permissionMode: ExecutionPermissionMode,
-  isBuilderReadOnly: boolean
+  isBuilderReadOnly: boolean,
+  refused: RefusedSessionOptions = {}
 ): PermissionModeSessionConfig {
   if (isBuilderReadOnly) {
     if (kind === 'claude') {
+      // Preserve ~/.claude/settings.json (native auth env) while excluding
+      // user instructions and MCP; only fall back to full exclusion when the
+      // OAR version refuses a partial exclusion.
       return {
-        userConfiguration: 'exclude',
+        userConfiguration:
+          refused.partialUserConfiguration !== undefined
+            ? 'exclude'
+            : { exclude: ['instructions', 'mcp'] },
         launchArgs: ['--permission-mode', 'plan'],
         disallowedTools: [...BUILDER_READONLY_DISALLOWED_CLAUDE_TOOLS]
       };
+    }
+    if (kind === 'antigravity' || kind === 'pi') {
+      return refused.disallowedTools === undefined
+        ? { disallowedTools: [...BUILDER_READONLY_DISALLOWED_WRITE_TOOLS] }
+        : {};
     }
     return {};
   }
@@ -852,7 +886,7 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
     }
     const permissionProfile: ExecutionPermissionProfile = rawProfile ?? 'standard';
     if (permissionProfile === 'builder_readonly') {
-      if (kind !== 'codex' && kind !== 'claude') {
+      if (!BUILDER_READONLY_KINDS.has(kind)) {
         throw new RuntimeModuleError(
           'runtime_unavailable',
           `Runtime '${kind}' does not support read-only builder execution.`,
@@ -1589,7 +1623,7 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
       );
     }
     const permissionProfile: ExecutionPermissionProfile = rawPersistedProfile ?? 'standard';
-    if (permissionProfile === 'builder_readonly' && kind !== 'claude' && kind !== 'codex') {
+    if (permissionProfile === 'builder_readonly' && !BUILDER_READONLY_KINDS.has(kind)) {
       throw new RuntimeModuleError(
         'runtime_unavailable',
         `Runtime '${kind}' does not support read-only builder execution.`,
@@ -1675,6 +1709,7 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
       readonly cwdOverride?: string;
       readonly title?: string;
       readonly signal?: AbortSignal;
+      readonly handoffHistory?: readonly RuntimeHandoffTurn[];
     }
   ): Promise<OarLiveSessionHandle> {
     if (this.#oarAdapter.openSession === undefined) {
@@ -1697,14 +1732,7 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
 
     let skillServer: ServedMcpTools | undefined;
     try {
-      if (ctx.skills.length > 0) {
-        skillServer = await startRoleSkillMcpServer(ctx.skills);
-      }
       this.#assertOpen();
-      const allMcpServers: McpServer[] = [
-        ...ctx.mcpServers,
-        ...(skillServer === undefined ? [] : [skillServer.server])
-      ];
       const includeName =
         options.title !== undefined &&
         options.title.trim() !== '' &&
@@ -1718,15 +1746,14 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
           : (liveCaps.refusedSessionOptions ?? {});
       const isBuilderReadOnly = ctx.permissionProfile === 'builder_readonly';
       if (isBuilderReadOnly) {
-        if (ctx.kind === 'claude') {
-          if (liveRefused.userConfiguration !== undefined) {
-            throw new RuntimeModuleError(
-              'runtime_unavailable',
-              `Runtime '${ctx.kind}' does not support read-only builder execution.`,
-              'builder_readonly_unsupported'
-            );
-          }
-        } else if (ctx.kind !== 'codex') {
+        if (!BUILDER_READONLY_KINDS.has(ctx.kind)) {
+          throw new RuntimeModuleError(
+            'runtime_unavailable',
+            `Runtime '${ctx.kind}' does not support read-only builder execution.`,
+            'builder_readonly_unsupported'
+          );
+        }
+        if (ctx.kind === 'claude' && liveRefused.userConfiguration !== undefined) {
           throw new RuntimeModuleError(
             'runtime_unavailable',
             `Runtime '${ctx.kind}' does not support read-only builder execution.`,
@@ -1750,10 +1777,37 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
         }
       }
 
+      // `serveMcpTools` binds a random Bearer token via HTTP headers. Some CLIs
+      // refuse credentialed MCP servers (or any MCP at all); silently skip the
+      // local read-only server for them so the first-turn inline handoff still
+      // works and the session does not fail to open.
+      const supportsHttpMcp =
+        liveCaps.mcpTransports === undefined || liveCaps.mcpTransports.includes('http');
+      const localMcpRefused =
+        ctx.refusedSessionOptions.mcpServers !== undefined ||
+        ctx.refusedSessionOptions.mcpServerCredentials !== undefined ||
+        liveRefused.mcpServers !== undefined ||
+        liveRefused.mcpServerCredentials !== undefined;
+      const wantsLocalMcp =
+        ctx.skills.length > 0 || (options.handoffHistory?.length ?? 0) > 0;
+      if (wantsLocalMcp && supportsHttpMcp && !localMcpRefused) {
+        skillServer = await startRoleSkillMcpServer(ctx.skills, {
+          ...(options.handoffHistory === undefined
+            ? {}
+            : { handoffHistory: options.handoffHistory })
+        });
+      }
+      this.#assertOpen();
+      const allMcpServers: McpServer[] = [
+        ...ctx.mcpServers,
+        ...(skillServer === undefined ? [] : [skillServer.server])
+      ];
+
       const modeConfig = resolvePermissionModeSessionConfig(
         ctx.kind,
         isBuilderReadOnly ? 'full-access' : ctx.permissionMode,
-        isBuilderReadOnly
+        isBuilderReadOnly,
+        liveRefused
       );
       const mergedEnv: Readonly<Record<string, string | null>> = {
         ...ctx.env,
@@ -2107,6 +2161,7 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
   async createSession(input: {
     readonly preparationId: string;
     readonly title?: string;
+    readonly handoffHistory?: readonly RuntimeHandoffTurn[];
   }): Promise<RuntimeNativeSession> {
     return this.#track(async () => {
       assertUuid(input.preparationId, 'preparationId');
@@ -2127,7 +2182,10 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
       });
       const ctx = this.#contextForPreparation(preparation);
       const title = input.title?.trim() || `workbench-${preparation.scopeId.slice(0, 8)}`;
-      const handle = await this.#openManagedSession(ctx, { title });
+      const handle = await this.#openManagedSession(ctx, {
+        title,
+        ...(input.handoffHistory === undefined ? {} : { handoffHistory: input.handoffHistory })
+      });
       const createdAt = this.#now();
       const row: RuntimeSessionRow = {
         nativeSessionId: handle.nativeSessionId,

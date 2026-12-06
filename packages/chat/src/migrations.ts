@@ -167,5 +167,9 @@ export const chatMigrations: readonly ModuleMigration[] = [
       `ALTER TABLE chat_inputs ADD COLUMN responsible_role_revision INTEGER;`,
       `ALTER TABLE chat_inputs ADD COLUMN responsible_runtime_id TEXT;`
     ]
+  },
+  {
+    id: '0009-chat-runtime-handoff-ledger',
+    statements: [`ALTER TABLE chat_chats ADD COLUMN pending_handoff_json TEXT;`]
   }
 ];

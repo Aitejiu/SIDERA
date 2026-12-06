@@ -97,7 +97,7 @@ afterEach(() => {
 });
 
 describe('RUX-5 builder_readonly permission profile (RUX5-R2-01 & RUX5-R2-02)', () => {
-  it('exposes builderReadOnly for both codex and claude, enforces isolation across fresh open & resume, and fails closed on unsupported runtimes and refused userConfiguration', async () => {
+  it('exposes builderReadOnly for all six main CLIs, enforces isolation across fresh open & resume, and fails closed on non-main runtimes and refused userConfiguration', async () => {
     const root = trackedDir('workbench-builder-ro-');
     const ws = workspace(root, 'builder-ws');
     const db = createDb();
@@ -130,14 +130,15 @@ describe('RUX-5 builder_readonly permission profile (RUX5-R2-01 & RUX5-R2-02)', 
       });
       const pi = await runtime.installations.register({ executablePath: '/opt/pi', kind: 'pi' });
       const dsh = await runtime.installations.register({ executablePath: '/opt/dsh', kind: 'dsh' });
+      const kimi = await runtime.installations.register({ executablePath: '/opt/kimi', kind: 'kimi' });
 
-      expect(claude.capabilities.execution?.constraints?.builderReadOnly).toBe(true);
-      expect(codex.capabilities.execution?.constraints?.builderReadOnly).toBe(true);
-      expect(opencode.capabilities.execution?.constraints?.builderReadOnly).not.toBe(true);
-      expect(antigravity.capabilities.execution?.constraints?.builderReadOnly).not.toBe(true);
+      for (const installation of [claude, codex, opencode, antigravity, pi, dsh]) {
+        expect(installation.capabilities.execution?.constraints?.builderReadOnly).toBe(true);
+      }
+      expect(kimi.capabilities.execution?.constraints?.builderReadOnly).not.toBe(true);
 
-      // Legacy persisted non-codex/non-claude row carrying stale builderReadOnly flag is normalized cleanly on projection,
-      // while legacy persisted codex row without builderReadOnly upgrades to true
+      // Legacy persisted rows now normalize to the widened six-kind set while
+      // retaining unrelated real constraints.
       const projectedStaleOpenCode = projectInteractiveTerminalCapability(
         {
           ...opencode,
@@ -152,7 +153,7 @@ describe('RUX-5 builder_readonly permission profile (RUX5-R2-01 & RUX5-R2-02)', 
         },
         false
       );
-      expect(projectedStaleOpenCode.capabilities.execution?.constraints?.builderReadOnly).toBeUndefined();
+      expect(projectedStaleOpenCode.capabilities.execution?.constraints?.builderReadOnly).toBe(true);
       expect(projectedStaleOpenCode.capabilities.execution?.constraints?.steer).toBe(true);
 
       const projectedLegacyCodex = projectInteractiveTerminalCapability(
@@ -171,8 +172,8 @@ describe('RUX-5 builder_readonly permission profile (RUX5-R2-01 & RUX5-R2-02)', 
       );
       expect(projectedLegacyCodex.capabilities.execution?.constraints?.builderReadOnly).toBe(true);
 
-      // Unsupported runtimes fail closed BEFORE opening any session
-      for (const unsupported of [opencode, antigravity, pi, dsh]) {
+      // Non-main CLIs still fail closed BEFORE opening any session
+      for (const unsupported of [kimi]) {
         await expect(
           runtime.nativeSessions.prepare({
             runtimeId: unsupported.runtimeId,
@@ -301,7 +302,7 @@ describe('RUX-5 builder_readonly permission profile (RUX5-R2-01 & RUX5-R2-02)', 
         kind: 'claude',
         options: {
           resume: stdStart.nativeSessionRef?.sessionId,
-          userConfiguration: 'exclude',
+          userConfiguration: { exclude: ['instructions', 'mcp'] },
           launchArgs: ['--permission-mode', 'plan'],
           disallowedTools: EXPECTED_CLAUDE_DISALLOWED_TOOLS
         }
@@ -485,7 +486,7 @@ describe('RUX-5 builder_readonly permission profile (RUX5-R2-01 & RUX5-R2-02)', 
       expect(harnessB.openedSessions[0]).toMatchObject({
         kind: 'claude',
         options: {
-          userConfiguration: 'exclude',
+          userConfiguration: { exclude: ['instructions', 'mcp'] },
           launchArgs: ['--permission-mode', 'plan'],
           disallowedTools: EXPECTED_CLAUDE_DISALLOWED_TOOLS
         }
@@ -524,7 +525,7 @@ describe('RUX-5 builder_readonly permission profile (RUX5-R2-01 & RUX5-R2-02)', 
         kind: 'claude',
         options: {
           resume: freshSession.nativeSessionId,
-          userConfiguration: 'exclude',
+          userConfiguration: { exclude: ['instructions', 'mcp'] },
           launchArgs: ['--permission-mode', 'plan'],
           disallowedTools: EXPECTED_CLAUDE_DISALLOWED_TOOLS
         }

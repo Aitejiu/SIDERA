@@ -185,6 +185,17 @@ export interface RuntimeInputImage {
   readonly data: Uint8Array;
 }
 
+/** One completed earlier turn of the same chat, used only for read-only handoff tools. */
+export interface RuntimeHandoffTurn {
+  /** 1-based, ascending by conversation order. */
+  readonly turnNumber: number;
+  readonly inputId: Uuid;
+  readonly userText: string;
+  readonly assistantText: string;
+  readonly fileChangesSummary?: string;
+  readonly createdAt: string;
+}
+
 export interface RuntimeExecutionRequest {
   /** Caller-stable idempotency key for this execution attempt. */
   readonly operationId: Uuid;
@@ -200,6 +211,11 @@ export interface RuntimeExecutionRequest {
   readonly settings: ResolvedExecutionSettings;
   /** Resume this native session when present; the adapter must not invent one. */
   readonly nativeSessionRef?: NativeSessionRef;
+  /**
+   * Completed chat turns available to a read-only on-demand history tool when
+   * this start creates a new native session. Never appended to system prompts.
+   */
+  readonly handoffHistory?: readonly RuntimeHandoffTurn[];
 }
 
 export type OperationStatus = 'accepted' | 'busy' | 'rejected' | 'unknown';
@@ -910,6 +926,8 @@ export interface RuntimeNativeSessionService {
   createSession(input: {
     readonly preparationId: Uuid;
     readonly title?: string;
+    /** Optional read-only earlier-turn snapshot for an on-demand history tool. */
+    readonly handoffHistory?: readonly RuntimeHandoffTurn[];
   }): Promise<RuntimeNativeSession>;
   /** Reads the original owned native id; may promote an unverified row to ready. */
   getSession(reference: string | NativeSessionRef): Promise<RuntimeNativeSession>;

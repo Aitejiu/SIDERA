@@ -88,6 +88,7 @@ import {
   type ChatDirectoryCommandRow,
   type ChatInputAttachmentRow,
   type ChatInputRow,
+  type ChatPendingHandoff,
   type ChatRow,
   type RoleSwitchReceiptBinding,
   parsePriorityControlReceipt,
@@ -95,6 +96,13 @@ import {
   toChatSummary,
   toInputView
 } from './store.js';
+import {
+  computeHandoffByteBudget,
+  extractCompletedChatTurns,
+  formatConversationHandoffPrompt,
+  selectHandoffTurns,
+  type ExtractedChatTurn
+} from './handoff-budget.js';
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const TERMINAL: ReadonlySet<string> = new Set(['succeeded', 'failed', 'interrupted']);
@@ -123,6 +131,28 @@ function assertText(value: string, field: string): string {
 }
 function hash(value: unknown): string {
   return createHash('sha256').update(JSON.stringify(value)).digest('hex');
+}
+const SESSION_LOST_REASONS: ReadonlySet<string> = new Set([
+  'session_resume_not_found',
+  'session_unavailable',
+  'oar_resume_cwd_unsupported',
+  'exact_native_session_missing'
+]);
+/**
+ * Deterministic child operation id so a crash/replay of the same lost-resume
+ * turn cannot start two different handoff sessions.
+ */
+function deriveHandoffOperationId(operationId: string): string {
+  const hex = createHash('sha256')
+    .update(`workbench-handoff:${operationId}`)
+    .digest('hex')
+    .slice(0, 32)
+    .split('');
+  hex[12] = '5';
+  hex[16] = ((Number.parseInt(hex[16]!, 16) & 0x3) | 0x8).toString(16);
+  return `${hex.slice(0, 8).join('')}-${hex.slice(8, 12).join('')}-${hex
+    .slice(12, 16)
+    .join('')}-${hex.slice(16, 20).join('')}-${hex.slice(20, 32).join('')}`;
 }
 function priorityRequestHash(inputId: string, expectedCurrentInputId: string): string {
   return hash({
@@ -337,6 +367,14 @@ export interface ChatServiceImplOptions {
   readonly pollIntervalMs?: number;
   readonly now?: () => string;
   readonly idFactory?: () => string;
+}
+
+interface PreparedDispatchHandoff {
+  readonly ledger: ChatPendingHandoff;
+  readonly selectedTurns: readonly ExtractedChatTurn[];
+  readonly omittedTurnCount: number;
+  readonly allTurns: readonly ExtractedChatTurn[];
+  readonly promptText: string;
 }
 
 export class ChatServiceImpl implements ChatService {
@@ -571,16 +609,18 @@ export class ChatServiceImpl implements ChatService {
       );
     }
 
-    let sourceRole: Awaited<ReturnType<ChatCatalogPort['getRole']>> | undefined;
-    let source: Awaited<ReturnType<ChatCatalogPort['resolveExecution']>> | undefined;
+    // Best-effort source runtime attribution only. A missing/archived source
+    // role or an uninstalled old Runtime must never block switching away.
+    let sourceRuntimeId: string | undefined = chat.nativeSessionRef?.runtimeId;
     try {
-      sourceRole = await this.#catalog.getRole({ roleId: chat.roleId });
+      const sourceRole = await this.#catalog.getRole({ roleId: chat.roleId });
       this.#assertOpen();
-      source = await this.#catalog.resolveExecution({
+      const source = await this.#catalog.resolveExecution({
         roleRef: { roleId: sourceRole.roleId, revision: sourceRole.revision }
       });
       this.#assertOpen();
-    } catch (error) {
+      sourceRuntimeId = source.runtimeId ?? sourceRuntimeId;
+    } catch {
       if (this.#closed) {
         throw new ChatModuleError('chat_closed', 'The chat module is closed.', 'chat_closed');
       }
@@ -592,18 +632,8 @@ export class ChatServiceImpl implements ChatService {
         request.expectedRevision
       );
       if (committed !== undefined) return committed;
-      throw new ChatModuleError(
-        'runtime_incompatible',
-        'The current role installation cannot be confirmed.',
-        'runtime_incompatible'
-      );
-    }
-    if (sourceRole === undefined || source === undefined) {
-      throw new ChatModuleError(
-        'runtime_incompatible',
-        'The current role installation cannot be confirmed.',
-        'runtime_incompatible'
-      );
+      // The old role/runtime no longer resolves. Continue with whatever
+      // attribution the chat still has; the target role decides runnability.
     }
 
     let targetRole: Awaited<ReturnType<ChatCatalogPort['getRole']>> | undefined;
@@ -688,21 +718,12 @@ export class ChatServiceImpl implements ChatService {
       throw new ChatModuleError('role_not_runnable', 'The target role is archived.', 'role_archived');
     }
     if (
-      source.runtimeId === undefined ||
       target.runtimeId === undefined ||
-      runtimeInstallationMissing(source) ||
       runtimeInstallationMissing(target)
     ) {
       throw new ChatModuleError(
         'runtime_incompatible',
-        'The source or target installation is not confirmed.',
-        'runtime_incompatible'
-      );
-    }
-    if (source.runtimeId !== target.runtimeId) {
-      throw new ChatModuleError(
-        'runtime_incompatible',
-        'The target role uses another Runtime installation.',
+        'The target installation is not confirmed.',
         'runtime_incompatible'
       );
     }
@@ -723,6 +744,7 @@ export class ChatServiceImpl implements ChatService {
         targetRoleId: targetRole.roleId,
         targetRoleRevision: targetRole.revision,
         runtimeId: target.runtimeId,
+        ...(sourceRuntimeId === undefined ? {} : { sourceRuntimeId }),
         requestHash
       });
     } catch (error) {
@@ -765,12 +787,6 @@ export class ChatServiceImpl implements ChatService {
         throw new ChatModuleError('same_role', 'The chat already uses this role.', 'same_role');
       case 'busy':
         throw new ChatModuleError('chat_busy', 'The chat is not idle.', outcome.reasonCode);
-      case 'session_unverified':
-        throw new ChatModuleError(
-          'chat_busy',
-          'The chat has a native session or a possible earlier dispatch.',
-          'role_switch_session_unverified'
-        );
     }
   }
 
@@ -855,8 +871,7 @@ export class ChatServiceImpl implements ChatService {
       expectedRevision: request.expectedRevision,
       expectedNativeSessionRef: expectedRef,
       expectedDirectory,
-      unavailableInputId: request.unavailableInputId,
-      runtimeId: expectedRef.runtimeId
+      unavailableInputId: request.unavailableInputId
     });
     if (replay.status === 'duplicate') return replay.receipt;
     if (replay.status === 'conflict') {
@@ -946,7 +961,7 @@ export class ChatServiceImpl implements ChatService {
       );
     }
 
-    await this.#resolveContextRestartAssignment(chat.roleId, expectedRef.runtimeId);
+    await this.#resolveContextRestartAssignment(chat.roleId);
 
     let unavailable: import('@workbench/runtime').ExecutionStartReceipt;
     try {
@@ -993,8 +1008,9 @@ export class ChatServiceImpl implements ChatService {
     }
     // Catalog is outside the Chat transaction. Re-confirm the current role's
     // installation after the Runtime read; this is the last async boundary
-    // before the atomic commit.
-    await this.#resolveContextRestartAssignment(chat.roleId, expectedRef.runtimeId);
+    // before the atomic commit. The target runtime may differ from the failed
+    // session's runtime when the role was reconfigured.
+    const resolved = await this.#resolveContextRestartAssignment(chat.roleId);
     // The helper checks open before it returns, but the caller resumes after
     // that promise. Close is synchronous with the following transaction; this
     // final gate prevents a boundary from committing after Chat.close().
@@ -1015,7 +1031,7 @@ export class ChatServiceImpl implements ChatService {
         unavailableOperationId: latest.operationId,
         unavailableExecutionId: unavailable.executionId,
         roleId: chat.roleId,
-        runtimeId: expectedRef.runtimeId
+        runtimeId: resolved.assignment.runtimeId!
       });
     } catch {
       if (this.#closed) {
@@ -1051,8 +1067,7 @@ export class ChatServiceImpl implements ChatService {
   }
 
   async #resolveContextRestartAssignment(
-    roleId: string,
-    expectedRuntimeId: string
+    roleId: string
   ): Promise<{
     readonly role: Awaited<ReturnType<ChatCatalogPort['getRole']>>;
     readonly assignment: Awaited<ReturnType<ChatCatalogPort['resolveExecution']>>;
@@ -1118,13 +1133,6 @@ export class ChatServiceImpl implements ChatService {
         'context_evidence_stale'
       );
     }
-    if (assignment.runtimeId !== expectedRuntimeId) {
-      throw new ChatModuleError(
-        'runtime_incompatible',
-        'The current role uses another Runtime installation.',
-        'runtime_incompatible'
-      );
-    }
     if (!assignment.runnable || assignment.settings.model === undefined) {
       throw new ChatModuleError(
         'role_not_runnable',
@@ -1132,9 +1140,9 @@ export class ChatServiceImpl implements ChatService {
         'role_not_runnable'
       );
     }
-    // The earlier assignment is a historical pinned read. The final admission
-    // uses Catalog's current-head opt-in so a role revision/archive or Runtime
-    // config change before this read cannot be mistaken for current evidence.
+    // The final admission uses Catalog's current-head opt-in so a role
+    // revision/archive or Runtime config change before this read cannot be
+    // mistaken for current evidence.
     let currentAssignment: Awaited<ReturnType<ChatCatalogPort['resolveExecution']>>;
     try {
       currentAssignment = await this.#catalog.resolveExecution({
@@ -1186,8 +1194,7 @@ export class ChatServiceImpl implements ChatService {
     }
     if (
       currentAssignment.runtimeId === undefined ||
-      runtimeInstallationMissing(currentAssignment) ||
-      currentAssignment.runtimeId !== expectedRuntimeId
+      runtimeInstallationMissing(currentAssignment)
     ) {
       throw new ChatModuleError(
         'runtime_incompatible',
@@ -3408,12 +3415,32 @@ export class ChatServiceImpl implements ChatService {
     }
     if (this.#closed) return;
     if (receipt.status === 'accepted' && receipt.executionId !== undefined) {
+      const pendingHandoff = this.#store.getChat(chat.chatId)?.pendingHandoff;
+      const recoveredHandoff =
+        pendingHandoff === undefined
+          ? undefined
+          : this.#buildHandoffSelection({
+              chatId: chat.chatId,
+              currentInputId: input.inputId,
+              ...(pendingHandoff.coveredThroughInputId === undefined
+                ? {}
+                : { coveredThroughInputId: pendingHandoff.coveredThroughInputId }),
+              currentComposedPrompt: input.text,
+              imageCount: 0,
+              textAttachmentBytes: 0
+            });
       const applied = this.#store.markStartAccepted(
         chat.chatId,
         input.inputId,
         input.operationId,
         receipt.executionId,
-        receipt.nativeSessionRef
+        receipt.nativeSessionRef,
+        pendingHandoff === undefined
+          ? {}
+          : {
+              consumeHandoffId: pendingHandoff.handoffId,
+              replaceNativeSessionRef: true
+            }
       );
       if (!applied) return;
       await this.#appendRecord(chat.chatId, 'input.recovered', {
@@ -3421,6 +3448,24 @@ export class ChatServiceImpl implements ChatService {
         operationId: input.operationId,
         executionId: receipt.executionId
       });
+      if (pendingHandoff !== undefined && recoveredHandoff !== undefined) {
+        await this.#appendRecord(chat.chatId, 'chat.runtime_handoff', {
+          handoffId: pendingHandoff.handoffId,
+          reason: pendingHandoff.reason,
+          ...(pendingHandoff.fromRuntimeId === undefined
+            ? {}
+            : { fromRuntimeId: pendingHandoff.fromRuntimeId }),
+          ...(pendingHandoff.coveredThroughInputId === undefined
+            ? {}
+            : { coveredThroughInputId: pendingHandoff.coveredThroughInputId }),
+          ...(pendingHandoff.originalReasonCode === undefined
+            ? {}
+            : { originalReasonCode: pendingHandoff.originalReasonCode }),
+          toRuntimeId: receipt.nativeSessionRef?.runtimeId,
+          selectedTurnCount: recoveredHandoff.selectedTurns.length,
+          omittedTurnCount: recoveredHandoff.omittedTurnCount
+        });
+      }
       if (this.#closed) return;
       for (const control of this.#store.acceptedStopControls(chat.chatId)) {
         await this.#ensureStopControl(control);
@@ -4083,6 +4128,259 @@ export class ChatServiceImpl implements ChatService {
     return 'done';
   }
 
+  #buildHandoffSelection(input: {
+    readonly chatId: string;
+    readonly currentInputId: string;
+    readonly coveredThroughInputId?: string;
+    readonly currentComposedPrompt: string;
+    readonly imageCount: number;
+    readonly textAttachmentBytes: number;
+  }): {
+    readonly selectedTurns: readonly ExtractedChatTurn[];
+    readonly omittedTurnCount: number;
+    readonly allTurns: readonly ExtractedChatTurn[];
+    readonly promptText: string;
+  } {
+    const turns = extractCompletedChatTurns(
+      this.#store.handoffInputs(input.chatId),
+      this.#store.handoffRecords(input.chatId),
+      {
+        currentInputId: input.currentInputId,
+        ...(input.coveredThroughInputId === undefined
+          ? {}
+          : { coveredThroughInputId: input.coveredThroughInputId })
+      }
+    );
+    const contextWindow = this.#store.latestKnownContextWindow(input.chatId);
+    const budgetBytes = computeHandoffByteBudget({
+      currentInputBytes: Buffer.byteLength(input.currentComposedPrompt, 'utf8'),
+      imageCount: input.imageCount,
+      textAttachmentBytes: input.textAttachmentBytes,
+      ...(contextWindow === undefined ? {} : { modelWindowBytes: contextWindow * 4 })
+    });
+    const selection = selectHandoffTurns(turns, budgetBytes);
+    return {
+      selectedTurns: selection.selectedTurns,
+      omittedTurnCount: selection.omittedTurnCount,
+      allTurns: selection.allTurns,
+      promptText: formatConversationHandoffPrompt(
+        {
+          selectedTurns: selection.selectedTurns,
+          omittedTurnCount: selection.omittedTurnCount,
+          hasHistoryMcpTool: selection.omittedTurnCount > 0
+        },
+        input.currentComposedPrompt
+      )
+    };
+  }
+
+  async #completeAcceptedStart(input: {
+    readonly chatId: string;
+    readonly inputId: string;
+    readonly operationId: string;
+    readonly receipt: import('@workbench/runtime').ExecutionStartReceipt;
+    readonly handoff?: PreparedDispatchHandoff;
+  }): Promise<boolean> {
+    if (input.receipt.status !== 'accepted' || input.receipt.executionId === undefined) {
+      return false;
+    }
+    const applied = this.#store.markStartAccepted(
+      input.chatId,
+      input.inputId,
+      input.operationId,
+      input.receipt.executionId,
+      input.receipt.nativeSessionRef,
+      input.handoff === undefined
+        ? {}
+        : {
+            consumeHandoffId: input.handoff.ledger.handoffId,
+            replaceNativeSessionRef: true
+          }
+    );
+    if (!applied) return false;
+    await this.#appendRecord(input.chatId, 'input.accepted', {
+      inputId: input.inputId,
+      operationId: input.operationId,
+      executionId: input.receipt.executionId
+    });
+    if (input.handoff !== undefined) {
+      const ledger = input.handoff.ledger;
+      await this.#appendRecord(input.chatId, 'chat.runtime_handoff', {
+        handoffId: ledger.handoffId,
+        reason: ledger.reason,
+        ...(ledger.fromRuntimeId === undefined
+          ? {}
+          : { fromRuntimeId: ledger.fromRuntimeId }),
+        ...(ledger.coveredThroughInputId === undefined
+          ? {}
+          : { coveredThroughInputId: ledger.coveredThroughInputId }),
+        ...(ledger.originalReasonCode === undefined
+          ? {}
+          : { originalReasonCode: ledger.originalReasonCode }),
+        toRuntimeId: input.receipt.nativeSessionRef?.runtimeId,
+        selectedTurnCount: input.handoff.selectedTurns.length,
+        omittedTurnCount: input.handoff.omittedTurnCount
+      });
+    }
+    if (this.#closed) return true;
+    for (const control of this.#store.acceptedStopControls(input.chatId)) {
+      await this.#ensureStopControl(control);
+    }
+    this.#ensureLoop();
+    return true;
+  }
+
+  async #applyStartFailureAndRecord(
+    chat: ChatRow,
+    input: ChatInputRow,
+    receipt: import('@workbench/runtime').ExecutionStartReceipt,
+    fallback: { readonly rejected: string; readonly unknown: string },
+    operationId: string
+  ): Promise<StartFailureFact | undefined> {
+    const fact = this.#applyStartFailure(chat, input, receipt, fallback, operationId);
+    if (fact === undefined) return undefined;
+    if (fact.kind === 'busy') {
+      await this.#appendRecord(chat.chatId, 'input.busy', {
+        inputId: input.inputId,
+        operationId,
+        attempt: fact.attempt,
+        reasonCode: fact.reasonCode
+      });
+    } else if (fact.kind === 'rejected') {
+      await this.#appendRecord(chat.chatId, 'input.rejected', {
+        inputId: input.inputId,
+        operationId,
+        reasonCode: fact.reasonCode
+      });
+    } else {
+      await this.#appendRecord(chat.chatId, 'input.unknown', {
+        inputId: input.inputId,
+        operationId,
+        reasonCode: fact.reasonCode
+      });
+    }
+    if (!this.#closed) await this.#settlePriority(chat.chatId);
+    return fact;
+  }
+
+  /**
+   * Same-Runtime resume was definitively rejected as a lost/unavailable
+   * session. Arm the ledger, derive a deterministic child operation id and
+   * retry exactly once without the old native pointer, carrying history.
+   */
+  async #trySessionLostHandoff(input: {
+    readonly chat: ChatRow;
+    readonly input: ChatInputRow;
+    readonly assignment: import('@workbench/catalog').ResolvedExecutionAssignment;
+    readonly workspaceDirectory: string;
+    readonly operationId: string;
+    readonly receipt: import('@workbench/runtime').ExecutionStartReceipt;
+    readonly currentComposedPrompt: string;
+    readonly textAttachmentBytes: number;
+    readonly imageCount: number;
+    readonly images: readonly import('@workbench/runtime').RuntimeInputImage[];
+  }): Promise<boolean> {
+    const nativeSessionRef = input.chat.nativeSessionRef;
+    const reasonCode = input.receipt.reasonCode;
+    if (
+      nativeSessionRef === undefined ||
+      reasonCode === undefined ||
+      !SESSION_LOST_REASONS.has(reasonCode)
+    ) {
+      return false;
+    }
+    const coveredThroughInputId = this.#store.latestCompletedMessageInputId(
+      input.chat.chatId,
+      input.input.queueOrder
+    );
+    if (coveredThroughInputId === undefined) return false;
+    const ledger: ChatPendingHandoff = {
+      handoffId: this.#idFactory(),
+      reason: 'session_lost',
+      coveredThroughInputId,
+      fromRuntimeId: nativeSessionRef.runtimeId,
+      originalReasonCode: reasonCode,
+      createdAt: this.#now()
+    };
+    const armed = this.#store.armRuntimeHandoff({
+      chatId: input.chat.chatId,
+      handoff: ledger,
+      clearModelOverrides: false
+    });
+    if (armed === undefined || this.#closed) return false;
+    const selection = this.#buildHandoffSelection({
+      chatId: input.chat.chatId,
+      currentInputId: input.input.inputId,
+      coveredThroughInputId,
+      currentComposedPrompt: input.currentComposedPrompt,
+      imageCount: input.imageCount,
+      textAttachmentBytes: input.textAttachmentBytes
+    });
+    const handoffOperationId = deriveHandoffOperationId(input.operationId);
+    if (
+      !this.#store.rebindInputOperation(
+        input.chat.chatId,
+        input.input.inputId,
+        input.operationId,
+        handoffOperationId
+      )
+    ) {
+      return false;
+    }
+    const handoff: PreparedDispatchHandoff = { ledger, ...selection };
+
+    let receipt: import('@workbench/runtime').ExecutionStartReceipt;
+    try {
+      receipt = await this.#runtime.start({
+        operationId: handoffOperationId,
+        runtimeId: input.assignment.runtimeId!,
+        workspaceDirectory: input.workspaceDirectory,
+        input: {
+          text: handoff.promptText,
+          ...(input.images.length === 0 ? {} : { images: input.images })
+        },
+        settings: input.assignment.settings,
+        ...(handoff.omittedTurnCount > 0 ? { handoffHistory: handoff.allTurns } : {})
+      });
+    } catch (error) {
+      if (this.#closed) return true;
+      const applied = this.#store.markStartFailure(
+        input.chat.chatId,
+        input.input.inputId,
+        handoffOperationId,
+        'unknown',
+        errorReason(error, 'start_unknown')
+      );
+      if (applied) {
+        await this.#appendRecord(input.chat.chatId, 'input.unknown', {
+          inputId: input.input.inputId,
+          operationId: handoffOperationId,
+          reasonCode: errorReason(error, 'start_unknown')
+        });
+      }
+      return true;
+    }
+    if (this.#closed) return true;
+    if (receipt.status === 'accepted' && receipt.executionId !== undefined) {
+      await this.#completeAcceptedStart({
+        chatId: input.chat.chatId,
+        inputId: input.input.inputId,
+        operationId: handoffOperationId,
+        receipt,
+        handoff
+      });
+      return true;
+    }
+    await this.#applyStartFailureAndRecord(
+      armed,
+      input.input,
+      receipt,
+      { rejected: 'start_rejected', unknown: 'start_unknown' },
+      handoffOperationId
+    );
+    return true;
+  }
+
   async #dispatch(chat: ChatRow): Promise<void> {
     if (this.#closed || chat.status === 'archived' || chat.queuePaused) return;
     if (this.#compactingChats.has(chat.chatId)) return;
@@ -4105,15 +4403,23 @@ export class ChatServiceImpl implements ChatService {
       return;
     }
 
+    const claimedChat = this.#store.getChat(chat.chatId) ?? chat;
+    let settings = claimedChat.settings;
     let assignment: import('@workbench/catalog').ResolvedExecutionAssignment;
-    try {
-      const role = await this.#catalog.getRole({ roleId: chat.roleId });
-      if (this.#closed) return;
-      assignment = await this.#catalog.resolveExecution({
+    const resolveAssignment = async (): Promise<
+      import('@workbench/catalog').ResolvedExecutionAssignment | undefined
+    > => {
+      const role = await this.#catalog.getRole({ roleId: claimedChat.roleId });
+      if (this.#closed) return undefined;
+      return this.#catalog.resolveExecution({
         roleRef: { roleId: role.roleId, revision: role.revision },
-        ...(Object.keys(chat.settings).length === 0 ? {} : { overrides: chat.settings })
+        ...(Object.keys(settings).length === 0 ? {} : { overrides: settings })
       });
-      if (this.#closed) return;
+    };
+    try {
+      const resolved = await resolveAssignment();
+      if (resolved === undefined) return;
+      assignment = resolved;
     } catch (error) {
       if (this.#closed) return;
       this.#store.markPreDispatchFailure(
@@ -4133,19 +4439,36 @@ export class ChatServiceImpl implements ChatService {
     // record-write failure must not be reclassified as a Catalog/runnable error.
     // The first-turn boundary is crossed only when the target owns a native
     // Session. A pure busy or an accepted attempt without a Session stays open.
-    const firstTurnOpen = chat.nativeSessionRef === undefined;
-    const switched = firstTurnOpen ? this.#store.latestRoleSwitch(chat.chatId) : undefined;
+    const preliminaryCrossRuntime =
+      claimedChat.nativeSessionRef !== undefined &&
+      claimedChat.nativeSessionRef.runtimeId !== assignment.runtimeId;
+    let clearedModelOverrides = false;
     if (
-      switched !== undefined &&
-      (switched.roleId !== chat.roleId || switched.runtimeId !== assignment.runtimeId)
+      (preliminaryCrossRuntime || claimedChat.pendingHandoff !== undefined) &&
+      (settings.model !== undefined || settings.thinking !== undefined) &&
+      (preliminaryCrossRuntime || !assignment.runnable)
     ) {
-      this.#store.markPreDispatchFailure(chat.chatId, input.inputId, 'role_runtime_changed');
-      await this.#appendRecord(chat.chatId, 'input.rejected', {
-        inputId: input.inputId,
-        operationId,
-        reasonCode: 'role_runtime_changed'
-      });
-      return;
+      const { model: _model, thinking: _thinking, ...rest } = settings;
+      settings = rest;
+      clearedModelOverrides = true;
+      try {
+        const resolved = await resolveAssignment();
+        if (resolved === undefined) return;
+        assignment = resolved;
+      } catch (error) {
+        if (this.#closed) return;
+        this.#store.markPreDispatchFailure(
+          chat.chatId,
+          input.inputId,
+          errorReason(error, 'chat_not_runnable')
+        );
+        await this.#appendRecord(chat.chatId, 'input.rejected', {
+          inputId: input.inputId,
+          operationId,
+          reasonCode: errorReason(error, 'chat_not_runnable')
+        });
+        return;
+      }
     }
     if (
       !assignment.runnable ||
@@ -4163,30 +4486,63 @@ export class ChatServiceImpl implements ChatService {
       return;
     }
 
-    const currentChat = this.#store.getChat(chat.chatId) ?? chat;
+    let currentChat = this.#store.getChat(chat.chatId) ?? chat;
     const workspaceDirectory = currentChat.directory ?? this.#defaultWorkspaceDirectory;
     if (currentChat.nativeSessionRef === undefined) {
       const restart = this.#store.latestContextRestart(chat.chatId);
       if (restart !== undefined) {
         const boundary = restart.receipt;
-        const reason =
-          boundary !== undefined && boundary.runtimeId !== assignment.runtimeId
-            ? 'runtime_incompatible'
-            : 'context_evidence_stale';
         if (
           boundary === undefined ||
           boundary.roleId !== currentChat.roleId ||
-          boundary.runtimeId !== assignment.runtimeId ||
           boundary.directory !== workspaceDirectory
         ) {
-          this.#store.markPreDispatchFailure(chat.chatId, input.inputId, reason);
+          this.#store.markPreDispatchFailure(
+            chat.chatId,
+            input.inputId,
+            'context_evidence_stale'
+          );
           await this.#appendRecord(chat.chatId, 'input.rejected', {
             inputId: input.inputId,
             operationId,
-            reasonCode: reason
+            reasonCode: 'context_evidence_stale'
           });
           return;
         }
+      }
+    }
+
+    const crossingRuntime =
+      currentChat.nativeSessionRef !== undefined &&
+      currentChat.nativeSessionRef.runtimeId !== assignment.runtimeId;
+    if (crossingRuntime) {
+      const coveredThroughInputId = this.#store.latestCompletedMessageInputId(
+        chat.chatId,
+        input.queueOrder
+      );
+      const ledger: ChatPendingHandoff = {
+        handoffId: this.#idFactory(),
+        reason: 'runtime_switched',
+        ...(coveredThroughInputId === undefined ? {} : { coveredThroughInputId }),
+        fromRuntimeId: currentChat.nativeSessionRef!.runtimeId,
+        createdAt: this.#now()
+      };
+      const armed = this.#store.armRuntimeHandoff({
+        chatId: chat.chatId,
+        handoff: ledger,
+        clearModelOverrides: true
+      });
+      if (armed === undefined) return;
+      currentChat = armed;
+    } else if (currentChat.pendingHandoff !== undefined) {
+      if (currentChat.nativeSessionRef !== undefined || clearedModelOverrides) {
+        const armed = this.#store.armRuntimeHandoff({
+          chatId: chat.chatId,
+          handoff: currentChat.pendingHandoff,
+          clearModelOverrides: clearedModelOverrides
+        });
+        if (armed === undefined) return;
+        currentChat = armed;
       }
     }
 
@@ -4244,66 +4600,88 @@ export class ChatServiceImpl implements ChatService {
           return;
         }
       }
+      const currentComposedPrompt = composeInputPrompt(
+        input.text,
+        input.projectRefs,
+        textAttachments
+      );
+      const textAttachmentBytes = textAttachments.reduce(
+        (sum, attachment) => sum + Buffer.byteLength(attachment.snapshotText, 'utf8'),
+        0
+      );
+      const handoff: PreparedDispatchHandoff | undefined =
+        currentChat.pendingHandoff === undefined
+          ? undefined
+          : {
+              ledger: currentChat.pendingHandoff,
+              ...this.#buildHandoffSelection({
+                chatId: chat.chatId,
+                currentInputId: input.inputId,
+                ...(currentChat.pendingHandoff.coveredThroughInputId === undefined
+                  ? {}
+                  : {
+                      coveredThroughInputId:
+                        currentChat.pendingHandoff.coveredThroughInputId
+                    }),
+                currentComposedPrompt,
+                imageCount: imageAttachments.length,
+                textAttachmentBytes
+              })
+            };
       const receipt = await this.#runtime.start({
         operationId,
         runtimeId: assignment.runtimeId!,
         workspaceDirectory,
         input: {
-          text: composeInputPrompt(input.text, input.projectRefs, textAttachments),
+          text: handoff?.promptText ?? currentComposedPrompt,
           ...(images.length === 0 ? {} : { images })
         },
         settings: assignment.settings,
-        ...(chat.nativeSessionRef === undefined
+        ...(currentChat.nativeSessionRef === undefined
           ? {}
-          : { nativeSessionRef: chat.nativeSessionRef })
+          : { nativeSessionRef: currentChat.nativeSessionRef }),
+        ...(handoff !== undefined && handoff.omittedTurnCount > 0
+          ? { handoffHistory: handoff.allTurns }
+          : {})
       });
       if (this.#closed) return;
       if (receipt.status === 'accepted' && receipt.executionId !== undefined) {
-        const applied = this.#store.markStartAccepted(
-          chat.chatId,
-          input.inputId,
-          operationId,
-          receipt.executionId,
-          receipt.nativeSessionRef
-        );
-        if (!applied) return;
-        await this.#appendRecord(chat.chatId, 'input.accepted', {
+        await this.#completeAcceptedStart({
+          chatId: chat.chatId,
           inputId: input.inputId,
           operationId,
-          executionId: receipt.executionId
+          receipt,
+          ...(handoff === undefined ? {} : { handoff })
         });
-        if (this.#closed) return;
-        for (const control of this.#store.acceptedStopControls(chat.chatId)) {
-          await this.#ensureStopControl(control);
-        }
-        this.#ensureLoop();
       } else {
-        const fact = this.#applyStartFailure(chat, input, receipt, {
-          rejected: 'start_rejected',
-          unknown: 'start_unknown'
-        }, operationId);
-        if (fact === undefined) return;
-        if (fact.kind === 'busy') {
-          await this.#appendRecord(chat.chatId, 'input.busy', {
-            inputId: input.inputId,
+        if (
+          handoff === undefined &&
+          receipt.status === 'rejected' &&
+          currentChat.nativeSessionRef !== undefined &&
+          receipt.reasonCode !== undefined &&
+          SESSION_LOST_REASONS.has(receipt.reasonCode)
+        ) {
+          const recovered = await this.#trySessionLostHandoff({
+            chat: currentChat,
+            input,
+            assignment,
+            workspaceDirectory,
             operationId,
-            attempt: fact.attempt,
-            reasonCode: fact.reasonCode
+            receipt,
+            currentComposedPrompt,
+            textAttachmentBytes,
+            imageCount: imageAttachments.length,
+            images
           });
-        } else if (fact.kind === 'rejected') {
-          await this.#appendRecord(chat.chatId, 'input.rejected', {
-            inputId: input.inputId,
-            operationId,
-            reasonCode: fact.reasonCode
-          });
-        } else {
-          await this.#appendRecord(chat.chatId, 'input.unknown', {
-            inputId: input.inputId,
-            operationId,
-            reasonCode: fact.reasonCode
-          });
+          if (recovered) return;
         }
-        await this.#settlePriority(chat.chatId);
+        await this.#applyStartFailureAndRecord(
+          chat,
+          input,
+          receipt,
+          { rejected: 'start_rejected', unknown: 'start_unknown' },
+          operationId
+        );
       }
     } catch (error) {
       if (this.#closed) return;

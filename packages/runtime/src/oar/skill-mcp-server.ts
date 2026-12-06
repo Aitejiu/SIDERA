@@ -1,6 +1,7 @@
 import type { HostTool, ServedMcpTools } from '@botiverse/oar';
 import { isMap, isScalar, parseDocument } from 'yaml';
 
+import type { RuntimeHandoffTurn } from '../contracts.js';
 import type { ValidatedSkillPackageFile } from '../resource-content.js';
 
 export const WORKBENCH_SKILLS_MCP_SERVER_NAME = 'workbench-skills';
@@ -103,20 +104,24 @@ function safeRelativeSkillPath(raw: unknown): string | undefined {
 }
 
 /**
- * Serves read-only role skill tools over loopback HTTP MCP (`127.0.0.1` +
- * random Bearer token) backed strictly by the validated in-memory skill
- * snapshot. Never accesses arbitrary host files.
+ * Serves read-only role skill tools and, when requested, a read-only earlier
+ * conversation-turn tool over loopback HTTP MCP (`127.0.0.1` + random Bearer
+ * token) backed strictly by the validated in-memory snapshots. Never accesses
+ * arbitrary host files.
  */
 export async function startRoleSkillMcpServer(
-  skills: readonly PreparedRoleSkill[]
+  skills: readonly PreparedRoleSkill[],
+  options: { readonly handoffHistory?: readonly RuntimeHandoffTurn[] } = {}
 ): Promise<ServedMcpTools> {
   const byName = new Map<string, PreparedRoleSkill>();
   for (const skill of skills) {
     byName.set(skill.name, skill);
   }
 
-  const tools: HostTool[] = [
-    {
+  const tools: HostTool[] = [];
+
+  if (skills.length > 0) {
+    tools.push({
       name: 'read_role_skill',
       description:
         'Read the pinned SKILL.md specification and bundled file manifest of a skill mounted on this role.',
@@ -175,8 +180,9 @@ export async function startRoleSkillMcpServer(
           rootFile.content
         ].join('\n');
       }
-    },
-    {
+    });
+
+    tools.push({
       name: 'read_role_skill_file',
       description:
         'Read a specific bundled file from a mounted role skill package by exact manifest relative path.',
@@ -269,16 +275,110 @@ export async function startRoleSkillMcpServer(
         }
         return file.content;
       }
-    }
-  ];
+    });
+  }
 
-  // Lazy-import `@botiverse/oar` only when skills are actually mounted so
-  // root `@workbench/runtime` import stays zero-I/O and low-memory.
+  const handoffHistory = options.handoffHistory;
+  if (handoffHistory !== undefined && handoffHistory.length > 0) {
+    const orderedHistory = [...handoffHistory].sort((left, right) => left.turnNumber - right.turnNumber);
+    tools.push({
+      name: 'read_earlier_chat_turns',
+      description:
+        'Read earlier completed turns of this same conversation that were omitted from the initial handoff for brevity. Read-only.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          beforeTurn: {
+            type: 'integer',
+            minimum: 1,
+            description:
+              'Only return turns with a turn number lower than this value. Omit for the most recent earlier turns.'
+          },
+          limit: {
+            type: 'integer',
+            minimum: 1,
+            maximum: 25,
+            description: 'Maximum turns to return; defaults to 10 and is capped at 25.'
+          }
+        },
+        additionalProperties: false
+      },
+      annotations: {
+        title: 'Read earlier chat turns',
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false
+      },
+      handler(input) {
+        const rawBeforeTurn = input.beforeTurn;
+        if (
+          rawBeforeTurn !== undefined &&
+          (typeof rawBeforeTurn !== 'number' ||
+            !Number.isInteger(rawBeforeTurn) ||
+            rawBeforeTurn < 1)
+        ) {
+          return {
+            isError: true,
+            content: [{ type: 'text', text: "'beforeTurn' must be a positive integer." }]
+          };
+        }
+        const rawLimit = input.limit;
+        if (
+          rawLimit !== undefined &&
+          (typeof rawLimit !== 'number' ||
+            !Number.isInteger(rawLimit) ||
+            rawLimit < 1 ||
+            rawLimit > 25)
+        ) {
+          return {
+            isError: true,
+            content: [{ type: 'text', text: "'limit' must be an integer between 1 and 25." }]
+          };
+        }
+        const beforeTurn = rawBeforeTurn as number | undefined;
+        const limit = (rawLimit as number | undefined) ?? 10;
+        const available = orderedHistory.filter(
+          (turn) => beforeTurn === undefined || turn.turnNumber < beforeTurn
+        );
+        const page = available.slice(Math.max(0, available.length - limit));
+        if (page.length === 0) {
+          return 'No earlier completed turns match this request.';
+        }
+        const hasMore = available.length > page.length;
+        const oldestTurnNumber = page[0]!.turnNumber;
+        const newestTurnNumber = page[page.length - 1]!.turnNumber;
+        const blocks = page.map((turn) => {
+          const lines = [
+            `[Historical turn ${turn.turnNumber}]`,
+            `User: ${turn.userText}`,
+            `Assistant: ${turn.assistantText}`
+          ];
+          if (turn.fileChangesSummary !== undefined && turn.fileChangesSummary !== '') {
+            lines.push(`Changed files: ${turn.fileChangesSummary}`);
+          }
+          return lines.join('\n');
+        });
+        return [
+          `Earlier turns ${oldestTurnNumber}-${newestTurnNumber} of this conversation:`,
+          ...blocks,
+          `hasMore: ${hasMore}`,
+          `oldestTurnNumber: ${oldestTurnNumber}`,
+          ...(hasMore ? [`nextBeforeTurn: ${oldestTurnNumber}`] : [])
+        ].join('\n\n');
+      }
+    });
+  }
+
+  // Lazy-import `@botiverse/oar` only when local MCP tools are actually mounted
+  // so root `@workbench/runtime` import stays zero-I/O and low-memory.
   const { serveMcpTools } = await import('@botiverse/oar');
   return serveMcpTools({
     name: WORKBENCH_SKILLS_MCP_SERVER_NAME,
     instructions:
-      'Read-only access to the pinned skill packages mounted for the active Agent Workbench role.',
+      skills.length > 0
+        ? 'Read-only access to the pinned skill packages mounted for the active Agent Workbench role and to earlier turns of this conversation.'
+        : 'Read-only access to earlier turns of this conversation.',
     tools
   });
 }

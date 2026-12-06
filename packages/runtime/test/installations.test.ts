@@ -233,7 +233,7 @@ describe('OAR-2 14-runtime registration and full OAR capability projection', () 
       status: 'supported',
       reasonCode: 'oar-execution'
     });
-    expect(opencode.capabilities.execution?.constraints?.builderReadOnly).not.toBe(true);
+    expect(opencode.capabilities.execution?.constraints?.builderReadOnly).toBe(true);
     expect(opencode.capabilities.resources).toMatchObject({
       status: 'supported',
       reasonCode: 'oar_mcp_transports'
@@ -280,7 +280,7 @@ describe('OAR-2 14-runtime registration and full OAR capability projection', () 
       status: 'supported',
       reasonCode: 'oar-execution'
     });
-    expect(antigravity.capabilities.execution?.constraints?.builderReadOnly).not.toBe(true);
+    expect(antigravity.capabilities.execution?.constraints?.builderReadOnly).toBe(true);
 
     const claude = await registry.register({ executablePath: '/opt/claude', kind: 'claude' });
     expect(claude.capabilities.execution).toMatchObject({

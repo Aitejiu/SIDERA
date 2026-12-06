@@ -525,7 +525,9 @@ describe('DSX-1 OAR ExecutionPermissionMode capabilities & mapping', () => {
     );
     const claudeBuilderOpen = harness.openedSessions[harness.openedSessions.length - 1]!;
     expect(claudeBuilderOpen.context?.builderReadOnly).toBe(true);
-    expect(claudeBuilderOpen.options.userConfiguration).toBe('exclude');
+    expect(claudeBuilderOpen.options.userConfiguration).toEqual({
+    exclude: ['instructions', 'mcp']
+  });
     expect(claudeBuilderOpen.options.launchArgs).toEqual(['--permission-mode', 'plan']);
     expect(claudeBuilderOpen.options.disallowedTools?.length).toBeGreaterThan(0);
   });
