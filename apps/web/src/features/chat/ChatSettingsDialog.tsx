@@ -177,6 +177,10 @@ export function ChatSettingsDialog({
       thinkingVariant.trim() !==
         (initialThinking?.variant ?? roleThinking?.variant ?? ''));
 
+  const modelHasThinkingLevels = (model: RuntimeNativeModel | undefined): boolean =>
+    model !== undefined &&
+    ((model.efforts?.length ?? 0) > 0 || model.defaultEffort !== undefined);
+
   const legalThinkingFor = (model: RuntimeNativeModel | undefined): string | undefined => {
     if (model === undefined) return undefined;
     const supported = new Set(model.efforts ?? []);
@@ -191,9 +195,7 @@ export function ChatSettingsDialog({
     setProviderId(model.providerId);
     setModelId(model.modelId);
     setVariant('');
-    const hasThinkingLevels =
-      (model.efforts?.length ?? 0) > 0 || model.defaultEffort !== undefined;
-    if (!hasThinkingLevels) {
+    if (!modelHasThinkingLevels(model)) {
       setThinkingFollow(true);
       setThinkingVariant('');
     } else {
@@ -213,10 +215,15 @@ export function ChatSettingsDialog({
         model.providerId === roleModel?.providerId &&
         model.modelId === roleModel?.modelId
     );
-    const replacement = legalThinkingFor(roleNative);
-    if (replacement !== undefined) {
-      setThinkingFollow(false);
-      setThinkingVariant(replacement);
+    if (roleNative !== undefined && !modelHasThinkingLevels(roleNative)) {
+      setThinkingFollow(true);
+      setThinkingVariant('');
+    } else {
+      const replacement = legalThinkingFor(roleNative);
+      if (replacement !== undefined) {
+        setThinkingFollow(false);
+        setThinkingVariant(replacement);
+      }
     }
     setError(null);
   };

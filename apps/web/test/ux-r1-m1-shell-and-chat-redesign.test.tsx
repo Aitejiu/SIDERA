@@ -153,6 +153,11 @@ function makeWorkspace(chatId: string, directory: string): ChatWorkspaceSummary 
   };
 }
 
+function navigateTo(path: string) {
+  window.history.replaceState({}, '', path);
+  window.dispatchEvent(new Event('popstate'));
+}
+
 function seedOpenRoleTab() {
   window.sessionStorage.setItem(
     'workbench.workspace-tabs.v2',
@@ -435,6 +440,14 @@ describe('UXR1-M1 background polling transitions', () => {
     );
     const peek = await screen.findByRole('dialog', { name: '活跃对话速览' });
     expect(within(peek).getByText(/已完成/)).toBeVisible();
+
+    const callsAfterCompletion = api.listInputs.mock.calls.length;
+    await act(async () => {
+      document.dispatchEvent(new Event('visibilitychange'));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(api.listInputs.mock.calls.length).toBe(callsAfterCompletion);
   });
 
   it('shows the bottom-right compact notice only when a background run transitions to failure', async () => {
@@ -531,6 +544,14 @@ describe('UXR1-M1 background polling transitions', () => {
     await waitFor(() =>
       expect(document.querySelector('.global-sidebar__activity.is-completed')).toBeInTheDocument()
     );
+
+    const callsAfterCompletion = api.listInputs.mock.calls.length;
+    await act(async () => {
+      document.dispatchEvent(new Event('visibilitychange'));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(api.listInputs.mock.calls.length).toBe(callsAfterCompletion);
   });
 
   it('re-reads an initially empty first message after the chat revision advances', async () => {
@@ -580,6 +601,110 @@ describe('UXR1-M1 background polling transitions', () => {
     await user.click(screen.getByRole('button', { name: /查看后台对话活动/ }));
     const peek = await screen.findByRole('dialog', { name: '活跃对话速览' });
     expect(within(peek).getByText(/首条消息驱动的新任务标题/)).toBeVisible();
+  });
+
+  it('recovers an in-flight A -> B -> A workspace summary at App level', async () => {
+    const secondDirectory = '/Users/local/repos/other';
+    const chatA = makeChat({ directory: WORKTREE });
+    const chatB = {
+      ...chatA,
+      directory: secondDirectory,
+      updatedAt: '2026-12-06T00:10:00.000Z'
+    };
+    window.sessionStorage.setItem(
+      'workbench.workspace-tabs.v2',
+      serializeObjectTabs({
+        tabs: [{ kind: 'chat', id: CHAT_ID, title: '产品工程师' }],
+        activeKey: null
+      })
+    );
+    window.history.replaceState({}, '', '/chats');
+    api.listChats.mockResolvedValue([chatA]);
+    let resolveA!: (summary: ChatWorkspaceSummary) => void;
+    let workspaceCalls = 0;
+    api.getChatWorkspace.mockImplementation(async () => {
+      workspaceCalls += 1;
+      if (workspaceCalls === 1) {
+        return new Promise<ChatWorkspaceSummary>((resolve) => {
+          resolveA = resolve;
+        });
+      }
+      if (workspaceCalls === 2) return makeWorkspace(CHAT_ID, secondDirectory);
+      return makeWorkspace(CHAT_ID, WORKTREE);
+    });
+    render(<App />);
+
+    await waitFor(() => expect(workspaceCalls).toBe(1));
+
+    api.listChats.mockResolvedValue([chatB]);
+    navigateTo('/roles');
+    await waitFor(() => expect(api.listChats.mock.calls.length).toBeGreaterThanOrEqual(2));
+
+    navigateTo('/chats');
+    await waitFor(() => expect(workspaceCalls).toBe(2));
+
+    api.listChats.mockResolvedValue([chatA]);
+    navigateTo('/roles');
+    await act(async () => {
+      document.dispatchEvent(new Event('visibilitychange'));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(api.listChats.mock.calls.length).toBeGreaterThanOrEqual(3));
+
+    await act(async () => {
+      resolveA(makeWorkspace(CHAT_ID, WORKTREE));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    navigateTo('/chats');
+    expect(await screen.findByText('feat/ux-demolab-r1')).toBeVisible();
+  });
+
+  it('caps the combined first-message and workspace prefetch at four in-flight requests', async () => {
+    const directories = Array.from(
+      { length: 6 },
+      (_, index) => `/Users/local/repos/p${index}`
+    );
+    const chats = directories.map((directory, index) =>
+      makeChat({
+        chatId: `00000000-0000-4000-8000-00000000000${index}`,
+        directory,
+        title: '产品工程师',
+        updatedAt: `2026-12-05T00:0${index}:00.000Z`
+      })
+    );
+    const directoryById = new Map(
+      chats.map((chat) => [chat.chatId, chat.directory!])
+    );
+    window.history.replaceState({}, '', '/chats');
+    api.listChats.mockResolvedValue(chats);
+    let active = 0;
+    let peak = 0;
+    const resolvers: Array<() => void> = [];
+    const defer = <T,>(value: T): Promise<T> =>
+      new Promise<T>((resolve) => {
+        active += 1;
+        peak = Math.max(peak, active);
+        resolvers.push(() => {
+          active -= 1;
+          resolve(value);
+        });
+      });
+    api.getChatWorkspace.mockImplementation(async (chatId: string) =>
+      defer(makeWorkspace(chatId, directoryById.get(chatId)!))
+    );
+    api.listInputs.mockImplementation(async () => defer([]));
+    render(<App />);
+
+    await waitFor(() => expect(peak).toBe(4));
+    expect(peak).toBeLessThanOrEqual(4);
+
+    await act(async () => {
+      for (const resolve of resolvers) resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
   });
 
   it('retries a failed completion lookup on the next refresh instead of dropping the running baseline', async () => {
@@ -633,6 +758,14 @@ describe('UXR1-M1 background polling transitions', () => {
     await waitFor(() =>
       expect(document.querySelector('.global-sidebar__activity.is-completed')).toBeInTheDocument()
     );
+
+    const callsAfterCompletion = api.listInputs.mock.calls.length;
+    await act(async () => {
+      document.dispatchEvent(new Event('visibilitychange'));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(api.listInputs.mock.calls.length).toBe(callsAfterCompletion);
   });
 });
 
@@ -824,6 +957,51 @@ describe('UXR1-M1 single-line composer and model picker', () => {
       expect(api.updateSettings).toHaveBeenCalledWith(CHAT_ID, {
         expectedRevision: 1,
         model: { providerId: 'openai', modelId: 'model-b' },
+        thinking: null
+      })
+    );
+  });
+
+  it('clears the old thinking override when following a role model with no declared levels', async () => {
+    const user = userEvent.setup();
+    const chat = makeChat({
+      settings: {
+        model: { providerId: 'opencode-go', modelId: 'model-a' },
+        thinking: { variant: 'high' }
+      }
+    });
+    api.updateSettings.mockResolvedValue({ ...chat, settings: {}, revision: 2 });
+    render(
+      <ChatSettingsDialog
+        chat={chat}
+        role={role}
+        configs={[]}
+        nativeModels={[
+          {
+            providerId: 'opencode-go',
+            modelId: 'deepseek-v4.1-flash',
+            displayName: 'Role Model'
+          },
+          {
+            providerId: 'opencode-go',
+            modelId: 'model-a',
+            displayName: 'Model A',
+            efforts: ['high']
+          }
+        ]}
+        onClose={vi.fn()}
+        onSaved={vi.fn()}
+      />
+    );
+
+    await user.click(
+      screen.getByRole('button', { name: /跟随角色 \/ 运行配置/ })
+    );
+    await user.click(screen.getByRole('button', { name: '保存设置' }));
+    await waitFor(() =>
+      expect(api.updateSettings).toHaveBeenCalledWith(CHAT_ID, {
+        expectedRevision: 1,
+        model: null,
         thinking: null
       })
     );

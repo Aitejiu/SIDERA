@@ -6779,21 +6779,28 @@
   font-weight: 600;
 }
 
+.global-sidebar.is-collapsed .global-sidebar__nav-row {
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+}
+
 .global-sidebar.is-collapsed .global-sidebar__activity {
-  top: 2px;
-  right: 0;
-  min-width: 20px;
+  position: static;
+  top: auto;
+  right: auto;
+  min-width: 0;
   height: 16px;
   padding: 0 4px;
-  gap: 3px;
+  gap: 2px;
   transform: none;
-  border: 1px solid var(--line);
-  background: var(--app-shell);
+  border: 0;
+  background: transparent;
 }
 
 .global-sidebar.is-collapsed .global-sidebar__activity-count {
   display: inline;
-  margin-left: 2px;
+  margin-left: 0;
   font-size: 12px;
   line-height: 16px;
 }

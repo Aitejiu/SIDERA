@@ -107,6 +107,16 @@ function saveLastActiveChatId(chatId: string | null): void {
   }
 }
 
+type PrefetchTask =
+  | { readonly kind: 'first-message'; readonly chatId: string; readonly revision: number }
+  | { readonly kind: 'workspace'; readonly chatId: string; readonly directory: string };
+
+function prefetchTaskKey(task: PrefetchTask): string {
+  return task.kind === 'first-message'
+    ? `first:${task.chatId}:${task.revision}`
+    : `workspace:${task.chatId}:${task.directory}`;
+}
+
 type Route =
   | { readonly kind: 'chat-list' }
   | { readonly kind: 'chat'; readonly id: string }
@@ -379,6 +389,7 @@ export function App() {
   const [workspaceByChatId, setWorkspaceByChatId] = useState<
     Readonly<Record<string, ChatWorkspaceSummary>>
   >({});
+  const [prefetchTick, setPrefetchTick] = useState(0);
   const [recentlyCompletedIds, setRecentlyCompletedIds] = useState<ReadonlySet<string>>(
     () => new Set()
   );
@@ -437,11 +448,13 @@ export function App() {
   const completionChecksRef = useRef<Set<string>>(new Set());
   const unconfirmedCompletionIdsRef = useRef<Set<string>>(new Set());
   const firstMessageRequestedRef = useRef<Map<string, number>>(new Map());
-  const firstMessageInFlightRef = useRef<Set<string>>(new Set());
-  const firstMessageQueueRef = useRef<ChatSummary[]>([]);
-  const firstMessageActiveCountRef = useRef(0);
-  const workspaceSummaryInFlightRef = useRef<Map<string, string>>(new Map());
-  const workspacePrefetchRunningRef = useRef(false);
+  const firstMessageByChatIdRef = useRef(firstMessageByChatId);
+  firstMessageByChatIdRef.current = firstMessageByChatId;
+  const workspaceByChatIdRef = useRef(workspaceByChatId);
+  workspaceByChatIdRef.current = workspaceByChatId;
+  const prefetchQueueRef = useRef<PrefetchTask[]>([]);
+  const prefetchActiveCountRef = useRef(0);
+  const prefetchKeysRef = useRef<Set<string>>(new Set());
   const chatsByIdRef = useRef(new Map<string, ChatSummary>());
   chatsByIdRef.current = new Map(chats.map((chat) => [chat.chatId, chat]));
   const runtimesRef = useRef(runtimes);
@@ -650,10 +663,7 @@ export function App() {
       }
     }
 
-    previousRunningIdsRef.current = new Set([
-      ...runningNow,
-      ...unconfirmedCompletionIdsRef.current
-    ]);
+    previousRunningIdsRef.current = runningNow;
     previousAttentionIdsRef.current = attentionNow;
     chatActivityBaselineReadyRef.current = true;
     setChats(sorted);
@@ -852,6 +862,7 @@ export function App() {
   useEffect(() => {
     viewedChatIdRef.current = route.kind === 'chat' ? route.id : null;
     if (route.kind !== 'chat') return;
+    unconfirmedCompletionIdsRef.current.delete(route.id);
     setLastActiveChatId(route.id);
     setRecentlyCompletedIds((current) => {
       if (!current.has(route.id)) return current;
@@ -904,81 +915,113 @@ export function App() {
     };
   }, [applyChatList, route.kind, tabs.tabs.length]);
 
-  const pumpFirstMessageQueue = useCallback(() => {
+  const pumpPrefetchQueue = useCallback(() => {
     while (
-      firstMessageActiveCountRef.current < 4 &&
-      firstMessageQueueRef.current.length > 0
+      prefetchActiveCountRef.current < 4 &&
+      prefetchQueueRef.current.length > 0
     ) {
-      const chat = firstMessageQueueRef.current.shift();
-      if (chat === undefined) break;
-      if (firstMessageInFlightRef.current.has(chat.chatId)) continue;
-      firstMessageInFlightRef.current.add(chat.chatId);
-      firstMessageActiveCountRef.current += 1;
-      void chatApi
-        .listInputs(chat.chatId, 0, 20)
-        .then((inputs) => {
-          if (!mountedRef.current) return;
-          const first = inputs.find(
-            (input) => input.kind === 'message' && input.text.trim() !== ''
-          );
-          const current = chatsByIdRef.current.get(chat.chatId);
-          if (first !== undefined) {
-            setFirstMessageByChatId((existing) =>
-              existing[chat.chatId] === undefined
-                ? { ...existing, [chat.chatId]: first.text }
-                : existing
-            );
-            firstMessageRequestedRef.current.set(
-              chat.chatId,
-              current?.revision ?? chat.revision
-            );
-          } else if (current?.revision === chat.revision) {
-            firstMessageRequestedRef.current.set(chat.chatId, chat.revision);
-          }
-        })
-        .catch(() => undefined)
-        .finally(() => {
-          firstMessageActiveCountRef.current -= 1;
-          firstMessageInFlightRef.current.delete(chat.chatId);
-          pumpFirstMessageQueue();
-        });
+      const task = prefetchQueueRef.current.shift();
+      if (task === undefined) break;
+      const key = prefetchTaskKey(task);
+      if (task.kind === 'first-message') {
+        const current = chatsByIdRef.current.get(task.chatId);
+        if (
+          current === undefined ||
+          current.status !== 'active' ||
+          current.revision !== task.revision ||
+          firstMessageByChatIdRef.current[task.chatId] !== undefined ||
+          firstMessageRequestedRef.current.get(task.chatId) === current.revision
+        ) {
+          prefetchKeysRef.current.delete(key);
+          continue;
+        }
+      } else {
+        const current = chatsByIdRef.current.get(task.chatId);
+        if (
+          current === undefined ||
+          current.directory !== task.directory ||
+          workspaceByChatIdRef.current[task.chatId]?.workspaceDirectory ===
+            task.directory
+        ) {
+          prefetchKeysRef.current.delete(key);
+          continue;
+        }
+      }
+
+      prefetchActiveCountRef.current += 1;
+      let failed = false;
+      const run =
+        task.kind === 'first-message'
+          ? chatApi
+              .listInputs(task.chatId, 0, 20)
+              .then((inputs) => {
+                if (!mountedRef.current) return;
+                const first = inputs.find(
+                  (input) => input.kind === 'message' && input.text.trim() !== ''
+                );
+                const current = chatsByIdRef.current.get(task.chatId);
+                if (first !== undefined) {
+                  setFirstMessageByChatId((existing) =>
+                    existing[task.chatId] === undefined
+                      ? { ...existing, [task.chatId]: first.text }
+                      : existing
+                  );
+                  firstMessageRequestedRef.current.set(
+                    task.chatId,
+                    current?.revision ?? task.revision
+                  );
+                } else if (current?.revision === task.revision) {
+                  firstMessageRequestedRef.current.set(task.chatId, task.revision);
+                }
+              })
+              .catch(() => {
+                failed = true;
+              })
+          : chatApi
+              .getChatWorkspace(task.chatId)
+              .then((result) => {
+                if (!mountedRef.current || result === undefined || result === null) {
+                  return;
+                }
+                const current = chatsByIdRef.current.get(task.chatId);
+                if (
+                  current === undefined ||
+                  current.directory !== task.directory ||
+                  result.chatId !== task.chatId ||
+                  result.workspaceDirectory !== task.directory
+                ) {
+                  return;
+                }
+                setWorkspaceByChatId((currentSummaries) => ({
+                  ...currentSummaries,
+                  [task.chatId]: result
+                }));
+              })
+              .catch(() => {
+                failed = true;
+              });
+
+      void run.finally(() => {
+        prefetchActiveCountRef.current -= 1;
+        prefetchKeysRef.current.delete(key);
+        if (mountedRef.current) {
+          if (!failed) setPrefetchTick((tick) => tick + 1);
+          pumpPrefetchQueue();
+        }
+      });
     }
   }, []);
 
-  useEffect(() => {
-    if (loadingRoles && roles.length === 0) return;
-    for (const chat of chats) {
-      if (chat.status !== 'active') continue;
-      if (firstMessageByChatId[chat.chatId] !== undefined) {
-        firstMessageRequestedRef.current.set(chat.chatId, chat.revision);
-        continue;
-      }
-      if (firstMessageRequestedRef.current.get(chat.chatId) === chat.revision) {
-        continue;
-      }
-      if (firstMessageInFlightRef.current.has(chat.chatId)) continue;
-      if (
-        firstMessageQueueRef.current.some(
-          (queued) => queued.chatId === chat.chatId && queued.revision === chat.revision
-        )
-      ) {
-        continue;
-      }
-      const roleName = roles.find((role) => role.roleId === chat.roleId)?.name;
-      const currentTitle = chat.title.trim();
-      const looksDefault =
-        currentTitle === '' ||
-        currentTitle === roleName ||
-        currentTitle === 'Untitled chat' ||
-        currentTitle === '未命名聊天';
-      if (!looksDefault) {
-        firstMessageRequestedRef.current.set(chat.chatId, chat.revision);
-        continue;
-      }
-      firstMessageQueueRef.current.push(chat);
-    }
-    pumpFirstMessageQueue();
-  }, [chats, firstMessageByChatId, loadingRoles, pumpFirstMessageQueue, roles]);
+  const enqueuePrefetchTask = useCallback(
+    (task: PrefetchTask) => {
+      const key = prefetchTaskKey(task);
+      if (prefetchKeysRef.current.has(key)) return;
+      prefetchKeysRef.current.add(key);
+      prefetchQueueRef.current.push(task);
+      pumpPrefetchQueue();
+    },
+    [pumpPrefetchQueue]
+  );
 
   useEffect(() => {
     setWorkspaceByChatId((current) => {
@@ -1000,64 +1043,55 @@ export function App() {
   }, [chats]);
 
   useEffect(() => {
-    if (route.kind !== 'chat' && route.kind !== 'chat-list') return;
-    if (workspacePrefetchRunningRef.current) return;
-    const candidates: ChatSummary[] = [];
+    const workspaceEligible = route.kind === 'chat' || route.kind === 'chat-list';
+    const rolesReady = !(loadingRoles && roles.length === 0);
     for (const chat of chats) {
+      if (chat.status !== 'active') continue;
       if (
-        !chatNeedsWorkspaceSummary(
-          chat,
-          workspaceByChatId[chat.chatId],
-          workspaceSummaryInFlightRef.current.get(chat.chatId)
-        )
+        workspaceEligible &&
+        chatNeedsWorkspaceSummary(chat, workspaceByChatId[chat.chatId])
       ) {
+        const directory = chat.directory;
+        if (directory !== undefined) {
+          enqueuePrefetchTask({
+            kind: 'workspace',
+            chatId: chat.chatId,
+            directory
+          });
+        }
+      }
+      if (!rolesReady) continue;
+      if (firstMessageByChatId[chat.chatId] !== undefined) continue;
+      if (firstMessageRequestedRef.current.get(chat.chatId) === chat.revision) {
         continue;
       }
-      candidates.push(chat);
-    }
-    if (candidates.length === 0) return;
-
-    workspacePrefetchRunningRef.current = true;
-    void (async () => {
-      try {
-        for (let index = 0; index < candidates.length; index += 4) {
-          const batch = candidates.slice(index, index + 4);
-          await Promise.allSettled(
-            batch.map(async (chat) => {
-              const directory = chat.directory;
-              if (directory === undefined) return;
-              workspaceSummaryInFlightRef.current.set(chat.chatId, directory);
-              try {
-                const result = await chatApi.getChatWorkspace(chat.chatId);
-                if (!mountedRef.current || result === undefined || result === null) return;
-                const current = chatsByIdRef.current.get(chat.chatId);
-                if (
-                  current === undefined ||
-                  current.directory !== directory ||
-                  result.chatId !== chat.chatId ||
-                  result.workspaceDirectory !== directory
-                ) {
-                  return;
-                }
-                setWorkspaceByChatId((currentSummaries) => ({
-                  ...currentSummaries,
-                  [chat.chatId]: result
-                }));
-              } catch {
-                // The next chat-list refresh may retry this exact directory.
-              } finally {
-                if (workspaceSummaryInFlightRef.current.get(chat.chatId) === directory) {
-                  workspaceSummaryInFlightRef.current.delete(chat.chatId);
-                }
-              }
-            })
-          );
-        }
-      } finally {
-        workspacePrefetchRunningRef.current = false;
+      const roleName = roles.find((role) => role.roleId === chat.roleId)?.name;
+      const currentTitle = chat.title.trim();
+      const looksDefault =
+        currentTitle === '' ||
+        currentTitle === roleName ||
+        currentTitle === 'Untitled chat' ||
+        currentTitle === '未命名聊天';
+      if (!looksDefault) {
+        firstMessageRequestedRef.current.set(chat.chatId, chat.revision);
+        continue;
       }
-    })();
-  }, [chats, route.kind, workspaceByChatId]);
+      enqueuePrefetchTask({
+        kind: 'first-message',
+        chatId: chat.chatId,
+        revision: chat.revision
+      });
+    }
+  }, [
+    chats,
+    enqueuePrefetchTask,
+    firstMessageByChatId,
+    loadingRoles,
+    prefetchTick,
+    roles,
+    route.kind,
+    workspaceByChatId
+  ]);
 
   // Silent non-blocking prefetch & stale-while-revalidate of preferred supported runtimes.
   useEffect(() => {
