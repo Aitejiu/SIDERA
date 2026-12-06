@@ -243,7 +243,8 @@ export function McpDefinitionEditor({
   credentials,
   onClose,
   onSaved,
-  onSaveAndBind
+  onSaveAndBind,
+  onDefinitionSaved
 }: {
   readonly role: RoleSummary;
   readonly resource?: ResourceSummary;
@@ -251,6 +252,7 @@ export function McpDefinitionEditor({
   readonly onClose: () => void;
   readonly onSaved: (resource: ResourceSummary, bound?: boolean) => void;
   readonly onSaveAndBind?: (resource: ResourceSummary) => void | Promise<void>;
+  readonly onDefinitionSaved?: (resource: ResourceSummary) => void;
 }) {
   const [base, setBase] = useState<ResourceSummary | undefined>(resource);
   const [name, setName] = useState(resource?.name ?? '');
@@ -263,6 +265,7 @@ export function McpDefinitionEditor({
   const [busy, setBusy] = useState(false);
   const [dirty, setDirty] = useState(resource === undefined || resource.missing.includes('body'));
   const [error, setError] = useState<string | null>(null);
+  const [bindingError, setBindingError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [conflict, setConflict] = useState(false);
   const request = useRef(0);
@@ -338,6 +341,7 @@ export function McpDefinitionEditor({
     }
     setBusy(true);
     setError(null);
+    setBindingError(null);
     setNotice(null);
     let target = base;
     try {
@@ -352,15 +356,30 @@ export function McpDefinitionEditor({
         });
         setBase(target);
       }
-      const updated = await chatApi.saveMcpDefinition(target.resourceId, target.revision, {
-        ...(target.ownership?.kind === 'role'
-          ? { roleId: target.ownership.roleId }
-          : {}),
-        definition: built.definition
-      });
+      const updated = await chatApi.saveMcpDefinition(
+        target.resourceId,
+        target.revision,
+        {
+          ...(target.ownership?.kind === 'role'
+            ? { roleId: target.ownership.roleId }
+            : {}),
+          definition: built.definition
+        }
+      );
+      setBase(updated);
+      setDirty(false);
+      onDefinitionSaved?.(updated);
       if (mode === 'bind' && base === undefined && onSaveAndBind !== undefined) {
-        await onSaveAndBind(updated);
-        onSaved(updated, true);
+        try {
+          await onSaveAndBind(updated);
+          onSaved(updated, true);
+        } catch (bindError) {
+          const message = bindError instanceof Error ? bindError.message : String(bindError);
+          setBindingError(message);
+          setNotice(
+            `MCP 定义已保存（修订 ${updated.revision}），但绑定到当前智能体未完成。`
+          );
+        }
       } else {
         onSaved(updated);
       }
@@ -372,6 +391,23 @@ export function McpDefinitionEditor({
         setConflict(true);
       }
       if (target !== undefined) setBase(target);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const retryBind = async () => {
+    if (busy || base === undefined || onSaveAndBind === undefined) return;
+    setBusy(true);
+    setBindingError(null);
+    setNotice(null);
+    try {
+      await onSaveAndBind(base);
+      onSaved(base, true);
+    } catch (bindError) {
+      const message = bindError instanceof Error ? bindError.message : String(bindError);
+      setBindingError(message);
+      setNotice(`MCP 定义已保存（修订 ${base.revision}），绑定仍未完成。`);
     } finally {
       setBusy(false);
     }
@@ -417,6 +453,16 @@ export function McpDefinitionEditor({
                 {busy ? '正在保存…' : '保存并绑定到当前智能体'}
               </button>
             </>
+          ) : bindingError !== null && base !== undefined && onSaveAndBind !== undefined ? (
+            <button
+              type="button"
+              className="primary-button"
+              onClick={() => void retryBind()}
+              disabled={busy}
+            >
+              <Save size={14} aria-hidden="true" />
+              {busy ? '正在绑定…' : '重试绑定到当前智能体'}
+            </button>
           ) : (
             <button
               type="button"
@@ -581,6 +627,11 @@ export function McpDefinitionEditor({
           目前仅支持命令、环境变量、URL 与 Headers；秘密只以凭据引用保存，不进入普通配置或页面回显。
         </p>
         {error ? <p className="form-error" role="alert">{error}</p> : null}
+        {bindingError ? (
+          <p className="form-error" role="alert">
+            绑定未完成：{bindingError}
+          </p>
+        ) : null}
         {notice ? <p className="config-success" role="status">{notice}</p> : null}
       </div>
     </Dialog>

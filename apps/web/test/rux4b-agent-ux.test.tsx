@@ -1203,6 +1203,7 @@ describe('RUX-4B Agent UX Redesign', () => {
     await waitFor(() => expect(screen.getByRole('option', { name: /GLM-5/ })).toBeVisible());
     await user.click(screen.getByRole('option', { name: /GLM-5/ }));
     await user.click(screen.getByRole('checkbox', { name: /显式覆盖思考 variant/ }));
+    await user.type(screen.getByLabelText('Thinking variant'), 'max');
 
     expect(
       screen.queryByText(/主表单.*高级选项.*同时存在未保存修改/)
@@ -1215,6 +1216,16 @@ describe('RUX-4B Agent UX Redesign', () => {
       expect(api.createRuntimeConfig).toHaveBeenCalledWith(
         expect.objectContaining({
           model: { providerId: 'opencode-go', modelId: 'glm-5' }
+        })
+      )
+    );
+    await waitFor(() =>
+      expect(api.updateRole).toHaveBeenCalledWith(
+        baseRole.roleId,
+        baseRole.revision,
+        expect.objectContaining({
+          thinking: { variant: 'max' },
+          runtimeConfigId: createdCfg.runtimeConfigId
         })
       )
     );

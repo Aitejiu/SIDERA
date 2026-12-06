@@ -181,7 +181,7 @@ function safeMcpServerKeys(
       .slice(0, 8);
     let candidate = `mcp_${base === '' ? 'server' : base}_${hash}`;
     let suffix = 2;
-    while (used.has(candidate) || forbidden(candidate)) {
+    while (used.has(candidate)) {
       candidate = `mcp_${base === '' ? 'server' : base}_${hash}_${suffix}`;
       suffix += 1;
     }
@@ -1462,7 +1462,10 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
               revision: item.pin.revision!,
               kind: 'mcp' as const,
               name: item.pin.name,
-              nativeName: item.pin.name.trim(),
+              nativeName:
+                mcpServerKeys.get(
+                  `${item.pin.resourceId!}@${item.pin.revision!}`
+                ) ?? item.pin.name.trim(),
               sourceDigest: item.validated.digest,
               deliveryDigest: item.validated.digest,
               transport: item.validated.definition.transport,

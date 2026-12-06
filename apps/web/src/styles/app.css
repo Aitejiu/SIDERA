@@ -1698,6 +1698,7 @@
 
 .quiet-button,
 .primary-button,
+.secondary-button,
 .icon-button {
   display: inline-flex;
   align-items: center;
@@ -1736,8 +1737,30 @@
 }
 
 .primary-button:disabled,
-.quiet-button:disabled {
+.quiet-button:disabled,
+.secondary-button:disabled {
   opacity: 0.55;
+}
+
+.secondary-button {
+  min-height: 30px;
+  padding: 0 11px;
+  border: 1px solid var(--ink);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  color: var(--ink);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.secondary-button:hover:not(:disabled) {
+  background: var(--hover);
+}
+
+.secondary-button:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
 }
 
 .icon-button {

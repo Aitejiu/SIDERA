@@ -137,7 +137,7 @@ describe('Skills directory', () => {
     await user.click(screen.getByRole('row', { name: '打开 共享技能' }));
     expect(onOpenSkill).toHaveBeenCalledWith(sharedId);
 
-    await user.type(screen.getByRole('searchbox', { name: '搜索 Skill' }), '不存在');
+    await user.type(screen.getByRole('searchbox', { name: '搜索技能' }), '不存在');
     expect(screen.getByText('没有匹配的 Skill')).toBeVisible();
     await user.click(screen.getByRole('button', { name: '清除搜索' }));
     expect(screen.getByText('共享技能')).toBeVisible();
@@ -158,7 +158,7 @@ describe('Skills directory', () => {
     expect(screen.getByText('目录服务不可用')).toBeVisible();
     expect(screen.getByRole('button', { name: '重试读取' })).toBeVisible();
     rerender(<SkillsPage {...base} loading={false} error={null} />);
-    expect(screen.getByText('还没有 Skill')).toBeVisible();
+    expect(screen.getByText('还没有技能')).toBeVisible();
   });
 
   it('creates the resource once and saves the complete SKILL.md snapshot through the package PUT', async () => {

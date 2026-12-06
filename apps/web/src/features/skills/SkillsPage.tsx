@@ -124,8 +124,8 @@ export function SkillsPage({
           <Search size={14} aria-hidden="true" />
           <input
             type="search"
-            aria-label="搜索 Skill"
-            placeholder="搜索 Skill 名称或说明…"
+            aria-label="搜索技能"
+            placeholder="搜索技能名称或说明…"
             value={search}
             onChange={(event) => setSearch(event.target.value)}
           />
@@ -165,7 +165,7 @@ export function SkillsPage({
           <EmptyState title="还没有已归档 Skill" description="归档后的 Skill 会出现在这里。" />
         ) : (
           <EmptyState
-            title="还没有 Skill"
+            title="还没有技能"
             description="使用上方的「新建技能」手工创建 SKILL.md 草稿，或从本机目录导入完整文件包。保存不会执行脚本。"
           />
         )

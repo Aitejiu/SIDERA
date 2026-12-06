@@ -41,10 +41,12 @@
 }
 
 .config-page__title {
-  display: flex;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
   align-items: baseline;
-  flex-wrap: wrap;
-  gap: 4px 8px;
+  column-gap: 8px;
+  row-gap: 6px;
+  flex: 1 1 320px;
   min-width: 0;
 }
 
@@ -64,7 +66,7 @@
 }
 
 .config-page__title p {
-  flex-basis: 100%;
+  grid-column: 1 / -1;
   max-width: 720px;
   margin: 0;
   color: var(--muted);
@@ -519,8 +521,8 @@
   display: block;
   margin-top: 4px;
   color: var(--attention);
-  font-size: 11px;
-  line-height: 16px;
+  font-size: 12px;
+  line-height: 18px;
 }
 
 .config-muted {
@@ -791,8 +793,8 @@
 
 .config-work-card__identity span {
   color: var(--muted);
-  font-size: 11px;
-  line-height: 16px;
+  font-size: 12px;
+  line-height: 18px;
 }
 
 .config-work-card__facts {
@@ -801,7 +803,8 @@
   justify-content: flex-end;
   gap: 4px 12px;
   color: var(--muted);
-  font-size: 11px;
+  font-size: 12px;
+  line-height: 18px;
 }
 
 .config-activity-list {
@@ -852,8 +855,8 @@
 
 .config-activity__body span {
   color: var(--muted);
-  font-size: 11px;
-  line-height: 16px;
+  font-size: 12px;
+  line-height: 18px;
 }
 
 .config-activity__meta {
@@ -862,7 +865,8 @@
   flex: 0 0 auto;
   gap: 5px;
   color: var(--muted);
-  font-size: 11px;
+  font-size: 12px;
+  line-height: 18px;
 }
 
 .config-facts {
@@ -1501,8 +1505,8 @@
 
 .config-check small {
   color: var(--muted);
-  font-size: 10px;
-  line-height: 15px;
+  font-size: 12px;
+  line-height: 18px;
 }
 
 .config-inline {
@@ -1596,8 +1600,8 @@
   border-radius: var(--radius-md);
   background: var(--inset);
   color: var(--secondary);
-  font-size: 11px;
-  line-height: 17px;
+  font-size: 12px;
+  line-height: 18px;
 }
 
 .config-inspection__result p {
@@ -2283,6 +2287,7 @@
   .roles-directory__table td {
     display: block;
     height: auto;
+    min-height: 0;
     padding: 0;
     border: 0;
   }

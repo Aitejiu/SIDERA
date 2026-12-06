@@ -94,7 +94,7 @@ export function ModelInspectionCard({
         </span>
       </div>
       <p className="config-card__note">
-        只有点击检查才会启动一次隔离 metadata 读取；不会创建 Session、不会验证真实认证或运行模型。
+        只有点击检查才会启动一次隔离的模型元数据读取；不会创建会话、验证真实认证或运行模型。
       </p>
       <div className="config-form config-form--compact">
         <label className="field field--wide">

@@ -4,6 +4,7 @@ import path from 'node:path';
 
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
+import type { Event as OarEvent, EventObserver } from '@botiverse/oar';
 
 import {
   LocalOwnerRuntimeAuthorizer,
@@ -74,7 +75,16 @@ async function prepareWithNames(names: readonly string[]) {
       };
     }
   };
-  const harness = createScriptedOarAdapter();
+  const observers: EventObserver[] = [];
+  const harness = createScriptedOarAdapter({
+    wrapSession: (base) => ({
+      ...base,
+      events: (observer, opts) => {
+        observers.push(observer);
+        return base.events(observer, opts);
+      }
+    })
+  });
   const runtime = createRuntimeModule({
     database: db as unknown as RuntimeDatabase,
     dataRoot: path.join(root, 'runtime'),
@@ -114,10 +124,31 @@ async function prepareWithNames(names: readonly string[]) {
         }))
       }
     });
-    await runtime.nativeSessions.createSession({
+    const preparedResources = preparation.resources ?? [];
+    const created = await runtime.nativeSessions.createSession({
       preparationId: preparation.preparationId
     });
-    return harness.openedSessions[0]!.options.mcpServers ?? [];
+    for (const [index, resource] of preparedResources.entries()) {
+      for (const observer of observers) {
+        observer({
+          kind: 'mcp_server_startup',
+          server: resource.nativeName,
+          status: 'ready',
+          sessionId: created.nativeSessionId,
+          agentPath: [],
+          seq: index + 1,
+          receivedAt: new Date().toISOString()
+        } as unknown as OarEvent);
+      }
+    }
+    const observed = await runtime.nativeSessions.getPreparationResources(
+      preparation.preparationId
+    );
+    return {
+      servers: harness.openedSessions[0]!.options.mcpServers ?? [],
+      preparedResources,
+      observed
+    };
   } finally {
     await runtime.close();
     db.close();
@@ -125,8 +156,8 @@ async function prepareWithNames(names: readonly string[]) {
 }
 
 describe('UXR1-M3 VER-DEF-02 MCP server key normalization', () => {
-  it('keeps safe names verbatim and maps spaces/Chinese names to unique legal CLI keys', async () => {
-    const servers = await prepareWithNames([
+  it('keeps safe names verbatim, maps invalid names, and reports the delivered native keys', async () => {
+    const { servers, preparedResources, observed } = await prepareWithNames([
       'docs-http',
       'D3 stdio probe',
       '代码搜索服务',
@@ -143,6 +174,13 @@ describe('UXR1-M3 VER-DEF-02 MCP server key normalization', () => {
     expect(names[2]).toMatch(/^mcp_server_[0-9a-f]{8}$/);
     expect(names[3]).toMatch(/^mcp_.+_[0-9a-f]{8}$/);
     expect(names[1]).not.toBe(names[3]);
+    expect(preparedResources.map((resource) => resource.nativeName)).toEqual(names);
+    expect(observed.resources.map((resource) => resource.nativeName)).toEqual(names);
+    expect(observed.status).toBe('ready');
+    expect(observed.resources.every((resource) => resource.observed)).toBe(true);
+    expect(
+      names.every((name) => name !== 'workbench-skills')
+    ).toBe(true);
   });
 
   it('still rejects reserved MCP names before opening a native session', async () => {

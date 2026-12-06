@@ -14,7 +14,7 @@ import type {
   RuntimeInstallation,
   RuntimeNativeStatus
 } from '../src/features/chat/types.js';
-import { clearAllDrafts } from '../src/app/objectDrafts.js';
+import { clearAllDrafts, draftKey, writeDraft } from '../src/app/objectDrafts.js';
 import { clearAllObjectSaves } from '../src/app/objectSave.js';
 
 const api = vi.hoisted(() => ({
@@ -28,7 +28,9 @@ const api = vi.hoisted(() => ({
   getRole: vi.fn(),
   updateRole: vi.fn(),
   inspectModel: vi.fn(),
-  createRuntimeConfig: vi.fn()
+  createRuntimeConfig: vi.fn(),
+  openRuntimeLogin: vi.fn(),
+  getResource: vi.fn()
 }));
 
 vi.mock('../src/shared/api/client.js', async (importOriginal) => {
@@ -47,6 +49,9 @@ const { RoleOverview } = await import('../src/features/roles/RoleOverview.js');
 const { RoleSettings } = await import('../src/features/roles/RoleSettings.js');
 const { McpDefinitionEditor } = await import(
   '../src/features/roles/resources/McpDefinitionEditor.js'
+);
+const { RoleResourcesPanel } = await import(
+  '../src/features/roles/resources/RoleResourcesPanel.js'
 );
 const { ConnectionsPage } = await import('../src/features/connections/ConnectionsPage.js');
 const { SkillsPage } = await import('../src/features/skills/SkillsPage.js');
@@ -101,6 +106,18 @@ const emptyDiscovery: RuntimeDiscoveryResult = {
   observedAt: '2026-12-06T00:00:00.000Z',
   status: 'complete',
   candidates: []
+};
+
+const workbenchCredential: CredentialSummary = {
+  credentialId: '66666666-6666-4666-8666-666666666666',
+  alias: 'OpenAI 工作台 Key',
+  usage: 'model-provider',
+  providerId: 'openai',
+  source: 'macos_keychain',
+  status: 'active',
+  version: 1,
+  createdAt: '2026-12-06T00:00:00.000Z',
+  updatedAt: '2026-12-06T00:00:00.000Z'
 };
 
 const baseRole: RoleSummary = {
@@ -180,6 +197,22 @@ beforeEach(() => {
   });
   api.getRole.mockResolvedValue(baseRole);
   api.createRuntimeConfig.mockResolvedValue(baseConfig);
+  api.openRuntimeLogin.mockResolvedValue({ status: 'opened' });
+  api.getResource.mockImplementation(async (resourceId: string) => ({
+    ...baseRole,
+    resourceId,
+    kind: 'mcp',
+    name: 'Existing MCP',
+    description: '',
+    revision: 1,
+    archived: false,
+    missing: [],
+    runnable: true,
+    ownership: { kind: 'shared' },
+    configuration: {},
+    createdAt: '2026-12-06T00:00:00.000Z',
+    updatedAt: '2026-12-06T00:00:00.000Z'
+  }));
   api.updateRole.mockResolvedValue({ ...baseRole, revision: 2 });
 });
 
@@ -348,6 +381,255 @@ describe('UXR1-M3 agents and pages redesign', () => {
     ).toBeVisible();
     expect(screen.queryByText(/kind=skill/)).not.toBeInTheDocument();
     expect(screen.queryByText('新建 Skill')).not.toBeInTheDocument();
+  });
+
+  it('offers in-place native login and recheck from RoleSettings', async () => {
+    const user = userEvent.setup();
+    api.nativeStatus.mockResolvedValue({
+      ...opencodeStatus,
+      auth: { providerId: 'opencode-go', status: 'absent', reasonCode: 'auth_absent' },
+      login: {
+        executablePath: opencode.executablePath,
+        argv: ['auth', 'login'],
+        display: "'/opt/opencode' auth login",
+        hint: '在终端完成登录后重新检查'
+      },
+      loginAction: { available: true, label: '打开官方登录' }
+    });
+    render(
+      <RoleSettings
+        role={{ ...baseRole, runtimeConfigId: baseConfig.runtimeConfigId }}
+        configs={[baseConfig]}
+        roles={[baseRole]}
+        runtimes={[opencode]}
+        credentials={[]}
+        onChanged={() => undefined}
+      />
+    );
+    expect(await screen.findByText('本机账号需要处理')).toBeVisible();
+    await user.click(screen.getByRole('button', { name: '打开官方登录' }));
+    expect(api.openRuntimeLogin).toHaveBeenCalledWith(
+      opencode.runtimeId,
+      'opencode-go'
+    );
+    expect(await screen.findByText(/打开登录向导不等于登录成功/)).toBeVisible();
+    expect(screen.getByRole('button', { name: '复制登录命令' })).toBeVisible();
+    expect(screen.getByRole('button', { name: '已登录，重新检查' })).toBeVisible();
+  });
+
+  it('allows a workbench API key to power the AI builder for the selected CLI', async () => {
+    const user = userEvent.setup();
+    const absentCodexStatus = {
+      ...codexStatus,
+      auth: { providerId: 'openai', status: 'absent', reasonCode: 'auth_absent' },
+      login: {
+        executablePath: codex.executablePath,
+        argv: ['login'],
+        display: "'/opt/codex' login"
+      },
+      loginAction: { available: true, label: '打开官方登录' }
+    };
+    api.startAgentBuilderTurn.mockResolvedValueOnce({
+      executionId: '77777777-7777-4777-8777-777777777777',
+      sessionId: 'ses-builder-key',
+      state: 'preparing'
+    });
+    api.getAgentBuilderTurn.mockResolvedValue({
+      executionId: '77777777-7777-4777-8777-777777777777',
+      sessionId: 'ses-builder-key',
+      state: 'running',
+      replyText: '',
+      draft: null,
+      draftParseFailed: false
+    });
+    render(
+      <NewAgentDialog
+        runtimes={[codex, opencode]}
+        runtimeStatuses={{
+          [codex.runtimeId]: absentCodexStatus,
+          [opencode.runtimeId]: opencodeStatus
+        }}
+        resources={[]}
+        discovery={emptyDiscovery}
+        discoveryLoading={false}
+        discoveryError={null}
+        credentials={[workbenchCredential]}
+        onClose={() => undefined}
+        onCreated={() => undefined}
+        onRefreshDiscovery={() => undefined}
+        onRuntimeRegistered={() => undefined}
+        onOpenConnections={() => undefined}
+        onOpenRuntimes={() => undefined}
+        onOpenRuntimeConfigs={() => undefined}
+      />
+    );
+    await user.click(screen.getByRole('radio', { name: /Codex/ }));
+    await user.click(screen.getByRole('button', { name: '改用工作台 API Key' }));
+    await user.selectOptions(
+      screen.getByLabelText('工作台模型凭据'),
+      workbenchCredential.credentialId
+    );
+    await user.type(
+      screen.getByRole('textbox', { name: '告诉 AI 你想构建什么智能体' }),
+      '用工作台 Key 生成一个审查助手'
+    );
+    await user.click(screen.getByRole('button', { name: '生成草稿' }));
+    await waitFor(() =>
+      expect(api.startAgentBuilderTurn).toHaveBeenCalledWith(
+        expect.objectContaining({
+          runtimeId: codex.runtimeId,
+          authSource: 'workbench_credential',
+          credentialId: workbenchCredential.credentialId
+        })
+      )
+    );
+  });
+
+  it('restores the prompt and removes the empty placeholder on builder 404', async () => {
+    const user = userEvent.setup();
+    const { ApiError } = await import('../src/shared/api/client.js');
+    api.startAgentBuilderTurn.mockResolvedValueOnce({
+      executionId: '88888888-8888-4888-8888-888888888888',
+      sessionId: 'ses-404',
+      state: 'preparing'
+    });
+    api.getAgentBuilderTurn.mockRejectedValueOnce(
+      new ApiError(404, 'builder_turn_not_found', 'missing turn')
+    );
+    renderDialog();
+    await user.type(
+      screen.getByRole('textbox', { name: '告诉 AI 你想构建什么智能体' }),
+      '保留这段描述以重试'
+    );
+    await user.click(screen.getByRole('button', { name: '生成草稿' }));
+    await waitFor(() =>
+      expect(
+        screen.getByRole('textbox', { name: '告诉 AI 你想构建什么智能体' })
+      ).toHaveValue('保留这段描述以重试')
+    );
+    expect(
+      document.querySelectorAll('.create-builder-msg--assistant .create-builder-msg__bubble')
+    ).toHaveLength(0);
+  });
+
+  it('keeps the saved definition revision and allows retrying a failed MCP bind', async () => {
+    const user = userEvent.setup();
+    const created: ResourceSummary = {
+      resourceId: '99999999-9999-4999-8999-999999999999',
+      kind: 'mcp',
+      name: '绑定重试 MCP',
+      description: '',
+      revision: 1,
+      archived: false,
+      missing: [],
+      runnable: true,
+      ownership: { kind: 'shared' },
+      configuration: {},
+      createdAt: '2026-12-06T00:00:00.000Z',
+      updatedAt: '2026-12-06T00:00:00.000Z'
+    };
+    const saved = { ...created, revision: 2 };
+    api.createResource.mockResolvedValue(created);
+    api.saveMcpDefinition.mockResolvedValue(saved);
+    const onSaved = vi.fn();
+    const onSaveAndBind = vi
+      .fn()
+      .mockRejectedValueOnce(new Error('role revision conflict'))
+      .mockResolvedValueOnce(undefined);
+    const onDefinitionSaved = vi.fn();
+
+    render(
+      <McpDefinitionEditor
+        role={baseRole}
+        credentials={[]}
+        onClose={vi.fn()}
+        onSaved={onSaved}
+        onSaveAndBind={onSaveAndBind}
+        onDefinitionSaved={onDefinitionSaved}
+      />
+    );
+    await user.type(screen.getByLabelText('显示名称'), '绑定重试 MCP');
+    await user.type(screen.getByLabelText('命令参数 1'), '/usr/bin/env');
+    await user.click(
+      screen.getByRole('button', { name: '保存并绑定到当前智能体' })
+    );
+    expect(
+      await screen.findByText('重试绑定到当前智能体')
+    ).toBeVisible();
+    expect(screen.getByText(/MCP 定义已保存（修订 2）/)).toBeVisible();
+    expect(api.saveMcpDefinition).toHaveBeenCalledTimes(1);
+    expect(onDefinitionSaved).toHaveBeenCalledWith(saved);
+    expect(screen.queryByText(/绑定到当前智能体。$/)).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: '重试绑定到当前智能体' }));
+    await waitFor(() => expect(onSaved).toHaveBeenCalledWith(saved, true));
+    expect(api.saveMcpDefinition).toHaveBeenCalledTimes(1);
+  });
+
+  it('preserves other unsaved resource bindings when saving and binding a new MCP', async () => {
+    const user = userEvent.setup();
+    const existingRef = {
+      resourceId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+      revision: 1
+    };
+    const created: ResourceSummary = {
+      resourceId: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+      kind: 'mcp',
+      name: '新绑定 MCP',
+      description: '',
+      revision: 1,
+      archived: false,
+      missing: [],
+      runnable: true,
+      ownership: { kind: 'shared' },
+      configuration: {},
+      createdAt: '2026-12-06T00:00:00.000Z',
+      updatedAt: '2026-12-06T00:00:00.000Z'
+    };
+    const saved = { ...created, revision: 2 };
+    api.createResource.mockResolvedValueOnce(created);
+    api.saveMcpDefinition.mockResolvedValueOnce(saved);
+    api.updateRole.mockResolvedValueOnce({
+      ...baseRole,
+      resources: [existingRef, { resourceId: created.resourceId, revision: 2 }],
+      revision: 2
+    });
+    writeDraft(draftKey('role', baseRole.roleId, 'resources'), {
+      refs: [existingRef],
+      dirty: true,
+      baseRefs: [],
+      baseRevision: 1
+    });
+
+    render(
+      <RoleResourcesPanel
+        view="mcp"
+        role={{ ...baseRole, resources: [] }}
+        resources={[]}
+        resourcesError={null}
+        credentials={[]}
+        onRoleChanged={vi.fn()}
+        onReloadRole={vi.fn(async () => baseRole)}
+      />
+    );
+    await user.click(screen.getByRole('button', { name: '新建 MCP' }));
+    await user.type(screen.getByLabelText('显示名称'), '新绑定 MCP');
+    await user.type(screen.getByLabelText('命令参数 1'), '/usr/bin/env');
+    await user.click(
+      screen.getByRole('button', { name: '保存并绑定到当前智能体' })
+    );
+    await waitFor(() =>
+      expect(api.updateRole).toHaveBeenCalledWith(
+        baseRole.roleId,
+        1,
+        expect.objectContaining({
+          resources: [
+            existingRef,
+            { resourceId: created.resourceId, revision: 2 }
+          ]
+        })
+      )
+    );
   });
 });
 

@@ -1244,7 +1244,6 @@ describe('RUX-5 Agent Studio', () => {
     );
 
     await user.click(screen.getByRole('button', { name: '停止生成' }));
-    await user.click(await screen.findByText('查看原始错误'));
     await waitFor(() => expect(screen.getByText('停止通道暂时不可用')).toBeVisible());
     expect(screen.getByText(/观察生成状态暂时中断：proxy 404/)).toBeVisible();
 

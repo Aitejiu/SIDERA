@@ -353,7 +353,7 @@ export function RoleDetailPage({
         <div className="role-detail-actions">
           <button
             type="button"
-            className="primary-button"
+            className={view === 'overview' ? 'primary-button' : 'quiet-button'}
             disabled={role.archived}
             onClick={() => onChatWithRole(role.roleId)}
           >

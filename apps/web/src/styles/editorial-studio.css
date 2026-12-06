@@ -1733,12 +1733,14 @@
 
 .create-builder-msg__meta {
   color: var(--complete);
-  font-size: 11px;
+  font-size: 12px;
+  line-height: 18px;
 }
 
 .create-builder-msg__warn {
   color: var(--attention);
-  font-size: 11px;
+  font-size: 12px;
+  line-height: 18px;
 }
 
 .create-builder-pane__composer {
@@ -1787,7 +1789,18 @@
   padding: 12px;
   border: 1px solid var(--attention-line);
   border-radius: var(--radius-lg);
-  background: var(--attention-bg);
+  background: var(--surface);
+}
+
+.create-builder-stop-error {
+  margin: 0 12px 8px;
+  padding: 6px 8px;
+  border: 1px solid var(--blocked-line);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  color: var(--blocked);
+  font-size: 12px;
+  line-height: 18px;
 }
 
 .create-builder-recovery__copy {
@@ -2392,6 +2405,61 @@
   border: 1px solid var(--line);
   border-radius: var(--radius-md);
   background: var(--canvas);
+}
+
+.settings-login-inline {
+  display: grid;
+  gap: 8px;
+  margin-top: 10px;
+  padding: 12px 14px;
+  border: 1px solid var(--attention-line);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+}
+
+.settings-login-inline__copy {
+  display: grid;
+  gap: 2px;
+}
+
+.settings-login-inline__copy strong {
+  color: var(--ink);
+  font-size: 13px;
+  line-height: 19px;
+}
+
+.settings-login-inline__copy span,
+.settings-login-inline__hint,
+.settings-login-inline__notice,
+.settings-login-inline__error {
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 18px;
+}
+
+.settings-login-inline__actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.settings-login-inline__command {
+  padding: 6px 8px;
+  border-radius: var(--radius-sm);
+  background: var(--inset);
+  color: var(--secondary);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.settings-login-inline__notice {
+  color: var(--secondary);
+}
+
+.settings-login-inline__error {
+  color: var(--blocked);
 }
 
 .settings-advanced {

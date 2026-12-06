@@ -101,7 +101,7 @@ export function RoleOverview({
                     : '补齐运行与模型配置后即可开始对话。'}
               </p>
               {!role.archived && role.runnable && onStartChat ? (
-                <button type="button" className="primary-button" onClick={onStartChat}>
+                <button type="button" className="quiet-button" onClick={onStartChat}>
                   <MessageSquare size={14} aria-hidden="true" />
                   开始第一段对话
                 </button>

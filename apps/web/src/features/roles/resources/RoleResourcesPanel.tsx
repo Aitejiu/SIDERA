@@ -206,17 +206,33 @@ export function RoleResourcesPanel({
   };
 
   const saveAndBindMcp = async (resource: ResourceSummary) => {
-    if (busy) return;
+    if (busy) {
+      throw new Error('资源绑定保存正在进行中，请稍候再重试绑定。');
+    }
+    if (role.archived) {
+      throw new Error('当前智能体已归档，无法绑定 MCP。');
+    }
+    if (unavailableReason !== undefined) {
+      throw new Error(unavailableReason);
+    }
+    const token = beginObjectSave(key);
+    if (token === null) {
+      throw new Error('资源绑定保存正在进行中，请稍候再重试绑定。');
+    }
     const nextRefs = [
-      ...role.resources.filter((ref) => ref.resourceId !== resource.resourceId),
+      ...refs.filter((ref) => ref.resourceId !== resource.resourceId),
       { resourceId: resource.resourceId, revision: resource.revision }
     ];
     setLocalBusy(true);
     setError(null);
     try {
-      const next = await chatApi.updateRole(role.roleId, role.revision, {
+      const next = await chatApi.updateRole(role.roleId, baseRevision, {
         resources: nextRefs
       } as never);
+      const settlement = completeObjectSave(token);
+      if (!settlement.current) {
+        throw new Error('资源绑定保存已失效；请重新核对后再次绑定。');
+      }
       setRefs(next.resources);
       setBaseline(next.resources);
       setBaseRevision(next.revision);
@@ -224,8 +240,9 @@ export function RoleResourcesPanel({
       setDirty(false);
       clearDraft(key);
       onRoleChanged(next);
-      onReloadResources?.();
+      setNotice('MCP 定义已保存并绑定到当前智能体。');
     } catch (bindError) {
+      completeObjectSave(token);
       const message = bindError instanceof Error ? bindError.message : String(bindError);
       setError(message);
       throw bindError;
@@ -235,7 +252,8 @@ export function RoleResourcesPanel({
   };
 
   const save = async () => {
-    if (busy || !dirty) return;    if (conflicts.length > 0) {
+    if (busy || !dirty) return;
+    if (conflicts.length > 0) {
       setError('存在同一资源的外部修订冲突；请先放弃冲突项并采用最新角色事实，保存已暂停。');
       return;
     }
@@ -547,7 +565,7 @@ export function RoleResourcesPanel({
               ))}
           </select>
         </label>
-        <button type="button" className="primary-button" onClick={add} disabled={!canAdd}>
+        <button type="button" className="secondary-button" onClick={add} disabled={!canAdd}>
           <Plus size={14} aria-hidden="true" />
           添加绑定
         </button>
@@ -686,7 +704,7 @@ export function RoleResourcesPanel({
         </button>
         <button
           type="button"
-          className="primary-button"
+          className="secondary-button"
           onClick={() => void save()}
           disabled={!dirty || busy || conflicts.length > 0 || (unavailableReason !== undefined && hasAdditions)}
           title={unavailableReason !== undefined && hasAdditions ? unavailableReason : undefined}
@@ -703,7 +721,7 @@ export function RoleResourcesPanel({
               <h2 id="mcp-definition-heading">MCP 定义</h2>
               <p>定义正文只在明确编辑时读取；保存不会启动、连接或测试 MCP，也不会自动改变上方角色绑定。</p>
             </div>
-            <button type="button" className="primary-button" onClick={() => setMcpEditor({})}>
+            <button type="button" className="quiet-button" onClick={() => setMcpEditor({})}>
               <Plus size={14} aria-hidden="true" />
               新建 MCP
             </button>
@@ -765,6 +783,7 @@ export function RoleResourcesPanel({
           {...(mcpEditor.resource === undefined ? {} : { resource: mcpEditor.resource })}
           credentials={credentials}
           onClose={() => setMcpEditor(null)}
+          onDefinitionSaved={() => onReloadResources?.()}
           onSaveAndBind={saveAndBindMcp}
           onSaved={(_resource, bound) => {
             setMcpEditor(null);
@@ -773,7 +792,6 @@ export function RoleResourcesPanel({
                 ? 'MCP 定义已保存并绑定到当前智能体。'
                 : 'MCP 定义已保存；角色绑定未改变。'
             );
-            onReloadResources?.();
           }}
         />
       ) : null}

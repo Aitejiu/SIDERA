@@ -685,6 +685,9 @@ export function RoleSettings({
   runtimesRef.current = runtimes;
   const [nativeLoading, setNativeLoading] = useState(false);
   const [nativeError, setNativeError] = useState<string | null>(null);
+  const [loginBusy, setLoginBusy] = useState(false);
+  const [loginNotice, setLoginNotice] = useState<string | null>(null);
+  const [loginError, setLoginError] = useState<string | null>(null);
   const runtimeStatusesRef = useRef(runtimeStatuses);
   runtimeStatusesRef.current = runtimeStatuses;
   const [manualFallbackOpen, setManualFallbackOpen] = useState(false);
@@ -1106,6 +1109,63 @@ export function RoleSettings({
     [applyNativeCatalogResult, commitNativeStatus, notifyRuntimeStatusUpdated, shouldCommitNativeStatus]
   );
 
+  const openNativeLogin = async () => {
+    if (selectedRuntimeId === '' || loginBusy || busy) return;
+    setLoginBusy(true);
+    setLoginNotice(null);
+    setLoginError(null);
+    try {
+      const result = await chatApi.openRuntimeLogin(
+        selectedRuntimeId,
+        selectedProviderId || undefined
+      );
+      if (result.status === 'opened') {
+        setLoginNotice(
+          '已在前台终端打开官方登录；完成登录后请点击「已登录，重新检查」。'
+        );
+      } else if (result.status === 'busy') {
+        setLoginNotice('已有一个登录动作在运行；请先完成或关闭该终端，再重新检查。');
+      } else if (result.status === 'unavailable') {
+        setLoginNotice('当前宿主无法打开交互式终端；请复制下方命令到本机终端运行。');
+      } else if (result.status === 'not_needed') {
+        setLoginNotice('当前状态已不需要重新登录；请点击重新检查。');
+      } else {
+        setLoginNotice('该安装或 Provider 没有可用的官方登录动作。');
+      }
+    } catch (loginFailure) {
+      setLoginError(
+        loginFailure instanceof Error ? loginFailure.message : String(loginFailure)
+      );
+    } finally {
+      setLoginBusy(false);
+    }
+  };
+
+  const copyNativeLogin = async () => {
+    const command = nativeStatus?.login?.display;
+    if (command === undefined || command === '') {
+      setLoginError('当前账号状态没有提供可复制的登录命令。');
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(command);
+      setLoginNotice('登录命令已复制；请在终端运行后重新检查。');
+      setLoginError(null);
+    } catch {
+      setLoginNotice('复制失败；请手动选择上方命令。');
+    }
+  };
+
+  const recheckNativeLogin = () => {
+    if (selectedRuntimeId === '') return;
+    setLoginNotice(null);
+    setLoginError(null);
+    void loadNativeCatalog(selectedRuntimeId, {
+      providerHint: selectedProviderId || undefined,
+      refresh: true
+    });
+  };
+
   // Automatically fetch native models & auth whenever selectedRuntimeId or runtimes change (StrictMode-safe).
   useEffect(() => {
     if (selectedRuntimeId === '' || !runtimes.some((r) => r.runtimeId === selectedRuntimeId)) {
@@ -1344,9 +1404,38 @@ export function RoleSettings({
     saveDraft(nextDirty, { ...form, configSelection: next });
   };
 
+  const clearAdvancedOverridesForPrimaryChange = (): Partial<RoleSettingsFormValues> => {
+    const patch: {
+      modelOverride?: boolean;
+      providerId?: string;
+      modelId?: string;
+      variant?: string;
+      thinkingOverride?: boolean;
+      thinkingVariant?: string;
+    } = {};
+    if (modelOverride) {
+      setModelOverride(false);
+      setProviderId('');
+      setModelId('');
+      setVariant('');
+      patch.modelOverride = false;
+      patch.providerId = '';
+      patch.modelId = '';
+      patch.variant = '';
+    }
+    if (thinkingOverride) {
+      setThinkingOverride(false);
+      setThinkingVariant('');
+      patch.thinkingOverride = false;
+      patch.thinkingVariant = '';
+    }
+    return patch;
+  };
+
   const handleSelectRuntimeBrand = (nextRuntimeId: string, nextKind: string) => {
     if (nextRuntimeId === selectedRuntimeId) return;
     bumpObjectEditVersion(key);
+    const advancedPatch = clearAdvancedOverridesForPrimaryChange();
     // R1-02: Immediately invalidate stale model/provider/effort/status before probing the new runtime.
     pendingAutoSelectRef.current = { runtimeId: nextRuntimeId, kind: nextKind };
     setSelectedRuntimeId(nextRuntimeId);
@@ -1361,6 +1450,8 @@ export function RoleSettings({
     setError(null);
     setNotice(null);
     const nextDirty = new Set(dirty);
+    nextDirty.delete('model');
+    nextDirty.delete('thinking');
     nextDirty.add('runtime');
     nextDirty.add('primaryModel');
     nextDirty.add('primaryThinking');
@@ -1369,6 +1460,7 @@ export function RoleSettings({
       nextDirty,
       {
         ...form,
+        ...advancedPatch,
         selectedRuntimeId: nextRuntimeId,
         selectedProviderId: '',
         selectedModelId: '',
@@ -1380,6 +1472,7 @@ export function RoleSettings({
 
   const handleSelectPrimaryProvider = (nextProvider: string) => {
     bumpObjectEditVersion(key);
+    const advancedPatch = clearAdvancedOverridesForPrimaryChange();
     const picked = pickDefaultRuntimeModel(nativeStatus?.models ?? [], nextProvider);
     const nextModelId = picked.model?.modelId ?? '';
     const nextEffort = picked.effort;
@@ -1419,6 +1512,8 @@ export function RoleSettings({
     setSelectedCredentialId(nextCredId);
     setManualFallbackDirtyForRuntimeId(null);
     const nextDirty = new Set(dirty);
+    nextDirty.delete('model');
+    nextDirty.delete('thinking');
     nextDirty.add('primaryModel');
     nextDirty.add('primaryThinking');
     if (
@@ -1432,6 +1527,7 @@ export function RoleSettings({
       nextDirty,
       {
         ...form,
+        ...advancedPatch,
         selectedProviderId: nextProvider,
         selectedModelId: nextModelId,
         selectedEffort: nextEffort,
@@ -1450,6 +1546,7 @@ export function RoleSettings({
 
   const handleSelectPrimaryModel = (nextModel: NonNullable<typeof selectedModelEntry>) => {
     bumpObjectEditVersion(key);
+    const advancedPatch = clearAdvancedOverridesForPrimaryChange();
     const nextEffort = reconcileEffortForModel(selectedEffort, nextModel);
     latest.current = {
       ...latest.current,
@@ -1462,6 +1559,8 @@ export function RoleSettings({
     setSelectedEffort(nextEffort);
     setManualFallbackDirtyForRuntimeId(null);
     const nextDirty = new Set(dirty);
+    nextDirty.delete('model');
+    nextDirty.delete('thinking');
     nextDirty.add('primaryModel');
     if (nextEffort !== selectedEffort) {
       nextDirty.add('primaryThinking');
@@ -1471,6 +1570,7 @@ export function RoleSettings({
       nextDirty,
       {
         ...form,
+        ...advancedPatch,
         selectedProviderId: nextModel.providerId,
         selectedModelId: nextModel.modelId,
         selectedEffort: nextEffort
@@ -1481,10 +1581,14 @@ export function RoleSettings({
 
   const handleSelectPrimaryEffort = (nextEffort: string) => {
     bumpObjectEditVersion(key);
+    const advancedPatch = clearAdvancedOverridesForPrimaryChange();
     setSelectedEffort(nextEffort);
-    const nextDirty = new Set(dirty).add('primaryThinking');
+    const nextDirty = new Set(dirty);
+    nextDirty.delete('model');
+    nextDirty.delete('thinking');
+    nextDirty.add('primaryThinking');
     setDirty(nextDirty);
-    saveDraft(nextDirty, { ...form, selectedEffort: nextEffort });
+    saveDraft(nextDirty, { ...form, ...advancedPatch, selectedEffort: nextEffort });
   };
 
   const resetToSaved = () => {
@@ -1630,8 +1734,14 @@ export function RoleSettings({
     const identityPatch: Record<string, unknown> = {};
     if (snapshotDirty.has('name')) identityPatch.name = snapshotValues.name;
     if (snapshotDirty.has('description')) identityPatch.description = snapshotValues.description;
-    if (liveSelf.model !== undefined) identityPatch.model = null;
-    if (liveSelf.thinking !== undefined) identityPatch.thinking = null;
+    const advancedModel = snapshotDirty.has('model') ? modelOf(snapshotValues) : undefined;
+    const advancedThinking = snapshotDirty.has('thinking')
+      ? thinkingOf(snapshotValues)
+      : undefined;
+    if (advancedModel !== undefined) identityPatch.model = advancedModel;
+    else if (liveSelf.model !== undefined) identityPatch.model = null;
+    if (advancedThinking !== undefined) identityPatch.thinking = advancedThinking;
+    else if (liveSelf.thinking !== undefined) identityPatch.thinking = null;
 
     const intent = buildRuntimeConfigIntent({
       runtimeId: snapshotValues.selectedRuntimeId,
@@ -2273,6 +2383,30 @@ export function RoleSettings({
         setError('工作台 API Key 模式需要选择一个适用于当前 Provider 的有效密钥。');
         return;
       }
+      if (
+        snapshotDirty.has('model') &&
+        snapshotValues.modelOverride &&
+        modelOf(snapshotValues) === undefined
+      ) {
+        setError('模型覆盖需要同时填写 providerId 与 modelId；或取消覆盖让角色跟随运行配置。');
+        return;
+      }
+      if (
+        snapshotDirty.has('thinking') &&
+        snapshotValues.thinkingOverride &&
+        thinkingOf(snapshotValues) === undefined
+      ) {
+        setError('思考覆盖需要填写 variant；或取消覆盖让角色跟随运行配置。');
+        return;
+      }
+
+      const primaryDirty: Set<Field> = new Set(
+        [...snapshotDirty].filter(
+          (field) => field !== 'runtimeConfigId' && field !== 'model' && field !== 'thinking'
+        )
+      );
+      if (snapshotDirty.has('model')) primaryDirty.add('model');
+      if (snapshotDirty.has('thinking')) primaryDirty.add('thinking');
 
       const token = beginObjectSave(key);
       if (token === null) {
@@ -2285,7 +2419,7 @@ export function RoleSettings({
         expectedRole: role,
         expectedConfig: effectiveSavedConfig,
         submittedValues: snapshotValues,
-        submittedDirty: snapshotDirty,
+        submittedDirty: primaryDirty,
         submittedManualFallbackRuntimeId: snapshotManualFallbackRuntimeId,
         idleBusyMessage:
           '当前智能体存在进行中或待处理的工作（或空闲状态未确认），请待空闲后再保存运行与模型变更。',
@@ -2295,7 +2429,7 @@ export function RoleSettings({
             liveSelf,
             liveConfig,
             snapshotValues,
-            snapshotDirty,
+            snapshotDirty: primaryDirty,
             targetRuntime,
             submittedCredentialId: selectedPrimaryCredential?.credentialId
           })
@@ -2475,6 +2609,15 @@ export function RoleSettings({
   ].join('|');
 
   const authBadge = nativeAuthBadge(nativeStatus);
+  const nativeNeedsLogin =
+    selectedAuthSource === 'native_current' &&
+    !nativeLoading &&
+    (nativeStatus?.auth?.status === 'absent' ||
+      nativeStatus?.auth?.status === 'invalid' ||
+      nativeStatus?.auth?.status === 'unknown' ||
+      nativeStatus?.nativeStore?.status === 'missing');
+  const nativeLoginActionAvailable = nativeStatus?.loginAction?.available === true;
+  const nativeLoginCommand = nativeStatus?.login?.display;
   const defaultAdvancedOpen =
     runtimes.length === 0 || role.model !== undefined || role.thinking !== undefined;
 
@@ -2860,6 +3003,69 @@ export function RoleSettings({
                       </StatusBadge>
                     ) : null}
                   </div>
+
+                  {nativeNeedsLogin ? (
+                    <div
+                      className="settings-login-inline"
+                      role="group"
+                      aria-label="本机账号登录"
+                    >
+                      <div className="settings-login-inline__copy">
+                        <strong>本机账号需要处理</strong>
+                        <span>
+                          可在此打开官方登录或复制终端命令；打开登录向导不等于登录成功，完成后请重新检查。
+                        </span>
+                      </div>
+                      <div className="settings-login-inline__actions">
+                        {nativeLoginActionAvailable ? (
+                          <button
+                            type="button"
+                            className="quiet-button"
+                            disabled={busy || loginBusy || nativeLoading}
+                            onClick={() => void openNativeLogin()}
+                          >
+                            {loginBusy ? '正在打开…' : '打开官方登录'}
+                          </button>
+                        ) : null}
+                        {nativeLoginCommand !== undefined ? (
+                          <button
+                            type="button"
+                            className="quiet-button"
+                            disabled={busy}
+                            onClick={() => void copyNativeLogin()}
+                          >
+                            复制登录命令
+                          </button>
+                        ) : null}
+                        <button
+                          type="button"
+                          className="quiet-button"
+                          disabled={busy || nativeLoading}
+                          onClick={recheckNativeLogin}
+                        >
+                          已登录，重新检查
+                        </button>
+                      </div>
+                      {nativeLoginCommand !== undefined ? (
+                        <code className="settings-login-inline__command">
+                          {nativeLoginCommand}
+                        </code>
+                      ) : null}
+                      {nativeStatus?.login?.hint !== undefined ? (
+                        <span className="settings-login-inline__hint">
+                          {nativeStatus.login.hint}
+                        </span>
+                      ) : null}
+                      {loginNotice !== null ? (
+                        <span className="settings-login-inline__notice">{loginNotice}</span>
+                      ) : null}
+                      {loginError !== null ? (
+                        <span className="settings-login-inline__error" role="alert">
+                          {loginError}
+                        </span>
+                      ) : null}
+                    </div>
+                  ) : null}
 
                   {selectedAuthSource === 'workbench_credential' && !nativeOnlyTarget ? (
                     <div className="settings-credential-panel">

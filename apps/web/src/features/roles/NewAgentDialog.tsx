@@ -427,6 +427,7 @@ export function NewAgentDialog({
   } | null>(null);
   const [builderObserveError, setBuilderObserveError] = useState<string | null>(null);
   const [builderError, setBuilderError] = useState<string | null>(null);
+  const [builderStopError, setBuilderStopError] = useState<string | null>(null);
   const [builderCarrierRuntimeId, setBuilderCarrierRuntimeId] = useState('');
   const builderNativeSessionRef = useRef<{
     readonly carrierRuntimeId: string;
@@ -1122,20 +1123,43 @@ export function NewAgentDialog({
     return runtimes
       .filter((installation) => isBuilderReadOnlyRuntime(installation))
       .map((installation) => {
-        const cached = runtimeStatuses[installation.runtimeId];
+        const localStatus =
+          runtime !== null &&
+          installation.runtimeId === runtime.runtimeId &&
+          status?.runtimeId === installation.runtimeId
+            ? status
+            : undefined;
+        const cached = isMatchingCachedRuntimeStatus(localStatus, installation)
+          ? localStatus
+          : runtimeStatuses[installation.runtimeId];
         const matched = isMatchingCachedRuntimeStatus(cached, installation);
-        const ready = matched && cached?.auth?.status === 'present';
         const picked =
-          ready && cached !== undefined
+          cached !== undefined
             ? pickDefaultRuntimeModel(cached.models, cached.auth?.providerId)
             : { providerId: '', model: undefined, effort: '' };
+        const workbenchReady =
+          installation.runtimeId === runtime?.runtimeId &&
+          authMode === 'workbench_credential' &&
+          selectedCredential !== undefined &&
+          providerId !== '' &&
+          modelId !== '';
+        const nativeReady = matched && cached?.auth?.status === 'present';
+        const ready =
+          workbenchReady ||
+          (nativeReady && picked.providerId !== '' && picked.model !== undefined);
         return {
           runtime: installation,
           label: runtimeDisplayName(installation.kind, installation.brand),
-          ready: ready && picked.model !== undefined,
-          providerId: picked.providerId,
-          modelId: picked.model?.modelId ?? '',
-          effort: picked.effort
+          ready,
+          providerId: workbenchReady ? providerId : picked.providerId,
+          modelId: workbenchReady ? modelId : picked.model?.modelId ?? '',
+          effort: workbenchReady ? effort : picked.effort,
+          authSource: workbenchReady
+            ? ('workbench_credential' as const)
+            : ('native_current' as const),
+          credentialId: workbenchReady
+            ? selectedCredential?.credentialId
+            : undefined
         };
       })
       .sort((left, right) => {
@@ -1152,7 +1176,18 @@ export function NewAgentDialog({
         if (leftPreferred !== rightPreferred) return leftPreferred - rightPreferred;
         return left.label.localeCompare(right.label, 'zh-CN');
       });
-  }, [runtimePreferences, runtimes, runtimeStatuses]);
+  }, [
+    authMode,
+    effort,
+    modelId,
+    providerId,
+    runtime,
+    runtimePreferences,
+    runtimes,
+    runtimeStatuses,
+    selectedCredential,
+    status
+  ]);
 
   const defaultBuilderCarrier =
     builderCarrierOptions.find((item) => item.ready) ?? builderCarrierOptions[0];
@@ -1162,14 +1197,16 @@ export function NewAgentDialog({
     ) ?? defaultBuilderCarrier;
   const effectiveBuilderCarrier = selectedBuilderCarrier?.ready
     ? {
-        kind: 'selected' as const,
         runtime: selectedBuilderCarrier.runtime,
         providerId: selectedBuilderCarrier.providerId,
         modelId: selectedBuilderCarrier.modelId,
         ...(selectedBuilderCarrier.effort !== ''
           ? { effort: selectedBuilderCarrier.effort }
           : {}),
-        authSource: 'native_current' as const
+        authSource: selectedBuilderCarrier.authSource,
+        ...(selectedBuilderCarrier.credentialId !== undefined
+          ? { credentialId: selectedBuilderCarrier.credentialId }
+          : {})
       }
     : null;
 
@@ -1312,16 +1349,13 @@ export function NewAgentDialog({
               current.trim() === '' ? lastBuilderPromptRef.current : current
             );
             setBuilderMessages((prev) =>
-              prev.map((msg) =>
-                msg.id === turn.assistantMessageId
-                  ? {
-                      ...msg,
-                      text: snap.replyText || msg.text,
-                      status: 'error',
-                      errorMessage: msgText
-                    }
-                  : msg
-              )
+              prev.flatMap((msg) => {
+                if (msg.id !== turn.assistantMessageId) return [msg];
+                const text = snap.replyText || msg.text;
+                return text.trim() === ''
+                  ? []
+                  : [{ ...msg, text, status: 'error', errorMessage: msgText }];
+              })
             );
             setBuilderObserveError(null);
             setBuilderActiveTurn(null);
@@ -1348,13 +1382,12 @@ export function NewAgentDialog({
             pollError.reasonCode === 'builder_turn_not_found'
           ) {
             setBuilderError(message);
+            setBuilderInput((current) =>
+              current.trim() === '' ? lastBuilderPromptRef.current : current
+            );
             setBuilderObserveError(null);
             setBuilderMessages((prev) =>
-              prev.map((msg) =>
-                msg.id === turn.assistantMessageId
-                  ? { ...msg, status: 'error', errorMessage: message }
-                  : msg
-              )
+              prev.filter((msg) => msg.id !== turn.assistantMessageId)
             );
             setBuilderActiveTurn(null);
             return;
@@ -1415,6 +1448,7 @@ export function NewAgentDialog({
     });
 
     setBuilderError(null);
+    setBuilderStopError(null);
     setBuilderObserveError(null);
     lastBuilderPromptRef.current = trimmed;
     setBuilderInput('');
@@ -1436,7 +1470,11 @@ export function NewAgentDialog({
         ...(carrierOption.effort !== ''
           ? { thinking: { variant: carrierOption.effort } }
           : {}),
-        authSource: 'native_current',
+        authSource: carrierOption.authSource,
+        ...(carrierOption.authSource === 'workbench_credential' &&
+        carrierOption.credentialId !== undefined
+          ? { credentialId: carrierOption.credentialId }
+          : {}),
         userRequest: trimmed,
         currentDraft,
         targetRuntime: {
@@ -1482,6 +1520,7 @@ export function NewAgentDialog({
       await chatApi.interruptAgentBuilderTurn(builderActiveTurn.executionId, createBuilderUuid());
       if (!mountedRef.current) return;
       setBuilderError(null);
+      setBuilderStopError(null);
       setBuilderObserveError(null);
       pollBuilderTurn({
         executionId: builderActiveTurn.executionId,
@@ -1492,7 +1531,9 @@ export function NewAgentDialog({
       });
     } catch (stopError) {
       if (!mountedRef.current) return;
-      setBuilderError(stopError instanceof Error ? stopError.message : String(stopError));
+      setBuilderStopError(
+        stopError instanceof Error ? stopError.message : String(stopError)
+      );
     }
   };
 
@@ -1720,7 +1761,7 @@ export function NewAgentDialog({
       effectiveBuilderCarrier.runtime.kind === 'codex'
         ? '空白隔离目录 · Codex 只读沙箱（已禁用宿主继承 MCP 与写入修改）'
         : '空白隔离目录 · Claude Plan 受限模式（已禁用读写、命令与宿主配置）';
-    return effectiveBuilderCarrier.kind === 'selected' && previewBrandName
+    return previewBrandName
       ? `${base} · 生成配置将绑定至 ${previewBrandName}`
       : base;
   })();
@@ -1949,7 +1990,12 @@ export function NewAgentDialog({
                   </button>
                 </div>
               ) : null}
-              {builderError ? (
+              {builderStopError !== null ? (
+                <p className="create-builder-stop-error" role="alert">
+                  {builderStopError}
+                </p>
+              ) : null}
+              {builderError !== null && builderActiveTurn === null ? (
                 <div className="create-builder-recovery" role="alert">
                   <div className="create-builder-recovery__copy">
                     <strong>AI 生成没有完成</strong>
@@ -1962,7 +2008,7 @@ export function NewAgentDialog({
                   <div className="create-builder-recovery__actions">
                     <button
                       type="button"
-                      className="primary-button"
+                      className="secondary-button"
                       disabled={!canSendBuilder || busy || builderInput.trim() === ''}
                       onClick={() => void sendBuilderMessage()}
                     >
@@ -2080,7 +2126,7 @@ export function NewAgentDialog({
                   ) : (
                     <button
                       type="button"
-                      className="primary-button"
+                      className="secondary-button"
                       disabled={
                         !canSendBuilder ||
                         builderInput.trim() === '' ||
