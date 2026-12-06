@@ -207,6 +207,66 @@ describe('AGT-M2 host skill discovery and import', () => {
     );
   });
 
+  it('imports nested reference SKILL.md and object command arrays without touching hosts', async () => {
+    const root = temporaryDirectory('workbench-agt-qa-r3-skills-');
+    const oilDir = path.join(root, 'oil-ui');
+    mkdirSync(path.join(oilDir, 'skills', 'oil-motion-effect'), { recursive: true });
+    writeFileSync(
+      path.join(oilDir, 'SKILL.md'),
+      '---\nname: oil-ui\ndescription: Oil UI.\n---\n\nBody.\n'
+    );
+    writeFileSync(
+      path.join(oilDir, 'skills', 'oil-motion-effect', 'SKILL.md'),
+      '---\nname: oil-motion-effect\ndescription: Nested reference.\n---\n\nNested.\n'
+    );
+    const vcDir = path.join(root, 'vc');
+    mkdirSync(vcDir, { recursive: true });
+    writeFileSync(
+      path.join(vcDir, 'SKILL.md'),
+      [
+        '---',
+        'name: VC CLI Assistant',
+        'description: VC interview assistant.',
+        'commands:',
+        '  - name: vc',
+        '    description: VC 面试间助手',
+        '---',
+        '',
+        'Body.'
+      ].join('\n')
+    );
+    const before = {
+      oil: readFileSync(path.join(oilDir, 'SKILL.md')),
+      nested: readFileSync(path.join(oilDir, 'skills', 'oil-motion-effect', 'SKILL.md')),
+      vc: readFileSync(path.join(vcDir, 'SKILL.md'))
+    };
+    const workbench = await app([root]);
+    const discovered = await injectJson(workbench, 'GET', '/api/skills/host-discovered');
+    const list = discovered.json().data as Array<Record<string, unknown>>;
+    expect(list.find((item) => item.name === 'oil-ui')).toMatchObject({
+      importable: true,
+      status: 'new'
+    });
+    expect(list.find((item) => item.name === 'VC CLI Assistant')).toMatchObject({
+      importable: true,
+      skillSlug: 'vc-cli-assistant',
+      status: 'new'
+    });
+    const imported = await injectJson(workbench, 'POST', '/api/skills/import-host', {
+      keys: [
+        list.find((item) => item.name === 'oil-ui')!.key,
+        list.find((item) => item.name === 'VC CLI Assistant')!.key
+      ]
+    });
+    expect(imported.statusCode).toBe(200);
+    expect(imported.json().data.imported).toHaveLength(2);
+    expect(readFileSync(path.join(oilDir, 'SKILL.md'))).toEqual(before.oil);
+    expect(
+      readFileSync(path.join(oilDir, 'skills', 'oil-motion-effect', 'SKILL.md'))
+    ).toEqual(before.nested);
+    expect(readFileSync(path.join(vcDir, 'SKILL.md'))).toEqual(before.vc);
+  });
+
   it('accepts real-world array allowed-tools, nested metadata and large skill packages', async () => {
     const root = temporaryDirectory('workbench-agt-qa-skills-');
     const richDir = path.join(root, 'rich-skill');

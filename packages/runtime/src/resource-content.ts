@@ -206,7 +206,11 @@ function validatePath(path: unknown): string {
     }
     if (/[\u0000-\u001f\u007f]/.test(segment)) invalid('control character in path', path);
   }
-  if (segments.at(-1)?.toLowerCase() === 'skill.md' && path !== 'SKILL.md') {
+  if (
+    segments.length === 1 &&
+    segments[0]?.toLowerCase() === 'skill.md' &&
+    path !== 'SKILL.md'
+  ) {
     invalid('SKILL.md must be at the package root', path);
   }
   return path;
@@ -366,11 +370,17 @@ function parseFrontmatter(source: string): Record<string, unknown> {
   if (value.commands !== undefined) {
     const commands = value.commands;
     if (Array.isArray(commands)) {
-      if (!commands.every((item) => typeof item === 'string')) {
-        invalid('commands must be a string array or mapping');
+      if (
+        !commands.every(
+          (item) =>
+            typeof item === 'string' ||
+            (isRecord(item) && isJsonCompatibleMetadata(item, 0))
+        )
+      ) {
+        invalid('commands must be a string or mapping array');
       }
-    } else if (!isRecord(commands)) {
-      invalid('commands must be a string array or mapping');
+    } else if (!isRecord(commands) || !isJsonCompatibleMetadata(commands, 0)) {
+      invalid('commands must be a string or mapping array');
     }
   }
   if (value.metadata !== undefined) {

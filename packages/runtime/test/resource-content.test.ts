@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest';
 import {
   MCP_DEFINITION_FORMAT,
   SKILL_PACKAGE_FORMAT,
+  rewriteSkillFrontmatterName,
   validateMcpDefinition,
   validateSkillPackage
 } from '../src/resource-content.js';
@@ -314,8 +315,61 @@ describe('AGT-QA host skill compatibility', () => {
     expect(validated.manifest.files).toHaveLength(5);
   });
 
-  it('still rejects files above 2 MiB and totals above 8 MiB', () => {
+  it('allows nested reference SKILL.md while still requiring the root SKILL.md', () => {
     expect(() =>
+      validateSkillPackage(
+        skill([
+          {
+            path: 'skills/oil-motion-effect/SKILL.md',
+            encoding: 'utf8',
+            content: '---\nname: oil-motion-effect\ndescription: Nested reference.\n---\n'
+          }
+        ])
+      )
+    ).not.toThrow();
+    expect(() =>
+      validateSkillPackage({
+        format: SKILL_PACKAGE_FORMAT,
+        files: [{ path: 'skill.md', encoding: 'utf8', content: SKILL }]
+      })
+    ).toThrow();
+    expect(() =>
+      validateSkillPackage({
+        format: SKILL_PACKAGE_FORMAT,
+        files: [
+          {
+            path: 'skills/sub/SKILL.md',
+            encoding: 'utf8',
+            content: '---\nname: sub\ndescription: Child only.\n---\n'
+          }
+        ]
+      })
+    ).toThrow();
+  });
+
+  it('accepts object entries in commands and rewrites a human name into valid YAML', () => {
+    const content = [
+      '---',
+      'name: VC CLI Assistant',
+      'description: VC interview assistant.',
+      'commands:',
+      '  - name: vc',
+      '    description: VC 面试间助手',
+      '---',
+      '',
+      'Body.'
+    ].join('\n');
+    const rewritten = rewriteSkillFrontmatterName(content, 'vc-cli-assistant');
+    expect(rewritten).toContain('name: vc-cli-assistant');
+    expect(rewritten).toContain('VC 面试间助手');
+    const validated = validateSkillPackage({
+      format: SKILL_PACKAGE_FORMAT,
+      files: [{ path: 'SKILL.md', encoding: 'utf8', content: rewritten }]
+    });
+    expect(validated.manifest.files).toHaveLength(1);
+  });
+
+  it('still rejects files above 2 MiB and totals above 8 MiB', () => {    expect(() =>
       validateSkillPackage(
         skill([
           {
