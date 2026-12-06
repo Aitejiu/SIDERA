@@ -9,12 +9,10 @@ import {
 import {
   Activity,
   AlertCircle,
+  ArrowLeft,
   ArrowUpRight,
   Bot,
   Braces,
-  CheckCircle2,
-  ChevronsDownUp,
-  ChevronsUpDown,
   Clock,
   FileDiff,
   FolderGit2,
@@ -63,6 +61,12 @@ export type TrajectoryEventStatus =
   | 'interrupted'
   | 'unknown';
 
+type TrajectoryFilter = 'all' | 'tools' | 'files' | 'thoughts';
+
+type TrajectoryGroupKind = 'turn' | 'command' | 'system';
+
+type InspectorMode = 'overview' | 'patch' | 'json';
+
 type TrajectoryTimeKind = 'verified_span' | 'recorded_at' | 'unknown';
 
 interface TrajectoryEventItem {
@@ -95,6 +99,7 @@ interface TrajectoryEventItem {
   readonly usage: ReturnType<typeof applyExecutionSnapshot>['usage'];
   readonly searchText: string;
   readonly rawRecords: readonly ChatRecord[];
+  readonly isLocalCommand: boolean;
 }
 
 interface TrajectoryTurnGroup {
@@ -113,6 +118,7 @@ interface TrajectoryTurnGroup {
   readonly contextLabel: string;
   readonly snapshot: ExecutionSnapshot | undefined;
   readonly events: readonly TrajectoryEventItem[];
+  readonly groupKind: TrajectoryGroupKind;
 }
 
 interface ChatTrajectoryViewProps {
@@ -127,15 +133,52 @@ interface ChatTrajectoryViewProps {
   readonly onOpenDiffInDrawer: (request: TurnDiffReviewRequest) => void;
 }
 
-const FILTER_OPTIONS: ReadonlyArray<{ readonly id: TrajectoryCategory; readonly label: string }> = [
+const FILTER_OPTIONS: ReadonlyArray<{ readonly id: TrajectoryFilter; readonly label: string }> = [
   { id: 'all', label: '全部' },
-  { id: 'user_input', label: '用户输入' },
-  { id: 'reasoning', label: '思考' },
-  { id: 'tool_call', label: '工具调用' },
-  { id: 'assistant_output', label: '助手输出' },
-  { id: 'file_change', label: '文件变更' },
-  { id: 'system_compaction', label: '系统与压缩' }
+  { id: 'tools', label: '工具与命令' },
+  { id: 'files', label: '文件改动' },
+  { id: 'thoughts', label: '思考与回复' }
 ];
+
+const INSPECTOR_TABS: ReadonlyArray<{ readonly id: InspectorMode; readonly label: string }> = [
+  { id: 'overview', label: '概览' },
+  { id: 'patch', label: '补丁对比' },
+  { id: 'json', label: '原始 JSON' }
+];
+
+const NARROW_TRAJECTORY_QUERY = '(max-width: 959px)';
+
+function useNarrowTrajectoryViewport(): boolean {
+  const [isNarrow, setIsNarrow] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    if (typeof window.matchMedia === 'function') {
+      return window.matchMedia(NARROW_TRAJECTORY_QUERY).matches;
+    }
+    return window.innerWidth > 0 && window.innerWidth < 960;
+  });
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const query =
+      typeof window.matchMedia === 'function'
+        ? window.matchMedia(NARROW_TRAJECTORY_QUERY)
+        : null;
+    const update = () => {
+      setIsNarrow(
+        query ? query.matches : window.innerWidth > 0 && window.innerWidth < 960
+      );
+    };
+    update();
+    query?.addEventListener?.('change', update);
+    window.addEventListener('resize', update);
+    return () => {
+      query?.removeEventListener?.('change', update);
+      window.removeEventListener('resize', update);
+    };
+  }, []);
+
+  return isNarrow;
+}
 
 function parseTimeMs(iso: string | null | undefined): number | null {
   if (!iso) return null;
@@ -193,6 +236,17 @@ function formatVerifiedDuration(durationMs: number | null): string {
 function formatUsageNumber(value: number | undefined): string {
   if (typeof value !== 'number' || !Number.isFinite(value)) return '未提供';
   return value.toLocaleString('zh-CN');
+}
+
+function formatCompactTokens(value: number): string {
+  if (!Number.isFinite(value) || value < 0) return '未提供';
+  if (value >= 1_000_000) {
+    return `${(value / 1_000_000).toFixed(1).replace(/\.0$/, '')}m`;
+  }
+  if (value >= 1_000) {
+    return `${(value / 1_000).toFixed(1).replace(/\.0$/, '')}k`;
+  }
+  return String(value);
 }
 
 function mapToolStatus(
@@ -386,14 +440,15 @@ function previewToSearchString(preview: TracePreview | null): string {
 
 function statusPillIcon(status: TrajectoryEventStatus) {
   switch (status) {
-    case 'completed':
-      return <CheckCircle2 size={12} aria-hidden="true" />;
     case 'failed':
       return <AlertCircle size={12} aria-hidden="true" />;
     case 'in_progress':
       return <LoaderCircle size={12} className="spin" aria-hidden="true" />;
-    default:
+    case 'interrupted':
+    case 'unknown':
       return <Clock size={12} aria-hidden="true" />;
+    default:
+      return null;
   }
 }
 
@@ -440,17 +495,21 @@ export function ChatTrajectoryView({
   isStreaming,
   onOpenDiffInDrawer
 }: ChatTrajectoryViewProps) {
-  const [categoryFilter, setCategoryFilter] = useState<TrajectoryCategory>('all');
+  const [categoryFilter, setCategoryFilter] = useState<TrajectoryFilter>('all');
   const [searchQuery, setSearchQuery] = useState('');
+  const [showSystemEvents, setShowSystemEvents] = useState(false);
   const [collapsedTurns, setCollapsedTurns] = useState<ReadonlySet<string>>(() => new Set());
   const [selectedEventId, setSelectedEventId] = useState<string | null>(null);
-  const [inspectorMode, setInspectorMode] = useState<'structured' | 'json'>('structured');
+  const [inspectorMode, setInspectorMode] = useState<InspectorMode>('overview');
   const [snapshotsByExecution, setSnapshotsByExecution] = useState<
     Readonly<Record<string, ChatTurnSnapshot>>
   >({});
   const [snapshotLoadingId, setSnapshotLoadingId] = useState<string | null>(null);
   const [snapshotErrors, setSnapshotErrors] = useState<Readonly<Record<string, string>>>({});
+  const isNarrow = useNarrowTrajectoryViewport();
+  const [mobileDetailOpen, setMobileDetailOpen] = useState(false);
   const eventRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
+  const restoreMobileDetailFocusRef = useRef(false);
   const activeChatRef = useRef(chatId);
   activeChatRef.current = chatId;
 
@@ -462,6 +521,9 @@ export function ChatTrajectoryView({
     setSnapshotErrors({});
     setSearchQuery('');
     setCategoryFilter('all');
+    setShowSystemEvents(false);
+    setInspectorMode('overview');
+    setMobileDetailOpen(false);
   }, [chatId]);
 
   const { recordBySequence, recordsByExecution, compactionRecords } = useMemo(() => {
@@ -508,7 +570,7 @@ export function ChatTrajectoryView({
       const turnOutcome = mapTurnOutcomeStatus(terminalOutcome, turn.input.status);
       const events: TrajectoryEventItem[] = [];
       const workspaceDirectoryChanged =
-        directory === undefined || hasLaterSuccessfulDirectoryChange(turns, index);
+        directory !== undefined && hasLaterSuccessfulDirectoryChange(turns, index);
 
       const turnSpan = executionSpanForRecords(execRecords);
       const firstExecutionRecord = execRecords[0];
@@ -583,7 +645,8 @@ export function ChatTrajectoryView({
         snapshot,
         usage: null,
         searchText: `${turn.input.inputId} ${turn.input.kind} ${turn.input.text}`.toLowerCase(),
-        rawRecords: inputRecords
+        rawRecords: inputRecords,
+        isLocalCommand: isDirectoryCommand
       });
 
       if (assistant && traceView) {
@@ -623,7 +686,8 @@ export function ChatTrajectoryView({
             snapshot,
             usage: traceView.usage,
             searchText: `reasoning thinking ${assistant.reasoning}`.toLowerCase(),
-            rawRecords: reasoningRecords
+            rawRecords: reasoningRecords,
+            isLocalCommand: false
           });
         }
 
@@ -716,7 +780,8 @@ export function ChatTrajectoryView({
               ]
                 .join(' ')
                 .toLowerCase(),
-              rawRecords: toolRecords
+              rawRecords: toolRecords,
+              isLocalCommand: false
             });
           } else {
             const event = item.event;
@@ -761,7 +826,8 @@ export function ChatTrajectoryView({
               snapshot,
               usage: traceView.usage,
               searchText: `${event.label} ${event.kind} ${rawState ?? ''} ${previewToSearchString(event.preview)}`.toLowerCase(),
-              rawRecords: rawRecord === undefined ? [] : [rawRecord]
+              rawRecords: rawRecord === undefined ? [] : [rawRecord],
+              isLocalCommand: false
             });
           }
         }
@@ -809,7 +875,8 @@ export function ChatTrajectoryView({
             searchText: `file diff changes ${summary.files
               .map((f) => `${f.file} ${f.status}`)
               .join(' ')}`.toLowerCase(),
-            rawRecords: summaryRecord === undefined ? [] : [summaryRecord]
+            rawRecords: summaryRecord === undefined ? [] : [summaryRecord],
+            isLocalCommand: false
           });
         }
 
@@ -863,7 +930,8 @@ export function ChatTrajectoryView({
             snapshot,
             usage: traceView.usage,
             searchText: `assistant reply ${assistant.text}`.toLowerCase(),
-            rawRecords: assistantRecords
+            rawRecords: assistantRecords,
+            isLocalCommand: false
           });
         }
       }
@@ -911,7 +979,8 @@ export function ChatTrajectoryView({
             snapshot,
             usage: null,
             searchText: `${comp.kind} compaction boundary ${JSON.stringify(comp.data)}`.toLowerCase(),
-            rawRecords: [comp]
+            rawRecords: [comp],
+            isLocalCommand: false
           });
         }
       }
@@ -931,7 +1000,8 @@ export function ChatTrajectoryView({
         tokenLabel,
         contextLabel,
         snapshot,
-        events
+        events,
+        groupKind: isDirectoryCommand ? 'command' : 'turn'
       });
     });
 
@@ -970,7 +1040,7 @@ export function ChatTrajectoryView({
           durationMs: null,
           timeKind: timeKindFor(null, comp.createdAt),
           isSingleTimestamp: true,
-          workspaceDirectoryChanged: directory === undefined,
+          workspaceDirectoryChanged: false,
           targetPath: null,
           inputPreview: null,
           outputPreview: null,
@@ -983,8 +1053,10 @@ export function ChatTrajectoryView({
           snapshot: undefined,
           usage: null,
           searchText: `${comp.kind} ${JSON.stringify(comp.data)}`.toLowerCase(),
-          rawRecords: [comp]
-        }))
+          rawRecords: [comp],
+          isLocalCommand: false
+        })),
+        groupKind: 'system'
       });
     }
 
@@ -1034,7 +1106,7 @@ export function ChatTrajectoryView({
             durationMs: null,
             timeKind: timeKindFor(null, startIso),
             isSingleTimestamp: true,
-            workspaceDirectoryChanged: directory === undefined,
+            workspaceDirectoryChanged: false,
             targetPath: null,
             inputPreview: null,
             outputPreview: null,
@@ -1047,9 +1119,11 @@ export function ChatTrajectoryView({
             snapshot: undefined,
             usage: null,
             searchText: `${record.kind} ${title} ${JSON.stringify(record.data)}`.toLowerCase(),
-            rawRecords: [record]
+            rawRecords: [record],
+            isLocalCommand: true
           };
-        })
+        }),
+        groupKind: 'command'
       });
     }
 
@@ -1070,31 +1144,34 @@ export function ChatTrajectoryView({
     [turnGroups]
   );
 
-  const categoryCounts = useMemo(() => {
-    const counts: Record<TrajectoryCategory, number> = {
-      all: allEvents.length,
-      user_input: 0,
-      reasoning: 0,
-      tool_call: 0,
-      assistant_output: 0,
-      file_change: 0,
-      system_compaction: 0
-    };
-    for (const event of allEvents) {
-      counts[event.category] += 1;
-    }
-    return counts;
-  }, [allEvents]);
-
   const filteredTurnGroups = useMemo(() => {
     const normalizedQuery = searchQuery.trim().toLowerCase();
+    const matchesFilter = (event: TrajectoryEventItem): boolean => {
+      if (
+        event.category === 'system_compaction' &&
+        !event.isLocalCommand &&
+        !showSystemEvents
+      ) {
+        return false;
+      }
+      switch (categoryFilter) {
+        case 'all':
+          return true;
+        case 'tools':
+          return event.category === 'tool_call' || event.isLocalCommand;
+        case 'files':
+          return event.category === 'file_change';
+        case 'thoughts':
+          return event.category === 'reasoning' || event.category === 'assistant_output';
+        default:
+          return true;
+      }
+    };
     return turnGroups
       .map((group) => ({
         ...group,
         events: group.events.filter((event) => {
-          if (categoryFilter !== 'all' && event.category !== categoryFilter) {
-            return false;
-          }
+          if (!matchesFilter(event)) return false;
           if (normalizedQuery && !event.searchText.includes(normalizedQuery)) {
             return false;
           }
@@ -1102,7 +1179,7 @@ export function ChatTrajectoryView({
         })
       }))
       .filter((group) => group.events.length > 0);
-  }, [turnGroups, categoryFilter, searchQuery]);
+  }, [turnGroups, categoryFilter, searchQuery, showSystemEvents]);
 
   const visibleEvents = useMemo(
     () => filteredTurnGroups.flatMap((group) => group.events),
@@ -1141,6 +1218,8 @@ export function ChatTrajectoryView({
     const turnFileStats: {
       readonly authoritativeCount: number | null;
       readonly hasUnlisted: boolean;
+      readonly additions: number;
+      readonly deletions: number;
     }[] = [];
     for (const group of turnGroups) {
       const loadedSnapshot = group.executionId
@@ -1157,19 +1236,31 @@ export function ChatTrajectoryView({
       const turnKnown = new Set<string>();
       let authoritativeCount: number | null = null;
       let hasUnlisted = false;
+      let additions = 0;
+      let deletions = 0;
       if (authoritativeSummary !== null) {
         for (const file of authoritativeSummary.files) turnKnown.add(file.file);
         authoritativeCount = authoritativeSummary.fileCount;
         hasUnlisted =
           authoritativeSummary.fileCount > authoritativeSummary.files.length;
+        additions = authoritativeSummary.additions;
+        deletions = authoritativeSummary.deletions;
       } else if (authoritativeSnapshot !== null) {
-        for (const file of authoritativeSnapshot.files) turnKnown.add(file.file);
+        for (const file of authoritativeSnapshot.files) {
+          turnKnown.add(file.file);
+          additions += file.additions;
+          deletions += file.deletions;
+        }
         authoritativeCount = authoritativeSnapshot.files.length;
         hasUnlisted = authoritativeSnapshot.more || authoritativeSnapshot.truncated;
       } else {
         for (const event of group.events) {
           if (event.fileSummary?.source !== 'observed_tools') continue;
-          for (const file of event.fileSummary.files) turnKnown.add(file.file);
+          for (const file of event.fileSummary.files) {
+            turnKnown.add(file.file);
+            additions += file.additions;
+            deletions += file.deletions;
+          }
         }
       }
       const hasChanges =
@@ -1177,7 +1268,7 @@ export function ChatTrajectoryView({
         (authoritativeCount !== null && authoritativeCount > 0);
       if (!hasChanges) continue;
       for (const file of turnKnown) knownFiles.add(file);
-      turnFileStats.push({ authoritativeCount, hasUnlisted });
+      turnFileStats.push({ authoritativeCount, hasUnlisted, additions, deletions });
     }
 
     const authoritativeCounts = turnFileStats
@@ -1216,14 +1307,21 @@ export function ChatTrajectoryView({
       }
     }
 
+    const totalAdditions = turnFileStats.reduce((sum, stat) => sum + stat.additions, 0);
+    const totalDeletions = turnFileStats.reduce((sum, stat) => sum + stat.deletions, 0);
+    const failureCount = allEvents.filter((event) => event.status === 'failed').length;
+
     return {
-      turnCount: turns.length,
+      turnCount: turnGroups.filter((group) => group.groupKind === 'turn').length,
       toolTotal,
       toolCompleted,
       toolFailed,
       toolActive,
       changedFilesCount,
       changedFilesApproximate,
+      totalAdditions,
+      totalDeletions,
+      failureCount,
       compactionCount: compactionRecords.filter((r) => r.kind === 'chat.compacted').length,
       hasKnownUsage,
       inputTokensTotal,
@@ -1238,84 +1336,6 @@ export function ChatTrajectoryView({
     compactionRecords
   ]);
 
-  // Timeline overview: turn-level verified spans on the upper lane, event
-  // record times / event-level spans on the lower lane.
-  const swimlaneData = useMemo(() => {
-    const positionedEvents = visibleEvents.filter((event) => {
-      const startMs = parseTimeMs(event.startIso);
-      const endMs = parseTimeMs(event.endIso);
-      return startMs !== null || endMs !== null;
-    });
-    const turnSpans = filteredTurnGroups.filter(
-      (group) =>
-        group.timeKind === 'verified_span' &&
-        group.durationMs !== null &&
-        group.startIso !== null &&
-        group.endIso !== null &&
-        parseTimeMs(group.startIso) !== null &&
-        parseTimeMs(group.endIso) !== null
-    );
-    let minMs = Infinity;
-    let maxMs = -Infinity;
-    const includeTime = (iso: string | null) => {
-      const ms = parseTimeMs(iso);
-      if (ms === null) return;
-      minMs = Math.min(minMs, ms);
-      maxMs = Math.max(maxMs, ms);
-    };
-    for (const event of positionedEvents) {
-      includeTime(event.startIso);
-      includeTime(event.endIso);
-    }
-    for (const group of turnSpans) {
-      includeTime(group.startIso);
-      includeTime(group.endIso);
-    }
-    const hasTimeWindow =
-      Number.isFinite(minMs) && Number.isFinite(maxMs) && maxMs > minMs;
-    const spanMs = hasTimeWindow ? maxMs - minMs : 1;
-    const position = (
-      startIso: string | null,
-      endIso: string | null,
-      durationMs: number | null
-    ): { readonly leftPct: number; readonly widthPct: number | null } => {
-      const startMs = parseTimeMs(startIso);
-      const endMs = parseTimeMs(endIso);
-      const markerMs = startMs ?? endMs;
-      const leftPct =
-        hasTimeWindow && markerMs !== null
-          ? Math.max(0, Math.min(96, ((markerMs - minMs) / spanMs) * 96))
-          : 4;
-      const widthPct =
-        hasTimeWindow &&
-        startMs !== null &&
-        endMs !== null &&
-        durationMs !== null &&
-        durationMs > 0
-          ? Math.max(2, Math.min(98 - leftPct, ((endMs - startMs) / spanMs) * 96))
-          : null;
-      return { leftPct, widthPct };
-    };
-
-    return {
-      eventNodes: positionedEvents.map((event) => ({
-        event,
-        ...position(event.startIso, event.endIso, event.durationMs)
-      })),
-      turnNodes: turnSpans.map((group) => ({
-        group,
-        ...position(group.startIso, group.endIso, group.durationMs)
-      })),
-      hasTimeWindow,
-      startLabel: Number.isFinite(minMs)
-        ? formatClockTime(new Date(minMs).toISOString())
-        : null,
-      endLabel: Number.isFinite(maxMs)
-        ? formatClockTime(new Date(maxMs).toISOString())
-        : null
-    };
-  }, [filteredTurnGroups, visibleEvents]);
-
   const handleSelectEvent = useCallback(
     (eventId: string) => {
       setSelectedEventId(eventId);
@@ -1327,13 +1347,49 @@ export function ChatTrajectoryView({
           next.delete(event.inputId);
           return next;
         });
+        setInspectorMode(
+          event.category === 'file_change' && event.executionId !== null
+            ? 'patch'
+            : 'overview'
+        );
+      }
+      if (isNarrow) {
+        setMobileDetailOpen(true);
       }
       window.requestAnimationFrame(() => {
         eventRefs.current.get(eventId)?.scrollIntoView({ block: 'nearest' });
       });
     },
-    [allEvents]
+    [allEvents, isNarrow]
   );
+
+  const closeMobileDetail = useCallback(() => {
+    restoreMobileDetailFocusRef.current = true;
+    setMobileDetailOpen(false);
+  }, []);
+
+  useEffect(() => {
+    if (!isNarrow) setMobileDetailOpen(false);
+  }, [isNarrow]);
+
+  useEffect(() => {
+    if (!mobileDetailOpen) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return;
+      event.preventDefault();
+      closeMobileDetail();
+    };
+    document.addEventListener('keydown', onKeyDown);
+    return () => document.removeEventListener('keydown', onKeyDown);
+  }, [mobileDetailOpen, closeMobileDetail]);
+
+  useEffect(() => {
+    if (mobileDetailOpen || !restoreMobileDetailFocusRef.current) return;
+    restoreMobileDetailFocusRef.current = false;
+    if (selectedEventId !== null) {
+      eventRefs.current.get(selectedEventId)?.focus();
+    }
+  }, [mobileDetailOpen, selectedEventId]);
 
   const handleLedgerKeyDown = useCallback(
     (event: ReactKeyboardEvent<HTMLDivElement>) => {
@@ -1408,6 +1464,32 @@ export function ChatTrajectoryView({
     [chatId, snapshotLoadingId, snapshotsByExecution]
   );
 
+  useEffect(() => {
+    const event = selectedEvent;
+    if (!event?.executionId) return;
+    const needsPatch =
+      event.category === 'file_change' ||
+      event.fileSummary?.source === 'authoritative';
+    if (!needsPatch) return;
+    if (event.fileSummary !== null && event.fileSummary.source !== 'authoritative') {
+      return;
+    }
+    if (snapshotsByExecution[event.executionId] !== undefined) return;
+    if (
+      snapshotLoadingId === event.executionId ||
+      snapshotErrors[event.executionId] !== undefined
+    ) {
+      return;
+    }
+    void loadSnapshotForExecution(event.executionId);
+  }, [
+    selectedEvent,
+    snapshotsByExecution,
+    snapshotLoadingId,
+    snapshotErrors,
+    loadSnapshotForExecution
+  ]);
+
   const hasControlRecords = records.some(
     (record) => record.kind === 'local_command' || record.kind === 'chat.role_switched'
   );
@@ -1437,690 +1519,744 @@ export function ChatTrajectoryView({
       : selectedEvent.rawRecords
     : null;
 
-  return (
-    <section className="trajectory-view" aria-label="执行轨迹视图">
-      {/* Module A: Metrics + Interactive Swimlane Overview */}
-      <div className="trajectory-overview">
-        <div className="trajectory-metrics" role="region" aria-label="执行统计概览">
-          <div className="trajectory-metric">
-            <span className="trajectory-metric__label">对话轮次</span>
-            <strong className="trajectory-metric__value tabular-nums">{metrics.turnCount}</strong>
-          </div>
-          <div className="trajectory-metric">
-            <span className="trajectory-metric__label">工具调用</span>
-            <strong className="trajectory-metric__value tabular-nums">
-              {metrics.toolTotal}
-              <small>
-                {metrics.toolFailed > 0
-                  ? ` · 失败 ${metrics.toolFailed}`
-                  : metrics.toolActive > 0 || isStreaming
-                    ? ' · 运行中'
-                    : ` · 完成 ${metrics.toolCompleted}`}
-              </small>
-            </strong>
-          </div>
-          <div className="trajectory-metric">
-            <span className="trajectory-metric__label">涉及文件</span>
-            <strong className="trajectory-metric__value tabular-nums">
-              {metrics.changedFilesCount}
-              {metrics.changedFilesApproximate ? '+' : ''}
-            </strong>
-          </div>
-          <div className="trajectory-metric">
-            <span className="trajectory-metric__label">上下文压缩</span>
-            <strong className="trajectory-metric__value tabular-nums">
-              {metrics.compactionCount}
-            </strong>
-          </div>
-          <div className="trajectory-metric">
-            <span className="trajectory-metric__label">原生报告 Token</span>
-            <strong className="trajectory-metric__value tabular-nums">
-              {metrics.hasKnownUsage
-                ? `${formatUsageNumber(metrics.inputTokensTotal)} / ${formatUsageNumber(metrics.outputTokensTotal)}`
-                : '未提供'}
-            </strong>
-          </div>
-        </div>
+  const selectedEventTouchesWorkspaceFile =
+    selectedEvent !== null &&
+    (selectedEvent.targetPath !== null || selectedEvent.fileSummary !== null);
+  const isMobileDetail = isNarrow && mobileDetailOpen;
 
-        <div className="trajectory-swimlane" role="region" aria-label="时间轴总览">
-          <div className="trajectory-swimlane__head">
-            <span className="trajectory-swimlane__title">
-              时间轴总览 · {swimlaneData.eventNodes.length} 个事件
-              {swimlaneData.turnNodes.length > 0
-                ? ` · ${swimlaneData.turnNodes.length} 个轮次跨度`
-                : ''}
-            </span>
-            <span className="trajectory-swimlane__legend">
-              上轨 = 轮次实测跨度 · 下轨 = 事件记录时刻/起止
-            </span>
-            {swimlaneData.startLabel && swimlaneData.endLabel ? (
-              <span className="trajectory-swimlane__range tabular-nums">
-                {swimlaneData.startLabel} — {swimlaneData.endLabel}
+  const renderEventRow = (event: TrajectoryEventItem) => {
+    const isSelected = selectedEvent?.id === event.id;
+    return (
+      <li key={event.id}>
+        <button
+          ref={(el) => {
+            if (el) eventRefs.current.set(event.id, el);
+            else eventRefs.current.delete(event.id);
+          }}
+          type="button"
+          className={`trajectory-event-row${isSelected ? ' is-selected' : ''}`}
+          aria-current={isSelected ? 'true' : undefined}
+          onClick={() => handleSelectEvent(event.id)}
+        >
+          <span
+            className={`trajectory-event-row__icon trajectory-event-row__icon--${event.category}`}
+          >
+            {categoryIcon(event.category)}
+          </span>
+          <span className="trajectory-event-row__main">
+            <span className="trajectory-event-row__title">{event.title}</span>
+            {event.subtitle ? (
+              <span className="trajectory-event-row__sub">{event.subtitle}</span>
+            ) : null}
+          </span>
+          <span className="trajectory-event-row__right tabular-nums">
+            {event.status !== 'completed' ? (
+              <span className={`trajectory-status trajectory-status--${event.status}`}>
+                {statusPillIcon(event.status)}
+                <span>{event.statusLabel}</span>
               </span>
             ) : null}
-          </div>
-          <div className="trajectory-swimlane__lane">
-            <span className="trajectory-swimlane__lane-label">轮次跨度</span>
-            <div
-              className="trajectory-swimlane__track trajectory-swimlane__track--turns"
-              role="group"
-              aria-label="轮次实测跨度轨道"
-            >
-              {swimlaneData.turnNodes.map(({ group, leftPct, widthPct }) => (
-                <div
-                  key={`turn:${group.inputId}`}
-                  className={`trajectory-swimlane__marker trajectory-swimlane__marker--turn trajectory-swimlane__marker--${group.status}${
-                    widthPct !== null ? ' is-span' : ' is-point'
-                  }`}
-                  style={{
-                    left: `${leftPct}%`,
-                    ...(widthPct !== null ? { width: `${widthPct}%` } : {})
-                  }}
-                  title={`第 ${group.turnNumber} 轮 · 实测跨度 ${formatVerifiedDuration(group.durationMs)}`}
-                  aria-label={`轮次实测跨度 第 ${group.turnNumber} 轮`}
-                  role="img"
-                />
-              ))}
-              {swimlaneData.turnNodes.length === 0 ? (
-                <span className="trajectory-swimlane__lane-empty">无可信轮次起止</span>
+            <span className="trajectory-event-row__time">{eventTimeLabel(event)}</span>
+          </span>
+        </button>
+      </li>
+    );
+  };
+
+  return (
+    <section className="trajectory-view" aria-label="执行轨迹视图">
+      <div className="trajectory-toolbar" role="toolbar" aria-label="轨迹工具栏">
+        <p className="trajectory-summary tabular-nums">
+          <span className="trajectory-summary__primary">
+            <span>{metrics.turnCount} 轮</span>
+            <span className="trajectory-summary__sep">·</span>
+            <span>{metrics.toolTotal} 次工具</span>
+            <span className="trajectory-summary__sep">·</span>
+            <span>
+              {metrics.changedFilesCount}
+              {metrics.changedFilesApproximate ? '+' : ''} 文件
+              {metrics.changedFilesCount > 0
+                ? ` (+${metrics.totalAdditions} -${metrics.totalDeletions})`
+                : ''}
+            </span>
+          </span>
+          {metrics.hasKnownUsage || metrics.failureCount > 0 ? (
+            <span className="trajectory-summary__secondary">
+              {metrics.hasKnownUsage ? (
+                <>
+                  <span className="trajectory-summary__sep">·</span>
+                  <span>
+                    {formatCompactTokens(
+                      metrics.inputTokensTotal + metrics.outputTokensTotal
+                    )}{' '}
+                    tokens
+                  </span>
+                </>
               ) : null}
-            </div>
-          </div>
-          <div className="trajectory-swimlane__lane">
-            <span className="trajectory-swimlane__lane-label">事件时刻</span>
-            <div
-              className="trajectory-swimlane__track"
-              role="group"
-              aria-label="事件记录时刻轨道"
-            >
-              {swimlaneData.eventNodes.map(({ event, leftPct, widthPct }) => {
-                const isSelected = selectedEvent?.id === event.id;
-                return (
-                  <button
-                    key={event.id}
-                    type="button"
-                    className={`trajectory-swimlane__marker trajectory-swimlane__marker--cat-${event.category} trajectory-swimlane__marker--${event.status}${
-                      widthPct !== null ? ' is-span' : ' is-point'
-                    }${isSelected ? ' is-selected' : ''}`}
-                    style={{
-                      left: `${leftPct}%`,
-                      ...(widthPct !== null ? { width: `${widthPct}%` } : {})
-                    }}
-                    title={`${event.categoryLabel} · ${event.title} (${
-                      event.durationMs !== null
-                        ? formatVerifiedDuration(event.durationMs)
-                        : event.startIso !== null
-                          ? `记录于 ${formatClockTime(event.startIso)}`
-                          : '时间未知'
-                    })`}
-                    aria-label={`定位事件 ${event.title}`}
-                    onClick={() => handleSelectEvent(event.id)}
-                  />
-                );
-              })}
-              {swimlaneData.eventNodes.length === 0 ? (
-                <span className="trajectory-swimlane__lane-empty">暂无事件时间</span>
+              {metrics.failureCount > 0 ? (
+                <>
+                  <span className="trajectory-summary__sep">·</span>
+                  <span className="trajectory-summary__fail">
+                    {metrics.failureCount} 失败
+                  </span>
+                </>
               ) : null}
-            </div>
-          </div>
-        </div>
-      </div>
-
-      {/* Module B: Controls Bar */}
-      <div className="trajectory-controls">
-        <div className="trajectory-controls__left">
-          <div className="trajectory-fold-group" role="group" aria-label="轮次折叠控制">
-            <button
-              type="button"
-              className="trajectory-control-btn"
-              onClick={expandAll}
-              disabled={collapsedTurns.size === 0}
-            >
-              <ChevronsUpDown size={13} aria-hidden="true" />
-              <span>全部展开</span>
-            </button>
-            <button
-              type="button"
-              className="trajectory-control-btn"
-              onClick={collapseAll}
-              disabled={filteredTurnGroups.length === 0}
-            >
-              <ChevronsDownUp size={13} aria-hidden="true" />
-              <span>全部折叠</span>
-            </button>
-          </div>
-
-          <div className="trajectory-filters" role="group" aria-label="按事件类别筛选">
-            {FILTER_OPTIONS.map((opt) => (
-              <button
-                key={opt.id}
-                type="button"
-                className={`trajectory-filter-pill${categoryFilter === opt.id ? ' is-active' : ''}`}
-                aria-pressed={categoryFilter === opt.id}
-                onClick={() => setCategoryFilter(opt.id)}
-              >
-                <span>{opt.label}</span>
-                <span className="trajectory-filter-pill__count tabular-nums">
-                  {categoryCounts[opt.id]}
-                </span>
-              </button>
-            ))}
-          </div>
-        </div>
-
-        <div className="trajectory-search">
-          <Search size={13} aria-hidden="true" />
-          <input
-            type="search"
-            aria-label="搜索轨迹事件"
-            placeholder="搜索工具名、路径、内容…"
-            value={searchQuery}
-            spellCheck={false}
-            onChange={(event) => setSearchQuery(event.target.value)}
-          />
-          {searchQuery !== '' ? (
-            <button
-              type="button"
-              className="trajectory-search__clear"
-              aria-label="清空轨迹搜索"
-              onClick={() => setSearchQuery('')}
-            >
-              <X size={12} aria-hidden="true" />
-            </button>
+            </span>
           ) : null}
+        </p>
+
+        <div className="trajectory-segment" role="group" aria-label="按事件类别筛选">
+          {FILTER_OPTIONS.map((opt) => (
+            <button
+              key={opt.id}
+              type="button"
+              className={`trajectory-segment__tab${
+                categoryFilter === opt.id ? ' is-active' : ''
+              }`}
+              aria-pressed={categoryFilter === opt.id}
+              onClick={() => setCategoryFilter(opt.id)}
+            >
+              {opt.label}
+            </button>
+          ))}
+        </div>
+
+        <div className="trajectory-toolbar__right">
+          <div className="trajectory-search">
+            <Search size={13} aria-hidden="true" />
+            <input
+              type="search"
+              aria-label="搜索轨迹事件"
+              placeholder="搜索工具名、路径、内容…"
+              value={searchQuery}
+              spellCheck={false}
+              onChange={(event) => setSearchQuery(event.target.value)}
+            />
+            {searchQuery !== '' ? (
+              <button
+                type="button"
+                className="trajectory-search__clear"
+                aria-label="清空轨迹搜索"
+                onClick={() => setSearchQuery('')}
+              >
+                <X size={12} aria-hidden="true" />
+              </button>
+            ) : null}
+          </div>
+          <button
+            type="button"
+            className={`trajectory-system-toggle${
+              showSystemEvents ? ' is-active' : ''
+            }`}
+            aria-label="系统事件"
+            aria-pressed={showSystemEvents}
+            onClick={() => setShowSystemEvents((current) => !current)}
+          >
+            <Terminal size={13} aria-hidden="true" />
+            <span className="trajectory-system-toggle__label">系统事件</span>
+          </button>
         </div>
       </div>
 
-      {/* Module C: Master-Detail Event Ledger + Inspector */}
-      <div className="trajectory-workspace">
-        <div
-          className="trajectory-ledger"
-          role="region"
-          aria-label="分轮次事件台账"
-          onKeyDown={handleLedgerKeyDown}
-        >
-          {filteredTurnGroups.length === 0 ? (
-            <div className="trajectory-ledger__empty">
-              <p>当前筛选或搜索条件下没有匹配的轨迹事件。</p>
-            </div>
-          ) : (
-            filteredTurnGroups.map((group) => {
-              const isCollapsed = collapsedTurns.has(group.inputId);
-              return (
-                <section key={group.inputId} className="trajectory-turn">
-                  <button
-                    type="button"
-                    className="trajectory-turn__header"
-                    aria-expanded={!isCollapsed}
-                    onClick={() => {
-                      setCollapsedTurns((prev) => {
-                        const next = new Set(prev);
-                        if (next.has(group.inputId)) next.delete(group.inputId);
-                        else next.add(group.inputId);
-                        return next;
-                      });
-                    }}
-                  >
-                    <span className="trajectory-turn__index tabular-nums">
-                      第 {group.turnNumber} 轮
-                    </span>
-                    <span className="trajectory-turn__title">{group.title}</span>
-                    <span className="trajectory-turn__meta tabular-nums">
-                      <span className={`trajectory-status trajectory-status--${group.status}`}>
-                        {statusPillIcon(group.status)}
-                        <span>{group.statusLabel}</span>
-                      </span>
-                      <span className="trajectory-turn__duration">
-                        {group.durationMs !== null
-                          ? formatVerifiedDuration(group.durationMs)
-                          : group.status === 'in_progress'
-                            ? group.startIso !== null
-                              ? `进行中 · 记录于 ${formatClockTime(group.startIso)}`
-                              : '进行中'
-                            : group.timeKind === 'recorded_at'
-                              ? `记录于 ${formatClockTime(group.startIso)}`
-                              : '时间未知'}
-                      </span>
-                    </span>
-                    <span className="trajectory-turn__telemetry">
-                      {group.modelLabel} · {group.tokenLabel} ·{' '}
-                      {group.contextLabel === '未知'
-                        ? '上下文未知'
-                        : `上下文 ${group.contextLabel}`}
-                    </span>
-                  </button>
-
-                  {!isCollapsed ? (
-                    <ul className="trajectory-event-list">
+      <div
+        className={`trajectory-workspace${isMobileDetail ? ' is-mobile-detail' : ''}`}
+      >
+        {!isMobileDetail ? (
+          <div
+            className="trajectory-ledger"
+            role="region"
+            aria-label="分轮次事件台账"
+            onKeyDown={handleLedgerKeyDown}
+          >
+            {filteredTurnGroups.length === 0 ? (
+              <div className="trajectory-ledger__empty">
+                <p>当前筛选或搜索条件下没有匹配的轨迹事件。</p>
+              </div>
+            ) : (
+              filteredTurnGroups.map((group) => {
+                if (group.groupKind === 'command') {
+                  return (
+                    <div key={group.inputId} className="trajectory-command-group">
                       {group.events.map((event) => {
                         const isSelected = selectedEvent?.id === event.id;
                         return (
-                          <li key={event.id}>
-                            <button
-                              ref={(el) => {
-                                if (el) eventRefs.current.set(event.id, el);
-                                else eventRefs.current.delete(event.id);
-                              }}
-                              type="button"
-                              className={`trajectory-event-row${isSelected ? ' is-selected' : ''}`}
-                              aria-current={isSelected ? 'true' : undefined}
-                              onClick={() => setSelectedEventId(event.id)}
-                            >
-                              <span
-                                className={`trajectory-event-row__icon trajectory-event-row__icon--${event.category}`}
-                              >
-                                {categoryIcon(event.category)}
-                              </span>
-                              <span className="trajectory-event-row__main">
-                                <span className="trajectory-event-row__title">
-                                  {event.title}
-                                </span>
-                                {event.subtitle ? (
-                                  <span className="trajectory-event-row__sub">
-                                    {event.subtitle}
-                                  </span>
-                                ) : null}
-                              </span>
-                              <span className="trajectory-event-row__right tabular-nums">
-                                <span
-                                  className={`trajectory-status trajectory-status--${event.status}`}
-                                >
-                                  {event.statusLabel}
-                                </span>
-                                <span className="trajectory-event-row__time">
-                                  {eventTimeLabel(event)}
-                                </span>
-                              </span>
-                            </button>
-                          </li>
+                          <button
+                            key={event.id}
+                            ref={(el) => {
+                              if (el) eventRefs.current.set(event.id, el);
+                              else eventRefs.current.delete(event.id);
+                            }}
+                            type="button"
+                            className={`trajectory-command-row${
+                              isSelected ? ' is-selected' : ''
+                            }`}
+                            aria-current={isSelected ? 'true' : undefined}
+                            onClick={() => handleSelectEvent(event.id)}
+                          >
+                            <Terminal size={13} aria-hidden="true" />
+                            <span className="trajectory-command-row__title">
+                              {event.title}
+                            </span>
+                            <span className="trajectory-command-row__time tabular-nums">
+                              {eventTimeLabel(event)}
+                            </span>
+                          </button>
                         );
                       })}
-                    </ul>
-                  ) : null}
-                </section>
-              );
-            })
-          )}
-        </div>
+                    </div>
+                  );
+                }
 
-        <aside className="trajectory-inspector" aria-label="事件详情检查器">
-          {selectedEvent ? (
-            <>
-              <div className="trajectory-inspector__head">
-                <div className="trajectory-inspector__title-group">
-                  <div className="trajectory-inspector__badges">
-                    <span className="trajectory-inspector__cat">
-                      {selectedEvent.categoryLabel}
-                    </span>
-                    <span
-                      className={`trajectory-status trajectory-status--${selectedEvent.status}`}
+                if (group.groupKind === 'system') {
+                  return (
+                    <div key={group.inputId} className="trajectory-system-group">
+                      <p className="trajectory-system-group__label">{group.title}</p>
+                      <ul className="trajectory-event-list">
+                        {group.events.map(renderEventRow)}
+                      </ul>
+                    </div>
+                  );
+                }
+
+                const isCollapsed = collapsedTurns.has(group.inputId);
+                const showStatus = group.status !== 'completed';
+                return (
+                  <section key={group.inputId} className="trajectory-turn">
+                    <button
+                      type="button"
+                      className="trajectory-turn__header"
+                      aria-expanded={!isCollapsed}
+                      onClick={() => {
+                        setCollapsedTurns((prev) => {
+                          const next = new Set(prev);
+                          if (next.has(group.inputId)) next.delete(group.inputId);
+                          else next.add(group.inputId);
+                          return next;
+                        });
+                      }}
                     >
-                      {statusPillIcon(selectedEvent.status)}
-                      <span>{selectedEvent.statusLabel}</span>
-                    </span>
-                    {selectedEvent.toolCallId ? (
-                      <code className="trajectory-inspector__call-id">
-                        {selectedEvent.toolCallId}
-                      </code>
-                    ) : null}
-                  </div>
-                  <h3>{selectedEvent.title}</h3>
-                  <p className="trajectory-inspector__timing tabular-nums">
-                    {selectedEvent.durationMs !== null ? (
-                      <>
-                        <span>开始：{formatClockTime(selectedEvent.startIso)}</span>
-                        <span> · </span>
-                        <span>
-                          耗时：{formatVerifiedDuration(selectedEvent.durationMs)}
-                        </span>
-                      </>
-                    ) : (
-                      <span>
-                        {selectedEvent.startIso !== null
-                          ? `记录于：${formatClockTime(selectedEvent.startIso)}（落库时刻）`
-                          : '时间未知'}
-                        {selectedEvent.status === 'in_progress'
-                          ? ' · 进行中（未完成，不计算耗时）'
-                          : ''}
+                      <span className="trajectory-turn__index tabular-nums">
+                        第 {group.turnNumber} 轮
                       </span>
-                    )}
-                  </p>
-                </div>
+                      <span className="trajectory-turn__title">{group.title}</span>
+                      <span className="trajectory-turn__meta tabular-nums">
+                        {showStatus ? (
+                          <span
+                            className={`trajectory-turn__status trajectory-status--${group.status}`}
+                          >
+                            {group.statusLabel}
+                          </span>
+                        ) : null}
+                        <span className="trajectory-turn__model">
+                          {group.modelLabel}
+                        </span>
+                        <span className="trajectory-turn__duration">
+                          {group.durationMs !== null
+                            ? formatVerifiedDuration(group.durationMs)
+                            : group.status === 'in_progress'
+                              ? group.startIso !== null
+                                ? `进行中 · 记录于 ${formatClockTime(group.startIso)}`
+                                : '进行中'
+                              : group.timeKind === 'recorded_at'
+                                ? `记录于 ${formatClockTime(group.startIso)}`
+                                : '时间未知'}
+                        </span>
+                      </span>
+                    </button>
 
-                <div className="trajectory-inspector__actions">
-                  {selectedEvent.targetPath &&
-                  hasWorkspaceDirectory &&
-                  !selectedEvent.workspaceDirectoryChanged ? (
-                    <OpenInAppButton
-                      chatId={chatId}
-                      relativePath={selectedEvent.targetPath}
-                      compact
-                    />
-                  ) : null}
-                  <div
-                    className="trajectory-inspector__mode"
-                    role="group"
-                    aria-label="详情格式切换"
+                    {!isCollapsed ? (
+                      <ul className="trajectory-event-list">
+                        {group.events.map(renderEventRow)}
+                      </ul>
+                    ) : null}
+                  </section>
+                );
+              })
+            )}
+          </div>
+        ) : null}
+
+        {!isNarrow || isMobileDetail ? (
+          <aside
+            className={`trajectory-inspector${
+              isMobileDetail ? ' is-mobile-detail' : ''
+            }`}
+            aria-label="事件详情检查器"
+          >
+            {selectedEvent ? (
+              <>
+                {isNarrow ? (
+                  <button
+                    type="button"
+                    className="trajectory-inspector__back"
+                    onClick={closeMobileDetail}
                   >
-                    <button
-                      type="button"
-                      className={`trajectory-mode-btn${
-                        inspectorMode === 'structured' ? ' is-active' : ''
-                      }`}
-                      onClick={() => setInspectorMode('structured')}
-                    >
-                      结构化视图
-                    </button>
-                    <button
-                      type="button"
-                      className={`trajectory-mode-btn${
-                        inspectorMode === 'json' ? ' is-active' : ''
-                      }`}
-                      onClick={() => setInspectorMode('json')}
-                    >
-                      <Braces size={12} aria-hidden="true" />
-                      <span>原始 JSON</span>
-                    </button>
-                  </div>
-                </div>
-              </div>
+                    <ArrowLeft size={14} aria-hidden="true" />
+                    <span>返回轨迹列表</span>
+                  </button>
+                ) : null}
 
-              {inspectorMode === 'json' ? (
-                <div className="trajectory-inspector__json-wrap">
-                  <div className="trajectory-inspector__section-head">
-                    <span>原始公开 ChatRecord JSON</span>
-                    <ChatCopyButton
-                      source={JSON.stringify(selectedRawPayload, null, 2)}
-                      kind="code"
-                    />
-                  </div>
-                  <pre className="trajectory-inspector__json">
-                    {JSON.stringify(selectedRawPayload, null, 2)}
-                  </pre>
-                </div>
-              ) : (
-                <div className="trajectory-inspector__body">
-                  {selectedEvent.toolIdentityNote ? (
-                    <p className="trajectory-inspector__notice" role="status">
-                      <AlertCircle size={13} aria-hidden="true" />
-                      <span>{selectedEvent.toolIdentityNote}</span>
-                    </p>
-                  ) : null}
-
-                  {directory ? (
-                    <div className="trajectory-inspector__meta-line">
-                      <FolderGit2 size={13} aria-hidden="true" />
-                      <span className="mono">{directory}</span>
-                      {selectedEvent.targetPath ? (
-                        <code className="trajectory-inspector__path">
-                          {selectedEvent.targetPath}
+                <div className="trajectory-inspector__head">
+                  <div className="trajectory-inspector__title-group">
+                    <div className="trajectory-inspector__badges">
+                      <span className="trajectory-inspector__cat">
+                        {selectedEvent.categoryLabel}
+                      </span>
+                      {selectedEvent.status !== 'completed' ? (
+                        <span
+                          className={`trajectory-status trajectory-status--${selectedEvent.status}`}
+                        >
+                          {statusPillIcon(selectedEvent.status)}
+                          <span>{selectedEvent.statusLabel}</span>
+                        </span>
+                      ) : null}
+                      {selectedEvent.toolCallId ? (
+                        <code className="trajectory-inspector__call-id">
+                          {selectedEvent.toolCallId}
                         </code>
                       ) : null}
                     </div>
-                  ) : null}
-
-                  {selectedEvent.workspaceDirectoryChanged ? (
-                    <p className="trajectory-inspector__notice" role="status">
-                      <AlertCircle size={13} aria-hidden="true" />
-                      <span>
-                        工作区目录已变更，无法在当前目录打开历史轮次文件；仅展示历史快照补丁。
-                      </span>
-                    </p>
-                  ) : null}
-
-                  {selectedEvent.textBody !== null ? (
-                    <section className="trajectory-inspector__section">
-                      <div className="trajectory-inspector__section-head">
-                        <span>文本内容</span>
-                        <ChatCopyButton source={selectedEvent.textBody} kind="reply" />
-                      </div>
-                      <pre className="trajectory-inspector__pre">{selectedEvent.textBody}</pre>
-                    </section>
-                  ) : null}
-
-                  {selectedEvent.inputPreview ? (
-                    <section className="trajectory-inspector__section">
-                      <div className="trajectory-inspector__section-head">
-                        <span>
-                          输入参数 · {previewStateLabel(selectedEvent.inputPreview.state)}
-                        </span>
-                        {selectedEvent.inputPreview.state === 'available' &&
-                        selectedEvent.inputPreview.text ? (
-                          <ChatCopyButton source={selectedEvent.inputPreview.text} kind="code" />
-                        ) : null}
-                      </div>
-                      <pre className="trajectory-inspector__pre">
-                        {selectedEvent.inputPreview.state === 'available' &&
-                        selectedEvent.inputPreview.text
-                          ? selectedEvent.inputPreview.text
-                          : `内容状态：${previewStateLabel(selectedEvent.inputPreview.state)}`}
-                      </pre>
-                    </section>
-                  ) : null}
-
-                  {selectedEvent.outputPreview ? (
-                    <section className="trajectory-inspector__section">
-                      <div className="trajectory-inspector__section-head">
-                        <span>
-                          输出结果 · {previewStateLabel(selectedEvent.outputPreview.state)}
-                        </span>
-                        {selectedEvent.outputPreview.state === 'available' &&
-                        selectedEvent.outputPreview.text ? (
-                          <ChatCopyButton source={selectedEvent.outputPreview.text} kind="code" />
-                        ) : null}
-                      </div>
-                      <pre className="trajectory-inspector__pre">
-                        {selectedEvent.outputPreview.state === 'available' &&
-                        selectedEvent.outputPreview.text
-                          ? selectedEvent.outputPreview.text
-                          : `内容状态：${previewStateLabel(selectedEvent.outputPreview.state)}`}
-                      </pre>
-                    </section>
-                  ) : null}
-
-                  {selectedEvent.errorPreview &&
-                  selectedEvent.errorPreview.state !== 'missing' ? (
-                    <section className="trajectory-inspector__section trajectory-inspector__section--error">
-                      <div className="trajectory-inspector__section-head">
-                        <span>
-                          错误信息 · {previewStateLabel(selectedEvent.errorPreview.state)}
-                        </span>
-                      </div>
-                      <pre className="trajectory-inspector__pre">
-                        {selectedEvent.errorPreview.state === 'available'
-                          ? selectedEvent.errorPreview.text
-                          : `内容状态：${previewStateLabel(selectedEvent.errorPreview.state)}`}
-                      </pre>
-                    </section>
-                  ) : null}
-
-                  {selectedEvent.fileSummary ? (
-                    <section className="trajectory-inspector__section">
-                      <div className="trajectory-inspector__section-head">
-                        <span>
-                          {selectedEvent.fileSummary.source === 'observed_tools'
-                            ? '工具观测文件操作'
-                            : '本轮变更文件列表'}
-                        </span>
-                        {selectedEvent.executionId &&
-                        selectedEvent.fileSummary.source === 'authoritative' ? (
-                          <div className="trajectory-inspector__diff-actions">
-                            <button
-                              type="button"
-                              className="quiet-button"
-                              onClick={() =>
-                                void loadSnapshotForExecution(
-                                  selectedEvent.executionId!,
-                                  selectedSnapshot !== undefined &&
-                                    selectedSnapshot.status !== 'ready'
-                                )
-                              }
-                              disabled={
-                                snapshotLoadingId === selectedEvent.executionId ||
-                                selectedSnapshot?.status === 'ready'
-                              }
-                            >
-                              {snapshotLoadingId === selectedEvent.executionId
-                                ? '加载补丁中…'
-                                : selectedSnapshot?.status === 'ready'
-                                  ? '已加载补丁'
-                                  : selectedSnapshot
-                                    ? '重试读取补丁'
-                                    : '加载本轮补丁'}
-                            </button>
-                            <button
-                              type="button"
-                              className="quiet-button"
-                              onClick={() =>
-                                onOpenDiffInDrawer({
-                                  chatId,
-                                  executionId: selectedEvent.executionId!,
-                                  turnNumber: selectedEvent.turnNumber,
-                                  summary: selectedEvent.fileSummary!,
-                                  ...(selectedSnapshot ? { snapshot: selectedSnapshot } : {}),
-                                  ...(selectedEvent.filePathForDiff
-                                    ? { initialFilePath: selectedEvent.filePathForDiff }
-                                    : {}),
-                                  ...(selectedEvent.workspaceDirectoryChanged
-                                    ? { workspaceDirectoryChanged: true }
-                                    : {})
-                                })
-                              }
-                            >
-                              <span>在变更对比面板打开</span>
-                              <ArrowUpRight size={12} aria-hidden="true" />
-                            </button>
-                          </div>
-                        ) : null}
-                      </div>
-
-                      {selectedEvent.fileSummary.source === 'observed_tools' ? (
-                        <p className="trajectory-inspector__notice" role="status">
-                          <AlertCircle size={13} aria-hidden="true" />
+                    <h3>{selectedEvent.title}</h3>
+                    <p className="trajectory-inspector__timing tabular-nums">
+                      {selectedEvent.durationMs !== null ? (
+                        <>
+                          <span>开始：{formatClockTime(selectedEvent.startIso)}</span>
+                          <span> · </span>
                           <span>
-                            工具观测到的文件操作；最终工作区快照以本轮改动卡片为准。
+                            耗时：{formatVerifiedDuration(selectedEvent.durationMs)}
                           </span>
-                        </p>
-                      ) : null}
-                      <ul className="trajectory-inspector__file-list">
-                        {selectedEvent.fileSummary.files.map((file) => (
-                          <li key={file.file} className="trajectory-inspector__file-item">
-                            <code className="trajectory-inspector__file-path">{file.file}</code>
-                            <span className="trajectory-inspector__file-stats tabular-nums">
-                              +{file.additions} -{file.deletions}
-                            </span>
-                            {hasWorkspaceDirectory &&
-                            !selectedEvent.workspaceDirectoryChanged ? (
-                              <OpenInAppButton chatId={chatId} relativePath={file.file} compact />
-                            ) : null}
-                          </li>
-                        ))}
-                      </ul>
+                        </>
+                      ) : (
+                        <span>
+                          {selectedEvent.startIso !== null
+                            ? `记录于：${formatClockTime(selectedEvent.startIso)}（落库时刻）`
+                            : '时间未知'}
+                          {selectedEvent.status === 'in_progress'
+                            ? ' · 进行中（未完成，不计算耗时）'
+                            : ''}
+                        </span>
+                      )}
+                    </p>
+                  </div>
 
-                      {selectedEvent.executionId && snapshotErrors[selectedEvent.executionId] ? (
-                        <p className="trace-note" role="status">
-                          {snapshotErrors[selectedEvent.executionId]}
-                        </p>
-                      ) : null}
-                      {selectedSnapshot && selectedSnapshot.status !== 'ready' ? (
-                        <p className="trace-note" role="status">
-                          当前执行快照暂不可用（{selectedSnapshot.reasonCode}）。
-                        </p>
-                      ) : null}
-                      {selectedSnapshot?.status === 'ready' &&
-                      (selectedSnapshot.truncated ||
-                        selectedSnapshotFile?.patchStatus === 'truncated') ? (
-                        <p className="trace-note" role="status">
-                          补丁内容过长已截断，完整变更请在本地编辑器查看。
-                        </p>
-                      ) : null}
-                      {selectedSnapshot?.status === 'ready' &&
-                      selectedSnapshotFile?.patchStatus === 'omitted' ? (
-                        <p className="trace-note" role="status">
-                          补丁正文已省略（二进制文件或超过单轮快照上限）。
-                        </p>
-                      ) : null}
-
-                      {selectedEvent.fileSummary.source === 'authoritative' &&
-                      selectedSnapshotFile?.patch ? (
-                        <UnifiedDiffView
-                          patch={selectedSnapshotFile.patch}
-                          filePath={selectedSnapshotFile.file}
-                        />
-                      ) : null}
-                    </section>
-                  ) : null}
-
-                  {(selectedEvent.snapshot || selectedEvent.usage) ? (
-                    <section className="trajectory-inspector__section">
-                      <div className="trajectory-inspector__section-head">
-                        <span>模型与用量遥测</span>
-                      </div>
-                      <dl className="trajectory-inspector__telemetry">
-                        {selectedEvent.snapshot ? (
-                          <>
-                            <div>
-                              <dt>请求模型</dt>
-                              <dd className="mono">
-                                {selectedEvent.snapshot.requestedModel.providerId} /{' '}
-                                {selectedEvent.snapshot.requestedModel.modelId}
-                              </dd>
-                            </div>
-                            <div>
-                              <dt>实际模型</dt>
-                              <dd className="mono">
-                                {selectedEvent.snapshot.reportedModel
-                                  ? `${selectedEvent.snapshot.reportedModel.providerId} / ${selectedEvent.snapshot.reportedModel.modelId}`
-                                  : '未核验'}
-                              </dd>
-                            </div>
-                          </>
-                        ) : null}
-                        {selectedEvent.usage?.tokens ? (
-                          <>
-                            <div>
-                              <dt>输入 Token</dt>
-                              <dd className="tabular-nums">
-                                {formatUsageNumber(selectedEvent.usage.tokens.input)}
-                              </dd>
-                            </div>
-                            <div>
-                              <dt>输出 Token</dt>
-                              <dd className="tabular-nums">
-                                {formatUsageNumber(selectedEvent.usage.tokens.output)}
-                              </dd>
-                            </div>
-                            {selectedEvent.usage.tokens.reasoning !== undefined ? (
-                              <div>
-                                <dt>推理 Token</dt>
-                                <dd className="tabular-nums">
-                                  {formatUsageNumber(selectedEvent.usage.tokens.reasoning)}
-                                </dd>
-                              </div>
-                            ) : null}
-                            {selectedEvent.usage.tokens.cacheRead !== undefined ? (
-                              <div>
-                                <dt>缓存读取</dt>
-                                <dd className="tabular-nums">
-                                  {formatUsageNumber(selectedEvent.usage.tokens.cacheRead)}
-                                </dd>
-                              </div>
-                            ) : null}
-                          </>
-                        ) : null}
-                      </dl>
-                    </section>
-                  ) : null}
+                  <div className="trajectory-inspector__actions">
+                    {selectedEvent.targetPath &&
+                    hasWorkspaceDirectory &&
+                    !selectedEvent.workspaceDirectoryChanged ? (
+                      <OpenInAppButton
+                        chatId={chatId}
+                        relativePath={selectedEvent.targetPath}
+                        compact
+                      />
+                    ) : null}
+                  </div>
                 </div>
-              )}
-            </>
-          ) : (
-            <div className="trajectory-empty">
-              <MessageSquare size={20} aria-hidden="true" />
-              <p>在左侧选择一条事件查看详情。</p>
-            </div>
-          )}
-        </aside>
+
+                <div
+                  className="trajectory-inspector__tabs"
+                  role="tablist"
+                  aria-label="详情格式切换"
+                >
+                  {INSPECTOR_TABS.map((tab) => (
+                    <button
+                      key={tab.id}
+                      type="button"
+                      role="tab"
+                      aria-selected={inspectorMode === tab.id}
+                      className={`trajectory-inspector__tab${
+                        inspectorMode === tab.id ? ' is-active' : ''
+                      }`}
+                      onClick={() => setInspectorMode(tab.id)}
+                    >
+                      {tab.label}
+                    </button>
+                  ))}
+                </div>
+
+                {inspectorMode === 'json' ? (
+                  <div className="trajectory-inspector__json-wrap">
+                    <div className="trajectory-inspector__section-head">
+                      <span>原始公开 ChatRecord JSON</span>
+                      <ChatCopyButton
+                        source={JSON.stringify(selectedRawPayload, null, 2)}
+                        kind="code"
+                      />
+                    </div>
+                    <pre className="trajectory-inspector__json">
+                      {JSON.stringify(selectedRawPayload, null, 2)}
+                    </pre>
+                  </div>
+                ) : inspectorMode === 'patch' ? (
+                  <div className="trajectory-inspector__body">
+                    {selectedEvent.fileSummary ? (
+                      <section className="trajectory-inspector__section">
+                        <div className="trajectory-inspector__section-head">
+                          <span>
+                            {selectedEvent.fileSummary.source === 'observed_tools'
+                              ? '工具观测文件操作'
+                              : '本轮变更文件列表'}
+                          </span>
+                          {selectedEvent.executionId &&
+                          selectedEvent.fileSummary.source === 'authoritative' ? (
+                            <div className="trajectory-inspector__diff-actions">
+                              <button
+                                type="button"
+                                className="quiet-button"
+                                onClick={() => {
+                                  if (!selectedEvent.executionId) return;
+                                  if (
+                                    snapshotErrors[selectedEvent.executionId] !==
+                                    undefined
+                                  ) {
+                                    void loadSnapshotForExecution(
+                                      selectedEvent.executionId,
+                                      true
+                                    );
+                                    return;
+                                  }
+                                  void loadSnapshotForExecution(
+                                    selectedEvent.executionId
+                                  );
+                                }}
+                                disabled={
+                                  snapshotLoadingId === selectedEvent.executionId ||
+                                  selectedSnapshot?.status === 'ready'
+                                }
+                              >
+                                {snapshotLoadingId === selectedEvent.executionId
+                                  ? '加载补丁中…'
+                                  : selectedSnapshot?.status === 'ready'
+                                    ? '已加载补丁'
+                                    : snapshotErrors[selectedEvent.executionId] !==
+                                        undefined
+                                      ? '重试读取补丁'
+                                      : '加载本轮补丁'}
+                              </button>
+                              <button
+                                type="button"
+                                className="quiet-button"
+                                onClick={() =>
+                                  onOpenDiffInDrawer({
+                                    chatId,
+                                    executionId: selectedEvent.executionId!,
+                                    turnNumber: selectedEvent.turnNumber,
+                                    summary: selectedEvent.fileSummary!,
+                                    ...(selectedSnapshot
+                                      ? { snapshot: selectedSnapshot }
+                                      : {}),
+                                    ...(selectedEvent.filePathForDiff
+                                      ? {
+                                          initialFilePath:
+                                            selectedEvent.filePathForDiff
+                                        }
+                                      : {}),
+                                    ...(selectedEvent.workspaceDirectoryChanged
+                                      ? { workspaceDirectoryChanged: true }
+                                      : {})
+                                  })
+                                }
+                              >
+                                <span>在变更对比面板打开</span>
+                                <ArrowUpRight size={12} aria-hidden="true" />
+                              </button>
+                            </div>
+                          ) : null}
+                        </div>
+
+                        {selectedEvent.fileSummary.source === 'observed_tools' ? (
+                          <p className="trajectory-inspector__notice" role="status">
+                            <AlertCircle size={13} aria-hidden="true" />
+                            <span>
+                              工具观测到的文件操作；最终工作区快照以本轮改动卡片为准。
+                            </span>
+                          </p>
+                        ) : null}
+                        <ul className="trajectory-inspector__file-list">
+                          {selectedEvent.fileSummary.files.map((file) => (
+                            <li
+                              key={file.file}
+                              className="trajectory-inspector__file-item"
+                            >
+                              <code className="trajectory-inspector__file-path">
+                                {file.file}
+                              </code>
+                              <span className="trajectory-inspector__file-stats tabular-nums">
+                                +{file.additions} -{file.deletions}
+                              </span>
+                              {hasWorkspaceDirectory &&
+                              !selectedEvent.workspaceDirectoryChanged ? (
+                                <OpenInAppButton
+                                  chatId={chatId}
+                                  relativePath={file.file}
+                                  compact
+                                />
+                              ) : null}
+                            </li>
+                          ))}
+                        </ul>
+
+                        {selectedEvent.executionId &&
+                        snapshotErrors[selectedEvent.executionId] ? (
+                          <p className="trace-note" role="status">
+                            {snapshotErrors[selectedEvent.executionId]}
+                          </p>
+                        ) : null}
+                        {selectedSnapshot && selectedSnapshot.status !== 'ready' ? (
+                          <p className="trace-note" role="status">
+                            当前执行快照暂不可用（{selectedSnapshot.reasonCode}）。
+                          </p>
+                        ) : null}
+                        {selectedSnapshot?.status === 'ready' &&
+                        (selectedSnapshot.truncated ||
+                          selectedSnapshotFile?.patchStatus === 'truncated') ? (
+                          <p className="trace-note" role="status">
+                            补丁内容过长已截断，完整变更请在本地编辑器查看。
+                          </p>
+                        ) : null}
+                        {selectedSnapshot?.status === 'ready' &&
+                        selectedSnapshotFile?.patchStatus === 'omitted' ? (
+                          <p className="trace-note" role="status">
+                            补丁正文已省略（二进制文件或超过单轮快照上限）。
+                          </p>
+                        ) : null}
+
+                        {selectedEvent.fileSummary.source === 'authoritative' &&
+                        selectedSnapshotFile?.patch ? (
+                          <UnifiedDiffView
+                            patch={selectedSnapshotFile.patch}
+                            filePath={selectedSnapshotFile.file}
+                          />
+                        ) : null}
+                        {selectedEvent.fileSummary.source === 'authoritative' &&
+                        selectedSnapshot?.status === 'ready' &&
+                        selectedSnapshotFile === undefined ? (
+                          <p className="trajectory-inspector__hint">
+                            本轮快照没有可展示的补丁正文。
+                          </p>
+                        ) : null}
+                      </section>
+                    ) : (
+                      <p className="trajectory-inspector__hint">
+                        该事件没有文件改动。
+                      </p>
+                    )}
+                  </div>
+                ) : (
+                  <div className="trajectory-inspector__body">
+                    {selectedEvent.toolIdentityNote ? (
+                      <p className="trajectory-inspector__notice" role="status">
+                        <AlertCircle size={13} aria-hidden="true" />
+                        <span>{selectedEvent.toolIdentityNote}</span>
+                      </p>
+                    ) : null}
+
+                    {directory ? (
+                      <div className="trajectory-inspector__meta-line">
+                        <FolderGit2 size={13} aria-hidden="true" />
+                        <span className="mono">{directory}</span>
+                        {selectedEvent.targetPath ? (
+                          <code className="trajectory-inspector__path">
+                            {selectedEvent.targetPath}
+                          </code>
+                        ) : null}
+                      </div>
+                    ) : null}
+
+                    {selectedEvent.workspaceDirectoryChanged &&
+                    selectedEventTouchesWorkspaceFile ? (
+                      <p className="trajectory-inspector__notice" role="status">
+                        <AlertCircle size={13} aria-hidden="true" />
+                        <span>
+                          工作区目录已变更，无法在当前目录打开历史轮次文件；仅展示历史快照补丁。
+                        </span>
+                      </p>
+                    ) : null}
+
+                    {selectedEvent.fileSummary ? (
+                      <section className="trajectory-inspector__section">
+                        <div className="trajectory-inspector__section-head">
+                          <span>文件改动</span>
+                          <button
+                            type="button"
+                            className="quiet-button"
+                            onClick={() => setInspectorMode('patch')}
+                          >
+                            查看补丁对比
+                          </button>
+                        </div>
+                        <p className="trajectory-inspector__summary-line tabular-nums">
+                          {selectedEvent.fileSummary.fileCount} 个文件 (+
+                          {selectedEvent.fileSummary.additions} -
+                          {selectedEvent.fileSummary.deletions})
+                        </p>
+                      </section>
+                    ) : null}
+
+                    {selectedEvent.textBody !== null ? (
+                      <section className="trajectory-inspector__section">
+                        <div className="trajectory-inspector__section-head">
+                          <span>文本内容</span>
+                          <ChatCopyButton
+                            source={selectedEvent.textBody}
+                            kind="reply"
+                          />
+                        </div>
+                        <pre className="trajectory-inspector__pre">
+                          {selectedEvent.textBody}
+                        </pre>
+                      </section>
+                    ) : null}
+
+                    {selectedEvent.inputPreview ? (
+                      <section className="trajectory-inspector__section">
+                        <div className="trajectory-inspector__section-head">
+                          <span>
+                            输入参数 ·{' '}
+                            {previewStateLabel(selectedEvent.inputPreview.state)}
+                          </span>
+                          {selectedEvent.inputPreview.state === 'available' &&
+                          selectedEvent.inputPreview.text ? (
+                            <ChatCopyButton
+                              source={selectedEvent.inputPreview.text}
+                              kind="code"
+                            />
+                          ) : null}
+                        </div>
+                        <pre className="trajectory-inspector__pre">
+                          {selectedEvent.inputPreview.state === 'available' &&
+                          selectedEvent.inputPreview.text
+                            ? selectedEvent.inputPreview.text
+                            : `内容状态：${previewStateLabel(
+                                selectedEvent.inputPreview.state
+                              )}`}
+                        </pre>
+                      </section>
+                    ) : null}
+
+                    {selectedEvent.outputPreview ? (
+                      <section className="trajectory-inspector__section">
+                        <div className="trajectory-inspector__section-head">
+                          <span>
+                            输出结果 ·{' '}
+                            {previewStateLabel(selectedEvent.outputPreview.state)}
+                          </span>
+                          {selectedEvent.outputPreview.state === 'available' &&
+                          selectedEvent.outputPreview.text ? (
+                            <ChatCopyButton
+                              source={selectedEvent.outputPreview.text}
+                              kind="code"
+                            />
+                          ) : null}
+                        </div>
+                        <pre className="trajectory-inspector__pre">
+                          {selectedEvent.outputPreview.state === 'available' &&
+                          selectedEvent.outputPreview.text
+                            ? selectedEvent.outputPreview.text
+                            : `内容状态：${previewStateLabel(
+                                selectedEvent.outputPreview.state
+                              )}`}
+                        </pre>
+                      </section>
+                    ) : null}
+
+                    {selectedEvent.errorPreview &&
+                    selectedEvent.errorPreview.state !== 'missing' ? (
+                      <section className="trajectory-inspector__section trajectory-inspector__section--error">
+                        <div className="trajectory-inspector__section-head">
+                          <span>
+                            错误信息 ·{' '}
+                            {previewStateLabel(selectedEvent.errorPreview.state)}
+                          </span>
+                        </div>
+                        <pre className="trajectory-inspector__pre">
+                          {selectedEvent.errorPreview.state === 'available'
+                            ? selectedEvent.errorPreview.text
+                            : `内容状态：${previewStateLabel(
+                                selectedEvent.errorPreview.state
+                              )}`}
+                        </pre>
+                      </section>
+                    ) : null}
+
+                    {selectedEvent.snapshot || selectedEvent.usage ? (
+                      <section className="trajectory-inspector__section">
+                        <div className="trajectory-inspector__section-head">
+                          <span>模型与用量遥测</span>
+                        </div>
+                        <dl className="trajectory-inspector__telemetry">
+                          {selectedEvent.snapshot ? (
+                            <>
+                              <div>
+                                <dt>请求模型</dt>
+                                <dd className="mono">
+                                  {selectedEvent.snapshot.requestedModel.providerId} /{' '}
+                                  {selectedEvent.snapshot.requestedModel.modelId}
+                                </dd>
+                              </div>
+                              <div>
+                                <dt>实际模型</dt>
+                                <dd className="mono">
+                                  {selectedEvent.snapshot.reportedModel
+                                    ? `${selectedEvent.snapshot.reportedModel.providerId} / ${selectedEvent.snapshot.reportedModel.modelId}`
+                                    : '未核验'}
+                                </dd>
+                              </div>
+                            </>
+                          ) : null}
+                          {selectedEvent.usage?.tokens ? (
+                            <>
+                              <div>
+                                <dt>输入 Token</dt>
+                                <dd className="tabular-nums">
+                                  {formatUsageNumber(
+                                    selectedEvent.usage.tokens.input
+                                  )}
+                                </dd>
+                              </div>
+                              <div>
+                                <dt>输出 Token</dt>
+                                <dd className="tabular-nums">
+                                  {formatUsageNumber(
+                                    selectedEvent.usage.tokens.output
+                                  )}
+                                </dd>
+                              </div>
+                              {selectedEvent.usage.tokens.reasoning !== undefined ? (
+                                <div>
+                                  <dt>推理 Token</dt>
+                                  <dd className="tabular-nums">
+                                    {formatUsageNumber(
+                                      selectedEvent.usage.tokens.reasoning
+                                    )}
+                                  </dd>
+                                </div>
+                              ) : null}
+                              {selectedEvent.usage.tokens.cacheRead !== undefined ? (
+                                <div>
+                                  <dt>缓存读取</dt>
+                                  <dd className="tabular-nums">
+                                    {formatUsageNumber(
+                                      selectedEvent.usage.tokens.cacheRead
+                                    )}
+                                  </dd>
+                                </div>
+                              ) : null}
+                            </>
+                          ) : null}
+                        </dl>
+                      </section>
+                    ) : null}
+                  </div>
+                )}
+              </>
+            ) : (
+              <div className="trajectory-empty">
+                <MessageSquare size={20} aria-hidden="true" />
+                <p>在左侧选择一条事件查看详情。</p>
+              </div>
+            )}
+          </aside>
+        ) : null}
       </div>
     </section>
   );

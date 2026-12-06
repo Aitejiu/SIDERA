@@ -969,12 +969,11 @@ describe('DSX-3 R2 regression closures', () => {
       />
     );
     const ledger = screen.getByRole('region', { name: '分轮次事件台账' });
-    fireEvent.click(screen.getByRole('button', { name: /文件变更/ }));
+    api.getChatTurnSnapshot.mockResolvedValueOnce(SNAPSHOT_TRUNCATED);
+    fireEvent.click(screen.getByRole('button', { name: '文件改动' }));
     fireEvent.click(
       within(ledger).getByRole('button', { name: /本轮改动 2 个文件/ })
     );
-    api.getChatTurnSnapshot.mockResolvedValueOnce(SNAPSHOT_TRUNCATED);
-    fireEvent.click(screen.getByRole('button', { name: '加载本轮补丁' }));
     expect(
       await screen.findByText('补丁内容过长已截断，完整变更请在本地编辑器查看。')
     ).toBeVisible();
@@ -1118,7 +1117,7 @@ describe('DSX-3 R2 regression closures', () => {
         onOpenDiffInDrawer={vi.fn()}
       />
     );
-    expect(screen.getByText('25')).toBeVisible();
+    expect(screen.getByText(/25 文件/)).toBeVisible();
     unmount();
 
     const failedInputs: ChatInput[] = [
@@ -1172,6 +1171,7 @@ describe('DSX-3 R2 regression closures', () => {
         onOpenDiffInDrawer={vi.fn()}
       />
     );
+    fireEvent.click(screen.getByRole('button', { name: '系统事件' }));
     const failedLedger = screen.getByRole('region', { name: '分轮次事件台账' });
     const terminalRow = within(failedLedger).getByRole('button', {
       name: /执行终止：failed/
@@ -1204,10 +1204,8 @@ describe('DSX-3 ChatTrajectoryView honest timing, filters, search & inspector', 
     // Verified tool timing vs record-only timestamps
     expect(screen.getAllByText('1.70s').length).toBeGreaterThan(0);
     expect(screen.getAllByText('进行中').length).toBeGreaterThanOrEqual(1);
-    expect(screen.getByText(/1,200 \/ 340/)).toBeVisible();
-    expect(
-      screen.getByText('openai/gpt-5 · 入 1,200 / 出 340 · 上下文 71%')
-    ).toBeVisible();
+    expect(screen.getByText(/1.5k tokens/)).toBeVisible();
+    expect(screen.getAllByText('openai/gpt-5').length).toBeGreaterThan(0);
     expect(screen.getAllByText(/记录于 \d{2}:\d{2}:\d{2}/).length).toBeGreaterThan(0);
 
     // System / local control / directory command / rejected input projection
@@ -1222,14 +1220,14 @@ describe('DSX-3 ChatTrajectoryView honest timing, filters, search & inspector', 
     ).toHaveTextContent('已拒绝');
 
     // Filter to file_change only
-    fireEvent.click(screen.getByRole('button', { name: /文件变更/ }));
+    fireEvent.click(screen.getByRole('button', { name: '文件改动' }));
     expect(
       within(ledger).getByText('本轮改动 2 个文件 (+3 / -1)')
     ).toBeVisible();
     expect(within(ledger).queryByText('运行 npm test')).not.toBeInTheDocument();
 
     // Switch back to all and search keyword
-    fireEvent.click(screen.getByRole('button', { name: /^全部\d+$/ }));
+    fireEvent.click(screen.getByRole('button', { name: '全部' }));
     const search = screen.getByRole('searchbox', { name: '搜索轨迹事件' });
     fireEvent.change(search, { target: { value: 'call_bash_2' } });
     expect(within(ledger).getByText('运行 npm test')).toBeVisible();
@@ -1238,14 +1236,16 @@ describe('DSX-3 ChatTrajectoryView honest timing, filters, search & inspector', 
     fireEvent.change(search, { target: { value: '' } });
     fireEvent.click(within(ledger).getByRole('button', { name: /编辑.*app\.ts/ }));
     const inspector = screen.getByRole('complementary', { name: '事件详情检查器' });
+    fireEvent.click(within(inspector).getByRole('tab', { name: '补丁对比' }));
     expect(within(inspector).getByText('工具观测文件操作')).toBeVisible();
     expect(within(inspector).getAllByText('src/app.ts').length).toBeGreaterThan(0);
-    fireEvent.click(screen.getByRole('button', { name: '原始 JSON' }));
+    fireEvent.click(within(inspector).getByRole('tab', { name: '原始 JSON' }));
     expect(within(inspector).getByText(/"toolCallId": "call_edit_1"/)).toBeVisible();
     expect(within(inspector).getByText(/"kind": "tool.start"/)).toBeVisible();
-    fireEvent.click(screen.getByRole('button', { name: '结构化视图' }));
+    fireEvent.click(within(inspector).getByRole('tab', { name: '概览' }));
 
     // Ledger ArrowDown / ArrowUp selection
+    fireEvent.click(screen.getByRole('button', { name: '系统事件' }));
     fireEvent.keyDown(ledger, { key: 'ArrowDown' });
     expect(
       within(ledger).getByRole('button', { name: /执行终止：succeeded/ })
@@ -1255,13 +1255,11 @@ describe('DSX-3 ChatTrajectoryView honest timing, filters, search & inspector', 
       within(ledger).getByRole('button', { name: /编辑 app\.ts/ })
     ).toHaveAttribute('aria-current', 'true');
 
-    // Collapse all & expand all turns
-    fireEvent.click(screen.getByRole('button', { name: '全部折叠' }));
-    expect(within(ledger).queryByText('运行 npm test')).not.toBeInTheDocument();
-    fireEvent.click(screen.getByRole('button', { name: '定位事件 编辑 app.ts' }));
+    // Collapse a turn and expand it again through the turn header
+    fireEvent.click(within(ledger).getByRole('button', { name: /第 1 轮/ }));
+    expect(within(ledger).queryByText('编辑 app.ts')).not.toBeInTheDocument();
+    fireEvent.click(within(ledger).getByRole('button', { name: /第 1 轮/ }));
     expect(within(ledger).getByText('编辑 app.ts')).toBeVisible();
-    fireEvent.click(screen.getByRole('button', { name: '全部展开' }));
-    expect(within(ledger).getByText('运行 npm test')).toBeVisible();
   });
 });
 
@@ -1568,18 +1566,9 @@ describe('DSX-3 R3 final closures', () => {
     expect(
       within(ledger).getByRole('button', { name: /第 1 轮/ })
     ).toHaveTextContent('4.50s');
-    const turnTrack = screen.getByRole('group', { name: '轮次实测跨度轨道' });
-    expect(
-      within(turnTrack).getByRole('img', {
-        name: '轮次实测跨度 第 1 轮'
-      })
-    ).toBeVisible();
-    const eventTrack = screen.getByRole('group', { name: '事件记录时刻轨道' });
-    expect(
-      within(eventTrack).queryByRole('button', {
-        name: '定位事件 执行终止：failed'
-      })
-    ).toBeNull();
+    expect(screen.queryByRole('group', { name: '轮次实测跨度轨道' })).toBeNull();
+    expect(screen.queryByText('执行终止：failed')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: '系统事件' }));
     const terminalRow = within(ledger).getByRole('button', {
       name: /执行终止：failed/
     });
@@ -1828,15 +1817,8 @@ describe('DSX-3 R3 final closures', () => {
       requestedModel: { providerId: 'openai', modelId: 'gpt-5' },
       lastEventSequence: 5
     };
-    const fileMetricText = (): string | null => {
-      const overview = screen.getByRole('region', { name: '执行统计概览' });
-      const label = within(overview).getByText('涉及文件');
-      return (
-        label.closest('.trajectory-metric')?.querySelector(
-          '.trajectory-metric__value'
-        )?.textContent ?? null
-      );
-    };
+    const fileMetricText = (): string | null =>
+      document.querySelector('.trajectory-summary')?.textContent ?? null;
 
     const single = render(
       <ChatTrajectoryView
@@ -1850,7 +1832,7 @@ describe('DSX-3 R3 final closures', () => {
         onOpenDiffInDrawer={vi.fn()}
       />
     );
-    expect(fileMetricText()).toBe('25');
+    expect(fileMetricText()).toContain('25 文件');
     single.unmount();
 
     const extraInput: ChatInput = {
@@ -1933,8 +1915,8 @@ describe('DSX-3 R3 final closures', () => {
         onOpenDiffInDrawer={vi.fn()}
       />
     );
-    expect(fileMetricText()).toBe('25+');
-    expect(fileMetricText()).not.toBe('30+');
+    expect(fileMetricText()).toContain('25+ 文件');
+    expect(fileMetricText()).not.toContain('30+ 文件');
   });
 });
 
@@ -2098,6 +2080,7 @@ describe('DSX-3 Post-R3 closures', () => {
         onOpenDiffInDrawer={vi.fn()}
       />
     );
+    fireEvent.click(screen.getByRole('button', { name: '系统事件' }));
     const ledger = screen.getByRole('region', { name: '分轮次事件台账' });
     const terminalRows = within(ledger).getAllByRole('button', {
       name: /执行终止：failed/
@@ -2163,7 +2146,7 @@ describe('DSX-3 ChatWorkspace end-to-end integration (zero extra fetches on 对�
 
     // Switch to 轨迹 tab -> zero extra model/record fetches
     fireEvent.click(screen.getByRole('tab', { name: '轨迹' }));
-    expect(await screen.findByRole('region', { name: '执行统计概览' })).toBeVisible();
+    expect(await screen.findByRole('toolbar', { name: '轨迹工具栏' })).toBeVisible();
     expect(api.getExecution.mock.calls.length).toBe(execCallsBeforeSwitch);
     expect(api.getRecords.mock.calls.length).toBe(recordCallsBeforeSwitch);
 
