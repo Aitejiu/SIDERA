@@ -90,7 +90,9 @@ import {
 import { selectCredentialEnvName } from './model-inspection-service.js';
 import {
   WORKBENCH_SKILLS_MCP_SERVER_NAME,
+  buildInlineRoleSkillSystemPrompt,
   buildRoleSkillSystemPrompt,
+  canInlineRoleSkills,
   extractSkillFrontmatterMetadata,
   startRoleSkillMcpServer,
   type PreparedRoleSkill
@@ -451,6 +453,7 @@ interface PreparedOarContext {
   readonly oarEffort?: string;
   readonly agentId: string;
   readonly snapshotHash: string;
+  readonly instructions: readonly string[];
   readonly appendSystemPrompt?: string;
   /** In-memory environment map (may hold secrets; never persisted or logged). */
   readonly env: Readonly<Record<string, string | null>>;
@@ -1209,14 +1212,16 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
     }
 
     if (preparedSkills.length > 0) {
-      const skillsSupported =
+      const onDemandMcpSkills =
         refused.appendSystemPrompt === undefined &&
         mcpTransports.has('http') &&
         refused.mcpServerCredentials === undefined;
-      if (!skillsSupported) {
+      const inlinePromptSkills =
+        refused.appendSystemPrompt === undefined && canInlineRoleSkills(preparedSkills);
+      if (!onDemandMcpSkills && !inlinePromptSkills) {
         throw new RuntimeModuleError(
           'runtime_unavailable',
-          `Runtime '${kind}' does not support on-demand role skill delivery.`,
+          `Runtime '${kind}' does not support mounted role skill delivery.`,
           'skills_unsupported'
         );
       }
@@ -1229,7 +1234,12 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
       const hasSecretUserMcp = enabledMcps.some((item) =>
         mcpHasCredentials(item.validated.definition)
       );
-      if (hasSecretUserMcp || preparedSkills.length > 0) {
+      const onDemandMcpSkills =
+        preparedSkills.length > 0 &&
+        refused.appendSystemPrompt === undefined &&
+        mcpTransports.has('http') &&
+        refused.mcpServerCredentials === undefined;
+      if (hasSecretUserMcp || onDemandMcpSkills) {
         const fifoAvailable = await this.#probeFifoAvailable();
         if (!fifoAvailable) {
           throw new RuntimeModuleError(
@@ -1418,10 +1428,17 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
     };
     const agentId = agentIdFor(request.scopeId);
     const sessionEnv = buildControlledSessionEnv(resolvedEnv.env, modelSecretEntry);
-    const appendSystemPrompt = buildRoleSkillSystemPrompt(
-      request.settings.instructions,
-      preparedSkills
-    );
+    const onDemandMcpSkills =
+      refused.appendSystemPrompt === undefined &&
+      mcpTransports.has('http') &&
+      refused.mcpServerCredentials === undefined;
+    const appendSystemPrompt =
+      preparedSkills.length > 0 && !onDemandMcpSkills
+        ? buildInlineRoleSkillSystemPrompt(
+            request.settings.instructions,
+            preparedSkills
+          )
+        : buildRoleSkillSystemPrompt(request.settings.instructions, preparedSkills);
 
     const preparationId = this.#idFactory();
     const createdAt = this.#now();
@@ -1534,6 +1551,7 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
       ...(effectiveVariant === undefined ? {} : { oarEffort: effectiveVariant }),
       agentId,
       snapshotHash,
+      instructions: request.settings.instructions,
       ...(appendSystemPrompt === undefined ? {} : { appendSystemPrompt }),
       env: sessionEnv,
       mcpServers,
@@ -1686,6 +1704,7 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
       ...(preparation.model.variant === undefined ? {} : { oarEffort: preparation.model.variant }),
       agentId: preparation.agentId,
       snapshotHash: preparation.snapshotHash,
+      instructions: persistedInstructions,
       ...(appendSystemPrompt === undefined ? {} : { appendSystemPrompt }),
       env: buildControlledSessionEnv(resolvedEnv.env),
       mcpServers: [],
@@ -1781,19 +1800,30 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
         ctx.refusedSessionOptions.mcpServerCredentials !== undefined ||
         liveRefused.mcpServers !== undefined ||
         liveRefused.mcpServerCredentials !== undefined;
+      let effectiveAppendSystemPrompt = ctx.appendSystemPrompt;
       if (ctx.skills.length > 0) {
-        if (!supportsHttpMcp || localMcpRefused) {
+        if (supportsHttpMcp && !localMcpRefused) {
+          skillServer = await startRoleSkillMcpServer(ctx.skills, {
+            ...(options.handoffHistory === undefined
+              ? {}
+              : { handoffHistory: options.handoffHistory })
+          });
+        } else if (
+          ctx.refusedSessionOptions.appendSystemPrompt === undefined &&
+          liveRefused.appendSystemPrompt === undefined &&
+          canInlineRoleSkills(ctx.skills)
+        ) {
+          effectiveAppendSystemPrompt = buildInlineRoleSkillSystemPrompt(
+            ctx.instructions,
+            ctx.skills
+          );
+        } else {
           throw new RuntimeModuleError(
             'runtime_unavailable',
-            `Runtime '${ctx.kind}' cannot serve mounted role skills over loopback HTTP MCP.`,
+            `Runtime '${ctx.kind}' cannot deliver mounted role skills on demand or inline.`,
             'skills_unsupported'
           );
         }
-        skillServer = await startRoleSkillMcpServer(ctx.skills, {
-          ...(options.handoffHistory === undefined
-            ? {}
-            : { handoffHistory: options.handoffHistory })
-        });
       } else if ((options.handoffHistory?.length ?? 0) > 0 && supportsHttpMcp && !localMcpRefused) {
         skillServer = await startRoleSkillMcpServer([], {
           handoffHistory: options.handoffHistory
@@ -1824,9 +1854,9 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
         ...(ctx.oarEffort === undefined ? {} : { effort: ctx.oarEffort }),
         ...(options.resume === undefined ? {} : { resume: options.resume }),
         ...(includeName ? { name: options.title!.trim() } : {}),
-        ...(ctx.appendSystemPrompt === undefined
+        ...(effectiveAppendSystemPrompt === undefined
           ? {}
-          : { appendSystemPrompt: ctx.appendSystemPrompt }),
+          : { appendSystemPrompt: effectiveAppendSystemPrompt }),
         ...(effectiveIncludeEnv ? { env: mergedEnv } : {}),
         ...(allMcpServers.length === 0 ? {} : { mcpServers: allMcpServers }),
         ...(modeConfig.nativePermissions === undefined

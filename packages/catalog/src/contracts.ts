@@ -72,6 +72,7 @@ export interface RoleSummary {
   readonly model?: ModelSelection;
   readonly thinking?: ThinkingSelection;
   readonly permissionMode?: ExecutionPermissionMode;
+  readonly avatar?: string;
   readonly resources: readonly ResourceRef[];
   readonly missing: readonly string[];
   readonly runnable: boolean;
@@ -86,6 +87,8 @@ export interface RoleDraft {
   readonly model?: ModelSelection | null;
   readonly thinking?: ThinkingSelection | null;
   readonly permissionMode?: ExecutionPermissionMode | null;
+  /** Emoji, palette token or short label; null clears it. */
+  readonly avatar?: string | null;
   readonly resources?: readonly ResourceRef[];
 }
 
@@ -190,7 +193,7 @@ export type CreateCredentialInput = CredentialDraft;
 
 export interface CredentialReadContext {
   readonly actor: 'local-owner';
-  readonly purpose: 'execution' | 'credential-check' | 'mcp';
+  readonly purpose: 'execution' | 'credential-check' | 'mcp' | 'mcp-probe';
   readonly scopeId?: Uuid;
   readonly roleRevision?: number;
   readonly resourceRef?: ResourceRef;

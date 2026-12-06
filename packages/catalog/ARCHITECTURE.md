@@ -96,3 +96,9 @@ Managed resources use `kind:'mcp'` and the fixed host marker `configuration.work
 ## Role permission mode (DSX-1)
 
 Migration `0005-role-permission-mode` (`CATALOG_SCHEMA_VERSION = 5`) appends nullable `permission_mode` on `catalog_role_revisions`. `RoleSummary` and `RoleDraft` expose optional `permissionMode?: ExecutionPermissionMode` (passing `null` clears back to unset), and `resolveExecution` resolves effective `permissionMode` via `control.permissionMode ?? overrides.permissionMode ?? role.permissionMode`.
+
+## Role avatar and controlled MCP probing (AGT-M2)
+
+Migration `0006-role-avatar` raises `CATALOG_SCHEMA_VERSION` to 6 and appends a nullable `avatar` column on `catalog_role_revisions`. `RoleSummary.avatar` and `RoleDraft.avatar` represent a short Emoji/palette/label identifier: trimmed length 1-64, UTF-8 bytes <=128, no control characters, `<`/`>`/quotes/backslash, and no `javascript:`/`data:`/`vbscript:`/`http:`/`https:`/`file:` prefix. Omitted preserves the current revision value, `null` clears it, and an empty string is invalid. Historical revisions keep their avatar.
+
+`CredentialReadContext.purpose` adds `'mcp-probe'`. For an already-saved MCP resource it reads `usage: 'mcp'` secrets only when the exact resource revision's validated package lists the credential, without requiring `enabled: true` or a role binding. An unsaved draft probe has no resource reference and accepts an active `usage: 'mcp'` credential. Execution-time `purpose: 'mcp'` keeps the strict captured-role/enabled/binding checks. Secrets are returned only to the host and never stored in DTOs or logs.

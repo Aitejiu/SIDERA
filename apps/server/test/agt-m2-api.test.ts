@@ -1,0 +1,304 @@
+import { createHash } from 'node:crypto';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+import { serveMcpTools } from '@botiverse/oar';
+import { afterEach, describe, expect, it } from 'vitest';
+
+import { createWorkbenchApp, type WorkbenchApp } from '../src/index.js';
+
+const openApps: WorkbenchApp[] = [];
+const tempDirs: string[] = [];
+
+function temporaryDirectory(prefix = 'workbench-agt-m2-api-'): string {
+  const directory = mkdtempSync(path.join(os.tmpdir(), prefix));
+  tempDirs.push(directory);
+  return directory;
+}
+
+function writeSkill(
+  root: string,
+  name: string,
+  frontmatterName: string,
+  description: string,
+  extraFiles: Record<string, string> = {}
+): string {
+  const directory = path.join(root, name);
+  mkdirSync(directory, { recursive: true });
+  writeFileSync(
+    path.join(directory, 'SKILL.md'),
+    [
+      '---',
+      `name: ${frontmatterName}`,
+      `description: "${description}"`,
+      '---',
+      '',
+      '# skill body'
+    ].join('\n')
+  );
+  for (const [relative, content] of Object.entries(extraFiles)) {
+    const filePath = path.join(directory, relative);
+    mkdirSync(path.dirname(filePath), { recursive: true });
+    writeFileSync(filePath, content);
+  }
+  return directory;
+}
+
+function injectJson(
+  workbench: WorkbenchApp,
+  method: 'GET' | 'POST',
+  url: string,
+  payload?: unknown
+) {
+  return workbench.app.inject({
+    method,
+    url,
+    headers: {
+      host: '127.0.0.1:4519',
+      ...(payload === undefined ? {} : { 'content-type': 'application/json' })
+    },
+    ...(payload === undefined ? {} : { payload: JSON.stringify(payload) })
+  });
+}
+
+async function app(
+  hostSkillDirectories?: readonly string[],
+  secret = 'synthetic-secret'
+): Promise<WorkbenchApp> {
+  const workbench = await createWorkbenchApp({
+    dataDir: temporaryDirectory('workbench-agt-m2-data-'),
+    ...(hostSkillDirectories === undefined ? {} : { hostSkillDirectories }),
+    catalogSecretStore: {
+      putNew: async () => undefined,
+      replaceOwned: async () => undefined,
+      read: async () => secret,
+      deleteOwned: async () => undefined
+    }
+  });
+  openApps.push(workbench);
+  return workbench;
+}
+
+afterEach(async () => {
+  while (openApps.length > 0) await openApps.pop()!.close();
+  while (tempDirs.length > 0) rmSync(tempDirs.pop()!, { recursive: true, force: true });
+});
+
+describe('AGT-M2 host skill discovery and import', () => {
+  it('discovers, dedupes, imports, role-binds and updates host skills without modifying them', async () => {
+    const rootOne = temporaryDirectory('workbench-agt-m2-host-one-');
+    const rootTwo = temporaryDirectory('workbench-agt-m2-host-two-');
+    const skillDir = writeSkill(rootOne, 'skill-a', 'skill-a', 'Short skill', {
+      'notes.txt': 'notes'
+    });
+    const stitchDir = writeSkill(
+      rootOne,
+      'stitch-dir',
+      'stitch::code-to-design',
+      'A long description '.repeat(100)
+    );
+    const badDir = writeSkill(rootOne, 'bad-symlink', 'bad-symlink', 'bad');
+    symlinkSync('/etc/passwd', path.join(badDir, 'escape'));
+    const skillLink = path.join(rootTwo, 'skill-a');
+    symlinkSync(skillDir, skillLink);
+    const workbench = await app([rootOne, rootTwo]);
+    const role = await workbench.modules.catalog.service.createRole({ name: 'Importer' });
+
+    const discovered = await injectJson(workbench, 'GET', '/api/skills/host-discovered');
+    expect(discovered.statusCode).toBe(200);
+    const list = discovered.json().data as Array<Record<string, unknown>>;
+    const skillA = list.find((item) => item.name === 'skill-a');
+    expect(skillA).toMatchObject({
+      importable: true,
+      skillSlug: 'skill-a',
+      status: 'new'
+    });
+    expect(skillA!.sources).toEqual(['source-1', 'source-2']);
+    expect(JSON.stringify(list)).not.toContain(rootOne);
+    expect(JSON.stringify(list)).not.toContain(rootTwo);
+    const stitch = list.find((item) => item.name === 'stitch::code-to-design');
+    expect(stitch).toMatchObject({
+      importable: true,
+      skillSlug: 'stitch-code-to-design'
+    });
+    expect(String(stitch!.description).length).toBeGreaterThan(1024);
+    const bad = list.find((item) => item.name === 'bad-symlink');
+    expect(bad).toMatchObject({
+      importable: false,
+      skipReason: 'symlink_inside_skill_not_allowed'
+    });
+
+    const hostBefore = {
+      skill: readFileSync(path.join(skillDir, 'SKILL.md')),
+      stitch: readFileSync(path.join(stitchDir, 'SKILL.md'))
+    };
+    const imported = await injectJson(workbench, 'POST', '/api/skills/import-host', {
+      keys: [skillA!.key, stitch!.key],
+      roleId: role.roleId
+    });
+    expect(imported.statusCode).toBe(200);
+    const importedData = imported.json().data as {
+      imported: Array<{ resourceId: string; revision: number; name: string }>;
+      role: { roleId: string; revision: number; resources: Array<{ resourceId: string }> };
+    };
+    expect(importedData.imported).toHaveLength(2);
+    expect(importedData.role.resources.map((ref) => ref.resourceId)).toEqual(
+      expect.arrayContaining(importedData.imported.map((resource) => resource.resourceId))
+    );
+    expect(readFileSync(path.join(skillDir, 'SKILL.md'))).toEqual(hostBefore.skill);
+    expect(readFileSync(path.join(stitchDir, 'SKILL.md'))).toEqual(hostBefore.stitch);
+
+    const second = await injectJson(workbench, 'GET', '/api/skills/host-discovered');
+    const secondList = second.json().data as Array<Record<string, unknown>>;
+    expect(secondList.find((item) => item.name === 'skill-a')).toMatchObject({
+      status: 'already_up_to_date',
+      existingResourceId: importedData.imported[0]!.resourceId
+    });
+    const idempotent = await injectJson(workbench, 'POST', '/api/skills/import-host', {
+      keys: [skillA!.key]
+    });
+    expect(idempotent.statusCode).toBe(200);
+    expect(idempotent.json().data.imported[0].revision).toBe(importedData.imported[0]!.revision);
+
+    writeFileSync(
+      path.join(skillDir, 'SKILL.md'),
+      readFileSync(path.join(skillDir, 'SKILL.md'), 'utf8') + '\nchanged\n'
+    );
+    const changed = await injectJson(workbench, 'GET', '/api/skills/host-discovered');
+    expect(
+      (changed.json().data as Array<Record<string, unknown>>).find(
+        (item) => item.name === 'skill-a'
+      )
+    ).toMatchObject({ status: 'update_available' });
+    const updated = await injectJson(workbench, 'POST', '/api/skills/import-host', {
+      keys: [skillA!.key]
+    });
+    expect(updated.statusCode).toBe(200);
+    expect(updated.json().data.imported[0].revision).toBe(
+      importedData.imported[0]!.revision + 1
+    );
+  });
+});
+
+describe('AGT-M2 MCP JSON, probing and runtime brands HTTP APIs', () => {
+  it('parses/formats MCP JSON and probes saved disabled resources and unsaved drafts', async () => {
+    const served = await serveMcpTools({
+      name: 'agt-m2-probe',
+      tools: [
+        {
+          name: 'http_saved_tool',
+          description: 'saved',
+          inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+          handler() {
+            return 'ok';
+          }
+        }
+      ]
+    });
+    try {
+      const auth = served.server.headers?.Authorization;
+      if (auth === undefined) throw new Error('missing auth');
+      const workbench = await app([], auth);
+      const credential = await workbench.modules.catalog.service.createCredential({
+        alias: 'probe',
+        usage: 'mcp',
+        source: 'macos_keychain',
+        secret: auth
+      });
+      const resource = await workbench.modules.catalog.service.createResource({
+        kind: 'mcp',
+        name: 'saved probe'
+      });
+      const saved = await workbench.modules.catalog.service.saveResourcePackage(
+        resource.resourceId,
+        resource.revision,
+        { actor: 'local-owner', action: 'manage' },
+        {
+          format: 'workbench-mcp-v1',
+          transport: 'http',
+          enabled: false,
+          url: served.server.url,
+          headers: {
+            Authorization: { kind: 'secret', credentialId: credential.credentialId }
+          }
+        }
+      );
+
+      const parse = await injectJson(workbench, 'POST', '/api/mcp/parse-json', {
+        json: JSON.stringify({
+          mcpServers: {
+            local: {
+              command: ['node', 'server.mjs'],
+              env: {
+                TOKEN: { $secret: '33333333-3333-4333-8333-333333333333' }
+              }
+            }
+          }
+        })
+      });
+      expect(parse.statusCode).toBe(200);
+      expect(parse.json().data.servers[0].definition.transport).toBe('stdio');
+      expect(JSON.stringify(parse.json())).toContain('$secret');
+
+      const format = await injectJson(workbench, 'POST', '/api/mcp/format-json', {
+        servers: [
+          {
+            name: 'remote',
+            definition: {
+              format: 'workbench-mcp-v1',
+              transport: 'http',
+              enabled: true,
+              url: 'https://example.test/mcp'
+            }
+          }
+        ]
+      });
+      expect(format.statusCode).toBe(200);
+      expect(format.json().data.json).toContain('"mcpServers"');
+
+      const savedProbe = await injectJson(workbench, 'POST', '/api/mcp/probe', {
+        resourceId: saved.resourceId
+      });
+      expect(savedProbe.statusCode).toBe(200);
+      expect(savedProbe.json().data).toMatchObject({
+        ok: true,
+        transport: 'http'
+      });
+      expect(savedProbe.json().data.tools.map((tool: { name: string }) => tool.name)).toContain(
+        'http_saved_tool'
+      );
+      expect(JSON.stringify(savedProbe.json())).not.toContain(auth);
+
+      const draftProbe = await injectJson(workbench, 'POST', '/api/mcp/probe', {
+        definition: {
+          format: 'workbench-mcp-v1',
+          transport: 'http',
+          enabled: true,
+          url: served.server.url,
+          headers: { Authorization: { kind: 'literal', value: auth } }
+        }
+      });
+      expect(draftProbe.statusCode).toBe(200);
+      expect(draftProbe.json().data.ok).toBe(true);
+
+      const brands = await injectJson(workbench, 'GET', '/api/runtime-brands');
+      expect(brands.statusCode).toBe(200);
+      expect(brands.json().data.opencode.light).toMatch(/^data:image\/svg\+xml,/);
+      expect(brands.json().data.claude.dark).toMatch(/^data:image\/svg\+xml,/);
+    } finally {
+      await served.close();
+    }
+  });
+
+  it('returns 400 for malformed MCP JSON and rejects ambiguous probe bodies', async () => {
+    const workbench = await app([]);
+    const malformed = await injectJson(workbench, 'POST', '/api/mcp/parse-json', {
+      json: '{not-json'
+    });
+    expect(malformed.statusCode).toBe(400);
+    expect(malformed.json().error).toBe('invalid_mcp_json');
+    const ambiguous = await injectJson(workbench, 'POST', '/api/mcp/probe', {});
+    expect(ambiguous.statusCode).toBe(400);
+  });
+});

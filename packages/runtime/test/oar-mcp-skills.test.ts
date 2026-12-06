@@ -547,21 +547,41 @@ describe('OAR-2 on-demand Role Skills via real @botiverse/oar serveMcpTools', ()
         { path: 'guides/steps.txt', encoding: 'utf8', content: helperBody }
       ]
     });
+    const oversizedSkill = validateSkillPackage({
+      format: 'workbench-skill-v1',
+      files: [
+        {
+          path: 'SKILL.md',
+          encoding: 'utf8',
+          content: [
+            '---',
+            'name: oversized-skill',
+            'description: "Oversized inline skill."',
+            '---',
+            '',
+            'x'.repeat(25_000)
+          ].join('\n')
+        }
+      ]
+    });
 
     const resourceReader: RuntimeResourceReader = {
       async read(_ctx, selection) {
         return {
-          skills: selection.skills.map((pin) => ({
-            pin,
-            package: {
-              format: 'workbench-skill-v1',
-              files: validatedSkill.files.map((f) => ({
-                path: f.path,
-                encoding: 'utf8' as const,
-                content: f.content
-              }))
-            }
-          })),
+          skills: selection.skills.map((pin) => {
+            const pkg = pin.name === 'oversized-skill' ? oversizedSkill : validatedSkill;
+            return {
+              pin,
+              package: {
+                format: 'workbench-skill-v1',
+                files: pkg.files.map((f) => ({
+                  path: f.path,
+                  encoding: 'utf8' as const,
+                  content: f.content
+                }))
+              }
+            };
+          }),
           mcp: []
         };
       }
@@ -612,11 +632,41 @@ describe('OAR-2 on-demand Role Skills via real @botiverse/oar serveMcpTools', ()
         })
       ).rejects.toMatchObject({ reasonCode: 'skills_unsupported' });
 
-      // Fail-closed: runtime without http MCP transport (dsh) rejects skills_unsupported
+      // No HTTP MCP transport (dsh): a small UTF-8 skill degrades to inline
+      // appendSystemPrompt and opens without the local MCP server.
       const dsh = await runtime.installations.register({
         executablePath: '/opt/dsh',
         kind: 'dsh'
       });
+      const dshPrep = await runtime.nativeSessions.prepare({
+        runtimeId: dsh.runtimeId,
+        scopeId: SCOPE_ID,
+        workspaceDirectory: ws,
+        settings: {
+          roleRevision: 1,
+          scopeId: SCOPE_ID,
+          authSource: 'native_current',
+          model: { providerId: 'deepseek', modelId: 'deepseek-chat' },
+          instructions: ['Inline role policy.'],
+          skills: [skillPin],
+          mcp: []
+        }
+      });
+      await runtime.nativeSessions.createSession({ preparationId: dshPrep.preparationId });
+      const dshOpen = harness.openedSessions.at(-1)!;
+      expect(dshOpen.kind).toBe('dsh');
+      expect(dshOpen.options.appendSystemPrompt).toContain('Inline role policy.');
+      expect(dshOpen.options.appendSystemPrompt).toContain(
+        'FULL_BODY_SECRET_SENTINEL_NEVER_IN_FIRST_SCREEN_PROMPT'
+      );
+      expect(dshOpen.options.appendSystemPrompt).toContain('step-1: run tests');
+      expect(
+        dshOpen.options.mcpServers?.some(
+          (server) => server.name === WORKBENCH_SKILLS_MCP_SERVER_NAME
+        ) ?? false
+      ).toBe(false);
+
+      // An inline package above the 24,000-character budget still fails closed.
       await expect(
         runtime.nativeSessions.prepare({
           runtimeId: dsh.runtimeId,
@@ -628,7 +678,14 @@ describe('OAR-2 on-demand Role Skills via real @botiverse/oar serveMcpTools', ()
             authSource: 'native_current',
             model: { providerId: 'deepseek', modelId: 'deepseek-chat' },
             instructions: [],
-            skills: [skillPin],
+            skills: [
+              {
+                name: 'oversized-skill',
+                resourceId: randomUUID(),
+                revision: 1,
+                digest: oversizedSkill.manifest.packageHash
+              }
+            ],
             mcp: []
           }
         })
@@ -655,7 +712,9 @@ describe('OAR-2 on-demand Role Skills via real @botiverse/oar serveMcpTools', ()
       });
       await runtime.nativeSessions.createSession({ preparationId: prep.preparationId });
 
-      const openOpts = harness.openedSessions[0]!.options;
+      const codexOpen = harness.openedSessions.find((session) => session.kind === 'codex');
+      expect(codexOpen).toBeDefined();
+      const openOpts = codexOpen!.options;
       // First-screen prompt includes ONLY catalog metadata, NEVER full SKILL.md body!
       expect(openOpts.appendSystemPrompt).toContain('Follow role policy.');
       expect(openOpts.appendSystemPrompt).toContain('release-checklist');

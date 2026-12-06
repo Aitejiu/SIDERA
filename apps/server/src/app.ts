@@ -1,5 +1,6 @@
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
+import { homedir } from 'node:os';
 import path from 'node:path';
 
 import fastifyStatic from '@fastify/static';
@@ -53,6 +54,11 @@ import {
 } from './routes/chats.js';
 import { registerChatWorkspaceRoutes } from './routes/chat-workspace.js';
 import { registerMemoryConnectionRoutes } from './routes/memory-connections.js';
+import {
+  registerSkillImportRoutes,
+  type HostSkillDirectoryInput
+} from './routes/skills-import.js';
+import { registerMcpProbeRoutes } from './routes/mcp-probe.js';
 import { MemoryConnectionError } from './memory/errors.js';
 import { acquireServiceLock, type ServiceLock } from './storage/lock.js';
 import { openDatabase, type DatabaseHandle } from './storage/database.js';
@@ -95,6 +101,8 @@ export interface CreateWorkbenchAppOptions {
   /** Opt-in disclosure of configured roots in the composer; default off. */
   readonly showProjectRootsInComposer?: boolean;
   readonly chatAttachmentsDirectory?: string;
+  /** Read-only host skill roots for the one-click import discovery. */
+  readonly hostSkillDirectories?: readonly HostSkillDirectoryInput[];
 }
 
 export interface HealthModuleState {
@@ -597,6 +605,17 @@ export async function createWorkbenchApp(
     registerChatAttachmentUploadParser(app);
     const builderWorkspaceRoot = path.join(path.resolve(options.dataDir), 'agent-builder');
     registerCatalogRoutes(app, openedModules.catalog);
+    registerSkillImportRoutes(
+      app,
+      openedModules.catalog,
+      options.hostSkillDirectories ?? [
+        { source: 'agents', path: path.join(homedir(), '.agents', 'skills') },
+        { source: 'claude', path: path.join(homedir(), '.claude', 'skills') },
+        { source: 'codex', path: path.join(homedir(), '.codex', 'skills') },
+        { source: 'gemini', path: path.join(homedir(), '.gemini', 'config', 'skills') }
+      ]
+    );
+    registerMcpProbeRoutes(app, openedModules.catalog);
     registerAgentBuilderRoutes(app, openedModules.runtime, openedModules.catalog, {
       dataDir: options.dataDir
     });

@@ -2,9 +2,11 @@ import type { HostTool, ServedMcpTools } from '@botiverse/oar';
 import { isMap, isScalar, parseDocument } from 'yaml';
 
 import type { RuntimeHandoffTurn } from '../contracts.js';
+import { RuntimeModuleError } from '../errors.js';
 import type { ValidatedSkillPackageFile } from '../resource-content.js';
 
 export const WORKBENCH_SKILLS_MCP_SERVER_NAME = 'workbench-skills';
+export const MAX_INLINE_SKILL_PROMPT_CHARS = 24_000;
 
 export interface PreparedRoleSkill {
   readonly resourceId: string;
@@ -89,6 +91,64 @@ export function buildRoleSkillSystemPrompt(
       ].join('\n')
     );
   }
+  return sections.length === 0 ? undefined : sections.join('\n\n');
+}
+
+function instructionTextOf(instructions: readonly string[]): string {
+  return instructions
+    .map((line) => line.trim())
+    .filter((line) => line !== '')
+    .join('\n\n');
+}
+
+function inlineSkillBlock(skill: PreparedRoleSkill): string {
+  const root = skill.files.get('SKILL.md');
+  const files = [...skill.files.values()]
+    .filter((file) => file.encoding === 'utf8' && file.path !== 'SKILL.md')
+    .sort((left, right) => left.path.localeCompare(right.path, 'en'));
+  const parts = [
+    `<workbench_mounted_skill name="${skill.name}">`,
+    root?.content ?? '',
+    ...files.map((file) =>
+      [`<skill_file path="${file.path}">`, file.content, '</skill_file>'].join('\n')
+    ),
+    '</workbench_mounted_skill>'
+  ];
+  return parts.filter((part) => part !== '').join('\n');
+}
+
+export function canInlineRoleSkills(
+  skills: readonly PreparedRoleSkill[],
+  maxChars = MAX_INLINE_SKILL_PROMPT_CHARS
+): boolean {
+  if (skills.length === 0) return true;
+  let total = 0;
+  for (const skill of skills) {
+    for (const file of skill.files.values()) {
+      if (file.encoding !== 'utf8') return false;
+    }
+    total += inlineSkillBlock(skill).length;
+    if (total > maxChars) return false;
+  }
+  return total <= maxChars;
+}
+
+export function buildInlineRoleSkillSystemPrompt(
+  instructions: readonly string[],
+  skills: readonly PreparedRoleSkill[],
+  maxChars = MAX_INLINE_SKILL_PROMPT_CHARS
+): string | undefined {
+  if (!canInlineRoleSkills(skills, maxChars)) {
+    throw new RuntimeModuleError(
+      'runtime_unavailable',
+      'Mounted role skills contain binary files or exceed the inline system-prompt budget.',
+      'skills_unsupported'
+    );
+  }
+  const sections = [
+    instructionTextOf(instructions),
+    ...skills.map(inlineSkillBlock)
+  ].filter((section) => section !== '');
   return sections.length === 0 ? undefined : sections.join('\n\n');
 }
 

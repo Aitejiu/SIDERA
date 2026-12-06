@@ -51,7 +51,7 @@ function createService(db: Database.Database, store = new MemorySecretStore()): 
 
 describe('RUX-1 catalog credential providerId metadata', () => {
   it('migrates legacy pre-0004 credential rows to providerId: undefined and persists providerId across create, rotate, failed rotate, and revoke', async () => {
-    expect(CATALOG_SCHEMA_VERSION).toBe(5);
+    expect(CATALOG_SCHEMA_VERSION).toBe(6);
     const db = new Database(':memory:');
     // Apply only 0001..0003 first to simulate a pre-RUX-1 database
     for (const migration of catalogMigrations.slice(0, 3)) {

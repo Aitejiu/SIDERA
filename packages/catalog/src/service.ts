@@ -90,6 +90,7 @@ const ROLE_DRAFT_KEYS = [
   'model',
   'thinking',
   'permissionMode',
+  'avatar',
   'resources'
 ] as const;
 const RUNTIME_CONFIG_DRAFT_KEYS = [
@@ -114,6 +115,24 @@ function readPermissionMode(value: unknown, field: string): ExecutionPermissionM
     `'${field}' must be one of 'full-access', 'auto', 'accept-edits', 'plan', or 'inherit'.`,
     { field }
   );
+}
+
+function readAvatar(value: unknown): string {
+  if (typeof value !== 'string') {
+    invalid("'avatar' must be a string.", { field: 'avatar' });
+  }
+  const trimmed = value.trim();
+  if (
+    trimmed.length < 1 ||
+    trimmed.length > 64 ||
+    Buffer.byteLength(trimmed, 'utf8') > 128 ||
+    /[\u0000-\u001f\u007f]/.test(trimmed) ||
+    /[<>"'`\\]/.test(trimmed) ||
+    /^(?:javascript|data|vbscript|http|https|file):/i.test(trimmed)
+  ) {
+    invalid("'avatar' must be a safe 1-64 character label or emoji.", { field: 'avatar' });
+  }
+  return trimmed;
 }
 
 interface EffectiveRole {
@@ -272,6 +291,7 @@ export class SqliteCatalogService implements CatalogService {
     model?: ModelSelection;
     thinking?: ThinkingSelection;
     permissionMode?: ExecutionPermissionMode;
+    avatar?: string;
     resources: readonly ResourceRef[];
   } {
     const record = readObject(draft, 'role', ROLE_DRAFT_KEYS);
@@ -321,6 +341,11 @@ export class SqliteCatalogService implements CatalogService {
         ? undefined
         : readPermissionMode(record.permissionMode, 'permissionMode')
       : current?.permissionMode;
+    const avatar = has(record, 'avatar')
+      ? record.avatar === null
+        ? undefined
+        : readAvatar(record.avatar)
+      : current?.avatar;
 
     let resources = current?.resources ?? [];
     if (has(record, 'resources')) {
@@ -357,6 +382,7 @@ export class SqliteCatalogService implements CatalogService {
       ...(model === undefined ? {} : { model }),
       ...(thinking === undefined ? {} : { thinking }),
       ...(permissionMode === undefined ? {} : { permissionMode }),
+      ...(avatar === undefined ? {} : { avatar }),
       resources
     };
   }
@@ -376,6 +402,7 @@ export class SqliteCatalogService implements CatalogService {
       ...(role.model === undefined ? {} : { model: role.model }),
       ...(role.thinking === undefined ? {} : { thinking: role.thinking }),
       ...(role.permissionMode === undefined ? {} : { permissionMode: role.permissionMode }),
+      ...(role.avatar === undefined ? {} : { avatar: role.avatar }),
       resources: role.resources,
       missing: effective.missing,
       runnable: effective.missing.length === 0
@@ -1836,7 +1863,9 @@ export class SqliteCatalogService implements CatalogService {
       const credential = this.#store.getCredential(credentialId);
       if (!credential) throw notFoundWithCode('credential_not_found', 'Credential', credentialId);
       const expectedUsage: CredentialUsage =
-        context.purpose === 'mcp' ? 'mcp' : 'model-provider';
+        context.purpose === 'mcp' || context.purpose === 'mcp-probe'
+          ? 'mcp'
+          : 'model-provider';
       if (credential.usage !== expectedUsage) {
         throw new CatalogModuleError(
           'credential_usage_mismatch',
@@ -1847,6 +1876,28 @@ export class SqliteCatalogService implements CatalogService {
       }
       if (context.purpose === 'mcp') {
         await this.#assertMcpCredentialBinding(context, credentialId);
+      } else if (context.purpose === 'mcp-probe' && context.resourceRef !== undefined) {
+        const resourceId = readUuid(context.resourceRef.resourceId, 'resourceRef.resourceId');
+        const revision = readPositiveInt(context.resourceRef.revision, 'resourceRef.revision');
+        const resource = this.#store.getResource(resourceId, revision);
+        const view =
+          resource !== undefined && resource.kind === 'mcp'
+            ? this.#resourcePackageView(resource)
+            : undefined;
+        if (
+          resource === undefined ||
+          resource.kind !== 'mcp' ||
+          view === undefined ||
+          view.missing.length > 0 ||
+          !(view.package as McpPackageSummary).credentialIds.includes(credentialId)
+        ) {
+          throw new CatalogModuleError(
+            'forbidden',
+            'The MCP definition does not reference this credential.',
+            'mcp_secret_not_bound',
+            { credentialId, resourceId }
+          );
+        }
       }
       if (credential.status !== 'active') {
         throw new CatalogModuleError(

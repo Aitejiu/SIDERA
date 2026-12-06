@@ -1,0 +1,551 @@
+import { createHash } from 'node:crypto';
+import {
+  existsSync,
+  lstatSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  statSync,
+  type Dirent
+} from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+import type { FastifyInstance } from 'fastify';
+
+import {
+  CatalogModuleError,
+  type CatalogModule,
+  type ResourceSummary,
+  type RoleSummary
+} from '@workbench/catalog';
+import {
+  SKILL_LIMITS,
+  extractSkillFrontmatterMetadata,
+  validateSkillPackage,
+  type ResourceSourceFile,
+  type SkillPackageInput
+} from '@workbench/runtime';
+
+const UUID =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const SKILL_NAME = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+const SKIPPED_NAMES = new Set([
+  '.git',
+  'node_modules',
+  '__pycache__',
+  '.venv',
+  '.DS_Store'
+]);
+
+export interface HostSkillDirectory {
+  readonly source: string;
+  readonly path: string;
+}
+
+export type HostSkillDirectoryInput = string | HostSkillDirectory;
+
+export interface DiscoveredHostSkillDto {
+  readonly key: string;
+  readonly name: string;
+  readonly skillSlug: string;
+  readonly description: string;
+  readonly sources: readonly string[];
+  readonly fileCount: number;
+  readonly totalBytes: number;
+  readonly packageHash: string;
+  readonly importable: boolean;
+  readonly skipReason?: string;
+  readonly status: 'new' | 'already_up_to_date' | 'update_available';
+  readonly existingResourceId?: string;
+}
+
+interface DiscoveredHostSkill extends DiscoveredHostSkillDto {
+  readonly packageInput?: SkillPackageInput;
+}
+
+interface CollectedFile extends ResourceSourceFile {
+  readonly bytes: number;
+}
+
+class BadSkill extends Error {
+  readonly reason: string;
+  constructor(reason: string) {
+    super(reason);
+    this.reason = reason;
+  }
+}
+
+function expandDirectory(value: string): string {
+  if (value === '~') return os.homedir();
+  if (value.startsWith('~/')) return path.join(os.homedir(), value.slice(2));
+  return path.resolve(value);
+}
+
+function normalizeHostDirectories(
+  input: readonly HostSkillDirectoryInput[] | undefined
+): readonly HostSkillDirectory[] {
+  return (input ?? []).map((entry, index) => {
+    if (typeof entry === 'string') {
+      return { source: `source-${index + 1}`, path: expandDirectory(entry) };
+    }
+    return { source: entry.source, path: expandDirectory(entry.path) };
+  });
+}
+
+function skipName(name: string): boolean {
+  return name.startsWith('.') || SKIPPED_NAMES.has(name);
+}
+
+function slugify(value: string): string {
+  return value
+    .normalize('NFKD')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 64)
+    .replace(/-+$/g, '');
+}
+
+function frontmatterName(content: string): string | undefined {
+  const normalized = content.replace(/\r\n/g, '\n');
+  if (!normalized.startsWith('---\n')) return undefined;
+  const end = normalized.indexOf('\n---', 4);
+  if (end < 0) return undefined;
+  const frontmatter = normalized.slice(4, end);
+  const match = /^name\s*:\s*(.*)$/m.exec(frontmatter);
+  if (match === null) return undefined;
+  let value = match[1]!.trim();
+  if (
+    (value.startsWith('"') && value.endsWith('"')) ||
+    (value.startsWith("'") && value.endsWith("'"))
+  ) {
+    value = value.slice(1, -1);
+  }
+  return value.trim() === '' ? undefined : value.trim();
+}
+
+function rewriteFrontmatterName(content: string, name: string): string {
+  const normalized = content.replace(/\r\n/g, '\n');
+  if (!normalized.startsWith('---\n')) return content;
+  const end = normalized.indexOf('\n---', 4);
+  if (end < 0) return content;
+  const frontmatter = normalized.slice(4, end);
+  const replacement = /^name\s*:.*$/m.test(frontmatter)
+    ? frontmatter.replace(/^name\s*:.*$/m, `name: ${name}`)
+    : `name: ${name}\n${frontmatter}`;
+  return `---\n${replacement}\n${normalized.slice(end + 1)}`;
+}
+
+function insideRoot(root: string, candidate: string): boolean {
+  const relative = path.relative(root, candidate);
+  return relative === '' || (!relative.startsWith('..') && !path.isAbsolute(relative));
+}
+
+function collectSkillFiles(realSkillDir: string): CollectedFile[] {
+  const files: CollectedFile[] = [];
+  let totalBytes = 0;
+  const visit = (directory: string): void => {
+    const entries = readdirSync(directory, { withFileTypes: true }).sort((left, right) =>
+      left.name.localeCompare(right.name, 'en')
+    );
+    for (const entry of entries) {
+      if (skipName(entry.name)) continue;
+      const fullPath = path.join(directory, entry.name);
+      if (!insideRoot(realSkillDir, fullPath)) {
+        throw new BadSkill('symlink_inside_skill_not_allowed');
+      }
+      const stat = lstatSync(fullPath);
+      if (stat.isSymbolicLink()) {
+        throw new BadSkill('symlink_inside_skill_not_allowed');
+      }
+      if (stat.isDirectory()) {
+        visit(fullPath);
+        continue;
+      }
+      if (!stat.isFile()) continue;
+      if (files.length + 1 > SKILL_LIMITS.maxFiles || stat.size > SKILL_LIMITS.maxFileBytes) {
+        throw new BadSkill('skill_package_too_large');
+      }
+      totalBytes += stat.size;
+      if (totalBytes > SKILL_LIMITS.maxTotalBytes) {
+        throw new BadSkill('skill_package_too_large');
+      }
+      const relativePath = path.relative(realSkillDir, fullPath).split(path.sep).join('/');
+      const bytes = readFileSync(fullPath);
+      const text = bytes.toString('utf8');
+      const utf8 = Buffer.from(text, 'utf8').equals(bytes) && !text.includes('\u0000');
+      files.push(
+        utf8
+          ? { path: relativePath, encoding: 'utf8', content: text, bytes: bytes.length }
+          : {
+              path: relativePath,
+              encoding: 'base64',
+              content: bytes.toString('base64'),
+              bytes: bytes.length
+            }
+      );
+    }
+  };
+  visit(realSkillDir);
+  return files;
+}
+
+function findExistingSkill(
+  resources: readonly ResourceSummary[],
+  skillSlug: string,
+  displayName: string,
+  packageHash: string
+): {
+  readonly status: 'new' | 'already_up_to_date' | 'update_available';
+  readonly existingResourceId?: string;
+} {
+  const matches = resources
+    .filter((resource) => resource.kind === 'skill' && !resource.archived)
+    .filter(
+      (resource) =>
+        resource.configuration.skillSlug === skillSlug ||
+        resource.name === displayName ||
+        resource.name === skillSlug
+    );
+  if (matches.length === 0) return { status: 'new' };
+  const existing = matches.find((resource) => resource.package !== undefined) ?? matches[0]!;
+  const existingHash =
+    existing.package !== undefined && 'packageHash' in existing.package
+      ? existing.package.packageHash
+      : undefined;
+  return {
+    status: existingHash === packageHash ? 'already_up_to_date' : 'update_available',
+    existingResourceId: existing.resourceId
+  };
+}
+
+async function discoverHostSkills(
+  catalog: CatalogModule,
+  directories: readonly HostSkillDirectory[]
+): Promise<readonly DiscoveredHostSkill[]> {
+  const byRealDirectory = new Map<string, Set<string>>();
+  for (const directory of directories) {
+    if (!existsSync(directory.path)) continue;
+    let entries: Dirent[];
+    try {
+      entries = readdirSync(directory.path, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      if (entry.name.startsWith('.')) continue;
+      const candidate = path.join(directory.path, entry.name);
+      let realSkillDir: string;
+      try {
+        const stat = lstatSync(candidate);
+        if (stat.isSymbolicLink()) {
+          realSkillDir = realpathSync(candidate);
+        } else if (stat.isDirectory()) {
+          realSkillDir = realpathSync(candidate);
+        } else {
+          continue;
+        }
+        if (!statSync(realSkillDir).isDirectory()) continue;
+      } catch {
+        continue;
+      }
+      const sources = byRealDirectory.get(realSkillDir) ?? new Set<string>();
+      sources.add(directory.source);
+      byRealDirectory.set(realSkillDir, sources);
+    }
+  }
+
+  const resources = await catalog.service.listResources({ includeArchived: false });
+  const discovered: DiscoveredHostSkill[] = [];
+  for (const [realSkillDir, sourceSet] of [...byRealDirectory.entries()].sort(([left], [right]) =>
+    left.localeCompare(right, 'en')
+  )) {
+    const key = createHash('sha256').update(realSkillDir).digest('hex').slice(0, 16);
+    const directoryName = path.basename(realSkillDir);
+    const sources = [...sourceSet].sort((left, right) => left.localeCompare(right, 'en'));
+    let files: CollectedFile[];
+    try {
+      files = collectSkillFiles(realSkillDir);
+    } catch (error) {
+      const reason =
+        error instanceof BadSkill ? error.reason : 'skill_directory_unreadable';
+      discovered.push({
+        key,
+        name: directoryName,
+        skillSlug: slugify(directoryName) || `skill-${key.slice(0, 6)}`,
+        description: '',
+        sources,
+        fileCount: 0,
+        totalBytes: 0,
+        packageHash: '',
+        importable: false,
+        skipReason: reason,
+        status: 'new'
+      });
+      continue;
+    }
+    const rootFile = files.find((file) => file.path === 'SKILL.md');
+    if (rootFile === undefined || rootFile.encoding !== 'utf8') {
+      discovered.push({
+        key,
+        name: directoryName,
+        skillSlug: slugify(directoryName) || `skill-${key.slice(0, 6)}`,
+        description: '',
+        sources,
+        fileCount: files.length,
+        totalBytes: files.reduce((sum, file) => sum + file.bytes, 0),
+        packageHash: '',
+        importable: false,
+        skipReason: 'missing_skill_md',
+        status: 'new'
+      });
+      continue;
+    }
+    const rawName = frontmatterName(rootFile.content);
+    const displayName = rawName ?? directoryName;
+    const skillSlug =
+      slugify(displayName) || slugify(directoryName) || `skill-${key.slice(0, 6)}`;
+    const metadata = extractSkillFrontmatterMetadata(rootFile.content, directoryName);
+    const description = metadata.description.trim().slice(0, 4_000);
+    const needsRewrite = rawName === undefined || !SKILL_NAME.test(rawName);
+    const packageFiles = files.map((file) =>
+      needsRewrite && file.path === 'SKILL.md'
+        ? {
+            path: file.path,
+            encoding: file.encoding,
+            content: rewriteFrontmatterName(file.content, skillSlug)
+          }
+        : { path: file.path, encoding: file.encoding, content: file.content }
+    );
+    const packageInput: SkillPackageInput = {
+      format: 'workbench-skill-v1',
+      files: packageFiles
+    };
+    try {
+      const validated = validateSkillPackage(packageInput);
+      const existing = findExistingSkill(
+        resources,
+        skillSlug,
+        displayName,
+        validated.manifest.packageHash
+      );
+      discovered.push({
+        key,
+        name: displayName,
+        skillSlug,
+        description,
+        sources,
+        fileCount: validated.manifest.files.length,
+        totalBytes: validated.manifest.totalBytes,
+        packageHash: validated.manifest.packageHash,
+        importable: true,
+        status: existing.status,
+        ...(existing.existingResourceId === undefined
+          ? {}
+          : { existingResourceId: existing.existingResourceId }),
+        packageInput
+      });
+    } catch {
+      discovered.push({
+        key,
+        name: displayName,
+        skillSlug,
+        description,
+        sources,
+        fileCount: files.length,
+        totalBytes: files.reduce((sum, file) => sum + file.bytes, 0),
+        packageHash: '',
+        importable: false,
+        skipReason: 'skill_package_invalid',
+        status: 'new'
+      });
+    }
+  }
+  return discovered;
+}
+
+function publicDto(skill: DiscoveredHostSkill): DiscoveredHostSkillDto {
+  return {
+    key: skill.key,
+    name: skill.name,
+    skillSlug: skill.skillSlug,
+    description: skill.description,
+    sources: skill.sources,
+    fileCount: skill.fileCount,
+    totalBytes: skill.totalBytes,
+    packageHash: skill.packageHash,
+    importable: skill.importable,
+    ...(skill.skipReason === undefined ? {} : { skipReason: skill.skipReason }),
+    status: skill.status,
+    ...(skill.existingResourceId === undefined
+      ? {}
+      : { existingResourceId: skill.existingResourceId })
+  };
+}
+
+function bodyObject(body: unknown): Record<string, unknown> {
+  if (typeof body !== 'object' || body === null || Array.isArray(body)) {
+    throw new CatalogModuleError('invalid_request', 'Request body must be a JSON object.');
+  }
+  return body as Record<string, unknown>;
+}
+
+function assertKeys(body: Record<string, unknown>, allowed: readonly string[]): void {
+  const set = new Set(allowed);
+  for (const key of Object.keys(body)) {
+    if (!set.has(key)) {
+      throw new CatalogModuleError('invalid_request', `Request contains unknown field '${key}'.`);
+    }
+  }
+}
+
+function stringValue(value: unknown, field: string): string {
+  if (typeof value !== 'string' || value.trim() === '') {
+    throw new CatalogModuleError('invalid_request', `'${field}' must be a non-empty string.`);
+  }
+  return value;
+}
+
+function manageContext(resource: ResourceSummary): {
+  readonly actor: 'local-owner';
+  readonly action: 'manage';
+  readonly roleId?: string;
+} {
+  return {
+    actor: 'local-owner',
+    action: 'manage',
+    ...(resource.ownership?.kind === 'role' ? { roleId: resource.ownership.roleId } : {})
+  };
+}
+
+export function registerSkillImportRoutes(
+  app: FastifyInstance,
+  catalog: CatalogModule,
+  hostSkillDirectories?: readonly HostSkillDirectoryInput[]
+): void {
+  const directories = normalizeHostDirectories(hostSkillDirectories);
+
+  app.get('/api/skills/host-discovered', async () => ({
+    data: (await discoverHostSkills(catalog, directories)).map(publicDto)
+  }));
+
+  app.post('/api/skills/import-host', async (request) => {
+    const body = bodyObject(request.body);
+    assertKeys(body, ['keys', 'roleId']);
+    const rawKeys = body.keys;
+    if (!Array.isArray(rawKeys) || rawKeys.length < 1 || rawKeys.length > 100) {
+      throw new CatalogModuleError('invalid_request', "'keys' must contain 1-100 non-empty keys.");
+    }
+    const keys: string[] = [];
+    for (const raw of rawKeys) {
+      const key = stringValue(raw, 'keys[]');
+      if (!keys.includes(key)) keys.push(key);
+    }
+    const roleId =
+      body.roleId === undefined ? undefined : stringValue(body.roleId, 'roleId');
+    if (roleId !== undefined && !UUID.test(roleId)) {
+      throw new CatalogModuleError('invalid_request', "'roleId' must be a UUID.");
+    }
+
+    const discovered = await discoverHostSkills(catalog, directories);
+    const byKey = new Map(discovered.map((skill) => [skill.key, skill]));
+    const selected: DiscoveredHostSkill[] = [];
+    for (const key of keys) {
+      const skill = byKey.get(key);
+      if (skill === undefined) {
+        throw new CatalogModuleError('invalid_request', `Host skill '${key}' was not found.`);
+      }
+      if (!skill.importable || skill.packageInput === undefined) {
+        throw new CatalogModuleError(
+          'invalid_request',
+          `Host skill '${skill.name}' cannot be imported (${skill.skipReason ?? 'invalid'}).`
+        );
+      }
+      selected.push(skill);
+    }
+
+    const imported: ResourceSummary[] = [];
+    for (const skill of selected) {
+      const packageInput = skill.packageInput;
+      if (packageInput === undefined) {
+        throw new CatalogModuleError('invalid_request', 'The selected host skill is not importable.');
+      }
+      let summary: ResourceSummary;
+      if (skill.status === 'already_up_to_date' && skill.existingResourceId !== undefined) {
+        summary = await catalog.service.getResource({
+          resourceId: skill.existingResourceId
+        });
+        imported.push(summary);
+        continue;
+      }
+      if (skill.status === 'update_available' && skill.existingResourceId !== undefined) {
+        summary = await catalog.service.getResource({
+          resourceId: skill.existingResourceId
+        });
+        if (summary.description !== skill.description) {
+          summary = await catalog.service.updateResource(summary.resourceId, summary.revision, {
+            description: skill.description
+          });
+        }
+        const saved = await catalog.service.saveResourcePackage(
+          summary.resourceId,
+          summary.revision,
+          manageContext(summary),
+          packageInput
+        );
+        imported.push(saved);
+        continue;
+      }
+      const created = await catalog.service.createResource({
+        kind: 'skill',
+        name: skill.name,
+        description: skill.description,
+        ownership: { kind: 'shared' },
+        configuration: {
+          importedFromHost: true,
+          skillSlug: skill.skillSlug,
+          sources: skill.sources
+        }
+      });
+      const saved = await catalog.service.saveResourcePackage(
+        created.resourceId,
+        created.revision,
+        manageContext(created),
+        packageInput
+      );
+      imported.push(saved);
+    }
+
+    let updatedRole: RoleSummary | undefined;
+    if (roleId !== undefined) {
+      const role = await catalog.service.getRole({ roleId });
+      const byResourceId = new Map<string, { readonly resourceId: string; readonly revision: number }>();
+      for (const ref of role.resources) {
+        const previous = byResourceId.get(ref.resourceId);
+        if (previous === undefined || ref.revision > previous.revision) {
+          byResourceId.set(ref.resourceId, ref);
+        }
+      }
+      for (const resource of imported) {
+        const previous = byResourceId.get(resource.resourceId);
+        if (previous === undefined || resource.revision >= previous.revision) {
+          byResourceId.set(resource.resourceId, {
+            resourceId: resource.resourceId,
+            revision: resource.revision
+          });
+        }
+      }
+      updatedRole = await catalog.service.updateRole(roleId, role.revision, {
+        resources: [...byResourceId.values()]
+      });
+    }
+
+    return {
+      data: {
+        imported,
+        ...(updatedRole === undefined ? {} : { role: updatedRole })
+      }
+    };
+  });
+}

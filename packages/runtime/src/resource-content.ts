@@ -305,14 +305,27 @@ function parseFrontmatter(source: string): Record<string, unknown> {
   walk(doc.contents, 0);
   const value = doc.toJS({ maxAliasCount: 0, mapAsMap: false }) as unknown;
   if (!isRecord(value)) invalid('frontmatter must be a mapping');
-  const allowed = new Set(['name', 'description', 'license', 'compatibility', 'metadata', 'allowed-tools']);
+  const allowed = new Set([
+    'name',
+    'description',
+    'license',
+    'compatibility',
+    'metadata',
+    'allowed-tools',
+    'version',
+    'id',
+    'argument-hint',
+    'disable-model-invocation',
+    'user-invocable',
+    'commands'
+  ]);
   for (const key of Object.keys(value)) {
     if (!allowed.has(key)) invalid(`unknown frontmatter field '${key}'`);
   }
   const name = value.name;
   if (typeof name !== 'string' || !SKILL_NAME.test(name)) invalid('frontmatter name is invalid');
   const description = value.description;
-  if (typeof description !== 'string' || description.trim() === '' || description.length > 1024) {
+  if (typeof description !== 'string' || description.trim() === '' || description.length > 4096) {
     invalid('frontmatter description is invalid');
   }
   if (value.license !== undefined && typeof value.license !== 'string') invalid('license must be a string');
@@ -321,6 +334,36 @@ function parseFrontmatter(source: string): Record<string, unknown> {
   }
   if (value['allowed-tools'] !== undefined && typeof value['allowed-tools'] !== 'string') {
     invalid('allowed-tools must be a string');
+  }
+  if (
+    value.version !== undefined &&
+    typeof value.version !== 'string' &&
+    typeof value.version !== 'number'
+  ) {
+    invalid('version must be a string or number');
+  }
+  if (value.id !== undefined && typeof value.id !== 'string') invalid('id must be a string');
+  if (value['argument-hint'] !== undefined && typeof value['argument-hint'] !== 'string') {
+    invalid('argument-hint must be a string');
+  }
+  if (
+    value['disable-model-invocation'] !== undefined &&
+    typeof value['disable-model-invocation'] !== 'boolean'
+  ) {
+    invalid('disable-model-invocation must be a boolean');
+  }
+  if (value['user-invocable'] !== undefined && typeof value['user-invocable'] !== 'boolean') {
+    invalid('user-invocable must be a boolean');
+  }
+  if (value.commands !== undefined) {
+    const commands = value.commands;
+    if (Array.isArray(commands)) {
+      if (!commands.every((item) => typeof item === 'string')) {
+        invalid('commands must be a string array or mapping');
+      }
+    } else if (!isRecord(commands)) {
+      invalid('commands must be a string array or mapping');
+    }
   }
   if (value.metadata !== undefined) {
     if (!isRecord(value.metadata)) invalid('metadata must be a mapping');

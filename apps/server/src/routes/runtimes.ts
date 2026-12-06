@@ -6,6 +6,7 @@ import type { LoginHostLauncher } from '../login-host.js';
 
 import {
   RuntimeModuleError,
+  listRuntimeBrandIcons,
   type ModelSelection,
   type RuntimeAuthSource,
   type RuntimeInstallation,
@@ -139,6 +140,10 @@ export function registerRuntimeRoutes(
   // path or executable, does not probe versions, and never registers anything.
   app.get('/api/runtime-discovery', async () => ({
     data: await runtime.discovery.discover()
+  }));
+
+  app.get('/api/runtime-brands', async () => ({
+    data: listRuntimeBrandIcons()
   }));
 
   app.post('/api/runtimes/sync', async (request) => {
@@ -710,6 +715,7 @@ export function runtimeErrorStatus(error: RuntimeModuleError): number {
       return 404;
     case 'invalid_executable_path':
     case 'invalid_request':
+    case 'invalid_mcp_json':
     case 'invalid_runtime_id':
     case 'invalid_input':
     case 'invalid_sequence':

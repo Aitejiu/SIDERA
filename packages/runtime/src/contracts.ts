@@ -25,12 +25,17 @@ export interface CapabilitySupport {
 }
 
 export interface RuntimeBrandInfo {
+  /** Runtime kind key when this object comes from the offline brand dictionary. */
+  readonly kind?: string;
   readonly name: string;
   readonly icon: string | null;
   readonly icons?: {
     readonly light: string;
     readonly dark: string;
   };
+  /** Resolved light/dark data URIs in the offline brand dictionary. */
+  readonly light?: string;
+  readonly dark?: string;
 }
 
 export interface RuntimeDescriptor {

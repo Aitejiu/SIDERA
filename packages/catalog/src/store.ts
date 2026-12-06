@@ -36,6 +36,7 @@ export interface RoleFields {
   readonly model?: ModelSelection;
   readonly thinking?: ThinkingSelection;
   readonly permissionMode?: ExecutionPermissionMode;
+  readonly avatar?: string;
   readonly resources: readonly ResourceRef[];
 }
 
@@ -156,6 +157,9 @@ function roleFromRow(row: JoinedRow): RoleRecord {
     ...(isExecutionPermissionMode(row.permission_mode)
       ? { permissionMode: row.permission_mode }
       : {}),
+    ...(optionalString(row.avatar) === undefined
+      ? {}
+      : { avatar: optionalString(row.avatar) }),
     resources: parseJson<ResourceRef[]>(row.resources_json, []),
     createdAt: String(row.head_created_at),
     updatedAt: String(row.head_updated_at),
@@ -319,8 +323,8 @@ export class CatalogStore {
         .prepare(
           `INSERT INTO catalog_role_revisions
            (role_id, revision, name, description, instructions, runtime_config_id,
-            model_json, thinking_json, permission_mode, resources_json, created_at)
-           VALUES (?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+            model_json, thinking_json, permission_mode, avatar, resources_json, created_at)
+           VALUES (?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         )
         .run(
           roleId,
@@ -331,6 +335,7 @@ export class CatalogStore {
           fields.model === undefined ? null : JSON.stringify(fields.model),
           fields.thinking === undefined ? null : JSON.stringify(fields.thinking),
           fields.permissionMode ?? null,
+          fields.avatar ?? null,
           JSON.stringify(fields.resources),
           now
         );
@@ -354,8 +359,8 @@ export class CatalogStore {
         .prepare(
           `INSERT INTO catalog_role_revisions
            (role_id, revision, name, description, instructions, runtime_config_id,
-            model_json, thinking_json, permission_mode, resources_json, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+            model_json, thinking_json, permission_mode, avatar, resources_json, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         )
         .run(
           roleId,
@@ -367,6 +372,7 @@ export class CatalogStore {
           fields.model === undefined ? null : JSON.stringify(fields.model),
           fields.thinking === undefined ? null : JSON.stringify(fields.thinking),
           fields.permissionMode ?? null,
+          fields.avatar ?? null,
           JSON.stringify(fields.resources),
           now
         );

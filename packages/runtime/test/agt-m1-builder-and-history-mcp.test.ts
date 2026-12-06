@@ -322,7 +322,7 @@ describe('AGT-M1 runtime handoff history MCP and full-CLI builder_readonly', () 
     }
   });
 
-  it('fails closed when mounted role skills cannot use loopback HTTP MCP', async () => {
+  it('degrades UTF-8 mounted skills inline when live MCP credentials are refused, and fails closed for binary skills', async () => {
     const root = temporaryDirectory('workbench-agt-m1-skill-failclosed-');
     dirs.push(root);
     const ws = workspace(root, 'workspace');
@@ -342,26 +342,36 @@ describe('AGT-M1 runtime handoff history MCP and full-CLI builder_readonly', () 
       'description: "Verify the release."',
       '---',
       '',
-      'body'
+      'INLINE_BODY'
     ].join('\n');
     const validatedSkill = validateSkillPackage({
       format: 'workbench-skill-v1',
       files: [{ path: 'SKILL.md', encoding: 'utf8', content: skillBody }]
     });
+    const validatedBinarySkill = validateSkillPackage({
+      format: 'workbench-skill-v1',
+      files: [
+        { path: 'SKILL.md', encoding: 'utf8', content: skillBody.replace('release-checklist', 'binary-skill') },
+        { path: 'image.png', encoding: 'base64', content: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Y9Z4o8AAAAASUVORK5CYII=' }
+      ]
+    });
     const resourceReader: RuntimeResourceReader = {
       async read(_ctx, selection) {
         return {
-          skills: selection.skills.map((pin) => ({
-            pin,
-            package: {
-              format: 'workbench-skill-v1',
-              files: validatedSkill.files.map((file) => ({
-                path: file.path,
-                encoding: 'utf8' as const,
-                content: file.content
-              }))
-            }
-          })),
+          skills: selection.skills.map((pin) => {
+            const pkg = pin.name === 'binary-skill' ? validatedBinarySkill : validatedSkill;
+            return {
+              pin,
+              package: {
+                format: 'workbench-skill-v1',
+                files: pkg.files.map((file) => ({
+                  path: file.path,
+                  encoding: file.encoding,
+                  content: file.content
+                }))
+              }
+            };
+          }),
           mcp: []
         };
       }
@@ -401,10 +411,46 @@ describe('AGT-M1 runtime handoff history MCP and full-CLI builder_readonly', () 
         }
       });
       refuseCredentials = true;
+      await runtime.nativeSessions.createSession({ preparationId: prepared.preparationId });
+      const opened = harness.openedSessions.at(-1)!;
+      expect(opened.options.appendSystemPrompt).toContain(
+        '<workbench_mounted_skill name="release-checklist">'
+      );
+      expect(opened.options.appendSystemPrompt).toContain('INLINE_BODY');
+      expect(
+        opened.options.mcpServers?.some(
+          (server) => server.name === WORKBENCH_SKILLS_MCP_SERVER_NAME
+        ) ?? false
+      ).toBe(false);
+
+      const binaryPrepared = await (async () => {
+        refuseCredentials = false;
+        return runtime.nativeSessions.prepare({
+          runtimeId: codex.runtimeId,
+          scopeId: SCOPE_ID,
+          workspaceDirectory: ws,
+          settings: {
+            roleRevision: 1,
+            scopeId: SCOPE_ID,
+            authSource: 'native_current',
+            model: { providerId: 'synthetic', modelId: 'model-1' },
+            instructions: [],
+            skills: [
+              {
+                name: 'binary-skill',
+                resourceId: randomUUID(),
+                revision: 1,
+                digest: validatedBinarySkill.manifest.packageHash
+              }
+            ],
+            mcp: []
+          }
+        });
+      })();
+      refuseCredentials = true;
       await expect(
-        runtime.nativeSessions.createSession({ preparationId: prepared.preparationId })
+        runtime.nativeSessions.createSession({ preparationId: binaryPrepared.preparationId })
       ).rejects.toMatchObject({ reasonCode: 'skills_unsupported' });
-      expect(harness.openedSessions).toHaveLength(0);
     } finally {
       await runtime.close();
       db.close();
