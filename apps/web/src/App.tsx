@@ -2170,6 +2170,7 @@ export function App() {
             onOpenChat={handleOpenChat}
             onChatWithRole={handleChatWithRole}
             onRoleChanged={handleRoleChanged}
+            onRoleCreated={handleRoleCreated}
             onConfigChanged={handleConfigChanged}
             onOpenConnections={handleOpenConnections}
             onOpenMemoryConnections={handleOpenMemoryConnections}

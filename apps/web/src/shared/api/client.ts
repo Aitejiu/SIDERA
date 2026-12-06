@@ -840,6 +840,16 @@ export const chatApi = {
     ),
   createResource: (draft: ResourceDraftInput) =>
     request<ResourceSummary>('/api/resources', { method: 'POST' }, draft),
+  updateResource: (
+    resourceId: string,
+    expectedRevision: number,
+    draft: ResourceDraftInput
+  ) =>
+    request<ResourceSummary>(
+      `/api/resources/${encodeURIComponent(resourceId)}`,
+      { method: 'PATCH' },
+      { expectedRevision, ...draft }
+    ),
   getResource: (resourceId: string, revision?: number, signal?: AbortSignal) =>
     request<ResourceSummary>(
       `/api/resources/${encodeURIComponent(resourceId)}${revision === undefined ? '' : `?revision=${revision}`}`,

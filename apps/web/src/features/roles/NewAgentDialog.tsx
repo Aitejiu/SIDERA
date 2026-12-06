@@ -60,9 +60,9 @@ function draftFromTemplate(
   template: RoleSummary | null | undefined,
   configs: readonly RuntimeConfigSummary[],
   resources: readonly ResourceSummary[]
-): { readonly draft: AgentCreateDraft; readonly resourceRefs: readonly ResourceRef[] } {
+): { readonly draft: AgentCreateDraft; readonly nonSkillRefs: readonly ResourceRef[] } {
   if (template === null || template === undefined) {
-    return { draft: EMPTY_AGENT_DRAFT, resourceRefs: [] };
+    return { draft: EMPTY_AGENT_DRAFT, nonSkillRefs: [] };
   }
   const config = configs.find(
     (item) => item.runtimeConfigId === template.runtimeConfigId
@@ -73,12 +73,19 @@ function draftFromTemplate(
     config?.thinking?.variant ??
     config?.nativeDefaults?.thinking?.variant ??
     '';
-  const skillIds = template.resources
-    .filter((ref) => {
-      const resource = resources.find((item) => item.resourceId === ref.resourceId);
-      return resource === undefined || resource.kind === 'skill';
-    })
-    .map((ref) => ref.resourceId);
+  const skillIds: string[] = [];
+  const nonSkillRefs: ResourceRef[] = [];
+  for (const ref of template.resources) {
+    const resource = resources.find((item) => item.resourceId === ref.resourceId);
+    if (resource === undefined) continue;
+    // Never clone another role's private resource: ownership must be shared.
+    if (resource.ownership?.kind === 'role') continue;
+    if (resource.kind === 'skill') {
+      skillIds.push(resource.resourceId);
+    } else if (!resource.archived) {
+      nonSkillRefs.push({ resourceId: ref.resourceId, revision: ref.revision });
+    }
+  }
   return {
     draft: {
       name: `${template.name || '智能体'} 副本`,
@@ -91,7 +98,7 @@ function draftFromTemplate(
       effort,
       skillIds
     },
-    resourceRefs: [...template.resources]
+    nonSkillRefs
   };
 }
 
@@ -122,7 +129,7 @@ export function NewAgentDialog({
     []
   );
   const [draft, setDraft] = useState<AgentCreateDraft>(initial.draft);
-  const [templateRefs] = useState<readonly ResourceRef[]>(initial.resourceRefs);
+  const [templateNonSkillRefs] = useState<readonly ResourceRef[]>(initial.nonSkillRefs);
   const [mode, setMode] = useState<CreateMode>('quick');
   const [localStatuses, setLocalStatuses] = useState<
     Readonly<Record<string, RuntimeNativeStatus>>
@@ -146,6 +153,18 @@ export function NewAgentDialog({
     return () => {
       mountedRef.current = false;
     };
+  }, []);
+
+  useEffect(() => {
+    const savedConfigId = readCreateAgentSave()?.createdConfigId;
+    if (savedConfigId === null || savedConfigId === undefined) return;
+    if (createdConfigRef.current !== null) return;
+    void chatApi
+      .getRuntimeConfig(savedConfigId)
+      .then((config) => {
+        if (mountedRef.current) createdConfigRef.current = config;
+      })
+      .catch(() => undefined);
   }, []);
 
   const statuses = useMemo(
@@ -309,8 +328,8 @@ export function NewAgentDialog({
                 : { providerId: picked.providerId, modelId: picked.model.modelId };
             })()
           : null;
-    if (chosenModel === null) {
-      setError('还没有可用的模型；请完成登录或重新检查模型目录。');
+    if (startChat && chosenModel === null) {
+      setError('还没有可用模型；可以先点「仅创建」，稍后补齐登录与模型。');
       return;
     }
     const token = beginObjectSave(CREATE_AGENT_TASK_KEY);
@@ -325,9 +344,9 @@ export function NewAgentDialog({
           name: draft.name.trim(),
           description: draft.description.trim(),
           runtimeId: runtime.runtimeId,
-          model: chosenModel,
+          ...(chosenModel === null ? {} : { model: chosenModel }),
           authSource: 'native_current',
-          ...(draft.effort.trim() === ''
+          ...(draft.effort.trim() === '' || chosenModel === null
             ? {}
             : { thinking: { variant: draft.effort.trim() } })
         });
@@ -342,7 +361,7 @@ export function NewAgentDialog({
           revision: resource.revision
         }));
       const mergedRefs = new Map<string, ResourceRef>();
-      for (const ref of [...templateRefs, ...skillRefs]) {
+      for (const ref of [...templateNonSkillRefs, ...skillRefs]) {
         const current = mergedRefs.get(ref.resourceId);
         if (current === undefined || ref.revision > current.revision) {
           mergedRefs.set(ref.resourceId, ref);
@@ -391,8 +410,10 @@ export function NewAgentDialog({
   const readyModel =
     draft.modelId !== '' ||
     (selectedStatus !== undefined && selectedStatus.models.length > 0);
-  const readyToCreate =
-    draft.name.trim() !== '' && draft.runtimeId !== '' && readyModel && writeUncertain === null;
+  const readyBase =
+    draft.name.trim() !== '' && draft.runtimeId !== '' && writeUncertain === null;
+  const readyToCreate = readyBase;
+  const readyToChat = readyBase && readyModel;
 
   return (
     <Dialog
@@ -426,7 +447,8 @@ export function NewAgentDialog({
           <button
             type="button"
             className="primary-button"
-            disabled={busy || !readyToCreate}
+            disabled={busy || !readyToChat}
+            title={readyBase && !readyModel ? '需要可用的模型才能直接开始对话；可先仅创建' : undefined}
             onClick={() => void submit(true)}
           >
             {busy ? '正在创建…' : '创建并开始对话'}
@@ -497,6 +519,18 @@ export function NewAgentDialog({
           {writeUncertain === 'config'
             ? '运行配置写入结果未确认；请先核对运行配置目录，再以新意图重试。'
             : '角色写入结果未确认；运行配置已创建并会复用，但角色不能自动重建。'}
+          <button
+            type="button"
+            className="quiet-button"
+            onClick={() => {
+              clearCreateAgentSession();
+              createdConfigRef.current = null;
+              setWriteUncertain(null);
+              setError(null);
+            }}
+          >
+            我已核对目录，重新开始创建
+          </button>
         </p>
       ) : null}
       <p className="config-footnote">

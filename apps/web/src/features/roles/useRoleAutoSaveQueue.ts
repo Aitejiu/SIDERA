@@ -141,11 +141,12 @@ export function useRoleAutoSaveQueue({
   const roleRef = useRef<RoleSummary>(initialRole);
   const baseRef = useRef<RoleSummary>(initialRole);
   const pendingRef = useRef<QueueOperation>(EMPTY_OPERATION);
+  const inFlightOpRef = useRef<QueueOperation>(EMPTY_OPERATION);
+  const failedOpRef = useRef<QueueOperation>(EMPTY_OPERATION);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const inFlightRef = useRef(false);
   const drainPromiseRef = useRef<Promise<RoleSummary | null> | null>(null);
   const mountedRef = useRef(true);
-  const flushWaitersRef = useRef<Array<(role: RoleSummary | null) => void>>([]);
   const debounceRef = useRef(debounceMs);
   debounceRef.current = debounceMs;
   const configsRef = useRef(configs);
@@ -172,11 +173,14 @@ export function useRoleAutoSaveQueue({
     setErrorMessage(message ?? null);
   }, []);
 
-  const resolveFlushWaiters = useCallback((value: RoleSummary | null) => {
-    const waiters = flushWaitersRef.current;
-    flushWaitersRef.current = [];
-    for (const waiter of waiters) waiter(value);
-  }, []);
+  const optimisticFromBase = useCallback(
+    (): RoleSummary =>
+      applyOperation(
+        applyOperation(baseRef.current, inFlightOpRef.current),
+        pendingRef.current
+      ),
+    []
+  );
 
   const runDrain = useCallback(async (): Promise<RoleSummary | null> => {
     if (inFlightRef.current) {
@@ -187,7 +191,6 @@ export function useRoleAutoSaveQueue({
       timerRef.current = null;
     }
     if (!hasWork(pendingRef.current)) {
-      resolveFlushWaiters(baseRef.current);
       return baseRef.current;
     }
     inFlightRef.current = true;
@@ -196,6 +199,7 @@ export function useRoleAutoSaveQueue({
       while (hasWork(pendingRef.current)) {
         const operation = pendingRef.current;
         pendingRef.current = EMPTY_OPERATION;
+        inFlightOpRef.current = operation;
         settleStatus('saving');
         let retried = false;
         for (;;) {
@@ -206,9 +210,10 @@ export function useRoleAutoSaveQueue({
               draftFrom(baseRef.current, operation)
             );
             baseRef.current = response;
+            inFlightOpRef.current = EMPTY_OPERATION;
+            failedOpRef.current = EMPTY_OPERATION;
             onRoleChangedRef.current?.(response);
-            const optimistic = applyOperation(response, pendingRef.current);
-            updateLocal(optimistic);
+            updateLocal(optimisticFromBase());
             settleStatus('saved', null);
             break;
           } catch (error) {
@@ -223,6 +228,11 @@ export function useRoleAutoSaveQueue({
                 continue;
               } catch (reloadError) {
                 failed = true;
+                inFlightOpRef.current = EMPTY_OPERATION;
+                failedOpRef.current = mergeOperations(
+                  operation,
+                  failedOpRef.current
+                );
                 settleStatus(
                   'error',
                   `保存冲突后读取最新智能体失败：${
@@ -233,6 +243,8 @@ export function useRoleAutoSaveQueue({
               }
             }
             failed = true;
+            inFlightOpRef.current = EMPTY_OPERATION;
+            failedOpRef.current = mergeOperations(operation, failedOpRef.current);
             settleStatus(
               'error',
               error instanceof Error ? error.message : String(error)
@@ -245,12 +257,9 @@ export function useRoleAutoSaveQueue({
       if (failed) {
         // Roll back the failed fields to the last server-confirmed role while
         // keeping any later queued edits that were never submitted.
-        const rolledBack = applyOperation(baseRef.current, pendingRef.current);
-        updateLocal(rolledBack);
-        resolveFlushWaiters(null);
+        updateLocal(optimisticFromBase());
         return null;
       }
-      resolveFlushWaiters(baseRef.current);
       return baseRef.current;
     })();
     drainPromiseRef.current = promise;
@@ -260,7 +269,7 @@ export function useRoleAutoSaveQueue({
       inFlightRef.current = false;
       drainPromiseRef.current = null;
     }
-  }, [resolveFlushWaiters, settleStatus, updateLocal]);
+  }, [optimisticFromBase, settleStatus, updateLocal]);
 
   const scheduleDrain = useCallback(
     (immediate: boolean) => {
@@ -282,13 +291,17 @@ export function useRoleAutoSaveQueue({
 
   const enqueue = useCallback(
     (operation: QueueOperation, options?: RolePatchOptions) => {
-      pendingRef.current = mergeOperations(pendingRef.current, operation);
-      const optimistic = applyOperation(roleRef.current, operation);
-      updateLocal(optimistic);
+      let pending = pendingRef.current;
+      if (hasWork(failedOpRef.current)) {
+        pending = mergeOperations(failedOpRef.current, pending);
+        failedOpRef.current = EMPTY_OPERATION;
+      }
+      pendingRef.current = mergeOperations(pending, operation);
+      updateLocal(optimisticFromBase());
       settleStatus('saving', null);
       scheduleDrain(options?.immediate === true);
     },
-    [scheduleDrain, settleStatus, updateLocal]
+    [optimisticFromBase, scheduleDrain, settleStatus, updateLocal]
   );
 
   const patch = useCallback(
@@ -375,6 +388,14 @@ export function useRoleAutoSaveQueue({
       clearTimeout(timerRef.current);
       timerRef.current = null;
     }
+    if (hasWork(failedOpRef.current)) {
+      pendingRef.current = mergeOperations(
+        failedOpRef.current,
+        pendingRef.current
+      );
+      failedOpRef.current = EMPTY_OPERATION;
+      updateLocal(optimisticFromBase());
+    }
     if (!hasWork(pendingRef.current) && !inFlightRef.current) {
       return baseRef.current;
     }
@@ -382,25 +403,30 @@ export function useRoleAutoSaveQueue({
       return drainPromiseRef.current;
     }
     return runDrain();
-  }, [runDrain]);
+  }, [optimisticFromBase, runDrain, updateLocal]);
 
   const retry = useCallback(() => {
+    if (!hasWork(failedOpRef.current) && !hasWork(pendingRef.current)) {
+      return;
+    }
+    if (hasWork(failedOpRef.current)) {
+      pendingRef.current = mergeOperations(
+        failedOpRef.current,
+        pendingRef.current
+      );
+      failedOpRef.current = EMPTY_OPERATION;
+      updateLocal(optimisticFromBase());
+    }
     settleStatus('saving', null);
     void runDrain();
-  }, [runDrain, settleStatus]);
+  }, [optimisticFromBase, runDrain, settleStatus, updateLocal]);
 
   const adoptRole = useCallback(
     (next: RoleSummary) => {
-      if (inFlightRef.current || hasWork(pendingRef.current)) {
-        baseRef.current = next;
-        const optimistic = applyOperation(next, pendingRef.current);
-        updateLocal(optimistic);
-        return;
-      }
       baseRef.current = next;
-      updateLocal(next);
+      updateLocal(optimisticFromBase());
     },
-    [updateLocal]
+    [optimisticFromBase, updateLocal]
   );
 
   useEffect(() => {

@@ -983,6 +983,22 @@ export function collectRuntimeHandoffs(
   return result.sort((left, right) => left.sequence - right.sequence);
 }
 
+export interface RuntimeHandoffPlacement {
+  readonly beforeInput: ReadonlyMap<string, readonly RuntimeHandoffInfo[]>;
+  readonly trailing: readonly RuntimeHandoffInfo[];
+  readonly count: number;
+}
+
+export function placeRuntimeHandoffs(
+  turns: readonly { readonly input: ChatInput }[],
+  records: readonly ChatRecord[],
+  chatId: string
+): RuntimeHandoffPlacement {
+  const entries = collectRuntimeHandoffs(records, chatId);
+  const placed = anchorInterstitialEntries(turns, records, chatId, entries);
+  return { ...placed, count: entries.length };
+}
+
 /**
  * Exact `chat.role_switched` projection for read-only reconciliation. A target
  * roleId match alone is never accepted: the operation id, chat, both role ids

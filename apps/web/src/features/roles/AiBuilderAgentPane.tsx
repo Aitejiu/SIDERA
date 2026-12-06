@@ -222,6 +222,10 @@ export function AiBuilderAgentPane({
       draftRef.current.runtimeId === ''
         ? undefined
         : runtimes.find((runtime) => runtime.runtimeId === draftRef.current.runtimeId);
+    const supportsSkills =
+      targetRuntime === undefined ||
+      (targetRuntime.capabilities.resources?.status === 'supported' &&
+        targetRuntime.capabilities.resources.constraints?.appendSystemPromptRefused !== true);
     try {
       const receipt = await chatApi.startAgentBuilderTurn({
         sessionId: sessionIdRef.current,
@@ -248,7 +252,7 @@ export function AiBuilderAgentPane({
                 ...(draftRef.current.modelId === ''
                   ? {}
                   : { modelId: draftRef.current.modelId }),
-                supportsSkills: draftRef.current.skillIds.length > 0
+                supportsSkills
               }
             }),
         ...(nativeSessionRef.current === null

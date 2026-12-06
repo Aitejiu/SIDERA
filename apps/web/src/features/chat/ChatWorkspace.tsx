@@ -137,10 +137,12 @@ import {
   placeCompactedEntries,
   placeContextBoundaries,
   placeLocalCommands,
+  placeRuntimeHandoffs,
   type ChatTurn,
   type CompactedEntry,
   type ContextBoundaryEntry,
-  type LocalCommandEntry
+  type LocalCommandEntry,
+  type RuntimeHandoffInfo
 } from './chatRecords.js';
 import {
   hasLaterSuccessfulDirectoryChange,
@@ -884,6 +886,33 @@ function CompactedDivider({ entry }: { readonly entry: CompactedEntry }) {
   );
 }
 
+function RuntimeHandoffDivider({
+  entry,
+  runtimes
+}: {
+  readonly entry: RuntimeHandoffInfo;
+  readonly runtimes: readonly RuntimeInstallation[];
+}) {
+  const target =
+    entry.toRuntimeId === undefined
+      ? undefined
+      : runtimes.find((runtime) => runtime.runtimeId === entry.toRuntimeId);
+  const label =
+    entry.reason === 'native_session_lost'
+      ? '原 CLI 会话缓存已过期，已从工作台历史自动恢复上下文'
+      : `已切换至 ${
+          target === undefined
+            ? '新的运行环境'
+            : runtimeDisplayName(target.kind, target.brand)
+        } · 已自动衔接前序对话`;
+  return (
+    <div className="chat-runtime-handoff" role="separator" aria-label={label}>
+      <span>{label}</span>
+    </div>
+  );
+}
+
+
 function LocalCommandCard({ entry }: { readonly entry: LocalCommandEntry }) {
   const name = entry.command === 'help' ? '/help' : '/status';
   return (
@@ -1426,6 +1455,10 @@ function ChatMessages({
     () => placeCompactedEntries(turns, records, chatId),
     [turns, records, chatId]
   );
+  const handoffPlacement = useMemo(
+    () => placeRuntimeHandoffs(turns, records, chatId),
+    [turns, records, chatId]
+  );
   const localCommandCount = useMemo(
     () =>
       localPlacement.trailing.length +
@@ -1511,7 +1544,8 @@ function ChatMessages({
         {turns.length === 0 &&
         localCommandCount === 0 &&
         contextBoundaryPlacement.count === 0 &&
-        compactedPlacement.count === 0 ? (
+        compactedPlacement.count === 0 &&
+        handoffPlacement.count === 0 ? (
           <div className="chat-welcome">
             <div className="chat-welcome__brand" aria-hidden="true">
               {activeRuntime ? (
@@ -1637,6 +1671,8 @@ function ChatMessages({
             contextBoundaryPlacement.beforeInput.get(turn.input.inputId) ?? [];
           const beforeCompacted =
             compactedPlacement.beforeInput.get(turn.input.inputId) ?? [];
+          const beforeHandoffs =
+            handoffPlacement.beforeInput.get(turn.input.inputId) ?? [];
           const beforeRows = [
             ...beforeCommands.map((entry) => ({
               kind: 'local' as const,
@@ -1650,6 +1686,11 @@ function ChatMessages({
             })),
             ...beforeCompacted.map((entry) => ({
               kind: 'compacted' as const,
+              sequence: entry.sequence,
+              entry
+            })),
+            ...beforeHandoffs.map((entry) => ({
+              kind: 'handoff' as const,
               sequence: entry.sequence,
               entry
             }))
@@ -1667,6 +1708,12 @@ function ChatMessages({
                       <LocalCommandCard entry={row.entry} key={row.sequence} />
                     ) : row.kind === 'boundary' ? (
                       <ContextBoundaryCard entry={row.entry} key={row.sequence} />
+                    ) : row.kind === 'handoff' ? (
+                      <RuntimeHandoffDivider
+                        entry={row.entry}
+                        runtimes={runtimes}
+                        key={row.sequence}
+                      />
                     ) : (
                       <CompactedDivider entry={row.entry} key={row.sequence} />
                     )
@@ -2091,7 +2138,8 @@ function ChatMessages({
 
         {localPlacement.trailing.length > 0 ||
         contextBoundaryPlacement.trailing.length > 0 ||
-        compactedPlacement.trailing.length > 0 ? (
+        compactedPlacement.trailing.length > 0 ||
+        handoffPlacement.trailing.length > 0 ? (
           <div
             className="chat-interstitials"
             role="group"
@@ -2112,6 +2160,11 @@ function ChatMessages({
                 kind: 'compacted' as const,
                 sequence: entry.sequence,
                 entry
+              })),
+              ...handoffPlacement.trailing.map((entry) => ({
+                kind: 'handoff' as const,
+                sequence: entry.sequence,
+                entry
               }))
             ]
               .sort((left, right) => left.sequence - right.sequence)
@@ -2120,6 +2173,12 @@ function ChatMessages({
                   <LocalCommandCard entry={row.entry} key={row.sequence} />
                 ) : row.kind === 'boundary' ? (
                   <ContextBoundaryCard entry={row.entry} key={row.sequence} />
+                ) : row.kind === 'handoff' ? (
+                  <RuntimeHandoffDivider
+                    entry={row.entry}
+                    runtimes={runtimes}
+                    key={row.sequence}
+                  />
                 ) : (
                   <CompactedDivider entry={row.entry} key={row.sequence} />
                 )
@@ -2621,7 +2680,6 @@ function ChatWorkspaceSession({
     readonly chatId: string;
     readonly revision: number;
     readonly fromRoleId: string;
-    readonly runtimeId: string;
   } | null>(null);
   const roleSwitchTargetSnapshotRef = useRef<{
     readonly roleId: string;
@@ -6430,8 +6488,7 @@ function ChatWorkspaceSession({
       roleSwitchOpenSnapshotRef.current = {
         chatId: current.chatId,
         revision: current.revision,
-        fromRoleId: current.roleId,
-        runtimeId: eligibility.currentRuntimeId ?? ''
+        fromRoleId: current.roleId
       };
       roleSwitchTargetSnapshotRef.current = null;
       dispose();
@@ -6497,8 +6554,7 @@ function ChatWorkspaceSession({
     }
     if (
       target.roleId !== targetSnapshot.roleId ||
-      target.revision !== targetSnapshot.revision ||
-      snapshot.runtimeId === ''
+      target.revision !== targetSnapshot.revision
     ) {
       setRoleSwitchError('目标智能体在面板打开后已变化；请重新选择，未发送请求。');
       return;
@@ -6506,11 +6562,8 @@ function ChatWorkspaceSession({
     const targetConfig = configs.find(
       (candidate) => candidate.runtimeConfigId === target.runtimeConfigId
     );
-    if (
-      targetConfig?.runtimeId !== snapshot.runtimeId ||
-      targetSnapshot.runtimeId !== snapshot.runtimeId
-    ) {
-      setRoleSwitchError('目标智能体不再使用同一运行安装；未发送请求。');
+    if (!targetConfig?.runtimeId || targetConfig.runtimeId !== targetSnapshot.runtimeId) {
+      setRoleSwitchError('目标智能体的运行环境在面板打开后已变化；请重新选择，未发送请求。');
       return;
     }
     const currentRole = roles.find((candidate) => candidate.roleId === data.chat.roleId) ?? role;
@@ -6523,7 +6576,6 @@ function ChatWorkspaceSession({
     );
     if (
       !eligibility.allowed ||
-      eligibility.currentRuntimeId !== snapshot.runtimeId ||
       !eligibility.candidates.some(
         (candidate) =>
           candidate.roleId === target.roleId &&
@@ -6543,7 +6595,7 @@ function ChatWorkspaceSession({
       expectedRevision: snapshot.revision,
       fromRoleId: snapshot.fromRoleId,
       toRoleId: target.roleId,
-      runtimeId: snapshot.runtimeId,
+      runtimeId: targetConfig.runtimeId,
       phase: 'submitting'
     };
     if (!setRoleSwitchIntent(intent)) {

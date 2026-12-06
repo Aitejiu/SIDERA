@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type MouseEvent } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Archive, Copy, MessageSquare, Plus, Search, SlidersHorizontal } from 'lucide-react';
 
 import type {

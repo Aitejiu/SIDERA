@@ -1,5 +1,12 @@
+import { useSyncExternalStore } from 'react';
+
 import type { RuntimeBrandInfo } from '../chat/types.js';
-import { brandIconDataUri, runtimeShortBadge } from './runtimeCatalog.js';
+import {
+  brandIconDataUri,
+  getRuntimeBrandStoreSnapshot,
+  runtimeShortBadge,
+  subscribeRuntimeBrandStore
+} from './runtimeCatalog.js';
 
 interface RuntimeBrandIconProps {
   readonly kind: string;
@@ -14,7 +21,13 @@ export function RuntimeBrandIcon({
   size = 20,
   className = ''
 }: RuntimeBrandIconProps) {
-  const uri = brandIconDataUri(brand, undefined, kind);
+  useSyncExternalStore(
+    subscribeRuntimeBrandStore,
+    getRuntimeBrandStoreSnapshot,
+    getRuntimeBrandStoreSnapshot
+  );
+  const theme = getRuntimeBrandStoreSnapshot().theme;
+  const uri = brandIconDataUri(brand, theme, kind);
   if (uri !== null) {
     return (
       <span

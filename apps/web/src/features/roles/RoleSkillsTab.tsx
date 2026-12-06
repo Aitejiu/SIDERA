@@ -31,10 +31,6 @@ function skillFormats(resource: ResourceSummary): number {
   return 0;
 }
 
-function openSkillKey(resource: ResourceSummary): string {
-  return `${resource.resourceId}:${resource.revision}`;
-}
-
 export function RoleSkillsTab({
   role,
   runtime,

@@ -238,6 +238,25 @@ export function runtimeShortBadge(kind: string, brand?: RuntimeBrandInfo): strin
 }
 
 let globalRuntimeBrands: Readonly<Record<string, RuntimeBrandInfo>> = {};
+let runtimeBrandTheme: 'light' | 'dark' =
+  typeof document !== 'undefined' && document.documentElement?.dataset?.theme === 'dark'
+    ? 'dark'
+    : 'light';
+const runtimeBrandListeners = new Set<() => void>();
+let runtimeBrandSnapshot = {
+  brands: globalRuntimeBrands,
+  theme: runtimeBrandTheme,
+  version: 0
+};
+
+function emitRuntimeBrandStore(): void {
+  runtimeBrandSnapshot = {
+    brands: globalRuntimeBrands,
+    theme: runtimeBrandTheme,
+    version: runtimeBrandSnapshot.version + 1
+  };
+  for (const listener of runtimeBrandListeners) listener();
+}
 
 /**
  * Installs the official CLI brand catalog fetched from `GET /api/runtime-brands`.
@@ -249,14 +268,32 @@ export function setGlobalRuntimeBrands(
   brands: Readonly<Record<string, RuntimeBrandInfo>>
 ): void {
   globalRuntimeBrands = brands;
+  emitRuntimeBrandStore();
 }
 
 export function getGlobalRuntimeBrand(kind: string): RuntimeBrandInfo | undefined {
   return globalRuntimeBrands[kind] ?? globalRuntimeBrands[kind.trim().toLowerCase()];
 }
 
-export function globalRuntimeBrandsSnapshot(): Readonly<Record<string, RuntimeBrandInfo>> {
-  return globalRuntimeBrands;
+export function setGlobalRuntimeTheme(theme: 'light' | 'dark'): void {
+  if (runtimeBrandTheme === theme) return;
+  runtimeBrandTheme = theme;
+  emitRuntimeBrandStore();
+}
+
+export function subscribeRuntimeBrandStore(listener: () => void): () => void {
+  runtimeBrandListeners.add(listener);
+  return () => {
+    runtimeBrandListeners.delete(listener);
+  };
+}
+
+export function getRuntimeBrandStoreSnapshot(): {
+  readonly brands: Readonly<Record<string, RuntimeBrandInfo>>;
+  readonly theme: 'light' | 'dark';
+  readonly version: number;
+} {
+  return runtimeBrandSnapshot;
 }
 
 export function isExternalCredentialRuntime(kind: string): boolean {
@@ -287,12 +324,7 @@ export function brandIconDataUri(
   kind?: string
 ): string | null {
   const resolvedBrand = brand ?? (kind === undefined ? undefined : getGlobalRuntimeBrand(kind));
-  const currentTheme =
-    theme ??
-    (typeof document !== 'undefined' &&
-    document.documentElement?.dataset?.theme === 'dark'
-      ? 'dark'
-      : 'light');
+  const currentTheme = theme ?? runtimeBrandTheme;
   const raw =
     currentTheme === 'dark'
       ? resolvedBrand?.dark ?? resolvedBrand?.icons?.dark ?? resolvedBrand?.icon ?? null

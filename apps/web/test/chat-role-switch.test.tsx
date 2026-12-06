@@ -18,7 +18,8 @@ import type {
   ChatRecord,
   ChatSummary,
   RoleSummary,
-  RuntimeConfigSummary
+  RuntimeConfigSummary,
+  RuntimeInstallation
 } from '../src/features/chat/types.js';
 
 const at = '2026-11-26T00:00:00.000Z';
@@ -91,6 +92,25 @@ const configs = [
   config(configCId, '配置 C', 'runtime-2'),
   config(configDId, '配置 D', 'runtime-1'),
   config(configEId, '配置 E', 'runtime-1')
+];
+
+const runtimes: readonly RuntimeInstallation[] = [
+  {
+    runtimeId: 'runtime-1',
+    kind: 'opencode',
+    executablePath: '/opt/opencode',
+    version: 'v1.0.0',
+    capabilities: {},
+    registeredAt: at
+  },
+  {
+    runtimeId: 'runtime-2',
+    kind: 'codex',
+    executablePath: '/opt/codex',
+    version: 'v6.0.0',
+    capabilities: {},
+    registeredAt: at
+  }
 ];
 
 const chatA: ChatSummary = {
@@ -198,6 +218,7 @@ function Harness() {
       role={activeRole}
       roles={[roleA, roleB, roleC, roleD, roleE]}
       configs={configs}
+      runtimes={runtimes}
       onChatChanged={setChat}
       onArchive={async () => undefined}
     />
@@ -269,6 +290,59 @@ describe('first-turn role switch', () => {
     );
     expect(screen.getByRole('button', { name: '发送消息' })).toBeEnabled();
     expect(screen.queryByText(/更换智能体待核对/)).not.toBeInTheDocument();
+  });
+
+  it('commits a cross-runtime switch and renders the default-view handoff divider', async () => {
+    const chatC: ChatSummary = {
+      ...chatA,
+      roleId: roleCId,
+      settings: {},
+      revision: 2,
+      updatedAt: '2026-11-26T00:00:02.000Z'
+    };
+    records = [
+      {
+        chatId,
+        sequence: 1,
+        kind: 'chat.runtime_handoff',
+        data: {
+          reason: 'runtime_switched',
+          fromRuntimeId: 'runtime-1',
+          toRuntimeId: 'runtime-2'
+        },
+        createdAt: at
+      }
+    ];
+    const switchSpy = vi
+      .spyOn(chatApi, 'switchChatRole')
+      .mockImplementation(async (_chatId, request) => {
+        lastOperationId = request.operationId;
+        currentChat = chatC;
+        return {
+          operationId: request.operationId,
+          chatId,
+          status: 'accepted',
+          fromRoleId: roleAId,
+          toRoleId: roleCId,
+          targetRoleRevision: 1,
+          runtimeId: 'runtime-2',
+          revision: 2
+        };
+      });
+
+    render(<Harness />);
+    await openPicker();
+    fireEvent.click(screen.getByRole('radio', { name: /角色 C/ }));
+    fireEvent.click(screen.getByRole('button', { name: '确认更换' }));
+
+    await waitFor(() => expect(switchSpy).toHaveBeenCalledTimes(1));
+    await waitFor(() =>
+      expect(screen.getAllByText('角色 C').length).toBeGreaterThan(0)
+    );
+    expect(getRoleSwitchIntent(chatId)).toBeNull();
+    expect(
+      screen.getByText('已切换至 Codex CLI · 已自动衔接前序对话')
+    ).toBeVisible();
   });
 
   it('does not apply a success receipt until the authoritative Chat reaches its revision', async () => {

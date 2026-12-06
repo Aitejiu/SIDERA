@@ -1264,6 +1264,22 @@
   height: 1px;
   background: var(--line);
 }
+.chat-runtime-handoff {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 4px;
+  color: var(--faint);
+  font-size: 11px;
+  white-space: nowrap;
+}
+.chat-runtime-handoff::before,
+.chat-runtime-handoff::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: var(--line);
+}
 
 /* ---------- MCP dialog JSON ---------- */
 .mcp-json-editor {

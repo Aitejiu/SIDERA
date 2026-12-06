@@ -5,7 +5,6 @@ import {
   ArrowLeft,
   Copy,
   MessageSquare,
-  MoreHorizontal,
   RefreshCw
 } from 'lucide-react';
 
@@ -22,7 +21,7 @@ import { chatApi } from '../../shared/api/client.js';
 import { ErrorNotice, LoadingState, StatusBadge } from '../config/layout.js';
 import { RowMenu } from '../config/RowMenu.js';
 import { ActorAvatar, AvatarPickerPopover } from './ActorAvatar.js';
-import { NewAgentDialog } from './NewAgentDialog.js';
+import { NewAgentDialog, type RoleCreatedOptions } from './NewAgentDialog.js';
 import { RoleGeneralTab } from './RoleGeneralTab.js';
 import { RoleInstructionsTab } from './RoleInstructionsTab.js';
 import { RoleMcpTab } from './RoleMcpTab.js';
@@ -68,6 +67,7 @@ interface RoleDetailPageProps {
   readonly onOpenChat: (chatId: string) => void;
   readonly onChatWithRole: (roleId: string) => void;
   readonly onRoleChanged: (role: RoleSummary) => void;
+  readonly onRoleCreated?: (role: RoleSummary, options?: RoleCreatedOptions) => void;
   readonly onConfigChanged?: (config: RuntimeConfigSummary) => void;
   readonly onOpenConnections?: () => void;
   readonly onOpenMemoryConnections?: () => void;
@@ -182,6 +182,7 @@ function RoleDetailLoaded({
   onOpenChat,
   onChatWithRole,
   onRoleChanged,
+  onRoleCreated,
   onConfigChanged,
   onOpenConnections,
   onOpenMemoryConnections,
@@ -441,7 +442,7 @@ function RoleDetailLoaded({
       {actionError ? <ErrorNotice message={actionError} /> : null}
       {queue.status === 'error' && queue.errorMessage !== null ? (
         <div className="role-save-error" role="alert">
-          <MoreHorizontal size={14} aria-hidden="true" />
+          <AlertTriangle size={14} aria-hidden="true" />
           <span>{queue.errorMessage}</span>
           <button type="button" className="quiet-button" onClick={() => queue.retry()}>
             重试
@@ -476,7 +477,10 @@ function RoleDetailLoaded({
           resources={resources}
           resourcesError={resourcesError}
           {...(onReloadResources === undefined ? {} : { onReloadResources })}
-          onRoleChanged={(next) => queue.adoptRole(next)}
+          onRoleChanged={(next) => {
+            queue.adoptRole(next);
+            onRoleChanged(next);
+          }}
           {...(onOpenSkills === undefined ? {} : { onOpenSkillsPage: onOpenSkills })}
           setResourceEnabled={queue.setResourceEnabled}
         />
@@ -499,6 +503,7 @@ function RoleDetailLoaded({
       {duplicateOpen ? (
         <NewAgentDialog
           template={role}
+          configs={configs}
           runtimes={runtimes}
           runtimePreferences={runtimePreferences}
           runtimeStatuses={runtimeStatuses}
@@ -509,9 +514,15 @@ function RoleDetailLoaded({
           discoveryError={null}
           credentials={credentials}
           onClose={() => setDuplicateOpen(false)}
-          onCreated={(created) => {
+          onCreated={(created, options) => {
             setDuplicateOpen(false);
-            onChatWithRole(created.roleId);
+            if (onRoleCreated !== undefined) {
+              onRoleCreated(created, options);
+              return;
+            }
+            if (options?.config !== undefined) onConfigChanged?.(options.config);
+            onRoleChanged(created);
+            if (options?.startChat === true) onChatWithRole(created.roleId);
           }}
           onRefreshDiscovery={() => undefined}
           onRuntimeRegistered={() => undefined}

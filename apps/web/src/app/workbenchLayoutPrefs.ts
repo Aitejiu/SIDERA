@@ -1,3 +1,5 @@
+import { setGlobalRuntimeTheme } from '../features/runtimes/runtimeCatalog.js';
+
 export type WorkbenchTheme = 'light' | 'dark' | 'system';
 export type WorkbenchFrameStyle = 'flush' | 'islands';
 export type WorkbenchChatWidth = 'standard' | 'wide' | 'full';
@@ -332,6 +334,7 @@ export function applyWorkbenchLayoutPrefsToDocument(
   effectiveWidths?: Pick<EffectiveWorkbenchWidths, 'leftWidth' | 'rightWidth'>
 ): 'light' | 'dark' {
   const resolvedTheme = resolveWorkbenchTheme(prefs.theme, prefersDark);
+  setGlobalRuntimeTheme(resolvedTheme);
   const targetDoc = doc ?? (typeof document !== 'undefined' ? document : null);
   if (!targetDoc) return resolvedTheme;
 

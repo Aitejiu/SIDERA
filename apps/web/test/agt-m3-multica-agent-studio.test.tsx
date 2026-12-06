@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
 
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -18,6 +18,7 @@ import type {
 const api = vi.hoisted(() => ({
   getRole: vi.fn(),
   updateRole: vi.fn(),
+  createRole: vi.fn(),
   createRuntimeConfig: vi.fn(),
   nativeStatus: vi.fn(),
   listHostDiscoveredSkills: vi.fn(),
@@ -26,8 +27,10 @@ const api = vi.hoisted(() => ({
   parseMcpJson: vi.fn(),
   formatMcpJson: vi.fn(),
   createResource: vi.fn(),
+  updateResource: vi.fn(),
   saveMcpDefinition: vi.fn(),
-  getMcpDefinition: vi.fn()
+  getMcpDefinition: vi.fn(),
+  listMemoryConnections: vi.fn()
 }));
 
 vi.mock('../src/shared/api/client.js', async (importOriginal) => {
@@ -46,7 +49,12 @@ const { useRoleAutoSaveQueue } = await import(
 );
 const { RoleDetailPage } = await import('../src/features/roles/RoleDetailPage.js');
 const { RoleSkillsTab } = await import('../src/features/roles/RoleSkillsTab.js');
+const { RoleMcpTab } = await import('../src/features/roles/RoleMcpTab.js');
 const { McpServerDialog } = await import('../src/features/roles/McpServerDialog.js');
+const { RuntimeBrandIcon } = await import('../src/features/runtimes/RuntimeBrandIcon.js');
+const { setGlobalRuntimeBrands, setGlobalRuntimeTheme } = await import(
+  '../src/features/runtimes/runtimeCatalog.js'
+);
 const { ChatTrajectoryView } = await import('../src/features/chat/ChatTrajectoryView.js');
 
 const at = '2026-12-07T00:00:00.000Z';
@@ -156,6 +164,7 @@ beforeEach(() => {
     runtimeId: codexRuntime.runtimeId,
     revision: 1
   });
+  api.createRole.mockResolvedValue(role());
   api.listHostDiscoveredSkills.mockResolvedValue([
     {
       key: 'host:release-audit',
@@ -203,6 +212,15 @@ beforeEach(() => {
     name: 'filesystem',
     description: ''
   });
+  api.updateResource.mockImplementation(
+    async (resourceId: string, _revision: number, draft: { name?: string }) => ({
+      ...skill,
+      resourceId,
+      kind: 'mcp',
+      name: draft.name ?? 'filesystem',
+      revision: 4
+    })
+  );
   api.saveMcpDefinition.mockResolvedValue({
     ...skill,
     resourceId: '77777777-7777-4777-8777-777777777777',
@@ -210,6 +228,7 @@ beforeEach(() => {
     name: 'filesystem',
     revision: 2
   });
+  api.listMemoryConnections.mockResolvedValue([]);
 });
 
 afterEach(() => {
@@ -246,6 +265,17 @@ function QueueHarness({ initial }: { readonly initial: RoleSummary }) {
       </button>
       <button type="button" onClick={() => void queue.flush()}>
         flush
+      </button>
+      <button type="button" onClick={() => queue.retry()}>
+        retry
+      </button>
+      <button
+        type="button"
+        onClick={() =>
+          queue.adoptRole({ ...initial, description: '外部刷新', revision: 5 })
+        }
+      >
+        adopt
       </button>
       <span data-testid="status">{queue.status}</span>
     </div>
@@ -321,6 +351,58 @@ describe('useRoleAutoSaveQueue', () => {
     );
     expect(screen.getByTestId('name')).toHaveTextContent('新名字');
   });
+
+  it('rolls back a failed field, keeps it visible, and retries it on demand', async () => {
+    const user = userEvent.setup();
+    api.updateRole
+      .mockRejectedValueOnce(new ApiError(500, 'internal_error', '保存失败'))
+      .mockResolvedValueOnce(role({ name: '新名字', revision: 2 }));
+    render(<QueueHarness initial={role()} />);
+    await user.click(screen.getByRole('button', { name: 'rename' }));
+    await user.click(screen.getByRole('button', { name: 'flush' }));
+    await waitFor(() => expect(screen.getByTestId('status')).toHaveTextContent('error'));
+    expect(screen.getByTestId('name')).toHaveTextContent('审查助手');
+    await user.click(screen.getByRole('button', { name: 'retry' }));
+    await waitFor(() => expect(api.updateRole).toHaveBeenCalledTimes(2));
+    expect(api.updateRole).toHaveBeenNthCalledWith(
+      2,
+      role().roleId,
+      1,
+      expect.objectContaining({ name: '新名字' })
+    );
+    await waitFor(() => expect(screen.getByTestId('status')).toHaveTextContent('saved'));
+    expect(screen.getByTestId('name')).toHaveTextContent('新名字');
+  });
+
+  it('does not fake a saving state when retry has no pending work', async () => {
+    const user = userEvent.setup();
+    render(<QueueHarness initial={role()} />);
+    await user.click(screen.getByRole('button', { name: 'retry' }));
+    expect(screen.getByTestId('status')).toHaveTextContent('idle');
+    expect(api.updateRole).not.toHaveBeenCalled();
+  });
+
+  it('keeps the in-flight optimistic patch visible across an external adoptRole', async () => {
+    const user = userEvent.setup();
+    let resolveFirst: (value: RoleSummary) => void = () => undefined;
+    api.updateRole.mockImplementationOnce(
+      () =>
+        new Promise<RoleSummary>((resolve) => {
+          resolveFirst = resolve;
+        })
+    );
+    render(<QueueHarness initial={role()} />);
+    await user.click(screen.getByRole('button', { name: 'rename' }));
+    await user.click(screen.getByRole('button', { name: 'toggle' }));
+    await waitFor(() => expect(api.updateRole).toHaveBeenCalledTimes(1));
+    await user.click(screen.getByRole('button', { name: 'adopt' }));
+    expect(screen.getByTestId('name')).toHaveTextContent('新名字');
+    expect(screen.getByTestId('description')).toHaveTextContent('外部刷新');
+    resolveFirst(role({ name: '新名字', revision: 2 }));
+    await waitFor(() =>
+      expect(screen.getByTestId('status')).toHaveTextContent('saved')
+    );
+  });
 });
 
 describe('RoleDetailPage four surfaces', () => {
@@ -378,6 +460,66 @@ describe('RoleDetailPage four surfaces', () => {
       })
     );
   });
+
+  it('rolls the name input back with the header after a failed save and retries from the inline action', async () => {
+    const user = userEvent.setup();
+    api.getRole.mockResolvedValue(role());
+    api.updateRole
+      .mockRejectedValueOnce(new ApiError(500, 'internal_error', '保存失败'))
+      .mockResolvedValueOnce(role({ name: '新名字', revision: 2 }));
+    render(<RoleDetailPage roleId={role().roleId} {...props} />);
+    const input = await screen.findByRole('textbox', { name: '名称' });
+    await user.clear(input);
+    await user.type(input, '新名字');
+    await user.tab();
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: /保存失败/ })).toBeVisible()
+    );
+    expect(screen.getByRole('heading', { name: '审查助手' })).toBeVisible();
+    expect(screen.getByRole('textbox', { name: '名称' })).toHaveValue('审查助手');
+    await user.click(screen.getByRole('button', { name: /保存失败/ }));
+    await waitFor(() => expect(api.updateRole).toHaveBeenCalledTimes(2));
+    expect(api.updateRole).toHaveBeenNthCalledWith(
+      2,
+      role().roleId,
+      1,
+      expect.objectContaining({ name: '新名字' })
+    );
+    expect(await screen.findByRole('heading', { name: '新名字' })).toBeVisible();
+    await waitFor(() => expect(screen.getByText('✓ 已保存')).toBeVisible());
+  });
+
+  it('duplicates with the template config and respects 仅创建 without opening a chat', async () => {
+    const user = userEvent.setup();
+    const onRoleCreated = vi.fn();
+    const onChatWithRole = vi.fn();
+    render(
+      <RoleDetailPage
+        roleId={role().roleId}
+        {...props}
+        onRoleCreated={onRoleCreated}
+        onChatWithRole={onChatWithRole}
+      />
+    );
+    await screen.findByRole('heading', { name: '审查助手' });
+    await user.click(screen.getByRole('button', { name: '更多操作 审查助手' }));
+    await user.click(screen.getByRole('menuitem', { name: '复制智能体' }));
+    expect(await screen.findByRole('heading', { name: '复制智能体' })).toBeVisible();
+    const dialog = screen.getByRole('dialog');
+    expect(within(dialog).getByRole('textbox', { name: '名称' })).toHaveValue('审查助手 副本');
+    await user.click(within(dialog).getByRole('button', { name: '仅创建' }));
+    await waitFor(() => expect(onRoleCreated).toHaveBeenCalledTimes(1));
+    expect(onRoleCreated).toHaveBeenCalledWith(
+      expect.objectContaining({ name: '审查助手' }),
+      expect.objectContaining({
+        startChat: false,
+        config: expect.objectContaining({
+          runtimeConfigId: '66666666-6666-4666-8666-666666666666'
+        })
+      })
+    );
+    expect(onChatWithRole).not.toHaveBeenCalled();
+  });
 });
 
 describe('RoleSkillsTab host import and switches', () => {
@@ -431,6 +573,84 @@ describe('RoleSkillsTab host import and switches', () => {
 });
 
 describe('McpServerDialog form/JSON duality', () => {
+  it('still switches to JSON with an incomplete HTTP form and seeds a paste skeleton', async () => {
+    const user = userEvent.setup();
+    render(
+      <McpServerDialog
+        role={role()}
+        credentials={[]}
+        onClose={() => undefined}
+        onSaved={() => undefined}
+      />
+    );
+    await user.click(screen.getByRole('button', { name: 'HTTP' }));
+    await user.click(screen.getByRole('tab', { name: 'JSON 配置' }));
+    expect(screen.getByRole('tab', { name: 'JSON 配置' })).toHaveAttribute(
+      'aria-selected',
+      'true'
+    );
+    expect(screen.getByRole('textbox', { name: 'MCP JSON 配置' })).toHaveValue(
+      '{\n  "mcpServers": {}\n}'
+    );
+  });
+
+  it('persists a renamed existing MCP before saving the new definition revision', async () => {
+    const user = userEvent.setup();
+    const onSaved = vi.fn();
+    const existing: ResourceSummary = {
+      ...skill,
+      resourceId: '88888888-8888-4888-8888-888888888888',
+      kind: 'mcp',
+      name: 'Old Name',
+      revision: 3,
+      package: {
+        format: 'workbench-mcp-v1',
+        transport: 'stdio',
+        enabled: true,
+        digest: 'sha256:old',
+        credentialIds: []
+      }
+    };
+    api.getMcpDefinition.mockResolvedValue({
+      definition: {
+        format: 'workbench-mcp-v1',
+        transport: 'stdio',
+        enabled: true,
+        command: ['npx', '-y', 'server']
+      },
+      digest: 'sha256:old',
+      credentialIds: []
+    });
+    api.saveMcpDefinition.mockResolvedValue({ ...existing, name: 'Renamed', revision: 5 });
+    render(
+      <McpServerDialog
+        role={role()}
+        resource={existing}
+        credentials={[]}
+        onClose={() => undefined}
+        onSaved={onSaved}
+      />
+    );
+    const nameInput = await screen.findByRole('textbox', { name: '服务名称' });
+    await waitFor(() => expect(nameInput).toHaveValue('Old Name'));
+    await user.clear(nameInput);
+    await user.type(nameInput, 'Renamed');
+    await user.click(screen.getByRole('button', { name: '保存并挂载' }));
+    await waitFor(() => expect(api.updateResource).toHaveBeenCalledWith(
+      existing.resourceId,
+      3,
+      { name: 'Renamed' }
+    ));
+    expect(api.saveMcpDefinition).toHaveBeenCalledWith(
+      existing.resourceId,
+      4,
+      expect.objectContaining({
+        definition: expect.objectContaining({ transport: 'stdio' })
+      })
+    );
+    await waitFor(() => expect(onSaved).toHaveBeenCalledTimes(1));
+  });
+
   it('parses pasted JSON, probes the draft and saves then mounts the server', async () => {
     const user = userEvent.setup();
     const onSaved = vi.fn();
@@ -470,6 +690,91 @@ describe('McpServerDialog form/JSON duality', () => {
         })
       })
     );
+  });
+});
+
+describe('RuntimeBrandIcon theme store', () => {
+  it('re-renders with the official dark SVG when the brand catalog and theme update', async () => {
+    setGlobalRuntimeTheme('light');
+    const lightSvg = '<svg xmlns="http://www.w3.org/2000/svg"><rect fill="#111111"/></svg>';
+    const darkSvg = '<svg xmlns="http://www.w3.org/2000/svg"><rect fill="#eeeeee"/></svg>';
+    const brand = {
+      name: 'OpenCode',
+      icon: lightSvg,
+      light: lightSvg,
+      dark: darkSvg
+    };
+    render(<RuntimeBrandIcon kind="opencode" />);
+    expect(document.querySelector('.runtime-brand-icon__img')).toBeNull();
+    act(() => setGlobalRuntimeBrands({ opencode: brand }));
+    const lightImg = await waitFor(() => {
+      const img = document.querySelector('.runtime-brand-icon__img');
+      expect(img).not.toBeNull();
+      return img!;
+    });
+    expect(lightImg.getAttribute('src')).toContain(encodeURIComponent('#111111'));
+    act(() => setGlobalRuntimeTheme('dark'));
+    await waitFor(() =>
+      expect(
+        document.querySelector('.runtime-brand-icon__img')?.getAttribute('src')
+      ).toContain(encodeURIComponent('#eeeeee'))
+    );
+    act(() => {
+      setGlobalRuntimeTheme('light');
+      setGlobalRuntimeBrands({});
+    });
+  });
+});
+
+describe('RoleMcpTab memory ownership', () => {
+  it('hides another role private memory connection while keeping shared ones', async () => {
+    api.listMemoryConnections.mockResolvedValue([
+      {
+        connectionId: 'shared-memory',
+        resourceRef: { resourceId: 'shared-memory', revision: 1 },
+        name: 'Shared Memory',
+        description: '',
+        ownership: { kind: 'shared' },
+        archived: false,
+        engine: { name: 'server-memory', version: '2.1.1', transport: 'stdio' },
+        location: {
+          scope: 'product-data',
+          relativeDirectory: 'memory-connections/shared',
+          fileName: 'memory.jsonl'
+        },
+        status: 'ready',
+        missing: []
+      },
+      {
+        connectionId: 'private-memory',
+        resourceRef: { resourceId: 'private-memory', revision: 1 },
+        name: 'Private Memory',
+        description: '',
+        ownership: { kind: 'role', roleId: 'other-role' },
+        archived: false,
+        engine: { name: 'server-memory', version: '2.1.1', transport: 'stdio' },
+        location: {
+          scope: 'product-data',
+          relativeDirectory: 'memory-connections/private',
+          fileName: 'memory.jsonl'
+        },
+        status: 'ready',
+        missing: []
+      }
+    ]);
+    render(
+      <RoleMcpTab
+        role={role()}
+        runtime={openCodeRuntime}
+        resources={[]}
+        resourcesError={null}
+        credentials={[]}
+        onRoleChanged={() => undefined}
+        setResourceEnabled={() => undefined}
+      />
+    );
+    expect(await screen.findByText('Shared Memory')).toBeVisible();
+    expect(screen.queryByText('Private Memory')).not.toBeInTheDocument();
   });
 });
 

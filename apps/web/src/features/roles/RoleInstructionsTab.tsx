@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
 import { Eye, Pencil } from 'lucide-react';
 
 import type { RoleSummary } from '../chat/types.js';
@@ -40,14 +40,9 @@ interface RoleInstructionsTabProps {
 
 export function RoleInstructionsTab({ role, patch, flush }: RoleInstructionsTabProps) {
   const [mode, setMode] = useState<'edit' | 'preview'>('edit');
-  const [instructions, setInstructions] = useState(role.instructions);
-
-  useEffect(() => {
-    setInstructions(role.instructions);
-  }, [role.roleId]);
+  const instructions = role.instructions;
 
   const update = (next: string) => {
-    setInstructions(next);
     patch({ instructions: next });
   };
 

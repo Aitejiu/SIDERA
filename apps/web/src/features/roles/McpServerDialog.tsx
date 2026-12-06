@@ -281,6 +281,14 @@ export function McpServerDialog({
   const [notice, setNotice] = useState<string | null>(null);
   const [probe, setProbe] = useState<McpProbeResult | null>(null);
   const request = useRef(0);
+  const probeAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(
+    () => () => {
+      probeAbortRef.current?.abort();
+    },
+    []
+  );
 
   useEffect(() => {
     if (resource === undefined) return;
@@ -350,6 +358,9 @@ export function McpServerDialog({
 
   const probeDraft = async () => {
     if (probeBusy || busy) return;
+    probeAbortRef.current?.abort();
+    const controller = new AbortController();
+    probeAbortRef.current = controller;
     setProbeBusy(true);
     setError(null);
     setProbe(null);
@@ -357,13 +368,25 @@ export function McpServerDialog({
       const entries = await buildEntries();
       const first = entries[0];
       if (first === undefined) throw new Error('没有可测试的 MCP 配置。');
-      const result = await chatApi.probeMcp({ definition: first.definition, timeoutMs: 12_000 });
+      const result = await chatApi.probeMcp(
+        { definition: first.definition, timeoutMs: 12_000 },
+        controller.signal
+      );
+      if (controller.signal.aborted) return;
       setProbe(result);
     } catch (probeError) {
+      if (controller.signal.aborted) return;
       setError(probeError instanceof Error ? probeError.message : String(probeError));
     } finally {
+      if (probeAbortRef.current === controller) probeAbortRef.current = null;
       setProbeBusy(false);
     }
+  };
+
+  const close = () => {
+    probeAbortRef.current?.abort();
+    probeAbortRef.current = null;
+    onClose();
   };
 
   const saveResourceDefinition = async (
@@ -398,7 +421,13 @@ export function McpServerDialog({
       if (entries.length === 0) throw new Error('没有可保存的 MCP 配置。');
       const saved: ResourceSummary[] = [];
       if (editing && resource !== undefined) {
-        saved.push(await saveResourceDefinition(resource, entries[0]!.definition));
+        let target = resource;
+        if (name.trim() !== '' && name.trim() !== resource.name) {
+          target = await chatApi.updateResource(resource.resourceId, resource.revision, {
+            name: name.trim()
+          });
+        }
+        saved.push(await saveResourceDefinition(target, entries[0]!.definition));
       } else {
         for (const entry of entries) {
           const ownership: ResourceOwnership = { kind: 'shared' };
@@ -423,18 +452,27 @@ export function McpServerDialog({
     if (tab === 'json') return;
     setError(null);
     setNotice(null);
-    try {
-      if (currentDefinition.definition === undefined) {
-        throw new Error(currentDefinition.error ?? 'MCP 配置不完整。');
+    if (currentDefinition.definition === undefined) {
+      if (jsonText.trim() === '') {
+        setJsonText('{\n  "mcpServers": {}\n}');
       }
+      setJsonServers(null);
+      setTab('json');
+      return;
+    }
+    try {
       const formatted = await chatApi.formatMcpJson({
         servers: [{ name: name.trim() || 'mcp-server', definition: currentDefinition.definition }]
       });
       setJsonText(formatted.json);
       setJsonServers(null);
       setTab('json');
-    } catch (formatError) {
-      setError(formatError instanceof Error ? formatError.message : String(formatError));
+    } catch {
+      if (jsonText.trim() === '') {
+        setJsonText('{\n  "mcpServers": {}\n}');
+      }
+      setJsonServers(null);
+      setTab('json');
     }
   };
 
@@ -467,8 +505,8 @@ export function McpServerDialog({
     <Dialog
       title={editing ? `编辑 ${resource?.name ?? 'MCP 服务'}` : '添加 MCP 服务'}
       description="支持表单与标准 JSON 互转；保存前可以当场测试连接。"
-      onClose={busy || probeBusy ? () => undefined : onClose}
-      busy={busy || probeBusy}
+      onClose={busy ? () => undefined : close}
+      busy={busy}
       className="mcp-server-dialog"
       footer={
         <>
@@ -481,7 +519,7 @@ export function McpServerDialog({
             <Zap size={14} aria-hidden="true" />
             {probeBusy ? '正在测试…' : '测试连接'}
           </button>
-          <button type="button" className="quiet-button" onClick={onClose} disabled={busy}>
+          <button type="button" className="quiet-button" onClick={close} disabled={busy}>
             取消
           </button>
           <button
@@ -491,7 +529,11 @@ export function McpServerDialog({
             onClick={() => void save()}
           >
             <Save size={14} aria-hidden="true" />
-            {busy ? '正在保存…' : '保存并挂载'}
+            {busy
+              ? '正在保存…'
+              : role === undefined
+                ? '保存'
+                : '保存并挂载'}
           </button>
         </>
       }

@@ -7,6 +7,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { clearAllDrafts } from '../src/app/objectDrafts.js';
 import { clearAllObjectSaves } from '../src/app/objectSave.js';
+import {
+  clearCreateAgentSession,
+  patchCreateAgentSave
+} from '../src/features/roles/createAgentSession.js';
 import type {
   AgentBuilderTurnSnapshot,
   ResourceSummary,
@@ -48,7 +52,12 @@ const runtime: RuntimeInstallation = {
   executablePath: '/Users/test/.opencode/bin/opencode',
   version: 'v2.3.2',
   capabilities: {
-    execution: { status: 'supported', reasonCode: 'ok', constraints: {} }
+    execution: { status: 'supported', reasonCode: 'ok', constraints: {} },
+    resources: {
+      status: 'supported',
+      reasonCode: 'ok',
+      constraints: { mcpTransports: ['stdio', 'http'] }
+    }
   },
   registeredAt: at
 };
@@ -66,6 +75,20 @@ const builderRuntime: RuntimeInstallation = {
     }
   },
   registeredAt: at
+};
+
+const unsupportedRuntime: RuntimeInstallation = {
+  ...runtime,
+  runtimeId: '99999999-9999-4999-8999-999999999999',
+  kind: 'antigravity',
+  capabilities: {
+    execution: { status: 'supported', reasonCode: 'ok', constraints: {} },
+    resources: {
+      status: 'supported',
+      reasonCode: 'ok',
+      constraints: { appendSystemPromptRefused: true }
+    }
+  }
 };
 
 function status(runtimeId: string, version: string, models: RuntimeNativeStatus['models']): RuntimeNativeStatus {
@@ -107,6 +130,29 @@ const skill: ResourceSummary = {
   configuration: {},
   missing: [],
   runnable: true
+};
+
+const sharedMcp: ResourceSummary = {
+  ...skill,
+  resourceId: '99999999-9999-4999-8999-999999999999',
+  kind: 'mcp',
+  name: 'Shared MCP',
+  revision: 2,
+  package: {
+    format: 'workbench-mcp-v1',
+    transport: 'stdio',
+    enabled: true,
+    digest: 'sha256:shared',
+    credentialIds: []
+  }
+};
+
+const privateMcp: ResourceSummary = {
+  ...sharedMcp,
+  resourceId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+  name: 'Private MCP',
+  revision: 1,
+  ownership: { kind: 'role', roleId: 'other-role' }
 };
 
 const createdConfig: RuntimeConfigSummary = {
@@ -262,7 +308,7 @@ describe('NewAgentDialog quick create', () => {
     });
   });
 
-  it('clones a template name, model and resources', async () => {
+  it('clones a template name, avatar, model and shared skill', async () => {
     const user = userEvent.setup();
     const templateConfig: RuntimeConfigSummary = {
       ...createdConfig,
@@ -295,6 +341,95 @@ describe('NewAgentDialog quick create', () => {
       })
     );
   });
+
+  it('clones only shared non-skill resources and honors unchecking a template skill', async () => {
+    const user = userEvent.setup();
+    const templateConfig: RuntimeConfigSummary = {
+      ...createdConfig,
+      runtimeConfigId: '77777777-7777-4777-8777-777777777777',
+      model: { providerId: 'opencode-go', modelId: 'glm-5' }
+    };
+    const template: RoleSummary = {
+      ...createdRole,
+      name: '原件',
+      runtimeConfigId: templateConfig.runtimeConfigId,
+      resources: [
+        { resourceId: skill.resourceId, revision: skill.revision },
+        { resourceId: sharedMcp.resourceId, revision: sharedMcp.revision },
+        { resourceId: privateMcp.resourceId, revision: privateMcp.revision }
+      ]
+    };
+    const onCreated = renderDialog({
+      template,
+      configs: [templateConfig],
+      resources: [skill, sharedMcp, privateMcp]
+    });
+    const skillPill = screen.getByRole('button', { name: /Release Audit/ });
+    expect(skillPill).toHaveAttribute('aria-pressed', 'true');
+    await user.click(skillPill);
+    expect(skillPill).toHaveAttribute('aria-pressed', 'false');
+    await user.click(screen.getByRole('button', { name: '仅创建' }));
+    await waitFor(() => expect(onCreated).toHaveBeenCalledTimes(1));
+    expect(api.createRole).toHaveBeenCalledWith(
+      expect.objectContaining({
+        resources: [{ resourceId: sharedMcp.resourceId, revision: sharedMcp.revision }]
+      })
+    );
+    const createdResources = api.createRole.mock.calls[0]![0].resources ?? [];
+    expect(createdResources).not.toContainEqual(
+      expect.objectContaining({ resourceId: skill.resourceId })
+    );
+    expect(createdResources).not.toContainEqual(
+      expect.objectContaining({ resourceId: privateMcp.resourceId })
+    );
+  });
+
+  it('allows 仅创建 when the chosen CLI is logged out and has no model yet', async () => {
+    const user = userEvent.setup();
+    api.nativeStatus.mockResolvedValue({
+      ...openCodeStatus,
+      models: [],
+      auth: { providerId: 'opencode-go', status: 'absent' }
+    });
+    const onCreated = renderDialog({
+      runtimeStatuses: {
+        [runtime.runtimeId]: {
+          ...openCodeStatus,
+          models: [],
+          auth: { providerId: 'opencode-go', status: 'absent' }
+        }
+      }
+    });
+    await waitFor(() =>
+      expect(screen.getByRole('radio', { name: /OpenCode/ })).toHaveAttribute(
+        'aria-checked',
+        'true'
+      )
+    );
+    await user.type(screen.getByRole('textbox', { name: '名称' }), '未登录助手');
+    expect(screen.getByRole('button', { name: '仅创建' })).toBeEnabled();
+    expect(screen.getByRole('button', { name: '创建并开始对话' })).toBeDisabled();
+    await user.click(screen.getByRole('button', { name: '仅创建' }));
+    await waitFor(() => expect(onCreated).toHaveBeenCalledTimes(1));
+    expect(api.createRuntimeConfig).toHaveBeenCalledTimes(1);
+    const configDraft = api.createRuntimeConfig.mock.calls[0]![0] as Record<string, unknown>;
+    expect('model' in configDraft).toBe(false);
+  });
+
+  it('offers an explicit unlock after an uncertain create write', async () => {
+    const user = userEvent.setup();
+    patchCreateAgentSave({ writeUncertain: 'config', error: 'response lost' });
+    renderDialog();
+    expect(screen.getByText(/运行配置写入结果未确认/)).toBeVisible();
+    expect(screen.getByRole('button', { name: '仅创建' })).toBeDisabled();
+    await user.click(screen.getByRole('button', { name: '我已核对目录，重新开始创建' }));
+    expect(screen.queryByText(/运行配置写入结果未确认/)).not.toBeInTheDocument();
+    await user.type(screen.getByRole('textbox', { name: '名称' }), '重新开始');
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: '仅创建' })).toBeEnabled()
+    );
+    clearCreateAgentSession();
+  });
 });
 
 describe('NewAgentDialog AI builder', () => {
@@ -311,7 +446,11 @@ describe('NewAgentDialog AI builder', () => {
       expect.objectContaining({
         runtimeId: builderRuntime.runtimeId,
         model: { providerId: 'openai', modelId: 'gpt-6.2-sol' },
-        userRequest: '代码审查专家：严格排查回归风险、测试缺失与边界漏洞'
+        userRequest: '代码审查专家：严格排查回归风险、测试缺失与边界漏洞',
+        targetRuntime: expect.objectContaining({
+          kind: 'opencode',
+          supportsSkills: true
+        })
       })
     );
 
@@ -348,8 +487,41 @@ describe('NewAgentDialog AI builder', () => {
     );
   });
 
-  it('stops an active builder turn', async () => {
+  it('reports supportsSkills=false when the target runtime refuses appended prompts', async () => {
     const user = userEvent.setup();
+    renderDialog({
+      runtimes: [unsupportedRuntime, builderRuntime],
+      runtimeStatuses: {
+        [unsupportedRuntime.runtimeId]: status(
+          unsupportedRuntime.runtimeId,
+          unsupportedRuntime.version,
+          [{ providerId: 'google', modelId: 'gemini', isDefault: true }]
+        ),
+        [builderRuntime.runtimeId]: {
+          ...codexStatus,
+          auth: { providerId: 'openai', status: 'absent' }
+        }
+      }
+    });
+    await waitFor(() =>
+      expect(screen.getByRole('radio', { name: /Antigravity/ })).toHaveAttribute(
+        'aria-checked',
+        'true'
+      )
+    );
+    await user.click(screen.getByRole('tab', { name: /AI 帮我创建/ }));
+    await user.click(screen.getByRole('button', { name: /代码审查专家/ }));
+    expect(api.startAgentBuilderTurn).toHaveBeenCalledWith(
+      expect.objectContaining({
+        targetRuntime: expect.objectContaining({
+          kind: 'antigravity',
+          supportsSkills: false
+        })
+      })
+    );
+  });
+
+  it('stops an active builder turn', async () => {    const user = userEvent.setup();
     renderDialog();
     await user.click(screen.getByRole('tab', { name: /AI 帮我创建/ }));
     api.getAgentBuilderTurn.mockResolvedValue({

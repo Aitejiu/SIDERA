@@ -34,7 +34,7 @@ export function ConnectionsMcpPanel({
     () =>
       resources
         .filter(
-          (resource) => resource.kind === 'mcp' && !isManagedMemoryResource(resource)
+          (resource) => resource.kind === 'mcp' && !resource.archived && !isManagedMemoryResource(resource)
         )
         .sort((left, right) => left.name.localeCompare(right.name)),
     [resources]

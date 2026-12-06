@@ -106,8 +106,11 @@ export function RoleMcpTab({
 
   useEffect(() => {
     let active = true;
+    const summaryKey = (resource: ResourceSummary): string =>
+      `${resource.resourceId}:${resource.revision}`;
     const missing = mcpResources.filter(
-      (resource) => !summaries.has(resource.resourceId) && !resource.missing.includes('body')
+      (resource) =>
+        !summaries.has(summaryKey(resource)) && !resource.missing.includes('body')
     );
     if (missing.length === 0) return;
     void Promise.all(
@@ -116,7 +119,7 @@ export function RoleMcpTab({
           const roleId =
             resource.ownership?.kind === 'role' ? resource.ownership.roleId : undefined;
           const read = await chatApi.getMcpDefinition(resource.resourceId, resource.revision, roleId);
-          return [resource.resourceId, read.definition] as const;
+          return [summaryKey(resource), read.definition] as const;
         } catch {
           return null;
         }
@@ -284,7 +287,11 @@ export function RoleMcpTab({
                     ) : null}
                   </div>
                   <span className="mcp-switch-row__summary" title={resource.description}>
-                    {definitionSummary(summaries.get(resource.resourceId))}
+                    {definitionSummary(
+                      summaries.get(
+                        `${resource.resourceId}:${resource.revision}`
+                      )
+                    )}
                   </span>
                   <div className="mcp-switch-row__actions">
                     <button
@@ -386,11 +393,15 @@ export function RoleMcpTab({
         ) : (
           <ul className="mcp-switch-list">
             {memoryConnections
-              .filter(
-                (connection) =>
-                  !connection.archived ||
-                  boundByResource.has(connection.connectionId)
-              )
+              .filter((connection) => {
+                const bound = boundByResource.has(connection.connectionId);
+                if (bound) return true;
+                if (connection.archived) return false;
+                return (
+                  connection.ownership.kind === 'shared' ||
+                  connection.ownership.roleId === role.roleId
+                );
+              })
               .map((connection) => {
                 const bound = boundByResource.get(connection.connectionId);
                 const enabled = bound !== undefined;

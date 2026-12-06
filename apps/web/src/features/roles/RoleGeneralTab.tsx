@@ -60,18 +60,9 @@ export function RoleGeneralTab({
   onOpenChat,
   onChatWithRole
 }: RoleGeneralTabProps) {
-  const [name, setName] = useState(role.name);
-  const [description, setDescription] = useState(role.description);
   const [runtimeBusy, setRuntimeBusy] = useState(false);
   const [runtimeError, setRuntimeError] = useState<string | null>(null);
   const requestedStatus = useRef<string | null>(null);
-  const roleRef = useRef(role);
-  roleRef.current = role;
-
-  useEffect(() => {
-    setName(role.name);
-    setDescription(role.description);
-  }, [role.roleId]);
 
   const roleConfig = configs.find(
     (config) => config.runtimeConfigId === role.runtimeConfigId
@@ -172,29 +163,23 @@ export function RoleGeneralTab({
           <label className="field">
             <span>名称</span>
             <input
-              value={name}
+              value={role.name}
               maxLength={200}
               autoComplete="off"
               placeholder="给这个智能体起个名字"
-              onChange={(event) => {
-                setName(event.target.value);
-                patch({ name: event.target.value });
-              }}
+              onChange={(event) => patch({ name: event.target.value })}
               onBlur={() => void flush()}
             />
           </label>
           <label className="field">
             <span>一句话简介</span>
             <textarea
-              value={description}
+              value={role.description}
               rows={2}
               maxLength={2000}
               autoComplete="off"
               placeholder="它擅长做什么？同事会在这里看到。"
-              onChange={(event) => {
-                setDescription(event.target.value);
-                patch({ description: event.target.value });
-              }}
+              onChange={(event) => patch({ description: event.target.value })}
               onBlur={() => void flush()}
             />
           </label>
@@ -362,7 +347,12 @@ export function RoleGeneralTab({
           <button
             type="button"
             className="primary-button"
-            onClick={() => void flush().then(() => onChatWithRole(role.roleId))}
+            disabled={role.archived}
+            onClick={() =>
+              void flush().then((latest) => {
+                if (latest !== null) onChatWithRole(latest.roleId);
+              })
+            }
           >
             <Plus size={14} aria-hidden="true" />
             新开对话
