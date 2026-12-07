@@ -1035,6 +1035,7 @@
   padding: 9px 12px;
   border-bottom: 1px solid var(--line);
   background: var(--surface-subtle);
+  flex-shrink: 0;
 }
 .ai-builder__badge {
   display: inline-flex;
@@ -1142,6 +1143,7 @@
   gap: 8px;
   padding: 10px 12px;
   border-top: 1px solid var(--line);
+  flex-shrink: 0;
 }
 .ai-builder__input {
   flex: 1;
@@ -1445,7 +1447,7 @@
     height: auto;
   }
   .ai-builder__chat {
-    max-height: min(440px, 56dvh);
+    height: min(420px, 54dvh);
   }
   .ai-builder__preview {
     overflow-y: visible;

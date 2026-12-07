@@ -4243,7 +4243,7 @@
   background: var(--selected);
 }
 
-/* Compact 5-item Navigation Strip */
+/* Compact 3x2 Navigation Strip */
 .workbench-nav {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));

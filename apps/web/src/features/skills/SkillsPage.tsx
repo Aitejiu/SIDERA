@@ -74,7 +74,7 @@ function clickableTarget(target: EventTarget | null): boolean {
 }
 
 function readSkillsUrlState(): { readonly search: string; readonly scope: 'current' | 'archived' } {
-  if (window.location.pathname !== '/skills') {
+  if (!isSkillsPathname(window.location.pathname)) {
     return { search: '', scope: 'current' };
   }
   const params = new URLSearchParams(window.location.search);
@@ -82,6 +82,10 @@ function readSkillsUrlState(): { readonly search: string; readonly scope: 'curre
     search: params.get('q') ?? '',
     scope: params.get('scope') === 'archived' ? 'archived' : 'current'
   };
+}
+
+function isSkillsPathname(pathname: string): boolean {
+  return pathname === '/skills' || pathname === '/skills/';
 }
 
 function skillsUrlFor(scope: 'current' | 'archived', search: string): string {
@@ -143,7 +147,7 @@ export function SkillsPage({
   scopeRef.current = scope;
 
   useEffect(() => {
-    if (window.location.pathname !== '/skills') return;
+    if (!isSkillsPathname(window.location.pathname)) return;
     const next = skillsUrlFor(scope, search);
     const current = `${window.location.pathname}${window.location.search}`;
     if (next !== current) {
@@ -153,7 +157,7 @@ export function SkillsPage({
 
   useEffect(() => {
     const sync = () => {
-      if (window.location.pathname !== '/skills') return;
+      if (!isSkillsPathname(window.location.pathname)) return;
       const next = readSkillsUrlState();
       if (scopeRef.current !== next.scope) {
         setSelected(new Set());

@@ -222,6 +222,28 @@ describe('HSL-R2 skills URL state', () => {
     );
     expect(screen.getByRole('searchbox', { name: '搜索技能' })).toHaveValue('r2');
   });
+
+  it('accepts a trailing-slash skills URL without losing scope or query', () => {
+    const archivedSkill = skill({
+      resourceId: '55555555-5555-4555-8555-555555555555',
+      name: 'r2 尾斜杠技能',
+      archived: true
+    });
+    window.history.replaceState({}, '', '/skills/?scope=archived&q=r2');
+    render(
+      <SkillsPage
+        resources={[archivedSkill]}
+        roles={[role()]}
+        loading={false}
+        error={null}
+        onRetry={() => undefined}
+        onOpenSkill={() => undefined}
+        onChanged={() => undefined}
+      />
+    );
+    expect(screen.getByRole('tab', { name: /已归档/ })).toHaveAttribute('aria-selected', 'true');
+    expect(screen.getByRole('searchbox', { name: '搜索技能' })).toHaveValue('r2');
+  });
 });
 
 describe('HSL-R2 avatar tone without a fixed emoji', () => {
