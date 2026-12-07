@@ -1,12 +1,15 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
+  Brain,
+  Gem,
   KeyRound,
-  LockKeyhole,
   Plus,
   RefreshCw,
   RotateCcw,
   ShieldOff,
-  Search
+  Search,
+  Sparkles,
+  Zap
 } from 'lucide-react';
 
 import type {
@@ -19,7 +22,6 @@ import type {
 } from '../chat/types.js';
 import { ApiError, chatApi } from '../../shared/api/client.js';
 import { Dialog } from '../../shared/ui/Dialog.js';
-import { sourceLabel, statusLabel } from '../config/format.js';
 import { MemoryConnectionsPanel } from './MemoryConnectionsPanel.js';
 import { ConnectionsMcpPanel } from './ConnectionsMcpPanel.js';
 import {
@@ -46,6 +48,7 @@ interface ConnectionsPageProps {
   readonly onRetry: () => void;
   readonly onChanged: () => void;
   readonly onMemoryChanged?: () => void;
+  readonly onRolesChanged?: () => void;
   readonly onOpenRuntimes?: () => void;
   readonly roles?: readonly RoleSummary[];
   readonly rolesLoading?: boolean;
@@ -122,16 +125,74 @@ function usageLabel(
   };
 }
 
-function credentialUsageLabel(usage: CredentialUsage | undefined): string {
-  if (usage === 'mcp') return 'MCP';
-  return usage === 'model-provider' ? '模型提供方' : '模型提供方（旧记录）';
+const PROVIDER_DISPLAY: Readonly<Record<string, string>> = {
+  openai: 'OpenAI',
+  anthropic: 'Anthropic',
+  deepseek: 'DeepSeek',
+  google: 'Gemini',
+  openrouter: 'OpenRouter',
+  xai: 'xAI',
+  kimi: 'Kimi',
+  qwen: 'Qwen',
+  dashscope: 'DashScope',
+  mistral: 'Mistral',
+  groq: 'Groq'
+};
+
+function credentialProviderLabel(credential: CredentialSummary): string {
+  if (credential.usage === 'mcp') return 'MCP 专属密钥';
+  if (credential.providerId === undefined) return '通用密钥';
+  return (
+    PROVIDER_DISPLAY[credential.providerId.toLowerCase()] ??
+    credential.providerId
+  );
+}
+
+function credentialProviderTone(credential: CredentialSummary): string {
+  if (credential.usage === 'mcp') return 'mcp';
+  return credential.providerId?.toLowerCase() ?? 'generic';
+}
+
+function CredentialProviderIcon({
+  credential
+}: {
+  readonly credential: CredentialSummary;
+}) {
+  if (credential.usage === 'mcp') return <Zap size={14} aria-hidden="true" />;
+  switch (credential.providerId?.toLowerCase()) {
+    case 'openai':
+      return <Sparkles size={14} aria-hidden="true" />;
+    case 'anthropic':
+      return <Brain size={14} aria-hidden="true" />;
+    case 'deepseek':
+      return <Brain size={14} aria-hidden="true" />;
+    case 'google':
+      return <Gem size={14} aria-hidden="true" />;
+    default:
+      return <KeyRound size={14} aria-hidden="true" />;
+  }
+}
+
+function credentialStorageLabel(credential: CredentialSummary): string {
+  if (credential.source === 'macos_keychain' || credential.source === 'linux_secret_service') {
+    return '系统钥匙串加密保护';
+  }
+  if (credential.source === 'native_account') return '本机 CLI 账号';
+  return '本机凭据存储';
+}
+
+function credentialStatusLabel(credential: CredentialSummary): string {
+  if (credential.status === 'active') return '可用';
+  if (credential.status === 'failed') return '异常';
+  if (credential.status === 'pending') return '待确认';
+  return '已吊销';
 }
 
 function connectionView(): 'credentials' | 'memory' | 'mcp' {
   const raw = new URLSearchParams(window.location.search).get('view');
   if (raw === 'memory') return 'memory';
-  if (raw === 'mcp') return 'mcp';
-  return 'credentials';
+  if (raw === 'credentials') return 'credentials';
+  return 'mcp';
 }
 
 export function ConnectionsPage({
@@ -145,7 +206,8 @@ export function ConnectionsPage({
   onRetry,
   onChanged,
   onMemoryChanged,
-  onOpenRuntimes,
+  onRolesChanged,
+  onOpenRuntimes: _onOpenRuntimes,
   roles,
   rolesLoading = false,
   rolesError = null,
@@ -158,6 +220,9 @@ export function ConnectionsPage({
   const [search, setSearch] = useState('');
   const [dialog, setDialog] = useState<DialogState | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [mcpCreateRequest, setMcpCreateRequest] = useState(0);
+  const [memoryCreateRequest, setMemoryCreateRequest] = useState(0);
+  const [memoryRefreshRequest, setMemoryRefreshRequest] = useState(0);
 
   useEffect(() => {
     const sync = () => setView(connectionView());
@@ -174,12 +239,18 @@ export function ConnectionsPage({
     const target =
       next === 'memory'
         ? '/connections?view=memory'
-        : next === 'mcp'
-          ? '/connections?view=mcp'
+        : next === 'credentials'
+          ? '/connections?view=credentials'
           : '/connections';
     if (`${window.location.pathname}${window.location.search}` !== target) {
       window.history.pushState({}, '', target);
     }
+  };
+
+  const refreshAll = () => {
+    onRetry();
+    onReloadResources?.();
+    setMemoryRefreshRequest((current) => current + 1);
   };
 
   const current = useMemo(() => credentials.filter((item) => item.status !== 'revoked'), [credentials]);
@@ -206,36 +277,62 @@ export function ConnectionsPage({
         description={view === 'memory'
           ? '托管记忆连接与角色绑定入口；此页只读取/创建/归档连接，不启动引擎或读取正文。'
           : view === 'mcp'
-            ? '管理共享 MCP 服务定义；支持表单 / JSON 双模编辑与当场测试连接，不启动或执行工具。'
-            : '已在终端完成登录的本机 CLI 可在智能体中直接沿用账号，无需重复录入密钥；仅在需要独立供应商 API Key、MCP 凭据或托管记忆连接时在此管理。'}
-        actions={view === 'credentials' ? (
+            ? '管理共享 MCP 服务定义；支持表单 / JSON 双模编辑、批量预览与当场测试连接，不启动或执行工具。'
+            : '管理独立供应商 API Key 或 MCP 专属密钥；本机 CLI 已在终端登录的账号无需在此重复录入。'}
+        actions={
           <>
-            {onOpenRuntimes ? (
-              <button type="button" className="quiet-button" onClick={onOpenRuntimes}>
-                运行时目录
-              </button>
-            ) : null}
-            <button type="button" className="quiet-button" onClick={onRetry} disabled={loading}>
+            <button type="button" className="quiet-button" onClick={refreshAll} disabled={loading}>
               <RefreshCw size={14} aria-hidden="true" />
               刷新
             </button>
-            <button
-              type="button"
-              className="primary-button"
-              data-credential-action="create"
-              onClick={() => setDialog({ kind: 'create' })}
-            >
-              <Plus size={14} aria-hidden="true" />
-              新建凭据
-            </button>
+            {view === 'mcp' ? (
+              <button
+                type="button"
+                className="primary-button"
+                onClick={() => setMcpCreateRequest((current) => current + 1)}
+              >
+                <Plus size={14} aria-hidden="true" />
+                添加 MCP 服务
+              </button>
+            ) : view === 'memory' ? (
+              <button
+                type="button"
+                className="primary-button"
+                data-memory-action="create"
+                onClick={() => setMemoryCreateRequest((current) => current + 1)}
+              >
+                <Plus size={14} aria-hidden="true" />
+                新建记忆连接
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="primary-button"
+                data-credential-action="create"
+                onClick={() => setDialog({ kind: 'create' })}
+              >
+                <Plus size={14} aria-hidden="true" />
+                新建密钥
+              </button>
+            )}
           </>
-        ) : undefined}
+        }
       />
 
-      <div className="segmented connections-view-tabs" role="group" aria-label="连接类型">
+      <div className="segmented connections-view-tabs" role="tablist" aria-label="连接类型">
         <button
           type="button"
-          aria-pressed={view === 'credentials'}
+          role="tab"
+          aria-selected={view === 'mcp'}
+          data-connections-view="mcp"
+          onClick={() => selectView('mcp')}
+        >
+          MCP 服务
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={view === 'credentials'}
           data-connections-view="credentials"
           onClick={() => selectView('credentials')}
         >
@@ -243,19 +340,12 @@ export function ConnectionsPage({
         </button>
         <button
           type="button"
-          aria-pressed={view === 'memory'}
+          role="tab"
+          aria-selected={view === 'memory'}
           data-connections-view="memory"
           onClick={() => selectView('memory')}
         >
           记忆连接
-        </button>
-        <button
-          type="button"
-          aria-pressed={view === 'mcp'}
-          data-connections-view="mcp"
-          onClick={() => selectView('mcp')}
-        >
-          MCP 服务
         </button>
       </div>
 
@@ -264,6 +354,8 @@ export function ConnectionsPage({
           roles={roles}
           rolesLoading={rolesLoading}
           rolesError={rolesError}
+          createRequest={memoryCreateRequest}
+          refreshRequest={memoryRefreshRequest}
           onChanged={onMemoryChanged}
         />
       ) : view === 'mcp' ? (
@@ -271,7 +363,12 @@ export function ConnectionsPage({
           resources={resources}
           resourcesError={resourcesError}
           credentials={credentials}
+          roles={roles}
+          rolesLoading={rolesLoading}
+          rolesError={rolesError}
+          createRequest={mcpCreateRequest}
           {...(onReloadResources === undefined ? {} : { onReloadResources })}
+          {...(onRolesChanged === undefined ? {} : { onRolesChanged })}
         />
       ) : (
         <>
@@ -281,7 +378,7 @@ export function ConnectionsPage({
             <input
               type="search"
               aria-label="搜索连接"
-              placeholder="搜索 alias、来源或状态…"
+              placeholder="搜索密钥别名或供应商…"
               value={search}
               onChange={(event) => setSearch(event.target.value)}
             />
@@ -291,156 +388,131 @@ export function ConnectionsPage({
               当前 <span>{current.length}</span>
             </button>
             <button type="button" aria-pressed={scope === 'revoked'} onClick={() => setScope('revoked')}>
-              已撤销 <span>{revoked.length}</span>
+              已吊销 <span>{revoked.length}</span>
             </button>
           </div>
         </div>
 
         {actionError ? <ErrorNotice message={actionError} /> : null}
         {loading ? (
-          <LoadingState label="正在读取凭据 metadata…" />
+          <LoadingState label="正在读取密钥列表…" />
         ) : error ? (
           <ErrorNotice message={error} onRetry={onRetry} />
         ) : visible.length === 0 ? (
           query !== '' ? (
             <EmptyState
-              title="没有匹配的连接"
-              description={`没有凭据匹配 “${search.trim()}”。`}
+              title="没有匹配的密钥"
+              description={`没有密钥匹配 “${search.trim()}”。`}
               action={
                 <button type="button" className="quiet-button" onClick={() => setSearch('')}>清除搜索</button>
               }
             />
           ) : scope === 'revoked' ? (
-            <EmptyState title="还没有已撤销凭据" description="撤销后的凭据引用会出现在这里。" />
+            <EmptyState title="还没有已吊销密钥" description="吊销后的密钥引用会出现在这里。" />
           ) : (
             <EmptyState
-              title="还没有凭据"
-              description="使用上方的「新建凭据」手工录入一个本机凭据；这不会读取 Native 账号，也不会调用模型。"
+              title="还没有密钥"
+              description="使用上方的「新建密钥」手工录入一个本机密钥；这不会读取 Native 账号，也不会调用模型。"
             />
           )
         ) : (
-          <div className="config-table-wrap">
-            <table className="config-table">
-              <thead>
-                <tr>
-                  <th scope="col">Alias</th>
-                  <th scope="col">来源</th>
-                  <th scope="col">用途</th>
-                  <th scope="col">适用供应商 (Provider)</th>
-                  <th scope="col">状态</th>
-                  <th scope="col">版本</th>
-                  <th scope="col">使用关系</th>
-                  <th scope="col">最近更新</th>
-                  <th scope="col"><span className="sr-only">操作</span></th>
-                </tr>
-              </thead>
-              <tbody>
-                {visible.map((credential) => {
-                  const usage = usageLabel(credential, configs);
-                  const isMcp = credential.usage === 'mcp';
-                  const compatibleBrands =
-                    !isMcp && credential.providerId
-                      ? compatibleRuntimeBrandsForProvider(
-                          credential.providerId,
-                          runtimes,
-                          runtimePreferences
-                        )
-                      : [];
-                  return (
-                    <tr key={credential.credentialId}>
-                      <td>
-                        <div className="config-identity">
-                          <span className="config-avatar config-avatar--square" aria-hidden="true">
-                            <LockKeyhole size={15} />
-                          </span>
-                          <div>
-                            <strong className="config-strong" title={credential.alias}>{credential.alias}</strong>
-                            <span className="config-subline">本机凭据引用</span>
-                          </div>
-                        </div>
-                      </td>
-                      <td>{sourceLabel(credential.source)}</td>
-                      <td>{credentialUsageLabel(credential.usage)}</td>
-                      <td>
-                        {isMcp ? (
-                          <span className="config-muted">—</span>
-                        ) : credential.providerId ? (
-                          <div>
-                            <StatusBadge tone="neutral">{credential.providerId}</StatusBadge>
-                            {compatibleBrands.length > 0 ? (
-                              <span className="config-subline">
-                                兼容：{compatibleBrands.map((b) => b.displayName).join('、')}
-                              </span>
-                            ) : null}
-                          </div>
-                        ) : (
-                          <StatusBadge tone="neutral">通用（未限定）</StatusBadge>
-                        )}
-                      </td>
-                      <td>
-                        <StatusBadge tone={credentialTone(credential.status)}>
-                          {statusLabel(credential.status)}
-                        </StatusBadge>
-                        {credential.failureCode ? (
-                          <span className="config-subline config-subline--warn">
-                            {credentialFailureText(credential.failureCode)}
-                          </span>
-                        ) : null}
-                      </td>
-                      <td>V{credential.version}</td>
-                      <td>
-                        {configsError ? (
-                          <span className="config-muted">使用关系未核验</span>
-                        ) : usage.used.length === 0 ? (
-                          <span className="config-muted">未被运行配置引用</span>
-                        ) : (
-                          <span title={usage.used.map((config) => config.name).join('、')}>
-                            {usage.used.length} 个运行配置
-                          </span>
-                        )}
-                      </td>
-                      <td><time dateTime={credential.updatedAt}>{new Date(credential.updatedAt).toLocaleString()}</time></td>
-                      <td className="config-row-actions">
-                        {credential.status !== 'revoked' ? (
-                          <>
-                            <button
-                              type="button"
-                              className="quiet-button"
-                              aria-label={`轮换 ${credential.alias}`}
-                              data-credential-action="rotate"
-                              data-credential-id={credential.credentialId}
-                              onClick={() => setDialog({ kind: 'rotate', credential })}
-                            >
-                              <RotateCcw size={13} aria-hidden="true" />
-                              轮换
-                            </button>
-                            <button
-                              type="button"
-                              className="icon-button"
-                              title="撤销凭据"
-                              aria-label={`撤销 ${credential.alias}`}
-                              data-credential-action="revoke"
-                              data-credential-id={credential.credentialId}
-                              onClick={() => setDialog({ kind: 'revoke', credential })}
-                            >
-                              <ShieldOff size={14} aria-hidden="true" />
-                            </button>
-                          </>
-                        ) : (
-                          <span className="config-muted">已撤销</span>
-                        )}
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
+          <div className="connections-credential-list" role="list" aria-label="API 密钥列表">
+            {visible.map((credential) => {
+              const usage = usageLabel(credential, configs);
+              const mcpRefs = resources.filter(
+                (resource) =>
+                  resource.kind === 'mcp' &&
+                  !resource.archived &&
+                  resource.package !== undefined &&
+                  'credentialIds' in resource.package &&
+                  resource.package.credentialIds.includes(credential.credentialId)
+              ).length;
+              const referenceCount = usage.used.length + mcpRefs;
+              return (
+                <div
+                  key={credential.credentialId}
+                  className="connections-credential-row"
+                  role="listitem"
+                >
+                  <span
+                    className={`credential-provider-badge credential-provider-badge--${credentialProviderTone(
+                      credential
+                    )}`}
+                  >
+                    <CredentialProviderIcon credential={credential} />
+                    <span>{credentialProviderLabel(credential)}</span>
+                  </span>
+                  <div className="credential-identity">
+                    <strong className="config-strong" title={credential.alias}>
+                      {credential.alias}
+                    </strong>
+                    <span className="config-subline">
+                      {credentialStorageLabel(credential)}
+                    </span>
+                  </div>
+                  <div className="credential-status">
+                    <StatusBadge tone={credentialTone(credential.status)}>
+                      {credentialStatusLabel(credential)}
+                    </StatusBadge>
+                    {credential.failureCode ? (
+                      <span className="config-subline config-subline--warn">
+                        {credentialFailureText(credential.failureCode)}
+                      </span>
+                    ) : null}
+                  </div>
+                  <span className="credential-ref-count">
+                    {configsError ? (
+                      <span className="config-muted">引用未核验</span>
+                    ) : referenceCount === 0 ? (
+                      <span className="config-muted">未被引用</span>
+                    ) : (
+                      <span title={`${usage.used.length} 个运行配置 · ${mcpRefs} 个 MCP 服务`}>
+                        {referenceCount} 处引用
+                      </span>
+                    )}
+                  </span>
+                  <time className="credential-updated" dateTime={credential.updatedAt}>
+                    {new Date(credential.updatedAt).toLocaleDateString()}
+                  </time>
+                  <div className="credential-actions">
+                    {credential.status !== 'revoked' ? (
+                      <>
+                        <button
+                          type="button"
+                          className="quiet-button"
+                          aria-label={`轮换 ${credential.alias}`}
+                          data-credential-action="rotate"
+                          data-credential-id={credential.credentialId}
+                          onClick={() => setDialog({ kind: 'rotate', credential })}
+                        >
+                          <RotateCcw size={13} aria-hidden="true" />
+                          轮换密钥
+                        </button>
+                        <button
+                          type="button"
+                          className="quiet-button"
+                          aria-label={`吊销 ${credential.alias}`}
+                          data-credential-action="revoke"
+                          data-credential-id={credential.credentialId}
+                          onClick={() => setDialog({ kind: 'revoke', credential })}
+                        >
+                          <ShieldOff size={13} aria-hidden="true" />
+                          吊销
+                        </button>
+                      </>
+                    ) : (
+                      <span className="config-muted">已吊销</span>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
           </div>
         )}
 
         <p className="config-footnote">
           <KeyRound size={13} aria-hidden="true" />
-          Secret 只存在于当前新建/轮换提交的生命周期；成功、失败或关闭后清空，不进入会话存储、草稿缓存或列表。
+          密钥只存在于当前新建/轮换提交的生命周期；成功、失败或关闭后清空，不进入会话存储、草稿缓存或列表。
         </p>
         </>
       )}
@@ -591,7 +663,7 @@ function CreateCredentialDialog({
 
   return (
     <Dialog
-      title="新建本机凭据"
+      title="新建 API 密钥"
       description="手工录入。不会读取 Native 账号、现有 auth 文件或全局环境变量。"
       onClose={close}
       busy={busy}
@@ -610,7 +682,7 @@ function CreateCredentialDialog({
               onClick={() => void submit()}
               disabled={busy || alias.trim() === '' || secret === ''}
             >
-              {busy ? '正在写入…' : '保存凭据'}
+              {busy ? '正在写入…' : '保存密钥'}
             </button>
           </>
         )
@@ -618,7 +690,7 @@ function CreateCredentialDialog({
     >
       <div className="config-form">
         <label className="field">
-          <span>Alias</span>
+          <span>密钥别名</span>
           <input
             value={alias}
             onChange={(event) => setAlias(event.target.value)}
@@ -647,7 +719,7 @@ function CreateCredentialDialog({
         </label>
         {usage === 'model-provider' ? (
           <label className="field">
-            <span>适用模型供应商（Provider）</span>
+            <span>适用模型供应商</span>
             <select
               value={providerId}
               onChange={(event) => setProviderId(event.target.value)}
@@ -739,8 +811,8 @@ function RotateCredentialDialog({
 
   return (
     <Dialog
-      title="轮换凭据 Secret"
-      description="只替换这个凭据引用的 Secret，不改变 alias、来源或运行配置引用。"
+      title="轮换密钥"
+      description="只替换这个密钥引用的 Secret，不改变别名、来源或运行配置引用。"
       onClose={close}
       busy={busy}
       fallbackFocus={fallbackFocus}
@@ -819,8 +891,8 @@ function RevokeCredentialDialog({
 
   return (
     <Dialog
-      title="撤销凭据"
-      description="撤销会从本机凭据存储删除该引用的 Secret；角色/运行配置中的引用不会被自动替换。"
+      title="吊销密钥"
+      description="吊销会从本机密钥存储删除该引用的 Secret；角色/运行配置中的引用不会被自动替换。"
       onClose={onClose}
       busy={busy}
       fallbackFocus={fallbackFocus}
@@ -835,7 +907,7 @@ function RevokeCredentialDialog({
               取消
             </button>
             <button type="button" className="primary-button" onClick={() => void submit()} disabled={busy}>
-              {busy ? '正在撤销…' : `撤销 ${credential.alias}`}
+              {busy ? '正在吊销…' : `吊销 ${credential.alias}`}
             </button>
           </>
         )
@@ -843,7 +915,7 @@ function RevokeCredentialDialog({
     >
       <div className="config-form">
         <p>
-          将撤销 <strong>{credential.alias}</strong>（{credential.credentialId}，V{credential.version}）。
+          将吊销 <strong>{credential.alias}</strong>（{credential.credentialId}，V{credential.version}）。
           使用它的运行配置会变为待补配置，不会自动切换到其他 Key。
         </p>
         {error ? <p className="form-error" role="alert">{error}</p> : null}

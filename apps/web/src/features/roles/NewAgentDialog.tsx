@@ -36,6 +36,7 @@ type CreateMode = 'quick' | 'ai';
 
 interface NewAgentDialogProps {
   readonly template?: RoleSummary | null;
+  readonly initialRuntimeId?: string;
   readonly configs?: readonly RuntimeConfigSummary[];
   readonly runtimes: readonly RuntimeInstallation[];
   readonly runtimePreferences?: Readonly<Record<string, string>>;
@@ -59,10 +60,17 @@ interface NewAgentDialogProps {
 function draftFromTemplate(
   template: RoleSummary | null | undefined,
   configs: readonly RuntimeConfigSummary[],
-  resources: readonly ResourceSummary[]
+  resources: readonly ResourceSummary[],
+  initialRuntimeId: string | undefined
 ): { readonly draft: AgentCreateDraft; readonly nonSkillRefs: readonly ResourceRef[] } {
   if (template === null || template === undefined) {
-    return { draft: EMPTY_AGENT_DRAFT, nonSkillRefs: [] };
+    return {
+      draft: {
+        ...EMPTY_AGENT_DRAFT,
+        ...(initialRuntimeId === undefined ? {} : { runtimeId: initialRuntimeId })
+      },
+      nonSkillRefs: []
+    };
   }
   const config = configs.find(
     (item) => item.runtimeConfigId === template.runtimeConfigId
@@ -105,6 +113,7 @@ function draftFromTemplate(
 
 export function NewAgentDialog({
   template = null,
+  initialRuntimeId,
   configs = [],
   runtimes,
   runtimePreferences = {},
@@ -124,7 +133,7 @@ export function NewAgentDialog({
   onReloadResources
 }: NewAgentDialogProps) {
   const initial = useMemo(
-    () => draftFromTemplate(template, configs, resources),
+    () => draftFromTemplate(template, configs, resources, initialRuntimeId),
     // Template identity only changes when the dialog is reopened for another role.
     // eslint-disable-next-line react-hooks/exhaustive-deps
     []

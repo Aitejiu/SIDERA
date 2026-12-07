@@ -299,6 +299,7 @@ describe('UXR1-M3 agents and pages redesign', () => {
   });
 
   it('cleans up duplicate primary CTAs and legacy copy on connections and skills pages', () => {
+    window.history.replaceState({}, '', '/connections?view=credentials');
     render(
       <ConnectionsPage
         credentials={[]}
@@ -310,9 +311,9 @@ describe('UXR1-M3 agents and pages redesign', () => {
         onChanged={vi.fn()}
       />
     );
-    expect(screen.getAllByRole('button', { name: '新建凭据' })).toHaveLength(1);
+    expect(screen.getAllByRole('button', { name: '新建密钥' })).toHaveLength(1);
     expect(
-      screen.getByText(/已在终端完成登录的本机 CLI 可在智能体中直接沿用账号/)
+      screen.getByText(/本机 CLI 已在终端登录的账号无需在此重复录入/)
     ).toBeVisible();
     expect(screen.queryByText(/integration 级/)).not.toBeInTheDocument();
     cleanup();

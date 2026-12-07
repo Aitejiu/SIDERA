@@ -174,89 +174,57 @@ export function TerminalsListPage({
           }
         />
       ) : (
-        <div className="config-table-wrap">
-          <table className="config-table">
-            <thead>
-              <tr>
-                <th scope="col">工作目录</th>
-                <th scope="col">运行时</th>
-                <th scope="col">进程身份</th>
-                <th scope="col">世代</th>
-                <th scope="col">尺寸</th>
-                <th scope="col">状态</th>
-                <th scope="col">控制状态</th>
-                <th scope="col">
-                  <span className="sr-only">操作</span>
-                </th>
-              </tr>
-            </thead>
-            <tbody>
-              {terminals.map((terminal) => {
-                const lifecycle = stateBadge(terminal.state);
-                const control = controlSummary(terminal);
-                return (
-                  <tr key={terminal.terminalId}>
-                    <td>
-                      <div className="config-identity">
-                        <span
-                          className="config-avatar config-avatar--square"
-                          aria-hidden="true"
-                        >
-                          <TerminalSquare size={15} />
-                        </span>
-                        <div>
-                          <button
-                            type="button"
-                            className="config-link"
-                            onClick={() => onOpenTerminal(terminal)}
-                          >
-                            {formatTerminalTitle(terminal)}
-                          </button>
-                          <span
-                            className="config-subline config-mono"
-                            title={terminal.workspaceDirectory}
-                          >
-                            {terminal.workspaceDirectory}
-                          </span>
-                        </div>
-                      </div>
-                    </td>
-                    <td className="config-nowrap">
-                      <span className="config-mono">{terminal.runtimeKind}</span>
-                    </td>
-                    <td className="config-nowrap">
-                      <span className="config-mono">
-                        {terminal.identity.address} · PID {terminal.identity.pid}
-                      </span>
-                    </td>
-                    <td className="config-nowrap">第 {terminal.generation} 代</td>
-                    <td className="config-nowrap">
-                      <span className="config-mono">
-                        {terminal.cols}×{terminal.rows}
-                      </span>
-                    </td>
-                    <td className="config-nowrap">
-                      <StatusBadge tone={lifecycle.tone}>{lifecycle.label}</StatusBadge>
-                    </td>
-                    <td className="config-nowrap">
-                      <StatusBadge tone={control.tone}>{control.label}</StatusBadge>
-                    </td>
-                    <td className="config-nowrap">
-                      <div className="config-row-actions">
-                        <button
-                          type="button"
-                          className="quiet-button"
-                          onClick={() => onOpenTerminal(terminal)}
-                        >
-                          打开
-                        </button>
-                      </div>
-                    </td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
+        <div className="terminals-studio-list" role="list" aria-label="交互终端列表">
+          {terminals.map((terminal) => {
+            const lifecycle = stateBadge(terminal.state);
+            const control = controlSummary(terminal);
+            return (
+              <div key={terminal.terminalId} className="terminal-studio-row" role="listitem">
+                <div className="terminal-row-identity">
+                  <span className="config-avatar config-avatar--square" aria-hidden="true">
+                    <TerminalSquare size={15} />
+                  </span>
+                  <div>
+                    <button
+                      type="button"
+                      className="config-link"
+                      onClick={() => onOpenTerminal(terminal)}
+                    >
+                      {formatTerminalTitle(terminal)}
+                    </button>
+                    <span
+                      className="config-subline config-mono"
+                      title={terminal.workspaceDirectory}
+                    >
+                      {terminal.workspaceDirectory}
+                    </span>
+                  </div>
+                </div>
+                <span className="terminal-row-runtime config-mono">
+                  {terminal.runtimeKind}
+                </span>
+                <span className="terminal-row-address config-mono">
+                  {terminal.identity.address} · PID {terminal.identity.pid}
+                </span>
+                <span className="terminal-row-status">
+                  <StatusBadge tone={lifecycle.tone}>{lifecycle.label}</StatusBadge>
+                  <StatusBadge tone={control.tone}>{control.label}</StatusBadge>
+                </span>
+                <span className="terminal-row-meta config-mono">
+                  第 {terminal.generation} 代 · {terminal.cols}×{terminal.rows}
+                </span>
+                <div className="terminal-row-actions">
+                  <button
+                    type="button"
+                    className="quiet-button"
+                    onClick={() => onOpenTerminal(terminal)}
+                  >
+                    打开
+                  </button>
+                </div>
+              </div>
+            );
+          })}
         </div>
       )}
 

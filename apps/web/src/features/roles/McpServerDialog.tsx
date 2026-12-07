@@ -13,6 +13,7 @@ import type {
 } from '../chat/types.js';
 import { ApiError, chatApi } from '../../shared/api/client.js';
 import { Dialog } from '../../shared/ui/Dialog.js';
+import { syncMountedRolesToRevision } from './AssignResourceToAgentsDialog.js';
 
 interface ValueRow {
   readonly key: string;
@@ -253,14 +254,21 @@ export interface McpServerDialogResult {
 
 interface McpServerDialogProps {
   readonly role?: RoleSummary;
+  readonly roles?: readonly RoleSummary[];
   readonly resource?: ResourceSummary;
   readonly credentials: readonly CredentialSummary[];
   readonly onClose: () => void;
   readonly onSaved: (result: McpServerDialogResult) => void;
 }
 
+interface JsonProbeState {
+  readonly busy: boolean;
+  readonly result?: McpProbeResult;
+}
+
 export function McpServerDialog({
   role,
+  roles = [],
   resource,
   credentials,
   onClose,
@@ -280,7 +288,17 @@ export function McpServerDialog({
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [probe, setProbe] = useState<McpProbeResult | null>(null);
+  const [jsonPreview, setJsonPreview] = useState<
+    readonly { name: string; definition: McpDefinition }[] | null
+  >(null);
+  const [jsonPreviewError, setJsonPreviewError] = useState<string | null>(null);
+  const [jsonPreviewBusy, setJsonPreviewBusy] = useState(false);
+  const [jsonProbeResults, setJsonProbeResults] = useState<
+    Readonly<Record<number, JsonProbeState>>
+  >({});
+  const [probeProgress, setProbeProgress] = useState<{ done: number; total: number } | null>(null);
   const request = useRef(0);
+  const previewRequest = useRef(0);
   const probeAbortRef = useRef<AbortController | null>(null);
   const latestResourceRef = useRef<ResourceSummary | null>(resource ?? null);
 
@@ -339,6 +357,47 @@ export function McpServerDialog({
 
   const currentDefinition = useMemo(() => definitionFromForm(form), [form]);
 
+  useEffect(() => {
+    if (tab !== 'json' || editing || jsonText.trim() === '') {
+      setJsonPreview(null);
+      setJsonPreviewError(null);
+      setJsonPreviewBusy(false);
+      return;
+    }
+    const requestId = ++previewRequest.current;
+    setJsonPreviewBusy(true);
+    setJsonPreviewError(null);
+    const timer = window.setTimeout(() => {
+      void chatApi
+        .parseMcpJson({
+          json: jsonText,
+          ...(name.trim() === '' ? {} : { fallbackName: name.trim() })
+        })
+        .then((parsed) => {
+          if (requestId !== previewRequest.current) return;
+          const servers = parsed.servers.map((server) => ({
+            name: server.name,
+            definition: server.definition
+          }));
+          setJsonPreview(servers);
+          setJsonServers(servers);
+        })
+        .catch((error) => {
+          if (requestId !== previewRequest.current) return;
+          setJsonPreview(null);
+          setJsonPreviewError(
+            error instanceof Error ? error.message : String(error)
+          );
+        })
+        .finally(() => {
+          if (requestId === previewRequest.current) setJsonPreviewBusy(false);
+        });
+    }, 300);
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, [editing, jsonText, name, tab]);
+
   const buildEntries = async (): Promise<
     readonly { name: string; definition: McpDefinition }[]
   > => {
@@ -377,10 +436,49 @@ export function McpServerDialog({
     setProbeBusy(true);
     setError(null);
     setProbe(null);
+    setJsonProbeResults({});
+    setProbeProgress(null);
     try {
       const entries = await buildEntries();
-      const first = entries[0];
-      if (first === undefined) throw new Error('没有可测试的 MCP 配置。');
+      if (entries.length === 0) throw new Error('没有可测试的 MCP 配置。');
+      if (entries.length > 1) {
+        const results: Record<number, JsonProbeState> = {};
+        for (let index = 0; index < entries.length; index += 1) {
+          const entry = entries[index]!;
+          setProbeProgress({ done: index, total: entries.length });
+          results[index] = { busy: true };
+          setJsonProbeResults({ ...results });
+          try {
+            results[index] = {
+              busy: false,
+              result: await chatApi.probeMcp(
+                { definition: entry.definition, timeoutMs: 12_000 },
+                controller.signal
+              )
+            };
+          } catch (probeError) {
+            results[index] = {
+              busy: false,
+              result: {
+                ok: false,
+                transport: entry.definition.transport,
+                latencyMs: 0,
+                tools: [],
+                error: {
+                  code: 'probe_failed',
+                  message:
+                    probeError instanceof Error ? probeError.message : String(probeError)
+                }
+              }
+            };
+          }
+          if (controller.signal.aborted) return;
+          setJsonProbeResults({ ...results });
+        }
+        setProbeProgress({ done: entries.length, total: entries.length });
+        return;
+      }
+      const first = entries[0]!;
       const result = await chatApi.probeMcp(
         { definition: first.definition, timeoutMs: 12_000 },
         controller.signal
@@ -461,6 +559,17 @@ export function McpServerDialog({
         const savedResource = await saveResourceDefinition(target, firstEntry.definition);
         latestResourceRef.current = savedResource;
         saved.push(savedResource);
+        if (roles.length > 0) {
+          try {
+            await syncMountedRolesToRevision(
+              savedResource.resourceId,
+              savedResource.revision,
+              roles
+            );
+          } catch {
+            // The definition is saved; the caller can refresh role state and retry later.
+          }
+        }
       } else {
         for (const entry of entries) {
           const ownership: ResourceOwnership = { kind: 'shared' };
@@ -550,7 +659,11 @@ export function McpServerDialog({
             onClick={() => void probeDraft()}
           >
             <Zap size={14} aria-hidden="true" />
-            {probeBusy ? '正在测试…' : '测试连接'}
+            {probeBusy && probeProgress !== null
+              ? `正在测试 ${probeProgress.done} / ${probeProgress.total}…`
+              : probeBusy
+                ? '正在测试…'
+                : '测试连接'}
           </button>
           <button type="button" className="quiet-button" onClick={close} disabled={busy}>
             取消
@@ -690,13 +803,64 @@ export function McpServerDialog({
               onChange={(event) => {
                 setJsonText(event.target.value);
                 setJsonServers(null);
+                setJsonPreview(null);
+                setJsonPreviewError(null);
+                setJsonProbeResults({});
               }}
             />
           </label>
-          {jsonServers !== null && jsonServers.length > 1 ? (
-            <p className="config-subline" role="status">
-              已解析 {jsonServers.length} 个 server，保存时会全部创建并挂载。
+          {jsonPreviewBusy && jsonPreview === null ? (
+            <p className="config-subline" role="status">正在解析 JSON 服务…</p>
+          ) : null}
+          {jsonPreviewError !== null ? (
+            <p className="config-muted-block" role="status">
+              JSON 暂未识别：{jsonPreviewError}
             </p>
+          ) : null}
+          {jsonPreview !== null && jsonPreview.length > 1 ? (
+            <section className="mcp-json-preview" aria-label="已识别 MCP 服务">
+              <header className="mcp-json-preview__header">
+                <strong>已识别 {jsonPreview.length} 个 MCP 服务</strong>
+                <span className="config-subline">保存时会一次性创建并返回全部服务。</span>
+              </header>
+              <ul className="mcp-json-preview__list">
+                {jsonPreview.map((server, index) => {
+                  const result = jsonProbeResults[index];
+                  const summary =
+                    server.definition.transport === 'stdio'
+                      ? server.definition.command.join(' ')
+                      : server.definition.url;
+                  return (
+                    <li key={`${server.name}:${index}`}>
+                      <span
+                        className={`mcp-transport-badge mcp-transport-badge--${server.definition.transport}`}
+                      >
+                        {server.definition.transport.toUpperCase()}
+                      </span>
+                      <span className="mcp-json-preview__body">
+                        <strong>{server.name}</strong>
+                        <code title={summary}>{summary}</code>
+                      </span>
+                      <span className="mcp-json-preview__result">
+                        {result?.busy === true ? (
+                          '测试中…'
+                        ) : result?.result !== undefined ? (
+                          result.result.ok ? (
+                            <span className="is-ok">
+                              ✓ {result.result.tools.length} 个工具 · {result.result.latencyMs} ms
+                            </span>
+                          ) : (
+                            <span className="is-error">
+                              失败：{result.result.error?.message ?? '未知错误'}
+                            </span>
+                          )
+                        ) : null}
+                      </span>
+                    </li>
+                  );
+                })}
+              </ul>
+            </section>
           ) : null}
           <p className="config-footnote">
             支持标准 <code>{'{"mcpServers": {...}}'}</code> 与 OpenCode <code>{'{"mcp": {...}}'}</code> 格式；

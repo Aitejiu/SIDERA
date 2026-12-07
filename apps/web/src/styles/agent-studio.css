@@ -2085,3 +2085,583 @@ button.used-by-agents-pill--empty:hover {
     width: 100%;
   }
 }
+
+/* ---------- NCS-M2 connections, runtimes and terminals ---------- */
+.runtimes-rail__item-name {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.runtimes-rail__item-name .runtime-choice__dot {
+  flex: 0 0 auto;
+}
+.runtime-choice__dot.is-attention {
+  background: var(--attention);
+}
+.runtimes-rail__item-badges {
+  display: grid;
+  justify-items: end;
+  gap: 1px;
+  min-width: 0;
+}
+.runtimes-rail__agents {
+  color: var(--muted);
+  font-size: 10px;
+  line-height: 14px;
+  white-space: nowrap;
+}
+.runtime-agents-sheet .editorial-sheet__header,
+.runtime-models-sheet .editorial-sheet__header {
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.runtime-agent-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.runtime-agent-card {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  min-width: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-lg);
+  background: var(--surface);
+  text-align: left;
+  color: var(--ink);
+  cursor: pointer;
+}
+.runtime-agent-card:hover {
+  background: var(--surface-subtle);
+}
+.runtime-agent-card:disabled {
+  cursor: default;
+}
+.runtime-agent-card__body {
+  display: grid;
+  gap: 1px;
+  min-width: 0;
+}
+.runtime-agent-card__body strong,
+.runtime-agent-card__body span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.runtime-agent-card__body strong {
+  font-size: 12px;
+  font-weight: 600;
+}
+.runtime-agent-card__body span {
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: 10px;
+}
+.runtime-model-search {
+  width: min(280px, 100%);
+  margin-bottom: 8px;
+}
+.runtime-model-list {
+  display: grid;
+  gap: 0;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-lg);
+}
+.runtime-model-list li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 12px;
+  padding: 7px 10px;
+  background: var(--surface);
+}
+.runtime-model-list li + li {
+  border-top: 1px solid var(--line);
+}
+.runtime-model-list__identity {
+  display: grid;
+  gap: 1px;
+  min-width: 0;
+}
+.runtime-model-list__identity strong {
+  color: var(--ink);
+  font-size: 12px;
+  font-weight: 600;
+}
+.runtime-model-list__identity span {
+  color: var(--muted);
+  font-size: 10px;
+  overflow-wrap: anywhere;
+}
+.runtime-model-list__badges {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+}
+.runtime-model-efforts {
+  color: var(--muted);
+  font-size: 10px;
+}
+
+.connections-credential-list,
+.connections-memory-list,
+.terminals-studio-list,
+.mcp-service-list {
+  display: grid;
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-xl);
+  background: var(--surface);
+}
+.connections-credential-row {
+  display: grid;
+  grid-template-columns: minmax(0, 190px) minmax(0, 1fr) 108px 104px 90px auto;
+  grid-template-areas: "provider identity status refs updated actions";
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+}
+.connections-credential-row + .connections-credential-row,
+.connections-memory-row + .connections-memory-row,
+.terminal-studio-row + .terminal-studio-row,
+.mcp-service-row + .mcp-service-row {
+  border-top: 1px solid var(--line);
+}
+.connections-credential-row:hover,
+.connections-memory-row:hover,
+.terminal-studio-row:hover,
+.mcp-service-row:hover {
+  background: var(--surface-subtle);
+}
+.credential-provider-badge {
+  grid-area: provider;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  justify-self: start;
+  max-width: 100%;
+  padding: 3px 8px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--surface-subtle);
+  color: var(--secondary);
+  font-size: 11px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.credential-provider-badge--openai {
+  color: #0f766e;
+  border-color: #99f6e4;
+  background: #f0fdfa;
+}
+.credential-provider-badge--anthropic {
+  color: #9a3412;
+  border-color: #fed7aa;
+  background: #fff7ed;
+}
+.credential-provider-badge--google {
+  color: #1d4ed8;
+  border-color: #bfdbfe;
+  background: #eff6ff;
+}
+.credential-provider-badge--mcp {
+  color: #6d28d9;
+  border-color: #ddd6fe;
+  background: #f5f3ff;
+}
+[data-theme="dark"] .credential-provider-badge--openai {
+  color: #5eead4;
+  border-color: #115e59;
+  background: #042f2e;
+}
+[data-theme="dark"] .credential-provider-badge--anthropic {
+  color: #fdba74;
+  border-color: #7c2d12;
+  background: #431407;
+}
+[data-theme="dark"] .credential-provider-badge--google {
+  color: #93c5fd;
+  border-color: #1e3a8a;
+  background: #172554;
+}
+[data-theme="dark"] .credential-provider-badge--mcp {
+  color: #c4b5fd;
+  border-color: #4c1d95;
+  background: #2e1065;
+}
+.credential-identity {
+  grid-area: identity;
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+.credential-identity strong {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.credential-status {
+  grid-area: status;
+  display: grid;
+  gap: 3px;
+  justify-items: start;
+  min-width: 0;
+}
+.credential-ref-count {
+  grid-area: refs;
+  color: var(--muted);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+.credential-updated {
+  grid-area: updated;
+  color: var(--faint);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+.credential-actions {
+  grid-area: actions;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 4px;
+}
+
+.mcp-service-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 8px 12px;
+  padding: 11px 12px;
+}
+.mcp-service-row__main {
+  display: grid;
+  gap: 5px;
+  min-width: 0;
+}
+.mcp-service-row__titleline {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+.mcp-service-row__titleline strong {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.mcp-service-row__summary {
+  display: block;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 17px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.mcp-service-row__meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.mcp-controlled-secret {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 7px;
+  border: 1px solid var(--attention-line);
+  border-radius: 999px;
+  background: var(--attention-bg);
+  color: var(--attention);
+  font-size: 10px;
+  line-height: 16px;
+}
+.mcp-service-row__actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 4px;
+}
+.mcp-service-row__readonly {
+  align-self: start;
+  justify-self: end;
+  font-size: 11px;
+}
+.mcp-service-row .mcp-probe-inline {
+  grid-column: 1 / -1;
+  margin-top: 0;
+}
+.mcp-json-preview {
+  display: grid;
+  gap: 6px;
+  padding: 9px 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-lg);
+  background: var(--surface);
+}
+.mcp-json-preview__header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 4px 10px;
+  font-size: 12px;
+}
+.mcp-json-preview__list {
+  display: grid;
+  gap: 0;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+}
+.mcp-json-preview__list li {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) minmax(0, 150px);
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  background: var(--surface-subtle);
+}
+.mcp-json-preview__list li + li {
+  border-top: 1px solid var(--line);
+}
+.mcp-json-preview__body {
+  display: grid;
+  gap: 1px;
+  min-width: 0;
+}
+.mcp-json-preview__body strong,
+.mcp-json-preview__body code {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.mcp-json-preview__body strong {
+  font-size: 12px;
+}
+.mcp-json-preview__body code {
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: 10px;
+}
+.mcp-json-preview__result {
+  color: var(--muted);
+  font-size: 10px;
+  text-align: right;
+  overflow-wrap: anywhere;
+}
+.mcp-json-preview__result .is-ok {
+  color: var(--complete);
+}
+.mcp-json-preview__result .is-error {
+  color: var(--blocked);
+}
+
+.connections-memory-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr) 100px minmax(0, 130px) auto;
+  grid-template-areas: "identity location status bindings actions";
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+}
+.memory-row-identity {
+  grid-area: identity;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+}
+.memory-row-identity > div {
+  display: grid;
+  gap: 1px;
+  min-width: 0;
+}
+.memory-row-identity strong,
+.memory-row-identity span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.memory-row-location {
+  grid-area: location;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.memory-row-status {
+  grid-area: status;
+  display: grid;
+  gap: 2px;
+  justify-items: start;
+}
+.memory-row-bindings {
+  grid-area: bindings;
+  min-width: 0;
+  color: var(--muted);
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+.memory-row-actions {
+  grid-area: actions;
+  display: flex;
+  justify-content: flex-end;
+}
+
+.terminal-studio-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1.6fr) 80px 160px 180px 120px auto;
+  grid-template-areas: "identity runtime address status meta actions";
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+}
+.terminal-row-identity {
+  grid-area: identity;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+}
+.terminal-row-identity > div {
+  display: grid;
+  gap: 1px;
+  min-width: 0;
+}
+.terminal-row-identity .config-link,
+.terminal-row-identity .config-subline {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.terminal-row-runtime {
+  grid-area: runtime;
+  color: var(--muted);
+  font-size: 11px;
+}
+.terminal-row-address {
+  grid-area: address;
+  display: block;
+  overflow: hidden;
+  color: var(--muted);
+  font-size: 10px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.terminal-row-status {
+  grid-area: status;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.terminal-row-meta {
+  grid-area: meta;
+  color: var(--muted);
+  font-size: 10px;
+  white-space: nowrap;
+}
+.terminal-row-actions {
+  grid-area: actions;
+  display: flex;
+  justify-content: flex-end;
+}
+
+@media (max-width: 720px) {
+  .connections-credential-row {
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-areas:
+      "provider provider"
+      "identity identity"
+      "status refs"
+      "updated actions";
+    align-items: start;
+  }
+  .credential-actions {
+    justify-content: flex-end;
+  }
+  .mcp-service-row {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .mcp-service-row__actions,
+  .mcp-service-row__readonly {
+    justify-self: start;
+  }
+  .mcp-json-preview__list li {
+    grid-template-columns: auto minmax(0, 1fr);
+  }
+  .mcp-json-preview__result {
+    grid-column: 1 / -1;
+    text-align: left;
+  }
+  .connections-memory-row {
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-areas:
+      "identity identity"
+      "location location"
+      "status bindings"
+      "actions actions";
+    align-items: start;
+  }
+  .memory-row-actions {
+    justify-content: flex-start;
+  }
+  .terminal-studio-row {
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-areas:
+      "identity identity"
+      "runtime status"
+      "address address"
+      "meta actions";
+    align-items: start;
+  }
+  .terminal-row-runtime,
+  .terminal-row-address,
+  .terminal-row-meta {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  .terminal-row-actions {
+    justify-content: flex-end;
+  }
+}
+.credential-provider-badge--deepseek {
+  color: #1d4ed8;
+  border-color: #bfdbfe;
+  background: #eff6ff;
+}
+[data-theme="dark"] .credential-provider-badge--deepseek {
+  color: #93c5fd;
+  border-color: #1e3a8a;
+  background: #172554;
+}

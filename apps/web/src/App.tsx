@@ -73,7 +73,7 @@ import {
 import { groupRuntimesByKind, setGlobalRuntimeBrands } from './features/runtimes/runtimeCatalog.js';
 import { RolesPage } from './features/roles/RolesPage.js';
 import { RoleDetailPage } from './features/roles/RoleDetailPage.js';
-import type { RoleCreatedOptions } from './features/roles/NewAgentDialog.js';
+import { NewAgentDialog, type RoleCreatedOptions } from './features/roles/NewAgentDialog.js';
 import { RuntimesPage } from './features/runtimes/RuntimesPage.js';
 import { RuntimeDetailPage } from './features/runtimes/RuntimeDetailPage.js';
 import { RuntimeConfigsPage } from './features/runtimes/RuntimeConfigsPage.js';
@@ -392,6 +392,7 @@ export function App() {
   const [tabs, setTabs] = useState<ObjectTabsState>(loadTabs);
   const [route, setRoute] = useState<Route>(readRoute);
   const [newChatOpen, setNewChatOpen] = useState(false);
+  const [presetCreateRuntimeId, setPresetCreateRuntimeId] = useState<string | null>(null);
   const [newChatRoleId, setNewChatRoleId] = useState<string | undefined>(undefined);
   const [newChatDirectory, setNewChatDirectory] = useState<string | undefined>(undefined);
   const [lastActiveChatId, setLastActiveChatId] = useState<string | null>(readLastActiveChatId);
@@ -2201,6 +2202,10 @@ export function App() {
             onOpenRole={(roleId) => openObject('role', roleId)}
             onOpenRuntimeConfig={(configId) => openObject('runtime-config', configId)}
             onOpenRuntimeConfigs={handleOpenRuntimeConfigs}
+            roles={roles}
+            runtimeStatuses={runtimeStatuses}
+            onRuntimeStatusUpdated={handleRuntimeStatusUpdated}
+            onCreateAgentForRuntime={(runtimeId) => setPresetCreateRuntimeId(runtimeId)}
             onChanged={() => {
               void refreshRuntimes();
             }}
@@ -2324,6 +2329,7 @@ export function App() {
             onRetry={() => void refreshCredentials()}
             onChanged={handleCredentialsChanged}
             onMemoryChanged={handleResourcesChanged}
+            onRolesChanged={handleRolesChanged}
             onOpenRuntimes={handleOpenRuntimes}
             roles={roles}
             rolesLoading={loadingRoles}
@@ -2586,6 +2592,51 @@ export function App() {
         onReset={resetLayoutPrefs}
         onClose={() => setAppearanceOpen(false)}
       />
+      {presetCreateRuntimeId !== null ? (
+        <NewAgentDialog
+          initialRuntimeId={presetCreateRuntimeId}
+          configs={configs}
+          runtimes={runtimes}
+          runtimePreferences={runtimePreferences}
+          runtimeStatuses={runtimeStatuses}
+          onRuntimeStatusUpdated={handleRuntimeStatusUpdated}
+          resources={resources}
+          discovery={runtimeDiscovery}
+          discoveryLoading={loadingRuntimeDiscovery}
+          discoveryError={runtimeDiscoveryError}
+          credentials={credentials}
+          onClose={() => setPresetCreateRuntimeId(null)}
+          onCreated={(role, options) => {
+            setPresetCreateRuntimeId(null);
+            void handleRoleCreated(role, options);
+          }}
+          onRefreshDiscovery={() => void refreshRuntimeDiscovery()}
+          onRuntimeRegistered={(runtime) => {
+            setRuntimes((current) =>
+              current.some((item) => item.runtimeId === runtime.runtimeId)
+                ? current.map((item) =>
+                    item.runtimeId === runtime.runtimeId ? runtime : item
+                  )
+                : [runtime, ...current]
+            );
+            setRuntimeStatuses((current) => {
+              const cached = current[runtime.runtimeId];
+              if (cached === undefined || isMatchingCachedRuntimeStatus(cached, runtime)) {
+                return current;
+              }
+              const next = { ...current };
+              delete next[runtime.runtimeId];
+              return next;
+            });
+            backgroundRefreshRuntimeStatus(runtime, true);
+            void refreshRuntimeDiscovery();
+          }}
+          onOpenConnections={handleOpenConnections}
+          onOpenRuntimes={handleOpenRuntimes}
+          onOpenRuntimeConfigs={handleOpenRuntimeConfigs}
+          onReloadResources={() => void refreshResources()}
+        />
+      ) : null}
       {closePromptDialog}
       {activityToast !== null ? (
         <div className={`workbench-activity-toast is-${activityToast.kind}`} role="status">

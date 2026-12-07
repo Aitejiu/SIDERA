@@ -397,6 +397,7 @@ describe('RUX-2 /connections Provider alignment, NewAgentDialog filtering & Role
     const user = userEvent.setup();
     const onOpenRuntimes = vi.fn();
     const onChanged = vi.fn();
+    window.history.replaceState({}, '', '/connections?view=credentials');
 
     render(
       <ConnectionsPage
@@ -434,7 +435,7 @@ describe('RUX-2 /connections Provider alignment, NewAgentDialog filtering & Role
     );
 
     expect(
-      screen.getByText(/已在终端完成登录的本机 CLI 可在智能体中直接沿用账号/)
+      screen.getByText(/本机 CLI 已在终端登录的账号无需在此重复录入/)
     ).toBeVisible();
     expect(
       screen.queryByText('本机 CLI 登录 vs 工作台 API 密钥')
@@ -443,18 +444,16 @@ describe('RUX-2 /connections Provider alignment, NewAgentDialog filtering & Role
       screen.queryByRole('button', { name: '前往运行时' })
     ).not.toBeInTheDocument();
 
-    // Table shows Provider badge + compatible CLI hint + legacy fallback badge
-    expect(screen.getByText('openai')).toBeVisible();
-    expect(screen.getByText(/兼容：OpenCode、Codex CLI/)).toBeVisible();
-    expect(screen.getByText('通用（未限定）')).toBeVisible();
+    expect(screen.getByText('OpenAI')).toBeVisible();
+    expect(screen.getByText('通用密钥')).toBeVisible();
 
     // Create credential with explicit Provider
-    await user.click(screen.getByRole('button', { name: '新建凭据' }));
+    await user.click(screen.getByRole('button', { name: '新建密钥' }));
     const dialog = screen.getByRole('dialog');
-    await user.type(within(dialog).getByLabelText(/^Alias/), 'DeepSeek Key');
+    await user.type(within(dialog).getByLabelText(/^密钥别名/), 'DeepSeek Key');
     await user.selectOptions(within(dialog).getByLabelText('适用模型供应商'), 'deepseek');
     await user.type(within(dialog).getByLabelText(/^Secret/), 'sk-test-secret');
-    await user.click(within(dialog).getByRole('button', { name: '保存凭据' }));
+    await user.click(within(dialog).getByRole('button', { name: '保存密钥' }));
 
     await waitFor(() =>
       expect(api.createCredential).toHaveBeenCalledWith({

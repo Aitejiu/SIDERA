@@ -21,6 +21,8 @@ interface MemoryConnectionsPanelProps {
   readonly roles?: readonly RoleSummary[];
   readonly rolesLoading?: boolean;
   readonly rolesError?: string | null;
+  readonly createRequest?: number;
+  readonly refreshRequest?: number;
   readonly onChanged?: () => void;
 }
 
@@ -317,6 +319,8 @@ export function MemoryConnectionsPanel({
   roles,
   rolesLoading = false,
   rolesError = null,
+  createRequest = 0,
+  refreshRequest = 0,
   onChanged
 }: MemoryConnectionsPanelProps) {
   const roleList = roles ?? [];
@@ -336,6 +340,8 @@ export function MemoryConnectionsPanel({
   const pendingCreate = usePendingMemoryCreate();
   const createTerminal = useMemoryCreateTerminal();
   const pendingArchives = usePendingArchives();
+  const initialCreateRequest = useRef(createRequest);
+  const initialRefreshRequest = useRef(refreshRequest);
 
   const load = useCallback(async (): Promise<readonly MemoryConnectionSummary[] | null> => {
     const requestId = ++loadRequest.current;
@@ -396,6 +402,18 @@ export function MemoryConnectionsPanel({
   );
 
   const refresh = () => setReloadToken((value) => value + 1);
+
+  useEffect(() => {
+    if (createRequest === initialCreateRequest.current) return;
+    initialCreateRequest.current = createRequest;
+    if (createRequest > 0) setDialog({ kind: 'create' });
+  }, [createRequest]);
+
+  useEffect(() => {
+    if (refreshRequest === initialRefreshRequest.current) return;
+    initialRefreshRequest.current = refreshRequest;
+    if (refreshRequest > 0) setReloadToken((value) => value + 1);
+  }, [refreshRequest]);
   const closeDialog = () => setDialog(null);
   const reconcileCreate = async () => {
     if (pendingCreate?.phase !== 'unknown' || createReconciling) return;
@@ -443,24 +461,7 @@ export function MemoryConnectionsPanel({
   };
 
   return (
-    <section className="memory-connections" aria-labelledby="memory-connections-heading">
-      <header className="config-section__header">
-        <div>
-          <h2 id="memory-connections-heading">记忆连接</h2>
-          <p>普通 MCP 引擎的托管连接；创建和归档只走本页。打开页面不会启动引擎或读取记忆正文。</p>
-        </div>
-        <div className="config-page__actions">
-          <button type="button" className="quiet-button" onClick={refresh} disabled={loading}>
-            <RefreshCw size={14} aria-hidden="true" />
-            刷新
-          </button>
-          <button type="button" className="primary-button" data-memory-action="create" onClick={() => setDialog({ kind: 'create' })}>
-            <Plus size={14} aria-hidden="true" />
-            新建记忆连接
-          </button>
-        </div>
-      </header>
-
+    <section className="memory-connections" aria-label="记忆连接">
       <div className="config-toolbar">
         <label className="config-search">
           <Search size={14} aria-hidden="true" />
@@ -576,74 +577,63 @@ export function MemoryConnectionsPanel({
           />
         )
       ) : (
-        <div className="config-table-wrap">
-          <table className="config-table memory-connection-table">
-            <thead>
-              <tr>
-                <th scope="col">名称</th>
-                <th scope="col">引擎</th>
-                <th scope="col">位置</th>
-                <th scope="col">所有权</th>
-                <th scope="col">状态</th>
-                <th scope="col">角色绑定</th>
-                <th scope="col"><span className="sr-only">操作</span></th>
-              </tr>
-            </thead>
-            <tbody>
-              {visible.map((connection) => (
-                <tr key={connection.connectionId}>
-                  <td>
-                    <div className="config-identity">
-                      <span className="config-avatar config-avatar--square" aria-hidden="true">
-                        <Brain size={15} />
-                      </span>
-                      <div>
-                        <strong className="config-strong" title={connection.name}>{connection.name}</strong>
-                        <span className="config-subline">{connection.description || '未提供说明'}</span>
-                      </div>
-                    </div>
-                  </td>
-                  <td><span className="config-mono">{connection.engine.name} {connection.engine.version}</span></td>
-                  <td><span className="config-mono memory-connection-location" title={memoryLocation(connection)}>{memoryLocation(connection)}</span></td>
-                  <td>{ownershipLabel(connection, roleList)}</td>
-                  <td>
-                    <StatusBadge tone={statusTone(connection.status)}>{statusLabel(connection.status)}</StatusBadge>
-                    {connection.missing.length > 0 ? (
-                      <span className="config-subline config-subline--warn">缺少：{missingLabel(connection.missing)}</span>
-                    ) : null}
-                  </td>
-                  <td>{roleBindings(connection, roles, rolesLoading, rolesError)}</td>
-                  <td className="config-row-actions">
-                    {connection.archived ? (
-                      <span className="config-muted">已归档</span>
-                    ) : pendingArchives[connection.connectionId] !== undefined ? (
-                      <button
-                        type="button"
-                        className="quiet-button"
-                        data-memory-action="archive-reconcile"
-                        data-memory-id={connection.connectionId}
-                        onClick={() => setDialog({ kind: 'archive', connection })}
-                      >
-                        <RefreshCw size={13} aria-hidden="true" />
-                        核对归档
-                      </button>
-                    ) : (
-                      <button
-                        type="button"
-                        className="quiet-button"
-                        data-memory-action="archive"
-                        data-memory-id={connection.connectionId}
-                        onClick={() => setDialog({ kind: 'archive', connection })}
-                      >
-                        <Archive size={13} aria-hidden="true" />
-                        归档
-                      </button>
-                    )}
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
+        <div className="connections-memory-list" role="list" aria-label="记忆连接列表">
+          {visible.map((connection) => (
+            <div key={connection.connectionId} className="connections-memory-row" role="listitem">
+              <div className="memory-row-identity">
+                <span className="config-avatar config-avatar--square" aria-hidden="true">
+                  <Brain size={15} />
+                </span>
+                <div>
+                  <strong className="config-strong" title={connection.name}>{connection.name}</strong>
+                  <span className="config-subline">{connection.description || '未提供说明'}</span>
+                  <span className="config-subline">{ownershipLabel(connection, roleList)}</span>
+                  <span className="config-subline config-mono">
+                    {connection.engine.name} {connection.engine.version}
+                  </span>
+                </div>
+              </div>
+              <code className="memory-row-location" title={memoryLocation(connection)}>
+                {memoryLocation(connection)}
+              </code>
+              <div className="memory-row-status">
+                <StatusBadge tone={statusTone(connection.status)}>{statusLabel(connection.status)}</StatusBadge>
+                {connection.missing.length > 0 ? (
+                  <span className="config-subline config-subline--warn">缺少：{missingLabel(connection.missing)}</span>
+                ) : null}
+              </div>
+              <div className="memory-row-bindings">
+                {roleBindings(connection, roles, rolesLoading, rolesError)}
+              </div>
+              <div className="memory-row-actions">
+                {connection.archived ? (
+                  <span className="config-muted">已归档</span>
+                ) : pendingArchives[connection.connectionId] !== undefined ? (
+                  <button
+                    type="button"
+                    className="quiet-button"
+                    data-memory-action="archive-reconcile"
+                    data-memory-id={connection.connectionId}
+                    onClick={() => setDialog({ kind: 'archive', connection })}
+                  >
+                    <RefreshCw size={13} aria-hidden="true" />
+                    核对归档
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    className="quiet-button"
+                    data-memory-action="archive"
+                    data-memory-id={connection.connectionId}
+                    onClick={() => setDialog({ kind: 'archive', connection })}
+                  >
+                    <Archive size={13} aria-hidden="true" />
+                    归档
+                  </button>
+                )}
+              </div>
+            </div>
+          ))}
         </div>
       )}
 

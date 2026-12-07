@@ -81,8 +81,8 @@ describe('memory connection Web surface', () => {
   it('shows a real memory list/tab, relative location, status and role binding without credentials', async () => {
     const user = userEvent.setup();
     renderPage();
-    expect(screen.getByRole('button', { name: 'API 密钥' })).toHaveAttribute('aria-pressed', 'true');
-    await user.click(screen.getByRole('button', { name: '记忆连接' }));
+    expect(screen.getByRole('tab', { name: 'MCP 服务' })).toHaveAttribute('aria-selected', 'true');
+    await user.click(screen.getByRole('tab', { name: '记忆连接' }));
     expect(await screen.findByText('Local memory')).toBeVisible();
     expect(api.listMemoryConnections).toHaveBeenCalledWith(true);
     expect(screen.getByText('server-memory 2.1.1')).toBeVisible();
@@ -97,7 +97,7 @@ describe('memory connection Web surface', () => {
     const user = userEvent.setup();
     api.createMemoryConnection.mockRejectedValue(new ApiError(503, 'memory_engine_unavailable', '引擎不可用'));
     renderPage();
-    await user.click(screen.getByRole('button', { name: '记忆连接' }));
+    await user.click(screen.getByRole('tab', { name: '记忆连接' }));
     await user.click(await screen.findByRole('button', { name: '新建记忆连接' }));
     await user.type(screen.getByLabelText('名称'), 'Team memory');
     await user.type(screen.getByLabelText('说明'), 'shared test');
@@ -121,7 +121,7 @@ describe('memory connection Web surface', () => {
     const user = userEvent.setup();
     api.archiveMemoryConnection.mockRejectedValue(new ApiError(409, 'memory_connection_revision_conflict', '已变化'));
     renderPage();
-    await user.click(screen.getByRole('button', { name: '记忆连接' }));
+    await user.click(screen.getByRole('tab', { name: '记忆连接' }));
     await user.click(await screen.findByRole('button', { name: '归档' }));
     await user.click(screen.getByRole('button', { name: '归档并保留数据' }));
     await waitFor(() => expect(api.archiveMemoryConnection).toHaveBeenCalledWith(connectionId, 1));
@@ -146,7 +146,7 @@ describe('memory connection Web surface', () => {
     );
     api.createMemoryConnection.mockResolvedValue(created);
     renderPage();
-    await user.click(screen.getByRole('button', { name: '记忆连接' }));
+    await user.click(screen.getByRole('tab', { name: '记忆连接' }));
     expect(screen.getByText('正在读取记忆连接…')).toBeVisible();
     await user.click(screen.getByRole('button', { name: '新建记忆连接' }));
     await user.type(screen.getByLabelText('名称'), '新连接');
@@ -168,7 +168,7 @@ describe('memory connection Web surface', () => {
     });
     api.createMemoryConnection.mockRejectedValueOnce(new Error('network down'));
     renderPage();
-    await user.click(screen.getByRole('button', { name: '记忆连接' }));
+    await user.click(screen.getByRole('tab', { name: '记忆连接' }));
     await screen.findByText('Local memory');
     const initialListCalls = api.listMemoryConnections.mock.calls.length;
     await user.click(screen.getByRole('button', { name: '新建记忆连接' }));
@@ -183,8 +183,8 @@ describe('memory connection Web surface', () => {
     expect(within(pendingDialog).getByLabelText('名称')).toHaveValue('Team memory');
     expect(within(pendingDialog).getByLabelText('说明')).toHaveValue('kept local input');
 
-    await user.click(screen.getByRole('button', { name: 'API 密钥' }));
-    await user.click(screen.getByRole('button', { name: '记忆连接' }));
+    await user.click(screen.getByRole('tab', { name: 'API 密钥' }));
+    await user.click(screen.getByRole('tab', { name: '记忆连接' }));
     await screen.findByText('Local memory');
     expect(await screen.findByText(/上次创建结果未确认/)).toBeVisible();
     expect(api.createMemoryConnection).toHaveBeenCalledTimes(1);
@@ -214,7 +214,7 @@ describe('memory connection Web surface', () => {
     const user = userEvent.setup();
     api.createMemoryConnection.mockRejectedValue(new ApiError(502, 'bad_gateway', 'Bad Gateway'));
     renderPage();
-    await user.click(screen.getByRole('button', { name: '记忆连接' }));
+    await user.click(screen.getByRole('tab', { name: '记忆连接' }));
     await user.click(await screen.findByRole('button', { name: '新建记忆连接' }));
     await user.type(screen.getByLabelText('名称'), 'Generic 502');
     const listBefore = api.listMemoryConnections.mock.calls.length;
@@ -241,14 +241,14 @@ describe('memory connection Web surface', () => {
     api.listMemoryConnections.mockResolvedValueOnce([connection()]);
     api.listMemoryConnections.mockResolvedValue([created, connection()]);
     renderPage();
-    await user.click(screen.getByRole('button', { name: '记忆连接' }));
+    await user.click(screen.getByRole('tab', { name: '记忆连接' }));
     await screen.findByText('Local memory');
     await user.click(screen.getByRole('button', { name: '新建记忆连接' }));
     await user.type(screen.getByLabelText('名称'), 'Delayed 201');
     await user.click(screen.getByRole('button', { name: '创建连接' }));
     await waitFor(() => expect(api.createMemoryConnection).toHaveBeenCalledTimes(1));
-    await user.click(screen.getByRole('button', { name: 'API 密钥' }));
-    await user.click(screen.getByRole('button', { name: '记忆连接' }));
+    await user.click(screen.getByRole('tab', { name: 'API 密钥' }));
+    await user.click(screen.getByRole('tab', { name: '记忆连接' }));
     await screen.findByText('Local memory');
     await user.click(screen.getByRole('button', { name: '新建记忆连接' }));
     const reopened = screen.getByRole('dialog', { name: '新建记忆连接' });
@@ -268,15 +268,15 @@ describe('memory connection Web surface', () => {
     api.listMemoryConnections.mockResolvedValueOnce([connection()]);
     api.listMemoryConnections.mockResolvedValueOnce([connection()]);
     renderPage();
-    await user.click(screen.getByRole('button', { name: '记忆连接' }));
+    await user.click(screen.getByRole('tab', { name: '记忆连接' }));
     await screen.findByText('Local memory');
     await user.click(screen.getByRole('button', { name: '新建记忆连接' }));
     await user.type(screen.getByLabelText('名称'), 'Delayed reject');
     await user.type(screen.getByLabelText('说明'), 'kept description');
     await user.click(screen.getByRole('button', { name: '创建连接' }));
     await waitFor(() => expect(api.createMemoryConnection).toHaveBeenCalledTimes(1));
-    await user.click(screen.getByRole('button', { name: 'API 密钥' }));
-    await user.click(screen.getByRole('button', { name: '记忆连接' }));
+    await user.click(screen.getByRole('tab', { name: 'API 密钥' }));
+    await user.click(screen.getByRole('tab', { name: '记忆连接' }));
     await screen.findByText('Local memory');
     await user.click(screen.getByRole('button', { name: '新建记忆连接' }));
     const reopened = screen.getByRole('dialog', { name: '新建记忆连接' });
@@ -299,7 +299,7 @@ describe('memory connection Web surface', () => {
       () => new Promise((_done, reject) => { rejectArchive = reject; })
     );
     renderPage();
-    await user.click(screen.getByRole('button', { name: '记忆连接' }));
+    await user.click(screen.getByRole('tab', { name: '记忆连接' }));
     await user.click(await screen.findByRole('button', { name: '归档' }));
     await user.click(screen.getByRole('button', { name: '归档并保留数据' }));
     await waitFor(() => expect(api.archiveMemoryConnection).toHaveBeenCalledTimes(1));
@@ -327,13 +327,13 @@ describe('memory connection Web surface', () => {
     const user = userEvent.setup();
     api.archiveMemoryConnection.mockRejectedValueOnce(new Error('network down'));
     renderPage();
-    await user.click(screen.getByRole('button', { name: '记忆连接' }));
+    await user.click(screen.getByRole('tab', { name: '记忆连接' }));
     await user.click(await screen.findByRole('button', { name: '归档' }));
     await user.click(screen.getByRole('button', { name: '归档并保留数据' }));
     await screen.findByRole('dialog', { name: '核对归档结果' });
     await user.click(screen.getByRole('button', { name: '关闭' }));
-    await user.click(screen.getByRole('button', { name: 'API 密钥' }));
-    await user.click(screen.getByRole('button', { name: '记忆连接' }));
+    await user.click(screen.getByRole('tab', { name: 'API 密钥' }));
+    await user.click(screen.getByRole('tab', { name: '记忆连接' }));
     expect(await screen.findByText('Local memory')).toBeVisible();
     expect(await screen.findByRole('button', { name: '核对归档' })).toBeVisible();
     expect(api.archiveMemoryConnection).toHaveBeenCalledTimes(1);
@@ -346,7 +346,7 @@ describe('memory connection Web surface', () => {
       .mockImplementationOnce(() => new Promise((_done, reject) => { rejectArchive = reject; }))
       .mockResolvedValueOnce(connection({ archived: true, status: 'archived' }));
     renderPage();
-    await user.click(screen.getByRole('button', { name: '记忆连接' }));
+    await user.click(screen.getByRole('tab', { name: '记忆连接' }));
     await user.click(await screen.findByRole('button', { name: '归档' }));
     await user.click(screen.getByRole('button', { name: '归档并保留数据' }));
     rejectArchive(new Error('network down'));
@@ -374,7 +374,7 @@ describe('memory connection Web surface', () => {
       .mockRejectedValueOnce(new Error('network down'))
       .mockRejectedValueOnce(new Error('network down'));
     renderPage();
-    await user.click(screen.getByRole('button', { name: '记忆连接' }));
+    await user.click(screen.getByRole('tab', { name: '记忆连接' }));
     await user.click(await screen.findByRole('button', { name: '归档' }));
     await user.click(screen.getByRole('button', { name: '归档并保留数据' }));
     await screen.findByRole('dialog', { name: '核对归档结果' });
@@ -385,8 +385,8 @@ describe('memory connection Web surface', () => {
     );
     await user.click(await screen.findByRole('button', { name: '核对归档' }));
     await user.click(within(screen.getByRole('dialog', { name: '核对归档结果' })).getByRole('button', { name: '读取列表核对' }));
-    await user.click(screen.getByRole('button', { name: 'API 密钥' }));
-    await user.click(screen.getByRole('button', { name: '记忆连接' }));
+    await user.click(screen.getByRole('tab', { name: 'API 密钥' }));
+    await user.click(screen.getByRole('tab', { name: '记忆连接' }));
     await screen.findByText('Local memory');
 
     api.listMemoryConnections.mockImplementationOnce(
@@ -414,7 +414,7 @@ describe('memory connection Web surface', () => {
     const user = userEvent.setup();
     api.archiveMemoryConnection.mockRejectedValueOnce(new Error('network down'));
     renderPage();
-    await user.click(screen.getByRole('button', { name: '记忆连接' }));
+    await user.click(screen.getByRole('tab', { name: '记忆连接' }));
     await user.click(await screen.findByRole('button', { name: '归档' }));
     await user.click(screen.getByRole('button', { name: '归档并保留数据' }));
     await screen.findByRole('dialog', { name: '核对归档结果' });
@@ -431,7 +431,7 @@ describe('memory connection Web surface', () => {
     const user = userEvent.setup();
     api.archiveMemoryConnection.mockRejectedValueOnce(new Error('network down'));
     renderPage();
-    await user.click(screen.getByRole('button', { name: '记忆连接' }));
+    await user.click(screen.getByRole('tab', { name: '记忆连接' }));
     await user.click(await screen.findByRole('button', { name: '归档' }));
     await user.click(screen.getByRole('button', { name: '归档并保留数据' }));
     const unknownDialog = await screen.findByRole('dialog', { name: '核对归档结果' });
@@ -452,7 +452,7 @@ describe('memory connection Web surface', () => {
     const user = userEvent.setup();
     api.createMemoryConnection.mockResolvedValue(null);
     renderPage();
-    await user.click(screen.getByRole('button', { name: '记忆连接' }));
+    await user.click(screen.getByRole('tab', { name: '记忆连接' }));
     await user.click(await screen.findByRole('button', { name: '新建记忆连接' }));
     await user.type(screen.getByLabelText('名称'), 'Invalid 201');
     await user.type(screen.getByLabelText('说明'), 'missing receipt');
@@ -472,7 +472,7 @@ describe('memory connection Web surface', () => {
       connection({ resourceRef: { resourceId: archivedId, revision: 1 } })
     );
     renderPage();
-    await user.click(screen.getByRole('button', { name: '记忆连接' }));
+    await user.click(screen.getByRole('tab', { name: '记忆连接' }));
     await user.click(await screen.findByRole('button', { name: '新建记忆连接' }));
     await user.type(screen.getByLabelText('名称'), 'Mismatched receipt');
     await user.click(screen.getByRole('button', { name: '创建连接' }));
@@ -487,7 +487,7 @@ describe('memory connection Web surface', () => {
       new ApiError(400, 'memory_connection_invalid', '名称未通过校验')
     );
     renderPage();
-    await user.click(screen.getByRole('button', { name: '记忆连接' }));
+    await user.click(screen.getByRole('tab', { name: '记忆连接' }));
     await user.click(await screen.findByRole('button', { name: '新建记忆连接' }));
     await user.type(screen.getByLabelText('名称'), 'Rejected input');
     await user.click(screen.getByRole('button', { name: '创建连接' }));
@@ -504,14 +504,14 @@ describe('memory connection Web surface', () => {
       () => new Promise((done) => { resolveCreate = done; })
     );
     renderPage();
-    await user.click(screen.getByRole('button', { name: '记忆连接' }));
+    await user.click(screen.getByRole('tab', { name: '记忆连接' }));
     await user.click(await screen.findByRole('button', { name: '新建记忆连接' }));
     await user.type(screen.getByLabelText('名称'), 'Remount pending');
     await user.click(screen.getByRole('button', { name: '创建连接' }));
     await waitFor(() => expect(api.createMemoryConnection).toHaveBeenCalledTimes(1));
 
-    await user.click(screen.getByRole('button', { name: 'API 密钥' }));
-    await user.click(screen.getByRole('button', { name: '记忆连接' }));
+    await user.click(screen.getByRole('tab', { name: 'API 密钥' }));
+    await user.click(screen.getByRole('tab', { name: '记忆连接' }));
     expect(await screen.findByText(/上次创建仍在提交/)).toBeVisible();
     await user.click(screen.getByRole('button', { name: '新建记忆连接' }));
     const pendingDialog = screen.getByRole('dialog');
@@ -532,7 +532,7 @@ describe('memory connection Web surface', () => {
       () => new Promise((done) => { resolveCreate = done; })
     );
     renderPage();
-    await user.click(screen.getByRole('button', { name: '记忆连接' }));
+    await user.click(screen.getByRole('tab', { name: '记忆连接' }));
     await user.click(await screen.findByRole('button', { name: '新建记忆连接' }));
     await user.type(screen.getByLabelText('名称'), 'Single submit');
     const submit = screen.getByRole('button', { name: '创建连接' });
@@ -548,7 +548,7 @@ describe('memory connection Web surface', () => {
     const user = userEvent.setup();
     api.createMemoryConnection.mockRejectedValueOnce(new Error('network down'));
     renderPage();
-    await user.click(screen.getByRole('button', { name: '记忆连接' }));
+    await user.click(screen.getByRole('tab', { name: '记忆连接' }));
     await user.click(await screen.findByRole('button', { name: '新建记忆连接' }));
     await user.type(screen.getByLabelText('名称'), 'Pending after failed read');
     await user.click(screen.getByRole('button', { name: '创建连接' }));
@@ -574,7 +574,7 @@ describe('memory connection Web surface', () => {
     const user = userEvent.setup();
     api.archiveMemoryConnection.mockResolvedValue(connection({ archived: true, status: 'archived' }));
     renderPage();
-    await user.click(screen.getByRole('button', { name: '记忆连接' }));
+    await user.click(screen.getByRole('tab', { name: '记忆连接' }));
     await user.click(await screen.findByRole('button', { name: '归档' }));
     api.listMemoryConnections.mockResolvedValueOnce([connection({ archived: true, status: 'archived' })]);
     await user.click(screen.getByRole('button', { name: '归档并保留数据' }));
@@ -587,7 +587,7 @@ describe('memory connection Web surface', () => {
   it('keeps cancel returning focus to the original archive trigger', async () => {
     const user = userEvent.setup();
     renderPage();
-    await user.click(screen.getByRole('button', { name: '记忆连接' }));
+    await user.click(screen.getByRole('tab', { name: '记忆连接' }));
     const archiveButton = await screen.findByRole('button', { name: '归档' });
     await user.click(archiveButton);
     await user.click(screen.getByRole('button', { name: '取消' }));
@@ -602,7 +602,7 @@ describe('memory connection Web surface', () => {
     );
     api.listMemoryConnections.mockResolvedValueOnce([connection()]);
     renderPage();
-    await user.click(screen.getByRole('button', { name: '记忆连接' }));
+    await user.click(screen.getByRole('tab', { name: '记忆连接' }));
     await user.click(await screen.findByRole('button', { name: '归档' }));
     await user.click(screen.getByRole('button', { name: '归档并保留数据' }));
     expect(await screen.findByRole('alert')).toHaveTextContent('连接已变化');
@@ -624,7 +624,7 @@ describe('memory connection Web surface', () => {
         onChanged={() => undefined}
       />
     );
-    await user.click(screen.getByRole('button', { name: '记忆连接' }));
+    await user.click(screen.getByRole('tab', { name: '记忆连接' }));
     expect(await screen.findByText('角色绑定未核验')).toBeVisible();
   });
 
@@ -642,7 +642,7 @@ describe('memory connection Web surface', () => {
         rolesLoading
       />
     );
-    await user.click(screen.getByRole('button', { name: '记忆连接' }));
+    await user.click(screen.getByRole('tab', { name: '记忆连接' }));
     await user.click(await screen.findByRole('button', { name: '新建记忆连接' }));
     expect(screen.getByLabelText('记忆连接所有权')).toBeDisabled();
     expect(screen.getByText('正在读取角色列表，暂只能创建共享连接。')).toBeVisible();
@@ -653,7 +653,7 @@ describe('memory connection Web surface', () => {
     let resolve: (value: readonly MemoryConnectionSummary[]) => void = () => undefined;
     api.listMemoryConnections.mockImplementationOnce(() => new Promise((done) => { resolve = done; }));
     renderPage();
-    await user.click(screen.getByRole('button', { name: '记忆连接' }));
+    await user.click(screen.getByRole('tab', { name: '记忆连接' }));
     expect(screen.getByText('正在读取记忆连接…')).toBeVisible();
     resolve([connection({ status: 'data-unavailable', missing: ['data'] })]);
     expect(await screen.findByText('数据不可用')).toBeVisible();

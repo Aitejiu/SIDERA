@@ -3,8 +3,10 @@ import { Plus, RefreshCw, Search } from 'lucide-react';
 
 import type {
   CredentialSummary,
+  RoleSummary,
   RuntimeConfigSummary,
-  RuntimeInstallation
+  RuntimeInstallation,
+  RuntimeNativeStatus
 } from '../chat/types.js';
 import { chatApi } from '../../shared/api/client.js';
 import { Dialog } from '../../shared/ui/Dialog.js';
@@ -28,6 +30,10 @@ interface RuntimesPageProps {
   readonly settingPreferredKinds?: ReadonlySet<string>;
   readonly configs: readonly RuntimeConfigSummary[];
   readonly credentials?: readonly CredentialSummary[];
+  readonly roles?: readonly RoleSummary[];
+  readonly runtimeStatuses?: Readonly<Record<string, RuntimeNativeStatus>>;
+  readonly onRuntimeStatusUpdated?: (status: RuntimeNativeStatus) => void;
+  readonly onCreateAgentForRuntime?: (runtimeId: string) => void;
   readonly loading: boolean;
   readonly error: string | null;
   readonly syncing?: boolean;
@@ -53,6 +59,10 @@ export function RuntimesPage({
   settingPreferredKinds,
   configs,
   credentials = [],
+  roles = [],
+  runtimeStatuses = {},
+  onRuntimeStatusUpdated,
+  onCreateAgentForRuntime,
   loading,
   error,
   syncing = false,
@@ -64,7 +74,6 @@ export function RuntimesPage({
   onOpenRuntime,
   onOpenRole,
   onOpenRuntimeConfig,
-  onOpenRuntimeConfigs,
   onChanged
 }: RuntimesPageProps) {
   const [query, setQuery] = useState('');
@@ -80,6 +89,38 @@ export function RuntimesPage({
     () => groupRuntimesByKind(runtimes, runtimePreferences),
     [runtimePreferences, runtimes]
   );
+
+  const brandAgentCounts = useMemo(() => {
+    const configById = new Map(configs.map((config) => [config.runtimeConfigId, config]));
+    const kindByRuntimeId = new Map(
+      runtimes.map((runtime) => [runtime.runtimeId, runtime.kind] as const)
+    );
+    const counts = new Map<string, number>();
+    for (const role of roles) {
+      if (role.archived) continue;
+      const config = role.runtimeConfigId === undefined
+        ? undefined
+        : configById.get(role.runtimeConfigId);
+      const kind = config?.runtimeId === undefined
+        ? undefined
+        : kindByRuntimeId.get(config.runtimeId);
+      if (kind === undefined) continue;
+      counts.set(kind, (counts.get(kind) ?? 0) + 1);
+    }
+    return counts;
+  }, [configs, roles, runtimes]);
+
+  const runtimeReady = (runtimeId: string): {
+    readonly tone: string;
+    readonly label: string;
+  } => {
+    const status = runtimeStatuses[runtimeId]?.auth?.status;
+    if (status === 'present') return { tone: 'is-ready', label: '已就绪' };
+    if (status === 'absent' || status === 'invalid') {
+      return { tone: 'is-attention', label: '待登录' };
+    }
+    return { tone: '', label: '未核验' };
+  };
 
   useEffect(() => {
     if (brandGroups.length === 0) {
@@ -210,6 +251,8 @@ export function RuntimesPage({
                 ).label;
                 const subtitle = `${formatRuntimeVersion(group.preferred.version)} · ${preferredOrigin}`;
                 const multiCount = group.installations.length;
+                const agentCount = brandAgentCounts.get(group.kind) ?? 0;
+                const ready = runtimeReady(group.preferred.runtimeId);
                 return (
                   <li key={group.kind}>
                     <button
@@ -217,18 +260,34 @@ export function RuntimesPage({
                       className={`runtimes-rail__item${isSelected ? ' is-selected' : ''}`}
                       aria-current={isSelected ? 'true' : undefined}
                       onClick={() => setSelectedKind(group.kind)}
-                      title={`${group.displayName} · ${subtitle}`}
+                      title={`${group.displayName} · ${subtitle} · ${ready.label}${
+                        agentCount > 0 ? ` · ${agentCount} 个智能体` : ''
+                      }`}
                     >
                       <RuntimeBrandIcon kind={group.kind} brand={group.brand} size={16} />
                       <span className="runtimes-rail__item-body">
-                        <span className="runtimes-rail__item-name">{group.displayName}</span>
+                        <span className="runtimes-rail__item-name">
+                          {group.displayName}
+                          <span
+                            className={`runtime-choice__dot ${ready.tone}`.trim()}
+                            title={ready.label}
+                            aria-label={ready.label}
+                          />
+                        </span>
                         <span className="runtimes-rail__item-sub">{subtitle}</span>
                       </span>
-                      {multiCount > 1 ? (
-                        <span className="runtimes-rail__count-badge tabular-nums">
-                          {multiCount} 个版本
-                        </span>
-                      ) : null}
+                      <span className="runtimes-rail__item-badges">
+                        {agentCount > 0 ? (
+                          <span className="runtimes-rail__agents tabular-nums">
+                            {agentCount} 个智能体
+                          </span>
+                        ) : null}
+                        {multiCount > 1 ? (
+                          <span className="runtimes-rail__count-badge tabular-nums">
+                            {multiCount} 个版本
+                          </span>
+                        ) : null}
+                      </span>
                     </button>
                   </li>
                 );
@@ -269,13 +328,15 @@ export function RuntimesPage({
             settingPreferred={settingPreferredKinds?.has(selectedGroup.kind) ?? false}
             configs={configs}
             credentials={credentials}
+            roles={roles}
             headingLevel="h2"
             onSelectRuntime={handleSelectRuntimeInBrand}
             {...(onSetPreferredRuntime === undefined ? {} : { onSetPreferredRuntime })}
             onOpenRuntimeDetail={onOpenRuntime}
             {...(onOpenRole === undefined ? {} : { onOpenRole })}
             {...(onOpenRuntimeConfig === undefined ? {} : { onOpenRuntimeConfig })}
-            {...(onOpenRuntimeConfigs === undefined ? {} : { onOpenRuntimeConfigs })}
+            {...(onCreateAgentForRuntime === undefined ? {} : { onCreateAgentForRuntime })}
+            {...(onRuntimeStatusUpdated === undefined ? {} : { onRuntimeStatusUpdated })}
           />
         ) : (
           <div className="runtimes-stage__inner">

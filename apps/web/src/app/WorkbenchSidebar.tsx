@@ -36,6 +36,7 @@ import {
   projectNameFromPath
 } from '../features/chat/chatOverview.js';
 import { RuntimeBrandIcon } from '../features/runtimes/RuntimeBrandIcon.js';
+import { ActorAvatar } from '../features/roles/ActorAvatar.js';
 
 export interface WorkbenchSidebarProps {
   readonly active: SidebarSection;
@@ -105,11 +106,15 @@ function resolveRoleRuntime(
   return runtimeById.get(config.runtimeId);
 }
 
-function renderRoleRuntimeAvatar(
+function renderRoleAvatar(
+  role: RoleSummary | undefined,
   runtime: RuntimeInstallation | undefined,
   size: number,
   fallbackBoxSize?: number
 ) {
+  if (role?.avatar !== undefined) {
+    return <ActorAvatar name={role.name} avatar={role.avatar} size={size} />;
+  }
   if (runtime) {
     return <RuntimeBrandIcon kind={runtime.kind} brand={runtime.brand} size={size} />;
   }
@@ -244,7 +249,7 @@ export function ChatLeftMiniRail({
                     }
                   }}
                 >
-                  {renderRoleRuntimeAvatar(runtime, 18, 22)}
+                  {renderRoleAvatar(role, runtime, 18, 22)}
                   {stats?.running ? (
                     <span className="chat-left-mini-rail__dot" aria-hidden="true" />
                   ) : null}
@@ -529,7 +534,7 @@ export function WorkbenchSidebar({
   };
 
   const renderRuntimeAvatar = (role: RoleSummary | undefined, size: number) =>
-    renderRoleRuntimeAvatar(resolveRuntimeForRole(role), size);
+    renderRoleAvatar(role, resolveRuntimeForRole(role), size);
 
   const renderTaskTitle = (chat: ChatSummary, role: RoleSummary | undefined): string =>
     deriveChatTaskTitle(chat, role?.name, firstMessageByChatId[chat.chatId]);

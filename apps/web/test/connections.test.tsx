@@ -4,7 +4,7 @@ import '@testing-library/jest-dom/vitest';
 import { cleanup, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { useState } from 'react';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { CredentialSummary, RuntimeConfigSummary } from '../src/features/chat/types.js';
 import { ApiError } from '../src/shared/api/client.js';
@@ -47,12 +47,18 @@ const config: RuntimeConfigSummary = {
   runnable: true
 };
 
+beforeEach(() => {
+  window.history.replaceState({}, '', '/connections?view=credentials');
+});
+
 afterEach(() => {
   cleanup();
+  window.history.replaceState({}, '', '/');
   vi.clearAllMocks();
 });
 
 function renderPage(onRetry: () => void = () => undefined) {
+  window.history.replaceState({}, '', '/connections?view=credentials');
   return render(
     <ConnectionsPage
       credentials={[credential]}
@@ -69,11 +75,11 @@ describe('connections secret lifecycle', () => {
   it('shows only metadata, real usage, and a quiet native-login explanation', () => {
     renderPage();
     expect(screen.getByText('fixture-key')).toBeVisible();
-    expect(screen.getByText('Linux Secret Service')).toBeVisible();
-    expect(screen.getByText('1 个运行配置')).toBeVisible();
+    expect(screen.getByText('系统钥匙串加密保护')).toBeVisible();
+    expect(screen.getByText('1 处引用')).toBeVisible();
     expect(screen.queryByText(credential.credentialId)).not.toBeInTheDocument();
     expect(
-      screen.getByText(/已在终端完成登录的本机 CLI 可在智能体中直接沿用账号/)
+      screen.getByText(/本机 CLI 已在终端登录的账号无需在此重复录入/)
     ).toBeVisible();
     expect(screen.queryByText('当前版本不支持选中账号导入')).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /Native.*导入/ })).not.toBeInTheDocument();
@@ -104,13 +110,13 @@ describe('connections secret lifecycle', () => {
         onChanged={() => undefined}
       />
     );
-    expect(screen.getByText('模型提供方（旧记录）')).toBeVisible();
-    expect(screen.getByText('MCP')).toBeVisible();
-    await user.click(screen.getByRole('button', { name: '新建凭据' }));
-    await user.type(screen.getByLabelText(/^Alias/), 'new-mcp-key');
+    expect(screen.getByText('通用密钥')).toBeVisible();
+    expect(screen.getByText('MCP 专属密钥')).toBeVisible();
+    await user.click(screen.getByRole('button', { name: '新建密钥' }));
+    await user.type(screen.getByLabelText(/^密钥别名/), 'new-mcp-key');
     await user.type(screen.getByLabelText(/^Secret/), 'synthetic-mcp-secret');
     await user.selectOptions(screen.getByLabelText('凭据用途'), 'mcp');
-    await user.click(screen.getByRole('button', { name: '保存凭据' }));
+    await user.click(screen.getByRole('button', { name: '保存密钥' }));
     await waitFor(() => expect(api.createCredential).toHaveBeenCalledWith({
       alias: 'new-mcp-key',
       secret: 'synthetic-mcp-secret',
@@ -145,18 +151,18 @@ describe('connections secret lifecycle', () => {
       })
     );
     renderPage(onRetry);
-    await user.click(screen.getByRole('button', { name: '新建凭据' }));
-    await user.type(screen.getByLabelText(/^Alias/), 'manual-key');
+    await user.click(screen.getByRole('button', { name: '新建密钥' }));
+    await user.type(screen.getByLabelText(/^密钥别名/), 'manual-key');
     await user.type(screen.getByLabelText(/^Secret/), 'synthetic-secret-value');
-    await user.click(screen.getByRole('button', { name: '保存凭据' }));
+    await user.click(screen.getByRole('button', { name: '保存密钥' }));
     const alerts = await screen.findAllByRole('alert');
     expect(alerts.some((alert) => alert.textContent?.includes('凭据引用 new-credential-id 已创建'))).toBe(true);
     expect(screen.getByText('已创建引用')).toBeVisible();
     expect(screen.getByText('new-credential-id')).toBeVisible();
     expect(screen.getByLabelText(/^Secret/)).toHaveValue('');
-    expect(screen.getByLabelText(/^Alias/)).toHaveValue('manual-key');
+    expect(screen.getByLabelText(/^密钥别名/)).toHaveValue('manual-key');
     expect(onRetry).toHaveBeenCalled();
-    expect(screen.queryByRole('button', { name: '保存凭据' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '保存密钥' })).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: '关闭并去列表核对' })).toBeVisible();
   });
 
@@ -227,7 +233,7 @@ describe('connections secret lifecycle', () => {
     await user.click(screen.getByRole('button', { name: '轮换 fixture-key' }));
     await user.type(screen.getByLabelText(/^新 Secret/), 'synthetic-secret-value');
     await user.click(screen.getByRole('button', { name: /轮换到 V/ }));
-    await screen.findByText('还没有凭据');
+    await screen.findByText('还没有密钥');
     await user.click(screen.getByRole('button', { name: '关闭并去列表核对' }));
     await waitFor(() => {
       expect(document.activeElement).toBe(screen.getByRole('heading', { name: '连接与凭据' }));
@@ -260,13 +266,13 @@ describe('connections secret lifecycle', () => {
     const user = userEvent.setup();
     api.createCredential.mockRejectedValue(new Error('密钥存储不可用'));
     renderPage();
-    await user.click(screen.getByRole('button', { name: '新建凭据' }));
-    await user.type(screen.getByLabelText(/^Alias/), 'manual-key');
+    await user.click(screen.getByRole('button', { name: '新建密钥' }));
+    await user.type(screen.getByLabelText(/^密钥别名/), 'manual-key');
     await user.type(screen.getByLabelText(/^Secret/), 'synthetic-secret-value');
-    await user.click(screen.getByRole('button', { name: '保存凭据' }));
+    await user.click(screen.getByRole('button', { name: '保存密钥' }));
     const alerts = await screen.findAllByRole('alert');
     expect(alerts.some((alert) => alert.textContent?.includes('Secret 已清空'))).toBe(true);
-    expect(screen.getByLabelText(/^Alias/)).toHaveValue('manual-key');
+    expect(screen.getByLabelText(/^密钥别名/)).toHaveValue('manual-key');
     expect(screen.getByLabelText(/^Secret/)).toHaveValue('');
   });
 });

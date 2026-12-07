@@ -5,21 +5,25 @@ import {
   Copy,
   ExternalLink,
   KeyRound,
+  Plus,
   RefreshCw,
+  Search,
   ShieldCheck,
   Star
 } from 'lucide-react';
 
 import type {
   CredentialSummary,
+  RoleSummary,
   RuntimeConfigSummary,
   RuntimeInstallation,
   RuntimeNativeStatus
 } from '../chat/types.js';
 import { chatApi, publishRuntimeNativeStatus } from '../../shared/api/client.js';
-import { missingLabel } from '../config/format.js';
+import { missingLabel, modelLabel } from '../config/format.js';
 import { ErrorNotice, StatusBadge, type StatusTone } from '../config/layout.js';
 import { RuntimeBrandIcon } from './RuntimeBrandIcon.js';
+import { ActorAvatar } from '../roles/ActorAvatar.js';
 import {
   classifyInstallationOrigin,
   formatRuntimeVersion,
@@ -36,11 +40,13 @@ interface RuntimeWorkspacePaneProps {
   readonly settingPreferred?: boolean;
   readonly configs: readonly RuntimeConfigSummary[];
   readonly credentials?: readonly CredentialSummary[];
+  readonly roles?: readonly RoleSummary[];
   readonly headingLevel?: 'h1' | 'h2';
   readonly onSelectRuntime?: (runtimeId: string) => void;
   readonly onSetPreferredRuntime?: (kind: string, runtimeId: string) => Promise<void> | void;
   readonly onOpenRuntimeDetail?: (runtimeId: string) => void;
   readonly onOpenRole?: (roleId: string) => void;
+  readonly onCreateAgentForRuntime?: (runtimeId: string) => void;
   readonly onOpenRuntimeConfig?: (runtimeConfigId: string) => void;
   readonly onOpenRuntimeConfigs?: () => void;
   readonly onRefreshDetail?: () => void;
@@ -132,13 +138,15 @@ export function RuntimeWorkspacePane({
   preferredRuntimeId,
   settingPreferred = false,
   configs,
+  credentials = [],
+  roles = [],
   headingLevel = 'h2',
   onSelectRuntime,
   onSetPreferredRuntime,
   onOpenRuntimeDetail,
   onOpenRole,
+  onCreateAgentForRuntime,
   onOpenRuntimeConfig,
-  onOpenRuntimeConfigs,
   onRefreshDetail,
   onRuntimeStatusUpdated,
   refreshing = false
@@ -349,6 +357,43 @@ export function RuntimeWorkspacePane({
     () => configs.filter((config) => config.runtimeId === runtime.runtimeId),
     [configs, runtime.runtimeId]
   );
+
+  const [modelQuery, setModelQuery] = useState('');
+
+  const linkedAgents = useMemo(() => {
+    const configById = new Map(
+      configs.map((config) => [config.runtimeConfigId, config] as const)
+    );
+    const runtimeById = new Map(
+      [runtime, ...sameKindRuntimes].map((item) => [item.runtimeId, item] as const)
+    );
+    return roles
+      .filter((role) => !role.archived)
+      .map((role) => {
+        const config = role.runtimeConfigId === undefined
+          ? undefined
+          : configById.get(role.runtimeConfigId);
+        const boundRuntime = config?.runtimeId === undefined
+          ? undefined
+          : runtimeById.get(config.runtimeId);
+        return { role, config, boundRuntime };
+      })
+      .filter(
+        (entry) =>
+          entry.boundRuntime !== undefined && entry.boundRuntime.kind === runtime.kind
+      );
+  }, [configs, roles, runtime, sameKindRuntimes]);
+
+  const filteredModels = useMemo(() => {
+    const models = authStatus?.models ?? [];
+    const query = modelQuery.trim().toLowerCase();
+    if (query === '') return models;
+    return models.filter((model) =>
+      `${model.providerId} ${model.modelId} ${model.displayName ?? ''}`
+        .toLowerCase()
+        .includes(query)
+    );
+  }, [authStatus?.models, modelQuery]);
 
   const capabilityEntries = useMemo(
     () =>
@@ -636,6 +681,116 @@ export function RuntimeWorkspacePane({
         </div>
       </section>
 
+      <section className="editorial-sheet runtime-agents-sheet" aria-label="使用此运行环境的智能体">
+        <div className="editorial-sheet__section">
+          <div className="editorial-sheet__header">
+            <div>
+              <h2>使用此运行环境的智能体</h2>
+              <p>按绑定的运行配置解析到同一 CLI 品牌；不会隐式改动已有智能体绑定。</p>
+            </div>
+            {onCreateAgentForRuntime ? (
+              <button
+                type="button"
+                className="primary-button"
+                onClick={() => onCreateAgentForRuntime(runtime.runtimeId)}
+              >
+                <Plus size={13} aria-hidden="true" />
+                用此 CLI 新建智能体
+              </button>
+            ) : null}
+          </div>
+          {linkedAgents.length === 0 ? (
+            <p className="config-muted-block" role="status">
+              还没有智能体绑定到 {displayName}。
+            </p>
+          ) : (
+            <ul className="runtime-agent-list">
+              {linkedAgents.map(({ role, config }) => (
+                <li key={role.roleId}>
+                  <button
+                    type="button"
+                    className="runtime-agent-card"
+                    disabled={onOpenRole === undefined}
+                    onClick={() => onOpenRole?.(role.roleId)}
+                  >
+                    <ActorAvatar
+                      name={role.name}
+                      {...(role.avatar === undefined ? {} : { avatar: role.avatar })}
+                      size={28}
+                    />
+                    <span className="runtime-agent-card__body">
+                      <strong>{role.name || '未命名智能体'}</strong>
+                      <span>
+                        {modelLabel(
+                          role.model ?? config?.model ?? config?.nativeDefaults?.model
+                        )}
+                      </span>
+                    </span>
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      </section>
+
+      {authStatus !== null && authStatus.models.length > 0 ? (
+        <section className="editorial-sheet runtime-models-sheet" aria-label="本机模型目录">
+          <div className="editorial-sheet__section">
+            <div className="editorial-sheet__header">
+              <div>
+                <h2>本机模型目录</h2>
+                <p>来自当前 CLI 的官方模型列表；默认标记、推理档位与图像输入均按上报事实展示。</p>
+              </div>
+              <span className="config-section__hint tabular-nums">
+                {authStatus.models.length} 个模型
+              </span>
+            </div>
+            {authStatus.models.length > 6 ? (
+              <label className="config-search runtime-model-search">
+                <Search size={13} aria-hidden="true" />
+                <input
+                  type="search"
+                  aria-label="搜索模型"
+                  placeholder="搜索模型或供应商…"
+                  value={modelQuery}
+                  onChange={(event) => setModelQuery(event.target.value)}
+                />
+              </label>
+            ) : null}
+            {filteredModels.length === 0 ? (
+              <p className="config-muted-block" role="status">
+                没有模型匹配当前搜索。
+              </p>
+            ) : (
+              <ul className="runtime-model-list">
+                {filteredModels.map((model) => (
+                  <li key={`${model.providerId}:${model.modelId}`}>
+                    <span className="runtime-model-list__identity">
+                      <strong>{model.displayName ?? model.modelId}</strong>
+                      <span className="config-mono">
+                        {model.providerId} / {model.modelId}
+                      </span>
+                    </span>
+                    <span className="runtime-model-list__badges">
+                      {model.isDefault ? <StatusBadge tone="complete">默认</StatusBadge> : null}
+                      {model.efforts?.length ? (
+                        <span className="runtime-model-efforts">
+                          推理 {model.efforts.join(' · ')}
+                        </span>
+                      ) : null}
+                      {model.input?.includes('image') ? (
+                        <StatusBadge tone="neutral">图像输入</StatusBadge>
+                      ) : null}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+        </section>
+      ) : null}
+
       {/* Layer 2: Brand-Level Real Usage Dashboard */}
       <RuntimeUsageDashboard
         kind={runtime.kind}
@@ -731,15 +886,6 @@ export function RuntimeWorkspacePane({
                   <h2>关联运行配置</h2>
                   <p>按公开 runtimeId 关联；切换品牌首选版本不会静默修改已有智能体绑定。</p>
                 </div>
-                {onOpenRuntimeConfigs ? (
-                  <button
-                    type="button"
-                    className="quiet-button"
-                    onClick={onOpenRuntimeConfigs}
-                  >
-                    全部运行配置
-                  </button>
-                ) : null}
               </div>
               {linkedConfigs.length === 0 ? (
                 <p className="config-muted-block" role="status">

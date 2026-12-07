@@ -1,88 +1,238 @@
-import { useMemo, useState } from 'react';
-import { Edit3, Plus, Search, Zap } from 'lucide-react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { Archive, Edit3, LockKeyhole, Search, Zap } from 'lucide-react';
 
 import type {
   CredentialSummary,
+  McpDefinition,
   McpProbeResult,
-  ResourceSummary
+  ResourceSummary,
+  RoleSummary
 } from '../chat/types.js';
 import { chatApi } from '../../shared/api/client.js';
 import { ErrorNotice, StatusBadge } from '../config/layout.js';
 import { isManagedMemoryResource } from '../roles/resources/resourceRefs.js';
 import { McpServerDialog } from '../roles/McpServerDialog.js';
+import { UsedByAgentsPill } from '../roles/UsedByAgentsPill.js';
+import { AssignResourceToAgentsDialog } from '../roles/AssignResourceToAgentsDialog.js';
+
+interface DefinitionState {
+  readonly loading: boolean;
+  readonly definition?: McpDefinition;
+  readonly error?: string;
+}
+
+interface ProbeState {
+  readonly busy: boolean;
+  readonly result?: McpProbeResult;
+}
 
 interface ConnectionsMcpPanelProps {
   readonly resources: readonly ResourceSummary[];
   readonly resourcesError?: string | null;
   readonly credentials: readonly CredentialSummary[];
+  readonly roles?: readonly RoleSummary[];
+  readonly rolesLoading?: boolean;
+  readonly rolesError?: string | null;
+  readonly createRequest?: number;
   readonly onReloadResources?: () => void;
+  readonly onRolesChanged?: () => void;
+}
+
+function definitionKey(resource: ResourceSummary): string {
+  return `${resource.resourceId}:${resource.revision}`;
+}
+
+function transportOf(
+  resource: ResourceSummary,
+  definition: McpDefinition | undefined
+): 'stdio' | 'http' {
+  if (definition !== undefined) return definition.transport;
+  return resource.package !== undefined && 'transport' in resource.package
+    ? resource.package.transport
+    : 'stdio';
+}
+
+function summaryOf(definition: McpDefinition | undefined): string | null {
+  if (definition === undefined) return null;
+  return definition.transport === 'stdio'
+    ? definition.command.join(' ')
+    : definition.url;
+}
+
+function hasControlledSecret(definition: McpDefinition | undefined): boolean {
+  if (definition === undefined) return false;
+  const values =
+    definition.transport === 'stdio'
+      ? Object.values(definition.environment ?? {})
+      : Object.values(definition.headers ?? {});
+  return values.some((value) => value.kind === 'secret');
+}
+
+function probeFailure(error: unknown, transport: 'stdio' | 'http'): McpProbeResult {
+  return {
+    ok: false,
+    transport,
+    latencyMs: 0,
+    tools: [],
+    error: {
+      code: 'probe_failed',
+      message: error instanceof Error ? error.message : String(error)
+    }
+  };
 }
 
 export function ConnectionsMcpPanel({
   resources,
   resourcesError = null,
   credentials,
-  onReloadResources
+  roles = [],
+  rolesLoading: _rolesLoading = false,
+  rolesError = null,
+  createRequest = 0,
+  onReloadResources,
+  onRolesChanged
 }: ConnectionsMcpPanelProps) {
   const [search, setSearch] = useState('');
+  const [scope, setScope] = useState<'current' | 'archived'>('current');
   const [dialog, setDialog] = useState<{ readonly resource?: ResourceSummary } | null>(null);
-  const [probes, setProbes] = useState<
-    ReadonlyMap<string, { readonly busy: boolean; readonly result?: McpProbeResult }>
-  >(new Map());
+  const [assignResource, setAssignResource] = useState<ResourceSummary | null>(null);
+  const [archiveBusyId, setArchiveBusyId] = useState<string | null>(null);
+  const [allBusy, setAllBusy] = useState(false);
+  const [probes, setProbes] = useState<ReadonlyMap<string, ProbeState>>(new Map());
+  const [definitions, setDefinitions] = useState<ReadonlyMap<string, DefinitionState>>(new Map());
+  const definitionsRef = useRef<ReadonlyMap<string, DefinitionState>>(new Map());
+  const [actionError, setActionError] = useState<string | null>(null);
+  const initialCreateRequest = useRef(createRequest);
 
-  const mcpResources = useMemo(
+  useEffect(() => {
+    if (createRequest === initialCreateRequest.current) return;
+    initialCreateRequest.current = createRequest;
+    if (createRequest > 0) setDialog({});
+  }, [createRequest]);
+
+  const allMcp = useMemo(
     () =>
       resources
         .filter(
-          (resource) => resource.kind === 'mcp' && !resource.archived && !isManagedMemoryResource(resource)
+          (resource) =>
+            resource.kind === 'mcp' &&
+            !isManagedMemoryResource(resource)
         )
         .sort((left, right) => left.name.localeCompare(right.name)),
     [resources]
   );
-  const query = search.trim().toLowerCase();
-  const visible =
-    query === ''
-      ? mcpResources
-      : mcpResources.filter((resource) =>
-          `${resource.name} ${resource.description}`.toLowerCase().includes(query)
-        );
+  const current = useMemo(() => allMcp.filter((resource) => !resource.archived), [allMcp]);
+  const archived = useMemo(() => allMcp.filter((resource) => resource.archived), [allMcp]);
+  const scoped = scope === 'archived' ? archived : current;
 
-  const probe = async (resource: ResourceSummary) => {
-    if (probes.get(resource.resourceId)?.busy === true) return;
-    setProbes((current) => {
-      const next = new Map(current);
-      next.set(resource.resourceId, { busy: true });
+  useEffect(() => {
+    const pending = allMcp.filter(
+      (resource) =>
+        !definitionsRef.current.has(definitionKey(resource)) &&
+        resource.package !== undefined &&
+        !resource.missing.includes('body')
+    );
+    if (pending.length === 0) return;
+    const loading = new Map(definitionsRef.current);
+    for (const resource of pending) {
+      loading.set(definitionKey(resource), { loading: true });
+    }
+    definitionsRef.current = loading;
+    setDefinitions(loading);
+    for (const resource of pending) {
+      const roleId =
+        resource.ownership?.kind === 'role' ? resource.ownership.roleId : undefined;
+      void chatApi
+        .getMcpDefinition(resource.resourceId, resource.revision, roleId)
+        .then((read) => {
+          const next = new Map(definitionsRef.current);
+          next.set(definitionKey(resource), {
+            loading: false,
+            definition: read.definition
+          });
+          definitionsRef.current = next;
+          setDefinitions(next);
+        })
+        .catch((error) => {
+          const next = new Map(definitionsRef.current);
+          next.set(definitionKey(resource), {
+            loading: false,
+            error: error instanceof Error ? error.message : String(error)
+          });
+          definitionsRef.current = next;
+          setDefinitions(next);
+        });
+    }
+  }, [allMcp]);
+
+  const query = search.trim().toLowerCase();
+  const visible = useMemo(
+    () =>
+      scoped.filter((resource) => {
+        if (query === '') return true;
+        const definition = definitions.get(definitionKey(resource))?.definition;
+        return `${resource.name} ${resource.description} ${summaryOf(definition) ?? ''}`
+          .toLowerCase()
+          .includes(query);
+      }),
+    [definitions, query, scoped]
+  );
+
+  const setProbe = (
+    resourceId: string,
+    state: ProbeState
+  ) => {
+    setProbes((currentProbes) => {
+      const next = new Map(currentProbes);
+      next.set(resourceId, state);
       return next;
     });
+  };
+
+  const probe = async (resource: ResourceSummary): Promise<void> => {
+    if (probes.get(resource.resourceId)?.busy === true) return;
+    setProbe(resource.resourceId, { busy: true });
+    const definition = definitions.get(definitionKey(resource))?.definition;
+    const transport = transportOf(resource, definition);
     try {
       const result = await chatApi.probeMcp({
         resourceId: resource.resourceId,
         revision: resource.revision,
         timeoutMs: 12_000
       });
-      setProbes((current) => {
-        const next = new Map(current);
-        next.set(resource.resourceId, { busy: false, result });
-        return next;
-      });
+      setProbe(resource.resourceId, { busy: false, result });
     } catch (error) {
-      setProbes((current) => {
-        const next = new Map(current);
-        next.set(resource.resourceId, {
-          busy: false,
-          result: {
-            ok: false,
-            transport: 'stdio',
-            latencyMs: 0,
-            tools: [],
-            error: {
-              code: 'probe_failed',
-              message: error instanceof Error ? error.message : String(error)
-            }
-          }
-        });
-        return next;
+      setProbe(resource.resourceId, {
+        busy: false,
+        result: probeFailure(error, transport)
       });
+    }
+  };
+
+  const probeAll = async () => {
+    if (allBusy) return;
+    setAllBusy(true);
+    for (const resource of visible) {
+      if (resource.archived) continue;
+      await probe(resource);
+    }
+    setAllBusy(false);
+  };
+
+  const archive = async (resource: ResourceSummary) => {
+    if (archiveBusyId !== null) return;
+    if (!window.confirm(`归档 MCP 服务「${resource.name || '未命名服务'}」？历史修订仍可读取。`)) {
+      return;
+    }
+    setArchiveBusyId(resource.resourceId);
+    setActionError(null);
+    try {
+      await chatApi.archiveResource(resource.resourceId, resource.revision);
+      onReloadResources?.();
+    } catch (error) {
+      setActionError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setArchiveBusyId(null);
     }
   };
 
@@ -99,44 +249,101 @@ export function ConnectionsMcpPanel({
             onChange={(event) => setSearch(event.target.value)}
           />
         </label>
-        <button type="button" className="primary-button" onClick={() => setDialog({})}>
-          <Plus size={14} aria-hidden="true" />
-          添加 MCP 服务
+        <div className="segmented" role="tablist" aria-label="MCP 服务范围">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={scope === 'current'}
+            onClick={() => setScope('current')}
+          >
+            当前 <span>{current.length}</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={scope === 'archived'}
+            onClick={() => setScope('archived')}
+          >
+            已归档 <span>{archived.length}</span>
+          </button>
+        </div>
+        <button
+          type="button"
+          className="quiet-button"
+          onClick={() => void probeAll()}
+          disabled={allBusy || visible.every((resource) => resource.archived)}
+        >
+          <Zap size={13} aria-hidden="true" />
+          {allBusy ? '正在全部测试…' : '全部测试连接'}
         </button>
       </div>
 
       {resourcesError ? <ErrorNotice message={resourcesError} /> : null}
+      {rolesError ? (
+        <ErrorNotice message={`智能体列表不可用：${rolesError}`} />
+      ) : null}
+      {actionError ? <ErrorNotice message={actionError} /> : null}
 
       {visible.length === 0 ? (
         <div className="role-tab__empty" role="status">
           <Zap size={22} strokeWidth={1.4} aria-hidden="true" />
-          <strong>还没有 MCP 服务</strong>
-          <p>添加一个 MCP 服务，支持表单或标准 JSON，并可以当场测试连接。</p>
+          <strong>{scope === 'archived' ? '还没有已归档 MCP 服务' : '还没有 MCP 服务'}</strong>
+          <p>
+            {scope === 'archived'
+              ? '归档后的服务会出现在这里，仅供查看。'
+              : '使用右上角「添加 MCP 服务」创建，支持表单或标准 JSON，并可以当场测试连接。'}
+          </p>
         </div>
       ) : (
-        <ul className="mcp-switch-list">
+        <ul className="mcp-service-list" aria-label="MCP 服务列表">
           {visible.map((resource) => {
+            const definitionState = definitions.get(definitionKey(resource));
+            const definition = definitionState?.definition;
+            const transport = transportOf(resource, definition);
             const probeState = probes.get(resource.resourceId);
-            const transport =
-              resource.package !== undefined && 'transport' in resource.package
-                ? resource.package.transport
-                : 'stdio';
+            const summary =
+              summaryOf(definition) ??
+              (definitionState?.loading === true
+                ? '正在读取命令或 URL…'
+                : definitionState?.error ?? resource.description ?? '没有说明');
+            const secret = hasControlledSecret(definition);
             return (
-              <li key={resource.resourceId} className="mcp-switch-row">
-                <div className="mcp-switch-row__main">
-                  <div className="mcp-switch-row__titleline">
+              <li
+                key={resource.resourceId}
+                className={`mcp-service-row${resource.archived ? ' is-archived' : ''}`}
+              >
+                <div className="mcp-service-row__main">
+                  <div className="mcp-service-row__titleline">
                     <span className={`mcp-transport-badge mcp-transport-badge--${transport}`}>
                       {transport.toUpperCase()}
                     </span>
                     <strong>{resource.name}</strong>
+                    {resource.archived ? <StatusBadge tone="neutral">已归档</StatusBadge> : null}
                     {resource.missing.includes('body') ? (
                       <StatusBadge tone="attention">缺定义</StatusBadge>
                     ) : null}
                   </div>
-                  <span className="mcp-switch-row__summary">
-                    {resource.description || '没有说明'}
-                  </span>
-                  <div className="mcp-switch-row__actions">
+                  <code className="mcp-service-row__summary" title={summary}>
+                    {summary}
+                  </code>
+                  <div className="mcp-service-row__meta">
+                    {secret ? (
+                      <span className="mcp-controlled-secret">
+                        <LockKeyhole size={11} aria-hidden="true" />
+                        含受控密钥
+                      </span>
+                    ) : null}
+                    <UsedByAgentsPill
+                      resource={resource}
+                      roles={roles}
+                      {...(resource.archived
+                        ? {}
+                        : { onAssign: () => setAssignResource(resource) })}
+                    />
+                  </div>
+                </div>
+                {!resource.archived ? (
+                  <div className="mcp-service-row__actions">
                     <button
                       type="button"
                       className="quiet-button"
@@ -154,45 +361,53 @@ export function ConnectionsMcpPanel({
                       <Edit3 size={13} aria-hidden="true" />
                       编辑
                     </button>
-                  </div>
-                  {probeState?.result !== undefined ? (
-                    <div
-                      className={`mcp-probe-inline${
-                        probeState.result.ok ? ' is-ok' : ' is-error'
-                      }`}
-                      role="status"
+                    <button
+                      type="button"
+                      className="quiet-button"
+                      disabled={archiveBusyId !== null}
+                      onClick={() => void archive(resource)}
                     >
-                      {probeState.result.ok ? (
-                        <>
-                          <strong>✓ {probeState.result.tools.length} 个工具可用</strong>
-                          <span className="config-subline tabular-nums">
-                            {probeState.result.latencyMs} ms
-                          </span>
-                          {probeState.result.tools.length > 0 ? (
-                            <details>
-                              <summary>工具清单</summary>
-                              <ul>
-                                {probeState.result.tools.map((tool) => (
-                                  <li key={tool.name}>
-                                    <code>{tool.name}</code>
-                                    {tool.description ? <span>{tool.description}</span> : null}
-                                  </li>
-                                ))}
-                              </ul>
-                            </details>
-                          ) : null}
-                        </>
-                      ) : (
-                        <>
-                          <strong>连接失败</strong>
-                          <span className="config-subline">
-                            {probeState.result.error?.message ?? '未知错误'}
-                          </span>
-                        </>
-                      )}
-                    </div>
-                  ) : null}
-                </div>
+                      <Archive size={13} aria-hidden="true" />
+                      {archiveBusyId === resource.resourceId ? '正在归档…' : '归档'}
+                    </button>
+                  </div>
+                ) : (
+                  <span className="config-muted mcp-service-row__readonly">只读</span>
+                )}
+                {probeState?.result !== undefined ? (
+                  <div
+                    className={`mcp-probe-inline${probeState.result.ok ? ' is-ok' : ' is-error'}`}
+                    role="status"
+                  >
+                    {probeState.result.ok ? (
+                      <>
+                        <strong>
+                          ✓ {probeState.result.tools.length} 个工具 · {probeState.result.latencyMs} ms
+                        </strong>
+                        {probeState.result.tools.length > 0 ? (
+                          <details>
+                            <summary>工具清单</summary>
+                            <ul>
+                              {probeState.result.tools.map((tool) => (
+                                <li key={tool.name}>
+                                  <code>{tool.name}</code>
+                                  {tool.description ? <span>{tool.description}</span> : null}
+                                </li>
+                              ))}
+                            </ul>
+                          </details>
+                        ) : null}
+                      </>
+                    ) : (
+                      <>
+                        <strong>连接失败</strong>
+                        <span className="config-subline">
+                          {probeState.result.error?.message ?? '未知错误'}
+                        </span>
+                      </>
+                    )}
+                  </div>
+                ) : null}
               </li>
             );
           })}
@@ -203,10 +418,23 @@ export function ConnectionsMcpPanel({
         <McpServerDialog
           {...(dialog.resource === undefined ? {} : { resource: dialog.resource })}
           credentials={credentials}
+          roles={roles}
           onClose={() => setDialog(null)}
           onSaved={() => {
             setDialog(null);
             onReloadResources?.();
+            onRolesChanged?.();
+          }}
+        />
+      ) : null}
+
+      {assignResource !== null ? (
+        <AssignResourceToAgentsDialog
+          resource={assignResource}
+          roles={roles}
+          onClose={() => setAssignResource(null)}
+          onAssigned={() => {
+            onRolesChanged?.();
           }}
         />
       ) : null}

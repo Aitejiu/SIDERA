@@ -236,6 +236,16 @@ afterEach(() => {
 });
 
 describe('NewAgentDialog quick create', () => {
+  it('preselects an explicitly requested runtime id', async () => {
+    renderDialog({ initialRuntimeId: builderRuntime.runtimeId });
+    await waitFor(() =>
+      expect(screen.getByRole('radio', { name: /Codex CLI/ })).toHaveAttribute(
+        'aria-checked',
+        'true'
+      )
+    );
+  });
+
   it('auto-selects the first ready CLI and creates the config, role and mounted skill in one flow', async () => {
     const user = userEvent.setup();
     const onCreated = renderDialog();
