@@ -167,6 +167,7 @@ interface RoleDetailLoadedProps extends Omit<RoleDetailPageProps, 'roleId'> {
 function RoleDetailLoaded({
   role: loadedRole,
   configs,
+  roles,
   runtimes,
   runtimePreferences = {},
   runtimeStatuses = {},
@@ -487,6 +488,7 @@ function RoleDetailLoaded({
       ) : (
         <RoleMcpTab
           role={role}
+          roles={roles}
           {...(roleRuntime === undefined ? {} : { runtime: roleRuntime })}
           resources={resources}
           resourcesError={resourcesError}

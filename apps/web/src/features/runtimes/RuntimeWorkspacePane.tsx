@@ -139,7 +139,7 @@ export function RuntimeWorkspacePane({
   settingPreferred = false,
   configs,
   credentials = [],
-  roles = [],
+  roles,
   headingLevel = 'h2',
   onSelectRuntime,
   onSetPreferredRuntime,
@@ -161,6 +161,7 @@ export function RuntimeWorkspacePane({
   const [preferError, setPreferError] = useState<string | null>(null);
   const [pathCopied, setPathCopied] = useState(false);
   const [detailsOpen, setDetailsOpen] = useState(false);
+  const [modelQuery, setModelQuery] = useState('');
   const authRequestSeq = useRef(0);
   const loginActionSeq = useRef(0);
   const loginNoticeSeq = useRef(0);
@@ -194,6 +195,7 @@ export function RuntimeWorkspacePane({
     setShowLoginCommand(false);
     setPreferError(null);
     setPathCopied(false);
+    setModelQuery('');
   }, [runtime.runtimeId]);
 
   const checkAuthAndQuota = async () => {
@@ -358,8 +360,6 @@ export function RuntimeWorkspacePane({
     [configs, runtime.runtimeId]
   );
 
-  const [modelQuery, setModelQuery] = useState('');
-
   const linkedAgents = useMemo(() => {
     const configById = new Map(
       configs.map((config) => [config.runtimeConfigId, config] as const)
@@ -367,7 +367,7 @@ export function RuntimeWorkspacePane({
     const runtimeById = new Map(
       [runtime, ...sameKindRuntimes].map((item) => [item.runtimeId, item] as const)
     );
-    return roles
+    return (roles ?? [])
       .filter((role) => !role.archived)
       .map((role) => {
         const config = role.runtimeConfigId === undefined
@@ -681,7 +681,8 @@ export function RuntimeWorkspacePane({
         </div>
       </section>
 
-      <section className="editorial-sheet runtime-agents-sheet" aria-label="使用此运行环境的智能体">
+      {roles !== undefined ? (
+        <section className="editorial-sheet runtime-agents-sheet" aria-label="使用此运行环境的智能体">
         <div className="editorial-sheet__section">
           <div className="editorial-sheet__header">
             <div>
@@ -733,6 +734,7 @@ export function RuntimeWorkspacePane({
           )}
         </div>
       </section>
+      ) : null}
 
       {authStatus !== null && authStatus.models.length > 0 ? (
         <section className="editorial-sheet runtime-models-sheet" aria-label="本机模型目录">

@@ -62,6 +62,13 @@ const runtime: RuntimeInstallation = {
   registeredAt: at
 };
 
+const brewRuntime: RuntimeInstallation = {
+  ...runtime,
+  runtimeId: '77777777-7777-4777-8777-777777777777',
+  executablePath: '/opt/homebrew/bin/opencode',
+  version: 'v1.19.5'
+};
+
 const builderRuntime: RuntimeInstallation = {
   runtimeId: '22222222-2222-4222-8222-222222222222',
   kind: 'codex',
@@ -244,6 +251,20 @@ describe('NewAgentDialog quick create', () => {
         'true'
       )
     );
+  });
+
+  it('highlights a non-preferred version of a multi-version CLI', async () => {
+    renderDialog({
+      runtimes: [runtime, brewRuntime],
+      runtimePreferences: { opencode: runtime.runtimeId },
+      runtimeStatuses: { [runtime.runtimeId]: openCodeStatus },
+      initialRuntimeId: brewRuntime.runtimeId
+    });
+    await waitFor(() => {
+      const option = screen.getByRole('radio', { name: /OpenCode/ });
+      expect(option).toHaveAttribute('aria-checked', 'true');
+      expect(option).toHaveTextContent('v1.19.5');
+    });
   });
 
   it('auto-selects the first ready CLI and creates the config, role and mounted skill in one flow', async () => {

@@ -134,7 +134,7 @@ export function AssignResourceToAgentsDialog(
   const targets = targetsOf(props);
   const title =
     targets.length === 1
-      ? `分配「${targets[0]!.name || '未命名技能'}」给智能体`
+      ? `分配「${targets[0]!.name || '未命名资源'}」给智能体`
       : `分配 ${targets.length} 个资源给智能体`;
   const [search, setSearch] = useState('');
   const [selected, setSelected] = useState<ReadonlySet<string>>(

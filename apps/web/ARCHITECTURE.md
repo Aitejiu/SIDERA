@@ -253,3 +253,9 @@ While read-only (`isController === false`), zero write or resize requests are se
 - **Runtimes**：the brand rail shows a real auth dot (`已就绪`/`待登录`/`未核验`) and bound non-archived agent count. `RuntimeWorkspacePane` adds a linked-agent card with `+ 用此 CLI 新建智能体` (opens `NewAgentDialog` with `initialRuntimeId`), model search/default/effort/image badges, and no longer renders the runtime-config directory shortcut. `App.tsx` owns the global preset-create dialog.
 - **Avatars / terminals**：`WorkbenchSidebar` and `ChatLeftMiniRail` prefer `ActorAvatar` when `role.avatar` is set, otherwise the runtime brand icon; the terminal directory is a responsive Studio row list with no bare table.
 - **NCS-M2 390×844 verification**：real Headless Chrome against an isolated build recorded `/connections` MCP, API, memory, `/runtimes` and `/terminals` screenshots with `scrollWidth = clientWidth = 390`; MCP command summary is 292px wide. Screenshots and measurements are retained as local private evidence (not exported).
+
+### NCS-M2 R2 hardening
+
+- MCP service lists reset UA list padding/margin (no 40px gutter). JSON preview requests are invalidated on clear/tab switch, probe results stay visible across JSON/form tabs, and editing sync failures surface as a non-blocking `syncWarning` through `ConnectionsMcpPanel` and `RoleMcpTab`.
+- `ConnectionsMcpPanel` aborts all in-flight probes on unmount, scopes probe caches by `resourceId:revision`, retries transient definition reads on resource refresh, and hides assignment when roles are loading/errored.
+- `QuickCreateAgentPane` highlights the actual non-preferred installation selected by `initialRuntimeId`. `RuntimeWorkspacePane` only renders the linked-agent card when roles are supplied (no fabricated empty state) and `RuntimeDetailPage` receives the same roles/create callback. Credentials show `引用未核验` whenever configs or resources fail to load.

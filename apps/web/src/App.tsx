@@ -2222,10 +2222,12 @@ export function App() {
             settingPreferredKinds={settingPreferredKinds}
             configs={configs}
             credentials={credentials}
+            roles={roles}
             onBack={handleOpenRuntimes}
             onOpenRuntime={(id) => openObject('runtime', id)}
             onSetPreferredRuntime={handleSetPreferredRuntime}
             onOpenRole={(roleId) => openObject('role', roleId)}
+            onCreateAgentForRuntime={(runtimeId) => setPresetCreateRuntimeId(runtimeId)}
             onOpenRuntimeConfig={(configId) => openObject('runtime-config', configId)}
             onOpenRuntimeConfigs={handleOpenRuntimeConfigs}
             onObjectTitle={renameRuntimeTitle}

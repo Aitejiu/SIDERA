@@ -3,6 +3,7 @@ import { ArrowLeft } from 'lucide-react';
 
 import type {
   CredentialSummary,
+  RoleSummary,
   RuntimeConfigSummary,
   RuntimeInstallation
 } from '../chat/types.js';
@@ -19,10 +20,12 @@ interface RuntimeDetailPageProps {
   readonly settingPreferredKinds?: ReadonlySet<string>;
   readonly configs: readonly RuntimeConfigSummary[];
   readonly credentials: readonly CredentialSummary[];
+  readonly roles?: readonly RoleSummary[];
   readonly onBack: () => void;
   readonly onOpenRuntime?: (runtimeId: string) => void;
   readonly onSetPreferredRuntime?: (kind: string, runtimeId: string) => Promise<void> | void;
   readonly onOpenRole?: (roleId: string) => void;
+  readonly onCreateAgentForRuntime?: (runtimeId: string) => void;
   readonly onOpenRuntimeConfig: (runtimeConfigId: string) => void;
   readonly onOpenRuntimeConfigs?: () => void;
   readonly onObjectTitle: (title: string) => void;
@@ -35,10 +38,12 @@ export function RuntimeDetailPage({
   settingPreferredKinds,
   configs,
   credentials,
+  roles,
   onBack,
   onOpenRuntime,
   onSetPreferredRuntime,
   onOpenRole,
+  onCreateAgentForRuntime,
   onOpenRuntimeConfig,
   onOpenRuntimeConfigs,
   onObjectTitle
@@ -128,10 +133,12 @@ export function RuntimeDetailPage({
         settingPreferred={settingPreferredKinds?.has(runtime.kind) ?? false}
         configs={configs}
         credentials={credentials}
+        {...(roles === undefined ? {} : { roles })}
         headingLevel="h1"
         {...(onOpenRuntime === undefined ? {} : { onSelectRuntime: onOpenRuntime })}
         {...(onSetPreferredRuntime === undefined ? {} : { onSetPreferredRuntime })}
         {...(onOpenRole === undefined ? {} : { onOpenRole })}
+        {...(onCreateAgentForRuntime === undefined ? {} : { onCreateAgentForRuntime })}
         onOpenRuntimeConfig={onOpenRuntimeConfig}
         {...(onOpenRuntimeConfigs === undefined ? {} : { onOpenRuntimeConfigs })}
         onRefreshDetail={() => void load()}

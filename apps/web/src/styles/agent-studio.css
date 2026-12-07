@@ -2226,6 +2226,11 @@ button.used-by-agents-pill--empty:hover {
   border-radius: var(--radius-xl);
   background: var(--surface);
 }
+.mcp-service-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
 .connections-credential-row {
   display: grid;
   grid-template-columns: minmax(0, 190px) minmax(0, 1fr) 108px 104px 90px auto;

@@ -23,6 +23,7 @@ interface ProbeState {
 
 interface RoleMcpTabProps {
   readonly role: RoleSummary;
+  readonly roles?: readonly RoleSummary[];
   readonly runtime?: RuntimeInstallation;
   readonly resources: readonly ResourceSummary[];
   readonly resourcesError: string | null;
@@ -50,6 +51,7 @@ function definitionSummary(definition: McpDefinition | undefined): string {
 
 export function RoleMcpTab({
   role,
+  roles = [],
   runtime,
   resources,
   resourcesError,
@@ -63,6 +65,7 @@ export function RoleMcpTab({
 }: RoleMcpTabProps) {
   const [search, setSearch] = useState('');
   const [dialog, setDialog] = useState<{ readonly resource?: ResourceSummary } | null>(null);
+  const [syncWarning, setSyncWarning] = useState<string | null>(null);
   const [summaries, setSummaries] = useState<ReadonlyMap<string, McpDefinition>>(new Map());
   const [probes, setProbes] = useState<ReadonlyMap<string, ProbeState>>(new Map());
   const [memoryConnections, setMemoryConnections] = useState<
@@ -252,6 +255,19 @@ export function RoleMcpTab({
           添加 MCP 服务
         </button>
       </div>
+
+      {syncWarning !== null ? (
+        <div className="config-notice config-notice--attention" role="status">
+          <span>{syncWarning}</span>
+          <button
+            type="button"
+            className="quiet-button"
+            onClick={() => setSyncWarning(null)}
+          >
+            关闭
+          </button>
+        </div>
+      ) : null}
 
       {resourcesError ? (
         <ErrorNotice
@@ -455,9 +471,11 @@ export function RoleMcpTab({
           role={role}
           {...(dialog.resource === undefined ? {} : { resource: dialog.resource })}
           credentials={credentials}
+          roles={roles}
           onClose={() => setDialog(null)}
           onSaved={(result) => {
             setDialog(null);
+            setSyncWarning(result.syncWarning ?? null);
             for (const resource of result.resources) {
               setResourceEnabled(
                 { resourceId: resource.resourceId, revision: resource.revision },

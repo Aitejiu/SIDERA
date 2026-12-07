@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
 
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -46,6 +46,9 @@ const { ConnectionsMcpPanel } = await import(
 );
 const { McpServerDialog } = await import('../src/features/roles/McpServerDialog.js');
 const { RuntimesPage } = await import('../src/features/runtimes/RuntimesPage.js');
+const { RuntimeWorkspacePane } = await import(
+  '../src/features/runtimes/RuntimeWorkspacePane.js'
+);
 const { ChatLeftMiniRail, WorkbenchSidebar } = await import(
   '../src/app/WorkbenchSidebar.js'
 );
@@ -360,6 +363,235 @@ describe('NCS-M2 connections studio', () => {
     expect(await screen.findAllByText(/✓ 1 个工具 · 12 ms/)).toHaveLength(2);
   });
 
+  it('aborts in-flight probes on unmount and stops the batch loop', async () => {
+    const user = userEvent.setup();
+    const second = mcpResource({
+      resourceId: '66666666-6666-4666-8666-666666666666',
+      name: 'remote'
+    });
+    api.probeMcp.mockImplementation(
+      (_body: unknown, signal?: AbortSignal) =>
+        new Promise((_resolve, reject) => {
+          signal?.addEventListener('abort', () => reject(new Error('aborted')));
+        })
+    );
+    const { unmount } = render(
+      <ConnectionsMcpPanel
+        resources={[mcpResource(), second]}
+        credentials={[credential]}
+        roles={[role]}
+      />
+    );
+    await screen.findByText('filesystem');
+    await user.click(screen.getByRole('button', { name: /全部测试连接/ }));
+    await waitFor(() => expect(api.probeMcp).toHaveBeenCalledTimes(1));
+    const signal = api.probeMcp.mock.calls[0]?.[1] as AbortSignal;
+    expect(signal.aborted).toBe(false);
+    unmount();
+    expect(signal.aborted).toBe(true);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(api.probeMcp).toHaveBeenCalledTimes(1);
+  });
+
+  it('scopes probe results by resource revision', async () => {
+    const user = userEvent.setup();
+    api.probeMcp.mockResolvedValueOnce({
+      ok: false,
+      transport: 'stdio',
+      latencyMs: 0,
+      tools: [],
+      error: { code: 'probe_failed', message: '旧修订失败' }
+    });
+    const { rerender } = render(
+      <ConnectionsMcpPanel resources={[mcpResource()]} credentials={[credential]} roles={[role]} />
+    );
+    await screen.findByText('filesystem');
+    await user.click(screen.getByRole('button', { name: '测试连接' }));
+    expect(await screen.findByText('旧修订失败')).toBeVisible();
+    rerender(
+      <ConnectionsMcpPanel
+        resources={[mcpResource({ revision: 4 })]}
+        credentials={[credential]}
+        roles={[role]}
+      />
+    );
+    await waitFor(() => expect(screen.queryByText('旧修订失败')).not.toBeInTheDocument());
+    expect(
+      await screen.findByText('npx -y @modelcontextprotocol/server-filesystem .')
+    ).toBeVisible();
+  });
+
+  it('retries a transient definition read after resources refresh', async () => {
+    api.getMcpDefinition.mockReset();
+    api.getMcpDefinition
+      .mockRejectedValueOnce(new Error('瞬态读取失败'))
+      .mockResolvedValue({
+        definition: mcpDefinition,
+        digest: 'digest-3',
+        credentialIds: [credentialId]
+      });
+    const { rerender } = render(
+      <ConnectionsMcpPanel
+        resources={[mcpResource({ revision: 5 })]}
+        credentials={[credential]}
+        roles={[role]}
+      />
+    );
+    await screen.findByText('瞬态读取失败');
+    rerender(
+      <ConnectionsMcpPanel
+        resources={[mcpResource({ revision: 5 })]}
+        credentials={[credential]}
+        roles={[role]}
+      />
+    );
+    await waitFor(() => expect(api.getMcpDefinition).toHaveBeenCalledTimes(2));
+    expect(
+      await screen.findByText('npx -y @modelcontextprotocol/server-filesystem .')
+    ).toBeVisible();
+  });
+
+  it('hides assignment when the role list is not verified', async () => {
+    render(
+      <ConnectionsMcpPanel
+        resources={[mcpResource()]}
+        credentials={[credential]}
+        roles={[role]}
+        rolesError="角色列表不可用"
+      />
+    );
+    expect(await screen.findByText('角色列表不可用', { exact: false })).toBeVisible();
+    expect(screen.getByText('1 个智能体')).toBeVisible();
+    expect(screen.queryByRole('button', { name: /打开分配/ })).not.toBeInTheDocument();
+  });
+
+  it('surfaces a non-blocking warning when mounted-agent sync fails after save', async () => {
+    const user = userEvent.setup();
+    api.updateRole.mockRejectedValueOnce(new Error('sync failed'));
+    render(
+      <ConnectionsMcpPanel
+        resources={[mcpResource()]}
+        credentials={[credential]}
+        roles={[role]}
+      />
+    );
+    await screen.findByText('filesystem');
+    await user.click(screen.getByRole('button', { name: '编辑' }));
+    const dialog = await screen.findByRole('dialog');
+    const command = await within(dialog).findByLabelText('启动命令');
+    fireEvent.change(command, { target: { value: 'npx -y updated' } });
+    await user.click(within(dialog).getByRole('button', { name: '保存' }));
+    expect(
+      await screen.findByText(/MCP 服务已保存，但部分已挂载智能体未能自动升级/)
+    ).toBeVisible();
+  });
+
+  it('shows an unverified reference count when resources fail to load', async () => {
+    const user = userEvent.setup();
+    window.history.replaceState({}, '', '/connections?view=credentials');
+    render(
+      <ConnectionsPage
+        credentials={[credential]}
+        configs={[config]}
+        resources={[]}
+        resourcesError="资源加载失败"
+        loading={false}
+        error={null}
+        onRetry={() => undefined}
+        onChanged={() => undefined}
+      />
+    );
+    await screen.findByText('mcp-token');
+    expect(screen.getByText('引用未核验')).toBeVisible();
+    expect(screen.queryByText('未被引用')).not.toBeInTheDocument();
+    await user.type(screen.getByRole('searchbox', { name: '搜索连接' }), 'MCP 专属');
+    expect(screen.getByText('mcp-token')).toBeVisible();
+  });
+
+  it('invalidates a stale JSON preview request after switching to the form tab', async () => {
+    const user = userEvent.setup();
+    let resolvePreview:
+      | ((value: {
+          servers: readonly { name: string; definition: McpDefinition; formattedJson: string }[];
+        }) => void)
+      | undefined;
+    api.parseMcpJson
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolvePreview = resolve;
+          })
+      )
+      .mockResolvedValue({
+        servers: [{ name: 'alpha', definition: mcpDefinition, formattedJson: '{}' }]
+      });
+    render(
+      <McpServerDialog
+        credentials={[credential]}
+        roles={[role]}
+        onClose={() => undefined}
+        onSaved={() => undefined}
+      />
+    );
+    await user.click(screen.getByRole('tab', { name: 'JSON 配置' }));
+    fireEvent.change(screen.getByLabelText('MCP JSON 配置'), {
+      target: {
+        value: JSON.stringify({
+          mcpServers: {
+            alpha: { command: 'npx', args: ['alpha'] },
+            beta: { url: 'https://example.com/mcp' }
+          }
+        })
+      }
+    });
+    await waitFor(() => expect(api.parseMcpJson).toHaveBeenCalledTimes(1));
+    await user.click(screen.getByRole('tab', { name: '表单配置' }));
+    await waitFor(() => expect(api.parseMcpJson).toHaveBeenCalledTimes(2));
+    await act(async () => {
+      resolvePreview?.({
+        servers: [
+          { name: 'alpha', definition: mcpDefinition, formattedJson: '{}' },
+          { name: 'beta', definition: httpDefinition, formattedJson: '{}' }
+        ]
+      });
+    });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(screen.queryByText('已识别 2 个 MCP 服务')).not.toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: '保存' }));
+    await waitFor(() => expect(api.createResource).toHaveBeenCalledTimes(1));
+  });
+
+  it('keeps multi-service probe results visible after switching to the form tab', async () => {
+    const user = userEvent.setup();
+    render(
+      <McpServerDialog
+        credentials={[credential]}
+        roles={[role]}
+        onClose={() => undefined}
+        onSaved={() => undefined}
+      />
+    );
+    await user.click(screen.getByRole('tab', { name: 'JSON 配置' }));
+    fireEvent.change(screen.getByLabelText('MCP JSON 配置'), {
+      target: {
+        value: JSON.stringify({
+          mcpServers: {
+            alpha: { command: 'npx', args: ['alpha'] },
+            beta: { url: 'https://example.com/mcp' }
+          }
+        })
+      }
+    });
+    expect(await screen.findByText('已识别 2 个 MCP 服务')).toBeVisible();
+    await user.click(screen.getByRole('tab', { name: '表单配置' }));
+    expect(screen.getByText('已识别 2 个 MCP 服务')).toBeVisible();
+    await user.click(screen.getByRole('button', { name: /测试连接/ }));
+    await waitFor(() =>
+      expect(screen.getAllByText(/✓ 1 个工具 · 12 ms/)).toHaveLength(2)
+    );
+    expect(api.probeMcp).toHaveBeenCalledTimes(2);
+  });
+
   it('previews, probes and batch-creates multiple JSON MCP services', async () => {
     const user = userEvent.setup();
     const onSaved = vi.fn();
@@ -468,6 +700,19 @@ describe('NCS-M2 runtimes studio', () => {
     await user.type(search, 'Model 7');
     expect(screen.getByText('Model 7')).toBeVisible();
     expect(screen.queryByText('Model 1')).not.toBeInTheDocument();
+  });
+
+  it('does not fabricate an empty linked-agent card when roles are omitted', async () => {
+    render(
+      <RuntimeWorkspacePane
+        runtime={runtime}
+        configs={[config]}
+        credentials={[]}
+      />
+    );
+    await screen.findByRole('button', { name: '检查账号与配额' });
+    expect(screen.queryByText('使用此运行环境的智能体')).not.toBeInTheDocument();
+    expect(screen.queryByText(/还没有智能体绑定/)).not.toBeInTheDocument();
   });
 
   it('renders custom actor avatars in the chat mini rail and agent-grouped sidebar', () => {

@@ -112,7 +112,7 @@ function renderRoleAvatar(
   size: number,
   fallbackBoxSize?: number
 ) {
-  if (role?.avatar !== undefined) {
+  if (role?.avatar !== undefined && role.avatar.trim() !== '') {
     return <ActorAvatar name={role.name} avatar={role.avatar} size={size} />;
   }
   if (runtime) {

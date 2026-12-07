@@ -161,7 +161,10 @@ export function QuickCreateAgentPane({
         ) : (
           <div className="quick-runtime-list" role="radiogroup" aria-label="运行环境">
             {brandGroups.map((group) => {
-              const option = group.preferred;
+              const option =
+                group.installations.find(
+                  (item) => item.runtimeId === draft.runtimeId
+                ) ?? group.preferred;
               const selected =
                 option.runtimeId !== undefined && option.runtimeId === draft.runtimeId;
               const optionStatus =
@@ -182,9 +185,9 @@ export function QuickCreateAgentPane({
                   <RuntimeBrandIcon kind={group.kind} brand={group.brand} size={20} />
                   <span className="quick-runtime__name">{group.displayName}</span>
                   <span className="quick-runtime__version tabular-nums">
-                    {group.preferred.version === undefined
+                    {option.version === undefined
                       ? '待检版本'
-                      : formatRuntimeVersion(group.preferred.version)}
+                      : formatRuntimeVersion(option.version)}
                   </span>
                   <span
                     className={`runtime-choice__dot${ready ? ' is-ready' : ''}`}

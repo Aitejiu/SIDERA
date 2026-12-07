@@ -262,9 +262,13 @@ export function ConnectionsPage({
       query === ''
         ? scoped
         : scoped.filter((credential) =>
-            [credential.alias, credential.source, credential.status, credential.providerId ?? ''].some(
-              (value) => value.toLocaleLowerCase().includes(query)
-            )
+            [
+              credential.alias,
+              credential.source,
+              credential.status,
+              credential.providerId ?? '',
+              credentialProviderLabel(credential)
+            ].some((value) => value.toLocaleLowerCase().includes(query))
           ),
     [query, scoped]
   );
@@ -461,7 +465,7 @@ export function ConnectionsPage({
                     ) : null}
                   </div>
                   <span className="credential-ref-count">
-                    {configsError ? (
+                    {configsError || resourcesError ? (
                       <span className="config-muted">引用未核验</span>
                     ) : referenceCount === 0 ? (
                       <span className="config-muted">未被引用</span>

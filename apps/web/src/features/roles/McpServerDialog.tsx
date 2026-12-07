@@ -250,6 +250,7 @@ function ValueRows({
 
 export interface McpServerDialogResult {
   readonly resources: readonly ResourceSummary[];
+  readonly syncWarning?: string;
 }
 
 interface McpServerDialogProps {
@@ -359,9 +360,10 @@ export function McpServerDialog({
 
   useEffect(() => {
     if (tab !== 'json' || editing || jsonText.trim() === '') {
-      setJsonPreview(null);
-      setJsonPreviewError(null);
+      previewRequest.current += 1;
       setJsonPreviewBusy(false);
+      setJsonPreviewError(null);
+      if (jsonText.trim() === '') setJsonPreview(null);
       return;
     }
     const requestId = ++previewRequest.current;
@@ -395,6 +397,7 @@ export function McpServerDialog({
     }, 300);
     return () => {
       window.clearTimeout(timer);
+      previewRequest.current += 1;
     };
   }, [editing, jsonText, name, tab]);
 
@@ -442,6 +445,9 @@ export function McpServerDialog({
       const entries = await buildEntries();
       if (entries.length === 0) throw new Error('没有可测试的 MCP 配置。');
       if (entries.length > 1) {
+        setJsonPreview(entries);
+        setJsonServers(entries);
+        setJsonPreviewError(null);
         const results: Record<number, JsonProbeState> = {};
         for (let index = 0; index < entries.length; index += 1) {
           const entry = entries[index]!;
@@ -527,6 +533,7 @@ export function McpServerDialog({
     setBusy(true);
     setError(null);
     setNotice(null);
+    let syncWarning: string | undefined;
     try {
       const entries = await buildEntries();
       if (entries.length === 0) throw new Error('没有可保存的 MCP 配置。');
@@ -567,7 +574,8 @@ export function McpServerDialog({
               roles
             );
           } catch {
-            // The definition is saved; the caller can refresh role state and retry later.
+            syncWarning =
+              'MCP 服务已保存，但部分已挂载智能体未能自动升级到最新修订，请刷新或重新分配。';
           }
         }
       } else {
@@ -582,7 +590,10 @@ export function McpServerDialog({
           saved.push(await saveResourceDefinition(created, entry.definition));
         }
       }
-      onSaved({ resources: saved });
+      onSaved({
+        resources: saved,
+        ...(syncWarning === undefined ? {} : { syncWarning })
+      });
     } catch (saveError) {
       setError(saveError instanceof Error ? saveError.message : String(saveError));
     } finally {
@@ -631,7 +642,12 @@ export function McpServerDialog({
       if (editing && parsed.servers.length !== 1) {
         throw new Error('编辑现有 MCP 时，JSON 中只能包含一个 server。');
       }
-      setJsonServers(parsed.servers.map((server) => ({ name: server.name, definition: server.definition })));
+      const servers = parsed.servers.map((server) => ({
+        name: server.name,
+        definition: server.definition
+      }));
+      setJsonServers(servers);
+      setJsonPreview(servers.length > 1 ? servers : null);
       setName(parsed.servers[0]!.name);
       setForm(formFromDefinition(parsed.servers[0]!.definition));
       setTab('form');
@@ -817,57 +833,58 @@ export function McpServerDialog({
               JSON 暂未识别：{jsonPreviewError}
             </p>
           ) : null}
-          {jsonPreview !== null && jsonPreview.length > 1 ? (
-            <section className="mcp-json-preview" aria-label="已识别 MCP 服务">
-              <header className="mcp-json-preview__header">
-                <strong>已识别 {jsonPreview.length} 个 MCP 服务</strong>
-                <span className="config-subline">保存时会一次性创建并返回全部服务。</span>
-              </header>
-              <ul className="mcp-json-preview__list">
-                {jsonPreview.map((server, index) => {
-                  const result = jsonProbeResults[index];
-                  const summary =
-                    server.definition.transport === 'stdio'
-                      ? server.definition.command.join(' ')
-                      : server.definition.url;
-                  return (
-                    <li key={`${server.name}:${index}`}>
-                      <span
-                        className={`mcp-transport-badge mcp-transport-badge--${server.definition.transport}`}
-                      >
-                        {server.definition.transport.toUpperCase()}
-                      </span>
-                      <span className="mcp-json-preview__body">
-                        <strong>{server.name}</strong>
-                        <code title={summary}>{summary}</code>
-                      </span>
-                      <span className="mcp-json-preview__result">
-                        {result?.busy === true ? (
-                          '测试中…'
-                        ) : result?.result !== undefined ? (
-                          result.result.ok ? (
-                            <span className="is-ok">
-                              ✓ {result.result.tools.length} 个工具 · {result.result.latencyMs} ms
-                            </span>
-                          ) : (
-                            <span className="is-error">
-                              失败：{result.result.error?.message ?? '未知错误'}
-                            </span>
-                          )
-                        ) : null}
-                      </span>
-                    </li>
-                  );
-                })}
-              </ul>
-            </section>
-          ) : null}
           <p className="config-footnote">
             支持标准 <code>{'{"mcpServers": {...}}'}</code> 与 OpenCode <code>{'{"mcp": {...}}'}</code> 格式；
             {'{"$secret":"<credentialId>"}'} 会无损转换为受控密钥引用。
           </p>
         </div>
       )}
+
+      {!editing && jsonPreview !== null && jsonPreview.length > 1 ? (
+        <section className="mcp-json-preview" aria-label="已识别 MCP 服务">
+          <header className="mcp-json-preview__header">
+            <strong>已识别 {jsonPreview.length} 个 MCP 服务</strong>
+            <span className="config-subline">保存时会一次性创建并返回全部服务。</span>
+          </header>
+          <ul className="mcp-json-preview__list">
+            {jsonPreview.map((server, index) => {
+              const result = jsonProbeResults[index];
+              const summary =
+                server.definition.transport === 'stdio'
+                  ? server.definition.command.join(' ')
+                  : server.definition.url;
+              return (
+                <li key={`${server.name}:${index}`}>
+                  <span
+                    className={`mcp-transport-badge mcp-transport-badge--${server.definition.transport}`}
+                  >
+                    {server.definition.transport.toUpperCase()}
+                  </span>
+                  <span className="mcp-json-preview__body">
+                    <strong>{server.name}</strong>
+                    <code title={summary}>{summary}</code>
+                  </span>
+                  <span className="mcp-json-preview__result">
+                    {result?.busy === true ? (
+                      '测试中…'
+                    ) : result?.result !== undefined ? (
+                      result.result.ok ? (
+                        <span className="is-ok">
+                          ✓ {result.result.tools.length} 个工具 · {result.result.latencyMs} ms
+                        </span>
+                      ) : (
+                        <span className="is-error">
+                          失败：{result.result.error?.message ?? '未知错误'}
+                        </span>
+                      )
+                    ) : null}
+                  </span>
+                </li>
+              );
+            })}
+          </ul>
+        </section>
+      ) : null}
 
       {probe !== null ? (
         <div

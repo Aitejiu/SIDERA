@@ -86,7 +86,7 @@ export function ConnectionsMcpPanel({
   resourcesError = null,
   credentials,
   roles = [],
-  rolesLoading: _rolesLoading = false,
+  rolesLoading = false,
   rolesError = null,
   createRequest = 0,
   onReloadResources,
@@ -102,7 +102,20 @@ export function ConnectionsMcpPanel({
   const [definitions, setDefinitions] = useState<ReadonlyMap<string, DefinitionState>>(new Map());
   const definitionsRef = useRef<ReadonlyMap<string, DefinitionState>>(new Map());
   const [actionError, setActionError] = useState<string | null>(null);
+  const [syncWarning, setSyncWarning] = useState<string | null>(null);
   const initialCreateRequest = useRef(createRequest);
+  const mountedRef = useRef(true);
+  const probeControllers = useRef(new Set<AbortController>());
+  const rolesReady = !rolesLoading && rolesError === null;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      for (const controller of probeControllers.current) controller.abort();
+      probeControllers.current.clear();
+    };
+  }, []);
 
   useEffect(() => {
     if (createRequest === initialCreateRequest.current) return;
@@ -126,12 +139,14 @@ export function ConnectionsMcpPanel({
   const scoped = scope === 'archived' ? archived : current;
 
   useEffect(() => {
-    const pending = allMcp.filter(
-      (resource) =>
-        !definitionsRef.current.has(definitionKey(resource)) &&
+    const pending = allMcp.filter((resource) => {
+      const existing = definitionsRef.current.get(definitionKey(resource));
+      return (
+        (existing === undefined || existing.error !== undefined) &&
         resource.package !== undefined &&
         !resource.missing.includes('body')
-    );
+      );
+    });
     if (pending.length === 0) return;
     const loading = new Map(definitionsRef.current);
     for (const resource of pending) {
@@ -165,6 +180,19 @@ export function ConnectionsMcpPanel({
     }
   }, [allMcp]);
 
+  useEffect(() => {
+    const allowed = new Set(allMcp.map(definitionKey));
+    setProbes((currentProbes) => {
+      let changed = false;
+      const next = new Map<string, ProbeState>();
+      for (const [key, value] of currentProbes) {
+        if (allowed.has(key)) next.set(key, value);
+        else changed = true;
+      }
+      return changed ? next : currentProbes;
+    });
+  }, [allMcp]);
+
   const query = search.trim().toLowerCase();
   const visible = useMemo(
     () =>
@@ -178,45 +206,61 @@ export function ConnectionsMcpPanel({
     [definitions, query, scoped]
   );
 
-  const setProbe = (
-    resourceId: string,
-    state: ProbeState
-  ) => {
+  const setProbe = (key: string, state: ProbeState) => {
     setProbes((currentProbes) => {
       const next = new Map(currentProbes);
-      next.set(resourceId, state);
+      next.set(key, state);
       return next;
     });
   };
 
-  const probe = async (resource: ResourceSummary): Promise<void> => {
-    if (probes.get(resource.resourceId)?.busy === true) return;
-    setProbe(resource.resourceId, { busy: true });
-    const definition = definitions.get(definitionKey(resource))?.definition;
+  const probe = async (
+    resource: ResourceSummary,
+    allowWhileAll = false
+  ): Promise<void> => {
+    if (!mountedRef.current) return;
+    if (allBusy && !allowWhileAll) return;
+    const key = definitionKey(resource);
+    if (probes.get(key)?.busy === true) return;
+    const controller = new AbortController();
+    probeControllers.current.add(controller);
+    setProbe(key, { busy: true });
+    const definition = definitions.get(key)?.definition;
     const transport = transportOf(resource, definition);
     try {
-      const result = await chatApi.probeMcp({
-        resourceId: resource.resourceId,
-        revision: resource.revision,
-        timeoutMs: 12_000
-      });
-      setProbe(resource.resourceId, { busy: false, result });
+      const result = await chatApi.probeMcp(
+        {
+          resourceId: resource.resourceId,
+          revision: resource.revision,
+          timeoutMs: 12_000
+        },
+        controller.signal
+      );
+      if (!mountedRef.current || controller.signal.aborted) return;
+      setProbe(key, { busy: false, result });
     } catch (error) {
-      setProbe(resource.resourceId, {
+      if (!mountedRef.current || controller.signal.aborted) return;
+      setProbe(key, {
         busy: false,
         result: probeFailure(error, transport)
       });
+    } finally {
+      probeControllers.current.delete(controller);
     }
   };
 
   const probeAll = async () => {
     if (allBusy) return;
     setAllBusy(true);
-    for (const resource of visible) {
-      if (resource.archived) continue;
-      await probe(resource);
+    try {
+      for (const resource of visible) {
+        if (!mountedRef.current) break;
+        if (resource.archived) continue;
+        await probe(resource, true);
+      }
+    } finally {
+      if (mountedRef.current) setAllBusy(false);
     }
-    setAllBusy(false);
   };
 
   const archive = async (resource: ResourceSummary) => {
@@ -283,6 +327,18 @@ export function ConnectionsMcpPanel({
         <ErrorNotice message={`智能体列表不可用：${rolesError}`} />
       ) : null}
       {actionError ? <ErrorNotice message={actionError} /> : null}
+      {syncWarning !== null ? (
+        <div className="config-notice config-notice--attention" role="status">
+          <span>{syncWarning}</span>
+          <button
+            type="button"
+            className="quiet-button"
+            onClick={() => setSyncWarning(null)}
+          >
+            关闭
+          </button>
+        </div>
+      ) : null}
 
       {visible.length === 0 ? (
         <div className="role-tab__empty" role="status">
@@ -300,7 +356,7 @@ export function ConnectionsMcpPanel({
             const definitionState = definitions.get(definitionKey(resource));
             const definition = definitionState?.definition;
             const transport = transportOf(resource, definition);
-            const probeState = probes.get(resource.resourceId);
+            const probeState = probes.get(definitionKey(resource));
             const summary =
               summaryOf(definition) ??
               (definitionState?.loading === true
@@ -336,7 +392,7 @@ export function ConnectionsMcpPanel({
                     <UsedByAgentsPill
                       resource={resource}
                       roles={roles}
-                      {...(resource.archived
+                      {...(resource.archived || !rolesReady
                         ? {}
                         : { onAssign: () => setAssignResource(resource) })}
                     />
@@ -347,7 +403,7 @@ export function ConnectionsMcpPanel({
                     <button
                       type="button"
                       className="quiet-button"
-                      disabled={probeState?.busy === true}
+                      disabled={allBusy || probeState?.busy === true}
                       onClick={() => void probe(resource)}
                     >
                       <Zap size={13} aria-hidden="true" />
@@ -420,8 +476,9 @@ export function ConnectionsMcpPanel({
           credentials={credentials}
           roles={roles}
           onClose={() => setDialog(null)}
-          onSaved={() => {
+          onSaved={(result) => {
             setDialog(null);
+            setSyncWarning(result.syncWarning ?? null);
             onReloadResources?.();
             onRolesChanged?.();
           }}
