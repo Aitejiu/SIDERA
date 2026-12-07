@@ -267,21 +267,23 @@ async function closeResources(
  * global CLI configuration is read or written.
  */
 function isWebPagePath(pathname: string): boolean {
+  const clean =
+    pathname.length > 1 && pathname.endsWith('/') ? pathname.slice(0, -1) : pathname;
+  if (clean.length > 1 && clean.endsWith('/')) return false;
   return (
-    pathname === '/chats' ||
-    /^\/chats\/[^/]+$/.test(pathname) ||
-    pathname === '/roles' ||
-    /^\/roles\/[^/]+$/.test(pathname) ||
-    pathname === '/runtimes' ||
-    /^\/runtimes\/[^/]+$/.test(pathname) ||
-    pathname === '/runtime-configs' ||
-    /^\/runtime-configs\/[^/]+$/.test(pathname) ||
-    pathname === '/skills' ||
-    /^\/skills\/[^/]+$/.test(pathname) ||
-    pathname === '/terminals' ||
-    pathname === '/terminals/' ||
-    /^\/terminals\/[^/]+\/?$/.test(pathname) ||
-    pathname === '/connections'
+    clean === '/chats' ||
+    /^\/chats\/[^/]+$/.test(clean) ||
+    clean === '/roles' ||
+    /^\/roles\/[^/]+$/.test(clean) ||
+    clean === '/runtimes' ||
+    /^\/runtimes\/[^/]+$/.test(clean) ||
+    clean === '/runtime-configs' ||
+    /^\/runtime-configs\/[^/]+$/.test(clean) ||
+    clean === '/skills' ||
+    /^\/skills\/[^/]+$/.test(clean) ||
+    clean === '/terminals' ||
+    /^\/terminals\/[^/]+$/.test(clean) ||
+    clean === '/connections'
   );
 }
 

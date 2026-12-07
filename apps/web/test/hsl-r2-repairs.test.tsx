@@ -223,7 +223,7 @@ describe('HSL-R2 skills URL state', () => {
     expect(screen.getByRole('searchbox', { name: '搜索技能' })).toHaveValue('r2');
   });
 
-  it('accepts a trailing-slash skills URL without losing scope or query', () => {
+  it('accepts a trailing-slash skills URL, restores scope/query and normalizes it', async () => {
     const archivedSkill = skill({
       resourceId: '55555555-5555-4555-8555-555555555555',
       name: 'r2 尾斜杠技能',
@@ -243,6 +243,21 @@ describe('HSL-R2 skills URL state', () => {
     );
     expect(screen.getByRole('tab', { name: /已归档/ })).toHaveAttribute('aria-selected', 'true');
     expect(screen.getByRole('searchbox', { name: '搜索技能' })).toHaveValue('r2');
+    await waitFor(() =>
+      expect(window.location.pathname + window.location.search).toBe(
+        '/skills?scope=archived&q=r2'
+      )
+    );
+
+    window.history.replaceState({}, '', '/skills/?scope=current&q=r3');
+    window.dispatchEvent(new PopStateEvent('popstate'));
+    await waitFor(() =>
+      expect(screen.getByRole('tab', { name: /当前/ })).toHaveAttribute('aria-selected', 'true')
+    );
+    expect(screen.getByRole('searchbox', { name: '搜索技能' })).toHaveValue('r3');
+    await waitFor(() =>
+      expect(window.location.pathname + window.location.search).toBe('/skills?q=r3')
+    );
   });
 });
 

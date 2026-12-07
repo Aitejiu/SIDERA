@@ -820,9 +820,7 @@ export function RuntimeWorkspacePane({
                 <ChevronRight size={15} aria-hidden="true" />
               )}
               诊断与安装能力
-              <small>
-                {capabilityEntries.length} 项能力 · {linkedConfigs.length} 个运行配置
-              </small>
+              <small>{capabilityEntries.length} 项能力</small>
             </span>
             <small>{detailsOpen ? '收起' : '展开'}</small>
           </button>
@@ -886,43 +884,45 @@ export function RuntimeWorkspacePane({
               )}
             </div>
 
-            <div className="editorial-sheet__section">
-              <div className="editorial-sheet__header">
-                <div>
-                  <h2>关联运行配置</h2>
-                  <p>按公开 runtimeId 关联；切换品牌首选版本不会静默修改已有智能体绑定。</p>
+            {onOpenRuntimeConfig !== undefined ? (
+              <div className="editorial-sheet__section">
+                <div className="editorial-sheet__header">
+                  <div>
+                    <h2>关联环境记录</h2>
+                    <p>按公开 runtimeId 关联；切换品牌首选版本不会静默修改已有智能体绑定。</p>
+                  </div>
                 </div>
+                {linkedConfigs.length === 0 ? (
+                  <p className="config-muted-block" role="status">
+                    当前还没有环境记录引用该安装实例。
+                  </p>
+                ) : (
+                  <ul className="simple-link-list">
+                    {linkedConfigs.map((config) => (
+                      <li key={config.runtimeConfigId}>
+                        {onOpenRuntimeConfig ? (
+                          <button
+                            type="button"
+                            className="config-link"
+                            onClick={() => onOpenRuntimeConfig(config.runtimeConfigId)}
+                          >
+                            {config.name || config.runtimeConfigId}
+                          </button>
+                        ) : (
+                          <span>{config.name || config.runtimeConfigId}</span>
+                        )}
+                        <span>
+                          {config.runnable
+                            ? '配置完整'
+                            : `待补：${config.missing.map(missingLabel).join('、')}`}
+                        </span>
+                        <span className="tabular-nums">修订 {config.revision}</span>
+                      </li>
+                    ))}
+                  </ul>
+                )}
               </div>
-              {linkedConfigs.length === 0 ? (
-                <p className="config-muted-block" role="status">
-                  还没有运行配置引用这个运行时安装。
-                </p>
-              ) : (
-                <ul className="simple-link-list">
-                  {linkedConfigs.map((config) => (
-                    <li key={config.runtimeConfigId}>
-                      {onOpenRuntimeConfig ? (
-                        <button
-                          type="button"
-                          className="config-link"
-                          onClick={() => onOpenRuntimeConfig(config.runtimeConfigId)}
-                        >
-                          {config.name || config.runtimeConfigId}
-                        </button>
-                      ) : (
-                        <span>{config.name || config.runtimeConfigId}</span>
-                      )}
-                      <span>
-                        {config.runnable
-                          ? '配置完整'
-                          : `待补：${config.missing.map(missingLabel).join('、')}`}
-                      </span>
-                      <span className="tabular-nums">修订 {config.revision}</span>
-                    </li>
-                  ))}
-                </ul>
-              )}
-            </div>
+            ) : null}
           </>
         ) : null}
       </section>

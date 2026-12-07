@@ -38,21 +38,32 @@ describe('W07 web static fallback', () => {
 
     const approved = [
       '/chats',
+      '/chats/',
       '/chats/7863af96-bafc-488d-bc65-384c9a73e58e',
+      '/chats/7863af96-bafc-488d-bc65-384c9a73e58e/',
       '/roles',
+      '/roles/',
       '/roles/7863af96-bafc-488d-bc65-384c9a73e58e',
+      '/roles/7863af96-bafc-488d-bc65-384c9a73e58e/',
       '/runtimes',
+      '/runtimes/',
       '/runtimes/7863af96-bafc-488d-bc65-384c9a73e58e',
+      '/runtimes/7863af96-bafc-488d-bc65-384c9a73e58e/',
       '/runtime-configs',
+      '/runtime-configs/',
       '/runtime-configs/7863af96-bafc-488d-bc65-384c9a73e58e',
+      '/runtime-configs/7863af96-bafc-488d-bc65-384c9a73e58e/',
       '/skills',
+      '/skills/',
       '/skills/7863af96-bafc-488d-bc65-384c9a73e58e',
+      '/skills/7863af96-bafc-488d-bc65-384c9a73e58e/',
       '/terminals',
       '/terminals/',
       '/terminals/7863af96-bafc-488d-bc65-384c9a73e58e',
       '/terminals/7863af96-bafc-488d-bc65-384c9a73e58e/',
       '/terminals/t-1/',
-      '/connections'
+      '/connections',
+      '/connections/'
     ];
     for (const url of approved) {
       const response = await app.app.inject({ method: 'GET', url });
@@ -67,6 +78,10 @@ describe('W07 web static fallback', () => {
       '/runtime-configs/a/b',
       '/skills/a/b',
       '/chats/a/b',
+      '/roles//',
+      '/runtimes//',
+      '/skills//',
+      '/connections//',
       '/terminals//',
       '/terminals/a/b',
       '/terminals/a/b/',
@@ -110,6 +125,35 @@ describe('W07 web static fallback', () => {
       expect(nonGet.statusCode).toBe(404);
       expect(nonGet.headers['content-type']).toContain('application/json');
     }
+  });
+
+  it('serves a single trailing slash over real HTTP and rejects double slashes/API paths', async () => {
+    const { dataDir, webDistDir } = setup();
+    const app = await createWorkbenchApp({ dataDir, webDistDir });
+    apps.push(app);
+    const address = await app.app.listen({ port: 0, host: '127.0.0.1' });
+
+    for (const url of [
+      '/skills/?scope=archived&q=r3-arch',
+      '/roles/',
+      '/runtimes/',
+      '/connections/',
+      '/skills/7863af96-bafc-488d-bc65-384c9a73e58e/'
+    ]) {
+      const response = await fetch(`${address}${url}`);
+      expect(response.status).toBe(200);
+      expect(response.headers.get('content-type')).toContain('text/html');
+      expect(await response.text()).toContain('web-shell');
+    }
+
+    const doubleSlash = await fetch(`${address}/skills//`);
+    expect(doubleSlash.status).toBe(404);
+    expect(doubleSlash.headers.get('content-type')).toContain('application/json');
+    expect(await doubleSlash.json()).toEqual({ error: 'not_found' });
+
+    const apiPath = await fetch(`${address}/api/not-a-route`);
+    expect(apiPath.status).toBe(404);
+    expect(apiPath.headers.get('content-type')).toContain('application/json');
   });
 
   it('keeps the JSON health route and the no-web fallback honest', async () => {

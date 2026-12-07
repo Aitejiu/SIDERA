@@ -1522,14 +1522,14 @@ export function App() {
         if (role.runnable && !role.archived) {
           const result = await startDirectChat(role.roleId, false);
           if (result.ok) return;
-          openObject('role', role.roleId, role.name || '未命名角色');
+          openObject('role', role.roleId, role.name || '未命名智能体');
           setRoleLaunchError({
             roleId: role.roleId,
             message: `智能体已创建，但自动开始对话失败：${result.error}；可直接点击上方「开始对话」重试。`
           });
           return;
         }
-        openObject('role', role.roleId, role.name || '未命名角色');
+        openObject('role', role.roleId, role.name || '未命名智能体');
         setRoleLaunchError({
           roleId: role.roleId,
           message: '智能体已创建，但尚未满足直接开始对话条件；请先补齐配置后再点击上方「开始对话」。'
@@ -1537,7 +1537,7 @@ export function App() {
         return;
       }
       setRoleLaunchError(null);
-      openObject('role', role.roleId, role.name || '未命名角色');
+      openObject('role', role.roleId, role.name || '未命名智能体');
     },
     [openObject, refreshConfigs, refreshRoles, startDirectChat]
   );
@@ -1711,7 +1711,7 @@ export function App() {
           ? current.map((item) => (item.roleId === role.roleId ? role : item))
           : [role, ...current]
       );
-      setTabs((current) => renameObjectTab(current, 'role', role.roleId, role.name || '未命名角色'));
+      setTabs((current) => renameObjectTab(current, 'role', role.roleId, role.name || '未命名智能体'));
       void refreshChats();
       void refreshConfigs();
     },
@@ -2201,7 +2201,6 @@ export function App() {
             onSetPreferredRuntime={handleSetPreferredRuntime}
             onOpenRuntime={(runtimeId) => openObject('runtime', runtimeId)}
             onOpenRole={(roleId) => openObject('role', roleId)}
-            onOpenRuntimeConfig={(configId) => openObject('runtime-config', configId)}
             onOpenRuntimeConfigs={handleOpenRuntimeConfigs}
             roles={roles}
             runtimeStatuses={runtimeStatuses}

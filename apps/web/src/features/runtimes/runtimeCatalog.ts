@@ -413,7 +413,7 @@ export function describeRuntimeImageCapability(
   runtime: RuntimeInstallation | undefined
 ): string {
   if (runtime === undefined) {
-    return '支持文本与 PNG 图片附件；图片是否放行按当前角色运行时与模型模态自动核验。';
+    return '支持文本与 PNG 图片附件；图片是否放行按当前智能体运行环境与模型模态自动核验。';
   }
   const execCap = runtime.capabilities.execution;
   const imagesConstraint = execCap?.constraints?.images;

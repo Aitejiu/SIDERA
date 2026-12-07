@@ -260,7 +260,7 @@ export function SkillCreateDialog({ roles, onClose, onCreated }: SkillCreateDial
                 <option value="">所有智能体可用</option>
                 {roles.map((role) => (
                   <option key={role.roleId} value={role.roleId}>
-                    {role.name || '未命名角色'}{role.archived ? '（已归档）' : ''}
+                    {role.name || '未命名智能体'}{role.archived ? '（已归档）' : ''}
                   </option>
                 ))}
               </select>
