@@ -3,6 +3,7 @@ import { Eye, Pencil } from 'lucide-react';
 
 import type { RoleSummary } from '../chat/types.js';
 import { ChatMarkdown } from '../chat/ChatMarkdown.js';
+import { StudioSelect } from '../../shared/ui/StudioSelect.js';
 import type { RoleFieldPatch } from './useRoleAutoSaveQueue.js';
 
 const INSTRUCTION_TEMPLATES: readonly {
@@ -46,12 +47,14 @@ export function RoleInstructionsTab({ role, patch, flush }: RoleInstructionsTabP
     patch({ instructions: next });
   };
 
-  const insertTemplate = (text: string) => {
-    const next =
+  const insertTemplate = (templateId: string) => {
+    const template = INSTRUCTION_TEMPLATES.find((item) => item.id === templateId);
+    if (template === undefined) return;
+    update(
       instructions.trim() === ''
-        ? text
-        : `${instructions.trimEnd()}\n\n${text}`;
-    update(next);
+        ? template.text
+        : `${instructions.trimEnd()}\n\n${template.text}`
+    );
   };
 
   return (
@@ -75,17 +78,19 @@ export function RoleInstructionsTab({ role, patch, flush }: RoleInstructionsTabP
             预览
           </button>
         </div>
-        <div className="role-instructions__templates" role="group" aria-label="常用角色模板">
-          {INSTRUCTION_TEMPLATES.map((template) => (
-            <button
-              key={template.id}
-              type="button"
-              className="template-pill"
-              onClick={() => insertTemplate(template.text)}
-            >
-              {template.label}
-            </button>
-          ))}
+        <div className="role-instructions__template-select">
+          <StudioSelect
+            ariaLabel="插入角色模板"
+            size="sm"
+            placeholder="插入角色模板"
+            value=""
+            options={INSTRUCTION_TEMPLATES.map((template) => ({
+              value: template.id,
+              label: template.label,
+              description: `${template.text.length} 字符`
+            }))}
+            onChange={(templateId) => insertTemplate(templateId)}
+          />
         </div>
         <span className="config-char-count tabular-nums" role="status">
           {instructions.length.toLocaleString()} / 100,000 字符

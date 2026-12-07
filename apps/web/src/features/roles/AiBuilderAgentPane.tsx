@@ -1,5 +1,22 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Send, Sparkles, Square, Wand2 } from 'lucide-react';
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent as ReactKeyboardEvent
+} from 'react';
+import {
+  ChevronDown,
+  Pencil,
+  Plus,
+  Search,
+  Send,
+  Sparkles,
+  Square,
+  Wand2,
+  X
+} from 'lucide-react';
 
 import type {
   AgentBuilderTurnSnapshot,
@@ -9,9 +26,13 @@ import type {
 } from '../chat/types.js';
 import { chatApi } from '../../shared/api/client.js';
 import { StudioSelect } from '../../shared/ui/StudioSelect.js';
-import { ActorAvatar } from './ActorAvatar.js';
+import { ActorAvatar, AvatarPickerPopover } from './ActorAvatar.js';
 import { RuntimeBrandIcon } from '../runtimes/RuntimeBrandIcon.js';
-import { runtimeDisplayName, formatRuntimeVersion } from '../runtimes/runtimeCatalog.js';
+import {
+  formatRuntimeVersion,
+  runtimeDisplayName
+} from '../runtimes/runtimeCatalog.js';
+import { formatEffortLabel } from './RuntimeModelSelectors.js';
 import { ChatMarkdown } from '../chat/ChatMarkdown.js';
 import {
   BUILDER_INSPIRATION_PROMPTS,
@@ -22,7 +43,7 @@ import {
 } from './AgentBuilderProtocol.js';
 import type { AgentCreateDraft, AgentDraftPatch } from './agentCreateTypes.js';
 
-const POLL_INTERVAL_MS = 350;
+const POLL_INTERVAL_MS = 160;
 
 function isBuilderRuntime(runtime: RuntimeInstallation): boolean {
   return (
@@ -33,6 +54,19 @@ function isBuilderRuntime(runtime: RuntimeInstallation): boolean {
 
 function terminal(state: string): boolean {
   return state === 'succeeded' || state === 'failed' || state === 'interrupted' || state === 'unknown';
+}
+
+function thinkingVariant(
+  efforts: readonly string[] | undefined
+): string | undefined {
+  if (efforts === undefined || efforts.length === 0) return undefined;
+  return ['low', 'minimal', 'medium'].find((effort) => efforts.includes(effort));
+}
+
+function appliedFieldsLabel(fields: readonly string[]): string {
+  return fields
+    .map((field) => (field === 'Skills' ? '技能' : field))
+    .join('、');
 }
 
 interface AiBuilderAgentPaneProps {
@@ -59,6 +93,12 @@ export function AiBuilderAgentPane({
   const [messages, setMessages] = useState<readonly BuilderMessage[]>([]);
   const [input, setInput] = useState('');
   const [activeExecutionId, setActiveExecutionId] = useState<string | null>(null);
+  const [activeAssistantId, setActiveAssistantId] = useState<string | null>(null);
+  const [draftStreaming, setDraftStreaming] = useState(false);
+  const [appliedFields, setAppliedFields] = useState<readonly string[]>([]);
+  const [instructionsOpen, setInstructionsOpen] = useState(false);
+  const [skillPickerOpen, setSkillPickerOpen] = useState(false);
+  const [skillQuery, setSkillQuery] = useState('');
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [stopError, setStopError] = useState<string | null>(null);
@@ -143,15 +183,27 @@ export function AiBuilderAgentPane({
     );
   };
 
-  const pollTurn = useCallback(async (executionId: string, assistantId: string) => {
+  const pollTurn = useCallback(async (
+    executionId: string,
+    assistantId: string
+  ): Promise<boolean> => {
     const snapshot: AgentBuilderTurnSnapshot = await chatApi.getAgentBuilderTurn(executionId);
     if (snapshot.nativeSessionRef !== undefined) {
       nativeSessionRef.current = snapshot.nativeSessionRef;
     }
     if (!terminal(snapshot.state)) {
-      return;
+      if (snapshot.replyText.trim() !== '') {
+        updateMessage(assistantId, {
+          text: snapshot.replyText,
+          status: 'streaming'
+        });
+      }
+      setDraftStreaming(snapshot.draftStreaming === true);
+      return false;
     }
+    setDraftStreaming(false);
     setActiveExecutionId(null);
+    setActiveAssistantId(null);
     if (snapshot.state === 'succeeded') {
       if (snapshot.draft !== null) {
         const merged = mergeBuilderDraft(
@@ -165,6 +217,7 @@ export function AiBuilderAgentPane({
           validSkillIds
         );
         onChange(merged.next);
+        setAppliedFields(merged.changedFields);
         updateMessage(assistantId, {
           text: snapshot.replyText || '已更新右侧配置草稿。',
           status: 'done',
@@ -190,25 +243,27 @@ export function AiBuilderAgentPane({
         status: 'interrupted'
       });
     }
+    return true;
   }, [onChange, validSkillIds]);
 
   useEffect(() => {
     if (activeExecutionId === null) return;
     let cancelled = false;
     let timer: ReturnType<typeof setTimeout> | null = null;
-    const assistant = messages.find((message) => message.status === 'streaming');
-    const assistantId = assistant?.id ?? '';
+    const assistantId = activeAssistantId ?? '';
     const tick = () => {
       timer = setTimeout(() => {
         void pollTurn(activeExecutionId, assistantId)
-          .then(() => {
-            if (cancelled) return;
+          .then((isTerminal) => {
+            if (cancelled || isTerminal) return;
             tick();
           })
           .catch((pollError: unknown) => {
             if (cancelled) return;
             setError(pollError instanceof Error ? pollError.message : String(pollError));
             setActiveExecutionId(null);
+            setActiveAssistantId(null);
+            setDraftStreaming(false);
             if (assistantId !== '') {
               updateMessage(assistantId, {
                 text: '观察生成状态暂时中断，可以重发或切换生成助手。',
@@ -236,13 +291,15 @@ export function AiBuilderAgentPane({
     setSending(true);
     setError(null);
     setStopError(null);
-    const userMessage = pushMessage({ role: 'user', text, status: 'done' });
-    void userMessage;
+    setAppliedFields([]);
+    setDraftStreaming(false);
+    pushMessage({ role: 'user', text, status: 'done' });
     const assistantId = pushMessage({
       role: 'assistant',
       text: '正在构思方案…',
       status: 'streaming'
     });
+    const effort = thinkingVariant(selectedModel.efforts);
     const targetRuntime =
       draftRef.current.runtimeId === ''
         ? undefined
@@ -260,6 +317,7 @@ export function AiBuilderAgentPane({
           providerId: selectedModel.providerId,
           modelId: selectedModel.modelId
         },
+        ...(effort === undefined ? {} : { thinking: { variant: effort } }),
         authSource: 'native_current',
         userRequest: text,
         currentDraft: buildCurrentDraftSnapshot({
@@ -285,6 +343,7 @@ export function AiBuilderAgentPane({
           : { nativeSessionRef: nativeSessionRef.current })
       });
       setInput('');
+      setActiveAssistantId(assistantId);
       setActiveExecutionId(receipt.executionId);
     } catch (sendError) {
       const message = sendError instanceof Error ? sendError.message : String(sendError);
@@ -314,9 +373,42 @@ export function AiBuilderAgentPane({
   const selectedSkills = resources.filter((resource) =>
     draft.skillIds.includes(resource.resourceId)
   );
+  const availableSkills = useMemo(
+    () =>
+      resources.filter(
+        (resource) =>
+          resource.kind === 'skill' &&
+          !resource.archived &&
+          !resource.missing.includes('body') &&
+          (resource.ownership === undefined ||
+            resource.ownership.kind === 'shared' ||
+            resource.ownership.roleId === '')
+      ),
+    [resources]
+  );
+  const filteredSkills = useMemo(() => {
+    const query = skillQuery.trim().toLocaleLowerCase();
+    if (query === '') return availableSkills;
+    return availableSkills.filter((resource) =>
+      `${resource.name} ${resource.description}`.toLocaleLowerCase().includes(query)
+    );
+  }, [availableSkills, skillQuery]);
   const targetModels =
     draft.runtimeId === '' ? [] : runtimeStatuses[draft.runtimeId]?.models ?? [];
+  const targetModel = targetModels.find(
+    (model) => model.providerId === draft.providerId && model.modelId === draft.modelId
+  );
+  const targetEfforts = targetModel?.efforts ?? [];
   const busy = sending || activeExecutionId !== null;
+
+  const handleComposerKeyDown = (
+    event: ReactKeyboardEvent<HTMLTextAreaElement>
+  ) => {
+    if (event.nativeEvent.isComposing) return;
+    if (event.key !== 'Enter' || event.shiftKey) return;
+    event.preventDefault();
+    if (!busy) void send();
+  };
 
   return (
     <div className="ai-builder">
@@ -373,7 +465,13 @@ export function AiBuilderAgentPane({
               />
             </div>
           ) : null}
-          <span className="config-subline">
+          <span className="ai-builder__login-state">
+            <span
+              className={`runtime-choice__dot${
+                status?.auth?.status === 'present' ? ' is-ready' : ''
+              }`}
+              aria-hidden="true"
+            />
             {status?.auth?.status === 'present' ? '已登录' : '账号未确认'}
           </span>
         </header>
@@ -413,7 +511,11 @@ export function AiBuilderAgentPane({
                       message.text
                     )}
                     {message.status === 'streaming' ? (
-                      <span className="ai-builder__thinking">正在生成…</span>
+                      <span className="ai-builder__thinking">
+                        {draftStreaming
+                          ? '正在同步右侧配置草稿…'
+                          : '正在生成…'}
+                      </span>
                     ) : null}
                   </div>
                   {message.role === 'assistant' && message.status === 'done' ? (
@@ -446,28 +548,23 @@ export function AiBuilderAgentPane({
               placeholder="例如：一个严格的中文代码审查员，优先找回归与安全问题…"
               disabled={busy}
               onChange={(event) => setInput(event.target.value)}
-              onKeyDown={(event) => {
-                if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) {
-                  event.preventDefault();
-                  void send();
-                }
-              }}
+              onKeyDown={handleComposerKeyDown}
             />
           </label>
           {activeExecutionId !== null ? (
-            <button type="button" className="quiet-button" onClick={() => void stop()}>
+            <button type="button" className="ai-builder__send is-stop" onClick={() => void stop()}>
               <Square size={13} aria-hidden="true" />
               停止
             </button>
           ) : (
             <button
               type="button"
-              className="primary-button"
+              className="ai-builder__send"
               disabled={busy || input.trim() === '' || builderRuntime === undefined}
               onClick={() => void send()}
+              aria-label="发送构建需求"
             >
-              <Send size={13} aria-hidden="true" />
-              发送
+              <Send size={14} aria-hidden="true" />
             </button>
           )}
         </div>
@@ -475,104 +572,248 @@ export function AiBuilderAgentPane({
 
       <aside className="ai-builder__preview" aria-label="智能体预览">
         <header className="ai-builder__preview-header">
-          <span className="config-subline">实时预览</span>
+          <span className="config-subline">
+            {draftStreaming ? (
+              <span className="ai-builder__sync">
+                <Sparkles size={12} aria-hidden="true" />
+                正在同步右侧配置草稿…
+              </span>
+            ) : (
+              '实时预览'
+            )}
+          </span>
           <button type="button" className="role-secondary-link" onClick={onSwitchToForm}>
-            切换到表单微调
+            展开完整表单
           </button>
         </header>
-        <div className="ai-builder__card">
-          <div className="ai-builder__card-title">
-            <ActorAvatar
+        <div className={`ai-builder__card${draftStreaming ? ' is-syncing' : ''}`}>
+          <div className="ai-builder__card-header">
+            <AvatarPickerPopover
               name={draft.name || '新智能体'}
               {...(draft.avatar === undefined ? {} : { avatar: draft.avatar })}
-              size={40}
+              onChange={(avatar) => onChange({ avatar: avatar ?? undefined })}
             />
-            <div>
-              <strong>{draft.name || '未命名的智能体'}</strong>
-              <span>{draft.description || '还没有简介'}</span>
+            <div className="ai-builder__card-identity">
+              <input
+                className="ai-builder__name-input"
+                aria-label="预览名称"
+                value={draft.name}
+                maxLength={200}
+                autoComplete="off"
+                placeholder="未命名的智能体"
+                onChange={(event) => onChange({ name: event.target.value })}
+              />
+              <input
+                className="ai-builder__description-input"
+                aria-label="预览简介"
+                value={draft.description}
+                maxLength={2000}
+                autoComplete="off"
+                placeholder="一句话说明它擅长什么"
+                onChange={(event) => onChange({ description: event.target.value })}
+              />
             </div>
           </div>
-          <div className="ai-builder__card-row">
-            <span className="config-subline">运行环境</span>
-            <StudioSelect
-              ariaLabel="预览运行环境"
-              size="sm"
-              placeholder="尚未选择"
-              value={draft.runtimeId}
-              options={runtimes.map((runtime) => ({
-                value: runtime.runtimeId,
-                label: `${runtimeDisplayName(runtime.kind, runtime.brand)} · ${formatRuntimeVersion(runtime.version)}`,
-                description: runtime.executablePath,
-                icon: (
-                  <RuntimeBrandIcon kind={runtime.kind} brand={runtime.brand} size={14} />
-                )
-              }))}
-              onChange={(runtimeId) =>
-                onChange({
-                  runtimeId,
-                  providerId: '',
-                  modelId: '',
-                  effort: ''
-                })
-              }
-            />
-          </div>
-          <div className="ai-builder__card-row">
-            <span className="config-subline">模型</span>
-            <StudioSelect
-              ariaLabel="预览模型"
-              size="sm"
-              value={draft.modelId}
-              disabled={targetModels.length === 0}
-              placeholder={targetModels.length === 0 ? '跟随运行环境默认' : '选择模型'}
-              options={[
-                {
-                  value: '',
-                  label:
-                    targetModels.length === 0 ? '跟随运行环境默认' : '选择模型',
-                  disabled: targetModels.length > 0
-                },
-                ...targetModels.map((model) => ({
-                  value: model.modelId,
+          {appliedFields.length > 0 ? (
+            <span className="ai-builder__applied" role="status">
+              已更新 {appliedFieldsLabel(appliedFields)}
+            </span>
+          ) : null}
+
+          <div className="ai-builder__card-rows">
+            <div className="ai-builder__card-row">
+              <span>运行环境</span>
+              <StudioSelect
+                ariaLabel="预览运行环境"
+                size="sm"
+                placeholder="尚未选择"
+                value={draft.runtimeId}
+                options={runtimes.map((runtime) => ({
+                  value: runtime.runtimeId,
+                  label: `${runtimeDisplayName(runtime.kind, runtime.brand)} · ${formatRuntimeVersion(runtime.version)}`,
+                  description: runtime.executablePath,
+                  icon: (
+                    <RuntimeBrandIcon kind={runtime.kind} brand={runtime.brand} size={14} />
+                  )
+                }))}
+                onChange={(runtimeId) =>
+                  onChange({
+                    runtimeId,
+                    providerId: '',
+                    modelId: '',
+                    effort: ''
+                  })
+                }
+              />
+            </div>
+            <div className="ai-builder__card-row">
+              <span>默认模型</span>
+              <StudioSelect
+                ariaLabel="预览模型"
+                size="sm"
+                value={
+                  draft.providerId === '' || draft.modelId === ''
+                    ? ''
+                    : `${draft.providerId}/${draft.modelId}`
+                }
+                disabled={targetModels.length === 0}
+                searchable={targetModels.length > 8}
+                placeholder={targetModels.length === 0 ? '跟随运行环境默认' : '选择模型'}
+                options={targetModels.map((model) => ({
+                  value: `${model.providerId}/${model.modelId}`,
                   label: model.displayName ?? model.modelId,
-                  description: model.providerId
-                }))
-              ]}
-              onChange={(modelId) => {
-                const model = targetModels.find((item) => item.modelId === modelId);
-                if (model === undefined) return;
-                onChange({
-                  providerId: model.providerId,
-                  modelId: model.modelId,
-                  effort: model.defaultEffort ?? ''
-                });
-              }}
-            />
+                  description: model.providerId,
+                  badge: model.isDefault === true ? '默认' : undefined
+                }))}
+                onChange={(key) => {
+                  const model = targetModels.find(
+                    (item) => `${item.providerId}/${item.modelId}` === key
+                  );
+                  if (model === undefined) return;
+                  onChange({
+                    providerId: model.providerId,
+                    modelId: model.modelId,
+                    effort: model.defaultEffort ?? ''
+                  });
+                }}
+              />
+            </div>
+            {targetEfforts.length > 0 ? (
+              <div className="ai-builder__card-row">
+                <span>思考强度</span>
+                <StudioSelect
+                  ariaLabel="预览思考强度"
+                  size="sm"
+                  value={draft.effort}
+                  options={[
+                    { value: '', label: '跟随默认' },
+                    ...targetEfforts.map((effort) => ({
+                      value: effort,
+                      label: formatEffortLabel(effort)
+                    }))
+                  ]}
+                  onChange={(effort) => onChange({ effort })}
+                />
+              </div>
+            ) : null}
           </div>
-          <div className="ai-builder__card-row ai-builder__card-row--stack">
-            <span className="config-subline">系统指令</span>
-            {draft.instructions.trim() === '' ? (
-              <span className="config-muted">还没有指令</span>
-            ) : (
-              <details>
-                <summary>预览指令</summary>
-                <pre>{draft.instructions}</pre>
-              </details>
-            )}
+
+          <div className="ai-builder__card-section">
+            <button
+              type="button"
+              className="ai-builder__section-toggle"
+              aria-expanded={instructionsOpen}
+              onClick={() => setInstructionsOpen((open) => !open)}
+            >
+              <Pencil size={13} aria-hidden="true" />
+              <span>系统指令</span>
+              <span className="ai-builder__section-meta">
+                {draft.instructions.trim() === ''
+                  ? '未填写'
+                  : `${draft.instructions.length.toLocaleString()} 字符`}
+              </span>
+              <ChevronDown size={13} aria-hidden="true" />
+            </button>
+            {instructionsOpen ? (
+              <textarea
+                className="ai-builder__instructions"
+                aria-label="预览系统指令"
+                value={draft.instructions}
+                rows={8}
+                maxLength={100000}
+                spellCheck={false}
+                placeholder="描述这个智能体是谁、擅长什么、如何工作。"
+                onChange={(event) => onChange({ instructions: event.target.value })}
+              />
+            ) : draft.instructions.trim() !== '' ? (
+              <p className="ai-builder__instructions-summary">
+                {draft.instructions.trim().split('\n').slice(0, 3).join(' ')}
+              </p>
+            ) : null}
           </div>
-          <div className="ai-builder__card-row ai-builder__card-row--stack">
-            <span className="config-subline">技能</span>
-            {selectedSkills.length === 0 ? (
-              <span className="config-muted">未挂载技能</span>
-            ) : (
-              <div className="skill-pill-selector">
+
+          <div className="ai-builder__card-section">
+            <div className="ai-builder__skills-head">
+              <span className="ai-builder__section-toggle static">
+                <Sparkles size={13} aria-hidden="true" />
+                <span>挂载技能</span>
+                <span className="ai-builder__section-meta">
+                  {selectedSkills.length === 0 ? '未选择' : `${selectedSkills.length} 项`}
+                </span>
+              </span>
+              <button
+                type="button"
+                className="config-link"
+                aria-expanded={skillPickerOpen}
+                onClick={() => setSkillPickerOpen((open) => !open)}
+              >
+                <Plus size={12} aria-hidden="true" />
+                添加技能
+              </button>
+            </div>
+            {selectedSkills.length > 0 ? (
+              <div className="skill-pill-selector ai-builder__skill-pills">
                 {selectedSkills.map((skill) => (
                   <span key={skill.resourceId} className="skill-pill is-selected">
                     {skill.name}
+                    <button
+                      type="button"
+                      className="ai-builder__skill-remove"
+                      aria-label={`移除技能 ${skill.name}`}
+                      onClick={() =>
+                        onChange({
+                          skillIds: draft.skillIds.filter((id) => id !== skill.resourceId)
+                        })
+                      }
+                    >
+                      <X size={11} aria-hidden="true" />
+                    </button>
                   </span>
                 ))}
               </div>
-            )}
+            ) : null}
+            {skillPickerOpen ? (
+              <div className="ai-builder__skill-picker" role="group" aria-label="添加技能">
+                <label className="config-search">
+                  <Search size={13} aria-hidden="true" />
+                  <input
+                    type="search"
+                    aria-label="搜索可添加技能"
+                    placeholder="搜索技能…"
+                    value={skillQuery}
+                    onChange={(event) => setSkillQuery(event.target.value)}
+                  />
+                </label>
+                <div className="ai-builder__skill-options">
+                  {filteredSkills.length === 0 ? (
+                    <p className="config-muted">没有匹配的技能。</p>
+                  ) : (
+                    filteredSkills.map((skill) => {
+                      const selected = draft.skillIds.includes(skill.resourceId);
+                      return (
+                        <button
+                          key={skill.resourceId}
+                          type="button"
+                          className={`ai-builder__skill-option${selected ? ' is-selected' : ''}`}
+                          aria-pressed={selected}
+                          onClick={() =>
+                            onChange({
+                              skillIds: selected
+                                ? draft.skillIds.filter((id) => id !== skill.resourceId)
+                                : [...draft.skillIds, skill.resourceId]
+                            })
+                          }
+                        >
+                          <ActorAvatar name={skill.name} size={16} />
+                          <span>{skill.name}</span>
+                          {selected ? <span className="config-subline">已选择</span> : null}
+                        </button>
+                      );
+                    })
+                  )}
+                </div>
+              </div>
+            ) : null}
           </div>
         </div>
         {builders.length === 0 ? (

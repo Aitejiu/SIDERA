@@ -302,6 +302,54 @@ describe('builder-protocol pure helpers', () => {
         }
       }
     );
+    const manySkills = Array.from({ length: 107 }, (_, index) => ({
+      id: `skill-${index}`,
+      name: `Skill ${index}`,
+      description:
+        index === 0
+          ? `  first line\n second line ${'x'.repeat(240)}`
+          : `Description ${index}`
+    }));
+    const compactPrompt = buildAgentBuilderSystemPrompt(manySkills, {
+      kind: 'codex',
+      displayName: 'Codex',
+      supportsSkills: true
+    });
+    expect(compactPrompt.match(/^- ID:/gm)).toHaveLength(107);
+    const firstSkillLine = compactPrompt
+      .split('\n')
+      .find((line) => line.includes('skill-0'))!;
+    expect(firstSkillLine).toContain('…');
+    expect(firstSkillLine.length).toBeLessThan(200);
+    expect(firstSkillLine).not.toContain('first line\n');
+    expect(compactPrompt).not.toContain('x'.repeat(120));
+
+    const omittedSkills = encodeBuilderInput('继续完善', undefined, {
+      targetRuntime: {
+        kind: 'codex',
+        displayName: 'Codex',
+        supportsSkills: true
+      }
+    });
+    expect(omittedSkills).not.toContain('available_skills');
+    const explicitSkills = encodeBuilderInput('继续完善', undefined, {
+      availableSkills: [{ id: 'skill-1', name: 'Release Audit', description: 'Check release gates' }],
+      targetRuntime: {
+        kind: 'codex',
+        displayName: 'Codex',
+        supportsSkills: true
+      }
+    });
+    expect(explicitSkills).toContain('available_skills');
+    const refusedSkills = encodeBuilderInput('继续完善', undefined, {
+      targetRuntime: {
+        kind: 'codex',
+        displayName: 'Codex',
+        supportsSkills: false
+      }
+    });
+    expect(refusedSkills).toContain('"available_skills": []');
+
     expect(encodedCleared).toContain('[Current Form State]');
     const jsonBlock = JSON.parse(
       encodedCleared.replace(/^\[Current Form State\]\n/, '').split('\n\n[User Message]\n')[0]!
@@ -437,6 +485,7 @@ describe('RUX-5 isolated /api/agent-builder/turns API', () => {
     );
     expect(streamingGet.statusCode).toBe(200);
     expect(streamingGet.json().data.replyText).toBe('已为你设计完成。');
+    expect(streamingGet.json().data.draftStreaming).toBe(true);
     expect('draft' in streamingGet.json().data).toBe(true);
     expect(streamingGet.json().data.draft).toBeNull();
 
@@ -472,6 +521,7 @@ describe('RUX-5 isolated /api/agent-builder/turns API', () => {
       '/api/agent-builder/turns/22222222-2222-4222-8222-222222222222'
     );
     expect(doneGet.statusCode).toBe(200);
+    expect(doneGet.json().data.draftStreaming).toBe(false);
     expect(doneGet.json().data).toMatchObject({
       executionId: '22222222-2222-4222-8222-222222222222',
       sessionId,

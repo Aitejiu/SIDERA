@@ -325,19 +325,24 @@ describe('RUX-5 Agent Studio', () => {
     );
 
     // Same-frame hydration from cached status: auto-selects OpenCode and shows DeepSeek model immediately
-    expect(screen.getByRole('radio', { name: /OpenCode/ })).toHaveAttribute('aria-checked', 'true');
-    expect(screen.getByRole('option', { name: /DeepSeek V4\.1 Flash/ })).toHaveAttribute(
-      'aria-selected',
-      'true'
+    expect(screen.getByRole('combobox', { name: '运行环境' })).toHaveTextContent('OpenCode');
+    expect(screen.getByRole('combobox', { name: '默认模型' })).toHaveTextContent(
+      'DeepSeek V4.1 Flash'
     );
     expect(api.registerRuntime).not.toHaveBeenCalled();
     expect(api.nativeStatus).not.toHaveBeenCalled();
 
     // Instant brand switch: Codex & Antigravity render from cache with zero POST /api/runtimes
-    await user.click(screen.getByRole('radio', { name: /Codex/ }));
-    expect(screen.getByRole('option', { name: /GPT 6\.2 Sol/ })).toHaveAttribute('aria-selected', 'true');
-    await user.click(screen.getByRole('radio', { name: /Antigravity/ }));
-    expect(screen.getByRole('option', { name: /Gemini 4 Neon/ })).toHaveAttribute('aria-selected', 'true');
+    await user.click(screen.getByRole('combobox', { name: '运行环境' }));
+    await user.click(await screen.findByRole('option', { name: /Codex/ }));
+    expect(screen.getByRole('combobox', { name: '默认模型' })).toHaveTextContent(
+      'GPT 6.2 Sol'
+    );
+    await user.click(screen.getByRole('combobox', { name: '运行环境' }));
+    await user.click(await screen.findByRole('option', { name: /Antigravity/ }));
+    expect(screen.getByRole('combobox', { name: '默认模型' })).toHaveTextContent(
+      'Gemini 4 Neon'
+    );
     expect(api.registerRuntime).not.toHaveBeenCalled();
     expect(api.nativeStatus).not.toHaveBeenCalled();
 
@@ -402,7 +407,8 @@ describe('RUX-5 Agent Studio', () => {
       />
     );
 
-    await user.click(screen.getByRole('radio', { name: /Pi/ }));
+    await user.click(screen.getByRole('combobox', { name: '运行环境' }));
+    await user.click(await screen.findByRole('option', { name: /Pi/ }));
     await waitFor(() =>
       expect(api.registerRuntime).toHaveBeenCalledWith('/opt/homebrew/bin/pi', 'pi')
     );
@@ -454,13 +460,13 @@ describe('RUX-5 Agent Studio', () => {
     const nav = screen.getByRole('tablist', { name: '智能体配置' });
     expect(within(nav).getByRole('tab', { name: /^通用与模型/ })).toBeVisible();
     expect(within(nav).getByRole('tab', { name: /^角色指令/ })).toBeVisible();
-    expect(within(nav).getByRole('tab', { name: /^技能 Skills/ })).toBeVisible();
+    expect(within(nav).getByRole('tab', { name: /^技能/ })).toBeVisible();
     expect(within(nav).getByRole('tab', { name: /^MCP 服务/ })).toBeVisible();
     expect(within(nav).queryByRole('tab', { name: /记忆/ })).not.toBeInTheDocument();
     expect(within(nav).queryByRole('tab', { name: /工作队列/ })).not.toBeInTheDocument();
 
     // ?view=capabilities mapped cleanly to Skills tab + honest append-prompt refusal
-    expect(within(nav).getByRole('tab', { name: /^技能 Skills/ })).toHaveAttribute(
+    expect(within(nav).getByRole('tab', { name: /^技能/ })).toHaveAttribute(
       'aria-selected',
       'true'
     );
@@ -543,7 +549,9 @@ describe('RUX-5 Agent Studio', () => {
     const newAgentButtons = await screen.findAllByRole('button', { name: '新建智能体' });
     await user.click(newAgentButtons[0]!);
     await waitFor(() =>
-      expect(screen.getByRole('option', { name: /DeepSeek V4\.1 Flash/ })).toBeVisible()
+      expect(screen.getByRole('combobox', { name: '默认模型' })).toHaveTextContent(
+        'DeepSeek V4.1 Flash'
+      )
     );
     expect(api.registerRuntime).not.toHaveBeenCalled();
     expect(api.nativeStatus).not.toHaveBeenCalled();
@@ -675,7 +683,8 @@ describe('RUX-5 Agent Studio', () => {
     await user.click(screen.getByRole('button', { name: '智能体' }));
     const openCreateButtons = await screen.findAllByRole('button', { name: '新建智能体' });
     await user.click(openCreateButtons[0]!);
-    await user.click(await screen.findByRole('radio', { name: /Codex/ }));
+    await user.click(screen.getByRole('combobox', { name: '运行环境' }));
+    await user.click(await screen.findByRole('option', { name: /Codex/ }));
     expect(screen.getAllByTitle('已登录').length).toBeGreaterThan(0);
     expect(api.nativeStatus).not.toHaveBeenCalled();
 

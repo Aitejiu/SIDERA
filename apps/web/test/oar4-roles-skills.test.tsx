@@ -148,7 +148,7 @@ describe('OAR-4 R2 RoleDetailPage work toggle & SkillDetailPage directory path t
     expect(await screen.findByRole('heading', { name: '最近对话' })).toBeVisible();
     const generalBtn = screen.getByRole('tab', { name: /通用与模型/ });
     const instructionsBtn = screen.getByRole('tab', { name: /角色指令/ });
-    const skillsBtn = screen.getByRole('tab', { name: /技能 Skills/ });
+    const skillsBtn = screen.getByRole('tab', { name: /^技能/ });
     const mcpBtn = screen.getByRole('tab', { name: /MCP 服务/ });
     expect(generalBtn).toHaveAttribute('aria-selected', 'true');
     expect(instructionsBtn).not.toHaveAttribute('aria-selected', 'true');
@@ -168,7 +168,7 @@ describe('OAR-4 R2 RoleDetailPage work toggle & SkillDetailPage directory path t
     act(() => {
       window.dispatchEvent(new Event('workbench:navigate'));
     });
-    await waitFor(() => expect(screen.getByRole('tab', { name: /技能 Skills/ })).toHaveAttribute('aria-selected', 'true'));
+    await waitFor(() => expect(screen.getByRole('tab', { name: /^技能/ })).toHaveAttribute('aria-selected', 'true'));
   });
 
   it('sets full relative path title on directory nodes in SkillDetailPage package tree (OAR4-R1-09)', async () => {

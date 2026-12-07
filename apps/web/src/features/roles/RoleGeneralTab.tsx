@@ -4,6 +4,7 @@ import { MessageSquare, Plus } from 'lucide-react';
 import type {
   ChatSummary,
   ModelSelection,
+  ResourceSummary,
   RoleSummary,
   RuntimeConfigSummary,
   RuntimeInstallation,
@@ -12,7 +13,7 @@ import type {
 } from '../chat/types.js';
 import { chatApi } from '../../shared/api/client.js';
 import { StudioSelect } from '../../shared/ui/StudioSelect.js';
-import { ErrorNotice, SettingsCard, StatusBadge } from '../config/layout.js';
+import { ErrorNotice, SettingsCard, SettingsRow, StatusBadge } from '../config/layout.js';
 import { RuntimeBrandIcon } from '../runtimes/RuntimeBrandIcon.js';
 import {
   formatRuntimeVersion,
@@ -20,10 +21,10 @@ import {
   runtimeDisplayName
 } from '../runtimes/runtimeCatalog.js';
 import {
-  SearchableModelPicker,
   ThinkingEffortPills,
   formatEffortLabel
 } from './RuntimeModelSelectors.js';
+import { ActorAvatar, AvatarPickerPopover } from './ActorAvatar.js';
 import type { RoleFieldPatch } from './useRoleAutoSaveQueue.js';
 
 const PERMISSION_MODE_LABELS: Readonly<Record<string, string>> = {
@@ -48,6 +49,7 @@ interface RoleGeneralTabProps {
   readonly runtimes: readonly RuntimeInstallation[];
   readonly runtimeStatuses: Readonly<Record<string, RuntimeNativeStatus>>;
   readonly chats: readonly ChatSummary[];
+  readonly resources?: readonly ResourceSummary[];
   readonly onRuntimeStatusUpdated?: (status: RuntimeNativeStatus) => void;
   readonly patch: (fields: RoleFieldPatch) => void;
   readonly switchRoleRuntime: (targetRuntimeId: string) => Promise<void>;
@@ -62,6 +64,7 @@ export function RoleGeneralTab({
   runtimes,
   runtimeStatuses,
   chats,
+  resources = [],
   onRuntimeStatusUpdated,
   patch,
   switchRoleRuntime,
@@ -107,6 +110,7 @@ export function RoleGeneralTab({
         );
 
   const runtimeGroups = useMemo(() => groupRuntimesByKind(runtimes), [runtimes]);
+  const selectedGroup = runtimeGroups.find((group) => group.kind === roleRuntime?.kind);
   const permissionModes = useMemo(() => {
     const capability = roleRuntime?.capabilities.permissionModes;
     if (capability?.status !== 'supported') return [];
@@ -121,9 +125,22 @@ export function RoleGeneralTab({
         .filter((chat) => chat.roleId === role.roleId && chat.status === 'active')
         .slice()
         .sort((left, right) => right.updatedAt.localeCompare(left.updatedAt))
-        .slice(0, 6),
+        .slice(0, 5),
     [chats, role.roleId]
   );
+
+  const resourceById = useMemo(
+    () => new Map(resources.map((resource) => [resource.resourceId, resource])),
+    [resources]
+  );
+  let skillCount = 0;
+  let mcpCount = 0;
+  for (const ref of role.resources) {
+    const resource = resourceById.get(ref.resourceId);
+    if (resource === undefined) continue;
+    if (resource.kind === 'skill') skillCount += 1;
+    else if (resource.kind === 'mcp') mcpCount += 1;
+  }
 
   const selectRuntime = async (nextRuntimeId: string) => {
     if (nextRuntimeId === roleConfig?.runtimeId || runtimeBusy) return;
@@ -162,148 +179,200 @@ export function RoleGeneralTab({
     }
   };
 
+  const startChat = () => {
+    void flush().then((latest) => {
+      if (latest !== null) onChatWithRole(latest.roleId);
+    });
+  };
+
   return (
     <div className="role-tab role-general">
-      <SettingsCard
-        title="基本信息"
-        description="设置智能体在目录与对话中展示的名称和职责简介。"
-      >
-        <div className="role-general__identity">
-          <label className="field">
-            <span>名称</span>
-            <input
-              value={role.name}
-              maxLength={200}
-              autoComplete="off"
-              placeholder="给这个智能体起个名字"
-              onChange={(event) => patch({ name: event.target.value })}
-              onBlur={() => void flush()}
-            />
-          </label>
-          <label className="field">
-            <span>一句话简介</span>
-            <textarea
-              value={role.description}
-              rows={2}
-              maxLength={2000}
-              autoComplete="off"
-              placeholder="它擅长做什么？同事会在这里看到。"
-              onChange={(event) => patch({ description: event.target.value })}
-              onBlur={() => void flush()}
-            />
-          </label>
-        </div>
-      </SettingsCard>
-
-      <SettingsCard
-        title="运行环境与模型"
-        description="随时切换智能体使用的本机 CLI，已有对话会自动衔接前序上下文。"
-      >
-        {runtimeGroups.length === 0 ? (
-          <p className="config-muted-block">
-            还没有已登记的本机 CLI。请先到「运行环境」页完成安装与登记。
-          </p>
-        ) : (
-          <div className="runtime-choice-list" role="radiogroup" aria-label="运行环境">
-            {runtimeGroups.map((group) => {
-              const selected = group.kind === roleRuntime?.kind;
-              const groupRuntimeId = group.preferred.runtimeId;
-              const groupStatus =
-                groupRuntimeId === undefined ? undefined : runtimeStatuses[groupRuntimeId];
-              const present = groupStatus?.auth?.status === 'present';
-              return (
-                <button
-                  key={group.kind}
-                  type="button"
-                  role="radio"
-                  aria-checked={selected}
-                  className={`runtime-choice${selected ? ' is-selected' : ''}`}
-                  disabled={runtimeBusy || groupRuntimeId === undefined}
-                  onClick={() => {
-                    if (groupRuntimeId !== undefined) void selectRuntime(groupRuntimeId);
-                  }}
-                >
-                  <RuntimeBrandIcon kind={group.kind} brand={group.brand} size={20} />
-                  <span className="runtime-choice__main">
-                    <strong>{group.displayName}</strong>
-                    <span className="config-subline tabular-nums">
-                      {formatRuntimeVersion(group.preferred.version)}
-                    </span>
-                  </span>
-                  <span
-                    className={`runtime-choice__dot${present ? ' is-ready' : ''}`}
-                    title={present ? '已登录' : '账号未确认'}
-                    aria-label={present ? '已登录' : '账号未确认'}
-                  />
-                </button>
-              );
-            })}
-          </div>
-        )}
-
-        {roleConfig !== undefined && roleRuntime !== undefined ? (
-          <div className="role-general__model">
-            {status === undefined ? (
-              <p className="config-loading" role="status">
-                正在读取 {runtimeDisplayName(roleRuntime.kind, roleRuntime.brand)} 的模型目录…
-              </p>
-            ) : (
-              <>
-                <SearchableModelPicker
-                  models={status.models}
-                  providerId={selectedModel?.providerId ?? effectiveModel?.providerId ?? ''}
-                  modelId={effectiveModel?.modelId ?? ''}
-                  disabled={runtimeBusy}
-                  onSelectProvider={(providerId) => {
-                    const picked = status.models.find(
-                      (model) => model.providerId === providerId && model.isDefault === true
-                    ) ??
-                      status.models.find((model) => model.providerId === providerId);
-                    if (picked === undefined) return;
-                    const keepsThinking =
-                      picked.efforts !== undefined &&
-                      effectiveThinking !== undefined &&
-                      picked.efforts.includes(effectiveThinking);
-                    patch({
-                      model: {
-                        providerId: picked.providerId,
-                        modelId: picked.modelId
-                      },
-                      ...(keepsThinking ? {} : { thinking: null })
-                    });
-                  }}
-                  onSelectModel={selectModel}
-                  emptyMessage="这个运行环境还没有报告可用模型；完成登录后会自动刷新。"
+      <div className="role-general__layout">
+        <div className="role-general__main">
+          <SettingsCard
+            title="身份信息"
+            description="在对话与列表中展示的智能体身份。"
+          >
+            <SettingsRow label="头像与标识" hint="在对话与列表中展示的专属图标">
+              <div className="role-general__avatar-row">
+                <AvatarPickerPopover
+                  name={role.name}
+                  {...(role.avatar === undefined ? {} : { avatar: role.avatar })}
+                  onChange={(avatar) => patch({ avatar: avatar ?? undefined })}
                 />
-                {effectiveThinking !== undefined ? (
-                  <span className="config-subline">
-                    当前思考强度：{formatEffortLabel(effectiveThinking)}
-                  </span>
-                ) : null}
-                {selectedModel?.efforts !== undefined && selectedModel.efforts.length > 0 ? (
-                  <div className="role-general__thinking">
-                    <span className="field-label">思考强度</span>
-                    <div className="role-general__thinking-row">
-                      <button
-                        type="button"
-                        className={`thinking-pill${role.thinking === undefined ? ' is-selected' : ''}`}
-                        onClick={() => patch({ thinking: null })}
-                      >
-                        <span className="thinking-pill__label">跟随默认</span>
-                      </button>
-                      <ThinkingEffortPills
-                        efforts={selectedModel.efforts}
-                        value={effectiveThinking ?? ''}
-                        {...(selectedModel.defaultEffort === undefined
-                          ? {}
-                          : { defaultEffort: selectedModel.defaultEffort })}
-                        onChange={(effort) => patch({ thinking: { variant: effort } })}
-                      />
-                    </div>
-                  </div>
-                ) : null}
-              </>
-            )}
+                <span className="config-subline">
+                  点击头像可选择表情与柔和底色。
+                </span>
+              </div>
+            </SettingsRow>
+            <SettingsRow label="名称" hint="简洁明确的智能体称呼">
+              <input
+                aria-label="名称"
+                value={role.name}
+                maxLength={200}
+                autoComplete="off"
+                placeholder="给这个智能体起个名字"
+                onChange={(event) => patch({ name: event.target.value })}
+                onBlur={() => void flush()}
+              />
+            </SettingsRow>
+            <SettingsRow label="职责简介" hint="一句话概括它擅长解决的问题">
+              <textarea
+                aria-label="一句话简介"
+                value={role.description}
+                rows={2}
+                maxLength={2000}
+                autoComplete="off"
+                placeholder="它擅长做什么？同事会在这里看到。"
+                onChange={(event) => patch({ description: event.target.value })}
+                onBlur={() => void flush()}
+              />
+            </SettingsRow>
+          </SettingsCard>
+
+          <SettingsCard
+            title="运行与权限"
+            description="随时切换本机 CLI 与默认模型；已有对话会自动衔接前序上下文。"
+          >
+            <SettingsRow label="运行环境" hint="随时切换本机 CLI，已有对话自动衔接上下文">
+              {runtimeGroups.length === 0 ? (
+                <p className="config-muted-block">
+                  还没有已登记的本机 CLI。请先到「运行环境」页完成安装与登记。
+                </p>
+              ) : (
+                <div className="role-general__runtime-control">
+                  <StudioSelect
+                    ariaLabel="运行环境"
+                    placeholder="选择本机 CLI"
+                    value={selectedGroup?.kind ?? ''}
+                    disabled={runtimeBusy}
+                    options={runtimeGroups.map((group) => {
+                      const groupStatus =
+                        group.preferred.runtimeId === undefined
+                          ? undefined
+                          : runtimeStatuses[group.preferred.runtimeId];
+                      const ready = groupStatus?.auth?.status === 'present';
+                      return {
+                        value: group.kind,
+                        label: group.displayName,
+                        description: formatRuntimeVersion(group.preferred.version),
+                        badge: ready ? '已登录' : '待确认',
+                        icon: (
+                          <RuntimeBrandIcon
+                            kind={group.kind}
+                            brand={group.brand}
+                            size={14}
+                          />
+                        )
+                      };
+                    })}
+                    onChange={(kind) => {
+                      const group = runtimeGroups.find((item) => item.kind === kind);
+                      if (group?.preferred.runtimeId !== undefined) {
+                        void selectRuntime(group.preferred.runtimeId);
+                      }
+                    }}
+                  />
+                  {selectedGroup !== undefined && selectedGroup.installations.length > 1 ? (
+                    <StudioSelect
+                      ariaLabel="已安装版本"
+                      size="sm"
+                      value={roleRuntime?.runtimeId ?? ''}
+                      disabled={runtimeBusy}
+                      options={selectedGroup.installations.map((runtime) => ({
+                        value: runtime.runtimeId,
+                        label: formatRuntimeVersion(runtime.version),
+                        description: runtime.executablePath
+                      }))}
+                      onChange={(nextRuntimeId) => void selectRuntime(nextRuntimeId)}
+                    />
+                  ) : null}
+                </div>
+              )}
+            </SettingsRow>
+
+            <SettingsRow label="默认模型" hint="该智能体新开对话默认使用的模型">
+              {roleConfig === undefined || roleRuntime === undefined ? (
+                <p className="config-muted-block">请先绑定一个运行环境。</p>
+              ) : status === undefined ? (
+                <div className="role-general__skeleton" role="status" aria-label="正在读取模型目录" />
+              ) : status.models.length === 0 ? (
+                <p className="config-muted-block">
+                  这个运行环境还没有报告可用模型；完成登录后会自动刷新。
+                </p>
+              ) : (
+                <StudioSelect
+                  ariaLabel="默认模型"
+                  placeholder="跟随运行环境默认"
+                  value={
+                    effectiveModel === undefined
+                      ? ''
+                      : `${effectiveModel.providerId}/${effectiveModel.modelId}`
+                  }
+                  searchable={status.models.length > 8}
+                  disabled={runtimeBusy}
+                  options={status.models.map((model) => ({
+                    value: `${model.providerId}/${model.modelId}`,
+                    label: model.displayName ?? model.modelId,
+                    description: model.providerId,
+                    badge: model.isDefault === true ? '默认' : undefined
+                  }))}
+                  onChange={(key) => {
+                    const model = status.models.find(
+                      (item) => `${item.providerId}/${item.modelId}` === key
+                    );
+                    if (model !== undefined) selectModel(model);
+                  }}
+                />
+              )}
+            </SettingsRow>
+
+            {selectedModel?.efforts !== undefined && selectedModel.efforts.length > 0 ? (
+              <SettingsRow label="思考强度" hint="仅影响该智能体新开的对话">
+                <div className="role-general__thinking-row">
+                  <button
+                    type="button"
+                    className={`thinking-pill${role.thinking === undefined ? ' is-selected' : ''}`}
+                    onClick={() => patch({ thinking: null })}
+                  >
+                    <span className="thinking-pill__label">跟随默认</span>
+                  </button>
+                  <ThinkingEffortPills
+                    efforts={selectedModel.efforts}
+                    value={effectiveThinking ?? ''}
+                    {...(selectedModel.defaultEffort === undefined
+                      ? {}
+                      : { defaultEffort: selectedModel.defaultEffort })}
+                    onChange={(effort) => patch({ thinking: { variant: effort } })}
+                  />
+                </div>
+              </SettingsRow>
+            ) : null}
+
+            {permissionModes.length > 1 ? (
+              <SettingsRow label="执行权限策略" hint="按该本机 CLI 实际支持的策略选择">
+                <div className="role-general__permission">
+                  <StudioSelect
+                    ariaLabel="执行权限策略"
+                    size="sm"
+                    value={role.permissionMode ?? 'inherit'}
+                    options={permissionModes.map((mode) => ({
+                      value: mode,
+                      label: PERMISSION_MODE_LABELS[mode] ?? mode,
+                      description: PERMISSION_MODE_DESCRIPTIONS[mode]
+                    }))}
+                    onChange={(mode) =>
+                      patch({
+                        permissionMode:
+                          mode === 'inherit'
+                            ? null
+                            : (mode as NonNullable<RoleSummary['permissionMode']>)
+                      })
+                    }
+                  />
+                </div>
+              </SettingsRow>
+            ) : null}
 
             {authStatus !== undefined && authStatus !== 'present' ? (
               <div className="runtime-login-hint" role="status">
@@ -317,80 +386,91 @@ export function RoleGeneralTab({
                 </button>
               </div>
             ) : null}
+            {runtimeError ? <ErrorNotice message={runtimeError} /> : null}
+          </SettingsCard>
+        </div>
 
-            {permissionModes.length > 1 ? (
-              <div className="field role-general__permission">
-                <span>执行权限策略</span>
-                <StudioSelect
-                  ariaLabel="执行权限策略"
-                  size="sm"
-                  value={role.permissionMode ?? 'inherit'}
-                  options={permissionModes.map((mode) => ({
-                    value: mode,
-                    label: PERMISSION_MODE_LABELS[mode] ?? mode,
-                    description: PERMISSION_MODE_DESCRIPTIONS[mode]
-                  }))}
-                  onChange={(mode) =>
-                    patch({
-                      permissionMode:
-                        mode === 'inherit'
-                          ? null
-                          : (mode as NonNullable<RoleSummary['permissionMode']>)
-                    })
-                  }
-                />
-              </div>
-            ) : null}
+        <aside className="role-general__aside" aria-label="智能体名片预览">
+          <div className="role-preview-card">
+            <ActorAvatar
+              name={role.name || '新智能体'}
+              {...(role.avatar === undefined ? {} : { avatar: role.avatar })}
+              size={44}
+            />
+            <strong className="role-preview-card__name">
+              {role.name || '未命名的智能体'}
+            </strong>
+            <p className="role-preview-card__description">
+              {role.description || '还没有简介。'}
+            </p>
+            <div className="role-preview-card__meta">
+              {roleRuntime !== undefined ? (
+                <>
+                  <RuntimeBrandIcon
+                    kind={roleRuntime.kind}
+                    brand={roleRuntime.brand}
+                    size={14}
+                  />
+                  <span>{runtimeDisplayName(roleRuntime.kind, roleRuntime.brand)}</span>
+                </>
+              ) : (
+                <span className="config-muted">未绑定运行环境</span>
+              )}
+              {effectiveModel !== undefined ? (
+                <span className="role-preview-card__model">
+                  {effectiveModel.modelId}
+                  {effectiveThinking !== undefined
+                    ? ` · ${formatEffortLabel(effectiveThinking)}`
+                    : ''}
+                </span>
+              ) : null}
+            </div>
+            <span className="role-preview-card__capabilities">
+              {skillCount} 技能 · {mcpCount} MCP
+            </span>
+            <button
+              type="button"
+              className="primary-button role-preview-card__start"
+              disabled={role.archived}
+              onClick={startChat}
+            >
+              <Plus size={14} aria-hidden="true" />
+              新开对话
+            </button>
           </div>
-        ) : null}
 
-        {runtimeError ? <ErrorNotice message={runtimeError} /> : null}
-      </SettingsCard>
-
-      <SettingsCard
-        title="最近对话"
-        description="继续最近一次对话，或立即开启一个新对话。"
-        actions={
-          <button
-            type="button"
-            className="primary-button"
-            disabled={role.archived}
-            onClick={() =>
-              void flush().then((latest) => {
-                if (latest !== null) onChatWithRole(latest.roleId);
-              })
-            }
-          >
-            <Plus size={14} aria-hidden="true" />
-            新开对话
-          </button>
-        }
-      >
-        {roleChats.length === 0 ? (
-          <p className="config-muted-block">还没有对话。开始第一轮后，记录会出现在这里。</p>
-        ) : (
-          <ul className="role-recent-chats">
-            {roleChats.map((chat) => (
-              <li key={chat.chatId}>
-                <button
-                  type="button"
-                  className="role-recent-chats__row"
-                  onClick={() => onOpenChat(chat.chatId)}
-                >
-                  <MessageSquare size={14} aria-hidden="true" />
-                  <span className="role-recent-chats__title" title={chat.title}>
-                    {chat.title || '未命名对话'}
-                  </span>
-                  <span className="config-subline">{formatChatTime(chat.updatedAt)}</span>
-                  {chat.currentExecutionState === 'running' ? (
-                    <StatusBadge tone="complete">进行中</StatusBadge>
-                  ) : null}
-                </button>
-              </li>
-            ))}
-          </ul>
-        )}
-      </SettingsCard>
+          <div className="role-recent-card">
+            <header className="role-recent-card__header">
+              <h2>最近对话</h2>
+              <span className="config-subline tabular-nums">{roleChats.length}</span>
+            </header>
+            {roleChats.length === 0 ? (
+              <p className="config-muted-block">还没有对话。</p>
+            ) : (
+              <ul className="role-recent-chats">
+                {roleChats.map((chat) => (
+                  <li key={chat.chatId}>
+                    <button
+                      type="button"
+                      className="role-recent-chats__row"
+                      onClick={() => onOpenChat(chat.chatId)}
+                    >
+                      <MessageSquare size={14} aria-hidden="true" />
+                      <span className="role-recent-chats__title" title={chat.title}>
+                        {chat.title || '未命名对话'}
+                      </span>
+                      <span className="config-subline">{formatChatTime(chat.updatedAt)}</span>
+                      {chat.currentExecutionState === 'running' ? (
+                        <StatusBadge tone="complete">进行中</StatusBadge>
+                      ) : null}
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+        </aside>
+      </div>
     </div>
   );
 }

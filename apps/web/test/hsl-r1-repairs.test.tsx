@@ -472,6 +472,7 @@ describe('HSL-R1 skill selection and host import', () => {
         onRefreshStatus={() => undefined}
       />
     );
+    await user.click(screen.getByRole('button', { name: /^挂载技能/ }));
     expect(screen.getByRole('button', { name: '技能 24' })).toBeVisible();
     expect(screen.getByRole('button', { name: '技能 30' })).toBeVisible();
     await user.type(screen.getByRole('searchbox', { name: '搜索技能' }), '技能 30');

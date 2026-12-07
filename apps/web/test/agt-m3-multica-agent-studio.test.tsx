@@ -465,7 +465,7 @@ describe('RoleDetailPage four surfaces', () => {
   it('shows four intent tabs and no revision numbers or manual save bar', async () => {
     render(<RoleDetailPage roleId={role().roleId} {...props} />);
     expect(await screen.findByRole('heading', { name: '审查助手' })).toBeVisible();
-    for (const name of [/通用与模型/, /角色指令/, /技能 Skills/, /MCP 服务/]) {
+    for (const name of [/通用与模型/, /角色指令/, /^技能/, /MCP 服务/]) {
       expect(screen.getByRole('tab', { name })).toBeVisible();
     }
     expect(screen.queryByText(/r1|r2|修订/)).not.toBeInTheDocument();
@@ -483,7 +483,8 @@ describe('RoleDetailPage four surfaces', () => {
     api.updateRole.mockResolvedValue(updated);
     render(<RoleDetailPage roleId={role().roleId} {...props} />);
     await screen.findByRole('heading', { name: '审查助手' });
-    await user.click(screen.getByRole('radio', { name: /Codex/ }));
+    await user.click(screen.getByRole('combobox', { name: '运行环境' }));
+    await user.click(await screen.findByRole('option', { name: /Codex/ }));
     await waitFor(() => expect(api.createRuntimeConfig).toHaveBeenCalledTimes(1));
     expect(api.createRuntimeConfig).toHaveBeenCalledWith(
       expect.objectContaining({

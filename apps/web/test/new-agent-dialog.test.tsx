@@ -245,9 +245,8 @@ describe('NewAgentDialog quick create', () => {
   it('preselects an explicitly requested runtime id', async () => {
     renderDialog({ initialRuntimeId: builderRuntime.runtimeId });
     await waitFor(() =>
-      expect(screen.getByRole('radio', { name: /Codex CLI/ })).toHaveAttribute(
-        'aria-checked',
-        'true'
+      expect(screen.getByRole('combobox', { name: '运行环境' })).toHaveTextContent(
+        'Codex CLI'
       )
     );
   });
@@ -260,9 +259,12 @@ describe('NewAgentDialog quick create', () => {
       initialRuntimeId: brewRuntime.runtimeId
     });
     await waitFor(() => {
-      const option = screen.getByRole('radio', { name: /OpenCode/ });
-      expect(option).toHaveAttribute('aria-checked', 'true');
-      expect(option).toHaveTextContent('v1.19.5');
+      expect(screen.getByRole('combobox', { name: '运行环境' })).toHaveTextContent(
+        'OpenCode'
+      );
+      expect(screen.getByRole('combobox', { name: '已安装版本' })).toHaveTextContent(
+        'v1.19.5'
+      );
     });
   });
 
@@ -276,19 +278,19 @@ describe('NewAgentDialog quick create', () => {
       'true'
     );
     await waitFor(() =>
-      expect(screen.getByRole('radio', { name: /OpenCode/ })).toHaveAttribute(
-        'aria-checked',
-        'true'
+      expect(screen.getByRole('combobox', { name: '运行环境' })).toHaveTextContent(
+        'OpenCode'
       )
     );
-    expect(screen.getByRole('option', { name: /DeepSeek V4\.1 Flash/ })).toHaveAttribute(
-      'aria-selected',
-      'true'
+    expect(screen.getByRole('combobox', { name: '默认模型' })).toHaveTextContent(
+      'DeepSeek V4.1 Flash'
     );
 
     await user.type(screen.getByRole('textbox', { name: '名称' }), '审查助手');
     await user.type(screen.getByRole('textbox', { name: '一句话简介' }), '找回归风险');
+    await user.click(screen.getByRole('button', { name: /^角色指令/ }));
     await user.type(screen.getByRole('textbox', { name: '角色指令' }), '先给结论');
+    await user.click(screen.getByRole('button', { name: /^挂载技能/ }));
     await user.click(
       screen.getByRole('button', { name: /Release Audit/ })
     );
@@ -321,9 +323,8 @@ describe('NewAgentDialog quick create', () => {
     const user = userEvent.setup();
     const onCreated = renderDialog();
     await waitFor(() =>
-      expect(screen.getByRole('radio', { name: /OpenCode/ })).toHaveAttribute(
-        'aria-checked',
-        'true'
+      expect(screen.getByRole('combobox', { name: '运行环境' })).toHaveTextContent(
+        'OpenCode'
       )
     );
     expect(screen.getByRole('button', { name: '仅创建' })).toBeDisabled();
@@ -432,9 +433,8 @@ describe('NewAgentDialog quick create', () => {
       }
     });
     await waitFor(() =>
-      expect(screen.getByRole('radio', { name: /OpenCode/ })).toHaveAttribute(
-        'aria-checked',
-        'true'
+      expect(screen.getByRole('combobox', { name: '运行环境' })).toHaveTextContent(
+        'OpenCode'
       )
     );
     await user.type(screen.getByRole('textbox', { name: '名称' }), '未登录助手');
@@ -501,13 +501,15 @@ describe('NewAgentDialog AI builder', () => {
     api.getAgentBuilderTurn.mockResolvedValue(succeeded);
     await waitFor(
       () =>
-        expect(screen.getByText('架构审查员')).toBeVisible(),
+        expect(screen.getByRole('textbox', { name: '预览名称' })).toHaveValue(
+          '架构审查员'
+        ),
       { timeout: 3_000 }
     );
-    expect(screen.getByText('排查边界漏洞')).toBeVisible();
+    expect(screen.getByRole('textbox', { name: '预览简介' })).toHaveValue('排查边界漏洞');
     expect(screen.getByText('Release Audit')).toBeVisible();
 
-    await user.click(screen.getByRole('button', { name: '切换到表单微调' }));
+    await user.click(screen.getByRole('button', { name: '展开完整表单' }));
     expect(screen.getByRole('tab', { name: '快速创建' })).toHaveAttribute(
       'aria-selected',
       'true'
@@ -557,10 +559,11 @@ describe('NewAgentDialog AI builder', () => {
         }
       }
     });
+    await user.click(screen.getByRole('combobox', { name: '运行环境' }));
+    await user.click(await screen.findByRole('option', { name: /Antigravity/ }));
     await waitFor(() =>
-      expect(screen.getByRole('radio', { name: /Antigravity/ })).toHaveAttribute(
-        'aria-checked',
-        'true'
+      expect(screen.getByRole('combobox', { name: '运行环境' })).toHaveTextContent(
+        'Antigravity'
       )
     );
     await user.click(screen.getByRole('tab', { name: /AI 帮我创建/ }));

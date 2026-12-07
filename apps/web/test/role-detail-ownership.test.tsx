@@ -124,7 +124,7 @@ describe('role route object ownership', () => {
     window.history.replaceState({}, '', '/roles/role-b?view=settings');
     api.getRole.mockResolvedValue(roleB);
     render(<RoleDetailPage roleId={roleB.roleId} {...props} />);
-    expect(await screen.findByRole('heading', { name: '基本信息' })).toBeVisible();
+    expect(await screen.findByRole('heading', { name: '身份信息' })).toBeVisible();
     window.history.replaceState({}, '', '/roles/role-b');
     act(() => {
       window.dispatchEvent(new Event('workbench:navigate'));

@@ -42,6 +42,7 @@ export function RoleSkillsTab({
   setResourceEnabled
 }: RoleSkillsTabProps) {
   const [search, setSearch] = useState('');
+  const [filter, setFilter] = useState<'all' | 'enabled'>('all');
   const [importOpen, setImportOpen] = useState(false);
   const [previewResource, setPreviewResource] = useState<ResourceSummary | null>(null);
 
@@ -59,24 +60,41 @@ export function RoleSkillsTab({
         : undefined;
 
   const query = search.trim().toLowerCase();
+  const allSkills = useMemo(
+    () =>
+      resources
+        .filter(
+          (resource) =>
+            isManageable(resource, 'skill', role.roleId) &&
+            resource.configuration?.workbenchPreset !== 'memory-connection-v1'
+        )
+        .sort((left, right) => {
+          const leftBound = role.resources.some((ref) => ref.resourceId === left.resourceId);
+          const rightBound = role.resources.some((ref) => ref.resourceId === right.resourceId);
+          if (leftBound !== rightBound) return leftBound ? -1 : 1;
+          return left.name.localeCompare(right.name);
+        }),
+    [resources, role.resources, role.roleId]
+  );
+  const enabledCount = useMemo(
+    () =>
+      allSkills.filter((resource) =>
+        role.resources.some((ref) => ref.resourceId === resource.resourceId)
+      ).length,
+    [allSkills, role.resources]
+  );
   const visible = useMemo(() => {
-    const skills = resources
-      .filter(
-        (resource) =>
-          isManageable(resource, 'skill', role.roleId) &&
-          resource.configuration?.workbenchPreset !== 'memory-connection-v1'
-      )
-      .sort((left, right) => {
-        const leftBound = role.resources.some((ref) => ref.resourceId === left.resourceId);
-        const rightBound = role.resources.some((ref) => ref.resourceId === right.resourceId);
-        if (leftBound !== rightBound) return leftBound ? -1 : 1;
-        return left.name.localeCompare(right.name);
-      });
-    if (query === '') return skills;
-    return skills.filter((resource) =>
+    const scoped =
+      filter === 'enabled'
+        ? allSkills.filter((resource) =>
+            role.resources.some((ref) => ref.resourceId === resource.resourceId)
+          )
+        : allSkills;
+    if (query === '') return scoped;
+    return scoped.filter((resource) =>
       `${resource.name} ${resource.description}`.toLowerCase().includes(query)
     );
-  }, [query, resources, role.resources, role.roleId]);
+  }, [allSkills, filter, query, role.resources]);
 
   const boundByResource = new Map<string, ResourceRef>();
   for (const ref of role.resources) boundByResource.set(ref.resourceId, ref);
@@ -94,6 +112,22 @@ export function RoleSkillsTab({
       ) : null}
 
       <div className="role-tab__toolbar">
+        <div className="segmented role-skills__filter" role="group" aria-label="技能筛选">
+          <button
+            type="button"
+            aria-pressed={filter === 'all'}
+            onClick={() => setFilter('all')}
+          >
+            全部 <span className="tabular-nums">{allSkills.length}</span>
+          </button>
+          <button
+            type="button"
+            aria-pressed={filter === 'enabled'}
+            onClick={() => setFilter('enabled')}
+          >
+            已启用 <span className="tabular-nums">{enabledCount}</span>
+          </button>
+        </div>
         <label className="config-search">
           <Search size={14} aria-hidden="true" />
           <input

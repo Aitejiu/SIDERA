@@ -36,7 +36,7 @@ export type RoleView = 'general' | 'instructions' | 'skills' | 'mcp';
 const VIEWS: readonly { readonly key: RoleView; readonly label: string }[] = [
   { key: 'general', label: '通用与模型' },
   { key: 'instructions', label: '角色指令' },
-  { key: 'skills', label: '技能 Skills' },
+  { key: 'skills', label: '技能' },
   { key: 'mcp', label: 'MCP 服务' }
 ];
 
@@ -339,13 +339,10 @@ function RoleDetailLoaded({
             <h1 id="role-title">{role.name || '未命名智能体'}</h1>
             {role.archived ? (
               <StatusBadge tone="neutral">已归档</StatusBadge>
+            ) : role.runnable ? (
+              <StatusBadge tone="complete">就绪</StatusBadge>
             ) : (
-              <span
-                className={`role-ready-dot${role.runnable ? ' is-ready' : ''}`}
-                title={role.runnable ? '就绪' : '待补全配置'}
-              >
-                {role.runnable ? '就绪' : '待补全'}
-              </span>
+              <StatusBadge tone="attention">待补全</StatusBadge>
             )}
           </div>
           <div className="role-detail-runtime">
@@ -458,6 +455,7 @@ function RoleDetailLoaded({
           runtimes={runtimes}
           runtimeStatuses={runtimeStatuses}
           chats={roleChats}
+          resources={resources}
           {...(onRuntimeStatusUpdated === undefined ? {} : { onRuntimeStatusUpdated })}
           patch={(fields) => queue.patch(fields)}
           switchRoleRuntime={queue.switchRoleRuntime}

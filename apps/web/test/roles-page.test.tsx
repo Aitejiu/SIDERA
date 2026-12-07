@@ -190,8 +190,13 @@ function renderCreatePage(onOpenRole = vi.fn()) {
 }
 
 async function pickDiscoveredRuntime(user: ReturnType<typeof userEvent.setup>) {
-  await user.click(await screen.findByRole('radio', { name: /OpenCode/ }));
-  await screen.findByRole('option', { name: /deepseek-v4\.1-flash/i });
+  await user.click(await screen.findByRole('combobox', { name: '运行环境' }));
+  await user.click(await screen.findByRole('option', { name: /OpenCode/ }));
+  await waitFor(() =>
+    expect(screen.getByRole('combobox', { name: '默认模型' })).toHaveTextContent(
+      /deepseek/i
+    )
+  );
 }
 
 describe('create flow lifetime', () => {
@@ -317,7 +322,7 @@ describe('role directory interactions', () => {
     const onOpenRole = renderPage();
     const row = await screen.findByRole('row', { name: '打开 目录角色' });
     expect(screen.getByRole('columnheader', { name: '运行环境与模型' })).toBeVisible();
-    expect(screen.getByRole('columnheader', { name: '能力' })).toBeVisible();
+    expect(screen.getByRole('columnheader', { name: '能力挂载' })).toBeVisible();
     expect(screen.queryByRole('columnheader', { name: '使用量' })).not.toBeInTheDocument();
     await user.click(row);
     expect(onOpenRole).toHaveBeenCalledWith(role.roleId);

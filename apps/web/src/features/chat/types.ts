@@ -1014,6 +1014,7 @@ export interface AgentBuilderTurnSnapshot {
   readonly sessionId: string;
   readonly state: ExecutionSnapshot['state'];
   readonly replyText: string;
+  readonly draftStreaming?: boolean;
   readonly draft: AgentBuilderDraftPayload | null;
   readonly draftParseFailed: boolean;
   readonly nativeSessionRef?: {

@@ -326,7 +326,8 @@ export function RolesPage({
                 <tr>
                   <th scope="col">智能体</th>
                   <th scope="col">运行环境与模型</th>
-                  <th scope="col">能力</th>
+                  <th scope="col">能力挂载</th>
+                  <th scope="col">状态</th>
                   <th scope="col">最近对话</th>
                   <th scope="col"><span className="sr-only">操作</span></th>
                 </tr>
@@ -422,11 +423,15 @@ export function RolesPage({
                       </td>
                       <td>
                         <span className="config-subline">{capabilityLabel(role)}</span>
+                      </td>
+                      <td>
                         {role.archived ? (
                           <StatusBadge tone="neutral">已归档</StatusBadge>
-                        ) : !role.runnable ? (
+                        ) : role.runnable ? (
+                          <StatusBadge tone="complete">就绪</StatusBadge>
+                        ) : (
                           <StatusBadge tone="attention">待补全配置</StatusBadge>
-                        ) : null}
+                        )}
                       </td>
                       <td>
                         {latestChat ? (

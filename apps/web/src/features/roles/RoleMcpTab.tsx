@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { Brain, Edit3, Plus, Search, Zap } from 'lucide-react';
+import { ArrowRight, Brain, Edit3, Plus, Search, Zap } from 'lucide-react';
 
 import type {
   CredentialSummary,
@@ -12,7 +12,7 @@ import type {
   RuntimeInstallation
 } from '../chat/types.js';
 import { chatApi } from '../../shared/api/client.js';
-import { ErrorNotice, StatusBadge } from '../config/layout.js';
+import { ErrorNotice, SettingsCard, StatusBadge } from '../config/layout.js';
 import { isManageable, isManagedMemoryResource } from './resources/resourceRefs.js';
 import { McpServerDialog } from './McpServerDialog.js';
 
@@ -396,20 +396,23 @@ export function RoleMcpTab({
         </ul>
       )}
 
-      <section className="role-memory-connections" aria-labelledby="role-memory-heading">
-        <header className="role-mcp-section-header">
-          <div>
-            <h3 id="role-memory-heading">记忆连接</h3>
-            <p className="config-subline">
-              记忆连接与 MCP 同页管理；开关立即绑定或解绑，不启动引擎。
-            </p>
-          </div>
-          {onOpenMemoryConnections !== undefined ? (
-            <button type="button" className="role-secondary-link" onClick={onOpenMemoryConnections}>
+      <SettingsCard
+        title="记忆连接"
+        description="开关立即绑定或解绑，不额外启动后台引擎。"
+        actions={
+          onOpenMemoryConnections !== undefined ? (
+            <button
+              type="button"
+              className="quiet-button"
+              onClick={onOpenMemoryConnections}
+            >
+              <Brain size={14} aria-hidden="true" />
               管理记忆连接
             </button>
-          ) : null}
-        </header>
+          ) : undefined
+        }
+      >
+        <div className="role-memory-connections" aria-labelledby="role-memory-heading">
         {memoryError ? (
           <ErrorNotice message={`记忆连接不可用：${memoryError}`} />
         ) : visibleMemoryConnections.length === 0 ? (
@@ -458,11 +461,17 @@ export function RoleMcpTab({
               })}
           </ul>
         )}
-      </section>
+        </div>
+      </SettingsCard>
 
       {onOpenConnections !== undefined ? (
-        <button type="button" className="role-secondary-link role-mcp__connections" onClick={onOpenConnections}>
+        <button
+          type="button"
+          className="role-secondary-link role-mcp__connections"
+          onClick={onOpenConnections}
+        >
           在「连接」页管理全部 MCP 与凭据
+          <ArrowRight size={13} aria-hidden="true" />
         </button>
       ) : null}
 

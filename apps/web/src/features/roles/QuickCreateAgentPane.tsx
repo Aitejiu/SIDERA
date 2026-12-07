@@ -1,5 +1,11 @@
-import { useMemo, useState } from 'react';
-import { Plus, Search, Sparkles } from 'lucide-react';
+import { useEffect, useMemo, useState } from 'react';
+import {
+  ChevronDown,
+  FileText,
+  Search,
+  Sparkles,
+  Upload
+} from 'lucide-react';
 
 import type {
   ResourceSummary,
@@ -7,22 +13,15 @@ import type {
   RuntimeInstallation,
   RuntimeNativeStatus
 } from '../chat/types.js';
-import { chatApi } from '../../shared/api/client.js';
+import { StudioSelect } from '../../shared/ui/StudioSelect.js';
 import { RuntimeBrandIcon } from '../runtimes/RuntimeBrandIcon.js';
+import { formatRuntimeVersion } from '../runtimes/runtimeCatalog.js';
 import {
-  formatRuntimeVersion,
-  runtimeDisplayName
-} from '../runtimes/runtimeCatalog.js';
-import {
-  SearchableModelPicker,
   ThinkingEffortPills,
   buildRuntimeBrandGroups,
   pickDefaultRuntimeModel
 } from './RuntimeModelSelectors.js';
-import {
-  ActorAvatar,
-  AvatarPickerPopover
-} from './ActorAvatar.js';
+import { ActorAvatar, AvatarPickerPopover } from './ActorAvatar.js';
 import type { AgentCreateDraft, AgentDraftPatch } from './agentCreateTypes.js';
 
 const QUICK_INSTRUCTION_TEMPLATES: readonly {
@@ -112,26 +111,41 @@ export function QuickCreateAgentPane({
     );
   }, [draft.skillIds, skillQuery, skills]);
 
-  const selectedRuntime = runtimes.find((runtime) => runtime.runtimeId === draft.runtimeId);
-  const authStatus = status?.auth?.status;
+  const selectedGroup = useMemo(
+    () =>
+      brandGroups.find((group) =>
+        group.installations.some(
+          (item) =>
+            item.runtimeId === draft.runtimeId ||
+            (item.runtimeId === undefined && item.key === draft.runtimeId)
+        )
+      ),
+    [brandGroups, draft.runtimeId]
+  );
+  const selectedInstallation = selectedGroup?.installations.find(
+    (item) => item.runtimeId === draft.runtimeId
+  );
+  const versionValue = selectedInstallation?.key ?? selectedGroup?.preferred.key ?? '';
   const models = status?.models ?? [];
-  const defaultPick = pickDefaultRuntimeModel(models);
-  const effectiveProviderId =
-    draft.providerId !== ''
-      ? draft.providerId
-      : draft.modelId === ''
-        ? defaultPick.providerId
-        : '';
-  const effectiveModelId =
-    draft.modelId !== ''
-      ? draft.modelId
-      : draft.providerId === ''
-        ? defaultPick.model?.modelId ?? ''
-        : '';
+  const modelValue =
+    draft.providerId === '' || draft.modelId === ''
+      ? ''
+      : `${draft.providerId}/${draft.modelId}`;
   const selectedModel = models.find(
     (model) =>
-      model.providerId === effectiveProviderId && model.modelId === effectiveModelId
-  );
+      model.providerId === draft.providerId && model.modelId === draft.modelId
+  ) ?? pickDefaultRuntimeModel(models).model;
+  const hasInstructions = draft.instructions.trim() !== '';
+  const hasSkills = draft.skillIds.length > 0;
+  const [instructionsOpen, setInstructionsOpen] = useState(hasInstructions);
+  const [skillsOpen, setSkillsOpen] = useState(hasSkills);
+
+  useEffect(() => {
+    if (hasInstructions) setInstructionsOpen(true);
+  }, [hasInstructions]);
+  useEffect(() => {
+    if (hasSkills) setSkillsOpen(true);
+  }, [hasSkills]);
 
   return (
     <div className="quick-create">
@@ -166,247 +180,273 @@ export function QuickCreateAgentPane({
         </div>
       </div>
 
-      <section className="quick-create__section" aria-labelledby="quick-runtime-heading">
-        <header className="quick-create__section-header">
-          <h3 id="quick-runtime-heading">运行环境</h3>
-          <span className="config-subline">选择本机 CLI；未登录也可以先创建。</span>
-        </header>
-        {brandGroups.length === 0 ? (
-          <p className="config-muted-block">还没有发现可用的本机 CLI。请先安装并完成登记。</p>
-        ) : (
-          <div className="quick-runtime-list" role="radiogroup" aria-label="运行环境">
-            {brandGroups.map((group) => {
-              const option =
-                group.installations.find(
-                  (item) => item.runtimeId === draft.runtimeId
-                ) ?? group.preferred;
-              const selected =
-                option.runtimeId !== undefined && option.runtimeId === draft.runtimeId;
-              const optionStatus =
-                option.runtimeId === undefined
-                  ? undefined
-                  : runtimeStatuses[option.runtimeId];
-              const ready = optionStatus?.auth?.status === 'present';
-              return (
-                <button
-                  key={group.kind}
-                  type="button"
-                  role="radio"
-                  aria-checked={selected}
-                  className={`quick-runtime${selected ? ' is-selected' : ''}`}
-                  disabled={registeringRuntimeKey !== null}
-                  onClick={() => onSelectRuntime(option)}
-                >
-                  <RuntimeBrandIcon kind={group.kind} brand={group.brand} size={20} />
-                  <span className="quick-runtime__name">{group.displayName}</span>
-                  <span className="quick-runtime__version tabular-nums">
-                    {option.version === undefined
-                      ? '待检版本'
-                      : formatRuntimeVersion(option.version)}
-                  </span>
-                  <span
-                    className={`runtime-choice__dot${ready ? ' is-ready' : ''}`}
-                    title={ready ? '已登录' : '账号未确认'}
-                    aria-hidden="true"
-                  />
-                  {registeringRuntimeKey === option.key ? (
-                    <span className="quick-runtime__busy">登记中…</span>
-                  ) : !option.registered ? (
-                    <span className="quick-runtime__tag">未登记</span>
-                  ) : null}
-                </button>
-              );
-            })}
-          </div>
-        )}
-      </section>
-
-      {selectedRuntime !== undefined ? (
-        <section className="quick-create__section" aria-labelledby="quick-model-heading">
-          <header className="quick-create__section-header">
-            <h3 id="quick-model-heading">模型</h3>
-          </header>
-          {status === undefined ? (
-            <p className="config-loading" role="status">
-              正在读取 {selectedRuntime.kind} 的模型目录…
-            </p>
-          ) : models.length === 0 ? (
-            <p className="config-muted-block">
-              这个运行环境还没有报告可用模型；完成登录后会自动刷新。
-            </p>
+      <div className="quick-create__grid">
+        <div className="field quick-create__runtime">
+          <span>运行环境</span>
+          {brandGroups.length === 0 ? (
+            <p className="config-muted-block">还没有发现可用的本机 CLI。</p>
           ) : (
             <>
-              <div className="quick-create__model-search">
-                <SearchableModelPicker
-                  models={models}
-                  providerId={effectiveProviderId}
-                  modelId={effectiveModelId}
-                  onSelectProvider={(providerId) => {
-                    const picked = pickDefaultRuntimeModel(models, providerId);
-                    onChange({
-                      providerId: picked.providerId,
-                      modelId: picked.model?.modelId ?? '',
-                      effort: picked.effort
-                    });
+              <StudioSelect
+                ariaLabel="运行环境"
+                placeholder="选择本机 CLI"
+                value={selectedGroup?.kind ?? ''}
+                disabled={registeringRuntimeKey !== null}
+                options={brandGroups.map((group) => {
+                  const option = group.preferred;
+                  const optionStatus =
+                    option.runtimeId === undefined
+                      ? undefined
+                      : runtimeStatuses[option.runtimeId];
+                  const ready = optionStatus?.auth?.status === 'present';
+                  return {
+                    value: group.kind,
+                    label: group.displayName,
+                    description: `${option.version === undefined ? '待检版本' : formatRuntimeVersion(option.version)} · ${
+                      option.registered ? '已登记' : '未登记 · 点选自动登记'
+                    }`,
+                    badge: ready ? '已登录' : option.registered ? '待确认' : '未登记',
+                    icon: (
+                      <RuntimeBrandIcon kind={group.kind} brand={group.brand} size={14} />
+                    )
+                  };
+                })}
+                onChange={(kind) => {
+                  const group = brandGroups.find((item) => item.kind === kind);
+                  if (group !== undefined) onSelectRuntime(group.preferred);
+                }}
+              />
+              {selectedGroup !== undefined && selectedGroup.installations.length > 1 ? (
+                <StudioSelect
+                  ariaLabel="已安装版本"
+                  size="sm"
+                  value={versionValue}
+                  disabled={registeringRuntimeKey !== null}
+                  options={selectedGroup.installations.map((item) => ({
+                    value: item.key,
+                    label: item.versionLabel,
+                    description: item.path
+                  }))}
+                  onChange={(key) => {
+                    const item = selectedGroup.installations.find(
+                      (candidate) => candidate.key === key
+                    );
+                    if (item !== undefined) onSelectRuntime(item);
                   }}
-                  onSelectModel={(model) =>
-                    onChange({
-                      providerId: model.providerId,
-                      modelId: model.modelId,
-                      effort: model.defaultEffort ?? ''
-                    })
-                  }
-                  emptyMessage="这个运行环境还没有报告可用模型。"
                 />
-              </div>
-              {selectedModel?.efforts !== undefined && selectedModel.efforts.length > 0 ? (
-                <div className="quick-create__thinking">
-                  <span className="field-label">思考强度</span>
-                  <ThinkingEffortPills
-                    efforts={selectedModel.efforts}
-                    value={draft.effort || selectedModel.defaultEffort || ''}
-                    {...(selectedModel.defaultEffort === undefined
-                      ? {}
-                      : { defaultEffort: selectedModel.defaultEffort })}
-                    onChange={(effort) => onChange({ effort })}
-                  />
-                </div>
               ) : null}
             </>
           )}
-
-          {authStatus !== undefined && authStatus !== 'present' ? (
-            <div className="runtime-login-hint" role="status">
-              <span>这个 CLI 还没有确认登录；不影响先保存智能体。</span>
-              <button
-                type="button"
-                className="quiet-button"
-                onClick={() => {
-                  void chatApi.openRuntimeLogin(draft.runtimeId).catch(() => undefined);
-                }}
-              >
-                去登录
-              </button>
-            </div>
+          {registeringRuntimeKey !== null ? (
+            <small role="status">正在登记所选 CLI…</small>
+          ) : status !== undefined ? (
+            <small
+              title={status.auth?.status === 'present' ? '已登录' : '账号未确认'}
+            >
+              {status.auth?.status === 'present'
+                ? '已登录；未开始对话前不会调用模型。'
+                : '账号未确认；可以先创建，稍后再登录。'}
+            </small>
           ) : null}
+        </div>
+
+        <div className="field quick-create__model">
+          <span>默认模型</span>
+          {draft.runtimeId === '' ? (
+            <p className="config-muted-block">先选择运行环境。</p>
+          ) : status === undefined ? (
+            <div className="quick-create__skeleton" role="status" aria-label="正在读取模型目录" />
+          ) : models.length === 0 ? (
+            <p className="config-muted-block">这个运行环境还没有报告可用模型。</p>
+          ) : (
+            <StudioSelect
+              ariaLabel="默认模型"
+              placeholder="选择默认模型"
+              value={modelValue}
+              searchable
+              options={models.map((model) => ({
+                value: `${model.providerId}/${model.modelId}`,
+                label: model.displayName ?? model.modelId,
+                description: model.providerId,
+                badge: model.isDefault === true ? '默认' : undefined
+              }))}
+              onChange={(key) => {
+                const model = models.find(
+                  (item) => `${item.providerId}/${item.modelId}` === key
+                );
+                if (model === undefined) return;
+                onChange({
+                  providerId: model.providerId,
+                  modelId: model.modelId,
+                  effort: model.defaultEffort ?? ''
+                });
+              }}
+            />
+          )}
           {status !== undefined ? (
             <button
               type="button"
-              className="quiet-button"
+              className="config-link quick-create__recheck"
               onClick={() => onRefreshStatus(draft.runtimeId)}
             >
               重新检查
             </button>
           ) : null}
-        </section>
+        </div>
+      </div>
+
+      {selectedModel !== undefined &&
+      selectedModel.efforts !== undefined &&
+      selectedModel.efforts.length > 0 ? (
+        <div className="quick-create__thinking">
+          <span className="field-label">思考强度</span>
+          <ThinkingEffortPills
+            efforts={selectedModel.efforts}
+            value={draft.effort || selectedModel.defaultEffort || ''}
+            {...(selectedModel.defaultEffort === undefined
+              ? {}
+              : { defaultEffort: selectedModel.defaultEffort })}
+            onChange={(effort) => onChange({ effort })}
+          />
+        </div>
       ) : null}
 
-      <section className="quick-create__section" aria-labelledby="quick-instructions-heading">
-        <header className="quick-create__section-header">
-          <h3 id="quick-instructions-heading">角色指令</h3>
-          <span className="config-subline">可选；留空也能正常对话。</span>
-        </header>
-        <label className="field">
-          <span className="sr-only">角色指令</span>
-          <textarea
-            value={draft.instructions}
-            rows={5}
-            maxLength={100000}
-            spellCheck={false}
-            aria-label="角色指令"
-            placeholder="描述这个智能体是谁、擅长什么、如何工作。"
-            onChange={(event) => onChange({ instructions: event.target.value })}
-          />
-        </label>
-        <div className="template-pills" role="group" aria-label="指令模板">
-          {QUICK_INSTRUCTION_TEMPLATES.map((template) => (
-            <button
-              key={template.label}
-              type="button"
-              className="template-pill"
-              onClick={() =>
-                onChange({
-                  instructions:
-                    draft.instructions.trim() === ''
-                      ? template.text
-                      : `${draft.instructions.trimEnd()}\n\n${template.text}`
-                })
-              }
-            >
-              <Sparkles size={12} aria-hidden="true" />
-              {template.label}
-            </button>
-          ))}
-        </div>
+      <section className="quick-create__fold">
+        <button
+          type="button"
+          className="quick-create__fold-head"
+          aria-expanded={instructionsOpen}
+          onClick={() => setInstructionsOpen((open) => !open)}
+        >
+          <FileText size={14} aria-hidden="true" />
+          <span>角色指令</span>
+          <span className="quick-create__fold-meta">
+            {hasInstructions ? `已填写 ${draft.instructions.length.toLocaleString()} 字符` : '可选 · 未填写'}
+          </span>
+          <ChevronDown size={14} aria-hidden="true" />
+        </button>
+        {instructionsOpen ? (
+          <div className="quick-create__fold-body">
+            <label className="field">
+              <span className="sr-only">角色指令</span>
+              <textarea
+                value={draft.instructions}
+                rows={5}
+                maxLength={100000}
+                spellCheck={false}
+                aria-label="角色指令"
+                placeholder="描述这个智能体是谁、擅长什么、如何工作。"
+                onChange={(event) => onChange({ instructions: event.target.value })}
+              />
+            </label>
+            <div className="template-pills" role="group" aria-label="指令模板">
+              {QUICK_INSTRUCTION_TEMPLATES.map((template) => (
+                <button
+                  key={template.label}
+                  type="button"
+                  className="template-pill"
+                  onClick={() =>
+                    onChange({
+                      instructions:
+                        draft.instructions.trim() === ''
+                          ? template.text
+                          : `${draft.instructions.trimEnd()}\n\n${template.text}`
+                    })
+                  }
+                >
+                  <Sparkles size={12} aria-hidden="true" />
+                  {template.label}
+                </button>
+              ))}
+            </div>
+          </div>
+        ) : null}
       </section>
 
-      <section className="quick-create__section" aria-labelledby="quick-skills-heading">
-        <header className="quick-create__section-header">
-          <h3 id="quick-skills-heading">挂载技能（可选）</h3>
-          <button
-            type="button"
-            className="config-link"
-            onClick={onOpenSkills}
-            disabled={onOpenSkills === undefined}
-          >
-            <Plus size={13} aria-hidden="true" />
-            从本机导入
-          </button>
-        </header>
-        {skills.length === 0 ? (
-          <p className="config-muted-block">技能库还没有可用技能。</p>
-        ) : (
-          <>
-            {skills.length > 12 ? (
-              <label className="config-search quick-create__skill-search">
-                <Search size={14} aria-hidden="true" />
-                <input
-                  type="search"
-                  aria-label="搜索技能"
-                  placeholder="搜索技能…"
-                  value={skillQuery}
-                  onChange={(event) => setSkillQuery(event.target.value)}
-                />
-              </label>
-            ) : null}
-            {visibleSkills.length === 0 ? (
-              <p className="config-muted-block">没有匹配的技能。</p>
-            ) : (
-              <div
-                className="skill-pill-selector quick-create__skill-list"
-                role="group"
-                aria-label="挂载技能"
+      <section className="quick-create__fold">
+        <button
+          type="button"
+          className="quick-create__fold-head"
+          aria-expanded={skillsOpen}
+          onClick={() => setSkillsOpen((open) => !open)}
+        >
+          <Sparkles size={14} aria-hidden="true" />
+          <span>挂载技能</span>
+          <span className="quick-create__fold-meta">
+            {hasSkills ? `已选 ${draft.skillIds.length} 项技能` : '可选 · 未选择'}
+          </span>
+          <ChevronDown size={14} aria-hidden="true" />
+        </button>
+        {skillsOpen ? (
+          <div className="quick-create__fold-body">
+            <div className="quick-create__skills-head">
+              <span className="config-subline">共享技能可直接挂载。</span>
+              <button
+                type="button"
+                className="config-link"
+                onClick={onOpenSkills}
+                disabled={onOpenSkills === undefined}
               >
-                {visibleSkills.map((skill) => {
-                  const selected = draft.skillIds.includes(skill.resourceId);
-                  return (
-                    <button
-                      key={skill.resourceId}
-                      type="button"
-                      className={`skill-pill${selected ? ' is-selected' : ''}`}
-                      aria-pressed={selected}
-                      onClick={() =>
-                        onChange({
-                          skillIds: selected
-                            ? draft.skillIds.filter((id) => id !== skill.resourceId)
-                            : [...draft.skillIds, skill.resourceId]
-                        })
-                      }
-                    >
-                      <ActorAvatar
-                        name={skill.name}
-                        avatar={undefined}
-                        size={16}
-                        className="skill-pill__avatar"
-                      />
-                      {skill.name}
-                    </button>
-                  );
-                })}
-              </div>
+                <Upload size={13} aria-hidden="true" />
+                从本机导入
+              </button>
+            </div>
+            {skills.length === 0 ? (
+              <p className="config-muted-block">技能库还没有可用技能。</p>
+            ) : (
+              <>
+                {skills.length > 12 ? (
+                  <label className="config-search quick-create__skill-search">
+                    <Search size={14} aria-hidden="true" />
+                    <input
+                      type="search"
+                      aria-label="搜索技能"
+                      placeholder="搜索技能…"
+                      value={skillQuery}
+                      onChange={(event) => setSkillQuery(event.target.value)}
+                    />
+                  </label>
+                ) : null}
+                {visibleSkills.length === 0 ? (
+                  <p className="config-muted-block">没有匹配的技能。</p>
+                ) : (
+                  <div
+                    className="skill-pill-selector quick-create__skill-list"
+                    role="group"
+                    aria-label="挂载技能"
+                  >
+                    {visibleSkills.map((skill) => {
+                      const selected = draft.skillIds.includes(skill.resourceId);
+                      return (
+                        <button
+                          key={skill.resourceId}
+                          type="button"
+                          className={`skill-pill${selected ? ' is-selected' : ''}`}
+                          aria-pressed={selected}
+                          onClick={() =>
+                            onChange({
+                              skillIds: selected
+                                ? draft.skillIds.filter((id) => id !== skill.resourceId)
+                                : [...draft.skillIds, skill.resourceId]
+                            })
+                          }
+                        >
+                          <ActorAvatar
+                            name={skill.name}
+                            avatar={undefined}
+                            size={16}
+                            className="skill-pill__avatar"
+                          />
+                          {skill.name}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </>
             )}
-          </>
-        )}
+          </div>
+        ) : null}
       </section>
     </div>
   );

@@ -661,7 +661,6 @@ export function registerAgentBuilderRoutes(
 
       const systemPrompt = buildAgentBuilderSystemPrompt(availableSkills, targetRuntime);
       const inputText = encodeBuilderInput(userRequest, currentDraft, {
-        availableSkills,
         ...(targetRuntime === undefined ? {} : { targetRuntime })
       });
 
@@ -796,7 +795,9 @@ export function registerAgentBuilderRoutes(
       events,
       snapshot.state
     );
-    const replyText = stripBuilderDraft(rawReply, isTerminalExecutionState(snapshot.state));
+    const terminalState = isTerminalExecutionState(snapshot.state);
+    const replyText = stripBuilderDraft(rawReply, terminalState);
+    const draftStreaming = !terminalState && rawReply.includes('<agent_draft>');
 
     let draft: AgentBuilderDraftPayload | undefined;
     let draftParseFailed = false;
@@ -817,6 +818,7 @@ export function registerAgentBuilderRoutes(
         sessionId: turn.sessionId,
         state: snapshot.state,
         replyText,
+        draftStreaming,
         draft: draft ?? null,
         draftParseFailed,
         ...(nativeSessionRef === undefined ? {} : { nativeSessionRef }),

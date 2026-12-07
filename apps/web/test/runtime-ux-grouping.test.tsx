@@ -533,15 +533,19 @@ describe('RUX-2 /connections Provider alignment, NewAgentDialog filtering & Role
     );
 
     // 1 brand card auto-selected (preferred Homebrew v1.21.0), zero raw paths in visible text
-    const brandCard = screen.getByRole('radio', { name: /OpenCode/ });
-    expect(brandCard).toHaveAttribute('aria-checked', 'true');
-    expect(brandCard.textContent).toContain('v1.21.0');
+    const brandCombo = screen.getByRole('combobox', { name: '运行环境' });
+    expect(brandCombo).toHaveTextContent('OpenCode');
+    expect(screen.getByRole('combobox', { name: '已安装版本' })).toHaveTextContent(
+      'v1.21.0'
+    );
     expect(document.body.textContent).not.toContain('/opt/homebrew/bin/opencode');
 
     // The quick pane inspects the preferred install and exposes its model catalog
-    expect(
-      await screen.findByRole('option', { name: /gpt-5\.4/i })
-    ).toBeVisible();
+    await waitFor(() =>
+      expect(screen.getByRole('combobox', { name: '默认模型' })).toHaveTextContent(
+        /gpt-5\.4/i
+      )
+    );
     expect(screen.getByRole('tab', { name: /AI 帮我创建/ })).toBeVisible();
     // Quick create never lists stored credentials inline
     expect(document.body.textContent).not.toContain('Anthropic Key');

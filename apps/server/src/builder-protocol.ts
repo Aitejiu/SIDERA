@@ -27,8 +27,16 @@ const OPEN_TAG = '<agent_draft>';
 const CLOSE_TAG = '</agent_draft>';
 const DRAFT_PREFIX_CANDIDATE = '<agent_draft>';
 
+const MAX_SKILL_DESCRIPTION_CHARS = 100;
+
 function sanitizeInlineLine(value: string): string {
   return value.replace(/[\r\n\t]+/g, ' ').trim();
+}
+
+function compactSkillDescription(value: string): string {
+  const line = sanitizeInlineLine(value);
+  if (line.length <= MAX_SKILL_DESCRIPTION_CHARS) return line;
+  return `${line.slice(0, MAX_SKILL_DESCRIPTION_CHARS - 1)}…`;
 }
 
 export function buildAgentBuilderSystemPrompt(
@@ -80,7 +88,7 @@ export function buildAgentBuilderSystemPrompt(
   } else {
     lines.push('', '## 当前可用的共享 Skills（仅可使用以下 ID）');
     for (const skill of effectiveSkills) {
-      const desc = sanitizeInlineLine(skill.description);
+      const desc = compactSkillDescription(skill.description);
       lines.push(
         `- ID: \`${sanitizeInlineLine(skill.id)}\` | 名称: ${sanitizeInlineLine(skill.name)}${
           desc === '' ? '' : ` | 说明: ${desc}`
@@ -115,10 +123,10 @@ export function encodeBuilderInput(
   currentDraft?: AgentBuilderDraftPayload,
   options?: EncodeBuilderInputOptions
 ): string {
-  const effectiveSkills =
+  const explicitSkills =
     options?.targetRuntime?.supportsSkills === false
       ? []
-      : (options?.availableSkills ?? []);
+      : options?.availableSkills;
   const encodedState = {
     user_request: userRequest,
     current_draft: {
@@ -138,11 +146,18 @@ export function encodeBuilderInput(
               : { modelId: sanitizeInlineLine(options.targetRuntime.modelId) }),
             supportsSkills: options.targetRuntime.supportsSkills
           },
-    available_skills: effectiveSkills.map((skill) => ({
-      id: sanitizeInlineLine(skill.id),
-      name: sanitizeInlineLine(skill.name),
-      description: sanitizeInlineLine(skill.description)
-    }))
+    // The system prompt already carries the single compact skill index. Omit the
+    // per-turn array unless a caller explicitly supplies one (legacy protocol) or
+    // the target runtime cannot consume skills and must see an explicit empty list.
+    ...(explicitSkills === undefined
+      ? {}
+      : {
+          available_skills: explicitSkills.map((skill) => ({
+            id: sanitizeInlineLine(skill.id),
+            name: sanitizeInlineLine(skill.name),
+            description: sanitizeInlineLine(skill.description)
+          }))
+        })
   };
   return `[Current Form State]\n${JSON.stringify(encodedState, null, 2)}\n\n[User Message]\n${userRequest}`;
 }

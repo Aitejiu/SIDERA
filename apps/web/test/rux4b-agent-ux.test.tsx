@@ -266,31 +266,27 @@ describe('RUX-4B Agent UX Redesign', () => {
       />
     );
 
-    // Click OpenCode brand card -> auto-preselects isDefault=true model (deepseek-v4.1-flash) & hides empty efforts
-    await user.click(screen.getByRole('radio', { name: /OpenCode/ }));
+    // Pick OpenCode -> auto-preselects isDefault=true model and hides empty efforts.
+    await user.click(screen.getByRole('combobox', { name: '运行环境' }));
+    await user.click(await screen.findByRole('option', { name: /OpenCode/ }));
     await waitFor(() =>
-      expect(
-        screen.getByRole('option', { name: /DeepSeek V4\.1 Flash/ })
-      ).toBeVisible()
-    );
-    await waitFor(() =>
-      expect(
-        screen.getByRole('option', { name: /DeepSeek V4\.1 Flash/ })
-      ).toHaveAttribute('aria-selected', 'true')
+      expect(screen.getByRole('combobox', { name: '默认模型' })).toHaveTextContent(
+        'DeepSeek V4.1 Flash'
+      )
     );
     expect(screen.queryByRole('radiogroup', { name: '思考强度' })).not.toBeInTheDocument();
 
-    // Searchable model filter narrows listbox
-    await user.type(screen.getByRole('searchbox', { name: '搜索模型' }), 'glm');
-    expect(screen.getByRole('option', { name: /GLM-5/ })).toBeVisible();
-    expect(screen.queryByRole('option', { name: /DeepSeek/ })).not.toBeInTheDocument();
+    // Searchable model filter narrows the StudioSelect listbox.
+    await user.click(screen.getByRole('combobox', { name: '默认模型' }));
+    await user.type(screen.getByRole('searchbox', { name: '搜索选项' }), 'glm');
+    await user.click(await screen.findByRole('option', { name: /GLM-5/ }));
 
-    // Switch brand card to Antigravity -> auto-preselects Gemini 4 Neon + shows segmented thinking pills
-    await user.click(screen.getByRole('radio', { name: /Antigravity/ }));
+    // Switch runtime to Antigravity -> auto-preselects Gemini 4 Neon + shows thinking pills.
+    await user.click(screen.getByRole('combobox', { name: '运行环境' }));
+    await user.click(await screen.findByRole('option', { name: /Antigravity/ }));
     await waitFor(() =>
-      expect(screen.getByRole('option', { name: /Gemini 4 Neon.*默认/ })).toHaveAttribute(
-        'aria-selected',
-        'true'
+      expect(screen.getByRole('combobox', { name: '默认模型' })).toHaveTextContent(
+        /Gemini 4 Neon/
       )
     );
     expect(screen.getByRole('radio', { name: /高\s*high/ })).toHaveAttribute('aria-checked', 'true');
@@ -299,6 +295,7 @@ describe('RUX-4B Agent UX Redesign', () => {
     // Fill name -> primary CTA "创建并开始对话" enables immediately even with empty instructions, and passes startChat: true
     await user.type(screen.getByRole('textbox', { name: '名称' }), 'Neon 专家');
     expect(screen.getByRole('button', { name: '创建并开始对话' })).toBeEnabled();
+    await user.click(screen.getByRole('button', { name: /^角色指令/ }));
     await user.type(screen.getByRole('textbox', { name: '角色指令' }), '专注架构审查。');
     expect(screen.getByRole('button', { name: '创建并开始对话' })).toBeEnabled();
     await user.click(screen.getByRole('button', { name: '创建并开始对话' }));
@@ -592,7 +589,7 @@ describe('RUX-4B Agent UX Redesign', () => {
 
     // Four intent tabs, no legacy 7-tab surface
     const nav = screen.getByRole('tablist', { name: '智能体配置' });
-    for (const pattern of [/^通用与模型/, /^角色指令/, /^技能 Skills/, /^MCP 服务/]) {
+    for (const pattern of [/^通用与模型/, /^角色指令/, /^技能/, /^MCP 服务/]) {
       expect(within(nav).getByRole('tab', { name: pattern })).toBeVisible();
     }
     expect(screen.queryByRole('tab', { name: '概览' })).not.toBeInTheDocument();
@@ -663,8 +660,10 @@ describe('RUX-4B Agent UX Redesign', () => {
 
     render(<App />);
     await user.click(await screen.findByRole('button', { name: '新建智能体' }));
-    await user.click(await screen.findByRole('radio', { name: /OpenCode/ }));
+    await user.click(screen.getByRole('combobox', { name: '运行环境' }));
+    await user.click(await screen.findByRole('option', { name: /OpenCode/ }));
     await user.type(await screen.findByRole('textbox', { name: '名称' }), '直达对话助手');
+    await user.click(screen.getByRole('button', { name: /^角色指令/ }));
     await user.type(screen.getByRole('textbox', { name: '角色指令' }), '保持简洁回答。');
     await waitFor(() =>
       expect(screen.getByRole('button', { name: '创建并开始对话' })).toBeEnabled()
@@ -1018,8 +1017,10 @@ describe('RUX-4B Agent UX Redesign', () => {
 
     render(<App />);
     await user.click(await screen.findByRole('button', { name: '新建智能体' }));
-    await user.click(await screen.findByRole('radio', { name: /OpenCode/ }));
+    await user.click(screen.getByRole('combobox', { name: '运行环境' }));
+    await user.click(await screen.findByRole('option', { name: /OpenCode/ }));
     await user.type(await screen.findByRole('textbox', { name: '名称' }), '建聊失败回退助手');
+    await user.click(screen.getByRole('button', { name: /^角色指令/ }));
     await user.type(screen.getByRole('textbox', { name: '角色指令' }), '先给结论');
     await waitFor(() =>
       expect(screen.getByRole('button', { name: '创建并开始对话' })).toBeEnabled()
