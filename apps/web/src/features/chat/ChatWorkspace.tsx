@@ -15,6 +15,7 @@ import {
 import { createPortal } from 'react-dom';
 import {
   AlertCircle,
+  AlertTriangle,
   AtSign,
   Bot,
   Check,
@@ -1878,10 +1879,21 @@ function ChatMessages({
 
               {assistant ? (() => {
                 const turnSnapshot = executionModels[assistant.executionId];
+                const requestedModel = turnSnapshot?.requestedModel;
                 const verifiedModel = turnSnapshot?.reportedModel;
                 const fallbackRequestedModel =
-                  verifiedModel === undefined ? turnSnapshot?.requestedModel : undefined;
+                  verifiedModel === undefined ? requestedModel : undefined;
                 const displayModel = verifiedModel ?? fallbackRequestedModel;
+                const modelMismatch =
+                  verifiedModel !== undefined &&
+                  requestedModel !== undefined &&
+                  requestedModel.modelId !== verifiedModel.modelId;
+                const modelBadgeClass =
+                  verifiedModel === undefined
+                    ? 'is-unverified'
+                    : modelMismatch
+                      ? 'is-mismatch'
+                      : 'is-verified';
                 return (
                 <article className="turn turn--assistant" aria-label="助手回复">
                   <div className="assistant-body">
@@ -1907,10 +1919,32 @@ function ChatMessages({
                           : turnRole?.name ?? '已记录智能体'}
                       </span>
                       {displayModel ? (
-                        <span className="assistant-role__model">
-                          {displayModel.providerId} / {displayModel.modelId}
-                          {displayModel.variant ? ` · ${displayModel.variant}` : ''}
-                          {fallbackRequestedModel !== undefined ? ' · 请求值（未核验）' : ''}
+                        <span
+                          className={`assistant-role__model ${modelBadgeClass}`}
+                          title={
+                            verifiedModel === undefined
+                              ? '仅记录请求值，尚未由底层协议核验'
+                              : modelMismatch
+                                ? '底层协议回传模型与请求不一致'
+                                : '底层协议实测回传模型'
+                          }
+                        >
+                          {verifiedModel !== undefined ? (
+                            modelMismatch ? (
+                              <AlertTriangle size={11} aria-hidden="true" />
+                            ) : (
+                              <Check size={11} aria-hidden="true" />
+                            )
+                          ) : null}
+                          <span>
+                            {displayModel.providerId} / {displayModel.modelId}
+                            {displayModel.variant ? ` · ${displayModel.variant}` : ''}
+                            {fallbackRequestedModel !== undefined
+                              ? ' · 请求值（未核验）'
+                              : modelMismatch && requestedModel !== undefined
+                                ? ` · 请求 ${requestedModel.modelId}`
+                                : ''}
+                          </span>
                         </span>
                       ) : null}
                     </p>

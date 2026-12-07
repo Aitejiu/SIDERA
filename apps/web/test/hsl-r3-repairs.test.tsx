@@ -137,7 +137,7 @@ describe('HSL-R3 runtime terminology', () => {
     const { unmount } = render(
       <RuntimeWorkspacePane runtime={runtime} configs={[config]} headingLevel="h2" />
     );
-    const summary = screen.getByRole('button', { name: /诊断与安装能力/ });
+    const summary = screen.getByRole('tab', { name: /诊断与能力/ });
     expect(summary).not.toHaveTextContent('个运行配置');
     await user.click(summary);
     expect(screen.queryByRole('heading', { name: '关联环境记录' })).not.toBeInTheDocument();
@@ -151,7 +151,7 @@ describe('HSL-R3 runtime terminology', () => {
         onOpenRuntimeConfig={() => undefined}
       />
     );
-    await user.click(screen.getByRole('button', { name: /诊断与安装能力/ }));
+    await user.click(screen.getByRole('tab', { name: /诊断与能力/ }));
     expect(screen.getByRole('heading', { name: '关联环境记录' })).toBeVisible();
     expect(screen.getByText('环境记录 Alpha')).toBeVisible();
   });

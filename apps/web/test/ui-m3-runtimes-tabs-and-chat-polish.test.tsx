@@ -1,0 +1,607 @@
+// @vitest-environment jsdom
+import '@testing-library/jest-dom/vitest';
+
+import { cleanup, render, screen, waitFor, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+import type {
+  ChatRecord,
+  ChatSummary,
+  ExecutionSnapshot,
+  ResourceSummary,
+  RoleSummary,
+  RuntimeConfigSummary,
+  RuntimeInstallation,
+  RuntimeNativeStatus,
+  RuntimeUsageSummaryWithRoles
+} from '../src/features/chat/types.js';
+
+const api = vi.hoisted(() => ({
+  runtimeKindUsage: vi.fn(),
+  nativeStatus: vi.fn(),
+  openRuntimeLogin: vi.fn(),
+  getChat: vi.fn(),
+  listInputs: vi.fn(),
+  getRecords: vi.fn(),
+  getProjectContext: vi.fn(),
+  getDirectorySuggestions: vi.fn(),
+  getExecution: vi.fn(),
+  getChatWorkspace: vi.fn(),
+  getChatWorkspaceTree: vi.fn(),
+  getResource: vi.fn(),
+  getSkillPackage: vi.fn(),
+  runLocalCommand: vi.fn(),
+  submitInput: vi.fn()
+}));
+
+vi.mock('../src/shared/api/client.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/shared/api/client.js')>();
+  return {
+    ...actual,
+    chatApi: {
+      ...actual.chatApi,
+      runtimeKindUsage: api.runtimeKindUsage,
+      nativeStatus: api.nativeStatus,
+      openRuntimeLogin: api.openRuntimeLogin,
+      getChat: api.getChat,
+      listInputs: api.listInputs,
+      getRecords: api.getRecords,
+      getProjectContext: api.getProjectContext,
+      getDirectorySuggestions: api.getDirectorySuggestions,
+      getExecution: api.getExecution,
+      getChatWorkspace: api.getChatWorkspace,
+      getChatWorkspaceTree: api.getChatWorkspaceTree,
+      getResource: api.getResource,
+      getSkillPackage: api.getSkillPackage,
+      runLocalCommand: api.runLocalCommand,
+      submitInput: api.submitInput
+    },
+    listAllInputs: (chatId: string, signal?: AbortSignal) =>
+      api.listInputs(chatId, 0, 200, signal),
+    listAllRecords: async (chatId: string, signal?: AbortSignal) => {
+      const page = await api.getRecords(chatId, 0, 200, signal);
+      return page.records;
+    }
+  };
+});
+
+class FakeEventSource {
+  readonly url: string;
+  close = vi.fn();
+  addEventListener = vi.fn();
+  removeEventListener = vi.fn();
+  constructor(url: string) {
+    this.url = url;
+  }
+}
+
+const { RuntimeWorkspacePane } = await import(
+  '../src/features/runtimes/RuntimeWorkspacePane.js'
+);
+const { ChatWorkspace } = await import('../src/features/chat/ChatWorkspace.js');
+const { WorkbenchSidebar } = await import('../src/app/WorkbenchSidebar.js');
+const { McpServerDialog } = await import('../src/features/roles/McpServerDialog.js');
+
+const runtimeId = '11111111-1111-4111-8111-111111111111';
+const roleId = '22222222-2222-4222-8222-222222222222';
+const chatId = '33333333-3333-4333-8333-333333333333';
+const executionId = '44444444-4444-4444-8444-444444444444';
+
+const capabilities: RuntimeInstallation['capabilities'] = {
+  version: { status: 'supported', reasonCode: 'version-probed', constraints: {} },
+  metadata: { status: 'supported', reasonCode: 'oar-native-metadata', constraints: {} },
+  session: { status: 'supported', reasonCode: 'oar-session', constraints: {} },
+  move: { status: 'unsupported', reasonCode: 'oar_resume_cwd_unsupported', constraints: {} },
+  execution: { status: 'supported', reasonCode: 'oar-execution', constraints: {} },
+  approvals: { status: 'unsupported', reasonCode: 'oar-approvals-unsupported', constraints: {} },
+  permissionModes: {
+    status: 'supported',
+    reasonCode: 'oar-permission-modes',
+    constraints: {}
+  },
+  manualCompaction: {
+    status: 'supported',
+    reasonCode: 'compaction_supported',
+    constraints: {}
+  },
+  resources: {
+    status: 'supported',
+    reasonCode: 'oar_mcp_transports',
+    constraints: { mcpTransports: ['stdio', 'http'] }
+  },
+  interactiveTerminal: {
+    status: 'unsupported',
+    reasonCode: 'protocol_adapter_no_pty',
+    constraints: {}
+  }
+};
+
+const runtime: RuntimeInstallation = {
+  runtimeId,
+  kind: 'opencode',
+  executablePath: '/usr/local/bin/opencode',
+  version: 'v2.4.3',
+  capabilities,
+  registeredAt: '2026-12-07T00:00:00.000Z'
+};
+
+const nativeStatus: RuntimeNativeStatus = {
+  runtimeId,
+  executablePath: runtime.executablePath,
+  executableVersion: runtime.version,
+  checkedAt: '2026-12-07T01:00:00.000Z',
+  models: Array.from({ length: 8 }, (_, index) => ({
+    providerId: 'opencode-go',
+    modelId: `model-${index + 1}`,
+    displayName: `Model ${index + 1}`,
+    isDefault: index === 0
+  })),
+  auth: { providerId: 'opencode-go', status: 'present' },
+  accountUsage: {
+    status: 'available',
+    plan: 'Pro',
+    windows: [
+      {
+        id: '5h',
+        label: '5 小时窗口',
+        usedRatio: 0.42,
+        usedPercent: 42,
+        resetsAt: '2026-12-07T05:00:00.000Z'
+      }
+    ]
+  },
+  loginAction: { available: true, label: '打开官方登录' }
+};
+
+const config: RuntimeConfigSummary = {
+  runtimeConfigId: '55555555-5555-4555-8555-555555555555',
+  name: '审查环境',
+  description: '',
+  runtimeId,
+  revision: 1,
+  createdAt: '2026-12-07T00:00:00.000Z',
+  updatedAt: '2026-12-07T00:00:00.000Z',
+  archived: false,
+  authSource: 'native_current',
+  credentialIds: [],
+  missing: [],
+  runnable: true,
+  model: { providerId: 'opencode-go', modelId: 'model-1' }
+};
+
+const role: RoleSummary = {
+  roleId,
+  name: '发布审查员',
+  description: '检查发布门禁与回归风险',
+  instructions: '',
+  avatar: 'emoji:🛡️:blue',
+  revision: 1,
+  createdAt: '2026-12-07T00:00:00.000Z',
+  updatedAt: '2026-12-07T00:00:00.000Z',
+  archived: false,
+  runtimeConfigId: config.runtimeConfigId,
+  resources: [],
+  missing: [],
+  runnable: true,
+  model: { providerId: 'opencode-go', modelId: 'model-1' }
+};
+
+const usage: RuntimeUsageSummaryWithRoles = {
+  contractVersion: 'workbench.v1',
+  runtimeId,
+  kind: 'opencode',
+  days: 30,
+  windowStart: '2026-11-07T00:00:00.000Z',
+  windowEnd: '2026-12-07T00:00:00.000Z',
+  activeExecutions: 1,
+  totals: {
+    executions: 12,
+    succeeded: 11,
+    failed: 1,
+    interrupted: 0,
+    running: 0,
+    successRate: 0.916,
+    inputTokens: 30000,
+    outputTokens: 12000,
+    reasoningTokens: 0,
+    cacheReadTokens: 7500,
+    cacheWriteTokens: 0,
+    totalTokens: 42000,
+    cacheHitRate: 0.2
+  },
+  daily: [
+    {
+      date: '2026-12-06',
+      executions: 12,
+      succeeded: 11,
+      failed: 1,
+      interrupted: 0,
+      inputTokens: 30000,
+      outputTokens: 12000,
+      reasoningTokens: 0,
+      cacheReadTokens: 7500,
+      cacheWriteTokens: 0,
+      totalTokens: 42000
+    }
+  ],
+  byScope: [],
+  byModel: [
+    {
+      providerId: 'opencode-go',
+      modelId: 'model-1',
+      executions: 12,
+      inputTokens: 30000,
+      outputTokens: 12000,
+      reasoningTokens: 0,
+      cacheReadTokens: 7500,
+      cacheWriteTokens: 0,
+      totalTokens: 42000
+    }
+  ],
+  linkedRoles: []
+};
+
+beforeEach(() => {
+  api.runtimeKindUsage.mockResolvedValue(usage);
+  api.nativeStatus.mockResolvedValue(nativeStatus);
+  api.openRuntimeLogin.mockResolvedValue({ status: 'opened' });
+  api.getChat.mockResolvedValue({
+    chatId,
+    roleId,
+    title: '模型核验对话',
+    directory: undefined,
+    status: 'active',
+    queuePaused: false,
+    settings: {},
+    revision: 1,
+    createdAt: '2026-12-07T00:00:00.000Z',
+    updatedAt: '2026-12-07T00:00:00.000Z'
+  });
+  api.getProjectContext.mockResolvedValue({ chatId, authorized: true });
+  api.getDirectorySuggestions.mockResolvedValue({
+    chatId,
+    scope: 'authorized-roots',
+    suggestions: []
+  });
+  api.getChatWorkspace.mockResolvedValue({
+    chatId,
+    status: 'no_directory',
+    workspaceDirectory: null,
+    directoryName: null,
+    projectContextAuthorized: false,
+    isGitRepo: false,
+    git: null
+  });
+  vi.stubGlobal('EventSource', FakeEventSource);
+  Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', {
+    configurable: true,
+    value: vi.fn()
+  });
+  Object.defineProperty(navigator, 'clipboard', {
+    configurable: true,
+    value: { writeText: vi.fn().mockResolvedValue(undefined) }
+  });
+});
+
+afterEach(() => {
+  cleanup();
+  vi.clearAllMocks();
+  vi.unstubAllGlobals();
+});
+
+describe('UI-M3 runtime three-tab workspace', () => {
+  it('opens on usage with quota and a sticky serving card, then exposes models and diagnostics directly', async () => {
+    const user = userEvent.setup();
+    const onCreate = vi.fn();
+    const onOpenRole = vi.fn();
+    render(
+      <RuntimeWorkspacePane
+        runtime={runtime}
+        cachedStatus={nativeStatus}
+        configs={[config]}
+        roles={[role]}
+        onCreateAgentForRuntime={onCreate}
+        onOpenRole={onOpenRole}
+      />
+    );
+
+    const tabs = screen.getByRole('tablist', { name: '运行时详情视图' });
+    expect(within(tabs).getByRole('tab', { name: '用量概览' })).toHaveAttribute(
+      'aria-selected',
+      'true'
+    );
+    expect(screen.getByRole('tab', { name: /账号与模型/ })).toBeVisible();
+    expect(screen.getByRole('tab', { name: /诊断与能力/ })).toBeVisible();
+    expect(await screen.findByText('5 小时窗口')).toBeVisible();
+    expect(screen.getByText('已用 42%')).toBeVisible();
+    expect(
+      within(await screen.findByLabelText('关键用量指标')).getByText('42.0K')
+    ).toBeVisible();
+    expect(screen.getByLabelText('使用此运行环境的智能体')).toBeVisible();
+    expect(within(screen.getByLabelText('使用此运行环境的智能体')).getByText('发布审查员')).toBeVisible();
+    await user.click(screen.getByRole('button', { name: '用此 CLI 新建智能体' }));
+    expect(onCreate).toHaveBeenCalledWith(runtimeId);
+    await user.click(screen.getByRole('button', { name: /发布审查员/ }));
+    expect(onOpenRole).toHaveBeenCalledWith(roleId);
+
+    await user.click(screen.getByRole('tab', { name: /账号与模型/ }));
+    expect(screen.getByRole('heading', { name: '本机账号与登录' })).toBeVisible();
+    expect(screen.getByText('打开官方登录')).toBeVisible();
+    expect(screen.getByRole('heading', { name: '可用模型列表' })).toBeVisible();
+    expect(screen.getByText('共 8 个模型')).toBeVisible();
+    const list = document.querySelector('.runtime-model-list');
+    expect(list).not.toBeNull();
+    expect(list).toHaveClass('runtime-model-list');
+    const search = screen.getByRole('searchbox', { name: '搜索模型' });
+    await user.type(search, 'Model 7');
+    expect(screen.getByText('匹配 1 / 8 个模型')).toBeVisible();
+    expect(screen.getByText('Model 7')).toBeVisible();
+    expect(screen.queryByText('Model 1')).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole('tab', { name: /诊断与能力/ }));
+    expect(screen.getByRole('heading', { name: '安装位置与来源' })).toBeVisible();
+    expect(screen.getByText('/usr/local/bin/opencode')).toBeVisible();
+    for (const label of [
+      '执行权限模式',
+      '上下文手动压缩',
+      '交互式终端',
+      '版本探测',
+      '元数据',
+      'Session',
+      '目录切换',
+      '执行',
+      '审批',
+      '技能与 MCP 资源'
+    ]) {
+      expect(screen.getByText(label)).toBeVisible();
+    }
+    expect(screen.queryByText('能力项')).not.toBeInTheDocument();
+    expect(screen.queryByText('原因未确认')).not.toBeInTheDocument();
+  });
+});
+
+describe('UI-M3 chat model verification badge', () => {
+  const assistantRecords: readonly ChatRecord[] = [
+    {
+      chatId,
+      sequence: 1,
+      kind: 'input.accepted',
+      executionId,
+      data: {
+        inputId: 'input-1',
+        text: '核验模型',
+        responsibleRole: { roleId, roleRevision: 1, runtimeId }
+      },
+      createdAt: '2026-12-07T00:00:00.000Z'
+    },
+    {
+      chatId,
+      sequence: 2,
+      kind: 'assistant',
+      executionId,
+      data: { text: '完成' },
+      createdAt: '2026-12-07T00:00:01.000Z'
+    },
+    {
+      chatId,
+      sequence: 3,
+      kind: 'terminal',
+      executionId,
+      data: { outcome: 'completed' },
+      createdAt: '2026-12-07T00:00:02.000Z'
+    }
+  ];
+
+  function chat(): ChatSummary {
+    return {
+      chatId,
+      roleId,
+      title: '模型核验对话',
+      directory: undefined,
+      status: 'active',
+      queuePaused: false,
+      settings: {},
+      revision: 1,
+      createdAt: '2026-12-07T00:00:00.000Z',
+      updatedAt: '2026-12-07T00:00:00.000Z'
+    };
+  }
+
+  function snapshot(overrides: Partial<ExecutionSnapshot>): ExecutionSnapshot {
+    return {
+      executionId,
+      runtimeId,
+      state: 'completed',
+      outcome: 'completed',
+      requestedModel: { providerId: 'opencode-go', modelId: 'deepseek-v4.1-flash' },
+      events: [],
+      startedAt: '2026-12-07T00:00:00.000Z',
+      updatedAt: '2026-12-07T00:00:02.000Z',
+      ...overrides
+    };
+  }
+
+  function renderWorkspace() {
+    api.listInputs.mockResolvedValue([
+      {
+        inputId: 'input-1',
+        chatId,
+        kind: 'message',
+        text: '核验模型',
+        status: 'succeeded',
+        queueOrder: 1,
+        revision: 1,
+        executionId,
+        responsibleRole: { roleId, roleRevision: 1, runtimeId },
+        createdAt: '2026-12-07T00:00:00.000Z',
+        updatedAt: '2026-12-07T00:00:02.000Z'
+      }
+    ]);
+    api.getRecords.mockResolvedValue({
+      records: assistantRecords,
+      nextSequence: 3,
+      hasMore: false
+    });
+    render(
+      <ChatWorkspace
+        chat={chat()}
+        role={role}
+        roles={[role]}
+        configs={[config]}
+        runtimes={[runtime]}
+        onChatChanged={() => undefined}
+        onArchive={async () => undefined}
+      />
+    );
+  }
+
+  it('renders an is-verified badge when the protocol-reported model matches the request', async () => {
+    api.getExecution.mockResolvedValue(
+      snapshot({
+        reportedModel: { providerId: 'opencode-go', modelId: 'deepseek-v4.1-flash' }
+      })
+    );
+    renderWorkspace();
+    await waitFor(() => {
+      expect(document.querySelector('.assistant-role__model.is-verified')).not.toBeNull();
+    });
+    expect(document.querySelector('.assistant-role__model')?.textContent).toBe(
+      'opencode-go / deepseek-v4.1-flash'
+    );
+    expect(document.querySelector('.assistant-role__model')).toHaveAttribute(
+      'title',
+      '底层协议实测回传模型'
+    );
+  });
+
+  it('renders an is-mismatch warning when the reported model differs from the request', async () => {
+    api.getExecution.mockResolvedValue(
+      snapshot({
+        requestedModel: { providerId: 'opencode-go', modelId: 'requested-model' },
+        reportedModel: { providerId: 'opencode-go', modelId: 'reported-model', variant: 'low' }
+      })
+    );
+    renderWorkspace();
+    await waitFor(() => {
+      expect(document.querySelector('.assistant-role__model.is-mismatch')).not.toBeNull();
+    });
+    expect(document.querySelector('.assistant-role__model')?.textContent).toBe(
+      'opencode-go / reported-model · low · 请求 requested-model'
+    );
+    expect(document.querySelector('.assistant-role__model')).toHaveAttribute(
+      'title',
+      '底层协议回传模型与请求不一致'
+    );
+  });
+
+  it('keeps the dashed unverified badge when only the requested model is known', async () => {
+    api.getExecution.mockResolvedValue(snapshot({}));
+    renderWorkspace();
+    await waitFor(() => {
+      expect(document.querySelector('.assistant-role__model.is-unverified')).not.toBeNull();
+    });
+    expect(document.querySelector('.assistant-role__model')?.textContent).toBe(
+      'opencode-go / deepseek-v4.1-flash · 请求值（未核验）'
+    );
+  });
+});
+
+describe('UI-M3 IM-style sidebar rows', () => {
+  const chatSummary: ChatSummary = {
+    chatId,
+    roleId,
+    title: '发布门禁复核',
+    directory: '/repo/app',
+    status: 'active',
+    queuePaused: false,
+    settings: {},
+    revision: 1,
+    createdAt: '2026-12-07T00:00:00.000Z',
+    updatedAt: '2026-12-07T01:30:00.000Z'
+  };
+
+  it('puts a 26px agent avatar and the agent name on project and recent rows', async () => {
+    const { container, rerender } = render(
+      <WorkbenchSidebar
+        active="chats"
+        chats={[chatSummary]}
+        roles={[role]}
+        configs={[config]}
+        runtimes={[runtime]}
+        workspaceByChatId={{
+          [chatId]: {
+            chatId,
+            status: 'ready',
+            workspaceDirectory: '/repo/app',
+            directoryName: 'app',
+            projectContextAuthorized: true,
+            isGitRepo: true,
+            git: null
+          }
+        }}
+        onOpenChats={() => undefined}
+        onOpenRoles={() => undefined}
+        onOpenSkills={() => undefined}
+        onOpenRuntimes={() => undefined}
+        onOpenConnections={() => undefined}
+      />
+    );
+
+    const projectRow = container.querySelector('.workbench-project-row');
+    expect(projectRow).not.toBeNull();
+    const projectAvatar = projectRow!.querySelector('.workbench-project-row__avatar .actor-avatar');
+    expect(projectAvatar).not.toBeNull();
+    expect(projectAvatar).toHaveStyle({ width: '26px', height: '26px' });
+    expect(within(projectRow as HTMLElement).getByText('发布审查员')).toBeVisible();
+
+    rerender(
+      <WorkbenchSidebar
+        active="chats"
+        chats={[chatSummary]}
+        roles={[role]}
+        configs={[config]}
+        runtimes={[runtime]}
+        workspaceByChatId={{
+          [chatId]: {
+            chatId,
+            status: 'ready',
+            workspaceDirectory: '/repo/app',
+            directoryName: 'app',
+            projectContextAuthorized: true,
+            isGitRepo: true,
+            git: null
+          }
+        }}
+        grouping="recent"
+        onOpenChats={() => undefined}
+        onOpenRoles={() => undefined}
+        onOpenSkills={() => undefined}
+        onOpenRuntimes={() => undefined}
+        onOpenConnections={() => undefined}
+      />
+    );
+    const recentRow = container.querySelector('.workbench-recent-row');
+    expect(recentRow).not.toBeNull();
+    const recentAvatar = recentRow!.querySelector('.workbench-recent-row__avatar .actor-avatar');
+    expect(recentAvatar).not.toBeNull();
+    expect(recentAvatar).toHaveStyle({ width: '26px', height: '26px' });
+    expect(within(recentRow as HTMLElement).getByText('发布审查员')).toBeVisible();
+  });
+});
+
+describe('UI-M3 MCP dialog polish', () => {
+  it('labels the transport segmented control and removes the stray Chinese space', () => {
+    render(
+      <McpServerDialog
+        credentials={[]}
+        onClose={() => undefined}
+        onSaved={() => undefined}
+      />
+    );
+    expect(screen.getByText('传输协议')).toBeVisible();
+    expect(screen.getByRole('group', { name: '传输方式' })).toBeVisible();
+    expect(screen.getByText('没有环境变量。')).toBeVisible();
+    expect(screen.queryByText('没有 环境变量。')).not.toBeInTheDocument();
+  });
+});

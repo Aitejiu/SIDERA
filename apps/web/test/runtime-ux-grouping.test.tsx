@@ -385,7 +385,7 @@ describe('RUX-2 /runtimes native-only usage, zero raw paths, collapsed diagnosti
     expect(onSetPreferred).toHaveBeenCalledWith('opencode', opencodeDesktopOld.runtimeId);
 
     // Expanding collapsed diagnostics reveals full path + copy button, never ModelInspectionCard
-    await user.click(screen.getByRole('button', { name: /诊断与安装能力/ }));
+    await user.click(screen.getByRole('tab', { name: /诊断与能力/ }));
     expect(screen.getByText('/Applications/OpenCode.app/Contents/MacOS/opencode')).toBeVisible();
     expect(screen.getByRole('button', { name: '复制路径' })).toBeVisible();
     expect(screen.queryByPlaceholderText('/absolute/project/path')).not.toBeInTheDocument();

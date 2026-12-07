@@ -715,26 +715,27 @@ describe('NCS-M2 runtimes studio', () => {
     );
     expect(screen.getByLabelText('已就绪')).toBeVisible();
     expect(screen.getByText('1 个智能体')).toBeVisible();
-    expect(screen.getByText('使用此运行环境的智能体')).toBeVisible();
+    expect(screen.getByLabelText('使用此运行环境的智能体')).toBeVisible();
     expect(screen.getByText('工作室智能体')).toBeVisible();
     await user.click(screen.getByRole('button', { name: /用此 CLI 新建智能体/ }));
     expect(onCreate).toHaveBeenCalledWith(runtimeId);
     await user.click(screen.getByRole('button', { name: /工作室智能体/ }));
     expect(onOpenRole).toHaveBeenCalledWith(roleId);
 
-    await user.click(screen.getByRole('button', { name: /诊断与安装能力/ }));
+    await user.click(screen.getByRole('tab', { name: /诊断与能力/ }));
     expect(screen.queryByRole('button', { name: '全部运行配置' })).not.toBeInTheDocument();
 
     await user.click(screen.getByRole('button', { name: '检查账号与配额' }));
-    expect(await screen.findByText('本机模型目录')).toBeVisible();
-    expect(screen.getByText('8 个模型')).toBeVisible();
+    await user.click(screen.getByRole('tab', { name: /账号与模型/ }));
+    expect(await screen.findByRole('heading', { name: '可用模型列表' })).toBeVisible();
+    expect(screen.getByText('共 8 个模型')).toBeVisible();
     const search = screen.getByRole('searchbox', { name: '搜索模型' });
     await user.type(search, 'Model 7');
     expect(screen.getByText('Model 7')).toBeVisible();
     expect(screen.queryByText('Model 1')).not.toBeInTheDocument();
   });
 
-  it('does not fabricate an empty linked-agent card when roles are omitted', async () => {
+  it('keeps the serving card empty when roles are omitted', async () => {
     render(
       <RuntimeWorkspacePane
         runtime={runtime}
@@ -743,8 +744,8 @@ describe('NCS-M2 runtimes studio', () => {
       />
     );
     await screen.findByRole('button', { name: '检查账号与配额' });
-    expect(screen.queryByText('使用此运行环境的智能体')).not.toBeInTheDocument();
-    expect(screen.queryByText(/还没有智能体绑定/)).not.toBeInTheDocument();
+    expect(screen.getByLabelText('使用此运行环境的智能体')).toBeVisible();
+    expect(screen.getByText(/还没有智能体绑定/)).toBeVisible();
   });
 
   it('renders custom actor avatars in the chat mini rail and agent-grouped sidebar', () => {

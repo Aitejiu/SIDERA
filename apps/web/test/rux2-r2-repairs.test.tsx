@@ -736,6 +736,7 @@ describe('RUX2-R1-07: collapsed login command path hiding', () => {
     );
 
     await user.click(screen.getByRole('button', { name: '检查账号与配额' }));
+    await user.click(screen.getByRole('tab', { name: /账号与模型/ }));
     await waitFor(() => expect(screen.getByRole('button', { name: '复制命令' })).toBeVisible());
 
     // Collapsed by default: zero raw executable path in DOM text!

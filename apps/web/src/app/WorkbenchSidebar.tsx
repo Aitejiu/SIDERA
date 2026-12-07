@@ -552,6 +552,11 @@ export function WorkbenchSidebar({
         ) : chat.currentExecutionState === 'failed' ? (
           <AlertCircle size={11} aria-label="执行失败" />
         ) : null}
+        {grouping !== 'by-agent' && role !== undefined ? (
+          <span className="workbench-project-row__agent-name" title={role.name}>
+            {role.name}
+          </span>
+        ) : null}
         {isWorktree ? (
           <span className="workbench-project-row__worktree">worktree</span>
         ) : null}
@@ -559,15 +564,6 @@ export function WorkbenchSidebar({
           <span className="workbench-project-row__branch" title={workspace?.git?.repoRoot}>
             <GitBranch size={10} aria-hidden="true" />
             {branch}
-          </span>
-        ) : null}
-        {role !== undefined ? (
-          <span
-            className="workbench-project-row__agent-mark"
-            title={role.name}
-            aria-label={role.name}
-          >
-            {renderRuntimeAvatar(role, 12)}
           </span>
         ) : null}
       </span>
@@ -586,6 +582,7 @@ export function WorkbenchSidebar({
         onClick={() => onSelectChat?.(chat)}
         title={chat.directory ? `${title} · ${chat.directory}` : title}
       >
+        <span className="workbench-project-row__avatar">{renderRuntimeAvatar(role, 26)}</span>
         <span className="workbench-project-row__body">
           <span className="workbench-project-row__title">{title}</span>
           {renderTaskMeta(chat, role)}
@@ -612,20 +609,19 @@ export function WorkbenchSidebar({
           onClick={() => onSelectChat?.(chat)}
           title={chat.directory ? `${title} · ${chat.directory}` : title}
         >
-          <span className="workbench-session-row__status">
-            {chat.currentExecutionState === 'running' ? (
-              <span className="workbench-session-dot" aria-label="生成中" />
-            ) : chat.queuePaused ? (
-              <Pause size={11} aria-label="队列已暂停" />
+          <span className="workbench-session-row__avatar">{renderRuntimeAvatar(role, 26)}</span>
+          <span className="workbench-session-row__body">
+            <span className="workbench-session-row__top">
+              <span className="workbench-session-row__title">{title}</span>
+              <time className="workbench-session-row__time tabular-nums" dateTime={chat.updatedAt}>
+                {updatedLabel(chat.updatedAt)}
+              </time>
+            </span>
+            {renderTaskMeta(chat, role)}
+            {dirLabel ? (
+              <span className="workbench-session-row__dir">{dirLabel}</span>
             ) : null}
           </span>
-          <span className="workbench-session-row__title">{title}</span>
-          {dirLabel ? (
-            <span className="workbench-session-row__dir">{dirLabel}</span>
-          ) : null}
-          <time className="workbench-session-row__time tabular-nums" dateTime={chat.updatedAt}>
-            {updatedLabel(chat.updatedAt)}
-          </time>
         </button>
       );
     }
@@ -639,7 +635,7 @@ export function WorkbenchSidebar({
         onClick={() => onSelectChat?.(chat)}
         title={chat.directory ? `${title} · ${chat.directory}` : title}
       >
-        {renderRuntimeAvatar(role, 14)}
+        <span className="workbench-recent-row__avatar">{renderRuntimeAvatar(role, 26)}</span>
         <span className="workbench-recent-row__body">
           <span className="workbench-recent-row__top">
             <strong>{title}</strong>
@@ -652,6 +648,8 @@ export function WorkbenchSidebar({
               <span className="workbench-session-dot" aria-label="生成中" />
             ) : chat.queuePaused ? (
               <Pause size={11} aria-label="队列已暂停" />
+            ) : chat.currentExecutionState === 'failed' ? (
+              <AlertCircle size={11} aria-label="执行失败" />
             ) : null}
             <span>{role?.name ?? '未识别智能体'}</span>
             {dirLabel ? <span className="workbench-recent-row__dir">{dirLabel}</span> : null}

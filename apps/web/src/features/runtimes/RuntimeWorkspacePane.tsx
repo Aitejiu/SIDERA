@@ -1,7 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  ChevronDown,
-  ChevronRight,
   Copy,
   ExternalLink,
   KeyRound,
@@ -32,6 +30,8 @@ import {
   runtimeDisplayName
 } from './runtimeCatalog.js';
 import { RuntimeUsageDashboard } from './RuntimeUsageDashboard.js';
+
+type RuntimeWorkspaceTab = 'usage' | 'models' | 'diagnostics';
 
 interface RuntimeWorkspacePaneProps {
   readonly runtime: RuntimeInstallation;
@@ -75,6 +75,8 @@ function capabilityLabel(key: string): string {
     move: '目录切换',
     execution: '执行',
     approvals: '审批',
+    permissionModes: '执行权限模式',
+    manualCompaction: '上下文手动压缩',
     model_metadata: '模型元数据',
     managed_permissions: '受管权限',
     skills: 'Skills',
@@ -82,9 +84,9 @@ function capabilityLabel(key: string): string {
     memory: '记忆',
     attachments: '附件',
     resources: '技能与 MCP 资源',
-    interactiveTerminal: '受管交互终端'
+    interactiveTerminal: '交互式终端'
   };
-  return labels[key] ?? '能力项';
+  return labels[key] ?? key;
 }
 
 function capabilityReason(reason: string): string {
@@ -99,6 +101,15 @@ function capabilityReason(reason: string): string {
     oar_cross_cwd_resume: '支持跨目录原生会话续接',
     oar_resume_cwd_unsupported: '仅支持原目录会话续接',
     oar_noninteractive_permissions: '非交互无人值守权限策略',
+    'oar-permission-modes': '支持多档执行权限策略',
+    oar_permission_modes: '支持多档执行权限策略',
+    'oar-permission-modes-unsupported': '不支持多档权限切换',
+    compaction_unsupported: '暂未提供结构化上下文压缩回执',
+    'oar-compaction': '支持手动上下文压缩',
+    'oar-manual-compaction': '支持手动上下文压缩',
+    compaction_supported: '支持手动上下文压缩',
+    codex_interactive_herdr_core: '已接入 Herdr Core 交互终端',
+    'oar-approvals-unsupported': '非交互无人值守权限策略',
     oar_mcp_transports: '支持托管 MCP 与按需技能挂载',
     oar_mcp_transports_unsupported: '不支持托管 MCP 传输协议',
     interactive_terminal_supported: '已接入隔离交互终端',
@@ -110,7 +121,7 @@ function capabilityReason(reason: string): string {
     pending: '待核对'
   };
   if (reason.endsWith('_version_unsupported')) return '当前安装版本低于最低要求';
-  return labels[reason] ?? '原因未确认';
+  return labels[reason] ?? (reason === '' ? '未提供原因' : reason);
 }
 
 function authStatusLabel(status: string | undefined): {
@@ -133,6 +144,12 @@ function authStatusLabel(status: string | undefined): {
   }
 }
 
+function quotaTone(percent: number): string {
+  if (percent >= 90) return ' runtime-quota-bar__fill--danger';
+  if (percent >= 75) return ' runtime-quota-bar__fill--warn';
+  return '';
+}
+
 export function RuntimeWorkspacePane({
   runtime,
   cachedStatus,
@@ -141,7 +158,7 @@ export function RuntimeWorkspacePane({
   settingPreferred = false,
   configs,
   credentials = [],
-  roles,
+  roles = [],
   headingLevel = 'h2',
   onSelectRuntime,
   onSetPreferredRuntime,
@@ -162,7 +179,7 @@ export function RuntimeWorkspacePane({
   const [localPreferBusy, setLocalPreferBusy] = useState(false);
   const [preferError, setPreferError] = useState<string | null>(null);
   const [pathCopied, setPathCopied] = useState(false);
-  const [detailsOpen, setDetailsOpen] = useState(false);
+  const [activeTab, setActiveTab] = useState<RuntimeWorkspaceTab>('usage');
   const [modelQuery, setModelQuery] = useState('');
   const authRequestSeq = useRef(0);
   const loginActionSeq = useRef(0);
@@ -199,6 +216,7 @@ export function RuntimeWorkspacePane({
     setShowLoginCommand(false);
     setPreferError(null);
     setPathCopied(false);
+    setActiveTab('usage');
     setModelQuery('');
   }, [runtime.runtimeId]);
 
@@ -371,7 +389,7 @@ export function RuntimeWorkspacePane({
     const runtimeById = new Map(
       [runtime, ...sameKindRuntimes].map((item) => [item.runtimeId, item] as const)
     );
-    return (roles ?? [])
+    return roles
       .filter((role) => !role.archived)
       .map((role) => {
         const config = role.runtimeConfigId === undefined
@@ -416,28 +434,44 @@ export function RuntimeWorkspacePane({
   const isPreferred = runtime.runtimeId === resolvedPreferredId;
   const externalCredRuntime = isExternalCredentialRuntime(runtime.kind);
   const Heading = headingLevel;
+  const modelCount = authStatus?.models.length ?? 0;
+  const accountLabel = authStatusLabel(authStatus?.auth?.status);
+  const quota = authStatus?.accountUsage;
+  const accountUsageAvailable =
+    quota !== undefined && quota.status === 'available';
+  const hasModelQuery = modelQuery.trim() !== '';
+
+  const tabs: readonly {
+    readonly key: RuntimeWorkspaceTab;
+    readonly label: string;
+    readonly count?: number;
+  }[] = [
+    { key: 'usage', label: '用量概览' },
+    { key: 'models', label: '账号与模型', ...(modelCount > 0 ? { count: modelCount } : {}) },
+    { key: 'diagnostics', label: '诊断与能力', ...(capabilityEntries.length > 0 ? { count: capabilityEntries.length } : {}) }
+  ];
 
   return (
-    <div className="runtimes-stage__inner">
-      {/* Layer 1: Clean Hero & Explicit Account/Quota Check */}
-      <section className="editorial-sheet" aria-label="运行时概览">
-        <div className="editorial-sheet__section">
+    <div className="runtimes-stage__inner runtime-workspace">
+      <section className="editorial-sheet runtime-hero-sheet" aria-label="运行时概览">
+        <div className="editorial-sheet__section runtime-hero-sheet__section">
           <div className="runtime-hero">
             <div className="runtime-hero__identity">
-              <RuntimeBrandIcon kind={runtime.kind} brand={runtime.brand} size={28} />
+              <RuntimeBrandIcon kind={runtime.kind} brand={runtime.brand} size={30} />
               <div className="runtime-hero__text">
                 <div className="runtime-hero__titleline">
                   <Heading id={headingLevel === 'h1' ? 'runtime-title' : undefined}>
                     {titleText}
                   </Heading>
                   <span className="runtime-hero__origin">{origin.label}</span>
-                  {isPreferred ? (
-                    <span className="runtime-hero__origin">首选版本</span>
-                  ) : null}
+                  {isPreferred ? <span className="runtime-hero__origin">首选版本</span> : null}
                   {runtime.suggestedMinVersion ? (
                     <span className="config-badge tabular-nums">
                       建议 ≥ {runtime.suggestedMinVersion}
                     </span>
+                  ) : null}
+                  {authStatus !== null ? (
+                    <StatusBadge tone={accountLabel.tone}>{accountLabel.label}</StatusBadge>
                   ) : null}
                 </div>
               </div>
@@ -532,198 +566,458 @@ export function RuntimeWorkspacePane({
               />
             </div>
           ) : null}
+        </div>
+      </section>
 
-          {authStatus !== null ? (
-            <div className="runtime-auth-panel" aria-label="本机账号与订阅配额">
-              <div className="runtime-auth-summary">
-                <div className="runtime-auth-summary__facts">
-                  <StatusBadge tone={authStatusLabel(authStatus.auth?.status).tone}>
-                    {authStatusLabel(authStatus.auth?.status).label}
-                  </StatusBadge>
-                  {authStatus.auth?.providerId ? (
-                    <span className="config-mono">Provider: {authStatus.auth.providerId}</span>
-                  ) : null}
-                  {authStatus.accountUsage?.plan ? (
-                    <span>套餐：{authStatus.accountUsage.plan}</span>
-                  ) : null}
-                  {authStatus.accountUsage?.rateLimited ? (
-                    <StatusBadge tone="blocked">当前已触发限流</StatusBadge>
-                  ) : null}
-                  <span>
-                    检测于 {formatTimestampSafe(authStatus.checkedAt) ?? authStatus.checkedAt}
-                  </span>
-                </div>
-
-                {authStatus.loginAction?.available ? (
-                  <button
-                    type="button"
-                    className="quiet-button"
-                    onClick={() => void launchNativeLogin()}
-                    disabled={loginBusy}
-                  >
-                    <KeyRound size={13} aria-hidden="true" />
-                    {loginBusy ? '正在打开…' : authStatus.loginAction.label ?? '打开官方登录'}
-                  </button>
+      <div className="runtime-detail-layout">
+        <div className="runtime-detail-main">
+          <div className="runtime-tabs" role="tablist" aria-label="运行时详情视图">
+            {tabs.map((tab) => (
+              <button
+                key={tab.key}
+                type="button"
+                role="tab"
+                id={`runtime-tab-${tab.key}`}
+                aria-selected={activeTab === tab.key}
+                aria-controls={`runtime-panel-${tab.key}`}
+                className={`runtime-tab${activeTab === tab.key ? ' is-active' : ''}`}
+                onClick={() => setActiveTab(tab.key)}
+              >
+                <span>{tab.label}</span>
+                {tab.count !== undefined ? (
+                  <span className="runtime-tab__count tabular-nums">{tab.count}</span>
                 ) : null}
-              </div>
+              </button>
+            ))}
+          </div>
 
-              {externalCredRuntime && !authStatus.loginAction?.available ? (
-                <p className="config-muted-block" role="status">
-                  {displayName} 通过外部环境变量提供凭据
-                  {authStatus.auth?.requiredEnvKey
-                    ? `（需要环境变量 ${authStatus.auth.requiredEnvKey}）`
-                    : ''}
-                  ，无需交互式登录向导。
-                </p>
-              ) : null}
-
-              {authStatus.accountUsage ? (
-                authStatus.accountUsage.status === 'available' ? (
-                  <>
-                    {authStatus.accountUsage.windows.length > 0 ? (
-                      <div className="runtime-quota-grid">
-                        {authStatus.accountUsage.windows.map((win, index) => {
-                          const pct = Math.max(0, Math.min(100, Math.round(win.usedPercent)));
-                          const fillTone =
-                            pct >= 90
-                              ? ' runtime-quota-bar__fill--danger'
-                              : pct >= 75
-                                ? ' runtime-quota-bar__fill--warn'
-                                : '';
-                          const resetsText = formatTimestampSafe(win.resetsAt);
-                          return (
-                            <div
-                              className="runtime-quota-item"
-                              key={win.id ?? `${win.label}-${index}`}
-                            >
-                              <div className="runtime-quota-item__head">
-                                <strong>{win.label}</strong>
-                                <span>已用 {pct}%</span>
-                              </div>
-                              <div className="runtime-quota-bar" aria-hidden="true">
+          {activeTab === 'usage' ? (
+            <div
+              className="runtime-tab-panel"
+              role="tabpanel"
+              id="runtime-panel-usage"
+              aria-labelledby="runtime-tab-usage"
+            >
+              {quota !== undefined ? (
+                <section className="editorial-sheet runtime-quota-overview" aria-label="账号配额概览">
+                  <div className="editorial-sheet__section">
+                    <div className="editorial-sheet__header runtime-quota-overview__header">
+                      <div>
+                        <h2>账号配额概览</h2>
+                        <p>
+                          {quota.plan ? `当前套餐：${quota.plan}。` : ''}
+                          实时进度来自本机 CLI 官方账号接口；不会推测未返回的窗口。
+                        </p>
+                      </div>
+                      <StatusBadge tone={accountUsageAvailable ? 'complete' : 'neutral'}>
+                        {accountUsageAvailable ? '实时配额' : '配额不可用'}
+                      </StatusBadge>
+                    </div>
+                    {accountUsageAvailable ? (
+                      <>
+                        {quota.windows.length > 0 ? (
+                          <div className="runtime-quota-grid">
+                            {quota.windows.map((win, index) => {
+                              const pct = Math.max(0, Math.min(100, Math.round(win.usedPercent)));
+                              const resetsText = formatTimestampSafe(win.resetsAt);
+                              return (
                                 <div
-                                  className={`runtime-quota-bar__fill${fillTone}`}
-                                  style={{ width: `${pct}%` }}
-                                />
-                              </div>
-                              {resetsText ? (
-                                <span className="runtime-quota-item__meta">
-                                  重置于 {resetsText}
-                                </span>
-                              ) : null}
-                            </div>
-                          );
-                        })}
-                      </div>
-                    ) : null}
-                    {authStatus.accountUsage.credits?.available ? (
-                      <p className="config-muted-block">
-                        额度余额：
-                        {authStatus.accountUsage.credits.unlimited
-                          ? '无上限'
-                          : authStatus.accountUsage.credits.balance ?? '可用'}
+                                  className="runtime-quota-item"
+                                  key={win.id ?? `${win.label}-${index}`}
+                                >
+                                  <div className="runtime-quota-item__head">
+                                    <strong>{win.label}</strong>
+                                    <span>已用 {pct}%</span>
+                                  </div>
+                                  <div className="runtime-quota-bar" aria-hidden="true">
+                                    <div
+                                      className={`runtime-quota-bar__fill${quotaTone(pct)}`}
+                                      style={{ width: `${pct}%` }}
+                                    />
+                                  </div>
+                                  {resetsText ? (
+                                    <span className="runtime-quota-item__meta">
+                                      重置于 {resetsText}
+                                    </span>
+                                  ) : null}
+                                </div>
+                              );
+                            })}
+                          </div>
+                        ) : (
+                          <p className="config-muted-block" role="status">
+                            账号接口暂未返回可展示的配额窗口。
+                          </p>
+                        )}
+                        {quota.credits?.available ? (
+                          <p className="config-muted-block">
+                            额度余额：
+                            {quota.credits.unlimited
+                              ? '无上限'
+                              : quota.credits.balance ?? '可用'}
+                          </p>
+                        ) : null}
+                      </>
+                    ) : (
+                      <p className="config-muted-block" role="status">
+                        {quota.status === 'reauth_required'
+                          ? '需要重新登录本机 CLI 后再查询。'
+                          : quota.status === 'unsupported'
+                            ? '该运行时不提供官方配额查询接口。'
+                            : '暂未能读取官方配额窗口。'}
                       </p>
-                    ) : null}
-                  </>
-                ) : (
-                  <p className="config-muted-block" role="status">
-                    订阅配额窗口：
-                    {authStatus.accountUsage.status === 'reauth_required'
-                      ? '需要重新登录本机 CLI 后再查询。'
-                      : authStatus.accountUsage.status === 'unsupported'
-                        ? '该运行时不提供官方配额查询接口。'
-                        : '暂未能读取官方配额窗口。'}
-                  </p>
-                )
+                    )}
+                  </div>
+                </section>
               ) : null}
+              <RuntimeUsageDashboard
+                kind={runtime.kind}
+                preferredRuntimeId={resolvedPreferredId}
+                {...(onOpenRole === undefined ? {} : { onOpenRole })}
+              />
+            </div>
+          ) : null}
 
-              {authStatus.login?.display ? (
-                <div className="runtime-login-command">
-                  <div>
-                    <span>
-                      可在终端运行 {displayName} 官方登录命令，或点击右侧直接复制完整命令。
-                    </span>
-                    {authStatus.login.hint ? (
-                      <div style={{ fontSize: 11, color: 'var(--muted)', marginTop: 2 }}>
-                        {authStatus.login.hint}
-                      </div>
+          {activeTab === 'models' ? (
+            <div
+              className="runtime-tab-panel"
+              role="tabpanel"
+              id="runtime-panel-models"
+              aria-labelledby="runtime-tab-models"
+            >
+              <section className="editorial-sheet" aria-label="本机账号与登录">
+                <div className="editorial-sheet__section">
+                  <div className="editorial-sheet__header">
+                    <div>
+                      <h2>本机账号与登录</h2>
+                      <p>展示本机 CLI 官方账号状态与登录入口；凭据只在本机处理。</p>
+                    </div>
+                    {authStatus !== null ? (
+                      <StatusBadge tone={accountLabel.tone}>{accountLabel.label}</StatusBadge>
                     ) : null}
-                    <div style={{ marginTop: 6 }}>
+                  </div>
+
+                  {authStatus === null ? (
+                    <div className="runtime-account-guide">
+                      <p className="config-muted-block">
+                        尚未检查账号与模型目录。点击下方按钮读取本机 CLI 的真实登录状态、套餐与可用模型。
+                      </p>
                       <button
                         type="button"
-                        className="config-link"
-                        aria-expanded={showLoginCommand}
-                        onClick={() => setShowLoginCommand((open) => !open)}
+                        className="quiet-button"
+                        onClick={() => void checkAuthAndQuota()}
+                        disabled={authLoading}
                       >
-                        {showLoginCommand ? '收起完整登录命令' : '查看完整登录命令'}
+                        <ShieldCheck size={13} aria-hidden="true" />
+                        {authLoading ? '检查中…' : '检查账号与模型目录'}
                       </button>
-                      {showLoginCommand ? (
-                        <div style={{ marginTop: 6 }}>
-                          <code>{authStatus.login.display}</code>
+                    </div>
+                  ) : (
+                    <>
+                      <div className="runtime-auth-summary">
+                        <div className="runtime-auth-summary__facts">
+                          {authStatus.auth?.providerId ? (
+                            <span className="config-mono">
+                              Provider: {authStatus.auth.providerId}
+                            </span>
+                          ) : null}
+                          {authStatus.accountUsage?.plan ? (
+                            <span>套餐：{authStatus.accountUsage.plan}</span>
+                          ) : null}
+                          {authStatus.accountUsage?.rateLimited ? (
+                            <StatusBadge tone="blocked">当前已触发限流</StatusBadge>
+                          ) : null}
+                          <span>
+                            检测于{' '}
+                            {formatTimestampSafe(authStatus.checkedAt) ?? authStatus.checkedAt}
+                          </span>
+                        </div>
+                        {authStatus.loginAction?.available ? (
+                          <button
+                            type="button"
+                            className="quiet-button"
+                            onClick={() => void launchNativeLogin()}
+                            disabled={loginBusy}
+                          >
+                            <KeyRound size={13} aria-hidden="true" />
+                            {loginBusy
+                              ? '正在打开…'
+                              : authStatus.loginAction.label ?? '打开官方登录'}
+                          </button>
+                        ) : null}
+                      </div>
+
+                      {externalCredRuntime && !authStatus.loginAction?.available ? (
+                        <p className="config-muted-block" role="status">
+                          {displayName} 通过外部环境变量提供凭据
+                          {authStatus.auth?.requiredEnvKey
+                            ? `（需要环境变量 ${authStatus.auth.requiredEnvKey}）`
+                            : ''}
+                          ，无需交互式登录向导。
+                        </p>
+                      ) : null}
+
+                      {authStatus.login?.display ? (
+                        <div className="runtime-login-command">
+                          <div>
+                            <span>
+                              可在终端运行 {displayName} 官方登录命令，或点击右侧直接复制完整命令。
+                            </span>
+                            {authStatus.login.hint ? (
+                              <div className="runtime-login-command__hint">
+                                {authStatus.login.hint}
+                              </div>
+                            ) : null}
+                            <div className="runtime-login-command__toggle">
+                              <button
+                                type="button"
+                                className="config-link"
+                                aria-expanded={showLoginCommand}
+                                onClick={() => setShowLoginCommand((open) => !open)}
+                              >
+                                {showLoginCommand ? '收起完整登录命令' : '查看完整登录命令'}
+                              </button>
+                              {showLoginCommand ? (
+                                <div className="runtime-login-command__code">
+                                  <code>{authStatus.login.display}</code>
+                                </div>
+                              ) : null}
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            className="quiet-button"
+                            onClick={() => void copyCommand(authStatus.login!.display)}
+                          >
+                            <Copy size={12} aria-hidden="true" />
+                            复制命令
+                          </button>
                         </div>
                       ) : null}
+
+                      {loginNotice ? (
+                        <p className="config-muted-block" role="status">
+                          {loginNotice}
+                        </p>
+                      ) : null}
+                    </>
+                  )}
+                </div>
+              </section>
+
+              <section className="editorial-sheet runtime-models-sheet" aria-label="可用模型列表">
+                <div className="editorial-sheet__section">
+                  <div className="editorial-sheet__header">
+                    <div>
+                      <h2>可用模型列表</h2>
+                      <p>来自当前 CLI 的官方模型目录；默认标记、推理档位与图像输入均按上报事实展示。</p>
+                    </div>
+                    <span className="config-section__hint tabular-nums">
+                      {hasModelQuery
+                        ? `匹配 ${filteredModels.length} / ${modelCount} 个模型`
+                        : `共 ${modelCount} 个模型`}
+                    </span>
+                  </div>
+                  {authStatus === null ? (
+                    <p className="config-muted-block" role="status">
+                      检查账号与模型目录后，这里会列出本机 CLI 上报的全部可用模型。
+                    </p>
+                  ) : (
+                    <>
+                      {modelCount > 5 ? (
+                        <label className="config-search runtime-model-search">
+                          <Search size={13} aria-hidden="true" />
+                          <input
+                            type="search"
+                            aria-label="搜索模型"
+                            placeholder="搜索模型或供应商…"
+                            value={modelQuery}
+                            onChange={(event) => setModelQuery(event.target.value)}
+                          />
+                        </label>
+                      ) : null}
+                      {filteredModels.length === 0 ? (
+                        <p className="config-muted-block" role="status">
+                          {modelCount === 0
+                            ? '当前运行环境还没有报告可用模型。'
+                            : '没有模型匹配当前搜索。'}
+                        </p>
+                      ) : (
+                        <ul className="runtime-model-list">
+                          {filteredModels.map((model) => (
+                            <li key={`${model.providerId}:${model.modelId}`}>
+                              <span className="runtime-model-list__identity">
+                                <strong>{model.displayName ?? model.modelId}</strong>
+                                <span className="config-mono">
+                                  {model.providerId} / {model.modelId}
+                                </span>
+                              </span>
+                              <span className="runtime-model-list__badges">
+                                {model.isDefault ? (
+                                  <StatusBadge tone="complete">默认</StatusBadge>
+                                ) : null}
+                                {model.efforts?.length ? (
+                                  <span className="runtime-model-efforts">
+                                    推理 {model.efforts.join(' · ')}
+                                  </span>
+                                ) : null}
+                                {model.input?.includes('image') ? (
+                                  <StatusBadge tone="neutral">图像输入</StatusBadge>
+                                ) : null}
+                              </span>
+                            </li>
+                          ))}
+                        </ul>
+                      )}
+                    </>
+                  )}
+                </div>
+              </section>
+            </div>
+          ) : null}
+
+          {activeTab === 'diagnostics' ? (
+            <div
+              className="runtime-tab-panel"
+              role="tabpanel"
+              id="runtime-panel-diagnostics"
+              aria-labelledby="runtime-tab-diagnostics"
+            >
+              <section className="editorial-sheet" aria-label="安装位置与来源">
+                <div className="editorial-sheet__section">
+                  <div className="editorial-sheet__header">
+                    <div>
+                      <h2>安装位置与来源</h2>
+                      <p>当前选中安装实例的完整本机路径与登记事实。</p>
+                    </div>
+                    <span className="config-section__hint tabular-nums">
+                      登记于 {formatTimestampSafe(runtime.registeredAt) ?? runtime.registeredAt}
+                    </span>
+                  </div>
+                  <div className="runtime-login-command">
+                    <div>
+                      <code>{runtime.executablePath}</code>
+                      <div className="runtime-login-command__hint">
+                        来源：{origin.label} · 类型：{runtime.kind}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      className="quiet-button"
+                      onClick={() => void copyExecutablePath()}
+                    >
+                      <Copy size={12} aria-hidden="true" />
+                      {pathCopied ? '已复制路径' : '复制路径'}
+                    </button>
+                  </div>
+                </div>
+              </section>
+
+              <section className="editorial-sheet" aria-label="公开能力矩阵">
+                <div className="editorial-sheet__section">
+                  <div className="editorial-sheet__header">
+                    <div>
+                      <h2>公开能力矩阵</h2>
+                      <p>来自登记时的实际探测；未提供的能力不会推测为支持。</p>
                     </div>
                   </div>
-                  <button
-                    type="button"
-                    className="quiet-button"
-                    onClick={() => void copyCommand(authStatus.login!.display)}
-                  >
-                    <Copy size={12} aria-hidden="true" />
-                    复制命令
-                  </button>
+                  {capabilityEntries.length === 0 ? (
+                    <p className="config-muted-block" role="status">
+                      没有可核验的能力记录。
+                    </p>
+                  ) : (
+                    <ul className="capability-list">
+                      {capabilityEntries.map(([key, capability]) => (
+                        <li key={key}>
+                          <div className="capability-list__identity">
+                            <strong>{capabilityLabel(key)}</strong>
+                            <span>{capabilityReason(capability.reasonCode)}</span>
+                          </div>
+                          <StatusBadge tone={capabilityTone(capability.status)}>
+                            {capabilityStatusText(capability.status)}
+                          </StatusBadge>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
                 </div>
-              ) : null}
+              </section>
 
-              {loginNotice ? (
-                <p className="config-muted-block" role="status">
-                  {loginNotice}
-                </p>
+              {onOpenRuntimeConfig !== undefined ? (
+                <section className="editorial-sheet" aria-label="关联环境记录">
+                  <div className="editorial-sheet__section">
+                    <div className="editorial-sheet__header">
+                      <div>
+                        <h2>关联环境记录</h2>
+                        <p>按公开 runtimeId 关联；切换品牌首选版本不会静默修改已有智能体绑定。</p>
+                      </div>
+                    </div>
+                    {linkedConfigs.length === 0 ? (
+                      <p className="config-muted-block" role="status">
+                        当前还没有环境记录引用该安装实例。
+                      </p>
+                    ) : (
+                      <ul className="simple-link-list">
+                        {linkedConfigs.map((config) => (
+                          <li key={config.runtimeConfigId}>
+                            {onOpenRuntimeConfig ? (
+                              <button
+                                type="button"
+                                className="config-link"
+                                onClick={() => onOpenRuntimeConfig(config.runtimeConfigId)}
+                              >
+                                {config.name || config.runtimeConfigId}
+                              </button>
+                            ) : (
+                              <span>{config.name || config.runtimeConfigId}</span>
+                            )}
+                            <span>
+                              {config.runnable
+                                ? '配置完整'
+                                : `待补：${config.missing.map(missingLabel).join('、')}`}
+                            </span>
+                            <span className="tabular-nums">修订 {config.revision}</span>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </div>
+                </section>
               ) : null}
             </div>
           ) : null}
         </div>
-      </section>
 
-      {roles !== undefined ? (
-        <section className="editorial-sheet runtime-agents-sheet" aria-label="使用此运行环境的智能体">
-        <div className="editorial-sheet__section">
-          <div className="editorial-sheet__header">
-            <div>
-              <h2>使用此运行环境的智能体</h2>
-              <p>汇总当前使用该 CLI 运行环境的智能体；检查账号或调整默认版本不会隐式改动已有智能体设置。</p>
-            </div>
-            {onCreateAgentForRuntime ? (
-              <button
-                type="button"
-                className="primary-button"
-                onClick={() => onCreateAgentForRuntime(runtime.runtimeId)}
-              >
-                <Plus size={13} aria-hidden="true" />
-                用此 CLI 新建智能体
-              </button>
-            ) : null}
+        <aside className="runtime-serving-card" aria-label="使用此运行环境的智能体">
+          <div className="runtime-serving-card__header">
+            <strong>已绑定智能体</strong>
+            <span className="runtime-serving-card__count tabular-nums">
+              {linkedAgents.length}
+            </span>
           </div>
           {linkedAgents.length === 0 ? (
             <p className="config-muted-block" role="status">
               还没有智能体绑定到 {displayName}。
             </p>
           ) : (
-            <ul className="runtime-agent-list">
+            <ul className="runtime-serving-list">
               {linkedAgents.map(({ role, config }) => (
                 <li key={role.roleId}>
                   <button
                     type="button"
-                    className="runtime-agent-card"
+                    className="runtime-serving-row"
                     disabled={onOpenRole === undefined}
                     onClick={() => onOpenRole?.(role.roleId)}
+                    title={`${role.name || '未命名智能体'} · ${modelLabel(
+                      role.model ?? config?.model ?? config?.nativeDefaults?.model
+                    )}`}
                   >
                     <ActorAvatar
                       name={role.name}
                       {...(role.avatar === undefined ? {} : { avatar: role.avatar })}
                       size={28}
                     />
-                    <span className="runtime-agent-card__body">
+                    <span className="runtime-serving-row__body">
                       <strong>{role.name || '未命名智能体'}</strong>
                       <span>
                         {modelLabel(
@@ -736,196 +1030,18 @@ export function RuntimeWorkspacePane({
               ))}
             </ul>
           )}
-        </div>
-      </section>
-      ) : null}
-
-      {authStatus !== null && authStatus.models.length > 0 ? (
-        <section className="editorial-sheet runtime-models-sheet" aria-label="本机模型目录">
-          <div className="editorial-sheet__section">
-            <div className="editorial-sheet__header">
-              <div>
-                <h2>本机模型目录</h2>
-                <p>来自当前 CLI 的官方模型列表；默认标记、推理档位与图像输入均按上报事实展示。</p>
-              </div>
-              <span className="config-section__hint tabular-nums">
-                {authStatus.models.length} 个模型
-              </span>
-            </div>
-            {authStatus.models.length > 6 ? (
-              <label className="config-search runtime-model-search">
-                <Search size={13} aria-hidden="true" />
-                <input
-                  type="search"
-                  aria-label="搜索模型"
-                  placeholder="搜索模型或供应商…"
-                  value={modelQuery}
-                  onChange={(event) => setModelQuery(event.target.value)}
-                />
-              </label>
-            ) : null}
-            {filteredModels.length === 0 ? (
-              <p className="config-muted-block" role="status">
-                没有模型匹配当前搜索。
-              </p>
-            ) : (
-              <ul className="runtime-model-list">
-                {filteredModels.map((model) => (
-                  <li key={`${model.providerId}:${model.modelId}`}>
-                    <span className="runtime-model-list__identity">
-                      <strong>{model.displayName ?? model.modelId}</strong>
-                      <span className="config-mono">
-                        {model.providerId} / {model.modelId}
-                      </span>
-                    </span>
-                    <span className="runtime-model-list__badges">
-                      {model.isDefault ? <StatusBadge tone="complete">默认</StatusBadge> : null}
-                      {model.efforts?.length ? (
-                        <span className="runtime-model-efforts">
-                          推理 {model.efforts.join(' · ')}
-                        </span>
-                      ) : null}
-                      {model.input?.includes('image') ? (
-                        <StatusBadge tone="neutral">图像输入</StatusBadge>
-                      ) : null}
-                    </span>
-                  </li>
-                ))}
-              </ul>
-            )}
-          </div>
-        </section>
-      ) : null}
-
-      {/* Layer 2: Brand-Level Real Usage Dashboard */}
-      <RuntimeUsageDashboard
-        kind={runtime.kind}
-        preferredRuntimeId={resolvedPreferredId}
-        {...(onOpenRole === undefined ? {} : { onOpenRole })}
-      />
-
-      {/* Layer 3: Collapsed Diagnostics & Installation Capabilities (Default Collapsed) */}
-      <section className="editorial-sheet" aria-label="诊断与安装能力">
-        <div className="editorial-sheet__section">
-          <button
-            type="button"
-            className="runtime-collapse-toggle"
-            aria-expanded={detailsOpen}
-            onClick={() => setDetailsOpen((open) => !open)}
-          >
-            <span>
-              {detailsOpen ? (
-                <ChevronDown size={15} aria-hidden="true" />
-              ) : (
-                <ChevronRight size={15} aria-hidden="true" />
-              )}
-              诊断与安装能力
-              <small>{capabilityEntries.length} 项能力</small>
-            </span>
-            <small>{detailsOpen ? '收起' : '展开'}</small>
-          </button>
-        </div>
-
-        {detailsOpen ? (
-          <>
-            <div className="editorial-sheet__section">
-              <div className="editorial-sheet__header">
-                <div>
-                  <h2>安装位置与来源</h2>
-                  <p>当前选中安装实例的完整本机路径，仅在展开诊断面板时显示。</p>
-                </div>
-                <span className="config-section__hint tabular-nums">
-                  登记于 {formatTimestampSafe(runtime.registeredAt) ?? runtime.registeredAt}
-                </span>
-              </div>
-              <div className="runtime-login-command">
-                <div>
-                  <code>{runtime.executablePath}</code>
-                  <div style={{ fontSize: 11, color: 'var(--muted)', marginTop: 2 }}>
-                    来源：{origin.label} · 类型：{runtime.kind}
-                  </div>
-                </div>
-                <button
-                  type="button"
-                  className="quiet-button"
-                  onClick={() => void copyExecutablePath()}
-                >
-                  <Copy size={12} aria-hidden="true" />
-                  {pathCopied ? '已复制路径' : '复制路径'}
-                </button>
-              </div>
-            </div>
-
-            <div className="editorial-sheet__section">
-              <div className="editorial-sheet__header">
-                <div>
-                  <h2>公开 Capabilities</h2>
-                  <p>来自登记时的实际探测；未提供的能力不会推测为支持。</p>
-                </div>
-              </div>
-              {capabilityEntries.length === 0 ? (
-                <p className="config-muted-block" role="status">
-                  没有可核验的能力记录。
-                </p>
-              ) : (
-                <ul className="capability-list">
-                  {capabilityEntries.map(([key, capability]) => (
-                    <li key={key}>
-                      <div className="capability-list__identity">
-                        <strong>{capabilityLabel(key)}</strong>
-                        <span>{capabilityReason(capability.reasonCode)}</span>
-                      </div>
-                      <StatusBadge tone={capabilityTone(capability.status)}>
-                        {capabilityStatusText(capability.status)}
-                      </StatusBadge>
-                    </li>
-                  ))}
-                </ul>
-              )}
-            </div>
-
-            {onOpenRuntimeConfig !== undefined ? (
-              <div className="editorial-sheet__section">
-                <div className="editorial-sheet__header">
-                  <div>
-                    <h2>关联环境记录</h2>
-                    <p>按公开 runtimeId 关联；切换品牌首选版本不会静默修改已有智能体绑定。</p>
-                  </div>
-                </div>
-                {linkedConfigs.length === 0 ? (
-                  <p className="config-muted-block" role="status">
-                    当前还没有环境记录引用该安装实例。
-                  </p>
-                ) : (
-                  <ul className="simple-link-list">
-                    {linkedConfigs.map((config) => (
-                      <li key={config.runtimeConfigId}>
-                        {onOpenRuntimeConfig ? (
-                          <button
-                            type="button"
-                            className="config-link"
-                            onClick={() => onOpenRuntimeConfig(config.runtimeConfigId)}
-                          >
-                            {config.name || config.runtimeConfigId}
-                          </button>
-                        ) : (
-                          <span>{config.name || config.runtimeConfigId}</span>
-                        )}
-                        <span>
-                          {config.runnable
-                            ? '配置完整'
-                            : `待补：${config.missing.map(missingLabel).join('、')}`}
-                        </span>
-                        <span className="tabular-nums">修订 {config.revision}</span>
-                      </li>
-                    ))}
-                  </ul>
-                )}
-              </div>
-            ) : null}
-          </>
-        ) : null}
-      </section>
+          {onCreateAgentForRuntime ? (
+            <button
+              type="button"
+              className="primary-button runtime-serving-card__create"
+              onClick={() => onCreateAgentForRuntime(runtime.runtimeId)}
+            >
+              <Plus size={13} aria-hidden="true" />
+              用此 CLI 新建智能体
+            </button>
+          ) : null}
+        </aside>
+      </div>
     </div>
   );
 }

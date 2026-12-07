@@ -96,12 +96,16 @@ describe('runtime detail information boundary', () => {
       />
     );
     expect(await screen.findByRole('heading', { name: /OpenCode · v2\.2\.7/ })).toBeVisible();
-    // Default collapsed: raw executablePath & ModelInspectionCard are absent
+    // Default usage tab: raw executablePath & ModelInspectionCard are absent
     expect(screen.queryByText('/usr/local/bin/opencode')).not.toBeInTheDocument();
     expect(screen.queryByPlaceholderText('/absolute/project/path')).not.toBeInTheDocument();
 
-    // Expand diagnostics & installation capabilities
-    fireEvent.click(screen.getByRole('button', { name: /诊断与安装能力/ }));
+    await waitFor(() => expect(screen.getByText('— / 未报告')).toBeVisible());
+    expect(screen.getByText('近 30 天暂无用量记录')).toBeVisible();
+    expect(document.body.textContent).not.toMatch(/\$\d/);
+
+    // Diagnostics tab renders path and capabilities directly.
+    fireEvent.click(screen.getByRole('tab', { name: /诊断与能力/ }));
     expect(screen.getByText('/usr/local/bin/opencode')).toBeVisible();
     expect(screen.getByText('版本探测')).toBeVisible();
     expect(screen.getByText('元数据')).toBeVisible();
@@ -114,8 +118,5 @@ describe('runtime detail information boundary', () => {
     expect(screen.queryByText('w04a')).not.toBeInTheDocument();
     expect(screen.queryByText('w04b-pending')).not.toBeInTheDocument();
     expect(screen.queryByText(runtime.runtimeId)).not.toBeInTheDocument();
-    await waitFor(() => expect(screen.getByText('— / 未报告')).toBeVisible());
-    expect(screen.getByText('近 30 天暂无用量记录')).toBeVisible();
-    expect(document.body.textContent).not.toMatch(/\$\d/);
   });
 });

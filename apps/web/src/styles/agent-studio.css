@@ -2187,12 +2187,30 @@ button.used-by-agents-pill--empty:hover {
 .runtime-model-list {
   display: grid;
   gap: 0;
+  max-height: 320px;
   margin: 0;
   padding: 0;
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
   list-style: none;
-  overflow: hidden;
   border: 1px solid var(--line);
   border-radius: var(--radius-lg);
+  scrollbar-width: thin;
+  scrollbar-color: var(--control-border) transparent;
+}
+
+.runtime-model-list::-webkit-scrollbar {
+  width: 6px;
+}
+
+.runtime-model-list::-webkit-scrollbar-thumb {
+  border-radius: 999px;
+  background: var(--control-border);
+}
+
+.runtime-model-list::-webkit-scrollbar-track {
+  background: transparent;
 }
 .runtime-model-list li {
   display: flex;

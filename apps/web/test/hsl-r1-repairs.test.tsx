@@ -433,15 +433,17 @@ describe('HSL-R1 runtime status cache', () => {
         onChanged={() => undefined}
       />
     );
-    expect(screen.getByRole('heading', { name: '本机模型目录' })).toBeVisible();
+    await user.click(screen.getByRole('tab', { name: /账号与模型/ }));
+    expect(screen.getByRole('heading', { name: '可用模型列表' })).toBeVisible();
     const rail = screen.getByRole('list', { name: '已安装运行时品牌' });
     await user.click(within(rail).getByRole('button', { name: /Claude Code/ }));
     await waitFor(() =>
-      expect(screen.queryByRole('heading', { name: '本机模型目录' })).not.toBeInTheDocument()
+      expect(screen.queryByRole('heading', { name: '可用模型列表' })).not.toBeInTheDocument()
     );
     await user.click(within(rail).getByRole('button', { name: /OpenCode/ }));
-    expect(await screen.findByRole('heading', { name: '本机模型目录' })).toBeVisible();
-    expect(screen.getByText('1 个模型')).toBeVisible();
+    await user.click(screen.getByRole('tab', { name: /账号与模型/ }));
+    expect(await screen.findByRole('heading', { name: '可用模型列表' })).toBeVisible();
+    expect(screen.getByText('共 1 个模型')).toBeVisible();
     expect(api.nativeStatus).not.toHaveBeenCalled();
   });
 });

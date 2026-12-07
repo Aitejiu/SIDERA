@@ -341,11 +341,13 @@ describe('OAR-4 + RUX-2 14-CLI runtimes catalog, safe brand SVG, brand grouping 
     await user.click(screen.getByRole('button', { name: '检查账号与配额' }));
     await waitFor(() => expect(screen.getByText('5 小时窗口')).toBeVisible());
     expect(screen.getByText('已用 42%')).toBeVisible();
+    await user.click(screen.getByRole('tab', { name: /账号与模型/ }));
     expect(screen.getByRole('button', { name: '打开官方登录' })).toBeVisible();
 
     // Switch to dsh and explicitly check auth -> external credential explanation
     await user.click(screen.getByRole('button', { name: /DeepSeek CLI \(dsh\)/ }));
     await user.click(screen.getByRole('button', { name: '检查账号与配额' }));
+    await user.click(screen.getByRole('tab', { name: /账号与模型/ }));
     await waitFor(() =>
       expect(screen.getByText(/通过外部环境变量提供凭据（需要环境变量 DEEPSEEK_API_KEY）/)).toBeVisible()
     );
@@ -384,17 +386,19 @@ describe('OAR-4 + RUX-2 14-CLI runtimes catalog, safe brand SVG, brand grouping 
     );
 
     // Expand diagnostics on preferred installation B -> reveals path, NO ModelInspectionCard
-    await user.click(screen.getByRole('button', { name: /诊断与安装能力/ }));
+    await user.click(screen.getByRole('tab', { name: /诊断与能力/ }));
     expect(screen.getByText('/usr/local/custom/opencode')).toBeVisible();
     expect(screen.queryByPlaceholderText('/absolute/project/path')).not.toBeInTheDocument();
 
     // Start native login on installation B (stays pending)
     await user.click(screen.getByRole('button', { name: '检查账号与配额' }));
+    await user.click(screen.getByRole('tab', { name: /账号与模型/ }));
     await user.click(await screen.findByRole('button', { name: '打开官方登录' }));
 
     // Immediately switch to installation A before B's login resolves
     const switcher = screen.getByRole('group', { name: '同品牌已安装版本切换' });
     await user.click(within(switcher).getByRole('button', { name: /v1\.20\.0/ }));
+    await user.click(screen.getByRole('tab', { name: /诊断与能力/ }));
     expect(screen.getByText('/opt/homebrew/bin/opencode')).toBeVisible();
 
     // Resolve B's delayed login receipt -> A must NOT display B's notice or manual command
@@ -404,6 +408,7 @@ describe('OAR-4 + RUX-2 14-CLI runtimes catalog, safe brand SVG, brand grouping 
       display: "'/usr/local/custom/opencode' auth login"
     });
     await new Promise((resolve) => setTimeout(resolve, 20));
+    await user.click(screen.getByRole('tab', { name: /账号与模型/ }));
     expect(screen.queryByText(/\/usr\/local\/custom\/opencode' auth login/)).not.toBeInTheDocument();
   });
 
@@ -619,6 +624,7 @@ describe('OAR-4 + RUX-2 14-CLI runtimes catalog, safe brand SVG, brand grouping 
     );
 
     await user.click(screen.getByRole('button', { name: '检查账号与配额' }));
+    await user.click(screen.getByRole('tab', { name: /账号与模型/ }));
     const loginBtn = await screen.findByRole('button', { name: '打开官方登录' });
     const copyBtn = screen.getByRole('button', { name: '复制命令' });
 

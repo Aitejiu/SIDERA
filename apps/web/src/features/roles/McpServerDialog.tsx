@@ -177,7 +177,7 @@ function ValueRows({
         </button>
       </div>
       {rows.length === 0 ? (
-        <p className="config-muted-block">没有 {label}。</p>
+        <p className="config-muted-block">没有{label}。</p>
       ) : (
         rows.map((row, index) => {
           const invalidCredential =
@@ -797,21 +797,24 @@ export function McpServerDialog({
               onChange={(event) => setName(event.target.value)}
             />
           </label>
-          <div className="segmented" role="group" aria-label="传输方式">
-            <button
-              type="button"
-              aria-pressed={form.transport === 'stdio'}
-              onClick={() => setForm((current) => ({ ...current, transport: 'stdio' }))}
-            >
-              STDIO
-            </button>
-            <button
-              type="button"
-              aria-pressed={form.transport === 'http'}
-              onClick={() => setForm((current) => ({ ...current, transport: 'http' }))}
-            >
-              HTTP
-            </button>
+          <div className="field">
+            <span>传输协议</span>
+            <div className="segmented" role="group" aria-label="传输方式">
+              <button
+                type="button"
+                aria-pressed={form.transport === 'stdio'}
+                onClick={() => setForm((current) => ({ ...current, transport: 'stdio' }))}
+              >
+                STDIO
+              </button>
+              <button
+                type="button"
+                aria-pressed={form.transport === 'http'}
+                onClick={() => setForm((current) => ({ ...current, transport: 'http' }))}
+              >
+                HTTP
+              </button>
+            </div>
           </div>
           {form.transport === 'stdio' ? (
             <>

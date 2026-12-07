@@ -911,3 +911,39 @@
   color: var(--muted);
   padding: 2px 8px;
 }
+
+/* UI-M3 protocol-verified model badge */
+.assistant-role__model {
+  gap: 5px;
+  min-height: 20px;
+  padding: 1px 7px;
+  border: 1px solid transparent;
+  border-radius: 999px;
+  line-height: 16px;
+}
+
+.assistant-role__model > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.assistant-role__model.is-verified {
+  border-color: color-mix(in srgb, var(--complete) 28%, var(--line));
+  background: color-mix(in srgb, var(--complete) 8%, var(--surface));
+  color: var(--complete);
+}
+
+.assistant-role__model.is-mismatch {
+  border-color: color-mix(in srgb, var(--attention) 42%, var(--line));
+  background: color-mix(in srgb, var(--attention) 12%, var(--surface));
+  color: var(--attention);
+}
+
+.assistant-role__model.is-unverified {
+  border-style: dashed;
+  border-color: var(--control-border);
+  background: var(--surface-subtle);
+  color: var(--muted);
+}

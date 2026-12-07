@@ -7323,17 +7323,6 @@
   white-space: nowrap;
 }
 
-.workbench-project-row__agent-mark {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  flex: 0 0 auto;
-  width: 14px;
-  height: 14px;
-  overflow: hidden;
-  border-radius: 3px;
-}
-
 .workbench-project-row__branch {
   display: inline-flex;
   align-items: center;
@@ -7847,4 +7836,359 @@
     left: 10px;
     max-width: none;
   }
+}
+
+/* ============================================================
+   UI-M3 runtime three-tab detail with a sticky serving card
+   ============================================================ */
+.runtime-workspace {
+  gap: 16px;
+}
+
+.runtime-hero-sheet__section {
+  padding: 16px 20px;
+}
+
+.runtime-detail-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 280px;
+  align-items: start;
+  gap: 20px;
+  min-width: 0;
+}
+
+.runtime-detail-main {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+}
+
+.runtime-tabs {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  padding: 4px;
+  overflow-x: auto;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-lg);
+  background: var(--surface-subtle);
+  scrollbar-width: none;
+}
+
+.runtime-tabs::-webkit-scrollbar {
+  display: none;
+}
+
+.runtime-tab {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 7px;
+  min-height: 32px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: var(--radius-md);
+  background: transparent;
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.runtime-tab:hover {
+  background: var(--hover);
+  color: var(--ink);
+}
+
+.runtime-tab.is-active {
+  background: var(--surface);
+  color: var(--ink);
+  box-shadow: var(--shadow-sm), inset 0 0 0 1px var(--line);
+}
+
+.runtime-tab__count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--surface-subtle);
+  color: var(--muted);
+  font-size: 10px;
+  font-weight: 600;
+}
+
+.runtime-tab.is-active .runtime-tab__count {
+  background: var(--primary-soft);
+  color: var(--primary);
+}
+
+.runtime-tab-panel {
+  display: grid;
+  gap: 16px;
+  min-width: 0;
+}
+
+.runtime-quota-overview .editorial-sheet__section {
+  padding: 14px 18px;
+}
+
+.runtime-quota-overview__header {
+  margin-bottom: 10px;
+}
+
+.runtime-account-guide {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+
+.runtime-account-guide .config-muted-block {
+  margin: 0;
+}
+
+.runtime-login-command__hint {
+  margin-top: 2px;
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 16px;
+}
+
+.runtime-login-command__toggle {
+  margin-top: 6px;
+}
+
+.runtime-login-command__code {
+  margin-top: 6px;
+}
+
+.runtime-serving-card {
+  position: sticky;
+  top: 16px;
+  display: grid;
+  min-width: 0;
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-lg);
+  background: var(--surface);
+}
+
+.runtime-serving-card__header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 11px 13px;
+  border-bottom: 1px solid var(--line);
+}
+
+.runtime-serving-card__header strong {
+  color: var(--ink);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.runtime-serving-card__count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 20px;
+  height: 20px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--surface-subtle);
+  color: var(--secondary);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.runtime-serving-list {
+  display: grid;
+  gap: 2px;
+  max-height: 430px;
+  margin: 0;
+  padding: 6px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  list-style: none;
+  scrollbar-width: thin;
+}
+
+.runtime-serving-row {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  min-width: 0;
+  padding: 7px 8px;
+  border: 0;
+  border-radius: var(--radius-md);
+  background: transparent;
+  color: var(--ink);
+  text-align: left;
+  cursor: pointer;
+}
+
+.runtime-serving-row:hover {
+  background: var(--surface-subtle);
+}
+
+.runtime-serving-row:disabled {
+  cursor: default;
+}
+
+.runtime-serving-row__body {
+  display: grid;
+  gap: 1px;
+  min-width: 0;
+}
+
+.runtime-serving-row__body strong,
+.runtime-serving-row__body span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.runtime-serving-row__body strong {
+  color: var(--ink);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.runtime-serving-row__body span {
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  line-height: 14px;
+}
+
+.runtime-serving-card__create {
+  justify-content: center;
+  width: calc(100% - 24px);
+  margin: 4px 12px 12px;
+}
+
+.runtime-serving-card > .config-muted-block {
+  margin: 0;
+  padding: 14px;
+}
+
+@media (max-width: 980px) {
+  .runtime-detail-layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .runtime-serving-card {
+    position: static;
+  }
+
+  .runtime-serving-list {
+    max-height: 260px;
+  }
+}
+
+/* ============================================================
+   UI-M3 IM-style chat rows in the conversation sidebar
+   ============================================================ */
+.workbench-project-row {
+  min-height: 46px;
+  align-items: center;
+}
+
+.workbench-project-row__avatar,
+.workbench-session-row__avatar,
+.workbench-recent-row__avatar {
+  display: inline-flex;
+  flex: 0 0 26px;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  overflow: hidden;
+  border-radius: 50%;
+}
+
+.workbench-project-row__agent-name {
+  flex: 0 1 auto;
+  min-width: 64px;
+  overflow: hidden;
+  color: var(--secondary);
+  font-size: 11.5px;
+  line-height: 15px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.workbench-project-row__sub .workbench-project-row__branch {
+  flex: 0 1 72px;
+  max-width: 72px;
+}
+
+.workbench-session-row {
+  min-height: 46px;
+  padding: 4px 6px;
+  gap: 8px;
+}
+
+.workbench-session-row__body {
+  display: grid;
+  flex: 1 1 auto;
+  gap: 2px;
+  min-width: 0;
+}
+
+.workbench-session-row__top {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+}
+
+.workbench-session-row__title {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--ink);
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 17px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.workbench-session-row__top .workbench-session-row__time {
+  flex: 0 0 auto;
+  color: var(--muted);
+  font-size: 10.5px;
+}
+
+.workbench-session-row .workbench-project-row__sub {
+  font-size: 11px;
+  line-height: 15px;
+}
+
+.workbench-session-row__dir {
+  flex: 0 0 auto;
+  max-width: 100%;
+  overflow: hidden;
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.workbench-recent-row {
+  grid-template-columns: 26px minmax(0, 1fr);
+  min-height: 48px;
+  gap: 9px;
 }
