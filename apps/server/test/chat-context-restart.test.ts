@@ -4,9 +4,9 @@ import path from 'node:path';
 
 import { afterEach, describe, expect, it } from 'vitest';
 
-import type { CatalogService } from '@workbench/catalog';
+import type { CatalogService } from '@sidera/catalog';
 import {
-  WORKBENCH_CONTRACT_VERSION,
+  SIDERA_CONTRACT_VERSION,
   type ApprovalReply,
   type ExecutionEventPage,
   type ExecutionRecoveryReceipt,
@@ -22,9 +22,9 @@ import {
   type RuntimeSessionMoveVerificationRequest,
   type StopReceipt,
   type Uuid
-} from '@workbench/runtime';
+} from '@sidera/runtime';
 
-import { createWorkbenchApp, type WorkbenchApp } from '../src/app.js';
+import { createSideraApp, type SideraApp } from '../src/app.js';
 import { openDatabase } from '../src/storage/database.js';
 
 const ROLE_ID = '11111111-1111-4111-8111-111111111111';
@@ -91,7 +91,7 @@ function waitForCatalogResolveEntered(): Promise<void> {
 }
 
 const temporaryDirectories: string[] = [];
-const openApps = new Set<WorkbenchApp>();
+const openApps = new Set<SideraApp>();
 
 class ScriptedGateway implements RuntimeExecutionGateway {
   readonly starts: RuntimeExecutionRequest[] = [];
@@ -135,7 +135,7 @@ class ScriptedGateway implements RuntimeExecutionGateway {
   ): void {
     const events = this.eventPages.get(executionId) ?? [];
     events.push({
-      contractVersion: WORKBENCH_CONTRACT_VERSION,
+      contractVersion: SIDERA_CONTRACT_VERSION,
       executionId,
       sequence: events.length + 1,
       kind: 'approval',
@@ -174,7 +174,7 @@ class ScriptedGateway implements RuntimeExecutionGateway {
     if (next === undefined) throw new Error('unscripted Runtime start');
     if (next.kind === 'busy') {
       const receipt: ExecutionStartReceipt = {
-        contractVersion: WORKBENCH_CONTRACT_VERSION,
+        contractVersion: SIDERA_CONTRACT_VERSION,
         operationId: request.operationId,
         status: 'busy',
         reasonCode: 'runtime_busy'
@@ -184,7 +184,7 @@ class ScriptedGateway implements RuntimeExecutionGateway {
     }
     if (next.kind === 'rejectedMissing') {
       const receipt: ExecutionStartReceipt = {
-        contractVersion: WORKBENCH_CONTRACT_VERSION,
+        contractVersion: SIDERA_CONTRACT_VERSION,
         operationId: request.operationId,
         status: 'rejected',
         executionId: next.executionId,
@@ -199,7 +199,7 @@ class ScriptedGateway implements RuntimeExecutionGateway {
     this.nativeRefs.set(next.executionId, reference);
     this.eventPages.set(next.executionId, []);
     const receipt: ExecutionStartReceipt = {
-      contractVersion: WORKBENCH_CONTRACT_VERSION,
+      contractVersion: SIDERA_CONTRACT_VERSION,
       operationId: request.operationId,
       status: 'accepted',
       executionId: next.executionId,
@@ -217,7 +217,7 @@ class ScriptedGateway implements RuntimeExecutionGateway {
     if (this.getOperationGate !== undefined) await this.getOperationGate;
     return (
       this.operationReceipts.get(operationId) ?? {
-        contractVersion: WORKBENCH_CONTRACT_VERSION,
+        contractVersion: SIDERA_CONTRACT_VERSION,
         operationId,
         status: 'unknown',
         reasonCode: 'operation_not_found'
@@ -228,7 +228,7 @@ class ScriptedGateway implements RuntimeExecutionGateway {
   async observe(executionId: Uuid): Promise<ExecutionSnapshot> {
     const state = this.states.get(executionId) ?? 'running';
     return {
-      contractVersion: WORKBENCH_CONTRACT_VERSION,
+      contractVersion: SIDERA_CONTRACT_VERSION,
       executionId,
       runtimeId: RUNTIME_ID,
       state,
@@ -272,7 +272,7 @@ class ScriptedGateway implements RuntimeExecutionGateway {
     request: ExecutionRecoveryRequest
   ): Promise<ExecutionRecoveryReceipt> {
     return {
-      contractVersion: WORKBENCH_CONTRACT_VERSION,
+      contractVersion: SIDERA_CONTRACT_VERSION,
       operationId: request.operationId,
       executionId: _executionId,
       status: 'unknown',
@@ -410,8 +410,8 @@ async function app(
   dataDir: string,
   gateway: ScriptedGateway,
   pollIntervalMs = 10
-): Promise<WorkbenchApp> {
-  const workbench = await createWorkbenchApp({
+): Promise<SideraApp> {
+  const workbench = await createSideraApp({
     dataDir,
     catalogService: fakeCatalog,
     runtimeExecutionGateway: gateway,
@@ -421,13 +421,13 @@ async function app(
   return workbench;
 }
 
-async function closeApp(workbench: WorkbenchApp): Promise<void> {
+async function closeApp(workbench: SideraApp): Promise<void> {
   openApps.delete(workbench);
   await workbench.close();
 }
 
 function inject(
-  workbench: WorkbenchApp,
+  workbench: SideraApp,
   method: 'GET' | 'POST' | 'PATCH' | 'PUT',
   url: string,
   payload?: unknown
@@ -453,7 +453,7 @@ async function waitFor<T>(read: () => Promise<T | undefined>, timeoutMs = 3000):
 }
 
 interface RejectedFixture {
-  readonly workbench: WorkbenchApp;
+  readonly workbench: SideraApp;
   readonly gateway: ScriptedGateway;
   readonly dataDir: string;
   readonly workspace: string;
@@ -622,19 +622,19 @@ function restartBody(
   };
 }
 
-function chatRow(workbench: WorkbenchApp, chatId: string): Record<string, unknown> {
+function chatRow(workbench: SideraApp, chatId: string): Record<string, unknown> {
   return workbench.database.db
     .prepare('SELECT * FROM chat_chats WHERE chat_id = ?')
     .get(chatId) as Record<string, unknown>;
 }
 
-function controlRows(workbench: WorkbenchApp, chatId: string, kind: string): Array<Record<string, unknown>> {
+function controlRows(workbench: SideraApp, chatId: string, kind: string): Array<Record<string, unknown>> {
   return workbench.database.db
     .prepare('SELECT * FROM chat_controls WHERE chat_id = ? AND kind = ?')
     .all(chatId, kind) as Array<Record<string, unknown>>;
 }
 
-function boundaryRows(workbench: WorkbenchApp, chatId: string): Array<Record<string, unknown>> {
+function boundaryRows(workbench: SideraApp, chatId: string): Array<Record<string, unknown>> {
   return workbench.database.db
     .prepare(
       `SELECT * FROM chat_records
@@ -644,7 +644,7 @@ function boundaryRows(workbench: WorkbenchApp, chatId: string): Array<Record<str
     .all(chatId) as Array<Record<string, unknown>>;
 }
 
-function assertNoBoundary(workbench: WorkbenchApp, fixture: RejectedFixture, revision: number): void {
+function assertNoBoundary(workbench: SideraApp, fixture: RejectedFixture, revision: number): void {
   expect(controlRows(workbench, fixture.chatId, 'context_restart')).toHaveLength(0);
   expect(boundaryRows(workbench, fixture.chatId)).toHaveLength(0);
   const row = chatRow(workbench, fixture.chatId);

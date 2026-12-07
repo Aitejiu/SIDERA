@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Package-external synthetic Claude stream-json CLI for verifying strict POSIX
 // FIFO MCP handoff, serveMcpTools on-demand skill delivery, and streaming turns
-// through the packed @workbench/runtime package.
+// through the packed @sidera/runtime package.
 import { lstatSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
@@ -29,7 +29,7 @@ const mcpPath = readFlag('--mcp-config');
 const mcpIsFifo = mcpPath ? lstatSync(mcpPath).isFIFO() : false;
 const mcpDoc = mcpPath ? JSON.parse(readFileSync(mcpPath, 'utf8')) : { mcpServers: {} };
 const sessionId = readFlag('--session-id') ?? readFlag('--resume') ?? 'claude-fixture-session';
-const skillServer = mcpDoc.mcpServers?.['workbench-skills'];
+const skillServer = mcpDoc.mcpServers?.['sidera-skills'];
 
 function writeMarker(extra = {}) {
   writeFileSync(

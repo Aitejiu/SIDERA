@@ -62,7 +62,7 @@ const config: RuntimeConfigSummary = {
 };
 
 const emptyUsage: RuntimeUsageSummaryWithRoles = {
-  contractVersion: 'workbench.v1',
+  contractVersion: 'sidera.v1',
   runtimeId,
   kind: 'opencode',
   days: 30,

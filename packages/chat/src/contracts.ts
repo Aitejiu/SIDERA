@@ -1,4 +1,4 @@
-import type { CatalogService } from '@workbench/catalog';
+import type { CatalogService } from '@sidera/catalog';
 import type {
   ExecutionPermissionMode,
   ExecutionState,
@@ -9,7 +9,7 @@ import type {
   RuntimeExecutionGateway,
   ThinkingSelection,
   Uuid
-} from '@workbench/runtime';
+} from '@sidera/runtime';
 
 export type ChatStatus = 'active' | 'archived';
 export type ChatInputKind = 'message' | 'directory_command';
@@ -385,7 +385,7 @@ export type ChatLocalCommandResult =
   | ChatLocalCommandStatusResult;
 
 export interface ChatLocalCommandRecordData {
-  readonly schema: 'workbench.chat-local-command.v1';
+  readonly schema: 'sidera.chat-local-command.v1';
   readonly commandId: Uuid;
   readonly command: ChatLocalCommandName;
   readonly result: ChatLocalCommandResult;

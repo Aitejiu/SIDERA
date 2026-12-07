@@ -3,7 +3,7 @@ import path from 'node:path';
 
 import type { FastifyInstance } from 'fastify';
 
-import { CatalogModuleError, type CatalogModule } from '@workbench/catalog';
+import { CatalogModuleError, type CatalogModule } from '@sidera/catalog';
 import {
   RuntimeModuleError,
   type ExecutionEvent,
@@ -14,7 +14,7 @@ import {
   type RuntimeAuthSource,
   type RuntimeModule,
   type ThinkingSelection
-} from '@workbench/runtime';
+} from '@sidera/runtime';
 
 import {
   buildAgentBuilderSystemPrompt,

@@ -1,4 +1,4 @@
-# Agent Workbench
+# SIDERA
 
 在自己的 Mac（或 Linux）上，使用本机已经安装的 AI 命令行工具创建并管理多个独立智能体（角色）。不同角色可以共享同一份本机工具安装与登录，各自隔离系统指令、模型与思考强度、Skills、MCP / 托管记忆、权限策略与对话上下文，无需 Docker、额外数据库服务或云端控制面。
 
@@ -8,7 +8,7 @@
 
 | 运行时（Runtime） | 当前真实支持能力 | 当前不支持 / 边界 |
 | --- | --- | --- |
-| **Codex CLI / Claude Code** | 本机发现与登记、沿用 CLI 原生登录（`native_current`）或可选工作台凭据、模型目录与配额窗口状态检查、多轮流式协议对话、无人值守工具执行、跨目录会话迁移（`/cd`）、动态 PNG 图片输入、角色 MCP（`claude` 带凭据走严格 POSIX FIFO 零落盘交付）与按需 `workbench-skill-v1` Skills（`serveMcpTools`）、运行用量聚合；**Codex CLI** 在 macOS 上另支持 **自有交互终端（`/terminals`）**（经隔离 `herdr-core` 运行 `codex --no-daemon`，默认只读被动观察、显式接管单写者输入租约、重建与关闭） | 统一采用无人值守工具权限模型，不提供交互审批卡片（`oar_noninteractive_permissions`）；Claude Code 不支持交互终端 |
+| **Codex CLI / Claude Code** | 本机发现与登记、沿用 CLI 原生登录（`native_current`）或可选工作台凭据、模型目录与配额窗口状态检查、多轮流式协议对话、无人值守工具执行、跨目录会话迁移（`/cd`）、动态 PNG 图片输入、角色 MCP（`claude` 带凭据走严格 POSIX FIFO 零落盘交付）与按需 `sidera-skill-v1` Skills（`serveMcpTools`）、运行用量聚合；**Codex CLI** 在 macOS 上另支持 **自有交互终端（`/terminals`）**（经隔离 `herdr-core` 运行 `codex --no-daemon`，默认只读被动观察、显式接管单写者输入租约、重建与关闭） | 统一采用无人值守工具权限模型，不提供交互审批卡片（`oar_noninteractive_permissions`）；Claude Code 不支持交互终端 |
 | **OpenCode（`v1` / `v2`）** | 本机发现与登记、原生登录或工作台凭据、模型目录探测、多轮流式协议对话、角色 MCP 与按需 Skills、动态 PNG 图片输入（支持图片的 `v2`）、运行用量聚合与显式开启新上下文（Context Restart） | 不支持跨目录会话迁移（`oar_resume_cwd_unsupported`）、交互终端或交互审批卡片 |
 | **Pi** | 本机发现与状态检查、协议对话执行、按模型能力判断的 **PNG 图片附件**、角色 MCP 与按需 Skills（在可选 Pi SDK 就绪时）、运行用量聚合 | 缺少可选 Pi SDK 时保留登记与版本探测，但执行能力诚实降级为 `pi_sdk_dependency_missing`；不支持跨目录会话迁移或交互终端 |
 | **其余 10 类 OAR CLI（`antigravity` / `agy`、`kimi`、`grok`、`qwen`、`dsh`、`factory` / `droid`、`qoder` / `qodercli`、`codebuddy`、`devin`、`bottega`）** | 统一被动本机发现与登记（含品牌与建议最低版本信息）、原生账号状态/配额窗口与模型检查、多轮流式协议对话、按适配器真实能力开放的动态 PNG 图片输入（如 `grok`/`factory`）、角色 MCP（`qoder` 带凭据同样走严格 POSIX FIFO）与按需 Skills（受 OAR 拒绝项约束诚实门禁）、运行用量聚合 | 外部凭据型 CLI（如 `dsh`、`bottega`）不提供原生登录向导；不支持跨目录会话迁移（仅 `codex`/`claude` 支持）、交互终端或交互审批卡片 |
@@ -19,7 +19,7 @@
 
 - **Node.js `>= 24.16.0`**（Node 24 LTS）与 **npm**（已在 Node 24.19 / npm 11 验证）。
 - **macOS 从源码构建**需要 Xcode Command Line Tools（可运行 `xcrun --find clang` 检查，用于编译本机进程身份观测辅助程序与原生依赖）。
-- **使用交互终端（`/terminals`）**需要本机已安装 `hc`（`herdr-core`）及 Codex CLI；工作台默认按 `WORKBENCH_HERDR_CORE_PATH` → `~/.local/bin/hc` → `PATH` 顺序定位可执行文件，不会扫描或接管开发者自己正在使用的 Herdr 终端。
+- **使用交互终端（`/terminals`）**需要本机已安装 `hc`（`herdr-core`）及 Codex CLI；工作台默认按 `SIDERA_HERDR_CORE_PATH` → `~/.local/bin/hc` → `PATH` 顺序定位可执行文件，不会扫描或接管开发者自己正在使用的 Herdr 终端。
 
 ### 安装、构建与启动
 
@@ -33,8 +33,8 @@ npm start
 
 启动后在浏览器打开 `http://127.0.0.1:4519/roles`。
 
-- 服务默认**仅监听本机回环地址**（`127.0.0.1:4519`），拒绝非回环 `WORKBENCH_HOST`（如 `0.0.0.0`）以防外网暴露。
-- 端口被占用时可通过 `WORKBENCH_PORT=4520 npm start` 切换端口；启动校验会在绑定前拒绝非法端口或无效目录配置。
+- 服务默认**仅监听本机回环地址**（`127.0.0.1:4519`），拒绝非回环 `SIDERA_HOST`（如 `0.0.0.0`）以防外网暴露。
+- 端口被占用时可通过 `SIDERA_PORT=4520 npm start` 切换端口；启动校验会在绑定前拒绝非法端口或无效目录配置。
 - 空闲或常规运行态下，在启动终端按 `Ctrl-C` 或向服务进程发送 `SIGTERM`，服务会有序关闭活跃流、回收工作台自有的受管子进程（含全部 OAR 受管会话子进程、按需 Skill HTTP MCP 服务及隔离的 `herdr-core` / Codex 交互终端），并在确认全部回收成功后以退出码 `0` 退出。需注意两项例外：
   1. 当服务前台终端正在运行原生 CLI 官方登录向导时，**首次 `Ctrl-C` 仅取消该登录向导**，HTTP 服务继续运行（再次在空闲态按 `Ctrl-C` 或发送 `SIGTERM` 才会关闭服务）；
   2. 若关闭活跃流或核实受管子进程退出/清理过程中出现失败，服务会记录 `shutdown failed` 并以退出码 **`1`** 退出，不会伪装为 `0`。
@@ -55,7 +55,7 @@ npm start
 
 - **角色与运行配置（`/roles`、`/runtime-configs`）**：在运行配置中绑定已登记的运行时、账号来源（`native_current` 或工作台凭据）与默认模型/思考强度；在角色中设置名称、指令与可选模型/思考覆盖。同一安装下可建立多个角色，保存角色不会发送模型请求。
 - **Skills 包（`/skills`）**：支持创建、导入多文件 `SKILL.md` 包（需保留合法 YAML frontmatter，如 `name` 与 `description`），可在文件树中编辑、新增辅助文件并保存新修订。角色绑定固定到精确修订号，需在角色「能力 → Skills」中显式升级保存，不会静默覆盖既有绑定。
-- **普通 MCP 定义（角色详情「能力」页签）**：在角色详情页（`/roles/:roleId` →「能力」页签）创建、编辑与绑定 `workbench-mcp-v1` 的 `stdio` / `http` MCP 定义。
+- **普通 MCP 定义（角色详情「能力」页签）**：在角色详情页（`/roles/:roleId` →「能力」页签）创建、编辑与绑定 `sidera-mcp-v1` 的 `stdio` / `http` MCP 定义。
 - **托管记忆（`/connections?view=memory`）**：在 `/connections?view=memory` 创建与管理内置托管记忆连接（固定封装 `@modelcontextprotocol/server-memory@2.1.1`，数据隔离保存于工作台数据目录），随后在角色「能力」页签显式绑定；`/connections` 主视图用于管理受控凭据引用。
 
 ### 3. 对话、项目引用、附件与排队控制
@@ -67,13 +67,13 @@ npm start
 - **项目文本行段引用**：默认仅授权服务自建的聊天工作区。若需在聊天中引用自己的本地项目目录，请在启动前显式设置绝对路径：
 
   ```bash
-  WORKBENCH_PROJECT_ROOT=/path/to/your-project npm start
+  SIDERA_PROJECT_ROOT=/path/to/your-project npm start
   ```
 
   若还希望在输入框的 `/cd` 提示菜单中展示该已授权根目录，请同时显式开启：
 
   ```bash
-  WORKBENCH_PROJECT_ROOT=/path/to/your-project WORKBENCH_SHOW_PROJECT_ROOTS_IN_COMPOSER=1 npm start
+  SIDERA_PROJECT_ROOT=/path/to/your-project SIDERA_SHOW_PROJECT_ROOTS_IN_COMPOSER=1 npm start
   ```
 
   在输入框点击「项目引用」并指定相对路径及可选 1 起始起止行号，服务在提交受理时读取 UTF-8 普通文件快照（不跟随符号链接；单次最多 20 项、单文件上限 2 MiB、所选文本合计上限 256 KiB）。
@@ -99,19 +99,19 @@ npm start
 
 | 变量名 | 默认值 / 说明 |
 | --- | --- |
-| `WORKBENCH_HOST` | `127.0.0.1`（仅允许 `localhost`、`127/8` 或 `::1`） |
-| `WORKBENCH_PORT` | `4519`（`1`–`65535` 整数） |
-| `WORKBENCH_DATA_DIR` | macOS：`~/Library/Application Support/Agent Workbench`；Linux：`$XDG_DATA_HOME/agent-workbench`（未设置时为 `~/.local/share/agent-workbench`） |
-| `WORKBENCH_PROJECT_ROOT` | 未设置（可选；允许项目行段引用与 `/cd` 访问的本机绝对目录） |
-| `WORKBENCH_SHOW_PROJECT_ROOTS_IN_COMPOSER` | `0`（设为 `1` 时仅在输入框 `/cd` 提示中显示已配置的根目录，不枚举子目录） |
-| `WORKBENCH_HERDR_CORE_PATH` | 未设置（可选；显式指定 `hc` 可执行文件绝对路径） |
-| `WORKBENCH_LOG_LEVEL` | `info` |
+| `SIDERA_HOST` | `127.0.0.1`（仅允许 `localhost`、`127/8` 或 `::1`） |
+| `SIDERA_PORT` | `4519`（`1`–`65535` 整数） |
+| `SIDERA_DATA_DIR` | macOS：`~/Library/Application Support/SIDERA`；Linux：`$XDG_DATA_HOME/sidera`（未设置时为 `~/.local/share/sidera`） |
+| `SIDERA_PROJECT_ROOT` | 未设置（可选；允许项目行段引用与 `/cd` 访问的本机绝对目录） |
+| `SIDERA_SHOW_PROJECT_ROOTS_IN_COMPOSER` | `0`（设为 `1` 时仅在输入框 `/cd` 提示中显示已配置的根目录，不枚举子目录） |
+| `SIDERA_HERDR_CORE_PATH` | 未设置（可选；显式指定 `hc` 可执行文件绝对路径） |
+| `SIDERA_LOG_LEVEL` | `info` |
 
 ### 单服务写入锁与备份说明
 
-- 同一 `WORKBENCH_DATA_DIR` 通过独立锁库 `workbench.service-lock.sqlite3` 强制**单服务写入锁**：若已有实例持有该目录，第二个指向同一数据目录的进程会在启动阶段明确拒绝退出，防止并发损坏 SQLite 状态。
-- **备份范围**（请先正常停止服务再复制整个 `WORKBENCH_DATA_DIR`）：
-  - `workbench.sqlite3`（角色、运行配置、资源修订、凭据引用、聊天输入/记录与执行/终端元数据）
+- 同一 `SIDERA_DATA_DIR` 通过独立锁库 `sidera.service-lock.sqlite3` 强制**单服务写入锁**：若已有实例持有该目录，第二个指向同一数据目录的进程会在启动阶段明确拒绝退出，防止并发损坏 SQLite 状态。
+- **备份范围**（请先正常停止服务再复制整个 `SIDERA_DATA_DIR`）：
+  - `sidera.sqlite3`（角色、运行配置、资源修订、凭据引用、聊天输入/记录与执行/终端元数据）
   - `catalog-resources/`（不可变 Skills/MCP 包提交快照）
   - `memory-connections/`（托管记忆 JSONL 图谱文件）
   - `runtime/`（工作台自有原生运行配置与持久状态）
@@ -128,7 +128,7 @@ npm start
 
 ## 开发者与公开模块文档
 
-工作台底层包（`@workbench/catalog`、`@workbench/runtime`、`@workbench/chat`）面向无聊天/无 Web 的独立宿主提供可序列化的 `workbench.v1` 公开契约：
+工作台底层包（`@sidera/catalog`、`@sidera/runtime`、`@sidera/chat`）面向无聊天/无 Web 的独立宿主提供可序列化的 `sidera.v1` 公开契约：
 
 - [公开模块 API 索引](docs/api/README.md)
 - [架构入口与模块依赖边界](ARCHITECTURE.md)

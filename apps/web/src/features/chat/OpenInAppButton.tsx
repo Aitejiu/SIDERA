@@ -12,7 +12,7 @@ import { ApiError, chatApi } from '../../shared/api/client.js';
 import { useContainedPopoverStyle } from './useContainedPopoverStyle.js';
 import type { LocalAppDescriptor, OpenLocalWorkspaceTargetReceipt } from './types.js';
 
-export const OPEN_IN_APP_CHOICE_STORAGE_KEY = 'workbench.open-in-app.choice';
+export const OPEN_IN_APP_CHOICE_STORAGE_KEY = 'sidera.open-in-app.choice';
 
 const FALLBACK_SYSTEM_APPS: readonly LocalAppDescriptor[] = [
   {

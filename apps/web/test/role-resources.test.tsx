@@ -36,7 +36,7 @@ const archivedId = '77777777-7777-4777-8777-777777777777';
 const missingId = '88888888-8888-4888-8888-888888888888';
 
 const manifest: SkillPackageManifest = {
-  format: 'workbench-skill-v1',
+  format: 'sidera-skill-v1',
   root: 'SKILL.md',
   files: [{ path: 'SKILL.md', encoding: 'utf8', mediaType: 'text/markdown', size: 3, sha256: 'sha256:x' }],
   totalBytes: 3,

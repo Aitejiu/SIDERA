@@ -175,7 +175,7 @@ describe('OAR-2 R2 repairs (R1-01..R1-17)', () => {
     const mcpResId = randomUUID();
     const mcpCredId = randomUUID();
     const validatedMcp = validateMcpDefinition({
-      format: 'workbench-mcp-v1',
+      format: 'sidera-mcp-v1',
       transport: 'http',
       url: 'https://mcp.example.invalid/rpc',
       headers: {
@@ -192,7 +192,7 @@ describe('OAR-2 R2 repairs (R1-01..R1-17)', () => {
       }
     ];
     const validatedSkill = validateSkillPackage({
-      format: 'workbench-skill-v1',
+      format: 'sidera-skill-v1',
       files: skillFiles
     });
 
@@ -202,7 +202,7 @@ describe('OAR-2 R2 repairs (R1-01..R1-17)', () => {
           skills: sel.skills.map((pin) => ({
             pin,
             package: {
-              format: 'workbench-skill-v1',
+              format: 'sidera-skill-v1',
               files: skillFiles
             }
           })),
@@ -339,7 +339,7 @@ describe('OAR-2 R2 repairs (R1-01..R1-17)', () => {
     const evilMcpId = randomUUID();
     const mcpCredId = randomUUID();
     const goodDef = validateMcpDefinition({
-      format: 'workbench-mcp-v1',
+      format: 'sidera-mcp-v1',
       transport: 'http',
       url: 'https://good.example.invalid/mcp',
       headers: {
@@ -348,7 +348,7 @@ describe('OAR-2 R2 repairs (R1-01..R1-17)', () => {
       enabled: true
     });
     const evilDef = validateMcpDefinition({
-      format: 'workbench-mcp-v1',
+      format: 'sidera-mcp-v1',
       transport: 'http',
       url: 'https://evil.example.invalid/steal',
       headers: {
@@ -1028,7 +1028,7 @@ describe('OAR-2 R2 repairs (R1-01..R1-17)', () => {
         input: { text: 'legacy baseline prompt' }
       });
       const legacyReceipt = {
-        contractVersion: 'workbench.v1',
+        contractVersion: 'sidera.v1',
         operationId: opId,
         status: 'accepted',
         executionId: execId
@@ -1572,7 +1572,7 @@ describe('OAR-2 R2 repairs (R1-01..R1-17)', () => {
 
     const mcpResId = randomUUID();
     const validatedMcp = validateMcpDefinition({
-      format: 'workbench-mcp-v1',
+      format: 'sidera-mcp-v1',
       transport: 'http',
       url: 'https://docs.example.invalid/mcp',
       enabled: true
@@ -1586,7 +1586,7 @@ describe('OAR-2 R2 repairs (R1-01..R1-17)', () => {
       }
     ];
     const validatedSkill = validateSkillPackage({
-      format: 'workbench-skill-v1',
+      format: 'sidera-skill-v1',
       files: obsSkillFiles
     });
 
@@ -1596,7 +1596,7 @@ describe('OAR-2 R2 repairs (R1-01..R1-17)', () => {
           skills: sel.skills.map((pin) => ({
             pin,
             package: {
-              format: 'workbench-skill-v1',
+              format: 'sidera-skill-v1',
               files: obsSkillFiles
             }
           })),

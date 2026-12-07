@@ -13,14 +13,14 @@ import type {
   RuntimeInstallation
 } from '../src/features/chat/types.js';
 import {
-  DEFAULT_WORKBENCH_LAYOUT_PREFS,
+  DEFAULT_SIDERA_LAYOUT_PREFS,
   LEFT_SIDEBAR_WIDTH_DEFAULT,
   LEFT_SIDEBAR_WIDTH_MAX,
   LEFT_SIDEBAR_WIDTH_MIN,
   RIGHT_PANEL_WIDTH_DEFAULT,
   RIGHT_PANEL_WIDTH_MAX,
   RIGHT_PANEL_WIDTH_MIN,
-  WORKBENCH_LAYOUT_PREFS_STORAGE_KEY,
+  SIDERA_LAYOUT_PREFS_STORAGE_KEY,
   applyWorkbenchLayoutPrefsToDocument,
   loadWorkbenchLayoutPrefs,
   normalizeWorkbenchLayoutPrefs,
@@ -167,7 +167,7 @@ const chatAlpha: ChatSummary = {
   chatId: 'chat-alpha',
   roleId: architectRole.roleId,
   title: '重构三列工作台',
-  directory: '/Users/dev/agent-workbench',
+  directory: '/Users/dev/sidera',
   status: 'active',
   queuePaused: false,
   settings: {},
@@ -292,13 +292,13 @@ afterEach(() => {
 
 describe('workbenchLayoutPrefs', () => {
   it('provides workspace defaults, normalizes legacy layout values, clamps bounds, and recovers from corrupted JSON', () => {
-    expect(loadWorkbenchLayoutPrefs()).toEqual(DEFAULT_WORKBENCH_LAYOUT_PREFS);
+    expect(loadWorkbenchLayoutPrefs()).toEqual(DEFAULT_SIDERA_LAYOUT_PREFS);
 
-    window.localStorage.setItem(WORKBENCH_LAYOUT_PREFS_STORAGE_KEY, '{corrupted json');
-    expect(loadWorkbenchLayoutPrefs()).toEqual(DEFAULT_WORKBENCH_LAYOUT_PREFS);
+    window.localStorage.setItem(SIDERA_LAYOUT_PREFS_STORAGE_KEY, '{corrupted json');
+    expect(loadWorkbenchLayoutPrefs()).toEqual(DEFAULT_SIDERA_LAYOUT_PREFS);
 
-    window.localStorage.setItem(WORKBENCH_LAYOUT_PREFS_STORAGE_KEY, '[1, 2, 3]');
-    expect(loadWorkbenchLayoutPrefs()).toEqual(DEFAULT_WORKBENCH_LAYOUT_PREFS);
+    window.localStorage.setItem(SIDERA_LAYOUT_PREFS_STORAGE_KEY, '[1, 2, 3]');
+    expect(loadWorkbenchLayoutPrefs()).toEqual(DEFAULT_SIDERA_LAYOUT_PREFS);
 
     const normalized = normalizeWorkbenchLayoutPrefs({
       theme: 'dark',
@@ -391,7 +391,7 @@ describe('workbenchLayoutPrefs', () => {
 
     // Single write-path validation returns normalized prefs cleanly
     const persisted = saveWorkbenchLayoutPrefs({
-      ...DEFAULT_WORKBENCH_LAYOUT_PREFS,
+      ...DEFAULT_SIDERA_LAYOUT_PREFS,
       leftSidebarWidth: 999
     });
     expect(persisted.leftSidebarWidth).toBe(LEFT_SIDEBAR_WIDTH_MAX);
@@ -401,7 +401,7 @@ describe('workbenchLayoutPrefs', () => {
     stubMatchMedia({ dark: true });
     const resolved = applyWorkbenchLayoutPrefsToDocument(
       {
-        ...DEFAULT_WORKBENCH_LAYOUT_PREFS,
+        ...DEFAULT_SIDERA_LAYOUT_PREFS,
         theme: 'system',
         frameStyle: 'islands',
         chatWidth: 'wide',
@@ -420,7 +420,7 @@ describe('workbenchLayoutPrefs', () => {
     expect(document.documentElement.style.getPropertyValue('--chat-measure-max')).toBe('960px');
 
     applyWorkbenchLayoutPrefsToDocument(
-      { ...DEFAULT_WORKBENCH_LAYOUT_PREFS, theme: 'light', chatWidth: 'full' },
+      { ...DEFAULT_SIDERA_LAYOUT_PREFS, theme: 'light', chatWidth: 'full' },
       document
     );
     expect(document.documentElement.dataset.theme).toBe('light');
@@ -462,7 +462,7 @@ describe('WBX-1 three-column shell & unified agent sidebar', () => {
     expect(screen.getByText('已归档助手')).toBeVisible();
     expect(screen.getByText('其他会话')).toBeVisible();
     expect(screen.getByText('历史归档会话')).toBeVisible();
-    expect(screen.getByText('agent-workbench')).toBeVisible();
+    expect(screen.getByText('sidera')).toBeVisible();
 
     // Real RuntimeBrandIcon rendered as sandboxed SVG data URI
     const brandImgs = document.querySelectorAll<HTMLImageElement>('.workbench-sidebar .runtime-brand-icon__img');
@@ -573,7 +573,7 @@ describe('WBX-1 three-column shell & unified agent sidebar', () => {
     window.innerWidth = 1440;
     stubMatchMedia({ dark: false, narrow: false, overlay: false });
     saveWorkbenchLayoutPrefs({
-      ...DEFAULT_WORKBENCH_LAYOUT_PREFS,
+      ...DEFAULT_SIDERA_LAYOUT_PREFS,
       leftSidebarWidth: 360,
       rightPanelWidth: 560
     });
@@ -614,7 +614,7 @@ describe('WBX-1 three-column shell & unified agent sidebar', () => {
 
   it('reacts live to prefers-color-scheme changes when theme is system', async () => {
     const media = stubMatchMedia({ dark: false, narrow: false });
-    saveWorkbenchLayoutPrefs({ ...DEFAULT_WORKBENCH_LAYOUT_PREFS, theme: 'system' });
+    saveWorkbenchLayoutPrefs({ ...DEFAULT_SIDERA_LAYOUT_PREFS, theme: 'system' });
     render(<App />);
 
     await screen.findByText('重构三列工作台');
@@ -751,7 +751,7 @@ describe('WorkbenchAppearancePopover', () => {
     expect(document.documentElement.style.getPropertyValue('--right-panel-width')).toBe('420px');
 
     const stored = JSON.parse(
-      window.localStorage.getItem(WORKBENCH_LAYOUT_PREFS_STORAGE_KEY) ?? '{}'
+      window.localStorage.getItem(SIDERA_LAYOUT_PREFS_STORAGE_KEY) ?? '{}'
     );
     expect(stored).toMatchObject({
       theme: 'dark',
@@ -774,7 +774,7 @@ describe('WorkbenchAppearancePopover', () => {
   });
 
   it('keeps focus on popover setting buttons during keyboard updates, handles outside blank clicks, and recovers focus after trigger unmount', async () => {
-    saveWorkbenchLayoutPrefs({ ...DEFAULT_WORKBENCH_LAYOUT_PREFS, leftSidebarOpen: false });
+    saveWorkbenchLayoutPrefs({ ...DEFAULT_SIDERA_LAYOUT_PREFS, leftSidebarOpen: false });
     const user = userEvent.setup();
     render(<App />);
 
@@ -860,7 +860,7 @@ describe('WBX-1 R3 regression closures', () => {
 
       await screen.findByText('重构三列工作台');
       const initialWrites = setItemSpy.mock.calls.filter(
-        ([key]) => key === WORKBENCH_LAYOUT_PREFS_STORAGE_KEY
+        ([key]) => key === SIDERA_LAYOUT_PREFS_STORAGE_KEY
       );
       expect(initialWrites).toHaveLength(0);
 
@@ -871,12 +871,12 @@ describe('WBX-1 R3 regression closures', () => {
 
       await waitFor(() => {
         const prefWrites = setItemSpy.mock.calls.filter(
-          ([key]) => key === WORKBENCH_LAYOUT_PREFS_STORAGE_KEY
+          ([key]) => key === SIDERA_LAYOUT_PREFS_STORAGE_KEY
         );
         expect(prefWrites).toHaveLength(1);
       });
       const prefWrites = setItemSpy.mock.calls.filter(
-        ([key]) => key === WORKBENCH_LAYOUT_PREFS_STORAGE_KEY
+        ([key]) => key === SIDERA_LAYOUT_PREFS_STORAGE_KEY
       );
       expect(JSON.parse(prefWrites[0]![1])).toMatchObject({ theme: 'dark' });
     } finally {

@@ -5,7 +5,7 @@ import type { RuntimeHandoffTurn } from '../contracts.js';
 import { RuntimeModuleError } from '../errors.js';
 import type { ValidatedSkillPackageFile } from '../resource-content.js';
 
-export const WORKBENCH_SKILLS_MCP_SERVER_NAME = 'workbench-skills';
+export const SIDERA_SKILLS_MCP_SERVER_NAME = 'sidera-skills';
 export const MAX_INLINE_SKILL_PROMPT_CHARS = 24_000;
 
 export interface PreparedRoleSkill {
@@ -63,7 +63,7 @@ export function extractSkillFrontmatterMetadata(
 /**
  * Combines explicit role instructions with a compact catalog index of mounted
  * skills (`name` + `description` only). Full `SKILL.md` contents and bundled
- * files are fetched on demand through the local `workbench-skills` MCP tools.
+ * files are fetched on demand through the local `sidera-skills` MCP tools.
  */
 export function buildRoleSkillSystemPrompt(
   instructions: readonly string[],
@@ -82,7 +82,7 @@ export function buildRoleSkillSystemPrompt(
     );
     sections.push(
       [
-        'Mounted role skills (on-demand via MCP server `workbench-skills`):',
+        'Mounted role skills (on-demand via MCP server `sidera-skills`):',
         ...catalogLines,
         'When a task needs a mounted skill specification or bundled asset, call `read_role_skill` with `{ "skillName": "<name>" }` to read its `SKILL.md` and file list, or `read_role_skill_file` with `{ "skillName": "<name>", "relativePath": "<path>" }` to read a listed file.'
       ].join('\n')
@@ -104,12 +104,12 @@ function inlineSkillBlock(skill: PreparedRoleSkill): string {
     .filter((file) => file.encoding === 'utf8' && file.path !== 'SKILL.md')
     .sort((left, right) => left.path.localeCompare(right.path, 'en'));
   const parts = [
-    `<workbench_mounted_skill name="${skill.name}">`,
+    `<sidera_mounted_skill name="${skill.name}">`,
     root?.content ?? '',
     ...files.map((file) =>
       [`<skill_file path="${file.path}">`, file.content, '</skill_file>'].join('\n')
     ),
-    '</workbench_mounted_skill>'
+    '</sidera_mounted_skill>'
   ];
   return parts.filter((part) => part !== '').join('\n');
 }
@@ -428,13 +428,13 @@ export async function startRoleSkillMcpServer(
   }
 
   // Lazy-import `@botiverse/oar` only when local MCP tools are actually mounted
-  // so root `@workbench/runtime` import stays zero-I/O and low-memory.
+  // so root `@sidera/runtime` import stays zero-I/O and low-memory.
   const { serveMcpTools } = await import('@botiverse/oar');
   return serveMcpTools({
-    name: WORKBENCH_SKILLS_MCP_SERVER_NAME,
+    name: SIDERA_SKILLS_MCP_SERVER_NAME,
     instructions:
       skills.length > 0
-        ? 'Read-only access to the pinned skill packages mounted for the active Agent Workbench role and to earlier turns of this conversation.'
+        ? 'Read-only access to the pinned skill packages mounted for the active SIDERA role and to earlier turns of this conversation.'
         : 'Read-only access to earlier turns of this conversation.',
     tools
   });

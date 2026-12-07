@@ -695,7 +695,7 @@ export function ChatWorkspaceDrawer({
       if (workspaceSummary?.status === 'unauthorized') {
         return (
           <p className="workspace-drawer__empty">
-            当前项目目录未在 <code>WORKBENCH_PROJECT_ROOT</code> 授权范围内，无法枚举文件树。
+            当前项目目录未在 <code>SIDERA_PROJECT_ROOT</code> 授权范围内，无法枚举文件树。
           </p>
         );
       }
@@ -715,7 +715,7 @@ export function ChatWorkspaceDrawer({
           {!projectAuthorized ? (
             <p className="workspace-drawer__hint">
               当前可使用「插入路径」；如需服务端文件切片引用，可在启动服务时配置{' '}
-              <code>WORKBENCH_PROJECT_ROOT</code>。
+              <code>SIDERA_PROJECT_ROOT</code>。
             </p>
           ) : null}
         </>
@@ -743,7 +743,7 @@ export function ChatWorkspaceDrawer({
       if (workspaceSummary?.status === 'unauthorized') {
         return (
           <p className="workspace-drawer__empty">
-            当前目录未在 <code>WORKBENCH_PROJECT_ROOT</code> 授权范围内，无法检测 Git 状态。
+            当前目录未在 <code>SIDERA_PROJECT_ROOT</code> 授权范围内，无法检测 Git 状态。
           </p>
         );
       }

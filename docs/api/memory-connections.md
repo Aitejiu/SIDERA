@@ -1,10 +1,10 @@
 # Managed memory connections
 
-This is the W09 A1 host surface for one pinned MCP memory engine. It is an ordinary `workbench-mcp-v1` MCP connection underneath; the product does not introduce a second Runtime gateway, search index, or automatic chat-history injection.
+This is the W09 A1 host surface for one pinned MCP memory engine. It is an ordinary `sidera-mcp-v1` MCP connection underneath; the product does not introduce a second Runtime gateway, search index, or automatic chat-history injection.
 
 ## Engine pin
 
-The only preset engine is `@modelcontextprotocol/server-memory@2.1.1`, installed as a production dependency of `@workbench/server`. The host resolves its exact `dist/index.js`, verifies the package version, bin, Node `>=24`, and entry SHA256 `2171a2d4…`, and launches the array `[realpath(process.execPath), entry]`. It does not use `npx`, a shell, a global install, or a cross-repository path, and it does not import the engine.
+The only preset engine is `@modelcontextprotocol/server-memory@2.1.1`, installed as a production dependency of `@sidera/server`. The host resolves its exact `dist/index.js`, verifies the package version, bin, Node `>=24`, and entry SHA256 `2171a2d4…`, and launches the array `[realpath(process.execPath), entry]`. It does not use `npx`, a shell, a global install, or a cross-repository path, and it does not import the engine.
 
 ## HTTP surface
 

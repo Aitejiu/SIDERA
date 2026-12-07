@@ -15,7 +15,7 @@ const operationId = '22222222-2222-4222-8222-222222222222';
 const inputId = '33333333-3333-4333-8333-333333333333';
 const failedOperationId = '55555555-5555-4555-8555-555555555555';
 const roleId = '44444444-4444-4444-8444-444444444444';
-const storageKey = `workbench.chat-context-restart.v1:${chatId}`;
+const storageKey = `sidera.chat-context-restart.v1:${chatId}`;
 
 function intent(overrides: Partial<ContextRestartIntent> = {}): ContextRestartIntent {
   return {
@@ -117,7 +117,7 @@ describe('tab-scoped context restart intent', () => {
 
   it('skips malformed keys without skipping a later valid chat intent', () => {
     const otherChatId = '77777777-7777-4777-8777-777777777777';
-    const otherKey = `workbench.chat-context-restart.v1:${otherChatId}`;
+    const otherKey = `sidera.chat-context-restart.v1:${otherChatId}`;
     window.sessionStorage.setItem(storageKey, '{bad');
     window.sessionStorage.setItem(
       otherKey,

@@ -12,8 +12,8 @@ import type {
   HerdrReadScreenResult,
   HerdrRunTerminalParams,
   HerdrTerminalRecord
-} from '@workbench/runtime';
-import { createWorkbenchApp, type WorkbenchApp } from '../src/app.js';
+} from '@sidera/runtime';
+import { createSideraApp, type SideraApp } from '../src/app.js';
 
 class FakeServerHerdrTransport implements HerdrCoreTransport {
   readonly terminals = new Map<string, HerdrTerminalRecord>();
@@ -245,7 +245,7 @@ function connectSse(url: string): Promise<SseClient> {
 }
 
 const tempDirs: string[] = [];
-const openApps: WorkbenchApp[] = [];
+const openApps: SideraApp[] = [];
 
 function makeTempDir(prefix: string): string {
   const dir = mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -278,7 +278,7 @@ describe('interactive terminal HTTP/SSE API', () => {
     const opencodeExe = makeExecutable(binDir, 'opencode');
     const transport = new FakeServerHerdrTransport();
 
-    const wb = await createWorkbenchApp({
+    const wb = await createSideraApp({
       dataDir,
       runtimeProbeVersion: async (_exe, kind) => (kind === 'opencode' ? 'v2.2.7' : 'v0.170.0'),
       runtimeInteractiveTerminalTransport: transport,
@@ -465,7 +465,7 @@ describe('interactive terminal HTTP/SSE API', () => {
     expect(lateGen1.json().error).toBe('terminal_generation_mismatch');
     expect(transport.inputLog.get(gen2.identity.address)).toEqual([]);
 
-    // WorkbenchApp.close() drains promptly even with active SSE observer sse2 still connected!
+    // SideraApp.close() drains promptly even with active SSE observer sse2 still connected!
     await wb.close();
     openApps.splice(openApps.indexOf(wb), 1);
     expect(transport.stopped).toBe(true);
@@ -480,7 +480,7 @@ describe('interactive terminal HTTP/SSE API', () => {
     const codexExe = makeExecutable(binDir, 'codex');
     const transport = new FakeServerHerdrTransport();
 
-    const wb = await createWorkbenchApp({
+    const wb = await createSideraApp({
       dataDir,
       runtimeProbeVersion: async () => 'v0.170.0',
       runtimeInteractiveTerminalTransport: transport

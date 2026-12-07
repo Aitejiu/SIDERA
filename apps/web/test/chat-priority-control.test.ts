@@ -16,7 +16,7 @@ const INPUT = '11111111-1111-4111-8111-111111111111';
 const EXPECTED = '22222222-2222-4222-8222-222222222222';
 const OPERATION = '33333333-3333-4333-8333-333333333333';
 const OTHER = '44444444-4444-4444-8444-444444444444';
-const KEY = (chatId: string) => `workbench.chat-priority.v1:${chatId}`;
+const KEY = (chatId: string) => `sidera.chat-priority.v1:${chatId}`;
 
 beforeEach(() => {
   window.sessionStorage.clear();

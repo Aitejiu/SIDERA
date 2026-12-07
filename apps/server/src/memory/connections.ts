@@ -9,8 +9,8 @@ import {
   type ResourceRef,
   type ResourceSummary,
   type ResourceOwnership
-} from '@workbench/catalog';
-import { validateMcpDefinition, type McpDefinition, type McpDefinitionRead } from '@workbench/runtime';
+} from '@sidera/catalog';
+import { validateMcpDefinition, type McpDefinition, type McpDefinitionRead } from '@sidera/runtime';
 
 import { MemoryConnectionError } from './errors.js';
 import { resolveMemoryEngine, type MemoryEngine } from './engine.js';
@@ -63,7 +63,7 @@ function engineInfo(engine: MemoryEngine): MemoryConnectionSummary['engine'] {
 }
 function expectedDefinition(engine: MemoryEngine, filePath: string): McpDefinition {
   return {
-    format: 'workbench-mcp-v1',
+    format: 'sidera-mcp-v1',
     transport: 'stdio',
     enabled: true,
     command: [engine.nodePath, engine.entryPath],
@@ -205,7 +205,7 @@ export class MemoryConnectionService {
       };
     }
     const missing: string[] = [];
-    const definition = summary.package?.format === 'workbench-mcp-v1' && !summary.missing.includes('body');
+    const definition = summary.package?.format === 'sidera-mcp-v1' && !summary.missing.includes('body');
     if (!definition) missing.push('definition');
     let engine: MemoryEngine | undefined;
     try { engine = this.#engine(); }

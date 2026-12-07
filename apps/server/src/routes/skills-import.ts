@@ -18,7 +18,7 @@ import {
   type CatalogModule,
   type ResourceSummary,
   type RoleSummary
-} from '@workbench/catalog';
+} from '@sidera/catalog';
 import {
   SKILL_LIMITS,
   extractSkillFrontmatterMetadata,
@@ -26,7 +26,7 @@ import {
   validateSkillPackage,
   type ResourceSourceFile,
   type SkillPackageInput
-} from '@workbench/runtime';
+} from '@sidera/runtime';
 
 const UUID =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -109,7 +109,7 @@ function slugify(value: string): string {
     .replace(/-+$/g, '');
 }
 
-const MISSING_FRONTMATTER_NAME = '__workbench_missing_skill_frontmatter_name__';
+const MISSING_FRONTMATTER_NAME = '__sidera_missing_skill_frontmatter_name__';
 
 function rewriteFrontmatterName(content: string, name: string): string {
   return rewriteSkillFrontmatterName(content, name);
@@ -301,7 +301,7 @@ async function discoverHostSkills(
         : { path: file.path, encoding: file.encoding, content: file.content }
     );
     const packageInput: SkillPackageInput = {
-      format: 'workbench-skill-v1',
+      format: 'sidera-skill-v1',
       files: packageFiles
     };
     try {

@@ -33,7 +33,7 @@ function tempDir(prefix = 'workbench-agt-m2-runtime-'): string {
 
 function preparedSkill(skillBody: string, extra: Record<string, string> = {}): PreparedRoleSkill {
   const validated = validateSkillPackage({
-    format: 'workbench-skill-v1',
+    format: 'sidera-skill-v1',
     files: [
       { path: 'SKILL.md', encoding: 'utf8', content: skillBody },
       ...Object.entries(extra).map(([filePath, content]) => ({
@@ -169,7 +169,7 @@ describe('AGT-M2 inline role skill degradation', () => {
     expect(canInlineRoleSkills([skill])).toBe(true);
     const prompt = buildInlineRoleSkillSystemPrompt(['role instructions'], [skill]);
     expect(prompt).toContain('role instructions');
-    expect(prompt).toContain('<workbench_mounted_skill name="test-skill">');
+    expect(prompt).toContain('<sidera_mounted_skill name="test-skill">');
     expect(prompt).toContain('BODY');
     expect(prompt).toContain('<skill_file path="notes.txt">');
     expect(prompt).toContain('attachment text');
@@ -207,7 +207,7 @@ describe('AGT-M2 inline role skill degradation', () => {
   it('accepts real-world long descriptions and metadata keys', () => {
     const longDescription = 'description '.repeat(250);
     const validated = validateSkillPackage({
-      format: 'workbench-skill-v1',
+      format: 'sidera-skill-v1',
       files: [
         {
           path: 'SKILL.md',
@@ -253,7 +253,7 @@ rl.on('line', (line) => {
 });
 `;
     const definition: McpDefinition = {
-      format: 'workbench-mcp-v1',
+      format: 'sidera-mcp-v1',
       transport: 'stdio',
       enabled: true,
       command: [process.execPath, '-e', script],
@@ -286,7 +286,7 @@ fs.writeFileSync(process.env.PID_FILE, process.pid + '\\n' + child.pid + '\\n');
 setInterval(() => {}, 1000);
 `;
     const definition: McpDefinition = {
-      format: 'workbench-mcp-v1',
+      format: 'sidera-mcp-v1',
       transport: 'stdio',
       enabled: true,
       command: [process.execPath, '-e', script],
@@ -334,7 +334,7 @@ setInterval(() => {}, 1000);
       const authorization = served.server.headers?.Authorization;
       if (authorization === undefined) throw new Error('missing bearer auth');
       const definition: McpDefinition = {
-        format: 'workbench-mcp-v1',
+        format: 'sidera-mcp-v1',
         transport: 'http',
         enabled: true,
         url: served.server.url,
@@ -352,10 +352,10 @@ setInterval(() => {}, 1000);
   it('returns a clean failure for ENOENT and early-exit stdio commands', async () => {
     const missing = await probeMcpServer({
       definition: {
-        format: 'workbench-mcp-v1',
+        format: 'sidera-mcp-v1',
         transport: 'stdio',
         enabled: true,
-        command: ['/nonexistent/workbench-mcp-probe-xyz']
+        command: ['/nonexistent/sidera-mcp-probe-xyz']
       },
       timeoutMs: 1_000
     });
@@ -370,7 +370,7 @@ setTimeout(() => process.exit(2), 50);
 `;
     const early = await probeMcpServer({
       definition: {
-        format: 'workbench-mcp-v1',
+        format: 'sidera-mcp-v1',
         transport: 'stdio',
         enabled: true,
         command: [process.execPath, '-e', script],
@@ -405,7 +405,7 @@ rl.on('line', (line) => {
 `;
     const result = await probeMcpServer({
       definition: {
-        format: 'workbench-mcp-v1',
+        format: 'sidera-mcp-v1',
         transport: 'stdio',
         enabled: true,
         command: [process.execPath, '-e', script],
@@ -430,7 +430,7 @@ rl.on('line', (line) => {
       if (address === null || typeof address === 'string') throw new Error('missing address');
       const result = await probeMcpServer({
         definition: {
-          format: 'workbench-mcp-v1',
+          format: 'sidera-mcp-v1',
           transport: 'http',
           enabled: true,
           url: `http://127.0.0.1:${address.port}/mcp`
@@ -455,7 +455,7 @@ rl.on('line', (line) => {
       if (address === null || typeof address === 'string') throw new Error('missing address');
       const result = await probeMcpServer({
         definition: {
-          format: 'workbench-mcp-v1',
+          format: 'sidera-mcp-v1',
           transport: 'http',
           enabled: true,
           url: `http://127.0.0.1:${address.port}/mcp`
@@ -492,7 +492,7 @@ rl.on('line', (line) => {
 `;
     const result = await probeMcpServer({
       definition: {
-        format: 'workbench-mcp-v1',
+        format: 'sidera-mcp-v1',
         transport: 'stdio',
         enabled: true,
         command: [process.execPath, '-e', script]

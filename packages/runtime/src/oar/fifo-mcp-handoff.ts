@@ -60,7 +60,7 @@ export async function probeStrictFifoAvailable(
   if (process.platform === 'win32') return false;
   let dir: string | undefined;
   try {
-    dir = await fs.mkdtemp(path.join(os.tmpdir(), 'workbench-fifo-probe-'));
+    dir = await fs.mkdtemp(path.join(os.tmpdir(), 'sidera-fifo-probe-'));
     await fs.chmod(dir, 0o700);
     const fifoPath = path.join(dir, 'probe.fifo');
     const created = await makeFifo(fifoPath);
@@ -924,7 +924,7 @@ export async function createStrictFifoMcpHandoff(
     );
   }
 
-  const prefix = kind === 'claude' ? 'workbench-claude-mcp-' : 'workbench-qoder-mcp-';
+  const prefix = kind === 'claude' ? 'sidera-claude-mcp-' : 'sidera-qoder-mcp-';
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), prefix));
   const fifoPath = path.join(dir, 'mcp.json');
   try {

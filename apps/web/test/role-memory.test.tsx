@@ -36,7 +36,7 @@ const transientId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
 const loadingId = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
 const brokenId = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
 const packageValue: McpPackageSummary = {
-  format: 'workbench-mcp-v1', transport: 'stdio', enabled: true, digest: 'sha256:digest', credentialIds: []
+  format: 'sidera-mcp-v1', transport: 'stdio', enabled: true, digest: 'sha256:digest', credentialIds: []
 };
 function resource(id: string, name: string, overrides: Partial<ResourceSummary> = {}): ResourceSummary {
   return {

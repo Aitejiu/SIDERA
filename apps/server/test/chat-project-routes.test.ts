@@ -5,9 +5,9 @@ import path from 'node:path';
 import Fastify from 'fastify';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { ChatModuleError, type ChatModule } from '@workbench/chat';
+import { ChatModuleError, type ChatModule } from '@sidera/chat';
 
-import { resolveServerConfig, WorkbenchConfigError } from '../src/config.js';
+import { resolveServerConfig, SideraConfigError } from '../src/config.js';
 import { chatErrorStatus, registerChatRoutes } from '../src/routes/chats.js';
 
 const CHAT_ID = '00000000-0000-4000-8000-000000000001';
@@ -140,25 +140,25 @@ describe('W10 A1 chat project HTTP surface', () => {
     }
   });
 
-  it('accepts WORKBENCH_PROJECT_ROOT only as an existing absolute directory', () => {
+  it('accepts SIDERA_PROJECT_ROOT only as an existing absolute directory', () => {
     const root = temporaryDirectory();
     const configured = resolveServerConfig({
-      WORKBENCH_DATA_DIR: path.join(root, 'data'),
-      WORKBENCH_PROJECT_ROOT: root
+      SIDERA_DATA_DIR: path.join(root, 'data'),
+      SIDERA_PROJECT_ROOT: root
     });
     expect(configured.projectRoots).toEqual([realpathSync(root)]);
 
     expect(() =>
       resolveServerConfig({
-        WORKBENCH_DATA_DIR: path.join(root, 'data'),
-        WORKBENCH_PROJECT_ROOT: 'relative/project'
+        SIDERA_DATA_DIR: path.join(root, 'data'),
+        SIDERA_PROJECT_ROOT: 'relative/project'
       })
-    ).toThrow(WorkbenchConfigError);
+    ).toThrow(SideraConfigError);
     expect(() =>
       resolveServerConfig({
-        WORKBENCH_DATA_DIR: path.join(root, 'data'),
-        WORKBENCH_PROJECT_ROOT: path.join(root, 'missing')
+        SIDERA_DATA_DIR: path.join(root, 'data'),
+        SIDERA_PROJECT_ROOT: path.join(root, 'missing')
       })
-    ).toThrow(WorkbenchConfigError);
+    ).toThrow(SideraConfigError);
   });
 });

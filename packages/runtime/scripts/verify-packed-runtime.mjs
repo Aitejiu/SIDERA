@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 /**
- * Reproducible offline package-external verification for @workbench/runtime (OAR-3).
+ * Reproducible offline package-external verification for @sidera/runtime (OAR-3).
  *
  * Builds the fixed source after cleaning stale dist artifacts, packs
- * @workbench/runtime and its locked transitive dependency closure from the
+ * @sidera/runtime and its locked transitive dependency closure from the
  * repo's node_modules, installs 100% offline into a temporary consumer outside
  * the repo (empty npmrc, empty cache, --omit=optional, zero network), verifies
  * strict NodeNext ESM/TypeScript consumption, and executes package-external
@@ -40,7 +40,7 @@ const outIndex = process.argv.indexOf('--out');
 const outDir = outIndex >= 0
   ? path.resolve(repoRoot, process.argv[outIndex + 1])
   : path.join(repoRoot, 'docs/private/evidence/oar-3/packed-runtime-run');
-const work = mkdtempSync(path.join(tmpdir(), 'workbench-oar3-pack-'));
+const work = mkdtempSync(path.join(tmpdir(), 'sidera-oar3-pack-'));
 const artifacts = path.join(work, 'artifacts');
 const consumer = path.join(work, 'consumer');
 const isolatedHome = path.join(work, 'home');
@@ -102,7 +102,7 @@ Object.assign(controlledEnv, {
 });
 
 const result = {
-  schema: 'workbench.runtime-package/oar-3/verification/3',
+  schema: 'sidera.runtime-package/oar-3/verification/3',
   target: null,
   trackedTreeClean: null,
   platform: process.platform,
@@ -389,7 +389,7 @@ try {
         private: true,
         type: 'module',
         dependencies: {
-          '@workbench/runtime': `file:${tarball}`,
+          '@sidera/runtime': `file:${tarball}`,
           '@botiverse/oar': `file:${depByName.get('@botiverse/oar').tarball}`,
           yaml: `file:${depByName.get('yaml').tarball}`
         },
@@ -414,7 +414,7 @@ try {
     '--no-fund',
     '--no-package-lock'
   ], consumer);
-  const runtimeLink = path.join(consumer, 'node_modules', '@workbench', 'runtime');
+  const runtimeLink = path.join(consumer, 'node_modules', '@sidera', 'runtime');
   const installed = existsSync(runtimeLink);
   const workspaceLink = installed && lstatSync(runtimeLink).isSymbolicLink();
   const installedPackage = installed
@@ -476,7 +476,7 @@ try {
   }
   const expectedEntry = pathToFileURL(path.join(realpathSync(runtimeLink), 'dist', 'index.js')).href;
   if (
-    parsedEsm.version !== 'workbench.v1' ||
+    parsedEsm.version !== 'sidera.v1' ||
     parsedEsm.migrations !== expectedMigrations ||
     parsedEsm.schemaVersion !== expectedSchemaVersion
   ) {
@@ -525,7 +525,7 @@ try {
         private: true,
         type: 'module',
         dependencies: {
-          '@workbench/runtime': `file:${tarball}`,
+          '@sidera/runtime': `file:${tarball}`,
           '@botiverse/oar': `file:${depByName.get('@botiverse/oar').tarball}`,
           yaml: `file:${depByName.get('yaml').tarball}`,
           '@earendil-works/pi-coding-agent': `file:${depByName.get('@earendil-works/pi-coding-agent').tarball}`,

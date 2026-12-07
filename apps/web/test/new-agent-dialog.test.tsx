@@ -147,7 +147,7 @@ const sharedMcp: ResourceSummary = {
   name: 'Shared MCP',
   revision: 2,
   package: {
-    format: 'workbench-mcp-v1',
+    format: 'sidera-mcp-v1',
     transport: 'stdio',
     enabled: true,
     digest: 'sha256:shared',

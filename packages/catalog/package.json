@@ -1,5 +1,5 @@
 {
-  "name": "@workbench/catalog",
+  "name": "@sidera/catalog",
   "version": "0.1.0",
   "private": true,
   "type": "module",
@@ -16,7 +16,7 @@
   ],
   "dependencies": {
     "@napi-rs/keyring": "^2.1.2",
-    "@workbench/runtime": "0.1.0"
+    "@sidera/runtime": "0.1.0"
   },
   "scripts": {
     "build": "tsc -b",

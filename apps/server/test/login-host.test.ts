@@ -3,7 +3,7 @@ import { EventEmitter } from 'node:events';
 import { describe, expect, it, vi } from 'vitest';
 
 import { ForegroundTerminalLoginHost } from '../src/login-host.js';
-import type { RuntimeNativeLoginPlan } from '@workbench/runtime';
+import type { RuntimeNativeLoginPlan } from '@sidera/runtime';
 
 function plan(): RuntimeNativeLoginPlan {
   return {

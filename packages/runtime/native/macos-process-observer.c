@@ -11,7 +11,7 @@
 #include <sys/types.h>
 #include <unistd.h>
 
-#define SCHEMA "workbench.macos-process-observer/1"
+#define SCHEMA "sidera.macos-process-observer/1"
 #define MAX_ARGC 4096
 #define MAX_ARGS_BYTES (16u * 1024u * 1024u)
 

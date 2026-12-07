@@ -104,7 +104,7 @@ export function definitionFromEditor(state: EditorState): { definition?: McpDefi
     if (environment.error !== undefined) return { error: environment.error };
     return {
       definition: {
-        format: 'workbench-mcp-v1',
+        format: 'sidera-mcp-v1',
         transport: 'stdio',
         enabled: state.enabled,
         command: [...state.command],
@@ -120,7 +120,7 @@ export function definitionFromEditor(state: EditorState): { definition?: McpDefi
   if (headers.error !== undefined) return { error: headers.error };
   return {
     definition: {
-      format: 'workbench-mcp-v1',
+      format: 'sidera-mcp-v1',
       transport: 'http',
       enabled: state.enabled,
       url: state.url,

@@ -1,15 +1,26 @@
 /**
- * Public Runtime contracts, contract version `workbench.v1`.
+ * Public Runtime contracts, contract version `sidera.v1`.
  *
- * These types are the serializable boundary between a host (the workbench
+ * These types are the serializable boundary between a host (the SIDERA
  * server, chat, or a future headless consumer) and the Runtime module. Native
  * ids stay opaque strings; product ids are UUID strings.
  *
  * Semantic mapping to the SIDERA agent contracts is documented in
  * packages/runtime/ARCHITECTURE.md.
  */
-export const WORKBENCH_CONTRACT_VERSION = 'workbench.v1';
-export type WorkbenchContractVersion = typeof WORKBENCH_CONTRACT_VERSION;
+export const SIDERA_CONTRACT_VERSION = 'sidera.v1';
+export type SideraContractVersion = typeof SIDERA_CONTRACT_VERSION;
+
+/**
+ * Contract version persisted by builds from before the 2026-12-07 SIDERA
+ * rename. It is accepted when reading existing rows but never written.
+ */
+export const LEGACY_CONTRACT_VERSION = 'workbench.v1';
+export type ReadableContractVersion = SideraContractVersion | typeof LEGACY_CONTRACT_VERSION;
+
+export function isReadableContractVersion(value: unknown): value is ReadableContractVersion {
+  return value === SIDERA_CONTRACT_VERSION || value === LEGACY_CONTRACT_VERSION;
+}
 
 /** Stable product identifier. The product generates and owns these UUIDs. */
 export type Uuid = string;
@@ -226,7 +237,7 @@ export interface RuntimeExecutionRequest {
 export type OperationStatus = 'accepted' | 'busy' | 'rejected' | 'unknown';
 
 export interface ExecutionStartReceipt {
-  readonly contractVersion: WorkbenchContractVersion;
+  readonly contractVersion: SideraContractVersion;
   readonly operationId: Uuid;
   readonly status: OperationStatus;
   readonly executionId?: Uuid;
@@ -244,7 +255,7 @@ export type ExecutionState =
   | 'unknown';
 
 export interface ExecutionSnapshot {
-  readonly contractVersion: WorkbenchContractVersion;
+  readonly contractVersion: SideraContractVersion;
   readonly executionId: Uuid;
   readonly runtimeId: Uuid;
   readonly state: ExecutionState;
@@ -335,7 +346,7 @@ export interface RuntimeCompactionRequest {
 }
 
 export interface RuntimeCompactionReceipt {
-  readonly contractVersion: WorkbenchContractVersion;
+  readonly contractVersion: SideraContractVersion;
   readonly operationId: Uuid;
   readonly status: 'completed' | 'unconfirmed';
   readonly reasonCode?: string;
@@ -360,7 +371,7 @@ export type ExecutionEventKind =
   | 'unknown';
 
 export interface ExecutionEvent {
-  readonly contractVersion: WorkbenchContractVersion;
+  readonly contractVersion: SideraContractVersion;
   readonly executionId: Uuid;
   /** Positive, gap-free per execution. */
   readonly sequence: number;
@@ -620,7 +631,7 @@ export interface RuntimeModelSelection {
 }
 
 export interface RuntimeModelInspection {
-  readonly contractVersion: WorkbenchContractVersion;
+  readonly contractVersion: SideraContractVersion;
   readonly runtimeId: Uuid;
   readonly checkedAt: IsoDateTime;
   readonly status: 'observed' | 'unconfirmed' | 'unsupported';
@@ -785,7 +796,7 @@ export interface RuntimePermissionRule {
 
 /** Null means no Session-level override; [] is an explicit empty ruleset. */
 export interface RuntimeSessionPermissionPolicy {
-  readonly contractVersion: WorkbenchContractVersion;
+  readonly contractVersion: SideraContractVersion;
   readonly nativeSessionRef: NativeSessionRef;
   readonly rules: readonly RuntimePermissionRule[] | null;
   /** Opaque content fingerprint of the Session identity and ordered rules. */
@@ -801,7 +812,7 @@ export interface ExecutionRecoveryRequest {
 }
 
 export interface ExecutionRecoveryReceipt {
-  readonly contractVersion: WorkbenchContractVersion;
+  readonly contractVersion: SideraContractVersion;
   readonly operationId: Uuid;
   readonly executionId: Uuid;
   readonly status: 'resolved' | 'busy' | 'rejected' | 'unknown';
@@ -816,7 +827,7 @@ export interface RuntimeSessionPermissionUpdate {
 }
 
 export interface RuntimeSessionPermissionReceipt {
-  readonly contractVersion: WorkbenchContractVersion;
+  readonly contractVersion: SideraContractVersion;
   readonly operationId: Uuid;
   readonly nativeSessionRef: NativeSessionRef;
   readonly status: 'applied' | 'busy' | 'rejected' | 'unknown';
@@ -880,7 +891,7 @@ export interface RuntimePreparationResources {
 
 /** Non-secret persisted delivery facts; live connection state is never stored. */
 export interface RuntimePreparationResourceSnapshot {
-  readonly schema: 'workbench.runtime-preparation-resources-v1';
+  readonly schema: 'sidera.runtime-preparation-resources-v1';
   readonly deliveryVersion: string;
   readonly workspaceDirectory?: string;
   readonly authSource?: RuntimeAuthSource;
@@ -1251,7 +1262,7 @@ export interface RuntimeUsageModelBreakdown {
 }
 
 export interface RuntimeUsageSummary {
-  readonly contractVersion: WorkbenchContractVersion;
+  readonly contractVersion: SideraContractVersion;
   readonly runtimeId: Uuid;
   readonly kind?: string;
   readonly days: number;

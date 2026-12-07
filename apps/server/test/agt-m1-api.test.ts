@@ -7,7 +7,7 @@ import {
   ChatModuleError,
   createChatModule,
   type ChatService
-} from '@workbench/chat';
+} from '@sidera/chat';
 import { registerChatRoutes, sendChatError } from '../src/routes/chats.js';
 
 const CHAT_ID = '11111111-1111-4111-8111-111111111111';

@@ -1,5 +1,5 @@
 {
-  "name": "@workbench/runtime",
+  "name": "@sidera/runtime",
   "version": "0.1.0",
   "private": true,
   "type": "module",

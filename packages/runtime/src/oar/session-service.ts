@@ -13,7 +13,7 @@ import type {
 } from '@botiverse/oar';
 
 import {
-  WORKBENCH_CONTRACT_VERSION,
+  SIDERA_CONTRACT_VERSION,
   isExecutionPermissionMode,
   type ExecutionPermissionMode,
   type ExecutionPermissionProfile,
@@ -89,7 +89,7 @@ import {
 } from './environment.js';
 import { selectCredentialEnvName } from './model-inspection-service.js';
 import {
-  WORKBENCH_SKILLS_MCP_SERVER_NAME,
+  SIDERA_SKILLS_MCP_SERVER_NAME,
   buildInlineRoleSkillSystemPrompt,
   buildRoleSkillSystemPrompt,
   canInlineRoleSkills,
@@ -157,7 +157,7 @@ function safeMcpServerKeys(
   const used = new Set<string>();
   const forbidden = (key: string): boolean =>
     RESERVED_MCP_NAMES.has(key) ||
-    (reserveSkillsName && key === WORKBENCH_SKILLS_MCP_SERVER_NAME);
+    (reserveSkillsName && key === SIDERA_SKILLS_MCP_SERVER_NAME);
   const keyOf = (pin: McpPin): string => `${pin.resourceId ?? ''}@${pin.revision ?? ''}`;
 
   // Keep every already-safe original name verbatim so existing sessions and
@@ -196,7 +196,7 @@ function safeMcpServerKeys(
   return keys;
 }
 
-const INTERNAL_PORTS_SYMBOL = Symbol('workbench.oar.internalPorts');
+const INTERNAL_PORTS_SYMBOL = Symbol('sidera.oar.internalPorts');
 
 function assertUuid(value: unknown, field: string): asserts value is string {
   if (typeof value !== 'string' || !UUID_PATTERN.test(value)) {
@@ -229,7 +229,7 @@ export function accessibleWorkspace(directory: string): string {
 }
 
 export function agentIdFor(scopeId: string): string {
-  return `workbench-${scopeId}`;
+  return `sidera-${scopeId}`;
 }
 
 function stableJson(value: unknown): string {
@@ -931,7 +931,7 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
       if (credentialIds.length > 0) {
         throw new RuntimeModuleError(
           'runtime_unavailable',
-          'Native-current preparation cannot be combined with a Workbench model credential.',
+          'Native-current preparation cannot be combined with a SIDERA model credential.',
           'auth_source_conflict'
         );
       }
@@ -1084,7 +1084,7 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
         let validated: ValidatedSkillPackage;
         try {
           validated = validateSkillPackage({
-            format: 'workbench-skill-v1',
+            format: 'sidera-skill-v1',
             files: item.package.files
           });
         } catch {
@@ -1174,7 +1174,7 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
           name === '' ||
           RESERVED_MCP_NAMES.has(name) ||
           seenMcps.has(name) ||
-          (preparedSkills.length > 0 && name === WORKBENCH_SKILLS_MCP_SERVER_NAME)
+          (preparedSkills.length > 0 && name === SIDERA_SKILLS_MCP_SERVER_NAME)
         ) {
           throw new RuntimeModuleError(
             'runtime_unavailable',
@@ -1471,7 +1471,7 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
       request.settings.instructions.length > 0;
     const resourceSnapshot: RuntimePreparationResourceSnapshot | undefined = persistResourceSnapshot
       ? {
-          schema: 'workbench.runtime-preparation-resources-v1',
+          schema: 'sidera.runtime-preparation-resources-v1',
           deliveryVersion: OAR_DELIVERY_VERSION,
           workspaceDirectory,
           authSource,
@@ -1992,7 +1992,7 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
           if (handle.disposed || handle.exited) return;
           if (event.kind === 'mcp_server_startup') {
             const observedAt = this.#now();
-            if (event.server === WORKBENCH_SKILLS_MCP_SERVER_NAME) {
+            if (event.server === SIDERA_SKILLS_MCP_SERVER_NAME) {
               const status =
                 event.status === 'ready'
                   ? 'available'
@@ -2205,7 +2205,7 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
         workspaceDirectory: preparation.workspaceDirectory
       });
       const ctx = this.#contextForPreparation(preparation);
-      const title = input.title?.trim() || `workbench-${preparation.scopeId.slice(0, 8)}`;
+      const title = input.title?.trim() || `sidera-${preparation.scopeId.slice(0, 8)}`;
       const handle = await this.#openManagedSession(ctx, {
         title,
         ...(input.handoffHistory === undefined ? {} : { handoffHistory: input.handoffHistory })
@@ -3238,7 +3238,7 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
     if (outcome.kind === 'completed') {
       const usage = readSessionContextUsage(session);
       return {
-        contractVersion: WORKBENCH_CONTRACT_VERSION,
+        contractVersion: SIDERA_CONTRACT_VERSION,
         operationId: request.operationId,
         status: 'completed',
         nativeSessionRef,
@@ -3247,7 +3247,7 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
     }
     if (outcome.kind === 'unconfirmed') {
       return {
-        contractVersion: WORKBENCH_CONTRACT_VERSION,
+        contractVersion: SIDERA_CONTRACT_VERSION,
         operationId: request.operationId,
         status: 'unconfirmed',
         reasonCode: outcome.code === 'timeout' ? 'compaction_timeout' : 'compaction_unconfirmed',
@@ -3257,7 +3257,7 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
     }
     if (outcome.kind === 'aborted') {
       return {
-        contractVersion: WORKBENCH_CONTRACT_VERSION,
+        contractVersion: SIDERA_CONTRACT_VERSION,
         operationId: request.operationId,
         status: 'unconfirmed',
         reasonCode: 'compaction_aborted',
@@ -3281,7 +3281,7 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
 /**
  * Module-internal assembly helper returning both the public
  * `RuntimeNativeSessionService` and the unexported `OarExecutionPortProvider`
- * bridge (`R1-05`). Never re-exported from `@workbench/runtime`.
+ * bridge (`R1-05`). Never re-exported from `@sidera/runtime`.
  */
 export function createOarNativeSessionBundle(options: OarNativeSessionServiceOptions): {
   readonly nativeSessions: OarNativeSessionService;

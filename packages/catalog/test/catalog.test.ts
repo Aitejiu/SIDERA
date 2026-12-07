@@ -137,7 +137,7 @@ describe('catalog persistence and revisions', () => {
       skill.revision,
       { actor: 'local-owner', action: 'manage' },
       {
-        format: 'workbench-skill-v1',
+        format: 'sidera-skill-v1',
         files: [
           {
             path: 'SKILL.md',
@@ -156,7 +156,7 @@ describe('catalog persistence and revisions', () => {
       mcp.revision,
       { actor: 'local-owner', action: 'manage' },
       {
-        format: 'workbench-mcp-v1',
+        format: 'sidera-mcp-v1',
         transport: 'stdio',
         enabled: true,
         command: ['/usr/bin/true']

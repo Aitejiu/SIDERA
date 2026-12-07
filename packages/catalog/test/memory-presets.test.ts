@@ -68,7 +68,7 @@ function makeService(
 }
 function mcpDefinition(filePath = '/tmp/workbench-memory/memory.jsonl') {
   return {
-    format: 'workbench-mcp-v1' as const,
+    format: 'sidera-mcp-v1' as const,
     transport: 'stdio' as const,
     enabled: true,
     command: ['/usr/bin/node', '/tmp/workbench-memory/dist/index.js'],
@@ -91,7 +91,7 @@ describe('managed memory preset publication', () => {
     );
     expect(summary.kind).toBe('mcp');
     expect(summary.configuration.workbenchPreset).toBe(MANAGED_MEMORY_PRESET);
-    expect(summary.package).toMatchObject({ format: 'workbench-mcp-v1', transport: 'stdio' });
+    expect(summary.package).toMatchObject({ format: 'sidera-mcp-v1', transport: 'stdio' });
     expect(summary.runnable).toBe(true);
     expect(prepared).toEqual([summary.resourceId]);
     expect(existsSync(path.join(root, 'commits'))).toBe(false);

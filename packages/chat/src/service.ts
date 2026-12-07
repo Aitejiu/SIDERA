@@ -3,7 +3,7 @@ import { statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import path from 'node:path';
 
-import { isExecutionPermissionMode } from '@workbench/runtime';
+import { isExecutionPermissionMode } from '@sidera/runtime';
 
 import type {
   ChatCatalogPort,
@@ -148,7 +148,7 @@ const SESSION_LOST_REASONS: ReadonlySet<string> = new Set([
  */
 function deriveHandoffOperationId(operationId: string): string {
   const hex = createHash('sha256')
-    .update(`workbench-handoff:${operationId}`)
+    .update(`sidera-handoff:${operationId}`)
     .digest('hex')
     .slice(0, 32)
     .split('');
@@ -967,7 +967,7 @@ export class ChatServiceImpl implements ChatService {
 
     await this.#resolveContextRestartAssignment(chat.roleId);
 
-    let unavailable: import('@workbench/runtime').ExecutionStartReceipt;
+    let unavailable: import('@sidera/runtime').ExecutionStartReceipt;
     try {
       unavailable = await this.#runtime.getOperation(latest.operationId);
       this.#assertOpen();
@@ -3401,7 +3401,7 @@ export class ChatServiceImpl implements ChatService {
       return;
     }
     this.#store.markRecoveryAttempted(input.inputId, true);
-    let receipt: import('@workbench/runtime').ExecutionStartReceipt;
+    let receipt: import('@sidera/runtime').ExecutionStartReceipt;
     try {
       receipt = await this.#runtime.getOperation(input.operationId);
     } catch (error) {
@@ -3573,7 +3573,7 @@ export class ChatServiceImpl implements ChatService {
     }
     let startupUnknown = false;
     try {
-      let startupSnapshot: import('@workbench/runtime').ExecutionSnapshot | undefined;
+      let startupSnapshot: import('@sidera/runtime').ExecutionSnapshot | undefined;
       const startup = this.#startupReconcile.get(executionId);
       if (
         startup !== undefined &&
@@ -3587,7 +3587,7 @@ export class ChatServiceImpl implements ChatService {
           (chat.currentExecutionState === 'running' ||
             chat.currentExecutionState === 'waiting')
         ) {
-          let reconciled: import('@workbench/runtime').ExecutionSnapshot;
+          let reconciled: import('@sidera/runtime').ExecutionSnapshot;
           try {
             reconciled = await this.#runtime.reconcileExisting(executionId);
           } catch (error) {
@@ -3982,7 +3982,7 @@ export class ChatServiceImpl implements ChatService {
     });
     if (begun === undefined || begun.status !== 'moving' || this.#closed) return 'done';
 
-    let moved: import('@workbench/runtime').RuntimeSessionMoveSubmission;
+    let moved: import('@sidera/runtime').RuntimeSessionMoveSubmission;
     try {
       moved = await this.#runtime.moveSessionForAttempt(
         nativeSessionRef,
@@ -4137,7 +4137,7 @@ export class ChatServiceImpl implements ChatService {
     if (row.status !== 'moving' && row.status !== 'unknown') return 'done';
     if (row.runtimeId === undefined || row.nativeSessionId === undefined) return 'done';
     const reference = { runtimeId: row.runtimeId, sessionId: row.nativeSessionId };
-    let verification: import('@workbench/runtime').RuntimeSessionMoveVerification;
+    let verification: import('@sidera/runtime').RuntimeSessionMoveVerification;
     try {
       verification = await this.#runtime.verifySessionMove({
         reference,
@@ -4271,7 +4271,7 @@ export class ChatServiceImpl implements ChatService {
     readonly chatId: string;
     readonly inputId: string;
     readonly operationId: string;
-    readonly receipt: import('@workbench/runtime').ExecutionStartReceipt;
+    readonly receipt: import('@sidera/runtime').ExecutionStartReceipt;
     readonly handoff?: PreparedDispatchHandoff;
   }): Promise<boolean> {
     if (input.receipt.status !== 'accepted' || input.receipt.executionId === undefined) {
@@ -4327,7 +4327,7 @@ export class ChatServiceImpl implements ChatService {
   async #applyStartFailureAndRecord(
     chat: ChatRow,
     input: ChatInputRow,
-    receipt: import('@workbench/runtime').ExecutionStartReceipt,
+    receipt: import('@sidera/runtime').ExecutionStartReceipt,
     fallback: { readonly rejected: string; readonly unknown: string },
     operationId: string
   ): Promise<StartFailureFact | undefined> {
@@ -4365,15 +4365,15 @@ export class ChatServiceImpl implements ChatService {
   async #trySessionLostHandoff(input: {
     readonly chat: ChatRow;
     readonly input: ChatInputRow;
-    readonly assignment: import('@workbench/catalog').ResolvedExecutionAssignment;
+    readonly assignment: import('@sidera/catalog').ResolvedExecutionAssignment;
     readonly workspaceDirectory: string;
     readonly operationId: string;
-    readonly receipt: import('@workbench/runtime').ExecutionStartReceipt;
+    readonly receipt: import('@sidera/runtime').ExecutionStartReceipt;
     readonly currentComposedPrompt: string;
     readonly basePromptBytes: number;
     readonly textAttachmentBytes: number;
     readonly imageCount: number;
-    readonly images: readonly import('@workbench/runtime').RuntimeInputImage[];
+    readonly images: readonly import('@sidera/runtime').RuntimeInputImage[];
   }): Promise<boolean> {
     const nativeSessionRef = input.chat.nativeSessionRef;
     const reasonCode = input.receipt.reasonCode;
@@ -4433,7 +4433,7 @@ export class ChatServiceImpl implements ChatService {
     }
     const handoff: PreparedDispatchHandoff = { ledger, ...selection };
 
-    let receipt: import('@workbench/runtime').ExecutionStartReceipt;
+    let receipt: import('@sidera/runtime').ExecutionStartReceipt;
     try {
       receipt = await this.#runtime.start({
         operationId: handoffOperationId,
@@ -4511,9 +4511,9 @@ export class ChatServiceImpl implements ChatService {
 
     const claimedChat = this.#store.getChat(chat.chatId) ?? chat;
     let settings = claimedChat.settings;
-    let assignment: import('@workbench/catalog').ResolvedExecutionAssignment;
+    let assignment: import('@sidera/catalog').ResolvedExecutionAssignment;
     const resolveAssignment = async (): Promise<
-      import('@workbench/catalog').ResolvedExecutionAssignment | undefined
+      import('@sidera/catalog').ResolvedExecutionAssignment | undefined
     > => {
       const role = await this.#catalog.getRole({ roleId: claimedChat.roleId });
       if (this.#closed) return undefined;
@@ -4672,7 +4672,7 @@ export class ChatServiceImpl implements ChatService {
       const imageAttachments = input.attachments.filter((attachment) =>
         isImageAttachment(attachment)
       );
-      let images: import('@workbench/runtime').RuntimeInputImage[] = [];
+      let images: import('@sidera/runtime').RuntimeInputImage[] = [];
       if (imageAttachments.length > 0) {
         const root = this.#attachmentRoot();
         let remaining = MAX_INPUT_IMAGE_BYTES;
@@ -4817,7 +4817,7 @@ export class ChatServiceImpl implements ChatService {
   #applyStartFailure(
     chat: ChatRow,
     input: ChatInputRow,
-    receipt: import('@workbench/runtime').ExecutionStartReceipt,
+    receipt: import('@sidera/runtime').ExecutionStartReceipt,
     fallback: { readonly rejected: string; readonly unknown: string },
     operationId: string
   ): StartFailureFact | undefined {

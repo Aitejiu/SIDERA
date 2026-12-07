@@ -693,10 +693,10 @@ export function WorkbenchSidebar({
         {isDrawer ? (
           <div className="workbench-sidebar__brand">
             <span className="workbench-sidebar__mark" aria-hidden="true">
-              AW
+              S
             </span>
             <div className="workbench-sidebar__brand-text">
-              <strong className="workbench-sidebar__name">Agent Workbench</strong>
+              <strong className="workbench-sidebar__name">SIDERA</strong>
               <span className="workbench-sidebar__status">本地工作台</span>
             </div>
           </div>

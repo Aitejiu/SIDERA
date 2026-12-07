@@ -12,7 +12,7 @@ import {
   type OarRuntimeAdapter,
   type RuntimeDatabase,
   type RuntimeSecretReader
-} from '@workbench/runtime';
+} from '@sidera/runtime';
 import {
   CREDENTIAL_ID,
   SCOPE_ID,
@@ -23,8 +23,8 @@ import {
 } from '../../../packages/runtime/test/oar-test-helpers.js';
 
 import { acquireServiceLock, ServiceLockError } from '../src/storage/lock.js';
-import { createWorkbenchApp } from '../src/app.js';
-import { createWorkbenchModules, type WorkbenchModules } from '../src/composition.js';
+import { createSideraApp } from '../src/app.js';
+import { createSideraModules, type SideraModules } from '../src/composition.js';
 
 const temporaryDirectories: string[] = [];
 const ownedChildren: ChildProcess[] = [];
@@ -82,10 +82,10 @@ function makeRuntime(db: Database.Database, root: string, oarAdapter: OarRuntime
   });
 }
 
-function appWithRuntime(dataDir: string, runtime: WorkbenchModules['runtime']) {
-  const base = createWorkbenchModules();
-  const modules: WorkbenchModules = { ...base, runtime };
-  return createWorkbenchApp({ dataDir, modules });
+function appWithRuntime(dataDir: string, runtime: SideraModules['runtime']) {
+  const base = createSideraModules();
+  const modules: SideraModules = { ...base, runtime };
+  return createSideraApp({ dataDir, modules });
 }
 
 describe('W13-B owned App.close', () => {
@@ -117,7 +117,7 @@ describe('W13-B owned App.close', () => {
     });
     const runtime = makeRuntime(runtimeDb, runtimeRoot, harness.adapter);
 
-    let app: Awaited<ReturnType<typeof createWorkbenchApp>> | undefined;
+    let app: Awaited<ReturnType<typeof createSideraApp>> | undefined;
     let sentinel: ChildProcess | undefined;
     try {
       const installation = await runtime.installations.register({
@@ -172,7 +172,7 @@ describe('W13-B owned App.close', () => {
 
       const reopenedLock = acquireServiceLock(dataDir);
       reopenedLock.release();
-      const reopened = await createWorkbenchApp({ dataDir });
+      const reopened = await createSideraApp({ dataDir });
       await reopened.close();
       expect(
         runtimeDb.prepare('SELECT COUNT(*) AS count FROM runtime_preparations').get()
@@ -205,7 +205,7 @@ describe('W13-B owned App.close', () => {
     });
     const runtime = makeRuntime(runtimeDb, runtimeRoot, harness.adapter);
 
-    let app: Awaited<ReturnType<typeof createWorkbenchApp>> | undefined;
+    let app: Awaited<ReturnType<typeof createSideraApp>> | undefined;
     try {
       const installation = await runtime.installations.register({
         executablePath: '/tmp/opencode-w13b-owned-close-negative',

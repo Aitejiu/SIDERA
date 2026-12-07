@@ -74,10 +74,10 @@ export function localRequestBoundaryError(input: {
   return null;
 }
 
-export class WorkbenchConfigError extends Error {
+export class SideraConfigError extends Error {
   constructor(message: string) {
     super(message);
-    this.name = 'WorkbenchConfigError';
+    this.name = 'SideraConfigError';
   }
 }
 
@@ -94,19 +94,19 @@ export function resolveDataDir(
   env: NodeJS.ProcessEnv = process.env,
   options: ResolveDataDirOptions = {}
 ): string {
-  const override = env.WORKBENCH_DATA_DIR?.trim();
+  const override = env.SIDERA_DATA_DIR?.trim();
   if (override) return path.resolve(override);
 
   const platform = options.platform ?? process.platform;
   const home = options.homeDirectory ?? os.homedir();
 
   if (platform === 'darwin') {
-    return path.join(home, 'Library', 'Application Support', 'Agent Workbench');
+    return path.join(home, 'Library', 'Application Support', 'SIDERA');
   }
 
   const xdgDataHome = env.XDG_DATA_HOME?.trim();
-  if (xdgDataHome) return path.join(xdgDataHome, 'agent-workbench');
-  return path.join(home, '.local', 'share', 'agent-workbench');
+  if (xdgDataHome) return path.join(xdgDataHome, 'sidera');
+  return path.join(home, '.local', 'share', 'sidera');
 }
 
 export interface ServerConfig {
@@ -124,22 +124,22 @@ export interface ServerConfig {
 
 function projectRoot(value: string): string {
   if (!path.isAbsolute(value)) {
-    throw new WorkbenchConfigError(
-      `WORKBENCH_PROJECT_ROOT must be an absolute directory, received '${value}'.`
+    throw new SideraConfigError(
+      `SIDERA_PROJECT_ROOT must be an absolute directory, received '${value}'.`
     );
   }
   try {
     const resolved = realpathSync(value);
     if (!statSync(resolved).isDirectory()) {
-      throw new WorkbenchConfigError(
-        `WORKBENCH_PROJECT_ROOT must be a directory, received '${value}'.`
+      throw new SideraConfigError(
+        `SIDERA_PROJECT_ROOT must be a directory, received '${value}'.`
       );
     }
     return resolved;
   } catch (error) {
-    if (error instanceof WorkbenchConfigError) throw error;
-    throw new WorkbenchConfigError(
-      `WORKBENCH_PROJECT_ROOT must be an existing directory, received '${value}'.`
+    if (error instanceof SideraConfigError) throw error;
+    throw new SideraConfigError(
+      `SIDERA_PROJECT_ROOT must be an existing directory, received '${value}'.`
     );
   }
 }
@@ -152,32 +152,32 @@ export function resolveServerConfig(
   env: NodeJS.ProcessEnv = process.env,
   options: ResolveDataDirOptions = {}
 ): ServerConfig {
-  const rawHost = env.WORKBENCH_HOST?.trim() || DEFAULT_HOST;
+  const rawHost = env.SIDERA_HOST?.trim() || DEFAULT_HOST;
   const host = stripBrackets(rawHost);
   if (!isLoopbackHost(host)) {
-    throw new WorkbenchConfigError(
-      "WORKBENCH_HOST must be 'localhost', a 127/8 loopback IPv4 address, or '::1'; wildcard, DNS and non-loopback addresses are not supported."
+    throw new SideraConfigError(
+      "SIDERA_HOST must be 'localhost', a 127/8 loopback IPv4 address, or '::1'; wildcard, DNS and non-loopback addresses are not supported."
     );
   }
-  const rawPort = env.WORKBENCH_PORT?.trim();
+  const rawPort = env.SIDERA_PORT?.trim();
   const port = rawPort === undefined || rawPort === '' ? DEFAULT_PORT : Number(rawPort);
 
   if (!Number.isInteger(port) || port < 1 || port > 65_535) {
-    throw new WorkbenchConfigError(
-      `WORKBENCH_PORT must be an integer between 1 and 65535, received '${rawPort}'.`
+    throw new SideraConfigError(
+      `SIDERA_PORT must be an integer between 1 and 65535, received '${rawPort}'.`
     );
   }
 
-  const webDistDir = env.WORKBENCH_WEB_DIST?.trim()
-    ? path.resolve(env.WORKBENCH_WEB_DIST)
+  const webDistDir = env.SIDERA_WEB_DIST?.trim()
+    ? path.resolve(env.SIDERA_WEB_DIST)
     : resolveWebDistDir();
-  const rawProjectRoot = env.WORKBENCH_PROJECT_ROOT?.trim();
+  const rawProjectRoot = env.SIDERA_PROJECT_ROOT?.trim();
   const showProjectRootsInComposer =
-    env.WORKBENCH_SHOW_PROJECT_ROOTS_IN_COMPOSER === '1';
-  const rawHerdrCorePath = env.WORKBENCH_HERDR_CORE_PATH?.trim();
+    env.SIDERA_SHOW_PROJECT_ROOTS_IN_COMPOSER === '1';
+  const rawHerdrCorePath = env.SIDERA_HERDR_CORE_PATH?.trim();
   if (rawHerdrCorePath && !path.isAbsolute(rawHerdrCorePath)) {
-    throw new WorkbenchConfigError(
-      `WORKBENCH_HERDR_CORE_PATH must be an absolute path, received '${rawHerdrCorePath}'.`
+    throw new SideraConfigError(
+      `SIDERA_HERDR_CORE_PATH must be an absolute path, received '${rawHerdrCorePath}'.`
     );
   }
 

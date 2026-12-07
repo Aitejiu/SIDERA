@@ -5,10 +5,10 @@ import path from 'node:path';
 
 import { afterEach, describe, expect, it } from 'vitest';
 
-import type { CatalogService } from '@workbench/catalog';
-import { chatMigrations, createChatModule, type ChatDatabase, type ChatService } from '@workbench/chat';
+import type { CatalogService } from '@sidera/catalog';
+import { chatMigrations, createChatModule, type ChatDatabase, type ChatService } from '@sidera/chat';
 import {
-  WORKBENCH_CONTRACT_VERSION,
+  SIDERA_CONTRACT_VERSION,
   type ApprovalReply,
   type ExecutionEventPage,
   type ExecutionRecoveryReceipt,
@@ -24,9 +24,9 @@ import {
   type RuntimeSessionMoveVerificationRequest,
   type StopReceipt,
   type Uuid
-} from '@workbench/runtime';
+} from '@sidera/runtime';
 
-import { createWorkbenchApp, type WorkbenchApp } from '../src/app.js';
+import { createSideraApp, type SideraApp } from '../src/app.js';
 import { openDatabase, type DatabaseHandle } from '../src/storage/database.js';
 
 const ROLE_ID = '11111111-1111-4111-8111-111111111111';
@@ -34,7 +34,7 @@ const RUNTIME_ID = '22222222-2222-4222-8222-222222222222';
 const SCOPE_ID = '33333333-3333-4333-8333-333333333333';
 const MODEL = { providerId: 'fixture', modelId: 'fixture' } as const;
 const TEMP: string[] = [];
-const APPS: WorkbenchApp[] = [];
+const APPS: SideraApp[] = [];
 const DB_HANDLES: DatabaseHandle[] = [];
 const SERVICES: ChatService[] = [];
 
@@ -194,7 +194,7 @@ class PriorityGateway implements RuntimeExecutionGateway {
   terminal(executionId: string, state: 'succeeded' | 'failed' | 'interrupted', sequence = 1): void {
     this.states.set(executionId, state);
     const event: ExecutionEventPage['events'][number] = {
-      contractVersion: WORKBENCH_CONTRACT_VERSION,
+      contractVersion: SIDERA_CONTRACT_VERSION,
       executionId,
       sequence,
       kind:
@@ -221,7 +221,7 @@ class PriorityGateway implements RuntimeExecutionGateway {
     const outcome = this.startOutcomes.shift() ?? 'accepted';
     if (outcome === 'busy') {
       return {
-        contractVersion: WORKBENCH_CONTRACT_VERSION,
+        contractVersion: SIDERA_CONTRACT_VERSION,
         operationId: request.operationId,
         status: 'busy',
         reasonCode: 'runtime_busy'
@@ -229,7 +229,7 @@ class PriorityGateway implements RuntimeExecutionGateway {
     }
     if (outcome === 'unknown') {
       return {
-        contractVersion: WORKBENCH_CONTRACT_VERSION,
+        contractVersion: SIDERA_CONTRACT_VERSION,
         operationId: request.operationId,
         status: 'unknown',
         reasonCode: 'start_unknown'
@@ -237,7 +237,7 @@ class PriorityGateway implements RuntimeExecutionGateway {
     }
     if (outcome === 'rejected') {
       return {
-        contractVersion: WORKBENCH_CONTRACT_VERSION,
+        contractVersion: SIDERA_CONTRACT_VERSION,
         operationId: request.operationId,
         status: 'rejected',
         reasonCode: 'runtime_rejected'
@@ -253,7 +253,7 @@ class PriorityGateway implements RuntimeExecutionGateway {
       this.sessions.set(nativeSessionRef.sessionId, request.workspaceDirectory);
     }
     const accepted: ExecutionStartReceipt = {
-      contractVersion: WORKBENCH_CONTRACT_VERSION,
+      contractVersion: SIDERA_CONTRACT_VERSION,
       operationId: request.operationId,
       status: 'accepted',
       executionId,
@@ -266,7 +266,7 @@ class PriorityGateway implements RuntimeExecutionGateway {
   async getOperation(operationId: Uuid): Promise<ExecutionStartReceipt> {
     return (
       this.operationReceipts.get(operationId) ?? {
-        contractVersion: WORKBENCH_CONTRACT_VERSION,
+        contractVersion: SIDERA_CONTRACT_VERSION,
         operationId,
         status: 'unknown',
         reasonCode: 'operation_not_found'
@@ -299,7 +299,7 @@ class PriorityGateway implements RuntimeExecutionGateway {
       }
     }
     return {
-      contractVersion: WORKBENCH_CONTRACT_VERSION,
+      contractVersion: SIDERA_CONTRACT_VERSION,
       executionId,
       runtimeId: RUNTIME_ID,
       state,
@@ -368,7 +368,7 @@ class PriorityGateway implements RuntimeExecutionGateway {
     request: ExecutionRecoveryRequest
   ): Promise<ExecutionRecoveryReceipt> {
     return {
-      contractVersion: WORKBENCH_CONTRACT_VERSION,
+      contractVersion: SIDERA_CONTRACT_VERSION,
       operationId: request.operationId,
       executionId: _executionId,
       status: 'unknown',
@@ -488,8 +488,8 @@ class PriorityGateway implements RuntimeExecutionGateway {
 async function app(
   gateway: PriorityGateway,
   options: { readonly directory?: string; readonly projectRoots?: readonly string[] } = {}
-): Promise<WorkbenchApp> {
-  const workbench = await createWorkbenchApp({
+): Promise<SideraApp> {
+  const workbench = await createSideraApp({
     dataDir: temporaryDirectory(),
     catalogService: catalog,
     runtimeExecutionGateway: gateway,
@@ -570,7 +570,7 @@ function gateFirstControlRead(
 }
 
 function inject(
-  workbench: WorkbenchApp,
+  workbench: SideraApp,
   method: 'GET' | 'POST' | 'PATCH' | 'PUT',
   url: string,
   payload?: unknown
@@ -596,7 +596,7 @@ async function waitFor<T>(read: () => Promise<T | undefined>, timeoutMs = 3000):
 }
 
 async function createChat(
-  workbench: WorkbenchApp,
+  workbench: SideraApp,
   options: { readonly title?: string; readonly directory?: string } = {}
 ): Promise<{ chatId: string }> {
   const response = await inject(workbench, 'POST', '/api/chats', {
@@ -609,7 +609,7 @@ async function createChat(
 }
 
 async function submit(
-  workbench: WorkbenchApp,
+  workbench: SideraApp,
   chatId: string,
   text: string,
   extra: Record<string, unknown> = {}
@@ -626,7 +626,7 @@ async function submit(
 }
 
 async function submitDirectory(
-  workbench: WorkbenchApp,
+  workbench: SideraApp,
   chatId: string,
   text: string
 ): Promise<{ inputId: string; status: string }> {
@@ -641,7 +641,7 @@ async function submitDirectory(
 }
 
 async function uploadTextAttachment(
-  workbench: WorkbenchApp,
+  workbench: SideraApp,
   chatId: string,
   text: string
 ): Promise<{ attachmentId: string; filename: string }> {
@@ -662,7 +662,7 @@ async function uploadTextAttachment(
 }
 
 async function control(
-  workbench: WorkbenchApp,
+  workbench: SideraApp,
   chatId: string,
   inputIdValue: string,
   opId: string,
@@ -676,7 +676,7 @@ async function control(
   );
 }
 
-async function chatView(workbench: WorkbenchApp, chatId: string) {
+async function chatView(workbench: SideraApp, chatId: string) {
   return (await inject(workbench, 'GET', `/api/chats/${chatId}`)).json().data as {
     chatId: string;
     queuePaused: boolean;
@@ -686,7 +686,7 @@ async function chatView(workbench: WorkbenchApp, chatId: string) {
   };
 }
 
-async function inputView(workbench: WorkbenchApp, chatId: string, id: string) {
+async function inputView(workbench: SideraApp, chatId: string, id: string) {
   return (await inject(workbench, 'GET', `/api/chats/${chatId}/inputs/${id}`)).json().data as {
     inputId: string;
     status: string;
@@ -696,7 +696,7 @@ async function inputView(workbench: WorkbenchApp, chatId: string, id: string) {
 }
 
 async function waitStarted(
-  workbench: WorkbenchApp,
+  workbench: SideraApp,
   chatId: string,
   gateway: PriorityGateway,
   count: number
@@ -720,7 +720,7 @@ function controlRowFromHandle(handle: DatabaseHandle, opId: string) {
     .get(opId) as { status: string; receipt_json: string } | undefined;
 }
 
-function controlRow(workbench: WorkbenchApp, opId: string) {
+function controlRow(workbench: SideraApp, opId: string) {
   return workbench.database.db
     .prepare('SELECT status, receipt_json, target_input_id, target_execution_id FROM chat_controls WHERE operation_id = ?')
     .get(opId) as
@@ -734,7 +734,7 @@ function controlRow(workbench: WorkbenchApp, opId: string) {
 }
 
 async function waitControlStatus(
-  workbench: WorkbenchApp,
+  workbench: SideraApp,
   opId: string,
   status: string
 ): Promise<void> {
@@ -744,7 +744,7 @@ async function waitControlStatus(
 }
 
 async function waitInputStatus(
-  workbench: WorkbenchApp,
+  workbench: SideraApp,
   chatId: string,
   targetInputId: string,
   status: string
@@ -1110,7 +1110,7 @@ describe('W11-C1 interrupt and send', () => {
     expect(gateway.interrupts).toHaveLength(1);
 
     gateway.eventLog.get(first.currentExecutionId)!.push({
-      contractVersion: WORKBENCH_CONTRACT_VERSION,
+      contractVersion: SIDERA_CONTRACT_VERSION,
       executionId: first.currentExecutionId,
       sequence: 2,
       kind: 'usage',
@@ -1971,7 +1971,7 @@ describe('W11-C1 interrupt and send', () => {
     expect(gateway.starts).toHaveLength(1);
     expect(gateway.interrupts).toHaveLength(1);
     gateway.eventLog.get(executionId)!.push({
-      contractVersion: WORKBENCH_CONTRACT_VERSION,
+      contractVersion: SIDERA_CONTRACT_VERSION,
       executionId,
       sequence: 2,
       kind: 'usage',
@@ -2565,7 +2565,7 @@ describe('W11-C1 interrupt and send', () => {
     gateway.states.set(recoveredExecutionId, 'running');
     gateway.nativeRefs.set(recoveredExecutionId, nativeSessionRef);
     gateway.operationReceipts.set(row.operation_id, {
-      contractVersion: WORKBENCH_CONTRACT_VERSION,
+      contractVersion: SIDERA_CONTRACT_VERSION,
       operationId: row.operation_id,
       status: 'accepted',
       executionId: recoveredExecutionId,

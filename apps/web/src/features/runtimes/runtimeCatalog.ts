@@ -161,7 +161,7 @@ const PI_AND_BOTTEGA_PROVIDERS: readonly string[] = [
 ];
 
 // Mirrors the backend OAR credentials.env secret provider mappings + aliases.
-const WORKBENCH_CREDENTIAL_PROVIDERS: ReadonlyMap<string, ReadonlySet<string>> = new Map(
+const SIDERA_CREDENTIAL_PROVIDERS: ReadonlyMap<string, ReadonlySet<string>> = new Map(
   Object.entries({
     opencode: [
       DEFAULT_RUNTIME_KIND,
@@ -301,7 +301,7 @@ export function isExternalCredentialRuntime(kind: string): boolean {
 }
 
 export function supportsWorkbenchCredentialMode(kind: string, providerId?: string): boolean {
-  const providers = WORKBENCH_CREDENTIAL_PROVIDERS.get(kind);
+  const providers = SIDERA_CREDENTIAL_PROVIDERS.get(kind);
   if (providers === undefined) return true;
   if (providerId === undefined || providerId.trim() === '') {
     return providers.size > 0;

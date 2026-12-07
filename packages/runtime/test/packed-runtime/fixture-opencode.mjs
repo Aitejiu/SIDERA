@@ -7,7 +7,7 @@ import { existsSync, readFileSync, readdirSync, statSync, writeFileSync } from '
 import path from 'node:path';
 
 const PASSWORD = 'fixture-opencode-password';
-const SECRET_ENV_NAME = 'WORKBENCH_OPENCODE_MODEL_KEY';
+const SECRET_ENV_NAME = 'SIDERA_OPENCODE_MODEL_KEY';
 const spawnFile = path.join(process.cwd(), 'opencode-fixture-spawn.json');
 try {
   writeFileSync(spawnFile, `${JSON.stringify({ pid: process.pid, spawnedAt: new Date().toISOString() })}\n`, { mode: 0o600 });

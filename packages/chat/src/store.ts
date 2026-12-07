@@ -1,4 +1,4 @@
-import type { RuntimeCompactionReceipt } from '@workbench/runtime';
+import type { RuntimeCompactionReceipt } from '@sidera/runtime';
 import { randomUUID } from 'node:crypto';
 import type {
   ChatDatabase,
@@ -795,7 +795,7 @@ export class ChatStore {
   /**
    * Atomically arms the chat's one pending cross-Runtime handoff: the old
    * native-session pointer is no longer authoritative, so it is cleared and
-   * the next start must carry Workbench history instead.
+   * the next start must carry SIDERA history instead.
    */
   armRuntimeHandoff(input: {
     readonly chatId: string;
@@ -2748,7 +2748,7 @@ export class ChatStore {
         pendingCount
       });
       const data: ChatLocalCommandRecordData = {
-        schema: 'workbench.chat-local-command.v1',
+        schema: 'sidera.chat-local-command.v1',
         commandId: input.commandId,
         command: built.command,
         result: built.result

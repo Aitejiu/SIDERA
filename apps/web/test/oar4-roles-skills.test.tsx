@@ -61,7 +61,7 @@ const skillResource: ResourceSummary = {
   ownership: { kind: 'shared' },
   configuration: {},
   package: {
-    format: 'workbench-skill-v1',
+    format: 'sidera-skill-v1',
     root: 'SKILL.md',
     files: [
       {
@@ -166,7 +166,7 @@ describe('OAR-4 R2 RoleDetailPage work toggle & SkillDetailPage directory path t
 
     window.history.replaceState({}, '', `/roles/${role.roleId}?view=capabilities`);
     act(() => {
-      window.dispatchEvent(new Event('workbench:navigate'));
+      window.dispatchEvent(new Event('sidera:navigate'));
     });
     await waitFor(() => expect(screen.getByRole('tab', { name: /^技能/ })).toHaveAttribute('aria-selected', 'true'));
   });

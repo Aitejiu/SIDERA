@@ -49,13 +49,13 @@ async function prepareWithNames(names: readonly string[]) {
   const ws = workspace(root, 'project');
   const db = createDb();
   const stdioDef: McpDefinition = {
-    format: 'workbench-mcp-v1',
+    format: 'sidera-mcp-v1',
     transport: 'stdio',
     command: ['/usr/bin/env', 'echo'],
     enabled: true
   };
   const httpDef: McpDefinition = {
-    format: 'workbench-mcp-v1',
+    format: 'sidera-mcp-v1',
     transport: 'http',
     url: 'http://127.0.0.1:9999/mcp',
     enabled: true
@@ -179,7 +179,7 @@ describe('UXR1-M3 VER-DEF-02 MCP server key normalization', () => {
     expect(observed.status).toBe('ready');
     expect(observed.resources.every((resource) => resource.observed)).toBe(true);
     expect(
-      names.every((name) => name !== 'workbench-skills')
+      names.every((name) => name !== 'sidera-skills')
     ).toBe(true);
   });
 

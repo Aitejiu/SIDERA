@@ -62,7 +62,7 @@ describe('database bootstrap', () => {
 
   it('leaves a newer DELETE-journal database byte-for-byte unchanged', () => {
     const dataDir = temporaryDirectory();
-    const filePath = path.join(dataDir, 'workbench.sqlite3');
+    const filePath = path.join(dataDir, 'sidera.sqlite3');
     const raw = new Database(filePath);
     raw.pragma('journal_mode = DELETE');
     raw.exec('CREATE TABLE future_marker (id INTEGER PRIMARY KEY, value TEXT NOT NULL);');

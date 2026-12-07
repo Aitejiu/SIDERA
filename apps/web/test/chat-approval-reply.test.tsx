@@ -138,7 +138,7 @@ function approvalRecord(
 
 function snapshot(overrides: Partial<ExecutionSnapshot> = {}): ExecutionSnapshot {
   return {
-    contractVersion: 'workbench.v1',
+    contractVersion: 'sidera.v1',
     executionId: EXECUTION_ID,
     runtimeId: RUNTIME_ID,
     state: 'waiting',
@@ -406,7 +406,7 @@ describe('W11 D2 Chat-scoped approval reply', () => {
       key: string,
       value: string
     ) {
-      if (key.startsWith('workbench.chat-approval-reply.v1:')) {
+      if (key.startsWith('sidera.chat-approval-reply.v1:')) {
         throw new DOMException('quota exceeded', 'QuotaExceededError');
       }
       return original.call(this, key, value);

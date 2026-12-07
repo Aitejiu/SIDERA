@@ -19,7 +19,7 @@ import { WorkbenchAppearancePopover } from './app/WorkbenchAppearancePopover.js'
 import {
   CHAT_LEFT_MINI_RAIL_WIDTH,
   CHAT_RIGHT_MINI_RAIL_WIDTH,
-  DEFAULT_WORKBENCH_LAYOUT_PREFS,
+  DEFAULT_SIDERA_LAYOUT_PREFS,
   GLOBAL_SIDEBAR_COLLAPSED_WIDTH,
   GLOBAL_SIDEBAR_EXPANDED_WIDTH,
   LEFT_SIDEBAR_WIDTH_DEFAULT,
@@ -83,9 +83,9 @@ import { SkillDetailPage } from './features/skills/SkillDetailPage.js';
 import { Dialog } from './shared/ui/Dialog.js';
 import { ErrorNotice } from './features/config/layout.js';
 
-const TAB_STORAGE_KEY = 'workbench.workspace-tabs.v2';
-const LEGACY_TAB_STORAGE_KEY = 'workbench.chat-tabs.v1';
-const LAST_ACTIVE_CHAT_STORAGE_KEY = 'workbench.last-active-chat.v1';
+const TAB_STORAGE_KEY = 'sidera.workspace-tabs.v2';
+const LEGACY_TAB_STORAGE_KEY = 'sidera.chat-tabs.v1';
+const LAST_ACTIVE_CHAT_STORAGE_KEY = 'sidera.last-active-chat.v1';
 
 function readLastActiveChatId(): string | null {
   try {
@@ -215,7 +215,7 @@ function navigate(path: string): void {
   if (current !== path) {
     window.history.pushState({}, '', path);
   }
-  window.dispatchEvent(new Event('workbench:navigate'));
+  window.dispatchEvent(new Event('sidera:navigate'));
 }
 
 function loadTabs(): ObjectTabsState {
@@ -276,7 +276,7 @@ export function App() {
   }, []);
 
   const resetLayoutPrefs = useCallback(() => {
-    setLayoutPrefs({ ...DEFAULT_WORKBENCH_LAYOUT_PREFS });
+    setLayoutPrefs({ ...DEFAULT_SIDERA_LAYOUT_PREFS });
   }, []);
 
   useEffect(() => {
@@ -2353,7 +2353,7 @@ export function App() {
             ? '连接与凭据'
             : sidebarActive === 'skills'
               ? '技能库'
-              : 'Agent Workbench';
+              : 'SIDERA';
 
   const chatSidebarNode = (isDrawer: boolean) => (
     <WorkbenchSidebar

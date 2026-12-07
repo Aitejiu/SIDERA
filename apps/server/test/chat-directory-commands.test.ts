@@ -15,7 +15,7 @@ import { Readable } from 'node:stream';
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import type { CatalogService } from '@workbench/catalog';
+import type { CatalogService } from '@sidera/catalog';
 import {
   ChatModuleError,
   chatMigrations,
@@ -24,10 +24,10 @@ import {
   type ChatInputView,
   type ChatRuntimePort,
   type ChatService
-} from '@workbench/chat';
+} from '@sidera/chat';
 import {
   RuntimeModuleError,
-  WORKBENCH_CONTRACT_VERSION,
+  SIDERA_CONTRACT_VERSION,
   type ExecutionEventPage,
   type ExecutionSnapshot,
   type ExecutionStartReceipt,
@@ -37,9 +37,9 @@ import {
   type RuntimeSessionMoveVerificationRequest,
   type StopReceipt,
   type Uuid
-} from '@workbench/runtime';
+} from '@sidera/runtime';
 
-import { createWorkbenchApp } from '../src/app.js';
+import { createSideraApp } from '../src/app.js';
 import { openDatabase, type DatabaseHandle } from '../src/storage/database.js';
 
 const ROLE_ID = '11111111-1111-4111-8111-111111111111';
@@ -205,7 +205,7 @@ class DirectoryRuntime implements ChatRuntimePort {
       this.sessions.set(ref.sessionId, request.workspaceDirectory);
     }
     return {
-      contractVersion: WORKBENCH_CONTRACT_VERSION,
+      contractVersion: SIDERA_CONTRACT_VERSION,
       operationId: request.operationId,
       status: 'accepted',
       executionId,
@@ -223,7 +223,7 @@ class DirectoryRuntime implements ChatRuntimePort {
 
   async observe(executionId: Uuid): Promise<ExecutionSnapshot> {
     return {
-      contractVersion: WORKBENCH_CONTRACT_VERSION,
+      contractVersion: SIDERA_CONTRACT_VERSION,
       executionId,
       runtimeId: RUNTIME_ID,
       state: this.stalledExecutionId === executionId ? 'running' : 'succeeded',
@@ -258,7 +258,7 @@ class DirectoryRuntime implements ChatRuntimePort {
     reference: NativeSessionRef,
     directory: string,
     attemptId: string
-  ): Promise<import('@workbench/runtime').RuntimeSessionMoveSubmission> {
+  ): Promise<import('@sidera/runtime').RuntimeSessionMoveSubmission> {
     this.moveCalls.push({ reference, directory, attemptId });
     this.#enterMove?.();
     this.#enterMove = undefined;
@@ -1204,7 +1204,7 @@ describe('W11 A ordered /cd controls', () => {
     run.runtime.releaseStart();
     await new Promise((resolve) => setTimeout(resolve, 20));
     currentDb.close();
-    const dbFile = path.join(run.root, 'db', 'workbench.sqlite3');
+    const dbFile = path.join(run.root, 'db', 'sidera.sqlite3');
     const independent = new Database(dbFile, { readonly: true });
     expect(
       independent
@@ -1411,7 +1411,7 @@ describe('W11 A ordered /cd controls', () => {
     mkdirSync(a, { recursive: true });
     mkdirSync(b, { recursive: true });
     const runtime = new DirectoryRuntime();
-    const workbench = await createWorkbenchApp({
+    const workbench = await createSideraApp({
       dataDir,
       catalogService: catalog,
       runtimeExecutionGateway: runtime,

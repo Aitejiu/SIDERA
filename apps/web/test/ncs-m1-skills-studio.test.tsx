@@ -49,7 +49,7 @@ const roleId = '22222222-2222-4222-8222-222222222222';
 const encoder = new TextEncoder();
 
 const manifest: SkillPackageManifest = {
-  format: 'workbench-skill-v1',
+  format: 'sidera-skill-v1',
   root: 'SKILL.md',
   files: [
     {

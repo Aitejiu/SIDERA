@@ -94,7 +94,7 @@ export function SkillCreateDialog({ roles, onClose, onCreated }: SkillCreateDial
       summary.ownership?.kind === 'role' ? summary.ownership.roleId : undefined;
     const updated = await chatApi.saveSkillPackage(summary.resourceId, summary.revision, {
       ...(ownerRoleId === undefined ? {} : { roleId: ownerRoleId }),
-      package: { format: 'workbench-skill-v1', files: packageFiles(files) }
+      package: { format: 'sidera-skill-v1', files: packageFiles(files) }
     });
     return updated;
   };

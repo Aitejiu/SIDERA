@@ -1241,10 +1241,10 @@ export class RuntimeInteractiveTerminalServiceImpl implements RuntimeInteractive
           no_parent: true,
           no_notify: true,
           labels: {
-            'workbench.owner': this.#instanceId,
-            'workbench.terminal_id': terminalId,
-            'workbench.runtime_id': runtimeId,
-            'workbench.generation': '1'
+            'sidera.owner': this.#instanceId,
+            'sidera.terminal_id': terminalId,
+            'sidera.runtime_id': runtimeId,
+            'sidera.generation': '1'
           }
         });
 
@@ -2010,10 +2010,10 @@ export class RuntimeInteractiveTerminalServiceImpl implements RuntimeInteractive
             no_parent: true,
             no_notify: true,
             labels: {
-              'workbench.owner': this.#instanceId,
-              'workbench.terminal_id': terminalId,
-              'workbench.runtime_id': row.runtimeId,
-              'workbench.generation': String(nextGeneration)
+              'sidera.owner': this.#instanceId,
+              'sidera.terminal_id': terminalId,
+              'sidera.runtime_id': row.runtimeId,
+              'sidera.generation': String(nextGeneration)
             }
           });
         } catch (error) {

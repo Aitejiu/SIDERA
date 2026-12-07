@@ -3,13 +3,13 @@ import { describe, expect, it } from 'vitest';
 
 import {
   RuntimeModuleError,
-  WORKBENCH_CONTRACT_VERSION,
+  SIDERA_CONTRACT_VERSION,
   type RuntimeModule,
   type RuntimePermissionRule,
   type RuntimeSessionPermissionPolicy,
   type RuntimeSessionPermissionReceipt,
   type RuntimeSessionPermissionUpdate
-} from '@workbench/runtime';
+} from '@sidera/runtime';
 
 import { registerRuntimeRoutes, runtimeErrorStatus } from '../src/routes/runtimes.js';
 import { ForegroundTerminalLoginHost } from '../src/login-host.js';
@@ -23,7 +23,7 @@ const rules: readonly RuntimePermissionRule[] = [
 
 function policy(value: readonly RuntimePermissionRule[] | null): RuntimeSessionPermissionPolicy {
   return {
-    contractVersion: WORKBENCH_CONTRACT_VERSION,
+    contractVersion: SIDERA_CONTRACT_VERSION,
     nativeSessionRef: { runtimeId, sessionId },
     rules: value,
     revision: `perm_sha256:${value === null ? 'null' : value.length}`,
@@ -51,7 +51,7 @@ function fakeModule(): {
       updatePermissions: async (_reference: unknown, request: RuntimeSessionPermissionUpdate) => {
         updates.push(request);
         const receipt: RuntimeSessionPermissionReceipt = {
-          contractVersion: WORKBENCH_CONTRACT_VERSION,
+          contractVersion: SIDERA_CONTRACT_VERSION,
           operationId: request.operationId,
           nativeSessionRef: { runtimeId, sessionId },
           status: 'applied',

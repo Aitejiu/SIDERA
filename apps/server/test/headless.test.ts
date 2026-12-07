@@ -18,13 +18,13 @@ import {
   type ResolvedExecutionAssignment,
   type RoleSummary,
   type SecretStore
-} from '@workbench/catalog';
-import { chatMigrations, createChatModule, type ChatDatabase } from '@workbench/chat';
+} from '@sidera/catalog';
+import { chatMigrations, createChatModule, type ChatDatabase } from '@sidera/chat';
 import {
   DenyAllRuntimeAuthorizer,
   LocalOwnerRuntimeAuthorizer,
   RuntimeModuleError,
-  WORKBENCH_CONTRACT_VERSION,
+  SIDERA_CONTRACT_VERSION,
   createRuntimeModule,
   runtimeMigrations,
   type ApprovalReply,
@@ -40,7 +40,7 @@ import {
   type RuntimeSecretReader,
   type StopReceipt,
   type Uuid
-} from '@workbench/runtime';
+} from '@sidera/runtime';
 import { createScriptedOarAdapter } from '../../../packages/runtime/test/oar-test-helpers.js';
 
 const roleId = '11111111-1111-4111-8111-111111111111';
@@ -188,7 +188,7 @@ class FakeGateway implements RuntimeExecutionGateway {
   async start(request: RuntimeExecutionRequest): Promise<ExecutionStartReceipt> {
     this.lastRequest = request;
     return {
-      contractVersion: WORKBENCH_CONTRACT_VERSION,
+      contractVersion: SIDERA_CONTRACT_VERSION,
       operationId: request.operationId,
       status: 'accepted',
       executionId,
@@ -198,7 +198,7 @@ class FakeGateway implements RuntimeExecutionGateway {
 
   async getOperation(operationId: Uuid): Promise<ExecutionStartReceipt> {
     return {
-      contractVersion: WORKBENCH_CONTRACT_VERSION,
+      contractVersion: SIDERA_CONTRACT_VERSION,
       operationId,
       status: 'accepted',
       executionId,
@@ -208,7 +208,7 @@ class FakeGateway implements RuntimeExecutionGateway {
 
   async observe(): Promise<ExecutionSnapshot> {
     return {
-      contractVersion: WORKBENCH_CONTRACT_VERSION,
+      contractVersion: SIDERA_CONTRACT_VERSION,
       executionId,
       runtimeId,
       state: 'running',
@@ -384,7 +384,7 @@ describe('headless composition', () => {
 
   it('keeps public execution events serializable and versioned', () => {
     const event: ExecutionEvent = {
-      contractVersion: WORKBENCH_CONTRACT_VERSION,
+      contractVersion: SIDERA_CONTRACT_VERSION,
       executionId,
       sequence: 1,
       kind: 'status',
@@ -395,7 +395,7 @@ describe('headless composition', () => {
     };
 
     expect(JSON.parse(JSON.stringify(event))).toEqual(event);
-    expect(event.contractVersion).toBe('workbench.v1');
+    expect(event.contractVersion).toBe('sidera.v1');
   });
 
   it('fails closed on omitted authorizer, explicit denial, or missing credential with zero side effects', async () => {
@@ -618,7 +618,7 @@ describe('headless composition', () => {
         skill.revision,
         { actor: 'local-owner', action: 'manage' },
         {
-          format: 'workbench-skill-v1',
+          format: 'sidera-skill-v1',
           files: [
             {
               path: 'SKILL.md',

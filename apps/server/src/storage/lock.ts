@@ -3,7 +3,7 @@ import path from 'node:path';
 
 import Database from 'better-sqlite3';
 
-const LOCK_FILE_NAME = 'workbench.service-lock.sqlite3';
+const LOCK_FILE_NAME = 'sidera.service-lock.sqlite3';
 
 export class ServiceLockError extends Error {
   readonly pid?: number;
@@ -51,7 +51,7 @@ export function acquireServiceLock(dataDir: string): ServiceLock {
     db.close();
     if (isBusy(error)) {
       throw new ServiceLockError(
-        `Agent Workbench is already running for '${dataDir}'.`
+        `SIDERA is already running for '${dataDir}'.`
       );
     }
     throw error;

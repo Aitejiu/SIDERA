@@ -155,7 +155,7 @@ function localRecord(
     sequence,
     kind: 'local_command',
     data: {
-      schema: 'workbench.chat-local-command.v1',
+      schema: 'sidera.chat-local-command.v1',
       commandId,
       command,
       result: command === 'help' ? helpResult : statusResult
@@ -424,7 +424,7 @@ describe('local command intent identity', () => {
     });
     expect(getLocalCommandIntent(OTHER_CHAT)).toBeNull();
     expect(
-      window.sessionStorage.getItem(`workbench.chat-local-command.v1:${chatValue.chatId}`)
+      window.sessionStorage.getItem(`sidera.chat-local-command.v1:${chatValue.chatId}`)
     ).not.toBeNull();
     expect(
       setLocalCommandIntent({
@@ -441,7 +441,7 @@ describe('local command intent identity', () => {
 
   it('turns a reloaded submitting intent into an unconfirmed intent without sending', async () => {
     window.sessionStorage.setItem(
-      `workbench.chat-local-command.v1:${chatValue.chatId}`,
+      `sidera.chat-local-command.v1:${chatValue.chatId}`,
       JSON.stringify({
         chatId: chatValue.chatId,
         commandId: COMMAND_ID,
@@ -466,7 +466,7 @@ describe('local command intent identity', () => {
       key: string,
       value: string
     ) {
-      if (key.startsWith('workbench.chat-local-command.v1:')) {
+      if (key.startsWith('sidera.chat-local-command.v1:')) {
         throw new DOMException('quota exceeded', 'QuotaExceededError');
       }
       return original.call(this, key, value);
@@ -533,7 +533,7 @@ describe('local command intent identity', () => {
     expect(matchesLocalCommandReceipt(partialHelp, intent)).toBe(false);
     const missingResult = receipt(chatValue.chatId, COMMAND_ID);
     missingResult.record.data = {
-      schema: 'workbench.chat-local-command.v1',
+      schema: 'sidera.chat-local-command.v1',
       commandId: COMMAND_ID,
       command: 'help'
     };
@@ -640,7 +640,7 @@ describe('chat local command Web flow', () => {
       record: {
         ...localRecord(chatValue.chatId, COMMAND_ID),
         data: {
-          schema: 'workbench.chat-local-command.v1',
+          schema: 'sidera.chat-local-command.v1',
           commandId: COMMAND_ID,
           command: 'help',
           result: { command: 'help', commands: [{ name: '/help', usage: '/help' }] }
@@ -664,7 +664,7 @@ describe('chat local command Web flow', () => {
       key: string,
       value: string
     ) {
-      if (key.startsWith('workbench.chat-local-command.v1:')) {
+      if (key.startsWith('sidera.chat-local-command.v1:')) {
         throw new DOMException('quota exceeded', 'QuotaExceededError');
       }
       return original.call(this, key, value);
@@ -767,7 +767,7 @@ describe('chat local command Web flow', () => {
       key: string,
       value: string
     ) {
-      if (failIntentStorage && key.startsWith('workbench.chat-local-command.v1:')) {
+      if (failIntentStorage && key.startsWith('sidera.chat-local-command.v1:')) {
         throw new DOMException('quota exceeded', 'QuotaExceededError');
       }
       return original.call(this, key, value);

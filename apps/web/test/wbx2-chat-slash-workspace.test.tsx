@@ -29,7 +29,7 @@ import {
 } from '../src/features/chat/draft.js';
 import { clearPendingSubmissions } from '../src/features/chat/pendingSubmissions.js';
 import { ApiError } from '../src/shared/api/client.js';
-import { WORKBENCH_LAYOUT_PREFS_STORAGE_KEY } from '../src/app/workbenchLayoutPrefs.js';
+import { SIDERA_LAYOUT_PREFS_STORAGE_KEY } from '../src/app/workbenchLayoutPrefs.js';
 import type {
   ChatInput,
   ChatProjectRef,
@@ -315,7 +315,7 @@ function setupDefaultChatMocks(chat: ChatSummary) {
     scope: 'authorized-roots',
     suggestions: [
       {
-        label: 'agent-workbench',
+        label: 'sidera',
         path: '/repo/wbx2',
         authorized: true,
         isCurrent: chat.directory === '/repo/wbx2'
@@ -331,7 +331,7 @@ function setupDefaultChatMocks(chat: ChatSummary) {
   chatApiMock.getResource.mockResolvedValue(SKILL_RESOURCE);
   chatApiMock.getSkillPackage.mockResolvedValue({
     manifest: {
-      format: 'workbench-skill-v1',
+      format: 'sidera-skill-v1',
       root: 'SKILL.md',
       files: [{ path: 'SKILL.md', size: 64, sha256: 'abc' }],
       totalBytes: 64,
@@ -1114,7 +1114,7 @@ describe('WBX-2 R2 blocker closures (WBX2-R1-01..05, U1, U2)', () => {
     );
     chatApiMock.getSkillPackage.mockImplementation(async (id: string) => ({
       manifest: {
-        format: 'workbench-skill-v1',
+        format: 'sidera-skill-v1',
         root: 'SKILL.md',
         files: [{ path: 'SKILL.md', size: 64, sha256: 'abc' }],
         totalBytes: 64,
@@ -1429,7 +1429,7 @@ describe('WBX-2 R2 blocker closures (WBX2-R1-01..05, U1, U2)', () => {
       runtime: CODEX_RUNTIME
     });
     localStorage.setItem(
-      WORKBENCH_LAYOUT_PREFS_STORAGE_KEY,
+      SIDERA_LAYOUT_PREFS_STORAGE_KEY,
       JSON.stringify({ rightPanelLayout: 'split-terminal', rightTerminalRatio: 0.42 })
     );
     window.history.replaceState({}, '', `/chats/${CHAT_ID_1}`);
@@ -1464,7 +1464,7 @@ describe('WBX-2 R2 blocker closures (WBX2-R1-01..05, U1, U2)', () => {
     const legacyChat = makeChat({ chatId: CHAT_ID_LEGACY });
     setupDefaultChatMocks(legacyChat);
     sessionStorage.setItem(
-      `workbench.chat-draft.v1:${CHAT_ID_LEGACY}`,
+      `sidera.chat-draft.v1:${CHAT_ID_LEGACY}`,
       JSON.stringify({
         text: '/cd /repo/other',
         revision: 1,
@@ -1575,7 +1575,7 @@ describe('WBX-2 R3 final blocker closures (WBX2-R2-01, WBX2-R2-02)', () => {
     const skillChat = makeChat({ chatId: CHAT_ID_R3_SKILL });
     setupDefaultChatMocks(skillChat);
     sessionStorage.setItem(
-      `workbench.chat-draft.v1:${CHAT_ID_R3_SKILL}`,
+      `sidera.chat-draft.v1:${CHAT_ID_R3_SKILL}`,
       JSON.stringify({
         text: '请审查',
         activeSkill: 'code-review',
@@ -1631,7 +1631,7 @@ describe('WBX-2 R3 final blocker closures (WBX2-R2-01, WBX2-R2-02)', () => {
     // wait first verify settlement when package resolves with renamed/unavailable skill!
     resolveSkillPackage({
       manifest: {
-        format: 'workbench-skill-v1',
+        format: 'sidera-skill-v1',
         root: 'SKILL.md',
         files: [{ path: 'SKILL.md', size: 64, sha256: 'def' }],
         totalBytes: 64,
@@ -1656,7 +1656,7 @@ describe('WBX-2 R3 final blocker closures (WBX2-R2-01, WBX2-R2-02)', () => {
 
     // Also verify runtime-without-skills still cleans up persisted activeSkill once runtime metadata resolves
     sessionStorage.setItem(
-      `workbench.chat-draft.v1:${CHAT_ID_R3_NOSKILL}`,
+      `sidera.chat-draft.v1:${CHAT_ID_R3_NOSKILL}`,
       JSON.stringify({
         text: '保留正文无技能运行时',
         activeSkill: 'code-review',
@@ -1795,7 +1795,7 @@ describe('WBX-2 Post-R3 single-point closure (WBX2-R3-01)', () => {
     const ordinaryChat = makeChat({ chatId: CHAT_ID_R3_ORDINARY });
     setupDefaultChatMocks(ordinaryChat);
     sessionStorage.setItem(
-      `workbench.chat-draft.v1:${CHAT_ID_R3_ORDINARY}`,
+      `sidera.chat-draft.v1:${CHAT_ID_R3_ORDINARY}`,
       JSON.stringify({
         text: '/unknowncmd',
         activeSkill: 'code-review',
@@ -1852,7 +1852,7 @@ describe('WBX-2 Post-R3 single-point closure (WBX2-R3-01)', () => {
     // Once mounted skill verification completes cleanly, ordinary fallback becomes enabled again
     resolveSkillPackage({
       manifest: {
-        format: 'workbench-skill-v1',
+        format: 'sidera-skill-v1',
         root: 'SKILL.md',
         files: [{ path: 'SKILL.md', size: 64, sha256: 'abc' }],
         totalBytes: 64,

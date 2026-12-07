@@ -728,7 +728,7 @@ describe('runtime session claims and terminal immutability', () => {
     const scopeId = '22222222-2222-4222-8222-222222222222';
     const nativeSessionRef = { runtimeId, sessionId: SESSION_ID };
     const busy = {
-      contractVersion: 'workbench.v1',
+      contractVersion: 'sidera.v1',
       operationId: operation,
       status: 'busy',
       executionId: execution,
@@ -736,7 +736,7 @@ describe('runtime session claims and terminal immutability', () => {
       nativeSessionRef
     };
     const provisional = {
-      contractVersion: 'workbench.v1',
+      contractVersion: 'sidera.v1',
       operationId: operation,
       status: 'unknown',
       executionId: execution,
@@ -795,7 +795,7 @@ describe('runtime session claims and terminal immutability', () => {
       insertSession(a, '/d0');
       const nativeSessionRef = { runtimeId, sessionId: SESSION_ID };
       const busy = {
-        contractVersion: 'workbench.v1',
+        contractVersion: 'sidera.v1',
         operationId: operation,
         status: 'busy',
         executionId: execution,
@@ -803,7 +803,7 @@ describe('runtime session claims and terminal immutability', () => {
         nativeSessionRef
       };
       const provisional = {
-        contractVersion: 'workbench.v1',
+        contractVersion: 'sidera.v1',
         operationId: operation,
         status: 'unknown',
         executionId: execution,
@@ -811,7 +811,7 @@ describe('runtime session claims and terminal immutability', () => {
         nativeSessionRef
       };
       const rejected = {
-        contractVersion: 'workbench.v1',
+        contractVersion: 'sidera.v1',
         operationId: operation,
         status: 'rejected',
         executionId: execution,

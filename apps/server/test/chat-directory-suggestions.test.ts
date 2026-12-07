@@ -14,7 +14,7 @@ import path from 'node:path';
 import Fastify from 'fastify';
 import { afterEach, describe, expect, it } from 'vitest';
 
-import type { CatalogService } from '@workbench/catalog';
+import type { CatalogService } from '@sidera/catalog';
 import {
   chatMigrations,
   createChatModule,
@@ -22,7 +22,7 @@ import {
   type ChatInputView,
   type ChatRuntimePort,
   type ChatService
-} from '@workbench/chat';
+} from '@sidera/chat';
 
 import { resolveServerConfig } from '../src/config.js';
 import { chatErrorStatus, registerChatRoutes } from '../src/routes/chats.js';
@@ -387,29 +387,29 @@ describe('W11-B2 authorized root suggestions', () => {
     const root = temporaryDirectory();
     expect(
       resolveServerConfig({
-        WORKBENCH_DATA_DIR: path.join(root, 'data'),
-        WORKBENCH_PROJECT_ROOT: root
+        SIDERA_DATA_DIR: path.join(root, 'data'),
+        SIDERA_PROJECT_ROOT: root
       }).showProjectRootsInComposer
     ).toBe(false);
     expect(
       resolveServerConfig({
-        WORKBENCH_DATA_DIR: path.join(root, 'data'),
-        WORKBENCH_PROJECT_ROOT: root,
-        WORKBENCH_SHOW_PROJECT_ROOTS_IN_COMPOSER: '1'
+        SIDERA_DATA_DIR: path.join(root, 'data'),
+        SIDERA_PROJECT_ROOT: root,
+        SIDERA_SHOW_PROJECT_ROOTS_IN_COMPOSER: '1'
       }).showProjectRootsInComposer
     ).toBe(true);
     expect(
       resolveServerConfig({
-        WORKBENCH_DATA_DIR: path.join(root, 'data'),
-        WORKBENCH_PROJECT_ROOT: root,
-        WORKBENCH_SHOW_PROJECT_ROOTS_IN_COMPOSER: 'true'
+        SIDERA_DATA_DIR: path.join(root, 'data'),
+        SIDERA_PROJECT_ROOT: root,
+        SIDERA_SHOW_PROJECT_ROOTS_IN_COMPOSER: 'true'
       }).showProjectRootsInComposer
     ).toBe(false);
     expect(
       resolveServerConfig({
-        WORKBENCH_DATA_DIR: path.join(root, 'data'),
-        WORKBENCH_PROJECT_ROOT: root,
-        WORKBENCH_SHOW_PROJECT_ROOTS_IN_COMPOSER: ' 1 '
+        SIDERA_DATA_DIR: path.join(root, 'data'),
+        SIDERA_PROJECT_ROOT: root,
+        SIDERA_SHOW_PROJECT_ROOTS_IN_COMPOSER: ' 1 '
       }).showProjectRootsInComposer
     ).toBe(false);
   });

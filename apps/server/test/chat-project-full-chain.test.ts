@@ -5,12 +5,12 @@ import path from 'node:path';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
 
-import type { CatalogService } from '@workbench/catalog';
+import type { CatalogService } from '@sidera/catalog';
 import {
   chatMigrations,
   createChatModule,
   type ChatDatabase
-} from '@workbench/chat';
+} from '@sidera/chat';
 import {
   LocalOwnerRuntimeAuthorizer,
   createRuntimeModule,
@@ -18,7 +18,7 @@ import {
   type OarRuntimeAdapter,
   type RuntimeDatabase,
   type RuntimeSecretReader
-} from '@workbench/runtime';
+} from '@sidera/runtime';
 
 import {
   CREDENTIAL_ID,

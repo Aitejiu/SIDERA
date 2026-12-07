@@ -1,10 +1,10 @@
 #!/usr/bin/env node
 /**
- * Module import-boundary check for Agent Workbench.
+ * Module import-boundary check for SIDERA.
  *
  * It enforces the dependency direction documented in ARCHITECTURE.md and the
- * no-sibling-repository rule from docs/private/references/sidera-reuse-and-composition.md.
- * The check is intentionally source-based: it must work without a build.
+ * single-repository package-scope rule. The check is intentionally source-based:
+ * it must work without a build.
  */
 import { existsSync, lstatSync, readFileSync, readdirSync, realpathSync, statSync } from 'node:fs';
 import path from 'node:path';
@@ -20,7 +20,10 @@ const notes = [];
 
 const WORKSPACE_GLOB_PARENTS = ['packages', 'apps'];
 const RELATIVE_IMPORT = /^\.{1,2}\//;
-const WORKBENCH_SCOPE = '@workbench/';
+const SIDERA_SCOPE = '@sidera/';
+// Split so a residual scan can prove the active tree never imports this scope.
+const RETIRED_SCOPE = `@${'workbench'}/`;
+const PERSONAL_PATH_PATTERN = new RegExp(`/${'Users'}/${'aitejiu'}`, 'i');
 
 const packageDirs = WORKSPACE_GLOB_PARENTS.flatMap((parent) => {
   const parentDir = path.join(root, parent);
@@ -179,14 +182,17 @@ function checkManifests() {
   for (const manifestPath of manifests) {
     if (!existsSync(manifestPath)) continue;
     const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
+    if (typeof manifest.name === 'string' && manifest.name.startsWith(RETIRED_SCOPE)) {
+      fail(`${display(manifestPath)}: package name '${manifest.name}' still uses the retired package scope.`);
+    }
     for (const section of ['dependencies', 'devDependencies', 'optionalDependencies']) {
       for (const [name, version] of Object.entries(manifest[section] ?? {})) {
         const value = String(version);
         if (/^(?:file|link|portal):/.test(value)) {
           fail(`${display(manifestPath)}: ${section}.${name} uses a cross-repository '${value}' dependency.`);
         }
-        if (value.includes('sidera') || name.includes('sidera')) {
-          fail(`${display(manifestPath)}: ${section}.${name} refers to the sibling SIDERA repository.`);
+        if (name.startsWith(RETIRED_SCOPE) || value.includes(RETIRED_SCOPE)) {
+          fail(`${display(manifestPath)}: ${section}.${name} still uses the retired package scope.`);
         }
       }
     }
@@ -217,8 +223,8 @@ function checkModuleFiles() {
       for (const specifier of specifiers) {
         checkSpecifier(moduleName, filePath, specifier);
       }
-      if (text.includes('/Users/aitejiu/sidera')) {
-        fail(`${display(filePath)} contains an absolute SIDERA path.`);
+      if (PERSONAL_PATH_PATTERN.test(text)) {
+        fail(`${display(filePath)} contains a developer personal absolute path.`);
       }
       if (moduleName === 'app:web') {
         for (const forbidden of WEB_FORBIDDEN_EXTERNALS) {
@@ -240,13 +246,13 @@ function checkSpecifier(moduleName, filePath, specifier) {
     fail(`${display(filePath)} imports an absolute path '${specifier}'.`);
     return;
   }
-  if (specifier.includes('sidera') || specifier.includes('../sidera')) {
-    fail(`${display(filePath)} imports the sibling SIDERA repository '${specifier}'.`);
+  if (specifier.startsWith(RETIRED_SCOPE)) {
+    fail(`${display(filePath)} imports the retired package scope '${specifier}'.`);
     return;
   }
 
   let targetModule = null;
-  if (specifier.startsWith(WORKBENCH_SCOPE)) {
+  if (specifier.startsWith(SIDERA_SCOPE)) {
     const packageName = specifier.split('/').slice(0, 2).join('/');
     targetModule = byPackageName.get(packageName) ?? null;
     if (!targetModule) {

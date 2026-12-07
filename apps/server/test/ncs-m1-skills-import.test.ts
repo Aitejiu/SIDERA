@@ -4,9 +4,9 @@ import path from 'node:path';
 
 import { afterEach, describe, expect, it } from 'vitest';
 
-import { createWorkbenchApp, type WorkbenchApp } from '../src/index.js';
+import { createSideraApp, type SideraApp } from '../src/index.js';
 
-const openApps: WorkbenchApp[] = [];
+const openApps: SideraApp[] = [];
 const tempDirs: string[] = [];
 
 function temporaryDirectory(prefix: string): string {
@@ -26,7 +26,7 @@ function writeSkill(root: string, name: string, description: string): string {
 }
 
 function injectJson(
-  workbench: WorkbenchApp,
+  workbench: SideraApp,
   method: 'GET' | 'POST',
   url: string,
   payload?: unknown
@@ -42,8 +42,8 @@ function injectJson(
   });
 }
 
-async function app(hostSkillDirectories: readonly string[]): Promise<WorkbenchApp> {
-  const workbench = await createWorkbenchApp({
+async function app(hostSkillDirectories: readonly string[]): Promise<SideraApp> {
+  const workbench = await createSideraApp({
     dataDir: temporaryDirectory('workbench-ncs-m1-data-'),
     hostSkillDirectories,
     catalogSecretStore: {

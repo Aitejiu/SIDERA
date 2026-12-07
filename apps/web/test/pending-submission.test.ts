@@ -69,7 +69,7 @@ describe('pending submission identity ownership', () => {
 
   it('converts a persisted in-flight id into reconcile-only unknown after refresh', async () => {
     window.sessionStorage.setItem(
-      'workbench.chat-pending.v1:refresh-chat',
+      'sidera.chat-pending.v1:refresh-chat',
       JSON.stringify({
         inputId: 'refresh-input',
         snapshot: 'submitted text',
@@ -105,7 +105,7 @@ describe('pending submission identity ownership', () => {
   it('retries a denied hydration read and never replaces the stored original id', async () => {
     const store = window.sessionStorage;
     store.setItem(
-      'workbench.chat-pending.v1:chat-a',
+      'sidera.chat-pending.v1:chat-a',
       JSON.stringify({
         inputId: 'stored-original',
         snapshot: 'old text',
@@ -150,7 +150,7 @@ describe('pending submission identity ownership', () => {
   it('refuses to overwrite the exact stored key even when enumeration failed', async () => {
     const store = window.sessionStorage;
     store.setItem(
-      'workbench.chat-pending.v1:chat-b',
+      'sidera.chat-pending.v1:chat-b',
       JSON.stringify({
         inputId: 'existing-b',
         snapshot: 'B',
@@ -186,7 +186,7 @@ describe('pending submission identity ownership', () => {
       this: Storage,
       key: string
     ) {
-      if (key.startsWith('workbench.chat-pending.v1:')) {
+      if (key.startsWith('sidera.chat-pending.v1:')) {
         throw new DOMException('denied', 'SecurityError');
       }
       return original.call(this, key);
@@ -229,7 +229,7 @@ describe('pending submission identity ownership', () => {
       key: string,
       value: string
     ) {
-      if (key.startsWith('workbench.chat-pending.v1:')) {
+      if (key.startsWith('sidera.chat-pending.v1:')) {
         throw new DOMException('quota exceeded', 'QuotaExceededError');
       }
       return original.call(this, key, value);

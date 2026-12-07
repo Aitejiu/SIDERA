@@ -19,7 +19,7 @@ import {
   type SkillPackageRead,
   type ValidatedMcpDefinition,
   type ValidatedSkillPackage
-} from '@workbench/runtime';
+} from '@sidera/runtime';
 
 import { CatalogModuleError } from './contracts.js';
 import type { ResourceBodyFields } from './store.js';
@@ -78,7 +78,7 @@ function parseManifest(value: string): SkillPackageManifest {
   if (
     typeof parsed !== 'object' ||
     parsed === null ||
-    (parsed as { format?: unknown }).format !== 'workbench-skill-v1' ||
+    (parsed as { format?: unknown }).format !== 'sidera-skill-v1' ||
     (parsed as { root?: unknown }).root !== 'SKILL.md' ||
     !Array.isArray((parsed as { files?: unknown }).files) ||
     typeof (parsed as { packageHash?: unknown }).packageHash !== 'string'
@@ -215,7 +215,7 @@ export class ResourcePackageStore {
         const content = entry.encoding === 'utf8' ? bytes.toString('utf8') : bytes.toString('base64');
         files.push({ path: entry.path, encoding: entry.encoding, content });
       }
-      const validated = validateSkillPackage({ format: 'workbench-skill-v1', files });
+      const validated = validateSkillPackage({ format: 'sidera-skill-v1', files });
       if (
         validated.manifest.packageHash !== body.bodyDigest ||
         validated.manifest.packageHash !== expected.packageHash ||

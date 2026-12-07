@@ -11,14 +11,14 @@ import {
   type ResourceAuthorizer,
   type SecretAuthorizer,
   type SecretStore
-} from '@workbench/catalog';
+} from '@sidera/catalog';
 import {
   createChatModule,
   type ChatDatabase,
   type ChatImageCapability,
   type ChatModule,
   type ChatService
-} from '@workbench/chat';
+} from '@sidera/chat';
 import {
   createRuntimeModule,
   LocalOwnerRuntimeAuthorizer,
@@ -33,20 +33,20 @@ import {
   type RuntimeNativeHistoricalUsageOptions,
   type RuntimeResourceReader,
   type RuntimeSecretReader
-} from '@workbench/runtime';
+} from '@sidera/runtime';
 
 import { MemoryConnectionService, isManagedMemorySummary } from './memory/connections.js';
 import { MemoryConnectionError } from './memory/errors.js';
 import type { MemoryEngine } from './memory/engine.js';
 
-export interface WorkbenchModules {
+export interface SideraModules {
   readonly runtime: RuntimeModule;
   readonly catalog: CatalogModule;
   readonly chat: ChatModule;
   readonly memoryConnections?: MemoryConnectionService;
 }
 
-export interface CreateWorkbenchModulesOptions {
+export interface CreateSideraModulesOptions {
   readonly runtimeAdapters?: readonly RuntimeAdapter[];
   readonly runtimeDiscovery?: RuntimeDiscoveryService;
   readonly runtimeExecutionGateway?: RuntimeExecutionGateway;
@@ -85,7 +85,7 @@ export interface CreateWorkbenchModulesOptions {
   readonly showProjectRootsInComposer?: boolean;
   readonly chatAttachmentsDirectory?: string;
   readonly chatImageCapability?: (
-    request: import('@workbench/chat').ChatImageCapabilityRequest
+    request: import('@sidera/chat').ChatImageCapabilityRequest
   ) => Promise<ChatImageCapability>;
   readonly chatPollIntervalMs?: number;
   /** Product-owned mutable memory root; omitted leaves managed memory unavailable. */
@@ -97,9 +97,9 @@ export interface CreateWorkbenchModulesOptions {
  * Product composition seam. A headless host may instead import the Catalog and
  * Runtime packages directly; nothing here is required for those modules to work.
  */
-export function createWorkbenchModules(
-  options: CreateWorkbenchModulesOptions = {}
-): WorkbenchModules {
+export function createSideraModules(
+  options: CreateSideraModulesOptions = {}
+): SideraModules {
   let catalogModule: CatalogModule | undefined;
   let memoryConnections: MemoryConnectionService | undefined;
   const secretReader: RuntimeSecretReader =
@@ -291,7 +291,7 @@ export function createWorkbenchModules(
     chat: createChatModule({
       ...(options.chatImageCapability === undefined
         ? {
-            imageCapability: async (request: import('@workbench/chat').ChatImageCapabilityRequest) => {
+            imageCapability: async (request: import('@sidera/chat').ChatImageCapabilityRequest) => {
               try {
                 const installation = await runtime.installations.describe(
                   request.runtimeId

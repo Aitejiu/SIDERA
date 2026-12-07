@@ -12,7 +12,7 @@ import { chmod, mkdtemp, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 
-import type { ChatService } from '@workbench/chat';
+import type { ChatService } from '@sidera/chat';
 
 const MAX_TREE_ENTRIES = 500;
 const MAX_BROWSE_DIRECTORIES = 200;
@@ -568,7 +568,7 @@ function resolveAndPinWorkspaceRootWithAuthorization(directory, authorizedRoots)
     };
   }
 
-  // When WORKBENCH_PROJECT_ROOT is unset and ancestor descent did not apply or failed,
+  // When SIDERA_PROJECT_ROOT is unset and ancestor descent did not apply or failed,
   // re-pin directly at canonicalRoot so '.' is never left at an intermediate directory.
   const fallbackPin = pinDirectCanonicalDirectory(canonicalRoot, initialPin.stat, directory);
   if (!fallbackPin.ok) return fallbackPin;
@@ -2001,7 +2001,7 @@ function handleTree(payload) {
     throw new WorkerInspectorError(
       403,
       'project_not_authorized',
-      'Current chat directory is outside configured WORKBENCH_PROJECT_ROOT.'
+      'Current chat directory is outside configured SIDERA_PROJECT_ROOT.'
     );
   }
 

@@ -6,7 +6,7 @@ import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import {
-  WORKBENCH_LAYOUT_PREFS_STORAGE_KEY
+  SIDERA_LAYOUT_PREFS_STORAGE_KEY
 } from '../src/app/workbenchLayoutPrefs.js';
 import {
   activeContextUsageFromRecords,
@@ -356,7 +356,7 @@ describe('DSX-2 global collapsible sidebar, chat mini-rails & non-chat isolation
     await user.click(screen.getByRole('button', { name: '收起主导航' }));
     expect(globalAside).toHaveAttribute('data-collapsed', 'true');
     expect(document.documentElement.style.getPropertyValue('--global-sidebar-width')).toBe('52px');
-    const stored = JSON.parse(localStorage.getItem(WORKBENCH_LAYOUT_PREFS_STORAGE_KEY) ?? '{}');
+    const stored = JSON.parse(localStorage.getItem(SIDERA_LAYOUT_PREFS_STORAGE_KEY) ?? '{}');
     expect(stored.globalSidebarCollapsed).toBe(true);
 
     // Non-chat routes (智能体 / 运行时 / 连接 / 技能库) preserve global rail and render ZERO chat rails/drawers
@@ -429,11 +429,11 @@ describe('DSX-2 WorkspaceDirectoryPicker, PermissionModeMenu, ContextUsageRing &
         currentPath: '/repos',
         parentPath: '/',
         roots: [{ name: 'repos', path: '/repos' }],
-        directories: [{ name: 'agent-workbench', path: '/repos/agent-workbench' }]
+        directories: [{ name: 'sidera', path: '/repos/sidera' }]
       })
       .mockResolvedValueOnce({
         authorized: true,
-        currentPath: '/repos/agent-workbench',
+        currentPath: '/repos/sidera',
         parentPath: '/repos',
         roots: [{ name: 'repos', path: '/repos' }],
         directories: []
@@ -453,15 +453,15 @@ describe('DSX-2 WorkspaceDirectoryPicker, PermissionModeMenu, ContextUsageRing &
       />
     );
 
-    // Open visual directory picker and drill into /repos/agent-workbench
+    // Open visual directory picker and drill into /repos/sidera
     await user.click(screen.getByRole('button', { name: '选择工作区目录' }));
     const dirDialog = await screen.findByRole('dialog', { name: '工作区目录选择' });
-    await user.click(within(dirDialog).getByRole('button', { name: 'agent-workbench' }));
+    await user.click(within(dirDialog).getByRole('button', { name: 'sidera' }));
     await waitFor(() =>
-      expect(within(dirDialog).getByText('/repos/agent-workbench')).toBeVisible()
+      expect(within(dirDialog).getByText('/repos/sidera')).toBeVisible()
     );
     await user.click(within(dirDialog).getByRole('button', { name: '选定此目录' }));
-    expect(screen.getByRole('button', { name: '选择工作区目录' })).toHaveTextContent('agent-workbench');
+    expect(screen.getByRole('button', { name: '选择工作区目录' })).toHaveTextContent('sidera');
 
     // Switch role to Claude (which defaults to 'plan' and does NOT support 'inherit')
     await user.click(screen.getByRole('radio', { name: /独立审校员/ }));
@@ -475,7 +475,7 @@ describe('DSX-2 WorkspaceDirectoryPicker, PermissionModeMenu, ContextUsageRing &
     await user.click(screen.getByRole('button', { name: '创建聊天' }));
     expect(onCreate).toHaveBeenCalledWith(
       CLAUDE_ROLE.roleId,
-      '/repos/agent-workbench',
+      '/repos/sidera',
       'accept-edits'
     );
   });

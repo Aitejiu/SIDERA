@@ -7,9 +7,9 @@ const fromRoot = (path: string): string => fileURLToPath(new URL(path, import.me
 export default defineConfig({
   resolve: {
     alias: {
-      '@workbench/runtime': fromRoot('./packages/runtime/src/index.ts'),
-      '@workbench/catalog': fromRoot('./packages/catalog/src/index.ts'),
-      '@workbench/chat': fromRoot('./packages/chat/src/index.ts')
+      '@sidera/runtime': fromRoot('./packages/runtime/src/index.ts'),
+      '@sidera/catalog': fromRoot('./packages/catalog/src/index.ts'),
+      '@sidera/chat': fromRoot('./packages/chat/src/index.ts')
     }
   },
   test: {

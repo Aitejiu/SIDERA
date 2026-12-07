@@ -159,7 +159,7 @@ function navigateTo(path: string) {
 
 function seedOpenRoleTab() {
   window.sessionStorage.setItem(
-    'workbench.workspace-tabs.v2',
+    'sidera.workspace-tabs.v2',
     serializeObjectTabs({
       tabs: [{ kind: 'role', id: ROLE_ID, title: '产品工程师' }],
       activeKey: null
@@ -610,7 +610,7 @@ describe('UXR1-M1 background polling transitions', () => {
       updatedAt: '2026-12-06T00:10:00.000Z'
     };
     window.sessionStorage.setItem(
-      'workbench.workspace-tabs.v2',
+      'sidera.workspace-tabs.v2',
       serializeObjectTabs({
         tabs: [{ kind: 'chat', id: CHAT_ID, title: '产品工程师' }],
         activeKey: null
@@ -1114,7 +1114,7 @@ describe('UXR1-M1 succeeded turn and chat shell', () => {
     }));
     window.history.replaceState({}, '', `/chats/${CHAT_ID}`);
     window.sessionStorage.setItem(
-      'workbench.workspace-tabs.v2',
+      'sidera.workspace-tabs.v2',
       serializeObjectTabs({
         tabs: [
           { kind: 'chat', id: CHAT_ID, title: '产品工程师' },
@@ -1161,7 +1161,7 @@ describe('UXR1-M1 succeeded turn and chat shell', () => {
     }));
     window.history.replaceState({}, '', `/chats/${OTHER_CHAT_ID}`);
     window.sessionStorage.setItem(
-      'workbench.workspace-tabs.v2',
+      'sidera.workspace-tabs.v2',
       serializeObjectTabs({
         tabs: [
           { kind: 'chat', id: CHAT_ID, title: '产品工程师' },
@@ -1183,9 +1183,9 @@ describe('UXR1-M1 succeeded turn and chat shell', () => {
   });
 
   it('removes ObjectTabs on non-chat pages and returns to the remembered chat from the global sidebar', async () => {
-    sessionStorage.setItem('workbench.last-active-chat.v1', CHAT_ID);
+    sessionStorage.setItem('sidera.last-active-chat.v1', CHAT_ID);
     sessionStorage.setItem(
-      'workbench.workspace-tabs.v2',
+      'sidera.workspace-tabs.v2',
       serializeObjectTabs({
         tabs: [{ kind: 'chat', id: CHAT_ID, title: '产品工程师' }],
         activeKey: null

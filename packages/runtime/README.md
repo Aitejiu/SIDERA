@@ -1,10 +1,10 @@
-# @workbench/runtime
+# @sidera/runtime
 
-Local Runtime package for Agent Workbench. It is `private: true` and is verified
+Local Runtime package for SIDERA. It is `private: true` and is verified
 as a local tarball; it is not published by this repository.
 
 Verified on macOS Darwin arm64 with Node `24.19.0`. The package has one public
-root entry, `@workbench/runtime`, and one runtime dependency, `yaml@2.9.1`.
+root entry, `@sidera/runtime`, and one runtime dependency, `yaml@2.9.1`.
 
 ## Install from a local build
 
@@ -15,7 +15,7 @@ npm pack --offline --ignore-scripts --pack-destination /tmp/runtime-artifacts
 mkdir -p /tmp/runtime-consumer
 cd /tmp/runtime-consumer
 npm install --offline --ignore-scripts --no-audit --no-fund \
-  /tmp/runtime-artifacts/workbench-runtime-0.1.0.tgz
+  /tmp/runtime-artifacts/sidera-runtime-0.1.0.tgz
 ```
 
 The tarball includes `dist/`, the Darwin `dist/macos-process-observer` helper

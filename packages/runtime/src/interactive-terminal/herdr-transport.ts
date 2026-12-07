@@ -82,7 +82,7 @@ export function resolveHerdrCoreExecutable(
     if (trimmed === '' || !path.isAbsolute(trimmed)) return null;
     return isExecutableFile(trimmed) ? trimmed : null;
   }
-  const envOverride = env.WORKBENCH_HERDR_CORE_PATH?.trim();
+  const envOverride = env.SIDERA_HERDR_CORE_PATH?.trim();
   if (envOverride) {
     return path.isAbsolute(envOverride) && isExecutableFile(envOverride) ? envOverride : null;
   }
@@ -98,7 +98,7 @@ export function resolveHerdrCoreExecutable(
 }
 
 /**
- * Create an isolated XDG + short Unix socket directory layout for a Workbench-owned
+ * Create an isolated XDG + short Unix socket directory layout for a SIDERA-owned
  * Herdr Core instance. Strips all inherited developer HC_* variables and disables
  * parent notes (`notes = false`) so hc never injects `<hc>` tags into Codex.
  */
@@ -144,7 +144,7 @@ export function buildIsolatedHerdrLayout(options: {
   for (const stripped of STRIPPED_HC_ENV_KEYS) {
     delete env[stripped];
   }
-  const sessionName = `workbench-${shortId}`;
+  const sessionName = `sidera-${shortId}`;
   env.HC_SESSION = sessionName;
   env.HC_SOCKET = socketPath;
   env.XDG_CONFIG_HOME = xdgConfig;

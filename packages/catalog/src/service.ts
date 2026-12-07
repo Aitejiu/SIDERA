@@ -9,12 +9,12 @@ import type {
   SkillPin,
   SkillPackageManifest,
   ThinkingSelection
-} from '@workbench/runtime';
+} from '@sidera/runtime';
 import {
   isExecutionPermissionMode,
   validateMcpDefinition,
   validateSkillPackage
-} from '@workbench/runtime';
+} from '@sidera/runtime';
 
 import {
   CatalogModuleError,
@@ -1242,7 +1242,7 @@ export class SqliteCatalogService implements CatalogService {
         const parsed = JSON.parse(resource.body.bodyJson) as unknown;
         if (
           !isRecord(parsed) ||
-          parsed.format !== 'workbench-skill-v1' ||
+          parsed.format !== 'sidera-skill-v1' ||
           parsed.root !== 'SKILL.md' ||
           !Array.isArray(parsed.files) ||
           typeof parsed.packageHash !== 'string' ||
@@ -1257,7 +1257,7 @@ export class SqliteCatalogService implements CatalogService {
       if (validated.digest !== resource.body.bodyDigest) return { missing: ['body'] };
       return {
         package: {
-          format: 'workbench-mcp-v1',
+          format: 'sidera-mcp-v1',
           transport: validated.definition.transport,
           enabled: validated.definition.enabled,
           digest: validated.digest,

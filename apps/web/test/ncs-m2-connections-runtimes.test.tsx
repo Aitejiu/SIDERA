@@ -112,7 +112,7 @@ const credential: CredentialSummary = {
 };
 
 const mcpDefinition: McpDefinition = {
-  format: 'workbench-mcp-v1',
+  format: 'sidera-mcp-v1',
   transport: 'stdio',
   enabled: true,
   command: ['npx', '-y', '@modelcontextprotocol/server-filesystem', '.'],
@@ -122,7 +122,7 @@ const mcpDefinition: McpDefinition = {
 };
 
 const httpDefinition: McpDefinition = {
-  format: 'workbench-mcp-v1',
+  format: 'sidera-mcp-v1',
   transport: 'http',
   enabled: true,
   url: 'https://example.com/mcp',
@@ -142,7 +142,7 @@ function mcpResource(overrides: Partial<ResourceSummary> = {}): ResourceSummary 
     ownership: { kind: 'shared' },
     configuration: {},
     package: {
-      format: 'workbench-mcp-v1',
+      format: 'sidera-mcp-v1',
       transport: 'stdio',
       enabled: true,
       digest: 'digest-3',
@@ -155,7 +155,7 @@ function mcpResource(overrides: Partial<ResourceSummary> = {}): ResourceSummary 
 }
 
 const emptyUsage: RuntimeUsageSummaryWithRoles = {
-  contractVersion: 'workbench.v1',
+  contractVersion: 'sidera.v1',
   runtimeId,
   kind: runtime.kind,
   days: 30,
@@ -338,7 +338,7 @@ describe('NCS-M2 connections studio', () => {
       resourceId: '66666666-6666-4666-8666-666666666666',
       name: 'remote',
       package: {
-        format: 'workbench-mcp-v1',
+        format: 'sidera-mcp-v1',
         transport: 'http',
         enabled: true,
         digest: 'digest-http',

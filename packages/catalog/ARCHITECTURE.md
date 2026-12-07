@@ -1,6 +1,6 @@
 # 配置目录模块
 
-更新：2026-12-04（RUX-1：凭据可选 `providerId` 元数据与迁移 `0004`）。公共包 `@workbench/catalog`。
+更新：2026-12-04（RUX-1：凭据可选 `providerId` 元数据与迁移 `0004`）。公共包 `@sidera/catalog`。
 
 ## 所有权
 
@@ -51,9 +51,9 @@ Readiness 只读元数据：绑定的 credential 缺失、pending/failed/revoked
 
 资源身份/修订仍复用 UUID + append-only revision；`ownership` 在创建时固定为 shared 或 role，metadata PATCH 不能改变。角色绑定仍只写 `RoleDraft.resources: ResourceRef[]`，显式修订；保存新包不会自动升级角色。
 
-Skill body 为 `workbench-skill-v1`：最多 128 files、单文件 256KiB、总 2MiB；路径/大小/UTF-8/base64/frontmatter 由 Runtime 公开纯 ABI helper 校验。包写在 `resourceRoot` 的独占 staging，完整文件加 manifest 后 rename 到唯一 commit 目录，再由一个同步 SQLite 事务追加 revision/head；冲突/失败只清理本次独占 staging/final。读取先核对持久化 manifest 的 ABI/预算/摘要，再以 owned `resourceRoot` 为锚检查 `commits`、commit、`manifest.json`、`files` 及每层相对路径均为真实目录/文件且无符号链接；磁盘 manifest 必须在读取预算内并与持久化 JSON 完全一致。每项 byte/hash 与整体 packageHash 校验失败时整体 `resource_package_damaged`，不读取 commit 外正文，不返回部分内容。
+Skill body 为 `sidera-skill-v1`：最多 128 files、单文件 256KiB、总 2MiB；路径/大小/UTF-8/base64/frontmatter 由 Runtime 公开纯 ABI helper 校验。包写在 `resourceRoot` 的独占 staging，完整文件加 manifest 后 rename 到唯一 commit 目录，再由一个同步 SQLite 事务追加 revision/head；冲突/失败只清理本次独占 staging/final。读取先核对持久化 manifest 的 ABI/预算/摘要，再以 owned `resourceRoot` 为锚检查 `commits`、commit、`manifest.json`、`files` 及每层相对路径均为真实目录/文件且无符号链接；磁盘 manifest 必须在读取预算内并与持久化 JSON 完全一致。每项 byte/hash 与整体 packageHash 校验失败时整体 `resource_package_damaged`，不读取 commit 外正文，不返回部分内容。
 
-MCP body 为 `workbench-mcp-v1`：严格 stdio（bounded command 数组、`shell=false`、cwd、literal/secret env）或 http（URL、headers）定义，`enabled` 显式；不接受 timeout/OAuth/pool/codemode 或未知字段。`command[0]` 可为 PATH 名或显式路径；target 可显式声明自己的 PATH/HOME/XDG/NODE_OPTIONS/LD_PRELOAD 等，但只写入 descriptor→target env，不继承未声明父变量，也不能借用 Runtime 内部 source/模型命名空间。stdio literal 原样传递（含 `{env:...}`），HTTP 解释的 URL/header literal 仍拒绝插值。服务器计算 digest；普通 DTO 不返回 command/env/headers。旧 `configuration` 路径/hash/transport 仅为兼容查看，不能冒充可信 body。
+MCP body 为 `sidera-mcp-v1`：严格 stdio（bounded command 数组、`shell=false`、cwd、literal/secret env）或 http（URL、headers）定义，`enabled` 显式；不接受 timeout/OAuth/pool/codemode 或未知字段。`command[0]` 可为 PATH 名或显式路径；target 可显式声明自己的 PATH/HOME/XDG/NODE_OPTIONS/LD_PRELOAD 等，但只写入 descriptor→target env，不继承未声明父变量，也不能借用 Runtime 内部 source/模型命名空间。stdio literal 原样传递（含 `{env:...}`），HTTP 解释的 URL/header literal 仍拒绝插值。服务器计算 digest；普通 DTO 不返回 command/env/headers。旧 `configuration` 路径/hash/transport 仅为兼容查看，不能冒充可信 body。
 
 `readResourcePackage` 的 manage 上下文可读 shared 或匹配 owner 的 role 资源；execute 上下文必须带 runtimeId、scopeId、captured roleRevision 与精确 ResourceRef，并核对历史角色修订确实绑定该 ref。管理/执行正文读取都先过 `ResourceAuthorizer`，默认 deny。metadata/list/resolve 不读包文件、不读 vault。
 
@@ -69,7 +69,7 @@ MCP body 为 `workbench-mcp-v1`：严格 stdio（bounded command 数组、`shell
 
 ## 依赖与副作用
 
-- 允许依赖：`@workbench/runtime` 的公开描述/设置类型、Node 标准库、`@napi-rs/keyring`（仅动态）。
+- 允许依赖：`@sidera/runtime` 的公开描述/设置类型、Node 标准库、`@napi-rs/keyring`（仅动态）。
 - 禁止依赖：chat、server、web；不导入 Runtime 内部对象或存储。
 - 公共入口图不打开数据库、不读秘密、不探测原生安装。
 
@@ -89,7 +89,7 @@ MCP body 为 `workbench-mcp-v1`：严格 stdio（bounded command 数组、`shell
 
 ## Managed memory preset (W09 A1)
 
-`CatalogModule.managedMemory` is an optional host-only capability exposed only when a real Catalog database and `resourceRoot` package store are configured; it is not on the injectable HTTP `CatalogService` interface. `managedMemory.create(draft, prepareDefinition)` validates `name/description/ownership`, generates the resource UUID, and passes the existing manage `ResourceAuthorizer` before invoking the host callback that may create a private memory data path. The callback returns an ordinary `workbench-mcp-v1` definition; Catalog validates it, stores the MCP body, and publishes the first resource revision in the existing single SQLite transaction. A failure never publishes an empty resource or returns a bindable success.
+`CatalogModule.managedMemory` is an optional host-only capability exposed only when a real Catalog database and `resourceRoot` package store are configured; it is not on the injectable HTTP `CatalogService` interface. `managedMemory.create(draft, prepareDefinition)` validates `name/description/ownership`, generates the resource UUID, and passes the existing manage `ResourceAuthorizer` before invoking the host callback that may create a private memory data path. The callback returns an ordinary `sidera-mcp-v1` definition; Catalog validates it, stores the MCP body, and publishes the first resource revision in the existing single SQLite transaction. A failure never publishes an empty resource or returns a bindable success.
 
 Managed resources use `kind:'mcp'` and the fixed host marker `configuration.workbenchPreset: 'memory-connection-v1'`. Generic `createResource`/`updateResource` must not set or remove the marker; generic update and package PUT on a managed resource are rejected. Generic manage package GET does not return managed command/environment; execute-context reads remain available for W08 Runtime delivery under the existing exact execute authorization. The fixed `kind:'memory'` metadata kind remains non-publishable and non-resolving; it is not a second connection type. Archive uses the existing resource rules and never deletes engine data.
 

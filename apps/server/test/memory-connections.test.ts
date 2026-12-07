@@ -13,15 +13,15 @@ import {
   type CatalogDatabase,
   type CredentialRef,
   type SecretStore
-} from '@workbench/catalog';
+} from '@sidera/catalog';
 
-import { createWorkbenchApp, type WorkbenchApp } from '../src/app.js';
+import { createSideraApp, type SideraApp } from '../src/app.js';
 import { MemoryConnectionService } from '../src/memory/connections.js';
 import { MemoryConnectionError } from '../src/memory/errors.js';
 import { MEMORY_ENTRY_SHA256, resolveMemoryEngine, type MemoryEngine } from '../src/memory/engine.js';
 
 const directories: string[] = [];
-const apps: WorkbenchApp[] = [];
+const apps: SideraApp[] = [];
 afterEach(async () => {
   for (const app of apps.splice(0)) await app.close();
   for (const directory of directories.splice(0)) rmSync(directory, { recursive: true, force: true });
@@ -125,7 +125,7 @@ describe('MemoryConnectionService', () => {
     const created = await service.create({ name: 'Data' });
     const file = path.join(dataRoot, created.connectionId, 'memory.jsonl');
     const definition = {
-      format: 'workbench-mcp-v1' as const,
+      format: 'sidera-mcp-v1' as const,
       transport: 'stdio' as const,
       enabled: true,
       command: [engine.nodePath, engine.entryPath],
@@ -162,7 +162,7 @@ describe('MemoryConnectionService', () => {
     await expect(service.assertRuntimeDefinition({
       summary: symlinkSummary,
       definition: {
-        format: 'workbench-mcp-v1', transport: 'stdio', enabled: true,
+        format: 'sidera-mcp-v1', transport: 'stdio', enabled: true,
         command: [engine.nodePath, engine.entryPath],
         environment: { MEMORY_FILE_PATH: { kind: 'literal', value: file } }
       }
@@ -185,7 +185,7 @@ describe('MemoryConnectionService', () => {
     await expect(restarted.assertRuntimeDefinition({
       summary: changed,
       definition: {
-        format: 'workbench-mcp-v1', transport: 'stdio', enabled: true,
+        format: 'sidera-mcp-v1', transport: 'stdio', enabled: true,
         command: [engine.nodePath, engine.entryPath],
         environment: { MEMORY_FILE_PATH: { kind: 'literal', value: file } }
       }
@@ -212,7 +212,7 @@ describe('MemoryConnectionService', () => {
     await expect(service.assertRuntimeDefinition({
       summary: deniedSummary,
       definition: {
-        format: 'workbench-mcp-v1', transport: 'stdio', enabled: true,
+        format: 'sidera-mcp-v1', transport: 'stdio', enabled: true,
         command: [engine.nodePath, engine.entryPath],
         environment: { MEMORY_FILE_PATH: { kind: 'literal', value: file } }
       }
@@ -255,7 +255,7 @@ describe('MemoryConnectionService', () => {
 describe('memory connection HTTP surface', () => {
   it('rejects explicit null ownership at the public POST before publication', async () => {
     const dataDir = temporaryDirectory();
-    const workbench = await createWorkbenchApp({ dataDir, catalogSecretStore: new FakeSecretStore() });
+    const workbench = await createSideraApp({ dataDir, catalogSecretStore: new FakeSecretStore() });
     apps.push(workbench);
     const response = await workbench.app.inject({
       method: 'POST', url: '/api/memory-connections',
@@ -270,7 +270,7 @@ describe('memory connection HTTP surface', () => {
 
   it('creates, lists, reads, archives and rejects generic managed edits', async () => {
     const dataDir = temporaryDirectory();
-    const workbench = await createWorkbenchApp({ dataDir, catalogSecretStore: new FakeSecretStore() });
+    const workbench = await createSideraApp({ dataDir, catalogSecretStore: new FakeSecretStore() });
     apps.push(workbench);
     const initial = await workbench.app.inject({ method: 'GET', url: '/api/memory-connections' });
     expect(initial.statusCode).toBe(200);
@@ -304,7 +304,7 @@ describe('memory connection HTTP surface', () => {
       method: 'PUT', url: `/api/resources/${created.connectionId}/package`,
       headers: { 'content-type': 'application/json' },
       payload: JSON.stringify({ expectedRevision: created.resourceRef.revision, package: {
-        format: 'workbench-mcp-v1', transport: 'stdio', enabled: true,
+        format: 'sidera-mcp-v1', transport: 'stdio', enabled: true,
         command: ['/usr/bin/node', '/opt/memory/dist/index.js'],
         environment: { MEMORY_FILE_PATH: { kind: 'literal', value: file } }
       } })

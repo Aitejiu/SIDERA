@@ -6,16 +6,16 @@ import { randomUUID } from 'node:crypto';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
 
-import type { CatalogService } from '@workbench/catalog';
+import type { CatalogService } from '@sidera/catalog';
 import {
   chatMigrations,
   createChatModule,
   type ChatDatabase,
   type ChatService
-} from '@workbench/chat';
+} from '@sidera/chat';
 import {
   LocalOwnerRuntimeAuthorizer,
-  WORKBENCH_CONTRACT_VERSION,
+  SIDERA_CONTRACT_VERSION,
   createRuntimeModule,
   runtimeMigrations,
   type ApprovalReply,
@@ -36,7 +36,7 @@ import {
   type RuntimeSessionMoveVerificationRequest,
   type StopReceipt,
   type Uuid
-} from '@workbench/runtime';
+} from '@sidera/runtime';
 
 import {
   CREDENTIAL_ID,
@@ -44,7 +44,7 @@ import {
   SECRET,
   createScriptedOarAdapter
 } from '../../../packages/runtime/test/oar-test-helpers.js';
-import { createWorkbenchApp, type WorkbenchApp } from '../src/app.js';
+import { createSideraApp, type SideraApp } from '../src/app.js';
 import { openDatabase, type DatabaseHandle } from '../src/storage/database.js';
 
 const ROLE_ID = '11111111-1111-4111-8111-111111111111';
@@ -56,7 +56,7 @@ const SECOND_REQUEST_ID = 'perm_chat_2';
 const temporaryDirectories: string[] = [];
 const handles: DatabaseHandle[] = [];
 const services: ChatService[] = [];
-const apps: WorkbenchApp[] = [];
+const apps: SideraApp[] = [];
 
 function temporaryDirectory(): string {
   const directory = mkdtempSync(path.join(os.tmpdir(), 'workbench-chat-approval-'));
@@ -154,7 +154,7 @@ class ApprovalGateway implements RuntimeExecutionGateway {
   ): void {
     const list = this.eventPages.get(executionId) ?? [];
     list.push({
-      contractVersion: WORKBENCH_CONTRACT_VERSION,
+      contractVersion: SIDERA_CONTRACT_VERSION,
       executionId,
       sequence: list.length + 1,
       kind: 'approval',
@@ -180,7 +180,7 @@ class ApprovalGateway implements RuntimeExecutionGateway {
       sessionId: `ses_approval_${this.#next}`
     };
     const receipt: ExecutionStartReceipt = {
-      contractVersion: WORKBENCH_CONTRACT_VERSION,
+      contractVersion: SIDERA_CONTRACT_VERSION,
       operationId: request.operationId,
       status: 'accepted',
       executionId,
@@ -196,7 +196,7 @@ class ApprovalGateway implements RuntimeExecutionGateway {
   async getOperation(operation: Uuid): Promise<ExecutionStartReceipt> {
     return (
       this.receipts.get(operation) ?? {
-        contractVersion: WORKBENCH_CONTRACT_VERSION,
+        contractVersion: SIDERA_CONTRACT_VERSION,
         operationId: operation,
         status: 'unknown',
         reasonCode: 'not_found'
@@ -206,7 +206,7 @@ class ApprovalGateway implements RuntimeExecutionGateway {
 
   async observe(executionId: Uuid): Promise<ExecutionSnapshot> {
     return {
-      contractVersion: WORKBENCH_CONTRACT_VERSION,
+      contractVersion: SIDERA_CONTRACT_VERSION,
       executionId,
       runtimeId: RUNTIME_ID,
       state: this.states.get(executionId) ?? 'unknown',
@@ -274,7 +274,7 @@ class ApprovalGateway implements RuntimeExecutionGateway {
     request: ExecutionRecoveryRequest
   ): Promise<ExecutionRecoveryReceipt> {
     return {
-      contractVersion: WORKBENCH_CONTRACT_VERSION,
+      contractVersion: SIDERA_CONTRACT_VERSION,
       operationId: request.operationId,
       executionId: _executionId,
       status: 'unknown',
@@ -394,7 +394,7 @@ function replyRequest(executionId: string, expectedCurrentInputId: string) {
 }
 
 function inject(
-  workbench: WorkbenchApp,
+  workbench: SideraApp,
   method: 'GET' | 'POST',
   url: string,
   payload?: unknown
@@ -411,7 +411,7 @@ function inject(
 
 async function httpSetup() {
   const gateway = new ApprovalGateway();
-  const workbench = await createWorkbenchApp({
+  const workbench = await createSideraApp({
     dataDir: temporaryDirectory(),
     catalogService: catalog,
     runtimeExecutionGateway: gateway,
@@ -610,7 +610,7 @@ function approvalBody(
   };
 }
 
-function approvalControlCount(workbench: WorkbenchApp): number {
+function approvalControlCount(workbench: SideraApp): number {
   const control = workbench.database.db
     .prepare(`SELECT COUNT(*) AS total FROM chat_controls WHERE kind = 'approval'`)
     .get() as { total: number };

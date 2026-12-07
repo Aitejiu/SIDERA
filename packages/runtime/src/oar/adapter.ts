@@ -1027,7 +1027,7 @@ const PROVIDER_PREFIXED_MODEL_RUNTIMES = new Set<OarRuntimeKind>([
 ]);
 
 /**
- * Formats a Workbench `ModelSelection` into the native `SessionOptions.model`
+ * Formats a SIDERA `ModelSelection` into the native `SessionOptions.model`
  * identifier expected by the target OAR runtime.
  */
 export function formatOarModelSelection(
@@ -1063,7 +1063,7 @@ export interface ClassifiedOarError {
 }
 
 /**
- * Classifies `@botiverse/oar` session/open errors into structured Workbench
+ * Classifies `@botiverse/oar` session/open errors into structured SIDERA
  * error codes without eagerly importing `@botiverse/oar`'s root module.
  */
 export function classifyOarError(error: unknown): ClassifiedOarError {
@@ -1932,7 +1932,7 @@ async function inspectCodexBuilderConfig(
         id: 1,
         method: 'initialize',
         params: {
-          clientInfo: { name: 'workbench-builder-isolation', version: '0.1.0' },
+          clientInfo: { name: 'sidera-builder-isolation', version: '0.1.0' },
           capabilities: { experimentalApi: true }
         }
       });
@@ -2003,7 +2003,7 @@ async function prepareIsolatedCodexBuilderHome(options: {
       : path.join(
           options.defaultHomeRoot !== undefined && options.defaultHomeRoot !== ''
             ? path.resolve(options.defaultHomeRoot)
-            : path.join(os.tmpdir(), 'workbench-codex-builder-homes'),
+            : path.join(os.tmpdir(), 'sidera-codex-builder-homes'),
           sha256Hex(path.resolve(options.cwd)).slice(0, 32)
         );
 

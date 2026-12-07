@@ -1,5 +1,5 @@
 import {
-  WORKBENCH_CONTRACT_VERSION,
+  SIDERA_CONTRACT_VERSION,
   type ExecutionTurnSnapshotFile,
   type ExecutionTurnSnapshotReason,
   type ModelSelection,
@@ -211,9 +211,19 @@ function string(value: unknown): string {
   return String(value);
 }
 
+const RESOURCE_SNAPSHOT_SCHEMA = 'sidera.runtime-preparation-resources-v1';
+const LEGACY_RESOURCE_SNAPSHOT_SCHEMA = 'workbench.runtime-preparation-resources-v1';
+
 function parseResourceSnapshot(value: unknown): RuntimePreparationResourceSnapshot | undefined {
   if (value === null || value === undefined || value === '') return undefined;
-  return JSON.parse(string(value)) as RuntimePreparationResourceSnapshot;
+  const parsed = JSON.parse(string(value)) as { readonly schema?: unknown };
+  if (
+    parsed.schema !== RESOURCE_SNAPSHOT_SCHEMA &&
+    parsed.schema !== LEGACY_RESOURCE_SNAPSHOT_SCHEMA
+  ) {
+    return undefined;
+  }
+  return parsed as RuntimePreparationResourceSnapshot;
 }
 
 export class RuntimeStore {
@@ -2781,7 +2791,7 @@ export class RuntimeStore {
 
   /**
    * OAR-3 / RUX-1: Read-only per-runtime execution and token usage summary.
-   * Strictly scoped to workbench executions owned by `runtimeId` (never reads
+   * Strictly scoped to SIDERA executions owned by `runtimeId` (never reads
    * cross-installation native disk history). Joins ONLY the single latest
    * `kind = 'usage'` event (`MAX(sequence)`) per execution and computes
    * `totalTokens = inputTokens + outputTokens`.
@@ -2802,7 +2812,7 @@ export class RuntimeStore {
   /**
    * RUX-1: Brand-level read-only usage aggregation across all registered installations
    * of `kind`, merging at most a single scan of that brand's native historical usage.
-   * Re-reads installations, preferences, known workbench `native_session_id`s, and
+   * Re-reads installations, preferences, known SIDERA `native_session_id`s, and
    * executions within a single SQLite transaction snapshot so sessions bound during
    * an async native disk scan are never double-counted.
    */
@@ -3140,7 +3150,7 @@ export class RuntimeStore {
         nativeTurns += 1;
         nativeTotalTokens += rec.inputTokens + rec.outputTokens;
 
-        // RUX1-07: Native CLI token logs do not prove Workbench execution count or success outcome.
+        // RUX1-07: Native CLI token logs do not prove SIDERA execution count or success outcome.
         totalInput += rec.inputTokens;
         totalOutput += rec.outputTokens;
         totalReasoning += rec.reasoningTokens;
@@ -3263,7 +3273,7 @@ export class RuntimeStore {
       );
 
     return {
-      contractVersion: WORKBENCH_CONTRACT_VERSION,
+      contractVersion: SIDERA_CONTRACT_VERSION,
       runtimeId,
       ...(kind === undefined ? {} : { kind }),
       days,
@@ -3586,7 +3596,7 @@ export class RuntimeStore {
           const runtimeId = string(row.runtime_id);
           const nativeSessionId = string(row.native_session_id);
           const receipt: RuntimeCompactionReceipt = {
-            contractVersion: WORKBENCH_CONTRACT_VERSION,
+            contractVersion: SIDERA_CONTRACT_VERSION,
             operationId,
             status: 'unconfirmed',
             reasonCode: 'compaction_unconfirmed',

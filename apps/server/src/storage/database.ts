@@ -4,7 +4,7 @@ import path from 'node:path';
 import Database from 'better-sqlite3';
 
 export const STORAGE_SCHEMA_VERSION = 1;
-export const DATABASE_FILE_NAME = 'workbench.sqlite3';
+export const DATABASE_FILE_NAME = 'sidera.sqlite3';
 
 export interface ModuleMigration {
   readonly id: string;

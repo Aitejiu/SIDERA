@@ -331,7 +331,7 @@ export type ChatLocalCommandResult =
   | ChatLocalCommandStatusResult;
 
 export interface ChatLocalCommandRecordData {
-  readonly schema: 'workbench.chat-local-command.v1';
+  readonly schema: 'sidera.chat-local-command.v1';
   readonly commandId: string;
   readonly command: ChatLocalCommandName;
   readonly result: ChatLocalCommandResult;
@@ -461,7 +461,7 @@ export interface SkillPackageFileManifest {
 }
 
 export interface SkillPackageManifest {
-  readonly format: 'workbench-skill-v1';
+  readonly format: 'sidera-skill-v1';
   readonly root: 'SKILL.md';
   readonly files: readonly SkillPackageFileManifest[];
   readonly totalBytes: number;
@@ -469,7 +469,7 @@ export interface SkillPackageManifest {
 }
 
 export interface McpPackageSummary {
-  readonly format: 'workbench-mcp-v1';
+  readonly format: 'sidera-mcp-v1';
   readonly transport: 'stdio' | 'http';
   readonly enabled: boolean;
   readonly digest: string;
@@ -536,7 +536,7 @@ export interface ResourceSourceFile {
 }
 
 export interface SkillPackageInput {
-  readonly format: 'workbench-skill-v1';
+  readonly format: 'sidera-skill-v1';
   readonly files: readonly ResourceSourceFile[];
 }
 
@@ -551,7 +551,7 @@ export type McpValue =
   | { readonly kind: 'secret'; readonly credentialId: string };
 
 export interface McpStdioDefinition {
-  readonly format: 'workbench-mcp-v1';
+  readonly format: 'sidera-mcp-v1';
   readonly transport: 'stdio';
   readonly enabled: boolean;
   readonly command: readonly string[];
@@ -560,7 +560,7 @@ export interface McpStdioDefinition {
 }
 
 export interface McpHttpDefinition {
-  readonly format: 'workbench-mcp-v1';
+  readonly format: 'sidera-mcp-v1';
   readonly transport: 'http';
   readonly enabled: boolean;
   readonly url: string;

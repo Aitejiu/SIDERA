@@ -71,7 +71,7 @@ describe('SQLite service lock', () => {
   it('allows only one live connection and releases idempotently', () => {
     const dataDir = temporaryDirectory();
     const first = acquireServiceLock(dataDir);
-    expect(first.path.endsWith('workbench.service-lock.sqlite3')).toBe(true);
+    expect(first.path.endsWith('sidera.service-lock.sqlite3')).toBe(true);
     expect(first.pid).toBe(process.pid);
 
     expect(() => acquireServiceLock(dataDir)).toThrow(ServiceLockError);

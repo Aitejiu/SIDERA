@@ -9,13 +9,13 @@ import {
   type ChatSettingsUpdate,
   MAX_ATTACHMENT_BYTES,
   contentTypeForFilename
-} from '@workbench/chat';
+} from '@sidera/chat';
 import {
   isExecutionPermissionMode,
   type ExecutionPermissionMode,
   type ModelSelection,
   type ThinkingSelection
-} from '@workbench/runtime';
+} from '@sidera/runtime';
 
 import { localRequestBoundaryError } from '../config.js';
 

@@ -55,10 +55,10 @@ vi.mock('node:child_process', async (importOriginal) => {
   };
 });
 
-import { createWorkbenchApp, type WorkbenchApp } from '../src/app.js';
+import { createSideraApp, type SideraApp } from '../src/app.js';
 
 const TEMP_DIRS: string[] = [];
-const OPEN_APPS: WorkbenchApp[] = [];
+const OPEN_APPS: SideraApp[] = [];
 
 function createTempDir(prefix = 'workbench-cwux1-'): string {
   const dir = realpathSync(mkdtempSync(path.join(os.tmpdir(), prefix)));
@@ -118,8 +118,8 @@ function initGitRepo(repoDir: string, branch = 'main'): void {
 async function createTestApp(
   dataDir: string,
   options: { readonly projectRoots?: readonly string[] } = {}
-): Promise<{ readonly app: WorkbenchApp; readonly roleId: string }> {
-  const workbench = await createWorkbenchApp({
+): Promise<{ readonly app: SideraApp; readonly roleId: string }> {
+  const workbench = await createSideraApp({
     dataDir,
     runtimeProbeVersion: async () => 'v2.4.3',
     ...(options.projectRoots === undefined ? {} : { projectRoots: options.projectRoots })
@@ -1162,7 +1162,7 @@ cp.execFileSync = function (file, args, options) {
     }
   });
 
-  it('enforces pinned WORKBENCH_PROJECT_ROOT + defaultWorkspaceDirectory authorization (CWUX1-01 / Unverified-2)', async () => {
+  it('enforces pinned SIDERA_PROJECT_ROOT + defaultWorkspaceDirectory authorization (CWUX1-01 / Unverified-2)', async () => {
     const root = createTempDir();
     const dataDir = path.join(root, 'data');
     const approvedDir = path.join(root, 'approved');
@@ -1218,7 +1218,7 @@ cp.execFileSync = function (file, args, options) {
       }
     ]);
 
-    // Explicit defaultWorkspaceDirectory remains authorized alongside WORKBENCH_PROJECT_ROOT (matches W10)
+    // Explicit defaultWorkspaceDirectory remains authorized alongside SIDERA_PROJECT_ROOT (matches W10)
     const defaultWs = await app.app.inject({
       method: 'GET',
       url: `/api/chats/${defaultChat.chatId}/workspace`
@@ -1269,7 +1269,7 @@ cp.execFileSync = function (file, args, options) {
     expect(outsideTree.statusCode).toBe(403);
     expect(outsideTree.json()).toEqual({
       error: 'project_not_authorized',
-      message: 'Current chat directory is outside configured WORKBENCH_PROJECT_ROOT.'
+      message: 'Current chat directory is outside configured SIDERA_PROJECT_ROOT.'
     });
 
     // Replacing an authorized root with a symlink at runtime invalidates authorization immediately
@@ -2537,7 +2537,7 @@ if (args.includes('status')) {
     expect(treeByPath.get('link-file.txt')).toMatchObject({ kind: 'symlink', referenceable: false });
     expect(treeByPath.get('link-dir')).toMatchObject({ kind: 'symlink', referenceable: false });
 
-    // Without WORKBENCH_PROJECT_ROOT -> all entries and changedFiles must report referenceable=false
+    // Without SIDERA_PROJECT_ROOT -> all entries and changedFiles must report referenceable=false
     const { app: unauthApp, roleId: unauthRole } = await createTestApp(path.join(root, 'data-unauth'));
     const unauthChat = await unauthApp.modules.chat.service.create({
       roleId: unauthRole,

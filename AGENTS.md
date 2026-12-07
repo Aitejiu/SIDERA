@@ -1,6 +1,8 @@
-# Agent Workbench 开发规则
+# SIDERA 开发规则
 
 本规则仅适用于此独立项目。开始项目工作前先读 ARCHITECTURE.md，再读当前计划及受影响模块说明。零工具 READY 先于任何项目读取；模块启动取得 Main 的 GO，模块内后续轮次按已授权闭环由原 Executor 派发，不重复等待 Main。
+
+用户已于 2026-12-07 将本项目正式命名回归 **SIDERA**，绑定远端 `git@github.com:Aitejiu/SIDERA.git`；旧产品名与 `@workbench/*` 包域不再使用。`/Users/aitejiu/new_repo/*` 参照仓继续保持只读。
 
 ## 六角色分工与当前绑定模型（以 [roles-and-verification-governance.md](docs/private/development/roles-and-verification-governance.md) 为唯一权威真相源）
 

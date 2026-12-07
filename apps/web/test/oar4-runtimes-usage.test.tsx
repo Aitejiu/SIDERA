@@ -83,7 +83,7 @@ const dshRuntime: RuntimeInstallation = {
 
 function makeUsage(kind: string, days: 7 | 30 | 90): RuntimeUsageSummaryWithRoles {
   return {
-    contractVersion: 'workbench.v1',
+    contractVersion: 'sidera.v1',
     runtimeId: kind === 'dsh' ? dshRuntime.runtimeId : opencodeB.runtimeId,
     kind,
     days,

@@ -11,7 +11,7 @@ import type {
   SkillPackageRead,
   ThinkingSelection,
   Uuid
-} from '@workbench/runtime';
+} from '@sidera/runtime';
 
 /** Stable role identity plus the revision that was read. */
 export interface RoleRef {
@@ -129,7 +129,7 @@ export interface RuntimeConfigDraft {
 }
 
 export interface McpPackageSummary {
-  readonly format: 'workbench-mcp-v1';
+  readonly format: 'sidera-mcp-v1';
   readonly transport: 'stdio' | 'http';
   readonly enabled: boolean;
   readonly digest: string;

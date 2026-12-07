@@ -397,7 +397,7 @@ export function SkillDetailPage({
         propsRef.current.onObjectTitle(latest.name || '未命名技能');
       }
       if (packageSaveAllowed) {
-        const payload = { format: 'workbench-skill-v1' as const, files: packageFiles(targetFiles) };
+        const payload = { format: 'sidera-skill-v1' as const, files: packageFiles(targetFiles) };
         const owner = roleIdOf(latest);
         try {
           latest = await chatApi.saveSkillPackage(latest.resourceId, latest.revision, {
@@ -608,10 +608,10 @@ export function SkillDetailPage({
   useEffect(() => {
     const sync = () => setView(readView());
     window.addEventListener('popstate', sync);
-    window.addEventListener('workbench:navigate', sync);
+    window.addEventListener('sidera:navigate', sync);
     return () => {
       window.removeEventListener('popstate', sync);
-      window.removeEventListener('workbench:navigate', sync);
+      window.removeEventListener('sidera:navigate', sync);
     };
   }, []);
 

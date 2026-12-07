@@ -8,8 +8,8 @@ import {
   parseDocument
 } from 'yaml';
 
-export const SKILL_PACKAGE_FORMAT = 'workbench-skill-v1' as const;
-export const MCP_DEFINITION_FORMAT = 'workbench-mcp-v1' as const;
+export const SKILL_PACKAGE_FORMAT = 'sidera-skill-v1' as const;
+export const MCP_DEFINITION_FORMAT = 'sidera-mcp-v1' as const;
 export const SKILL_LIMITS = Object.freeze({
   maxFiles: 256,
   maxFileBytes: 2 * 1024 * 1024,
@@ -109,7 +109,7 @@ const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const HEADER_NAME = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
 const SKILL_NAME =
   /^[a-z0-9]+(?:-[a-z0-9]+)*(?:::[a-z0-9]+(?:-[a-z0-9]+)*)*$/;
-const INTERNAL_ENV = /^(?:WORKBENCH_MCP_SECRET_|WORKBENCH_MCP_SLOT_)/;
+const INTERNAL_ENV = /^(?:SIDERA_MCP_SECRET_|SIDERA_MCP_SLOT_)/;
 
 const INTERPOLATION = /\{(?:env|file):/i;
 
@@ -543,7 +543,7 @@ function readMcpMap(
     if (kind === 'environment') {
       if (
         !ENV_NAME.test(key) ||
-        key === 'WORKBENCH_OPENCODE_MODEL_KEY' ||
+        key === 'SIDERA_OPENCODE_MODEL_KEY' ||
         INTERNAL_ENV.test(key)
       ) {
         invalid('unsafe environment name', `${field}.${key}`);

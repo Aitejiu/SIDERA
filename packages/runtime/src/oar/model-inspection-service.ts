@@ -10,7 +10,7 @@ import type {
 } from '@botiverse/oar';
 
 import {
-  WORKBENCH_CONTRACT_VERSION,
+  SIDERA_CONTRACT_VERSION,
   type ModelSelection,
   type RuntimeAuthorizer,
   type RuntimeModelInspection,
@@ -471,7 +471,7 @@ export class OarModelInspectionService implements RuntimeModelInspectionService 
       });
     } catch {
       return {
-        contractVersion: WORKBENCH_CONTRACT_VERSION,
+        contractVersion: SIDERA_CONTRACT_VERSION,
         runtimeId,
         checkedAt: this.#now(),
         status: 'unconfirmed',
@@ -495,7 +495,7 @@ export class OarModelInspectionService implements RuntimeModelInspectionService 
 
     if (result === undefined || result.kind === 'unsupported') {
       return {
-        contractVersion: WORKBENCH_CONTRACT_VERSION,
+        contractVersion: SIDERA_CONTRACT_VERSION,
         runtimeId,
         checkedAt: this.#now(),
         status: 'unsupported',
@@ -515,7 +515,7 @@ export class OarModelInspectionService implements RuntimeModelInspectionService 
 
     if (result.kind === 'unauthenticated') {
       return {
-        contractVersion: WORKBENCH_CONTRACT_VERSION,
+        contractVersion: SIDERA_CONTRACT_VERSION,
         runtimeId,
         checkedAt: this.#now(),
         status: 'unconfirmed',
@@ -589,7 +589,7 @@ export class OarModelInspectionService implements RuntimeModelInspectionService 
       requested === undefined ? undefined : evaluateSelection(requested, models, normalizedEntries);
 
     return {
-      contractVersion: WORKBENCH_CONTRACT_VERSION,
+      contractVersion: SIDERA_CONTRACT_VERSION,
       runtimeId,
       checkedAt: this.#now(),
       status: 'observed',

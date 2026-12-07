@@ -4,10 +4,10 @@ import path from 'node:path';
 
 import { afterEach, describe, expect, it } from 'vitest';
 
-import type { CatalogService } from '@workbench/catalog';
-import { chatMigrations, createChatModule, type ChatDatabase } from '@workbench/chat';
+import type { CatalogService } from '@sidera/catalog';
+import { chatMigrations, createChatModule, type ChatDatabase } from '@sidera/chat';
 import {
-  WORKBENCH_CONTRACT_VERSION,
+  SIDERA_CONTRACT_VERSION,
   type ApprovalReply,
   type ExecutionEventPage,
   type ExecutionRecoveryReceipt,
@@ -20,10 +20,10 @@ import {
   type RuntimeExecutionRequest,
   type StopReceipt,
   type Uuid
-} from '@workbench/runtime';
+} from '@sidera/runtime';
 
-import { createWorkbenchApp, type WorkbenchApp } from '../src/app.js';
-import { createWorkbenchModules, type WorkbenchModules } from '../src/composition.js';
+import { createSideraApp, type SideraApp } from '../src/app.js';
+import { createSideraModules, type SideraModules } from '../src/composition.js';
 import { openDatabase } from '../src/storage/database.js';
 import { acquireServiceLock } from '../src/storage/lock.js';
 
@@ -38,7 +38,7 @@ const MODEL = {
   variant: 'max'
 } as const;
 const temporaryDirectories: string[] = [];
-const openApps: WorkbenchApp[] = [];
+const openApps: SideraApp[] = [];
 let catalogRevision = 1;
 let catalogRunnable = true;
 let catalogArchived = false;
@@ -188,7 +188,7 @@ class FakeGateway implements RuntimeExecutionGateway {
     const outcome = this.outcomes.shift() ?? 'accepted';
     if (outcome === 'busy') {
       return {
-        contractVersion: WORKBENCH_CONTRACT_VERSION,
+        contractVersion: SIDERA_CONTRACT_VERSION,
         operationId: request.operationId,
         status: 'busy',
         reasonCode: 'runtime_busy'
@@ -196,7 +196,7 @@ class FakeGateway implements RuntimeExecutionGateway {
     }
     if (outcome === 'unknown') {
       return {
-        contractVersion: WORKBENCH_CONTRACT_VERSION,
+        contractVersion: SIDERA_CONTRACT_VERSION,
         operationId: request.operationId,
         status: 'unknown',
         reasonCode: 'start_unknown'
@@ -204,7 +204,7 @@ class FakeGateway implements RuntimeExecutionGateway {
     }
     if (outcome === 'rejected') {
       return {
-        contractVersion: WORKBENCH_CONTRACT_VERSION,
+        contractVersion: SIDERA_CONTRACT_VERSION,
         operationId: request.operationId,
         status: 'rejected',
         reasonCode: 'runtime_rejected'
@@ -217,7 +217,7 @@ class FakeGateway implements RuntimeExecutionGateway {
     const nativeSessionRef = { runtimeId: RUNTIME_ID, sessionId: `ses_chat_${this.#next}` };
     this.nativeRefs.set(executionId, nativeSessionRef);
     const accepted: ExecutionStartReceipt = {
-      contractVersion: WORKBENCH_CONTRACT_VERSION,
+      contractVersion: SIDERA_CONTRACT_VERSION,
       operationId: request.operationId,
       status: 'accepted',
       executionId,
@@ -226,7 +226,7 @@ class FakeGateway implements RuntimeExecutionGateway {
     this.operationReceipts.set(request.operationId, accepted);
     if (outcome === 'lostAccepted') {
       return {
-        contractVersion: WORKBENCH_CONTRACT_VERSION,
+        contractVersion: SIDERA_CONTRACT_VERSION,
         operationId: request.operationId,
         status: 'unknown',
         reasonCode: 'start_response_lost'
@@ -240,7 +240,7 @@ class FakeGateway implements RuntimeExecutionGateway {
     if (this.holdGetOperation && this.getOperationGate) await this.getOperationGate;
     return (
       this.operationReceipts.get(operationId) ?? {
-        contractVersion: WORKBENCH_CONTRACT_VERSION,
+        contractVersion: SIDERA_CONTRACT_VERSION,
         operationId,
         status: 'unknown',
         reasonCode: 'not_implemented_in_fake'
@@ -254,7 +254,7 @@ class FakeGateway implements RuntimeExecutionGateway {
     reasonCode?: string
   ): ExecutionSnapshot {
     return {
-      contractVersion: WORKBENCH_CONTRACT_VERSION,
+      contractVersion: SIDERA_CONTRACT_VERSION,
       executionId,
       runtimeId: RUNTIME_ID,
       state,
@@ -347,7 +347,7 @@ class FakeGateway implements RuntimeExecutionGateway {
     request: ExecutionRecoveryRequest
   ): Promise<ExecutionRecoveryReceipt> {
     return {
-      contractVersion: WORKBENCH_CONTRACT_VERSION,
+      contractVersion: SIDERA_CONTRACT_VERSION,
       operationId: request.operationId,
       executionId,
       status: 'unknown',
@@ -428,8 +428,8 @@ function temporaryDirectory(): string {
   return directory;
 }
 
-async function app(gateway: FakeGateway): Promise<WorkbenchApp> {
-  const workbench = await createWorkbenchApp({
+async function app(gateway: FakeGateway): Promise<SideraApp> {
+  const workbench = await createSideraApp({
     dataDir: temporaryDirectory(),
     catalogService: fakeCatalog,
     runtimeExecutionGateway: gateway,
@@ -442,20 +442,20 @@ async function app(gateway: FakeGateway): Promise<WorkbenchApp> {
 async function appWithRuntimeClose(
   gateway: FakeGateway,
   onRuntimeClose: () => void
-): Promise<{ workbench: WorkbenchApp; chatHandle: ReturnType<typeof openDatabase>; dataDir: string }> {
+): Promise<{ workbench: SideraApp; chatHandle: ReturnType<typeof openDatabase>; dataDir: string }> {
   const dataDir = temporaryDirectory();
   const chatHandle = openDatabase({
     dataDir: path.join(dataDir, 'chat-db'),
     migrations: [{ module: 'chat', migrations: chatMigrations }]
   });
-  const base = createWorkbenchModules({
+  const base = createSideraModules({
     runtimeExecutionGateway: gateway,
     catalogService: fakeCatalog,
     chatDatabase: chatHandle.db as unknown as ChatDatabase,
     chatDefaultWorkspaceDirectory: path.join(dataDir, 'chat-workspace'),
     chatPollIntervalMs: 60_000
   });
-  const modules: WorkbenchModules = {
+  const modules: SideraModules = {
     ...base,
     runtime: {
       ...base.runtime,
@@ -465,13 +465,13 @@ async function appWithRuntimeClose(
       }
     }
   };
-  const workbench = await createWorkbenchApp({ dataDir, modules });
+  const workbench = await createSideraApp({ dataDir, modules });
   openApps.push(workbench);
   return { workbench, chatHandle, dataDir };
 }
 
 function inject(
-  workbench: WorkbenchApp,
+  workbench: SideraApp,
   method: 'GET' | 'POST' | 'PATCH' | 'PUT',
   url: string,
   payload?: unknown
@@ -507,7 +507,7 @@ async function closeIntoPersistedExecution(
   readonly nativeSessionRef: NativeSessionRef;
 }> {
   const dataDir = temporaryDirectory();
-  const first = await createWorkbenchApp({
+  const first = await createSideraApp({
     dataDir,
     catalogService: fakeCatalog,
     runtimeExecutionGateway: gateway,
@@ -576,7 +576,7 @@ async function closeIntoPersistedExecution(
 }
 
 function readControl(
-  workbench: WorkbenchApp,
+  workbench: SideraApp,
   operationId: string
 ):
   | {
@@ -678,7 +678,7 @@ async function runStaleAdmissionCase(status: 'busy' | 'rejected'): Promise<void>
     const recordsBefore = await a.service.records(chat.chatId, 0, 500);
 
     gateway.operationReceipts.set(firstOperation, {
-      contractVersion: WORKBENCH_CONTRACT_VERSION,
+      contractVersion: SIDERA_CONTRACT_VERSION,
       operationId: firstOperation,
       status,
       reasonCode: `runtime_${status}`
@@ -1004,7 +1004,7 @@ describe('W05 chat HTTP API', () => {
   it('persists chats across restart without starting Runtime', async () => {
     const dataDir = temporaryDirectory();
     const firstGateway = new FakeGateway();
-    const first = await createWorkbenchApp({
+    const first = await createSideraApp({
       dataDir,
       catalogService: fakeCatalog,
       runtimeExecutionGateway: firstGateway,
@@ -1021,7 +1021,7 @@ describe('W05 chat HTTP API', () => {
     expect(firstGateway.starts).toHaveLength(0);
 
     const secondGateway = new FakeGateway();
-    const second = await createWorkbenchApp({
+    const second = await createSideraApp({
       dataDir,
       catalogService: fakeCatalog,
       runtimeExecutionGateway: secondGateway,
@@ -1074,7 +1074,7 @@ describe('W05 chat HTTP API', () => {
   it('resumes active observation after a service restart', async () => {
     const dataDir = temporaryDirectory();
     const firstGateway = new FakeGateway();
-    const first = await createWorkbenchApp({
+    const first = await createSideraApp({
       dataDir,
       catalogService: fakeCatalog,
       runtimeExecutionGateway: firstGateway,
@@ -1107,7 +1107,7 @@ describe('W05 chat HTTP API', () => {
       runtimeId: RUNTIME_ID,
       sessionId: 'ses_chat_1'
     });
-    const second = await createWorkbenchApp({
+    const second = await createSideraApp({
       dataDir,
       catalogService: fakeCatalog,
       runtimeExecutionGateway: secondGateway,
@@ -1137,7 +1137,7 @@ describe('W05 chat HTTP API', () => {
       const secondGateway = new FakeGateway();
       secondGateway.states.set(persisted.executionId, state);
       secondGateway.reconcileExistingStates.set(persisted.executionId, 'unknown');
-      const second = await createWorkbenchApp({
+      const second = await createSideraApp({
         dataDir: persisted.dataDir,
         catalogService: fakeCatalog,
         runtimeExecutionGateway: secondGateway,
@@ -1201,7 +1201,7 @@ describe('W05 chat HTTP API', () => {
     secondGateway.reconcileExistingStates.set(persisted.executionId, 'succeeded');
     secondGateway.eventLog.set(persisted.executionId, [
       {
-        contractVersion: WORKBENCH_CONTRACT_VERSION,
+        contractVersion: SIDERA_CONTRACT_VERSION,
         executionId: persisted.executionId,
         sequence: 1,
         kind: 'reply.delta',
@@ -1209,7 +1209,7 @@ describe('W05 chat HTTP API', () => {
         data: { assistantMessageID: 'msg_startup_tail', ordinal: 0, delta: 'tail one' }
       },
       {
-        contractVersion: WORKBENCH_CONTRACT_VERSION,
+        contractVersion: SIDERA_CONTRACT_VERSION,
         executionId: persisted.executionId,
         sequence: 2,
         kind: 'reply.delta',
@@ -1219,7 +1219,7 @@ describe('W05 chat HTTP API', () => {
     ]);
     secondGateway.lastSequenceOverride.set(persisted.executionId, 2);
     secondGateway.holdEventsAtCalls.add(1);
-    const second = await createWorkbenchApp({
+    const second = await createSideraApp({
       dataDir: persisted.dataDir,
       catalogService: fakeCatalog,
       runtimeExecutionGateway: secondGateway,
@@ -1267,7 +1267,7 @@ describe('W05 chat HTTP API', () => {
     const secondGateway = new FakeGateway();
     secondGateway.states.set(persisted.executionId, 'running');
     secondGateway.reconcileExistingStates.set(persisted.executionId, 'running');
-    const second = await createWorkbenchApp({
+    const second = await createSideraApp({
       dataDir: persisted.dataDir,
       catalogService: fakeCatalog,
       runtimeExecutionGateway: secondGateway,
@@ -1300,7 +1300,7 @@ describe('W05 chat HTTP API', () => {
     const secondGateway = new FakeGateway();
     secondGateway.states.set(persisted.executionId, 'running');
     secondGateway.holdNextReconcileExisting();
-    const second = await createWorkbenchApp({
+    const second = await createSideraApp({
       dataDir: persisted.dataDir,
       catalogService: fakeCatalog,
       runtimeExecutionGateway: secondGateway,
@@ -1383,7 +1383,7 @@ describe('W05 chat HTTP API', () => {
     }
     const secondGateway = new FakeGateway();
     secondGateway.states.set(persisted.executionId, 'succeeded');
-    const second = await createWorkbenchApp({
+    const second = await createSideraApp({
       dataDir: persisted.dataDir,
       catalogService: fakeCatalog,
       runtimeExecutionGateway: secondGateway,
@@ -1440,7 +1440,7 @@ describe('W05 chat HTTP API', () => {
     gateway.states.set(executionId, 'succeeded');
     gateway.eventLog.set(executionId, [
       {
-        contractVersion: WORKBENCH_CONTRACT_VERSION,
+        contractVersion: SIDERA_CONTRACT_VERSION,
         executionId,
         sequence: 1,
         kind: 'reply.delta',
@@ -1470,7 +1470,7 @@ describe('W05 chat HTTP API', () => {
     const secondGateway = new FakeGateway();
     secondGateway.states.set(persisted.executionId, 'running');
     secondGateway.reconcileExistingError = new Error('reconcile transport failed');
-    const second = await createWorkbenchApp({
+    const second = await createSideraApp({
       dataDir: persisted.dataDir,
       catalogService: fakeCatalog,
       runtimeExecutionGateway: secondGateway,
@@ -1525,7 +1525,7 @@ describe('W05 chat HTTP API', () => {
     const secondGateway = new FakeGateway();
     Object.defineProperty(secondGateway, 'reconcileExisting', { value: undefined });
     secondGateway.states.set(persisted.executionId, 'running');
-    const second = await createWorkbenchApp({
+    const second = await createSideraApp({
       dataDir: persisted.dataDir,
       catalogService: fakeCatalog,
       runtimeExecutionGateway: secondGateway,
@@ -1549,7 +1549,7 @@ describe('W05 chat HTTP API', () => {
     const secondGateway = new FakeGateway();
     secondGateway.states.set(persisted.executionId, 'running');
     secondGateway.reconcileExistingStates.set(persisted.executionId, 'unknown');
-    const second = await createWorkbenchApp({
+    const second = await createSideraApp({
       dataDir: persisted.dataDir,
       catalogService: fakeCatalog,
       runtimeExecutionGateway: secondGateway,
@@ -1566,7 +1566,7 @@ describe('W05 chat HTTP API', () => {
     secondGateway.interruptReturnsStopped = true;
     secondGateway.eventLog.set(persisted.executionId, [
       {
-        contractVersion: WORKBENCH_CONTRACT_VERSION,
+        contractVersion: SIDERA_CONTRACT_VERSION,
         executionId: persisted.executionId,
         sequence: 1,
         kind: 'reply.delta',
@@ -1608,7 +1608,7 @@ describe('W05 chat HTTP API', () => {
     secondGateway.states.set(persisted.executionId, 'running');
     secondGateway.nativeRefs.set(persisted.executionId, persisted.nativeSessionRef);
     secondGateway.reconcileExistingStates.set(persisted.executionId, 'unknown');
-    const second = await createWorkbenchApp({
+    const second = await createSideraApp({
       dataDir: persisted.dataDir,
       catalogService: fakeCatalog,
       runtimeExecutionGateway: secondGateway,
@@ -1633,7 +1633,7 @@ describe('W05 chat HTTP API', () => {
     secondGateway.failEventsAfterInterruptCount = 2;
     secondGateway.eventLog.set(persisted.executionId, [
       {
-        contractVersion: WORKBENCH_CONTRACT_VERSION,
+        contractVersion: SIDERA_CONTRACT_VERSION,
         executionId: persisted.executionId,
         sequence: 1,
         kind: 'reply.delta',
@@ -1641,7 +1641,7 @@ describe('W05 chat HTTP API', () => {
         data: { assistantMessageID: 'msg_post_stop', ordinal: 0, delta: 'stopped ' }
       },
       {
-        contractVersion: WORKBENCH_CONTRACT_VERSION,
+        contractVersion: SIDERA_CONTRACT_VERSION,
         executionId: persisted.executionId,
         sequence: 2,
         kind: 'reply.delta',
@@ -1770,7 +1770,7 @@ describe('W05 chat HTTP API', () => {
     secondGateway.states.set(persisted.executionId, 'running');
     secondGateway.reconcileExistingStates.set(persisted.executionId, 'unknown');
     secondGateway.eventsFailuresRemaining = 1;
-    const second = await createWorkbenchApp({
+    const second = await createSideraApp({
       dataDir: persisted.dataDir,
       catalogService: fakeCatalog,
       runtimeExecutionGateway: secondGateway,
@@ -1819,7 +1819,7 @@ describe('W05 chat HTTP API', () => {
     const secondGateway = new FakeGateway();
     secondGateway.states.set(persisted.executionId, 'running');
     secondGateway.reconcileExistingStates.set(persisted.executionId, 'unknown');
-    const second = await createWorkbenchApp({
+    const second = await createSideraApp({
       dataDir: persisted.dataDir,
       catalogService: fakeCatalog,
       runtimeExecutionGateway: secondGateway,
@@ -1854,7 +1854,7 @@ describe('W05 chat HTTP API', () => {
     secondGateway.states.set(persisted.executionId, 'succeeded');
     secondGateway.eventLog.set(persisted.executionId, [
       {
-        contractVersion: WORKBENCH_CONTRACT_VERSION,
+        contractVersion: SIDERA_CONTRACT_VERSION,
         executionId: persisted.executionId,
         sequence: 1,
         kind: 'reply.delta',
@@ -2040,7 +2040,7 @@ describe('W05 chat HTTP API', () => {
     const executionId = '00000000-0000-4000-8000-000000000001';
     gateway.eventLog.set(executionId, [
       {
-        contractVersion: WORKBENCH_CONTRACT_VERSION,
+        contractVersion: SIDERA_CONTRACT_VERSION,
         executionId,
         sequence: 1,
         kind: 'reply.delta',
@@ -2055,7 +2055,7 @@ describe('W05 chat HTTP API', () => {
       (await inject(workbench, 'GET', `/api/chats/${chat.chatId}`)).json().data.currentInputId
     ).toBe('37373737-3737-4373-8373-373737373737');
     gateway.eventLog.get(executionId)!.push({
-      contractVersion: WORKBENCH_CONTRACT_VERSION,
+      contractVersion: SIDERA_CONTRACT_VERSION,
       executionId,
       sequence: 2,
       kind: 'usage',
@@ -2079,7 +2079,7 @@ describe('W05 chat HTTP API', () => {
     const dataDir = temporaryDirectory();
     const firstGateway = new FakeGateway();
     firstGateway.outcomes.push('unknown');
-    const first = await createWorkbenchApp({
+    const first = await createSideraApp({
       dataDir,
       catalogService: fakeCatalog,
       runtimeExecutionGateway: firstGateway,
@@ -2115,13 +2115,13 @@ describe('W05 chat HTTP API', () => {
     secondGateway.states.set(executionId, 'running');
     secondGateway.nativeRefs.set(executionId, { runtimeId: RUNTIME_ID, sessionId: 'ses_recovered' });
     secondGateway.operationReceipts.set(unknownInput.operationId, {
-      contractVersion: WORKBENCH_CONTRACT_VERSION,
+      contractVersion: SIDERA_CONTRACT_VERSION,
       operationId: unknownInput.operationId,
       status: 'accepted',
       executionId,
       nativeSessionRef: { runtimeId: RUNTIME_ID, sessionId: 'ses_recovered' }
     });
-    const second = await createWorkbenchApp({
+    const second = await createSideraApp({
       dataDir,
       catalogService: fakeCatalog,
       runtimeExecutionGateway: secondGateway,
@@ -2252,7 +2252,7 @@ describe('W05 chat HTTP API', () => {
   it('checks a persisted unknown execution once on restart', async () => {
     const dataDir = temporaryDirectory();
     const firstGateway = new FakeGateway();
-    const first = await createWorkbenchApp({
+    const first = await createSideraApp({
       dataDir,
       catalogService: fakeCatalog,
       runtimeExecutionGateway: firstGateway,
@@ -2298,7 +2298,7 @@ describe('W05 chat HTTP API', () => {
 
     const secondGateway = new FakeGateway();
     secondGateway.states.set(executionId, 'succeeded');
-    const second = await createWorkbenchApp({
+    const second = await createSideraApp({
       dataDir,
       catalogService: fakeCatalog,
       runtimeExecutionGateway: secondGateway,
@@ -2324,7 +2324,7 @@ describe('W05 chat HTTP API', () => {
 
     const stillDataDir = temporaryDirectory();
     const thirdGateway = new FakeGateway();
-    const third = await createWorkbenchApp({
+    const third = await createSideraApp({
       dataDir: stillDataDir,
       catalogService: fakeCatalog,
       runtimeExecutionGateway: thirdGateway,
@@ -2369,7 +2369,7 @@ describe('W05 chat HTTP API', () => {
 
     const stillUnknownGateway = new FakeGateway();
     stillUnknownGateway.states.set(executionId, 'unknown');
-    const stillUnknown = await createWorkbenchApp({
+    const stillUnknown = await createSideraApp({
       dataDir: stillDataDir,
       catalogService: fakeCatalog,
       runtimeExecutionGateway: stillUnknownGateway,
@@ -2664,7 +2664,7 @@ describe('W05 chat HTTP API', () => {
     const gateway = new FakeGateway();
     gateway.outcomes.push('busy');
     gateway.holdNextStart();
-    const workbench = await createWorkbenchApp({
+    const workbench = await createSideraApp({
       dataDir: temporaryDirectory(),
       catalogService: fakeCatalog,
       runtimeExecutionGateway: gateway,
@@ -2712,7 +2712,7 @@ describe('W05 chat HTTP API', () => {
     const gateway = new FakeGateway();
     gateway.outcomes.push('busy');
     gateway.holdNextStart();
-    const workbench = await createWorkbenchApp({
+    const workbench = await createSideraApp({
       dataDir: temporaryDirectory(),
       catalogService: fakeCatalog,
       runtimeExecutionGateway: gateway,
@@ -2751,7 +2751,7 @@ describe('W05 chat HTTP API', () => {
       const dataDir = temporaryDirectory();
       const firstGateway = new FakeGateway();
       firstGateway.holdNextStart();
-      const first = await createWorkbenchApp({
+      const first = await createSideraApp({
         dataDir,
         catalogService: fakeCatalog,
         runtimeExecutionGateway: firstGateway,
@@ -2791,12 +2791,12 @@ describe('W05 chat HTTP API', () => {
 
       const secondGateway = new FakeGateway();
       secondGateway.operationReceipts.set(operationId, {
-        contractVersion: WORKBENCH_CONTRACT_VERSION,
+        contractVersion: SIDERA_CONTRACT_VERSION,
         operationId,
         status,
         reasonCode: `runtime_${status}`
       });
-      const second = await createWorkbenchApp({
+      const second = await createSideraApp({
         dataDir,
         catalogService: fakeCatalog,
         runtimeExecutionGateway: secondGateway,
@@ -2845,7 +2845,7 @@ describe('W05 chat HTTP API', () => {
     gateway.eventLog.set(
       executionId,
       Array.from({ length: 3 }, (_, index) => ({
-        contractVersion: WORKBENCH_CONTRACT_VERSION,
+        contractVersion: SIDERA_CONTRACT_VERSION,
         executionId,
         sequence: index + 1,
         kind: 'reply.delta',
@@ -2938,7 +2938,7 @@ describe('W05 chat HTTP API', () => {
     gateway.eventLog.set(
       executionId,
       Array.from({ length: 201 }, (_, index) => ({
-        contractVersion: WORKBENCH_CONTRACT_VERSION,
+        contractVersion: SIDERA_CONTRACT_VERSION,
         executionId,
         sequence: index + 1,
         kind: 'reply.delta',
@@ -3261,7 +3261,7 @@ describe('W05 chat HTTP API', () => {
   it('reschedules a bounded unknown target after a real stopped receipt', async () => {
     const dataDir = temporaryDirectory();
     const firstGateway = new FakeGateway();
-    const first = await createWorkbenchApp({
+    const first = await createSideraApp({
       dataDir,
       catalogService: fakeCatalog,
       runtimeExecutionGateway: firstGateway,
@@ -3308,7 +3308,7 @@ describe('W05 chat HTTP API', () => {
     const secondGateway = new FakeGateway();
     secondGateway.states.set(executionId, 'unknown');
     secondGateway.interruptReturnsStopped = true;
-    const second = await createWorkbenchApp({
+    const second = await createSideraApp({
       dataDir,
       catalogService: fakeCatalog,
       runtimeExecutionGateway: secondGateway,
@@ -3322,7 +3322,7 @@ describe('W05 chat HTTP API', () => {
     secondGateway.eventLog.set(
       executionId,
       Array.from({ length: 2 }, (_, index) => ({
-        contractVersion: WORKBENCH_CONTRACT_VERSION,
+        contractVersion: SIDERA_CONTRACT_VERSION,
         executionId,
         sequence: index + 1,
         kind: 'reply.delta',
@@ -3388,7 +3388,7 @@ describe('W05 chat HTTP API', () => {
     const executionId = '00000000-0000-4000-8000-000000000001';
     gateway.eventLog.set(executionId, [
       {
-        contractVersion: WORKBENCH_CONTRACT_VERSION,
+        contractVersion: SIDERA_CONTRACT_VERSION,
         executionId,
         sequence: 1,
         kind: 'reply.delta',
@@ -3396,7 +3396,7 @@ describe('W05 chat HTTP API', () => {
         data: { assistantMessageID: 'msg_tail', ordinal: 0, delta: 'tail' }
       },
       {
-        contractVersion: WORKBENCH_CONTRACT_VERSION,
+        contractVersion: SIDERA_CONTRACT_VERSION,
         executionId,
         sequence: 2,
         kind: 'usage',

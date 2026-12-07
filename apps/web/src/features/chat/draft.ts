@@ -29,7 +29,7 @@ export interface ChatDraftRecord {
 export type ChatDraftAvailability = 'present' | 'missing' | 'unreadable';
 
 const EMPTY: ChatDraftRecord = { text: '', revision: 0, projectRefs: [], attachments: [] };
-const STORAGE_PREFIX = 'workbench.chat-draft.v1:';
+const STORAGE_PREFIX = 'sidera.chat-draft.v1:';
 const memory = new Map<string, ChatDraftRecord>();
 const persisted = new Map<string, boolean>();
 const availability = new Map<string, ChatDraftAvailability>();

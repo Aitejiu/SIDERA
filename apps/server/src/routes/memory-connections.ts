@@ -1,6 +1,6 @@
 import type { FastifyInstance } from 'fastify';
 
-import type { ManagedMemoryDraft } from '@workbench/catalog';
+import type { ManagedMemoryDraft } from '@sidera/catalog';
 
 import { MemoryConnectionError } from '../memory/errors.js';
 import type { MemoryConnectionService } from '../memory/connections.js';

@@ -334,7 +334,7 @@ describe('CWUX-2 pure activitySummary & TurnActivityTimeline', () => {
       }),
       makeTool({
         key: 't6',
-        name: 'workbench_skills__code-review',
+        name: 'sidera_skills__code-review',
         input: preview('{}', 'available', 'json')
       }),
       makeTool({
@@ -876,7 +876,7 @@ describe('CWUX-2 ChatWorkspace header badges, lazy ChatWorkspaceDrawer, runtime 
     });
     chatApiMock.getSkillPackage.mockResolvedValue({
       manifest: {
-        format: 'workbench-skill-v1',
+        format: 'sidera-skill-v1',
         root: 'SKILL.md',
         files: [{ path: 'SKILL.md', size: 80, sha256: 'abc' }],
         totalBytes: 80,
@@ -1062,7 +1062,7 @@ describe('CWUX-2 ChatWorkspace header badges, lazy ChatWorkspaceDrawer, runtime 
     const drawer = await screen.findByRole('complementary', { name: '工作区文件与 Git 变更' });
     expect(within(drawer).getByText(/Workspace backend offline/)).toBeVisible();
 
-    // Retry loads unauthorized directory (no WORKBENCH_PROJECT_ROOT) -> hides '@ 引用', shows quiet note
+    // Retry loads unauthorized directory (no SIDERA_PROJECT_ROOT) -> hides '@ 引用', shows quiet note
     chatApiMock.getChatWorkspace.mockResolvedValueOnce({
       chatId: VALID_UUID_2,
       status: 'ready',
@@ -1098,7 +1098,7 @@ describe('CWUX-2 ChatWorkspace header badges, lazy ChatWorkspaceDrawer, runtime 
     expect(within(drawer).getByRole('button', { name: '插入路径' })).toBeVisible();
     expect(within(drawer).queryByRole('button', { name: /@ 引用/ })).toBeNull();
     expect(within(drawer).getByText(/可在启动服务时配置/)).toBeVisible();
-    expect(within(drawer).getByText('WORKBENCH_PROJECT_ROOT')).toBeVisible();
+    expect(within(drawer).getByText('SIDERA_PROJECT_ROOT')).toBeVisible();
   });
 
   it('protects non-empty ordinary drafts from toolbar / 命令 click and toggles dismissed slash query safely (CWUX2-01)', async () => {
@@ -1477,7 +1477,7 @@ describe('CWUX-2 ChatWorkspace header badges, lazy ChatWorkspaceDrawer, runtime 
       runnable: true
     });
     chatApiMock.getSkillPackage.mockResolvedValue({
-      manifest: { format: 'workbench-skill-v1', root: 'SKILL.md', files: [], totalBytes: 10, packageHash: 'h1' },
+      manifest: { format: 'sidera-skill-v1', root: 'SKILL.md', files: [], totalBytes: 10, packageHash: 'h1' },
       files: [
         {
           path: 'SKILL.md',
@@ -2015,7 +2015,7 @@ describe('CWUX-2 ChatWorkspace header badges, lazy ChatWorkspaceDrawer, runtime 
       };
     });
     chatApiMock.getSkillPackage.mockResolvedValue({
-      manifest: { format: 'workbench-skill-v1', root: 'SKILL.md', files: [], totalBytes: 10, packageHash: 'hv1' },
+      manifest: { format: 'sidera-skill-v1', root: 'SKILL.md', files: [], totalBytes: 10, packageHash: 'hv1' },
       files: [
         {
           path: 'SKILL.md',

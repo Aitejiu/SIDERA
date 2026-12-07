@@ -94,7 +94,7 @@ describe('central Web API query serialization', () => {
         : String(input).includes('/package')
           ? {
               definition: {
-                format: 'workbench-mcp-v1',
+                format: 'sidera-mcp-v1',
                 transport: 'stdio',
                 enabled: true,
                 command: ['node', 'server.mjs']
@@ -113,7 +113,7 @@ describe('central Web API query serialization', () => {
     await chatApi.saveMcpDefinition('mcp id', 7, {
       roleId: 'role-id',
       definition: {
-        format: 'workbench-mcp-v1',
+        format: 'sidera-mcp-v1',
         transport: 'stdio',
         enabled: true,
         command: ['node', 'server.mjs']
@@ -138,7 +138,7 @@ describe('central Web API query serialization', () => {
       expectedRevision: 7,
       roleId: 'role-id',
       package: {
-        format: 'workbench-mcp-v1',
+        format: 'sidera-mcp-v1',
         transport: 'stdio',
         enabled: true,
         command: ['node', 'server.mjs']
@@ -173,7 +173,7 @@ describe('central Web API query serialization', () => {
     await chatApi.saveSkillPackage('resource id', 7, {
       roleId: 'role-id',
       package: {
-        format: 'workbench-skill-v1',
+        format: 'sidera-skill-v1',
         files: [{ path: 'SKILL.md', encoding: 'utf8', content: 'draft' }]
       }
     });
@@ -196,7 +196,7 @@ describe('central Web API query serialization', () => {
       expectedRevision: 7,
       roleId: 'role-id',
       package: {
-        format: 'workbench-skill-v1',
+        format: 'sidera-skill-v1',
         files: [{ path: 'SKILL.md', encoding: 'utf8', content: 'draft' }]
       }
     });

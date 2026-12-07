@@ -6,7 +6,7 @@ import path from 'node:path';
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import type { CatalogService } from '@workbench/catalog';
+import type { CatalogService } from '@sidera/catalog';
 import {
   ChatModuleError,
   chatMigrations,
@@ -14,15 +14,15 @@ import {
   type ChatDatabase,
   type ChatRuntimePort,
   type ChatService
-} from '@workbench/chat';
+} from '@sidera/chat';
 import {
-  WORKBENCH_CONTRACT_VERSION,
+  SIDERA_CONTRACT_VERSION,
   type ExecutionEventPage,
   type ExecutionSnapshot,
   type ExecutionStartReceipt,
   type RuntimeExecutionRequest,
   type Uuid
-} from '@workbench/runtime';
+} from '@sidera/runtime';
 
 import { openDatabase, type DatabaseHandle } from '../src/storage/database.js';
 
@@ -69,7 +69,7 @@ class FakeRuntime implements ChatRuntimePort {
       await new Promise<void>((resolve) => this.gates.push(resolve));
     }
     return {
-      contractVersion: WORKBENCH_CONTRACT_VERSION,
+      contractVersion: SIDERA_CONTRACT_VERSION,
       operationId: request.operationId,
       status: 'rejected',
       reasonCode: 'test_rejected'
@@ -78,7 +78,7 @@ class FakeRuntime implements ChatRuntimePort {
 
   async getOperation(operationId: Uuid): Promise<ExecutionStartReceipt> {
     return {
-      contractVersion: WORKBENCH_CONTRACT_VERSION,
+      contractVersion: SIDERA_CONTRACT_VERSION,
       operationId,
       status: 'unknown',
       reasonCode: 'test_unknown'

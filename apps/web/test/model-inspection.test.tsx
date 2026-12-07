@@ -22,7 +22,7 @@ vi.mock('../src/shared/api/client.js', async (importOriginal) => {
 const { ModelInspectionCard } = await import('../src/features/config/ModelInspectionCard.js');
 
 const observed: RuntimeModelInspection = {
-  contractVersion: 'workbench.v1',
+  contractVersion: 'sidera.v1',
   runtimeId: '66666666-6666-4666-8666-666666666666',
   checkedAt: '2026-11-18T00:00:00.000Z',
   status: 'observed',

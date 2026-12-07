@@ -21,7 +21,7 @@ export interface PendingSubmission {
   readonly preserveDraft?: boolean;
 }
 
-const STORAGE_PREFIX = 'workbench.chat-pending.v1:';
+const STORAGE_PREFIX = 'sidera.chat-pending.v1:';
 const pendingByChat = new Map<string, PendingSubmission>();
 const listeners = new Set<() => void>();
 let hydrated = false;

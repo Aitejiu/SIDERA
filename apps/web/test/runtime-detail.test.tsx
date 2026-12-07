@@ -45,7 +45,7 @@ const runtime: RuntimeInstallation = {
 };
 
 const usage: RuntimeUsageSummaryWithRoles = {
-  contractVersion: 'workbench.v1',
+  contractVersion: 'sidera.v1',
   runtimeId: runtime.runtimeId,
   kind: runtime.kind,
   days: 30,

@@ -202,10 +202,10 @@ export function Sidebar({
         {!collapsed ? (
           <div className="global-sidebar__brand">
             <span className="global-sidebar__mark" aria-hidden="true">
-              AW
+              S
             </span>
             <div className="global-sidebar__brand-text">
-              <strong className="global-sidebar__name">Agent Workbench</strong>
+              <strong className="global-sidebar__name">SIDERA</strong>
               <span className="global-sidebar__status">本地工作台</span>
             </div>
           </div>
@@ -227,7 +227,7 @@ export function Sidebar({
           </button>
         ) : collapsed ? (
           <span className="global-sidebar__mark" aria-hidden="true">
-            AW
+            S
           </span>
         ) : null}
       </div>

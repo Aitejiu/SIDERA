@@ -4,7 +4,7 @@ import {
   NATIVE_HISTORICAL_USAGE_KINDS,
   NativeHistoricalUsageCache,
   RUNTIME_SCHEMA_VERSION,
-  WORKBENCH_CONTRACT_VERSION,
+  SIDERA_CONTRACT_VERSION,
   createRuntimeModule,
   resolvePreferredRuntimeInstallation,
   runtimeMigrations,
@@ -19,10 +19,10 @@ import {
   type RuntimeSyncResult,
   type RuntimeUsageSummary,
   type RuntimeUsageSummaryRequest
-} from '@workbench/runtime';
+} from '@sidera/runtime';
 
 const module: RuntimeModule = createRuntimeModule();
-const version: 'workbench.v1' = WORKBENCH_CONTRACT_VERSION;
+const version: 'sidera.v1' = SIDERA_CONTRACT_VERSION;
 const schemaVersion: number = RUNTIME_SCHEMA_VERSION;
 const migrations: number = runtimeMigrations.length;
 const database: RuntimeDatabase | undefined = undefined;
@@ -72,7 +72,7 @@ const sqliteScansCompletedCount: number = usageCacheStats.sqliteScansCompleted;
 const supportedNativeKindsCount: number = NATIVE_HISTORICAL_USAGE_KINDS.length;
 usageCache.close();
 const validatedSkill = validateSkillPackage({
-  format: 'workbench-skill-v1',
+  format: 'sidera-skill-v1',
   files: [
     {
       path: 'SKILL.md',
@@ -82,7 +82,7 @@ const validatedSkill = validateSkillPackage({
   ]
 });
 const validatedMcp = validateMcpDefinition({
-  format: 'workbench-mcp-v1',
+  format: 'sidera-mcp-v1',
   transport: 'http',
   url: 'https://mcp.example.invalid/pack-check',
   enabled: true
@@ -112,6 +112,6 @@ console.log(JSON.stringify({
   availability: module.availability,
   skillHash: validatedSkill.manifest.packageHash,
   mcpDigest: validatedMcp.digest,
-  entry: import.meta.resolve('@workbench/runtime')
+  entry: import.meta.resolve('@sidera/runtime')
 }));
 await module.close();

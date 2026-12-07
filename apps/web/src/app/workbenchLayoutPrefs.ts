@@ -19,7 +19,10 @@ export interface WorkbenchLayoutPrefs {
   readonly rightPanelLayout: WorkbenchRightPanelLayout;
 }
 
-export const WORKBENCH_LAYOUT_PREFS_STORAGE_KEY = 'workbench.layout-prefs.v1';
+export const SIDERA_LAYOUT_PREFS_STORAGE_KEY = 'sidera.layout-prefs.v1';
+
+/** One-way read fallback for preferences written before the SIDERA rename. */
+const LEGACY_LAYOUT_PREFS_STORAGE_KEY = 'workbench.layout-prefs.v1';
 
 export const GLOBAL_SIDEBAR_EXPANDED_WIDTH = 188;
 export const GLOBAL_SIDEBAR_COLLAPSED_WIDTH = 52;
@@ -36,7 +39,7 @@ export const RIGHT_PANEL_WIDTH_DEFAULT = 324;
 
 export const MIN_CENTER_STAGE_WIDTH = 380;
 
-export const DEFAULT_WORKBENCH_LAYOUT_PREFS: WorkbenchLayoutPrefs = Object.freeze({
+export const DEFAULT_SIDERA_LAYOUT_PREFS: WorkbenchLayoutPrefs = Object.freeze({
   theme: 'light',
   frameStyle: 'flush',
   chatWidth: 'standard',
@@ -199,33 +202,33 @@ export function resolveEffectiveWorkbenchWidths(
 
 export function normalizeWorkbenchLayoutPrefs(raw: unknown): WorkbenchLayoutPrefs {
   if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
-    return DEFAULT_WORKBENCH_LAYOUT_PREFS;
+    return DEFAULT_SIDERA_LAYOUT_PREFS;
   }
   const record = raw as Record<string, unknown>;
   const theme =
     typeof record.theme === 'string' && THEMES.has(record.theme)
       ? (record.theme as WorkbenchTheme)
-      : DEFAULT_WORKBENCH_LAYOUT_PREFS.theme;
+      : DEFAULT_SIDERA_LAYOUT_PREFS.theme;
   const frameStyle =
     typeof record.frameStyle === 'string' && FRAME_STYLES.has(record.frameStyle)
       ? (record.frameStyle as WorkbenchFrameStyle)
-      : DEFAULT_WORKBENCH_LAYOUT_PREFS.frameStyle;
+      : DEFAULT_SIDERA_LAYOUT_PREFS.frameStyle;
   const chatWidth =
     typeof record.chatWidth === 'string' && CHAT_WIDTHS.has(record.chatWidth)
       ? (record.chatWidth as WorkbenchChatWidth)
-      : DEFAULT_WORKBENCH_LAYOUT_PREFS.chatWidth;
+      : DEFAULT_SIDERA_LAYOUT_PREFS.chatWidth;
   const sidebarGrouping =
     typeof record.sidebarGrouping === 'string' && SIDEBAR_GROUPINGS.has(record.sidebarGrouping)
       ? (record.sidebarGrouping as WorkbenchSidebarGrouping)
-      : DEFAULT_WORKBENCH_LAYOUT_PREFS.sidebarGrouping;
+      : DEFAULT_SIDERA_LAYOUT_PREFS.sidebarGrouping;
   const globalSidebarCollapsed =
     typeof record.globalSidebarCollapsed === 'boolean'
       ? record.globalSidebarCollapsed
-      : DEFAULT_WORKBENCH_LAYOUT_PREFS.globalSidebarCollapsed;
+      : DEFAULT_SIDERA_LAYOUT_PREFS.globalSidebarCollapsed;
   const leftSidebarOpen =
     typeof record.leftSidebarOpen === 'boolean'
       ? record.leftSidebarOpen
-      : DEFAULT_WORKBENCH_LAYOUT_PREFS.leftSidebarOpen;
+      : DEFAULT_SIDERA_LAYOUT_PREFS.leftSidebarOpen;
   const leftSidebarWidth = clampInteger(
     record.leftSidebarWidth,
     LEFT_SIDEBAR_WIDTH_MIN,
@@ -258,12 +261,14 @@ export function loadWorkbenchLayoutPrefs(
 ): WorkbenchLayoutPrefs {
   try {
     const store = storage ?? (typeof window !== 'undefined' ? window.localStorage : null);
-    if (!store) return DEFAULT_WORKBENCH_LAYOUT_PREFS;
-    const raw = store.getItem(WORKBENCH_LAYOUT_PREFS_STORAGE_KEY);
-    if (raw === null || raw.trim() === '') return DEFAULT_WORKBENCH_LAYOUT_PREFS;
+    if (!store) return DEFAULT_SIDERA_LAYOUT_PREFS;
+    const raw =
+      store.getItem(SIDERA_LAYOUT_PREFS_STORAGE_KEY) ??
+      store.getItem(LEGACY_LAYOUT_PREFS_STORAGE_KEY);
+    if (raw === null || raw.trim() === '') return DEFAULT_SIDERA_LAYOUT_PREFS;
     return normalizeWorkbenchLayoutPrefs(JSON.parse(raw));
   } catch {
-    return DEFAULT_WORKBENCH_LAYOUT_PREFS;
+    return DEFAULT_SIDERA_LAYOUT_PREFS;
   }
 }
 
@@ -275,7 +280,7 @@ export function saveWorkbenchLayoutPrefs(
   try {
     const store = storage ?? (typeof window !== 'undefined' ? window.localStorage : null);
     if (!store) return normalized;
-    store.setItem(WORKBENCH_LAYOUT_PREFS_STORAGE_KEY, JSON.stringify(normalized));
+    store.setItem(SIDERA_LAYOUT_PREFS_STORAGE_KEY, JSON.stringify(normalized));
   } catch {
     // Storage may be unavailable in restricted or private browser profiles.
   }

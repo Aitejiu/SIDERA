@@ -245,7 +245,7 @@ export function parseLocalCommandRecord(record: ChatRecord): ParsedLocalCommandR
   if (
     data === undefined ||
     !exactKeys(data, ['schema', 'commandId', 'command', 'result']) ||
-    data.schema !== 'workbench.chat-local-command.v1' ||
+    data.schema !== 'sidera.chat-local-command.v1' ||
     typeof data.commandId !== 'string' ||
     !LOCAL_COMMAND_UUID.test(data.commandId) ||
     (data.command !== 'help' && data.command !== 'status')

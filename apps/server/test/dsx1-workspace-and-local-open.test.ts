@@ -7,11 +7,11 @@ import path from 'node:path';
 import Fastify from 'fastify';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { chatMigrations, createChatModule, type ChatDatabase } from '@workbench/chat';
+import { chatMigrations, createChatModule, type ChatDatabase } from '@sidera/chat';
 import {
   RuntimeModuleError
-} from '@workbench/runtime';
-import { createWorkbenchApp, type WorkbenchApp } from '../src/app.js';
+} from '@sidera/runtime';
+import { createSideraApp, type SideraApp } from '../src/app.js';
 import { registerChatWorkspaceRoutes } from '../src/routes/chat-workspace.js';
 import { registerChatRoutes, sendChatError } from '../src/routes/chats.js';
 import { runtimeErrorStatus } from '../src/routes/runtimes.js';
@@ -25,7 +25,7 @@ import {
 import { PNG_1X1 } from '../../../packages/runtime/test/oar-test-helpers.js';
 
 const tempDirs: string[] = [];
-const openApps: WorkbenchApp[] = [];
+const openApps: SideraApp[] = [];
 const closers: Array<() => Promise<void> | void> = [];
 
 function makeTempDir(prefix = 'workbench-dsx1-srv-'): string {
@@ -49,7 +49,7 @@ afterEach(async () => {
 describe('DSX-1 workspace browse, local apps, open-local, file-preview, and compact HTTP routes', () => {
   it('enforces GET /api/workspace-directories authorized=false when unconfigured and strict containment when configured', async () => {
     const dataDir1 = makeTempDir('wb-dsx1-unauth-');
-    const appNoRoots = await createWorkbenchApp({ dataDir: dataDir1 });
+    const appNoRoots = await createSideraApp({ dataDir: dataDir1 });
     openApps.push(appNoRoots);
 
     const noRootRes = await appNoRoots.app.inject({
@@ -86,7 +86,7 @@ describe('DSX-1 workspace browse, local apps, open-local, file-preview, and comp
     writeFileSync(path.join(projectRoot, 'plain-file.txt'), 'not a dir');
     symlinkSync(outsideDir, path.join(projectRoot, 'symlink-escape'));
 
-    const app = await createWorkbenchApp({
+    const app = await createSideraApp({
       dataDir: appDataDir,
       projectRoots: [projectRoot]
     });
@@ -326,7 +326,7 @@ describe('DSX-1 workspace browse, local apps, open-local, file-preview, and comp
     symlinkSync(outsideSecret, path.join(ws, 'link-out.txt'));
     execFileSync('mkfifo', [path.join(ws, 'pipe.fifo')]);
 
-    const app = await createWorkbenchApp({ dataDir, projectRoots: [ws] });
+    const app = await createSideraApp({ dataDir, projectRoots: [ws] });
     openApps.push(app);
 
     const roleRes = await app.app.inject({
@@ -532,7 +532,7 @@ describe('DSX-1 workspace browse, local apps, open-local, file-preview, and comp
             );
           }
           return {
-            contractVersion: 'workbench.v1',
+            contractVersion: 'sidera.v1',
             operationId: req.operationId,
             status: 'completed',
             nativeSessionRef: req.nativeSessionRef,
@@ -695,7 +695,7 @@ describe('DSX-1 workspace browse, local apps, open-local, file-preview, and comp
         async compactSession(req) {
           compactCalls += 1;
           return {
-            contractVersion: 'workbench.v1',
+            contractVersion: 'sidera.v1',
             operationId: req.operationId,
             status: 'unconfirmed',
             reasonCode: 'compaction_unconfirmed',
@@ -825,7 +825,7 @@ describe('DSX-1 workspace browse, local apps, open-local, file-preview, and comp
       runtime: {
         async start() {
           return {
-            contractVersion: 'workbench.v1',
+            contractVersion: 'sidera.v1',
             operationId: randomUUID(),
             executionId: randomUUID(),
             status: 'accepted',
@@ -838,7 +838,7 @@ describe('DSX-1 workspace browse, local apps, open-local, file-preview, and comp
         },
         async observe(executionId) {
           return {
-            contractVersion: 'workbench.v1',
+            contractVersion: 'sidera.v1',
             executionId,
             runtimeId,
             workspaceDirectory: ws,
@@ -850,11 +850,11 @@ describe('DSX-1 workspace browse, local apps, open-local, file-preview, and comp
         },
         async events(_executionId, afterSequence) {
           return {
-            contractVersion: 'workbench.v1',
+            contractVersion: 'sidera.v1',
             events: afterSequence < 1
               ? [
                   {
-                    contractVersion: 'workbench.v1',
+                    contractVersion: 'sidera.v1',
                     executionId: 'exec',
                     sequence: 1,
                     kind: 'terminal',
@@ -888,7 +888,7 @@ describe('DSX-1 workspace browse, local apps, open-local, file-preview, and comp
             });
           }
           return {
-            contractVersion: 'workbench.v1',
+            contractVersion: 'sidera.v1',
             operationId: req.operationId,
             status: 'completed',
             nativeSessionRef: req.nativeSessionRef

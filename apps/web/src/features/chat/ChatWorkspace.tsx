@@ -2386,7 +2386,7 @@ function ChatWorkspaceSession({
       const resource = byId.get(ref.resourceId);
       if (!resource || resource.archived) continue;
       const isSkill =
-        resource.kind === 'skill' || resource.package?.format === 'workbench-skill-v1';
+        resource.kind === 'skill' || resource.package?.format === 'sidera-skill-v1';
       if (!isSkill) continue;
       seen.add(ref.resourceId);
       result.push({

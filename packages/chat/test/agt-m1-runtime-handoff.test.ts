@@ -9,7 +9,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import type {
   ExecutionStartReceipt,
   RuntimeExecutionRequest
-} from '@workbench/runtime';
+} from '@sidera/runtime';
 import {
   chatMigrations,
   computeHandoffByteBudget,
@@ -145,7 +145,7 @@ async function fixture(options: FixtureOptions = {}) {
       const reply = options.replies?.(request) ?? `reply:${request.input.text.slice(0, 32)}`;
       executionInfo.set(executionId, { runtimeId: request.runtimeId, sessionId, reply });
       const receipt: ExecutionStartReceipt = {
-        contractVersion: 'workbench.v1',
+        contractVersion: 'sidera.v1',
         operationId: request.operationId,
         status: 'accepted',
         executionId,
@@ -158,7 +158,7 @@ async function fixture(options: FixtureOptions = {}) {
       const receipt = receipts.get(operationId);
       if (receipt !== undefined) return receipt;
       return {
-        contractVersion: 'workbench.v1',
+        contractVersion: 'sidera.v1',
         operationId,
         status: 'rejected',
         reasonCode: 'operation_not_found'
@@ -168,7 +168,7 @@ async function fixture(options: FixtureOptions = {}) {
       const override = executionSnapshots.get(executionId);
       if (override !== undefined) {
         return {
-          contractVersion: 'workbench.v1',
+          contractVersion: 'sidera.v1',
           executionId,
           runtimeId: override.nativeSessionRef?.runtimeId ?? RUNTIME_A,
           state: override.state,
@@ -183,7 +183,7 @@ async function fixture(options: FixtureOptions = {}) {
       const info = executionInfo.get(executionId);
       const runtimeId = info?.runtimeId ?? RUNTIME_A;
       return {
-        contractVersion: 'workbench.v1',
+        contractVersion: 'sidera.v1',
         executionId,
         runtimeId,
         state: 'succeeded' as const,
@@ -208,7 +208,7 @@ async function fixture(options: FixtureOptions = {}) {
       return {
         events: [
           {
-            contractVersion: 'workbench.v1' as const,
+            contractVersion: 'sidera.v1' as const,
             executionId,
             sequence: 1,
             kind: 'reply.delta',
@@ -414,7 +414,7 @@ describe('AGT-M1 handoff budget pure functions', () => {
       },
       'CURRENT USER INPUT'
     );
-    expect(prompt.startsWith('<workbench_conversation_handoff>')).toBe(true);
+    expect(prompt.startsWith('<sidera_conversation_handoff>')).toBe(true);
     expect(prompt).toContain('call MCP tool `read_earlier_chat_turns`');
     expect(prompt).toContain('Do NOT announce session resets');
     expect(prompt.endsWith('CURRENT USER INPUT')).toBe(true);
@@ -434,7 +434,7 @@ describe('AGT-M1 cross-runtime handoff, retry ledger and self-heal', () => {
     const handoffCall = f.calls[1]!;
     expect(handoffCall.runtimeId).toBe(RUNTIME_B);
     expect(handoffCall.nativeSessionRef).toBeUndefined();
-    expect(handoffCall.input.text).toContain('<workbench_conversation_handoff>');
+    expect(handoffCall.input.text).toContain('<sidera_conversation_handoff>');
     expect(handoffCall.input.text).toContain('first question');
     expect(handoffCall.input.text).toContain('first answer');
     expect(handoffCall.input.text.endsWith('second question')).toBe(true);
@@ -469,7 +469,7 @@ describe('AGT-M1 cross-runtime handoff, retry ledger and self-heal', () => {
       startOverride: (request, callIndex) =>
         callIndex === 1 && request.runtimeId === RUNTIME_B
           ? {
-              contractVersion: 'workbench.v1',
+              contractVersion: 'sidera.v1',
               operationId: request.operationId,
               status: 'rejected',
               reasonCode: 'runtime_not_logged_in'
@@ -500,7 +500,7 @@ describe('AGT-M1 cross-runtime handoff, retry ledger and self-heal', () => {
     const third = await f.send('third question');
     expect(third.input.status).toBe('succeeded');
     const retryCall = f.calls[2]!;
-    expect(retryCall.input.text).toContain('<workbench_conversation_handoff>');
+    expect(retryCall.input.text).toContain('<sidera_conversation_handoff>');
     expect(retryCall.input.text).toContain('first question');
     expect(retryCall.input.text).not.toContain('second question');
     expect(retryCall.input.text.endsWith('third question')).toBe(true);
@@ -519,7 +519,7 @@ describe('AGT-M1 cross-runtime handoff, retry ledger and self-heal', () => {
       startOverride: (request, callIndex) =>
         callIndex === 1 && request.nativeSessionRef !== undefined
           ? {
-              contractVersion: 'workbench.v1',
+              contractVersion: 'sidera.v1',
               operationId: request.operationId,
               status: 'rejected',
               reasonCode,
@@ -540,7 +540,7 @@ describe('AGT-M1 cross-runtime handoff, retry ledger and self-heal', () => {
     expect(retry.operationId).toMatch(
       /^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
     );
-    expect(retry.input.text).toContain('<workbench_conversation_handoff>');
+    expect(retry.input.text).toContain('<sidera_conversation_handoff>');
     expect(retry.input.text).toContain('first question');
     expect(retry.input.text.endsWith('second question')).toBe(true);
     expect(f.dbChat().pending_handoff_json).toBeNull();
@@ -561,7 +561,7 @@ describe('AGT-M1 cross-runtime handoff, retry ledger and self-heal', () => {
       startOverride: (request, callIndex) =>
         callIndex === 1
           ? {
-              contractVersion: 'workbench.v1',
+              contractVersion: 'sidera.v1',
               operationId: request.operationId,
               status: 'unknown',
               executionId: unknownExecutionId,
@@ -610,7 +610,7 @@ describe('AGT-M1 cross-runtime handoff, retry ledger and self-heal', () => {
       startOverride: (request, callIndex) =>
         callIndex === 1
           ? {
-              contractVersion: 'workbench.v1',
+              contractVersion: 'sidera.v1',
               operationId: request.operationId,
               status: 'accepted',
               executionId
@@ -665,7 +665,7 @@ describe('AGT-M1 cross-runtime handoff, retry ledger and self-heal', () => {
       startOverride: (request, callIndex) =>
         callIndex === 1
           ? {
-              contractVersion: 'workbench.v1',
+              contractVersion: 'sidera.v1',
               operationId: request.operationId,
               status: 'unknown',
               executionId: unknownExecutionId,
@@ -797,7 +797,7 @@ describe('AGT-M1 cross-runtime handoff, retry ledger and self-heal', () => {
       (item) => item !== undefined && item.status === 'succeeded'
     );
     const call = f.calls.at(-1)!;
-    expect(call.input.text).toContain('<workbench_conversation_handoff>');
+    expect(call.input.text).toContain('<sidera_conversation_handoff>');
     expect(call.input.text).toContain('first question');
     expect(call.input.text).toContain('new question with text attachment');
     expect(call.input.text).toContain(attachmentText);
@@ -830,7 +830,7 @@ describe('AGT-M1 cross-runtime handoff, retry ledger and self-heal', () => {
     await f.send('after switch');
     const handoffCall = f.calls[1]!;
     expect(handoffCall.runtimeId).toBe(RUNTIME_B);
-    expect(handoffCall.input.text).toContain('<workbench_conversation_handoff>');
+    expect(handoffCall.input.text).toContain('<sidera_conversation_handoff>');
     expect(handoffCall.input.text).toContain('first answer');
     expect(handoffCall.input.text.endsWith('after switch')).toBe(true);
     expect((await f.service.read(f.chat.chatId)).nativeSessionRef).toEqual({
@@ -855,7 +855,7 @@ describe('AGT-M1 cross-runtime handoff, retry ledger and self-heal', () => {
     const call = f.calls.at(-1)!;
     expect(call.input.text.endsWith(huge)).toBe(true);
     expect(call.input.text).toContain('opening background');
-    expect(call.input.text).toContain('<workbench_conversation_handoff>');
+    expect(call.input.text).toContain('<sidera_conversation_handoff>');
     expect(call.handoffHistory?.length).toBeGreaterThan(0);
     const prompt = call.input.text;
     expect(prompt.length).toBeLessThanOrEqual(100_000);

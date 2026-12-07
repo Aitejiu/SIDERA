@@ -53,7 +53,7 @@ const role: RoleSummary = {
 };
 
 const manifest: SkillPackageManifest = {
-  format: 'workbench-skill-v1',
+  format: 'sidera-skill-v1',
   root: 'SKILL.md',
   files: [
     { path: 'SKILL.md', encoding: 'utf8', mediaType: 'text/markdown', size: 12, sha256: 'sha256:one' }
@@ -280,7 +280,7 @@ describe('Skills directory', () => {
     expect(saveCall[1]).toBe(1);
     expect(saveCall[2]).toMatchObject({
       package: {
-        format: 'workbench-skill-v1',
+        format: 'sidera-skill-v1',
         files: [
           {
             path: 'SKILL.md',

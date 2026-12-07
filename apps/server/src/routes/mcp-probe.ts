@@ -3,7 +3,7 @@ import type { FastifyInstance } from 'fastify';
 import {
   CatalogModuleError,
   type CatalogModule
-} from '@workbench/catalog';
+} from '@sidera/catalog';
 import {
   formatMcpServersJson,
   parseMcpServersJson,
@@ -11,7 +11,7 @@ import {
   validateMcpDefinition,
   type McpDefinition,
   type ValidatedMcpDefinition
-} from '@workbench/runtime';
+} from '@sidera/runtime';
 
 function bodyObject(body: unknown): Record<string, unknown> {
   if (typeof body !== 'object' || body === null || Array.isArray(body)) {

@@ -51,7 +51,7 @@ function localRecord(
   result: Record<string, unknown>
 ): ChatRecord {
   return record(sequence, 'local_command', {
-    schema: 'workbench.chat-local-command.v1',
+    schema: 'sidera.chat-local-command.v1',
     commandId: COMMAND_ID,
     command,
     result: { command, ...result }
@@ -115,7 +115,7 @@ describe('local command record projection', () => {
     const duplicates = [valid, valid, { ...valid }];
     const malformed = [
       record(5, 'local_command', {
-        schema: 'workbench.chat-local-command.v1',
+        schema: 'sidera.chat-local-command.v1',
         commandId: COMMAND_ID,
         command: 'help',
         result: { command: 'help', commands: [{ name: '/shell', usage: '/shell' }] }
@@ -127,7 +127,7 @@ describe('local command record projection', () => {
         result: { command: 'help', commands: [] }
       }),
       record(7, 'local_command', {
-        schema: 'workbench.chat-local-command.v1',
+        schema: 'sidera.chat-local-command.v1',
         commandId: COMMAND_ID,
         command: 'status',
         result: {
@@ -142,7 +142,7 @@ describe('local command record projection', () => {
         }
       }),
       record(8, 'local_command', {
-        schema: 'workbench.chat-local-command.v1',
+        schema: 'sidera.chat-local-command.v1',
         commandId: COMMAND_ID,
         command: 'help',
         result: { command: 'help', commands: [{ name: '/help', usage: '/help' }] }

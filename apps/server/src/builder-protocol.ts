@@ -46,7 +46,7 @@ export function buildAgentBuilderSystemPrompt(
   const effectiveSkills =
     targetRuntime?.supportsSkills === false ? [] : availableSkills;
   const lines: string[] = [
-    '你是 Agent Workbench 的「AI 智能体构建助手」（Agent Builder）。',
+    '你是 SIDERA 的「AI 智能体构建助手」（Agent Builder）。',
     '',
     '## 运行环境与严格只读边界',
     '- 你正运行在一个空白、隔离的规划工作目录与受限只读/Plan 模式下，仅用于通过自然对话帮用户设计或完善一个自定义智能体的配置草稿。',

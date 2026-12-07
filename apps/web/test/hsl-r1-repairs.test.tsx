@@ -106,7 +106,7 @@ function mcpResource(overrides: Partial<ResourceSummary> = {}): ResourceSummary 
     ownership: { kind: 'shared' },
     configuration: {},
     package: {
-      format: 'workbench-mcp-v1',
+      format: 'sidera-mcp-v1',
       transport: 'stdio',
       enabled: true,
       digest: 'digest-3',
@@ -119,7 +119,7 @@ function mcpResource(overrides: Partial<ResourceSummary> = {}): ResourceSummary 
 }
 
 const emptyUsage: RuntimeUsageSummaryWithRoles = {
-  contractVersion: 'workbench.v1',
+  contractVersion: 'sidera.v1',
   runtimeId: '33333333-3333-4333-8333-333333333333',
   kind: 'opencode',
   days: 30,
@@ -345,7 +345,7 @@ describe('HSL-R1 archive safety and readable missing labels', () => {
     });
     api.getMcpDefinition.mockResolvedValue({
       definition: {
-        format: 'workbench-mcp-v1',
+        format: 'sidera-mcp-v1',
         transport: 'stdio',
         enabled: true,
         command: ['npx', 'demo']
@@ -588,7 +588,7 @@ describe('HSL-R1 MCP JSON validation and primary navigation', () => {
 
   it('validates broken and multi-server JSON in editing mode and disables save', async () => {
     const definition = {
-      format: 'workbench-mcp-v1' as const,
+      format: 'sidera-mcp-v1' as const,
       transport: 'stdio' as const,
       enabled: true,
       command: ['node', 'server.js']

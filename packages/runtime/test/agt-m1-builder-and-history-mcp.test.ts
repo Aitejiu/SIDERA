@@ -16,7 +16,7 @@ import {
   type RuntimeResourceReader,
   type RuntimeSecretReader
 } from '../src/index.js';
-import { WORKBENCH_SKILLS_MCP_SERVER_NAME } from '../src/oar/skill-mcp-server.js';
+import { SIDERA_SKILLS_MCP_SERVER_NAME } from '../src/oar/skill-mcp-server.js';
 import {
   createScriptedOarAdapter,
   temporaryDirectory,
@@ -238,7 +238,7 @@ describe('AGT-M1 runtime handoff history MCP and full-CLI builder_readonly', () 
 
       const opened = harness.openedSessions.at(-1)!;
       const historyServer = opened.options.mcpServers?.find(
-        (server) => server.name === WORKBENCH_SKILLS_MCP_SERVER_NAME
+        (server) => server.name === SIDERA_SKILLS_MCP_SERVER_NAME
       );
       expect(historyServer).toBeDefined();
       if (historyServer === undefined || !('type' in historyServer) || historyServer.type !== 'http') {
@@ -313,7 +313,7 @@ describe('AGT-M1 runtime handoff history MCP and full-CLI builder_readonly', () 
       const antigravityOpen = harness.openedSessions.at(-1)!;
       expect(
         antigravityOpen.options.mcpServers?.some(
-          (server) => server.name === WORKBENCH_SKILLS_MCP_SERVER_NAME
+          (server) => server.name === SIDERA_SKILLS_MCP_SERVER_NAME
         ) ?? false
       ).toBe(false);
     } finally {
@@ -345,11 +345,11 @@ describe('AGT-M1 runtime handoff history MCP and full-CLI builder_readonly', () 
       'INLINE_BODY'
     ].join('\n');
     const validatedSkill = validateSkillPackage({
-      format: 'workbench-skill-v1',
+      format: 'sidera-skill-v1',
       files: [{ path: 'SKILL.md', encoding: 'utf8', content: skillBody }]
     });
     const validatedBinarySkill = validateSkillPackage({
-      format: 'workbench-skill-v1',
+      format: 'sidera-skill-v1',
       files: [
         { path: 'SKILL.md', encoding: 'utf8', content: skillBody.replace('release-checklist', 'binary-skill') },
         { path: 'image.png', encoding: 'base64', content: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Y9Z4o8AAAAASUVORK5CYII=' }
@@ -363,7 +363,7 @@ describe('AGT-M1 runtime handoff history MCP and full-CLI builder_readonly', () 
             return {
               pin,
               package: {
-                format: 'workbench-skill-v1',
+                format: 'sidera-skill-v1',
                 files: pkg.files.map((file) => ({
                   path: file.path,
                   encoding: file.encoding,
@@ -414,12 +414,12 @@ describe('AGT-M1 runtime handoff history MCP and full-CLI builder_readonly', () 
       await runtime.nativeSessions.createSession({ preparationId: prepared.preparationId });
       const opened = harness.openedSessions.at(-1)!;
       expect(opened.options.appendSystemPrompt).toContain(
-        '<workbench_mounted_skill name="release-checklist">'
+        '<sidera_mounted_skill name="release-checklist">'
       );
       expect(opened.options.appendSystemPrompt).toContain('INLINE_BODY');
       expect(
         opened.options.mcpServers?.some(
-          (server) => server.name === WORKBENCH_SKILLS_MCP_SERVER_NAME
+          (server) => server.name === SIDERA_SKILLS_MCP_SERVER_NAME
         ) ?? false
       ).toBe(false);
 
@@ -457,14 +457,14 @@ describe('AGT-M1 runtime handoff history MCP and full-CLI builder_readonly', () 
     }
   });
 
-  it('reserves the workbench-skills MCP name even when the role has no skills', async () => {
+  it('reserves the sidera-skills MCP name even when the role has no skills', async () => {
     const root = temporaryDirectory('workbench-agt-m1-mcp-name-');
     dirs.push(root);
     const ws = workspace(root, 'workspace');
     const db = createDb();
     const harness = createScriptedOarAdapter();
     const validatedMcp = validateMcpDefinition({
-      format: 'workbench-mcp-v1',
+      format: 'sidera-mcp-v1',
       transport: 'stdio',
       enabled: true,
       command: ['/bin/echo']
@@ -510,7 +510,7 @@ describe('AGT-M1 runtime handoff history MCP and full-CLI builder_readonly', () 
           skills: [],
           mcp: [
             {
-              name: WORKBENCH_SKILLS_MCP_SERVER_NAME,
+              name: SIDERA_SKILLS_MCP_SERVER_NAME,
               transport: 'stdio',
               resourceId: randomUUID(),
               revision: 1,
@@ -526,9 +526,9 @@ describe('AGT-M1 runtime handoff history MCP and full-CLI builder_readonly', () 
       });
       const opened = harness.openedSessions.at(-1)!;
       const names = opened.options.mcpServers?.map((server) => server.name) ?? [];
-      expect(names).toContain(WORKBENCH_SKILLS_MCP_SERVER_NAME);
+      expect(names).toContain(SIDERA_SKILLS_MCP_SERVER_NAME);
       expect(names).toEqual(
-        expect.arrayContaining([expect.stringMatching(/^mcp_workbench-skills_[0-9a-f]{8}$/)])
+        expect.arrayContaining([expect.stringMatching(/^mcp_sidera-skills_[0-9a-f]{8}$/)])
       );
       expect(new Set(names).size).toBe(names.length);
     } finally {

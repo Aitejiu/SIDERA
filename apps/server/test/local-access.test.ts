@@ -4,9 +4,9 @@ import path from 'node:path';
 
 import { afterEach, describe, expect, it } from 'vitest';
 
-import { createWorkbenchApp, type WorkbenchApp } from '../src/app.js';
+import { createSideraApp, type SideraApp } from '../src/app.js';
 import {
-  WorkbenchConfigError,
+  SideraConfigError,
   isLoopbackHost,
   isLoopbackPeer,
   normalizePeerAddress,
@@ -14,7 +14,7 @@ import {
 } from '../src/config.js';
 
 const temporaryDirectories: string[] = [];
-const openApps: WorkbenchApp[] = [];
+const openApps: SideraApp[] = [];
 
 function temporaryDirectory(): string {
   const directory = mkdtempSync(path.join(os.tmpdir(), 'workbench-local-'));
@@ -32,17 +32,17 @@ afterEach(async () => {
 describe('local server configuration', () => {
   it('rejects wildcard, DNS, and non-loopback bind hosts', () => {
     for (const host of ['0.0.0.0', '::', '[::]', '127.attacker.example', 'example.com', '10.0.0.1']) {
-      expect(() => resolveServerConfig({ WORKBENCH_HOST: host }), host).toThrow(
-        WorkbenchConfigError
+      expect(() => resolveServerConfig({ SIDERA_HOST: host }), host).toThrow(
+        SideraConfigError
       );
     }
   });
 
   it('accepts only precise loopback hosts and normalizes IPv6 brackets', () => {
-    expect(resolveServerConfig({ WORKBENCH_HOST: '127.0.0.1' }).host).toBe('127.0.0.1');
-    expect(resolveServerConfig({ WORKBENCH_HOST: '127.0.0.42' }).host).toBe('127.0.0.42');
-    expect(resolveServerConfig({ WORKBENCH_HOST: 'localhost' }).host).toBe('localhost');
-    expect(resolveServerConfig({ WORKBENCH_HOST: '[::1]' }).host).toBe('::1');
+    expect(resolveServerConfig({ SIDERA_HOST: '127.0.0.1' }).host).toBe('127.0.0.1');
+    expect(resolveServerConfig({ SIDERA_HOST: '127.0.0.42' }).host).toBe('127.0.0.42');
+    expect(resolveServerConfig({ SIDERA_HOST: 'localhost' }).host).toBe('localhost');
+    expect(resolveServerConfig({ SIDERA_HOST: '[::1]' }).host).toBe('::1');
     expect(isLoopbackHost('127.255.255.255')).toBe(true);
     expect(isLoopbackHost('127.attacker.example')).toBe(false);
     expect(isLoopbackHost('127.0.0.256')).toBe(false);
@@ -54,7 +54,7 @@ describe('local server configuration', () => {
 
 describe('local write peer guard', () => {
   it('rejects a non-local socket peer even with a forged local Host', async () => {
-    const workbench = await createWorkbenchApp({ dataDir: temporaryDirectory() });
+    const workbench = await createSideraApp({ dataDir: temporaryDirectory() });
     openApps.push(workbench);
 
     const response = await workbench.app.inject({
@@ -69,7 +69,7 @@ describe('local write peer guard', () => {
   });
 
   it('rejects DNS masquerading as loopback and accepts IPv4-mapped loopback', async () => {
-    const workbench = await createWorkbenchApp({ dataDir: temporaryDirectory() });
+    const workbench = await createSideraApp({ dataDir: temporaryDirectory() });
     openApps.push(workbench);
 
     const dnsHost = await workbench.app.inject({

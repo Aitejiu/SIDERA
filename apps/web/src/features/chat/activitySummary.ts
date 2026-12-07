@@ -246,7 +246,7 @@ export function classifySingleTool(tool: TraceTool): SemanticToolStep {
   let detailTarget: string | null = null;
 
   if (
-    lower.startsWith('workbench_skills__') ||
+    lower.startsWith('sidera_skills__') ||
     shortLower === 'skill' ||
     shortLower === 'load_skill' ||
     shortLower === 'read_role_skill' ||
@@ -257,8 +257,8 @@ export function classifySingleTool(tool: TraceTool): SemanticToolStep {
       headline = '查看已挂载技能';
       detailTarget = null;
     } else {
-      const skillName = lower.startsWith('workbench_skills__')
-        ? rawName.slice('workbench_skills__'.length)
+      const skillName = lower.startsWith('sidera_skills__')
+        ? rawName.slice('sidera_skills__'.length)
         : (fields.skill ?? rawName);
       headline = `调用技能 ${truncateText(skillName, 36)}`;
       detailTarget = skillName;

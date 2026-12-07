@@ -80,7 +80,7 @@ function definitionFromEntry(entry: Record<string, unknown>, enabled: boolean): 
     }
     const environment = mapValues(entry.env ?? entry.environment, 'environment');
     return {
-      format: 'workbench-mcp-v1',
+      format: 'sidera-mcp-v1',
       transport: 'stdio',
       enabled,
       command,
@@ -94,7 +94,7 @@ function definitionFromEntry(entry: Record<string, unknown>, enabled: boolean): 
     }
     const headers = mapValues(entry.headers, 'headers');
     return {
-      format: 'workbench-mcp-v1',
+      format: 'sidera-mcp-v1',
       transport: 'http',
       enabled,
       url: entry.url,

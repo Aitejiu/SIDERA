@@ -127,7 +127,7 @@ describe('role route object ownership', () => {
     expect(await screen.findByRole('heading', { name: '身份信息' })).toBeVisible();
     window.history.replaceState({}, '', '/roles/role-b');
     act(() => {
-      window.dispatchEvent(new Event('workbench:navigate'));
+      window.dispatchEvent(new Event('sidera:navigate'));
     });
     await waitFor(() =>
       expect(screen.getByRole('tab', { name: /通用与模型/ })).toHaveAttribute(

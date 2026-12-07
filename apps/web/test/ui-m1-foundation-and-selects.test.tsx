@@ -12,7 +12,7 @@ import { Sidebar } from '../src/app/Sidebar.js';
 import { hydrateObjectTabs } from '../src/app/workspaceObjectTabs.js';
 import { WorkbenchAppearancePopover } from '../src/app/WorkbenchAppearancePopover.js';
 import {
-  DEFAULT_WORKBENCH_LAYOUT_PREFS,
+  DEFAULT_SIDERA_LAYOUT_PREFS,
   type WorkbenchLayoutPrefs
 } from '../src/app/workbenchLayoutPrefs.js';
 import { ChatWorkspaceDrawer } from '../src/features/chat/ChatWorkspaceDrawer.js';
@@ -452,7 +452,7 @@ describe('UI-M1 shell and legacy tab compatibility', () => {
 
   it('keeps the appearance popover free of Precision Zinc and split-terminal copy', () => {
     function PopoverHarness() {
-      const [prefs, setPrefs] = useState<WorkbenchLayoutPrefs>(DEFAULT_WORKBENCH_LAYOUT_PREFS);
+      const [prefs, setPrefs] = useState<WorkbenchLayoutPrefs>(DEFAULT_SIDERA_LAYOUT_PREFS);
       const anchorRef = useRef<HTMLElement | null>(null);
       return (
         <WorkbenchAppearancePopover
@@ -460,7 +460,7 @@ describe('UI-M1 shell and legacy tab compatibility', () => {
           prefs={prefs}
           anchorRef={anchorRef}
           onUpdate={(patch) => setPrefs((current) => ({ ...current, ...patch }))}
-          onReset={() => setPrefs(DEFAULT_WORKBENCH_LAYOUT_PREFS)}
+          onReset={() => setPrefs(DEFAULT_SIDERA_LAYOUT_PREFS)}
           onClose={() => undefined}
         />
       );

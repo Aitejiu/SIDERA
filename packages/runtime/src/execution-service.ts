@@ -11,7 +11,8 @@ import {
 } from '@botiverse/oar';
 
 import {
-  WORKBENCH_CONTRACT_VERSION,
+  SIDERA_CONTRACT_VERSION,
+  isReadableContractVersion,
   type ApprovalReply,
   type ExecutionEvent,
   type ExecutionEventKind,
@@ -2589,7 +2590,7 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
 
     if (isTerminal(execution.state)) {
       return {
-        contractVersion: WORKBENCH_CONTRACT_VERSION,
+        contractVersion: SIDERA_CONTRACT_VERSION,
         operationId: request.operationId,
         executionId,
         status: 'resolved',
@@ -2611,7 +2612,7 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
         return JSON.parse(begun.recovery.receiptJson) as ExecutionRecoveryReceipt;
       }
       return {
-        contractVersion: WORKBENCH_CONTRACT_VERSION,
+        contractVersion: SIDERA_CONTRACT_VERSION,
         operationId: request.operationId,
         executionId,
         status: 'unknown',
@@ -2629,7 +2630,7 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
     }
     if (begun.status === 'busy') {
       return {
-        contractVersion: WORKBENCH_CONTRACT_VERSION,
+        contractVersion: SIDERA_CONTRACT_VERSION,
         operationId: request.operationId,
         executionId,
         status: 'busy',
@@ -2638,7 +2639,7 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
     }
     if (begun.status === 'not_recoverable') {
       return {
-        contractVersion: WORKBENCH_CONTRACT_VERSION,
+        contractVersion: SIDERA_CONTRACT_VERSION,
         operationId: request.operationId,
         executionId,
         status: 'rejected',
@@ -2659,7 +2660,7 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
 
     if (handleUnavailable) {
       const receipt: ExecutionRecoveryReceipt = {
-        contractVersion: WORKBENCH_CONTRACT_VERSION,
+        contractVersion: SIDERA_CONTRACT_VERSION,
         operationId: request.operationId,
         executionId,
         status: 'rejected',
@@ -2700,7 +2701,7 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
         this.#executionHandles.delete(executionId);
       }
       const receipt: ExecutionRecoveryReceipt = {
-        contractVersion: WORKBENCH_CONTRACT_VERSION,
+        contractVersion: SIDERA_CONTRACT_VERSION,
         operationId: request.operationId,
         executionId,
         status: 'resolved',
@@ -2764,7 +2765,7 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
       }
       if (!isTargetInputActiveInRecords(postRecords, binding)) {
         const receipt: ExecutionRecoveryReceipt = {
-          contractVersion: WORKBENCH_CONTRACT_VERSION,
+          contractVersion: SIDERA_CONTRACT_VERSION,
           operationId: request.operationId,
           executionId,
           status: 'rejected',
@@ -2788,7 +2789,7 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
       live.session.status().value.kind !== 'running'
     ) {
       const receipt: ExecutionRecoveryReceipt = {
-        contractVersion: WORKBENCH_CONTRACT_VERSION,
+        contractVersion: SIDERA_CONTRACT_VERSION,
         operationId: request.operationId,
         executionId,
         status: 'rejected',
@@ -2818,7 +2819,7 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
       if (isTerminal(after.state)) {
         this.#executionHandles.delete(executionId);
         const receipt: ExecutionRecoveryReceipt = {
-          contractVersion: WORKBENCH_CONTRACT_VERSION,
+          contractVersion: SIDERA_CONTRACT_VERSION,
           operationId: request.operationId,
           executionId,
           status: 'resolved',
@@ -2833,7 +2834,7 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
         return receipt;
       }
       const receipt: ExecutionRecoveryReceipt = {
-        contractVersion: WORKBENCH_CONTRACT_VERSION,
+        contractVersion: SIDERA_CONTRACT_VERSION,
         operationId: request.operationId,
         executionId,
         status: 'unknown',
@@ -2848,7 +2849,7 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
       return receipt;
     } catch {
       const receipt: ExecutionRecoveryReceipt = {
-        contractVersion: WORKBENCH_CONTRACT_VERSION,
+        contractVersion: SIDERA_CONTRACT_VERSION,
         operationId: request.operationId,
         executionId,
         status: 'unknown',
@@ -3134,7 +3135,7 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
       }
       const reasonCode = this.#closing ? 'runtime_closed' : 'compaction_unconfirmed';
       const unconfirmedReceipt: RuntimeCompactionReceipt = {
-        contractVersion: WORKBENCH_CONTRACT_VERSION,
+        contractVersion: SIDERA_CONTRACT_VERSION,
         operationId: request.operationId,
         status: 'unconfirmed',
         reasonCode,
@@ -3212,7 +3213,7 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
       const closeNow = this.#now();
       for (const entry of this.#inFlightCompactions) {
         const unconfirmedReceipt: RuntimeCompactionReceipt = {
-          contractVersion: WORKBENCH_CONTRACT_VERSION,
+          contractVersion: SIDERA_CONTRACT_VERSION,
           operationId: entry.operationId,
           status: 'unconfirmed',
           reasonCode: 'runtime_closed',
@@ -3335,7 +3336,7 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
       );
     }
     // RUX1-03: Single-installation usage remains strictly isolated to this runtimeId's
-    // workbench executions and never scans cross-installation native disk history.
+    // SIDERA executions and never scans cross-installation native disk history.
     return this.#store.summarizeRuntimeUsage(request.runtimeId, days, parsedNow);
   }
 
@@ -3416,7 +3417,7 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
     extra: Partial<Omit<ExecutionStartReceipt, 'contractVersion' | 'operationId' | 'status'>> = {}
   ): ExecutionStartReceipt {
     return {
-      contractVersion: WORKBENCH_CONTRACT_VERSION,
+      contractVersion: SIDERA_CONTRACT_VERSION,
       operationId,
       status,
       ...extra
@@ -3424,7 +3425,15 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
   }
 
   #storedReceipt(operation: RuntimeOperationRow): ExecutionStartReceipt {
-    return JSON.parse(operation.receiptJson!) as ExecutionStartReceipt;
+    const receipt = JSON.parse(operation.receiptJson!) as ExecutionStartReceipt;
+    if (!isReadableContractVersion(receipt.contractVersion)) {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        `Persisted operation receipt has an unsupported contract version '${String(receipt.contractVersion)}'.`,
+        'contract_version_unsupported'
+      );
+    }
+    return receipt;
   }
 
   #snapshot(row: RuntimeExecutionRow): ExecutionSnapshot {
@@ -3437,7 +3446,7 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
           ? 'native_current'
           : 'workbench_credential';
     return {
-      contractVersion: WORKBENCH_CONTRACT_VERSION,
+      contractVersion: SIDERA_CONTRACT_VERSION,
       executionId: row.executionId,
       runtimeId: row.runtimeId,
       state: row.state as ExecutionState,
@@ -3463,7 +3472,7 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
     nativeSessionRef?: NativeSessionRef
   ): ExecutionEvent {
     return {
-      contractVersion: WORKBENCH_CONTRACT_VERSION,
+      contractVersion: SIDERA_CONTRACT_VERSION,
       executionId: row.executionId,
       sequence: row.sequence,
       kind: row.kind as ExecutionEventKind,

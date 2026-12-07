@@ -7,7 +7,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import {
   LocalOwnerRuntimeAuthorizer,
-  WORKBENCH_SKILLS_MCP_SERVER_NAME,
+  SIDERA_SKILLS_MCP_SERVER_NAME,
   createRuntimeModule,
   runtimeMigrations,
   validateMcpDefinition,
@@ -225,14 +225,14 @@ describe('OAR-2 authSource, in-memory secret isolation, and Pi+stdio MCP env bou
     const db = createDb();
 
     const stdioDef: McpDefinition = {
-      format: 'workbench-mcp-v1',
+      format: 'sidera-mcp-v1',
       transport: 'stdio',
       command: ['/usr/bin/env', 'echo'],
       environment: { FOO: { kind: 'literal', value: 'bar' } },
       enabled: true
     };
     const httpDef: McpDefinition = {
-      format: 'workbench-mcp-v1',
+      format: 'sidera-mcp-v1',
       transport: 'http',
       url: 'http://127.0.0.1:9999/mcp',
       enabled: true
@@ -350,7 +350,7 @@ describe('OAR-2 MCP delivery and fail-closed transport/credential checks', () =>
     const disabledResId = randomUUID();
 
     const httpDef: McpDefinition = {
-      format: 'workbench-mcp-v1',
+      format: 'sidera-mcp-v1',
       transport: 'http',
       url: 'https://mcp.example.invalid/endpoint',
       headers: {
@@ -360,7 +360,7 @@ describe('OAR-2 MCP delivery and fail-closed transport/credential checks', () =>
       enabled: true
     };
     const disabledDef: McpDefinition = {
-      format: 'workbench-mcp-v1',
+      format: 'sidera-mcp-v1',
       transport: 'stdio',
       command: ['/usr/bin/env', 'disabled-tool'],
       environment: { TOKEN: { kind: 'secret', credentialId: disabledCredId } },
@@ -541,14 +541,14 @@ describe('OAR-2 on-demand Role Skills via real @botiverse/oar serveMcpTools', ()
     ].join('\n');
     const helperBody = 'step-1: run tests\nstep-2: tag version\n';
     const validatedSkill = validateSkillPackage({
-      format: 'workbench-skill-v1',
+      format: 'sidera-skill-v1',
       files: [
         { path: 'SKILL.md', encoding: 'utf8', content: skillBody },
         { path: 'guides/steps.txt', encoding: 'utf8', content: helperBody }
       ]
     });
     const oversizedSkill = validateSkillPackage({
-      format: 'workbench-skill-v1',
+      format: 'sidera-skill-v1',
       files: [
         {
           path: 'SKILL.md',
@@ -573,7 +573,7 @@ describe('OAR-2 on-demand Role Skills via real @botiverse/oar serveMcpTools', ()
             return {
               pin,
               package: {
-                format: 'workbench-skill-v1',
+                format: 'sidera-skill-v1',
                 files: pkg.files.map((f) => ({
                   path: f.path,
                   encoding: 'utf8' as const,
@@ -662,7 +662,7 @@ describe('OAR-2 on-demand Role Skills via real @botiverse/oar serveMcpTools', ()
       expect(dshOpen.options.appendSystemPrompt).toContain('step-1: run tests');
       expect(
         dshOpen.options.mcpServers?.some(
-          (server) => server.name === WORKBENCH_SKILLS_MCP_SERVER_NAME
+          (server) => server.name === SIDERA_SKILLS_MCP_SERVER_NAME
         ) ?? false
       ).toBe(false);
 
@@ -727,7 +727,7 @@ describe('OAR-2 on-demand Role Skills via real @botiverse/oar serveMcpTools', ()
 
       // Mounted MCP server is real HTTP serveMcpTools with Bearer auth
       const skillsServer = openOpts.mcpServers?.find(
-        (server) => server.name === WORKBENCH_SKILLS_MCP_SERVER_NAME
+        (server) => server.name === SIDERA_SKILLS_MCP_SERVER_NAME
       );
       expect(skillsServer).toBeDefined();
       expect(skillsServer && 'type' in skillsServer && skillsServer.type).toBe('http');

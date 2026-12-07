@@ -10,11 +10,11 @@ import {
   type CatalogDatabase,
   type CredentialRef,
   type SecretStore
-} from '@workbench/catalog';
+} from '@sidera/catalog';
 
-import { runtimeMigrations, type RuntimeDatabase, type RuntimeSecretReader } from '@workbench/runtime';
+import { runtimeMigrations, type RuntimeDatabase, type RuntimeSecretReader } from '@sidera/runtime';
 
-import { createWorkbenchModules } from '../src/composition.js';
+import { createSideraModules } from '../src/composition.js';
 import type { MemoryEngine } from '../src/memory/engine.js';
 
 class FakeSecretStore implements SecretStore {
@@ -69,7 +69,7 @@ describe('server memory composition', () => {
   it('wires the managed memory root and preserves a private data path', async () => {
     const db = database();
     const dataDir = path.join(requireTemporary(), 'data');
-    const modules = createWorkbenchModules({
+    const modules = createSideraModules({
       catalogDatabase: db as unknown as CatalogDatabase,
       catalogSecretStore: new FakeSecretStore(),
       catalogResourceRoot: path.join(dataDir, 'catalog-resources'),
@@ -98,7 +98,7 @@ describe('server memory composition', () => {
     const noRootSecret: RuntimeSecretReader = {
       async read() { noRootSecretReads += 1; throw new Error('synthetic no-root secret'); }
     };
-    const rootModules = createWorkbenchModules({
+    const rootModules = createSideraModules({
       catalogDatabase: db as unknown as CatalogDatabase,
       runtimeDatabase: db as unknown as RuntimeDatabase,
       runtimeDataRoot: path.join(dataDir, 'runtime'),
@@ -109,7 +109,7 @@ describe('server memory composition', () => {
       memoryConnectionsRoot: memoryRoot,
       memoryEngine: () => MEMORY_ENGINE
     });
-    const noRootModules = createWorkbenchModules({
+    const noRootModules = createSideraModules({
       catalogDatabase: db as unknown as CatalogDatabase,
       runtimeDatabase: db as unknown as RuntimeDatabase,
       runtimeDataRoot: path.join(dataDir, 'runtime'),
@@ -158,7 +158,7 @@ describe('server memory composition', () => {
         ordinary.resourceId, ordinary.revision,
         { actor: 'local-owner', action: 'manage' },
         {
-          format: 'workbench-mcp-v1', transport: 'stdio', enabled: true,
+          format: 'sidera-mcp-v1', transport: 'stdio', enabled: true,
           command: ['/usr/bin/node', '/opt/ordinary/server.mjs']
         }
       );
@@ -187,7 +187,7 @@ describe('server memory composition', () => {
 describe('server catalog credential composition', () => {
   it('selects the host source for production defaults without touching a vault', async () => {
     const db = database();
-    const modules = createWorkbenchModules({
+    const modules = createSideraModules({
       catalogDatabase: db as unknown as CatalogDatabase
     });
     const credential = await modules.catalog.service.createCredential({ alias: 'Detect source' });
@@ -201,7 +201,7 @@ describe('server catalog credential composition', () => {
   it('keeps legacy macos semantics for an explicitly injected secret store', async () => {
     const db = database();
     const store = new FakeSecretStore();
-    const modules = createWorkbenchModules({
+    const modules = createSideraModules({
       catalogDatabase: db as unknown as CatalogDatabase,
       catalogSecretStore: store
     });
@@ -217,7 +217,7 @@ describe('server catalog credential composition', () => {
   it('uses an explicit local source and rejects a mismatched source before the vault', async () => {
     const db = database();
     const store = new FakeSecretStore();
-    const modules = createWorkbenchModules({
+    const modules = createSideraModules({
       catalogDatabase: db as unknown as CatalogDatabase,
       catalogSecretStore: store,
       catalogLocalCredentialSource: 'linux_secret_service'

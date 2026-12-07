@@ -193,7 +193,7 @@ beforeEach(() => {
       {
         name: 'filesystem',
         definition: {
-          format: 'workbench-mcp-v1',
+          format: 'sidera-mcp-v1',
           transport: 'stdio',
           enabled: true,
           command: ['npx', '-y', '@modelcontextprotocol/server-filesystem', '.']
@@ -649,7 +649,7 @@ describe('McpServerDialog form/JSON duality', () => {
       name: 'Old Name',
       revision: 3,
       package: {
-        format: 'workbench-mcp-v1',
+        format: 'sidera-mcp-v1',
         transport: 'stdio',
         enabled: true,
         digest: 'sha256:old',
@@ -658,7 +658,7 @@ describe('McpServerDialog form/JSON duality', () => {
     };
     api.getMcpDefinition.mockResolvedValue({
       definition: {
-        format: 'workbench-mcp-v1',
+        format: 'sidera-mcp-v1',
         transport: 'stdio',
         enabled: true,
         command: ['npx', '-y', 'server']
@@ -706,7 +706,7 @@ describe('McpServerDialog form/JSON duality', () => {
       name: 'Old Name',
       revision: 3,
       package: {
-        format: 'workbench-mcp-v1',
+        format: 'sidera-mcp-v1',
         transport: 'stdio',
         enabled: true,
         digest: 'sha256:old',
@@ -716,7 +716,7 @@ describe('McpServerDialog form/JSON duality', () => {
     const renamed = { ...existing, name: 'Renamed', revision: 4 };
     api.getMcpDefinition.mockResolvedValue({
       definition: {
-        format: 'workbench-mcp-v1',
+        format: 'sidera-mcp-v1',
         transport: 'stdio',
         enabled: true,
         command: ['npx', '-y', 'server']
@@ -767,7 +767,7 @@ describe('McpServerDialog form/JSON duality', () => {
       name: 'Old Name',
       revision: 3,
       package: {
-        format: 'workbench-mcp-v1',
+        format: 'sidera-mcp-v1',
         transport: 'stdio',
         enabled: true,
         digest: 'sha256:old',
@@ -776,7 +776,7 @@ describe('McpServerDialog form/JSON duality', () => {
     };
     api.getMcpDefinition.mockResolvedValue({
       definition: {
-        format: 'workbench-mcp-v1',
+        format: 'sidera-mcp-v1',
         transport: 'stdio',
         enabled: true,
         command: ['npx', '-y', 'server']
@@ -789,7 +789,7 @@ describe('McpServerDialog form/JSON duality', () => {
         {
           name: 'JSON Renamed',
           definition: {
-            format: 'workbench-mcp-v1',
+            format: 'sidera-mcp-v1',
             transport: 'stdio',
             enabled: true,
             command: ['npx', '-y', 'server']
@@ -867,7 +867,7 @@ describe('McpServerDialog form/JSON duality', () => {
       expect.any(Number),
       expect.objectContaining({
         definition: expect.objectContaining({
-          format: 'workbench-mcp-v1',
+          format: 'sidera-mcp-v1',
           transport: 'stdio'
         })
       })

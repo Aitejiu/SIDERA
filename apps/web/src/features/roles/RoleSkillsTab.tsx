@@ -317,7 +317,7 @@ function SkillMarkdownDialog({
       );
       await chatApi.saveSkillPackage(resource.resourceId, resource.revision, {
         ...(roleIdForRead === undefined ? {} : { roleId: roleIdForRead }),
-        package: { format: 'workbench-skill-v1', files }
+        package: { format: 'sidera-skill-v1', files }
       });
       onSaved();
     } catch (saveError) {

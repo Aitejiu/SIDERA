@@ -41,7 +41,7 @@ const roleId = '22222222-2222-4222-8222-222222222222';
 const inputId = '33333333-3333-4333-8333-333333333333';
 const operationId = '44444444-4444-4444-8444-444444444444';
 const executionId = '55555555-5555-4555-8555-555555555555';
-const storageKey = `workbench.chat-context-restart.v1:${chatId}`;
+const storageKey = `sidera.chat-context-restart.v1:${chatId}`;
 
 const role: RoleSummary = {
   roleId,

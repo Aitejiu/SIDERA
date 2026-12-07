@@ -77,7 +77,7 @@ const resource: ResourceSummary = {
   ownership: { kind: 'shared' },
   configuration: { workbenchPreset: 'memory-connection-v1' },
   package: {
-    format: 'workbench-mcp-v1',
+    format: 'sidera-mcp-v1',
     transport: 'stdio',
     enabled: true,
     digest: 'sha256:created-memory',

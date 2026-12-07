@@ -1,5 +1,5 @@
 import {
-  WORKBENCH_CONTRACT_VERSION,
+  SIDERA_CONTRACT_VERSION,
   type ApprovalReply,
   type ExecutionEventPage,
   type ExecutionSnapshot,
@@ -781,4 +781,4 @@ export class LocalOwnerRuntimeAuthorizer implements RuntimeAuthorizer {
   }
 }
 
-export const contractVersion = WORKBENCH_CONTRACT_VERSION;
+export const contractVersion = SIDERA_CONTRACT_VERSION;

@@ -1296,7 +1296,7 @@ export function ChatComposer({
         ) : null}
         {projectContext && !projectContext.authorized ? (
           <p className="composer-hint" role="status">
-            项目文件读取未授权；请由服务启动方设置 WORKBENCH_PROJECT_ROOT 后重启。当前仍可发送普通文本。
+            项目文件读取未授权；请由服务启动方设置 SIDERA_PROJECT_ROOT 后重启。当前仍可发送普通文本。
           </p>
         ) : null}
         {suggestionsOpen && suggestionPrefix !== null && suggestionsContextCurrent ? (

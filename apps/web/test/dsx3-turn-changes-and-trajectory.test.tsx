@@ -492,7 +492,7 @@ function makeSampleRecords(): {
       sequence: 13,
       kind: 'local_command',
       data: {
-        schema: 'workbench.chat-local-command.v1',
+        schema: 'sidera.chat-local-command.v1',
         commandId: '99999999-9999-4999-8999-999999999999',
         command: 'status',
         result: {
@@ -843,7 +843,7 @@ describe('DSX-3 OpenInAppButton local apps cache & preference persistence', () =
       name: /Visual Studio Code/
     });
     fireEvent.click(vscodeOption);
-    expect(localStorage.getItem('workbench.open-in-app.choice')).toBe('vscode');
+    expect(localStorage.getItem('sidera.open-in-app.choice')).toBe('vscode');
     expect(document.activeElement).toBe(
       screen.getAllByRole('button', { name: /Visual Studio Code/ })[0]
     );

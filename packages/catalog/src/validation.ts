@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 
-import type { ModelSelection, ThinkingSelection } from '@workbench/runtime';
+import type { ModelSelection, ThinkingSelection } from '@sidera/runtime';
 import { CatalogModuleError } from './contracts.js';
 import type { RuntimeDefaults, ResourceRef } from './contracts.js';
 

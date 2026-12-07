@@ -5,14 +5,14 @@ import path from 'node:path';
 
 import { afterEach, describe, expect, it } from 'vitest';
 
-import { createWorkbenchApp, type WorkbenchApp } from '../src/app.js';
-import { createWorkbenchModules, type WorkbenchModules } from '../src/composition.js';
-import { launchWorkbench } from '../src/main.js';
+import { createSideraApp, type SideraApp } from '../src/app.js';
+import { createSideraModules, type SideraModules } from '../src/composition.js';
+import { launchSidera } from '../src/main.js';
 import { acquireServiceLock, ServiceLockError } from '../src/storage/lock.js';
-import { runtimeMigrations } from '@workbench/runtime';
+import { runtimeMigrations } from '@sidera/runtime';
 
 const temporaryDirectories: string[] = [];
-const openApps: WorkbenchApp[] = [];
+const openApps: SideraApp[] = [];
 
 function temporaryDirectory(): string {
   const directory = mkdtempSync(path.join(os.tmpdir(), 'workbench-app-'));
@@ -20,8 +20,8 @@ function temporaryDirectory(): string {
   return directory;
 }
 
-function modulesWithRuntime(close: () => Promise<void>): WorkbenchModules {
-  const base = createWorkbenchModules();
+function modulesWithRuntime(close: () => Promise<void>): SideraModules {
+  const base = createSideraModules();
   const unavailable = async (): Promise<never> => {
     throw new Error('not used in this test');
   };
@@ -63,7 +63,7 @@ function modulesWithRuntime(close: () => Promise<void>): WorkbenchModules {
     },
     close
   };
-  return { ...base, runtime: runtime as unknown as WorkbenchModules['runtime'] };
+  return { ...base, runtime: runtime as unknown as SideraModules['runtime'] };
 }
 
 afterEach(async () => {
@@ -78,15 +78,15 @@ afterEach(async () => {
 describe('workbench app', () => {
   it('serves an honest health response and can reacquire its lock after close', async () => {
     const dataDir = temporaryDirectory();
-    const workbench = await createWorkbenchApp({ dataDir });
+    const workbench = await createSideraApp({ dataDir });
     openApps.push(workbench);
 
     const response = await workbench.app.inject({ method: 'GET', url: '/api/health' });
     expect(response.statusCode).toBe(200);
     const body = response.json();
     expect(body.status).toBe('ok');
-    expect(body.service).toBe('agent-workbench');
-    expect(body.contractVersion).toBe('workbench.v1');
+    expect(body.service).toBe('sidera');
+    expect(body.contractVersion).toBe('sidera.v1');
     expect(body.database).toEqual({ ok: true, schemaVersion: 1 });
     expect(body.modules).toEqual(
       expect.arrayContaining([
@@ -105,15 +105,15 @@ describe('workbench app', () => {
 
   it('refuses a second server on the same data directory', async () => {
     const dataDir = temporaryDirectory();
-    const first = await createWorkbenchApp({ dataDir });
+    const first = await createSideraApp({ dataDir });
     openApps.push(first);
 
-    await expect(createWorkbenchApp({ dataDir })).rejects.toBeInstanceOf(ServiceLockError);
+    await expect(createSideraApp({ dataDir })).rejects.toBeInstanceOf(ServiceLockError);
   });
 
   it('closes the database and releases the lock even when an onClose hook rejects', async () => {
     const dataDir = temporaryDirectory();
-    const workbench = await createWorkbenchApp({ dataDir });
+    const workbench = await createSideraApp({ dataDir });
     openApps.push(workbench);
 
     workbench.app.addHook('onClose', async () => {
@@ -131,7 +131,7 @@ describe('workbench app', () => {
 
   it('shares one cleanup promise across concurrent close calls', async () => {
     const dataDir = temporaryDirectory();
-    const workbench = await createWorkbenchApp({ dataDir });
+    const workbench = await createSideraApp({ dataDir });
     openApps.push(workbench);
 
     let releaseGate: () => void = () => undefined;
@@ -188,7 +188,7 @@ describe('workbench app', () => {
 
     try {
       await expect(
-        launchWorkbench({ dataDir, host: '127.0.0.1', port: address.port })
+        launchSidera({ dataDir, host: '127.0.0.1', port: address.port })
       ).rejects.toThrow();
     } finally {
       await new Promise<void>((resolve, reject) => {
@@ -196,7 +196,7 @@ describe('workbench app', () => {
       });
     }
 
-    const restarted = await createWorkbenchApp({ dataDir });
+    const restarted = await createSideraApp({ dataDir });
     openApps.push(restarted);
     expect(restarted.database.schemaVersion).toBe(1);
   });
@@ -205,12 +205,12 @@ describe('workbench app', () => {
     const dataDir = temporaryDirectory();
     const order: string[] = [];
     let runtimeSawOpenDatabase: boolean | undefined;
-    let workbench: WorkbenchApp;
+    let workbench: SideraApp;
     let releaseHttp: () => void = () => undefined;
     const httpGate = new Promise<void>((resolve) => {
       releaseHttp = resolve;
     });
-    workbench = await createWorkbenchApp({
+    workbench = await createSideraApp({
       dataDir,
       modules: modulesWithRuntime(async () => {
         order.push('runtime');
@@ -237,7 +237,7 @@ describe('workbench app', () => {
 
   it('continues database and lock cleanup when runtime close fails', async () => {
     const dataDir = temporaryDirectory();
-    const workbench = await createWorkbenchApp({
+    const workbench = await createSideraApp({
       dataDir,
       modules: modulesWithRuntime(async () => {
         throw new Error('runtime close failure');
@@ -257,7 +257,7 @@ describe('workbench app', () => {
     const runtimeGate = new Promise<void>((resolve) => {
       releaseRuntime = resolve;
     });
-    const workbench = await createWorkbenchApp({
+    const workbench = await createSideraApp({
       dataDir,
       modules: modulesWithRuntime(async () => {
         disposalStarted = true;
@@ -277,7 +277,7 @@ describe('workbench app', () => {
   });
 
   it('returns JSON 404 for unknown API routes', async () => {
-    const workbench = await createWorkbenchApp({ dataDir: temporaryDirectory() });
+    const workbench = await createSideraApp({ dataDir: temporaryDirectory() });
     openApps.push(workbench);
 
     const response = await workbench.app.inject({ method: 'GET', url: '/api/does-not-exist' });

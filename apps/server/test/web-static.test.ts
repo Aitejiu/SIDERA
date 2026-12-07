@@ -4,10 +4,10 @@ import path from 'node:path';
 
 import { afterEach, describe, expect, it } from 'vitest';
 
-import { createWorkbenchApp, type WorkbenchApp } from '../src/app.js';
+import { createSideraApp, type SideraApp } from '../src/app.js';
 
 const directories: string[] = [];
-const apps: WorkbenchApp[] = [];
+const apps: SideraApp[] = [];
 
 function setup(): { dataDir: string; webDistDir: string } {
   const root = mkdtempSync(path.join(os.tmpdir(), 'workbench-web-static-'));
@@ -33,7 +33,7 @@ afterEach(async () => {
 describe('W07 web static fallback', () => {
   it('serves the built index for approved page deep links only', async () => {
     const { dataDir, webDistDir } = setup();
-    const app = await createWorkbenchApp({ dataDir, webDistDir });
+    const app = await createSideraApp({ dataDir, webDistDir });
     apps.push(app);
 
     const approved = [
@@ -128,7 +128,7 @@ describe('W07 web static fallback', () => {
 
   it('serves a single trailing slash over real HTTP and rejects double slashes/API paths', async () => {
     const { dataDir, webDistDir } = setup();
-    const app = await createWorkbenchApp({ dataDir, webDistDir });
+    const app = await createSideraApp({ dataDir, webDistDir });
     apps.push(app);
     const address = await app.app.listen({ port: 0, host: '127.0.0.1' });
 
@@ -157,12 +157,12 @@ describe('W07 web static fallback', () => {
 
   it('keeps the JSON health route and the no-web fallback honest', async () => {
     const { dataDir } = setup();
-    const app = await createWorkbenchApp({ dataDir });
+    const app = await createSideraApp({ dataDir });
     apps.push(app);
 
     const health = await app.app.inject({ method: 'GET', url: '/api/health' });
     expect(health.statusCode).toBe(200);
-    expect(health.json().service).toBe('agent-workbench');
+    expect(health.json().service).toBe('sidera');
 
     for (const url of [
       '/chats',

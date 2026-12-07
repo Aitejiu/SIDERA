@@ -1,6 +1,6 @@
 import type { FastifyInstance } from 'fastify';
 
-import type { CatalogModule } from '@workbench/catalog';
+import type { CatalogModule } from '@sidera/catalog';
 
 import type { LoginHostLauncher } from '../login-host.js';
 
@@ -13,7 +13,7 @@ import {
   type RuntimeModule,
   type RuntimeNativeStatus,
   type RuntimePermissionRule
-} from '@workbench/runtime';
+} from '@sidera/runtime';
 
 function bodyObject(body: unknown): Record<string, unknown> {
   if (typeof body !== 'object' || body === null || Array.isArray(body)) {

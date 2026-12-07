@@ -16,7 +16,7 @@ import diagnosticsChannel from 'node:diagnostics_channel';
 import { afterEach, describe, expect, it } from 'vitest';
 
 import {
-  WORKBENCH_CONTRACT_VERSION,
+  SIDERA_CONTRACT_VERSION,
   type ExecutionEvent,
   type ExecutionEventPage,
   type ExecutionRecoveryReceipt,
@@ -28,9 +28,9 @@ import {
   type RuntimeExecutionRequest,
   type StopReceipt,
   type Uuid
-} from '@workbench/runtime';
+} from '@sidera/runtime';
 
-import { createWorkbenchApp, type WorkbenchApp } from '../src/app.js';
+import { createSideraApp, type SideraApp } from '../src/app.js';
 import {
   buildAgentBuilderSystemPrompt,
   encodeBuilderInput,
@@ -38,12 +38,12 @@ import {
   parseBuilderDraft,
   stripBuilderDraft
 } from '../src/builder-protocol.js';
-import { createWorkbenchModules } from '../src/composition.js';
+import { createSideraModules } from '../src/composition.js';
 
 const RUNTIME_ID = '11111111-1111-4111-8111-111111111111';
 const UNREGISTERED_RUNTIME_ID = '99999999-9999-4999-8999-999999999999';
 const temporaryDirectories: string[] = [];
-const openApps: WorkbenchApp[] = [];
+const openApps: SideraApp[] = [];
 
 function temporaryDirectory(): string {
   const dir = mkdtempSync(path.join(os.tmpdir(), 'workbench-agent-builder-'));
@@ -67,7 +67,7 @@ class ScriptedBuilderGateway implements RuntimeExecutionGateway {
   ): void {
     this.eventMap.set(executionId, events);
     this.snapshots.set(executionId, {
-      contractVersion: WORKBENCH_CONTRACT_VERSION,
+      contractVersion: SIDERA_CONTRACT_VERSION,
       executionId,
       runtimeId: RUNTIME_ID,
       state,
@@ -88,7 +88,7 @@ class ScriptedBuilderGateway implements RuntimeExecutionGateway {
       this.setExecutionState(executionId, 'running', []);
     }
     return {
-      contractVersion: WORKBENCH_CONTRACT_VERSION,
+      contractVersion: SIDERA_CONTRACT_VERSION,
       operationId: request.operationId,
       status: 'accepted',
       executionId,
@@ -99,7 +99,7 @@ class ScriptedBuilderGateway implements RuntimeExecutionGateway {
 
   async getOperation(operationId: Uuid): Promise<ExecutionStartReceipt> {
     return {
-      contractVersion: WORKBENCH_CONTRACT_VERSION,
+      contractVersion: SIDERA_CONTRACT_VERSION,
       operationId,
       status: 'unknown'
     };
@@ -108,7 +108,7 @@ class ScriptedBuilderGateway implements RuntimeExecutionGateway {
   async observe(executionId: Uuid): Promise<ExecutionSnapshot> {
     return (
       this.snapshots.get(executionId) ?? {
-        contractVersion: WORKBENCH_CONTRACT_VERSION,
+        contractVersion: SIDERA_CONTRACT_VERSION,
         executionId,
         runtimeId: RUNTIME_ID,
         state: 'unknown',
@@ -175,7 +175,7 @@ async function createBuilderTestApp(gateway: ScriptedBuilderGateway, dataDir = t
   writeFileSync(fakeOpenCode, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
   writeFileSync(fakeAgy, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
 
-  const workbench = await createWorkbenchApp({
+  const workbench = await createSideraApp({
     dataDir,
     runtimeExecutionGateway: gateway,
     runtimeProbeVersion: async (_exec, kind) =>
@@ -221,7 +221,7 @@ async function createBuilderTestApp(gateway: ScriptedBuilderGateway, dataDir = t
 }
 
 function injectJson(
-  workbench: WorkbenchApp,
+  workbench: SideraApp,
   method: 'GET' | 'POST',
   url: string,
   payload?: unknown
@@ -471,7 +471,7 @@ describe('RUX-5 isolated /api/agent-builder/turns API', () => {
     // Mid-stream GET returns stripped replyText and NO draft yet
     gateway.setExecutionState('22222222-2222-4222-8222-222222222222', 'running', [
       {
-        contractVersion: WORKBENCH_CONTRACT_VERSION,
+        contractVersion: SIDERA_CONTRACT_VERSION,
         executionId: '22222222-2222-4222-8222-222222222222',
         sequence: 1,
         kind: 'reply.delta',
@@ -493,7 +493,7 @@ describe('RUX-5 isolated /api/agent-builder/turns API', () => {
     // Terminal succeeded parses draft and filters out archived/private/hallucinated skillIds
     gateway.setExecutionState('22222222-2222-4222-8222-222222222222', 'succeeded', [
       {
-        contractVersion: WORKBENCH_CONTRACT_VERSION,
+        contractVersion: SIDERA_CONTRACT_VERSION,
         executionId: '22222222-2222-4222-8222-222222222222',
         sequence: 1,
         kind: 'reply.delta',
@@ -635,7 +635,7 @@ describe('RUX-5 isolated /api/agent-builder/turns API', () => {
     expect(gapStart.statusCode).toBe(202);
     gateway.setExecutionState('33333333-3333-4333-8333-333333333333', 'succeeded', [
       {
-        contractVersion: WORKBENCH_CONTRACT_VERSION,
+        contractVersion: SIDERA_CONTRACT_VERSION,
         executionId: '33333333-3333-4333-8333-333333333333',
         sequence: 1,
         kind: 'status',
@@ -888,7 +888,7 @@ describe('RUX-5 isolated /api/agent-builder/turns API', () => {
 
     gateway.setExecutionState('77777777-7777-4777-8777-777777777777', 'succeeded', [
       {
-        contractVersion: WORKBENCH_CONTRACT_VERSION,
+        contractVersion: SIDERA_CONTRACT_VERSION,
         executionId: '77777777-7777-4777-8777-777777777777',
         sequence: 1,
         kind: 'reply.delta',

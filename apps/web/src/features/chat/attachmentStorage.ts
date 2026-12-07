@@ -1,4 +1,4 @@
-const DB_NAME = 'workbench.attachments.v1';
+const DB_NAME = 'sidera.attachments.v1';
 const STORE = 'blobs';
 
 export interface StoredAttachmentBlob {

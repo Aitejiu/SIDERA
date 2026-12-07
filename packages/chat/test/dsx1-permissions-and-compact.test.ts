@@ -11,7 +11,7 @@ import {
   type ExecutionPermissionMode,
   type RuntimeCompactionRequest,
   type RuntimeExecutionRequest
-} from '@workbench/runtime';
+} from '@sidera/runtime';
 import {
   chatMigrations,
   createChatModule,
@@ -126,7 +126,7 @@ describe('DSX-1 Chat permissionMode precedence & manual compaction', () => {
         const execId = randomUUID();
         execSeqByOp.set(request.operationId, execId);
         return {
-          contractVersion: 'workbench.v1',
+          contractVersion: 'sidera.v1',
           operationId: request.operationId,
           status: 'accepted',
           executionId: execId,
@@ -135,7 +135,7 @@ describe('DSX-1 Chat permissionMode precedence & manual compaction', () => {
       },
       async getOperation(operationId) {
         return {
-          contractVersion: 'workbench.v1',
+          contractVersion: 'sidera.v1',
           operationId,
           status: 'accepted',
           executionId: execSeqByOp.get(operationId)!,
@@ -144,7 +144,7 @@ describe('DSX-1 Chat permissionMode precedence & manual compaction', () => {
       },
       async observe(executionId) {
         return {
-          contractVersion: 'workbench.v1',
+          contractVersion: 'sidera.v1',
           executionId,
           runtimeId: RUNTIME_ID,
           state: executionState,
@@ -161,7 +161,7 @@ describe('DSX-1 Chat permissionMode precedence & manual compaction', () => {
         return {
           events: [
             {
-              contractVersion: 'workbench.v1',
+              contractVersion: 'sidera.v1',
               executionId,
               sequence: 1,
               kind: 'terminal',
@@ -198,7 +198,7 @@ describe('DSX-1 Chat permissionMode precedence & manual compaction', () => {
           );
         }
         return {
-          contractVersion: 'workbench.v1',
+          contractVersion: 'sidera.v1',
           operationId: request.operationId,
           status: 'completed',
           nativeSessionRef: request.nativeSessionRef,
@@ -351,7 +351,7 @@ describe('DSX-1 Chat permissionMode precedence & manual compaction', () => {
     const runtime: ChatRuntimePort = {
       async start(req: RuntimeExecutionRequest) {
         return {
-          contractVersion: 'workbench.v1',
+          contractVersion: 'sidera.v1',
           operationId: req.operationId,
           status: 'accepted',
           executionId: randomUUID(),
@@ -359,11 +359,11 @@ describe('DSX-1 Chat permissionMode precedence & manual compaction', () => {
         };
       },
       async getOperation(opId: string) {
-        return { contractVersion: 'workbench.v1', operationId: opId, status: 'rejected' };
+        return { contractVersion: 'sidera.v1', operationId: opId, status: 'rejected' };
       },
       async observe(executionId: string) {
         return {
-          contractVersion: 'workbench.v1',
+          contractVersion: 'sidera.v1',
           executionId,
           runtimeId: RUNTIME_ID,
           state: 'succeeded',
@@ -376,17 +376,17 @@ describe('DSX-1 Chat permissionMode precedence & manual compaction', () => {
       async events(executionId: string, afterSequence: number) {
         if (afterSequence >= 1) {
           return {
-            contractVersion: 'workbench.v1',
+            contractVersion: 'sidera.v1',
             events: [],
             hasMore: false,
             nextSequence: afterSequence
           };
         }
         return {
-          contractVersion: 'workbench.v1',
+          contractVersion: 'sidera.v1',
           events: [
             {
-              contractVersion: 'workbench.v1',
+              contractVersion: 'sidera.v1',
               executionId,
               sequence: 1,
               kind: 'terminal',
@@ -399,7 +399,7 @@ describe('DSX-1 Chat permissionMode precedence & manual compaction', () => {
         };
       },
       async interrupt(_execId: string, opId: string) {
-        return { contractVersion: 'workbench.v1', operationId: opId, chatId: '0', executionId: '0', status: 'stopped' } as never;
+        return { contractVersion: 'sidera.v1', operationId: opId, chatId: '0', executionId: '0', status: 'stopped' } as never;
       },
       async replyApproval() {},
       async reconcile(executionId: string) {
@@ -421,7 +421,7 @@ describe('DSX-1 Chat permissionMode precedence & manual compaction', () => {
         }
         if (compactMode === 'unconfirmed') {
           return {
-            contractVersion: 'workbench.v1',
+            contractVersion: 'sidera.v1',
             operationId: req.operationId,
             status: 'unconfirmed',
             reasonCode: 'compaction_unconfirmed',
@@ -429,7 +429,7 @@ describe('DSX-1 Chat permissionMode precedence & manual compaction', () => {
           };
         }
         return {
-          contractVersion: 'workbench.v1',
+          contractVersion: 'sidera.v1',
           operationId: req.operationId,
           status: 'completed',
           nativeSessionRef: req.nativeSessionRef,

@@ -73,7 +73,7 @@ export const MAX_SQLITE_SESSION_ROWS = 50_000;
 export const MAX_SQLITE_WAL_SNAPSHOT_BYTES = 64 * 1024 * 1024;
 export const MAX_SQLITE_IMMUTABLE_DB_BYTES = 4 * 1024 * 1024 * 1024;
 const MAX_SQLITE_SNAPSHOT_ATTEMPTS = 3;
-export const OPENCODE_SQLITE_WORKER_MARKER = '__agent_workbench_opencode_sqlite_worker_v1__';
+export const OPENCODE_SQLITE_WORKER_MARKER = '__sidera_opencode_sqlite_worker_v1__';
 
 export interface OpenCodeSqliteWorkerInput {
   readonly marker: typeof OPENCODE_SQLITE_WORKER_MARKER;
@@ -717,7 +717,7 @@ function sqliteTableColumns(
 /**
  * Scans OpenCode SQLite tables for all candidate usage records with `timestampMs >= scanStartMs`
  * without prematurely discarding lower-priority layers by wider-horizon session/message sets.
- * Window filtering, workbench session dedup, and strict layer fallback ordering happen later
+ * Window filtering, SIDERA session dedup, and strict layer fallback ordering happen later
  * in `selectOpenCodeSqliteRecordsForWindow` so cached superset slices match uncached scans.
  */
 export function scanOpenCodeSqliteCandidates(

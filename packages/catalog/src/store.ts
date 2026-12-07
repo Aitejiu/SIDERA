@@ -4,7 +4,7 @@ import {
   type RuntimeAuthSource,
   type ModelSelection,
   type ThinkingSelection
-} from '@workbench/runtime';
+} from '@sidera/runtime';
 
 import type {
   CredentialSource,

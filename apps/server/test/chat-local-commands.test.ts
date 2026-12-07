@@ -5,7 +5,7 @@ import path from 'node:path';
 
 import { afterEach, describe, expect, it } from 'vitest';
 
-import type { CatalogService } from '@workbench/catalog';
+import type { CatalogService } from '@sidera/catalog';
 import {
   ChatModuleError,
   chatMigrations,
@@ -13,11 +13,11 @@ import {
   type ChatDatabase,
   type ChatRecord,
   type ChatService
-} from '@workbench/chat';
-import type { ChatRuntimePort } from '@workbench/chat';
-import type { RuntimeExecutionGateway } from '@workbench/runtime';
+} from '@sidera/chat';
+import type { ChatRuntimePort } from '@sidera/chat';
+import type { RuntimeExecutionGateway } from '@sidera/runtime';
 
-import { createWorkbenchApp, type WorkbenchApp } from '../src/app.js';
+import { createSideraApp, type SideraApp } from '../src/app.js';
 import { openDatabase, type DatabaseHandle } from '../src/storage/database.js';
 
 const ROLE_ID = '11111111-1111-4111-8111-111111111111';
@@ -29,7 +29,7 @@ const THINKING = { variant: 'high' } as const;
 const TEMP: string[] = [];
 const SERVICES: ChatService[] = [];
 const DATABASES: DatabaseHandle[] = [];
-const APPS: WorkbenchApp[] = [];
+const APPS: SideraApp[] = [];
 
 interface LocalCommandReceipt {
   readonly commandId: string;
@@ -468,7 +468,7 @@ describe('W11 E1 deterministic local commands', () => {
       'sequence'
     ]);
     expect(help.record.data).toEqual({
-      schema: 'workbench.chat-local-command.v1',
+      schema: 'sidera.chat-local-command.v1',
       commandId: helpId,
       command: 'help',
       result: {
@@ -1033,7 +1033,7 @@ describe('W11 E1 local command HTTP route', () => {
     };
     const catalogCalls: CatalogCalls = { getRole: 0, resolveExecution: 0 };
     const gateway = makeRuntime(calls) as unknown as RuntimeExecutionGateway;
-    const app = await createWorkbenchApp({
+    const app = await createSideraApp({
       dataDir,
       catalogService: makeCatalog(catalogCalls),
       runtimeExecutionGateway: gateway,

@@ -16,14 +16,14 @@ import {
   type CatalogService,
   type SecretAuthorizer,
   type SecretStore
-} from '@workbench/catalog';
-import { ChatModuleError, chatMigrations, type ChatDatabase } from '@workbench/chat';
+} from '@sidera/catalog';
+import { ChatModuleError, chatMigrations, type ChatDatabase } from '@sidera/chat';
 import {
   DEFAULT_NATIVE_USAGE_CACHE_WINDOW_DAYS,
   NATIVE_HISTORICAL_USAGE_KINDS,
   runtimeMigrations,
   RuntimeModuleError,
-  WORKBENCH_CONTRACT_VERSION,
+  SIDERA_CONTRACT_VERSION,
   type HerdrCoreTransport,
   type OarRuntimeAdapter,
   type RuntimeAdapter,
@@ -33,9 +33,9 @@ import {
   type RuntimeInstallation,
   type RuntimeModule,
   type RuntimeNativeHistoricalUsageOptions
-} from '@workbench/runtime';
+} from '@sidera/runtime';
 
-import { createWorkbenchModules, type WorkbenchModules } from './composition.js';
+import { createSideraModules, type SideraModules } from './composition.js';
 import { localRequestBoundaryError } from './config.js';
 import { catalogErrorStatus, registerCatalogRoutes, sendCatalogError } from './routes/catalog.js';
 import { registerAgentBuilderRoutes } from './routes/agent-builder.js';
@@ -63,20 +63,20 @@ import { MemoryConnectionError } from './memory/errors.js';
 import { acquireServiceLock, type ServiceLock } from './storage/lock.js';
 import { openDatabase, type DatabaseHandle } from './storage/database.js';
 
-export const SERVICE_NAME = 'agent-workbench';
+export const SERVICE_NAME = 'sidera';
 export const SERVICE_VERSION = '0.1.0';
 
-export interface CreateWorkbenchAppOptions {
+export interface CreateSideraAppOptions {
   readonly dataDir: string;
   readonly webDistDir?: string;
   readonly logger?: FastifyServerOptions['logger'];
-  readonly modules?: WorkbenchModules;
+  readonly modules?: SideraModules;
   readonly runtimeAdapters?: readonly RuntimeAdapter[];
   readonly runtimeDiscovery?: RuntimeDiscoveryService;
   readonly runtimeExecutionGateway?: RuntimeExecutionGateway;
   readonly runtimeProbeVersion?: (executablePath: string, kind?: string) => Promise<string>;
   readonly runtimeNativeHistoricalUsage?: RuntimeNativeHistoricalUsageOptions;
-  /** Non-blocking runtime auto-sync on start; defaults to false here (true in launchWorkbench). */
+  /** Non-blocking runtime auto-sync on start; defaults to false here (true in launchSidera). */
   readonly autoSyncRuntimesOnStart?: boolean;
   readonly runtimeNativeDataDirectory?: string;
   readonly runtimeNativeProviderDefinitions?: Readonly<Record<string, unknown>>;
@@ -111,15 +111,15 @@ export interface HealthModuleState {
   readonly detail: string;
 }
 
-export interface WorkbenchApp {
+export interface SideraApp {
   readonly app: FastifyInstance;
-  readonly modules: WorkbenchModules;
+  readonly modules: SideraModules;
   readonly database: DatabaseHandle;
   readonly startedAt: string;
   close(): Promise<void>;
 }
 
-function moduleStates(modules: WorkbenchModules): readonly HealthModuleState[] {
+function moduleStates(modules: SideraModules): readonly HealthModuleState[] {
   return [
     {
       id: 'runtime',
@@ -183,7 +183,7 @@ function registerLocalWriteGuard(app: FastifyInstance): void {
 
 async function closeResources(
   app: FastifyInstance | undefined,
-  modules: WorkbenchModules | undefined,
+  modules: SideraModules | undefined,
   database: DatabaseHandle | undefined,
   lock: ServiceLock,
   loginHost: LoginHostLauncher | undefined = undefined,
@@ -290,15 +290,15 @@ export interface StartRuntimeAutoSyncOptions {
   readonly warmUsageCache?: boolean;
 }
 
-const workbenchStartupSyncStarters = new WeakMap<WorkbenchApp, () => void>();
+const sideraStartupSyncStarters = new WeakMap<SideraApp, () => void>();
 
 /**
  * Triggers the deferred startup runtime auto-sync and native usage cache warm-up
- * owned by a `WorkbenchApp` instance (used by `launchWorkbench` once listening so
+ * owned by a `SideraApp` instance (used by `launchSidera` once listening so
  * the task shares the app's `closing` gate and `app.close()` drain lifecycle).
  */
-export function startWorkbenchStartupSync(workbench: WorkbenchApp): void {
-  workbenchStartupSyncStarters.get(workbench)?.();
+export function startSideraStartupSync(workbench: SideraApp): void {
+  sideraStartupSyncStarters.get(workbench)?.();
 }
 
 function yieldToEventLoop(): Promise<void> {
@@ -458,14 +458,14 @@ export function startRuntimeAutoSync(
   })();
 }
 
-export async function createWorkbenchApp(
-  options: CreateWorkbenchAppOptions
-): Promise<WorkbenchApp> {
+export async function createSideraApp(
+  options: CreateSideraAppOptions
+): Promise<SideraApp> {
   const lock: ServiceLock = acquireServiceLock(options.dataDir);
   let database: DatabaseHandle | undefined;
   let app: FastifyInstance | undefined;
   // Once the lock is held, this app owns the injected or composed modules too.
-  let modules: WorkbenchModules | undefined = options.modules;
+  let modules: SideraModules | undefined = options.modules;
   const loginHost = options.runtimeLoginHost ?? new UnavailableLoginHost();
   let interactiveTerminalStreams: InteractiveTerminalStreamController | undefined;
 
@@ -497,7 +497,7 @@ export async function createWorkbenchApp(
     mkdirSync(chatAttachmentsDirectory, { recursive: true, mode: 0o700 });
     modules =
       options.modules ??
-      createWorkbenchModules({
+      createSideraModules({
         runtimeAdapters: options.runtimeAdapters,
         ...(options.runtimeDiscovery === undefined
           ? {}
@@ -684,7 +684,7 @@ export async function createWorkbenchApp(
         status: ok ? 'ok' : 'degraded',
         service: SERVICE_NAME,
         version: SERVICE_VERSION,
-        contractVersion: WORKBENCH_CONTRACT_VERSION,
+        contractVersion: SIDERA_CONTRACT_VERSION,
         startedAt,
         database: {
           ok,
@@ -754,7 +754,7 @@ export async function createWorkbenchApp(
       startBackgroundSyncAndWarmup();
     }
     let closePromise: Promise<void> | undefined;
-    const handle: WorkbenchApp = {
+    const handle: SideraApp = {
       app,
       modules: openedModules,
       database: openedDatabase,
@@ -773,7 +773,7 @@ export async function createWorkbenchApp(
         return closePromise;
       }
     };
-    workbenchStartupSyncStarters.set(handle, startBackgroundSyncAndWarmup);
+    sideraStartupSyncStarters.set(handle, startBackgroundSyncAndWarmup);
     return handle;
   } catch (error) {
     try {

@@ -61,7 +61,7 @@ export {
   type OarModelInspectionServiceOptions
 } from './model-inspection-service.js';
 export {
-  WORKBENCH_SKILLS_MCP_SERVER_NAME,
+  SIDERA_SKILLS_MCP_SERVER_NAME,
   buildRoleSkillSystemPrompt,
   extractSkillFrontmatterMetadata,
   startRoleSkillMcpServer,

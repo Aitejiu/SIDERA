@@ -167,10 +167,10 @@ export function SkillsPage({
       setSearch(next.search);
     };
     window.addEventListener('popstate', sync);
-    window.addEventListener('workbench:navigate', sync);
+    window.addEventListener('sidera:navigate', sync);
     return () => {
       window.removeEventListener('popstate', sync);
-      window.removeEventListener('workbench:navigate', sync);
+      window.removeEventListener('sidera:navigate', sync);
     };
   }, []);
 

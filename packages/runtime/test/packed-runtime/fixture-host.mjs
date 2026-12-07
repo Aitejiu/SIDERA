@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Package-external OAR-3 host verification. Imports ONLY the installed
-// @workbench/runtime package (zero repo source, Chat, Catalog, Web, or real accounts)
+// @sidera/runtime package (zero repo source, Chat, Catalog, Web, or real accounts)
 // and drives real synthetic CLI subprocesses (Codex app-server + Claude FIFO
 // stream-json + stdio/http MCP + serveMcpTools skills).
 import { spawn, spawnSync } from 'node:child_process';
@@ -26,13 +26,13 @@ import {
   LocalOwnerRuntimeAuthorizer,
   LocalRuntimeDiscovery,
   RuntimeModuleError,
-  WORKBENCH_CONTRACT_VERSION,
+  SIDERA_CONTRACT_VERSION,
   createRuntimeModule,
   resolvePreferredRuntimeInstallation,
   runtimeMigrations,
   validateMcpDefinition,
   validateSkillPackage
-} from '@workbench/runtime';
+} from '@sidera/runtime';
 
 const argv = process.argv.slice(2);
 function arg(name) {
@@ -43,14 +43,14 @@ const fixtureCodex = arg('--codex');
 const fixtureClaude = arg('--claude');
 const fixturePi = arg('--pi');
 const fixtureMcp = arg('--mcp');
-const root = arg('--root') ?? mkdtempSync(path.join(tmpdir(), 'workbench-oar3-host-'));
+const root = arg('--root') ?? mkdtempSync(path.join(tmpdir(), 'sidera-oar3-host-'));
 mkdirSync(root, { recursive: true, mode: 0o700 });
 
 const isolatedTmpDir = process.env.TMPDIR ?? tmpdir();
 const initialTmpEntries = new Set(existsSync(isolatedTmpDir) ? readdirSync(isolatedTmpDir) : []);
 
 const result = {
-  schema: 'workbench.runtime-package/oar-3-host/1',
+  schema: 'sidera.runtime-package/oar-3-host/1',
   node: process.version,
   platform: process.platform,
   arch: process.arch,
@@ -446,7 +446,7 @@ async function codexFullJourneyRun() {
     result.codexJourney = {
       migrations,
       runtimeId: codex.runtimeId,
-      contractVersion: snap1.contractVersion === WORKBENCH_CONTRACT_VERSION,
+      contractVersion: snap1.contractVersion === SIDERA_CONTRACT_VERSION,
       reply1,
       usageTotals: usage.totals,
       turn2State: snap2.state,
@@ -480,7 +480,7 @@ async function claudeResourcesJourneyRun() {
   const mcpCredId = randomUUID();
 
   const skillPkg = validateSkillPackage({
-    format: 'workbench-skill-v1',
+    format: 'sidera-skill-v1',
     files: [
       {
         path: 'SKILL.md',
@@ -495,7 +495,7 @@ async function claudeResourcesJourneyRun() {
     ]
   });
   const httpMcpDef = validateMcpDefinition({
-    format: 'workbench-mcp-v1',
+    format: 'sidera-mcp-v1',
     transport: 'http',
     url: 'https://mcp.example.invalid/packed',
     headers: {
@@ -504,7 +504,7 @@ async function claudeResourcesJourneyRun() {
     enabled: true
   });
   const stdioMcpDef = validateMcpDefinition({
-    format: 'workbench-mcp-v1',
+    format: 'sidera-mcp-v1',
     transport: 'stdio',
     command: [process.execPath, fixtureMcp],
     enabled: true
@@ -525,7 +525,7 @@ async function claudeResourcesJourneyRun() {
           skills: selection.skills.map((pin) => ({
             pin,
             package: {
-              format: 'workbench-skill-v1',
+              format: 'sidera-skill-v1',
               files: skillPkg.files.map((file) => ({
                 path: file.path,
                 encoding: 'utf8',
@@ -733,7 +733,7 @@ function observerSelfTestRun() {
     result.observer = { skipped: true, platform: process.platform };
     return;
   }
-  const entryDir = path.dirname(realpathSync(new URL(import.meta.resolve('@workbench/runtime')).pathname));
+  const entryDir = path.dirname(realpathSync(new URL(import.meta.resolve('@sidera/runtime')).pathname));
   const observerPath = path.join(entryDir, 'macos-process-observer');
   const selfTest = spawnSync(observerPath, ['--self-test'], {
     encoding: 'utf8',
@@ -958,10 +958,10 @@ async function syncAndNativeUsageRun() {
   const ocDbShaBefore = sha256File(ocDbPath);
   const ocWalShaBefore = sha256File(ocWalPath);
 
-  // RUX3-07: Verify that an ordinary host Node Worker importing the packed @workbench/runtime
+  // RUX3-07: Verify that an ordinary host Node Worker importing the packed @sidera/runtime
   // (even with colliding workerData fields matching OpenCode SQLite scanner keys) emits ZERO
   // unexpected messages to parentPort and never opens opencode.db or creates -shm.
-  const runtimeEntryUrl = import.meta.resolve('@workbench/runtime');
+  const runtimeEntryUrl = import.meta.resolve('@sidera/runtime');
   const collidingHostData = {
     dbPath: ocDbPath,
     scanStartMs: 0,
@@ -974,7 +974,7 @@ async function syncAndNativeUsageRun() {
        const rt = await import(${JSON.stringify(runtimeEntryUrl)});
        parentPort.postMessage({
          hostReady: true,
-         contractVersion: rt.WORKBENCH_CONTRACT_VERSION,
+         contractVersion: rt.SIDERA_CONTRACT_VERSION,
          seenDbPath: workerData.dbPath
        });`,
       { eval: true, workerData: collidingHostData }
@@ -988,7 +988,7 @@ async function syncAndNativeUsageRun() {
     hostWorkerImportCheck.exitCode !== 0 ||
     hostWorkerImportCheck.messages.length !== 1 ||
     hostWorkerImportCheck.messages[0]?.hostReady !== true ||
-    hostWorkerImportCheck.messages[0]?.contractVersion !== WORKBENCH_CONTRACT_VERSION ||
+    hostWorkerImportCheck.messages[0]?.contractVersion !== SIDERA_CONTRACT_VERSION ||
     hostWorkerImportCheck.messages[0]?.seenDbPath !== ocDbPath ||
     JSON.stringify(ocDirEntriesAfterHostWorker) !== JSON.stringify(['opencode.db', 'opencode.db-wal']) ||
     sha256File(ocDbPath) !== ocDbShaBefore ||
@@ -1165,7 +1165,7 @@ function assertRuntimeTempCleanup() {
           // ignore race
         }
         const isRuntimeScopedName =
-          /^(?:workbench-|oar-.*-mcp-|oar-pi-rpc-)/i.test(name) || /pi.*auth/i.test(name);
+          /^(?:sidera-|oar-.*-mcp-|oar-pi-rpc-)/i.test(name) || /pi.*auth/i.test(name);
         return isRuntimeScopedName || !initialTmpEntries.has(name);
       })
     : [];

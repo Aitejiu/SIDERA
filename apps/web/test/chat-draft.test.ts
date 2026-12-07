@@ -202,7 +202,7 @@ describe('browser-local chat draft storage', () => {
       key: string,
       value: string
     ) {
-      if (key.startsWith('workbench.chat-draft.v1:')) {
+      if (key.startsWith('sidera.chat-draft.v1:')) {
         throw new DOMException('quota exceeded', 'QuotaExceededError');
       }
       return original.call(this, key, value);
@@ -233,7 +233,7 @@ describe('browser-local chat draft storage', () => {
       key: string,
       value: string
     ) {
-      if (key.startsWith('workbench.chat-draft.v1:')) {
+      if (key.startsWith('sidera.chat-draft.v1:')) {
         throw new DOMException('denied', 'SecurityError');
       }
       return original.call(this, key, value);
@@ -252,7 +252,7 @@ describe('browser-local chat draft storage', () => {
 
   it('does not cache a denied getter read as an empty draft', async () => {
     window.sessionStorage.setItem(
-      'workbench.chat-draft.v1:read-chat',
+      'sidera.chat-draft.v1:read-chat',
       JSON.stringify({
         text: 'stored text',
         revision: 4,
@@ -285,7 +285,7 @@ describe('browser-local chat draft storage', () => {
 
   it('does not throw or cache when the exact draft getItem is denied', async () => {
     window.sessionStorage.setItem(
-      'workbench.chat-draft.v1:item-chat',
+      'sidera.chat-draft.v1:item-chat',
       JSON.stringify({ text: 'item text', revision: 2, projectRefs: [] })
     );
     const original = Storage.prototype.getItem;
@@ -293,7 +293,7 @@ describe('browser-local chat draft storage', () => {
       this: Storage,
       key: string
     ) {
-      if (key.startsWith('workbench.chat-draft.v1:')) {
+      if (key.startsWith('sidera.chat-draft.v1:')) {
         throw new DOMException('denied', 'SecurityError');
       }
       return original.call(this, key);
@@ -312,7 +312,7 @@ describe('browser-local chat draft storage', () => {
       key: string,
       value: string
     ) {
-      if (key.startsWith('workbench.chat-draft.v1:')) {
+      if (key.startsWith('sidera.chat-draft.v1:')) {
         throw new DOMException('quota exceeded', 'QuotaExceededError');
       }
       return original.call(this, key, value);

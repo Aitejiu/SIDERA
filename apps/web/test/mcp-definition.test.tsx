@@ -75,7 +75,7 @@ const mcp = (overrides: Partial<ResourceSummary> = {}): ResourceSummary => ({
   ownership: { kind: 'shared' },
   configuration: {},
   package: {
-    format: 'workbench-mcp-v1',
+    format: 'sidera-mcp-v1',
     transport: 'stdio',
     enabled: true,
     digest: 'sha256:definition',
@@ -88,7 +88,7 @@ const mcp = (overrides: Partial<ResourceSummary> = {}): ResourceSummary => ({
 
 const definition: McpDefinitionRead = {
   definition: {
-    format: 'workbench-mcp-v1',
+    format: 'sidera-mcp-v1',
     transport: 'stdio',
     enabled: true,
     command: ['node', 'server.mjs', '--stdio'],
@@ -190,7 +190,7 @@ describe('MCP definition editor', () => {
     expect(revision).toBe(3);
     expect(input).toEqual({
       definition: {
-        format: 'workbench-mcp-v1',
+        format: 'sidera-mcp-v1',
         transport: 'stdio',
         enabled: true,
         command: ['node-updated', 'server.mjs', '--stdio'],
@@ -217,7 +217,7 @@ describe('MCP definition editor', () => {
     const user = userEvent.setup();
     api.getMcpDefinition.mockResolvedValue({
       definition: {
-        format: 'workbench-mcp-v1',
+        format: 'sidera-mcp-v1',
         transport: 'http',
         enabled: false,
         url: 'http://127.0.0.1:9876/mcp',
@@ -234,7 +234,7 @@ describe('MCP definition editor', () => {
     await user.click(screen.getByRole('button', { name: '保存定义' }));
     await waitFor(() => expect(api.saveMcpDefinition).toHaveBeenCalledTimes(1));
     expect(api.saveMcpDefinition.mock.calls[0]?.[2].definition).toEqual({
-      format: 'workbench-mcp-v1',
+      format: 'sidera-mcp-v1',
       transport: 'http',
       enabled: false,
       url: 'http://127.0.0.1:9876/mcp',

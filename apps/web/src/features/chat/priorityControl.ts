@@ -20,7 +20,7 @@ export interface PriorityControlIntent {
   readonly phase: PriorityControlPhase;
 }
 
-const STORAGE_PREFIX = 'workbench.chat-priority.v1:';
+const STORAGE_PREFIX = 'sidera.chat-priority.v1:';
 const UUID =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const PHASES: ReadonlySet<string> = new Set([

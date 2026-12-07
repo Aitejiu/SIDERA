@@ -18,7 +18,7 @@ export interface RoleSwitchIntent {
   readonly receiptRevision?: number;
 }
 
-const STORAGE_PREFIX = 'workbench.chat-role-switch.v1:';
+const STORAGE_PREFIX = 'sidera.chat-role-switch.v1:';
 const UUID =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const PHASES: ReadonlySet<string> = new Set([

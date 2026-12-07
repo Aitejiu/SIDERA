@@ -1,6 +1,6 @@
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 
-import type { RuntimeNativeLoginPlan } from '@workbench/runtime';
+import type { RuntimeNativeLoginPlan } from '@sidera/runtime';
 
 export type LoginHostOpenResult =
   | { readonly status: 'opened' }

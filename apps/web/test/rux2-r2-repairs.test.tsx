@@ -142,7 +142,7 @@ const codexNvm: RuntimeInstallation = {
 };
 
 const emptyUsage: RuntimeUsageSummaryWithRoles = {
-  contractVersion: 'workbench.v1',
+  contractVersion: 'sidera.v1',
   runtimeId: rtBrewNew.runtimeId,
   kind: 'opencode',
   days: 30,
@@ -549,7 +549,7 @@ describe('RUX2-R1-03: ModelInspectionCard & RuntimeConfigDetailPage provider cre
   it('filters ModelInspectionCard credentials by providerId, clears incompatible selection on provider change, and refuses to submit mismatched key', async () => {
     const user = userEvent.setup();
     api.inspectModel.mockResolvedValue({
-      contractVersion: 'workbench.v1',
+      contractVersion: 'sidera.v1',
       runtimeId: rtBrewNew.runtimeId,
       checkedAt: '2026-12-04T00:00:00.000Z',
       status: 'observed',

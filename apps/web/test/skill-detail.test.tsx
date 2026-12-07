@@ -47,7 +47,7 @@ const binaryBytes = new Uint8Array([0xff, 0x00, 0xfe, 0x01]);
 const binaryBase64 = Buffer.from(binaryBytes).toString('base64');
 
 const manifest: SkillPackageManifest = {
-  format: 'workbench-skill-v1',
+  format: 'sidera-skill-v1',
   root: 'SKILL.md',
   files: [
     {

@@ -395,7 +395,7 @@ describe('herdr-core framed protocol codec & isolated layout', () => {
       expect(layout.env.HC_TERMINAL_ID).toBeUndefined();
       expect(layout.env.HERDR_ENV).toBeUndefined();
       expect(layout.env.HC_SOCKET).toBe(layout.socketPath);
-      expect(layout.env.HC_SESSION).toMatch(/^workbench-/);
+      expect(layout.env.HC_SESSION).toMatch(/^sidera-/);
       expect(layout.env.XDG_CONFIG_HOME).toContain(path.join(dataRoot, 'herdr-core'));
       const configToml = readFileSync(
         path.join(layout.env.XDG_CONFIG_HOME!, 'herdr-core', 'config.toml'),
@@ -470,8 +470,8 @@ describe('RuntimeInteractiveTerminalService (fake Herdr Core transport)', () => 
     expect(runCall.keep).toBe(false);
     expect(runCall.no_parent).toBe(true);
     expect(runCall.no_notify).toBe(true);
-    expect(runCall.labels?.['workbench.terminal_id']).toBe(created.terminalId);
-    expect(runCall.labels?.['workbench.generation']).toBe('1');
+    expect(runCall.labels?.['sidera.terminal_id']).toBe(created.terminalId);
+    expect(runCall.labels?.['sidera.generation']).toBe('1');
 
     // Passive screen read strictly uses lines=0
     const screen = await runtime.interactiveTerminals.readScreen(created.terminalId);

@@ -4,7 +4,7 @@ import path from 'node:path';
 
 import { afterEach, describe, expect, it } from 'vitest';
 
-import type { CatalogService } from '@workbench/catalog';
+import type { CatalogService } from '@sidera/catalog';
 import {
   ChatModuleError,
   chatMigrations,
@@ -13,15 +13,15 @@ import {
   type ChatImageCapability,
   type ChatRuntimePort,
   type ChatService
-} from '@workbench/chat';
+} from '@sidera/chat';
 import {
-  WORKBENCH_CONTRACT_VERSION,
+  SIDERA_CONTRACT_VERSION,
   type ExecutionEventPage,
   type ExecutionSnapshot,
   type ExecutionStartReceipt,
   type RuntimeExecutionRequest,
   type Uuid
-} from '@workbench/runtime';
+} from '@sidera/runtime';
 
 import { openDatabase, type DatabaseHandle } from '../src/storage/database.js';
 
@@ -170,7 +170,7 @@ class FakeRuntime {
     const outcome = this.outcomes.shift() ?? 'accepted';
     if (outcome === 'busy') {
       return {
-        contractVersion: WORKBENCH_CONTRACT_VERSION,
+        contractVersion: SIDERA_CONTRACT_VERSION,
         operationId: request.operationId,
         status: 'busy',
         reasonCode: 'runtime_busy'
@@ -178,7 +178,7 @@ class FakeRuntime {
     }
     if (outcome === 'unknown') {
       return {
-        contractVersion: WORKBENCH_CONTRACT_VERSION,
+        contractVersion: SIDERA_CONTRACT_VERSION,
         operationId: request.operationId,
         status: 'unknown',
         reasonCode: 'start_unknown'
@@ -187,7 +187,7 @@ class FakeRuntime {
     this.#next += 1;
     const executionId = `90000000-0000-4000-8000-${String(this.#next).padStart(12, '0')}`;
     return {
-      contractVersion: WORKBENCH_CONTRACT_VERSION,
+      contractVersion: SIDERA_CONTRACT_VERSION,
       operationId: request.operationId,
       status: 'accepted',
       executionId,
@@ -200,7 +200,7 @@ class FakeRuntime {
   }
   async observe(executionId: Uuid): Promise<ExecutionSnapshot> {
     return {
-      contractVersion: WORKBENCH_CONTRACT_VERSION,
+      contractVersion: SIDERA_CONTRACT_VERSION,
       executionId,
       runtimeId: RUNTIME_ID,
       state: 'succeeded',

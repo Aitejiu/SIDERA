@@ -150,14 +150,14 @@ describe('MCP definition ABI', () => {
   it('preserves JSON header/env keys such as __proto__ as own data', () => {
     const credentialId = '33333333-3333-4333-8333-333333333333';
     const input = JSON.parse(
-      `{"format":"workbench-mcp-v1","transport":"http","enabled":true,"url":"http://127.0.0.1:1/mcp",` +
+      `{"format":"sidera-mcp-v1","transport":"http","enabled":true,"url":"http://127.0.0.1:1/mcp",` +
       `"headers":{"__proto__":{"kind":"secret","credentialId":"${credentialId}"}}}` 
     );
     const value = validateMcpDefinition(input);
     expect(Object.prototype.hasOwnProperty.call(value.definition.headers, '__proto__')).toBe(true);
     expect(value.credentialIds).toEqual([credentialId]);
     const env = JSON.parse(
-      `{"format":"workbench-mcp-v1","transport":"stdio","enabled":true,"command":["node"],` +
+      `{"format":"sidera-mcp-v1","transport":"stdio","enabled":true,"command":["node"],` +
       `"environment":{"__proto__":{"kind":"literal","value":"kept"}}}` 
     );
     const envValue = validateMcpDefinition(env);
@@ -189,7 +189,7 @@ describe('MCP definition ABI', () => {
         enabled: true,
         command: ['node'],
         environment: {
-          WORKBENCH_OPENCODE_MODEL_KEY: { kind: 'literal', value: 'borrowed' }
+          SIDERA_OPENCODE_MODEL_KEY: { kind: 'literal', value: 'borrowed' }
         }
       })
     ).toThrow();
@@ -225,7 +225,7 @@ describe('MCP definition ABI', () => {
         transport: 'stdio',
         enabled: true,
         command: ['/usr/bin/node'],
-        environment: { WORKBENCH_MCP_SECRET_X: { kind: 'literal', value: 'borrowed' } }
+        environment: { SIDERA_MCP_SECRET_X: { kind: 'literal', value: 'borrowed' } }
       })
     ).toThrow();
     expect(() =>

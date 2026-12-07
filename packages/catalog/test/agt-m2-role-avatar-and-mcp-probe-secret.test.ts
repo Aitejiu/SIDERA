@@ -169,7 +169,7 @@ describe('AGT-M2 controlled mcp-probe secret reads', () => {
       resource.revision,
       { actor: 'local-owner', action: 'manage' },
       {
-        format: 'workbench-mcp-v1',
+        format: 'sidera-mcp-v1',
         transport: 'stdio',
         enabled: false,
         command: ['/bin/echo'],

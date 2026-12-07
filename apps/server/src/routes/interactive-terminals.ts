@@ -7,7 +7,7 @@ import {
   type InteractiveTerminalEvent,
   type RuntimeInteractiveTerminalService,
   type RuntimeModule
-} from '@workbench/runtime';
+} from '@sidera/runtime';
 
 import { localRequestBoundaryError } from '../config.js';
 

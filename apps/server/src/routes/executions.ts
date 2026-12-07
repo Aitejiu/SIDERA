@@ -6,7 +6,7 @@ import {
   type ResolvedExecutionSettings,
   type RuntimeExecutionRequest,
   type RuntimeModule
-} from '@workbench/runtime';
+} from '@sidera/runtime';
 
 function bodyObject(body: unknown): Record<string, unknown> {
   if (typeof body !== 'object' || body === null || Array.isArray(body)) {

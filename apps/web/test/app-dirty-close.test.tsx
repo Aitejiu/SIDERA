@@ -51,7 +51,7 @@ beforeEach(() => {
   window.sessionStorage.clear();
   window.history.replaceState({}, '', `/roles/${role.roleId}`);
   window.sessionStorage.setItem(
-    'workbench.workspace-tabs.v2',
+    'sidera.workspace-tabs.v2',
     serializeObjectTabs({
       tabs: [{ kind: 'role', id: role.roleId, title: '样例角色' }],
       activeKey: `role:${role.roleId}`
@@ -135,7 +135,7 @@ describe('dirty object tab close', () => {
       ownership: { kind: 'shared' as const },
       configuration: {},
       package: {
-        format: 'workbench-skill-v1' as const,
+        format: 'sidera-skill-v1' as const,
         root: 'SKILL.md' as const,
         files: [
           {
@@ -154,7 +154,7 @@ describe('dirty object tab close', () => {
     };
     window.history.replaceState({}, '', '/chats');
     window.sessionStorage.setItem(
-      'workbench.workspace-tabs.v2',
+      'sidera.workspace-tabs.v2',
       serializeObjectTabs({
         tabs: [{ kind: 'skill', id: skillId, title: '合成技能' }],
         activeKey: `skill:${skillId}`

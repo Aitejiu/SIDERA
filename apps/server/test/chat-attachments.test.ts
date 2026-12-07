@@ -17,7 +17,7 @@ import { Readable } from 'node:stream';
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import type { CatalogService } from '@workbench/catalog';
+import type { CatalogService } from '@sidera/catalog';
 import {
   chatMigrations,
   createChatModule,
@@ -25,10 +25,10 @@ import {
   type ChatDatabase,
   type ChatRuntimePort,
   type ChatService
-} from '@workbench/chat';
-import { WORKBENCH_CONTRACT_VERSION, type RuntimeExecutionRequest } from '@workbench/runtime';
+} from '@sidera/chat';
+import { SIDERA_CONTRACT_VERSION, type RuntimeExecutionRequest } from '@sidera/runtime';
 
-import { createWorkbenchApp } from '../src/app.js';
+import { createSideraApp } from '../src/app.js';
 import { openDatabase, type DatabaseHandle } from '../src/storage/database.js';
 
 const ROLE_ID = '11111111-1111-4111-8111-111111111111';
@@ -109,7 +109,7 @@ class FakeRuntime implements ChatRuntimePort {
   async start(request: RuntimeExecutionRequest) {
     this.starts.push(request);
     return {
-      contractVersion: WORKBENCH_CONTRACT_VERSION,
+      contractVersion: SIDERA_CONTRACT_VERSION,
       operationId: request.operationId,
       status: 'rejected' as const,
       reasonCode: 'fixture_rejected'
@@ -117,7 +117,7 @@ class FakeRuntime implements ChatRuntimePort {
   }
   async getOperation(operationId: string) {
     return {
-      contractVersion: WORKBENCH_CONTRACT_VERSION,
+      contractVersion: SIDERA_CONTRACT_VERSION,
       operationId,
       status: 'unknown' as const,
       reasonCode: 'fixture_unknown'
@@ -1151,14 +1151,14 @@ describe('W10 A2a staged attachment content', () => {
       async start(request: RuntimeExecutionRequest) {
         starts.push(request);
         return {
-          contractVersion: WORKBENCH_CONTRACT_VERSION,
+          contractVersion: SIDERA_CONTRACT_VERSION,
           operationId: request.operationId,
           status: 'rejected' as const,
           reasonCode: 'fixture_rejected'
         };
       }
     };
-    const app = await createWorkbenchApp({
+    const app = await createSideraApp({
       dataDir: path.join(root, 'data'),
       catalogService: catalog,
       runtimeExecutionGateway: gateway as never,

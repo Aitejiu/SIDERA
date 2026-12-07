@@ -14,9 +14,9 @@ import path from 'node:path';
 import { serveMcpTools } from '@botiverse/oar';
 import { afterEach, describe, expect, it } from 'vitest';
 
-import { createWorkbenchApp, type WorkbenchApp } from '../src/index.js';
+import { createSideraApp, type SideraApp } from '../src/index.js';
 
-const openApps: WorkbenchApp[] = [];
+const openApps: SideraApp[] = [];
 const tempDirs: string[] = [];
 
 function temporaryDirectory(prefix = 'workbench-agt-m2-api-'): string {
@@ -54,7 +54,7 @@ function writeSkill(
 }
 
 function injectJson(
-  workbench: WorkbenchApp,
+  workbench: SideraApp,
   method: 'GET' | 'POST',
   url: string,
   payload?: unknown
@@ -73,8 +73,8 @@ function injectJson(
 async function app(
   hostSkillDirectories?: readonly string[],
   secret = 'synthetic-secret'
-): Promise<WorkbenchApp> {
-  const workbench = await createWorkbenchApp({
+): Promise<SideraApp> {
+  const workbench = await createSideraApp({
     dataDir: temporaryDirectory('workbench-agt-m2-data-'),
     ...(hostSkillDirectories === undefined ? {} : { hostSkillDirectories }),
     catalogSecretStore: {
@@ -367,7 +367,7 @@ describe('AGT-M2 MCP JSON, probing and runtime brands HTTP APIs', () => {
         resource.revision,
         { actor: 'local-owner', action: 'manage' },
         {
-          format: 'workbench-mcp-v1',
+          format: 'sidera-mcp-v1',
           transport: 'http',
           enabled: false,
           url: served.server.url,
@@ -398,7 +398,7 @@ describe('AGT-M2 MCP JSON, probing and runtime brands HTTP APIs', () => {
           {
             name: 'remote',
             definition: {
-              format: 'workbench-mcp-v1',
+              format: 'sidera-mcp-v1',
               transport: 'http',
               enabled: true,
               url: 'https://example.test/mcp'
@@ -424,7 +424,7 @@ describe('AGT-M2 MCP JSON, probing and runtime brands HTTP APIs', () => {
 
       const draftProbe = await injectJson(workbench, 'POST', '/api/mcp/probe', {
         definition: {
-          format: 'workbench-mcp-v1',
+          format: 'sidera-mcp-v1',
           transport: 'http',
           enabled: true,
           url: served.server.url,
@@ -453,7 +453,7 @@ describe('AGT-M2 MCP JSON, probing and runtime brands HTTP APIs', () => {
     const ambiguous = await injectJson(workbench, 'POST', '/api/mcp/probe', {});
     expect(ambiguous.statusCode).toBe(400);
     const definition = {
-      format: 'workbench-mcp-v1',
+      format: 'sidera-mcp-v1',
       transport: 'http',
       enabled: true,
       url: 'https://example.test/mcp'
@@ -472,7 +472,7 @@ describe('AGT-M2 MCP JSON, probing and runtime brands HTTP APIs', () => {
     expect(removedField.json().error).toBe('invalid_request');
     for (const invalidDefinition of [
       {
-        format: 'workbench-mcp-v1',
+        format: 'sidera-mcp-v1',
         transport: 'http',
         enabled: true,
         url: 'not-a-valid-url'
@@ -516,7 +516,7 @@ describe('AGT-M2 MCP JSON, probing and runtime brands HTTP APIs', () => {
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({
         definition: {
-          format: 'workbench-mcp-v1',
+          format: 'sidera-mcp-v1',
           transport: 'stdio',
           enabled: true,
           command: [

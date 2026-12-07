@@ -114,7 +114,7 @@ function definitionFromForm(form: FormState): {
     if (environment.error !== undefined) return { error: environment.error };
     return {
       definition: {
-        format: 'workbench-mcp-v1',
+        format: 'sidera-mcp-v1',
         transport: 'stdio',
         enabled: true,
         command,
@@ -131,7 +131,7 @@ function definitionFromForm(form: FormState): {
   if (headers.error !== undefined) return { error: headers.error };
   return {
     definition: {
-      format: 'workbench-mcp-v1',
+      format: 'sidera-mcp-v1',
       transport: 'http',
       enabled: true,
       url,

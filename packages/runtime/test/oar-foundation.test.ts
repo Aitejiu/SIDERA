@@ -53,7 +53,7 @@ describe('OAR-1 foundation invariants', () => {
     expect(getOarRuntimeCatalogEntry('codex')?.brand.icons?.dark).toMatch(/^data:image\/svg\+xml/);
   });
 
-  it('imports the @workbench/runtime root entry with zero subprocess spawns, writes, network calls, or secret reads', () => {
+  it('imports the @sidera/runtime root entry with zero subprocess spawns, writes, network calls, or secret reads', () => {
     const entryUrl = pathToFileURL(path.resolve(process.cwd(), 'packages/runtime/dist/index.js')).href;
     const probeScript = [
       "import childProcess from 'node:child_process';",
@@ -162,7 +162,7 @@ describe('OAR-1 foundation invariants', () => {
       authorizer: new LocalOwnerRuntimeAuthorizer(),
       oarAdapter: adapter,
       runtimeEnvironmentOverrides: {
-        antigravity: { WORKBENCH_CUSTOM_FLAG: 'enabled', GEMINI_API_KEY: 'secret-never-in-login-plan' }
+        antigravity: { SIDERA_CUSTOM_FLAG: 'enabled', GEMINI_API_KEY: 'secret-never-in-login-plan' }
       }
     });
 
@@ -194,13 +194,13 @@ describe('OAR-1 foundation invariants', () => {
         expect(json).not.toContain('Hidden Display Name');
       }
 
-      expect(observedEnvs.get('antigravity')?.WORKBENCH_CUSTOM_FLAG).toBe('enabled');
+      expect(observedEnvs.get('antigravity')?.SIDERA_CUSTOM_FLAG).toBe('enabled');
 
       const loginPlan = await service.planLogin({
         runtimeId: '00000000-0000-4000-8000-000000000001'
       });
       expect(loginPlan.argv).toEqual(['acp', '--login']);
-      expect(loginPlan.env).not.toHaveProperty('WORKBENCH_CUSTOM_FLAG');
+      expect(loginPlan.env).not.toHaveProperty('SIDERA_CUSTOM_FLAG');
       expect(loginPlan.env).not.toHaveProperty('GEMINI_API_KEY');
     } finally {
       db.close();

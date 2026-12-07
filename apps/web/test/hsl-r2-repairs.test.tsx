@@ -81,7 +81,7 @@ function mcpResource(): ResourceSummary {
     ownership: { kind: 'shared' },
     configuration: {},
     package: {
-      format: 'workbench-mcp-v1',
+      format: 'sidera-mcp-v1',
       transport: 'stdio',
       enabled: true,
       digest: 'digest-3',
@@ -109,7 +109,7 @@ afterEach(() => {
 describe('HSL-R2 MCP JSON error lifecycle', () => {
   it('keeps a single JSON error after switching tabs and clears it once valid again', async () => {
     const definition = {
-      format: 'workbench-mcp-v1' as const,
+      format: 'sidera-mcp-v1' as const,
       transport: 'stdio' as const,
       enabled: true,
       command: ['node', 'server.js']

@@ -156,7 +156,7 @@ describe('OAR unified model inspection', () => {
       });
 
       expect(result).toMatchObject({
-        contractVersion: 'workbench.v1',
+        contractVersion: 'sidera.v1',
         runtimeId: installation.runtimeId,
         status: 'observed',
         providers: [

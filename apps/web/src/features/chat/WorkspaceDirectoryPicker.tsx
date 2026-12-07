@@ -215,7 +215,7 @@ export function WorkspaceDirectoryPicker({
             </p>
           ) : browseResult && !browseResult.authorized ? (
             <p className="composer-popover__status" role="status">
-              当前服务未授权可视化目录浏览（需配置 WORKBENCH_PROJECT_ROOT 或默认工作区）；请在下方输入本机绝对路径。
+              当前服务未授权可视化目录浏览（需配置 SIDERA_PROJECT_ROOT 或默认工作区）；请在下方输入本机绝对路径。
             </p>
           ) : browseResult ? (
             <div className="composer-dir-popover__browser">

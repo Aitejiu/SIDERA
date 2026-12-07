@@ -41,7 +41,7 @@ export interface MemoryEngineResolveOptions {
 
 /**
  * Resolve the exact installed engine without importing or starting it. The
- * package must live under the Workbench workspace root or this server's own
+ * package must live under the SIDERA workspace root or this server's own
  * node_modules; a bare global/NODE_PATH hit is not a product installation.
  */
 export function resolveMemoryEngine(options: MemoryEngineResolveOptions = {}): MemoryEngine {

@@ -358,7 +358,7 @@ async function probeStdio(
     const initialized = (await session.request(1, 'initialize', {
       protocolVersion: PROTOCOL_VERSION,
       capabilities: {},
-      clientInfo: { name: 'workbench-mcp-probe', version: '1.0.0' }
+      clientInfo: { name: 'sidera-mcp-probe', version: '1.0.0' }
     })) as Record<string, unknown> | undefined;
     session.notify('notifications/initialized');
     const tools: McpProbedTool[] = [];
@@ -507,7 +507,7 @@ async function probeHttp(
         params: {
           protocolVersion: PROTOCOL_VERSION,
           capabilities: {},
-          clientInfo: { name: 'workbench-mcp-probe', version: '1.0.0' }
+          clientInfo: { name: 'sidera-mcp-probe', version: '1.0.0' }
         }
       }),
       signal,

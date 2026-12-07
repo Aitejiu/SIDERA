@@ -1362,7 +1362,7 @@ describe('first-turn role switch', () => {
       }
     ];
     const executionSpy = vi.spyOn(chatApi, 'getExecution').mockResolvedValue({
-      contractVersion: 'workbench.v1',
+      contractVersion: 'sidera.v1',
       executionId,
       runtimeId: 'runtime-1',
       state: 'running',

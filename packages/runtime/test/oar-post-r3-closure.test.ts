@@ -113,7 +113,7 @@ describe('OAR-2 Post-R3 bounded closure (R3-01..R3-06 + R2-12 register parity)',
     const mcpResId = randomUUID();
     const mcpCredId = randomUUID();
     const validatedMcp = validateMcpDefinition({
-      format: 'workbench-mcp-v1',
+      format: 'sidera-mcp-v1',
       transport: 'http',
       url: 'https://mcp.example.invalid/rpc',
       headers: {
@@ -770,7 +770,7 @@ rl.on('close', () => process.exit(0));
 
     const mcpResId = randomUUID();
     const validatedMcp = validateMcpDefinition({
-      format: 'workbench-mcp-v1',
+      format: 'sidera-mcp-v1',
       transport: 'http',
       url: 'https://mcp.example.invalid/startup',
       enabled: true

@@ -5,7 +5,7 @@ import {
   RuntimeModuleError,
   type RuntimeModelInspection,
   type RuntimeModule
-} from '@workbench/runtime';
+} from '@sidera/runtime';
 import { registerRuntimeRoutes, runtimeErrorStatus } from '../src/routes/runtimes.js';
 import { ForegroundTerminalLoginHost } from '../src/login-host.js';
 
@@ -34,7 +34,7 @@ function appWithInspection(inspect: RuntimeModule['models']['inspect']) {
 }
 
 const snapshot: RuntimeModelInspection = {
-  contractVersion: 'workbench.v1',
+  contractVersion: 'sidera.v1',
   runtimeId: '11111111-1111-4111-8111-111111111111',
   checkedAt: '2026-11-18T00:00:00.000Z',
   status: 'observed',

@@ -48,7 +48,7 @@ function legacyRecord(
 
 function snapshot(overrides: Partial<ExecutionSnapshot> = {}): ExecutionSnapshot {
   return {
-    contractVersion: 'workbench.v1',
+    contractVersion: 'sidera.v1',
     executionId,
     runtimeId: 'runtime-1',
     state: 'succeeded',

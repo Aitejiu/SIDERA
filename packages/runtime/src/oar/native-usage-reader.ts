@@ -1827,7 +1827,7 @@ async function parseAntigravityTranscriptFile(
     if (parsed.source !== 'MODEL') return;
     if (parsed.status !== undefined && parsed.status !== 'DONE') return;
 
-    // Antigravity `input_tokens` excludes cached tokens; normalize to Workbench's strict
+    // Antigravity `input_tokens` excludes cached tokens; normalize to SIDERA strict
     // TokenTotals invariant: inputTokens = rawInput + cacheRead + cacheWrite.
     const rawInput = nonNegativeNumber(parsed.input_tokens);
     const rawCacheRead = nonNegativeNumber(parsed.cache_read_tokens);
@@ -1924,7 +1924,7 @@ async function readAntigravityHistoricalUsage(
       }
     }
 
-    // Filter to requested window & non-workbench sessions FIRST, then deduplicate across
+    // Filter to requested window & non-SIDERA sessions FIRST, then deduplicate across
     // brain directories so an out-of-window copy never suppresses an in-window sibling copy.
     for (let i = 0; i < fileRecords.length; i += 1) {
       const rec = fileRecords[i]!;

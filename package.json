@@ -1,12 +1,15 @@
 {
-  "name": "agent-workbench",
+  "name": "sidera",
   "version": "0.1.0",
   "private": true,
   "allowScripts": {
     "better-sqlite3@13.0.3": false
   },
   "type": "module",
-  "description": "Local agent workbench: reusable roles, runtime adapters, chats and a desktop web UI.",
+  "description": "SIDERA: local AI agent studio, runtime adapters, multi-session chats and desktop/web workspace.",
+  "bin": {
+    "sidera": "./apps/server/dist/main.js"
+  },
   "engines": {
     "node": ">=24.16.0"
   },
@@ -15,14 +18,14 @@
     "apps/*"
   ],
   "scripts": {
-    "build": "npm run build:backend && npm run build -w @workbench/web",
+    "build": "npm run build:backend && npm run build -w @sidera/web",
     "build:backend": "node packages/runtime/scripts/build-macos-process-observer.mjs --clean && tsc -b && node packages/runtime/scripts/build-macos-process-observer.mjs",
     "typecheck": "tsc -b && tsc -p apps/web/tsconfig.json --noEmit",
     "test": "vitest run",
     "test:watch": "vitest",
     "check:boundaries": "node scripts/check-boundaries.mjs",
     "check": "npm run typecheck && npm run check:boundaries && npm run test",
-    "dev": "npm run build:backend && concurrently -k -n build,server,web -c yellow,blue,magenta \"tsc -b --watch --preserveWatchOutput\" \"node --watch apps/server/dist/main.js\" \"npm run dev -w @workbench/web\"",
+    "dev": "npm run build:backend && concurrently -k -n build,server,web -c yellow,blue,magenta \"tsc -b --watch --preserveWatchOutput\" \"node --watch apps/server/dist/main.js\" \"npm run dev -w @sidera/web\"",
     "start": "node apps/server/dist/main.js"
   },
   "devDependencies": {

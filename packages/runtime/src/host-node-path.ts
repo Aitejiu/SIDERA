@@ -2,7 +2,7 @@ import path from 'node:path';
 
 /**
  * Desktop/service launches often have a minimal PATH that omits the Node
- * installation running Workbench. Official Node-based Codex launchers use
+ * installation running SIDERA. Official Node-based Codex launchers use
  * `#!/usr/bin/env node`, so the trusted host Node directory is the one launch
  * dependency we may add. This does not run a login shell or import the rest of
  * the terminal environment.

@@ -228,7 +228,7 @@ describe('W10 D1 draft recovery boundaries', () => {
       key: string,
       value: string
     ) {
-      if (key.startsWith('workbench.chat-pending.v1:')) {
+      if (key.startsWith('sidera.chat-pending.v1:')) {
         throw new DOMException('quota exceeded', 'QuotaExceededError');
       }
       return original.call(this, key, value);
@@ -329,7 +329,7 @@ describe('W10 D1 draft recovery boundaries', () => {
       key: string,
       value: string
     ) {
-      if (key.startsWith('workbench.chat-draft.v1:')) {
+      if (key.startsWith('sidera.chat-draft.v1:')) {
         throw new DOMException('denied', 'SecurityError');
       }
       return original.call(this, key, value);
@@ -365,7 +365,7 @@ describe('W10 D1 draft recovery boundaries', () => {
     expect(getPendingSubmission(chatValue.chatId)).toBeNull();
     expect(loadChatDraft(chatValue.chatId).text).toBe('被拒绝但保留');
     expect(
-      window.sessionStorage.getItem(`workbench.chat-draft.v1:${chatValue.chatId}`)
+      window.sessionStorage.getItem(`sidera.chat-draft.v1:${chatValue.chatId}`)
     ).toContain('被拒绝但保留');
   });
 
@@ -533,7 +533,7 @@ describe('W10 D1 draft recovery boundaries', () => {
       this: Storage,
       key: string
     ) {
-      if (key.startsWith('workbench.chat-pending.v1:')) {
+      if (key.startsWith('sidera.chat-pending.v1:')) {
         throw new DOMException('denied', 'SecurityError');
       }
       return original.call(this, key);
@@ -661,7 +661,7 @@ describe('W10 D1 draft recovery boundaries', () => {
       key: string,
       value: string
     ) {
-      if (key.startsWith('workbench.chat-draft.v1:')) {
+      if (key.startsWith('sidera.chat-draft.v1:')) {
         throw new DOMException('denied', 'SecurityError');
       }
       return original.call(this, key, value);
@@ -690,7 +690,7 @@ describe('W10 D1 draft recovery boundaries', () => {
     expect(screen.getByLabelText('给 恢复角色 发消息')).toHaveValue('original text later edit');
     expect(
       JSON.parse(
-        window.sessionStorage.getItem(`workbench.chat-draft.v1:${chatValue.chatId}`) ?? '{}'
+        window.sessionStorage.getItem(`sidera.chat-draft.v1:${chatValue.chatId}`) ?? '{}'
       ).text
     ).toBe('original text later edit');
   });
@@ -941,7 +941,7 @@ describe('W10 D1 draft recovery boundaries', () => {
   it('does not overwrite a stored newer draft when only the draft read is denied', async () => {
     const { ApiError } = await import('../src/shared/api/client.js');
     const chat = { ...chatValue, chatId: 'read-denied-final' } as ChatSummary;
-    const draftStorageKey = `workbench.chat-draft.v1:${chat.chatId}`;
+    const draftStorageKey = `sidera.chat-draft.v1:${chat.chatId}`;
     const refs = [{ relativePath: 'new.ts', lineStart: 1, lineEnd: 2 }];
     window.sessionStorage.setItem(
       draftStorageKey,
@@ -1033,7 +1033,7 @@ describe('W10 D1 draft recovery boundaries', () => {
       key: string,
       value: string
     ) {
-      if (key.startsWith('workbench.chat-draft.v1:')) {
+      if (key.startsWith('sidera.chat-draft.v1:')) {
         throw new DOMException('denied', 'SecurityError');
       }
       return original.call(this, key, value);
@@ -1076,7 +1076,7 @@ describe('W10 D1 draft recovery boundaries', () => {
     await user.click(screen.getByRole('button', { name: '核对原提交' }));
     await waitFor(() => expect(getPendingSubmission(chat.chatId)).toBeNull());
     expect(screen.getByLabelText('给 恢复角色 发消息')).toHaveValue('');
-    expect(window.sessionStorage.getItem(`workbench.chat-draft.v1:${chat.chatId}`)).toBeNull();
+    expect(window.sessionStorage.getItem(`sidera.chat-draft.v1:${chat.chatId}`)).toBeNull();
     expect(screen.getByText(/原提交已核对/)).toBeVisible();
   });
 
@@ -1114,7 +1114,7 @@ describe('W10 D1 draft recovery boundaries', () => {
     expect(loadChatDraft(chat.chatId).text).toBe('old snapshot');
     expect(
       JSON.parse(
-        window.sessionStorage.getItem(`workbench.chat-draft.v1:${chat.chatId}`) ?? '{}'
+        window.sessionStorage.getItem(`sidera.chat-draft.v1:${chat.chatId}`) ?? '{}'
       )
     ).toMatchObject({ text: 'old snapshot', revision: 2 });
   });
@@ -1122,7 +1122,7 @@ describe('W10 D1 draft recovery boundaries', () => {
   it('keeps a same-text live edit when storage recovery reveals an old pending id', async () => {
     const chat = { ...chatValue, chatId: 'recovery-invisible-pending' } as ChatSummary;
     window.sessionStorage.setItem(
-      `workbench.chat-pending.v1:${chat.chatId}`,
+      `sidera.chat-pending.v1:${chat.chatId}`,
       JSON.stringify({
         inputId: 'hidden-pending',
         snapshot: 'same text',
@@ -1204,11 +1204,11 @@ describe('W10 D1 draft recovery boundaries', () => {
   it('keeps the legacy no-identity equality path for already stored records', async () => {
     const chat = { ...chatValue, chatId: 'legacy-no-identity' } as ChatSummary;
     window.sessionStorage.setItem(
-      `workbench.chat-draft.v1:${chat.chatId}`,
+      `sidera.chat-draft.v1:${chat.chatId}`,
       JSON.stringify({ text: 'legacy text', revision: 3, projectRefs: [] })
     );
     window.sessionStorage.setItem(
-      `workbench.chat-pending.v1:${chat.chatId}`,
+      `sidera.chat-pending.v1:${chat.chatId}`,
       JSON.stringify({
         inputId: 'legacy-id',
         snapshot: 'legacy text',
@@ -1688,7 +1688,7 @@ describe('W10 D1 draft recovery boundaries', () => {
     const content = 'reloaded bytes';
     const expected = createHash('sha256').update(content).digest('hex');
     window.sessionStorage.setItem(
-      `workbench.chat-draft.v1:${reloadChat.chatId}`,
+      `sidera.chat-draft.v1:${reloadChat.chatId}`,
       JSON.stringify({
         text: '',
         revision: 2,
@@ -1747,7 +1747,7 @@ describe('W10 D1 draft recovery boundaries', () => {
     const content = 'retry digest race';
     const expected = createHash('sha256').update(content).digest('hex');
     window.sessionStorage.setItem(
-      `workbench.chat-draft.v1:${retryChat.chatId}`,
+      `sidera.chat-draft.v1:${retryChat.chatId}`,
       JSON.stringify({
         text: '',
         revision: 2,
@@ -1824,7 +1824,7 @@ describe('W10 D1 draft recovery boundaries', () => {
     const content = 'retry uploading race';
     const expected = createHash('sha256').update(content).digest('hex');
     window.sessionStorage.setItem(
-      `workbench.chat-draft.v1:${retryChat.chatId}`,
+      `sidera.chat-draft.v1:${retryChat.chatId}`,
       JSON.stringify({
         text: '',
         revision: 2,
@@ -1909,7 +1909,7 @@ describe('W10 D1 draft recovery boundaries', () => {
     const content = 'retry digest failure';
     const expected = createHash('sha256').update(content).digest('hex');
     window.sessionStorage.setItem(
-      `workbench.chat-draft.v1:${retryChat.chatId}`,
+      `sidera.chat-draft.v1:${retryChat.chatId}`,
       JSON.stringify({
         text: '',
         revision: 2,
@@ -2574,7 +2574,7 @@ describe('W10 D1 draft recovery boundaries', () => {
       key: string,
       value: string
     ) {
-      if (key.startsWith('workbench.chat-priority.v1:')) {
+      if (key.startsWith('sidera.chat-priority.v1:')) {
         throw new DOMException('quota', 'QuotaExceededError');
       }
       return original.call(this, key, value);
@@ -2760,7 +2760,7 @@ describe('W10 D1 draft recovery boundaries', () => {
       key: string,
       value: string
     ) {
-      if (key.startsWith('workbench.chat-priority.v1:')) {
+      if (key.startsWith('sidera.chat-priority.v1:')) {
         priorityWrites += 1;
         if (priorityWrites > 1) {
           throw new DOMException('quota', 'QuotaExceededError');
@@ -2810,7 +2810,7 @@ describe('W10 D1 draft recovery boundaries', () => {
       key: string,
       value: string
     ) {
-      if (key.startsWith('workbench.chat-priority.v1:')) {
+      if (key.startsWith('sidera.chat-priority.v1:')) {
         priorityWrites += 1;
         if (priorityWrites > 1) {
           throw new DOMException('quota', 'QuotaExceededError');
@@ -3187,7 +3187,7 @@ describe('W10 D1 draft recovery boundaries', () => {
       key: string,
       value: string
     ) {
-      if (key.startsWith('workbench.chat-priority.v1:')) {
+      if (key.startsWith('sidera.chat-priority.v1:')) {
         priorityWrites += 1;
         if (priorityWrites > 2) {
           throw new DOMException('quota', 'QuotaExceededError');

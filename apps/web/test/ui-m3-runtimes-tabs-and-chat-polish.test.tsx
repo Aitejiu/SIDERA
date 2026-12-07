@@ -189,7 +189,7 @@ const role: RoleSummary = {
 };
 
 const usage: RuntimeUsageSummaryWithRoles = {
-  contractVersion: 'workbench.v1',
+  contractVersion: 'sidera.v1',
   runtimeId,
   kind: 'opencode',
   days: 30,

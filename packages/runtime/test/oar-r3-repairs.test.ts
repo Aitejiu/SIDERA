@@ -263,7 +263,7 @@ rl.on('close', () => process.exit(0));
     const mcpCredId = randomUUID();
     const mcpSecretValue = 'Bearer super-secret-fifo-token-9999';
     const validatedMcp = validateMcpDefinition({
-      format: 'workbench-mcp-v1',
+      format: 'sidera-mcp-v1',
       transport: 'http',
       url: 'https://mcp.example.invalid/rpc',
       headers: {
@@ -1368,7 +1368,7 @@ process.stdin.resume();
 
     const mcpResId = randomUUID();
     const validatedMcp = validateMcpDefinition({
-      format: 'workbench-mcp-v1',
+      format: 'sidera-mcp-v1',
       transport: 'http',
       url: 'https://docs.example.invalid/mcp',
       enabled: true

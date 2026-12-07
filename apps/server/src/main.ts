@@ -1,3 +1,4 @@
+#!/usr/bin/env node
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -7,19 +8,19 @@ import type {
   OarRuntimeAdapter,
   RuntimeDiscoveryService,
   RuntimeNativeHistoricalUsageOptions
-} from '@workbench/runtime';
+} from '@sidera/runtime';
 
 import {
-  createWorkbenchApp,
+  createSideraApp,
   SERVICE_NAME,
   SERVICE_VERSION,
-  startWorkbenchStartupSync,
-  type WorkbenchApp
+  startSideraStartupSync,
+  type SideraApp
 } from './app.js';
 import { ForegroundTerminalLoginHost, type LoginHostLauncher } from './login-host.js';
 import { resolveServerConfig } from './config.js';
 
-export interface LaunchWorkbenchOptions {
+export interface LaunchSideraOptions {
   readonly dataDir: string;
   readonly host: string;
   readonly port: number;
@@ -28,9 +29,9 @@ export interface LaunchWorkbenchOptions {
   readonly showProjectRootsInComposer?: boolean;
   readonly logger?: FastifyServerOptions['logger'];
   readonly loginHost?: LoginHostLauncher;
-  /** Defaults to true in launchWorkbench (started non-blocking once listening). */
+  /** Defaults to true in launchSidera (started non-blocking once listening). */
   readonly autoSyncRuntimesOnStart?: boolean;
-  /** Defaults to enabled with os.homedir() / process.env in launchWorkbench. */
+  /** Defaults to enabled with os.homedir() / process.env in launchSidera. */
   readonly runtimeNativeHistoricalUsage?: RuntimeNativeHistoricalUsageOptions;
   readonly runtimeDiscovery?: RuntimeDiscoveryService;
   readonly runtimeOarAdapter?: OarRuntimeAdapter;
@@ -41,8 +42,8 @@ export interface LaunchWorkbenchOptions {
  * Create and bind the product server. If binding fails, the already acquired
  * database and service lock are released before the listen error is rethrown.
  */
-export async function launchWorkbench(options: LaunchWorkbenchOptions): Promise<WorkbenchApp> {
-  const workbench = await createWorkbenchApp({
+export async function launchSidera(options: LaunchSideraOptions): Promise<SideraApp> {
+  const workbench = await createSideraApp({
     dataDir: options.dataDir,
     ...(options.webDistDir === undefined ? {} : { webDistDir: options.webDistDir }),
     ...(options.projectRoots === undefined ? {} : { projectRoots: options.projectRoots }),
@@ -71,7 +72,7 @@ export async function launchWorkbench(options: LaunchWorkbenchOptions): Promise<
   try {
     await workbench.app.listen({ host: options.host, port: options.port });
     if (options.autoSyncRuntimesOnStart ?? true) {
-      startWorkbenchStartupSync(workbench);
+      startSideraStartupSync(workbench);
     }
     return workbench;
   } catch (error) {
@@ -89,7 +90,7 @@ export async function launchWorkbench(options: LaunchWorkbenchOptions): Promise<
 async function runCli(): Promise<void> {
   const config = resolveServerConfig();
   const loginHost = new ForegroundTerminalLoginHost();
-  const workbench = await launchWorkbench({
+  const workbench = await launchSidera({
     dataDir: config.dataDir,
     host: config.host,
     port: config.port,
@@ -97,7 +98,7 @@ async function runCli(): Promise<void> {
     projectRoots: config.projectRoots,
     showProjectRootsInComposer: config.showProjectRootsInComposer,
     loginHost,
-    logger: { level: process.env.WORKBENCH_LOG_LEVEL ?? 'info' }
+    logger: { level: process.env.SIDERA_LOG_LEVEL ?? 'info' }
   });
 
   let closing = false;
@@ -133,7 +134,7 @@ async function runCli(): Promise<void> {
       dataDir: config.dataDir,
       url: `http://${config.host}:${config.port}`
     },
-    'agent workbench listening'
+    'sidera listening'
   );
 }
 

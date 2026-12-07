@@ -9,7 +9,7 @@ import {
   type ResourcePackageInput,
   type RoleDraft,
   type RuntimeConfigDraft
-} from '@workbench/catalog';
+} from '@sidera/catalog';
 
 function bodyObject(body: unknown): Record<string, unknown> {
   if (typeof body !== 'object' || body === null || Array.isArray(body)) {

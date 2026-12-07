@@ -6,8 +6,8 @@ import {
   type SecretStore
 } from './contracts.js';
 
-export const KEYCHAIN_SERVICE = 'agent-workbench.credentials';
-export const KEYCHAIN_NAMESPACE = 'workbench.v1';
+export const KEYCHAIN_SERVICE = 'sidera.credentials';
+export const KEYCHAIN_NAMESPACE = 'sidera.v1';
 const LINUX_SECRET_SERVICE_OPTIONS = { linux: { store: 'secret-service' } } as const;
 
 function assertPlatform(

@@ -4,13 +4,13 @@ import path from 'node:path';
 
 import { afterEach, describe, expect, it } from 'vitest';
 
-import type { CredentialRef, SecretStore } from '@workbench/catalog';
+import type { CredentialRef, SecretStore } from '@sidera/catalog';
 
-import { createWorkbenchApp, type WorkbenchApp } from '../src/app.js';
+import { createSideraApp, type SideraApp } from '../src/app.js';
 
 const RUNTIME_ID = '00000000-0000-4000-8000-0000000000bb';
 const temporaryDirectories: string[] = [];
-const openApps: WorkbenchApp[] = [];
+const openApps: SideraApp[] = [];
 
 class FakeSecretStore implements SecretStore {
   readonly values = new Map<string, string>();
@@ -53,8 +53,8 @@ async function createApp(
       }
     }
   ]
-): Promise<WorkbenchApp> {
-  const app = await createWorkbenchApp({ dataDir, catalogSecretStore: secretStore, runtimeAdapters });
+): Promise<SideraApp> {
+  const app = await createSideraApp({ dataDir, catalogSecretStore: secretStore, runtimeAdapters });
   openApps.push(app);
   return app;
 }
@@ -65,7 +65,7 @@ interface InjectOptions {
 }
 
 function inject(
-  workbench: WorkbenchApp,
+  workbench: SideraApp,
   method: 'GET' | 'POST' | 'PATCH' | 'PUT',
   url: string,
   options: InjectOptions = {}
@@ -124,7 +124,7 @@ describe('catalog HTTP API', () => {
         payload: {
           expectedRevision: skill.revision,
           package: {
-            format: 'workbench-skill-v1',
+            format: 'sidera-skill-v1',
             files: [
               {
                 path: 'SKILL.md',
@@ -139,7 +139,7 @@ describe('catalog HTTP API', () => {
     expect(packageResponse.statusCode).toBe(200);
     const savedSkill = packageResponse.json().data;
     expect(savedSkill.runnable).toBe(true);
-    expect(savedSkill.package.format).toBe('workbench-skill-v1');
+    expect(savedSkill.package.format).toBe('sidera-skill-v1');
     expect(JSON.stringify(savedSkill)).not.toContain('Probe skill.');
     const readPackage = await inject(
       workbench,
@@ -417,7 +417,7 @@ describe('catalog HTTP API', () => {
   it('does not write raw secrets into request logs', async () => {
     const logs: string[] = [];
     const store = new FakeSecretStore();
-    const workbench = await createWorkbenchApp({
+    const workbench = await createSideraApp({
       dataDir: temporaryDirectory(),
       catalogSecretStore: store,
       logger: { level: 'info', stream: { write: (line: string) => logs.push(line) } }
@@ -494,7 +494,7 @@ describe('catalog HTTP API', () => {
         expectedRevision: 1,
         roleId: owner.json().data.roleId,
         package: {
-          format: 'workbench-skill-v1',
+          format: 'sidera-skill-v1',
           files: [
             {
               path: 'SKILL.md',
@@ -535,7 +535,7 @@ describe('catalog HTTP API', () => {
         payload: {
           expectedRevision: 1,
           package: {
-            format: 'workbench-skill-v1',
+            format: 'sidera-skill-v1',
             files: [
               {
                 path: 'SKILL.md',

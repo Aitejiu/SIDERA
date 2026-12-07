@@ -1,6 +1,6 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 
-import type { ChatModule } from '@workbench/chat';
+import type { ChatModule } from '@sidera/chat';
 
 import { isLoopbackPeer, localRequestBoundaryError } from '../config.js';
 import {

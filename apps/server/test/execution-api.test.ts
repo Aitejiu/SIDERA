@@ -5,7 +5,7 @@ import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 
 import {
-  WORKBENCH_CONTRACT_VERSION,
+  SIDERA_CONTRACT_VERSION,
   type ApprovalReply,
   type ExecutionEventPage,
   type ExecutionRecoveryReceipt,
@@ -17,16 +17,16 @@ import {
   type RuntimeExecutionRequest,
   type StopReceipt,
   type Uuid
-} from '@workbench/runtime';
+} from '@sidera/runtime';
 
-import { createWorkbenchApp, type WorkbenchApp } from '../src/app.js';
-import { createWorkbenchModules } from '../src/composition.js';
+import { createSideraApp, type SideraApp } from '../src/app.js';
+import { createSideraModules } from '../src/composition.js';
 
 const runtimeId = '11111111-1111-4111-8111-111111111111';
 const executionId = '22222222-2222-4222-8222-222222222222';
 const requestId = 'perm-api';
 const temporaryDirectories: string[] = [];
-const openApps: WorkbenchApp[] = [];
+const openApps: SideraApp[] = [];
 
 class FakeGateway implements RuntimeExecutionGateway {
   readonly calls: string[] = [];
@@ -37,7 +37,7 @@ class FakeGateway implements RuntimeExecutionGateway {
     this.calls.push('start');
     this.lastStart = request;
     return {
-      contractVersion: WORKBENCH_CONTRACT_VERSION,
+      contractVersion: SIDERA_CONTRACT_VERSION,
       operationId: request.operationId,
       status: 'accepted',
       executionId,
@@ -48,7 +48,7 @@ class FakeGateway implements RuntimeExecutionGateway {
   async getOperation(operationId: Uuid): Promise<ExecutionStartReceipt> {
     this.calls.push('getOperation');
     return {
-      contractVersion: WORKBENCH_CONTRACT_VERSION,
+      contractVersion: SIDERA_CONTRACT_VERSION,
       operationId,
       status: 'accepted',
       executionId,
@@ -66,7 +66,7 @@ class FakeGateway implements RuntimeExecutionGateway {
     return {
       events: [
         {
-          contractVersion: WORKBENCH_CONTRACT_VERSION,
+          contractVersion: SIDERA_CONTRACT_VERSION,
           executionId,
           sequence: afterSequence + 1,
           kind: 'status',
@@ -100,7 +100,7 @@ class FakeGateway implements RuntimeExecutionGateway {
   ): Promise<ExecutionRecoveryReceipt> {
     this.calls.push(`recover:${id}:${request.operationId}:${request.intent}`);
     return {
-      contractVersion: WORKBENCH_CONTRACT_VERSION,
+      contractVersion: SIDERA_CONTRACT_VERSION,
       operationId: request.operationId,
       executionId: id,
       status: 'resolved',
@@ -123,7 +123,7 @@ class FakeGateway implements RuntimeExecutionGateway {
 
   snapshot(): ExecutionSnapshot {
     return {
-      contractVersion: WORKBENCH_CONTRACT_VERSION,
+      contractVersion: SIDERA_CONTRACT_VERSION,
       executionId,
       runtimeId,
       state: 'running',
@@ -134,19 +134,19 @@ class FakeGateway implements RuntimeExecutionGateway {
   }
 }
 
-async function app(gateway: FakeGateway): Promise<WorkbenchApp> {
+async function app(gateway: FakeGateway): Promise<SideraApp> {
   const directory = mkdtempSync(path.join(os.tmpdir(), 'workbench-execution-api-'));
   temporaryDirectories.push(directory);
-  const workbench = await createWorkbenchApp({
+  const workbench = await createSideraApp({
     dataDir: directory,
-    modules: createWorkbenchModules({ runtimeExecutionGateway: gateway })
+    modules: createSideraModules({ runtimeExecutionGateway: gateway })
   });
   openApps.push(workbench);
   return workbench;
 }
 
 function inject(
-  workbench: WorkbenchApp,
+  workbench: SideraApp,
   method: 'GET' | 'POST',
   url: string,
   payload?: unknown

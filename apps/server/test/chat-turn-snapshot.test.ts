@@ -13,8 +13,8 @@ import {
   type ChatModule,
   type ChatRuntimePort,
   type ChatService
-} from '@workbench/chat';
-import type { ExecutionTurnSnapshot } from '@workbench/runtime';
+} from '@sidera/chat';
+import type { ExecutionTurnSnapshot } from '@sidera/runtime';
 
 import { registerChatRoutes, sendChatError } from '../src/routes/chats.js';
 import { openDatabase } from '../src/storage/database.js';

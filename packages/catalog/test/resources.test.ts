@@ -87,7 +87,7 @@ function makeService(
 
 function skillPackage(name = 'probe-skill') {
   return {
-    format: 'workbench-skill-v1' as const,
+    format: 'sidera-skill-v1' as const,
     files: [
       {
         path: 'SKILL.md',
@@ -103,7 +103,7 @@ function mcpDefinition(
   enabled = true
 ) {
   return {
-    format: 'workbench-mcp-v1' as const,
+    format: 'sidera-mcp-v1' as const,
     transport: 'stdio' as const,
     enabled,
     command: ['/usr/bin/node', 'server.mjs'],
@@ -148,7 +148,7 @@ describe('resource packages', () => {
     );
     expect(saved.revision).toBe(2);
     expect(saved.runnable).toBe(true);
-    expect(saved.package).toMatchObject({ format: 'workbench-skill-v1', root: 'SKILL.md' });
+    expect(saved.package).toMatchObject({ format: 'sidera-skill-v1', root: 'SKILL.md' });
     expect(JSON.stringify(saved)).not.toContain('Read references/checklist.md.');
     const read = await service.readResourcePackage(
       { resourceId: skill.resourceId, revision: saved.revision },
@@ -218,7 +218,7 @@ describe('resource packages', () => {
         skill.revision,
         { actor: 'local-owner', action: 'manage' },
         {
-          format: 'workbench-skill-v1',
+          format: 'sidera-skill-v1',
           files: [{ path: '../SKILL.md', encoding: 'utf8', content: 'x' }]
         }
       )
@@ -453,7 +453,7 @@ describe('MCP definitions and credential usage', () => {
       { actor: 'local-owner', action: 'manage' },
       mcpDefinition(credential.credentialId)
     );
-    expect(saved.package).toMatchObject({ format: 'workbench-mcp-v1', transport: 'stdio' });
+    expect(saved.package).toMatchObject({ format: 'sidera-mcp-v1', transport: 'stdio' });
     expect(JSON.stringify(saved)).not.toContain('server.mjs');
     expect(JSON.stringify(saved)).not.toContain('synthetic-mcp-secret');
     const readDefinition = await service.readResourcePackage(

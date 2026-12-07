@@ -1,5 +1,5 @@
 {
-  "name": "@workbench/chat",
+  "name": "@sidera/chat",
   "version": "0.1.0",
   "private": true,
   "type": "module",
@@ -15,8 +15,8 @@
     "dist"
   ],
   "dependencies": {
-    "@workbench/catalog": "0.1.0",
-    "@workbench/runtime": "0.1.0"
+    "@sidera/catalog": "0.1.0",
+    "@sidera/runtime": "0.1.0"
   },
   "scripts": {
     "build": "tsc -b",

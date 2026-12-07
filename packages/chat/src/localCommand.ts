@@ -20,7 +20,7 @@ function object(value: unknown): Record<string, unknown> | undefined {
 }
 
 /**
- * Parse only Workbench-local commands. The token boundaries are intentionally
+ * Parse only SIDERA-local commands. The token boundaries are intentionally
  * separate from `/cd`; this parser never resolves, expands or executes text.
  */
 export function parseLocalCommand(text: string): ParsedLocalCommand {
@@ -93,7 +93,7 @@ export function parseLocalCommandReceipt(
   const data = object(rawRecord.data);
   if (
     data === undefined ||
-    data.schema !== 'workbench.chat-local-command.v1' ||
+    data.schema !== 'sidera.chat-local-command.v1' ||
     data.commandId !== receipt.commandId ||
     data.command !== receipt.command ||
     object(data.result) === undefined

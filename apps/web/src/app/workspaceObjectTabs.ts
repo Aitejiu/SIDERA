@@ -14,7 +14,7 @@ export interface ObjectTabsState {
 }
 
 export const OBJECT_TABS_SCHEMA_VERSION = 2;
-export const OBJECT_TABS_STORAGE_KEY = 'workbench.workspace-tabs.v2';
+export const OBJECT_TABS_STORAGE_KEY = 'sidera.workspace-tabs.v2';
 
 export function objectTabKey(kind: ObjectKind, id: string): string {
   return `${kind}:${id}`;

@@ -12,7 +12,9 @@
     <script>
       (() => {
         try {
-          const raw = window.localStorage.getItem('workbench.layout-prefs.v1');
+          const raw =
+            window.localStorage.getItem('sidera.layout-prefs.v1') ??
+            window.localStorage.getItem('workbench.layout-prefs.v1');
           let theme = 'light';
           if (raw) {
             const parsed = JSON.parse(raw);
@@ -37,7 +39,7 @@
         }
       })();
     </script>
-    <title>Agent Workbench</title>
+    <title>SIDERA</title>
   </head>
   <body>
     <div id="root"></div>

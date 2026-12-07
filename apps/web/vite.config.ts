@@ -16,20 +16,20 @@ function normalizeProxyHost(rawHost: string | undefined): string {
 }
 
 /**
- * The dev proxy must follow the same WORKBENCH_PORT/WORKBENCH_HOST values as
+ * The dev proxy must follow the same SIDERA_PORT/SIDERA_HOST values as
  * the server. Wildcard binds are normalized to loopback and IPv6 literals are
  * bracketed exactly once for use in a URL.
  */
 export function resolveDevProxyTarget(env: NodeJS.ProcessEnv = process.env): string {
-  const rawPort = env.WORKBENCH_PORT?.trim();
+  const rawPort = env.SIDERA_PORT?.trim();
   const port = rawPort === undefined || rawPort === '' ? DEFAULT_BACKEND_PORT : Number(rawPort);
   if (!Number.isInteger(port) || port < 1 || port > 65_535) {
     throw new Error(
-      `WORKBENCH_PORT must be an integer between 1 and 65535 for the Vite proxy, received '${rawPort}'.`
+      `SIDERA_PORT must be an integer between 1 and 65535 for the Vite proxy, received '${rawPort}'.`
     );
   }
 
-  return `http://${normalizeProxyHost(env.WORKBENCH_HOST)}:${port}`;
+  return `http://${normalizeProxyHost(env.SIDERA_HOST)}:${port}`;
 }
 
 export default defineConfig(() => ({

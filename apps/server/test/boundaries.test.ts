@@ -36,11 +36,11 @@ function createFixture(options: FixtureOptions = {}): string {
   );
 
   const modules = [
-    ['packages/runtime', '@workbench/runtime'],
-    ['packages/catalog', '@workbench/catalog'],
-    ['packages/chat', '@workbench/chat'],
-    ['apps/server', '@workbench/server'],
-    ['apps/web', '@workbench/web']
+    ['packages/runtime', '@sidera/runtime'],
+    ['packages/catalog', '@sidera/catalog'],
+    ['packages/chat', '@sidera/chat'],
+    ['apps/server', '@sidera/server'],
+    ['apps/web', '@sidera/web']
   ] as const;
 
   for (const [directory, name] of modules) {
@@ -138,7 +138,7 @@ describe('boundary checker', () => {
   it('rejects a cross-module dependency that the rules forbid', () => {
     const result = runBoundaryCheck(
       createFixture({
-        catalogIndex: "import '@workbench/chat';\nexport const catalogValue = 1;\n"
+        catalogIndex: "import '@sidera/chat';\nexport const catalogValue = 1;\n"
       })
     );
     expect(result.status).toBe(1);
@@ -165,10 +165,21 @@ describe('boundary checker', () => {
     expect(result.stderr).toContain("cannot resolve './missing.js'");
   });
 
+  it('rejects the retired package scope in source', () => {
+    const retiredImport = `import '@${'workbench'}/runtime';\nexport const catalogValue = 1;\n`;
+    const result = runBoundaryCheck(
+      createFixture({
+        catalogIndex: retiredImport
+      })
+    );
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain('imports the retired package scope');
+  });
+
   it('rejects deep package imports and cross-repository file dependencies', () => {
     const deepImport = runBoundaryCheck(
       createFixture({
-        catalogIndex: "import '@workbench/runtime/internal';\nexport const catalogValue = 1;\n"
+        catalogIndex: "import '@sidera/runtime/internal';\nexport const catalogValue = 1;\n"
       })
     );
     expect(deepImport.status).toBe(1);
