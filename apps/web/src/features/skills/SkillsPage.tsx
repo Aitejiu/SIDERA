@@ -289,9 +289,9 @@ export function SkillsPage({
       ) : null}
       {actionError !== null ? <ErrorNotice message={actionError} /> : null}
 
-      {selected.size > 0 ? (
+      {selectedSkills.length > 0 ? (
         <div className="skills-batch-bar" role="status">
-          <span>已选 {selected.size} 项</span>
+          <span>已选 {selectedSkills.length} 项</span>
           {scope === 'current' ? (
             <button
               type="button"

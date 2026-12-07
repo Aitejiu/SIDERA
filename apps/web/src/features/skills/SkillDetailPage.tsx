@@ -450,16 +450,18 @@ export function SkillDetailPage({
         setImportError(null);
       }
       if (wroteBackend) propsRef.current.onChanged();
-      if (filesDiffer(filesRef.current, savedRef.current.files)) {
-        const pendingDraft = readDraft<SkillPackageDraft>(key);
-        writeDraft(key, {
-          files: filesRef.current,
-          activePath: pendingDraft?.activePath ?? activePath,
-          baseRevision: skillRef.current?.revision ?? latest.revision,
-          dirty: true
-        } satisfies SkillPackageDraft);
-      } else {
-        clearDraft(key);
+      if (!packageReadBlocked) {
+        if (filesDiffer(filesRef.current, savedRef.current.files)) {
+          const pendingDraft = readDraft<SkillPackageDraft>(key);
+          writeDraft(key, {
+            files: filesRef.current,
+            activePath: pendingDraft?.activePath ?? activePath,
+            baseRevision: skillRef.current?.revision ?? latest.revision,
+            dirty: true
+          } satisfies SkillPackageDraft);
+        } else {
+          clearDraft(key);
+        }
       }
     } catch (error) {
       failed = true;
@@ -468,7 +470,9 @@ export function SkillDetailPage({
         setSaveState('error');
         setSaveError(message);
       }
-      writeCurrentDraft(filesRef.current);
+      if (!packageReadBlocked && filesDiffer(filesRef.current, savedRef.current.files)) {
+        writeCurrentDraft(filesRef.current);
+      }
       if (wroteBackend) propsRef.current.onChanged();
     } finally {
       savingRef.current = false;
@@ -958,7 +962,8 @@ export function SkillDetailPage({
       ) : null}
       {importError !== null ? <ErrorNotice message={importError} /> : null}
 
-      <div hidden={view !== 'overview'} className="skill-overview">
+      {view === 'overview' ? (
+        <div className="skill-overview">
         <div className="skill-overview__fields">
           <label className="field">
             <span>技能名称</span>
@@ -995,7 +1000,7 @@ export function SkillDetailPage({
               <button
                 type="button"
                 aria-pressed={fileMode === 'preview'}
-                disabled={isPackageBlocked || skill.archived}
+                disabled={isPackageBlocked}
                 onClick={() => setFileMode('preview')}
               >
                 预览
@@ -1003,7 +1008,7 @@ export function SkillDetailPage({
               <button
                 type="button"
                 aria-pressed={fileMode === 'raw'}
-                disabled={isPackageBlocked || skill.archived}
+                disabled={isPackageBlocked}
                 onClick={() => setFileMode('raw')}
               >
                 源码编辑
@@ -1062,9 +1067,9 @@ export function SkillDetailPage({
             )}
           </div>
         </section>
-      </div>
-
-      <div hidden={view !== 'files'} className="skill-files">
+        </div>
+      ) : (
+        <div className="skill-files">
         {isPackageBlocked ? (
           <ErrorNotice
             message={packageFailure?.message ?? '文件包暂时无法读取。'}
@@ -1259,6 +1264,7 @@ export function SkillDetailPage({
           </>
         )}
       </div>
+      )}
 
       <input
         ref={importInput}

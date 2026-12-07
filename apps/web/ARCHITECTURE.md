@@ -238,3 +238,9 @@ While read-only (`isController === false`), zero write or resize requests are se
 - `SkillDetailPage` treats any non-`missing` package-read failure as a hard read gate: overview and files tabs show the retry error, `saveSkillPackage` is skipped, drafts are neither restored nor auto-saved, and the failure is cleared only by an actual successful package write. Metadata-only saves keep the failure.
 - Autosave keeps a newer draft when frontmatter is invalid or an edit races an in-flight save, rebases it to the new revision, calls `onChanged()` only after a real backend write, and flushes pending 700ms debounce work on input blur, back, and unmount (state updates stay mounted-guarded so post-unmount writes still clear drafts and refresh the directory).
 - Host sync fills `name`/`description` controlled fields; sync failures stay in the local error notice. Assignment only lists roles allowed by resource ownership; archived skills expose no assign entry; single-row archive removes its selection.
+
+### NCS-M1 R3 closure
+
+- `SkillDetailPage` renders `概览与指令` and `文件包` as mutually exclusive panels (plus `[hidden]{display:none}` safety CSS), so `?view=files` shows the file tree on first paint with no overview leakage.
+- While a non-`missing` package read is blocked, autosave metadata may still write, but `persist()` never reads, overwrites, or clears `objectDrafts`; draft writes require an unblocked read and actual file differences.
+- `SkillsPage` derives the batch bar strictly from `selectedSkills` (the current scope), so an external archive/removal hides the bar instead of exposing a zero-resource assignment dialog.

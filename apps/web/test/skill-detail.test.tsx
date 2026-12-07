@@ -593,4 +593,85 @@ describe('Skill detail studio', () => {
     ).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: '归档' })).not.toBeInTheDocument();
   });
+
+  it('restores the real multi-file package after a blocked read and failed metadata save', async () => {
+    const user = userEvent.setup();
+    api.getSkillPackage
+      .mockRejectedValueOnce(
+        new ApiError(503, 'resource_store_unavailable', '资源存储不可用。')
+      )
+      .mockResolvedValue(packageRead);
+    api.updateResource.mockRejectedValueOnce(
+      new ApiError(503, 'resource_store_unavailable', '资源存储不可用。')
+    );
+    renderPage({ roles: [] });
+    await screen.findByRole('heading', { name: '合成技能' });
+    expect(screen.getAllByText('资源存储不可用。').length).toBeGreaterThan(0);
+    fireEvent.change(screen.getByRole('textbox', { name: '技能名称' }), {
+      target: { value: '改名失败' }
+    });
+    await waitFor(() => expect(api.updateResource).toHaveBeenCalledTimes(1));
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(readDraft(draftKey('skill', skillId, 'package'))).toBeUndefined();
+
+    await user.click(screen.getByRole('button', { name: '重新读取' }));
+    await waitFor(() => expect(api.getSkillPackage).toHaveBeenCalledTimes(2));
+    await waitFor(() =>
+      expect(screen.getByRole('tab', { name: /文件包/ })).toHaveTextContent('3')
+    );
+    expect(api.saveSkillPackage).not.toHaveBeenCalled();
+    expect(readDraft(draftKey('skill', skillId, 'package'))).toBeUndefined();
+    await user.click(screen.getByRole('tab', { name: /文件包/ }));
+    expect(screen.getByRole('button', { name: 'run.sh' })).toBeVisible();
+    expect(screen.getByRole('button', { name: 'logo.bin' })).toBeVisible();
+  });
+
+  it('preserves an existing file draft when a blocked read allows a metadata save', async () => {
+    const user = userEvent.setup();
+    const draftContent = `${skillText}Preserved draft\n`;
+    writeDraft(draftKey('skill', skillId, 'package'), {
+      files: [
+        {
+          path: 'SKILL.md',
+          encoding: 'utf8',
+          content: draftContent,
+          size: encoder.encode(draftContent).length,
+          editable: true
+        }
+      ],
+      activePath: 'SKILL.md',
+      baseRevision: 3,
+      dirty: true
+    } satisfies SkillPackageDraft);
+    api.getSkillPackage.mockRejectedValue(
+      new ApiError(503, 'resource_store_unavailable', '资源存储不可用。')
+    );
+    renderPage({ roles: [] });
+    await screen.findByRole('heading', { name: '合成技能' });
+    fireEvent.change(screen.getByRole('textbox', { name: '技能名称' }), {
+      target: { value: '只改名称' }
+    });
+    await waitFor(() => expect(api.updateResource).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(screen.getByText('✓ 已保存')).toBeVisible());
+    const draft = readDraft<SkillPackageDraft>(draftKey('skill', skillId, 'package'));
+    expect(draft?.baseRevision).toBe(3);
+    expect(draft?.files[0]?.content).toBe(draftContent);
+    expect(api.saveSkillPackage).not.toHaveBeenCalled();
+  });
+
+  it('renders only the selected overview or files panel', async () => {
+    const user = userEvent.setup();
+    window.history.replaceState({}, '', `/skills/${skillId}?view=files`);
+    renderPage({ roles: [] });
+    await screen.findByRole('tab', { name: /文件包/ });
+    expect(screen.getByRole('tab', { name: /文件包/ })).toHaveAttribute(
+      'aria-selected',
+      'true'
+    );
+    expect(screen.getByRole('tree', { name: '技能包文件树' })).toBeVisible();
+    expect(screen.queryByRole('textbox', { name: '技能名称' })).not.toBeInTheDocument();
+    await user.click(screen.getByRole('tab', { name: '概览与指令' }));
+    expect(screen.getByRole('textbox', { name: '技能名称' })).toBeVisible();
+    expect(screen.queryByRole('tree', { name: '技能包文件树' })).not.toBeInTheDocument();
+  });
 });

@@ -180,6 +180,28 @@ describe('Skills directory', () => {
     expect(screen.getByText('还没有已归档技能')).toBeVisible();
   });
 
+  it('hides the batch bar when refreshed resources remove the selected skill', async () => {
+    const user = userEvent.setup();
+    const base = {
+      roles: [role],
+      loading: false,
+      error: null,
+      onRetry: () => undefined,
+      onOpenSkill: () => undefined,
+      onChanged: () => undefined
+    };
+    const { rerender } = render(
+      <SkillsPage {...base} resources={[shared, roleMissing]} />
+    );
+    await user.click(screen.getByRole('checkbox', { name: '选择 共享技能' }));
+    expect(screen.getByText('已选 1 项')).toBeVisible();
+    rerender(<SkillsPage {...base} resources={[roleMissing]} />);
+    expect(screen.queryByText('已选 1 项')).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: '批量分配给智能体' })
+    ).not.toBeInTheDocument();
+  });
+
   it('shows mounted agents and saves assignments through the shared dialog', async () => {
     const user = userEvent.setup();
     const mountedRole: RoleSummary = {
