@@ -4,7 +4,8 @@ export type WorkbenchTheme = 'light' | 'dark' | 'system';
 export type WorkbenchFrameStyle = 'flush' | 'islands';
 export type WorkbenchChatWidth = 'standard' | 'wide' | 'full';
 export type WorkbenchSidebarGrouping = 'by-project' | 'by-agent' | 'recent';
-export type WorkbenchRightPanelLayout = 'tabs' | 'split-terminal';
+/** Only the tabbed workspace panel remains after the terminal entry point was retired. */
+export type WorkbenchRightPanelLayout = 'tabs';
 
 export interface WorkbenchLayoutPrefs {
   readonly theme: WorkbenchTheme;
@@ -16,7 +17,6 @@ export interface WorkbenchLayoutPrefs {
   readonly leftSidebarWidth: number;
   readonly rightPanelWidth: number;
   readonly rightPanelLayout: WorkbenchRightPanelLayout;
-  readonly rightTerminalRatio: number;
 }
 
 export const WORKBENCH_LAYOUT_PREFS_STORAGE_KEY = 'workbench.layout-prefs.v1';
@@ -34,10 +34,6 @@ export const RIGHT_PANEL_WIDTH_MIN = 260;
 export const RIGHT_PANEL_WIDTH_MAX = 560;
 export const RIGHT_PANEL_WIDTH_DEFAULT = 324;
 
-export const RIGHT_TERMINAL_RATIO_MIN = 0.25;
-export const RIGHT_TERMINAL_RATIO_MAX = 0.75;
-export const RIGHT_TERMINAL_RATIO_DEFAULT = 0.42;
-
 export const MIN_CENTER_STAGE_WIDTH = 380;
 
 export const DEFAULT_WORKBENCH_LAYOUT_PREFS: WorkbenchLayoutPrefs = Object.freeze({
@@ -49,8 +45,7 @@ export const DEFAULT_WORKBENCH_LAYOUT_PREFS: WorkbenchLayoutPrefs = Object.freez
   leftSidebarOpen: true,
   leftSidebarWidth: LEFT_SIDEBAR_WIDTH_DEFAULT,
   rightPanelWidth: RIGHT_PANEL_WIDTH_DEFAULT,
-  rightPanelLayout: 'tabs',
-  rightTerminalRatio: RIGHT_TERMINAL_RATIO_DEFAULT
+  rightPanelLayout: 'tabs'
 });
 
 const THEMES: ReadonlySet<string> = new Set(['light', 'dark', 'system']);
@@ -61,17 +56,10 @@ const SIDEBAR_GROUPINGS: ReadonlySet<string> = new Set([
   'by-agent',
   'recent'
 ]);
-const RIGHT_PANEL_LAYOUTS: ReadonlySet<string> = new Set(['tabs', 'split-terminal']);
 
 function clampInteger(value: unknown, min: number, max: number, fallback: number): number {
   if (typeof value !== 'number' || !Number.isFinite(value)) return fallback;
   return Math.min(max, Math.max(min, Math.round(value)));
-}
-
-function clampRatio(value: unknown, min: number, max: number, fallback: number): number {
-  if (typeof value !== 'number' || !Number.isFinite(value)) return fallback;
-  const clamped = Math.min(max, Math.max(min, value));
-  return Math.round(clamped * 100) / 100;
 }
 
 export interface ResolveWorkbenchWidthsInput {
@@ -250,17 +238,8 @@ export function normalizeWorkbenchLayoutPrefs(raw: unknown): WorkbenchLayoutPref
     RIGHT_PANEL_WIDTH_MAX,
     RIGHT_PANEL_WIDTH_DEFAULT
   );
-  const rightPanelLayout =
-    typeof record.rightPanelLayout === 'string' && RIGHT_PANEL_LAYOUTS.has(record.rightPanelLayout)
-      ? (record.rightPanelLayout as WorkbenchRightPanelLayout)
-      : DEFAULT_WORKBENCH_LAYOUT_PREFS.rightPanelLayout;
-  const rightTerminalRatio = clampRatio(
-    record.rightTerminalRatio,
-    RIGHT_TERMINAL_RATIO_MIN,
-    RIGHT_TERMINAL_RATIO_MAX,
-    RIGHT_TERMINAL_RATIO_DEFAULT
-  );
-
+  // Older builds could store 'split-terminal'; the split pane is gone, so every
+  // legacy value collapses to the single remaining tabbed layout.
   return {
     theme,
     frameStyle,
@@ -270,8 +249,7 @@ export function normalizeWorkbenchLayoutPrefs(raw: unknown): WorkbenchLayoutPref
     leftSidebarOpen,
     leftSidebarWidth,
     rightPanelWidth,
-    rightPanelLayout,
-    rightTerminalRatio
+    rightPanelLayout: 'tabs'
   };
 }
 
@@ -358,7 +336,6 @@ export function applyWorkbenchLayoutPrefsToDocument(
     `${effectiveWidths?.rightWidth ?? prefs.rightPanelWidth}px`
   );
   root.style.setProperty('--chat-measure-max', resolveChatMeasureMax(prefs.chatWidth));
-  root.style.setProperty('--right-terminal-ratio', `${prefs.rightTerminalRatio}`);
 
   const colorSchemeMeta = targetDoc.querySelector<HTMLMetaElement>('meta[name="color-scheme"]');
   if (colorSchemeMeta) {

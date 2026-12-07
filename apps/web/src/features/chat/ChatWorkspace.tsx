@@ -62,9 +62,7 @@ import { PaneResizeHandle } from '../../app/PaneResizeHandle.js';
 import {
   RIGHT_PANEL_WIDTH_DEFAULT,
   RIGHT_PANEL_WIDTH_MAX,
-  RIGHT_PANEL_WIDTH_MIN,
-  RIGHT_TERMINAL_RATIO_DEFAULT,
-  type WorkbenchRightPanelLayout
+  RIGHT_PANEL_WIDTH_MIN
 } from '../../app/workbenchLayoutPrefs.js';
 import { formatDirectoryCommand } from './directorySuggestions.js';
 import {
@@ -223,7 +221,6 @@ import type {
   RuntimeInstallation,
   RuntimeNativeStatus
 } from './types.js';
-import type { InteractiveTerminalSnapshot } from '../terminals/types.js';
 import { RuntimeBrandIcon } from '../runtimes/RuntimeBrandIcon.js';
 import { ActorAvatar } from '../roles/ActorAvatar.js';
 import { describeRuntimeImageCapability, runtimeDisplayName } from '../runtimes/runtimeCatalog.js';
@@ -461,19 +458,12 @@ interface ChatWorkspaceProps {
   readonly onOpenMobileSidebar?: () => void;
   readonly rightPanelWidth?: number;
   readonly rightPanelMaxWidth?: number;
-  readonly rightPanelLayout?: WorkbenchRightPanelLayout;
-  readonly rightTerminalRatio?: number;
   readonly onRightPanelWidthChange?: (next: number) => void;
   readonly onRightPanelWidthReset?: () => void;
-  readonly onRightPanelLayoutChange?: (next: WorkbenchRightPanelLayout) => void;
-  readonly onRightTerminalRatioChange?: (next: number) => void;
-  readonly onRightTerminalRatioReset?: () => void;
   readonly onRightDrawerDockedChange?: (docked: boolean) => void;
   readonly onChatChanged: (chat: ChatSummary) => void;
   readonly onArchive: (chat: ChatSummary) => Promise<void>;
   readonly onStartNewChat?: () => void;
-  readonly onOpenTerminal?: (terminal: InteractiveTerminalSnapshot) => void;
-  readonly onOpenRuntimes?: () => void;
   readonly onOpenRoleSettings?: (roleId: string) => void;
 }
 
@@ -2254,21 +2244,14 @@ function ChatWorkspaceSession({
   onOpenMobileSidebar,
   rightPanelWidth,
   rightPanelMaxWidth,
-  rightPanelLayout,
-  rightTerminalRatio,
   onRightPanelWidthChange,
   onRightPanelWidthReset,
-  onRightPanelLayoutChange,
-  onRightTerminalRatioChange,
-  onRightTerminalRatioReset,
   onRightDrawerDockedChange,
   rightDockHost,
   onDrawerOpenChange,
   onChatChanged,
   onArchive,
   onStartNewChat,
-  onOpenTerminal,
-  onOpenRuntimes,
   onOpenRoleSettings
 }: ChatWorkspaceSessionProps) {
   const workspaceRef = useRef<HTMLDivElement | null>(null);
@@ -2278,23 +2261,14 @@ function ChatWorkspaceSession({
   onFirstUserMessageRef.current = onFirstUserMessage;
   const onWorkspaceSummaryRef = useRef(onWorkspaceSummary);
   onWorkspaceSummaryRef.current = onWorkspaceSummary;
-  const terminalToggleRef = useRef<HTMLButtonElement | null>(null);
   const [workspaceDrawerOpen, setWorkspaceDrawerOpen] = useState(false);
   const [workspaceTab, setWorkspaceTab] = useState<WorkspaceDrawerTab>('tree');
   const [viewMode, setViewMode] = useState<'conversation' | 'trajectory'>('conversation');
   const [turnDiffReview, setTurnDiffReview] = useState<TurnDiffReviewRequest | null>(null);
-  const [localRightPanelLayout, setLocalRightPanelLayout] =
-    useState<WorkbenchRightPanelLayout>('tabs');
-  const [localTerminalRatio, setLocalTerminalRatio] = useState(
-    RIGHT_TERMINAL_RATIO_DEFAULT
-  );
-  const [splitTerminalOpen, setSplitTerminalOpen] = useState(true);
-  const [hasActiveTerminals, setHasActiveTerminals] = useState(false);
   const [workspaceRefreshToken, setWorkspaceRefreshToken] = useState(0);
   const [mentionRefreshToken, setMentionRefreshToken] = useState(0);
   const workspaceToggleRef = useRef<HTMLButtonElement | null>(null);
-  const pendingFocusRestoreRef = useRef<'workspace' | 'terminal' | null>(null);
-  const openedByTerminalTriggerRef = useRef(false);
+  const pendingFocusRestoreRef = useRef<'workspace' | null>(null);
   const composerTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const dirTriggerRef = useRef<HTMLButtonElement | null>(null);
   const dirPopoverRef = useRef<HTMLDivElement | null>(null);
@@ -2302,41 +2276,6 @@ function ChatWorkspaceSession({
   const [dirPopoverOpen, setDirPopoverOpen] = useState(false);
   const [customDirInput, setCustomDirInput] = useState('');
   const [dirPopoverError, setDirPopoverError] = useState<string | null>(null);
-  const effectiveRightPanelLayout = rightPanelLayout ?? localRightPanelLayout;
-  const effectiveRightTerminalRatio = rightTerminalRatio ?? localTerminalRatio;
-  const handleRightPanelLayoutChange = useCallback(
-    (next: WorkbenchRightPanelLayout) => {
-      if (onRightPanelLayoutChange) {
-        onRightPanelLayoutChange(next);
-      } else {
-        setLocalRightPanelLayout(next);
-      }
-      if (next === 'split-terminal') {
-        setSplitTerminalOpen(true);
-        if (workspaceTab === 'terminal') {
-          setWorkspaceTab('tree');
-        }
-      }
-    },
-    [onRightPanelLayoutChange, workspaceTab]
-  );
-  const handleRightTerminalRatioChange = useCallback(
-    (next: number) => {
-      if (onRightTerminalRatioChange) {
-        onRightTerminalRatioChange(next);
-      } else {
-        setLocalTerminalRatio(next);
-      }
-    },
-    [onRightTerminalRatioChange]
-  );
-  const handleRightTerminalRatioReset = useCallback(() => {
-    if (onRightTerminalRatioReset) {
-      onRightTerminalRatioReset();
-    } else {
-      setLocalTerminalRatio(RIGHT_TERMINAL_RATIO_DEFAULT);
-    }
-  }, [onRightTerminalRatioReset]);
   const [isOverlayViewport, setIsOverlayViewport] = useState(() => {
     if (typeof window === 'undefined') return false;
     if (typeof window.matchMedia === 'function') {
@@ -2380,11 +2319,7 @@ function ChatWorkspaceSession({
     const restoreTarget = pendingFocusRestoreRef.current;
     if (restoreTarget === null) return;
     pendingFocusRestoreRef.current = null;
-    if (restoreTarget === 'terminal') {
-      terminalToggleRef.current?.focus();
-    } else {
-      workspaceToggleRef.current?.focus();
-    }
+    workspaceToggleRef.current?.focus();
   }, [workspaceDrawerOpen]);
 
   useEffect(() => {
@@ -2392,11 +2327,8 @@ function ChatWorkspaceSession({
     setWorkspaceTab('tree');
     setViewMode('conversation');
     setTurnDiffReview(null);
-    setSplitTerminalOpen(true);
-    setHasActiveTerminals(false);
     setDirPopoverOpen(false);
     setDirPopoverError(null);
-    openedByTerminalTriggerRef.current = false;
   }, [chat.chatId]);
   const activeRuntime = useMemo(() => {
     const config = configs.find((item) => item.runtimeConfigId === role?.runtimeConfigId);
@@ -3403,31 +3335,14 @@ function ChatWorkspaceSession({
   }, [fetchWorkspaceSummary]);
 
   const closeWorkspaceDrawer = useCallback((restoreFocus = false) => {
-    if (restoreFocus) {
-      pendingFocusRestoreRef.current =
-        openedByTerminalTriggerRef.current || workspaceTab === 'terminal'
-          ? 'terminal'
-          : 'workspace';
-    }
-    openedByTerminalTriggerRef.current = false;
+    if (restoreFocus) pendingFocusRestoreRef.current = 'workspace';
     setWorkspaceDrawerOpen(false);
-  }, [workspaceTab]);
+  }, []);
 
-  const openWorkspacePanelTab = useCallback(
-    (tab: WorkspaceDrawerTab) => {
-      openedByTerminalTriggerRef.current = tab === 'terminal';
-      if (tab === 'terminal' && effectiveRightPanelLayout === 'split-terminal') {
-        setSplitTerminalOpen(true);
-      } else {
-        setWorkspaceTab(tab);
-        if (!workspaceDrawerOpen && effectiveRightPanelLayout === 'split-terminal') {
-          setSplitTerminalOpen(true);
-        }
-      }
-      setWorkspaceDrawerOpen(true);
-    },
-    [effectiveRightPanelLayout, workspaceDrawerOpen]
-  );
+  const openWorkspacePanelTab = useCallback((tab: WorkspaceDrawerTab) => {
+    setWorkspaceTab(tab);
+    setWorkspaceDrawerOpen(true);
+  }, []);
 
   const openTurnDiffInDrawer = useCallback(
     (request: TurnDiffReviewRequest) => {
@@ -3436,24 +3351,6 @@ function ChatWorkspaceSession({
     },
     [openWorkspacePanelTab]
   );
-
-  const closeTerminalFromDrawer = useCallback(() => {
-    if (
-      effectiveRightPanelLayout === 'tabs' ||
-      openedByTerminalTriggerRef.current ||
-      isOverlayViewport
-    ) {
-      pendingFocusRestoreRef.current = 'terminal';
-      openedByTerminalTriggerRef.current = false;
-      setWorkspaceDrawerOpen(false);
-      if (effectiveRightPanelLayout === 'split-terminal') {
-        setSplitTerminalOpen(false);
-      }
-      return;
-    }
-    setSplitTerminalOpen(false);
-    terminalToggleRef.current?.focus();
-  }, [effectiveRightPanelLayout, isOverlayViewport]);
 
   const insertPathFromDrawer = useCallback(
     (relativePath: string) => {
@@ -7026,52 +6923,10 @@ function ChatWorkspaceSession({
 
   const toggleWorkspaceFilesPanel = () => {
     if (!workspaceDrawerOpen) {
-      openedByTerminalTriggerRef.current = false;
-      if (effectiveRightPanelLayout === 'tabs' && workspaceTab === 'terminal') {
-        setWorkspaceTab('tree');
-      }
-      if (effectiveRightPanelLayout === 'split-terminal') {
-        setSplitTerminalOpen(true);
-      }
       setWorkspaceDrawerOpen(true);
-      return;
-    }
-    if (effectiveRightPanelLayout === 'tabs' && workspaceTab === 'terminal') {
-      openedByTerminalTriggerRef.current = false;
-      setWorkspaceTab('tree');
       return;
     }
     closeWorkspaceDrawer(false);
-  };
-
-  const toggleProjectTerminalPanel = () => {
-    if (effectiveRightPanelLayout === 'split-terminal') {
-      if (!workspaceDrawerOpen) {
-        openedByTerminalTriggerRef.current = true;
-        setSplitTerminalOpen(true);
-        setWorkspaceDrawerOpen(true);
-      } else if (!splitTerminalOpen) {
-        openedByTerminalTriggerRef.current = true;
-        setSplitTerminalOpen(true);
-      } else {
-        setSplitTerminalOpen(false);
-        if (openedByTerminalTriggerRef.current || isOverlayViewport) {
-          openedByTerminalTriggerRef.current = false;
-          setWorkspaceDrawerOpen(false);
-        }
-      }
-      return;
-    }
-
-    if (!workspaceDrawerOpen || workspaceTab !== 'terminal') {
-      openedByTerminalTriggerRef.current = true;
-      setWorkspaceTab('terminal');
-      setWorkspaceDrawerOpen(true);
-    } else {
-      pendingFocusRestoreRef.current = 'terminal';
-      openedByTerminalTriggerRef.current = false;
-      setWorkspaceDrawerOpen(false);
-    }
   };
 
   const triggerSlashFromWelcome = () => {
@@ -7100,14 +6955,7 @@ function ChatWorkspaceSession({
       ? '关联项目目录…'
       : effectiveWorkspaceSummary?.directoryName ?? directoryBaseName(data.chat.directory);
 
-  const workspaceBtnExpanded =
-    workspaceDrawerOpen &&
-    (effectiveRightPanelLayout === 'split-terminal' || workspaceTab !== 'terminal');
-  const terminalBtnExpanded =
-    workspaceDrawerOpen &&
-    (effectiveRightPanelLayout === 'split-terminal'
-      ? splitTerminalOpen
-      : workspaceTab === 'terminal');
+  const workspaceBtnExpanded = workspaceDrawerOpen;
 
   const showControlledRightHandle =
     workspaceDrawerOpen &&
@@ -7428,20 +7276,6 @@ function ChatWorkspaceSession({
           >
             <FolderTree size={14} aria-hidden="true" />
             <span>工作区文件</span>
-          </button>
-          <button
-            ref={terminalToggleRef}
-            type="button"
-            className={`chat-terminal-trigger${terminalBtnExpanded ? ' is-open' : ''}`}
-            aria-expanded={terminalBtnExpanded}
-            aria-label="项目终端"
-            title="打开或收起项目受管终端面板（关闭不会终止后台进程）"
-            onClick={toggleProjectTerminalPanel}
-          >
-            <span className="chat-terminal-trigger__code" aria-hidden="true">
-              &gt;_
-            </span>
-            <span>项目终端</span>
           </button>
           <div className="chat-header__menu" ref={menuRef}>
           <button
@@ -8048,7 +7882,6 @@ function ChatWorkspaceSession({
                 <ChatRightMiniRail
                   activeTab={workspaceTab}
                   changedFilesCount={effectiveWorkspaceSummary?.git?.dirtySummary.total ?? 0}
-                  hasActiveTerminals={hasActiveTerminals}
                   onExpand={() => openWorkspacePanelTab(workspaceTab)}
                   onOpenTab={(tab) => openWorkspacePanelTab(tab)}
                 />
@@ -8071,18 +7904,6 @@ function ChatWorkspaceSession({
                 onAddProjectRef={addProjectRefFromDrawer}
                 onTreeEntriesLoaded={handleTreeEntriesLoaded}
                 onClose={closeWorkspaceDrawer}
-                layoutMode={effectiveRightPanelLayout}
-                onLayoutModeChange={handleRightPanelLayoutChange}
-                splitTerminalOpen={splitTerminalOpen}
-                terminalRatio={effectiveRightTerminalRatio}
-                onTerminalRatioChange={handleRightTerminalRatioChange}
-                onTerminalRatioReset={handleRightTerminalRatioReset}
-                runtimes={runtimes}
-                runtimePreferences={runtimePreferences}
-                onOpenTerminalFull={onOpenTerminal}
-                onOpenRuntimes={onOpenRuntimes}
-                onCloseTerminal={closeTerminalFromDrawer}
-                onActiveTerminalsChange={setHasActiveTerminals}
                 turnDiffReview={turnDiffReview}
                 turnDiffReviewDirectoryChanged={liveTurnDiffDirectoryChanged}
                 onClearTurnDiffReview={() => setTurnDiffReview(null)}

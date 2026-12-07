@@ -153,7 +153,7 @@ describe('explicit model metadata inspection', () => {
     expect(screen.queryByText(/元数据匹配（未验证认证\/推理）/)).not.toBeInTheDocument();
   });
 
-  it('does not mix MCP-only credentials into model inspection candidates', () => {
+  it('does not mix MCP-only credentials into model inspection candidates', async () => {
     render(
       <ModelInspectionCard
         runtimeId="66666666-6666-4666-8666-666666666666"
@@ -182,9 +182,11 @@ describe('explicit model metadata inspection', () => {
         ]}
       />
     );
-    const select = screen.getByLabelText('凭据（可选）');
-    expect(select).toHaveTextContent('model-key');
-    expect(select).not.toHaveTextContent('mcp-key');
+    const user = userEvent.setup();
+    await user.click(screen.getByLabelText('凭据（可选）'));
+    const candidates = await screen.findByRole('listbox', { name: '凭据（可选）' });
+    expect(candidates).toHaveTextContent('model-key');
+    expect(candidates).not.toHaveTextContent('mcp-key');
   });
 
   it('never sends a credentialId when the user has not selected a credential ref', async () => {

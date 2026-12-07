@@ -468,9 +468,9 @@ describe('NewAgentDialog AI builder', () => {
     const user = userEvent.setup();
     const onCreated = renderDialog();
     await user.click(screen.getByRole('tab', { name: /AI 帮我创建/ }));
-    expect(
-      screen.getByRole('combobox', { name: '生成助手 CLI' })
-    ).toHaveValue(builderRuntime.runtimeId);
+    const builderCli = screen.getByRole('combobox', { name: '生成助手 CLI' });
+    expect(builderCli).toHaveTextContent('Codex CLI');
+    expect(builderCli).toHaveTextContent('v6.2.0');
 
     await user.click(screen.getByRole('button', { name: /代码审查专家/ }));
     expect(api.startAgentBuilderTurn).toHaveBeenCalledWith(
@@ -525,7 +525,12 @@ describe('NewAgentDialog AI builder', () => {
     const modelSelect = await screen.findByRole('combobox', {
       name: 'AI 构建助手模型'
     });
-    await user.selectOptions(modelSelect, 'workbuddy-ai/deepseek-v4.1-flash');
+    await user.click(modelSelect);
+    const workbuddyOption = (await screen.findAllByRole('option')).find((option) =>
+      option.textContent?.includes('workbuddy-ai')
+    );
+    expect(workbuddyOption).toBeDefined();
+    await user.click(workbuddyOption!);
     await user.click(screen.getByRole('button', { name: /代码审查专家/ }));
     expect(api.startAgentBuilderTurn).toHaveBeenCalledWith(
       expect.objectContaining({

@@ -29,7 +29,6 @@ const api = vi.hoisted(() => ({
   listMemoryConnections: vi.fn(),
   runtimeKindUsage: vi.fn(),
   nativeStatus: vi.fn(),
-  listInteractiveTerminals: vi.fn()
 }));
 
 vi.mock('../src/shared/api/client.js', async (importOriginal) => {
@@ -51,9 +50,6 @@ const { RuntimeWorkspacePane } = await import(
 );
 const { ChatLeftMiniRail, WorkbenchSidebar } = await import(
   '../src/app/WorkbenchSidebar.js'
-);
-const { TerminalsListPage } = await import(
-  '../src/features/terminals/TerminalsListPage.js'
 );
 
 const now = '2026-12-07T00:00:00.000Z';
@@ -265,7 +261,6 @@ beforeEach(() => {
   api.listMemoryConnections.mockResolvedValue([]);
   api.runtimeKindUsage.mockResolvedValue(emptyUsage);
   api.nativeStatus.mockResolvedValue(nativeStatus());
-  api.listInteractiveTerminals.mockResolvedValue([]);
 });
 
 afterEach(() => {
@@ -780,37 +775,4 @@ describe('NCS-M2 runtimes studio', () => {
     expect(sidebar.container.querySelector('.actor-avatar')?.textContent).toBe('🛠️');
   });
 
-  it('renders terminal rows without a bare table or horizontal layout assumptions', async () => {
-    api.listInteractiveTerminals.mockResolvedValue([
-      {
-        terminalId: '99999999-9999-4999-8999-999999999999',
-        runtimeId,
-        runtimeKind: 'codex',
-        workspaceDirectory: '/tmp/wb-project',
-        generation: 1,
-        identity: { coreId: 'core-1', address: 't1', pid: 41001, createdMs: 1700000000000 },
-        state: 'live',
-        cols: 100,
-        rows: 30,
-        nativeStatus: 'idle',
-        turn: 0,
-        exitCode: null,
-        signal: null,
-        exitReason: null,
-        control: null,
-        createdAt: now,
-        closedAt: null
-      }
-    ]);
-    render(
-      <TerminalsListPage
-        runtimes={[runtime]}
-        onOpenTerminal={() => undefined}
-        onOpenRuntimes={() => undefined}
-      />
-    );
-    expect((await screen.findAllByText(/wb-project/)).length).toBeGreaterThan(0);
-    expect(screen.queryByRole('table')).not.toBeInTheDocument();
-    expect(screen.getByRole('button', { name: '打开' })).toBeVisible();
-  });
 });

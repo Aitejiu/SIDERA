@@ -128,7 +128,8 @@ describe('runtime config null/omit semantics', () => {
     api.updateRuntimeConfig.mockResolvedValue(config({ runtimeId: undefined, revision: 2 }));
     renderPage();
     const select = await screen.findByLabelText('运行配置 Runtime');
-    await user.selectOptions(select, '');
+    await user.click(select);
+    await user.click(await screen.findByRole('option', { name: /^未选择/ }));
     await user.click(screen.getByRole('button', { name: '保存运行配置' }));
     await waitFor(() =>
       expect(api.updateRuntimeConfig).toHaveBeenCalledWith(config().runtimeConfigId, 1, {

@@ -1,14 +1,13 @@
-import { Bot, Boxes, MessageSquare, SlidersHorizontal, Terminal, TerminalSquare } from 'lucide-react';
+import { Bot, Boxes, Cpu, MessageSquare, SlidersHorizontal } from 'lucide-react';
 
 import { objectTabKey, type ObjectTab, type ObjectTabsState } from './workspaceObjectTabs.js';
 
 const ICONS = {
   chat: MessageSquare,
   role: Bot,
-  runtime: Terminal,
+  runtime: Cpu,
   'runtime-config': SlidersHorizontal,
-  skill: Boxes,
-  terminal: TerminalSquare
+  skill: Boxes
 } as const;
 
 export function ObjectTabs({

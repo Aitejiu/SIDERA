@@ -248,8 +248,8 @@
 }
 
 .chat-table__resize:focus-visible {
-  outline: 2px solid var(--focus);
-  outline-offset: -2px;
+  outline: none;
+  box-shadow: 0 0 0 3px var(--focus-ring);
 }
 
 .chat-table__resize:disabled {
@@ -368,8 +368,8 @@
 }
 
 .chat-table-dialog__filter:focus-within {
-  outline: 2px solid var(--focus);
-  outline-offset: 1px;
+  outline: none;
+  box-shadow: 0 0 0 3px var(--focus-ring);
 }
 
 .chat-table-dialog__filter input::-webkit-search-cancel-button {
@@ -450,8 +450,8 @@
 .chat-code-block pre:focus-visible,
 .chat-markdown__table:focus-visible,
 .chat-markdown a:focus-visible {
-  outline: 2px solid var(--focus);
-  outline-offset: -2px;
+  outline: none;
+  box-shadow: 0 0 0 3px var(--focus-ring);
 }
 
 .chat-interstitials {

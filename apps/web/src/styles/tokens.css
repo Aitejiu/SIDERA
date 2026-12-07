@@ -6,23 +6,24 @@
   --font-mono: ui-monospace, "SF Mono", "SFMono-Regular", Menlo, Consolas, "Liberation Mono",
     monospace;
 
-  /* Precision Zinc Studio · Light */
-  --app-shell: #f4f4f5;
-  --canvas: #ffffff;
+  /* Multica-aligned four-layer surface ladder · Light */
+  --app-shell: #f3f4f6;
+  --canvas: #fafafa;
   --surface: #ffffff;
-  --surface-subtle: #fafafa;
+  --surface-subtle: #f4f5f7;
   --surface-raised: #ffffff;
-  --inset: #f4f4f5;
-  --hover: #eaeaef;
-  --selected: #e4e4e7;
+  --inset: #f4f5f7;
+  --hover: #eff1f5;
+  --selected: #e7eaf0;
+  --surface-border: #e5e7eb;
 
   --ink: #18181b;
   --secondary: #3f3f46;
   --muted: #52525b;
   --faint: #71717a;
 
-  --line: #e4e4e7;
-  --control-border: #d4d4d8;
+  --line: #eceef2;
+  --control-border: #d8dce3;
 
   --primary: #18181b;
   --primary-hover: #27272a;
@@ -48,9 +49,11 @@
 
   --selection-bg: rgba(37, 99, 235, 0.16);
   --backdrop: rgba(9, 9, 11, 0.28);
-  --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.05);
-  --shadow-menu: 0 8px 24px rgba(15, 23, 42, 0.10), 0 2px 6px rgba(15, 23, 42, 0.05);
-  --shadow-dialog: 0 18px 48px rgba(9, 9, 11, 0.16);
+  --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.04);
+  --shadow-menu: 0 10px 30px -6px rgba(15, 23, 42, 0.12),
+    0 2px 8px -2px rgba(15, 23, 42, 0.06);
+  --shadow-dialog: 0 24px 56px -12px rgba(15, 23, 42, 0.18),
+    0 4px 16px -4px rgba(15, 23, 42, 0.06);
   --scrollbar-thumb: rgba(9, 9, 11, 0.18);
   --scrollbar-thumb-hover: rgba(9, 9, 11, 0.30);
   --scrollbar-track: transparent;
@@ -58,23 +61,43 @@
   --brand-icon-bg: #ffffff;
   --brand-icon-border: #e4e4e7;
 
-  --terminal-surface: #14161a;
-  --terminal-bar: #1b1e24;
-  --terminal-line: #262a33;
-  --terminal-ink: #f4f4f5;
-  --terminal-muted: #b4bac6;
-  --terminal-faint: #8f96a3;
-
   --radius-sm: 4px;
   --radius-md: 6px;
   --radius-lg: 8px;
   --radius-xl: 12px;
 
+  /* Semantic type scale (size and line-height stay paired). */
+  --text-micro: 11px;
+  --text-micro-line: 15px;
+  --text-caption: 12px;
+  --text-caption-line: 16px;
+  --text-label: 13px;
+  --text-label-line: 18px;
+  --text-body: 14px;
+  --text-body-line: 20px;
+  --text-body-lg: 15px;
+  --text-body-lg-line: 22px;
+  --text-title-sm: 16px;
+  --text-title-sm-line: 24px;
+  --text-title: 18px;
+  --text-title-line: 26px;
+  --text-title-lg: 20px;
+  --text-title-lg-line: 28px;
+  --text-display-sm: 24px;
+  --text-display-sm-line: 32px;
+  --text-display: 28px;
+  --text-display-line: 36px;
+
+  /* Shared control heights: xs 24 / sm 28 / md 32 / lg 36. */
+  --control-h-xs: 24px;
+  --control-h-sm: 28px;
+  --control-h-md: 32px;
+  --control-h-lg: 36px;
+
   /* Customizable Three-Column Workbench Tokens */
   --left-sidebar-width: 264px;
   --right-panel-width: 324px;
   --chat-measure-max: 800px;
-  --right-terminal-ratio: 0.42;
   --sidebar-width: var(--left-sidebar-width);
   --rail-width: clamp(244px, 19vw, 280px);
   --stage-pad-x: clamp(18px, 2.2vw, 32px);
@@ -91,23 +114,24 @@
 [data-theme="dark"] {
   color-scheme: dark;
 
-  /* Precision Zinc Studio · Dark */
-  --app-shell: #16171a;
-  --canvas: #0f1012;
-  --surface: #1b1c20;
-  --surface-subtle: #17181b;
-  --surface-raised: #202126;
-  --inset: #222329;
-  --hover: #24252b;
-  --selected: #2b2c33;
+  /* Multica-aligned four-layer surface ladder · Dark */
+  --app-shell: #121316;
+  --canvas: #16171b;
+  --surface: #1d1f24;
+  --surface-subtle: #191b20;
+  --surface-raised: #23262d;
+  --inset: #22242a;
+  --hover: #252830;
+  --selected: #2d313b;
+  --surface-border: #2c2f37;
 
   --ink: #f4f4f5;
   --secondary: #d4d4d8;
   --muted: #a1a1aa;
   --faint: #7c7c86;
 
-  --line: #27272a;
-  --control-border: #37373d;
+  --line: #262930;
+  --control-border: #363a44;
 
   --primary: #f4f4f5;
   --primary-hover: #e4e4e7;
@@ -133,22 +157,17 @@
 
   --selection-bg: rgba(96, 165, 250, 0.26);
   --backdrop: rgba(0, 0, 0, 0.58);
-  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.30);
-  --shadow-menu: 0 10px 28px rgba(0, 0, 0, 0.44), 0 2px 8px rgba(0, 0, 0, 0.24);
-  --shadow-dialog: 0 24px 64px rgba(0, 0, 0, 0.68);
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.3);
+  --shadow-menu: 0 10px 30px -6px rgba(0, 0, 0, 0.52),
+    0 2px 8px -2px rgba(0, 0, 0, 0.32);
+  --shadow-dialog: 0 24px 56px -12px rgba(0, 0, 0, 0.68),
+    0 4px 16px -4px rgba(0, 0, 0, 0.32);
   --scrollbar-thumb: rgba(244, 244, 245, 0.20);
   --scrollbar-thumb-hover: rgba(244, 244, 245, 0.34);
   --scrollbar-track: transparent;
   --chart-secondary: #71717a;
   --brand-icon-bg: #222226;
   --brand-icon-border: rgba(255, 255, 255, 0.1);
-
-  --terminal-surface: #0d0d10;
-  --terminal-bar: #17171b;
-  --terminal-line: #26262c;
-  --terminal-ink: #f4f4f5;
-  --terminal-muted: #a1a1aa;
-  --terminal-faint: #71717a;
 }
 
 * {
@@ -188,8 +207,8 @@ body {
   color: var(--ink);
   caret-color: var(--ink);
   font-family: var(--font-ui);
-  font-size: 14px;
-  line-height: 20px;
+  font-size: var(--text-body);
+  line-height: var(--text-body-line);
   letter-spacing: 0;
 }
 
@@ -206,13 +225,22 @@ button {
 }
 
 button:focus-visible,
+summary:focus-visible,
+[role="combobox"]:focus-visible,
+[role="option"]:focus-visible,
+[role="tab"]:focus-visible,
+[tabindex]:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 3px var(--focus-ring);
+}
+
 input:focus-visible,
 textarea:focus-visible,
 select:focus-visible,
-summary:focus-visible,
-[tabindex]:focus-visible {
-  outline: 2px solid var(--focus);
-  outline-offset: 2px;
+[contenteditable="true"]:focus-visible {
+  outline: none;
+  border-color: var(--focus);
+  box-shadow: 0 0 0 3px var(--focus-ring);
 }
 
 button:disabled {

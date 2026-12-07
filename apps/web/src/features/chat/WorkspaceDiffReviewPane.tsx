@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { Check, Copy, FileDiff, RotateCcw } from 'lucide-react';
 
 import { chatApi, chatWorkspaceFilePreviewUrl } from '../../shared/api/client.js';
+import { StudioSelect } from '../../shared/ui/StudioSelect.js';
 import { firstChangedNewLine, isPreviewableImagePath } from './diffUtils.js';
 import { OpenInAppButton } from './OpenInAppButton.js';
 import type { TurnDiffReviewRequest } from './TurnChangesCard.js';
@@ -237,21 +238,22 @@ export function WorkspaceDiffReviewPane({
       ) : (
         <>
           <div className="diff-review-pane__toolbar">
-            <select
+            <StudioSelect
               className="diff-review-pane__select"
-              aria-label="选择对比文件"
+              ariaLabel="选择对比文件"
+              size="sm"
+              placeholder="选择对比文件"
               value={activePath ?? ''}
-              onChange={(event) => {
-                setSelectedPath(event.target.value);
+              searchable
+              options={fileChoices.map((choice) => ({
+                value: choice.path,
+                label: choice.label
+              }))}
+              onChange={(path) => {
+                setSelectedPath(path);
                 setCopied(false);
               }}
-            >
-              {fileChoices.map((choice) => (
-                <option key={choice.path} value={choice.path}>
-                  {choice.label}
-                </option>
-              ))}
-            </select>
+            />
 
             <div className="diff-review-pane__controls">
               {turnReview !== null ? (

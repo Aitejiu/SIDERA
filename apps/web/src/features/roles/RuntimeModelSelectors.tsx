@@ -7,6 +7,7 @@ import type {
   RuntimeInstallation,
   RuntimeNativeModel
 } from '../chat/types.js';
+import { StudioSelect } from '../../shared/ui/StudioSelect.js';
 import { RuntimeBrandIcon } from '../runtimes/RuntimeBrandIcon.js';
 import {
   classifyInstallationOrigin,
@@ -319,26 +320,26 @@ export function RuntimeBrandPicker({
             )}
           </button>
           {versionsOpen ? (
-            <label className="field runtime-version-switcher__select">
+            <div className="field runtime-version-switcher__select">
               <span>{selectedGroup.displayName} 已安装版本</span>
-              <select
-                aria-label="该品牌已安装版本"
+              <StudioSelect
+                ariaLabel="该品牌已安装版本"
+                size="sm"
                 value={selectedKey}
                 disabled={disabled}
-                onChange={(event) => {
+                options={selectedGroup.installations.map((item) => ({
+                  value: item.key,
+                  label: item.versionLabel,
+                  description: item.path
+                }))}
+                onChange={(key) => {
                   const found = selectedGroup.installations.find(
-                    (item) => item.key === event.target.value
+                    (item) => item.key === key
                   );
                   if (found) onSelectOption(found);
                 }}
-              >
-                {selectedGroup.installations.map((item) => (
-                  <option key={item.key} value={item.key}>
-                    {item.versionLabel}
-                  </option>
-                ))}
-              </select>
-            </label>
+              />
+            </div>
           ) : null}
         </div>
       ) : null}

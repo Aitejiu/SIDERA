@@ -16,6 +16,7 @@ import {
   isMatchingCachedRuntimeStatus,
   listAllInputs
 } from '../../shared/api/client.js';
+import { StudioSelect } from '../../shared/ui/StudioSelect.js';
 import {
   bumpObjectEditVersion,
   clearDraft,
@@ -3132,35 +3133,31 @@ export function RoleSettings({
                         </div>
                       ) : (
                         <>
-                          <label className="field">
+                          <div className="field">
                             <span>工作台 API Key</span>
-                            <select
-                              aria-label="工作台 API Key"
+                            <StudioSelect
+                              ariaLabel="工作台 API Key"
+                              placeholder="选择凭据"
                               value={selectedCredentialId}
                               disabled={busy}
-                              onChange={(event) => {
+                              searchable
+                              options={eligiblePrimaryCredentials.map((credential) => ({
+                                value: credential.credentialId,
+                                label: `${credential.alias} · v${credential.version}`,
+                                description: credential.providerId ?? '未限定供应商'
+                              }))}
+                              onChange={(credentialId) => {
                                 bumpObjectEditVersion(key);
-                                setSelectedCredentialId(event.target.value);
+                                setSelectedCredentialId(credentialId);
                                 const nextDirty = new Set(dirty).add('auth');
                                 setDirty(nextDirty);
                                 saveDraft(nextDirty, {
                                   ...form,
-                                  selectedCredentialId: event.target.value
+                                  selectedCredentialId: credentialId
                                 });
                               }}
-                            >
-                              <option value="">选择凭据</option>
-                              {eligiblePrimaryCredentials.map((credential) => (
-                                <option
-                                  key={credential.credentialId}
-                                  value={credential.credentialId}
-                                >
-                                  {credential.alias} ·{' '}
-                                  {credential.providerId ?? '未限定供应商'} · v{credential.version}
-                                </option>
-                              ))}
-                            </select>
-                          </label>
+                            />
+                          </div>
                           {primaryCredentialSummary.hiddenCount > 0 && selectedProviderId !== '' ? (
                             <p className="config-footnote">
                               已按 {selectedProviderId} 过滤，共隐藏{' '}
@@ -3201,19 +3198,22 @@ export function RoleSettings({
               description="可直接切换绑定的共享运行配置，或管理角色级模型/思考覆写。"
             >
               <SettingsRow label="运行配置" hint="切换不会自动改写模型或思考覆盖">
-                <select
-                  aria-label="角色运行配置"
+                <StudioSelect
+                  ariaLabel="角色运行配置"
+                  placeholder="不关联（缺少运行配置）"
                   value={configSelection}
-                  onChange={(event) => changeConfig(event.target.value)}
-                >
-                  <option value="">不关联（缺少运行配置）</option>
-                  {configs.map((config) => (
-                    <option key={config.runtimeConfigId} value={config.runtimeConfigId}>
-                      {config.name || config.runtimeConfigId}
-                      {config.archived ? '（已归档）' : ''}
-                    </option>
-                  ))}
-                </select>
+                  searchable
+                  options={[
+                    { value: '', label: '不关联（缺少运行配置）' },
+                    ...configs.map((config) => ({
+                      value: config.runtimeConfigId,
+                      label: config.name || config.runtimeConfigId,
+                      description: config.archived ? '已归档' : undefined,
+                      badge: config.archived ? '已归档' : undefined
+                    }))
+                  ]}
+                  onChange={(runtimeConfigId) => changeConfig(runtimeConfigId)}
+                />
               </SettingsRow>
               {showOverrideNotice ? (
                 <div className="config-notice config-notice--attention" role="status">

@@ -22,6 +22,7 @@ import type {
 } from '../chat/types.js';
 import { ApiError, chatApi } from '../../shared/api/client.js';
 import { Dialog } from '../../shared/ui/Dialog.js';
+import { StudioSelect } from '../../shared/ui/StudioSelect.js';
 import { MemoryConnectionsPanel } from './MemoryConnectionsPanel.js';
 import { ConnectionsMcpPanel } from './ConnectionsMcpPanel.js';
 import {
@@ -358,6 +359,8 @@ export function ConnectionsPage({
           roles={roles}
           rolesLoading={rolesLoading}
           rolesError={rolesError}
+          configs={configs}
+          runtimes={runtimes}
           createRequest={memoryCreateRequest}
           refreshRequest={memoryRefreshRequest}
           onChanged={onMemoryChanged}
@@ -704,39 +707,50 @@ function CreateCredentialDialog({
           />
           <small>只用于本机识别，不能包含 Secret。</small>
         </label>
-        <label className="field">
+        <div className="field">
           <span>用途</span>
-          <select
+          <StudioSelect<CredentialUsage>
+            ariaLabel="凭据用途"
             value={usage}
-            onChange={(event) => {
-              const nextUsage = event.target.value as CredentialUsage;
+            disabled={failed || busy}
+            options={[
+              {
+                value: 'model-provider',
+                label: '模型提供方',
+                description: '供智能体选择模型时匹配的 API Key'
+              },
+              {
+                value: 'mcp',
+                label: 'MCP',
+                description: '仅用于 MCP 服务的受控密钥引用'
+              }
+            ]}
+            onChange={(nextUsage) => {
               setUsage(nextUsage);
               if (nextUsage === 'mcp') setProviderId('');
             }}
-            disabled={failed || busy}
-            aria-label="凭据用途"
-          >
-            <option value="model-provider">模型提供方</option>
-            <option value="mcp">MCP</option>
-          </select>
+          />
           <small>用途创建后固定；轮换/撤销不会改变用途。</small>
-        </label>
+        </div>
         {usage === 'model-provider' ? (
-          <label className="field">
+          <div className="field">
             <span>适用模型供应商</span>
-            <select
+            <StudioSelect
+              ariaLabel="适用模型供应商"
+              placeholder="通用 / 不限（留空）"
               value={providerId}
-              onChange={(event) => setProviderId(event.target.value)}
               disabled={failed || busy}
-              aria-label="适用模型供应商"
-            >
-              <option value="">通用 / 不限（留空）</option>
-              {STANDARD_CREDENTIAL_PROVIDERS.map((provider) => (
-                <option key={provider.id} value={provider.id}>
-                  {provider.label}
-                </option>
-              ))}
-            </select>
+              searchable
+              options={[
+                { value: '', label: '通用 / 不限（留空）' },
+                ...STANDARD_CREDENTIAL_PROVIDERS.map((provider) => ({
+                  value: provider.id,
+                  label: provider.label,
+                  badge: provider.id
+                }))
+              ]}
+              onChange={(nextProviderId) => setProviderId(nextProviderId)}
+            />
             <small>
               {providerId === ''
                 ? '留空时作为通用密钥，所有模型供应商下均可见；指定后在新建智能体时按所选供应商自动过滤。'
@@ -744,7 +758,7 @@ function CreateCredentialDialog({
                   ? `本机已安装且兼容该供应商的 CLI：${compatibleBrands.map((b) => b.displayName).join('、')}。`
                   : '选定供应商后，将在新建与配置智能体时按该供应商自动匹配。'}
             </small>
-          </label>
+          </div>
         ) : null}
         {failedRef ? (
           <dl className="config-facts config-facts--inline">

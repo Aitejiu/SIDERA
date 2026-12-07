@@ -90,8 +90,8 @@
   border-color: var(--focus);
 }
 .avatar-picker__trigger:focus-visible {
-  outline: 2px solid var(--focus);
-  outline-offset: 2px;
+  outline: none;
+  box-shadow: 0 0 0 3px var(--focus-ring);
 }
 .avatar-picker__panel {
   position: absolute;
@@ -381,8 +381,9 @@
   background: var(--surface-subtle);
 }
 .runtime-choice.is-selected {
-  border-color: var(--ink);
-  box-shadow: inset 0 0 0 1px var(--ink);
+  border-color: var(--primary);
+  background: var(--primary-soft);
+  box-shadow: 0 0 0 1.5px var(--primary), var(--shadow-sm);
 }
 .runtime-choice__main {
   display: flex;
@@ -553,8 +554,8 @@
   transform: translateX(16px);
 }
 .switch:focus-visible {
-  outline: 2px solid var(--focus);
-  outline-offset: 2px;
+  outline: none;
+  box-shadow: 0 0 0 3px var(--focus-ring);
 }
 .switch:disabled {
   opacity: 0.45;
@@ -942,8 +943,9 @@
   background: var(--surface-subtle);
 }
 .quick-runtime.is-selected {
-  border-color: var(--ink);
-  box-shadow: inset 0 0 0 1px var(--ink);
+  border-color: var(--primary);
+  background: var(--primary-soft);
+  box-shadow: 0 0 0 1.5px var(--primary), var(--shadow-sm);
 }
 .quick-runtime__name {
   flex: 1;
@@ -1044,23 +1046,11 @@
   font-size: 12px;
   font-weight: 600;
 }
-.ai-builder__carrier select {
+.ai-builder__carrier .studio-select {
   max-width: 200px;
-  padding: 3px 6px;
-  border: 1px solid var(--control-border);
-  border-radius: var(--radius-sm);
-  background: var(--surface);
-  color: var(--ink);
-  font-size: 12px;
 }
-.ai-builder__model select {
+.ai-builder__model .studio-select {
   max-width: 190px;
-  padding: 3px 6px;
-  border: 1px solid var(--control-border);
-  border-radius: var(--radius-sm);
-  background: var(--surface);
-  color: var(--ink);
-  font-size: 12px;
 }
 .ai-builder__messages {
   flex: 1 1 0;
@@ -1356,8 +1346,8 @@
 .avatar-picker__tone:focus-visible,
 .avatar-picker__reset:focus-visible,
 .agent-create-mode button:focus-visible {
-  outline: 2px solid var(--focus);
-  outline-offset: 2px;
+  outline: none;
+  box-shadow: 0 0 0 3px var(--focus-ring);
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -1503,8 +1493,8 @@
   color: var(--ink);
 }
 .role-secondary-link:focus-visible {
-  outline: 2px solid var(--focus);
-  outline-offset: 2px;
+  outline: none;
+  box-shadow: 0 0 0 3px var(--focus-ring);
 }
 
 /* ---------- NCS-M1 skills studio ---------- */
@@ -1737,8 +1727,8 @@ button.used-by-agents-pill--empty:hover {
   background: var(--surface-subtle);
 }
 .skills-list__row:focus-visible {
-  outline: 2px solid var(--focus);
-  outline-offset: -2px;
+  outline: none;
+  box-shadow: 0 0 0 3px var(--focus-ring);
 }
 .skills-list__check {
   grid-area: check;
@@ -2121,7 +2111,7 @@ button.used-by-agents-pill--empty:hover {
   }
 }
 
-/* ---------- NCS-M2 connections, runtimes and terminals ---------- */
+/* ---------- NCS-M2 connections and runtimes ---------- */
 .runtimes-rail__item-name {
   display: flex;
   align-items: center;
@@ -2253,7 +2243,6 @@ button.used-by-agents-pill--empty:hover {
 
 .connections-credential-list,
 .connections-memory-list,
-.terminals-studio-list,
 .mcp-service-list {
   display: grid;
   overflow: hidden;
@@ -2276,13 +2265,11 @@ button.used-by-agents-pill--empty:hover {
 }
 .connections-credential-row + .connections-credential-row,
 .connections-memory-row + .connections-memory-row,
-.terminal-studio-row + .terminal-studio-row,
 .mcp-service-row + .mcp-service-row {
   border-top: 1px solid var(--line);
 }
 .connections-credential-row:hover,
 .connections-memory-row:hover,
-.terminal-studio-row:hover,
 .mcp-service-row:hover {
   background: var(--surface-subtle);
 }
@@ -2581,65 +2568,6 @@ button.used-by-agents-pill--empty:hover {
   justify-content: flex-end;
 }
 
-.terminal-studio-row {
-  display: grid;
-  grid-template-columns: minmax(0, 1.6fr) 80px 160px 180px 120px auto;
-  grid-template-areas: "identity runtime address status meta actions";
-  align-items: center;
-  gap: 10px;
-  padding: 10px 12px;
-}
-.terminal-row-identity {
-  grid-area: identity;
-  display: flex;
-  align-items: center;
-  gap: 9px;
-  min-width: 0;
-}
-.terminal-row-identity > div {
-  display: grid;
-  gap: 1px;
-  min-width: 0;
-}
-.terminal-row-identity .config-link,
-.terminal-row-identity .config-subline {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.terminal-row-runtime {
-  grid-area: runtime;
-  color: var(--muted);
-  font-size: 11px;
-}
-.terminal-row-address {
-  grid-area: address;
-  display: block;
-  overflow: hidden;
-  color: var(--muted);
-  font-size: 10px;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.terminal-row-status {
-  grid-area: status;
-  display: flex;
-  flex-wrap: wrap;
-  gap: 4px;
-}
-.terminal-row-meta {
-  grid-area: meta;
-  color: var(--muted);
-  font-size: 10px;
-  white-space: nowrap;
-}
-.terminal-row-actions {
-  grid-area: actions;
-  display: flex;
-  justify-content: flex-end;
-}
-
 @media (max-width: 720px) {
   .connections-credential-row {
     grid-template-columns: minmax(0, 1fr) auto;
@@ -2678,24 +2606,6 @@ button.used-by-agents-pill--empty:hover {
   }
   .memory-row-actions {
     justify-content: flex-start;
-  }
-  .terminal-studio-row {
-    grid-template-columns: minmax(0, 1fr) auto;
-    grid-template-areas:
-      "identity identity"
-      "runtime status"
-      "address address"
-      "meta actions";
-    align-items: start;
-  }
-  .terminal-row-runtime,
-  .terminal-row-address,
-  .terminal-row-meta {
-    white-space: normal;
-    overflow-wrap: anywhere;
-  }
-  .terminal-row-actions {
-    justify-content: flex-end;
   }
   .role-detail-titleline,
   .role-detail-runtime {

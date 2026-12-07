@@ -4,6 +4,8 @@ import { FolderOpen, Info, RefreshCw } from 'lucide-react';
 import type { ResourceOwnership, ResourceSummary, RoleSummary } from '../chat/types.js';
 import { ApiError, chatApi } from '../../shared/api/client.js';
 import { Dialog } from '../../shared/ui/Dialog.js';
+import { StudioSelect } from '../../shared/ui/StudioSelect.js';
+import { ActorAvatar } from '../roles/ActorAvatar.js';
 import { clearDraft, draftKey, writeDraft } from '../../app/objectDrafts.js';
 import {
   formatBytes,
@@ -246,25 +248,33 @@ export function SkillCreateDialog({ roles, onClose, onCreated }: SkillCreateDial
                 aria-label="Skill 显示名称"
               />
             </label>
-            <label className="field">
+            <div className="field">
               <span>适用范围</span>
-              <select
+              <StudioSelect
+                ariaLabel="技能适用范围"
                 value={ownershipKind === 'role' ? roleId : ''}
-                aria-label="技能适用范围"
-                onChange={(event) => {
-                  const value = event.target.value;
+                searchable
+                options={[
+                  {
+                    value: '',
+                    label: '所有智能体可用',
+                    description: '共享技能，任何角色都可显式挂载'
+                  },
+                  ...roles
+                    .filter((role) => !role.archived)
+                    .map((role) => ({
+                      value: role.roleId,
+                      label: role.name || '未命名智能体',
+                      description: role.description || undefined,
+                      icon: <ActorAvatar name={role.name} avatar={role.avatar} size={16} />
+                    }))
+                ]}
+                onChange={(value) => {
                   setOwnershipKind(value === '' ? 'shared' : 'role');
                   setRoleId(value);
                 }}
-              >
-                <option value="">所有智能体可用</option>
-                {roles.map((role) => (
-                  <option key={role.roleId} value={role.roleId}>
-                    {role.name || '未命名智能体'}{role.archived ? '（已归档）' : ''}
-                  </option>
-                ))}
-              </select>
-            </label>
+              />
+            </div>
           </div>
           <label className="field">
             <span>说明（可选）</span>

@@ -11,6 +11,7 @@ import type {
   RuntimeNativeStatus
 } from '../chat/types.js';
 import { chatApi } from '../../shared/api/client.js';
+import { StudioSelect } from '../../shared/ui/StudioSelect.js';
 import { ErrorNotice, SettingsCard, StatusBadge } from '../config/layout.js';
 import { RuntimeBrandIcon } from '../runtimes/RuntimeBrandIcon.js';
 import {
@@ -31,6 +32,14 @@ const PERMISSION_MODE_LABELS: Readonly<Record<string, string>> = {
   'accept-edits': '自动接受编辑',
   plan: '仅规划',
   inherit: '跟随运行环境'
+};
+
+const PERMISSION_MODE_DESCRIPTIONS: Readonly<Record<string, string>> = {
+  'full-access': '跳过常规确认，直接执行文件修改与终端命令',
+  auto: '按运行环境规则自动判断可执行操作',
+  'accept-edits': '自动接受文件编辑，其余操作仍按规则确认',
+  plan: '只读分析与规划，不写入文件或执行变更',
+  inherit: '沿用运行环境当前的权限策略'
 };
 
 interface RoleGeneralTabProps {
@@ -310,29 +319,27 @@ export function RoleGeneralTab({
             ) : null}
 
             {permissionModes.length > 1 ? (
-              <label className="field">
+              <div className="field role-general__permission">
                 <span>执行权限策略</span>
-                <select
-                  aria-label="执行权限策略"
+                <StudioSelect
+                  ariaLabel="执行权限策略"
+                  size="sm"
                   value={role.permissionMode ?? 'inherit'}
-                  onChange={(event) =>
+                  options={permissionModes.map((mode) => ({
+                    value: mode,
+                    label: PERMISSION_MODE_LABELS[mode] ?? mode,
+                    description: PERMISSION_MODE_DESCRIPTIONS[mode]
+                  }))}
+                  onChange={(mode) =>
                     patch({
                       permissionMode:
-                        event.target.value === 'inherit'
+                        mode === 'inherit'
                           ? null
-                          : (event.target.value as NonNullable<
-                              RoleSummary['permissionMode']
-                            >)
+                          : (mode as NonNullable<RoleSummary['permissionMode']>)
                     })
                   }
-                >
-                  {permissionModes.map((mode) => (
-                    <option key={mode} value={mode}>
-                      {PERMISSION_MODE_LABELS[mode] ?? mode}
-                    </option>
-                  ))}
-                </select>
-              </label>
+                />
+              </div>
             ) : null}
           </div>
         ) : null}

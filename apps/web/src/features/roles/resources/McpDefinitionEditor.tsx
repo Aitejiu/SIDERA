@@ -12,6 +12,7 @@ import type {
 } from '../../chat/types.js';
 import { ApiError, chatApi } from '../../../shared/api/client.js';
 import { Dialog } from '../../../shared/ui/Dialog.js';
+import { StudioSelect } from '../../../shared/ui/StudioSelect.js';
 
 export interface McpValueRow {
   readonly key: string;
@@ -184,16 +185,16 @@ function ValueRows({
                 spellCheck={false}
                 onChange={(event) => update(index, { key: event.target.value })}
               />
-              <select
-                aria-label={`${label}类型 ${index + 1}`}
+              <StudioSelect<'literal' | 'secret'>
+                ariaLabel={`${label}类型 ${index + 1}`}
+                size="sm"
                 value={row.kind}
-                onChange={(event) =>
-                  update(index, { kind: event.target.value as 'literal' | 'secret' })
-                }
-              >
-                <option value="literal">Literal</option>
-                <option value="secret">MCP 凭据</option>
-              </select>
+                options={[
+                  { value: 'literal', label: 'Literal' },
+                  { value: 'secret', label: 'MCP 凭据' }
+                ]}
+                onChange={(kind) => update(index, { kind })}
+              />
               {row.kind === 'literal' ? (
                 <input
                   aria-label={`${label}值 ${index + 1}`}
@@ -204,23 +205,29 @@ function ValueRows({
                   onChange={(event) => update(index, { value: event.target.value })}
                 />
               ) : (
-                <select
-                  aria-label={`${label}凭据 ${index + 1}`}
+                <StudioSelect
+                  ariaLabel={`${label}凭据 ${index + 1}`}
+                  size="sm"
+                  placeholder="选择 MCP 凭据"
                   value={row.credentialId}
-                  onChange={(event) => update(index, { credentialId: event.target.value })}
-                >
-                  <option value="">选择 MCP 凭据</option>
-                  {usable.map((credential) => (
-                    <option key={credential.credentialId} value={credential.credentialId}>
-                      {credentialLabel(credential)}
-                    </option>
-                  ))}
-                  {invalidCredential ? (
-                    <option value={row.credentialId}>
-                      原引用不可用 · {row.credentialId}
-                    </option>
-                  ) : null}
-                </select>
+                  searchable
+                  options={[
+                    ...usable.map((credential) => ({
+                      value: credential.credentialId,
+                      label: credentialLabel(credential)
+                    })),
+                    ...(invalidCredential
+                      ? [
+                          {
+                            value: row.credentialId,
+                            label: `原引用不可用 · ${row.credentialId}`,
+                            disabled: true
+                          }
+                        ]
+                      : [])
+                  ]}
+                  onChange={(credentialId) => update(index, { credentialId })}
+                />
               )}
               <button
                 type="button"
@@ -516,20 +523,21 @@ export function McpDefinitionEditor({
                 maxLength={4000}
               />
             </label>
-            <label className="field">
+            <div className="field">
               <span>归属</span>
-              <select
+              <StudioSelect<'shared' | 'role'>
+                ariaLabel="MCP 归属"
                 value={ownership}
-                aria-label="MCP 归属"
-                onChange={(event) => {
-                  setOwnership(event.target.value as 'shared' | 'role');
+                options={[
+                  { value: 'shared', label: '共享库', description: '可由多个角色显式挂载' },
+                  { value: 'role', label: '当前角色专属', description: '仅当前角色可绑定' }
+                ]}
+                onChange={(next) => {
+                  setOwnership(next);
                   setDirty(true);
                 }}
-              >
-                <option value="shared">共享库</option>
-                <option value="role">当前角色专属</option>
-              </select>
-            </label>
+              />
+            </div>
           </>
         ) : (
           <div className="skills-created-summary">

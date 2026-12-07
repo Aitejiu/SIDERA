@@ -24,6 +24,18 @@ vi.mock('../src/shared/api/client.js', async (importOriginal) => {
 
 const { ConnectionsPage } = await import('../src/features/connections/ConnectionsPage.js');
 
+async function chooseStudioOption(
+  user: ReturnType<typeof userEvent.setup>,
+  trigger: HTMLElement,
+  optionLabel: string
+): Promise<void> {
+  await user.click(trigger);
+  const escaped = optionLabel.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  await user.click(
+    await screen.findByRole('option', { name: new RegExp(`^${escaped}`) })
+  );
+}
+
 const credential: CredentialSummary = {
   credentialId: '44444444-4444-4444-8444-444444444444',
   alias: 'fixture-key',
@@ -115,7 +127,7 @@ describe('connections secret lifecycle', () => {
     await user.click(screen.getByRole('button', { name: '新建密钥' }));
     await user.type(screen.getByLabelText(/^密钥别名/), 'new-mcp-key');
     await user.type(screen.getByLabelText(/^Secret/), 'synthetic-mcp-secret');
-    await user.selectOptions(screen.getByLabelText('凭据用途'), 'mcp');
+    await chooseStudioOption(user, screen.getByLabelText('凭据用途'), 'MCP');
     await user.click(screen.getByRole('button', { name: '保存密钥' }));
     await waitFor(() => expect(api.createCredential).toHaveBeenCalledWith({
       alias: 'new-mcp-key',

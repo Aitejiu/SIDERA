@@ -155,13 +155,15 @@ describe('role resource bindings', () => {
     expect(api.getResource).toHaveBeenCalledWith(skillId, 1);
     expect(api.getResource).toHaveBeenCalledWith(integrationId, 3);
     expect(screen.getByText('升级到 R2')).toBeVisible();
-    const select = screen.getByRole('combobox', { name: '添加Skill候选' });
-    expect(select).not.toHaveTextContent('目录最新 Skill');
-    expect(select).toHaveTextContent('共享候选');
-    expect(select).toHaveTextContent('当前角色候选');
-    expect(select).not.toHaveTextContent('其它角色候选');
-    expect(select).not.toHaveTextContent('归档候选');
-    expect(select).not.toHaveTextContent('缺包候选');
+    const user = userEvent.setup();
+    await user.click(screen.getByRole('combobox', { name: '添加Skill候选' }));
+    const candidates = await screen.findByRole('listbox', { name: '添加Skill候选' });
+    expect(candidates).not.toHaveTextContent('目录最新 Skill');
+    expect(candidates).toHaveTextContent('共享候选');
+    expect(candidates).toHaveTextContent('当前角色候选');
+    expect(candidates).not.toHaveTextContent('其它角色候选');
+    expect(candidates).not.toHaveTextContent('归档候选');
+    expect(candidates).not.toHaveTextContent('缺包候选');
     expect(api.updateRole).not.toHaveBeenCalled();
   });
 
@@ -378,7 +380,8 @@ describe('role resource bindings', () => {
       />
     );
     await screen.findByText('目录最新 Skill');
-    await user.selectOptions(screen.getByRole('combobox', { name: '添加Skill候选' }), latestSkillId);
+    await user.click(screen.getByRole('combobox', { name: '添加Skill候选' }));
+    await user.click(screen.getByRole('option', { name: /^共享候选/ }));
     await user.click(screen.getByRole('button', { name: '添加绑定' }));
     await waitFor(() => {
       expect(readDraft<{ refs: RoleSummary['resources'] }>(draftKey('role', roleId, 'resources'))?.refs).toEqual([

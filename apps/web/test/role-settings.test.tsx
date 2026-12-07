@@ -109,7 +109,8 @@ describe('role settings field independence', () => {
       />
     );
     await waitFor(() => expect(api.resolveRole).toHaveBeenCalled());
-    await user.selectOptions(screen.getByLabelText('角色运行配置'), configs[1]!.runtimeConfigId);
+    await user.click(screen.getByLabelText('角色运行配置'));
+    await user.click(screen.getByRole('option', { name: /^配置二/ }));
     expect(screen.getByText(/未保存字段：运行配置/)).toBeVisible();
     await user.click(screen.getByRole('button', { name: '保存角色设置' }));
     await waitFor(() =>

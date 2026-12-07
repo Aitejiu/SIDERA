@@ -40,8 +40,7 @@ const chatApiMock = vi.hoisted(() => ({
   getChatWorkspace: vi.fn(),
   getChatWorkspaceTree: vi.fn(),
   runLocalCommand: vi.fn(),
-  submitInput: vi.fn(),
-  listInteractiveTerminals: vi.fn()
+  submitInput: vi.fn()
 }));
 
 vi.mock('../src/shared/api/client.js', async (importOriginal) => {
@@ -61,8 +60,7 @@ vi.mock('../src/shared/api/client.js', async (importOriginal) => {
       getChatWorkspace: chatApiMock.getChatWorkspace,
       getChatWorkspaceTree: chatApiMock.getChatWorkspaceTree,
       runLocalCommand: chatApiMock.runLocalCommand,
-      submitInput: chatApiMock.submitInput,
-      listInteractiveTerminals: chatApiMock.listInteractiveTerminals
+      submitInput: chatApiMock.submitInput
     },
     listAllInputs: (chatId: string, signal?: AbortSignal) =>
       chatApiMock.listInputs(chatId, 0, 200, signal),

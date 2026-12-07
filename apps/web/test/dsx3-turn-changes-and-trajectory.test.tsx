@@ -46,7 +46,6 @@ const api = vi.hoisted(() => ({
   getLocalApps: vi.fn(),
   openLocalWorkspaceTarget: vi.fn(),
   getChatWorkspaceFilePreviewText: vi.fn(),
-  listInteractiveTerminals: vi.fn(),
   listResources: vi.fn()
 }));
 
@@ -616,7 +615,6 @@ beforeEach(() => {
     suggestions: [{ path: '/tmp/dsx3-repo', label: 'dsx3-repo' }],
     truncated: false
   });
-  api.listInteractiveTerminals.mockResolvedValue({ terminals: [] });
   api.listResources.mockResolvedValue([]);
 });
 
@@ -2121,9 +2119,6 @@ describe('DSX-3 ChatWorkspace end-to-end integration (zero extra fetches on å¯¹è
         runtimes={[runtime]}
         resources={[]}
         onChatChanged={vi.fn(async () => undefined)}
-        onOpenChat={vi.fn()}
-        onOpenTerminal={vi.fn()}
-        onOpenRuntimes={vi.fn()}
         onArchive={vi.fn()}
         onStartNewChat={vi.fn()}
       />

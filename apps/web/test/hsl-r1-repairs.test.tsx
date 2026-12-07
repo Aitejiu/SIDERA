@@ -506,7 +506,7 @@ describe('HSL-R1 skill selection and host import', () => {
   });
 });
 
-describe('HSL-R1 MCP JSON validation and terminal navigation', () => {
+describe('HSL-R1 MCP JSON validation and primary navigation', () => {
   it('shows a Chinese syntax warning and disables probe/save until the JSON is valid', async () => {
     api.parseMcpJson.mockRejectedValue(new Error('MCP JSON is not valid JSON'));
     const user = userEvent.setup();
@@ -647,10 +647,8 @@ describe('HSL-R1 MCP JSON validation and terminal navigation', () => {
     expect(screen.getByRole('button', { name: '保存' })).toBeDisabled();
   });
 
-  it('adds a terminal entry and stops highlighting chats on /terminals', async () => {
-    const onOpenTerminals = vi.fn();
-    const user = userEvent.setup();
-    const { rerender } = render(
+  it('offers exactly the five primary destinations without a terminal entry', () => {
+    render(
       <WorkbenchSidebar
         active="chats"
         isDrawer
@@ -659,30 +657,16 @@ describe('HSL-R1 MCP JSON validation and terminal navigation', () => {
         onOpenRoles={() => undefined}
         onOpenSkills={() => undefined}
         onOpenRuntimes={() => undefined}
-        onOpenTerminals={onOpenTerminals}
         onOpenConnections={() => undefined}
       />
     );
-    const terminal = screen.getByRole('button', { name: '交互终端' });
-    await user.click(terminal);
-    expect(onOpenTerminals).toHaveBeenCalled();
-    rerender(
-      <WorkbenchSidebar
-        active="terminals"
-        isDrawer
-        showSessionTree={false}
-        onOpenChats={() => undefined}
-        onOpenRoles={() => undefined}
-        onOpenSkills={() => undefined}
-        onOpenRuntimes={() => undefined}
-        onOpenTerminals={onOpenTerminals}
-        onOpenConnections={() => undefined}
-      />
-    );
-    expect(screen.getByRole('button', { name: '交互终端' })).toHaveAttribute(
+    const nav = screen.getByRole('navigation', { name: '主导航' });
+    expect(within(nav).getAllByRole('button')).toHaveLength(5);
+    expect(within(nav).queryByRole('button', { name: '交互终端' })).toBeNull();
+    expect(within(nav).queryByRole('button', { name: '终端' })).toBeNull();
+    expect(within(nav).getByRole('button', { name: '对话' })).toHaveAttribute(
       'aria-current',
       'page'
     );
-    expect(screen.getByRole('button', { name: '对话' })).not.toHaveAttribute('aria-current');
   });
 });

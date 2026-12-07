@@ -32,8 +32,7 @@ const api = vi.hoisted(() => ({
   updateRole: vi.fn(),
   getRuntimeConfig: vi.fn(),
   createRuntimeConfig: vi.fn(),
-  updateRuntimeConfig: vi.fn(),
-  listInteractiveTerminals: vi.fn()
+  updateRuntimeConfig: vi.fn()
 }));
 
 vi.mock('../src/shared/api/client.js', async (importOriginal) => {
@@ -57,8 +56,7 @@ vi.mock('../src/shared/api/client.js', async (importOriginal) => {
       updateRole: api.updateRole,
       getRuntimeConfig: api.getRuntimeConfig,
       createRuntimeConfig: api.createRuntimeConfig,
-      updateRuntimeConfig: api.updateRuntimeConfig,
-      listInteractiveTerminals: api.listInteractiveTerminals
+      updateRuntimeConfig: api.updateRuntimeConfig
     }
   };
 });
@@ -152,7 +150,6 @@ beforeEach(() => {
     missing: []
   });
   api.getRuntimeConfig.mockResolvedValue(cfgA);
-  api.listInteractiveTerminals.mockResolvedValue([]);
 });
 
 afterEach(() => {

@@ -16,7 +16,6 @@ import {
   Search,
   Settings,
   SlidersHorizontal,
-  TerminalSquare,
   X
 } from 'lucide-react';
 
@@ -60,7 +59,6 @@ export interface WorkbenchSidebarProps {
   readonly onOpenRoles: () => void;
   readonly onOpenSkills: () => void;
   readonly onOpenRuntimes: () => void;
-  readonly onOpenTerminals?: () => void;
   readonly onOpenConnections: () => void;
   readonly onSelectChat?: (chat: ChatSummary) => void;
   readonly onChatWithRole?: (roleId: string) => void;
@@ -296,7 +294,6 @@ export function WorkbenchSidebar({
   onOpenRoles,
   onOpenSkills,
   onOpenRuntimes,
-  onOpenTerminals,
   onOpenConnections,
   onSelectChat,
   onChatWithRole,
@@ -771,19 +768,6 @@ export function WorkbenchSidebar({
 
           <button
             type="button"
-            className={navButtonClass(active === 'terminals')}
-            aria-label="交互终端"
-            aria-current={active === 'terminals' ? 'page' : undefined}
-            title="交互终端"
-            onClick={onOpenTerminals}
-            disabled={onOpenTerminals === undefined}
-          >
-            <TerminalSquare size={13} aria-hidden="true" />
-            <span>终端</span>
-          </button>
-
-          <button
-            type="button"
             className={navButtonClass(active === 'connections')}
             aria-label="连接与凭据"
             aria-current={active === 'connections' ? 'page' : undefined}
@@ -1111,11 +1095,6 @@ export function WorkbenchSidebar({
         </>
       ) : null}
 
-      {isDrawer ? (
-        <footer className="workbench-sidebar__footer">
-          <span>仅监听本机回环地址</span>
-        </footer>
-      ) : null}
     </aside>
   );
 }

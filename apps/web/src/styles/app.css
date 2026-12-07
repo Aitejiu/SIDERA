@@ -1187,8 +1187,8 @@
 
 .approval-card:focus,
 .approval-card__status:focus {
-  outline: 2px solid var(--focus);
-  outline-offset: 2px;
+  outline: none;
+  box-shadow: 0 0 0 3px var(--focus-ring);
 }
 
 .assistant-error,
@@ -1683,8 +1683,8 @@
 
 .field input:focus-visible,
 .field textarea:focus-visible {
-  outline: 2px solid var(--focus);
-  outline-offset: 1px;
+  outline: none;
+  box-shadow: 0 0 0 3px var(--focus-ring);
 }
 
 .field small {
@@ -1725,12 +1725,14 @@
 }
 
 .quiet-button {
-  min-height: 30px;
-  padding: 0 10px;
+  height: var(--control-h-md);
+  min-height: var(--control-h-md);
+  padding: 0 12px;
   border-color: var(--control-border);
   background: var(--surface);
+  box-shadow: var(--shadow-sm);
   color: var(--secondary);
-  font-size: 12px;
+  font-size: var(--text-caption);
 }
 
 .quiet-button:hover:not(:disabled) {
@@ -1739,11 +1741,12 @@
 }
 
 .primary-button {
-  min-height: 30px;
-  padding: 0 12px;
+  height: var(--control-h-md);
+  min-height: var(--control-h-md);
+  padding: 0 14px;
   background: var(--primary);
   color: var(--primary-foreground);
-  font-size: 12px;
+  font-size: var(--text-caption);
   font-weight: 500;
 }
 
@@ -1758,13 +1761,15 @@
 }
 
 .secondary-button {
-  min-height: 30px;
-  padding: 0 11px;
-  border: 1px solid var(--ink);
+  height: var(--control-h-md);
+  min-height: var(--control-h-md);
+  padding: 0 12px;
+  border: 1px solid var(--control-border);
   border-radius: var(--radius-md);
   background: var(--surface);
+  box-shadow: var(--shadow-sm);
   color: var(--ink);
-  font-size: 12px;
+  font-size: var(--text-caption);
   font-weight: 500;
   cursor: pointer;
 }
@@ -1774,8 +1779,8 @@
 }
 
 .secondary-button:focus-visible {
-  outline: 2px solid var(--focus);
-  outline-offset: 2px;
+  outline: none;
+  box-shadow: 0 0 0 3px var(--focus-ring);
 }
 
 .icon-button {

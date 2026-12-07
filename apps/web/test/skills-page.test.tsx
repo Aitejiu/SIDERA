@@ -316,7 +316,8 @@ describe('Skills directory', () => {
     renderPage();
     await user.click(screen.getByRole('button', { name: '新建技能' }));
     await user.type(screen.getByRole('textbox', { name: 'Skill 显示名称' }), '角色专属');
-    await user.selectOptions(screen.getByRole('combobox', { name: '技能适用范围' }), roleId);
+    await user.click(screen.getByRole('combobox', { name: '技能适用范围' }));
+    await user.click(screen.getByRole('option', { name: /^目录角色/ }));
     await user.click(screen.getByRole('button', { name: '创建并保存包' }));
     await waitFor(() => expect(api.saveSkillPackage).toHaveBeenCalledTimes(1));
     expect(api.createResource).toHaveBeenCalledWith({

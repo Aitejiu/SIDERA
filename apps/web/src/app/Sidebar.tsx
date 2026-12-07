@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type RefObject } from 'react';
+import { Fragment, useEffect, useRef, useState, type RefObject } from 'react';
 import {
   Bot,
   Boxes,
@@ -8,7 +8,6 @@ import {
   PanelLeftClose,
   PanelLeftOpen,
   SlidersHorizontal,
-  TerminalSquare,
   X
 } from 'lucide-react';
 
@@ -18,7 +17,6 @@ export type SidebarSection =
   | 'skills'
   | 'runtimes'
   | 'runtime-configs'
-  | 'terminals'
   | 'connections'
   | 'none';
 
@@ -47,7 +45,6 @@ export interface SidebarProps {
   readonly onOpenRoles: () => void;
   readonly onOpenSkills: () => void;
   readonly onOpenRuntimes: () => void;
-  readonly onOpenTerminals?: () => void;
   readonly onOpenConnections: () => void;
   readonly onToggleAppearance?: () => void;
   readonly appearanceOpen?: boolean;
@@ -60,6 +57,7 @@ interface PrimaryNavItem {
   readonly active: boolean;
   readonly onClick: () => void;
   readonly icon: typeof MessageSquare;
+  readonly group: '工作区' | '环境与资源';
 }
 
 function activityTone(activity: SidebarActivity): 'running' | 'attention' | 'completed' | 'none' {
@@ -79,7 +77,6 @@ export function Sidebar({
   onOpenRoles,
   onOpenSkills,
   onOpenRuntimes,
-  onOpenTerminals,
   onOpenConnections,
   onToggleAppearance,
   appearanceOpen = false,
@@ -157,42 +154,40 @@ export function Sidebar({
       label: '对话',
       active: chatsActive,
       onClick: onOpenChats,
-      icon: MessageSquare
+      icon: MessageSquare,
+      group: '工作区'
     },
     {
       key: 'roles',
       label: '智能体',
       active: active === 'roles',
       onClick: onOpenRoles,
-      icon: Bot
+      icon: Bot,
+      group: '工作区'
     },
     {
       key: 'runtimes',
       label: '运行时',
       active: runtimesActive,
       onClick: onOpenRuntimes,
-      icon: Cpu
-    },
-    {
-      key: 'terminals',
-      label: '终端',
-      active: active === 'terminals',
-      onClick: onOpenTerminals ?? (() => undefined),
-      icon: TerminalSquare
+      icon: Cpu,
+      group: '环境与资源'
     },
     {
       key: 'connections',
       label: '连接与凭据',
       active: active === 'connections',
       onClick: onOpenConnections,
-      icon: KeyRound
+      icon: KeyRound,
+      group: '环境与资源'
     },
     {
       key: 'skills',
       label: '技能库',
       active: active === 'skills',
       onClick: onOpenSkills,
-      icon: Boxes
+      icon: Boxes,
+      group: '环境与资源'
     }
   ];
 
@@ -238,13 +233,19 @@ export function Sidebar({
       </div>
 
       <nav className="global-sidebar__nav" aria-label="主导航">
-        {navItems.map((item) => {
+        {navItems.map((item, index) => {
           const Icon = item.icon;
           const isChats = item.key === 'chats';
           const badge = isChats && tone !== 'none' && activity !== undefined;
+          const showGroup = !collapsed && navItems[index - 1]?.group !== item.group;
           return (
+            <Fragment key={item.key}>
+            {showGroup ? (
+              <span className="global-sidebar__group-label" role="presentation">
+                {item.group}
+              </span>
+            ) : null}
             <div
-              key={item.key}
               ref={isChats ? peekAnchorRef : undefined}
               className="global-sidebar__nav-row"
               onMouseEnter={() => {
@@ -334,6 +335,7 @@ export function Sidebar({
                 </div>
               ) : null}
             </div>
+            </Fragment>
           );
         })}
       </nav>
@@ -354,9 +356,6 @@ export function Sidebar({
             <SlidersHorizontal size={15} aria-hidden="true" />
             {!collapsed ? <span>外观与布局</span> : null}
           </button>
-        ) : null}
-        {!collapsed ? (
-          <span className="global-sidebar__footnote">仅监听本机回环地址</span>
         ) : null}
       </footer>
     </aside>

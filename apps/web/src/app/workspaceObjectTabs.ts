@@ -1,6 +1,6 @@
 import { hydrateTabs, type ChatTabsState } from './workspaceTabsState.js';
 
-export type ObjectKind = 'chat' | 'role' | 'runtime' | 'runtime-config' | 'skill' | 'terminal';
+export type ObjectKind = 'chat' | 'role' | 'runtime' | 'runtime-config' | 'skill';
 
 export interface ObjectTab {
   readonly kind: ObjectKind;
@@ -36,8 +36,6 @@ export function objectNeutralPath(kind: ObjectKind): string {
       return '/runtime-configs';
     case 'skill':
       return '/skills';
-    case 'terminal':
-      return '/terminals';
   }
 }
 
@@ -53,8 +51,6 @@ export function objectPath(kind: ObjectKind, id: string): string {
       return `/runtime-configs/${encodeURIComponent(id)}`;
     case 'skill':
       return `/skills/${encodeURIComponent(id)}`;
-    case 'terminal':
-      return `/terminals/${encodeURIComponent(id)}`;
   }
 }
 
@@ -114,8 +110,7 @@ function validKind(value: unknown): value is ObjectKind {
     value === 'role' ||
     value === 'runtime' ||
     value === 'runtime-config' ||
-    value === 'skill' ||
-    value === 'terminal'
+    value === 'skill'
   );
 }
 
@@ -147,6 +142,10 @@ export function hydrateObjectTabs(
     for (const value of record.tabs) {
       if (!value || typeof value !== 'object') return fromLegacy(hydrateTabs(legacyRaw));
       const tab = value as Record<string, unknown>;
+      // The terminal entry point was removed from the Web UI. Older tab caches
+      // legitimately contain `kind:'terminal'`; drop just those entries and keep
+      // every other open object instead of failing the whole tab restore.
+      if (tab.kind === 'terminal') continue;
       if (!validKind(tab.kind) || typeof tab.id !== 'string' || tab.id.trim() === '') {
         return fromLegacy(hydrateTabs(legacyRaw));
       }

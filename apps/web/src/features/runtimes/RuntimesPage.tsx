@@ -10,6 +10,7 @@ import type {
 } from '../chat/types.js';
 import { chatApi } from '../../shared/api/client.js';
 import { Dialog } from '../../shared/ui/Dialog.js';
+import { StudioSelect } from '../../shared/ui/StudioSelect.js';
 import { EmptyState, ErrorNotice, LoadingState } from '../config/layout.js';
 import { RuntimeBrandIcon } from './RuntimeBrandIcon.js';
 import { RuntimeInstallGuide } from './RuntimeInstallGuide.js';
@@ -463,16 +464,21 @@ function RegisterRuntimeDialog({
     >
       <div className="config-form">
         {error ? <ErrorNotice message={error} /> : null}
-        <label className="field">
+        <div className="field">
           <span>运行时类型</span>
-          <select value={kind} onChange={(event) => setKind(event.target.value)} disabled={busy}>
-            {RUNTIME_KINDS.map((entry) => (
-              <option key={entry.kind} value={entry.kind}>
-                {entry.displayName} ({entry.primaryCommand})
-              </option>
-            ))}
-          </select>
-        </label>
+          <StudioSelect
+            ariaLabel="运行时类型"
+            value={kind}
+            disabled={busy}
+            searchable
+            options={RUNTIME_KINDS.map((entry) => ({
+              value: entry.kind,
+              label: entry.displayName,
+              description: entry.primaryCommand
+            }))}
+            onChange={(nextKind) => setKind(nextKind)}
+          />
+        </div>
         <label className="field">
           <span>可执行文件绝对路径</span>
           <input

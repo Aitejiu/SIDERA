@@ -30,6 +30,18 @@ vi.mock('../src/shared/api/client.js', async (importOriginal) => {
 
 const { McpDefinitionEditor } = await import('../src/features/roles/resources/McpDefinitionEditor.js');
 
+async function chooseStudioOption(
+  user: ReturnType<typeof userEvent.setup>,
+  trigger: HTMLElement,
+  optionLabel: string
+): Promise<void> {
+  await user.click(trigger);
+  const escaped = optionLabel.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  await user.click(
+    await screen.findByRole('option', { name: new RegExp(`^${escaped}`) })
+  );
+}
+
 const now = '2026-11-18T00:00:00.000Z';
 const roleId = '11111111-1111-4111-8111-111111111111';
 const mcpId = '22222222-2222-4222-8222-222222222222';
@@ -162,12 +174,15 @@ describe('MCP definition editor', () => {
     await user.click(screen.getByRole('button', { name: '添加' }));
     const name = screen.getByLabelText('环境变量名称 2');
     await user.type(name, 'MCP_SECRET');
-    await user.selectOptions(screen.getByLabelText('环境变量类型 2'), 'secret');
-    const credential = screen.getByLabelText('环境变量凭据 2');
-    expect(credential).toHaveTextContent('mcp-key');
-    expect(credential).not.toHaveTextContent('mcp-revoked');
-    expect(credential).not.toHaveTextContent('model-key');
-    await user.selectOptions(credential, credentialMpcId);
+    await chooseStudioOption(user, screen.getByLabelText('环境变量类型 2'), 'MCP 凭据');
+    await user.click(screen.getByLabelText('环境变量凭据 2'));
+    const credentialList = await screen.findByRole('listbox', {
+      name: '环境变量凭据 2'
+    });
+    expect(credentialList).toHaveTextContent('mcp-key');
+    expect(credentialList).not.toHaveTextContent('mcp-revoked');
+    expect(credentialList).not.toHaveTextContent('model-key');
+    await user.click(screen.getByRole('option', { name: /^mcp-key/ }));
     await user.click(screen.getByRole('button', { name: '保存定义' }));
     await waitFor(() => expect(api.saveMcpDefinition).toHaveBeenCalledTimes(1));
     const [id, revision, input] = api.saveMcpDefinition.mock.calls[0]!;

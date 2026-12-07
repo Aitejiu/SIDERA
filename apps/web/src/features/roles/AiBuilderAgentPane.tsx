@@ -8,7 +8,9 @@ import type {
   RuntimeNativeStatus
 } from '../chat/types.js';
 import { chatApi } from '../../shared/api/client.js';
+import { StudioSelect } from '../../shared/ui/StudioSelect.js';
 import { ActorAvatar } from './ActorAvatar.js';
+import { RuntimeBrandIcon } from '../runtimes/RuntimeBrandIcon.js';
 import { runtimeDisplayName, formatRuntimeVersion } from '../runtimes/runtimeCatalog.js';
 import { ChatMarkdown } from '../chat/ChatMarkdown.js';
 import {
@@ -324,50 +326,52 @@ export function AiBuilderAgentPane({
             <Wand2 size={13} aria-hidden="true" />
             构建助手
           </span>
-          <label className="ai-builder__carrier">
+          <div className="ai-builder__carrier">
             <span className="sr-only">生成助手 CLI</span>
-            <select
-              aria-label="生成助手 CLI"
+            <StudioSelect
+              ariaLabel="生成助手 CLI"
+              size="sm"
+              placeholder={builders.length === 0 ? '没有可用的构建助手' : '选择生成助手 CLI'}
               value={builderRuntimeId}
               disabled={busy || builders.length === 0}
-              onChange={(event) => {
-                setBuilderRuntimeId(event.target.value);
+              options={builders.map((runtime) => ({
+                value: runtime.runtimeId,
+                label: `${runtimeDisplayName(runtime.kind, runtime.brand)} · ${formatRuntimeVersion(runtime.version)}`,
+                description: runtime.executablePath,
+                icon: (
+                  <RuntimeBrandIcon kind={runtime.kind} brand={runtime.brand} size={14} />
+                )
+              }))}
+              onChange={(runtimeId) => {
+                setBuilderRuntimeId(runtimeId);
                 setSelectedModelKey('');
                 nativeSessionRef.current = null;
                 setError(null);
               }}
-            >
-              {builders.length === 0 ? <option value="">没有可用的构建助手</option> : null}
-              {builders.map((runtime) => (
-                <option key={runtime.runtimeId} value={runtime.runtimeId}>
-                  {runtimeDisplayName(runtime.kind, runtime.brand)} ·{' '}
-                  {formatRuntimeVersion(runtime.version)}
-                </option>
-              ))}
-            </select>
-          </label>
+            />
+          </div>
           {status !== undefined && status.models.length > 0 ? (
-            <label className="ai-builder__model">
+            <div className="ai-builder__model">
               <span className="sr-only">AI 构建助手模型</span>
-              <select
-                aria-label="AI 构建助手模型"
+              <StudioSelect
+                ariaLabel="AI 构建助手模型"
+                size="sm"
                 value={selectedModelKeyValue}
                 disabled={busy}
-                onChange={(event) => {
-                  setSelectedModelKey(event.target.value);
+                options={status.models.map((model) => {
+                  const key = `${model.providerId}/${model.modelId}`;
+                  return {
+                    value: key,
+                    label: model.displayName ?? model.modelId,
+                    description: model.providerId
+                  };
+                })}
+                onChange={(key) => {
+                  setSelectedModelKey(key);
                   nativeSessionRef.current = null;
                 }}
-              >
-                {status.models.map((model) => {
-                  const key = `${model.providerId}/${model.modelId}`;
-                  return (
-                    <option key={key} value={key}>
-                      {model.displayName ?? model.modelId}
-                    </option>
-                  );
-                })}
-              </select>
-            </label>
+              />
+            </div>
           ) : null}
           <span className="config-subline">
             {status?.auth?.status === 'present' ? '已登录' : '账号未确认'}
@@ -490,36 +494,52 @@ export function AiBuilderAgentPane({
           </div>
           <div className="ai-builder__card-row">
             <span className="config-subline">运行环境</span>
-            <select
-              aria-label="预览运行环境"
+            <StudioSelect
+              ariaLabel="预览运行环境"
+              size="sm"
+              placeholder="尚未选择"
               value={draft.runtimeId}
-              onChange={(event) =>
+              options={runtimes.map((runtime) => ({
+                value: runtime.runtimeId,
+                label: `${runtimeDisplayName(runtime.kind, runtime.brand)} · ${formatRuntimeVersion(runtime.version)}`,
+                description: runtime.executablePath,
+                icon: (
+                  <RuntimeBrandIcon kind={runtime.kind} brand={runtime.brand} size={14} />
+                )
+              }))}
+              onChange={(runtimeId) =>
                 onChange({
-                  runtimeId: event.target.value,
+                  runtimeId,
                   providerId: '',
                   modelId: '',
                   effort: ''
                 })
               }
-            >
-              <option value="">尚未选择</option>
-              {runtimes.map((runtime) => (
-                <option key={runtime.runtimeId} value={runtime.runtimeId}>
-                  {runtimeDisplayName(runtime.kind, runtime.brand)}
-                </option>
-              ))}
-            </select>
+            />
           </div>
           <div className="ai-builder__card-row">
             <span className="config-subline">模型</span>
-            <select
-              aria-label="预览模型"
+            <StudioSelect
+              ariaLabel="预览模型"
+              size="sm"
               value={draft.modelId}
               disabled={targetModels.length === 0}
-              onChange={(event) => {
-                const model = targetModels.find(
-                  (item) => item.modelId === event.target.value
-                );
+              placeholder={targetModels.length === 0 ? '跟随运行环境默认' : '选择模型'}
+              options={[
+                {
+                  value: '',
+                  label:
+                    targetModels.length === 0 ? '跟随运行环境默认' : '选择模型',
+                  disabled: targetModels.length > 0
+                },
+                ...targetModels.map((model) => ({
+                  value: model.modelId,
+                  label: model.displayName ?? model.modelId,
+                  description: model.providerId
+                }))
+              ]}
+              onChange={(modelId) => {
+                const model = targetModels.find((item) => item.modelId === modelId);
                 if (model === undefined) return;
                 onChange({
                   providerId: model.providerId,
@@ -527,17 +547,7 @@ export function AiBuilderAgentPane({
                   effort: model.defaultEffort ?? ''
                 });
               }}
-            >
-              <option value="">{targetModels.length === 0 ? '跟随运行环境默认' : '选择模型'}</option>
-              {targetModels.map((model) => (
-                <option
-                  key={`${model.providerId}/${model.modelId}`}
-                  value={model.modelId}
-                >
-                  {model.displayName ?? model.modelId}
-                </option>
-              ))}
-            </select>
+            />
           </div>
           <div className="ai-builder__card-row ai-builder__card-row--stack">
             <span className="config-subline">系统指令</span>

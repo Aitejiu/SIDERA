@@ -44,7 +44,6 @@ const api = vi.hoisted(() => ({
   getDirectorySuggestions: vi.fn(),
   getChatWorkspace: vi.fn(),
   getChatWorkspaceTree: vi.fn(),
-  listInteractiveTerminals: vi.fn(),
   updateSettings: vi.fn()
 }));
 
@@ -237,7 +236,6 @@ beforeEach(() => {
     totalEntries: 0,
     truncated: false
   });
-  api.listInteractiveTerminals.mockResolvedValue([]);
 });
 
 afterEach(() => {

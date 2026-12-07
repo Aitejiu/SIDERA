@@ -9,6 +9,7 @@ import type {
   RoleSummary
 } from '../../chat/types.js';
 import { ApiError, chatApi } from '../../../shared/api/client.js';
+import { StudioSelect } from '../../../shared/ui/StudioSelect.js';
 import {
   bumpObjectEditVersion,
   clearDraft,
@@ -590,23 +591,28 @@ export function RoleResourcesPanel({
 
       {unavailableReason === undefined ? (
       <div className="resource-binding-toolbar">
-        <label className="field">
+        <div className="field">
           <span>添加{memoryView ? '记忆' : kind === 'skill' ? ' Skill' : ' MCP'}候选</span>
-          <select
+          <StudioSelect
+            ariaLabel={`添加${memoryView ? '记忆' : kind === 'skill' ? 'Skill' : 'MCP'}候选`}
+            placeholder="选择共享或当前角色专属资源"
             value={candidateId}
-            onChange={(event) => setCandidateId(event.target.value)}
-            aria-label={`添加${memoryView ? '记忆' : kind === 'skill' ? 'Skill' : 'MCP'}候选`}
-          >
-            <option value="">选择共享或当前角色专属资源</option>
-            {candidates
-              .filter((resource) => !refs.some((ref) => ref.resourceId === resource.resourceId))
-              .map((resource) => (
-                <option key={resource.resourceId} value={resource.resourceId}>
-                  {resource.name || '未命名'} · R{resource.revision} · {ownershipLabel(resource, role.roleId)}
-                </option>
-              ))}
-          </select>
-        </label>
+            searchable
+            options={[
+              { value: '', label: '选择共享或当前角色专属资源' },
+              ...candidates
+                .filter(
+                  (resource) => !refs.some((ref) => ref.resourceId === resource.resourceId)
+                )
+                .map((resource) => ({
+                  value: resource.resourceId,
+                  label: `${resource.name || '未命名'} · R${resource.revision}`,
+                  description: ownershipLabel(resource, role.roleId)
+                }))
+            ]}
+            onChange={(resourceId) => setCandidateId(resourceId)}
+          />
+        </div>
         <button type="button" className="secondary-button" onClick={add} disabled={!canAdd}>
           <Plus size={14} aria-hidden="true" />
           添加绑定

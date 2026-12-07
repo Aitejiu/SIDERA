@@ -4,11 +4,19 @@ import { Archive, Brain, Plus, RefreshCw, Search } from 'lucide-react';
 import type {
   MemoryConnectionDraft,
   MemoryConnectionSummary,
-  RoleSummary
+  RoleSummary,
+  RuntimeConfigSummary,
+  RuntimeInstallation
 } from '../chat/types.js';
 import { clearDraft, draftKey, readDraft, writeDraft } from '../../app/objectDrafts.js';
 import { ApiError, chatApi } from '../../shared/api/client.js';
 import { Dialog } from '../../shared/ui/Dialog.js';
+import { StudioSelect } from '../../shared/ui/StudioSelect.js';
+import { ActorAvatar } from '../roles/ActorAvatar.js';
+import {
+  formatRuntimeVersion,
+  runtimeDisplayName
+} from '../runtimes/runtimeCatalog.js';
 import {
   EmptyState,
   ErrorNotice,
@@ -21,6 +29,8 @@ interface MemoryConnectionsPanelProps {
   readonly roles?: readonly RoleSummary[];
   readonly rolesLoading?: boolean;
   readonly rolesError?: string | null;
+  readonly configs?: readonly RuntimeConfigSummary[];
+  readonly runtimes?: readonly RuntimeInstallation[];
   readonly createRequest?: number;
   readonly refreshRequest?: number;
   readonly onChanged?: () => void;
@@ -319,6 +329,8 @@ export function MemoryConnectionsPanel({
   roles,
   rolesLoading = false,
   rolesError = null,
+  configs = [],
+  runtimes = [],
   createRequest = 0,
   refreshRequest = 0,
   onChanged
@@ -647,6 +659,8 @@ export function MemoryConnectionsPanel({
           roles={roles}
           rolesLoading={rolesLoading}
           rolesError={rolesError}
+          configs={configs}
+          runtimes={runtimes}
           pending={pendingCreate}
           reconciled={createReconciled}
           reconciling={createReconciling}
@@ -688,6 +702,8 @@ function CreateMemoryDialog({
   roles,
   rolesLoading,
   rolesError,
+  configs = [],
+  runtimes = [],
   pending,
   reconciled,
   reconciling,
@@ -699,6 +715,8 @@ function CreateMemoryDialog({
   readonly roles: readonly RoleSummary[] | undefined;
   readonly rolesLoading: boolean;
   readonly rolesError: string | null | undefined;
+  readonly configs?: readonly RuntimeConfigSummary[];
+  readonly runtimes?: readonly RuntimeInstallation[];
   readonly pending: PendingMemoryCreate | null;
   readonly reconciled: boolean;
   readonly reconciling: boolean;
@@ -709,6 +727,15 @@ function CreateMemoryDialog({
 }) {
   const rolesUnverified = rolesLoading || rolesError !== null || roles === undefined;
   const roleOptions = (roles ?? []).filter((role) => !role.archived);
+  const configById = new Map(configs.map((config) => [config.runtimeConfigId, config]));
+  const runtimeById = new Map(runtimes.map((runtime) => [runtime.runtimeId, runtime]));
+  const runtimeLabelForRole = (role: RoleSummary): string | undefined => {
+    const config = role.runtimeConfigId ? configById.get(role.runtimeConfigId) : undefined;
+    const runtime = config?.runtimeId ? runtimeById.get(config.runtimeId) : undefined;
+    return runtime
+      ? `${runtimeDisplayName(runtime.kind, runtime.brand)} · ${formatRuntimeVersion(runtime.version)}`
+      : undefined;
+  };
   const initial = pending?.draft;
   const [name, setName] = useState(initial?.name ?? '');
   const [description, setDescription] = useState(initial?.description ?? '');
@@ -837,19 +864,24 @@ function CreateMemoryDialog({
             disabled={submitting}
           />
         </label>
-        <label className="field">
+        <div className="field">
           <span>所有权</span>
-          <select
+          <StudioSelect
+            ariaLabel="记忆连接所有权"
             value={owner}
-            onChange={(event) => setOwner(event.target.value)}
-            aria-label="记忆连接所有权"
+            searchable
             disabled={submitting || rolesUnverified}
-          >
-            <option value="shared">共享</option>
-            {roleOptions.map((role) => (
-              <option key={role.roleId} value={role.roleId}>{role.name || role.roleId.slice(0, 8)}</option>
-            ))}
-          </select>
+            options={[
+              { value: 'shared', label: '共享', description: '多个智能体可显式挂载' },
+              ...roleOptions.map((role) => ({
+                value: role.roleId,
+                label: role.name || role.roleId.slice(0, 8),
+                description: runtimeLabelForRole(role),
+                icon: <ActorAvatar name={role.name} avatar={role.avatar} size={16} />
+              }))
+            ]}
+            onChange={(nextOwner) => setOwner(nextOwner)}
+          />
           <small>
             {rolesLoading
               ? '正在读取智能体列表，暂只能创建共享连接。'
@@ -859,7 +891,7 @@ function CreateMemoryDialog({
                   ? '智能体列表未提供，暂只能创建共享连接。'
                   : '共享表示可由多个智能体显式挂载；智能体专属仅允许该智能体绑定。'}
           </small>
-        </label>
+        </div>
         <div className="config-facts config-facts--inline config-facts--pair">
           <div><dt>引擎</dt><dd className="config-mono">server-memory 2.1.1</dd></div>
           <div><dt>位置</dt><dd>创建后显示产品数据目录相对摘要</dd></div>

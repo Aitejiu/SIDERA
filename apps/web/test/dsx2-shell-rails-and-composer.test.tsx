@@ -45,8 +45,6 @@ const api = vi.hoisted(() => ({
   getDirectorySuggestions: vi.fn(),
   getChatWorkspace: vi.fn(),
   getChatWorkspaceTree: vi.fn(),
-  listInteractiveTerminals: vi.fn(),
-  closeInteractiveTerminal: vi.fn(),
   submitInput: vi.fn(),
   updateSettings: vi.fn(),
   compactChat: vi.fn(),
@@ -335,7 +333,6 @@ beforeEach(() => {
     truncated: false,
     entries: []
   });
-  api.listInteractiveTerminals.mockResolvedValue([]);
 });
 
 afterEach(() => {
@@ -378,7 +375,7 @@ describe('DSX-2 global collapsible sidebar, chat mini-rails & non-chat isolation
     expect(document.documentElement.style.getPropertyValue('--global-sidebar-width')).toBe('188px');
   });
 
-  it('switches desktop Chat left rail into 44px mini-rail with enabled agent shortcuts and right rail into 40px tool rail with badges & active terminal dot', async () => {
+  it('switches desktop Chat left rail into 44px mini-rail with enabled agent shortcuts and right rail into 40px tool rail with workspace badges', async () => {
     window.history.replaceState({}, '', `/chats/${CHAT_ID_1}`);
     const user = userEvent.setup();
     render(<App />);
@@ -387,39 +384,25 @@ describe('DSX-2 global collapsible sidebar, chat mini-rails & non-chat isolation
     // Right mini-rail appears when drawer is collapsed on desktop
     const rightMiniRail = await screen.findByRole('complementary', { name: '工作区工具缩略栏' });
     expect(within(rightMiniRail).getByRole('button', { name: '打开 Git 变更面板' })).toHaveTextContent('3');
-    expect(api.listInteractiveTerminals).not.toHaveBeenCalled();
+    expect(
+      within(rightMiniRail).queryByRole('button', { name: '打开项目终端面板' })
+    ).toBeNull();
 
-    // Clicking terminal tool icon in 40px right mini-rail opens right drawer directly to terminal tab
-    api.listInteractiveTerminals.mockResolvedValueOnce([
-      {
-        terminalId: 'term-1',
-        runtimeId: CODEX_RUNTIME.runtimeId,
-        runtimeKind: 'codex',
-        workspaceDirectory: '/repos/workbench',
-        generation: 1,
-        identity: { coreId: 'core-1', address: '127.0.0.1:9', pid: 123, createdMs: 1 },
-        state: 'live',
-        cols: 80,
-        rows: 24,
-        turn: 1,
-        exitCode: null,
-        signal: null,
-        exitReason: null,
-        control: null,
-        createdAt: '2026-12-05T01:00:00.000Z',
-        closedAt: null
-      }
-    ]);
-    await user.click(within(rightMiniRail).getByRole('button', { name: '打开项目终端面板' }));
+    // Opening the panel from the mini-rail keeps only the workspace file/Git/diff tabs.
+    await user.click(within(rightMiniRail).getByRole('button', { name: '打开 Git 变更面板' }));
     const drawer = await screen.findByRole('complementary', { name: '工作区文件与 Git 变更' });
-    await waitFor(() => expect(api.listInteractiveTerminals).toHaveBeenCalledTimes(1));
+    expect(within(drawer).getByRole('tab', { name: '文件' })).toBeVisible();
+    expect(within(drawer).getByRole('tab', { name: /Git 变更/ })).toBeVisible();
+    expect(within(drawer).getByRole('tab', { name: '变更对比' })).toBeVisible();
+    expect(within(drawer).queryByRole('tab', { name: '终端' })).toBeNull();
+    expect(within(drawer).queryByText('项目终端')).toBeNull();
 
-    // Collapse drawer -> 40px right mini-rail now shows live terminal green indicator dot
+    // Collapse drawer -> 40px right mini-rail returns without a terminal tool.
     await user.click(within(drawer).getByRole('button', { name: '收起工作区面板' }));
     const collapsedRight = await screen.findByRole('complementary', { name: '工作区工具缩略栏' });
-    await waitFor(() =>
-      expect(collapsedRight.querySelector('.chat-right-mini-rail__dot')).toBeInTheDocument()
-    );
+    expect(
+      within(collapsedRight).queryByRole('button', { name: '打开项目终端面板' })
+    ).toBeNull();
 
     // Collapse Chat left rail -> 44px left mini-rail displays enabled roles (excludes archived role)
     await user.click(screen.getByRole('button', { name: '收起会话侧栏' }));

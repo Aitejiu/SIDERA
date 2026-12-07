@@ -114,15 +114,17 @@ describe('role memory bindings', () => {
     expect(screen.queryByText(/kind:mcp/)).not.toBeInTheDocument();
     expect(screen.queryByText(/PATCH/)).not.toBeInTheDocument();
     const select = screen.getByRole('combobox', { name: '添加记忆候选' });
-    await waitFor(() => expect(select).toHaveTextContent('可绑定记忆'));
-    expect(select).not.toHaveTextContent('普通 MCP');
-    expect(select).not.toHaveTextContent('归档记忆');
-    expect(select).not.toHaveTextContent('缺定义记忆');
-    expect(select).not.toHaveTextContent('旧 memory metadata');
-    expect(select).not.toHaveTextContent('数据不可用记忆');
+    await user.click(select);
+    const candidates = await screen.findByRole('listbox', { name: '添加记忆候选' });
+    await waitFor(() => expect(candidates).toHaveTextContent('可绑定记忆'));
+    expect(candidates).not.toHaveTextContent('普通 MCP');
+    expect(candidates).not.toHaveTextContent('归档记忆');
+    expect(candidates).not.toHaveTextContent('缺定义记忆');
+    expect(candidates).not.toHaveTextContent('旧 memory metadata');
+    expect(candidates).not.toHaveTextContent('数据不可用记忆');
     expect(screen.queryByRole('button', { name: '编辑定义' })).not.toBeInTheDocument();
     expect(screen.queryByText('MCP 定义')).not.toBeInTheDocument();
-    await user.selectOptions(select, candidateId);
+    await user.click(screen.getByRole('option', { name: /^可绑定记忆/ }));
     await user.click(screen.getByRole('button', { name: '添加绑定' }));
     await user.click(screen.getByRole('button', { name: '保存资源绑定' }));
     await waitFor(() => expect(api.updateRole).toHaveBeenCalledTimes(1));
@@ -138,6 +140,7 @@ describe('role memory bindings', () => {
   });
 
   it('does not offer memory candidates when the authoritative status list fails', async () => {
+    const user = userEvent.setup();
     api.listMemoryConnections.mockRejectedValueOnce(new ApiError(503, 'memory_host_unavailable', '状态不可用'));
     render(
       <RoleResourcesPanel
@@ -153,7 +156,9 @@ describe('role memory bindings', () => {
     expect(await screen.findByText(/记忆连接状态不可用/)).toBeVisible();
     await screen.findByText('共享记忆');
     const select = screen.getByRole('combobox', { name: '添加记忆候选' });
-    expect(select).not.toHaveTextContent('可绑定记忆');
+    await user.click(select);
+    const candidates = await screen.findByRole('listbox', { name: '添加记忆候选' });
+    expect(candidates).not.toHaveTextContent('可绑定记忆');
     expect(screen.getByText('状态不可用')).toBeVisible();
   });
 
@@ -307,8 +312,10 @@ describe('role memory bindings', () => {
     );
     expect(await screen.findByText(/旧 memory 元数据/)).toBeVisible();
     expect(screen.getByText('还没有绑定记忆连接。')).toBeVisible();
-    const select = screen.getByRole('combobox', { name: '添加记忆候选' });
-    expect(select).not.toHaveTextContent('旧 memory metadata');
+    const user = userEvent.setup();
+    await user.click(screen.getByRole('combobox', { name: '添加记忆候选' }));
+    const candidates = await screen.findByRole('listbox', { name: '添加记忆候选' });
+    expect(candidates).not.toHaveTextContent('旧 memory metadata');
   });
 
   it('keeps managed memory out of the generic MCP candidate/editor surface', async () => {
@@ -324,8 +331,10 @@ describe('role memory bindings', () => {
       />
     );
     await screen.findByText('普通 MCP');
-    const select = screen.getByRole('combobox', { name: '添加MCP候选' });
-    expect(select).not.toHaveTextContent('共享记忆');
+    const user = userEvent.setup();
+    await user.click(screen.getByRole('combobox', { name: '添加MCP候选' }));
+    const candidates = await screen.findByRole('listbox', { name: '添加MCP候选' });
+    expect(candidates).not.toHaveTextContent('共享记忆');
     expect(screen.getByText(/MCP · 托管记忆 · 共享/)).toBeVisible();
   });
 

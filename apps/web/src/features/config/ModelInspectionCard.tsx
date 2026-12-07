@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 
 import { chatApi } from '../../shared/api/client.js';
+import { StudioSelect } from '../../shared/ui/StudioSelect.js';
 import type { CredentialSummary, ModelSelection, RuntimeModelInspection } from '../chat/types.js';
 import { filterCredentialsForProvider } from '../runtimes/runtimeCatalog.js';
 
@@ -125,32 +126,33 @@ export function ModelInspectionCard({
             update(() => setVariant(next));
           }} placeholder="例如 max" spellCheck={false} />
         </label>
-        <label className="field">
+        <div className="field">
           <span>凭据（可选）</span>
-          <select
+          <StudioSelect
+            ariaLabel="凭据（可选）"
+            placeholder="不读取凭据"
             value={
               filteredCredentials.visible.some((item) => item.credentialId === credentialId)
                 ? credentialId
                 : ''
             }
-            onChange={(event) => {
-              const next = event.target.value;
-              update(() => setCredentialId(next));
-            }}
-          >
-            <option value="">不读取凭据</option>
-            {filteredCredentials.visible.map((item) => (
-              <option key={item.credentialId} value={item.credentialId}>
-                {item.alias} · V{item.version} · {item.providerId ? item.providerId : '未限定供应商'}
-              </option>
-            ))}
-          </select>
+            searchable
+            options={[
+              { value: '', label: '不读取凭据' },
+              ...filteredCredentials.visible.map((item) => ({
+                value: item.credentialId,
+                label: `${item.alias} · V${item.version}`,
+                description: item.providerId ?? '未限定供应商'
+              }))
+            ]}
+            onChange={(next) => update(() => setCredentialId(next))}
+          />
           {filteredCredentials.hiddenCount > 0 && normalizedProvider !== undefined ? (
             <small role="status">
               已按 {normalizedProvider} 过滤，共隐藏 {filteredCredentials.hiddenCount} 个其它供应商密钥。
             </small>
           ) : null}
-        </label>
+        </div>
       </div>
       <div className="config-actions">
         <button type="button" className="quiet-button" disabled={!runtimeId || directory.trim() === '' || busy} onClick={() => void check()}>

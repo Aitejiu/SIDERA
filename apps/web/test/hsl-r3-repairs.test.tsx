@@ -164,7 +164,8 @@ describe('HSL-R3 runtime terminology', () => {
 });
 
 describe('HSL-R3 empty agent names', () => {
-  it('uses 未命名智能体 in the skill create role selector', () => {
+  it('uses 未命名智能体 in the skill create role selector', async () => {
+    const user = userEvent.setup();
     render(
       <SkillCreateDialog
         roles={[role({ name: '' })]}
@@ -172,6 +173,9 @@ describe('HSL-R3 empty agent names', () => {
         onCreated={() => undefined}
       />
     );
-    expect(screen.getByRole('option', { name: '未命名智能体' })).toBeInTheDocument();
+    await user.click(screen.getByRole('combobox', { name: '技能适用范围' }));
+    expect(
+      await screen.findByRole('option', { name: /^未命名智能体/ })
+    ).toBeInTheDocument();
   });
 });

@@ -66,14 +66,36 @@ describe('generic workspace object tabs', () => {
     expect(hydrateObjectTabs(serializeObjectTabs(state))).toEqual(state);
   });
 
-  it('round-trips a terminal object tab while keeping v2 and legacy v1 storage compatible', () => {
-    const state = stateWith(
-      { kind: 'role', id: 'role-1', title: '角色 A' },
-      { kind: 'terminal', id: 'term a', title: 'Codex · t1' }
-    );
-    expect(objectPath('terminal', 'term a')).toBe('/terminals/term%20a');
-    expect(objectNeutralPath('terminal')).toBe('/terminals');
-    expect(hydrateObjectTabs(serializeObjectTabs(state))).toEqual(state);
+  it('silently drops retired terminal entries from older v2 caches while keeping other tabs', () => {
+    const raw = JSON.stringify({
+      schemaVersion: 2,
+      tabs: [
+        { kind: 'role', id: 'role-1', title: '角色 A' },
+        { kind: 'terminal', id: 'term a', title: 'Codex · t1' },
+        { kind: 'skill', id: 'skill-1', title: '技能 A' }
+      ],
+      activeKey: 'terminal:term a'
+    });
+    expect(hydrateObjectTabs(raw)).toEqual({
+      tabs: [
+        { kind: 'role', id: 'role-1', title: '角色 A' },
+        { kind: 'skill', id: 'skill-1', title: '技能 A' }
+      ],
+      activeKey: null
+    });
+
+    const keepsOtherActive = JSON.stringify({
+      schemaVersion: 2,
+      tabs: [
+        { kind: 'role', id: 'role-1', title: '角色 A' },
+        { kind: 'terminal', id: 'term a', title: 'Codex · t1' }
+      ],
+      activeKey: 'role:role-1'
+    });
+    expect(hydrateObjectTabs(keepsOtherActive)).toEqual({
+      tabs: [{ kind: 'role', id: 'role-1', title: '角色 A' }],
+      activeKey: 'role:role-1'
+    });
   });
 
   it('does not change the active object when closing another tab or renaming a closed object', () => {

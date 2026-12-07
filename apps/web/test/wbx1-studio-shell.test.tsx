@@ -291,7 +291,7 @@ afterEach(() => {
 });
 
 describe('workbenchLayoutPrefs', () => {
-  it('provides Precision Zinc defaults, clamps bounds, and recovers gracefully from corrupted JSON', () => {
+  it('provides workspace defaults, normalizes legacy layout values, clamps bounds, and recovers from corrupted JSON', () => {
     expect(loadWorkbenchLayoutPrefs()).toEqual(DEFAULT_WORKBENCH_LAYOUT_PREFS);
 
     window.localStorage.setItem(WORKBENCH_LAYOUT_PREFS_STORAGE_KEY, '{corrupted json');
@@ -320,8 +320,7 @@ describe('workbenchLayoutPrefs', () => {
       leftSidebarOpen: false,
       leftSidebarWidth: LEFT_SIDEBAR_WIDTH_MAX,
       rightPanelWidth: RIGHT_PANEL_WIDTH_MIN,
-      rightPanelLayout: 'split-terminal',
-      rightTerminalRatio: 0.75
+      rightPanelLayout: 'tabs'
     });
 
     // Unified dual-column clamp guarantees >=380px center stage across docked combinations
@@ -407,8 +406,7 @@ describe('workbenchLayoutPrefs', () => {
         frameStyle: 'islands',
         chatWidth: 'wide',
         leftSidebarWidth: 300,
-        rightPanelWidth: 400,
-        rightTerminalRatio: 0.5
+        rightPanelWidth: 400
       },
       document
     );
@@ -420,7 +418,6 @@ describe('workbenchLayoutPrefs', () => {
     expect(document.documentElement.style.getPropertyValue('--left-sidebar-width')).toBe('300px');
     expect(document.documentElement.style.getPropertyValue('--right-panel-width')).toBe('400px');
     expect(document.documentElement.style.getPropertyValue('--chat-measure-max')).toBe('960px');
-    expect(document.documentElement.style.getPropertyValue('--right-terminal-ratio')).toBe('0.5');
 
     applyWorkbenchLayoutPrefsToDocument(
       { ...DEFAULT_WORKBENCH_LAYOUT_PREFS, theme: 'light', chatWidth: 'full' },
@@ -432,7 +429,7 @@ describe('workbenchLayoutPrefs', () => {
 });
 
 describe('WBX-1 three-column shell & unified agent sidebar', () => {
-  it('mounts dedicated global Sidebar alongside Chat-only WorkbenchSidebar with 6-item primary nav', async () => {
+  it('mounts dedicated global Sidebar alongside Chat-only WorkbenchSidebar with 5-item primary nav', async () => {
     render(<App />);
 
     await screen.findByText('重构三列工作台');
@@ -444,11 +441,11 @@ describe('WBX-1 three-column shell & unified agent sidebar', () => {
 
     const nav = screen.getByRole('navigation', { name: '主导航' });
     const navButtons = nav.querySelectorAll('.global-sidebar__item');
-    expect(navButtons).toHaveLength(6);
+    expect(navButtons).toHaveLength(5);
     expect(within(nav).getByRole('button', { name: '对话' })).toHaveAttribute('aria-current', 'page');
     expect(within(nav).getByRole('button', { name: '智能体' })).toBeVisible();
     expect(within(nav).getByRole('button', { name: '运行时' })).toBeVisible();
-    expect(within(nav).getByRole('button', { name: '终端' })).toBeVisible();
+    expect(within(nav).queryByRole('button', { name: '终端' })).toBeNull();
     expect(within(nav).getByRole('button', { name: '连接与凭据' })).toBeVisible();
     expect(within(nav).getByRole('button', { name: '技能库' })).toBeVisible();
   });
@@ -724,7 +721,7 @@ describe('PaneResizeHandle', () => {
 });
 
 describe('WorkbenchAppearancePopover', () => {
-  it('customizes theme, frameStyle, chatWidth, sidebarGrouping, rightPanelLayout, rightPanelWidth, resets, and restores focus on Escape', async () => {
+  it('customizes theme, frameStyle, chatWidth, sidebarGrouping, rightPanelWidth, resets, and restores focus on Escape', async () => {
     const user = userEvent.setup();
     render(<App />);
 
@@ -744,7 +741,9 @@ describe('WorkbenchAppearancePopover', () => {
     expect(document.documentElement.style.getPropertyValue('--chat-measure-max')).toBe('960px');
 
     await user.click(within(dialog).getByRole('button', { name: '按最近' }));
-    await user.click(within(dialog).getByRole('button', { name: '上下分屏终端' }));
+    expect(
+      within(dialog).queryByRole('button', { name: '上下分屏终端' })
+    ).toBeNull();
 
     const range = within(dialog).getByRole('slider', { name: '右栏宽度' });
     fireEvent.change(range, { target: { value: '420' } });
@@ -758,7 +757,7 @@ describe('WorkbenchAppearancePopover', () => {
       frameStyle: 'islands',
       chatWidth: 'wide',
       sidebarGrouping: 'recent',
-      rightPanelLayout: 'split-terminal',
+      rightPanelLayout: 'tabs',
       rightPanelWidth: 420
     });
 

@@ -13,6 +13,7 @@ import type {
 } from '../chat/types.js';
 import { ApiError, chatApi } from '../../shared/api/client.js';
 import { Dialog } from '../../shared/ui/Dialog.js';
+import { StudioSelect } from '../../shared/ui/StudioSelect.js';
 import { syncMountedRolesToRevision } from './AssignResourceToAgentsDialog.js';
 
 interface ValueRow {
@@ -193,16 +194,16 @@ function ValueRows({
                 spellCheck={false}
                 onChange={(event) => update(index, { key: event.target.value })}
               />
-              <select
-                aria-label={`${label}类型 ${index + 1}`}
+              <StudioSelect<'literal' | 'secret'>
+                ariaLabel={`${label}类型 ${index + 1}`}
+                size="sm"
                 value={row.kind}
-                onChange={(event) =>
-                  update(index, { kind: event.target.value as 'literal' | 'secret' })
-                }
-              >
-                <option value="literal">明文值</option>
-                <option value="secret">受控密钥</option>
-              </select>
+                options={[
+                  { value: 'literal', label: '明文值' },
+                  { value: 'secret', label: '受控密钥' }
+                ]}
+                onChange={(kind) => update(index, { kind })}
+              />
               {row.kind === 'literal' ? (
                 <input
                   aria-label={`${label}值 ${index + 1}`}
@@ -213,21 +214,29 @@ function ValueRows({
                   onChange={(event) => update(index, { value: event.target.value })}
                 />
               ) : (
-                <select
-                  aria-label={`${label}凭据 ${index + 1}`}
+                <StudioSelect
+                  ariaLabel={`${label}凭据 ${index + 1}`}
+                  size="sm"
+                  placeholder="选择 MCP 凭据"
                   value={row.credentialId}
-                  onChange={(event) => update(index, { credentialId: event.target.value })}
-                >
-                  <option value="">选择 MCP 凭据</option>
-                  {usable.map((credential) => (
-                    <option key={credential.credentialId} value={credential.credentialId}>
-                      {credentialLabel(credential)}
-                    </option>
-                  ))}
-                  {invalidCredential ? (
-                    <option value={row.credentialId}>原引用不可用 · {row.credentialId}</option>
-                  ) : null}
-                </select>
+                  searchable
+                  options={[
+                    ...usable.map((credential) => ({
+                      value: credential.credentialId,
+                      label: credentialLabel(credential)
+                    })),
+                    ...(invalidCredential
+                      ? [
+                          {
+                            value: row.credentialId,
+                            label: `原引用不可用 · ${row.credentialId}`,
+                            disabled: true
+                          }
+                        ]
+                      : [])
+                  ]}
+                  onChange={(credentialId) => update(index, { credentialId })}
+                />
               )}
               <button
                 type="button"

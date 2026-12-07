@@ -57,11 +57,6 @@ describe('W07 web static fallback', () => {
       '/skills/',
       '/skills/7863af96-bafc-488d-bc65-384c9a73e58e',
       '/skills/7863af96-bafc-488d-bc65-384c9a73e58e/',
-      '/terminals',
-      '/terminals/',
-      '/terminals/7863af96-bafc-488d-bc65-384c9a73e58e',
-      '/terminals/7863af96-bafc-488d-bc65-384c9a73e58e/',
-      '/terminals/t-1/',
       '/connections',
       '/connections/'
     ];
@@ -82,6 +77,11 @@ describe('W07 web static fallback', () => {
       '/runtimes//',
       '/skills//',
       '/connections//',
+      '/terminals',
+      '/terminals/',
+      '/terminals/7863af96-bafc-488d-bc65-384c9a73e58e',
+      '/terminals/7863af96-bafc-488d-bc65-384c9a73e58e/',
+      '/terminals/t-1/',
       '/terminals//',
       '/terminals/a/b',
       '/terminals/a/b/',
@@ -113,7 +113,6 @@ describe('W07 web static fallback', () => {
       '/runtimes',
       '/runtime-configs',
       '/skills',
-      '/terminals',
       '/connections'
     ]) {
       const nonGet = await app.app.inject({
@@ -171,7 +170,6 @@ describe('W07 web static fallback', () => {
       '/runtimes',
       '/runtime-configs',
       '/skills',
-      '/terminals',
       '/connections'
     ]) {
       const page = await app.app.inject({ method: 'GET', url });

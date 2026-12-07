@@ -22,7 +22,6 @@ import {
 } from '../src/features/runtimes/runtimeCatalog.js';
 import { clearAllDrafts } from '../src/app/objectDrafts.js';
 import { clearAllObjectSaves } from '../src/app/objectSave.js';
-import { clearPendingDrawerTerminalCreates } from '../src/features/chat/ChatProjectTerminalDrawer.js';
 
 const api = vi.hoisted(() => ({
   listChats: vi.fn(),
@@ -42,9 +41,7 @@ const api = vi.hoisted(() => ({
   getRuntimeConfig: vi.fn(),
   createRuntimeConfig: vi.fn(),
   updateRuntimeConfig: vi.fn(),
-  inspectModel: vi.fn(),
-  listInteractiveTerminals: vi.fn(),
-  createInteractiveTerminal: vi.fn()
+  inspectModel: vi.fn()
 }));
 
 vi.mock('../src/shared/api/client.js', async (importOriginal) => {
@@ -70,9 +67,7 @@ vi.mock('../src/shared/api/client.js', async (importOriginal) => {
       getRuntimeConfig: api.getRuntimeConfig,
       createRuntimeConfig: api.createRuntimeConfig,
       updateRuntimeConfig: api.updateRuntimeConfig,
-      inspectModel: api.inspectModel,
-      listInteractiveTerminals: api.listInteractiveTerminals,
-      createInteractiveTerminal: api.createInteractiveTerminal
+      inspectModel: api.inspectModel
     }
   };
 });
@@ -81,7 +76,7 @@ const { App } = await import('../src/App.js');
 const { RoleSettings } = await import('../src/features/roles/RoleSettings.js');
 const { ModelInspectionCard } = await import('../src/features/config/ModelInspectionCard.js');
 const { RuntimeConfigDetailPage } = await import('../src/features/runtimes/RuntimeConfigDetailPage.js');
-const { ChatProjectTerminalDrawer } = await import('../src/features/chat/ChatProjectTerminalDrawer.js');
+
 const { RuntimeWorkspacePane } = await import('../src/features/runtimes/RuntimeWorkspacePane.js');
 
 const rtDesktopOld: RuntimeInstallation = {
@@ -180,7 +175,6 @@ beforeEach(() => {
   window.history.replaceState({}, '', '/runtimes');
   clearAllDrafts();
   clearAllObjectSaves();
-  clearPendingDrawerTerminalCreates();
 
   api.listChats.mockResolvedValue([]);
   api.listInputs.mockResolvedValue([]);
@@ -212,7 +206,6 @@ beforeEach(() => {
     runnable: true,
     missing: []
   });
-  api.listInteractiveTerminals.mockResolvedValue([]);
 });
 
 afterEach(() => {
@@ -280,7 +273,8 @@ describe('RUX2-R1-01: RoleSettings safe preferred upgrade (saved binding, idle c
     await waitFor(() =>
       expect(screen.getByRole('button', { name: '切换至首选版本' })).toBeEnabled()
     );
-    await user.selectOptions(screen.getByLabelText('角色运行配置'), 'cfg-other');
+    await user.click(screen.getByLabelText('角色运行配置'));
+    await user.click(screen.getByRole('option', { name: /^配置 B/ }));
     expect(screen.getByText(/请先保存或放弃运行配置更改后再切换运行时版本/)).toBeVisible();
     expect(screen.getByRole('button', { name: '切换至首选版本' })).toBeDisabled();
     expect(api.updateRuntimeConfig).not.toHaveBeenCalled();
@@ -572,23 +566,28 @@ describe('RUX2-R1-03: ModelInspectionCard & RuntimeConfigDetailPage provider cre
       />
     );
 
-    const credSelect = screen.getByLabelText(/凭据（可选）/) as HTMLSelectElement;
-    expect(credSelect.textContent).toContain('OpenAI Prod · V1 · openai');
-    expect(credSelect.textContent).toContain('Legacy Unscoped · V1 · 未限定供应商');
-    expect(credSelect.textContent).not.toContain('Anthropic Key');
+    const credSelect = screen.getByLabelText(/凭据（可选）/);
+    await user.click(credSelect);
+    let credentialList = await screen.findByRole('listbox', { name: '凭据（可选）' });
+    expect(credentialList).toHaveTextContent('OpenAI Prod');
+    expect(credentialList).toHaveTextContent('Legacy Unscoped');
+    expect(credentialList).not.toHaveTextContent('Anthropic Key');
     expect(screen.getByText(/已按 openai 过滤，共隐藏 1 个其它供应商密钥/)).toBeVisible();
 
     // Select OpenAI key, then switch provider to anthropic -> credentialId must auto-clear!
-    await user.selectOptions(credSelect, 'c-openai');
-    expect(credSelect.value).toBe('c-openai');
+    await user.click(screen.getByRole('option', { name: /^OpenAI Prod/ }));
+    expect(credSelect).toHaveTextContent('OpenAI Prod');
 
     const providerInput = screen.getByLabelText('Provider');
     await user.clear(providerInput);
     await user.type(providerInput, 'anthropic');
 
-    await waitFor(() => expect(credSelect.value).toBe(''));
-    expect(credSelect.textContent).toContain('Anthropic Key · V1 · anthropic');
-    expect(credSelect.textContent).not.toContain('OpenAI Prod');
+    await waitFor(() => expect(credSelect).toHaveTextContent('不读取凭据'));
+    await user.click(credSelect);
+    credentialList = await screen.findByRole('listbox', { name: '凭据（可选）' });
+    expect(credentialList).toHaveTextContent('Anthropic Key');
+    expect(credentialList).not.toHaveTextContent('OpenAI Prod');
+    await user.keyboard('{Escape}');
 
     await user.type(screen.getByLabelText('检查上下文目录'), '/tmp/project');
     await user.click(screen.getByRole('button', { name: '检查元数据' }));
@@ -704,53 +703,7 @@ describe('RUX2-R1-04: Backend-isomorphic origin classification, originTier & Sem
   });
 });
 
-describe('RUX2-R1-05 & RUX2-R1-07: Brand-grouped terminal drawer + collapsed login command path hiding', () => {
-  it('groups two interactive Codex installations by brand in ChatProjectTerminalDrawer with collapsible version switcher', async () => {
-    const user = userEvent.setup();
-    api.createInteractiveTerminal.mockResolvedValue({
-      terminalId: 'term-1',
-      runtimeId: codexNvm.runtimeId,
-      workspaceDirectory: '/tmp/repo',
-      state: 'live',
-      generation: 1,
-      cols: 100,
-      rows: 30,
-      identity: { pid: 1234, address: 't1' },
-      control: null,
-      createdAt: '2026-12-04T00:00:00.000Z',
-      closedAt: null
-    });
-
-    render(
-      <ChatProjectTerminalDrawer
-        chatId="chat-1"
-        chatDirectory="/tmp/repo"
-        runtimes={[codexNvm, codexBrew]}
-        runtimePreferences={{}}
-        onClose={() => undefined}
-      />
-    );
-
-    // No flat multi-install dropdown by default; shows preferred Homebrew v0.175.0 badge + "切换版本" toggle
-    expect(screen.queryByRole('combobox')).not.toBeInTheDocument();
-    expect(screen.getByText('Codex CLI · v0.175.0 · Homebrew')).toBeVisible();
-
-    await user.click(screen.getByRole('button', { name: '切换版本' }));
-    const versionSelect = screen.getByLabelText('选择该品牌交互终端版本') as HTMLSelectElement;
-    expect(versionSelect.options).toHaveLength(2);
-    await user.selectOptions(versionSelect, codexNvm.runtimeId);
-
-    await user.click(screen.getByRole('button', { name: '新建 Codex 终端' }));
-    await waitFor(() =>
-      expect(api.createInteractiveTerminal).toHaveBeenCalledWith(
-        expect.objectContaining({
-          runtimeId: codexNvm.runtimeId,
-          directory: '/tmp/repo'
-        })
-      )
-    );
-  });
-
+describe('RUX2-R1-07: collapsed login command path hiding', () => {
   it('hides raw executable path in login.display after checking auth until explicitly expanded while keeping clipboard copy exact', async () => {
     const user = userEvent.setup();
     const writeText = vi.fn().mockResolvedValue(undefined);

@@ -8,7 +8,6 @@ import {
   type WorkbenchChatWidth,
   type WorkbenchFrameStyle,
   type WorkbenchLayoutPrefs,
-  type WorkbenchRightPanelLayout,
   type WorkbenchSidebarGrouping,
   type WorkbenchTheme
 } from './workbenchLayoutPrefs.js';
@@ -107,6 +106,22 @@ export function WorkbenchAppearancePopover({
     setCoords({ top, left });
   }, [anchorRef, open, prefs.globalSidebarCollapsed, prefs.leftSidebarOpen]);
 
+  useLayoutEffect(() => {
+    if (!open) return;
+    const panel = panelRef.current;
+    if (!panel) return;
+    const clampIntoViewport = () => {
+      const height = panel.getBoundingClientRect().height;
+      const maxTop = Math.max(POPOVER_MARGIN, window.innerHeight - POPOVER_MARGIN - height);
+      setCoords((current) =>
+        current.top > maxTop ? { ...current, top: maxTop } : current
+      );
+    };
+    clampIntoViewport();
+    window.addEventListener('resize', clampIntoViewport);
+    return () => window.removeEventListener('resize', clampIntoViewport);
+  }, [open, prefs.globalSidebarCollapsed, prefs.leftSidebarOpen]);
+
   useEffect(() => {
     if (!open) return;
     const panel = panelRef.current;
@@ -185,11 +200,6 @@ export function WorkbenchAppearancePopover({
     { value: 'recent', label: '按最近' }
   ];
 
-  const rightLayoutOptions: ReadonlyArray<{ readonly value: WorkbenchRightPanelLayout; readonly label: string }> = [
-    { value: 'tabs', label: '单栏页签' },
-    { value: 'split-terminal', label: '上下分屏终端' }
-  ];
-
   return createPortal(
     <div
       ref={panelRef}
@@ -203,7 +213,7 @@ export function WorkbenchAppearancePopover({
       <header className="appearance-popover__header">
         <div>
           <h2 id={titleId}>外观与布局</h2>
-          <p>Precision Zinc 工作台壳层设置</p>
+          <p>主题、阅读宽度与工作区布局</p>
         </div>
         <button
           type="button"
@@ -280,22 +290,6 @@ export function WorkbenchAppearancePopover({
                 type="button"
                 aria-pressed={prefs.sidebarGrouping === option.value}
                 onClick={() => onUpdate({ sidebarGrouping: option.value })}
-              >
-                {option.label}
-              </button>
-            ))}
-          </div>
-        </div>
-
-        <div className="appearance-popover__row">
-          <span className="appearance-popover__label">右侧布局</span>
-          <div className="segmented appearance-popover__segmented" role="group" aria-label="右侧布局">
-            {rightLayoutOptions.map((option) => (
-              <button
-                key={option.value}
-                type="button"
-                aria-pressed={prefs.rightPanelLayout === option.value}
-                onClick={() => onUpdate({ rightPanelLayout: option.value })}
               >
                 {option.label}
               </button>

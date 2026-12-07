@@ -9,6 +9,7 @@ import type {
   ThinkingSelection
 } from '../chat/types.js';
 import { chatApi } from '../../shared/api/client.js';
+import { StudioSelect } from '../../shared/ui/StudioSelect.js';
 import {
   bumpObjectEditVersion,
   clearDraft,
@@ -537,24 +538,27 @@ export function RuntimeConfigDetailPage({
 
           <SettingsCard title="安装与运行时" description="引用已登记 Runtime；保存不会探测版本或启动 Native。">
             <SettingsRow label="Runtime" hint="允许先保存不完整草稿">
-              <select
-                aria-label="运行配置 Runtime"
+              <StudioSelect
+                ariaLabel="运行配置 Runtime"
+                placeholder="未选择"
                 value={runtimeSelection}
-                onChange={(event) => {
-                  const next = event.target.value;
+                searchable
+                options={[
+                  { value: '', label: '未选择' },
+                  ...groupRuntimesByKind(runtimes, runtimePreferences).flatMap((group) =>
+                    group.installations.map((runtime) => ({
+                      value: runtime.runtimeId,
+                      label: formatInstallationFriendlyLabel(runtime),
+                      group: group.displayName,
+                      description:
+                        runtime.runtimeId === group.preferred.runtimeId ? '首选版本' : undefined
+                    }))
+                  )
+                ]}
+                onChange={(next) => {
                   update('runtimeId', () => setRuntimeSelection(next), { runtimeSelection: next });
                 }}
-              >
-                <option value="">未选择</option>
-                {groupRuntimesByKind(runtimes, runtimePreferences).flatMap((group) =>
-                  group.installations.map((runtime) => (
-                    <option key={runtime.runtimeId} value={runtime.runtimeId}>
-                      {formatInstallationFriendlyLabel(runtime)}
-                      {runtime.runtimeId === group.preferred.runtimeId ? ' · 首选' : ''}
-                    </option>
-                  ))
-                )}
-              </select>
+              />
             </SettingsRow>
             {selectedRuntime ? (
               <SettingsRow label="已登记安装">

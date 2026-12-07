@@ -451,7 +451,8 @@ describe('RUX-2 /connections Provider alignment, NewAgentDialog filtering & Role
     await user.click(screen.getByRole('button', { name: '新建密钥' }));
     const dialog = screen.getByRole('dialog');
     await user.type(within(dialog).getByLabelText(/^密钥别名/), 'DeepSeek Key');
-    await user.selectOptions(within(dialog).getByLabelText('适用模型供应商'), 'deepseek');
+    await user.click(within(dialog).getByLabelText('适用模型供应商'));
+    await user.click(await screen.findByRole('option', { name: /^DeepSeek/ }));
     await user.type(within(dialog).getByLabelText(/^Secret/), 'sk-test-secret');
     await user.click(within(dialog).getByRole('button', { name: '保存密钥' }));
 

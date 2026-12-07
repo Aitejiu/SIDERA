@@ -4,7 +4,6 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
-  Columns2,
   FileDiff,
   FileText,
   Folder,
@@ -14,36 +13,24 @@ import {
   PanelRightClose,
   Plus,
   RefreshCw,
-  Rows2,
   Search,
-  TerminalSquare,
   X
 } from 'lucide-react';
 
-import { PaneResizeHandle } from '../../app/PaneResizeHandle.js';
-import {
-  RIGHT_TERMINAL_RATIO_DEFAULT,
-  RIGHT_TERMINAL_RATIO_MAX,
-  RIGHT_TERMINAL_RATIO_MIN,
-  type WorkbenchRightPanelLayout
-} from '../../app/workbenchLayoutPrefs.js';
 import { chatApi } from '../../shared/api/client.js';
 import { ChatCopyButton } from './ChatCopyButton.js';
-import { ChatProjectTerminalDrawer } from './ChatProjectTerminalDrawer.js';
 import { OpenInAppButton } from './OpenInAppButton.js';
 import type { TurnDiffReviewRequest } from './TurnChangesCard.js';
 import { WorkspaceDiffReviewPane } from './WorkspaceDiffReviewPane.js';
-import type { InteractiveTerminalSnapshot } from '../terminals/types.js';
 import type {
   ChatProjectRef,
   ChatWorkspaceChangedFile,
   ChatWorkspaceGitFileStatus,
   ChatWorkspaceSummary,
-  ChatWorkspaceTreeEntry,
-  RuntimeInstallation
+  ChatWorkspaceTreeEntry
 } from './types.js';
 
-export type WorkspaceDrawerTab = 'tree' | 'git' | 'terminal' | 'diff';
+export type WorkspaceDrawerTab = 'tree' | 'git' | 'diff';
 
 interface ChatWorkspaceDrawerProps {
   readonly chatId: string;
@@ -55,18 +42,6 @@ interface ChatWorkspaceDrawerProps {
   readonly isOverlay?: boolean;
   readonly activeTab: WorkspaceDrawerTab;
   readonly onTabChange: (tab: WorkspaceDrawerTab) => void;
-  readonly layoutMode?: WorkbenchRightPanelLayout;
-  readonly onLayoutModeChange?: (next: WorkbenchRightPanelLayout) => void;
-  readonly splitTerminalOpen?: boolean;
-  readonly terminalRatio?: number;
-  readonly onTerminalRatioChange?: (next: number) => void;
-  readonly onTerminalRatioReset?: () => void;
-  readonly runtimes?: readonly RuntimeInstallation[];
-  readonly runtimePreferences?: Readonly<Record<string, string>>;
-  readonly onOpenTerminalFull?: (terminal: InteractiveTerminalSnapshot) => void;
-  readonly onOpenRuntimes?: () => void;
-  readonly onCloseTerminal?: () => void;
-  readonly onActiveTerminalsChange?: (hasActive: boolean) => void;
   readonly onTreeEntriesLoaded?: (
     chatId: string,
     directory: string | undefined,
@@ -167,18 +142,6 @@ function pruneLoadingDirStates(
   return changed ? next : prev;
 }
 
-const EMPTY_RUNTIMES: readonly RuntimeInstallation[] = [];
-const EMPTY_RUNTIME_PREFS: Readonly<Record<string, string>> = {};
-
-function clampTerminalRatio(value: number | undefined): number {
-  if (typeof value !== 'number' || !Number.isFinite(value)) {
-    return RIGHT_TERMINAL_RATIO_DEFAULT;
-  }
-  return Math.round(
-    Math.min(RIGHT_TERMINAL_RATIO_MAX, Math.max(RIGHT_TERMINAL_RATIO_MIN, value)) * 100
-  ) / 100;
-}
-
 export function ChatWorkspaceDrawer({
   chatId,
   chatDirectory,
@@ -189,18 +152,6 @@ export function ChatWorkspaceDrawer({
   isOverlay = false,
   activeTab,
   onTabChange,
-  layoutMode = 'tabs',
-  onLayoutModeChange,
-  splitTerminalOpen = true,
-  terminalRatio = RIGHT_TERMINAL_RATIO_DEFAULT,
-  onTerminalRatioChange,
-  onTerminalRatioReset,
-  runtimes = EMPTY_RUNTIMES,
-  runtimePreferences = EMPTY_RUNTIME_PREFS,
-  onOpenTerminalFull,
-  onOpenRuntimes,
-  onCloseTerminal,
-  onActiveTerminalsChange,
   onTreeEntriesLoaded,
   onRefresh,
   refreshToken,
@@ -214,10 +165,8 @@ export function ChatWorkspaceDrawer({
 }: ChatWorkspaceDrawerProps) {
   const drawerRef = useRef<HTMLElement>(null);
   const closeBtnRef = useRef<HTMLButtonElement>(null);
-  const splitContainerRef = useRef<HTMLDivElement>(null);
   const closingRef = useRef(false);
   const [filterText, setFilterText] = useState('');
-  const [splitHeight, setSplitHeight] = useState(500);
   const requestClose = useCallback(
     (restoreFocus = false) => {
       closingRef.current = true;
@@ -230,16 +179,9 @@ export function ChatWorkspaceDrawer({
   const treeControllersRef = useRef<Map<string, AbortController>>(new Map());
   const treeGenerationRef = useRef(0);
   const contextKeyRef = useRef('');
-  const topTab: 'tree' | 'git' | 'diff' =
-    activeTab === 'git' ? 'git' : activeTab === 'diff' ? 'diff' : 'tree';
-  const showFileTree =
-    layoutMode === 'split-terminal' ? topTab === 'tree' : activeTab === 'tree';
-  const showGitTab =
-    layoutMode === 'split-terminal' ? topTab === 'git' : activeTab === 'git';
-  const showDiffTab =
-    layoutMode === 'split-terminal' ? topTab === 'diff' : activeTab === 'diff';
-  const showTerminalTab = layoutMode === 'tabs' && activeTab === 'terminal';
-  const showSplitTerminal = layoutMode === 'split-terminal' && splitTerminalOpen;
+  const showFileTree = activeTab === 'tree';
+  const showGitTab = activeTab === 'git';
+  const showDiffTab = activeTab === 'diff';
 
   const abortAllTreeRequests = useCallback(() => {
     for (const controller of treeControllersRef.current.values()) {
@@ -346,28 +288,6 @@ export function ChatWorkspaceDrawer({
     setFilterText('');
   }, [abortAllTreeRequests, chatDirectory, chatId, refreshToken]);
 
-  // Measure vertical split container height for pixel-accurate horizontal PaneResizeHandle
-  useEffect(() => {
-    if (!open || !showSplitTerminal) return;
-    const node = splitContainerRef.current;
-    if (!node) return;
-    const updateHeight = () => {
-      const measured = Math.round(node.getBoundingClientRect().height);
-      if (measured > 0) setSplitHeight(measured);
-    };
-    updateHeight();
-    let observer: ResizeObserver | null = null;
-    if (typeof ResizeObserver === 'function') {
-      observer = new ResizeObserver(updateHeight);
-      observer.observe(node);
-    }
-    window.addEventListener('resize', updateHeight);
-    return () => {
-      observer?.disconnect();
-      window.removeEventListener('resize', updateHeight);
-    };
-  }, [open, showSplitTerminal]);
-
   // Lazy load root and recover any aborted expanded dirs ONLY when drawer is open AND tree tab is active AND directory is ready
   useEffect(() => {
     if (!open || !showFileTree) {
@@ -466,7 +386,6 @@ export function ChatWorkspaceDrawer({
   const projectAuthorized = workspaceSummary?.projectContextAuthorized === true;
   const refLimitReached = projectRefs.length >= 20;
   const normalizedFilter = filterText.trim().toLowerCase();
-  const clampedRatio = clampTerminalRatio(terminalRatio);
 
   const toggleDirectory = (dirPath: string) => {
     setExpandedDirs((current) => {
@@ -993,32 +912,6 @@ export function ChatWorkspaceDrawer({
               <strong>{workspaceSummary?.directoryName ?? '工作区'}</strong>
             </div>
             <div className="workspace-drawer__controls">
-              {onLayoutModeChange ? (
-                <button
-                  type="button"
-                  className={`workspace-drawer__icon-btn${
-                    layoutMode === 'split-terminal' ? ' is-active' : ''
-                  }`}
-                  aria-label="切换右侧面板分屏模式"
-                  aria-pressed={layoutMode === 'split-terminal'}
-                  title={
-                    layoutMode === 'split-terminal'
-                      ? '切换为单栏页签模式（文件 · Git 变更 · 终端）'
-                      : '切换为上下分屏模式（上方文件/Git · 下方终端）'
-                  }
-                  onClick={() =>
-                    onLayoutModeChange(
-                      layoutMode === 'split-terminal' ? 'tabs' : 'split-terminal'
-                    )
-                  }
-                >
-                  {layoutMode === 'split-terminal' ? (
-                    <Columns2 size={14} aria-hidden="true" />
-                  ) : (
-                    <Rows2 size={14} aria-hidden="true" />
-                  )}
-                </button>
-              ) : null}
               <button
                 type="button"
                 className="workspace-drawer__icon-btn"
@@ -1083,26 +976,10 @@ export function ChatWorkspaceDrawer({
           ) : null}
         </div>
 
-        <div
-          ref={splitContainerRef}
-          className={`workspace-drawer__split${showSplitTerminal ? ' is-split' : ''}`}
-          style={
-            showSplitTerminal
-              ? {
-                  gridTemplateRows: `minmax(0, ${Math.round(
-                    (1 - clampedRatio) * 1000
-                  )}fr) auto minmax(0, ${Math.round(clampedRatio * 1000)}fr)`
-                }
-              : undefined
-          }
-        >
+        <div className="workspace-drawer__split">
           <div className="workspace-drawer__upper">
             <div
-              className={`workspace-drawer__tabs ${
-                layoutMode === 'tabs'
-                  ? 'workspace-drawer__tabs--four'
-                  : 'workspace-drawer__tabs--three'
-              }`}
+              className="workspace-drawer__tabs workspace-drawer__tabs--three"
               role="tablist"
               aria-label="工作区视图"
             >
@@ -1139,21 +1016,9 @@ export function ChatWorkspaceDrawer({
                 <FileDiff size={12} aria-hidden="true" />
                 <span>变更对比</span>
               </button>
-              {layoutMode === 'tabs' ? (
-                <button
-                  type="button"
-                  role="tab"
-                  className={`workspace-drawer__tab${showTerminalTab ? ' is-active' : ''}`}
-                  aria-selected={showTerminalTab}
-                  onClick={() => onTabChange('terminal')}
-                >
-                  <TerminalSquare size={12} aria-hidden="true" />
-                  <span>终端</span>
-                </button>
-              ) : null}
             </div>
 
-            {!showTerminalTab && !showDiffTab ? (
+            {!showDiffTab ? (
               <div className="workspace-drawer__filter">
                 <Search size={13} aria-hidden="true" />
                 <input
@@ -1178,29 +1043,10 @@ export function ChatWorkspaceDrawer({
             ) : null}
 
             <div
-              className={`workspace-drawer__body${
-                showTerminalTab ? ' workspace-drawer__body--terminal' : ''
-              }${showDiffTab ? ' workspace-drawer__body--diff' : ''}`}
+              className={`workspace-drawer__body${showDiffTab ? ' workspace-drawer__body--diff' : ''}`}
               role="tabpanel"
             >
-              {showTerminalTab ? (
-                <ChatProjectTerminalDrawer
-                  chatId={chatId}
-                  chatDirectory={chatDirectory}
-                  runtimes={runtimes}
-                  runtimePreferences={runtimePreferences}
-                  onClose={() => {
-                    if (onCloseTerminal) {
-                      onCloseTerminal();
-                    } else {
-                      requestClose(true);
-                    }
-                  }}
-                  {...(onOpenTerminalFull === undefined ? {} : { onOpenTerminalFull })}
-                  {...(onOpenRuntimes === undefined ? {} : { onOpenRuntimes })}
-                  {...(onActiveTerminalsChange === undefined ? {} : { onActiveTerminalsChange })}
-                />
-              ) : showDiffTab ? (
+              {showDiffTab ? (
                 <WorkspaceDiffReviewPane
                   chatId={chatId}
                   chatDirectory={chatDirectory}
@@ -1217,53 +1063,6 @@ export function ChatWorkspaceDrawer({
               )}
             </div>
           </div>
-
-          {showSplitTerminal ? (
-            <>
-              <PaneResizeHandle
-                orientation="horizontal"
-                invertDelta
-                value={Math.round(splitHeight * clampedRatio)}
-                min={Math.round(splitHeight * RIGHT_TERMINAL_RATIO_MIN)}
-                max={Math.round(splitHeight * RIGHT_TERMINAL_RATIO_MAX)}
-                defaultValue={Math.round(splitHeight * RIGHT_TERMINAL_RATIO_DEFAULT)}
-                step={16}
-                label="调整右侧终端分屏高度"
-                onChange={(nextPx) => {
-                  const ratio =
-                    Math.round(
-                      Math.min(
-                        RIGHT_TERMINAL_RATIO_MAX,
-                        Math.max(
-                          RIGHT_TERMINAL_RATIO_MIN,
-                          nextPx / Math.max(1, splitHeight)
-                        )
-                      ) * 100
-                    ) / 100;
-                  onTerminalRatioChange?.(ratio);
-                }}
-                onReset={onTerminalRatioReset}
-              />
-              <div className="workspace-drawer__terminal-pane">
-                <ChatProjectTerminalDrawer
-                  chatId={chatId}
-                  chatDirectory={chatDirectory}
-                  runtimes={runtimes}
-                  runtimePreferences={runtimePreferences}
-                  onClose={() => {
-                    if (onCloseTerminal) {
-                      onCloseTerminal();
-                    } else {
-                      requestClose(true);
-                    }
-                  }}
-                  {...(onOpenTerminalFull === undefined ? {} : { onOpenTerminalFull })}
-                  {...(onOpenRuntimes === undefined ? {} : { onOpenRuntimes })}
-                  {...(onActiveTerminalsChange === undefined ? {} : { onActiveTerminalsChange })}
-                />
-              </div>
-            </>
-          ) : null}
         </div>
       </aside>
     </>

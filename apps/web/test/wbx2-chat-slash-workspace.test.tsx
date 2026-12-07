@@ -69,8 +69,6 @@ const chatApiMock = vi.hoisted(() => ({
   runLocalCommand: vi.fn(),
   submitInput: vi.fn(),
   editChat: vi.fn(),
-  listInteractiveTerminals: vi.fn(),
-  closeInteractiveTerminal: vi.fn()
 }));
 
 vi.mock('../src/shared/api/client.js', async (importOriginal) => {
@@ -421,7 +419,6 @@ function setupDefaultChatMocks(chat: ChatSummary) {
     startedAt: '2026-12-05T00:01:00.500Z',
     finishedAt: '2026-12-05T00:01:02.000Z'
   });
-  chatApiMock.listInteractiveTerminals.mockResolvedValue([]);
 }
 
 function StatefulComposer(props: {
@@ -985,7 +982,7 @@ describe('WBX-2 ChatWorkspace topbar, popover, stream, @ lazy crawl & unified ri
     });
   });
 
-  it('supports unified right dock tabs vs split-terminal mode and horizontal PaneResizeHandle persistence in App', async () => {
+  it('supports the three-tab right workspace dock without terminal entry points', async () => {
     const user = userEvent.setup();
     const chat = makeChat();
     setupDefaultChatMocks(chat);
@@ -1012,44 +1009,31 @@ describe('WBX-2 ChatWorkspace topbar, popover, stream, @ lazy crawl & unified ri
     render(<App />);
 
     const workspaceToggle = await screen.findByRole('button', { name: '工作区文件' });
-    // Strict lazy terminal invariant while closed / on files tab
-    expect(chatApiMock.listInteractiveTerminals).not.toHaveBeenCalled();
-
     await user.click(workspaceToggle);
     const drawer = await screen.findByRole('complementary', { name: '工作区文件与 Git 变更' });
-    expect(chatApiMock.listInteractiveTerminals).not.toHaveBeenCalled();
 
-    // Three tabs rendered cleanly in 'tabs' mode
     expect(within(drawer).getByRole('tab', { name: '文件' })).toBeVisible();
     expect(within(drawer).getByRole('tab', { name: /Git 变更/ })).toBeVisible();
-    expect(within(drawer).getByRole('tab', { name: '终端' })).toBeVisible();
-
-    // Switch to 终端 tab -> lazy fetches interactive terminals without POST /close
-    await user.click(within(drawer).getByRole('tab', { name: '终端' }));
-    await waitFor(() => {
-      expect(chatApiMock.listInteractiveTerminals).toHaveBeenCalledTimes(1);
-    });
-    expect(within(drawer).getByRole('region', { name: '项目终端抽屉' })).toBeVisible();
-    expect(chatApiMock.closeInteractiveTerminal).not.toHaveBeenCalled();
-
-    // Toggle split-terminal layout -> persists to localStorage & reveals horizontal separator
-    const splitToggle = within(drawer).getByRole('button', { name: '切换右侧面板分屏模式' });
-    await user.click(splitToggle);
-
-    await waitFor(() => {
-      const saved = JSON.parse(localStorage.getItem(WORKBENCH_LAYOUT_PREFS_STORAGE_KEY) ?? '{}');
-      expect(saved.rightPanelLayout).toBe('split-terminal');
-    });
+    expect(within(drawer).getByRole('tab', { name: '变更对比' })).toBeVisible();
     expect(within(drawer).queryByRole('tab', { name: '终端' })).toBeNull();
-    const terminalSplitter = within(drawer).getByRole('separator', {
-      name: '调整右侧终端分屏高度'
-    });
-    expect(terminalSplitter).toBeVisible();
-    expect(within(drawer).getByRole('region', { name: '项目终端抽屉' })).toBeVisible();
+    expect(within(drawer).queryByText('项目终端')).toBeNull();
+    expect(
+      within(drawer).queryByRole('button', { name: '切换右侧面板分屏模式' })
+    ).toBeNull();
+    expect(
+      within(drawer).queryByRole('separator', { name: '调整右侧终端分屏高度' })
+    ).toBeNull();
 
-    // Closing drawer never calls POST /close
+    await user.click(within(drawer).getByRole('tab', { name: /Git 变更/ }));
+    expect(within(drawer).getByRole('tab', { name: /Git 变更/ })).toHaveAttribute(
+      'aria-selected',
+      'true'
+    );
+
     await user.click(within(drawer).getByRole('button', { name: '收起工作区面板' }));
-    expect(chatApiMock.closeInteractiveTerminal).not.toHaveBeenCalled();
+    expect(
+      screen.queryByRole('complementary', { name: '工作区文件与 Git 变更' })
+    ).not.toBeInTheDocument();
   });
 
   it('renders hairline WorkLog steps collapsed and expanded with accessible states', async () => {
@@ -1423,7 +1407,7 @@ describe('WBX-2 R2 blocker closures (WBX2-R1-01..05, U1, U2)', () => {
     expect(screen.queryByRole('option', { name: /pre-cd-secret\.ts/ })).toBeNull();
   });
 
-  it('WBX2-R1-03 & U2: reopens split-terminal pane automatically in split-terminal mode and drags/keyboards/resets horizontal splitter', async () => {
+  it('WBX2-R1-03: normalizes a legacy split-terminal preference to the tabbed workspace drawer', async () => {
     const user = userEvent.setup();
     const chat = makeChat();
     setupDefaultChatMocks(chat);
@@ -1455,62 +1439,24 @@ describe('WBX-2 R2 blocker closures (WBX2-R1-01..05, U1, U2)', () => {
     const workspaceToggle = await screen.findByRole('button', { name: '工作区文件' });
     await user.click(workspaceToggle);
     const drawer = await screen.findByRole('complementary', { name: '工作区文件与 Git 变更' });
-    expect(within(drawer).getByRole('region', { name: '项目终端抽屉' })).toBeVisible();
-
-    // Collapse embedded terminal while drawer remains open
-    await user.click(within(drawer).getByRole('button', { name: '收起项目终端抽屉' }));
+    expect(within(drawer).getByRole('tab', { name: '文件' })).toBeVisible();
     expect(within(drawer).queryByRole('region', { name: '项目终端抽屉' })).toBeNull();
+    expect(
+      within(drawer).queryByRole('separator', { name: '调整右侧终端分屏高度' })
+    ).toBeNull();
 
-    // Close right panel completely, then reopen -> split-terminal MUST automatically restore!
     await user.click(within(drawer).getByRole('button', { name: '收起工作区面板' }));
     await user.click(workspaceToggle);
-    const reopenedDrawer = await screen.findByRole('complementary', { name: '工作区文件与 Git 变更' });
-    expect(within(reopenedDrawer).getByRole('region', { name: '项目终端抽屉' })).toBeVisible();
-    const splitter = within(reopenedDrawer).getByRole('separator', {
-      name: '调整右侧终端分屏高度'
+    const reopenedDrawer = await screen.findByRole('complementary', {
+      name: '工作区文件与 Git 变更'
     });
-
-    // U2: Keyboard ArrowUp step increases ratio and persists to localStorage
-    splitter.focus();
-    fireEvent.keyDown(splitter, { key: 'ArrowUp' });
-    let afterArrowUpRatio = 0.42;
-    await waitFor(() => {
-      const prefs = JSON.parse(localStorage.getItem(WORKBENCH_LAYOUT_PREFS_STORAGE_KEY) ?? '{}');
-      expect(prefs.rightTerminalRatio).toBeGreaterThan(0.42);
-      afterArrowUpRatio = prefs.rightTerminalRatio;
-    });
-
-    // U2: Double-click resets back to default 0.42
-    fireEvent.doubleClick(splitter);
-    await waitFor(() => {
-      const prefs = JSON.parse(localStorage.getItem(WORKBENCH_LAYOUT_PREFS_STORAGE_KEY) ?? '{}');
-      expect(prefs.rightTerminalRatio).toBe(0.42);
-    });
-
-    // U2: Pointer drag upward increases terminal split ratio
-    fireEvent.pointerDown(splitter, { pointerId: 1, button: 0, clientY: 400 });
-    fireEvent.pointerMove(splitter, { pointerId: 1, clientY: 320 });
-    fireEvent.pointerUp(splitter, { pointerId: 1, clientY: 320 });
-    let afterDragRatio = afterArrowUpRatio;
-    await waitFor(() => {
-      const prefs = JSON.parse(localStorage.getItem(WORKBENCH_LAYOUT_PREFS_STORAGE_KEY) ?? '{}');
-      expect(prefs.rightTerminalRatio).toBeGreaterThan(0.42);
-      expect(document.documentElement.style.getPropertyValue('--right-terminal-ratio')).toBe(
-        String(prefs.rightTerminalRatio)
-      );
-      afterDragRatio = prefs.rightTerminalRatio;
-    });
-
-    // U2: Keyboard ArrowDown step decreases ratio from dragged position and persists to localStorage
-    splitter.focus();
-    fireEvent.keyDown(splitter, { key: 'ArrowDown' });
-    await waitFor(() => {
-      const prefs = JSON.parse(localStorage.getItem(WORKBENCH_LAYOUT_PREFS_STORAGE_KEY) ?? '{}');
-      expect(prefs.rightTerminalRatio).toBeLessThan(afterDragRatio);
-      expect(document.documentElement.style.getPropertyValue('--right-terminal-ratio')).toBe(
-        String(prefs.rightTerminalRatio)
-      );
-    });
+    expect(within(reopenedDrawer).getByRole('tab', { name: '文件' })).toHaveAttribute(
+      'aria-selected',
+      'true'
+    );
+    expect(
+      within(reopenedDrawer).queryByRole('region', { name: '项目终端抽屉' })
+    ).toBeNull();
   });
 
   it('WBX2-R1-04: preserves legacy editId-less /cd draft when switching directory from topbar popover', async () => {

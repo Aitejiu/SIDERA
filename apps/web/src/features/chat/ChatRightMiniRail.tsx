@@ -1,11 +1,10 @@
-import { FileDiff, FolderTree, GitBranch, PanelRightOpen, TerminalSquare } from 'lucide-react';
+import { FileDiff, FolderTree, GitBranch, PanelRightOpen } from 'lucide-react';
 
 import type { WorkspaceDrawerTab } from './ChatWorkspaceDrawer.js';
 
 export interface ChatRightMiniRailProps {
   readonly activeTab: WorkspaceDrawerTab;
   readonly changedFilesCount: number;
-  readonly hasActiveTerminals: boolean;
   readonly onExpand: () => void;
   readonly onOpenTab: (tab: WorkspaceDrawerTab) => void;
 }
@@ -13,7 +12,6 @@ export interface ChatRightMiniRailProps {
 export function ChatRightMiniRail({
   activeTab,
   changedFilesCount,
-  hasActiveTerminals,
   onExpand,
   onOpenTab
 }: ChatRightMiniRailProps) {
@@ -62,18 +60,6 @@ export function ChatRightMiniRail({
           ) : null}
         </button>
 
-        <button
-          type="button"
-          className={`chat-mini-rail__btn${activeTab === 'terminal' ? ' is-remembered' : ''}`}
-          aria-label="打开项目终端面板"
-          title={hasActiveTerminals ? '项目终端（有活跃终端）' : '项目终端'}
-          onClick={() => onOpenTab('terminal')}
-        >
-          <TerminalSquare size={15} aria-hidden="true" />
-          {hasActiveTerminals ? (
-            <span className="chat-right-mini-rail__dot" aria-hidden="true" />
-          ) : null}
-        </button>
         <button
           type="button"
           className={`chat-mini-rail__btn${activeTab === 'diff' ? ' is-remembered' : ''}`}

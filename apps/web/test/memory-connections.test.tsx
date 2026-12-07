@@ -25,6 +25,18 @@ vi.mock('../src/shared/api/client.js', async (importOriginal) => {
 
 const { ConnectionsPage } = await import('../src/features/connections/ConnectionsPage.js');
 
+async function chooseStudioOption(
+  user: ReturnType<typeof userEvent.setup>,
+  trigger: HTMLElement,
+  optionLabel: string
+): Promise<void> {
+  await user.click(trigger);
+  const escaped = optionLabel.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  await user.click(
+    await screen.findByRole('option', { name: new RegExp(`^${escaped}`) })
+  );
+}
+
 const now = '2026-11-18T00:00:00.000Z';
 const roleId = '11111111-1111-4111-8111-111111111111';
 const connectionId = '22222222-2222-4222-8222-222222222222';
@@ -101,7 +113,11 @@ describe('memory connection Web surface', () => {
     await user.click(await screen.findByRole('button', { name: '新建记忆连接' }));
     await user.type(screen.getByLabelText('名称'), 'Team memory');
     await user.type(screen.getByLabelText('说明'), 'shared test');
-    await user.selectOptions(screen.getByLabelText('记忆连接所有权'), roleId);
+    await chooseStudioOption(
+      user,
+      screen.getByLabelText('记忆连接所有权'),
+      '记忆角色'
+    );
     await user.click(screen.getByRole('button', { name: '创建连接' }));
     await waitFor(() => expect(api.createMemoryConnection).toHaveBeenCalledTimes(1));
     expect(api.createMemoryConnection.mock.calls[0]?.[0]).toEqual({

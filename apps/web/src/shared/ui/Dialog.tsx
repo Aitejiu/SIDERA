@@ -1,5 +1,8 @@
 import { useEffect, useId, useRef, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
+import { X } from 'lucide-react';
+
+import { isTopOverlay, pushOverlay, removeOverlay } from './overlayStack.js';
 
 interface DialogProps {
   readonly title: string;
@@ -12,14 +15,21 @@ interface DialogProps {
   readonly fallbackFocus?: () => HTMLElement | null;
 }
 
-const activeDialogStack: symbol[] = [];
-
 function focusable(root: HTMLElement): HTMLElement[] {
   return Array.from(
     root.querySelectorAll<HTMLElement>(
       'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), summary, [tabindex]:not([tabindex="-1"])'
     )
   );
+}
+
+function firstBodyControl(panel: HTMLElement): HTMLElement | undefined {
+  const body = panel.querySelector<HTMLElement>('.config-dialog__body');
+  if (body !== null) {
+    const control = focusable(body)[0];
+    if (control !== undefined) return control;
+  }
+  return undefined;
 }
 
 export function Dialog({
@@ -46,15 +56,12 @@ export function Dialog({
   );
 
   useEffect(() => {
-    activeDialogStack.push(token);
-    return () => {
-      const index = activeDialogStack.lastIndexOf(token);
-      if (index >= 0) activeDialogStack.splice(index, 1);
-    };
+    pushOverlay(token);
+    return () => removeOverlay(token);
   }, [token]);
 
   useEffect(() => {
-    const first = panel.current ? focusable(panel.current)[0] : undefined;
+    const first = panel.current ? firstBodyControl(panel.current) ?? focusable(panel.current)[0] : undefined;
     (first ?? panel.current)?.focus();
     return () => {
       if (returnFocus.current?.isConnected) returnFocus.current.focus();
@@ -72,14 +79,14 @@ export function Dialog({
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
-        if (activeDialogStack[activeDialogStack.length - 1] !== token) return;
+        if (!isTopOverlay(token)) return;
         event.preventDefault();
         event.stopImmediatePropagation();
         if (!busy) onCloseRef.current();
         return;
       }
       if (event.key !== 'Tab' || !panel.current) return;
-      if (activeDialogStack[activeDialogStack.length - 1] !== token) return;
+      if (!isTopOverlay(token)) return;
       const elements = focusable(panel.current);
       if (elements.length === 0) {
         event.preventDefault();
@@ -120,6 +127,15 @@ export function Dialog({
         aria-describedby={description === undefined ? undefined : descriptionId}
         className={`config-dialog${className ? ` ${className}` : ''}`}
       >
+        <button
+          type="button"
+          className="config-dialog__close"
+          aria-label="关闭弹窗"
+          disabled={busy}
+          onClick={onClose}
+        >
+          <X size={16} aria-hidden="true" />
+        </button>
         <header className="config-dialog__heading">
           <div>
             <h2 id={titleId}>{title}</h2>
