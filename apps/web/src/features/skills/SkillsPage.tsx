@@ -1,7 +1,16 @@
-import { useMemo, useState } from 'react';
-import { Boxes, Download, Plus, RefreshCw, Search } from 'lucide-react';
+import { useEffect, useMemo, useState } from 'react';
+import {
+  Archive,
+  Boxes,
+  Download,
+  Plus,
+  RefreshCw,
+  Search,
+  UserPlus
+} from 'lucide-react';
 
 import type {
+  DiscoveredHostSkill,
   ResourceSummary,
   RoleSummary,
   SkillPackageManifest
@@ -13,11 +22,13 @@ import {
   ErrorNotice,
   LoadingState,
   PageHeader,
-  StatusBadge,
-  type StatusTone
+  StatusBadge
 } from '../config/layout.js';
 import { SkillCreateDialog } from './SkillCreateDialog.js';
 import { HostSkillsImportDialog } from '../roles/HostSkillsImportDialog.js';
+import { AssignResourceToAgentsDialog } from '../roles/AssignResourceToAgentsDialog.js';
+import { UsedByAgentsPill } from '../roles/UsedByAgentsPill.js';
+import { formatBytes } from './packageFiles.js';
 
 interface SkillsPageProps {
   readonly resources: readonly ResourceSummary[];
@@ -33,11 +44,30 @@ function isSkillPackage(value: ResourceSummary['package']): value is SkillPackag
   return value !== undefined && 'packageHash' in value;
 }
 
-function skillStatus(skill: ResourceSummary): { readonly label: string; readonly tone: StatusTone } {
-  if (skill.archived) return { label: '已归档', tone: 'neutral' };
-  if (skill.missing.includes('body')) return { label: '缺包', tone: 'blocked' };
-  if (skill.runnable) return { label: '完整', tone: 'complete' };
-  return { label: '待补', tone: 'attention' };
+function sourceLabel(source: string): string {
+  if (source.includes('/.agents/') || source.endsWith('/.agents')) return '~/.agents';
+  if (source.includes('/.claude/') || source.endsWith('/.claude')) return '~/.claude';
+  if (source.includes('/.codex/') || source.endsWith('/.codex')) return '~/.codex';
+  if (source.includes('/.gemini/') || source.endsWith('/.gemini')) return '~/.gemini';
+  return source.split('/').filter((segment) => segment !== '').slice(-2, -1)[0] ?? source;
+}
+
+function skillSources(skill: ResourceSummary): readonly string[] {
+  const raw = skill.configuration.sources;
+  if (!Array.isArray(raw)) return [];
+  return [...new Set(raw.filter((item): item is string => typeof item === 'string').map(sourceLabel))];
+}
+
+function fileSummary(skill: ResourceSummary): string {
+  if (!isSkillPackage(skill.package)) return '文件包待补充';
+  return `${skill.package.files.length} 个文件 · ${formatBytes(skill.package.totalBytes)}`;
+}
+
+function clickableTarget(target: EventTarget | null): boolean {
+  return (
+    target instanceof Element &&
+    target.closest('button, a, input, select, textarea, label, [role="menu"]') !== null
+  );
 }
 
 export function SkillsPage({
@@ -54,7 +84,13 @@ export function SkillsPage({
   const [createOpen, setCreateOpen] = useState(false);
   const [importOpen, setImportOpen] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [batchBusy, setBatchBusy] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [selected, setSelected] = useState<ReadonlySet<string>>(new Set());
+  const [assignTargets, setAssignTargets] = useState<readonly ResourceSummary[] | null>(null);
+  const [hostUpdates, setHostUpdates] = useState<ReadonlyMap<string, string>>(new Map());
+  const [syncingHostId, setSyncingHostId] = useState<string | null>(null);
 
   const skills = useMemo(
     () => resources.filter((resource) => resource.kind === 'skill'),
@@ -75,22 +111,42 @@ export function SkillsPage({
           ),
     [query, scoped]
   );
+  const selectedSkills = useMemo(
+    () => skills.filter((skill) => selected.has(skill.resourceId)),
+    [selected, skills]
+  );
 
-  const ownershipLabel = (skill: ResourceSummary): string => {
-    const ownership = skill.ownership;
-    if (ownership?.kind === 'role') {
-      const role = roles.find((item) => item.roleId === ownership.roleId);
-      return role === undefined
-        ? `角色 ${ownership.roleId.slice(0, 8)}…（记录缺失）`
-        : `角色 · ${role.name || '未命名角色'}`;
-    }
-    return '共享库';
-  };
+  useEffect(() => {
+    let active = true;
+    void chatApi
+      .listHostDiscoveredSkills()
+      .then((rows: readonly DiscoveredHostSkill[]) => {
+        if (!active) return;
+        const updates = new Map<string, string>();
+        for (const row of rows) {
+          if (
+            row.existingResourceId !== undefined &&
+            row.status === 'update_available' &&
+            row.importable
+          ) {
+            updates.set(row.existingResourceId, row.key);
+          }
+        }
+        setHostUpdates(updates);
+      })
+      .catch(() => {
+        if (active) setHostUpdates(new Map());
+      });
+    return () => {
+      active = false;
+    };
+  }, [resources]);
 
   const archive = async (skill: ResourceSummary) => {
-    if (!window.confirm(`归档「${skill.name || '未命名 Skill'}」？历史修订和包会保留。`)) return;
+    if (!window.confirm(`归档「${skill.name || '未命名技能'}」？历史修订和文件包会保留。`)) return;
     setBusyId(skill.resourceId);
     setActionError(null);
+    setNotice(null);
     try {
       await chatApi.archiveResource(skill.resourceId, skill.revision);
       onChanged();
@@ -101,19 +157,74 @@ export function SkillsPage({
     }
   };
 
+  const archiveSelected = async () => {
+    if (batchBusy || selectedSkills.length === 0) return;
+    if (!window.confirm(`归档选中的 ${selectedSkills.length} 个技能？历史修订和文件包会保留。`)) return;
+    setBatchBusy(true);
+    setActionError(null);
+    setNotice(null);
+    const failures: string[] = [];
+    for (const skill of selectedSkills) {
+      try {
+        await chatApi.archiveResource(skill.resourceId, skill.revision);
+      } catch (archiveError) {
+        failures.push(
+          `${skill.name || skill.resourceId}：${
+            archiveError instanceof Error ? archiveError.message : String(archiveError)
+          }`
+        );
+      }
+    }
+    setBatchBusy(false);
+    setSelected(new Set());
+    if (failures.length > 0) setActionError(`部分技能归档失败。${failures.join('；')}`);
+    else setNotice(`已归档 ${selectedSkills.length} 个技能。`);
+    onChanged();
+  };
+
+  const syncFromHost = async (skill: ResourceSummary) => {
+    const key = hostUpdates.get(skill.resourceId);
+    if (key === undefined || syncingHostId !== null) return;
+    setSyncingHostId(skill.resourceId);
+    setActionError(null);
+    setNotice(null);
+    try {
+      await chatApi.importHostSkills({ keys: [key] });
+      setNotice(`已从本机同步「${skill.name || '未命名技能'}」的最新内容。`);
+      onChanged();
+    } catch (syncError) {
+      setActionError(syncError instanceof Error ? syncError.message : String(syncError));
+    } finally {
+      setSyncingHostId(null);
+    }
+  };
+
+  const toggleSelected = (resourceId: string) => {
+    setSelected((currentSelection) => {
+      const next = new Set(currentSelection);
+      if (next.has(resourceId)) next.delete(resourceId);
+      else next.add(resourceId);
+      return next;
+    });
+  };
+
   return (
     <section className="config-page skills-directory" aria-labelledby="skills-title">
       <PageHeader
         title="技能库"
-        count={scoped.length}
-        description="管理可挂载给智能体的本地技能包（含 SKILL.md、参考资料与脚本），支持直接新建或从目录导入。"
+        count={current.length}
+        description="把可复用的技能文件包挂载给智能体；编辑与导入只写入本地资源，不会执行脚本。"
         actions={
           <>
             <button type="button" className="quiet-button" onClick={onRetry} disabled={loading}>
               <RefreshCw size={14} aria-hidden="true" />
-              刷新目录
+              刷新
             </button>
-            <button type="button" className="secondary-button" onClick={() => setImportOpen(true)}>
+            <button
+              type="button"
+              className="secondary-button"
+              onClick={() => setImportOpen(true)}
+            >
               <Download size={14} aria-hidden="true" />
               从本机导入技能
             </button>
@@ -137,11 +248,27 @@ export function SkillsPage({
             onChange={(event) => setSearch(event.target.value)}
           />
         </label>
-        <div className="segmented" role="group" aria-label="Skill 范围">
-          <button type="button" aria-pressed={scope === 'current'} onClick={() => setScope('current')}>
+        <div className="segmented" role="tablist" aria-label="技能范围">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={scope === 'current'}
+            onClick={() => {
+              setScope('current');
+              setSelected(new Set());
+            }}
+          >
             当前 <span>{current.length}</span>
           </button>
-          <button type="button" aria-pressed={scope === 'archived'} onClick={() => setScope('archived')}>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={scope === 'archived'}
+            onClick={() => {
+              setScope('archived');
+              setSelected(new Set());
+            }}
+          >
             已归档 <span>{archived.length}</span>
           </button>
         </div>
@@ -152,16 +279,56 @@ export function SkillsPage({
         ) : null}
       </div>
 
-      {actionError ? <ErrorNotice message={actionError} /> : null}
+      {notice !== null ? (
+        <p className="config-success" role="status">
+          {notice}
+        </p>
+      ) : null}
+      {actionError !== null ? <ErrorNotice message={actionError} /> : null}
+
+      {selected.size > 0 ? (
+        <div className="skills-batch-bar" role="status">
+          <span>已选 {selected.size} 项</span>
+          <button
+            type="button"
+            className="quiet-button"
+            onClick={() => setAssignTargets(selectedSkills)}
+            disabled={batchBusy}
+          >
+            <UserPlus size={13} aria-hidden="true" />
+            批量分配给智能体
+          </button>
+          {scope === 'current' ? (
+            <button
+              type="button"
+              className="quiet-button"
+              onClick={() => void archiveSelected()}
+              disabled={batchBusy}
+            >
+              <Archive size={13} aria-hidden="true" />
+              {batchBusy ? '正在归档…' : '批量归档'}
+            </button>
+          ) : null}
+          <button
+            type="button"
+            className="quiet-button"
+            onClick={() => setSelected(new Set())}
+            disabled={batchBusy}
+          >
+            取消选择
+          </button>
+        </div>
+      ) : null}
+
       {loading ? (
-        <LoadingState label="正在读取 Skill 目录…" />
+        <LoadingState label="正在读取技能目录…" />
       ) : error ? (
         <ErrorNotice message={error} onRetry={onRetry} />
       ) : visible.length === 0 ? (
         query !== '' ? (
           <EmptyState
-            title="没有匹配的 Skill"
-            description={`没有 Skill 匹配 “${search.trim()}”。可以清除搜索查看当前目录。`}
+            title="没有匹配的技能"
+            description={`没有技能匹配 “${search.trim()}”。可以清除搜索查看当前目录。`}
             action={
               <button type="button" className="quiet-button" onClick={() => setSearch('')}>
                 清除搜索
@@ -173,112 +340,150 @@ export function SkillsPage({
         ) : (
           <EmptyState
             title="还没有技能"
-            description="使用上方的「新建技能」手工创建 SKILL.md 草稿，或从本机目录导入完整文件包。保存不会执行脚本。"
+            description="使用上方的「新建技能」手工创建 SKILL.md 草稿，或从本机目录导入完整文件包。"
           />
         )
       ) : (
-        <div className="config-table-wrap">
-          <table className="config-table skills-table">
-            <thead>
-              <tr>
-                <th scope="col">Skill</th>
-                <th scope="col">归属</th>
-                <th scope="col">状态</th>
-                <th scope="col">文件</th>
-                <th scope="col">修订</th>
-                <th scope="col">最近更新</th>
-                <th scope="col"><span className="sr-only">操作</span></th>
-              </tr>
-            </thead>
-            <tbody>
-              {visible.map((skill) => {
-                const status = skillStatus(skill);
-                return (
-                  <tr
-                    key={skill.resourceId}
-                    className="config-row-clickable"
-                    tabIndex={0}
-                    aria-label={`打开 ${skill.name || skill.resourceId}`}
-                    onClick={(event) => {
-                      if (
-                        event.button !== 0 ||
-                        event.metaKey ||
-                        event.ctrlKey ||
-                        event.shiftKey ||
-                        event.altKey ||
-                        window.getSelection()?.toString() ||
-                        (event.target instanceof Element &&
-                          event.target.closest('button, a, input, select, textarea, [role="menu"]'))
-                      ) {
-                        return;
-                      }
-                      onOpenSkill(skill.resourceId);
-                    }}
-                    onKeyDown={(event) => {
-                      if (event.target !== event.currentTarget) return;
-                      if (event.key !== 'Enter' && event.key !== ' ') return;
-                      event.preventDefault();
-                      onOpenSkill(skill.resourceId);
-                    }}
-                  >
-                    <td>
-                      <div className="config-identity">
-                        <span className="config-avatar config-avatar--square" aria-hidden="true">
-                          <Boxes size={15} />
-                        </span>
-                        <div>
-                          <button
-                            type="button"
-                            className="config-link"
-                            title={skill.name || '未命名 Skill'}
-                            onClick={() => onOpenSkill(skill.resourceId)}
-                          >
-                            {skill.name || '未命名 Skill'}
-                          </button>
-                          <span className="config-subline" title={skill.description || '未提供说明'}>
-                            {skill.description || '未提供说明'}
+        <div className="skills-list" role="list" aria-label="技能列表">
+          {visible.map((skill) => {
+            const labels = skillSources(skill);
+            const hostKey = hostUpdates.get(skill.resourceId);
+            return (
+              <div
+                key={skill.resourceId}
+                role="listitem"
+                className="skills-list__row"
+                tabIndex={0}
+                aria-label={`打开 ${skill.name || '未命名技能'}`}
+                onClick={(event) => {
+                  if (
+                    event.button !== 0 ||
+                    event.metaKey ||
+                    event.ctrlKey ||
+                    event.shiftKey ||
+                    event.altKey ||
+                    window.getSelection()?.toString() ||
+                    clickableTarget(event.target)
+                  ) {
+                    return;
+                  }
+                  onOpenSkill(skill.resourceId);
+                }}
+                onKeyDown={(event) => {
+                  if (event.target !== event.currentTarget) return;
+                  if (event.key !== 'Enter' && event.key !== ' ') return;
+                  event.preventDefault();
+                  onOpenSkill(skill.resourceId);
+                }}
+              >
+                <label
+                  className="skills-list__check"
+                  onClick={(event) => event.stopPropagation()}
+                >
+                  <input
+                    type="checkbox"
+                    aria-label={`选择 ${skill.name || '未命名技能'}`}
+                    checked={selected.has(skill.resourceId)}
+                    onChange={() => toggleSelected(skill.resourceId)}
+                  />
+                </label>
+                <div className="skills-list__identity">
+                  <span className="skills-list__icon" aria-hidden="true">
+                    <Boxes size={15} />
+                  </span>
+                  <div className="skills-list__name-block">
+                    <button
+                      type="button"
+                      className="config-link skills-list__name"
+                      title={skill.name || '未命名技能'}
+                      onClick={() => onOpenSkill(skill.resourceId)}
+                    >
+                      {skill.name || '未命名技能'}
+                    </button>
+                    <span className="skills-list__badges">
+                      {labels.length > 0 ? (
+                        labels.map((label) => (
+                          <span key={label} className="skill-source-badge">
+                            {label}
                           </span>
-                        </div>
-                      </div>
-                    </td>
-                    <td className="config-nowrap">{ownershipLabel(skill)}</td>
-                    <td>
-                      <StatusBadge tone={status.tone}>{status.label}</StatusBadge>
-                    </td>
-                    <td>{isSkillPackage(skill.package) ? skill.package.files.length : '—'}</td>
-                    <td>{skill.revision}</td>
-                    <td><time dateTime={skill.updatedAt}>{new Date(skill.updatedAt).toLocaleDateString()}</time></td>
-                    <td>
-                      <RowMenu
-                        label={skill.name || '未命名 Skill'}
-                        items={[
-                          { label: '打开', onSelect: () => onOpenSkill(skill.resourceId) },
-                          ...(skill.archived
-                            ? []
-                            : [
-                                {
-                                  label: busyId === skill.resourceId ? '正在归档…' : '归档',
-                                  danger: true,
-                                  disabled: busyId !== null,
-                                  onSelect: () => void archive(skill)
-                                }
-                              ])
-                        ]}
-                      />
-                    </td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
+                        ))
+                      ) : (
+                        <span className="skill-source-badge">本地创建</span>
+                      )}
+                      {skill.missing.includes('body') ? (
+                        <StatusBadge tone="attention">待补充内容</StatusBadge>
+                      ) : null}
+                      {skill.archived ? <StatusBadge tone="neutral">已归档</StatusBadge> : null}
+                      {hostKey !== undefined ? (
+                        <button
+                          type="button"
+                          className="skill-host-sync"
+                          disabled={syncingHostId !== null}
+                          onClick={(event) => {
+                            event.stopPropagation();
+                            void syncFromHost(skill);
+                          }}
+                        >
+                          <RefreshCw size={11} aria-hidden="true" />
+                          {syncingHostId === skill.resourceId ? '正在同步…' : '可从本机同步'}
+                        </button>
+                      ) : null}
+                    </span>
+                  </div>
+                </div>
+                <p className="skills-list__desc" title={skill.description || '没有简介'}>
+                  {skill.description || '没有简介'}
+                </p>
+                <span className="skills-list__files">{fileSummary(skill)}</span>
+                <div className="skills-list__used" onClick={(event) => event.stopPropagation()}>
+                  <UsedByAgentsPill
+                    resource={skill}
+                    roles={roles}
+                    onAssign={() => setAssignTargets([skill])}
+                  />
+                </div>
+                <div className="skills-list__menu" onClick={(event) => event.stopPropagation()}>
+                  <RowMenu
+                    label={skill.name || '未命名技能'}
+                    items={[
+                      { label: '打开详情', onSelect: () => onOpenSkill(skill.resourceId) },
+                      {
+                        label: '分配给智能体',
+                        icon: <UserPlus size={13} aria-hidden="true" />,
+                        onSelect: () => setAssignTargets([skill])
+                      },
+                      ...(skill.archived
+                        ? []
+                        : [
+                            {
+                              label: busyId === skill.resourceId ? '正在归档…' : '归档',
+                              icon: <Archive size={13} aria-hidden="true" />,
+                              danger: true,
+                              disabled: busyId !== null,
+                              onSelect: () => void archive(skill)
+                            }
+                          ])
+                    ]}
+                  />
+                </div>
+              </div>
+            );
+          })}
         </div>
       )}
 
       {importOpen ? (
         <HostSkillsImportDialog
           onClose={() => setImportOpen(false)}
-          onImported={() => {
+          onImported={(result) => {
             setImportOpen(false);
+            if (result.counts !== undefined) {
+              setNotice(
+                `已完成：新增 ${result.counts.created} · 更新 ${result.counts.updated} · 已最新 ${result.counts.upToDate}`
+              );
+            } else {
+              setNotice(`已导入 ${result.imported.length} 个技能。`);
+            }
             onChanged();
           }}
         />
@@ -292,6 +497,18 @@ export function SkillsPage({
             setCreateOpen(false);
             onChanged();
             onOpenSkill(skill.resourceId);
+          }}
+        />
+      ) : null}
+
+      {assignTargets !== null ? (
+        <AssignResourceToAgentsDialog
+          resources={assignTargets}
+          roles={roles}
+          onClose={() => setAssignTargets(null)}
+          onAssigned={() => {
+            setAssignTargets(null);
+            onChanged();
           }}
         />
       ) : null}

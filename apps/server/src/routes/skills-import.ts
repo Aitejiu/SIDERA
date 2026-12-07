@@ -389,6 +389,13 @@ function stringValue(value: unknown, field: string): string {
   return value;
 }
 
+function optionalBoolean(value: unknown, field: string): boolean {
+  if (typeof value !== 'boolean') {
+    throw new CatalogModuleError('invalid_request', `'${field}' must be a boolean.`);
+  }
+  return value;
+}
+
 function manageContext(resource: ResourceSummary): {
   readonly actor: 'local-owner';
   readonly action: 'manage';
@@ -414,10 +421,10 @@ export function registerSkillImportRoutes(
 
   app.post('/api/skills/import-host', async (request) => {
     const body = bodyObject(request.body);
-    assertKeys(body, ['keys', 'roleId']);
+    assertKeys(body, ['keys', 'roleId', 'syncMountedRoles']);
     const rawKeys = body.keys;
-    if (!Array.isArray(rawKeys) || rawKeys.length < 1 || rawKeys.length > 100) {
-      throw new CatalogModuleError('invalid_request', "'keys' must contain 1-100 non-empty keys.");
+    if (!Array.isArray(rawKeys) || rawKeys.length < 1 || rawKeys.length > 500) {
+      throw new CatalogModuleError('invalid_request', "'keys' must contain 1-500 non-empty keys.");
     }
     const keys: string[] = [];
     for (const raw of rawKeys) {
@@ -429,6 +436,10 @@ export function registerSkillImportRoutes(
     if (roleId !== undefined && !UUID.test(roleId)) {
       throw new CatalogModuleError('invalid_request', "'roleId' must be a UUID.");
     }
+    const syncMountedRoles =
+      body.syncMountedRoles === undefined
+        ? true
+        : optionalBoolean(body.syncMountedRoles, 'syncMountedRoles');
     let targetRole: RoleSummary | undefined;
     if (roleId !== undefined) {
       targetRole = await catalog.service.getRole({ roleId });
@@ -459,6 +470,8 @@ export function registerSkillImportRoutes(
     }
 
     const imported: ResourceSummary[] = [];
+    const advanced: ResourceSummary[] = [];
+    const counts = { created: 0, updated: 0, upToDate: 0 };
     for (const skill of selected) {
       const packageInput = skill.packageInput;
       let summary: ResourceSummary;
@@ -466,6 +479,7 @@ export function registerSkillImportRoutes(
         summary = await catalog.service.getResource({
           resourceId: skill.existingResourceId
         });
+        counts.upToDate += 1;
         imported.push(summary);
         continue;
       }
@@ -484,6 +498,8 @@ export function registerSkillImportRoutes(
           manageContext(summary),
           packageInput
         );
+        counts.updated += 1;
+        advanced.push(saved);
         imported.push(saved);
         continue;
       }
@@ -504,6 +520,7 @@ export function registerSkillImportRoutes(
         manageContext(created),
         packageInput
       );
+      counts.created += 1;
       imported.push(saved);
     }
 
@@ -530,11 +547,57 @@ export function registerSkillImportRoutes(
       });
     }
 
+    if (syncMountedRoles && advanced.length > 0) {
+      const latestRevisions = new Map(
+        advanced.map((resource) => [resource.resourceId, resource.revision] as const)
+      );
+      const roles = await catalog.service.listRoles({ includeArchived: false });
+      for (const role of roles) {
+        // The explicitly targeted role was updated above in one revision.
+        if (role.roleId === roleId) continue;
+        const upgraded = upgradedResourceRefs(role.resources, latestRevisions);
+        if (upgraded === undefined) continue;
+        try {
+          await catalog.service.updateRole(role.roleId, role.revision, {
+            resources: upgraded
+          });
+        } catch (error) {
+          if (!(error instanceof CatalogModuleError) || error.code !== 'revision_conflict') {
+            throw error;
+          }
+          const latestRole = await catalog.service.getRole({ roleId: role.roleId });
+          if (latestRole.archived) continue;
+          const retried = upgradedResourceRefs(latestRole.resources, latestRevisions);
+          if (retried === undefined) continue;
+          await catalog.service.updateRole(latestRole.roleId, latestRole.revision, {
+            resources: retried
+          });
+        }
+      }
+    }
+
     return {
       data: {
         imported,
+        counts,
         ...(updatedRole === undefined ? {} : { role: updatedRole })
       }
     };
   });
+}
+
+function upgradedResourceRefs(
+  refs: RoleSummary['resources'],
+  latestRevisions: ReadonlyMap<string, number>
+): Array<{ readonly resourceId: string; readonly revision: number }> | undefined {
+  let changed = false;
+  const next = refs.map((ref) => {
+    const latest = latestRevisions.get(ref.resourceId);
+    if (latest !== undefined && ref.revision < latest) {
+      changed = true;
+      return { resourceId: ref.resourceId, revision: latest };
+    }
+    return { resourceId: ref.resourceId, revision: ref.revision };
+  });
+  return changed ? next : undefined;
 }

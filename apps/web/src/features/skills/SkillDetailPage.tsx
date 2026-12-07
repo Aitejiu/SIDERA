@@ -2,17 +2,18 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Archive,
   ArrowLeft,
-  Boxes,
   ChevronDown,
   ChevronRight,
   File as FileIcon,
   FileText,
   Folder,
   FolderOpen,
+  Plus,
   RefreshCw,
-  Save,
+  Trash2,
   Upload
 } from 'lucide-react';
+import { parse as parseYaml } from 'yaml';
 
 import type {
   ResourceSummary,
@@ -20,16 +21,9 @@ import type {
   SkillPackageManifest
 } from '../chat/types.js';
 import { ApiError, chatApi } from '../../shared/api/client.js';
-import {
-  bumpObjectEditVersion,
-  clearDraft,
-  draftKey,
-  objectEditVersion,
-  readDraft,
-  writeDraft
-} from '../../app/objectDrafts.js';
-import { beginObjectSave, completeObjectSave, useObjectSaving } from '../../app/objectSave.js';
-import { ErrorNotice, LoadingState, StatusBadge } from '../config/layout.js';
+import { clearDraft, draftKey, readDraft, writeDraft } from '../../app/objectDrafts.js';
+import { ChatMarkdown } from '../chat/ChatMarkdown.js';
+import { ErrorNotice, LoadingState } from '../config/layout.js';
 import {
   buildPackageTree,
   formatBytes,
@@ -38,19 +32,18 @@ import {
   type PackageTreeNode,
   type SkillPackageDraft
 } from './packageFiles.js';
+import { UsedByAgentsPill } from '../roles/UsedByAgentsPill.js';
 import {
-  clearSkillSaveAck,
-  publishSkillSaveAck,
-  readSkillSaveAck,
-  subscribeSkillSaveAck,
-  type SkillSaveAck
-} from './saveAcks.js';
+  AssignResourceToAgentsDialog,
+  syncMountedRolesToRevision
+} from '../roles/AssignResourceToAgentsDialog.js';
 
 type SkillView = 'overview' | 'files';
-type PackageState = 'loading' | 'ready' | 'missing' | 'corrupt' | 'forbidden' | 'error';
+type FileMode = 'preview' | 'raw';
+type SaveState = 'saved' | 'saving' | 'error';
 
 interface PackageFailure {
-  readonly kind: Exclude<PackageState, 'loading' | 'ready'>;
+  readonly kind: 'missing' | 'corrupt' | 'forbidden' | 'error';
   readonly message: string;
 }
 
@@ -61,6 +54,11 @@ interface SkillDetailPageProps {
   readonly onChanged: () => void;
   readonly onObjectTitle: (title: string) => void;
 }
+
+const SKILL_MD = 'SKILL.md';
+const AUTOSAVE_DELAY_MS = 700;
+const SKILL_NAME_PATTERN =
+  /^[a-z0-9]+(?:-[a-z0-9]+)*(?:::[a-z0-9]+(?:-[a-z0-9]+)*)*$/;
 
 function readView(): SkillView {
   return new URLSearchParams(window.location.search).get('view') === 'files' ? 'files' : 'overview';
@@ -76,18 +74,26 @@ function roleIdOf(skill: ResourceSummary): string | undefined {
 
 function classifyPackageFailure(error: unknown): PackageFailure {
   if (error instanceof ApiError) {
-    if (error.status === 403 || error.reasonCode === 'forbidden' || error.reasonCode === 'resource_ownership_denied') {
-      return { kind: 'forbidden', message: '没有权限读取这个 Skill 包。' };
+    if (
+      error.status === 403 ||
+      error.reasonCode === 'forbidden' ||
+      error.reasonCode === 'resource_ownership_denied'
+    ) {
+      return { kind: 'forbidden', message: '没有权限读取这个技能的文件包。' };
     }
     if (error.reasonCode === 'resource_package_missing') {
-      return { kind: 'missing', message: '这个修订没有已保存的完整包。' };
+      return { kind: 'missing', message: '这个技能还没有已保存的文件包。' };
     }
     if (error.reasonCode === 'resource_package_damaged') {
-      return { kind: 'corrupt', message: '这个 Skill 包已损坏，不能按部分内容读取。' };
+      return { kind: 'corrupt', message: '这个技能的文件包已损坏，不能按部分内容读取。' };
     }
     return { kind: 'error', message: error.message };
   }
   return { kind: 'error', message: error instanceof Error ? error.message : String(error) };
+}
+
+function isRevisionConflict(error: unknown): boolean {
+  return error instanceof ApiError && error.reasonCode === 'revision_conflict';
 }
 
 function fileFromPackage(
@@ -98,7 +104,8 @@ function fileFromPackage(
   const size =
     item?.size ??
     (file.encoding === 'base64'
-      ? Math.floor((file.content.length * 3) / 4) - (file.content.endsWith('==') ? 2 : file.content.endsWith('=') ? 1 : 0)
+      ? Math.floor((file.content.length * 3) / 4) -
+        (file.content.endsWith('==') ? 2 : file.content.endsWith('=') ? 1 : 0)
       : new TextEncoder().encode(file.content).length);
   return {
     path: file.path,
@@ -113,49 +120,133 @@ function packageFiles(files: readonly DraftPackageFile[]) {
   return files.map(({ path, encoding, content }) => ({ path, encoding, content }));
 }
 
-function firstPath(files: readonly DraftPackageFile[]): string {
-  return files.find((file) => file.path === 'SKILL.md')?.path ?? files[0]?.path ?? '';
+function sortFiles(files: readonly DraftPackageFile[]): DraftPackageFile[] {
+  return [...files].sort((left, right) =>
+    left.path < right.path ? -1 : left.path > right.path ? 1 : 0
+  );
 }
 
-function changedSince(file: DraftPackageFile, base: DraftPackageFile | undefined): boolean {
-  return base === undefined || file.encoding !== base.encoding || file.content !== base.content;
+function firstPath(files: readonly DraftPackageFile[]): string {
+  return files.find((file) => file.path === SKILL_MD)?.path ?? files[0]?.path ?? '';
+}
+
+function filesDiffer(
+  left: readonly DraftPackageFile[],
+  right: readonly DraftPackageFile[]
+): boolean {
+  if (left.length !== right.length) return true;
+  for (let index = 0; index < left.length; index += 1) {
+    const a = left[index]!;
+    const b = right[index]!;
+    if (a.path !== b.path || a.encoding !== b.encoding || a.content !== b.content) return true;
+  }
+  return false;
+}
+
+function isMarkdownPath(path: string): boolean {
+  return path.toLocaleLowerCase().endsWith('.md');
+}
+
+interface FrontmatterInspection {
+  readonly name?: string;
+  readonly allowedTools: readonly string[];
+  readonly body: string;
+  readonly error: string | null;
 }
 
 /**
- * Rebase later local edits onto the completed save. Paths the user did not
- * touch after the save take the saved bytes; paths edited afterwards keep the
- * local edit. Files changed by the save at other paths are therefore not lost.
+ * Client-side mirror of the server's SKILL.md frontmatter admission so the
+ * editor can keep a plain-language hint and avoid sending a package the server
+ * would reject. The server remains the final validator.
  */
-function mergeSavedFiles(
-  ours: readonly DraftPackageFile[],
-  base: readonly DraftPackageFile[],
-  saved: readonly DraftPackageFile[]
-): DraftPackageFile[] {
-  const baseByPath = new Map(base.map((file) => [file.path, file]));
-  const oursByPath = new Map(ours.map((file) => [file.path, file]));
-  const savedPaths = new Set(saved.map((file) => file.path));
-  const merged: DraftPackageFile[] = [];
-  for (const savedFile of saved) {
-    const local = oursByPath.get(savedFile.path);
-    merged.push(
-      local !== undefined && changedSince(local, baseByPath.get(savedFile.path))
-        ? local
-        : savedFile
-    );
+function inspectSkillMd(content: string | undefined): FrontmatterInspection {
+  if (content === undefined) {
+    return {
+      allowedTools: [],
+      body: '',
+      error: '缺少 SKILL.md 入口文件，保存前请先在「文件包」中创建。'
+    };
   }
-  for (const local of ours) {
-    if (savedPaths.has(local.path)) continue;
-    if (changedSince(local, baseByPath.get(local.path))) merged.push(local);
+  const lines = content.split(/\r?\n/);
+  if (lines[0] !== '---') {
+    return {
+      allowedTools: [],
+      body: content,
+      error: 'SKILL.md 需要以 --- 包围的 YAML frontmatter 开始。'
+    };
   }
-  merged.sort((left, right) => (left.path < right.path ? -1 : left.path > right.path ? 1 : 0));
-  return merged;
+  const end = lines.indexOf('---', 1);
+  if (end < 0) {
+    return {
+      allowedTools: [],
+      body: lines.slice(1).join('\n'),
+      error: 'YAML frontmatter 缺少结束的 ---，保存前请补全。'
+    };
+  }
+  const raw = lines.slice(1, end).join('\n');
+  const body = lines.slice(end + 1).join('\n');
+  try {
+    const parsed: unknown = parseYaml(raw);
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return { allowedTools: [], body, error: 'YAML frontmatter 必须是一个映射。' };
+    }
+    const record = parsed as Record<string, unknown>;
+    const name = typeof record.name === 'string' ? record.name : undefined;
+    if (name === undefined || !SKILL_NAME_PATTERN.test(name)) {
+      return {
+        allowedTools: [],
+        body,
+        error: 'frontmatter name 需为 kebab-case（可含 :: 命名空间）。'
+      };
+    }
+    if (typeof record.description !== 'string' || record.description.trim() === '') {
+      return {
+        ...(name === undefined ? {} : { name }),
+        allowedTools: [],
+        body,
+        error: 'frontmatter description 不能为空。'
+      };
+    }
+    const allowedRaw = record['allowed-tools'];
+    const allowedTools =
+      typeof allowedRaw === 'string'
+        ? [allowedRaw]
+        : Array.isArray(allowedRaw)
+          ? allowedRaw.filter((item): item is string => typeof item === 'string')
+          : [];
+    return { name, allowedTools, body, error: null };
+  } catch (error) {
+    return {
+      allowedTools: [],
+      body,
+      error: `YAML frontmatter 解析失败：${
+        error instanceof Error ? error.message : String(error)
+      }`
+    };
+  }
 }
 
-function packageStatus(skill: ResourceSummary): { readonly label: string; readonly tone: 'neutral' | 'complete' | 'attention' | 'blocked' } {
-  if (skill.archived) return { label: '已归档', tone: 'neutral' };
-  if (skill.missing.includes('body')) return { label: '缺包', tone: 'blocked' };
-  if (skill.runnable) return { label: '完整', tone: 'complete' };
-  return { label: '待补', tone: 'attention' };
+export function validateNewFilePath(
+  rawPath: string,
+  existingPaths: readonly string[]
+): string {
+  const path = rawPath.trim();
+  if (path === '') return '请输入文件路径。';
+  if (path.startsWith('/')) return '路径不能以 / 开头。';
+  if (path.endsWith('/')) return '路径不能以 / 结尾，请输入完整文件名。';
+  if (path.includes('..')) return '路径不能包含 ..。';
+  if (path.includes(':')) return '路径不能包含 :。';
+  if (path.includes('//')) return '路径不能包含连续斜杠。';
+  const segments = path.split('/');
+  if (segments.some((segment) => segment === '' || segment === '.')) {
+    return '路径包含无效片段。';
+  }
+  if (existingPaths.includes(path)) return '已存在同名文件。';
+  if (existingPaths.some((other) => other.startsWith(`${path}/`))) return '已存在同名目录。';
+  if (existingPaths.some((other) => path.startsWith(`${other}/`))) {
+    return '上级路径已经是文件。';
+  }
+  return '';
 }
 
 export function SkillDetailPage({
@@ -166,164 +257,303 @@ export function SkillDetailPage({
   onObjectTitle
 }: SkillDetailPageProps) {
   const [skill, setSkill] = useState<ResourceSummary | null>(null);
-  const skillRef = useRef<ResourceSummary | null>(skill);
-  skillRef.current = skill;
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [packageFailure, setPackageFailure] = useState<PackageFailure | null>(null);
   const [view, setView] = useState<SkillView>(readView);
-  const [packageState, setPackageState] = useState<PackageState>('loading');
-  const [packageError, setPackageError] = useState<PackageFailure | null>(null);
   const [files, setFiles] = useState<readonly DraftPackageFile[]>([]);
-  const [originalFiles, setOriginalFiles] = useState<readonly DraftPackageFile[]>([]);
+  const [name, setName] = useState('');
+  const [description, setDescription] = useState('');
   const [activePath, setActivePath] = useState('');
-  const [baseRevision, setBaseRevision] = useState(1);
-  const [dirty, setDirty] = useState(false);
-  const [saving, setSaving] = useState(false);
+  const [fileMode, setFileMode] = useState<FileMode>('preview');
+  const [saveState, setSaveState] = useState<SaveState>('saved');
   const [saveError, setSaveError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [archiveBusy, setArchiveBusy] = useState(false);
-  const [conflict, setConflict] = useState(false);
+  const [hostSyncing, setHostSyncing] = useState(false);
   const [importError, setImportError] = useState<string | null>(null);
-  const request = useRef(0);
+  const [addingFile, setAddingFile] = useState(false);
+  const [newFilePath, setNewFilePath] = useState('');
+  const [newFileError, setNewFileError] = useState('');
+  const [assignOpen, setAssignOpen] = useState(false);
 
+  const skillRef = useRef<ResourceSummary | null>(skill);
+  skillRef.current = skill;
   const filesRef = useRef(files);
   filesRef.current = files;
-  const originalFilesRef = useRef(originalFiles);
-  originalFilesRef.current = originalFiles;
-  const baseRevisionRef = useRef(baseRevision);
-  baseRevisionRef.current = baseRevision;
-  const activePathRef = useRef(activePath);
-  activePathRef.current = activePath;
+  const nameRef = useRef(name);
+  nameRef.current = name;
+  const descriptionRef = useRef(description);
+  descriptionRef.current = description;
   const loadingRef = useRef(loading);
   loadingRef.current = loading;
-  const pendingAckRef = useRef<SkillSaveAck | null>(null);
-  const consumedAckRef = useRef<string | null>(null);
+  const propsRef = useRef({ roles, onChanged, onObjectTitle });
+  propsRef.current = { roles, onChanged, onObjectTitle };
+  const savedRef = useRef<{
+    name: string;
+    description: string;
+    files: readonly DraftPackageFile[];
+  }>({ name: '', description: '', files: [] });
+  const timerRef = useRef<number | null>(null);
+  const savingRef = useRef(false);
+  const queuedRef = useRef(false);
+  const requestRef = useRef(0);
+  const mountedRef = useRef(true);
   const importInput = useRef<HTMLInputElement>(null);
+  const packageFailureRef = useRef<PackageFailure | null>(packageFailure);
+  packageFailureRef.current = packageFailure;
   const key = draftKey('skill', skillId, 'package');
-  const objectSaving = useObjectSaving(key);
-  const busy = saving || objectSaving;
 
-  const load = useCallback(async () => {
-    const requestId = ++request.current;
-    setLoading(true);
-    setLoadError(null);
-    setPackageError(null);
+  const currentDirty = useCallback(() => {
+    const saved = savedRef.current;
+    return (
+      nameRef.current.trim() !== saved.name ||
+      descriptionRef.current.trim() !== saved.description ||
+      filesDiffer(filesRef.current, saved.files)
+    );
+  }, []);
+
+  const clearTimer = useCallback(() => {
+    if (timerRef.current !== null) {
+      window.clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
+  }, []);
+
+  const writeCurrentDraft = useCallback(
+    (nextFiles: readonly DraftPackageFile[], nextActive = activePath) => {
+      writeDraft(key, {
+        files: nextFiles,
+        activePath: nextActive,
+        baseRevision: skillRef.current?.revision ?? 1,
+        dirty: true
+      } satisfies SkillPackageDraft);
+    },
+    [activePath, key]
+  );
+
+  const persist = useCallback(async () => {
+    if (savingRef.current) {
+      queuedRef.current = true;
+      return;
+    }
+    const summary = skillRef.current;
+    if (summary === null || summary.archived || loadingRef.current) return;
+    if (packageFailureRef.current?.kind === 'forbidden') return;
+    const targetFiles = filesRef.current;
+    const targetName = nameRef.current.trim();
+    const targetDescription = descriptionRef.current.trim();
+    const saved = savedRef.current;
+    const metaChanged =
+      targetName !== saved.name || targetDescription !== saved.description;
+    const packageChanged = filesDiffer(targetFiles, saved.files);
+    if (!metaChanged && !packageChanged) {
+      setSaveState('saved');
+      return;
+    }
+    const rootFile = targetFiles.find((file) => file.path === SKILL_MD);
+    const inspection = inspectSkillMd(rootFile?.content);
+    const packageValid = inspection.error === null;
+    const blockedByValidation = packageChanged && !packageValid;
+    setSaveState('saving');
     setSaveError(null);
-    setConflict(false);
-    setImportError(null);
-    const draft = readDraft<SkillPackageDraft>(key);
+    savingRef.current = true;
+    let latest = summary;
+    let failed = false;
     try {
-      const summary = await chatApi.getResource(skillId);
-      if (requestId !== request.current || summary.resourceId !== skillId) return;
-      const pendingAck = readSkillSaveAck(skillId);
-      if (pendingAck !== undefined && pendingAck.revision > summary.revision) {
-        pendingAckRef.current = pendingAck;
-        skillRef.current = pendingAck.summary;
-        setSkill(pendingAck.summary);
-        onObjectTitle(pendingAck.summary.name || '未命名 Skill');
-        setLoading(false);
-        return;
+      if (metaChanged) {
+        try {
+          latest = await chatApi.updateResource(latest.resourceId, latest.revision, {
+            name: targetName,
+            description: targetDescription
+          });
+        } catch (error) {
+          if (!isRevisionConflict(error)) throw error;
+          const fresh = await chatApi.getResource(summary.resourceId);
+          if (fresh.archived) throw error;
+          latest = await chatApi.updateResource(fresh.resourceId, fresh.revision, {
+            name: targetName,
+            description: targetDescription
+          });
+        }
+        savedRef.current = {
+          ...savedRef.current,
+          name: targetName,
+          description: targetDescription
+        };
+        skillRef.current = latest;
+        if (mountedRef.current) setSkill(latest);
+        propsRef.current.onObjectTitle(latest.name || '未命名技能');
       }
-      if (pendingAck !== undefined && pendingAck.revision < summary.revision) {
-        clearSkillSaveAck(skillId, pendingAck.tokenId);
+      if (packageChanged && packageValid) {
+        const payload = { format: 'workbench-skill-v1' as const, files: packageFiles(targetFiles) };
+        const owner = roleIdOf(latest);
+        try {
+          latest = await chatApi.saveSkillPackage(latest.resourceId, latest.revision, {
+            ...(owner === undefined ? {} : { roleId: owner }),
+            package: payload
+          });
+        } catch (error) {
+          if (!isRevisionConflict(error)) throw error;
+          const fresh = await chatApi.getResource(latest.resourceId);
+          if (fresh.archived) throw error;
+          latest = await chatApi.saveSkillPackage(fresh.resourceId, fresh.revision, {
+            ...(owner === undefined ? {} : { roleId: owner }),
+            package: payload
+          });
+        }
+        savedRef.current = { ...savedRef.current, files: targetFiles };
+        skillRef.current = latest;
+        if (mountedRef.current) setSkill(latest);
       }
-      if (summary.revision < baseRevisionRef.current) {
-        setLoading(false);
-        return;
-      }
-      skillRef.current = summary;
-      setSkill(summary);
-      onObjectTitle(summary.name || '未命名 Skill');
-      if (summary.kind !== 'skill') {
-        setLoadError('这个对象不是 Skill；不会在 Skills 页面猜测它的包。');
-        setLoading(false);
-        return;
-      }
-      if (!summary.package || summary.missing.includes('body')) {
-        setPackageState('missing');
-        setPackageError({ kind: 'missing', message: '这个修订没有已保存的完整包。' });
-        setFiles(draft?.files ?? []);
-        setOriginalFiles([]);
-        setBaseRevision(draft?.baseRevision ?? summary.revision);
-        setActivePath(draft?.activePath ?? firstPath(draft?.files ?? []));
-        setDirty(draft !== undefined);
-        setLoading(false);
-        return;
-      }
-      setPackageState('loading');
-      const pkg = await chatApi.getSkillPackage(skillId, summary.revision, roleIdOf(summary));
-      if (requestId !== request.current || summary.resourceId !== skillId) return;
-      const ackAfterPackage = readSkillSaveAck(skillId);
-      if (ackAfterPackage !== undefined && ackAfterPackage.revision > summary.revision) {
-        pendingAckRef.current = ackAfterPackage;
-        skillRef.current = ackAfterPackage.summary;
-        setSkill(ackAfterPackage.summary);
-        onObjectTitle(ackAfterPackage.summary.name || '未命名 Skill');
-        setLoading(false);
-        return;
-      }
-      if (summary.revision < baseRevisionRef.current) return;
-      const loaded = pkg.files
-        .map((file) => fileFromPackage(file, pkg.manifest))
-        .sort((left, right) => (left.path < right.path ? -1 : left.path > right.path ? 1 : 0));
-      setOriginalFiles(loaded);
-      const nextFiles = draft?.files ?? loaded;
-      setFiles(nextFiles);
-      setBaseRevision(draft?.baseRevision ?? summary.revision);
-      setActivePath(
-        draft?.activePath !== undefined && nextFiles.some((file) => file.path === draft.activePath)
-          ? draft.activePath
-          : firstPath(nextFiles)
-      );
-      setDirty(draft !== undefined);
-      setPackageState('ready');
-    } catch (error) {
-      if (requestId !== request.current) return;
-      if (error instanceof ApiError && error.reasonCode === 'resource_not_found') {
-        setSkill(null);
-        setLoadError('找不到这个 Skill；它可能已被删除，或链接不属于当前工作台。');
-      } else if (skillRef.current === null) {
-        setLoadError(error instanceof Error ? error.message : String(error));
-      } else {
-        const failure = classifyPackageFailure(error);
-        setPackageState(failure.kind);
-        setPackageError(failure);
-        if (draft !== undefined) {
-          setFiles(draft.files);
-          setOriginalFiles([]);
-          setBaseRevision(draft.baseRevision);
-          setActivePath(draft.activePath);
-          setDirty(true);
+      let syncWarning: string | null = null;
+      if (latest.revision > summary.revision) {
+        try {
+          await syncMountedRolesToRevision(
+            latest.resourceId,
+            latest.revision,
+            propsRef.current.roles
+          );
+        } catch {
+          syncWarning =
+            '技能已保存；部分智能体的挂载版本未能自动升级，下次保存会重试同步。';
         }
       }
+      if (mountedRef.current) {
+        setPackageFailure((current) => (current?.kind === 'forbidden' ? current : null));
+        clearDraft(key);
+        setNotice(syncWarning);
+        setImportError(null);
+        setSaveError(packageChanged && !packageValid ? inspection.error : null);
+        setSaveState(packageChanged && !packageValid ? 'error' : 'saved');
+      }
+      propsRef.current.onChanged();
+    } catch (error) {
+      failed = true;
+      if (mountedRef.current) {
+        const message = error instanceof Error ? error.message : String(error);
+        setSaveState('error');
+        setSaveError(message);
+        writeCurrentDraft(filesRef.current);
+      }
     } finally {
-      if (requestId === request.current) setLoading(false);
+      savingRef.current = false;
+      if (!failed && currentDirty() && !blockedByValidation) {
+        queuedRef.current = true;
+      }
+      if (queuedRef.current) {
+        queuedRef.current = false;
+        window.setTimeout(() => {
+          if (mountedRef.current) void persist();
+        }, 0);
+      }
     }
-  }, [key, onObjectTitle, skillId]);
+  }, [currentDirty, key, writeCurrentDraft]);
+
+  const persistRef = useRef(persist);
+  persistRef.current = persist;
+
+  const scheduleSave = useCallback(() => {
+    clearTimer();
+    setSaveState('saving');
+    timerRef.current = window.setTimeout(() => {
+      timerRef.current = null;
+      void persistRef.current();
+    }, AUTOSAVE_DELAY_MS);
+  }, [clearTimer]);
+
+  const load = useCallback(async () => {
+    const requestId = ++requestRef.current;
+    setLoading(true);
+    setLoadError(null);
+    setPackageFailure(null);
+    setSaveError(null);
+    setImportError(null);
+    setNotice(null);
+    setAddingFile(false);
+    try {
+      const summary = await chatApi.getResource(skillId);
+      if (requestId !== requestRef.current) return;
+      if (summary.kind !== 'skill') {
+        setSkill(null);
+        setLoadError('这个对象不是技能；不会在技能库猜测它的文件包。');
+        return;
+      }
+      let loaded: DraftPackageFile[] = [];
+      let failure: PackageFailure | null = null;
+      if (summary.package !== undefined && !summary.missing.includes('body')) {
+        try {
+          const pkg = await chatApi.getSkillPackage(
+            skillId,
+            summary.revision,
+            roleIdOf(summary)
+          );
+          if (requestId !== requestRef.current) return;
+          loaded = sortFiles(
+            pkg.files.map((file) => fileFromPackage(file, pkg.manifest))
+          );
+        } catch (error) {
+          if (requestId !== requestRef.current) return;
+          failure = classifyPackageFailure(error);
+        }
+      } else {
+        failure = { kind: 'missing', message: '这个技能还没有已保存的文件包。' };
+      }
+      const draft =
+        failure?.kind === 'forbidden' ? undefined : readDraft<SkillPackageDraft>(key);
+      const usableDraft =
+        draft !== undefined &&
+        draft.baseRevision >= summary.revision &&
+        filesDiffer(draft.files, loaded);
+      if (draft !== undefined && !usableDraft) clearDraft(key);
+      const nextFiles = usableDraft ? sortFiles(draft.files) : loaded;
+      const nextActive =
+        usableDraft &&
+        draft.activePath !== '' &&
+        nextFiles.some((file) => file.path === draft.activePath)
+          ? draft.activePath
+          : firstPath(nextFiles);
+      skillRef.current = summary;
+      setSkill(summary);
+      setName(summary.name);
+      setDescription(summary.description);
+      setFiles(nextFiles);
+      setActivePath(nextActive);
+      setPackageFailure(failure);
+      savedRef.current = {
+        name: summary.name.trim(),
+        description: summary.description.trim(),
+        files: loaded
+      };
+      propsRef.current.onObjectTitle(summary.name || '未命名技能');
+      if (usableDraft) {
+        setSaveState('saving');
+        scheduleSave();
+      } else {
+        setSaveState('saved');
+      }
+    } catch (error) {
+      if (requestId !== requestRef.current) return;
+      if (error instanceof ApiError && error.reasonCode === 'resource_not_found') {
+        setSkill(null);
+        setLoadError('找不到这个技能；它可能已被删除，或链接不属于当前工作台。');
+      } else {
+        setLoadError(error instanceof Error ? error.message : String(error));
+      }
+    } finally {
+      if (requestId === requestRef.current) setLoading(false);
+    }
+  }, [key, scheduleSave, skillId]);
 
   useEffect(() => {
-    skillRef.current = null;
-    setSkill(null);
-    setView(readView());
-    setFiles([]);
-    setOriginalFiles([]);
-    setActivePath('');
-    setDirty(false);
-    setBaseRevision(1);
-    setPackageState('loading');
-    setPackageError(null);
+    mountedRef.current = true;
     void load();
     return () => {
-      request.current += 1;
+      mountedRef.current = false;
+      requestRef.current += 1;
+      clearTimer();
     };
-  }, [load]);
-
-  useEffect(() => {
-    if (objectSaving) return;
-    const draft = readDraft<SkillPackageDraft>(key);
-    if (draft === undefined) return;
-    setBaseRevision((current) => (draft.baseRevision > current ? draft.baseRevision : current));
-  }, [key, objectSaving]);
+  }, [clearTimer, load]);
 
   useEffect(() => {
     const sync = () => setView(readView());
@@ -335,6 +565,22 @@ export function SkillDetailPage({
     };
   }, []);
 
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (
+        (event.metaKey || event.ctrlKey) &&
+        !event.altKey &&
+        event.key.toLocaleLowerCase() === 's'
+      ) {
+        event.preventDefault();
+        clearTimer();
+        void persistRef.current();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [clearTimer]);
+
   const selectView = (next: SkillView) => {
     setView(next);
     const url = new URL(window.location.href);
@@ -343,300 +589,187 @@ export function SkillDetailPage({
     window.history.pushState({}, '', `${url.pathname}${url.search}${url.hash}`);
   };
 
-  const writeCurrentDraft = (
-    nextFiles: readonly DraftPackageFile[],
-    nextActivePath: string,
-    nextBaseRevision: number,
-    error?: string
-  ) => {
-    writeDraft(key, {
-      files: nextFiles,
-      activePath: nextActivePath,
-      baseRevision: nextBaseRevision,
-      dirty: true,
-      ...(error === undefined ? {} : { lastError: error })
-    } satisfies SkillPackageDraft);
+  const updateName = (value: string) => {
+    setName(value);
+    scheduleSave();
   };
 
-  const applyAck = useCallback((ack: SkillSaveAck) => {
-    const ackId = `${ack.tokenId}:${ack.revision}`;
-    if (consumedAckRef.current === ackId) return;
-    if (loadingRef.current || skillRef.current === null) {
-      pendingAckRef.current = ack;
-      return;
-    }
-    if (ack.revision < baseRevisionRef.current) {
-      consumedAckRef.current = ackId;
-      clearSkillSaveAck(skillId, ack.tokenId);
-      return;
-    }
-    consumedAckRef.current = ackId;
-    pendingAckRef.current = null;
-    const editedAfterSave = objectEditVersion(key) > ack.editVersion;
-    const nextFiles = editedAfterSave
-      ? mergeSavedFiles(filesRef.current, originalFilesRef.current, ack.files)
-      : ack.files;
-    const nextActive = nextFiles.some((file) => file.path === activePathRef.current)
-      ? activePathRef.current
-      : firstPath(nextFiles);
-    skillRef.current = ack.summary;
-    setSkill(ack.summary);
-    onObjectTitle(ack.summary.name || '未命名 Skill');
-    setBaseRevision(ack.revision);
-    setOriginalFiles(ack.files);
-    setPackageState('ready');
-    setPackageError(null);
-    setSaveError(null);
-    setConflict(false);
-    setFiles(nextFiles);
-    setActivePath(nextActive);
-    setDirty(editedAfterSave);
-    if (editedAfterSave) {
-      writeDraft(key, {
-        files: nextFiles,
-        activePath: nextActive,
-        baseRevision: ack.revision,
-        dirty: true
-      } satisfies SkillPackageDraft);
-      setNotice(`已保存提交时的完整包（修订 ${ack.revision}）；后续编辑已保留。`);
-    } else {
-      clearDraft(key);
-      setNotice(`已保存完整包，修订 ${ack.revision}。`);
-    }
-    clearSkillSaveAck(skillId, ack.tokenId);
-  }, [key, onObjectTitle, skillId]);
+  const updateDescription = (value: string) => {
+    setDescription(value);
+    scheduleSave();
+  };
 
-  useEffect(() => {
-    const check = () => {
-      const ack = readSkillSaveAck(skillId);
-      if (ack === undefined) return;
-      if (loadingRef.current || skillRef.current === null) {
-        pendingAckRef.current = ack;
-        return;
-      }
-      applyAck(ack);
-    };
-    check();
-    return subscribeSkillSaveAck(skillId, check);
-  }, [applyAck, skillId]);
-
-  useEffect(() => {
-    if (loading) return;
-    const ack = pendingAckRef.current ?? readSkillSaveAck(skillId);
-    if (ack !== undefined) applyAck(ack);
-  }, [applyAck, loading, skillId]);
-
-  const updateFile = (index: number, content: string) => {
-    const nextFiles = files.map((file, fileIndex) =>
-      fileIndex === index
-        ? {
-            ...file,
-            content,
-            size: new TextEncoder().encode(content).length
-          }
+  const updateFileContent = (path: string, content: string) => {
+    const next = files.map((file) =>
+      file.path === path
+        ? { ...file, content, size: new TextEncoder().encode(content).length }
         : file
     );
-    bumpObjectEditVersion(key);
-    setFiles(nextFiles);
-    setDirty(true);
+    setFiles(next);
+    writeCurrentDraft(next, path);
     setNotice(null);
-    setSaveError(null);
-    writeCurrentDraft(nextFiles, activePath, baseRevision);
+    scheduleSave();
   };
 
-  const selectFile = (path: string) => {
-    setActivePath(path);
-    if (dirty) writeCurrentDraft(files, path, baseRevision);
-  };
-
-  const resetDraft = () => {
-    if (originalFiles.length === 0) return;
-    setFiles(originalFiles);
-    setDirty(false);
-    setSaveError(null);
-    setNotice(null);
-    setConflict(false);
-    clearDraft(key);
-    setActivePath(firstPath(originalFiles));
-  };
-
-  const refreshBase = async () => {
-    if (skill === null) return;
-    const requestId = ++request.current;
-    setSaveError(null);
-    setNotice(null);
-    setImportError(null);
-    try {
-      const summary = await chatApi.getResource(skillId);
-      if (requestId !== request.current || summary.resourceId !== skillId) return;
-      const pendingAck = readSkillSaveAck(skillId);
-      if (pendingAck !== undefined && pendingAck.revision > summary.revision) {
-        pendingAckRef.current = pendingAck;
-        return;
-      }
-      if (summary.revision < baseRevisionRef.current) return;
-      skillRef.current = summary;
-      setSkill(summary);
-      onObjectTitle(summary.name || '未命名 Skill');
-      if (!summary.package || summary.missing.includes('body')) {
-        setPackageState('missing');
-        setPackageError({ kind: 'missing', message: '这个修订没有已保存的完整包。' });
-        setBaseRevision(summary.revision);
-        setConflict(false);
-        if (dirty) writeCurrentDraft(filesRef.current, activePath, summary.revision);
-        return;
-      }
-      const pkg = await chatApi.getSkillPackage(skillId, summary.revision, roleIdOf(summary));
-      if (requestId !== request.current || summary.resourceId !== skillId) return;
-      if (summary.revision < baseRevisionRef.current) return;
-      const loaded = pkg.files
-        .map((file) => fileFromPackage(file, pkg.manifest))
-        .sort((left, right) => (left.path < right.path ? -1 : left.path > right.path ? 1 : 0));
-      setOriginalFiles(loaded);
-      setBaseRevision(summary.revision);
-      setConflict(false);
-      setPackageState('ready');
-      setPackageError(null);
-      if (dirty) {
-        writeCurrentDraft(filesRef.current, activePath, summary.revision);
-        setNotice(`已核对最新修订 ${summary.revision}；草稿保留，保存会写入新快照。`);
-      } else {
-        setFiles(loaded);
-        setActivePath(firstPath(loaded));
-        setNotice(`已读取修订 ${summary.revision}。`);
-      }
-    } catch (error) {
-      if (requestId !== request.current) return;
-      const failure = classifyPackageFailure(error);
-      setPackageState(failure.kind);
-      setPackageError(failure);
-      setSaveError(failure.message);
-    }
-  };
-
-  const save = async () => {
-    if (busy || !dirty || skill === null || packageState === 'forbidden' || skill.archived) return;
-    const token = beginObjectSave(key);
-    if (token === null) {
-      setSaveError('保存正在进行中，请稍候。');
+  const updateSkillMd = (content: string) => {
+    const exists = files.some((file) => file.path === SKILL_MD);
+    if (exists) {
+      updateFileContent(SKILL_MD, content);
       return;
     }
-    const submitted = files;
-    const sharedDraft = readDraft<SkillPackageDraft>(key);
-    const submittedRevision = Math.max(baseRevision, sharedDraft?.baseRevision ?? 0);
-    if (submittedRevision !== baseRevision) setBaseRevision(submittedRevision);
-    setSaving(true);
-    setSaveError(null);
-    setNotice(null);
-    setConflict(false);
-    try {
-      const next = await chatApi.saveSkillPackage(skill.resourceId, submittedRevision, {
-        ...(roleIdOf(skill) === undefined ? {} : { roleId: roleIdOf(skill) }),
-        package: { format: 'workbench-skill-v1', files: packageFiles(submitted) }
-      });
-      const settlement = completeObjectSave(token);
-      if (!settlement.current) return;
-      const currentDraft = settlement.editedSince ? readDraft<SkillPackageDraft>(key) : undefined;
-      const advancedRevision = Math.max(next.revision, currentDraft?.baseRevision ?? 0);
-      setSkill(next);
-      setBaseRevision(advancedRevision);
-      setOriginalFiles(submitted);
-      setPackageState('ready');
-      setPackageError(null);
-      onObjectTitle(next.name || '未命名 Skill');
-      onChanged();
-      if (!settlement.editedSince) {
-        setFiles(submitted);
-        setDirty(false);
-        clearDraft(key);
-        setNotice(`已保存完整包，修订 ${next.revision}。`);
-      } else {
-        setDirty(true);
-        if (currentDraft !== undefined) {
-          // The shared draft belongs to the current mounted/remounted editor.
-          // Advance only its base revision; never replace its newer files with
-          // the snapshot that this ACK submitted.
-          writeDraft(key, {
-            files: currentDraft.files,
-            activePath: currentDraft.activePath,
-            baseRevision: advancedRevision,
-            dirty: true
-          } satisfies SkillPackageDraft);
-        }
-        setNotice(`已保存提交时的完整包（修订 ${next.revision}）；之后的编辑仍保留，未提交。`);
+    const next = sortFiles([
+      ...files,
+      {
+        path: SKILL_MD,
+        encoding: 'utf8',
+        content,
+        size: new TextEncoder().encode(content).length,
+        editable: true
       }
-      // Hand the same successful ACK and exact submitted snapshot to a
-      // remounted editor for this resource. This publisher instance consumes
-      // its own copy through consumedAckRef.
-      consumedAckRef.current = `${token.id}:${next.revision}`;
-      publishSkillSaveAck({
-        resourceId: skill.resourceId,
-        revision: next.revision,
-        files: submitted,
-        summary: next,
-        editVersion: token.editVersion,
-        tokenId: token.id
-      });
-    } catch (error) {
-      const settlement = completeObjectSave(token);
-      const message = error instanceof Error ? error.message : String(error);
-      if (settlement.current) {
-        setSaveError(message);
-        if (settlement.editedSince) {
-          const currentDraft = readDraft<SkillPackageDraft>(key);
-          if (currentDraft !== undefined) {
-            // Keep the newer shared draft; attach the failure only.
-            writeDraft(key, {
-              files: currentDraft.files,
-              activePath: currentDraft.activePath,
-              baseRevision: currentDraft.baseRevision,
-              dirty: true,
-              lastError: message
-            } satisfies SkillPackageDraft);
-          }
-        } else {
-          writeCurrentDraft(filesRef.current, activePath, submittedRevision, message);
-        }
-        if (error instanceof ApiError && error.reasonCode === 'revision_conflict') setConflict(true);
-      }
-    } finally {
-      setSaving(false);
+    ]);
+    setFiles(next);
+    setActivePath(SKILL_MD);
+    writeCurrentDraft(next, SKILL_MD);
+    scheduleSave();
+  };
+
+  const addFile = () => {
+    const path = newFilePath.trim();
+    const error = validateNewFilePath(
+      path,
+      files.map((file) => file.path)
+    );
+    if (error !== '') {
+      setNewFileError(error);
+      return;
     }
+    const next = sortFiles([
+      ...files,
+      {
+        path,
+        encoding: 'utf8',
+        content: '',
+        size: 0,
+        editable: true
+      }
+    ]);
+    setFiles(next);
+    setActivePath(path);
+    setFileMode('raw');
+    setAddingFile(false);
+    setNewFilePath('');
+    setNewFileError('');
+    writeCurrentDraft(next, path);
+    scheduleSave();
+  };
+
+  const deleteFile = (path: string) => {
+    if (path === SKILL_MD) return;
+    const next = files.filter((file) => file.path !== path);
+    const nextActive = activePath === path ? firstPath(next) : activePath;
+    setFiles(next);
+    setActivePath(nextActive);
+    writeCurrentDraft(next, nextActive);
+    scheduleSave();
   };
 
   const importPackage = async (selected: FileList | null) => {
     if (selected === null) return;
     setImportError(null);
-    setSaveError(null);
     try {
       const next = await readDirectorySelection(selected);
       if (next.length === 0) {
         setImportError('目录中没有可导入的文件。');
         return;
       }
-      const path = firstPath(next);
-      setFiles(next);
-      setActivePath(path);
-      setDirty(true);
-      setPackageError((current) => current?.kind === 'forbidden' ? current : null);
-      setNotice('已载入目录内容为内存草稿；保存后才会写入完整包。');
-      writeCurrentDraft(next, path, baseRevision);
+      const sorted = sortFiles(next);
+      setFiles(sorted);
+      setActivePath(firstPath(sorted));
+      setPackageFailure(null);
+      writeCurrentDraft(sorted, firstPath(sorted));
+      scheduleSave();
     } catch (error) {
       setImportError(error instanceof Error ? error.message : String(error));
     }
   };
 
+  const syncFromHost = async () => {
+    if (skill === null || hostSyncing) return;
+    if (currentDirty() && !window.confirm('从本机同步会覆盖当前未保存的修改，继续？')) return;
+    setHostSyncing(true);
+    setSaveError(null);
+    setNotice(null);
+    try {
+      const rows = await chatApi.listHostDiscoveredSkills();
+      const row =
+        rows.find((item) => item.existingResourceId === skill.resourceId) ??
+        rows.find(
+          (item) =>
+            item.skillSlug === skill.configuration.skillSlug ||
+            item.name === skill.name
+        );
+      if (row === undefined) {
+        setNotice('本机没有找到对应的技能目录。');
+        return;
+      }
+      if (row.status === 'already_up_to_date') {
+        setNotice('已是最新内容。');
+        return;
+      }
+      const result = await chatApi.importHostSkills({ keys: [row.key] });
+      const imported = result.imported.find(
+        (resource) => resource.resourceId === skill.resourceId
+      );
+      if (imported !== undefined) {
+        skillRef.current = imported;
+        setSkill(imported);
+        propsRef.current.onObjectTitle(imported.name || '未命名技能');
+        if (imported.package !== undefined && !imported.missing.includes('body')) {
+          const pkg = await chatApi.getSkillPackage(
+            imported.resourceId,
+            imported.revision,
+            roleIdOf(imported)
+          );
+          const loaded = sortFiles(
+            pkg.files.map((file) => fileFromPackage(file, pkg.manifest))
+          );
+          setFiles(loaded);
+          setActivePath(firstPath(loaded));
+          savedRef.current = {
+            name: imported.name.trim(),
+            description: imported.description.trim(),
+            files: loaded
+          };
+        }
+        clearDraft(key);
+        setPackageFailure(null);
+        setSaveState('saved');
+        setNotice('已从本机同步最新内容。');
+        propsRef.current.onChanged();
+      } else {
+        setNotice('本机内容没有产生可应用的变化。');
+      }
+    } catch (error) {
+      setSaveError(error instanceof Error ? error.message : String(error));
+      setSaveState('error');
+    } finally {
+      setHostSyncing(false);
+    }
+  };
+
   const archive = async () => {
     if (skill === null || archiveBusy) return;
-    if (!window.confirm(`归档「${skill.name || '未命名 Skill'}」？历史修订和包会保留。`)) return;
+    if (!window.confirm(`归档「${skill.name || '未命名技能'}」？历史修订和文件包会保留。`)) return;
     setArchiveBusy(true);
     setSaveError(null);
     try {
       const next = await chatApi.archiveResource(skill.resourceId, skill.revision);
       setSkill(next);
-      onObjectTitle(next.name || '未命名 Skill');
-      onChanged();
-      setNotice('已归档；文件仍可查看，保存已停用。');
+      skillRef.current = next;
+      propsRef.current.onObjectTitle(next.name || '未命名技能');
+      clearTimer();
+      propsRef.current.onChanged();
+      setNotice('已归档；文件仍可查看，编辑与自动保存已停用。');
     } catch (error) {
       setSaveError(error instanceof Error ? error.message : String(error));
     } finally {
@@ -644,27 +777,21 @@ export function SkillDetailPage({
     }
   };
 
+  const frontmatter = useMemo(
+    () =>
+      inspectSkillMd(files.find((file) => file.path === SKILL_MD)?.content),
+    [files]
+  );
   const activeFile = files.find((file) => file.path === activePath);
   const packageManifest = skill !== null && isSkillManifest(skill.package) ? skill.package : undefined;
-  const showEditor =
-    packageState === 'ready' ||
-    (dirty && packageState !== 'forbidden' && packageState !== 'loading');
-  const status = skill === null ? null : packageStatus(skill);
-  const ownerLabel = (() => {
-    const ownership = skill?.ownership;
-    if (ownership?.kind === 'role') {
-      const role = roles.find((item) => item.roleId === ownership.roleId);
-      return role === undefined
-        ? `角色 ${ownership.roleId.slice(0, 8)}…（记录缺失）`
-        : `角色 · ${role.name || '未命名角色'}`;
-    }
-    return '共享库';
-  })();
+  const blocked = packageFailure !== null && packageFailure.kind !== 'missing';
+  const importedFromHost = skill?.configuration.importedFromHost === true;
+  const tabFileCount = files.length > 0 ? files.length : packageManifest?.files.length ?? 0;
 
   if (loading) {
     return (
       <section className="config-page">
-        <LoadingState label="正在读取 Skill 与完整包…" />
+        <LoadingState label="正在读取技能与文件包…" />
       </section>
     );
   }
@@ -674,53 +801,66 @@ export function SkillDetailPage({
       <section className="config-page">
         <button type="button" className="config-back" onClick={onBack}>
           <ArrowLeft size={14} aria-hidden="true" />
-          返回 Skills
+          返回技能库
         </button>
-        <ErrorNotice message={loadError ?? '找不到这个 Skill。'} onRetry={() => void load()} retryLabel="重新读取" />
+        <ErrorNotice
+          message={loadError ?? '找不到这个技能。'}
+          onRetry={() => void load()}
+          retryLabel="重新读取"
+        />
       </section>
     );
   }
 
   return (
     <section className="config-page skill-detail" aria-labelledby="skill-title">
-      <div className="config-breadcrumb">
-        <button type="button" className="config-link" onClick={onBack}>
-          Skills
-        </button>
-        <span aria-hidden="true">/</span>
-        <span title={skill.name}>{skill.name || '未命名 Skill'}</span>
-      </div>
-
-      <header className="config-detail-header skill-detail__header">
-        <span className="config-detail-avatar config-detail-avatar--square" aria-hidden="true">
-          <Boxes size={16} />
-        </span>
-        <div className="config-detail-identity">
-          <div className="config-detail-titleline">
-            <h1 id="skill-title">{skill.name || '未命名 Skill'}</h1>
-            {status !== null ? <StatusBadge tone={status.tone}>{status.label}</StatusBadge> : null}
-          </div>
-          <p>{skill.description || '未提供说明'}</p>
-          <div className="config-detail-meta">
-            <span>{ownerLabel}</span>
-            <span>修订 {skill.revision}</span>
-            <span>更新 {new Date(skill.updatedAt).toLocaleString()}</span>
-            {packageManifest !== undefined ? (
-              <span>{packageManifest.files.length} 个文件 · {formatBytes(packageManifest.totalBytes)}</span>
-            ) : null}
-          </div>
-        </div>
-        <div className="config-detail-actions">
-          <button type="button" className="quiet-button" onClick={() => void load()} disabled={loading}>
-            <RefreshCw size={14} aria-hidden="true" />
-            刷新
+      <header className="skill-detail__topbar">
+        <div className="config-breadcrumb skill-detail__breadcrumb">
+          <button type="button" className="config-link" onClick={onBack}>
+            <ArrowLeft size={13} aria-hidden="true" />
+            技能库
           </button>
+          <span aria-hidden="true">/</span>
+          <h1 id="skill-title" title={skill.name || '未命名技能'}>
+            {skill.name || '未命名技能'}
+          </h1>
+        </div>
+        <div className="skill-detail__actions">
+          {saveState === 'error' ? (
+            <button
+              type="button"
+              className="skill-save-state skill-save-state--error"
+              onClick={() => void persistRef.current()}
+            >
+              保存失败 · 重试
+            </button>
+          ) : (
+            <span className="skill-save-state" role="status">
+              {saveState === 'saving' ? '正在保存…' : '✓ 已保存'}
+            </span>
+          )}
+          <UsedByAgentsPill
+            resource={skill}
+            roles={roles}
+            onAssign={() => setAssignOpen(true)}
+          />
+          {importedFromHost && !skill.archived ? (
+            <button
+              type="button"
+              className="quiet-button"
+              onClick={() => void syncFromHost()}
+              disabled={hostSyncing || saveState === 'saving'}
+            >
+              <RefreshCw size={14} aria-hidden="true" />
+              {hostSyncing ? '正在同步…' : '从本机同步'}
+            </button>
+          ) : null}
           {!skill.archived ? (
             <button
               type="button"
               className="quiet-button"
               onClick={() => void archive()}
-              disabled={archiveBusy}
+              disabled={archiveBusy || saveState === 'saving'}
             >
               <Archive size={14} aria-hidden="true" />
               {archiveBusy ? '正在归档…' : '归档'}
@@ -729,130 +869,323 @@ export function SkillDetailPage({
         </div>
       </header>
 
-      <nav className="config-subtabs skill-detail__tabs" aria-label="Skill 视图">
-        <button type="button" aria-current={view === 'overview' ? 'page' : undefined} onClick={() => selectView('overview')}>
-          概览
+      <nav className="config-subtabs skill-detail__tabs" role="tablist" aria-label="技能视图">
+        <button
+          type="button"
+          role="tab"
+          aria-selected={view === 'overview'}
+          onClick={() => selectView('overview')}
+        >
+          概览与指令
         </button>
-        <button type="button" aria-current={view === 'files' ? 'page' : undefined} onClick={() => selectView('files')}>
-          文件 {files.length > 0 ? files.length : packageManifest?.files.length ?? ''}
+        <button
+          type="button"
+          role="tab"
+          aria-selected={view === 'files'}
+          onClick={() => selectView('files')}
+        >
+          文件包 <span className="config-subtab-count">{tabFileCount}</span>
         </button>
       </nav>
 
       {saveError !== null ? (
-        <ErrorNotice
-          message={saveError}
-          {...(conflict ? { onRetry: () => void refreshBase(), retryLabel: '读取最新修订' } : {})}
-        />
+        <p className="skill-save-error" role="alert">
+          {saveError}
+        </p>
       ) : null}
-      {notice !== null ? <p className="config-success" role="status">{notice}</p> : null}
+      {notice !== null ? (
+        <p className="config-success" role="status">
+          {notice}
+        </p>
+      ) : null}
       {importError !== null ? <ErrorNotice message={importError} /> : null}
 
-      <div hidden={view !== 'overview'}>
-        <div className="settings-card">
+      <div hidden={view !== 'overview'} className="skill-overview">
+        <div className="skill-overview__fields">
+          <label className="field">
+            <span>技能名称</span>
+            <input
+              value={name}
+              maxLength={200}
+              aria-label="技能名称"
+              onChange={(event) => updateName(event.target.value)}
+              readOnly={skill.archived}
+            />
+          </label>
+          <label className="field">
+            <span>技能简介</span>
+            <textarea
+              value={description}
+              rows={2}
+              maxLength={4000}
+              aria-label="技能简介"
+              onChange={(event) => updateDescription(event.target.value)}
+              readOnly={skill.archived}
+            />
+          </label>
+        </div>
+
+        <section className="settings-card skill-instructions">
           <header className="settings-card__header">
             <div>
-              <h2>概览</h2>
-              <p>只显示公开资源元数据与已保存包摘要；不会执行脚本或调用 Native。</p>
+              <h2>SKILL.md 指令正文</h2>
+              <p>预览会隐藏顶部 YAML frontmatter；源码编辑实时校验格式，问题只提示、不丢输入。</p>
+            </div>
+            <div className="segmented" role="group" aria-label="SKILL.md 显示模式">
+              <button
+                type="button"
+                aria-pressed={fileMode === 'preview'}
+                onClick={() => setFileMode('preview')}
+              >
+                预览
+              </button>
+              <button
+                type="button"
+                aria-pressed={fileMode === 'raw'}
+                onClick={() => setFileMode('raw')}
+              >
+                源码编辑
+              </button>
             </div>
           </header>
-          <div className="settings-card__body">
-            <div className="settings-row"><div className="settings-row__label"><span>类型</span></div><div className="settings-row__value">Skill</div></div>
-            <div className="settings-row"><div className="settings-row__label"><span>归属</span></div><div className="settings-row__value">{ownerLabel}</div></div>
-            <div className="settings-row"><div className="settings-row__label"><span>状态</span></div><div className="settings-row__value">{status?.label ?? '未核验'}{skill.missing.length > 0 ? ` · ${skill.missing.join('、')}` : ''}</div></div>
-            <div className="settings-row"><div className="settings-row__label"><span>修订</span></div><div className="settings-row__value">{skill.revision}{dirty ? ` · 草稿基于 ${baseRevision}` : ''}</div></div>
-            {packageManifest !== undefined ? (
-              <>
-                <div className="settings-row"><div className="settings-row__label"><span>包</span></div><div className="settings-row__value">{packageManifest.format} · 根 {packageManifest.root}</div></div>
-                <div className="settings-row"><div className="settings-row__label"><span>文件</span></div><div className="settings-row__value">{packageManifest.files.length} 个 · {formatBytes(packageManifest.totalBytes)}</div></div>
-                <div className="settings-row"><div className="settings-row__label"><span>包摘要</span></div><div className="settings-row__value config-mono">{packageManifest.packageHash}</div></div>
-              </>
+          <div className="settings-card__body skill-instructions__body">
+            {frontmatter.error === null ? (
+              <div className="skill-frontmatter-meta">
+                <span>
+                  名称 <code>{frontmatter.name}</code>
+                </span>
+                {frontmatter.allowedTools.length > 0 ? (
+                  <span>
+                    工具 <code>{frontmatter.allowedTools.join(' · ')}</code>
+                  </span>
+                ) : null}
+              </div>
+            ) : null}
+            {fileMode === 'preview' ? (
+              <div className="skill-markdown-preview" aria-label="SKILL.md 预览">
+                {frontmatter.body.trim() === '' ? (
+                  <p className="config-muted-block">
+                    还没有指令正文。切换到「源码编辑」或到「文件包」页签添加 SKILL.md。
+                  </p>
+                ) : (
+                  <ChatMarkdown source={frontmatter.body} />
+                )}
+              </div>
             ) : (
-              <div className="settings-row"><div className="settings-row__label"><span>包</span></div><div className="settings-row__value">{packageError?.message ?? '没有完整包'}</div></div>
+              <label className="skill-markdown-editor">
+                <span className="sr-only">SKILL.md 内容</span>
+                <textarea
+                  value={files.find((file) => file.path === SKILL_MD)?.content ?? ''}
+                  spellCheck={false}
+                  aria-label="SKILL.md 内容"
+                  readOnly={skill.archived}
+                  onChange={(event) => updateSkillMd(event.target.value)}
+                />
+              </label>
             )}
-            <div className="settings-row"><div className="settings-row__label"><span>创建 / 更新</span></div><div className="settings-row__value">{new Date(skill.createdAt).toLocaleString()} / {new Date(skill.updatedAt).toLocaleString()}</div></div>
+            {frontmatter.error !== null ? (
+              <p className="skill-validation-hint" role="status">
+                {frontmatter.error}
+              </p>
+            ) : null}
           </div>
-        </div>
+        </section>
       </div>
 
-      <div hidden={view !== 'files'}>
-        {packageState === 'forbidden' ? (
-          <ErrorNotice message={packageError?.message ?? '没有权限读取这个 Skill 包。'} />
-        ) : !showEditor ? (
-          <div className="skills-package-empty">
-            <EmptyPackageState
-              state={packageState}
-              message={packageError?.message}
-              archived={skill.archived}
-              onImport={() => importInput.current?.click()}
-              onRetry={() => void load()}
-            />
-          </div>
+      <div hidden={view !== 'files'} className="skill-files">
+        {blocked ? (
+          <ErrorNotice
+            message={packageFailure?.message ?? '文件包暂时无法读取。'}
+            onRetry={() => void load()}
+            retryLabel="重新读取"
+          />
         ) : (
-          <div className="skills-file-layout">
-            <aside className="skills-file-sidebar" aria-label="包文件">
-              <div className="skills-file-toolbar">
-                <span>文件</span>
-                <button
-                  type="button"
-                  className="icon-button"
-                  title="导入完整包目录"
-                  aria-label="导入完整包目录"
-                  onClick={() => importInput.current?.click()}
-                  disabled={skill.archived}
-                >
-                  <Upload size={14} aria-hidden="true" />
-                </button>
-              </div>
-              <SkillFileTree files={files} activePath={activePath} onSelect={selectFile} />
-            </aside>
-            <div className="skills-file-main">
-              <div className="skills-file-toolbar">
-                <span className="config-mono" title={activeFile?.path}>{activeFile?.path ?? '未选择文件'}</span>
-                <span className="config-subline">
-                  {activeFile === undefined
-                    ? ''
-                    : activeFile.editable
-                      ? `UTF-8 · ${formatBytes(activeFile.size)}`
-                      : `二进制 · ${formatBytes(activeFile.size)}`}
-                </span>
-              </div>
-              {activeFile === undefined ? (
-                <p className="config-muted-block">选择左侧文件查看内容。</p>
-              ) : activeFile.editable ? (
-                <label className="skills-file-editor-field">
-                  <span className="sr-only">{activeFile.path} 内容</span>
-                  <textarea
-                    className="skills-file-editor"
-                    value={activeFile.content}
-                    onChange={(event) => {
-                      const index = files.findIndex((file) => file.path === activeFile.path);
-                      if (index >= 0) updateFile(index, event.target.value);
-                    }}
-                    spellCheck={false}
-                    readOnly={skill.archived}
-                    aria-label={`${activeFile.path} 内容`}
-                  />
-                </label>
-              ) : (
-                <div className="skills-binary-note">
-                  二进制文件，保存时按原字节保留，不能在此编辑。
+          <>
+            <div className="skills-file-layout">
+              <aside className="skills-file-sidebar" aria-label="文件包文件">
+                <div className="skills-file-toolbar">
+                  <span>文件包 ({files.length})</span>
+                  <button
+                    type="button"
+                    className="icon-button"
+                    title="上传目录"
+                    aria-label="上传目录"
+                    onClick={() => importInput.current?.click()}
+                    disabled={skill.archived}
+                  >
+                    <Upload size={14} aria-hidden="true" />
+                  </button>
                 </div>
-              )}
+                <SkillFileTree files={files} activePath={activePath} onSelect={setActivePath} />
+                <div className="skill-add-file">
+                  {addingFile ? (
+                    <div className="skill-add-file__form">
+                      <input
+                        autoFocus
+                        value={newFilePath}
+                        placeholder="references/guide.md"
+                        aria-label="新文件路径"
+                        disabled={skill.archived}
+                        onChange={(event) => {
+                          const value = event.target.value;
+                          setNewFilePath(value);
+                          setNewFileError(
+                            value.trim() === ''
+                              ? ''
+                              : validateNewFilePath(
+                                  value,
+                                  files.map((file) => file.path)
+                                )
+                          );
+                        }}
+                        onKeyDown={(event) => {
+                          if (event.key === 'Enter') {
+                            event.preventDefault();
+                            addFile();
+                          }
+                          if (event.key === 'Escape') {
+                            setAddingFile(false);
+                            setNewFilePath('');
+                            setNewFileError('');
+                          }
+                        }}
+                      />
+                      {newFileError !== '' ? (
+                        <p className="form-error" role="alert">
+                          {newFileError}
+                        </p>
+                      ) : null}
+                      <div className="skill-add-file__actions">
+                        <button type="button" className="quiet-button" onClick={addFile}>
+                          添加
+                        </button>
+                        <button
+                          type="button"
+                          className="quiet-button"
+                          onClick={() => {
+                            setAddingFile(false);
+                            setNewFilePath('');
+                            setNewFileError('');
+                          }}
+                        >
+                          取消
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      className="quiet-button skill-add-file__trigger"
+                      onClick={() => {
+                        setAddingFile(true);
+                        setNewFileError('');
+                      }}
+                      disabled={skill.archived}
+                    >
+                      <Plus size={13} aria-hidden="true" />
+                      新建文件
+                    </button>
+                  )}
+                </div>
+              </aside>
+              <div className="skills-file-main">
+                <div className="skills-file-toolbar">
+                  <span className="config-mono" title={activeFile?.path}>
+                    {activeFile?.path ?? '未选择文件'}
+                  </span>
+                  <div className="skill-file-toolbar__actions">
+                    {activeFile !== undefined && isMarkdownPath(activeFile.path) ? (
+                      <div className="segmented" role="group" aria-label="文件显示模式">
+                        <button
+                          type="button"
+                          aria-pressed={fileMode === 'preview'}
+                          onClick={() => setFileMode('preview')}
+                        >
+                          预览
+                        </button>
+                        <button
+                          type="button"
+                          aria-pressed={fileMode === 'raw'}
+                          onClick={() => setFileMode('raw')}
+                        >
+                          源码编辑
+                        </button>
+                      </div>
+                    ) : null}
+                    {activeFile !== undefined && activeFile.path !== SKILL_MD ? (
+                      <button
+                        type="button"
+                        className="icon-button"
+                        aria-label={`删除文件 ${activeFile.path}`}
+                        title="删除文件"
+                        onClick={() => deleteFile(activeFile.path)}
+                        disabled={skill.archived}
+                      >
+                        <Trash2 size={14} aria-hidden="true" />
+                      </button>
+                    ) : null}
+                    <span className="config-subline">
+                      {activeFile === undefined
+                        ? ''
+                        : activeFile.editable
+                          ? `UTF-8 · ${formatBytes(activeFile.size)}`
+                          : `二进制 · ${
+                              packageManifest?.files.find(
+                                (file) => file.path === activeFile.path
+                              )?.mediaType ?? '未知类型'
+                            } · ${formatBytes(activeFile.size)}`}
+                    </span>
+                  </div>
+                </div>
+                {activeFile === undefined ? (
+                  <div className="skills-package-empty">
+                    <div className="config-empty" role="status">
+                      <FileText size={22} strokeWidth={1.4} aria-hidden="true" />
+                      <strong>这个技能还没有文件</strong>
+                      <p>从本机目录上传完整文件包，或用左下角「新建文件」创建 SKILL.md。</p>
+                      {!skill.archived ? (
+                        <button
+                          type="button"
+                          className="primary-button"
+                          onClick={() => importInput.current?.click()}
+                        >
+                          <Upload size={14} aria-hidden="true" />
+                          上传目录
+                        </button>
+                      ) : null}
+                    </div>
+                  </div>
+                ) : !activeFile.editable ? (
+                  <div className="skills-binary-note">
+                    二进制文件，保存时按原字节保留，不能在此编辑。
+                  </div>
+                ) : isMarkdownPath(activeFile.path) && fileMode === 'preview' ? (
+                  <div className="skill-markdown-preview" aria-label={`${activeFile.path} 预览`}>
+                    <ChatMarkdown source={activeFile.content} />
+                  </div>
+                ) : (
+                  <label className="skills-file-editor-field">
+                    <span className="sr-only">{activeFile.path} 内容</span>
+                    <textarea
+                      className="skills-file-editor"
+                      value={activeFile.content}
+                      onChange={(event) =>
+                        updateFileContent(activeFile.path, event.target.value)
+                      }
+                      spellCheck={false}
+                      readOnly={skill.archived}
+                      aria-label={`${activeFile.path} 内容`}
+                    />
+                  </label>
+                )}
+              </div>
             </div>
-          </div>
+            <p className="config-footnote">
+              修改会在停顿约 {AUTOSAVE_DELAY_MS / 1000} 秒后自动保存；⌘S / Ctrl+S 立即保存。
+              保存成功后会同步已挂载的智能体。
+            </p>
+          </>
         )}
-        <div className="config-actions skills-file-actions">
-          <span className="config-char-count" role="status">
-            {dirty ? `未保存草稿 · 基于修订 ${baseRevision}` : '没有未保存修改'}
-          </span>
-          <button type="button" className="quiet-button" onClick={resetDraft} disabled={!dirty || originalFiles.length === 0 || busy}>
-            还原未保存修改
-          </button>
-          <button type="button" className="primary-button" onClick={() => void save()} disabled={!dirty || busy || skill.archived || packageState === 'forbidden'}>
-            <Save size={14} aria-hidden="true" />
-            {busy ? '正在保存…' : '保存完整快照'}
-          </button>
-        </div>
       </div>
 
       <input
@@ -863,56 +1196,26 @@ export function SkillDetailPage({
           readonly webkitdirectory: string;
           readonly directory: string;
         })}
-        aria-label="导入 Skill 目录"
+        aria-label="导入技能目录"
         hidden
         onChange={(event) => {
           void importPackage(event.target.files);
           event.target.value = '';
         }}
       />
-    </section>
-  );
-}
 
-function EmptyPackageState({
-  state,
-  message,
-  archived,
-  onImport,
-  onRetry
-}: {
-  readonly state: PackageState;
-  readonly message: string | undefined;
-  readonly archived: boolean;
-  readonly onImport: () => void;
-  readonly onRetry: () => void;
-}) {
-  if (state === 'corrupt') {
-    return (
-      <ErrorNotice
-        message={message ?? '这个 Skill 包已损坏，不能按部分内容读取。'}
-        onRetry={onRetry}
-        retryLabel="重新读取"
-      />
-    );
-  }
-  if (state === 'missing') {
-    return (
-      <div className="config-empty" role="status">
-        <FileText size={22} strokeWidth={1.4} aria-hidden="true" />
-        <strong>这个修订还没有完整包</strong>
-        <p>可以从本机目录导入完整文件包。导入只形成草稿，显式保存后才会写入新修订。</p>
-        {!archived ? (
-          <button type="button" className="primary-button" onClick={onImport}>
-            <Upload size={14} aria-hidden="true" />
-            导入完整包
-          </button>
-        ) : null}
-      </div>
-    );
-  }
-  return (
-    <ErrorNotice message={message ?? '完整包暂时无法读取。'} onRetry={onRetry} retryLabel="重新读取" />
+      {assignOpen ? (
+        <AssignResourceToAgentsDialog
+          resource={skill}
+          roles={roles}
+          onClose={() => setAssignOpen(false)}
+          onAssigned={() => {
+            setAssignOpen(false);
+            propsRef.current.onChanged();
+          }}
+        />
+      ) : null}
+    </section>
   );
 }
 
@@ -977,8 +1280,16 @@ function SkillFileTree({
               onClick={() => toggle(node.path)}
               title={node.path}
             >
-              {open ? <ChevronDown size={13} aria-hidden="true" /> : <ChevronRight size={13} aria-hidden="true" />}
-              {open ? <FolderOpen size={14} aria-hidden="true" /> : <Folder size={14} aria-hidden="true" />}
+              {open ? (
+                <ChevronDown size={13} aria-hidden="true" />
+              ) : (
+                <ChevronRight size={13} aria-hidden="true" />
+              )}
+              {open ? (
+                <FolderOpen size={14} aria-hidden="true" />
+              ) : (
+                <Folder size={14} aria-hidden="true" />
+              )}
               <span>{node.name}</span>
             </button>
             {open ? <div role="group">{renderNodes(node.children, depth + 1)}</div> : null}
@@ -987,7 +1298,12 @@ function SkillFileTree({
       }
       const selected = node.path === activePath;
       return (
-        <div key={`file:${node.path}:${node.fileIndex}`} role="treeitem" aria-selected={selected} aria-label={node.name}>
+        <div
+          key={`file:${node.path}:${node.fileIndex}`}
+          role="treeitem"
+          aria-selected={selected}
+          aria-label={node.name}
+        >
           <button
             type="button"
             className={`skills-tree-row${selected ? ' is-active' : ''}`}
@@ -995,19 +1311,27 @@ function SkillFileTree({
             onClick={() => onSelect(node.path)}
             title={node.path}
           >
-            {node.file.editable ? <FileText size={13} aria-hidden="true" /> : <FileIcon size={13} aria-hidden="true" />}
+            {node.file.editable ? (
+              <FileText size={13} aria-hidden="true" />
+            ) : (
+              <FileIcon size={13} aria-hidden="true" />
+            )}
             <span>{node.name}</span>
-            {node.path === 'SKILL.md' ? <small>主文件</small> : null}
+            {node.path === SKILL_MD ? <small>主文件</small> : null}
           </button>
         </div>
       );
     });
 
   if (files.length === 0) {
-    return <p className="config-muted-block skills-tree-empty">还没有文件。导入完整包或从创建流程开始。</p>;
+    return (
+      <p className="config-muted-block skills-tree-empty">
+        还没有文件。上传目录或新建 SKILL.md。
+      </p>
+    );
   }
   return (
-    <div className="skills-tree" role="tree" aria-label="Skill 包文件树">
+    <div className="skills-tree" role="tree" aria-label="技能包文件树">
       {renderNodes(tree, 0)}
     </div>
   );

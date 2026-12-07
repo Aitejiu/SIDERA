@@ -240,17 +240,17 @@ export function SkillCreateDialog({ roles, onClose, onCreated }: SkillCreateDial
               />
             </label>
             <label className="field">
-              <span>归属</span>
+              <span>适用范围</span>
               <select
                 value={ownershipKind === 'role' ? roleId : ''}
-                aria-label="Skill 归属"
+                aria-label="技能适用范围"
                 onChange={(event) => {
                   const value = event.target.value;
                   setOwnershipKind(value === '' ? 'shared' : 'role');
                   setRoleId(value);
                 }}
               >
-                <option value="">共享库</option>
+                <option value="">所有智能体可用</option>
                 {roles.map((role) => (
                   <option key={role.roleId} value={role.roleId}>
                     {role.name || '未命名角色'}{role.archived ? '（已归档）' : ''}

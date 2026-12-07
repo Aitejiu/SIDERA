@@ -330,7 +330,7 @@ describe('UXR1-M3 agents and pages redesign', () => {
     );
     expect(screen.getAllByRole('button', { name: '新建技能' })).toHaveLength(1);
     expect(
-      screen.getByText(/管理可挂载给智能体的本地技能包/)
+      screen.getByText(/把可复用的技能文件包挂载给智能体/)
     ).toBeVisible();
     expect(screen.queryByText(/kind=skill/)).not.toBeInTheDocument();
     expect(screen.queryByText('新建 Skill')).not.toBeInTheDocument();

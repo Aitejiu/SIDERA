@@ -580,6 +580,9 @@ describe('RoleSkillsTab host import and switches', () => {
     );
     await user.click(screen.getByRole('button', { name: '从本机导入技能' }));
     expect((await screen.findAllByText('Release Audit')).length).toBeGreaterThan(1);
+    expect(screen.getByText('已选 0 个')).toBeVisible();
+    await user.click(screen.getByRole('checkbox', { name: /Release Audit/ }));
+    expect(screen.getByText('已选 1 个')).toBeVisible();
     await user.click(screen.getByRole('button', { name: '导入所选技能' }));
     await waitFor(() =>
       expect(api.importHostSkills).toHaveBeenCalledWith({

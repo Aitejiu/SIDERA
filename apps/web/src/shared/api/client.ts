@@ -718,8 +718,11 @@ export const chatApi = {
     request<Readonly<Record<string, RuntimeBrandInfo>>>('/api/runtime-brands'),
   listHostDiscoveredSkills: () =>
     request<readonly DiscoveredHostSkill[]>('/api/skills/host-discovered'),
-  importHostSkills: (body: { readonly keys: readonly string[]; readonly roleId?: string }) =>
-    request<ImportHostSkillsResult>('/api/skills/import-host', { method: 'POST' }, body),
+  importHostSkills: (body: {
+    readonly keys: readonly string[];
+    readonly roleId?: string;
+    readonly syncMountedRoles?: boolean;
+  }) => request<ImportHostSkillsResult>('/api/skills/import-host', { method: 'POST' }, body),
   parseMcpJson: (body: { readonly json: string; readonly fallbackName?: string }) =>
     request<{ readonly servers: readonly ParsedMcpServerDto[] }>(
       '/api/mcp/parse-json',

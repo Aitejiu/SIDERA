@@ -654,8 +654,15 @@ export interface DiscoveredHostSkill {
   readonly existingResourceId?: string;
 }
 
+export interface ImportHostSkillsCounts {
+  readonly created: number;
+  readonly updated: number;
+  readonly upToDate: number;
+}
+
 export interface ImportHostSkillsResult {
   readonly imported: readonly ResourceSummary[];
+  readonly counts?: ImportHostSkillsCounts;
   readonly role?: RoleSummary;
 }
 

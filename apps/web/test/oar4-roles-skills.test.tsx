@@ -184,7 +184,7 @@ describe('OAR-4 R2 RoleDetailPage work toggle & SkillDetailPage directory path t
       />
     );
 
-    const filesTab = await screen.findByRole('button', { name: /^文件/ });
+    const filesTab = await screen.findByRole('tab', { name: /^文件包/ });
     await user.click(filesTab);
 
     const alphaDirButton = await screen.findByRole('button', {

@@ -17,7 +17,9 @@ import { ApiError } from '../src/shared/api/client.js';
 const api = vi.hoisted(() => ({
   createResource: vi.fn(),
   saveSkillPackage: vi.fn(),
-  archiveResource: vi.fn()
+  archiveResource: vi.fn(),
+  updateRole: vi.fn(),
+  listHostDiscoveredSkills: vi.fn()
 }));
 
 vi.mock('../src/shared/api/client.js', async (importOriginal) => {
@@ -115,6 +117,9 @@ beforeEach(() => {
   api.createResource.mockReset();
   api.saveSkillPackage.mockReset();
   api.archiveResource.mockReset();
+  api.updateRole.mockReset();
+  api.listHostDiscoveredSkills.mockReset();
+  api.listHostDiscoveredSkills.mockResolvedValue([]);
 });
 
 afterEach(() => {
@@ -124,21 +129,24 @@ afterEach(() => {
 });
 
 describe('Skills directory', () => {
-  it('lists only skill metadata with ownership, missing-package and archive state', async () => {
+  it('lists only skill metadata with source, content and archive state', async () => {
     const user = userEvent.setup();
     const { onOpenSkill } = renderPage();
     expect(screen.queryByText('MCP 定义')).not.toBeInTheDocument();
     expect(screen.getByText('共享技能')).toBeVisible();
-    expect(screen.getByText('角色 · 目录角色')).toBeVisible();
-    expect(screen.getByText('缺包')).toBeVisible();
+    expect(screen.getByText('角色技能')).toBeVisible();
+    expect(screen.getByText('待补充内容')).toBeVisible();
     expect(screen.getByText('已归档')).toBeVisible();
-    expect(screen.getByText('共享库')).toBeVisible();
+    expect(screen.getAllByText('本地创建').length).toBeGreaterThan(0);
+    expect(screen.queryByText('缺包')).not.toBeInTheDocument();
+    expect(screen.queryByText('共享库')).not.toBeInTheDocument();
+    expect(screen.queryByText(/修订/)).not.toBeInTheDocument();
 
-    await user.click(screen.getByRole('row', { name: '打开 共享技能' }));
+    await user.click(screen.getByRole('listitem', { name: '打开 共享技能' }));
     expect(onOpenSkill).toHaveBeenCalledWith(sharedId);
 
     await user.type(screen.getByRole('searchbox', { name: '搜索技能' }), '不存在');
-    expect(screen.getByText('没有匹配的 Skill')).toBeVisible();
+    expect(screen.getByText('没有匹配的技能')).toBeVisible();
     await user.click(screen.getByRole('button', { name: '清除搜索' }));
     expect(screen.getByText('共享技能')).toBeVisible();
   });
@@ -153,15 +161,56 @@ describe('Skills directory', () => {
       onChanged: () => undefined
     };
     const { rerender } = render(<SkillsPage {...base} loading error={null} />);
-    expect(screen.getByText('正在读取 Skill 目录…')).toBeVisible();
+    expect(screen.getByText('正在读取技能目录…')).toBeVisible();
     rerender(<SkillsPage {...base} loading={false} error="目录服务不可用" />);
     expect(screen.getByText('目录服务不可用')).toBeVisible();
     expect(screen.getByRole('button', { name: '重试读取' })).toBeVisible();
     rerender(<SkillsPage {...base} loading={false} error={null} />);
     expect(screen.getByText('还没有技能')).toBeVisible();
     const user = userEvent.setup();
-    await user.click(screen.getByRole('button', { name: /已归档/ }));
+    await user.click(screen.getByRole('tab', { name: /已归档/ }));
     expect(screen.getByText('还没有已归档技能')).toBeVisible();
+  });
+
+  it('shows mounted agents and saves assignments through the shared dialog', async () => {
+    const user = userEvent.setup();
+    const mountedRole: RoleSummary = {
+      ...role,
+      name: '挂载角色',
+      resources: [{ resourceId: sharedId, revision: 3 }]
+    };
+    const freeRole: RoleSummary = {
+      ...role,
+      roleId: '99999999-9999-4999-8999-999999999999',
+      name: '空闲角色'
+    };
+    api.updateRole.mockImplementation(
+      async (roleId: string, _revision: number, draft: { resources?: unknown }) => ({
+        ...(roleId === mountedRole.roleId ? mountedRole : freeRole),
+        resources: draft.resources ?? []
+      })
+    );
+    renderPage({ roles: [mountedRole, freeRole] });
+    await user.click(
+      screen.getByRole('button', {
+        name: '1 个智能体使用「共享技能」，打开分配'
+      })
+    );
+    expect(screen.getByRole('dialog', { name: '分配「共享技能」给智能体' })).toBeVisible();
+    const mountedCheckbox = screen.getByRole('checkbox', { name: /挂载角色/ });
+    const freeCheckbox = screen.getByRole('checkbox', { name: /空闲角色/ });
+    expect(mountedCheckbox).toBeChecked();
+    expect(freeCheckbox).not.toBeChecked();
+    await user.click(mountedCheckbox);
+    await user.click(freeCheckbox);
+    await user.click(screen.getByRole('button', { name: '保存分配' }));
+    await waitFor(() => expect(api.updateRole).toHaveBeenCalledTimes(2));
+    expect(api.updateRole).toHaveBeenCalledWith(mountedRole.roleId, mountedRole.revision, {
+      resources: []
+    });
+    expect(api.updateRole).toHaveBeenCalledWith(freeRole.roleId, freeRole.revision, {
+      resources: [{ resourceId: sharedId, revision: shared.revision }]
+    });
   });
 
   it('creates the resource once and saves the complete SKILL.md snapshot through the package PUT', async () => {
@@ -237,7 +286,7 @@ describe('Skills directory', () => {
     renderPage();
     await user.click(screen.getByRole('button', { name: '新建技能' }));
     await user.type(screen.getByRole('textbox', { name: 'Skill 显示名称' }), '角色专属');
-    await user.selectOptions(screen.getByRole('combobox', { name: 'Skill 归属' }), roleId);
+    await user.selectOptions(screen.getByRole('combobox', { name: '技能适用范围' }), roleId);
     await user.click(screen.getByRole('button', { name: '创建并保存包' }));
     await waitFor(() => expect(api.saveSkillPackage).toHaveBeenCalledTimes(1));
     expect(api.createResource).toHaveBeenCalledWith({
