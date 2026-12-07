@@ -567,15 +567,21 @@ export function McpServerDialog({
         latestResourceRef.current = savedResource;
         saved.push(savedResource);
         if (roles.length > 0) {
-          try {
-            await syncMountedRolesToRevision(
-              savedResource.resourceId,
-              savedResource.revision,
-              roles
-            );
-          } catch {
-            syncWarning =
-              'MCP 服务已保存，但部分已挂载智能体未能自动升级到最新修订，请刷新或重新分配。';
+          const syncRoles =
+            role === undefined
+              ? roles
+              : roles.filter((item) => item.roleId !== role.roleId);
+          if (syncRoles.length > 0) {
+            try {
+              await syncMountedRolesToRevision(
+                savedResource.resourceId,
+                savedResource.revision,
+                syncRoles
+              );
+            } catch {
+              syncWarning =
+                'MCP 服务已保存，但部分已挂载智能体未能自动升级到最新修订，请刷新或重新分配。';
+            }
           }
         }
       } else {
@@ -605,6 +611,9 @@ export function McpServerDialog({
     if (tab === 'json') return;
     setError(null);
     setNotice(null);
+    setJsonPreview(null);
+    setJsonProbeResults({});
+    setJsonPreviewError(null);
     if (currentDefinition.definition === undefined) {
       if (jsonText.trim() === '') {
         setJsonText('{\n  "mcpServers": {}\n}');

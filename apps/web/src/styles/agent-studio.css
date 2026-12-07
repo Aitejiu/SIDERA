@@ -2351,6 +2351,7 @@ button.used-by-agents-pill--empty:hover {
 .mcp-service-row {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
   gap: 8px 12px;
   padding: 11px 12px;
 }
@@ -2405,6 +2406,8 @@ button.used-by-agents-pill--empty:hover {
 .mcp-service-row__actions {
   display: flex;
   flex-wrap: wrap;
+  align-items: center;
+  align-self: center;
   justify-content: flex-end;
   gap: 4px;
 }

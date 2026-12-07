@@ -657,6 +657,43 @@ describe('NCS-M2 connections studio', () => {
     );
     expect(onSaved).toHaveBeenCalled();
   });
+
+  it('excludes the current role from MCP revision sync in a single-agent context', async () => {
+    const user = userEvent.setup();
+    const otherRole = {
+      ...role,
+      roleId: '88888888-8888-4888-8888-888888888888',
+      name: '其他挂载智能体',
+      resources: [{ resourceId: mcpId, revision: 2 }]
+    };
+    api.updateRole.mockResolvedValue({ ...otherRole, revision: 2 });
+    render(
+      <McpServerDialog
+        role={role}
+        resource={mcpResource()}
+        credentials={[credential]}
+        roles={[role, otherRole]}
+        onClose={() => undefined}
+        onSaved={() => undefined}
+      />
+    );
+    await screen.findByRole('button', { name: '保存并挂载' });
+    await waitFor(() => expect(api.getMcpDefinition).toHaveBeenCalled());
+    fireEvent.change(screen.getByLabelText('启动命令'), {
+      target: { value: 'npx -y server updated' }
+    });
+    await user.click(screen.getByRole('button', { name: '保存并挂载' }));
+    await waitFor(() =>
+      expect(api.updateRole).toHaveBeenCalledWith(otherRole.roleId, otherRole.revision, {
+        resources: [{ resourceId: mcpId, revision: 4 }]
+      })
+    );
+    expect(api.updateRole).not.toHaveBeenCalledWith(
+      role.roleId,
+      expect.anything(),
+      expect.anything()
+    );
+  });
 });
 
 describe('NCS-M2 runtimes studio', () => {
