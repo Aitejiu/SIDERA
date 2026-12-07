@@ -48,6 +48,9 @@ import {
   putAttachmentBlob
 } from './attachmentStorage.js';
 import { ChatComposer } from './ChatComposer.js';
+import { ChatPendingQueueBar } from './ChatPendingQueueBar.js';
+import { PlanApprovalBanner } from './PlanApprovalBanner.js';
+import { FileDropOverlay, useFileDropZone } from './FileDropOverlay.js';
 import { ChatRightMiniRail } from './ChatRightMiniRail.js';
 import {
   ChatWorkspaceDrawer,
@@ -103,7 +106,8 @@ import {
   restoreChatDraft,
   subscribeChatDraft,
   updateChatDraft,
-  type ChatDraftAttachment
+  type ChatDraftAttachment,
+  type ChatPastedTextBlock
 } from './draft.js';
 import {
   getPendingSubmission,
@@ -148,7 +152,10 @@ import {
   hasLaterSuccessfulDirectoryChange,
   resolveLiveWorkspaceDirectoryChanged
 } from './directoryChange.js';
-import { resolveSupportedPermissionModes } from './PermissionModeMenu.js';
+import {
+  isPermissionModeSelectable,
+  resolveSupportedPermissionModes
+} from './PermissionModeMenu.js';
 import {
   clearApprovalReplyIntent,
   getApprovalReplyIntent,
@@ -216,11 +223,13 @@ import type {
   ChatWorkspaceTreeEntry,
   ExecutionPermissionMode,
   ExecutionSnapshot,
+  ModelSelection,
   ResourceSummary,
   RoleSummary,
   RuntimeConfigSummary,
   RuntimeInstallation,
-  RuntimeNativeStatus
+  RuntimeNativeStatus,
+  ThinkingSelection
 } from './types.js';
 import { RuntimeBrandIcon } from '../runtimes/RuntimeBrandIcon.js';
 import { ActorAvatar } from '../roles/ActorAvatar.js';
@@ -258,21 +267,6 @@ const SETTLED_INPUT_STATUSES: ReadonlySet<string> = new Set([
   'failed',
   'interrupted'
 ]);
-
-function pendingTargetLabel(input: ChatInput): string {
-  const text = input.text.trim();
-  if (text !== '') return text.slice(0, 40);
-  const attachments = input.attachments?.map((attachment) => attachment.filename) ?? [];
-  if (attachments.length > 0) return `附件：${attachments.join('、')}`;
-  const refs =
-    input.projectRefs?.map((ref) =>
-      ref.lineStart === undefined
-        ? ref.relativePath
-        : `${ref.relativePath}:${ref.lineStart}-${ref.lineEnd}`
-    ) ?? [];
-  if (refs.length > 0) return `引用：${refs.join('、')}`;
-  return '排队消息';
-}
 
 function priorityNoticeSuperseded(
   records: readonly ChatRecord[],
@@ -1388,14 +1382,8 @@ function ChatMessages({
   onOpenDiffInDrawer,
   onApprove,
   onCheckApproval,
-  onEditPending,
-  onWithdrawPending,
-  onInterruptPending,
-  pendingBusy,
   checkingApprovalKey,
   executionModels,
-  interruptEligible,
-  priorityBusy,
   priorityCancellations
 }: {
   readonly chat: ChatSummary;
@@ -1416,14 +1404,8 @@ function ChatMessages({
     trigger: HTMLButtonElement
   ) => Promise<void>;
   readonly onCheckApproval: (intent: ApprovalReplyIntent) => Promise<void>;
-  readonly onEditPending: (input: ChatInput, text: string) => Promise<void>;
-  readonly onWithdrawPending: (input: ChatInput) => Promise<void>;
-  readonly onInterruptPending: (input: ChatInput) => Promise<void>;
-  readonly pendingBusy: string | null;
   readonly checkingApprovalKey: string | null;
   readonly executionModels: Readonly<Record<string, ExecutionSnapshot>>;
-  readonly interruptEligible: boolean;
-  readonly priorityBusy: boolean;
   readonly priorityCancellations: ReadonlyMap<string, string>;
 }) {
   const chatId = chat.chatId;
@@ -1432,9 +1414,6 @@ function ChatMessages({
   const restoredRef = useRef(false);
   const pendingRestoreRef = useRef<{ top: number; stick: boolean } | null>(null);
   const [showJump, setShowJump] = useState(false);
-  const [editingId, setEditingId] = useState<string | null>(null);
-  const [editText, setEditText] = useState('');
-  const [editError, setEditError] = useState<string | null>(null);
   const localPlacement = useMemo(
     () => placeLocalCommands(turns, records, chatId),
     [turns, records, chatId]
@@ -1613,7 +1592,6 @@ function ChatMessages({
             turnConfig?.runtimeId === undefined
               ? undefined
               : runtimes.find((candidate) => candidate.runtimeId === turnConfig.runtimeId);
-          const pending = turn.input.status === 'pending';
           const approvalIntents = assistant
             ? getApprovalReplyIntents(chat.chatId).filter(
                 (intent) => intent.executionId === assistant.executionId
@@ -1715,55 +1693,7 @@ function ChatMessages({
               <div className="turn-group">
               <article className="turn turn--user" aria-label="用户消息">
                 <div className="turn__bubble">
-                  {editingId === turn.input.inputId ? (
-                    <div className="pending-editor">
-                      <textarea
-                        value={editText}
-                        onChange={(event) => setEditText(event.target.value)}
-                        rows={3}
-                        aria-label="编辑排队中的消息"
-                      />
-                      <div className="pending-editor__actions">
-                        <button
-                          type="button"
-                          className="quiet-button"
-                          onClick={() => {
-                            setEditingId(null);
-                            setEditError(null);
-                          }}
-                          disabled={pendingBusy === turn.input.inputId}
-                        >
-                          取消
-                        </button>
-                        <button
-                          type="button"
-                          className="primary-button"
-                          disabled={
-                            pendingBusy === turn.input.inputId ||
-                            (editText.trim() === '' &&
-                              (turn.input.projectRefs?.length ?? 0) === 0 &&
-                              (turn.input.attachments?.length ?? 0) === 0)
-                          }
-                          onClick={async () => {
-                            setEditError(null);
-                            try {
-                              await onEditPending(turn.input, editText);
-                              setEditingId(null);
-                            } catch (error) {
-                              setEditError(errorMessage(error));
-                            }
-                          }}
-                        >
-                          保存
-                        </button>
-                      </div>
-                      {editError ? (
-                        <p className="form-error" role="alert">
-                          {editError}
-                        </p>
-                      ) : null}
-                    </div>
-                  ) : (() => {
+                  {(() => {
                     const parsedSkill = parseFormattedSkillMessage(turn.input.text);
                     if (parsedSkill === null) {
                       return <p className="user-text">{turn.input.text}</p>;
@@ -1838,43 +1768,6 @@ function ChatMessages({
                     <time dateTime={turn.input.createdAt}>{formatTime(turn.input.createdAt)}</time>
                   </div>
                 </div>
-                {pending ? (
-                  <div className="pending-actions">
-                    <button
-                      type="button"
-                      className="quiet-button"
-                      onClick={() => {
-                        setEditingId(turn.input.inputId);
-                        setEditText(turn.input.text);
-                        setEditError(null);
-                      }}
-                      disabled={pendingBusy !== null}
-                    >
-                      编辑
-                    </button>
-                    <button
-                      type="button"
-                      className="quiet-button"
-                      onClick={() => void onWithdrawPending(turn.input)}
-                      disabled={pendingBusy !== null}
-                    >
-                      撤回
-                    </button>
-                    {interruptEligible && turn.input.kind === 'message' ? (
-                      <button
-                        type="button"
-                        className="quiet-button pending-priority"
-                        aria-label={`中断并发送：${pendingTargetLabel(turn.input)}`}
-                        onClick={() => void onInterruptPending(turn.input)}
-                        disabled={
-                          pendingBusy !== null || priorityBusy || turn.input.chatId !== chatId
-                        }
-                      >
-                        中断并发送
-                      </button>
-                    ) : null}
-                  </div>
-                ) : null}
               </article>
 
               {assistant ? (() => {
@@ -2430,6 +2323,9 @@ function ChatWorkspaceSession({
   const [draftActiveSkill, setDraftActiveSkill] = useState<string | null>(
     () => loadChatDraft(chat.chatId).activeSkill ?? null
   );
+  const [draftPastedBlocks, setDraftPastedBlocks] = useState<
+    readonly ChatPastedTextBlock[]
+  >(() => loadChatDraft(chat.chatId).pastedBlocks ?? []);
   const [draftUnsaved, setDraftUnsaved] = useState(false);
   const [projectContext, setProjectContext] = useState<ChatProjectContext | null>(null);
   const [directorySuggestions, setDirectorySuggestions] = useState<
@@ -2572,6 +2468,14 @@ function ChatWorkspaceSession({
   );
   const [menuOpen, setMenuOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [modelEffortBusy, setModelEffortBusy] = useState(false);
+  const [modelEffortError, setModelEffortError] = useState<string | null>(null);
+  const modelEffortBusyRef = useRef(false);
+  const [planApprovalBusy, setPlanApprovalBusy] = useState(false);
+  const [planApprovalError, setPlanApprovalError] = useState<string | null>(null);
+  const [dismissedPlanApprovals, setDismissedPlanApprovals] = useState<
+    ReadonlySet<string>
+  >(new Set());
   const [renaming, setRenaming] = useState(false);
   const [renameDraft, setRenameDraft] = useState(data.chat.title);
   const [renameError, setRenameError] = useState<string | null>(null);
@@ -3458,6 +3362,34 @@ function ChatWorkspaceSession({
     data.chat.status === 'active' &&
     data.chat.currentInputId !== undefined &&
     !data.chat.queuePaused;
+  const pendingQueueInputs = useMemo(
+    () =>
+      [...data.inputs]
+        .filter((input) => input.status === 'pending')
+        .sort((left, right) => left.queueOrder - right.queueOrder),
+    [data.inputs]
+  );
+  const sentHistory = useMemo(() => {
+    const messages = [...data.inputs]
+      .filter(
+        (input) =>
+          input.kind === 'message' &&
+          input.status !== 'withdrawn' &&
+          input.text.trim() !== ''
+      )
+      .sort((left, right) => left.queueOrder - right.queueOrder);
+    const deduped: string[] = [];
+    for (const input of messages) {
+      const previous = deduped.at(-1);
+      if (previous === input.text) continue;
+      deduped.push(input.text);
+    }
+    return deduped.slice(-50);
+  }, [data.inputs]);
+  const composerRoleEligibility = useMemo(
+    () => roleSwitchEligibility(data.chat, role, roles, configs, data.inputs),
+    [configs, data.chat, data.inputs, role, roles]
+  );
   const selectedPriority = data.inputs.some((input) => input.priority === true);
   const contextRestartCandidate = useMemo(
     () =>
@@ -3766,6 +3698,7 @@ function ChatWorkspaceSession({
     setDraftRefs(current.projectRefs);
     setDraftAttachments(current.attachments);
     setDraftActiveSkill(current.activeSkill ?? null);
+    setDraftPastedBlocks(current.pastedBlocks ?? []);
     setDraftUnsaved(
       isChatDraftEdited(chat.chatId) && !isChatDraftPersisted(chat.chatId)
     );
@@ -3946,6 +3879,7 @@ function ChatWorkspaceSession({
       setDraftRefs(stored.projectRefs);
       setDraftAttachments(stored.attachments);
       setDraftActiveSkill(stored.activeSkill ?? null);
+      setDraftPastedBlocks(stored.pastedBlocks ?? []);
       setDraftUnsaved(
         isChatDraftEdited(changedChatId) && !isChatDraftPersisted(changedChatId)
       );
@@ -3962,6 +3896,7 @@ function ChatWorkspaceSession({
     setDraftRefs(stored.projectRefs);
     setDraftAttachments(stored.attachments);
     setDraftActiveSkill(stored.activeSkill ?? null);
+    setDraftPastedBlocks(stored.pastedBlocks ?? []);
     void data.refresh().catch(() => undefined);
   }, [chat.chatId, data.refresh, pendingSubmission]);
 
@@ -3997,6 +3932,24 @@ function ChatWorkspaceSession({
     const stored = updateChatDraft(chat.chatId, current.text, refs, floor);
     draftRevisionRef.current = stored.revision;
     setDraftRefs(refs);
+    setDraftUnsaved(!isChatDraftPersisted(chat.chatId));
+    if (sendError) setSendError(null);
+  };
+
+  const updatePastedBlocks = (blocks: readonly ChatPastedTextBlock[]) => {
+    const floor = getPendingSubmission(chat.chatId)?.draftRevision ?? 0;
+    const current = loadChatDraft(chat.chatId);
+    const stored = updateChatDraft(
+      chat.chatId,
+      current.text,
+      current.projectRefs,
+      floor,
+      current.attachments,
+      undefined,
+      blocks
+    );
+    draftRevisionRef.current = stored.revision;
+    setDraftPastedBlocks(stored.pastedBlocks ?? []);
     setDraftUnsaved(!isChatDraftPersisted(chat.chatId));
     if (sendError) setSendError(null);
   };
@@ -4468,6 +4421,7 @@ function ChatWorkspaceSession({
       setDraft('');
       setDraftRefs([]);
       setDraftActiveSkill(null);
+      setDraftPastedBlocks([]);
       setDraftUnsaved(false);
     } else if (liveEdit || availability === 'present') {
       if (!persistChatDraft(chat.chatId)) {
@@ -6171,16 +6125,65 @@ function ChatWorkspaceSession({
     }
   };
 
-  const withdrawPending = async (input: ChatInput) => {
+  const withdrawPending = async (input: ChatInput): Promise<boolean> => {
     setPendingBusy(input.inputId);
     try {
       await chatApi.withdrawInput(chat.chatId, input.inputId, input.revision);
       await data.refresh();
+      return true;
     } catch (error) {
       setActionError(`撤回失败：${errorMessage(error)}`);
+      return false;
     } finally {
       setPendingBusy(null);
     }
+  };
+
+  const withdrawPendingAndFill = async (input: ChatInput) => {
+    const ok = await withdrawPending(input);
+    if (!ok) return;
+    const current = loadChatDraft(chat.chatId);
+    const nextText =
+      current.text.trim() === ''
+        ? input.text
+        : input.text.trim() === ''
+          ? current.text
+          : `${current.text}\n\n${input.text}`;
+    const nextRefs: ChatProjectRef[] = [...current.projectRefs];
+    for (const ref of input.projectRefs ?? []) {
+      const candidate: ChatProjectRef = {
+        relativePath: ref.relativePath,
+        ...(ref.lineStart === undefined
+          ? {}
+          : { lineStart: ref.lineStart, lineEnd: ref.lineEnd })
+      };
+      if (
+        !nextRefs.some(
+          (entry) =>
+            entry.relativePath === candidate.relativePath &&
+            entry.lineStart === candidate.lineStart &&
+            entry.lineEnd === candidate.lineEnd
+        )
+      ) {
+        nextRefs.push(candidate);
+      }
+    }
+    const floor = getPendingSubmission(chat.chatId)?.draftRevision ?? 0;
+    const stored = updateChatDraft(
+      chat.chatId,
+      nextText,
+      nextRefs,
+      floor,
+      current.attachments,
+      undefined,
+      current.pastedBlocks ?? []
+    );
+    draftRevisionRef.current = stored.revision;
+    setDraft(stored.text);
+    setDraftRefs(stored.projectRefs);
+    setDraftPastedBlocks(stored.pastedBlocks ?? []);
+    setDraftUnsaved(!isChatDraftPersisted(chat.chatId));
+    window.requestAnimationFrame(() => composerTextareaRef.current?.focus());
   };
 
   const hasChatWriteInFlight = (): boolean =>
@@ -6886,6 +6889,104 @@ function ChatWorkspaceSession({
     }
   };
 
+  const applyModelEffort = async (patch: {
+    readonly model?: ModelSelection | null;
+    readonly thinking?: ThinkingSelection | null;
+  }): Promise<void> => {
+    if (
+      modelEffortBusyRef.current ||
+      roleSwitchIntent !== null ||
+      contextRestartIntent !== null
+    ) {
+      return;
+    }
+    const targetChatId = data.chat.chatId;
+    const config = configs.find(
+      (item) => item.runtimeConfigId === role?.runtimeConfigId
+    );
+    const roleModel = role?.model ?? config?.model;
+    const roleThinking = role?.thinking ?? config?.thinking;
+    const nativeModels =
+      headerRuntime === undefined
+        ? []
+        : runtimeStatuses[headerRuntime.runtimeId]?.models ?? [];
+    const currentModel = data.chat.settings.model;
+    const currentThinking = data.chat.settings.thinking;
+    const nextModel =
+      patch.model === undefined ? currentModel : patch.model ?? undefined;
+    const targetModel = nextModel ?? roleModel;
+    const targetNative =
+      targetModel === undefined
+        ? undefined
+        : nativeModels.find(
+            (model) =>
+              model.providerId === targetModel.providerId &&
+              model.modelId === targetModel.modelId
+          );
+    let nextThinking =
+      patch.thinking === undefined ? currentThinking : patch.thinking ?? undefined;
+    let thinkingChanged = patch.thinking !== undefined;
+    if (patch.model !== undefined && nextThinking !== undefined) {
+      const supported = new Set(targetNative?.efforts ?? []);
+      if (targetNative?.defaultEffort !== undefined) supported.add(targetNative.defaultEffort);
+      if (!supported.has(nextThinking.variant)) {
+        nextThinking =
+          targetNative?.defaultEffort !== undefined
+            ? { variant: targetNative.defaultEffort }
+            : undefined;
+        thinkingChanged = true;
+      }
+    }
+    if (patch.model === undefined && !thinkingChanged) return;
+    const body: {
+      expectedRevision: number;
+      model?: ModelSelection | null;
+      thinking?: ThinkingSelection | null;
+    } = { expectedRevision: data.chat.revision };
+    if (patch.model !== undefined) body.model = patch.model;
+    if (thinkingChanged) body.thinking = nextThinking ?? null;
+    modelEffortBusyRef.current = true;
+    setModelEffortBusy(true);
+    setModelEffortError(null);
+    try {
+      const updated = await chatApi.updateSettings(targetChatId, body);
+      if (mountedRef.current && activeChatIdRef.current === targetChatId) {
+        data.applyAuthoritativeChat(updated);
+        onChatChanged(updated);
+      }
+    } catch (error) {
+      if (mountedRef.current && activeChatIdRef.current === targetChatId) {
+        setModelEffortError(
+          error instanceof ApiError
+            ? reasonLabel(error.reasonCode) ?? error.message
+            : `模型/思考更新失败：${errorMessage(error)}`
+        );
+      }
+    } finally {
+      if (mountedRef.current && activeChatIdRef.current === targetChatId) {
+        modelEffortBusyRef.current = false;
+        setModelEffortBusy(false);
+      }
+    }
+  };
+
+  const confirmComposerRoleSwitch = async (target: RoleSummary): Promise<void> => {
+    roleSwitchOpenSnapshotRef.current = {
+      chatId: data.chat.chatId,
+      revision: data.chat.revision,
+      fromRoleId: data.chat.roleId
+    };
+    const targetConfig = configs.find(
+      (item) => item.runtimeConfigId === target.runtimeConfigId
+    );
+    roleSwitchTargetSnapshotRef.current = {
+      roleId: target.roleId,
+      revision: target.revision,
+      runtimeId: targetConfig?.runtimeId ?? ''
+    };
+    await confirmRoleSwitch(target);
+  };
+
   const hasOpenServerInput = data.inputs.some((input) =>
     ['pending', 'preparing', 'accepted', 'waiting', 'running', 'unknown'].includes(
       input.status
@@ -6988,6 +7089,115 @@ function ChatWorkspaceSession({
     data.chat.directory === undefined
       ? '关联项目目录…'
       : effectiveWorkspaceSummary?.directoryName ?? directoryBaseName(data.chat.directory);
+
+  const composerBlockedReason = compacting
+    ? '正在压缩上下文，压缩完成前暂不可发送新消息'
+    : permissionBusy
+      ? '正在更新权限模式，确认完成前暂不可发送新消息'
+      : contextRestartBusy || contextRestartIntent
+        ? contextRestartIntent?.phase === 'submitting'
+          ? '正在重新开始上下文，普通消息和继续队列暂不可用；草稿、本机命令和只读核对仍可用'
+          : '重新开始上下文待核对，普通消息和继续队列暂不可用；草稿、本机命令和只读核对仍可用'
+        : roleSwitchIntent
+          ? roleSwitchIntent.phase === 'submitting' && roleSwitchBusy
+            ? '正在更换智能体，普通消息暂不能发送；草稿和本机命令仍可用'
+            : '更换智能体待核对，普通消息和模型/思考设置暂不可用；草稿和本机命令仍可用'
+          : pendingSubmission
+            ? pendingSubmission.phase === 'submitting'
+              ? '原提交仍在处理中，请等待结果'
+              : '上次发送结果未确认，请先核对原提交'
+            : null;
+
+  const modelSettingsDisabledReason = archived
+    ? '聊天已归档，不能调整模型/思考设置'
+    : roleSwitchIntent !== null
+      ? '更换智能体待核对，暂时不能调整模型/思考设置'
+      : contextRestartIntent !== null
+        ? '重新开始上下文待核对，暂时不能调整模型/思考设置'
+        : modelEffortBusy
+          ? '正在更新模型/思考设置…'
+          : null;
+
+  const latestSucceededPlanExecution = (() => {
+    const lastTurn = timeline.turns.at(-1);
+    const assistant = lastTurn?.assistant;
+    return assistant !== undefined &&
+      assistant !== null &&
+      assistant.terminalOutcome === 'succeeded'
+      ? assistant
+      : null;
+  })();
+  const planApprovalTarget =
+    !archived &&
+    effectivePermissionMode === 'plan' &&
+    !running &&
+    !hasServerChatOccupancy &&
+    !data.chat.queuePaused &&
+    permissionDisabledReason === null &&
+    composerBlockedReason === null &&
+    latestSucceededPlanExecution !== null &&
+    !dismissedPlanApprovals.has(latestSucceededPlanExecution.executionId)
+      ? (['auto', 'accept-edits', 'full-access'] as const).find((mode) =>
+          isPermissionModeSelectable(mode, permissionSupportedModes)
+        ) ?? null
+      : null;
+  const planApprovalExecutionId = latestSucceededPlanExecution?.executionId ?? null;
+
+  const dismissPlanApproval = () => {
+    if (planApprovalExecutionId === null) return;
+    setDismissedPlanApprovals((current) => {
+      const next = new Set(current);
+      next.add(planApprovalExecutionId);
+      return next;
+    });
+  };
+
+  const approvePlan = async () => {
+    if (
+      planApprovalTarget === null ||
+      planApprovalExecutionId === null ||
+      planApprovalBusy
+    ) {
+      return;
+    }
+    const targetChatId = data.chat.chatId;
+    setPlanApprovalBusy(true);
+    setPlanApprovalError(null);
+    try {
+      const updated = await chatApi.updateSettings(targetChatId, {
+        expectedRevision: data.chat.revision,
+        permissionMode: planApprovalTarget
+      });
+      if (!mountedRef.current || activeChatIdRef.current !== targetChatId) return;
+      data.applyAuthoritativeChat(updated);
+      onChatChanged(updated);
+      const emptyDraft =
+        draft.trim() === '' &&
+        draftRefs.length === 0 &&
+        draftAttachments.length === 0 &&
+        draftPastedBlocks.length === 0;
+      if (emptyDraft) {
+        await send('请按上述方案开始实施。', []);
+      } else if (draft.trim() === '') {
+        updateDraft('请按上述方案开始实施。');
+        window.requestAnimationFrame(() => composerTextareaRef.current?.focus());
+      }
+    } catch (error) {
+      if (mountedRef.current && activeChatIdRef.current === targetChatId) {
+        setPlanApprovalError(
+          error instanceof ApiError
+            ? reasonLabel(error.reasonCode) ?? error.message
+            : `批准规划失败：${errorMessage(error)}`
+        );
+      }
+    } finally {
+      if (mountedRef.current && activeChatIdRef.current === targetChatId) {
+        setPlanApprovalBusy(false);
+      }
+    }
+  };
+
+  const fileDrop = useFileDropZone(!archived, addFiles);
 
   const workspaceBtnExpanded = workspaceDrawerOpen;
 
@@ -7745,7 +7955,9 @@ function ChatWorkspaceSession({
           <div
             className="chat-workspace-main"
             inert={workspaceDrawerOpen && isOverlayViewport ? true : undefined}
+            {...fileDrop.handlers}
           >
+            {fileDrop.active ? <FileDropOverlay /> : null}
             {viewMode === 'trajectory' ? (
               <ChatTrajectoryView
                 chatId={data.chat.chatId}
@@ -7776,24 +7988,42 @@ function ChatWorkspaceSession({
             onOpenDiffInDrawer={openTurnDiffInDrawer}
             onApprove={approve}
             onCheckApproval={checkApproval}
-            onEditPending={editPending}
-            onWithdrawPending={withdrawPending}
-            onInterruptPending={interruptPending}
-            pendingBusy={pendingBusy}
             checkingApprovalKey={checkingApprovalKey}
             executionModels={executionModels}
+            priorityCancellations={priorityCancellations}
+          />
+
+          <ChatPendingQueueBar
+            chatId={data.chat.chatId}
+            inputs={pendingQueueInputs}
+            pendingBusy={pendingBusy}
             interruptEligible={
               activeTurn &&
+              !compacting &&
+              !permissionBusy &&
               pendingSubmission === null &&
               priorityIntent === null &&
-              !priorityBusy &&
+              !archived &&
               !selectedPriority &&
               contextRestartIntent === null &&
               !contextRestartBusy
             }
             priorityBusy={priorityBusy}
-            priorityCancellations={priorityCancellations}
+            onEdit={editPending}
+            onWithdraw={withdrawPending}
+            onWithdrawAndFill={withdrawPendingAndFill}
+            onInterrupt={interruptPending}
           />
+
+          {planApprovalTarget !== null ? (
+            <PlanApprovalBanner
+              targetMode={planApprovalTarget}
+              busy={planApprovalBusy}
+              error={planApprovalError}
+              onApprove={approvePlan}
+              onDismiss={dismissPlanApproval}
+            />
+          ) : null}
 
           <ChatComposer
             chatId={data.chat.chatId}
@@ -7811,6 +8041,46 @@ function ChatWorkspaceSession({
             onRequestMentionCandidates={ensureMentionCandidates}
             modelSummaryLabel={modelSummaryLabel(data.chat, role, configs)}
             modelSummaryTitle={`${resolvedModelLabel(data.chat, role, configs)} · ${thinkingLabel(data.chat, role, configs)}`}
+            rolePopover={{
+              mode: 'chat',
+              currentRole: role,
+              roles,
+              configs,
+              runtimes,
+              candidates: composerRoleEligibility.candidates,
+              eligibilityReason: composerRoleEligibility.reason,
+              busy: roleSwitchBusy,
+              disabled: archived,
+              error: roleSwitchError,
+              onConfirmSwitch: confirmComposerRoleSwitch,
+              onReturnFocus: () => composerTextareaRef.current?.focus()
+            }}
+            modelEffortPopover={{
+              summaryLabel: modelSummaryLabel(data.chat, role, configs),
+              summaryTitle: `${resolvedModelLabel(data.chat, role, configs)} · ${thinkingLabel(data.chat, role, configs)}`,
+              nativeModels:
+                headerRuntime === undefined
+                  ? []
+                  : runtimeStatuses[headerRuntime.runtimeId]?.models ?? [],
+              currentModel: data.chat.settings.model,
+              currentThinking: data.chat.settings.thinking,
+              roleModel: role?.model ?? configs.find(
+                (item) => item.runtimeConfigId === role?.runtimeConfigId
+              )?.model,
+              roleThinking: role?.thinking ?? configs.find(
+                (item) => item.runtimeConfigId === role?.runtimeConfigId
+              )?.thinking,
+              busy: modelEffortBusy,
+              disabledReason: modelSettingsDisabledReason,
+              error: modelEffortError,
+              onApply: applyModelEffort,
+              onReturnFocus: () => composerTextareaRef.current?.focus()
+            }}
+            pastedBlocks={draftPastedBlocks}
+            onPastedBlocksChange={updatePastedBlocks}
+            draftStorageChatId={data.chat.chatId}
+            sentHistory={sentHistory}
+            globalInputEnabled={!archived}
             onOpenSettings={
               roleSwitchIntent === null && !roleSwitchBusy
                 ? () => setSettingsOpen(true)
@@ -7862,25 +8132,7 @@ function ChatWorkspaceSession({
             }
             disabled={archived}
             error={sendError}
-            blockedReason={
-              compacting
-                ? '正在压缩上下文，压缩完成前暂不可发送新消息'
-                : permissionBusy
-                  ? '正在更新权限模式，确认完成前暂不可发送新消息'
-                  : contextRestartBusy || contextRestartIntent
-                    ? contextRestartIntent?.phase === 'submitting'
-                      ? '正在重新开始上下文，普通消息和继续队列暂不可用；草稿、本机命令和只读核对仍可用'
-                      : '重新开始上下文待核对，普通消息和继续队列暂不可用；草稿、本机命令和只读核对仍可用'
-                    : roleSwitchIntent
-                      ? roleSwitchIntent.phase === 'submitting' && roleSwitchBusy
-                        ? '正在更换智能体，普通消息暂不能发送；草稿和本机命令仍可用'
-                        : '更换智能体待核对，普通消息和模型/思考设置暂不可用；草稿和本机命令仍可用'
-                      : pendingSubmission
-                        ? pendingSubmission.phase === 'submitting'
-                          ? '原提交仍在处理中，请等待结果'
-                          : '上次发送结果未确认，请先核对原提交'
-                        : null
-            }
+            blockedReason={composerBlockedReason}
             roleName={role?.name ?? '这个角色'}
             imageHint={imageCapabilityHint}
             allowLocalCommandsWhileBlocked={

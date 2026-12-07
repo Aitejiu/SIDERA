@@ -8,6 +8,7 @@ import {
   type RefObject
 } from 'react';
 import {
+  Archive,
   ArrowUp,
   AtSign,
   Check,
@@ -24,6 +25,7 @@ import {
 } from 'lucide-react';
 
 import { isComposingKey } from '../../shared/ui/imeGuard.js';
+import { isTopOverlay, pushOverlay, removeOverlay } from '../../shared/ui/overlayStack.js';
 import {
   extractAtMentionQuery,
   filterWorkspaceMentionCandidates,
@@ -37,7 +39,25 @@ import {
   formatDirectoryCommand
 } from './directorySuggestions.js';
 import { parseDirectoryCommandInput, parseLocalCommandInput } from './draft.js';
-import type { ChatDraftAttachment } from './draft.js';
+import type { ChatDraftAttachment, ChatPastedTextBlock } from './draft.js';
+import { getAttachmentBlob } from './attachmentStorage.js';
+import { AttachmentLightbox } from './AttachmentLightbox.js';
+import {
+  ComposerModelEffortPopover,
+  type ComposerModelEffortPopoverProps
+} from './ComposerModelEffortPopover.js';
+import {
+  ComposerRolePopover,
+  type ComposerRolePopoverProps
+} from './ComposerRolePopover.js';
+import { ComposerStashMenu } from './ComposerStashMenu.js';
+import {
+  loadChatStash,
+  pushChatStash,
+  removeChatStashEntry,
+  type ChatStashEntry
+} from './stashStorage.js';
+import { useComposerGlobalInput } from './useComposerGlobalInput.js';
 import {
   buildSlashCommandItems,
   extractSlashMenuQuery,
@@ -93,6 +113,13 @@ interface ChatComposerProps {
   readonly compactionError?: string | null;
   readonly onCompactContext?: () => Promise<void> | void;
   readonly externalTextareaRef?: RefObject<HTMLTextAreaElement | null>;
+  readonly draftStorageChatId?: string;
+  readonly pastedBlocks?: readonly ChatPastedTextBlock[];
+  readonly onPastedBlocksChange?: (blocks: readonly ChatPastedTextBlock[]) => void;
+  readonly sentHistory?: readonly string[];
+  readonly rolePopover?: ComposerRolePopoverProps | null;
+  readonly modelEffortPopover?: ComposerModelEffortPopoverProps | null;
+  readonly globalInputEnabled?: boolean;
   readonly directorySuggestions?: readonly ChatDirectorySuggestion[];
   readonly directorySuggestionsState?: 'idle' | 'loading' | 'ready' | 'error';
   readonly directorySuggestionContext?: string;
@@ -231,6 +258,13 @@ export function ChatComposer({
   compactionError = null,
   onCompactContext,
   externalTextareaRef,
+  draftStorageChatId,
+  pastedBlocks: pastedBlocksProp,
+  onPastedBlocksChange,
+  sentHistory = [],
+  rolePopover = null,
+  modelEffortPopover = null,
+  globalInputEnabled = false,
   directorySuggestions = [],
   directorySuggestionsState = 'idle',
   directorySuggestionContext = '',
@@ -296,16 +330,50 @@ export function ChatComposer({
   const [plusOpen, setPlusOpen] = useState(false);
   const plusTriggerRef = useRef<HTMLButtonElement>(null);
   const plusMenuRef = useRef<HTMLDivElement>(null);
+  const plusTokenRef = useRef<symbol>(Symbol('composer-plus-menu'));
   const plusMenuStyle = useContainedPopoverStyle(plusTriggerRef, plusOpen, 236, 'start', 'up');
   const [refPath, setRefPath] = useState('');
   const [refStart, setRefStart] = useState('');
   const [refEnd, setRefEnd] = useState('');
   const [refsError, setRefsError] = useState<string | null>(null);
   const [permissionOpenSignal, setPermissionOpenSignal] = useState(0);
+  const [modelOpenSignal, setModelOpenSignal] = useState(0);
   const [commandFeedback, setCommandFeedback] = useState<string | null>(null);
+  const [internalPastedBlocks, setInternalPastedBlocks] = useState<
+    readonly ChatPastedTextBlock[]
+  >([]);
+  const pastedBlocks = pastedBlocksProp ?? internalPastedBlocks;
+  const updatePastedBlocks = (next: readonly ChatPastedTextBlock[]) => {
+    if (onPastedBlocksChange !== undefined) {
+      onPastedBlocksChange(next);
+      return;
+    }
+    setInternalPastedBlocks(next);
+  };
+  const [previewBlockId, setPreviewBlockId] = useState<string | null>(null);
+  const previewCloseRef = useRef<HTMLButtonElement>(null);
+  const previewTokenRef = useRef<symbol>(Symbol('composer-paste-preview'));
+  const pasteChipRefs = useRef(new Map<string, HTMLButtonElement>());
+  const [stashEntries, setStashEntries] = useState<readonly ChatStashEntry[]>(() =>
+    loadChatStash()
+  );
+  const [historyIndex, setHistoryIndex] = useState<number | null>(null);
+  const savedDraftBeforeHistoryRef = useRef('');
+  const [attachmentPreviews, setAttachmentPreviews] = useState<
+    Readonly<Record<string, string>>
+  >({});
+  const attachmentPreviewsRef = useRef(attachmentPreviews);
+  attachmentPreviewsRef.current = attachmentPreviews;
+  const attachmentPreviewLoadsRef = useRef(new Set<string>());
+  const thumbnailRefs = useRef(new Map<string, HTMLButtonElement>());
+  const lightboxReturnFocusRef = useRef<HTMLElement | null>(null);
+  const [lightbox, setLightbox] = useState<{ src: string; filename: string } | null>(
+    null
+  );
 
   useEffect(() => {
     if (!plusOpen) return;
+    pushOverlay(plusTokenRef.current);
     const handlePointerDown = (event: PointerEvent) => {
       const target = event.target as Node | null;
       if (target === null) return;
@@ -316,6 +384,7 @@ export function ChatComposer({
     };
     const handleKeyDown = (event: globalThis.KeyboardEvent) => {
       if (event.key !== 'Escape' || event.defaultPrevented) return;
+      if (!isTopOverlay(plusTokenRef.current)) return;
       event.preventDefault();
       setPlusOpen(false);
       plusTriggerRef.current?.focus();
@@ -323,10 +392,91 @@ export function ChatComposer({
     document.addEventListener('pointerdown', handlePointerDown);
     document.addEventListener('keydown', handleKeyDown, true);
     return () => {
+      removeOverlay(plusTokenRef.current);
       document.removeEventListener('pointerdown', handlePointerDown);
       document.removeEventListener('keydown', handleKeyDown, true);
     };
   }, [plusOpen]);
+
+  useEffect(() => {
+    if (draftStorageChatId === undefined) return;
+    const images = attachments.filter((attachment) =>
+      attachment.contentType.startsWith('image/')
+    );
+    setAttachmentPreviews((current) => {
+      let changed = false;
+      const next: Record<string, string> = { ...current };
+      for (const [clientUploadId, url] of Object.entries(next)) {
+        if (images.some((attachment) => attachment.clientUploadId === clientUploadId)) {
+          continue;
+        }
+        if (typeof URL.revokeObjectURL === 'function') URL.revokeObjectURL(url);
+        delete next[clientUploadId];
+        changed = true;
+      }
+      return changed ? next : current;
+    });
+    let cancelled = false;
+    for (const attachment of images) {
+      if (attachmentPreviewsRef.current[attachment.clientUploadId] !== undefined) continue;
+      if (attachmentPreviewLoadsRef.current.has(attachment.clientUploadId)) continue;
+      if (
+        typeof URL.createObjectURL !== 'function' ||
+        typeof getAttachmentBlob !== 'function'
+      ) {
+        continue;
+      }
+      attachmentPreviewLoadsRef.current.add(attachment.clientUploadId);
+      void getAttachmentBlob(draftStorageChatId, attachment.clientUploadId)
+        .then((blob) => {
+          if (cancelled || blob === undefined || typeof URL.createObjectURL !== 'function') {
+            return;
+          }
+          const url = URL.createObjectURL(blob);
+          setAttachmentPreviews((current) => {
+            if (current[attachment.clientUploadId] !== undefined) {
+              URL.revokeObjectURL(url);
+              return current;
+            }
+            return { ...current, [attachment.clientUploadId]: url };
+          });
+        })
+        .finally(() => {
+          attachmentPreviewLoadsRef.current.delete(attachment.clientUploadId);
+        });
+    }
+    return () => {
+      cancelled = true;
+    };
+  }, [attachments, draftStorageChatId]);
+
+  useEffect(() => {
+    return () => {
+      for (const url of Object.values(attachmentPreviewsRef.current)) {
+        if (typeof URL.revokeObjectURL === 'function') URL.revokeObjectURL(url);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (previewBlockId === null) return;
+    pushOverlay(previewTokenRef.current);
+    previewCloseRef.current?.focus();
+    const handleKeyDown = (event: globalThis.KeyboardEvent) => {
+      if (event.key !== 'Escape') return;
+      if (!isTopOverlay(previewTokenRef.current)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      const target = pasteChipRefs.current.get(previewBlockId);
+      setPreviewBlockId(null);
+      window.requestAnimationFrame(() => target?.focus());
+    };
+    document.addEventListener('keydown', handleKeyDown, true);
+    return () => {
+      removeOverlay(previewTokenRef.current);
+      document.removeEventListener('keydown', handleKeyDown, true);
+    };
+  }, [previewBlockId]);
 
   const insertAtMention = () => {
     const next = value === '' || /\s$/.test(value) ? `${value}@` : `${value} @`;
@@ -339,6 +489,157 @@ export function ChatComposer({
       box.setSelectionRange?.(next.length, next.length);
     });
   };
+
+  const focusComposerAtEnd = (textLength?: number) => {
+    window.requestAnimationFrame(() => {
+      const box = textareaRef.current;
+      if (box === null) return;
+      box.focus();
+      const end = Math.min(textLength ?? box.value.length, box.value.length);
+      box.setSelectionRange?.(end, end);
+    });
+  };
+
+  const newPasteId = (): string =>
+    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? crypto.randomUUID()
+      : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+
+  const largePaste = (text: string): boolean =>
+    text.length > 8_192 || text.split(/\r\n|\r|\n/).length > 150;
+
+  const addPastedBlock = (text: string) => {
+    const lineCount = text.split(/\r\n|\r|\n/).length;
+    updatePastedBlocks([
+      ...pastedBlocks,
+      {
+        id: newPasteId(),
+        text,
+        lineCount,
+        charCount: text.length
+      }
+    ]);
+    setHistoryIndex(null);
+    focusComposerAtEnd();
+  };
+
+  const insertTextAtEnd = (text: string) => {
+    const next = value + text;
+    onChange(next);
+    setCursorOffset(next.length);
+    setHistoryIndex(null);
+    focusComposerAtEnd(next.length);
+  };
+
+  const handlePastedText = (text: string) => {
+    if (largePaste(text)) {
+      addPastedBlock(text);
+      return;
+    }
+    insertTextAtEnd(text);
+  };
+
+  useComposerGlobalInput({
+    enabled: globalInputEnabled,
+    disabled: disabled || sending,
+    textareaRef,
+    insertText: handlePastedText,
+    onFiles
+  });
+
+  const mergeRefs = (
+    left: readonly ChatProjectRef[],
+    right: readonly ChatProjectRef[]
+  ): readonly ChatProjectRef[] => {
+    const merged = [...left];
+    for (const ref of right) {
+      if (!merged.some((entry) => sameRef(entry, ref))) merged.push(ref);
+    }
+    return merged;
+  };
+
+  const mergePastedBlocks = (
+    left: readonly ChatPastedTextBlock[],
+    right: readonly ChatPastedTextBlock[]
+  ): readonly ChatPastedTextBlock[] => {
+    const merged = [...left];
+    for (const block of right) {
+      const duplicate = merged.some(
+        (entry) =>
+          entry.text === block.text &&
+          entry.lineCount === block.lineCount &&
+          entry.charCount === block.charCount
+      );
+      if (duplicate) continue;
+      merged.push(
+        merged.some((entry) => entry.id === block.id)
+          ? { ...block, id: newPasteId() }
+          : block
+      );
+    }
+    return merged;
+  };
+
+  const stashable =
+    value.trim() !== '' ||
+    projectRefs.length > 0 ||
+    pastedBlocks.length > 0 ||
+    activeSkill !== null;
+
+  const stashCurrentDraft = () => {
+    if (!stashable || disabled) return;
+    const next = pushChatStash({
+      sourceChatId: chatId,
+      text: value,
+      projectRefs,
+      pastedBlocks,
+      activeSkill
+    });
+    setStashEntries(next);
+    onChange('');
+    onProjectRefsChange([]);
+    updatePastedBlocks([]);
+    setActiveSkill(null);
+    setCursorOffset(0);
+    setCommandFeedback(null);
+    setHistoryIndex(null);
+    focusComposerAtEnd(0);
+  };
+
+  const restoreStashedDraft = (entry: ChatStashEntry) => {
+    const nextText =
+      value.trim() === ''
+        ? entry.text
+        : entry.text.trim() === ''
+          ? value
+          : `${value}\n\n${entry.text}`;
+    onChange(nextText);
+    onProjectRefsChange(mergeRefs(projectRefs, entry.projectRefs));
+    updatePastedBlocks(mergePastedBlocks(pastedBlocks, entry.pastedBlocks));
+    if (activeSkill === null && entry.activeSkill !== undefined && entry.activeSkill !== null) {
+      setActiveSkill(entry.activeSkill);
+    }
+    setStashEntries(removeChatStashEntry(entry.id));
+    setCursorOffset(nextText.length);
+    setHistoryIndex(null);
+    focusComposerAtEnd(nextText.length);
+  };
+
+  const deleteStashedDraft = (entry: ChatStashEntry) => {
+    setStashEntries(removeChatStashEntry(entry.id));
+  };
+
+  const applyHistoryText = (text: string, caret: number) => {
+    onChange(text);
+    setCursorOffset(caret);
+    window.requestAnimationFrame(() => {
+      const box = textareaRef.current;
+      if (box === null) return;
+      box.focus();
+      box.setSelectionRange?.(caret, caret);
+    });
+  };
+
   const trimmed = value.trim();
   const directoryIntent = parseDirectoryCommandInput(value);
   const localIntent = parseLocalCommandInput(value);
@@ -369,7 +670,7 @@ export function ChatComposer({
   const allSlashItems = useMemo(
     () =>
       buildSlashCommandItems({
-        hasSettings: onOpenSettings !== undefined,
+        hasSettings: onOpenSettings !== undefined || modelEffortPopover !== null,
         hasNewChat: onStartNewChat !== undefined,
         hasPermission: onChangePermissionMode !== undefined,
         permissionDisabledReason,
@@ -379,6 +680,7 @@ export function ChatComposer({
       }),
     [
       effectiveCompactDisabledReason,
+      modelEffortPopover,
       mountedSkills,
       onChangePermissionMode,
       onCompactContext,
@@ -450,6 +752,7 @@ export function ChatComposer({
   const hasSendPayload =
     trimmed !== '' ||
     selectionConflict ||
+    pastedBlocks.length > 0 ||
     activeSkill !== null ||
     typedSkillInvocation !== null;
   const canSend =
@@ -596,6 +899,7 @@ export function ChatComposer({
   const handleValueChange = (next: string, nextCursor = next.length) => {
     onChange(next);
     setCursorOffset(nextCursor);
+    setHistoryIndex(null);
     setCommandFeedback(null);
     setActiveSuggestion(-1);
     setActiveSlashIndex(0);
@@ -653,7 +957,11 @@ export function ChatComposer({
     if (item.commandId === 'model') {
       onChange('');
       setCursorOffset(0);
-      onOpenSettings?.();
+      if (modelEffortPopover !== null) {
+        setModelOpenSignal((current) => current + 1);
+      } else {
+        onOpenSettings?.();
+      }
       return;
     }
 
@@ -773,19 +1081,27 @@ export function ChatComposer({
   };
 
   const resolveOutgoingText = (): string => {
-    if (localCommand !== null || directoryIntent.kind !== 'none' || commandLike) {
+    if (localCommand !== null || directoryIntent.kind !== 'none') {
       return value;
     }
+    const combined = [
+      ...pastedBlocks.map((block) => block.text),
+      ...(value.trim() !== '' ? [value] : [])
+    ].join('\n\n');
+    if (commandLike) return combined;
     if (activeSkill !== null) {
-      return formatSkillInvocationMessage(activeSkill, value);
+      return formatSkillInvocationMessage(activeSkill, combined);
     }
     if (typedSkillInvocation !== null) {
-      return formatSkillInvocationMessage(
-        typedSkillInvocation.skillName,
-        typedSkillInvocation.promptBody
-      );
+      const typedBody = [
+        ...pastedBlocks.map((block) => block.text),
+        ...(typedSkillInvocation.promptBody.trim() !== ''
+          ? [typedSkillInvocation.promptBody]
+          : [])
+      ].join('\n\n');
+      return formatSkillInvocationMessage(typedSkillInvocation.skillName, typedBody);
     }
-    return value;
+    return combined;
   };
 
   const submit = async () => {
@@ -845,6 +1161,15 @@ export function ChatComposer({
       if (!isControlledActiveSkill && ok !== false && activeSkill !== null) {
         setInternalActiveSkill(null);
       }
+      if (
+        ok !== false &&
+        localCommand === null &&
+        !specialSlash &&
+        pastedBlocks.length > 0 &&
+        onPastedBlocksChange === undefined
+      ) {
+        setInternalPastedBlocks([]);
+      }
     } catch {
       // Preserve mounted skill pill if submission fails.
     }
@@ -852,7 +1177,7 @@ export function ChatComposer({
 
   const submitOrdinary = async () => {
     if (!canSendOrdinary || skillBlocked || onSendOrdinary === undefined) return;
-    await onSendOrdinary(value, projectRefs);
+    await onSendOrdinary(resolveOutgoingText(), projectRefs);
   };
 
   const interruptAndSend = async () => {
@@ -862,6 +1187,9 @@ export function ChatComposer({
       const ok = await onInterruptAndSend(outgoing, projectRefs);
       if (!isControlledActiveSkill && ok !== false && activeSkill !== null) {
         setInternalActiveSkill(null);
+      }
+      if (ok !== false && pastedBlocks.length > 0 && onPastedBlocksChange === undefined) {
+        setInternalPastedBlocks([]);
       }
     } catch {
       // Preserve mounted skill pill if interrupt-and-send fails.
@@ -921,6 +1249,45 @@ export function ChatComposer({
       event.preventDefault();
       setActiveSkill(null);
       return;
+    }
+    if (!composing && sentHistory.length > 0 && !dirMenuVisible && !slashMenuOpen && !atMenuOpen) {
+      const box = textareaRef.current;
+      const selectionStart = box?.selectionStart ?? value.length;
+      const selectionEnd = box?.selectionEnd ?? value.length;
+      if (event.key === 'ArrowUp') {
+        if (historyIndex === null) {
+          if (value === '' || (selectionStart === 0 && selectionEnd === 0)) {
+            event.preventDefault();
+            savedDraftBeforeHistoryRef.current = value;
+            const index = sentHistory.length - 1;
+            setHistoryIndex(index);
+            applyHistoryText(sentHistory[index] ?? '', 0);
+            return;
+          }
+        } else if (!value.slice(0, selectionStart).includes('\n')) {
+          event.preventDefault();
+          const index = Math.max(0, historyIndex - 1);
+          setHistoryIndex(index);
+          applyHistoryText(sentHistory[index] ?? '', 0);
+          return;
+        }
+      }
+      if (event.key === 'ArrowDown' && historyIndex !== null) {
+        if (!value.slice(selectionEnd).includes('\n')) {
+          event.preventDefault();
+          if (historyIndex < sentHistory.length - 1) {
+            const index = historyIndex + 1;
+            setHistoryIndex(index);
+            const next = sentHistory[index] ?? '';
+            applyHistoryText(next, next.length);
+          } else {
+            const restored = savedDraftBeforeHistoryRef.current;
+            setHistoryIndex(null);
+            applyHistoryText(restored, restored.length);
+          }
+          return;
+        }
+      }
     }
     if (dirMenuVisible && !composing) {
       if (event.key === 'Escape') {
@@ -1049,6 +1416,15 @@ export function ChatComposer({
         }
       }
     }
+    if ((event.metaKey || event.ctrlKey) && event.key === 'Enter' && !composing) {
+      event.preventDefault();
+      if (running && canInterrupt) {
+        void interruptAndSend();
+      } else if (!running && canSend && !commandLike) {
+        void submit();
+      }
+      return;
+    }
     if (event.key !== 'Enter' || event.shiftKey || composing) {
       return;
     }
@@ -1155,7 +1531,38 @@ export function ChatComposer({
           <ul className="composer-attachments" aria-label="待发送附件">
             {attachments.map((attachment) => (
               <li className="composer-attachment" key={attachment.clientUploadId}>
-                <FileText size={12} aria-hidden="true" />
+                {attachment.contentType.startsWith('image/') &&
+                attachmentPreviews[attachment.clientUploadId] !== undefined ? (
+                  <button
+                    type="button"
+                    className="composer-attachment__thumb"
+                    aria-label={`预览图片附件 ${attachment.filename}`}
+                    title={`预览图片附件 ${attachment.filename}`}
+                    ref={(node) => {
+                      if (node === null) {
+                        thumbnailRefs.current.delete(attachment.clientUploadId);
+                        return;
+                      }
+                      thumbnailRefs.current.set(attachment.clientUploadId, node);
+                    }}
+                    onClick={() => {
+                      lightboxReturnFocusRef.current =
+                        thumbnailRefs.current.get(attachment.clientUploadId) ?? null;
+                      setLightbox({
+                        src: attachmentPreviews[attachment.clientUploadId]!,
+                        filename: attachment.filename
+                      });
+                    }}
+                  >
+                    <img
+                      src={attachmentPreviews[attachment.clientUploadId]}
+                      alt=""
+                      aria-hidden="true"
+                    />
+                  </button>
+                ) : (
+                  <FileText size={12} aria-hidden="true" />
+                )}
                 <span className="composer-attachment__name">{attachment.filename}</span>
                 <span className="composer-ref__tag">
                   {attachment.status === 'ready'
@@ -1198,6 +1605,66 @@ export function ChatComposer({
                   className="composer-ref__remove"
                   aria-label={`移除附件 ${attachment.filename}`}
                   onClick={() => onRemoveAttachment(attachment.clientUploadId)}
+                >
+                  <X size={11} aria-hidden="true" />
+                </button>
+              </li>
+            ))}
+          </ul>
+        ) : null}
+        {pastedBlocks.length > 0 ? (
+          <ul className="composer-paste-blocks" aria-label="粘贴文本块">
+            {pastedBlocks.map((block) => (
+              <li className="composer-paste-block" key={block.id}>
+                <button
+                  type="button"
+                  className="composer-paste-block__body"
+                  aria-label="预览粘贴文本"
+                  title="预览粘贴文本"
+                  ref={(node) => {
+                    if (node === null) {
+                      pasteChipRefs.current.delete(block.id);
+                      return;
+                    }
+                    pasteChipRefs.current.set(block.id, node);
+                  }}
+                  onClick={() => setPreviewBlockId(block.id)}
+                >
+                  <FileText size={12} aria-hidden="true" />
+                  <span>📄 粘贴文本 · {block.lineCount} 行</span>
+                  <small>{block.charCount.toLocaleString('zh-CN')} 字符</small>
+                </button>
+                <button
+                  type="button"
+                  className="composer-paste-block__expand"
+                  aria-label="将粘贴文本展开回输入框"
+                  title="将粘贴文本展开回输入框"
+                  onClick={() => {
+                    const next =
+                      value.trim() === ''
+                        ? block.text
+                        : `${value}\n\n${block.text}`;
+                    onChange(next);
+                    setCursorOffset(next.length);
+                    updatePastedBlocks(
+                      pastedBlocks.filter((entry) => entry.id !== block.id)
+                    );
+                    setHistoryIndex(null);
+                    focusComposerAtEnd(next.length);
+                  }}
+                >
+                  展开回正文
+                </button>
+                <button
+                  type="button"
+                  className="composer-paste-block__remove"
+                  aria-label="移除粘贴文本"
+                  title="移除粘贴文本"
+                  onClick={() =>
+                    updatePastedBlocks(
+                      pastedBlocks.filter((entry) => entry.id !== block.id)
+                    )
+                  }
                 >
                   <X size={11} aria-hidden="true" />
                 </button>
@@ -1604,6 +2071,12 @@ export function ChatComposer({
             if (files.length > 0) {
               event.preventDefault();
               void onFiles(files);
+              return;
+            }
+            const text = event.clipboardData.getData('text/plain');
+            if (text !== '' && largePaste(text)) {
+              event.preventDefault();
+              addPastedBlock(text);
             }
           }}
           onCompositionStart={() => {
@@ -1714,21 +2187,18 @@ export function ChatComposer({
                 </div>
               ) : null}
             </div>
-            {onChangePermissionMode !== undefined && permissionMode !== undefined ? (
-              <PermissionModeMenu
-                value={permissionMode}
-                isOverride={permissionModeIsOverride}
-                supportedModes={permissionSupportedModes}
-                disabled={disabled}
-                disabledReason={permissionDisabledReason}
-                busy={permissionBusy || compacting}
-                externalOpenSignal={permissionOpenSignal}
-                onSelect={onChangePermissionMode}
+            {rolePopover !== null ? (
+              <ComposerRolePopover
+                {...rolePopover}
                 onReturnFocus={() => textareaRef.current?.focus()}
-                buttonClassName="composer-ghost-pill"
               />
             ) : null}
-            {onOpenSettings ? (
+            {modelEffortPopover !== null ? (
+              <ComposerModelEffortPopover
+                {...modelEffortPopover}
+                externalOpenSignal={modelOpenSignal}
+              />
+            ) : onOpenSettings ? (
               <button
                 type="button"
                 className="composer__model-pill composer-ghost-pill"
@@ -1745,6 +2215,42 @@ export function ChatComposer({
                   aria-hidden="true"
                 />
               </button>
+            ) : null}
+            {onChangePermissionMode !== undefined && permissionMode !== undefined ? (
+              <PermissionModeMenu
+                value={permissionMode}
+                isOverride={permissionModeIsOverride}
+                supportedModes={permissionSupportedModes}
+                disabled={disabled}
+                disabledReason={permissionDisabledReason}
+                busy={permissionBusy || compacting}
+                externalOpenSignal={permissionOpenSignal}
+                onSelect={onChangePermissionMode}
+                onReturnFocus={() => textareaRef.current?.focus()}
+                buttonClassName="composer-ghost-pill"
+              />
+            ) : null}
+            {stashable ? (
+              <button
+                type="button"
+                className="composer-pill composer-ghost-pill composer-stash-action"
+                aria-label="暂存当前草稿"
+                title="把当前草稿与引用暂存起来，稍后可恢复"
+                disabled={disabled}
+                onClick={stashCurrentDraft}
+              >
+                <Archive size={13} aria-hidden="true" />
+                暂存
+              </button>
+            ) : null}
+            {stashEntries.length > 0 ? (
+              <ComposerStashMenu
+                entries={stashEntries}
+                disabled={disabled}
+                onRestore={restoreStashedDraft}
+                onDelete={deleteStashedDraft}
+                onReturnFocus={() => textareaRef.current?.focus()}
+              />
             ) : null}
           </div>
           <div className="composer__actions">
@@ -1816,6 +2322,49 @@ export function ChatComposer({
           </div>
         </div>
       </div>
+      {previewBlockId !== null ? (() => {
+        const block = pastedBlocks.find((entry) => entry.id === previewBlockId);
+        if (block === undefined) return null;
+        return (
+          <div
+            className="composer-paste-preview"
+            role="presentation"
+            onMouseDown={(event) => {
+              if (event.target === event.currentTarget) setPreviewBlockId(null);
+            }}
+          >
+            <section
+              className="composer-paste-preview__dialog"
+              role="dialog"
+              aria-modal="true"
+              aria-label="粘贴文本预览"
+            >
+              <header className="composer-paste-preview__head">
+                <strong>粘贴文本 · {block.lineCount} 行</strong>
+                <button
+                  ref={previewCloseRef}
+                  type="button"
+                  className="icon-button"
+                  aria-label="关闭粘贴文本预览"
+                  title="关闭粘贴文本预览"
+                  onClick={() => setPreviewBlockId(null)}
+                >
+                  <X size={16} aria-hidden="true" />
+                </button>
+              </header>
+              <pre>{block.text}</pre>
+            </section>
+          </div>
+        );
+      })() : null}
+      {lightbox !== null ? (
+        <AttachmentLightbox
+          src={lightbox.src}
+          filename={lightbox.filename}
+          onClose={() => setLightbox(null)}
+          returnFocusRef={lightboxReturnFocusRef}
+        />
+      ) : null}
     </div>
   );
 }

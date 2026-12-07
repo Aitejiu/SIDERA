@@ -3,6 +3,7 @@ import { Check, ChevronDown, Lock, Shield, ShieldCheck } from 'lucide-react';
 
 import type { ExecutionPermissionMode, RuntimeInstallation } from './types.js';
 import { useContainedPopoverStyle } from './useContainedPopoverStyle.js';
+import { isTopOverlay, pushOverlay, removeOverlay } from '../../shared/ui/overlayStack.js';
 
 export interface PermissionModeOption {
   readonly mode: ExecutionPermissionMode;
@@ -147,6 +148,7 @@ export function PermissionModeMenu({
   const [open, setOpen] = useState(false);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const menuRef = useRef<HTMLDivElement | null>(null);
+  const tokenRef = useRef<symbol>(Symbol('permission-mode-menu'));
   const lastSignalRef = useRef(externalOpenSignal);
   const popoverStyle = useContainedPopoverStyle(triggerRef, open, 312, 'start');
 
@@ -161,6 +163,7 @@ export function PermissionModeMenu({
 
   useEffect(() => {
     if (!open) return;
+    pushOverlay(tokenRef.current);
     const handlePointerDown = (event: PointerEvent) => {
       const target = event.target as Node | null;
       if (target === null) return;
@@ -171,6 +174,7 @@ export function PermissionModeMenu({
     };
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key !== 'Escape' || event.defaultPrevented) return;
+      if (!isTopOverlay(tokenRef.current)) return;
       event.preventDefault();
       event.stopPropagation();
       setOpen(false);
@@ -179,6 +183,7 @@ export function PermissionModeMenu({
     document.addEventListener('pointerdown', handlePointerDown);
     document.addEventListener('keydown', handleKeyDown, true);
     return () => {
+      removeOverlay(tokenRef.current);
       document.removeEventListener('pointerdown', handlePointerDown);
       document.removeEventListener('keydown', handleKeyDown, true);
     };
@@ -195,7 +200,7 @@ export function PermissionModeMenu({
         type="button"
         className={`composer-pill composer-permission-pill${open ? ' is-open' : ''}${
           value === 'plan' ? ' is-plan' : ''
-        }${buttonClassName ? ` ${buttonClassName}` : ''}`}
+        }${isOverride ? ' is-override' : ''}${buttonClassName ? ` ${buttonClassName}` : ''}`}
         aria-label="权限模式"
         aria-haspopup="menu"
         aria-expanded={open}

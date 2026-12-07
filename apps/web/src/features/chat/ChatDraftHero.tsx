@@ -5,10 +5,13 @@ import type {
   ChatProjectRef,
   ChatSummary,
   ExecutionPermissionMode,
+  ModelSelection,
   ResourceSummary,
   RoleSummary,
   RuntimeConfigSummary,
-  RuntimeInstallation
+  RuntimeInstallation,
+  RuntimeNativeStatus,
+  ThinkingSelection
 } from './types.js';
 import { missingLabel } from '../config/format.js';
 import { ActorAvatar } from '../roles/ActorAvatar.js';
@@ -21,6 +24,7 @@ import {
 } from './PermissionModeMenu.js';
 import { WorkspaceDirectoryPicker } from './WorkspaceDirectoryPicker.js';
 import { ChatComposer } from './ChatComposer.js';
+import { useFileDropZone, FileDropOverlay } from './FileDropOverlay.js';
 import {
   clearChatDraft,
   clearNewChatDraftMeta,
@@ -31,7 +35,8 @@ import {
   subscribeChatDraft,
   updateChatDraft,
   type ChatDraftAttachment,
-  type ChatNewDraftMeta
+  type ChatNewDraftMeta,
+  type ChatPastedTextBlock
 } from './draft.js';
 import {
   deleteAttachmentBlob,
@@ -54,6 +59,7 @@ export interface ChatDraftHeroProps {
   readonly configs?: readonly RuntimeConfigSummary[];
   readonly runtimes?: readonly RuntimeInstallation[];
   readonly resources?: readonly ResourceSummary[];
+  readonly runtimeStatuses?: Readonly<Record<string, RuntimeNativeStatus>>;
   readonly initialRoleId?: string;
   readonly initialDirectory?: string;
   readonly focusNonce?: number;
@@ -133,6 +139,7 @@ export function ChatDraftHero({
   configs = [],
   runtimes = [],
   resources = [],
+  runtimeStatuses = {},
   initialRoleId,
   initialDirectory,
   focusNonce,
@@ -169,6 +176,12 @@ export function ChatDraftHero({
   const [permissionOverride, setPermissionOverride] = useState<ExecutionPermissionMode | null>(
     storedMeta.permissionMode ?? null
   );
+  const [modelOverride, setModelOverride] = useState<ModelSelection | undefined>(
+    storedMeta.model
+  );
+  const [thinkingOverride, setThinkingOverride] = useState<ThinkingSelection | undefined>(
+    storedMeta.thinking
+  );
   const [draftText, setDraftText] = useState(() => loadChatDraft(NEW_CHAT_DRAFT_KEY).text);
   const [draftRefs, setDraftRefs] = useState<readonly ChatProjectRef[]>(
     () => loadChatDraft(NEW_CHAT_DRAFT_KEY).projectRefs
@@ -176,6 +189,9 @@ export function ChatDraftHero({
   const [draftAttachments, setDraftAttachments] = useState<readonly ChatDraftAttachment[]>(
     () => loadChatDraft(NEW_CHAT_DRAFT_KEY).attachments
   );
+  const [draftPastedBlocks, setDraftPastedBlocks] = useState<
+    readonly ChatPastedTextBlock[]
+  >(() => loadChatDraft(NEW_CHAT_DRAFT_KEY).pastedBlocks ?? []);
   const [draftUnsaved, setDraftUnsaved] = useState(
     () => !isChatDraftPersisted(NEW_CHAT_DRAFT_KEY)
   );
@@ -201,6 +217,7 @@ export function ChatDraftHero({
       setDraftText(draft.text);
       setDraftRefs(draft.projectRefs);
       setDraftAttachments(draft.attachments);
+      setDraftPastedBlocks(draft.pastedBlocks ?? []);
       setDraftUnsaved(!isChatDraftPersisted(NEW_CHAT_DRAFT_KEY));
     };
     return subscribeChatDraft(listener);
@@ -275,11 +292,18 @@ export function ChatDraftHero({
     selectedRole?.permissionMode ?? 'full-access';
   const effectivePermissionMode: ExecutionPermissionMode =
     permissionOverride ?? roleDefaultPermissionMode;
-  const effectiveModel = selectedRole?.model ?? selectedConfig?.model ?? selectedConfig?.nativeDefaults?.model;
-  const effectiveThinking =
+  const roleDefaultModel =
+    selectedRole?.model ?? selectedConfig?.model ?? selectedConfig?.nativeDefaults?.model;
+  const roleDefaultThinking =
     selectedRole?.thinking?.variant ??
     selectedConfig?.thinking?.variant ??
     selectedConfig?.nativeDefaults?.thinking?.variant;
+  const effectiveModel = modelOverride ?? roleDefaultModel;
+  const effectiveThinking = thinkingOverride?.variant ?? roleDefaultThinking;
+  const nativeModels =
+    selectedRuntime === undefined
+      ? []
+      : runtimeStatuses[selectedRuntime.runtimeId]?.models ?? [];
   const runtimeName = selectedRuntime
     ? runtimeDisplayName(selectedRuntime.kind, selectedRuntime.brand)
     : selectedConfig?.name;
@@ -389,6 +413,67 @@ export function ChatDraftHero({
     setDraftRefs(stored.projectRefs);
     setDraftUnsaved(!isChatDraftPersisted(NEW_CHAT_DRAFT_KEY));
   };
+
+  const updateDraftPastedBlocks = (blocks: readonly ChatPastedTextBlock[]) => {
+    const stored = updateChatDraft(
+      NEW_CHAT_DRAFT_KEY,
+      draftText,
+      draftRefs,
+      0,
+      draftAttachments,
+      undefined,
+      blocks
+    );
+    setDraftPastedBlocks(stored.pastedBlocks ?? []);
+    setDraftUnsaved(!isChatDraftPersisted(NEW_CHAT_DRAFT_KEY));
+  };
+
+  const applyModelEffort = (patch: {
+    readonly model?: ModelSelection | null;
+    readonly thinking?: ThinkingSelection | null;
+  }) => {
+    const nextModel =
+      patch.model === undefined ? modelOverride : patch.model ?? undefined;
+    const roleModelForTarget = roleDefaultModel;
+    const targetModel = nextModel ?? roleModelForTarget;
+    const targetNative =
+      targetModel === undefined
+        ? undefined
+        : nativeModels.find(
+            (model) =>
+              model.providerId === targetModel.providerId &&
+              model.modelId === targetModel.modelId
+          );
+    let nextThinking: ThinkingSelection | undefined =
+      patch.thinking === undefined
+        ? thinkingOverride
+        : patch.thinking ?? undefined;
+    if (patch.model !== undefined && nextThinking !== undefined) {
+      const supported = new Set(targetNative?.efforts ?? []);
+      if (targetNative?.defaultEffort !== undefined) supported.add(targetNative.defaultEffort);
+      if (!supported.has(nextThinking.variant)) {
+        nextThinking =
+          targetNative?.defaultEffort !== undefined
+            ? { variant: targetNative.defaultEffort }
+            : undefined;
+      }
+    }
+    setModelOverride(nextModel);
+    setThinkingOverride(nextThinking);
+    const current = loadNewChatDraftMeta();
+    const nextMeta: ChatNewDraftMeta = { ...current };
+    if (patch.model !== undefined) {
+      if (patch.model === null) delete (nextMeta as { model?: ModelSelection }).model;
+      else (nextMeta as { model?: ModelSelection }).model = patch.model;
+    }
+    if (nextThinking === undefined) {
+      delete (nextMeta as { thinking?: ThinkingSelection }).thinking;
+    } else {
+      (nextMeta as { thinking?: ThinkingSelection }).thinking = nextThinking;
+    }
+    saveNewChatDraftMeta(nextMeta);
+  };
+
 
   const storeAttachments = (next: readonly ChatDraftAttachment[]) => {
     const stored = updateChatDraft(
@@ -504,13 +589,19 @@ export function ChatDraftHero({
     await checkAttachment(attachment);
   };
 
+  const fileDrop = useFileDropZone(!sending, addFiles);
+
   const selectRole = (nextRoleId: string) => {
     appliedInitialRoleIdRef.current = initialRoleId;
     setRoleId(nextRoleId);
     setPermissionOverride(null);
+    setModelOverride(undefined);
+    setThinkingOverride(undefined);
     const current = loadNewChatDraftMeta();
     const next: ChatNewDraftMeta = { ...current, roleId: nextRoleId };
     delete (next as { permissionMode?: ExecutionPermissionMode }).permissionMode;
+    delete (next as { model?: ModelSelection }).model;
+    delete (next as { thinking?: ThinkingSelection }).thinking;
     saveNewChatDraftMeta(next);
     setRolePickerOpen(false);
   };
@@ -614,6 +705,10 @@ export function ChatDraftHero({
       }
       clearChatDraft(NEW_CHAT_DRAFT_KEY);
       clearNewChatDraftMeta();
+      setDraftText('');
+      setDraftRefs([]);
+      setDraftAttachments([]);
+      setDraftPastedBlocks([]);
       for (const attachment of attachments) {
         await deleteAttachmentBlob(NEW_CHAT_DRAFT_KEY, attachment.clientUploadId);
       }
@@ -632,7 +727,7 @@ export function ChatDraftHero({
             }
           : { ...attachment, status: 'ready' as const, attachmentId, error: undefined };
       });
-      updateChatDraft(chatId, text, refs, 0, migrated);
+      updateChatDraft(chatId, text, refs, 0, migrated, undefined, draftPastedBlocks);
       for (const attachment of attachments) {
         if (uploaded.has(attachment.clientUploadId)) {
           await deleteAttachmentBlob(NEW_CHAT_DRAFT_KEY, attachment.clientUploadId);
@@ -706,7 +801,13 @@ export function ChatDraftHero({
   }
 
   return (
-    <section ref={heroRef} className="chat-draft-hero" aria-labelledby="chat-draft-heading">
+    <section
+      ref={heroRef}
+      className="chat-draft-hero"
+      aria-labelledby="chat-draft-heading"
+      {...fileDrop.handlers}
+    >
+      {fileDrop.active ? <FileDropOverlay /> : null}
       <div className="chat-draft-hero__stage">
         {blockedRole !== undefined ? (
           <div className="notice notice-warn chat-draft-hero__blocked" role="status">
@@ -891,6 +992,36 @@ export function ChatDraftHero({
           mountedSkills={[]}
           mountedSkillsReady
           mentionCandidates={undefined}
+          rolePopover={{
+            mode: 'draft',
+            currentRole: selectedRole,
+            roles: available,
+            configs,
+            runtimes,
+            disabled: sending,
+            onSelectDraftRole: selectRole,
+            onReturnFocus: () => composerRef.current?.focus()
+          }}
+          modelEffortPopover={{
+            summaryLabel: `${modelLabel} · ${thinkingLabel}`,
+            summaryTitle: `${runtimeName ?? '未绑定运行时'} · ${modelLabel} · ${thinkingLabel}`,
+            nativeModels,
+            currentModel: modelOverride,
+            currentThinking: thinkingOverride,
+            roleModel: roleDefaultModel,
+            roleThinking:
+              roleDefaultThinking === undefined
+                ? undefined
+                : { variant: roleDefaultThinking },
+            busy: sending,
+            disabled: sending,
+            onApply: applyModelEffort,
+            onReturnFocus: () => composerRef.current?.focus()
+          }}
+          pastedBlocks={draftPastedBlocks}
+          onPastedBlocksChange={updateDraftPastedBlocks}
+          draftStorageChatId={NEW_CHAT_DRAFT_KEY}
+          globalInputEnabled={!sending}
           modelSummaryLabel={`${modelLabel} · ${thinkingLabel}`}
           modelSummaryTitle={`${runtimeName ?? '未绑定运行时'} · ${modelLabel} · ${thinkingLabel}`}
           contextUsage={null}

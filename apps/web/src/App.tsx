@@ -2131,6 +2131,7 @@ export function App() {
           configs={configs}
           runtimes={runtimes}
           resources={resources}
+          runtimeStatuses={runtimeStatuses}
           initialRoleId={route.roleId}
           initialDirectory={route.directory}
           focusNonce={draftFocusNonce}
