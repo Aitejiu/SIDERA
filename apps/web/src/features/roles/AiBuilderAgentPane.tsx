@@ -64,9 +64,15 @@ export function AiBuilderAgentPane({
   const nativeSessionRef = useRef<{ runtimeId: string; sessionId: string } | null>(null);
   const requestedStatusRef = useRef<Set<string>>(new Set());
   const messageCounter = useRef(0);
+  const messagesContainerRef = useRef<HTMLDivElement>(null);
 
   const draftRef = useRef(draft);
   draftRef.current = draft;
+
+  useEffect(() => {
+    const container = messagesContainerRef.current;
+    if (container !== null) container.scrollTop = container.scrollHeight;
+  }, [messages]);
 
   const chooseDefaultBuilder = useCallback(() => {
     if (builders.length === 0) return;
@@ -368,7 +374,7 @@ export function AiBuilderAgentPane({
           </span>
         </header>
 
-        <div className="ai-builder__messages">
+        <div className="ai-builder__messages" ref={messagesContainerRef}>
           {messages.length === 0 ? (
             <div className="ai-builder__welcome">
               <Sparkles size={18} aria-hidden="true" />

@@ -1030,7 +1030,7 @@ describe('RUX-4B Agent UX Redesign', () => {
       expect(window.location.pathname).toBe(`/roles/${createdRole.roleId}`)
     );
     expect(await screen.findByRole('heading', { name: '建聊失败回退助手' })).toBeVisible();
-    expect(screen.queryByRole('heading', { name: '选择一个角色' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('heading', { name: '选择一个智能体' })).not.toBeInTheDocument();
     const alert = await screen.findByRole('alert');
     expect(alert).toHaveTextContent(/智能体已创建，但自动开始对话失败：服务暂时不可用/);
     await user.click(within(alert).getByRole('button', { name: '关闭' }));

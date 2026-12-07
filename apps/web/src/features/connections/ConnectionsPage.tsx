@@ -279,7 +279,7 @@ export function ConnectionsPage({
         title="连接与凭据"
         {...(view === 'credentials' ? { count: credentials.length } : {})}
         description={view === 'memory'
-          ? '托管记忆连接与角色绑定入口；此页只读取/创建/归档连接，不启动引擎或读取正文。'
+          ? '托管记忆连接与智能体绑定入口；此页只读取/创建/归档连接，不启动引擎或读取正文。'
           : view === 'mcp'
             ? '管理共享 MCP 服务定义；支持表单 / JSON 双模编辑、批量预览与当场测试连接，不启动或执行工具。'
             : '管理独立供应商 API Key 或 MCP 专属密钥；本机 CLI 已在终端登录的账号无需在此重复录入。'}
@@ -470,7 +470,7 @@ export function ConnectionsPage({
                     ) : referenceCount === 0 ? (
                       <span className="config-muted">未被引用</span>
                     ) : (
-                      <span title={`${usage.used.length} 个运行配置 · ${mcpRefs} 个 MCP 服务`}>
+                      <span title={`${usage.used.length} 个智能体环境 · ${mcpRefs} 个 MCP 服务`}>
                         {referenceCount} 处引用
                       </span>
                     )}
@@ -742,7 +742,7 @@ function CreateCredentialDialog({
                 ? '留空时作为通用密钥，所有模型供应商下均可见；指定后在新建智能体时按所选供应商自动过滤。'
                 : compatibleBrands.length > 0
                   ? `本机已安装且兼容该供应商的 CLI：${compatibleBrands.map((b) => b.displayName).join('、')}。`
-                  : '选定供应商后，将在新建智能体与角色配置中按该供应商自动匹配。'}
+                  : '选定供应商后，将在新建与配置智能体时按该供应商自动匹配。'}
             </small>
           </label>
         ) : null}
@@ -816,7 +816,7 @@ function RotateCredentialDialog({
   return (
     <Dialog
       title="轮换密钥"
-      description="只替换这个密钥引用的 Secret，不改变别名、来源或运行配置引用。"
+      description="只替换这个密钥引用的 Secret，不改变别名、来源或已有智能体关联。"
       onClose={close}
       busy={busy}
       fallbackFocus={fallbackFocus}
@@ -896,7 +896,7 @@ function RevokeCredentialDialog({
   return (
     <Dialog
       title="吊销密钥"
-      description="吊销会从本机密钥存储删除该引用的 Secret；角色/运行配置中的引用不会被自动替换。"
+      description="吊销会从本机密钥存储移除该密钥内容；已关联智能体或 MCP 服务中的引用不会自动替换。"
       onClose={onClose}
       busy={busy}
       fallbackFocus={fallbackFocus}

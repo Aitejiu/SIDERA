@@ -2569,15 +2569,22 @@
 @media (max-width: 820px) {
   .runtimes-studio {
     grid-template-columns: 1fr;
+    grid-template-rows: auto auto;
+    align-content: start;
     overflow-y: auto;
   }
   .runtimes-rail {
     border-right: 0;
     border-bottom: 1px solid var(--line);
     max-height: none;
+    min-height: auto;
   }
   .runtimes-rail__list {
     flex: 0 0 auto;
+    overflow: visible;
+  }
+  .runtimes-stage {
+    min-height: auto;
     overflow: visible;
   }
   .usage-row__top,
@@ -4239,7 +4246,7 @@
 /* Compact 5-item Navigation Strip */
 .workbench-nav {
   display: grid;
-  grid-template-columns: repeat(5, minmax(0, 1fr));
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 2px;
   flex: 0 0 auto;
   padding: 6px;
@@ -4253,8 +4260,8 @@
   justify-content: center;
   gap: 3px;
   min-width: 0;
-  min-height: 42px;
-  padding: 5px 1px;
+  min-height: 40px;
+  padding: 4px 2px;
   border: 1px solid transparent;
   border-radius: var(--radius-md);
   background: transparent;

@@ -431,7 +431,7 @@ describe('DSX-2 global collapsible sidebar, chat mini-rails & non-chat isolation
     // Role with 0 active chats opens NewChat pre-selecting that role
     const claudeMiniBtn = within(leftMiniRail).getByRole('button', { name: '独立审校员（0 个对话）' });
     await user.click(claudeMiniBtn);
-    await screen.findByRole('heading', { name: '选择一个角色' });
+    await screen.findByRole('heading', { name: '选择一个智能体' });
     expect(screen.getByRole('radio', { name: /独立审校员/ })).toHaveAttribute('aria-checked', 'true');
   });
 });

@@ -691,7 +691,7 @@ export function RuntimeWorkspacePane({
           <div className="editorial-sheet__header">
             <div>
               <h2>使用此运行环境的智能体</h2>
-              <p>按绑定的运行配置解析到同一 CLI 品牌；不会隐式改动已有智能体绑定。</p>
+              <p>汇总当前使用该 CLI 运行环境的智能体；检查账号或调整默认版本不会隐式改动已有智能体设置。</p>
             </div>
             {onCreateAgentForRuntime ? (
               <button

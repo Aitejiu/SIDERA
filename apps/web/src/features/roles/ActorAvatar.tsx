@@ -69,9 +69,11 @@ export function resolveActorAvatar(avatar: string | undefined, name: string): Re
     if (trimmed.startsWith('emoji:')) {
       const [, rawEmoji, rawTone] = trimmed.split(':');
       const emoji = rawEmoji?.trim() ?? '';
-      if (emoji !== '') {
-        return { emoji, initial: initialOf(name), tone: isTone(rawTone) ? rawTone : tone };
-      }
+      return {
+        emoji: emoji === '' ? null : emoji,
+        initial: initialOf(name),
+        tone: isTone(rawTone) ? rawTone : tone
+      };
     } else if (Array.from(trimmed).length <= 4) {
       return { emoji: trimmed, initial: initialOf(name), tone };
     }
@@ -213,7 +215,7 @@ export function AvatarPickerPopover({
                   onClick={() => {
                     onChange(
                       resolved.emoji === null
-                        ? `emoji:${initialOf(name)}:${tone.id}`
+                        ? `emoji::${tone.id}`
                         : avatarValue(resolved.emoji, tone.id)
                     );
                   }}

@@ -625,7 +625,7 @@ describe('memory connection Web surface', () => {
       />
     );
     await user.click(screen.getByRole('tab', { name: '记忆连接' }));
-    expect(await screen.findByText('角色绑定未核验')).toBeVisible();
+    expect(await screen.findByText('智能体绑定未核验')).toBeVisible();
   });
 
   it('keeps role ownership unavailable until the role list is verified', async () => {
@@ -645,7 +645,7 @@ describe('memory connection Web surface', () => {
     await user.click(screen.getByRole('tab', { name: '记忆连接' }));
     await user.click(await screen.findByRole('button', { name: '新建记忆连接' }));
     expect(screen.getByLabelText('记忆连接所有权')).toBeDisabled();
-    expect(screen.getByText('正在读取角色列表，暂只能创建共享连接。')).toBeVisible();
+    expect(screen.getByText('正在读取智能体列表，暂只能创建共享连接。')).toBeVisible();
   });
 
   it('shows loading and retry states from the memory endpoint independently of credentials', async () => {

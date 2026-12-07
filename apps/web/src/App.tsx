@@ -391,6 +391,7 @@ export function App() {
 
   const [tabs, setTabs] = useState<ObjectTabsState>(loadTabs);
   const [route, setRoute] = useState<Route>(readRoute);
+  const lastSkillsUrlRef = useRef('/skills');
   const [newChatOpen, setNewChatOpen] = useState(false);
   const [presetCreateRuntimeId, setPresetCreateRuntimeId] = useState<string | null>(null);
   const [newChatRoleId, setNewChatRoleId] = useState<string | undefined>(undefined);
@@ -2280,7 +2281,10 @@ export function App() {
             loading={loadingResources}
             error={resourcesError}
             onRetry={() => void refreshResources()}
-            onOpenSkill={(resourceId) => openObject('skill', resourceId)}
+            onOpenSkill={(resourceId) => {
+              lastSkillsUrlRef.current = `${window.location.pathname}${window.location.search}`;
+              openObject('skill', resourceId);
+            }}
             onChanged={handleResourcesChanged}
           />
         );
@@ -2291,7 +2295,7 @@ export function App() {
             key={skillId}
             skillId={skillId}
             roles={roles}
-            onBack={handleOpenSkills}
+            onBack={() => go(lastSkillsUrlRef.current, { kind: 'skills' })}
             onChanged={handleResourcesChanged}
             onObjectTitle={renameSkillTitle}
           />

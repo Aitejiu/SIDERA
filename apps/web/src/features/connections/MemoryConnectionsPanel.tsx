@@ -291,7 +291,7 @@ function ownershipLabel(connection: MemoryConnectionSummary, roles: readonly Rol
   const ownership = connection.ownership;
   if (ownership.kind !== 'role') return '共享';
   const role = roles.find((item) => item.roleId === ownership.roleId);
-  return `角色：${role?.name ?? ownership.roleId.slice(0, 8)}`;
+  return `智能体：${role?.name ?? ownership.roleId.slice(0, 8)}`;
 }
 function roleBindings(
   connection: MemoryConnectionSummary,
@@ -299,9 +299,9 @@ function roleBindings(
   rolesLoading: boolean,
   rolesError: string | null | undefined
 ): string {
-  if (rolesError) return '角色绑定未核验';
-  if (rolesLoading) return '角色绑定读取中';
-  if (roles === undefined) return '角色绑定未核验';
+  if (rolesError) return '智能体绑定未核验';
+  if (rolesLoading) return '智能体绑定读取中';
+  if (roles === undefined) return '智能体绑定未核验';
   const count = roles.filter((role) => role.resources.some((ref) => ref.resourceId === connection.connectionId)).length;
   return count === 0 ? '未绑定智能体' : `${count} 个智能体绑定`;
 }
@@ -567,7 +567,7 @@ export function MemoryConnectionsPanel({
         ) : (
           <EmptyState
             title="还没有记忆连接"
-            description="创建后它是一个普通 MCP 连接；角色仍需显式绑定，保存不会启动引擎。"
+            description="创建后它是一个普通 MCP 连接；智能体仍需显式挂载，保存不会启动引擎。"
             action={
               <button type="button" className="primary-button" onClick={() => setDialog({ kind: 'create' })}>
                 <Plus size={14} aria-hidden="true" />
@@ -639,7 +639,7 @@ export function MemoryConnectionsPanel({
 
       <p className="config-footnote">
         <Brain size={13} aria-hidden="true" />
-        「可用」只表示本机引擎、定义和数据文件已就绪，不代表进程已连接或正文已核验。归档与解除角色绑定不会删除数据文件。
+        「可用」只表示本机引擎、定义和数据文件已就绪，不代表进程已连接或正文已核验。归档与解除智能体绑定不会删除数据文件。
       </p>
 
       {dialog?.kind === 'create' ? (
@@ -852,12 +852,12 @@ function CreateMemoryDialog({
           </select>
           <small>
             {rolesLoading
-              ? '正在读取角色列表，暂只能创建共享连接。'
+              ? '正在读取智能体列表，暂只能创建共享连接。'
               : rolesError
-                ? '角色列表未核验，暂只能创建共享连接。'
+                ? '智能体列表未核验，暂只能创建共享连接。'
                 : roles === undefined
-                  ? '角色列表未提供，暂只能创建共享连接。'
-                  : '共享表示可由多个角色显式绑定；角色专属只允许该角色绑定。'}
+                  ? '智能体列表未提供，暂只能创建共享连接。'
+                  : '共享表示可由多个智能体显式挂载；智能体专属仅允许该智能体绑定。'}
           </small>
         </label>
         <div className="config-facts config-facts--inline config-facts--pair">
@@ -928,7 +928,7 @@ function ArchiveMemoryDialog({
       title={unknown ? '核对归档结果' : '归档记忆连接'}
       description={unknown
         ? `「${connection.name}」的上次归档结果未确认；连接已锁定，不会自动重发。`
-        : `将归档「${connection.name}」。数据文件和已有角色绑定历史不会删除；本版本不提供恢复或永久删除。`}
+        : `将归档「${connection.name}」。数据文件和已有智能体绑定历史不会删除；本版本不提供恢复或永久删除。`}
       onClose={onClose}
       busy={busy}
       fallbackFocus={fallbackFocus}

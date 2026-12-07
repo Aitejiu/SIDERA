@@ -413,6 +413,7 @@ export function McpServerDialog({
         })
         .then((parsed) => {
           if (requestId !== previewRequest.current) return;
+          setError(null);
           if (editing && parsed.servers.length !== 1) {
             setJsonPreview(null);
             setJsonServers(null);
@@ -697,6 +698,7 @@ export function McpServerDialog({
       }));
       setJsonServers(servers);
       setJsonPreview(servers.length > 1 ? servers : null);
+      setError(null);
       setName(parsed.servers[0]!.name);
       setForm(formFromDefinition(parsed.servers[0]!.definition));
       setTab('form');
@@ -704,7 +706,8 @@ export function McpServerDialog({
         setNotice(`已解析 ${parsed.servers.length} 个 MCP server；保存时会全部创建并挂载。`);
       }
     } catch (parseError) {
-      setError(jsonErrorMessage(parseError));
+      setError(null);
+      setJsonPreviewError(jsonErrorMessage(parseError));
     }
   };
 
@@ -874,6 +877,8 @@ export function McpServerDialog({
                 setJsonPreview(null);
                 setJsonPreviewError(null);
                 setJsonProbeResults({});
+                setError(null);
+                setNotice(null);
               }}
             />
           </label>

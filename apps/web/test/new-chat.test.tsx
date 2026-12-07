@@ -20,10 +20,10 @@ const props = {
 describe('new chat role states', () => {
   it('distinguishes loading from completed success with no roles', () => {
     const { rerender } = render(<NewChat {...props} loading error={null} />);
-    expect(screen.getByText('正在读取角色…')).toBeVisible();
+    expect(screen.getByText('正在读取智能体…')).toBeVisible();
     rerender(<NewChat {...props} loading={false} error={null} />);
-    expect(screen.queryByText('正在读取角色…')).not.toBeInTheDocument();
-    expect(screen.getByText('没有可用角色。')).toBeVisible();
+    expect(screen.queryByText('正在读取智能体…')).not.toBeInTheDocument();
+    expect(screen.getByText('没有可用智能体。')).toBeVisible();
   });
 
   it('does not offer incomplete or archived roles and disables creation', () => {
@@ -42,7 +42,7 @@ describe('new chat role states', () => {
       runnable: false
     };
     render(<NewChat {...props} roles={[incomplete]} loading={false} error={null} />);
-    expect(screen.getByText('没有可用角色。')).toBeVisible();
+    expect(screen.getByText('没有可用智能体。')).toBeVisible();
     expect(screen.getByRole('button', { name: '创建聊天' })).toBeDisabled();
   });
 
@@ -90,6 +90,6 @@ describe('new chat role states', () => {
   it('shows the role service error instead of the empty-role state', () => {
     render(<NewChat {...props} loading={false} error="角色服务不可达" />);
     expect(screen.getByRole('alert')).toHaveTextContent('角色服务不可达');
-    expect(screen.queryByText('没有可用角色。')).not.toBeInTheDocument();
+    expect(screen.queryByText('没有可用智能体。')).not.toBeInTheDocument();
   });
 });

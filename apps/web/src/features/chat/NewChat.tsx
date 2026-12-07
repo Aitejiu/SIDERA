@@ -122,11 +122,11 @@ export function NewChat({
       <div className="new-chat__card">
         <header>
           <p className="overline">新聊天</p>
-          <h2 id="new-chat-heading">选择一个角色</h2>
-          <p>创建聊天不会启动模型，也不会发送第一条消息。你可以先确认角色和项目目录。</p>
+          <h2 id="new-chat-heading">选择一个智能体</h2>
+          <p>创建聊天不会启动模型，也不会发送第一条消息。你可以先确认智能体和项目目录。</p>
         </header>
 
-        {loading ? <p className="muted">正在读取角色…</p> : null}
+        {loading ? <p className="muted">正在读取智能体…</p> : null}
         {error ? (
           <div className="notice notice-error" role="alert">
             <AlertCircle size={16} aria-hidden="true" />
@@ -136,8 +136,8 @@ export function NewChat({
 
         {!loading && !error && available.length === 0 ? (
           <div className="notice">
-            <strong>没有可用角色。</strong>
-            <p>角色尚未配置、被归档或缺少运行时配置。可先到“智能体”目录补齐运行配置。</p>
+            <strong>没有可用智能体。</strong>
+            <p>智能体尚未创建、已归档或运行环境未就绪。可先前往「智能体」页面检查配置。</p>
           </div>
         ) : null}
 
@@ -146,18 +146,18 @@ export function NewChat({
             <strong>「{blockedRole.name || blockedRole.roleId}」暂时不能开始聊天。</strong>
             <p>
               {blockedRole.archived
-                ? '该角色已归档。'
+                ? '该智能体已归档。'
                 : `配置不完整：${[
                     ...new Set(
                       blockedRole.missing.map((missing) => missingLabel(missing, resources))
                     )
-                  ].join('、') || '未提供原因'}。请先在角色设置中补齐并保存。`}
+                  ].join('、') || '未提供原因'}。请先在智能体设置中补齐并保存。`}
             </p>
           </div>
         ) : null}
 
         {available.length > 0 ? (
-          <div className="role-picker" role="radiogroup" aria-label="选择角色">
+          <div className="role-picker" role="radiogroup" aria-label="选择智能体">
             {available.map((role) => {
               const selected = role.roleId === roleId;
               const config = configs.find((item) => item.runtimeConfigId === role.runtimeConfigId);
@@ -184,7 +184,7 @@ export function NewChat({
                   <ActorAvatar name={role.name} avatar={role.avatar} size={34} />
                   <span className="role-option__body">
                     <strong>{role.name}</strong>
-                    <span>{role.description || '未提供角色说明'}</span>
+                    <span>{role.description || '未提供智能体说明'}</span>
                     <small className="role-option__runtime-meta">
                       {runtime ? (
                         <RuntimeBrandIcon kind={runtime.kind} brand={runtime.brand} size={14} />

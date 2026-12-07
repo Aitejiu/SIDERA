@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Archive,
   Boxes,
@@ -73,6 +73,27 @@ function clickableTarget(target: EventTarget | null): boolean {
   );
 }
 
+function readSkillsUrlState(): { readonly search: string; readonly scope: 'current' | 'archived' } {
+  if (window.location.pathname !== '/skills') {
+    return { search: '', scope: 'current' };
+  }
+  const params = new URLSearchParams(window.location.search);
+  return {
+    search: params.get('q') ?? '',
+    scope: params.get('scope') === 'archived' ? 'archived' : 'current'
+  };
+}
+
+function skillsUrlFor(scope: 'current' | 'archived', search: string): string {
+  const params = new URLSearchParams(window.location.search);
+  if (scope === 'archived') params.set('scope', 'archived');
+  else params.delete('scope');
+  if (search.trim() === '') params.delete('q');
+  else params.set('q', search);
+  const query = params.toString();
+  return query === '' ? '/skills' : `/skills?${query}`;
+}
+
 export function SkillsPage({
   resources,
   roles,
@@ -82,8 +103,8 @@ export function SkillsPage({
   onOpenSkill,
   onChanged
 }: SkillsPageProps) {
-  const [search, setSearch] = useState('');
-  const [scope, setScope] = useState<'current' | 'archived'>('current');
+  const [search, setSearch] = useState(() => readSkillsUrlState().search);
+  const [scope, setScope] = useState<'current' | 'archived'>(() => readSkillsUrlState().scope);
   const [createOpen, setCreateOpen] = useState(false);
   const [importOpen, setImportOpen] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
@@ -118,6 +139,36 @@ export function SkillsPage({
     () => scoped.filter((skill) => selected.has(skill.resourceId)),
     [scoped, selected]
   );
+  const scopeRef = useRef(scope);
+  scopeRef.current = scope;
+
+  useEffect(() => {
+    if (window.location.pathname !== '/skills') return;
+    const next = skillsUrlFor(scope, search);
+    const current = `${window.location.pathname}${window.location.search}`;
+    if (next !== current) {
+      window.history.replaceState(window.history.state, '', next);
+    }
+  }, [scope, search]);
+
+  useEffect(() => {
+    const sync = () => {
+      if (window.location.pathname !== '/skills') return;
+      const next = readSkillsUrlState();
+      if (scopeRef.current !== next.scope) {
+        setSelected(new Set());
+        scopeRef.current = next.scope;
+      }
+      setScope(next.scope);
+      setSearch(next.search);
+    };
+    window.addEventListener('popstate', sync);
+    window.addEventListener('workbench:navigate', sync);
+    return () => {
+      window.removeEventListener('popstate', sync);
+      window.removeEventListener('workbench:navigate', sync);
+    };
+  }, []);
 
   useEffect(() => {
     let active = true;
