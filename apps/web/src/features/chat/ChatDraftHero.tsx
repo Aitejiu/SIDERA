@@ -181,23 +181,6 @@ export function ChatDraftHero({
   }, []);
 
   useEffect(() => {
-    if (autoFocusedRef.current) return;
-    const composerDisabled = sending || loading || roleId === '' || available.length === 0;
-    if (composerDisabled || rolePickerOpen) return;
-    const active = document.activeElement;
-    const canAutoFocus =
-      active === null || active === document.body || active === document.documentElement;
-    if (!canAutoFocus) return;
-    const frame = window.requestAnimationFrame(() => {
-      const composer = composerRef.current;
-      if (composer === null || composer.disabled) return;
-      composer.focus();
-      if (document.activeElement === composer) autoFocusedRef.current = true;
-    });
-    return () => window.cancelAnimationFrame(frame);
-  }, [available.length, loading, roleId, rolePickerOpen, sending]);
-
-  useEffect(() => {
     const initialRoleChanged = previousInitialRoleIdRef.current !== initialRoleId;
     previousInitialRoleIdRef.current = initialRoleId;
     if (initialRoleChanged) autoFocusedRef.current = false;
@@ -317,6 +300,35 @@ export function ChatDraftHero({
       saveNewChatDraftMeta({ ...current, directory: initialDirectory });
     }
   }, [initialDirectory]);
+
+  useEffect(() => {
+    if (composerRef.current !== null && document.activeElement === composerRef.current) {
+      autoFocusedRef.current = true;
+    }
+    if (autoFocusedRef.current) return;
+    const composerDisabled = sending || loading || roleId === '' || available.length === 0;
+    if (composerDisabled || rolePickerOpen) return;
+    const active = document.activeElement;
+    const canAutoFocus =
+      active === null || active === document.body || active === document.documentElement;
+    if (!canAutoFocus) return;
+    const frame = window.requestAnimationFrame(() => {
+      const composer = composerRef.current;
+      if (composer === null || composer.disabled) return;
+      composer.focus();
+      if (document.activeElement === composer) autoFocusedRef.current = true;
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [
+    available.length,
+    directory,
+    initialDirectory,
+    initialRoleId,
+    loading,
+    roleId,
+    rolePickerOpen,
+    sending
+  ]);
 
   const updateDraftText = (value: string) => {
     const stored = updateChatDraft(

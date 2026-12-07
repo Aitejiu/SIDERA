@@ -15,7 +15,7 @@ function readings(): Map<string, readonly string[]> {
     }
   }
   for (const [char, options] of Object.entries(PINYIN_POLYPHONES)) {
-    map.set(char, options);
+    map.set(char, [...new Set(options)]);
   }
   readingsByChar = map;
   return map;
@@ -51,9 +51,15 @@ function tokenize(text: string): Array<readonly string[]> {
  * polyphonic character's readings.
  */
 function matchOptions(tokens: readonly (readonly string[])[], query: string): boolean {
+  const failed = new Set<number>();
   const match = (index: number, offset: number): boolean => {
+    const stateKey = index * (query.length + 1) + offset;
+    if (failed.has(stateKey)) return false;
     if (offset >= query.length) return true;
-    if (index >= tokens.length) return false;
+    if (index >= tokens.length) {
+      failed.add(stateKey);
+      return false;
+    }
     for (const syllable of tokens[index]!) {
       for (let length = syllable.length; length >= 1; length -= 1) {
         if (offset + length > query.length) continue;
@@ -62,6 +68,7 @@ function matchOptions(tokens: readonly (readonly string[])[], query: string): bo
         }
       }
     }
+    failed.add(stateKey);
     return false;
   };
   return match(0, 0);

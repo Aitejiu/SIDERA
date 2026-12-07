@@ -10,6 +10,7 @@ import { WorkbenchSidebar } from '../src/app/WorkbenchSidebar.js';
 import { CommandPalette } from '../src/shared/ui/CommandPalette.js';
 import { InlineTitleInput } from '../src/shared/ui/InlineTitleInput.js';
 import { matchesPinyin, pinyinDictionarySize } from '../src/shared/ui/pinyinMatch.js';
+import { PINYIN_POLYPHONES, PINYIN_SYLLABLE_CHARS } from '../src/shared/ui/pinyinDict.js';
 import {
   clearChatDraft,
   loadChatDraft,
@@ -1178,5 +1179,48 @@ describe('CHAT-M1 QA unbound directory label', () => {
     expect(screen.getByRole('button', { name: '选择工作区目录' })).toHaveTextContent(
       '未绑定目录（日常秒聊）'
     );
+  });
+});
+
+describe('CHAT-M1 QA-FIX R2 pinyin invariants', () => {
+  it('keeps only real polyphones and rejects long mismatches without exponential backtracking', () => {
+    for (const [char, options] of Object.entries(PINYIN_POLYPHONES)) {
+      expect(options.length).toBeGreaterThanOrEqual(2);
+      expect(new Set(options).size).toBe(options.length);
+      expect(char.length).toBe(1);
+    }
+    for (const chars of Object.values(PINYIN_SYLLABLE_CHARS)) {
+      expect(new Set(chars).size).toBe(chars.length);
+    }
+    const longText =
+      '有一个关于原有源码中要用云端运行和处理的重行调长弹校方案与架构设计系统优化讨论记录';
+    const query = 'yyggyyyymzyyydyxhclzzzz';
+    const started = performance.now();
+    expect(matchesPinyin(longText, query)).toBe(false);
+    expect(performance.now() - started).toBeLessThan(50);
+    expect(matchesPinyin(longText, 'yyggyyyymzyyydyxhcl')).toBe(true);
+  });
+});
+
+describe('CHAT-M1 QA-FIX R2 external navigation refocus', () => {
+  it('refocuses the composer after external directory navigation follows a blur to body', async () => {
+    const props = {
+      roles: [ROLE_A] as const,
+      loading: false,
+      error: null,
+      onCreated: vi.fn(),
+      onCancel: vi.fn()
+    };
+    const { rerender } = render(<ChatDraftHero {...props} initialDirectory="/repo/a" />);
+    const composer = screen.getByRole('textbox', { name: '给 日常助手 发消息' });
+    await waitFor(() => expect(document.activeElement).toBe(composer));
+
+    (document.activeElement as HTMLElement | null)?.blur();
+    rerender(<ChatDraftHero {...props} initialDirectory={undefined} />);
+    await waitFor(() => expect(document.activeElement).toBe(composer));
+
+    (document.activeElement as HTMLElement | null)?.blur();
+    rerender(<ChatDraftHero {...props} initialDirectory="/repo/b" />);
+    await waitFor(() => expect(document.activeElement).toBe(composer));
   });
 });
