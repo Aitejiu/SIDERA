@@ -28,6 +28,16 @@ export interface ChatDraftRecord {
 
 export type ChatDraftAvailability = 'present' | 'missing' | 'unreadable';
 
+export interface ChatNewDraftMeta {
+  readonly roleId?: string;
+  readonly directory?: string;
+  readonly permissionMode?: import('./types.js').ExecutionPermissionMode;
+  readonly model?: import('./types.js').ModelSelection;
+  readonly thinking?: import('./types.js').ThinkingSelection;
+}
+
+const NEW_DRAFT_META_KEY = 'sidera.chat-new-draft-meta.v1';
+
 const EMPTY: ChatDraftRecord = { text: '', revision: 0, projectRefs: [], attachments: [] };
 const STORAGE_PREFIX = 'sidera.chat-draft.v1:';
 const memory = new Map<string, ChatDraftRecord>();
@@ -484,4 +494,85 @@ export function parseDirectoryCommandInput(text: string): DirectoryCommandIntent
     };
   }
   return { kind: 'valid' };
+}
+
+const PERMISSION_MODES: ReadonlySet<string> = new Set([
+  'full-access',
+  'auto',
+  'accept-edits',
+  'plan',
+  'inherit'
+]);
+
+function parseNewDraftMeta(raw: unknown): ChatNewDraftMeta {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return {};
+  const record = raw as Record<string, unknown>;
+  const model =
+    typeof record.model === 'object' && record.model !== null && !Array.isArray(record.model)
+      ? (() => {
+          const value = record.model as Record<string, unknown>;
+          if (typeof value.providerId !== 'string' || typeof value.modelId !== 'string') {
+            return undefined;
+          }
+          return {
+            providerId: value.providerId,
+            modelId: value.modelId,
+            ...(typeof value.variant === 'string' ? { variant: value.variant } : {})
+          };
+        })()
+      : undefined;
+  const thinking =
+    typeof record.thinking === 'object' && record.thinking !== null && !Array.isArray(record.thinking)
+      ? (() => {
+          const value = record.thinking as Record<string, unknown>;
+          return typeof value.variant === 'string' ? { variant: value.variant } : undefined;
+        })()
+      : undefined;
+  return {
+    ...(typeof record.roleId === 'string' && record.roleId !== '' ? { roleId: record.roleId } : {}),
+    ...(typeof record.directory === 'string' && record.directory !== ''
+      ? { directory: record.directory }
+      : {}),
+    ...(typeof record.permissionMode === 'string' && PERMISSION_MODES.has(record.permissionMode)
+      ? {
+          permissionMode:
+            record.permissionMode as import('./types.js').ExecutionPermissionMode
+        }
+      : {}),
+    ...(model === undefined ? {} : { model }),
+    ...(thinking === undefined ? {} : { thinking })
+  };
+}
+
+export function loadNewChatDraftMeta(): ChatNewDraftMeta {
+  const store = storage();
+  if (store === null) return {};
+  try {
+    const raw = store.getItem(NEW_DRAFT_META_KEY);
+    if (raw === null) return {};
+    return parseNewDraftMeta(JSON.parse(raw));
+  } catch {
+    return {};
+  }
+}
+
+export function saveNewChatDraftMeta(meta: ChatNewDraftMeta): boolean {
+  const store = storage();
+  if (store === null) return false;
+  try {
+    store.setItem(NEW_DRAFT_META_KEY, JSON.stringify(meta));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function clearNewChatDraftMeta(): void {
+  const store = storage();
+  if (store === null) return;
+  try {
+    store.removeItem(NEW_DRAFT_META_KEY);
+  } catch {
+    // Storage may be unavailable; the in-memory form state is cleared anyway.
+  }
 }

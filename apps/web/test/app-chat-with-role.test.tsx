@@ -68,11 +68,14 @@ afterEach(() => {
 });
 
 describe('chat with the selected role', () => {
-  it('starts a chat directly with the selected runnable role without detouring through NewChat', async () => {
+  it('opens the zero-persistence draft hero for the selected role without creating a chat', async () => {
     const user = userEvent.setup();
     render(<App />);
     await screen.findByRole('heading', { name: '第二个角色' });
     await user.click(screen.getByRole('button', { name: '开始对话' }));
-    await waitFor(() => expect(api.createChat).toHaveBeenCalledWith({ roleId: second.roleId }));
+    await waitFor(() => expect(window.location.pathname).toBe('/chats/new'));
+    expect(window.location.search).toContain(`roleId=${second.roleId}`);
+    expect(api.createChat).not.toHaveBeenCalled();
+    expect(await screen.findByRole('heading', { name: '第二个角色' })).toBeVisible();
   });
 });

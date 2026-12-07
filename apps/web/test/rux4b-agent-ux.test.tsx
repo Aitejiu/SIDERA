@@ -59,7 +59,7 @@ vi.mock('../src/shared/api/client.js', async (importOriginal) => {
 const { NewAgentDialog } = await import('../src/features/roles/NewAgentDialog.js');
 const { RoleSettings } = await import('../src/features/roles/RoleSettings.js');
 const { RoleDetailPage } = await import('../src/features/roles/RoleDetailPage.js');
-const { NewChat } = await import('../src/features/chat/NewChat.js');
+const { ChatDraftHero } = await import('../src/features/chat/ChatDraftHero.js');
 const { ChatWorkspace } = await import('../src/features/chat/ChatWorkspace.js');
 const { App } = await import('../src/App.js');
 
@@ -601,7 +601,7 @@ describe('RUX-4B Agent UX Redesign', () => {
     expect(onChatWithRole).toHaveBeenCalledWith(baseRole.roleId);
   });
 
-  it('shows real effective Runtime, model, and thinking in NewChat without 模型未核验', () => {
+  it('shows real effective Runtime, model, and thinking in ChatDraftHero without 模型未核验', () => {
     const cfgWithThinking: RuntimeConfigSummary = {
       ...baseConfig,
       runtimeId: agyRuntime.runtimeId,
@@ -609,27 +609,27 @@ describe('RUX-4B Agent UX Redesign', () => {
       thinking: { variant: 'xhigh' }
     };
     render(
-      <NewChat
+      <ChatDraftHero
         roles={[baseRole]}
         configs={[cfgWithThinking]}
         runtimes={[agyRuntime]}
         loading={false}
         error={null}
-        busy={false}
-        submitError={null}
-        onCreate={async () => undefined}
+        onCreated={() => undefined}
         onCancel={() => undefined}
       />
     );
 
-    const radio = screen.getByRole('radio', { name: /代码助手/ });
-    expect(radio).toHaveTextContent('Antigravity');
-    expect(radio).toHaveTextContent('google / gemini-4-neon');
-    expect(radio).toHaveTextContent('思考：超高');
+    const heading = screen.getByRole('heading', { name: '代码助手' });
+    const card = heading.closest('.chat-draft-hero__card');
+    expect(card).not.toBeNull();
+    expect(card).toHaveTextContent('Antigravity');
+    expect(card).toHaveTextContent('google / gemini-4-neon');
+    expect(card).toHaveTextContent('思考：超高');
     expect(screen.queryByText('模型未核验')).not.toBeInTheDocument();
   });
 
-  it('creates an agent with 创建并开始对话 in App and navigates straight into /chats/<chatId>', async () => {
+  it('creates an agent with 创建并开始对话 and opens the zero-persistence draft hero for it', async () => {
     const user = userEvent.setup();
     window.history.replaceState({}, '', '/roles');
     const createdConfig: RuntimeConfigSummary = {
@@ -642,22 +642,9 @@ describe('RUX-4B Agent UX Redesign', () => {
       name: '直达对话助手',
       runtimeConfigId: createdConfig.runtimeConfigId
     };
-    const createdChat: ChatSummary = {
-      chatId: 'cccc3333-3333-4333-8333-333333333333',
-      roleId: createdRole.roleId,
-      title: '新对话',
-      status: 'active',
-      queuePaused: false,
-      settings: {},
-      revision: 1,
-      createdAt: '2026-12-04T00:00:00.000Z',
-      updatedAt: '2026-12-04T00:00:00.000Z'
-    };
     api.createRuntimeConfig.mockResolvedValue(createdConfig);
     api.createRole.mockResolvedValue(createdRole);
-    api.createChat.mockResolvedValue(createdChat);
-    api.getChat.mockResolvedValue(createdChat);
-
+    api.listRoles.mockResolvedValue([baseRole, createdRole]);
     render(<App />);
     await user.click(await screen.findByRole('button', { name: '新建智能体' }));
     await user.click(screen.getByRole('combobox', { name: '运行环境' }));
@@ -671,11 +658,11 @@ describe('RUX-4B Agent UX Redesign', () => {
     await user.click(screen.getByRole('button', { name: '创建并开始对话' }));
 
     await waitFor(() =>
-      expect(api.createChat).toHaveBeenCalledWith({ roleId: createdRole.roleId })
+      expect(window.location.pathname).toBe('/chats/new')
     );
-    await waitFor(() =>
-      expect(window.location.pathname).toBe(`/chats/${createdChat.chatId}`)
-    );
+    expect(window.location.search).toContain(`roleId=${createdRole.roleId}`);
+    expect(api.createChat).not.toHaveBeenCalled();
+    expect(await screen.findByRole('heading', { name: '直达对话助手' })).toBeVisible();
   });
 
   it('shows 调整智能体设置 shortcut on ChatWorkspace queuePaused banner for runtime/auth failures only', async () => {
@@ -969,7 +956,7 @@ describe('RUX-4B Agent UX Redesign', () => {
     expect(screen.getByRole('radio', { name: /超高\s*xhigh/ })).toHaveAttribute('aria-checked', 'true');
   });
 
-  it('R1-04: keeps 创建并开始对话 enabled when instructions are empty and falls back to role detail with dismissible error on createChat failure', async () => {
+  it('R1-04: keeps 创建并开始对话 enabled when instructions are empty and opens the zero-persistence draft hero', async () => {
     const user = userEvent.setup();
     // Part A: Empty instructions in NewAgentDialog still enables 创建并开始对话
     const onCreated = vi.fn();
@@ -997,7 +984,7 @@ describe('RUX-4B Agent UX Redesign', () => {
     dialogView.unmount();
     clearAllDrafts();
 
-    // Part B: App handleRoleCreated opens role detail with dismissible error when createChat fails (never NewChat)
+    // Part B: App handleRoleCreated opens the zero-persistence draft hero for the new role
     window.history.replaceState({}, '', '/roles');
     const createdConfig: RuntimeConfigSummary = {
       ...baseConfig,
@@ -1006,20 +993,20 @@ describe('RUX-4B Agent UX Redesign', () => {
     const createdRole: RoleSummary = {
       ...baseRole,
       roleId: 'bbbb2222-2222-4222-8222-222222222229',
-      name: '建聊失败回退助手',
+      name: '零落库开聊助手',
       instructions: '先给结论',
       runtimeConfigId: createdConfig.runtimeConfigId
     };
     api.createRuntimeConfig.mockResolvedValue(createdConfig);
     api.createRole.mockResolvedValue(createdRole);
     api.getRole.mockResolvedValue(createdRole);
-    api.createChat.mockRejectedValueOnce(new Error('服务暂时不可用'));
+    api.listRoles.mockResolvedValue([baseRole, createdRole]);
 
     render(<App />);
     await user.click(await screen.findByRole('button', { name: '新建智能体' }));
     await user.click(screen.getByRole('combobox', { name: '运行环境' }));
     await user.click(await screen.findByRole('option', { name: /OpenCode/ }));
-    await user.type(await screen.findByRole('textbox', { name: '名称' }), '建聊失败回退助手');
+    await user.type(await screen.findByRole('textbox', { name: '名称' }), '零落库开聊助手');
     await user.click(screen.getByRole('button', { name: /^角色指令/ }));
     await user.type(screen.getByRole('textbox', { name: '角色指令' }), '先给结论');
     await waitFor(() =>
@@ -1027,14 +1014,10 @@ describe('RUX-4B Agent UX Redesign', () => {
     );
     await user.click(screen.getByRole('button', { name: '创建并开始对话' }));
 
-    await waitFor(() =>
-      expect(window.location.pathname).toBe(`/roles/${createdRole.roleId}`)
-    );
-    expect(await screen.findByRole('heading', { name: '建聊失败回退助手' })).toBeVisible();
-    expect(screen.queryByRole('heading', { name: '选择一个智能体' })).not.toBeInTheDocument();
-    const alert = await screen.findByRole('alert');
-    expect(alert).toHaveTextContent(/智能体已创建，但自动开始对话失败：服务暂时不可用/);
-    await user.click(within(alert).getByRole('button', { name: '关闭' }));
+    await waitFor(() => expect(window.location.pathname).toBe('/chats/new'));
+    expect(window.location.search).toContain(`roleId=${createdRole.roleId}`);
+    expect(api.createChat).not.toHaveBeenCalled();
+    expect(await screen.findByRole('heading', { name: '零落库开聊助手' })).toBeVisible();
     expect(screen.queryByText(/自动开始对话失败/)).not.toBeInTheDocument();
   });
 

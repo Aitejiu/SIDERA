@@ -116,6 +116,10 @@ export interface ChatSummary {
   readonly roleId: Uuid;
   readonly title: string;
   readonly directory?: string;
+  /** Parent chat for a delegated Worktree subtask; omitted for top-level chats. */
+  readonly parentChatId?: Uuid;
+  /** ISO timestamp when the chat was pinned; omitted when it is not pinned. */
+  readonly pinnedAt?: string;
   readonly status: ChatStatus;
   readonly queuePaused: boolean;
   readonly settings: ChatSettingsOverrides;
@@ -133,11 +137,31 @@ export interface ChatCreateRequest {
   readonly directory?: string;
   readonly title?: string;
   readonly permissionMode?: ExecutionPermissionMode;
+  /** Optional parent chat; the parent must already exist in the same store. */
+  readonly parentChatId?: Uuid;
 }
 
 export interface ChatRenameRequest {
-  readonly expectedRevision: number;
+  /** Omit for a conflict-free rename of a running chat; pass for CAS. */
+  readonly expectedRevision?: number;
   readonly title: string;
+}
+
+export interface ChatPinRequest {
+  readonly pinned: boolean;
+}
+
+export interface ChatUnarchiveRequest {
+  readonly expectedRevision?: number;
+}
+
+export interface ChatDeleteRequest {
+  readonly expectedRevision?: number;
+}
+
+export interface ChatDeleteReceipt {
+  readonly deleted: true;
+  readonly chatId: Uuid;
 }
 
 export interface ChatArchiveRequest {
@@ -405,6 +429,9 @@ export interface ChatService {
   list(options?: { readonly includeArchived?: boolean }): Promise<readonly ChatSummary[]>;
   rename(chatId: Uuid, request: ChatRenameRequest): Promise<ChatSummary>;
   archive(chatId: Uuid, request: ChatArchiveRequest): Promise<ChatSummary>;
+  setPinned(chatId: Uuid, request: ChatPinRequest): Promise<ChatSummary>;
+  unarchive(chatId: Uuid, request: ChatUnarchiveRequest): Promise<ChatSummary>;
+  deleteArchived(chatId: Uuid, request: ChatDeleteRequest): Promise<ChatDeleteReceipt>;
   switchRole(chatId: Uuid, request: ChatRoleSwitchRequest): Promise<ChatRoleSwitchReceipt>;
   restartContext(
     chatId: Uuid,
@@ -465,6 +492,7 @@ export type ChatModuleErrorCode =
   | 'revision_conflict'
   | 'chat_busy'
   | 'chat_archived'
+  | 'chat_not_archived'
   | 'chat_not_runnable'
   | 'operation_conflict'
   | 'feature_unavailable'

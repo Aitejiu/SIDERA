@@ -388,6 +388,8 @@ export const chatApi = {
   createChat: (input: {
     roleId: string;
     directory?: string;
+    title?: string;
+    parentChatId?: string;
     permissionMode?: ExecutionPermissionMode;
   }) => request<ChatSummary>('/api/chats', { method: 'POST' }, input),
   browseWorkspaceDirectories: (dirPath?: string, signal?: AbortSignal) => {
@@ -452,8 +454,22 @@ export const chatApi = {
     }
     return (parsed as { data: ChatCompactReceipt }).data;
   },
-  renameChat: (chatId: string, input: { expectedRevision: number; title: string }) =>
+  renameChat: (chatId: string, input: { expectedRevision?: number; title: string }) =>
     request<ChatSummary>(`/api/chats/${chatId}`, { method: 'PATCH' }, input),
+  pinChat: (chatId: string, pinned: boolean) =>
+    request<ChatSummary>(`/api/chats/${chatId}/pin`, { method: 'POST' }, { pinned }),
+  unarchiveChat: (chatId: string, expectedRevision?: number) =>
+    request<ChatSummary>(
+      `/api/chats/${chatId}/unarchive`,
+      { method: 'POST' },
+      expectedRevision === undefined ? {} : { expectedRevision }
+    ),
+  deleteChat: (chatId: string, expectedRevision?: number) =>
+    request<{ deleted: true; chatId: string }>(
+      `/api/chats/${chatId}`,
+      { method: 'DELETE' },
+      expectedRevision === undefined ? {} : { expectedRevision }
+    ),
   archiveChat: (chatId: string, expectedRevision: number) =>
     request<ChatSummary>(`/api/chats/${chatId}/archive`, { method: 'POST' }, { expectedRevision }),
   switchChatRole: (

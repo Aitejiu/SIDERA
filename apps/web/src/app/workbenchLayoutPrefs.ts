@@ -30,7 +30,7 @@ export const CHAT_LEFT_MINI_RAIL_WIDTH = 44;
 export const CHAT_RIGHT_MINI_RAIL_WIDTH = 40;
 
 export const LEFT_SIDEBAR_WIDTH_MIN = 210;
-export const LEFT_SIDEBAR_WIDTH_MAX = 360;
+export const LEFT_SIDEBAR_WIDTH_MAX = 380;
 export const LEFT_SIDEBAR_WIDTH_DEFAULT = 256;
 
 export const RIGHT_PANEL_WIDTH_MIN = 260;

@@ -335,12 +335,12 @@ describe('UXR1-M1 project tasks and background activity', () => {
     expect(screen.getByText('second')).toBeVisible();
     expect(screen.getByText(/实现项目分组的自动任务标题/)).toBeVisible();
     expect(screen.getByText('feat/ux-demolab-r1')).toBeVisible();
-    expect(screen.getByText('worktree')).toBeVisible();
+    expect(screen.getByText(/worktree/)).toBeVisible();
     expect(screen.getByText('明确保留的任务名')).toBeVisible();
     const groupNames = [
       ...document.querySelectorAll('.workbench-project-group__name')
     ].map((element) => element.textContent);
-    expect(groupNames.at(-1)).toBe('临时对话');
+    expect(groupNames.at(-1)).toBe('日常对话');
 
     await user.click(screen.getByRole('button', { name: '在 workbench 新建对话' }));
     expect(onNewChatInProject).toHaveBeenCalledWith(REPO);

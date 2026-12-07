@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
-import { mkdir, open, rename, stat, unlink } from 'node:fs/promises';
+import { mkdir, open, rename, rm, stat, unlink } from 'node:fs/promises';
 import path from 'node:path';
 import { isUtf8 } from 'node:buffer';
 
@@ -193,6 +193,11 @@ export async function removeAttachmentFile(
   attachmentId: string
 ): Promise<void> {
   await unlink(attachmentPath(root, chatId, attachmentId)).catch(() => undefined);
+}
+
+/** Best-effort removal of one chat's own attachment directory after deletion. */
+export async function removeAttachmentDirectory(root: string, chatId: string): Promise<void> {
+  await rm(path.join(root, chatId), { recursive: true, force: true }).catch(() => undefined);
 }
 
 export async function removeTempFile(tempPath: string): Promise<void> {

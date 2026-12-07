@@ -129,6 +129,7 @@ export function chatErrorStatus(error: ChatModuleError): number {
     case 'operation_conflict':
     case 'chat_busy':
     case 'chat_archived':
+    case 'chat_not_archived':
     case 'chat_not_runnable':
     case 'input_not_editable':
     case 'queue_paused':
@@ -173,7 +174,7 @@ export function registerChatRoutes(app: FastifyInstance, chat: ChatModule): void
 
   app.post('/api/chats', async (request, reply) => {
     const body = bodyObject(request.body);
-    assertKeys(body, ['roleId', 'directory', 'title', 'permissionMode']);
+    assertKeys(body, ['roleId', 'directory', 'title', 'permissionMode', 'parentChatId']);
     const initialPermissionMode = permissionMode(body.permissionMode, false);
     const created = await service.create({
       roleId: string(body.roleId, 'roleId'),
@@ -181,6 +182,9 @@ export function registerChatRoutes(app: FastifyInstance, chat: ChatModule): void
         ? {}
         : { directory: string(body.directory, 'directory') }),
       ...(body.title === undefined ? {} : { title: string(body.title, 'title') }),
+      ...(body.parentChatId === undefined
+        ? {}
+        : { parentChatId: uuid(body.parentChatId, 'parentChatId') }),
       ...(initialPermissionMode === undefined ? {} : { permissionMode: initialPermissionMode })
     });
     reply.code(201);
@@ -205,9 +209,51 @@ export function registerChatRoutes(app: FastifyInstance, chat: ChatModule): void
       data: await service.rename(
         string((request.params as { chatId?: string }).chatId, 'chatId'),
         {
-          expectedRevision: revision(body.expectedRevision),
+          ...(body.expectedRevision === undefined
+            ? {}
+            : { expectedRevision: revision(body.expectedRevision) }),
           title: string(body.title, 'title')
         }
+      )
+    };
+  });
+
+  app.post('/api/chats/:chatId/pin', async (request) => {
+    const body = bodyObject(request.body);
+    assertKeys(body, ['pinned']);
+    if (typeof body.pinned !== 'boolean') {
+      throw new ChatModuleError('invalid_request', "'pinned' must be a boolean.", 'invalid_request');
+    }
+    return {
+      data: await service.setPinned(
+        string((request.params as { chatId?: string }).chatId, 'chatId'),
+        { pinned: body.pinned }
+      )
+    };
+  });
+
+  app.post('/api/chats/:chatId/unarchive', async (request) => {
+    const body = request.body === undefined ? {} : bodyObject(request.body);
+    assertKeys(body, ['expectedRevision']);
+    return {
+      data: await service.unarchive(
+        string((request.params as { chatId?: string }).chatId, 'chatId'),
+        body.expectedRevision === undefined
+          ? {}
+          : { expectedRevision: revision(body.expectedRevision) }
+      )
+    };
+  });
+
+  app.delete('/api/chats/:chatId', async (request) => {
+    const body = request.body === undefined ? {} : bodyObject(request.body);
+    assertKeys(body, ['expectedRevision']);
+    return {
+      data: await service.deleteArchived(
+        string((request.params as { chatId?: string }).chatId, 'chatId'),
+        body.expectedRevision === undefined
+          ? {}
+          : { expectedRevision: revision(body.expectedRevision) }
       )
     };
   });

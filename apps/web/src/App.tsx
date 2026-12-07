@@ -10,7 +10,16 @@ import {
   subscribeRuntimeNativeStatus
 } from './shared/api/client.js';
 import { ChatWorkspace } from './features/chat/ChatWorkspace.js';
-import { NewChat } from './features/chat/NewChat.js';
+import { ChatDraftHero } from './features/chat/ChatDraftHero.js';
+import { CommandPalette } from './shared/ui/CommandPalette.js';
+import {
+  isChatUnread,
+  loadChatReadState,
+  markChatUnread,
+  markChatVisited,
+  seedReadBaseline,
+  type ChatReadState
+} from './features/chat/unreadState.js';
 import { ObjectTabs } from './app/ObjectTabs.js';
 import { Sidebar, type SidebarSection } from './app/Sidebar.js';
 import { ChatLeftMiniRail, WorkbenchSidebar } from './app/WorkbenchSidebar.js';
@@ -29,6 +38,7 @@ import {
   loadWorkbenchLayoutPrefs,
   normalizeWorkbenchLayoutPrefs,
   resolveEffectiveWorkbenchWidths,
+  resolveWorkbenchTheme,
   saveWorkbenchLayoutPrefs,
   type WorkbenchLayoutPrefs
 } from './app/workbenchLayoutPrefs.js';
@@ -52,7 +62,6 @@ import type {
   ChatSummary,
   ChatWorkspaceSummary,
   CredentialSummary,
-  ExecutionPermissionMode,
   ResourceSummary,
   RoleSummary,
   RuntimeConfigSummary,
@@ -116,6 +125,7 @@ function prefetchTaskKey(task: PrefetchTask): string {
 
 type Route =
   | { readonly kind: 'chat-list' }
+  | { readonly kind: 'chat-draft'; readonly roleId?: string; readonly directory?: string }
   | { readonly kind: 'chat'; readonly id: string }
   | { readonly kind: 'roles' }
   | { readonly kind: 'role'; readonly id: string }
@@ -141,6 +151,16 @@ function readRoute(): Route {
   const pathname = window.location.pathname;
   if (pathname === '/' || pathname === '/chats' || pathname === '/chats/') {
     return { kind: 'chat-list' };
+  }
+  if (pathname === '/chats/new' || pathname === '/chats/new/') {
+    const params = new URLSearchParams(window.location.search);
+    const roleId = params.get('roleId') ?? undefined;
+    const directory = params.get('directory') ?? undefined;
+    return {
+      kind: 'chat-draft',
+      ...(roleId === undefined || roleId === '' ? {} : { roleId }),
+      ...(directory === undefined || directory === '' ? {} : { directory })
+    };
   }
   const chat = pathname.match(/^\/chats\/([^/]+)\/?$/);
   if (chat) {
@@ -377,10 +397,11 @@ export function App() {
   const [tabs, setTabs] = useState<ObjectTabsState>(loadTabs);
   const [route, setRoute] = useState<Route>(readRoute);
   const lastSkillsUrlRef = useRef('/skills');
-  const [newChatOpen, setNewChatOpen] = useState(false);
   const [presetCreateRuntimeId, setPresetCreateRuntimeId] = useState<string | null>(null);
-  const [newChatRoleId, setNewChatRoleId] = useState<string | undefined>(undefined);
-  const [newChatDirectory, setNewChatDirectory] = useState<string | undefined>(undefined);
+  const [archivedChats, setArchivedChats] = useState<readonly ChatSummary[]>([]);
+  const [sidebarArchivedView, setSidebarArchivedView] = useState(false);
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [readState, setReadState] = useState<ChatReadState>(loadChatReadState);
   const [lastActiveChatId, setLastActiveChatId] = useState<string | null>(readLastActiveChatId);
   const [closePrompt, setClosePrompt] = useState<ObjectTab | null>(null);
   const [firstMessageByChatId, setFirstMessageByChatId] = useState<
@@ -398,6 +419,7 @@ export function App() {
     readonly title: string;
     readonly kind: 'failed' | 'paused';
   } | null>(null);
+  const [draftMigrationNotice, setDraftMigrationNotice] = useState<string | null>(null);
 
   const [loadingChats, setLoadingChats] = useState(true);
   const [chatError, setChatError] = useState<string | null>(null);
@@ -420,8 +442,6 @@ export function App() {
   const [loadingRuntimeDiscovery, setLoadingRuntimeDiscovery] = useState(true);
   const [loadingCredentials, setLoadingCredentials] = useState(true);
   const [loadingResources, setLoadingResources] = useState(true);
-  const [createBusy, setCreateBusy] = useState(false);
-  const [createError, setCreateError] = useState<string | null>(null);
   const [roleLaunchError, setRoleLaunchError] = useState<{
     readonly roleId: string;
     readonly message: string;
@@ -612,6 +632,9 @@ export function App() {
       right.updatedAt.localeCompare(left.updatedAt)
     );
     chatsByIdRef.current = new Map(sorted.map((chat) => [chat.chatId, chat]));
+    if (!chatActivityBaselineReadyRef.current) {
+      setReadState((current) => seedReadBaseline(current, sorted));
+    }
     const runningNow = new Set(
       sorted.filter((chat) => isChatRunning(chat)).map((chat) => chat.chatId)
     );
@@ -627,12 +650,21 @@ export function App() {
 
     if (chatActivityBaselineReadyRef.current) {
       const toastCandidates: ChatSummary[] = [];
+      const completedUnviewed: string[] = [];
       for (const chat of sorted) {
         const viewed = viewedChatIdRef.current === chat.chatId;
         const running = runningNow.has(chat.chatId);
         const attention = attentionNow.has(chat.chatId);
         if (viewed || running || attention) {
           unconfirmedCompletionIdsRef.current.delete(chat.chatId);
+        }
+        if (
+          !viewed &&
+          !running &&
+          !attention &&
+          previousRunningIdsRef.current.has(chat.chatId)
+        ) {
+          completedUnviewed.push(chat.chatId);
         }
         if (
           !viewed &&
@@ -650,6 +682,13 @@ export function App() {
         ) {
           toastCandidates.push(chat);
         }
+      }
+      if (completedUnviewed.length > 0) {
+        setReadState((current) => {
+          let next = current;
+          for (const chatId of completedUnviewed) next = markChatUnread(chatId);
+          return next;
+        });
       }
       const toast = toastCandidates[0];
       if (toast !== undefined) {
@@ -671,8 +710,13 @@ export function App() {
 
   const refreshChats = useCallback(async () => {
     try {
-      const next = await chatApi.listChats();
-      applyChatList(next);
+      const next = await chatApi.listChats(true);
+      const active = next.filter((chat) => chat.status === 'active');
+      const archived = next
+        .filter((chat) => chat.status === 'archived')
+        .sort((left, right) => right.updatedAt.localeCompare(left.updatedAt));
+      applyChatList(active);
+      setArchivedChats(archived);
       setChatError(null);
     } catch (error) {
       setChatError(error instanceof Error ? error.message : String(error));
@@ -862,6 +906,7 @@ export function App() {
   useEffect(() => {
     viewedChatIdRef.current = route.kind === 'chat' ? route.id : null;
     if (route.kind !== 'chat') return;
+    setReadState((current) => markChatVisited(route.id, new Date().toISOString()));
     unconfirmedCompletionIdsRef.current.delete(route.id);
     setLastActiveChatId(route.id);
     setRecentlyCompletedIds((current) => {
@@ -884,7 +929,7 @@ export function App() {
   }, [activityToast]);
 
   useEffect(() => {
-    if (route.kind === 'chat-list' || route.kind === 'chat') return;
+    if (route.kind === 'chat-list' || route.kind === 'chat' || route.kind === 'chat-draft') return;
     if (tabs.tabs.length === 0) return;
     let cancelled = false;
     let polling = false;
@@ -1043,7 +1088,8 @@ export function App() {
   }, [chats]);
 
   useEffect(() => {
-    const workspaceEligible = route.kind === 'chat' || route.kind === 'chat-list';
+    const workspaceEligible =
+      route.kind === 'chat' || route.kind === 'chat-list' || route.kind === 'chat-draft';
     const rolesReady = !(loadingRoles && roles.length === 0);
     for (const chat of chats) {
       if (chat.status !== 'active') continue;
@@ -1218,8 +1264,6 @@ export function App() {
   useEffect(() => {
     const onPopState = () => {
       setRoute(readRoute());
-      setNewChatOpen(false);
-      setNewChatRoleId(undefined);
       setClosePrompt(null);
     };
     window.addEventListener('popstate', onPopState);
@@ -1290,15 +1334,20 @@ export function App() {
     const object = routeObject(route);
     return object === null ? null : objectTabKey(object.kind, object.id);
   })();
+  const newChatOpen = route.kind === 'chat-draft';
+  const viewedChatId = route.kind === 'chat' ? route.id : null;
+  const unreadChatIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const chat of chats) {
+      if (isChatUnread(chat, readState, viewedChatId)) ids.add(chat.chatId);
+    }
+    return ids;
+  }, [chats, readState, viewedChatId]);
 
   const go = useCallback((path: string, next: Route) => {
     navigate(path);
     setRoute(next);
-    setNewChatOpen(false);
-    setNewChatRoleId(undefined);
-    setNewChatDirectory(undefined);
     setClosePrompt(null);
-    setCreateError(null);
     setMobileSidebarOpen(false);
   }, []);
 
@@ -1390,48 +1439,41 @@ export function App() {
   );
 
   const handleNewChat = useCallback(() => {
-    setCreateError(null);
-    go('/chats', { kind: 'chat-list' });
+    go('/chats/new', { kind: 'chat-draft' });
     setTabs((current) => ({ ...current, activeKey: null }));
-    setNewChatRoleId(undefined);
-    setNewChatDirectory(undefined);
-    setNewChatOpen(true);
   }, [go]);
 
   const handleNewChatInProject = useCallback(
     (directory: string) => {
-      setCreateError(null);
-      go('/chats', { kind: 'chat-list' });
+      go(`/chats/new?directory=${encodeURIComponent(directory)}`, {
+        kind: 'chat-draft',
+        directory
+      });
       setTabs((current) => ({ ...current, activeKey: null }));
-      setNewChatRoleId(undefined);
-      setNewChatDirectory(directory);
-      setNewChatOpen(true);
     },
     [go]
   );
 
   const handleOpenRoleNewChat = useCallback(
     (roleId: string) => {
-      setCreateError(null);
-      go('/chats', { kind: 'chat-list' });
+      go(`/chats/new?roleId=${encodeURIComponent(roleId)}`, {
+        kind: 'chat-draft',
+        roleId
+      });
       setTabs((current) => ({ ...current, activeKey: null }));
-      setNewChatRoleId(roleId);
-      setNewChatDirectory(undefined);
-      setNewChatOpen(true);
     },
     [go]
   );
 
   const commitCreatedChat = useCallback(
-    (chat: ChatSummary) => {
+    (chat: ChatSummary, notice?: string) => {
       setChats((current) => [
         chat,
         ...current.filter((item) => item.chatId !== chat.chatId)
       ]);
-      setNewChatOpen(false);
-      setNewChatRoleId(undefined);
-      setNewChatDirectory(undefined);
+      setArchivedChats((current) => current.filter((item) => item.chatId !== chat.chatId));
       setRoleLaunchError(null);
+      setDraftMigrationNotice(notice ?? null);
       setTabs((current) =>
         openObjectTab(current, { kind: 'chat', id: chat.chatId, title: chat.title })
       );
@@ -1440,48 +1482,7 @@ export function App() {
     [go]
   );
 
-  const startDirectChat = useCallback(
-    async (
-      roleId: string,
-      fallbackToNewChat: boolean
-    ): Promise<{ readonly ok: true } | { readonly ok: false; readonly error: string }> => {
-      if (createBusy) return { ok: false, error: '已有建聊请求正在进行中' };
-      setCreateBusy(true);
-      setCreateError(null);
-      try {
-        const chat = await chatApi.createChat({ roleId });
-        commitCreatedChat(chat);
-        return { ok: true };
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        if (fallbackToNewChat) {
-          go('/chats', { kind: 'chat-list' });
-          setNewChatRoleId(roleId);
-          setNewChatOpen(true);
-          setCreateError(message);
-        }
-        return { ok: false, error: message };
-      } finally {
-        setCreateBusy(false);
-      }
-    },
-    [commitCreatedChat, createBusy, go]
-  );
-
-  const handleChatWithRole = useCallback(
-    (roleId: string) => {
-      const target = roles.find((item) => item.roleId === roleId);
-      if (target !== undefined && target.runnable && !target.archived) {
-        void startDirectChat(roleId, true);
-        return;
-      }
-      setCreateError(null);
-      go('/chats', { kind: 'chat-list' });
-      setNewChatRoleId(roleId);
-      setNewChatOpen(true);
-    },
-    [go, roles, startDirectChat]
-  );
+  const handleChatWithRole = handleOpenRoleNewChat;
 
   const handleRoleCreated = useCallback(
     async (role: RoleSummary, options?: RoleCreatedOptions) => {
@@ -1504,26 +1505,21 @@ export function App() {
       void refreshConfigs();
       if (options?.startChat === true) {
         if (role.runnable && !role.archived) {
-          const result = await startDirectChat(role.roleId, false);
-          if (result.ok) return;
-          openObject('role', role.roleId, role.name || '未命名智能体');
-          setRoleLaunchError({
-            roleId: role.roleId,
-            message: `智能体已创建，但自动开始对话失败：${result.error}；可直接点击上方「开始对话」重试。`
-          });
+          setRoleLaunchError(null);
+          handleOpenRoleNewChat(role.roleId);
           return;
         }
         openObject('role', role.roleId, role.name || '未命名智能体');
         setRoleLaunchError({
           roleId: role.roleId,
-          message: '智能体已创建，但尚未满足直接开始对话条件；请先补齐配置后再点击上方「开始对话」。'
+          message: '智能体已创建，但尚未满足开始对话条件；请先补齐配置后再点击上方「开始对话」。'
         });
         return;
       }
       setRoleLaunchError(null);
       openObject('role', role.roleId, role.name || '未命名智能体');
     },
-    [openObject, refreshConfigs, refreshRoles, startDirectChat]
+    [handleOpenRoleNewChat, openObject, refreshConfigs, refreshRoles]
   );
 
   const renameObject = useCallback((kind: ObjectKind, id: string, title: string) => {
@@ -1611,13 +1607,22 @@ export function App() {
     (chat: ChatSummary) => {
       rememberChatActivity(chat);
       chatsByIdRef.current.set(chat.chatId, chat);
-      setChats((current) => {
-        const existing = current.some((item) => item.chatId === chat.chatId);
-        const next = existing
-          ? current.map((item) => (item.chatId === chat.chatId ? chat : item))
-          : [chat, ...current];
-        return [...next].sort((left, right) => right.updatedAt.localeCompare(left.updatedAt));
-      });
+      if (chat.status === 'archived') {
+        setChats((current) => current.filter((item) => item.chatId !== chat.chatId));
+        setArchivedChats((current) => [
+          chat,
+          ...current.filter((item) => item.chatId !== chat.chatId)
+        ]);
+      } else {
+        setArchivedChats((current) => current.filter((item) => item.chatId !== chat.chatId));
+        setChats((current) => {
+          const existing = current.some((item) => item.chatId === chat.chatId);
+          const next = existing
+            ? current.map((item) => (item.chatId === chat.chatId ? chat : item))
+            : [chat, ...current];
+          return [...next].sort((left, right) => right.updatedAt.localeCompare(left.updatedAt));
+        });
+      }
       setWorkspaceByChatId((current) => {
         const summary = current[chat.chatId];
         if (summary === undefined) return current;
@@ -1633,46 +1638,107 @@ export function App() {
     [rememberChatActivity]
   );
 
-  const handleCreate = useCallback(
-    async (
-      roleId: string,
-      directory: string | undefined,
-      permissionMode?: ExecutionPermissionMode
-    ) => {
-      setCreateBusy(true);
-      setCreateError(null);
-      try {
-        const chat = await chatApi.createChat({
-          roleId,
-          ...(directory ? { directory } : {}),
-          ...(permissionMode ? { permissionMode } : {})
-        });
-        commitCreatedChat(chat);
-      } catch (error) {
-        setCreateError(error instanceof Error ? error.message : String(error));
-      } finally {
-        setCreateBusy(false);
-      }
-    },
-    [commitCreatedChat]
-  );
-
   const handleArchive = useCallback(
     async (chat: ChatSummary) => {
-      if (!window.confirm(`归档「${chat.title}」？历史会保留，列表将不再显示该聊天。`)) return;
+      const wasViewing = route.kind === 'chat' && route.id === chat.chatId;
+      const index = chats.findIndex((item) => item.chatId === chat.chatId);
+      const neighbour = chats[index + 1] ?? chats[index - 1];
       try {
-        await chatApi.archiveChat(chat.chatId, chat.revision);
+        const archived = await chatApi.archiveChat(chat.chatId, chat.revision);
         setChats((current) => current.filter((item) => item.chatId !== chat.chatId));
-        const tab: ObjectTab = { kind: 'chat', id: chat.chatId, title: chat.title };
-        handleCloseTabNow(tab);
+        setArchivedChats((current) => [
+          archived,
+          ...current.filter((item) => item.chatId !== chat.chatId)
+        ]);
+        setTabs((current) => closeObjectTab(current, objectTabKey('chat', chat.chatId)));
+        if (wasViewing) {
+          if (neighbour !== undefined) {
+            openObject('chat', neighbour.chatId, neighbour.title);
+          } else {
+            handleNewChat();
+          }
+        }
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
         setChatError(message);
         throw error;
       }
     },
-    [handleCloseTabNow]
+    [chats, handleNewChat, openObject, route]
   );
+
+  const handleUnarchiveChat = useCallback(
+    async (chat: ChatSummary) => {
+      try {
+        const restored = await chatApi.unarchiveChat(chat.chatId, chat.revision);
+        setArchivedChats((current) => current.filter((item) => item.chatId !== chat.chatId));
+        setChats((current) => [
+          restored,
+          ...current.filter((item) => item.chatId !== chat.chatId)
+        ]);
+        if (archivedChats.length <= 1) setSidebarArchivedView(false);
+      } catch (error) {
+        setChatError(error instanceof Error ? error.message : String(error));
+      }
+    },
+    [archivedChats.length]
+  );
+
+  const handleDeleteArchivedChat = useCallback(
+    async (chat: ChatSummary) => {
+      try {
+        await chatApi.deleteChat(chat.chatId, chat.revision);
+        setArchivedChats((current) => current.filter((item) => item.chatId !== chat.chatId));
+        if (archivedChats.length <= 1) setSidebarArchivedView(false);
+      } catch (error) {
+        setChatError(error instanceof Error ? error.message : String(error));
+      }
+    },
+    [archivedChats.length]
+  );
+
+  const handlePinChat = useCallback(async (chat: ChatSummary) => {
+    try {
+      const updated = await chatApi.pinChat(chat.chatId, chat.pinnedAt === undefined);
+      setChats((current) =>
+        current.map((item) => (item.chatId === chat.chatId ? updated : item))
+      );
+    } catch (error) {
+      setChatError(error instanceof Error ? error.message : String(error));
+    }
+  }, []);
+
+  const handleRenameChat = useCallback((chatId: string, title: string) => {
+    const trimmed = title.trim();
+    if (trimmed === '') return;
+    void chatApi
+      .renameChat(chatId, { title: trimmed })
+      .then((updated) => {
+        setChats((current) =>
+          current.map((item) => (item.chatId === chatId ? updated : item))
+        );
+        setTabs((current) => renameObjectTab(current, 'chat', chatId, updated.title));
+      })
+      .catch((error: unknown) => {
+        setChatError(error instanceof Error ? error.message : String(error));
+      });
+  }, []);
+
+  const handleStopChat = useCallback(
+    async (chat: ChatSummary) => {
+      try {
+        await chatApi.stop(chat.chatId, crypto.randomUUID());
+        void refreshChats();
+      } catch (error) {
+        setChatError(error instanceof Error ? error.message : String(error));
+      }
+    },
+    [refreshChats]
+  );
+
+  const handleMarkUnread = useCallback((chat: ChatSummary) => {
+    setReadState(markChatUnread(chat.chatId));
+  }, []);
 
   const handleRolesChanged = useCallback(() => {
     void refreshRoles();
@@ -1731,7 +1797,7 @@ export function App() {
   }, [refreshResources, refreshRoles]);
 
   const sidebarActive: SidebarSection =
-    route.kind === 'chat-list' || route.kind === 'chat'
+    route.kind === 'chat-list' || route.kind === 'chat' || route.kind === 'chat-draft'
       ? 'chats'
       : route.kind === 'roles' || route.kind === 'role'
         ? 'roles'
@@ -1792,7 +1858,8 @@ export function App() {
     workspaceByChatId
   ]);
 
-  const isChatSection = route.kind === 'chat-list' || route.kind === 'chat';
+  const isChatSection =
+    route.kind === 'chat-list' || route.kind === 'chat' || route.kind === 'chat-draft';
   const showGlobalSidebar = !isNarrowViewport;
   const globalRailWidth = showGlobalSidebar
     ? layoutPrefs.globalSidebarCollapsed
@@ -1817,6 +1884,49 @@ export function App() {
   const miniRailAllowance =
     (showChatLeftMiniRail ? CHAT_LEFT_MINI_RAIL_WIDTH : 0) +
     (rightMiniRailVisible ? CHAT_RIGHT_MINI_RAIL_WIDTH : 0);
+
+  const handleToggleSidebar = useCallback(() => {
+    if (isNarrowViewport) {
+      setMobileSidebarOpen((open) => !open);
+    } else if (isChatSection) {
+      updateLayoutPrefs({ leftSidebarOpen: !layoutPrefs.leftSidebarOpen });
+    } else {
+      updateLayoutPrefs({ globalSidebarCollapsed: !layoutPrefs.globalSidebarCollapsed });
+    }
+  }, [
+    isChatSection,
+    isNarrowViewport,
+    layoutPrefs.globalSidebarCollapsed,
+    layoutPrefs.leftSidebarOpen,
+    updateLayoutPrefs
+  ]);
+
+  const handleToggleTheme = useCallback(() => {
+    const resolved = resolveWorkbenchTheme(layoutPrefs.theme, systemDark);
+    updateLayoutPrefs({ theme: resolved === 'dark' ? 'light' : 'dark' });
+  }, [layoutPrefs.theme, systemDark, updateLayoutPrefs]);
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.isComposing) return;
+      if (
+        (event.metaKey || event.ctrlKey) &&
+        !event.altKey &&
+        !event.shiftKey &&
+        event.key.toLowerCase() === 'k'
+      ) {
+        event.preventDefault();
+        setPaletteOpen((open) => !open);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
+
+  const handleOpenArchivedView = useCallback(() => {
+    setSidebarArchivedView(true);
+    if (!isChatSection) go('/chats', { kind: 'chat-list' });
+  }, [go, isChatSection]);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -1967,23 +2077,17 @@ export function App() {
     <>
       {newChatOpen || !activeChat ? objectTabsBar : null}
       {newChatOpen ? (
-        <NewChat
+        <ChatDraftHero
           roles={roles}
           configs={configs}
           runtimes={runtimes}
           resources={resources}
-          initialRoleId={newChatRoleId}
-          initialDirectory={newChatDirectory}
+          initialRoleId={route.roleId}
+          initialDirectory={route.directory}
           loading={!rolesLoaded}
           error={roleError}
-          busy={createBusy}
-          submitError={createError}
-          onCreate={handleCreate}
-          onCancel={() => {
-            setNewChatOpen(false);
-            setNewChatRoleId(undefined);
-            go('/chats', { kind: 'chat-list' });
-          }}
+          onCreated={commitCreatedChat}
+          onCancel={() => go('/chats', { kind: 'chat-list' })}
         />
       ) : activeChat ? (
         <ChatWorkspace
@@ -2359,6 +2463,8 @@ export function App() {
     <WorkbenchSidebar
       active={sidebarActive}
       chats={chats}
+      archivedChats={archivedChats}
+      unreadChatIds={unreadChatIds}
       activeChatId={route.kind === 'chat' ? route.id : null}
       roles={roles}
       configs={configs}
@@ -2383,6 +2489,15 @@ export function App() {
       onOpenRoleSettings={handleOpenRoleSettings}
       onRetryChats={() => void refreshChats()}
       onRetryRoles={() => void refreshRoles()}
+      onPinChat={handlePinChat}
+      onRenameChat={handleRenameChat}
+      onArchiveChat={handleArchive}
+      onStopChat={handleStopChat}
+      onUnarchiveChat={handleUnarchiveChat}
+      onDeleteChat={handleDeleteArchivedChat}
+      onMarkUnread={handleMarkUnread}
+      showArchived={sidebarArchivedView}
+      onShowArchivedChange={setSidebarArchivedView}
       onCollapse={() => {
         if (isDrawer) {
           closeMobileDrawer(true);
@@ -2454,7 +2569,7 @@ export function App() {
         <ChatLeftMiniRail
           chats={chats}
           activeChatId={route.kind === 'chat' ? route.id : null}
-          activeRoleId={newChatOpen ? (newChatRoleId ?? null) : (activeChat?.roleId ?? null)}
+          activeRoleId={newChatOpen ? (route.roleId ?? null) : (activeChat?.roleId ?? null)}
           roles={roles}
           configs={configs}
           runtimes={runtimes}
@@ -2581,7 +2696,35 @@ export function App() {
           onReloadResources={() => void refreshResources()}
         />
       ) : null}
+      <CommandPalette
+        open={paletteOpen}
+        chats={chats}
+        roles={roles}
+        activeChatId={route.kind === 'chat' ? route.id : null}
+        firstMessageByChatId={firstMessageByChatId}
+        theme={layoutPrefs.theme}
+        onClose={() => setPaletteOpen(false)}
+        onSelectChat={handleSelectChat}
+        onNewChatWithRole={handleOpenRoleNewChat}
+        onNewChat={handleNewChat}
+        onNewChatInDirectory={handleNewChatInProject}
+        onOpenArchived={handleOpenArchivedView}
+        onToggleSidebar={handleToggleSidebar}
+        onToggleTheme={handleToggleTheme}
+      />
       {closePromptDialog}
+      {draftMigrationNotice !== null ? (
+        <div className="chat-draft-migration-notice" role="status">
+          <span>{draftMigrationNotice}</span>
+          <button
+            type="button"
+            className="quiet-button"
+            onClick={() => setDraftMigrationNotice(null)}
+          >
+            知道了
+          </button>
+        </div>
+      ) : null}
       {activityToast !== null ? (
         <div className={`workbench-activity-toast is-${activityToast.kind}`} role="status">
           <span className="workbench-activity-toast__text">

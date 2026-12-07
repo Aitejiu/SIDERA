@@ -53,7 +53,7 @@ export function chatProjectPath(
 }
 
 export function projectNameFromPath(path: string | null): string {
-  if (path === null) return '临时对话';
+  if (path === null) return '日常对话';
   const trimmed = path.replace(/[\\/]+$/, '');
   if (trimmed === '') return '/';
   const sepIndex = Math.max(trimmed.lastIndexOf('/'), trimmed.lastIndexOf('\\'));

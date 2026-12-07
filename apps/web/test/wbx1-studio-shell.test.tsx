@@ -471,9 +471,9 @@ describe('WBX-1 three-column shell & unified agent sidebar', () => {
 
     // Quick create chat with a specific agent
     await user.click(screen.getByRole('button', { name: '使用 代码审查员 新建对话' }));
-    await waitFor(() =>
-      expect(api.createChat).toHaveBeenCalledWith({ roleId: reviewerRole.roleId })
-    );
+    await waitFor(() => expect(window.location.pathname).toBe('/chats/new'));
+    expect(window.location.search).toContain(`roleId=${reviewerRole.roleId}`);
+    expect(api.createChat).not.toHaveBeenCalled();
 
     // Quick open role settings -> non-chat page unmounts Chat-only WorkbenchSidebar cleanly
     await user.click(screen.getByRole('button', { name: '配置 架构设计师' }));
@@ -513,9 +513,9 @@ describe('WBX-1 three-column shell & unified agent sidebar', () => {
     await user.click(within(grouping).getByRole('button', { name: '智能体' }));
     await screen.findByText('点击发起新对话');
     await user.click(screen.getByRole('button', { name: '点击发起新对话' }));
-    await waitFor(() =>
-      expect(api.createChat).toHaveBeenCalledWith({ roleId: reviewerRole.roleId })
-    );
+    await waitFor(() => expect(window.location.pathname).toBe('/chats/new'));
+    expect(window.location.search).toContain(`roleId=${reviewerRole.roleId}`);
+    expect(api.createChat).not.toHaveBeenCalled();
 
     // Collapse Chat left rail via button -> swaps to 44px mini-rail
     await user.click(screen.getByRole('button', { name: '收起会话侧栏' }));
@@ -824,8 +824,12 @@ describe('WBX-1 R3 regression closures', () => {
     const user = userEvent.setup();
     render(<App />);
 
-    const alphaSidebarBtn = await screen.findByRole('button', { name: /重构三列工作台/ });
-    const betaSidebarBtn = screen.getByRole('button', { name: /标签焦点保持会话/ });
+    const alphaSidebarBtn = (await screen.findByText('重构三列工作台')).closest(
+      'button'
+    ) as HTMLButtonElement;
+    const betaSidebarBtn = (await screen.findByText('标签焦点保持会话')).closest(
+      'button'
+    ) as HTMLButtonElement;
 
     // Open both chat tabs, keeping Chat A open and Chat B in the tab strip
     await user.click(alphaSidebarBtn);
@@ -962,9 +966,13 @@ describe('WBX-1 R3 regression closures', () => {
     render(<App />);
 
     // Open Chat A then Chat B in tabs, and switch back to Chat A
-    await user.click(await screen.findByRole('button', { name: /重构三列工作台/ }));
+    await user.click(
+      (await screen.findByText('重构三列工作台')).closest('button') as HTMLButtonElement
+    );
     await screen.findByRole('tab', { name: chatAlpha.title });
-    await user.click(screen.getByRole('button', { name: /防串扰目标会话/ }));
+    await user.click(
+      (await screen.findByText('防串扰目标会话')).closest('button') as HTMLButtonElement
+    );
     await screen.findByRole('tab', { name: chatBeta.title });
     await user.click(screen.getByRole('tab', { name: chatAlpha.title }));
 
