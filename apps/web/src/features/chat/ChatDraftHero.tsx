@@ -165,6 +165,8 @@ export function ChatDraftHero({
   const roleTriggerRef = useRef<HTMLButtonElement>(null);
   const appliedInitialRoleIdRef = useRef<string | undefined>(undefined);
   const appliedInitialDirectoryRef = useRef<string | undefined>(initialDirectory);
+  const previousInitialRoleIdRef = useRef<string | undefined>(initialRoleId);
+  const autoFocusedRef = useRef(false);
 
   useEffect(() => {
     const listener = (chatId: string) => {
@@ -179,10 +181,26 @@ export function ChatDraftHero({
   }, []);
 
   useEffect(() => {
-    window.requestAnimationFrame(() => composerRef.current?.focus());
-  }, []);
+    if (autoFocusedRef.current) return;
+    const composerDisabled = sending || loading || roleId === '' || available.length === 0;
+    if (composerDisabled || rolePickerOpen) return;
+    const active = document.activeElement;
+    const canAutoFocus =
+      active === null || active === document.body || active === document.documentElement;
+    if (!canAutoFocus) return;
+    const frame = window.requestAnimationFrame(() => {
+      const composer = composerRef.current;
+      if (composer === null || composer.disabled) return;
+      composer.focus();
+      if (document.activeElement === composer) autoFocusedRef.current = true;
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [available.length, loading, roleId, rolePickerOpen, sending]);
 
   useEffect(() => {
+    const initialRoleChanged = previousInitialRoleIdRef.current !== initialRoleId;
+    previousInitialRoleIdRef.current = initialRoleId;
+    if (initialRoleChanged) autoFocusedRef.current = false;
     if (initialRoleId === undefined) appliedInitialRoleIdRef.current = undefined;
     if (initialBlocked) return;
     const initialAvailable =
@@ -288,6 +306,7 @@ export function ChatDraftHero({
   useEffect(() => {
     if (initialDirectory === appliedInitialDirectoryRef.current) return;
     appliedInitialDirectoryRef.current = initialDirectory;
+    autoFocusedRef.current = false;
     setDirectory(initialDirectory);
     const current = loadNewChatDraftMeta();
     if (initialDirectory === undefined) {
@@ -788,6 +807,7 @@ export function ChatDraftHero({
           <WorkspaceDirectoryPicker
             value={directory}
             allowClear
+            emptyLabel="未绑定目录（日常秒聊）"
             disabled={sending}
             busy={sending}
             onSelect={(nextDirectory) => selectDirectory(nextDirectory)}

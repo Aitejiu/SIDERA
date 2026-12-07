@@ -254,3 +254,32 @@ describe('CHAT-M1 R3 manual unread clearing', () => {
     expect(cleared.manualUnread?.[chatB.chatId]).toBeUndefined();
   });
 });
+
+describe('CHAT-M1 QA background completion polling', () => {
+  it('refreshes a background running chat within one second and lights its unread dot', async () => {
+    const runningB = {
+      ...chatB,
+      currentExecutionState: 'running' as const,
+      updatedAt: '2026-12-08T02:00:00.000Z'
+    };
+    api.listChats.mockResolvedValue([chatA, runningB]);
+    render(<App />);
+    const sidebar = await screen.findByRole('complementary', { name: '对话与智能体列表' });
+    await waitFor(() => expect(api.listChats).toHaveBeenCalled());
+    expect(api.listChats).toHaveBeenCalledTimes(1);
+
+    api.listChats.mockResolvedValue([
+      chatA,
+      { ...runningB, currentExecutionState: 'succeeded', updatedAt: '2026-12-08T06:00:00.000Z' }
+    ]);
+    await waitFor(
+      () =>
+        expect(
+          within(sidebar).getByText('会话 B').closest('.workbench-row-wrap')?.querySelector(
+            '.workbench-unread-dot'
+          )
+        ).not.toBeNull(),
+      { timeout: 4000 }
+    );
+  });
+});

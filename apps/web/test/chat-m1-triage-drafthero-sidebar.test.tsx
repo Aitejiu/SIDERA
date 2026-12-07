@@ -9,7 +9,7 @@ import { ChatDraftHero } from '../src/features/chat/ChatDraftHero.js';
 import { WorkbenchSidebar } from '../src/app/WorkbenchSidebar.js';
 import { CommandPalette } from '../src/shared/ui/CommandPalette.js';
 import { InlineTitleInput } from '../src/shared/ui/InlineTitleInput.js';
-import { matchesPinyin } from '../src/shared/ui/pinyinMatch.js';
+import { matchesPinyin, pinyinDictionarySize } from '../src/shared/ui/pinyinMatch.js';
 import {
   clearChatDraft,
   loadChatDraft,
@@ -158,6 +158,17 @@ describe('CHAT-M1 pinyin matching', () => {
     expect(matchesPinyin('架构审校员', 'jiagou')).toBe(true);
     expect(matchesPinyin('架构审校员', 'jgsxy')).toBe(true);
     expect(matchesPinyin('日常对话', 'zzz')).toBe(false);
+  });
+
+  it('covers GB2312 common characters and the black-box role names', () => {
+    expect(pinyinDictionarySize()).toBeGreaterThanOrEqual(3700);
+    for (const query of ['daimashencha', 'daimashenchaguan', 'dmscg', 'daimasc']) {
+      expect(matchesPinyin('代码审查官', query)).toBe(true);
+    }
+    expect(matchesPinyin('架构设计师', 'jgsjs')).toBe(true);
+    expect(matchesPinyin('性能优化专家', 'xnyhzj')).toBe(true);
+    expect(matchesPinyin('重构与调试', 'cgytiaoshi')).toBe(true);
+    expect(matchesPinyin('重构与调试', 'zgyds')).toBe(true);
   });
 });
 
@@ -1127,6 +1138,45 @@ describe('CHAT-M1 R3 initialRoleId reset', () => {
     rerender(<ChatDraftHero {...props} initialRoleId={ROLE_A.roleId} />);
     await waitFor(() =>
       expect(screen.getByRole('heading', { name: '日常助手' })).toBeVisible()
+    );
+  });
+});
+
+describe('CHAT-M1 QA focus after async roles', () => {
+  it('focuses the composer after a delayed role load enables it', async () => {
+    const props = {
+      loading: true,
+      error: null,
+      onCreated: vi.fn(),
+      onCancel: vi.fn()
+    };
+    const { rerender } = render(<ChatDraftHero {...props} roles={[]} />);
+    expect(screen.getByText('正在读取智能体…')).toBeVisible();
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    rerender(<ChatDraftHero {...props} loading={false} roles={[ROLE_A]} />);
+    const composer = screen.getByRole('textbox', { name: '给 日常助手 发消息' });
+    await waitFor(() => expect(document.activeElement).toBe(composer));
+  });
+});
+
+describe('CHAT-M1 QA unbound directory label', () => {
+  it('uses the daily-chat empty label and restores it after clearing the directory', () => {
+    const props = {
+      roles: [ROLE_A] as const,
+      loading: false,
+      error: null,
+      onCreated: vi.fn(),
+      onCancel: vi.fn()
+    };
+    const { rerender } = render(<ChatDraftHero {...props} />);
+    expect(screen.getByRole('button', { name: '选择工作区目录' })).toHaveTextContent(
+      '未绑定目录（日常秒聊）'
+    );
+    rerender(<ChatDraftHero {...props} initialDirectory="/repo/sidera" />);
+    expect(screen.getByRole('button', { name: '选择工作区目录' })).toHaveTextContent('sidera');
+    rerender(<ChatDraftHero {...props} />);
+    expect(screen.getByRole('button', { name: '选择工作区目录' })).toHaveTextContent(
+      '未绑定目录（日常秒聊）'
     );
   });
 });

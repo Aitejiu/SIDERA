@@ -30,6 +30,8 @@ export interface WorkspaceDirectoryPickerProps {
   readonly onSelect: (directory: string) => Promise<boolean | void> | boolean | void;
   readonly onClear?: () => void;
   readonly buttonClassName?: string;
+  /** Text shown when no directory is bound; defaults to "选择工作区". */
+  readonly emptyLabel?: string;
 }
 
 export function WorkspaceDirectoryPicker({
@@ -40,7 +42,8 @@ export function WorkspaceDirectoryPicker({
   busy = false,
   onSelect,
   onClear,
-  buttonClassName
+  buttonClassName,
+  emptyLabel
 }: WorkspaceDirectoryPickerProps) {
   const [open, setOpen] = useState(false);
   const [browseState, setBrowseState] = useState<'idle' | 'loading' | 'ready' | 'error'>('idle');
@@ -139,7 +142,7 @@ export function WorkspaceDirectoryPicker({
     }
   };
 
-  const leaf = directoryLeafName(value);
+  const leaf = value ? directoryLeafName(value) : (emptyLabel ?? directoryLeafName(undefined));
   const triggerDisabled = disabled || busy || blockedReason !== null;
 
   return (

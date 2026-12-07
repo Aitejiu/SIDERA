@@ -477,6 +477,7 @@ export function App() {
   const prefetchKeysRef = useRef<Set<string>>(new Set());
   const chatsByIdRef = useRef(new Map<string, ChatSummary>());
   chatsByIdRef.current = new Map(chats.map((chat) => [chat.chatId, chat]));
+  const backgroundPollKeyRef = useRef<string | null>(null);
   const runtimesRef = useRef(runtimes);
   runtimesRef.current = runtimes;
   const runtimeStatusesRef = useRef(runtimeStatuses);
@@ -927,17 +928,37 @@ export function App() {
     return () => window.clearTimeout(timer);
   }, [activityToast]);
 
+  const hasBackgroundRunningChat = useMemo(() => {
+    const viewed = route.kind === 'chat' ? route.id : null;
+    return chats.some((chat) => chat.chatId !== viewed && isChatRunning(chat));
+  }, [chats, route]);
+
   useEffect(() => {
-    if (route.kind === 'chat-list' || route.kind === 'chat' || route.kind === 'chat-draft') return;
-    if (tabs.tabs.length === 0) return;
+    const isChatRoute =
+      route.kind === 'chat' || route.kind === 'chat-list' || route.kind === 'chat-draft';
+    const period = hasBackgroundRunningChat
+      ? 1_000
+      : isChatRoute && chats.length > 0
+        ? 3_000
+        : !isChatRoute && tabs.tabs.length > 0
+          ? 4_000
+          : null;
+    if (period === null) return;
     let cancelled = false;
     let polling = false;
     const tick = async () => {
       if (polling || document.visibilityState !== 'visible') return;
       polling = true;
       try {
-        const next = await chatApi.listChats();
-        if (!cancelled) applyChatList(next);
+        const next = await chatApi.listChats(true);
+        if (!cancelled) {
+          const active = next.filter((chat) => chat.status === 'active');
+          const archived = next
+            .filter((chat) => chat.status === 'archived')
+            .sort((left, right) => right.updatedAt.localeCompare(left.updatedAt));
+          applyChatList(active);
+          setArchivedChats(archived);
+        }
       } catch {
         // Background observation is best-effort; the visible list keeps its last fact.
       } finally {
@@ -946,18 +967,24 @@ export function App() {
     };
     const timer = window.setInterval(() => {
       void tick();
-    }, 4_000);
+    }, period);
     const onVisibilityChange = () => {
       if (document.visibilityState === 'visible') void tick();
     };
     document.addEventListener('visibilitychange', onVisibilityChange);
-    void tick();
+    // Chat routes already performed the initial refresh on mount; non-chat
+    // routes keep one immediate background tick per route/tab shape.
+    const pollKey = `${route.kind}:${tabs.tabs.length}`;
+    if (!isChatRoute && backgroundPollKeyRef.current !== pollKey) {
+      backgroundPollKeyRef.current = pollKey;
+      void tick();
+    }
     return () => {
       cancelled = true;
       window.clearInterval(timer);
       document.removeEventListener('visibilitychange', onVisibilityChange);
     };
-  }, [applyChatList, route.kind, tabs.tabs.length]);
+  }, [applyChatList, chats.length, hasBackgroundRunningChat, route, tabs.tabs.length]);
 
   const pumpPrefetchQueue = useCallback(() => {
     while (
