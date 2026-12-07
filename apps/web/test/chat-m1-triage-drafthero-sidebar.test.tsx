@@ -11,6 +11,7 @@ import { CommandPalette } from '../src/shared/ui/CommandPalette.js';
 import { InlineTitleInput } from '../src/shared/ui/InlineTitleInput.js';
 import { matchesPinyin, pinyinDictionarySize } from '../src/shared/ui/pinyinMatch.js';
 import { PINYIN_POLYPHONES, PINYIN_SYLLABLE_CHARS } from '../src/shared/ui/pinyinDict.js';
+import { pushOverlay, removeOverlay } from '../src/shared/ui/overlayStack.js';
 import {
   clearChatDraft,
   loadChatDraft,
@@ -1222,5 +1223,105 @@ describe('CHAT-M1 QA-FIX R2 external navigation refocus', () => {
     (document.activeElement as HTMLElement | null)?.blur();
     rerender(<ChatDraftHero {...props} initialDirectory="/repo/b" />);
     await waitFor(() => expect(document.activeElement).toBe(composer));
+  });
+});
+
+describe('CHAT-M1 QA-FIX R3 real button focus', () => {
+  it('focuses the composer when real focused buttons enter or switch the draft route', async () => {
+    const user = userEvent.setup();
+    const alpha = chat({
+      chatId: 'a1111111-1111-4111-8111-111111111121',
+      title: 'Alpha 会话',
+      directory: '/repo/alpha'
+    });
+    const beta = chat({
+      chatId: 'b2222222-2222-4222-8222-222222222226',
+      title: 'Beta 会话',
+      directory: '/repo/beta'
+    });
+    api.listChats.mockResolvedValue([alpha, beta]);
+    window.history.replaceState({}, '', '/chats');
+    render(<App />);
+
+    const sidebar = await screen.findByRole('complementary', { name: '对话与智能体列表' });
+    const newChatButton = within(sidebar).getByRole('button', { name: '新建对话' });
+    newChatButton.focus();
+    await user.click(newChatButton);
+    const composer = await screen.findByRole('textbox', { name: '给 日常助手 发消息' });
+    await waitFor(() => expect(document.activeElement).toBe(composer));
+
+    const sameRouteButton = within(sidebar).getByRole('button', { name: '新建对话' });
+    sameRouteButton.focus();
+    await user.click(sameRouteButton);
+    await waitFor(() => expect(document.activeElement).toBe(composer));
+
+    const betaPlus = within(sidebar).getByRole('button', { name: '在 beta 新建对话' });
+    betaPlus.focus();
+    await user.click(betaPlus);
+    await waitFor(() => expect(document.activeElement).toBe(composer));
+    expect(screen.getByRole('button', { name: '选择工作区目录' })).toHaveTextContent('beta');
+  });
+
+  it('does not steal focus from an external text input while roles finish loading', async () => {
+    const search = document.createElement('input');
+    search.setAttribute('aria-label', 'sidebar search');
+    document.body.appendChild(search);
+    search.focus();
+    const props = {
+      roles: [] as readonly RoleSummary[],
+      loading: true,
+      error: null,
+      onCreated: vi.fn(),
+      onCancel: vi.fn()
+    };
+    const { rerender } = render(<ChatDraftHero {...props} />);
+    expect(screen.getByText('正在读取智能体…')).toBeVisible();
+    rerender(<ChatDraftHero {...props} loading={false} roles={[ROLE_A]} />);
+    await screen.findByRole('textbox', { name: '给 日常助手 发消息' });
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    expect(document.activeElement).toBe(search);
+    search.remove();
+  });
+
+  it('does not steal focus from an open overlay on a focusNonce bump', async () => {
+    const trigger = document.createElement('button');
+    trigger.textContent = 'outside overlay trigger';
+    document.body.appendChild(trigger);
+    trigger.focus();
+    const token = Symbol('qa-r3-overlay');
+    pushOverlay(token);
+    const props = {
+      roles: [ROLE_A] as const,
+      loading: false,
+      error: null,
+      onCreated: vi.fn(),
+      onCancel: vi.fn()
+    };
+    const { rerender } = render(<ChatDraftHero {...props} focusNonce={0} />);
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    expect(document.activeElement).toBe(trigger);
+    rerender(<ChatDraftHero {...props} focusNonce={1} />);
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    expect(document.activeElement).toBe(trigger);
+    removeOverlay(token);
+    trigger.remove();
+  });
+
+  it('does not steal focus from a control inside the draft hero', async () => {
+    const props = {
+      roles: [ROLE_A] as const,
+      loading: false,
+      error: null,
+      onCreated: vi.fn(),
+      onCancel: vi.fn()
+    };
+    const { rerender } = render(<ChatDraftHero {...props} focusNonce={0} />);
+    const composer = screen.getByRole('textbox', { name: '给 日常助手 发消息' });
+    await waitFor(() => expect(document.activeElement).toBe(composer));
+    const roleTrigger = screen.getByRole('button', { name: '切换智能体' });
+    roleTrigger.focus();
+    rerender(<ChatDraftHero {...props} focusNonce={1} />);
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    expect(document.activeElement).toBe(roleTrigger);
   });
 });

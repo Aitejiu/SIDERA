@@ -40,7 +40,12 @@ import {
 } from './attachmentStorage.js';
 import { chatApi } from '../../shared/api/client.js';
 import { matchesAnyPinyin } from '../../shared/ui/pinyinMatch.js';
-import { isTopOverlay, pushOverlay, removeOverlay } from '../../shared/ui/overlayStack.js';
+import {
+  hasOpenOverlay,
+  isTopOverlay,
+  pushOverlay,
+  removeOverlay
+} from '../../shared/ui/overlayStack.js';
 
 export const NEW_CHAT_DRAFT_KEY = '__new__';
 
@@ -51,6 +56,7 @@ export interface ChatDraftHeroProps {
   readonly resources?: readonly ResourceSummary[];
   readonly initialRoleId?: string;
   readonly initialDirectory?: string;
+  readonly focusNonce?: number;
   readonly loading: boolean;
   readonly error: string | null;
   readonly onCreated: (chat: ChatSummary, notice?: string) => void;
@@ -105,6 +111,23 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+function canAutoFocusComposer(heroRoot: HTMLElement | null): boolean {
+  if (hasOpenOverlay()) return false;
+  const active = document.activeElement;
+  if (active === null || active === document.body || active === document.documentElement) {
+    return true;
+  }
+  if (heroRoot !== null && heroRoot.contains(active)) return false;
+  if (
+    active instanceof HTMLInputElement ||
+    active instanceof HTMLTextAreaElement ||
+    (active instanceof HTMLElement && active.isContentEditable)
+  ) {
+    return false;
+  }
+  return true;
+}
+
 export function ChatDraftHero({
   roles,
   configs = [],
@@ -112,6 +135,7 @@ export function ChatDraftHero({
   resources = [],
   initialRoleId,
   initialDirectory,
+  focusNonce,
   loading,
   error,
   onCreated,
@@ -166,7 +190,9 @@ export function ChatDraftHero({
   const appliedInitialRoleIdRef = useRef<string | undefined>(undefined);
   const appliedInitialDirectoryRef = useRef<string | undefined>(initialDirectory);
   const previousInitialRoleIdRef = useRef<string | undefined>(initialRoleId);
+  const previousFocusNonceRef = useRef<number | undefined>(focusNonce);
   const autoFocusedRef = useRef(false);
+  const heroRef = useRef<HTMLElement>(null);
 
   useEffect(() => {
     const listener = (chatId: string) => {
@@ -302,19 +328,28 @@ export function ChatDraftHero({
   }, [initialDirectory]);
 
   useEffect(() => {
+    if (focusNonce === previousFocusNonceRef.current) return;
+    previousFocusNonceRef.current = focusNonce;
+    autoFocusedRef.current = false;
+  }, [focusNonce]);
+
+  useEffect(() => {
     if (composerRef.current !== null && document.activeElement === composerRef.current) {
       autoFocusedRef.current = true;
     }
     if (autoFocusedRef.current) return;
     const composerDisabled = sending || loading || roleId === '' || available.length === 0;
-    if (composerDisabled || rolePickerOpen) return;
-    const active = document.activeElement;
-    const canAutoFocus =
-      active === null || active === document.body || active === document.documentElement;
-    if (!canAutoFocus) return;
+    if (composerDisabled || rolePickerOpen || !canAutoFocusComposer(heroRef.current)) return;
     const frame = window.requestAnimationFrame(() => {
       const composer = composerRef.current;
-      if (composer === null || composer.disabled) return;
+      if (
+        composer === null ||
+        composer.disabled ||
+        rolePickerOpen ||
+        !canAutoFocusComposer(heroRef.current)
+      ) {
+        return;
+      }
       composer.focus();
       if (document.activeElement === composer) autoFocusedRef.current = true;
     });
@@ -322,6 +357,7 @@ export function ChatDraftHero({
   }, [
     available.length,
     directory,
+    focusNonce,
     initialDirectory,
     initialRoleId,
     loading,
@@ -670,7 +706,7 @@ export function ChatDraftHero({
   }
 
   return (
-    <section className="chat-draft-hero" aria-labelledby="chat-draft-heading">
+    <section ref={heroRef} className="chat-draft-hero" aria-labelledby="chat-draft-heading">
       <div className="chat-draft-hero__stage">
         {blockedRole !== undefined ? (
           <div className="notice notice-warn chat-draft-hero__blocked" role="status">

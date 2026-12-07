@@ -401,6 +401,7 @@ export function App() {
   const [archivedChats, setArchivedChats] = useState<readonly ChatSummary[]>([]);
   const [sidebarArchivedView, setSidebarArchivedView] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
+  const [draftFocusNonce, setDraftFocusNonce] = useState(0);
   const [readState, setReadState] = useState<ChatReadState>(loadChatReadState);
   const [lastActiveChatId, setLastActiveChatId] = useState<string | null>(readLastActiveChatId);
   const [closePrompt, setClosePrompt] = useState<ObjectTab | null>(null);
@@ -1486,12 +1487,14 @@ export function App() {
   );
 
   const handleNewChat = useCallback(() => {
+    setDraftFocusNonce((current) => current + 1);
     go('/chats/new', { kind: 'chat-draft' });
     setTabs((current) => ({ ...current, activeKey: null }));
   }, [go]);
 
   const handleNewChatInProject = useCallback(
     (directory: string) => {
+      setDraftFocusNonce((current) => current + 1);
       go(`/chats/new?directory=${encodeURIComponent(directory)}`, {
         kind: 'chat-draft',
         directory
@@ -1503,6 +1506,7 @@ export function App() {
 
   const handleOpenRoleNewChat = useCallback(
     (roleId: string) => {
+      setDraftFocusNonce((current) => current + 1);
       go(`/chats/new?roleId=${encodeURIComponent(roleId)}`, {
         kind: 'chat-draft',
         roleId
@@ -2129,6 +2133,7 @@ export function App() {
           resources={resources}
           initialRoleId={route.roleId}
           initialDirectory={route.directory}
+          focusNonce={draftFocusNonce}
           loading={!rolesLoaded}
           error={roleError}
           onCreated={commitCreatedChat}
