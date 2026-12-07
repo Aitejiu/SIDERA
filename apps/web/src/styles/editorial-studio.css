@@ -8512,8 +8512,10 @@
 }
 
 .workbench-row-wrap:hover .workbench-project-row__time,
+.workbench-row-wrap:hover .workbench-session-row__time,
 .workbench-row-wrap:hover .workbench-recent-row__top time,
 .workbench-row-wrap:focus-within .workbench-project-row__time,
+.workbench-row-wrap:focus-within .workbench-session-row__time,
 .workbench-row-wrap:focus-within .workbench-recent-row__top time {
   visibility: hidden;
 }
@@ -8595,10 +8597,14 @@
   flex: 0 0 auto;
   width: 6px;
   height: 6px;
-  margin-left: 6px;
+  margin-right: 5px;
   border-radius: 50%;
-  background: var(--accent, #2f6fed);
+  background: #2563eb;
   vertical-align: middle;
+}
+
+[data-theme="dark"] .workbench-unread-dot {
+  background: #3b82f6;
 }
 
 .workbench-pinned-group {

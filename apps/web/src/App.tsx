@@ -906,7 +906,6 @@ export function App() {
   useEffect(() => {
     viewedChatIdRef.current = route.kind === 'chat' ? route.id : null;
     if (route.kind !== 'chat') return;
-    setReadState((current) => markChatVisited(route.id, new Date().toISOString()));
     unconfirmedCompletionIdsRef.current.delete(route.id);
     setLastActiveChatId(route.id);
     setRecentlyCompletedIds((current) => {
@@ -1344,6 +1343,16 @@ export function App() {
     return ids;
   }, [chats, readState, viewedChatId]);
 
+  useEffect(() => {
+    if (route.kind !== 'chat' || activeChat === undefined) return;
+    const current = loadChatReadState();
+    const visitedAt = current.lastVisitedAt[activeChat.chatId];
+    if (visitedAt !== undefined && visitedAt >= activeChat.updatedAt) return;
+    const now = new Date().toISOString();
+    const at = activeChat.updatedAt > now ? activeChat.updatedAt : now;
+    setReadState(markChatVisited(activeChat.chatId, at));
+  }, [activeChat?.chatId, activeChat?.updatedAt, route.kind]);
+
   const go = useCallback((path: string, next: Route) => {
     navigate(path);
     setRoute(next);
@@ -1676,12 +1685,11 @@ export function App() {
           restored,
           ...current.filter((item) => item.chatId !== chat.chatId)
         ]);
-        if (archivedChats.length <= 1) setSidebarArchivedView(false);
       } catch (error) {
         setChatError(error instanceof Error ? error.message : String(error));
       }
     },
-    [archivedChats.length]
+    []
   );
 
   const handleDeleteArchivedChat = useCallback(
@@ -1689,12 +1697,11 @@ export function App() {
       try {
         await chatApi.deleteChat(chat.chatId, chat.revision);
         setArchivedChats((current) => current.filter((item) => item.chatId !== chat.chatId));
-        if (archivedChats.length <= 1) setSidebarArchivedView(false);
       } catch (error) {
         setChatError(error instanceof Error ? error.message : String(error));
       }
     },
-    [archivedChats.length]
+    []
   );
 
   const handlePinChat = useCallback(async (chat: ChatSummary) => {
@@ -2491,7 +2498,9 @@ export function App() {
       onRetryRoles={() => void refreshRoles()}
       onPinChat={handlePinChat}
       onRenameChat={handleRenameChat}
-      onArchiveChat={handleArchive}
+      onArchiveChat={(chat) => {
+        void handleArchive(chat).catch(() => undefined);
+      }}
       onStopChat={handleStopChat}
       onUnarchiveChat={handleUnarchiveChat}
       onDeleteChat={handleDeleteArchivedChat}
@@ -2702,6 +2711,7 @@ export function App() {
         roles={roles}
         activeChatId={route.kind === 'chat' ? route.id : null}
         firstMessageByChatId={firstMessageByChatId}
+        workspaceByChatId={workspaceByChatId}
         theme={layoutPrefs.theme}
         onClose={() => setPaletteOpen(false)}
         onSelectChat={handleSelectChat}

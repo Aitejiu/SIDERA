@@ -1,10 +1,17 @@
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import { Command, CornerDownLeft, FolderPlus, MessageSquare, Moon, PanelLeft, Plus, Search, Sun, Archive, Bot } from 'lucide-react';
 
-import type { ChatSummary, RoleSummary } from '../../features/chat/types.js';
-import { deriveChatTaskTitle, projectNameFromPath } from '../../features/chat/chatOverview.js';
+import type { ChatSummary, ChatWorkspaceSummary, RoleSummary } from '../../features/chat/types.js';
+import {
+  chatBranchLabel,
+  chatIsWorktree,
+  chatProjectPath,
+  deriveChatTaskTitle,
+  projectNameFromPath
+} from '../../features/chat/chatOverview.js';
 import { matchesAnyPinyin } from './pinyinMatch.js';
 import { isTopOverlay, pushOverlay, removeOverlay } from './overlayStack.js';
+import { isComposingKey } from './imeGuard.js';
 import { ActorAvatar } from '../../features/roles/ActorAvatar.js';
 
 export interface CommandPaletteProps {
@@ -13,6 +20,7 @@ export interface CommandPaletteProps {
   readonly roles: readonly RoleSummary[];
   readonly activeChatId?: string | null;
   readonly firstMessageByChatId?: Readonly<Record<string, string>>;
+  readonly workspaceByChatId?: Readonly<Record<string, ChatWorkspaceSummary>>;
   readonly theme: 'light' | 'dark' | 'system';
   readonly onClose: () => void;
   readonly onSelectChat: (chat: ChatSummary) => void;
@@ -54,6 +62,7 @@ export function CommandPalette({
   roles,
   activeChatId = null,
   firstMessageByChatId = {},
+  workspaceByChatId = {},
   theme,
   onClose,
   onSelectChat,
@@ -71,6 +80,8 @@ export function CommandPalette({
   const listRef = useRef<HTMLDivElement>(null);
   const tokenRef = useRef<symbol>(Symbol('command-palette'));
   const restoreFocusRef = useRef<HTMLElement | null>(null);
+  const restoreOnCloseRef = useRef(true);
+  const frameRef = useRef<number | null>(null);
 
   const roleById = useMemo(() => new Map(roles.map((role) => [role.roleId, role])), [roles]);
 
@@ -89,12 +100,23 @@ export function CommandPalette({
     const chatItems: PaletteItem[] = chats.map((chat) => {
       const role = roleById.get(chat.roleId);
       const title = deriveChatTaskTitle(chat, role?.name, firstMessageByChatId[chat.chatId]);
-      const project = projectNameFromPath(chat.directory ?? null);
+      const workspace = workspaceByChatId[chat.chatId];
+      const project = projectNameFromPath(chatProjectPath(chat, workspace));
+      const branch = chatBranchLabel(chat, workspace);
+      const isWorktree = chatIsWorktree(chat, workspace);
+      const hint = [
+        chat.parentChatId !== undefined ? '子任务' : null,
+        project,
+        isWorktree ? '🌿 worktree' : null,
+        branch
+      ]
+        .filter((part): part is string => part !== null && part !== '')
+        .join(' · ');
       return {
         key: `chat:${chat.chatId}`,
         kind: 'chat',
         label: title,
-        hint: chat.parentChatId !== undefined ? `子任务 · ${project}` : project,
+        hint,
         chat
       };
     });
@@ -163,7 +185,8 @@ export function CommandPalette({
     projectDirectories,
     roleById,
     roles,
-    theme
+    theme,
+    workspaceByChatId
   ]);
 
   const filtered = useMemo(() => {
@@ -189,16 +212,38 @@ export function CommandPalette({
     if (!open) return;
     restoreFocusRef.current =
       document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    restoreOnCloseRef.current = true;
     pushOverlay(tokenRef.current);
     setQuery('');
     setActiveIndex(0);
-    window.requestAnimationFrame(() => inputRef.current?.focus());
+    frameRef.current = window.requestAnimationFrame(() => inputRef.current?.focus());
     return () => {
       removeOverlay(tokenRef.current);
+      if (frameRef.current !== null) {
+        window.cancelAnimationFrame(frameRef.current);
+        frameRef.current = null;
+      }
       const restore = restoreFocusRef.current;
-      if (restore !== null && restore.isConnected) restore.focus();
+      if (restoreOnCloseRef.current && restore !== null && restore.isConnected) {
+        restore.focus();
+      }
     };
   }, [open]);
+
+  useEffect(() => {
+    if (!open) return;
+    const handleEscape = (event: globalThis.KeyboardEvent) => {
+      if (event.key !== 'Escape') return;
+      if (isComposingKey(event)) return;
+      if (!isTopOverlay(tokenRef.current)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      restoreOnCloseRef.current = true;
+      onClose();
+    };
+    document.addEventListener('keydown', handleEscape, true);
+    return () => document.removeEventListener('keydown', handleEscape, true);
+  }, [onClose, open]);
 
   useEffect(() => {
     setActiveIndex((current) => (current >= filtered.length ? 0 : current));
@@ -217,6 +262,7 @@ export function CommandPalette({
       const target = event.target as Node | null;
       if (target === null) return;
       if (dialogRef.current?.contains(target)) return;
+      restoreOnCloseRef.current = true;
       onClose();
     };
     document.addEventListener('pointerdown', handlePointerDown, true);
@@ -226,6 +272,7 @@ export function CommandPalette({
   if (!open) return null;
 
   const runItem = (item: PaletteItem) => {
+    restoreOnCloseRef.current = false;
     if (item.kind === 'chat') onSelectChat(item.chat);
     else if (item.kind === 'role') onNewChatWithRole(item.role.roleId);
     else item.run();
@@ -233,13 +280,7 @@ export function CommandPalette({
   };
 
   const handleKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
-    if (event.key === 'Escape') {
-      if (!isTopOverlay(tokenRef.current)) return;
-      event.preventDefault();
-      event.stopPropagation();
-      onClose();
-      return;
-    }
+    if (isComposingKey(event)) return;
     if (event.key === 'ArrowDown') {
       event.preventDefault();
       setActiveIndex((current) => (filtered.length === 0 ? 0 : (current + 1) % filtered.length));

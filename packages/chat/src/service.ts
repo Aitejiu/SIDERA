@@ -545,17 +545,8 @@ export class ChatServiceImpl implements ChatService {
     // advance between the caller's read and this write.
     const row = this.#store.renameChatUnconditional(chatId, title);
     if (!row) {
-      const latest = this.#store.getChat(chatId);
-      if (latest === undefined) {
-        throw new ChatModuleError('chat_not_found', 'Chat was not found.', 'chat_not_found');
-      }
-      if (latest.status === 'archived') {
-        throw new ChatModuleError(
-          'chat_archived',
-          'Archived chats cannot be renamed.',
-          'chat_archived'
-        );
-      }
+      // The chat was read as active immediately above and this path has no
+      // await, so only an unexpected storage failure can reach here.
       throw new ChatModuleError('chat_busy', 'Chat could not be renamed.', 'chat_busy');
     }
     await this.#appendRecord(chatId, 'chat.renamed', { title: row.title, revision: row.revision });
@@ -708,11 +699,7 @@ export class ChatServiceImpl implements ChatService {
     }
     this.#listeners.delete(chatId);
     if (this.#attachmentsDirectory !== undefined) {
-      try {
-        await removeAttachmentDirectory(this.#attachmentsDirectory, chatId);
-      } catch {
-        // Best effort: the database rows are already gone.
-      }
+      await removeAttachmentDirectory(this.#attachmentsDirectory, chatId);
     }
     return { deleted: true, chatId };
   }

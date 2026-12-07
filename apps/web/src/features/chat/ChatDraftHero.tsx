@@ -53,8 +53,6 @@ export interface ChatDraftHeroProps {
   readonly initialDirectory?: string;
   readonly loading: boolean;
   readonly error: string | null;
-  readonly busy?: boolean;
-  readonly submitError?: string | null;
   readonly onCreated: (chat: ChatSummary, notice?: string) => void;
   readonly onCancel: () => void;
 }
@@ -116,8 +114,6 @@ export function ChatDraftHero({
   initialDirectory,
   loading,
   error,
-  busy = false,
-  submitError = null,
   onCreated,
   onCancel
 }: ChatDraftHeroProps) {
@@ -167,6 +163,8 @@ export function ChatDraftHero({
   const rolePickerRef = useRef<HTMLDivElement>(null);
   const rolePickerToken = useRef<symbol>(Symbol('draft-role-picker'));
   const roleTriggerRef = useRef<HTMLButtonElement>(null);
+  const appliedInitialRoleIdRef = useRef<string | undefined>(undefined);
+  const appliedInitialDirectoryRef = useRef<string | undefined>(initialDirectory);
 
   useEffect(() => {
     const listener = (chatId: string) => {
@@ -186,7 +184,15 @@ export function ChatDraftHero({
 
   useEffect(() => {
     if (initialBlocked) return;
-    if (initialRoleId !== undefined && available.some((role) => role.roleId === initialRoleId)) {
+    const initialAvailable =
+      initialRoleId !== undefined &&
+      available.some((role) => role.roleId === initialRoleId);
+    const intentChanged = initialRoleId !== appliedInitialRoleIdRef.current;
+    if (
+      initialAvailable &&
+      (intentChanged || !available.some((role) => role.roleId === roleId))
+    ) {
+      appliedInitialRoleIdRef.current = initialRoleId;
       setRoleId(initialRoleId);
       return;
     }
@@ -270,17 +276,27 @@ export function ChatDraftHero({
     ? requestedRole
     : undefined;
 
-  const persistMeta = useCallback(
-    (patch: ChatNewDraftMeta) => {
-      const current = loadNewChatDraftMeta();
-      saveNewChatDraftMeta({
-        ...current,
-        ...patch,
-        ...(patch.directory === undefined ? {} : { directory: patch.directory })
-      });
-    },
-    []
-  );
+  const persistMeta = useCallback((patch: ChatNewDraftMeta) => {
+    const current = loadNewChatDraftMeta();
+    saveNewChatDraftMeta({
+      ...current,
+      ...patch
+    });
+  }, []);
+
+  useEffect(() => {
+    if (initialDirectory === appliedInitialDirectoryRef.current) return;
+    appliedInitialDirectoryRef.current = initialDirectory;
+    setDirectory(initialDirectory);
+    const current = loadNewChatDraftMeta();
+    if (initialDirectory === undefined) {
+      const next = { ...current };
+      delete (next as { directory?: string }).directory;
+      saveNewChatDraftMeta(next);
+    } else {
+      saveNewChatDraftMeta({ ...current, directory: initialDirectory });
+    }
+  }, [initialDirectory]);
 
   const updateDraftText = (value: string) => {
     const stored = updateChatDraft(
@@ -421,6 +437,7 @@ export function ChatDraftHero({
   };
 
   const selectRole = (nextRoleId: string) => {
+    appliedInitialRoleIdRef.current = initialRoleId;
     setRoleId(nextRoleId);
     setPermissionOverride(null);
     const current = loadNewChatDraftMeta();
@@ -456,17 +473,13 @@ export function ChatDraftHero({
   const quickPrompts = directory === undefined ? GENERIC_PROMPTS : CODE_PROMPTS;
 
   const send = async (text: string, refs: readonly ChatProjectRef[]): Promise<boolean> => {
-    if (sending || busy) return false;
+    if (sending) return false;
     if (selectedRole === undefined) {
       setSendError('请先选择一个可用智能体。');
       return false;
     }
-    if (
-      draftAttachments.some(
-        (attachment) => attachment.status !== 'ready' && attachment.status !== 'uploading'
-      )
-    ) {
-      setSendError('附件尚未准备好；请移除或重新选择后再发送。');
+    if (draftAttachments.some((attachment) => attachment.status !== 'ready')) {
+      setSendError('附件尚未准备好；请等待上传完成或移除异常附件后再发送。');
       return false;
     }
     const draft = loadChatDraft(NEW_CHAT_DRAFT_KEY);
@@ -494,14 +507,11 @@ export function ChatDraftHero({
     try {
       const metaNow = loadNewChatDraftMeta();
       if (metaNow.model !== undefined || metaNow.thinking !== undefined) {
-        await chatApi.updateSettings(chatId, {
+        created = await chatApi.updateSettings(chatId, {
           expectedRevision: created.revision,
           ...(metaNow.model === undefined ? {} : { model: metaNow.model }),
           ...(metaNow.thinking === undefined ? {} : { thinking: metaNow.thinking })
         });
-      }
-      if (draftAttachments.some((attachment) => attachment.status === 'uploading')) {
-        throw new Error('附件仍在准备中，请稍后重试。');
       }
       for (const attachment of attachments) {
         const blob = await getAttachmentBlob(NEW_CHAT_DRAFT_KEY, attachment.clientUploadId);
@@ -554,8 +564,7 @@ export function ChatDraftHero({
             }
           : { ...attachment, status: 'ready' as const, attachmentId, error: undefined };
       });
-      const migratedDraft = updateChatDraft(chatId, text, refs, 0, migrated);
-      void migratedDraft;
+      updateChatDraft(chatId, text, refs, 0, migrated);
       for (const attachment of attachments) {
         if (uploaded.has(attachment.clientUploadId)) {
           await deleteAttachmentBlob(NEW_CHAT_DRAFT_KEY, attachment.clientUploadId);
@@ -778,7 +787,7 @@ export function ChatDraftHero({
           <WorkspaceDirectoryPicker
             value={directory}
             allowClear
-            disabled={sending || busy}
+            disabled={sending}
             busy={sending}
             onSelect={(nextDirectory) => selectDirectory(nextDirectory)}
             onClear={clearDirectory}
@@ -789,7 +798,7 @@ export function ChatDraftHero({
               permissionOverride !== null && permissionOverride !== roleDefaultPermissionMode
             }
             supportedModes={supportedModes}
-            disabled={sending || busy || selectedRole === undefined}
+            disabled={sending || selectedRole === undefined}
             busy={sending}
             onSelect={changePermissionMode}
           />
@@ -798,9 +807,9 @@ export function ChatDraftHero({
           </span>
         </div>
 
-        {sendError ?? submitError ? (
+        {sendError !== null ? (
           <p className="form-error" role="alert">
-            {sendError ?? submitError}
+            {sendError}
           </p>
         ) : null}
 
@@ -832,10 +841,10 @@ export function ChatDraftHero({
           onRetryAttachment={retryAttachment}
           onSend={send}
           onStop={async () => undefined}
-          sending={sending || busy}
+          sending={sending}
           stopping={false}
           running={false}
-          disabled={selectedRole === undefined || busy}
+          disabled={selectedRole === undefined}
           error={sendError}
           blockedReason={null}
           roleName={selectedRole?.name ?? '这个角色'}

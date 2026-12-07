@@ -80,16 +80,6 @@ export function markChatUnread(chatId: string): ChatReadState {
   return next;
 }
 
-export function clearChatUnread(chatId: string): ChatReadState {
-  const current = loadChatReadState();
-  if (current.manualUnread[chatId] !== true) return current;
-  const manualUnread = { ...current.manualUnread };
-  delete manualUnread[chatId];
-  const next = { lastVisitedAt: current.lastVisitedAt, manualUnread };
-  save(next);
-  return next;
-}
-
 export function seedReadBaseline(
   state: ChatReadState,
   chats: readonly ChatSummary[]

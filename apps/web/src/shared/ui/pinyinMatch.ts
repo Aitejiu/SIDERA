@@ -36,22 +36,18 @@ function isHan(value: string): boolean {
   return /[\u4e00-\u9fff]/.test(value);
 }
 
-function tokenize(text: string): { syllables: string[]; allMapped: boolean } {
+function tokenize(text: string): string[] {
   const syllables: string[] = [];
-  let allMapped = true;
   for (const char of text) {
     const mapped = PINYIN[char];
     if (mapped !== undefined) {
       syllables.push(mapped);
       continue;
     }
-    if (isHan(char)) {
-      allMapped = false;
-      continue;
-    }
+    if (isHan(char)) continue;
     if (/[a-z0-9]/i.test(char)) syllables.push(char.toLowerCase());
   }
-  return { syllables, allMapped };
+  return syllables;
 }
 
 /**
@@ -81,7 +77,7 @@ export function matchesPinyin(text: string, query: string): boolean {
   const lower = text.toLowerCase();
   if (lower.includes(query.trim().toLowerCase())) return true;
   if (!isHan(text)) return false;
-  const { syllables } = tokenize(text);
+  const syllables = tokenize(text);
   if (syllables.length === 0) return false;
   const full = syllables.join('');
   if (full.startsWith(normalized)) return true;

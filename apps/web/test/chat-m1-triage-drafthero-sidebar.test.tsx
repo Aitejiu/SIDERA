@@ -10,7 +10,12 @@ import { WorkbenchSidebar } from '../src/app/WorkbenchSidebar.js';
 import { CommandPalette } from '../src/shared/ui/CommandPalette.js';
 import { InlineTitleInput } from '../src/shared/ui/InlineTitleInput.js';
 import { matchesPinyin } from '../src/shared/ui/pinyinMatch.js';
-import { clearChatDraft } from '../src/features/chat/draft.js';
+import {
+  clearChatDraft,
+  loadChatDraft,
+  saveNewChatDraftMeta,
+  updateChatDraft
+} from '../src/features/chat/draft.js';
 import type {
   ChatSummary,
   ChatWorkspaceSummary,
@@ -39,6 +44,16 @@ const api = vi.hoisted(() => ({
   deleteChat: vi.fn(),
   getChat: vi.fn(),
   getChatWorkspace: vi.fn()
+}));
+
+const attachmentState = vi.hoisted(() => ({
+  blob: undefined as Blob | undefined
+}));
+
+vi.mock('../src/features/chat/attachmentStorage.js', () => ({
+  getAttachmentBlob: vi.fn(async () => attachmentState.blob),
+  putAttachmentBlob: vi.fn(async () => true),
+  deleteAttachmentBlob: vi.fn(async () => undefined)
 }));
 
 vi.mock('../src/shared/api/client.js', async (importOriginal) => {
@@ -520,5 +535,569 @@ describe('CHAT-M1 command palette', () => {
     );
     expect(document.activeElement).toBe(trigger);
     trigger.remove();
+  });
+});
+
+describe('CHAT-M1 R2 repairs', () => {
+  it('does not bounce a manually selected role back to initialRoleId and keeps the draft', async () => {
+    const user = userEvent.setup();
+    render(
+      <ChatDraftHero
+        roles={[ROLE_A, ROLE_B]}
+        initialRoleId={ROLE_A.roleId}
+        loading={false}
+        error={null}
+        onCreated={vi.fn()}
+        onCancel={vi.fn()}
+      />
+    );
+    const composer = screen.getByRole('textbox', { name: '给 日常助手 发消息' });
+    await user.type(composer, '切换角色也要保留');
+    await user.click(screen.getByRole('button', { name: '切换智能体' }));
+    await user.click(screen.getByRole('option', { name: /架构审校员/ }));
+    expect(screen.getByRole('textbox', { name: '给 架构审校员 发消息' })).toHaveValue(
+      '切换角色也要保留'
+    );
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(screen.getByRole('heading', { name: '架构审校员' })).toBeVisible();
+    expect(screen.getByRole('textbox', { name: '给 架构审校员 发消息' })).toHaveValue(
+      '切换角色也要保留'
+    );
+  });
+
+  it('syncs initialDirectory changes on an already mounted draft hero', () => {
+    const { rerender } = render(
+      <ChatDraftHero
+        roles={[ROLE_A]}
+        initialDirectory="/repo/a"
+        loading={false}
+        error={null}
+        onCreated={vi.fn()}
+        onCancel={vi.fn()}
+      />
+    );
+    expect(screen.getByRole('button', { name: /梳理仓库架构与核心模块/ })).toBeVisible();
+    rerender(
+      <ChatDraftHero
+        roles={[ROLE_A]}
+        initialDirectory="/repo/b"
+        loading={false}
+        error={null}
+        onCreated={vi.fn()}
+        onCancel={vi.fn()}
+      />
+    );
+    expect(screen.getByRole('button', { name: '选择工作区目录' })).toHaveTextContent('b');
+    expect(screen.getByRole('button', { name: /梳理仓库架构与核心模块/ })).toBeVisible();
+    rerender(
+      <ChatDraftHero
+        roles={[ROLE_A]}
+        loading={false}
+        error={null}
+        onCreated={vi.fn()}
+        onCancel={vi.fn()}
+      />
+    );
+    expect(screen.getByRole('button', { name: /帮我分析这个问题的关键点/ })).toBeVisible();
+  });
+
+  it('renders three-level task chains without loss and collapses descendants', async () => {
+    const user = userEvent.setup();
+    const parent = chat({ chatId: 'a1111111-1111-4111-8111-111111111111', title: '父任务 A' });
+    const middle = chat({
+      chatId: 'b2222222-2222-4222-8222-222222222222',
+      title: '子任务 B',
+      parentChatId: parent.chatId
+    });
+    const leaf = chat({
+      chatId: 'c3333333-3333-4333-8333-333333333333',
+      title: '孙任务 C',
+      parentChatId: middle.chatId
+    });
+    render(
+      <WorkbenchSidebar
+        active="chats"
+        chats={[parent, middle, leaf]}
+        roles={[ROLE_A]}
+        onOpenChats={vi.fn()}
+        onOpenRoles={vi.fn()}
+        onOpenSkills={vi.fn()}
+        onOpenRuntimes={vi.fn()}
+        onOpenConnections={vi.fn()}
+        onSelectChat={vi.fn()}
+      />
+    );
+    expect(screen.getByText('父任务 A')).toBeVisible();
+    expect(screen.getByText('子任务 B')).toBeVisible();
+    expect(screen.getByText('孙任务 C')).toBeVisible();
+    await user.click(screen.getByRole('button', { name: '收起 父任务 A 的子任务' }));
+    expect(screen.queryByText('子任务 B')).not.toBeInTheDocument();
+    expect(screen.queryByText('孙任务 C')).not.toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: '展开 父任务 A 的子任务' }));
+    expect(screen.getByText('子任务 B')).toBeVisible();
+    expect(screen.getByText('孙任务 C')).toBeVisible();
+  });
+
+  it('renders cyclic parent references safely without dropping either chat', () => {
+    const first = chat({
+      chatId: 'a1111111-1111-4111-8111-111111111112',
+      title: '环路 A',
+      parentChatId: 'b2222222-2222-4222-8222-222222222223'
+    });
+    const second = chat({
+      chatId: 'b2222222-2222-4222-8222-222222222223',
+      title: '环路 B',
+      parentChatId: first.chatId
+    });
+    render(
+      <WorkbenchSidebar
+        active="chats"
+        chats={[first, second]}
+        roles={[ROLE_A]}
+        onOpenChats={vi.fn()}
+        onOpenRoles={vi.fn()}
+        onOpenSkills={vi.fn()}
+        onOpenRuntimes={vi.fn()}
+        onOpenConnections={vi.fn()}
+        onSelectChat={vi.fn()}
+      />
+    );
+    expect(screen.getByText('环路 A')).toBeVisible();
+    expect(screen.getByText('环路 B')).toBeVisible();
+  });
+
+  it('does not show an empty active-list state when every chat is pinned and hides empty pinned search groups', async () => {
+    const user = userEvent.setup();
+    const pinnedA = chat({
+      chatId: 'a1111111-1111-4111-8111-111111111113',
+      title: '置顶 A',
+      pinnedAt: '2026-12-08T00:00:00.000Z'
+    });
+    const pinnedB = chat({
+      chatId: 'b2222222-2222-4222-8222-222222222224',
+      title: '置顶 B',
+      pinnedAt: '2026-12-08T00:01:00.000Z'
+    });
+    render(
+      <WorkbenchSidebar
+        active="chats"
+        chats={[pinnedA, pinnedB]}
+        roles={[ROLE_A]}
+        onOpenChats={vi.fn()}
+        onOpenRoles={vi.fn()}
+        onOpenSkills={vi.fn()}
+        onOpenRuntimes={vi.fn()}
+        onOpenConnections={vi.fn()}
+        onSelectChat={vi.fn()}
+      />
+    );
+    expect(screen.getByText('置顶 A')).toBeVisible();
+    expect(screen.getByText('置顶 B')).toBeVisible();
+    expect(screen.queryByText('还没有对话。')).not.toBeInTheDocument();
+    const search = screen.getByRole('searchbox', { name: '搜索智能体或对话' });
+    await user.type(search, '不存在的关键字');
+    expect(screen.queryByText('置顶')).not.toBeInTheDocument();
+  });
+
+  it('disables mark-as-unread for the currently viewed chat', async () => {
+    const target = chat({
+      chatId: 'a1111111-1111-4111-8111-111111111114',
+      title: '当前会话'
+    });
+    render(
+      <WorkbenchSidebar
+        active="chats"
+        chats={[target]}
+        roles={[ROLE_A]}
+        activeChatId={target.chatId}
+        onOpenChats={vi.fn()}
+        onOpenRoles={vi.fn()}
+        onOpenSkills={vi.fn()}
+        onOpenRuntimes={vi.fn()}
+        onOpenConnections={vi.fn()}
+        onSelectChat={vi.fn()}
+        onMarkUnread={vi.fn()}
+      />
+    );
+    fireEvent.contextMenu(screen.getByText('当前会话'));
+    const menu = screen.getByRole('menu', { name: '当前会话 的会话操作' });
+    const item = within(menu).getByRole('menuitem', { name: /标为未读/ });
+    expect(item).toHaveAttribute('aria-disabled', 'true');
+    expect(within(item).getByText('当前正在查看')).toBeVisible();
+  });
+
+  it('guards CommandPalette IME Enter and shows project plus worktree branch metadata', () => {
+    const child = chat({
+      chatId: 'a1111111-1111-4111-8111-111111111115',
+      title: 'Worktree 子任务',
+      parentChatId: 'b2222222-2222-4222-8222-222222222225',
+      directory: '/repo/sidera-worktree'
+    });
+    const onSelectChat = vi.fn();
+    const onClose = vi.fn();
+    render(
+      <CommandPalette
+        open
+        chats={[child]}
+        roles={[ROLE_A]}
+        workspaceByChatId={{ [child.chatId]: workspace(child, true) }}
+        theme="light"
+        onClose={onClose}
+        onSelectChat={onSelectChat}
+        onNewChatWithRole={vi.fn()}
+        onNewChat={vi.fn()}
+        onNewChatInDirectory={vi.fn()}
+        onOpenArchived={vi.fn()}
+        onToggleSidebar={vi.fn()}
+        onToggleTheme={vi.fn()}
+      />
+    );
+    expect(screen.getByRole('option', { name: /Worktree 子任务/ })).toHaveTextContent(
+      'sidera'
+    );
+    expect(screen.getByRole('option', { name: /Worktree 子任务/ })).toHaveTextContent(
+      'feat/subtask'
+    );
+    const search = screen.getByRole('textbox', { name: '搜索会话、智能体或动作' });
+    fireEvent.keyDown(search, { key: 'Enter', isComposing: true, keyCode: 229 });
+    expect(onSelectChat).not.toHaveBeenCalled();
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it('returns focus to the context-menu trigger on Escape and skips disabled items', async () => {
+    const running = chat({
+      chatId: 'a1111111-1111-4111-8111-111111111116',
+      title: '运行中菜单会话',
+      currentExecutionState: 'running'
+    });
+    const { container } = render(
+      <WorkbenchSidebar
+        active="chats"
+        chats={[running]}
+        roles={[ROLE_A]}
+        activeChatId={running.chatId}
+        onOpenChats={vi.fn()}
+        onOpenRoles={vi.fn()}
+        onOpenSkills={vi.fn()}
+        onOpenRuntimes={vi.fn()}
+        onOpenConnections={vi.fn()}
+        onSelectChat={vi.fn()}
+        onMarkUnread={vi.fn()}
+        onArchiveChat={vi.fn()}
+      />
+    );
+    const rowButton = container.querySelector<HTMLButtonElement>('.workbench-project-row');
+    expect(rowButton).not.toBeNull();
+    rowButton!.focus();
+    fireEvent.contextMenu(screen.getByText('运行中菜单会话'));
+    const menu = screen.getByRole('menu', { name: '运行中菜单会话 的会话操作' });
+    expect(within(menu).getByRole('menuitem', { name: /归档/ })).toHaveAttribute(
+      'aria-disabled',
+      'true'
+    );
+    fireEvent.keyDown(document, { key: 'End' });
+    expect(document.querySelector('.workbench-context-menu__item.is-active')).toHaveTextContent(
+      '复制会话 ID'
+    );
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(screen.queryByRole('menu')).not.toBeInTheDocument();
+    await waitFor(() => expect(document.activeElement).toBe(rowButton));
+  });
+
+  it('blocks chat creation while an attachment is not ready', async () => {
+    const user = userEvent.setup();
+    updateChatDraft('__new__', '附件草稿', [], 0, [
+      {
+        clientUploadId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+        filename: 'notes.txt',
+        contentType: 'text/plain',
+        sizeBytes: 5,
+        status: 'uploading'
+      }
+    ]);
+    render(
+      <ChatDraftHero
+        roles={[ROLE_A]}
+        loading={false}
+        error={null}
+        onCreated={vi.fn()}
+        onCancel={vi.fn()}
+      />
+    );
+    await user.type(screen.getByRole('textbox', { name: '给 日常助手 发消息' }), '{Enter}');
+    expect(api.createChat).not.toHaveBeenCalled();
+    expect(screen.getByRole('button', { name: '发送消息' })).toBeDisabled();
+  });
+
+  it('migrates the draft when submit fails after the chat was created', async () => {
+    const user = userEvent.setup();
+    const created = chat({
+      chatId: 'a1111111-1111-4111-8111-111111111117',
+      roleId: ROLE_A.roleId,
+      title: '迁移草稿'
+    });
+    api.createChat.mockResolvedValue(created);
+    api.submitInput.mockRejectedValue(new Error('submit offline'));
+    const onCreated = vi.fn();
+    render(
+      <ChatDraftHero
+        roles={[ROLE_A]}
+        loading={false}
+        error={null}
+        onCreated={onCreated}
+        onCancel={vi.fn()}
+      />
+    );
+    await user.type(
+      screen.getByRole('textbox', { name: '给 日常助手 发消息' }),
+      '迁移这段文字{Enter}'
+    );
+    await waitFor(() => expect(onCreated).toHaveBeenCalledWith(created, expect.any(String)));
+    expect(loadChatDraft(created.chatId).text).toBe('迁移这段文字');
+  });
+
+  it('keeps an explicitly opened empty archive view and only auto-returns when the count drops to zero', async () => {
+    const onShowArchivedChange = vi.fn();
+    const archived = chat({
+      chatId: 'a1111111-1111-4111-8111-111111111118',
+      title: '最后一条归档',
+      status: 'archived'
+    });
+    const { rerender } = render(
+      <WorkbenchSidebar
+        active="chats"
+        chats={[]}
+        archivedChats={[]}
+        roles={[ROLE_A]}
+        showArchived
+        onShowArchivedChange={onShowArchivedChange}
+        onOpenChats={vi.fn()}
+        onOpenRoles={vi.fn()}
+        onOpenSkills={vi.fn()}
+        onOpenRuntimes={vi.fn()}
+        onOpenConnections={vi.fn()}
+        onSelectChat={vi.fn()}
+        onUnarchiveChat={vi.fn()}
+        onDeleteChat={vi.fn()}
+      />
+    );
+    expect(screen.getByText('还没有归档会话。')).toBeVisible();
+    expect(onShowArchivedChange).not.toHaveBeenCalled();
+    rerender(
+      <WorkbenchSidebar
+        active="chats"
+        chats={[]}
+        archivedChats={[archived]}
+        roles={[ROLE_A]}
+        showArchived
+        onShowArchivedChange={onShowArchivedChange}
+        onOpenChats={vi.fn()}
+        onOpenRoles={vi.fn()}
+        onOpenSkills={vi.fn()}
+        onOpenRuntimes={vi.fn()}
+        onOpenConnections={vi.fn()}
+        onSelectChat={vi.fn()}
+        onUnarchiveChat={vi.fn()}
+        onDeleteChat={vi.fn()}
+      />
+    );
+    rerender(
+      <WorkbenchSidebar
+        active="chats"
+        chats={[]}
+        archivedChats={[]}
+        roles={[ROLE_A]}
+        showArchived
+        onShowArchivedChange={onShowArchivedChange}
+        onOpenChats={vi.fn()}
+        onOpenRoles={vi.fn()}
+        onOpenSkills={vi.fn()}
+        onOpenRuntimes={vi.fn()}
+        onOpenConnections={vi.fn()}
+        onSelectChat={vi.fn()}
+        onUnarchiveChat={vi.fn()}
+        onDeleteChat={vi.fn()}
+      />
+    );
+    expect(onShowArchivedChange).toHaveBeenCalledWith(false);
+  });
+});
+
+describe('CHAT-M1 R2 palette focus routing', () => {
+  it('does not pull focus back to the trigger after executing a palette item', async () => {
+    const user = userEvent.setup();
+    const trigger = document.createElement('button');
+    trigger.textContent = 'palette trigger';
+    document.body.appendChild(trigger);
+    trigger.focus();
+    const onClose = vi.fn();
+    const onSelectChat = vi.fn();
+    const target = chat({ title: '焦点目标会话' });
+    const props = {
+      chats: [target] as const,
+      roles: [ROLE_A] as const,
+      theme: 'light' as const,
+      onClose,
+      onSelectChat,
+      onNewChatWithRole: vi.fn(),
+      onNewChat: vi.fn(),
+      onNewChatInDirectory: vi.fn(),
+      onOpenArchived: vi.fn(),
+      onToggleSidebar: vi.fn(),
+      onToggleTheme: vi.fn()
+    };
+    const { rerender } = render(<CommandPalette open {...props} />);
+    await user.click(screen.getByRole('option', { name: /焦点目标会话/ }));
+    expect(onSelectChat).toHaveBeenCalledWith(target);
+    rerender(<CommandPalette open={false} {...props} />);
+    expect(document.activeElement).not.toBe(trigger);
+    trigger.remove();
+  });
+});
+
+describe('CHAT-M1 R2 ready attachment first send', () => {
+  it('creates the chat and uploads a ready draft attachment before submitting', async () => {
+    const user = userEvent.setup();
+    const created = chat({
+      chatId: 'a1111111-1111-4111-8111-111111111119',
+      roleId: ROLE_A.roleId,
+      title: '附件首句'
+    });
+    const clientUploadId = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+    attachmentState.blob = new Blob(['hello'], { type: 'text/plain' });
+    updateChatDraft('__new__', '附件首句', [], 0, [
+      {
+        clientUploadId,
+        filename: 'notes.txt',
+        contentType: 'text/plain',
+        sizeBytes: 5,
+        status: 'ready'
+      }
+    ]);
+    api.createChat.mockResolvedValue(created);
+    api.uploadAttachment.mockResolvedValue({
+      chatId: created.chatId,
+      clientUploadId,
+      attachmentId: 'dddddddd-dddd-4ddd-8ddd-dddddddddddd',
+      filename: 'notes.txt',
+      contentType: 'text/plain',
+      sizeBytes: 5,
+      sha256: 'unused',
+      createdAt: '2026-12-08T00:00:00.000Z',
+      updatedAt: '2026-12-08T00:00:00.000Z'
+    });
+    api.submitInput.mockImplementation(
+      async (chatId: string, input: { inputId: string }) => ({
+        inputId: input.inputId,
+        chatId,
+        status: 'accepted'
+      })
+    );
+    const onCreated = vi.fn();
+    render(
+      <ChatDraftHero
+        roles={[ROLE_A]}
+        loading={false}
+        error={null}
+        onCreated={onCreated}
+        onCancel={vi.fn()}
+      />
+    );
+    await user.type(
+      screen.getByRole('textbox', { name: '给 日常助手 发消息' }),
+      '{Enter}'
+    );
+    await waitFor(() =>
+      expect(api.uploadAttachment).toHaveBeenCalledWith(
+        created.chatId,
+        expect.objectContaining({ clientUploadId, filename: 'notes.txt' })
+      )
+    );
+    expect(api.submitInput).toHaveBeenCalledWith(
+      created.chatId,
+      expect.objectContaining({
+        kind: 'message',
+        text: '附件首句',
+        attachmentIds: ['dddddddd-dddd-4ddd-8ddd-dddddddddddd']
+      })
+    );
+    expect(onCreated).toHaveBeenCalledWith(created);
+    attachmentState.blob = undefined;
+  });
+});
+
+describe('CHAT-M1 R2 settings receipt adoption', () => {
+  it('uses the ChatSummary returned by updateSettings for the created chat', async () => {
+    const user = userEvent.setup();
+    const created = chat({
+      chatId: 'a1111111-1111-4111-8111-111111111120',
+      roleId: ROLE_A.roleId,
+      title: '覆盖设置首句',
+      revision: 1
+    });
+    const updated = { ...created, revision: 2 };
+    saveNewChatDraftMeta({
+      roleId: ROLE_A.roleId,
+      model: { providerId: 'openai', modelId: 'gpt-5.2' }
+    });
+    api.createChat.mockResolvedValue(created);
+    api.updateSettings.mockResolvedValue(updated);
+    api.submitInput.mockImplementation(
+      async (chatId: string, input: { inputId: string }) => ({
+        inputId: input.inputId,
+        chatId,
+        status: 'accepted'
+      })
+    );
+    const onCreated = vi.fn();
+    render(
+      <ChatDraftHero
+        roles={[ROLE_A]}
+        loading={false}
+        error={null}
+        onCreated={onCreated}
+        onCancel={vi.fn()}
+      />
+    );
+    await user.type(
+      screen.getByRole('textbox', { name: '给 日常助手 发消息' }),
+      '覆盖设置首句{Enter}'
+    );
+    await waitFor(() =>
+      expect(api.updateSettings).toHaveBeenCalledWith(
+        created.chatId,
+        expect.objectContaining({
+          expectedRevision: 1,
+          model: { providerId: 'openai', modelId: 'gpt-5.2' }
+        })
+      )
+    );
+    expect(onCreated).toHaveBeenCalledWith(updated);
+  });
+});
+
+describe('CHAT-M1 R2 palette document Escape', () => {
+  it('closes from a document-level Escape but ignores an IME Escape', () => {
+    const onClose = vi.fn();
+    render(
+      <CommandPalette
+        open
+        chats={[]}
+        roles={[]}
+        theme="light"
+        onClose={onClose}
+        onSelectChat={vi.fn()}
+        onNewChatWithRole={vi.fn()}
+        onNewChat={vi.fn()}
+        onNewChatInDirectory={vi.fn()}
+        onOpenArchived={vi.fn()}
+        onToggleSidebar={vi.fn()}
+        onToggleTheme={vi.fn()}
+      />
+    );
+    fireEvent.keyDown(document, { key: 'Escape', isComposing: true, keyCode: 229 });
+    expect(onClose).not.toHaveBeenCalled();
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(onClose).toHaveBeenCalledTimes(1);
   });
 });

@@ -385,12 +385,18 @@ export function WorkbenchSidebar({
   const [confirmingDeleteId, setConfirmingDeleteId] = useState<string | null>(null);
   const menuRef = useRef<HTMLDivElement>(null);
   const contextToken = useRef<symbol>(Symbol('chat-context-menu'));
+  const contextTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const contextIndexRef = useRef(0);
+  const menuItemsRef = useRef<readonly MenuItem[]>([]);
+  const prevArchivedCountRef = useRef(archivedChats.length);
   const archivedView = showArchived ?? internalArchivedView;
   const setArchivedView = onShowArchivedChange ?? setInternalArchivedView;
 
   useEffect(() => {
-    if (archivedView && archivedChats.length === 0) setArchivedView(false);
-  }, [archivedChats.length, archivedView, setArchivedView]);
+    const previous = prevArchivedCountRef.current;
+    prevArchivedCountRef.current = archivedChats.length;
+    if (previous > 0 && archivedChats.length === 0) setArchivedView(false);
+  }, [archivedChats.length, setArchivedView]);
 
   useEffect(() => {
     if (!isDrawer) return;
@@ -450,6 +456,10 @@ export function WorkbenchSidebar({
     [chats]
   );
   const unpinnedChats = useMemo(() => chats.filter((chat) => chat.pinnedAt === undefined), [chats]);
+  const visiblePinnedChats = useMemo(() => {
+    if (normalizedQuery === '') return pinnedChats;
+    return pinnedChats.filter((chat) => matchesChat(chat, roleById.get(chat.roleId)));
+  }, [normalizedQuery, pinnedChats, roleById]);
 
   const agentGroups = useMemo(() => {
     const byRole = new Map<string, ChatSummary[]>();
@@ -745,6 +755,7 @@ export function WorkbenchSidebar({
       readonly child?: boolean;
       readonly hasChildren?: boolean;
       readonly showAgentName?: boolean;
+      readonly depth?: number;
     }
   ) => {
     const isActive = chat.chatId === activeChatId;
@@ -787,8 +798,15 @@ export function WorkbenchSidebar({
         className={`workbench-row-wrap${options.child === true ? ' is-child' : ''}${
           isActive ? ' is-active' : ''
         }`}
+        style={
+          options.child === true
+            ? { paddingLeft: 18 + Math.max(0, (options.depth ?? 1) - 1) * 14 }
+            : undefined
+        }
         onContextMenu={(event) => {
           event.preventDefault();
+          const trigger = (event.target as HTMLElement | null)?.closest('button');
+          contextTriggerRef.current = trigger instanceof HTMLButtonElement ? trigger : null;
           setContextMenu({ chat, x: event.clientX, y: event.clientY });
           setContextIndex(0);
         }}
@@ -843,8 +861,8 @@ export function WorkbenchSidebar({
             <span className={avatarClass}>{renderRuntimeAvatar(role, 26, 26)}</span>
             <span className={bodyClass}>
               <span className={titleClass}>
-                {variant === 'recent' ? <strong>{title}</strong> : title}
                 {unread ? <span className="workbench-unread-dot" aria-label="未读" /> : null}
+                {variant === 'recent' ? <strong>{title}</strong> : title}
               </span>
               {renderTaskMeta(chat, role, {
                 showAgentName:
@@ -874,13 +892,18 @@ export function WorkbenchSidebar({
 
   const renderTree = (
     groupChats: readonly ChatSummary[],
-    variant: 'project' | 'session' = 'project'
+    variant: 'project' | 'session' | 'recent' = 'project',
+    options: { readonly showAgentName?: boolean } = {}
   ) => {
     const ids = new Set(groupChats.map((chat) => chat.chatId));
     const childrenByParent = new Map<string, ChatSummary[]>();
     const roots: ChatSummary[] = [];
     for (const chat of groupChats) {
-      if (chat.parentChatId !== undefined && ids.has(chat.parentChatId)) {
+      if (
+        chat.parentChatId !== undefined &&
+        chat.parentChatId !== chat.chatId &&
+        ids.has(chat.parentChatId)
+      ) {
         const list = childrenByParent.get(chat.parentChatId);
         if (list) list.push(chat);
         else childrenByParent.set(chat.parentChatId, [chat]);
@@ -888,20 +911,42 @@ export function WorkbenchSidebar({
         roots.push(chat);
       }
     }
-    return roots.flatMap((root) => {
-      const children = childrenByParent.get(root.chatId) ?? [];
-      const collapsed = collapsedParentIds.has(root.chatId);
-      return [
-        renderRow(root, roleById.get(root.roleId), variant, {
-          hasChildren: children.length > 0
-        }),
-        ...(collapsed
-          ? []
-          : children.map((child) =>
-              renderRow(child, roleById.get(child.roleId), variant, { child: true })
-            ))
-      ];
-    });
+    const visited = new Set<string>();
+    const structurallyReachable = new Set<string>();
+    const markReachable = (chat: ChatSummary): void => {
+      if (structurallyReachable.has(chat.chatId)) return;
+      structurallyReachable.add(chat.chatId);
+      for (const descendant of childrenByParent.get(chat.chatId) ?? []) {
+        markReachable(descendant);
+      }
+    };
+    for (const root of roots) markReachable(root);
+    const rows: ReactNode[] = [];
+    const renderNode = (chat: ChatSummary, depth: number, child: boolean): void => {
+      if (visited.has(chat.chatId)) return;
+      visited.add(chat.chatId);
+      const children = childrenByParent.get(chat.chatId) ?? [];
+      const collapsed = collapsedParentIds.has(chat.chatId);
+      rows.push(
+        renderRow(chat, roleById.get(chat.roleId), variant, {
+          ...(child ? { child: true, depth } : {}),
+          hasChildren: children.length > 0,
+          ...(options.showAgentName === undefined
+            ? {}
+            : { showAgentName: options.showAgentName })
+        })
+      );
+      if (collapsed) return;
+      for (const descendant of children) renderNode(descendant, depth + 1, true);
+    };
+    for (const root of roots) renderNode(root, 0, false);
+    // Cyclic or otherwise unrooted nodes still render as top-level rows.
+    for (const chat of groupChats) {
+      if (!structurallyReachable.has(chat.chatId) && !visited.has(chat.chatId)) {
+        renderNode(chat, 0, false);
+      }
+    }
+    return rows;
   };
 
   const archivedRows = archivedChats.map((chat) => {
@@ -993,8 +1038,12 @@ export function WorkbenchSidebar({
         key: 'unread',
         label: '标为未读',
         icon: <MessageSquare size={13} aria-hidden="true" />,
-        disabled: running || unread,
-        ...(running ? { note: '运行中不能标为未读' } : {}),
+        disabled: running || unread || chat.chatId === activeChatId,
+        ...(chat.chatId === activeChatId
+          ? { note: '当前正在查看' }
+          : running
+            ? { note: '运行中不能标为未读' }
+            : {}),
         run: () => onMarkUnread?.(chat)
       },
       ...(chat.directory !== undefined
@@ -1038,42 +1087,68 @@ export function WorkbenchSidebar({
         run: () => onArchiveChat?.(chat)
       }
     ];
-  }, [contextMenu, onArchiveChat, onMarkUnread, onNewChatInProject, onPinChat, unreadChatIds, workspaceByChatId]);
+  }, [
+    activeChatId,
+    contextMenu,
+    onArchiveChat,
+    onMarkUnread,
+    onNewChatInProject,
+    onPinChat,
+    unreadChatIds,
+    workspaceByChatId
+  ]);
+
+  menuItemsRef.current = menuItems;
+  contextIndexRef.current = contextIndex;
 
   useEffect(() => {
     if (contextMenu === null) return;
     pushOverlay(contextToken.current);
+    const enabledIndexes = () =>
+      menuItemsRef.current.flatMap((item, index) => (item.disabled === true ? [] : [index]));
+    const move = (direction: 1 | -1) => {
+      const indexes = enabledIndexes();
+      if (indexes.length === 0) return;
+      setContextIndex((current) => {
+        const position = indexes.indexOf(current);
+        if (position < 0) return indexes[0]!;
+        const next = (position + direction + indexes.length) % indexes.length;
+        return indexes[next]!;
+      });
+    };
     const handlePointerDown = (event: PointerEvent) => {
       const target = event.target as Node | null;
       if (target !== null && menuRef.current?.contains(target)) return;
       setContextMenu(null);
     };
     const handleKeyDown = (event: globalThis.KeyboardEvent) => {
+      if (!isTopOverlay(contextToken.current)) return;
       if (event.key === 'Escape') {
-        if (!isTopOverlay(contextToken.current)) return;
         event.preventDefault();
         event.stopPropagation();
         setContextMenu(null);
+        const trigger = contextTriggerRef.current;
+        if (trigger !== null && trigger.isConnected) {
+          window.requestAnimationFrame(() => trigger.focus());
+        }
         return;
       }
       if (event.key === 'ArrowDown') {
         event.preventDefault();
-        setContextIndex((current) =>
-          menuItems.length === 0 ? 0 : (current + 1) % menuItems.length
-        );
+        move(1);
       } else if (event.key === 'ArrowUp') {
         event.preventDefault();
-        setContextIndex((current) =>
-          menuItems.length === 0 ? 0 : (current - 1 + menuItems.length) % menuItems.length
-        );
+        move(-1);
       } else if (event.key === 'Home') {
         event.preventDefault();
-        setContextIndex(0);
+        const indexes = enabledIndexes();
+        if (indexes.length > 0) setContextIndex(indexes[0]!);
       } else if (event.key === 'End') {
         event.preventDefault();
-        setContextIndex(Math.max(0, menuItems.length - 1));
+        const indexes = enabledIndexes();
+        if (indexes.length > 0) setContextIndex(indexes[indexes.length - 1]!);
       } else if (event.key === 'Enter') {
-        const item = menuItems[contextIndex];
+        const item = menuItemsRef.current[contextIndexRef.current];
         if (item === undefined || item.disabled === true) return;
         event.preventDefault();
         setContextMenu(null);
@@ -1087,7 +1162,7 @@ export function WorkbenchSidebar({
       document.removeEventListener('pointerdown', handlePointerDown, true);
       document.removeEventListener('keydown', handleKeyDown, true);
     };
-  }, [contextIndex, contextMenu, menuItems]);
+  }, [contextMenu]);
 
   const menuStyle = (() => {
     if (contextMenu === null) return undefined;
@@ -1332,28 +1407,20 @@ export function WorkbenchSidebar({
               </div>
             ) : (
               <>
-                {pinnedChats.length > 0 ? (
+                {visiblePinnedChats.length > 0 ? (
                   <section className="workbench-pinned-group" aria-label="置顶会话">
                     <div className="workbench-pinned-group__header">
                       <Pin size={12} aria-hidden="true" />
                       <span>置顶</span>
                     </div>
                     <div className="workbench-project-group__sessions">
-                      {pinnedChats
-                        .filter((chat) =>
-                          normalizedQuery === ''
-                            ? true
-                            : matchesChat(chat, roleById.get(chat.roleId))
-                        )
-                        .map((chat) =>
-                          renderRow(chat, roleById.get(chat.roleId), 'session', {})
-                        )}
+                      {renderTree(visiblePinnedChats, 'session', { showAgentName: true })}
                     </div>
                   </section>
                 ) : null}
 
                 {grouping === 'by-project' ? (
-                  projectGroups.length === 0 ? (
+                  projectGroups.length === 0 && visiblePinnedChats.length === 0 ? (
                     !loadingChats && !chatError ? (
                       <div className="workbench-sidebar__state">
                         <p>{normalizedQuery !== '' ? '未找到匹配的项目或任务。' : '还没有对话。'}</p>
@@ -1420,7 +1487,9 @@ export function WorkbenchSidebar({
                 ) : null}
 
                 {grouping === 'by-agent' ? (
-                  agentGroups.groups.length === 0 && agentGroups.otherChats.length === 0 ? (
+                  agentGroups.groups.length === 0 &&
+                  agentGroups.otherChats.length === 0 &&
+                  visiblePinnedChats.length === 0 ? (
                     !loadingRoles && !loadingChats && !roleError && !chatError ? (
                       <div className="workbench-sidebar__state">
                         <p>
@@ -1492,9 +1561,7 @@ export function WorkbenchSidebar({
                             {expanded ? (
                               <div className="workbench-agent-group__sessions">
                                 {roleChats.length > 0 ? (
-                                  roleChats.map((chat) =>
-                                    renderRow(chat, role, 'session', {})
-                                  )
+                                  renderTree(roleChats, 'session')
                                 ) : onChatWithRole ? (
                                   <button
                                     type="button"
@@ -1532,11 +1599,9 @@ export function WorkbenchSidebar({
                           </div>
                           {normalizedQuery !== '' || !otherCollapsed ? (
                             <div className="workbench-agent-group__sessions">
-                              {agentGroups.otherChats.map((chat) =>
-                                renderRow(chat, roleById.get(chat.roleId), 'session', {
-                                  showAgentName: true
-                                })
-                              )}
+                              {renderTree(agentGroups.otherChats, 'session', {
+                                showAgentName: true
+                              })}
                             </div>
                           ) : null}
                         </section>
@@ -1546,7 +1611,7 @@ export function WorkbenchSidebar({
                 ) : null}
 
                 {grouping === 'recent' ? (
-                  recentChats.length === 0 ? (
+                  recentChats.length === 0 && visiblePinnedChats.length === 0 ? (
                     !loadingChats && !chatError ? (
                       <div className="workbench-sidebar__state">
                         <p>{normalizedQuery !== '' ? '未找到匹配的对话。' : '还没有对话。'}</p>
@@ -1559,9 +1624,7 @@ export function WorkbenchSidebar({
                     ) : null
                   ) : (
                     <div className="workbench-recent-list">
-                      {recentChats.map((chat) =>
-                        renderRow(chat, roleById.get(chat.roleId), 'recent', {})
-                      )}
+                      {renderTree(recentChats, 'recent')}
                     </div>
                   )
                 ) : null}
