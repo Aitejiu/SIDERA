@@ -323,6 +323,7 @@ export function RuntimesPage({
           <RuntimeWorkspacePane
             key={selectedGroup.kind}
             runtime={selectedRuntime}
+            cachedStatus={runtimeStatuses[selectedRuntime.runtimeId]}
             sameKindRuntimes={selectedGroup.installations}
             preferredRuntimeId={selectedGroup.preferred.runtimeId}
             settingPreferred={settingPreferredKinds?.has(selectedGroup.kind) ?? false}

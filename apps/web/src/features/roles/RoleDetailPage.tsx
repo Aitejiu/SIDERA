@@ -530,7 +530,6 @@ function RoleDetailLoaded({
           onRuntimeRegistered={() => undefined}
           onOpenConnections={onOpenConnections ?? (() => undefined)}
           onOpenRuntimes={() => undefined}
-          onOpenRuntimeConfigs={() => undefined}
         />
       ) : null}
     </section>

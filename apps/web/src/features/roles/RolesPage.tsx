@@ -59,7 +59,6 @@ interface RolesPageProps {
   readonly onRuntimeRegistered: (runtime: RuntimeInstallation) => void;
   readonly onOpenConnections: () => void;
   readonly onOpenRuntimes: () => void;
-  readonly onOpenRuntimeConfigs: () => void;
   readonly onReloadResources?: () => void;
 }
 
@@ -89,7 +88,6 @@ export function RolesPage({
   onRuntimeRegistered,
   onOpenConnections,
   onOpenRuntimes,
-  onOpenRuntimeConfigs,
   onReloadResources
 }: RolesPageProps) {
   const [search, setSearch] = useState('');
@@ -521,7 +519,6 @@ export function RolesPage({
           onRuntimeRegistered={onRuntimeRegistered}
           onOpenConnections={onOpenConnections}
           onOpenRuntimes={onOpenRuntimes}
-          onOpenRuntimeConfigs={onOpenRuntimeConfigs}
           {...(onReloadResources === undefined ? {} : { onReloadResources })}
         />
       ) : null}

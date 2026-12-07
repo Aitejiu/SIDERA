@@ -1437,7 +1437,7 @@ describe('first-turn role switch', () => {
     ];
     render(<Harness />);
     await waitFor(() => expect(screen.getByText(/历史未记录负责智能体/)).toBeVisible());
-    expect(screen.getByText(/角色 B · r1/)).toBeVisible();
+    expect(screen.getByText('角色 B')).toBeVisible();
     expect(screen.queryByText(/角色 A · r1/)).not.toBeInTheDocument();
   });
 });

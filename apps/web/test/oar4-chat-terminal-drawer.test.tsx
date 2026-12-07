@@ -163,7 +163,7 @@ afterEach(() => {
 });
 
 describe('OAR-4 5-item sidebar, chat project terminal drawer & dynamic image guidance', () => {
-  it('distills primary sidebar to 5 items and highlights runtimes under runtime-configs', () => {
+  it('distills primary sidebar to 6 items and highlights terminals separately', () => {
     const { rerender } = render(
       <Sidebar
         active="runtime-configs"
@@ -175,13 +175,13 @@ describe('OAR-4 5-item sidebar, chat project terminal drawer & dynamic image gui
       />
     );
     const navButtons = screen.getByRole('navigation', { name: '主导航' }).querySelectorAll('button');
-    expect(navButtons).toHaveLength(5);
+    expect(navButtons).toHaveLength(6);
     expect(screen.getByRole('button', { name: '对话' })).toBeVisible();
     expect(screen.getByRole('button', { name: '智能体' })).toBeVisible();
     expect(screen.getByRole('button', { name: '运行时' })).toHaveAttribute('aria-current', 'page');
+    expect(screen.getByRole('button', { name: '终端' })).toBeVisible();
     expect(screen.getByRole('button', { name: '连接与凭据' })).toBeVisible();
     expect(screen.getByRole('button', { name: '技能库' })).toBeVisible();
-    expect(screen.queryByRole('button', { name: '交互终端' })).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: '运行配置' })).not.toBeInTheDocument();
     // OAR4-R1-08: honest static subtitle, no fabricated live online green dot or copy
     expect(screen.getByText('本地工作台')).toBeVisible();
@@ -198,7 +198,8 @@ describe('OAR-4 5-item sidebar, chat project terminal drawer & dynamic image gui
         onOpenConnections={() => undefined}
       />
     );
-    expect(screen.getByRole('button', { name: '对话' })).toHaveAttribute('aria-current', 'page');
+    expect(screen.getByRole('button', { name: '终端' })).toHaveAttribute('aria-current', 'page');
+    expect(screen.getByRole('button', { name: '对话' })).not.toHaveAttribute('aria-current');
   });
 
   it('keeps >_ project terminal drawer collapsed on mount with zero requests, loads on open, and never POSTs /close when collapsed or unmounted', async () => {

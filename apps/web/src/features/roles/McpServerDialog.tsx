@@ -267,6 +267,27 @@ interface JsonProbeState {
   readonly result?: McpProbeResult;
 }
 
+function jsonErrorMessage(error: unknown): string {
+  const raw = error instanceof Error ? error.message : String(error);
+  const lower = raw.toLocaleLowerCase();
+  if (lower.includes('not valid json')) {
+    return 'JSON 语法不正确，请检查括号、引号或末尾逗号。';
+  }
+  if (
+    lower.includes('no mcpservers') ||
+    lower.includes('top-level server mapping')
+  ) {
+    return 'mcpServers 中至少需要包含一个服务配置。';
+  }
+  if (lower.includes('must be an object')) {
+    return 'JSON 顶层必须是对象，例如 {"mcpServers": {...}}。';
+  }
+  if (lower.includes('non-empty string')) {
+    return '请粘贴完整的 MCP JSON 配置。';
+  }
+  return raw;
+}
+
 export function McpServerDialog({
   role,
   roles = [],
@@ -387,9 +408,7 @@ export function McpServerDialog({
         .catch((error) => {
           if (requestId !== previewRequest.current) return;
           setJsonPreview(null);
-          setJsonPreviewError(
-            error instanceof Error ? error.message : String(error)
-          );
+          setJsonPreviewError(jsonErrorMessage(error));
         })
         .finally(() => {
           if (requestId === previewRequest.current) setJsonPreviewBusy(false);
@@ -493,7 +512,7 @@ export function McpServerDialog({
       setProbe(result);
     } catch (probeError) {
       if (controller.signal.aborted) return;
-      setError(probeError instanceof Error ? probeError.message : String(probeError));
+      setError(jsonErrorMessage(probeError));
     } finally {
       if (probeAbortRef.current === controller) probeAbortRef.current = null;
       setProbeBusy(false);
@@ -601,7 +620,7 @@ export function McpServerDialog({
         ...(syncWarning === undefined ? {} : { syncWarning })
       });
     } catch (saveError) {
-      setError(saveError instanceof Error ? saveError.message : String(saveError));
+      setError(jsonErrorMessage(saveError));
     } finally {
       setBusy(false);
     }
@@ -664,9 +683,12 @@ export function McpServerDialog({
         setNotice(`已解析 ${parsed.servers.length} 个 MCP server；保存时会全部创建并挂载。`);
       }
     } catch (parseError) {
-      setError(parseError instanceof Error ? parseError.message : String(parseError));
+      setError(jsonErrorMessage(parseError));
     }
   };
+
+  const jsonBlocked =
+    tab === 'json' && (jsonText.trim() === '' || jsonPreviewError !== null);
 
   return (
     <Dialog
@@ -680,7 +702,7 @@ export function McpServerDialog({
           <button
             type="button"
             className="quiet-button mcp-server-dialog__probe"
-            disabled={busy || probeBusy || loading}
+            disabled={busy || probeBusy || loading || jsonBlocked}
             onClick={() => void probeDraft()}
           >
             <Zap size={14} aria-hidden="true" />
@@ -696,7 +718,7 @@ export function McpServerDialog({
           <button
             type="button"
             className="primary-button"
-            disabled={busy || probeBusy || loading}
+            disabled={busy || probeBusy || loading || jsonBlocked}
             onClick={() => void save()}
           >
             <Save size={14} aria-hidden="true" />
@@ -838,8 +860,8 @@ export function McpServerDialog({
             <p className="config-subline" role="status">正在解析 JSON 服务…</p>
           ) : null}
           {jsonPreviewError !== null ? (
-            <p className="config-muted-block" role="status">
-              JSON 暂未识别：{jsonPreviewError}
+            <p className="form-error" role="status">
+              {jsonPreviewError}
             </p>
           ) : null}
           <p className="config-footnote">
@@ -933,7 +955,7 @@ export function McpServerDialog({
       {error ? <p className="form-error" role="alert">{error}</p> : null}
       {notice ? <p className="config-success" role="status">{notice}</p> : null}
       <p className="config-subline">
-        {role === undefined ? '保存到共享库。' : `${role.name} · 保存后立即挂载到当前智能体。`}
+        {role === undefined ? '保存后可分配给任意智能体使用。' : `${role.name} · 保存后立即挂载到当前智能体。`}
       </p>
     </Dialog>
   );

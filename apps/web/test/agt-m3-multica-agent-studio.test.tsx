@@ -976,7 +976,6 @@ describe('UX-R2 polish regressions', () => {
         onRuntimeRegistered={() => undefined}
         onOpenConnections={() => undefined}
         onOpenRuntimes={() => undefined}
-        onOpenRuntimeConfigs={() => undefined}
       />
     );
     expect(screen.getByRole('heading', { name: '新建智能体' })).toBeVisible();

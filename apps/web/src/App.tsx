@@ -1996,6 +1996,7 @@ export function App() {
           roles={roles}
           configs={configs}
           runtimes={runtimes}
+          resources={resources}
           initialRoleId={newChatRoleId}
           initialDirectory={newChatDirectory}
           loading={!rolesLoaded}
@@ -2144,7 +2145,6 @@ export function App() {
             }}
             onOpenConnections={handleOpenConnections}
             onOpenRuntimes={handleOpenRuntimes}
-            onOpenRuntimeConfigs={handleOpenRuntimeConfigs}
             onReloadResources={() => void refreshResources()}
           />
         );
@@ -2223,6 +2223,7 @@ export function App() {
             configs={configs}
             credentials={credentials}
             roles={roles}
+            runtimeStatuses={runtimeStatuses}
             onBack={handleOpenRuntimes}
             onOpenRuntime={(id) => openObject('runtime', id)}
             onSetPreferredRuntime={handleSetPreferredRuntime}
@@ -2431,6 +2432,7 @@ export function App() {
       onOpenRoles={handleOpenRoles}
       onOpenSkills={handleOpenSkills}
       onOpenRuntimes={handleOpenRuntimes}
+      onOpenTerminals={handleOpenTerminals}
       onOpenConnections={handleOpenConnections}
       workspaceByChatId={workspaceByChatId}
       firstMessageByChatId={firstMessageByChatId}
@@ -2485,6 +2487,7 @@ export function App() {
           onOpenRoles={handleOpenRoles}
           onOpenSkills={handleOpenSkills}
           onOpenRuntimes={handleOpenRuntimes}
+          onOpenTerminals={handleOpenTerminals}
           onOpenConnections={handleOpenConnections}
           onToggleAppearance={() => toggleAppearance(sidebarAppearanceBtnRef.current)}
           appearanceOpen={appearanceOpen}
@@ -2635,7 +2638,6 @@ export function App() {
           }}
           onOpenConnections={handleOpenConnections}
           onOpenRuntimes={handleOpenRuntimes}
-          onOpenRuntimeConfigs={handleOpenRuntimeConfigs}
           onReloadResources={() => void refreshResources()}
         />
       ) : null}

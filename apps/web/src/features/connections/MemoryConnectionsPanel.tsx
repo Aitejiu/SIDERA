@@ -303,7 +303,7 @@ function roleBindings(
   if (rolesLoading) return '角色绑定读取中';
   if (roles === undefined) return '角色绑定未核验';
   const count = roles.filter((role) => role.resources.some((ref) => ref.resourceId === connection.connectionId)).length;
-  return count === 0 ? '未被角色绑定' : `${count} 个角色绑定`;
+  return count === 0 ? '未绑定智能体' : `${count} 个智能体绑定`;
 }
 function memoryLocation(connection: MemoryConnectionSummary): string {
   return `${connection.location.relativeDirectory}/${connection.location.fileName}`;

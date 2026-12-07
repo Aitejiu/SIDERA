@@ -171,9 +171,7 @@ export function RoleSkillsTab({
                       {skillFormats(resource)} 个文件
                       {resource.ownership?.kind === 'role' ? (
                         <span>· 角色专属</span>
-                      ) : (
-                        <span>· 共享库</span>
-                      )}
+                      ) : null}
                     </span>
                   </span>
                 </button>

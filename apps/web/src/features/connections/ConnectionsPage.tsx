@@ -919,8 +919,7 @@ function RevokeCredentialDialog({
     >
       <div className="config-form">
         <p>
-          将吊销 <strong>{credential.alias}</strong>（{credential.credentialId}，V{credential.version}）。
-          使用它的运行配置会变为待补配置，不会自动切换到其他 Key。
+          确定吊销密钥「{credential.alias}」？吊销后引用该密钥的服务将无法继续使用，此操作不可撤销。
         </p>
         {error ? <p className="form-error" role="alert">{error}</p> : null}
       </div>

@@ -9,7 +9,8 @@ import type {
 } from '../chat/types.js';
 import { chatApi } from '../../shared/api/client.js';
 import { ActorAvatar } from './ActorAvatar.js';
-import { runtimeDisplayName } from '../runtimes/runtimeCatalog.js';
+import { runtimeDisplayName, formatRuntimeVersion } from '../runtimes/runtimeCatalog.js';
+import { ChatMarkdown } from '../chat/ChatMarkdown.js';
 import {
   BUILDER_INSPIRATION_PROMPTS,
   buildCurrentDraftSnapshot,
@@ -333,7 +334,8 @@ export function AiBuilderAgentPane({
               {builders.length === 0 ? <option value="">没有可用的构建助手</option> : null}
               {builders.map((runtime) => (
                 <option key={runtime.runtimeId} value={runtime.runtimeId}>
-                  {runtimeDisplayName(runtime.kind, runtime.brand)}
+                  {runtimeDisplayName(runtime.kind, runtime.brand)} ·{' '}
+                  {formatRuntimeVersion(runtime.version)}
                 </option>
               ))}
             </select>
@@ -395,7 +397,11 @@ export function AiBuilderAgentPane({
                   }`}
                 >
                   <div className="ai-builder__bubble">
-                    {message.text}
+                    {message.role === 'assistant' ? (
+                      <ChatMarkdown source={message.text} />
+                    ) : (
+                      message.text
+                    )}
                     {message.status === 'streaming' ? (
                       <span className="ai-builder__thinking">正在生成…</span>
                     ) : null}

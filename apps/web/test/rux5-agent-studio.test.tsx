@@ -321,7 +321,6 @@ describe('RUX-5 Agent Studio', () => {
         onRuntimeRegistered={() => undefined}
         onOpenConnections={() => undefined}
         onOpenRuntimes={() => undefined}
-        onOpenRuntimeConfigs={() => undefined}
       />
     );
 
@@ -400,7 +399,6 @@ describe('RUX-5 Agent Studio', () => {
         onRuntimeRegistered={onRuntimeRegistered}
         onOpenConnections={() => undefined}
         onOpenRuntimes={() => undefined}
-        onOpenRuntimeConfigs={() => undefined}
       />
     );
 
@@ -619,7 +617,6 @@ describe('RUX-5 Agent Studio', () => {
         onRuntimeRegistered={() => undefined}
         onOpenConnections={() => undefined}
         onOpenRuntimes={() => undefined}
-        onOpenRuntimeConfigs={() => undefined}
       />
     );
     await waitFor(() =>

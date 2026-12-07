@@ -1,5 +1,5 @@
-import { useMemo } from 'react';
-import { Plus, Sparkles } from 'lucide-react';
+import { useMemo, useState } from 'react';
+import { Plus, Search, Sparkles } from 'lucide-react';
 
 import type {
   ResourceSummary,
@@ -83,19 +83,34 @@ export function QuickCreateAgentPane({
   const status = draft.runtimeId === '' ? undefined : runtimeStatuses[draft.runtimeId];
   const skills = useMemo(
     () =>
-      resources
-        .filter(
-          (resource) =>
-            resource.kind === 'skill' &&
-            !resource.archived &&
-            !resource.missing.includes('body') &&
-            (resource.ownership === undefined ||
-              resource.ownership.kind === 'shared' ||
-              resource.ownership.roleId === '')
-        )
-        .slice(0, 24),
+      resources.filter(
+        (resource) =>
+          resource.kind === 'skill' &&
+          !resource.archived &&
+          !resource.missing.includes('body') &&
+          (resource.ownership === undefined ||
+            resource.ownership.kind === 'shared' ||
+            resource.ownership.roleId === '')
+      ),
     [resources]
   );
+  const [skillQuery, setSkillQuery] = useState('');
+  const visibleSkills = useMemo(() => {
+    const query = skillQuery.trim().toLocaleLowerCase();
+    const matched = skills.filter(
+      (skill) =>
+        draft.skillIds.includes(skill.resourceId) ||
+        query === '' ||
+        [skill.name, skill.description].some((value) =>
+          value.toLocaleLowerCase().includes(query)
+        )
+    );
+    return [...matched].sort(
+      (left, right) =>
+        Number(draft.skillIds.includes(right.resourceId)) -
+        Number(draft.skillIds.includes(left.resourceId))
+    );
+  }, [draft.skillIds, skillQuery, skills]);
 
   const selectedRuntime = runtimes.find((runtime) => runtime.runtimeId === draft.runtimeId);
   const authStatus = status?.auth?.status;
@@ -341,34 +356,56 @@ export function QuickCreateAgentPane({
         {skills.length === 0 ? (
           <p className="config-muted-block">技能库还没有可用技能。</p>
         ) : (
-          <div className="skill-pill-selector" role="group" aria-label="挂载技能">
-            {skills.map((skill) => {
-              const selected = draft.skillIds.includes(skill.resourceId);
-              return (
-                <button
-                  key={skill.resourceId}
-                  type="button"
-                  className={`skill-pill${selected ? ' is-selected' : ''}`}
-                  aria-pressed={selected}
-                  onClick={() =>
-                    onChange({
-                      skillIds: selected
-                        ? draft.skillIds.filter((id) => id !== skill.resourceId)
-                        : [...draft.skillIds, skill.resourceId]
-                    })
-                  }
-                >
-                  <ActorAvatar
-                    name={skill.name}
-                    avatar={undefined}
-                    size={16}
-                    className="skill-pill__avatar"
-                  />
-                  {skill.name}
-                </button>
-              );
-            })}
-          </div>
+          <>
+            {skills.length > 12 ? (
+              <label className="config-search quick-create__skill-search">
+                <Search size={14} aria-hidden="true" />
+                <input
+                  type="search"
+                  aria-label="搜索技能"
+                  placeholder="搜索技能…"
+                  value={skillQuery}
+                  onChange={(event) => setSkillQuery(event.target.value)}
+                />
+              </label>
+            ) : null}
+            {visibleSkills.length === 0 ? (
+              <p className="config-muted-block">没有匹配的技能。</p>
+            ) : (
+              <div
+                className="skill-pill-selector quick-create__skill-list"
+                role="group"
+                aria-label="挂载技能"
+              >
+                {visibleSkills.map((skill) => {
+                  const selected = draft.skillIds.includes(skill.resourceId);
+                  return (
+                    <button
+                      key={skill.resourceId}
+                      type="button"
+                      className={`skill-pill${selected ? ' is-selected' : ''}`}
+                      aria-pressed={selected}
+                      onClick={() =>
+                        onChange({
+                          skillIds: selected
+                            ? draft.skillIds.filter((id) => id !== skill.resourceId)
+                            : [...draft.skillIds, skill.resourceId]
+                        })
+                      }
+                    >
+                      <ActorAvatar
+                        name={skill.name}
+                        avatar={undefined}
+                        size={16}
+                        className="skill-pill__avatar"
+                      />
+                      {skill.name}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </>
         )}
       </section>
     </div>

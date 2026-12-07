@@ -16,6 +16,7 @@ import {
   Search,
   Settings,
   SlidersHorizontal,
+  TerminalSquare,
   X
 } from 'lucide-react';
 
@@ -59,6 +60,7 @@ export interface WorkbenchSidebarProps {
   readonly onOpenRoles: () => void;
   readonly onOpenSkills: () => void;
   readonly onOpenRuntimes: () => void;
+  readonly onOpenTerminals?: () => void;
   readonly onOpenConnections: () => void;
   readonly onSelectChat?: (chat: ChatSummary) => void;
   readonly onChatWithRole?: (roleId: string) => void;
@@ -294,6 +296,7 @@ export function WorkbenchSidebar({
   onOpenRoles,
   onOpenSkills,
   onOpenRuntimes,
+  onOpenTerminals,
   onOpenConnections,
   onSelectChat,
   onChatWithRole,
@@ -333,7 +336,7 @@ export function WorkbenchSidebar({
     return () => document.removeEventListener('focusin', handleFocusIn);
   }, [isDrawer]);
 
-  const chatsActive = active === 'chats' || active === 'terminals';
+  const chatsActive = active === 'chats';
   const runtimesActive = active === 'runtimes' || active === 'runtime-configs';
 
   const roleById = useMemo(
@@ -764,6 +767,19 @@ export function WorkbenchSidebar({
           >
             <Cpu size={13} aria-hidden="true" />
             <span>运行时</span>
+          </button>
+
+          <button
+            type="button"
+            className={navButtonClass(active === 'terminals')}
+            aria-label="交互终端"
+            aria-current={active === 'terminals' ? 'page' : undefined}
+            title="交互终端"
+            onClick={onOpenTerminals}
+            disabled={onOpenTerminals === undefined}
+          >
+            <TerminalSquare size={13} aria-hidden="true" />
+            <span>终端</span>
           </button>
 
           <button

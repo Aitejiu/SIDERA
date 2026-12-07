@@ -528,7 +528,6 @@ describe('RUX-2 /connections Provider alignment, NewAgentDialog filtering & Role
         onRuntimeRegistered={() => undefined}
         onOpenConnections={() => undefined}
         onOpenRuntimes={() => undefined}
-        onOpenRuntimeConfigs={() => undefined}
       />
     );
 

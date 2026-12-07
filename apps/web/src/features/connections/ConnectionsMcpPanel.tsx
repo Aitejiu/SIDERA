@@ -13,7 +13,12 @@ import { ErrorNotice, StatusBadge } from '../config/layout.js';
 import { isManagedMemoryResource } from '../roles/resources/resourceRefs.js';
 import { McpServerDialog } from '../roles/McpServerDialog.js';
 import { UsedByAgentsPill } from '../roles/UsedByAgentsPill.js';
-import { AssignResourceToAgentsDialog } from '../roles/AssignResourceToAgentsDialog.js';
+import {
+  AssignResourceToAgentsDialog,
+  mountedRolesPhrase,
+  rolesMountedOnResources,
+  unmountResourcesFromRoles
+} from '../roles/AssignResourceToAgentsDialog.js';
 
 interface DefinitionState {
   readonly loading: boolean;
@@ -265,14 +270,36 @@ export function ConnectionsMcpPanel({
 
   const archive = async (resource: ResourceSummary) => {
     if (archiveBusyId !== null) return;
-    if (!window.confirm(`归档 MCP 服务「${resource.name || '未命名服务'}」？历史修订仍可读取。`)) {
+    const mounted = rolesReady ? rolesMountedOnResources([resource.resourceId], roles) : [];
+    const mountedNote =
+      mounted.length > 0
+        ? `该服务当前正被 ${mounted.length} 个智能体（${mountedRolesPhrase(mounted)}）挂载，归档后将自动从这些智能体解除挂载。`
+        : '';
+    if (
+      !window.confirm(
+        `归档 MCP 服务「${resource.name || '未命名服务'}」？${mountedNote}历史修订仍可读取。`
+      )
+    ) {
       return;
     }
     setArchiveBusyId(resource.resourceId);
     setActionError(null);
     try {
       await chatApi.archiveResource(resource.resourceId, resource.revision);
+      let unmountWarning: string | null = null;
+      if (mounted.length > 0) {
+        try {
+          await unmountResourcesFromRoles([resource.resourceId], roles);
+          onRolesChanged?.();
+        } catch (unmountError) {
+          unmountWarning =
+            unmountError instanceof Error ? unmountError.message : String(unmountError);
+        }
+      }
       onReloadResources?.();
+      if (unmountWarning !== null) {
+        setActionError(`MCP 服务已归档，但自动解除智能体挂载失败：${unmountWarning}`);
+      }
     } catch (error) {
       setActionError(error instanceof Error ? error.message : String(error));
     } finally {

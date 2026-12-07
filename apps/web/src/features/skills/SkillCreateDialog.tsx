@@ -42,6 +42,7 @@ export function SkillCreateDialog({ roles, onClose, onCreated }: SkillCreateDial
   const [ownershipKind, setOwnershipKind] = useState<'shared' | 'role'>('shared');
   const [roleId, setRoleId] = useState('');
   const [manualContent, setManualContent] = useState(() => templateSkillMd('', ''));
+  const manualEdited = useRef(false);
   const [directoryFiles, setDirectoryFiles] = useState<readonly DraftPackageFile[]>([]);
   const [importError, setImportError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -177,7 +178,7 @@ export function SkillCreateDialog({ roles, onClose, onCreated }: SkillCreateDial
 
   return (
     <Dialog
-      title={created === null ? '新建 Skill' : '已创建 Skill，包尚未保存'}
+      title={created === null ? '新建技能' : '已创建技能，包尚未保存'}
       description={
         created === null
           ? '手工写 SKILL.md，或从本机目录导入完整文件包。保存只写完整文件快照，不执行脚本，也不调用 Native。'
@@ -233,7 +234,13 @@ export function SkillCreateDialog({ roles, onClose, onCreated }: SkillCreateDial
               <span>显示名称</span>
               <input
                 value={displayName}
-                onChange={(event) => setDisplayName(event.target.value)}
+                onChange={(event) => {
+                  const next = event.target.value;
+                  setDisplayName(next);
+                  if (!manualEdited.current) {
+                    setManualContent(templateSkillMd(next, description, 'custom-skill'));
+                  }
+                }}
                 maxLength={200}
                 autoFocus
                 aria-label="Skill 显示名称"
@@ -274,7 +281,10 @@ export function SkillCreateDialog({ roles, onClose, onCreated }: SkillCreateDial
               <textarea
                 className="skills-create-manual"
                 value={manualContent}
-                onChange={(event) => setManualContent(event.target.value)}
+                onChange={(event) => {
+                  manualEdited.current = true;
+                  setManualContent(event.target.value);
+                }}
                 rows={12}
                 spellCheck={false}
                 aria-label="SKILL.md 草稿"

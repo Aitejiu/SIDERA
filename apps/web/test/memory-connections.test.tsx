@@ -87,7 +87,7 @@ describe('memory connection Web surface', () => {
     expect(api.listMemoryConnections).toHaveBeenCalledWith(true);
     expect(screen.getByText('server-memory 2.1.1')).toBeVisible();
     expect(screen.getByText(`memory-connections/${connectionId}/memory.jsonl`)).toBeVisible();
-    expect(screen.getByText('1 个角色绑定')).toBeVisible();
+    expect(screen.getByText('1 个智能体绑定')).toBeVisible();
     expect(screen.getByText('可用')).toBeVisible();
     expect(screen.queryByText('/tmp/')).not.toBeInTheDocument();
     expect(window.location.search).toBe('?view=memory');

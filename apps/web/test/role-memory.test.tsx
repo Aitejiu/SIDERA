@@ -241,7 +241,7 @@ describe('role memory bindings', () => {
       />
     );
     expect(await screen.findByText('普通 MCP')).toBeVisible();
-    expect(screen.getByText('MCP · 共享库')).toBeVisible();
+    expect(screen.getByText('MCP · 共享')).toBeVisible();
     expect(screen.queryByRole('button', { name: '移除 普通 MCP' })).not.toBeInTheDocument();
   });
 
@@ -326,7 +326,7 @@ describe('role memory bindings', () => {
     await screen.findByText('普通 MCP');
     const select = screen.getByRole('combobox', { name: '添加MCP候选' });
     expect(select).not.toHaveTextContent('共享记忆');
-    expect(screen.getByText(/MCP · 托管记忆 · 共享库/)).toBeVisible();
+    expect(screen.getByText(/MCP · 托管记忆 · 共享/)).toBeVisible();
   });
 
   it('renders the memory panel directly through RoleResourcesPanel without nested sidebar and retains the management link', async () => {

@@ -35,7 +35,10 @@ import {
 import { UsedByAgentsPill } from '../roles/UsedByAgentsPill.js';
 import {
   AssignResourceToAgentsDialog,
-  syncMountedRolesToRevision
+  mountedRolesPhrase,
+  rolesMountedOnResources,
+  syncMountedRolesToRevision,
+  unmountResourcesFromRoles
 } from '../roles/AssignResourceToAgentsDialog.js';
 
 type SkillView = 'overview' | 'files';
@@ -821,17 +824,41 @@ export function SkillDetailPage({
 
   const archive = async () => {
     if (skill === null || archiveBusy) return;
-    if (!window.confirm(`归档「${skill.name || '未命名技能'}」？历史修订和文件包会保留。`)) return;
+    const mounted = rolesMountedOnResources([skill.resourceId], propsRef.current.roles);
+    const mountedNote =
+      mounted.length > 0
+        ? `该技能当前正被 ${mounted.length} 个智能体（${mountedRolesPhrase(mounted)}）挂载，归档后将自动从这些智能体解除挂载。`
+        : '';
+    if (
+      !window.confirm(
+        `归档「${skill.name || '未命名技能'}」？${mountedNote}历史修订和文件包会保留。`
+      )
+    ) {
+      return;
+    }
     setArchiveBusy(true);
     setSaveError(null);
     try {
       const next = await chatApi.archiveResource(skill.resourceId, skill.revision);
+      let unmountWarning: string | null = null;
+      if (mounted.length > 0) {
+        try {
+          await unmountResourcesFromRoles([skill.resourceId], propsRef.current.roles);
+        } catch (unmountError) {
+          unmountWarning =
+            unmountError instanceof Error ? unmountError.message : String(unmountError);
+        }
+      }
       setSkill(next);
       skillRef.current = next;
       propsRef.current.onObjectTitle(next.name || '未命名技能');
       clearTimer();
       propsRef.current.onChanged();
-      setNotice('已归档；文件仍可查看，编辑与自动保存已停用。');
+      setNotice(
+        unmountWarning === null
+          ? '已归档；文件仍可查看，编辑与自动保存已停用。'
+          : `已归档；但自动解除智能体挂载失败：${unmountWarning}`
+      );
     } catch (error) {
       setSaveError(error instanceof Error ? error.message : String(error));
     } finally {

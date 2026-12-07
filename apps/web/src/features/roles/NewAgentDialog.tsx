@@ -53,7 +53,6 @@ interface NewAgentDialogProps {
   readonly onRuntimeRegistered: (runtime: RuntimeInstallation) => void;
   readonly onOpenConnections: () => void;
   readonly onOpenRuntimes: () => void;
-  readonly onOpenRuntimeConfigs: () => void;
   readonly onReloadResources?: () => void;
 }
 
@@ -129,7 +128,6 @@ export function NewAgentDialog({
   onRuntimeRegistered,
   onOpenConnections,
   onOpenRuntimes,
-  onOpenRuntimeConfigs,
   onReloadResources
 }: NewAgentDialogProps) {
   const initial = useMemo(
@@ -561,9 +559,6 @@ export function NewAgentDialog({
         </button>
         <button type="button" className="config-link" onClick={onOpenRuntimes}>
           运行环境
-        </button>
-        <button type="button" className="config-link" onClick={onOpenRuntimeConfigs}>
-          运行配置
         </button>
       </div>
 

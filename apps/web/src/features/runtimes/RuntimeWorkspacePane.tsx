@@ -35,6 +35,7 @@ import { RuntimeUsageDashboard } from './RuntimeUsageDashboard.js';
 
 interface RuntimeWorkspacePaneProps {
   readonly runtime: RuntimeInstallation;
+  readonly cachedStatus?: RuntimeNativeStatus;
   readonly sameKindRuntimes?: readonly RuntimeInstallation[];
   readonly preferredRuntimeId?: string;
   readonly settingPreferred?: boolean;
@@ -134,6 +135,7 @@ function authStatusLabel(status: string | undefined): {
 
 export function RuntimeWorkspacePane({
   runtime,
+  cachedStatus,
   sameKindRuntimes = [],
   preferredRuntimeId,
   settingPreferred = false,
@@ -151,7 +153,7 @@ export function RuntimeWorkspacePane({
   onRuntimeStatusUpdated,
   refreshing = false
 }: RuntimeWorkspacePaneProps) {
-  const [authStatus, setAuthStatus] = useState<RuntimeNativeStatus | null>(null);
+  const [authStatus, setAuthStatus] = useState<RuntimeNativeStatus | null>(cachedStatus ?? null);
   const [authLoading, setAuthLoading] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
   const [loginBusy, setLoginBusy] = useState(false);
@@ -167,6 +169,8 @@ export function RuntimeWorkspacePane({
   const loginNoticeSeq = useRef(0);
   const preferSeq = useRef(0);
   const activeRuntimeIdRef = useRef(runtime.runtimeId);
+  const cachedStatusRef = useRef(cachedStatus);
+  cachedStatusRef.current = cachedStatus;
   const mountedRef = useRef(true);
   activeRuntimeIdRef.current = runtime.runtimeId;
   const preferBusy = settingPreferred || localPreferBusy;
@@ -187,7 +191,7 @@ export function RuntimeWorkspacePane({
     loginActionSeq.current += 1;
     loginNoticeSeq.current += 1;
     preferSeq.current += 1;
-    setAuthStatus(null);
+    setAuthStatus(cachedStatusRef.current ?? null);
     setAuthLoading(false);
     setAuthError(null);
     setLoginBusy(false);

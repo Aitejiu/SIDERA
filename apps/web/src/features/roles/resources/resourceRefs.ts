@@ -23,7 +23,7 @@ export function ownershipLabel(resource: ResourceSummary | undefined, roleId: st
   if (ownership?.kind === 'role') {
     return ownership.roleId === roleId ? '当前角色专属' : '其它角色专属';
   }
-  return '共享库';
+  return '共享';
 }
 
 export function isCurrentOwnership(

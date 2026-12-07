@@ -2574,7 +2574,21 @@
   .runtimes-rail {
     border-right: 0;
     border-bottom: 1px solid var(--line);
-    max-height: 260px;
+    max-height: none;
+  }
+  .runtimes-rail__list {
+    flex: 0 0 auto;
+    overflow: visible;
+  }
+  .usage-row__top,
+  .usage-row__stats {
+    flex-wrap: wrap;
+    min-width: 0;
+  }
+  .usage-row__stats {
+    flex: 1 1 100%;
+    justify-content: flex-start;
+    gap: 6px 14px;
   }
   .usage-kpi-grid {
     grid-template-columns: 1fr;

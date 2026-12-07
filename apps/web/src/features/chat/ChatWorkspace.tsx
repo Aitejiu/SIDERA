@@ -225,6 +225,7 @@ import type {
 } from './types.js';
 import type { InteractiveTerminalSnapshot } from '../terminals/types.js';
 import { RuntimeBrandIcon } from '../runtimes/RuntimeBrandIcon.js';
+import { ActorAvatar } from '../roles/ActorAvatar.js';
 import { describeRuntimeImageCapability, runtimeDisplayName } from '../runtimes/runtimeCatalog.js';
 
 const EMPTY_MENTION_TREE_MAP: ReadonlyMap<string, readonly ChatWorkspaceTreeEntry[]> = new Map();
@@ -1895,7 +1896,13 @@ function ChatMessages({
                 <article className="turn turn--assistant" aria-label="助手回复">
                   <div className="assistant-body">
                     <p className="assistant-role">
-                      {turnRuntime ? (
+                      {turnRole?.avatar !== undefined && turnRole.avatar.trim() !== '' ? (
+                        <ActorAvatar
+                          name={turnRole.name}
+                          avatar={turnRole.avatar}
+                          size={14}
+                        />
+                      ) : turnRuntime ? (
                         <RuntimeBrandIcon
                           kind={turnRuntime.kind}
                           brand={turnRuntime.brand}
@@ -1907,7 +1914,7 @@ function ChatMessages({
                       <span>
                         {responsible === undefined
                           ? '助手 · 历史未记录负责智能体'
-                          : `${turnRole?.name ?? '已记录智能体'} · r${responsible.roleRevision}`}
+                          : turnRole?.name ?? '已记录智能体'}
                       </span>
                       {displayModel ? (
                         <span className="assistant-role__model">
@@ -7126,7 +7133,9 @@ function ChatWorkspaceSession({
             </button>
           ) : null}
           <span className="chat-header__brand" aria-hidden="true">
-            {headerRuntime ? (
+            {role?.avatar !== undefined && role.avatar.trim() !== '' ? (
+              <ActorAvatar name={role.name} avatar={role.avatar} size={16} />
+            ) : headerRuntime ? (
               <RuntimeBrandIcon
                 kind={headerRuntime.kind}
                 brand={headerRuntime.brand}

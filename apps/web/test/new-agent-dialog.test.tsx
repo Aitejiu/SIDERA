@@ -214,7 +214,6 @@ function renderDialog(overrides: Partial<Parameters<typeof NewAgentDialog>[0]> =
       onRuntimeRegistered={() => undefined}
       onOpenConnections={() => undefined}
       onOpenRuntimes={() => undefined}
-      onOpenRuntimeConfigs={() => undefined}
       {...overrides}
     />
   );

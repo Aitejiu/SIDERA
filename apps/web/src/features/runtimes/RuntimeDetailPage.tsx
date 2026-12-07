@@ -5,7 +5,8 @@ import type {
   CredentialSummary,
   RoleSummary,
   RuntimeConfigSummary,
-  RuntimeInstallation
+  RuntimeInstallation,
+  RuntimeNativeStatus
 } from '../chat/types.js';
 import { chatApi } from '../../shared/api/client.js';
 import { ErrorNotice, LoadingState } from '../config/layout.js';
@@ -21,6 +22,7 @@ interface RuntimeDetailPageProps {
   readonly configs: readonly RuntimeConfigSummary[];
   readonly credentials: readonly CredentialSummary[];
   readonly roles?: readonly RoleSummary[];
+  readonly runtimeStatuses?: Readonly<Record<string, RuntimeNativeStatus>>;
   readonly onBack: () => void;
   readonly onOpenRuntime?: (runtimeId: string) => void;
   readonly onSetPreferredRuntime?: (kind: string, runtimeId: string) => Promise<void> | void;
@@ -39,6 +41,7 @@ export function RuntimeDetailPage({
   configs,
   credentials,
   roles,
+  runtimeStatuses = {},
   onBack,
   onOpenRuntime,
   onSetPreferredRuntime,
@@ -128,6 +131,7 @@ export function RuntimeDetailPage({
 
       <RuntimeWorkspacePane
         runtime={runtime}
+        cachedStatus={runtimeStatuses[runtime.runtimeId]}
         sameKindRuntimes={brandGroup?.installations ?? [runtime]}
         preferredRuntimeId={brandGroup?.preferred.runtimeId ?? runtime.runtimeId}
         settingPreferred={settingPreferredKinds?.has(runtime.kind) ?? false}

@@ -62,6 +62,66 @@ export async function syncMountedRolesToRevision(
   return advanced;
 }
 
+function withoutResources(
+  refs: readonly ResourceRef[],
+  resourceIds: ReadonlySet<string>
+): readonly ResourceRef[] {
+  return refs.filter((ref) => !resourceIds.has(ref.resourceId));
+}
+
+/**
+ * Removing an archived Skill/MCP must never leave an agent pinned to a
+ * dead resource. This removes every matching ref from each non-archived role
+ * with the same one-shot 409 rebase as the assignment/upgrade helpers.
+ */
+export function rolesMountedOnResources(
+  resourceIds: readonly string[],
+  roles: readonly RoleSummary[]
+): readonly RoleSummary[] {
+  const targetIds = new Set(resourceIds);
+  if (targetIds.size === 0) return [];
+  return roles.filter(
+    (role) =>
+      !role.archived && role.resources.some((ref) => targetIds.has(ref.resourceId))
+  );
+}
+
+export function mountedRolesPhrase(roles: readonly RoleSummary[]): string {
+  const names = roles.map((role) => role.name.trim() || role.roleId.slice(0, 8));
+  const visible = names.slice(0, 3).join('、');
+  return names.length > 3
+    ? `${visible} 等 ${names.length} 个智能体`
+    : names.join('、');
+}
+
+export async function unmountResourcesFromRoles(
+  resourceIds: readonly string[],
+  roles: readonly RoleSummary[]
+): Promise<number> {
+  const targetIds = new Set(resourceIds);
+  if (targetIds.size === 0) return 0;
+  let changed = 0;
+  for (const role of roles) {
+    if (role.archived) continue;
+    if (!role.resources.some((ref) => targetIds.has(ref.resourceId))) continue;
+    const refs = withoutResources(role.resources, targetIds);
+    try {
+      await chatApi.updateRole(role.roleId, role.revision, { resources: refs });
+      changed += 1;
+    } catch (error) {
+      if (!isRevisionConflict(error)) throw error;
+      const latest = await chatApi.getRole(role.roleId);
+      if (latest.archived) continue;
+      if (!latest.resources.some((ref) => targetIds.has(ref.resourceId))) continue;
+      await chatApi.updateRole(latest.roleId, latest.revision, {
+        resources: withoutResources(latest.resources, targetIds)
+      });
+      changed += 1;
+    }
+  }
+  return changed;
+}
+
 type AssignTargets =
   | { readonly resource: ResourceSummary; readonly resources?: undefined }
   | { readonly resource?: undefined; readonly resources: readonly ResourceSummary[] };

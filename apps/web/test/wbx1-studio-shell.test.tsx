@@ -432,7 +432,7 @@ describe('workbenchLayoutPrefs', () => {
 });
 
 describe('WBX-1 three-column shell & unified agent sidebar', () => {
-  it('mounts dedicated global Sidebar alongside Chat-only WorkbenchSidebar with 5-item primary nav', async () => {
+  it('mounts dedicated global Sidebar alongside Chat-only WorkbenchSidebar with 6-item primary nav', async () => {
     render(<App />);
 
     await screen.findByText('重构三列工作台');
@@ -444,10 +444,11 @@ describe('WBX-1 three-column shell & unified agent sidebar', () => {
 
     const nav = screen.getByRole('navigation', { name: '主导航' });
     const navButtons = nav.querySelectorAll('.global-sidebar__item');
-    expect(navButtons).toHaveLength(5);
+    expect(navButtons).toHaveLength(6);
     expect(within(nav).getByRole('button', { name: '对话' })).toHaveAttribute('aria-current', 'page');
     expect(within(nav).getByRole('button', { name: '智能体' })).toBeVisible();
     expect(within(nav).getByRole('button', { name: '运行时' })).toBeVisible();
+    expect(within(nav).getByRole('button', { name: '终端' })).toBeVisible();
     expect(within(nav).getByRole('button', { name: '连接与凭据' })).toBeVisible();
     expect(within(nav).getByRole('button', { name: '技能库' })).toBeVisible();
   });

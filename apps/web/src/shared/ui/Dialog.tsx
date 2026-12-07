@@ -12,6 +12,8 @@ interface DialogProps {
   readonly fallbackFocus?: () => HTMLElement | null;
 }
 
+const activeDialogStack: symbol[] = [];
+
 function focusable(root: HTMLElement): HTMLElement[] {
   return Array.from(
     root.querySelectorAll<HTMLElement>(
@@ -33,12 +35,23 @@ export function Dialog({
   const titleId = useId();
   const descriptionId = useId();
   const panel = useRef<HTMLDivElement>(null);
+  const token = useRef(Symbol('dialog')).current;
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
   const fallbackRef = useRef(fallbackFocus);
   fallbackRef.current = fallbackFocus;
   // Capture before autoFocus moves focus into the dialog during commit.
   const returnFocus = useRef<HTMLElement | null>(
     document.activeElement instanceof HTMLElement ? document.activeElement : null
   );
+
+  useEffect(() => {
+    activeDialogStack.push(token);
+    return () => {
+      const index = activeDialogStack.lastIndexOf(token);
+      if (index >= 0) activeDialogStack.splice(index, 1);
+    };
+  }, [token]);
 
   useEffect(() => {
     const first = panel.current ? focusable(panel.current)[0] : undefined;
@@ -58,9 +71,11 @@ export function Dialog({
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape' && !busy) {
+      if (event.key === 'Escape') {
+        if (activeDialogStack[activeDialogStack.length - 1] !== token) return;
         event.preventDefault();
-        onClose();
+        event.stopImmediatePropagation();
+        if (!busy) onCloseRef.current();
         return;
       }
       if (event.key !== 'Tab' || !panel.current) return;
@@ -88,7 +103,7 @@ export function Dialog({
     };
     document.addEventListener('keydown', onKeyDown, true);
     return () => document.removeEventListener('keydown', onKeyDown, true);
-  }, [busy, onClose]);
+  }, [busy, token]);
 
   return createPortal(
     <div className="dialog-backdrop" onMouseDown={(event) => {

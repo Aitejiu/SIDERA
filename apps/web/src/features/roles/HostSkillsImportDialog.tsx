@@ -188,7 +188,11 @@ export function HostSkillsImportDialog({
       }),
     [lowerQuery, skills, sourceFilter, statusFilter]
   );
-  const selectableVisible = visible.filter((skill) => skill.importable);
+  const selectableVisible = visible.filter((skill) =>
+    statusFilter === 'already_up_to_date'
+      ? skill.importable
+      : skill.importable && skill.status !== 'already_up_to_date'
+  );
   const allSelected =
     selectableVisible.length > 0 &&
     selectableVisible.every((skill) => selected.has(skill.key));
@@ -326,7 +330,7 @@ export function HostSkillsImportDialog({
               });
             }}
           />
-          全选可导入
+          全选{statusFilter === 'already_up_to_date' ? '已导入' : '待导入'}
         </label>
       </div>
 

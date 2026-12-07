@@ -285,7 +285,7 @@ describe('Skills directory', () => {
           {
             path: 'SKILL.md',
             encoding: 'utf8',
-            content: expect.stringContaining('name: new-skill')
+            content: expect.stringContaining('name: custom-skill')
           }
         ]
       }
@@ -346,7 +346,7 @@ describe('Skills directory', () => {
     await user.click(screen.getByRole('button', { name: '新建技能' }));
     await user.type(screen.getByRole('textbox', { name: 'Skill 显示名称' }), '保留草稿');
     await user.click(screen.getByRole('button', { name: '创建并保存包' }));
-    await screen.findByRole('dialog', { name: '已创建 Skill，包尚未保存' });
+    await screen.findByRole('dialog', { name: '已创建技能，包尚未保存' });
     expect(api.createResource).toHaveBeenCalledTimes(1);
     expect(api.saveSkillPackage).toHaveBeenCalledTimes(1);
     expect(screen.getByText(`ID ${created.resourceId}`)).toBeVisible();

@@ -263,7 +263,6 @@ describe('RUX-4B Agent UX Redesign', () => {
         onRuntimeRegistered={() => undefined}
         onOpenConnections={() => undefined}
         onOpenRuntimes={() => undefined}
-        onOpenRuntimeConfigs={() => undefined}
       />
     );
 
@@ -989,7 +988,6 @@ describe('RUX-4B Agent UX Redesign', () => {
         onRuntimeRegistered={() => undefined}
         onOpenConnections={() => undefined}
         onOpenRuntimes={() => undefined}
-        onOpenRuntimeConfigs={() => undefined}
       />
     );
     await waitFor(() =>

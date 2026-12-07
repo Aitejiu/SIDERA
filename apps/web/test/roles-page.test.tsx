@@ -159,7 +159,6 @@ function renderPage(onOpenRole = vi.fn()) {
       onRuntimeRegistered={() => undefined}
       onOpenConnections={() => undefined}
       onOpenRuntimes={() => undefined}
-      onOpenRuntimeConfigs={() => undefined}
     />
   );
   return onOpenRole;
@@ -185,7 +184,6 @@ function renderCreatePage(onOpenRole = vi.fn()) {
       onRuntimeRegistered={() => undefined}
       onOpenConnections={() => undefined}
       onOpenRuntimes={() => undefined}
-      onOpenRuntimeConfigs={() => undefined}
     />
   );
   return { onOpenRole, unmount: view.unmount };

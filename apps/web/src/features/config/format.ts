@@ -42,7 +42,28 @@ export function statusLabel(status: string): string {
   return STATUS_LABELS[status] ?? status;
 }
 
-export function missingLabel(value: string): string {
+export interface MissingResourceLookup {
+  readonly resourceId: string;
+  readonly name: string;
+}
+
+const RESOURCE_MISSING_LABELS: Readonly<Record<string, string>> = {
+  archived: '已归档',
+  ownership: '归属不可用',
+  name: '名称为空',
+  kind: '类型无效',
+  body: '文件包缺失'
+};
+
+export function missingLabel(value: string): string;
+export function missingLabel(
+  value: string,
+  resources: readonly MissingResourceLookup[]
+): string;
+export function missingLabel(
+  value: string,
+  resources: readonly MissingResourceLookup[] = []
+): string {
   if (value === 'name') return '名称为空';
   if (value === 'runtimeConfig') return '未关联运行配置';
   if (value === 'runtime') return '运行配置缺少 Runtime';
@@ -58,7 +79,23 @@ export function missingLabel(value: string): string {
     if (value.endsWith(':source-mismatch')) return '凭据来源与宿主不匹配';
     return '凭据不可用';
   }
-  if (value.startsWith('resource:')) return '资源不可用';
+  if (value.startsWith('resource:')) {
+    const rest = value.slice('resource:'.length);
+    const separator = rest.indexOf(':');
+    const resourceId = separator >= 0 ? rest.slice(0, separator) : rest;
+    const detail = separator >= 0 ? rest.slice(separator + 1) : '';
+    const name = resources
+      .find((resource) => resource.resourceId === resourceId)
+      ?.name.trim();
+    const detailLabel = RESOURCE_MISSING_LABELS[detail] ?? '';
+    if (name !== undefined && name !== '') {
+      return detail === 'archived'
+        ? `已挂载资源「${name}」已归档`
+        : `资源「${name}」${detailLabel || '不可用'}`;
+    }
+    if (detail === 'archived') return '已挂载资源已归档';
+    return detailLabel === '' ? '资源不可用' : `资源${detailLabel}`;
+  }
   return value;
 }
 

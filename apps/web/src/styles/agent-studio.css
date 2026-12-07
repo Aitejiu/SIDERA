@@ -970,6 +970,15 @@
   flex-wrap: wrap;
   gap: 6px;
 }
+.quick-create__skill-search {
+  margin-bottom: 8px;
+}
+.quick-create__skill-list {
+  max-height: 164px;
+  padding-right: 4px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
 .skill-pill {
   display: inline-flex;
   align-items: center;
@@ -995,6 +1004,13 @@
 }
 
 /* AI builder */
+.agent-create-dialog .config-dialog__body {
+  padding-bottom: 10px;
+  scroll-padding-bottom: 16px;
+}
+.agent-create-dialog--ai .ai-builder {
+  min-height: min(460px, calc(100dvh - 360px));
+}
 .ai-builder {
   display: grid;
   grid-template-columns: minmax(0, 1.35fr) minmax(280px, 0.85fr);
@@ -1086,6 +1102,9 @@
   font-size: 13px;
   line-height: 1.55;
   white-space: pre-wrap;
+}
+.ai-builder__bubble .chat-markdown {
+  white-space: normal;
 }
 .ai-builder__message--user .ai-builder__bubble {
   background: var(--selected);
@@ -1513,10 +1532,14 @@
   -webkit-line-clamp: 2;
 }
 .host-skills-row mark {
-  padding: 0 1px;
-  border-radius: 2px;
-  background: var(--attention-bg);
-  color: inherit;
+  padding: 0 2px;
+  border-radius: 3px;
+  background: #fde68a;
+  color: #78350f;
+}
+[data-theme="dark"] .host-skills-row mark {
+  background: rgba(245, 158, 11, 0.32);
+  color: #fef3c7;
 }
 .host-skills-progress {
   display: grid;
@@ -2661,6 +2684,24 @@ button.used-by-agents-pill--empty:hover {
   }
   .terminal-row-actions {
     justify-content: flex-end;
+  }
+  .role-detail-titleline,
+  .role-detail-runtime {
+    flex-wrap: wrap;
+    min-width: 0;
+    max-width: 100%;
+  }
+  .role-detail-titleline h1 {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  .dialog-backdrop {
+    padding: 12px;
+  }
+  .agent-create-dialog,
+  .agent-create-dialog--ai {
+    width: 100%;
+    max-height: calc(100dvh - 24px);
   }
 }
 .credential-provider-badge--deepseek {

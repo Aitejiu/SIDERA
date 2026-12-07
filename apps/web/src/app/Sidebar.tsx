@@ -8,6 +8,7 @@ import {
   PanelLeftClose,
   PanelLeftOpen,
   SlidersHorizontal,
+  TerminalSquare,
   X
 } from 'lucide-react';
 
@@ -46,6 +47,7 @@ export interface SidebarProps {
   readonly onOpenRoles: () => void;
   readonly onOpenSkills: () => void;
   readonly onOpenRuntimes: () => void;
+  readonly onOpenTerminals?: () => void;
   readonly onOpenConnections: () => void;
   readonly onToggleAppearance?: () => void;
   readonly appearanceOpen?: boolean;
@@ -77,12 +79,13 @@ export function Sidebar({
   onOpenRoles,
   onOpenSkills,
   onOpenRuntimes,
+  onOpenTerminals,
   onOpenConnections,
   onToggleAppearance,
   appearanceOpen = false,
   appearanceButtonRef
 }: SidebarProps) {
-  const chatsActive = active === 'chats' || active === 'terminals' || active === 'none';
+  const chatsActive = active === 'chats';
   const runtimesActive = active === 'runtimes' || active === 'runtime-configs';
   const [peekOpen, setPeekOpen] = useState(false);
   const [peekPinned, setPeekPinned] = useState(false);
@@ -169,6 +172,13 @@ export function Sidebar({
       active: runtimesActive,
       onClick: onOpenRuntimes,
       icon: Cpu
+    },
+    {
+      key: 'terminals',
+      label: '终端',
+      active: active === 'terminals',
+      onClick: onOpenTerminals ?? (() => undefined),
+      icon: TerminalSquare
     },
     {
       key: 'connections',

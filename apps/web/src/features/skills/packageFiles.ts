@@ -98,14 +98,18 @@ export async function readDirectorySelection(files: FileList): Promise<DraftPack
   return normalizePackageFiles(raw);
 }
 
-export function templateSkillMd(displayName: string, description: string): string {
+export function templateSkillMd(
+  displayName: string,
+  description: string,
+  fallbackSlug = 'new-skill'
+): string {
   const slug =
     displayName
       .trim()
       .toLocaleLowerCase()
       .replace(/[^a-z0-9]+/g, '-')
       .replace(/^-+|-+$/g, '')
-      .slice(0, 64) || 'new-skill';
+      .slice(0, 64) || fallbackSlug;
   const summary = description.trim() || '本地 Skill 包。';
   const title = displayName.trim() || 'New Skill';
   return `---\nname: ${slug}\ndescription: ${JSON.stringify(summary)}\n---\n\n# ${title}\n\n在这里写 Skill 指令。\n`;

@@ -171,7 +171,6 @@ function renderDialog() {
       onRuntimeRegistered={() => undefined}
       onOpenConnections={() => undefined}
       onOpenRuntimes={() => undefined}
-      onOpenRuntimeConfigs={() => undefined}
     />
   );
 }

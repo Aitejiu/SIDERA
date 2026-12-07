@@ -26,7 +26,12 @@ import {
 } from '../config/layout.js';
 import { SkillCreateDialog } from './SkillCreateDialog.js';
 import { HostSkillsImportDialog } from '../roles/HostSkillsImportDialog.js';
-import { AssignResourceToAgentsDialog } from '../roles/AssignResourceToAgentsDialog.js';
+import {
+  AssignResourceToAgentsDialog,
+  mountedRolesPhrase,
+  rolesMountedOnResources,
+  unmountResourcesFromRoles
+} from '../roles/AssignResourceToAgentsDialog.js';
 import { UsedByAgentsPill } from '../roles/UsedByAgentsPill.js';
 import { formatBytes, formatSkillSourceLabel } from './packageFiles.js';
 
@@ -141,39 +146,84 @@ export function SkillsPage({
   }, [resources]);
 
   const archive = async (skill: ResourceSummary) => {
-    if (!window.confirm(`归档「${skill.name || '未命名技能'}」？历史修订和文件包会保留。`)) return;
+    const mounted = rolesMountedOnResources([skill.resourceId], roles);
+    const mountedNote =
+      mounted.length > 0
+        ? `该技能当前正被 ${mounted.length} 个智能体（${mountedRolesPhrase(mounted)}）挂载，归档后将自动从这些智能体解除挂载。`
+        : '';
+    if (!window.confirm(`归档「${skill.name || '未命名技能'}」？${mountedNote}历史修订和文件包会保留。`)) {
+      return;
+    }
     setBusyId(skill.resourceId);
     setActionError(null);
     setNotice(null);
+    let unmountWarning: string | null = null;
     try {
       await chatApi.archiveResource(skill.resourceId, skill.revision);
-      setSelected((currentSelection) => {
-        const next = new Set(currentSelection);
-        next.delete(skill.resourceId);
-        return next;
-      });
-      onChanged();
     } catch (archiveError) {
       setActionError(archiveError instanceof Error ? archiveError.message : String(archiveError));
-    } finally {
       setBusyId(null);
+      return;
     }
+    if (mounted.length > 0) {
+      try {
+        await unmountResourcesFromRoles([skill.resourceId], roles);
+      } catch (unmountError) {
+        unmountWarning =
+          unmountError instanceof Error ? unmountError.message : String(unmountError);
+      }
+    }
+    setSelected((currentSelection) => {
+      const next = new Set(currentSelection);
+      next.delete(skill.resourceId);
+      return next;
+    });
+    onChanged();
+    if (unmountWarning !== null) {
+      setActionError(`技能已归档，但自动解除智能体挂载失败：${unmountWarning}`);
+    }
+    setBusyId(null);
   };
 
   const archiveSelected = async () => {
     if (batchBusy || selectedSkills.length === 0) return;
-    if (!window.confirm(`归档选中的 ${selectedSkills.length} 个技能？历史修订和文件包会保留。`)) return;
+    const targetIds = selectedSkills.map((skill) => skill.resourceId);
+    const mounted = rolesMountedOnResources(targetIds, roles);
+    const mountedNote =
+      mounted.length > 0
+        ? `其中技能正被 ${mounted.length} 个智能体（${mountedRolesPhrase(mounted)}）挂载，归档后将自动从这些智能体解除挂载。`
+        : '';
+    if (
+      !window.confirm(
+        `归档选中的 ${selectedSkills.length} 个技能？${mountedNote}历史修订和文件包会保留。`
+      )
+    ) {
+      return;
+    }
     setBatchBusy(true);
     setActionError(null);
     setNotice(null);
     const failures: string[] = [];
+    const archivedIds: string[] = [];
     for (const skill of selectedSkills) {
       try {
         await chatApi.archiveResource(skill.resourceId, skill.revision);
+        archivedIds.push(skill.resourceId);
       } catch (archiveError) {
         failures.push(
           `${skill.name || skill.resourceId}：${
             archiveError instanceof Error ? archiveError.message : String(archiveError)
+          }`
+        );
+      }
+    }
+    if (archivedIds.length > 0 && mounted.length > 0) {
+      try {
+        await unmountResourcesFromRoles(archivedIds, roles);
+      } catch (unmountError) {
+        failures.push(
+          `解除智能体挂载失败：${
+            unmountError instanceof Error ? unmountError.message : String(unmountError)
           }`
         );
       }
@@ -484,7 +534,11 @@ export function SkillsPage({
             setImportOpen(false);
             if (result.counts !== undefined) {
               setNotice(
-                `已完成：新增 ${result.counts.created} · 更新 ${result.counts.updated} · 已最新 ${result.counts.upToDate}`
+                `已完成：新增 ${result.counts.created} · 更新 ${result.counts.updated} · ${
+                  result.counts.upToDate > 0
+                    ? `已最新/同名合并 ${result.counts.upToDate}`
+                    : `已最新 ${result.counts.upToDate}`
+                }`
               );
             } else {
               setNotice(`已导入 ${result.imported.length} 个技能。`);

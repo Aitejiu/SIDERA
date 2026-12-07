@@ -3,11 +3,13 @@ import { AlertCircle } from 'lucide-react';
 
 import type {
   ExecutionPermissionMode,
+  ResourceSummary,
   RoleSummary,
   RuntimeConfigSummary,
   RuntimeInstallation
 } from './types.js';
 import { missingLabel } from '../config/format.js';
+import { ActorAvatar } from '../roles/ActorAvatar.js';
 import { formatEffortLabel } from '../roles/RuntimeModelSelectors.js';
 import { RuntimeBrandIcon } from '../runtimes/RuntimeBrandIcon.js';
 import { runtimeDisplayName } from '../runtimes/runtimeCatalog.js';
@@ -21,6 +23,7 @@ interface NewChatProps {
   readonly roles: readonly RoleSummary[];
   readonly configs?: readonly RuntimeConfigSummary[];
   readonly runtimes?: readonly RuntimeInstallation[];
+  readonly resources?: readonly ResourceSummary[];
   readonly initialRoleId?: string;
   readonly initialDirectory?: string;
   readonly loading: boolean;
@@ -39,6 +42,7 @@ export function NewChat({
   roles,
   configs = [],
   runtimes = [],
+  resources = [],
   initialRoleId,
   initialDirectory,
   loading,
@@ -143,7 +147,11 @@ export function NewChat({
             <p>
               {blockedRole.archived
                 ? '该角色已归档。'
-                : `配置不完整：${blockedRole.missing.map(missingLabel).join('、') || '未提供原因'}。请先在角色设置中补齐并保存。`}
+                : `配置不完整：${[
+                    ...new Set(
+                      blockedRole.missing.map((missing) => missingLabel(missing, resources))
+                    )
+                  ].join('、') || '未提供原因'}。请先在角色设置中补齐并保存。`}
             </p>
           </div>
         ) : null}
@@ -173,9 +181,7 @@ export function NewChat({
                   className={`role-option${selected ? ' is-selected' : ''}`}
                   onClick={() => setRoleId(role.roleId)}
                 >
-                  <span className="role-option__avatar" aria-hidden="true">
-                    {role.name.trim().charAt(0) || '?'}
-                  </span>
+                  <ActorAvatar name={role.name} avatar={role.avatar} size={34} />
                   <span className="role-option__body">
                     <strong>{role.name}</strong>
                     <span>{role.description || '未提供角色说明'}</span>
