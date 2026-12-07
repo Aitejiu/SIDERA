@@ -458,7 +458,8 @@ describe('WBX-1 three-column shell & unified agent sidebar', () => {
     await user.click(within(grouping).getByRole('button', { name: '智能体' }));
     await screen.findByText('架构设计师');
     expect(screen.getByText('代码审查员')).toBeVisible();
-    expect(screen.queryByText('已归档助手')).not.toBeInTheDocument();
+    // UI-M3 R2: archived/unknown-role chats stay in 其他会话 and now name their agent.
+    expect(screen.getByText('已归档助手')).toBeVisible();
     expect(screen.getByText('其他会话')).toBeVisible();
     expect(screen.getByText('历史归档会话')).toBeVisible();
     expect(screen.getByText('agent-workbench')).toBeVisible();

@@ -533,18 +533,34 @@ export function WorkbenchSidebar({
     }
   };
 
-  const renderRuntimeAvatar = (role: RoleSummary | undefined, size: number) =>
-    renderRoleAvatar(role, resolveRuntimeForRole(role), size);
+  const renderRuntimeAvatar = (
+    role: RoleSummary | undefined,
+    size: number,
+    fallbackBoxSize?: number
+  ) => renderRoleAvatar(role, resolveRuntimeForRole(role), size, fallbackBoxSize);
 
   const renderTaskTitle = (chat: ChatSummary, role: RoleSummary | undefined): string =>
     deriveChatTaskTitle(chat, role?.name, firstMessageByChatId[chat.chatId]);
 
-  const renderTaskMeta = (chat: ChatSummary, role: RoleSummary | undefined) => {
+  const renderTaskMeta = (
+    chat: ChatSummary,
+    role: RoleSummary | undefined,
+    options: {
+      readonly showAgentName: boolean;
+      readonly className?: string;
+    }
+  ) => {
     const workspace = workspaceByChatId[chat.chatId];
     const branch = chatBranchLabel(chat, workspace);
     const isWorktree = chatIsWorktree(chat, workspace);
+    const hasStatus =
+      chat.currentExecutionState === 'running' ||
+      chat.queuePaused ||
+      chat.currentExecutionState === 'failed';
+    const showAgent = options.showAgentName && role !== undefined;
+    if (!hasStatus && !showAgent && !isWorktree && branch === null) return null;
     return (
-      <span className="workbench-project-row__sub">
+      <span className={options.className ?? 'workbench-project-row__sub'}>
         {chat.currentExecutionState === 'running' ? (
           <span className="workbench-session-dot" aria-label="生成中" />
         ) : chat.queuePaused ? (
@@ -552,7 +568,7 @@ export function WorkbenchSidebar({
         ) : chat.currentExecutionState === 'failed' ? (
           <AlertCircle size={11} aria-label="执行失败" />
         ) : null}
-        {grouping !== 'by-agent' && role !== undefined ? (
+        {showAgent ? (
           <span className="workbench-project-row__agent-name" title={role.name}>
             {role.name}
           </span>
@@ -582,10 +598,12 @@ export function WorkbenchSidebar({
         onClick={() => onSelectChat?.(chat)}
         title={chat.directory ? `${title} · ${chat.directory}` : title}
       >
-        <span className="workbench-project-row__avatar">{renderRuntimeAvatar(role, 26)}</span>
+        <span className="workbench-project-row__avatar">
+          {renderRuntimeAvatar(role, 26, 26)}
+        </span>
         <span className="workbench-project-row__body">
           <span className="workbench-project-row__title">{title}</span>
-          {renderTaskMeta(chat, role)}
+          {renderTaskMeta(chat, role, { showAgentName: true })}
         </span>
         <time className="workbench-project-row__time tabular-nums" dateTime={chat.updatedAt}>
           {updatedLabel(chat.updatedAt)}
@@ -594,7 +612,12 @@ export function WorkbenchSidebar({
     );
   };
 
-  const renderChatRow = (chat: ChatSummary, role: RoleSummary | undefined, variant: 'tree' | 'recent') => {
+  const renderChatRow = (
+    chat: ChatSummary,
+    role: RoleSummary | undefined,
+    variant: 'tree' | 'recent',
+    showAgentName: boolean
+  ) => {
     const isActive = chat.chatId === activeChatId;
     const dirLabel = shortDirectoryName(chat.directory);
     const title = chat.title || '未命名聊天';
@@ -609,7 +632,9 @@ export function WorkbenchSidebar({
           onClick={() => onSelectChat?.(chat)}
           title={chat.directory ? `${title} · ${chat.directory}` : title}
         >
-          <span className="workbench-session-row__avatar">{renderRuntimeAvatar(role, 26)}</span>
+          <span className="workbench-session-row__avatar">
+            {renderRuntimeAvatar(role, 26, 26)}
+          </span>
           <span className="workbench-session-row__body">
             <span className="workbench-session-row__top">
               <span className="workbench-session-row__title">{title}</span>
@@ -617,7 +642,7 @@ export function WorkbenchSidebar({
                 {updatedLabel(chat.updatedAt)}
               </time>
             </span>
-            {renderTaskMeta(chat, role)}
+            {renderTaskMeta(chat, role, { showAgentName })}
             {dirLabel ? (
               <span className="workbench-session-row__dir">{dirLabel}</span>
             ) : null}
@@ -635,7 +660,9 @@ export function WorkbenchSidebar({
         onClick={() => onSelectChat?.(chat)}
         title={chat.directory ? `${title} · ${chat.directory}` : title}
       >
-        <span className="workbench-recent-row__avatar">{renderRuntimeAvatar(role, 26)}</span>
+        <span className="workbench-recent-row__avatar">
+          {renderRuntimeAvatar(role, 26, 26)}
+        </span>
         <span className="workbench-recent-row__body">
           <span className="workbench-recent-row__top">
             <strong>{title}</strong>
@@ -643,17 +670,10 @@ export function WorkbenchSidebar({
               {updatedLabel(chat.updatedAt)}
             </time>
           </span>
-          <span className="workbench-recent-row__sub">
-            {chat.currentExecutionState === 'running' ? (
-              <span className="workbench-session-dot" aria-label="生成中" />
-            ) : chat.queuePaused ? (
-              <Pause size={11} aria-label="队列已暂停" />
-            ) : chat.currentExecutionState === 'failed' ? (
-              <AlertCircle size={11} aria-label="执行失败" />
-            ) : null}
-            <span>{role?.name ?? '未识别智能体'}</span>
-            {dirLabel ? <span className="workbench-recent-row__dir">{dirLabel}</span> : null}
-          </span>
+          {renderTaskMeta(chat, role, {
+            showAgentName: true,
+            className: 'workbench-recent-row__sub'
+          })}
         </span>
       </button>
     );
@@ -1020,7 +1040,7 @@ export function WorkbenchSidebar({
                         {expanded ? (
                           <div className="workbench-agent-group__sessions">
                             {roleChats.length > 0 ? (
-                              roleChats.map((chat) => renderChatRow(chat, role, 'tree'))
+                              roleChats.map((chat) => renderChatRow(chat, role, 'tree', false))
                             ) : onChatWithRole ? (
                               <button
                                 type="button"
@@ -1059,7 +1079,7 @@ export function WorkbenchSidebar({
                       {normalizedQuery !== '' || !otherCollapsed ? (
                         <div className="workbench-agent-group__sessions">
                           {agentGroups.otherChats.map((chat) =>
-                            renderChatRow(chat, roleById.get(chat.roleId), 'tree')
+                            renderChatRow(chat, roleById.get(chat.roleId), 'tree', true)
                           )}
                         </div>
                       ) : null}
@@ -1084,7 +1104,7 @@ export function WorkbenchSidebar({
               ) : (
                 <div className="workbench-recent-list">
                   {recentChats.map((chat) =>
-                    renderChatRow(chat, roleById.get(chat.roleId), 'recent')
+                    renderChatRow(chat, roleById.get(chat.roleId), 'recent', true)
                   )}
                 </div>
               )

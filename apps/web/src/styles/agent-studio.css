@@ -2126,59 +2126,9 @@ button.used-by-agents-pill--empty:hover {
   line-height: 14px;
   white-space: nowrap;
 }
-.runtime-agents-sheet .editorial-sheet__header,
 .runtime-models-sheet .editorial-sheet__header {
   flex-wrap: wrap;
   gap: 8px;
-}
-.runtime-agent-list {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
-  gap: 8px;
-  margin: 0;
-  padding: 0;
-  list-style: none;
-}
-.runtime-agent-card {
-  display: flex;
-  align-items: center;
-  gap: 9px;
-  width: 100%;
-  min-width: 0;
-  padding: 8px 10px;
-  border: 1px solid var(--line);
-  border-radius: var(--radius-lg);
-  background: var(--surface);
-  text-align: left;
-  color: var(--ink);
-  cursor: pointer;
-}
-.runtime-agent-card:hover {
-  background: var(--surface-subtle);
-}
-.runtime-agent-card:disabled {
-  cursor: default;
-}
-.runtime-agent-card__body {
-  display: grid;
-  gap: 1px;
-  min-width: 0;
-}
-.runtime-agent-card__body strong,
-.runtime-agent-card__body span {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.runtime-agent-card__body strong {
-  font-size: 12px;
-  font-weight: 600;
-}
-.runtime-agent-card__body span {
-  color: var(--muted);
-  font-family: var(--font-mono);
-  font-size: 10px;
 }
 .runtime-model-search {
   width: min(280px, 100%);

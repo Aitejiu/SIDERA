@@ -914,16 +914,28 @@
 
 /* UI-M3 protocol-verified model badge */
 .assistant-role__model {
-  gap: 5px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  max-width: 100%;
   min-height: 20px;
-  padding: 1px 7px;
+  padding: 1px 8px;
   border: 1px solid transparent;
   border-radius: 999px;
+  color: var(--muted);
+  font-size: 12px;
   line-height: 16px;
+  font-family: var(--font-mono);
+}
+
+.assistant-role__model > svg {
+  flex: 0 0 auto;
 }
 
 .assistant-role__model > span {
   min-width: 0;
+  max-width: 100%;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;

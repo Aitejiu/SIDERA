@@ -444,12 +444,6 @@
 }
 
 /* Auth & Account Quota Panel (explicitly checked) */
-.runtime-auth-panel {
-  display: grid;
-  gap: 12px;
-  padding-top: 16px;
-}
-
 .runtime-auth-summary {
   display: flex;
   align-items: center;
@@ -900,6 +894,29 @@
   align-items: center;
   gap: 6px;
   flex: 0 0 auto;
+}
+
+.chat-terminal-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 28px;
+  padding: 0 9px;
+  border: 1px solid var(--control-border);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  color: var(--secondary);
+  font-size: 12px;
+  transition: border-color 120ms ease, background 120ms ease, color 120ms ease;
+  cursor: pointer;
+}
+
+.chat-terminal-trigger:hover,
+.chat-terminal-trigger:focus-visible,
+.chat-terminal-trigger.is-open {
+  border-color: var(--focus);
+  background: var(--surface-subtle);
+  color: var(--ink);
 }
 
 
@@ -2822,19 +2839,6 @@
   min-width: 0;
 }
 
-.assistant-role__model {
-  display: inline-flex;
-  align-items: center;
-  padding: 0;
-  border: 0;
-  border-radius: 0;
-  background: transparent;
-  color: var(--muted);
-  font-size: 12px;
-  line-height: 17px;
-  font-family: var(--font-mono);
-}
-
 /* Hairline WorkLog Activity Timeline */
 @keyframes activityPulse {
   0%, 100% {
@@ -4437,15 +4441,6 @@
   background: var(--selected);
   color: var(--ink);
   font-weight: 500;
-}
-
-.workbench-session-row__status {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  flex: 0 0 12px;
-  width: 12px;
-  color: var(--attention);
 }
 
 .workbench-session-dot {

@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type {
   ChatRecord,
   ChatSummary,
+  ChatWorkspaceSummary,
   ExecutionSnapshot,
   ResourceSummary,
   RoleSummary,
@@ -520,8 +521,74 @@ describe('UI-M3 IM-style sidebar rows', () => {
     createdAt: '2026-12-07T00:00:00.000Z',
     updatedAt: '2026-12-07T01:30:00.000Z'
   };
+  const idleChatId = '66666666-6666-4666-8666-666666666666';
+  const idleChat: ChatSummary = {
+    ...chatSummary,
+    chatId: idleChatId,
+    title: '空闲会话',
+    updatedAt: '2026-12-07T01:00:00.000Z'
+  };
+  const otherChatId = '77777777-7777-4777-8777-777777777777';
+  const archivedRole: RoleSummary = {
+    ...role,
+    roleId: '88888888-8888-4888-8888-888888888888',
+    name: '归档审查员',
+    archived: true
+  };
+  const otherChat: ChatSummary = {
+    ...chatSummary,
+    chatId: otherChatId,
+    roleId: archivedRole.roleId,
+    title: '历史复核',
+    updatedAt: '2026-11-30T01:00:00.000Z'
+  };
+  const plainRole: RoleSummary = {
+    ...role,
+    roleId: '99999999-9999-4999-8999-999999999999',
+    name: '无头像助手',
+    avatar: undefined,
+    runtimeConfigId: undefined
+  };
+  const plainChat: ChatSummary = {
+    ...chatSummary,
+    chatId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+    roleId: plainRole.roleId,
+    title: '无头像会话',
+    updatedAt: '2026-12-07T00:30:00.000Z'
+  };
 
-  it('puts a 26px agent avatar and the agent name on project and recent rows', async () => {
+  const workspace = (chat: ChatSummary, isWorktree = false): ChatWorkspaceSummary => ({
+    chatId: chat.chatId,
+    status: 'ready',
+    workspaceDirectory: chat.directory ?? '/repo/app',
+    directoryName: 'app',
+    projectContextAuthorized: true,
+    isGitRepo: true,
+    git: {
+      branch: 'feat/ui-m3-r2',
+      detached: false,
+      headShortSha: 'abc1234',
+      ahead: 1,
+      behind: 0,
+      worktreeRoot: chat.directory ?? '/repo/app',
+      repoRoot: '/repo/app',
+      isWorktree,
+      statusAvailable: true,
+      dirtySummary: {
+        modified: 0,
+        added: 0,
+        deleted: 0,
+        renamed: 0,
+        untracked: 0,
+        conflicted: 0,
+        total: 0
+      },
+      changedFiles: [],
+      changedFilesTruncated: false
+    }
+  });
+
+  it('shows 26px avatars, agent name, worktree and branch on project and recent rows', () => {
     const { container, rerender } = render(
       <WorkbenchSidebar
         active="chats"
@@ -529,17 +596,7 @@ describe('UI-M3 IM-style sidebar rows', () => {
         roles={[role]}
         configs={[config]}
         runtimes={[runtime]}
-        workspaceByChatId={{
-          [chatId]: {
-            chatId,
-            status: 'ready',
-            workspaceDirectory: '/repo/app',
-            directoryName: 'app',
-            projectContextAuthorized: true,
-            isGitRepo: true,
-            git: null
-          }
-        }}
+        workspaceByChatId={{ [chatId]: workspace(chatSummary, true) }}
         onOpenChats={() => undefined}
         onOpenRoles={() => undefined}
         onOpenSkills={() => undefined}
@@ -554,6 +611,8 @@ describe('UI-M3 IM-style sidebar rows', () => {
     expect(projectAvatar).not.toBeNull();
     expect(projectAvatar).toHaveStyle({ width: '26px', height: '26px' });
     expect(within(projectRow as HTMLElement).getByText('发布审查员')).toBeVisible();
+    expect(within(projectRow as HTMLElement).getByText('worktree')).toBeVisible();
+    expect(within(projectRow as HTMLElement).getByText('feat/ui-m3-r2')).toBeVisible();
 
     rerender(
       <WorkbenchSidebar
@@ -562,17 +621,7 @@ describe('UI-M3 IM-style sidebar rows', () => {
         roles={[role]}
         configs={[config]}
         runtimes={[runtime]}
-        workspaceByChatId={{
-          [chatId]: {
-            chatId,
-            status: 'ready',
-            workspaceDirectory: '/repo/app',
-            directoryName: 'app',
-            projectContextAuthorized: true,
-            isGitRepo: true,
-            git: null
-          }
-        }}
+        workspaceByChatId={{ [chatId]: workspace(chatSummary) }}
         grouping="recent"
         onOpenChats={() => undefined}
         onOpenRoles={() => undefined}
@@ -587,6 +636,64 @@ describe('UI-M3 IM-style sidebar rows', () => {
     expect(recentAvatar).not.toBeNull();
     expect(recentAvatar).toHaveStyle({ width: '26px', height: '26px' });
     expect(within(recentRow as HTMLElement).getByText('发布审查员')).toBeVisible();
+    expect(within(recentRow as HTMLElement).getByText('feat/ui-m3-r2')).toBeVisible();
+  });
+
+  it('keeps named agent rows lean while other chats show their agent name and empty metadata stays absent', () => {
+    const { container } = render(
+      <WorkbenchSidebar
+        active="chats"
+        chats={[chatSummary, idleChat, otherChat, plainChat]}
+        roles={[role, archivedRole, plainRole]}
+        configs={[config]}
+        runtimes={[runtime]}
+        workspaceByChatId={{
+          [chatId]: workspace(chatSummary),
+          [otherChatId]: workspace(otherChat)
+        }}
+        grouping="by-agent"
+        onOpenChats={() => undefined}
+        onOpenRoles={() => undefined}
+        onOpenSkills={() => undefined}
+        onOpenRuntimes={() => undefined}
+        onOpenConnections={() => undefined}
+      />
+    );
+
+    const namedGroup = Array.from(container.querySelectorAll('.workbench-agent-group')).find(
+      (group) => group.textContent?.includes('发布审查员')
+    );
+    expect(namedGroup).not.toBeUndefined();
+    const namedRows = namedGroup!.querySelectorAll('.workbench-session-row');
+    expect(namedRows).toHaveLength(2);
+    for (const row of namedRows) {
+      expect(row.querySelector('.workbench-project-row__agent-name')).toBeNull();
+      expect(row.querySelector('.workbench-session-row__avatar .actor-avatar')).not.toBeNull();
+    }
+    expect(namedGroup!.querySelectorAll('.workbench-project-row__branch')).toHaveLength(1);
+
+    const idleRow = Array.from(namedRows).find((row) =>
+      row.textContent?.includes('空闲会话')
+    ) as HTMLElement;
+    expect(idleRow).not.toBeUndefined();
+    expect(idleRow.querySelector('.workbench-project-row__sub')).toBeNull();
+
+    const plainGroup = Array.from(container.querySelectorAll('.workbench-agent-group')).find(
+      (group) => group.textContent?.includes('无头像助手')
+    );
+    const fallback = plainGroup!.querySelector<HTMLElement>(
+      '.workbench-session-row .workbench-agent-fallback-icon'
+    );
+    expect(fallback).not.toBeNull();
+    expect(fallback).toHaveStyle({ width: '26px', height: '26px' });
+
+    const otherGroup = Array.from(container.querySelectorAll('.workbench-agent-group')).find(
+      (group) => group.textContent?.includes('其他会话')
+    );
+    expect(otherGroup).not.toBeUndefined();
+    const otherRow = otherGroup!.querySelector('.workbench-session-row') as HTMLElement;
+    expect(within(otherRow).getByText('归档审查员')).toBeVisible();
+    expect(within(otherRow).getByText('feat/ui-m3-r2')).toBeVisible();
   });
 });
 

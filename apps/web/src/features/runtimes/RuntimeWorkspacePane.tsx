@@ -118,7 +118,9 @@ function capabilityReason(reason: string): string {
     native_permission: '原生权限接口',
     not_probed: '尚未探测',
     not_wired: '尚未接入',
-    pending: '待核对'
+    pending: '待核对',
+    pi_sdk_dependency_missing: '缺少 Pi SDK 运行依赖',
+    runtime_unavailable: '当前运行环境不可用'
   };
   if (reason.endsWith('_version_unsupported')) return '当前安装版本低于最低要求';
   return labels[reason] ?? (reason === '' ? '未提供原因' : reason);
@@ -453,7 +455,7 @@ export function RuntimeWorkspacePane({
 
   return (
     <div className="runtimes-stage__inner runtime-workspace">
-      <section className="editorial-sheet runtime-hero-sheet" aria-label="运行时概览">
+      <section className="editorial-sheet" aria-label="运行时概览">
         <div className="editorial-sheet__section runtime-hero-sheet__section">
           <div className="runtime-hero">
             <div className="runtime-hero__identity">
