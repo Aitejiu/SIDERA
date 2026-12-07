@@ -8,18 +8,11 @@ import type {
 import { chatApi } from '../../shared/api/client.js';
 import { ErrorNotice, StatusBadge } from '../config/layout.js';
 import { Dialog } from '../../shared/ui/Dialog.js';
+import { formatSkillSourceLabel } from '../skills/packageFiles.js';
 
 const BATCH_SIZE = 40;
 
 type StatusFilter = 'all' | 'new' | 'update_available' | 'already_up_to_date';
-
-function sourceLabel(source: string): string {
-  if (source.includes('/.agents/') || source.endsWith('/.agents')) return '~/.agents';
-  if (source.includes('/.claude/') || source.endsWith('/.claude')) return '~/.claude';
-  if (source.includes('/.codex/') || source.endsWith('/.codex')) return '~/.codex';
-  if (source.includes('/.gemini/') || source.endsWith('/.gemini')) return '~/.gemini';
-  return source.split('/').slice(-2, -1)[0] ?? source;
-}
 
 function skipReasonLabel(reason: string | undefined): string {
   switch (reason) {
@@ -165,7 +158,7 @@ export function HostSkillsImportDialog({
   const lowerQuery = query.toLocaleLowerCase();
   const sources = useMemo(
     () =>
-      [...new Set(skills.flatMap((skill) => skill.sources.map(sourceLabel)))].sort(
+      [...new Set(skills.flatMap((skill) => skill.sources.map(formatSkillSourceLabel)))].sort(
         (left, right) => left.localeCompare(right)
       ),
     [skills]
@@ -177,12 +170,18 @@ export function HostSkillsImportDialog({
         if (statusFilter !== 'all' && skill.status !== statusFilter) return false;
         if (
           sourceFilter !== 'all' &&
-          !skill.sources.some((source) => sourceLabel(source) === sourceFilter)
+          !skill.sources.some((source) => formatSkillSourceLabel(source) === sourceFilter)
         ) {
           return false;
         }
         if (lowerQuery === '') return true;
-        return [skill.name, skill.skillSlug, skill.description, ...skill.sources]
+        return [
+          skill.name,
+          skill.skillSlug,
+          skill.description,
+          ...skill.sources,
+          ...skill.sources.map(formatSkillSourceLabel)
+        ]
           .join(' ')
           .toLocaleLowerCase()
           .includes(lowerQuery);
@@ -418,7 +417,7 @@ export function HostSkillsImportDialog({
         <ul className="host-skills-list">
           {visible.map((skill) => {
             const checked = selected.has(skill.key);
-            const labels = [...new Set(skill.sources.map(sourceLabel))];
+            const labels = [...new Set(skill.sources.map(formatSkillSourceLabel))];
             return (
               <li key={skill.key} className={!skill.importable ? 'is-disabled' : undefined}>
                 <label className="host-skills-row">

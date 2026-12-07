@@ -173,3 +173,37 @@ export function formatBytes(value: number): string {
   if (value < 1024 * 1024) return `${(value / 1024).toFixed(value % 1024 === 0 ? 0 : 1)} KiB`;
   return `${(value / (1024 * 1024)).toFixed(1)} MiB`;
 }
+
+const SOURCE_DOT_LABELS: Readonly<Record<string, string>> = {
+  '.agents': '~/.agents',
+  '.claude': '~/.claude',
+  '.codex': '~/.codex',
+  '.gemini': '~/.gemini'
+};
+
+const SOURCE_SHORT_LABELS: Readonly<Record<string, string>> = {
+  agents: '~/.agents',
+  claude: '~/.claude',
+  codex: '~/.codex',
+  gemini: '~/.gemini'
+};
+
+/**
+ * The catalog-owned host-skill DTO exposes short source labels
+ * (`agents`, `claude`, `codex`, `gemini`) and never absolute host paths.
+ * Diagnostics and older tests may still supply a path; both forms map to the
+ * same user-facing label. Unknown sources keep the previous parent-directory
+ * fallback so injected source names remain readable.
+ */
+export function formatSkillSourceLabel(source: string): string {
+  const parts = source.split(/[\\/]+/).filter((part) => part !== '');
+  for (const part of parts) {
+    const label = SOURCE_DOT_LABELS[part];
+    if (label !== undefined) return label;
+  }
+  const single = parts[0]?.toLocaleLowerCase();
+  if (parts.length === 1 && single !== undefined && SOURCE_SHORT_LABELS[single] !== undefined) {
+    return SOURCE_SHORT_LABELS[single]!;
+  }
+  return parts.length > 1 ? parts[parts.length - 2]! : source;
+}

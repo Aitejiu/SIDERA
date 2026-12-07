@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
 
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -11,8 +11,9 @@ import type {
   RoleSummary,
   SkillPackageManifest
 } from '../src/features/chat/types.js';
-import { clearAllDrafts } from '../src/app/objectDrafts.js';
+import { clearAllDrafts, draftKey, readDraft, writeDraft } from '../src/app/objectDrafts.js';
 import { ApiError } from '../src/shared/api/client.js';
+import type { SkillPackageDraft } from '../src/features/skills/packageFiles.js';
 
 const api = vi.hoisted(() => ({
   getResource: vi.fn(),
@@ -327,7 +328,7 @@ describe('Skill detail studio', () => {
         name: '合成技能',
         skillSlug: 'demo-skill',
         description: '用于文件树与保存',
-        sources: ['/Users/test/.agents/skills/demo'],
+        sources: ['agents'],
         fileCount: 1,
         totalBytes: 12,
         importable: true,
@@ -336,7 +337,14 @@ describe('Skill detail studio', () => {
       }
     ]);
     api.importHostSkills.mockResolvedValue({
-      imported: [summary({ name: '合成技能 新', revision: 4 })],
+      imported: [
+        summary({
+          name: '合成技能 新',
+          description: '本机新简介',
+          revision: 4,
+          configuration: { importedFromHost: true, skillSlug: 'demo-skill' }
+        })
+      ],
       counts: { created: 0, updated: 1, upToDate: 0 }
     });
     const { onChanged } = renderPage({ roles: [] });
@@ -346,8 +354,40 @@ describe('Skill detail studio', () => {
       expect(api.importHostSkills).toHaveBeenCalledWith({ keys: ['host-key'] })
     );
     expect(await screen.findByRole('heading', { name: '合成技能 新' })).toBeVisible();
+    expect(screen.getByRole('textbox', { name: '技能名称' })).toHaveValue('合成技能 新');
+    expect(screen.getByRole('textbox', { name: '技能简介' })).toHaveValue('本机新简介');
+    expect(screen.getByText('✓ 已保存')).toBeVisible();
     expect(screen.getByText('已从本机同步最新内容。')).toBeVisible();
     expect(onChanged).toHaveBeenCalled();
+  });
+
+  it('keeps sync failures local without turning the autosave pill into a retry button', async () => {
+    const user = userEvent.setup();
+    api.getResource.mockResolvedValue(
+      summary({ configuration: { importedFromHost: true, skillSlug: 'demo-skill' } })
+    );
+    api.listHostDiscoveredSkills.mockResolvedValue([
+      {
+        key: 'host-key',
+        name: '合成技能',
+        skillSlug: 'demo-skill',
+        description: '',
+        sources: ['agents'],
+        fileCount: 1,
+        totalBytes: 12,
+        importable: true,
+        status: 'update_available',
+        existingResourceId: skillId
+      }
+    ]);
+    api.importHostSkills.mockRejectedValue(new ApiError(400, 'invalid_request', '本机技能含软链接。'));
+    renderPage({ roles: [] });
+    await screen.findByRole('heading', { name: '合成技能' });
+    expect(screen.getByText('✓ 已保存')).toBeVisible();
+    await user.click(screen.getByRole('button', { name: '从本机同步' }));
+    expect(await screen.findByText('本机技能含软链接。')).toBeVisible();
+    expect(screen.getByText('✓ 已保存')).toBeVisible();
+    expect(screen.queryByRole('button', { name: '保存失败 · 重试' })).not.toBeInTheDocument();
   });
 
   it('reports an up-to-date host source without writing a new revision', async () => {
@@ -361,7 +401,7 @@ describe('Skill detail studio', () => {
         name: '合成技能',
         skillSlug: 'demo-skill',
         description: '',
-        sources: ['/Users/test/.agents/skills/demo'],
+        sources: ['agents'],
         fileCount: 1,
         totalBytes: 12,
         importable: true,
@@ -374,5 +414,183 @@ describe('Skill detail studio', () => {
     await user.click(screen.getByRole('button', { name: '从本机同步' }));
     expect(await screen.findByText('已是最新内容。')).toBeVisible();
     expect(api.importHostSkills).not.toHaveBeenCalled();
+  });
+
+  it('blocks package writes after a non-missing package read failure', async () => {
+    const user = userEvent.setup();
+    api.getSkillPackage.mockRejectedValue(
+      new ApiError(503, 'resource_store_unavailable', '资源存储不可用。')
+    );
+    const { onChanged } = renderPage({ roles: [] });
+    await screen.findByRole('heading', { name: '合成技能' });
+    expect(screen.getAllByText('资源存储不可用。').length).toBeGreaterThan(0);
+    expect(screen.queryByRole('textbox', { name: 'SKILL.md 内容' })).not.toBeInTheDocument();
+    expect(screen.queryByText(/还没有指令正文/)).not.toBeInTheDocument();
+
+    fireEvent.change(screen.getByRole('textbox', { name: '技能名称' }), {
+      target: { value: '只改名称' }
+    });
+    await waitFor(() => expect(api.updateResource).toHaveBeenCalledTimes(1));
+    await new Promise((resolve) => setTimeout(resolve, 900));
+    expect(api.saveSkillPackage).not.toHaveBeenCalled();
+    expect(onChanged).toHaveBeenCalled();
+    expect(screen.getAllByText('资源存储不可用。').length).toBeGreaterThan(0);
+    await user.click(screen.getByRole('tab', { name: /文件包/ }));
+    expect(screen.getAllByText('资源存储不可用。').length).toBeGreaterThan(0);
+  });
+
+  it('does not restore or auto-save an object draft when the package read is blocked', async () => {
+    const draftFiles = [
+      {
+        path: 'SKILL.md',
+        encoding: 'utf8' as const,
+        content: `${skillText}Blocked draft\n`,
+        size: encoder.encode(`${skillText}Blocked draft\n`).length,
+        editable: true
+      }
+    ];
+    writeDraft(draftKey('skill', skillId, 'package'), {
+      files: draftFiles,
+      activePath: 'SKILL.md',
+      baseRevision: 3,
+      dirty: true
+    } satisfies SkillPackageDraft);
+    api.getSkillPackage.mockRejectedValue(
+      new ApiError(503, 'resource_store_unavailable', '资源存储不可用。')
+    );
+    renderPage({ roles: [] });
+    await screen.findByRole('heading', { name: '合成技能' });
+    await new Promise((resolve) => setTimeout(resolve, 900));
+    expect(api.saveSkillPackage).not.toHaveBeenCalled();
+    expect(readDraft<SkillPackageDraft>(draftKey('skill', skillId, 'package'))).toBeDefined();
+    expect(screen.queryByRole('textbox', { name: 'SKILL.md 内容' })).not.toBeInTheDocument();
+  });
+
+  it('keeps the draft while frontmatter is invalid and clears it only after a real save', async () => {
+    const user = userEvent.setup();
+    const { onChanged } = renderPage({ roles: [] });
+    await screen.findByRole('heading', { name: '合成技能' });
+    await user.click(screen.getByRole('button', { name: '源码编辑' }));
+    const editor = screen.getByRole('textbox', { name: 'SKILL.md 内容' });
+    fireEvent.change(editor, {
+      target: { value: '---\nname: invalid name\ndescription: Demo\n---\n\n# Broken\n' }
+    });
+    await waitFor(
+      () =>
+        expect(
+          readDraft<SkillPackageDraft>(draftKey('skill', skillId, 'package'))
+        ).toBeDefined(),
+      { timeout: 1000 }
+    );
+    await new Promise((resolve) => setTimeout(resolve, 900));
+    expect(api.saveSkillPackage).not.toHaveBeenCalled();
+    expect(onChanged).not.toHaveBeenCalled();
+    expect(screen.getAllByText(/frontmatter name 需为 kebab-case/).length).toBeGreaterThan(0);
+    expect(
+      readDraft<SkillPackageDraft>(draftKey('skill', skillId, 'package'))?.files[0]?.content
+    ).toContain('invalid name');
+
+    fireEvent.change(editor, {
+      target: { value: `${skillText}Fixed\n` }
+    });
+    await waitFor(() => expect(api.saveSkillPackage).toHaveBeenCalledTimes(1), {
+      timeout: 3000
+    });
+    await waitFor(() => expect(onChanged).toHaveBeenCalled());
+    await waitFor(() =>
+      expect(
+        readDraft<SkillPackageDraft>(draftKey('skill', skillId, 'package'))
+      ).toBeUndefined()
+    );
+  });
+
+  it('keeps a newer edit as a draft when it lands during an in-flight save', async () => {
+    const user = userEvent.setup();
+    let releaseFirst: ((value: ResourceSummary) => void) | undefined;
+    let releaseSecond: ((value: ResourceSummary) => void) | undefined;
+    api.saveSkillPackage
+      .mockImplementationOnce(
+        () =>
+          new Promise<ResourceSummary>((resolve) => {
+            releaseFirst = resolve;
+          })
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise<ResourceSummary>((resolve) => {
+            releaseSecond = resolve;
+          })
+      );
+    renderPage({ roles: [] });
+    await screen.findByRole('heading', { name: '合成技能' });
+    await user.click(screen.getByRole('tab', { name: /文件包/ }));
+    await user.click(screen.getByRole('button', { name: '源码编辑' }));
+    const editor = screen.getByRole('textbox', { name: 'SKILL.md 内容' });
+    fireEvent.change(editor, { target: { value: `${skillText}First\n` } });
+    fireEvent.keyDown(window, { key: 's', metaKey: true });
+    await waitFor(() => expect(api.saveSkillPackage).toHaveBeenCalledTimes(1));
+    fireEvent.change(editor, { target: { value: `${skillText}Second\n` } });
+    await act(async () => {
+      releaseFirst?.(summary({ revision: 4 }));
+    });
+    await waitFor(() => expect(api.saveSkillPackage).toHaveBeenCalledTimes(2));
+    const draft = readDraft<SkillPackageDraft>(draftKey('skill', skillId, 'package'));
+    expect(draft?.baseRevision).toBe(4);
+    expect(draft?.files[0]?.content).toBe(`${skillText}Second\n`);
+    await act(async () => {
+      releaseSecond?.(summary({ revision: 5 }));
+    });
+    await waitFor(() => expect(screen.getByText('✓ 已保存')).toBeVisible());
+  });
+
+  it('flushes pending name edits on blur instead of waiting for the debounce', async () => {
+    renderPage({ roles: [] });
+    await screen.findByRole('heading', { name: '合成技能' });
+    const input = screen.getByRole('textbox', { name: '技能名称' });
+    fireEvent.change(input, { target: { value: '失焦保存' } });
+    fireEvent.blur(input);
+    expect(api.updateResource).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(screen.getByText('✓ 已保存')).toBeVisible());
+  });
+
+  it('flushes pending edits on back and on unmount', async () => {
+    const first = renderPage({ roles: [] });
+    await screen.findByRole('heading', { name: '合成技能' });
+    fireEvent.change(screen.getByRole('textbox', { name: '技能名称' }), {
+      target: { value: '返回前保存' }
+    });
+    await userEvent.setup().click(screen.getByRole('button', { name: '技能库' }));
+    expect(first.onBack).toHaveBeenCalled();
+    expect(api.updateResource).toHaveBeenCalledTimes(1);
+
+    cleanup();
+    api.updateResource.mockClear();
+    const second = render(
+      <SkillDetailPage
+        skillId={skillId}
+        roles={[]}
+        onBack={() => undefined}
+        onChanged={() => undefined}
+        onObjectTitle={() => undefined}
+      />
+    );
+    await screen.findByRole('heading', { name: '合成技能' });
+    fireEvent.change(screen.getByRole('textbox', { name: '技能名称' }), {
+      target: { value: '卸载前保存' }
+    });
+    second.unmount();
+    await waitFor(() => expect(api.updateResource).toHaveBeenCalledTimes(1));
+    expect(api.updateResource.mock.calls[0]?.[2]).toMatchObject({ name: '卸载前保存' });
+  });
+
+  it('shows archived usage as read-only without an assign entry point', async () => {
+    api.getResource.mockResolvedValue(summary({ archived: true }));
+    renderPage({ roles: [role] });
+    await screen.findByRole('heading', { name: '合成技能' });
+    expect(screen.getByText('1 个智能体')).toBeVisible();
+    expect(
+      screen.queryByRole('button', { name: /使用「合成技能」/ })
+    ).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '归档' })).not.toBeInTheDocument();
   });
 });

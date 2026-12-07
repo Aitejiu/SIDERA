@@ -76,6 +76,18 @@ function targetsOf(props: AssignResourceToAgentsDialogProps): readonly ResourceS
   return props.resource !== undefined ? [props.resource] : props.resources;
 }
 
+function roleCanReceive(
+  role: RoleSummary,
+  targets: readonly ResourceSummary[]
+): boolean {
+  if (role.archived) return false;
+  return targets.every(
+    (target) =>
+      target.ownership?.kind !== 'role' ||
+      target.ownership.roleId === role.roleId
+  );
+}
+
 function mountsAll(role: RoleSummary, targets: readonly ResourceSummary[]): boolean {
   return targets.every((target) =>
     role.resources.some((ref) => ref.resourceId === target.resourceId)
@@ -129,7 +141,7 @@ export function AssignResourceToAgentsDialog(
     () =>
       new Set(
         roles
-          .filter((role) => !role.archived && mountsAll(role, targets))
+          .filter((role) => roleCanReceive(role, targets) && mountsAll(role, targets))
           .map((role) => role.roleId)
       )
   );
@@ -138,15 +150,18 @@ export function AssignResourceToAgentsDialog(
   const [error, setError] = useState<string | null>(null);
 
   const query = search.trim().toLowerCase();
+  const eligibleRoles = useMemo(
+    () => roles.filter((role) => roleCanReceive(role, targets)),
+    [roles, targets]
+  );
   const visible = useMemo(
     () =>
-      roles.filter(
+      eligibleRoles.filter(
         (role) =>
-          !role.archived &&
-          (query === '' ||
-            `${role.name} ${role.description}`.toLowerCase().includes(query))
+          query === '' ||
+          `${role.name} ${role.description}`.toLowerCase().includes(query)
       ),
-    [query, roles]
+    [eligibleRoles, query]
   );
 
   const toggle = (roleId: string) => {
@@ -162,26 +177,31 @@ export function AssignResourceToAgentsDialog(
     if (busy) return;
     setBusy(true);
     setError(null);
+    let mutated = false;
     try {
       for (const role of roles) {
-        if (role.archived) continue;
+        if (!roleCanReceive(role, targets)) continue;
         const wasSelected = initial.has(role.roleId);
         const isSelected = selected.has(role.roleId);
         if (!needsWrite(role, targets, isSelected, wasSelected)) continue;
         const refs = applySelection(role, targets, isSelected);
         try {
           await chatApi.updateRole(role.roleId, role.revision, { resources: refs });
+          mutated = true;
         } catch (updateError) {
           if (!isRevisionConflict(updateError)) throw updateError;
           const latest = await chatApi.getRole(role.roleId);
-          if (latest.archived) continue;
+          if (!roleCanReceive(latest, targets)) continue;
           await chatApi.updateRole(latest.roleId, latest.revision, {
             resources: applySelection(latest, targets, isSelected)
           });
+          mutated = true;
         }
       }
       onAssigned();
+      onClose();
     } catch (saveError) {
+      if (mutated) onAssigned();
       setError(saveError instanceof Error ? saveError.message : String(saveError));
     } finally {
       setBusy(false);
@@ -223,7 +243,7 @@ export function AssignResourceToAgentsDialog(
       ) : null}
       {visible.length === 0 ? (
         <p className="config-muted-block" role="status">
-          {roles.some((role) => !role.archived)
+          {eligibleRoles.length > 0
             ? `没有智能体匹配“${search.trim()}”。`
             : '还没有可分配的智能体。'}
         </p>

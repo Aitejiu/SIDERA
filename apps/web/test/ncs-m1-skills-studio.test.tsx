@@ -39,6 +39,9 @@ const { HostSkillsImportDialog } = await import(
 );
 const { SkillsPage } = await import('../src/features/skills/SkillsPage.js');
 const { SkillDetailPage } = await import('../src/features/skills/SkillDetailPage.js');
+const { formatSkillSourceLabel } = await import(
+  '../src/features/skills/packageFiles.js'
+);
 
 const now = '2026-12-07T00:00:00.000Z';
 const skillId = '11111111-1111-4111-8111-111111111111';
@@ -74,7 +77,7 @@ function skill(overrides: Partial<ResourceSummary> = {}): ResourceSummary {
     updatedAt: now,
     archived: false,
     ownership: { kind: 'shared' },
-    configuration: { sources: ['/Users/test/.agents/skills/studio'] },
+    configuration: { sources: ['agents'] },
     package: manifest,
     missing: [],
     runnable: true,
@@ -115,7 +118,7 @@ function discovered(
     name: `本机技能 ${String(index).padStart(3, '0')}`,
     skillSlug: `host-skill-${index}`,
     description: `来自本机的技能说明 ${index}`,
-    sources: [index % 2 === 0 ? '/Users/test/.agents/skills/a' : '/Users/test/.claude/skills/b'],
+    sources: [index % 2 === 0 ? 'agents' : 'claude'],
     fileCount: 1,
     totalBytes: 1024,
     importable: true,
@@ -164,6 +167,16 @@ afterEach(() => {
 });
 
 describe('NCS-M1 host skills import dialog', () => {
+  it('maps the server short source labels and legacy path forms to one helper output', () => {
+    expect(formatSkillSourceLabel('agents')).toBe('~/.agents');
+    expect(formatSkillSourceLabel('claude')).toBe('~/.claude');
+    expect(formatSkillSourceLabel('codex')).toBe('~/.codex');
+    expect(formatSkillSourceLabel('gemini')).toBe('~/.gemini');
+    expect(formatSkillSourceLabel('/Users/test/.agents/skills/a')).toBe('~/.agents');
+    expect(formatSkillSourceLabel('~/.claude')).toBe('~/.claude');
+    expect(formatSkillSourceLabel('source-1')).toBe('source-1');
+  });
+
   it('selects everything new from the library and imports 107 skills in 40-item batches', async () => {
     const user = userEvent.setup();
     const rows = Array.from({ length: 107 }, (_, index) => discovered(index));
@@ -192,6 +205,8 @@ describe('NCS-M1 host skills import dialog', () => {
     );
     await screen.findByText('本机技能 000');
     expect(screen.getByText('已选 107 个')).toBeVisible();
+    expect(screen.getAllByText('~/.agents').length).toBeGreaterThan(0);
+    expect(screen.getAllByText('~/.claude').length).toBeGreaterThan(0);
     await user.click(screen.getByRole('button', { name: '导入所选技能' }));
     expect((await screen.findAllByText('正在导入 0 / 107…')).length).toBeGreaterThan(0);
     expect(screen.getByRole('progressbar', { name: '导入进度' })).toHaveAttribute(
@@ -279,6 +294,10 @@ describe('NCS-M1 host skills import dialog', () => {
     expect(screen.queryByText('本机技能 002')).not.toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: '全部来源' }));
     const search = screen.getByRole('searchbox', { name: '搜索本机技能' });
+    await user.type(search, '~/.agents');
+    expect(screen.getByText('本机技能 002')).toBeVisible();
+    expect(screen.queryByText('本机技能 001')).not.toBeInTheDocument();
+    await user.clear(search);
     await user.type(search, '关键词');
     expect(screen.getByText('本机技能 001')).toBeVisible();
     expect(document.querySelector('mark')?.textContent).toBe('关键词');
@@ -375,6 +394,113 @@ describe('NCS-M1 skills directory and detail studio', () => {
     );
     expect(onChanged).toHaveBeenCalled();
     expect(screen.getByText('✓ 已保存')).toBeVisible();
+  });
+
+  it('only offers agents that can own a role-scoped skill', async () => {
+    const user = userEvent.setup();
+    const owner = role({ roleId: '77777777-7777-4777-8777-777777777777', name: '归属智能体' });
+    const other = role({
+      roleId: '88888888-8888-4888-8888-888888888888',
+      name: '其他智能体',
+      resources: []
+    });
+    const owned = skill({ ownership: { kind: 'role', roleId: owner.roleId } });
+    render(
+      <SkillsPage
+        resources={[owned]}
+        roles={[owner, other]}
+        loading={false}
+        error={null}
+        onRetry={() => undefined}
+        onOpenSkill={() => undefined}
+        onChanged={() => undefined}
+      />
+    );
+    await user.click(
+      screen.getByRole('button', {
+        name: '1 个智能体使用「工作室技能」，打开分配'
+      })
+    );
+    expect(screen.getByRole('checkbox', { name: /归属智能体/ })).toBeVisible();
+    expect(screen.queryByRole('checkbox', { name: /其他智能体/ })).not.toBeInTheDocument();
+  });
+
+  it('keeps archived skills read-only and clears selection after a single archive', async () => {
+    const user = userEvent.setup();
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValue(true);
+    const active = skill({ name: '可归档技能' });
+    const archived = skill({
+      resourceId: '99999999-9999-4999-8999-999999999999',
+      name: '已归档技能',
+      archived: true,
+      configuration: {}
+    });
+    const onChanged = vi.fn();
+    render(
+      <SkillsPage
+        resources={[active, archived]}
+        roles={[role()]}
+        loading={false}
+        error={null}
+        onRetry={() => undefined}
+        onOpenSkill={() => undefined}
+        onChanged={onChanged}
+      />
+    );
+    await user.click(screen.getByRole('checkbox', { name: '选择 可归档技能' }));
+    expect(screen.getByText('已选 1 项')).toBeVisible();
+    await user.click(screen.getByRole('button', { name: '更多操作 可归档技能' }));
+    await user.click(screen.getByRole('menuitem', { name: '归档' }));
+    await waitFor(() => expect(api.archiveResource).toHaveBeenCalledTimes(1));
+    expect(screen.queryByText('已选 1 项')).not.toBeInTheDocument();
+    expect(screen.getByRole('checkbox', { name: '选择 可归档技能' })).not.toBeChecked();
+
+    await user.click(screen.getByRole('tab', { name: /已归档/ }));
+    expect(screen.getByText('已归档技能')).toBeVisible();
+    expect(screen.queryByRole('button', { name: '+ 分配智能体' })).not.toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: '更多操作 已归档技能' }));
+    expect(screen.queryByRole('menuitem', { name: '分配给智能体' })).not.toBeInTheDocument();
+    await user.keyboard('{Escape}');
+    await user.click(screen.getByRole('checkbox', { name: '选择 已归档技能' }));
+    expect(screen.getByText('已选 1 项')).toBeVisible();
+    expect(screen.queryByRole('button', { name: '批量分配给智能体' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '批量归档' })).not.toBeInTheDocument();
+    confirm.mockRestore();
+  });
+
+  it('refreshes the directory after a partial assignment write failure', async () => {
+    const user = userEvent.setup();
+    const mounted = role({ name: '已挂载智能体' });
+    const free = role({
+      roleId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+      name: '新智能体',
+      resources: []
+    });
+    api.updateRole
+      .mockResolvedValueOnce({ ...mounted, revision: 2 })
+      .mockRejectedValueOnce(new Error('第二个智能体保存失败'));
+    const onChanged = vi.fn();
+    render(
+      <SkillsPage
+        resources={[skill()]}
+        roles={[mounted, free]}
+        loading={false}
+        error={null}
+        onRetry={() => undefined}
+        onOpenSkill={() => undefined}
+        onChanged={onChanged}
+      />
+    );
+    await user.click(
+      screen.getByRole('button', {
+        name: '1 个智能体使用「工作室技能」，打开分配'
+      })
+    );
+    await user.click(screen.getByRole('checkbox', { name: /新智能体/ }));
+    await user.click(screen.getByRole('button', { name: '保存分配' }));
+    expect(await screen.findByText('第二个智能体保存失败')).toBeVisible();
+    expect(onChanged).toHaveBeenCalled();
+    expect(api.updateRole).toHaveBeenCalledTimes(2);
   });
 
   it('assigns a skill to a second agent from the directory pill', async () => {

@@ -78,13 +78,20 @@ function skill(overrides: Partial<ResourceSummary> & Pick<ResourceSummary, 'reso
   };
 }
 
-const shared = skill({ resourceId: sharedId, name: '共享技能', revision: 3, package: manifest });
+const shared = skill({
+  resourceId: sharedId,
+  name: '共享技能',
+  revision: 3,
+  package: manifest,
+  configuration: { sources: ['agents'] }
+});
 const roleMissing = skill({
   resourceId: roleSkillId,
   name: '角色技能',
   ownership: { kind: 'role', roleId },
   missing: ['body'],
-  runnable: false
+  runnable: false,
+  configuration: { sources: ['claude'] }
 });
 const archived = skill({ resourceId: archivedId, name: '归档技能', archived: true, revision: 2 });
 const mcp = skill({
@@ -137,7 +144,8 @@ describe('Skills directory', () => {
     expect(screen.getByText('角色技能')).toBeVisible();
     expect(screen.getByText('待补充内容')).toBeVisible();
     expect(screen.getByText('已归档')).toBeVisible();
-    expect(screen.getAllByText('本地创建').length).toBeGreaterThan(0);
+    expect(screen.getByText('~/.agents')).toBeVisible();
+    expect(screen.getByText('~/.claude')).toBeVisible();
     expect(screen.queryByText('缺包')).not.toBeInTheDocument();
     expect(screen.queryByText('共享库')).not.toBeInTheDocument();
     expect(screen.queryByText(/修订/)).not.toBeInTheDocument();

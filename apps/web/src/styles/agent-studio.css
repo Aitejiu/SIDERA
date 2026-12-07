@@ -1512,8 +1512,7 @@
   -webkit-box-orient: vertical;
   -webkit-line-clamp: 2;
 }
-.host-skills-row mark,
-.skills-list mark {
+.host-skills-row mark {
   padding: 0 1px;
   border-radius: 2px;
   background: var(--attention-bg);
@@ -2031,7 +2030,7 @@ button.used-by-agents-pill--empty:hover {
     grid-template-areas:
       "check identity menu"
       "desc desc desc"
-      "files used used";
+      "files files used";
     align-items: start;
     row-gap: 7px;
   }
@@ -2045,8 +2044,12 @@ button.used-by-agents-pill--empty:hover {
     -webkit-box-orient: vertical;
     -webkit-line-clamp: 2;
   }
+  .skills-list__files {
+    min-width: 100px;
+  }
   .skills-list__used {
     justify-self: start;
+    min-width: 0;
   }
   .skills-list__menu {
     justify-self: end;

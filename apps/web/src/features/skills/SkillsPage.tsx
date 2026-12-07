@@ -28,7 +28,7 @@ import { SkillCreateDialog } from './SkillCreateDialog.js';
 import { HostSkillsImportDialog } from '../roles/HostSkillsImportDialog.js';
 import { AssignResourceToAgentsDialog } from '../roles/AssignResourceToAgentsDialog.js';
 import { UsedByAgentsPill } from '../roles/UsedByAgentsPill.js';
-import { formatBytes } from './packageFiles.js';
+import { formatBytes, formatSkillSourceLabel } from './packageFiles.js';
 
 interface SkillsPageProps {
   readonly resources: readonly ResourceSummary[];
@@ -44,18 +44,16 @@ function isSkillPackage(value: ResourceSummary['package']): value is SkillPackag
   return value !== undefined && 'packageHash' in value;
 }
 
-function sourceLabel(source: string): string {
-  if (source.includes('/.agents/') || source.endsWith('/.agents')) return '~/.agents';
-  if (source.includes('/.claude/') || source.endsWith('/.claude')) return '~/.claude';
-  if (source.includes('/.codex/') || source.endsWith('/.codex')) return '~/.codex';
-  if (source.includes('/.gemini/') || source.endsWith('/.gemini')) return '~/.gemini';
-  return source.split('/').filter((segment) => segment !== '').slice(-2, -1)[0] ?? source;
-}
-
 function skillSources(skill: ResourceSummary): readonly string[] {
   const raw = skill.configuration.sources;
   if (!Array.isArray(raw)) return [];
-  return [...new Set(raw.filter((item): item is string => typeof item === 'string').map(sourceLabel))];
+  return [
+    ...new Set(
+      raw
+        .filter((item): item is string => typeof item === 'string')
+        .map(formatSkillSourceLabel)
+    )
+  ];
 }
 
 function fileSummary(skill: ResourceSummary): string {
@@ -112,8 +110,8 @@ export function SkillsPage({
     [query, scoped]
   );
   const selectedSkills = useMemo(
-    () => skills.filter((skill) => selected.has(skill.resourceId)),
-    [selected, skills]
+    () => scoped.filter((skill) => selected.has(skill.resourceId)),
+    [scoped, selected]
   );
 
   useEffect(() => {
@@ -149,6 +147,11 @@ export function SkillsPage({
     setNotice(null);
     try {
       await chatApi.archiveResource(skill.resourceId, skill.revision);
+      setSelected((currentSelection) => {
+        const next = new Set(currentSelection);
+        next.delete(skill.resourceId);
+        return next;
+      });
       onChanged();
     } catch (archiveError) {
       setActionError(archiveError instanceof Error ? archiveError.message : String(archiveError));
@@ -289,15 +292,17 @@ export function SkillsPage({
       {selected.size > 0 ? (
         <div className="skills-batch-bar" role="status">
           <span>已选 {selected.size} 项</span>
-          <button
-            type="button"
-            className="quiet-button"
-            onClick={() => setAssignTargets(selectedSkills)}
-            disabled={batchBusy}
-          >
-            <UserPlus size={13} aria-hidden="true" />
-            批量分配给智能体
-          </button>
+          {scope === 'current' ? (
+            <button
+              type="button"
+              className="quiet-button"
+              onClick={() => setAssignTargets(selectedSkills)}
+              disabled={batchBusy}
+            >
+              <UserPlus size={13} aria-hidden="true" />
+              批量分配给智能体
+            </button>
+          ) : null}
           {scope === 'current' ? (
             <button
               type="button"
@@ -414,7 +419,7 @@ export function SkillsPage({
                         <StatusBadge tone="attention">待补充内容</StatusBadge>
                       ) : null}
                       {skill.archived ? <StatusBadge tone="neutral">已归档</StatusBadge> : null}
-                      {hostKey !== undefined ? (
+                      {hostKey !== undefined && !skill.archived ? (
                         <button
                           type="button"
                           className="skill-host-sync"
@@ -439,7 +444,7 @@ export function SkillsPage({
                   <UsedByAgentsPill
                     resource={skill}
                     roles={roles}
-                    onAssign={() => setAssignTargets([skill])}
+                    {...(skill.archived ? {} : { onAssign: () => setAssignTargets([skill]) })}
                   />
                 </div>
                 <div className="skills-list__menu" onClick={(event) => event.stopPropagation()}>
@@ -447,14 +452,14 @@ export function SkillsPage({
                     label={skill.name || '未命名技能'}
                     items={[
                       { label: '打开详情', onSelect: () => onOpenSkill(skill.resourceId) },
-                      {
-                        label: '分配给智能体',
-                        icon: <UserPlus size={13} aria-hidden="true" />,
-                        onSelect: () => setAssignTargets([skill])
-                      },
                       ...(skill.archived
                         ? []
                         : [
+                            {
+                              label: '分配给智能体',
+                              icon: <UserPlus size={13} aria-hidden="true" />,
+                              onSelect: () => setAssignTargets([skill])
+                            },
                             {
                               label: busyId === skill.resourceId ? '正在归档…' : '归档',
                               icon: <Archive size={13} aria-hidden="true" />,
@@ -507,7 +512,6 @@ export function SkillsPage({
           roles={roles}
           onClose={() => setAssignTargets(null)}
           onAssigned={() => {
-            setAssignTargets(null);
             onChanged();
           }}
         />
