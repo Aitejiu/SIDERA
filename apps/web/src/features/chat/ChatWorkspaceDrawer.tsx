@@ -352,6 +352,7 @@ export function ChatWorkspaceDrawer({
       const focusTarget = event.target as HTMLElement | null;
       if (focusTarget === null || container.contains(focusTarget)) return;
       if (focusTarget.closest?.('[data-open-in-app-menu]')) return;
+      if (focusTarget.closest?.('[data-studio-select-popup]')) return;
       const otherDialog = focusTarget.closest?.('[role="dialog"]');
       if (otherDialog && otherDialog !== container) return;
       (closeBtnRef.current ?? container).focus();

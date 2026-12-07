@@ -43,7 +43,8 @@ export interface StudioSelectProps<T extends string = string> {
 }
 
 interface PopupCoords {
-  readonly top: number;
+  readonly top?: number;
+  readonly bottom?: number;
   readonly left: number;
   readonly width: number;
   readonly maxHeight: number;
@@ -120,6 +121,8 @@ export function StudioSelect<T extends string = string>({
       triggerRef.current.focus();
     }
   };
+  const closeRef = useRef(close);
+  closeRef.current = close;
 
   const openPopup = () => {
     if (disabled) return;
@@ -142,6 +145,24 @@ export function StudioSelect<T extends string = string>({
       searchRef.current?.focus();
     }
   }, [open, searchEnabled]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onDocumentKeyDown = (event: globalThis.KeyboardEvent) => {
+      if (event.key !== 'Escape') return;
+      if (!isTopOverlay(token)) return;
+      if (event.isComposing || composingRef.current) return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      closeRef.current(true);
+    };
+    document.addEventListener('keydown', onDocumentKeyDown, true);
+    return () => document.removeEventListener('keydown', onDocumentKeyDown, true);
+  }, [open, token]);
+
+  useEffect(() => {
+    if (disabled && open) closeRef.current(false);
+  }, [disabled, open]);
 
   useEffect(() => {
     if (lastQueryRef.current === query) return;
@@ -168,12 +189,20 @@ export function StudioSelect<T extends string = string>({
       const above = rect.top - VIEWPORT_MARGIN * 2;
       const placeAbove = below < POPUP_ESTIMATED_HEIGHT && above > below;
       const maxHeight = Math.max(120, Math.min(POPUP_ESTIMATED_HEIGHT, placeAbove ? above : below));
-      const top = placeAbove ? Math.max(VIEWPORT_MARGIN, rect.top - maxHeight - 4) : rect.bottom + 4;
       const left = Math.min(
         Math.max(VIEWPORT_MARGIN, rect.left),
         Math.max(VIEWPORT_MARGIN, window.innerWidth - width - VIEWPORT_MARGIN)
       );
-      setCoords({ top, left, width, maxHeight });
+      if (placeAbove) {
+        setCoords({
+          bottom: Math.max(VIEWPORT_MARGIN, window.innerHeight - rect.top + 4),
+          left,
+          width,
+          maxHeight
+        });
+      } else {
+        setCoords({ top: rect.bottom + 4, left, width, maxHeight });
+      }
     };
     updatePosition();
     window.addEventListener('resize', updatePosition);
@@ -215,9 +244,7 @@ export function StudioSelect<T extends string = string>({
   const choose = (option: StudioSelectOption<T> | undefined) => {
     if (option === undefined || option.disabled === true) return;
     onChange(option.value);
-    setOpen(false);
-    removeOverlay(token);
-    if (triggerRef.current?.isConnected) triggerRef.current.focus();
+    close(true);
   };
 
   const onKeyDown = (event: KeyboardEvent<HTMLSpanElement>) => {
@@ -259,12 +286,6 @@ export function StudioSelect<T extends string = string>({
         if (event.target instanceof HTMLInputElement) return;
         event.preventDefault();
         choose(filteredOptions[activeIndex]);
-        return;
-      case 'Escape':
-        if (!isTopOverlay(token)) return;
-        event.preventDefault();
-        event.stopPropagation();
-        close(true);
         return;
       case 'Tab':
         close(true);
@@ -335,7 +356,7 @@ export function StudioSelect<T extends string = string>({
         role="combobox"
         aria-expanded={open}
         aria-haspopup="listbox"
-        aria-controls={open ? listboxId : undefined}
+        aria-controls={open && filteredOptions.length > 0 ? listboxId : undefined}
         aria-label={ariaLabel}
         aria-labelledby={ariaLabelledBy}
         aria-activedescendant={
@@ -370,7 +391,8 @@ export function StudioSelect<T extends string = string>({
               ref={popupRef}
               className="studio-select__popup"
               style={{
-                top: coords.top,
+                ...(coords.top === undefined ? {} : { top: coords.top }),
+                ...(coords.bottom === undefined ? {} : { bottom: coords.bottom }),
                 left: coords.left,
                 width: coords.width,
                 maxHeight: coords.maxHeight

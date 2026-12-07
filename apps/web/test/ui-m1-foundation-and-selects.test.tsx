@@ -15,6 +15,8 @@ import {
   DEFAULT_WORKBENCH_LAYOUT_PREFS,
   type WorkbenchLayoutPrefs
 } from '../src/app/workbenchLayoutPrefs.js';
+import { ChatWorkspaceDrawer } from '../src/features/chat/ChatWorkspaceDrawer.js';
+import type { TurnDiffReviewRequest } from '../src/features/chat/TurnChangesCard.js';
 import { SkillCreateDialog } from '../src/features/skills/SkillCreateDialog.js';
 import { RoleGeneralTab } from '../src/features/roles/RoleGeneralTab.js';
 import type {
@@ -26,6 +28,7 @@ import type {
 
 afterEach(() => {
   cleanup();
+  vi.restoreAllMocks();
 });
 
 const now = '2026-12-07T00:00:00.000Z';
@@ -97,6 +100,29 @@ describe('StudioSelect keyboard, search and focus behaviour', () => {
     expect(screen.queryByRole('listbox')).not.toBeInTheDocument();
     expect(document.activeElement).toBe(trigger);
   });
+
+  it('anchors an upward-flipped popup to the trigger bottom edge instead of a guessed top', async () => {
+    const user = userEvent.setup();
+    render(<SelectHarness />);
+    const trigger = screen.getByRole('combobox', { name: '测试选择' });
+    vi.spyOn(trigger, 'getBoundingClientRect').mockReturnValue({
+      x: 20,
+      y: 700,
+      top: 700,
+      left: 20,
+      right: 220,
+      bottom: 730,
+      width: 200,
+      height: 30,
+      toJSON: () => ({})
+    } as DOMRect);
+
+    await user.click(trigger);
+    const listbox = screen.getByRole('listbox', { name: '测试选择' });
+    const popup = listbox.parentElement as HTMLElement;
+    expect(popup.style.top).toBe('');
+    expect(popup.style.bottom).toBe(`${window.innerHeight - 700 + 4}px`);
+  });
 });
 
 describe('Dialog and StudioSelect overlay layering', () => {
@@ -113,6 +139,7 @@ describe('Dialog and StudioSelect overlay layering', () => {
           </button>
         }
       >
+        <input aria-label="其它字段" />
         <SelectHarness />
       </Dialog>
     );
@@ -134,6 +161,140 @@ describe('Dialog and StudioSelect overlay layering', () => {
     await user.keyboard('{Escape}');
     await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
     expect(screen.getByText('弹窗已关闭')).toBeVisible();
+  });
+
+  it('still closes the popup on Escape after focus moved outside the option list', async () => {
+    const user = userEvent.setup();
+    render(<Harness />);
+    const dialog = screen.getByRole('dialog', { name: '分层测试' });
+    await user.click(screen.getByRole('combobox', { name: '测试选择' }));
+    expect(screen.getByRole('listbox', { name: '测试选择' })).toBeVisible();
+
+    const otherField = screen.getByRole('textbox', { name: '其它字段' });
+    otherField.focus();
+    expect(document.activeElement).toBe(otherField);
+
+    await user.keyboard('{Escape}');
+    expect(screen.queryByRole('listbox')).not.toBeInTheDocument();
+    expect(dialog).toBeVisible();
+
+    await user.keyboard('{Escape}');
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+  });
+
+  it('closes an open popup and releases the overlay stack when disabled becomes true', async () => {
+    const user = userEvent.setup();
+    function DisabledHarness({ disabled }: { readonly disabled: boolean }) {
+      const [open, setOpen] = useState(true);
+      if (!open) return <p>弹窗已关闭</p>;
+      return (
+        <Dialog title="禁用测试" onClose={() => setOpen(false)} footer={null}>
+          <StudioSelect
+            ariaLabel="禁用选择"
+            value="beta"
+            disabled={disabled}
+            options={[...selectOptions]}
+            onChange={() => undefined}
+          />
+        </Dialog>
+      );
+    }
+
+    const view = render(<DisabledHarness disabled={false} />);
+    await user.click(screen.getByRole('combobox', { name: '禁用选择' }));
+    expect(screen.getByRole('listbox', { name: '禁用选择' })).toBeVisible();
+
+    view.rerender(<DisabledHarness disabled />);
+    await waitFor(() => expect(screen.queryByRole('listbox')).not.toBeInTheDocument());
+    expect(screen.getByRole('combobox', { name: '禁用选择' })).toBeDisabled();
+
+    await user.keyboard('{Escape}');
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+    expect(screen.getByText('弹窗已关闭')).toBeVisible();
+  });
+});
+
+describe('narrow overlay drawer with a portal StudioSelect', () => {
+  const turnReview: TurnDiffReviewRequest = {
+    chatId: 'chat-1',
+    executionId: 'exec-1',
+    summary: {
+      source: 'authoritative',
+      fileCount: 2,
+      additions: 2,
+      deletions: 2,
+      more: false,
+      truncated: false,
+      files: [
+        { file: 'src/a.ts', status: 'deleted', additions: 1, deletions: 1 },
+        { file: 'src/b.ts', status: 'deleted', additions: 1, deletions: 1 }
+      ]
+    },
+    snapshot: {
+      executionId: 'exec-1',
+      source: 'native-turn-snapshot',
+      status: 'ready',
+      observedAt: now,
+      files: [
+        {
+          file: 'src/a.ts',
+          status: 'deleted',
+          additions: 1,
+          deletions: 1,
+          patchStatus: 'omitted',
+          more: false
+        },
+        {
+          file: 'src/b.ts',
+          status: 'deleted',
+          additions: 1,
+          deletions: 1,
+          patchStatus: 'omitted',
+          more: false
+        }
+      ],
+      more: false,
+      truncated: false
+    }
+  };
+
+  it('does not steal popup focus and closes only the select on Escape', async () => {
+    const user = userEvent.setup();
+    const onClose = vi.fn();
+    render(
+      <ChatWorkspaceDrawer
+        chatId="chat-1"
+        chatDirectory="/tmp/repo"
+        workspaceSummary={null}
+        summaryState="ready"
+        summaryError={null}
+        open
+        isOverlay
+        activeTab="diff"
+        onTabChange={() => undefined}
+        onRefresh={() => undefined}
+        refreshToken={0}
+        projectRefs={[]}
+        onInsertPath={() => undefined}
+        onAddProjectRef={() => undefined}
+        onClose={onClose}
+        turnDiffReview={turnReview}
+        onClearTurnDiffReview={() => undefined}
+      />
+    );
+
+    const trigger = screen.getByRole('combobox', { name: '选择对比文件' });
+    await user.click(trigger);
+    const search = screen.getByRole('searchbox', { name: '搜索选项' });
+    expect(document.activeElement).toBe(search);
+
+    await user.keyboard('{Escape}');
+    expect(screen.queryByRole('listbox')).not.toBeInTheDocument();
+    expect(onClose).not.toHaveBeenCalled();
+    expect(screen.getByRole('dialog', { name: '工作区文件与 Git 变更' })).toBeVisible();
+
+    await user.keyboard('{Escape}');
+    expect(onClose).toHaveBeenCalledTimes(1);
   });
 });
 

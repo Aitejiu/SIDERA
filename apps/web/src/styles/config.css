@@ -1707,12 +1707,12 @@
 .config-dialog {
   position: relative;
   box-sizing: border-box;
-  display: grid;
-  grid-template-rows: auto minmax(0, 1fr) auto;
+  display: flex;
+  flex-direction: column;
   width: min(560px, 100%);
   max-height: calc(100dvh - 40px);
-  padding: 18px;
-  gap: 14px;
+  padding: 0;
+  gap: 0;
   overflow: hidden;
   border: 1px solid var(--surface-border);
   border-radius: var(--radius-xl);
@@ -1747,7 +1747,8 @@
 }
 
 .config-dialog__heading {
-  padding-right: 32px;
+  flex: 0 0 auto;
+  padding: 18px 52px 12px 20px;
 }
 
 .config-dialog__heading h2 {
@@ -1812,8 +1813,10 @@
 }
 
 .config-dialog__body {
+  flex: 1 1 auto;
   min-width: 0;
   min-height: 0;
+  padding: 4px 20px 18px;
   overflow-y: auto;
   overscroll-behavior: contain;
 }
@@ -1825,19 +1828,18 @@
 }
 
 .config-dialog__footer {
-  position: sticky;
-  bottom: 0;
-  z-index: 1;
+  position: static;
+  z-index: auto;
   display: flex;
-  flex-shrink: 0;
+  flex: 0 0 auto;
   align-items: center;
   justify-content: flex-end;
   flex-wrap: wrap;
   gap: 8px;
-  margin: 0 -18px -18px;
+  margin: 0;
   padding: 12px 20px;
   border-top: 1px solid var(--line);
-  border-radius: 0 0 var(--radius-xl) var(--radius-xl);
+  border-radius: 0;
   background: var(--surface-subtle);
 }
 
@@ -2484,6 +2486,9 @@
 
 .studio-select__chevron {
   flex: 0 0 auto;
+  flex-shrink: 0;
+  width: 14px;
+  height: 14px;
   color: var(--muted);
   transition: transform 120ms ease;
 }
@@ -2495,8 +2500,8 @@
 .studio-select__popup {
   position: fixed;
   z-index: 70;
-  display: grid;
-  grid-template-rows: auto minmax(0, 1fr);
+  display: flex;
+  flex-direction: column;
   max-height: min(320px, calc(100dvh - 24px));
   overflow: hidden;
   border: 1px solid var(--surface-border);
@@ -2507,6 +2512,7 @@
 
 .studio-select__search {
   display: flex;
+  flex: 0 0 auto;
   align-items: center;
   gap: 6px;
   margin: 6px 6px 2px;
@@ -2536,6 +2542,8 @@
 }
 
 .studio-select__list {
+  flex: 1 1 auto;
+  min-height: 0;
   margin: 0;
   padding: 6px;
   overflow-y: auto;
