@@ -183,6 +183,7 @@ export function ChatDraftHero({
   }, []);
 
   useEffect(() => {
+    if (initialRoleId === undefined) appliedInitialRoleIdRef.current = undefined;
     if (initialBlocked) return;
     const initialAvailable =
       initialRoleId !== undefined &&

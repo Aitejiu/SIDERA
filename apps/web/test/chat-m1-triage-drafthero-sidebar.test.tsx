@@ -1101,3 +1101,32 @@ describe('CHAT-M1 R2 palette document Escape', () => {
     expect(onClose).toHaveBeenCalledTimes(1);
   });
 });
+
+describe('CHAT-M1 R3 initialRoleId reset', () => {
+  it('resets the consumed role intent when initialRoleId becomes undefined and re-applies a later explicit role', async () => {
+    const user = userEvent.setup();
+    const props = {
+      roles: [ROLE_A, ROLE_B] as const,
+      loading: false,
+      error: null,
+      onCreated: vi.fn(),
+      onCancel: vi.fn()
+    };
+    const { rerender } = render(
+      <ChatDraftHero {...props} initialRoleId={ROLE_A.roleId} />
+    );
+    await user.click(screen.getByRole('button', { name: '切换智能体' }));
+    await user.click(screen.getByRole('option', { name: /架构审校员/ }));
+    expect(screen.getByRole('heading', { name: '架构审校员' })).toBeVisible();
+
+    rerender(<ChatDraftHero {...props} initialRoleId={undefined} />);
+    await waitFor(() =>
+      expect(screen.getByRole('heading', { name: '架构审校员' })).toBeVisible()
+    );
+
+    rerender(<ChatDraftHero {...props} initialRoleId={ROLE_A.roleId} />);
+    await waitFor(() =>
+      expect(screen.getByRole('heading', { name: '日常助手' })).toBeVisible()
+    );
+  });
+});

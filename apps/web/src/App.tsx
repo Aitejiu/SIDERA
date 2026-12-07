@@ -1347,11 +1347,22 @@ export function App() {
     if (route.kind !== 'chat' || activeChat === undefined) return;
     const current = loadChatReadState();
     const visitedAt = current.lastVisitedAt[activeChat.chatId];
-    if (visitedAt !== undefined && visitedAt >= activeChat.updatedAt) return;
+    const hasManualUnread = current.manualUnread[activeChat.chatId] === true;
+    if (!hasManualUnread && visitedAt !== undefined && visitedAt >= activeChat.updatedAt) {
+      return;
+    }
     const now = new Date().toISOString();
-    const at = activeChat.updatedAt > now ? activeChat.updatedAt : now;
+    const at = [visitedAt ?? '', activeChat.updatedAt, now].reduce(
+      (latest, value) => (value > latest ? value : latest),
+      ''
+    );
     setReadState(markChatVisited(activeChat.chatId, at));
-  }, [activeChat?.chatId, activeChat?.updatedAt, route.kind]);
+  }, [
+    activeChat?.chatId,
+    activeChat?.updatedAt,
+    readState.manualUnread[activeChat?.chatId ?? ''],
+    route.kind
+  ]);
 
   const go = useCallback((path: string, next: Route) => {
     navigate(path);

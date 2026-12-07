@@ -204,3 +204,53 @@ describe('CHAT-M1 R2 unread lifecycle', () => {
     expect(screen.getByRole('button', { name: '已归档 · 0' })).toBeVisible();
   });
 });
+
+describe('CHAT-M1 R3 manual unread clearing', () => {
+  it('clears manualUnread when entering the chat and keeps it cleared after switching away', async () => {
+    const user = userEvent.setup();
+    render(<App />);
+    const sidebar = await screen.findByRole('complementary', { name: '对话与智能体列表' });
+    await screen.findByRole('button', { name: '推进当前会话' });
+
+    fireEvent.contextMenu(within(sidebar).getByText('会话 B'));
+    const menu = screen.getByRole('menu', { name: '会话 B 的会话操作' });
+    await user.click(within(menu).getByRole('menuitem', { name: /标为未读/ }));
+
+    await waitFor(() =>
+      expect(
+        within(sidebar).getByText('会话 B').closest('.workbench-row-wrap')?.querySelector(
+          '.workbench-unread-dot'
+        )
+      ).not.toBeNull()
+    );
+    const marked = JSON.parse(
+      window.localStorage.getItem('sidera.chat-read-state.v1') ?? '{}'
+    ) as { manualUnread?: Record<string, true> };
+    expect(marked.manualUnread?.[chatB.chatId]).toBe(true);
+
+    await user.click(
+      within(sidebar).getByText('会话 B').closest('button') as HTMLButtonElement
+    );
+    await waitFor(() =>
+      expect(
+        within(sidebar).getByText('会话 B').closest('.workbench-row-wrap')?.querySelector(
+          '.workbench-unread-dot'
+        )
+      ).toBeNull()
+    );
+    await user.click(
+      within(sidebar).getByText('会话 A').closest('button') as HTMLButtonElement
+    );
+    await waitFor(() =>
+      expect(
+        within(sidebar).getByText('会话 B').closest('.workbench-row-wrap')?.querySelector(
+          '.workbench-unread-dot'
+        )
+      ).toBeNull()
+    );
+    const cleared = JSON.parse(
+      window.localStorage.getItem('sidera.chat-read-state.v1') ?? '{}'
+    ) as { manualUnread?: Record<string, true> };
+    expect(cleared.manualUnread?.[chatB.chatId]).toBeUndefined();
+  });
+});
