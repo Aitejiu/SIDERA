@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import {
   ChevronDown,
   FileText,
+  RefreshCw,
   Search,
   Sparkles,
   Upload
@@ -251,7 +252,19 @@ export function QuickCreateAgentPane({
         </div>
 
         <div className="field quick-create__model">
-          <span>默认模型</span>
+          <div className="quick-create__field-head">
+            <span className="field-label">默认模型</span>
+            {status !== undefined ? (
+              <button
+                type="button"
+                className="quick-create__recheck"
+                onClick={() => onRefreshStatus(draft.runtimeId)}
+              >
+                <RefreshCw size={12} aria-hidden="true" />
+                重新检查
+              </button>
+            ) : null}
+          </div>
           {draft.runtimeId === '' ? (
             <p className="config-muted-block">先选择运行环境。</p>
           ) : status === undefined ? (
@@ -283,15 +296,6 @@ export function QuickCreateAgentPane({
               }}
             />
           )}
-          {status !== undefined ? (
-            <button
-              type="button"
-              className="config-link quick-create__recheck"
-              onClick={() => onRefreshStatus(draft.runtimeId)}
-            >
-              重新检查
-            </button>
-          ) : null}
         </div>
       </div>
 
@@ -300,14 +304,24 @@ export function QuickCreateAgentPane({
       selectedModel.efforts.length > 0 ? (
         <div className="quick-create__thinking">
           <span className="field-label">思考强度</span>
-          <ThinkingEffortPills
-            efforts={selectedModel.efforts}
-            value={draft.effort || selectedModel.defaultEffort || ''}
-            {...(selectedModel.defaultEffort === undefined
-              ? {}
-              : { defaultEffort: selectedModel.defaultEffort })}
-            onChange={(effort) => onChange({ effort })}
-          />
+          <div className="quick-create__thinking-row">
+            <button
+              type="button"
+              aria-pressed={draft.effort === ''}
+              className={`thinking-pill${draft.effort === '' ? ' is-selected' : ''}`}
+              onClick={() => onChange({ effort: '' })}
+            >
+              <span className="thinking-pill__label">跟随默认</span>
+            </button>
+            <ThinkingEffortPills
+              efforts={selectedModel.efforts}
+              value={draft.effort}
+              {...(selectedModel.defaultEffort === undefined
+                ? {}
+                : { defaultEffort: selectedModel.defaultEffort })}
+              onChange={(effort) => onChange({ effort })}
+            />
+          </div>
         </div>
       ) : null}
 

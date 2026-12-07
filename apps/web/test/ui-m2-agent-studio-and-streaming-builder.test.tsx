@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
 
-import { cleanup, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { useState } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -26,7 +26,10 @@ const api = vi.hoisted(() => ({
   listMemoryConnections: vi.fn(),
   getMcpDefinition: vi.fn(),
   probeMcp: vi.fn(),
-  openRuntimeLogin: vi.fn()
+  openRuntimeLogin: vi.fn(),
+  createRuntimeConfig: vi.fn(),
+  createRole: vi.fn(),
+  createChat: vi.fn()
 }));
 
 vi.mock('../src/shared/api/client.js', async (importOriginal) => {
@@ -49,6 +52,7 @@ const { RoleInstructionsTab } = await import(
 );
 const { RoleSkillsTab } = await import('../src/features/roles/RoleSkillsTab.js');
 const { RoleMcpTab } = await import('../src/features/roles/RoleMcpTab.js');
+const { NewAgentDialog } = await import('../src/features/roles/NewAgentDialog.js');
 
 const now = '2026-12-07T00:00:00.000Z';
 const roleId = '11111111-1111-4111-8111-111111111111';
@@ -176,6 +180,19 @@ beforeEach(() => {
   api.getMcpDefinition.mockResolvedValue({ definition: undefined });
   api.probeMcp.mockRejectedValue(new Error('not used'));
   api.openRuntimeLogin.mockResolvedValue({});
+  api.createRuntimeConfig.mockResolvedValue(config);
+  api.createRole.mockResolvedValue(role);
+  api.createChat.mockResolvedValue({
+    chatId: '77777777-7777-4777-8777-777777777777',
+    roleId,
+    title: '新对话',
+    status: 'active',
+    queuePaused: false,
+    settings: {},
+    revision: 1,
+    createdAt: now,
+    updatedAt: now
+  });
   api.startAgentBuilderTurn.mockResolvedValue({ executionId: 'exec-1' });
   api.getAgentBuilderTurn.mockResolvedValue({
     executionId: 'exec-1',
@@ -320,6 +337,57 @@ describe('AI builder real streaming and live preview', () => {
     await user.click(emoji);
     expect(emoji).toHaveAttribute('aria-pressed', 'true');
   });
+
+  it('does not apply a late poll result after the pane unmounts', async () => {
+    const user = userEvent.setup();
+    const onChange = vi.fn();
+    let resolvePoll: ((snapshot: AgentBuilderTurnSnapshot) => void) | undefined;
+    api.getAgentBuilderTurn.mockReturnValue(
+      new Promise<AgentBuilderTurnSnapshot>((resolve) => {
+        resolvePoll = resolve;
+      })
+    );
+    const view = render(
+      <AiBuilderAgentPane
+        draft={{
+          ...EMPTY_AGENT_DRAFT,
+          runtimeId: targetRuntimeId,
+          providerId: 'openai',
+          modelId: 'gpt-6.2-sol'
+        }}
+        onChange={onChange}
+        runtimes={[builderRuntime, targetRuntime]}
+        runtimeStatuses={{
+          [builderRuntimeId]: builderStatus,
+          [targetRuntimeId]: targetStatus
+        }}
+        resources={[sharedSkill]}
+        onRefreshStatus={() => undefined}
+        onSwitchToForm={() => undefined}
+      />
+    );
+    await user.click(screen.getByRole('button', { name: /代码审查专家/ }));
+    await waitFor(() => expect(api.getAgentBuilderTurn).toHaveBeenCalled());
+    view.unmount();
+    resolvePoll?.({
+      executionId: 'exec-1',
+      sessionId: 'session-1',
+      state: 'succeeded',
+      replyText: '迟到的回复',
+      draftStreaming: false,
+      draft: {
+        name: '迟到草稿',
+        description: '',
+        instructions: '',
+        skillIds: []
+      },
+      draftParseFailed: false
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(onChange).not.toHaveBeenCalled();
+  });
 });
 
 describe('Quick create compact one-screen layout', () => {
@@ -334,7 +402,13 @@ describe('Quick create compact one-screen layout', () => {
         onChange={(patch) => setDraft((current) => ({ ...current, ...patch }))}
         runtimes={[targetRuntime, builderRuntime]}
         runtimePreferences={{}}
-        runtimeStatuses={{ [targetRuntimeId]: targetStatus }}
+        runtimeStatuses={{
+          [targetRuntimeId]: {
+            ...targetStatus,
+            executablePath: targetRuntime.executablePath,
+            executableVersion: targetRuntime.version
+          }
+        }}
         resources={[sharedSkill, secondSkill]}
         discovery={null}
         registeringRuntimeKey={null}
@@ -372,6 +446,47 @@ describe('Quick create compact one-screen layout', () => {
     );
     expect(await screen.findByRole('button', { name: /Release Audit/ })).toBeVisible();
   });
+
+  it('offers 跟随默认 thinking and omits thinking when creating with it', async () => {
+    const user = userEvent.setup();
+    const onCreated = vi.fn();
+    render(
+      <NewAgentDialog
+        runtimes={[targetRuntime]}
+        runtimeStatuses={{
+          [targetRuntimeId]: {
+            ...targetStatus,
+            executablePath: targetRuntime.executablePath,
+            executableVersion: targetRuntime.version
+          }
+        }}
+        resources={[]}
+        discovery={null}
+        discoveryLoading={false}
+        discoveryError={null}
+        credentials={[]}
+        onClose={() => undefined}
+        onCreated={onCreated}
+        onRefreshDiscovery={() => undefined}
+        onRuntimeRegistered={() => undefined}
+        onOpenConnections={() => undefined}
+        onOpenRuntimes={() => undefined}
+      />
+    );
+    await waitFor(() =>
+      expect(screen.getByRole('combobox', { name: '默认模型' })).toHaveTextContent(
+        'GPT 6.2 Sol'
+      )
+    );
+    const followDefault = screen.getByRole('button', { name: '跟随默认' });
+    await user.click(followDefault);
+    expect(followDefault).toHaveAttribute('aria-pressed', 'true');
+    await user.type(screen.getByRole('textbox', { name: '名称' }), '跟随默认助手');
+    await user.click(screen.getByRole('button', { name: '仅创建' }));
+    await waitFor(() => expect(onCreated).toHaveBeenCalledTimes(1));
+    const draft = api.createRuntimeConfig.mock.calls[0]![0] as Record<string, unknown>;
+    expect('thinking' in draft).toBe(false);
+  });
 });
 
 describe('Role detail inspector, skills filter and memory card', () => {
@@ -383,7 +498,13 @@ describe('Role detail inspector, skills filter and memory card', () => {
         configs={[config]}
         roles={[role]}
         runtimes={[targetRuntime]}
-        runtimeStatuses={{ [targetRuntimeId]: targetStatus }}
+        runtimeStatuses={{
+          [targetRuntimeId]: {
+            ...targetStatus,
+            executablePath: targetRuntime.executablePath,
+            executableVersion: targetRuntime.version
+          }
+        }}
         credentials={[]}
         resources={[sharedSkill, secondSkill]}
         resourcesError={null}
@@ -471,5 +592,65 @@ describe('Role detail inspector, skills filter and memory card', () => {
     expect(patch).toHaveBeenCalledWith({
       instructions: expect.stringContaining('严谨的代码审查员')
     });
+  });
+
+  it('serializes avatar reset as null through the autosave queue', async () => {
+    const user = userEvent.setup();
+    const avatarRole = { ...role, avatar: 'emoji:🛡️:blue' };
+    api.getRole.mockResolvedValue(avatarRole);
+    api.updateRole.mockClear();
+    render(
+      <RoleDetailPage
+        roleId={roleId}
+        configs={[config]}
+        roles={[avatarRole]}
+        runtimes={[targetRuntime]}
+        runtimeStatuses={{
+          [targetRuntimeId]: {
+            ...targetStatus,
+            executablePath: targetRuntime.executablePath,
+            executableVersion: targetRuntime.version
+          }
+        }}
+        credentials={[]}
+        resources={[]}
+        resourcesError={null}
+        chats={[]}
+        onBack={() => undefined}
+        onOpenChat={() => undefined}
+        onChatWithRole={() => undefined}
+        onRoleChanged={() => undefined}
+        onObjectTitle={() => undefined}
+      />
+    );
+    await screen.findByRole('heading', { name: '审查助手' });
+    const identity = screen
+      .getByRole('heading', { name: '身份信息' })
+      .closest('section')!;
+    await user.click(within(identity).getByRole('button', { name: '选择头像' }));
+    await user.click(screen.getByRole('button', { name: '恢复默认首字' }));
+    await waitFor(() => expect(api.updateRole).toHaveBeenCalled());
+    expect(api.updateRole.mock.calls[0]?.[2]).toMatchObject({ avatar: null });
+  });
+
+  it('shows 待补充内容 instead of 缺包 for missing skill bodies', () => {
+    render(
+      <RoleSkillsTab
+        role={role}
+        runtime={targetRuntime}
+        resources={[
+          {
+            ...sharedSkill,
+            missing: ['body'],
+            runnable: false
+          }
+        ]}
+        resourcesError={null}
+        onRoleChanged={() => undefined}
+        setResourceEnabled={() => undefined}
+      />
+    );
+    expect(screen.getByText('待补充内容')).toBeVisible();
+    expect(screen.queryByText('缺包')).not.toBeInTheDocument();
   });
 });

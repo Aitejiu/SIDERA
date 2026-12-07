@@ -553,14 +553,16 @@ export function NewAgentDialog({
           : '名称、简介、指令、运行环境与已绑定能力都会复制到新智能体。'}
       </p>
 
-      <div className="agent-create-management" role="group" aria-label="相关管理页面">
-        <button type="button" className="config-link" onClick={onOpenConnections}>
-          连接与凭据
-        </button>
-        <button type="button" className="config-link" onClick={onOpenRuntimes}>
-          运行环境
-        </button>
-      </div>
+      {availableRuntimes.length === 0 ? (
+        <div className="agent-create-management" role="group" aria-label="相关管理页面">
+          <button type="button" className="quiet-button" onClick={onOpenConnections}>
+            连接与凭据
+          </button>
+          <button type="button" className="quiet-button" onClick={onOpenRuntimes}>
+            运行环境
+          </button>
+        </div>
+      ) : null}
 
       {importOpen ? (
         <HostSkillsImportDialog

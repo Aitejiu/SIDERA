@@ -457,7 +457,7 @@ function RoleDetailLoaded({
           chats={roleChats}
           resources={resources}
           {...(onRuntimeStatusUpdated === undefined ? {} : { onRuntimeStatusUpdated })}
-          patch={(fields) => queue.patch(fields)}
+          patch={(fields, options) => queue.patch(fields, options)}
           switchRoleRuntime={queue.switchRoleRuntime}
           flush={queue.flush}
           onOpenChat={onOpenChat}

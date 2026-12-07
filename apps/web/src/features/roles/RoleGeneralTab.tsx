@@ -25,7 +25,7 @@ import {
   formatEffortLabel
 } from './RuntimeModelSelectors.js';
 import { ActorAvatar, AvatarPickerPopover } from './ActorAvatar.js';
-import type { RoleFieldPatch } from './useRoleAutoSaveQueue.js';
+import type { RoleFieldPatch, RolePatchOptions } from './useRoleAutoSaveQueue.js';
 
 const PERMISSION_MODE_LABELS: Readonly<Record<string, string>> = {
   'full-access': '完全访问',
@@ -51,7 +51,7 @@ interface RoleGeneralTabProps {
   readonly chats: readonly ChatSummary[];
   readonly resources?: readonly ResourceSummary[];
   readonly onRuntimeStatusUpdated?: (status: RuntimeNativeStatus) => void;
-  readonly patch: (fields: RoleFieldPatch) => void;
+  readonly patch: (fields: RoleFieldPatch, options?: RolePatchOptions) => void;
   readonly switchRoleRuntime: (targetRuntimeId: string) => Promise<void>;
   readonly flush: () => Promise<RoleSummary | null>;
   readonly onOpenChat: (chatId: string) => void;
@@ -198,7 +198,7 @@ export function RoleGeneralTab({
                 <AvatarPickerPopover
                   name={role.name}
                   {...(role.avatar === undefined ? {} : { avatar: role.avatar })}
-                  onChange={(avatar) => patch({ avatar: avatar ?? undefined })}
+                  onChange={(avatar) => patch({ avatar }, { immediate: true })}
                 />
                 <span className="config-subline">
                   点击头像可选择表情与柔和底色。

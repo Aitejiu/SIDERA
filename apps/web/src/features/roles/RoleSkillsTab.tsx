@@ -194,7 +194,7 @@ export function RoleSkillsTab({
                     <span className="skill-switch-row__title">
                       <strong>{resource.name}</strong>
                       {resource.missing.includes('body') ? (
-                        <StatusBadge tone="attention">缺包</StatusBadge>
+                        <StatusBadge tone="attention">待补充内容</StatusBadge>
                       ) : null}
                     </span>
                     <span className="skill-switch-row__desc">

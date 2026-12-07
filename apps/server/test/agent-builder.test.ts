@@ -441,6 +441,7 @@ describe('RUX-5 isolated /api/agent-builder/turns API', () => {
     expect(execReq.settings.instructions[0]).not.toContain(rolePrivateSkill.resourceId);
     expect(execReq.input.text).toContain('[Current Form State]');
     expect(execReq.input.text).toContain('版本发布审核专家');
+    expect(execReq.input.text).not.toContain('available_skills');
 
     // Idempotent replay with same operationId + sessionId after turn finishes still returns exact initialReceipt (state: 'preparing')
     const replayRes = await injectJson(workbench, 'POST', '/api/agent-builder/turns', {

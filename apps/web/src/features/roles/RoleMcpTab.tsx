@@ -412,7 +412,7 @@ export function RoleMcpTab({
           ) : undefined
         }
       >
-        <div className="role-memory-connections" aria-labelledby="role-memory-heading">
+        <div className="role-memory-connections">
         {memoryError ? (
           <ErrorNotice message={`记忆连接不可用：${memoryError}`} />
         ) : visibleMemoryConnections.length === 0 ? (

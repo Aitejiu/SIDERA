@@ -93,7 +93,7 @@ export function AiBuilderAgentPane({
   const [messages, setMessages] = useState<readonly BuilderMessage[]>([]);
   const [input, setInput] = useState('');
   const [activeExecutionId, setActiveExecutionId] = useState<string | null>(null);
-  const [activeAssistantId, setActiveAssistantId] = useState<string | null>(null);
+  const activeAssistantIdRef = useRef<string | null>(null);
   const [draftStreaming, setDraftStreaming] = useState(false);
   const [appliedFields, setAppliedFields] = useState<readonly string[]>([]);
   const [instructionsOpen, setInstructionsOpen] = useState(false);
@@ -185,9 +185,14 @@ export function AiBuilderAgentPane({
 
   const pollTurn = useCallback(async (
     executionId: string,
-    assistantId: string
+    assistantId: string,
+    signal: AbortSignal
   ): Promise<boolean> => {
-    const snapshot: AgentBuilderTurnSnapshot = await chatApi.getAgentBuilderTurn(executionId);
+    const snapshot: AgentBuilderTurnSnapshot = await chatApi.getAgentBuilderTurn(
+      executionId,
+      signal
+    );
+    if (signal.aborted) return true;
     if (snapshot.nativeSessionRef !== undefined) {
       nativeSessionRef.current = snapshot.nativeSessionRef;
     }
@@ -203,7 +208,7 @@ export function AiBuilderAgentPane({
     }
     setDraftStreaming(false);
     setActiveExecutionId(null);
-    setActiveAssistantId(null);
+    activeAssistantIdRef.current = null;
     if (snapshot.state === 'succeeded') {
       if (snapshot.draft !== null) {
         const merged = mergeBuilderDraft(
@@ -248,21 +253,22 @@ export function AiBuilderAgentPane({
 
   useEffect(() => {
     if (activeExecutionId === null) return;
+    const controller = new AbortController();
     let cancelled = false;
     let timer: ReturnType<typeof setTimeout> | null = null;
-    const assistantId = activeAssistantId ?? '';
+    const assistantId = activeAssistantIdRef.current ?? '';
     const tick = () => {
       timer = setTimeout(() => {
-        void pollTurn(activeExecutionId, assistantId)
+        void pollTurn(activeExecutionId, assistantId, controller.signal)
           .then((isTerminal) => {
-            if (cancelled || isTerminal) return;
+            if (cancelled || controller.signal.aborted || isTerminal) return;
             tick();
           })
           .catch((pollError: unknown) => {
-            if (cancelled) return;
+            if (cancelled || controller.signal.aborted) return;
             setError(pollError instanceof Error ? pollError.message : String(pollError));
             setActiveExecutionId(null);
-            setActiveAssistantId(null);
+            activeAssistantIdRef.current = null;
             setDraftStreaming(false);
             if (assistantId !== '') {
               updateMessage(assistantId, {
@@ -276,6 +282,7 @@ export function AiBuilderAgentPane({
     tick();
     return () => {
       cancelled = true;
+      controller.abort();
       if (timer !== null) clearTimeout(timer);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -343,7 +350,7 @@ export function AiBuilderAgentPane({
           : { nativeSessionRef: nativeSessionRef.current })
       });
       setInput('');
-      setActiveAssistantId(assistantId);
+      activeAssistantIdRef.current = assistantId;
       setActiveExecutionId(receipt.executionId);
     } catch (sendError) {
       const message = sendError instanceof Error ? sendError.message : String(sendError);
