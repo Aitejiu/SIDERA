@@ -79,6 +79,7 @@ export function Dialog({
         return;
       }
       if (event.key !== 'Tab' || !panel.current) return;
+      if (activeDialogStack[activeDialogStack.length - 1] !== token) return;
       const elements = focusable(panel.current);
       if (elements.length === 0) {
         event.preventDefault();

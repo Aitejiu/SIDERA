@@ -284,25 +284,29 @@ export function ConnectionsMcpPanel({
     }
     setArchiveBusyId(resource.resourceId);
     setActionError(null);
+    let archived = false;
     try {
       await chatApi.archiveResource(resource.resourceId, resource.revision);
+      archived = true;
       let unmountWarning: string | null = null;
       if (mounted.length > 0) {
         try {
           await unmountResourcesFromRoles([resource.resourceId], roles);
-          onRolesChanged?.();
         } catch (unmountError) {
           unmountWarning =
             unmountError instanceof Error ? unmountError.message : String(unmountError);
         }
       }
-      onReloadResources?.();
       if (unmountWarning !== null) {
         setActionError(`MCP 服务已归档，但自动解除智能体挂载失败：${unmountWarning}`);
       }
     } catch (error) {
       setActionError(error instanceof Error ? error.message : String(error));
     } finally {
+      if (archived) {
+        onReloadResources?.();
+        onRolesChanged?.();
+      }
       setArchiveBusyId(null);
     }
   };

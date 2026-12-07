@@ -21,6 +21,8 @@ const api = vi.hoisted(() => ({
   archiveResource: vi.fn(),
   updateRole: vi.fn(),
   getRole: vi.fn(),
+  getMcpDefinition: vi.fn(),
+  formatMcpJson: vi.fn(),
   listHostDiscoveredSkills: vi.fn(),
   importHostSkills: vi.fn(),
   parseMcpJson: vi.fn(),
@@ -45,6 +47,9 @@ const { HostSkillsImportDialog } = await import(
   '../src/features/roles/HostSkillsImportDialog.js'
 );
 const { McpServerDialog } = await import('../src/features/roles/McpServerDialog.js');
+const { ConnectionsMcpPanel } = await import(
+  '../src/features/connections/ConnectionsMcpPanel.js'
+);
 const { NewChat } = await import('../src/features/chat/NewChat.js');
 const { WorkbenchSidebar } = await import('../src/app/WorkbenchSidebar.js');
 const { EMPTY_AGENT_DRAFT } = await import('../src/features/roles/agentCreateTypes.js');
@@ -52,6 +57,7 @@ const { EMPTY_AGENT_DRAFT } = await import('../src/features/roles/agentCreateTyp
 const now = '2026-12-07T00:00:00.000Z';
 const roleId = '11111111-1111-4111-8111-111111111111';
 const skillId = '22222222-2222-4222-8222-222222222222';
+const mcpId = '77777777-7777-4777-8777-777777777777';
 
 function role(overrides: Partial<RoleSummary> = {}): RoleSummary {
   return {
@@ -81,6 +87,31 @@ function skill(
     updatedAt: now,
     archived: false,
     configuration: {},
+    missing: [],
+    runnable: true,
+    ...overrides
+  };
+}
+
+function mcpResource(overrides: Partial<ResourceSummary> = {}): ResourceSummary {
+  return {
+    resourceId: mcpId,
+    kind: 'mcp',
+    name: 'demo',
+    description: '合成 MCP',
+    revision: 3,
+    createdAt: now,
+    updatedAt: now,
+    archived: false,
+    ownership: { kind: 'shared' },
+    configuration: {},
+    package: {
+      format: 'workbench-mcp-v1',
+      transport: 'stdio',
+      enabled: true,
+      digest: 'digest-3',
+      credentialIds: []
+    },
     missing: [],
     runnable: true,
     ...overrides
@@ -169,6 +200,7 @@ function NestedHarness() {
       {inner ? (
         <Dialog title="内层导入" onClose={() => setInner(false)} footer={null}>
           <p>内层技能列表</p>
+          <button type="button">内层操作</button>
         </Dialog>
       ) : null}
     </Dialog>
@@ -179,6 +211,8 @@ beforeEach(() => {
   api.archiveResource.mockReset();
   api.updateRole.mockReset();
   api.getRole.mockReset();
+  api.getMcpDefinition.mockReset();
+  api.formatMcpJson.mockReset();
   api.listHostDiscoveredSkills.mockReset();
   api.importHostSkills.mockReset();
   api.parseMcpJson.mockReset();
@@ -206,6 +240,19 @@ describe('HSL-R1 shared dialog nesting', () => {
     );
     expect(screen.getByRole('dialog', { name: '外层表单' })).toBeVisible();
     expect(screen.getByLabelText('智能体名称')).toHaveValue('Esc保留测试');
+  });
+
+  it('keeps Tab focus inside the top nested Dialog', async () => {
+    const user = userEvent.setup();
+    render(<NestedHarness />);
+    await user.click(screen.getByRole('button', { name: '打开本机导入' }));
+    const inner = screen.getByRole('dialog', { name: '内层导入' });
+    expect(within(inner).getByRole('button', { name: '内层操作' })).toHaveFocus();
+    await user.tab();
+    expect(inner).toContainElement(document.activeElement as HTMLElement);
+    await user.tab({ shift: true });
+    expect(inner).toContainElement(document.activeElement as HTMLElement);
+    expect(screen.getByRole('button', { name: '外层保存' })).not.toHaveFocus();
   });
 });
 
@@ -238,6 +285,105 @@ describe('HSL-R1 archive safety and readable missing labels', () => {
     expect(confirm.mock.calls[0]?.[0]).toContain('正被 1 个智能体');
     expect(confirm.mock.calls[0]?.[0]).toContain('Alpha');
     expect(onChanged).toHaveBeenCalled();
+  });
+
+  it('distinguishes batch archive failures from unmount-only failures', async () => {
+    const first = skill({
+      resourceId: '88888888-8888-4888-8888-888888888888',
+      name: '批量技能 A'
+    });
+    const second = skill({
+      resourceId: '99999999-9999-4999-8999-999999999999',
+      name: '批量技能 B'
+    });
+    const mountedRole = role({
+      resources: [
+        { resourceId: first.resourceId, revision: 1 },
+        { resourceId: second.resourceId, revision: 1 }
+      ]
+    });
+    api.archiveResource
+      .mockResolvedValueOnce({ ...first, archived: true, revision: 2 })
+      .mockResolvedValueOnce({ ...second, archived: true, revision: 2 });
+    api.updateRole.mockRejectedValue(new Error('role store down'));
+    vi.spyOn(window, 'confirm').mockReturnValue(true);
+    const onChanged = vi.fn();
+    const user = userEvent.setup();
+    render(
+      <SkillsPage
+        resources={[first, second]}
+        roles={[mountedRole]}
+        loading={false}
+        error={null}
+        onRetry={() => undefined}
+        onOpenSkill={() => undefined}
+        onChanged={onChanged}
+      />
+    );
+    await user.click(screen.getByRole('checkbox', { name: '选择 批量技能 A' }));
+    await user.click(screen.getByRole('checkbox', { name: '选择 批量技能 B' }));
+    await user.click(screen.getByRole('button', { name: '批量归档' }));
+    await waitFor(() =>
+      expect(
+        screen.getByText('技能已归档，但解除智能体挂载未完全成功：role store down')
+      ).toBeVisible()
+    );
+    expect(screen.queryByText(/部分技能归档失败/)).not.toBeInTheDocument();
+    expect(onChanged).toHaveBeenCalled();
+  });
+
+  it('refreshes roles and resources when one MCP unmount update fails', async () => {
+    const alpha = role({
+      roleId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+      name: 'Alpha',
+      resources: [{ resourceId: mcpId, revision: 3 }]
+    });
+    const beta = role({
+      roleId: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+      name: 'Beta',
+      resources: [{ resourceId: mcpId, revision: 3 }]
+    });
+    api.getMcpDefinition.mockResolvedValue({
+      definition: {
+        format: 'workbench-mcp-v1',
+        transport: 'stdio',
+        enabled: true,
+        command: ['npx', 'demo']
+      }
+    });
+    api.archiveResource.mockResolvedValue({ ...mcpResource(), archived: true, revision: 4 });
+    api.updateRole
+      .mockResolvedValueOnce({ ...alpha, resources: [], revision: 2 })
+      .mockRejectedValueOnce(new Error('role store down'));
+    vi.spyOn(window, 'confirm').mockReturnValue(true);
+    const onReloadResources = vi.fn();
+    const onRolesChanged = vi.fn();
+    const user = userEvent.setup();
+    render(
+      <ConnectionsMcpPanel
+        resources={[mcpResource()]}
+        credentials={[]}
+        roles={[alpha, beta]}
+        onReloadResources={onReloadResources}
+        onRolesChanged={onRolesChanged}
+      />
+    );
+    await waitFor(() => expect(api.getMcpDefinition).toHaveBeenCalled());
+    await user.click(screen.getByRole('button', { name: '归档' }));
+    await waitFor(() =>
+      expect(
+        screen.getByText(/MCP 服务已归档，但自动解除智能体挂载失败：role store down/)
+      ).toBeVisible()
+    );
+    expect(onReloadResources).toHaveBeenCalled();
+    expect(onRolesChanged).toHaveBeenCalled();
+  });
+
+  it('normalizes Array.map callback arguments in missingLabel', () => {
+    expect(['resource:res-1:archived', 'runtime'].map(missingLabel)).toEqual([
+      '已挂载资源已归档',
+      '运行配置缺少 Runtime'
+    ]);
   });
 
   it('resolves archived resource codes to readable names and dedupes them in NewChat', () => {
@@ -381,6 +527,123 @@ describe('HSL-R1 MCP JSON validation and terminal navigation', () => {
       expect(screen.getByText('JSON 语法不正确，请检查括号、引号或末尾逗号。')).toBeVisible()
     );
     expect(screen.getByRole('button', { name: '测试连接' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: '保存' })).toBeDisabled();
+  });
+
+  it('maps real empty-container and nested server errors without misreporting the top level', async () => {
+    api.parseMcpJson.mockImplementation(async ({ json }: { readonly json: string }) => {
+      if (json.includes('"mcpServers": {}')) {
+        throw new Error('mcpServers must contain at least one MCP server');
+      }
+      if (json.includes('"env":"bad"')) {
+        throw new Error('environment must be an object');
+      }
+      if (json.includes('"demo":"bad"')) {
+        throw new Error("MCP server 'demo' must be an object");
+      }
+      if (json.includes('"foo"')) {
+        throw new Error("MCP server 'demo' is invalid");
+      }
+      throw new Error('MCP JSON is not valid JSON');
+    });
+    const user = userEvent.setup();
+    render(
+      <McpServerDialog credentials={[]} onClose={() => undefined} onSaved={() => undefined} />
+    );
+    await user.click(screen.getByRole('tab', { name: 'JSON 配置' }));
+    const editor = screen.getByRole('textbox', { name: 'MCP JSON 配置' });
+    await waitFor(() =>
+      expect(screen.getByText('mcpServers 中至少需要包含一个服务配置。')).toBeVisible()
+    );
+    expect(screen.getByRole('button', { name: '测试连接' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: '保存' })).toBeDisabled();
+
+    fireEvent.change(editor, { target: { value: '{"mcpServers":{"demo":"bad"}}' } });
+    await waitFor(() =>
+      expect(screen.getByText('MCP 服务「demo」的配置必须是对象。')).toBeVisible()
+    );
+    expect(
+      screen.queryByText('JSON 顶层必须是对象，例如 {"mcpServers": {...}}。')
+    ).not.toBeInTheDocument();
+
+    fireEvent.change(editor, {
+      target: { value: '{"mcpServers":{"demo":{"command":"node","env":"bad"}}}' }
+    });
+    await waitFor(() =>
+      expect(screen.getByText('环境变量或请求头配置必须是键值对象。')).toBeVisible()
+    );
+
+    fireEvent.change(editor, { target: { value: '{"mcpServers":{"demo":{"foo":1}}}' } });
+    await waitFor(() =>
+      expect(
+        screen.getByText('MCP 服务「demo」配置不完整，请提供有效的 command 或 http url。')
+      ).toBeVisible()
+    );
+    expect(screen.getByRole('button', { name: '测试连接' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: '保存' })).toBeDisabled();
+  });
+
+  it('validates broken and multi-server JSON in editing mode and disables save', async () => {
+    const definition = {
+      format: 'workbench-mcp-v1' as const,
+      transport: 'stdio' as const,
+      enabled: true,
+      command: ['node', 'server.js']
+    };
+    api.getMcpDefinition.mockResolvedValue({ definition });
+    api.formatMcpJson.mockResolvedValue({
+      json: '{"mcpServers":{"demo":{"command":"node","args":["server.js"]}}}'
+    });
+    api.parseMcpJson.mockImplementation(async ({ json }: { readonly json: string }) => {
+      if (json.includes('"second"')) {
+        return {
+          servers: [
+            { name: 'demo', definition, formattedJson: json },
+            { name: 'second', definition, formattedJson: json }
+          ]
+        };
+      }
+      if (json.includes('"demo"')) {
+        return { servers: [{ name: 'demo', definition, formattedJson: json }] };
+      }
+      throw new Error('MCP JSON is not valid JSON');
+    });
+    const user = userEvent.setup();
+    render(
+      <McpServerDialog
+        resource={mcpResource()}
+        credentials={[]}
+        onClose={() => undefined}
+        onSaved={() => undefined}
+      />
+    );
+    await waitFor(() => expect(api.getMcpDefinition).toHaveBeenCalled());
+    await user.click(screen.getByRole('tab', { name: 'JSON 配置' }));
+    const editor = screen.getByRole('textbox', { name: 'MCP JSON 配置' });
+    await waitFor(() =>
+      expect((editor as HTMLTextAreaElement).value).toContain('"demo"')
+    );
+    await waitFor(() =>
+      expect(screen.queryByText('JSON 语法不正确，请检查括号、引号或末尾逗号。')).not.toBeInTheDocument()
+    );
+
+    fireEvent.change(editor, { target: { value: '{"mcpServers":' } });
+    await waitFor(() =>
+      expect(screen.getByText('JSON 语法不正确，请检查括号、引号或末尾逗号。')).toBeVisible()
+    );
+    expect(screen.getByRole('button', { name: '测试连接' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: '保存' })).toBeDisabled();
+
+    fireEvent.change(editor, {
+      target: {
+        value: '{"mcpServers":{"demo":{"command":"node"},"second":{"command":"node"}}}'
+      }
+    });
+    await waitFor(() =>
+      expect(
+        screen.getByText('编辑现有 MCP 服务时，JSON 中只能包含一个服务配置。')
+      ).toBeVisible()
+    );
     expect(screen.getByRole('button', { name: '保存' })).toBeDisabled();
   });
 

@@ -80,11 +80,12 @@ export function missingLabel(
     return '凭据不可用';
   }
   if (value.startsWith('resource:')) {
+    const list: readonly MissingResourceLookup[] = Array.isArray(resources) ? resources : [];
     const rest = value.slice('resource:'.length);
     const separator = rest.indexOf(':');
     const resourceId = separator >= 0 ? rest.slice(0, separator) : rest;
     const detail = separator >= 0 ? rest.slice(separator + 1) : '';
-    const name = resources
+    const name = list
       .find((resource) => resource.resourceId === resourceId)
       ?.name.trim();
     const detailLabel = RESOURCE_MISSING_LABELS[detail] ?? '';

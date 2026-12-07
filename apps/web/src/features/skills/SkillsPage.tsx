@@ -205,6 +205,7 @@ export function SkillsPage({
     setNotice(null);
     const failures: string[] = [];
     const archivedIds: string[] = [];
+    let unmountFailure: string | null = null;
     for (const skill of selectedSkills) {
       try {
         await chatApi.archiveResource(skill.resourceId, skill.revision);
@@ -221,17 +222,23 @@ export function SkillsPage({
       try {
         await unmountResourcesFromRoles(archivedIds, roles);
       } catch (unmountError) {
-        failures.push(
-          `解除智能体挂载失败：${
-            unmountError instanceof Error ? unmountError.message : String(unmountError)
-          }`
-        );
+        unmountFailure =
+          unmountError instanceof Error ? unmountError.message : String(unmountError);
       }
     }
     setBatchBusy(false);
     setSelected(new Set());
-    if (failures.length > 0) setActionError(`部分技能归档失败。${failures.join('；')}`);
-    else setNotice(`已归档 ${selectedSkills.length} 个技能。`);
+    if (failures.length > 0) {
+      setActionError(
+        `部分技能归档失败（${failures.length} 项）。${failures.join('；')}${
+          unmountFailure === null ? '' : `；解除智能体挂载失败：${unmountFailure}`
+        }`
+      );
+    } else if (unmountFailure !== null) {
+      setActionError(`技能已归档，但解除智能体挂载未完全成功：${unmountFailure}`);
+    } else {
+      setNotice(`已归档 ${selectedSkills.length} 个技能。`);
+    }
     onChanged();
   };
 

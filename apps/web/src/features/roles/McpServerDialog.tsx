@@ -274,13 +274,28 @@ function jsonErrorMessage(error: unknown): string {
     return 'JSON 语法不正确，请检查括号、引号或末尾逗号。';
   }
   if (
+    lower.includes('must contain at least one mcp server') ||
     lower.includes('no mcpservers') ||
     lower.includes('top-level server mapping')
   ) {
     return 'mcpServers 中至少需要包含一个服务配置。';
   }
-  if (lower.includes('must be an object')) {
+  if (lower.includes('mcp json must be an object')) {
     return 'JSON 顶层必须是对象，例如 {"mcpServers": {...}}。';
+  }
+  const serverObject = /^MCP server '(.+)' must be an object$/i.exec(raw);
+  if (serverObject !== null) {
+    return `MCP 服务「${serverObject[1]}」的配置必须是对象。`;
+  }
+  const serverInvalid = /^MCP server '(.+)' is invalid$/i.exec(raw);
+  if (serverInvalid !== null) {
+    return `MCP 服务「${serverInvalid[1]}」配置不完整，请提供有效的 command 或 http url。`;
+  }
+  if (
+    lower.includes('environment must be an object') ||
+    lower.includes('headers must be an object')
+  ) {
+    return '环境变量或请求头配置必须是键值对象。';
   }
   if (lower.includes('non-empty string')) {
     return '请粘贴完整的 MCP JSON 配置。';
@@ -380,7 +395,7 @@ export function McpServerDialog({
   const currentDefinition = useMemo(() => definitionFromForm(form), [form]);
 
   useEffect(() => {
-    if (tab !== 'json' || editing || jsonText.trim() === '') {
+    if (tab !== 'json' || jsonText.trim() === '') {
       previewRequest.current += 1;
       setJsonPreviewBusy(false);
       setJsonPreviewError(null);
@@ -398,6 +413,12 @@ export function McpServerDialog({
         })
         .then((parsed) => {
           if (requestId !== previewRequest.current) return;
+          if (editing && parsed.servers.length !== 1) {
+            setJsonPreview(null);
+            setJsonServers(null);
+            setJsonPreviewError('编辑现有 MCP 服务时，JSON 中只能包含一个服务配置。');
+            return;
+          }
           const servers = parsed.servers.map((server) => ({
             name: server.name,
             definition: server.definition
@@ -442,7 +463,7 @@ export function McpServerDialog({
         ...(name.trim() === '' ? {} : { fallbackName: name.trim() })
       });
       if (editing && parsed.servers.length !== 1) {
-        throw new Error('编辑现有 MCP 时，JSON 中只能包含一个 server。');
+        throw new Error('编辑现有 MCP 服务时，JSON 中只能包含一个服务配置。');
       }
       return parsed.servers.map((server) => ({
         name: server.name,
@@ -668,7 +689,7 @@ export function McpServerDialog({
       });
       if (parsed.servers.length === 0) throw new Error('JSON 中没有可用的 MCP server。');
       if (editing && parsed.servers.length !== 1) {
-        throw new Error('编辑现有 MCP 时，JSON 中只能包含一个 server。');
+        throw new Error('编辑现有 MCP 服务时，JSON 中只能包含一个服务配置。');
       }
       const servers = parsed.servers.map((server) => ({
         name: server.name,
