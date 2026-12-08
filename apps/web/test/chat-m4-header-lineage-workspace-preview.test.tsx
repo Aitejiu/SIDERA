@@ -614,7 +614,8 @@ describe('CHAT-M4 header lineage', () => {
     expect(screen.getAllByText('日常对话').length).toBeGreaterThan(0);
   });
 
-  it('lists subtasks with running state and worktree branch, renames inline, jumps, and closes on Escape', async () => {    const user = userEvent.setup();
+  it('lists subtasks with running state and worktree branch, renames inline, jumps, and closes on Escape', async () => {
+    const user = userEvent.setup();
     renderWorkspace();
     const pill = screen.getByRole('button', { name: /子任务 2/ });
     expect(pill).toHaveTextContent('1 运行中');

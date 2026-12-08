@@ -7740,9 +7740,13 @@
   }
 
   .chat-header__role,
-  .chat-header__sep,
+  .chat-header__sep:not(.chat-header__sep--title),
   .chat-header__git,
   .chat-header__dir-anchor .open-in-app {
+    display: none;
+  }
+
+  .chat-header__breadcrumb:not(:has(.chat-header__parent-link)) .chat-header__sep--title {
     display: none;
   }
 
@@ -10307,10 +10311,12 @@
   .chat-header__subtasks-running { display: none; }
 }
 
-/* CHAT-M4 R2: container-aware lineage header and composer compaction. */
-.chat-workspace-stage {
+/* CHAT-M4 R3: header-only containment and natural composer wrapping. */
+.chat-header {
+  position: relative;
+  z-index: 20;
   container-type: inline-size;
-  container-name: chat-stage;
+  container-name: chat-header;
 }
 
 .chat-header__left,
@@ -10325,17 +10331,21 @@
   gap: 6px;
   min-width: 0;
   flex: 0 1 auto;
+  overflow: hidden;
 }
 
 .chat-header__project {
-  min-width: 48px;
-  max-width: 180px;
-  flex: 1 1 auto;
+  min-width: 0;
+  max-width: 150px;
+  flex: 0 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
-.chat-header__role {
+.chat-header__parent-link {
   min-width: 0;
-  max-width: 120px;
+  max-width: 180px;
   flex: 0 1 auto;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -10344,37 +10354,68 @@
 
 .chat-header__title {
   min-width: 0;
+  max-width: 240px;
+  flex: 0 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.chat-header__git-branch {
+  display: inline-block;
+  max-width: 112px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  vertical-align: bottom;
 }
 
 .chat-header__breadcrumb > .chat-header__sep {
   flex: 0 0 auto;
 }
 
-@container chat-stage (max-width: 660px) {
-  .chat-header__left {
-    gap: 4px;
-  }
+.composer__footer {
+  flex-wrap: wrap;
+  row-gap: 6px;
+}
 
-  .chat-header__project-group {
-    gap: 4px;
-  }
+.composer__left {
+  flex-wrap: wrap;
+  flex: 1 1 auto;
+  min-width: 0;
+}
 
-  .chat-header__project {
-    min-width: 44px;
-    max-width: 96px;
-  }
+.composer__actions {
+  margin-left: auto;
+}
 
+@container chat-header (max-width: 1080px) {
   .chat-header__role,
   .chat-header__sep--role {
     display: none;
   }
 
-  .chat-header__title {
-    max-width: 160px;
+  .chat-header__dir-btn > span,
+  .chat-terminal-trigger > span,
+  .chat-header .open-in-app__label {
+    display: none;
   }
 
-  .chat-header__subtasks-running {
+  .chat-header__actions {
+    gap: 3px;
+    flex-wrap: nowrap;
+  }
+}
+
+@container chat-header (max-width: 700px) {
+  .chat-header__git,
+  .chat-header__subtasks-running,
+  .chat-header .open-in-app--header {
     display: none;
+  }
+
+  .chat-header__title {
+    max-width: 160px;
   }
 
   .chat-header__subtasks-btn {
@@ -10383,69 +10424,18 @@
     text-overflow: ellipsis;
     padding: 0 7px;
   }
-
-  .chat-header .open-in-app__label,
-  .chat-terminal-trigger > span,
-  .chat-header__dir-btn > span {
-    display: none;
-  }
-
-  .chat-header__actions {
-    gap: 3px;
-    flex-wrap: nowrap;
-  }
-
-  .composer__footer {
-    flex-wrap: wrap;
-    row-gap: 6px;
-  }
-
-  .composer__left {
-    flex-wrap: wrap;
-    width: 100%;
-  }
-
-  .composer__actions {
-    margin-left: auto;
-  }
 }
 
-@container chat-stage (max-width: 560px) {
+@container chat-header (max-width: 480px) {
   .chat-header__brand,
   .chat-header__sidebar-toggle,
-  .chat-header__git,
-  .chat-header .open-in-app--header {
-    display: none;
-  }
-
-  .chat-header__project {
-    min-width: 44px;
-    max-width: 72px;
-  }
-
-  .chat-header__title {
-    max-width: 120px;
-  }
-
-  .chat-header__subtasks-btn {
-    max-width: 96px;
-  }
-}
-
-@container chat-stage (max-width: 460px) {
-  .chat-header__project-group {
-    display: none;
-  }
-
-  .chat-header__sep--parent {
+  .chat-header__project-group,
+  .chat-header__sep--parent,
+  .chat-header__subtasks-label {
     display: none;
   }
 
   .chat-header__breadcrumb:not(:has(.chat-header__parent-link)) .chat-header__sep--title {
-    display: none;
-  }
-
-  .chat-header__subtasks-label {
     display: none;
   }
 
