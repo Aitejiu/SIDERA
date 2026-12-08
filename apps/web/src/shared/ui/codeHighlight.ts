@@ -106,10 +106,6 @@ function scan(source: string, language: string): CodeToken[] {
   const lang = normalizeLanguage(language);
   const keywords = KEYWORDS[lang] ?? KEYWORDS.typescript!;
   let index = 0;
-  const lineStart = (position: number) => {
-    const newline = source.lastIndexOf('\n', position - 1);
-    return newline < 0 ? 0 : newline + 1;
-  };
 
   if (lang === 'diff') {
     let start = 0;
@@ -148,11 +144,9 @@ function scan(source: string, language: string): CodeToken[] {
       continue;
     }
 
-    const linePrefix = source.slice(lineStart(index), index);
-
     if (
       (lang === 'python' || lang === 'bash' || lang === 'yaml' || lang === 'toml') &&
-      char === '#' && !linePrefix.trimStart().startsWith('#!')
+      char === '#'
     ) {
       const end = source.indexOf('\n', index);
       const stop = end < 0 ? source.length : end;

@@ -12,6 +12,7 @@ export interface StickToBottomOptions {
 
 export interface StickToBottomResult {
   readonly scrollRef: React.RefObject<HTMLDivElement | null>;
+  readonly contentRef: React.RefObject<HTMLDivElement | null>;
   readonly isStuck: boolean;
   readonly showJump: boolean;
   readonly jump: () => void;
@@ -24,6 +25,7 @@ export function useStickToBottom({
   onJumpChange
 }: StickToBottomOptions): StickToBottomResult {
   const scrollRef = useRef<HTMLDivElement>(null);
+  const contentRef = useRef<HTMLDivElement>(null);
   const stickRef = useRef(true);
   const restoredRef = useRef(false);
   const pendingRestoreRef = useRef<{ top: number; stick: boolean } | null>(null);
@@ -161,7 +163,7 @@ export function useStickToBottom({
     };
     const observer = new ResizeObserver(maintain);
     observer.observe(element);
-    const content = element.firstElementChild;
+    const content = contentRef.current ?? element.firstElementChild;
     if (content instanceof Element) observer.observe(content);
     return () => observer.disconnect();
   }, [scrollToBottom]);
@@ -178,6 +180,7 @@ export function useStickToBottom({
 
   return {
     scrollRef,
+    contentRef,
     isStuck,
     showJump,
     jump,

@@ -1521,7 +1521,7 @@ function ChatMessages({
   const contentVersion = `${turns.length}:${lastTurn?.input.updatedAt ?? ''}:${
     lastTurn?.assistant?.text.length ?? 0
   }`;
-  const { scrollRef, showJump, jump, handleScroll } = useStickToBottom({
+  const { scrollRef, contentRef, showJump, jump, handleScroll } = useStickToBottom({
     chatId,
     contentVersion
   });
@@ -1610,6 +1610,7 @@ function ChatMessages({
         onJump={jumpToTurn}
       />
       <div className="messages" ref={scrollRef} onScroll={handleMessagesScroll}>
+        <div className="messages__content" ref={contentRef}>
         {turns.length === 0 &&
         localCommandCount === 0 &&
         contextBoundaryPlacement.count === 0 &&
@@ -2245,6 +2246,7 @@ function ChatMessages({
               )}
           </div>
         ) : null}
+        </div>
       </div>
       {showJump ? (
         <button type="button" className="jump-latest" aria-label="回到底部" onClick={jump}>

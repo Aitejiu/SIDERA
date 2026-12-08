@@ -205,6 +205,7 @@ function FlowSvg({ diagram }: { readonly diagram: Extract<Diagram, { kind: 'flow
   const height = vertical
     ? Math.max(180, (maxLayer + 1) * 120 + 40)
     : Math.max(160, maxRows * 100 + 80);
+  const nodeById = new Map(diagram.nodes.map((node) => [node.id, node]));
   const positions = new Map<string, { x: number; y: number }>();
   for (const [layerIndex, list] of byLayer) {
     list.forEach((node, row) => {
@@ -213,7 +214,7 @@ function FlowSvg({ diagram }: { readonly diagram: Extract<Diagram, { kind: 'flow
       positions.set(
         node.id,
         vertical
-          ? { x: width / 2 + (row - (maxRows - 1) / 2) * 170, y: 80 + layerIndex * 120 }
+          ? { x: width / 2 + (row - (list.length - 1) / 2) * 170, y: 80 + layerIndex * 120 }
           : { x: 110 + layerPosition * 200, y: 80 + row * 100 }
       );
     });
@@ -237,9 +238,11 @@ function FlowSvg({ diagram }: { readonly diagram: Extract<Diagram, { kind: 'flow
         const to = positions.get(edge.to);
         if (from === undefined || to === undefined) return null;
         const x1 = vertical ? from.x : to.x >= from.x ? from.x + 66 : from.x - 66;
-        const y1 = vertical ? (to.y >= from.y ? from.y + 24 : from.y - 24) : from.y;
+        const fromOffset = nodeById.get(edge.from)?.shape === 'diamond' ? 32 : 24;
+        const toOffset = nodeById.get(edge.to)?.shape === 'diamond' ? 32 : 24;
+        const y1 = vertical ? (to.y >= from.y ? from.y + fromOffset : from.y - fromOffset) : from.y;
         const x2 = vertical ? to.x : to.x >= from.x ? to.x - 66 : to.x + 66;
-        const y2 = vertical ? (to.y >= from.y ? to.y - 24 : to.y + 24) : to.y;
+        const y2 = vertical ? (to.y >= from.y ? to.y - toOffset : to.y + toOffset) : to.y;
         return (
           <g key={`${edge.from}-${edge.to}-${index}`}>
             <line

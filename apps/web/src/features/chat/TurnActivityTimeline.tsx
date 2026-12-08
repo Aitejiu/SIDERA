@@ -147,7 +147,10 @@ function StepRow({
     return value.startsWith(`${root}/`) ? value.slice(root.length + 1) : value;
   };
   const fileTarget =
-    (step.category === 'read' || step.category === 'edit') && step.detailTarget !== null
+    (step.category === 'read' || step.category === 'edit') &&
+    step.detailTarget !== null &&
+    chatDirectory !== undefined &&
+    chatDirectory.trim() !== ''
       ? parseWorkspaceFileReference(stripDirectory(step.detailTarget), chatDirectory)
       : null;
   useEffect(() => {

@@ -1055,3 +1055,75 @@ describe('CHAT-M3 R2 repairs', () => {
     expect(onSend.mock.calls[0]![0]).toContain('[Skill: tdd]');
   });
 });
+
+describe('CHAT-M3 R3 repairs', () => {
+  it('observes the stable messages content wrapper and only follows when stuck', async () => {
+    const observers: Array<{ callback: () => void; targets: Element[] }> = [];
+    class MockResizeObserver {
+      private readonly entry: { callback: () => void; targets: Element[] };
+      constructor(callback: () => void) {
+        this.entry = { callback, targets: [] };
+        observers.push(this.entry);
+      }
+      observe(target: Element) {
+        this.entry.targets.push(target);
+      }
+      disconnect() {}
+      unobserve() {}
+    }
+    vi.stubGlobal('ResizeObserver', MockResizeObserver);
+    data.inputs = [seedTurn('初始消息', 1)];
+    renderWorkspace();
+    const messages = document.querySelector('.messages') as HTMLDivElement;
+    expect(document.querySelector('.messages__content')).toBeInTheDocument();
+    Object.defineProperty(messages, 'clientHeight', { configurable: true, value: 300 });
+    let scrollHeight = 1200;
+    Object.defineProperty(messages, 'scrollHeight', {
+      configurable: true,
+      get: () => scrollHeight
+    });
+    messages.scrollTop = 1200;
+    fireEvent.scroll(messages);
+    messages.scrollTop = 900;
+    scrollHeight = 1500;
+    const content = document.querySelector('.messages__content')!;
+    const contentObserver = observers.find((observer) =>
+      observer.targets.includes(content)
+    );
+    expect(contentObserver).toBeDefined();
+    contentObserver!.callback();
+    expect(messages.scrollTop).toBe(1500);
+
+    fireEvent.wheel(messages, { deltaY: -10 });
+    messages.scrollTop = 100;
+    scrollHeight = 2200;
+    contentObserver!.callback();
+    expect(messages.scrollTop).toBe(100);
+    vi.unstubAllGlobals();
+  });
+
+  it('keeps large single-line JSON linear and preserves bash shebang/comments', () => {
+    const fields = Array.from({ length: 5000 }, (_, index) => `"key${index}":${index}`);
+    const big = `{${fields.join(',')}}`;
+    const started = performance.now();
+    const tokens = highlightCode(big, 'json');
+    const elapsed = performance.now() - started;
+    expect(tokens.map((token) => token.text).join('')).toBe(big);
+    expect(elapsed).toBeLessThan(50);
+    const bash = highlightCode('#!/usr/bin/env bash\n# comment\necho hi', 'bash');
+    expect(bash[0]).toMatchObject({ kind: 'comment', text: '#!/usr/bin/env bash' });
+    expect(bash.some((token) => token.kind === 'comment' && token.text === '# comment')).toBe(true);
+  });
+
+  it('clears an existing skill pill when editing and resending a normal history message', async () => {
+    const user = userEvent.setup();
+    updateChatDraft(baseChat.chatId, '旧草稿', [], 0, undefined, 'tdd');
+    data.inputs = [seedTurn('普通历史消息', 1)];
+    renderWorkspace();
+    await user.click(screen.getByRole('button', { name: '编辑并重发' }));
+    expect(loadChatDraft(baseChat.chatId).activeSkill).toBeUndefined();
+    expect(screen.getByRole('textbox', { name: `给 ${role.name} 发消息` })).toHaveValue(
+      '普通历史消息'
+    );
+  });
+});

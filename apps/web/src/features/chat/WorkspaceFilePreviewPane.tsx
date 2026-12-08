@@ -3,7 +3,7 @@ import { ArrowLeft, ExternalLink, Image as ImageIcon, LoaderCircle, Plus } from 
 
 import { chatApi } from '../../shared/api/client.js';
 import { highlightCode } from '../../shared/ui/codeHighlight.js';
-import type { WorkspaceFileTarget } from './MarkdownFileLink.js';
+import { fileLabel, type WorkspaceFileTarget } from './MarkdownFileLink.js';
 import { workspaceImageUrl } from './ZoomableImage.js';
 
 export interface WorkspaceFilePreviewPaneProps {
@@ -105,9 +105,8 @@ export function WorkspaceFilePreviewPane({
           <ArrowLeft size={13} aria-hidden="true" />
           返回文件树
         </button>
-        <code className="workspace-file-preview__path" title={target.relativePath}>
-          {target.relativePath}
-          {target.lineStart === undefined ? '' : `:${target.lineStart}-${target.lineEnd}`}
+        <code className="workspace-file-preview__path" title={fileLabel(target)}>
+          {fileLabel(target)}
         </code>
         <div className="workspace-file-preview__actions">
           <button
