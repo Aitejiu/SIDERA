@@ -61,11 +61,20 @@ export function WorkspaceFilePreviewPane({
     return () => controller.abort();
   }, [chatId, isImage, target.relativePath]);
 
-  const lines = useMemo(
-    () => (state.status === 'ready' && !isImage ? state.content.split('\n') : []),
-    [isImage, state]
-  );
   const language = languageForPath(target.relativePath);
+  const lineTokens = useMemo(() => {
+    if (state.status !== 'ready' || isImage) return [] as Array<Array<{ kind: string; text: string }>>;
+    const tokens = highlightCode(state.content, language);
+    const rows: Array<Array<{ kind: string; text: string }>> = [[]];
+    for (const token of tokens) {
+      const parts = token.text.split('\n');
+      parts.forEach((part, index) => {
+        if (index > 0) rows.push([]);
+        if (part !== '') rows[rows.length - 1]!.push({ kind: token.kind, text: part });
+      });
+    }
+    return rows;
+  }, [isImage, language, state]);
 
   useEffect(() => {
     if (target.lineStart === undefined) return;
@@ -150,13 +159,12 @@ export function WorkspaceFilePreviewPane({
         </div>
       ) : (
         <div className="workspace-file-preview__code" role="region" aria-label="文件源码">
-          {lines.map((line, index) => {
+          {lineTokens.map((tokens, index) => {
             const lineNumber = index + 1;
             const highlighted =
               target.lineStart !== undefined &&
               lineNumber >= target.lineStart &&
               lineNumber <= (target.lineEnd ?? target.lineStart);
-            const tokens = highlightCode(line, language);
             return (
               <div
                 key={lineNumber}
@@ -177,7 +185,7 @@ export function WorkspaceFilePreviewPane({
                       {token.text}
                     </span>
                   ))}
-                  {line === '' ? '\u00A0' : null}
+                  {tokens.length === 0 ? '\u00A0' : null}
                 </code>
               </div>
             );

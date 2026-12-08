@@ -1,5 +1,5 @@
-import { useMemo, useState } from 'react';
-import { FileCode2, GitFork } from 'lucide-react';
+import { useId, useMemo, useState } from 'react';
+import { GitFork } from 'lucide-react';
 
 import { ChatCopyButton } from './ChatCopyButton.js';
 import { highlightCode } from '../../shared/ui/codeHighlight.js';
@@ -29,8 +29,15 @@ interface SequenceMessage {
   readonly kind: 'solid' | 'dashed';
 }
 
+type FlowDirection = 'TD' | 'TB' | 'LR' | 'RL';
+
 type Diagram =
-  | { readonly kind: 'flow'; readonly nodes: readonly FlowNode[]; readonly edges: readonly FlowEdge[] }
+  | {
+      readonly kind: 'flow';
+      readonly direction: FlowDirection;
+      readonly nodes: readonly FlowNode[];
+      readonly edges: readonly FlowEdge[];
+    }
   | {
       readonly kind: 'sequence';
       readonly participants: readonly SequenceParticipant[];
@@ -68,7 +75,9 @@ function parseFlow(source: string): Diagram | null {
     .map((line) => line.trim())
     .filter((line) => line !== '' && !line.startsWith('%%'));
   if (lines.length === 0) return null;
-  if (!/^(?:flowchart|graph)\b/.test(lines[0]!)) return null;
+  const header = /^(?:flowchart|graph)\b\s*(TD|TB|LR|RL)?/.exec(lines[0]!);
+  if (header === null) return null;
+  const direction = (header[1] ?? 'TD') as FlowDirection;
   for (const line of lines.slice(1)) {
     if (/^(?:subgraph|end|classDef|class|style|linkStyle|click)\b/.test(line)) {
       if (/^(?:subgraph|end)\b/.test(line)) return null;
@@ -106,7 +115,7 @@ function parseFlow(source: string): Diagram | null {
     });
   }
   if (nodes.size === 0) return null;
-  return { kind: 'flow', nodes: [...nodes.values()], edges };
+  return { kind: 'flow', direction, nodes: [...nodes.values()], edges };
 }
 
 function parseSequence(source: string): Diagram | null {
@@ -180,6 +189,7 @@ function flowLayers(diagram: Extract<Diagram, { kind: 'flow' }>): Map<string, nu
 }
 
 function FlowSvg({ diagram }: { readonly diagram: Extract<Diagram, { kind: 'flow' }> }) {
+  const markerId = useId().replace(/:/g, '');
   const layers = flowLayers(diagram);
   const byLayer = new Map<number, FlowNode[]>();
   for (const node of diagram.nodes) {
@@ -188,18 +198,26 @@ function FlowSvg({ diagram }: { readonly diagram: Extract<Diagram, { kind: 'flow
   }
   const maxLayer = Math.max(...byLayer.keys());
   const maxRows = Math.max(...[...byLayer.values()].map((items) => items.length));
-  const width = Math.max(360, (maxLayer + 1) * 200);
-  const height = Math.max(160, maxRows * 100 + 80);
+  const vertical = diagram.direction === 'TD' || diagram.direction === 'TB';
+  const width = vertical
+    ? Math.max(360, (maxRows + 1) * 170)
+    : Math.max(360, (maxLayer + 1) * 200);
+  const height = vertical
+    ? Math.max(180, (maxLayer + 1) * 120 + 40)
+    : Math.max(160, maxRows * 100 + 80);
   const positions = new Map<string, { x: number; y: number }>();
   for (const [layerIndex, list] of byLayer) {
     list.forEach((node, row) => {
-      positions.set(node.id, {
-        x: 100 + layerIndex * 200,
-        y: 70 + row * 100
-      });
+      const layerPosition =
+        diagram.direction === 'RL' ? maxLayer - layerIndex : layerIndex;
+      positions.set(
+        node.id,
+        vertical
+          ? { x: width / 2 + (row - (maxRows - 1) / 2) * 170, y: 80 + layerIndex * 120 }
+          : { x: 110 + layerPosition * 200, y: 80 + row * 100 }
+      );
     });
   }
-  const markerId = 'mermaid-arrow';
   return (
     <svg
       className="mermaid-svg"
@@ -207,6 +225,7 @@ function FlowSvg({ diagram }: { readonly diagram: Extract<Diagram, { kind: 'flow
       role="img"
       aria-label="Mermaid 图表"
       preserveAspectRatio="xMidYMid meet"
+      data-direction={diagram.direction}
     >
       <defs>
         <marker id={markerId} markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto">
@@ -217,10 +236,10 @@ function FlowSvg({ diagram }: { readonly diagram: Extract<Diagram, { kind: 'flow
         const from = positions.get(edge.from);
         const to = positions.get(edge.to);
         if (from === undefined || to === undefined) return null;
-        const x1 = from.x + 62;
-        const y1 = from.y;
-        const x2 = to.x - 62;
-        const y2 = to.y;
+        const x1 = vertical ? from.x : to.x >= from.x ? from.x + 66 : from.x - 66;
+        const y1 = vertical ? (to.y >= from.y ? from.y + 24 : from.y - 24) : from.y;
+        const x2 = vertical ? to.x : to.x >= from.x ? to.x - 66 : to.x + 66;
+        const y2 = vertical ? (to.y >= from.y ? to.y - 24 : to.y + 24) : to.y;
         return (
           <g key={`${edge.from}-${edge.to}-${index}`}>
             <line
@@ -246,7 +265,7 @@ function FlowSvg({ diagram }: { readonly diagram: Extract<Diagram, { kind: 'flow
           'data-shape': node.shape
         } as const;
         return (
-          <g key={node.id}>
+          <g key={node.id} data-node-id={node.id}>
             {node.shape === 'diamond' ? (
               <polygon
                 {...common}
@@ -279,6 +298,7 @@ function SequenceSvg({
 }: {
   readonly diagram: Extract<Diagram, { kind: 'sequence' }>;
 }) {
+  const markerId = useId().replace(/:/g, '');
   const width = Math.max(360, diagram.participants.length * 170 + 60);
   const height = Math.max(180, diagram.messages.length * 58 + 100);
   const xById = new Map<string, number>();
@@ -294,7 +314,7 @@ function SequenceSvg({
       preserveAspectRatio="xMidYMid meet"
     >
       <defs>
-        <marker id="mermaid-arrow-seq" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto">
+        <marker id={markerId} markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto">
           <path d="M0,0 L8,4 L0,8 Z" className="mermaid-svg__arrow" />
         </marker>
       </defs>
@@ -322,7 +342,7 @@ function SequenceSvg({
               x2={to}
               y2={y}
               className={`mermaid-svg__edge mermaid-svg__edge--${message.kind}`}
-              markerEnd="url(#mermaid-arrow-seq)"
+              markerEnd={`url(#${markerId})`}
             />
             <text x={(from + to) / 2} y={y - 7} textAnchor="middle" className="mermaid-svg__edge-label">
               {message.label}

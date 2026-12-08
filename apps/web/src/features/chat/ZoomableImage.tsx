@@ -11,7 +11,7 @@ export function workspaceImageTarget(
   chatDirectory?: string
 ): WorkspaceFileTarget | null {
   if (src === undefined || src === '') return null;
-  const target = parseWorkspaceFileReference(src, chatDirectory);
+  const target = parseWorkspaceFileReference(src, chatDirectory, true);
   if (target === null || !IMAGE_EXTENSIONS.test(target.relativePath)) return null;
   return target;
 }
@@ -55,8 +55,19 @@ export function ZoomableImage({ src, alt, chatId, chatDirectory }: ZoomableImage
     };
   }, [open]);
 
-  if (target === null || chatId === undefined) return null;
+  if (
+    target === null ||
+    chatId === undefined ||
+    chatDirectory === undefined ||
+    chatDirectory.trim() === ''
+  ) {
+    return null;
+  }
   const url = workspaceImageUrl(chatId, target.relativePath);
+  const closeLightbox = () => {
+    setOpen(false);
+    onReturnFocusRef.current();
+  };
 
   return (
     <span className="chat-image-wrap">
@@ -77,7 +88,7 @@ export function ZoomableImage({ src, alt, chatId, chatDirectory }: ZoomableImage
           className="chat-image-lightbox"
           role="presentation"
           onMouseDown={(event) => {
-            if (event.target === event.currentTarget) setOpen(false);
+            if (event.target === event.currentTarget) closeLightbox();
           }}
         >
           <section
@@ -112,7 +123,7 @@ export function ZoomableImage({ src, alt, chatId, chatDirectory }: ZoomableImage
                 type="button"
                 className="icon-button"
                 aria-label="关闭图片预览"
-                onClick={() => setOpen(false)}
+                onClick={closeLightbox}
               >
                 <X size={16} aria-hidden="true" />
               </button>

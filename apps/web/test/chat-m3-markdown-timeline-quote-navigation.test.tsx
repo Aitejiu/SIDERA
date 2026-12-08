@@ -15,6 +15,7 @@ import type {
   RuntimeInstallation
 } from '../src/features/chat/types.js';
 import { ChatMarkdown } from '../src/features/chat/ChatMarkdown.js';
+import { ChatComposer } from '../src/features/chat/ChatComposer.js';
 import { ChatWorkspace } from '../src/features/chat/ChatWorkspace.js';
 import { MermaidBlock } from '../src/features/chat/MermaidBlock.js';
 import { ZoomableImage } from '../src/features/chat/ZoomableImage.js';
@@ -28,7 +29,7 @@ import {
   highlightCode
 } from '../src/shared/ui/codeHighlight.js';
 import { markChatVisited } from '../src/features/chat/unreadState.js';
-import { loadChatDraft } from '../src/features/chat/draft.js';
+import { loadChatDraft, updateChatDraft } from '../src/features/chat/draft.js';
 import { clearChatDraft } from '../src/features/chat/draft.js';
 import { clearRoleSwitchIntents } from '../src/features/chat/roleSwitchIntent.js';
 import { clearPendingSubmissions } from '../src/features/chat/pendingSubmissions.js';
@@ -151,6 +152,16 @@ function inputView(overrides: Partial<ChatInput> = {}): ChatInput {
   };
 }
 
+function seedTurn(text: string, order: number, updatedAt = at) {
+  return inputView({
+    inputId: `input-${order}`,
+    text,
+    queueOrder: order,
+    updatedAt,
+    executionId: `exec-${order}`
+  });
+}
+
 function renderWorkspace() {
   return render(
     <ChatWorkspace
@@ -164,6 +175,32 @@ function renderWorkspace() {
       onStartNewChat={vi.fn()}
     />
   );
+}
+
+function composerProps(overrides: Record<string, unknown> = {}) {
+  return {
+    value: '',
+    onChange: vi.fn(),
+    projectRefs: [],
+    onProjectRefsChange: vi.fn(),
+    projectContext: { authorized: true },
+    draftUnsaved: false,
+    attachments: [],
+    onFiles: vi.fn(),
+    onRemoveAttachment: vi.fn(),
+    onCheckAttachment: vi.fn(),
+    onRetryAttachment: vi.fn(),
+    onSend: vi.fn(async () => true),
+    onStop: vi.fn(async () => undefined),
+    sending: false,
+    stopping: false,
+    running: false,
+    disabled: false,
+    error: null,
+    blockedReason: null,
+    roleName: role.name,
+    ...overrides
+  };
 }
 
 beforeEach(() => {
@@ -654,6 +691,7 @@ describe('CHAT-M3 message fold, actions, quote, unread, minimap and find', () =>
 
   it('opens the workspace file preview from a markdown file chip and highlights the line', async () => {
     const user = userEvent.setup();
+    data.chat = { ...baseChat, directory: '/repo' };
     data.inputs = [seedTurn('请查看文件', 1)];
     data.records = [
       {
@@ -682,6 +720,10 @@ describe('CHAT-M3 message fold, actions, quote, unread, minimap and find', () =>
     const pane = await screen.findByRole('region', { name: '工作区文件预览' });
     expect(pane).toHaveTextContent('export default count');
     expect(document.querySelector('[data-line="2"]')).toHaveClass('is-highlighted-line');
+    await user.click(screen.getByRole('tab', { name: /Git 变更/ }));
+    await waitFor(() =>
+      expect(screen.queryByRole('region', { name: '工作区文件预览' })).not.toBeInTheDocument()
+    );
   });
 
   it('parses file:// links only inside the chat directory', () => {
@@ -694,6 +736,48 @@ describe('CHAT-M3 message fold, actions, quote, unread, minimap and find', () =>
     );
     expect(screen.getByRole('button', { name: /src\/app\.ts:10-20/ })).toBeVisible();
     expect(screen.queryByRole('button', { name: /tmp\/a\.ts/ })).not.toBeInTheDocument();
+  });
+
+  it('shows the quote toolbar in the second and later assistant turns', async () => {
+    const user = userEvent.setup();
+    data.inputs = [1, 2, 3].map((order) => seedTurn(`第 ${order} 个问题`, order));
+    data.records = [1, 2, 3].flatMap((order) => [
+      {
+        chatId: baseChat.chatId,
+        sequence: order * 2 - 1,
+        kind: 'reply.delta',
+        executionId: `exec-${order}`,
+        data: {
+          delta: `第 ${order} 轮助手回复文本`,
+          assistantMessageId: `m${order}`
+        },
+        createdAt: at
+      },
+      {
+        chatId: baseChat.chatId,
+        sequence: order * 2,
+        kind: 'terminal',
+        executionId: `exec-${order}`,
+        data: { outcome: 'succeeded' },
+        createdAt: at
+      }
+    ]);
+    renderWorkspace();
+    const markdowns = document.querySelectorAll('.turn--assistant .chat-markdown p');
+    const second = markdowns[1]!;
+    const range = document.createRange();
+    range.selectNodeContents(second);
+    const selection = window.getSelection()!;
+    selection.removeAllRanges();
+    selection.addRange(range);
+    fireEvent.mouseUp(second);
+    expect(
+      await screen.findByRole('button', { name: '引用选中内容追问' })
+    ).toBeVisible();
+    await user.click(screen.getByRole('button', { name: '引用选中内容追问' }));
+    expect(screen.getByRole('group', { name: '引用内容' })).toHaveTextContent(
+      '第 2 轮助手回复文本'
+    );
   });
 
   it('renders the unread divider, six-turn minimap and Ctrl+F find bar', async () => {
@@ -727,5 +811,247 @@ describe('CHAT-M3 message fold, actions, quote, unread, minimap and find', () =>
       expect(screen.queryByRole('searchbox', { name: '在当前对话中查找' })).not.toBeInTheDocument()
     );
     expect(document.querySelectorAll('mark.chat-find-mark').length).toBe(0);
+  });
+});
+
+describe('CHAT-M3 R2 repairs', () => {
+  it('does not turn whitespace-bearing commands into file chips or load images without a directory', () => {
+    render(
+      <ChatMarkdown
+        chatId={baseChat.chatId}
+        chatDirectory="/repo"
+        source={'`git diff a/b` `GET /api/chats/:chatId` `rm -rf packages/*/dist`'}
+      />
+    );
+    expect(screen.queryByRole('button', { name: /git diff/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /GET/ })).not.toBeInTheDocument();
+    cleanup();
+
+    render(
+      <ChatMarkdown
+        chatId={baseChat.chatId}
+        source={'![pic](assets/logo.png) `src/app.ts`'}
+      />
+    );
+    expect(screen.queryByRole('img')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /src\/app\.ts/ })).not.toBeInTheDocument();
+  });
+
+  it('accepts root workspace images and closes the lightbox from every path', async () => {
+    const user = userEvent.setup();
+    const { unmount } = render(
+      <ZoomableImage src="logo.png" alt="logo" chatId={baseChat.chatId} chatDirectory="/repo" />
+    );
+    const trigger = screen.getByRole('button', { name: '放大图片 logo.png' });
+    await user.click(trigger);
+    await user.click(screen.getByRole('button', { name: '关闭图片预览' }));
+    expect(screen.queryByRole('dialog', { name: '图片预览 logo.png' })).not.toBeInTheDocument();
+    expect(document.activeElement).toBe(trigger);
+    unmount();
+  });
+
+  it('parses absolute tool paths inside chatDirectory for 查看文件', async () => {
+    const user = userEvent.setup();
+    const onOpen = vi.fn();
+    const trace: ExecutionTrace = {
+      executionId: 'exec-abs',
+      items: [
+        {
+          kind: 'tool',
+          tool: {
+            key: 'abs',
+            executionId: 'exec-abs',
+            toolCallId: 'abs',
+            assistantMessageId: null,
+            identity: 'exact',
+            name: 'read_file',
+            status: 'completed',
+            ok: true,
+            input: {
+              state: 'available',
+              format: 'json',
+              text: '{"file_path":"/repo/src/app.ts"}',
+              reason: null
+            },
+            output: { state: 'missing', format: 'text', text: null, reason: null },
+            error: { state: 'missing', format: 'text', text: null, reason: null },
+            fragments: [],
+            firstSequence: 1,
+            lastSequence: 2,
+            startMissing: false,
+            resultMissing: false
+          }
+        }
+      ],
+      events: [],
+      tools: [],
+      usage: null,
+      terminalOutcome: null,
+      hasGap: false,
+      hasUnknown: false,
+      recordCount: 1
+    };
+    trace.tools = trace.items.map((item) => (item.kind === 'tool' ? item.tool : item));
+    render(
+      <TurnActivityTimeline
+        trace={trace}
+        reasoning=""
+        isRunning={false}
+        hasReplyText
+        autoExpandFailed
+        chatDirectory="/repo"
+        onOpenWorkspaceFile={onOpen}
+      />
+    );
+    await user.click(document.querySelector('.turn-activity__trigger') as HTMLElement);
+    await user.click(screen.getByRole('button', { name: '查看文件 src/app.ts' }));
+    expect(onOpen).toHaveBeenCalledWith({ relativePath: 'src/app.ts' });
+  });
+
+  it('supports TD/TB/LR/RL Mermaid layout directions', () => {
+    const { container, rerender } = render(
+      <MermaidBlock source={'flowchart TD\nA[开始] --> B[结束]'} />
+    );
+    const node = (id: string) =>
+      container.querySelector(`[data-node-id="${id}"] rect`) as SVGRectElement;
+    expect(Number(node('B').getAttribute('y'))).toBeGreaterThan(
+      Number(node('A').getAttribute('y'))
+    );
+    rerender(<MermaidBlock source={'flowchart LR\nA[开始] --> B[结束]'} />);
+    expect(Number(node('B').getAttribute('x'))).toBeGreaterThan(
+      Number(node('A').getAttribute('x'))
+    );
+    rerender(<MermaidBlock source={'flowchart RL\nA[开始] --> B[结束]'} />);
+    expect(Number(node('B').getAttribute('x'))).toBeLessThan(
+      Number(node('A').getAttribute('x'))
+    );
+  });
+
+  it('highlights nested markdown directly once and keeps file chips clickable during find', async () => {
+    const user = userEvent.setup();
+    data.chat = { ...baseChat, directory: '/repo' };
+    data.inputs = [seedTurn('请查看', 1)];
+    data.records = [
+      {
+        chatId: baseChat.chatId,
+        sequence: 1,
+        kind: 'reply.delta',
+        executionId: 'exec-1',
+        data: {
+          delta: '> **hello** and `src/app.ts:2`',
+          assistantMessageId: 'm1'
+        },
+        createdAt: at
+      },
+      {
+        chatId: baseChat.chatId,
+        sequence: 2,
+        kind: 'terminal',
+        executionId: 'exec-1',
+        data: { outcome: 'succeeded' },
+        createdAt: at
+      }
+    ];
+    renderWorkspace();
+    fireEvent.keyDown(document, { key: 'f', metaKey: true });
+    const input = await screen.findByRole('searchbox', { name: '在当前对话中查找' });
+    await user.type(input, 'hello');
+    await waitFor(() => expect(screen.getByText(/第 1 \/ 共 1 处/)).toBeVisible());
+    expect(document.querySelectorAll('mark.chat-find-mark').length).toBe(1);
+    await user.clear(input);
+    await user.type(input, 'app');
+    const chip = await screen.findByRole('button', { name: /src\/app\.ts:2/ });
+    expect(chip).toBeVisible();
+    await user.click(chip);
+    expect(await screen.findByRole('region', { name: '工作区文件预览' })).toBeVisible();
+  });
+
+  it('resets the find index when the query changes', async () => {
+    const user = userEvent.setup();
+    data.inputs = [seedTurn('alpha alpha alpha', 1)];
+    renderWorkspace();
+    fireEvent.keyDown(document, { key: 'f', metaKey: true });
+    const input = await screen.findByRole('searchbox', { name: '在当前对话中查找' });
+    await user.type(input, 'alpha');
+    await waitFor(() => expect(screen.getByText(/第 1 \/ 共 3 处/)).toBeVisible());
+    fireEvent.keyDown(input, { key: 'Enter' });
+    fireEvent.keyDown(input, { key: 'Enter' });
+    await waitFor(() => expect(screen.getByText(/第 3 \/ 共 3 处/)).toBeVisible());
+    await user.clear(input);
+    await user.type(input, 'alpha');
+    await waitFor(() => expect(screen.getByText(/第 1 \/ 共 3 处/)).toBeVisible());
+  });
+
+  it('keeps stick-to-bottom released after a small upward wheel even when a scroll event follows', async () => {
+    data.inputs = Array.from({ length: 6 }, (_, index) =>
+      seedTurn(`锁存轮次 ${index + 1}`, index + 1)
+    );
+    renderWorkspace();
+    const messages = document.querySelector('.messages') as HTMLDivElement;
+    Object.defineProperty(messages, 'scrollHeight', { configurable: true, value: 1200 });
+    Object.defineProperty(messages, 'clientHeight', { configurable: true, value: 300 });
+    messages.scrollTop = 890;
+    fireEvent.scroll(messages);
+    fireEvent.wheel(messages, { deltaY: -10 });
+    messages.scrollTop = 880;
+    fireEvent.scroll(messages);
+    expect(await screen.findByRole('button', { name: '回到底部' })).toBeVisible();
+  });
+
+  it('does not attach current draft files to a retry turn', async () => {
+    const user = userEvent.setup();
+    data.inputs = [seedTurn('历史问题', 1)];
+    data.records = [
+      {
+        chatId: baseChat.chatId,
+        sequence: 1,
+        kind: 'terminal',
+        executionId: 'exec-1',
+        data: { outcome: 'succeeded' },
+        createdAt: at
+      }
+    ];
+    updateChatDraft(
+      baseChat.chatId,
+      '',
+      [],
+      0,
+      [
+        {
+          clientUploadId: 'draft-file',
+          filename: 'draft.txt',
+          contentType: 'text/plain',
+          sizeBytes: 3,
+          status: 'uploading'
+        }
+      ]
+    );
+    renderWorkspace();
+    await user.click(screen.getByRole('button', { name: '重试本轮' }));
+    await waitFor(() =>
+      expect(api.submitInput).toHaveBeenCalledWith(
+        baseChat.chatId,
+        expect.not.objectContaining({ attachmentIds: expect.anything() })
+      )
+    );
+  });
+
+  it('keeps quoted text when sending a typed skill invocation', async () => {
+    const user = userEvent.setup();
+    const onSend = vi.fn(async () => true);
+    render(
+      <ChatComposer
+        {...(composerProps({
+          value: '/tdd 请继续',
+          quotedText: '需要保留的引用',
+          mountedSkills: [{ resourceId: 's1', name: 'tdd', description: 'TDD' }],
+          onSend
+        }) as Parameters<typeof ChatComposer>[0])}
+      />
+    );
+    fireEvent.keyDown(screen.getByRole('textbox'), { key: 'Enter', code: 'Enter' });
+    await waitFor(() => expect(onSend).toHaveBeenCalled());
+    expect(onSend.mock.calls[0]![0]).toContain('> 需要保留的引用');
+    expect(onSend.mock.calls[0]![0]).toContain('[Skill: tdd]');
   });
 });

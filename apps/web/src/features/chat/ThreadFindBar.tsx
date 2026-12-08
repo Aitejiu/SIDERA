@@ -61,32 +61,13 @@ export function highlightFindChildren(
 ): ReactNode {
   if (query.trim() === '') return children;
   let counter = 0;
-  const visit = (node: ReactNode): ReactNode => {
-    if (typeof node === 'string') {
-      const key = `${keyPrefix}-${counter}`;
-      counter += 1;
-      return highlightFindString(node, query, key);
-    }
-    if (Array.isArray(node)) return node.map((child) => visit(child));
-    if (isValidElement<{ children?: ReactNode }>(node)) {
-      if (node.type === 'code' || node.type === 'pre') return node;
-      const props = node.props;
-      if (props.children === undefined) return node;
-      return cloneElement(node, {
-        children: Children.map(props.children, (child) => visit(child))
-      });
-    }
-    return node;
-  };
-  return visit(children);
+  return Children.map(children, (child) => {
+    if (typeof child !== 'string') return child;
+    const key = `${keyPrefix}-${counter}`;
+    counter += 1;
+    return highlightFindString(child, query, key);
+  });
 }
-
-function HighlightedText({ text }: { readonly text: string }) {
-  const query = useThreadFindQuery();
-  return <>{highlightFindString(text, query)}</>;
-}
-
-export { HighlightedText };
 
 export interface ThreadFindBarProps {
   readonly open: boolean;
@@ -168,7 +149,10 @@ export function ThreadFindBar({
         placeholder="在对话中查找…"
         value={query}
         spellCheck={false}
-        onChange={(event) => onQueryChange(event.target.value)}
+        onChange={(event) => {
+          setCurrent(0);
+          onQueryChange(event.target.value);
+        }}
         onKeyDown={(event) => {
           if (isComposingKey(event)) return;
           if (event.key === 'Enter') {

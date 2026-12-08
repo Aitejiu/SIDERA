@@ -70,7 +70,6 @@ import {
 import { ChatTrajectoryView } from './ChatTrajectoryView.js';
 import { ChatMarkdown } from './ChatMarkdown.js';
 import type { WorkspaceFileTarget } from './MarkdownFileLink.js';
-import { WorkspaceFilePreviewPane } from './WorkspaceFilePreviewPane.js';
 import { AssistantSelectionToolbar } from './AssistantSelectionToolbar.js';
 import { TimelineMinimap } from './TimelineMinimap.js';
 import {
@@ -1403,14 +1402,19 @@ function UserMessageContent({ input }: { readonly input: ChatInput }) {
   useLayoutEffect(() => {
     const element = wrapRef.current;
     if (element === null) return;
-    if (element.scrollHeight > 200) setMeasuredOverflow(true);
+    const measure = () => {
+      if (element.scrollHeight > 200) setMeasuredOverflow(true);
+    };
+    measure();
+    if (typeof ResizeObserver !== 'function') return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(element);
+    return () => observer.disconnect();
   }, [body]);
 
   const textNode = (
     <p className="user-text">{highlightFindString(body, query, input.inputId)}</p>
   );
-
-  if (parsedSkill === null && !foldable) return textNode;
 
   return (
     <>
@@ -2385,6 +2389,7 @@ function ChatWorkspaceSession({
   useEffect(() => {
     setWorkspaceDrawerOpen(false);
     setWorkspaceTab('tree');
+    setWorkspaceFileTarget(null);
     setTurnDiffReview(null);
     setDirPopoverOpen(false);
     setDirPopoverError(null);
@@ -2435,6 +2440,10 @@ function ChatWorkspaceSession({
   const data = useChatData(chat.chatId, chat, handleChatChanged);
 
   useEffect(() => {
+    setWorkspaceFileTarget(null);
+  }, [data.chat.directory]);
+
+  useEffect(() => {
     if (onFirstUserMessageRef.current === undefined) return;
     const first = data.inputs.find(
       (input) => input.kind === 'message' && input.text.trim() !== ''
@@ -2465,6 +2474,7 @@ function ChatWorkspaceSession({
     useState<WorkspaceFileTarget | null>(null);
   const [trajectoryOpen, setTrajectoryOpen] = useState(false);
   const trajectoryTokenRef = useRef<symbol>(Symbol('raw-trajectory'));
+  const trajectoryCloseRef = useRef<HTMLButtonElement>(null);
   const [draftUnsaved, setDraftUnsaved] = useState(false);
   const [projectContext, setProjectContext] = useState<ChatProjectContext | null>(null);
   const [directorySuggestions, setDirectorySuggestions] = useState<
@@ -2794,9 +2804,11 @@ function ChatWorkspaceSession({
   useEffect(() => {
     if (!trajectoryOpen) return;
     pushOverlay(trajectoryTokenRef.current);
+    trajectoryCloseRef.current?.focus();
     const handleKeyDown = (event: globalThis.KeyboardEvent) => {
       if (event.key !== 'Escape' || !isTopOverlay(trajectoryTokenRef.current)) return;
       event.preventDefault();
+      event.stopPropagation();
       setTrajectoryOpen(false);
       window.requestAnimationFrame(() => menuTriggerRef.current?.focus());
     };
@@ -3465,6 +3477,7 @@ function ChatWorkspaceSession({
   }, []);
 
   const openWorkspacePanelTab = useCallback((tab: WorkspaceDrawerTab) => {
+    setWorkspaceFileTarget(null);
     setWorkspaceTab(tab);
     setWorkspaceDrawerOpen(true);
   }, []);
@@ -5324,6 +5337,9 @@ function ChatWorkspaceSession({
       return false;
     }
     const currentDraft = loadChatDraft(chat.chatId);
+    const preserveDraft = options.preserveDraft === true;
+    const draftAttachmentsForSend = preserveDraft ? [] : currentDraft.attachments;
+    const draftProjectRefsForSend = preserveDraft ? [] : currentDraft.projectRefs;
     const localDraftIntent = options.ordinary
       ? ({ kind: 'none' } as const)
       : parseLocalCommandInput(text);
@@ -5334,8 +5350,8 @@ function ChatWorkspaceSession({
     if (localDraftIntent.kind === 'local') {
       if (
         refs.length > 0 ||
-        currentDraft.projectRefs.length > 0 ||
-        currentDraft.attachments.length > 0
+        draftProjectRefsForSend.length > 0 ||
+        draftAttachmentsForSend.length > 0
       ) {
         setSendError('本机命令不能附带项目引用或附件；请移除后再发送。');
         return false;
@@ -5397,24 +5413,24 @@ function ChatWorkspaceSession({
     }
     if (
       sendKind === 'directory_command' &&
-      (refs.length > 0 || currentDraft.attachments.length > 0)
+      (refs.length > 0 || draftAttachmentsForSend.length > 0)
     ) {
       setSendError('目录命令不能附带项目引用或附件；请移除后再发送。');
       return false;
     }
-    if (currentDraft.attachments.some((attachment) => attachment.status !== 'ready')) {
+    if (draftAttachmentsForSend.some((attachment) => attachment.status !== 'ready')) {
       setSendError('附件尚未完成暂存或核对；不会发送缺少内容的输入。');
       return false;
     }
     if (
-      currentDraft.attachments.some(
+      draftAttachmentsForSend.some(
         (attachment) => attachment.status === 'ready' && !attachment.attachmentId
       )
     ) {
       setSendError('附件身份尚未确认；请核对或移除后再发送。');
       return false;
     }
-    const attachmentIds = currentDraft.attachments.flatMap((attachment) =>
+    const attachmentIds = draftAttachmentsForSend.flatMap((attachment) =>
       attachment.attachmentId === undefined ? [] : [attachment.attachmentId]
     );
     const stored = refreshPendingSubmission(chat.chatId);
@@ -5472,9 +5488,9 @@ function ChatWorkspaceSession({
           ? {}
           : { activeSkill: submittedActiveSkill }),
         ...(refs.length === 0 ? {} : { projectRefs: refs }),
-        ...(refs.length === 0 && currentDraft.attachments.length === 0
+        ...(refs.length === 0 && draftAttachmentsForSend.length === 0
           ? {}
-          : { draftAttachments: currentDraft.attachments })
+          : { draftAttachments: draftAttachmentsForSend })
       })
     ) {
       if (pendingPriorityIntent !== null) {
@@ -7391,6 +7407,7 @@ function ChatWorkspaceSession({
   };
 
   const openWorkspaceFile = (target: WorkspaceFileTarget) => {
+    setWorkspaceTab('tree');
     setWorkspaceFileTarget(target);
     setWorkspaceDrawerOpen(true);
   };
@@ -8490,7 +8507,10 @@ function ChatWorkspaceSession({
                 open={workspaceDrawerOpen}
                 isOverlay={isOverlayViewport}
                 activeTab={workspaceTab}
-                onTabChange={setWorkspaceTab}
+                onTabChange={(tab) => {
+                  setWorkspaceFileTarget(null);
+                  setWorkspaceTab(tab);
+                }}
                 onRefresh={handleRefreshWorkspace}
                 refreshToken={workspaceRefreshToken}
                 projectRefs={draftRefs}
@@ -8529,6 +8549,7 @@ function ChatWorkspaceSession({
             <header className="trajectory-overlay__head">
               <strong>原始执行轨迹</strong>
               <button
+                ref={trajectoryCloseRef}
                 type="button"
                 className="quiet-button"
                 aria-label="关闭原始执行轨迹"

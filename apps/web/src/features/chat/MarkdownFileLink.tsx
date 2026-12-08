@@ -4,6 +4,7 @@ import { ExternalLink, FileText, Clipboard, FolderOpen } from 'lucide-react';
 import { chatApi } from '../../shared/api/client.js';
 import { isTopOverlay, pushOverlay, removeOverlay } from '../../shared/ui/overlayStack.js';
 import { useContainedPopoverStyle } from './useContainedPopoverStyle.js';
+import { highlightFindString, useThreadFindQuery } from './ThreadFindBar.js';
 
 export interface WorkspaceFileTarget {
   readonly relativePath: string;
@@ -13,17 +14,25 @@ export interface WorkspaceFileTarget {
 
 const SOURCE_EXTENSIONS =
   /\.(?:ts|tsx|js|mjs|cjs|json|md|css|scss|html|py|rs|go|sql|sh|yml|yaml|toml|txt)$/i;
+const IMAGE_EXTENSIONS = /\.(?:png|jpe?g|gif|webp|svg)$/i;
 
-function normalizeRelativePath(value: string): string | null {
+function normalizeRelativePath(value: string, allowImageExtensions = false): string | null {
   const trimmed = value.trim();
-  if (trimmed === '' || trimmed.startsWith('/') || trimmed.includes('\\') || trimmed.includes('\0')) {
+  if (
+    trimmed === '' ||
+    trimmed.startsWith('/') ||
+    /[\s`"'\\\u0000-\u001f]/.test(trimmed)
+  ) {
     return null;
   }
   const segments = trimmed.split('/');
   if (segments.some((segment) => segment === '' || segment === '.' || segment === '..')) {
     return null;
   }
-  if (!trimmed.includes('/') && !SOURCE_EXTENSIONS.test(trimmed)) return null;
+  const extensionAllowed =
+    SOURCE_EXTENSIONS.test(trimmed) ||
+    (allowImageExtensions && IMAGE_EXTENSIONS.test(trimmed));
+  if (!trimmed.includes('/') && !extensionAllowed) return null;
   return trimmed;
 }
 
@@ -47,7 +56,8 @@ function lineSuffix(raw: string): {
 
 export function parseWorkspaceFileReference(
   raw: string,
-  chatDirectory?: string
+  chatDirectory?: string,
+  allowImageExtensions = false
 ): WorkspaceFileTarget | null {
   const trimmed = raw.trim();
   if (trimmed === '' || /^(?:https?:\/\/|data:|javascript:|mailto:|\/\/)/i.test(trimmed)) {
@@ -68,7 +78,7 @@ export function parseWorkspaceFileReference(
   }
   const parsed = lineSuffix(candidate);
   if (parsed === null) return null;
-  const relativePath = normalizeRelativePath(parsed.path);
+  const relativePath = normalizeRelativePath(parsed.path, allowImageExtensions);
   if (relativePath === null) return null;
   return {
     relativePath,
@@ -79,8 +89,9 @@ export function parseWorkspaceFileReference(
 }
 
 export function fileLabel(target: WorkspaceFileTarget): string {
-  return target.lineStart === undefined
-    ? target.relativePath
+  if (target.lineStart === undefined) return target.relativePath;
+  return target.lineEnd === undefined || target.lineEnd === target.lineStart
+    ? `${target.relativePath}:${target.lineStart}`
     : `${target.relativePath}:${target.lineStart}-${target.lineEnd}`;
 }
 
@@ -99,6 +110,7 @@ export function MarkdownFileLink({
   onOpenWorkspaceFile,
   className
 }: MarkdownFileLinkProps) {
+  const query = useThreadFindQuery();
   const [menuOpen, setMenuOpen] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
@@ -175,7 +187,7 @@ export function MarkdownFileLink({
         }}
       >
         <FileText size={12} aria-hidden="true" />
-        <span>{fileLabel(target)}</span>
+        <span>{highlightFindString(fileLabel(target), query, target.relativePath)}</span>
       </button>
       {menuOpen ? (
         <div

@@ -192,9 +192,6 @@ export function ChatDraftHero({
   const [draftPastedBlocks, setDraftPastedBlocks] = useState<
     readonly ChatPastedTextBlock[]
   >(() => loadChatDraft(NEW_CHAT_DRAFT_KEY).pastedBlocks ?? []);
-  const [quotedText, setQuotedText] = useState<string | undefined>(
-    () => loadChatDraft(NEW_CHAT_DRAFT_KEY).quotedText
-  );
   const [draftUnsaved, setDraftUnsaved] = useState(
     () => !isChatDraftPersisted(NEW_CHAT_DRAFT_KEY)
   );
@@ -221,7 +218,6 @@ export function ChatDraftHero({
       setDraftRefs(draft.projectRefs);
       setDraftAttachments(draft.attachments);
       setDraftPastedBlocks(draft.pastedBlocks ?? []);
-      setQuotedText(draft.quotedText);
       setDraftUnsaved(!isChatDraftPersisted(NEW_CHAT_DRAFT_KEY));
     };
     return subscribeChatDraft(listener);
@@ -419,22 +415,6 @@ export function ChatDraftHero({
       blocks
     );
     setDraftPastedBlocks(stored.pastedBlocks ?? []);
-    setDraftUnsaved(!isChatDraftPersisted(NEW_CHAT_DRAFT_KEY));
-  };
-
-  const updateQuotedText = (text: string | undefined) => {
-    const latest = loadChatDraft(NEW_CHAT_DRAFT_KEY);
-    const stored = updateChatDraft(
-      NEW_CHAT_DRAFT_KEY,
-      latest.text,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      latest.pastedBlocks ?? [],
-      text ?? null
-    );
-    setQuotedText(stored.quotedText);
     setDraftUnsaved(!isChatDraftPersisted(NEW_CHAT_DRAFT_KEY));
   };
 
@@ -719,7 +699,6 @@ export function ChatDraftHero({
       setDraftRefs([]);
       setDraftAttachments([]);
       setDraftPastedBlocks([]);
-      setQuotedText(undefined);
       for (const attachment of attachments) {
         await deleteAttachmentBlob(NEW_CHAT_DRAFT_KEY, attachment.clientUploadId);
       }
@@ -745,8 +724,7 @@ export function ChatDraftHero({
         0,
         migrated,
         undefined,
-        draft.pastedBlocks ?? [],
-        draft.quotedText
+        draft.pastedBlocks ?? []
       );
       for (const attachment of attachments) {
         if (uploaded.has(attachment.clientUploadId)) {
@@ -1049,8 +1027,6 @@ export function ChatDraftHero({
           }}
           pastedBlocks={draftPastedBlocks}
           onPastedBlocksChange={updateDraftPastedBlocks}
-          quotedText={quotedText}
-          onQuotedTextChange={updateQuotedText}
           draftStorageChatId={NEW_CHAT_DRAFT_KEY}
           globalInputEnabled={!sending}
           modelSummaryLabel={`${modelLabel} · ${thinkingLabel}`}

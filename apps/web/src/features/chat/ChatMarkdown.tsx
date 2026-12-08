@@ -7,7 +7,7 @@ import {
 } from 'react';
 import Markdown, { type Components, type ExtraProps } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
-import { Check, WrapText } from 'lucide-react';
+import { WrapText } from 'lucide-react';
 
 import { ChatCopyButton } from './ChatCopyButton.js';
 import { ChatTable } from './ChatTable.js';
@@ -105,7 +105,14 @@ function CodeBlock({
 
 function useWorkspaceFile(target: WorkspaceFileTarget | null): ReactNode {
   const workspace = useContext(WorkspaceMarkdownContext);
-  if (target === null || workspace.chatId === undefined) return null;
+  if (
+    target === null ||
+    workspace.chatId === undefined ||
+    workspace.chatDirectory === undefined ||
+    workspace.chatDirectory.trim() === ''
+  ) {
+    return null;
+  }
   return (
     <MarkdownFileLink
       target={target}
@@ -166,7 +173,14 @@ const components: Components = {
   a: MarkdownLink,
   img({ src, alt }) {
     const workspace = useContext(WorkspaceMarkdownContext);
-    if (src === undefined || workspace.chatId === undefined) return null;
+    if (
+      src === undefined ||
+      workspace.chatId === undefined ||
+      workspace.chatDirectory === undefined ||
+      workspace.chatDirectory.trim() === ''
+    ) {
+      return null;
+    }
     return (
       <ZoomableImage
         src={src}

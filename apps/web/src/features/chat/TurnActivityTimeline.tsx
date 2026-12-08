@@ -141,9 +141,14 @@ function StepRow({
   const { tool } = step;
   const compactTarget =
     step.detailTarget && step.detailTarget !== step.headline ? step.detailTarget : step.rawName;
+  const stripDirectory = (value: string): string => {
+    if (chatDirectory === undefined) return value;
+    const root = chatDirectory.replace(/\/+$/, '');
+    return value.startsWith(`${root}/`) ? value.slice(root.length + 1) : value;
+  };
   const fileTarget =
     (step.category === 'read' || step.category === 'edit') && step.detailTarget !== null
-      ? parseWorkspaceFileReference(step.detailTarget, chatDirectory)
+      ? parseWorkspaceFileReference(stripDirectory(step.detailTarget), chatDirectory)
       : null;
   useEffect(() => {
     if (autoOpenFailed) setStepOpen(true);
@@ -247,7 +252,10 @@ export function TurnActivityTimeline({
       setElapsedMs(0);
       return;
     }
-    const start = startedAtMs ?? mountRef.current;
+    const start =
+      typeof startedAtMs === 'number' && Number.isFinite(startedAtMs)
+        ? startedAtMs
+        : mountRef.current;
     const tick = () => setElapsedMs(Math.max(0, Date.now() - start));
     tick();
     const timer = window.setInterval(tick, 200);
@@ -259,10 +267,16 @@ export function TurnActivityTimeline({
   }, [autoExpandFailed, isRunning, summary.failedCount]);
 
   if (!summary.hasActivity) return null;
-  const elapsedLabel = isRunning
-    ? `${(elapsedMs / 1000).toFixed(1)}s`
+  const elapsedSeconds = isRunning
+    ? elapsedMs / 1000
     : startedAtMs !== undefined && endedAtMs !== undefined
-      ? `耗时 ${Math.max(0, (endedAtMs - startedAtMs) / 1000).toFixed(1)}s`
+      ? Math.max(0, (endedAtMs - startedAtMs) / 1000)
+      : null;
+  const elapsedLabel =
+    elapsedSeconds !== null && Number.isFinite(elapsedSeconds)
+      ? isRunning
+        ? `${elapsedSeconds.toFixed(1)}s`
+        : `耗时 ${elapsedSeconds.toFixed(1)}s`
       : null;
 
   return (
@@ -318,7 +332,7 @@ export function TurnActivityTimeline({
         </span>
       </button>
 
-      {isRunning ? (
+      {isRunning && !expanded && summary.steps.length > 0 ? (
         <div className="turn-activity__live-peek" aria-label="最近工具步骤">
           {summary.steps.slice(-3).map((step) => (
             <div className={`turn-activity__live-step turn-activity__live-step--${step.status}`} key={step.key}>

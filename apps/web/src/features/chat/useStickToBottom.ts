@@ -27,6 +27,8 @@ export function useStickToBottom({
   const stickRef = useRef(true);
   const restoredRef = useRef(false);
   const pendingRestoreRef = useRef<{ top: number; stick: boolean } | null>(null);
+  const lastScrollTopRef = useRef(0);
+  const [isStuck, setIsStuck] = useState(true);
   const [showJump, setShowJump] = useState(false);
   const onJumpChangeRef = useRef(onJumpChange);
   onJumpChangeRef.current = onJumpChange;
@@ -36,14 +38,26 @@ export function useStickToBottom({
     onJumpChangeRef.current?.(visible);
   }, []);
 
-  const update = useCallback(() => {
+  const scrollToBottom = useCallback((element: HTMLDivElement) => {
+    element.scrollTop = element.scrollHeight;
+    lastScrollTopRef.current = element.scrollTop;
+  }, []);
+
+  const handleScroll = useCallback(() => {
     const element = scrollRef.current;
     if (element === null) return;
     const distance = element.scrollHeight - element.scrollTop - element.clientHeight;
-    const nextStuck = distance <= BOTTOM_TOLERANCE;
-    if (nextStuck !== stickRef.current) stickRef.current = nextStuck;
-    if (distance < BOTTOM_TOLERANCE) stickRef.current = true;
-    else if (distance > RELEASE_DISTANCE) stickRef.current = false;
+    const scrolledDown = element.scrollTop > lastScrollTopRef.current;
+    lastScrollTopRef.current = element.scrollTop;
+    if (stickRef.current) {
+      if (distance > RELEASE_DISTANCE) {
+        stickRef.current = false;
+        setIsStuck(false);
+      }
+    } else if (scrolledDown && distance <= BOTTOM_TOLERANCE) {
+      stickRef.current = true;
+      setIsStuck(true);
+    }
     readingPositions.set(chatId, { top: element.scrollTop, stick: stickRef.current });
     setJump(element.scrollHeight > element.clientHeight + 1 && !stickRef.current);
   }, [chatId, setJump]);
@@ -56,20 +70,26 @@ export function useStickToBottom({
       pendingRestoreRef.current = saved;
       element.scrollTop = saved.top;
       stickRef.current = saved.stick;
+      setIsStuck(saved.stick);
       restoredRef.current = false;
+      lastScrollTopRef.current = element.scrollTop;
     } else {
       pendingRestoreRef.current = null;
-      element.scrollTop = element.scrollHeight;
+      scrollToBottom(element);
       stickRef.current = true;
+      setIsStuck(true);
       restoredRef.current = true;
     }
-    update();
+    setJump(false);
     return () => {
       if (element.scrollHeight <= element.clientHeight + 1) return;
       const distance = element.scrollHeight - element.scrollTop - element.clientHeight;
-      readingPositions.set(chatId, { top: element.scrollTop, stick: distance <= BOTTOM_TOLERANCE });
+      readingPositions.set(chatId, {
+        top: element.scrollTop,
+        stick: distance <= BOTTOM_TOLERANCE && stickRef.current
+      });
     };
-  }, [chatId, update]);
+  }, [chatId, scrollToBottom, setJump]);
 
   useLayoutEffect(() => {
     const element = scrollRef.current;
@@ -78,18 +98,21 @@ export function useStickToBottom({
     if (!restoredRef.current && pending !== null) {
       element.scrollTop = pending.top;
       stickRef.current = pending.stick;
+      setIsStuck(pending.stick);
       restoredRef.current = true;
       pendingRestoreRef.current = null;
+      lastScrollTopRef.current = element.scrollTop;
     }
-    if (stickRef.current) element.scrollTop = element.scrollHeight;
-    update();
-  }, [contentVersion, update]);
+    if (stickRef.current) scrollToBottom(element);
+    setJump(element.scrollHeight > element.clientHeight + 1 && !stickRef.current);
+  }, [contentVersion, scrollToBottom, setJump]);
 
   useEffect(() => {
     const element = scrollRef.current;
     if (element === null) return;
     const release = () => {
       stickRef.current = false;
+      setIsStuck(false);
       setJump(element.scrollHeight > element.clientHeight + 1);
     };
     const onWheel = (event: WheelEvent) => {
@@ -130,21 +153,34 @@ export function useStickToBottom({
     };
   }, [setJump]);
 
+  useEffect(() => {
+    const element = scrollRef.current;
+    if (element === null || typeof ResizeObserver !== 'function') return;
+    const maintain = () => {
+      if (stickRef.current) scrollToBottom(element);
+    };
+    const observer = new ResizeObserver(maintain);
+    observer.observe(element);
+    const content = element.firstElementChild;
+    if (content instanceof Element) observer.observe(content);
+    return () => observer.disconnect();
+  }, [scrollToBottom]);
+
   const jump = useCallback(() => {
     const element = scrollRef.current;
     if (element === null) return;
-    element.scrollTo?.({ top: element.scrollHeight, behavior: 'smooth' });
-    element.scrollTop = element.scrollHeight;
+    scrollToBottom(element);
     stickRef.current = true;
+    setIsStuck(true);
     restoredRef.current = true;
     setJump(false);
-  }, [setJump]);
+  }, [scrollToBottom, setJump]);
 
   return {
     scrollRef,
-    isStuck: !showJump,
+    isStuck,
     showJump,
     jump,
-    handleScroll: update
+    handleScroll
   };
 }

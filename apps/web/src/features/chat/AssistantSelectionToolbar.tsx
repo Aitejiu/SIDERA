@@ -37,32 +37,38 @@ export function AssistantSelectionToolbar({
       }
       const anchor = selection.anchorNode;
       const focus = selection.focusNode;
-      const assistant = container.querySelector('.turn--assistant .chat-markdown');
-      const inside = (node: Node | null): boolean =>
-        node !== null &&
-        assistant !== null &&
-        assistant.contains(node instanceof Element ? node : node.parentElement);
-      if (!inside(anchor) || !inside(focus)) {
+      const markdownFor = (node: Node | null): HTMLElement | null => {
+        if (node === null) return null;
+        const element = node instanceof Element ? node : node.parentElement;
+        return (element?.closest('.turn--assistant .chat-markdown') as HTMLElement | null) ?? null;
+      };
+      const anchorMarkdown = markdownFor(anchor);
+      const focusMarkdown = markdownFor(focus);
+      if (
+        anchorMarkdown === null ||
+        focusMarkdown === null ||
+        anchorMarkdown !== focusMarkdown ||
+        !container.contains(anchorMarkdown)
+      ) {
         setText('');
         setPosition(null);
         return;
       }
+      const assistant = anchorMarkdown;
       const range = selection.getRangeAt(0);
       const rect =
         typeof range.getBoundingClientRect === 'function'
           ? range.getBoundingClientRect()
-          : assistant?.getBoundingClientRect() ?? {
-              top: 0,
-              bottom: 0,
-              left: 0,
-              width: 0
-            };
+          : assistant.getBoundingClientRect();
       const viewportWidth = window.innerWidth || 0;
       const above = rect.top > 48;
       setText(trimmed);
       setPosition({
         top: above ? rect.top - 38 : rect.bottom + 8,
-        left: Math.min(Math.max(8, rect.left + rect.width / 2 - 56), viewportWidth - 120)
+        left: Math.max(
+          8,
+          Math.min(Math.max(8, rect.left + rect.width / 2 - 56), viewportWidth - 120)
+        )
       });
     };
     const onMouseUp = () => update();

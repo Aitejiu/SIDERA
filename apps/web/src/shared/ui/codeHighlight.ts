@@ -151,7 +151,7 @@ function scan(source: string, language: string): CodeToken[] {
     const linePrefix = source.slice(lineStart(index), index);
 
     if (
-      (lang === 'python' || lang === 'bash' || lang === 'yaml' || lang === 'toml' || lang === 'diff') &&
+      (lang === 'python' || lang === 'bash' || lang === 'yaml' || lang === 'toml') &&
       char === '#' && !linePrefix.trimStart().startsWith('#!')
     ) {
       const end = source.indexOf('\n', index);
@@ -210,10 +210,12 @@ function scan(source: string, language: string): CodeToken[] {
       let end = index + 1;
       while (end < source.length && isWordChar(source[end]!)) end += 1;
       const word = source.slice(index, end);
-      const after = source.slice(end).trimStart();
+      let look = end;
+      while (look < source.length && (source[look] === ' ' || source[look] === '\t')) look += 1;
+      const isCall = source[look] === '(';
       if (keywords.has(word) || keywords.has(word.toLowerCase())) {
         push(tokens, 'keyword', word);
-      } else if (after.startsWith('(')) {
+      } else if (isCall) {
         push(tokens, 'function', word);
       } else if (/^[A-Z]/.test(word)) {
         push(tokens, 'type', word);
@@ -236,6 +238,9 @@ function scan(source: string, language: string): CodeToken[] {
 
 /** Tokenize while guaranteeing `tokens.map(t => t.text).join('') === source`. */
 export function highlightCode(source: string, language = 'text'): readonly CodeToken[] {
+  if (source.length > MAX_TOKENIZE_LENGTH) {
+    return [{ kind: 'plain', text: source }];
+  }
   const lang = normalizeLanguage(language);
   const key = `${lang}\0${source}`;
   const cached = cache.get(key);
@@ -244,10 +249,7 @@ export function highlightCode(source: string, language = 'text'): readonly CodeT
     cache.set(key, cached);
     return cached;
   }
-  const tokens =
-    source.length > MAX_TOKENIZE_LENGTH
-      ? [{ kind: 'plain' as const, text: source }]
-      : scan(source, lang);
+  const tokens = scan(source, lang);
   cache.set(key, tokens);
   while (cache.size > MAX_CACHE) {
     const oldest = cache.keys().next().value;

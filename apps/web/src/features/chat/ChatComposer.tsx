@@ -1125,12 +1125,15 @@ export function ChatComposer({
       return formatSkillInvocationMessage(activeSkill, combined);
     }
     if (typedSkillInvocation !== null) {
-      const typedBody = [
-        ...pastedBlocks.map((block) => block.text),
-        ...(typedSkillInvocation.promptBody.trim() !== ''
-          ? [typedSkillInvocation.promptBody]
-          : [])
-      ].join('\n\n');
+      const typedBody = composeQuotedText(
+        quotedText,
+        [
+          ...pastedBlocks.map((block) => block.text),
+          ...(typedSkillInvocation.promptBody.trim() !== ''
+            ? [typedSkillInvocation.promptBody]
+            : [])
+        ].join('\n\n')
+      );
       return formatSkillInvocationMessage(typedSkillInvocation.skillName, typedBody);
     }
     return combined;
