@@ -5,6 +5,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-li
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { useState } from 'react';
+import { createHash } from 'node:crypto';
 
 import type {
   ChatInput,
@@ -16,18 +17,29 @@ import type {
   RuntimeNativeStatus
 } from '../src/features/chat/types.js';
 import type { ChatPastedTextBlock } from '../src/features/chat/draft.js';
-import { clearChatDraft } from '../src/features/chat/draft.js';
+import {
+  clearChatDraft,
+  loadChatDraft,
+  updateChatDraft
+} from '../src/features/chat/draft.js';
+import { loadChatStash } from '../src/features/chat/stashStorage.js';
 import { ChatComposer } from '../src/features/chat/ChatComposer.js';
 import { ChatPendingQueueBar } from '../src/features/chat/ChatPendingQueueBar.js';
 import { ChatDraftHero } from '../src/features/chat/ChatDraftHero.js';
 import { ChatWorkspace } from '../src/features/chat/ChatWorkspace.js';
 import { PlanApprovalBanner } from '../src/features/chat/PlanApprovalBanner.js';
 import { PermissionModeMenu } from '../src/features/chat/PermissionModeMenu.js';
+import { ComposerModelEffortPopover } from '../src/features/chat/ComposerModelEffortPopover.js';
+import { ComposerStashMenu } from '../src/features/chat/ComposerStashMenu.js';
 import { AttachmentLightbox } from '../src/features/chat/AttachmentLightbox.js';
-import { pushOverlay, removeOverlay } from '../src/shared/ui/overlayStack.js';
-import { clearRoleSwitchIntents } from '../src/features/chat/roleSwitchIntent.js';
+import { hasOpenOverlay, pushOverlay, removeOverlay } from '../src/shared/ui/overlayStack.js';
+import {
+  clearRoleSwitchIntents,
+  setRoleSwitchIntent
+} from '../src/features/chat/roleSwitchIntent.js';
 import { clearPendingSubmissions } from '../src/features/chat/pendingSubmissions.js';
 import { clearPriorityControls } from '../src/features/chat/priorityControl.js';
+import { ApiError } from '../src/shared/api/client.js';
 
 const fileStore = vi.hoisted(() => ({
   put: vi.fn(async () => true),
@@ -42,6 +54,7 @@ vi.mock('../src/features/chat/attachmentStorage.js', () => ({
 }));
 
 const api = vi.hoisted(() => ({
+  createChat: vi.fn(),
   submitInput: vi.fn(),
   editInput: vi.fn(),
   withdrawInput: vi.fn(),
@@ -73,6 +86,7 @@ vi.mock('../src/shared/api/client.js', async (importOriginal) => {
     ...actual,
     chatApi: {
       ...actual.chatApi,
+      createChat: api.createChat,
       submitInput: api.submitInput,
       editInput: api.editInput,
       withdrawInput: api.withdrawInput,
@@ -1243,5 +1257,416 @@ describe('CHAT-M2 draft hero model override', () => {
       window.sessionStorage.getItem('sidera.chat-new-draft-meta.v1') ?? '{}'
     ) as { model?: { modelId?: string } };
     expect(meta.model?.modelId).toBe('gpt-5-mini');
+  });
+});
+
+describe('CHAT-M2 R2 repairs', () => {
+  it('keeps stash, restore and paste-chip expansion lossless in the draft hero', async () => {
+    const user = userEvent.setup();
+    render(
+      <ChatDraftHero
+        roles={[ROLE_A, ROLE_B]}
+        configs={[config]}
+        runtimes={[runtime]}
+        runtimeStatuses={{ [runtime.runtimeId]: nativeStatus }}
+        loading={false}
+        error={null}
+        onCreated={() => undefined}
+        onCancel={() => undefined}
+      />
+    );
+    const textarea = screen.getByRole('textbox', { name: `给 ${ROLE_A.name} 发消息` });
+    await user.type(textarea, '草稿正文');
+
+    await user.click(screen.getByRole('button', { name: '添加附件或引用' }));
+    await user.click(screen.getByRole('menuitem', { name: /引用工作区文件/ }));
+    await user.type(screen.getByRole('textbox', { name: '项目相对路径' }), 'src/app.ts');
+    await user.type(screen.getByRole('textbox', { name: '起始行（可选）' }), '1');
+    await user.type(screen.getByRole('textbox', { name: '结束行（可选）' }), '2');
+    await user.click(screen.getByRole('button', { name: '添加引用' }));
+    expect(screen.getByText('src/app.ts:1-2')).toBeVisible();
+
+    const large = Array.from({ length: 160 }, (_, index) => `R2 大段粘贴 ${index}`).join('\n');
+    fireEvent.paste(textarea, {
+      clipboardData: { files: [], getData: () => large }
+    });
+    expect(screen.getByRole('button', { name: '预览粘贴文本' })).toBeVisible();
+
+    await user.click(screen.getByRole('button', { name: '暂存当前草稿' }));
+    expect(textarea).toHaveValue('');
+    expect(screen.queryByText('src/app.ts:1-2')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '预览粘贴文本' })).not.toBeInTheDocument();
+    const stash = loadChatStash();
+    expect(stash).toHaveLength(1);
+    expect(stash[0]?.text).toBe('草稿正文');
+    expect(stash[0]?.projectRefs).toEqual([
+      { relativePath: 'src/app.ts', lineStart: 1, lineEnd: 2 }
+    ]);
+    expect(stash[0]?.pastedBlocks).toHaveLength(1);
+
+    await user.click(screen.getByRole('button', { name: '打开草稿暂存箱' }));
+    await user.click(screen.getByRole('button', { name: /恢复暂存草稿：草稿正文/ }));
+    expect(textarea).toHaveValue('草稿正文');
+    expect(screen.getByText('src/app.ts:1-2')).toBeVisible();
+    expect(screen.getByRole('button', { name: '预览粘贴文本' })).toBeVisible();
+    expect(loadChatStash()).toHaveLength(0);
+
+    await user.click(screen.getByRole('button', { name: '将粘贴文本展开回输入框' }));
+    expect(textarea).toHaveValue(`草稿正文\n\n${large}`);
+    expect(screen.queryByRole('button', { name: '预览粘贴文本' })).not.toBeInTheDocument();
+  });
+
+  it('migrates the original text and pasted blocks without double concatenation', async () => {
+    const user = userEvent.setup();
+    const createdChat: ChatSummary = {
+      ...baseChat,
+      chatId: 'migrated-chat',
+      title: '迁移会话'
+    };
+    api.createChat.mockResolvedValue(createdChat);
+    api.submitInput.mockRejectedValueOnce(new Error('boom'));
+    const onCreated = vi.fn();
+    render(
+      <ChatDraftHero
+        roles={[ROLE_A]}
+        configs={[config]}
+        runtimes={[runtime]}
+        runtimeStatuses={{ [runtime.runtimeId]: nativeStatus }}
+        loading={false}
+        error={null}
+        onCreated={onCreated}
+        onCancel={() => undefined}
+      />
+    );
+    const textarea = screen.getByRole('textbox', { name: `给 ${ROLE_A.name} 发消息` });
+    await user.type(textarea, '原始正文');
+    const large = '迁移大段文本'.repeat(2000);
+    fireEvent.paste(textarea, {
+      clipboardData: { files: [], getData: () => large }
+    });
+    fireEvent.keyDown(textarea, { key: 'Enter', code: 'Enter' });
+    await waitFor(() => expect(onCreated).toHaveBeenCalledTimes(1));
+    const migrated = loadChatDraft('migrated-chat');
+    expect(migrated.text).toBe('原始正文');
+    expect(migrated.pastedBlocks).toHaveLength(1);
+    expect(migrated.pastedBlocks?.[0]?.text).toBe(large);
+  });
+
+  it('authorizes an ordinary command-style send with pasted blocks', async () => {
+    const user = userEvent.setup();
+    const block: ChatPastedTextBlock = {
+      id: 'ordinary-block',
+      text: '普通消息大段块',
+      lineCount: 160,
+      charCount: 9000
+    };
+    updateChatDraft(
+      baseChat.chatId,
+      '/unknown-cmd',
+      [],
+      0,
+      undefined,
+      undefined,
+      [block]
+    );
+    renderWorkspace();
+    expect(screen.getByRole('textbox')).toHaveValue('/unknown-cmd');
+    await user.click(screen.getByRole('button', { name: '作为普通消息发送' }));
+    await waitFor(() =>
+      expect(api.submitInput).toHaveBeenCalledWith(
+        baseChat.chatId,
+        expect.objectContaining({
+          kind: 'message',
+          text: `${block.text}\n\n/unknown-cmd`
+        })
+      )
+    );
+  });
+
+  it('keeps a real ChatWorkspace PNG blob for the thumbnail and clears it after send', async () => {
+    const user = userEvent.setup();
+    const bytes = 'workspace-png-bytes';
+    const sha256 = createHash('sha256').update(bytes).digest('hex');
+    api.uploadAttachment.mockImplementation(
+      async (
+        chatId: string,
+        input: { clientUploadId: string; blob: Blob }
+      ) => ({
+        chatId,
+        clientUploadId: input.clientUploadId,
+        attachmentId: 'attachment-png',
+        sizeBytes: input.blob.size,
+        sha256
+      })
+    );
+    fileStore.get.mockResolvedValue(new Blob([bytes], { type: 'image/png' }));
+    const createObjectURL = vi.fn(() => 'blob:workspace-preview');
+    const revokeObjectURL = vi.fn();
+    Object.defineProperty(URL, 'createObjectURL', { configurable: true, value: createObjectURL });
+    Object.defineProperty(URL, 'revokeObjectURL', { configurable: true, value: revokeObjectURL });
+
+    renderWorkspace();
+    await user.upload(
+      screen.getByLabelText('选择附件文件'),
+      new File([bytes], 'diagram.png', { type: 'image/png' })
+    );
+    await waitFor(() => expect(api.uploadAttachment).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(screen.getByText('已暂存')).toBeVisible());
+    const thumb = await screen.findByRole('button', {
+      name: '预览图片附件 diagram.png'
+    });
+    const uploadId = (api.uploadAttachment.mock.calls[0]![1] as {
+      clientUploadId: string;
+    }).clientUploadId;
+    expect(fileStore.delete).not.toHaveBeenCalledWith(baseChat.chatId, uploadId);
+
+    await user.click(thumb);
+    expect(
+      screen.getByRole('dialog', { name: '图片附件 diagram.png' })
+    ).toBeVisible();
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(
+      screen.queryByRole('dialog', { name: '图片附件 diagram.png' })
+    ).not.toBeInTheDocument();
+
+    await user.type(screen.getByRole('textbox'), '发送图片');
+    await user.click(screen.getByRole('button', { name: '发送消息' }));
+    await waitFor(() =>
+      expect(fileStore.delete).toHaveBeenCalledWith(baseChat.chatId, uploadId)
+    );
+  });
+
+  it('adds a file dropped on the composer exactly once and closes the overlay', async () => {
+    render(
+      <ChatDraftHero
+        roles={[ROLE_A]}
+        configs={[config]}
+        runtimes={[runtime]}
+        runtimeStatuses={{ [runtime.runtimeId]: nativeStatus }}
+        loading={false}
+        error={null}
+        onCreated={() => undefined}
+        onCancel={() => undefined}
+      />
+    );
+    const hero = document.querySelector('.chat-draft-hero')!;
+    const composer = document.querySelector('.composer')!;
+    const file = new File(['once'], 'once.txt', { type: 'text/plain' });
+    fireEvent.dragEnter(hero, {
+      dataTransfer: { types: ['Files'], files: [file] }
+    });
+    expect(screen.getByText('释放文件以添加附件')).toBeVisible();
+    fireEvent.drop(composer, {
+      dataTransfer: { types: ['Files'], files: [file] }
+    });
+    await waitFor(() => expect(screen.getByText('once.txt')).toBeVisible());
+    expect(fileStore.put).toHaveBeenCalledTimes(1);
+    expect(screen.queryByText('释放文件以添加附件')).not.toBeInTheDocument();
+  });
+
+  it('ignores file drops for archived workspaces', async () => {
+    const archived: ChatSummary = { ...baseChat, status: 'archived' };
+    data.chat = archived;
+    renderWorkspace(archived);
+    const composer = document.querySelector('.composer')!;
+    fireEvent.drop(composer, {
+      dataTransfer: {
+        types: ['Files'],
+        files: [new File(['no'], 'ignored.txt', { type: 'text/plain' })]
+      }
+    });
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    expect(fileStore.put).not.toHaveBeenCalled();
+    expect(api.uploadAttachment).not.toHaveBeenCalled();
+    expect(loadChatDraft(baseChat.chatId).attachments).toHaveLength(0);
+  });
+
+  it('does not re-push a lower composer popover when its parent rerenders', async () => {
+    const user = userEvent.setup();
+    const { rerender } = render(
+      <ComposerModelEffortPopover
+        summaryLabel="gpt-5"
+        nativeModels={nativeStatus.models}
+        currentModel={undefined}
+        onApply={vi.fn()}
+        onReturnFocus={() => undefined}
+      />
+    );
+    await user.click(screen.getByRole('button', { name: '模型与思考设置' }));
+    expect(screen.getByRole('dialog', { name: '模型与思考设置' })).toBeVisible();
+    const upper = Symbol('command-palette');
+    pushOverlay(upper);
+    rerender(
+      <ComposerModelEffortPopover
+        summaryLabel="gpt-5"
+        nativeModels={nativeStatus.models}
+        currentModel={undefined}
+        onApply={vi.fn()}
+        onReturnFocus={() => undefined}
+      />
+    );
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(screen.getByRole('dialog', { name: '模型与思考设置' })).toBeVisible();
+    removeOverlay(upper);
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(
+      screen.queryByRole('dialog', { name: '模型与思考设置' })
+    ).not.toBeInTheDocument();
+  });
+
+  it('releases the stash overlay when the last entry disappears while open', async () => {
+    const user = userEvent.setup();
+    const entry = {
+      id: 'stash-only',
+      createdAt: at,
+      text: '最后一条',
+      projectRefs: [],
+      pastedBlocks: [],
+      activeSkill: null
+    };
+    const { rerender } = render(
+      <ComposerStashMenu
+        entries={[entry]}
+        onRestore={vi.fn()}
+        onDelete={vi.fn()}
+      />
+    );
+    await user.click(screen.getByRole('button', { name: '打开草稿暂存箱' }));
+    expect(hasOpenOverlay()).toBe(true);
+    rerender(<ComposerStashMenu entries={[]} onRestore={vi.fn()} onDelete={vi.fn()} />);
+    await waitFor(() => expect(hasOpenOverlay()).toBe(false));
+  });
+
+  it('returns focus to the paste chip when the preview is closed by its button', async () => {
+    const user = userEvent.setup();
+    render(<StatefulComposer />);
+    const textarea = screen.getByRole('textbox', { name: `给 ${ROLE_A.name} 发消息` });
+    fireEvent.paste(textarea, {
+      clipboardData: { files: [], getData: () => 'x'.repeat(9000) }
+    });
+    const chip = screen.getByRole('button', { name: '预览粘贴文本' });
+    await user.click(chip);
+    await user.click(screen.getByRole('button', { name: '关闭粘贴文本预览' }));
+    await waitFor(() =>
+      expect(screen.queryByRole('dialog', { name: '粘贴文本预览' })).not.toBeInTheDocument()
+    );
+    await waitFor(() => expect(document.activeElement).toBe(chip));
+  });
+
+  it('blocks the composer role picker while a role switch intent is pending', async () => {
+    const user = userEvent.setup();
+    data.chat = baseChat;
+    setRoleSwitchIntent({
+      chatId: baseChat.chatId,
+      operationId: crypto.randomUUID(),
+      expectedRevision: 1,
+      fromRoleId: ROLE_A.roleId,
+      toRoleId: ROLE_B.roleId,
+      runtimeId: runtime.runtimeId,
+      phase: 'unknown'
+    });
+    renderWorkspace();
+    await user.click(screen.getByRole('button', { name: '切换当前智能体' }));
+    const dialog = screen.getByRole('dialog', { name: '切换当前智能体' });
+    expect(
+      within(dialog).getByText('已有更换智能体操作待核对，请先核对或重放原操作。')
+    ).toBeVisible();
+    expect(
+      within(dialog).getByRole('option', { name: /架构审校员/ })
+    ).toBeDisabled();
+  });
+
+  it('keeps the role popover open and shows the alert when the switch is refused', async () => {
+    const user = userEvent.setup();
+    api.switchChatRole.mockRejectedValue(new ApiError(409, 'chat_busy', 'busy'));
+    renderWorkspace();
+    await user.click(screen.getByRole('button', { name: '切换当前智能体' }));
+    const dialog = screen.getByRole('dialog', { name: '切换当前智能体' });
+    await user.click(within(dialog).getByRole('option', { name: /架构审校员/ }));
+    await user.click(within(dialog).getByRole('button', { name: '确认切换智能体' }));
+    const alert = await within(dialog).findByRole('alert');
+    expect(alert).toHaveTextContent(/占用/);
+    expect(screen.getByRole('dialog', { name: '切换当前智能体' })).toBeVisible();
+  });
+
+  it('ignores legacy IME keyCode 229 in the global input hook', () => {
+    render(<StatefulComposer globalInputEnabled />);
+    const textarea = screen.getByRole('textbox', { name: `给 ${ROLE_A.name} 发消息` });
+    const imeEvent = new KeyboardEvent('keydown', {
+      key: 'a',
+      bubbles: true,
+      isComposing: false
+    });
+    Object.defineProperty(imeEvent, 'keyCode', { get: () => 229 });
+    window.dispatchEvent(imeEvent);
+    expect(textarea).toHaveValue('');
+    fireEvent.keyDown(document.body, { key: 'b' });
+    expect(textarea).toHaveValue('b');
+  });
+
+  it('resets history navigation after a successful send', async () => {
+    const user = userEvent.setup();
+    function HistoryHarness() {
+      const [value, setValue] = useState('');
+      return (
+        <ChatComposer
+          {...(composerProps({
+            value,
+            onChange: setValue,
+            sentHistory: ['旧消息', '最新消息'],
+            onSend: vi.fn(async () => {
+              setValue('');
+              return true;
+            })
+          }) as Parameters<typeof ChatComposer>[0])}
+        />
+      );
+    }
+    render(<HistoryHarness />);
+    const textarea = screen.getByRole('textbox', { name: `给 ${ROLE_A.name} 发消息` });
+    fireEvent.keyDown(textarea, { key: 'ArrowUp' });
+    expect(textarea).toHaveValue('最新消息');
+    fireEvent.keyDown(textarea, { key: 'Enter', code: 'Enter' });
+    await waitFor(() => expect(textarea).toHaveValue(''));
+    fireEvent.keyDown(textarea, { key: 'ArrowUp' });
+    expect(textarea).toHaveValue('最新消息');
+    fireEvent.keyDown(textarea, { key: 'ArrowDown' });
+    expect(textarea).toHaveValue('');
+  });
+
+  it('does not clear an existing thinking override for an unknown manual model', async () => {
+    const user = userEvent.setup();
+    const chat: ChatSummary = {
+      ...baseChat,
+      settings: {
+        model: { providerId: 'openai', modelId: 'gpt-5' },
+        thinking: { variant: 'high' }
+      }
+    };
+    data.chat = chat;
+    render(
+      <ChatWorkspace
+        chat={chat}
+        role={ROLE_A}
+        roles={[ROLE_A, ROLE_B]}
+        configs={[config]}
+        runtimes={[runtime]}
+        runtimeStatuses={{}}
+        onChatChanged={() => undefined}
+        onArchive={async () => undefined}
+      />
+    );
+    await user.click(screen.getByRole('button', { name: '模型与思考设置' }));
+    const provider = screen.getByRole('textbox', { name: '手动 Provider' });
+    const model = screen.getByRole('textbox', { name: '手动 Model' });
+    await user.clear(provider);
+    await user.type(provider, 'local');
+    await user.clear(model);
+    await user.type(model, 'unknown-model');
+    await user.click(screen.getByRole('button', { name: '应用模型' }));
+    await waitFor(() => expect(api.updateSettings).toHaveBeenCalledTimes(1));
+    const body = api.updateSettings.mock.calls[0]![1] as Record<string, unknown>;
+    expect(body.model).toEqual({ providerId: 'local', modelId: 'unknown-model' });
+    expect(body).not.toHaveProperty('thinking');
   });
 });

@@ -43,7 +43,13 @@ export function ComposerStashMenu({
   const triggerRef = useRef<HTMLButtonElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
   const tokenRef = useRef<symbol>(Symbol('composer-stash-menu'));
+  const onReturnFocusRef = useRef(onReturnFocus);
+  onReturnFocusRef.current = onReturnFocus;
   const popoverStyle = useContainedPopoverStyle(triggerRef, open, 336, 'start', 'up');
+
+  useEffect(() => {
+    if (open && entries.length === 0) setOpen(false);
+  }, [entries.length, open]);
 
   useEffect(() => {
     if (!open) return;
@@ -60,7 +66,7 @@ export function ComposerStashMenu({
       event.preventDefault();
       event.stopPropagation();
       setOpen(false);
-      (onReturnFocus ?? (() => triggerRef.current?.focus()))();
+      (onReturnFocusRef.current ?? (() => triggerRef.current?.focus()))();
     };
     document.addEventListener('pointerdown', handlePointerDown, true);
     document.addEventListener('keydown', handleKeyDown, true);
@@ -69,7 +75,7 @@ export function ComposerStashMenu({
       document.removeEventListener('pointerdown', handlePointerDown, true);
       document.removeEventListener('keydown', handleKeyDown, true);
     };
-  }, [onReturnFocus, open]);
+  }, [open]);
 
   if (entries.length === 0) return null;
 

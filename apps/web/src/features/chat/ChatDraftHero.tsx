@@ -391,36 +391,26 @@ export function ChatDraftHero({
   ]);
 
   const updateDraftText = (value: string) => {
-    const stored = updateChatDraft(
-      NEW_CHAT_DRAFT_KEY,
-      value,
-      draftRefs,
-      0,
-      draftAttachments
-    );
+    const stored = updateChatDraft(NEW_CHAT_DRAFT_KEY, value);
     setDraftText(stored.text);
     setDraftUnsaved(!isChatDraftPersisted(NEW_CHAT_DRAFT_KEY));
   };
 
   const updateDraftRefs = (refs: readonly ChatProjectRef[]) => {
-    const stored = updateChatDraft(
-      NEW_CHAT_DRAFT_KEY,
-      draftText,
-      refs,
-      0,
-      draftAttachments
-    );
+    const latest = loadChatDraft(NEW_CHAT_DRAFT_KEY);
+    const stored = updateChatDraft(NEW_CHAT_DRAFT_KEY, latest.text, refs);
     setDraftRefs(stored.projectRefs);
     setDraftUnsaved(!isChatDraftPersisted(NEW_CHAT_DRAFT_KEY));
   };
 
   const updateDraftPastedBlocks = (blocks: readonly ChatPastedTextBlock[]) => {
+    const latest = loadChatDraft(NEW_CHAT_DRAFT_KEY);
     const stored = updateChatDraft(
       NEW_CHAT_DRAFT_KEY,
-      draftText,
-      draftRefs,
-      0,
-      draftAttachments,
+      latest.text,
+      undefined,
+      undefined,
+      undefined,
       undefined,
       blocks
     );
@@ -448,12 +438,12 @@ export function ChatDraftHero({
       patch.thinking === undefined
         ? thinkingOverride
         : patch.thinking ?? undefined;
-    if (patch.model !== undefined && nextThinking !== undefined) {
-      const supported = new Set(targetNative?.efforts ?? []);
-      if (targetNative?.defaultEffort !== undefined) supported.add(targetNative.defaultEffort);
+    if (patch.model !== undefined && nextThinking !== undefined && targetNative !== undefined) {
+      const supported = new Set(targetNative.efforts ?? []);
+      if (targetNative.defaultEffort !== undefined) supported.add(targetNative.defaultEffort);
       if (!supported.has(nextThinking.variant)) {
         nextThinking =
-          targetNative?.defaultEffort !== undefined
+          targetNative.defaultEffort !== undefined
             ? { variant: targetNative.defaultEffort }
             : undefined;
       }
@@ -727,7 +717,15 @@ export function ChatDraftHero({
             }
           : { ...attachment, status: 'ready' as const, attachmentId, error: undefined };
       });
-      updateChatDraft(chatId, text, refs, 0, migrated, undefined, draftPastedBlocks);
+      updateChatDraft(
+        chatId,
+        draft.text,
+        refs,
+        0,
+        migrated,
+        undefined,
+        draft.pastedBlocks ?? []
+      );
       for (const attachment of attachments) {
         if (uploaded.has(attachment.clientUploadId)) {
           await deleteAttachmentBlob(NEW_CHAT_DRAFT_KEY, attachment.clientUploadId);

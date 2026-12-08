@@ -62,10 +62,11 @@ export function ComposerModelEffortPopover({
   const [manualModel, setManualModel] = useState(
     currentModel?.modelId ?? roleModel?.modelId ?? ''
   );
-  const [manualError, setManualError] = useState<string | null>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const dialogRef = useRef<HTMLDivElement>(null);
   const tokenRef = useRef<symbol>(Symbol('composer-model-effort'));
+  const onReturnFocusRef = useRef(onReturnFocus);
+  onReturnFocusRef.current = onReturnFocus;
   const lastSignalRef = useRef(externalOpenSignal);
   const popoverStyle = useContainedPopoverStyle(triggerRef, open, 392, 'start', 'up');
 
@@ -112,7 +113,6 @@ export function ComposerModelEffortPopover({
     if (!open) return;
     setManualProvider(effectiveModel?.providerId ?? '');
     setManualModel(effectiveModel?.modelId ?? '');
-    setManualError(null);
   }, [effectiveModel?.modelId, effectiveModel?.providerId, open]);
 
   useEffect(() => {
@@ -130,7 +130,7 @@ export function ComposerModelEffortPopover({
       event.preventDefault();
       event.stopPropagation();
       setOpen(false);
-      (onReturnFocus ?? (() => triggerRef.current?.focus()))();
+      (onReturnFocusRef.current ?? (() => triggerRef.current?.focus()))();
     };
     document.addEventListener('pointerdown', handlePointerDown, true);
     document.addEventListener('keydown', handleKeyDown, true);
@@ -139,7 +139,7 @@ export function ComposerModelEffortPopover({
       document.removeEventListener('pointerdown', handlePointerDown, true);
       document.removeEventListener('keydown', handleKeyDown, true);
     };
-  }, [onReturnFocus, open]);
+  }, [open]);
 
   const triggerDisabled = disabled || busy || disabledReason !== null;
 
@@ -211,7 +211,6 @@ export function ComposerModelEffortPopover({
                   aria-label="手动 Provider"
                   onChange={(event) => {
                     setManualProvider(event.target.value);
-                    setManualError(null);
                   }}
                 />
               </label>
@@ -222,7 +221,6 @@ export function ComposerModelEffortPopover({
                   aria-label="手动 Model"
                   onChange={(event) => {
                     setManualModel(event.target.value);
-                    setManualError(null);
                   }}
                 />
               </label>
@@ -233,10 +231,6 @@ export function ComposerModelEffortPopover({
                   busy || manualProvider.trim() === '' || manualModel.trim() === ''
                 }
                 onClick={() => {
-                  if (manualProvider.trim() === '' || manualModel.trim() === '') {
-                    setManualError('填写 Provider 与 Model 后再应用。');
-                    return;
-                  }
                   void onApply({
                     model: {
                       providerId: manualProvider.trim(),
@@ -247,11 +241,6 @@ export function ComposerModelEffortPopover({
               >
                 应用模型
               </button>
-              {manualError !== null ? (
-                <p className="composer-popover__error" role="alert">
-                  {manualError}
-                </p>
-              ) : null}
             </div>
           ) : (
             <div className="composer-model-list" role="listbox" aria-label="可用模型">

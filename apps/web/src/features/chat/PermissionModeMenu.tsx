@@ -149,6 +149,8 @@ export function PermissionModeMenu({
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const menuRef = useRef<HTMLDivElement | null>(null);
   const tokenRef = useRef<symbol>(Symbol('permission-mode-menu'));
+  const onReturnFocusRef = useRef(onReturnFocus);
+  onReturnFocusRef.current = onReturnFocus;
   const lastSignalRef = useRef(externalOpenSignal);
   const popoverStyle = useContainedPopoverStyle(triggerRef, open, 312, 'start');
 
@@ -178,7 +180,7 @@ export function PermissionModeMenu({
       event.preventDefault();
       event.stopPropagation();
       setOpen(false);
-      (onReturnFocus ?? (() => triggerRef.current?.focus()))();
+      (onReturnFocusRef.current ?? (() => triggerRef.current?.focus()))();
     };
     document.addEventListener('pointerdown', handlePointerDown);
     document.addEventListener('keydown', handleKeyDown, true);
@@ -187,7 +189,7 @@ export function PermissionModeMenu({
       document.removeEventListener('pointerdown', handlePointerDown);
       document.removeEventListener('keydown', handleKeyDown, true);
     };
-  }, [onReturnFocus, open]);
+  }, [open]);
 
   const Icon =
     value === 'plan' ? Lock : value === 'auto' || value === 'accept-edits' ? ShieldCheck : Shield;

@@ -24,8 +24,12 @@ export interface ComposerRolePopoverProps {
   readonly busy?: boolean;
   readonly disabled?: boolean;
   readonly error?: string | null;
+  readonly onOpen?: () => void;
   readonly onSelectDraftRole?: (roleId: string) => void;
-  readonly onConfirmSwitch?: (role: RoleSummary) => Promise<void> | void;
+  readonly onSelectTarget?: (role: RoleSummary) => void;
+  readonly onConfirmSwitch?: (
+    role: RoleSummary
+  ) => Promise<boolean | void> | boolean | void;
   readonly onReturnFocus?: () => void;
   readonly buttonClassName?: string;
 }
@@ -41,7 +45,9 @@ export function ComposerRolePopover({
   busy = false,
   disabled = false,
   error = null,
+  onOpen,
   onSelectDraftRole,
+  onSelectTarget,
   onConfirmSwitch,
   onReturnFocus,
   buttonClassName
@@ -54,6 +60,8 @@ export function ComposerRolePopover({
   const triggerRef = useRef<HTMLButtonElement>(null);
   const dialogRef = useRef<HTMLDivElement>(null);
   const tokenRef = useRef<symbol>(Symbol('composer-role-popover'));
+  const onReturnFocusRef = useRef(onReturnFocus);
+  onReturnFocusRef.current = onReturnFocus;
   const popoverStyle = useContainedPopoverStyle(triggerRef, open, 372, 'start', 'up');
 
   const availableCandidates = useMemo(() => {
@@ -114,14 +122,14 @@ export function ComposerRolePopover({
       document.removeEventListener('pointerdown', handlePointerDown, true);
       document.removeEventListener('keydown', handleKeyDown, true);
     };
-  }, [onReturnFocus, open]);
+  }, [open]);
 
   const closeAndReturnFocus = () => {
     setOpen(false);
     setPendingTarget(null);
     setQuery('');
     window.requestAnimationFrame(() =>
-      (onReturnFocus ?? (() => triggerRef.current?.focus()))()
+      (onReturnFocusRef.current ?? (() => triggerRef.current?.focus()))()
     );
   };
 
@@ -132,6 +140,7 @@ export function ComposerRolePopover({
       return;
     }
     if (eligibilityReason !== null) return;
+    onSelectTarget?.(role);
     setPendingTarget(role);
   };
 
@@ -139,8 +148,8 @@ export function ComposerRolePopover({
     if (pendingTarget === null || confirming || onConfirmSwitch === undefined) return;
     setConfirming(true);
     try {
-      await onConfirmSwitch(pendingTarget);
-      closeAndReturnFocus();
+      const result = await onConfirmSwitch(pendingTarget);
+      if (result !== false) closeAndReturnFocus();
     } finally {
       setConfirming(false);
     }
@@ -167,7 +176,11 @@ export function ComposerRolePopover({
             ? '切换当前智能体'
             : `当前智能体：${currentRole.name}`
         }
-        onClick={() => setOpen((current) => !current)}
+        onClick={() => {
+          const next = !open;
+          if (next) onOpen?.();
+          setOpen(next);
+        }}
       >
         {currentRole !== undefined ? (
           currentRole.avatar !== undefined && currentRole.avatar.trim() !== '' ? (

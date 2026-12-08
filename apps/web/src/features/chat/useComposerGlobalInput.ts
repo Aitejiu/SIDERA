@@ -1,5 +1,6 @@
 import { useEffect, useRef, type RefObject } from 'react';
 
+import { isComposingKey } from '../../shared/ui/imeGuard.js';
 import { hasOpenOverlay } from '../../shared/ui/overlayStack.js';
 
 export const COMPOSER_INTERACTIVE_SELECTOR = [
@@ -74,7 +75,7 @@ export function useComposerGlobalInput(options: ComposerGlobalInputOptions): voi
     const handleKeyDown = (event: KeyboardEvent) => {
       const current = optionsRef.current;
       if (!current.enabled || current.disabled === true) return;
-      if (event.defaultPrevented || event.isComposing) return;
+      if (event.defaultPrevented || isComposingKey(event)) return;
       if (event.metaKey || event.ctrlKey || event.altKey) return;
       if (event.key.length !== 1) return;
       if (hasOpenOverlay() || hasTextSelection()) return;
@@ -82,7 +83,6 @@ export function useComposerGlobalInput(options: ComposerGlobalInputOptions): voi
 
       event.preventDefault();
       current.insertText(event.key);
-      window.requestAnimationFrame(focusComposerAtEnd);
     };
 
     const handlePaste = (event: ClipboardEvent) => {
@@ -104,7 +104,6 @@ export function useComposerGlobalInput(options: ComposerGlobalInputOptions): voi
       if (text === '') return;
       event.preventDefault();
       current.insertText(text);
-      window.requestAnimationFrame(focusComposerAtEnd);
     };
 
     window.addEventListener('keydown', handleKeyDown, true);

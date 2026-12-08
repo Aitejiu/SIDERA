@@ -179,7 +179,7 @@ export function ChatPendingQueueBar({
                           type="button"
                           className="quiet-button"
                           aria-label="撤回并填入输入框"
-                          disabled={rowBusy}
+                          disabled={busy}
                           onClick={() => void onWithdrawAndFill(input)}
                         >
                           撤回并填入输入框

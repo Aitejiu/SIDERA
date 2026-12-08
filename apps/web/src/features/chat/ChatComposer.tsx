@@ -38,7 +38,10 @@ import {
   filterDirectorySuggestions,
   formatDirectoryCommand
 } from './directorySuggestions.js';
-import { parseDirectoryCommandInput, parseLocalCommandInput } from './draft.js';
+import {
+  parseDirectoryCommandInput,
+  parseLocalCommandInput
+} from './draft.js';
 import type { ChatDraftAttachment, ChatPastedTextBlock } from './draft.js';
 import { getAttachmentBlob } from './attachmentStorage.js';
 import { AttachmentLightbox } from './AttachmentLightbox.js';
@@ -227,6 +230,17 @@ function gitStatusShortCode(status: WorkspaceMentionCandidate['gitStatus']): str
   }
 }
 
+/** Shared by composer submit and ordinary-message authorization checks. */
+export function composeTextWithPastedBlocks(
+  text: string,
+  blocks: readonly ChatPastedTextBlock[]
+): string {
+  return [
+    ...blocks.map((block) => block.text),
+    ...(text.trim() !== '' ? [text] : [])
+  ].join('\n\n');
+}
+
 export function ChatComposer({
   chatId,
   value,
@@ -386,6 +400,7 @@ export function ChatComposer({
       if (event.key !== 'Escape' || event.defaultPrevented) return;
       if (!isTopOverlay(plusTokenRef.current)) return;
       event.preventDefault();
+      event.stopPropagation();
       setPlusOpen(false);
       plusTriggerRef.current?.focus();
     };
@@ -420,10 +435,7 @@ export function ChatComposer({
     for (const attachment of images) {
       if (attachmentPreviewsRef.current[attachment.clientUploadId] !== undefined) continue;
       if (attachmentPreviewLoadsRef.current.has(attachment.clientUploadId)) continue;
-      if (
-        typeof URL.createObjectURL !== 'function' ||
-        typeof getAttachmentBlob !== 'function'
-      ) {
+      if (typeof URL.createObjectURL !== 'function') {
         continue;
       }
       attachmentPreviewLoadsRef.current.add(attachment.clientUploadId);
@@ -458,8 +470,13 @@ export function ChatComposer({
     };
   }, []);
 
+  const previewBlock =
+    previewBlockId === null
+      ? undefined
+      : pastedBlocks.find((entry) => entry.id === previewBlockId);
+
   useEffect(() => {
-    if (previewBlockId === null) return;
+    if (previewBlock === undefined) return;
     pushOverlay(previewTokenRef.current);
     previewCloseRef.current?.focus();
     const handleKeyDown = (event: globalThis.KeyboardEvent) => {
@@ -467,16 +484,16 @@ export function ChatComposer({
       if (!isTopOverlay(previewTokenRef.current)) return;
       event.preventDefault();
       event.stopPropagation();
-      const target = pasteChipRefs.current.get(previewBlockId);
       setPreviewBlockId(null);
-      window.requestAnimationFrame(() => target?.focus());
     };
     document.addEventListener('keydown', handleKeyDown, true);
     return () => {
       removeOverlay(previewTokenRef.current);
       document.removeEventListener('keydown', handleKeyDown, true);
+      const target = pasteChipRefs.current.get(previewBlock.id);
+      window.requestAnimationFrame(() => target?.focus());
     };
-  }, [previewBlockId]);
+  }, [previewBlock !== undefined, previewBlockId]);
 
   const insertAtMention = () => {
     const next = value === '' || /\s$/.test(value) ? `${value}@` : `${value} @`;
@@ -789,6 +806,8 @@ export function ChatComposer({
     }
     setAtDismissed(false);
     setActiveAtIndex(0);
+    setHistoryIndex(null);
+    savedDraftBeforeHistoryRef.current = '';
   }, [chatId, isControlledActiveSkill]);
 
   useEffect(() => {
@@ -1084,10 +1103,7 @@ export function ChatComposer({
     if (localCommand !== null || directoryIntent.kind !== 'none') {
       return value;
     }
-    const combined = [
-      ...pastedBlocks.map((block) => block.text),
-      ...(value.trim() !== '' ? [value] : [])
-    ].join('\n\n');
+    const combined = composeTextWithPastedBlocks(value, pastedBlocks);
     if (commandLike) return combined;
     if (activeSkill !== null) {
       return formatSkillInvocationMessage(activeSkill, combined);
@@ -1158,6 +1174,10 @@ export function ChatComposer({
     const outgoing = resolveOutgoingText();
     try {
       const ok = await onSend(outgoing, projectRefs);
+      if (ok !== false) {
+        setHistoryIndex(null);
+        savedDraftBeforeHistoryRef.current = '';
+      }
       if (!isControlledActiveSkill && ok !== false && activeSkill !== null) {
         setInternalActiveSkill(null);
       }
@@ -1185,6 +1205,10 @@ export function ChatComposer({
     const outgoing = resolveOutgoingText();
     try {
       const ok = await onInterruptAndSend(outgoing, projectRefs);
+      if (ok !== false) {
+        setHistoryIndex(null);
+        savedDraftBeforeHistoryRef.current = '';
+      }
       if (!isControlledActiveSkill && ok !== false && activeSkill !== null) {
         setInternalActiveSkill(null);
       }
@@ -1500,9 +1524,14 @@ export function ChatComposer({
       <div
         className={`composer${running ? ' composer--running' : ''}`}
         onDragOver={(event) => {
+          if (disabled) return;
           event.preventDefault();
         }}
         onDrop={(event) => {
+          if (disabled) {
+            event.preventDefault();
+            return;
+          }
           event.preventDefault();
           const files = [...event.dataTransfer.files];
           if (files.length > 0) void onFiles(files);
@@ -2322,41 +2351,37 @@ export function ChatComposer({
           </div>
         </div>
       </div>
-      {previewBlockId !== null ? (() => {
-        const block = pastedBlocks.find((entry) => entry.id === previewBlockId);
-        if (block === undefined) return null;
-        return (
-          <div
-            className="composer-paste-preview"
-            role="presentation"
-            onMouseDown={(event) => {
-              if (event.target === event.currentTarget) setPreviewBlockId(null);
-            }}
+      {previewBlock !== undefined ? (
+        <div
+          className="composer-paste-preview"
+          role="presentation"
+          onMouseDown={(event) => {
+            if (event.target === event.currentTarget) setPreviewBlockId(null);
+          }}
+        >
+          <section
+            className="composer-paste-preview__dialog"
+            role="dialog"
+            aria-modal="true"
+            aria-label="粘贴文本预览"
           >
-            <section
-              className="composer-paste-preview__dialog"
-              role="dialog"
-              aria-modal="true"
-              aria-label="粘贴文本预览"
-            >
-              <header className="composer-paste-preview__head">
-                <strong>粘贴文本 · {block.lineCount} 行</strong>
-                <button
-                  ref={previewCloseRef}
-                  type="button"
-                  className="icon-button"
-                  aria-label="关闭粘贴文本预览"
-                  title="关闭粘贴文本预览"
-                  onClick={() => setPreviewBlockId(null)}
-                >
-                  <X size={16} aria-hidden="true" />
-                </button>
-              </header>
-              <pre>{block.text}</pre>
-            </section>
-          </div>
-        );
-      })() : null}
+            <header className="composer-paste-preview__head">
+              <strong>粘贴文本 · {previewBlock.lineCount} 行</strong>
+              <button
+                ref={previewCloseRef}
+                type="button"
+                className="icon-button"
+                aria-label="关闭粘贴文本预览"
+                title="关闭粘贴文本预览"
+                onClick={() => setPreviewBlockId(null)}
+              >
+                <X size={16} aria-hidden="true" />
+              </button>
+            </header>
+            <pre>{previewBlock.text}</pre>
+          </section>
+        </div>
+      ) : null}
       {lightbox !== null ? (
         <AttachmentLightbox
           src={lightbox.src}

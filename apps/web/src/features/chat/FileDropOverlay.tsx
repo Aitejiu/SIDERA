@@ -75,10 +75,12 @@ export function useFileDropZone(
         if (depthRef.current === 0) setActive(false);
       },
       onDrop: (event) => {
-        if (!enabled || !hasFilePayload(event)) return;
-        event.preventDefault();
+        if (!hasFilePayload(event)) return;
+        const handledByInner = event.defaultPrevented;
+        if (!handledByInner) event.preventDefault();
         const files = [...(event.dataTransfer?.files ?? [])];
         reset();
+        if (!enabled || handledByInner) return;
         if (files.length > 0) void onFilesRef.current(files);
       }
     }
