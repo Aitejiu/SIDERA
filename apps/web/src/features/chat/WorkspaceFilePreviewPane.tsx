@@ -1,9 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowLeft, ExternalLink, Image as ImageIcon, LoaderCircle, Plus } from 'lucide-react';
+import { ArrowLeft, Check, Clipboard, ExternalLink, Image as ImageIcon, LoaderCircle, Plus } from 'lucide-react';
 
 import { chatApi } from '../../shared/api/client.js';
 import { highlightCode } from '../../shared/ui/codeHighlight.js';
 import { fileLabel, type WorkspaceFileTarget } from './MarkdownFileLink.js';
+import { getPreferredLocalAppId } from './OpenInAppButton.js';
 import { workspaceImageUrl } from './ZoomableImage.js';
 
 export interface WorkspaceFilePreviewPaneProps {
@@ -35,8 +36,19 @@ export function WorkspaceFilePreviewPane({
   >({ status: 'loading' });
   const [openError, setOpenError] = useState<string | null>(null);
   const [opening, setOpening] = useState(false);
+  const [copied, setCopied] = useState(false);
+  const [selectedRange, setSelectedRange] = useState<{
+    readonly lineStart?: number;
+    readonly lineEnd?: number;
+  }>({ lineStart: target.lineStart, lineEnd: target.lineEnd });
   const lineRefs = useRef(new Map<number, HTMLDivElement>());
+  const anchorLineRef = useRef<number | undefined>(target.lineStart);
   const isImage = IMAGE_EXTENSIONS.test(target.relativePath);
+
+  useEffect(() => {
+    setSelectedRange({ lineStart: target.lineStart, lineEnd: target.lineEnd });
+    anchorLineRef.current = target.lineStart;
+  }, [target.lineEnd, target.lineStart, target.relativePath]);
 
   useEffect(() => {
     if (isImage) {
@@ -76,25 +88,62 @@ export function WorkspaceFilePreviewPane({
     return rows;
   }, [isImage, language, state]);
 
+  const effectiveTarget: WorkspaceFileTarget = {
+    relativePath: target.relativePath,
+    ...(selectedRange.lineStart === undefined
+      ? {}
+      : { lineStart: selectedRange.lineStart, lineEnd: selectedRange.lineEnd })
+  };
+
   useEffect(() => {
-    if (target.lineStart === undefined) return;
-    const element = lineRefs.current.get(target.lineStart);
+    if (effectiveTarget.lineStart === undefined) return;
+    const element = lineRefs.current.get(effectiveTarget.lineStart);
     element?.scrollIntoView?.({ block: 'center' });
-  }, [state.status, target.lineStart]);
+  }, [effectiveTarget.lineStart, state.status]);
+
+  useEffect(() => {
+    if (!copied) return;
+    const timer = window.setTimeout(() => setCopied(false), 1600);
+    return () => window.clearTimeout(timer);
+  }, [copied]);
+
+  const selectLine = (lineNumber: number, shiftKey: boolean) => {
+    if (shiftKey) {
+      const anchor = anchorLineRef.current ?? selectedRange.lineStart ?? lineNumber;
+      setSelectedRange({
+        lineStart: Math.min(anchor, lineNumber),
+        lineEnd: Math.max(anchor, lineNumber)
+      });
+      return;
+    }
+    anchorLineRef.current = lineNumber;
+    setSelectedRange({ lineStart: lineNumber, lineEnd: lineNumber });
+  };
 
   const openExternal = async () => {
     if (opening) return;
     setOpening(true);
     setOpenError(null);
+    const preferredAppId = getPreferredLocalAppId();
     try {
       await chatApi.openLocalWorkspaceTarget(chatId, {
         relativePath: target.relativePath,
-        ...(target.lineStart === undefined ? {} : { line: target.lineStart })
+        ...(effectiveTarget.lineStart === undefined ? {} : { line: effectiveTarget.lineStart }),
+        ...(preferredAppId === null ? {} : { appId: preferredAppId })
       });
     } catch (error) {
       setOpenError(error instanceof Error ? error.message : String(error));
     } finally {
       setOpening(false);
+    }
+  };
+
+  const copyRelativePath = async () => {
+    try {
+      await navigator.clipboard.writeText(target.relativePath);
+      setCopied(true);
+    } catch {
+      setCopied(false);
     }
   };
 
@@ -105,8 +154,8 @@ export function WorkspaceFilePreviewPane({
           <ArrowLeft size={13} aria-hidden="true" />
           返回文件树
         </button>
-        <code className="workspace-file-preview__path" title={fileLabel(target)}>
-          {fileLabel(target)}
+        <code className="workspace-file-preview__path" title={fileLabel(effectiveTarget)}>
+          {fileLabel(effectiveTarget)}
         </code>
         <div className="workspace-file-preview__actions">
           <button
@@ -114,14 +163,24 @@ export function WorkspaceFilePreviewPane({
             className="quiet-button"
             onClick={() =>
               onAddProjectRef({
-                relativePath: target.relativePath,
-                ...(target.lineStart === undefined
+                relativePath: effectiveTarget.relativePath,
+                ...(effectiveTarget.lineStart === undefined
                   ? {}
-                  : { lineStart: target.lineStart, lineEnd: target.lineEnd })
+                  : { lineStart: effectiveTarget.lineStart, lineEnd: effectiveTarget.lineEnd })
               })
             }
           >
             <Plus size={13} aria-hidden="true" />@ 引用到输入框
+          </button>
+          <button
+            type="button"
+            className="quiet-button"
+            aria-label="复制相对路径"
+            title={`复制相对路径 ${target.relativePath}`}
+            onClick={() => void copyRelativePath()}
+          >
+            {copied ? <Check size={13} aria-hidden="true" /> : <Clipboard size={13} aria-hidden="true" />}
+            {copied ? '已复制' : '复制相对路径'}
           </button>
           <button
             type="button"
@@ -161,9 +220,9 @@ export function WorkspaceFilePreviewPane({
           {lineTokens.map((tokens, index) => {
             const lineNumber = index + 1;
             const highlighted =
-              target.lineStart !== undefined &&
-              lineNumber >= target.lineStart &&
-              lineNumber <= (target.lineEnd ?? target.lineStart);
+              effectiveTarget.lineStart !== undefined &&
+              lineNumber >= effectiveTarget.lineStart &&
+              lineNumber <= (effectiveTarget.lineEnd ?? effectiveTarget.lineStart);
             return (
               <div
                 key={lineNumber}
@@ -174,7 +233,15 @@ export function WorkspaceFilePreviewPane({
                 className={`workspace-file-preview__line${highlighted ? ' is-highlighted-line' : ''}`}
                 data-line={lineNumber}
               >
-                <span className="workspace-file-preview__ln tabular-nums">{lineNumber}</span>
+                <button
+                  type="button"
+                  className="workspace-file-preview__ln tabular-nums"
+                  aria-label={`选择第 ${lineNumber} 行`}
+                  aria-pressed={highlighted}
+                  onClick={(event) => selectLine(lineNumber, event.shiftKey)}
+                >
+                  {lineNumber}
+                </button>
                 <code>
                   {tokens.map((token, tokenIndex) => (
                     <span

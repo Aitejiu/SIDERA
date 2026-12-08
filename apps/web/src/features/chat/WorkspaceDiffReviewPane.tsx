@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { Check, Copy, FileDiff, RotateCcw } from 'lucide-react';
+import { Check, Copy, FileDiff } from 'lucide-react';
 
 import { chatApi, chatWorkspaceFilePreviewUrl } from '../../shared/api/client.js';
 import { StudioSelect } from '../../shared/ui/StudioSelect.js';
@@ -20,6 +20,8 @@ export interface WorkspaceDiffReviewPaneProps {
   readonly workspaceSummary: ChatWorkspaceSummary | null;
   readonly workspaceSummaryState?: 'idle' | 'loading' | 'ready' | 'error';
   readonly turnReview: TurnDiffReviewRequest | null;
+  readonly latestTurnReview?: TurnDiffReviewRequest | null;
+  readonly onSelectTurnReview?: (request: TurnDiffReviewRequest) => void;
   readonly workspaceDirectoryChanged?: boolean;
   readonly onClearTurnReview: () => void;
 }
@@ -42,6 +44,8 @@ export function WorkspaceDiffReviewPane({
   workspaceSummary,
   workspaceSummaryState = 'ready',
   turnReview,
+  latestTurnReview = null,
+  onSelectTurnReview,
   workspaceDirectoryChanged,
   onClearTurnReview
 }: WorkspaceDiffReviewPaneProps) {
@@ -213,16 +217,34 @@ export function WorkspaceDiffReviewPane({
               : '当前工作区未提交变更'}
           </span>
         </span>
-        {turnReview !== null ? (
+        <div className="diff-review-pane__mode" role="group" aria-label="变更来源切换">
           <button
             type="button"
-            className="quiet-button diff-review-pane__switch-live"
+            className={`diff-review-pane__mode-btn${turnReview !== null ? ' is-active' : ''}`}
+            aria-pressed={turnReview !== null}
+            disabled={turnReview === null && latestTurnReview === null}
+            title={
+              turnReview === null && latestTurnReview === null
+                ? '当前会话暂无含文件改动的已完成轮次'
+                : undefined
+            }
+            onClick={() => {
+              if (turnReview === null && latestTurnReview !== null) {
+                onSelectTurnReview?.(latestTurnReview);
+              }
+            }}
+          >
+            本轮改动
+          </button>
+          <button
+            type="button"
+            className={`diff-review-pane__mode-btn${turnReview === null ? ' is-active' : ''}`}
+            aria-pressed={turnReview === null}
             onClick={onClearTurnReview}
           >
-            <RotateCcw size={12} aria-hidden="true" />
-            <span>切回工作区变更</span>
+            工作区未提交改动
           </button>
-        ) : null}
+        </div>
       </div>
 
       {fileChoices.length === 0 ? (

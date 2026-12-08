@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { ExternalLink, FileText, Clipboard, FolderOpen } from 'lucide-react';
 
 import { chatApi } from '../../shared/api/client.js';
@@ -118,7 +119,7 @@ export function MarkdownFileLink({
   const tokenRef = useRef<symbol>(Symbol('markdown-file-menu'));
   const onReturnFocusRef = useRef<() => void>(() => undefined);
   onReturnFocusRef.current = () => triggerRef.current?.focus();
-  const popoverStyle = useContainedPopoverStyle(triggerRef, menuOpen, 244, 'start', 'auto');
+  const popoverStyle = useContainedPopoverStyle(triggerRef, menuOpen, 244, 'start', 'auto', 'fixed');
   const fullPath =
     chatDirectory === undefined
       ? target.relativePath
@@ -189,7 +190,7 @@ export function MarkdownFileLink({
         <FileText size={12} aria-hidden="true" />
         <span>{highlightFindString(fileLabel(target), query, target.relativePath)}</span>
       </button>
-      {menuOpen ? (
+      {menuOpen && typeof document !== 'undefined' ? createPortal(
         <div
           ref={menuRef}
           className="composer-popover chat-file-menu"
@@ -235,7 +236,8 @@ export function MarkdownFileLink({
             <FolderOpen size={13} aria-hidden="true" />
             复制完整路径
           </button>
-        </div>
+        </div>,
+        document.body
       ) : null}
       {notice !== null ? (
         <span className="chat-file-link__notice" role="status">

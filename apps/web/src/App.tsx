@@ -2150,6 +2150,13 @@ export function App() {
           runtimePreferences={runtimePreferences}
           runtimeStatuses={runtimeStatuses}
           resources={resources}
+          chats={chats}
+          workspaceByChatId={workspaceByChatId}
+          onOpenChat={handleOpenChat}
+          leftSidebarOpen={layoutPrefs.leftSidebarOpen}
+          onToggleLeftSidebar={() =>
+            updateLayoutPrefs({ leftSidebarOpen: !layoutPrefs.leftSidebarOpen })
+          }
           onFirstUserMessage={(chatId, text) => {
             const current = chatsByIdRef.current.get(chatId);
             if (current !== undefined) {
