@@ -1670,3 +1670,142 @@ describe('CHAT-M2 R2 repairs', () => {
     expect(body).not.toHaveProperty('thinking');
   });
 });
+
+describe('CHAT-M2 QA-FIX pill and boundary repairs', () => {
+  it('clears the pending handoff when the role pill is collapsed and reopened', async () => {
+    const user = userEvent.setup();
+    api.switchChatRole.mockImplementation(async (_chatId, request) => ({
+      operationId: request.operationId,
+      chatId: baseChat.chatId,
+      status: 'accepted',
+      fromRoleId: ROLE_A.roleId,
+      toRoleId: ROLE_B.roleId,
+      targetRoleRevision: ROLE_B.revision,
+      runtimeId: runtime.runtimeId,
+      revision: 2
+    }));
+    api.getChat.mockResolvedValue({
+      ...baseChat,
+      roleId: ROLE_B.roleId,
+      revision: 2
+    });
+    renderWorkspace();
+    const trigger = screen.getByRole('button', { name: '切换当前智能体' });
+    await user.click(trigger);
+    let dialog = screen.getByRole('dialog', { name: '切换当前智能体' });
+    await user.click(within(dialog).getByRole('option', { name: /架构审校员/ }));
+    expect(within(dialog).getByRole('button', { name: '确认切换智能体' })).toBeVisible();
+
+    await user.click(trigger);
+    expect(screen.queryByRole('dialog', { name: '切换当前智能体' })).not.toBeInTheDocument();
+    await user.click(trigger);
+    dialog = screen.getByRole('dialog', { name: '切换当前智能体' });
+    expect(
+      within(dialog).queryByRole('button', { name: '确认切换智能体' })
+    ).not.toBeInTheDocument();
+
+    await user.click(within(dialog).getByRole('option', { name: /架构审校员/ }));
+    await user.click(within(dialog).getByRole('button', { name: '确认切换智能体' }));
+    await waitFor(() => expect(api.switchChatRole).toHaveBeenCalledTimes(1));
+    expect(api.switchChatRole.mock.calls[0]![1]).toMatchObject({
+      expectedRevision: 1,
+      roleId: ROLE_B.roleId
+    });
+  });
+
+  it('resets history navigation after an ordinary command-style send', async () => {
+    const user = userEvent.setup();
+    function OrdinaryHistoryHarness() {
+      const [value, setValue] = useState('');
+      return (
+        <ChatComposer
+          {...(composerProps({
+            value,
+            onChange: setValue,
+            sentHistory: ['旧历史', '/unknown-history'],
+            onSendOrdinary: vi.fn(async () => {
+              setValue('');
+            })
+          }) as Parameters<typeof ChatComposer>[0])}
+        />
+      );
+    }
+    render(<OrdinaryHistoryHarness />);
+    const textarea = screen.getByRole('textbox', { name: `给 ${ROLE_A.name} 发消息` });
+    fireEvent.keyDown(textarea, { key: 'ArrowUp' });
+    expect(textarea).toHaveValue('/unknown-history');
+    await user.click(screen.getByRole('button', { name: '作为普通消息发送' }));
+    await waitFor(() => expect(textarea).toHaveValue(''));
+    fireEvent.keyDown(textarea, { key: 'ArrowUp' });
+    expect(textarea).toHaveValue('/unknown-history');
+  });
+
+  it('copies an uploaded PNG blob into the migrated chat draft after first-send failure', async () => {
+    const user = userEvent.setup();
+    const bytes = 'migrated-png-bytes';
+    const sha256 = createHash('sha256').update(bytes).digest('hex');
+    const migratedChat: ChatSummary = {
+      ...baseChat,
+      chatId: 'migrated-png-chat',
+      title: '迁移图片'
+    };
+    api.createChat.mockResolvedValue(migratedChat);
+    api.uploadAttachment.mockImplementation(
+      async (
+        chatId: string,
+        input: { clientUploadId: string; blob: Blob }
+      ) => ({
+        chatId,
+        clientUploadId: input.clientUploadId,
+        attachmentId: 'migrated-png-attachment',
+        sizeBytes: input.blob.size,
+        sha256
+      })
+    );
+    api.submitInput.mockRejectedValueOnce(new Error('first send failed'));
+    fileStore.get.mockResolvedValue(new Blob([bytes], { type: 'image/png' }));
+    const onCreated = vi.fn();
+    render(
+      <ChatDraftHero
+        roles={[ROLE_A]}
+        configs={[config]}
+        runtimes={[runtime]}
+        runtimeStatuses={{ [runtime.runtimeId]: nativeStatus }}
+        loading={false}
+        error={null}
+        onCreated={onCreated}
+        onCancel={() => undefined}
+      />
+    );
+    await user.upload(
+      screen.getByLabelText('选择附件文件'),
+      new File([bytes], 'migrated.png', { type: 'image/png' })
+    );
+    await waitFor(() =>
+      expect(loadChatDraft('__new__').attachments[0]?.status).toBe('ready')
+    );
+    const uploadId = loadChatDraft('__new__').attachments[0]!.clientUploadId;
+    await user.type(
+      screen.getByRole('textbox', { name: `给 ${ROLE_A.name} 发消息` }),
+      '首句失败'
+    );
+    fireEvent.keyDown(screen.getByRole('textbox', { name: `给 ${ROLE_A.name} 发消息` }), {
+      key: 'Enter',
+      code: 'Enter'
+    });
+    await waitFor(() => expect(onCreated).toHaveBeenCalledTimes(1));
+    expect(api.uploadAttachment).toHaveBeenCalledTimes(1);
+    expect(fileStore.put).toHaveBeenCalledWith(
+      migratedChat.chatId,
+      uploadId,
+      expect.anything()
+    );
+    expect(fileStore.delete).toHaveBeenCalledWith('__new__', uploadId);
+    const migrated = loadChatDraft(migratedChat.chatId);
+    expect(migrated.attachments[0]).toMatchObject({
+      clientUploadId: uploadId,
+      status: 'ready',
+      attachmentId: 'migrated-png-attachment'
+    });
+  });
+});

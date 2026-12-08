@@ -178,7 +178,12 @@ export function ComposerRolePopover({
         }
         onClick={() => {
           const next = !open;
-          if (next) onOpen?.();
+          if (next) {
+            onOpen?.();
+          } else {
+            setPendingTarget(null);
+            setQuery('');
+          }
           setOpen(next);
         }}
       >

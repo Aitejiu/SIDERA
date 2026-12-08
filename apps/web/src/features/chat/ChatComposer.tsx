@@ -1198,6 +1198,8 @@ export function ChatComposer({
   const submitOrdinary = async () => {
     if (!canSendOrdinary || skillBlocked || onSendOrdinary === undefined) return;
     await onSendOrdinary(resolveOutgoingText(), projectRefs);
+    setHistoryIndex(null);
+    savedDraftBeforeHistoryRef.current = '';
   };
 
   const interruptAndSend = async () => {

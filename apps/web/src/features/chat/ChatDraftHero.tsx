@@ -728,6 +728,15 @@ export function ChatDraftHero({
       );
       for (const attachment of attachments) {
         if (uploaded.has(attachment.clientUploadId)) {
+          if (attachment.contentType.startsWith('image/')) {
+            const blob = await getAttachmentBlob(
+              NEW_CHAT_DRAFT_KEY,
+              attachment.clientUploadId
+            );
+            if (blob !== undefined) {
+              await putAttachmentBlob(chatId, attachment.clientUploadId, blob);
+            }
+          }
           await deleteAttachmentBlob(NEW_CHAT_DRAFT_KEY, attachment.clientUploadId);
           continue;
         }
