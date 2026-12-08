@@ -10200,6 +10200,8 @@
   display: grid;
   gap: 2px;
   padding: 4px;
+  bottom: auto;
+  right: auto;
 }
 
 .chat-header__copy-menu [role="menuitem"] {

@@ -7,6 +7,7 @@ import {
   type KeyboardEvent,
   type RefObject
 } from 'react';
+import { createPortal } from 'react-dom';
 import {
   Archive,
   ArrowUp,
@@ -2388,45 +2389,53 @@ export function ChatComposer({
           </div>
         </div>
       </div>
-      {previewBlock !== undefined ? (
-        <div
-          className="composer-paste-preview"
-          role="presentation"
-          onMouseDown={(event) => {
-            if (event.target === event.currentTarget) setPreviewBlockId(null);
-          }}
-        >
-          <section
-            className="composer-paste-preview__dialog"
-            role="dialog"
-            aria-modal="true"
-            aria-label="粘贴文本预览"
-          >
-            <header className="composer-paste-preview__head">
-              <strong>粘贴文本 · {previewBlock.lineCount} 行</strong>
-              <button
-                ref={previewCloseRef}
-                type="button"
-                className="icon-button"
-                aria-label="关闭粘贴文本预览"
-                title="关闭粘贴文本预览"
-                onClick={() => setPreviewBlockId(null)}
+      {previewBlock !== undefined && typeof document !== 'undefined'
+        ? createPortal(
+            <div
+              className="composer-paste-preview"
+              role="presentation"
+              onMouseDown={(event) => {
+                if (event.target !== event.currentTarget) return;
+                event.preventDefault();
+                setPreviewBlockId(null);
+              }}
+            >
+              <section
+                className="composer-paste-preview__dialog"
+                role="dialog"
+                aria-modal="true"
+                aria-label="粘贴文本预览"
               >
-                <X size={16} aria-hidden="true" />
-              </button>
-            </header>
-            <pre>{previewBlock.text}</pre>
-          </section>
-        </div>
-      ) : null}
-      {lightbox !== null ? (
-        <AttachmentLightbox
-          src={lightbox.src}
-          filename={lightbox.filename}
-          onClose={() => setLightbox(null)}
-          returnFocusRef={lightboxReturnFocusRef}
-        />
-      ) : null}
+                <header className="composer-paste-preview__head">
+                  <strong>粘贴文本 · {previewBlock.lineCount} 行</strong>
+                  <button
+                    ref={previewCloseRef}
+                    type="button"
+                    className="icon-button"
+                    aria-label="关闭粘贴文本预览"
+                    title="关闭粘贴文本预览"
+                    onClick={() => setPreviewBlockId(null)}
+                  >
+                    <X size={16} aria-hidden="true" />
+                  </button>
+                </header>
+                <pre>{previewBlock.text}</pre>
+              </section>
+            </div>,
+            document.body
+          )
+        : null}
+      {lightbox !== null && typeof document !== 'undefined'
+        ? createPortal(
+            <AttachmentLightbox
+              src={lightbox.src}
+              filename={lightbox.filename}
+              onClose={() => setLightbox(null)}
+              returnFocusRef={lightboxReturnFocusRef}
+            />,
+            document.body
+          )
+        : null}
     </div>
   );
 }

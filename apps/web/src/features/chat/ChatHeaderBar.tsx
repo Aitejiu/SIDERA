@@ -1092,7 +1092,15 @@ export function ChatHeaderBar({
               className="composer-popover chat-header__copy-menu"
               role="menu"
               aria-label="工作区快捷复制"
-              style={{ left: contextMenu.x, top: contextMenu.y, position: 'fixed', width: 228, zIndex: 150 }}
+              style={{
+                left: contextMenu.x,
+                top: contextMenu.y,
+                right: 'auto',
+                bottom: 'auto',
+                position: 'fixed',
+                width: 228,
+                zIndex: 150
+              }}
               onKeyDown={(event) => {
                 const items = [
                   ...(contextMenuRef.current?.querySelectorAll<HTMLButtonElement>(

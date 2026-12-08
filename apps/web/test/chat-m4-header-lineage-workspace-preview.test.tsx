@@ -74,6 +74,20 @@ vi.mock('../src/shared/api/client.js', async (importOriginal) => {
   };
 });
 
+const attachmentStore = vi.hoisted(() => ({
+  getAttachmentBlob: vi.fn(),
+  putAttachmentBlob: vi.fn(),
+  deleteAttachmentBlob: vi.fn(),
+  clearAttachmentBlobs: vi.fn()
+}));
+
+vi.mock('../src/features/chat/attachmentStorage.js', () => ({
+  getAttachmentBlob: attachmentStore.getAttachmentBlob,
+  putAttachmentBlob: attachmentStore.putAttachmentBlob,
+  deleteAttachmentBlob: attachmentStore.deleteAttachmentBlob,
+  clearAttachmentBlobs: attachmentStore.clearAttachmentBlobs
+}));
+
 class FakeEventSource {
   readonly url: string;
   close = vi.fn();
@@ -85,6 +99,7 @@ class FakeEventSource {
 }
 
 const { ChatWorkspace } = await import('../src/features/chat/ChatWorkspace.js');
+const { ChatComposer } = await import('../src/features/chat/ChatComposer.js');
 const { WorkspaceFilePreviewPane } = await import(
   '../src/features/chat/WorkspaceFilePreviewPane.js'
 );
@@ -459,6 +474,32 @@ function setupDefaultMocks(chat: ChatSummary = makeChat()) {
   });
 }
 
+function composerProps(overrides: Record<string, unknown> = {}) {
+  return {
+    value: '',
+    onChange: vi.fn(),
+    projectRefs: [],
+    onProjectRefsChange: vi.fn(),
+    projectContext: { authorized: true },
+    draftUnsaved: false,
+    attachments: [],
+    onFiles: vi.fn(),
+    onRemoveAttachment: vi.fn(),
+    onCheckAttachment: vi.fn(),
+    onRetryAttachment: vi.fn(),
+    onSend: vi.fn(async () => true),
+    onStop: vi.fn(async () => undefined),
+    sending: false,
+    stopping: false,
+    running: false,
+    disabled: false,
+    error: null,
+    blockedReason: null,
+    roleName: ROLE.name,
+    ...overrides
+  };
+}
+
 function renderWorkspace(
   chat: ChatSummary = makeChat(),
   overrides: {
@@ -720,6 +761,8 @@ describe('CHAT-M4 header lineage', () => {
     fireEvent.contextMenu(dirBtn, { clientX: 20, clientY: 30 });
     const menu = await screen.findByRole('menu', { name: '工作区快捷复制' });
     expect(menu.parentElement).toBe(document.body);
+    expect(menu.style.bottom).toBe('auto');
+    expect(menu.style.right).toBe('auto');
     await user.click(within(menu).getByRole('menuitem', { name: '复制完整目录路径' }));
     expect(clipboardWrite).toHaveBeenCalledWith('/repo/m4');
 
@@ -733,6 +776,51 @@ describe('CHAT-M4 header lineage', () => {
     const branchMenu = await screen.findByRole('menu', { name: '工作区快捷复制' });
     await user.click(within(branchMenu).getByRole('menuitem', { name: '复制分支名' }));
     expect(clipboardWrite).toHaveBeenCalledWith('feat/m4-header');
+
+    fireEvent.contextMenu(dirBtn, { clientX: 1439, clientY: 30 });
+    const clamped = await screen.findByRole('menu', { name: '工作区快捷复制' });
+    expect(parseFloat(clamped.style.left)).toBeLessThanOrEqual(window.innerWidth - 236);
+  });
+
+  it('copies a named unborn branch (main) while keeping the null-branch placeholder disabled', async () => {
+    const user = userEvent.setup();
+    const workspace = makeWorkspaceSummary();
+    chatApiMock.getChatWorkspace.mockResolvedValue(
+      makeWorkspaceSummary({
+        git: {
+          ...workspace.git!,
+          branch: 'main',
+          detached: false,
+          headShortSha: null
+        }
+      })
+    );
+    const clipboardWrite = vi.spyOn(navigator.clipboard, 'writeText');
+    renderWorkspace();
+    expect(await screen.findByText('main')).toBeVisible();
+    fireEvent.contextMenu(screen.getByLabelText('Git 仓库状态'), { clientX: 20, clientY: 30 });
+    const menu = await screen.findByRole('menu', { name: '工作区快捷复制' });
+    const copyBranch = within(menu).getByRole('menuitem', { name: '复制分支名' });
+    expect(copyBranch).toBeEnabled();
+    await user.click(copyBranch);
+    expect(clipboardWrite).toHaveBeenCalledWith('main');
+    cleanup();
+
+    chatApiMock.getChatWorkspace.mockResolvedValue(
+      makeWorkspaceSummary({
+        git: {
+          ...workspace.git!,
+          branch: null,
+          detached: false,
+          headShortSha: null
+        }
+      })
+    );
+    renderWorkspace();
+    expect(await screen.findByText('初始分支')).toBeVisible();
+    fireEvent.contextMenu(screen.getByLabelText('Git 仓库状态'), { clientX: 20, clientY: 30 });
+    const disabledMenu = await screen.findByRole('menu', { name: '工作区快捷复制' });
+    expect(within(disabledMenu).getByRole('menuitem', { name: '复制分支名' })).toBeDisabled();
   });
 
   it('disables copying a branch for an initial repository without commits but keeps the directory copy', async () => {
@@ -1087,5 +1175,66 @@ describe('CHAT-M4 file link portal', () => {
     const menu = await screen.findByRole('menu', { name: '文件操作' });
     expect(menu.parentElement).toBe(document.body);
     expect(document.querySelector('p [role="menu"]')).toBeNull();
+  });
+});
+
+describe('CHAT-M4 QA-FIX portals', () => {
+  it('portals the large-paste preview to document.body and prevents overlay focus loss', async () => {
+    const user = userEvent.setup();
+    render(<ChatComposer {...(composerProps() as Parameters<typeof ChatComposer>[0])} />);
+    const textarea = screen.getByRole('textbox', { name: `给 ${ROLE.name} 发消息` });
+    const large = Array.from({ length: 160 }, (_, index) => `line ${index}`).join('\n');
+    fireEvent.paste(textarea, {
+      clipboardData: { files: [], getData: () => large }
+    });
+    await user.click(screen.getByRole('button', { name: '预览粘贴文本' }));
+    const overlay = document.querySelector('.composer-paste-preview');
+    expect(overlay).not.toBeNull();
+    expect(overlay!.parentElement).toBe(document.body);
+    expect(screen.getByRole('dialog', { name: '粘贴文本预览' })).toBeVisible();
+    const mouseDown = new MouseEvent('mousedown', { bubbles: true, cancelable: true });
+    fireEvent(overlay!, mouseDown);
+    expect(mouseDown.defaultPrevented).toBe(true);
+    expect(
+      screen.queryByRole('dialog', { name: '粘贴文本预览' })
+    ).not.toBeInTheDocument();
+  });
+
+  it('portals the attachment lightbox to document.body', async () => {
+    const user = userEvent.setup();
+    attachmentStore.getAttachmentBlob.mockResolvedValue(
+      new Blob(['png'], { type: 'image/png' })
+    );
+    Object.defineProperty(URL, 'createObjectURL', {
+      configurable: true,
+      value: vi.fn(() => 'blob:qa-preview')
+    });
+    Object.defineProperty(URL, 'revokeObjectURL', {
+      configurable: true,
+      value: vi.fn()
+    });
+    render(
+      <ChatComposer
+        {...(composerProps({
+          draftStorageChatId: CHAT_ID,
+          attachments: [
+            {
+              clientUploadId: 'qa-upload',
+              filename: 'qa-shot.png',
+              contentType: 'image/png',
+              sizeBytes: 3,
+              status: 'ready'
+            }
+          ]
+        }) as Parameters<typeof ChatComposer>[0])}
+      />
+    );
+    const thumb = await screen.findByRole('button', { name: '预览图片附件 qa-shot.png' });
+    await user.click(thumb);
+    const dialog = screen.getByRole('dialog', { name: '图片附件 qa-shot.png' });
+    expect(dialog).toBeVisible();
+    const lightbox = document.querySelector('.attachment-lightbox');
+    expect(lightbox).not.toBeNull();
+    expect(lightbox!.parentElement).toBe(document.body);
   });
 });
