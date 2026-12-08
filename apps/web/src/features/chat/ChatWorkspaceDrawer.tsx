@@ -1108,7 +1108,7 @@ export function ChatWorkspaceDrawer({
               </button>
             </div>
 
-            {!showDiffTab ? (
+            {!showDiffTab && filePreviewTarget === null ? (
               <div className="workspace-drawer__filter">
                 <Search size={13} aria-hidden="true" />
                 <input

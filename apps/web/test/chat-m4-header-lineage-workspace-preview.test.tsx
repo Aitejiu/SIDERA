@@ -100,6 +100,10 @@ class FakeEventSource {
 
 const { ChatWorkspace } = await import('../src/features/chat/ChatWorkspace.js');
 const { ChatComposer } = await import('../src/features/chat/ChatComposer.js');
+const { WorkbenchSidebar } = await import('../src/app/WorkbenchSidebar.js');
+const { MermaidBlock } = await import('../src/features/chat/MermaidBlock.js');
+const { ZoomableImage } = await import('../src/features/chat/ZoomableImage.js');
+const { markChatUnread } = await import('../src/features/chat/unreadState.js');
 const { WorkspaceFilePreviewPane } = await import(
   '../src/features/chat/WorkspaceFilePreviewPane.js'
 );
@@ -1036,7 +1040,11 @@ describe('CHAT-M4 workspace drawer and preview', () => {
     const fileButton = await within(drawer).findByRole('button', { name: 'app.ts' });
     await user.click(fileButton);
     expect(await screen.findByRole('region', { name: '工作区文件预览' })).toBeVisible();
+    expect(within(drawer).queryByRole('searchbox', { name: '筛选工作区文件' })).toBeNull();
     await user.click(screen.getByRole('button', { name: '返回文件树' }));
+    expect(
+      within(drawer).getByRole('searchbox', { name: '筛选工作区文件' })
+    ).toBeVisible();
 
     await user.click(within(drawer).getByRole('tab', { name: /Git 变更/ }));
     expect(
@@ -1188,6 +1196,7 @@ describe('CHAT-M4 QA-FIX portals', () => {
       clipboardData: { files: [], getData: () => large }
     });
     await user.click(screen.getByRole('button', { name: '预览粘贴文本' }));
+    expect(screen.getByRole('button', { name: '预览粘贴文本' })).not.toHaveTextContent('📄');
     const overlay = document.querySelector('.composer-paste-preview');
     expect(overlay).not.toBeNull();
     expect(overlay!.parentElement).toBe(document.body);
@@ -1236,5 +1245,89 @@ describe('CHAT-M4 QA-FIX portals', () => {
     const lightbox = document.querySelector('.attachment-lightbox');
     expect(lightbox).not.toBeNull();
     expect(lightbox!.parentElement).toBe(document.body);
+  });
+});
+
+describe('CHAT-UX-FIX regressions', () => {
+  it('keeps the worktree label and wraps the branch text for ellipsis', async () => {
+    const parent = makeChat({ chatId: PARENT_ID, title: '主协调会话', parentChatId: undefined });
+    const child = makeChat({
+      chatId: CHILD_A,
+      title: '子任务 A',
+      directory: '/repo/m4-worktree-a',
+      parentChatId: PARENT_ID,
+      currentExecutionState: 'running'
+    });
+    render(
+      <WorkbenchSidebar
+        active={'chats' as never}
+        chats={[parent, child]}
+        roles={[ROLE]}
+        configs={[CONFIG]}
+        runtimes={[RUNTIME]}
+        workspaceByChatId={{
+          [CHILD_A]: makeWorkspaceSummary({
+            chatId: CHILD_A,
+            workspaceDirectory: '/repo/m4-worktree-a',
+            directoryName: 'm4-worktree-a',
+            git: {
+              ...makeWorkspaceSummary().git!,
+              branch: 'feat/m4-header',
+              isWorktree: true
+            }
+          })
+        }}
+        showSessionTree
+        onOpenChats={vi.fn()}
+        onOpenRoles={vi.fn()}
+        onOpenSkills={vi.fn()}
+        onOpenRuntimes={vi.fn()}
+        onOpenConnections={vi.fn()}
+      />
+    );
+    expect(screen.getByText('🌿 worktree')).toBeVisible();
+    const branch = screen.getByText('feat/m4-header');
+    expect(branch).toHaveClass('workbench-project-row__branch-text');
+  });
+
+  it('caps Mermaid flow and sequence SVGs at their natural width and tightens the first layer', () => {
+    const flow = render(<MermaidBlock source={'flowchart TD\nA[开始] --> B[完成]'} />);
+    const flowSvg = flow.container.querySelector('.mermaid-svg') as SVGElement;
+    expect(flowSvg).toHaveStyle('max-width: 360px');
+    expect(flowSvg).toHaveAttribute('viewBox', '0 0 360 352');
+    expect(flowSvg.querySelector('rect')).toHaveAttribute('y', '20');
+    flow.unmount();
+
+    const sequence = render(
+      <MermaidBlock source={'sequenceDiagram\nA->>B: hello\nB->>A: world'} />
+    );
+    const sequenceSvg = sequence.container.querySelector('.mermaid-svg') as SVGElement;
+    expect(sequenceSvg).toHaveStyle('max-width: 400px');
+  });
+
+  it('renders a dash-free unread divider', async () => {
+    markChatUnread(CHAT_ID);
+    renderWorkspace();
+    const separator = await screen.findByRole('separator', { name: '上次查看位置' });
+    expect(separator).toHaveTextContent('以上为上次查看位置');
+    expect(separator).not.toHaveTextContent('——');
+  });
+
+  it('portals the zoomable image lightbox and trajectory overlay to document.body', async () => {
+    const user = userEvent.setup();
+    const image = render(
+      <ZoomableImage src="logo.png" alt="logo" chatId={CHAT_ID} chatDirectory="/repo/m4" />
+    );
+    await user.click(screen.getByRole('button', { name: '放大图片 logo.png' }));
+    const imageDialog = screen.getByRole('dialog', { name: '图片预览 logo.png' });
+    expect(imageDialog.closest('.chat-image-lightbox')!.parentElement).toBe(document.body);
+    image.unmount();
+
+    renderWorkspace();
+    await user.click(screen.getByRole('button', { name: '聊天菜单' }));
+    await user.click(screen.getByRole('menuitem', { name: '查看原始执行轨迹' }));
+    const overlay = document.querySelector('.trajectory-overlay');
+    expect(overlay).not.toBeNull();
+    expect(overlay!.parentElement).toBe(document.body);
   });
 });

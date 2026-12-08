@@ -672,7 +672,7 @@ export function WorkbenchSidebar({
         {branch !== null ? (
           <span className="workbench-project-row__branch" title={workspace?.git?.repoRoot}>
             <GitBranch size={10} aria-hidden="true" />
-            {branch}
+            <span className="workbench-project-row__branch-text">{branch}</span>
           </span>
         ) : null}
       </span>

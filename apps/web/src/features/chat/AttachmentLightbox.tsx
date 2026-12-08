@@ -52,7 +52,9 @@ export function AttachmentLightbox({
       className="attachment-lightbox"
       role="presentation"
       onMouseDown={(event) => {
-        if (event.target === event.currentTarget) onCloseRef.current();
+        if (event.target !== event.currentTarget) return;
+        event.preventDefault();
+        onCloseRef.current();
       }}
     >
       <section

@@ -1793,7 +1793,7 @@ function ChatMessages({
               ) : null}
               {unreadTurnIndex === turnIndex ? (
                 <div className="chat-unread-divider" role="separator" aria-label="上次查看位置">
-                  —— 以上为上次查看位置 ——
+                  <span>以上为上次查看位置</span>
                 </div>
               ) : null}
               <div className="turn-group" data-turn-index={turnIndex}>
@@ -8181,7 +8181,8 @@ function ChatWorkspaceSession({
           )
         : null}
 
-      {trajectoryOpen ? (
+      {trajectoryOpen && typeof document !== 'undefined'
+        ? createPortal(
         <div
           className="trajectory-overlay"
           role="presentation"
@@ -8227,8 +8228,10 @@ function ChatWorkspaceSession({
               />
             </div>
           </section>
-        </div>
-      ) : null}
+        </div>,
+            document.body
+          )
+        : null}
 
       {rolePickerOpen ? (
         <ChatRolePicker

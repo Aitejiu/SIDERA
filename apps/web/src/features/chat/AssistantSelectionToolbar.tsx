@@ -107,7 +107,7 @@ export function AssistantSelectionToolbar({
         setPosition(null);
       }}
     >
-      <MessageSquareQuote size={13} aria-hidden="true" />❝ 引用追问
+      <MessageSquareQuote size={13} aria-hidden="true" />引用追问
     </button>
   );
 }

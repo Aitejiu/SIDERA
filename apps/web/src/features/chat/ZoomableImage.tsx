@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { Minus, Plus, X } from 'lucide-react';
 
 import { isTopOverlay, pushOverlay, removeOverlay } from '../../shared/ui/overlayStack.js';
@@ -83,7 +84,8 @@ export function ZoomableImage({ src, alt, chatId, chatDirectory }: ZoomableImage
       >
         <img src={url} alt={alt} loading="lazy" />
       </button>
-      {open ? (
+      {open && typeof document !== 'undefined'
+        ? createPortal(
         <div
           className="chat-image-lightbox"
           role="presentation"
@@ -135,8 +137,10 @@ export function ZoomableImage({ src, alt, chatId, chatDirectory }: ZoomableImage
               <img src={url} alt={alt} style={{ transform: `scale(${scale})` }} />
             </div>
           </section>
-        </div>
-      ) : null}
+        </div>,
+            document.body
+          )
+        : null}
     </span>
   );
 }

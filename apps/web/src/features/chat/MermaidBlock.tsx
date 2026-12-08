@@ -203,7 +203,7 @@ function FlowSvg({ diagram }: { readonly diagram: Extract<Diagram, { kind: 'flow
     ? Math.max(360, (maxRows + 1) * 170)
     : Math.max(360, (maxLayer + 1) * 200);
   const height = vertical
-    ? Math.max(180, (maxLayer + 1) * 120 + 40)
+    ? Math.max(180, (maxLayer + 1) * 120 + 112)
     : Math.max(160, maxRows * 100 + 80);
   const nodeById = new Map(diagram.nodes.map((node) => [node.id, node]));
   const positions = new Map<string, { x: number; y: number }>();
@@ -214,7 +214,7 @@ function FlowSvg({ diagram }: { readonly diagram: Extract<Diagram, { kind: 'flow
       positions.set(
         node.id,
         vertical
-          ? { x: width / 2 + (row - (list.length - 1) / 2) * 170, y: 80 + layerIndex * 120 }
+          ? { x: width / 2 + (row - (list.length - 1) / 2) * 170, y: 44 + layerIndex * 120 }
           : { x: 110 + layerPosition * 200, y: 80 + row * 100 }
       );
     });
@@ -222,6 +222,7 @@ function FlowSvg({ diagram }: { readonly diagram: Extract<Diagram, { kind: 'flow
   return (
     <svg
       className="mermaid-svg"
+      style={{ maxWidth: `${width}px` }}
       viewBox={`0 0 ${width} ${height}`}
       role="img"
       aria-label="Mermaid 图表"
@@ -311,6 +312,7 @@ function SequenceSvg({
   return (
     <svg
       className="mermaid-svg"
+      style={{ maxWidth: `${width}px` }}
       viewBox={`0 0 ${width} ${height}`}
       role="img"
       aria-label="Mermaid 时序图"

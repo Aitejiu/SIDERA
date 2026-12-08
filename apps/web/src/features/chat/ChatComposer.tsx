@@ -1698,7 +1698,7 @@ export function ChatComposer({
                   onClick={() => setPreviewBlockId(block.id)}
                 >
                   <FileText size={12} aria-hidden="true" />
-                  <span>📄 粘贴文本 · {block.lineCount} 行</span>
+                  <span>粘贴文本 · {block.lineCount} 行</span>
                   <small>{block.charCount.toLocaleString('zh-CN')} 字符</small>
                 </button>
                 <button
