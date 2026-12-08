@@ -203,7 +203,7 @@ function FlowSvg({ diagram }: { readonly diagram: Extract<Diagram, { kind: 'flow
     ? Math.max(360, (maxRows + 1) * 170)
     : Math.max(360, (maxLayer + 1) * 200);
   const height = vertical
-    ? Math.max(180, (maxLayer + 1) * 120 + 112)
+    ? Math.max(92, maxLayer * 120 + 92)
     : Math.max(160, maxRows * 100 + 80);
   const nodeById = new Map(diagram.nodes.map((node) => [node.id, node]));
   const positions = new Map<string, { x: number; y: number }>();

@@ -7323,9 +7323,9 @@
   display: inline-flex;
   align-items: center;
   gap: 3px;
-  flex: 0 1 120px;
+  flex: 0 1 auto;
   max-width: 120px;
-  min-width: 24px;
+  min-width: 0;
   overflow: hidden;
   color: var(--secondary);
   font-family: var(--font-mono);
@@ -8128,7 +8128,7 @@
 }
 
 .workbench-project-row__agent-name {
-  flex: 0 1 auto;
+  flex: 0 4 auto;
   min-width: 0;
   overflow: hidden;
   color: var(--secondary);
@@ -8136,11 +8136,6 @@
   line-height: 15px;
   text-overflow: ellipsis;
   white-space: nowrap;
-}
-
-.workbench-project-row__sub .workbench-project-row__branch {
-  flex: 0 1 72px;
-  max-width: 72px;
 }
 
 .workbench-session-row {
@@ -8530,8 +8525,10 @@
 .workbench-row-wrap:hover .workbench-project-row,
 .workbench-row-wrap:focus-within .workbench-project-row,
 .workbench-row-wrap:hover .workbench-recent-row,
-.workbench-row-wrap:focus-within .workbench-recent-row {
-  padding-right: 78px;
+.workbench-row-wrap:focus-within .workbench-recent-row,
+.workbench-row-wrap:hover .workbench-session-row,
+.workbench-row-wrap:focus-within .workbench-session-row {
+  padding-right: 76px;
 }
 
 .workbench-row-wrap:hover .workbench-project-row__time,
@@ -8540,7 +8537,7 @@
 .workbench-row-wrap:focus-within .workbench-project-row__time,
 .workbench-row-wrap:focus-within .workbench-session-row__time,
 .workbench-row-wrap:focus-within .workbench-recent-row__top time {
-  visibility: hidden;
+  display: none;
 }
 
 .workbench-row-actions__btn {
@@ -9889,7 +9886,7 @@
 .chat-find-mark { background: color-mix(in srgb, #f59e0b 32%, transparent); color: inherit; border-radius: 2px; }
 .chat-find-mark.is-current { background: #f59e0b; color: #111827; }
 
-.chat-unread-divider { display: flex; align-items: center; gap: 10px; margin: 12px auto 10px; max-width: 520px; padding: 2px 12px; color: var(--focus); font-size: 11px; white-space: nowrap; }
+.chat-unread-divider { display: flex; align-items: center; gap: 10px; width: 100%; margin: 12px auto 10px; max-width: 520px; padding: 2px 12px; color: var(--focus); font-size: 11px; white-space: nowrap; }
 .chat-unread-divider::before,
 .chat-unread-divider::after { content: ''; flex: 1 1 auto; height: 1px; background: color-mix(in srgb, var(--focus) 35%, var(--line)); }
 .user-text-wrap { position: relative; }
