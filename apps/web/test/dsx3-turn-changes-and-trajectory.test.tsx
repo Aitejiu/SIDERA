@@ -2097,8 +2097,8 @@ describe('DSX-3 Post-R3 closures', () => {
   });
 });
 
-describe('DSX-3 ChatWorkspace end-to-end integration (zero extra fetches on 对话 | 轨迹)', () => {
-  it('mounts collapsed TurnChangesCard, switches 对话 | 轨迹 with zero model re-fetches, preserves draft, and opens drawer diff tab', async () => {
+describe('DSX-3 ChatWorkspace end-to-end integration (zero extra fetches on trajectory drawer)', () => {
+  it('mounts collapsed TurnChangesCard, opens the raw trajectory drawer with zero model re-fetches, preserves draft, and opens drawer diff tab', async () => {
     const { inputs, records, executionModels } = makeSampleRecords();
     const chat = makeChat();
     const role = makeRole();
@@ -2139,14 +2139,18 @@ describe('DSX-3 ChatWorkspace end-to-end integration (zero extra fetches on 对�
     const execCallsBeforeSwitch = api.getExecution.mock.calls.length;
     const recordCallsBeforeSwitch = api.getRecords.mock.calls.length;
 
-    // Switch to 轨迹 tab -> zero extra model/record fetches
-    fireEvent.click(screen.getByRole('tab', { name: '轨迹' }));
+    // Open 聊天菜单 -> 查看原始执行轨迹 -> zero extra model/record fetches
+    fireEvent.click(screen.getByRole('button', { name: '聊天菜单' }));
+    fireEvent.click(
+      await screen.findByRole('menuitem', { name: '查看原始执行轨迹' })
+    );
     expect(await screen.findByRole('toolbar', { name: '轨迹工具栏' })).toBeVisible();
     expect(api.getExecution.mock.calls.length).toBe(execCallsBeforeSwitch);
     expect(api.getRecords.mock.calls.length).toBe(recordCallsBeforeSwitch);
 
-    // Switch back to 对话 tab -> draft preserved
-    fireEvent.click(screen.getByRole('tab', { name: '对话' }));
+    // Close the drawer -> draft preserved
+    fireEvent.click(screen.getByRole('button', { name: '关闭原始执行轨迹' }));
+    expect(screen.queryByRole('toolbar', { name: '轨迹工具栏' })).not.toBeInTheDocument();
     expect(
       screen.getByRole('textbox', { name: '给 前端架构师 发消息' })
     ).toHaveValue('保留未发送草稿');

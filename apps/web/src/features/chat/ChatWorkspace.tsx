@@ -1,6 +1,7 @@
 import {
   Fragment,
   useCallback,
+  useContext,
   useEffect,
   useLayoutEffect,
   useId,
@@ -43,11 +44,21 @@ import { ApiError, chatApi, listAllInputs, listAllRecords } from '../../shared/a
 import { Dialog } from '../../shared/ui/Dialog.js';
 import { isComposingKey } from '../../shared/ui/imeGuard.js';
 import {
+  hasOpenOverlay,
+  isTopOverlay,
+  pushOverlay,
+  removeOverlay
+} from '../../shared/ui/overlayStack.js';
+import {
   deleteAttachmentBlob,
   getAttachmentBlob,
   putAttachmentBlob
 } from './attachmentStorage.js';
-import { ChatComposer, composeTextWithPastedBlocks } from './ChatComposer.js';
+import {
+  ChatComposer,
+  composeQuotedText,
+  composeTextWithPastedBlocks
+} from './ChatComposer.js';
 import { ChatPendingQueueBar } from './ChatPendingQueueBar.js';
 import { PlanApprovalBanner } from './PlanApprovalBanner.js';
 import { FileDropOverlay, useFileDropZone } from './FileDropOverlay.js';
@@ -57,6 +68,18 @@ import {
   type WorkspaceDrawerTab
 } from './ChatWorkspaceDrawer.js';
 import { ChatTrajectoryView } from './ChatTrajectoryView.js';
+import { ChatMarkdown } from './ChatMarkdown.js';
+import type { WorkspaceFileTarget } from './MarkdownFileLink.js';
+import { WorkspaceFilePreviewPane } from './WorkspaceFilePreviewPane.js';
+import { AssistantSelectionToolbar } from './AssistantSelectionToolbar.js';
+import { TimelineMinimap } from './TimelineMinimap.js';
+import {
+  ThreadFindBar,
+  ThreadFindContext,
+  highlightFindString
+} from './ThreadFindBar.js';
+import { useStickToBottom } from './useStickToBottom.js';
+import { NEW_CHAT_DRAFT_KEY } from './ChatDraftHero.js';
 import { OpenInAppButton } from './OpenInAppButton.js';
 import {
   TurnChangesCard,
@@ -81,7 +104,7 @@ import {
 } from './slashCommands.js';
 import { TurnActivityTimeline } from './TurnActivityTimeline.js';
 import { TurnSnapshotPanel } from './TurnSnapshotPanel.js';
-import { ChatMarkdown, ChatCopyButton } from './ChatMarkdown.js';
+import { ChatCopyButton } from './ChatMarkdown.js';
 import type {
   ExecutionTrace,
   TraceItem,
@@ -104,6 +127,7 @@ import {
   parseLocalCommandInput,
   persistChatDraft,
   restoreChatDraft,
+  saveNewChatDraftMeta,
   subscribeChatDraft,
   updateChatDraft,
   type ChatDraftAttachment,
@@ -208,6 +232,7 @@ import {
   type ContextRestartIntent
 } from './contextRestartIntent.js';
 import { useChatData } from './useChatData.js';
+import { loadChatReadState } from './unreadState.js';
 import type {
   ChatContextRestartReceipt,
   ChatDirectorySuggestion,
@@ -1365,7 +1390,65 @@ function focusApprovalFallback(root: HTMLElement | null): void {
   if (input !== null && !input.disabled) input.focus();
 }
 
-const readingPositions = new Map<string, { top: number; stick: boolean }>();
+function UserMessageContent({ input }: { readonly input: ChatInput }) {
+  const query = useContext(ThreadFindContext);
+  const [expanded, setExpanded] = useState(false);
+  const [measuredOverflow, setMeasuredOverflow] = useState(false);
+  const wrapRef = useRef<HTMLDivElement>(null);
+  const parsedSkill = parseFormattedSkillMessage(input.text);
+  const body = parsedSkill === null ? input.text : parsedSkill.body;
+  const lineCount = body === '' ? 1 : body.split(/\r?\n/).length;
+  const foldable = lineCount > 8 || body.length > 480 || measuredOverflow;
+
+  useLayoutEffect(() => {
+    const element = wrapRef.current;
+    if (element === null) return;
+    if (element.scrollHeight > 200) setMeasuredOverflow(true);
+  }, [body]);
+
+  const textNode = (
+    <p className="user-text">{highlightFindString(body, query, input.inputId)}</p>
+  );
+
+  if (parsedSkill === null && !foldable) return textNode;
+
+  return (
+    <>
+      {parsedSkill !== null ? (
+        <div className="user-skill-message">
+          <span className="user-skill-badge">
+            <span>✦ {parsedSkill.skillName}</span>
+          </span>
+          {body !== '' ? (
+            <div
+              ref={wrapRef}
+              className={`user-text-wrap${foldable && !expanded ? ' is-collapsed' : ''}`}
+            >
+              <p className="user-text">{highlightFindString(body, query, input.inputId)}</p>
+            </div>
+          ) : null}
+        </div>
+      ) : (
+        <div
+          ref={wrapRef}
+          className={`user-text-wrap${foldable && !expanded ? ' is-collapsed' : ''}`}
+        >
+          {textNode}
+        </div>
+      )}
+      {foldable ? (
+        <button
+          type="button"
+          className="user-text-fold"
+          aria-expanded={expanded}
+          onClick={() => setExpanded((value) => !value)}
+        >
+          {expanded ? '收起' : `展开全部（${lineCount} 行）`}
+        </button>
+      ) : null}
+    </>
+  );
+}
 
 function ChatMessages({
   chat,
@@ -1384,7 +1467,15 @@ function ChatMessages({
   onCheckApproval,
   checkingApprovalKey,
   executionModels,
-  priorityCancellations
+  priorityCancellations,
+  onEditAndResend,
+  onRetryTurn,
+  onForkTurn,
+  onQuoteText,
+  onOpenWorkspaceFile,
+  canRetryTurn,
+  unreadTurnIndex,
+  composerTextareaRef
 }: {
   readonly chat: ChatSummary;
   readonly records: readonly ChatRecord[];
@@ -1407,13 +1498,29 @@ function ChatMessages({
   readonly checkingApprovalKey: string | null;
   readonly executionModels: Readonly<Record<string, ExecutionSnapshot>>;
   readonly priorityCancellations: ReadonlyMap<string, string>;
+  readonly onEditAndResend: (input: ChatInput) => void;
+  readonly onRetryTurn: (input: ChatInput) => void;
+  readonly onForkTurn: (turnIndex: number) => void;
+  readonly onQuoteText: (text: string) => void;
+  readonly onOpenWorkspaceFile: (target: WorkspaceFileTarget) => void;
+  readonly canRetryTurn: boolean;
+  readonly unreadTurnIndex: number | null;
+  readonly composerTextareaRef: RefObject<HTMLTextAreaElement | null>;
 }) {
   const chatId = chat.chatId;
-  const scrollRef = useRef<HTMLDivElement>(null);
-  const stickRef = useRef(true);
-  const restoredRef = useRef(false);
-  const pendingRestoreRef = useRef<{ top: number; stick: boolean } | null>(null);
-  const [showJump, setShowJump] = useState(false);
+  const rootRef = useRef<HTMLDivElement>(null);
+  const [findOpen, setFindOpen] = useState(false);
+  const [findQuery, setFindQuery] = useState('');
+  const [activeTurnIndex, setActiveTurnIndex] = useState(0);
+  const getMessagesContainer = useCallback(() => scrollRef.current, []);
+  const lastTurn = turns.at(-1);
+  const contentVersion = `${turns.length}:${lastTurn?.input.updatedAt ?? ''}:${
+    lastTurn?.assistant?.text.length ?? 0
+  }`;
+  const { scrollRef, showJump, jump, handleScroll } = useStickToBottom({
+    chatId,
+    contentVersion
+  });
   const localPlacement = useMemo(
     () => placeLocalCommands(turns, records, chatId),
     [turns, records, chatId]
@@ -1440,78 +1547,65 @@ function ChatMessages({
     [localPlacement]
   );
 
-  const updateJump = useCallback(() => {
-    const element = scrollRef.current;
-    if (!element) return;
-    if (element.scrollHeight <= element.clientHeight + 1) {
-      setShowJump(false);
-      return;
+  const handleMessagesScroll = () => {
+    handleScroll();
+    const container = scrollRef.current;
+    if (container === null) return;
+    const groups = [...container.querySelectorAll<HTMLElement>('[data-turn-index]')];
+    let active = 0;
+    for (const group of groups) {
+      const index = Number(group.dataset.turnIndex ?? '0');
+      if (group.offsetTop <= container.scrollTop + container.clientHeight * 0.4) {
+        active = index;
+      }
     }
-    const distance = element.scrollHeight - element.scrollTop - element.clientHeight;
-    stickRef.current = distance < 48;
-    readingPositions.set(chatId, {
-      top: element.scrollTop,
-      stick: stickRef.current
-    });
-    setShowJump(!stickRef.current);
-  }, [chatId]);
-
-  useLayoutEffect(() => {
-    const element = scrollRef.current;
-    if (!element) return;
-    const saved = readingPositions.get(chatId);
-    if (saved) {
-      pendingRestoreRef.current = saved;
-      element.scrollTop = saved.top;
-      stickRef.current = saved.stick;
-      restoredRef.current = false;
-    } else {
-      pendingRestoreRef.current = null;
-      element.scrollTop = element.scrollHeight;
-      stickRef.current = true;
-      restoredRef.current = true;
-    }
-    updateJump();
-    return () => {
-      // StrictMode/unmount can run before history is laid out. Never replace
-      // a real saved reading position with the empty pre-history viewport.
-      if (element.scrollHeight <= element.clientHeight + 1) return;
-      const distance = element.scrollHeight - element.scrollTop - element.clientHeight;
-      readingPositions.set(chatId, {
-        top: element.scrollTop,
-        stick: distance < 48
-      });
-    };
-  }, [chatId, updateJump]);
-
-  useLayoutEffect(() => {
-    const element = scrollRef.current;
-    if (!element) return;
-    const pending = pendingRestoreRef.current;
-    if (!restoredRef.current && turns.length > 0 && pending) {
-      element.scrollTop = pending.top;
-      stickRef.current = pending.stick;
-      restoredRef.current = true;
-      pendingRestoreRef.current = null;
-    }
-    if (stickRef.current) {
-      element.scrollTop = element.scrollHeight;
-    }
-    updateJump();
-  }, [turns, localPlacement, contextBoundaryPlacement, updateJump]);
-
-  const jump = () => {
-    const element = scrollRef.current;
-    if (!element) return;
-    element.scrollTo({ top: element.scrollHeight, behavior: 'smooth' });
-    stickRef.current = true;
-    restoredRef.current = true;
-    setShowJump(false);
+    setActiveTurnIndex(active);
   };
 
+  const jumpToTurn = (index: number) => {
+    const container = scrollRef.current;
+    const target = container?.querySelector<HTMLElement>(`[data-turn-index="${index}"]`);
+    target?.scrollIntoView?.({ block: 'start', behavior: 'smooth' });
+    setActiveTurnIndex(index);
+  };
+
+  useEffect(() => {
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (!(event.metaKey || event.ctrlKey) || event.key.toLowerCase() !== 'f') return;
+      if (hasOpenOverlay()) return;
+      event.preventDefault();
+      setFindOpen(true);
+      window.requestAnimationFrame(() =>
+        rootRef.current
+          ?.querySelector<HTMLInputElement>('[aria-label="在当前对话中查找"]')
+          ?.focus()
+      );
+    };
+    document.addEventListener('keydown', handleKeyDown, true);
+    return () => document.removeEventListener('keydown', handleKeyDown, true);
+  }, []);
+
   return (
-    <div className="messages-wrap">
-      <div className="messages" ref={scrollRef} onScroll={updateJump}>
+    <ThreadFindContext.Provider value={findQuery}>
+    <div className="messages-wrap" ref={rootRef}>
+      <ThreadFindBar
+        open={findOpen}
+        query={findQuery}
+        onQueryChange={setFindQuery}
+        onClose={() => {
+          setFindOpen(false);
+          setFindQuery('');
+        }}
+        contentVersion={contentVersion}
+        getContainer={getMessagesContainer}
+        returnFocusRef={composerTextareaRef}
+      />
+      <TimelineMinimap
+        turns={turns}
+        activeIndex={activeTurnIndex}
+        onJump={jumpToTurn}
+      />
+      <div className="messages" ref={scrollRef} onScroll={handleMessagesScroll}>
         {turns.length === 0 &&
         localCommandCount === 0 &&
         contextBoundaryPlacement.count === 0 &&
@@ -1643,6 +1737,9 @@ function ChatMessages({
             compactedPlacement.beforeInput.get(turn.input.inputId) ?? [];
           const beforeHandoffs =
             handoffPlacement.beforeInput.get(turn.input.inputId) ?? [];
+          const parsedUserSkill = parseFormattedSkillMessage(turn.input.text);
+          const rawPromptText =
+            parsedUserSkill === null ? turn.input.text : parsedUserSkill.body;
           const beforeRows = [
             ...beforeCommands.map((entry) => ({
               kind: 'local' as const,
@@ -1690,25 +1787,15 @@ function ChatMessages({
                   )}
                 </div>
               ) : null}
-              <div className="turn-group">
+              {unreadTurnIndex === turnIndex ? (
+                <div className="chat-unread-divider" role="separator" aria-label="上次查看位置">
+                  —— 以上为上次查看位置 ——
+                </div>
+              ) : null}
+              <div className="turn-group" data-turn-index={turnIndex}>
               <article className="turn turn--user" aria-label="用户消息">
                 <div className="turn__bubble">
-                  {(() => {
-                    const parsedSkill = parseFormattedSkillMessage(turn.input.text);
-                    if (parsedSkill === null) {
-                      return <p className="user-text">{turn.input.text}</p>;
-                    }
-                    return (
-                      <div className="user-skill-message">
-                        <span className="user-skill-badge">
-                          <span>✦ {parsedSkill.skillName}</span>
-                        </span>
-                        {parsedSkill.body !== '' ? (
-                          <p className="user-text">{parsedSkill.body}</p>
-                        ) : null}
-                      </div>
-                    );
-                  })()}
+                  <UserMessageContent input={turn.input} />
                   {turn.input.attachments && turn.input.attachments.length > 0 ? (
                     <ul className="turn-attachments" aria-label="本次输入的附件">
                       {turn.input.attachments.map((attachment) => (
@@ -1766,6 +1853,18 @@ function ChatMessages({
                       <span className="turn__note">{reasonLabel(turn.input.reasonCode)}</span>
                     ) : null}
                     <time dateTime={turn.input.createdAt}>{formatTime(turn.input.createdAt)}</time>
+                  </div>
+                  <div className="turn-user-actions">
+                    <ChatCopyButton source={rawPromptText} kind="code" label="复制" />
+                    <button
+                      type="button"
+                      className="quiet-button"
+                      aria-label="编辑并重发"
+                      disabled={chat.status === 'archived'}
+                      onClick={() => onEditAndResend(turn.input)}
+                    >
+                      编辑并重发
+                    </button>
                   </div>
                 </div>
               </article>
@@ -1852,9 +1951,21 @@ function ChatMessages({
                       reasoning={assistant.reasoning}
                       isRunning={assistant.isRunning}
                       hasReplyText={Boolean(assistant.text)}
+                      startedAtMs={Date.parse(turn.input.createdAt)}
+                      {...(assistant.terminalOutcome === null
+                        ? {}
+                        : { endedAtMs: Date.parse(turn.input.updatedAt) })}
+                      autoExpandFailed
+                      chatDirectory={chat.directory}
+                      onOpenWorkspaceFile={onOpenWorkspaceFile}
                     />
                     {assistant.text ? (
-                      <ChatMarkdown source={assistant.text} />
+                      <ChatMarkdown
+                        source={assistant.text}
+                        chatId={chat.chatId}
+                        chatDirectory={chat.directory}
+                        onOpenWorkspaceFile={onOpenWorkspaceFile}
+                      />
                     ) : assistant.isRunning ? (
                       <p className="assistant-waiting">
                         <LoaderCircle size={15} className="spin" aria-hidden="true" />
@@ -2039,8 +2150,29 @@ function ChatMessages({
 
                     <div className="assistant-footer">
                       {assistant.text ? (
-                        <ChatCopyButton source={assistant.text} kind="reply" />
+                        <ChatCopyButton
+                          source={assistant.text}
+                          kind="reply"
+                          label="复制纯净正文"
+                        />
                       ) : null}
+                      <button
+                        type="button"
+                        className="quiet-button"
+                        aria-label="重试本轮"
+                        disabled={!canRetryTurn}
+                        onClick={() => onRetryTurn(turn.input)}
+                      >
+                        重试本轮
+                      </button>
+                      <button
+                        type="button"
+                        className="quiet-button"
+                        aria-label="从此轮分叉新对话"
+                        onClick={() => onForkTurn(turnIndex)}
+                      >
+                        分叉新对话
+                      </button>
                       <ExecutionTracePanel
                         trace={assistant.trace}
                         snapshot={executionModels[assistant.executionId]}
@@ -2111,12 +2243,14 @@ function ChatMessages({
         ) : null}
       </div>
       {showJump ? (
-        <button type="button" className="jump-latest" onClick={jump}>
+        <button type="button" className="jump-latest" aria-label="回到底部" onClick={jump}>
           <ChevronDown size={15} aria-hidden="true" />
-          到最新
+          回到底部
         </button>
       ) : null}
+      <AssistantSelectionToolbar containerRef={rootRef} onQuote={onQuoteText} />
     </div>
+    </ThreadFindContext.Provider>
   );
 }
 
@@ -2190,7 +2324,6 @@ function ChatWorkspaceSession({
   onWorkspaceSummaryRef.current = onWorkspaceSummary;
   const [workspaceDrawerOpen, setWorkspaceDrawerOpen] = useState(false);
   const [workspaceTab, setWorkspaceTab] = useState<WorkspaceDrawerTab>('tree');
-  const [viewMode, setViewMode] = useState<'conversation' | 'trajectory'>('conversation');
   const [turnDiffReview, setTurnDiffReview] = useState<TurnDiffReviewRequest | null>(null);
   const [workspaceRefreshToken, setWorkspaceRefreshToken] = useState(0);
   const [mentionRefreshToken, setMentionRefreshToken] = useState(0);
@@ -2252,7 +2385,6 @@ function ChatWorkspaceSession({
   useEffect(() => {
     setWorkspaceDrawerOpen(false);
     setWorkspaceTab('tree');
-    setViewMode('conversation');
     setTurnDiffReview(null);
     setDirPopoverOpen(false);
     setDirPopoverError(null);
@@ -2326,6 +2458,13 @@ function ChatWorkspaceSession({
   const [draftPastedBlocks, setDraftPastedBlocks] = useState<
     readonly ChatPastedTextBlock[]
   >(() => loadChatDraft(chat.chatId).pastedBlocks ?? []);
+  const [quotedText, setQuotedText] = useState<string | undefined>(
+    () => loadChatDraft(chat.chatId).quotedText
+  );
+  const [workspaceFileTarget, setWorkspaceFileTarget] =
+    useState<WorkspaceFileTarget | null>(null);
+  const [trajectoryOpen, setTrajectoryOpen] = useState(false);
+  const trajectoryTokenRef = useRef<symbol>(Symbol('raw-trajectory'));
   const [draftUnsaved, setDraftUnsaved] = useState(false);
   const [projectContext, setProjectContext] = useState<ChatProjectContext | null>(null);
   const [directorySuggestions, setDirectorySuggestions] = useState<
@@ -2620,6 +2759,53 @@ function ChatWorkspaceSession({
     () => buildChatTimeline(data.inputs, data.records),
     [data.inputs, data.records]
   );
+  const unreadSnapshotRef = useRef<{
+    readonly lastVisitedAt: string | undefined;
+    readonly manualUnread: boolean;
+  } | null>(null);
+  if (unreadSnapshotRef.current === null) {
+    const state = loadChatReadState();
+    unreadSnapshotRef.current = {
+      lastVisitedAt: state.lastVisitedAt[chat.chatId],
+      manualUnread: state.manualUnread[chat.chatId] === true
+    };
+  }
+  const [unreadTurnIndex, setUnreadTurnIndex] = useState<number | null>(null);
+  const unreadResolvedRef = useRef(false);
+  useEffect(() => {
+    if (sending) {
+      setUnreadTurnIndex(null);
+      return;
+    }
+    if (unreadResolvedRef.current || timeline.turns.length === 0) return;
+    unreadResolvedRef.current = true;
+    const snapshot = unreadSnapshotRef.current;
+    if (snapshot === null) return;
+    if (snapshot.manualUnread) {
+      setUnreadTurnIndex(timeline.turns.length - 1);
+      return;
+    }
+    if (snapshot.lastVisitedAt === undefined) return;
+    const index = timeline.turns.findIndex(
+      (turn) => turn.input.updatedAt > snapshot.lastVisitedAt!
+    );
+    if (index > 0) setUnreadTurnIndex(index);
+  }, [sending, timeline.turns]);
+  useEffect(() => {
+    if (!trajectoryOpen) return;
+    pushOverlay(trajectoryTokenRef.current);
+    const handleKeyDown = (event: globalThis.KeyboardEvent) => {
+      if (event.key !== 'Escape' || !isTopOverlay(trajectoryTokenRef.current)) return;
+      event.preventDefault();
+      setTrajectoryOpen(false);
+      window.requestAnimationFrame(() => menuTriggerRef.current?.focus());
+    };
+    document.addEventListener('keydown', handleKeyDown, true);
+    return () => {
+      removeOverlay(trajectoryTokenRef.current);
+      document.removeEventListener('keydown', handleKeyDown, true);
+    };
+  }, [trajectoryOpen]);
   const liveTurnDiffDirectoryChanged = useMemo(
     () =>
       turnDiffReview === null
@@ -3706,6 +3892,7 @@ function ChatWorkspaceSession({
     setDraftAttachments(current.attachments);
     setDraftActiveSkill(current.activeSkill ?? null);
     setDraftPastedBlocks(current.pastedBlocks ?? []);
+    setQuotedText(current.quotedText);
     setDraftUnsaved(
       isChatDraftEdited(chat.chatId) && !isChatDraftPersisted(chat.chatId)
     );
@@ -3887,6 +4074,7 @@ function ChatWorkspaceSession({
       setDraftAttachments(stored.attachments);
       setDraftActiveSkill(stored.activeSkill ?? null);
       setDraftPastedBlocks(stored.pastedBlocks ?? []);
+      setQuotedText(stored.quotedText);
       setDraftUnsaved(
         isChatDraftEdited(changedChatId) && !isChatDraftPersisted(changedChatId)
       );
@@ -3904,6 +4092,7 @@ function ChatWorkspaceSession({
     setDraftAttachments(stored.attachments);
     setDraftActiveSkill(stored.activeSkill ?? null);
     setDraftPastedBlocks(stored.pastedBlocks ?? []);
+    setQuotedText(stored.quotedText);
     void data.refresh().catch(() => undefined);
   }, [chat.chatId, data.refresh, pendingSubmission]);
 
@@ -3939,6 +4128,25 @@ function ChatWorkspaceSession({
     const stored = updateChatDraft(chat.chatId, current.text, refs, floor);
     draftRevisionRef.current = stored.revision;
     setDraftRefs(refs);
+    setDraftUnsaved(!isChatDraftPersisted(chat.chatId));
+    if (sendError) setSendError(null);
+  };
+
+  const updateQuotedText = (text: string | undefined) => {
+    const floor = getPendingSubmission(chat.chatId)?.draftRevision ?? 0;
+    const current = loadChatDraft(chat.chatId);
+    const stored = updateChatDraft(
+      chat.chatId,
+      current.text,
+      current.projectRefs,
+      floor,
+      current.attachments,
+      undefined,
+      current.pastedBlocks ?? [],
+      text ?? null
+    );
+    draftRevisionRef.current = stored.revision;
+    setQuotedText(stored.quotedText);
     setDraftUnsaved(!isChatDraftPersisted(chat.chatId));
     if (sendError) setSendError(null);
   };
@@ -3979,6 +4187,39 @@ function ChatWorkspaceSession({
     setDraftAttachments(next);
     setDraftUnsaved(!isChatDraftPersisted(targetChatId));
   };
+
+  const addProjectRefRange = useCallback(
+    (target: WorkspaceFileTarget) => {
+      const current = loadChatDraft(chat.chatId);
+      if (current.projectRefs.length >= 20) return;
+      if (
+        current.projectRefs.some(
+          (ref) =>
+            ref.relativePath === target.relativePath &&
+            ref.lineStart === target.lineStart &&
+            ref.lineEnd === target.lineEnd
+        )
+      ) {
+        return;
+      }
+      const nextRefs: readonly ChatProjectRef[] = [
+        ...current.projectRefs,
+        {
+          relativePath: target.relativePath,
+          ...(target.lineStart === undefined
+            ? {}
+            : { lineStart: target.lineStart, lineEnd: target.lineEnd })
+        }
+      ];
+      const floor = getPendingSubmission(chat.chatId)?.draftRevision ?? 0;
+      const stored = updateChatDraft(chat.chatId, current.text, nextRefs, floor);
+      draftRevisionRef.current = stored.revision;
+      setDraftRefs(stored.projectRefs);
+      setDraftUnsaved(!isChatDraftPersisted(chat.chatId));
+      window.requestAnimationFrame(() => composerTextareaRef.current?.focus());
+    },
+    [chat.chatId, composerTextareaRef]
+  );
 
   const blobSha256 = async (blob: Blob): Promise<string> => {
     const digest = await crypto.subtle.digest('SHA-256', await blob.arrayBuffer());
@@ -4433,6 +4674,7 @@ function ChatWorkspaceSession({
       setDraftRefs([]);
       setDraftActiveSkill(null);
       setDraftPastedBlocks([]);
+      setQuotedText(undefined);
       setDraftUnsaved(false);
     } else if (liveEdit || availability === 'present') {
       if (!persistChatDraft(chat.chatId)) {
@@ -5352,9 +5594,9 @@ function ChatWorkspaceSession({
   ): Promise<void> => {
     const focusOwner = currentFocusOwner();
     const persisted = loadChatDraft(chat.chatId);
-    const expectedText = composeTextWithPastedBlocks(
-      persisted.text,
-      persisted.pastedBlocks ?? []
+    const expectedText = composeQuotedText(
+      persisted.quotedText,
+      composeTextWithPastedBlocks(persisted.text, persisted.pastedBlocks ?? [])
     );
     if (
       expectedText !== text ||
@@ -7100,6 +7342,68 @@ function ChatWorkspaceSession({
     });
   };
 
+  const editAndResend = (input: ChatInput) => {
+    const parsed = parseFormattedSkillMessage(input.text);
+    updateDraft(parsed === null ? input.text : parsed.body);
+    updateProjectRefs(
+      (input.projectRefs ?? []).map((ref) => ({
+        relativePath: ref.relativePath,
+        ...(ref.lineStart === undefined
+          ? {}
+          : { lineStart: ref.lineStart, lineEnd: ref.lineEnd })
+      }))
+    );
+    updateActiveSkill(parsed === null ? null : parsed.skillName);
+    window.requestAnimationFrame(() => composerTextareaRef.current?.focus());
+  };
+
+  const retryTurn = (input: ChatInput) => {
+    const refs: ChatProjectRef[] = (input.projectRefs ?? []).map((ref) => ({
+      relativePath: ref.relativePath,
+      ...(ref.lineStart === undefined ? {} : { lineStart: ref.lineStart, lineEnd: ref.lineEnd })
+    }));
+    void send(input.text, refs, { preserveDraft: true });
+  };
+
+  const forkTurn = (turnIndex: number) => {
+    const summary = timeline.turns
+      .slice(0, turnIndex + 1)
+      .map((turn, index) => {
+        const user = turn.input.text.replace(/\s+/g, ' ').trim().slice(0, 180);
+        const assistant = turn.assistant?.text.replace(/\s+/g, ' ').trim().slice(0, 320);
+        return `第 ${index + 1} 轮用户：${user}${assistant ? `\n助手：${assistant}` : ''}`;
+      })
+      .join('\n\n');
+    updateChatDraft(
+      NEW_CHAT_DRAFT_KEY,
+      `以下是截至第 ${turnIndex + 1} 轮的对话上下文摘要，请继续：\n\n${summary}`
+    );
+    saveNewChatDraftMeta({
+      roleId: data.chat.roleId,
+      ...(data.chat.directory === undefined ? {} : { directory: data.chat.directory })
+    });
+    onStartNewChat?.();
+  };
+
+  const quoteSelectedText = (text: string) => {
+    updateQuotedText(text);
+    window.requestAnimationFrame(() => composerTextareaRef.current?.focus());
+  };
+
+  const openWorkspaceFile = (target: WorkspaceFileTarget) => {
+    setWorkspaceFileTarget(target);
+    setWorkspaceDrawerOpen(true);
+  };
+
+  const canRetryTurn =
+    data.chat.status === 'active' &&
+    !running &&
+    pendingSubmission === null &&
+    roleSwitchIntent === null &&
+    contextRestartIntent === null &&
+    !compacting &&
+    !permissionBusy;
+
   const headerDirectoryLabel =
     data.chat.directory === undefined
       ? '关联项目目录…'
@@ -7507,30 +7811,6 @@ function ChatWorkspaceSession({
         </div>
 
         <div className="chat-header__actions">
-          <div className="chat-view-switcher" role="tablist" aria-label="对话视图模式">
-            <button
-              type="button"
-              role="tab"
-              className={`chat-view-switcher__tab${
-                viewMode === 'conversation' ? ' is-active' : ''
-              }`}
-              aria-selected={viewMode === 'conversation'}
-              onClick={() => setViewMode('conversation')}
-            >
-              对话
-            </button>
-            <button
-              type="button"
-              role="tab"
-              className={`chat-view-switcher__tab${
-                viewMode === 'trajectory' ? ' is-active' : ''
-              }`}
-              aria-selected={viewMode === 'trajectory'}
-              onClick={() => setViewMode('trajectory')}
-            >
-              轨迹
-            </button>
-          </div>
           <button
             ref={workspaceToggleRef}
             type="button"
@@ -7610,6 +7890,17 @@ function ChatWorkspaceSession({
               >
                 <Settings2 size={15} aria-hidden="true" />
                 本轮设置
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setMenuOpen(false);
+                  setTrajectoryOpen(true);
+                }}
+              >
+                <Terminal size={15} aria-hidden="true" />
+                查看原始执行轨迹
               </button>
               {unknown ? (
                 <button
@@ -7980,21 +8271,6 @@ function ChatWorkspaceSession({
             {...fileDrop.handlers}
           >
             {fileDrop.active ? <FileDropOverlay /> : null}
-            {viewMode === 'trajectory' ? (
-              <ChatTrajectoryView
-                chatId={data.chat.chatId}
-                roleName={role?.name ?? '助手'}
-                directory={data.chat.directory}
-                hasWorkspaceDirectory={data.chat.directory !== undefined}
-                turns={timeline.turns}
-                records={visibleRecords}
-                executionModels={executionModels}
-                runtimes={runtimes}
-                isStreaming={running}
-                onOpenDiffInDrawer={openTurnDiffInDrawer}
-              />
-            ) : (
-              <>
             <ChatMessages
             chat={data.chat}
             records={visibleRecords}
@@ -8013,6 +8289,14 @@ function ChatWorkspaceSession({
             checkingApprovalKey={checkingApprovalKey}
             executionModels={executionModels}
             priorityCancellations={priorityCancellations}
+            onEditAndResend={editAndResend}
+            onRetryTurn={retryTurn}
+            onForkTurn={forkTurn}
+            onQuoteText={quoteSelectedText}
+            onOpenWorkspaceFile={openWorkspaceFile}
+            canRetryTurn={canRetryTurn}
+            unreadTurnIndex={unreadTurnIndex}
+            composerTextareaRef={composerTextareaRef}
           />
 
           <ChatPendingQueueBar
@@ -8102,6 +8386,8 @@ function ChatWorkspaceSession({
             }}
             pastedBlocks={draftPastedBlocks}
             onPastedBlocksChange={updatePastedBlocks}
+            quotedText={quotedText}
+            onQuotedTextChange={updateQuotedText}
             draftStorageChatId={data.chat.chatId}
             sentHistory={sentHistory}
             globalInputEnabled={!archived}
@@ -8166,8 +8452,6 @@ function ChatWorkspaceSession({
               !permissionBusy
             }
           />
-              </>
-            )}
           </div>
       </div>
 
@@ -8217,11 +8501,62 @@ function ChatWorkspaceSession({
                 turnDiffReview={turnDiffReview}
                 turnDiffReviewDirectoryChanged={liveTurnDiffDirectoryChanged}
                 onClearTurnDiffReview={() => setTurnDiffReview(null)}
+                filePreviewTarget={workspaceFileTarget}
+                onCloseFilePreview={() => setWorkspaceFileTarget(null)}
+                onAddProjectRefRange={addProjectRefRange}
               />
             </>,
             rightDockHost
           )
         : null}
+
+      {trajectoryOpen ? (
+        <div
+          className="trajectory-overlay"
+          role="presentation"
+          onMouseDown={(event) => {
+            if (event.target !== event.currentTarget) return;
+            setTrajectoryOpen(false);
+            window.requestAnimationFrame(() => menuTriggerRef.current?.focus());
+          }}
+        >
+          <section
+            className="trajectory-overlay__dialog"
+            role="dialog"
+            aria-modal="true"
+            aria-label="原始执行轨迹"
+          >
+            <header className="trajectory-overlay__head">
+              <strong>原始执行轨迹</strong>
+              <button
+                type="button"
+                className="quiet-button"
+                aria-label="关闭原始执行轨迹"
+                onClick={() => {
+                  setTrajectoryOpen(false);
+                  window.requestAnimationFrame(() => menuTriggerRef.current?.focus());
+                }}
+              >
+                关闭原始执行轨迹
+              </button>
+            </header>
+            <div className="trajectory-overlay__body">
+              <ChatTrajectoryView
+                chatId={data.chat.chatId}
+                roleName={role?.name ?? '助手'}
+                directory={data.chat.directory}
+                hasWorkspaceDirectory={data.chat.directory !== undefined}
+                turns={timeline.turns}
+                records={visibleRecords}
+                executionModels={executionModels}
+                runtimes={runtimes}
+                isStreaming={running}
+                onOpenDiffInDrawer={openTurnDiffInDrawer}
+              />
+            </div>
+          </section>
+        </div>
+      ) : null}
 
       {rolePickerOpen ? (
         <ChatRolePicker

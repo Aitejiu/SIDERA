@@ -1,4 +1,4 @@
-import { useId, useMemo, useState } from 'react';
+import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Check,
@@ -22,6 +22,10 @@ import {
   type ToolActivityCategory
 } from './activitySummary.js';
 import { ChatCopyButton } from './ChatCopyButton.js';
+import {
+  parseWorkspaceFileReference,
+  type WorkspaceFileTarget
+} from './MarkdownFileLink.js';
 import type { ExecutionTrace, TracePreview, TraceToolStatus } from './trace.js';
 
 interface TurnActivityTimelineProps {
@@ -29,6 +33,11 @@ interface TurnActivityTimelineProps {
   readonly reasoning: string;
   readonly isRunning: boolean;
   readonly hasReplyText: boolean;
+  readonly startedAtMs?: number;
+  readonly endedAtMs?: number;
+  readonly autoExpandFailed?: boolean;
+  readonly chatDirectory?: string;
+  readonly onOpenWorkspaceFile?: (target: WorkspaceFileTarget) => void;
 }
 
 function previewStateLabel(state: TracePreview['state']): string {
@@ -116,12 +125,29 @@ function StepPreviewBlock({
   );
 }
 
-function StepRow({ step }: { readonly step: SemanticToolStep }) {
-  const [stepOpen, setStepOpen] = useState(false);
+function StepRow({
+  step,
+  autoOpenFailed,
+  chatDirectory,
+  onOpenWorkspaceFile
+}: {
+  readonly step: SemanticToolStep;
+  readonly autoOpenFailed: boolean;
+  readonly chatDirectory?: string;
+  readonly onOpenWorkspaceFile?: (target: WorkspaceFileTarget) => void;
+}) {
+  const [stepOpen, setStepOpen] = useState(autoOpenFailed);
   const detailId = useId();
   const { tool } = step;
   const compactTarget =
     step.detailTarget && step.detailTarget !== step.headline ? step.detailTarget : step.rawName;
+  const fileTarget =
+    (step.category === 'read' || step.category === 'edit') && step.detailTarget !== null
+      ? parseWorkspaceFileReference(step.detailTarget, chatDirectory)
+      : null;
+  useEffect(() => {
+    if (autoOpenFailed) setStepOpen(true);
+  }, [autoOpenFailed]);
 
   return (
     <li className={`turn-activity__step turn-activity__step--${step.status}`}>
@@ -160,6 +186,16 @@ function StepRow({ step }: { readonly step: SemanticToolStep }) {
             <ChevronRight size={12} className="turn-activity__step-chevron" aria-hidden="true" />
           )}
         </button>
+        {fileTarget !== null && onOpenWorkspaceFile !== undefined ? (
+          <button
+            type="button"
+            className="turn-activity__file-link quiet-button"
+            aria-label={`查看文件 ${fileTarget.relativePath}`}
+            onClick={() => onOpenWorkspaceFile(fileTarget)}
+          >
+            查看文件
+          </button>
+        ) : null}
         {stepOpen ? (
           <div id={detailId} className="turn-activity__step-detail">
             {tool.startMissing ? (
@@ -184,9 +220,16 @@ export function TurnActivityTimeline({
   trace,
   reasoning,
   isRunning,
-  hasReplyText
+  hasReplyText,
+  startedAtMs,
+  endedAtMs,
+  autoExpandFailed = false,
+  chatDirectory,
+  onOpenWorkspaceFile
 }: TurnActivityTimelineProps) {
   const [expanded, setExpanded] = useState(false);
+  const mountRef = useRef(Date.now());
+  const [elapsedMs, setElapsedMs] = useState(0);
   const panelId = useId();
   const summary = useMemo(
     () =>
@@ -199,7 +242,28 @@ export function TurnActivityTimeline({
     [trace.tools, reasoning, isRunning, hasReplyText]
   );
 
+  useEffect(() => {
+    if (!isRunning) {
+      setElapsedMs(0);
+      return;
+    }
+    const start = startedAtMs ?? mountRef.current;
+    const tick = () => setElapsedMs(Math.max(0, Date.now() - start));
+    tick();
+    const timer = window.setInterval(tick, 200);
+    return () => window.clearInterval(timer);
+  }, [isRunning, startedAtMs]);
+
+  useEffect(() => {
+    if (autoExpandFailed && !isRunning && summary.failedCount > 0) setExpanded(true);
+  }, [autoExpandFailed, isRunning, summary.failedCount]);
+
   if (!summary.hasActivity) return null;
+  const elapsedLabel = isRunning
+    ? `${(elapsedMs / 1000).toFixed(1)}s`
+    : startedAtMs !== undefined && endedAtMs !== undefined
+      ? `耗时 ${Math.max(0, (endedAtMs - startedAtMs) / 1000).toFixed(1)}s`
+      : null;
 
   return (
     <div
@@ -232,6 +296,9 @@ export function TurnActivityTimeline({
                 : `${summary.steps.length} 步`}
             </span>
           ) : null}
+          {elapsedLabel !== null ? (
+            <span className="turn-activity__badge tabular-nums">{elapsedLabel}</span>
+          ) : null}
           {summary.failedCount > 0 ? (
             <span className="turn-activity__badge turn-activity__badge--failed">
               <AlertTriangle size={11} aria-hidden="true" />
@@ -251,6 +318,25 @@ export function TurnActivityTimeline({
         </span>
       </button>
 
+      {isRunning ? (
+        <div className="turn-activity__live-peek" aria-label="最近工具步骤">
+          {summary.steps.slice(-3).map((step) => (
+            <div className={`turn-activity__live-step turn-activity__live-step--${step.status}`} key={step.key}>
+              <span aria-hidden="true">
+                {step.status === 'failed' ? (
+                  <AlertTriangle size={11} />
+                ) : step.status === 'completed' ? (
+                  <Check size={11} />
+                ) : (
+                  <LoaderCircle size={11} className="spin" />
+                )}
+              </span>
+              <span>{step.headline}</span>
+            </div>
+          ))}
+        </div>
+      ) : null}
+
       {expanded ? (
         <div id={panelId} className="turn-activity__panel">
           {summary.hasReasoning ? (
@@ -266,7 +352,13 @@ export function TurnActivityTimeline({
           {summary.steps.length > 0 ? (
             <ol className="turn-activity__steps" aria-label="工具执行步骤">
               {summary.steps.map((step) => (
-                <StepRow key={step.key} step={step} />
+                <StepRow
+                  key={step.key}
+                  step={step}
+                  autoOpenFailed={autoExpandFailed && step.status === 'failed'}
+                  chatDirectory={chatDirectory}
+                  onOpenWorkspaceFile={onOpenWorkspaceFile}
+                />
               ))}
             </ol>
           ) : null}

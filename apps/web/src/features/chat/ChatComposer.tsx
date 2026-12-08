@@ -119,6 +119,8 @@ interface ChatComposerProps {
   readonly draftStorageChatId?: string;
   readonly pastedBlocks?: readonly ChatPastedTextBlock[];
   readonly onPastedBlocksChange?: (blocks: readonly ChatPastedTextBlock[]) => void;
+  readonly quotedText?: string;
+  readonly onQuotedTextChange?: (text: string | undefined) => void;
   readonly sentHistory?: readonly string[];
   readonly rolePopover?: ComposerRolePopoverProps | null;
   readonly modelEffortPopover?: ComposerModelEffortPopoverProps | null;
@@ -230,6 +232,16 @@ function gitStatusShortCode(status: WorkspaceMentionCandidate['gitStatus']): str
   }
 }
 
+export function composeQuotedText(quotedText: string | undefined, text: string): string {
+  const quoted = quotedText?.trim();
+  if (quoted === undefined || quoted === '') return text;
+  const block = quoted
+    .split(/\r?\n/)
+    .map((line) => `> ${line}`)
+    .join('\n');
+  return text === '' ? block : `${block}\n\n${text}`;
+}
+
 /** Shared by composer submit and ordinary-message authorization checks. */
 export function composeTextWithPastedBlocks(
   text: string,
@@ -275,6 +287,8 @@ export function ChatComposer({
   draftStorageChatId,
   pastedBlocks: pastedBlocksProp,
   onPastedBlocksChange,
+  quotedText,
+  onQuotedTextChange,
   sentHistory = [],
   rolePopover = null,
   modelEffortPopover = null,
@@ -770,6 +784,7 @@ export function ChatComposer({
     trimmed !== '' ||
     selectionConflict ||
     pastedBlocks.length > 0 ||
+    (quotedText !== undefined && quotedText.trim() !== '') ||
     activeSkill !== null ||
     typedSkillInvocation !== null;
   const canSend =
@@ -1103,7 +1118,8 @@ export function ChatComposer({
     if (localCommand !== null || directoryIntent.kind !== 'none') {
       return value;
     }
-    const combined = composeTextWithPastedBlocks(value, pastedBlocks);
+    const body = composeTextWithPastedBlocks(value, pastedBlocks);
+    const combined = composeQuotedText(quotedText, body);
     if (commandLike) return combined;
     if (activeSkill !== null) {
       return formatSkillInvocationMessage(activeSkill, combined);
@@ -1642,6 +1658,22 @@ export function ChatComposer({
               </li>
             ))}
           </ul>
+        ) : null}
+        {quotedText !== undefined && quotedText.trim() !== '' ? (
+          <div className="composer-quoted" role="group" aria-label="引用内容">
+            <span className="composer-quoted__mark" aria-hidden="true">❝</span>
+            <span className="composer-quoted__text" title={quotedText}>
+              {quotedText.length > 120 ? `${quotedText.slice(0, 120)}…` : quotedText}
+            </span>
+            <button
+              type="button"
+              className="composer-quoted__remove"
+              aria-label="移除引用内容"
+              onClick={() => onQuotedTextChange?.(undefined)}
+            >
+              <X size={11} aria-hidden="true" />
+            </button>
+          </div>
         ) : null}
         {pastedBlocks.length > 0 ? (
           <ul className="composer-paste-blocks" aria-label="粘贴文本块">

@@ -22,6 +22,8 @@ import { ChatCopyButton } from './ChatCopyButton.js';
 import { OpenInAppButton } from './OpenInAppButton.js';
 import type { TurnDiffReviewRequest } from './TurnChangesCard.js';
 import { WorkspaceDiffReviewPane } from './WorkspaceDiffReviewPane.js';
+import { WorkspaceFilePreviewPane } from './WorkspaceFilePreviewPane.js';
+import type { WorkspaceFileTarget } from './MarkdownFileLink.js';
 import type {
   ChatProjectRef,
   ChatWorkspaceChangedFile,
@@ -57,6 +59,9 @@ interface ChatWorkspaceDrawerProps {
   readonly turnDiffReview?: TurnDiffReviewRequest | null;
   readonly turnDiffReviewDirectoryChanged?: boolean;
   readonly onClearTurnDiffReview?: () => void;
+  readonly filePreviewTarget?: WorkspaceFileTarget | null;
+  readonly onCloseFilePreview?: () => void;
+  readonly onAddProjectRefRange?: (target: WorkspaceFileTarget) => void;
 }
 
 function getFocusableElements(container: HTMLElement): HTMLElement[] {
@@ -161,7 +166,10 @@ export function ChatWorkspaceDrawer({
   onClose,
   turnDiffReview = null,
   turnDiffReviewDirectoryChanged,
-  onClearTurnDiffReview
+  onClearTurnDiffReview,
+  filePreviewTarget = null,
+  onCloseFilePreview,
+  onAddProjectRefRange
 }: ChatWorkspaceDrawerProps) {
   const drawerRef = useRef<HTMLElement>(null);
   const closeBtnRef = useRef<HTMLButtonElement>(null);
@@ -1047,7 +1055,15 @@ export function ChatWorkspaceDrawer({
               className={`workspace-drawer__body${showDiffTab ? ' workspace-drawer__body--diff' : ''}`}
               role="tabpanel"
             >
-              {showDiffTab ? (
+              {filePreviewTarget !== null ? (
+                <WorkspaceFilePreviewPane
+                  chatId={chatId}
+                  chatDirectory={chatDirectory}
+                  target={filePreviewTarget}
+                  onBack={() => onCloseFilePreview?.()}
+                  onAddProjectRef={(target) => onAddProjectRefRange?.(target)}
+                />
+              ) : showDiffTab ? (
                 <WorkspaceDiffReviewPane
                   chatId={chatId}
                   chatDirectory={chatDirectory}

@@ -29,6 +29,8 @@ export interface ChatDraftRecord {
   readonly attachments: readonly ChatDraftAttachment[];
   /** Large pasted text kept as removable chips instead of inflating the textarea. */
   readonly pastedBlocks?: readonly ChatPastedTextBlock[];
+  /** Selected assistant text that will be prepended as a Markdown quote. */
+  readonly quotedText?: string;
   /** Mounted `/` skill slug belonging to this exact draft generation. */
   readonly activeSkill?: string;
   /** Private identity of this exact edit generation; absent on legacy records. */
@@ -183,6 +185,10 @@ function parse(value: string | null): ChatDraftRecord | undefined {
       projectRefs: projectRefs(record.projectRefs),
       attachments: attachments((record as { attachments?: unknown }).attachments),
       ...(parsedPastedBlocks.length === 0 ? {} : { pastedBlocks: parsedPastedBlocks }),
+      ...(typeof (record as { quotedText?: unknown }).quotedText === 'string' &&
+      (record as { quotedText: string }).quotedText.trim() !== ''
+        ? { quotedText: (record as { quotedText: string }).quotedText }
+        : {}),
       ...(activeSkill === undefined ? {} : { activeSkill }),
       ...(typeof (record as { editId?: unknown }).editId === 'string' &&
       (record as { editId: string }).editId !== ''
@@ -348,7 +354,8 @@ export function updateChatDraft(
   minimumRevision = 0,
   attachmentsValue?: readonly ChatDraftAttachment[],
   activeSkillValue?: string | null,
-  pastedBlocksValue?: readonly ChatPastedTextBlock[]
+  pastedBlocksValue?: readonly ChatPastedTextBlock[],
+  quotedTextValue?: string | null
 ): ChatDraftRecord {
   const previous = loadChatDraft(chatId);
   const nextActiveSkill =
@@ -356,6 +363,12 @@ export function updateChatDraft(
       ? previous.activeSkill
       : parseActiveSkill(activeSkillValue);
   const nextPastedBlocks = pastedBlocksValue ?? previous.pastedBlocks ?? [];
+  const nextQuotedText =
+    quotedTextValue === undefined
+      ? previous.quotedText
+      : typeof quotedTextValue === 'string' && quotedTextValue.trim() !== ''
+        ? quotedTextValue
+        : undefined;
   return store(chatId, {
     text,
     // A missing key resets the cached revision to 0. While an original pending
@@ -365,6 +378,7 @@ export function updateChatDraft(
     projectRefs: projectRefsValue ?? previous.projectRefs,
     attachments: attachmentsValue ?? previous.attachments,
     ...(nextPastedBlocks.length === 0 ? {} : { pastedBlocks: nextPastedBlocks }),
+    ...(nextQuotedText === undefined ? {} : { quotedText: nextQuotedText }),
     ...(nextActiveSkill === undefined ? {} : { activeSkill: nextActiveSkill }),
     editId: newEditId()
   });
@@ -397,7 +411,8 @@ export function restoreChatDraft(
   refs: readonly ChatProjectRef[],
   restoredAttachments: readonly ChatDraftAttachment[] = [],
   restoredActiveSkill?: string,
-  restoredPastedBlocks: readonly ChatPastedTextBlock[] = []
+  restoredPastedBlocks: readonly ChatPastedTextBlock[] = [],
+  restoredQuotedText?: string
 ): ChatDraftRecord | undefined {
   const normalizedSkill = parseActiveSkill(restoredActiveSkill);
   const record: ChatDraftRecord = {
@@ -408,6 +423,9 @@ export function restoreChatDraft(
     ...(restoredPastedBlocks.length === 0
       ? {}
       : { pastedBlocks: restoredPastedBlocks }),
+    ...(restoredQuotedText === undefined || restoredQuotedText.trim() === ''
+      ? {}
+      : { quotedText: restoredQuotedText }),
     ...(normalizedSkill === undefined ? {} : { activeSkill: normalizedSkill }),
     editId: newEditId()
   };
