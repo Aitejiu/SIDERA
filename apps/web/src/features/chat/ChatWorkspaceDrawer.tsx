@@ -22,6 +22,7 @@ import {
 import { chatApi } from '../../shared/api/client.js';
 import {
   RIGHT_PANEL_WIDTH_DEFAULT,
+  RIGHT_PANEL_WIDTH_MAX,
   RIGHT_PANEL_WIDTH_WIDE
 } from '../../app/workbenchLayoutPrefs.js';
 import { ChatCopyButton } from './ChatCopyButton.js';
@@ -63,6 +64,7 @@ interface ChatWorkspaceDrawerProps {
   readonly onAddProjectRef: (relativePath: string) => void;
   readonly onClose: (restoreFocus?: boolean) => void;
   readonly currentWidth?: number;
+  readonly maxWidth?: number;
   readonly onToggleWide?: () => void;
   readonly onOpenFilePreview?: (target: WorkspaceFileTarget) => void;
   readonly turnDiffReview?: TurnDiffReviewRequest | null;
@@ -176,6 +178,7 @@ export function ChatWorkspaceDrawer({
   onAddProjectRef,
   onClose,
   currentWidth,
+  maxWidth,
   onToggleWide,
   onOpenFilePreview,
   turnDiffReview = null,
@@ -411,7 +414,11 @@ export function ChatWorkspaceDrawer({
   const projectAuthorized = workspaceSummary?.projectContextAuthorized === true;
   const refLimitReached = projectRefs.length >= 20;
   const normalizedFilter = filterText.trim().toLowerCase();
-  const isWide = (currentWidth ?? RIGHT_PANEL_WIDTH_DEFAULT) >= 520;
+  const wideTarget = Math.min(RIGHT_PANEL_WIDTH_WIDE, maxWidth ?? RIGHT_PANEL_WIDTH_MAX);
+  const wideThreshold = Math.min(520, wideTarget);
+  const wideToggleDisabled = wideTarget <= RIGHT_PANEL_WIDTH_DEFAULT;
+  const isWide = !wideToggleDisabled &&
+    (currentWidth ?? RIGHT_PANEL_WIDTH_DEFAULT) >= wideThreshold;
   const wideToggleLabel = isWide ? '恢复标准宽' : '加宽检视';
 
   const toggleDirectory = (dirPath: string) => {
@@ -992,10 +999,13 @@ export function ChatWorkspaceDrawer({
                   className="workspace-drawer__icon-btn"
                   aria-label={wideToggleLabel}
                   aria-pressed={isWide}
+                  disabled={wideToggleDisabled}
                   title={
-                    isWide
-                      ? `恢复标准面板宽度 (${RIGHT_PANEL_WIDTH_DEFAULT}px)`
-                      : '加宽面板以便查看双栏对比与长源码'
+                    wideToggleDisabled
+                      ? '当前可用宽度不足，无法加宽检视'
+                      : isWide
+                        ? `恢复标准面板宽度 (${RIGHT_PANEL_WIDTH_DEFAULT}px)`
+                        : '加宽面板以便查看双栏对比与长源码'
                   }
                   onClick={onToggleWide}
                 >

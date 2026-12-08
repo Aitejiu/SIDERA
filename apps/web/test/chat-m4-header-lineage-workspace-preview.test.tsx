@@ -467,6 +467,7 @@ function renderWorkspace(
     readonly leftSidebarOpen?: boolean;
     readonly onToggleLeftSidebar?: () => void;
     readonly rightPanelWidth?: number;
+    readonly rightPanelMaxWidth?: number;
     readonly onRightPanelWidthChange?: (next: number) => void;
     readonly onOpenMobileSidebar?: () => void;
   } = {}
@@ -527,7 +528,7 @@ function renderWorkspace(
       onToggleLeftSidebar={overrides.onToggleLeftSidebar ?? vi.fn()}
       onOpenMobileSidebar={overrides.onOpenMobileSidebar ?? vi.fn()}
       rightPanelWidth={overrides.rightPanelWidth}
-      rightPanelMaxWidth={RIGHT_PANEL_WIDTH_MAX}
+      rightPanelMaxWidth={overrides.rightPanelMaxWidth ?? RIGHT_PANEL_WIDTH_MAX}
       onRightPanelWidthChange={overrides.onRightPanelWidthChange}
       onChatChanged={onChatChanged}
       onArchive={onArchive}
@@ -594,7 +595,6 @@ describe('CHAT-M4 header lineage', () => {
     fireEvent.keyDown(input, { key: 'Enter' });
     await waitFor(() =>
       expect(chatApiMock.renameChat).toHaveBeenCalledWith(CHAT_ID, {
-        expectedRevision: 7,
         title: '改名后的对话'
       })
     );
@@ -605,7 +605,8 @@ describe('CHAT-M4 header lineage', () => {
     fireEvent.change(inputAgain, { target: { value: '取消改名' } });
     fireEvent.keyDown(inputAgain, { key: 'Escape' });
     expect(screen.queryByRole('textbox', { name: '聊天标题' })).not.toBeInTheDocument();
-    expect(screen.getByText('M4 当前对话')).toBeVisible();
+    const restoredTitle = screen.getByRole('button', { name: 'M4 当前对话' });
+    await waitFor(() => expect(restoredTitle).toHaveFocus());
 
     cleanup();
     setupDefaultMocks(makeChat({ chatId: UNBOUND_ID, title: '日常问答', directory: undefined, parentChatId: undefined }));
@@ -613,8 +614,7 @@ describe('CHAT-M4 header lineage', () => {
     expect(screen.getAllByText('日常对话').length).toBeGreaterThan(0);
   });
 
-  it('lists subtasks with running state and worktree branch, renames inline, jumps, and closes on Escape', async () => {
-    const user = userEvent.setup();
+  it('lists subtasks with running state and worktree branch, renames inline, jumps, and closes on Escape', async () => {    const user = userEvent.setup();
     renderWorkspace();
     const pill = screen.getByRole('button', { name: /子任务 2/ });
     expect(pill).toHaveTextContent('1 运行中');
@@ -648,6 +648,69 @@ describe('CHAT-M4 header lineage', () => {
     expect(screen.getByRole('button', { name: /子任务 2/ })).toHaveFocus();
   });
 
+  it('renames without revision CAS and coalesces Enter+blur into one request', async () => {
+    const user = userEvent.setup();
+    const { container } = renderWorkspace();
+    let resolveRename: ((value: ChatSummary) => void) | undefined;
+    chatApiMock.renameChat.mockImplementationOnce(
+      () =>
+        new Promise<ChatSummary>((resolve) => {
+          resolveRename = resolve;
+        })
+    );
+    const title = container.querySelector('.chat-header__title') as HTMLButtonElement;
+    await user.click(title);
+    const input = screen.getByRole('textbox', { name: '聊天标题' });
+    fireEvent.change(input, { target: { value: '并发安全改名' } });
+    fireEvent.keyDown(input, { key: 'Enter' });
+    fireEvent.blur(input);
+    await waitFor(() => expect(chatApiMock.renameChat).toHaveBeenCalledTimes(1));
+    expect(chatApiMock.renameChat).toHaveBeenCalledWith(CHAT_ID, { title: '并发安全改名' });
+    expect(chatApiMock.renameChat.mock.calls[0]![1]).not.toHaveProperty('expectedRevision');
+    resolveRename?.({ ...makeChat({ title: '并发安全改名' }), revision: 99 });
+    await waitFor(() =>
+      expect(screen.queryByRole('textbox', { name: '聊天标题' })).not.toBeInTheDocument()
+    );
+  });
+
+  it('keeps the subtask popover open on Escape while renaming, skips no-op commits and IME Escape', async () => {
+    const user = userEvent.setup();
+    renderWorkspace();
+    await user.click(screen.getByRole('button', { name: /子任务 2/ }));
+    const dialog = await screen.findByRole('dialog', { name: '子任务列表' });
+    await user.click(within(dialog).getByRole('button', { name: '重命名子任务 子任务 A' }));
+    const input = within(dialog).getByRole('textbox', { name: '重命名子任务 子任务 A' });
+
+    fireEvent.keyDown(input, { key: 'Escape', keyCode: 229 });
+    expect(screen.getByRole('dialog', { name: '子任务列表' })).toBeVisible();
+    expect(
+      within(dialog).getByRole('textbox', { name: '重命名子任务 子任务 A' })
+    ).toBeVisible();
+
+    fireEvent.keyDown(input, { key: 'Escape' });
+    expect(screen.getByRole('dialog', { name: '子任务列表' })).toBeVisible();
+    expect(
+      within(dialog).queryByRole('textbox', { name: '重命名子任务 子任务 A' })
+    ).toBeNull();
+    expect(chatApiMock.renameChat).not.toHaveBeenCalled();
+
+    await user.click(within(dialog).getByRole('button', { name: '重命名子任务 子任务 A' }));
+    const unchanged = within(dialog).getByRole('textbox', { name: '重命名子任务 子任务 A' });
+    fireEvent.blur(unchanged);
+    await waitFor(() =>
+      expect(
+        within(dialog).queryByRole('textbox', { name: '重命名子任务 子任务 A' })
+      ).toBeNull()
+    );
+    expect(chatApiMock.renameChat).not.toHaveBeenCalled();
+
+    fireEvent.keyDown(document, { key: 'Escape' });
+    await waitFor(() =>
+      expect(screen.queryByRole('dialog', { name: '子任务列表' })).not.toBeInTheDocument()
+    );
+    expect(screen.getByRole('button', { name: /子任务 2/ })).toHaveFocus();
+  });
+
   it('opens portal copy menus for directory and branch with Escape focus restore', async () => {
     const user = userEvent.setup();
     const clipboardWrite = vi.spyOn(navigator.clipboard, 'writeText');
@@ -669,6 +732,32 @@ describe('CHAT-M4 header lineage', () => {
     const branchMenu = await screen.findByRole('menu', { name: '工作区快捷复制' });
     await user.click(within(branchMenu).getByRole('menuitem', { name: '复制分支名' }));
     expect(clipboardWrite).toHaveBeenCalledWith('feat/m4-header');
+  });
+
+  it('disables copying a branch for an initial repository without commits but keeps the directory copy', async () => {
+    const user = userEvent.setup();
+    const workspace = makeWorkspaceSummary();
+    chatApiMock.getChatWorkspace.mockResolvedValue(
+      makeWorkspaceSummary({
+        git: {
+          ...workspace.git!,
+          branch: null,
+          detached: false,
+          headShortSha: null
+        }
+      })
+    );
+    const clipboardWrite = vi.spyOn(navigator.clipboard, 'writeText');
+    renderWorkspace();
+    expect(await screen.findByText('初始分支')).toBeVisible();
+    fireEvent.contextMenu(screen.getByLabelText('Git 仓库状态'), { clientX: 20, clientY: 30 });
+    const menu = await screen.findByRole('menu', { name: '工作区快捷复制' });
+    expect(within(menu).getByRole('menuitem', { name: '复制分支名' })).toBeDisabled();
+    const directoryItem = within(menu).getByRole('menuitem', { name: '复制完整目录路径' });
+    expect(directoryItem).toBeEnabled();
+    await user.click(directoryItem);
+    expect(clipboardWrite).toHaveBeenCalledWith('/repo/m4');
+    expect(clipboardWrite).not.toHaveBeenCalledWith('初始分支');
   });
 
   it('opens the diff drawer from the green/red stats and closes it on a second click', async () => {
@@ -814,6 +903,40 @@ describe('CHAT-M4 workspace drawer and preview', () => {
     expect(restore).toHaveAttribute('aria-pressed', 'true');
     await user.click(restore);
     expect(onWidth).toHaveBeenCalledWith(324);
+  });
+
+  it('round-trips wide inspection when the available width is 452px (1280x800)', async () => {
+    const user = userEvent.setup();
+    const onWidth = vi.fn();
+    const first = renderWorkspace(makeChat(), {
+      rightPanelWidth: 324,
+      rightPanelMaxWidth: 452,
+      onRightPanelWidthChange: onWidth
+    });
+    await user.click(screen.getByRole('button', { name: '工作区文件' }));
+    await user.click(await screen.findByRole('button', { name: '加宽检视' }));
+    expect(onWidth).toHaveBeenCalledWith(452);
+    first.unmount();
+
+    renderWorkspace(makeChat(), {
+      rightPanelWidth: 452,
+      rightPanelMaxWidth: 452,
+      onRightPanelWidthChange: onWidth
+    });
+    await user.click(screen.getByRole('button', { name: '工作区文件' }));
+    const restore = await screen.findByRole('button', { name: '恢复标准宽' });
+    expect(restore).toHaveAttribute('aria-pressed', 'true');
+    await user.click(restore);
+    expect(onWidth).toHaveBeenCalledWith(324);
+    cleanup();
+
+    renderWorkspace(makeChat(), {
+      rightPanelWidth: 324,
+      rightPanelMaxWidth: 324,
+      onRightPanelWidthChange: vi.fn()
+    });
+    await user.click(screen.getByRole('button', { name: '工作区文件' }));
+    expect(await screen.findByRole('button', { name: '加宽检视' })).toBeDisabled();
   });
 
   it('opens previews from tree and Git rows but never for deleted files', async () => {

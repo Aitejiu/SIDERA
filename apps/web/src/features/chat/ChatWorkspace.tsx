@@ -3536,17 +3536,19 @@ function ChatWorkspaceSession({
 
   const toggleWideRightPanel = () => {
     if (onRightPanelWidthChange === undefined) return;
-    const current = rightPanelWidth ?? RIGHT_PANEL_WIDTH_DEFAULT;
     const max = rightPanelMaxWidth ?? RIGHT_PANEL_WIDTH_MAX;
-    if (current >= 520) {
+    const wideTarget = Math.min(RIGHT_PANEL_WIDTH_WIDE, max);
+    if (wideTarget <= RIGHT_PANEL_WIDTH_DEFAULT) return;
+    const current = rightPanelWidth ?? RIGHT_PANEL_WIDTH_DEFAULT;
+    const wideThreshold = Math.min(520, wideTarget);
+    if (current >= wideThreshold) {
       onRightPanelWidthChange(
         standardRightPanelWidthRef.current ?? RIGHT_PANEL_WIDTH_DEFAULT
       );
       return;
     }
     standardRightPanelWidthRef.current = current;
-    const wide = max < 520 ? max : Math.min(RIGHT_PANEL_WIDTH_WIDE, max);
-    onRightPanelWidthChange(wide);
+    onRightPanelWidthChange(wideTarget);
   };
 
   const exportConversationMarkdown = () => {
@@ -8162,6 +8164,7 @@ function ChatWorkspaceSession({
                 onTreeEntriesLoaded={handleTreeEntriesLoaded}
                 onClose={closeWorkspaceDrawer}
                 currentWidth={rightPanelWidth}
+                maxWidth={rightPanelMaxWidth ?? RIGHT_PANEL_WIDTH_MAX}
                 onToggleWide={toggleWideRightPanel}
                 onOpenFilePreview={(target) => setWorkspaceFileTarget(target)}
                 turnDiffReview={turnDiffReview}

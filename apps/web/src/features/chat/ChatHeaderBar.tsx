@@ -60,6 +60,15 @@ function gitBranchLabel(git: NonNullable<ChatWorkspaceSummary['git']>): string {
   return '初始分支';
 }
 
+function copyableGitBranch(
+  git: NonNullable<ChatWorkspaceSummary['git']> | null
+): string | null {
+  if (git === null) return null;
+  if (git.branch !== null) return git.branch;
+  if (git.detached) return git.headShortSha ?? null;
+  return null;
+}
+
 function subtaskStatus(chat: ChatSummary): 'running' | 'paused' | 'idle' {
   if (isChatRunning(chat)) return 'running';
   if (chat.queuePaused) return 'paused';
@@ -73,7 +82,6 @@ const SUBTASK_STATUS_LABEL: Record<'running' | 'paused' | 'idle', string> = {
 };
 
 interface ContextMenuState {
-  readonly kind: 'directory' | 'branch';
   readonly x: number;
   readonly y: number;
   readonly trigger: HTMLElement;
@@ -178,6 +186,8 @@ export function ChatHeaderBar({
   const [renameError, setRenameError] = useState<string | null>(null);
   const renameRef = useRef<HTMLInputElement>(null);
   const renameCancelRef = useRef(false);
+  const renameSubmittingRef = useRef(false);
+  const titleButtonRef = useRef<HTMLButtonElement>(null);
 
   const [dirPopoverOpen, setDirPopoverOpen] = useState(false);
   const [customDirInput, setCustomDirInput] = useState('');
@@ -185,10 +195,13 @@ export function ChatHeaderBar({
   const dirTriggerRef = useRef<HTMLButtonElement>(null);
   const dirPopoverRef = useRef<HTMLDivElement>(null);
   const dirInputRef = useRef<HTMLInputElement>(null);
+  const dirPopoverTokenRef = useRef<symbol>(Symbol('chat-dir-popover'));
 
   const [subtasksOpen, setSubtasksOpen] = useState(false);
   const [subtasksPosition, setSubtasksPosition] = useState<{ left: number; top: number } | null>(null);
   const [renamingSubtask, setRenamingSubtask] = useState<{ chatId: string; title: string } | null>(null);
+  const renamingSubtaskRef = useRef<{ chatId: string; title: string } | null>(null);
+  renamingSubtaskRef.current = renamingSubtask;
   const [subtaskError, setSubtaskError] = useState<string | null>(null);
   const subtasksTriggerRef = useRef<HTMLButtonElement>(null);
   const subtasksPanelRef = useRef<HTMLDivElement>(null);
@@ -225,27 +238,29 @@ export function ChatHeaderBar({
   };
 
   const commitRename = async () => {
+    if (renameSubmittingRef.current) return;
     const title = renameDraft.trim();
     if (title === '' || title === chat.title) {
       setRenaming(false);
       setRenameError(null);
       return;
     }
+    renameSubmittingRef.current = true;
     try {
-      const next = await chatApi.renameChat(chat.chatId, {
-        expectedRevision: chat.revision,
-        title
-      });
+      const next = await chatApi.renameChat(chat.chatId, { title });
       onChatChanged(next);
       setRenaming(false);
       setRenameError(null);
     } catch (error) {
       setRenameError(`重命名失败：${error instanceof Error ? error.message : String(error)}`);
+    } finally {
+      renameSubmittingRef.current = false;
     }
   };
 
   useEffect(() => {
     if (!dirPopoverOpen) return;
+    pushOverlay(dirPopoverTokenRef.current);
     onRequestDirectorySuggestions();
     const handlePointerDown = (event: PointerEvent) => {
       const target = event.target as Node | null;
@@ -275,7 +290,8 @@ export function ChatHeaderBar({
       }
     };
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape' || event.defaultPrevented) return;
+      if (event.key !== 'Escape' || event.defaultPrevented || isComposingKey(event)) return;
+      if (!isTopOverlay(dirPopoverTokenRef.current)) return;
       const activeEl = document.activeElement as HTMLElement | null;
       const activeDialog = activeEl?.closest?.('[role="dialog"]');
       if (activeDialog && activeDialog !== dirPopoverRef.current) return;
@@ -287,6 +303,7 @@ export function ChatHeaderBar({
     document.addEventListener('pointerdown', handlePointerDown);
     document.addEventListener('keydown', handleKeyDown, true);
     return () => {
+      removeOverlay(dirPopoverTokenRef.current);
       document.removeEventListener('pointerdown', handlePointerDown);
       document.removeEventListener('keydown', handleKeyDown, true);
     };
@@ -349,6 +366,8 @@ export function ChatHeaderBar({
     };
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== 'Escape' || !isTopOverlay(subtasksTokenRef.current)) return;
+      if (isComposingKey(event)) return;
+      if (renamingSubtaskRef.current !== null) return;
       event.preventDefault();
       event.stopPropagation();
       setSubtasksOpen(false);
@@ -401,15 +420,11 @@ export function ChatHeaderBar({
     return () => window.clearTimeout(timer);
   }, [copyNotice]);
 
-  const openContextMenu = (
-    kind: ContextMenuState['kind'],
-    event: ReactMouseEvent<HTMLElement>
-  ) => {
+  const openContextMenu = (event: ReactMouseEvent<HTMLElement>) => {
     event.preventDefault();
     event.stopPropagation();
     setCopyNotice(null);
     setContextMenu({
-      kind,
       x: Math.max(8, Math.min(event.clientX, window.innerWidth - 236)),
       y: Math.max(8, Math.min(event.clientY, window.innerHeight - 120)),
       trigger: event.currentTarget
@@ -426,10 +441,10 @@ export function ChatHeaderBar({
     setContextMenu(null);
   };
 
-  const commitSubtaskRename = async (chatId: string, title: string) => {
+  const commitSubtaskRename = async (chatId: string, title: string, originalTitle: string) => {
     const trimmed = title.trim();
     setRenamingSubtask(null);
-    if (trimmed === '') return;
+    if (trimmed === '' || trimmed === originalTitle) return;
     try {
       const updated = await chatApi.renameChat(chatId, { title: trimmed });
       onChatChanged(updated);
@@ -456,10 +471,7 @@ export function ChatHeaderBar({
   const showDiffTrigger = latestTurnDiff !== null || gitDirtyCount > 0;
   const git = workspaceSummary?.git ?? null;
   const branchName = git !== null ? gitBranchLabel(git) : null;
-  const contextMenuTarget = contextMenu?.kind === 'branch' ? branchName : chat.directory ?? null;
-  const contextMenuDisabled =
-    contextMenu === null ||
-    (contextMenu.kind === 'directory' ? chat.directory === undefined : branchName === null);
+  const copyableBranch = copyableGitBranch(git);
 
   return (
     <header className="chat-header">
@@ -502,17 +514,22 @@ export function ChatHeaderBar({
           )}
         </span>
         <div className="chat-header__breadcrumb">
-          <span className="chat-header__project" title={chat.directory ?? projectLabel}>
-            {projectLabel}
-          </span>
-          {role?.name !== undefined && role.name !== projectLabel && role.name !== chat.title ? (
-            <span className="chat-header__role" title={role.name}>
-              {role.name}
+          <span className="chat-header__project-group">
+            <span className="chat-header__project" title={chat.directory ?? projectLabel}>
+              {projectLabel}
             </span>
-          ) : null}
+            {role?.name !== undefined && role.name !== projectLabel && role.name !== chat.title ? (
+              <>
+                <span className="chat-header__sep chat-header__sep--role" aria-hidden="true">/</span>
+                <span className="chat-header__role" title={role.name}>
+                  {role.name}
+                </span>
+              </>
+            ) : null}
+          </span>
           {chat.parentChatId !== undefined ? (
             <>
-              <span className="chat-header__sep" aria-hidden="true">/</span>
+              <span className="chat-header__sep chat-header__sep--parent" aria-hidden="true">/</span>
               <button
                 type="button"
                 className="chat-header__parent-link"
@@ -524,7 +541,7 @@ export function ChatHeaderBar({
               </button>
             </>
           ) : null}
-          <span className="chat-header__sep" aria-hidden="true">/</span>
+          <span className="chat-header__sep chat-header__sep--title" aria-hidden="true">/</span>
           {renaming ? (
             <input
               ref={renameRef}
@@ -548,6 +565,7 @@ export function ChatHeaderBar({
                   setRenameDraft(chat.title);
                   setRenameError(null);
                   setRenaming(false);
+                  window.requestAnimationFrame(() => titleButtonRef.current?.focus());
                 }
               }}
               onBlur={() => {
@@ -560,6 +578,7 @@ export function ChatHeaderBar({
             />
           ) : (
             <button
+              ref={titleButtonRef}
               type="button"
               className="chat-header__title"
               title="重命名聊天"
@@ -587,7 +606,8 @@ export function ChatHeaderBar({
               }}
             >
               <span aria-hidden="true">🔀</span>
-              子任务 {childChats.length}
+              <span className="chat-header__subtasks-label">子任务</span>{' '}
+              {childChats.length}
               {runningChildCount > 0 ? (
                 <span className="chat-header__subtasks-running">
                   <span className="chat-header__pulse-dot" aria-hidden="true" />
@@ -619,10 +639,10 @@ export function ChatHeaderBar({
               setDirPopoverOpen((open) => !open);
               setDirPopoverError(null);
             }}
-            onContextMenu={(event) => openContextMenu('directory', event)}
+            onContextMenu={(event) => openContextMenu(event)}
           >
             <Folder size={13} aria-hidden="true" />
-            <span>{projectLabel === '日常对话' ? '选择目录' : projectLabel}</span>
+            <span>{chat.directory === undefined ? '选择目录' : projectLabel}</span>
             <ChevronDown size={12} aria-hidden="true" />
           </button>
 
@@ -746,11 +766,11 @@ export function ChatHeaderBar({
           <div
             className="chat-header__git"
             aria-label="Git 仓库状态"
-            onContextMenu={(event) => openContextMenu('branch', event)}
+            onContextMenu={(event) => openContextMenu(event)}
           >
             <span className="chat-git-pill">
               <GitBranch size={11} aria-hidden="true" />
-              {branchName}
+              <span className="chat-header__git-branch">{branchName}</span>
             </span>
             {git.isWorktree ? (
               <span
@@ -1011,7 +1031,13 @@ export function ChatHeaderBar({
                           <InlineTitleInput
                             initialValue={subtask.title}
                             ariaLabel={`重命名子任务 ${subtask.title}`}
-                            onSubmit={(value) => void commitSubtaskRename(subtask.chatId, value)}
+                            onSubmit={(value) =>
+                              void commitSubtaskRename(
+                                subtask.chatId,
+                                value,
+                                renamingSubtask?.title ?? subtask.title
+                              )
+                            }
                             onCancel={() => setRenamingSubtask(null)}
                           />
                         </span>
@@ -1087,7 +1113,7 @@ export function ChatHeaderBar({
               <button
                 type="button"
                 role="menuitem"
-                disabled={contextMenuDisabled}
+                disabled={chat.directory === undefined}
                 onClick={() => {
                   if (chat.directory === undefined) return;
                   void copyToClipboard(chat.directory, '完整目录路径');
@@ -1099,10 +1125,10 @@ export function ChatHeaderBar({
               <button
                 type="button"
                 role="menuitem"
-                disabled={contextMenuDisabled || branchName === null}
+                disabled={copyableBranch === null}
                 onClick={() => {
-                  if (branchName === null) return;
-                  void copyToClipboard(branchName, '分支名');
+                  if (copyableBranch === null) return;
+                  void copyToClipboard(copyableBranch, '分支名');
                 }}
               >
                 <GitBranch size={13} aria-hidden="true" />
