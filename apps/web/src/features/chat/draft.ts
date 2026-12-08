@@ -13,6 +13,13 @@ export interface ChatDraftAttachment {
   readonly error?: string;
 }
 
+export interface ChatPastedTextBlock {
+  readonly id: string;
+  readonly text: string;
+  readonly lineCount: number;
+  readonly charCount: number;
+}
+
 export interface ChatDraftRecord {
   readonly text: string;
   readonly revision: number;
@@ -20,6 +27,10 @@ export interface ChatDraftRecord {
   readonly projectRefs: readonly ChatProjectRef[];
   /** Ordered attachment selection; bytes live in browser storage, not here. */
   readonly attachments: readonly ChatDraftAttachment[];
+  /** Large pasted text kept as removable chips instead of inflating the textarea. */
+  readonly pastedBlocks?: readonly ChatPastedTextBlock[];
+  /** Selected assistant text that will be prepended as a Markdown quote. */
+  readonly quotedText?: string;
   /** Mounted `/` skill slug belonging to this exact draft generation. */
   readonly activeSkill?: string;
   /** Private identity of this exact edit generation; absent on legacy records. */
@@ -27,6 +38,16 @@ export interface ChatDraftRecord {
 }
 
 export type ChatDraftAvailability = 'present' | 'missing' | 'unreadable';
+
+export interface ChatNewDraftMeta {
+  readonly roleId?: string;
+  readonly directory?: string;
+  readonly permissionMode?: import('./types.js').ExecutionPermissionMode;
+  readonly model?: import('./types.js').ModelSelection;
+  readonly thinking?: import('./types.js').ThinkingSelection;
+}
+
+const NEW_DRAFT_META_KEY = 'sidera.chat-new-draft-meta.v1';
 
 const EMPTY: ChatDraftRecord = { text: '', revision: 0, projectRefs: [], attachments: [] };
 const STORAGE_PREFIX = 'sidera.chat-draft.v1:';
@@ -115,6 +136,35 @@ function parseActiveSkill(value: unknown): string | undefined {
   return trimmed === '' ? undefined : trimmed;
 }
 
+function pastedBlocks(value: unknown): readonly ChatPastedTextBlock[] {
+  if (!Array.isArray(value)) return [];
+  return value.flatMap((entry): ChatPastedTextBlock[] => {
+    if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) return [];
+    const raw = entry as Record<string, unknown>;
+    if (
+      typeof raw.id !== 'string' ||
+      raw.id === '' ||
+      typeof raw.text !== 'string' ||
+      typeof raw.lineCount !== 'number' ||
+      !Number.isSafeInteger(raw.lineCount) ||
+      raw.lineCount < 0 ||
+      typeof raw.charCount !== 'number' ||
+      !Number.isSafeInteger(raw.charCount) ||
+      raw.charCount < 0
+    ) {
+      return [];
+    }
+    return [
+      {
+        id: raw.id,
+        text: raw.text,
+        lineCount: raw.lineCount,
+        charCount: raw.charCount
+      }
+    ];
+  });
+}
+
 function parse(value: string | null): ChatDraftRecord | undefined {
   if (value === null) return undefined;
   try {
@@ -126,11 +176,19 @@ function parse(value: string | null): ChatDraftRecord | undefined {
     };
     if (typeof record.text !== 'string' || typeof record.revision !== 'number') return undefined;
     const activeSkill = parseActiveSkill(record.activeSkill);
+    const parsedPastedBlocks = pastedBlocks(
+      (record as { pastedBlocks?: unknown }).pastedBlocks
+    );
     return {
       text: record.text,
       revision: Math.max(0, record.revision),
       projectRefs: projectRefs(record.projectRefs),
       attachments: attachments((record as { attachments?: unknown }).attachments),
+      ...(parsedPastedBlocks.length === 0 ? {} : { pastedBlocks: parsedPastedBlocks }),
+      ...(typeof (record as { quotedText?: unknown }).quotedText === 'string' &&
+      (record as { quotedText: string }).quotedText.trim() !== ''
+        ? { quotedText: (record as { quotedText: string }).quotedText }
+        : {}),
       ...(activeSkill === undefined ? {} : { activeSkill }),
       ...(typeof (record as { editId?: unknown }).editId === 'string' &&
       (record as { editId: string }).editId !== ''
@@ -295,13 +353,22 @@ export function updateChatDraft(
   projectRefsValue?: readonly ChatProjectRef[],
   minimumRevision = 0,
   attachmentsValue?: readonly ChatDraftAttachment[],
-  activeSkillValue?: string | null
+  activeSkillValue?: string | null,
+  pastedBlocksValue?: readonly ChatPastedTextBlock[],
+  quotedTextValue?: string | null
 ): ChatDraftRecord {
   const previous = loadChatDraft(chatId);
   const nextActiveSkill =
     activeSkillValue === undefined
       ? previous.activeSkill
       : parseActiveSkill(activeSkillValue);
+  const nextPastedBlocks = pastedBlocksValue ?? previous.pastedBlocks ?? [];
+  const nextQuotedText =
+    quotedTextValue === undefined
+      ? previous.quotedText
+      : typeof quotedTextValue === 'string' && quotedTextValue.trim() !== ''
+        ? quotedTextValue
+        : undefined;
   return store(chatId, {
     text,
     // A missing key resets the cached revision to 0. While an original pending
@@ -310,6 +377,8 @@ export function updateChatDraft(
     revision: Math.max(previous.revision, minimumRevision) + 1,
     projectRefs: projectRefsValue ?? previous.projectRefs,
     attachments: attachmentsValue ?? previous.attachments,
+    ...(nextPastedBlocks.length === 0 ? {} : { pastedBlocks: nextPastedBlocks }),
+    ...(nextQuotedText === undefined ? {} : { quotedText: nextQuotedText }),
     ...(nextActiveSkill === undefined ? {} : { activeSkill: nextActiveSkill }),
     editId: newEditId()
   });
@@ -341,7 +410,9 @@ export function restoreChatDraft(
   text: string,
   refs: readonly ChatProjectRef[],
   restoredAttachments: readonly ChatDraftAttachment[] = [],
-  restoredActiveSkill?: string
+  restoredActiveSkill?: string,
+  restoredPastedBlocks: readonly ChatPastedTextBlock[] = [],
+  restoredQuotedText?: string
 ): ChatDraftRecord | undefined {
   const normalizedSkill = parseActiveSkill(restoredActiveSkill);
   const record: ChatDraftRecord = {
@@ -349,6 +420,12 @@ export function restoreChatDraft(
     revision: loadChatDraft(chatId).revision + 1,
     projectRefs: refs,
     attachments: restoredAttachments,
+    ...(restoredPastedBlocks.length === 0
+      ? {}
+      : { pastedBlocks: restoredPastedBlocks }),
+    ...(restoredQuotedText === undefined || restoredQuotedText.trim() === ''
+      ? {}
+      : { quotedText: restoredQuotedText }),
     ...(normalizedSkill === undefined ? {} : { activeSkill: normalizedSkill }),
     editId: newEditId()
   };
@@ -484,4 +561,85 @@ export function parseDirectoryCommandInput(text: string): DirectoryCommandIntent
     };
   }
   return { kind: 'valid' };
+}
+
+const PERMISSION_MODES: ReadonlySet<string> = new Set([
+  'full-access',
+  'auto',
+  'accept-edits',
+  'plan',
+  'inherit'
+]);
+
+function parseNewDraftMeta(raw: unknown): ChatNewDraftMeta {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return {};
+  const record = raw as Record<string, unknown>;
+  const model =
+    typeof record.model === 'object' && record.model !== null && !Array.isArray(record.model)
+      ? (() => {
+          const value = record.model as Record<string, unknown>;
+          if (typeof value.providerId !== 'string' || typeof value.modelId !== 'string') {
+            return undefined;
+          }
+          return {
+            providerId: value.providerId,
+            modelId: value.modelId,
+            ...(typeof value.variant === 'string' ? { variant: value.variant } : {})
+          };
+        })()
+      : undefined;
+  const thinking =
+    typeof record.thinking === 'object' && record.thinking !== null && !Array.isArray(record.thinking)
+      ? (() => {
+          const value = record.thinking as Record<string, unknown>;
+          return typeof value.variant === 'string' ? { variant: value.variant } : undefined;
+        })()
+      : undefined;
+  return {
+    ...(typeof record.roleId === 'string' && record.roleId !== '' ? { roleId: record.roleId } : {}),
+    ...(typeof record.directory === 'string' && record.directory !== ''
+      ? { directory: record.directory }
+      : {}),
+    ...(typeof record.permissionMode === 'string' && PERMISSION_MODES.has(record.permissionMode)
+      ? {
+          permissionMode:
+            record.permissionMode as import('./types.js').ExecutionPermissionMode
+        }
+      : {}),
+    ...(model === undefined ? {} : { model }),
+    ...(thinking === undefined ? {} : { thinking })
+  };
+}
+
+export function loadNewChatDraftMeta(): ChatNewDraftMeta {
+  const store = storage();
+  if (store === null) return {};
+  try {
+    const raw = store.getItem(NEW_DRAFT_META_KEY);
+    if (raw === null) return {};
+    return parseNewDraftMeta(JSON.parse(raw));
+  } catch {
+    return {};
+  }
+}
+
+export function saveNewChatDraftMeta(meta: ChatNewDraftMeta): boolean {
+  const store = storage();
+  if (store === null) return false;
+  try {
+    store.setItem(NEW_DRAFT_META_KEY, JSON.stringify(meta));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function clearNewChatDraftMeta(): void {
+  const store = storage();
+  if (store === null) return;
+  try {
+    store.removeItem(NEW_DRAFT_META_KEY);
+  } catch {
+    // Storage may be unavailable; the in-memory form state is cleared anyway.
+  }
 }

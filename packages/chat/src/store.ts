@@ -38,6 +38,8 @@ export interface ChatRow {
   readonly roleId: string;
   readonly title: string;
   readonly directory?: string;
+  readonly parentChatId?: string;
+  readonly pinnedAt?: string;
   readonly status: ChatStatus;
   readonly queuePaused: boolean;
   readonly settings: ChatSettingsOverrides;
@@ -141,6 +143,22 @@ export type ChatLocalCommandStoreResult =
   | { readonly status: 'missing' }
   | { readonly status: 'archived' }
   | { readonly status: 'inserted'; readonly record: ChatRecord };
+
+export type ChatSetPinnedResult =
+  | { readonly status: 'ok'; readonly chat: ChatRow; readonly changed: boolean }
+  | { readonly status: 'missing' }
+  | { readonly status: 'archived' };
+
+export type ChatUnarchiveResult =
+  | { readonly status: 'ok'; readonly chat: ChatRow; readonly changed: boolean }
+  | { readonly status: 'missing' }
+  | { readonly status: 'revision' };
+
+export type ChatDeleteArchivedResult =
+  | { readonly status: 'ok' }
+  | { readonly status: 'missing' }
+  | { readonly status: 'not_archived' }
+  | { readonly status: 'revision' };
 
 export type RoleSwitchStoreResult =
   | { readonly status: 'accepted'; readonly receipt: ChatRoleSwitchReceipt; readonly record: ChatRecord }
@@ -261,6 +279,8 @@ function chatRow(value: unknown): ChatRow {
     roleId: string(row.role_id),
     title: string(row.title),
     directory: optionalString(row.directory),
+    parentChatId: optionalString(row.parent_chat_id),
+    pinnedAt: optionalString(row.pinned_at),
     status: string(row.status) as ChatStatus,
     queuePaused: bool(row.queue_paused),
     settings: (parseJson(row.settings_json) as ChatSettingsOverrides | undefined) ?? {},
@@ -579,6 +599,8 @@ export function toChatSummary(row: ChatRow): ChatSummary {
     roleId: row.roleId,
     title: row.title,
     ...(row.directory === undefined ? {} : { directory: row.directory }),
+    ...(row.parentChatId === undefined ? {} : { parentChatId: row.parentChatId }),
+    ...(row.pinnedAt === undefined ? {} : { pinnedAt: row.pinnedAt }),
     status: row.status,
     queuePaused: row.queuePaused,
     settings: row.settings,
@@ -668,26 +690,40 @@ export class ChatStore {
     roleId: string;
     title: string;
     directory?: string;
+    parentChatId?: string;
     settings: ChatSettingsOverrides;
     now: string;
-  }): ChatRow {
-    this.#db
-      .prepare(
-        `INSERT INTO chat_chats
-         (chat_id, role_id, title, directory, status, queue_paused, settings_json,
-          revision, created_at, updated_at)
-         VALUES (?, ?, ?, ?, 'active', 0, ?, 1, ?, ?)`
-      )
-      .run(
-        input.chatId,
-        input.roleId,
-        input.title,
-        input.directory ?? null,
-        JSON.stringify(input.settings),
-        input.now,
-        input.now
-      );
-    return this.getChat(input.chatId)!;
+  }): ChatRow | undefined {
+    return this.#db.transaction((): ChatRow | undefined => {
+      if (input.parentChatId !== undefined) {
+        const parent = this.#db
+          .prepare('SELECT 1 AS present FROM chat_chats WHERE chat_id = ?')
+          .get(input.parentChatId);
+        if (parent === undefined) return undefined;
+      }
+      this.#db
+        .prepare(
+          `INSERT INTO chat_chats
+           (chat_id, role_id, title, directory${
+             input.parentChatId === undefined ? '' : ', parent_chat_id'
+           }, status, queue_paused, settings_json,
+            revision, created_at, updated_at)
+           VALUES (?, ?, ?, ?${
+             input.parentChatId === undefined ? '' : ', ?'
+           }, 'active', 0, ?, 1, ?, ?)`
+        )
+        .run(
+          input.chatId,
+          input.roleId,
+          input.title,
+          input.directory ?? null,
+          ...(input.parentChatId === undefined ? [] : [input.parentChatId]),
+          JSON.stringify(input.settings),
+          input.now,
+          input.now
+        );
+      return this.getChat(input.chatId);
+    })();
   }
 
   getChat(chatId: string): ChatRow | undefined {
@@ -713,6 +749,127 @@ export class ChatStore {
       )
       .run(title, now, chatId, expectedRevision);
     return result.changes === 1 ? this.getChat(chatId) : undefined;
+  }
+
+  /** Conflict-free rename for a live chat; archived rows are never touched. */
+  renameChatUnconditional(chatId: string, title: string): ChatRow | undefined {
+    const now = this.#now();
+    const result = this.#db
+      .prepare(
+        `UPDATE chat_chats SET title = ?, revision = revision + 1, updated_at = ?
+         WHERE chat_id = ? AND status = 'active'`
+      )
+      .run(title, now, chatId);
+    return result.changes === 1 ? this.getChat(chatId) : undefined;
+  }
+
+  setPinned(
+    chatId: string,
+    pinned: boolean
+  ): ChatSetPinnedResult {
+    return this.#db.transaction((): ChatSetPinnedResult => {
+      const chat = this.getChat(chatId);
+      if (chat === undefined) return { status: 'missing' };
+      if (chat.status === 'archived') return { status: 'archived' };
+      if (pinned && chat.pinnedAt !== undefined) return { status: 'ok', chat, changed: false };
+      if (!pinned && chat.pinnedAt === undefined) return { status: 'ok', chat, changed: false };
+      const now = this.#now();
+      this.#db
+        .prepare(
+          `UPDATE chat_chats
+           SET pinned_at = ?, revision = revision + 1, updated_at = ?
+           WHERE chat_id = ? AND status = 'active'`
+        )
+        .run(pinned ? now : null, now, chatId);
+      const updated = this.getChat(chatId);
+      return updated === undefined
+        ? { status: 'missing' }
+        : { status: 'ok', chat: updated, changed: true };
+    })();
+  }
+
+  unarchive(
+    chatId: string,
+    expectedRevision?: number
+  ): ChatUnarchiveResult {
+    return this.#db.transaction((): ChatUnarchiveResult => {
+      const chat = this.getChat(chatId);
+      if (chat === undefined) return { status: 'missing' };
+      if (expectedRevision !== undefined && chat.revision !== expectedRevision) {
+        return { status: 'revision' };
+      }
+      if (chat.status === 'active') return { status: 'ok', chat, changed: false };
+      // Restore the queue only when nothing is waiting and no unbound explicit
+      // context boundary remains; otherwise keep the safety pause.
+      const pending = this.#db
+        .prepare(
+          `SELECT 1 AS present FROM chat_inputs
+           WHERE chat_id = ? AND status IN ('pending','preparing') LIMIT 1`
+        )
+        .get(chatId);
+      const boundary =
+        chat.nativeSessionRef === undefined
+          ? this.#db
+              .prepare(
+                `SELECT 1 AS present FROM chat_controls
+                 WHERE chat_id = ? AND kind = 'context_restart' AND status = 'accepted'
+                 LIMIT 1`
+              )
+              .get(chatId)
+          : undefined;
+      const queuePaused = pending !== undefined || boundary !== undefined;
+      const now = this.#now();
+      this.#db
+        .prepare(
+          `UPDATE chat_chats
+           SET status = 'active', queue_paused = ?, revision = revision + 1, updated_at = ?
+           WHERE chat_id = ? AND status = 'archived'`
+        )
+        .run(queuePaused ? 1 : 0, now, chatId);
+      const updated = this.getChat(chatId);
+      return updated === undefined
+        ? { status: 'missing' }
+        : { status: 'ok', chat: updated, changed: true };
+    })();
+  }
+
+  deleteArchived(
+    chatId: string,
+    expectedRevision?: number
+  ): ChatDeleteArchivedResult {
+    return this.#db.transaction((): ChatDeleteArchivedResult => {
+      const chat = this.getChat(chatId);
+      if (chat === undefined) return { status: 'missing' };
+      if (chat.status !== 'archived') return { status: 'not_archived' };
+      if (expectedRevision !== undefined && chat.revision !== expectedRevision) {
+        return { status: 'revision' };
+      }
+      // Detach children first so they survive as top-level chats.
+      this.#db
+        .prepare('UPDATE chat_chats SET parent_chat_id = NULL WHERE parent_chat_id = ?')
+        .run(chatId);
+      this.#db
+        .prepare(
+          `DELETE FROM chat_input_project_refs
+           WHERE input_id IN (SELECT input_id FROM chat_inputs WHERE chat_id = ?)`
+        )
+        .run(chatId);
+      this.#db
+        .prepare(
+          `DELETE FROM chat_input_attachments
+           WHERE input_id IN (SELECT input_id FROM chat_inputs WHERE chat_id = ?)`
+        )
+        .run(chatId);
+      this.#db.prepare('DELETE FROM chat_attachments WHERE chat_id = ?').run(chatId);
+      this.#db.prepare('DELETE FROM chat_directory_commands WHERE chat_id = ?').run(chatId);
+      this.#db.prepare('DELETE FROM chat_controls WHERE chat_id = ?').run(chatId);
+      this.#db.prepare('DELETE FROM chat_records WHERE chat_id = ?').run(chatId);
+      this.#db.prepare('DELETE FROM chat_inputs WHERE chat_id = ?').run(chatId);
+      this.#db
+        .prepare("DELETE FROM chat_chats WHERE chat_id = ? AND status = 'archived'")
+        .run(chatId);
+      return { status: 'ok' };
+    })();
   }
 
   archiveChat(chatId: string, expectedRevision: number): ChatRow | undefined {

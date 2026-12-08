@@ -77,7 +77,7 @@ vi.mock('../src/shared/api/client.js', async (importOriginal) => {
 
 const { App } = await import('../src/App.js');
 const { ChatWorkspace } = await import('../src/features/chat/ChatWorkspace.js');
-const { NewChat } = await import('../src/features/chat/NewChat.js');
+const { ChatDraftHero } = await import('../src/features/chat/ChatDraftHero.js');
 const { PermissionModeMenu } = await import('../src/features/chat/PermissionModeMenu.js');
 const { WorkspaceDirectoryPicker } = await import(
   '../src/features/chat/WorkspaceDirectoryPicker.js'
@@ -411,18 +411,28 @@ describe('DSX-2 global collapsible sidebar, chat mini-rails & non-chat isolation
     const codexMiniBtn = within(leftMiniRail).getByRole('button', { name: '全栈架构师（1 个对话）' });
     expect(codexMiniBtn).toHaveAttribute('aria-current', 'true');
 
-    // Role with 0 active chats opens NewChat pre-selecting that role
+    // Role with 0 active chats opens the zero-persistence draft hero for that role
     const claudeMiniBtn = within(leftMiniRail).getByRole('button', { name: '独立审校员（0 个对话）' });
     await user.click(claudeMiniBtn);
-    await screen.findByRole('heading', { name: '选择一个智能体' });
-    expect(screen.getByRole('radio', { name: /独立审校员/ })).toHaveAttribute('aria-checked', 'true');
+    await screen.findByRole('heading', { name: '独立审校员' });
+    expect(window.location.pathname).toBe('/chats/new');
   });
 });
 
 describe('DSX-2 WorkspaceDirectoryPicker, PermissionModeMenu, ContextUsageRing & compaction', () => {
-  it('supports visual directory drill-down and permission mode pre-selection in NewChat and forwards both to createChat', async () => {
+  it('supports visual directory drill-down, role switching and permission pre-selection before the first send', async () => {
     const user = userEvent.setup();
-    const onCreate = vi.fn().mockResolvedValue(undefined);
+    const onCreated = vi.fn();
+    api.createChat.mockResolvedValue(
+      makeChat({ roleId: CLAUDE_ROLE.roleId, directory: '/repos/sidera', title: '检查实现' })
+    );
+    api.submitInput.mockImplementation(
+      async (chatId: string, input: { inputId: string }) => ({
+        inputId: input.inputId,
+        chatId,
+        status: 'accepted'
+      })
+    );
     api.browseWorkspaceDirectories
       .mockResolvedValueOnce({
         authorized: true,
@@ -440,15 +450,13 @@ describe('DSX-2 WorkspaceDirectoryPicker, PermissionModeMenu, ContextUsageRing &
       });
 
     render(
-      <NewChat
+      <ChatDraftHero
         roles={[CODEX_ROLE, CLAUDE_ROLE]}
         configs={[CODEX_CONFIG, CLAUDE_CONFIG]}
         runtimes={[CODEX_RUNTIME, CLAUDE_RESTRICTED_RUNTIME]}
         loading={false}
         error={null}
-        busy={false}
-        submitError={null}
-        onCreate={onCreate}
+        onCreated={onCreated}
         onCancel={vi.fn()}
       />
     );
@@ -464,7 +472,8 @@ describe('DSX-2 WorkspaceDirectoryPicker, PermissionModeMenu, ContextUsageRing &
     expect(screen.getByRole('button', { name: '选择工作区目录' })).toHaveTextContent('sidera');
 
     // Switch role to Claude (which defaults to 'plan' and does NOT support 'inherit')
-    await user.click(screen.getByRole('radio', { name: /独立审校员/ }));
+    await user.click(screen.getByRole('button', { name: '切换智能体' }));
+    await user.click(screen.getByRole('option', { name: /独立审校员/ }));
     const permBtn = screen.getByRole('button', { name: '权限模式' });
     expect(permBtn).toHaveTextContent('只读规划');
     await user.click(permBtn);
@@ -472,17 +481,40 @@ describe('DSX-2 WorkspaceDirectoryPicker, PermissionModeMenu, ContextUsageRing &
     expect(within(permMenu).getByRole('menuitemradio', { name: /继承本机配置/ })).toBeDisabled();
     await user.click(within(permMenu).getByRole('menuitemradio', { name: /自动接受编辑/ }));
 
-    await user.click(screen.getByRole('button', { name: '创建聊天' }));
-    expect(onCreate).toHaveBeenCalledWith(
-      CLAUDE_ROLE.roleId,
-      '/repos/sidera',
-      'accept-edits'
+    await user.type(
+      screen.getByRole('textbox', { name: '给 独立审校员 发消息' }),
+      '检查实现{Enter}'
+    );
+    await waitFor(() =>
+      expect(api.createChat).toHaveBeenCalledWith({
+        roleId: CLAUDE_ROLE.roleId,
+        title: '检查实现',
+        directory: '/repos/sidera',
+        permissionMode: 'accept-edits'
+      })
+    );
+    expect(api.submitInput).toHaveBeenCalledWith(
+      CHAT_ID_1,
+      expect.objectContaining({ kind: 'message', text: '检查实现' })
+    );
+    expect(onCreated).toHaveBeenCalledWith(
+      expect.objectContaining({ chatId: CHAT_ID_1 })
     );
   });
 
-  it('handles unauthorized directory browse gracefully with manual absolute path input in NewChat', async () => {
+  it('handles unauthorized directory browse gracefully with manual absolute path input in the draft hero', async () => {
     const user = userEvent.setup();
-    const onCreate = vi.fn().mockResolvedValue(undefined);
+    const onCreated = vi.fn();
+    api.createChat.mockResolvedValue(
+      makeChat({ roleId: CODEX_ROLE.roleId, directory: '/tmp/custom-ws', title: '自定义目录' })
+    );
+    api.submitInput.mockImplementation(
+      async (chatId: string, input: { inputId: string }) => ({
+        inputId: input.inputId,
+        chatId,
+        status: 'accepted'
+      })
+    );
     api.browseWorkspaceDirectories.mockResolvedValueOnce({
       authorized: false,
       currentPath: null,
@@ -492,15 +524,13 @@ describe('DSX-2 WorkspaceDirectoryPicker, PermissionModeMenu, ContextUsageRing &
     });
 
     render(
-      <NewChat
+      <ChatDraftHero
         roles={[CODEX_ROLE]}
         configs={[CODEX_CONFIG]}
         runtimes={[CODEX_RUNTIME]}
         loading={false}
         error={null}
-        busy={false}
-        submitError={null}
-        onCreate={onCreate}
+        onCreated={onCreated}
         onCancel={vi.fn()}
       />
     );
@@ -511,8 +541,18 @@ describe('DSX-2 WorkspaceDirectoryPicker, PermissionModeMenu, ContextUsageRing &
     const absInput = within(dirDialog).getByLabelText('输入工作区绝对路径');
     await user.type(absInput, '/tmp/custom-ws');
     await user.click(within(dirDialog).getByRole('button', { name: '确定' }));
-    await user.click(screen.getByRole('button', { name: '创建聊天' }));
-    expect(onCreate).toHaveBeenCalledWith(CODEX_ROLE.roleId, '/tmp/custom-ws', undefined);
+    await user.type(
+      screen.getByRole('textbox', { name: '给 全栈架构师 发消息' }),
+      '自定义目录{Enter}'
+    );
+    await waitFor(() =>
+      expect(api.createChat).toHaveBeenCalledWith({
+        roleId: CODEX_ROLE.roleId,
+        title: '自定义目录',
+        directory: '/tmp/custom-ws'
+      })
+    );
+    expect(onCreated).toHaveBeenCalled();
   });
 
   it('projects active contextUsage across chat.context_boundary, updates permission mode via API, and renders chat.compacted divider while locking inputs during compaction', async () => {
@@ -923,15 +963,13 @@ describe('DSX-2 WorkspaceDirectoryPicker, PermissionModeMenu, ContextUsageRing &
     const onSelect = vi.fn();
     const user = userEvent.setup();
     const { rerender } = render(
-      <NewChat
+      <ChatDraftHero
         roles={[{ ...CODEX_ROLE, permissionMode: 'plan' }]}
         configs={[CODEX_CONFIG]}
         runtimes={[]}
         loading={false}
         error={null}
-        busy={false}
-        submitError={null}
-        onCreate={vi.fn()}
+        onCreated={vi.fn()}
         onCancel={vi.fn()}
       />
     );

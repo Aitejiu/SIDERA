@@ -9,6 +9,7 @@ import { createPortal } from 'react-dom';
 import { Check, ChevronDown, ExternalLink, FolderOpen } from 'lucide-react';
 
 import { ApiError, chatApi } from '../../shared/api/client.js';
+import { isTopOverlay, pushOverlay, removeOverlay } from '../../shared/ui/overlayStack.js';
 import { useContainedPopoverStyle } from './useContainedPopoverStyle.js';
 import type { LocalAppDescriptor, OpenLocalWorkspaceTargetReceipt } from './types.js';
 
@@ -52,6 +53,11 @@ function readStoredAppChoice(): string | null {
   } catch {
     return null;
   }
+}
+
+/** Pure read helper for surfaces that only submit a remembered appId. */
+export function getPreferredLocalAppId(): string | null {
+  return readStoredAppChoice();
 }
 
 function writeStoredAppChoice(appId: string): void {
@@ -193,6 +199,7 @@ export function OpenInAppButton({
   const primaryBtnRef = useRef<HTMLButtonElement | null>(null);
   const caretBtnRef = useRef<HTMLButtonElement | null>(null);
   const menuRef = useRef<HTMLDivElement | null>(null);
+  const overlayTokenRef = useRef<symbol>(Symbol('open-in-app-menu'));
   const targetKey = `${chatId}\u0000${relativePath ?? ''}\u0000${line ?? ''}`;
   const targetKeyRef = useRef(targetKey);
   targetKeyRef.current = targetKey;
@@ -229,6 +236,12 @@ export function OpenInAppButton({
 
   useEffect(() => {
     if (!menuOpen) return;
+    pushOverlay(overlayTokenRef.current);
+    return () => removeOverlay(overlayTokenRef.current);
+  }, [menuOpen]);
+
+  useEffect(() => {
+    if (!menuOpen) return;
     const onPointerDown = (event: PointerEvent) => {
       const target = event.target as Node | null;
       if (target === null) return;
@@ -239,6 +252,7 @@ export function OpenInAppButton({
     };
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== 'Escape' || event.defaultPrevented) return;
+      if (!isTopOverlay(overlayTokenRef.current)) return;
       event.preventDefault();
       event.stopPropagation();
       setMenuOpen(false);
@@ -366,6 +380,7 @@ export function OpenInAppButton({
           style={{ ...popoverStyle, zIndex: 150 }}
           onKeyDown={(event) => {
             if (event.key === 'Escape') {
+              if (!isTopOverlay(overlayTokenRef.current)) return;
               event.preventDefault();
               event.stopPropagation();
               setMenuOpen(false);

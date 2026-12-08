@@ -16,6 +16,8 @@ import type {
   ChatContextRestartReceipt,
   ChatContextRestartRequest,
   ChatCreateRequest,
+  ChatDeleteReceipt,
+  ChatDeleteRequest,
   ChatEditInputRequest,
   ChatInputReceipt,
   ChatImageCapability,
@@ -29,6 +31,7 @@ import type {
   ChatLocalCommandRecordData,
   ChatLocalCommandRequest,
   ChatLocalCommandStatusResult,
+  ChatPinRequest,
   ChatProjectContext,
   ChatPriorityState,
   ChatModuleErrorCode,
@@ -44,7 +47,8 @@ import type {
   ChatStopReceipt,
   ChatStopRequest,
   ChatTurnSnapshot,
-  ChatSummary
+  ChatSummary,
+  ChatUnarchiveRequest
 } from './contracts.js';
 import { ChatModuleError } from './contracts.js';
 import {
@@ -61,6 +65,7 @@ import {
   readAttachmentImage,
   readAttachmentText,
   receiveAttachment,
+  removeAttachmentDirectory,
   removeAttachmentFile,
   removeTempFile
 } from './attachments.js';
@@ -470,6 +475,7 @@ export class ChatServiceImpl implements ChatService {
     this.#assertOpen();
     assertUuid(request.roleId, 'roleId');
     assertValidPermissionMode(request.permissionMode, false);
+    if (request.parentChatId !== undefined) assertUuid(request.parentChatId, 'parentChatId');
     const role = await this.#catalog.getRole({ roleId: request.roleId });
     this.#assertOpen();
     const directory = request.directory === undefined ? undefined : assertDirectory(request.directory);
@@ -482,13 +488,22 @@ export class ChatServiceImpl implements ChatService {
       roleId: role.roleId,
       title: request.title?.trim() || role.name || 'Untitled chat',
       ...(directory === undefined ? {} : { directory }),
+      ...(request.parentChatId === undefined ? {} : { parentChatId: request.parentChatId }),
       settings: initialSettings,
       now
     });
+    if (row === undefined) {
+      throw new ChatModuleError(
+        'chat_not_found',
+        'Parent chat was not found.',
+        'parent_chat_not_found'
+      );
+    }
     await this.#appendRecord(chatId, 'chat.created', {
       roleId: role.roleId,
       revision: row.revision,
-      ...(directory === undefined ? {} : { directory })
+      ...(directory === undefined ? {} : { directory }),
+      ...(request.parentChatId === undefined ? {} : { parentChatId: request.parentChatId })
     });
     if (this.#closed) return toChatSummary(row);
     return toChatSummary(this.#store.getChat(chatId)!);
@@ -510,8 +525,30 @@ export class ChatServiceImpl implements ChatService {
     if (chat.status === 'archived') {
       throw new ChatModuleError('chat_archived', 'Archived chats cannot be renamed.', 'chat_archived');
     }
-    const row = this.#store.renameChat(chatId, request.expectedRevision, assertText(request.title, 'title'));
-    if (!row) throw new ChatModuleError('revision_conflict', 'Chat revision changed.', 'revision_conflict');
+    const title = assertText(request.title, 'title');
+    if (request.expectedRevision !== undefined) {
+      if (!Number.isInteger(request.expectedRevision) || request.expectedRevision < 1) {
+        throw new ChatModuleError(
+          'invalid_request',
+          "'expectedRevision' must be a positive integer.",
+          'invalid_request'
+        );
+      }
+      const row = this.#store.renameChat(chatId, request.expectedRevision, title);
+      if (!row) {
+        throw new ChatModuleError('revision_conflict', 'Chat revision changed.', 'revision_conflict');
+      }
+      await this.#appendRecord(chatId, 'chat.renamed', { title: row.title, revision: row.revision });
+      return toChatSummary(row);
+    }
+    // Conflict-free rename: never compares a revision that a running turn may
+    // advance between the caller's read and this write.
+    const row = this.#store.renameChatUnconditional(chatId, title);
+    if (!row) {
+      // The chat was read as active immediately above and this path has no
+      // await, so only an unexpected storage failure can reach here.
+      throw new ChatModuleError('chat_busy', 'Chat could not be renamed.', 'chat_busy');
+    }
     await this.#appendRecord(chatId, 'chat.renamed', { title: row.title, revision: row.revision });
     return toChatSummary(row);
   }
@@ -553,6 +590,126 @@ export class ChatServiceImpl implements ChatService {
     }
     await this.#appendRecord(chatId, 'chat.archived', { revision: row.revision });
     return toChatSummary(row);
+  }
+
+  async setPinned(chatId: string, request: ChatPinRequest): Promise<ChatSummary> {
+    this.#assertOpen();
+    assertUuid(chatId, 'chatId');
+    if (typeof request.pinned !== 'boolean') {
+      throw new ChatModuleError('invalid_request', "'pinned' must be a boolean.", 'invalid_request');
+    }
+    const result = this.#store.setPinned(chatId, request.pinned);
+    if (result.status === 'missing') {
+      throw new ChatModuleError('chat_not_found', 'Chat was not found.', 'chat_not_found');
+    }
+    if (result.status === 'archived') {
+      throw new ChatModuleError(
+        'chat_archived',
+        'Archived chats cannot be pinned.',
+        'chat_archived'
+      );
+    }
+    if (!result.changed) return toChatSummary(result.chat);
+    await this.#appendRecord(
+      chatId,
+      request.pinned ? 'chat.pinned' : 'chat.unpinned',
+      request.pinned
+        ? { pinnedAt: result.chat.pinnedAt, revision: result.chat.revision }
+        : { revision: result.chat.revision }
+    );
+    return toChatSummary(result.chat);
+  }
+
+  async unarchive(chatId: string, request: ChatUnarchiveRequest = {}): Promise<ChatSummary> {
+    this.#assertOpen();
+    assertUuid(chatId, 'chatId');
+    if (
+      request.expectedRevision !== undefined &&
+      (!Number.isInteger(request.expectedRevision) || request.expectedRevision < 1)
+    ) {
+      throw new ChatModuleError(
+        'invalid_request',
+        "'expectedRevision' must be a positive integer.",
+        'invalid_request'
+      );
+    }
+    const result = this.#store.unarchive(chatId, request.expectedRevision);
+    if (result.status === 'missing') {
+      throw new ChatModuleError('chat_not_found', 'Chat was not found.', 'chat_not_found');
+    }
+    if (result.status === 'revision') {
+      throw new ChatModuleError('revision_conflict', 'Chat revision changed.', 'revision_conflict');
+    }
+    if (!result.changed) return toChatSummary(result.chat);
+    await this.#appendRecord(chatId, 'chat.unarchived', {
+      revision: result.chat.revision,
+      queuePaused: result.chat.queuePaused
+    });
+    return toChatSummary(result.chat);
+  }
+
+  async deleteArchived(chatId: string, request: ChatDeleteRequest = {}): Promise<ChatDeleteReceipt> {
+    this.#assertOpen();
+    assertUuid(chatId, 'chatId');
+    if (
+      request.expectedRevision !== undefined &&
+      (!Number.isInteger(request.expectedRevision) || request.expectedRevision < 1)
+    ) {
+      throw new ChatModuleError(
+        'invalid_request',
+        "'expectedRevision' must be a positive integer.",
+        'invalid_request'
+      );
+    }
+    const chat = this.#chat(chatId);
+    if (chat.status !== 'archived') {
+      throw new ChatModuleError(
+        'chat_not_archived',
+        'Archive the chat before deleting it permanently.',
+        'chat_not_archived'
+      );
+    }
+    if (
+      chat.currentInputId !== undefined ||
+      chat.currentExecutionId !== undefined ||
+      this.#compactingChats.has(chatId) ||
+      this.#store.hasActiveCompactControl(chatId) ||
+      this.#hasPreparingInput(chatId) ||
+      this.#hasUploadingAttachment(chatId)
+    ) {
+      throw new ChatModuleError(
+        'chat_busy',
+        'Finish the current input, upload or compaction before deleting the chat.',
+        'chat_busy'
+      );
+    }
+    const result = this.#store.deleteArchived(chatId, request.expectedRevision);
+    if (result.status === 'missing') {
+      throw new ChatModuleError('chat_not_found', 'Chat was not found.', 'chat_not_found');
+    }
+    if (result.status === 'not_archived') {
+      throw new ChatModuleError(
+        'chat_not_archived',
+        'Archive the chat before deleting it permanently.',
+        'chat_not_archived'
+      );
+    }
+    if (result.status === 'revision') {
+      throw new ChatModuleError('revision_conflict', 'Chat revision changed.', 'revision_conflict');
+    }
+    this.#listeners.delete(chatId);
+    if (this.#attachmentsDirectory !== undefined) {
+      await removeAttachmentDirectory(this.#attachmentsDirectory, chatId);
+    }
+    return { deleted: true, chatId };
+  }
+
+  #hasUploadingAttachment(chatId: string): boolean {
+    const prefix = `${chatId}:`;
+    for (const key of this.#uploading.keys()) {
+      if (key.startsWith(prefix)) return true;
+    }
+    return false;
   }
 
   async switchRole(

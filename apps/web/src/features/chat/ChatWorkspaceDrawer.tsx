@@ -10,6 +10,8 @@ import {
   FolderGit2,
   GitBranch,
   Link2,
+  Maximize2,
+  Minimize2,
   PanelRightClose,
   Plus,
   RefreshCw,
@@ -18,10 +20,17 @@ import {
 } from 'lucide-react';
 
 import { chatApi } from '../../shared/api/client.js';
+import {
+  RIGHT_PANEL_WIDTH_DEFAULT,
+  RIGHT_PANEL_WIDTH_MAX,
+  RIGHT_PANEL_WIDTH_WIDE
+} from '../../app/workbenchLayoutPrefs.js';
 import { ChatCopyButton } from './ChatCopyButton.js';
 import { OpenInAppButton } from './OpenInAppButton.js';
 import type { TurnDiffReviewRequest } from './TurnChangesCard.js';
 import { WorkspaceDiffReviewPane } from './WorkspaceDiffReviewPane.js';
+import { WorkspaceFilePreviewPane } from './WorkspaceFilePreviewPane.js';
+import type { WorkspaceFileTarget } from './MarkdownFileLink.js';
 import type {
   ChatProjectRef,
   ChatWorkspaceChangedFile,
@@ -54,9 +63,18 @@ interface ChatWorkspaceDrawerProps {
   readonly onInsertPath: (relativePath: string) => void;
   readonly onAddProjectRef: (relativePath: string) => void;
   readonly onClose: (restoreFocus?: boolean) => void;
+  readonly currentWidth?: number;
+  readonly maxWidth?: number;
+  readonly onToggleWide?: () => void;
+  readonly onOpenFilePreview?: (target: WorkspaceFileTarget) => void;
   readonly turnDiffReview?: TurnDiffReviewRequest | null;
+  readonly latestTurnReview?: TurnDiffReviewRequest | null;
+  readonly onSelectTurnReview?: (request: TurnDiffReviewRequest) => void;
   readonly turnDiffReviewDirectoryChanged?: boolean;
   readonly onClearTurnDiffReview?: () => void;
+  readonly filePreviewTarget?: WorkspaceFileTarget | null;
+  readonly onCloseFilePreview?: () => void;
+  readonly onAddProjectRefRange?: (target: WorkspaceFileTarget) => void;
 }
 
 function getFocusableElements(container: HTMLElement): HTMLElement[] {
@@ -159,9 +177,18 @@ export function ChatWorkspaceDrawer({
   onInsertPath,
   onAddProjectRef,
   onClose,
+  currentWidth,
+  maxWidth,
+  onToggleWide,
+  onOpenFilePreview,
   turnDiffReview = null,
+  latestTurnReview = null,
+  onSelectTurnReview,
   turnDiffReviewDirectoryChanged,
-  onClearTurnDiffReview
+  onClearTurnDiffReview,
+  filePreviewTarget = null,
+  onCloseFilePreview,
+  onAddProjectRefRange
 }: ChatWorkspaceDrawerProps) {
   const drawerRef = useRef<HTMLElement>(null);
   const closeBtnRef = useRef<HTMLButtonElement>(null);
@@ -387,6 +414,12 @@ export function ChatWorkspaceDrawer({
   const projectAuthorized = workspaceSummary?.projectContextAuthorized === true;
   const refLimitReached = projectRefs.length >= 20;
   const normalizedFilter = filterText.trim().toLowerCase();
+  const wideTarget = Math.min(RIGHT_PANEL_WIDTH_WIDE, maxWidth ?? RIGHT_PANEL_WIDTH_MAX);
+  const wideThreshold = Math.min(520, wideTarget);
+  const wideToggleDisabled = wideTarget <= RIGHT_PANEL_WIDTH_DEFAULT;
+  const isWide = !wideToggleDisabled &&
+    (currentWidth ?? RIGHT_PANEL_WIDTH_DEFAULT) >= wideThreshold;
+  const wideToggleLabel = isWide ? '恢复标准宽' : '加宽检视';
 
   const toggleDirectory = (dirPath: string) => {
     setExpandedDirs((current) => {
@@ -525,9 +558,20 @@ export function ChatWorkspaceDrawer({
                         ) : (
                           <FileText size={13} aria-hidden="true" />
                         )}
-                        <span className="workspace-tree__name" title={entry.path}>
-                          {entry.name}
-                        </span>
+                        {entry.kind === 'file' && onOpenFilePreview !== undefined ? (
+                          <button
+                            type="button"
+                            className="workspace-tree__file-btn workspace-tree__name"
+                            onClick={() => onOpenFilePreview({ relativePath: entry.path })}
+                            title={`预览文件 ${entry.path}`}
+                          >
+                            {entry.name}
+                          </button>
+                        ) : (
+                          <span className="workspace-tree__name" title={entry.path}>
+                            {entry.name}
+                          </span>
+                        )}
                         {entry.kind === 'symlink' ? (
                           <span className="workspace-tree__tag">符号链接</span>
                         ) : entry.kind === 'other' ? (
@@ -611,9 +655,20 @@ export function ChatWorkspaceDrawer({
       <li key={file.path} className="workspace-git__file workspace-tree__file-row">
         <div className="workspace-git__file-info">
           <FileText size={13} aria-hidden="true" />
-          <span className="workspace-tree__name" title={file.path}>
-            {file.path}
-          </span>
+          {file.status !== 'deleted' && onOpenFilePreview !== undefined ? (
+            <button
+              type="button"
+              className="workspace-tree__file-btn workspace-tree__name"
+              onClick={() => onOpenFilePreview({ relativePath: file.path })}
+              title={`预览文件 ${file.path}`}
+            >
+              {file.path}
+            </button>
+          ) : (
+            <span className="workspace-tree__name" title={file.path}>
+              {file.path}
+            </span>
+          )}
           {file.originalPath ? (
             <span className="workspace-git__orig" title={file.originalPath}>
               ← {file.originalPath}
@@ -633,6 +688,17 @@ export function ChatWorkspaceDrawer({
             {gitStatusCodeLabel(file.status)}
           </span>
           <span className="workspace-tree__actions">
+            {file.status !== 'deleted' && onOpenFilePreview !== undefined ? (
+              <button
+                type="button"
+                className="workspace-tree__action-btn"
+                aria-label={`查看原文件 ${file.path}`}
+                title={`查看原文件 ${file.path}`}
+                onClick={() => onOpenFilePreview({ relativePath: file.path })}
+              >
+                <FileText size={12} aria-hidden="true" />
+              </button>
+            ) : null}
             <ChatCopyButton source={file.path} kind="code" />
             {canInsert ? (
               <button
@@ -927,6 +993,29 @@ export function ChatWorkspaceDrawer({
                   aria-hidden="true"
                 />
               </button>
+              {!isOverlay && onToggleWide !== undefined ? (
+                <button
+                  type="button"
+                  className="workspace-drawer__icon-btn"
+                  aria-label={wideToggleLabel}
+                  aria-pressed={isWide}
+                  disabled={wideToggleDisabled}
+                  title={
+                    wideToggleDisabled
+                      ? '当前可用宽度不足，无法加宽检视'
+                      : isWide
+                        ? `恢复标准面板宽度 (${RIGHT_PANEL_WIDTH_DEFAULT}px)`
+                        : '加宽面板以便查看双栏对比与长源码'
+                  }
+                  onClick={onToggleWide}
+                >
+                  {isWide ? (
+                    <Minimize2 size={14} aria-hidden="true" />
+                  ) : (
+                    <Maximize2 size={14} aria-hidden="true" />
+                  )}
+                </button>
+              ) : null}
               <button
                 ref={closeBtnRef}
                 type="button"
@@ -1019,7 +1108,7 @@ export function ChatWorkspaceDrawer({
               </button>
             </div>
 
-            {!showDiffTab ? (
+            {!showDiffTab && filePreviewTarget === null ? (
               <div className="workspace-drawer__filter">
                 <Search size={13} aria-hidden="true" />
                 <input
@@ -1047,13 +1136,23 @@ export function ChatWorkspaceDrawer({
               className={`workspace-drawer__body${showDiffTab ? ' workspace-drawer__body--diff' : ''}`}
               role="tabpanel"
             >
-              {showDiffTab ? (
+              {filePreviewTarget !== null ? (
+                <WorkspaceFilePreviewPane
+                  chatId={chatId}
+                  chatDirectory={chatDirectory}
+                  target={filePreviewTarget}
+                  onBack={() => onCloseFilePreview?.()}
+                  onAddProjectRef={(target) => onAddProjectRefRange?.(target)}
+                />
+              ) : showDiffTab ? (
                 <WorkspaceDiffReviewPane
                   chatId={chatId}
                   chatDirectory={chatDirectory}
                   workspaceSummary={workspaceSummary}
                   workspaceSummaryState={summaryState}
                   turnReview={turnDiffReview}
+                  latestTurnReview={latestTurnReview}
+                  {...(onSelectTurnReview === undefined ? {} : { onSelectTurnReview })}
                   {...(turnDiffReviewDirectoryChanged === undefined
                     ? {}
                     : { workspaceDirectoryChanged: turnDiffReviewDirectoryChanged })}

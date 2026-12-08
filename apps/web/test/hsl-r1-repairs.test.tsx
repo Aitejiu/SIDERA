@@ -50,7 +50,7 @@ const { McpServerDialog } = await import('../src/features/roles/McpServerDialog.
 const { ConnectionsMcpPanel } = await import(
   '../src/features/connections/ConnectionsMcpPanel.js'
 );
-const { NewChat } = await import('../src/features/chat/NewChat.js');
+const { ChatDraftHero } = await import('../src/features/chat/ChatDraftHero.js');
 const { WorkbenchSidebar } = await import('../src/app/WorkbenchSidebar.js');
 const { EMPTY_AGENT_DRAFT } = await import('../src/features/roles/agentCreateTypes.js');
 
@@ -386,7 +386,7 @@ describe('HSL-R1 archive safety and readable missing labels', () => {
     ]);
   });
 
-  it('resolves archived resource codes to readable names and dedupes them in NewChat', () => {
+  it('resolves archived resource codes to readable names and dedupes them in ChatDraftHero', () => {
     expect(
       missingLabel(`resource:${skillId}:archived`, [{ resourceId: skillId, name: '归档技能' }])
     ).toBe('已挂载资源「归档技能」已归档');
@@ -397,15 +397,13 @@ describe('HSL-R1 archive safety and readable missing labels', () => {
       missing: [`resource:${skillId}:archived`, `resource:${skillId}:archived`]
     });
     render(
-      <NewChat
+      <ChatDraftHero
         roles={[blocked]}
         resources={[skill({ resourceId: skillId, name: '归档技能', archived: true })]}
         initialRoleId={roleId}
         loading={false}
         error={null}
-        busy={false}
-        submitError={null}
-        onCreate={async () => undefined}
+        onCreated={async () => undefined}
         onCancel={() => undefined}
       />
     );

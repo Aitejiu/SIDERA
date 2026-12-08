@@ -77,6 +77,8 @@ export interface ChatSummary {
   readonly roleId: string;
   readonly title: string;
   readonly directory?: string;
+  readonly parentChatId?: string;
+  readonly pinnedAt?: string;
   readonly status: 'active' | 'archived';
   readonly queuePaused: boolean;
   readonly settings: {

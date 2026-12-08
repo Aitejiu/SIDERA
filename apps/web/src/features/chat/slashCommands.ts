@@ -239,7 +239,9 @@ export function parseMountedSkillInvocation(
  */
 export function formatSkillInvocationMessage(skillName: string, body: string): string {
   const trimmedBody = body.trim();
-  return trimmedBody === '' ? `[Skill: ${skillName}]` : `[Skill: ${skillName}] ${trimmedBody}`;
+  if (trimmedBody === '') return `[Skill: ${skillName}]`;
+  if (trimmedBody.startsWith('>')) return `[Skill: ${skillName}]\n${trimmedBody}`;
+  return `[Skill: ${skillName}] ${trimmedBody}`;
 }
 
 export function parseFormattedSkillMessage(text: string): {

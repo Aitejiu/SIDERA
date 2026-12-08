@@ -171,5 +171,13 @@ export const chatMigrations: readonly ModuleMigration[] = [
   {
     id: '0009-chat-runtime-handoff-ledger',
     statements: [`ALTER TABLE chat_chats ADD COLUMN pending_handoff_json TEXT;`]
+  },
+  {
+    id: '0010-chat-triage-and-lineage',
+    statements: [
+      `ALTER TABLE chat_chats ADD COLUMN parent_chat_id TEXT NULL;`,
+      `ALTER TABLE chat_chats ADD COLUMN pinned_at TEXT NULL;`,
+      `CREATE INDEX IF NOT EXISTS idx_chat_chats_parent ON chat_chats (parent_chat_id);`
+    ]
   }
 ];

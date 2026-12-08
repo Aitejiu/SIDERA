@@ -17,3 +17,8 @@ export function removeOverlay(token: symbol): void {
 export function isTopOverlay(token: symbol): boolean {
   return overlayStack.length > 0 && overlayStack[overlayStack.length - 1] === token;
 }
+
+/** True while any overlay (dialog, menu, palette) is open. */
+export function hasOpenOverlay(): boolean {
+  return overlayStack.length > 0;
+}
