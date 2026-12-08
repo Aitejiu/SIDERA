@@ -19,6 +19,7 @@ import { ChatComposer } from '../src/features/chat/ChatComposer.js';
 import { ChatWorkspace } from '../src/features/chat/ChatWorkspace.js';
 import { MermaidBlock } from '../src/features/chat/MermaidBlock.js';
 import { ZoomableImage } from '../src/features/chat/ZoomableImage.js';
+import { parseFormattedSkillMessage } from '../src/features/chat/slashCommands.js';
 import { TurnActivityTimeline } from '../src/features/chat/TurnActivityTimeline.js';
 import { ThreadFindBar } from '../src/features/chat/ThreadFindBar.js';
 import { TimelineMinimap } from '../src/features/chat/TimelineMinimap.js';
@@ -1125,5 +1126,69 @@ describe('CHAT-M3 R3 repairs', () => {
     expect(screen.getByRole('textbox', { name: `给 ${role.name} 发消息` })).toHaveValue(
       '普通历史消息'
     );
+  });
+});
+
+describe('CHAT-M3 QA-FIX regressions', () => {
+  it('prevents the lightbox overlay mousedown default and restores trigger focus', async () => {
+    const user = userEvent.setup();
+    render(
+      <ZoomableImage src="logo.png" alt="logo" chatId={baseChat.chatId} chatDirectory="/repo" />
+    );
+    const trigger = screen.getByRole('button', { name: '放大图片 logo.png' });
+    await user.click(trigger);
+    const dialog = screen.getByRole('dialog', { name: '图片预览 logo.png' });
+    const overlay = dialog.parentElement;
+    expect(overlay).toHaveClass('chat-image-lightbox');
+    const mouseDown = new MouseEvent('mousedown', { bubbles: true, cancelable: true });
+    fireEvent(overlay!, mouseDown);
+    expect(mouseDown.defaultPrevented).toBe(true);
+    expect(screen.queryByRole('dialog', { name: '图片预览 logo.png' })).not.toBeInTheDocument();
+    expect(document.activeElement).toBe(trigger);
+  });
+
+  it('puts a quoted typed skill body on its own line after the skill marker', async () => {
+    const typedSend = vi.fn(async () => true);
+    const typed = render(
+      <ChatComposer
+        {...(composerProps({
+          value: '/tdd 请继续',
+          quotedText: '需要保留的引用',
+          mountedSkills: [{ resourceId: 's1', name: 'tdd', description: 'TDD' }],
+          onSend: typedSend
+        }) as Parameters<typeof ChatComposer>[0])}
+      />
+    );
+    fireEvent.keyDown(screen.getByRole('textbox'), { key: 'Enter', code: 'Enter' });
+    await waitFor(() => expect(typedSend).toHaveBeenCalled());
+    const typedSent = typedSend.mock.calls[0]![0] as string;
+    expect(typedSent).toBe('[Skill: tdd]\n> 需要保留的引用\n\n请继续');
+    expect(parseFormattedSkillMessage(typedSent)).toEqual({
+      skillName: 'tdd',
+      body: '> 需要保留的引用\n\n请继续'
+    });
+    expect(parseFormattedSkillMessage(typedSent)!.body.startsWith('> ')).toBe(true);
+    typed.unmount();
+
+    const mountedSend = vi.fn(async () => true);
+    render(
+      <ChatComposer
+        {...(composerProps({
+          value: '请继续',
+          quotedText: '需要保留的引用',
+          activeSkill: 'tdd',
+          mountedSkills: [{ resourceId: 's1', name: 'tdd', description: 'TDD' }],
+          onSend: mountedSend
+        }) as Parameters<typeof ChatComposer>[0])}
+      />
+    );
+    fireEvent.keyDown(screen.getByRole('textbox'), { key: 'Enter', code: 'Enter' });
+    await waitFor(() => expect(mountedSend).toHaveBeenCalled());
+    const mountedSent = mountedSend.mock.calls[0]![0] as string;
+    expect(mountedSent).toBe('[Skill: tdd]\n> 需要保留的引用\n\n请继续');
+    expect(parseFormattedSkillMessage(mountedSent)).toEqual({
+      skillName: 'tdd',
+      body: '> 需要保留的引用\n\n请继续'
+    });
   });
 });

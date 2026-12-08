@@ -88,7 +88,10 @@ export function ZoomableImage({ src, alt, chatId, chatDirectory }: ZoomableImage
           className="chat-image-lightbox"
           role="presentation"
           onMouseDown={(event) => {
-            if (event.target === event.currentTarget) closeLightbox();
+            if (event.target === event.currentTarget) {
+              event.preventDefault();
+              closeLightbox();
+            }
           }}
         >
           <section
