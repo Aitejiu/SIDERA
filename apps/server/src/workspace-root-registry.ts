@@ -38,6 +38,27 @@ function isWithinDirectory(root: string, candidate: string): boolean {
   );
 }
 
+/** Reject filesystem root and symlink entries before pinning an authorized root. */
+function pinSafeWorkspaceRoot(rawPath: string): PinnedAuthorizedRoot | undefined {
+  const trimmed = rawPath.trim();
+  if (trimmed === '') return undefined;
+  const resolved = path.resolve(trimmed);
+  if (resolved === path.parse(resolved).root) return undefined;
+  try {
+    if (lstatSync(resolved).isSymbolicLink()) return undefined;
+  } catch {
+    return undefined;
+  }
+  const pinned = pinDirectoryIdentitySync(resolved);
+  if (
+    pinned === undefined ||
+    pinned.canonicalPath === path.parse(pinned.canonicalPath).root
+  ) {
+    return undefined;
+  }
+  return pinned;
+}
+
 interface PersistedRootsFile {
   readonly roots: readonly string[];
 }
@@ -66,14 +87,14 @@ export class WorkspaceRootRegistry {
     const staticPinned: PinnedAuthorizedRoot[] = [];
     const seen = new Set<string>();
     for (const root of options.projectRoots ?? []) {
-      const pinned = pinDirectoryIdentitySync(root);
+      const pinned = pinSafeWorkspaceRoot(root);
       if (pinned !== undefined && !seen.has(pinned.canonicalPath)) {
         seen.add(pinned.canonicalPath);
         staticPinned.push(pinned);
       }
     }
     if (options.defaultHomeProjectRoot === true) {
-      const pinned = pinDirectoryIdentitySync(options.homeDirectory ?? os.homedir());
+      const pinned = pinSafeWorkspaceRoot(options.homeDirectory ?? os.homedir());
       if (pinned !== undefined && !seen.has(pinned.canonicalPath)) {
         seen.add(pinned.canonicalPath);
         staticPinned.push(pinned);
@@ -83,8 +104,9 @@ export class WorkspaceRootRegistry {
     this.#defaultPinned =
       options.defaultWorkspaceDirectory === undefined
         ? undefined
-        : pinDirectoryIdentitySync(options.defaultWorkspaceDirectory);
-    this.#dynamicPinned = this.#persist ? this.#readPersistedRoots(seen) : [];
+        : pinSafeWorkspaceRoot(options.defaultWorkspaceDirectory);
+    this.#dynamicPinned =
+      this.#persist && !this.#strict ? this.#readPersistedRoots(seen) : [];
   }
 
   #readPersistedRoots(seen: Set<string>): readonly PinnedAuthorizedRoot[] {
@@ -101,7 +123,7 @@ export class WorkspaceRootRegistry {
       const pinnedRoots: PinnedAuthorizedRoot[] = [];
       for (const raw of rawRoots) {
         if (typeof raw !== 'string') continue;
-        const pinned = pinDirectoryIdentitySync(raw);
+        const pinned = pinSafeWorkspaceRoot(raw);
         if (pinned === undefined || seen.has(pinned.canonicalPath)) continue;
         seen.add(pinned.canonicalPath);
         pinnedRoots.push(pinned);
@@ -165,14 +187,7 @@ export class WorkspaceRootRegistry {
    * Strict hosts only confirm membership in their existing static sandbox.
    */
   authorizePickedDirectory(rawPath: string): boolean {
-    const resolved = path.resolve(rawPath);
-    if (resolved === path.parse(resolved).root) return false;
-    try {
-      if (lstatSync(resolved).isSymbolicLink()) return false;
-    } catch {
-      return false;
-    }
-    const pinned = pinDirectoryIdentitySync(resolved);
+    const pinned = pinSafeWorkspaceRoot(rawPath);
     if (pinned === undefined) return false;
     const canonical = pinned.canonicalPath;
     const alreadyStatic = this.#staticPinned.some((root) =>

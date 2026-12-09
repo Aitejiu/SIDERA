@@ -425,7 +425,8 @@ function RegisterRuntimeDialog({
   const [error, setError] = useState<string | null>(null);
 
   const expandExecutablePath = async (rawPath: string): Promise<string> => {
-    if (!rawPath.startsWith('~')) return rawPath;
+    const trimmed = rawPath.trim();
+    if (!trimmed.startsWith('~')) return trimmed;
     const browse = await chatApi.browseWorkspaceDirectories();
     const homeDirectory = browse.homeDirectory ?? null;
     if (homeDirectory === null) {
@@ -433,7 +434,7 @@ function RegisterRuntimeDialog({
         '当前未开放主目录快捷展开，请点击「浏览选择…」或输入以 / 开头的绝对路径。'
       );
     }
-    return expandHomeInput(rawPath, homeDirectory);
+    return expandHomeInput(trimmed, homeDirectory);
   };
 
   const browseExecutable = async () => {
@@ -441,10 +442,11 @@ function RegisterRuntimeDialog({
     setBrowsing(true);
     setError(null);
     try {
+      const candidate = executablePath.trim();
       const result = await chatApi.pickSystemPath({
         mode: 'file',
         prompt: '选择本机 CLI 可执行文件',
-        ...(executablePath.trim() === '' ? {} : { defaultPath: executablePath.trim() }),
+        ...(candidate.startsWith('/') ? { defaultPath: candidate } : {}),
         authorizeWorkspace: false
       });
       if (!result.cancelled && result.path !== null) {

@@ -1,4 +1,12 @@
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, symlinkSync } from 'node:fs';
+import {
+  mkdirSync,
+  mkdtempSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync
+} from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -105,6 +113,42 @@ describe('UX-HANDY-1 native path picker and dynamic workspace roots', () => {
     expect(registry.authorizePickedDirectory(link)).toBe(false);
   });
 
+  it('never loads persisted dynamic roots when the host is strict', () => {
+    const dataDir = tempDir('ux-handy-strict-persist-data-');
+    const sandbox = tempDir('ux-handy-strict-persist-sandbox-');
+    const outside = tempDir('ux-handy-strict-persist-outside-');
+    writeFileSync(
+      path.join(dataDir, 'user-workspace-roots.json'),
+      JSON.stringify({ roots: [outside] })
+    );
+    const registry = new WorkspaceRootRegistry({
+      dataDir,
+      projectRoots: [sandbox],
+      strictProjectRoots: true,
+      persistUserWorkspaceRoots: true
+    });
+    expect(registry.listAdditionalProjectRoots()).toEqual([]);
+    expect(registry.authorizePickedDirectory(outside)).toBe(false);
+  });
+
+  it('ignores persisted filesystem roots and symlink entries', () => {
+    const dataDir = tempDir('ux-handy-persist-safe-data-');
+    const root = tempDir('ux-handy-persist-safe-root-');
+    const outside = tempDir('ux-handy-persist-safe-outside-');
+    const link = path.join(root, 'persisted-link');
+    symlinkSync(outside, link);
+    writeFileSync(
+      path.join(dataDir, 'user-workspace-roots.json'),
+      JSON.stringify({ roots: ['/', link, outside] })
+    );
+    const registry = new WorkspaceRootRegistry({
+      dataDir,
+      projectRoots: [root],
+      persistUserWorkspaceRoots: true
+    });
+    expect(registry.listAdditionalProjectRoots()).toEqual([outside]);
+  });
+
   it('authorizes a native-picked directory through the HTTP route and reuses it immediately', async () => {
     const dataDir = tempDir('ux-handy-pick-data-');
     const picked = tempDir('ux-handy-pick-dir-');
@@ -143,6 +187,32 @@ describe('UX-HANDY-1 native path picker and dynamic workspace roots', () => {
     });
     expect(tree.statusCode).toBe(200);
     expect(tree.json().data.entries).toEqual([]);
+  });
+
+  it('returns the canonical realpath when a picked directory has a symlink parent', async () => {
+    const dataDir = tempDir('ux-handy-realpath-data-');
+    const realParent = tempDir('ux-handy-realpath-parent-');
+    const pickedReal = path.join(realParent, 'picked');
+    mkdirSync(pickedReal);
+    const aliasParent = tempDir('ux-handy-realpath-alias-');
+    const alias = path.join(aliasParent, 'alias');
+    symlinkSync(realParent, alias);
+    const aliasPicked = path.join(alias, 'picked');
+    const app = await createSideraApp({
+      dataDir,
+      systemPathPicker: async () => ({ cancelled: false, path: aliasPicked })
+    });
+    apps.push(app);
+
+    const response = await app.app.inject({
+      method: 'POST',
+      url: '/api/system/pick-path',
+      headers: { 'content-type': 'application/json' },
+      payload: { mode: 'directory', authorizeWorkspace: true }
+    });
+    expect(response.statusCode).toBe(200);
+    expect(response.json().data.path).toBe(pickedReal);
+    expect(response.json().data.authorized).toBe(true);
   });
 
   it('validates pick-path bodies and reports cancellation without errors', async () => {

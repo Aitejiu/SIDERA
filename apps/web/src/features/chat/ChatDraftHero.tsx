@@ -884,7 +884,15 @@ export function ChatDraftHero({
       const hasModels = (status?.models.length ?? 0) > 0;
       return (preferred ? 4 : 0) + (authReady ? 2 : 0) + (hasModels ? 1 : 0);
     };
-    return [...runtimes].sort((left, right) => score(right) - score(left));
+    const byKind = new Map<string, RuntimeInstallation>();
+    for (const runtime of runtimes) {
+      if (runtime.capabilities?.execution?.status !== 'supported') continue;
+      const existing = byKind.get(runtime.kind);
+      if (existing === undefined || score(runtime) > score(existing)) {
+        byKind.set(runtime.kind, runtime);
+      }
+    }
+    return [...byKind.values()].sort((left, right) => score(right) - score(left));
   }, [runtimePreferences, runtimes, runtimeStatuses]);
 
   const startWithRuntime = async (runtime: RuntimeInstallation) => {

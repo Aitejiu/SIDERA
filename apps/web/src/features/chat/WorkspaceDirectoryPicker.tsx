@@ -80,7 +80,7 @@ export interface WorkspaceDirectoryPickerProps {
 }
 
 const INTERACTIVE_SELECTOR =
-  'button, a, input, select, textarea, [tabindex], [role="button"], [role="tab"], [role="menuitem"], [role="combobox"]';
+  'button, a, input, select, textarea, [tabindex]:not([tabindex="-1"]), [role="button"], [role="tab"], [role="menuitem"], [role="combobox"]';
 
 function usePortalPickerStyle(
   triggerRef: RefObject<HTMLElement | null>,
@@ -176,7 +176,10 @@ export function WorkspaceDirectoryPicker({
   valueRef.current = value;
   const popoverStyle = usePortalPickerStyle(triggerRef, open);
 
-  const loadDirectory = useCallback((targetPath?: string) => {
+  const loadDirectory = useCallback(function loadDirectoryRequest(
+    targetPath?: string,
+    allowDefaultFallback = true
+  ) {
     const seq = ++requestSeqRef.current;
     abortRef.current?.abort();
     const controller = new AbortController();
@@ -187,6 +190,18 @@ export function WorkspaceDirectoryPicker({
       .browseWorkspaceDirectories(targetPath, controller.signal)
       .then((result) => {
         if (seq !== requestSeqRef.current || controller.signal.aborted) return;
+        if (
+          allowDefaultFallback &&
+          targetPath === undefined &&
+          result.authorized === true &&
+          result.currentPath === null
+        ) {
+          const defaultDir = result.homeDirectory ?? result.roots[0]?.path;
+          if (defaultDir !== undefined && defaultDir !== '') {
+            loadDirectoryRequest(defaultDir, false);
+            return;
+          }
+        }
         setBrowseResult(result);
         setBrowseState('ready');
       })
@@ -230,6 +245,17 @@ export function WorkspaceDirectoryPicker({
       setOpen(false);
       if (hadFocus && !clickedInteractive) {
         triggerRef.current?.focus();
+        window.requestAnimationFrame?.(() => {
+          const active = document.activeElement as HTMLElement | null;
+          const needsRestore =
+            active === null ||
+            active === document.body ||
+            active === document.documentElement ||
+            (active instanceof HTMLElement && active.tabIndex === -1);
+          if (triggerRef.current?.isConnected && needsRestore) {
+            triggerRef.current.focus();
+          }
+        });
       }
     };
     const handleKeyDown = (event: KeyboardEvent) => {
@@ -252,11 +278,13 @@ export function WorkspaceDirectoryPicker({
     };
   }, [open]);
 
+  const nativePickerLabel = isMacPlatform() ? '打开访达选择…' : '系统窗口选择…';
+
   const commitPath = async (rawPath: string) => {
     const expanded = expandHomeInput(rawPath, browseResult?.homeDirectory);
     if (expanded.startsWith('~')) {
       setSubmitError(
-        '当前未开放主目录快捷展开，请点击上方「打开访达选择…」或输入以 / 开头的绝对路径。'
+        `当前未开放主目录快捷展开，请点击上方「${nativePickerLabel}」或输入以 / 开头的绝对路径。`
       );
       return;
     }
@@ -380,7 +408,7 @@ export function WorkspaceDirectoryPicker({
                 onClick={() => void pickNativePath()}
               >
                 <FolderOpen size={13} aria-hidden="true" />
-                {isMacPlatform() ? '打开访达选择…' : '系统窗口选择…'}
+                {nativePickerLabel}
               </button>
               {pickerError !== null ? (
                 <p className="composer-popover__error" role="alert">

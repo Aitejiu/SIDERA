@@ -365,7 +365,7 @@ export function RoleGeneralTab({
               </SettingsRow>
             ) : null}
 
-            {permissionOptions.length > 1 ? (
+            {permissionModes.length > 1 ? (
               <SettingsRow label="执行权限策略" hint="按该本机 CLI 实际支持的策略选择">
                 <div className="role-general__permission">
                   <StudioSelect

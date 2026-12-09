@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
 
-import { cleanup, render, screen, waitFor, within } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -14,7 +14,20 @@ import type {
 
 const api = vi.hoisted(() => ({
   browseWorkspaceDirectories: vi.fn(),
-  pickSystemPath: vi.fn()
+  pickSystemPath: vi.fn(),
+  listChats: vi.fn(),
+  listRoles: vi.fn(),
+  listRuntimeConfigs: vi.fn(),
+  listRuntimesWithPreferences: vi.fn(),
+  listCredentials: vi.fn(),
+  listResources: vi.fn(),
+  nativeStatus: vi.fn(),
+  createRuntimeConfig: vi.fn(),
+  createRole: vi.fn(),
+  runtimeKindUsage: vi.fn(),
+  discoverRuntimes: vi.fn(),
+  syncRuntimes: vi.fn(),
+  setPreferredRuntime: vi.fn()
 }));
 
 vi.mock('../src/shared/api/client.js', async (importOriginal) => {
@@ -24,7 +37,20 @@ vi.mock('../src/shared/api/client.js', async (importOriginal) => {
     chatApi: {
       ...actual.chatApi,
       browseWorkspaceDirectories: api.browseWorkspaceDirectories,
-      pickSystemPath: api.pickSystemPath
+      pickSystemPath: api.pickSystemPath,
+      listChats: api.listChats,
+      listRoles: api.listRoles,
+      listRuntimeConfigs: api.listRuntimeConfigs,
+      listRuntimesWithPreferences: api.listRuntimesWithPreferences,
+      listCredentials: api.listCredentials,
+      listResources: api.listResources,
+      nativeStatus: api.nativeStatus,
+      createRuntimeConfig: api.createRuntimeConfig,
+      createRole: api.createRole,
+      runtimeKindUsage: api.runtimeKindUsage,
+      discoverRuntimes: api.discoverRuntimes,
+      syncRuntimes: api.syncRuntimes,
+      setPreferredRuntime: api.setPreferredRuntime
     }
   };
 });
@@ -37,6 +63,8 @@ const { ChatDraftHero } = await import('../src/features/chat/ChatDraftHero.js');
 const { RoleGeneralTab } = await import('../src/features/roles/RoleGeneralTab.js');
 const { ChatWorkspaceDrawer } = await import('../src/features/chat/ChatWorkspaceDrawer.js');
 const { McpServerDialog } = await import('../src/features/roles/McpServerDialog.js');
+const { RuntimesPage } = await import('../src/features/runtimes/RuntimesPage.js');
+const { App } = await import('../src/App.js');
 const {
   expandHomeInput,
   mergeRecentWorkspaces,
@@ -108,9 +136,25 @@ const CONFIG: RuntimeConfigSummary = {
 };
 
 beforeEach(() => {
-  api.browseWorkspaceDirectories.mockReset();
-  api.pickSystemPath.mockReset();
+  for (const mock of Object.values(api)) mock.mockReset();
   localStorage.clear();
+  window.history.replaceState({}, '', '/');
+  api.listChats.mockResolvedValue([]);
+  api.listRoles.mockResolvedValue([]);
+  api.listRuntimeConfigs.mockResolvedValue([]);
+  api.listRuntimesWithPreferences.mockResolvedValue({
+    installations: [RUNTIME],
+    preferences: {}
+  });
+  api.listCredentials.mockResolvedValue([]);
+  api.listResources.mockResolvedValue([]);
+  api.nativeStatus.mockResolvedValue(STATUS);
+  api.createRuntimeConfig.mockResolvedValue(CONFIG);
+  api.createRole.mockResolvedValue(ROLE);
+  api.runtimeKindUsage.mockRejectedValue(new Error('usage not needed'));
+  api.discoverRuntimes.mockResolvedValue({ candidates: [], syncedAt: null });
+  api.syncRuntimes.mockResolvedValue({ installations: [RUNTIME], preferences: {} });
+  api.setPreferredRuntime.mockResolvedValue({});
   api.browseWorkspaceDirectories.mockResolvedValue({
     authorized: true,
     currentPath: '/Users/me',
@@ -129,6 +173,7 @@ afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
   localStorage.clear();
+  window.history.replaceState({}, '', '/');
 });
 
 describe('UX-HANDY-1 recent workspace and home helpers', () => {
@@ -250,6 +295,54 @@ describe('UX-HANDY-1 portal directory picker', () => {
       within(dialog).getByText(/当前未开放主目录快捷展开/)
     ).toBeVisible();
   });
+  it('auto-loads the home directory when the first browse has no current path', async () => {
+    const user = userEvent.setup();
+    api.browseWorkspaceDirectories.mockReset();
+    api.browseWorkspaceDirectories
+      .mockResolvedValueOnce({
+        authorized: true,
+        currentPath: null,
+        parentPath: null,
+        roots: [{ name: 'me', path: '/Users/me' }],
+        directories: [],
+        homeDirectory: '/Users/me'
+      })
+      .mockResolvedValueOnce({
+        authorized: true,
+        currentPath: '/Users/me',
+        parentPath: null,
+        roots: [{ name: 'me', path: '/Users/me' }],
+        directories: [{ name: 'Projects', path: '/Users/me/Projects' }],
+        homeDirectory: '/Users/me'
+      });
+    render(<WorkspaceDirectoryPicker onSelect={vi.fn()} />);
+    await user.click(screen.getByRole('button', { name: '选择工作区目录' }));
+    const dialog = await screen.findByRole('dialog', { name: '工作区目录选择' });
+    await waitFor(() => expect(api.browseWorkspaceDirectories).toHaveBeenCalledTimes(2));
+    expect(api.browseWorkspaceDirectories).toHaveBeenLastCalledWith('/Users/me', expect.anything());
+    expect(await within(dialog).findByRole('button', { name: 'Projects' })).toBeVisible();
+    expect(within(dialog).queryByText(/当前目录下没有更多子文件夹/)).toBeNull();
+  });
+
+  it('restores focus after a non-interactive tabIndex=-1 blank click', async () => {
+    const user = userEvent.setup();
+    render(<WorkspaceDirectoryPicker onSelect={vi.fn()} />);
+    const trigger = screen.getByRole('button', { name: '选择工作区目录' });
+    await user.click(trigger);
+    const dialog = await screen.findByRole('dialog', { name: '工作区目录选择' });
+    const input = within(dialog).getByLabelText('输入工作区绝对路径');
+    input.focus();
+    const outside = document.createElement('div');
+    outside.tabIndex = -1;
+    document.body.append(outside);
+    try {
+      fireEvent.pointerDown(outside);
+      outside.focus();
+      await waitFor(() => expect(document.activeElement).toBe(trigger));
+    } finally {
+      outside.remove();
+    }
+  });
 });
 
 describe('UX-HANDY-1 workspace drawer no-directory state', () => {
@@ -307,6 +400,61 @@ describe('UX-HANDY-1 MCP cwd picker', () => {
       (screen.getByPlaceholderText(/留空使用默认目录/) as HTMLInputElement).value
     ).toBe('/Users/me/mcp-work');
   });
+  it('omits non-absolute defaultPath and trims ~ before expanding', async () => {
+    const user = userEvent.setup();
+    api.pickSystemPath.mockResolvedValue({
+      cancelled: true,
+      path: null,
+      authorized: false
+    });
+    render(<McpServerDialog credentials={[]} onClose={vi.fn()} onSaved={vi.fn()} />);
+    const input = screen.getByPlaceholderText(/留空使用默认目录/) as HTMLInputElement;
+    await user.type(input, '  ~/Projects  ');
+    await user.click(screen.getByRole('button', { name: '选择目录…' }));
+    await waitFor(() => expect(api.pickSystemPath).toHaveBeenCalledTimes(1));
+    expect(api.pickSystemPath.mock.calls[0]![0].defaultPath).toBeUndefined();
+
+    await user.clear(input);
+    await user.type(input, '  /tmp/mcp  ');
+    const browse = screen.getByRole('button', { name: '选择目录…' });
+    await waitFor(() => expect(browse).not.toBeDisabled());
+    await user.click(browse);
+    await waitFor(() => expect(api.pickSystemPath).toHaveBeenCalledTimes(2));
+    expect(api.pickSystemPath.mock.calls[1]![0].defaultPath).toBe('/tmp/mcp');
+  });
+describe('UX-HANDY-1 runtime executable picker', () => {
+  it('omits non-absolute defaultPath for a leading-space ~/ executable', async () => {
+    const user = userEvent.setup();
+    api.pickSystemPath.mockResolvedValue({
+      cancelled: true,
+      path: null,
+      authorized: false
+    });
+    render(
+      <RuntimesPage
+        runtimes={[]}
+        configs={[]}
+        loading={false}
+        error={null}
+        onRetry={vi.fn()}
+        onSyncRuntimes={vi.fn()}
+        onOpenRuntime={vi.fn()}
+        onChanged={vi.fn()}
+      />
+    );
+    await user.click(screen.getByRole('button', { name: '手动登记路径' }));
+    const input = screen.getByPlaceholderText(/opencode 或 ~\/bin\/opencode/);
+    await user.type(input, '  ~/bin/opencode  ');
+    await user.click(screen.getByRole('button', { name: '浏览选择…' }));
+    await waitFor(() => expect(api.pickSystemPath).toHaveBeenCalledTimes(1));
+    expect(api.pickSystemPath.mock.calls[0]![0]).toMatchObject({
+      mode: 'file',
+      authorizeWorkspace: false
+    });
+    expect(api.pickSystemPath.mock.calls[0]![0].defaultPath).toBeUndefined();
+  });
+});
+
 });
 
 describe('UX-HANDY-1 zero-agent quick start and defaults', () => {
@@ -335,6 +483,62 @@ describe('UX-HANDY-1 zero-agent quick start and defaults', () => {
     expect(screen.getByRole('button', { name: '自定义新建智能体…' })).toBeVisible();
   });
 
+  it('deduplicates quick-start candidates by runtime kind', () => {
+    const second = { ...RUNTIME, runtimeId: 'rt-ux-handy-2', version: '1.19.5' };
+    render(
+      <ChatDraftHero
+        roles={[]}
+        configs={[]}
+        runtimes={[RUNTIME, second]}
+        runtimeStatuses={{ [RUNTIME_ID]: STATUS, [second.runtimeId]: STATUS }}
+        loading={false}
+        error={null}
+        onQuickStartWithRuntime={vi.fn()}
+        onCreated={vi.fn()}
+        onCancel={vi.fn()}
+      />
+    );
+    expect(screen.getByRole('button', { name: '使用 OpenCode 立即开始' })).toBeVisible();
+    expect(screen.queryByRole('button', { name: '使用 OpenCode' })).toBeNull();
+  });
+
+  it('fetches nativeStatus on demand and never persists a model-less quick-start agent', async () => {
+    const user = userEvent.setup();
+    api.nativeStatus.mockResolvedValue({ ...STATUS, models: [] });
+    render(<App />);
+    await user.click(
+      await screen.findByRole('button', { name: '使用 OpenCode 立即开始' })
+    );
+    await waitFor(() =>
+      expect(api.nativeStatus).toHaveBeenCalledWith(RUNTIME_ID, undefined, {
+        refresh: true
+      })
+    );
+    expect(api.createRuntimeConfig).not.toHaveBeenCalled();
+    expect(api.createRole).not.toHaveBeenCalled();
+    expect(await screen.findByRole('dialog', { name: '新建智能体' })).toBeVisible();
+  });
+
+  it('creates a usable config and role from the on-demand default model', async () => {
+    const user = userEvent.setup();
+    api.listRoles.mockResolvedValueOnce([]).mockResolvedValue([ROLE]);
+    api.listRuntimeConfigs.mockResolvedValueOnce([]).mockResolvedValue([CONFIG]);
+    render(<App />);
+    await user.click(
+      await screen.findByRole('button', { name: '使用 OpenCode 立即开始' })
+    );
+    await waitFor(() => expect(api.createRuntimeConfig).toHaveBeenCalledTimes(1));
+    expect(api.createRuntimeConfig.mock.calls[0]![0]).toMatchObject({
+      authSource: 'native_current',
+      runtimeId: RUNTIME_ID,
+      model: { providerId: 'opencode', modelId: 'default' }
+    });
+    expect(api.createRuntimeConfig.mock.calls[0]![0].thinking).toBeUndefined();
+    await waitFor(() => expect(api.createRole).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(window.location.pathname).toBe('/chats/new'));
+    expect(window.location.search).toContain(`roleId=${ROLE_ID}`);
+  });
+
   it('shows 默认（完全访问） instead of 请选择 and patches back to null', async () => {
     const user = userEvent.setup();
     const patch = vi.fn();
@@ -359,5 +563,34 @@ describe('UX-HANDY-1 zero-agent quick start and defaults', () => {
     expect(option).toHaveTextContent('默认直接执行文件修改与终端命令');
     await user.click(option);
     expect(patch).toHaveBeenCalledWith({ permissionMode: null });
+  });
+
+  it('hides the permission selector for a single full-access runtime', () => {
+    const singleModeRuntime: RuntimeInstallation = {
+      ...RUNTIME,
+      capabilities: {
+        ...RUNTIME.capabilities,
+        permissionModes: {
+          status: 'supported',
+          reasonCode: 'ok',
+          constraints: { supportedModes: ['full-access'], defaultMode: 'full-access' }
+        }
+      }
+    };
+    render(
+      <RoleGeneralTab
+        role={ROLE}
+        configs={[CONFIG]}
+        runtimes={[singleModeRuntime]}
+        runtimeStatuses={{ [RUNTIME_ID]: STATUS }}
+        chats={[]}
+        patch={vi.fn()}
+        switchRoleRuntime={vi.fn(async () => undefined)}
+        flush={vi.fn(async () => null)}
+        onOpenChat={() => undefined}
+        onChatWithRole={() => undefined}
+      />
+    );
+    expect(screen.queryByRole('combobox', { name: '执行权限策略' })).toBeNull();
   });
 });

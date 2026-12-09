@@ -1,3 +1,6 @@
+import { realpathSync } from 'node:fs';
+import path from 'node:path';
+
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 
 import type { ChatModule } from '@sidera/chat';
@@ -82,12 +85,15 @@ export function registerChatWorkspaceRoutes(
   chat: ChatModule,
   options: RegisterChatWorkspaceRoutesOptions = {}
 ): void {
-  const staticAuthorizedRoots = createWorkspaceAuthorizedRoots({
-    projectRoots: options.projectRoots,
-    defaultWorkspaceDirectory: options.defaultWorkspaceDirectory
-  });
+  const staticAuthorizedRoots =
+    options.workspaceRoots === undefined
+      ? createWorkspaceAuthorizedRoots({
+          projectRoots: options.projectRoots,
+          defaultWorkspaceDirectory: options.defaultWorkspaceDirectory
+        })
+      : undefined;
   const authorizedRootsNow = () =>
-    options.workspaceRoots?.getAuthorizedRoots() ?? staticAuthorizedRoots;
+    options.workspaceRoots?.getAuthorizedRoots() ?? staticAuthorizedRoots!;
   const systemPathPicker = options.systemPathPicker ?? defaultSystemPathPicker;
 
   app.get(
@@ -199,6 +205,13 @@ export function registerChatWorkspaceRoutes(
         if (outcome.cancelled || outcome.path === null) {
           return { data: { cancelled: true, path: null, authorized: false } };
         }
+        const resolvedPath = (() => {
+          try {
+            return realpathSync(outcome.path);
+          } catch {
+            return path.resolve(outcome.path);
+          }
+        })();
         const authorizeWorkspace =
           record.mode === 'directory' && record.authorizeWorkspace !== false;
         const authorized =
@@ -208,7 +221,7 @@ export function registerChatWorkspaceRoutes(
         return {
           data: {
             cancelled: false,
-            path: outcome.path,
+            path: resolvedPath,
             authorized
           }
         };

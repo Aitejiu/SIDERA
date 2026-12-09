@@ -262,11 +262,15 @@ export function ChatHeaderBar({
     const path = rawPath.trim();
     if (!path.startsWith('/')) return false;
     const cmd = formatDirectoryCommand(path);
-    const parsed =
-      cmd === null
-        ? ({ kind: 'invalid', message: '路径包含非法换行或引号组合。' } as const)
-        : parseDirectoryCommandInput(cmd);
-    if (cmd === null || parsed.kind !== 'valid') return false;
+    if (cmd === null) {
+      throw new Error('路径包含非法换行或引号组合，无法作为目录命令提交。');
+    }
+    const parsed = parseDirectoryCommandInput(cmd);
+    if (parsed.kind !== 'valid') {
+      throw new Error(
+        parsed.kind === 'invalid' ? parsed.message : '请输入有效的本机绝对路径。'
+      );
+    }
     return onSubmitDirectoryCommand(cmd);
   };
 

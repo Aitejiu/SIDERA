@@ -475,7 +475,8 @@ export function McpServerDialog({
   }, [editing, jsonText, name, tab]);
 
   const expandCwd = async (rawPath: string): Promise<string> => {
-    if (!rawPath.startsWith('~')) return rawPath;
+    const trimmed = rawPath.trim();
+    if (!trimmed.startsWith('~')) return trimmed;
     const browse = await chatApi.browseWorkspaceDirectories();
     const homeDirectory = browse.homeDirectory ?? null;
     if (homeDirectory === null) {
@@ -483,7 +484,7 @@ export function McpServerDialog({
         '当前未开放主目录快捷展开，请点击「选择目录…」或输入以 / 开头的绝对路径。'
       );
     }
-    return expandHomeInput(rawPath, homeDirectory);
+    return expandHomeInput(trimmed, homeDirectory);
   };
 
   const browseCwd = async () => {
@@ -491,10 +492,11 @@ export function McpServerDialog({
     setCwdBrowsing(true);
     setError(null);
     try {
+      const candidate = form.cwd.trim();
       const result = await chatApi.pickSystemPath({
         mode: 'directory',
         prompt: '选择 MCP 服务工作目录',
-        ...(form.cwd.trim() === '' ? {} : { defaultPath: form.cwd.trim() }),
+        ...(candidate.startsWith('/') ? { defaultPath: candidate } : {}),
         authorizeWorkspace: false
       });
       if (!result.cancelled && result.path !== null) {

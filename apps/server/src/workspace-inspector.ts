@@ -3693,13 +3693,15 @@ export async function browseWorkspaceDirectories(
   }
   let homeDirectory: string | null = null;
   try {
-    const home = realpathSync(options.homeDirectory ?? os.homedir());
+    const rawHome = path.resolve(options.homeDirectory ?? os.homedir());
     if (
-      isWithinAuthorizedRoot(authorizedRoots, home) &&
-      !lstatSync(home).isSymbolicLink() &&
-      statSync(home).isDirectory()
+      rawHome !== path.parse(rawHome).root &&
+      !lstatSync(rawHome).isSymbolicLink()
     ) {
-      homeDirectory = home;
+      const home = realpathSync(rawHome);
+      if (isWithinAuthorizedRoot(authorizedRoots, home) && statSync(home).isDirectory()) {
+        homeDirectory = home;
+      }
     }
   } catch {
     homeDirectory = null;

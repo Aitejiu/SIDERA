@@ -87,6 +87,7 @@ import {
   mergeRecentWorkspaces,
   readRecentWorkspaces
 } from './features/chat/recentWorkspaces.js';
+import { pickDefaultRuntimeModel } from './features/roles/RuntimeModelSelectors.js';
 import { RolesPage } from './features/roles/RolesPage.js';
 import { RoleDetailPage } from './features/roles/RoleDetailPage.js';
 import { NewAgentDialog, type RoleCreatedOptions } from './features/roles/NewAgentDialog.js';
@@ -1575,14 +1576,30 @@ export function App() {
   const handleQuickStartWithRuntime = useCallback(
     async (runtime: RuntimeInstallation) => {
       const displayName = runtimeDisplayName(runtime.kind, runtime.brand);
-      const status = runtimeStatuses[runtime.runtimeId];
-      const model =
-        status?.models.find((candidate) => candidate.isDefault === true) ??
-        status?.models[0];
+      const cachedStatus = runtimeStatuses[runtime.runtimeId];
+      const status =
+        cachedStatus !== undefined && cachedStatus.models.length > 0
+          ? cachedStatus
+          : await chatApi.nativeStatus(runtime.runtimeId, undefined, {
+              refresh: true
+            });
+      if (cachedStatus !== status) {
+        setRuntimeStatuses((current) => ({
+          ...current,
+          [runtime.runtimeId]: status
+        }));
+      }
+      const model = pickDefaultRuntimeModel(status.models).model;
       const modelSelection =
         model === undefined
           ? undefined
           : { providerId: model.providerId, modelId: model.modelId };
+      if (modelSelection === undefined) {
+        // Never persist an unusable config/role: let the user finish login or
+        // model selection in the prefilled create-agent dialog instead.
+        setPresetCreateRuntimeId(runtime.runtimeId);
+        return;
+      }
       const config = await chatApi.createRuntimeConfig({
         name: `${displayName} 默认配置`,
         description: `使用本机 ${displayName} 的默认配置`,
