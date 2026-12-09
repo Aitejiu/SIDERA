@@ -1119,10 +1119,12 @@ describe('DSX-2 WorkspaceDirectoryPicker, PermissionModeMenu, ContextUsageRing &
       const dirPopover = await screen.findByRole('dialog', { name: '工作区目录选择' });
       const dirLeft = Number.parseFloat(dirPopover.style.left);
       const dirWidth = Number.parseFloat(dirPopover.style.width);
-      // anchor.left (210) + offsetLeft must stay within stage+inset (18..372)
-      expect(210 + dirLeft).toBeGreaterThanOrEqual(18);
-      expect(210 + dirLeft + dirWidth).toBeLessThanOrEqual(372);
-      expect(dirWidth).toBeLessThanOrEqual(354);
+      // The portal popover is fixed to the viewport and keeps a 12px safe edge.
+      expect(dirPopover.parentElement).toBe(document.body);
+      expect(dirPopover).toHaveStyle({ position: 'fixed' });
+      expect(dirLeft).toBeGreaterThanOrEqual(12);
+      expect(dirLeft + dirWidth).toBeLessThanOrEqual(390 - 12);
+      expect(dirWidth).toBeLessThanOrEqual(390 - 24);
 
       await user.click(screen.getByRole('button', { name: '关闭目录选择' }));
       await user.click(screen.getByRole('button', { name: '权限模式' }));

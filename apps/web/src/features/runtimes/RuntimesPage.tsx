@@ -24,6 +24,7 @@ import {
   runtimeDisplayName
 } from './runtimeCatalog.js';
 import { RuntimeWorkspacePane } from './RuntimeWorkspacePane.js';
+import { expandHomeInput } from '../chat/recentWorkspaces.js';
 
 interface RuntimesPageProps {
   readonly runtimes: readonly RuntimeInstallation[];
@@ -420,7 +421,41 @@ function RegisterRuntimeDialog({
   const [executablePath, setExecutablePath] = useState(initialExecutablePath);
   const [kind, setKind] = useState(initialKind || DEFAULT_RUNTIME_KIND);
   const [busy, setBusy] = useState(false);
+  const [browsing, setBrowsing] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  const expandExecutablePath = async (rawPath: string): Promise<string> => {
+    if (!rawPath.startsWith('~')) return rawPath;
+    const browse = await chatApi.browseWorkspaceDirectories();
+    const homeDirectory = browse.homeDirectory ?? null;
+    if (homeDirectory === null) {
+      throw new Error(
+        '当前未开放主目录快捷展开，请点击「浏览选择…」或输入以 / 开头的绝对路径。'
+      );
+    }
+    return expandHomeInput(rawPath, homeDirectory);
+  };
+
+  const browseExecutable = async () => {
+    if (browsing || busy) return;
+    setBrowsing(true);
+    setError(null);
+    try {
+      const result = await chatApi.pickSystemPath({
+        mode: 'file',
+        prompt: '选择本机 CLI 可执行文件',
+        ...(executablePath.trim() === '' ? {} : { defaultPath: executablePath.trim() }),
+        authorizeWorkspace: false
+      });
+      if (!result.cancelled && result.path !== null) {
+        setExecutablePath(result.path);
+      }
+    } catch (pickError) {
+      setError(pickError instanceof Error ? pickError.message : String(pickError));
+    } finally {
+      setBrowsing(false);
+    }
+  };
 
   const submit = async () => {
     if (busy) return;
@@ -431,7 +466,8 @@ function RegisterRuntimeDialog({
     setBusy(true);
     setError(null);
     try {
-      const runtime = await chatApi.registerRuntime(executablePath.trim(), kind);
+      const resolvedPath = await expandExecutablePath(executablePath.trim());
+      const runtime = await chatApi.registerRuntime(resolvedPath, kind);
       onRegistered(runtime);
     } catch (registerError) {
       setError(registerError instanceof Error ? registerError.message : String(registerError));
@@ -481,14 +517,24 @@ function RegisterRuntimeDialog({
         </div>
         <label className="field">
           <span>可执行文件绝对路径</span>
-          <input
-            value={executablePath}
-            onChange={(event) => setExecutablePath(event.target.value)}
-            placeholder="/usr/local/bin/opencode"
-            spellCheck={false}
-            disabled={busy}
-            autoFocus
-          />
+          <div className="path-field-row">
+            <input
+              value={executablePath}
+              onChange={(event) => setExecutablePath(event.target.value)}
+              placeholder="/usr/local/bin/opencode 或 ~/bin/opencode"
+              spellCheck={false}
+              disabled={busy}
+              autoFocus
+            />
+            <button
+              type="button"
+              className="quiet-button"
+              disabled={busy || browsing}
+              onClick={() => void browseExecutable()}
+            >
+              {browsing ? '正在打开…' : '浏览选择…'}
+            </button>
+          </div>
         </label>
       </div>
     </Dialog>

@@ -119,6 +119,22 @@ export function RoleGeneralTab({
     return modes.filter((mode): mode is string => typeof mode === 'string');
   }, [roleRuntime]);
 
+  const permissionOptions = useMemo(() => {
+    const options = permissionModes.map((mode) => ({
+      value: mode,
+      label: PERMISSION_MODE_LABELS[mode] ?? mode,
+      description: PERMISSION_MODE_DESCRIPTIONS[mode]
+    }));
+    if (permissionModes.length > 0 && !permissionModes.includes('inherit')) {
+      options.unshift({
+        value: 'inherit',
+        label: '默认（完全访问）',
+        description: '默认直接执行文件修改与终端命令；也可在每次对话底栏随时切换'
+      });
+    }
+    return options;
+  }, [permissionModes]);
+
   const roleChats = useMemo(
     () =>
       chats
@@ -223,7 +239,7 @@ export function RoleGeneralTab({
                 rows={2}
                 maxLength={2000}
                 autoComplete="off"
-                placeholder="它擅长做什么？同事会在这里看到。"
+                placeholder="一句话描述它的专长，例如：负责全栈开发与代码审查。"
                 onChange={(event) => patch({ description: event.target.value })}
                 onBlur={() => void flush()}
               />
@@ -349,18 +365,14 @@ export function RoleGeneralTab({
               </SettingsRow>
             ) : null}
 
-            {permissionModes.length > 1 ? (
+            {permissionOptions.length > 1 ? (
               <SettingsRow label="执行权限策略" hint="按该本机 CLI 实际支持的策略选择">
                 <div className="role-general__permission">
                   <StudioSelect
                     ariaLabel="执行权限策略"
                     size="sm"
                     value={role.permissionMode ?? 'inherit'}
-                    options={permissionModes.map((mode) => ({
-                      value: mode,
-                      label: PERMISSION_MODE_LABELS[mode] ?? mode,
-                      description: PERMISSION_MODE_DESCRIPTIONS[mode]
-                    }))}
+                    options={permissionOptions}
                     onChange={(mode) =>
                       patch({
                         permissionMode:

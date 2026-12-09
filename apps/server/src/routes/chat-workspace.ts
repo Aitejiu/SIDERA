@@ -22,12 +22,20 @@ import {
   resolveChatAuthorizedTarget,
   verifyResolvedChatTargetIdentity
 } from '../workspace-inspector.js';
+import {
+  defaultSystemPathPicker,
+  SystemPathPickerError,
+  type SystemPathPicker
+} from '../system-path-picker.js';
+import type { WorkspaceRootRegistry } from '../workspace-root-registry.js';
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 export interface RegisterChatWorkspaceRoutesOptions {
   readonly projectRoots?: readonly string[];
   readonly defaultWorkspaceDirectory?: string;
+  readonly workspaceRoots?: WorkspaceRootRegistry;
+  readonly systemPathPicker?: SystemPathPicker;
   readonly discoverLocalAppsOptions?: DiscoverLocalAppsOptions;
   readonly localAppExecutor?: LocalAppExecutor;
 }
@@ -74,10 +82,13 @@ export function registerChatWorkspaceRoutes(
   chat: ChatModule,
   options: RegisterChatWorkspaceRoutesOptions = {}
 ): void {
-  const authorizedRoots = createWorkspaceAuthorizedRoots({
+  const staticAuthorizedRoots = createWorkspaceAuthorizedRoots({
     projectRoots: options.projectRoots,
     defaultWorkspaceDirectory: options.defaultWorkspaceDirectory
   });
+  const authorizedRootsNow = () =>
+    options.workspaceRoots?.getAuthorizedRoots() ?? staticAuthorizedRoots;
+  const systemPathPicker = options.systemPathPicker ?? defaultSystemPathPicker;
 
   app.get(
     '/api/workspace-directories',
@@ -103,10 +114,106 @@ export function registerChatWorkspaceRoutes(
 
       try {
         return {
-          data: await browseWorkspaceDirectories(query.path, authorizedRoots)
+          data: await browseWorkspaceDirectories(query.path, authorizedRootsNow())
         };
       } catch (error) {
         if (error instanceof WorkspaceInspectorError) {
+          return reply.code(error.status).send({
+            error: error.code,
+            message: error.message
+          });
+        }
+        throw error;
+      }
+    }
+  );
+
+  app.post(
+    '/api/system/pick-path',
+    { exposeHeadRoute: false },
+    async (request, reply) => {
+      if (!assertLoopbackBoundary(request, reply)) return;
+      const body = request.body;
+      if (typeof body !== 'object' || body === null || Array.isArray(body)) {
+        return reply.code(400).send({
+          error: 'invalid_request',
+          message: 'Request body must be a JSON object.'
+        });
+      }
+      const record = body as Record<string, unknown>;
+      for (const key of Object.keys(record)) {
+        if (
+          key !== 'mode' &&
+          key !== 'prompt' &&
+          key !== 'defaultPath' &&
+          key !== 'authorizeWorkspace'
+        ) {
+          return reply.code(400).send({
+            error: 'invalid_request',
+            message: `Request contains unknown field '${key}'.`
+          });
+        }
+      }
+      if (record.mode !== 'directory' && record.mode !== 'file') {
+        return reply.code(400).send({
+          error: 'invalid_request',
+          message: "'mode' must be 'directory' or 'file'."
+        });
+      }
+      if (record.prompt !== undefined) {
+        if (typeof record.prompt !== 'string' || record.prompt.length > 120) {
+          return reply.code(400).send({
+            error: 'invalid_request',
+            message: "'prompt' must be a string of at most 120 characters."
+          });
+        }
+      }
+      if (record.defaultPath !== undefined) {
+        if (
+          typeof record.defaultPath !== 'string' ||
+          (record.defaultPath.trim() !== '' && !record.defaultPath.startsWith('/'))
+        ) {
+          return reply.code(400).send({
+            error: 'invalid_request',
+            message: "'defaultPath' must be an absolute path string."
+          });
+        }
+      }
+      if (
+        record.authorizeWorkspace !== undefined &&
+        typeof record.authorizeWorkspace !== 'boolean'
+      ) {
+        return reply.code(400).send({
+          error: 'invalid_request',
+          message: "'authorizeWorkspace' must be a boolean."
+        });
+      }
+      try {
+        const outcome = await systemPathPicker({
+          mode: record.mode,
+          ...(record.prompt === undefined ? {} : { prompt: record.prompt as string }),
+          ...(record.defaultPath === undefined
+            ? {}
+            : { defaultPath: record.defaultPath as string })
+        });
+        if (outcome.cancelled || outcome.path === null) {
+          return { data: { cancelled: true, path: null, authorized: false } };
+        }
+        const authorizeWorkspace =
+          record.mode === 'directory' && record.authorizeWorkspace !== false;
+        const authorized =
+          authorizeWorkspace && options.workspaceRoots !== undefined
+            ? options.workspaceRoots.authorizePickedDirectory(outcome.path)
+            : false;
+        return {
+          data: {
+            cancelled: false,
+            path: outcome.path,
+            authorized
+          }
+        };
+      } catch (error) {
+        if (error instanceof SystemPathPickerError) {
           return reply.code(error.status).send({
             error: error.code,
             message: error.message
@@ -153,7 +260,7 @@ export function registerChatWorkspaceRoutes(
       }
 
       return {
-        data: await inspectChatWorkspace(chat.service, chatId, authorizedRoots)
+        data: await inspectChatWorkspace(chat.service, chatId, authorizedRootsNow())
       };
     }
   );
@@ -189,7 +296,7 @@ export function registerChatWorkspaceRoutes(
           data: await readAuthorizedDirectoryTree(
             query.directory,
             (query.path ?? '') as string,
-            authorizedRoots,
+            authorizedRootsNow(),
             { requireAuthorizedRoot: true }
           )
         };
@@ -231,7 +338,7 @@ export function registerChatWorkspaceRoutes(
       const rawPath = query.path ?? '';
       try {
         return {
-          data: await readChatWorkspaceTree(chat.service, chatId, rawPath, authorizedRoots)
+          data: await readChatWorkspaceTree(chat.service, chatId, rawPath, authorizedRootsNow())
         };
       } catch (error) {
         if (error instanceof WorkspaceInspectorError) {
@@ -297,7 +404,7 @@ export function registerChatWorkspaceRoutes(
           chat.service,
           chatId,
           record.relativePath as string | undefined,
-          authorizedRoots,
+          authorizedRootsNow(),
           { requireFile: false }
         );
         const baseExecutor = options.localAppExecutor ?? defaultLocalAppExecutor;
@@ -355,7 +462,7 @@ export function registerChatWorkspaceRoutes(
           chat.service,
           chatId,
           query.path,
-          authorizedRoots
+          authorizedRootsNow()
         );
         reply.header('x-content-type-options', 'nosniff');
         if (preview.kind === 'image') {

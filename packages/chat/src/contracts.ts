@@ -556,6 +556,8 @@ export interface ChatModuleOptions {
   readonly runtime?: ChatRuntimePort;
   readonly defaultWorkspaceDirectory?: string;
   readonly projectRoots?: readonly string[];
+  /** Headless host callback for roots authorized after startup (e.g. native picker). */
+  readonly additionalProjectRoots?: () => readonly string[];
   readonly showProjectRootsInComposer?: boolean;
   readonly attachmentsDirectory?: string;
   readonly imageCapability?: (

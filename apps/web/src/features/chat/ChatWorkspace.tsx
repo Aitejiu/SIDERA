@@ -73,6 +73,11 @@ import {
 } from './ThreadFindBar.js';
 import { useStickToBottom } from './useStickToBottom.js';
 import { NEW_CHAT_DRAFT_KEY } from './ChatDraftHero.js';
+import { formatDirectoryCommand } from './directorySuggestions.js';
+import {
+  mergeRecentWorkspaces,
+  readRecentWorkspaces
+} from './recentWorkspaces.js';
 import { OpenInAppButton } from './OpenInAppButton.js';
 import {
   TurnChangesCard,
@@ -7158,6 +7163,11 @@ function ChatWorkspaceSession({
     return send(cmd, [], { preserveDraft: true });
   };
 
+  const submitDirectoryFromDrawer = async (directory: string): Promise<boolean> => {
+    const command = formatDirectoryCommand(directory);
+    return command === null ? false : submitDirectoryCommand(command);
+  };
+
   const activeContextUsage = useMemo(
     () => activeContextUsageFromRecords(visibleRecords, data.chat.chatId),
     [visibleRecords, data.chat.chatId]
@@ -8229,6 +8239,9 @@ function ChatWorkspaceSession({
                 onAddProjectRef={addProjectRefFromDrawer}
                 onTreeEntriesLoaded={handleTreeEntriesLoaded}
                 onClose={closeWorkspaceDrawer}
+                onSelectDirectory={submitDirectoryFromDrawer}
+                recentDirectories={mergeRecentWorkspaces(readRecentWorkspaces(), chats ?? [])}
+                dirSwitchBlockedReason={dirSwitchBlockedReason}
                 currentWidth={rightPanelWidth}
                 maxWidth={rightPanelMaxWidth ?? RIGHT_PANEL_WIDTH_MAX}
                 onToggleWide={toggleWideRightPanel}

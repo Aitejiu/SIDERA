@@ -215,12 +215,33 @@ export interface WorkspaceDirectoryItem {
   readonly path: string;
 }
 
+export interface WorkspaceQuickLocation {
+  readonly label: string;
+  readonly path: string;
+}
+
 export interface WorkspaceDirectoriesBrowseResult {
   readonly authorized: boolean;
   readonly currentPath: string | null;
   readonly parentPath: string | null;
   readonly roots: readonly WorkspaceDirectoryItem[];
   readonly directories: readonly WorkspaceDirectoryItem[];
+  readonly truncated?: boolean;
+  readonly homeDirectory?: string | null;
+  readonly quickLocations?: readonly WorkspaceQuickLocation[];
+}
+
+export interface SystemPickPathRequest {
+  readonly mode: 'directory' | 'file';
+  readonly prompt?: string;
+  readonly defaultPath?: string;
+  readonly authorizeWorkspace?: boolean;
+}
+
+export interface SystemPickPathResult {
+  readonly cancelled: boolean;
+  readonly path: string | null;
+  readonly authorized: boolean;
 }
 
 export interface ChatInput {

@@ -61,6 +61,8 @@ import type {
   SkillPackageInput,
   SkillPackageRead,
   ThinkingSelection,
+  SystemPickPathRequest,
+  SystemPickPathResult,
   WorkspaceDirectoriesBrowseResult
 } from '../../features/chat/types.js';
 
@@ -410,6 +412,12 @@ export const chatApi = {
       { signal }
     );
   },
+  pickSystemPath: (input: SystemPickPathRequest, signal?: AbortSignal) =>
+    request<SystemPickPathResult>(
+      '/api/system/pick-path',
+      { method: 'POST', signal },
+      input
+    ),
   compactChat: async (chatId: string, operationId: string): Promise<ChatCompactReceipt> => {
     const { response, parsed } = await send(
       `/api/chats/${encodeURIComponent(chatId)}/compact`,

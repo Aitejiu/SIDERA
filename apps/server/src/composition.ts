@@ -82,6 +82,7 @@ export interface CreateSideraModulesOptions {
   readonly chatDatabase?: ChatDatabase;
   readonly chatDefaultWorkspaceDirectory?: string;
   readonly chatProjectRoots?: readonly string[];
+  readonly chatAdditionalProjectRoots?: () => readonly string[];
   readonly showProjectRootsInComposer?: boolean;
   readonly chatAttachmentsDirectory?: string;
   readonly chatImageCapability?: (
@@ -354,6 +355,9 @@ export function createSideraModules(
       ...(options.chatProjectRoots === undefined
         ? {}
         : { projectRoots: options.chatProjectRoots }),
+      ...(options.chatAdditionalProjectRoots === undefined
+        ? {}
+        : { additionalProjectRoots: options.chatAdditionalProjectRoots }),
       ...(options.showProjectRootsInComposer === undefined
         ? {}
         : { showProjectRootsInComposer: options.showProjectRootsInComposer }),

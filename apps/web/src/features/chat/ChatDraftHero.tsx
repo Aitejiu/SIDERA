@@ -49,6 +49,7 @@ import {
 } from './attachmentStorage.js';
 import { chatApi } from '../../shared/api/client.js';
 import { matchesAnyPinyin } from '../../shared/ui/pinyinMatch.js';
+import { readRecentWorkspaces, recordRecentWorkspace } from './recentWorkspaces.js';
 import {
   hasOpenOverlay,
   isTopOverlay,
@@ -69,6 +70,11 @@ export interface ChatDraftHeroProps {
   readonly focusNonce?: number;
   readonly loading: boolean;
   readonly error: string | null;
+  readonly recentDirectories?: readonly string[];
+  readonly runtimePreferences?: Readonly<Record<string, string>>;
+  readonly canCancel?: boolean;
+  readonly onOpenCreateRole?: () => void;
+  readonly onQuickStartWithRuntime?: (runtime: RuntimeInstallation) => Promise<void> | void;
   readonly onCreated: (chat: ChatSummary, notice?: string) => void;
   readonly onCancel: () => void;
 }
@@ -162,6 +168,11 @@ export function ChatDraftHero({
   focusNonce,
   loading,
   error,
+  recentDirectories,
+  runtimePreferences = {},
+  canCancel = true,
+  onOpenCreateRole,
+  onQuickStartWithRuntime,
   onCreated,
   onCancel
 }: ChatDraftHeroProps) {
@@ -276,6 +287,8 @@ export function ChatDraftHero({
   );
   const [sending, setSending] = useState(false);
   const [sendError, setSendError] = useState<string | null>(null);
+  const [quickStartBusy, setQuickStartBusy] = useState(false);
+  const [quickStartError, setQuickStartError] = useState<string | null>(null);
   const [rolePickerOpen, setRolePickerOpen] = useState(false);
   const [roleQuery, setRoleQuery] = useState('');
   const composerRef = useRef<HTMLTextAreaElement>(null);
@@ -696,6 +709,7 @@ export function ChatDraftHero({
 
   const selectDirectory = (nextDirectory: string) => {
     setDirectory(nextDirectory);
+    recordRecentWorkspace(nextDirectory);
     persistMeta({ directory: nextDirectory });
   };
 
@@ -862,6 +876,34 @@ export function ChatDraftHero({
     }
   };
 
+  const quickStartCandidates = useMemo(() => {
+    const score = (runtime: RuntimeInstallation): number => {
+      const preferred = runtimePreferences[runtime.kind] === runtime.runtimeId;
+      const status = runtimeStatuses[runtime.runtimeId];
+      const authReady = status?.auth?.status === 'present';
+      const hasModels = (status?.models.length ?? 0) > 0;
+      return (preferred ? 4 : 0) + (authReady ? 2 : 0) + (hasModels ? 1 : 0);
+    };
+    return [...runtimes].sort((left, right) => score(right) - score(left));
+  }, [runtimePreferences, runtimes, runtimeStatuses]);
+
+  const startWithRuntime = async (runtime: RuntimeInstallation) => {
+    if (quickStartBusy || onQuickStartWithRuntime === undefined) return;
+    setQuickStartBusy(true);
+    setQuickStartError(null);
+    try {
+      await onQuickStartWithRuntime(runtime);
+    } catch (quickStartFailure) {
+      setQuickStartError(
+        quickStartFailure instanceof Error
+          ? quickStartFailure.message
+          : String(quickStartFailure)
+      );
+    } finally {
+      setQuickStartBusy(false);
+    }
+  };
+
   if (loading) {
     return (
       <section className="chat-draft-hero" aria-label="新建对话">
@@ -882,6 +924,7 @@ export function ChatDraftHero({
   }
 
   if (available.length === 0) {
+    const recommended = quickStartCandidates[0];
     return (
       <section className="chat-draft-hero" aria-label="新建对话">
         {blockedRole !== undefined ? (
@@ -897,15 +940,57 @@ export function ChatDraftHero({
                   ].join('、') || '未提供原因'}。请先在智能体设置中补齐并保存。`}
             </p>
           </div>
-        ) : (
-          <div className="notice">
-            <strong>没有可用智能体。</strong>
-            <p>智能体尚未创建、已归档或运行环境未就绪。可先前往「智能体」页面检查配置。</p>
-            <button type="button" className="quiet-button" onClick={onCancel}>
-              返回
-            </button>
+        ) : null}
+        <div className="chat-draft-hero__empty">
+          <strong>没有可用智能体。</strong>
+          <p>智能体尚未创建、已归档或运行环境未就绪。你可以直接用本机已就绪的 CLI 开始。</p>
+          {recommended !== undefined && onQuickStartWithRuntime !== undefined ? (
+            <div className="chat-draft-hero__quick-start" role="group" aria-label="快速开始">
+              <button
+                type="button"
+                className="primary-button"
+                disabled={quickStartBusy}
+                onClick={() => void startWithRuntime(recommended)}
+              >
+                {quickStartBusy
+                  ? '正在准备…'
+                  : `使用 ${runtimeDisplayName(recommended.kind, recommended.brand)} 立即开始`}
+              </button>
+              {quickStartCandidates.length > 1 ? (
+                <div className="chat-draft-hero__quick-start-more">
+                  {quickStartCandidates.slice(1).map((runtime) => (
+                    <button
+                      key={runtime.runtimeId}
+                      type="button"
+                      className="quiet-button"
+                      disabled={quickStartBusy}
+                      onClick={() => void startWithRuntime(runtime)}
+                    >
+                      使用 {runtimeDisplayName(runtime.kind, runtime.brand)}
+                    </button>
+                  ))}
+                </div>
+              ) : null}
+            </div>
+          ) : null}
+          {quickStartError !== null ? (
+            <p className="form-error" role="alert">
+              {quickStartError}
+            </p>
+          ) : null}
+          <div className="chat-draft-hero__empty-actions">
+            {onOpenCreateRole !== undefined ? (
+              <button type="button" className="quiet-button" onClick={onOpenCreateRole}>
+                自定义新建智能体…
+              </button>
+            ) : null}
+            {canCancel ? (
+              <button type="button" className="quiet-button" onClick={onCancel}>
+                返回
+              </button>
+            ) : null}
           </div>
-        )}
+        </div>
       </section>
     );
   }
@@ -1069,6 +1154,7 @@ export function ChatDraftHero({
             emptyLabel="未绑定目录（日常秒聊）"
             disabled={sending}
             busy={sending}
+            recentDirectories={recentDirectories ?? readRecentWorkspaces()}
             onSelect={(nextDirectory) => selectDirectory(nextDirectory)}
             onClear={clearDirectory}
           />

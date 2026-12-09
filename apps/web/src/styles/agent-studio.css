@@ -831,7 +831,8 @@
 /* ---------- New agent dialog ---------- */
 .agent-create-dialog {
   width: min(640px, calc(100vw - 32px));
-  max-height: min(860px, calc(100vh - 48px));
+  max-height: min(820px, calc(100dvh - 56px));
+  min-height: 0;
 }
 .agent-create-dialog--ai {
   width: min(980px, calc(100vw - 32px));

@@ -199,7 +199,7 @@ export function pickDefaultRuntimeModel(
       return {
         providerId: chosen.providerId,
         model: chosen,
-        effort: chosen.defaultEffort ?? chosen.efforts?.[0] ?? ''
+        effort: chosen.defaultEffort ?? ''
       };
     }
   }
@@ -207,7 +207,7 @@ export function pickDefaultRuntimeModel(
   return {
     providerId: chosen.providerId,
     model: chosen,
-    effort: chosen.defaultEffort ?? chosen.efforts?.[0] ?? ''
+    effort: chosen.defaultEffort ?? ''
   };
 }
 
@@ -218,7 +218,7 @@ export function reconcileEffortForModel(
   const efforts = nextModel?.efforts ?? [];
   if (efforts.length === 0) return '';
   if (currentEffort !== '' && efforts.includes(currentEffort)) return currentEffort;
-  return nextModel?.defaultEffort ?? efforts[0] ?? '';
+  return nextModel?.defaultEffort ?? '';
 }
 
 interface RuntimeBrandPickerProps {

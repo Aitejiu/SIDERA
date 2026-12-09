@@ -15,6 +15,7 @@ import { ApiError, chatApi } from '../../shared/api/client.js';
 import { Dialog } from '../../shared/ui/Dialog.js';
 import { StudioSelect } from '../../shared/ui/StudioSelect.js';
 import { syncMountedRolesToRevision } from './AssignResourceToAgentsDialog.js';
+import { expandHomeInput } from '../chat/recentWorkspaces.js';
 
 interface ValueRow {
   readonly key: string;
@@ -344,6 +345,7 @@ export function McpServerDialog({
   >(null);
   const [loading, setLoading] = useState(editing);
   const [busy, setBusy] = useState(false);
+  const [cwdBrowsing, setCwdBrowsing] = useState(false);
   const [probeBusy, setProbeBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -472,11 +474,45 @@ export function McpServerDialog({
     };
   }, [editing, jsonText, name, tab]);
 
+  const expandCwd = async (rawPath: string): Promise<string> => {
+    if (!rawPath.startsWith('~')) return rawPath;
+    const browse = await chatApi.browseWorkspaceDirectories();
+    const homeDirectory = browse.homeDirectory ?? null;
+    if (homeDirectory === null) {
+      throw new Error(
+        '当前未开放主目录快捷展开，请点击「选择目录…」或输入以 / 开头的绝对路径。'
+      );
+    }
+    return expandHomeInput(rawPath, homeDirectory);
+  };
+
+  const browseCwd = async () => {
+    if (cwdBrowsing || busy) return;
+    setCwdBrowsing(true);
+    setError(null);
+    try {
+      const result = await chatApi.pickSystemPath({
+        mode: 'directory',
+        prompt: '选择 MCP 服务工作目录',
+        ...(form.cwd.trim() === '' ? {} : { defaultPath: form.cwd.trim() }),
+        authorizeWorkspace: false
+      });
+      if (!result.cancelled && result.path !== null) {
+        setForm((current) => ({ ...current, cwd: result.path! }));
+      }
+    } catch (pickError) {
+      setError(pickError instanceof Error ? pickError.message : String(pickError));
+    } finally {
+      setCwdBrowsing(false);
+    }
+  };
+
   const buildEntries = async (): Promise<
     readonly { name: string; definition: McpDefinition }[]
   > => {
     if (tab === 'form') {
-      const built = currentDefinition;
+      const cwd = await expandCwd(form.cwd);
+      const built = definitionFromForm(cwd === form.cwd ? form : { ...form, cwd });
       if (built.definition === undefined) {
         throw new Error(built.error ?? 'MCP 配置不完整。');
       }
@@ -869,15 +905,25 @@ export function McpServerDialog({
               </label>
               <label className="field">
                 <span>工作目录（可选）</span>
-                <input
-                  value={form.cwd}
-                  autoComplete="off"
-                  spellCheck={false}
-                  placeholder="留空使用默认目录"
-                  onChange={(event) =>
-                    setForm((current) => ({ ...current, cwd: event.target.value }))
-                  }
-                />
+                <div className="path-field-row">
+                  <input
+                    value={form.cwd}
+                    autoComplete="off"
+                    spellCheck={false}
+                    placeholder="留空使用默认目录，或 ~/项目目录"
+                    onChange={(event) =>
+                      setForm((current) => ({ ...current, cwd: event.target.value }))
+                    }
+                  />
+                  <button
+                    type="button"
+                    className="quiet-button"
+                    disabled={busy || cwdBrowsing}
+                    onClick={() => void browseCwd()}
+                  >
+                    {cwdBrowsing ? '正在打开…' : '选择目录…'}
+                  </button>
+                </div>
               </label>
               <ValueRows
                 label="环境变量"

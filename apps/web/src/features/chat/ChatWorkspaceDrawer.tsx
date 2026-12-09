@@ -30,6 +30,7 @@ import { OpenInAppButton } from './OpenInAppButton.js';
 import type { TurnDiffReviewRequest } from './TurnChangesCard.js';
 import { WorkspaceDiffReviewPane } from './WorkspaceDiffReviewPane.js';
 import { WorkspaceFilePreviewPane } from './WorkspaceFilePreviewPane.js';
+import { WorkspaceDirectoryPicker } from './WorkspaceDirectoryPicker.js';
 import type { WorkspaceFileTarget } from './MarkdownFileLink.js';
 import type {
   ChatProjectRef,
@@ -63,6 +64,9 @@ interface ChatWorkspaceDrawerProps {
   readonly onInsertPath: (relativePath: string) => void;
   readonly onAddProjectRef: (relativePath: string) => void;
   readonly onClose: (restoreFocus?: boolean) => void;
+  readonly onSelectDirectory?: (directory: string) => Promise<boolean | void> | boolean | void;
+  readonly recentDirectories?: readonly string[];
+  readonly dirSwitchBlockedReason?: string | null;
   readonly currentWidth?: number;
   readonly maxWidth?: number;
   readonly onToggleWide?: () => void;
@@ -177,6 +181,9 @@ export function ChatWorkspaceDrawer({
   onInsertPath,
   onAddProjectRef,
   onClose,
+  onSelectDirectory,
+  recentDirectories,
+  dirSwitchBlockedReason = null,
   currentWidth,
   maxWidth,
   onToggleWide,
@@ -743,9 +750,18 @@ export function ChatWorkspaceDrawer({
     if (showFileTree) {
       if (chatDirectory === undefined || workspaceSummary?.status === 'no_directory') {
         return (
-          <p className="workspace-drawer__empty">
-            当前对话未关联项目目录；可使用顶部「切换工作区目录」或 <code>/cd &lt;绝对路径&gt;</code> 关联目录。
-          </p>
+          <div className="workspace-drawer__empty workspace-drawer__empty--directory">
+            <p>当前对话还没有关联项目目录。</p>
+            {onSelectDirectory !== undefined ? (
+              <WorkspaceDirectoryPicker
+                emptyLabel="选择项目文件夹…"
+                disabled={dirSwitchBlockedReason !== null}
+                blockedReason={dirSwitchBlockedReason}
+                recentDirectories={recentDirectories}
+                onSelect={onSelectDirectory}
+              />
+            ) : null}
+          </div>
         );
       }
       if (summaryState === 'error') {
@@ -1108,7 +1124,10 @@ export function ChatWorkspaceDrawer({
               </button>
             </div>
 
-            {!showDiffTab && filePreviewTarget === null ? (
+            {!showDiffTab &&
+            filePreviewTarget === null &&
+            chatDirectory !== undefined &&
+            workspaceSummary?.status === 'ready' ? (
               <div className="workspace-drawer__filter">
                 <Search size={13} aria-hidden="true" />
                 <input

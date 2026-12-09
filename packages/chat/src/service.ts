@@ -368,6 +368,7 @@ export interface ChatServiceImplOptions {
   readonly runtime: ChatRuntimePort;
   readonly defaultWorkspaceDirectory: string;
   readonly projectRoots?: readonly string[];
+  readonly additionalProjectRoots?: () => readonly string[];
   readonly showProjectRootsInComposer?: boolean;
   readonly attachmentsDirectory?: string;
   readonly imageCapability?: (
@@ -392,6 +393,7 @@ export class ChatServiceImpl implements ChatService {
   readonly #runtime: ChatRuntimePort;
   readonly #defaultWorkspaceDirectory: string;
   readonly #projectRoots: readonly string[];
+  readonly #additionalProjectRoots: (() => readonly string[]) | undefined;
   readonly #showProjectRootsInComposer: boolean;
   readonly #attachmentsDirectory: string | undefined;
   readonly #imageCapability:
@@ -442,6 +444,7 @@ export class ChatServiceImpl implements ChatService {
       }
       return canonical;
     });
+    this.#additionalProjectRoots = options.additionalProjectRoots;
     this.#showProjectRootsInComposer = options.showProjectRootsInComposer === true;
     this.#pollIntervalMs = Math.max(20, options.pollIntervalMs ?? 250);
     this.#now = options.now ?? (() => new Date().toISOString());
@@ -1860,17 +1863,20 @@ export class ChatServiceImpl implements ChatService {
   }
 
   #projectRootsNow(): readonly string[] {
-    const roots: string[] = [];
+    const roots = new Set<string>();
     for (const root of this.#projectRoots) {
-      if (canonicalProjectRoot(root) === root) roots.push(root);
+      if (canonicalProjectRoot(root) === root) roots.add(root);
+    }
+    for (const root of this.#additionalProjectRoots?.() ?? []) {
+      if (canonicalProjectRoot(root) === root) roots.add(root);
     }
     if (
       this.#defaultWorkspaceRoot !== undefined &&
       canonicalProjectRoot(this.#defaultWorkspaceRoot) === this.#defaultWorkspaceRoot
     ) {
-      roots.push(this.#defaultWorkspaceRoot);
+      roots.add(this.#defaultWorkspaceRoot);
     }
-    return roots;
+    return [...roots];
   }
 
   #authorizedProjectDirectory(chat: ChatRow): ReturnType<typeof authorizedProjectDirectory> {

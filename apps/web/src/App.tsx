@@ -78,7 +78,15 @@ import {
   isChatRunning,
   projectNameFromPath
 } from './features/chat/chatOverview.js';
-import { groupRuntimesByKind, setGlobalRuntimeBrands } from './features/runtimes/runtimeCatalog.js';
+import {
+  groupRuntimesByKind,
+  runtimeDisplayName,
+  setGlobalRuntimeBrands
+} from './features/runtimes/runtimeCatalog.js';
+import {
+  mergeRecentWorkspaces,
+  readRecentWorkspaces
+} from './features/chat/recentWorkspaces.js';
 import { RolesPage } from './features/roles/RolesPage.js';
 import { RoleDetailPage } from './features/roles/RoleDetailPage.js';
 import { NewAgentDialog, type RoleCreatedOptions } from './features/roles/NewAgentDialog.js';
@@ -438,6 +446,7 @@ export function App() {
   const [route, setRoute] = useState<Route>(readRoute);
   const lastSkillsUrlRef = useRef('/skills');
   const [presetCreateRuntimeId, setPresetCreateRuntimeId] = useState<string | null>(null);
+  const [newAgentOpen, setNewAgentOpen] = useState(false);
   const [archivedChats, setArchivedChats] = useState<readonly ChatSummary[]>([]);
   const [sidebarArchivedView, setSidebarArchivedView] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
@@ -1563,6 +1572,43 @@ export function App() {
 
   const handleChatWithRole = handleOpenRoleNewChat;
 
+  const handleQuickStartWithRuntime = useCallback(
+    async (runtime: RuntimeInstallation) => {
+      const displayName = runtimeDisplayName(runtime.kind, runtime.brand);
+      const status = runtimeStatuses[runtime.runtimeId];
+      const model =
+        status?.models.find((candidate) => candidate.isDefault === true) ??
+        status?.models[0];
+      const modelSelection =
+        model === undefined
+          ? undefined
+          : { providerId: model.providerId, modelId: model.modelId };
+      const config = await chatApi.createRuntimeConfig({
+        name: `${displayName} 默认配置`,
+        description: `使用本机 ${displayName} 的默认配置`,
+        runtimeId: runtime.runtimeId,
+        authSource: 'native_current',
+        credentialIds: [],
+        ...(modelSelection === undefined ? {} : { model: modelSelection })
+      });
+      const role = await chatApi.createRole({
+        name: `${displayName} 助手`,
+        description: `使用本机 ${displayName} 的个人助手`,
+        runtimeConfigId: config.runtimeConfigId,
+        ...(modelSelection === undefined ? {} : { model: modelSelection })
+      });
+      setConfigs((current) => [config, ...current.filter((item) => item.runtimeConfigId !== config.runtimeConfigId)]);
+      setRoles((current) => [role, ...current.filter((item) => item.roleId !== role.roleId)]);
+      void refreshConfigs();
+      void refreshRoles();
+      go(`/chats/new?roleId=${encodeURIComponent(role.roleId)}`, {
+        kind: 'chat-draft',
+        roleId: role.roleId
+      });
+    },
+    [go, refreshConfigs, refreshRoles, runtimeStatuses]
+  );
+
   const handleRoleCreated = useCallback(
     async (role: RoleSummary, options?: RoleCreatedOptions) => {
       setRoles((current) =>
@@ -2155,24 +2201,33 @@ export function App() {
     />
   );
 
+  const renderDraftHero = (canCancel: boolean) => (
+    <ChatDraftHero
+      roles={roles}
+      configs={configs}
+      runtimes={runtimes}
+      resources={resources}
+      runtimeStatuses={runtimeStatuses}
+      runtimePreferences={runtimePreferences}
+      recentDirectories={mergeRecentWorkspaces(readRecentWorkspaces(), chats)}
+      initialRoleId={route.kind === 'chat-draft' ? route.roleId : undefined}
+      initialDirectory={route.kind === 'chat-draft' ? route.directory : undefined}
+      focusNonce={draftFocusNonce}
+      loading={!rolesLoaded}
+      error={roleError}
+      canCancel={canCancel}
+      onOpenCreateRole={() => setNewAgentOpen(true)}
+      onQuickStartWithRuntime={handleQuickStartWithRuntime}
+      onCreated={commitCreatedChat}
+      onCancel={() => go('/chats', { kind: 'chat-list' })}
+    />
+  );
+
   const chatPanel = (
     <>
       {newChatOpen || !activeChat ? objectTabsBar : null}
       {newChatOpen ? (
-        <ChatDraftHero
-          roles={roles}
-          configs={configs}
-          runtimes={runtimes}
-          resources={resources}
-          runtimeStatuses={runtimeStatuses}
-          initialRoleId={route.roleId}
-          initialDirectory={route.directory}
-          focusNonce={draftFocusNonce}
-          loading={!rolesLoaded}
-          error={roleError}
-          onCreated={commitCreatedChat}
-          onCancel={() => go('/chats', { kind: 'chat-list' })}
-        />
+        renderDraftHero(true)
       ) : activeChat ? (
         <ChatWorkspace
           chat={activeChat}
@@ -2239,6 +2294,12 @@ export function App() {
             新建聊天
           </button>
         </div>
+      ) : route.kind === 'chat-list' &&
+        !loadingChats &&
+        rolesLoaded &&
+        chatError === null &&
+        !chats.some((chat) => chat.status === 'active') ? (
+        renderDraftHero(false)
       ) : (
         <div className="chat-neutral" role="status">
           <MessageSquare
@@ -2249,6 +2310,9 @@ export function App() {
           />
           <strong>选择一个对话，或点 + 新建</strong>
           <p>聊天记录、执行状态和草稿都只在本机工作台中保存。</p>
+          <button type="button" className="quiet-button" onClick={handleNewChat}>
+            新建对话
+          </button>
         </div>
       )}
     </>
@@ -2746,9 +2810,9 @@ export function App() {
         onReset={resetLayoutPrefs}
         onClose={() => setAppearanceOpen(false)}
       />
-      {presetCreateRuntimeId !== null ? (
+      {presetCreateRuntimeId !== null || newAgentOpen ? (
         <NewAgentDialog
-          initialRuntimeId={presetCreateRuntimeId}
+          initialRuntimeId={presetCreateRuntimeId ?? undefined}
           configs={configs}
           runtimes={runtimes}
           runtimePreferences={runtimePreferences}
@@ -2759,9 +2823,13 @@ export function App() {
           discoveryLoading={loadingRuntimeDiscovery}
           discoveryError={runtimeDiscoveryError}
           credentials={credentials}
-          onClose={() => setPresetCreateRuntimeId(null)}
+          onClose={() => {
+            setPresetCreateRuntimeId(null);
+            setNewAgentOpen(false);
+          }}
           onCreated={(role, options) => {
             setPresetCreateRuntimeId(null);
+            setNewAgentOpen(false);
             void handleRoleCreated(role, options);
           }}
           onRefreshDiscovery={() => void refreshRuntimeDiscovery()}

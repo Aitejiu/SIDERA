@@ -153,6 +153,9 @@ export function createChatModule(options: ChatModuleOptions = {}): ChatModule {
           runtime: options.runtime,
           defaultWorkspaceDirectory: options.defaultWorkspaceDirectory,
           ...(options.projectRoots === undefined ? {} : { projectRoots: options.projectRoots }),
+          ...(options.additionalProjectRoots === undefined
+            ? {}
+            : { additionalProjectRoots: options.additionalProjectRoots }),
           ...(options.showProjectRootsInComposer === undefined
             ? {}
             : { showProjectRootsInComposer: options.showProjectRootsInComposer }),

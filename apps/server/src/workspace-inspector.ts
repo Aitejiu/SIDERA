@@ -147,7 +147,7 @@ export interface WorkspaceAuthorizedRoots {
   readonly pinnedRoots: readonly PinnedAuthorizedRoot[];
 }
 
-function pinDirectoryIdentitySync(rawPath: string): PinnedAuthorizedRoot | undefined {
+export function pinDirectoryIdentitySync(rawPath: string): PinnedAuthorizedRoot | undefined {
   try {
     const resolvedPath = path.resolve(rawPath);
     const canonicalPath = realpathSync(resolvedPath);
@@ -2762,7 +2762,8 @@ function handleBrowse(payload) {
     currentPath: canonicalTarget,
     parentPath,
     roots,
-    directories: items.slice(0, ${MAX_BROWSE_DIRECTORIES})
+    directories: items.slice(0, ${MAX_BROWSE_DIRECTORIES}),
+    ...(items.length > ${MAX_BROWSE_DIRECTORIES} ? { truncated: true } : {})
   };
 }
 
@@ -3409,12 +3410,20 @@ export interface WorkspaceDirectoryItem {
   readonly path: string;
 }
 
+export interface WorkspaceQuickLocation {
+  readonly label: string;
+  readonly path: string;
+}
+
 export interface WorkspaceDirectoriesBrowseResult {
   readonly authorized: boolean;
   readonly currentPath: string | null;
   readonly parentPath: string | null;
   readonly roots: readonly WorkspaceDirectoryItem[];
   readonly directories: readonly WorkspaceDirectoryItem[];
+  readonly truncated?: boolean;
+  readonly homeDirectory?: string | null;
+  readonly quickLocations?: readonly WorkspaceQuickLocation[];
 }
 
 export interface PinnedTargetIdentityNode {
@@ -3601,15 +3610,106 @@ function validateSafeRelativeTargetPath(rawPath: string): string {
  * Controlled single-level workspace directory browser strictly confined to
  * configured explicit project roots and executed inside `PINNED_INSPECTOR_WORKER_JS`.
  */
+function isWithinAuthorizedRoot(
+  authorizedRoots: WorkspaceAuthorizedRoots,
+  candidate: string
+): boolean {
+  return (authorizedRoots.explicitRoots ?? []).some(
+    (root) =>
+      candidate === root.canonicalPath ||
+      candidate.startsWith(root.canonicalPath.replace(/\/+$/, '') + '/')
+  );
+}
+
+function canonicalQuickDirectory(
+  authorizedRoots: WorkspaceAuthorizedRoots,
+  candidate: string
+): string | null {
+  try {
+    const resolved = path.resolve(candidate);
+    if (!isWithinAuthorizedRoot(authorizedRoots, resolved)) return null;
+    const info = lstatSync(resolved);
+    if (info.isSymbolicLink() || !info.isDirectory()) return null;
+    const canonical = realpathSync(resolved);
+    if (!isWithinAuthorizedRoot(authorizedRoots, canonical)) return null;
+    return statSync(canonical).isDirectory() ? canonical : null;
+  } catch {
+    return null;
+  }
+}
+
+function quickWorkspaceLocations(
+  authorizedRoots: WorkspaceAuthorizedRoots,
+  homeDirectory: string | null
+): readonly WorkspaceQuickLocation[] {
+  const candidates: Array<{ label: string; path: string }> = [];
+  if (homeDirectory !== null) {
+    candidates.push(
+      { label: '主目录', path: homeDirectory },
+      { label: '桌面', path: path.join(homeDirectory, 'Desktop') },
+      { label: '文稿', path: path.join(homeDirectory, 'Documents') },
+      { label: '下载', path: path.join(homeDirectory, 'Downloads') },
+      { label: '项目', path: path.join(homeDirectory, 'Projects') },
+      { label: '开发', path: path.join(homeDirectory, 'Developer') },
+      { label: '代码', path: path.join(homeDirectory, 'Code') }
+    );
+  }
+  for (const root of authorizedRoots.explicitRoots ?? []) {
+    candidates.push(
+      { label: '项目', path: path.join(root.canonicalPath, 'Projects') },
+      { label: '开发', path: path.join(root.canonicalPath, 'Developer') },
+      { label: '代码', path: path.join(root.canonicalPath, 'Code') }
+    );
+  }
+  const seen = new Set<string>();
+  const locations: WorkspaceQuickLocation[] = [];
+  for (const candidate of candidates) {
+    const canonical = canonicalQuickDirectory(authorizedRoots, candidate.path);
+    if (canonical === null || seen.has(canonical)) continue;
+    seen.add(canonical);
+    locations.push({ label: candidate.label, path: canonical });
+    if (locations.length >= 6) break;
+  }
+  return locations;
+}
+
+export interface BrowseWorkspaceDirectoriesOptions {
+  /** Test seam; defaults to os.homedir(). */
+  readonly homeDirectory?: string;
+}
+
 export async function browseWorkspaceDirectories(
   rawPath: string | undefined,
-  authorizedRoots: WorkspaceAuthorizedRoots
+  authorizedRoots: WorkspaceAuthorizedRoots,
+  options: BrowseWorkspaceDirectoriesOptions = {}
 ): Promise<WorkspaceDirectoriesBrowseResult> {
-  return runPinnedInspectorWorker<WorkspaceDirectoriesBrowseResult>({
+  const result = await runPinnedInspectorWorker<WorkspaceDirectoriesBrowseResult>({
     mode: 'browse',
     ...(rawPath === undefined ? {} : { rawPath }),
     explicitRoots: authorizedRoots.explicitRoots ?? []
   });
+  if (result.authorized !== true || (authorizedRoots.explicitRoots ?? []).length === 0) {
+    return result;
+  }
+  let homeDirectory: string | null = null;
+  try {
+    const home = realpathSync(options.homeDirectory ?? os.homedir());
+    if (
+      isWithinAuthorizedRoot(authorizedRoots, home) &&
+      !lstatSync(home).isSymbolicLink() &&
+      statSync(home).isDirectory()
+    ) {
+      homeDirectory = home;
+    }
+  } catch {
+    homeDirectory = null;
+  }
+  const quickLocations = quickWorkspaceLocations(authorizedRoots, homeDirectory);
+  return {
+    ...result,
+    ...(homeDirectory === null ? {} : { homeDirectory }),
+    ...(quickLocations.length === 0 ? {} : { quickLocations })
+  };
 }
 
 /**

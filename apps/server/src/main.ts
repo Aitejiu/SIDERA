@@ -19,6 +19,7 @@ import {
 } from './app.js';
 import { ForegroundTerminalLoginHost, type LoginHostLauncher } from './login-host.js';
 import { resolveServerConfig } from './config.js';
+import type { SystemPathPicker } from './system-path-picker.js';
 
 export interface LaunchSideraOptions {
   readonly dataDir: string;
@@ -26,6 +27,10 @@ export interface LaunchSideraOptions {
   readonly port: number;
   readonly webDistDir?: string;
   readonly projectRoots?: readonly string[];
+  readonly defaultHomeProjectRoot?: boolean;
+  readonly persistUserWorkspaceRoots?: boolean;
+  readonly strictProjectRoots?: boolean;
+  readonly systemPathPicker?: SystemPathPicker;
   readonly showProjectRootsInComposer?: boolean;
   readonly logger?: FastifyServerOptions['logger'];
   readonly loginHost?: LoginHostLauncher;
@@ -47,6 +52,18 @@ export async function launchSidera(options: LaunchSideraOptions): Promise<Sidera
     dataDir: options.dataDir,
     ...(options.webDistDir === undefined ? {} : { webDistDir: options.webDistDir }),
     ...(options.projectRoots === undefined ? {} : { projectRoots: options.projectRoots }),
+    ...(options.defaultHomeProjectRoot === undefined
+      ? {}
+      : { defaultHomeProjectRoot: options.defaultHomeProjectRoot }),
+    ...(options.persistUserWorkspaceRoots === undefined
+      ? {}
+      : { persistUserWorkspaceRoots: options.persistUserWorkspaceRoots }),
+    ...(options.strictProjectRoots === undefined
+      ? {}
+      : { strictProjectRoots: options.strictProjectRoots }),
+    ...(options.systemPathPicker === undefined
+      ? {}
+      : { systemPathPicker: options.systemPathPicker }),
     ...(options.showProjectRootsInComposer === undefined
       ? {}
       : { showProjectRootsInComposer: options.showProjectRootsInComposer }),
@@ -90,12 +107,17 @@ export async function launchSidera(options: LaunchSideraOptions): Promise<Sidera
 async function runCli(): Promise<void> {
   const config = resolveServerConfig();
   const loginHost = new ForegroundTerminalLoginHost();
+  const explicitProjectRoot = process.env.SIDERA_PROJECT_ROOT?.trim() !== undefined &&
+    process.env.SIDERA_PROJECT_ROOT?.trim() !== '';
   const workbench = await launchSidera({
     dataDir: config.dataDir,
     host: config.host,
     port: config.port,
     webDistDir: config.webDistDir,
     projectRoots: config.projectRoots,
+    defaultHomeProjectRoot: !explicitProjectRoot,
+    persistUserWorkspaceRoots: !explicitProjectRoot,
+    strictProjectRoots: explicitProjectRoot,
     showProjectRootsInComposer: config.showProjectRootsInComposer,
     loginHost,
     logger: { level: process.env.SIDERA_LOG_LEVEL ?? 'info' }

@@ -37,6 +37,8 @@ import {
 
 import { createSideraModules, type SideraModules } from './composition.js';
 import { localRequestBoundaryError } from './config.js';
+import { WorkspaceRootRegistry } from './workspace-root-registry.js';
+import type { SystemPathPicker } from './system-path-picker.js';
 import { catalogErrorStatus, registerCatalogRoutes, sendCatalogError } from './routes/catalog.js';
 import { registerAgentBuilderRoutes } from './routes/agent-builder.js';
 import { registerRuntimeRoutes, runtimeErrorStatus } from './routes/runtimes.js';
@@ -98,6 +100,14 @@ export interface CreateSideraAppOptions {
   readonly chatPollIntervalMs?: number;
   /** Host-approved roots for chat project text references. */
   readonly projectRoots?: readonly string[];
+  /** CLI/desktop host opt-in: authorize os.homedir() as the initial root. */
+  readonly defaultHomeProjectRoot?: boolean;
+  /** CLI/desktop host opt-in: persist native-picker roots in the data dir. */
+  readonly persistUserWorkspaceRoots?: boolean;
+  /** Explicit SIDERA_PROJECT_ROOT sandbox; dynamic authorization cannot escape it. */
+  readonly strictProjectRoots?: boolean;
+  /** Injected native picker for tests/automation; defaults to the OS picker. */
+  readonly systemPathPicker?: SystemPathPicker;
   /** Opt-in disclosure of configured roots in the composer; default off. */
   readonly showProjectRootsInComposer?: boolean;
   readonly chatAttachmentsDirectory?: string;
@@ -495,6 +505,14 @@ export async function createSideraApp(
     const chatAttachmentsDirectory =
       options.chatAttachmentsDirectory ?? path.join(options.dataDir, 'chat-attachments');
     mkdirSync(chatAttachmentsDirectory, { recursive: true, mode: 0o700 });
+    const workspaceRoots = new WorkspaceRootRegistry({
+      dataDir: options.dataDir,
+      projectRoots: options.projectRoots ?? [],
+      defaultWorkspaceDirectory: path.join(options.dataDir, 'chat-workspace'),
+      defaultHomeProjectRoot: options.defaultHomeProjectRoot === true,
+      persistUserWorkspaceRoots: options.persistUserWorkspaceRoots === true,
+      strictProjectRoots: options.strictProjectRoots === true
+    });
     modules =
       options.modules ??
       createSideraModules({
@@ -568,9 +586,8 @@ export async function createSideraApp(
         chatDatabase: openedDatabase.db as unknown as ChatDatabase,
         chatDefaultWorkspaceDirectory: path.join(options.dataDir, 'chat-workspace'),
         chatAttachmentsDirectory,
-        ...(options.projectRoots === undefined
-          ? {}
-          : { chatProjectRoots: options.projectRoots }),
+        chatProjectRoots: workspaceRoots.getStaticProjectRoots(),
+        chatAdditionalProjectRoots: () => workspaceRoots.listAdditionalProjectRoots(),
         showProjectRootsInComposer: options.showProjectRootsInComposer === true,
         memoryConnectionsRoot: path.join(options.dataDir, 'memory-connections'),
         ...(options.chatPollIntervalMs === undefined
@@ -630,8 +647,12 @@ export async function createSideraApp(
     interactiveTerminalStreams = registerInteractiveTerminalRoutes(app, openedModules.runtime);
     registerChatRoutes(app, openedModules.chat);
     registerChatWorkspaceRoutes(app, openedModules.chat, {
-      ...(options.projectRoots === undefined ? {} : { projectRoots: options.projectRoots }),
-      defaultWorkspaceDirectory: path.join(options.dataDir, 'chat-workspace')
+      projectRoots: workspaceRoots.getStaticProjectRoots(),
+      defaultWorkspaceDirectory: path.join(options.dataDir, 'chat-workspace'),
+      workspaceRoots,
+      ...(options.systemPathPicker === undefined
+        ? {}
+        : { systemPathPicker: options.systemPathPicker })
     });
     registerMemoryConnectionRoutes(app, openedModules.memoryConnections);
     const startedAt = new Date().toISOString();

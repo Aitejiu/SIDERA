@@ -36,6 +36,11 @@ import {
 } from './directorySuggestions.js';
 import { parseDirectoryCommandInput } from './draft.js';
 import { OpenInAppButton } from './OpenInAppButton.js';
+import { WorkspaceDirectoryPicker } from './WorkspaceDirectoryPicker.js';
+import {
+  mergeRecentWorkspaces,
+  readRecentWorkspaces
+} from './recentWorkspaces.js';
 import type { TurnDiffReviewRequest } from './TurnChangesCard.js';
 import { isChatRunning } from './chatOverview.js';
 import type {
@@ -191,14 +196,6 @@ export function ChatHeaderBar({
   const renameSubmittingRef = useRef(false);
   const titleButtonRef = useRef<HTMLButtonElement>(null);
 
-  const [dirPopoverOpen, setDirPopoverOpen] = useState(false);
-  const [customDirInput, setCustomDirInput] = useState('');
-  const [dirPopoverError, setDirPopoverError] = useState<string | null>(null);
-  const dirTriggerRef = useRef<HTMLButtonElement>(null);
-  const dirPopoverRef = useRef<HTMLDivElement>(null);
-  const dirInputRef = useRef<HTMLInputElement>(null);
-  const dirPopoverTokenRef = useRef<symbol>(Symbol('chat-dir-popover'));
-
   const [subtasksOpen, setSubtasksOpen] = useState(false);
   const [subtasksPosition, setSubtasksPosition] = useState<{ left: number; top: number } | null>(null);
   const [renamingSubtask, setRenamingSubtask] = useState<{ chatId: string; title: string } | null>(null);
@@ -260,84 +257,17 @@ export function ChatHeaderBar({
     }
   };
 
-  useEffect(() => {
-    if (!dirPopoverOpen) return;
-    pushOverlay(dirPopoverTokenRef.current);
-    onRequestDirectorySuggestions();
-    const handlePointerDown = (event: PointerEvent) => {
-      const target = event.target as Node | null;
-      if (target === null) return;
-      if (
-        dirPopoverRef.current?.contains(target) ||
-        dirTriggerRef.current?.contains(target)
-      ) {
-        return;
-      }
-      const hadFocusInside = Boolean(dirPopoverRef.current?.contains(document.activeElement));
-      const interactiveSelector =
-        'button:not([disabled]), a[href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
-      const clickedInteractive =
-        target instanceof Element && target.closest(interactiveSelector) !== null;
-      setDirPopoverOpen(false);
-      if (hadFocusInside && !clickedInteractive) {
-        dirTriggerRef.current?.focus();
-        window.requestAnimationFrame(() => {
-          if (
-            dirTriggerRef.current?.isConnected &&
-            (document.activeElement === null || document.activeElement === document.body)
-          ) {
-            dirTriggerRef.current.focus();
-          }
-        });
-      }
-    };
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape' || event.defaultPrevented || isComposingKey(event)) return;
-      if (!isTopOverlay(dirPopoverTokenRef.current)) return;
-      const activeEl = document.activeElement as HTMLElement | null;
-      const activeDialog = activeEl?.closest?.('[role="dialog"]');
-      if (activeDialog && activeDialog !== dirPopoverRef.current) return;
-      event.preventDefault();
-      event.stopPropagation();
-      setDirPopoverOpen(false);
-      dirTriggerRef.current?.focus();
-    };
-    document.addEventListener('pointerdown', handlePointerDown);
-    document.addEventListener('keydown', handleKeyDown, true);
-    return () => {
-      removeOverlay(dirPopoverTokenRef.current);
-      document.removeEventListener('pointerdown', handlePointerDown);
-      document.removeEventListener('keydown', handleKeyDown, true);
-    };
-  }, [dirPopoverOpen, onRequestDirectorySuggestions]);
-
-  const submitDirectory = async (rawPath: string) => {
-    if (dirSwitchBlockedReason !== null) return;
+  const submitDirectory = async (rawPath: string): Promise<boolean> => {
+    if (dirSwitchBlockedReason !== null) return false;
     const path = rawPath.trim();
-    if (!path.startsWith('/')) {
-      setDirPopoverError('请输入以 / 开头的本机绝对路径。');
-      dirInputRef.current?.focus();
-      return;
-    }
+    if (!path.startsWith('/')) return false;
     const cmd = formatDirectoryCommand(path);
     const parsed =
       cmd === null
         ? ({ kind: 'invalid', message: '路径包含非法换行或引号组合。' } as const)
         : parseDirectoryCommandInput(cmd);
-    if (cmd === null || parsed.kind !== 'valid') {
-      setDirPopoverError(
-        parsed.kind === 'invalid' ? parsed.message : '请输入有效的本机绝对路径。'
-      );
-      dirInputRef.current?.focus();
-      return;
-    }
-    setDirPopoverError(null);
-    const ok = await onSubmitDirectoryCommand(cmd);
-    if (ok) {
-      setCustomDirInput('');
-      setDirPopoverOpen(false);
-      dirTriggerRef.current?.focus();
-    }
+    if (cmd === null || parsed.kind !== 'valid') return false;
+    return onSubmitDirectoryCommand(cmd);
   };
 
   const openSubtasks = (event: ReactMouseEvent<HTMLButtonElement>) => {
@@ -628,135 +558,22 @@ export function ChatHeaderBar({
 
       <div className="chat-header__actions">
         <div className="chat-header__dir-anchor">
-          <button
-            ref={dirTriggerRef}
-            type="button"
-            className={`chat-header__dir-btn${dirPopoverOpen ? ' is-open' : ''}`}
-            aria-label="切换工作区目录"
-            aria-haspopup="dialog"
-            aria-expanded={dirPopoverOpen}
-            disabled={dirSwitchBlockedReason !== null}
-            title={dirSwitchBlockedReason ?? chat.directory ?? '选择或切换工作区目录'}
-            onClick={() => {
-              setDirPopoverOpen((open) => !open);
-              setDirPopoverError(null);
-            }}
-            onContextMenu={(event) => openContextMenu(event)}
-          >
-            <Folder size={13} aria-hidden="true" />
-            <span>{chat.directory === undefined ? '选择目录' : projectLabel}</span>
-            <ChevronDown size={12} aria-hidden="true" />
-          </button>
-
-          {dirPopoverOpen ? (
-            <div
-              ref={dirPopoverRef}
-              className="chat-dir-popover"
-              role="dialog"
-              aria-label="选择工作区目录"
-            >
-              <div className="chat-dir-popover__head">
-                <strong>选择工作区目录</strong>
-                <button
-                  type="button"
-                  className="chat-dir-popover__close"
-                  aria-label="关闭目录选择"
-                  onClick={() => {
-                    setDirPopoverOpen(false);
-                    dirTriggerRef.current?.focus();
-                  }}
-                >
-                  <X size={13} aria-hidden="true" />
-                </button>
-              </div>
-
-              {dirSwitchBlockedReason !== null ? (
-                <p className="chat-dir-popover__blocked" role="status">
-                  {dirSwitchBlockedReason}
-                </p>
-              ) : null}
-
-              <div className="chat-dir-popover__section-label">已授权工作区根目录</div>
-              {directorySuggestionsState === 'loading' || directorySuggestionsState === 'idle' ? (
-                <p className="chat-dir-popover__status" role="status">
-                  正在读取授权目录根…
-                </p>
-              ) : directorySuggestionsState === 'error' ? (
-                <p className="chat-dir-popover__status" role="status">
-                  目录根建议暂不可用；可在下方输入绝对路径。
-                </p>
-              ) : directorySuggestions.length === 0 ? (
-                <p className="chat-dir-popover__status" role="status">
-                  暂无预设授权根目录；可在下方输入绝对路径。
-                </p>
-              ) : (
-                <ul className="chat-dir-popover__list" aria-label="授权工作区目录列表">
-                  {directorySuggestions.map((suggestion) => {
-                    const isCurrent = chat.directory === suggestion.path;
-                    return (
-                      <li key={suggestion.path}>
-                        <button
-                          type="button"
-                          className={`chat-dir-popover__option${isCurrent ? ' is-current' : ''}`}
-                          disabled={dirSwitchBlockedReason !== null}
-                          onClick={() => void submitDirectory(suggestion.path)}
-                        >
-                          <Folder size={13} aria-hidden="true" />
-                          <span className="chat-dir-popover__option-text">
-                            <span className="chat-dir-popover__option-label">
-                              {suggestion.label}
-                            </span>
-                            <code className="chat-dir-popover__option-path" title={suggestion.path}>
-                              {suggestion.path}
-                            </code>
-                          </span>
-                          {isCurrent ? (
-                            <span className="chat-dir-popover__check" aria-hidden="true">✓</span>
-                          ) : null}
-                        </button>
-                      </li>
-                    );
-                  })}
-                </ul>
-              )}
-
-              <div className="chat-dir-popover__custom">
-                <input
-                  ref={dirInputRef}
-                  type="text"
-                  className="chat-dir-popover__input"
-                  aria-label="自定义工作区绝对路径"
-                  placeholder="/绝对路径/项目目录"
-                  value={customDirInput}
-                  spellCheck={false}
-                  disabled={dirSwitchBlockedReason !== null}
-                  onChange={(event) => {
-                    setCustomDirInput(event.target.value);
-                    setDirPopoverError(null);
-                  }}
-                  onKeyDown={(event) => {
-                    if (isComposingKey(event)) return;
-                    if (event.key === 'Enter') {
-                      event.preventDefault();
-                      void submitDirectory(customDirInput);
-                    }
-                  }}
-                />
-                <button
-                  type="button"
-                  className="primary-button"
-                  disabled={dirSwitchBlockedReason !== null || customDirInput.trim() === ''}
-                  onClick={() => void submitDirectory(customDirInput)}
-                >
-                  切换目录
-                </button>
-              </div>
-              {dirPopoverError !== null ? (
-                <p className="chat-dir-popover__error" role="alert">
-                  {dirPopoverError}
-                </p>
-              ) : null}
-              {chat.directory !== undefined &&
+          <WorkspaceDirectoryPicker
+            value={chat.directory}
+            triggerAriaLabel="切换工作区目录"
+            dialogAriaLabel="选择工作区目录"
+            inputAriaLabel="自定义工作区绝对路径"
+            submitLabel="切换目录"
+            emptyLabel="选择目录"
+            buttonClassName="chat-header__dir-btn"
+            blockedReason={dirSwitchBlockedReason}
+            recentDirectories={mergeRecentWorkspaces(readRecentWorkspaces(), chats ?? [])}
+            suggestedRoots={directorySuggestions}
+            onOpen={onRequestDirectorySuggestions}
+            onSelect={(directory) => submitDirectory(directory)}
+            onTriggerContextMenu={(event) => openContextMenu(event)}
+            footerSlot={
+              chat.directory !== undefined &&
               chat.nativeSessionRef !== undefined &&
               headerRuntime !== undefined &&
               headerRuntime.capabilities.move?.status !== 'supported' ? (
@@ -774,9 +591,9 @@ export function ChatHeaderBar({
                     </button>
                   ) : null}
                 </div>
-              ) : null}
-            </div>
-          ) : null}
+              ) : null
+            }
+          />
         </div>
 
         {chat.directory !== undefined ? (

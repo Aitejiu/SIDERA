@@ -13,6 +13,7 @@ import type {
 import { ApiError, chatApi } from '../../../shared/api/client.js';
 import { Dialog } from '../../../shared/ui/Dialog.js';
 import { StudioSelect } from '../../../shared/ui/StudioSelect.js';
+import { expandHomeInput } from '../../chat/recentWorkspaces.js';
 
 export interface McpValueRow {
   readonly key: string;
@@ -274,6 +275,7 @@ export function McpDefinitionEditor({
   const [state, setState] = useState<EditorState>(blank);
   const [loading, setLoading] = useState(resource !== undefined && !resource.missing.includes('body'));
   const [busy, setBusy] = useState(false);
+  const [cwdBrowsing, setCwdBrowsing] = useState(false);
   const [dirty, setDirty] = useState(resource === undefined || resource.missing.includes('body'));
   const [error, setError] = useState<string | null>(null);
   const [bindingError, setBindingError] = useState<string | null>(null);
@@ -339,9 +341,49 @@ export function McpDefinitionEditor({
     }
   };
 
+  const expandCwd = async (rawPath: string): Promise<string> => {
+    if (!rawPath.startsWith('~')) return rawPath;
+    const browse = await chatApi.browseWorkspaceDirectories();
+    const homeDirectory = browse.homeDirectory ?? null;
+    if (homeDirectory === null) {
+      throw new Error(
+        '当前未开放主目录快捷展开，请点击「选择目录…」或输入以 / 开头的绝对路径。'
+      );
+    }
+    return expandHomeInput(rawPath, homeDirectory);
+  };
+
+  const browseCwd = async () => {
+    if (cwdBrowsing || busy) return;
+    setCwdBrowsing(true);
+    setError(null);
+    try {
+      const result = await chatApi.pickSystemPath({
+        mode: 'directory',
+        prompt: '选择 MCP 服务工作目录',
+        ...(state.cwd.trim() === '' ? {} : { defaultPath: state.cwd.trim() }),
+        authorizeWorkspace: false
+      });
+      if (!result.cancelled && result.path !== null) {
+        update({ cwd: result.path });
+      }
+    } catch (pickError) {
+      setError(pickError instanceof Error ? pickError.message : String(pickError));
+    } finally {
+      setCwdBrowsing(false);
+    }
+  };
+
   const save = async (mode: 'save' | 'bind' = 'save') => {
     if (busy) return;
-    const built = definitionFromEditor(state);
+    let built: { definition?: McpDefinition; error?: string };
+    try {
+      const cwd = await expandCwd(state.cwd);
+      built = definitionFromEditor(cwd === state.cwd ? state : { ...state, cwd });
+    } catch (cwdError) {
+      setError(cwdError instanceof Error ? cwdError.message : String(cwdError));
+      return;
+    }
     if (built.definition === undefined) {
       setError(built.error ?? 'MCP 定义不完整。');
       return;
@@ -617,13 +659,24 @@ export function McpDefinitionEditor({
               ))}
             </div>
             <label className="field">
-              <span>cwd（可选，绝对路径）</span>
-              <input
-                value={state.cwd}
-                autoComplete="off"
-                spellCheck={false}
-                onChange={(event) => update({ cwd: event.target.value })}
-              />
+              <span>工作目录（可选，绝对路径）</span>
+              <div className="path-field-row">
+                <input
+                  value={state.cwd}
+                  autoComplete="off"
+                  spellCheck={false}
+                  placeholder="留空使用默认目录，或 ~/项目目录"
+                  onChange={(event) => update({ cwd: event.target.value })}
+                />
+                <button
+                  type="button"
+                  className="quiet-button"
+                  disabled={busy || cwdBrowsing}
+                  onClick={() => void browseCwd()}
+                >
+                  {cwdBrowsing ? '正在打开…' : '选择目录…'}
+                </button>
+              </div>
             </label>
             <ValueRows
               label="环境变量"
