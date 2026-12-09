@@ -68,7 +68,7 @@ interface KnowledgeGraphLike {
       readonly entityType: string;
       readonly observations: readonly string[];
     }[]
-  ): Promise<unknown>;
+  ): Promise<readonly unknown[]>;
   addObservations(
     observations: readonly {
       readonly entityName: string;
@@ -444,16 +444,18 @@ export class MemoryConnectionService {
     }
     const manager = await this.#knowledgeGraphManager(fileFor(this.#root, resourceId));
     const entityType = input.entityType?.trim() || '偏好与记忆';
-    await manager.createEntities([
+    const created = await manager.createEntities([
       {
         name: input.entityName,
         entityType,
         observations: [input.observation]
       }
     ]);
-    await manager.addObservations([
-      { entityName: input.entityName, contents: [input.observation] }
-    ]);
+    if (created.length === 0) {
+      await manager.addObservations([
+        { entityName: input.entityName, contents: [input.observation] }
+      ]);
+    }
     return this.#graph(resourceId);
   }
 

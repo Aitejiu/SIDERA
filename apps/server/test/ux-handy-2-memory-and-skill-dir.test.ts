@@ -1,8 +1,16 @@
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync
+} from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 // @ts-expect-error -- pinned engine ships no declaration file.
 import { KnowledgeGraphManager } from '@modelcontextprotocol/server-memory/dist/index.js';
@@ -113,6 +121,57 @@ describe('UX-HANDY-2 managed memory items', () => {
     });
     expect(deletedEntity.statusCode).toBe(200);
     expect(deletedEntity.json().data.entities).toEqual([]);
+  });
+
+  it('writes a new entity once and only appends observations for existing entities', async () => {
+    const app = await createApp();
+    const connectionId = await createMemory(app);
+    const file = path.join(
+      path.dirname(app.database.filePath),
+      'memory-connections',
+      connectionId,
+      'memory.jsonl'
+    );
+    const append = vi.spyOn(
+      KnowledgeGraphManager.prototype,
+      'addObservations'
+    );
+    try {
+      const first = await app.app.inject({
+        method: 'POST',
+        url: `/api/memory-connections/${connectionId}/items`,
+        headers: { 'content-type': 'application/json' },
+        payload: {
+          entityName: '单写主题',
+          observation: '第一条观察'
+        }
+      });
+      expect(first.statusCode).toBe(200);
+      expect(first.json().data.entities).toHaveLength(1);
+      expect(first.json().data.entities[0].observations).toEqual(['第一条观察']);
+      expect(append).toHaveBeenCalledTimes(0);
+      const firstLines = readFileSync(file, 'utf8').trim().split('\n');
+      expect(firstLines).toHaveLength(1);
+      expect(JSON.parse(firstLines[0]!).observations).toEqual(['第一条观察']);
+
+      const second = await app.app.inject({
+        method: 'POST',
+        url: `/api/memory-connections/${connectionId}/items`,
+        headers: { 'content-type': 'application/json' },
+        payload: {
+          entityName: '单写主题',
+          observation: '第二条观察'
+        }
+      });
+      expect(second.statusCode).toBe(200);
+      expect(second.json().data.entities[0].observations).toEqual([
+        '第一条观察',
+        '第二条观察'
+      ]);
+      expect(append).toHaveBeenCalledTimes(1);
+    } finally {
+      append.mockRestore();
+    }
   });
 
   it('keeps archived connections readable but rejects writes', async () => {

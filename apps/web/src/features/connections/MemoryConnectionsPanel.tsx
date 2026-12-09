@@ -709,7 +709,7 @@ export function MemoryConnectionsPanel({
           onReconcile={() => void reconcileCreate()}
           onClose={closeDialog}
           onCreated={(warning) => {
-            if (warning !== null && warning !== undefined) setMountWarning(warning);
+            setMountWarning(warning ?? null);
             onChanged?.();
           }}
           onRolesChanged={onRolesChanged}

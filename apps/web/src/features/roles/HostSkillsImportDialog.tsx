@@ -305,7 +305,7 @@ export function HostSkillsImportDialog({
           <button
             type="button"
             className="primary-button"
-            disabled={busy || selected.size === 0}
+            disabled={busy || directoryBusy || selected.size === 0}
             onClick={() => void submit()}
           >
             {busy && progress !== null

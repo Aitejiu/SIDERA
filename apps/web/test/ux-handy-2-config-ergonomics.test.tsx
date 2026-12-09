@@ -63,6 +63,12 @@ const ROLE: RoleSummary = {
   runnable: true
 };
 
+const ROLE_B: RoleSummary = {
+  ...ROLE,
+  roleId: '44444444-4444-4444-8444-444444444444',
+  name: '审查助手'
+};
+
 const SKILL: ResourceSummary = {
   resourceId: '22222222-2222-4222-8222-222222222222',
   kind: 'skill',
@@ -260,6 +266,9 @@ describe('UX-HANDY-2 skill source synchronization', () => {
     const name = screen.getByRole('textbox', { name: 'Skill 显示名称' });
     await user.clear(name);
     await user.type(name, '改名后的技能');
+    expect(screen.getByRole('textbox', { name: '技能调用标识' })).toHaveValue(
+      'pasted-skill'
+    );
     await user.click(screen.getByRole('button', { name: '创建技能' }));
     await waitFor(() => expect(api.saveSkillPackage).toHaveBeenCalledTimes(1));
     const content = api.saveSkillPackage.mock.calls[0]?.[2].package.files[0].content as string;
@@ -317,6 +326,44 @@ describe('UX-HANDY-2 role skill in-place creation', () => {
     await waitFor(() =>
       expect(screen.queryByRole('dialog', { name: '无预览技能' })).toBeNull()
     );
+  });
+});
+
+describe('UX-HANDY-2 role-owned local directory import', () => {
+  it('does not remount hidden default roles when the server mounted the selected role', async () => {
+    const user = userEvent.setup();
+    const onCreated = vi.fn();
+    const onRolesChanged = vi.fn();
+    api.pickSystemPath.mockResolvedValue({
+      cancelled: false,
+      path: '/Users/me/role-skill',
+      authorized: false
+    });
+    api.importSkillDirectory.mockResolvedValue({
+      imported: [SAVED_SKILL],
+      counts: { created: 1, updated: 0, upToDate: 0 }
+    });
+    render(
+      <SkillCreateDialog
+        roles={[ROLE, ROLE_B]}
+        defaultMountRoleIds={[ROLE.roleId]}
+        onRolesChanged={onRolesChanged}
+        onClose={vi.fn()}
+        onCreated={onCreated}
+      />
+    );
+    await user.click(screen.getByRole('combobox', { name: '技能适用范围' }));
+    await user.click(await screen.findByRole('option', { name: /审查助手/ }));
+    await user.click(screen.getByRole('button', { name: '本地目录' }));
+    await user.click(screen.getByRole('button', { name: '打开访达选择技能目录…' }));
+    await waitFor(() => expect(api.importSkillDirectory).toHaveBeenCalledTimes(1));
+    expect(api.importSkillDirectory).toHaveBeenCalledWith({
+      directory: '/Users/me/role-skill',
+      roleId: ROLE_B.roleId
+    });
+    expect(api.updateRole).not.toHaveBeenCalled();
+    expect(onRolesChanged).toHaveBeenCalled();
+    expect(onCreated).toHaveBeenCalledWith(SAVED_SKILL, null);
   });
 });
 

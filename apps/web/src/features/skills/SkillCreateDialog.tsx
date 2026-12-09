@@ -173,7 +173,13 @@ export function SkillCreateDialog({
       });
       const imported = result.imported[0];
       if (imported !== undefined) {
-        await finishWithMount(imported);
+        if (ownershipKind === 'role' && roleId !== '') {
+          // The server already mounted the explicitly targeted role.
+          onRolesChanged?.();
+          onCreated(imported, null);
+        } else {
+          await finishWithMount(imported);
+        }
       }
     } catch (importFailure) {
       setImportError(`导入技能目录失败：${errorMessage(importFailure)}`);
@@ -497,6 +503,7 @@ export function SkillCreateDialog({
                       }
                       if (!slugEdited && parsed.slug !== undefined) {
                         setSlug(parsed.slug);
+                        setSlugEdited(true);
                       }
                       if (description.trim() === '' && parsed.description !== undefined) {
                         setDescription(parsed.description);
