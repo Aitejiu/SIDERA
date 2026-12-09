@@ -57,12 +57,12 @@ const EDGE_PATTERNS: readonly {
   readonly kind: FlowEdge['kind'];
   readonly marker: FlowEdge['marker'];
 }[] = [
-  { re: /^--\s+(.+?)\s+-->\s*/, kind: 'solid', marker: 'end' },
-  { re: /^-\.\s+(.+?)\s+\.->\s*/, kind: 'dashed', marker: 'end' },
-  { re: /^-\.\s+(.+?)\s+-\.-\s*/, kind: 'dashed', marker: 'none' },
-  { re: /^==\s+(.+?)\s+==>\s*/, kind: 'thick', marker: 'end' },
-  { re: /^==\s+(.+?)\s+===\s*/, kind: 'thick', marker: 'none' },
-  { re: /^--\s+(.+?)\s+---\s*/, kind: 'solid', marker: 'none' },
+  { re: /^--\s*(?!>|-)(.+?)\s*-->\s*/, kind: 'solid', marker: 'end' },
+  { re: /^-\.\s*(?!->|-)(.+?)\s*\.->\s*/, kind: 'dashed', marker: 'end' },
+  { re: /^-\.\s*(?!->|-)(.+?)\s*-\.-\s*/, kind: 'dashed', marker: 'none' },
+  { re: /^==\s*(?!>|=)(.+?)\s*==>\s*/, kind: 'thick', marker: 'end' },
+  { re: /^==\s*(?!>|=)(.+?)\s*===\s*/, kind: 'thick', marker: 'none' },
+  { re: /^--\s*(?!>|-)(.+?)\s*---\s*/, kind: 'solid', marker: 'none' },
   { re: /^(<-->)\s*/, kind: 'solid', marker: 'both' },
   { re: /^(<-.->)\s*/, kind: 'dashed', marker: 'both' },
   { re: /^(<==>)\s*/, kind: 'thick', marker: 'both' },

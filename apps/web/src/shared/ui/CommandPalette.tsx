@@ -1,4 +1,11 @@
-import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent,
+  type ReactNode
+} from 'react';
 import { ArrowRight, Command, CornerDownLeft, FolderPlus, MessageSquare, Moon, PanelLeft, Plus, Search, Sun, Archive, Bot } from 'lucide-react';
 
 import type { ChatSearchHit, ChatSummary, ChatWorkspaceSummary, RoleSummary } from '../../features/chat/types.js';
@@ -479,6 +486,31 @@ export function CommandPalette({
     }
   };
 
+  const highlightHint = (hint: string): ReactNode => {
+    const normalized = query.trim();
+    if (normalized === '') return hint;
+    const lower = hint.toLocaleLowerCase();
+    const needle = normalized.toLocaleLowerCase();
+    const parts: ReactNode[] = [];
+    let cursor = 0;
+    let key = 0;
+    while (cursor < hint.length) {
+      const index = lower.indexOf(needle, cursor);
+      if (index < 0) {
+        parts.push(hint.slice(cursor));
+        break;
+      }
+      if (index > cursor) parts.push(hint.slice(cursor, index));
+      parts.push(
+        <mark className="command-palette__mark" key={`hint-mark-${key++}`}>
+          {hint.slice(index, index + normalized.length)}
+        </mark>
+      );
+      cursor = index + normalized.length;
+    }
+    return parts;
+  };
+
   const iconFor = (item: PaletteItem) => {
     if (item.kind === 'chat') {
       const role = roleById.get(item.chat.roleId);
@@ -556,7 +588,9 @@ export function CommandPalette({
                       <span className="command-palette__icon">{iconFor(item)}</span>
                       <span className="command-palette__body">
                         <span className="command-palette__label">{item.label}</span>
-                        <span className="command-palette__hint">{item.hint}</span>
+                        <span className="command-palette__hint">
+                          {highlightHint(item.hint)}
+                        </span>
                       </span>
                       {item.kind === 'action' ? (
                         <CornerDownLeft size={13} aria-hidden="true" />

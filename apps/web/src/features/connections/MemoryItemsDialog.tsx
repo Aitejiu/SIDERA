@@ -171,7 +171,7 @@ export function MemoryItemsDialog({
                 aria-label="记忆类型"
               />
             </label>
-            <label className="field">
+            <label className="field memory-items__wide">
               <span>记忆内容</span>
               <textarea
                 value={observation}
@@ -186,7 +186,7 @@ export function MemoryItemsDialog({
                     void add();
                   }
                 }}
-                rows={3}
+                rows={2}
                 maxLength={4_000}
                 placeholder="例如：始终使用中文回复，测试统一使用 vitest"
                 aria-label="记忆内容"
@@ -194,7 +194,7 @@ export function MemoryItemsDialog({
             </label>
             <button
               type="submit"
-              className="primary-button"
+              className="primary-button memory-items__submit"
               disabled={busy || entityName.trim() === '' || observation.trim() === ''}
             >
               <Plus size={14} aria-hidden="true" />

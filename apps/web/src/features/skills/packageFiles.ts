@@ -189,7 +189,8 @@ const SOURCE_SHORT_LABELS: Readonly<Record<string, string>> = {
   agents: '~/.agents',
   claude: '~/.claude',
   codex: '~/.codex',
-  gemini: '~/.gemini'
+  gemini: '~/.gemini',
+  'local-directory': '本地目录'
 };
 
 /**

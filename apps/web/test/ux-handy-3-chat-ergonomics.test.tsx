@@ -656,6 +656,26 @@ describe('UX-HANDY-3 bounded workspace pre-index', () => {
 });
 
 describe('UX-HANDY-3 Mermaid syntax expansion', () => {
+  it('renders compound Mermaid graphs with no-space edge labels', () => {
+    const { container } = render(
+      <MermaidBlock
+        source={[
+          'flowchart LR',
+          '  subgraph 核心管线',
+          '    A[解析 (UTF-8)] <--> B[缓存]',
+          '  end',
+          '  B -.命中.-> C[响应]',
+          '  C ==强依赖==> D[落盘]'
+        ].join('\n')}
+      />
+    );
+    expect(container.querySelector('svg')).not.toBeNull();
+    expect(screen.queryByText('已回退源码视图')).toBeNull();
+    expect(container.textContent).toContain('命中');
+    expect(container.textContent).toContain('强依赖');
+    expect(container.textContent).toContain('解析 (UTF-8)');
+  });
+
   it('renders subgraphs, bidirectional, unlabeled and labeled edges without fallback', () => {
     const { container } = render(
       <MermaidBlock
@@ -824,7 +844,9 @@ describe('UX-HANDY-3 command palette', () => {
       />
     );
     await user.type(screen.getByRole('textbox', { name: '搜索会话、智能体或动作' }), '独特正文');
-    expect(await screen.findByText('匹配内容：历史对话里的独特正文')).toBeVisible();
+    expect(
+      await screen.findByRole('option', { name: /匹配内容：历史对话里的独特正文/ })
+    ).toBeVisible();
     await user.clear(screen.getByRole('textbox', { name: '搜索会话、智能体或动作' }));
     await user.click(screen.getByRole('option', { name: /前往：运行时/ }));
     expect(onNavigate).toHaveBeenCalledWith('runtimes');
@@ -860,7 +882,11 @@ describe('UX-HANDY-3 command palette', () => {
     );
     const input = screen.getByRole('textbox', { name: '搜索会话、智能体或动作' });
     await user.type(input, '运行时');
-    await waitFor(() => expect(screen.getByText(/匹配内容：运行时正文/)).toBeVisible());
+    await waitFor(() =>
+      expect(
+        screen.getByRole('option', { name: /匹配内容：运行时正文/ })
+      ).toBeVisible()
+    );
     const options = screen.getAllByRole('option');
     expect(options[0]).toHaveTextContent('Beta');
     await user.keyboard('{Enter}');
@@ -922,6 +948,8 @@ describe('UX-HANDY-3 command palette', () => {
     );
     const input = screen.getByRole('textbox', { name: '搜索会话、智能体或动作' });
     await user.type(input, 'ZEPHYR_DEEP');
-    expect(await screen.findByText(/匹配内容：服务端摘要/)).toBeVisible();
+    expect(
+      await screen.findByRole('option', { name: /匹配内容：服务端摘要/ })
+    ).toBeVisible();
   });
 });

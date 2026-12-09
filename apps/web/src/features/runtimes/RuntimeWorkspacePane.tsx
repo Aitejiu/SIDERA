@@ -852,24 +852,26 @@ export function RuntimeWorkspacePane({
                         <ul className="runtime-model-list">
                           {filteredModels.map((model) => (
                             <li key={`${model.providerId}:${model.modelId}`}>
-                              <span className="runtime-model-list__identity">
-                                <strong>{model.displayName ?? model.modelId}</strong>
-                                <span className="config-mono">
-                                  {model.providerId} / {model.modelId}
-                                </span>
-                              </span>
-                              <span className="runtime-model-list__badges">
-                                {model.isDefault ? (
-                                  <StatusBadge tone="complete">默认</StatusBadge>
-                                ) : null}
-                                {model.efforts?.length ? (
-                                  <span className="runtime-model-efforts">
-                                    推理 {model.efforts.join(' · ')}
+                              <span className="runtime-model-list__main">
+                                <span className="runtime-model-list__identity">
+                                  <strong>{model.displayName ?? model.modelId}</strong>
+                                  <span className="config-mono">
+                                    {model.providerId} / {model.modelId}
                                   </span>
-                                ) : null}
-                                {model.input?.includes('image') ? (
-                                  <StatusBadge tone="neutral">图像输入</StatusBadge>
-                                ) : null}
+                                </span>
+                                <span className="runtime-model-list__badges">
+                                  {model.isDefault ? (
+                                    <StatusBadge tone="complete">默认</StatusBadge>
+                                  ) : null}
+                                  {model.efforts?.length ? (
+                                    <span className="runtime-model-efforts">
+                                      推理 {model.efforts.join(' · ')}
+                                    </span>
+                                  ) : null}
+                                  {model.input?.includes('image') ? (
+                                    <StatusBadge tone="neutral">图像输入</StatusBadge>
+                                  ) : null}
+                                </span>
                               </span>
                               {onCreateAgentForRuntime ? (
                                 <button

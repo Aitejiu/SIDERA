@@ -166,6 +166,9 @@
 
 .segmented {
   display: inline-flex;
+  width: fit-content;
+  max-width: 100%;
+  justify-self: start;
   gap: 2px;
   padding: 2px;
   border: 1px solid var(--control-border);

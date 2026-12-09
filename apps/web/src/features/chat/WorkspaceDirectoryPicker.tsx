@@ -128,7 +128,19 @@ function usePortalPickerStyle(
     measure();
     window.addEventListener('resize', measure);
     window.addEventListener('scroll', measure, true);
+    const trigger = triggerRef.current;
+    const layoutTarget =
+      trigger?.closest('.chat-draft-hero, .chat-workspace-stage, main') ??
+      trigger?.parentElement ??
+      null;
+    const observer =
+      typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(() => measure());
+    if (observer !== null && trigger !== null) {
+      observer.observe(trigger);
+      if (layoutTarget !== null && layoutTarget !== trigger) observer.observe(layoutTarget);
+    }
     return () => {
+      observer?.disconnect();
       window.removeEventListener('resize', measure);
       window.removeEventListener('scroll', measure, true);
     };
@@ -342,6 +354,14 @@ export function WorkspaceDirectoryPicker({
   );
   const quickLocations: readonly WorkspaceQuickLocation[] =
     browseResult?.quickLocations ?? [];
+  const shownRootPaths = new Set<string>([
+    ...quickLocations.map((location) => location.path),
+    ...recent,
+    ...suggestedRoots.map((root) => root.path)
+  ]);
+  const extraRoots = (browseResult?.roots ?? []).filter(
+    (root) => !shownRootPaths.has(root.path)
+  );
   const visibleDirectories = browseResult?.directories.filter((dir) =>
     filter.trim() === ''
       ? true
@@ -482,9 +502,9 @@ export function WorkspaceDirectoryPicker({
                 </div>
               ) : null}
 
-              {browseResult?.authorized === true && browseResult.roots.length > 0 ? (
+              {browseResult?.authorized === true && extraRoots.length > 0 ? (
                 <div className="composer-dir-popover__roots" role="group" aria-label="授权根目录">
-                  {browseResult.roots.map((root) => (
+                  {extraRoots.map((root) => (
                     <button
                       key={root.path}
                       type="button"

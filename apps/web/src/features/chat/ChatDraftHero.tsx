@@ -386,6 +386,9 @@ export function ChatDraftHero({
         effectiveModel.variant ? ` · ${effectiveModel.variant}` : ''
       }`
     : '默认模型';
+  const compactModelLabel = effectiveModel
+    ? `${effectiveModel.modelId}${effectiveModel.variant ? ` · ${effectiveModel.variant}` : ''}`
+    : '默认模型';
   const thinkingLabel = effectiveThinking
     ? `思考：${formatEffortLabel(effectiveThinking)}`
     : '思考：默认';
@@ -1175,7 +1178,7 @@ export function ChatDraftHero({
             onReturnFocus: () => composerRef.current?.focus()
           }}
           modelEffortPopover={{
-            summaryLabel: `${modelLabel} · ${thinkingLabel}`,
+            summaryLabel: `${compactModelLabel} · ${thinkingLabel}`,
             summaryTitle: `${runtimeName ?? '未绑定运行时'} · ${modelLabel} · ${thinkingLabel}`,
             nativeModels,
             currentModel: modelOverride,
@@ -1194,7 +1197,7 @@ export function ChatDraftHero({
           onPastedBlocksChange={updateDraftPastedBlocks}
           draftStorageChatId={NEW_CHAT_DRAFT_KEY}
           globalInputEnabled={!sending}
-          modelSummaryLabel={`${modelLabel} · ${thinkingLabel}`}
+          modelSummaryLabel={`${compactModelLabel} · ${thinkingLabel}`}
           modelSummaryTitle={`${runtimeName ?? '未绑定运行时'} · ${modelLabel} · ${thinkingLabel}`}
           contextUsage={null}
           manualCompactionSupported={false}

@@ -2086,13 +2086,22 @@
   font-size: 12px;
 }
 
-.composer-refs-form input:first-child {
-  flex: 1 1 220px;
+.composer-refs-form__path {
+  flex: 1 1 100%;
+  width: 100%;
 }
 
-.composer-refs-form input:nth-child(2),
-.composer-refs-form input:nth-child(3) {
-  flex: 0 0 70px;
+.composer-refs-form__line {
+  flex: 0 0 88px;
+  width: 88px;
+}
+
+.composer-refs-form__actions {
+  display: flex;
+  flex: 1 1 100%;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
 }
 
 .composer-error--inline {

@@ -284,7 +284,7 @@ export function RuntimeUsageDashboard({
           <>
             <div className="usage-kpi-grid" aria-label="关键用量指标">
               <div className="usage-kpi">
-                <span className="usage-kpi__label">总 Token（输入 + 输出）</span>
+                <span className="usage-kpi__label">总 Token</span>
                 <strong className="usage-kpi__value">
                   {formatCompactTokens(activeSummary.totals.totalTokens)}
                 </strong>

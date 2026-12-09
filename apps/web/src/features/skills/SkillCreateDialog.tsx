@@ -112,7 +112,7 @@ export function SkillCreateDialog({
   const [slug, setSlug] = useState('custom-skill');
   const [slugEdited, setSlugEdited] = useState(false);
   const [description, setDescription] = useState('');
-  const [body, setBody] = useState('在这里写 Skill 指令。');
+  const [body, setBody] = useState('');
   const [sourceOpen, setSourceOpen] = useState(false);
   const [ownershipKind, setOwnershipKind] = useState<'shared' | 'role'>('shared');
   const [roleId, setRoleId] = useState('');
@@ -391,6 +391,7 @@ export function SkillCreateDialog({
                 }}
                 maxLength={200}
                 autoFocus
+                placeholder="例如：代码审查助手"
                 aria-label="Skill 显示名称"
               />
             </label>
@@ -448,6 +449,7 @@ export function SkillCreateDialog({
               }}
               rows={2}
               maxLength={4000}
+              placeholder="简要说明这个技能解决什么问题、何时使用"
               aria-label="技能说明"
             />
           </label>
@@ -476,6 +478,7 @@ export function SkillCreateDialog({
                   }}
                   rows={10}
                   spellCheck={false}
+                  placeholder="在这里输入该技能的执行说明与步骤…"
                   aria-label="技能指令正文"
                 />
               </label>

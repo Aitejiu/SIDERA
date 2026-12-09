@@ -1811,6 +1811,7 @@ export function ChatComposer({
             }}
           >
             <input
+              className="composer-refs-form__path"
               value={refPath}
               aria-label="项目相对路径"
               placeholder="搜索或输入工作区文件，例如 src/app.ts…"
@@ -1859,40 +1860,44 @@ export function ChatComposer({
                 ))}
               </ul>
             ) : null}
-            <input
-              value={refStart}
-              aria-label="起始行（可选）"
-              placeholder="起始行"
-              inputMode="numeric"
-              onChange={(event) => {
-                setRefStart(event.target.value);
-                setRefsError(null);
-              }}
-            />
-            <input
-              value={refEnd}
-              aria-label="结束行（可选）"
-              placeholder="结束行"
-              inputMode="numeric"
-              onChange={(event) => {
-                setRefEnd(event.target.value);
-                setRefsError(null);
-              }}
-            />
-            <button type="button" className="quiet-button" onClick={addRef}>
-              添加引用
-            </button>
-            <button
-              type="button"
-              className="quiet-button"
-              onClick={() => {
-                setRefsOpen(false);
-                setRefsError(null);
-                textareaRef.current?.focus();
-              }}
-            >
-              取消
-            </button>
+            <div className="composer-refs-form__actions">
+              <input
+                className="composer-refs-form__line"
+                value={refStart}
+                aria-label="起始行（可选）"
+                placeholder="起始行"
+                inputMode="numeric"
+                onChange={(event) => {
+                  setRefStart(event.target.value);
+                  setRefsError(null);
+                }}
+              />
+              <input
+                className="composer-refs-form__line"
+                value={refEnd}
+                aria-label="结束行（可选）"
+                placeholder="结束行"
+                inputMode="numeric"
+                onChange={(event) => {
+                  setRefEnd(event.target.value);
+                  setRefsError(null);
+                }}
+              />
+              <button type="button" className="quiet-button" onClick={addRef}>
+                添加引用
+              </button>
+              <button
+                type="button"
+                className="quiet-button"
+                onClick={() => {
+                  setRefsOpen(false);
+                  setRefsError(null);
+                  textareaRef.current?.focus();
+                }}
+              >
+                取消
+              </button>
+            </div>
           </div>
         ) : null}
         {refsError ? (

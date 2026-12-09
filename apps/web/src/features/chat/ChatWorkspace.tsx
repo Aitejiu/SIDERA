@@ -1080,8 +1080,10 @@ function ShellCommandCard({ entry }: { readonly entry: ShellCommandEntry }) {
         {entry.truncated ? (
           <span className="shell-command__truncated">输出已截断</span>
         ) : null}
-        <span className="shell-command__duration">{entry.durationMs} ms</span>
-        <time dateTime={entry.createdAt}>{formatTime(entry.createdAt)}</time>
+        <span className="shell-command__duration tabular-nums">{entry.durationMs} ms</span>
+        <time className="tabular-nums" dateTime={entry.createdAt}>
+          {formatTime(entry.createdAt)}
+        </time>
         <button
           type="button"
           className="shell-command__copy"

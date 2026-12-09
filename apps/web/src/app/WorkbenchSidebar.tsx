@@ -962,9 +962,11 @@ export function WorkbenchSidebar({
         <span className="workbench-project-row__body">
           <span className="workbench-project-row__title">{chat.title || '未命名聊天'}</span>
           <span className="workbench-project-row__sub">
-            <span>{role?.name ?? '智能体'}</span>
+            <span className="workbench-project-row__agent-name">{role?.name ?? '智能体'}</span>
             <span>·</span>
-            <span>{updatedLabel(chat.updatedAt)}</span>
+            <span className="workbench-project-row__time tabular-nums">
+              {updatedLabel(chat.updatedAt)}
+            </span>
             {isWorktree ? (
               <span className="workbench-project-row__worktree" title={workspace?.git?.repoRoot}>
                 {branch !== null ? `🌿 ${branch}` : '🌿 worktree'}

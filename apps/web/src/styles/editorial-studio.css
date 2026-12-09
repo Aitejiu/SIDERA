@@ -604,6 +604,9 @@
   color: var(--muted);
   font-size: 12px;
   font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .usage-kpi__value {
@@ -8702,6 +8705,12 @@
   background: var(--hover);
 }
 
+.workbench-archive-row .workbench-row-actions {
+  position: static;
+  transform: none;
+  flex: 0 0 auto;
+}
+
 .workbench-archive-row__confirm {
   display: inline-flex;
   align-items: center;
@@ -10479,6 +10488,7 @@
 .command-palette__search:focus-within,
 .composer-role-search:focus-within,
 .composer-model-search:focus-within,
+.composer-dir-popover__search:focus-within,
 .thread-find-bar:focus-within {
   border-color: var(--focus);
   box-shadow: 0 0 0 2px var(--focus-ring);
@@ -10488,6 +10498,8 @@
 .command-palette__search input:focus-visible,
 .composer-role-search input:focus-visible,
 .composer-model-search input:focus-visible,
+.composer-dir-popover__search input:focus-visible,
+.composer textarea:focus-visible,
 .thread-find-bar input:focus-visible {
   outline: none;
   box-shadow: none;
@@ -10624,6 +10636,7 @@
 .mount-to-agents {
   display: grid;
   gap: 6px;
+  margin-top: 8px;
   margin: 0;
   padding: 0;
   border: 0;
@@ -10692,11 +10705,28 @@
 
 .memory-items__quick-add {
   display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  align-items: end;
   gap: 8px;
   padding: 10px;
   border: 1px solid var(--line);
   border-radius: var(--radius-md);
   background: var(--surface-subtle);
+}
+
+.memory-items__wide,
+.memory-items__submit {
+  grid-column: 1 / -1;
+}
+
+.memory-items__submit {
+  justify-self: end;
+}
+
+@media (max-width: 560px) {
+  .memory-items__quick-add {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }
 
 .memory-items__list {
@@ -10780,6 +10810,7 @@
   gap: 7px;
   padding: 7px 10px;
   border-bottom: 1px solid var(--line);
+  background: color-mix(in srgb, var(--surface-subtle) 72%, transparent);
   color: var(--secondary);
   font-size: 12px;
 }
@@ -10847,6 +10878,7 @@
 .shell-command__output {
   margin: 0;
   padding: 10px;
+  overscroll-behavior: contain;
   max-height: 360px;
   overflow: auto;
   font-family: var(--font-mono);
@@ -10871,7 +10903,9 @@
 }
 
 .composer-ref-candidates {
-  grid-column: 1 / -1;
+  flex: 1 0 100%;
+  width: 100%;
+  overscroll-behavior: contain;
   display: flex;
   flex-direction: column;
   gap: 2px;
@@ -10947,4 +10981,22 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+
+/* UX-HANDY-FINAL-FIX: keep the draft-hero context pills readable on narrow screens */
+.chat-draft-hero__context .composer-pill__text {
+  max-width: 150px;
+}
+
+.chat-draft-hero__empty p {
+  text-wrap: balance;
+}
+
+
+.command-palette__mark {
+  padding: 0 2px;
+  border-radius: 3px;
+  background: color-mix(in srgb, var(--accent) 18%, transparent);
+  color: inherit;
 }

@@ -1492,7 +1492,7 @@
 /* ---------- NCS-M1 skills studio ---------- */
 .host-skills-filters {
   display: grid;
-  gap: 6px;
+  gap: 8px;
 }
 .host-skills-chips {
   display: flex;
@@ -2164,13 +2164,17 @@ button.used-by-agents-pill--empty:hover {
   background: transparent;
 }
 .runtime-model-list li {
-  display: flex;
-  flex-wrap: wrap;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
   align-items: center;
-  justify-content: space-between;
-  gap: 6px 12px;
+  gap: 12px;
   padding: 7px 10px;
   background: var(--surface);
+}
+.runtime-model-list__main {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
 }
 .runtime-model-list li + li {
   border-top: 1px solid var(--line);
