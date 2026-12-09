@@ -650,7 +650,11 @@ export function registerSkillImportRoutes(
     const body = bodyObject(request.body);
     assertKeys(body, ['directory', 'roleId']);
     const rawDirectory = stringValue(body.directory, 'directory');
-    if (!path.isAbsolute(rawDirectory) || rawDirectory === path.parse(rawDirectory).root) {
+    const resolved = path.resolve(rawDirectory);
+    if (
+      !path.isAbsolute(rawDirectory) ||
+      resolved === path.parse(resolved).root
+    ) {
       throw new CatalogModuleError(
         'invalid_request',
         "'directory' must be an absolute non-root directory path."
@@ -658,13 +662,20 @@ export function registerSkillImportRoutes(
     }
     let realDirectory: string;
     try {
-      const info = lstatSync(rawDirectory);
+      const info = lstatSync(resolved);
       if (!info.isDirectory() && !info.isSymbolicLink()) {
         throw new Error('not_directory');
       }
-      realDirectory = realpathSync(rawDirectory);
+      realDirectory = realpathSync(resolved);
+      if (realDirectory === path.parse(realDirectory).root) {
+        throw new CatalogModuleError(
+          'invalid_request',
+          "'directory' must be an absolute non-root directory path."
+        );
+      }
       if (!statSync(realDirectory).isDirectory()) throw new Error('not_directory');
-    } catch {
+    } catch (error) {
+      if (error instanceof CatalogModuleError) throw error;
       throw new CatalogModuleError(
         'invalid_request',
         "'directory' must be an existing directory."
@@ -682,7 +693,8 @@ export function registerSkillImportRoutes(
       const reason = error instanceof BadSkill ? error.reason : 'skill_package_invalid';
       throw new CatalogModuleError(
         'invalid_request',
-        `Skill directory cannot be imported (${reason}).`
+        `Skill directory cannot be imported (${reason}).`,
+        reason
       );
     }
 

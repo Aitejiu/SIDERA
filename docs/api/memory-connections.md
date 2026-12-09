@@ -4,7 +4,7 @@ This is the W09 A1 host surface for one pinned MCP memory engine. It is an ordin
 
 ## Engine pin
 
-The only preset engine is `@modelcontextprotocol/server-memory@2.1.1`, installed as a production dependency of `@sidera/server`. The host resolves its exact `dist/index.js`, verifies the package version, bin, Node `>=24`, and entry SHA256 `2171a2d4…`, and launches the array `[realpath(process.execPath), entry]`. It does not use `npx`, a shell, a global install, or a cross-repository path, and it does not import the engine.
+The only preset engine is `@modelcontextprotocol/server-memory@2.1.1`, installed as a production dependency of `@sidera/server`. The host resolves its exact `dist/index.js`, verifies the package version, bin, Node `>=24`, and entry SHA256 `2171a2d4…`, and launches the array `[realpath(process.execPath), entry]` for normal MCP sessions. It does not use `npx`, a shell, a global install, or a cross-repository path. Connection creation/verification and service startup do not spawn the engine process; the loopback item read/write routes import the already verified fixed engine's `KnowledgeGraphManager` on demand to reuse its graph schema and lock protocol.
 
 ## HTTP surface
 
@@ -83,7 +83,7 @@ The data root is the product's configured `dataDir`, not the project workspace, 
 <dataDir>/memory-connections/<resourceId>/memory.jsonl
 ```
 
-New connection directories are `0700`; the empty file is created with `wx` and mode `0600`. The engine owns the JSONL graph and its `<file>.lock`/`.lock.break` coordination. The host does not run a second lock or write graph content. The item routes use the engine's official `KnowledgeGraphManager` against that same file, so reads and mutations share the official schema and cross-process lock protocol.
+New connection directories are `0700`; the empty file is created with `wx` and mode `0600`. The engine owns the JSONL graph and its `<file>.lock`/`.lock.break` coordination. The host does not implement a second lock or alternate graph format. The item routes use the engine's official `KnowledgeGraphManager` against that same file, so reads and mutations share the official schema, permissions and cross-process lock protocol.
 
 The same `resourceRef` intentionally shares one file across roles/chats. A new resource UUID gets a new path. Archive and role unbinding never delete the file. The path is derived from the stable resource UUID and survives host restart; a missing/unsafe file is `data-unavailable`, not a reason to allocate a new path. This first stage does not provide import, restore, or permanent purge.
 

@@ -858,6 +858,19 @@ export function RuntimeWorkspacePane({
                                   {model.providerId} / {model.modelId}
                                 </span>
                               </span>
+                              <span className="runtime-model-list__badges">
+                                {model.isDefault ? (
+                                  <StatusBadge tone="complete">默认</StatusBadge>
+                                ) : null}
+                                {model.efforts?.length ? (
+                                  <span className="runtime-model-efforts">
+                                    推理 {model.efforts.join(' · ')}
+                                  </span>
+                                ) : null}
+                                {model.input?.includes('image') ? (
+                                  <StatusBadge tone="neutral">图像输入</StatusBadge>
+                                ) : null}
+                              </span>
                               {onCreateAgentForRuntime ? (
                                 <button
                                   type="button"
@@ -875,19 +888,6 @@ export function RuntimeWorkspacePane({
                                   新建智能体
                                 </button>
                               ) : null}
-                              <span className="runtime-model-list__badges">
-                                {model.isDefault ? (
-                                  <StatusBadge tone="complete">默认</StatusBadge>
-                                ) : null}
-                                {model.efforts?.length ? (
-                                  <span className="runtime-model-efforts">
-                                    推理 {model.efforts.join(' · ')}
-                                  </span>
-                                ) : null}
-                                {model.input?.includes('image') ? (
-                                  <StatusBadge tone="neutral">图像输入</StatusBadge>
-                                ) : null}
-                              </span>
                             </li>
                           ))}
                         </ul>

@@ -50,6 +50,7 @@ export function RoleSkillsTab({
   const [filter, setFilter] = useState<'all' | 'enabled'>('all');
   const [importOpen, setImportOpen] = useState(false);
   const [createOpen, setCreateOpen] = useState(false);
+  const [mountWarning, setMountWarning] = useState<string | null>(null);
   const [previewResource, setPreviewResource] = useState<ResourceSummary | null>(null);
 
   const resourcesCap = runtime?.capabilities.resources;
@@ -114,6 +115,15 @@ export function RoleSkillsTab({
       ) : inlineFallback ? (
         <div className="config-notice" role="status">
           <span>当前运行环境将自动以内联指令方式加载技能规范，挂载开关仍可正常使用。</span>
+        </div>
+      ) : null}
+
+      {mountWarning !== null ? (
+        <div className="config-notice config-notice--attention" role="alert">
+          <span>{mountWarning}</span>
+          <button type="button" className="quiet-button" onClick={() => setMountWarning(null)}>
+            关闭
+          </button>
         </div>
       ) : null}
 
@@ -259,12 +269,12 @@ export function RoleSkillsTab({
           defaultMountRoleIds={[role.roleId]}
           onRolesChanged={onRolesChanged}
           onClose={() => setCreateOpen(false)}
-          onCreated={(skill) => {
+          onCreated={(_skill, warning) => {
             setCreateOpen(false);
             onReloadResources?.();
             onRolesChanged?.();
             void chatApi.getRole(role.roleId).then(onRoleChanged).catch(() => undefined);
-            setPreviewResource(skill);
+            if (warning !== null && warning !== undefined) setMountWarning(warning);
           }}
         />
       ) : null}

@@ -1046,13 +1046,6 @@ export function McpServerDialog({
               />
             </>
           )}
-          {!editing && role === undefined && roles.length > 0 ? (
-            <MountToAgentsPicker
-              roles={roles}
-              selected={mountRoleIds}
-              onChange={setMountRoleIds}
-            />
-          ) : null}
         </div>
       ) : (
         <div className="config-form">
@@ -1107,6 +1100,13 @@ export function McpServerDialog({
         </div>
       )}
 
+          {!editing && role === undefined && roles.length > 0 ? (
+            <MountToAgentsPicker
+              roles={roles}
+              selected={mountRoleIds}
+              onChange={setMountRoleIds}
+            />
+          ) : null}
       {!editing && jsonPreview !== null && jsonPreview.length > 1 ? (
         <section className="mcp-json-preview" aria-label="已识别 MCP 服务">
           <header className="mcp-json-preview__header">

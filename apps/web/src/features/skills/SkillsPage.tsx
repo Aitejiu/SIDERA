@@ -111,6 +111,7 @@ export function SkillsPage({
   const [scope, setScope] = useState<'current' | 'archived'>(() => readSkillsUrlState().scope);
   const [createOpen, setCreateOpen] = useState(false);
   const [importOpen, setImportOpen] = useState(false);
+  const [mountWarning, setMountWarning] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [batchBusy, setBatchBusy] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
@@ -350,6 +351,15 @@ export function SkillsPage({
           </>
         }
       />
+
+      {mountWarning !== null ? (
+        <div className="config-notice config-notice--attention" role="alert">
+          <span>{mountWarning}</span>
+          <button type="button" className="quiet-button" onClick={() => setMountWarning(null)}>
+            关闭
+          </button>
+        </div>
+      ) : null}
 
       <div className="config-toolbar skills-toolbar" role="search">
         <label className="config-search">
@@ -626,10 +636,14 @@ export function SkillsPage({
         <SkillCreateDialog
           roles={roles}
           onClose={() => setCreateOpen(false)}
-          onCreated={(skill) => {
+          onCreated={(skill, warning) => {
             setCreateOpen(false);
             onChanged();
-            onOpenSkill(skill.resourceId);
+            if (warning !== null && warning !== undefined) {
+              setMountWarning(warning);
+            } else {
+              onOpenSkill(skill.resourceId);
+            }
           }}
         />
       ) : null}

@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
 
-import { cleanup, render, screen, waitFor, within } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -23,6 +23,8 @@ const api = vi.hoisted(() => ({
   getMemoryItems: vi.fn(),
   addMemoryItem: vi.fn(),
   deleteMemoryItem: vi.fn(),
+  listMemoryConnections: vi.fn(),
+  createMemoryConnection: vi.fn(),
   runtimeKindUsage: vi.fn()
 }));
 
@@ -38,7 +40,13 @@ const { SkillCreateDialog } = await import('../src/features/skills/SkillCreateDi
 const { HostSkillsImportDialog } = await import('../src/features/roles/HostSkillsImportDialog.js');
 const { McpServerDialog } = await import('../src/features/roles/McpServerDialog.js');
 const { MemoryItemsDialog } = await import('../src/features/connections/MemoryItemsDialog.js');
+const { mountResourceToRoles } = await import('../src/features/roles/MountToAgentsPicker.js');
+const { ApiError } = await import('../src/shared/api/client.js');
 const { RuntimeUsageDashboard } = await import('../src/features/runtimes/RuntimeUsageDashboard.js');
+const { MemoryConnectionsPanel } = await import('../src/features/connections/MemoryConnectionsPanel.js');
+const { SkillsPage } = await import('../src/features/skills/SkillsPage.js');
+const { RoleSkillsTab } = await import('../src/features/roles/RoleSkillsTab.js');
+const { clearAllDrafts } = await import('../src/app/objectDrafts.js');
 
 const ROLE_ID = '11111111-1111-4111-8111-111111111111';
 const ROLE: RoleSummary = {
@@ -119,6 +127,8 @@ beforeEach(() => {
   api.getMemoryItems.mockResolvedValue(EMPTY_ITEMS);
   api.addMemoryItem.mockResolvedValue(EMPTY_ITEMS);
   api.deleteMemoryItem.mockResolvedValue(EMPTY_ITEMS);
+  api.listMemoryConnections.mockResolvedValue([]);
+  api.createMemoryConnection.mockResolvedValue({ ...CONNECTION, status: 'incomplete' });
   api.runtimeKindUsage.mockResolvedValue({
     contractVersion: 'sidera.v1',
     runtimeId: '44444444-4444-4444-8444-444444444444',
@@ -152,6 +162,7 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   vi.clearAllMocks();
+  clearAllDrafts();
 });
 
 describe('UX-HANDY-2 skill creation and mount', () => {
@@ -196,7 +207,116 @@ describe('UX-HANDY-2 skill creation and mount', () => {
       resources: [{ resourceId: SKILL.resourceId, revision: 2 }]
     });
     expect(onRolesChanged).toHaveBeenCalled();
-    expect(onCreated).toHaveBeenCalledWith(SAVED_SKILL);
+    expect(onCreated).toHaveBeenCalledWith(SAVED_SKILL, null);
+  });
+});
+
+describe('UX-HANDY-2 skill source synchronization', () => {
+  it('backfills display name and description from a selected local SKILL.md', async () => {
+    const user = userEvent.setup();
+    render(
+      <SkillCreateDialog roles={[ROLE]} onClose={vi.fn()} onCreated={vi.fn()} />
+    );
+    await user.click(screen.getByRole('button', { name: '本地目录' }));
+    const file = new File(
+      ['---\nname: local-skill\ndescription: "来自本地目录"\n---\n\n# 本地技能\n'],
+      'SKILL.md',
+      { type: 'text/markdown' }
+    );
+    Object.defineProperty(file, 'webkitRelativePath', {
+      value: 'local-skill/SKILL.md'
+    });
+    fireEvent.change(screen.getByLabelText('选择 Skill 目录'), {
+      target: { files: [file] }
+    });
+    await waitFor(() =>
+      expect(screen.getByRole('textbox', { name: 'Skill 显示名称' })).toHaveValue(
+        'local-skill'
+      )
+    );
+    expect(screen.getByRole('textbox', { name: '技能说明' })).toHaveValue(
+      '来自本地目录'
+    );
+    expect(screen.getByRole('textbox', { name: '技能调用标识' })).toHaveValue(
+      'local-skill'
+    );
+  });
+
+  it('keeps pasted source body when editing the display name', async () => {
+    const user = userEvent.setup();
+    render(
+      <SkillCreateDialog roles={[ROLE]} onClose={vi.fn()} onCreated={vi.fn()} />
+    );
+    await user.click(
+      screen.getByRole('button', { name: '查看 / 编辑完整 SKILL.md 源码' })
+    );
+    const source = screen.getByLabelText('SKILL.md 草稿');
+    fireEvent.change(source, {
+      target: {
+        value:
+          '---\nname: pasted-skill\ndescription: "粘贴说明"\n---\n\n# 保留正文\n\n不要覆盖我\n'
+      }
+    });
+    const name = screen.getByRole('textbox', { name: 'Skill 显示名称' });
+    await user.clear(name);
+    await user.type(name, '改名后的技能');
+    await user.click(screen.getByRole('button', { name: '创建技能' }));
+    await waitFor(() => expect(api.saveSkillPackage).toHaveBeenCalledTimes(1));
+    const content = api.saveSkillPackage.mock.calls[0]?.[2].package.files[0].content as string;
+    expect(content).toContain('不要覆盖我');
+    expect(content).not.toContain('在这里写 Skill 指令。');
+  });
+});
+
+describe('UX-HANDY-2 skill mount warning banner', () => {
+  it('shows a page-level warning when a selected role mount fails', async () => {
+    const user = userEvent.setup();
+    api.updateRole.mockRejectedValue(new Error('role update failed'));
+    render(
+      <SkillsPage
+        resources={[]}
+        roles={[ROLE]}
+        loading={false}
+        error={null}
+        onRetry={vi.fn()}
+        onOpenSkill={vi.fn()}
+        onChanged={vi.fn()}
+      />
+    );
+    await user.click(screen.getByRole('button', { name: '新建技能' }));
+    await user.type(screen.getByRole('textbox', { name: 'Skill 显示名称' }), '挂载失败技能');
+    await user.click(screen.getByRole('button', { name: /开发助手/ }));
+    await user.click(screen.getByRole('button', { name: '创建技能' }));
+    expect(
+      await screen.findByRole('alert')
+    ).toHaveTextContent('资源已创建，但部分智能体未能挂载');
+  });
+});
+
+describe('UX-HANDY-2 role skill in-place creation', () => {
+  it('returns to the switch list without opening a second SKILL.md preview', async () => {
+    const user = userEvent.setup();
+    render(
+      <RoleSkillsTab
+        role={ROLE}
+        roles={[ROLE]}
+        resources={[]}
+        resourcesError={null}
+        onRoleChanged={vi.fn()}
+        onRolesChanged={vi.fn()}
+        setResourceEnabled={vi.fn()}
+      />
+    );
+    await user.click(screen.getByRole('button', { name: '新建技能' }));
+    await user.type(
+      screen.getByRole('textbox', { name: 'Skill 显示名称' }),
+      '无预览技能'
+    );
+    await user.click(screen.getByRole('button', { name: '创建技能' }));
+    await waitFor(() => expect(api.updateRole).toHaveBeenCalledTimes(1));
+    await waitFor(() =>
+      expect(screen.queryByRole('dialog', { name: '无预览技能' })).toBeNull()
+    );
   });
 });
 
@@ -223,6 +343,95 @@ describe('UX-HANDY-2 host skill import defaults and local directory', () => {
     expect(onImported).toHaveBeenCalledWith(
       expect.objectContaining({ counts: { created: 1, updated: 0, upToDate: 0 } })
     );
+  });
+});
+
+describe('UX-HANDY-2 mount retry and partial failure', () => {
+  it('retries once after a 409 with the latest role revision', async () => {
+    const latest = { ...ROLE, revision: 4 };
+    api.updateRole
+      .mockRejectedValueOnce(new ApiError(409, 'revision_conflict', 'stale'))
+      .mockResolvedValueOnce({ ...latest, resources: [{ resourceId: SKILL.resourceId, revision: 2 }] });
+    api.getRole.mockResolvedValue(latest);
+    const result = await mountResourceToRoles(
+      { resourceId: SKILL.resourceId, revision: 2 },
+      [ROLE_ID],
+      [ROLE]
+    );
+    expect(result.mounted).toBe(1);
+    expect(result.failures).toEqual([]);
+    expect(api.getRole).toHaveBeenCalledWith(ROLE_ID);
+    expect(api.updateRole).toHaveBeenLastCalledWith(ROLE_ID, 4, {
+      resources: [{ resourceId: SKILL.resourceId, revision: 2 }]
+    });
+  });
+
+  it('returns a partial failure summary without rolling back other mounts', async () => {
+    const second = {
+      ...ROLE,
+      roleId: '55555555-5555-4555-8555-555555555555',
+      name: '审查助手'
+    };
+    api.updateRole
+      .mockResolvedValueOnce({ ...ROLE, resources: [{ resourceId: SKILL.resourceId, revision: 2 }] })
+      .mockRejectedValueOnce(new ApiError(403, 'forbidden', 'no'));
+    const result = await mountResourceToRoles(
+      { resourceId: SKILL.resourceId, revision: 2 },
+      [ROLE_ID, second.roleId],
+      [ROLE, second]
+    );
+    expect(result.mounted).toBe(1);
+    expect(result.failures).toHaveLength(1);
+    expect(result.failures[0]?.name).toBe('审查助手');
+  });
+});
+
+describe('UX-HANDY-2 memory create mount gate', () => {
+  it('shows the partial-mount warning in the panel after a ready receipt', async () => {
+    const user = userEvent.setup();
+    api.listMemoryConnections.mockResolvedValue([]);
+    api.createMemoryConnection.mockResolvedValue(CONNECTION);
+    api.updateRole.mockRejectedValue(new Error('role update failed'));
+    render(
+      <MemoryConnectionsPanel
+        roles={[ROLE]}
+        rolesLoading={false}
+        rolesError={null}
+        onChanged={vi.fn()}
+      />
+    );
+    await user.click(await screen.findByRole('button', { name: '新建记忆连接' }));
+    const dialog = await screen.findByRole('dialog', { name: '新建记忆连接' });
+    await user.type(within(dialog).getByLabelText('名称'), '挂载失败记忆');
+    await user.click(within(dialog).getByRole('button', { name: /开发助手/ }));
+    await user.click(within(dialog).getByRole('button', { name: '创建连接' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      '资源已创建，但部分智能体未能挂载'
+    );
+  });
+
+  it('does not mount roles when the 201 receipt is not ready', async () => {
+    const user = userEvent.setup();
+    api.listMemoryConnections.mockResolvedValue([]);
+    api.createMemoryConnection.mockResolvedValue({
+      ...CONNECTION,
+      status: 'incomplete'
+    });
+    render(
+      <MemoryConnectionsPanel
+        roles={[ROLE]}
+        rolesLoading={false}
+        rolesError={null}
+        onChanged={vi.fn()}
+      />
+    );
+    await user.click(await screen.findByRole('button', { name: '新建记忆连接' }));
+    const dialog = await screen.findByRole('dialog', { name: '新建记忆连接' });
+    await user.type(within(dialog).getByLabelText('名称'), '未就绪记忆');
+    await user.click(within(dialog).getByRole('button', { name: /开发助手/ }));
+    await user.click(within(dialog).getByRole('button', { name: '创建连接' }));
+    await waitFor(() => expect(api.createMemoryConnection).toHaveBeenCalledTimes(1));
+    expect(api.updateRole).not.toHaveBeenCalled();
   });
 });
 

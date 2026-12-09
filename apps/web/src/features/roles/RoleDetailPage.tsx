@@ -72,6 +72,7 @@ interface RoleDetailPageProps {
   readonly onOpenConnections?: () => void;
   readonly onOpenMemoryConnections?: () => void;
   readonly onOpenSkills?: () => void;
+  readonly onRolesChanged?: () => void;
   readonly onObjectTitle: (title: string) => void;
   readonly launchError?: string | null;
   readonly onDismissLaunchError?: () => void;
@@ -188,6 +189,7 @@ function RoleDetailLoaded({
   onOpenConnections,
   onOpenMemoryConnections,
   onOpenSkills,
+  onRolesChanged,
   onObjectTitle,
   launchError = null,
   onDismissLaunchError,
@@ -482,6 +484,7 @@ function RoleDetailLoaded({
             onRoleChanged(next);
           }}
           {...(onOpenSkills === undefined ? {} : { onOpenSkillsPage: onOpenSkills })}
+          {...(onRolesChanged === undefined ? {} : { onRolesChanged })}
           setResourceEnabled={queue.setResourceEnabled}
         />
       ) : (

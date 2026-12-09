@@ -54,6 +54,20 @@ function textField(
   return value.trim();
 }
 
+function rawTextField(
+  value: unknown,
+  field: string,
+  maxLength: number
+): string {
+  if (typeof value !== 'string' || value.length === 0 || value.length > maxLength) {
+    throw new MemoryConnectionError(
+      'memory_connection_invalid',
+      `'${field}' must be a non-empty string of at most ${maxLength} characters.`
+    );
+  }
+  return value;
+}
+
 function revision(value: unknown): number {
   if (typeof value !== 'number' || !Number.isInteger(value) || value < 1) {
     throw new MemoryConnectionError('memory_connection_invalid', "'expectedRevision' must be a positive integer.");
@@ -141,11 +155,11 @@ export function registerMemoryConnectionRoutes(
     if (!assertLocalBoundary(request, reply)) return;
     const body = bodyObject(request.body);
     checkKeys(body, ['entityName', 'observation']);
-    const entityName = textField(body.entityName, 'entityName', 200);
+    const entityName = rawTextField(body.entityName, 'entityName', 65_536);
     const observation =
       body.observation === undefined
         ? undefined
-        : textField(body.observation, 'observation', 4_000);
+        : rawTextField(body.observation, 'observation', 65_536);
     return {
       data: await requireService(service).deleteItem(
         (request.params as { resourceId?: string }).resourceId ?? '',

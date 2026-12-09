@@ -357,6 +357,7 @@ export function MemoryConnectionsPanel({
   const [focusAfterLoad, setFocusAfterLoad] = useState(false);
   const [archiveReconciling, setArchiveReconciling] = useState(false);
   const [archiveNotice, setArchiveNotice] = useState<string | null>(null);
+  const [mountWarning, setMountWarning] = useState<string | null>(null);
   const loadRequest = useRef(0);
   const pendingCreate = usePendingMemoryCreate();
   const createTerminal = useMemoryCreateTerminal();
@@ -571,6 +572,18 @@ export function MemoryConnectionsPanel({
       {archiveNotice ? (
         <p className="config-muted-block" role="status">{archiveNotice}</p>
       ) : null}
+      {mountWarning !== null ? (
+        <div className="config-notice config-notice--attention" role="alert">
+          <span>{mountWarning}</span>
+          <button
+            type="button"
+            className="quiet-button"
+            onClick={() => setMountWarning(null)}
+          >
+            关闭
+          </button>
+        </div>
+      ) : null}
 
       {loading ? (
         <LoadingState label="正在读取记忆连接…" />
@@ -695,7 +708,10 @@ export function MemoryConnectionsPanel({
           reconciling={createReconciling}
           onReconcile={() => void reconcileCreate()}
           onClose={closeDialog}
-          onCreated={() => onChanged?.()}
+          onCreated={(warning) => {
+            if (warning !== null && warning !== undefined) setMountWarning(warning);
+            onChanged?.();
+          }}
           onRolesChanged={onRolesChanged}
           fallbackFocus={() => document.querySelector<HTMLElement>('[data-memory-action="create"]')}
         />
@@ -753,7 +769,7 @@ function CreateMemoryDialog({
   readonly reconciling: boolean;
   readonly onReconcile: () => void;
   readonly onClose: () => void;
-  readonly onCreated: () => void;
+  readonly onCreated: (mountWarning?: string | null) => void;
   readonly onRolesChanged?: () => void;
   readonly fallbackFocus: () => HTMLElement | null;
 }) {
@@ -774,7 +790,6 @@ function CreateMemoryDialog({
   const [owner, setOwner] = useState(initial?.owner ?? 'shared');
   const [mountRoleIds, setMountRoleIds] = useState<ReadonlySet<string>>(new Set());
   const [busy, setBusy] = useState(false);
-  const [mountError, setMountError] = useState<string | null>(null);
   const submitting = busy || pending?.phase === 'submitting';
   const unknown = pending?.phase === 'unknown';
   const failed = pending?.phase === 'failed';
@@ -813,24 +828,34 @@ function CreateMemoryDialog({
         markPendingMemoryCreateUnknown(started.requestId, INVALID_CREATE_RECEIPT_TEXT);
         return;
       }
-      const mountTargets =
-        draft.owner === 'shared' ? [...mountRoleIds] : [draft.owner];
-      if (mountTargets.length > 0) {
-        const mounted = await mountResourceToRoles(
-          {
-            resourceId: receipt.connectionId,
-            revision: receipt.resourceRef.revision
-          },
-          mountTargets,
-          roles ?? []
-        );
-        const warning = mountFailureMessage(mounted);
-        if (warning !== null) setMountError(warning);
-        onRolesChanged?.();
-      }
+      // Settle the authoritative 201 first so any post-create mount warning can
+      // never turn a successful connection into the unknown-creation state.
       writeMemoryCreateTerminal({ requestId: started.requestId, summary: receipt });
       settlePendingMemoryCreate(started.requestId);
-      onCreated();
+      let warning: string | null = null;
+      if (receipt.status === 'ready') {
+        const mountTargets =
+          draft.owner === 'shared' ? [...mountRoleIds] : [draft.owner];
+        if (mountTargets.length > 0) {
+          try {
+            const mounted = await mountResourceToRoles(
+              {
+                resourceId: receipt.connectionId,
+                revision: receipt.resourceRef.revision
+              },
+              mountTargets,
+              roles ?? []
+            );
+            warning = mountFailureMessage(mounted);
+            onRolesChanged?.();
+          } catch (mountFailure) {
+            warning = `记忆已创建，但智能体挂载未完成：${
+              mountFailure instanceof Error ? mountFailure.message : String(mountFailure)
+            }。可稍后在智能体中重新挂载。`;
+          }
+        }
+      }
+      onCreated(warning);
     } catch (createError) {
       if (isPrecommitCreateFailure(createError)) {
         markPendingMemoryCreateFailed(started.requestId, createError.message);
@@ -969,7 +994,6 @@ function CreateMemoryDialog({
         ) : failed ? (
           <p className="config-muted-block">上次提交未通过校验；原输入已保留，可修改后重试。</p>
         ) : null}
-        {mountError ? <p className="form-error" role="alert">{mountError}</p> : null}
         {displayError ? <p className="form-error" role="alert">{displayError}</p> : null}
       </div>
     </Dialog>

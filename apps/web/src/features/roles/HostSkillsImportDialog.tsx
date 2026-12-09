@@ -209,15 +209,18 @@ export function HostSkillsImportDialog({
         directory: picked.path,
         ...(roleId === undefined ? {} : { roleId })
       });
+      if (!mounted.current) return;
       onImported(result);
     } catch (directoryError) {
-      setImportError(
-        `导入技能目录失败：${
-          directoryError instanceof Error ? directoryError.message : String(directoryError)
-        }`
-      );
+      if (mounted.current) {
+        setImportError(
+          `导入技能目录失败：${
+            directoryError instanceof Error ? directoryError.message : String(directoryError)
+          }`
+        );
+      }
     } finally {
-      setDirectoryBusy(false);
+      if (mounted.current) setDirectoryBusy(false);
     }
   };
 
@@ -283,15 +286,20 @@ export function HostSkillsImportDialog({
           ? '扫描本机已有技能目录，默认不勾选；确认后一次导入或更新选中的技能。'
           : '勾选要导入并直接挂载给当前智能体的技能。默认不勾选，避免一次挂载过多技能。'
       }
-      onClose={busy ? () => undefined : onClose}
-      busy={busy}
+      onClose={busy || directoryBusy ? () => undefined : onClose}
+      busy={busy || directoryBusy}
       className="host-skills-dialog"
       footer={
         <>
           <span className="config-subline" role="status">
             已选 {selected.size} 个
           </span>
-          <button type="button" className="quiet-button" onClick={onClose} disabled={busy}>
+          <button
+            type="button"
+            className="quiet-button"
+            onClick={onClose}
+            disabled={busy || directoryBusy}
+          >
             取消
           </button>
           <button

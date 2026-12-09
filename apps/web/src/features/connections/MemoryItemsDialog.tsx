@@ -9,6 +9,7 @@ import type {
 import { chatApi } from '../../shared/api/client.js';
 import { Dialog } from '../../shared/ui/Dialog.js';
 import { ErrorNotice, LoadingState, StatusBadge } from '../config/layout.js';
+import { isComposingKey } from '../../shared/ui/imeGuard.js';
 
 interface MemoryItemsDialogProps {
   readonly connection: MemoryConnectionSummary;
@@ -58,6 +59,7 @@ export function MemoryItemsDialog({
     void load();
   }, [load]);
 
+  const readOnly = connection.archived || items?.archived === true;
   const query = search.trim().toLocaleLowerCase();
   const visibleEntities = useMemo(
     () => (items?.entities ?? []).filter((entity) => entityMatches(entity, query)),
@@ -141,10 +143,16 @@ export function MemoryItemsDialog({
       }
     >
       <div className="config-form memory-items">
-        {connection.archived ? (
+        {readOnly ? (
           <p className="config-muted-block">该连接已归档，只能查看，不能新增或删除记忆。</p>
         ) : (
-          <div className="memory-items__quick-add">
+          <form
+            className="memory-items__quick-add"
+            onSubmit={(event) => {
+              event.preventDefault();
+              void add();
+            }}
+          >
             <label className="field">
               <span>主题</span>
               <input
@@ -168,6 +176,16 @@ export function MemoryItemsDialog({
               <textarea
                 value={observation}
                 onChange={(event) => setObservation(event.target.value)}
+                onKeyDown={(event) => {
+                  if (
+                    event.key === 'Enter' &&
+                    !event.shiftKey &&
+                    !isComposingKey(event)
+                  ) {
+                    event.preventDefault();
+                    void add();
+                  }
+                }}
                 rows={3}
                 maxLength={4_000}
                 placeholder="例如：始终使用中文回复，测试统一使用 vitest"
@@ -175,15 +193,14 @@ export function MemoryItemsDialog({
               />
             </label>
             <button
-              type="button"
+              type="submit"
               className="primary-button"
               disabled={busy || entityName.trim() === '' || observation.trim() === ''}
-              onClick={() => void add()}
             >
               <Plus size={14} aria-hidden="true" />
               添加记忆
             </button>
-          </div>
+          </form>
         )}
 
         <label className="config-search">
@@ -216,7 +233,7 @@ export function MemoryItemsDialog({
                   </span>
                   <strong>{entity.name}</strong>
                   <StatusBadge tone="neutral">{entity.entityType}</StatusBadge>
-                  {connection.archived ? null : (
+                  {readOnly ? null : (
                     <button
                       type="button"
                       className="quiet-button"
@@ -233,7 +250,7 @@ export function MemoryItemsDialog({
                   {entity.observations.map((value) => (
                     <li key={value}>
                       <span>{value}</span>
-                      {connection.archived ? null : (
+                      {readOnly ? null : (
                         <button
                           type="button"
                           className="icon-button"

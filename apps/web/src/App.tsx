@@ -2421,6 +2421,7 @@ export function App() {
             onOpenConnections={handleOpenConnections}
             onOpenMemoryConnections={handleOpenMemoryConnections}
             onOpenSkills={handleOpenSkills}
+            onRolesChanged={handleRolesChanged}
             onObjectTitle={renameRoleTitle}
             launchError={roleLaunchError?.roleId === roleId ? roleLaunchError.message : null}
             onDismissLaunchError={() => setRoleLaunchError(null)}

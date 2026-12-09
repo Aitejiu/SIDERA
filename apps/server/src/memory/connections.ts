@@ -1,5 +1,15 @@
-import { mkdirSync, openSync, closeSync, lstatSync, realpathSync, accessSync, constants as fsConstants } from 'node:fs';
+import {
+  mkdirSync,
+  openSync,
+  closeSync,
+  existsSync,
+  lstatSync,
+  realpathSync,
+  accessSync,
+  constants as fsConstants
+} from 'node:fs';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 
 import {
   MANAGED_MEMORY_PRESET,
@@ -76,14 +86,6 @@ interface KnowledgeGraphLike {
 
 type KnowledgeGraphConstructor = new (memoryFilePath: string) => KnowledgeGraphLike;
 
-async function knowledgeGraphManager(filePath: string): Promise<KnowledgeGraphLike> {
-  // The pinned engine intentionally ships executable JS without type declarations.
-  // @ts-expect-error -- @modelcontextprotocol/server-memory has no .d.ts export.
-  const module = (await import('@modelcontextprotocol/server-memory/dist/index.js')) as {
-    readonly KnowledgeGraphManager: KnowledgeGraphConstructor;
-  };
-  return new module.KnowledgeGraphManager(filePath);
-}
 
 export interface MemoryConnectionSummary {
   readonly connectionId: string;
@@ -171,6 +173,31 @@ export class MemoryConnectionService {
       if (error instanceof MemoryConnectionError) throw error;
       throw new MemoryConnectionError('memory_engine_unavailable', 'The pinned memory engine is unavailable.');
     }
+  }
+
+  async #knowledgeGraphManager(filePath: string): Promise<KnowledgeGraphLike> {
+    const engine = this.#engine();
+    let module: { readonly KnowledgeGraphManager: KnowledgeGraphConstructor };
+    if (existsSync(engine.entryPath)) {
+      try {
+        module = (await import(pathToFileURL(engine.entryPath).href)) as {
+          readonly KnowledgeGraphManager: KnowledgeGraphConstructor;
+        };
+      } catch {
+        throw new MemoryConnectionError(
+          'memory_engine_unavailable',
+          'The pinned memory engine could not be loaded.'
+        );
+      }
+    } else {
+      // The test seam may inject a synthetic entry path; fall back to the
+      // installed package only when that path is absent.
+      // @ts-expect-error -- @modelcontextprotocol/server-memory has no .d.ts export.
+      module = (await import('@modelcontextprotocol/server-memory/dist/index.js')) as {
+        readonly KnowledgeGraphManager: KnowledgeGraphConstructor;
+      };
+    }
+    return new module.KnowledgeGraphManager(filePath);
   }
 
   #ensureRoot(): void {
@@ -379,7 +406,7 @@ export class MemoryConnectionService {
         'The managed memory data file is missing or unsafe.'
       );
     }
-    const manager = await knowledgeGraphManager(fileFor(this.#root, resourceId));
+    const manager = await this.#knowledgeGraphManager(fileFor(this.#root, resourceId));
     const graph = await manager.loadGraph();
     return {
       connectionId: resourceId,
@@ -415,7 +442,7 @@ export class MemoryConnectionService {
         'The managed memory data file is missing or unsafe.'
       );
     }
-    const manager = await knowledgeGraphManager(fileFor(this.#root, resourceId));
+    const manager = await this.#knowledgeGraphManager(fileFor(this.#root, resourceId));
     const entityType = input.entityType?.trim() || '偏好与记忆';
     await manager.createEntities([
       {
@@ -447,7 +474,7 @@ export class MemoryConnectionService {
         'The managed memory data file is missing or unsafe.'
       );
     }
-    const manager = await knowledgeGraphManager(fileFor(this.#root, resourceId));
+    const manager = await this.#knowledgeGraphManager(fileFor(this.#root, resourceId));
     if (input.observation === undefined) {
       await manager.deleteEntities([input.entityName]);
     } else {

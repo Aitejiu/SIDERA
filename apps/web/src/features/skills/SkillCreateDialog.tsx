@@ -14,9 +14,7 @@ import {
 import { clearDraft, draftKey, writeDraft } from '../../app/objectDrafts.js';
 import {
   formatBytes,
-  normalizePackageFiles,
   readDirectorySelection,
-  templateSkillMd,
   type DraftPackageFile
 } from './packageFiles.js';
 
@@ -25,7 +23,10 @@ interface SkillCreateDialogProps {
   readonly defaultMountRoleIds?: readonly string[];
   readonly onRolesChanged?: () => void;
   readonly onClose: () => void;
-  readonly onCreated: (skill: ResourceSummary) => void;
+  readonly onCreated: (
+    skill: ResourceSummary,
+    mountWarning?: string | null
+  ) => void;
 }
 
 type SourceMode = 'manual' | 'directory';
@@ -61,19 +62,41 @@ function composeSkillMd(slug: string, description: string, body: string): string
   )}\n---\n\n${body.trim() || '在这里写 Skill 指令。'}\n`;
 }
 
-function frontmatterFields(content: string): { name?: string; description?: string } {
-  const match = /^---\r?\n([\s\S]*?)\r?\n---/.exec(content);
-  if (match === null) return {};
-  const raw = match[1] ?? '';
-  const name = /^name:\s*(.+)$/m.exec(raw)?.[1]?.trim();
-  const descriptionRaw = /^description:\s*(.+)$/m.exec(raw)?.[1]?.trim();
-  let description = descriptionRaw;
-  if (descriptionRaw?.startsWith('"')) {
-    try { description = JSON.parse(descriptionRaw) as string; } catch { /* keep raw */ }
+function unquoteSkillValue(raw: string | undefined): string | undefined {
+  if (raw === undefined) return undefined;
+  const value = raw.trim();
+  if (value.startsWith('"') && value.endsWith('"')) {
+    try { return JSON.parse(value) as string; } catch { return value.slice(1, -1); }
   }
+  if (value.startsWith("'") && value.endsWith("'")) return value.slice(1, -1);
+  return value;
+}
+
+function normalizeSkillSlug(value: string): string {
+  const trimmed = value.trim();
+  if (/^[a-z0-9]+(?:-[a-z0-9]+)*(?:::[a-z0-9]+(?:-[a-z0-9]+)*)*$/.test(trimmed)) {
+    return trimmed;
+  }
+  return slugFromName(trimmed);
+}
+
+function parseSkillMarkdown(raw: string): {
+  readonly name?: string;
+  readonly description?: string;
+  readonly slug?: string;
+  readonly body: string;
+} {
+  const match = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n)?/.exec(raw);
+  if (match === null) return { body: raw };
+  const frontmatter = match[1] ?? '';
+  const name = unquoteSkillValue(/^name:\s*(.+)$/m.exec(frontmatter)?.[1]);
+  const description = unquoteSkillValue(
+    /^description:\s*(.+)$/m.exec(frontmatter)?.[1]
+  );
   return {
-    ...(name === undefined ? {} : { name }),
-    ...(description === undefined ? {} : { description })
+    ...(name === undefined ? {} : { name, slug: normalizeSkillSlug(name) }),
+    ...(description === undefined ? {} : { description }),
+    body: raw.slice(match[0].length)
   };
 }
 
@@ -99,13 +122,11 @@ export function SkillCreateDialog({
   const [manualContent, setManualContent] = useState(() =>
     composeSkillMd('custom-skill', '', '在这里写 Skill 指令。')
   );
-  const manualEdited = useRef(false);
   const [directoryFiles, setDirectoryFiles] = useState<readonly DraftPackageFile[]>([]);
   const [directoryBusy, setDirectoryBusy] = useState(false);
   const [importError, setImportError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [mountWarning, setMountWarning] = useState<string | null>(null);
   const [created, setCreated] = useState<ResourceSummary | null>(null);
   const [createdFiles, setCreatedFiles] = useState<readonly DraftPackageFile[]>([]);
   const [retryRevision, setRetryRevision] = useState<number | undefined>(undefined);
@@ -117,23 +138,23 @@ export function SkillCreateDialog({
     try {
       const next = await readDirectorySelection(files);
       setDirectoryFiles(next);
+      const root = next.find((file) => file.path === 'SKILL.md');
+      if (root !== undefined && root.encoding === 'utf8') {
+        const parsed = parseSkillMarkdown(root.content);
+        if (displayName.trim() === '' && parsed.name !== undefined) {
+          setDisplayName(parsed.name);
+        }
+        if (!slugEdited && parsed.slug !== undefined) setSlug(parsed.slug);
+        if (description.trim() === '' && parsed.description !== undefined) {
+          setDescription(parsed.description);
+        }
+      }
     } catch (readError) {
       setDirectoryFiles([]);
       setImportError(`读取目录失败：${errorMessage(readError)}`);
     }
   };
 
-  const syncSource = (next: {
-    readonly displayName?: string;
-    readonly slug?: string;
-    readonly description?: string;
-    readonly body?: string;
-  }) => {
-    const nextSlug = next.slug ?? slug;
-    const nextDescription = next.description ?? description;
-    const nextBody = next.body ?? body;
-    setManualContent(composeSkillMd(nextSlug, nextDescription, nextBody));
-  };
 
   const importFromDirectory = async () => {
     if (directoryBusy) return;
@@ -152,15 +173,7 @@ export function SkillCreateDialog({
       });
       const imported = result.imported[0];
       if (imported !== undefined) {
-        if (ownershipKind === 'shared' && mountRoleIds.size > 0) {
-          await mountResourceToRoles(
-            { resourceId: imported.resourceId, revision: imported.revision },
-            [...mountRoleIds],
-            roles
-          );
-        }
-        onRolesChanged?.();
-        onCreated(imported);
+        await finishWithMount(imported);
       }
     } catch (importFailure) {
       setImportError(`导入技能目录失败：${errorMessage(importFailure)}`);
@@ -202,6 +215,30 @@ export function SkillCreateDialog({
     return updated;
   };
 
+  const finishWithMount = async (saved: ResourceSummary) => {
+    let warning: string | null = null;
+    const targets =
+      saved.ownership?.kind === 'role'
+        ? [saved.ownership.roleId]
+        : [...mountRoleIds];
+    if (targets.length > 0) {
+      try {
+        const mounted = await mountResourceToRoles(
+          { resourceId: saved.resourceId, revision: saved.revision },
+          targets,
+          roles
+        );
+        warning = mountFailureMessage(mounted);
+        onRolesChanged?.();
+      } catch (mountFailure) {
+        warning = `技能已创建，但部分智能体未能挂载：${
+          errorMessage(mountFailure)
+        }。可稍后在智能体中重新勾选。`;
+      }
+    }
+    onCreated(saved, warning);
+  };
+
   const submit = async () => {
     if (busy) return;
     if (created !== null) {
@@ -211,7 +248,7 @@ export function SkillCreateDialog({
       try {
         const updated = await savePackage(attempted, createdFiles);
         clearDraft(draftKey('skill', updated.resourceId, 'package'));
-        onCreated(updated);
+        await finishWithMount(updated);
       } catch (saveError) {
         if (retryRevision !== undefined) {
           setCreated(attempted);
@@ -252,21 +289,7 @@ export function SkillCreateDialog({
       try {
         const updated = await savePackage(summary, files);
         clearDraft(draftKey('skill', updated.resourceId, 'package'));
-        const mountTargets =
-          ownership.kind === 'role'
-            ? [ownership.roleId]
-            : [...mountRoleIds];
-        if (mountTargets.length > 0) {
-          const mounted = await mountResourceToRoles(
-            { resourceId: updated.resourceId, revision: updated.revision },
-            mountTargets,
-            roles
-          );
-          onRolesChanged?.();
-          const warning = mountFailureMessage(mounted);
-          if (warning !== null) setMountWarning(warning);
-        }
-        onCreated(updated);
+        await finishWithMount(updated);
       } catch (saveError) {
         rememberDraft(summary, files, errorMessage(saveError));
         setError(errorMessage(saveError));
@@ -465,18 +488,18 @@ export function SkillCreateDialog({
                     className="skills-create-manual"
                     value={manualContent}
                     onChange={(event) => {
-                      manualEdited.current = true;
                       const next = event.target.value;
                       setManualContent(next);
-                      const fields = frontmatterFields(next);
-                      if (displayName.trim() === '' && fields.name !== undefined) {
-                        setDisplayName(fields.name);
+                      const parsed = parseSkillMarkdown(next);
+                      setBody(parsed.body);
+                      if (displayName.trim() === '' && parsed.name !== undefined) {
+                        setDisplayName(parsed.name);
                       }
-                      if (!slugEdited && fields.name !== undefined) {
-                        setSlug(fields.name);
+                      if (!slugEdited && parsed.slug !== undefined) {
+                        setSlug(parsed.slug);
                       }
-                      if (description.trim() === '' && fields.description !== undefined) {
-                        setDescription(fields.description);
+                      if (description.trim() === '' && parsed.description !== undefined) {
+                        setDescription(parsed.description);
                       }
                     }}
                     rows={12}
@@ -535,7 +558,6 @@ export function SkillCreateDialog({
             <Info size={13} aria-hidden="true" />
             仅导入你选定的本地技能文件，不会联网下载或自动执行脚本。
           </p>
-          {mountWarning ? <p className="form-error" role="alert">{mountWarning}</p> : null}
           {error ? <p className="form-error" role="alert">{error}</p> : null}
         </div>
       ) : (

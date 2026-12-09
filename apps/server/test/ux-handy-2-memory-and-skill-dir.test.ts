@@ -4,6 +4,9 @@ import path from 'node:path';
 
 import { afterEach, describe, expect, it } from 'vitest';
 
+// @ts-expect-error -- pinned engine ships no declaration file.
+import { KnowledgeGraphManager } from '@modelcontextprotocol/server-memory/dist/index.js';
+
 import { createSideraApp, type SideraApp } from '../src/app.js';
 
 const tempDirs: string[] = [];
@@ -151,6 +154,63 @@ describe('UX-HANDY-2 managed memory items', () => {
     expect(rejected.json().error).toBe('memory_connection_archived');
   });
 
+  it('deletes raw MCP observations with whitespace and long content, and rejects archived deletes', async () => {
+    const app = await createApp();
+    const connectionId = await createMemory(app);
+    const file = path.join(
+      path.dirname(app.database.filePath),
+      'memory-connections',
+      connectionId,
+      'memory.jsonl'
+    );
+    const manager = new KnowledgeGraphManager(file);
+    const long = '长'.repeat(4_100);
+    await manager.createEntities([
+      {
+        name: '原始观察',
+        entityType: '偏好与记忆',
+        observations: ['  带首尾空白\n', long]
+      }
+    ]);
+
+    const deletedWhitespace = await app.app.inject({
+      method: 'POST',
+      url: `/api/memory-connections/${connectionId}/items/delete`,
+      headers: { 'content-type': 'application/json' },
+      payload: { entityName: '原始观察', observation: '  带首尾空白\n' }
+    });
+    expect(deletedWhitespace.statusCode).toBe(200);
+    expect(deletedWhitespace.json().data.entities[0].observations).toEqual([long]);
+
+    const deletedLong = await app.app.inject({
+      method: 'POST',
+      url: `/api/memory-connections/${connectionId}/items/delete`,
+      headers: { 'content-type': 'application/json' },
+      payload: { entityName: '原始观察', observation: long }
+    });
+    expect(deletedLong.statusCode).toBe(200);
+    expect(deletedLong.json().data.entities).toEqual([]);
+
+    const read = await app.app.inject({
+      method: 'GET',
+      url: `/api/memory-connections/${connectionId}`
+    });
+    await app.app.inject({
+      method: 'POST',
+      url: `/api/memory-connections/${connectionId}/archive`,
+      headers: { 'content-type': 'application/json' },
+      payload: { expectedRevision: read.json().data.resourceRef.revision }
+    });
+    const archivedDelete = await app.app.inject({
+      method: 'POST',
+      url: `/api/memory-connections/${connectionId}/items/delete`,
+      headers: { 'content-type': 'application/json' },
+      payload: { entityName: '原始观察' }
+    });
+    expect(archivedDelete.statusCode).toBe(409);
+    expect(archivedDelete.json().error).toBe('memory_connection_archived');
+  });
+
   it('validates item bodies and unknown connections', async () => {
     const app = await createApp();
     const connectionId = await createMemory(app);
@@ -216,8 +276,14 @@ describe('UX-HANDY-2 local skill directory import', () => {
     const outside = tempDir('ux-handy-2-skill-outside-');
     symlinkSync(outside, path.join(directory, 'escape'));
 
+    const rootLink = path.join(tempDir('ux-handy-2-root-link-parent-'), 'root-link');
+    symlinkSync('/', rootLink);
     for (const payload of [
       { directory: '/' },
+      { directory: '/.' },
+      { directory: '//' },
+      { directory: '/tmp/..' },
+      { directory: rootLink },
       { directory: path.join(directory, 'SKILL.md') },
       { directory, unknown: true }
     ]) {
@@ -237,5 +303,6 @@ describe('UX-HANDY-2 local skill directory import', () => {
     });
     expect(symlinkResponse.statusCode).toBe(400);
     expect(symlinkResponse.json().error).toBe('invalid_request');
+    expect(symlinkResponse.json().reasonCode).toBe('symlink_inside_skill_not_allowed');
   });
 });
