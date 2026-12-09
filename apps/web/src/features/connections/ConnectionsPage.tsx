@@ -465,6 +465,7 @@ export function ConnectionsPage({
                     </span>
                   </div>
                   <div className="credential-status">
+                    <span className="credential-version-badge tabular-nums">V{credential.version}</span>
                     <StatusBadge tone={credentialTone(credential.status)}>
                       {credentialStatusLabel(credential)}
                     </StatusBadge>

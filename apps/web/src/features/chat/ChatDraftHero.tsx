@@ -233,10 +233,6 @@ export function ChatDraftHero({
           controller.signal
         );
         if (controller.signal.aborted || seq !== mentionSeqRef.current) return;
-        if (root.status !== 'ready') {
-          setMentionCandidates([]);
-          return;
-        }
         const map = new Map<string, readonly typeof root.entries[number][]>();
         map.set('', root.entries);
         const subdirs = root.entries
@@ -253,11 +249,7 @@ export function ChatDraftHero({
         if (controller.signal.aborted || seq !== mentionSeqRef.current) return;
         settled.forEach((result, index) => {
           const dir = subdirs[index];
-          if (
-            dir !== undefined &&
-            result.status === 'fulfilled' &&
-            result.value.status === 'ready'
-          ) {
+          if (dir !== undefined && result.status === 'fulfilled') {
             map.set(dir.path, result.value.entries);
           }
         });
@@ -409,15 +401,17 @@ export function ChatDraftHero({
           model.providerId === effectiveModel.providerId &&
           model.modelId === effectiveModel.modelId
       );
+  const executionCapability = selectedRuntime?.capabilities.execution;
   const imageInputUnsupported =
-    selectedRuntime?.capabilities.execution?.constraints?.images === false ||
+    (executionCapability?.status === 'supported' &&
+      executionCapability.constraints?.images !== true) ||
     (nativeModel?.input !== undefined && !nativeModel.input.includes('image'));
   const hasImageAttachment = draftAttachments.some((attachment) =>
     attachment.contentType.startsWith('image/')
   );
   const imageBlockReason =
     hasImageAttachment && imageInputUnsupported
-      ? '当前所选模型不支持图片输入，请先移除图片附件或切换到支持视觉的模型后再发送。'
+      ? '当前所选运行时或模型不支持图片输入，请先移除图片附件或切换到支持视觉的运行时/模型后再发送。'
       : null;
 
   const filteredRoles = useMemo(() => {
@@ -741,7 +735,7 @@ export function ChatDraftHero({
     }
     const draft = loadChatDraft(NEW_CHAT_DRAFT_KEY);
     const attachments = draft.attachments;
-    const titleSource = draft.text.trim() !== '' ? draft.text : text;
+    const titleSource = firstInstructionTitleSource(draft.text) !== '' ? draft.text : text;
     const title = deriveInitialTitle(titleSource, attachments, selectedRole.name);
     setSending(true);
     setSendError(null);
@@ -1162,7 +1156,7 @@ export function ChatDraftHero({
           sending={sending}
           stopping={false}
           running={false}
-          disabled={selectedRole === undefined || imageBlockReason !== null}
+          disabled={selectedRole === undefined}
           error={sendError}
           blockedReason={imageBlockReason}
           roleName={selectedRole?.name ?? '这个角色'}

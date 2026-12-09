@@ -135,6 +135,28 @@ function staticSessionCapabilitiesForInstallation(
   return installedSessionCapabilities(STATIC_OAR_RUNTIMES[kind], available);
 }
 
+function refreshHistoricalPlanCapability(
+  installation: RuntimeInstallation
+): RuntimeInstallation {
+  if (installation.kind !== 'opencode' && installation.kind !== 'pi') return installation;
+  const current = installation.capabilities.permissionModes;
+  if (current?.status !== 'supported') return installation;
+  const modes = current.constraints.supportedModes;
+  if (Array.isArray(modes) && modes.includes('plan')) return installation;
+  const staticCaps = staticSessionCapabilitiesForInstallation(
+    installation.kind,
+    installation.executablePath,
+    installation.version
+  );
+  return {
+    ...installation,
+    capabilities: {
+      ...installation.capabilities,
+      permissionModes: permissionModesForOar(installation.kind, staticCaps)
+    }
+  };
+}
+
 /**
  * Smoothly upgrades persisted OAR-1 installation rows carrying the transitional
  * `oar_session_pending_cutover` marker to truthful OAR-2 capabilities using the
@@ -153,9 +175,11 @@ export function upgradeTransitionalOarCapabilities(
       installation.kind,
       installation.capabilities
     );
-    return normalized === installation.capabilities
-      ? installation
-      : { ...installation, capabilities: normalized };
+    return refreshHistoricalPlanCapability(
+      normalized === installation.capabilities
+        ? installation
+        : { ...installation, capabilities: normalized }
+    );
   }
   if (!isOarRuntimeKind(installation.kind) && installation.kind !== 'cursor') {
     return installation;
@@ -182,7 +206,7 @@ export function upgradeTransitionalOarCapabilities(
     versionFailure,
     false
   );
-  return {
+  return refreshHistoricalPlanCapability({
     ...installation,
     capabilities: {
       ...upgraded,
@@ -190,7 +214,7 @@ export function upgradeTransitionalOarCapabilities(
         ? {}
         : { interactiveTerminal: installation.capabilities.interactiveTerminal })
     }
-  };
+  });
 }
 
 export const BUILDER_READONLY_KINDS: ReadonlySet<string> = new Set([
@@ -461,7 +485,7 @@ export function permissionModesForOar(
   } else if (kind === 'opencode') {
     supportedModes = [
       'full-access',
-      ...(refused.launchArgs === undefined ? (['plan'] as const) : [])
+      ...(refused.env === undefined ? (['plan'] as const) : [])
     ];
   } else if (kind === 'antigravity' || kind === 'pi') {
     supportedModes = [

@@ -189,7 +189,8 @@ export function registerChatWorkspaceRoutes(
           data: await readAuthorizedDirectoryTree(
             query.directory,
             (query.path ?? '') as string,
-            authorizedRoots
+            authorizedRoots,
+            { requireAuthorizedRoot: true }
           )
         };
       } catch (error) {

@@ -618,7 +618,7 @@ describe('RoleSkillsTab host import and switches', () => {
 });
 
 describe('McpServerDialog form/JSON duality', () => {
-  it('still switches to JSON with an incomplete HTTP form and seeds a paste skeleton', async () => {
+  it('still switches to JSON with an incomplete HTTP form and keeps the placeholder', async () => {
     const user = userEvent.setup();
     render(
       <McpServerDialog
@@ -634,9 +634,9 @@ describe('McpServerDialog form/JSON duality', () => {
       'aria-selected',
       'true'
     );
-    expect(screen.getByRole('textbox', { name: 'MCP JSON 配置' })).toHaveValue(
-      '{\n  "mcpServers": {}\n}'
-    );
+    const editor = screen.getByRole('textbox', { name: 'MCP JSON 配置' });
+    expect(editor).toHaveValue('');
+    expect(editor).toHaveAttribute('placeholder', expect.stringContaining('"mcpServers"'));
   });
 
   it('persists a renamed existing MCP before saving the new definition revision', async () => {
@@ -845,8 +845,8 @@ describe('McpServerDialog form/JSON duality', () => {
       />
     );
     await user.click(screen.getByRole('tab', { name: 'JSON 配置' }));
-    await waitFor(() => expect(api.formatMcpJson).toHaveBeenCalled());
     const editor = screen.getByRole('textbox', { name: 'MCP JSON 配置' });
+    expect(editor).toHaveValue('');
     fireEvent.change(editor, {
       target: {
         value:

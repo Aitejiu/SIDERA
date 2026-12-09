@@ -1294,8 +1294,8 @@ describe('CHAT-UX-FIX regressions', () => {
     const flow = render(<MermaidBlock source={'flowchart TD\nA[开始] --> B[完成]'} />);
     const flowSvg = flow.container.querySelector('.mermaid-svg') as SVGElement;
     expect(flowSvg).toHaveStyle('max-width: 360px');
-    expect(flowSvg).toHaveAttribute('viewBox', '0 0 360 212');
-    expect(flowSvg.querySelector('rect')).toHaveAttribute('y', '20');
+    expect(flowSvg).toHaveAttribute('viewBox', '0 0 360 216');
+    expect(flowSvg.querySelector('rect')).toHaveAttribute('y', '24');
     flow.unmount();
 
     const sequence = render(

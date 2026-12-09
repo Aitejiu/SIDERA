@@ -382,6 +382,11 @@ export function resolvePermissionModeSessionConfig(
         ? { disallowedTools: [...BUILDER_READONLY_DISALLOWED_WRITE_TOOLS] }
         : {};
     }
+    if (kind === 'opencode') {
+      return refused.env === undefined
+        ? { env: { OPENCODE_CONFIG_CONTENT: JSON.stringify({ default_agent: 'plan' }) } }
+        : {};
+    }
     return {};
   }
   if (kind === 'codex') {
@@ -433,10 +438,15 @@ export function resolvePermissionModeSessionConfig(
         };
     }
   }
-  if (permissionMode === 'plan') {
-    if (kind === 'opencode') {
-      return refused.launchArgs === undefined ? { launchArgs: ['--agent', 'plan'] } : {};
+  if (kind === 'opencode' && refused.env === undefined) {
+    if (isBuilderReadOnly || permissionMode === 'plan') {
+      return { env: { OPENCODE_CONFIG_CONTENT: JSON.stringify({ default_agent: 'plan' }) } };
     }
+    if (permissionMode === 'full-access') {
+      return { env: { OPENCODE_CONFIG_CONTENT: JSON.stringify({ default_agent: 'build' }) } };
+    }
+  }
+  if (permissionMode === 'plan') {
     if (kind === 'antigravity' || kind === 'pi') {
       return refused.disallowedTools === undefined
         ? { disallowedTools: [...BUILDER_READONLY_DISALLOWED_WRITE_TOOLS] }
@@ -1843,10 +1853,38 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
         isBuilderReadOnly,
         liveRefused
       );
-      const mergedEnv: Readonly<Record<string, string | null>> = {
+      const mergedEnv: Record<string, string | null> = {
         ...ctx.env,
         ...modeConfig.env
       };
+      if (
+        ctx.kind === 'opencode' &&
+        typeof ctx.env.OPENCODE_CONFIG_CONTENT === 'string' &&
+        typeof modeConfig.env?.OPENCODE_CONFIG_CONTENT === 'string'
+      ) {
+        try {
+          const existing = JSON.parse(ctx.env.OPENCODE_CONFIG_CONTENT) as unknown;
+          const incoming = JSON.parse(
+            modeConfig.env.OPENCODE_CONFIG_CONTENT
+          ) as unknown;
+          if (
+            typeof existing === 'object' &&
+            existing !== null &&
+            !Array.isArray(existing) &&
+            typeof incoming === 'object' &&
+            incoming !== null &&
+            !Array.isArray(incoming) &&
+            typeof (incoming as { default_agent?: unknown }).default_agent === 'string'
+          ) {
+            mergedEnv.OPENCODE_CONFIG_CONTENT = JSON.stringify({
+              ...existing,
+              default_agent: (incoming as { default_agent: string }).default_agent
+            });
+          }
+        } catch {
+          // Keep the incoming config when the host value is not valid JSON.
+        }
+      }
       const effectiveIncludeEnv =
         ctx.refusedSessionOptions.env === undefined && Object.keys(mergedEnv).length > 0;
 

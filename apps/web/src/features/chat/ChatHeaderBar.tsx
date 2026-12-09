@@ -132,6 +132,7 @@ export interface ChatHeaderBarProps {
   readonly onReconcile: () => void;
   readonly onArchive: () => void;
   readonly onExportMarkdown: () => void;
+  readonly onStartNewChatInDirectory?: (directory: string) => void;
   readonly onChatChanged: (chat: ChatSummary) => void;
   readonly onError: (message: string) => void;
 }
@@ -178,6 +179,7 @@ export function ChatHeaderBar({
   onReconcile,
   onArchive,
   onExportMarkdown,
+  onStartNewChatInDirectory,
   onChatChanged,
   onError
 }: ChatHeaderBarProps) {
@@ -753,6 +755,25 @@ export function ChatHeaderBar({
                 <p className="chat-dir-popover__error" role="alert">
                   {dirPopoverError}
                 </p>
+              ) : null}
+              {chat.directory !== undefined &&
+              chat.nativeSessionRef !== undefined &&
+              headerRuntime !== undefined &&
+              headerRuntime.capabilities.move?.status !== 'supported' ? (
+                <div className="chat-dir-popover__blocked" role="status">
+                  <span>
+                    当前运行时不支持在已开始的对话中切换目录；你可以直接在此目录新建对话。
+                  </span>
+                  {onStartNewChatInDirectory !== undefined ? (
+                    <button
+                      type="button"
+                      className="quiet-button"
+                      onClick={() => onStartNewChatInDirectory(chat.directory!)}
+                    >
+                      在此目录新建对话
+                    </button>
+                  ) : null}
+                </div>
               ) : null}
             </div>
           ) : null}

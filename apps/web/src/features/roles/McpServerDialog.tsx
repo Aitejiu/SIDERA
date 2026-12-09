@@ -34,7 +34,7 @@ interface FormState {
 
 const BLANK_FORM: FormState = {
   transport: 'stdio',
-  command: 'npx -y @modelcontextprotocol/server-filesystem .',
+  command: '',
   cwd: '',
   url: '',
   environment: [],
@@ -708,9 +708,6 @@ export function McpServerDialog({
     setJsonProbeResults({});
     setJsonPreviewError(null);
     if (currentDefinition.definition === undefined) {
-      if (jsonText.trim() === '') {
-        setJsonText('{\n  "mcpServers": {}\n}');
-      }
       setJsonServers(null);
       setTab('json');
       return;
@@ -723,9 +720,6 @@ export function McpServerDialog({
       setJsonServers(null);
       setTab('json');
     } catch {
-      if (jsonText.trim() === '') {
-        setJsonText('{\n  "mcpServers": {}\n}');
-      }
       setJsonServers(null);
       setTab('json');
     }
@@ -917,23 +911,23 @@ export function McpServerDialog({
         </div>
       ) : (
         <div className="config-form">
+          {mcpCredentialOptions.length > 0 ? (
+            <div className="mcp-json-secret-row" role="group" aria-label="插入凭据引用">
+              <span>插入凭据引用：</span>
+              {mcpCredentialOptions.map((credential) => (
+                <button
+                  key={credential.credentialId}
+                  type="button"
+                  className="quiet-button"
+                  onClick={() => insertSecretReference(credential.credentialId)}
+                >
+                  {credential.alias} (V{credential.version})
+                </button>
+              ))}
+            </div>
+          ) : null}
           <label className="field">
             <span>标准 JSON 配置</span>
-            {mcpCredentialOptions.length > 0 ? (
-              <div className="mcp-json-secret-row" role="group" aria-label="插入凭据引用">
-                <span>插入凭据引用：</span>
-                {mcpCredentialOptions.map((credential) => (
-                  <button
-                    key={credential.credentialId}
-                    type="button"
-                    className="quiet-button"
-                    onClick={() => insertSecretReference(credential.credentialId)}
-                  >
-                    {credential.alias} (V{credential.version})
-                  </button>
-                ))}
-              </div>
-            ) : null}
             <textarea
               ref={jsonEditorRef}
               className="mcp-json-editor"

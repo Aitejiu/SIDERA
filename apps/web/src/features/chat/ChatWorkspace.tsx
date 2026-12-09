@@ -477,7 +477,7 @@ interface ChatWorkspaceProps {
   readonly onChatChanged: (chat: ChatSummary) => void;
   readonly onArchive: (chat: ChatSummary) => Promise<void>;
   readonly onStartNewChat?: () => void;
-  readonly onStartNewChatInDirectory?: (directory: string) => void;
+  readonly onStartNewChatInDirectory?: (directory: string, roleId?: string) => void;
   readonly onOpenRoleSettings?: (roleId: string) => void;
   readonly chats?: readonly ChatSummary[];
   readonly workspaceByChatId?: Readonly<Record<string, ChatWorkspaceSummary>>;
@@ -718,6 +718,14 @@ export function reasonLabel(reason: string | undefined): string | null {
     interrupt_and_send: '中断并发送',
     oar_resume_cwd_unsupported:
       '当前运行时不支持在已开始的对话中切换工作目录，请在该目录新建对话',
+    oar_session_open_failed: '启动底层运行时会话失败，请检查运行时状态后重试',
+    oar_session_prompt_failed: '底层运行时会话提交失败，请检查运行时状态后重试',
+    oar_session_invalid_response: '底层运行时会话返回无效响应，请检查运行时版本',
+    oar_session_closed: '底层运行时会话已关闭，请重新打开会话',
+    oar_session_runtime_mismatch: '底层运行时与会话绑定不一致，请重新选择运行时',
+    oar_runtime_failure: '底层运行时执行失败，请检查运行时状态后重试',
+    oar_session_unavailable: '底层运行时会话不可用，请重新打开会话',
+    oar_session_unsupported: '当前运行时不支持该会话操作',
     move_directory_unchanged: '目标目录与当前目录相同',
     session_move_unverified: '目录切换结果未确认，请先核对当前会话状态',
     runtime_not_registered: '所选运行时未登记或已失效',
@@ -2493,13 +2501,15 @@ function ChatWorkspaceSession({
           model.providerId === activeModel.providerId &&
           model.modelId === activeModel.modelId
       );
+  const executionCapability = activeRuntime?.capabilities.execution;
   const imageInputUnsupported =
-    activeRuntime?.capabilities.execution?.constraints?.images === false ||
+    (executionCapability?.status === 'supported' &&
+      executionCapability.constraints?.images !== true) ||
     (activeNativeModel?.input !== undefined && !activeNativeModel.input.includes('image'));
   const imageInputBlockReason =
     imageInputUnsupported &&
     draftAttachments.some((attachment) => attachment.contentType.startsWith('image/'))
-      ? '当前所选模型不支持图片输入，请先移除图片附件或切换到支持视觉的模型后再发送。'
+      ? '当前所选运行时或模型不支持图片输入，请先移除图片附件或切换到支持视觉的运行时/模型后再发送。'
       : null;
   const [draftActiveSkill, setDraftActiveSkill] = useState<string | null>(
     () => loadChatDraft(chat.chatId).activeSkill ?? null
@@ -5458,6 +5468,10 @@ function ChatWorkspaceSession({
       readonly preserveDraft?: boolean;
     } = {}
   ): Promise<boolean> => {
+    if (imageInputBlockReason !== null) {
+      setSendError(imageInputBlockReason);
+      return false;
+    }
     if (pendingSubmission) {
       setSendError(
         pendingSubmission.phase === 'submitting'
@@ -5742,6 +5756,10 @@ function ChatWorkspaceSession({
     text: string,
     refs: readonly ChatProjectRef[]
   ): Promise<void> => {
+    if (imageInputBlockReason !== null) {
+      setSendError(imageInputBlockReason);
+      return;
+    }
     const focusOwner = currentFocusOwner();
     const persisted = loadChatDraft(chat.chatId);
     const expectedText = composeQuotedText(
@@ -5774,6 +5792,10 @@ function ChatWorkspaceSession({
     text: string,
     refs: readonly ChatProjectRef[]
   ): Promise<boolean> => {
+    if (imageInputBlockReason !== null) {
+      setPriorityError(imageInputBlockReason);
+      return false;
+    }
     const expected = data.chat.currentInputId;
     if (expected === undefined || !activeTurn) {
       setPriorityError('当前没有可中断的轮次；未发送。');
@@ -7466,11 +7488,6 @@ function ChatWorkspaceSession({
       ? '日常对话'
       : effectiveWorkspaceSummary?.directoryName ?? directoryBaseName(data.chat.directory);
 
-  const moveUnsupportedForStartedChat =
-    data.chat.directory !== undefined &&
-    data.chat.nativeSessionRef !== undefined &&
-    headerRuntime !== undefined &&
-    headerRuntime.capabilities.move?.status !== 'supported';
   const composerBlockedReason = imageInputBlockReason ?? (compacting
     ? '正在压缩上下文，压缩完成前暂不可发送新消息'
     : permissionBusy
@@ -7644,29 +7661,14 @@ function ChatWorkspaceSession({
           });
         }}
         onExportMarkdown={exportConversationMarkdown}
+        onStartNewChatInDirectory={(directory) =>
+          onStartNewChatInDirectory?.(directory, data.chat.roleId)
+        }
         onChatChanged={onChatChanged}
         onError={setActionError}
       />
 
       <div className="chat-notices">
-        {moveUnsupportedForStartedChat ? (
-          <div className="notice notice-warn" role="status">
-            <AlertTriangle size={15} aria-hidden="true" />
-            <span>
-              当前运行时不支持在已开始的对话中切换目录；你可以直接在此目录新建对话。
-            </span>
-            {onStartNewChatInDirectory !== undefined &&
-            data.chat.directory !== undefined ? (
-              <button
-                type="button"
-                className="quiet-button"
-                onClick={() => onStartNewChatInDirectory(data.chat.directory!)}
-              >
-                在此目录新建对话
-              </button>
-            ) : null}
-          </div>
-        ) : null}
         {data.error ? (
           <div className="notice notice-error" role="alert">
             <AlertCircle size={15} aria-hidden="true" />
@@ -8166,7 +8168,7 @@ function ChatWorkspaceSession({
               contextRestartIntent === null &&
               !contextRestartBusy
             }
-            disabled={archived || imageInputBlockReason !== null}
+            disabled={archived}
             error={sendError}
             blockedReason={composerBlockedReason}
             roleName={role?.name ?? '这个角色'}

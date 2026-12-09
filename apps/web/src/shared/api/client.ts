@@ -20,6 +20,7 @@ import type {
   ChatTurnSnapshot,
   ChatWorkspaceSummary,
   ChatWorkspaceTextPreview,
+  ChatWorkspaceTreeEntry,
   ChatWorkspaceTreeResult,
   CredentialSummary,
   CredentialUsage,
@@ -373,6 +374,13 @@ export function subscribeRuntimeNativeStatus(
   };
 }
 
+export interface AuthorizedDirectoryTreeResult {
+  readonly relativePath: string;
+  readonly entries: readonly ChatWorkspaceTreeEntry[];
+  readonly totalEntries: number;
+  readonly truncated: boolean;
+}
+
 export const chatApi = {
   runLocalCommand: (
     chatId: string,
@@ -520,9 +528,10 @@ export const chatApi = {
   ) => {
     const params = new URLSearchParams({ directory });
     if (relativePath !== '') params.set('path', relativePath);
-    return request<ChatWorkspaceTreeResult>(`/api/workspace-tree?${params.toString()}`, {
-      signal
-    });
+    return request<AuthorizedDirectoryTreeResult>(
+      `/api/workspace-tree?${params.toString()}`,
+      { signal }
+    );
   },
   getLocalApps: (signal?: AbortSignal) =>
     request<LocalAppsResult>('/api/local-apps', { signal }),

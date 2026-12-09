@@ -253,9 +253,23 @@ export function chatPageVisibleTabs(tabs: ObjectTabsState): ObjectTabsState {
 
 export function createCoalescedTask(task: () => Promise<void>): () => Promise<void> {
   let inFlight: Promise<void> | null = null;
+  let pendingTrailing = false;
   const run = (): Promise<void> => {
-    if (inFlight !== null) return inFlight;
-    const current: Promise<void> = task().finally(() => {
+    if (inFlight !== null) {
+      pendingTrailing = true;
+      return inFlight;
+    }
+    const current: Promise<void> = (async () => {
+      try {
+        await task();
+      } finally {
+        if (pendingTrailing) {
+          pendingTrailing = false;
+          inFlight = null;
+          await run();
+        }
+      }
+    })().finally(() => {
       if (inFlight === current) inFlight = null;
     });
     inFlight = current;
@@ -971,51 +985,31 @@ export function App() {
       ? 1_000
       : isChatRoute && chats.length > 0
         ? 3_000
-        : !isChatRoute && tabs.tabs.length > 0
-          ? 4_000
-          : null;
-    if (period === null) return;
-    let cancelled = false;
-    let polling = false;
+        : null;
+    if (period === null && isChatRoute && chats.length === 0) return;
+    if (period === null && tabs.tabs.length === 0) return;
     const tick = async () => {
-      if (polling || document.visibilityState !== 'visible') return;
-      polling = true;
-      try {
-        const next = await chatApi.listChats(true);
-        if (!cancelled) {
-          const active = next.filter((chat) => chat.status === 'active');
-          const archived = next
-            .filter((chat) => chat.status === 'archived')
-            .sort((left, right) => right.updatedAt.localeCompare(left.updatedAt));
-          applyChatList(active);
-          setArchivedChats(archived);
-        }
-      } catch {
-        // Background observation is best-effort; the visible list keeps its last fact.
-      } finally {
-        polling = false;
-      }
+      if (document.visibilityState !== 'visible') return;
+      await refreshChats();
     };
-    const timer = window.setInterval(() => {
-      void tick();
-    }, period);
+    const timer =
+      period === null ? null : window.setInterval(() => void tick(), period);
     const onVisibilityChange = () => {
       if (document.visibilityState === 'visible') void tick();
     };
     document.addEventListener('visibilitychange', onVisibilityChange);
     // Chat routes already performed the initial refresh on mount; non-chat
     // routes keep one immediate background tick per route/tab shape.
-    const pollKey = `${route.kind}:${tabs.tabs.length}`;
+    const pollKey = `${JSON.stringify(route)}:${tabs.tabs.length}`;
     if (!isChatRoute && backgroundPollKeyRef.current !== pollKey) {
       backgroundPollKeyRef.current = pollKey;
       void tick();
     }
     return () => {
-      cancelled = true;
-      window.clearInterval(timer);
+      if (timer !== null) window.clearInterval(timer);
       document.removeEventListener('visibilitychange', onVisibilityChange);
     };
-  }, [applyChatList, chats.length, hasBackgroundRunningChat, route, tabs.tabs.length]);
+  }, [chats.length, hasBackgroundRunningChat, refreshChats, route, tabs.tabs.length]);
 
   const pumpPrefetchQueue = useCallback(() => {
     while (
@@ -1523,11 +1517,15 @@ export function App() {
   }, [go]);
 
   const handleNewChatInProject = useCallback(
-    (directory: string) => {
+    (directory: string, roleId?: string) => {
       setDraftFocusNonce((current) => current + 1);
-      go(`/chats/new?directory=${encodeURIComponent(directory)}`, {
+      const query = new URLSearchParams();
+      if (roleId !== undefined && roleId !== '') query.set('roleId', roleId);
+      query.set('directory', directory);
+      go(`/chats/new?${query.toString()}`, {
         kind: 'chat-draft',
-        directory
+        directory,
+        ...(roleId === undefined ? {} : { roleId })
       });
       setTabs((current) => ({ ...current, activeKey: null }));
     },

@@ -452,6 +452,38 @@ describe('CWUX-1 chat workspace & git inspector routes', () => {
       'src/billing.ts'
     ]);
 
+    const relative = await app.app.inject({
+      method: 'GET',
+      url: '/api/workspace-tree?directory=relative%2Fpath'
+    });
+    expect(relative.statusCode).toBe(400);
+    expect(relative.json().error).toBe('invalid_workspace_path');
+    const traversal = await app.app.inject({
+      method: 'GET',
+      url: `/api/workspace-tree?directory=${encodeURIComponent(`${root}/../etc`)}`
+    });
+    expect(traversal.statusCode).toBe(400);
+    expect(traversal.json().error).toBe('invalid_workspace_path');
+
+    const symlinkDir = path.join(repoDir, 'outside-link');
+    symlinkSync(createTempDir(), symlinkDir, 'dir');
+    const escaped = await app.app.inject({
+      method: 'GET',
+      url: `/api/workspace-tree?directory=${encodeURIComponent(symlinkDir)}`
+    });
+    expect(escaped.statusCode).toBe(403);
+    expect(escaped.json().error).toBe('project_not_authorized');
+
+    const noRoots = await createTestApp(path.join(root, 'data-no-roots'));
+    for (const directory of ['/etc', createTempDir()]) {
+      const denied = await noRoots.app.app.inject({
+        method: 'GET',
+        url: `/api/workspace-tree?directory=${encodeURIComponent(directory)}`
+      });
+      expect(denied.statusCode).toBe(403);
+      expect(denied.json().error).toBe('project_not_authorized');
+    }
+
     const missing = await app.app.inject({ method: 'GET', url: '/api/workspace-tree' });
     expect(missing.statusCode).toBe(400);
     const unknown = await app.app.inject({

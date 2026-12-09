@@ -235,12 +235,19 @@ interface FlowNodeMetrics {
   readonly boxHeight: number;
 }
 
-function measureFlowNode(label: string): FlowNodeMetrics {
+function measureFlowNode(label: string, shape: FlowNode['shape']): FlowNodeMetrics {
   const lines = wrapMermaidNodeLines(label);
   const maxUnits = Math.max(1, ...lines.map(mermaidLineUnits));
-  const boxWidth = Math.min(300, Math.max(132, maxUnits * 7.2 + 28));
-  const boxHeight = Math.max(48, lines.length * 18 + 20);
-  return { lines, boxWidth, boxHeight };
+  const rectWidth = Math.min(300, Math.max(132, maxUnits * 7.2 + 28));
+  const rectHeight = Math.max(48, lines.length * 18 + 20);
+  if (shape === 'diamond') {
+    return {
+      lines,
+      boxWidth: Math.min(380, Math.round(rectWidth * 1.5)),
+      boxHeight: Math.round(rectHeight * 1.5)
+    };
+  }
+  return { lines, boxWidth: rectWidth, boxHeight: rectHeight };
 }
 
 function FlowSvg({ diagram }: { readonly diagram: Extract<Diagram, { kind: 'flow' }> }) {
@@ -256,7 +263,7 @@ function FlowSvg({ diagram }: { readonly diagram: Extract<Diagram, { kind: 'flow
   const vertical = diagram.direction === 'TD' || diagram.direction === 'TB';
   const metrics = new Map<string, FlowNodeMetrics>();
   for (const node of diagram.nodes) {
-    metrics.set(node.id, measureFlowNode(node.label));
+    metrics.set(node.id, measureFlowNode(node.label, node.shape));
   }
   const maxBoxWidth = Math.max(132, ...[...metrics.values()].map((item) => item.boxWidth));
   const maxBoxHeight = Math.max(48, ...[...metrics.values()].map((item) => item.boxHeight));
@@ -266,8 +273,9 @@ function FlowSvg({ diagram }: { readonly diagram: Extract<Diagram, { kind: 'flow
     ? Math.max(360, maxRows * colStep + 48)
     : Math.max(360, (maxLayer + 1) * colStep + 48);
   const height = vertical
-    ? Math.max(92, maxLayer * layerStep + maxBoxHeight + 44)
-    : Math.max(160, maxRows * layerStep + maxBoxHeight + 32);
+    ? Math.max(92, maxLayer * layerStep + maxBoxHeight + 48)
+    : Math.max(92, (maxRows - 1) * layerStep + maxBoxHeight + 48);
+  const startCenterY = 24 + maxBoxHeight / 2;
   const positions = new Map<string, { x: number; y: number }>();
   for (const [layerIndex, list] of byLayer) {
     list.forEach((node, row) => {
@@ -278,11 +286,11 @@ function FlowSvg({ diagram }: { readonly diagram: Extract<Diagram, { kind: 'flow
         vertical
           ? {
               x: width / 2 + (row - (list.length - 1) / 2) * colStep,
-              y: 44 + layerIndex * layerStep
+              y: startCenterY + layerIndex * layerStep
             }
           : {
               x: 24 + maxBoxWidth / 2 + layerPosition * colStep,
-              y: 44 + row * layerStep
+              y: startCenterY + row * layerStep
             }
       );
     });

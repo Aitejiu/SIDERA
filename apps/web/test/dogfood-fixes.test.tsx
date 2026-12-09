@@ -18,7 +18,6 @@ import { clearChatDraft, updateChatDraft } from '../src/features/chat/draft.js';
 import { clearAllDrafts, writeDraft } from '../src/app/objectDrafts.js';
 import { chatPageVisibleTabs, createCoalescedTask } from '../src/App.js';
 import { POLL_INTERVAL_MS } from '../src/features/roles/AiBuilderAgentPane.js';
-import { POLL_INTERVAL_MS } from '../src/features/roles/AiBuilderAgentPane.js';
 import { planApprovalActionLabel } from '../src/features/chat/PlanApprovalBanner.js';
 import {
   reasonLabel,
@@ -43,6 +42,7 @@ vi.mock('../src/shared/api/client.js', async (importOriginal) => {
   };
 });
 
+const { ConnectionsPage } = await import('../src/features/connections/ConnectionsPage.js');
 const { ChatDraftHero } = await import('../src/features/chat/ChatDraftHero.js');
 const { McpServerDialog } = await import('../src/features/roles/McpServerDialog.js');
 const { MermaidBlock } = await import('../src/features/chat/MermaidBlock.js');
@@ -126,8 +126,6 @@ const CHAT: ChatSummary = {
 
 function treeResult(relativePath: string, entries: readonly Record<string, unknown>[]) {
   return {
-    chatId: '',
-    status: 'ready' as const,
     relativePath,
     entries,
     totalEntries: entries.length,
@@ -243,8 +241,41 @@ describe('DOGFOOD DF-03/04/05/06/07/10 helpers', () => {
     expect(Number(rect.getAttribute('width'))).toBeGreaterThan(132);
   });
 
+  it('keeps four-line nodes and diamond labels inside the viewBox', () => {
+    const fourLine = render(
+      <MermaidBlock
+        source={
+          'flowchart TD\nA[第一行<br/>第二行<br/>第三行<br/>第四行] --> B[完成]'
+        }
+      />
+    );
+    const rect = fourLine.container.querySelector(
+      '.mermaid-svg rect'
+    ) as SVGRectElement;
+    expect(Number(rect.getAttribute('y'))).toBeGreaterThanOrEqual(20);
+    fourLine.unmount();
+
+    const diamond = render(
+      <MermaidBlock
+        source={
+          'flowchart TD\nA{是否超过可退金额<br/>或非安全整数边界} --> B[完成]'
+        }
+      />
+    );
+    const polygon = diamond.container.querySelector(
+      '.mermaid-svg polygon'
+    ) as SVGPolygonElement;
+    const xs = (polygon.getAttribute('points') ?? '')
+      .split(' ')
+      .map((point) => Number(point.split(',')[0]));
+    expect(Math.max(...xs) - Math.min(...xs)).toBeGreaterThan(180);
+  });
+
   it('maps directory/interrupt reason codes to readable Chinese', () => {
     expect(reasonLabel('oar_resume_cwd_unsupported')).toContain('当前运行时不支持');
+    expect(reasonLabel('oar_session_open_failed')).toContain('启动底层运行时会话失败');
+    expect(reasonLabel('oar_session_prompt_failed')).toContain('提交失败');
+    expect(reasonLabel('oar_runtime_failure')).toContain('执行失败');
     expect(reasonLabel('move_directory_unchanged')).toBe('目标目录与当前目录相同');
     expect(reasonLabel('session_move_unverified')).toContain('结果未确认');
     expect(reasonLabel('stopped')).toBe('已按你的操作中断当前轮');
@@ -288,7 +319,13 @@ describe('DOGFOOD DF-03/04/05/06/07/10 helpers', () => {
     const second = run();
     expect(task).toHaveBeenCalledTimes(1);
     resolvers[0]!();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(task).toHaveBeenCalledTimes(2);
+    expect(resolvers).toHaveLength(2);
+    resolvers[1]!();
     await Promise.all([first, second]);
+    expect(task).toHaveBeenCalledTimes(2);
     expect(POLL_INTERVAL_MS).toBe(400);
   });
 
@@ -319,10 +356,80 @@ describe('DOGFOOD DF-03/04/05/06/07/10 helpers', () => {
       />
     );
     expect(
-      await screen.findByText(/当前所选模型不支持图片输入/)
+      await screen.findByText(/当前所选运行时或模型不支持图片输入/)
     ).toBeVisible();
     expect(screen.getByRole('button', { name: '发送消息' })).toBeDisabled();
+    expect(screen.getByRole('textbox', { name: /给 .* 发消息/ })).not.toBeDisabled();
     expect(api.createChat).not.toHaveBeenCalled();
+  });
+
+  it('blocks sending an image when runtime execution omits image support', async () => {
+    const runtimeWithoutImages: RuntimeInstallation = {
+      ...RUNTIME,
+      capabilities: {
+        ...RUNTIME.capabilities,
+        execution: { status: 'supported', reasonCode: 'ok', constraints: {} }
+      }
+    };
+    updateChatDraft(NEW_CHAT_DRAFT_KEY, '请看这张图', [], 0, [
+      {
+        clientUploadId: 'img-2',
+        filename: 'shot.png',
+        contentType: 'image/png',
+        sizeBytes: 3,
+        status: 'ready'
+      }
+    ]);
+    render(
+      <ChatDraftHero
+        roles={[ROLE]}
+        configs={[CONFIG]}
+        runtimes={[runtimeWithoutImages]}
+        runtimeStatuses={{
+          [RUNTIME_ID]: {
+            ...STATUS,
+            models: [{ providerId: 'openai', modelId: 'gpt-5' }]
+          }
+        }}
+        loading={false}
+        error={null}
+        onCreated={vi.fn()}
+        onCancel={vi.fn()}
+      />
+    );
+    expect(
+      await screen.findByText(/当前所选运行时或模型不支持图片输入/)
+    ).toBeVisible();
+    expect(screen.getByRole('button', { name: '发送消息' })).toBeDisabled();
+    expect(screen.getByRole('textbox', { name: /给 .* 发消息/ })).not.toBeDisabled();
+    expect(api.createChat).not.toHaveBeenCalled();
+  });
+
+  it('renders the credential version badge in the connections list', async () => {
+    const user = userEvent.setup();
+    const credential: CredentialSummary = {
+      credentialId: 'cred-version-1',
+      alias: 'demo-version',
+      usage: 'mcp',
+      source: 'managed',
+      status: 'active',
+      version: 2,
+      createdAt: '2026-12-09T00:00:00.000Z',
+      updatedAt: '2026-12-09T00:00:00.000Z'
+    };
+    render(
+      <ConnectionsPage
+        credentials={[credential]}
+        configs={[CONFIG]}
+        loading={false}
+        error={null}
+        onRetry={vi.fn()}
+        onChanged={vi.fn()}
+      />
+    );
+    await user.click(screen.getByRole('tab', { name: 'API 密钥' }));
+    expect(screen.getByText('demo-version')).toBeVisible();
+    expect(screen.getByText('V2')).toBeVisible();
   });
 
   it('inserts a $secret credential reference into the JSON MCP editor', async () => {
@@ -350,8 +457,10 @@ describe('DOGFOOD DF-03/04/05/06/07/10 helpers', () => {
     );
     expect(secretButton).not.toBeNull();
     await user.click(secretButton!);
-    expect(
-      (screen.getByRole('textbox', { name: 'MCP JSON 配置' }) as HTMLTextAreaElement).value
-    ).toContain('{"$secret": "cred-secret-1"}');
+    const jsonValue = (
+      screen.getByRole('textbox', { name: 'MCP JSON 配置' }) as HTMLTextAreaElement
+    ).value;
+    expect(jsonValue).toContain('{"$secret": "cred-secret-1"}');
+    expect(jsonValue).not.toContain('filesystem');
   });
 });

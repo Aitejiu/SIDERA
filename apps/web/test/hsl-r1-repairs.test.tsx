@@ -553,6 +553,7 @@ describe('HSL-R1 MCP JSON validation and primary navigation', () => {
     );
     await user.click(screen.getByRole('tab', { name: 'JSON 配置' }));
     const editor = screen.getByRole('textbox', { name: 'MCP JSON 配置' });
+    fireEvent.change(editor, { target: { value: '{"mcpServers": {}}' } });
     await waitFor(() =>
       expect(screen.getByText('mcpServers 中至少需要包含一个服务配置。')).toBeVisible()
     );

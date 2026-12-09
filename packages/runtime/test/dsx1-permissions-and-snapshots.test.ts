@@ -1947,12 +1947,20 @@ describe('DSX-1 zero-pollution Git snapshots, fallback, contextUsage, and compac
 describe('DOGFOOD DF-01 native plan permission mapping', () => {
   it('maps plan to native read-only flags without prompt injection', () => {
     expect(resolvePermissionModeSessionConfig('opencode', 'plan', false, {})).toEqual({
-      launchArgs: ['--agent', 'plan']
+      env: { OPENCODE_CONFIG_CONTENT: '{"default_agent":"plan"}' }
     });
     expect(
-      resolvePermissionModeSessionConfig('opencode', 'plan', false, {
-        launchArgs: []
-      })
+      resolvePermissionModeSessionConfig('opencode', 'full-access', false, {})
+    ).toEqual({
+      env: { OPENCODE_CONFIG_CONTENT: '{"default_agent":"build"}' }
+    });
+    expect(
+      resolvePermissionModeSessionConfig('opencode', 'full-access', true, {})
+    ).toEqual({
+      env: { OPENCODE_CONFIG_CONTENT: '{"default_agent":"plan"}' }
+    });
+    expect(
+      resolvePermissionModeSessionConfig('opencode', 'plan', false, { env: [] })
     ).toEqual({});
     for (const kind of ['antigravity', 'pi'] as const) {
       const config = resolvePermissionModeSessionConfig(kind, 'plan', false, {});

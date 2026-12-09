@@ -1988,7 +1988,110 @@ function handleSummary(payload) {
   };
 }
 
+function assertAuthorizedTreeRootNoFollow(payload) {
+  const roots = (payload.authorizedRoots.explicitRoots || []).filter(isPinnedRootValidSync);
+  if (roots.length === 0) {
+    throw new WorkerInspectorError(
+      403,
+      'project_not_authorized',
+      'Directory tree requires an explicitly authorized SIDERA_PROJECT_ROOT.'
+    );
+  }
+  const resolvedRaw = path.resolve(String(payload.directory));
+  let matchedRoot;
+  let matchedPrefix = '';
+  for (const root of roots) {
+    const prefixes =
+      root.resolvedPath === undefined
+        ? [root.canonicalPath]
+        : [root.canonicalPath, root.resolvedPath];
+    for (const prefix of prefixes) {
+      if (isWithinDirectory(prefix, resolvedRaw) && prefix.length > matchedPrefix.length) {
+        matchedRoot = root;
+        matchedPrefix = prefix;
+      }
+    }
+  }
+  if (matchedRoot === undefined) {
+    throw new WorkerInspectorError(
+      403,
+      'project_not_authorized',
+      'Directory is outside the explicitly authorized project roots.'
+    );
+  }
+  const relFromRoot = path.relative(matchedPrefix, resolvedRaw);
+  const segments = relFromRoot === '' ? [] : relFromRoot.split(path.sep).filter(Boolean);
+  if (
+    path.isAbsolute(relFromRoot) ||
+    relFromRoot === '..' ||
+    relFromRoot.startsWith('..' + path.sep) ||
+    segments.some((segment) => segment === '' || segment === '.' || segment === '..')
+  ) {
+    throw new WorkerInspectorError(
+      400,
+      'invalid_workspace_path',
+      'Directory must remain cleanly within an authorized project root.'
+    );
+  }
+
+  const rootPin = pinDirectCanonicalDirectory(
+    matchedRoot.canonicalPath,
+    matchedRoot,
+    undefined
+  );
+  if (!rootPin.ok) {
+    throw new WorkerInspectorError(403, 'workspace_symlink_refused', rootPin.message);
+  }
+  if (
+    matchedPrefix !== matchedRoot.canonicalPath &&
+    fs.realpathSync(matchedPrefix) !== matchedRoot.canonicalPath
+  ) {
+    throw new WorkerInspectorError(
+      403,
+      'project_not_authorized',
+      'Configured root alias resolved to an unexpected directory.'
+    );
+  }
+
+  let cursor = matchedRoot.canonicalPath;
+  for (const segment of segments) {
+    const step = stepIntoDirectorySegmentNoFollow(segment);
+    if (!step.ok) {
+      if (step.reason === 'missing') {
+        throw new WorkerInspectorError(
+          409,
+          'directory_missing',
+          'Chat workspace directory does not exist.'
+        );
+      }
+      if (step.reason === 'symlink' || step.reason === 'identity_changed') {
+        throw new WorkerInspectorError(
+          403,
+          'project_not_authorized',
+          'Symbolic links cannot be traversed in workspace access.'
+        );
+      }
+      throw new WorkerInspectorError(
+        409,
+        'not_a_directory',
+        'Chat workspace path is not a directory.'
+      );
+    }
+    cursor = path.join(cursor, segment);
+    if (fs.realpathSync('.') !== cursor) {
+      throw new WorkerInspectorError(
+        403,
+        'project_not_authorized',
+        'Requested directory resolves outside its authorized root.'
+      );
+    }
+  }
+}
+
 function handleTree(payload) {
+  if (payload.requireAuthorizedRoot) {
+    assertAuthorizedTreeRootNoFollow(payload);
+  }
   const rootPin = resolveAndPinWorkspaceRootWithAuthorization(
     payload.directory,
     payload.authorizedRoots
@@ -1997,7 +2100,10 @@ function handleTree(payload) {
     throw new WorkerInspectorError(409, rootPin.reasonCode, rootPin.message);
   }
 
-  if (payload.authorizedRoots.hasExplicitProjectRoots && !rootPin.projectContextAuthorized) {
+  if (
+    (payload.requireAuthorizedRoot || payload.authorizedRoots.hasExplicitProjectRoots) &&
+    !rootPin.projectContextAuthorized
+  ) {
     throw new WorkerInspectorError(
       403,
       'project_not_authorized',
@@ -2912,6 +3018,7 @@ interface WorkerTreePayload {
   readonly directory: string;
   readonly relativePath: string;
   readonly authorizedRoots: WorkspaceAuthorizedRoots;
+  readonly requireAuthorizedRoot?: boolean;
 }
 
 interface WorkerFilePreviewPayload {
@@ -3204,24 +3311,48 @@ export interface AuthorizedDirectoryTreeResult {
   readonly truncated: boolean;
 }
 
+function validateAuthorizedDirectoryPath(directory: string): string {
+  if (
+    directory === '' ||
+    !directory.startsWith('/') ||
+    directory.includes('\0') ||
+    directory.includes('\\')
+  ) {
+    throw new WorkspaceInspectorError(
+      400,
+      'invalid_workspace_path',
+      "'directory' must be a non-empty absolute POSIX path without NUL or backslashes."
+    );
+  }
+  const segments = directory.split('/').slice(1);
+  if (
+    segments.some(
+      (segment) => segment === '.' || segment === '..'
+    )
+  ) {
+    throw new WorkspaceInspectorError(
+      400,
+      'invalid_workspace_path',
+      "'directory' must not contain '.' or '..' segments."
+    );
+  }
+  return directory;
+}
+
 export async function readAuthorizedDirectoryTree(
   directory: string,
   rawPath: string,
-  authorizedRoots: WorkspaceAuthorizedRoots
+  authorizedRoots: WorkspaceAuthorizedRoots,
+  options: { readonly requireAuthorizedRoot?: boolean } = {}
 ): Promise<AuthorizedDirectoryTreeResult> {
   const relativePath = validateTreeRelativePath(rawPath);
-  if (typeof directory !== 'string' || directory.trim() === '') {
-    throw new WorkspaceInspectorError(
-      400,
-      'workspace_path_invalid',
-      "'directory' must be a non-empty absolute path."
-    );
-  }
+  const validatedDirectory = validateAuthorizedDirectoryPath(directory);
   const result = await runPinnedInspectorWorker<WorkerTreeResponse>({
     mode: 'tree',
-    directory,
+    directory: validatedDirectory,
     relativePath,
-    authorizedRoots
+    authorizedRoots,
+    ...(options.requireAuthorizedRoot === true ? { requireAuthorizedRoot: true } : {})
   });
   return {
     relativePath,
