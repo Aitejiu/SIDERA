@@ -358,7 +358,7 @@ export function parseShellCommandRecord(record: ChatRecord): ParsedShellCommandR
 /** Returns the shell command after a leading `!`, or null for ordinary text. */
 export function parseShellCommandInput(text: string): string | null {
   const trimmed = text.trim();
-  if (!trimmed.startsWith('!') || trimmed.startsWith('[Skill:')) return null;
+  if (!trimmed.startsWith('!')) return null;
   const command = trimmed.slice(1).trim();
   return command === '' ? null : command;
 }

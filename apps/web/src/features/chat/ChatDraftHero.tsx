@@ -27,6 +27,7 @@ import { ChatComposer } from './ChatComposer.js';
 import { useVerifiedMountedSkills } from './useVerifiedMountedSkills.js';
 import { parseShellCommandInput } from './chatRecords.js';
 import {
+  collectWorkspaceMentionTree,
   mergeWorkspaceMentionCandidates,
   type WorkspaceMentionCandidate
 } from './atMentions.js';
@@ -234,33 +235,24 @@ export function ChatDraftHero({
     setMentionLoading(true);
     void (async () => {
       try {
-        const root = await chatApi.getDirectoryWorkspaceTree(
-          directory,
-          '',
-          controller.signal
-        );
-        if (controller.signal.aborted || seq !== mentionSeqRef.current) return;
-        const map = new Map<string, readonly typeof root.entries[number][]>();
-        map.set('', root.entries);
-        const subdirs = root.entries
-          .filter(
-            (entry) =>
-              entry.kind === 'directory' && entry.expandable && !entry.ignoredOrHeavy
-          )
-          .slice(0, 6);
-        const settled = await Promise.allSettled(
-          subdirs.map((entry) =>
-            chatApi.getDirectoryWorkspaceTree(directory, entry.path, controller.signal)
-          )
-        );
-        if (controller.signal.aborted || seq !== mentionSeqRef.current) return;
-        settled.forEach((result, index) => {
-          const dir = subdirs[index];
-          if (dir !== undefined && result.status === 'fulfilled') {
-            map.set(dir.path, result.value.entries);
+        await collectWorkspaceMentionTree({
+          fetchTree: async (dirPath, signal) => {
+            const result = await chatApi.getDirectoryWorkspaceTree(
+              directory,
+              dirPath,
+              signal
+            );
+            return result.entries;
+          },
+          signal: controller.signal,
+          onUpdate: (map) => {
+            if (controller.signal.aborted || seq !== mentionSeqRef.current) return;
+            setMentionCandidates(mergeWorkspaceMentionCandidates([], map));
           }
         });
-        setMentionCandidates(mergeWorkspaceMentionCandidates([], map));
+        if (!controller.signal.aborted && seq === mentionSeqRef.current) {
+          setMentionCandidates((current) => current ?? []);
+        }
       } catch {
         if (!controller.signal.aborted && seq === mentionSeqRef.current) {
           setMentionCandidates([]);
@@ -730,8 +722,9 @@ export function ChatDraftHero({
       }
       setSending(true);
       setSendError(null);
+      let created: ChatSummary;
       try {
-        const created = await chatApi.createChat({
+        created = await chatApi.createChat({
           roleId: selectedRole.roleId,
           title: `! ${shellCommand}`.slice(0, 28),
           directory,
@@ -739,6 +732,20 @@ export function ChatDraftHero({
             ? {}
             : { permissionMode: permissionOverride })
         });
+      } catch (error) {
+        setSendError(`创建会话失败：${errorMessage(error)}。草稿已保留。`);
+        setSending(false);
+        return false;
+      }
+      try {
+        const metaNow = loadNewChatDraftMeta();
+        if (metaNow.model !== undefined || metaNow.thinking !== undefined) {
+          created = await chatApi.updateSettings(created.chatId, {
+            expectedRevision: created.revision,
+            ...(metaNow.model === undefined ? {} : { model: metaNow.model }),
+            ...(metaNow.thinking === undefined ? {} : { thinking: metaNow.thinking })
+          });
+        }
         await chatApi.runShellCommand(created.chatId, {
           commandId: crypto.randomUUID(),
           command: shellCommand
@@ -752,7 +759,16 @@ export function ChatDraftHero({
         onCreated(created);
         return true;
       } catch (error) {
-        setSendError(`本机命令执行失败：${errorMessage(error)}。草稿已保留。`);
+        clearChatDraft(NEW_CHAT_DRAFT_KEY);
+        clearNewChatDraftMeta();
+        setDraftText('');
+        setDraftRefs([]);
+        setDraftAttachments([]);
+        setDraftPastedBlocks([]);
+        onCreated(
+          created,
+          `本机命令执行失败：${errorMessage(error)}。已进入新会话，可在其中重试。`
+        );
         return false;
       } finally {
         setSending(false);
@@ -1135,12 +1151,6 @@ export function ChatDraftHero({
             目录与权限只作用于当前新对话，发送后仍可随时调整。
           </span>
         </div>
-
-        {sendError !== null ? (
-          <p className="form-error" role="alert">
-            {sendError}
-          </p>
-        ) : null}
 
         <ChatComposer
           value={draftText}

@@ -118,7 +118,7 @@ function acpToolCallIdOf(record: unknown): string | undefined {
 
 /** Extracts a concrete ACP tool title from a raw frame when the first name was generic. */
 export function acpToolRename(record: unknown, initialName: string): AcpToolRename | undefined {
-  if (!GENERIC_TOOL_NAMES.has(initialName)) return undefined;
+  if (!GENERIC_TOOL_NAMES.has(initialName.toLowerCase())) return undefined;
   if (typeof record !== 'object' || record === null) return undefined;
   const raw = record as {
     readonly kind?: unknown;
@@ -145,7 +145,8 @@ export function acpToolRename(record: unknown, initialName: string): AcpToolRena
   while (TOOL_PROGRESS_PREFIX.test(title)) {
     title = title.replace(TOOL_PROGRESS_PREFIX, '').trim();
   }
-  if (title === '' || GENERIC_TOOL_NAMES.has(title)) return undefined;
+  title = redactText(title).trim();
+  if (title === '' || GENERIC_TOOL_NAMES.has(title.toLowerCase())) return undefined;
   return { toolCallId: fields.toolCallId, name: title };
 }
 
@@ -1831,16 +1832,18 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
     if (initial === undefined || initial === '') return;
     const rename = acpToolRename(record, initial);
     if (rename === undefined) return;
-    const key = `${rename.toolCallId}\0${rename.name}`;
+    const resolvedName = redactText(rename.name).trim();
+    if (resolvedName === '') return;
+    const key = `${rename.toolCallId}\0${resolvedName}`;
     if (run.toolRenames.has(key)) return;
     run.toolRenames.add(key);
-    run.toolNames.set(rename.toolCallId, rename.name);
+    run.toolNames.set(rename.toolCallId, resolvedName);
     this.#store.appendExecutionEvent({
       executionId: run.executionId,
       kind: 'tool.update',
-      data: { toolCallId: rename.toolCallId, name: rename.name },
+      data: { toolCallId: rename.toolCallId, name: resolvedName },
       occurredAt: this.#now(),
-      nativeEventId: `oar:${run.executionId}:raw:tool_name:${rename.toolCallId}:${stableHash(rename.name).slice(0, 16)}`
+      nativeEventId: `oar:${run.executionId}:raw:tool_name:${rename.toolCallId}:${stableHash(resolvedName).slice(0, 16)}`
     });
   }
 

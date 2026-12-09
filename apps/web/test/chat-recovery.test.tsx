@@ -578,7 +578,8 @@ describe('W10 D1 draft recovery boundaries', () => {
       status: 'accepted'
     }));
     const user = userEvent.setup();
-    renderWorkspace();
+    data.chat = { ...chatValue, directory: '/repo' };
+    renderWorkspace(data.chat);
     await user.click(screen.getByRole('button', { name: '添加附件或引用' }));
     await user.click(screen.getByRole('menuitem', { name: /引用工作区文件/ }));
     await user.type(screen.getByLabelText('项目相对路径'), 'src/app.ts');

@@ -7323,10 +7323,12 @@
   display: inline-flex;
   align-items: center;
   gap: 3px;
-  flex: 0 1 auto;
-  max-width: 120px;
+  flex: 0 0 auto;
+  max-width: 108px;
   min-width: 0;
   overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   color: var(--secondary);
   font-family: var(--font-mono);
   font-size: 12px;
@@ -8128,7 +8130,7 @@
 }
 
 .workbench-project-row__agent-name {
-  flex: 0 4 auto;
+  flex: 0 1 auto;
   min-width: 0;
   overflow: hidden;
   color: var(--secondary);
@@ -10940,7 +10942,9 @@
 }
 
 .workbench-project-row__worktree {
-  max-width: 42%;
+  flex: 0 0 auto;
+  max-width: 108px;
   overflow: hidden;
   text-overflow: ellipsis;
+  white-space: nowrap;
 }

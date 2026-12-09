@@ -1269,6 +1269,7 @@ describe('CHAT-M2 R2 repairs', () => {
         configs={[config]}
         runtimes={[runtime]}
         runtimeStatuses={{ [runtime.runtimeId]: nativeStatus }}
+        initialDirectory="/repo"
         loading={false}
         error={null}
         onCreated={() => undefined}

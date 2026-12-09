@@ -965,9 +965,9 @@ export function WorkbenchSidebar({
             <span>{role?.name ?? '智能体'}</span>
             <span>·</span>
             <span>{updatedLabel(chat.updatedAt)}</span>
-            {isWorktree && branch !== null ? (
+            {isWorktree ? (
               <span className="workbench-project-row__worktree" title={workspace?.git?.repoRoot}>
-                🌿 {branch}
+                {branch !== null ? `🌿 ${branch}` : '🌿 worktree'}
               </span>
             ) : branch !== null ? (
               <span className="workbench-project-row__branch" title={workspace?.git?.repoRoot}>

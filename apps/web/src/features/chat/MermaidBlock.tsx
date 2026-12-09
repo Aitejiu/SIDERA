@@ -45,29 +45,6 @@ type Diagram =
       readonly messages: readonly SequenceMessage[];
     };
 
-const NODE_TOKEN = /^([A-Za-z0-9_]+)(?:(\[\[|\(\(|\[|\(|\{)(.*?)(\]\]|\)\)|\]|\)|\}))?$/;
-
-function parseNode(raw: string): FlowNode | null {
-  const text = raw.trim();
-  if (text === '') return null;
-  const match = NODE_TOKEN.exec(text);
-  if (match === null) return null;
-  const id = match[1]!;
-  const open = match[2];
-  const label = (match[3] ?? id).replace(/^["']|["']$/g, '').trim() || id;
-  const shape =
-    open === '[[' || open === '(('
-      ? 'circle'
-      : open === '['
-        ? 'rect'
-        : open === '('
-          ? 'round'
-          : open === '{'
-            ? 'diamond'
-            : 'rect';
-  return { id, label, shape };
-}
-
 interface EdgeMatch {
   readonly kind: FlowEdge['kind'];
   readonly marker: FlowEdge['marker'];
@@ -97,25 +74,68 @@ const EDGE_PATTERNS: readonly {
   { re: /^(===)\s*/, kind: 'thick', marker: 'none' }
 ];
 
+const NODE_OPENERS = ['[[', '((', '([', '[', '(', '{'] as const;
+const NODE_CLOSERS: Readonly<Record<string, string>> = {
+  '[[': ']]',
+  '((': '))',
+  '([': '])',
+  '[': ']',
+  '(': ')',
+  '{': '}'
+};
+
 function nodeAt(raw: string): { readonly node: FlowNode; readonly rest: string } | null {
-  const match = /^([A-Za-z0-9_]+)(?:(\[\[|\(\(|\[|\(|\{)(.*?)(\]\]|\)\)|\]|\)|\}))?/.exec(
-    raw.trimStart()
-  );
-  if (match === null) return null;
-  const id = match[1]!;
-  const open = match[2];
-  const label = (match[3] ?? id).replace(/^["']|["']$/g, '').trim() || id;
+  const text = raw.trimStart();
+  const idMatch = /^([A-Za-z0-9_]+)/.exec(text);
+  if (idMatch === null) return null;
+  const id = idMatch[1]!;
+  let rest = text.slice(id.length);
+  const opener = NODE_OPENERS.find((candidate) => rest.startsWith(candidate));
+  if (opener === undefined) {
+    return { node: { id, label: id, shape: 'rect' }, rest };
+  }
+  rest = rest.slice(opener.length);
+  const closer = NODE_CLOSERS[opener]!;
+  let label: string;
+  if (rest.startsWith('"') || rest.startsWith("'")) {
+    const quote = rest[0]!;
+    let value = '';
+    let escaped = false;
+    let index = 1;
+    for (; index < rest.length; index += 1) {
+      const char = rest[index]!;
+      if (escaped) {
+        value += char;
+        escaped = false;
+        continue;
+      }
+      if (char === '\\') {
+        escaped = true;
+        continue;
+      }
+      if (char === quote) break;
+      value += char;
+    }
+    if (index >= rest.length) return null;
+    label = value.trim() || id;
+    rest = rest.slice(index + 1).trimStart();
+    if (!rest.startsWith(closer)) return null;
+    rest = rest.slice(closer.length);
+  } else {
+    const closeIndex = rest.indexOf(closer);
+    if (closeIndex < 0) return null;
+    label = rest.slice(0, closeIndex).trim() || id;
+    rest = rest.slice(closeIndex + closer.length);
+  }
   const shape =
-    open === '[[' || open === '(('
+    opener === '[[' || opener === '(('
       ? 'circle'
-      : open === '['
-        ? 'rect'
-        : open === '('
-          ? 'round'
-          : open === '{'
-            ? 'diamond'
-            : 'rect';
-  return { node: { id, label, shape }, rest: raw.trimStart().slice(match[0].length) };
+      : opener === '([' || opener === '('
+        ? 'round'
+        : opener === '['
+          ? 'rect'
+          : 'diamond';
+  return { node: { id, label, shape }, rest };
 }
 
 function edgeAt(raw: string): EdgeMatch | null {
@@ -374,7 +394,14 @@ function FlowSvg({ diagram }: { readonly diagram: Extract<Diagram, { kind: 'flow
       data-direction={diagram.direction}
     >
       <defs>
-        <marker id={markerId} markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto">
+        <marker
+          id={markerId}
+          markerWidth="8"
+          markerHeight="8"
+          refX="7.5"
+          refY="4"
+          orient="auto-start-reverse"
+        >
           <path d="M0,0 L8,4 L0,8 Z" className="mermaid-svg__arrow" />
         </marker>
       </defs>

@@ -139,8 +139,13 @@ function StepRow({
   const [stepOpen, setStepOpen] = useState(autoOpenFailed);
   const detailId = useId();
   const { tool } = step;
+  const genericRawName = ['execute', 'tool', 'other'].includes(step.rawName.toLowerCase());
   const compactTarget =
-    step.detailTarget && step.detailTarget !== step.headline ? step.detailTarget : step.rawName;
+    step.detailTarget !== null &&
+    !step.headline.includes(step.detailTarget) &&
+    !genericRawName
+      ? step.detailTarget
+      : null;
   const stripDirectory = (value: string): string => {
     if (chatDirectory === undefined) return value;
     const root = chatDirectory.replace(/\/+$/, '');
@@ -179,9 +184,11 @@ function StepRow({
           <span className="turn-activity__step-headline" title={step.detailTarget ?? step.headline}>
             {step.headline}
           </span>
-          <code className="turn-activity__step-raw" title={compactTarget}>
-            {compactTarget}
-          </code>
+          {compactTarget !== null ? (
+            <code className="turn-activity__step-raw" title={compactTarget}>
+              {compactTarget}
+            </code>
+          ) : null}
           <span className={`turn-activity__step-status turn-activity__step-status--${step.status}`}>
             {step.status === 'completed' ? (
               <Check size={11} aria-hidden="true" />

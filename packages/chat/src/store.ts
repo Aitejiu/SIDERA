@@ -3016,28 +3016,41 @@ export class ChatStore {
     if (trimmed === '') return [];
     const escaped = trimmed.replace(/[\\%_]/g, (char) => `\\${char}`);
     const pattern = `%${escaped}%`;
-    const rows = this.#db
-      .prepare(
+    const rows = (
+      this.#db.prepare(
         `SELECT c.chat_id AS chat_id, c.updated_at AS updated_at,
                 'input' AS source, i.kind AS record_kind, i.text AS text
          FROM chat_inputs i JOIN chat_chats c ON c.chat_id = i.chat_id
          WHERE i.kind = 'message' AND i.text LIKE ? ESCAPE '\\'
          UNION ALL
          SELECT c.chat_id AS chat_id, c.updated_at AS updated_at,
-                'record' AS source, r.kind AS record_kind, r.data_json AS text
+                'record' AS source, r.kind AS record_kind,
+                COALESCE(json_extract(r.data_json, '$.delta'), '') AS text
          FROM chat_records r JOIN chat_chats c ON c.chat_id = r.chat_id
-         WHERE r.kind IN ('reply.delta','chat.shell_command')
-           AND r.data_json LIKE ? ESCAPE '\\'
-         ORDER BY updated_at DESC
-         LIMIT 400`
-      )
-      .all(pattern, pattern) as Array<{
-        chat_id: string;
-        updated_at: string;
-        source: string;
-        record_kind: string;
-        text: string;
-      }>;
+         WHERE r.kind = 'reply.delta'
+           AND json_extract(r.data_json, '$.delta') LIKE ? ESCAPE '\\'
+         UNION ALL
+         SELECT c.chat_id AS chat_id, c.updated_at AS updated_at,
+                'record' AS source, r.kind AS record_kind,
+                COALESCE(json_extract(r.data_json, '$.command'), '') || char(10) ||
+                COALESCE(json_extract(r.data_json, '$.stdout'), '') || char(10) ||
+                COALESCE(json_extract(r.data_json, '$.stderr'), '') AS text
+         FROM chat_records r JOIN chat_chats c ON c.chat_id = r.chat_id
+         WHERE r.kind = 'chat.shell_command'
+           AND (COALESCE(json_extract(r.data_json, '$.command'), '') LIKE ? ESCAPE '\\'
+             OR COALESCE(json_extract(r.data_json, '$.stdout'), '') LIKE ? ESCAPE '\\'
+             OR COALESCE(json_extract(r.data_json, '$.stderr'), '') LIKE ? ESCAPE '\\')
+         ORDER BY updated_at DESC`
+      ) as unknown as {
+        iterate(...params: unknown[]): IterableIterator<{
+          chat_id: string;
+          updated_at: string;
+          source: string;
+          record_kind: string;
+          text: string;
+        }>;
+      }
+    ).iterate(pattern, pattern, pattern, pattern, pattern);
     const hits: ChatSearchHit[] = [];
     const seen = new Set<string>();
     for (const row of rows) {
@@ -3055,24 +3068,11 @@ export class ChatStore {
     return hits;
   }
 
-  #searchText(source: string, recordKind: string, raw: string): string | null {
+  #searchText(source: string, _recordKind: string, raw: string): string | null {
     if (source === 'input') {
       return raw.replace(/^\s*\[Skill:[^\]]+\]\s*/i, '').trim();
     }
-    try {
-      const data = JSON.parse(raw) as Record<string, unknown>;
-      if (recordKind === 'reply.delta') {
-        return typeof data.delta === 'string' ? data.delta : null;
-      }
-      if (recordKind === 'chat.shell_command') {
-        return [data.command, data.stdout, data.stderr]
-          .filter((value): value is string => typeof value === 'string')
-          .join(' ');
-      }
-    } catch {
-      return null;
-    }
-    return null;
+    return raw;
   }
 
   latestInput(chatId: string): ChatInputRow | undefined {

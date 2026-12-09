@@ -453,6 +453,14 @@ export class ChatServiceImpl implements ChatService {
   readonly #listeners = new Map<string, Set<(record: ChatRecord) => void>>();
   /** Input ids whose project files are being read for this acceptance. */
   readonly #preparingInputs = new Map<string, { chatId: string; requestHash: string }>();
+  readonly #runningShellCommands = new Map<
+    string,
+    {
+      readonly chatId: string;
+      readonly requestHash: string;
+      readonly promise: Promise<ChatShellCommandReceipt>;
+    }
+  >();
   readonly #closeListeners = new Set<() => void>();
   readonly #tasks = new Set<Promise<unknown>>();
   readonly #shellChildren = new Set<ChildProcess>();
@@ -1892,6 +1900,38 @@ export class ChatServiceImpl implements ChatService {
     if (existing !== undefined) {
       return this.#duplicateShellCommand(chatId, request.commandId, requestHash, existing);
     }
+    const running = this.#runningShellCommands.get(request.commandId);
+    if (running !== undefined) {
+      if (running.chatId !== chatId || running.requestHash !== requestHash) {
+        throw new ChatModuleError(
+          'operation_conflict',
+          'The command id is already running with a different operation.',
+          'operation_conflict'
+        );
+      }
+      const receipt = await running.promise;
+      return { ...receipt, status: 'duplicate' };
+    }
+    const promise = this.#runShellCommandNow(chatId, request, command, timeoutMs, requestHash);
+    this.#runningShellCommands.set(request.commandId, {
+      chatId,
+      requestHash,
+      promise
+    });
+    try {
+      return await promise;
+    } finally {
+      this.#runningShellCommands.delete(request.commandId);
+    }
+  }
+
+  async #runShellCommandNow(
+    chatId: string,
+    request: ChatShellCommandRequest,
+    command: string,
+    timeoutMs: number,
+    requestHash: string
+  ): Promise<ChatShellCommandReceipt> {
     const chat = this.#store.getChat(chatId);
     if (chat === undefined) {
       throw new ChatModuleError('chat_not_found', 'The chat was not found.', 'chat_not_found');
@@ -1906,22 +1946,22 @@ export class ChatServiceImpl implements ChatService {
         'workspace_directory_required'
       );
     }
-    const canonicalDirectory = canonicalProjectRoot(chat.directory);
-    if (canonicalDirectory === undefined) {
-      throw new ChatModuleError(
-        'chat_not_runnable',
-        'The bound workspace directory is unavailable.',
-        'workspace_unavailable'
-      );
-    }
-    if (authorizedProjectDirectory(chat.directory, this.#projectRootsNow()) === undefined) {
+    const authorized = authorizedProjectDirectory(chat.directory, this.#projectRootsNow());
+    if (authorized === undefined) {
+      if (canonicalProjectRoot(chat.directory) === undefined) {
+        throw new ChatModuleError(
+          'chat_not_runnable',
+          'The bound workspace directory is unavailable.',
+          'workspace_unavailable'
+        );
+      }
       throw new ChatModuleError(
         'invalid_request',
         'The bound workspace directory is not authorized.',
         'workspace_unauthorized'
       );
     }
-
+    const canonicalDirectory = authorized.directory;
     const shell = this.#shellExecutable();
     const startedAt = Date.now();
     const result = await this.#executeShellCommand(shell, command, canonicalDirectory, timeoutMs);

@@ -138,6 +138,42 @@ function firstStringField(
   return null;
 }
 
+function extractJsonStringField(raw: string, key: string): string | null {
+  const keyPattern = new RegExp(`"${key}"\\s*:\\s*"`, 'i');
+  const match = keyPattern.exec(raw);
+  if (match === null) return null;
+  let value = '';
+  let escaped = false;
+  for (let index = match.index + match[0].length; index < raw.length; index += 1) {
+    const char = raw[index]!;
+    if (escaped) {
+      if (char === 'n') value += '\n';
+      else if (char === 'r') value += '\r';
+      else if (char === 't') value += '\t';
+      else if (char === 'u') {
+        const hex = raw.slice(index + 1, index + 5);
+        if (/^[0-9a-f]{4}$/i.test(hex)) {
+          value += String.fromCharCode(Number.parseInt(hex, 16));
+          index += 4;
+        } else {
+          value += char;
+        }
+      } else {
+        value += char;
+      }
+      escaped = false;
+      continue;
+    }
+    if (char === '\\') {
+      escaped = true;
+      continue;
+    }
+    if (char === '"') return value;
+    value += char;
+  }
+  return value === '' ? null : value;
+}
+
 function parseInputFields(preview: TracePreview): Readonly<Record<string, string>> {
   const raw = preview.text;
   if (raw === null || raw.trim() === '') return {};
@@ -164,6 +200,7 @@ function parseInputFields(preview: TracePreview): Readonly<Record<string, string
       const skill = firstStringField(rec, ['skill', 'skillName', 'name']);
       const server = firstStringField(rec, ['server', 'serverName', 'mcpServer']);
       const toolName = firstStringField(rec, ['tool', 'toolName', 'tool_name']);
+      const code = firstStringField(rec, ['code', 'script', 'js', 'source']);
       if (path !== null) out.path = path;
       if (command !== null) out.command = command;
       if (query !== null) out.query = query;
@@ -171,6 +208,7 @@ function parseInputFields(preview: TracePreview): Readonly<Record<string, string
       if (skill !== null) out.skill = skill;
       if (server !== null) out.server = server;
       if (toolName !== null) out.toolName = toolName;
+      if (code !== null) out.code = code;
       return out;
     }
   } catch {
@@ -204,6 +242,13 @@ function parseInputFields(preview: TracePreview): Readonly<Record<string, string
     if (match?.[1]) {
       const cleaned = match[1].replace(/\\"/g, '"').replace(/\\\\/g, '\\').trim();
       if (cleaned.length > 0) out[targetKey] = cleaned;
+    }
+  }
+  for (const codeKey of ['code', 'script', 'js', 'source']) {
+    const extracted = extractJsonStringField(raw, codeKey);
+    if (extracted !== null && extracted.trim() !== '') {
+      out.code = extracted;
+      break;
     }
   }
   const trimmed = raw.trim();
@@ -244,6 +289,81 @@ function stripNamespacePrefix(rawName: string): string {
   return cut >= 0 && cut < rawName.length - 1 ? rawName.slice(cut + 1) : rawName;
 }
 
+interface CodeModeSummary {
+  readonly category: ToolActivityCategory;
+  readonly headline: string;
+  readonly detailTarget: string | null;
+}
+
+export function extractCodeModeSummary(code: string): CodeModeSummary | null {
+  const calls: Array<readonly [string, string]> = [];
+  const seen = new Set<string>();
+  const callPattern = /\btools\s*(?:\[\s*["']([^"']+)["']\s*\]|\.\s*([A-Za-z0-9_-]+))\s*(?:\[\s*["']([^"']+)["']\s*\]|\.\s*([A-Za-z0-9_-]+))\s*\(/g;
+  for (const match of code.matchAll(callPattern)) {
+    const namespace = match[1] ?? match[2] ?? '';
+    const fnName = match[3] ?? match[4] ?? '';
+    if (namespace === '' || fnName === '') continue;
+    const key = `${namespace}\0${fnName}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    calls.push([namespace, fnName]);
+  }
+  if (calls.length > 0) {
+    const isSkillCall =
+      calls.some(([namespace, fnName]) => {
+        const ns = namespace.toLowerCase();
+        return (
+          ns === 'sidera-skills' ||
+          ns === 'sidera_skills' ||
+          fnName === 'read_role_skill' ||
+          fnName === 'read_role_skill_file' ||
+          fnName === 'list_role_skills'
+        );
+      });
+    if (isSkillCall) {
+      const listCall = calls.find(([, fnName]) => fnName === 'list_role_skills');
+      if (listCall !== undefined) {
+        return { category: 'skill', headline: '查看已挂载技能', detailTarget: null };
+      }
+      const call = calls.find(([, fnName]) => fnName !== 'list_role_skills') ?? calls[0]!;
+      const nameMatch = /(?:name|skill)\s*:\s*["']([^"']+)["']/.exec(code);
+      const skillName = (nameMatch?.[1] ?? call[1]).trim();
+      return {
+        category: 'skill',
+        headline: `调用技能 ${truncateText(skillName, 36)}`,
+        detailTarget: skillName
+      };
+    }
+    const first = `${calls[0]![0]}/${calls[0]![1]}`;
+    if (calls.length > 1) {
+      return {
+        category: 'mcp',
+        headline: `调用 MCP ${truncateText(first, 32)} 等 ${calls.length} 项`,
+        detailTarget: calls.map(([namespace, fnName]) => `${namespace}/${fnName}`).join(', ')
+      };
+    }
+    return {
+      category: 'mcp',
+      headline: `调用 MCP ${truncateText(first, 40)}`,
+      detailTarget: first
+    };
+  }
+  const searchMatch = /\bsearch\s*\(\s*(?:["']([^"']*)["']|\{[\s\S]*?(?:query|pattern)\s*:\s*["']([^"']*)["'])?/.exec(
+    code
+  );
+  if (searchMatch !== null) {
+    const query = (searchMatch[1] ?? searchMatch[2] ?? '').trim();
+    return query === ''
+      ? { category: 'search', headline: '检索可用工具', detailTarget: null }
+      : {
+          category: 'search',
+          headline: `检索工具 ${truncateText(query, 36)}`,
+          detailTarget: query
+        };
+  }
+  return null;
+}
+
 function splitMcpToolName(raw: string): { readonly server: string; readonly tool: string } | null {
   if (raw.startsWith('mcp_')) {
     const rest = raw.slice('mcp_'.length);
@@ -271,6 +391,22 @@ export function classifySingleTool(tool: TraceTool): SemanticToolStep {
   const declaredTool = fields.toolName ?? null;
   const mcpParts = splitMcpToolName(rawName);
   const generic = lower === 'execute' || lower === 'other' || lower === 'tool' || lower === 'fetch';
+  const codeText = fields.code ?? (fields.rawText !== undefined ? fields.rawText : null);
+  if (generic && codeText !== null) {
+    const summary = extractCodeModeSummary(codeText);
+    if (summary !== null) {
+      return {
+        key: tool.key,
+        tool,
+        category: summary.category,
+        categoryLabel: CATEGORY_LABELS[summary.category],
+        headline: summary.headline,
+        detailTarget: summary.detailTarget,
+        rawName,
+        status: tool.status
+      };
+    }
+  }
 
   if (server !== '') {
     const normalizedServer = server.toLowerCase();

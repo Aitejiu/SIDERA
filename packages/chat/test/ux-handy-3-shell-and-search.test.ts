@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -211,6 +211,99 @@ describe('UX-HANDY-3 shell commands and global search', () => {
     expect(shellHits[0]!.chatId).toBe(chat.chatId);
     const clamped = await service.search({ query: 'search', limit: 999 });
     expect(clamped.length).toBeLessThanOrEqual(50);
+  });
+
+  it('runs one child process for concurrent identical commandId requests', async () => {
+    const { service, root } = setup();
+    const workspace = mkdtempSync(path.join(root, 'workspace-'));
+    const chat = await service.create({ roleId: ROLE_ID, title: 'Shell', directory: workspace });
+    const id = commandId();
+    const command = "printf 'run\\n' >> concurrent.txt && sleep 0.3 && printf ok";
+    const [first, second] = await Promise.all([
+      service.runShellCommand(chat.chatId, { commandId: id, command }),
+      service.runShellCommand(chat.chatId, { commandId: id, command })
+    ]);
+    expect([first.status, second.status].sort()).toEqual(['accepted', 'duplicate']);
+    expect(readFileSync(path.join(workspace, 'concurrent.txt'), 'utf8')).toBe('run\n');
+    const page = await service.records(chat.chatId);
+    expect(page.records.filter((record) => record.kind === 'chat.shell_command')).toHaveLength(1);
+  });
+
+  it('rejects a concurrent conflicting commandId before spawning a second child', async () => {
+    const { service, root } = setup();
+    const workspace = mkdtempSync(path.join(root, 'workspace-'));
+    const chat = await service.create({ roleId: ROLE_ID, title: 'Shell', directory: workspace });
+    const id = commandId();
+    const first = service.runShellCommand(chat.chatId, {
+      commandId: id,
+      command: "printf 'first\\n' >> first.txt && sleep 0.3"
+    });
+    await expect(
+      service.runShellCommand(chat.chatId, {
+        commandId: id,
+        command: "printf 'second\\n' >> second.txt"
+      })
+    ).rejects.toMatchObject({ code: 'operation_conflict', reasonCode: 'operation_conflict' });
+    await expect(first).resolves.toMatchObject({ status: 'accepted' });
+    expect(existsSync(path.join(workspace, 'first.txt'))).toBe(true);
+    expect(existsSync(path.join(workspace, 'second.txt'))).toBe(false);
+  });
+
+  it('does not let a long reply stream starve older chats and never matches JSON keys', async () => {
+    const { db, service, root } = setup();
+    const older = await service.create({ roleId: ROLE_ID, title: 'Older' });
+    const newer = await service.create({ roleId: ROLE_ID, title: 'Newer' });
+    db.prepare('UPDATE chat_chats SET updated_at = ? WHERE chat_id = ?').run(
+      '2026-12-10T00:00:00.000Z',
+      older.chatId
+    );
+    db.prepare('UPDATE chat_chats SET updated_at = ? WHERE chat_id = ?').run(
+      '2026-12-10T01:00:00.000Z',
+      newer.chatId
+    );
+    db.prepare(
+      `INSERT INTO chat_inputs
+       (input_id, chat_id, kind, text, status, queue_order, revision, request_hash, created_at, updated_at)
+       VALUES (?, ?, 'message', ?, 'succeeded', 1, 1, 'hash', ?, ?)`
+    ).run(
+      randomUUID(),
+      older.chatId,
+      'delta exit older-message-token',
+      '2026-12-10T00:00:00.000Z',
+      '2026-12-10T00:00:00.000Z'
+    );
+    const insertRecord = db.prepare(
+      `INSERT INTO chat_records
+       (chat_id, sequence, kind, data_json, execution_id, runtime_sequence, created_at)
+       VALUES (?, ?, ?, ?, NULL, NULL, ?)`
+    );
+    for (let index = 1; index <= 450; index += 1) {
+      insertRecord.run(
+        newer.chatId,
+        index + 10,
+        'reply.delta',
+        JSON.stringify({ delta: `filler-${index}` }),
+        '2026-12-10T01:00:00.000Z'
+      );
+    }
+    insertRecord.run(
+      newer.chatId,
+      500,
+      'chat.shell_command',
+      JSON.stringify({
+        schema: 'sidera.chat-shell-command.v1',
+        command: 'printf ok',
+        stdout: 'ok',
+        stderr: '',
+        exitCode: 0
+      }),
+      '2026-12-10T01:00:00.000Z'
+    );
+
+    const deltaHits = await service.search({ query: 'delta' });
+    expect(deltaHits.map((hit) => hit.chatId)).toEqual([older.chatId]);
+    const exitHits = await service.search({ query: 'exit' });
+    expect(exitHits.map((hit) => hit.chatId)).toEqual([older.chatId]);
   });
 
   it('keeps W11-E1 /help and /status local commands unchanged', async () => {

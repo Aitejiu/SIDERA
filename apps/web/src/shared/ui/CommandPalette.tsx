@@ -83,7 +83,10 @@ export function CommandPalette({
 }: CommandPaletteProps) {
   const [query, setQuery] = useState('');
   const [activeIndex, setActiveIndex] = useState(0);
-  const [remoteHits, setRemoteHits] = useState<readonly ChatSearchHit[]>([]);
+  const [remoteState, setRemoteState] = useState<{
+    readonly query: string;
+    readonly hits: readonly ChatSearchHit[];
+  }>({ query: '', hits: [] });
   const dialogRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
@@ -257,10 +260,13 @@ export function CommandPalette({
   }, [items, query]);
 
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      setRemoteState({ query: '', hits: [] });
+      return;
+    }
     const normalized = query.trim();
     if (normalized.length < 2) {
-      setRemoteHits([]);
+      setRemoteState({ query: '', hits: [] });
       return;
     }
     const controller = new AbortController();
@@ -268,10 +274,14 @@ export function CommandPalette({
       void chatApi
         .searchChats(normalized, controller.signal)
         .then((hits) => {
-          if (!controller.signal.aborted) setRemoteHits(hits);
+          if (!controller.signal.aborted) {
+            setRemoteState({ query: normalized, hits });
+          }
         })
         .catch(() => {
-          if (!controller.signal.aborted) setRemoteHits([]);
+          if (!controller.signal.aborted) {
+            setRemoteState({ query: normalized, hits: [] });
+          }
         });
     }, 120);
     return () => {
@@ -280,40 +290,75 @@ export function CommandPalette({
     };
   }, [open, query]);
 
-  const visibleItems = useMemo<readonly PaletteItem[]>(() => {
-    if (query.trim().length < 2 || remoteHits.length === 0) return filtered;
-    const existing = new Set(
-      filtered.filter((item) => item.kind === 'chat').map((item) => item.chat.chatId)
-    );
-    const byId = new Map(chats.map((chat) => [chat.chatId, chat]));
-    const remote: PaletteItem[] = [];
-    for (const hit of remoteHits) {
-      if (existing.has(hit.chatId)) continue;
-      const chat = byId.get(hit.chatId);
-      if (chat === undefined) continue;
-      const role = roleById.get(chat.roleId);
-      remote.push({
-        key: `chat-remote:${chat.chatId}`,
-        kind: 'chat',
-        label: deriveChatTaskTitle(chat, role?.name, firstMessageByChatId[chat.chatId]),
-        hint: `匹配内容：${hit.snippet}`,
-        chat,
-        search: [hit.snippet]
-      });
-    }
-    return [...filtered, ...remote];
-  }, [chats, filtered, firstMessageByChatId, query, remoteHits, roleById]);
+  const normalizedQuery = query.trim();
+  const activeRemoteHits =
+    remoteState.query === normalizedQuery ? remoteState.hits : [];
+  const hitByChatId = useMemo(
+    () => new Map(activeRemoteHits.map((hit) => [hit.chatId, hit.snippet])),
+    [activeRemoteHits]
+  );
 
-  const groups = useMemo(() => {
-    const chat = visibleItems.filter((item) => item.kind === 'chat');
-    const role = visibleItems.filter((item) => item.kind === 'role');
-    const action = visibleItems.filter((item) => item.kind === 'action');
+  const groups = useMemo<
+    readonly { readonly label: string; readonly items: readonly PaletteItem[] }[]
+  >(() => {
+    type ChatItem = Extract<PaletteItem, { kind: 'chat' }>;
+    type RoleItem = Extract<PaletteItem, { kind: 'role' }>;
+    type ActionItem = Extract<PaletteItem, { kind: 'action' }>;
+    const localChatItems = filtered.filter(
+      (item): item is ChatItem => item.kind === 'chat'
+    );
+    const localChatIds = new Set(localChatItems.map((item) => item.chat.chatId));
+    const chatItems: ChatItem[] = localChatItems.map((item) => {
+      const snippet = hitByChatId.get(item.chat.chatId);
+      if (snippet === undefined) return item;
+      if (matchesAnyPinyin([item.label, item.hint], normalizedQuery)) return item;
+      return {
+        ...item,
+        hint: item.hint ? `匹配内容：${snippet} · ${item.hint}` : `匹配内容：${snippet}`
+      };
+    });
+    if (normalizedQuery.length >= 2) {
+      const byId = new Map(chats.map((chat) => [chat.chatId, chat]));
+      for (const hit of activeRemoteHits) {
+        if (localChatIds.has(hit.chatId)) continue;
+        const chat = byId.get(hit.chatId);
+        if (chat === undefined) continue;
+        const role = roleById.get(chat.roleId);
+        chatItems.push({
+          key: `chat-remote:${chat.chatId}`,
+          kind: 'chat',
+          label: deriveChatTaskTitle(chat, role?.name, firstMessageByChatId[chat.chatId]),
+          hint: `匹配内容：${hit.snippet}`,
+          chat,
+          search: [hit.snippet]
+        });
+      }
+    }
+    const roleItems = filtered.filter(
+      (item): item is RoleItem => item.kind === 'role'
+    );
+    const actionItems = filtered.filter(
+      (item): item is ActionItem => item.kind === 'action'
+    );
     return [
-      { label: '会话', items: chat },
-      { label: '智能体', items: role },
-      { label: '快捷动作', items: action }
+      { label: '会话', items: chatItems },
+      { label: '智能体', items: roleItems },
+      { label: '快捷动作', items: actionItems }
     ].filter((group) => group.items.length > 0);
-  }, [visibleItems]);
+  }, [
+    activeRemoteHits,
+    chats,
+    filtered,
+    firstMessageByChatId,
+    hitByChatId,
+    normalizedQuery,
+    roleById
+  ]);
+
+  const flatItems = useMemo<readonly PaletteItem[]>(
+    () => groups.flatMap((group) => group.items),
+    [groups]
+  );
 
   useEffect(() => {
     if (!open) return;
@@ -353,8 +398,8 @@ export function CommandPalette({
   }, [onClose, open]);
 
   useEffect(() => {
-    setActiveIndex((current) => (current >= visibleItems.length ? 0 : current));
-  }, [visibleItems.length]);
+    setActiveIndex((current) => (current >= flatItems.length ? 0 : current));
+  }, [flatItems.length]);
 
   useEffect(() => {
     const option = listRef.current?.querySelector<HTMLElement>(
@@ -390,13 +435,13 @@ export function CommandPalette({
     if (isComposingKey(event)) return;
     if (event.key === 'ArrowDown') {
       event.preventDefault();
-      setActiveIndex((current) => (visibleItems.length === 0 ? 0 : (current + 1) % visibleItems.length));
+      setActiveIndex((current) => (flatItems.length === 0 ? 0 : (current + 1) % flatItems.length));
       return;
     }
     if (event.key === 'ArrowUp') {
       event.preventDefault();
       setActiveIndex((current) =>
-        visibleItems.length === 0 ? 0 : (current - 1 + visibleItems.length) % visibleItems.length
+        flatItems.length === 0 ? 0 : (current - 1 + flatItems.length) % flatItems.length
       );
       return;
     }
@@ -407,11 +452,11 @@ export function CommandPalette({
     }
     if (event.key === 'End') {
       event.preventDefault();
-      setActiveIndex(Math.max(0, visibleItems.length - 1));
+      setActiveIndex(Math.max(0, flatItems.length - 1));
       return;
     }
     if (event.key === 'Enter') {
-      const item = visibleItems[activeIndex];
+      const item = flatItems[activeIndex];
       if (item === undefined) return;
       event.preventDefault();
       runItem(item);

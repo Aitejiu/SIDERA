@@ -152,6 +152,107 @@ export function mergeWorkspaceMentionCandidates(
   return [...merged.values()];
 }
 
+export const MENTION_TREE_MAX_DEPTH = 4;
+export const MENTION_TREE_MAX_DIRECTORIES = 30;
+export const MENTION_TREE_BATCH_SIZE = 6;
+
+export interface MentionTreeCollectOptions {
+  readonly fetchTree: (
+    path: string,
+    signal: AbortSignal
+  ) => Promise<readonly ChatWorkspaceTreeEntry[]>;
+  readonly signal: AbortSignal;
+  readonly existing?: ReadonlyMap<string, readonly ChatWorkspaceTreeEntry[]>;
+  readonly rootEntries?: readonly ChatWorkspaceTreeEntry[];
+  readonly maxDepth?: number;
+  readonly maxDirectories?: number;
+  readonly batchSize?: number;
+  readonly onUpdate?: (
+    map: ReadonlyMap<string, readonly ChatWorkspaceTreeEntry[]>
+  ) => void;
+}
+
+function mentionSubdirectories(
+  entries: readonly ChatWorkspaceTreeEntry[]
+): readonly ChatWorkspaceTreeEntry[] {
+  return entries.filter(
+    (entry) =>
+      entry.kind === 'directory' && entry.expandable && !entry.ignoredOrHeavy
+  );
+}
+
+/**
+ * Bounded breadth-first pre-index shared by the composer `@` menu and the
+ * reference picker. Root is depth 0; child directories are fetched in small
+ * concurrent batches until the depth/count caps are reached.
+ */
+export async function collectWorkspaceMentionTree(
+  options: MentionTreeCollectOptions
+): Promise<ReadonlyMap<string, readonly ChatWorkspaceTreeEntry[]>> {
+  const maxDepth = Math.max(1, options.maxDepth ?? MENTION_TREE_MAX_DEPTH);
+  const maxDirectories = Math.max(1, options.maxDirectories ?? MENTION_TREE_MAX_DIRECTORIES);
+  const batchSize = Math.max(1, options.batchSize ?? MENTION_TREE_BATCH_SIZE);
+  const map = new Map(options.existing ?? []);
+  const visited = new Set<string>(['']);
+  const queue: Array<{ readonly path: string; readonly depth: number }> = [];
+  let fetched = 1;
+
+  const enqueueChildren = (
+    entries: readonly ChatWorkspaceTreeEntry[],
+    depth: number
+  ): void => {
+    if (depth >= maxDepth) return;
+    for (const entry of mentionSubdirectories(entries)) {
+      if (entry.path === '' || visited.has(entry.path)) continue;
+      queue.push({ path: entry.path, depth: depth + 1 });
+    }
+  };
+
+  let root = options.rootEntries ?? map.get('');
+  if (root === undefined) {
+    root = await options.fetchTree('', options.signal);
+    if (options.signal.aborted) return map;
+    map.set('', root);
+    options.onUpdate?.(new Map(map));
+  }
+  enqueueChildren(root, 0);
+  for (const [path, entries] of map) {
+    if (path === '') continue;
+    const depth = path.split('/').filter(Boolean).length;
+    if (depth < maxDepth) enqueueChildren(entries, depth);
+  }
+
+  while (queue.length > 0 && fetched < maxDirectories && !options.signal.aborted) {
+    const batch: Array<{ readonly path: string; readonly depth: number }> = [];
+    while (batch.length < batchSize && queue.length > 0) {
+      const item = queue.shift()!;
+      if (visited.has(item.path) || map.has(item.path)) continue;
+      visited.add(item.path);
+      batch.push(item);
+    }
+    if (batch.length === 0) continue;
+    const slice = batch.slice(0, Math.max(0, maxDirectories - fetched));
+    if (slice.length === 0) break;
+    const results = await Promise.allSettled(
+      slice.map((item) => options.fetchTree(item.path, options.signal))
+    );
+    if (options.signal.aborted) return map;
+    fetched += slice.length;
+    let changed = false;
+    for (let index = 0; index < slice.length; index += 1) {
+      const outcome = results[index];
+      const item = slice[index];
+      if (outcome?.status === 'fulfilled' && item !== undefined) {
+        map.set(item.path, outcome.value);
+        enqueueChildren(outcome.value, item.depth);
+        changed = true;
+      }
+    }
+    if (changed) options.onUpdate?.(new Map(map));
+  }
+  return map;
+}
+
 export function filterWorkspaceMentionCandidates(
   candidates: readonly WorkspaceMentionCandidate[],
   query: string,

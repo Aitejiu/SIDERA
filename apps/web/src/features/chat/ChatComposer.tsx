@@ -763,7 +763,7 @@ export function ChatComposer({
   const selectionConflict = projectRefs.length > 0 || attachments.length > 0;
   const directoryConflict = validDirectoryCommand && selectionConflict;
   const localCommandConflict = localCommand !== null && selectionConflict;
-  const canReference = projectContext?.authorized !== false;
+  const canReference = projectContext !== null && projectContext.authorized;
   const attachmentsReady = attachments.every((attachment) => attachment.status === 'ready');
   const activeSkillVerified =
     activeSkill === null ||
@@ -2339,8 +2339,6 @@ export function ChatComposer({
                           onClick={() => {
                             setPlusOpen(false);
                             setActiveSkill(skill.name);
-                            onChange('');
-                            setCursorOffset(0);
                             window.requestAnimationFrame(() =>
                               textareaRef.current?.focus()
                             );

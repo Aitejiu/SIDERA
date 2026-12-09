@@ -531,6 +531,10 @@ export function App() {
   const prefetchKeysRef = useRef<Set<string>>(new Set());
   const chatsByIdRef = useRef(new Map<string, ChatSummary>());
   chatsByIdRef.current = new Map(chats.map((chat) => [chat.chatId, chat]));
+  const allChatsByIdRef = useRef(new Map<string, ChatSummary>());
+  allChatsByIdRef.current = new Map(
+    [...archivedChats, ...chats].map((chat) => [chat.chatId, chat])
+  );
   const backgroundPollKeyRef = useRef<string | null>(null);
   const runtimesRef = useRef(runtimes);
   runtimesRef.current = runtimes;
@@ -1045,7 +1049,7 @@ export function App() {
           continue;
         }
       } else {
-        const current = chatsByIdRef.current.get(task.chatId);
+        const current = allChatsByIdRef.current.get(task.chatId);
         if (
           current === undefined ||
           current.directory !== task.directory ||
@@ -1092,7 +1096,7 @@ export function App() {
                 if (!mountedRef.current || result === undefined || result === null) {
                   return;
                 }
-                const current = chatsByIdRef.current.get(task.chatId);
+                const current = allChatsByIdRef.current.get(task.chatId);
                 if (
                   current === undefined ||
                   current.directory !== task.directory ||
@@ -1137,7 +1141,7 @@ export function App() {
       let changed = false;
       const next = { ...current };
       for (const [chatId, summary] of Object.entries(current)) {
-        const chat = chatsByIdRef.current.get(chatId);
+        const chat = allChatsByIdRef.current.get(chatId);
         if (
           chat === undefined ||
           chat.directory === undefined ||
@@ -1149,7 +1153,22 @@ export function App() {
       }
       return changed ? next : current;
     });
-  }, [chats]);
+  }, [archivedChats, chats]);
+
+  useEffect(() => {
+    if (!sidebarArchivedView) return;
+    for (const chat of archivedChats) {
+      if (chat.directory === undefined) continue;
+      if (workspaceByChatId[chat.chatId]?.workspaceDirectory === chat.directory) {
+        continue;
+      }
+      enqueuePrefetchTask({
+        kind: 'workspace',
+        chatId: chat.chatId,
+        directory: chat.directory
+      });
+    }
+  }, [archivedChats, enqueuePrefetchTask, sidebarArchivedView, workspaceByChatId]);
 
   useEffect(() => {
     const workspaceEligible =
@@ -2276,7 +2295,7 @@ export function App() {
             );
           }}
           onWorkspaceSummary={(chatId, summary) => {
-            const current = chatsByIdRef.current.get(chatId);
+            const current = allChatsByIdRef.current.get(chatId);
             if (
               current === undefined ||
               current.directory === undefined ||

@@ -25,9 +25,20 @@ import {
   placeShellCommands,
   shellCommandEntries
 } from '../src/features/chat/chatRecords.js';
-import { classifySingleTool } from '../src/features/chat/activitySummary.js';
+import {
+  classifySingleTool,
+  extractCodeModeSummary
+} from '../src/features/chat/activitySummary.js';
+import {
+  collectWorkspaceMentionTree,
+  mergeWorkspaceMentionCandidates
+} from '../src/features/chat/atMentions.js';
 import type { TraceTool } from '../src/features/chat/trace.js';
-import { clearChatDraft } from '../src/features/chat/draft.js';
+import {
+  clearChatDraft,
+  clearNewChatDraftMeta,
+  saveNewChatDraftMeta
+} from '../src/features/chat/draft.js';
 import { clearRoleSwitchIntents } from '../src/features/chat/roleSwitchIntent.js';
 import { clearPendingSubmissions } from '../src/features/chat/pendingSubmissions.js';
 import { clearPriorityControls } from '../src/features/chat/priorityControl.js';
@@ -181,6 +192,7 @@ beforeEach(() => {
   window.sessionStorage.clear();
   clearChatDraft('__new__');
   clearChatDraft(baseChat.chatId);
+  clearNewChatDraftMeta();
   clearRoleSwitchIntents();
   clearPendingSubmissions();
   clearPriorityControls();
@@ -314,6 +326,49 @@ describe('UX-HANDY-3 shell command timeline', () => {
     expect(writeText).toHaveBeenCalledWith('hi');
   });
 
+  it('counts collapsed shell lines without the trailing POSIX newline', async () => {
+    data.records = [
+      shellRecord({
+        stdout: `${Array.from({ length: 20 }, (_, index) => String(index + 1)).join('\n')}\n`
+      })
+    ];
+    render(
+      <ChatWorkspace
+        chat={baseChat}
+        role={role}
+        roles={[role]}
+        configs={[config]}
+        runtimes={[runtime]}
+        onChatChanged={() => undefined}
+        onArchive={async () => undefined}
+        onStartNewChat={vi.fn()}
+      />
+    );
+    expect(
+      await screen.findByRole('button', { name: '展开全部（20 行）' })
+    ).toBeVisible();
+  });
+
+  it('disables workspace file references for an unbound existing chat', async () => {
+    const user = userEvent.setup();
+    render(
+      <ChatWorkspace
+        chat={baseChat}
+        role={role}
+        roles={[role]}
+        configs={[config]}
+        runtimes={[runtime]}
+        onChatChanged={() => undefined}
+        onArchive={async () => undefined}
+        onStartNewChat={vi.fn()}
+      />
+    );
+    await user.click(await screen.findByRole('button', { name: '添加附件或引用' }));
+    const reference = screen.getByRole('menuitem', { name: /引用工作区文件/ });
+    expect(reference).toBeDisabled();
+    expect(reference).toHaveAttribute('title', '请先选择工作区目录');
+  });
+
   it('keeps the draft and explains the missing workspace before any model send', async () => {
     const user = userEvent.setup();
     render(
@@ -378,10 +433,13 @@ describe('UX-HANDY-3 draft hero skills and shell guard', () => {
       />
     );
     await waitFor(() => expect(api.getSkillPackage).toHaveBeenCalled());
+    const composer = screen.getByRole('textbox', { name: `给 ${role.name} 发消息` });
+    await user.type(composer, '保留这段草稿');
     await user.click(screen.getByRole('button', { name: '添加附件或引用' }));
     expect(screen.getByText('已挂载技能')).toBeVisible();
     await user.click(screen.getByRole('menuitem', { name: /代码审查/ }));
     expect(screen.getByRole('button', { name: /移除技能/ })).toBeVisible();
+    expect(composer).toHaveValue('保留这段草稿');
   });
 
   it('sends a first-round skill message as a structured [Skill:] prompt', async () => {
@@ -446,6 +504,50 @@ describe('UX-HANDY-3 draft hero skills and shell guard', () => {
     );
     expect(api.submitInput).not.toHaveBeenCalled();
     expect(onCreated).toHaveBeenCalledWith(baseChat);
+  });
+
+  it('applies first-round model overrides and navigates into the new chat when ! fails', async () => {
+    const user = userEvent.setup();
+    saveNewChatDraftMeta({
+      model: { providerId: 'fixture', modelId: 'fixture-model' },
+      thinking: { variant: 'high' }
+    });
+    api.updateSettings.mockResolvedValue({ ...baseChat, revision: 2 });
+    api.runShellCommand.mockRejectedValue(new Error('boom'));
+    const onCreated = vi.fn();
+    render(
+      <ChatDraftHero
+        roles={[role]}
+        resources={[resource]}
+        configs={[config]}
+        runtimes={[runtime]}
+        initialDirectory="/repo"
+        loading={false}
+        error={null}
+        onCreated={onCreated}
+        onCancel={vi.fn()}
+      />
+    );
+    const composer = screen.getByRole('textbox', { name: `给 ${role.name} 发消息` });
+    await user.type(composer, '!git status');
+    await user.click(screen.getByRole('button', { name: '发送消息' }));
+    await waitFor(() =>
+      expect(api.updateSettings).toHaveBeenCalledWith(
+        baseChat.chatId,
+        expect.objectContaining({
+          expectedRevision: baseChat.revision,
+          model: { providerId: 'fixture', modelId: 'fixture-model' },
+          thinking: { variant: 'high' }
+        })
+      )
+    );
+    await waitFor(() =>
+      expect(onCreated).toHaveBeenCalledWith(
+        expect.objectContaining({ chatId: baseChat.chatId }),
+        expect.stringContaining('本机命令执行失败')
+      )
+    );
+    expect(screen.getByRole('textbox', { name: `给 ${role.name} 发消息` })).toHaveValue('');
   });
 
   it('refuses ! without a workspace and never creates an empty chat', async () => {
@@ -521,6 +623,38 @@ describe('UX-HANDY-3 reference picker', () => {
   });
 });
 
+describe('UX-HANDY-3 bounded workspace pre-index', () => {
+  it('indexes four directory levels within the 30-directory cap', async () => {
+    const tree = new Map<string, readonly { path: string; name: string; kind: 'file' | 'directory'; expandable: boolean; ignoredOrHeavy: boolean; referenceable: boolean }[]>([
+      ['', [
+        { path: 'src', name: 'src', kind: 'directory', expandable: true, ignoredOrHeavy: false, referenceable: false },
+        { path: 'README.md', name: 'README.md', kind: 'file', expandable: false, ignoredOrHeavy: false, referenceable: true }
+      ]],
+      ['src', [
+        { path: 'src/utils', name: 'utils', kind: 'directory', expandable: true, ignoredOrHeavy: false, referenceable: false }
+      ]],
+      ['src/utils', [
+        { path: 'src/utils/formatter.ts', name: 'formatter.ts', kind: 'file', expandable: false, ignoredOrHeavy: false, referenceable: true },
+        { path: 'src/utils/deep', name: 'deep', kind: 'directory', expandable: true, ignoredOrHeavy: false, referenceable: false }
+      ]],
+      ['src/utils/deep', [
+        { path: 'src/utils/deep/leaf.ts', name: 'leaf.ts', kind: 'file', expandable: false, ignoredOrHeavy: false, referenceable: true }
+      ]]
+    ]);
+    const fetchTree = vi.fn(async (dirPath: string) => tree.get(dirPath) ?? []);
+    const map = await collectWorkspaceMentionTree({
+      fetchTree,
+      signal: new AbortController().signal,
+      rootEntries: tree.get('')!
+    });
+    const candidates = mergeWorkspaceMentionCandidates([], map);
+    expect(candidates.map((candidate) => candidate.path)).toEqual(
+      expect.arrayContaining(['src/utils/formatter.ts', 'src/utils/deep/leaf.ts'])
+    );
+    expect(fetchTree.mock.calls.length).toBeLessThanOrEqual(29);
+  });
+});
+
 describe('UX-HANDY-3 Mermaid syntax expansion', () => {
   it('renders subgraphs, bidirectional, unlabeled and labeled edges without fallback', () => {
     const { container } = render(
@@ -529,7 +663,7 @@ describe('UX-HANDY-3 Mermaid syntax expansion', () => {
           'flowchart TD',
           'subgraph one [Group]',
           'direction LR',
-          'A --> B',
+          'A[Read (UTF-8)] --> B',
           'end',
           'B <--> C',
           'C --- D',
@@ -543,8 +677,82 @@ describe('UX-HANDY-3 Mermaid syntax expansion', () => {
     const edges = container.querySelectorAll('.mermaid-svg__edge');
     expect(edges.length).toBeGreaterThanOrEqual(7);
     expect(container.querySelector('.mermaid-svg__edge[marker-start]')).not.toBeNull();
+    expect(
+      container.querySelector('marker[orient="auto-start-reverse"]')
+    ).not.toBeNull();
     expect(screen.getByText('文字')).toBeVisible();
     expect(screen.getByText('粗线')).toBeVisible();
+  });
+});
+
+describe('UX-HANDY-3 CodeMode execute summaries', () => {
+  it('extracts static MCP, skill and tool-search calls from execute scripts', () => {
+    expect(
+      extractCodeModeSummary(
+        'const r = await tools["qa-echo-mcp"].echo_note({ note: "hi" });'
+      )
+    ).toMatchObject({
+      category: 'mcp',
+      headline: '调用 MCP qa-echo-mcp/echo_note',
+      detailTarget: 'qa-echo-mcp/echo_note'
+    });
+    expect(
+      extractCodeModeSummary(
+        "await tools['sidera-skills']['read_role_skill']({ name: 'review-skill' });"
+      )
+    ).toMatchObject({
+      category: 'skill',
+      headline: '调用技能 review-skill',
+      detailTarget: 'review-skill'
+    });
+    expect(
+      extractCodeModeSummary(
+        'await tools.devnote_mcp.list_devnotes({}); await tools.devnote_mcp.get_devnote({});'
+      )
+    ).toMatchObject({
+      category: 'mcp',
+      headline: '调用 MCP devnote_mcp/list_devnotes 等 2 项',
+      detailTarget: 'devnote_mcp/list_devnotes, devnote_mcp/get_devnote'
+    });
+    expect(extractCodeModeSummary('const x = search("qa-echo-mcp");')).toMatchObject({
+      category: 'search',
+      headline: '检索工具 qa-echo-mcp',
+      detailTarget: 'qa-echo-mcp'
+    });
+    expect(extractCodeModeSummary('const x = search();')).toMatchObject({
+      category: 'search',
+      headline: '检索可用工具',
+      detailTarget: null
+    });
+  });
+
+  it('parses truncated execute JSON and uses the code summary in the activity row', () => {
+    const tool: TraceTool = {
+      key: 'tool-code',
+      executionId: 'exec-1',
+      toolCallId: 'call-code',
+      assistantMessageId: null,
+      identity: 'exact',
+      name: 'execute',
+      status: 'completed',
+      ok: true,
+      input: {
+        format: 'json',
+        text: '{"code":"await tools[\\"qa-echo-mcp\\"].echo_note({ note: \\"hi\\" });',
+        reason: null
+      },
+      output: { format: 'text', text: null, reason: null },
+      error: { format: 'text', text: null, reason: null },
+      fragments: [],
+      firstSequence: 1,
+      lastSequence: 2,
+      startMissing: false,
+      resultMissing: false
+    };
+    const step = classifySingleTool(tool);
+    expect(step.category).toBe('mcp');
+    expect(step.headline).toBe('调用 MCP qa-echo-mcp/echo_note');
+    expect(step.detailTarget).toBe('qa-echo-mcp/echo_note');
   });
 });
 
@@ -620,5 +828,100 @@ describe('UX-HANDY-3 command palette', () => {
     await user.clear(screen.getByRole('textbox', { name: '搜索会话、智能体或动作' }));
     await user.click(screen.getByRole('option', { name: /前往：运行时/ }));
     expect(onNavigate).toHaveBeenCalledWith('runtimes');
+  });
+
+  it('keeps the visual group order and Enter target identical for mixed results', async () => {
+    const user = userEvent.setup();
+    const chatB: ChatSummary = {
+      ...baseChat,
+      chatId: 'chat-beta',
+      title: 'Beta'
+    };
+    api.searchChats.mockResolvedValue([
+      { chatId: chatB.chatId, snippet: '运行时正文' }
+    ]);
+    const onSelectChat = vi.fn();
+    render(
+      <CommandPalette
+        open
+        chats={[baseChat, chatB]}
+        roles={[{ ...role, name: '会话助手' }]}
+        theme="light"
+        onClose={vi.fn()}
+        onSelectChat={onSelectChat}
+        onNewChatWithRole={vi.fn()}
+        onNewChat={vi.fn()}
+        onNewChatInDirectory={vi.fn()}
+        onOpenArchived={vi.fn()}
+        onToggleSidebar={vi.fn()}
+        onToggleTheme={vi.fn()}
+        onNavigate={vi.fn()}
+      />
+    );
+    const input = screen.getByRole('textbox', { name: '搜索会话、智能体或动作' });
+    await user.type(input, '运行时');
+    await waitFor(() => expect(screen.getByText(/匹配内容：运行时正文/)).toBeVisible());
+    const options = screen.getAllByRole('option');
+    expect(options[0]).toHaveTextContent('Beta');
+    await user.keyboard('{Enter}');
+    expect(onSelectChat).toHaveBeenCalledWith(chatB);
+  });
+
+  it('never flashes stale remote snippets while the next query is debouncing', async () => {
+    const user = userEvent.setup();
+    api.searchChats
+      .mockResolvedValueOnce([{ chatId: baseChat.chatId, snippet: '旧命中' }])
+      .mockResolvedValue([]);
+    render(
+      <CommandPalette
+        open
+        chats={[baseChat]}
+        roles={[role]}
+        theme="light"
+        onClose={vi.fn()}
+        onSelectChat={vi.fn()}
+        onNewChatWithRole={vi.fn()}
+        onNewChat={vi.fn()}
+        onNewChatInDirectory={vi.fn()}
+        onOpenArchived={vi.fn()}
+        onToggleSidebar={vi.fn()}
+        onToggleTheme={vi.fn()}
+        onNavigate={vi.fn()}
+      />
+    );
+    const input = screen.getByRole('textbox', { name: '搜索会话、智能体或动作' });
+    await user.type(input, '旧词');
+    expect(await screen.findByText('匹配内容：旧命中')).toBeVisible();
+    await user.clear(input);
+    await user.type(input, '新词');
+    expect(screen.queryByText('匹配内容：旧命中')).toBeNull();
+  });
+
+  it('adds the server snippet when the chat matched only through a hidden first message', async () => {
+    const user = userEvent.setup();
+    api.searchChats.mockResolvedValue([
+      { chatId: baseChat.chatId, snippet: '服务端摘要' }
+    ]);
+    render(
+      <CommandPalette
+        open
+        chats={[baseChat]}
+        roles={[role]}
+        firstMessageByChatId={{ [baseChat.chatId]: 'ZEPHYR_DEEP 首条消息' }}
+        theme="light"
+        onClose={vi.fn()}
+        onSelectChat={vi.fn()}
+        onNewChatWithRole={vi.fn()}
+        onNewChat={vi.fn()}
+        onNewChatInDirectory={vi.fn()}
+        onOpenArchived={vi.fn()}
+        onToggleSidebar={vi.fn()}
+        onToggleTheme={vi.fn()}
+        onNavigate={vi.fn()}
+      />
+    );
+    const input = screen.getByRole('textbox', { name: '搜索会话、智能体或动作' });
+    await user.type(input, 'ZEPHYR_DEEP');
+    expect(await screen.findByText(/匹配内容：服务端摘要/)).toBeVisible();
   });
 });

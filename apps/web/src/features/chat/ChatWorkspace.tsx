@@ -92,6 +92,7 @@ import {
   RIGHT_PANEL_WIDTH_WIDE
 } from '../../app/workbenchLayoutPrefs.js';
 import {
+  collectWorkspaceMentionTree,
   mergeWorkspaceMentionCandidates,
   type WorkspaceMentionCandidate
 } from './atMentions.js';
@@ -1043,7 +1044,10 @@ function LocalCommandCard({ entry }: { readonly entry: LocalCommandEntry }) {
 function ShellCommandCard({ entry }: { readonly entry: ShellCommandEntry }) {
   const [expanded, setExpanded] = useState(false);
   const [copyStatus, setCopyStatus] = useState<'idle' | 'copied' | 'error'>('idle');
-  const output = [entry.stdout, entry.stderr].filter((part) => part !== '').join('\n');
+  const output = [entry.stdout, entry.stderr]
+    .filter((part) => part !== '')
+    .join('\n')
+    .replace(/\r?\n$/, '');
   const lines = output === '' ? [] : output.split(/\r?\n/);
   const collapsible = lines.length > 14;
   const shown = collapsible && !expanded ? lines.slice(0, 14).join('\n') : output;
@@ -1053,17 +1057,15 @@ function ShellCommandCard({ entry }: { readonly entry: ShellCommandEntry }) {
       : entry.exitCode === 0
         ? { label: '退出码 0', tone: 'ok' }
         : { label: `退出码 ${entry.exitCode ?? '未知'}`, tone: 'error' };
-  const copyOutput = () => {
-    void navigator.clipboard
-      .writeText(output)
-      .then(() => {
-        setCopyStatus('copied');
-        window.setTimeout(() => setCopyStatus('idle'), 1600);
-      })
-      .catch(() => {
-        setCopyStatus('error');
-        window.setTimeout(() => setCopyStatus('idle'), 1600);
-      });
+  const copyOutput = async () => {
+    try {
+      await navigator.clipboard.writeText(output);
+      setCopyStatus('copied');
+    } catch {
+      setCopyStatus('error');
+    } finally {
+      window.setTimeout(() => setCopyStatus('idle'), 1600);
+    }
   };
   return (
     <article className="shell-command" aria-label={`本机命令 ! ${entry.command}`}>
@@ -3310,79 +3312,26 @@ function ChatWorkspaceSession({
         mentionTreeStateRef.current.contextKey === ctxKey
           ? mentionTreeStateRef.current.map
           : EMPTY_MENTION_TREE_MAP;
-      const existingRoot = currentTreeMap.get('');
-      let rootEntries = existingRoot;
-      if (rootEntries === undefined) {
-        const rootResult = await chatApi.getChatWorkspaceTree(
-          targetChatId,
-          '',
-          controller.signal
-        );
-        if (
-          controller.signal.aborted ||
-          seq !== mentionSeqRef.current ||
-          ctxKey !== mentionContextLatestRef.current ||
-          rootResult.chatId !== targetChatId
-        ) {
-          return;
-        }
-        rootEntries = rootResult.status === 'ready' ? rootResult.entries : [];
-        const capturedRoot = rootEntries;
-        setMentionTreeState((prev) => {
-          const base = prev.contextKey === ctxKey ? prev.map : EMPTY_MENTION_TREE_MAP;
-          const next = new Map(base);
-          next.set('', capturedRoot);
-          return { contextKey: ctxKey, map: next };
-        });
-      }
-
-      const subdirs = rootEntries
-        .filter(
-          (entry) =>
-            entry.kind === 'directory' &&
-            entry.expandable &&
-            !entry.ignoredOrHeavy &&
-            currentTreeMap.get(entry.path) === undefined
-        )
-        .slice(0, 6);
-
-      if (subdirs.length > 0) {
-        const results = await Promise.allSettled(
-          subdirs.map((dir) =>
-            chatApi.getChatWorkspaceTree(targetChatId, dir.path, controller.signal)
-          )
-        );
-        if (
-          controller.signal.aborted ||
-          seq !== mentionSeqRef.current ||
-          ctxKey !== mentionContextLatestRef.current
-        ) {
-          return;
-        }
-        const loadedDirs: Array<readonly [string, readonly ChatWorkspaceTreeEntry[]]> = [];
-        for (let i = 0; i < subdirs.length; i += 1) {
-          const outcome = results[i];
-          const dir = subdirs[i];
+      await collectWorkspaceMentionTree({
+        fetchTree: async (dirPath, signal) => {
+          const result = await chatApi.getChatWorkspaceTree(targetChatId, dirPath, signal);
+          return result.chatId === targetChatId && result.status === 'ready'
+            ? result.entries
+            : [];
+        },
+        signal: controller.signal,
+        ...(currentTreeMap.size === 0 ? {} : { existing: currentTreeMap }),
+        onUpdate: (map) => {
           if (
-            outcome?.status === 'fulfilled' &&
-            dir !== undefined &&
-            outcome.value.chatId === targetChatId &&
-            outcome.value.status === 'ready'
+            controller.signal.aborted ||
+            seq !== mentionSeqRef.current ||
+            ctxKey !== mentionContextLatestRef.current
           ) {
-            loadedDirs.push([dir.path, outcome.value.entries]);
+            return;
           }
+          setMentionTreeState({ contextKey: ctxKey, map });
         }
-        if (loadedDirs.length > 0) {
-          setMentionTreeState((prev) => {
-            const base = prev.contextKey === ctxKey ? prev.map : EMPTY_MENTION_TREE_MAP;
-            const next = new Map(base);
-            for (const [dirPath, entries] of loadedDirs) {
-              next.set(dirPath, entries);
-            }
-            return { contextKey: ctxKey, map: next };
-          });
-        }
-      }
+      });
       if (
         !controller.signal.aborted &&
         seq === mentionSeqRef.current &&
@@ -5443,7 +5392,7 @@ function ChatWorkspaceSession({
         setSendError('本机命令 `!` 不能附带附件或文件引用，请先移除后再运行。');
         return false;
       }
-      if (chat.directory === undefined || chat.directory.trim() === '') {
+      if (data.chat.directory === undefined || data.chat.directory.trim() === '') {
         setSendError('请先为对话绑定工作区目录，再使用 `!` 运行本机命令。');
         return false;
       }
@@ -8070,7 +8019,7 @@ function ChatWorkspaceSession({
             onChange={updateDraft}
             projectRefs={draftRefs}
             onProjectRefsChange={updateProjectRefs}
-            projectContext={projectContext}
+            projectContext={data.chat.directory === undefined ? null : projectContext}
             mountedSkills={authoritativeMountedSkills}
             mountedSkillsReady={skillsVerificationReady}
             activeSkill={draftActiveSkill}
