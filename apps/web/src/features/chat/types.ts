@@ -522,6 +522,36 @@ export interface MemoryConnectionSummary {
   readonly missing: readonly string[];
 }
 
+export interface MemoryItemEntity {
+  readonly name: string;
+  readonly entityType: string;
+  readonly observations: readonly string[];
+}
+
+export interface MemoryItemRelation {
+  readonly from: string;
+  readonly to: string;
+  readonly relationType: string;
+}
+
+export interface MemoryItemsResult {
+  readonly connectionId: string;
+  readonly archived: boolean;
+  readonly entities: readonly MemoryItemEntity[];
+  readonly relations: readonly MemoryItemRelation[];
+}
+
+export interface MemoryItemAddRequest {
+  readonly entityName: string;
+  readonly entityType?: string;
+  readonly observation: string;
+}
+
+export interface MemoryItemDeleteRequest {
+  readonly entityName: string;
+  readonly observation?: string;
+}
+
 export interface MemoryConnectionDraft {
   readonly name: string;
   readonly description?: string;

@@ -7,6 +7,7 @@ export type MemoryConnectionErrorCode =
   | 'memory_connection_invalid'
   | 'memory_connection_not_found'
   | 'memory_connection_revision_conflict'
+  | 'memory_connection_archived'
   | 'memory_data_unavailable';
 
 const STATUS: Readonly<Record<MemoryConnectionErrorCode, number>> = {
@@ -18,6 +19,7 @@ const STATUS: Readonly<Record<MemoryConnectionErrorCode, number>> = {
   memory_connection_invalid: 400,
   memory_connection_not_found: 404,
   memory_connection_revision_conflict: 409,
+  memory_connection_archived: 409,
   memory_data_unavailable: 503
 };
 

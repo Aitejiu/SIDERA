@@ -265,7 +265,7 @@ describe('Skills directory', () => {
 
     await user.click(screen.getByRole('button', { name: '新建技能' }));
     await user.type(screen.getByRole('textbox', { name: 'Skill 显示名称' }), '新建技能');
-    await user.click(screen.getByRole('button', { name: '创建并保存包' }));
+    await user.click(screen.getByRole('button', { name: '创建技能' }));
 
     await waitFor(() => expect(api.saveSkillPackage).toHaveBeenCalledTimes(1));
     expect(api.createResource).toHaveBeenCalledWith({
@@ -318,7 +318,7 @@ describe('Skills directory', () => {
     await user.type(screen.getByRole('textbox', { name: 'Skill 显示名称' }), '角色专属');
     await user.click(screen.getByRole('combobox', { name: '技能适用范围' }));
     await user.click(screen.getByRole('option', { name: /^目录角色/ }));
-    await user.click(screen.getByRole('button', { name: '创建并保存包' }));
+    await user.click(screen.getByRole('button', { name: '创建技能' }));
     await waitFor(() => expect(api.saveSkillPackage).toHaveBeenCalledTimes(1));
     expect(api.createResource).toHaveBeenCalledWith({
       kind: 'skill',
@@ -346,7 +346,7 @@ describe('Skills directory', () => {
 
     await user.click(screen.getByRole('button', { name: '新建技能' }));
     await user.type(screen.getByRole('textbox', { name: 'Skill 显示名称' }), '保留草稿');
-    await user.click(screen.getByRole('button', { name: '创建并保存包' }));
+    await user.click(screen.getByRole('button', { name: '创建技能' }));
     await screen.findByRole('dialog', { name: '已创建技能，包尚未保存' });
     expect(api.createResource).toHaveBeenCalledTimes(1);
     expect(api.saveSkillPackage).toHaveBeenCalledTimes(1);

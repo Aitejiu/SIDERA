@@ -10604,3 +10604,147 @@
 .path-field-row .quiet-button {
   flex: 0 0 auto;
 }
+
+
+.usage-kpi__value--empty {
+  font-size: 15px;
+  line-height: 1.4;
+  font-weight: 500;
+  white-space: nowrap;
+  color: var(--muted);
+}
+
+.runtime-model-list__create {
+  margin-left: auto;
+  flex: 0 0 auto;
+}
+
+.mount-to-agents {
+  display: grid;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.mount-to-agents legend {
+  padding: 0;
+  color: var(--secondary);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.mount-to-agents__pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.mount-to-agents__pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 28px;
+  padding: 0 9px;
+  border: 1px solid var(--control-border);
+  border-radius: 999px;
+  background: var(--surface-subtle);
+  color: var(--secondary);
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.mount-to-agents__pill.is-selected {
+  border-color: var(--focus);
+  background: var(--selected);
+  color: var(--ink);
+}
+
+.mount-to-agents__pill:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.role-tab__empty-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+.mcp-templates {
+  display: grid;
+  gap: 6px;
+}
+
+.mcp-templates__pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.memory-items {
+  gap: 12px;
+}
+
+.memory-items__quick-add {
+  display: grid;
+  gap: 8px;
+  padding: 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  background: var(--surface-subtle);
+}
+
+.memory-items__list {
+  display: grid;
+  gap: 8px;
+}
+
+.memory-items__entity {
+  display: grid;
+  gap: 6px;
+  padding: 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+}
+
+.memory-items__entity header {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.memory-items__entity header .quiet-button {
+  margin-left: auto;
+}
+
+.memory-items__entity ul {
+  display: grid;
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.memory-items__entity li {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  color: var(--secondary);
+  font-size: 12px;
+  line-height: 18px;
+}
+
+.memory-items__entity li span {
+  flex: 1 1 auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.memory-items__icon {
+  display: inline-flex;
+  color: var(--primary);
+}

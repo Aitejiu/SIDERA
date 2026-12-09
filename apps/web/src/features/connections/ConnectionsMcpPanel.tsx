@@ -378,8 +378,16 @@ export function ConnectionsMcpPanel({
           <p>
             {scope === 'archived'
               ? '归档后的服务会出现在这里，仅供查看。'
-              : '使用右上角「添加 MCP 服务」创建，支持表单或标准 JSON，并可以当场测试连接。'}
+              : '添加本地或远程 MCP 工具服务，测试连接通过后即可分配给智能体。'}
           </p>
+          {scope === 'archived' ? null : (
+            <div className="role-tab__empty-actions">
+              <button type="button" className="primary-button" onClick={() => setDialog({})}>
+                <Zap size={14} aria-hidden="true" />
+                添加第一个 MCP 服务
+              </button>
+            </div>
+          )}
         </div>
       ) : (
         <ul className="mcp-service-list" aria-label="MCP 服务列表">
@@ -506,6 +514,7 @@ export function ConnectionsMcpPanel({
           {...(dialog.resource === undefined ? {} : { resource: dialog.resource })}
           credentials={credentials}
           roles={roles}
+          {...(onRolesChanged === undefined ? {} : { onRolesChanged })}
           onClose={() => setDialog(null)}
           onSaved={(result) => {
             setDialog(null);

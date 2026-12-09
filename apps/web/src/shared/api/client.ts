@@ -34,6 +34,9 @@ import type {
   McpProbeResult,
   MemoryConnectionDraft,
   MemoryConnectionSummary,
+  MemoryItemAddRequest,
+  MemoryItemDeleteRequest,
+  MemoryItemsResult,
   ModelInspectionRequest,
   ModelSelection,
   OpenLocalWorkspaceTargetReceipt,
@@ -797,6 +800,32 @@ export const chatApi = {
       `/api/memory-connections/${encodeURIComponent(resourceId)}/archive`,
       { method: 'POST' },
       { expectedRevision }
+    ),
+  getMemoryItems: (resourceId: string, signal?: AbortSignal) =>
+    request<MemoryItemsResult>(
+      `/api/memory-connections/${encodeURIComponent(resourceId)}/items`,
+      { signal }
+    ),
+  addMemoryItem: (resourceId: string, input: MemoryItemAddRequest) =>
+    request<MemoryItemsResult>(
+      `/api/memory-connections/${encodeURIComponent(resourceId)}/items`,
+      { method: 'POST' },
+      input
+    ),
+  deleteMemoryItem: (resourceId: string, input: MemoryItemDeleteRequest) =>
+    request<MemoryItemsResult>(
+      `/api/memory-connections/${encodeURIComponent(resourceId)}/items/delete`,
+      { method: 'POST' },
+      input
+    ),
+  importSkillDirectory: (body: {
+    readonly directory: string;
+    readonly roleId?: string;
+  }) =>
+    request<ImportHostSkillsResult>(
+      '/api/skills/import-directory',
+      { method: 'POST' },
+      body
     ),
   listResources: (includeArchived = false) =>
     request<readonly ResourceSummary[]>(

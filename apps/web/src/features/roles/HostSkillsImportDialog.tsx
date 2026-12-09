@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { RefreshCw, Search } from 'lucide-react';
+import { FolderOpen, RefreshCw, Search } from 'lucide-react';
 
 import type {
   DiscoveredHostSkill,
@@ -104,6 +104,7 @@ export function HostSkillsImportDialog({
   const [sourceFilter, setSourceFilter] = useState('all');
   const [selected, setSelected] = useState<ReadonlySet<string>>(new Set());
   const [busy, setBusy] = useState(false);
+  const [directoryBusy, setDirectoryBusy] = useState(false);
   const [importError, setImportError] = useState<string | null>(null);
   const [progress, setProgress] = useState<{ done: number; total: number } | null>(null);
   const mounted = useRef(true);
@@ -126,21 +127,8 @@ export function HostSkillsImportDialog({
       const rows = await chatApi.listHostDiscoveredSkills();
       if (!mounted.current) return;
       setSkills(rows);
-      // Library entry imports everything new/updated in one gesture; an agent
-      // entry starts empty so a 100+ skill scan never mounts itself silently.
-      setSelected(
-        roleId === undefined
-          ? new Set(
-              rows
-                .filter(
-                  (row) =>
-                    row.importable &&
-                    (row.status === 'new' || row.status === 'update_available')
-                )
-                .map((row) => row.key)
-            )
-          : new Set()
-      );
+      // Never pre-select a large scan; every entry point starts at 0.
+      setSelected(new Set());
     } catch (loadError) {
       if (mounted.current) {
         setError(loadError instanceof Error ? loadError.message : String(loadError));
@@ -206,6 +194,33 @@ export function HostSkillsImportDialog({
     });
   };
 
+  const importDirectory = async () => {
+    if (directoryBusy || busy) return;
+    setDirectoryBusy(true);
+    setImportError(null);
+    try {
+      const picked = await chatApi.pickSystemPath({
+        mode: 'directory',
+        prompt: '选择包含 SKILL.md 的本地技能文件夹',
+        authorizeWorkspace: false
+      });
+      if (picked.cancelled || picked.path === null) return;
+      const result = await chatApi.importSkillDirectory({
+        directory: picked.path,
+        ...(roleId === undefined ? {} : { roleId })
+      });
+      onImported(result);
+    } catch (directoryError) {
+      setImportError(
+        `导入技能目录失败：${
+          directoryError instanceof Error ? directoryError.message : String(directoryError)
+        }`
+      );
+    } finally {
+      setDirectoryBusy(false);
+    }
+  };
+
   const submit = async () => {
     if (busy || selected.size === 0) return;
     setBusy(true);
@@ -265,7 +280,7 @@ export function HostSkillsImportDialog({
       title="从本机导入技能"
       description={
         roleId === undefined
-          ? '扫描本机已有技能目录，默认选中全部新发现与可更新项，可一次导入或更新整个技能库。'
+          ? '扫描本机已有技能目录，默认不勾选；确认后一次导入或更新选中的技能。'
           : '勾选要导入并直接挂载给当前智能体的技能。默认不勾选，避免一次挂载过多技能。'
       }
       onClose={busy ? () => undefined : onClose}
@@ -308,12 +323,31 @@ export function HostSkillsImportDialog({
         <button
           type="button"
           className="quiet-button"
+          onClick={() => void importDirectory()}
+          disabled={loading || busy || directoryBusy}
+        >
+          <FolderOpen size={13} aria-hidden="true" />
+          {directoryBusy ? '正在导入…' : '从本地文件夹导入…'}
+        </button>
+        <button
+          type="button"
+          className="quiet-button"
           onClick={() => void load()}
           disabled={loading || busy}
         >
           <RefreshCw size={13} aria-hidden="true" />
           重新扫描
         </button>
+        {selected.size > 0 ? (
+          <button
+            type="button"
+            className="quiet-button"
+            onClick={() => setSelected(new Set())}
+            disabled={busy}
+          >
+            清空已选
+          </button>
+        ) : null}
         <label className="host-skills-selectall">
           <input
             type="checkbox"

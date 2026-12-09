@@ -320,7 +320,13 @@ export function RuntimeUsageDashboard({
 
               <div className="usage-kpi">
                 <span className="usage-kpi__label">缓存命中率</span>
-                <strong className="usage-kpi__value">
+                <strong
+                  className={`usage-kpi__value${
+                    activeSummary.totals.cacheHitRate === null
+                      ? ' usage-kpi__value--empty'
+                      : ''
+                  }`}
+                >
                   {formatRatePercent(activeSummary.totals.cacheHitRate, '— / 未报告')}
                 </strong>
                 <span className="usage-kpi__sub">

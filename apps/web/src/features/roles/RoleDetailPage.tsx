@@ -472,6 +472,7 @@ function RoleDetailLoaded({
       ) : view === 'skills' ? (
         <RoleSkillsTab
           role={role}
+          roles={roles}
           {...(roleRuntime === undefined ? {} : { runtime: roleRuntime })}
           resources={resources}
           resourcesError={resourcesError}

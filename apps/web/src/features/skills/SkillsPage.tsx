@@ -457,7 +457,19 @@ export function SkillsPage({
         ) : (
           <EmptyState
             title="还没有技能"
-            description="使用上方的「新建技能」手工创建 SKILL.md 草稿，或从本机目录导入完整文件包。"
+            description="创建第一个技能，或从本机目录导入完整文件包。"
+            action={
+              <div className="config-page__actions">
+                <button type="button" className="primary-button" onClick={() => setCreateOpen(true)}>
+                  <Plus size={14} aria-hidden="true" />
+                  创建第一个技能
+                </button>
+                <button type="button" className="quiet-button" onClick={() => setImportOpen(true)}>
+                  <Download size={14} aria-hidden="true" />
+                  导入第一个技能
+                </button>
+              </div>
+            }
           />
         )
       ) : (

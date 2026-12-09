@@ -447,6 +447,9 @@ export function App() {
   const [route, setRoute] = useState<Route>(readRoute);
   const lastSkillsUrlRef = useRef('/skills');
   const [presetCreateRuntimeId, setPresetCreateRuntimeId] = useState<string | null>(null);
+  const [presetCreateModel, setPresetCreateModel] = useState<
+    { readonly providerId: string; readonly modelId: string } | null
+  >(null);
   const [newAgentOpen, setNewAgentOpen] = useState(false);
   const [archivedChats, setArchivedChats] = useState<readonly ChatSummary[]>([]);
   const [sidebarArchivedView, setSidebarArchivedView] = useState(false);
@@ -1597,6 +1600,7 @@ export function App() {
       if (modelSelection === undefined) {
         // Never persist an unusable config/role: let the user finish login or
         // model selection in the prefilled create-agent dialog instead.
+        setPresetCreateModel(null);
         setPresetCreateRuntimeId(runtime.runtimeId);
         return;
       }
@@ -2445,7 +2449,10 @@ export function App() {
             roles={roles}
             runtimeStatuses={runtimeStatuses}
             onRuntimeStatusUpdated={handleRuntimeStatusUpdated}
-            onCreateAgentForRuntime={(runtimeId) => setPresetCreateRuntimeId(runtimeId)}
+            onCreateAgentForRuntime={(runtimeId, model) => {
+              setPresetCreateModel(model ?? null);
+              setPresetCreateRuntimeId(runtimeId);
+            }}
             onChanged={() => {
               void refreshRuntimes();
             }}
@@ -2468,7 +2475,10 @@ export function App() {
             onOpenRuntime={(id) => openObject('runtime', id)}
             onSetPreferredRuntime={handleSetPreferredRuntime}
             onOpenRole={(roleId) => openObject('role', roleId)}
-            onCreateAgentForRuntime={(runtimeId) => setPresetCreateRuntimeId(runtimeId)}
+            onCreateAgentForRuntime={(runtimeId) => {
+              setPresetCreateModel(null);
+              setPresetCreateRuntimeId(runtimeId);
+            }}
             onOpenRuntimeConfig={(configId) => openObject('runtime-config', configId)}
             onOpenRuntimeConfigs={handleOpenRuntimeConfigs}
             onObjectTitle={renameRuntimeTitle}
@@ -2830,6 +2840,7 @@ export function App() {
       {presetCreateRuntimeId !== null || newAgentOpen ? (
         <NewAgentDialog
           initialRuntimeId={presetCreateRuntimeId ?? undefined}
+          {...(presetCreateModel === null ? {} : { initialModel: presetCreateModel })}
           configs={configs}
           runtimes={runtimes}
           runtimePreferences={runtimePreferences}
@@ -2842,10 +2853,12 @@ export function App() {
           credentials={credentials}
           onClose={() => {
             setPresetCreateRuntimeId(null);
+            setPresetCreateModel(null);
             setNewAgentOpen(false);
           }}
           onCreated={(role, options) => {
             setPresetCreateRuntimeId(null);
+            setPresetCreateModel(null);
             setNewAgentOpen(false);
             void handleRoleCreated(role, options);
           }}

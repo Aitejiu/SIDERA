@@ -17,6 +17,74 @@ import { resolveMemoryEngine, type MemoryEngine } from './engine.js';
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
+export interface MemoryGraphEntity {
+  readonly name: string;
+  readonly entityType: string;
+  readonly observations: readonly string[];
+}
+
+export interface MemoryGraphRelation {
+  readonly from: string;
+  readonly to: string;
+  readonly relationType: string;
+}
+
+export interface MemoryItemsView {
+  readonly connectionId: string;
+  readonly archived: boolean;
+  readonly entities: readonly MemoryGraphEntity[];
+  readonly relations: readonly MemoryGraphRelation[];
+}
+
+export interface AddMemoryItemInput {
+  readonly entityName: string;
+  readonly entityType?: string;
+  readonly observation: string;
+}
+
+export interface DeleteMemoryItemInput {
+  readonly entityName: string;
+  readonly observation?: string;
+}
+
+interface KnowledgeGraphLike {
+  loadGraph(): Promise<{
+    readonly entities: readonly MemoryGraphEntity[];
+    readonly relations: readonly MemoryGraphRelation[];
+  }>;
+  createEntities(
+    entities: readonly {
+      readonly name: string;
+      readonly entityType: string;
+      readonly observations: readonly string[];
+    }[]
+  ): Promise<unknown>;
+  addObservations(
+    observations: readonly {
+      readonly entityName: string;
+      readonly contents: readonly string[];
+    }[]
+  ): Promise<unknown>;
+  deleteEntities(entityNames: readonly string[]): Promise<unknown>;
+  deleteObservations(
+    deletions: readonly {
+      readonly entityName: string;
+      readonly observations: readonly string[];
+    }[]
+  ): Promise<unknown>;
+}
+
+type KnowledgeGraphConstructor = new (memoryFilePath: string) => KnowledgeGraphLike;
+
+async function knowledgeGraphManager(filePath: string): Promise<KnowledgeGraphLike> {
+  // The pinned engine intentionally ships executable JS without type declarations.
+  // @ts-expect-error -- @modelcontextprotocol/server-memory has no .d.ts export.
+  const module = (await import('@modelcontextprotocol/server-memory/dist/index.js')) as {
+    readonly KnowledgeGraphManager: KnowledgeGraphConstructor;
+  };
+  return new module.KnowledgeGraphManager(filePath);
+}
+
 export interface MemoryConnectionSummary {
   readonly connectionId: string;
   readonly resourceRef: ResourceRef;
@@ -282,6 +350,120 @@ export class MemoryConnectionService {
       throw error;
     }
     return this.#summary(archived, true);
+  }
+
+  async #managedSummary(resourceId: string): Promise<ResourceSummary> {
+    let summary: ResourceSummary;
+    try {
+      summary = await this.#catalog.service.getResource({ resourceId });
+    } catch {
+      throw new MemoryConnectionError(
+        'memory_connection_not_found',
+        'The managed memory connection was not found.'
+      );
+    }
+    if (!isManaged(summary)) {
+      throw new MemoryConnectionError(
+        'memory_connection_not_found',
+        'The managed memory connection was not found.'
+      );
+    }
+    return summary;
+  }
+
+  async #graph(resourceId: string): Promise<MemoryItemsView> {
+    const summary = await this.#managedSummary(resourceId);
+    if (this.#dataStatus(resourceId) !== 'ok') {
+      throw new MemoryConnectionError(
+        'memory_data_unavailable',
+        'The managed memory data file is missing or unsafe.'
+      );
+    }
+    const manager = await knowledgeGraphManager(fileFor(this.#root, resourceId));
+    const graph = await manager.loadGraph();
+    return {
+      connectionId: resourceId,
+      archived: summary.archived === true,
+      entities: graph.entities.map((entity) => ({
+        name: entity.name,
+        entityType: entity.entityType,
+        observations: [...entity.observations]
+      })),
+      relations: graph.relations.map((relation) => ({
+        from: relation.from,
+        to: relation.to,
+        relationType: relation.relationType
+      }))
+    };
+  }
+
+  async items(resourceId: string): Promise<MemoryItemsView> {
+    return this.#graph(resourceId);
+  }
+
+  async addItem(resourceId: string, input: AddMemoryItemInput): Promise<MemoryItemsView> {
+    const summary = await this.#managedSummary(resourceId);
+    if (summary.archived) {
+      throw new MemoryConnectionError(
+        'memory_connection_archived',
+        'Archived memory connections are read-only.'
+      );
+    }
+    if (this.#dataStatus(resourceId) !== 'ok') {
+      throw new MemoryConnectionError(
+        'memory_data_unavailable',
+        'The managed memory data file is missing or unsafe.'
+      );
+    }
+    const manager = await knowledgeGraphManager(fileFor(this.#root, resourceId));
+    const entityType = input.entityType?.trim() || '偏好与记忆';
+    await manager.createEntities([
+      {
+        name: input.entityName,
+        entityType,
+        observations: [input.observation]
+      }
+    ]);
+    await manager.addObservations([
+      { entityName: input.entityName, contents: [input.observation] }
+    ]);
+    return this.#graph(resourceId);
+  }
+
+  async deleteItem(
+    resourceId: string,
+    input: DeleteMemoryItemInput
+  ): Promise<MemoryItemsView> {
+    const summary = await this.#managedSummary(resourceId);
+    if (summary.archived) {
+      throw new MemoryConnectionError(
+        'memory_connection_archived',
+        'Archived memory connections are read-only.'
+      );
+    }
+    if (this.#dataStatus(resourceId) !== 'ok') {
+      throw new MemoryConnectionError(
+        'memory_data_unavailable',
+        'The managed memory data file is missing or unsafe.'
+      );
+    }
+    const manager = await knowledgeGraphManager(fileFor(this.#root, resourceId));
+    if (input.observation === undefined) {
+      await manager.deleteEntities([input.entityName]);
+    } else {
+      await manager.deleteObservations([
+        { entityName: input.entityName, observations: [input.observation] }
+      ]);
+      const graph = await manager.loadGraph();
+      const entity = graph.entities.find((item) => item.name === input.entityName);
+      const referenced = graph.relations.some(
+        (relation) => relation.from === input.entityName || relation.to === input.entityName
+      );
+      if (entity !== undefined && entity.observations.length === 0 && !referenced) {
+        await manager.deleteEntities([input.entityName]);
+      }
+    }
+    return this.#graph(resourceId);
   }
 
   /**

@@ -16,6 +16,7 @@ import type { FastifyInstance } from 'fastify';
 import {
   CatalogModuleError,
   type CatalogModule,
+  type ResourceRef,
   type ResourceSummary,
   type RoleSummary
 } from '@sidera/catalog';
@@ -347,6 +348,66 @@ async function discoverHostSkills(
   return discovered;
 }
 
+async function directorySkill(
+  catalog: CatalogModule,
+  realSkillDir: string
+): Promise<DiscoveredHostSkill & { readonly packageInput: SkillPackageInput }> {
+  const files = collectSkillFiles(realSkillDir);
+  const rootFile = files.find((file) => file.path === 'SKILL.md');
+  if (rootFile === undefined || rootFile.encoding !== 'utf8') {
+    throw new BadSkill('missing_skill_md');
+  }
+  const directoryName = path.basename(realSkillDir);
+  const rawMetadata = extractSkillFrontmatterMetadata(
+    rootFile.content,
+    MISSING_FRONTMATTER_NAME
+  );
+  const rawName =
+    rawMetadata.name === MISSING_FRONTMATTER_NAME ? undefined : rawMetadata.name;
+  const displayName = rawName ?? directoryName;
+  const skillSlug =
+    slugify(displayName) || slugify(directoryName) || `skill-${createHash('sha256').update(realSkillDir).digest('hex').slice(0, 6)}`;
+  const description = rawMetadata.description.trim().slice(0, 4_000);
+  const needsRewrite = rawName === undefined || !SKILL_NAME.test(rawName);
+  const packageFiles = files.map((file) =>
+    needsRewrite && file.path === 'SKILL.md'
+      ? {
+          path: file.path,
+          encoding: file.encoding,
+          content: rewriteFrontmatterName(file.content, skillSlug)
+        }
+      : { path: file.path, encoding: file.encoding, content: file.content }
+  );
+  const packageInput: SkillPackageInput = {
+    format: 'sidera-skill-v1',
+    files: packageFiles
+  };
+  const validated = validateSkillPackage(packageInput);
+  const resources = await catalog.service.listResources({ includeArchived: false });
+  const existing = findExistingSkill(
+    resources,
+    skillSlug,
+    displayName,
+    validated.manifest.packageHash
+  );
+  return {
+    key: createHash('sha256').update(realSkillDir).digest('hex').slice(0, 16),
+    name: displayName,
+    skillSlug,
+    description,
+    sources: ['local-directory'],
+    fileCount: validated.manifest.files.length,
+    totalBytes: validated.manifest.totalBytes,
+    packageHash: validated.manifest.packageHash,
+    importable: true,
+    status: existing.status,
+    ...(existing.existingResourceId === undefined
+      ? {}
+      : { existingResourceId: existing.existingResourceId }),
+    packageInput
+  };
+}
+
 function publicDto(skill: DiscoveredHostSkill): DiscoveredHostSkillDto {
   return {
     key: skill.key,
@@ -579,6 +640,129 @@ export function registerSkillImportRoutes(
     return {
       data: {
         imported,
+        counts,
+        ...(updatedRole === undefined ? {} : { role: updatedRole })
+      }
+    };
+  });
+
+  app.post('/api/skills/import-directory', async (request) => {
+    const body = bodyObject(request.body);
+    assertKeys(body, ['directory', 'roleId']);
+    const rawDirectory = stringValue(body.directory, 'directory');
+    if (!path.isAbsolute(rawDirectory) || rawDirectory === path.parse(rawDirectory).root) {
+      throw new CatalogModuleError(
+        'invalid_request',
+        "'directory' must be an absolute non-root directory path."
+      );
+    }
+    let realDirectory: string;
+    try {
+      const info = lstatSync(rawDirectory);
+      if (!info.isDirectory() && !info.isSymbolicLink()) {
+        throw new Error('not_directory');
+      }
+      realDirectory = realpathSync(rawDirectory);
+      if (!statSync(realDirectory).isDirectory()) throw new Error('not_directory');
+    } catch {
+      throw new CatalogModuleError(
+        'invalid_request',
+        "'directory' must be an existing directory."
+      );
+    }
+    const roleId =
+      body.roleId === undefined ? undefined : stringValue(body.roleId, 'roleId');
+    if (roleId !== undefined && !UUID.test(roleId)) {
+      throw new CatalogModuleError('invalid_request', "'roleId' must be a UUID.");
+    }
+    let selected: DiscoveredHostSkill & { readonly packageInput: SkillPackageInput };
+    try {
+      selected = await directorySkill(catalog, realDirectory);
+    } catch (error) {
+      const reason = error instanceof BadSkill ? error.reason : 'skill_package_invalid';
+      throw new CatalogModuleError(
+        'invalid_request',
+        `Skill directory cannot be imported (${reason}).`
+      );
+    }
+
+    let targetRole: RoleSummary | undefined;
+    if (roleId !== undefined) {
+      targetRole = await catalog.service.getRole({ roleId });
+      if (targetRole.archived) {
+        throw new CatalogModuleError(
+          'forbidden',
+          'The target role is archived.',
+          'role_archived'
+        );
+      }
+    }
+
+    let imported: ResourceSummary;
+    let counts: { created: number; updated: number; upToDate: number };
+    if (selected.status === 'already_up_to_date' && selected.existingResourceId !== undefined) {
+      imported = await catalog.service.getResource({
+        resourceId: selected.existingResourceId
+      });
+      counts = { created: 0, updated: 0, upToDate: 1 };
+    } else if (selected.status === 'update_available' && selected.existingResourceId !== undefined) {
+      let summary = await catalog.service.getResource({
+        resourceId: selected.existingResourceId
+      });
+      if (summary.description !== selected.description) {
+        summary = await catalog.service.updateResource(summary.resourceId, summary.revision, {
+          description: selected.description
+        });
+      }
+      imported = await catalog.service.saveResourcePackage(
+        summary.resourceId,
+        summary.revision,
+        manageContext(summary),
+        selected.packageInput
+      );
+      counts = { created: 0, updated: 1, upToDate: 0 };
+    } else {
+      const created = await catalog.service.createResource({
+        kind: 'skill',
+        name: selected.name,
+        description: selected.description,
+        ownership: { kind: 'shared' },
+        configuration: {
+          importedFromHost: true,
+          skillSlug: selected.skillSlug,
+          sources: selected.sources
+        }
+      });
+      imported = await catalog.service.saveResourcePackage(
+        created.resourceId,
+        created.revision,
+        manageContext(created),
+        selected.packageInput
+      );
+      counts = { created: 1, updated: 0, upToDate: 0 };
+    }
+
+    let updatedRole: RoleSummary | undefined;
+    if (roleId !== undefined && targetRole !== undefined) {
+      const byResourceId = new Map<string, ResourceRef>();
+      for (const ref of targetRole.resources) {
+        const previous = byResourceId.get(ref.resourceId);
+        if (previous === undefined || ref.revision > previous.revision) {
+          byResourceId.set(ref.resourceId, ref);
+        }
+      }
+      byResourceId.set(imported.resourceId, {
+        resourceId: imported.resourceId,
+        revision: imported.revision
+      });
+      updatedRole = await catalog.service.updateRole(roleId, targetRole.revision, {
+        resources: [...byResourceId.values()]
+      });
+    }
+
+    return {
+      data: {
+        imported: [imported],
         counts,
         ...(updatedRole === undefined ? {} : { role: updatedRole })
       }

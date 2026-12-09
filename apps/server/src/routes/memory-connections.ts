@@ -1,9 +1,31 @@
-import type { FastifyInstance } from 'fastify';
+import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 
 import type { ManagedMemoryDraft } from '@sidera/catalog';
 
+import { isLoopbackPeer, localRequestBoundaryError } from '../config.js';
 import { MemoryConnectionError } from '../memory/errors.js';
 import type { MemoryConnectionService } from '../memory/connections.js';
+
+function assertLocalBoundary(request: FastifyRequest, reply: FastifyReply): boolean {
+  const boundary = localRequestBoundaryError({
+    hostname: request.hostname,
+    origin: request.headers.origin,
+    remoteAddress: request.raw.socket.remoteAddress
+  });
+  if (boundary !== null) {
+    reply.code(403).send({ error: boundary.code, message: boundary.message });
+    return false;
+  }
+  if (!isLoopbackPeer(request.ip)) {
+    reply.code(403).send({
+      error: 'forbidden_peer',
+      message: 'Requests are limited to a loopback client address.'
+    });
+    return false;
+  }
+  reply.header('cache-control', 'no-store');
+  return true;
+}
 
 function bodyObject(value: unknown): Record<string, unknown> {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) {
@@ -18,6 +40,20 @@ function checkKeys(body: Record<string, unknown>, allowed: readonly string[]): v
     }
   }
 }
+function textField(
+  value: unknown,
+  field: string,
+  maxLength: number
+): string {
+  if (typeof value !== 'string' || value.trim() === '' || value.length > maxLength) {
+    throw new MemoryConnectionError(
+      'memory_connection_invalid',
+      `'${field}' must be a non-empty string of at most ${maxLength} characters.`
+    );
+  }
+  return value.trim();
+}
+
 function revision(value: unknown): number {
   if (typeof value !== 'number' || !Number.isInteger(value) || value < 1) {
     throw new MemoryConnectionError('memory_connection_invalid', "'expectedRevision' must be a positive integer.");
@@ -43,11 +79,17 @@ export function registerMemoryConnectionRoutes(
   app: FastifyInstance,
   service: MemoryConnectionService | undefined
 ): void {
-  app.get('/api/memory-connections', async (request) => ({
-    data: await requireService(service).list({ includeArchived: includeArchived(request.query) })
-  }));
+  app.get('/api/memory-connections', async (request, reply) => {
+    if (!assertLocalBoundary(request, reply)) return;
+    return {
+      data: await requireService(service).list({
+        includeArchived: includeArchived(request.query)
+      })
+    };
+  });
 
   app.post('/api/memory-connections', async (request, reply) => {
+    if (!assertLocalBoundary(request, reply)) return;
     const body = bodyObject(request.body);
     checkKeys(body, ['name', 'description', 'ownership']);
     const data = await requireService(service).create(body as unknown as ManagedMemoryDraft);
@@ -55,11 +97,68 @@ export function registerMemoryConnectionRoutes(
     return { data };
   });
 
-  app.get('/api/memory-connections/:resourceId', async (request) => ({
-    data: await requireService(service).get((request.params as { resourceId?: string }).resourceId ?? '')
-  }));
+  app.get('/api/memory-connections/:resourceId', async (request, reply) => {
+    if (!assertLocalBoundary(request, reply)) return;
+    return {
+      data: await requireService(service).get(
+        (request.params as { resourceId?: string }).resourceId ?? ''
+      )
+    };
+  });
 
-  app.post('/api/memory-connections/:resourceId/archive', async (request) => {
+  app.get('/api/memory-connections/:resourceId/items', async (request, reply) => {
+    if (!assertLocalBoundary(request, reply)) return;
+    return {
+      data: await requireService(service).items(
+        (request.params as { resourceId?: string }).resourceId ?? ''
+      )
+    };
+  });
+
+  app.post('/api/memory-connections/:resourceId/items', async (request, reply) => {
+    if (!assertLocalBoundary(request, reply)) return;
+    const body = bodyObject(request.body);
+    checkKeys(body, ['entityName', 'entityType', 'observation']);
+    const entityName = textField(body.entityName, 'entityName', 200);
+    const observation = textField(body.observation, 'observation', 4_000);
+    const entityType =
+      body.entityType === undefined
+        ? undefined
+        : textField(body.entityType, 'entityType', 100);
+    return {
+      data: await requireService(service).addItem(
+        (request.params as { resourceId?: string }).resourceId ?? '',
+        {
+          entityName,
+          ...(entityType === undefined ? {} : { entityType }),
+          observation
+        }
+      )
+    };
+  });
+
+  app.post('/api/memory-connections/:resourceId/items/delete', async (request, reply) => {
+    if (!assertLocalBoundary(request, reply)) return;
+    const body = bodyObject(request.body);
+    checkKeys(body, ['entityName', 'observation']);
+    const entityName = textField(body.entityName, 'entityName', 200);
+    const observation =
+      body.observation === undefined
+        ? undefined
+        : textField(body.observation, 'observation', 4_000);
+    return {
+      data: await requireService(service).deleteItem(
+        (request.params as { resourceId?: string }).resourceId ?? '',
+        {
+          entityName,
+          ...(observation === undefined ? {} : { observation })
+        }
+      )
+    };
+  });
+
+  app.post('/api/memory-connections/:resourceId/archive', async (request, reply) => {
+    if (!assertLocalBoundary(request, reply)) return;
     const body = bodyObject(request.body);
     checkKeys(body, ['expectedRevision']);
     return {

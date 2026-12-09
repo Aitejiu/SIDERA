@@ -204,6 +204,7 @@ describe('NCS-M1 host skills import dialog', () => {
       />
     );
     await screen.findByText('本机技能 000');
+    await user.click(screen.getByRole('checkbox', { name: '全选待导入' }));
     expect(screen.getByText('已选 107 个')).toBeVisible();
     expect(screen.getAllByText('~/.agents').length).toBeGreaterThan(0);
     expect(screen.getAllByText('~/.claude').length).toBeGreaterThan(0);
@@ -263,6 +264,7 @@ describe('NCS-M1 host skills import dialog', () => {
       <HostSkillsImportDialog onClose={() => undefined} onImported={() => undefined} />
     );
     await screen.findByText('本机技能 000');
+    await user.click(screen.getByRole('checkbox', { name: '全选待导入' }));
     await user.click(screen.getByRole('button', { name: '导入所选技能' }));
     const alert = await screen.findByRole('alert');
     expect(alert).toHaveTextContent('导入服务暂不可用');
@@ -284,7 +286,7 @@ describe('NCS-M1 host skills import dialog', () => {
       <HostSkillsImportDialog onClose={() => undefined} onImported={() => undefined} />
     );
     await screen.findByText('本机技能 001');
-    expect(screen.getByText('已选 2 个')).toBeVisible();
+    expect(screen.getByText('已选 0 个')).toBeVisible();
     await user.click(screen.getByRole('button', { name: '可更新' }));
     expect(screen.getByText('本机技能 002')).toBeVisible();
     expect(screen.queryByText('本机技能 001')).not.toBeInTheDocument();

@@ -282,9 +282,9 @@ export function ConnectionsPage({
         title="连接与凭据"
         {...(view === 'credentials' ? { count: credentials.length } : {})}
         description={view === 'memory'
-          ? '托管记忆连接与智能体绑定入口；此页只读取/创建/归档连接，不启动引擎或读取正文。'
+          ? '为智能体配置可跨对话持久保留的本机长期记忆库，支持随时查看、搜索或手动增删。'
           : view === 'mcp'
-            ? '管理共享 MCP 服务定义；支持表单 / JSON 双模编辑、批量预览与当场测试连接，不启动或执行工具。'
+            ? '集中管理本地与远程 MCP 工具服务，支持一键测试连通性并分配给智能体。'
             : '管理独立供应商 API Key 或 MCP 专属密钥；本机 CLI 已在终端登录的账号无需在此重复录入。'}
         actions={
           <>
@@ -366,6 +366,7 @@ export function ConnectionsPage({
           createRequest={memoryCreateRequest}
           refreshRequest={memoryRefreshRequest}
           onChanged={onMemoryChanged}
+          {...(onRolesChanged === undefined ? {} : { onRolesChanged })}
         />
       ) : view === 'mcp' ? (
         <ConnectionsMcpPanel
@@ -426,7 +427,17 @@ export function ConnectionsPage({
           ) : (
             <EmptyState
               title="还没有密钥"
-              description="使用上方的「新建密钥」手工录入一个本机密钥；这不会读取 Native 账号，也不会调用模型。"
+              description="创建第一个本机密钥；这不会读取 Native 账号，也不会调用模型。"
+              action={
+                <button
+                  type="button"
+                  className="primary-button"
+                  onClick={() => setDialog({ kind: 'create' })}
+                >
+                  <Plus size={14} aria-hidden="true" />
+                  创建第一个密钥
+                </button>
+              }
             />
           )
         ) : (

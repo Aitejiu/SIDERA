@@ -47,7 +47,10 @@ interface RuntimeWorkspacePaneProps {
   readonly onSetPreferredRuntime?: (kind: string, runtimeId: string) => Promise<void> | void;
   readonly onOpenRuntimeDetail?: (runtimeId: string) => void;
   readonly onOpenRole?: (roleId: string) => void;
-  readonly onCreateAgentForRuntime?: (runtimeId: string) => void;
+  readonly onCreateAgentForRuntime?: (
+    runtimeId: string,
+    model?: { readonly providerId: string; readonly modelId: string }
+  ) => void;
   readonly onOpenRuntimeConfig?: (runtimeConfigId: string) => void;
   readonly onOpenRuntimeConfigs?: () => void;
   readonly onRefreshDetail?: () => void;
@@ -500,16 +503,6 @@ export function RuntimeWorkspacePane({
                 <ShieldCheck size={14} aria-hidden="true" />
                 {authLoading ? '检查中…' : '检查账号与配额'}
               </button>
-              {onOpenRuntimeDetail ? (
-                <button
-                  type="button"
-                  className="quiet-button"
-                  onClick={() => onOpenRuntimeDetail(runtime.runtimeId)}
-                >
-                  <ExternalLink size={13} aria-hidden="true" />
-                  独立视图
-                </button>
-              ) : null}
               {onRefreshDetail ? (
                 <button
                   type="button"
@@ -865,6 +858,23 @@ export function RuntimeWorkspacePane({
                                   {model.providerId} / {model.modelId}
                                 </span>
                               </span>
+                              {onCreateAgentForRuntime ? (
+                                <button
+                                  type="button"
+                                  className="quiet-button runtime-model-list__create"
+                                  aria-label={`使用模型 ${
+                                    model.displayName ?? model.modelId
+                                  } 新建智能体`}
+                                  onClick={() =>
+                                    onCreateAgentForRuntime(runtime.runtimeId, {
+                                      providerId: model.providerId,
+                                      modelId: model.modelId
+                                    })
+                                  }
+                                >
+                                  新建智能体
+                                </button>
+                              ) : null}
                               <span className="runtime-model-list__badges">
                                 {model.isDefault ? (
                                   <StatusBadge tone="complete">默认</StatusBadge>

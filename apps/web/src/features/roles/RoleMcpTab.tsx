@@ -15,6 +15,7 @@ import { chatApi } from '../../shared/api/client.js';
 import { ErrorNotice, SettingsCard, StatusBadge } from '../config/layout.js';
 import { isManageable, isManagedMemoryResource } from './resources/resourceRefs.js';
 import { McpServerDialog } from './McpServerDialog.js';
+import { MemoryItemsDialog } from '../connections/MemoryItemsDialog.js';
 
 interface ProbeState {
   readonly busy: boolean;
@@ -72,6 +73,7 @@ export function RoleMcpTab({
     readonly MemoryConnectionSummary[]
   >([]);
   const [memoryError, setMemoryError] = useState<string | null>(null);
+  const [viewingMemory, setViewingMemory] = useState<MemoryConnectionSummary | null>(null);
 
   const resourcesCap = runtime?.capabilities.resources;
   const credentialsRefused =
@@ -287,9 +289,22 @@ export function RoleMcpTab({
           <strong>{search.trim() === '' ? '还没有 MCP 服务' : '没有匹配的 MCP 服务'}</strong>
           <p>
             {search.trim() === ''
-              ? '添加一个 MCP 服务，粘贴标准 JSON 即可立即测试连接并挂载。'
+              ? '添加本地或远程 MCP 工具服务，测试连接通过后即可挂载给当前智能体。'
               : `没有服务匹配 “${search.trim()}”。`}
           </p>
+          {search.trim() === '' ? (
+            <div className="role-tab__empty-actions">
+              <button
+                type="button"
+                className="primary-button"
+                onClick={() => setDialog({})}
+                disabled={unavailableReason !== undefined}
+              >
+                <Plus size={14} aria-hidden="true" />
+                添加第一个 MCP 服务
+              </button>
+            </div>
+          ) : null}
         </div>
       ) : (
         <ul className="mcp-switch-list">
@@ -439,6 +454,13 @@ export function RoleMcpTab({
                     </div>
                     <button
                       type="button"
+                      className="quiet-button"
+                      onClick={() => setViewingMemory(connection)}
+                    >
+                      查看记忆
+                    </button>
+                    <button
+                      type="button"
                       role="switch"
                       aria-checked={enabled}
                       aria-label={`${enabled ? '解绑' : '挂载'}记忆 ${connection.name}`}
@@ -492,6 +514,18 @@ export function RoleMcpTab({
               );
             }
             onReloadResources?.();
+          }}
+        />
+      ) : null}
+      {viewingMemory !== null ? (
+        <MemoryItemsDialog
+          connection={viewingMemory}
+          onClose={() => setViewingMemory(null)}
+          onChanged={() => {
+            void chatApi
+              .listMemoryConnections(true)
+              .then(setMemoryConnections)
+              .catch(() => undefined);
           }}
         />
       ) : null}

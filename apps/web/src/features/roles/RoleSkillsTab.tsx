@@ -13,15 +13,18 @@ import { Dialog } from '../../shared/ui/Dialog.js';
 import { ErrorNotice, StatusBadge } from '../config/layout.js';
 import { isManageable } from './resources/resourceRefs.js';
 import { HostSkillsImportDialog } from './HostSkillsImportDialog.js';
+import { SkillCreateDialog } from '../skills/SkillCreateDialog.js';
 
 interface RoleSkillsTabProps {
   readonly role: RoleSummary;
   readonly runtime?: RuntimeInstallation;
   readonly resources: readonly ResourceSummary[];
+  readonly roles?: readonly RoleSummary[];
   readonly resourcesError: string | null;
   readonly onReloadResources?: () => void;
   readonly onRoleChanged: (role: RoleSummary) => void;
   readonly onOpenSkillsPage?: () => void;
+  readonly onRolesChanged?: () => void;
   readonly setResourceEnabled: (ref: ResourceRef, enabled: boolean) => void;
 }
 
@@ -35,15 +38,18 @@ export function RoleSkillsTab({
   role,
   runtime,
   resources,
+  roles = [],
   resourcesError,
   onReloadResources,
   onRoleChanged,
-  onOpenSkillsPage,
+  onOpenSkillsPage: _onOpenSkillsPage,
+  onRolesChanged,
   setResourceEnabled
 }: RoleSkillsTabProps) {
   const [search, setSearch] = useState('');
   const [filter, setFilter] = useState<'all' | 'enabled'>('all');
   const [importOpen, setImportOpen] = useState(false);
+  const [createOpen, setCreateOpen] = useState(false);
   const [previewResource, setPreviewResource] = useState<ResourceSummary | null>(null);
 
   const resourcesCap = runtime?.capabilities.resources;
@@ -149,8 +155,7 @@ export function RoleSkillsTab({
         <button
           type="button"
           className="quiet-button"
-          onClick={() => onOpenSkillsPage?.()}
-          disabled={onOpenSkillsPage === undefined}
+          onClick={() => setCreateOpen(true)}
         >
           <Plus size={14} aria-hidden="true" />
           新建技能
@@ -170,9 +175,21 @@ export function RoleSkillsTab({
           <strong>{query === '' ? '还没有可用的技能' : '没有匹配的技能'}</strong>
           <p>
             {query === ''
-              ? '从本机导入已有技能，或到技能库新建一个。'
+              ? '从本机导入已有技能，或直接在这里新建一个。'
               : `没有技能匹配 “${search.trim()}”。`}
           </p>
+          {query === '' ? (
+            <div className="role-tab__empty-actions">
+              <button type="button" className="primary-button" onClick={() => setCreateOpen(true)}>
+                <Plus size={14} aria-hidden="true" />
+                创建第一个技能
+              </button>
+              <button type="button" className="quiet-button" onClick={() => setImportOpen(true)}>
+                <Upload size={14} aria-hidden="true" />
+                从本机导入技能
+              </button>
+            </div>
+          ) : null}
         </div>
       ) : (
         <ul className="skill-switch-list">
@@ -235,6 +252,22 @@ export function RoleSkillsTab({
         <Download size={13} aria-hidden="true" />
         开关立即保存并指向该技能的最新修订；不需要再点底部保存。
       </p>
+
+      {createOpen ? (
+        <SkillCreateDialog
+          roles={roles}
+          defaultMountRoleIds={[role.roleId]}
+          onRolesChanged={onRolesChanged}
+          onClose={() => setCreateOpen(false)}
+          onCreated={(skill) => {
+            setCreateOpen(false);
+            onReloadResources?.();
+            onRolesChanged?.();
+            void chatApi.getRole(role.roleId).then(onRoleChanged).catch(() => undefined);
+            setPreviewResource(skill);
+          }}
+        />
+      ) : null}
 
       {importOpen ? (
         <HostSkillsImportDialog

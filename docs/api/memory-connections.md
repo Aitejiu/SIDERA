@@ -15,11 +15,35 @@ All routes use the existing loopback write guard, JSON content type, and public 
 | `GET /api/memory-connections?includeArchived=true\|false` | none | `{data: MemoryConnectionSummary[]}` |
 | `POST /api/memory-connections` | `{name, description?, ownership?}` | 201 `{data: MemoryConnectionSummary}` |
 | `GET /api/memory-connections/:resourceId` | none | 200 summary, including archived status |
+| `GET /api/memory-connections/:resourceId/items` | none | 200 `{connectionId, archived, entities, relations}`; ready and archived are readable |
+| `POST /api/memory-connections/:resourceId/items` | `{entityName, entityType?, observation}` | 200 latest graph; archived returns 409 `memory_connection_archived` |
+| `POST /api/memory-connections/:resourceId/items/delete` | `{entityName, observation?}` | 200 latest graph; omitted observation deletes the entity group and its relations |
 | `POST /api/memory-connections/:resourceId/archive` | `{expectedRevision}` | 200 archived summary |
 
 The POST body never accepts a path, command, environment, or secret. Role binding continues through the existing role `resources` PATCH with the returned `resourceRef`; there is no separate binding API.
 
 `ownership` is the existing `{kind:'shared'}` or `{kind:'role', roleId}`.
+
+### Graph items
+
+`GET /items` returns the current entities and relations from the same `memory.jsonl` file:
+
+```json
+{
+  "connectionId": "<resource UUID>",
+  "archived": false,
+  "entities": [
+    {
+      "name": "代码与工具偏好",
+      "entityType": "偏好与记忆",
+      "observations": ["始终使用中文回复，测试统一使用 vitest"]
+    }
+  ],
+  "relations": []
+}
+```
+
+`POST /items` requires `entityName` (1-200 characters), optional `entityType` (1-100), and `observation` (1-4000). If the entity already exists, the observation is appended; otherwise a new entity is created with the supplied or default `偏好与记忆` type. `POST /items/delete` deletes one observation when supplied, then removes an empty entity only when no relation references it; omitting `observation` deletes the whole entity and its relations. Mutations are rejected with `409 memory_connection_archived` on archived connections; reads remain available. All item routes are loopback-only and `cache-control: no-store`.
 
 ## Summary
 
@@ -59,7 +83,7 @@ The data root is the product's configured `dataDir`, not the project workspace, 
 <dataDir>/memory-connections/<resourceId>/memory.jsonl
 ```
 
-New connection directories are `0700`; the empty file is created with `wx` and mode `0600`. The engine owns the JSONL graph and its `<file>.lock`/`.lock.break` coordination. The host does not run a second lock or write graph content.
+New connection directories are `0700`; the empty file is created with `wx` and mode `0600`. The engine owns the JSONL graph and its `<file>.lock`/`.lock.break` coordination. The host does not run a second lock or write graph content. The item routes use the engine's official `KnowledgeGraphManager` against that same file, so reads and mutations share the official schema and cross-process lock protocol.
 
 The same `resourceRef` intentionally shares one file across roles/chats. A new resource UUID gets a new path. Archive and role unbinding never delete the file. The path is derived from the stable resource UUID and survives host restart; a missing/unsafe file is `data-unavailable`, not a reason to allocate a new path. This first stage does not provide import, restore, or permanent purge.
 
@@ -79,6 +103,7 @@ Stable host reason codes:
 | `memory_connection_invalid` | 400 | malformed request/ownership |
 | `memory_connection_not_found` | 404 | id is not a managed connection |
 | `memory_connection_revision_conflict` | 409 | archive expectedRevision is stale |
+| `memory_connection_archived` | 409 | item mutation attempted on an archived connection |
 | `memory_data_unavailable` | 503 | existing data file is missing, symlinked, or not usable |
 
 Only an actual existing target (`EEXIST`) is `memory_path_collision` (409); permission, read-only filesystem, symlink, and other creation failures are `memory_path_unavailable` (503). No error or summary exposes MCP command/environment/headers, a secret, or an absolute data path.

@@ -15,6 +15,11 @@ import { ApiError, chatApi } from '../../shared/api/client.js';
 import { Dialog } from '../../shared/ui/Dialog.js';
 import { StudioSelect } from '../../shared/ui/StudioSelect.js';
 import { syncMountedRolesToRevision } from './AssignResourceToAgentsDialog.js';
+import {
+  MountToAgentsPicker,
+  mountFailureMessage,
+  mountResourceToRoles
+} from './MountToAgentsPicker.js';
 import { expandHomeInput } from '../chat/recentWorkspaces.js';
 
 interface ValueRow {
@@ -281,6 +286,7 @@ interface McpServerDialogProps {
   readonly roles?: readonly RoleSummary[];
   readonly resource?: ResourceSummary;
   readonly credentials: readonly CredentialSummary[];
+  readonly onRolesChanged?: () => void;
   readonly onClose: () => void;
   readonly onSaved: (result: McpServerDialogResult) => void;
 }
@@ -331,6 +337,7 @@ export function McpServerDialog({
   roles = [],
   resource,
   credentials,
+  onRolesChanged,
   onClose,
   onSaved
 }: McpServerDialogProps) {
@@ -350,6 +357,7 @@ export function McpServerDialog({
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [probe, setProbe] = useState<McpProbeResult | null>(null);
+  const [mountRoleIds, setMountRoleIds] = useState<ReadonlySet<string>>(new Set());
   const mcpCredentialOptions = useMemo(
     () =>
       credentials.filter(
@@ -704,6 +712,20 @@ export function McpServerDialog({
           });
           saved.push(await saveResourceDefinition(created, entry.definition));
         }
+        if (role === undefined && mountRoleIds.size > 0) {
+          for (const resource of saved) {
+            const mounted = await mountResourceToRoles(
+              { resourceId: resource.resourceId, revision: resource.revision },
+              [...mountRoleIds],
+              roles
+            );
+            const warning = mountFailureMessage(mounted);
+            if (warning !== null) {
+              syncWarning = syncWarning === undefined ? warning : `${syncWarning} ${warning}`;
+            }
+          }
+          onRolesChanged?.();
+        }
       }
       onSaved({
         resources: saved,
@@ -858,6 +880,74 @@ export function McpServerDialog({
         </button>
       </div>
 
+          {!editing ? (
+            <div className="mcp-templates" role="group" aria-label="常用模板">
+              <span className="config-subline">常用模板</span>
+              <div className="mcp-templates__pills">
+                {[
+                  {
+                    label: '本地文件系统',
+                    apply: () =>
+                      setForm((current) => ({
+                        ...current,
+                        transport: 'stdio',
+                        command: 'npx -y @modelcontextprotocol/server-filesystem /替换为目录路径',
+                        cwd: '',
+                        url: ''
+                      }))
+                  },
+                  {
+                    label: 'Git 仓库工具',
+                    apply: () =>
+                      setForm((current) => ({
+                        ...current,
+                        transport: 'stdio',
+                        command: 'uvx mcp-server-git --repository /替换为仓库路径',
+                        cwd: '',
+                        url: ''
+                      }))
+                  },
+                  {
+                    label: '网页抓取 Fetch',
+                    apply: () =>
+                      setForm((current) => ({
+                        ...current,
+                        transport: 'stdio',
+                        command: 'uvx mcp-server-fetch',
+                        cwd: '',
+                        url: ''
+                      }))
+                  },
+                  {
+                    label: '远程 HTTP 服务',
+                    apply: () =>
+                      setForm((current) => ({
+                        ...current,
+                        transport: 'http',
+                        command: '',
+                        cwd: '',
+                        url: 'https://example.com/mcp'
+                      }))
+                  }
+                ].map((template) => (
+                  <button
+                    key={template.label}
+                    type="button"
+                    className="quiet-button"
+                    onClick={() => {
+                      setTab('form');
+                      setJsonServers(null);
+                      setJsonPreview(null);
+                      setJsonPreviewError(null);
+                      template.apply();
+                    }}
+                  >
+                    {template.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          ) : null}
       {loading ? (
         <p className="config-loading" role="status">正在读取 MCP 定义…</p>
       ) : tab === 'form' ? (
@@ -956,6 +1046,13 @@ export function McpServerDialog({
               />
             </>
           )}
+          {!editing && role === undefined && roles.length > 0 ? (
+            <MountToAgentsPicker
+              roles={roles}
+              selected={mountRoleIds}
+              onChange={setMountRoleIds}
+            />
+          ) : null}
         </div>
       ) : (
         <div className="config-form">

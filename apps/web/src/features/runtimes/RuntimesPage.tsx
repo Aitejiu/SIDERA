@@ -35,7 +35,10 @@ interface RuntimesPageProps {
   readonly roles?: readonly RoleSummary[];
   readonly runtimeStatuses?: Readonly<Record<string, RuntimeNativeStatus>>;
   readonly onRuntimeStatusUpdated?: (status: RuntimeNativeStatus) => void;
-  readonly onCreateAgentForRuntime?: (runtimeId: string) => void;
+  readonly onCreateAgentForRuntime?: (
+    runtimeId: string,
+    model?: { readonly providerId: string; readonly modelId: string }
+  ) => void;
   readonly loading: boolean;
   readonly error: string | null;
   readonly syncing?: boolean;

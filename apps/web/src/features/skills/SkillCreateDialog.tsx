@@ -6,6 +6,11 @@ import { ApiError, chatApi } from '../../shared/api/client.js';
 import { Dialog } from '../../shared/ui/Dialog.js';
 import { StudioSelect } from '../../shared/ui/StudioSelect.js';
 import { ActorAvatar } from '../roles/ActorAvatar.js';
+import {
+  MountToAgentsPicker,
+  mountFailureMessage,
+  mountResourceToRoles
+} from '../roles/MountToAgentsPicker.js';
 import { clearDraft, draftKey, writeDraft } from '../../app/objectDrafts.js';
 import {
   formatBytes,
@@ -17,6 +22,8 @@ import {
 
 interface SkillCreateDialogProps {
   readonly roles: readonly RoleSummary[];
+  readonly defaultMountRoleIds?: readonly string[];
+  readonly onRolesChanged?: () => void;
   readonly onClose: () => void;
   readonly onCreated: (skill: ResourceSummary) => void;
 }
@@ -37,18 +44,68 @@ function packageFiles(files: readonly DraftPackageFile[]) {
   return files.map(({ path, encoding, content }) => ({ path, encoding, content }));
 }
 
-export function SkillCreateDialog({ roles, onClose, onCreated }: SkillCreateDialogProps) {
+function slugFromName(value: string): string {
+  const slug = value
+    .normalize('NFKD')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 64)
+    .replace(/-+$/g, '');
+  return slug || 'custom-skill';
+}
+
+function composeSkillMd(slug: string, description: string, body: string): string {
+  return `---\nname: ${slug || 'custom-skill'}\ndescription: ${JSON.stringify(
+    description.trim() || '本地 Skill 包。'
+  )}\n---\n\n${body.trim() || '在这里写 Skill 指令。'}\n`;
+}
+
+function frontmatterFields(content: string): { name?: string; description?: string } {
+  const match = /^---\r?\n([\s\S]*?)\r?\n---/.exec(content);
+  if (match === null) return {};
+  const raw = match[1] ?? '';
+  const name = /^name:\s*(.+)$/m.exec(raw)?.[1]?.trim();
+  const descriptionRaw = /^description:\s*(.+)$/m.exec(raw)?.[1]?.trim();
+  let description = descriptionRaw;
+  if (descriptionRaw?.startsWith('"')) {
+    try { description = JSON.parse(descriptionRaw) as string; } catch { /* keep raw */ }
+  }
+  return {
+    ...(name === undefined ? {} : { name }),
+    ...(description === undefined ? {} : { description })
+  };
+}
+
+export function SkillCreateDialog({
+  roles,
+  defaultMountRoleIds = [],
+  onRolesChanged,
+  onClose,
+  onCreated
+}: SkillCreateDialogProps) {
   const [mode, setMode] = useState<SourceMode>('manual');
   const [displayName, setDisplayName] = useState('');
+  const [slug, setSlug] = useState('custom-skill');
+  const [slugEdited, setSlugEdited] = useState(false);
   const [description, setDescription] = useState('');
+  const [body, setBody] = useState('在这里写 Skill 指令。');
+  const [sourceOpen, setSourceOpen] = useState(false);
   const [ownershipKind, setOwnershipKind] = useState<'shared' | 'role'>('shared');
   const [roleId, setRoleId] = useState('');
-  const [manualContent, setManualContent] = useState(() => templateSkillMd('', ''));
+  const [mountRoleIds, setMountRoleIds] = useState<ReadonlySet<string>>(
+    () => new Set(defaultMountRoleIds)
+  );
+  const [manualContent, setManualContent] = useState(() =>
+    composeSkillMd('custom-skill', '', '在这里写 Skill 指令。')
+  );
   const manualEdited = useRef(false);
   const [directoryFiles, setDirectoryFiles] = useState<readonly DraftPackageFile[]>([]);
+  const [directoryBusy, setDirectoryBusy] = useState(false);
   const [importError, setImportError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [mountWarning, setMountWarning] = useState<string | null>(null);
   const [created, setCreated] = useState<ResourceSummary | null>(null);
   const [createdFiles, setCreatedFiles] = useState<readonly DraftPackageFile[]>([]);
   const [retryRevision, setRetryRevision] = useState<number | undefined>(undefined);
@@ -63,6 +120,52 @@ export function SkillCreateDialog({ roles, onClose, onCreated }: SkillCreateDial
     } catch (readError) {
       setDirectoryFiles([]);
       setImportError(`读取目录失败：${errorMessage(readError)}`);
+    }
+  };
+
+  const syncSource = (next: {
+    readonly displayName?: string;
+    readonly slug?: string;
+    readonly description?: string;
+    readonly body?: string;
+  }) => {
+    const nextSlug = next.slug ?? slug;
+    const nextDescription = next.description ?? description;
+    const nextBody = next.body ?? body;
+    setManualContent(composeSkillMd(nextSlug, nextDescription, nextBody));
+  };
+
+  const importFromDirectory = async () => {
+    if (directoryBusy) return;
+    setDirectoryBusy(true);
+    setImportError(null);
+    try {
+      const picked = await chatApi.pickSystemPath({
+        mode: 'directory',
+        prompt: '选择包含 SKILL.md 的本地技能文件夹',
+        authorizeWorkspace: false
+      });
+      if (picked.cancelled || picked.path === null) return;
+      const result = await chatApi.importSkillDirectory({
+        directory: picked.path,
+        ...(ownershipKind === 'role' && roleId !== '' ? { roleId } : {})
+      });
+      const imported = result.imported[0];
+      if (imported !== undefined) {
+        if (ownershipKind === 'shared' && mountRoleIds.size > 0) {
+          await mountResourceToRoles(
+            { resourceId: imported.resourceId, revision: imported.revision },
+            [...mountRoleIds],
+            roles
+          );
+        }
+        onRolesChanged?.();
+        onCreated(imported);
+      }
+    } catch (importFailure) {
+      setImportError(`导入技能目录失败：${errorMessage(importFailure)}`);
+    } finally {
+      setDirectoryBusy(false);
     }
   };
 
@@ -149,6 +252,20 @@ export function SkillCreateDialog({ roles, onClose, onCreated }: SkillCreateDial
       try {
         const updated = await savePackage(summary, files);
         clearDraft(draftKey('skill', updated.resourceId, 'package'));
+        const mountTargets =
+          ownership.kind === 'role'
+            ? [ownership.roleId]
+            : [...mountRoleIds];
+        if (mountTargets.length > 0) {
+          const mounted = await mountResourceToRoles(
+            { resourceId: updated.resourceId, revision: updated.revision },
+            mountTargets,
+            roles
+          );
+          onRolesChanged?.();
+          const warning = mountFailureMessage(mounted);
+          if (warning !== null) setMountWarning(warning);
+        }
         onCreated(updated);
       } catch (saveError) {
         rememberDraft(summary, files, errorMessage(saveError));
@@ -183,7 +300,7 @@ export function SkillCreateDialog({ roles, onClose, onCreated }: SkillCreateDial
       title={created === null ? '新建技能' : '已创建技能，包尚未保存'}
       description={
         created === null
-          ? '手工写 SKILL.md，或从本机目录导入完整文件包。保存只写完整文件快照，不执行脚本，也不调用 Native。'
+          ? '填写名称与指令即可创建技能，也可从本地文件夹导入完整技能目录。'
           : '资源引用已确定；重试只保存到同一个 Skill ID，不会重新创建。'
       }
       onClose={busy ? () => undefined : created === null ? onClose : () => onCreated(created)}
@@ -201,7 +318,7 @@ export function SkillCreateDialog({ roles, onClose, onCreated }: SkillCreateDial
               onClick={() => void submit()}
               disabled={busy || displayName.trim() === ''}
             >
-              {busy ? '正在创建…' : '创建并保存包'}
+              {busy ? '正在创建…' : '创建技能'}
             </button>
           </>
         ) : (
@@ -238,14 +355,29 @@ export function SkillCreateDialog({ roles, onClose, onCreated }: SkillCreateDial
                 value={displayName}
                 onChange={(event) => {
                   const next = event.target.value;
+                  const nextSlug = slugEdited ? slug : slugFromName(next);
                   setDisplayName(next);
-                  if (!manualEdited.current) {
-                    setManualContent(templateSkillMd(next, description, 'custom-skill'));
-                  }
+                  if (!slugEdited) setSlug(nextSlug);
+                  setManualContent(composeSkillMd(nextSlug, description, body));
                 }}
                 maxLength={200}
                 autoFocus
                 aria-label="Skill 显示名称"
+              />
+            </label>
+            <label className="field">
+              <span>调用标识（/命令名）</span>
+              <input
+                value={slug}
+                onChange={(event) => {
+                  const next = event.target.value;
+                  setSlug(next);
+                  setSlugEdited(true);
+                  setManualContent(composeSkillMd(next, description, body));
+                }}
+                maxLength={64}
+                spellCheck={false}
+                aria-label="技能调用标识"
               />
             </label>
             <div className="field">
@@ -280,26 +412,80 @@ export function SkillCreateDialog({ roles, onClose, onCreated }: SkillCreateDial
             <span>说明（可选）</span>
             <textarea
               value={description}
-              onChange={(event) => setDescription(event.target.value)}
+              onChange={(event) => {
+                const next = event.target.value;
+                setDescription(next);
+                setManualContent(composeSkillMd(slug, next, body));
+              }}
               rows={2}
               maxLength={4000}
+              aria-label="技能说明"
             />
           </label>
+          {ownershipKind === 'role' && roleId !== '' ? (
+            <p className="config-muted-block">
+              创建后将自动挂载到该专属智能体。
+            </p>
+          ) : (
+            <MountToAgentsPicker
+              roles={roles}
+              selected={mountRoleIds}
+              onChange={setMountRoleIds}
+            />
+          )}
           {mode === 'manual' ? (
-            <label className="field">
-              <span>SKILL.md</span>
-              <textarea
-                className="skills-create-manual"
-                value={manualContent}
-                onChange={(event) => {
-                  manualEdited.current = true;
-                  setManualContent(event.target.value);
-                }}
-                rows={12}
-                spellCheck={false}
-                aria-label="SKILL.md 草稿"
-              />
-            </label>
+            <>
+              <label className="field">
+                <span>技能指令正文（Markdown）</span>
+                <textarea
+                  className="skills-create-manual"
+                  value={body}
+                  onChange={(event) => {
+                    const next = event.target.value;
+                    setBody(next);
+                    setManualContent(composeSkillMd(slug, description, next));
+                  }}
+                  rows={10}
+                  spellCheck={false}
+                  aria-label="技能指令正文"
+                />
+              </label>
+              <button
+                type="button"
+                className="quiet-button skills-create-source-toggle"
+                aria-expanded={sourceOpen}
+                onClick={() => setSourceOpen((current) => !current)}
+              >
+                查看 / 编辑完整 SKILL.md 源码
+              </button>
+              {sourceOpen ? (
+                <label className="field">
+                  <span>完整 SKILL.md 源码</span>
+                  <textarea
+                    className="skills-create-manual"
+                    value={manualContent}
+                    onChange={(event) => {
+                      manualEdited.current = true;
+                      const next = event.target.value;
+                      setManualContent(next);
+                      const fields = frontmatterFields(next);
+                      if (displayName.trim() === '' && fields.name !== undefined) {
+                        setDisplayName(fields.name);
+                      }
+                      if (!slugEdited && fields.name !== undefined) {
+                        setSlug(fields.name);
+                      }
+                      if (description.trim() === '' && fields.description !== undefined) {
+                        setDescription(fields.description);
+                      }
+                    }}
+                    rows={12}
+                    spellCheck={false}
+                    aria-label="SKILL.md 草稿"
+                  />
+                </label>
+              ) : null}
+            </>
           ) : (
             <div className="skills-directory-import">
               <input
@@ -324,6 +510,15 @@ export function SkillCreateDialog({ roles, onClose, onCreated }: SkillCreateDial
                 <FolderOpen size={14} aria-hidden="true" />
                 选择本机目录
               </button>
+              <button
+                type="button"
+                className="quiet-button"
+                disabled={directoryBusy || busy}
+                onClick={() => void importFromDirectory()}
+              >
+                <FolderOpen size={14} aria-hidden="true" />
+                {directoryBusy ? '正在导入…' : '打开访达选择技能目录…'}
+              </button>
               {directoryFiles.length === 0 ? (
                 <p className="config-muted-block">尚未选择目录。目录必须包含根 SKILL.md，二进制文件会按原字节保留。</p>
               ) : (
@@ -338,8 +533,9 @@ export function SkillCreateDialog({ roles, onClose, onCreated }: SkillCreateDial
           )}
           <p className="config-footnote">
             <Info size={13} aria-hidden="true" />
-            zip、URL、远程仓库和任意主机路径当前不支持；只接受当前选择的文件，不会隐式下载。
+            仅导入你选定的本地技能文件，不会联网下载或自动执行脚本。
           </p>
+          {mountWarning ? <p className="form-error" role="alert">{mountWarning}</p> : null}
           {error ? <p className="form-error" role="alert">{error}</p> : null}
         </div>
       ) : (

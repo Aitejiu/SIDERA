@@ -3,6 +3,7 @@ import { Sparkles, Wand2 } from 'lucide-react';
 
 import type {
   CredentialSummary,
+  ModelSelection,
   ResourceRef,
   ResourceSummary,
   RoleSummary,
@@ -37,6 +38,7 @@ type CreateMode = 'quick' | 'ai';
 interface NewAgentDialogProps {
   readonly template?: RoleSummary | null;
   readonly initialRuntimeId?: string;
+  readonly initialModel?: ModelSelection;
   readonly configs?: readonly RuntimeConfigSummary[];
   readonly runtimes: readonly RuntimeInstallation[];
   readonly runtimePreferences?: Readonly<Record<string, string>>;
@@ -60,13 +62,17 @@ function draftFromTemplate(
   template: RoleSummary | null | undefined,
   configs: readonly RuntimeConfigSummary[],
   resources: readonly ResourceSummary[],
-  initialRuntimeId: string | undefined
+  initialRuntimeId: string | undefined,
+  initialModel: ModelSelection | undefined
 ): { readonly draft: AgentCreateDraft; readonly nonSkillRefs: readonly ResourceRef[] } {
   if (template === null || template === undefined) {
     return {
       draft: {
         ...EMPTY_AGENT_DRAFT,
-        ...(initialRuntimeId === undefined ? {} : { runtimeId: initialRuntimeId })
+        ...(initialRuntimeId === undefined ? {} : { runtimeId: initialRuntimeId }),
+        ...(initialModel === undefined
+          ? {}
+          : { providerId: initialModel.providerId, modelId: initialModel.modelId })
       },
       nonSkillRefs: []
     };
@@ -113,6 +119,7 @@ function draftFromTemplate(
 export function NewAgentDialog({
   template = null,
   initialRuntimeId,
+  initialModel,
   configs = [],
   runtimes,
   runtimePreferences = {},
@@ -131,7 +138,7 @@ export function NewAgentDialog({
   onReloadResources
 }: NewAgentDialogProps) {
   const initial = useMemo(
-    () => draftFromTemplate(template, configs, resources, initialRuntimeId),
+    () => draftFromTemplate(template, configs, resources, initialRuntimeId, initialModel),
     // Template identity only changes when the dialog is reopened for another role.
     // eslint-disable-next-line react-hooks/exhaustive-deps
     []

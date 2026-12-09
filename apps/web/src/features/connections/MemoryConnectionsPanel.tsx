@@ -14,6 +14,12 @@ import { Dialog } from '../../shared/ui/Dialog.js';
 import { StudioSelect } from '../../shared/ui/StudioSelect.js';
 import { ActorAvatar } from '../roles/ActorAvatar.js';
 import {
+  MountToAgentsPicker,
+  mountFailureMessage,
+  mountResourceToRoles
+} from '../roles/MountToAgentsPicker.js';
+import { MemoryItemsDialog } from './MemoryItemsDialog.js';
+import {
   formatRuntimeVersion,
   runtimeDisplayName
 } from '../runtimes/runtimeCatalog.js';
@@ -34,6 +40,7 @@ interface MemoryConnectionsPanelProps {
   readonly createRequest?: number;
   readonly refreshRequest?: number;
   readonly onChanged?: () => void;
+  readonly onRolesChanged?: () => void;
 }
 
 type MemoryDialog =
@@ -333,7 +340,8 @@ export function MemoryConnectionsPanel({
   runtimes = [],
   createRequest = 0,
   refreshRequest = 0,
-  onChanged
+  onChanged,
+  onRolesChanged
 }: MemoryConnectionsPanelProps) {
   const roleList = roles ?? [];
   const [scope, setScope] = useState<'current' | 'archived'>('current');
@@ -342,6 +350,7 @@ export function MemoryConnectionsPanel({
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [dialog, setDialog] = useState<MemoryDialog | null>(null);
+  const [viewing, setViewing] = useState<MemoryConnectionSummary | null>(null);
   const [reloadToken, setReloadToken] = useState(0);
   const [createReconciled, setCreateReconciled] = useState(false);
   const [createReconciling, setCreateReconciling] = useState(false);
@@ -618,6 +627,15 @@ export function MemoryConnectionsPanel({
                 {roleBindings(connection, roles, rolesLoading, rolesError)}
               </div>
               <div className="memory-row-actions">
+                <button
+                  type="button"
+                  className="quiet-button"
+                  data-memory-action="view"
+                  data-memory-id={connection.connectionId}
+                  onClick={() => setViewing(connection)}
+                >
+                  查看记忆
+                </button>
                 {connection.archived ? (
                   <span className="config-muted">已归档</span>
                 ) : pendingArchives[connection.connectionId] !== undefined ? (
@@ -654,6 +672,17 @@ export function MemoryConnectionsPanel({
         「可用」只表示本机引擎、定义和数据文件已就绪，不代表进程已连接或正文已核验。归档与解除智能体绑定不会删除数据文件。
       </p>
 
+      {viewing !== null ? (
+        <MemoryItemsDialog
+          connection={viewing}
+          onClose={() => setViewing(null)}
+          onChanged={() => {
+            onChanged?.();
+            setReloadToken((value) => value + 1);
+          }}
+        />
+      ) : null}
+
       {dialog?.kind === 'create' ? (
         <CreateMemoryDialog
           roles={roles}
@@ -667,6 +696,7 @@ export function MemoryConnectionsPanel({
           onReconcile={() => void reconcileCreate()}
           onClose={closeDialog}
           onCreated={() => onChanged?.()}
+          onRolesChanged={onRolesChanged}
           fallbackFocus={() => document.querySelector<HTMLElement>('[data-memory-action="create"]')}
         />
       ) : dialog?.kind === 'archive' ? (
@@ -710,6 +740,7 @@ function CreateMemoryDialog({
   onReconcile,
   onClose,
   onCreated,
+  onRolesChanged,
   fallbackFocus
 }: {
   readonly roles: readonly RoleSummary[] | undefined;
@@ -723,6 +754,7 @@ function CreateMemoryDialog({
   readonly onReconcile: () => void;
   readonly onClose: () => void;
   readonly onCreated: () => void;
+  readonly onRolesChanged?: () => void;
   readonly fallbackFocus: () => HTMLElement | null;
 }) {
   const rolesUnverified = rolesLoading || rolesError !== null || roles === undefined;
@@ -740,7 +772,9 @@ function CreateMemoryDialog({
   const [name, setName] = useState(initial?.name ?? '');
   const [description, setDescription] = useState(initial?.description ?? '');
   const [owner, setOwner] = useState(initial?.owner ?? 'shared');
+  const [mountRoleIds, setMountRoleIds] = useState<ReadonlySet<string>>(new Set());
   const [busy, setBusy] = useState(false);
+  const [mountError, setMountError] = useState<string | null>(null);
   const submitting = busy || pending?.phase === 'submitting';
   const unknown = pending?.phase === 'unknown';
   const failed = pending?.phase === 'failed';
@@ -779,6 +813,21 @@ function CreateMemoryDialog({
         markPendingMemoryCreateUnknown(started.requestId, INVALID_CREATE_RECEIPT_TEXT);
         return;
       }
+      const mountTargets =
+        draft.owner === 'shared' ? [...mountRoleIds] : [draft.owner];
+      if (mountTargets.length > 0) {
+        const mounted = await mountResourceToRoles(
+          {
+            resourceId: receipt.connectionId,
+            revision: receipt.resourceRef.revision
+          },
+          mountTargets,
+          roles ?? []
+        );
+        const warning = mountFailureMessage(mounted);
+        if (warning !== null) setMountError(warning);
+        onRolesChanged?.();
+      }
       writeMemoryCreateTerminal({ requestId: started.requestId, summary: receipt });
       settlePendingMemoryCreate(started.requestId);
       onCreated();
@@ -801,7 +850,7 @@ function CreateMemoryDialog({
   return (
     <Dialog
       title="新建记忆连接"
-      description="固定使用 server-memory 2.1.1；位置由本机数据目录分配，不能在此编辑命令、环境或凭据。"
+      description="创建一个保存在本机数据目录的长期记忆库；挂载后智能体可跨对话读写记忆，你也可随时打开查看或手动补充。"
       onClose={onClose}
       busy={busy}
       fallbackFocus={fallbackFocus}
@@ -892,9 +941,21 @@ function CreateMemoryDialog({
                   : '共享表示可由多个智能体显式挂载；智能体专属仅允许该智能体绑定。'}
           </small>
         </div>
+        {owner === 'shared' ? (
+          rolesUnverified ? null : (
+            <MountToAgentsPicker
+              roles={roleOptions}
+              selected={mountRoleIds}
+              onChange={setMountRoleIds}
+              disabled={submitting || unknown}
+            />
+          )
+        ) : (
+          <p className="config-muted-block">创建后将自动挂载到该专属智能体。</p>
+        )}
         <div className="config-facts config-facts--inline config-facts--pair">
           <div><dt>引擎</dt><dd className="config-mono">server-memory 2.1.1</dd></div>
-          <div><dt>位置</dt><dd>创建后显示产品数据目录相对摘要</dd></div>
+          <div><dt>位置</dt><dd>自动保存在本机应用数据目录</dd></div>
         </div>
         {unknown ? (
           <p className="config-muted-block">
@@ -908,6 +969,7 @@ function CreateMemoryDialog({
         ) : failed ? (
           <p className="config-muted-block">上次提交未通过校验；原输入已保留，可修改后重试。</p>
         ) : null}
+        {mountError ? <p className="form-error" role="alert">{mountError}</p> : null}
         {displayError ? <p className="form-error" role="alert">{displayError}</p> : null}
       </div>
     </Dialog>
