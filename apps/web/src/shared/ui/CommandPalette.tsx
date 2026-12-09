@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
-import { Command, CornerDownLeft, FolderPlus, MessageSquare, Moon, PanelLeft, Plus, Search, Sun, Archive, Bot } from 'lucide-react';
+import { ArrowRight, Command, CornerDownLeft, FolderPlus, MessageSquare, Moon, PanelLeft, Plus, Search, Sun, Archive, Bot } from 'lucide-react';
 
-import type { ChatSummary, ChatWorkspaceSummary, RoleSummary } from '../../features/chat/types.js';
+import type { ChatSearchHit, ChatSummary, ChatWorkspaceSummary, RoleSummary } from '../../features/chat/types.js';
+import { chatApi } from '../api/client.js';
 import {
   chatBranchLabel,
   chatIsWorktree,
@@ -30,6 +31,9 @@ export interface CommandPaletteProps {
   readonly onOpenArchived: () => void;
   readonly onToggleSidebar: () => void;
   readonly onToggleTheme: () => void;
+  readonly onNavigate: (
+    page: 'chats' | 'roles' | 'runtimes' | 'connections' | 'skills'
+  ) => void;
 }
 
 type PaletteItem =
@@ -39,6 +43,7 @@ type PaletteItem =
       readonly label: string;
       readonly hint: string;
       readonly chat: ChatSummary;
+      readonly search?: readonly string[];
     }
   | {
       readonly key: string;
@@ -46,13 +51,15 @@ type PaletteItem =
       readonly label: string;
       readonly hint: string;
       readonly role: RoleSummary;
+      readonly search?: readonly string[];
     }
   | {
       readonly key: string;
       readonly kind: 'action';
       readonly label: string;
       readonly hint: string;
-      readonly icon: 'new' | 'folder' | 'archive' | 'sidebar' | 'theme';
+      readonly icon: 'new' | 'folder' | 'archive' | 'sidebar' | 'theme' | 'page';
+      readonly search?: readonly string[];
       readonly run: () => void;
     };
 
@@ -71,10 +78,12 @@ export function CommandPalette({
   onNewChatInDirectory,
   onOpenArchived,
   onToggleSidebar,
-  onToggleTheme
+  onToggleTheme,
+  onNavigate
 }: CommandPaletteProps) {
   const [query, setQuery] = useState('');
   const [activeIndex, setActiveIndex] = useState(0);
+  const [remoteHits, setRemoteHits] = useState<readonly ChatSearchHit[]>([]);
   const dialogRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
@@ -117,7 +126,15 @@ export function CommandPalette({
         kind: 'chat',
         label: title,
         hint,
-        chat
+        chat,
+        search: [
+          title,
+          firstMessageByChatId[chat.chatId] ?? '',
+          branch ?? '',
+          project,
+          chat.directory ?? '',
+          role?.name ?? ''
+        ]
       };
     });
     const roleItems: PaletteItem[] = roles
@@ -127,9 +144,50 @@ export function CommandPalette({
         kind: 'role',
         label: role.name || '未命名智能体',
         hint: '使用该智能体新建对话',
-        role
+        role,
+        search: [role.description ?? '']
       }));
     const actions: PaletteItem[] = [
+      {
+        key: 'action:page:chats',
+        kind: 'action',
+        label: '前往：对话',
+        hint: '对话列表与历史会话',
+        icon: 'page',
+        run: () => onNavigate('chats')
+      },
+      {
+        key: 'action:page:roles',
+        kind: 'action',
+        label: '前往：智能体',
+        hint: '智能体与技能挂载',
+        icon: 'page',
+        run: () => onNavigate('roles')
+      },
+      {
+        key: 'action:page:runtimes',
+        kind: 'action',
+        label: '前往：运行时',
+        hint: '本机 CLI 与模型配置',
+        icon: 'page',
+        run: () => onNavigate('runtimes')
+      },
+      {
+        key: 'action:page:connections',
+        kind: 'action',
+        label: '前往：连接与凭据',
+        hint: 'MCP、凭据与记忆连接',
+        icon: 'page',
+        run: () => onNavigate('connections')
+      },
+      {
+        key: 'action:page:skills',
+        kind: 'action',
+        label: '前往：技能库',
+        hint: '技能资源与目录导入',
+        icon: 'page',
+        run: () => onNavigate('skills')
+      },
       {
         key: 'action:new',
         kind: 'action',
@@ -182,6 +240,7 @@ export function CommandPalette({
     onOpenArchived,
     onToggleSidebar,
     onToggleTheme,
+    onNavigate,
     projectDirectories,
     roleById,
     roles,
@@ -193,20 +252,68 @@ export function CommandPalette({
     const normalized = query.trim();
     if (normalized === '') return items;
     return items.filter((item) =>
-      matchesAnyPinyin([item.label, item.hint], normalized)
+      matchesAnyPinyin([item.label, item.hint, ...(item.search ?? [])], normalized)
     );
   }, [items, query]);
 
+  useEffect(() => {
+    if (!open) return;
+    const normalized = query.trim();
+    if (normalized.length < 2) {
+      setRemoteHits([]);
+      return;
+    }
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => {
+      void chatApi
+        .searchChats(normalized, controller.signal)
+        .then((hits) => {
+          if (!controller.signal.aborted) setRemoteHits(hits);
+        })
+        .catch(() => {
+          if (!controller.signal.aborted) setRemoteHits([]);
+        });
+    }, 120);
+    return () => {
+      controller.abort();
+      window.clearTimeout(timer);
+    };
+  }, [open, query]);
+
+  const visibleItems = useMemo<readonly PaletteItem[]>(() => {
+    if (query.trim().length < 2 || remoteHits.length === 0) return filtered;
+    const existing = new Set(
+      filtered.filter((item) => item.kind === 'chat').map((item) => item.chat.chatId)
+    );
+    const byId = new Map(chats.map((chat) => [chat.chatId, chat]));
+    const remote: PaletteItem[] = [];
+    for (const hit of remoteHits) {
+      if (existing.has(hit.chatId)) continue;
+      const chat = byId.get(hit.chatId);
+      if (chat === undefined) continue;
+      const role = roleById.get(chat.roleId);
+      remote.push({
+        key: `chat-remote:${chat.chatId}`,
+        kind: 'chat',
+        label: deriveChatTaskTitle(chat, role?.name, firstMessageByChatId[chat.chatId]),
+        hint: `匹配内容：${hit.snippet}`,
+        chat,
+        search: [hit.snippet]
+      });
+    }
+    return [...filtered, ...remote];
+  }, [chats, filtered, firstMessageByChatId, query, remoteHits, roleById]);
+
   const groups = useMemo(() => {
-    const chat = filtered.filter((item) => item.kind === 'chat');
-    const role = filtered.filter((item) => item.kind === 'role');
-    const action = filtered.filter((item) => item.kind === 'action');
+    const chat = visibleItems.filter((item) => item.kind === 'chat');
+    const role = visibleItems.filter((item) => item.kind === 'role');
+    const action = visibleItems.filter((item) => item.kind === 'action');
     return [
       { label: '会话', items: chat },
       { label: '智能体', items: role },
       { label: '快捷动作', items: action }
     ].filter((group) => group.items.length > 0);
-  }, [filtered]);
+  }, [visibleItems]);
 
   useEffect(() => {
     if (!open) return;
@@ -246,8 +353,8 @@ export function CommandPalette({
   }, [onClose, open]);
 
   useEffect(() => {
-    setActiveIndex((current) => (current >= filtered.length ? 0 : current));
-  }, [filtered.length]);
+    setActiveIndex((current) => (current >= visibleItems.length ? 0 : current));
+  }, [visibleItems.length]);
 
   useEffect(() => {
     const option = listRef.current?.querySelector<HTMLElement>(
@@ -283,13 +390,13 @@ export function CommandPalette({
     if (isComposingKey(event)) return;
     if (event.key === 'ArrowDown') {
       event.preventDefault();
-      setActiveIndex((current) => (filtered.length === 0 ? 0 : (current + 1) % filtered.length));
+      setActiveIndex((current) => (visibleItems.length === 0 ? 0 : (current + 1) % visibleItems.length));
       return;
     }
     if (event.key === 'ArrowUp') {
       event.preventDefault();
       setActiveIndex((current) =>
-        filtered.length === 0 ? 0 : (current - 1 + filtered.length) % filtered.length
+        visibleItems.length === 0 ? 0 : (current - 1 + visibleItems.length) % visibleItems.length
       );
       return;
     }
@@ -300,11 +407,11 @@ export function CommandPalette({
     }
     if (event.key === 'End') {
       event.preventDefault();
-      setActiveIndex(Math.max(0, filtered.length - 1));
+      setActiveIndex(Math.max(0, visibleItems.length - 1));
       return;
     }
     if (event.key === 'Enter') {
-      const item = filtered[activeIndex];
+      const item = visibleItems[activeIndex];
       if (item === undefined) return;
       event.preventDefault();
       runItem(item);
@@ -346,6 +453,8 @@ export function CommandPalette({
         return <PanelLeft size={15} aria-hidden="true" />;
       case 'theme':
         return theme === 'dark' ? <Sun size={15} aria-hidden="true" /> : <Moon size={15} aria-hidden="true" />;
+      case 'page':
+        return <ArrowRight size={15} aria-hidden="true" />;
     }
   };
 

@@ -1285,9 +1285,8 @@ describe('CHAT-UX-FIX regressions', () => {
         onOpenConnections={vi.fn()}
       />
     );
-    expect(screen.getByText('🌿 worktree')).toBeVisible();
-    const branch = screen.getByText('feat/m4-header');
-    expect(branch).toHaveClass('workbench-project-row__branch-text');
+    expect(screen.getByText('🌿 feat/m4-header')).toBeVisible();
+    expect(screen.queryByText('🌿 worktree')).toBeNull();
   });
 
   it('caps Mermaid flow and sequence SVGs at their natural width and tightens the first layer', () => {

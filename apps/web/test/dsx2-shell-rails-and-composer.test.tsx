@@ -472,7 +472,7 @@ describe('DSX-2 WorkspaceDirectoryPicker, PermissionModeMenu, ContextUsageRing &
     expect(screen.getByRole('button', { name: '选择工作区目录' })).toHaveTextContent('sidera');
 
     // Switch role to Claude (which defaults to 'plan' and does NOT support 'inherit')
-    await user.click(screen.getByRole('button', { name: '切换智能体' }));
+    await user.click(screen.getByRole('button', { name: '切换当前智能体' }));
     await user.click(screen.getByRole('option', { name: /独立审校员/ }));
     const permBtn = screen.getByRole('button', { name: '权限模式' });
     expect(permBtn).toHaveTextContent('只读规划');

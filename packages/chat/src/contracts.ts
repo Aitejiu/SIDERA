@@ -423,6 +423,43 @@ export interface ChatLocalCommandReceipt {
   readonly record: ChatRecord;
 }
 
+export interface ChatShellCommandRequest {
+  readonly commandId: Uuid;
+  readonly command: string;
+  readonly timeoutMs?: number;
+}
+
+export interface ChatShellCommandRecordData {
+  readonly schema: 'sidera.chat-shell-command.v1';
+  readonly commandId: Uuid;
+  readonly command: string;
+  readonly directory: string;
+  readonly exitCode: number | null;
+  readonly signal: string | null;
+  readonly timedOut: boolean;
+  readonly truncated: boolean;
+  readonly stdout: string;
+  readonly stderr: string;
+  readonly durationMs: number;
+}
+
+export interface ChatShellCommandReceipt {
+  readonly commandId: Uuid;
+  readonly chatId: Uuid;
+  readonly status: 'accepted' | 'duplicate';
+  readonly record: ChatRecord;
+}
+
+export interface ChatSearchHit {
+  readonly chatId: Uuid;
+  readonly snippet: string;
+}
+
+export interface ChatSearchOptions {
+  readonly query: string;
+  readonly limit?: number;
+}
+
 export interface ChatService {
   create(request: ChatCreateRequest): Promise<ChatSummary>;
   read(chatId: Uuid): Promise<ChatSummary>;
@@ -443,6 +480,11 @@ export interface ChatService {
     chatId: Uuid,
     request: ChatLocalCommandRequest
   ): Promise<ChatLocalCommandReceipt>;
+  runShellCommand(
+    chatId: Uuid,
+    request: ChatShellCommandRequest
+  ): Promise<ChatShellCommandReceipt>;
+  search(options: ChatSearchOptions): Promise<readonly ChatSearchHit[]>;
   inputs(chatId: Uuid, options?: ChatInputListOptions): Promise<readonly ChatInputView[]>;
   readInput(chatId: Uuid, inputId: Uuid): Promise<ChatInputView>;
   projectContext(chatId: Uuid): Promise<ChatProjectContext>;

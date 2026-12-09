@@ -60,6 +60,8 @@ All write routes use the existing loopback peer/Host/Origin/JSON guard and map e
 | GET | `/api/chats/:chatId/attachments?clientUploadId=...` | staged receipt for this chat/upload id |
 | POST | `/api/chats/:chatId/inputs` | submit `{inputId,kind,text,projectRefs?,attachmentIds?}` |
 | POST | `/api/chats/:chatId/local-commands` | immediate local `{commandId,text}` for `/help` or `/status`; 200 receipt |
+| POST | `/api/chats/:chatId/shell-commands` | run `{commandId,command,timeoutMs?}` in the bound workspace without a model; 200 receipt, 400/403/404/409 |
+| GET | `/api/chats/search?q=...&limit=...` | message/reply/shell-output search returning `{hits:[{chatId,snippet}]}` |
 | GET | `/api/chats/:chatId/inputs` | input list |
 | GET | `/api/chats/:chatId/inputs/:inputId` | read input |
 | GET | `/api/chats/:chatId/project-context` | whether this chat has project read authorization |

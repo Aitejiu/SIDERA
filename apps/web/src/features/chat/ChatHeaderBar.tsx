@@ -16,7 +16,6 @@ import {
   Pin,
   PinOff,
   RotateCcw,
-  Settings2,
   SquarePen,
   Terminal,
   Trash2,
@@ -131,7 +130,6 @@ export interface ChatHeaderBarProps {
   readonly onOpenRolePicker: (trigger: HTMLButtonElement) => void;
   readonly roleSwitchBlocked: boolean;
   readonly settingsOpen: boolean;
-  readonly onOpenSettings: () => void;
   readonly onOpenTrajectory: () => void;
   readonly unknown: boolean;
   readonly onReconcile: () => void;
@@ -178,7 +176,6 @@ export function ChatHeaderBar({
   onOpenRolePicker,
   roleSwitchBlocked,
   settingsOpen,
-  onOpenSettings,
   onOpenTrajectory,
   unknown,
   onReconcile,
@@ -696,7 +693,7 @@ export function ChatHeaderBar({
             aria-label="聊天菜单"
             aria-haspopup="menu"
             aria-expanded={menuOpen}
-            title="更多操作（重命名、置顶、导出、本轮设置、归档）"
+            title="更多操作（重命名、置顶、导出、归档）"
             onClick={() => onMenuOpenChange(!menuOpen)}
           >
             <MoreHorizontal size={18} aria-hidden="true" />
@@ -733,19 +730,6 @@ export function ChatHeaderBar({
               >
                 <Users size={15} aria-hidden="true" />
                 更换智能体
-              </button>
-              <button
-                type="button"
-                role="menuitem"
-                disabled={roleSwitchBlocked}
-                title={roleSwitchBlocked ? '先核对或完成当前更换' : undefined}
-                onClick={() => {
-                  onMenuOpenChange(false);
-                  onOpenSettings();
-                }}
-              >
-                <Settings2 size={15} aria-hidden="true" />
-                本轮设置
               </button>
               <button
                 type="button"

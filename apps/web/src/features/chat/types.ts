@@ -368,6 +368,32 @@ export interface ChatLocalCommandReceipt {
   readonly record: ChatRecord;
 }
 
+export interface ChatShellCommandRecordData {
+  readonly schema: 'sidera.chat-shell-command.v1';
+  readonly commandId: string;
+  readonly command: string;
+  readonly directory: string;
+  readonly exitCode: number | null;
+  readonly signal: string | null;
+  readonly timedOut: boolean;
+  readonly truncated: boolean;
+  readonly stdout: string;
+  readonly stderr: string;
+  readonly durationMs: number;
+}
+
+export interface ChatShellCommandReceipt {
+  readonly commandId: string;
+  readonly chatId: string;
+  readonly status: 'accepted' | 'duplicate';
+  readonly record: ChatRecord;
+}
+
+export interface ChatSearchHit {
+  readonly chatId: string;
+  readonly snippet: string;
+}
+
 export interface ExecutionSnapshot {
   readonly contractVersion: string;
   readonly executionId: string;

@@ -611,8 +611,7 @@ describe('UI-M3 IM-style sidebar rows', () => {
     expect(projectAvatar).not.toBeNull();
     expect(projectAvatar).toHaveStyle({ width: '26px', height: '26px' });
     expect(within(projectRow as HTMLElement).getByText('发布审查员')).toBeVisible();
-    expect(within(projectRow as HTMLElement).getByText(/worktree/)).toBeVisible();
-    expect(within(projectRow as HTMLElement).getByText('feat/ui-m3-r2')).toBeVisible();
+    expect(within(projectRow as HTMLElement).getByText('🌿 feat/ui-m3-r2')).toBeVisible();
 
     rerender(
       <WorkbenchSidebar

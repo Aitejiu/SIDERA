@@ -21,6 +21,7 @@ import {
   Bot,
   Check,
   ChevronDown,
+  Copy,
   FolderTree,
   LoaderCircle,
   Minimize2,
@@ -96,10 +97,9 @@ import {
 } from './atMentions.js';
 import {
   appendWorkspacePathToDraft,
-  extractSkillFrontmatterMetadata,
-  parseFormattedSkillMessage,
-  type MountedSkillOption
+  parseFormattedSkillMessage
 } from './slashCommands.js';
+import { useVerifiedMountedSkills } from './useVerifiedMountedSkills.js';
 import { TurnActivityTimeline } from './TurnActivityTimeline.js';
 import { TurnSnapshotPanel } from './TurnSnapshotPanel.js';
 import { ChatCopyButton } from './ChatMarkdown.js';
@@ -160,15 +160,18 @@ import {
   isSessionLostHandoffReason,
   localCommandEntries,
   mergeRecords,
+  parseShellCommandInput,
   placeCompactedEntries,
   placeContextBoundaries,
   placeLocalCommands,
   placeRuntimeHandoffs,
+  placeShellCommands,
   type ChatTurn,
   type CompactedEntry,
   type ContextBoundaryEntry,
   type LocalCommandEntry,
-  type RuntimeHandoffInfo
+  type RuntimeHandoffInfo,
+  type ShellCommandEntry
 } from './chatRecords.js';
 import {
   hasLaterSuccessfulDirectoryChange,
@@ -1037,6 +1040,78 @@ function LocalCommandCard({ entry }: { readonly entry: LocalCommandEntry }) {
 }
 
 
+function ShellCommandCard({ entry }: { readonly entry: ShellCommandEntry }) {
+  const [expanded, setExpanded] = useState(false);
+  const [copyStatus, setCopyStatus] = useState<'idle' | 'copied' | 'error'>('idle');
+  const output = [entry.stdout, entry.stderr].filter((part) => part !== '').join('\n');
+  const lines = output === '' ? [] : output.split(/\r?\n/);
+  const collapsible = lines.length > 14;
+  const shown = collapsible && !expanded ? lines.slice(0, 14).join('\n') : output;
+  const status =
+    entry.timedOut
+      ? { label: '已超时', tone: 'timeout' }
+      : entry.exitCode === 0
+        ? { label: '退出码 0', tone: 'ok' }
+        : { label: `退出码 ${entry.exitCode ?? '未知'}`, tone: 'error' };
+  const copyOutput = () => {
+    void navigator.clipboard
+      .writeText(output)
+      .then(() => {
+        setCopyStatus('copied');
+        window.setTimeout(() => setCopyStatus('idle'), 1600);
+      })
+      .catch(() => {
+        setCopyStatus('error');
+        window.setTimeout(() => setCopyStatus('idle'), 1600);
+      });
+  };
+  return (
+    <article className="shell-command" aria-label={`本机命令 ! ${entry.command}`}>
+      <header className="shell-command__header">
+        <Terminal size={13} aria-hidden="true" />
+        <code className="shell-command__prompt">$ {entry.command}</code>
+        <span
+          className={`shell-command__status shell-command__status--${status.tone}`}
+        >
+          {status.label}
+        </span>
+        {entry.truncated ? (
+          <span className="shell-command__truncated">输出已截断</span>
+        ) : null}
+        <span className="shell-command__duration">{entry.durationMs} ms</span>
+        <time dateTime={entry.createdAt}>{formatTime(entry.createdAt)}</time>
+        <button
+          type="button"
+          className="shell-command__copy"
+          aria-label={copyStatus === 'copied' ? '已复制输出' : '复制输出'}
+          title={copyStatus === 'copied' ? '已复制输出' : '复制输出'}
+          onClick={copyOutput}
+        >
+          {copyStatus === 'copied' ? (
+            <Check size={12} aria-hidden="true" />
+          ) : (
+            <Copy size={12} aria-hidden="true" />
+          )}
+        </button>
+      </header>
+      <pre className="shell-command__output">
+        {shown === '' ? '（无输出）' : shown}
+        {collapsible && !expanded ? '\n…' : ''}
+      </pre>
+      {collapsible ? (
+        <button
+          type="button"
+          className="shell-command__toggle"
+          aria-expanded={expanded}
+          onClick={() => setExpanded((value) => !value)}
+        >
+          {expanded ? '收起输出' : `展开全部（${lines.length} 行）`}
+        </button>
+      ) : null}
+    </article>
+  );
+}
+
 const TRACE_BATCH = 24;
 
 function tracePreviewLabel(state: TracePreview['state']): string {
@@ -1364,7 +1439,7 @@ function ExecutionFacts({ snapshot }: { readonly snapshot: ExecutionSnapshot | u
   const reported = snapshot.reportedModel;
   return (
     <details className="execution-facts">
-      <summary>执行信息</summary>
+      <summary>模型与状态</summary>
       <dl>
         <div>
           <dt>请求模型</dt>
@@ -1565,6 +1640,10 @@ function ChatMessages({
     () => placeLocalCommands(turns, records, chatId),
     [turns, records, chatId]
   );
+  const shellPlacement = useMemo(
+    () => placeShellCommands(turns, records, chatId),
+    [turns, records, chatId]
+  );
   const contextBoundaryPlacement = useMemo(
     () => placeContextBoundaries(turns, records, chatId),
     [turns, records, chatId]
@@ -1583,8 +1662,13 @@ function ChatMessages({
       [...localPlacement.beforeInput.values()].reduce(
         (total, entries) => total + entries.length,
         0
+      ) +
+      shellPlacement.trailing.length +
+      [...shellPlacement.beforeInput.values()].reduce(
+        (total, entries) => total + entries.length,
+        0
       ),
-    [localPlacement]
+    [localPlacement, shellPlacement]
   );
 
   const handleMessagesScroll = () => {
@@ -1772,6 +1856,8 @@ function ChatMessages({
             approvalKey !== null;
           const beforeCommands =
             localPlacement.beforeInput.get(turn.input.inputId) ?? [];
+          const beforeShells =
+            shellPlacement.beforeInput.get(turn.input.inputId) ?? [];
           const beforeBoundaries =
             contextBoundaryPlacement.beforeInput.get(turn.input.inputId) ?? [];
           const beforeCompacted =
@@ -1784,6 +1870,11 @@ function ChatMessages({
           const beforeRows = [
             ...beforeCommands.map((entry) => ({
               kind: 'local' as const,
+              sequence: entry.sequence,
+              entry
+            })),
+            ...beforeShells.map((entry) => ({
+              kind: 'shell' as const,
               sequence: entry.sequence,
               entry
             })),
@@ -1814,6 +1905,8 @@ function ChatMessages({
                   {beforeRows.map((row) =>
                     row.kind === 'local' ? (
                       <LocalCommandCard entry={row.entry} key={row.sequence} />
+                    ) : row.kind === 'shell' ? (
+                      <ShellCommandCard entry={row.entry} key={row.sequence} />
                     ) : row.kind === 'boundary' ? (
                       <ContextBoundaryCard entry={row.entry} key={row.sequence} />
                     ) : row.kind === 'handoff' ? (
@@ -1896,7 +1989,7 @@ function ChatMessages({
                     <time dateTime={turn.input.createdAt}>{formatTime(turn.input.createdAt)}</time>
                   </div>
                   <div className="turn-user-actions">
-                    <ChatCopyButton source={rawPromptText} kind="code" label="复制" />
+                    <ChatCopyButton source={rawPromptText} kind="message" label="复制" />
                     <button
                       type="button"
                       className="quiet-button"
@@ -2191,11 +2284,7 @@ function ChatMessages({
 
                     <div className="assistant-footer">
                       {assistant.text ? (
-                        <ChatCopyButton
-                          source={assistant.text}
-                          kind="reply"
-                          label="复制纯净正文"
-                        />
+                        <ChatCopyButton source={assistant.text} kind="reply" />
                       ) : null}
                       <button
                         type="button"
@@ -2234,6 +2323,7 @@ function ChatMessages({
         })}
 
         {localPlacement.trailing.length > 0 ||
+        shellPlacement.trailing.length > 0 ||
         contextBoundaryPlacement.trailing.length > 0 ||
         compactedPlacement.trailing.length > 0 ||
         handoffPlacement.trailing.length > 0 ? (
@@ -2245,6 +2335,11 @@ function ChatMessages({
             {[
               ...localPlacement.trailing.map((entry) => ({
                 kind: 'local' as const,
+                sequence: entry.sequence,
+                entry
+              })),
+              ...shellPlacement.trailing.map((entry) => ({
+                kind: 'shell' as const,
                 sequence: entry.sequence,
                 entry
               })),
@@ -2268,6 +2363,8 @@ function ChatMessages({
               .map((row) =>
                 row.kind === 'local' ? (
                   <LocalCommandCard entry={row.entry} key={row.sequence} />
+                ) : row.kind === 'shell' ? (
+                  <ShellCommandCard entry={row.entry} key={row.sequence} />
                 ) : row.kind === 'boundary' ? (
                   <ContextBoundaryCard entry={row.entry} key={row.sequence} />
                 ) : row.kind === 'handoff' ? (
@@ -2436,34 +2533,6 @@ function ChatWorkspaceSession({
     if (!config?.runtimeId) return undefined;
     return runtimes.find((item) => item.runtimeId === config.runtimeId);
   }, [configs, role?.runtimeConfigId, runtimes]);
-  const mountedSkills = useMemo<readonly MountedSkillOption[]>(() => {
-    if (!role || resources.length === 0) return [];
-    const resourcesCap = activeRuntime?.capabilities.resources;
-    const runtimeSupportsSkills =
-      activeRuntime === undefined ||
-      (resourcesCap?.status === 'supported' &&
-        resourcesCap.constraints?.mcpServerCredentialsRefused !== true);
-    if (!runtimeSupportsSkills) return [];
-
-    const byId = new Map(resources.map((item) => [item.resourceId, item]));
-    const seen = new Set<string>();
-    const result: MountedSkillOption[] = [];
-    for (const ref of role.resources) {
-      if (seen.has(ref.resourceId)) continue;
-      const resource = byId.get(ref.resourceId);
-      if (!resource || resource.archived) continue;
-      const isSkill =
-        resource.kind === 'skill' || resource.package?.format === 'sidera-skill-v1';
-      if (!isSkill) continue;
-      seen.add(ref.resourceId);
-      result.push({
-        resourceId: resource.resourceId,
-        name: resource.name,
-        description: resource.description
-      });
-    }
-    return result;
-  }, [activeRuntime, resources, role]);
   const imageCapabilityHint = useMemo(
     () => describeRuntimeImageCapability(activeRuntime),
     [activeRuntime]
@@ -2565,6 +2634,7 @@ function ChatWorkspaceSession({
       ? localCommandIntent
       : null;
   const [localCommandBusy, setLocalCommandBusy] = useState(false);
+  const [shellCommandBusy, setShellCommandBusy] = useState(false);
   const [checkingLocalCommand, setCheckingLocalCommand] = useState(false);
   const [localCommandNotice, setLocalCommandNotice] = useState<string | null>(null);
   const [localCommandCheck, setLocalCommandCheck] = useState<{
@@ -2583,6 +2653,7 @@ function ChatWorkspaceSession({
   const mountedRef = useRef(true);
   const sendingRef = useRef(false);
   const localCommandBusyRef = useRef(false);
+  const shellCommandBusyRef = useRef(false);
   const localCommandFocusRef = useRef<{
     readonly commandId: string;
     readonly element: HTMLElement;
@@ -2996,174 +3067,16 @@ function ChatWorkspaceSession({
     );
   }, [authoritativeActiveRuntime, authoritativeRole]);
 
-  // Only the global `archived` bit applies across all revisions of a resource;
-  // type (`kind`), `runnable`, and content come strictly from the role-pinned revision.
-  const skillArchivedSnapshotKey = useMemo(() => {
-    if (!authoritativeRole) return '';
-    const pinIds = new Set(authoritativeRole.resources.map((item) => item.resourceId));
-    return resources
-      .filter((item) => pinIds.has(item.resourceId))
-      .map((item) => `${item.resourceId}:${item.archived ? '1' : '0'}`)
-      .sort()
-      .join(',');
-  }, [authoritativeRole, resources]);
-
-  const skillContextKey = useMemo(() => {
-    if (!runtimeSupportsMountedSkills || !authoritativeRole) return null;
-    const pinsKey = authoritativeRole.resources
-      .map((item) => `${item.resourceId}@${item.revision}`)
-      .join('|');
-    return `${authoritativeRole.roleId}#${authoritativeRole.revision}::${pinsKey}::${skillArchivedSnapshotKey}`;
-  }, [authoritativeRole, runtimeSupportsMountedSkills, skillArchivedSnapshotKey]);
-
-  const latestAuthoritativeRoleRef = useRef(authoritativeRole);
-  latestAuthoritativeRoleRef.current = authoritativeRole;
-  const latestResourcesRef = useRef(resources);
-  latestResourcesRef.current = resources;
-
-  const [mountedSkillsRecord, setMountedSkillsRecord] = useState<{
-    readonly contextKey: string;
-    readonly skills: readonly MountedSkillOption[];
-  } | null>(null);
-  const verifiedSkillCacheRef = useRef<Map<string, MountedSkillOption | 'non_skill'>>(new Map());
-
-  useEffect(() => {
-    const roleSnapshot = latestAuthoritativeRoleRef.current;
-    if (skillContextKey === null || !roleSnapshot) {
-      setMountedSkillsRecord((prev) => (prev === null ? prev : null));
-      return;
-    }
-    if (roleSnapshot.resources.length === 0) {
-      setMountedSkillsRecord((prev) =>
-        prev !== null && prev.contextKey === skillContextKey && prev.skills.length === 0
-          ? prev
-          : { contextKey: skillContextKey, skills: [] }
-      );
-      return;
-    }
-
-    const controller = new AbortController();
-    let cancelled = false;
-    const roleId = roleSnapshot.roleId;
-    const pins = roleSnapshot.resources;
-    const resourcesSnapshot = latestResourcesRef.current;
-    const contextKeySnapshot = skillContextKey;
-
-    void (async () => {
-      const resolved: MountedSkillOption[] = [];
-      const seenResourceIds = new Set<string>();
-      for (const pin of pins) {
-        if (cancelled || controller.signal.aborted) return;
-        if (seenResourceIds.has(pin.resourceId)) continue;
-        seenResourceIds.add(pin.resourceId);
-
-        const cacheKey = `${roleId}\0${pin.resourceId}\0${pin.revision}`;
-        const catalogLatest = resourcesSnapshot.find((item) => item.resourceId === pin.resourceId);
-        if (catalogLatest?.archived === true) {
-          verifiedSkillCacheRef.current.delete(cacheKey);
-          continue;
-        }
-
-        const cached = verifiedSkillCacheRef.current.get(cacheKey);
-        if (cached === 'non_skill') continue;
-        if (cached !== undefined) {
-          resolved.push(cached);
-          continue;
-        }
-
-        try {
-          const pinnedResource = await chatApi.getResource(
-            pin.resourceId,
-            pin.revision,
-            controller.signal
-          );
-          if (cancelled || controller.signal.aborted) return;
-
-          if (pinnedResource.kind !== 'skill') {
-            verifiedSkillCacheRef.current.set(cacheKey, 'non_skill');
-            continue;
-          }
-          const ownership = pinnedResource.ownership;
-          const ownershipAllowed =
-            ownership === undefined ||
-            ownership.kind === 'shared' ||
-            (ownership.kind === 'role' && ownership.roleId === roleId);
-          if (
-            pinnedResource.archived ||
-            !pinnedResource.runnable ||
-            pinnedResource.name.trim() === '' ||
-            !ownershipAllowed
-          ) {
-            verifiedSkillCacheRef.current.delete(cacheKey);
-            continue;
-          }
-          const pkg = await chatApi.getSkillPackage(
-            pin.resourceId,
-            pin.revision,
-            roleId,
-            controller.signal
-          );
-          if (cancelled || controller.signal.aborted) return;
-
-          const skillMdFile = pkg?.files.find(
-            (file) => file.path === 'SKILL.md' && file.encoding === 'utf8'
-          );
-          if (!skillMdFile) {
-            continue;
-          }
-          const meta = extractSkillFrontmatterMetadata(skillMdFile.content, pinnedResource.name);
-          const option: MountedSkillOption = {
-            resourceId: pinnedResource.resourceId,
-            name: meta.name,
-            description: meta.description,
-            displayName: pinnedResource.name
-          };
-          verifiedSkillCacheRef.current.set(cacheKey, option);
-          resolved.push(option);
-        } catch {
-          // Ignore unverified / unmocked package errors silently; never show unverified names.
-        }
-      }
-
-      if (cancelled || controller.signal.aborted) return;
-      const seenRegisteredNames = new Set<string>();
-      for (const skill of resolved) {
-        if (seenRegisteredNames.has(skill.name)) {
-          setMountedSkillsRecord((prev) =>
-            prev !== null && prev.contextKey === contextKeySnapshot && prev.skills.length === 0
-              ? prev
-              : { contextKey: contextKeySnapshot, skills: [] }
-          );
-          return;
-        }
-        seenRegisteredNames.add(skill.name);
-      }
-      setMountedSkillsRecord({ contextKey: contextKeySnapshot, skills: resolved });
-    })();
-
-    return () => {
-      cancelled = true;
-      controller.abort();
-    };
-  }, [skillContextKey]);
-
-  const authoritativeMountedSkills =
-    skillContextKey !== null &&
-    mountedSkillsRecord !== null &&
-    mountedSkillsRecord.contextKey === skillContextKey
-      ? mountedSkillsRecord.skills
-      : [];
-  const skillNullConfirmed =
-    authoritativeRole !== undefined &&
-    (authoritativeRole.resources.length === 0 ||
-      authoritativeRole.archived ||
-      !authoritativeRole.runnable ||
-      (authoritativeRuntimeConfig !== undefined && authoritativeActiveRuntime !== undefined));
-  const skillsVerificationReady =
-    authoritativeRole !== undefined &&
-    (skillContextKey === null
-      ? skillNullConfirmed
-      : mountedSkillsRecord !== null && mountedSkillsRecord.contextKey === skillContextKey);
+  const {
+    skills: authoritativeMountedSkills,
+    ready: skillsVerificationReady
+  } = useVerifiedMountedSkills({
+    role: authoritativeRole,
+    resources,
+    runtimeSupportsMountedSkills,
+    runtimeResolved:
+      authoritativeRuntimeConfig !== undefined && authoritativeActiveRuntime !== undefined
+  });
 
   useEffect(() => {
     if (
@@ -3616,7 +3529,30 @@ function ChatWorkspaceSession({
       `- 目录：${data.chat.directory ?? '日常对话（未绑定目录）'}`,
       ''
     ];
+    const shellExport = placeShellCommands(
+      timeline.turns,
+      visibleRecords,
+      data.chat.chatId
+    );
+    const pushShellCommand = (entry: ShellCommandEntry) => {
+      const output = [entry.stdout, entry.stderr].filter((part) => part !== '').join('\n');
+      lines.push(
+        `## 本机命令 · ! ${entry.command}`,
+        '',
+        `- 状态：${entry.timedOut ? '已超时' : `退出码 ${entry.exitCode ?? '未知'}`}`,
+        `- 耗时：${entry.durationMs} ms`,
+        ...(entry.truncated ? ['- 输出：已截断'] : []),
+        '',
+        '```',
+        output === '' ? '（无输出）' : output,
+        '```',
+        ''
+      );
+    };
     timeline.turns.forEach((turn, index) => {
+      for (const entry of shellExport.beforeInput.get(turn.input.inputId) ?? []) {
+        pushShellCommand(entry);
+      }
       lines.push(`## 第 ${index + 1} 轮`, '', '### 用户', '', turn.input.text.trim(), '');
       const refs = turn.input.projectRefs ?? [];
       if (refs.length > 0) {
@@ -3637,6 +3573,9 @@ function ChatWorkspaceSession({
         lines.push(`### ${role?.name ?? '智能体'}`, '', assistant.text.trim(), '');
       }
     });
+    for (const entry of shellExport.trailing) {
+      pushShellCommand(entry);
+    }
     const safeTitle = data.chat.title.replace(/[/\\:*?"<>|]/g, '_').trim();
     const filename = `${safeTitle === '' ? `chat-${data.chat.chatId.slice(0, 8)}` : safeTitle}.md`;
     const blob = new Blob([lines.join('\n')], { type: 'text/markdown;charset=utf-8' });
@@ -5493,6 +5432,58 @@ function ChatWorkspaceSession({
     const preserveDraft = options.preserveDraft === true;
     const draftAttachmentsForSend = preserveDraft ? [] : currentDraft.attachments;
     const draftProjectRefsForSend = preserveDraft ? [] : currentDraft.projectRefs;
+    const shellCommand = options.ordinary ? null : parseShellCommandInput(text);
+    if (shellCommand !== null) {
+      if (
+        refs.length > 0 ||
+        draftProjectRefsForSend.length > 0 ||
+        draftAttachmentsForSend.length > 0 ||
+        draftPastedBlocks.length > 0
+      ) {
+        setSendError('本机命令 `!` 不能附带附件或文件引用，请先移除后再运行。');
+        return false;
+      }
+      if (chat.directory === undefined || chat.directory.trim() === '') {
+        setSendError('请先为对话绑定工作区目录，再使用 `!` 运行本机命令。');
+        return false;
+      }
+      if (archived) {
+        setSendError('聊天已归档，不能运行本机命令。');
+        return false;
+      }
+      if (shellCommandBusyRef.current) {
+        setSendError('本机命令仍在运行，请等待本次输出返回。');
+        return false;
+      }
+      shellCommandBusyRef.current = true;
+      setShellCommandBusy(true);
+      setSendError(null);
+      try {
+        const receipt = await chatApi.runShellCommand(chat.chatId, {
+          commandId: crypto.randomUUID(),
+          command: shellCommand
+        });
+        setLocalCommandRecords((current) => mergeRecords(current, [receipt.record]));
+        const current = loadChatDraft(chat.chatId);
+        if (current.text.trim() === text.trim()) {
+          clearChatDraft(chat.chatId);
+          draftRevisionRef.current = loadChatDraft(chat.chatId).revision;
+          setDraft('');
+          setDraftRefs([]);
+          setDraftAttachments([]);
+          setDraftActiveSkill(null);
+          setDraftPastedBlocks([]);
+          setDraftUnsaved(false);
+        }
+        return true;
+      } catch (error) {
+        setSendError(`本机命令执行失败：${errorMessage(error)}。草稿已保留。`);
+        return false;
+      } finally {
+        shellCommandBusyRef.current = false;
+        setShellCommandBusy(false);
+      }
+    }
     const localDraftIntent = options.ordinary
       ? ({ kind: 'none' } as const)
       : parseLocalCommandInput(text);
@@ -7661,7 +7652,6 @@ function ChatWorkspaceSession({
         onOpenRolePicker={(trigger) => void openRolePicker(undefined, true, trigger)}
         roleSwitchBlocked={roleSwitchIntent !== null || roleSwitchBusy}
         settingsOpen={settingsOpen}
-        onOpenSettings={() => setSettingsOpen(true)}
         onOpenTrajectory={() => setTrajectoryOpen(true)}
         unknown={unknown}
         onReconcile={() => void reconcile()}
@@ -7975,6 +7965,11 @@ function ChatWorkspaceSession({
               </>
             ) : null}
           </div>
+        ) : null}
+        {shellCommandBusy ? (
+          <p className="chat-action-note" role="status">
+            正在运行本机命令…
+          </p>
         ) : null}
         {localCommandNotice ? (
           <p className="chat-action-note" role="status">

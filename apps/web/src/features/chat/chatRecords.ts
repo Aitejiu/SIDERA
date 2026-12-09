@@ -265,6 +265,119 @@ export function parseLocalCommandRecord(record: ChatRecord): ParsedLocalCommandR
   };
 }
 
+export interface ParsedShellCommandRecord {
+  readonly chatId: string;
+  readonly sequence: number;
+  readonly createdAt: string;
+  readonly commandId: string;
+  readonly command: string;
+  readonly directory: string;
+  readonly exitCode: number | null;
+  readonly signal: string | null;
+  readonly timedOut: boolean;
+  readonly truncated: boolean;
+  readonly stdout: string;
+  readonly stderr: string;
+  readonly durationMs: number;
+}
+
+/** Strict public-record parser; foreign or malformed shell rows are ignored. */
+export function parseShellCommandRecord(record: ChatRecord): ParsedShellCommandRecord | null {
+  if (
+    !exactKeys(record as unknown as Record<string, unknown>, [
+      'chatId',
+      'sequence',
+      'kind',
+      'data',
+      'createdAt'
+    ]) ||
+    record.kind !== 'chat.shell_command' ||
+    typeof record.chatId !== 'string' ||
+    record.chatId === '' ||
+    !Number.isSafeInteger(record.sequence) ||
+    record.sequence < 1 ||
+    typeof record.createdAt !== 'string' ||
+    record.createdAt === '' ||
+    record.executionId !== undefined ||
+    record.runtimeSequence !== undefined
+  ) {
+    return null;
+  }
+  const data = plainObject(record.data);
+  if (
+    data === undefined ||
+    !exactKeys(data, [
+      'schema',
+      'commandId',
+      'command',
+      'directory',
+      'exitCode',
+      'signal',
+      'timedOut',
+      'truncated',
+      'stdout',
+      'stderr',
+      'durationMs'
+    ]) ||
+    data.schema !== 'sidera.chat-shell-command.v1' ||
+    typeof data.commandId !== 'string' ||
+    data.commandId === '' ||
+    typeof data.command !== 'string' ||
+    data.command.trim() === '' ||
+    typeof data.directory !== 'string' ||
+    (data.exitCode !== null &&
+      (typeof data.exitCode !== 'number' || !Number.isSafeInteger(data.exitCode))) ||
+    (data.signal !== null && typeof data.signal !== 'string') ||
+    typeof data.timedOut !== 'boolean' ||
+    typeof data.truncated !== 'boolean' ||
+    typeof data.stdout !== 'string' ||
+    typeof data.stderr !== 'string' ||
+    typeof data.durationMs !== 'number' ||
+    !Number.isFinite(data.durationMs) ||
+    data.durationMs < 0
+  ) {
+    return null;
+  }
+  return {
+    chatId: record.chatId,
+    sequence: record.sequence,
+    createdAt: record.createdAt,
+    commandId: data.commandId,
+    command: data.command,
+    directory: data.directory,
+    exitCode: data.exitCode,
+    signal: data.signal,
+    timedOut: data.timedOut,
+    truncated: data.truncated,
+    stdout: data.stdout,
+    stderr: data.stderr,
+    durationMs: data.durationMs
+  };
+}
+
+/** Returns the shell command after a leading `!`, or null for ordinary text. */
+export function parseShellCommandInput(text: string): string | null {
+  const trimmed = text.trim();
+  if (!trimmed.startsWith('!') || trimmed.startsWith('[Skill:')) return null;
+  const command = trimmed.slice(1).trim();
+  return command === '' ? null : command;
+}
+
+export interface ShellCommandEntry extends ParsedShellCommandRecord {}
+
+export function shellCommandEntries(
+  records: readonly ChatRecord[],
+  chatId: string
+): readonly ShellCommandEntry[] {
+  const bySequence = new Map<number, ShellCommandEntry>();
+  for (const record of records) {
+    if (record.chatId !== chatId) continue;
+    const parsed = parseShellCommandRecord(record);
+    if (parsed !== null) bySequence.set(parsed.sequence, parsed);
+  }
+  return [...bySequence.values()].sort((left, right) => left.sequence - right.sequence);
+}
+
 export type LocalCommandEntry =
   | {
       readonly sequence: number;
@@ -717,6 +830,19 @@ export function placeLocalCommands(
 ): LocalCommandPlacement {
   const localCommands = localCommandEntries(records, chatId);
   return anchorInterstitialEntries(turns, records, chatId, localCommands);
+}
+
+export interface ShellCommandPlacement {
+  readonly beforeInput: ReadonlyMap<string, readonly ShellCommandEntry[]>;
+  readonly trailing: readonly ShellCommandEntry[];
+}
+
+export function placeShellCommands(
+  turns: readonly ChatTurn[],
+  records: readonly ChatRecord[],
+  chatId: string
+): ShellCommandPlacement {
+  return anchorInterstitialEntries(turns, records, chatId, shellCommandEntries(records, chatId));
 }
 
 function byRuntimeOrder(left: ChatRecord, right: ChatRecord): number {

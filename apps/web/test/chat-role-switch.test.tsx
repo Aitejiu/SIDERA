@@ -375,8 +375,8 @@ describe('first-turn role switch', () => {
     );
     expect(screen.getAllByText('角色 A').length).toBeGreaterThan(0);
     expect(screen.getByRole('button', { name: '发送消息' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: '模型与思考设置' })).toBeDisabled();
     fireEvent.click(screen.getByRole('button', { name: '聊天菜单' }));
-    expect(screen.getByRole('menuitem', { name: '本轮设置' })).toBeDisabled();
     expect(screen.getByRole('menuitem', { name: '更换智能体' })).toBeDisabled();
     fireEvent.keyDown(document, { key: 'Escape' });
 
@@ -923,15 +923,15 @@ describe('first-turn role switch', () => {
     fireEvent.click(screen.getByRole('button', { name: '聊天菜单' }));
     fireEvent.click(screen.getByRole('menuitem', { name: '更换智能体' }));
     await waitFor(() => expect(gate.gates.length).toBe(1));
-    fireEvent.click(screen.getByRole('menuitem', { name: '本轮设置' }));
+    fireEvent.click(screen.getByRole('button', { name: '模型与思考设置' }));
     await waitFor(() =>
-      expect(screen.getByRole('dialog', { name: '模型与思考覆盖' })).toBeVisible()
+      expect(screen.getByRole('dialog', { name: '模型与思考设置' })).toBeVisible()
     );
     gate.gates[0]!(chatA);
     await new Promise((resolve) => setTimeout(resolve, 0));
     expect(screen.queryByRole('dialog', { name: '更换智能体' })).not.toBeInTheDocument();
     expect(screen.getAllByRole('dialog')).toHaveLength(1);
-    expect(screen.getByRole('dialog', { name: '模型与思考覆盖' })).toBeVisible();
+    expect(screen.getByRole('dialog', { name: '模型与思考设置' })).toBeVisible();
   });
 
   it('does not steal focus when the slow Chat GET resolves after focusing the editor', async () => {

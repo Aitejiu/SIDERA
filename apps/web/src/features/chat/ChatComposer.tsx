@@ -26,6 +26,7 @@ import {
 } from 'lucide-react';
 
 import { isComposingKey } from '../../shared/ui/imeGuard.js';
+import { matchesAnyPinyin } from '../../shared/ui/pinyinMatch.js';
 import { isTopOverlay, pushOverlay, removeOverlay } from '../../shared/ui/overlayStack.js';
 import {
   extractAtMentionQuery,
@@ -125,6 +126,7 @@ interface ChatComposerProps {
   readonly sentHistory?: readonly string[];
   readonly rolePopover?: ComposerRolePopoverProps | null;
   readonly modelEffortPopover?: ComposerModelEffortPopoverProps | null;
+  readonly modelOpenSignal?: number;
   readonly globalInputEnabled?: boolean;
   readonly directorySuggestions?: readonly ChatDirectorySuggestion[];
   readonly directorySuggestionsState?: 'idle' | 'loading' | 'ready' | 'error';
@@ -293,6 +295,7 @@ export function ChatComposer({
   sentHistory = [],
   rolePopover = null,
   modelEffortPopover = null,
+  modelOpenSignal = 0,
   globalInputEnabled = false,
   directorySuggestions = [],
   directorySuggestionsState = 'idle',
@@ -366,7 +369,7 @@ export function ChatComposer({
   const [refEnd, setRefEnd] = useState('');
   const [refsError, setRefsError] = useState<string | null>(null);
   const [permissionOpenSignal, setPermissionOpenSignal] = useState(0);
-  const [modelOpenSignal, setModelOpenSignal] = useState(0);
+  const [localModelOpenSignal, setLocalModelOpenSignal] = useState(0);
   const [commandFeedback, setCommandFeedback] = useState<string | null>(null);
   const [internalPastedBlocks, setInternalPastedBlocks] = useState<
     readonly ChatPastedTextBlock[]
@@ -993,7 +996,7 @@ export function ChatComposer({
       onChange('');
       setCursorOffset(0);
       if (modelEffortPopover !== null) {
-        setModelOpenSignal((current) => current + 1);
+        setLocalModelOpenSignal((current) => current + 1);
       } else {
         onOpenSettings?.();
       }
@@ -1240,6 +1243,36 @@ export function ChatComposer({
     } catch {
       // Preserve mounted skill pill if interrupt-and-send fails.
     }
+  };
+
+  const refCandidates = useMemo(() => {
+    if (!refsOpen) return [];
+    const source = (mentionCandidates ?? []).filter((candidate) => candidate.referenceable);
+    const query = refPath.trim();
+    const matched =
+      query === ''
+        ? source
+        : source.filter((candidate) => matchesAnyPinyin([candidate.name, candidate.path], query));
+    return matched.slice(0, 8);
+  }, [mentionCandidates, refPath, refsOpen]);
+
+  const addWholeRef = (path: string) => {
+    if (projectRefs.length >= 20) {
+      setRefsError('每条输入最多引用 20 个项目选段。');
+      return;
+    }
+    const ref = { relativePath: path };
+    if (projectRefs.some((entry) => sameRef(entry, ref))) {
+      setRefsError('该项目选段已在引用列表中。');
+      return;
+    }
+    onProjectRefsChange([...projectRefs, ref]);
+    setRefPath('');
+    setRefStart('');
+    setRefEnd('');
+    setRefsError(null);
+    setRefsOpen(false);
+    textareaRef.current?.focus();
   };
 
   const addRef = () => {
@@ -1780,13 +1813,52 @@ export function ChatComposer({
             <input
               value={refPath}
               aria-label="项目相对路径"
-              placeholder="相对项目文件，例如 src/app.ts"
+              placeholder="搜索或输入工作区文件，例如 src/app.ts…"
               spellCheck={false}
               onChange={(event) => {
                 setRefPath(event.target.value);
                 setRefsError(null);
               }}
             />
+            {refCandidates.length > 0 ? (
+              <ul
+                className="composer-ref-candidates"
+                role="listbox"
+                aria-label="可引用的工作区文件"
+              >
+                {refCandidates.map((candidate) => (
+                  <li
+                    key={candidate.path}
+                    role="option"
+                    aria-selected={refPath === candidate.path}
+                    className="composer-ref-candidates__row"
+                  >
+                    <button
+                      type="button"
+                      className="composer-ref-candidates__main"
+                      onClick={() => {
+                        setRefPath(candidate.path);
+                        setRefsError(null);
+                      }}
+                      onDoubleClick={() => addWholeRef(candidate.path)}
+                    >
+                      <FileText size={12} aria-hidden="true" />
+                      <span>{candidate.path}</span>
+                      {candidate.gitStatus !== undefined ? (
+                        <small>{gitStatusShortCode(candidate.gitStatus)}</small>
+                      ) : null}
+                    </button>
+                    <button
+                      type="button"
+                      className="composer-ref-candidates__whole"
+                      onClick={() => addWholeRef(candidate.path)}
+                    >
+                      引用整份
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            ) : null}
             <input
               value={refStart}
               aria-label="起始行（可选）"
@@ -2218,13 +2290,15 @@ export function ChatComposer({
                     type="button"
                     role="menuitem"
                     disabled={disabled || !canReference}
-                    title={canReference ? undefined : '项目文件读取未授权'}
+                    title={canReference ? undefined : '请先选择工作区目录'}
                     onClick={() => {
                       setPlusOpen(false);
                       setRefsError(null);
                       setRefsOpen((open) => {
                         const next = !open;
-                        if (!next) {
+                        if (next) {
+                          void onRequestMentionCandidates?.();
+                        } else {
                           window.requestAnimationFrame(() =>
                             textareaRef.current?.focus()
                           );
@@ -2251,6 +2325,36 @@ export function ChatComposer({
                       <small>输入 @ 快速选择文件</small>
                     </span>
                   </button>
+                  {mountedSkillsReady && mountedSkills.length > 0 ? (
+                    <>
+                      <div className="composer-slash__group-label" aria-hidden="true">
+                        已挂载技能
+                      </div>
+                      {mountedSkills.map((skill) => (
+                        <button
+                          key={`plus-skill:${skill.name}`}
+                          type="button"
+                          role="menuitem"
+                          disabled={disabled}
+                          onClick={() => {
+                            setPlusOpen(false);
+                            setActiveSkill(skill.name);
+                            onChange('');
+                            setCursorOffset(0);
+                            window.requestAnimationFrame(() =>
+                              textareaRef.current?.focus()
+                            );
+                          }}
+                        >
+                          <Sparkles size={15} aria-hidden="true" />
+                          <span>
+                            <strong>{skill.displayName ?? skill.name}</strong>
+                            <small>挂载技能 · /{skill.name}</small>
+                          </span>
+                        </button>
+                      ))}
+                    </>
+                  ) : null}
                 </div>
               ) : null}
             </div>
@@ -2263,7 +2367,7 @@ export function ChatComposer({
             {modelEffortPopover !== null ? (
               <ComposerModelEffortPopover
                 {...modelEffortPopover}
-                externalOpenSignal={modelOpenSignal}
+                externalOpenSignal={modelOpenSignal + localModelOpenSignal}
               />
             ) : onOpenSettings ? (
               <button

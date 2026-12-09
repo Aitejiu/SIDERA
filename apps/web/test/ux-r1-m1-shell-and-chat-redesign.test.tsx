@@ -334,8 +334,7 @@ describe('UXR1-M1 project tasks and background activity', () => {
     expect(screen.getByText('workbench')).toBeVisible();
     expect(screen.getByText('second')).toBeVisible();
     expect(screen.getByText(/实现项目分组的自动任务标题/)).toBeVisible();
-    expect(screen.getByText('feat/ux-demolab-r1')).toBeVisible();
-    expect(screen.getByText(/worktree/)).toBeVisible();
+    expect(screen.getByText('🌿 feat/ux-demolab-r1')).toBeVisible();
     expect(screen.getByText('明确保留的任务名')).toBeVisible();
     const groupNames = [
       ...document.querySelectorAll('.workbench-project-group__name')
@@ -656,7 +655,7 @@ describe('UXR1-M1 background polling transitions', () => {
       await Promise.resolve();
     });
     navigateTo('/chats');
-    expect(await screen.findByText('feat/ux-demolab-r1')).toBeVisible();
+    expect(await screen.findByText('🌿 feat/ux-demolab-r1')).toBeVisible();
   });
 
   it('caps the combined first-message and workspace prefetch at four in-flight requests', async () => {

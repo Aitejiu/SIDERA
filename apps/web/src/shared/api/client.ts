@@ -16,6 +16,8 @@ import type {
   ChatRecord,
   ChatRecordsPage,
   ChatRoleSwitchReceipt,
+  ChatSearchHit,
+  ChatShellCommandReceipt,
   ChatSummary,
   ChatTurnSnapshot,
   ChatWorkspaceSummary,
@@ -395,6 +397,26 @@ export const chatApi = {
       commandId: input.commandId,
       text: input.text
     }),
+  runShellCommand: (
+    chatId: string,
+    input: {
+      readonly commandId: string;
+      readonly command: string;
+      readonly timeoutMs?: number;
+    }
+  ) =>
+    request<ChatShellCommandReceipt>(
+      `/api/chats/${chatId}/shell-commands`,
+      { method: 'POST' },
+      input
+    ),
+  searchChats: async (query: string, signal?: AbortSignal): Promise<readonly ChatSearchHit[]> => {
+    const result = await request<{ readonly hits: readonly ChatSearchHit[] }>(
+      `/api/chats/search?q=${encodeURIComponent(query)}`,
+      signal === undefined ? {} : { signal }
+    );
+    return result.hits;
+  },
   listChats: (includeArchived = false) =>
     request<readonly ChatSummary[]>(`/api/chats${includeArchived ? '?includeArchived=1' : ''}`),
   getChat: (chatId: string) => request<ChatSummary>(`/api/chats/${chatId}`),

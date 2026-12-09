@@ -48,6 +48,7 @@ export interface TraceTool {
   readonly assistantMessageId: string | null;
   readonly identity: TraceToolIdentity;
   readonly name: string;
+  readonly server?: string | null;
   readonly status: TraceToolStatus;
   readonly ok: boolean | null;
   readonly input: TracePreview;
@@ -350,10 +351,23 @@ function makeTool(
   const state = toolStatus(sorted, executionTerminal);
   const first = sorted[0]!;
   const last = sorted[sorted.length - 1]!;
-  const name =
+  const names = sorted.map(
+    (record) => text(recordData(record).name) ?? text(recordData(record).tool)
+  );
+  const generic = new Set(['execute', 'other', 'tool', 'fetch']);
+  const initial = names.find((value): value is string => value !== undefined && value !== '');
+  const upgraded =
+    initial !== undefined && generic.has(initial.toLowerCase())
+      ? names.find(
+          (value): value is string =>
+            value !== undefined && value !== '' && !generic.has(value.toLowerCase())
+        )
+      : undefined;
+  const name = upgraded ?? initial ?? '工具';
+  const server =
     sorted
-      .map((record) => text(recordData(record).name) ?? text(recordData(record).tool))
-      .find((value): value is string => value !== undefined && value !== '') ?? '工具';
+      .map((record) => text(recordData(record).server))
+      .find((value): value is string => value !== undefined && value.trim() !== '') ?? null;
   return {
     key,
     executionId,
@@ -361,6 +375,7 @@ function makeTool(
     assistantMessageId: uniqueAssistant,
     identity,
     name,
+    ...(server === null ? {} : { server }),
     status: state.status,
     ok: state.ok,
     input: previewOf(lastFieldFor(sorted, 'input', ['tool.start', 'tool.update'])),

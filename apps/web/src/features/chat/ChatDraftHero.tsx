@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { AlertCircle, ChevronDown, Search, Sparkles } from 'lucide-react';
+import { AlertCircle, Sparkles } from 'lucide-react';
 
 import type {
   ChatProjectRef,
@@ -24,6 +24,8 @@ import {
 } from './PermissionModeMenu.js';
 import { WorkspaceDirectoryPicker } from './WorkspaceDirectoryPicker.js';
 import { ChatComposer } from './ChatComposer.js';
+import { useVerifiedMountedSkills } from './useVerifiedMountedSkills.js';
+import { parseShellCommandInput } from './chatRecords.js';
 import {
   mergeWorkspaceMentionCandidates,
   type WorkspaceMentionCandidate
@@ -48,14 +50,8 @@ import {
   putAttachmentBlob
 } from './attachmentStorage.js';
 import { chatApi } from '../../shared/api/client.js';
-import { matchesAnyPinyin } from '../../shared/ui/pinyinMatch.js';
 import { readRecentWorkspaces, recordRecentWorkspace } from './recentWorkspaces.js';
-import {
-  hasOpenOverlay,
-  isTopOverlay,
-  pushOverlay,
-  removeOverlay
-} from '../../shared/ui/overlayStack.js';
+import { hasOpenOverlay } from '../../shared/ui/overlayStack.js';
 
 export const NEW_CHAT_DRAFT_KEY = '__new__';
 
@@ -289,12 +285,8 @@ export function ChatDraftHero({
   const [sendError, setSendError] = useState<string | null>(null);
   const [quickStartBusy, setQuickStartBusy] = useState(false);
   const [quickStartError, setQuickStartError] = useState<string | null>(null);
-  const [rolePickerOpen, setRolePickerOpen] = useState(false);
-  const [roleQuery, setRoleQuery] = useState('');
+  const [modelOpenSignal, setModelOpenSignal] = useState(0);
   const composerRef = useRef<HTMLTextAreaElement>(null);
-  const rolePickerRef = useRef<HTMLDivElement>(null);
-  const rolePickerToken = useRef<symbol>(Symbol('draft-role-picker'));
-  const roleTriggerRef = useRef<HTMLButtonElement>(null);
   const appliedInitialRoleIdRef = useRef<string | undefined>(undefined);
   const appliedInitialDirectoryRef = useRef<string | undefined>(initialDirectory);
   const previousInitialRoleIdRef = useRef<string | undefined>(initialRoleId);
@@ -337,33 +329,6 @@ export function ChatDraftHero({
     setRoleId(available[0]?.roleId ?? '');
   }, [available, initialBlocked, initialRoleId, roleId]);
 
-  useEffect(() => {
-    if (!rolePickerOpen) return;
-    pushOverlay(rolePickerToken.current);
-    const handlePointerDown = (event: PointerEvent) => {
-      const target = event.target as Node | null;
-      if (target === null) return;
-      if (rolePickerRef.current?.contains(target)) return;
-      if (roleTriggerRef.current?.contains(target)) return;
-      setRolePickerOpen(false);
-    };
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape') return;
-      if (!isTopOverlay(rolePickerToken.current)) return;
-      event.preventDefault();
-      event.stopPropagation();
-      setRolePickerOpen(false);
-      roleTriggerRef.current?.focus();
-    };
-    document.addEventListener('pointerdown', handlePointerDown, true);
-    document.addEventListener('keydown', handleKeyDown, true);
-    return () => {
-      removeOverlay(rolePickerToken.current);
-      document.removeEventListener('pointerdown', handlePointerDown, true);
-      document.removeEventListener('keydown', handleKeyDown, true);
-    };
-  }, [rolePickerOpen]);
-
   const selectedRole = available.find((role) => role.roleId === roleId);
   const selectedConfig = useMemo(
     () => configs.find((item) => item.runtimeConfigId === selectedRole?.runtimeConfigId),
@@ -376,6 +341,31 @@ export function ChatDraftHero({
         : undefined,
     [runtimes, selectedConfig?.runtimeId]
   );
+  const runtimeSupportsMountedSkills = useMemo(() => {
+    if (
+      selectedRole === undefined ||
+      selectedRole.archived ||
+      !selectedRole.runnable ||
+      selectedRuntime === undefined
+    ) {
+      return false;
+    }
+    const resourcesCap = selectedRuntime.capabilities.resources;
+    if (resourcesCap?.status !== 'supported') return false;
+    const constraints = resourcesCap.constraints ?? {};
+    if (constraints.mcpServerCredentialsRefused === true) return false;
+    if (constraints.appendSystemPromptRefused === true) return false;
+    return (
+      Array.isArray(constraints.mcpTransports) && constraints.mcpTransports.includes('http')
+    );
+  }, [selectedRole, selectedRuntime]);
+  const { skills: mountedSkills, ready: mountedSkillsReady } = useVerifiedMountedSkills({
+    role: selectedRole,
+    resources,
+    runtimeSupportsMountedSkills,
+    runtimeResolved: selectedConfig !== undefined && selectedRuntime !== undefined
+  });
+
   const supportedModes = useMemo(
     () => resolveSupportedPermissionModes(selectedRuntime),
     [selectedRuntime]
@@ -427,14 +417,6 @@ export function ChatDraftHero({
       ? '当前所选运行时或模型不支持图片输入，请先移除图片附件或切换到支持视觉的运行时/模型后再发送。'
       : null;
 
-  const filteredRoles = useMemo(() => {
-    const query = roleQuery.trim();
-    if (query === '') return available;
-    return available.filter((role) =>
-      matchesAnyPinyin([role.name, role.description], query)
-    );
-  }, [available, roleQuery]);
-
   const blockedRole = requestedRole !== undefined && (requestedRole.archived || !requestedRole.runnable)
     ? requestedRole
     : undefined;
@@ -474,13 +456,12 @@ export function ChatDraftHero({
     }
     if (autoFocusedRef.current) return;
     const composerDisabled = sending || loading || roleId === '' || available.length === 0;
-    if (composerDisabled || rolePickerOpen || !canAutoFocusComposer(heroRef.current)) return;
+    if (composerDisabled || !canAutoFocusComposer(heroRef.current)) return;
     const frame = window.requestAnimationFrame(() => {
       const composer = composerRef.current;
       if (
         composer === null ||
         composer.disabled ||
-        rolePickerOpen ||
         !canAutoFocusComposer(heroRef.current)
       ) {
         return;
@@ -497,7 +478,6 @@ export function ChatDraftHero({
     initialRoleId,
     loading,
     roleId,
-    rolePickerOpen,
     sending
   ]);
 
@@ -704,7 +684,6 @@ export function ChatDraftHero({
     delete (next as { model?: ModelSelection }).model;
     delete (next as { thinking?: ThinkingSelection }).thinking;
     saveNewChatDraftMeta(next);
-    setRolePickerOpen(false);
   };
 
   const selectDirectory = (nextDirectory: string) => {
@@ -738,6 +717,46 @@ export function ChatDraftHero({
     if (selectedRole === undefined) {
       setSendError('请先选择一个可用智能体。');
       return false;
+    }
+    const shellCommand = parseShellCommandInput(text);
+    if (shellCommand !== null) {
+      if (refs.length > 0 || draftAttachments.length > 0 || draftPastedBlocks.length > 0) {
+        setSendError('本机命令 `!` 不能附带附件或文件引用，请先移除后再运行。');
+        return false;
+      }
+      if (directory === undefined || directory.trim() === '') {
+        setSendError('请先为对话绑定工作区目录，再使用 `!` 运行本机命令。');
+        return false;
+      }
+      setSending(true);
+      setSendError(null);
+      try {
+        const created = await chatApi.createChat({
+          roleId: selectedRole.roleId,
+          title: `! ${shellCommand}`.slice(0, 28),
+          directory,
+          ...(permissionOverride === null || permissionOverride === roleDefaultPermissionMode
+            ? {}
+            : { permissionMode: permissionOverride })
+        });
+        await chatApi.runShellCommand(created.chatId, {
+          commandId: crypto.randomUUID(),
+          command: shellCommand
+        });
+        clearChatDraft(NEW_CHAT_DRAFT_KEY);
+        clearNewChatDraftMeta();
+        setDraftText('');
+        setDraftRefs([]);
+        setDraftAttachments([]);
+        setDraftPastedBlocks([]);
+        onCreated(created);
+        return true;
+      } catch (error) {
+        setSendError(`本机命令执行失败：${errorMessage(error)}。草稿已保留。`);
+        return false;
+      } finally {
+        setSending(false);
+      }
     }
     if (draftAttachments.some((attachment) => attachment.status !== 'ready')) {
       setSendError('附件尚未准备好；请等待上传完成或移除异常附件后再发送。');
@@ -1050,7 +1069,12 @@ export function ChatDraftHero({
             <p className="chat-draft-hero__description">
               {selectedRole?.description || '未提供智能体说明'}
             </p>
-            <div className="chat-draft-hero__meta">
+            <button
+              type="button"
+              className="chat-draft-hero__meta"
+              aria-label="调整模型与思考强度"
+              onClick={() => setModelOpenSignal((value) => value + 1)}
+            >
               {selectedRuntime !== undefined ? (
                 <RuntimeBrandIcon
                   kind={selectedRuntime.kind}
@@ -1063,76 +1087,7 @@ export function ChatDraftHero({
               <span>{modelLabel}</span>
               <span aria-hidden="true">·</span>
               <span>{thinkingLabel}</span>
-            </div>
-          </div>
-          <div className="chat-draft-hero__role-picker">
-            <button
-              ref={roleTriggerRef}
-              type="button"
-              className="chat-draft-hero__role-trigger"
-              aria-label="切换智能体"
-              aria-haspopup="listbox"
-              aria-expanded={rolePickerOpen}
-              onClick={() => {
-                setRolePickerOpen((open) => !open);
-                setRoleQuery('');
-              }}
-            >
-              切换智能体 <ChevronDown size={13} aria-hidden="true" />
             </button>
-            {rolePickerOpen ? (
-              <div
-                ref={rolePickerRef}
-                className="chat-draft-hero__role-menu"
-                role="listbox"
-                aria-label="可用智能体"
-              >
-                <label className="chat-draft-hero__role-search">
-                  <Search size={13} aria-hidden="true" />
-                  <input
-                    type="search"
-                    autoFocus
-                    value={roleQuery}
-                    aria-label="搜索智能体"
-                    placeholder="搜索智能体…"
-                    onChange={(event) => setRoleQuery(event.target.value)}
-                  />
-                </label>
-                {filteredRoles.length === 0 ? (
-                  <p className="chat-draft-hero__role-empty">没有匹配的智能体。</p>
-                ) : (
-                  filteredRoles.map((role) => {
-                    const config = configs.find(
-                      (item) => item.runtimeConfigId === role.runtimeConfigId
-                    );
-                    const runtime = config?.runtimeId
-                      ? runtimes.find((item) => item.runtimeId === config.runtimeId)
-                      : undefined;
-                    return (
-                      <button
-                        key={role.roleId}
-                        type="button"
-                        role="option"
-                        aria-selected={role.roleId === roleId}
-                        className={`chat-draft-hero__role-option${
-                          role.roleId === roleId ? ' is-selected' : ''
-                        }`}
-                        onClick={() => selectRole(role.roleId)}
-                      >
-                        <ActorAvatar name={role.name} avatar={role.avatar} size={24} />
-                        <span className="chat-draft-hero__role-option-body">
-                          <strong>{role.name}</strong>
-                          <span>{role.description || '未提供说明'}</span>
-                        </span>
-                        {runtime !== undefined ? (
-                          <RuntimeBrandIcon kind={runtime.kind} brand={runtime.brand} size={14} />
-                        ) : null}
-                      </button>
-                    );
-                  })
-                )}
-              </div>
-            ) : null}
           </div>
         </div>
 
@@ -1193,8 +1148,9 @@ export function ChatDraftHero({
           projectRefs={draftRefs}
           onProjectRefsChange={updateDraftRefs}
           projectContext={directory === undefined ? null : { authorized: true }}
-          mountedSkills={[]}
-          mountedSkillsReady
+          mountedSkills={mountedSkills}
+          mountedSkillsReady={mountedSkillsReady}
+          modelOpenSignal={modelOpenSignal}
           mentionCandidates={mentionCandidates}
           mentionLoading={mentionLoading}
           onRequestMentionCandidates={requestMentionCandidates}

@@ -1,3 +1,4 @@
+import { spawn, type ChildProcess } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { statSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -41,9 +42,14 @@ import type {
   ChatRoleSwitchReceipt,
   ChatRoleSwitchRequest,
   ChatRuntimePort,
+  ChatSearchHit,
+  ChatSearchOptions,
   ChatService,
   ChatSettingsOverrides,
   ChatSettingsUpdate,
+  ChatShellCommandReceipt,
+  ChatShellCommandRecordData,
+  ChatShellCommandRequest,
   ChatStopReceipt,
   ChatStopRequest,
   ChatTurnSnapshot,
@@ -90,6 +96,7 @@ import {
 import {
   ChatStore,
   type ChatAttachmentRow,
+  type ChatControlRow,
   type ChatDirectoryCommandRow,
   type ChatInputAttachmentRow,
   type ChatInputRow,
@@ -387,6 +394,45 @@ interface PreparedDispatchHandoff {
   readonly promptText: string;
 }
 
+function parseShellCommandReceipt(
+  value: string | undefined
+): ChatShellCommandReceipt | undefined {
+  if (typeof value !== 'string') return undefined;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(value) as unknown;
+  } catch {
+    return undefined;
+  }
+  if (typeof parsed !== 'object' || parsed === null) return undefined;
+  const receipt = parsed as Record<string, unknown>;
+  if (
+    typeof receipt.commandId !== 'string' ||
+    typeof receipt.chatId !== 'string' ||
+    (receipt.status !== 'accepted' && receipt.status !== 'duplicate')
+  ) {
+    return undefined;
+  }
+  const rawRecord = receipt.record;
+  if (typeof rawRecord !== 'object' || rawRecord === null) return undefined;
+  const record = rawRecord as Record<string, unknown>;
+  if (
+    record.chatId !== receipt.chatId ||
+    record.kind !== 'chat.shell_command' ||
+    typeof record.sequence !== 'number' ||
+    !Number.isInteger(record.sequence) ||
+    record.sequence < 1 ||
+    typeof record.createdAt !== 'string' ||
+    typeof record.data !== 'object' ||
+    record.data === null
+  ) {
+    return undefined;
+  }
+  const data = record.data as Record<string, unknown>;
+  if (data.schema !== 'sidera.chat-shell-command.v1') return undefined;
+  return parsed as unknown as ChatShellCommandReceipt;
+}
+
 export class ChatServiceImpl implements ChatService {
   readonly #store: ChatStore;
   readonly #catalog: ChatCatalogPort;
@@ -409,6 +455,7 @@ export class ChatServiceImpl implements ChatService {
   readonly #preparingInputs = new Map<string, { chatId: string; requestHash: string }>();
   readonly #closeListeners = new Set<() => void>();
   readonly #tasks = new Set<Promise<unknown>>();
+  readonly #shellChildren = new Set<ChildProcess>();
   readonly #advancing = new Set<string>();
   readonly #interrupting = new Set<string>();
   readonly #compactingChats = new Set<string>();
@@ -1805,6 +1852,281 @@ export class ChatServiceImpl implements ChatService {
       status: 'accepted',
       record: outcome.record
     };
+  }
+
+  async runShellCommand(
+    chatId: string,
+    request: ChatShellCommandRequest
+  ): Promise<ChatShellCommandReceipt> {
+    this.#assertOpen();
+    assertUuid(chatId, 'chatId');
+    assertUuid(request.commandId, 'commandId');
+    if (typeof request.command !== 'string' || request.command.includes('\0')) {
+      throw new ChatModuleError(
+        'invalid_request',
+        'The shell command is invalid.',
+        'shell_command_invalid'
+      );
+    }
+    const command = request.command.trim();
+    if (command.length < 1 || command.length > 8192) {
+      throw new ChatModuleError(
+        'invalid_request',
+        'The shell command is invalid.',
+        'shell_command_invalid'
+      );
+    }
+    let timeoutMs = 30_000;
+    if (request.timeoutMs !== undefined) {
+      if (typeof request.timeoutMs !== 'number' || !Number.isFinite(request.timeoutMs)) {
+        throw new ChatModuleError(
+          'invalid_request',
+          'The shell command timeout is invalid.',
+          'shell_command_invalid'
+        );
+      }
+      timeoutMs = Math.min(Math.max(Math.trunc(request.timeoutMs), 500), 120_000);
+    }
+    const requestHash = hash({ action: 'shell_command', command });
+    const existing = this.#store.getControl(request.commandId);
+    if (existing !== undefined) {
+      return this.#duplicateShellCommand(chatId, request.commandId, requestHash, existing);
+    }
+    const chat = this.#store.getChat(chatId);
+    if (chat === undefined) {
+      throw new ChatModuleError('chat_not_found', 'The chat was not found.', 'chat_not_found');
+    }
+    if (chat.status === 'archived') {
+      throw new ChatModuleError('chat_archived', 'Archived chats are read-only.', 'chat_archived');
+    }
+    if (chat.directory === undefined || chat.directory.trim() === '') {
+      throw new ChatModuleError(
+        'chat_not_runnable',
+        'A bound workspace directory is required to run shell commands.',
+        'workspace_directory_required'
+      );
+    }
+    const canonicalDirectory = canonicalProjectRoot(chat.directory);
+    if (canonicalDirectory === undefined) {
+      throw new ChatModuleError(
+        'chat_not_runnable',
+        'The bound workspace directory is unavailable.',
+        'workspace_unavailable'
+      );
+    }
+    if (authorizedProjectDirectory(chat.directory, this.#projectRootsNow()) === undefined) {
+      throw new ChatModuleError(
+        'invalid_request',
+        'The bound workspace directory is not authorized.',
+        'workspace_unauthorized'
+      );
+    }
+
+    const shell = this.#shellExecutable();
+    const startedAt = Date.now();
+    const result = await this.#executeShellCommand(shell, command, canonicalDirectory, timeoutMs);
+    this.#assertOpen();
+
+    const data: ChatShellCommandRecordData = {
+      schema: 'sidera.chat-shell-command.v1',
+      commandId: request.commandId,
+      command,
+      directory: canonicalDirectory,
+      exitCode: result.exitCode,
+      signal: result.signal,
+      timedOut: result.timedOut,
+      truncated: result.truncated,
+      stdout: result.stdout,
+      stderr: result.stderr,
+      durationMs: Math.max(0, Date.now() - startedAt)
+    };
+    const outcome = this.#store.completeShellCommand({
+      chatId,
+      commandId: request.commandId,
+      requestHash,
+      data
+    });
+    if (outcome.status === 'missing') {
+      throw new ChatModuleError('chat_not_found', 'The chat was not found.', 'chat_not_found');
+    }
+    if (outcome.status === 'archived') {
+      throw new ChatModuleError('chat_archived', 'Archived chats are read-only.', 'chat_archived');
+    }
+    if (outcome.status === 'existing') {
+      return this.#duplicateShellCommand(chatId, request.commandId, requestHash, outcome.control);
+    }
+    if (!this.#closed) this.#publishRecord(outcome.record);
+    return { ...outcome.receipt, status: 'accepted' };
+  }
+
+  #duplicateShellCommand(
+    chatId: string,
+    commandId: string,
+    requestHash: string,
+    control: ChatControlRow
+  ): ChatShellCommandReceipt {
+    if (
+      control.chatId !== chatId ||
+      control.kind !== 'shell_command' ||
+      control.requestHash !== requestHash
+    ) {
+      throw new ChatModuleError(
+        'operation_conflict',
+        'The command id was already used with a different operation.',
+        'operation_conflict'
+      );
+    }
+    const receipt = parseShellCommandReceipt(control.receiptJson);
+    if (receipt === undefined || receipt.commandId !== commandId || receipt.chatId !== chatId) {
+      throw new ChatModuleError(
+        'operation_conflict',
+        'The command receipt could not be verified.',
+        'operation_conflict'
+      );
+    }
+    return { ...receipt, status: 'duplicate' };
+  }
+
+  #shellExecutable(): string {
+    const configured = process.env.SHELL;
+    if (typeof configured === 'string' && path.isAbsolute(configured)) {
+      try {
+        if (statSync(configured).isFile()) return configured;
+      } catch {
+        // Fall through to the portable default.
+      }
+    }
+    return '/bin/sh';
+  }
+
+  #terminateShellChild(child: ChildProcess): void {
+    const pid = child.pid;
+    if (pid === undefined) return;
+    const kill = (signal: NodeJS.Signals): void => {
+      try {
+        process.kill(-pid, signal);
+      } catch {
+        try {
+          child.kill(signal);
+        } catch {
+          // The process already exited.
+        }
+      }
+    };
+    kill('SIGTERM');
+    const timer = setTimeout(() => kill('SIGKILL'), 250);
+    timer.unref?.();
+  }
+
+  #executeShellCommand(
+    shell: string,
+    command: string,
+    directory: string,
+    timeoutMs: number
+  ): Promise<{
+    readonly exitCode: number | null;
+    readonly signal: string | null;
+    readonly timedOut: boolean;
+    readonly truncated: boolean;
+    readonly stdout: string;
+    readonly stderr: string;
+  }> {
+    return new Promise((resolve, reject) => {
+      let child: ChildProcess;
+      try {
+        child = spawn(shell, ['-c', command], {
+          cwd: directory,
+          detached: true,
+          stdio: ['ignore', 'pipe', 'pipe'],
+          env: process.env
+        });
+      } catch (error) {
+        reject(
+          new ChatModuleError(
+            'chat_not_runnable',
+            'The shell command could not be started.',
+            'shell_command_failed'
+          )
+        );
+        return;
+      }
+      this.#shellChildren.add(child);
+      const maxBytes = 65_536;
+      const stdout: Buffer[] = [];
+      const stderr: Buffer[] = [];
+      let stdoutBytes = 0;
+      let stderrBytes = 0;
+      let truncated = false;
+      let timedOut = false;
+      let settled = false;
+      const collect = (chunks: Buffer[], current: number, chunk: Buffer): number => {
+        if (current >= maxBytes) {
+          truncated = true;
+          return current;
+        }
+        const remaining = maxBytes - current;
+        if (chunk.length > remaining) {
+          chunks.push(chunk.subarray(0, remaining));
+          truncated = true;
+          return maxBytes;
+        }
+        chunks.push(chunk);
+        return current + chunk.length;
+      };
+      child.stdout?.on('data', (chunk: Buffer) => {
+        stdoutBytes = collect(stdout, stdoutBytes, chunk);
+      });
+      child.stderr?.on('data', (chunk: Buffer) => {
+        stderrBytes = collect(stderr, stderrBytes, chunk);
+      });
+      const killTimer = setTimeout(() => {
+        timedOut = true;
+        this.#terminateShellChild(child);
+      }, timeoutMs);
+      killTimer.unref?.();
+      const finish = (
+        exitCode: number | null,
+        signal: NodeJS.Signals | null,
+        failure?: Error
+      ): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(killTimer);
+        this.#shellChildren.delete(child);
+        if (failure !== undefined && exitCode === null && !timedOut) {
+          reject(
+            new ChatModuleError(
+              'chat_not_runnable',
+              'The shell command could not be started.',
+              'shell_command_failed'
+            )
+          );
+          return;
+        }
+        resolve({
+          exitCode,
+          signal: signal ?? null,
+          timedOut,
+          truncated,
+          stdout: Buffer.concat(stdout).toString('utf8'),
+          stderr: Buffer.concat(stderr).toString('utf8')
+        });
+      };
+      child.on('error', (error) => finish(null, null, error));
+      child.on('close', (code, signal) => finish(code, signal));
+    });
+  }
+
+  async search(options: ChatSearchOptions): Promise<readonly ChatSearchHit[]> {
+    this.#assertOpen();
+    const query = typeof options.query === 'string' ? options.query.trim() : '';
+    if (query === '') return [];
+    const rawLimit = options.limit;
+    const limit =
+      typeof rawLimit === 'number' && Number.isFinite(rawLimit)
+        ? Math.min(Math.max(Math.trunc(rawLimit), 1), 50)
+        : 25;
+    return this.#store.searchChats(query, limit);
   }
 
   #localCommandStatus(
@@ -3394,6 +3716,9 @@ export class ChatServiceImpl implements ChatService {
   close(): Promise<void> {
     if (this.#closePromise) return this.#closePromise;
     this.#closed = true;
+    for (const child of this.#shellChildren) {
+      this.#terminateShellChild(child);
+    }
     this.#closeResolve();
     if (this.#timer !== undefined) {
       clearTimeout(this.#timer);

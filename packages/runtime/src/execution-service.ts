@@ -95,6 +95,60 @@ function redactText(value: string): string {
   return baseRedactText(redactProxyUrlUserinfo(value));
 }
 
+const GENERIC_TOOL_NAMES: ReadonlySet<string> = new Set(['execute', 'other', 'tool', 'fetch']);
+const TOOL_PROGRESS_PREFIX = /^(running|executing|processing|working|loading)\s*:\s*/i;
+
+export interface AcpToolRename {
+  readonly toolCallId: string;
+  readonly name: string;
+}
+
+function acpToolCallIdOf(record: unknown): string | undefined {
+  if (typeof record !== 'object' || record === null) return undefined;
+  const raw = record as { readonly body?: { readonly native?: unknown } };
+  const native = raw.body?.native;
+  if (typeof native !== 'object' || native === null) return undefined;
+  const params = (native as { readonly params?: unknown }).params;
+  if (typeof params !== 'object' || params === null) return undefined;
+  const update = (params as { readonly update?: unknown }).update;
+  if (typeof update !== 'object' || update === null) return undefined;
+  const id = (update as { readonly toolCallId?: unknown }).toolCallId;
+  return typeof id === 'string' && id !== '' ? id : undefined;
+}
+
+/** Extracts a concrete ACP tool title from a raw frame when the first name was generic. */
+export function acpToolRename(record: unknown, initialName: string): AcpToolRename | undefined {
+  if (!GENERIC_TOOL_NAMES.has(initialName)) return undefined;
+  if (typeof record !== 'object' || record === null) return undefined;
+  const raw = record as {
+    readonly kind?: unknown;
+    readonly body?: { readonly native?: unknown };
+  };
+  if (raw.kind !== 'frame') return undefined;
+  const native = raw.body?.native;
+  if (typeof native !== 'object' || native === null) return undefined;
+  const params = (native as { readonly params?: unknown }).params;
+  if (typeof params !== 'object' || params === null) return undefined;
+  const update = (params as { readonly update?: unknown }).update;
+  if (typeof update !== 'object' || update === null) return undefined;
+  const fields = update as {
+    readonly sessionUpdate?: unknown;
+    readonly toolCallId?: unknown;
+    readonly title?: unknown;
+  };
+  if (fields.sessionUpdate !== 'tool_call' && fields.sessionUpdate !== 'tool_call_update') {
+    return undefined;
+  }
+  if (typeof fields.toolCallId !== 'string' || fields.toolCallId === '') return undefined;
+  if (typeof fields.title !== 'string') return undefined;
+  let title = fields.title.trim();
+  while (TOOL_PROGRESS_PREFIX.test(title)) {
+    title = title.replace(TOOL_PROGRESS_PREFIX, '').trim();
+  }
+  if (title === '' || GENERIC_TOOL_NAMES.has(title)) return undefined;
+  return { toolCallId: fields.toolCallId, name: title };
+}
+
 function projectText(value: unknown): string | undefined {
   return typeof value === 'string'
     ? baseProjectText(redactProxyUrlUserinfo(value))
@@ -433,6 +487,8 @@ interface ActiveExecutionRun {
   emittedUsage: boolean;
   reportedModel: ModelSelection | undefined;
   reportedVariant: string | undefined;
+  readonly toolNames: Map<string, string>;
+  readonly toolRenames: Set<string>;
 }
 
 function eventInputIdsOf(event: {
@@ -1487,17 +1543,32 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
       usageEmitSeq: 0,
       emittedUsage: false,
       reportedModel: undefined,
-      reportedVariant: undefined
+      reportedVariant: undefined,
+      toolNames: new Map(),
+      toolRenames: new Set()
     };
 
     // Record any model/effort already reported by the session at open time.
     this.#recordModelObservation(activeRun, live.session.model().value, live.session.effort().value);
 
-    const unsubscribe = live.session.events(
+    const unsubscribeEvents = live.session.events(
       (event) => this.#onOarEvent(activeRun, event),
       { cursor: { sessionId: live.nativeSessionId, afterSeq } }
     );
-    (activeRun as { unsubscribe: () => void }).unsubscribe = unsubscribe;
+    let unsubscribeRaw = (): void => undefined;
+    if (typeof live.session.rawEvents === 'function') {
+      try {
+        unsubscribeRaw = live.session.rawEvents((record) =>
+          this.#onOarRawEvent(activeRun, record)
+        );
+      } catch {
+        unsubscribeRaw = () => undefined;
+      }
+    }
+    (activeRun as { unsubscribe: () => void }).unsubscribe = () => {
+      unsubscribeEvents();
+      unsubscribeRaw();
+    };
     this.#activeRuns.set(executionId, activeRun);
 
     const inputOptions = {
@@ -1749,6 +1820,30 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
     }
   }
 
+  #onOarRawEvent(run: ActiveExecutionRun, record: OarRecord): void {
+    if (run.settled || this.#closing) return;
+    if (record.sessionId !== run.nativeSessionId) return;
+    const initial = run.toolNames.get(
+      typeof record === 'object' && record !== null && record.kind === 'frame'
+        ? acpToolCallIdOf(record) ?? ''
+        : ''
+    );
+    if (initial === undefined || initial === '') return;
+    const rename = acpToolRename(record, initial);
+    if (rename === undefined) return;
+    const key = `${rename.toolCallId}\0${rename.name}`;
+    if (run.toolRenames.has(key)) return;
+    run.toolRenames.add(key);
+    run.toolNames.set(rename.toolCallId, rename.name);
+    this.#store.appendExecutionEvent({
+      executionId: run.executionId,
+      kind: 'tool.update',
+      data: { toolCallId: rename.toolCallId, name: rename.name },
+      occurredAt: this.#now(),
+      nativeEventId: `oar:${run.executionId}:raw:tool_name:${rename.toolCallId}:${stableHash(rename.name).slice(0, 16)}`
+    });
+  }
+
   #onOarEvent(run: ActiveExecutionRun, event: Event): void {
     if (run.settled || this.#closing) return;
     const isRoot =
@@ -1837,6 +1932,7 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
           return;
         }
         const displayName = event.toolName ?? event.tool;
+        run.toolNames.set(event.callId, displayName);
         this.#store.appendExecutionEvent({
           executionId: run.executionId,
           kind: 'tool.start',

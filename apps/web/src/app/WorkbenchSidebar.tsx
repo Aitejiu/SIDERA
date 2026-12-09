@@ -667,9 +667,10 @@ export function WorkbenchSidebar({
           </span>
         ) : null}
         {isWorktree ? (
-          <span className="workbench-project-row__worktree">🌿 worktree</span>
-        ) : null}
-        {branch !== null ? (
+          <span className="workbench-project-row__worktree" title={workspace?.git?.repoRoot}>
+            {branch !== null ? `🌿 ${branch}` : '🌿 worktree'}
+          </span>
+        ) : branch !== null ? (
           <span className="workbench-project-row__branch" title={workspace?.git?.repoRoot}>
             <GitBranch size={10} aria-hidden="true" />
             <span className="workbench-project-row__branch-text">{branch}</span>
@@ -951,6 +952,9 @@ export function WorkbenchSidebar({
 
   const archivedRows = archivedChats.map((chat) => {
     const role = roleById.get(chat.roleId);
+    const workspace = workspaceByChatId[chat.chatId];
+    const branch = chatBranchLabel(chat, workspace);
+    const isWorktree = chatIsWorktree(chat, workspace);
     const confirming = confirmingDeleteId === chat.chatId;
     return (
       <div key={chat.chatId} className="workbench-archive-row">
@@ -961,6 +965,16 @@ export function WorkbenchSidebar({
             <span>{role?.name ?? '智能体'}</span>
             <span>·</span>
             <span>{updatedLabel(chat.updatedAt)}</span>
+            {isWorktree && branch !== null ? (
+              <span className="workbench-project-row__worktree" title={workspace?.git?.repoRoot}>
+                🌿 {branch}
+              </span>
+            ) : branch !== null ? (
+              <span className="workbench-project-row__branch" title={workspace?.git?.repoRoot}>
+                <GitBranch size={10} aria-hidden="true" />
+                <span className="workbench-project-row__branch-text">{branch}</span>
+              </span>
+            ) : null}
           </span>
         </span>
         {confirming ? (

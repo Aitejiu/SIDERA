@@ -566,7 +566,6 @@ describe('CHAT-M3 message fold, actions, quote, unread, minimap and find', () =>
     expect(screen.getByRole('button', { name: '收起' })).toBeVisible();
     await user.click(screen.getByRole('button', { name: '编辑并重发' }));
     expect(screen.getByRole('textbox', { name: `给 ${role.name} 发消息` })).toHaveValue(longText);
-    expect(screen.getByText('复制纯净正文')).toBeVisible();
     expect(screen.getByRole('button', { name: '复制回复' })).toBeVisible();
     await user.click(screen.getByRole('button', { name: '重试本轮' }));
     await waitFor(() =>

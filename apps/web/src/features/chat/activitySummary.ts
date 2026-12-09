@@ -162,11 +162,15 @@ function parseInputFields(preview: TracePreview): Readonly<Record<string, string
       const query = firstStringField(rec, ['pattern', 'query', 'Query', 'regex', 'glob']);
       const url = firstStringField(rec, ['url', 'Url']);
       const skill = firstStringField(rec, ['skill', 'skillName', 'name']);
+      const server = firstStringField(rec, ['server', 'serverName', 'mcpServer']);
+      const toolName = firstStringField(rec, ['tool', 'toolName', 'tool_name']);
       if (path !== null) out.path = path;
       if (command !== null) out.command = command;
       if (query !== null) out.query = query;
       if (url !== null) out.url = url;
       if (skill !== null) out.skill = skill;
+      if (server !== null) out.server = server;
+      if (toolName !== null) out.toolName = toolName;
       return out;
     }
   } catch {
@@ -187,7 +191,12 @@ function parseInputFields(preview: TracePreview): Readonly<Record<string, string
     ['Query', 'query'],
     ['url', 'url'],
     ['skill', 'skill'],
-    ['name', 'skill']
+    ['name', 'skill'],
+    ['server', 'server'],
+    ['serverName', 'server'],
+    ['mcpServer', 'server'],
+    ['toolName', 'toolName'],
+    ['tool_name', 'toolName']
   ];
   for (const [jsonKey, targetKey] of fallbackKeys) {
     if (out[targetKey] !== undefined) continue;
@@ -235,6 +244,19 @@ function stripNamespacePrefix(rawName: string): string {
   return cut >= 0 && cut < rawName.length - 1 ? rawName.slice(cut + 1) : rawName;
 }
 
+function splitMcpToolName(raw: string): { readonly server: string; readonly tool: string } | null {
+  if (raw.startsWith('mcp_')) {
+    const rest = raw.slice('mcp_'.length);
+    const hashed = /^(.+?)_([0-9a-f]{8})_(.+)$/i.exec(rest);
+    if (hashed !== null) return { server: hashed[1]!, tool: hashed[3]! };
+    const simple = /^([^_]+)_(.+)$/.exec(rest);
+    if (simple !== null) return { server: simple[1]!, tool: simple[2]! };
+  }
+  const hyphenated = /^([A-Za-z0-9]+(?:-[A-Za-z0-9]+)+)_(.+)$/.exec(raw);
+  if (hyphenated !== null) return { server: hyphenated[1]!, tool: hyphenated[2]! };
+  return null;
+}
+
 export function classifySingleTool(tool: TraceTool): SemanticToolStep {
   const rawName = tool.name.trim() || 'tool';
   const lower = rawName.toLowerCase();
@@ -245,7 +267,62 @@ export function classifySingleTool(tool: TraceTool): SemanticToolStep {
   let headline: string;
   let detailTarget: string | null = null;
 
-  if (
+  const server = (tool.server ?? fields.server ?? '').trim();
+  const declaredTool = fields.toolName ?? null;
+  const mcpParts = splitMcpToolName(rawName);
+  const generic = lower === 'execute' || lower === 'other' || lower === 'tool' || lower === 'fetch';
+
+  if (server !== '') {
+    const normalizedServer = server.toLowerCase();
+    if (
+      normalizedServer === 'sidera-skills' ||
+      normalizedServer === 'sidera_skills' ||
+      shortLower === 'read_role_skill' ||
+      shortLower === 'read_role_skill_file'
+    ) {
+      category = 'skill';
+      const skillName = declaredTool ?? stripNamespacePrefix(rawName);
+      headline = `调用技能 ${truncateText(skillName, 36)}`;
+      detailTarget = skillName;
+    } else {
+      category = 'mcp';
+      const shortTool = declaredTool ?? stripNamespacePrefix(rawName);
+      const display = `${server}/${shortTool}`;
+      headline = `调用 MCP ${truncateText(display, 40)}`;
+      detailTarget = display;
+    }
+  } else if (mcpParts !== null) {
+    if (
+      mcpParts.server === 'sidera-skills' ||
+      mcpParts.server === 'sidera_skills' ||
+      mcpParts.tool === 'read_role_skill' ||
+      mcpParts.tool === 'read_role_skill_file'
+    ) {
+      category = 'skill';
+      headline = `调用技能 ${truncateText(mcpParts.tool, 36)}`;
+      detailTarget = mcpParts.tool;
+    } else {
+      category = 'mcp';
+      const display = `${mcpParts.server}/${mcpParts.tool}`;
+      headline = `调用 MCP ${truncateText(display, 40)}`;
+      detailTarget = display;
+    }
+  } else if (generic && declaredTool !== null) {
+    if (declaredTool === 'read_role_skill' || declaredTool === 'read_role_skill_file') {
+      category = 'skill';
+      headline = `调用技能 ${truncateText(declaredTool, 36)}`;
+      detailTarget = declaredTool;
+    } else {
+      category = 'mcp';
+      headline = `调用 MCP ${truncateText(declaredTool, 40)}`;
+      detailTarget = declaredTool;
+    }
+  } else if (generic && fields.command !== undefined) {
+    category = 'command';
+    const cmd = compactCommandHeadline(fields.command);
+    headline = `运行 ${cmd}`;
+    detailTarget = fields.command;
+  } else if (
     lower.startsWith('sidera_skills__') ||
     shortLower === 'skill' ||
     shortLower === 'load_skill' ||

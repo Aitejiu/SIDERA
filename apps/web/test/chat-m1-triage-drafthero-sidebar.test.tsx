@@ -206,7 +206,7 @@ describe('CHAT-M1 zero-persistence draft hero', () => {
 
     const composer = screen.getByRole('textbox', { name: '给 日常助手 发消息' });
     await user.type(composer, '保留这段草稿');
-    await user.click(screen.getByRole('button', { name: '切换智能体' }));
+    await user.click(screen.getByRole('button', { name: '切换当前智能体' }));
     await user.click(screen.getByRole('option', { name: /架构审校员/ }));
     expect(screen.getByRole('textbox', { name: '给 架构审校员 发消息' })).toHaveValue(
       '保留这段草稿'
@@ -566,7 +566,7 @@ describe('CHAT-M1 R2 repairs', () => {
     );
     const composer = screen.getByRole('textbox', { name: '给 日常助手 发消息' });
     await user.type(composer, '切换角色也要保留');
-    await user.click(screen.getByRole('button', { name: '切换智能体' }));
+    await user.click(screen.getByRole('button', { name: '切换当前智能体' }));
     await user.click(screen.getByRole('option', { name: /架构审校员/ }));
     expect(screen.getByRole('textbox', { name: '给 架构审校员 发消息' })).toHaveValue(
       '切换角色也要保留'
@@ -1128,7 +1128,7 @@ describe('CHAT-M1 R3 initialRoleId reset', () => {
     const { rerender } = render(
       <ChatDraftHero {...props} initialRoleId={ROLE_A.roleId} />
     );
-    await user.click(screen.getByRole('button', { name: '切换智能体' }));
+    await user.click(screen.getByRole('button', { name: '切换当前智能体' }));
     await user.click(screen.getByRole('option', { name: /架构审校员/ }));
     expect(screen.getByRole('heading', { name: '架构审校员' })).toBeVisible();
 
@@ -1318,7 +1318,7 @@ describe('CHAT-M1 QA-FIX R3 real button focus', () => {
     const { rerender } = render(<ChatDraftHero {...props} focusNonce={0} />);
     const composer = screen.getByRole('textbox', { name: '给 日常助手 发消息' });
     await waitFor(() => expect(document.activeElement).toBe(composer));
-    const roleTrigger = screen.getByRole('button', { name: '切换智能体' });
+    const roleTrigger = screen.getByRole('button', { name: '切换当前智能体' });
     roleTrigger.focus();
     rerender(<ChatDraftHero {...props} focusNonce={1} />);
     await new Promise((resolve) => setTimeout(resolve, 40));

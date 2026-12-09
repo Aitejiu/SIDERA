@@ -93,6 +93,33 @@ reconciles, observes, dispatches or exposes ids. The record publisher/SSE runs
 only after a fresh commit; replay and rollback publish nothing. No migration or
 second state source is added.
 
+## UX-HANDY-3 workspace shell commands and search
+
+`ChatService.runShellCommand(chatId, {commandId,command,timeoutMs?})` is a
+Chat-owned, model-free terminal record. It requires an explicitly bound
+`chat.directory`; the directory must still resolve inside the authorized
+project roots. A missing binding is `workspace_directory_required` (409), an
+unavailable path is `workspace_unavailable` (409), and an out-of-root path is
+`workspace_unauthorized` (403). Commands are trimmed to 1..8192 characters and
+reject NUL bytes; `timeoutMs` is clamped to 500..120000 with a 30000 default.
+
+The service checks the commandId binding before spawning, runs the command with
+`spawn(shell, ['-c', command], {cwd, detached: true, stdio: ['ignore','pipe','pipe']})`,
+keeps at most 65536 UTF-8 bytes per stream, and terminates the process group on
+timeout or module close (SIGTERM, then SIGKILL after 250 ms). After the child
+exits it rechecks the module, then one synchronous transaction verifies the
+commandId, Chat state and idempotency, appends one `chat.shell_command` record
+(data schema `sidera.chat-shell-command.v1`) and one `shell_command` control.
+Exact replay returns the stored receipt as `duplicate` without spawning again;
+another Chat, kind or payload is `operation_conflict`. Shell records never touch
+`chat_inputs`, revision, queue pause, native session reference or model usage.
+
+`ChatService.search({query,limit?})` is a read-only `LIKE` search over message
+inputs and reply/shell records in Chat-owned tables. It returns deduplicated
+`{chatId,snippet}` hits ordered by the chat's latest activity, strips
+`[Skill: ...]` prefixes, ignores empty queries and clamps `limit` to 1..50
+(default 25). It performs no Runtime or filesystem access.
+
 ## S2-B1 role switch (superseded by AGT-M1)
 
 The original S2-B1 switch was first-turn-only, required the same Runtime on the source and target roles, and rejected any persisted native reference or possible earlier dispatch. AGT-M1 replaces those three limits with the idle cross-Runtime switch described above. Replay/idempotency, `expectedRevision`, same-role, archived, queue-paused, non-terminal-input/control and target-runnable guards remain; the commit still clears stale model/thinking overrides and the native reference and inserts one `kind=role_switch` control plus one `chat.role_switched` record in a single transaction.

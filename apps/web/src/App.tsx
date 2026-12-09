@@ -2905,6 +2905,13 @@ export function App() {
         onOpenArchived={handleOpenArchivedView}
         onToggleSidebar={handleToggleSidebar}
         onToggleTheme={handleToggleTheme}
+        onNavigate={(page) => {
+          if (page === 'chats') handleOpenChats();
+          else if (page === 'roles') handleOpenRoles();
+          else if (page === 'runtimes') handleOpenRuntimes();
+          else if (page === 'connections') handleOpenConnections();
+          else handleOpenSkills();
+        }}
       />
       {closePromptDialog}
       {draftMigrationNotice !== null ? (

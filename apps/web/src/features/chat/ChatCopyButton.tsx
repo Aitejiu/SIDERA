@@ -3,7 +3,7 @@ import { Check, Copy } from "lucide-react";
 
 type CopyProps = {
   source: string;
-  kind: "reply" | "code" | "table-markdown" | "table-csv";
+  kind: "reply" | "message" | "code" | "table-markdown" | "table-csv";
   label?: string;
 };
 
@@ -14,7 +14,7 @@ export function ChatCopyButton({ source, ...props }: CopyProps) {
 
 function CopyControl({ source, kind, label: visibleLabel }: CopyProps) {
   const [status, setStatus] = useState<"idle" | "copying" | "copied" | "error">("idle");
-  const subject = { reply: "回复", code: "代码", "table-markdown": "表格 Markdown", "table-csv": "表格 CSV" }[kind];
+  const subject = { reply: "回复", message: "消息", code: "代码", "table-markdown": "表格 Markdown", "table-csv": "表格 CSV" }[kind];
   const label = status === "copied" ? `已复制${subject}` : status === "copying" ? `正在复制${subject}` : `复制${subject}`;
 
   async function copy() {

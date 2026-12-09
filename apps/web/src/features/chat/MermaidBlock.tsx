@@ -15,6 +15,7 @@ interface FlowEdge {
   readonly to: string;
   readonly label?: string;
   readonly kind: 'solid' | 'dashed' | 'thick';
+  readonly marker: 'end' | 'both' | 'none';
 }
 
 interface SequenceParticipant {
@@ -67,6 +68,80 @@ function parseNode(raw: string): FlowNode | null {
   return { id, label, shape };
 }
 
+interface EdgeMatch {
+  readonly kind: FlowEdge['kind'];
+  readonly marker: FlowEdge['marker'];
+  readonly label?: string;
+  readonly rest: string;
+}
+
+const EDGE_PATTERNS: readonly {
+  readonly re: RegExp;
+  readonly kind: FlowEdge['kind'];
+  readonly marker: FlowEdge['marker'];
+}[] = [
+  { re: /^--\s+(.+?)\s+-->\s*/, kind: 'solid', marker: 'end' },
+  { re: /^-\.\s+(.+?)\s+\.->\s*/, kind: 'dashed', marker: 'end' },
+  { re: /^-\.\s+(.+?)\s+-\.-\s*/, kind: 'dashed', marker: 'none' },
+  { re: /^==\s+(.+?)\s+==>\s*/, kind: 'thick', marker: 'end' },
+  { re: /^==\s+(.+?)\s+===\s*/, kind: 'thick', marker: 'none' },
+  { re: /^--\s+(.+?)\s+---\s*/, kind: 'solid', marker: 'none' },
+  { re: /^(<-->)\s*/, kind: 'solid', marker: 'both' },
+  { re: /^(<-.->)\s*/, kind: 'dashed', marker: 'both' },
+  { re: /^(<==>)\s*/, kind: 'thick', marker: 'both' },
+  { re: /^(-->)\s*/, kind: 'solid', marker: 'end' },
+  { re: /^(-\.->)\s*/, kind: 'dashed', marker: 'end' },
+  { re: /^(==>)\s*/, kind: 'thick', marker: 'end' },
+  { re: /^(---)\s*/, kind: 'solid', marker: 'none' },
+  { re: /^(-\.-)\s*/, kind: 'dashed', marker: 'none' },
+  { re: /^(===)\s*/, kind: 'thick', marker: 'none' }
+];
+
+function nodeAt(raw: string): { readonly node: FlowNode; readonly rest: string } | null {
+  const match = /^([A-Za-z0-9_]+)(?:(\[\[|\(\(|\[|\(|\{)(.*?)(\]\]|\)\)|\]|\)|\}))?/.exec(
+    raw.trimStart()
+  );
+  if (match === null) return null;
+  const id = match[1]!;
+  const open = match[2];
+  const label = (match[3] ?? id).replace(/^["']|["']$/g, '').trim() || id;
+  const shape =
+    open === '[[' || open === '(('
+      ? 'circle'
+      : open === '['
+        ? 'rect'
+        : open === '('
+          ? 'round'
+          : open === '{'
+            ? 'diamond'
+            : 'rect';
+  return { node: { id, label, shape }, rest: raw.trimStart().slice(match[0].length) };
+}
+
+function edgeAt(raw: string): EdgeMatch | null {
+  const text = raw.trimStart();
+  for (const pattern of EDGE_PATTERNS) {
+    const match = pattern.re.exec(text);
+    if (match === null) continue;
+    let rest = text.slice(match[0].length);
+    let label = match.length > 1 && match[1] !== undefined && !/^(?:<-->|<-.->|<==>|-->|-\.->|==>|---|-\.-|===)$/.test(match[1])
+      ? match[1].trim()
+      : undefined;
+    const pipe = /^\|([^|]*)\|\s*/.exec(rest);
+    if (pipe !== null) {
+      label = pipe[1]!.trim();
+      rest = rest.slice(pipe[0].length);
+    }
+    return {
+      kind: pattern.kind,
+      marker: pattern.marker,
+      ...(label === undefined || label === '' ? {} : { label }),
+      rest
+    };
+  }
+  return null;
+}
+
 function parseFlow(source: string): Diagram | null {
   const nodes = new Map<string, FlowNode>();
   const edges: FlowEdge[] = [];
@@ -79,40 +154,33 @@ function parseFlow(source: string): Diagram | null {
   if (header === null) return null;
   const direction = (header[1] ?? 'TD') as FlowDirection;
   for (const line of lines.slice(1)) {
-    if (/^(?:subgraph|end|classDef|class|style|linkStyle|click)\b/.test(line)) {
-      if (/^(?:subgraph|end)\b/.test(line)) return null;
+    if (/^(?:subgraph|end|classDef|class|style|linkStyle|click|direction)\b/.test(line)) {
       continue;
     }
-    const pipeMatch = /^(.+?)\s*(-->|-\.->|==>)\s*\|([^|]*)\|\s*(.+?)$/.exec(line);
-    const labelMatch = pipeMatch === null
-      ? /^(.+?)\s*--\s*(.+?)\s*-->\s*(.+?)$/.exec(line)
-      : null;
-    const plainMatch = pipeMatch === null && labelMatch === null
-      ? /^(.+?)\s*(-->|-\.->|==>)\s*(.+?)$/.exec(line)
-      : null;
-    if (pipeMatch === null && plainMatch === null && labelMatch === null) {
-      const node = parseNode(line);
-      if (node === null) return null;
-      nodes.set(node.id, node);
-      continue;
+    const first = nodeAt(line);
+    if (first === null) return null;
+    if (!nodes.has(first.node.id)) nodes.set(first.node.id, first.node);
+    let cursor = first.node;
+    let rest = first.rest;
+    let consumedEdge = false;
+    while (rest.trim() !== '') {
+      const edge = edgeAt(rest);
+      if (edge === null) return null;
+      const right = nodeAt(edge.rest);
+      if (right === null) return null;
+      if (!nodes.has(right.node.id)) nodes.set(right.node.id, right.node);
+      edges.push({
+        from: cursor.id,
+        to: right.node.id,
+        kind: edge.kind,
+        marker: edge.marker,
+        ...(edge.label === undefined ? {} : { label: edge.label })
+      });
+      consumedEdge = true;
+      cursor = right.node;
+      rest = right.rest;
     }
-    const leftRaw = (pipeMatch ?? labelMatch ?? plainMatch)![1]!;
-    const rightRaw = pipeMatch?.[4] ?? labelMatch?.[3] ?? plainMatch?.[3] ?? '';
-    const left = parseNode(leftRaw);
-    const right = parseNode(rightRaw);
-    if (left === null || right === null) return null;
-    if (!nodes.has(left.id)) nodes.set(left.id, left);
-    if (!nodes.has(right.id)) nodes.set(right.id, right);
-    const arrow = pipeMatch?.[2] ?? plainMatch?.[2] ?? '-->';
-    const kind =
-      arrow === '-.->' ? 'dashed' : arrow === '==>' ? 'thick' : 'solid';
-    const label = pipeMatch?.[3]?.trim() ?? labelMatch?.[2]?.trim() ?? '';
-    edges.push({
-      from: left.id,
-      to: right.id,
-      kind,
-      ...(label === '' ? {} : { label })
-    });
+    if (!consumedEdge && first.rest.trim() !== '') return null;
   }
   if (nodes.size === 0) return null;
   return { kind: 'flow', direction, nodes: [...nodes.values()], edges };
@@ -351,7 +419,8 @@ function FlowSvg({ diagram }: { readonly diagram: Extract<Diagram, { kind: 'flow
               x2={x2}
               y2={y2}
               className={`mermaid-svg__edge mermaid-svg__edge--${edge.kind}`}
-              markerEnd={`url(#${markerId})`}
+              markerEnd={edge.marker === 'none' ? undefined : `url(#${markerId})`}
+              markerStart={edge.marker === 'both' ? `url(#${markerId})` : undefined}
             />
             {edge.label !== undefined ? (
               <text x={(x1 + x2) / 2} y={(y1 + y2) / 2 - 6} textAnchor="middle" className="mermaid-svg__edge-label">

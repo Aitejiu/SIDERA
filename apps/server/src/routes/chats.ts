@@ -120,6 +120,7 @@ function permissionMode(
 
 export function chatErrorStatus(error: ChatModuleError): number {
   if (error.reasonCode === 'attachment_too_large') return 413;
+  if (error.reasonCode === 'workspace_unauthorized') return 403;
   switch (error.code) {
     case 'chat_not_found':
     case 'input_not_found':
@@ -195,6 +196,20 @@ export function registerChatRoutes(app: FastifyInstance, chat: ChatModule): void
     const query = request.query as Record<string, unknown>;
     return {
       data: await service.list({ includeArchived: query.includeArchived === '1' })
+    };
+  });
+
+  app.get('/api/chats/search', async (request) => {
+    const query = request.query as Record<string, unknown>;
+    const q = typeof query.q === 'string' ? query.q : '';
+    const limit = integer(query.limit, 'limit');
+    return {
+      data: {
+        hits: await service.search({
+          query: q,
+          ...(limit === undefined ? {} : { limit })
+        })
+      }
     };
   });
 
@@ -359,6 +374,28 @@ export function registerChatRoutes(app: FastifyInstance, chat: ChatModule): void
         commandId: string(body.commandId, 'commandId'),
         text: textValue(body.text)
       })
+    };
+  });
+
+  app.post('/api/chats/:chatId/shell-commands', async (request) => {
+    const body = bodyObject(request.body);
+    assertKeys(body, ['commandId', 'command', 'timeoutMs']);
+    if (body.timeoutMs !== undefined && typeof body.timeoutMs !== 'number') {
+      throw new ChatModuleError(
+        'invalid_request',
+        "'timeoutMs' must be a number.",
+        'shell_command_invalid'
+      );
+    }
+    return {
+      data: await service.runShellCommand(
+        string((request.params as { chatId?: string }).chatId, 'chatId'),
+        {
+          commandId: uuid(body.commandId, 'commandId'),
+          command: textValue(body.command),
+          ...(body.timeoutMs === undefined ? {} : { timeoutMs: body.timeoutMs })
+        }
+      )
     };
   });
 

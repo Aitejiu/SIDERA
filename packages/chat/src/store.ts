@@ -15,6 +15,9 @@ import type {
   ChatRecord,
   ChatRecordsPage,
   ChatRoleSwitchReceipt,
+  ChatSearchHit,
+  ChatShellCommandRecordData,
+  ChatShellCommandReceipt,
   ChatSettingsOverrides,
   ChatStatus,
   ChatSummary,
@@ -131,6 +134,16 @@ export interface ChatControlRow {
   readonly createdAt: string;
   readonly updatedAt: string;
 }
+
+export type ChatShellCommandStoreResult =
+  | { readonly status: 'missing' }
+  | { readonly status: 'archived' }
+  | { readonly status: 'existing'; readonly control: ChatControlRow }
+  | {
+      readonly status: 'accepted';
+      readonly record: ChatRecord;
+      readonly receipt: ChatShellCommandReceipt;
+    };
 
 export interface ChatLocalCommandSnapshot {
   readonly chat: ChatRow;
@@ -2960,6 +2973,106 @@ export class ChatStore {
   getControl(operationId: string): ChatControlRow | undefined {
     const row = this.#db.prepare('SELECT * FROM chat_controls WHERE operation_id = ?').get(operationId);
     return row === undefined ? undefined : controlRow(row);
+  }
+
+  completeShellCommand(input: {
+    readonly chatId: string;
+    readonly commandId: string;
+    readonly requestHash: string;
+    readonly data: ChatShellCommandRecordData;
+  }): ChatShellCommandStoreResult {
+    return this.#db.transaction((): ChatShellCommandStoreResult => {
+      const chat = this.getChat(input.chatId);
+      if (chat === undefined) return { status: 'missing' };
+      const existing = this.getControl(input.commandId);
+      if (existing !== undefined) return { status: 'existing', control: existing };
+      if (chat.status === 'archived') return { status: 'archived' };
+      const record = this.#appendRecordRow({
+        chatId: chat.chatId,
+        kind: 'chat.shell_command',
+        data: input.data as unknown as Readonly<Record<string, unknown>>
+      });
+      if (record === undefined) throw new Error('shell command record was not persisted');
+      const receipt: ChatShellCommandReceipt = {
+        commandId: input.commandId,
+        chatId: chat.chatId,
+        status: 'accepted',
+        record
+      };
+      this.insertControl({
+        operationId: input.commandId,
+        chatId: chat.chatId,
+        kind: 'shell_command',
+        requestHash: input.requestHash,
+        status: 'completed',
+        receipt: receipt as unknown as Readonly<Record<string, unknown>>
+      });
+      return { status: 'accepted', record, receipt };
+    })();
+  }
+
+  searchChats(query: string, limit: number): readonly ChatSearchHit[] {
+    const trimmed = query.trim();
+    if (trimmed === '') return [];
+    const escaped = trimmed.replace(/[\\%_]/g, (char) => `\\${char}`);
+    const pattern = `%${escaped}%`;
+    const rows = this.#db
+      .prepare(
+        `SELECT c.chat_id AS chat_id, c.updated_at AS updated_at,
+                'input' AS source, i.kind AS record_kind, i.text AS text
+         FROM chat_inputs i JOIN chat_chats c ON c.chat_id = i.chat_id
+         WHERE i.kind = 'message' AND i.text LIKE ? ESCAPE '\\'
+         UNION ALL
+         SELECT c.chat_id AS chat_id, c.updated_at AS updated_at,
+                'record' AS source, r.kind AS record_kind, r.data_json AS text
+         FROM chat_records r JOIN chat_chats c ON c.chat_id = r.chat_id
+         WHERE r.kind IN ('reply.delta','chat.shell_command')
+           AND r.data_json LIKE ? ESCAPE '\\'
+         ORDER BY updated_at DESC
+         LIMIT 400`
+      )
+      .all(pattern, pattern) as Array<{
+        chat_id: string;
+        updated_at: string;
+        source: string;
+        record_kind: string;
+        text: string;
+      }>;
+    const hits: ChatSearchHit[] = [];
+    const seen = new Set<string>();
+    for (const row of rows) {
+      if (seen.has(row.chat_id)) continue;
+      const text = this.#searchText(row.source, row.record_kind, row.text);
+      if (text === null) continue;
+      const index = text.toLocaleLowerCase().indexOf(trimmed.toLocaleLowerCase());
+      if (index < 0) continue;
+      const start = Math.max(0, index - 36);
+      const snippet = text.slice(start, start + 100).replace(/\s+/g, ' ').trim();
+      seen.add(row.chat_id);
+      hits.push({ chatId: row.chat_id, snippet });
+      if (hits.length >= limit) break;
+    }
+    return hits;
+  }
+
+  #searchText(source: string, recordKind: string, raw: string): string | null {
+    if (source === 'input') {
+      return raw.replace(/^\s*\[Skill:[^\]]+\]\s*/i, '').trim();
+    }
+    try {
+      const data = JSON.parse(raw) as Record<string, unknown>;
+      if (recordKind === 'reply.delta') {
+        return typeof data.delta === 'string' ? data.delta : null;
+      }
+      if (recordKind === 'chat.shell_command') {
+        return [data.command, data.stdout, data.stderr]
+          .filter((value): value is string => typeof value === 'string')
+          .join(' ');
+      }
+    } catch {
+      return null;
+    }
+    return null;
   }
 
   latestInput(chatId: string): ChatInputRow | undefined {
