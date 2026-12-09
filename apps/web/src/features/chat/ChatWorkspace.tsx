@@ -477,6 +477,7 @@ interface ChatWorkspaceProps {
   readonly onChatChanged: (chat: ChatSummary) => void;
   readonly onArchive: (chat: ChatSummary) => Promise<void>;
   readonly onStartNewChat?: () => void;
+  readonly onStartNewChatInDirectory?: (directory: string) => void;
   readonly onOpenRoleSettings?: (roleId: string) => void;
   readonly chats?: readonly ChatSummary[];
   readonly workspaceByChatId?: Readonly<Record<string, ChatWorkspaceSummary>>;
@@ -539,6 +540,18 @@ function modelSummaryLabel(
     parts.push(model.variant);
   }
   return parts.join(' · ');
+}
+
+export function welcomeModelLabel(
+  chat: ChatSummary,
+  role: RoleSummary | undefined,
+  configs: readonly RuntimeConfigSummary[]
+): string {
+  const inherited = configs.find(
+    (item) => item.runtimeConfigId === role?.runtimeConfigId
+  );
+  const model = chat.settings.model ?? role?.model ?? inherited?.model;
+  return model?.modelId ?? '模型未核验';
 }
 
 function thinkingLabel(
@@ -657,7 +670,7 @@ function localCommandRefusalMessage(reasonCode: string): string {
   }
 }
 
-function reasonLabel(reason: string | undefined): string | null {
+export function reasonLabel(reason: string | undefined): string | null {
   if (!reason) return null;
   const map: Record<string, string> = {
     event_stream_failed: '首次流式连接中断',
@@ -703,6 +716,17 @@ function reasonLabel(reason: string | undefined): string | null {
     prompt_too_large: '正文加所选项目文本超过模型输入上限',
     user_stop: '用户停止',
     interrupt_and_send: '中断并发送',
+    oar_resume_cwd_unsupported:
+      '当前运行时不支持在已开始的对话中切换工作目录，请在该目录新建对话',
+    move_directory_unchanged: '目标目录与当前目录相同',
+    session_move_unverified: '目录切换结果未确认，请先核对当前会话状态',
+    runtime_not_registered: '所选运行时未登记或已失效',
+    execution_unsupported: '当前运行时暂不可执行该操作',
+    interrupted: '已按你的操作中断当前轮',
+    stopped: '已按你的操作中断当前轮',
+    aborted: '已按你的操作中断当前轮',
+    priority_interrupt: '已按你的操作中断当前轮',
+    cancelled: '已按你的操作中断当前轮',
     interrupt_target_changed: '当前轮已变化，原请求未发送',
     stop_in_progress: '已有停止操作在处理',
     priority_in_progress: '已有优先发送操作在处理',
@@ -1633,7 +1657,7 @@ function ChatMessages({
               {activeRuntime ? (
                 <span>{runtimeDisplayName(activeRuntime.kind, activeRuntime.brand)}</span>
               ) : null}
-              <span>{modelSummaryLabel(chat, role, configs)}</span>
+              <span>{welcomeModelLabel(chat, role, configs)}</span>
               <span>{thinkingLabel(chat, role, configs)}</span>
             </div>
             <p className="muted">第一条消息发送前不会启动模型。</p>
@@ -2318,6 +2342,7 @@ function ChatWorkspaceSession({
   onChatChanged,
   onArchive,
   onStartNewChat,
+  onStartNewChatInDirectory,
   onOpenRoleSettings,
   chats,
   workspaceByChatId,
@@ -2460,6 +2485,22 @@ function ChatWorkspaceSession({
   const [draftAttachments, setDraftAttachments] = useState<readonly ChatDraftAttachment[]>(
     () => loadChatDraft(chat.chatId).attachments
   );
+  const activeModel = data.chat.settings.model ?? role?.model ?? configs.find((item) => item.runtimeConfigId === role?.runtimeConfigId)?.model;
+  const activeNativeModel = activeRuntime === undefined || activeModel === undefined
+    ? undefined
+    : runtimeStatuses[activeRuntime.runtimeId]?.models?.find(
+        (model) =>
+          model.providerId === activeModel.providerId &&
+          model.modelId === activeModel.modelId
+      );
+  const imageInputUnsupported =
+    activeRuntime?.capabilities.execution?.constraints?.images === false ||
+    (activeNativeModel?.input !== undefined && !activeNativeModel.input.includes('image'));
+  const imageInputBlockReason =
+    imageInputUnsupported &&
+    draftAttachments.some((attachment) => attachment.contentType.startsWith('image/'))
+      ? '当前所选模型不支持图片输入，请先移除图片附件或切换到支持视觉的模型后再发送。'
+      : null;
   const [draftActiveSkill, setDraftActiveSkill] = useState<string | null>(
     () => loadChatDraft(chat.chatId).activeSkill ?? null
   );
@@ -7425,7 +7466,12 @@ function ChatWorkspaceSession({
       ? '日常对话'
       : effectiveWorkspaceSummary?.directoryName ?? directoryBaseName(data.chat.directory);
 
-  const composerBlockedReason = compacting
+  const moveUnsupportedForStartedChat =
+    data.chat.directory !== undefined &&
+    data.chat.nativeSessionRef !== undefined &&
+    headerRuntime !== undefined &&
+    headerRuntime.capabilities.move?.status !== 'supported';
+  const composerBlockedReason = imageInputBlockReason ?? (compacting
     ? '正在压缩上下文，压缩完成前暂不可发送新消息'
     : permissionBusy
       ? '正在更新权限模式，确认完成前暂不可发送新消息'
@@ -7441,7 +7487,7 @@ function ChatWorkspaceSession({
             ? pendingSubmission.phase === 'submitting'
               ? '原提交仍在处理中，请等待结果'
               : '上次发送结果未确认，请先核对原提交'
-            : null;
+            : null);
 
   const modelSettingsDisabledReason = archived
     ? '聊天已归档，不能调整模型/思考设置'
@@ -7603,6 +7649,24 @@ function ChatWorkspaceSession({
       />
 
       <div className="chat-notices">
+        {moveUnsupportedForStartedChat ? (
+          <div className="notice notice-warn" role="status">
+            <AlertTriangle size={15} aria-hidden="true" />
+            <span>
+              当前运行时不支持在已开始的对话中切换目录；你可以直接在此目录新建对话。
+            </span>
+            {onStartNewChatInDirectory !== undefined &&
+            data.chat.directory !== undefined ? (
+              <button
+                type="button"
+                className="quiet-button"
+                onClick={() => onStartNewChatInDirectory(data.chat.directory!)}
+              >
+                在此目录新建对话
+              </button>
+            ) : null}
+          </div>
+        ) : null}
         {data.error ? (
           <div className="notice notice-error" role="alert">
             <AlertCircle size={15} aria-hidden="true" />
@@ -8102,7 +8166,7 @@ function ChatWorkspaceSession({
               contextRestartIntent === null &&
               !contextRestartBusy
             }
-            disabled={archived}
+            disabled={archived || imageInputBlockReason !== null}
             error={sendError}
             blockedReason={composerBlockedReason}
             roleName={role?.name ?? '这个角色'}

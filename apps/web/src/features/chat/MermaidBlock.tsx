@@ -188,6 +188,61 @@ function flowLayers(diagram: Extract<Diagram, { kind: 'flow' }>): Map<string, nu
   return layer;
 }
 
+function mermaidCharUnits(char: string): number {
+  return /[\u1100-\u11ff\u2e80-\u9fff\uac00-\ud7af\uf900-\ufaff\ufe30-\ufe4f\uff00-\uff60]/u.test(
+    char
+  )
+    ? 2
+    : 1;
+}
+
+function mermaidLineUnits(text: string): number {
+  return Array.from(text).reduce((total, char) => total + mermaidCharUnits(char), 0);
+}
+
+export function wrapMermaidNodeLines(rawLabel: string): string[] {
+  const segments = rawLabel.split(/<br\s*\/?>|\\n|\r?\n/gi);
+  const lines: string[] = [];
+  for (const segment of segments) {
+    let current = '';
+    let units = 0;
+    for (const char of Array.from(segment)) {
+      const charUnits = mermaidCharUnits(char);
+      if (units + charUnits > 32 && current.trim() !== '') {
+        lines.push(current.trimEnd());
+        current = '';
+        units = 0;
+      }
+      current += char;
+      units += charUnits;
+    }
+    if (current.trim() !== '') lines.push(current.trimEnd());
+  }
+  if (lines.length === 0) return [''];
+  if (lines.length <= 4) return lines;
+  const clipped = lines.slice(0, 4);
+  let last = clipped[3]!;
+  while (last.length > 0 && mermaidLineUnits(last) + 1 > 32) {
+    last = last.slice(0, -1);
+  }
+  clipped[3] = `${last}…`;
+  return clipped;
+}
+
+interface FlowNodeMetrics {
+  readonly lines: readonly string[];
+  readonly boxWidth: number;
+  readonly boxHeight: number;
+}
+
+function measureFlowNode(label: string): FlowNodeMetrics {
+  const lines = wrapMermaidNodeLines(label);
+  const maxUnits = Math.max(1, ...lines.map(mermaidLineUnits));
+  const boxWidth = Math.min(300, Math.max(132, maxUnits * 7.2 + 28));
+  const boxHeight = Math.max(48, lines.length * 18 + 20);
+  return { lines, boxWidth, boxHeight };
+}
+
 function FlowSvg({ diagram }: { readonly diagram: Extract<Diagram, { kind: 'flow' }> }) {
   const markerId = useId().replace(/:/g, '');
   const layers = flowLayers(diagram);
@@ -199,13 +254,20 @@ function FlowSvg({ diagram }: { readonly diagram: Extract<Diagram, { kind: 'flow
   const maxLayer = Math.max(...byLayer.keys());
   const maxRows = Math.max(...[...byLayer.values()].map((items) => items.length));
   const vertical = diagram.direction === 'TD' || diagram.direction === 'TB';
+  const metrics = new Map<string, FlowNodeMetrics>();
+  for (const node of diagram.nodes) {
+    metrics.set(node.id, measureFlowNode(node.label));
+  }
+  const maxBoxWidth = Math.max(132, ...[...metrics.values()].map((item) => item.boxWidth));
+  const maxBoxHeight = Math.max(48, ...[...metrics.values()].map((item) => item.boxHeight));
+  const colStep = Math.max(170, maxBoxWidth + 44);
+  const layerStep = Math.max(120, maxBoxHeight + 56);
   const width = vertical
-    ? Math.max(360, (maxRows + 1) * 170)
-    : Math.max(360, (maxLayer + 1) * 200);
+    ? Math.max(360, maxRows * colStep + 48)
+    : Math.max(360, (maxLayer + 1) * colStep + 48);
   const height = vertical
-    ? Math.max(92, maxLayer * 120 + 92)
-    : Math.max(160, maxRows * 100 + 80);
-  const nodeById = new Map(diagram.nodes.map((node) => [node.id, node]));
+    ? Math.max(92, maxLayer * layerStep + maxBoxHeight + 44)
+    : Math.max(160, maxRows * layerStep + maxBoxHeight + 32);
   const positions = new Map<string, { x: number; y: number }>();
   for (const [layerIndex, list] of byLayer) {
     list.forEach((node, row) => {
@@ -214,8 +276,14 @@ function FlowSvg({ diagram }: { readonly diagram: Extract<Diagram, { kind: 'flow
       positions.set(
         node.id,
         vertical
-          ? { x: width / 2 + (row - (list.length - 1) / 2) * 170, y: 44 + layerIndex * 120 }
-          : { x: 110 + layerPosition * 200, y: 80 + row * 100 }
+          ? {
+              x: width / 2 + (row - (list.length - 1) / 2) * colStep,
+              y: 44 + layerIndex * layerStep
+            }
+          : {
+              x: 24 + maxBoxWidth / 2 + layerPosition * colStep,
+              y: 44 + row * layerStep
+            }
       );
     });
   }
@@ -237,13 +305,36 @@ function FlowSvg({ diagram }: { readonly diagram: Extract<Diagram, { kind: 'flow
       {diagram.edges.map((edge, index) => {
         const from = positions.get(edge.from);
         const to = positions.get(edge.to);
-        if (from === undefined || to === undefined) return null;
-        const x1 = vertical ? from.x : to.x >= from.x ? from.x + 66 : from.x - 66;
-        const fromOffset = nodeById.get(edge.from)?.shape === 'diamond' ? 32 : 24;
-        const toOffset = nodeById.get(edge.to)?.shape === 'diamond' ? 32 : 24;
-        const y1 = vertical ? (to.y >= from.y ? from.y + fromOffset : from.y - fromOffset) : from.y;
-        const x2 = vertical ? to.x : to.x >= from.x ? to.x - 66 : to.x + 66;
-        const y2 = vertical ? (to.y >= from.y ? to.y - toOffset : to.y + toOffset) : to.y;
+        const fromMetrics = metrics.get(edge.from);
+        const toMetrics = metrics.get(edge.to);
+        if (
+          from === undefined ||
+          to === undefined ||
+          fromMetrics === undefined ||
+          toMetrics === undefined
+        ) {
+          return null;
+        }
+        const x1 = vertical
+          ? from.x
+          : to.x >= from.x
+            ? from.x + fromMetrics.boxWidth / 2
+            : from.x - fromMetrics.boxWidth / 2;
+        const y1 = vertical
+          ? to.y >= from.y
+            ? from.y + fromMetrics.boxHeight / 2
+            : from.y - fromMetrics.boxHeight / 2
+          : from.y;
+        const x2 = vertical
+          ? to.x
+          : to.x >= from.x
+            ? to.x - toMetrics.boxWidth / 2
+            : to.x + toMetrics.boxWidth / 2;
+        const y2 = vertical
+          ? to.y >= from.y
+            ? to.y - toMetrics.boxHeight / 2
+            : to.y + toMetrics.boxHeight / 2
+          : to.y;
         return (
           <g key={`${edge.from}-${edge.to}-${index}`}>
             <line
@@ -264,31 +355,51 @@ function FlowSvg({ diagram }: { readonly diagram: Extract<Diagram, { kind: 'flow
       })}
       {diagram.nodes.map((node) => {
         const position = positions.get(node.id)!;
+        const nodeMetrics = metrics.get(node.id)!;
+        const halfWidth = nodeMetrics.boxWidth / 2;
+        const halfHeight = nodeMetrics.boxHeight / 2;
         const common = {
           className: 'mermaid-svg__node-shape',
           'data-shape': node.shape
         } as const;
+        const textStartY =
+          position.y - ((nodeMetrics.lines.length - 1) * 18) / 2 + 4;
         return (
           <g key={node.id} data-node-id={node.id}>
             {node.shape === 'diamond' ? (
               <polygon
                 {...common}
-                points={`${position.x},${position.y - 32} ${position.x + 68},${position.y} ${position.x},${position.y + 32} ${position.x - 68},${position.y}`}
+                points={`${position.x},${position.y - halfHeight} ${position.x + halfWidth},${position.y} ${position.x},${position.y + halfHeight} ${position.x - halfWidth},${position.y}`}
               />
             ) : node.shape === 'circle' ? (
-              <circle {...common} cx={position.x} cy={position.y} r={42} />
+              <ellipse
+                {...common}
+                cx={position.x}
+                cy={position.y}
+                rx={halfWidth}
+                ry={halfHeight}
+              />
             ) : (
               <rect
                 {...common}
-                x={position.x - 66}
-                y={position.y - 24}
-                width={132}
-                height={48}
+                x={position.x - halfWidth}
+                y={position.y - halfHeight}
+                width={nodeMetrics.boxWidth}
+                height={nodeMetrics.boxHeight}
                 rx={node.shape === 'round' ? 14 : 5}
               />
             )}
-            <text x={position.x} y={position.y + 4} textAnchor="middle" className="mermaid-svg__node-label">
-              {node.label}
+            <text
+              x={position.x}
+              y={textStartY}
+              textAnchor="middle"
+              className="mermaid-svg__node-label"
+            >
+              {nodeMetrics.lines.map((line, lineIndex) => (
+                <tspan key={lineIndex} x={position.x} dy={lineIndex === 0 ? 0 : 18}>
+                  {line}
+                </tspan>
+              ))}
             </text>
           </g>
         );

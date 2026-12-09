@@ -399,9 +399,12 @@ async function probeStdio(
     };
   } catch (error) {
     const tail = session.stderrTail().trim();
-    const message = `${error instanceof Error ? error.message : String(error)}${
-      tail === '' ? '' : `\nstderr: ${tail}`
-    }`;
+    const raw = error instanceof Error ? error.message : String(error);
+    const message = /ENOENT/.test(raw)
+      ? `找不到可执行命令「${definition.command}」，请检查命令是否已安装或在 PATH 中。${
+          tail === '' ? '' : `\nstderr: ${tail}`
+        }`
+      : `${raw}${tail === '' ? '' : `\nstderr: ${tail}`}`;
     return {
       ...errorResult(
         'stdio',
@@ -721,7 +724,17 @@ export async function probeMcpServer(
         ...result,
         latencyMs,
         ...(timedOut && result.error !== undefined
-          ? { error: { code: 'timeout', message: result.error.message } }
+          ? {
+              error: {
+                code: 'timeout',
+                message: `MCP 服务连接超时（${timeoutMs}ms）：进程未在时限内完成握手，请检查启动命令、脚本路径或依赖下载是否卡住。${
+                  result.error.message.trim() === '' ||
+                  result.error.message.trim() === 'aborted'
+                    ? ''
+                    : `\n${result.error.message.trim()}`
+                }`
+              }
+            }
           : {})
       };
     }

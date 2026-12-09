@@ -24,6 +24,10 @@ import {
 } from './PermissionModeMenu.js';
 import { WorkspaceDirectoryPicker } from './WorkspaceDirectoryPicker.js';
 import { ChatComposer } from './ChatComposer.js';
+import {
+  mergeWorkspaceMentionCandidates,
+  type WorkspaceMentionCandidate
+} from './atMentions.js';
 import { useFileDropZone, FileDropOverlay } from './FileDropOverlay.js';
 import {
   clearChatDraft,
@@ -83,12 +87,25 @@ const CODE_PROMPTS = [
   '为这个功能补一组测试'
 ] as const;
 
-function deriveInitialTitle(
+function firstInstructionTitleSource(text: string): string {
+  const lines = text.split(/\r?\n/);
+  for (const line of lines) {
+    if (line.trim().startsWith('>')) continue;
+    const cleaned = line
+      .replace(/^\s*\[Skill:[^\]]+\]\s*/i, '')
+      .replace(/^\s*>\s?/, '')
+      .trim();
+    if (cleaned !== '') return cleaned;
+  }
+  return '';
+}
+
+export function deriveInitialTitle(
   text: string,
   attachments: readonly ChatDraftAttachment[],
   roleName: string
 ): string {
-  const normalized = text.replace(/\s+/g, ' ').trim();
+  const normalized = firstInstructionTitleSource(text).replace(/\s+/g, ' ').trim();
   if (normalized !== '') return normalized.slice(0, 28);
   const filename = attachments[0]?.filename?.trim();
   if (filename !== undefined && filename !== '') return filename.slice(0, 28);
@@ -189,6 +206,76 @@ export function ChatDraftHero({
   const [draftAttachments, setDraftAttachments] = useState<readonly ChatDraftAttachment[]>(
     () => loadChatDraft(NEW_CHAT_DRAFT_KEY).attachments
   );
+  const [mentionCandidates, setMentionCandidates] = useState<
+    readonly WorkspaceMentionCandidate[] | undefined
+  >(undefined);
+  const [mentionLoading, setMentionLoading] = useState(false);
+  const [mentionRefreshToken, setMentionRefreshToken] = useState(0);
+  const mentionSeqRef = useRef(0);
+  const requestMentionCandidates = useCallback(() => {
+    setMentionRefreshToken((current) => current + 1);
+  }, []);
+
+  useEffect(() => {
+    if (directory === undefined || directory.trim() === '') {
+      setMentionCandidates(undefined);
+      setMentionLoading(false);
+      return;
+    }
+    const seq = ++mentionSeqRef.current;
+    const controller = new AbortController();
+    setMentionLoading(true);
+    void (async () => {
+      try {
+        const root = await chatApi.getDirectoryWorkspaceTree(
+          directory,
+          '',
+          controller.signal
+        );
+        if (controller.signal.aborted || seq !== mentionSeqRef.current) return;
+        if (root.status !== 'ready') {
+          setMentionCandidates([]);
+          return;
+        }
+        const map = new Map<string, readonly typeof root.entries[number][]>();
+        map.set('', root.entries);
+        const subdirs = root.entries
+          .filter(
+            (entry) =>
+              entry.kind === 'directory' && entry.expandable && !entry.ignoredOrHeavy
+          )
+          .slice(0, 6);
+        const settled = await Promise.allSettled(
+          subdirs.map((entry) =>
+            chatApi.getDirectoryWorkspaceTree(directory, entry.path, controller.signal)
+          )
+        );
+        if (controller.signal.aborted || seq !== mentionSeqRef.current) return;
+        settled.forEach((result, index) => {
+          const dir = subdirs[index];
+          if (
+            dir !== undefined &&
+            result.status === 'fulfilled' &&
+            result.value.status === 'ready'
+          ) {
+            map.set(dir.path, result.value.entries);
+          }
+        });
+        setMentionCandidates(mergeWorkspaceMentionCandidates([], map));
+      } catch {
+        if (!controller.signal.aborted && seq === mentionSeqRef.current) {
+          setMentionCandidates([]);
+        }
+      } finally {
+        if (!controller.signal.aborted && seq === mentionSeqRef.current) {
+          setMentionLoading(false);
+        }
+      }
+    })();
+    return () => {
+      controller.abort();
+    };
+  }, [directory, mentionRefreshToken]);
   const [draftPastedBlocks, setDraftPastedBlocks] = useState<
     readonly ChatPastedTextBlock[]
   >(() => loadChatDraft(NEW_CHAT_DRAFT_KEY).pastedBlocks ?? []);
@@ -315,6 +402,23 @@ export function ChatDraftHero({
   const thinkingLabel = effectiveThinking
     ? `思考：${formatEffortLabel(effectiveThinking)}`
     : '思考：默认';
+  const nativeModel = effectiveModel === undefined
+    ? undefined
+    : nativeModels.find(
+        (model) =>
+          model.providerId === effectiveModel.providerId &&
+          model.modelId === effectiveModel.modelId
+      );
+  const imageInputUnsupported =
+    selectedRuntime?.capabilities.execution?.constraints?.images === false ||
+    (nativeModel?.input !== undefined && !nativeModel.input.includes('image'));
+  const hasImageAttachment = draftAttachments.some((attachment) =>
+    attachment.contentType.startsWith('image/')
+  );
+  const imageBlockReason =
+    hasImageAttachment && imageInputUnsupported
+      ? '当前所选模型不支持图片输入，请先移除图片附件或切换到支持视觉的模型后再发送。'
+      : null;
 
   const filteredRoles = useMemo(() => {
     const query = roleQuery.trim();
@@ -631,9 +735,14 @@ export function ChatDraftHero({
       setSendError('附件尚未准备好；请等待上传完成或移除异常附件后再发送。');
       return false;
     }
+    if (imageBlockReason !== null) {
+      setSendError(imageBlockReason);
+      return false;
+    }
     const draft = loadChatDraft(NEW_CHAT_DRAFT_KEY);
     const attachments = draft.attachments;
-    const title = deriveInitialTitle(text, attachments, selectedRole.name);
+    const titleSource = draft.text.trim() !== '' ? draft.text : text;
+    const title = deriveInitialTitle(titleSource, attachments, selectedRole.name);
     setSending(true);
     setSendError(null);
     let created: ChatSummary | undefined;
@@ -998,7 +1107,9 @@ export function ChatDraftHero({
           projectContext={directory === undefined ? null : { authorized: true }}
           mountedSkills={[]}
           mountedSkillsReady
-          mentionCandidates={undefined}
+          mentionCandidates={mentionCandidates}
+          mentionLoading={mentionLoading}
+          onRequestMentionCandidates={requestMentionCandidates}
           rolePopover={{
             mode: 'draft',
             currentRole: selectedRole,
@@ -1051,9 +1162,9 @@ export function ChatDraftHero({
           sending={sending}
           stopping={false}
           running={false}
-          disabled={selectedRole === undefined}
+          disabled={selectedRole === undefined || imageBlockReason !== null}
           error={sendError}
-          blockedReason={null}
+          blockedReason={imageBlockReason}
           roleName={selectedRole?.name ?? '这个角色'}
           imageHint="发送前会按当前智能体运行时的图片能力检查 PNG 附件。"
         />

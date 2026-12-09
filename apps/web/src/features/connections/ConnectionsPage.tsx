@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
   Brain,
+  Clipboard,
   Gem,
   KeyRound,
   Plus,
@@ -221,6 +222,7 @@ export function ConnectionsPage({
   const [search, setSearch] = useState('');
   const [dialog, setDialog] = useState<DialogState | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [actionNotice, setActionNotice] = useState<string | null>(null);
   const [mcpCreateRequest, setMcpCreateRequest] = useState(0);
   const [memoryCreateRequest, setMemoryCreateRequest] = useState(0);
   const [memoryRefreshRequest, setMemoryRefreshRequest] = useState(0);
@@ -401,6 +403,11 @@ export function ConnectionsPage({
         </div>
 
         {actionError ? <ErrorNotice message={actionError} /> : null}
+        {actionNotice !== null ? (
+          <p className="config-success" role="status">
+            {actionNotice}
+          </p>
+        ) : null}
         {loading ? (
           <LoadingState label="正在读取密钥列表…" />
         ) : error ? (
@@ -482,6 +489,20 @@ export function ConnectionsPage({
                     {new Date(credential.updatedAt).toLocaleDateString()}
                   </time>
                   <div className="credential-actions">
+                    <button
+                      type="button"
+                      className="quiet-button"
+                      aria-label={`复制凭据 ID ${credential.alias}`}
+                      onClick={() => {
+                        void navigator.clipboard
+                          ?.writeText(credential.credentialId)
+                          .then(() => setActionNotice(`已复制凭据「${credential.alias}」的 ID。`))
+                          .catch(() => setActionError('复制凭据 ID 失败。'));
+                      }}
+                    >
+                      <Clipboard size={13} aria-hidden="true" />
+                      复制 ID
+                    </button>
                     {credential.status !== 'revoked' ? (
                       <>
                         <button
@@ -543,8 +564,11 @@ export function ConnectionsPage({
           onClose={() => setDialog(null)}
           onRefresh={onRetry}
           fallbackFocus={() => credentialActionTarget('rotate', dialog.credential.credentialId)}
-          onDone={() => {
+          onDone={(updated) => {
             setDialog(null);
+            setActionNotice(
+              `密钥「${updated.alias}」已成功轮换至 V${updated.version}。`
+            );
             onChanged();
           }}
         />
@@ -784,7 +808,7 @@ function RotateCredentialDialog({
   readonly credential: CredentialSummary;
   readonly onClose: () => void;
   readonly onRefresh: () => void;
-  readonly onDone: () => void;
+  readonly onDone: (updated: CredentialSummary) => void;
   readonly fallbackFocus: () => HTMLElement | null;
 }) {
   const [secret, setSecret] = useState('');
@@ -804,9 +828,13 @@ function RotateCredentialDialog({
     setError(null);
     setUnknown(false);
     try {
-      await chatApi.rotateCredential(credential.credentialId, credential.version, secret);
+      const updated = await chatApi.rotateCredential(
+        credential.credentialId,
+        credential.version,
+        secret
+      );
       setSecret('');
-      onDone();
+      onDone(updated);
     } catch (rotateError) {
       setSecret('');
       setFailed(true);

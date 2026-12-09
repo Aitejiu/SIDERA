@@ -43,7 +43,7 @@ import {
 } from './AgentBuilderProtocol.js';
 import type { AgentCreateDraft, AgentDraftPatch } from './agentCreateTypes.js';
 
-const POLL_INTERVAL_MS = 160;
+export const POLL_INTERVAL_MS = 400;
 
 function isBuilderRuntime(runtime: RuntimeInstallation): boolean {
   return (

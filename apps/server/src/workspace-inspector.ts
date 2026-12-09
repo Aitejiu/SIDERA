@@ -3197,6 +3197,40 @@ export async function inspectChatWorkspace(
   };
 }
 
+export interface AuthorizedDirectoryTreeResult {
+  readonly relativePath: string;
+  readonly entries: readonly ChatWorkspaceTreeEntry[];
+  readonly totalEntries: number;
+  readonly truncated: boolean;
+}
+
+export async function readAuthorizedDirectoryTree(
+  directory: string,
+  rawPath: string,
+  authorizedRoots: WorkspaceAuthorizedRoots
+): Promise<AuthorizedDirectoryTreeResult> {
+  const relativePath = validateTreeRelativePath(rawPath);
+  if (typeof directory !== 'string' || directory.trim() === '') {
+    throw new WorkspaceInspectorError(
+      400,
+      'workspace_path_invalid',
+      "'directory' must be a non-empty absolute path."
+    );
+  }
+  const result = await runPinnedInspectorWorker<WorkerTreeResponse>({
+    mode: 'tree',
+    directory,
+    relativePath,
+    authorizedRoots
+  });
+  return {
+    relativePath,
+    entries: result.entries,
+    totalEntries: result.totalEntries,
+    truncated: result.totalEntries > MAX_TREE_ENTRIES
+  };
+}
+
 export async function readChatWorkspaceTree(
   chat: ChatWorkspaceServicePort,
   chatId: string,
@@ -3223,20 +3257,19 @@ export async function readChatWorkspaceTree(
     };
   }
 
-  const result = await runPinnedInspectorWorker<WorkerTreeResponse>({
-    mode: 'tree',
-    directory: summary.directory,
+  const result = await readAuthorizedDirectoryTree(
+    summary.directory,
     relativePath,
     authorizedRoots
-  });
+  );
 
   return {
     chatId: summary.chatId,
     status: 'ready',
-    relativePath,
+    relativePath: result.relativePath,
     entries: result.entries,
     totalEntries: result.totalEntries,
-    truncated: result.totalEntries > MAX_TREE_ENTRIES
+    truncated: result.truncated
   };
 }
 

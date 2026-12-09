@@ -458,6 +458,16 @@ export function permissionModesForOar(
           ] as const)
         : [])
     ];
+  } else if (kind === 'opencode') {
+    supportedModes = [
+      'full-access',
+      ...(refused.launchArgs === undefined ? (['plan'] as const) : [])
+    ];
+  } else if (kind === 'antigravity' || kind === 'pi') {
+    supportedModes = [
+      'full-access',
+      ...(refused.disallowedTools === undefined ? (['plan'] as const) : [])
+    ];
   } else {
     supportedModes = ['full-access'];
   }

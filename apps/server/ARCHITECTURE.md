@@ -83,3 +83,7 @@ Discovery is read-only: top-level directory symlinks are resolved with `realpath
 ## CHAT-M1 triage and lineage HTTP
 
 `POST /api/chats` accepts optional `parentChatId` (UUID); the Chat service validates the parent in the insert transaction and maps a missing parent to HTTP 404 `parent_chat_not_found`. `PATCH /api/chats/:chatId` accepts `{title}` for a conflict-free live rename or `{title, expectedRevision}` for the original CAS path. `POST /api/chats/:chatId/pin` accepts exactly `{pinned: boolean}`. `POST /api/chats/:chatId/unarchive` accepts an empty body or `{expectedRevision?}`. `DELETE /api/chats/:chatId` accepts an empty body or `{expectedRevision?}` and maps `chat_not_archived`/`chat_busy` to HTTP 409. All routes remain thin mappings to the public Chat service and keep the existing loopback write guard.
+
+## DOGFOOD draft-page workspace tree
+
+`GET /api/workspace-tree?directory=<absolute>&path=<relative>` reuses the same loopback guard, authorized-root ancestor pinning, symlink/`.git` refusal and `referenceable` rules as the chat-scoped tree endpoint, so `/chats/new` can request mention candidates before any Chat row exists. Unknown query keys, a missing/empty `directory`, and out-of-root directories are rejected without creating a Chat or touching the filesystem outside the pinned path.

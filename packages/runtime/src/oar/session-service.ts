@@ -357,7 +357,7 @@ interface PermissionModeSessionConfig {
   readonly env?: Readonly<Record<string, string | null>>;
 }
 
-function resolvePermissionModeSessionConfig(
+export function resolvePermissionModeSessionConfig(
   kind: OarRuntimeKind,
   permissionMode: ExecutionPermissionMode,
   isBuilderReadOnly: boolean,
@@ -431,6 +431,16 @@ function resolvePermissionModeSessionConfig(
           launchArgs: ['--permission-mode', 'plan'],
           disallowedTools: [...BUILDER_READONLY_DISALLOWED_CLAUDE_TOOLS]
         };
+    }
+  }
+  if (permissionMode === 'plan') {
+    if (kind === 'opencode') {
+      return refused.launchArgs === undefined ? { launchArgs: ['--agent', 'plan'] } : {};
+    }
+    if (kind === 'antigravity' || kind === 'pi') {
+      return refused.disallowedTools === undefined
+        ? { disallowedTools: [...BUILDER_READONLY_DISALLOWED_WRITE_TOOLS] }
+        : {};
     }
   }
   return {};

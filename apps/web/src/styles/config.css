@@ -2637,3 +2637,31 @@
 .role-general__permission {
   max-width: 360px;
 }
+
+.credential-version-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 26px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--inset);
+  color: var(--muted);
+  font-size: 10.5px;
+  font-weight: 600;
+}
+
+.mcp-json-secret-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  margin: 4px 0 2px;
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.mcp-json-secret-row .quiet-button {
+  font-size: 11px;
+  padding: 2px 7px;
+}

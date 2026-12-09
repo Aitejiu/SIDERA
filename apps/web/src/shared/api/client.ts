@@ -513,6 +513,17 @@ export const chatApi = {
       { signal }
     );
   },
+  getDirectoryWorkspaceTree: (
+    directory: string,
+    relativePath = '',
+    signal?: AbortSignal
+  ) => {
+    const params = new URLSearchParams({ directory });
+    if (relativePath !== '') params.set('path', relativePath);
+    return request<ChatWorkspaceTreeResult>(`/api/workspace-tree?${params.toString()}`, {
+      signal
+    });
+  },
   getLocalApps: (signal?: AbortSignal) =>
     request<LocalAppsResult>('/api/local-apps', { signal }),
   openLocalWorkspaceTarget: (

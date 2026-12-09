@@ -426,6 +426,50 @@ describe('CWUX-1 chat workspace & git inspector routes', () => {
     ]);
   });
 
+  it('DOGFOOD DF-02 reads an authorized directory tree without a chat id', async () => {
+    const root = createTempDir();
+    const repoDir = path.join(root, 'draft-repo');
+    mkdirSync(path.join(repoDir, 'src'), { recursive: true });
+    writeFileSync(path.join(repoDir, 'README.md'), '# draft');
+    writeFileSync(path.join(repoDir, 'src', 'billing.ts'), 'export const billing = 1;\n');
+    const { app } = await createTestApp(path.join(root, 'data'), { projectRoots: [root] });
+
+    const tree = await app.app.inject({
+      method: 'GET',
+      url: `/api/workspace-tree?directory=${encodeURIComponent(repoDir)}`
+    });
+    expect(tree.statusCode).toBe(200);
+    expect(tree.json().data.entries.map((entry: { path: string }) => entry.path)).toContain(
+      'src'
+    );
+
+    const sub = await app.app.inject({
+      method: 'GET',
+      url: `/api/workspace-tree?directory=${encodeURIComponent(repoDir)}&path=src`
+    });
+    expect(sub.statusCode).toBe(200);
+    expect(sub.json().data.entries.map((entry: { path: string }) => entry.path)).toEqual([
+      'src/billing.ts'
+    ]);
+
+    const missing = await app.app.inject({ method: 'GET', url: '/api/workspace-tree' });
+    expect(missing.statusCode).toBe(400);
+    const unknown = await app.app.inject({
+      method: 'GET',
+      url: `/api/workspace-tree?directory=${encodeURIComponent(repoDir)}&extra=1`
+    });
+    expect(unknown.statusCode).toBe(400);
+    const outsideDir = createTempDir();
+    mkdirSync(outsideDir, { recursive: true });
+    writeFileSync(path.join(outsideDir, 'outside.txt'), 'outside');
+    const outside = await app.app.inject({
+      method: 'GET',
+      url: `/api/workspace-tree?directory=${encodeURIComponent(outsideDir)}`
+    });
+    expect(outside.statusCode).toBe(403);
+    expect(outside.json().error).toBe('project_not_authorized');
+  });
+
   it('blocks external core.fsmonitor and filter.* scripts (same-length + bumped mtime) and executes zero partial-clone lazy fetches (CWUX1-02 / Unverified-1)', async () => {
     const root = createTempDir();
     const evilRepo = path.join(root, 'evil-repo');

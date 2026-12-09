@@ -32,6 +32,7 @@ import {
   type RuntimeSecretReader
 } from '../src/index.js';
 import { manualCompactionForOar, permissionModesForOar } from '../src/installations.js';
+import { resolvePermissionModeSessionConfig } from '../src/oar/session-service.js';
 import { RuntimeStore } from '../src/store.js';
 import {
   TURN_SNAPSHOT_MAX_FILES,
@@ -174,7 +175,7 @@ describe('DSX-1 OAR ExecutionPermissionMode capabilities & mapping', () => {
       {
         kind: 'opencode',
         version: '2.4.3',
-        expectedModes: ['full-access'],
+        expectedModes: ['full-access', 'plan'],
         expectedCompaction: 'supported'
       },
       {
@@ -192,7 +193,7 @@ describe('DSX-1 OAR ExecutionPermissionMode capabilities & mapping', () => {
       {
         kind: 'pi',
         version: '1.5.2',
-        expectedModes: ['full-access'],
+        expectedModes: ['full-access', 'plan'],
         expectedCompaction: 'supported'
       },
       {
@@ -339,7 +340,8 @@ describe('DSX-1 OAR ExecutionPermissionMode capabilities & mapping', () => {
     const codexBin = path.join(root, 'codex');
     const claudeBin = path.join(root, 'claude');
     const opencodeBin = path.join(root, 'opencode');
-    for (const p of [codexBin, claudeBin, opencodeBin]) {
+    const kimiBin = path.join(root, 'kimi');
+    for (const p of [codexBin, claudeBin, opencodeBin, kimiBin]) {
       writeFileSync(p, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
     }
     const codexInst = await mod.installations.register({ kind: 'codex', executablePath: codexBin });
@@ -348,11 +350,15 @@ describe('DSX-1 OAR ExecutionPermissionMode capabilities & mapping', () => {
       kind: 'opencode',
       executablePath: opencodeBin
     });
+    const kimiInst = await mod.installations.register({
+      kind: 'kimi',
+      executablePath: kimiBin
+    });
 
     // 1. Fail-closed on unsupported permissionMode before openSession (both prepare throw & start rejected receipt)
     await expect(
       mod.nativeSessions.prepare({
-        runtimeId: opencodeInst.runtimeId,
+        runtimeId: kimiInst.runtimeId,
         scopeId: SCOPE_ID,
         workspaceDirectory: ws,
         settings: baseSettings({ permissionMode: 'plan' })
@@ -361,7 +367,7 @@ describe('DSX-1 OAR ExecutionPermissionMode capabilities & mapping', () => {
 
     const rejectedOpencode = await mod.executions.start({
       operationId: randomUUID(),
-      runtimeId: opencodeInst.runtimeId,
+      runtimeId: kimiInst.runtimeId,
       workspaceDirectory: ws,
       settings: baseSettings({ permissionMode: 'plan' }),
       input: { kind: 'message', text: 'hello' }
@@ -1934,5 +1940,29 @@ describe('DSX-1 zero-pollution Git snapshots, fallback, contextUsage, and compac
       4_000,
       800
     ]);
+  });
+});
+
+
+describe('DOGFOOD DF-01 native plan permission mapping', () => {
+  it('maps plan to native read-only flags without prompt injection', () => {
+    expect(resolvePermissionModeSessionConfig('opencode', 'plan', false, {})).toEqual({
+      launchArgs: ['--agent', 'plan']
+    });
+    expect(
+      resolvePermissionModeSessionConfig('opencode', 'plan', false, {
+        launchArgs: []
+      })
+    ).toEqual({});
+    for (const kind of ['antigravity', 'pi'] as const) {
+      const config = resolvePermissionModeSessionConfig(kind, 'plan', false, {});
+      expect(config.disallowedTools?.length).toBeGreaterThan(0);
+      expect(config.launchArgs).toBeUndefined();
+      expect(
+        resolvePermissionModeSessionConfig(kind, 'plan', false, {
+          disallowedTools: []
+        })
+      ).toEqual({});
+    }
   });
 });

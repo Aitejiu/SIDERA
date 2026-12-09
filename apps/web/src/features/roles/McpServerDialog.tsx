@@ -142,6 +142,19 @@ function definitionFromForm(form: FormState): {
   };
 }
 
+function mcpProbeFailureTitle(code: string | undefined): string {
+  switch (code) {
+    case 'timeout':
+      return '连接超时';
+    case 'aborted':
+      return '连接被中断';
+    case 'probe_failed':
+      return '连接失败';
+    default:
+      return '连接失败';
+  }
+}
+
 function credentialLabel(credential: CredentialSummary): string {
   return `${credential.alias} · V${credential.version}`;
 }
@@ -325,6 +338,7 @@ export function McpServerDialog({
   const [name, setName] = useState(resource?.name ?? '');
   const [form, setForm] = useState<FormState>(BLANK_FORM);
   const [jsonText, setJsonText] = useState('');
+  const jsonEditorRef = useRef<HTMLTextAreaElement>(null);
   const [jsonServers, setJsonServers] = useState<
     readonly { name: string; definition: McpDefinition }[] | null
   >(null);
@@ -334,6 +348,13 @@ export function McpServerDialog({
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [probe, setProbe] = useState<McpProbeResult | null>(null);
+  const mcpCredentialOptions = useMemo(
+    () =>
+      credentials.filter(
+        (credential) => credential.usage === 'mcp' && credential.status === 'active'
+      ),
+    [credentials]
+  );
   const [jsonPreview, setJsonPreview] = useState<
     readonly { name: string; definition: McpDefinition }[] | null
   >(null);
@@ -657,6 +678,28 @@ export function McpServerDialog({
     }
   };
 
+  const insertSecretReference = (credentialId: string) => {
+    const snippet = `{\"$secret\": \"${credentialId}\"}`;
+    const editor = jsonEditorRef.current;
+    const start = editor?.selectionStart ?? jsonText.length;
+    const end = editor?.selectionEnd ?? start;
+    const next = `${jsonText.slice(0, start)}${snippet}${jsonText.slice(end)}`;
+    setJsonText(next);
+    setJsonServers(null);
+    setJsonPreview(null);
+    setJsonPreviewError(null);
+    setJsonProbeResults({});
+    setError(null);
+    setNotice(null);
+    window.requestAnimationFrame(() => {
+      const target = jsonEditorRef.current;
+      if (target === null) return;
+      target.focus();
+      const caret = start + snippet.length;
+      target.setSelectionRange(caret, caret);
+    });
+  };
+
   const switchToJson = async () => {
     if (tab === 'json') return;
     setError(null);
@@ -876,7 +919,23 @@ export function McpServerDialog({
         <div className="config-form">
           <label className="field">
             <span>标准 JSON 配置</span>
+            {mcpCredentialOptions.length > 0 ? (
+              <div className="mcp-json-secret-row" role="group" aria-label="插入凭据引用">
+                <span>插入凭据引用：</span>
+                {mcpCredentialOptions.map((credential) => (
+                  <button
+                    key={credential.credentialId}
+                    type="button"
+                    className="quiet-button"
+                    onClick={() => insertSecretReference(credential.credentialId)}
+                  >
+                    {credential.alias} (V{credential.version})
+                  </button>
+                ))}
+              </div>
+            ) : null}
             <textarea
+              ref={jsonEditorRef}
               className="mcp-json-editor"
               value={jsonText}
               spellCheck={false}
@@ -943,7 +1002,8 @@ export function McpServerDialog({
                         </span>
                       ) : (
                         <span className="is-error">
-                          失败：{result.result.error?.message ?? '未知错误'}
+                          {mcpProbeFailureTitle(result.result.error?.code)}：
+                          {result.result.error?.message ?? '未知错误'}
                         </span>
                       )
                     ) : null}
@@ -983,7 +1043,7 @@ export function McpServerDialog({
             </>
           ) : (
             <>
-              <strong>连接失败</strong>
+              <strong>{mcpProbeFailureTitle(probe.error?.code)}</strong>
               <span className="config-subline">{probe.error?.message ?? '未知错误'}</span>
             </>
           )}

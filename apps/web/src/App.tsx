@@ -238,6 +238,32 @@ function navigate(path: string): void {
   window.dispatchEvent(new Event('sidera:navigate'));
 }
 
+export function chatPageVisibleTabs(tabs: ObjectTabsState): ObjectTabsState {
+  const filtered = tabs.tabs.filter(
+    (tab) => tab.kind === 'chat' || hasObjectDrafts(tab.kind, tab.id)
+  );
+  const activeStillVisible =
+    tabs.activeKey !== null &&
+    filtered.some((tab) => objectTabKey(tab.kind, tab.id) === tabs.activeKey);
+  return {
+    tabs: filtered,
+    activeKey: activeStillVisible ? tabs.activeKey : null
+  };
+}
+
+export function createCoalescedTask(task: () => Promise<void>): () => Promise<void> {
+  let inFlight: Promise<void> | null = null;
+  const run = (): Promise<void> => {
+    if (inFlight !== null) return inFlight;
+    const current: Promise<void> = task().finally(() => {
+      if (inFlight === current) inFlight = null;
+    });
+    inFlight = current;
+    return current;
+  };
+  return run;
+}
+
 function loadTabs(): ObjectTabsState {
   try {
     return hydrateObjectTabs(
@@ -710,7 +736,7 @@ export function App() {
     setChats(sorted);
   }, [confirmBackgroundCompletion]);
 
-  const refreshChats = useCallback(async () => {
+  const refreshChatsTask = useCallback(async (): Promise<void> => {
     try {
       const next = await chatApi.listChats(true);
       const active = next.filter((chat) => chat.status === 'active');
@@ -726,6 +752,10 @@ export function App() {
       setLoadingChats(false);
     }
   }, [applyChatList]);
+  const refreshChats = useMemo(
+    () => createCoalescedTask(refreshChatsTask),
+    [refreshChatsTask]
+  );
 
   const refreshRoles = useCallback(async () => {
     setLoadingRoles(true);
@@ -2113,10 +2143,15 @@ export function App() {
     updateLayoutPrefs({ rightPanelWidth: RIGHT_PANEL_WIDTH_DEFAULT });
   }, [updateLayoutPrefs]);
 
+  const chatVisibleTabs = useMemo<ObjectTabsState>(
+    () => chatPageVisibleTabs(tabs),
+    [route.kind, tabs]
+  );
+
   const objectTabsBar = (
     <ObjectTabs
-      state={tabs}
-      activeKey={activeKey}
+      state={chatVisibleTabs}
+      activeKey={chatVisibleTabs.activeKey}
       onActivate={handleActivateTab}
       onClose={handleCloseTab}
     />
@@ -2195,6 +2230,7 @@ export function App() {
               ? () => handleChatWithRole(activeChat.roleId)
               : handleNewChat
           }
+          onStartNewChatInDirectory={handleNewChatInProject}
           onOpenRoleSettings={handleOpenRoleSettings}
         />
       ) : route.kind === 'chat' && !loadingChats ? (

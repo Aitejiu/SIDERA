@@ -671,6 +671,17 @@ export function RuntimeWorkspacePane({
                     )}
                   </div>
                 </section>
+              ) : authStatus !== undefined && !authLoading && !authError ? (
+                <section
+                  className="editorial-sheet runtime-quota-overview"
+                  aria-label="账号配额概览"
+                >
+                  <div className="editorial-sheet__section">
+                    <p className="config-muted-block" role="status">
+                      配额信息：该运行时暂不提供官方订阅配额窗口查询。
+                    </p>
+                  </div>
+                </section>
               ) : null}
               <RuntimeUsageDashboard
                 kind={runtime.kind}

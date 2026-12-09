@@ -17,6 +17,7 @@ import {
   createWorkspaceAuthorizedRoots,
   inspectChatWorkspace,
   inspectWorkspaceFilePreview,
+  readAuthorizedDirectoryTree,
   readChatWorkspaceTree,
   resolveChatAuthorizedTarget,
   verifyResolvedChatTargetIdentity
@@ -154,6 +155,52 @@ export function registerChatWorkspaceRoutes(
       return {
         data: await inspectChatWorkspace(chat.service, chatId, authorizedRoots)
       };
+    }
+  );
+
+  app.get(
+    '/api/workspace-tree',
+    { exposeHeadRoute: false },
+    async (request, reply) => {
+      if (!assertLoopbackBoundary(request, reply)) return;
+      const query = (request.query ?? {}) as Record<string, unknown>;
+      for (const key of Object.keys(query)) {
+        if (key !== 'directory' && key !== 'path') {
+          return reply.code(400).send({
+            error: 'invalid_request',
+            message: `Query contains unknown parameter '${key}'.`
+          });
+        }
+      }
+      if (typeof query.directory !== 'string' || query.directory.trim() === '') {
+        return reply.code(400).send({
+          error: 'invalid_request',
+          message: "'directory' must be a non-empty string."
+        });
+      }
+      if (query.path !== undefined && typeof query.path !== 'string') {
+        return reply.code(400).send({
+          error: 'invalid_request',
+          message: "'path' must be a string."
+        });
+      }
+      try {
+        return {
+          data: await readAuthorizedDirectoryTree(
+            query.directory,
+            (query.path ?? '') as string,
+            authorizedRoots
+          )
+        };
+      } catch (error) {
+        if (error instanceof WorkspaceInspectorError) {
+          return reply.code(error.status).send({
+            error: error.code,
+            message: error.message
+          });
+        }
+        throw error;
+      }
     }
   );
 
