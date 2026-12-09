@@ -594,6 +594,7 @@
 
 .usage-kpi {
   display: grid;
+  align-content: start;
   gap: 4px;
   min-width: 0;
   padding: 16px 18px;
@@ -10636,8 +10637,7 @@
 .mount-to-agents {
   display: grid;
   gap: 6px;
-  margin-top: 8px;
-  margin: 0;
+  margin: 8px 0 0;
   padding: 0;
   border: 0;
 }
@@ -10872,7 +10872,7 @@
 
 .shell-command__copy:hover {
   color: var(--primary);
-  border-color: var(--accent);
+  border-color: var(--control-border);
 }
 
 .shell-command__output {
@@ -10896,7 +10896,7 @@
   border: 0;
   border-top: 1px solid var(--line);
   background: transparent;
-  color: var(--accent);
+  color: var(--focus);
   font-size: 11px;
   text-align: left;
   cursor: pointer;
@@ -10927,7 +10927,7 @@
 }
 
 .composer-ref-candidates__row[aria-selected='true'] {
-  background: color-mix(in srgb, var(--accent) 10%, transparent);
+  background: var(--selection-bg);
 }
 
 .composer-ref-candidates__main {
@@ -10965,14 +10965,14 @@
   border: 1px solid var(--line);
   border-radius: 6px;
   background: transparent;
-  color: var(--accent);
+  color: var(--focus);
   font-size: 11px;
   cursor: pointer;
 }
 
 .composer-ref-candidates__main:hover,
 .composer-ref-candidates__whole:hover {
-  background: color-mix(in srgb, var(--accent) 8%, transparent);
+  background: var(--hover);
 }
 
 .workbench-project-row__worktree {
@@ -10997,6 +10997,6 @@
 .command-palette__mark {
   padding: 0 2px;
   border-radius: 3px;
-  background: color-mix(in srgb, var(--accent) 18%, transparent);
+  background: var(--selection-bg);
   color: inherit;
 }

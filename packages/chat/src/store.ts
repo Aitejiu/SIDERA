@@ -3061,7 +3061,7 @@ export class ChatStore {
       if (index < 0) continue;
       const start = Math.max(
         0,
-        Math.min(index - 40, Math.max(0, text.length - 80))
+        Math.min(index - 20, Math.max(0, text.length - 80))
       );
       const snippet = text.slice(start, start + 80).replace(/\s+/g, ' ').trim();
       seen.add(row.chat_id);
