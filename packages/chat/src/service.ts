@@ -937,6 +937,9 @@ export class ChatServiceImpl implements ChatService {
       request.expectedRevision
     );
     if (committedAfterCatalog !== undefined) return committedAfterCatalog;
+    // A directory switch may have started during the Catalog awaits. Recheck
+    // the mutual-exclusion lock before the role-switch transaction.
+    this.#assertNoDirectorySwitch(chatId);
     // A submit may have started reading files while the Catalog call waited.
     // Recheck synchronously before the transaction so the switch, not the
     // late input, is the operation that is rejected.
@@ -1108,7 +1111,16 @@ export class ChatServiceImpl implements ChatService {
         throw new ChatModuleError('chat_archived', 'Archived chats are read-only.', 'chat_archived');
       }
       this.#assertSetDirectoryIdle(chat);
-      const changed = chat.directory !== canonicalDirectory;
+      // create() stores the caller's path verbatim, so an alias path such as
+      // macOS /tmp/foo must be canonicalized before equality is decided. A
+      // stale/deleted old directory keeps its raw value and is still unequal,
+      // allowing the chat to move away. The CAS below still uses the raw
+      // persisted value.
+      const currentCanonical =
+        chat.directory === undefined
+          ? undefined
+          : (canonicalProjectRoot(chat.directory) ?? chat.directory);
+      const changed = currentCanonical !== canonicalDirectory;
       let nextNativeSessionRef: { readonly runtimeId: string; readonly sessionId: string } | null =
         chat.nativeSessionRef ?? null;
       let nextPendingHandoff: ChatPendingHandoff | undefined;
@@ -1241,14 +1253,9 @@ export class ChatServiceImpl implements ChatService {
 
   #assertSetDirectoryIdle(chat: ChatRow): void {
     if (
-      chat.currentInputId !== undefined ||
-      chat.currentExecutionId !== undefined ||
       this.#compactingChats.has(chat.chatId) ||
-      this.#store.hasActiveCompactControl(chat.chatId) ||
       this.#hasPreparingInput(chat.chatId) ||
-      this.#store.countPendingInputs(chat.chatId) > 0 ||
-      chat.stopOperationId !== undefined ||
-      this.#store.findControl(chat.chatId, 'approval', 'unknown') !== undefined
+      this.#store.hasSetDirectoryBlockingState(chat)
     ) {
       throw new ChatModuleError(
         'chat_busy',
@@ -1484,6 +1491,9 @@ export class ChatServiceImpl implements ChatService {
     // that promise. Close is synchronous with the following transaction; this
     // final gate prevents a boundary from committing after Chat.close().
     this.#assertOpen();
+    // Likewise, a directory switch may have started during the Runtime read;
+    // never commit a boundary that would invalidate an in-flight native move.
+    this.#assertNoDirectorySwitch(chatId);
 
     let outcome: import('./store.js').ContextRestartStoreResult;
     try {
@@ -2060,6 +2070,18 @@ export class ChatServiceImpl implements ChatService {
     occurredAt: string,
     currentRecordSequence: number
   ): void {
+    if (kind !== 'tool.start' && kind !== 'tool.update' && kind !== 'terminal') return;
+    if (kind === 'terminal') {
+      if (typeof data.text === 'string') {
+        const current = this.#store.getChat(chatId);
+        if (current?.todoSummary?.source !== 'tool') {
+          const markdown = extractMarkdownTodoSummary(data.text, occurredAt);
+          if (markdown !== undefined) this.#store.setTodoSummary(chatId, markdown);
+        }
+      }
+      this.#todoTrackers.delete(executionId);
+      return;
+    }
     let tracker = this.#todoTrackers.get(executionId);
     if (tracker === undefined) {
       tracker = createTodoToolTracker();
@@ -2072,16 +2094,7 @@ export class ChatServiceImpl implements ChatService {
       this.#todoTrackers.set(executionId, tracker);
     }
     const summary = tracker.ingest({ kind, data }, occurredAt);
-    if (summary !== undefined) {
-      this.#store.setTodoSummary(chatId, summary);
-    } else if (kind === 'terminal' && typeof data.text === 'string') {
-      const current = this.#store.getChat(chatId);
-      if (current?.todoSummary?.source !== 'tool') {
-        const markdown = extractMarkdownTodoSummary(data.text, occurredAt);
-        if (markdown !== undefined) this.#store.setTodoSummary(chatId, markdown);
-      }
-    }
-    if (kind === 'terminal') this.#todoTrackers.delete(executionId);
+    if (summary !== undefined) this.#store.setTodoSummary(chatId, summary);
   }
 
   async runLocalCommand(

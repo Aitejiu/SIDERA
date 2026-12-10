@@ -1044,6 +1044,28 @@ export class ChatStore {
     return this.findControl(chatId, 'context_restart', 'accepted') !== undefined;
   }
 
+  /**
+   * Single authoritative idle predicate for a direct directory switch. Both
+   * the service's pre-move gate and the commit transaction call this so the
+   * external native move cannot start after a blocking state has appeared.
+   */
+  hasSetDirectoryBlockingState(chat: ChatRow): boolean {
+    return (
+      chat.currentInputId !== undefined ||
+      chat.currentExecutionId !== undefined ||
+      chat.currentExecutionState !== undefined ||
+      chat.stopOperationId !== undefined ||
+      this.countPendingInputs(chat.chatId) > 0 ||
+      this.hasNonTerminalInputs(chat.chatId) ||
+      this.hasActiveCompactControl(chat.chatId) ||
+      this.findControl(chat.chatId, 'stop', 'accepted') !== undefined ||
+      this.findControl(chat.chatId, 'approval', 'unknown') !== undefined ||
+      this.hasPendingPriorityInput(chat.chatId) ||
+      this.hasUnresolvedDirectoryCommand(chat.chatId) ||
+      this.hasUnboundContextRestart(chat.chatId)
+    );
+  }
+
   autoTitleChat(input: {
     readonly chatId: string;
     readonly expectedTitle: string;
@@ -1140,20 +1162,7 @@ export class ChatStore {
       const chat = this.getChat(input.chatId);
       if (chat === undefined) return { status: 'missing' as const };
       if (chat.status === 'archived') return { status: 'archived' as const };
-      if (
-        chat.currentInputId !== undefined ||
-        chat.currentExecutionId !== undefined ||
-        chat.currentExecutionState !== undefined ||
-        this.countPendingInputs(input.chatId) > 0 ||
-        this.hasNonTerminalInputs(input.chatId) ||
-        this.hasActiveCompactControl(input.chatId) ||
-        chat.stopOperationId !== undefined ||
-        this.findControl(input.chatId, 'stop', 'accepted') !== undefined ||
-        this.findControl(input.chatId, 'approval', 'unknown') !== undefined ||
-        this.hasPendingPriorityInput(input.chatId) ||
-        this.hasUnresolvedDirectoryCommand(input.chatId) ||
-        this.hasUnboundContextRestart(input.chatId)
-      ) {
+      if (this.hasSetDirectoryBlockingState(chat)) {
         return { status: 'busy' as const };
       }
       if ((chat.directory ?? null) !== input.expectedFromDirectory) {
@@ -1463,16 +1472,6 @@ export class ChatStore {
       )
       .get(chatId, inputId, chatId);
     return row !== undefined;
-  }
-
-  countMessageInputs(chatId: string): number {
-    const row = this.#db
-      .prepare(
-        `SELECT COUNT(*) AS count FROM chat_inputs
-         WHERE chat_id = ? AND kind = 'message'`
-      )
-      .get(chatId);
-    return number(record(row).count);
   }
 
   countRoleSwitches(chatId: string): number {

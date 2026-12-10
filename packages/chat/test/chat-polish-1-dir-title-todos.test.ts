@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { mkdtempSync, realpathSync, rmSync, symlinkSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -22,6 +22,7 @@ import {
 
 const ROLE_ID = '11111111-1111-4111-8111-111111111111';
 const RUNTIME_ID = '22222222-2222-4222-8222-222222222222';
+const TARGET_ROLE_ID = '33333333-3333-4333-8333-333333333333';
 
 const tempDirs: string[] = [];
 const dbs: Database.Database[] = [];
@@ -43,6 +44,7 @@ function setup(options: {
   service: ChatModule['service'];
   root: string;
   move: ReturnType<typeof vi.fn>;
+  catalog: ChatCatalogPort;
 } {
   const root = realpathSync(mkdtempSync(path.join(os.tmpdir(), 'sidera-chat-polish-')));
   tempDirs.push(root);
@@ -105,7 +107,7 @@ function setup(options: {
     pollIntervalMs: options.pollIntervalMs ?? 60_000
   });
   modules.push(module);
-  return { db, service: module.service, root, move };
+  return { db, service: module.service, root, move, catalog };
 }
 
 function dir(root: string, name: string): string {
@@ -186,6 +188,34 @@ describe('CHAT-POLISH-1 setDirectory', () => {
     });
     expect(receipt.changed).toBe(false);
     expect(receipt.chat.revision).toBe(before.revision);
+    const count = db.prepare(
+      "SELECT COUNT(*) AS count FROM chat_records WHERE chat_id = ? AND kind = 'directory.changed'"
+    ).get(chat.chatId) as { count: number };
+    expect(count.count).toBe(0);
+  });
+
+  it('treats a symlink alias of the current directory as unchanged', async () => {
+    const { db, service, root, move } = setup();
+    const real = dir(root, 'real-');
+    const alias = path.join(root, `alias-${randomUUID()}`);
+    symlinkSync(real, alias, 'dir');
+    const chat = await service.create({ roleId: ROLE_ID, title: 'Alias', directory: alias });
+    nativeSession(db, chat.chatId);
+    const before = await service.read(chat.chatId);
+    for (const directory of [alias, real]) {
+      const receipt = await service.setDirectory(chat.chatId, {
+        operationId: randomUUID(),
+        directory
+      });
+      expect(receipt.changed).toBe(false);
+      expect(receipt.chat.revision).toBe(before.revision);
+      expect(receipt.chat.directory).toBe(alias);
+      expect(receipt.chat.nativeSessionRef).toEqual({
+        runtimeId: RUNTIME_ID,
+        sessionId: 'native-session-1'
+      });
+    }
+    expect(move).not.toHaveBeenCalled();
     const count = db.prepare(
       "SELECT COUNT(*) AS count FROM chat_records WHERE chat_id = ? AND kind = 'directory.changed'"
     ).get(chat.chatId) as { count: number };
@@ -283,6 +313,78 @@ describe('CHAT-POLISH-1 setDirectory', () => {
     await expect(
       service.setDirectory(chat.chatId, { operationId: randomUUID(), directory: to })
     ).rejects.toMatchObject({ code: 'chat_busy' });
+  });
+
+  it('rejects a setDirectory when an accepted stop control outlives the stop owner', async () => {
+    const at = '2026-12-11T00:00:00.000Z';
+    const { db, service, root, move } = setup();
+    const from = dir(root, 'from-');
+    const to = dir(root, 'to-');
+    const chat = await service.create({ roleId: ROLE_ID, title: 'Stop gate', directory: from });
+    nativeSession(db, chat.chatId);
+    db.prepare('UPDATE chat_chats SET stop_operation_id = NULL WHERE chat_id = ?').run(chat.chatId);
+    db.prepare(
+      `INSERT INTO chat_controls
+       (operation_id, chat_id, kind, request_hash, status, created_at, updated_at)
+       VALUES (?, ?, 'stop', 'hash', 'accepted', ?, ?)`
+    ).run(randomUUID(), chat.chatId, at, at);
+    await expect(
+      service.setDirectory(chat.chatId, { operationId: randomUUID(), directory: to })
+    ).rejects.toMatchObject({ code: 'chat_busy' });
+    expect(move).not.toHaveBeenCalled();
+  });
+
+  it('rejects a role switch that resumes while a directory switch is in flight', async () => {
+    let releaseMove: (() => void) | undefined;
+    let releaseTargetRole: (() => void) | undefined;
+    let targetRoleRequested: (() => void) | undefined;
+    const targetRoleStarted = new Promise<void>((resolve) => {
+      targetRoleRequested = resolve;
+    });
+    const { db, service, root, catalog } = setup({
+      move: async (_reference, directory) =>
+        await new Promise((resolve) => {
+          releaseMove = () =>
+            resolve({
+              status: 'confirmed',
+              runtimeId: RUNTIME_ID,
+              sessionId: 'native-session-1',
+              directory
+            });
+        })
+    });
+    const baseGetRole = catalog.getRole.bind(catalog);
+    catalog.getRole = async (reference) => {
+      if (reference.roleId === TARGET_ROLE_ID) {
+        targetRoleRequested!();
+        await new Promise<void>((resolve) => {
+          releaseTargetRole = resolve;
+        });
+      }
+      return baseGetRole(reference);
+    };
+    const from = dir(root, 'from-');
+    const to = dir(root, 'to-');
+    const chat = await service.create({ roleId: ROLE_ID, title: 'Role race', directory: from });
+    nativeSession(db, chat.chatId);
+    const pendingSwitch = service.switchRole(chat.chatId, {
+      operationId: randomUUID(),
+      expectedRevision: chat.revision,
+      roleId: TARGET_ROLE_ID
+    });
+    await targetRoleStarted;
+    const pendingMove = service.setDirectory(chat.chatId, {
+      operationId: randomUUID(),
+      directory: to
+    });
+    await waitFor(() => releaseMove !== undefined);
+    releaseTargetRole!();
+    await expect(pendingSwitch).rejects.toMatchObject({
+      code: 'chat_busy',
+      reasonCode: 'directory_switch_in_progress'
+    });
+    releaseMove!();
+    await expect(pendingMove).resolves.toMatchObject({ status: 'accepted', changed: true });
   });
 
   it('mutually excludes concurrent directory switches and reports same-operation replay as duplicate', async () => {
@@ -545,6 +647,12 @@ describe('CHAT-POLISH-1 auto title', () => {
       'formatter.ts'
     );
     expect(deriveAutoChatTitle('', [], [{ filename: 'notes.md' }])).toBe('notes.md');
+    expect(
+      deriveAutoChatTitle('> 引用旧文\n@src/utils/formatter.ts', [
+        { relativePath: 'src/utils/formatter.ts' }
+      ])
+    ).toBe('formatter.ts');
+    expect(deriveAutoChatTitle('> 引用旧文\n@src/utils/formatter.ts')).toBe('引用旧文');
   });
 });
 

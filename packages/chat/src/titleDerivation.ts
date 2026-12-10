@@ -66,14 +66,16 @@ export function deriveAutoChatTitle(
   }
   const body = trimPunctuation(bodyLines.join(' ').replace(/\s+/g, ' ').trim());
   if (body !== '') return truncateTitle(body);
-  const quoted = trimPunctuation(quoteLines.join(' ').replace(/\s+/g, ' ').trim());
-  if (quoted !== '') return truncateTitle(quoted);
+  // A referenced or attached file is the user's real subject when only a
+  // leading quote block remains; the quoted text is the last fallback.
   const ref = projectRefs[0]?.relativePath;
   if (ref !== undefined && ref.trim() !== '') return truncateTitle(basename(ref));
   const attachment = attachments[0]?.filename;
   if (attachment !== undefined && attachment.trim() !== '') {
     return truncateTitle(attachment.trim());
   }
+  const quoted = trimPunctuation(quoteLines.join(' ').replace(/\s+/g, ' ').trim());
+  if (quoted !== '') return truncateTitle(quoted);
   return '';
 }
 
