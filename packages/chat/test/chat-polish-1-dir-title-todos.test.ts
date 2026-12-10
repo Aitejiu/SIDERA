@@ -12,6 +12,7 @@ import {
   createChatModule,
   deriveAutoChatTitle,
   extractMarkdownTodoSummary,
+  extractTodoSummaryFromRecords,
   extractTodoSummaryFromToolEvent,
   type ChatCatalogPort,
   type ChatDatabase,
@@ -34,7 +35,9 @@ afterEach(async () => {
 
 function setup(options: {
   readonly move?: ChatRuntimePort['moveSessionForAttempt'];
+  readonly runtime?: Partial<ChatRuntimePort>;
   readonly roleName?: string;
+  readonly pollIntervalMs?: number;
 } = {}): {
   db: Database.Database;
   service: ChatModule['service'];
@@ -65,22 +68,41 @@ function setup(options: {
         runnable: true
       };
     },
-    async resolveExecution() {
-      throw new Error('resolveExecution is not used in these tests');
+    async resolveExecution(request) {
+      return {
+        role: request.roleRef,
+        runtimeId: RUNTIME_ID,
+        scopeId: 'scope-fixture',
+        settings: {
+          roleRevision: request.roleRef.revision,
+          scopeId: 'scope-fixture',
+          model: { providerId: 'fixture', modelId: 'fixture-model' },
+          instructions: [],
+          skills: [],
+          mcp: []
+        },
+        configHash: 'fixture',
+        fieldSources: {},
+        runnable: true,
+        missing: []
+      } as never;
     }
   };
   const move = vi.fn(options.move ?? (async () => ({
     status: 'refused' as const,
     reasonCode: 'oar_resume_cwd_unsupported'
   })));
-  const runtime = { moveSessionForAttempt: move } as unknown as ChatRuntimePort;
+  const runtime = {
+    moveSessionForAttempt: move,
+    ...options.runtime
+  } as unknown as ChatRuntimePort;
   const module = createChatModule({
     database: db as unknown as ChatDatabase,
     catalog,
     runtime,
     defaultWorkspaceDirectory: root,
     projectRoots: [root],
-    pollIntervalMs: 60_000
+    pollIntervalMs: options.pollIntervalMs ?? 60_000
   });
   modules.push(module);
   return { db, service: module.service, root, move };
@@ -88,6 +110,14 @@ function setup(options: {
 
 function dir(root: string, name: string): string {
   return realpathSync(mkdtempSync(path.join(root, name)));
+}
+
+async function waitFor(predicate: () => boolean, timeoutMs = 2000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!predicate()) {
+    if (Date.now() >= deadline) throw new Error('timed out');
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
 }
 
 function nativeSession(db: Database.Database, chatId: string, settings?: unknown): void {
@@ -218,6 +248,238 @@ describe('CHAT-POLISH-1 setDirectory', () => {
     });
   });
 
+  it('fails closed on session_busy and keeps the native reference', async () => {
+    const { db, service, root } = setup({
+      move: async () => ({ status: 'refused', reasonCode: 'session_busy' })
+    });
+    const from = dir(root, 'from-');
+    const to = dir(root, 'to-');
+    const chat = await service.create({ roleId: ROLE_ID, title: 'Busy move', directory: from });
+    nativeSession(db, chat.chatId);
+    await expect(
+      service.setDirectory(chat.chatId, { operationId: randomUUID(), directory: to })
+    ).rejects.toMatchObject({ code: 'chat_busy', reasonCode: 'session_busy' });
+    expect((await service.read(chat.chatId)).nativeSessionRef).toEqual({
+      runtimeId: RUNTIME_ID,
+      sessionId: 'native-session-1'
+    });
+  });
+
+  it('rejects an unbound context restart boundary', async () => {
+    const { db, service, root } = setup();
+    const from = dir(root, 'from-');
+    const to = dir(root, 'to-');
+    const chat = await service.create({ roleId: ROLE_ID, title: 'Boundary', directory: from });
+    db.prepare(
+      `INSERT INTO chat_controls
+       (operation_id, chat_id, kind, request_hash, status, created_at, updated_at)
+       VALUES (?, ?, 'context_restart', 'hash', 'accepted', ?, ?)`
+    ).run(
+      randomUUID(),
+      chat.chatId,
+      '2026-12-11T00:00:00.000Z',
+      '2026-12-11T00:00:00.000Z'
+    );
+    await expect(
+      service.setDirectory(chat.chatId, { operationId: randomUUID(), directory: to })
+    ).rejects.toMatchObject({ code: 'chat_busy' });
+  });
+
+  it('mutually excludes concurrent directory switches and reports same-operation replay as duplicate', async () => {
+    let releaseMove: (() => void) | undefined;
+    const { service, root } = setup({
+      move: async (_reference, directory) =>
+        await new Promise((resolve) => {
+          releaseMove = () =>
+            resolve({
+              status: 'confirmed',
+              runtimeId: RUNTIME_ID,
+              sessionId: 'native-session-1',
+              directory
+            });
+        })
+    });
+    const from = dir(root, 'from-');
+    const to = dir(root, 'to-');
+    const chat = await service.create({ roleId: ROLE_ID, title: 'Concurrent', directory: from });
+    const db = dbs[dbs.length - 1]!;
+    nativeSession(db, chat.chatId);
+    const firstId = randomUUID();
+    const first = service.setDirectory(chat.chatId, { operationId: firstId, directory: to });
+    await waitFor(() => releaseMove !== undefined);
+    await expect(
+      service.setDirectory(chat.chatId, { operationId: firstId, directory: to })
+    ).rejects.toMatchObject({ code: 'chat_busy' });
+    await expect(
+      service.setDirectory(chat.chatId, { operationId: randomUUID(), directory: to })
+    ).rejects.toMatchObject({ code: 'chat_busy' });
+    releaseMove!();
+    await expect(first).resolves.toMatchObject({ status: 'accepted' });
+    await expect(
+      service.setDirectory(chat.chatId, { operationId: firstId, directory: to })
+    ).resolves.toMatchObject({ status: 'duplicate' });
+  });
+
+  it('consumes the directory_switched ledger on the next message and keeps overrides', async () => {
+    const executionId = randomUUID();
+    const at = '2026-12-11T00:00:00.000Z';
+    const runtime: Partial<ChatRuntimePort> = {
+      start: vi.fn(async () => ({
+        status: 'accepted',
+        executionId,
+        nativeSessionRef: { runtimeId: RUNTIME_ID, sessionId: 'new-native-session' }
+      })) as unknown as ChatRuntimePort['start'],
+      events: vi.fn(async () => ({
+        events: [
+          {
+            contractVersion: 'sidera-runtime-v1',
+            executionId,
+            sequence: 1,
+            kind: 'terminal',
+            occurredAt: at,
+            data: { outcome: 'succeeded', text: '完成' }
+          }
+        ],
+        nextSequence: 1,
+        hasMore: false
+      })) as unknown as ChatRuntimePort['events'],
+      observe: vi.fn(async () => ({
+        contractVersion: 'sidera-runtime-v1',
+        executionId,
+        runtimeId: RUNTIME_ID,
+        state: 'succeeded',
+        requestedModel: { providerId: 'fixture', modelId: 'fixture-model' },
+        lastEventSequence: 1
+      })) as unknown as ChatRuntimePort['observe']
+    };
+    const { db, service, root } = setup({ runtime });
+    const from = dir(root, 'from-');
+    const to = dir(root, 'to-');
+    const chat = await service.create({ roleId: ROLE_ID, title: 'Handoff flow', directory: from });
+    nativeSession(db, chat.chatId, {
+      model: { providerId: 'fixture', modelId: 'fixture-model' },
+      thinking: { variant: 'high' },
+      permissionMode: 'plan'
+    });
+    const moved = await service.setDirectory(chat.chatId, {
+      operationId: randomUUID(),
+      directory: to
+    });
+    expect(moved.handoffArmed).toBe(true);
+    const inputId = randomUUID();
+    await service.submit(chat.chatId, {
+      inputId,
+      kind: 'message',
+      text: '继续实现'
+    });
+    await waitFor(() => {
+      const page = db.prepare(
+        `SELECT COUNT(*) AS count FROM chat_records
+         WHERE chat_id = ? AND kind = 'chat.runtime_handoff'`
+      ).get(chat.chatId) as { count: number };
+      return page.count === 1;
+    });
+    const record = db.prepare(
+      `SELECT data_json FROM chat_records
+       WHERE chat_id = ? AND kind = 'chat.runtime_handoff'`
+    ).get(chat.chatId) as { data_json: string };
+    expect(JSON.parse(record.data_json)).toMatchObject({
+      reason: 'directory_switched',
+      toRuntimeId: RUNTIME_ID
+    });
+    const read = await service.read(chat.chatId);
+    expect(read.settings).toMatchObject({
+      model: { providerId: 'fixture', modelId: 'fixture-model' },
+      thinking: { variant: 'high' },
+      permissionMode: 'plan'
+    });
+    expect(read.nativeSessionRef).toEqual({
+      runtimeId: RUNTIME_ID,
+      sessionId: 'new-native-session'
+    });
+  });
+
+  it('updates todoSummary from two-phase tool events and prefers tool over terminal markdown', async () => {
+    const executionId = randomUUID();
+    const at = '2026-12-11T00:00:00.000Z';
+    const todoInput = JSON.stringify({
+      todos: [
+        { content: '读取配置', status: 'completed' },
+        { content: '实现导出', status: 'in_progress', activeForm: '正在实现导出' }
+      ]
+    });
+    const runtime: Partial<ChatRuntimePort> = {
+      start: vi.fn(async () => ({
+        status: 'accepted',
+        executionId,
+        nativeSessionRef: { runtimeId: RUNTIME_ID, sessionId: 'todo-session' }
+      })) as unknown as ChatRuntimePort['start'],
+      events: vi.fn(async () => ({
+        events: [
+          {
+            contractVersion: 'sidera-runtime-v1',
+            executionId,
+            sequence: 1,
+            kind: 'tool.start',
+            occurredAt: at,
+            data: { toolCallId: 'todo-1', name: 'todowrite', tool: 'todowrite' }
+          },
+          {
+            contractVersion: 'sidera-runtime-v1',
+            executionId,
+            sequence: 2,
+            kind: 'tool.update',
+            occurredAt: at,
+            data: { toolCallId: 'todo-1', inputDelta: todoInput }
+          },
+          {
+            contractVersion: 'sidera-runtime-v1',
+            executionId,
+            sequence: 3,
+            kind: 'terminal',
+            occurredAt: at,
+            data: {
+              outcome: 'succeeded',
+              text: '- [x] markdown only\n- [ ] should not override'
+            }
+          }
+        ],
+        nextSequence: 3,
+        hasMore: false
+      })) as unknown as ChatRuntimePort['events'],
+      observe: vi.fn(async () => ({
+        contractVersion: 'sidera-runtime-v1',
+        executionId,
+        runtimeId: RUNTIME_ID,
+        state: 'succeeded',
+        requestedModel: { providerId: 'fixture', modelId: 'fixture-model' },
+        lastEventSequence: 3
+      })) as unknown as ChatRuntimePort['observe']
+    };
+    const { service } = setup({ runtime, pollIntervalMs: 20 });
+    const chat = await service.create({ roleId: ROLE_ID, title: 'Todo events' });
+    await service.submit(chat.chatId, {
+      inputId: randomUUID(),
+      kind: 'message',
+      text: '实现导出'
+    });
+    let read = await service.read(chat.chatId);
+    for (let attempt = 0; attempt < 100 && read.todoSummary === undefined; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      read = await service.read(chat.chatId);
+    }
+    expect(read.todoSummary).toMatchObject({
+      total: 2,
+      completed: 1,
+      inProgress: 1,
+      activeText: '正在实现导出',
+      items: [
+        { content: '读取配置', status: 'completed' },
+        { content: '实现导出', status: 'in_progress' }
+      ]
+    });
+  });
+
   it('rejects unauthorized, invalid, archived and busy chats', async () => {
     const { db, service, root } = setup();
     const workspace = dir(root, 'workspace-');
@@ -230,6 +492,11 @@ describe('CHAT-POLISH-1 setDirectory', () => {
     await expect(
       service.setDirectory(chat.chatId, { operationId: randomUUID(), directory: '/does/not/exist' })
     ).rejects.toMatchObject({ reasonCode: 'invalid_directory' });
+    for (const relative of ['.', 'apps', ' src']) {
+      await expect(
+        service.setDirectory(chat.chatId, { operationId: randomUUID(), directory: relative })
+      ).rejects.toMatchObject({ reasonCode: 'invalid_directory' });
+    }
     db.prepare(
       `INSERT INTO chat_inputs
        (input_id, chat_id, kind, text, status, queue_order, revision, request_hash, created_at, updated_at)
@@ -268,6 +535,12 @@ describe('CHAT-POLISH-1 auto title', () => {
 
   it('falls back to the first project ref or attachment filename', () => {
     expect(deriveAutoChatTitle('[Skill: x] > 引用\n@src/app.ts\n')).toBe('引用');
+    expect(
+      deriveAutoChatTitle('[Skill: x] > 第一行引用\n> 第二行引用\n修复登录并发失败。')
+    ).toBe('修复登录并发失败');
+    expect(
+      deriveAutoChatTitle('[Skill: x] > 第一行引用\n> 第二行引用\n')
+    ).toBe('第一行引用 第二行引用');
     expect(deriveAutoChatTitle('', [{ relativePath: 'src/utils/formatter.ts' }])).toBe(
       'formatter.ts'
     );
@@ -356,5 +629,47 @@ describe('CHAT-POLISH-1 todo summary', () => {
       )
     ).toMatchObject({ total: 2, completed: 1, source: 'markdown' });
     expect(extractMarkdownTodoSummary('- [ ] only one', 'x')).toBeUndefined();
+  });
+
+  it('correlates two-phase tool.start and tool.update input deltas', () => {
+    const payload = JSON.stringify({
+      todos: [
+        { content: '读取配置', status: 'completed' },
+        { content: '实现导出', status: 'in_progress', activeForm: '正在实现导出' }
+      ]
+    });
+    const first = payload.slice(0, 20);
+    const second = payload.slice(20);
+    const summary = extractTodoSummaryFromRecords(
+      [
+        { kind: 'tool.start', data: { toolCallId: 'call-1', name: 'todowrite', input: '' } },
+        { kind: 'tool.update', data: { toolCallId: 'call-1', inputDelta: first } },
+        { kind: 'tool.update', data: { toolCallId: 'call-1', inputDelta: second } }
+      ],
+      '2026-12-11T00:00:00.000Z'
+    );
+    expect(summary).toMatchObject({
+      total: 2,
+      completed: 1,
+      inProgress: 1,
+      activeText: '正在实现导出',
+      source: 'tool'
+    });
+    expect(
+      extractTodoSummaryFromRecords(
+        [
+          { kind: 'tool.start', data: { toolCallId: 'call-2', name: 'execute', input: '' } },
+          {
+            kind: 'tool.update',
+            data: {
+              toolCallId: 'call-2',
+              name: 'update_plan',
+              input: JSON.stringify({ plan: [{ step: '检查', status: 'pending' }] })
+            }
+          }
+        ],
+        '2026-12-11T00:00:00.000Z'
+      )
+    ).toMatchObject({ total: 1, source: 'tool' });
   });
 });

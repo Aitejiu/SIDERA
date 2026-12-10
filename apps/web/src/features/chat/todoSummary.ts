@@ -101,26 +101,7 @@ function normalizeToolName(value: string): string {
   return cut >= 0 ? lower.slice(cut + 1) : lower;
 }
 
-export function extractTodoSummaryFromToolEvent(
-  data: Readonly<Record<string, unknown>>,
-  updatedAt: string
-): ChatTodoSummaryState | undefined {
-  const name = normalizeToolName(
-    typeof data.name === 'string'
-      ? data.name
-      : typeof data.tool === 'string'
-        ? data.tool
-        : ''
-  );
-  if (
-    !name.includes('todowrite') &&
-    !name.includes('todo_write') &&
-    name !== 'update_plan' &&
-    name !== 'update_steps'
-  ) {
-    return undefined;
-  }
-  const payload = parsePayload(data.input ?? data.toolInput ?? data.rawInput);
+function todoItemsFromPayload(payload: unknown): readonly ChatTodoItem[] {
   let rawItems: unknown;
   if (Array.isArray(payload)) {
     rawItems = payload;
@@ -128,7 +109,109 @@ export function extractTodoSummaryFromToolEvent(
     const record = payload as Record<string, unknown>;
     rawItems = record.todos ?? record.plan ?? record.steps;
   }
-  return buildTodoSummary(normalizeItems(rawItems), updatedAt, 'tool');
+  return normalizeItems(rawItems);
+}
+
+function isTodoToolName(name: string): boolean {
+  const normalized = normalizeToolName(name);
+  return (
+    normalized.includes('todowrite') ||
+    normalized.includes('todo_write') ||
+    normalized === 'update_plan' ||
+    normalized === 'update_steps'
+  );
+}
+
+function extractTodoSummaryFromInput(
+  name: string,
+  inputText: string,
+  updatedAt: string
+): ChatTodoSummaryState | undefined {
+  if (inputText.trim() === '') return undefined;
+  if (!isTodoToolName(name)) return undefined;
+  const payload = parsePayload(inputText);
+  return buildTodoSummary(todoItemsFromPayload(payload), updatedAt, 'tool');
+}
+
+export function extractTodoSummaryFromToolEvent(
+  data: Readonly<Record<string, unknown>>,
+  updatedAt: string
+): ChatTodoSummaryState | undefined {
+  const name =
+    typeof data.name === 'string'
+      ? data.name
+      : typeof data.tool === 'string'
+        ? data.tool
+        : '';
+  const input = data.input ?? data.toolInput ?? data.rawInput;
+  const inputText = typeof input === 'string' ? input : JSON.stringify(input ?? '');
+  return extractTodoSummaryFromInput(name, inputText, updatedAt);
+}
+
+export interface TodoToolEvent {
+  readonly kind: string;
+  readonly data: Readonly<Record<string, unknown>>;
+}
+
+export interface TodoToolTracker {
+  ingest(event: TodoToolEvent, updatedAt: string): ChatTodoSummaryState | undefined;
+}
+
+interface TrackedTool {
+  name: string;
+  inputText: string;
+}
+
+export function createTodoToolTracker(): TodoToolTracker {
+  const tools = new Map<string, TrackedTool>();
+  return {
+    ingest(event, updatedAt) {
+      if (event.kind !== 'tool.start' && event.kind !== 'tool.update') {
+        return undefined;
+      }
+      const data = event.data;
+      const toolCallId =
+        typeof data.toolCallId === 'string' && data.toolCallId !== ''
+          ? data.toolCallId
+          : undefined;
+      if (toolCallId === undefined) return undefined;
+      let tool = tools.get(toolCallId);
+      if (tool === undefined) {
+        tool = { name: '', inputText: '' };
+        tools.set(toolCallId, tool);
+      }
+      const name = data.name ?? data.tool;
+      if (typeof name === 'string' && name.trim() !== '') tool.name = name;
+      const input = data.input ?? data.toolInput ?? data.rawInput;
+      if (typeof input === 'string') {
+        tool.inputText = input;
+      } else if (input !== undefined && input !== null) {
+        try {
+          tool.inputText = JSON.stringify(input);
+        } catch {
+          // Ignore non-JSON input shapes.
+        }
+      }
+      if (typeof data.inputDelta === 'string') {
+        tool.inputText += data.inputDelta;
+      }
+      if (tool.name === '' || tool.inputText.trim() === '') return undefined;
+      return extractTodoSummaryFromInput(tool.name, tool.inputText, updatedAt);
+    }
+  };
+}
+
+export function extractTodoSummaryFromRecords(
+  records: readonly TodoToolEvent[],
+  updatedAt: string
+): ChatTodoSummaryState | undefined {
+  const tracker = createTodoToolTracker();
+  let latest: ChatTodoSummaryState | undefined;
+  for (const record of records) {
+    const summary = tracker.ingest(record, updatedAt);
+    if (summary !== undefined) latest = summary;
+  }
+  return latest;
 }
 
 export function extractMarkdownTodoSummary(

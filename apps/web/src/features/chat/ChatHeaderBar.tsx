@@ -593,6 +593,11 @@ export function ChatHeaderBar({
                 git.dirtySummary.total > 0 ? ' chat-git-pill--dirty' : ''
               }`}
               aria-label="变更对比"
+              aria-expanded={
+                workspaceDrawerOpen &&
+                workspaceTab === (latestTurnDiff !== null ? 'diff' : 'git') &&
+                !workspaceFilePreviewOpen
+              }
               title={
                 git.dirtySummary.total > 0
                   ? '打开右侧 Git 变更'
@@ -601,16 +606,16 @@ export function ChatHeaderBar({
                     : '打开右侧 Git 变更'
               }
               onClick={() => {
+                const targetTab = latestTurnDiff !== null ? 'diff' : 'git';
                 if (
-                  latestTurnDiff !== null &&
                   workspaceDrawerOpen &&
-                  workspaceTab === 'diff' &&
+                  workspaceTab === targetTab &&
                   !workspaceFilePreviewOpen
                 ) {
                   onToggleTurnDiff();
                   return;
                 }
-                onOpenWorkspaceTab(latestTurnDiff !== null ? 'diff' : 'git');
+                onOpenWorkspaceTab(targetTab);
               }}
             >
               {git.isWorktree ? (

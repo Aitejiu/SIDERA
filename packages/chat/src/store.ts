@@ -1006,6 +1006,44 @@ export class ChatStore {
     return result.changes === 1 ? this.getChat(chatId) : undefined;
   }
 
+  hasNonTerminalInputs(chatId: string): boolean {
+    const row = this.#db
+      .prepare(
+        `SELECT 1 AS present FROM chat_inputs
+         WHERE chat_id = ?
+           AND status IN ('pending','preparing','accepted','waiting','running','unknown')
+         LIMIT 1`
+      )
+      .get(chatId);
+    return row !== undefined;
+  }
+
+  hasPendingPriorityInput(chatId: string): boolean {
+    const row = this.#db
+      .prepare(
+        `SELECT 1 AS present FROM chat_inputs
+         WHERE chat_id = ? AND priority_operation_id IS NOT NULL LIMIT 1`
+      )
+      .get(chatId);
+    return row !== undefined;
+  }
+
+  hasUnresolvedDirectoryCommand(chatId: string): boolean {
+    const row = this.#db
+      .prepare(
+        `SELECT 1 AS present FROM chat_directory_commands
+         WHERE chat_id = ? AND status NOT IN ('succeeded','rejected') LIMIT 1`
+      )
+      .get(chatId);
+    return row !== undefined;
+  }
+
+  hasUnboundContextRestart(chatId: string): boolean {
+    const chat = this.getChat(chatId);
+    if (chat?.nativeSessionRef !== undefined) return false;
+    return this.findControl(chatId, 'context_restart', 'accepted') !== undefined;
+  }
+
   autoTitleChat(input: {
     readonly chatId: string;
     readonly expectedTitle: string;
@@ -1070,21 +1108,51 @@ export class ChatStore {
     readonly nextPendingHandoff?: ChatPendingHandoff;
     readonly changed: boolean;
   }): {
-    readonly status: 'accepted' | 'missing' | 'archived' | 'busy' | 'stale';
+    readonly status:
+      | 'accepted'
+      | 'duplicate'
+      | 'conflict'
+      | 'missing'
+      | 'archived'
+      | 'busy'
+      | 'stale';
     readonly receipt?: ChatSetDirectoryReceipt;
     readonly record?: ChatRecord;
   } {
     return this.#db.transaction(() => {
+      const existing = this.getControl(input.operationId);
+      if (existing !== undefined) {
+        if (
+          existing.chatId !== input.chatId ||
+          existing.kind !== 'set_directory' ||
+          existing.requestHash !== input.requestHash
+        ) {
+          return { status: 'conflict' as const };
+        }
+        const receipt = parseSetDirectoryReceipt(existing.receiptJson);
+        if (receipt === undefined) return { status: 'conflict' as const };
+        const duplicateReceipt: ChatSetDirectoryReceipt = {
+          ...receipt,
+          status: 'duplicate'
+        };
+        return { status: 'duplicate' as const, receipt: duplicateReceipt };
+      }
       const chat = this.getChat(input.chatId);
       if (chat === undefined) return { status: 'missing' as const };
       if (chat.status === 'archived') return { status: 'archived' as const };
       if (
         chat.currentInputId !== undefined ||
         chat.currentExecutionId !== undefined ||
+        chat.currentExecutionState !== undefined ||
         this.countPendingInputs(input.chatId) > 0 ||
+        this.hasNonTerminalInputs(input.chatId) ||
         this.hasActiveCompactControl(input.chatId) ||
         chat.stopOperationId !== undefined ||
-        this.findControl(input.chatId, 'approval', 'unknown') !== undefined
+        this.findControl(input.chatId, 'stop', 'accepted') !== undefined ||
+        this.findControl(input.chatId, 'approval', 'unknown') !== undefined ||
+        this.hasPendingPriorityInput(input.chatId) ||
+        this.hasUnresolvedDirectoryCommand(input.chatId) ||
+        this.hasUnboundContextRestart(input.chatId)
       ) {
         return { status: 'busy' as const };
       }
@@ -1380,6 +1448,21 @@ export class ChatStore {
       )
       .get(chatId);
     return number(record(row).count);
+  }
+
+  isFirstMessageInput(chatId: string, inputId: string): boolean {
+    const row = this.#db
+      .prepare(
+        `SELECT 1 AS present FROM chat_inputs i
+         WHERE i.chat_id = ? AND i.input_id = ? AND i.kind = 'message'
+           AND i.queue_order = (
+             SELECT MIN(queue_order) FROM chat_inputs
+             WHERE chat_id = ? AND kind = 'message'
+           )
+         LIMIT 1`
+      )
+      .get(chatId, inputId, chatId);
+    return row !== undefined;
   }
 
   countMessageInputs(chatId: string): number {
@@ -3304,6 +3387,22 @@ export class ChatStore {
       if (hits.length >= limit) break;
     }
     return hits;
+  }
+
+  executionToolRecords(
+    chatId: string,
+    executionId: string,
+    limit = 2000
+  ): readonly ChatRecord[] {
+    const rows = this.#db
+      .prepare(
+        `SELECT * FROM chat_records
+         WHERE chat_id = ? AND execution_id = ? AND kind IN ('tool.start','tool.update')
+         ORDER BY sequence ASC LIMIT ?`
+      )
+      .all(chatId, executionId, limit)
+      .map(recordRow);
+    return rows;
   }
 
   #searchText(source: string, _recordKind: string, raw: string): string | null {

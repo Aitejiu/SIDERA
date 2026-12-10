@@ -121,8 +121,9 @@ import {
 } from './handoff-budget.js';
 import { deriveAutoChatTitle, isDefaultChatTitle } from './titleDerivation.js';
 import {
+  createTodoToolTracker,
   extractMarkdownTodoSummary,
-  extractTodoSummaryFromToolEvent
+  type TodoToolTracker
 } from './todoSummary.js';
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -461,6 +462,8 @@ export class ChatServiceImpl implements ChatService {
   readonly #listeners = new Map<string, Set<(record: ChatRecord) => void>>();
   /** Input ids whose project files are being read for this acceptance. */
   readonly #preparingInputs = new Map<string, { chatId: string; requestHash: string }>();
+  readonly #todoTrackers = new Map<string, TodoToolTracker>();
+  readonly #directorySwitchingChats = new Set<string>();
   readonly #runningShellCommands = new Map<
     string,
     {
@@ -621,6 +624,7 @@ export class ChatServiceImpl implements ChatService {
 
   async archive(chatId: string, request: { readonly expectedRevision: number }): Promise<ChatSummary> {
     this.#assertOpen();
+    this.#assertNoDirectorySwitch(chatId);
     const chat = this.#chat(chatId);
     if (
       chat.currentInputId !== undefined ||
@@ -716,6 +720,7 @@ export class ChatServiceImpl implements ChatService {
 
   async deleteArchived(chatId: string, request: ChatDeleteRequest = {}): Promise<ChatDeleteReceipt> {
     this.#assertOpen();
+    this.#assertNoDirectorySwitch(chatId);
     assertUuid(chatId, 'chatId');
     if (
       request.expectedRevision !== undefined &&
@@ -783,6 +788,7 @@ export class ChatServiceImpl implements ChatService {
     request: ChatRoleSwitchRequest
   ): Promise<ChatRoleSwitchReceipt> {
     this.#assertOpen();
+    this.#assertNoDirectorySwitch(chatId);
     assertUuid(chatId, 'chatId');
     assertUuid(request.operationId, 'operationId');
     assertUuid(request.roleId, 'roleId');
@@ -1024,10 +1030,19 @@ export class ChatServiceImpl implements ChatService {
     this.#assertOpen();
     assertUuid(chatId, 'chatId');
     assertUuid(request.operationId, 'operationId');
+    if (typeof request.directory !== 'string') {
+      throw new ChatModuleError(
+        'invalid_request',
+        'The target directory is invalid.',
+        'invalid_directory'
+      );
+    }
+    const trimmedDirectory = request.directory.trim();
     if (
-      typeof request.directory !== 'string' ||
-      request.directory.trim() === '' ||
-      /[\0\r\n]/.test(request.directory)
+      trimmedDirectory === '' ||
+      trimmedDirectory !== request.directory ||
+      /[\0\r\n]/.test(trimmedDirectory) ||
+      !path.isAbsolute(trimmedDirectory)
     ) {
       throw new ChatModuleError(
         'invalid_request',
@@ -1035,7 +1050,7 @@ export class ChatServiceImpl implements ChatService {
         'invalid_directory'
       );
     }
-    const canonicalDirectory = canonicalProjectRoot(request.directory);
+    const canonicalDirectory = canonicalProjectRoot(trimmedDirectory);
     if (canonicalDirectory === undefined) {
       throw new ChatModuleError(
         'invalid_request',
@@ -1079,100 +1094,149 @@ export class ChatServiceImpl implements ChatService {
       }
       return { ...receipt, status: 'duplicate' };
     }
-    const chat = this.#chat(chatId);
-    if (chat.status === 'archived') {
-      throw new ChatModuleError('chat_archived', 'Archived chats are read-only.', 'chat_archived');
+    if (this.#directorySwitchingChats.has(chatId)) {
+      throw new ChatModuleError(
+        'chat_busy',
+        'A directory switch is already in progress.',
+        'directory_switch_in_progress'
+      );
     }
-    this.#assertSetDirectoryIdle(chat);
-    const changed = chat.directory !== canonicalDirectory;
-    let nextNativeSessionRef: { readonly runtimeId: string; readonly sessionId: string } | null =
-      chat.nativeSessionRef ?? null;
-    let nextPendingHandoff: ChatPendingHandoff | undefined;
-    if (changed && chat.nativeSessionRef !== undefined) {
-      let moved: import('@sidera/runtime').RuntimeSessionMoveSubmission;
-      try {
-        moved = await this.#runtime.moveSessionForAttempt(
-          chat.nativeSessionRef,
-          canonicalDirectory,
-          request.operationId
-        );
-      } catch {
-        this.#assertOpen();
-        throw new ChatModuleError(
-          'chat_busy',
-          'The native session directory move could not be verified.',
-          'directory_move_unverified'
-        );
+    this.#directorySwitchingChats.add(chatId);
+    try {
+      const chat = this.#chat(chatId);
+      if (chat.status === 'archived') {
+        throw new ChatModuleError('chat_archived', 'Archived chats are read-only.', 'chat_archived');
       }
-      this.#assertOpen();
-      if (moved.status === 'confirmed') {
-        if (
-          moved.directory !== canonicalDirectory ||
-          moved.runtimeId !== chat.nativeSessionRef.runtimeId ||
-          typeof moved.sessionId !== 'string' ||
-          moved.sessionId === ''
-        ) {
+      this.#assertSetDirectoryIdle(chat);
+      const changed = chat.directory !== canonicalDirectory;
+      let nextNativeSessionRef: { readonly runtimeId: string; readonly sessionId: string } | null =
+        chat.nativeSessionRef ?? null;
+      let nextPendingHandoff: ChatPendingHandoff | undefined;
+      if (changed && chat.nativeSessionRef !== undefined) {
+        let moved: import('@sidera/runtime').RuntimeSessionMoveSubmission;
+        try {
+          moved = await this.#runtime.moveSessionForAttempt(
+            chat.nativeSessionRef,
+            canonicalDirectory,
+            request.operationId
+          );
+        } catch {
+          this.#assertOpen();
           throw new ChatModuleError(
             'chat_busy',
             'The native session directory move could not be verified.',
             'directory_move_unverified'
           );
         }
-        nextNativeSessionRef = {
-          runtimeId: moved.runtimeId,
-          sessionId: moved.sessionId
-        };
-      } else if (moved.status === 'refused') {
-        nextNativeSessionRef = null;
-        nextPendingHandoff = {
-          handoffId: this.#idFactory(),
-          reason: 'directory_switched',
-          fromRuntimeId: chat.nativeSessionRef.runtimeId,
-          createdAt: this.#now()
-        };
-      } else {
+        this.#assertOpen();
+        if (moved.status === 'confirmed') {
+          if (
+            moved.directory !== canonicalDirectory ||
+            moved.runtimeId !== chat.nativeSessionRef.runtimeId ||
+            typeof moved.sessionId !== 'string' ||
+            moved.sessionId === ''
+          ) {
+            throw new ChatModuleError(
+              'chat_busy',
+              'The native session directory move could not be verified.',
+              'directory_move_unverified'
+            );
+          }
+          nextNativeSessionRef = {
+            runtimeId: moved.runtimeId,
+            sessionId: moved.sessionId
+          };
+        } else if (moved.status === 'refused') {
+          if (
+            moved.reasonCode === 'session_busy' ||
+            moved.reasonCode === 'session_move_in_progress'
+          ) {
+            throw new ChatModuleError(
+              'chat_busy',
+              'The native session is busy with another operation.',
+              'session_busy'
+            );
+          }
+          nextNativeSessionRef = null;
+          nextPendingHandoff = {
+            handoffId: this.#idFactory(),
+            reason: 'directory_switched',
+            fromRuntimeId: chat.nativeSessionRef.runtimeId,
+            createdAt: this.#now()
+          };
+        } else {
+          throw new ChatModuleError(
+            'chat_busy',
+            'The native session directory move could not be verified.',
+            'directory_move_unverified'
+          );
+        }
+      }
+      if (this.#hasPreparingInput(chatId) || this.#compactingChats.has(chatId)) {
         throw new ChatModuleError(
           'chat_busy',
-          'The native session directory move could not be verified.',
-          'directory_move_unverified'
+          'An input or compaction started during the directory switch.',
+          'chat_busy'
         );
       }
+      const outcome = this.#store.completeSetDirectory({
+        chatId,
+        operationId: request.operationId,
+        requestHash,
+        targetDirectory: canonicalDirectory,
+        expectedFromDirectory: chat.directory ?? null,
+        expectedNativeSessionRef: chat.nativeSessionRef ?? null,
+        nextNativeSessionRef,
+        ...(nextPendingHandoff === undefined ? {} : { nextPendingHandoff }),
+        changed
+      });
+      if (outcome.status === 'duplicate') {
+        return outcome.receipt!;
+      }
+      if (outcome.status === 'conflict') {
+        throw new ChatModuleError(
+          'operation_conflict',
+          'The operation id was already used with a different request.',
+          'operation_conflict'
+        );
+      }
+      if (outcome.status === 'missing') {
+        throw new ChatModuleError('chat_not_found', 'The chat was not found.', 'chat_not_found');
+      }
+      if (outcome.status === 'archived') {
+        throw new ChatModuleError('chat_archived', 'Archived chats are read-only.', 'chat_archived');
+      }
+      if (outcome.status === 'busy') {
+        throw new ChatModuleError(
+          'chat_busy',
+          'Finish the current input or control before changing directories.',
+          'chat_busy'
+        );
+      }
+      if (outcome.status === 'stale' || outcome.receipt === undefined) {
+        throw new ChatModuleError(
+          'chat_busy',
+          'The chat directory changed while the request was in flight.',
+          'chat_busy'
+        );
+      }
+      if (!this.#closed && outcome.record !== undefined) {
+        this.#publishRecord(outcome.record);
+      }
+      return outcome.receipt;
+    } finally {
+      this.#directorySwitchingChats.delete(chatId);
     }
-    const outcome = this.#store.completeSetDirectory({
-      chatId,
-      operationId: request.operationId,
-      requestHash,
-      targetDirectory: canonicalDirectory,
-      expectedFromDirectory: chat.directory ?? null,
-      expectedNativeSessionRef: chat.nativeSessionRef ?? null,
-      nextNativeSessionRef,
-      ...(nextPendingHandoff === undefined ? {} : { nextPendingHandoff }),
-      changed
-    });
-    if (outcome.status === 'missing') {
-      throw new ChatModuleError('chat_not_found', 'The chat was not found.', 'chat_not_found');
-    }
-    if (outcome.status === 'archived') {
-      throw new ChatModuleError('chat_archived', 'Archived chats are read-only.', 'chat_archived');
-    }
-    if (outcome.status === 'busy') {
+  }
+
+  #assertNoDirectorySwitch(chatId: string): void {
+    if (this.#directorySwitchingChats.has(chatId)) {
       throw new ChatModuleError(
         'chat_busy',
-        'Finish the current input or control before changing directories.',
-        'chat_busy'
+        'A directory switch is in progress for this chat.',
+        'directory_switch_in_progress'
       );
     }
-    if (outcome.status === 'stale' || outcome.receipt === undefined) {
-      throw new ChatModuleError(
-        'chat_busy',
-        'The chat directory changed while the request was in flight.',
-        'chat_busy'
-      );
-    }
-    if (!this.#closed && outcome.record !== undefined) {
-      this.#publishRecord(outcome.record);
-    }
-    return outcome.receipt;
   }
 
   #assertSetDirectoryIdle(chat: ChatRow): void {
@@ -1199,6 +1263,7 @@ export class ChatServiceImpl implements ChatService {
     request: ChatContextRestartRequest
   ): Promise<ChatContextRestartReceipt> {
     this.#assertOpen();
+    this.#assertNoDirectorySwitch(chatId);
     assertUuid(chatId, 'chatId');
     assertUuid(request.operationId, 'operationId');
     assertUuid(request.unavailableInputId, 'unavailableInputId');
@@ -1709,6 +1774,7 @@ export class ChatServiceImpl implements ChatService {
 
   async submit(chatId: string, input: ChatInputRequest): Promise<ChatInputReceipt> {
     this.#assertOpen();
+    this.#assertNoDirectorySwitch(chatId);
     const chat = this.#chat(chatId);
     if (chat.status === 'archived') {
       throw new ChatModuleError('chat_archived', 'Archived chats cannot submit inputs.', 'chat_archived');
@@ -1736,8 +1802,6 @@ export class ChatServiceImpl implements ChatService {
         'project_ref_invalid'
       );
     }
-    const isFirstMessageInput =
-      input.kind === 'message' && this.#store.countMessageInputs(chatId) === 0;
     const hasRefs = selections.length > 0;
     const hasAttachments = attachmentIds.length > 0;
     const text = hasRefs || hasAttachments ? input.text : assertText(input.text, 'text');
@@ -1955,7 +2019,12 @@ export class ChatServiceImpl implements ChatService {
         : { attachmentIds: row.attachments.map((attachment) => attachment.attachmentId) })
     });
     this.#kick(chatId);
-    if (isFirstMessageInput) await this.#autoTitleFirstMessage(row);
+    if (
+      input.kind === 'message' &&
+      this.#store.isFirstMessageInput(chatId, row.inputId)
+    ) {
+      await this.#autoTitleFirstMessage(row);
+    }
     return { inputId: row.inputId, chatId, status: 'accepted', input: toInputView(row) };
   }
 
@@ -1985,20 +2054,34 @@ export class ChatServiceImpl implements ChatService {
 
   #maybeUpdateTodoSummary(
     chatId: string,
+    executionId: string,
     kind: string,
     data: Readonly<Record<string, unknown>>,
-    occurredAt: string
+    occurredAt: string,
+    currentRecordSequence: number
   ): void {
-    if (kind === 'tool.start' || kind === 'tool.update') {
-      const summary = extractTodoSummaryFromToolEvent(data, occurredAt);
-      if (summary !== undefined) this.#store.setTodoSummary(chatId, summary);
-      return;
+    let tracker = this.#todoTrackers.get(executionId);
+    if (tracker === undefined) {
+      tracker = createTodoToolTracker();
+      // Rebuild the call-id correlation from durable records, stopping before
+      // the event that is being applied now so a delta is never counted twice.
+      for (const record of this.#store.executionToolRecords(chatId, executionId)) {
+        if (record.sequence >= currentRecordSequence) break;
+        tracker.ingest({ kind: record.kind, data: record.data }, record.createdAt);
+      }
+      this.#todoTrackers.set(executionId, tracker);
     }
-    if (kind !== 'terminal' || typeof data.text !== 'string') return;
-    const current = this.#store.getChat(chatId);
-    if (current?.todoSummary?.source === 'tool') return;
-    const summary = extractMarkdownTodoSummary(data.text, occurredAt);
-    if (summary !== undefined) this.#store.setTodoSummary(chatId, summary);
+    const summary = tracker.ingest({ kind, data }, occurredAt);
+    if (summary !== undefined) {
+      this.#store.setTodoSummary(chatId, summary);
+    } else if (kind === 'terminal' && typeof data.text === 'string') {
+      const current = this.#store.getChat(chatId);
+      if (current?.todoSummary?.source !== 'tool') {
+        const markdown = extractMarkdownTodoSummary(data.text, occurredAt);
+        if (markdown !== undefined) this.#store.setTodoSummary(chatId, markdown);
+      }
+    }
+    if (kind === 'terminal') this.#todoTrackers.delete(executionId);
   }
 
   async runLocalCommand(
@@ -3624,6 +3707,7 @@ export class ChatServiceImpl implements ChatService {
 
   async compact(chatId: string, request: ChatCompactRequest): Promise<ChatCompactReceipt> {
     this.#assertOpen();
+    this.#assertNoDirectorySwitch(chatId);
     assertUuid(chatId, 'chatId');
     assertUuid(request.operationId, 'operationId');
     const requestHash = hash({ action: 'compact', chatId });
@@ -4298,9 +4382,11 @@ export class ChatServiceImpl implements ChatService {
         if (appended !== undefined) {
           this.#maybeUpdateTodoSummary(
             chat.chatId,
+            executionId,
             event.kind,
             event.data,
-            event.occurredAt
+            event.occurredAt,
+            appended.sequence
           );
         }
         if (this.#closed) return current;
@@ -5256,6 +5342,7 @@ export class ChatServiceImpl implements ChatService {
   async #dispatch(chat: ChatRow): Promise<void> {
     if (this.#closed || chat.status === 'archived' || chat.queuePaused) return;
     if (this.#compactingChats.has(chat.chatId)) return;
+    if (this.#directorySwitchingChats.has(chat.chatId)) return;
     if (chat.currentInputId !== undefined || chat.currentExecutionId !== undefined) return;
     const operationId = this.#idFactory();
     const input = this.#store.claimHead(

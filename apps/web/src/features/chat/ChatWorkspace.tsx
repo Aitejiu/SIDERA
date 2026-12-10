@@ -75,7 +75,6 @@ import {
 } from './ThreadFindBar.js';
 import { useStickToBottom } from './useStickToBottom.js';
 import { NEW_CHAT_DRAFT_KEY } from './ChatDraftHero.js';
-import { formatDirectoryCommand } from './directorySuggestions.js';
 import {
   mergeRecentWorkspaces,
   readRecentWorkspaces
@@ -2749,6 +2748,11 @@ function ChatWorkspaceSession({
     };
   }, []);
   useEffect(() => {
+    // A directory request belongs to the chat that issued it. Switching chats
+    // must not leave the new chat's picker disabled by the previous request.
+    setDirectorySwitchBusy(false);
+  }, [chat.chatId]);
+  useEffect(() => {
     // Workspace-scoped passive observation: invalidate the one pending action
     // when the user moves pointer/focus away within this chat. It never
     // prevents, redirects or globally intercepts events.
@@ -3514,7 +3518,7 @@ function ChatWorkspaceSession({
   const toggleTurnDiffPanel = () => {
     if (
       workspaceDrawerOpen &&
-      workspaceTab === 'diff' &&
+      (workspaceTab === 'diff' || workspaceTab === 'git') &&
       workspaceFileTarget === null
     ) {
       closeWorkspaceDrawer(false);
@@ -7180,33 +7184,32 @@ function ChatWorkspaceSession({
 
   const setChatDirectoryDirect = async (directory: string): Promise<boolean> => {
     if (dirSwitchBlockedReason !== null || directorySwitchBusy) return false;
+    const targetChatId = data.chat.chatId;
     setDirectorySwitchBusy(true);
     setActionError(null);
     try {
-      const receipt = await chatApi.setChatDirectory(data.chat.chatId, {
+      const receipt = await chatApi.setChatDirectory(targetChatId, {
         operationId: crypto.randomUUID(),
         directory
       });
+      if (!mountedRef.current || activeChatIdRef.current !== targetChatId) return false;
       const applied = data.applyAuthoritativeChat(receipt.chat);
       onChatChanged(applied.chat);
+      if (receipt.changed) {
+        setWorkspaceRefreshToken((token) => token + 1);
+        void fetchWorkspaceSummary();
+      }
       await data.refresh().catch(() => undefined);
-      return receipt.changed;
+      return true;
     } catch (error) {
+      if (!mountedRef.current || activeChatIdRef.current !== targetChatId) return false;
       setActionError(`切换工作区目录失败：${errorMessage(error)}`);
       return false;
     } finally {
-      setDirectorySwitchBusy(false);
+      if (mountedRef.current && activeChatIdRef.current === targetChatId) {
+        setDirectorySwitchBusy(false);
+      }
     }
-  };
-
-  const submitDirectoryCommand = async (cmd: string): Promise<boolean> => {
-    if (dirSwitchBlockedReason !== null) return false;
-    return send(cmd, [], { preserveDraft: true });
-  };
-
-  const submitDirectoryFromDrawer = async (directory: string): Promise<boolean> => {
-    const command = formatDirectoryCommand(directory);
-    return command === null ? false : submitDirectoryCommand(command);
   };
 
   const activeContextUsage = useMemo(
@@ -7695,7 +7698,7 @@ function ChatWorkspaceSession({
         onRequestDirectorySuggestions={requestDirectorySuggestions}
         onSelectDirectory={setChatDirectoryDirect}
         directoryBusy={directorySwitchBusy}
-        rightRailVisible={!workspaceDrawerOpen && !isOverlayViewport}
+        rightRailVisible={!isOverlayViewport}
         onStartNewChat={onStartNewChat}
         menuOpen={menuOpen}
         menuRef={menuRef}
@@ -8287,7 +8290,7 @@ function ChatWorkspaceSession({
                 onAddProjectRef={addProjectRefFromDrawer}
                 onTreeEntriesLoaded={handleTreeEntriesLoaded}
                 onClose={closeWorkspaceDrawer}
-                onSelectDirectory={submitDirectoryFromDrawer}
+                onSelectDirectory={setChatDirectoryDirect}
                 recentDirectories={mergeRecentWorkspaces(readRecentWorkspaces(), chats ?? [])}
                 dirSwitchBlockedReason={dirSwitchBlockedReason}
                 currentWidth={rightPanelWidth}

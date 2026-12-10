@@ -7,29 +7,11 @@ const DEFAULT_TITLES: ReadonlySet<string> = new Set([
 ]);
 
 const LEADING_SKILL = /^\s*\[Skill:\s*[^\]]+\]\s*/i;
-const LEADING_QUOTE = /^\s*>\s?/;
 const LEADING_MENTION = /^@[^\s]+\s*/;
 
 function basename(value: string): string {
   const parts = value.split(/[/\\]+/).filter(Boolean);
   return parts.at(-1) ?? value;
-}
-
-function stripLeading(value: string): string {
-  let text = value;
-  let changed = true;
-  while (changed) {
-    changed = false;
-    const next = text
-      .replace(LEADING_SKILL, '')
-      .replace(LEADING_QUOTE, '')
-      .replace(LEADING_MENTION, '');
-    if (next !== text) {
-      text = next;
-      changed = true;
-    }
-  }
-  return text;
 }
 
 function trimPunctuation(value: string): string {
@@ -65,13 +47,27 @@ export function deriveAutoChatTitle(
   projectRefs: readonly { readonly relativePath: string }[] = [],
   attachments: readonly { readonly filename: string }[] = []
 ): string {
-  const lines = rawText.split(/\r?\n/);
-  const meaningful = lines
-    .map((line) => stripLeading(line))
-    .filter((line) => line.trim() !== '');
-  const joined = meaningful.join(' ').replace(/\s+/g, ' ').trim();
-  const cleaned = trimPunctuation(joined);
-  if (cleaned !== '') return truncateTitle(cleaned);
+  const bodyLines: string[] = [];
+  const quoteLines: string[] = [];
+  let started = false;
+  for (const rawLine of rawText.split(/\r?\n/)) {
+    let line = rawLine.replace(LEADING_SKILL, '');
+    if (!started) {
+      if (line.trim() === '') continue;
+      if (/^\s*>/.test(line)) {
+        quoteLines.push(line.replace(/^\s*>\s?/, ''));
+        continue;
+      }
+      if (/^\s*@\S+\s*$/.test(line)) continue;
+      started = true;
+      line = line.replace(LEADING_MENTION, '');
+    }
+    bodyLines.push(line);
+  }
+  const body = trimPunctuation(bodyLines.join(' ').replace(/\s+/g, ' ').trim());
+  if (body !== '') return truncateTitle(body);
+  const quoted = trimPunctuation(quoteLines.join(' ').replace(/\s+/g, ' ').trim());
+  if (quoted !== '') return truncateTitle(quoted);
   const ref = projectRefs[0]?.relativePath;
   if (ref !== undefined && ref.trim() !== '') return truncateTitle(basename(ref));
   const attachment = attachments[0]?.filename;

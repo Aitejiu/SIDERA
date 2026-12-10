@@ -96,11 +96,16 @@ second state source is added.
 ## CHAT-POLISH-1 direct directory switch, auto title and todo summary
 
 `ChatService.setDirectory(chatId, {operationId, directory})` is an explicit UI
-directory switch that never inserts a `/cd` input. The target must be an
-existing real directory inside the live authorized roots; `invalid_directory`
-is 400 and `project_not_authorized` is 403. The chat must be active and idle
-(no current input/execution, pending/preparing input, compaction, stop owner or
-unknown approval). The operation id is idempotent through a `set_directory`
+directory switch that never inserts a `/cd` input. The target must be an absolute, normalized, existing real directory inside the
+live authorized roots; relative paths, surrounding whitespace/NUL/CR/LF are
+`invalid_directory` (400), and out-of-root targets are
+`project_not_authorized` (403). The chat must be active and fully idle: no
+current input/execution/state, any non-terminal input status, pending priority,
+compaction, unresolved stop/approval control, unresolved directory command, or
+unbound `context_restart` boundary. A per-chat in-flight lock mutually excludes
+submit/compact/role-switch/restart/archive/delete/dispatch and turns a
+`session_busy`/`session_move_in_progress` move refusal into a fail-closed 409
+while preserving the native reference. The operation id is idempotent through a `set_directory`
 control with a directory request hash; a different chat/payload is a conflict.
 
 Three branches commit synchronously: an unchanged canonical directory writes
@@ -125,9 +130,13 @@ current role name, `submit` atomically updates the stored title and appends
 overwritten.
 
 Migration `0011-chat-todo-summary` adds nullable `chat_chats.todo_summary_json`.
-`todoSummary.ts` normalizes `todowrite`/`todo_write` (`todos[]`),
-`update_plan` (`plan[]`) and `update_steps` (`steps[]`) payloads to bounded
-`pending | in_progress | completed` items (24 items, 160 chars), and extracts a
+`todoSummary.ts` provides a stateful `TodoToolTracker` that correlates OAR's
+two-phase `tool.start` (`name`/empty input) and `tool.update`
+(`input`/`inputDelta`) events by `toolCallId`, including rename frames. The
+service seeds the tracker from persisted same-execution tool records after a
+restart and clears it on terminal. It normalizes `todowrite`/`todo_write`
+(`todos[]`), `update_plan` (`plan[]`) and `update_steps` (`steps[]`) payloads to
+bounded `pending | in_progress | completed` items (24 items, 160 chars), and extracts a
 GFM task-list fallback from terminal assistant text only while no tool summary
 exists. Event projection persists the latest summary; `ChatSummary.todoSummary`
 projects it only when `total > 0`, omitting the field for old rows.

@@ -10439,10 +10439,12 @@
 }
 
 @container chat-header (max-width: 700px) {
-  .chat-header__git,
-  .chat-header__subtasks-running,
-  .chat-header .open-in-app--header {
+  .chat-header__subtasks-running {
     display: none;
+  }
+
+  .chat-header__git-branch {
+    max-width: 88px;
   }
 
   .chat-header__title {
@@ -10454,6 +10456,13 @@
     overflow: hidden;
     text-overflow: ellipsis;
     padding: 0 7px;
+  }
+}
+
+@container chat-header (max-width: 440px) {
+  .chat-header__git,
+  .chat-header .open-in-app--header {
+    display: none;
   }
 }
 

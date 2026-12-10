@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { ChatHeaderBar } from '../src/features/chat/ChatHeaderBar.js';
 import { clearLocalAppsCacheForTest } from '../src/features/chat/OpenInAppButton.js';
+import { extractTodoSummaryFromRecords } from '../src/features/chat/todoSummary.js';
 import type {
   ChatSummary,
   ChatWorkspaceSummary,
@@ -208,5 +209,38 @@ describe('CHAT-POLISH-1 header contract', () => {
     expect(screen.queryByRole('button', { name: '工作区文件' })).not.toBeNull();
     rerender(<ChatHeaderBar {...props} rightRailVisible />);
     expect(screen.queryByRole('button', { name: '工作区文件' })).toBeNull();
+  });
+});
+
+
+describe('CHAT-POLISH-1 frontend todo tracker', () => {
+  it('correlates split tool input deltas and ignores terminal markdown override', () => {
+    const payload = JSON.stringify({
+      todos: [
+        { content: '读取配置', status: 'completed' },
+        { content: '实现导出', status: 'in_progress', activeForm: '正在实现导出' }
+      ]
+    });
+    const summary = extractTodoSummaryFromRecords(
+      [
+        { kind: 'tool.start', data: { toolCallId: 'todo-1', name: 'todowrite', input: '' } },
+        {
+          kind: 'tool.update',
+          data: { toolCallId: 'todo-1', inputDelta: payload.slice(0, 12) }
+        },
+        {
+          kind: 'tool.update',
+          data: { toolCallId: 'todo-1', inputDelta: payload.slice(12) }
+        }
+      ],
+      '2026-12-11T00:00:00.000Z'
+    );
+    expect(summary).toMatchObject({
+      total: 2,
+      completed: 1,
+      inProgress: 1,
+      activeText: '正在实现导出',
+      source: 'tool'
+    });
   });
 });

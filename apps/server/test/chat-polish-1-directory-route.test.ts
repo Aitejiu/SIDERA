@@ -117,6 +117,12 @@ describe('CHAT-POLISH-1 directory route', () => {
     });
     expect(invalid.statusCode).toBe(400);
     expect(invalid.json()).toMatchObject({ error: 'invalid_directory' });
+    const relative = await inject(workbench, 'POST', `/api/chats/${chat.chatId}/directory`, {
+      operationId: randomUUID(),
+      directory: '.'
+    });
+    expect(relative.statusCode).toBe(400);
+    expect(relative.json()).toMatchObject({ error: 'invalid_directory' });
 
     const unauthorized = await inject(
       workbench,

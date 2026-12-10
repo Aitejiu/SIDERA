@@ -2,7 +2,7 @@
 import '@testing-library/jest-dom/vitest';
 
 import { useState } from 'react';
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -940,6 +940,149 @@ describe('WBX-2 ChatWorkspace topbar, popover, stream, @ lazy crawl & unified ri
     });
     await waitFor(() =>
       expect(screen.getByRole('button', { name: '切换工作区目录' })).toHaveFocus()
+    );
+  });
+
+  it('closes the directory popover on an unchanged direct switch', async () => {
+    const user = userEvent.setup();
+    const chat = makeChat();
+    setupDefaultChatMocks(chat);
+    chatApiMock.setChatDirectory.mockResolvedValueOnce({
+      operationId: 'op-same',
+      chatId: chat.chatId,
+      status: 'accepted',
+      changed: false,
+      handoffArmed: false,
+      chat
+    });
+    render(
+      <ChatWorkspace
+        chat={chat}
+        role={BASE_ROLE}
+        roles={[BASE_ROLE]}
+        configs={[CODEX_CONFIG]}
+        runtimes={[CODEX_RUNTIME]}
+        resources={[SKILL_RESOURCE]}
+        onChatChanged={vi.fn()}
+        onArchive={vi.fn()}
+      />
+    );
+    await user.click(screen.getByRole('button', { name: '切换工作区目录' }));
+    const dialog = await screen.findByRole('dialog', { name: '选择工作区目录' });
+    const input = within(dialog).getByLabelText('自定义工作区绝对路径');
+    await user.type(input, chat.directory!);
+    await user.click(within(dialog).getByRole('button', { name: '切换目录' }));
+    await waitFor(() =>
+      expect(chatApiMock.setChatDirectory).toHaveBeenCalledWith(
+        chat.chatId,
+        expect.objectContaining({ directory: chat.directory })
+      )
+    );
+    expect(screen.queryByRole('dialog', { name: '选择工作区目录' })).toBeNull();
+  });
+
+  it('ignores a late directory receipt after switching to another chat', async () => {
+    const user = userEvent.setup();
+    const chatA = makeChat();
+    const chatB = makeChat({
+      chatId: '22222222-2222-4222-8222-222222222222',
+      title: '另一个会话',
+      directory: '/repo/other'
+    });
+    let resolveSwitch: ((receipt: unknown) => void) | undefined;
+    setupDefaultChatMocks(chatA);
+    chatApiMock.setChatDirectory.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveSwitch = resolve;
+        })
+    );
+    const onChatChanged = vi.fn();
+    const view = render(
+      <ChatWorkspace
+        chat={chatA}
+        role={BASE_ROLE}
+        roles={[BASE_ROLE]}
+        configs={[CODEX_CONFIG]}
+        runtimes={[CODEX_RUNTIME]}
+        resources={[SKILL_RESOURCE]}
+        onChatChanged={onChatChanged}
+        onArchive={vi.fn()}
+      />
+    );
+    await user.click(screen.getByRole('button', { name: '切换工作区目录' }));
+    const dialog = await screen.findByRole('dialog', { name: '选择工作区目录' });
+    await user.type(within(dialog).getByLabelText('自定义工作区绝对路径'), '/repo/next');
+    await user.click(within(dialog).getByRole('button', { name: '切换目录' }));
+    await waitFor(() => expect(chatApiMock.setChatDirectory).toHaveBeenCalledTimes(1));
+    setupDefaultChatMocks(chatB);
+    view.rerender(
+      <ChatWorkspace
+        chat={chatB}
+        role={BASE_ROLE}
+        roles={[BASE_ROLE]}
+        configs={[CODEX_CONFIG]}
+        runtimes={[CODEX_RUNTIME]}
+        resources={[SKILL_RESOURCE]}
+        onChatChanged={onChatChanged}
+        onArchive={vi.fn()}
+      />
+    );
+    await act(async () => {
+      resolveSwitch!({
+        operationId: 'op-late',
+        chatId: chatA.chatId,
+        status: 'accepted',
+        changed: true,
+        handoffArmed: false,
+        chat: { ...chatA, directory: '/repo/next', revision: chatA.revision + 1 }
+      });
+    });
+    await waitFor(() => {
+      expect(
+        onChatChanged.mock.calls.some(
+          ([changed]) => (changed as ChatSummary | undefined)?.directory === '/repo/next'
+        )
+      ).toBe(false);
+      expect(screen.queryByText(/切换工作区目录失败/)).toBeNull();
+    });
+    const trigger = screen.getByRole('button', { name: '切换工作区目录' });
+    expect(trigger).toBeEnabled();
+    await user.click(trigger);
+    const reopened = await screen.findByRole('dialog', { name: '选择工作区目录' });
+    await user.type(
+      within(reopened).getByLabelText('自定义工作区绝对路径'),
+      '/repo/other-next'
+    );
+    expect(within(reopened).getByRole('button', { name: '切换目录' })).toBeEnabled();
+  });
+
+  it('toggles the merged Git capsule drawer closed on a second click', async () => {
+    const user = userEvent.setup();
+    const chat = makeChat();
+    setupDefaultChatMocks(chat);
+    render(
+      <ChatWorkspace
+        chat={chat}
+        role={BASE_ROLE}
+        roles={[BASE_ROLE]}
+        configs={[CODEX_CONFIG]}
+        runtimes={[CODEX_RUNTIME]}
+        resources={[SKILL_RESOURCE]}
+        onChatChanged={vi.fn()}
+        onArchive={vi.fn()}
+      />
+    );
+    const trigger = await screen.findByRole('button', { name: '变更对比' });
+    await user.click(trigger);
+    expect(
+      await screen.findByRole('complementary', { name: '工作区文件与 Git 变更' })
+    ).toBeVisible();
+    await user.click(screen.getByRole('button', { name: '变更对比' }));
+    await waitFor(() =>
+      expect(
+        screen.queryByRole('complementary', { name: '工作区文件与 Git 变更' })
+      ).toBeNull()
     );
   });
 
