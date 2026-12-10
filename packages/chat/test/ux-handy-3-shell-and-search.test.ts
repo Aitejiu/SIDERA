@@ -306,6 +306,29 @@ describe('UX-HANDY-3 shell commands and global search', () => {
     expect(exitHits.map((hit) => hit.chatId)).toEqual([older.chatId]);
   });
 
+  it('keeps a tail keyword visible in the centered search snippet', async () => {
+    const { db, service } = setup();
+    const chat = await service.create({ roleId: ROLE_ID, title: 'Snippet' });
+    const token = 'E2E_R3_MARK_TOKEN_9912';
+    const text = `这是一段较长的中文讨论上下文用于核验搜索摘要窗口不会把尾部关键字挤出省略号：${token}`;
+    db.prepare(
+      `INSERT INTO chat_inputs
+       (input_id, chat_id, kind, text, status, queue_order, revision, request_hash, created_at, updated_at)
+       VALUES (?, ?, 'message', ?, 'succeeded', 1, 1, 'hash', ?, ?)`
+    ).run(
+      randomUUID(),
+      chat.chatId,
+      text,
+      '2026-12-10T00:00:00.000Z',
+      '2026-12-10T00:00:00.000Z'
+    );
+    const [hit] = await service.search({ query: token });
+    expect(hit).toBeDefined();
+    expect(hit!.snippet.startsWith('…')).toBe(true);
+    expect(hit!.snippet).toContain(token);
+    expect(hit!.snippet.indexOf(token)).toBeLessThanOrEqual(14);
+  });
+
   it('keeps W11-E1 /help and /status local commands unchanged', async () => {
     const { service } = setup();
     const chat = await service.create({ roleId: ROLE_ID, title: 'Local' });

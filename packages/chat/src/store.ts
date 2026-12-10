@@ -3057,13 +3057,17 @@ export class ChatStore {
       if (seen.has(row.chat_id)) continue;
       const text = this.#searchText(row.source, row.record_kind, row.text);
       if (text === null) continue;
-      const index = text.toLocaleLowerCase().indexOf(trimmed.toLocaleLowerCase());
+      const normalized = text.replace(/\s+/g, ' ').trim();
+      const index = normalized
+        .toLocaleLowerCase()
+        .indexOf(trimmed.toLocaleLowerCase());
       if (index < 0) continue;
-      const start = Math.max(
-        0,
-        Math.min(index - 20, Math.max(0, text.length - 80))
-      );
-      const snippet = text.slice(start, start + 80).replace(/\s+/g, ' ').trim();
+      const start = Math.max(0, index - 12);
+      const end = Math.min(normalized.length, start + 68);
+      const slice = normalized.slice(start, end).trim();
+      const snippet = `${start > 0 ? '…' : ''}${slice}${
+        end < normalized.length ? '…' : ''
+      }`;
       seen.add(row.chat_id);
       hits.push({ chatId: row.chat_id, snippet });
       if (hits.length >= limit) break;
