@@ -1332,7 +1332,11 @@ describe('W10 D1 draft recovery boundaries', () => {
     ] as const) {
       data.inputs = [{ ...base, status }];
       renderWorkspace();
-      expect(screen.getByText(label)).toBeVisible();
+      if (status === 'succeeded') {
+        expect(screen.getByText(/工作区已切换至/)).toBeVisible();
+      } else {
+        expect(screen.getByText(label)).toBeVisible();
+      }
       cleanup();
     }
     data.inputs = [];

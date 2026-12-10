@@ -61,6 +61,7 @@ const chatApiMock = vi.hoisted(() => ({
   getRecords: vi.fn(),
   getProjectContext: vi.fn(),
   getDirectorySuggestions: vi.fn(),
+  setChatDirectory: vi.fn(),
   getExecution: vi.fn(),
   getResource: vi.fn(),
   getSkillPackage: vi.fn(),
@@ -328,6 +329,16 @@ function setupDefaultChatMocks(chat: ChatSummary) {
       }
     ]
   });
+  chatApiMock.setChatDirectory.mockImplementation(
+    async (chatId: string, input: { readonly operationId: string; readonly directory: string }) => ({
+      operationId: input.operationId,
+      chatId,
+      status: 'accepted',
+      changed: true,
+      handoffArmed: false,
+      chat: { ...chat, directory: input.directory, revision: chat.revision + 1 }
+    })
+  );
   chatApiMock.getResource.mockResolvedValue(SKILL_RESOURCE);
   chatApiMock.getSkillPackage.mockResolvedValue({
     manifest: {
@@ -882,7 +893,7 @@ describe('WBX-2 ChatWorkspace topbar, popover, stream, @ lazy crawl & unified ri
     expect(within(footer as HTMLElement).getByRole('button', { name: '本轮快照差异' })).toBeVisible();
 
     // Git pill clickable -> opens right dock directly on Git 变更 tab
-    const gitDirtyBtn = await screen.findByRole('button', { name: '3 项变更' });
+    const gitDirtyBtn = await screen.findByRole('button', { name: '变更对比' });
     await user.click(gitDirtyBtn);
     const drawer = await screen.findByRole('complementary', { name: '工作区文件与 Git 变更' });
     expect(within(drawer).getByRole('tab', { name: /Git 变更/ })).toHaveAttribute('aria-selected', 'true');
@@ -920,16 +931,16 @@ describe('WBX-2 ChatWorkspace topbar, popover, stream, @ lazy crawl & unified ri
     await user.type(customInput, '/repo/custom');
     await user.click(screen.getByRole('button', { name: '切换目录' }));
     await waitFor(() => {
-      expect(chatApiMock.submitInput).toHaveBeenCalledWith(
+      expect(chatApiMock.setChatDirectory).toHaveBeenCalledWith(
         CHAT_ID_1,
-        expect.objectContaining({
-          kind: 'directory_command',
-          text: '/cd /repo/custom'
-        })
+        expect.objectContaining({ directory: '/repo/custom' })
       );
+      expect(chatApiMock.submitInput).not.toHaveBeenCalled();
       expect(screen.queryByRole('dialog', { name: '选择工作区目录' })).toBeNull();
     });
-    expect(document.activeElement).toBe(dirTrigger);
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: '切换工作区目录' })).toHaveFocus()
+    );
   });
 
   it('triggers lazy @ workspace tree crawl excluding ignoredOrHeavy dirs and renders welcome guides when empty', async () => {
@@ -1008,7 +1019,9 @@ describe('WBX-2 ChatWorkspace topbar, popover, stream, @ lazy crawl & unified ri
 
     render(<App />);
 
-    const workspaceToggle = await screen.findByRole('button', { name: '工作区文件' });
+    const workspaceToggle =
+      screen.queryByRole('button', { name: '工作区文件' }) ??
+      (await screen.findByRole('button', { name: '打开工作区文件面板' }));
     await user.click(workspaceToggle);
     const drawer = await screen.findByRole('complementary', { name: '工作区文件与 Git 变更' });
 
@@ -1436,7 +1449,9 @@ describe('WBX-2 R2 blocker closures (WBX2-R1-01..05, U1, U2)', () => {
 
     render(<App />);
 
-    const workspaceToggle = await screen.findByRole('button', { name: '工作区文件' });
+    const workspaceToggle =
+      screen.queryByRole('button', { name: '工作区文件' }) ??
+      (await screen.findByRole('button', { name: '打开工作区文件面板' }));
     await user.click(workspaceToggle);
     const drawer = await screen.findByRole('complementary', { name: '工作区文件与 Git 变更' });
     expect(within(drawer).getByRole('tab', { name: '文件' })).toBeVisible();
@@ -1446,7 +1461,10 @@ describe('WBX-2 R2 blocker closures (WBX2-R1-01..05, U1, U2)', () => {
     ).toBeNull();
 
     await user.click(within(drawer).getByRole('button', { name: '收起工作区面板' }));
-    await user.click(workspaceToggle);
+    await user.click(
+      screen.queryByRole('button', { name: '工作区文件' }) ??
+        screen.getByRole('button', { name: '打开工作区文件面板' })
+    );
     const reopenedDrawer = await screen.findByRole('complementary', {
       name: '工作区文件与 Git 变更'
     });
@@ -1512,13 +1530,11 @@ describe('WBX-2 R2 blocker closures (WBX2-R1-01..05, U1, U2)', () => {
     await user.click(within(dialog).getByRole('button', { name: /sideline-repo/ }));
 
     await waitFor(() => {
-      expect(chatApiMock.submitInput).toHaveBeenCalledWith(
+      expect(chatApiMock.setChatDirectory).toHaveBeenCalledWith(
         CHAT_ID_LEGACY,
-        expect.objectContaining({
-          kind: 'directory_command',
-          text: '/cd /repo/other'
-        })
+        expect.objectContaining({ directory: '/repo/other' })
       );
+      expect(chatApiMock.submitInput).not.toHaveBeenCalled();
       expect(screen.queryByRole('dialog', { name: '选择工作区目录' })).toBeNull();
     });
     // Legacy draft without editId MUST NOT be wiped!
@@ -1562,7 +1578,9 @@ describe('WBX-2 R2 blocker closures (WBX2-R1-01..05, U1, U2)', () => {
     await screen.findByRole('dialog', { name: '选择工作区目录' });
     screen.getByLabelText('自定义工作区绝对路径').focus();
 
-    const filesTrigger = screen.getByRole('button', { name: '工作区文件' });
+    const filesTrigger =
+      screen.queryByRole('button', { name: '工作区文件' }) ??
+      screen.getByRole('button', { name: '打开工作区文件面板' });
     filesTrigger.focus();
     fireEvent(filesTrigger, new PointerEvent('pointerdown', { bubbles: true }));
     expect(screen.queryByRole('dialog', { name: '选择工作区目录' })).toBeNull();
@@ -1732,7 +1750,7 @@ describe('WBX-2 R3 final blocker closures (WBX2-R2-01, WBX2-R2-02)', () => {
     expect(screen.queryByRole('option', { name: /app-fresh-tree-only\.ts/ })).toBeNull();
 
     // Open Git tab in drawer so Refresh button is mounted without drawer file-tree crawling root
-    fireEvent.click(screen.getByRole('button', { name: '3 项变更' }));
+    fireEvent.click(screen.getByRole('button', { name: '变更对比' }));
     const drawer = await screen.findByRole('complementary', { name: '工作区文件与 Git 变更' });
 
     // Turn settles (running: true -> false): must refresh summary, MUST NOT reset/retry @ index

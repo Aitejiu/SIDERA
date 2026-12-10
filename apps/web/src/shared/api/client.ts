@@ -17,6 +17,7 @@ import type {
   ChatRecordsPage,
   ChatRoleSwitchReceipt,
   ChatSearchHit,
+  ChatSetDirectoryReceipt,
   ChatShellCommandReceipt,
   ChatSummary,
   ChatTurnSnapshot,
@@ -521,6 +522,13 @@ export const chatApi = {
       readonly roleId: string;
     }
   ) => requestRoleSwitch(`/api/chats/${chatId}/role`, input),
+  setChatDirectory: (
+    chatId: string,
+    input: { readonly operationId: string; readonly directory: string }
+  ) =>
+    request<ChatSetDirectoryReceipt>(`/api/chats/${chatId}/directory`, {
+      method: 'POST'
+    }, input),
   restartContext: (chatId: string, input: ChatContextRestartRequest) =>
     requestContextRestart(`/api/chats/${chatId}/context-restart`, input),
   listInputs: (chatId: string, afterOrder = 0, limit = 200, signal?: AbortSignal) =>

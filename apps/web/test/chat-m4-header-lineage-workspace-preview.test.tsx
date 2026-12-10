@@ -627,7 +627,9 @@ describe('CHAT-M4 header lineage', () => {
   it('shows the project or daily-chat crumb, navigates to the parent, and renames inline with IME guard', async () => {
     const user = userEvent.setup();
     const { container, onOpenChat } = renderWorkspace();
-    expect(screen.getByText('m4', { selector: '.chat-header__project' })).toBeVisible();
+    expect(
+      screen.getByRole('button', { name: '切换工作区目录' })
+    ).toHaveTextContent('m4');
     await user.click(screen.getByRole('button', { name: '返回父会话 主协调会话' }));
     expect(onOpenChat).toHaveBeenCalledWith(PARENT_ID);
 
@@ -656,7 +658,9 @@ describe('CHAT-M4 header lineage', () => {
     cleanup();
     setupDefaultMocks(makeChat({ chatId: UNBOUND_ID, title: '日常问答', directory: undefined, parentChatId: undefined }));
     renderWorkspace(makeChat({ chatId: UNBOUND_ID, title: '日常问答', directory: undefined, parentChatId: undefined }), { chats: [makeChat({ chatId: UNBOUND_ID, title: '日常问答', directory: undefined, parentChatId: undefined })] });
-    expect(screen.getAllByText('日常对话').length).toBeGreaterThan(0);
+    expect(
+      screen.getByRole('button', { name: '切换工作区目录' })
+    ).toHaveTextContent('选择目录…');
   });
 
   it('lists subtasks with running state and worktree branch, renames inline, jumps, and closes on Escape', async () => {
@@ -874,8 +878,7 @@ describe('CHAT-M4 header lineage', () => {
   it('pins and exports the whole conversation as clean Markdown from the chat menu', async () => {
     const user = userEvent.setup();
     const { onChatChanged } = renderWorkspace();
-    await user.click(screen.getByRole('button', { name: '聊天菜单' }));
-    await user.click(screen.getByRole('menuitem', { name: '置顶对话' }));
+    await user.click(screen.getByRole('button', { name: '置顶对话' }));
     await waitFor(() => expect(chatApiMock.pinChat).toHaveBeenCalledWith(CHAT_ID, true));
 
     const blobs: string[] = [];
@@ -911,8 +914,7 @@ describe('CHAT-M4 header lineage', () => {
     cleanup();
     setupDefaultMocks(makeChat({ pinnedAt: '2026-12-08T01:00:00.000Z' }));
     renderWorkspace(makeChat({ pinnedAt: '2026-12-08T01:00:00.000Z' }));
-    await user.click(screen.getByRole('button', { name: '聊天菜单' }));
-    expect(screen.getByRole('menuitem', { name: '取消置顶' })).toBeVisible();
+    expect(screen.getByRole('button', { name: '取消置顶对话' })).toBeVisible();
   });
 
   it('remembers the preferred app, opens it from the primary button and closes the menu on Escape', async () => {
@@ -982,7 +984,10 @@ describe('CHAT-M4 workspace drawer and preview', () => {
       rightPanelWidth: 324,
       onRightPanelWidthChange: onWidth
     });
-    await user.click(screen.getByRole('button', { name: '工作区文件' }));
+    await user.click(
+      screen.queryByRole('button', { name: '工作区文件' }) ??
+        screen.getByRole('button', { name: '打开工作区文件面板' })
+    );
     await user.click(await screen.findByRole('button', { name: '加宽检视' }));
     expect(onWidth).toHaveBeenCalledWith(640);
     first.unmount();
@@ -991,7 +996,10 @@ describe('CHAT-M4 workspace drawer and preview', () => {
       rightPanelWidth: 640,
       onRightPanelWidthChange: onWidth
     });
-    await user.click(screen.getByRole('button', { name: '工作区文件' }));
+    await user.click(
+      screen.queryByRole('button', { name: '工作区文件' }) ??
+        screen.getByRole('button', { name: '打开工作区文件面板' })
+    );
     const restore = await screen.findByRole('button', { name: '恢复标准宽' });
     expect(restore).toHaveAttribute('aria-pressed', 'true');
     await user.click(restore);
@@ -1006,7 +1014,10 @@ describe('CHAT-M4 workspace drawer and preview', () => {
       rightPanelMaxWidth: 452,
       onRightPanelWidthChange: onWidth
     });
-    await user.click(screen.getByRole('button', { name: '工作区文件' }));
+    await user.click(
+      screen.queryByRole('button', { name: '工作区文件' }) ??
+        screen.getByRole('button', { name: '打开工作区文件面板' })
+    );
     await user.click(await screen.findByRole('button', { name: '加宽检视' }));
     expect(onWidth).toHaveBeenCalledWith(452);
     first.unmount();
@@ -1016,7 +1027,10 @@ describe('CHAT-M4 workspace drawer and preview', () => {
       rightPanelMaxWidth: 452,
       onRightPanelWidthChange: onWidth
     });
-    await user.click(screen.getByRole('button', { name: '工作区文件' }));
+    await user.click(
+      screen.queryByRole('button', { name: '工作区文件' }) ??
+        screen.getByRole('button', { name: '打开工作区文件面板' })
+    );
     const restore = await screen.findByRole('button', { name: '恢复标准宽' });
     expect(restore).toHaveAttribute('aria-pressed', 'true');
     await user.click(restore);
@@ -1028,14 +1042,20 @@ describe('CHAT-M4 workspace drawer and preview', () => {
       rightPanelMaxWidth: 324,
       onRightPanelWidthChange: vi.fn()
     });
-    await user.click(screen.getByRole('button', { name: '工作区文件' }));
+    await user.click(
+      screen.queryByRole('button', { name: '工作区文件' }) ??
+        screen.getByRole('button', { name: '打开工作区文件面板' })
+    );
     expect(await screen.findByRole('button', { name: '加宽检视' })).toBeDisabled();
   });
 
   it('opens previews from tree and Git rows but never for deleted files', async () => {
     const user = userEvent.setup();
     renderWorkspace();
-    await user.click(screen.getByRole('button', { name: '工作区文件' }));
+    await user.click(
+      screen.queryByRole('button', { name: '工作区文件' }) ??
+        screen.getByRole('button', { name: '打开工作区文件面板' })
+    );
     const drawer = await screen.findByRole('complementary', { name: '工作区文件与 Git 变更' });
     const fileButton = await within(drawer).findByRole('button', { name: 'app.ts' });
     await user.click(fileButton);

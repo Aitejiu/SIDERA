@@ -120,7 +120,9 @@ function permissionMode(
 
 export function chatErrorStatus(error: ChatModuleError): number {
   if (error.reasonCode === 'attachment_too_large') return 413;
-  if (error.reasonCode === 'workspace_unauthorized') return 403;
+  if (error.reasonCode === 'workspace_unauthorized' || error.reasonCode === 'project_not_authorized') {
+    return 403;
+  }
   switch (error.code) {
     case 'chat_not_found':
     case 'input_not_found':
@@ -300,6 +302,20 @@ export function registerChatRoutes(app: FastifyInstance, chat: ChatModule): void
   };
   app.post('/api/chats/:chatId/role', switchRoleHandler);
   app.post('/api/chats/:chatId/switch-role', switchRoleHandler);
+
+  app.post('/api/chats/:chatId/directory', async (request) => {
+    const body = bodyObject(request.body);
+    assertKeys(body, ['operationId', 'directory']);
+    return {
+      data: await service.setDirectory(
+        string((request.params as { chatId?: string }).chatId, 'chatId'),
+        {
+          operationId: uuid(body.operationId, 'operationId'),
+          directory: string(body.directory, 'directory')
+        }
+      )
+    };
+  });
 
   app.post('/api/chats/:chatId/context-restart', async (request) => {
     const body = bodyObject(request.body);

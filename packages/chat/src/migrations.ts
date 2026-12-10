@@ -179,5 +179,9 @@ export const chatMigrations: readonly ModuleMigration[] = [
       `ALTER TABLE chat_chats ADD COLUMN pinned_at TEXT NULL;`,
       `CREATE INDEX IF NOT EXISTS idx_chat_chats_parent ON chat_chats (parent_chat_id);`
     ]
+  },
+  {
+    id: '0011-chat-todo-summary',
+    statements: [`ALTER TABLE chat_chats ADD COLUMN todo_summary_json TEXT NULL;`]
   }
 ];

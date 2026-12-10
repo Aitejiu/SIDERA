@@ -845,6 +845,65 @@ export function placeShellCommands(
   return anchorInterstitialEntries(turns, records, chatId, shellCommandEntries(records, chatId));
 }
 
+export interface DirectoryChangedEntry {
+  readonly sequence: number;
+  readonly createdAt: string;
+  readonly fromDirectory: string | null;
+  readonly toDirectory: string;
+  readonly handoffArmed: boolean;
+}
+
+export function directoryChangedEntries(
+  records: readonly ChatRecord[],
+  chatId: string
+): readonly DirectoryChangedEntry[] {
+  const bySequence = new Map<number, DirectoryChangedEntry>();
+  for (const record of records) {
+    if (
+      record.chatId !== chatId ||
+      record.kind !== 'directory.changed' ||
+      record.executionId !== undefined ||
+      record.runtimeSequence !== undefined
+    ) {
+      continue;
+    }
+    const data = recordData(record);
+    if (data.source !== 'ui_direct' || data.inputId !== undefined) continue;
+    const toDirectory = text(data.toDirectory);
+    if (toDirectory === '') continue;
+    const fromDirectory =
+      typeof data.fromDirectory === 'string' && data.fromDirectory !== ''
+        ? data.fromDirectory
+        : null;
+    bySequence.set(record.sequence, {
+      sequence: record.sequence,
+      createdAt: record.createdAt,
+      fromDirectory,
+      toDirectory,
+      handoffArmed: data.handoffArmed === true
+    });
+  }
+  return [...bySequence.values()].sort((left, right) => left.sequence - right.sequence);
+}
+
+export interface DirectoryChangedPlacement {
+  readonly beforeInput: ReadonlyMap<string, readonly DirectoryChangedEntry[]>;
+  readonly trailing: readonly DirectoryChangedEntry[];
+}
+
+export function placeDirectoryChanged(
+  turns: readonly ChatTurn[],
+  records: readonly ChatRecord[],
+  chatId: string
+): DirectoryChangedPlacement {
+  return anchorInterstitialEntries(
+    turns,
+    records,
+    chatId,
+    directoryChangedEntries(records, chatId)
+  );
+}
+
 function byRuntimeOrder(left: ChatRecord, right: ChatRecord): number {
   const leftSequence = left.runtimeSequence ?? left.sequence;
   const rightSequence = right.runtimeSequence ?? right.sequence;

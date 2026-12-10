@@ -226,8 +226,7 @@ function Harness() {
 }
 
 async function openPicker() {
-  fireEvent.click(screen.getByRole('button', { name: '聊天菜单' }));
-  fireEvent.click(screen.getByRole('menuitem', { name: '更换智能体' }));
+  fireEvent.click(screen.getByRole('button', { name: '切换智能体' }));
   await waitFor(() =>
     expect(screen.getByRole('dialog', { name: '更换智能体' })).toBeVisible()
   );
@@ -376,8 +375,7 @@ describe('first-turn role switch', () => {
     expect(screen.getAllByText('角色 A').length).toBeGreaterThan(0);
     expect(screen.getByRole('button', { name: '发送消息' })).toBeDisabled();
     expect(screen.getByRole('button', { name: '模型与思考设置' })).toBeDisabled();
-    fireEvent.click(screen.getByRole('button', { name: '聊天菜单' }));
-    expect(screen.getByRole('menuitem', { name: '更换智能体' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: '切换智能体' })).toBeDisabled();
     fireEvent.keyDown(document, { key: 'Escape' });
 
     currentChat = chatB;
@@ -886,7 +884,7 @@ describe('first-turn role switch', () => {
 
   it('closes with Escape and returns focus to the chat menu trigger', async () => {
     render(<Harness />);
-    const trigger = screen.getByRole('button', { name: '聊天菜单' });
+    const trigger = screen.getByRole('button', { name: '切换智能体' });
     trigger.focus();
     await openPicker();
     expect(screen.getByRole('dialog', { name: '更换智能体' })).toBeVisible();
@@ -904,10 +902,9 @@ describe('first-turn role switch', () => {
     const gate = deferredGetChat();
     render(<Harness />);
     await waitFor(() => expect(screen.getByRole('textbox')).toBeVisible());
-    const trigger = screen.getByRole('button', { name: '聊天菜单' });
+    const trigger = screen.getByRole('button', { name: '切换智能体' });
     trigger.focus();
     fireEvent.click(trigger);
-    fireEvent.click(screen.getByRole('menuitem', { name: '更换智能体' }));
     await waitFor(() => expect(gate.gates.length).toBe(1));
     fireEvent.keyDown(document, { key: 'Escape' });
     await waitFor(() => expect(trigger).toHaveFocus());
@@ -920,8 +917,7 @@ describe('first-turn role switch', () => {
     const gate = deferredGetChat();
     render(<Harness />);
     await waitFor(() => expect(screen.getByRole('textbox')).toBeVisible());
-    fireEvent.click(screen.getByRole('button', { name: '聊天菜单' }));
-    fireEvent.click(screen.getByRole('menuitem', { name: '更换智能体' }));
+    fireEvent.click(screen.getByRole('button', { name: '切换智能体' }));
     await waitFor(() => expect(gate.gates.length).toBe(1));
     fireEvent.click(screen.getByRole('button', { name: '模型与思考设置' }));
     await waitFor(() =>
@@ -938,8 +934,7 @@ describe('first-turn role switch', () => {
     const gate = deferredGetChat();
     render(<Harness />);
     await waitFor(() => expect(screen.getByRole('textbox')).toBeVisible());
-    fireEvent.click(screen.getByRole('button', { name: '聊天菜单' }));
-    fireEvent.click(screen.getByRole('menuitem', { name: '更换智能体' }));
+    fireEvent.click(screen.getByRole('button', { name: '切换智能体' }));
     await waitFor(() => expect(gate.gates.length).toBe(1));
     const box = screen.getByRole('textbox', { name: '给 角色 A 发消息' });
     box.focus();

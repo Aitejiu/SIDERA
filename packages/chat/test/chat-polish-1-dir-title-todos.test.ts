@@ -1,0 +1,360 @@
+import { randomUUID } from 'node:crypto';
+import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+import Database from 'better-sqlite3';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+
+import {
+  ChatModuleError,
+  chatMigrations,
+  createChatModule,
+  deriveAutoChatTitle,
+  extractMarkdownTodoSummary,
+  extractTodoSummaryFromToolEvent,
+  type ChatCatalogPort,
+  type ChatDatabase,
+  type ChatModule,
+  type ChatRuntimePort
+} from '../src/index.js';
+
+const ROLE_ID = '11111111-1111-4111-8111-111111111111';
+const RUNTIME_ID = '22222222-2222-4222-8222-222222222222';
+
+const tempDirs: string[] = [];
+const dbs: Database.Database[] = [];
+const modules: ChatModule[] = [];
+
+afterEach(async () => {
+  while (modules.length > 0) await modules.pop()!.close().catch(() => undefined);
+  while (dbs.length > 0) dbs.pop()!.close();
+  while (tempDirs.length > 0) rmSync(tempDirs.pop()!, { recursive: true, force: true });
+});
+
+function setup(options: {
+  readonly move?: ChatRuntimePort['moveSessionForAttempt'];
+  readonly roleName?: string;
+} = {}): {
+  db: Database.Database;
+  service: ChatModule['service'];
+  root: string;
+  move: ReturnType<typeof vi.fn>;
+} {
+  const root = realpathSync(mkdtempSync(path.join(os.tmpdir(), 'sidera-chat-polish-')));
+  tempDirs.push(root);
+  const db = new Database(':memory:');
+  dbs.push(db);
+  db.pragma('foreign_keys = ON');
+  for (const migration of chatMigrations) {
+    for (const statement of migration.statements) db.exec(statement);
+  }
+  const catalog: ChatCatalogPort = {
+    async getRole(reference) {
+      return {
+        roleId: reference.roleId,
+        name: options.roleName ?? 'manger',
+        description: '',
+        instructions: '',
+        revision: 1,
+        createdAt: '2026-12-11T00:00:00.000Z',
+        updatedAt: '2026-12-11T00:00:00.000Z',
+        archived: false,
+        resources: [],
+        missing: [],
+        runnable: true
+      };
+    },
+    async resolveExecution() {
+      throw new Error('resolveExecution is not used in these tests');
+    }
+  };
+  const move = vi.fn(options.move ?? (async () => ({
+    status: 'refused' as const,
+    reasonCode: 'oar_resume_cwd_unsupported'
+  })));
+  const runtime = { moveSessionForAttempt: move } as unknown as ChatRuntimePort;
+  const module = createChatModule({
+    database: db as unknown as ChatDatabase,
+    catalog,
+    runtime,
+    defaultWorkspaceDirectory: root,
+    projectRoots: [root],
+    pollIntervalMs: 60_000
+  });
+  modules.push(module);
+  return { db, service: module.service, root, move };
+}
+
+function dir(root: string, name: string): string {
+  return realpathSync(mkdtempSync(path.join(root, name)));
+}
+
+function nativeSession(db: Database.Database, chatId: string, settings?: unknown): void {
+  db.prepare(
+    'UPDATE chat_chats SET native_session_ref_json = ?, settings_json = ? WHERE chat_id = ?'
+  ).run(
+    JSON.stringify({ runtimeId: RUNTIME_ID, sessionId: 'native-session-1' }),
+    JSON.stringify(settings ?? {}),
+    chatId
+  );
+}
+
+describe('CHAT-POLISH-1 setDirectory', () => {
+  it('updates an unbound chat directly and writes no /cd input', async () => {
+    const { db, service, root } = setup();
+    const from = dir(root, 'from-');
+    const to = dir(root, 'to-');
+    const chat = await service.create({ roleId: ROLE_ID, title: 'Direct', directory: from });
+    const before = await service.read(chat.chatId);
+    const receipt = await service.setDirectory(chat.chatId, {
+      operationId: randomUUID(),
+      directory: to
+    });
+    expect(receipt.status).toBe('accepted');
+    expect(receipt.changed).toBe(true);
+    expect(receipt.handoffArmed).toBe(false);
+    expect(receipt.chat.directory).toBe(to);
+    expect(receipt.chat.revision).toBe(before.revision + 1);
+    const inputs = db.prepare('SELECT COUNT(*) AS count FROM chat_inputs WHERE chat_id = ?').get(chat.chatId) as { count: number };
+    expect(inputs.count).toBe(0);
+    const record = db.prepare(
+      "SELECT kind, data_json FROM chat_records WHERE chat_id = ? AND kind = 'directory.changed'"
+    ).get(chat.chatId) as { kind: string; data_json: string };
+    expect(JSON.parse(record.data_json)).toMatchObject({
+      toDirectory: to,
+      source: 'ui_direct',
+      handoffArmed: false
+    });
+    const control = db.prepare(
+      "SELECT kind, status FROM chat_controls WHERE chat_id = ? AND kind = 'set_directory'"
+    ).get(chat.chatId) as { kind: string; status: string };
+    expect(control).toEqual({ kind: 'set_directory', status: 'completed' });
+  });
+
+  it('is idempotent for the same operation and does not touch revision twice', async () => {
+    const { service, root } = setup();
+    const from = dir(root, 'from-');
+    const to = dir(root, 'to-');
+    const chat = await service.create({ roleId: ROLE_ID, title: 'Idem', directory: from });
+    const operationId = randomUUID();
+    const first = await service.setDirectory(chat.chatId, { operationId, directory: to });
+    const second = await service.setDirectory(chat.chatId, { operationId, directory: to });
+    expect(first.status).toBe('accepted');
+    expect(second.status).toBe('duplicate');
+    expect(second.chat.revision).toBe(first.chat.revision);
+  });
+
+  it('returns changed=false without bumping revision for the current directory', async () => {
+    const { db, service, root } = setup();
+    const from = dir(root, 'from-');
+    const chat = await service.create({ roleId: ROLE_ID, title: 'Same', directory: from });
+    const before = await service.read(chat.chatId);
+    const receipt = await service.setDirectory(chat.chatId, {
+      operationId: randomUUID(),
+      directory: from
+    });
+    expect(receipt.changed).toBe(false);
+    expect(receipt.chat.revision).toBe(before.revision);
+    const count = db.prepare(
+      "SELECT COUNT(*) AS count FROM chat_records WHERE chat_id = ? AND kind = 'directory.changed'"
+    ).get(chat.chatId) as { count: number };
+    expect(count.count).toBe(0);
+  });
+
+  it('arms a directory_switched handoff when native move is refused and preserves overrides', async () => {
+    const { db, service, root, move } = setup();
+    const from = dir(root, 'from-');
+    const to = dir(root, 'to-');
+    const chat = await service.create({ roleId: ROLE_ID, title: 'Handoff', directory: from });
+    nativeSession(db, chat.chatId, {
+      model: { providerId: 'fixture', modelId: 'fixture-model' },
+      thinking: { variant: 'high' },
+      permissionMode: 'plan'
+    });
+    const receipt = await service.setDirectory(chat.chatId, {
+      operationId: randomUUID(),
+      directory: to
+    });
+    expect(move).toHaveBeenCalledTimes(1);
+    expect(receipt.handoffArmed).toBe(true);
+    expect(receipt.chat.directory).toBe(to);
+    expect(receipt.chat.nativeSessionRef).toBeUndefined();
+    expect(receipt.chat.settings).toMatchObject({
+      model: { providerId: 'fixture', modelId: 'fixture-model' },
+      thinking: { variant: 'high' },
+      permissionMode: 'plan'
+    });
+    const row = db.prepare(
+      'SELECT pending_handoff_json FROM chat_chats WHERE chat_id = ?'
+    ).get(chat.chatId) as { pending_handoff_json: string };
+    expect(JSON.parse(row.pending_handoff_json)).toMatchObject({
+      reason: 'directory_switched',
+      fromRuntimeId: RUNTIME_ID
+    });
+  });
+
+  it('updates the native reference after a confirmed move', async () => {
+    const { db, service, root } = setup({
+      move: async (_reference, directory) => ({
+        status: 'confirmed',
+        runtimeId: RUNTIME_ID,
+        sessionId: 'native-session-2',
+        directory
+      })
+    });
+    const from = dir(root, 'from-');
+    const to = dir(root, 'to-');
+    const chat = await service.create({ roleId: ROLE_ID, title: 'Move', directory: from });
+    nativeSession(db, chat.chatId);
+    const receipt = await service.setDirectory(chat.chatId, {
+      operationId: randomUUID(),
+      directory: to
+    });
+    expect(receipt.handoffArmed).toBe(false);
+    expect(receipt.chat.nativeSessionRef).toEqual({
+      runtimeId: RUNTIME_ID,
+      sessionId: 'native-session-2'
+    });
+  });
+
+  it('rejects unauthorized, invalid, archived and busy chats', async () => {
+    const { db, service, root } = setup();
+    const workspace = dir(root, 'workspace-');
+    const outside = realpathSync(mkdtempSync(path.join(os.tmpdir(), 'sidera-chat-outside-')));
+    tempDirs.push(outside);
+    const chat = await service.create({ roleId: ROLE_ID, title: 'Guards', directory: workspace });
+    await expect(
+      service.setDirectory(chat.chatId, { operationId: randomUUID(), directory: outside })
+    ).rejects.toMatchObject({ reasonCode: 'project_not_authorized' });
+    await expect(
+      service.setDirectory(chat.chatId, { operationId: randomUUID(), directory: '/does/not/exist' })
+    ).rejects.toMatchObject({ reasonCode: 'invalid_directory' });
+    db.prepare(
+      `INSERT INTO chat_inputs
+       (input_id, chat_id, kind, text, status, queue_order, revision, request_hash, created_at, updated_at)
+       VALUES (?, ?, 'message', 'pending', 'pending', 1, 1, 'hash', ?, ?)`
+    ).run(randomUUID(), chat.chatId, '2026-12-11T00:00:00.000Z', '2026-12-11T00:00:00.000Z');
+    await expect(
+      service.setDirectory(chat.chatId, { operationId: randomUUID(), directory: dir(root, 'next-') })
+    ).rejects.toMatchObject({ code: 'chat_busy' });
+    db.prepare("UPDATE chat_chats SET status = 'archived' WHERE chat_id = ?").run(chat.chatId);
+    await expect(
+      service.setDirectory(chat.chatId, { operationId: randomUUID(), directory: workspace })
+    ).rejects.toMatchObject({ code: 'chat_archived' });
+  });
+});
+
+describe('CHAT-POLISH-1 auto title', () => {
+  it('derives the first-message title from role placeholder and never overwrites custom titles', async () => {
+    const { service } = setup({ roleName: 'manger' });
+    const derived = await service.create({ roleId: ROLE_ID, directory: undefined });
+    expect(derived.title).toBe('manger');
+    await service.submit(derived.chatId, {
+      inputId: randomUUID(),
+      kind: 'message',
+      text: '[Skill: review] 帮我修复登录流程并补充测试。'
+    });
+    expect((await service.read(derived.chatId)).title).toBe('帮我修复登录流程并补充测试');
+
+    const custom = await service.create({ roleId: ROLE_ID, title: '我的自定义任务' });
+    await service.submit(custom.chatId, {
+      inputId: randomUUID(),
+      kind: 'message',
+      text: '另一个任务'
+    });
+    expect((await service.read(custom.chatId)).title).toBe('我的自定义任务');
+  });
+
+  it('falls back to the first project ref or attachment filename', () => {
+    expect(deriveAutoChatTitle('[Skill: x] > 引用\n@src/app.ts\n')).toBe('引用');
+    expect(deriveAutoChatTitle('', [{ relativePath: 'src/utils/formatter.ts' }])).toBe(
+      'formatter.ts'
+    );
+    expect(deriveAutoChatTitle('', [], [{ filename: 'notes.md' }])).toBe('notes.md');
+  });
+});
+
+describe('CHAT-POLISH-1 todo summary', () => {
+  it('applies the 0011 migration and projects a bounded summary', async () => {
+    const { db, service } = setup();
+    const columns = db.prepare('PRAGMA table_info(chat_chats)').all() as Array<{ name: string }>;
+    expect(columns.map((column) => column.name)).toContain('todo_summary_json');
+    const chat = await service.create({ roleId: ROLE_ID, title: 'Todo' });
+    db.prepare('UPDATE chat_chats SET todo_summary_json = ? WHERE chat_id = ?').run(
+      JSON.stringify({
+        total: 2,
+        completed: 1,
+        inProgress: 1,
+        activeText: '实现导出',
+        items: [
+          { content: '读取配置', status: 'completed' },
+          { content: '实现导出', status: 'in_progress' }
+        ],
+        updatedAt: '2026-12-11T00:00:00.000Z',
+        source: 'tool'
+      }),
+      chat.chatId
+    );
+    const read = await service.read(chat.chatId);
+    expect(read.todoSummary).toEqual({
+      total: 2,
+      completed: 1,
+      inProgress: 1,
+      activeText: '实现导出',
+      items: [
+        { content: '读取配置', status: 'completed' },
+        { content: '实现导出', status: 'in_progress' }
+      ],
+      updatedAt: '2026-12-11T00:00:00.000Z'
+    });
+  });
+
+  it('parses todowrite/update_plan/update_steps and markdown fallback', () => {
+    expect(
+      extractTodoSummaryFromToolEvent(
+        {
+          name: 'todowrite',
+          input: JSON.stringify({
+            todos: [
+              { content: '读取配置', status: 'completed' },
+              { content: '实现导出', status: 'in_progress', activeForm: '正在实现导出' }
+            ]
+          })
+        },
+        '2026-12-11T00:00:00.000Z'
+      )
+    ).toMatchObject({
+      total: 2,
+      completed: 1,
+      inProgress: 1,
+      activeText: '正在实现导出',
+      source: 'tool'
+    });
+    expect(
+      extractTodoSummaryFromToolEvent(
+        {
+          name: 'update_plan',
+          input: JSON.stringify({ plan: [{ step: '检查', status: 'pending' }, { step: '提交', status: 'completed' }] })
+        },
+        '2026-12-11T00:00:00.000Z'
+      )?.total
+    ).toBe(2);
+    expect(
+      extractTodoSummaryFromToolEvent(
+        {
+          name: 'update_steps',
+          input: JSON.stringify({ steps: [{ title: '检查', status: 'done' }, { title: '提交', status: 'skipped' }] })
+        },
+        '2026-12-11T00:00:00.000Z'
+      )
+    ).toMatchObject({ total: 1, completed: 1 });
+    expect(
+      extractMarkdownTodoSummary(
+        '说明\n```\n- [ ] 代码块内忽略\n- [x] 也忽略\n```\n- [ ] 规划\n- [x] 已完成',
+        '2026-12-11T00:00:00.000Z'
+      )
+    ).toMatchObject({ total: 2, completed: 1, source: 'markdown' });
+    expect(extractMarkdownTodoSummary('- [ ] only one', 'x')).toBeUndefined();
+  });
+});

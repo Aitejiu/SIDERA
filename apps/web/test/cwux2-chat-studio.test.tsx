@@ -909,7 +909,7 @@ describe('CWUX-2 ChatWorkspace header badges, lazy ChatWorkspaceDrawer, runtime 
 
     await waitFor(() => {
       expect(screen.getByText('feat/cwux-2')).toBeVisible();
-      expect(screen.getByText('worktree')).toBeVisible();
+      expect(screen.getByText('🌿')).toBeVisible();
       expect(screen.getByText('2 项变更')).toBeVisible();
     });
     // Zero tree fetch while drawer is closed
@@ -925,7 +925,7 @@ describe('CWUX-2 ChatWorkspace header badges, lazy ChatWorkspaceDrawer, runtime 
     fireEvent.change(textarea, { target: { value: '' } });
 
     // Open workspace drawer -> triggers root tree fetch
-    await user.click(screen.getByRole('button', { name: '工作区文件' }));
+    await user.click((screen.queryByRole('button', { name: '工作区文件' }) ?? screen.getByRole('button', { name: '打开工作区文件面板' })));
     const drawer = await screen.findByRole('complementary', { name: '工作区文件与 Git 变更' });
     await waitFor(() => {
       expect(within(drawer).getByText('src')).toBeVisible();
@@ -1058,7 +1058,7 @@ describe('CWUX-2 ChatWorkspace header badges, lazy ChatWorkspaceDrawer, runtime 
     expect(screen.queryByText(/Workspace backend offline/)).toBeNull();
 
     // Opening drawer reveals local workspace error & retry button
-    await user.click(screen.getByRole('button', { name: '工作区文件' }));
+    await user.click((screen.queryByRole('button', { name: '工作区文件' }) ?? screen.getByRole('button', { name: '打开工作区文件面板' })));
     const drawer = await screen.findByRole('complementary', { name: '工作区文件与 Git 变更' });
     expect(within(drawer).getByText(/Workspace backend offline/)).toBeVisible();
 
@@ -1283,7 +1283,7 @@ describe('CWUX-2 ChatWorkspace header badges, lazy ChatWorkspaceDrawer, runtime 
       />
     );
     await waitFor(() => expect(screen.getByText('branch-one')).toBeVisible());
-    await user.click(screen.getByRole('button', { name: '工作区文件' }));
+    await user.click((screen.queryByRole('button', { name: '工作区文件' }) ?? screen.getByRole('button', { name: '打开工作区文件面板' })));
     const drawer = await screen.findByRole('complementary', { name: '工作区文件与 Git 变更' });
     await user.click(within(drawer).getByRole('tab', { name: /Git 变更/ }));
     expect(within(drawer).getByText('old-only.ts')).toBeVisible();
@@ -1421,7 +1421,7 @@ describe('CWUX-2 ChatWorkspace header badges, lazy ChatWorkspaceDrawer, runtime 
       />
     );
     await waitFor(() => expect(screen.getByText('feat/abort-recover')).toBeVisible());
-    await user.click(screen.getByRole('button', { name: '工作区文件' }));
+    await user.click((screen.queryByRole('button', { name: '工作区文件' }) ?? screen.getByRole('button', { name: '打开工作区文件面板' })));
     const drawer = await screen.findByRole('complementary', { name: '工作区文件与 Git 变更' });
     expect(within(drawer).getByText('正在读取目录…')).toBeVisible();
 
@@ -1621,7 +1621,7 @@ describe('CWUX-2 ChatWorkspace header badges, lazy ChatWorkspaceDrawer, runtime 
       />
     );
 
-    const toggleBtn = screen.getByRole('button', { name: '工作区文件' });
+    const toggleBtn = (screen.queryByRole('button', { name: '工作区文件' }) ?? screen.getByRole('button', { name: '打开工作区文件面板' }));
     await user.click(toggleBtn);
     const dialog = await screen.findByRole('dialog', { name: '工作区文件与 Git 变更' });
     expect(dialog).toHaveAttribute('aria-modal', 'true');
@@ -1817,7 +1817,7 @@ describe('CWUX-2 ChatWorkspace header badges, lazy ChatWorkspaceDrawer, runtime 
     });
     expect(screen.queryByText('wrong-dir-b')).toBeNull();
 
-    await user.click(screen.getByRole('button', { name: '工作区文件' }));
+    await user.click((screen.queryByRole('button', { name: '工作区文件' }) ?? screen.getByRole('button', { name: '打开工作区文件面板' })));
     const drawer = await screen.findByRole('complementary', { name: '工作区文件与 Git 变更' });
     expect(within(drawer).getByText(/工作区目录已变更，请刷新重试。/)).toBeVisible();
     expect(within(drawer).getByRole('button', { name: '重试' })).toBeVisible();
@@ -1912,7 +1912,7 @@ describe('CWUX-2 ChatWorkspace header badges, lazy ChatWorkspaceDrawer, runtime 
       expect(screen.getAllByText('branch-a').length).toBeGreaterThanOrEqual(1);
     });
 
-    await user.click(screen.getByRole('button', { name: '工作区文件' }));
+    await user.click((screen.queryByRole('button', { name: '工作区文件' }) ?? screen.getByRole('button', { name: '打开工作区文件面板' })));
     const drawer = await screen.findByRole('complementary', { name: '工作区文件与 Git 变更' });
     await user.click(within(drawer).getByRole('tab', { name: /Git 变更/ }));
     expect(within(drawer).getByText('a-only.ts')).toBeVisible();

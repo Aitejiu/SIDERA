@@ -19,7 +19,6 @@ import {
   SquarePen,
   Terminal,
   Trash2,
-  Users,
   X
 } from 'lucide-react';
 
@@ -30,10 +29,6 @@ import { InlineTitleInput } from '../../shared/ui/InlineTitleInput.js';
 import { ActorAvatar } from '../roles/ActorAvatar.js';
 import { RuntimeBrandIcon } from '../runtimes/RuntimeBrandIcon.js';
 import type { WorkspaceDrawerTab } from './ChatWorkspaceDrawer.js';
-import {
-  formatDirectoryCommand
-} from './directorySuggestions.js';
-import { parseDirectoryCommandInput } from './draft.js';
 import { OpenInAppButton } from './OpenInAppButton.js';
 import { WorkspaceDirectoryPicker } from './WorkspaceDirectoryPicker.js';
 import {
@@ -120,7 +115,10 @@ export interface ChatHeaderBarProps {
   readonly directorySuggestionsState: 'idle' | 'loading' | 'ready' | 'error';
   readonly dirSwitchBlockedReason: string | null;
   readonly onRequestDirectorySuggestions: () => void;
-  readonly onSubmitDirectoryCommand: (command: string) => Promise<boolean>;
+  readonly onSelectDirectory: (directory: string) => Promise<boolean>;
+  readonly directoryBusy?: boolean;
+  readonly rightRailVisible?: boolean;
+  readonly onStartNewChat?: () => void;
 
   readonly menuOpen: boolean;
   readonly menuRef: RefObject<HTMLDivElement | null>;
@@ -167,7 +165,10 @@ export function ChatHeaderBar({
   directorySuggestionsState,
   dirSwitchBlockedReason,
   onRequestDirectorySuggestions,
-  onSubmitDirectoryCommand,
+  onSelectDirectory,
+  directoryBusy = false,
+  rightRailVisible = false,
+  onStartNewChat,
   menuOpen,
   menuRef,
   menuTriggerRef,
@@ -258,17 +259,7 @@ export function ChatHeaderBar({
     if (dirSwitchBlockedReason !== null) return false;
     const path = rawPath.trim();
     if (!path.startsWith('/')) return false;
-    const cmd = formatDirectoryCommand(path);
-    if (cmd === null) {
-      throw new Error('路径包含非法换行或引号组合，无法作为目录命令提交。');
-    }
-    const parsed = parseDirectoryCommandInput(cmd);
-    if (parsed.kind !== 'valid') {
-      throw new Error(
-        parsed.kind === 'invalid' ? parsed.message : '请输入有效的本机绝对路径。'
-      );
-    }
-    return onSubmitDirectoryCommand(cmd);
+    return onSelectDirectory(path);
   };
 
   const openSubtasks = (event: ReactMouseEvent<HTMLButtonElement>) => {
@@ -448,15 +439,43 @@ export function ChatHeaderBar({
         </span>
         <div className="chat-header__breadcrumb">
           <span className="chat-header__project-group">
-            <span className="chat-header__project" title={chat.directory ?? projectLabel}>
-              {projectLabel}
-            </span>
+            <WorkspaceDirectoryPicker
+              value={chat.directory}
+              triggerAriaLabel="切换工作区目录"
+              dialogAriaLabel="选择工作区目录"
+              inputAriaLabel="自定义工作区绝对路径"
+              submitLabel="切换目录"
+              emptyLabel="选择目录…"
+              buttonClassName="chat-header__dir-btn chat-header__project"
+              blockedReason={dirSwitchBlockedReason}
+              busy={directoryBusy}
+              recentDirectories={mergeRecentWorkspaces(readRecentWorkspaces(), chats ?? [])}
+              suggestedRoots={directorySuggestions}
+              onOpen={onRequestDirectorySuggestions}
+              onSelect={(directory) => submitDirectory(directory)}
+              onTriggerContextMenu={(event) => openContextMenu(event)}
+            />
             {role?.name !== undefined && role.name !== projectLabel && role.name !== chat.title ? (
               <>
                 <span className="chat-header__sep chat-header__sep--role" aria-hidden="true">/</span>
-                <span className="chat-header__role" title={role.name}>
+                <button
+                  type="button"
+                  className="chat-header__role chat-header__role-btn"
+                  aria-label="切换智能体"
+                  title={
+                    chat.status !== 'active'
+                      ? '归档聊天不能更换智能体'
+                      : roleSwitchBlocked
+                        ? '先核对或完成当前更换'
+                        : settingsOpen
+                          ? '先关闭本轮设置'
+                          : role.name
+                  }
+                  disabled={roleSwitchBlocked || settingsOpen || chat.status !== 'active'}
+                  onClick={(event) => onOpenRolePicker(event.currentTarget)}
+                >
                   {role.name}
-                </span>
+                </button>
               </>
             ) : null}
           </span>
@@ -558,45 +577,6 @@ export function ChatHeaderBar({
       </div>
 
       <div className="chat-header__actions">
-        <div className="chat-header__dir-anchor">
-          <WorkspaceDirectoryPicker
-            value={chat.directory}
-            triggerAriaLabel="切换工作区目录"
-            dialogAriaLabel="选择工作区目录"
-            inputAriaLabel="自定义工作区绝对路径"
-            submitLabel="切换目录"
-            emptyLabel="选择目录"
-            buttonClassName="chat-header__dir-btn"
-            blockedReason={dirSwitchBlockedReason}
-            recentDirectories={mergeRecentWorkspaces(readRecentWorkspaces(), chats ?? [])}
-            suggestedRoots={directorySuggestions}
-            onOpen={onRequestDirectorySuggestions}
-            onSelect={(directory) => submitDirectory(directory)}
-            onTriggerContextMenu={(event) => openContextMenu(event)}
-            footerSlot={
-              chat.directory !== undefined &&
-              chat.nativeSessionRef !== undefined &&
-              headerRuntime !== undefined &&
-              headerRuntime.capabilities.move?.status !== 'supported' ? (
-                <div className="chat-dir-popover__blocked" role="status">
-                  <span>
-                    当前运行时不支持在已开始的对话中切换目录；你可以直接在此目录新建对话。
-                  </span>
-                  {onStartNewChatInDirectory !== undefined ? (
-                    <button
-                      type="button"
-                      className="quiet-button"
-                      onClick={() => onStartNewChatInDirectory(chat.directory!)}
-                    >
-                      在此目录新建对话
-                    </button>
-                  ) : null}
-                </div>
-              ) : null
-            }
-          />
-        </div>
-
         {chat.directory !== undefined ? (
           <OpenInAppButton chatId={chat.chatId} className="open-in-app--header" />
         ) : null}
@@ -607,39 +587,52 @@ export function ChatHeaderBar({
             aria-label="Git 仓库状态"
             onContextMenu={(event) => openContextMenu(event)}
           >
-            <span className="chat-git-pill">
-              <GitBranch size={11} aria-hidden="true" />
+            <button
+              type="button"
+              className={`chat-git-pill chat-git-pill--btn${
+                git.dirtySummary.total > 0 ? ' chat-git-pill--dirty' : ''
+              }`}
+              aria-label="变更对比"
+              title={
+                git.dirtySummary.total > 0
+                  ? '打开右侧 Git 变更'
+                  : latestTurnDiff !== null
+                    ? '打开本轮变更对比'
+                    : '打开右侧 Git 变更'
+              }
+              onClick={() => {
+                if (
+                  latestTurnDiff !== null &&
+                  workspaceDrawerOpen &&
+                  workspaceTab === 'diff' &&
+                  !workspaceFilePreviewOpen
+                ) {
+                  onToggleTurnDiff();
+                  return;
+                }
+                onOpenWorkspaceTab(latestTurnDiff !== null ? 'diff' : 'git');
+              }}
+            >
+              {git.isWorktree ? (
+                <span aria-hidden="true">🌿</span>
+              ) : (
+                <GitBranch size={11} aria-hidden="true" />
+              )}
               <span className="chat-header__git-branch">{branchName}</span>
-            </span>
-            {git.isWorktree ? (
-              <span
-                className="chat-git-pill chat-git-pill--worktree"
-                title={`独立 Git Worktree · 主仓库：${git.repoRoot}`}
-              >
-                worktree
-              </span>
-            ) : null}
-            {!git.statusAvailable ? (
-              <span className="chat-git-pill chat-git-pill--muted">状态暂不可用</span>
-            ) : git.dirtySummary.total > 0 ? (
-              <button
-                type="button"
-                className="chat-git-pill chat-git-pill--dirty chat-git-pill--btn"
-                title="打开右侧面板查看 Git 变更"
-                onClick={() => onOpenWorkspaceTab('git')}
-              >
-                {git.dirtySummary.total} 项变更
-              </button>
-            ) : (
-              <button
-                type="button"
-                className="chat-git-pill chat-git-pill--clean chat-git-pill--btn"
-                title="打开右侧 Git 变更页签"
-                onClick={() => onOpenWorkspaceTab('git')}
-              >
-                工作区干净
-              </button>
-            )}
+              {!git.statusAvailable ? (
+                <span className="chat-git-pill__muted">状态暂不可用</span>
+              ) : git.dirtySummary.total > 0 ? (
+                <span className="tabular-nums">
+                  {diffSummary !== undefined
+                    ? `+${diffSummary.additions} -${diffSummary.deletions}`
+                    : `${git.dirtySummary.total} 项变更`}
+                </span>
+              ) : diffSummary !== undefined ? (
+                <span className="tabular-nums">
+                  +{diffSummary.additions} -{diffSummary.deletions}
+                </span>
+              ) : null}
+            </button>
           </div>
         ) : null}
 
@@ -647,7 +640,7 @@ export function ChatHeaderBar({
           当前目录：{chat.directory ?? '未关联项目目录'}
         </span>
 
-        {showDiffTrigger ? (
+        {showDiffTrigger && !(workspaceSummary?.isGitRepo === true && git !== null) ? (
           <button
             type="button"
             className={`chat-header__diff-trigger${
@@ -672,6 +665,7 @@ export function ChatHeaderBar({
           </button>
         ) : null}
 
+        {!rightRailVisible ? (
         <button
           ref={workspaceToggleRef}
           type="button"
@@ -684,6 +678,22 @@ export function ChatHeaderBar({
           <FolderTree size={14} aria-hidden="true" />
           <span>工作区文件</span>
         </button>
+        ) : null}
+
+        <button
+          type="button"
+          className={`icon-button chat-header__pin${chat.pinnedAt !== undefined ? ' is-pinned' : ''}`}
+          aria-label={chat.pinnedAt !== undefined ? '取消置顶对话' : '置顶对话'}
+          title={chat.pinnedAt !== undefined ? '取消置顶对话' : '置顶对话'}
+          disabled={pinning}
+          onClick={() => void togglePin()}
+        >
+          {chat.pinnedAt !== undefined ? (
+            <Pin size={15} aria-hidden="true" />
+          ) : (
+            <PinOff size={15} aria-hidden="true" />
+          )}
+        </button>
 
         <div className="chat-header__menu" ref={menuRef}>
           <button
@@ -693,44 +703,13 @@ export function ChatHeaderBar({
             aria-label="聊天菜单"
             aria-haspopup="menu"
             aria-expanded={menuOpen}
-            title="更多操作（重命名、置顶、导出、归档）"
+            title="更多操作（导出、新建、轨迹、归档）"
             onClick={() => onMenuOpenChange(!menuOpen)}
           >
             <MoreHorizontal size={18} aria-hidden="true" />
           </button>
           {menuOpen ? (
             <div className="chat-menu" role="menu" onKeyDown={onMenuKeyDown}>
-              <button
-                type="button"
-                role="menuitem"
-                onClick={() => {
-                  onMenuOpenChange(false);
-                  startRename();
-                }}
-              >
-                <SquarePen size={15} aria-hidden="true" />
-                重命名
-              </button>
-              <button
-                type="button"
-                role="menuitem"
-                disabled={roleSwitchBlocked || settingsOpen || chat.status !== 'active'}
-                title={
-                  chat.status !== 'active'
-                    ? '归档聊天不能更换智能体'
-                    : roleSwitchBlocked
-                      ? '先核对或完成当前更换'
-                      : settingsOpen
-                        ? '先关闭本轮设置'
-                        : undefined
-                }
-                onClick={(event) => {
-                  onOpenRolePicker(event.currentTarget);
-                }}
-              >
-                <Users size={15} aria-hidden="true" />
-                更换智能体
-              </button>
               <button
                 type="button"
                 role="menuitem"
@@ -759,22 +738,6 @@ export function ChatHeaderBar({
               <button
                 type="button"
                 role="menuitem"
-                disabled={pinning}
-                onClick={() => {
-                  onMenuOpenChange(false);
-                  void togglePin();
-                }}
-              >
-                {chat.pinnedAt === undefined ? (
-                  <Pin size={15} aria-hidden="true" />
-                ) : (
-                  <PinOff size={15} aria-hidden="true" />
-                )}
-                {chat.pinnedAt === undefined ? '置顶对话' : '取消置顶'}
-              </button>
-              <button
-                type="button"
-                role="menuitem"
                 onClick={() => {
                   onMenuOpenChange(false);
                   onExportMarkdown();
@@ -782,6 +745,21 @@ export function ChatHeaderBar({
               >
                 <Download size={15} aria-hidden="true" />
                 导出对话为 Markdown
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  onMenuOpenChange(false);
+                  if (chat.directory !== undefined && onStartNewChatInDirectory !== undefined) {
+                    onStartNewChatInDirectory(chat.directory);
+                  } else {
+                    onStartNewChat?.();
+                  }
+                }}
+              >
+                <SquarePen size={15} aria-hidden="true" />
+                {chat.directory !== undefined ? '在此目录新建对话' : '新建对话'}
               </button>
               <div className="chat-menu__separator" />
               <button

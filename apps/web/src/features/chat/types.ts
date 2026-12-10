@@ -72,6 +72,23 @@ export interface ChatContextRestartReceipt {
   readonly next: 'explicit_input_and_resume';
 }
 
+export type ChatTodoItemStatus = 'pending' | 'in_progress' | 'completed';
+
+export interface ChatTodoItem {
+  readonly content: string;
+  readonly status: ChatTodoItemStatus;
+  readonly activeForm?: string;
+}
+
+export interface ChatTodoSummary {
+  readonly total: number;
+  readonly completed: number;
+  readonly inProgress: number;
+  readonly activeText?: string;
+  readonly items: readonly ChatTodoItem[];
+  readonly updatedAt: string;
+}
+
 export interface ChatSummary {
   readonly chatId: string;
   readonly roleId: string;
@@ -91,8 +108,19 @@ export interface ChatSummary {
   readonly currentExecutionId?: string;
   readonly currentExecutionState?: ExecutionState;
   readonly nativeSessionRef?: NativeSessionRef;
+  readonly todoSummary?: ChatTodoSummary;
   readonly createdAt: string;
   readonly updatedAt: string;
+}
+
+export interface ChatSetDirectoryReceipt {
+  readonly operationId: string;
+  readonly chatId: string;
+  readonly status: 'accepted' | 'duplicate';
+  readonly changed: boolean;
+  readonly handoffArmed: boolean;
+  readonly chat: ChatSummary;
+  readonly record?: ChatRecord;
 }
 
 export interface ChatCompactReceipt {

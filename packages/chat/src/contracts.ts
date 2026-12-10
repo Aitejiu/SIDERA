@@ -111,6 +111,23 @@ export interface ChatContextRestartReceipt {
 
 export type ChatTurnSnapshot = ExecutionTurnSnapshot;
 
+export type ChatTodoItemStatus = 'pending' | 'in_progress' | 'completed';
+
+export interface ChatTodoItem {
+  readonly content: string;
+  readonly status: ChatTodoItemStatus;
+  readonly activeForm?: string;
+}
+
+export interface ChatTodoSummary {
+  readonly total: number;
+  readonly completed: number;
+  readonly inProgress: number;
+  readonly activeText?: string;
+  readonly items: readonly ChatTodoItem[];
+  readonly updatedAt: string;
+}
+
 export interface ChatSummary {
   readonly chatId: Uuid;
   readonly roleId: Uuid;
@@ -128,8 +145,24 @@ export interface ChatSummary {
   readonly currentExecutionId?: Uuid;
   readonly currentExecutionState?: ExecutionState;
   readonly nativeSessionRef?: NativeSessionRef;
+  readonly todoSummary?: ChatTodoSummary;
   readonly createdAt: string;
   readonly updatedAt: string;
+}
+
+export interface ChatSetDirectoryRequest {
+  readonly operationId: Uuid;
+  readonly directory: string;
+}
+
+export interface ChatSetDirectoryReceipt {
+  readonly operationId: Uuid;
+  readonly chatId: Uuid;
+  readonly status: 'accepted' | 'duplicate';
+  readonly changed: boolean;
+  readonly handoffArmed: boolean;
+  readonly chat: ChatSummary;
+  readonly record?: ChatRecord;
 }
 
 export interface ChatCreateRequest {
@@ -470,6 +503,10 @@ export interface ChatService {
   unarchive(chatId: Uuid, request: ChatUnarchiveRequest): Promise<ChatSummary>;
   deleteArchived(chatId: Uuid, request: ChatDeleteRequest): Promise<ChatDeleteReceipt>;
   switchRole(chatId: Uuid, request: ChatRoleSwitchRequest): Promise<ChatRoleSwitchReceipt>;
+  setDirectory(
+    chatId: Uuid,
+    request: ChatSetDirectoryRequest
+  ): Promise<ChatSetDirectoryReceipt>;
   restartContext(
     chatId: Uuid,
     request: ChatContextRestartRequest

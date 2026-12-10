@@ -9,7 +9,7 @@
 ## 公开入口
 
 - `createChatModule(options)`：无 database/service 时明确 `not_implemented`；注入 `database + catalog + runtime + defaultWorkspaceDirectory` 时启用持久 service。无数据库打开、Native 启动或秘密读取副作用。
-- `ChatService`：create/read/list/rename/archive/switchRole/restartContext；submit/inputs/readInput/projectContext/directorySuggestions/editPending/withdraw/retry；stop/resumeQueue/settings；records/reconcile/subscribeRecords/close。注入 `projectRoots` 才额外授权宿主项目根；`directorySuggestions` 仅在 host opt-in 后返回已配置根，不枚举子目录/文件；默认聊天工作区在启动前创建并按构造时真实目录授权。授权根只在构造时固定，后续请求只验证仍与授权一致，不把替换后的链接目标当作新授权。
+- `ChatService`：create/read/list/rename/archive/switchRole/setDirectory/restartContext；submit/inputs/readInput/projectContext/directorySuggestions/editPending/withdraw/retry；stop/resumeQueue/settings；records/reconcile/subscribeRecords/close。注入 `projectRoots` 才额外授权宿主项目根；`directorySuggestions` 仅在 host opt-in 后返回已配置根，不枚举子目录/文件；默认聊天工作区在启动前创建并按构造时真实目录授权。授权根只在构造时固定，后续请求只验证仍与授权一致，不把替换后的链接目标当作新授权。
 - `chatMigrations`：chat 自有 chats/inputs/records/controls 表和游标/唯一索引。
 - `ChatDatabase`/SQL 只在 chat 内；server 只注入连接、迁移账本和公开服务。
 
@@ -92,6 +92,45 @@ native-session-reference presence and override-presence booleans; it never
 reconciles, observes, dispatches or exposes ids. The record publisher/SSE runs
 only after a fresh commit; replay and rollback publish nothing. No migration or
 second state source is added.
+
+## CHAT-POLISH-1 direct directory switch, auto title and todo summary
+
+`ChatService.setDirectory(chatId, {operationId, directory})` is an explicit UI
+directory switch that never inserts a `/cd` input. The target must be an
+existing real directory inside the live authorized roots; `invalid_directory`
+is 400 and `project_not_authorized` is 403. The chat must be active and idle
+(no current input/execution, pending/preparing input, compaction, stop owner or
+unknown approval). The operation id is idempotent through a `set_directory`
+control with a directory request hash; a different chat/payload is a conflict.
+
+Three branches commit synchronously: an unchanged canonical directory writes
+only the receipt (`changed: false`, no revision/record); a chat without a native
+session updates `chat_chats.directory`, bumps revision once and appends one
+`directory.changed` record (`source: 'ui_direct'`, `handoffArmed: false`); a chat
+with a native session first asks Runtime `moveSessionForAttempt`. A confirmed
+move stores the returned native reference; a refused move preserves the chat
+settings (including model/thinking/permissionMode), clears the native pointer,
+arms the existing AGT-M1 ledger with reason `directory_switched` and appends
+`directory.changed` with `handoffArmed: true`. The next message starts a new
+native session in the new directory with the normal budgeted
+`<sidera_conversation_handoff>` history. Unresolved moves fail closed without
+pausing the queue. Hand-written `/cd` `directory_command` behavior is unchanged.
+
+`deriveAutoChatTitle` is a pure title helper: it strips leading `[Skill: ...]`,
+quote lines and `@path` prefixes, trims punctuation and truncates at 36
+characters, falling back to the first project ref or attachment filename. On
+the first message input of a chat whose title is empty/default or exactly the
+current role name, `submit` atomically updates the stored title and appends
+`chat.renamed` with `autoDerived: true`. Explicit user titles are never
+overwritten.
+
+Migration `0011-chat-todo-summary` adds nullable `chat_chats.todo_summary_json`.
+`todoSummary.ts` normalizes `todowrite`/`todo_write` (`todos[]`),
+`update_plan` (`plan[]`) and `update_steps` (`steps[]`) payloads to bounded
+`pending | in_progress | completed` items (24 items, 160 chars), and extracts a
+GFM task-list fallback from terminal assistant text only while no tool summary
+exists. Event projection persists the latest summary; `ChatSummary.todoSummary`
+projects it only when `total > 0`, omitting the field for old rows.
 
 ## UX-HANDY-3 workspace shell commands and search
 

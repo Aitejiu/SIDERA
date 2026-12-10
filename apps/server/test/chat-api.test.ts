@@ -853,7 +853,9 @@ describe('W05 chat HTTP API', () => {
       operationId: '77777777-7777-4777-8777-777777777777'
     });
     expect(repeated.statusCode).toBe(202);
-    expect(repeated.json().data.status).toBe('accepted');
+    // The same operation replay returns the stored stop receipt; once the
+    // interrupted execution has settled it may already be the final `stopped`.
+    expect(['accepted', 'stopped']).toContain(repeated.json().data.status);
     expect(gateway.interrupts).toHaveLength(1);
 
     const paused = await inject(workbench, 'GET', `/api/chats/${chat.chatId}`);

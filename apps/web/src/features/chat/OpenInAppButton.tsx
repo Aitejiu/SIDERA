@@ -6,7 +6,7 @@ import {
   useSyncExternalStore
 } from 'react';
 import { createPortal } from 'react-dom';
-import { Check, ChevronDown, ExternalLink, FolderOpen } from 'lucide-react';
+import { Check, ChevronDown, Code2, FolderOpen } from 'lucide-react';
 
 import { ApiError, chatApi } from '../../shared/api/client.js';
 import { isTopOverlay, pushOverlay, removeOverlay } from '../../shared/ui/overlayStack.js';
@@ -326,7 +326,7 @@ export function OpenInAppButton({
       ? `${preferred.name}${relativePath ? `：${relativePath}` : ''}`
       : `在 ${preferred.name} 打开${relativePath ? `文件 ${relativePath}` : '工作区目录'}`
   }${inlineError ? `（${inlineError}）` : ''}`;
-  const PrimaryIcon = preferred.id === 'reveal' ? FolderOpen : ExternalLink;
+  const PrimaryIcon = preferred.kind === 'editor' ? Code2 : FolderOpen;
 
   return (
     <span

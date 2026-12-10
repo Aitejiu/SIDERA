@@ -22,6 +22,7 @@ import {
   Check,
   ChevronDown,
   Copy,
+  Folder,
   FolderTree,
   LoaderCircle,
   Minimize2,
@@ -164,12 +165,14 @@ import {
   parseShellCommandInput,
   placeCompactedEntries,
   placeContextBoundaries,
+  placeDirectoryChanged,
   placeLocalCommands,
   placeRuntimeHandoffs,
   placeShellCommands,
   type ChatTurn,
   type CompactedEntry,
   type ContextBoundaryEntry,
+  type DirectoryChangedEntry,
   type LocalCommandEntry,
   type RuntimeHandoffInfo,
   type ShellCommandEntry
@@ -635,6 +638,20 @@ function directoryStatusLabel(input: ChatInput): string {
   return directoryStatusLabelFor(input.status);
 }
 
+function directoryCommandDisplayPath(text: string): string | null {
+  const trimmed = text.trim();
+  if (!trimmed.startsWith('/cd')) return null;
+  let path = trimmed.slice(3).trim();
+  if (path.length >= 2) {
+    const first = path[0];
+    const last = path.at(-1);
+    if ((first === '"' && last === '"') || (first === "'" && last === "'")) {
+      path = path.slice(1, -1);
+    }
+  }
+  return path === '' ? null : path;
+}
+
 function executionStateLabel(state: string): string {
   switch (state) {
     case 'preparing':
@@ -948,9 +965,12 @@ function RuntimeHandoffDivider({
     entry.toRuntimeId === undefined
       ? undefined
       : runtimes.find((runtime) => runtime.runtimeId === entry.toRuntimeId);
-  const label = isSessionLostHandoffReason(entry.reason)
-    ? '原 CLI 会话缓存已过期，已从工作台历史自动恢复上下文'
-    : `已切换至 ${
+  const label =
+    entry.reason === 'directory_switched'
+      ? '已切换工作区目录并延续对话上下文'
+      : isSessionLostHandoffReason(entry.reason)
+        ? '原 CLI 会话缓存已过期，已从工作台历史自动恢复上下文'
+        : `已切换至 ${
         target === undefined
           ? '新的运行环境'
           : runtimeDisplayName(target.kind, target.brand)
@@ -1040,6 +1060,24 @@ function LocalCommandCard({ entry }: { readonly entry: LocalCommandEntry }) {
   );
 }
 
+
+function DirectoryChangedDivider({
+  entry
+}: {
+  readonly entry: DirectoryChangedEntry;
+}) {
+  const name = entry.toDirectory.split(/[/\\]+/).filter(Boolean).at(-1) ?? entry.toDirectory;
+  return (
+    <div
+      className="chat-directory-divider"
+      role="separator"
+      title={entry.toDirectory}
+    >
+      <Folder size={12} aria-hidden="true" />
+      <span>工作区已切换至 {name}</span>
+    </div>
+  );
+}
 
 function ShellCommandCard({ entry }: { readonly entry: ShellCommandEntry }) {
   const [expanded, setExpanded] = useState(false);
@@ -1648,6 +1686,10 @@ function ChatMessages({
     () => placeShellCommands(turns, records, chatId),
     [turns, records, chatId]
   );
+  const directoryPlacement = useMemo(
+    () => placeDirectoryChanged(turns, records, chatId),
+    [turns, records, chatId]
+  );
   const contextBoundaryPlacement = useMemo(
     () => placeContextBoundaries(turns, records, chatId),
     [turns, records, chatId]
@@ -1862,6 +1904,8 @@ function ChatMessages({
             localPlacement.beforeInput.get(turn.input.inputId) ?? [];
           const beforeShells =
             shellPlacement.beforeInput.get(turn.input.inputId) ?? [];
+          const beforeDirectories =
+            directoryPlacement.beforeInput.get(turn.input.inputId) ?? [];
           const beforeBoundaries =
             contextBoundaryPlacement.beforeInput.get(turn.input.inputId) ?? [];
           const beforeCompacted =
@@ -1879,6 +1923,11 @@ function ChatMessages({
             })),
             ...beforeShells.map((entry) => ({
               kind: 'shell' as const,
+              sequence: entry.sequence,
+              entry
+            })),
+            ...beforeDirectories.map((entry) => ({
+              kind: 'directory' as const,
               sequence: entry.sequence,
               entry
             })),
@@ -1911,6 +1960,8 @@ function ChatMessages({
                       <LocalCommandCard entry={row.entry} key={row.sequence} />
                     ) : row.kind === 'shell' ? (
                       <ShellCommandCard entry={row.entry} key={row.sequence} />
+                    ) : row.kind === 'directory' ? (
+                      <DirectoryChangedDivider entry={row.entry} key={row.sequence} />
                     ) : row.kind === 'boundary' ? (
                       <ContextBoundaryCard entry={row.entry} key={row.sequence} />
                     ) : row.kind === 'handoff' ? (
@@ -1931,6 +1982,23 @@ function ChatMessages({
                 </div>
               ) : null}
               <div className="turn-group" data-turn-index={turnIndex}>
+              {turn.input.kind === 'directory_command' && turn.input.status === 'succeeded' ? (
+                <div
+                  className="chat-directory-divider"
+                  role="separator"
+                  title={directoryCommandDisplayPath(turn.input.text) ?? undefined}
+                >
+                  <Folder size={12} aria-hidden="true" />
+                  <span>
+                    工作区已切换至{' '}
+                    {(() => {
+                      const target = directoryCommandDisplayPath(turn.input.text);
+                      if (target === null) return '新目录';
+                      return target.split(/[/\\]+/).filter(Boolean).at(-1) ?? target;
+                    })()}
+                  </span>
+                </div>
+              ) : (
               <article className="turn turn--user" aria-label="用户消息">
                 <div className="turn__bubble">
                   <UserMessageContent input={turn.input} />
@@ -2006,6 +2074,7 @@ function ChatMessages({
                   </div>
                 </div>
               </article>
+              )}
 
               {assistant ? (() => {
                 const turnSnapshot = executionModels[assistant.executionId];
@@ -2328,6 +2397,7 @@ function ChatMessages({
 
         {localPlacement.trailing.length > 0 ||
         shellPlacement.trailing.length > 0 ||
+        directoryPlacement.trailing.length > 0 ||
         contextBoundaryPlacement.trailing.length > 0 ||
         compactedPlacement.trailing.length > 0 ||
         handoffPlacement.trailing.length > 0 ? (
@@ -2344,6 +2414,11 @@ function ChatMessages({
               })),
               ...shellPlacement.trailing.map((entry) => ({
                 kind: 'shell' as const,
+                sequence: entry.sequence,
+                entry
+              })),
+              ...directoryPlacement.trailing.map((entry) => ({
+                kind: 'directory' as const,
                 sequence: entry.sequence,
                 entry
               })),
@@ -2369,6 +2444,8 @@ function ChatMessages({
                   <LocalCommandCard entry={row.entry} key={row.sequence} />
                 ) : row.kind === 'shell' ? (
                   <ShellCommandCard entry={row.entry} key={row.sequence} />
+                ) : row.kind === 'directory' ? (
+                  <DirectoryChangedDivider entry={row.entry} key={row.sequence} />
                 ) : row.kind === 'boundary' ? (
                   <ContextBoundaryCard entry={row.entry} key={row.sequence} />
                 ) : row.kind === 'handoff' ? (
@@ -2475,6 +2552,7 @@ function ChatWorkspaceSession({
   const [workspaceTab, setWorkspaceTab] = useState<WorkspaceDrawerTab>('tree');
   const [turnDiffReview, setTurnDiffReview] = useState<TurnDiffReviewRequest | null>(null);
   const [workspaceRefreshToken, setWorkspaceRefreshToken] = useState(0);
+  const [directorySwitchBusy, setDirectorySwitchBusy] = useState(false);
   const [mentionRefreshToken, setMentionRefreshToken] = useState(0);
   const workspaceToggleRef = useRef<HTMLButtonElement | null>(null);
   const standardRightPanelWidthRef = useRef<number | null>(null);
@@ -7100,6 +7178,27 @@ function ChatWorkspaceSession({
                     ? '草稿中包含未清空的 @ 引用或附件，请先发送或移除后再切换目录。'
                     : null;
 
+  const setChatDirectoryDirect = async (directory: string): Promise<boolean> => {
+    if (dirSwitchBlockedReason !== null || directorySwitchBusy) return false;
+    setDirectorySwitchBusy(true);
+    setActionError(null);
+    try {
+      const receipt = await chatApi.setChatDirectory(data.chat.chatId, {
+        operationId: crypto.randomUUID(),
+        directory
+      });
+      const applied = data.applyAuthoritativeChat(receipt.chat);
+      onChatChanged(applied.chat);
+      await data.refresh().catch(() => undefined);
+      return receipt.changed;
+    } catch (error) {
+      setActionError(`切换工作区目录失败：${errorMessage(error)}`);
+      return false;
+    } finally {
+      setDirectorySwitchBusy(false);
+    }
+  };
+
   const submitDirectoryCommand = async (cmd: string): Promise<boolean> => {
     if (dirSwitchBlockedReason !== null) return false;
     return send(cmd, [], { preserveDraft: true });
@@ -7594,13 +7693,16 @@ function ChatWorkspaceSession({
         directorySuggestionsState={directorySuggestionsState}
         dirSwitchBlockedReason={dirSwitchBlockedReason}
         onRequestDirectorySuggestions={requestDirectorySuggestions}
-        onSubmitDirectoryCommand={submitDirectoryCommand}
+        onSelectDirectory={setChatDirectoryDirect}
+        directoryBusy={directorySwitchBusy}
+        rightRailVisible={!workspaceDrawerOpen && !isOverlayViewport}
+        onStartNewChat={onStartNewChat}
         menuOpen={menuOpen}
         menuRef={menuRef}
         menuTriggerRef={menuTriggerRef}
         onMenuOpenChange={setMenuOpen}
         onMenuKeyDown={onMenuKeyDown}
-        onOpenRolePicker={(trigger) => void openRolePicker(undefined, true, trigger)}
+        onOpenRolePicker={(trigger) => void openRolePicker(undefined, false, trigger)}
         roleSwitchBlocked={roleSwitchIntent !== null || roleSwitchBusy}
         settingsOpen={settingsOpen}
         onOpenTrajectory={() => setTrajectoryOpen(true)}

@@ -123,8 +123,7 @@ describe('chat directory pagination readback', () => {
     await waitFor(() =>
       expect(screen.getByText('当前目录：/authorized/new-cwd')).toBeVisible()
     );
-    expect(screen.getByText('目录已切换')).toBeVisible();
-    expect(screen.getByText('/cd ../next')).toBeVisible();
+    expect(screen.getByText(/工作区已切换至/)).toBeVisible();
     expect(screen.queryByText('/event-body-is-not-authority')).toBeNull();
     await waitFor(() => expect(chatApi.getProjectContext).toHaveBeenCalledTimes(2));
     expect(chatApi.getProjectContext).toHaveBeenNthCalledWith(1, chatId);

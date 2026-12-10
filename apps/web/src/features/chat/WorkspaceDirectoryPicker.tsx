@@ -177,6 +177,7 @@ export function WorkspaceDirectoryPicker({
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [pickerBusy, setPickerBusy] = useState(false);
   const [pickerError, setPickerError] = useState<string | null>(null);
+  const restoreTriggerFocusRef = useRef(false);
   const [filter, setFilter] = useState('');
 
   const triggerRef = useRef<HTMLButtonElement | null>(null);
@@ -309,6 +310,7 @@ export function WorkspaceDirectoryPicker({
       const result = await onSelect(expanded);
       if (result !== false) {
         recordRecentWorkspace(expanded);
+        restoreTriggerFocusRef.current = true;
         setOpen(false);
         triggerRef.current?.focus();
       }
@@ -349,6 +351,12 @@ export function WorkspaceDirectoryPicker({
 
   const leaf = value ? directoryLeafName(value) : (emptyLabel ?? directoryLeafName(undefined));
   const triggerDisabled = disabled || busy || blockedReason !== null;
+  useEffect(() => {
+    if (open || busy || !restoreTriggerFocusRef.current) return;
+    restoreTriggerFocusRef.current = false;
+    triggerRef.current?.focus();
+  }, [busy, open]);
+
   const recent = (recentDirectories ?? readRecentWorkspaces()).filter(
     (item) => !suggestedRoots.some((root) => root.path === item)
   );

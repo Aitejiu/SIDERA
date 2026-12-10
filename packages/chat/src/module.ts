@@ -52,6 +52,9 @@ class UnavailableChatService implements ChatService {
   async runLocalCommand(): Promise<import('./contracts.js').ChatLocalCommandReceipt> {
     throw this.#unavailable();
   }
+  async setDirectory(): Promise<import('./contracts.js').ChatSetDirectoryReceipt> {
+    throw this.#unavailable();
+  }
   async runShellCommand(): Promise<import('./contracts.js').ChatShellCommandReceipt> {
     throw this.#unavailable();
   }

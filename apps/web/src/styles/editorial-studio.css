@@ -10302,7 +10302,7 @@
 }
 
 .open-in-app--header .open-in-app__label {
-  max-width: 96px;
+  max-width: 112px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -10421,15 +10421,20 @@
     display: none;
   }
 
-  .chat-header__dir-btn > span,
-  .chat-terminal-trigger > span,
-  .chat-header .open-in-app__label {
+  .chat-terminal-trigger > span {
     display: none;
   }
 
   .chat-header__actions {
     gap: 3px;
     flex-wrap: nowrap;
+  }
+}
+
+@container chat-header (max-width: 620px) {
+  .chat-header .open-in-app__label,
+  .chat-header__dir-btn > span {
+    display: none;
   }
 }
 
@@ -10999,4 +11004,56 @@
   border-radius: 3px;
   background: var(--selection-bg);
   color: inherit;
+}
+
+/* CHAT-POLISH-1: quiet directory switches and compact header controls */
+.chat-directory-divider {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  margin: 10px auto;
+  padding: 0 10px;
+  min-height: 26px;
+  width: fit-content;
+  max-width: 100%;
+  color: var(--muted);
+  font-size: 11.5px;
+  line-height: 1.4;
+}
+
+.chat-directory-divider::before,
+.chat-directory-divider::after {
+  content: '';
+  width: 28px;
+  height: 1px;
+  background: var(--line);
+}
+
+.chat-header__pin {
+  color: var(--muted);
+}
+
+.chat-header__pin.is-pinned {
+  color: var(--focus);
+  background: var(--selection-bg);
+}
+
+.chat-git-pill__muted {
+  color: var(--muted);
+  font-size: 10.5px;
+}
+
+
+.chat-header__role-btn {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  font: inherit;
+  cursor: pointer;
+}
+
+.chat-header__role-btn:disabled {
+  cursor: default;
+  opacity: 0.72;
 }

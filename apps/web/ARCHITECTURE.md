@@ -285,6 +285,22 @@ The W14-T2 Web terminal directory/detail views, `TerminalDetailPage`, `useIntera
 - **MCP dialog**：the form transport switch is wrapped in a `传输协议` field and `ValueRows` empties render `没有环境变量。` / `没有请求头。` without a stray space.
 - **Testing**：`apps/web/test/ui-m3-runtimes-tabs-and-chat-polish.test.tsx` covers the three runtime tabs, quota/model/diagnostics content, the 320px list, verified/mismatch/unverified badges, 26px sidebar avatars and the MCP field copy. Runtime tests now open the `账号与模型` or `诊断与能力` tab instead of the removed diagnostics toggle.
 
+## CHAT-POLISH-1 quiet directory switching and header cleanup
+
+The chat header breadcrumb owns the single `WorkspaceDirectoryPicker`; its
+`onSelect` calls `chatApi.setChatDirectory` directly and the receipt is applied
+through the authoritative Chat readback. Successful `/cd` turns and `ui_direct`
+`directory.changed` records render as a quiet centered
+`📁 工作区已切换至 <name>` divider instead of a user bubble; pending/rejected/
+unknown manual commands keep their status card. The header merges Git branch
+and dirty/diff statistics into one button, promotes pinning to a one-click icon,
+hides the workspace-files button while the right mini rail is visible, and
+removes rename/role-switch duplication from the `⋯` menu. `OpenInAppButton`
+uses `Code2` for editors and `FolderOpen` for system reveal, keeping its label
+visible down to a 620px chat-header container. `todoSummary.ts` mirrors the
+Chat todo parser for future composer/sidebar rendering without importing the
+backend package.
+
 ## CHAT-M1 zero-persistence draft, triage sidebar and ⌘K palette
 
 - **`/chats/new` draft route (`App.tsx`、`ChatDraftHero.tsx`)**：`readRoute()` recognizes `/chats/new` (with optional `roleId`/`directory` query) as a draft route and never treats `new` as a chat id or requests `GET /api/chats/new`. `ChatDraftHero` keeps text/refs/attachments in the fixed `"__new__"` slot through `draft.ts`, persists role/directory/permission overrides separately, shows the selected agent card with runtime/model/thinking, dynamic opening prompts, `WorkspaceDirectoryPicker` and `PermissionModeMenu`, and only calls `POST /api/chats` on the first send. The first send derives a 28-character title, applies draft model/thinking overrides if present, uploads draft attachments to the new chat, submits the first message, clears the draft and opens `/chats/:chatId`. If the chat exists but a later step fails, the draft and blobs are migrated to that chat's draft slot before navigating, so no text is lost. The retired `NewChat.tsx` form is gone.

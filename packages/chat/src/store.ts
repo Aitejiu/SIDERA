@@ -16,6 +16,7 @@ import type {
   ChatRecordsPage,
   ChatRoleSwitchReceipt,
   ChatSearchHit,
+  ChatSetDirectoryReceipt,
   ChatShellCommandRecordData,
   ChatShellCommandReceipt,
   ChatSettingsOverrides,
@@ -26,10 +27,18 @@ import type {
   ChatAttachmentView,
   ChatProjectRefView
 } from './contracts.js';
+import {
+  publicTodoSummary,
+  type ChatTodoSummaryState
+} from './todoSummary.js';
 
 export interface ChatPendingHandoff {
   readonly handoffId: string;
-  readonly reason: 'runtime_switched' | 'role_switched' | 'session_lost';
+  readonly reason:
+    | 'runtime_switched'
+    | 'role_switched'
+    | 'session_lost'
+    | 'directory_switched';
   readonly coveredThroughInputId?: string;
   readonly fromRuntimeId?: string;
   readonly originalReasonCode?: string;
@@ -52,6 +61,7 @@ export interface ChatRow {
   readonly currentExecutionState?: string;
   readonly nativeSessionRef?: { readonly runtimeId: string; readonly sessionId: string };
   readonly pendingHandoff?: ChatPendingHandoff;
+  readonly todoSummary?: ChatTodoSummaryState;
   readonly runtimeCursor: number;
   readonly busyAttempts: number;
   readonly resumeCurrentExecution: boolean;
@@ -261,7 +271,8 @@ function pendingHandoffFrom(value: unknown): ChatPendingHandoff | undefined {
     raw.handoffId === '' ||
     (raw.reason !== 'runtime_switched' &&
       raw.reason !== 'role_switched' &&
-      raw.reason !== 'session_lost') ||
+      raw.reason !== 'session_lost' &&
+      raw.reason !== 'directory_switched') ||
     typeof raw.createdAt !== 'string' ||
     raw.createdAt === '' ||
     (raw.coveredThroughInputId !== undefined &&
@@ -305,6 +316,7 @@ function chatRow(value: unknown): ChatRow {
       | { runtimeId: string; sessionId: string }
       | undefined,
     pendingHandoff: pendingHandoffFrom(row.pending_handoff_json),
+    todoSummary: (parseJson(row.todo_summary_json) as ChatTodoSummaryState | undefined),
     runtimeCursor: number(row.runtime_cursor),
     busyAttempts: number(row.busy_attempts ?? 0),
     resumeCurrentExecution: bool(row.resume_current_execution ?? 0),
@@ -391,6 +403,32 @@ function controlRow(value: unknown): ChatControlRow {
     createdAt: string(row.created_at),
     updatedAt: string(row.updated_at)
   };
+}
+
+export function parseSetDirectoryReceipt(
+  value: string | undefined
+): ChatSetDirectoryReceipt | undefined {
+  if (typeof value !== 'string') return undefined;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(value) as unknown;
+  } catch {
+    return undefined;
+  }
+  if (typeof parsed !== 'object' || parsed === null) return undefined;
+  const receipt = parsed as Record<string, unknown>;
+  if (
+    typeof receipt.operationId !== 'string' ||
+    typeof receipt.chatId !== 'string' ||
+    (receipt.status !== 'accepted' && receipt.status !== 'duplicate') ||
+    typeof receipt.changed !== 'boolean' ||
+    typeof receipt.handoffArmed !== 'boolean' ||
+    typeof receipt.chat !== 'object' ||
+    receipt.chat === null
+  ) {
+    return undefined;
+  }
+  return parsed as unknown as ChatSetDirectoryReceipt;
 }
 
 export function parseApprovalControlReceipt(
@@ -626,6 +664,12 @@ export function toChatSummary(row: ChatRow): ChatSummary {
       ? {}
       : { currentExecutionState: row.currentExecutionState as ChatSummary['currentExecutionState'] }),
     ...(row.nativeSessionRef === undefined ? {} : { nativeSessionRef: row.nativeSessionRef }),
+    ...(row.todoSummary === undefined
+      ? {}
+      : (() => {
+          const summary = publicTodoSummary(row.todoSummary);
+          return summary === undefined ? {} : { todoSummary: summary };
+        })()),
     createdAt: row.createdAt,
     updatedAt: row.updatedAt
   };
@@ -962,6 +1006,183 @@ export class ChatStore {
     return result.changes === 1 ? this.getChat(chatId) : undefined;
   }
 
+  autoTitleChat(input: {
+    readonly chatId: string;
+    readonly expectedTitle: string;
+    readonly title: string;
+    readonly now: string;
+  }): ChatRecord | undefined {
+    return this.#db.transaction((): ChatRecord | undefined => {
+      const chat = this.getChat(input.chatId);
+      if (
+        chat === undefined ||
+        chat.title !== input.expectedTitle ||
+        chat.status !== 'active'
+      ) {
+        return undefined;
+      }
+      const result = this.#db
+        .prepare(
+          `UPDATE chat_chats
+           SET title = ?, revision = revision + 1, updated_at = ?
+           WHERE chat_id = ? AND title = ? AND status = 'active'`
+        )
+        .run(input.title, input.now, input.chatId, input.expectedTitle);
+      if (result.changes !== 1) return undefined;
+      const updated = this.getChat(input.chatId);
+      if (updated === undefined) return undefined;
+      return this.#appendRecordRow({
+        chatId: input.chatId,
+        kind: 'chat.renamed',
+        data: {
+          title: input.title,
+          revision: updated.revision,
+          autoDerived: true
+        }
+      });
+    })();
+  }
+
+  setTodoSummary(chatId: string, summary: ChatTodoSummaryState): boolean {
+    const result = this.#db
+      .prepare(
+        `UPDATE chat_chats SET todo_summary_json = ?, updated_at = ?
+         WHERE chat_id = ? AND status = 'active'`
+      )
+      .run(JSON.stringify(summary), this.#now(), chatId);
+    return result.changes === 1;
+  }
+
+  completeSetDirectory(input: {
+    readonly chatId: string;
+    readonly operationId: string;
+    readonly requestHash: string;
+    readonly targetDirectory: string;
+    readonly expectedFromDirectory: string | null;
+    readonly expectedNativeSessionRef: {
+      readonly runtimeId: string;
+      readonly sessionId: string;
+    } | null;
+    readonly nextNativeSessionRef: {
+      readonly runtimeId: string;
+      readonly sessionId: string;
+    } | null;
+    readonly nextPendingHandoff?: ChatPendingHandoff;
+    readonly changed: boolean;
+  }): {
+    readonly status: 'accepted' | 'missing' | 'archived' | 'busy' | 'stale';
+    readonly receipt?: ChatSetDirectoryReceipt;
+    readonly record?: ChatRecord;
+  } {
+    return this.#db.transaction(() => {
+      const chat = this.getChat(input.chatId);
+      if (chat === undefined) return { status: 'missing' as const };
+      if (chat.status === 'archived') return { status: 'archived' as const };
+      if (
+        chat.currentInputId !== undefined ||
+        chat.currentExecutionId !== undefined ||
+        this.countPendingInputs(input.chatId) > 0 ||
+        this.hasActiveCompactControl(input.chatId) ||
+        chat.stopOperationId !== undefined ||
+        this.findControl(input.chatId, 'approval', 'unknown') !== undefined
+      ) {
+        return { status: 'busy' as const };
+      }
+      if ((chat.directory ?? null) !== input.expectedFromDirectory) {
+        return { status: 'stale' as const };
+      }
+      const expectedNative = input.expectedNativeSessionRef;
+      if (
+        (chat.nativeSessionRef?.runtimeId ?? null) !== (expectedNative?.runtimeId ?? null) ||
+        (chat.nativeSessionRef?.sessionId ?? null) !== (expectedNative?.sessionId ?? null)
+      ) {
+        return { status: 'stale' as const };
+      }
+      if (!input.changed) {
+        const receipt: ChatSetDirectoryReceipt = {
+          operationId: input.operationId,
+          chatId: input.chatId,
+          status: 'accepted',
+          changed: false,
+          handoffArmed: chat.pendingHandoff?.reason === 'directory_switched',
+          chat: toChatSummary(chat)
+        };
+        this.insertControl({
+          operationId: input.operationId,
+          chatId: input.chatId,
+          kind: 'set_directory',
+          requestHash: input.requestHash,
+          status: 'completed',
+          receipt: receipt as unknown as Readonly<Record<string, unknown>>
+        });
+        return { status: 'accepted' as const, receipt };
+      }
+      const now = this.#now();
+      const pendingJson =
+        input.nextPendingHandoff === undefined
+          ? null
+          : JSON.stringify(input.nextPendingHandoff);
+      const nativeJson =
+        input.nextNativeSessionRef === null
+          ? null
+          : JSON.stringify(input.nextNativeSessionRef);
+      const nativeGuard =
+        expectedNative === null
+          ? 'native_session_ref_json IS NULL'
+          : 'native_session_ref_json IS NOT NULL';
+      const result = this.#db
+        .prepare(
+          `UPDATE chat_chats
+           SET directory = ?, native_session_ref_json = ?,
+               pending_handoff_json = CASE WHEN ? = 1 THEN ? ELSE pending_handoff_json END,
+               revision = revision + 1, updated_at = ?
+           WHERE chat_id = ? AND (directory IS ?) AND ${nativeGuard}`
+        )
+        .run(
+          input.targetDirectory,
+          nativeJson,
+          input.nextPendingHandoff === undefined ? 0 : 1,
+          pendingJson,
+          now,
+          input.chatId,
+          input.expectedFromDirectory
+        );
+      if (result.changes !== 1) return { status: 'stale' as const };
+      const updated = this.getChat(input.chatId);
+      if (updated === undefined) return { status: 'stale' as const };
+      const handoffArmed = input.nextPendingHandoff !== undefined;
+      const record = this.#appendRecordRow({
+        chatId: input.chatId,
+        kind: 'directory.changed',
+        data: {
+          operationId: input.operationId,
+          fromDirectory: chat.directory ?? null,
+          toDirectory: input.targetDirectory,
+          source: 'ui_direct',
+          handoffArmed
+        }
+      });
+      const receipt: ChatSetDirectoryReceipt = {
+        operationId: input.operationId,
+        chatId: input.chatId,
+        status: 'accepted',
+        changed: true,
+        handoffArmed,
+        chat: toChatSummary(updated),
+        ...(record === undefined ? {} : { record })
+      };
+      this.insertControl({
+        operationId: input.operationId,
+        chatId: input.chatId,
+        kind: 'set_directory',
+        requestHash: input.requestHash,
+        status: 'completed',
+        receipt: receipt as unknown as Readonly<Record<string, unknown>>
+      });
+      return { status: 'accepted' as const, receipt, ...(record === undefined ? {} : { record }) };
+    })();
+  }
+
   /**
    * Atomically arms the chat's one pending cross-Runtime handoff: the old
    * native-session pointer is no longer authoritative, so it is cleared and
@@ -1156,6 +1377,16 @@ export class ChatStore {
       .prepare(
         `SELECT COUNT(*) AS count FROM chat_inputs
          WHERE chat_id = ? AND status = 'pending'`
+      )
+      .get(chatId);
+    return number(record(row).count);
+  }
+
+  countMessageInputs(chatId: string): number {
+    const row = this.#db
+      .prepare(
+        `SELECT COUNT(*) AS count FROM chat_inputs
+         WHERE chat_id = ? AND kind = 'message'`
       )
       .get(chatId);
     return number(record(row).count);

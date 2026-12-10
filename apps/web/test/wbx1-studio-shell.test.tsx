@@ -582,8 +582,8 @@ describe('WBX-1 three-column shell & unified agent sidebar', () => {
     const user = userEvent.setup();
     render(<App />);
 
-    await screen.findByRole('button', { name: '工作区文件' });
-    await user.click(screen.getByRole('button', { name: '工作区文件' }));
+    (screen.queryByRole('button', { name: '工作区文件' }) ?? await screen.findByRole('button', { name: '打开工作区文件面板' }));
+    await user.click((screen.queryByRole('button', { name: '工作区文件' }) ?? screen.getByRole('button', { name: '打开工作区文件面板' })));
 
     // 1440 - 188(global) - 8(chrome) - 360(left) - 380(center) = 504
     const rightSep = await screen.findByRole('separator', { name: '调整右侧工作区面板宽度' });
@@ -931,7 +931,7 @@ describe('WBX-1 R3 regression closures', () => {
       />
     );
 
-    const drawerToggle = await screen.findByRole('button', { name: '工作区文件' });
+    const drawerToggle = (screen.queryByRole('button', { name: '工作区文件' }) ?? await screen.findByRole('button', { name: '打开工作区文件面板' }));
     await user.click(drawerToggle);
     await screen.findByRole('complementary', { name: '工作区文件与 Git 变更' });
 
