@@ -942,9 +942,12 @@
 }
 
 .assistant-role__model.is-verified {
-  border-color: color-mix(in srgb, var(--complete) 28%, var(--line));
-  background: color-mix(in srgb, var(--complete) 8%, var(--surface));
-  color: var(--complete);
+  min-height: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font-family: var(--font-ui);
 }
 
 .assistant-role__model.is-mismatch {

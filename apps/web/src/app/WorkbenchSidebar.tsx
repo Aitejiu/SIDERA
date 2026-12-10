@@ -7,6 +7,7 @@ import {
   type ReactNode,
   type RefObject
 } from 'react';
+import { createPortal } from 'react-dom';
 import {
   AlertCircle,
   Archive,
@@ -15,11 +16,16 @@ import {
   Boxes,
   ChevronDown,
   ChevronRight,
+  Circle,
+  CircleCheck,
+  CircleDot,
   Copy,
   Cpu,
   FolderPlus,
   GitBranch,
   KeyRound,
+  ListChecks,
+  LoaderCircle,
   MessageSquare,
   PanelLeftClose,
   PanelLeftOpen,
@@ -40,6 +46,7 @@ import type { SidebarSection } from './Sidebar.js';
 import type { WorkbenchSidebarGrouping } from './workbenchLayoutPrefs.js';
 import type {
   ChatSummary,
+  ChatTodoSummary,
   ChatWorkspaceSummary,
   RoleSummary,
   RuntimeConfigSummary,
@@ -50,7 +57,9 @@ import {
   chatIsWorktree,
   chatProjectPath,
   deriveChatTaskTitle,
+  isChatAttention,
   isChatRunning,
+  isConfirmedEmptyDraft,
   projectNameFromPath
 } from '../features/chat/chatOverview.js';
 import { RuntimeBrandIcon } from '../features/runtimes/RuntimeBrandIcon.js';
@@ -70,6 +79,7 @@ export interface WorkbenchSidebarProps {
   readonly runtimes?: readonly RuntimeInstallation[];
   readonly workspaceByChatId?: Readonly<Record<string, ChatWorkspaceSummary>>;
   readonly firstMessageByChatId?: Readonly<Record<string, string>>;
+  readonly emptyFirstMessageByChatId?: Readonly<Record<string, number>>;
   readonly loadingChats?: boolean;
   readonly chatError?: string | null;
   readonly loadingRoles?: boolean;
@@ -334,6 +344,7 @@ export function WorkbenchSidebar({
   runtimes = [],
   workspaceByChatId = {},
   firstMessageByChatId = {},
+  emptyFirstMessageByChatId = {},
   loadingChats = false,
   chatError = null,
   loadingRoles = false,
@@ -383,6 +394,15 @@ export function WorkbenchSidebar({
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
   const [contextIndex, setContextIndex] = useState(0);
   const [confirmingDeleteId, setConfirmingDeleteId] = useState<string | null>(null);
+  const [todoPreview, setTodoPreview] = useState<{
+    readonly chatId: string;
+    readonly title: string;
+    readonly summary: ChatTodoSummary;
+    readonly anchor: { readonly left: number; readonly top: number; readonly right: number; readonly bottom: number };
+  } | null>(null);
+  const todoPreviewRef = useRef<HTMLDivElement>(null);
+  const todoPillRef = useRef<HTMLButtonElement | null>(null);
+  const todoCloseTimerRef = useRef<number | null>(null);
   const menuRef = useRef<HTMLDivElement>(null);
   const contextToken = useRef<symbol>(Symbol('chat-context-menu'));
   const contextTriggerRef = useRef<HTMLButtonElement | null>(null);
@@ -431,7 +451,107 @@ export function WorkbenchSidebar({
   const resolveRuntimeForRole = (role: RoleSummary | undefined): RuntimeInstallation | undefined =>
     resolveRoleRuntime(role, configById, runtimeById);
 
+  const renderChatStatusSlot = (chat: ChatSummary, role: RoleSummary | undefined) => {
+    if (isChatAttention(chat)) {
+      if (chat.currentExecutionState === 'failed') {
+        return (
+          <AlertCircle
+            size={14}
+            className="workbench-status-slot__icon is-attention"
+            aria-label="执行失败"
+          />
+        );
+      }
+      if (chat.currentExecutionState === 'unknown') {
+        return (
+          <AlertCircle
+            size={14}
+            className="workbench-status-slot__icon is-attention"
+            aria-label="结果未确认"
+          />
+        );
+      }
+      return (
+        <Pause
+          size={13}
+          className="workbench-status-slot__icon is-attention"
+          aria-label="队列已暂停"
+        />
+      );
+    }
+    if (isChatRunning(chat)) {
+      return (
+        <LoaderCircle
+          size={12}
+          className="workbench-status-slot__spinner spin"
+          aria-label="运行中"
+        />
+      );
+    }
+    if (unreadChatIds.has(chat.chatId)) {
+      return (
+        <span
+          className="workbench-unread-dot workbench-status-slot__unread"
+          aria-label="未读"
+        />
+      );
+    }
+    if (role?.avatar !== undefined && role.avatar.trim() !== '') {
+      return <ActorAvatar name={role.name} avatar={role.avatar} size={14} />;
+    }
+    const runtime = resolveRuntimeForRole(role);
+    if (runtime !== undefined) {
+      return (
+        <span className="workbench-status-slot__brand">
+          <RuntimeBrandIcon kind={runtime.kind} brand={runtime.brand} size={13} />
+        </span>
+      );
+    }
+    return <span className="workbench-status-slot__idle" aria-hidden="true" />;
+  };
+
+  const cancelTodoClose = (): void => {
+    if (todoCloseTimerRef.current !== null) {
+      window.clearTimeout(todoCloseTimerRef.current);
+      todoCloseTimerRef.current = null;
+    }
+  };
+
+  const scheduleTodoClose = (): void => {
+    cancelTodoClose();
+    todoCloseTimerRef.current = window.setTimeout(() => {
+      todoCloseTimerRef.current = null;
+      setTodoPreview(null);
+    }, 160);
+  };
+
+  const openTodoPreview = (
+    event: {
+      readonly currentTarget: HTMLButtonElement;
+      stopPropagation(): void;
+    },
+    chat: ChatSummary
+  ): void => {
+    const summary = chat.todoSummary;
+    if (summary === undefined || summary.total === 0) return;
+    event.stopPropagation();
+    cancelTodoClose();
+    todoPillRef.current = event.currentTarget;
+    const rect = event.currentTarget.getBoundingClientRect();
+    setTodoPreview({
+      chatId: chat.chatId,
+      title: renderTaskTitle(chat, roleById.get(chat.roleId)),
+      summary,
+      anchor: { left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom }
+    });
+  };
+
   const activeRoles = useMemo(() => roles.filter((role) => !role.archived), [roles]);
+  const firstMessageFor = (chat: ChatSummary): string | undefined => {
+    const first = firstMessageByChatId[chat.chatId];
+    if (first !== undefined) return first;
+    return emptyFirstMessageByChatId[chat.chatId] === chat.revision ? '' : undefined;
+  };
   const activeRoleIdSet = useMemo(
     () => new Set(activeRoles.map((role) => role.roleId)),
     [activeRoles]
@@ -441,11 +561,26 @@ export function WorkbenchSidebar({
 
   const matchesChat = (chat: ChatSummary, role: RoleSummary | undefined): boolean => {
     if (normalizedQuery === '') return true;
-    const title = deriveChatTaskTitle(chat, role?.name, firstMessageByChatId[chat.chatId]);
+    const title = deriveChatTaskTitle(chat, role?.name, firstMessageFor(chat));
     return matchesAnyPinyin(
       [title, chat.title, chat.directory, role?.name, role?.description],
       normalizedQuery
     );
+  };
+
+  // Herdr-style ordering: real conversations before confirmed empty drafts,
+  // attention before running before idle, then newest activity first.
+  const compareChats = (left: ChatSummary, right: ChatSummary): number => {
+    const leftEmpty = firstMessageFor(left) === '' ? 1 : 0;
+    const rightEmpty = firstMessageFor(right) === '' ? 1 : 0;
+    if (leftEmpty !== rightEmpty) return leftEmpty - rightEmpty;
+    const rank = (chat: ChatSummary): number =>
+      isChatAttention(chat) ? 0 : isChatRunning(chat) ? 1 : 2;
+    const urgency = rank(left) - rank(right);
+    if (urgency !== 0) return urgency;
+    const updated = right.updatedAt.localeCompare(left.updatedAt);
+    if (updated !== 0) return updated;
+    return left.chatId.localeCompare(right.chatId);
   };
 
   const pinnedChats = useMemo(
@@ -557,6 +692,13 @@ export function WorkbenchSidebar({
         const leftTemporary = left.path === null;
         const rightTemporary = right.path === null;
         if (leftTemporary !== rightTemporary) return leftTemporary ? 1 : -1;
+        const leftUrgent = left.chats.some(
+          (chat) => isChatAttention(chat) || isChatRunning(chat)
+        );
+        const rightUrgent = right.chats.some(
+          (chat) => isChatAttention(chat) || isChatRunning(chat)
+        );
+        if (leftUrgent !== rightUrgent) return leftUrgent ? -1 : 1;
         return right.latestAt.localeCompare(left.latestAt);
       });
   }, [normalizedQuery, roleById, unpinnedChats, workspaceByChatId]);
@@ -625,7 +767,7 @@ export function WorkbenchSidebar({
   ) => renderRoleAvatar(role, resolveRuntimeForRole(role), size, fallbackBoxSize);
 
   const renderTaskTitle = (chat: ChatSummary, role: RoleSummary | undefined): string =>
-    deriveChatTaskTitle(chat, role?.name, firstMessageByChatId[chat.chatId]);
+    deriveChatTaskTitle(chat, role?.name, firstMessageFor(chat));
 
   const renderTaskMeta = (
     chat: ChatSummary,
@@ -761,16 +903,17 @@ export function WorkbenchSidebar({
   ) => {
     const isActive = chat.chatId === activeChatId;
     const isRenaming = renamingChatId === chat.chatId;
-    const unread = unreadChatIds.has(chat.chatId);
-    const title =
-      variant === 'recent' ? chat.title || '未命名聊天' : renderTaskTitle(chat, role);
+    const title = renderTaskTitle(chat, role);
+    const emptyDraft = isConfirmedEmptyDraft(chat, role?.name, firstMessageFor(chat));
+    const todo = chat.todoSummary;
+    const hasTodo = todo !== undefined && todo.total > 0;
     const collapsed = collapsedParentIds.has(chat.chatId);
     const rowClass =
       variant === 'project'
-        ? `workbench-project-row${isActive ? ' is-active' : ''}`
+        ? `workbench-project-row${isActive ? ' is-active' : ''}${hasTodo ? ' has-todo' : ''}`
         : variant === 'session'
-          ? `workbench-session-row${isActive ? ' is-active' : ''}`
-          : `workbench-recent-row${isActive ? ' is-active' : ''}`;
+          ? `workbench-session-row${isActive ? ' is-active' : ''}${hasTodo ? ' has-todo' : ''}`
+          : `workbench-recent-row${isActive ? ' is-active' : ''}${hasTodo ? ' has-todo' : ''}`;
     const avatarClass =
       variant === 'project'
         ? 'workbench-project-row__avatar'
@@ -798,7 +941,7 @@ export function WorkbenchSidebar({
         key={chat.chatId}
         className={`workbench-row-wrap${options.child === true ? ' is-child' : ''}${
           isActive ? ' is-active' : ''
-        }`}
+        }${hasTodo ? ' has-todo' : ''}`}
         style={
           options.child === true
             ? { paddingLeft: 18 + Math.max(0, (options.depth ?? 1) - 1) * 14 }
@@ -836,7 +979,7 @@ export function WorkbenchSidebar({
         ) : null}
         {isRenaming ? (
           <div className={`${rowClass} workbench-row--renaming`}>
-            <span className={avatarClass}>{renderRuntimeAvatar(role, 26, 26)}</span>
+            <span className={avatarClass}>{renderChatStatusSlot(chat, role)}</span>
             <span className={bodyClass}>
               <InlineTitleInput
                 initialValue={chat.title}
@@ -859,11 +1002,10 @@ export function WorkbenchSidebar({
             onDoubleClick={() => startRename(chat)}
             title={chat.directory ? `${title} · ${chat.directory}` : title}
           >
-            <span className={avatarClass}>{renderRuntimeAvatar(role, 26, 26)}</span>
+            <span className={avatarClass}>{renderChatStatusSlot(chat, role)}</span>
             <span className={bodyClass}>
-              <span className={titleClass}>
-                {unread ? <span className="workbench-unread-dot" aria-label="未读" /> : null}
-                {variant === 'recent' ? <strong>{title}</strong> : title}
+              <span className={`${titleClass}${emptyDraft ? ' is-empty-draft' : ''}`}>
+                {title}
               </span>
               {renderTaskMeta(chat, role, {
                 showAgentName:
@@ -886,6 +1028,43 @@ export function WorkbenchSidebar({
             </time>
           </button>
         )}
+        {hasTodo ? (
+          <button
+            type="button"
+            className={`workbench-todo-pill${
+              todo.completed === todo.total ? ' is-complete' : ''
+            }`}
+            style={{
+              left: options.child === true
+                ? 18 + Math.max(0, (options.depth ?? 1) - 1) * 14 + 27
+                : 30
+            }}
+            aria-label={`查看 ${title} 的待办清单`}
+            aria-haspopup="dialog"
+            onClick={(event) => openTodoPreview(event, chat)}
+            onMouseEnter={(event) => {
+              openTodoPreview(event, chat);
+            }}
+            onMouseLeave={scheduleTodoClose}
+            onKeyDown={(event) => {
+              if (event.key === 'Enter' || event.key === ' ') {
+                event.stopPropagation();
+              }
+            }}
+          >
+            {todo.completed === todo.total ? (
+              <CircleCheck size={11} aria-hidden="true" />
+            ) : (
+              <ListChecks size={11} aria-hidden="true" />
+            )}
+            <span className="tabular-nums">
+              {todo.completed}/{todo.total}
+            </span>
+            {todo.completed !== todo.total && todo.activeText !== undefined ? (
+              <span className="workbench-todo-pill__active">{todo.activeText}</span>
+            ) : null}
+          </button>
+        ) : null}
         {!isRenaming ? rowActions(chat) : null}
       </div>
     );
@@ -894,12 +1073,14 @@ export function WorkbenchSidebar({
   const renderTree = (
     groupChats: readonly ChatSummary[],
     variant: 'project' | 'session' | 'recent' = 'project',
-    options: { readonly showAgentName?: boolean } = {}
+    options: { readonly showAgentName?: boolean; readonly sort?: boolean } = {}
   ) => {
-    const ids = new Set(groupChats.map((chat) => chat.chatId));
+    const orderedChats =
+      options.sort === false ? [...groupChats] : [...groupChats].sort(compareChats);
+    const ids = new Set(orderedChats.map((chat) => chat.chatId));
     const childrenByParent = new Map<string, ChatSummary[]>();
     const roots: ChatSummary[] = [];
-    for (const chat of groupChats) {
+    for (const chat of orderedChats) {
       if (
         chat.parentChatId !== undefined &&
         chat.parentChatId !== chat.chatId &&
@@ -942,7 +1123,7 @@ export function WorkbenchSidebar({
     };
     for (const root of roots) renderNode(root, 0, false);
     // Cyclic or otherwise unrooted nodes still render as top-level rows.
-    for (const chat of groupChats) {
+    for (const chat of orderedChats) {
       if (!structurallyReachable.has(chat.chatId) && !visited.has(chat.chatId)) {
         renderNode(chat, 0, false);
       }
@@ -958,7 +1139,7 @@ export function WorkbenchSidebar({
     const confirming = confirmingDeleteId === chat.chatId;
     return (
       <div key={chat.chatId} className="workbench-archive-row">
-        <span className="workbench-project-row__avatar">{renderRuntimeAvatar(role, 26, 26)}</span>
+        <span className="workbench-project-row__avatar">{renderChatStatusSlot(chat, role)}</span>
         <span className="workbench-project-row__body">
           <span className="workbench-project-row__title">{chat.title || '未命名聊天'}</span>
           <span className="workbench-project-row__sub">
@@ -1179,6 +1360,76 @@ export function WorkbenchSidebar({
       document.removeEventListener('keydown', handleKeyDown, true);
     };
   }, [contextMenu]);
+
+  useEffect(() => {
+    if (todoPreview === null) return;
+    const token = Symbol('workbench-todo-preview');
+    pushOverlay(token);
+    const close = (restoreFocus: boolean) => {
+      cancelTodoClose();
+      setTodoPreview(null);
+      if (restoreFocus) {
+        const pill = todoPillRef.current;
+        if (pill !== null && pill.isConnected) {
+          window.requestAnimationFrame(() => pill.focus());
+        }
+      }
+    };
+    const handleKeyDown = (event: globalThis.KeyboardEvent) => {
+      if (!isTopOverlay(token)) return;
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        close(true);
+      }
+    };
+    const handlePointerDown = (event: PointerEvent) => {
+      const target = event.target as Node | null;
+      if (target !== null && todoPreviewRef.current?.contains(target)) return;
+      if (target instanceof Element && target.closest('.workbench-todo-pill') !== null) return;
+      close(false);
+    };
+    const handleScroll = () => close(false);
+    document.addEventListener('keydown', handleKeyDown, true);
+    document.addEventListener('pointerdown', handlePointerDown, true);
+    window.addEventListener('scroll', handleScroll, true);
+    window.addEventListener('resize', handleScroll);
+    return () => {
+      removeOverlay(token);
+      cancelTodoClose();
+      document.removeEventListener('keydown', handleKeyDown, true);
+      document.removeEventListener('pointerdown', handlePointerDown, true);
+      window.removeEventListener('scroll', handleScroll, true);
+      window.removeEventListener('resize', handleScroll);
+    };
+  }, [todoPreview]);
+
+  const todoPreviewStyle = (() => {
+    if (todoPreview === null) return undefined;
+    const width = 296;
+    const margin = 12;
+    const maxHeight = Math.min(360, window.innerHeight - margin * 2);
+    const left = Math.min(
+      Math.max(margin, todoPreview.anchor.right - width),
+      Math.max(margin, window.innerWidth - width - margin)
+    );
+    const estimatedHeight = Math.min(maxHeight, 58 + todoPreview.summary.items.length * 26);
+    const openUp =
+      todoPreview.anchor.bottom + estimatedHeight + margin > window.innerHeight;
+    return openUp
+      ? {
+          left,
+          bottom: window.innerHeight - todoPreview.anchor.top + 6,
+          width,
+          maxHeight
+        }
+      : {
+          left,
+          top: todoPreview.anchor.bottom + 6,
+          width,
+          maxHeight
+        };
+  })();
 
   const menuStyle = (() => {
     if (contextMenu === null) return undefined;
@@ -1430,7 +1681,7 @@ export function WorkbenchSidebar({
                       <span>置顶</span>
                     </div>
                     <div className="workbench-project-group__sessions">
-                      {renderTree(visiblePinnedChats, 'session', { showAgentName: true })}
+                      {renderTree(visiblePinnedChats, 'session', { showAgentName: true, sort: false })}
                     </div>
                   </section>
                 ) : null}
@@ -1660,6 +1911,52 @@ export function WorkbenchSidebar({
           </button>
         </>
       ) : null}
+
+      {todoPreview !== null
+        ? createPortal(
+            <div
+              ref={todoPreviewRef}
+              className="workbench-todo-popover"
+              role="dialog"
+              aria-label={`${todoPreview.title} 的待办清单`}
+              style={todoPreviewStyle}
+              onClick={(event) => event.stopPropagation()}
+              onMouseEnter={cancelTodoClose}
+              onMouseLeave={scheduleTodoClose}
+            >
+              <div className="workbench-todo-popover__head">
+                <ListChecks size={14} aria-hidden="true" />
+                <strong title={todoPreview.title}>{todoPreview.title}</strong>
+                <span className="tabular-nums">
+                  {todoPreview.summary.completed}/{todoPreview.summary.total}
+                </span>
+              </div>
+              {todoPreview.summary.activeText !== undefined ? (
+                <p className="workbench-todo-popover__active">
+                  {todoPreview.summary.activeText}
+                </p>
+              ) : null}
+              <ul className="workbench-todo-popover__list">
+                {todoPreview.summary.items.map((item, index) => (
+                  <li
+                    key={`${index}:${item.content}`}
+                    className={`workbench-todo-popover__item is-${item.status}`}
+                  >
+                    {item.status === 'completed' ? (
+                      <CircleCheck size={13} aria-hidden="true" />
+                    ) : item.status === 'in_progress' ? (
+                      <CircleDot size={13} aria-hidden="true" />
+                    ) : (
+                      <Circle size={13} aria-hidden="true" />
+                    )}
+                    <span>{item.content}</span>
+                  </li>
+                ))}
+              </ul>
+            </div>,
+            document.body
+          )
+        : null}
 
       {contextMenu !== null ? (
         <div

@@ -1,12 +1,15 @@
 import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
-  Check,
   ChevronDown,
   ChevronRight,
+  Circle,
+  CircleCheck,
+  CircleDot,
   FileText,
   GitBranch,
   Globe,
+  ListChecks,
   LoaderCircle,
   Pencil,
   Plug,
@@ -57,17 +60,22 @@ function previewStateLabel(state: TracePreview['state']): string {
 
 function stepStatusLabel(status: TraceToolStatus): string {
   switch (status) {
-    case 'completed':
-      return '成功';
     case 'failed':
       return '失败';
     case 'in_progress':
       return '进行中';
     case 'pending':
       return '等待中';
-    default:
+    case 'unknown':
       return '状态未知';
+    default:
+      return '';
   }
+}
+
+function basenameOf(value: string): string {
+  const parts = value.split(/[/\\]+/).filter(Boolean);
+  return parts.at(-1) ?? value;
 }
 
 function CategoryIcon({ category }: { readonly category: ToolActivityCategory }) {
@@ -80,6 +88,8 @@ function CategoryIcon({ category }: { readonly category: ToolActivityCategory })
       return <Search size={13} aria-hidden="true" />;
     case 'command':
       return <Terminal size={13} aria-hidden="true" />;
+    case 'todo':
+      return <ListChecks size={13} aria-hidden="true" />;
     case 'skill':
       return <Sparkles size={13} aria-hidden="true" />;
     case 'mcp':
@@ -165,52 +175,54 @@ function StepRow({
   return (
     <li className={`turn-activity__step turn-activity__step--${step.status}`}>
       <div className="turn-activity__step-main">
-        <button
-          type="button"
-          className="turn-activity__step-toggle"
-          aria-expanded={stepOpen}
-          aria-controls={detailId}
-          onClick={() => setStepOpen((open) => !open)}
-        >
-          <span className="turn-activity__step-cat" aria-hidden="true">
-            {step.status === 'in_progress' || step.status === 'pending' ? (
-              <LoaderCircle size={13} className="spin" />
-            ) : step.status === 'failed' ? (
-              <AlertTriangle size={13} />
-            ) : (
-              <CategoryIcon category={step.category} />
-            )}
-          </span>
-          <span className="turn-activity__step-headline" title={step.detailTarget ?? step.headline}>
-            {step.headline}
-          </span>
-          {compactTarget !== null ? (
-            <code className="turn-activity__step-raw" title={compactTarget}>
-              {compactTarget}
-            </code>
-          ) : null}
-          <span className={`turn-activity__step-status turn-activity__step-status--${step.status}`}>
-            {step.status === 'completed' ? (
-              <Check size={11} aria-hidden="true" />
-            ) : null}
-            <span>{stepStatusLabel(step.status)}</span>
-          </span>
-          {stepOpen ? (
-            <ChevronDown size={12} className="turn-activity__step-chevron" aria-hidden="true" />
-          ) : (
-            <ChevronRight size={12} className="turn-activity__step-chevron" aria-hidden="true" />
-          )}
-        </button>
-        {fileTarget !== null && onOpenWorkspaceFile !== undefined ? (
+        <div className="turn-activity__step-line">
           <button
             type="button"
-            className="turn-activity__file-link quiet-button"
-            aria-label={`查看文件 ${fileTarget.relativePath}`}
-            onClick={() => onOpenWorkspaceFile(fileTarget)}
+            className="turn-activity__step-toggle"
+            aria-expanded={stepOpen}
+            aria-controls={detailId}
+            onClick={() => setStepOpen((open) => !open)}
           >
-            查看文件
+            <span className="turn-activity__step-cat" aria-hidden="true">
+              {step.status === 'in_progress' || step.status === 'pending' ? (
+                <LoaderCircle size={13} className="spin" />
+              ) : step.status === 'failed' ? (
+                <AlertTriangle size={13} />
+              ) : (
+                <CategoryIcon category={step.category} />
+              )}
+            </span>
+            <span className="turn-activity__step-headline" title={step.detailTarget ?? step.headline}>
+              {step.headline}
+            </span>
+            {fileTarget === null && compactTarget !== null ? (
+              <code className="turn-activity__step-raw" title={compactTarget}>
+                {compactTarget}
+              </code>
+            ) : null}
+            {step.status !== 'completed' ? (
+              <span className={`turn-activity__step-status turn-activity__step-status--${step.status}`}>
+                {step.status === 'failed' ? <AlertTriangle size={11} aria-hidden="true" /> : null}
+                <span>{stepStatusLabel(step.status)}</span>
+              </span>
+            ) : null}
+            {stepOpen ? (
+              <ChevronDown size={12} className="turn-activity__step-chevron" aria-hidden="true" />
+            ) : (
+              <ChevronRight size={12} className="turn-activity__step-chevron" aria-hidden="true" />
+            )}
           </button>
-        ) : null}
+          {fileTarget !== null && onOpenWorkspaceFile !== undefined ? (
+            <button
+              type="button"
+              className="turn-activity__step-file"
+              aria-label={`查看文件 ${fileTarget.relativePath}`}
+              onClick={() => onOpenWorkspaceFile(fileTarget)}
+            >
+              {basenameOf(fileTarget.relativePath)}
+            </button>
+          ) : null}
+        </div>
         {stepOpen ? (
           <div id={detailId} className="turn-activity__step-detail">
             {tool.startMissing ? (
@@ -219,11 +231,37 @@ function StepRow({
             {tool.resultMissing ? (
               <p className="turn-activity__note">结果尚未提供；状态仅反映已观察记录。</p>
             ) : null}
-            <StepPreviewBlock label="输入参数" preview={tool.input} />
-            <StepPreviewBlock label="输出结果" preview={tool.output} />
-            {tool.error.state !== 'missing' || step.status === 'failed' ? (
-              <StepPreviewBlock label="错误信息" preview={tool.error} />
-            ) : null}
+            {step.category === 'todo' && step.todoItems !== undefined ? (
+              <ul className="turn-activity__todo-list" aria-label="待办条目">
+                {step.todoItems.map((item, index) => (
+                  <li
+                    key={`${index}:${item.content}`}
+                    className={`turn-activity__todo-item is-${item.status}`}
+                  >
+                    {item.status === 'completed' ? (
+                      <CircleCheck size={13} aria-hidden="true" />
+                    ) : item.status === 'in_progress' ? (
+                      <CircleDot size={13} aria-hidden="true" />
+                    ) : (
+                      <Circle size={13} aria-hidden="true" />
+                    )}
+                    <span>
+                      {item.status === 'in_progress'
+                        ? item.activeForm ?? item.content
+                        : item.content}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            ) : (
+              <>
+                <StepPreviewBlock label="输入参数" preview={tool.input} />
+                <StepPreviewBlock label="输出结果" preview={tool.output} />
+                {tool.error.state !== 'missing' || step.status === 'failed' ? (
+                  <StepPreviewBlock label="错误信息" preview={tool.error} />
+                ) : null}
+              </>
+            )}
           </div>
         ) : null}
       </div>
@@ -284,9 +322,7 @@ export function TurnActivityTimeline({
       : null;
   const elapsedLabel =
     elapsedSeconds !== null && Number.isFinite(elapsedSeconds)
-      ? isRunning
-        ? `${elapsedSeconds.toFixed(1)}s`
-        : `耗时 ${elapsedSeconds.toFixed(1)}s`
+      ? `${elapsedSeconds.toFixed(1)}s`
       : null;
 
   return (
@@ -304,25 +340,27 @@ export function TurnActivityTimeline({
       >
         <span className="turn-activity__lead">
           {isRunning ? (
-            <span className="turn-activity__pulse" aria-hidden="true" />
-          ) : null}
+            <LoaderCircle size={12} className="spin turn-activity__spinner" aria-hidden="true" />
+          ) : (
+            <span className="turn-activity__caret" aria-hidden="true">
+              {expanded ? '▾' : '▸'}
+            </span>
+          )}
           <span className="turn-activity__summary-text">
             {isRunning
               ? (summary.activeHeadline ?? '正在生成回复…')
               : summary.settledSummaryLabel}
           </span>
-        </span>
-        <span className="turn-activity__badges">
-          {summary.steps.length > 0 ? (
-            <span className="turn-activity__badge tabular-nums">
-              {isRunning
-                ? `${summary.completedCount}/${summary.steps.length} 步`
-                : `${summary.steps.length} 步`}
+          {isRunning && summary.steps.length > 0 ? (
+            <span className="turn-activity__meta tabular-nums">
+              · 已完成 {summary.completedCount}/{summary.steps.length} 步
             </span>
           ) : null}
           {elapsedLabel !== null ? (
-            <span className="turn-activity__badge tabular-nums">{elapsedLabel}</span>
+            <span className="turn-activity__meta tabular-nums">· {elapsedLabel}</span>
           ) : null}
+        </span>
+        <span className="turn-activity__badges">
           {summary.failedCount > 0 ? (
             <span className="turn-activity__badge turn-activity__badge--failed">
               <AlertTriangle size={11} aria-hidden="true" />
@@ -346,13 +384,13 @@ export function TurnActivityTimeline({
         <div className="turn-activity__live-peek" aria-label="最近工具步骤">
           {summary.steps.slice(-3).map((step) => (
             <div className={`turn-activity__live-step turn-activity__live-step--${step.status}`} key={step.key}>
-              <span aria-hidden="true">
+              <span className="turn-activity__live-icon" aria-hidden="true">
                 {step.status === 'failed' ? (
                   <AlertTriangle size={11} />
-                ) : step.status === 'completed' ? (
-                  <Check size={11} />
-                ) : (
+                ) : step.status === 'in_progress' || step.status === 'pending' ? (
                   <LoaderCircle size={11} className="spin" />
+                ) : (
+                  <CategoryIcon category={step.category} />
                 )}
               </span>
               <span>{step.headline}</span>

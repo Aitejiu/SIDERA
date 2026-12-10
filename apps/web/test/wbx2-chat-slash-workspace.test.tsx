@@ -880,7 +880,7 @@ describe('WBX-2 ChatWorkspace topbar, popover, stream, @ lazy crawl & unified ri
       expect(screen.getByText('✦ code-review')).toBeVisible();
     });
     expect(screen.getByText('审查 App.tsx')).toBeVisible();
-    expect(await screen.findByText(/openai \/ gpt-6\.2-sol · xhigh · 请求值（未核验）/)).toBeVisible();
+    expect(await screen.findByText(/gpt-6\.2-sol · xhigh · 请求值（未核验）/)).toBeVisible();
     expect(screen.getByText('审查完毕，状态清晰。')).toBeVisible();
 
     // Assistant footer holds copy + trace (+ TurnSnapshotPanel inside open trace) + facts + time
@@ -1238,7 +1238,7 @@ describe('WBX-2 ChatWorkspace topbar, popover, stream, @ lazy crawl & unified ri
       />
     );
 
-    const trigger = screen.getByRole('button', { name: /已思考 · 执行了 1 个步骤/ });
+    const trigger = screen.getByRole('button', { name: /思考并执行了 1 个步骤/ });
     expect(trigger).toHaveAttribute('aria-expanded', 'false');
     await user.click(trigger);
     expect(trigger).toHaveAttribute('aria-expanded', 'true');

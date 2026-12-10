@@ -468,11 +468,11 @@ describe('UI-M3 chat model verification badge', () => {
       expect(document.querySelector('.assistant-role__model.is-verified')).not.toBeNull();
     });
     expect(document.querySelector('.assistant-role__model')?.textContent).toBe(
-      'opencode-go / deepseek-v4.1-flash'
+      'deepseek-v4.1-flash'
     );
     expect(document.querySelector('.assistant-role__model')).toHaveAttribute(
       'title',
-      '底层协议实测回传模型'
+      'opencode-go / deepseek-v4.1-flash'
     );
   });
 
@@ -488,7 +488,7 @@ describe('UI-M3 chat model verification badge', () => {
       expect(document.querySelector('.assistant-role__model.is-mismatch')).not.toBeNull();
     });
     expect(document.querySelector('.assistant-role__model')?.textContent).toBe(
-      'opencode-go / reported-model · low · 请求 requested-model'
+      'reported-model · low · 请求 requested-model'
     );
     expect(document.querySelector('.assistant-role__model')).toHaveAttribute(
       'title',
@@ -503,7 +503,7 @@ describe('UI-M3 chat model verification badge', () => {
       expect(document.querySelector('.assistant-role__model.is-unverified')).not.toBeNull();
     });
     expect(document.querySelector('.assistant-role__model')?.textContent).toBe(
-      'opencode-go / deepseek-v4.1-flash · 请求值（未核验）'
+      'deepseek-v4.1-flash · 请求值（未核验）'
     );
   });
 });
@@ -609,7 +609,7 @@ describe('UI-M3 IM-style sidebar rows', () => {
     expect(projectRow).not.toBeNull();
     const projectAvatar = projectRow!.querySelector('.workbench-project-row__avatar .actor-avatar');
     expect(projectAvatar).not.toBeNull();
-    expect(projectAvatar).toHaveStyle({ width: '26px', height: '26px' });
+    expect(projectAvatar).toHaveStyle({ width: '14px', height: '14px' });
     expect(within(projectRow as HTMLElement).getByText('发布审查员')).toBeVisible();
     expect(within(projectRow as HTMLElement).getByText('🌿 feat/ui-m3-r2')).toBeVisible();
 
@@ -633,7 +633,7 @@ describe('UI-M3 IM-style sidebar rows', () => {
     expect(recentRow).not.toBeNull();
     const recentAvatar = recentRow!.querySelector('.workbench-recent-row__avatar .actor-avatar');
     expect(recentAvatar).not.toBeNull();
-    expect(recentAvatar).toHaveStyle({ width: '26px', height: '26px' });
+    expect(recentAvatar).toHaveStyle({ width: '14px', height: '14px' });
     expect(within(recentRow as HTMLElement).getByText('发布审查员')).toBeVisible();
     expect(within(recentRow as HTMLElement).getByText('feat/ui-m3-r2')).toBeVisible();
   });
@@ -681,10 +681,9 @@ describe('UI-M3 IM-style sidebar rows', () => {
       (group) => group.textContent?.includes('无头像助手')
     );
     const fallback = plainGroup!.querySelector<HTMLElement>(
-      '.workbench-session-row .workbench-agent-fallback-icon'
+      '.workbench-session-row .workbench-status-slot__idle'
     );
     expect(fallback).not.toBeNull();
-    expect(fallback).toHaveStyle({ width: '26px', height: '26px' });
 
     const otherGroup = Array.from(container.querySelectorAll('.workbench-agent-group')).find(
       (group) => group.textContent?.includes('其他会话')

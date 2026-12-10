@@ -13,8 +13,14 @@ const RUNNING_STATES: ReadonlySet<ExecutionState> = new Set([
 const DEFAULT_TITLES: ReadonlySet<string> = new Set([
   '',
   'Untitled chat',
-  '未命名聊天'
+  '未命名聊天',
+  '未命名任务',
+  '新对话'
 ]);
+
+const SKILL_PREFIX = /^\s*\[Skill:\s*[^\]]+\]\s*/i;
+const QUOTE_PREFIX = /^\s*>\s?/;
+const MENTION_ONLY = /^\s*@\S+\s*$/;
 
 export function isChatRunning(chat: ChatSummary): boolean {
   return chat.currentExecutionState !== undefined && RUNNING_STATES.has(chat.currentExecutionState);
@@ -60,6 +66,58 @@ export function projectNameFromPath(path: string | null): string {
   return sepIndex >= 0 ? trimmed.slice(sepIndex + 1) : trimmed;
 }
 
+export function isDefaultChatTitle(
+  chat: ChatSummary,
+  roleName: string | undefined
+): boolean {
+  const current = chat.title.trim();
+  const roleDefault = roleName?.trim() ?? '';
+  return DEFAULT_TITLES.has(current) || (roleDefault !== '' && current === roleDefault);
+}
+
+function trimTaskPunctuation(value: string): string {
+  return value
+    .replace(/^[\s"'“”‘’、，。！？!?；;：:.,\-—]+/, '')
+    .replace(/[\s"'“”‘’、，。！？!?；;：:.,\-—]+$/, '')
+    .trim();
+}
+
+function truncateTaskTitle(value: string, max = 34): string {
+  const chars = Array.from(value);
+  if (chars.length <= max) return value;
+  const head = chars.slice(0, max - 1).join('');
+  const boundary = Math.max(
+    head.lastIndexOf(' '),
+    head.lastIndexOf('，'),
+    head.lastIndexOf('。'),
+    head.lastIndexOf('、'),
+    head.lastIndexOf('；'),
+    head.lastIndexOf('：')
+  );
+  const sliced = boundary >= Math.floor(max / 2) ? head.slice(0, boundary) : head;
+  return `${trimTaskPunctuation(sliced)}…`;
+}
+
+/** Cleans a first user message into a short, human task title. */
+export function cleanChatTaskTitle(raw: string): string {
+  const bodyLines: string[] = [];
+  let started = false;
+  for (const rawLine of raw.split(/\r?\n/)) {
+    const line = rawLine.replace(SKILL_PREFIX, '');
+    if (!started) {
+      if (line.trim() === '') continue;
+      if (QUOTE_PREFIX.test(line)) continue;
+      if (MENTION_ONLY.test(line)) continue;
+      started = true;
+    }
+    bodyLines.push(line);
+  }
+  let text = bodyLines.join(' ').replace(/\s+/g, ' ').trim();
+  text = text.replace(/^!\s*/, '').replace(/^\/cd\b\s*/i, '');
+  while (SKILL_PREFIX.test(text)) text = text.replace(SKILL_PREFIX, '');
+  return trimTaskPunctuation(text);
+}
+
 export function deriveChatTaskTitle(
   chat: ChatSummary,
   roleName: string | undefined,
@@ -67,12 +125,22 @@ export function deriveChatTaskTitle(
 ): string {
   const current = chat.title.trim();
   const roleDefault = roleName?.trim() ?? '';
-  const looksDefault =
-    DEFAULT_TITLES.has(current) || (roleDefault !== '' && current === roleDefault);
-  if (!looksDefault) return current;
-  const message = firstUserMessage?.replace(/\s+/g, ' ').trim() ?? '';
-  if (message === '') return current === '' ? '未命名任务' : current;
-  return message.slice(0, 28);
+  if (!isDefaultChatTitle(chat, roleName)) return current;
+  if (firstUserMessage !== undefined) {
+    const cleaned = cleanChatTaskTitle(firstUserMessage);
+    if (cleaned !== '') return truncateTaskTitle(cleaned);
+    return roleDefault !== '' ? `新对话 · ${roleDefault}` : '新对话';
+  }
+  return current === '' ? '未命名任务' : current;
+}
+
+/** True only after the first-message probe confirmed the chat has no message. */
+export function isConfirmedEmptyDraft(
+  chat: ChatSummary,
+  roleName: string | undefined,
+  firstUserMessage: string | undefined
+): boolean {
+  return isDefaultChatTitle(chat, roleName) && firstUserMessage === '';
 }
 
 export function chatStatusLabel(chat: ChatSummary): string {

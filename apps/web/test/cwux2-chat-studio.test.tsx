@@ -373,9 +373,9 @@ describe('CWUX-2 pure activitySummary & TurnActivityTimeline', () => {
     expect(runningSummary.hasActivity).toBe(true);
     expect(runningSummary.hasReasoning).toBe(true);
     expect(runningSummary.steps.map((s) => [s.category, s.headline])).toEqual([
-      ['read', '读取 App.tsx'],
-      ['read', '读取 main.ts'],
-      ['edit', '编辑 ChatWorkspace.tsx'],
+      ['read', '读取'],
+      ['read', '读取'],
+      ['edit', '编辑'],
       ['search', '搜索 TurnActivityTimeline'],
       ['command', '运行 npm test -- cwux2'],
       ['skill', '调用技能 code-review'],
@@ -405,7 +405,7 @@ describe('CWUX-2 pure activitySummary & TurnActivityTimeline', () => {
     });
     expect(settled.activeHeadline).toBeNull();
     expect(settled.settledSummaryLabel).toBe(
-      '已思考 · 执行了 5 个步骤（读取 2 · 编辑 1 · 搜索 1 · 命令 1）'
+      '思考并执行了 5 个步骤（读取 2 · 编辑 1 · 搜索 1 · 命令 1）'
     );
 
     const codexNativeSummary = summarizeTurnActivity({
@@ -442,7 +442,7 @@ describe('CWUX-2 pure activitySummary & TurnActivityTimeline', () => {
     });
     expect(codexNativeSummary.steps.map((s) => [s.category, s.headline])).toEqual([
       ['command', '运行 cat notes/token.txt'],
-      ['edit', '编辑 hello.ts'],
+      ['edit', '编辑'],
       ['web', '检索网页 workbench git status'],
       ['mcp', '调用 MCP github/list_issues'],
       ['skill', '调用技能 cwux2-repo-audit']
@@ -518,7 +518,7 @@ describe('CWUX-2 pure activitySummary & TurnActivityTimeline', () => {
     );
 
     const settledTrigger = screen.getByRole('button', { expanded: false });
-    expect(settledTrigger).toHaveTextContent('已思考 · 执行了 3 个步骤（读取 1 · 命令 1 · 工具 1）');
+    expect(settledTrigger).toHaveTextContent('思考并执行了 3 个步骤（读取 1 · 命令 1 · 工具 1）');
     expect(settledTrigger).toHaveTextContent('含 1 项失败');
     expect(settledTrigger).toHaveTextContent('含 1 项状态未知');
     // Default collapsed: no buttons nested inside trigger
@@ -1735,7 +1735,7 @@ describe('CWUX-2 ChatWorkspace header badges, lazy ChatWorkspaceDrawer, runtime 
     );
     await waitFor(() => {
       expect(document.querySelector('.assistant-role__model')?.textContent).toBe(
-        'openai / gpt-6.2-sol · low · 请求值（未核验）'
+        'gpt-6.2-sol · low · 请求值（未核验）'
       );
     });
     unmount();
@@ -1764,7 +1764,7 @@ describe('CWUX-2 ChatWorkspace header badges, lazy ChatWorkspaceDrawer, runtime 
     );
     await waitFor(() => {
       expect(document.querySelector('.assistant-role__model')?.textContent).toBe(
-        'openai / gpt-6.2-sol · low'
+        'gpt-6.2-sol · low'
       );
     });
     expect(screen.queryByText(/请求值（未核验）/)).toBeNull();

@@ -9,11 +9,18 @@ export type ToolActivityCategory =
   | 'edit'
   | 'search'
   | 'command'
+  | 'todo'
   | 'skill'
   | 'mcp'
   | 'web'
   | 'subagent'
   | 'other';
+
+export interface SemanticTodoItem {
+  readonly content: string;
+  readonly status: 'pending' | 'in_progress' | 'completed';
+  readonly activeForm?: string;
+}
 
 export interface SemanticToolStep {
   readonly key: string;
@@ -24,6 +31,7 @@ export interface SemanticToolStep {
   readonly detailTarget: string | null;
   readonly rawName: string;
   readonly status: TraceToolStatus;
+  readonly todoItems?: readonly SemanticTodoItem[];
 }
 
 export interface TurnActivitySummary {
@@ -44,6 +52,7 @@ const CATEGORY_ORDER: readonly ToolActivityCategory[] = [
   'edit',
   'search',
   'command',
+  'todo',
   'skill',
   'mcp',
   'web',
@@ -56,6 +65,7 @@ const CATEGORY_LABELS: Readonly<Record<ToolActivityCategory, string>> = {
   edit: '编辑',
   search: '搜索',
   command: '命令',
+  todo: '待办',
   skill: '技能',
   mcp: 'MCP',
   web: '网页',
@@ -267,6 +277,72 @@ function truncateText(text: string, maxChars = 48): string {
   return text.length <= maxChars ? text : `${text.slice(0, maxChars - 1)}…`;
 }
 
+const TODO_TOOL_NAMES: ReadonlySet<string> = new Set([
+  'todowrite',
+  'todo_write',
+  'update_plan',
+  'update_steps'
+]);
+
+function isTodoToolName(shortLower: string): boolean {
+  return (
+    TODO_TOOL_NAMES.has(shortLower) ||
+    shortLower.endsWith('__todowrite') ||
+    shortLower.endsWith('__todo_write')
+  );
+}
+
+function parseTodoItems(preview: TracePreview): readonly SemanticTodoItem[] | null {
+  if (preview.text === null || preview.text.trim() === '') return null;
+  let payload: unknown;
+  try {
+    payload = JSON.parse(preview.text) as unknown;
+  } catch {
+    return null;
+  }
+  let rawItems: unknown;
+  if (Array.isArray(payload)) {
+    rawItems = payload;
+  } else if (payload !== null && typeof payload === 'object') {
+    const record = payload as Readonly<Record<string, unknown>>;
+    rawItems = record.todos ?? record.plan ?? record.steps;
+  }
+  if (!Array.isArray(rawItems)) return null;
+  const items: SemanticTodoItem[] = [];
+  for (const entry of rawItems) {
+    if (entry === null || typeof entry !== 'object') continue;
+    const row = entry as Readonly<Record<string, unknown>>;
+    const content =
+      nonEmptyString(row.content) ??
+      nonEmptyString(row.step) ??
+      nonEmptyString(row.title) ??
+      nonEmptyString(row.text);
+    if (content === null) continue;
+    const rawStatus = nonEmptyString(row.status)?.toLowerCase() ?? 'pending';
+    if (rawStatus === 'cancelled' || rawStatus === 'canceled' || rawStatus === 'skipped') {
+      continue;
+    }
+    const status =
+      rawStatus === 'completed' || rawStatus === 'done'
+        ? 'completed'
+        : rawStatus === 'in_progress' ||
+            rawStatus === 'inprogress' ||
+            rawStatus === 'in-progress' ||
+            rawStatus === 'active' ||
+            rawStatus === 'running'
+          ? 'in_progress'
+          : 'pending';
+    const activeForm = nonEmptyString(row.activeForm);
+    items.push({
+      content,
+      status,
+      ...(activeForm === null ? {} : { activeForm })
+    });
+    if (items.length >= 24) break;
+  }
+  return items.length > 0 ? items : null;
+}
+
 function compactCommandHeadline(command: string): string {
   const firstLine = command.split(/\r?\n/, 1)[0]?.trim() ?? command;
   const shellUnwrapped = /^\/(?:bin|usr\/bin)\/(?:z|ba)?sh\s+-(?:l?c)\s+(['"])(.+)\1$/.exec(firstLine);
@@ -392,6 +468,24 @@ export function classifySingleTool(tool: TraceTool): SemanticToolStep {
   const mcpParts = splitMcpToolName(rawName);
   const generic = lower === 'execute' || lower === 'other' || lower === 'tool' || lower === 'fetch';
   const codeText = fields.code ?? (fields.rawText !== undefined ? fields.rawText : null);
+  if (isTodoToolName(shortLower)) {
+    const todoItems = parseTodoItems(tool.input);
+    const completed = todoItems?.filter((item) => item.status === 'completed').length ?? 0;
+    return {
+      key: tool.key,
+      tool,
+      category: 'todo',
+      categoryLabel: CATEGORY_LABELS.todo,
+      headline:
+        todoItems === null
+          ? '更新待办清单'
+          : `更新待办清单 (${completed}/${todoItems.length})`,
+      detailTarget: null,
+      rawName,
+      status: tool.status,
+      ...(todoItems === null ? {} : { todoItems })
+    };
+  }
   if (generic && codeText !== null) {
     const summary = extractCodeModeSummary(codeText);
     if (summary !== null) {
@@ -499,11 +593,11 @@ export function classifySingleTool(tool: TraceTool): SemanticToolStep {
   } else if (READ_TOOLS.has(shortLower)) {
     category = 'read';
     detailTarget = fields.path ?? (fields.rawText && !fields.rawText.includes('\n') ? fields.rawText : null);
-    headline = detailTarget ? `读取 ${truncateText(basenameOf(detailTarget), 40)}` : '读取文件';
+    headline = detailTarget ? '读取' : '读取文件';
   } else if (EDIT_TOOLS.has(shortLower)) {
     category = 'edit';
     detailTarget = fields.path ?? (fields.rawText && !fields.rawText.includes('\n') ? fields.rawText : null);
-    headline = detailTarget ? `编辑 ${truncateText(basenameOf(detailTarget), 40)}` : '编辑文件';
+    headline = detailTarget ? '编辑' : '编辑文件';
   } else if (SEARCH_TOOLS.has(shortLower)) {
     category = 'search';
     const target = fields.query ?? fields.path ?? (fields.rawText && !fields.rawText.includes('\n') ? fields.rawText : null);
@@ -551,6 +645,7 @@ export function summarizeTurnActivity(input: {
     edit: 0,
     search: 0,
     command: 0,
+    todo: 0,
     skill: 0,
     mcp: 0,
     web: 0,
@@ -597,14 +692,15 @@ export function summarizeTurnActivity(input: {
   }
 
   const parts: string[] = [];
-  if (hasReasoning) {
-    parts.push('已思考');
-  }
   if (steps.length > 0) {
     const breakdown = CATEGORY_ORDER.filter((cat) => countsByCategory[cat] > 0).map(
       (cat) => `${CATEGORY_LABELS[cat]} ${countsByCategory[cat]}`
     );
-    parts.push(`执行了 ${steps.length} 个步骤（${breakdown.join(' · ')}）`);
+    parts.push(
+      `${hasReasoning ? '思考并执行了' : '执行了'} ${steps.length} 个步骤（${breakdown.join(' · ')}）`
+    );
+  } else if (hasReasoning) {
+    parts.push('已思考');
   }
 
   return {

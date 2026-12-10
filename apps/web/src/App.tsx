@@ -461,6 +461,9 @@ export function App() {
   const [firstMessageByChatId, setFirstMessageByChatId] = useState<
     Readonly<Record<string, string>>
   >({});
+  const [emptyFirstMessageByChatId, setEmptyFirstMessageByChatId] = useState<
+    Readonly<Record<string, number>>
+  >({});
   const [workspaceByChatId, setWorkspaceByChatId] = useState<
     Readonly<Record<string, ChatWorkspaceSummary>>
   >({});
@@ -1079,12 +1082,23 @@ export function App() {
                       ? { ...existing, [task.chatId]: first.text }
                       : existing
                   );
+                  setEmptyFirstMessageByChatId((existing) => {
+                    if (existing[task.chatId] === undefined) return existing;
+                    const next = { ...existing };
+                    delete next[task.chatId];
+                    return next;
+                  });
                   firstMessageRequestedRef.current.set(
                     task.chatId,
                     current?.revision ?? task.revision
                   );
                 } else if (current?.revision === task.revision) {
                   firstMessageRequestedRef.current.set(task.chatId, task.revision);
+                  setEmptyFirstMessageByChatId((existing) =>
+                    existing[task.chatId] === task.revision
+                      ? existing
+                      : { ...existing, [task.chatId]: task.revision }
+                  );
                 }
               })
               .catch(() => {
@@ -1191,6 +1205,7 @@ export function App() {
       }
       if (!rolesReady) continue;
       if (firstMessageByChatId[chat.chatId] !== undefined) continue;
+      if (emptyFirstMessageByChatId[chat.chatId] === chat.revision) continue;
       if (firstMessageRequestedRef.current.get(chat.chatId) === chat.revision) {
         continue;
       }
@@ -1214,6 +1229,7 @@ export function App() {
   }, [
     chats,
     enqueuePrefetchTask,
+    emptyFirstMessageByChatId,
     firstMessageByChatId,
     loadingRoles,
     prefetchTick,
@@ -2293,6 +2309,12 @@ export function App() {
             setFirstMessageByChatId((existing) =>
               existing[chatId] === undefined ? { ...existing, [chatId]: text } : existing
             );
+            setEmptyFirstMessageByChatId((existing) => {
+              if (existing[chatId] === undefined) return existing;
+              const next = { ...existing };
+              delete next[chatId];
+              return next;
+            });
           }}
           onWorkspaceSummary={(chatId, summary) => {
             const current = allChatsByIdRef.current.get(chatId);
@@ -2686,6 +2708,7 @@ export function App() {
       onOpenConnections={handleOpenConnections}
       workspaceByChatId={workspaceByChatId}
       firstMessageByChatId={firstMessageByChatId}
+      emptyFirstMessageByChatId={emptyFirstMessageByChatId}
       onNewChatInProject={handleNewChatInProject}
       onSelectChat={handleSelectChat}
       onChatWithRole={handleChatWithRole}

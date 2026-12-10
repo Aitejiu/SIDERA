@@ -279,7 +279,7 @@ describe('UXR1-M1 chat overview helpers', () => {
     ).toBe(true);
     expect(
       deriveChatTaskTitle(chat, role.name, '实现项目分组的自动任务标题并展示真实分支与 worktree 标记')
-    ).toBe('实现项目分组的自动任务标题并展示真实分支与 worktr');
+    ).toBe('实现项目分组的自动任务标题并展示真实分支与 worktree 标记');
     expect(isChatRunning(makeChat({ currentExecutionState: 'running' }))).toBe(true);
     expect(isChatAttention(makeChat({ queuePaused: true }))).toBe(true);
     expect(isChatAttention(makeChat({ currentExecutionState: 'failed' }))).toBe(true);

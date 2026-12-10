@@ -55,6 +55,7 @@ import {
   composeTextWithPastedBlocks
 } from './ChatComposer.js';
 import { ChatPendingQueueBar } from './ChatPendingQueueBar.js';
+import { ChatTodoDock } from './ChatTodoDock.js';
 import { ChatHeaderBar } from './ChatHeaderBar.js';
 import { PlanApprovalBanner } from './PlanApprovalBanner.js';
 import { FileDropOverlay, useFileDropZone } from './FileDropOverlay.js';
@@ -65,6 +66,7 @@ import {
 } from './ChatWorkspaceDrawer.js';
 import { ChatTrajectoryView } from './ChatTrajectoryView.js';
 import { ChatMarkdown } from './ChatMarkdown.js';
+import { extractTodoSummaryFromRecords } from './todoSummary.js';
 import type { WorkspaceFileTarget } from './MarkdownFileLink.js';
 import { AssistantSelectionToolbar } from './AssistantSelectionToolbar.js';
 import { TimelineMinimap } from './TimelineMinimap.js';
@@ -2124,18 +2126,14 @@ function ChatMessages({
                               ? '仅记录请求值，尚未由底层协议核验'
                               : modelMismatch
                                 ? '底层协议回传模型与请求不一致'
-                                : '底层协议实测回传模型'
+                                : `${displayModel.providerId} / ${displayModel.modelId}`
                           }
                         >
-                          {verifiedModel !== undefined ? (
-                            modelMismatch ? (
-                              <AlertTriangle size={11} aria-hidden="true" />
-                            ) : (
-                              <Check size={11} aria-hidden="true" />
-                            )
+                          {modelMismatch ? (
+                            <AlertTriangle size={11} aria-hidden="true" />
                           ) : null}
                           <span>
-                            {displayModel.providerId} / {displayModel.modelId}
+                            {displayModel.modelId}
                             {displayModel.variant ? ` · ${displayModel.variant}` : ''}
                             {fallbackRequestedModel !== undefined
                               ? ' · 请求值（未核验）'
@@ -2728,6 +2726,12 @@ function ChatWorkspaceSession({
   const visibleRecords = useMemo(
     () => mergeRecords(data.records, localCommandRecords),
     [data.records, localCommandRecords]
+  );
+  const todoDockSummary = useMemo(
+    () =>
+      extractTodoSummaryFromRecords(data.records, data.chat.updatedAt) ??
+      data.chat.todoSummary,
+    [data.records, data.chat.updatedAt, data.chat.todoSummary]
   );
   const activeChatIdRef = useRef(chat.chatId);
   activeChatIdRef.current = chat.chatId;
@@ -8119,6 +8123,8 @@ function ChatWorkspaceSession({
               onDismiss={dismissPlanApproval}
             />
           ) : null}
+
+          <ChatTodoDock summary={todoDockSummary} />
 
           <ChatComposer
             chatId={data.chat.chatId}
