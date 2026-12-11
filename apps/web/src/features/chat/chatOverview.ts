@@ -1,3 +1,4 @@
+import { stripTodoInlineMarkdown } from './todoSummary.js';
 import type {
   ChatSummary,
   ChatWorkspaceSummary,
@@ -110,25 +111,6 @@ function trimTaskPunctuation(value: string): string {
     .trim();
 }
 
-function stripInlineMarkdown(raw: string): string {
-  const unlinked = raw.replace(/\[([^\]\r\n]+)\]\([^)\r\n]*\)/g, '$1');
-  const stripWrappers = (input: string): string =>
-    input.replace(
-      /`([^`\r\n]+)`|\*\*([^*\r\n]+(?:\*[^*\r\n]+)*)\*\*|(?<![A-Za-z0-9_])__(?!_)([^_\r\n]+(?:_[^_\r\n]+)*)__(?![A-Za-z0-9_])|~~([^~\r\n]+)~~/g,
-      (
-        _match,
-        code: string | undefined,
-        boldStar: string | undefined,
-        boldUnder: string | undefined,
-        strike: string | undefined
-      ) => {
-        if (code !== undefined) return code;
-        return stripWrappers(boldStar ?? boldUnder ?? strike ?? '');
-      }
-    );
-  return stripWrappers(unlinked);
-}
-
 function stripSpokenPrefixes(value: string): string {
   let text = trimTaskPunctuation(value);
   const unconditional = trimTaskPunctuation(text.replace(UNCONDITIONAL_SPOKEN_PREFIX, ''));
@@ -221,7 +203,7 @@ export function formatChatTaskTitle(
 ): string {
   const chars = Array.from(cleaned);
   if (chars.length <= max) return cleaned;
-  const normalized = rawBody.replace(/^\/(?:\s+)+/, '');
+  const normalized = rawBody.replace(/^\/\s+/, '');
   const backticked = extractBacktickedSubjects(normalized);
   const subject = extractCoreSubject(cleaned, backticked, max);
   if (subject !== null) {
@@ -248,7 +230,7 @@ function extractBodyText(raw: string): string {
     bodyLines.push(line);
   }
   let text = bodyLines.join(' ').replace(/\s+/g, ' ').trim();
-  text = text.replace(/^!\s*/, '').replace(/^\/cd\b\s*/i, '').replace(/^\/(?:\s+)+/, '');
+  text = text.replace(/^!\s*/, '').replace(/^\/cd\b\s*/i, '').replace(/^\/\s+/, '');
   while (SKILL_PREFIX.test(text)) text = text.replace(SKILL_PREFIX, '');
   return text;
 }
@@ -256,7 +238,7 @@ function extractBodyText(raw: string): string {
 /** Cleans a first user message into a short, human task title. */
 export function cleanChatTaskTitle(raw: string): string {
   const extracted = extractBodyText(raw);
-  return stripSpokenPrefixes(stripInlineMarkdown(extracted));
+  return stripSpokenPrefixes(stripTodoInlineMarkdown(extracted));
 }
 
 export function deriveChatTaskTitle(
@@ -269,7 +251,7 @@ export function deriveChatTaskTitle(
   if (!isDefaultChatTitle(chat, roleName)) return current;
   if (firstUserMessage !== undefined) {
     const extracted = extractBodyText(firstUserMessage);
-    const cleaned = stripSpokenPrefixes(stripInlineMarkdown(extracted));
+    const cleaned = stripSpokenPrefixes(stripTodoInlineMarkdown(extracted));
     if (cleaned !== '') return formatChatTaskTitle(extracted, cleaned, 34);
     return roleDefault !== '' ? `新对话 · ${roleDefault}` : '新对话';
   }

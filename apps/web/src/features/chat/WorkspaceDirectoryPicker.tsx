@@ -351,7 +351,7 @@ export function WorkspaceDirectoryPicker({
   };
 
   const leaf = value
-    ? middleEllipsis(directoryLeafName(value), 20)
+    ? middleEllipsis(directoryLeafName(value), 18)
     : (emptyLabel ?? directoryLeafName(undefined));
   const triggerDisabled = disabled || busy || blockedReason !== null;
   useEffect(() => {

@@ -159,7 +159,7 @@ const MULTI_PERM_STATUS: RuntimeNativeStatus = {
     {
       providerId: 'opencode-go',
       modelId: 'deepseek-v4.1-flash-1017-high-reasoning',
-      displayName: 'DeepSeek V4.1 Flash (1017)',
+      displayName: 'DeepSeek V4.1 Flash 1017',
       isDefault: true,
       efforts: ['low', 'high']
     },
@@ -347,6 +347,7 @@ describe('SIM-POLISH-1 live dogfood fixes regression suite', () => {
       />
     );
     const trigger = screen.getByRole('button', { name: '选择工作区目录' });
+    expect(trigger).toHaveTextContent('very-long…ory-name');
     trigger.getBoundingClientRect = () =>
       ({
         top: 100,
@@ -391,6 +392,19 @@ describe('SIM-POLISH-1 live dogfood fixes regression suite', () => {
     expect(upwardDialog.style.top).toBe('auto');
     expect(Number.parseInt(upwardDialog.style.maxHeight, 10)).toBeLessThanOrEqual(264);
 
+    rerender(
+      <WorkspaceDirectoryPicker
+        value="/repo/taskpulse-wt-checkpoint-resume"
+        suggestions={[]}
+        suggestionsState="ready"
+        onRequestSuggestions={vi.fn()}
+        onSelect={vi.fn(async () => true)}
+      />
+    );
+    expect(screen.getByRole('button', { name: '选择工作区目录' })).toHaveTextContent(
+      'taskpulse…t-resume'
+    );
+
     // ChatDraftHero initial directory absent ('确定') vs present ('切换目录')
     rerender(
       <ChatDraftHero
@@ -422,6 +436,12 @@ describe('SIM-POLISH-1 live dogfood fixes regression suite', () => {
     expect(
       stripTodoInlineMarkdown('**排查** `ChatDraftHero.tsx` 中的 [草稿残余](https://example.com) 与 `__init__.py`')
     ).toBe('排查 ChatDraftHero.tsx 中的 草稿残余 与 __init__.py');
+    expect(
+      stripTodoInlineMarkdown('检查 src/__init__.py 与 __init__.py 和 __main__.py 导出，Done __bold__.')
+    ).toBe('检查 src/__init__.py 与 __init__.py 和 __main__.py 导出，Done bold.');
+    expect(deriveChatTaskTitle(makeChat({ title: 'dev' }), 'dev', '检查 src/__init__.py 导出')).toBe(
+      '检查 src/__init__.py 导出'
+    );
     expect(
       publicTodoSummary({
         total: 1,
@@ -554,6 +574,7 @@ describe('SIM-POLISH-1 live dogfood fixes regression suite', () => {
     expect(branchEl.textContent).toContain('…');
     expect(branchEl.textContent?.startsWith('feat/')).toBe(true);
     expect(branchEl.textContent?.endsWith('going')).toBe(true);
+    expect(Array.from(branchEl.textContent ?? '').length).toBeLessThanOrEqual(18);
 
     // Clean workspace: no visible +12 -4 pill inline, moved to button title, click still opens diff
     const gitBtn = branchEl.closest('button') as HTMLButtonElement;
@@ -566,7 +587,55 @@ describe('SIM-POLISH-1 live dogfood fixes regression suite', () => {
     await userEvent.click(gitBtn);
     expect(onOpenWorkspaceTab).toHaveBeenCalledWith('diff');
 
-    // Sidebar worktree agent-name visibility matrix (§4.2 Option A)
+    // Header bar 18-char branch calibration: short 14-char branch stays exact, 22-char keeps -resume
+    const headerView = render(
+      <ChatHeaderBar
+        chat={makeChat({ chatId: 'c-hdr-short', title: '短分支校验' })}
+        role={ROLE}
+        headerRuntime={MULTI_PERM_RUNTIME}
+        projectLabel="taskpulse"
+        workspaceSummary={makeWorkspace(chat, { branch: 'feat/m4-header', dirty: 0 })}
+        workspaceDrawerOpen={false}
+        workspaceTab="tree"
+        workspaceFilePreviewOpen={false}
+        latestTurnDiff={null}
+        turnDiffReview={null}
+        gitDirtyCount={0}
+        workspaceToggleRef={{ current: null }}
+        onToggleWorkspaceFiles={vi.fn()}
+        onOpenWorkspaceTab={vi.fn()}
+        onToggleTurnDiff={vi.fn()}
+        directorySuggestions={[]}
+        directorySuggestionsState="ready"
+        dirSwitchBlockedReason={null}
+        onRequestDirectorySuggestions={vi.fn()}
+        onSelectDirectory={vi.fn(async () => true)}
+        rightRailVisible={false}
+        onStartNewChat={vi.fn()}
+        menuOpen={false}
+        menuRef={{ current: null }}
+        menuTriggerRef={{ current: null }}
+        onMenuOpenChange={vi.fn()}
+        onMenuKeyDown={vi.fn()}
+        onOpenRolePicker={vi.fn()}
+        roleSwitchBlocked={false}
+        settingsOpen={false}
+        onOpenTrajectory={vi.fn()}
+        unknown={false}
+        onReconcile={vi.fn()}
+        onArchive={vi.fn()}
+        onExportMarkdown={vi.fn()}
+        onStartNewChatInDirectory={vi.fn()}
+        onChatChanged={vi.fn()}
+        onError={vi.fn()}
+      />
+    );
+    expect(headerView.container.querySelector('.chat-header__git-branch')).toHaveTextContent(
+      'feat/m4-header'
+    );
+    headerView.unmount();
+
+    // Sidebar worktree agent-name visibility & 14-char child branch calibration (§4.2 + R2-02)
     const rootChat = makeChat({ chatId: 'c-root', title: '主分支会话', roleId: ROLE_ID });
     const wtRunning = makeChat({
       chatId: 'c-wt-run',
@@ -597,11 +666,25 @@ describe('SIM-POLISH-1 live dogfood fixes regression suite', () => {
       roleId: ROLE_ID,
       directory: '/repo/wt-shared'
     });
-    const wtBranchLong = 'feat/sidebar-worktree-very-long-branch-suffix';
+    const wtChildReport = makeChat({
+      chatId: 'c-wt-report',
+      title: '报表子任务 Worktree',
+      parentChatId: rootChat.chatId,
+      roleId: ROLE_ID,
+      directory: '/repo/wt-report'
+    });
+    const wtChildShort = makeChat({
+      chatId: 'c-wt-short',
+      title: '短分支子任务 Worktree',
+      parentChatId: rootChat.chatId,
+      roleId: ROLE_ID,
+      directory: '/repo/wt-short'
+    });
+    const wtBranchLong = 'feat/checkpoint-resume';
     const { container: sidebarContainer, rerender: rerenderSidebar } = render(
       <WorkbenchSidebar
         active="chats"
-        chats={[rootChat, wtRunning, wtSharedIdle, wtIdleOtherRole]}
+        chats={[rootChat, wtRunning, wtSharedIdle, wtChildReport, wtChildShort, wtIdleOtherRole]}
         roles={[ROLE, ROLE_REVIEW]}
         configs={[CONFIG]}
         runtimes={[MULTI_PERM_RUNTIME]}
@@ -612,9 +695,17 @@ describe('SIM-POLISH-1 live dogfood fixes regression suite', () => {
             isWorktree: true,
             branch: wtBranchLong
           }),
+          [wtChildReport.chatId]: makeWorkspace(wtChildReport, {
+            isWorktree: true,
+            branch: 'feat/markdown-report'
+          }),
+          [wtChildShort.chatId]: makeWorkspace(wtChildShort, {
+            isWorktree: true,
+            branch: 'feat/m4-header'
+          }),
           [wtIdleOtherRole.chatId]: makeWorkspace(wtIdleOtherRole, {
             isWorktree: true,
-            branch: wtBranchLong
+            branch: 'feat/sidebar-worktree-very-long-branch-suffix'
           })
         }}
         onOpenChats={vi.fn()}
@@ -628,12 +719,27 @@ describe('SIM-POLISH-1 live dogfood fixes regression suite', () => {
     const wtRunRow = within(sidebarContainer)
       .getByText('运行中 Worktree')
       .closest('.workbench-row-wrap') as HTMLElement;
+    expect(wtRunRow.style.paddingLeft).toBe('18px');
+    expect((wtRunRow.querySelector('.workbench-todo-pill') as HTMLElement).style.left).toBe('45px');
     expect(wtRunRow.querySelector('.workbench-project-row__agent-name')).toBeNull();
     expect(wtRunRow).toHaveTextContent('清理 Todo 格式');
     const branchMeta = wtRunRow.querySelector('.workbench-project-row__worktree') as HTMLElement;
     expect(branchMeta).not.toBeNull();
-    expect(branchMeta.textContent).toContain('…');
-    expect(branchMeta.textContent?.endsWith('suffix')).toBe(true);
+    expect(branchMeta).toHaveTextContent('🌿 feat/…t-resume');
+
+    const wtReportRow = within(sidebarContainer)
+      .getByText('报表子任务 Worktree')
+      .closest('.workbench-row-wrap') as HTMLElement;
+    expect(wtReportRow.querySelector('.workbench-project-row__worktree')).toHaveTextContent(
+      '🌿 feat/…n-report'
+    );
+
+    const wtShortRow = within(sidebarContainer)
+      .getByText('短分支子任务 Worktree')
+      .closest('.workbench-row-wrap') as HTMLElement;
+    expect(wtShortRow.querySelector('.workbench-project-row__worktree')).toHaveTextContent(
+      '🌿 feat/m4-header'
+    );
 
     // Shared-role idle worktree chat in the same group also hides redundant agent name
     const wtSharedRow = within(sidebarContainer)
@@ -641,12 +747,16 @@ describe('SIM-POLISH-1 live dogfood fixes regression suite', () => {
       .closest('.workbench-row-wrap') as HTMLElement;
     expect(wtSharedRow.querySelector('.workbench-project-row__agent-name')).toBeNull();
 
-    // Standalone single idle worktree chat with unique role retains agent name in project grouping
+    // Standalone single idle worktree chat with unique role retains agent name in project grouping & 18-char branch
     const wtOtherRow = within(sidebarContainer)
       .getByText('独立角色空闲 Worktree')
       .closest('.workbench-row-wrap') as HTMLElement;
     expect(wtOtherRow.querySelector('.workbench-project-row__agent-name')).toHaveTextContent(
       'reviewer'
+    );
+    const topBranchMeta = wtOtherRow.querySelector('.workbench-project-row__worktree') as HTMLElement;
+    expect(Array.from(topBranchMeta.textContent?.replace(/^🌿\s+/, '') ?? '').length).toBeLessThanOrEqual(
+      18
     );
 
     // Recent grouping hides agent name for worktree with branch
@@ -687,19 +797,32 @@ describe('SIM-POLISH-1 live dogfood fixes regression suite', () => {
       relativePath: 'styles/tokens.css'
     });
     expect(parseWorkspaceFileReference('v1.2.3')).toBeNull();
+    expect(parseWorkspaceFileReference('feat/checkpoint-resume')).toBeNull();
+    expect(parseWorkspaceFileReference('feat/markdown-report')).toBeNull();
+    expect(parseWorkspaceFileReference('origin/main')).toBeNull();
 
     const onOpenFile = vi.fn();
-    render(
+    const mdView = render(
       <ChatMarkdown
         chatId="c-md"
         chatDirectory="/repo/sidera-workspace"
-        source={'修改 `vite.config.ts`、`Makefile` 与 `.env.local` 配置。'}
+        source={
+          '修改 `vite.config.ts`、`Makefile` 与 `.env.local` 配置，保留分支 `feat/checkpoint-resume`、`feat/markdown-report` 与 `origin/main`。'
+        }
         onOpenWorkspaceFile={onOpenFile}
       />
     );
     await user.click(screen.getByRole('button', { name: /vite\.config\.ts/ }));
     await user.click(screen.getByRole('button', { name: /Makefile/ }));
     expect(onOpenFile).toHaveBeenCalledTimes(2);
+    for (const branchCode of ['feat/checkpoint-resume', 'feat/markdown-report', 'origin/main']) {
+      expect(mdView.container.querySelector(`button[title*="${branchCode}"]`)).toBeNull();
+      const inlineCode = Array.from(mdView.container.querySelectorAll('code')).find(
+        (node) => node.textContent === branchCode
+      );
+      expect(inlineCode).toBeDefined();
+      expect(inlineCode?.closest('button')).toBeNull();
+    }
 
     // activitySummary create_file & skill formatting (§4.3 Option A)
     const createdStep = classifySingleTool({
@@ -893,6 +1016,9 @@ describe('SIM-POLISH-1 live dogfood fixes regression suite', () => {
 
     expect(screen.getByRole('combobox', { name: '默认权限' })).toBeVisible();
     expect(
+      document.querySelector('.field.quick-create__permission')
+    ).not.toBeNull();
+    expect(
       screen.getByText('「创建并开始对话」会直接进入新会话（发消息前不调用模型）；「仅创建」只保存智能体。')
     ).toBeVisible();
     await user.click(screen.getByRole('combobox', { name: '默认权限' }));
@@ -925,18 +1051,37 @@ describe('SIM-POLISH-1 live dogfood fixes regression suite', () => {
     ).toBeVisible();
   });
 
-  it('SIM-09 & style tokens: includes responsive mobile timeline touch targets, dark code tokens, and sidebar worktree widths', () => {
+  it('SIM-09 & style tokens: places mobile timeline rules after unconditional rules in CSS cascade and calibrates worktree widths', () => {
     const css = fs.readFileSync(
       path.resolve(__dirname, '../src/styles/editorial-studio.css'),
       'utf8'
     );
-    expect(css).toContain('@media (max-width: 640px)');
-    expect(css).toMatch(/\.turn-activity__trigger\s*\{[\s\S]*min-height:\s*34px/);
-    expect(css).toMatch(/\.turn-activity__step-toggle\s*\{[\s\S]*min-height:\s*30px/);
-    expect(css).toMatch(/\.turn-activity__step-raw\s*\{[\s\S]*text-overflow:\s*ellipsis/);
+    const lastBaseTriggerIdx = css.lastIndexOf('.turn-activity__trigger {\n  flex-wrap: nowrap;');
+    const lastBaseToggleIdx = css.lastIndexOf('.turn-activity__step-toggle {\n  flex: 0 1 auto;');
+    expect(lastBaseTriggerIdx).toBeGreaterThan(0);
+    expect(lastBaseToggleIdx).toBeGreaterThan(0);
+
+    const mobileTimelineMatch =
+      /@media\s*\(max-width:\s*640px\)\s*\{\s*\.turn-activity__trigger\s*\{[\s\S]*?min-height:\s*34px;[\s\S]*?padding:\s*4px 8px;[\s\S]*?\.turn-activity__step-toggle\s*\{[\s\S]*?min-height:\s*30px;[\s\S]*?\.turn-activity__step-raw\s*\{[\s\S]*?text-overflow:\s*ellipsis;/.exec(
+        css
+      );
+    expect(mobileTimelineMatch).not.toBeNull();
+    expect(mobileTimelineMatch!.index).toBeGreaterThan(lastBaseTriggerIdx);
+    expect(mobileTimelineMatch!.index).toBeGreaterThan(lastBaseToggleIdx);
+
     expect(css).toContain('[data-theme="dark"] .chat-code__token--type');
     expect(css).toContain('[data-theme="dark"] .chat-code__token--diff-add');
+    expect(css).toMatch(/\.chat-header__project\s*\{[\s\S]*max-width:\s*216px/);
+    expect(css).toMatch(/\.chat-header__git-branch\s*\{[\s\S]*max-width:\s*184px/);
+    expect(css).toMatch(/@container chat-header \(max-width:\s*700px\)[\s\S]*\.chat-header__git-branch\s*\{\s*max-width:\s*136px;/);
     expect(css).toMatch(/\.workbench-project-row__branch\s*\{[\s\S]*max-width:\s*184px/);
     expect(css).toMatch(/\.workbench-project-row__worktree\s*\{[\s\S]*max-width:\s*196px/);
+    expect(css).toMatch(
+      /\.workbench-project-row__sub--child\s+\.workbench-project-row__worktree\s*\{[\s\S]*max-width:\s*100%;[\s\S]*font-size:\s*10\.5px;/
+    );
+    expect(css).toMatch(
+      /\.workbench-row-wrap\.is-child\s+\.workbench-project-row\s*\{[\s\S]*gap:\s*6px;[\s\S]*padding-left:\s*5px;[\s\S]*padding-right:\s*5px;/
+    );
+    expect(css).toMatch(/\.quick-create__permission\s*>\s*\.studio-select\s*\{[\s\S]*max-width:\s*280px;/);
   });
 });

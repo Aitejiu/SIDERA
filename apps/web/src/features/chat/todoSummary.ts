@@ -21,7 +21,7 @@ export function stripTodoInlineMarkdown(raw: string): string {
   const unlinked = raw.replace(/\[([^\]\r\n]+)\]\([^)\r\n]*\)/g, '$1');
   const stripTextWrappers = (input: string): string =>
     input.replace(
-      /`([^`\r\n]+)`|\*\*([^*\r\n]+(?:\*[^*\r\n]+)*)\*\*|(?<![A-Za-z0-9_])__(?!_)([^_\r\n]+(?:_[^_\r\n]+)*)__(?![A-Za-z0-9_])|~~([^~\r\n]+)~~/g,
+      /`([^`\r\n]+)`|\*\*([^*\r\n]+(?:\*[^*\r\n]+)*)\*\*|(?<![A-Za-z0-9_/\\])__(?!_)([^_\r\n]+(?:_[^_\r\n]+)*)__(?![A-Za-z0-9_]|\.[A-Za-z0-9])|~~([^~\r\n]+)~~/g,
       (
         _match,
         code: string | undefined,

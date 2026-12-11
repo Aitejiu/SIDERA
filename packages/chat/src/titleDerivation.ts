@@ -1,3 +1,5 @@
+import { stripTodoInlineMarkdown } from './todoSummary.js';
+
 const DEFAULT_TITLES: ReadonlySet<string> = new Set([
   '',
   '未命名聊天',
@@ -46,25 +48,6 @@ function trimPunctuation(value: string): string {
     .replace(/^[\s"'“”‘’、，。！？!?；;：:.,\-—]+/, '')
     .replace(/[\s"'“”‘’、，。！？!?；;：:.,\-—]+$/, '')
     .trim();
-}
-
-function stripInlineMarkdown(raw: string): string {
-  const unlinked = raw.replace(/\[([^\]\r\n]+)\]\([^)\r\n]*\)/g, '$1');
-  const stripWrappers = (input: string): string =>
-    input.replace(
-      /`([^`\r\n]+)`|\*\*([^*\r\n]+(?:\*[^*\r\n]+)*)\*\*|(?<![A-Za-z0-9_])__(?!_)([^_\r\n]+(?:_[^_\r\n]+)*)__(?![A-Za-z0-9_])|~~([^~\r\n]+)~~/g,
-      (
-        _match,
-        code: string | undefined,
-        boldStar: string | undefined,
-        boldUnder: string | undefined,
-        strike: string | undefined
-      ) => {
-        if (code !== undefined) return code;
-        return stripWrappers(boldStar ?? boldUnder ?? strike ?? '');
-      }
-    );
-  return stripWrappers(unlinked);
 }
 
 function stripSpokenPrefixes(value: string): string {
@@ -193,9 +176,9 @@ export function deriveAutoChatTitle(
     bodyLines.push(line);
   }
   const rawBody = bodyLines.join(' ').replace(/\s+/g, ' ').trim();
-  const normalizedBody = rawBody.replace(/^\/(?:\s+)+/, '');
+  const normalizedBody = rawBody.replace(/^\/\s+/, '');
   const backticked = extractBacktickedSubjects(normalizedBody);
-  const body = stripSpokenPrefixes(stripInlineMarkdown(normalizedBody));
+  const body = stripSpokenPrefixes(stripTodoInlineMarkdown(normalizedBody));
   if (body !== '') return truncateTitle(body, backticked, 36);
   // A referenced or attached file is the user's real subject when only a
   // leading quote block remains; the quoted text is the last fallback.
@@ -206,7 +189,7 @@ export function deriveAutoChatTitle(
     return truncateTitle(attachment.trim(), [], 36);
   }
   const quoted = trimPunctuation(
-    stripInlineMarkdown(quoteLines.join(' ').replace(/\s+/g, ' ').trim())
+    stripTodoInlineMarkdown(quoteLines.join(' ').replace(/\s+/g, ' ').trim())
   );
   if (quoted !== '') return truncateTitle(quoted, [], 36);
   return '';

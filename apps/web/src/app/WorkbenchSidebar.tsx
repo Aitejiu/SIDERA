@@ -771,12 +771,22 @@ export function WorkbenchSidebar({
   const renderTaskTitle = (chat: ChatSummary, role: RoleSummary | undefined): string =>
     deriveChatTaskTitle(chat, role?.name, firstMessageFor(chat));
 
+  const formatSidebarBranch = (branch: string, child: boolean): string => {
+    if (!child) return middleEllipsis(branch, 18);
+    const slash = branch.indexOf('/');
+    if (slash > 0 && slash + 1 <= 6) {
+      return middleEllipsis(branch, 14, slash + 1, 14 - 1 - (slash + 1));
+    }
+    return middleEllipsis(branch, 14);
+  };
+
   const renderTaskMeta = (
     chat: ChatSummary,
     role: RoleSummary | undefined,
     options: {
       readonly showAgentName: boolean;
       readonly variant: 'project' | 'session' | 'recent';
+      readonly child?: boolean;
       readonly sharedRoleInGroup?: boolean;
       readonly className?: string;
     }
@@ -829,7 +839,9 @@ export function WorkbenchSidebar({
                 : workspace?.git?.repoRoot ?? 'worktree'
             }
           >
-            {branch !== null ? `🌿 ${middleEllipsis(branch, 20)}` : '🌿 worktree'}
+            {branch !== null
+              ? `🌿 ${formatSidebarBranch(branch, options.child === true)}`
+              : '🌿 worktree'}
           </span>
         ) : branch !== null ? (
           <span
@@ -838,7 +850,7 @@ export function WorkbenchSidebar({
           >
             <GitBranch size={10} aria-hidden="true" />
             <span className="workbench-project-row__branch-text">
-              {middleEllipsis(branch, 20)}
+              {formatSidebarBranch(branch, options.child === true)}
             </span>
           </span>
         ) : null}
@@ -1045,6 +1057,7 @@ export function WorkbenchSidebar({
                   options.showAgentName ??
                   (variant !== 'session' && options.child !== true),
                 variant,
+                ...(options.child === true ? { child: true } : {}),
                 ...(options.sharedRoleInGroup === undefined
                   ? {}
                   : { sharedRoleInGroup: options.sharedRoleInGroup }),
@@ -1205,7 +1218,7 @@ export function WorkbenchSidebar({
                     : workspace?.git?.repoRoot ?? 'worktree'
                 }
               >
-                {branch !== null ? `🌿 ${middleEllipsis(branch, 20)}` : '🌿 worktree'}
+                {branch !== null ? `🌿 ${middleEllipsis(branch, 18)}` : '🌿 worktree'}
               </span>
             ) : branch !== null ? (
               <span
@@ -1214,7 +1227,7 @@ export function WorkbenchSidebar({
               >
                 <GitBranch size={10} aria-hidden="true" />
                 <span className="workbench-project-row__branch-text">
-                  {middleEllipsis(branch, 20)}
+                  {middleEllipsis(branch, 18)}
                 </span>
               </span>
             ) : null}

@@ -789,8 +789,14 @@ describe('CHAT-POLISH-1 todo summary', () => {
         '**实现** `src/app.ts` 中的 [登录校验](https://example.com) 与 `__init__.py` __逻辑__'
       )
     ).toBe('实现 src/app.ts 中的 登录校验 与 __init__.py 逻辑');
+    expect(
+      stripTodoInlineMarkdown('检查 src/__init__.py 与 __init__.py 和 __main__.py 导出，Done __bold__.')
+    ).toBe('检查 src/__init__.py 与 __init__.py 和 __main__.py 导出，Done bold.');
     expect(stripTodoInlineMarkdown('确认 *.ts 与 `a_b` ~~废弃~~ 逻辑')).toBe(
       '确认 *.ts 与 a_b 废弃 逻辑'
+    );
+    expect(deriveAutoChatTitle('检查 src/__init__.py 与 __init__.py 导出')).toBe(
+      '检查 src/__init__.py 与 __init__.py 导出'
     );
 
     const legacyProjection = publicTodoSummary({

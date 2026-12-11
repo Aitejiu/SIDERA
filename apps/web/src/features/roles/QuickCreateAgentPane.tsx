@@ -375,7 +375,7 @@ export function QuickCreateAgentPane({
       ) : null}
 
       {permissionModes.length > 1 ? (
-        <div className="quick-create__permission">
+        <div className="field quick-create__permission">
           <span className="field-label">默认权限</span>
           <StudioSelect
             ariaLabel="默认权限"

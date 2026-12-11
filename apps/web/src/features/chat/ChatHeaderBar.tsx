@@ -626,7 +626,7 @@ export function ChatHeaderBar({
                 <GitBranch size={11} aria-hidden="true" />
               )}
               <span className="chat-header__git-branch" title={branchName ?? undefined}>
-                {branchName === null ? null : middleEllipsis(branchName, 22)}
+                {branchName === null ? null : middleEllipsis(branchName, 18)}
               </span>
               {!git.statusAvailable ? (
                 <span className="chat-git-pill__muted">状态暂不可用</span>
