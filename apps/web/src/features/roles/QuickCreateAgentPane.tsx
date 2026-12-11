@@ -9,9 +9,11 @@ import {
 } from 'lucide-react';
 
 import type {
+  ExecutionPermissionMode,
   ResourceSummary,
   RuntimeDiscoveryResult,
   RuntimeInstallation,
+  RuntimeNativeModel,
   RuntimeNativeStatus
 } from '../chat/types.js';
 import { StudioSelect } from '../../shared/ui/StudioSelect.js';
@@ -24,6 +26,27 @@ import {
 } from './RuntimeModelSelectors.js';
 import { ActorAvatar, AvatarPickerPopover } from './ActorAvatar.js';
 import type { AgentCreateDraft, AgentDraftPatch } from './agentCreateTypes.js';
+
+const PERMISSION_MODE_LABELS: Readonly<Record<string, string>> = {
+  'full-access': '完全访问',
+  auto: '自动判断',
+  'accept-edits': '自动接受编辑',
+  plan: '仅规划',
+  inherit: '跟随运行环境'
+};
+
+const PERMISSION_MODE_DESCRIPTIONS: Readonly<Record<string, string>> = {
+  'full-access': '跳过常规确认，直接执行文件修改与终端命令',
+  auto: '按运行环境规则自动判断可执行操作',
+  'accept-edits': '自动接受文件编辑，其余操作仍按规则确认',
+  plan: '只读分析与规划，不写入文件或执行变更',
+  inherit: '沿用运行环境当前的权限策略'
+};
+
+function formatModelOptionLabel(model: RuntimeNativeModel): string {
+  const raw = (model.displayName ?? model.modelId).trim();
+  return raw.replace(/\s+(\d{4}|\d{8})$/, ' ($1)');
+}
 
 const QUICK_INSTRUCTION_TEMPLATES: readonly {
   readonly label: string;
@@ -126,6 +149,32 @@ export function QuickCreateAgentPane({
   const selectedInstallation = selectedGroup?.installations.find(
     (item) => item.runtimeId === draft.runtimeId
   );
+  const activeRuntime = useMemo(
+    () => runtimes.find((item) => item.runtimeId === draft.runtimeId),
+    [draft.runtimeId, runtimes]
+  );
+  const permissionModes = useMemo(() => {
+    const capability = activeRuntime?.capabilities.permissionModes;
+    if (capability?.status !== 'supported') return [];
+    const modes = capability.constraints.supportedModes;
+    if (!Array.isArray(modes)) return [];
+    return modes.filter((mode): mode is string => typeof mode === 'string');
+  }, [activeRuntime]);
+  const permissionOptions = useMemo(() => {
+    const options = permissionModes.map((mode) => ({
+      value: mode,
+      label: PERMISSION_MODE_LABELS[mode] ?? mode,
+      description: PERMISSION_MODE_DESCRIPTIONS[mode]
+    }));
+    if (permissionModes.length > 0 && !permissionModes.includes('inherit')) {
+      options.unshift({
+        value: 'inherit',
+        label: '默认（完全访问）',
+        description: '默认直接执行文件修改与终端命令；也可在每次对话前按需调整'
+      });
+    }
+    return options;
+  }, [permissionModes]);
   const versionValue = selectedInstallation?.key ?? selectedGroup?.preferred.key ?? '';
   const models = status?.models ?? [];
   const modelValue =
@@ -279,8 +328,8 @@ export function QuickCreateAgentPane({
               searchable
               options={models.map((model) => ({
                 value: `${model.providerId}/${model.modelId}`,
-                label: model.displayName ?? model.modelId,
-                description: model.providerId,
+                label: formatModelOptionLabel(model),
+                description: `${model.providerId} · ${model.modelId}`,
                 badge: model.isDefault === true ? '默认' : undefined
               }))}
               onChange={(key) => {
@@ -323,6 +372,34 @@ export function QuickCreateAgentPane({
             />
           </div>
         </div>
+      ) : null}
+
+      {permissionModes.length > 1 ? (
+        <div className="quick-create__permission">
+          <span className="field-label">默认权限</span>
+          <StudioSelect
+            ariaLabel="默认权限"
+            size="sm"
+            value={draft.permissionMode ?? 'inherit'}
+            options={permissionOptions}
+            onChange={(mode) =>
+              onChange({
+                permissionMode:
+                  mode === 'inherit' ? undefined : (mode as ExecutionPermissionMode)
+              })
+            }
+          />
+        </div>
+      ) : activeRuntime !== undefined ? (
+        <p className="config-subline quick-create__permission-note">
+          默认权限：
+          {permissionModes.length === 1
+            ? permissionModes[0] === 'full-access'
+              ? '全自动'
+              : (PERMISSION_MODE_LABELS[permissionModes[0]!] ?? permissionModes[0])
+            : '全自动'}
+          （可在每次对话前按需调整）
+        </p>
       ) : null}
 
       <section className="quick-create__fold">

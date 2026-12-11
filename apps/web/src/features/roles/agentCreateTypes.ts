@@ -1,3 +1,5 @@
+import type { ExecutionPermissionMode } from '../chat/types.js';
+
 export interface AgentCreateDraft {
   readonly name: string;
   readonly description: string;
@@ -7,6 +9,7 @@ export interface AgentCreateDraft {
   readonly providerId: string;
   readonly modelId: string;
   readonly effort: string;
+  readonly permissionMode?: ExecutionPermissionMode;
   readonly skillIds: readonly string[];
 }
 

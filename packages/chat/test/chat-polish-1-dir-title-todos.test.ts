@@ -14,6 +14,8 @@ import {
   extractMarkdownTodoSummary,
   extractTodoSummaryFromRecords,
   extractTodoSummaryFromToolEvent,
+  publicTodoSummary,
+  stripTodoInlineMarkdown,
   type ChatCatalogPort,
   type ChatDatabase,
   type ChatModule,
@@ -779,5 +781,75 @@ describe('CHAT-POLISH-1 todo summary', () => {
         '2026-12-11T00:00:00.000Z'
       )
     ).toMatchObject({ total: 1, source: 'tool' });
+  });
+
+  it('SIM-02: 清洗 Todo 内联 Markdown 与旧持久化 TodoSummary，并按规则提炼对话标题', () => {
+    expect(
+      stripTodoInlineMarkdown(
+        '**实现** `src/app.ts` 中的 [登录校验](https://example.com) 与 `__init__.py` __逻辑__'
+      )
+    ).toBe('实现 src/app.ts 中的 登录校验 与 __init__.py 逻辑');
+    expect(stripTodoInlineMarkdown('确认 *.ts 与 `a_b` ~~废弃~~ 逻辑')).toBe(
+      '确认 *.ts 与 a_b 废弃 逻辑'
+    );
+
+    const legacyProjection = publicTodoSummary({
+      total: 2,
+      completed: 1,
+      inProgress: 1,
+      pending: 0,
+      source: 'markdown',
+      updatedAt: '2026-12-11T00:00:00.000Z',
+      activeText: '**校验** `WorkspaceDirectoryPicker.tsx` 高度',
+      items: [
+        { content: '[目录弹层](file:///tmp/a) 样式', status: 'completed' },
+        { content: '**校验** `WorkspaceDirectoryPicker.tsx` 高度', status: 'in_progress' }
+      ]
+    });
+    expect(legacyProjection).toMatchObject({
+      activeText: '校验 WorkspaceDirectoryPicker.tsx 高度',
+      items: [
+        { content: '目录弹层 样式', status: 'completed' },
+        { content: '校验 WorkspaceDirectoryPicker.tsx 高度', status: 'in_progress' }
+      ]
+    });
+
+    const mdTodos = extractMarkdownTodoSummary(
+      '- [x] 完成 **标题清洗**\n- [ ] 检查 [sidebar](https://example.com) 的 `branch` 显示',
+      '2026-12-11T00:00:00.000Z'
+    );
+    expect(mdTodos?.items.map((item) => item.content)).toEqual([
+      '完成 标题清洗',
+      '检查 sidebar 的 branch 显示'
+    ]);
+
+    expect(deriveAutoChatTitle('/ 请帮我重构工作区目录弹窗自适应高度')).toBe(
+      '重构工作区目录弹窗自适应高度'
+    );
+    expect(deriveAutoChatTitle('我想做一个可复用的工作区目录选择器组件')).toBe(
+      '可复用的工作区目录选择器组件'
+    );
+    expect(deriveAutoChatTitle('帮我写一个支持中间省略的分支名工具函数')).toBe(
+      '支持中间省略的分支名工具函数'
+    );
+    expect(deriveAutoChatTitle('请在当前仓库检查移动端活动时间线点击热区')).toBe(
+      '仓库检查移动端活动时间线点击热区'
+    );
+    expect(deriveAutoChatTitle('帮我修复登录流程并补充测试')).toBe('帮我修复登录流程并补充测试');
+    expect(
+      deriveAutoChatTitle(
+        '帮我深入排查并且彻底修复右侧工作区目录选择器在紧凑视口下高度被截断导致自定义路径无法点击的问题'
+      )
+    ).not.toMatch(/^帮我/);
+    const backtickTitle = deriveAutoChatTitle(
+      '请优化 `WorkspaceDirectoryPicker.tsx` 的弹出空间自适应定位逻辑'
+    );
+    expect(backtickTitle).not.toContain('`');
+    expect(backtickTitle).toContain('WorkspaceDirectoryPicker.tsx');
+    expect(
+      deriveAutoChatTitle(
+        '请帮我深入排查一下为什么左侧导航栏多工作区列表中分支名称过长以及 `ChatHeaderBar.tsx` 依然出现标签截断和冗余计数的问题'
+      )
+    ).toMatch(/^ChatHeaderBar\.tsx · /);
   });
 });

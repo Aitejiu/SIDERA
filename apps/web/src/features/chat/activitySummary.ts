@@ -193,11 +193,16 @@ function parseInputFields(preview: TracePreview): Readonly<Record<string, string
       const out: Record<string, string> = {};
       const path = firstStringField(rec, [
         'file_path',
+        'filePath',
+        'filepath',
         'path',
         'Path',
+        'relativePath',
+        'relative_path',
         'target_file',
         'TargetFile',
         'file',
+        'filename',
         'directory',
         'DirectoryPath',
         'SearchDirectory'
@@ -226,9 +231,14 @@ function parseInputFields(preview: TracePreview): Readonly<Record<string, string
   const out: Record<string, string> = {};
   const fallbackKeys: readonly (readonly [string, string])[] = [
     ['file_path', 'path'],
+    ['filePath', 'path'],
+    ['filepath', 'path'],
     ['path', 'path'],
     ['Path', 'path'],
+    ['relativePath', 'path'],
+    ['relative_path', 'path'],
     ['TargetFile', 'path'],
+    ['filename', 'path'],
     ['command', 'command'],
     ['CommandLine', 'command'],
     ['cmd', 'command'],
@@ -297,6 +307,28 @@ function stripNamespacePrefix(rawName: string): string {
   return cut >= 0 && cut < rawName.length - 1 ? rawName.slice(cut + 1) : rawName;
 }
 
+const INTERNAL_SKILL_TOOL_NAMES = new Set([
+  'read_role_skill',
+  'read_role_skill_file',
+  'list_role_skills',
+  'load_skill',
+  'skill'
+]);
+
+function formatSkillStepSummary(candidate: string | null | undefined): {
+  readonly headline: string;
+  readonly detailTarget: string | null;
+} {
+  const trimmed = candidate?.trim() ?? '';
+  if (trimmed === '' || INTERNAL_SKILL_TOOL_NAMES.has(trimmed.toLowerCase())) {
+    return { headline: '加载已挂载技能', detailTarget: null };
+  }
+  return {
+    headline: `调用技能 ${truncateText(trimmed, 36)}`,
+    detailTarget: trimmed
+  };
+}
+
 interface CodeModeSummary {
   readonly category: ToolActivityCategory;
   readonly headline: string;
@@ -333,13 +365,12 @@ export function extractCodeModeSummary(code: string): CodeModeSummary | null {
       if (listCall !== undefined) {
         return { category: 'skill', headline: '查看已挂载技能', detailTarget: null };
       }
-      const call = calls.find(([, fnName]) => fnName !== 'list_role_skills') ?? calls[0]!;
-      const nameMatch = /(?:name|skill)\s*:\s*["']([^"']+)["']/.exec(code);
-      const skillName = (nameMatch?.[1] ?? call[1]).trim();
+      const nameMatch = /(?:name|skill|skillName)\s*:\s*["']([^"']+)["']/.exec(code);
+      const summary = formatSkillStepSummary(nameMatch?.[1]);
       return {
         category: 'skill',
-        headline: `调用技能 ${truncateText(skillName, 36)}`,
-        detailTarget: skillName
+        headline: summary.headline,
+        detailTarget: summary.detailTarget
       };
     }
     const first = `${calls[0]![0]}/${calls[0]![1]}`;
@@ -443,12 +474,20 @@ export function classifySingleTool(tool: TraceTool): SemanticToolStep {
       normalizedServer === 'sidera-skills' ||
       normalizedServer === 'sidera_skills' ||
       shortLower === 'read_role_skill' ||
-      shortLower === 'read_role_skill_file'
+      shortLower === 'read_role_skill_file' ||
+      shortLower === 'list_role_skills'
     ) {
       category = 'skill';
-      const skillName = declaredTool ?? stripNamespacePrefix(rawName);
-      headline = `调用技能 ${truncateText(skillName, 36)}`;
-      detailTarget = skillName;
+      if (shortLower === 'list_role_skills' || declaredTool === 'list_role_skills') {
+        headline = '查看已挂载技能';
+        detailTarget = null;
+      } else {
+        const skillSummary = formatSkillStepSummary(
+          fields.skill ?? declaredTool ?? stripNamespacePrefix(rawName)
+        );
+        headline = skillSummary.headline;
+        detailTarget = skillSummary.detailTarget;
+      }
     } else {
       category = 'mcp';
       const shortTool = declaredTool ?? stripNamespacePrefix(rawName);
@@ -457,15 +496,26 @@ export function classifySingleTool(tool: TraceTool): SemanticToolStep {
       detailTarget = display;
     }
   } else if (mcpParts !== null) {
+    const normalizedMcpServer = mcpParts.server.toLowerCase();
+    const normalizedMcpTool = mcpParts.tool.toLowerCase();
     if (
-      mcpParts.server === 'sidera-skills' ||
-      mcpParts.server === 'sidera_skills' ||
-      mcpParts.tool === 'read_role_skill' ||
-      mcpParts.tool === 'read_role_skill_file'
+      normalizedMcpServer === 'sidera-skills' ||
+      normalizedMcpServer === 'sidera_skills' ||
+      normalizedMcpTool === 'read_role_skill' ||
+      normalizedMcpTool === 'read_role_skill_file' ||
+      normalizedMcpTool === 'list_role_skills'
     ) {
       category = 'skill';
-      headline = `调用技能 ${truncateText(mcpParts.tool, 36)}`;
-      detailTarget = mcpParts.tool;
+      if (normalizedMcpTool === 'list_role_skills') {
+        headline = '查看已挂载技能';
+        detailTarget = null;
+      } else {
+        const skillSummary = formatSkillStepSummary(
+          fields.skill ?? declaredTool ?? mcpParts.tool
+        );
+        headline = skillSummary.headline;
+        detailTarget = skillSummary.detailTarget;
+      }
     } else {
       category = 'mcp';
       const display = `${mcpParts.server}/${mcpParts.tool}`;
@@ -473,10 +523,18 @@ export function classifySingleTool(tool: TraceTool): SemanticToolStep {
       detailTarget = display;
     }
   } else if (generic && declaredTool !== null) {
-    if (declaredTool === 'read_role_skill' || declaredTool === 'read_role_skill_file') {
+    if (declaredTool === 'list_role_skills') {
       category = 'skill';
-      headline = `调用技能 ${truncateText(declaredTool, 36)}`;
-      detailTarget = declaredTool;
+      headline = '查看已挂载技能';
+      detailTarget = null;
+    } else if (
+      declaredTool === 'read_role_skill' ||
+      declaredTool === 'read_role_skill_file'
+    ) {
+      category = 'skill';
+      const skillSummary = formatSkillStepSummary(fields.skill ?? declaredTool);
+      headline = skillSummary.headline;
+      detailTarget = skillSummary.detailTarget;
     } else {
       category = 'mcp';
       headline = `调用 MCP ${truncateText(declaredTool, 40)}`;
@@ -492,6 +550,7 @@ export function classifySingleTool(tool: TraceTool): SemanticToolStep {
     shortLower === 'skill' ||
     shortLower === 'load_skill' ||
     shortLower === 'read_role_skill' ||
+    shortLower === 'read_role_skill_file' ||
     shortLower === 'list_role_skills'
   ) {
     category = 'skill';
@@ -499,25 +558,40 @@ export function classifySingleTool(tool: TraceTool): SemanticToolStep {
       headline = '查看已挂载技能';
       detailTarget = null;
     } else {
-      const skillName = lower.startsWith('sidera_skills__')
-        ? rawName.slice('sidera_skills__'.length)
+      const candidate = lower.startsWith('sidera_skills__')
+        ? (fields.skill ?? rawName.slice('sidera_skills__'.length))
         : (fields.skill ?? rawName);
-      headline = `调用技能 ${truncateText(skillName, 36)}`;
-      detailTarget = skillName;
+      const skillSummary = formatSkillStepSummary(candidate);
+      headline = skillSummary.headline;
+      detailTarget = skillSummary.detailTarget;
     }
   } else if (lower.startsWith('mcp__') || shortLower === 'mcptoolcall') {
-    category = 'mcp';
-    const mcpParts = lower.startsWith('mcp__')
+    const mcpSegments = lower.startsWith('mcp__')
       ? rawName.slice('mcp__'.length).split('__').filter(Boolean)
       : [];
-    const display =
-      mcpParts.length >= 2
-        ? `${mcpParts[0]}/${mcpParts.slice(1).join('_')}`
-        : lower.startsWith('mcp__')
-          ? rawName.slice('mcp__'.length)
-          : (fields.skill ?? fields.path ?? fields.command ?? (fields.rawText ? truncateText(fields.rawText, 40) : 'MCP 工具'));
-    headline = `调用 MCP ${truncateText(display, 40)}`;
-    detailTarget = display;
+    const mcpServer = mcpSegments[0]?.toLowerCase() ?? '';
+    if (mcpServer === 'sidera-skills' || mcpServer === 'sidera_skills') {
+      category = 'skill';
+      const mcpTool = mcpSegments.slice(1).join('_');
+      if (mcpTool.toLowerCase() === 'list_role_skills') {
+        headline = '查看已挂载技能';
+        detailTarget = null;
+      } else {
+        const skillSummary = formatSkillStepSummary(fields.skill ?? mcpTool);
+        headline = skillSummary.headline;
+        detailTarget = skillSummary.detailTarget;
+      }
+    } else {
+      category = 'mcp';
+      const display =
+        mcpSegments.length >= 2
+          ? `${mcpSegments[0]}/${mcpSegments.slice(1).join('_')}`
+          : lower.startsWith('mcp__')
+            ? rawName.slice('mcp__'.length)
+            : (fields.skill ?? fields.path ?? fields.command ?? (fields.rawText ? truncateText(fields.rawText, 40) : 'MCP 工具'));
+      headline = `调用 MCP ${truncateText(display, 40)}`;
+      detailTarget = display;
+    }
   } else if (WEB_TOOLS.has(shortLower)) {
     category = 'web';
     const rawTarget = fields.query ?? fields.url ?? (fields.rawText && !fields.rawText.includes('\n') ? fields.rawText : undefined);
@@ -532,7 +606,19 @@ export function classifySingleTool(tool: TraceTool): SemanticToolStep {
   } else if (EDIT_TOOLS.has(shortLower)) {
     category = 'edit';
     detailTarget = fields.path ?? (fields.rawText && !fields.rawText.includes('\n') ? fields.rawText : null);
-    headline = detailTarget ? `编辑 ${truncateText(basenameOf(detailTarget), 40)}` : '编辑文件';
+    const outputText = tool.output.text ?? '';
+    const isCreate =
+      shortLower === 'create_file' ||
+      ((shortLower === 'write' || shortLower === 'write_file' || shortLower === 'write_to_file') &&
+        !(/\bnot created\b/i.test(outputText)) &&
+        (/\b(?:created(?:\s+file)?|new file)\b|已新建|创建新?文件|新建文件/i.test(outputText)));
+    headline = isCreate
+      ? detailTarget
+        ? `新建 ${truncateText(basenameOf(detailTarget), 40)}`
+        : '新建文件'
+      : detailTarget
+        ? `编辑 ${truncateText(basenameOf(detailTarget), 40)}`
+        : '编辑文件';
   } else if (SEARCH_TOOLS.has(shortLower)) {
     category = 'search';
     const target = fields.query ?? fields.path ?? (fields.rawText && !fields.rawText.includes('\n') ? fields.rawText : null);

@@ -938,7 +938,12 @@ describe('CHAT-POLISH-2 activity summary and timeline', () => {
 
     await user.click(readTail);
     expect(readToggle).toHaveAttribute('aria-expanded', 'true');
-    expect(screen.getByText('const answer = 42;')).toBeVisible();
+    expect(
+      screen.getByText(
+        (_text, element) =>
+          element?.tagName === 'PRE' && element.textContent === 'const answer = 42;'
+      )
+    ).toBeVisible();
     expect(onOpenWorkspaceFile).toHaveBeenCalledTimes(1);
 
     await user.click(readLine.querySelector('.turn-activity__step-chevron') as HTMLElement);

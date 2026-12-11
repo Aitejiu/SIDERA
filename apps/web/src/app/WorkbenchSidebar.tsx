@@ -65,7 +65,9 @@ import {
 import { RuntimeBrandIcon } from '../features/runtimes/RuntimeBrandIcon.js';
 import { ActorAvatar } from '../features/roles/ActorAvatar.js';
 import { InlineTitleInput } from '../shared/ui/InlineTitleInput.js';
+import { middleEllipsis } from '../shared/ui/middleEllipsis.js';
 import { matchesAnyPinyin } from '../shared/ui/pinyinMatch.js';
+import { stripTodoInlineMarkdown } from '../features/chat/todoSummary.js';
 import { isTopOverlay, pushOverlay, removeOverlay } from '../shared/ui/overlayStack.js';
 
 export interface WorkbenchSidebarProps {
@@ -774,6 +776,8 @@ export function WorkbenchSidebar({
     role: RoleSummary | undefined,
     options: {
       readonly showAgentName: boolean;
+      readonly variant: 'project' | 'session' | 'recent';
+      readonly sharedRoleInGroup?: boolean;
       readonly className?: string;
     }
   ) => {
@@ -783,7 +787,13 @@ export function WorkbenchSidebar({
     const running = isChatRunning(chat);
     const hasStatus =
       running || chat.queuePaused || chat.currentExecutionState === 'failed';
-    const showAgent = options.showAgentName && role !== undefined;
+    const hideWorktreeAgent =
+      isWorktree &&
+      branch !== null &&
+      (options.variant === 'recent' ||
+        (options.variant === 'project' &&
+          (hasStatus || options.sharedRoleInGroup === true)));
+    const showAgent = options.showAgentName && role !== undefined && !hideWorktreeAgent;
     if (!hasStatus && !showAgent && !isWorktree && branch === null) return null;
     return (
       <span className={options.className ?? 'workbench-project-row__sub'}>
@@ -809,13 +819,27 @@ export function WorkbenchSidebar({
           </span>
         ) : null}
         {isWorktree ? (
-          <span className="workbench-project-row__worktree" title={workspace?.git?.repoRoot}>
-            {branch !== null ? `🌿 ${branch}` : '🌿 worktree'}
+          <span
+            className="workbench-project-row__worktree"
+            title={
+              branch !== null
+                ? workspace?.git?.repoRoot
+                  ? `${branch} · ${workspace.git.repoRoot}`
+                  : branch
+                : workspace?.git?.repoRoot ?? 'worktree'
+            }
+          >
+            {branch !== null ? `🌿 ${middleEllipsis(branch, 20)}` : '🌿 worktree'}
           </span>
         ) : branch !== null ? (
-          <span className="workbench-project-row__branch" title={workspace?.git?.repoRoot}>
+          <span
+            className="workbench-project-row__branch"
+            title={workspace?.git?.repoRoot ? `${branch} · ${workspace.git.repoRoot}` : branch}
+          >
             <GitBranch size={10} aria-hidden="true" />
-            <span className="workbench-project-row__branch-text">{branch}</span>
+            <span className="workbench-project-row__branch-text">
+              {middleEllipsis(branch, 20)}
+            </span>
           </span>
         ) : null}
       </span>
@@ -898,6 +922,7 @@ export function WorkbenchSidebar({
       readonly child?: boolean;
       readonly hasChildren?: boolean;
       readonly showAgentName?: boolean;
+      readonly sharedRoleInGroup?: boolean;
       readonly depth?: number;
     }
   ) => {
@@ -1000,7 +1025,15 @@ export function WorkbenchSidebar({
             aria-current={isActive ? 'page' : undefined}
             onClick={() => onSelectChat?.(chat)}
             onDoubleClick={() => startRename(chat)}
-            title={chat.directory ? `${title} · ${chat.directory}` : title}
+            title={
+              chat.directory
+                ? role?.name
+                  ? `${title} · ${role.name} · ${chat.directory}`
+                  : `${title} · ${chat.directory}`
+                : role?.name
+                  ? `${title} · ${role.name}`
+                  : title
+            }
           >
             <span className={avatarClass}>{renderChatStatusSlot(chat, role)}</span>
             <span className={bodyClass}>
@@ -1011,6 +1044,10 @@ export function WorkbenchSidebar({
                 showAgentName:
                   options.showAgentName ??
                   (variant !== 'session' && options.child !== true),
+                variant,
+                ...(options.sharedRoleInGroup === undefined
+                  ? {}
+                  : { sharedRoleInGroup: options.sharedRoleInGroup }),
                 ...(variant === 'recent'
                   ? { className: 'workbench-recent-row__sub' }
                   : options.child === true
@@ -1063,7 +1100,9 @@ export function WorkbenchSidebar({
               {todo.completed}/{todo.total}
             </span>
             {todo.completed !== todo.total && todo.activeText !== undefined ? (
-              <span className="workbench-todo-pill__active">{todo.activeText}</span>
+              <span className="workbench-todo-pill__active">
+                {stripTodoInlineMarkdown(todo.activeText)}
+              </span>
             ) : null}
           </button>
         ) : null}
@@ -1079,6 +1118,10 @@ export function WorkbenchSidebar({
   ) => {
     const orderedChats =
       options.sort === false ? [...groupChats] : [...groupChats].sort(compareChats);
+    const roleCountInGroup = new Map<string, number>();
+    for (const chat of groupChats) {
+      roleCountInGroup.set(chat.roleId, (roleCountInGroup.get(chat.roleId) ?? 0) + 1);
+    }
     const ids = new Set(orderedChats.map((chat) => chat.chatId));
     const childrenByParent = new Map<string, ChatSummary[]>();
     const roots: ChatSummary[] = [];
@@ -1115,6 +1158,7 @@ export function WorkbenchSidebar({
         renderRow(chat, roleById.get(chat.roleId), variant, {
           ...(child ? { child: true, depth } : {}),
           hasChildren: children.length > 0,
+          sharedRoleInGroup: (roleCountInGroup.get(chat.roleId) ?? 0) >= 2,
           ...(options.showAgentName === undefined
             ? {}
             : { showAgentName: options.showAgentName })
@@ -1151,13 +1195,27 @@ export function WorkbenchSidebar({
               {updatedLabel(chat.updatedAt)}
             </span>
             {isWorktree ? (
-              <span className="workbench-project-row__worktree" title={workspace?.git?.repoRoot}>
-                {branch !== null ? `🌿 ${branch}` : '🌿 worktree'}
+              <span
+                className="workbench-project-row__worktree"
+                title={
+                  branch !== null
+                    ? workspace?.git?.repoRoot
+                      ? `${branch} · ${workspace.git.repoRoot}`
+                      : branch
+                    : workspace?.git?.repoRoot ?? 'worktree'
+                }
+              >
+                {branch !== null ? `🌿 ${middleEllipsis(branch, 20)}` : '🌿 worktree'}
               </span>
             ) : branch !== null ? (
-              <span className="workbench-project-row__branch" title={workspace?.git?.repoRoot}>
+              <span
+                className="workbench-project-row__branch"
+                title={workspace?.git?.repoRoot ? `${branch} · ${workspace.git.repoRoot}` : branch}
+              >
                 <GitBranch size={10} aria-hidden="true" />
-                <span className="workbench-project-row__branch-text">{branch}</span>
+                <span className="workbench-project-row__branch-text">
+                  {middleEllipsis(branch, 20)}
+                </span>
               </span>
             ) : null}
           </span>
@@ -1956,7 +2014,7 @@ export function WorkbenchSidebar({
               </div>
               {todoPreview.summary.activeText !== undefined ? (
                 <p className="workbench-todo-popover__active">
-                  {todoPreview.summary.activeText}
+                  {stripTodoInlineMarkdown(todoPreview.summary.activeText)}
                 </p>
               ) : null}
               <ul className="workbench-todo-popover__list">
@@ -1972,7 +2030,7 @@ export function WorkbenchSidebar({
                     ) : (
                       <Circle size={13} aria-hidden="true" />
                     )}
-                    <span>{item.content}</span>
+                    <span>{stripTodoInlineMarkdown(item.content)}</span>
                   </li>
                 ))}
               </ul>

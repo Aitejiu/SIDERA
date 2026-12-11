@@ -534,7 +534,13 @@ describe('CWUX-2 pure activitySummary & TurnActivityTimeline', () => {
     await user.click(failStepToggle);
     expect(screen.getByText('已省略')).toBeVisible();
     expect(screen.getByText('内容已省略（超出展示限制）')).toBeVisible();
-    expect(screen.getByText('Test suite failed with exit code 1')).toBeVisible();
+    expect(
+      screen.getByText(
+        (_text, element) =>
+          element?.tagName === 'PRE' &&
+          element.textContent === 'Test suite failed with exit code 1'
+      )
+    ).toBeVisible();
 
     // Copy error preview
     const writeTextSpy = vi.spyOn(navigator.clipboard, 'writeText');

@@ -110,6 +110,7 @@ function draftFromTemplate(
       providerId: model?.providerId ?? '',
       modelId: model?.modelId ?? '',
       effort,
+      ...(template.permissionMode === undefined ? {} : { permissionMode: template.permissionMode }),
       skillIds
     },
     nonSkillRefs
@@ -255,7 +256,8 @@ export function NewAgentDialog({
       runtimeId: chosen.runtimeId,
       providerId: '',
       modelId: '',
-      effort: ''
+      effort: '',
+      permissionMode: undefined
     });
   }, [
     availableRuntimes,
@@ -298,7 +300,13 @@ export function NewAgentDialog({
   }) => {
     setError(null);
     if (option.registered && option.runtimeId !== undefined) {
-      updateDraft({ runtimeId: option.runtimeId, providerId: '', modelId: '', effort: '' });
+      updateDraft({
+        runtimeId: option.runtimeId,
+        providerId: '',
+        modelId: '',
+        effort: '',
+        permissionMode: undefined
+      });
       return;
     }
     setRegisteringKey(option.key);
@@ -314,7 +322,8 @@ export function NewAgentDialog({
         runtimeId: runtime.runtimeId,
         providerId: '',
         modelId: '',
-        effort: ''
+        effort: '',
+        permissionMode: undefined
       });
     } catch (registerError) {
       setError(
@@ -393,6 +402,9 @@ export function NewAgentDialog({
         ...(draft.avatar === undefined ? {} : { avatar: draft.avatar }),
         instructions: draft.instructions.trim(),
         runtimeConfigId: config.runtimeConfigId,
+        ...(draft.permissionMode === undefined || draft.permissionMode === 'inherit'
+          ? {}
+          : { permissionMode: draft.permissionMode }),
         ...(mergedRefs.size === 0 ? {} : { resources: [...mergedRefs.values()] })
       });
       patchCreateAgentSave({ roleId: role.roleId, roleName: role.name, error: null });
@@ -556,7 +568,7 @@ export function NewAgentDialog({
       <p className="config-footnote">
         <Sparkles size={12} aria-hidden="true" />
         {template === null
-          ? '创建后会立即打开对话，第一轮消息前不会启动模型。'
+          ? '「创建并开始对话」会直接进入新会话（发消息前不调用模型）；「仅创建」只保存智能体。'
           : '名称、简介、指令、运行环境与已绑定能力都会复制到新智能体。'}
       </p>
 

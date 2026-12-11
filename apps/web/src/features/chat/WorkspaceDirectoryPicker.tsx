@@ -22,6 +22,7 @@ import {
 
 import { ApiError, chatApi } from '../../shared/api/client.js';
 import { isComposingKey } from '../../shared/ui/imeGuard.js';
+import { middleEllipsis } from '../../shared/ui/middleEllipsis.js';
 import {
   isTopOverlay,
   pushOverlay,
@@ -107,7 +108,7 @@ function usePortalPickerStyle(
       const left = Math.max(margin, Math.min(idealLeft, viewportWidth - width - margin));
       const spaceBelow = viewportHeight - rect.bottom - margin;
       const spaceAbove = rect.top - margin;
-      const openDown = spaceBelow >= 220 || spaceBelow >= spaceAbove;
+      const openDown = spaceBelow >= 420 || spaceBelow >= spaceAbove;
       const top = openDown ? rect.bottom + 6 : undefined;
       const bottom = openDown ? undefined : viewportHeight - rect.top + 6;
       const maxHeight = Math.max(
@@ -160,8 +161,8 @@ export function WorkspaceDirectoryPicker({
   buttonClassName,
   emptyLabel,
   triggerAriaLabel = '选择工作区目录',
-  dialogAriaLabel = '工作区目录选择',
-  inputAriaLabel = '输入工作区绝对路径',
+  dialogAriaLabel = '选择工作区目录',
+  inputAriaLabel = '自定义工作区绝对路径',
   submitLabel = '确定',
   recentDirectories,
   suggestedRoots = [],
@@ -349,7 +350,9 @@ export function WorkspaceDirectoryPicker({
     }
   };
 
-  const leaf = value ? directoryLeafName(value) : (emptyLabel ?? directoryLeafName(undefined));
+  const leaf = value
+    ? middleEllipsis(directoryLeafName(value), 20)
+    : (emptyLabel ?? directoryLeafName(undefined));
   const triggerDisabled = disabled || busy || blockedReason !== null;
   useEffect(() => {
     if (open || busy || !restoreTriggerFocusRef.current) return;
@@ -444,184 +447,186 @@ export function WorkspaceDirectoryPicker({
                 </p>
               ) : null}
 
-              {suggestedRoots.length > 0 ? (
-                <div className="composer-dir-popover__section" role="group" aria-label="推荐工作区">
-                  <span className="composer-dir-popover__section-label">推荐工作区</span>
-                  <div className="composer-dir-popover__roots">
-                    {suggestedRoots.map((root) => (
+              <div className="composer-dir-popover__scroll">
+                {suggestedRoots.length > 0 ? (
+                  <div className="composer-dir-popover__section" role="group" aria-label="推荐工作区">
+                    <span className="composer-dir-popover__section-label">推荐工作区</span>
+                    <div className="composer-dir-popover__roots">
+                      {suggestedRoots.map((root) => (
+                        <button
+                          key={root.path}
+                          type="button"
+                          className={`composer-dir-popover__root${
+                            value === root.path ? ' is-active' : ''
+                          }`}
+                          title={root.path}
+                          disabled={busy}
+                          onClick={() => void commitPath(root.path)}
+                        >
+                          {root.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                ) : null}
+
+                {recent.length > 0 ? (
+                  <div className="composer-dir-popover__section" role="group" aria-label="最近使用">
+                    <span className="composer-dir-popover__section-label">最近使用</span>
+                    <div className="composer-dir-popover__roots">
+                      {recent.map((directory) => (
+                        <button
+                          key={directory}
+                          type="button"
+                          className={`composer-dir-popover__root${
+                            value === directory ? ' is-active' : ''
+                          }`}
+                          title={directory}
+                          disabled={busy}
+                          onClick={() => void commitPath(directory)}
+                        >
+                          {directoryLeafName(directory)}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                ) : null}
+
+                {quickLocations.length > 0 ? (
+                  <div className="composer-dir-popover__section" role="group" aria-label="快捷位置">
+                    <span className="composer-dir-popover__section-label">快捷位置</span>
+                    <div className="composer-dir-popover__roots">
+                      {quickLocations.map((location) => (
+                        <button
+                          key={location.path}
+                          type="button"
+                          className={`composer-dir-popover__root${
+                            browseResult?.currentPath === location.path ? ' is-active' : ''
+                          }`}
+                          title={location.path}
+                          disabled={busy}
+                          onClick={() => loadDirectory(location.path)}
+                        >
+                          {location.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                ) : null}
+
+                {browseResult?.authorized === true && extraRoots.length > 0 ? (
+                  <div className="composer-dir-popover__roots" role="group" aria-label="授权根目录">
+                    {extraRoots.map((root) => (
                       <button
                         key={root.path}
                         type="button"
                         className={`composer-dir-popover__root${
-                          value === root.path ? ' is-active' : ''
+                          browseResult.currentPath === root.path ? ' is-active' : ''
                         }`}
                         title={root.path}
-                        disabled={busy}
-                        onClick={() => void commitPath(root.path)}
+                        onClick={() => loadDirectory(root.path)}
                       >
-                        {root.label}
+                        {root.name}
                       </button>
                     ))}
                   </div>
-                </div>
-              ) : null}
+                ) : null}
 
-              {recent.length > 0 ? (
-                <div className="composer-dir-popover__section" role="group" aria-label="最近使用">
-                  <span className="composer-dir-popover__section-label">最近使用</span>
-                  <div className="composer-dir-popover__roots">
-                    {recent.map((directory) => (
-                      <button
-                        key={directory}
-                        type="button"
-                        className={`composer-dir-popover__root${
-                          value === directory ? ' is-active' : ''
-                        }`}
-                        title={directory}
-                        disabled={busy}
-                        onClick={() => void commitPath(directory)}
-                      >
-                        {directoryLeafName(directory)}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              ) : null}
-
-              {quickLocations.length > 0 ? (
-                <div className="composer-dir-popover__section" role="group" aria-label="快捷位置">
-                  <span className="composer-dir-popover__section-label">快捷位置</span>
-                  <div className="composer-dir-popover__roots">
-                    {quickLocations.map((location) => (
-                      <button
-                        key={location.path}
-                        type="button"
-                        className={`composer-dir-popover__root${
-                          browseResult?.currentPath === location.path ? ' is-active' : ''
-                        }`}
-                        title={location.path}
-                        disabled={busy}
-                        onClick={() => loadDirectory(location.path)}
-                      >
-                        {location.label}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              ) : null}
-
-              {browseResult?.authorized === true && extraRoots.length > 0 ? (
-                <div className="composer-dir-popover__roots" role="group" aria-label="授权根目录">
-                  {extraRoots.map((root) => (
-                    <button
-                      key={root.path}
-                      type="button"
-                      className={`composer-dir-popover__root${
-                        browseResult.currentPath === root.path ? ' is-active' : ''
-                      }`}
-                      title={root.path}
-                      onClick={() => loadDirectory(root.path)}
-                    >
-                      {root.name}
-                    </button>
-                  ))}
-                </div>
-              ) : null}
-
-              {browseState === 'loading' ? (
-                <p className="composer-popover__status" role="status">
-                  正在读取目录结构…
-                </p>
-              ) : browseState === 'error' ? (
-                <p className="composer-popover__status" role="status">
-                  {browseError ?? '无法浏览工作区目录，可在下方输入绝对路径。'}
-                </p>
-              ) : browseResult && !browseResult.authorized ? (
-                <p className="composer-popover__status" role="status">
-                  当前服务未授权可视化目录浏览（需配置 SIDERA_PROJECT_ROOT 或默认工作区）；请在下方输入本机绝对路径。
-                </p>
-              ) : browseResult ? (
-                <div className="composer-dir-popover__browser">
-                  <div className="composer-dir-popover__current">
-                    <code title={browseResult.currentPath ?? undefined}>
-                      {browseResult.currentPath ?? '尚未选定目录'}
-                    </code>
-                    <div className="composer-dir-popover__current-actions">
-                      <button
-                        type="button"
-                        className="quiet-button composer-dir-popover__up"
-                        disabled={browseResult.parentPath === null}
-                        onClick={() => {
-                          if (browseResult.parentPath !== null) {
-                            loadDirectory(browseResult.parentPath);
-                          }
-                        }}
-                      >
-                        <ArrowUp size={12} aria-hidden="true" />
-                        <span>上级目录</span>
-                      </button>
-                      {browseResult.currentPath !== null ? (
+                {browseState === 'loading' ? (
+                  <p className="composer-popover__status" role="status">
+                    正在读取目录结构…
+                  </p>
+                ) : browseState === 'error' ? (
+                  <p className="composer-popover__status" role="status">
+                    {browseError ?? '无法浏览工作区目录，可在下方输入绝对路径。'}
+                  </p>
+                ) : browseResult && !browseResult.authorized ? (
+                  <p className="composer-popover__status" role="status">
+                    当前服务未授权可视化目录浏览（需配置 SIDERA_PROJECT_ROOT 或默认工作区）；请在下方输入本机绝对路径。
+                  </p>
+                ) : browseResult ? (
+                  <div className="composer-dir-popover__browser">
+                    <div className="composer-dir-popover__current">
+                      <code title={browseResult.currentPath ?? undefined}>
+                        {browseResult.currentPath ?? '尚未选定目录'}
+                      </code>
+                      <div className="composer-dir-popover__current-actions">
                         <button
                           type="button"
-                          className="primary-button composer-dir-popover__confirm"
-                          disabled={busy}
-                          onClick={() => void commitPath(browseResult.currentPath!)}
+                          className="quiet-button composer-dir-popover__up"
+                          disabled={browseResult.parentPath === null}
+                          onClick={() => {
+                            if (browseResult.parentPath !== null) {
+                              loadDirectory(browseResult.parentPath);
+                            }
+                          }}
                         >
-                          <Check size={12} aria-hidden="true" />
-                          <span>选定此目录</span>
+                          <ArrowUp size={12} aria-hidden="true" />
+                          <span>上级目录</span>
                         </button>
-                      ) : null}
+                        {browseResult.currentPath !== null ? (
+                          <button
+                            type="button"
+                            className="primary-button composer-dir-popover__confirm"
+                            disabled={busy}
+                            onClick={() => void commitPath(browseResult.currentPath!)}
+                          >
+                            <Check size={12} aria-hidden="true" />
+                            <span>选定此目录</span>
+                          </button>
+                        ) : null}
+                      </div>
                     </div>
+
+                    <label className="composer-dir-popover__search">
+                      <Search size={12} aria-hidden="true" />
+                      <input
+                        type="search"
+                        aria-label="筛选当前目录"
+                        placeholder="筛选当前目录…"
+                        value={filter}
+                        onChange={(event) => setFilter(event.target.value)}
+                      />
+                    </label>
+
+                    {visibleDirectories.length === 0 ? (
+                      <p className="composer-popover__empty">
+                        {filter.trim() === ''
+                          ? '当前目录下没有更多子文件夹。'
+                          : '没有匹配的子文件夹。'}
+                      </p>
+                    ) : (
+                      <ul className="composer-dir-popover__list" aria-label="子目录列表">
+                        {visibleDirectories.map((dir) => {
+                          const isCurrent = value === dir.path;
+                          return (
+                            <li key={dir.path} className="composer-dir-popover__item">
+                              <button
+                                type="button"
+                                className={`composer-dir-popover__folder${isCurrent ? ' is-current' : ''}`}
+                                title={`进入 ${dir.path}`}
+                                onClick={() => loadDirectory(dir.path)}
+                              >
+                                <Folder size={13} aria-hidden="true" />
+                                <span>{dir.name}</span>
+                              </button>
+                              <button
+                                type="button"
+                                className="composer-dir-popover__choose"
+                                aria-label={`选择 ${dir.name}`}
+                                disabled={busy}
+                                onClick={() => void commitPath(dir.path)}
+                              >
+                                选择
+                              </button>
+                            </li>
+                          );
+                        })}
+                      </ul>
+                    )}
                   </div>
-
-                  <label className="composer-dir-popover__search">
-                    <Search size={12} aria-hidden="true" />
-                    <input
-                      type="search"
-                      aria-label="筛选当前目录"
-                      placeholder="筛选当前目录…"
-                      value={filter}
-                      onChange={(event) => setFilter(event.target.value)}
-                    />
-                  </label>
-
-                  {visibleDirectories.length === 0 ? (
-                    <p className="composer-popover__empty">
-                      {filter.trim() === ''
-                        ? '当前目录下没有更多子文件夹。'
-                        : '没有匹配的子文件夹。'}
-                    </p>
-                  ) : (
-                    <ul className="composer-dir-popover__list" aria-label="子目录列表">
-                      {visibleDirectories.map((dir) => {
-                        const isCurrent = value === dir.path;
-                        return (
-                          <li key={dir.path} className="composer-dir-popover__item">
-                            <button
-                              type="button"
-                              className={`composer-dir-popover__folder${isCurrent ? ' is-current' : ''}`}
-                              title={`进入 ${dir.path}`}
-                              onClick={() => loadDirectory(dir.path)}
-                            >
-                              <Folder size={13} aria-hidden="true" />
-                              <span>{dir.name}</span>
-                            </button>
-                            <button
-                              type="button"
-                              className="composer-dir-popover__choose"
-                              aria-label={`选择 ${dir.name}`}
-                              disabled={busy}
-                              onClick={() => void commitPath(dir.path)}
-                            >
-                              选择
-                            </button>
-                          </li>
-                        );
-                      })}
-                    </ul>
-                  )}
-                </div>
-              ) : null}
+                ) : null}
+              </div>
 
               <div className="composer-dir-popover__manual">
                 <input

@@ -213,7 +213,7 @@ describe('CHAT-M1 zero-persistence draft hero', () => {
     );
 
     await user.click(screen.getByRole('button', { name: '选择工作区目录' }));
-    const dialog = await screen.findByRole('dialog', { name: '工作区目录选择' });
+    const dialog = await screen.findByRole('dialog', { name: '选择工作区目录' });
     await user.click(within(dialog).getByRole('button', { name: 'sidera' }));
     await waitFor(() => expect(within(dialog).getByText('/repo/sidera')).toBeVisible());
     await user.click(within(dialog).getByRole('button', { name: '选定此目录' }));

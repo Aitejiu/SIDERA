@@ -222,7 +222,7 @@ describe('UX-HANDY-1 portal directory picker', () => {
     try {
       render(<WorkspaceDirectoryPicker value="/repos/workbench" onSelect={vi.fn()} />);
       await user.click(screen.getByRole('button', { name: '选择工作区目录' }));
-      const dialog = await screen.findByRole('dialog', { name: '工作区目录选择' });
+      const dialog = await screen.findByRole('dialog', { name: '选择工作区目录' });
       expect(dialog.parentElement).toBe(document.body);
       expect(dialog).toHaveStyle({ position: 'fixed' });
       const left = Number.parseFloat(dialog.style.left);
@@ -249,7 +249,7 @@ describe('UX-HANDY-1 portal directory picker', () => {
     });
     render(<WorkspaceDirectoryPicker value="/repos/workbench" onSelect={onSelect} />);
     await user.click(screen.getByRole('button', { name: '选择工作区目录' }));
-    await screen.findByRole('dialog', { name: '工作区目录选择' });
+    await screen.findByRole('dialog', { name: '选择工作区目录' });
     await user.click(screen.getByRole('button', { name: /访达选择…|系统窗口选择…/ }));
     await waitFor(() => expect(api.pickSystemPath).toHaveBeenCalledTimes(1));
     expect(api.pickSystemPath).toHaveBeenCalledWith(
@@ -261,7 +261,7 @@ describe('UX-HANDY-1 portal directory picker', () => {
     );
     await waitFor(() => expect(onSelect).toHaveBeenCalledWith('/Users/me/picked'));
     await waitFor(() =>
-      expect(screen.queryByRole('dialog', { name: '工作区目录选择' })).toBeNull()
+      expect(screen.queryByRole('dialog', { name: '选择工作区目录' })).toBeNull()
     );
   });
 
@@ -270,8 +270,8 @@ describe('UX-HANDY-1 portal directory picker', () => {
     const onSelect = vi.fn(async () => true);
     render(<WorkspaceDirectoryPicker onSelect={onSelect} />);
     await user.click(screen.getByRole('button', { name: '选择工作区目录' }));
-    const dialog = await screen.findByRole('dialog', { name: '工作区目录选择' });
-    const input = within(dialog).getByLabelText('输入工作区绝对路径');
+    const dialog = await screen.findByRole('dialog', { name: '选择工作区目录' });
+    const input = within(dialog).getByLabelText('自定义工作区绝对路径');
     await user.type(input, '~/Projects/app');
     await user.click(within(dialog).getByRole('button', { name: '确定' }));
     await waitFor(() => expect(onSelect).toHaveBeenCalledWith('/Users/me/Projects/app'));
@@ -288,8 +288,8 @@ describe('UX-HANDY-1 portal directory picker', () => {
     });
     render(<WorkspaceDirectoryPicker onSelect={vi.fn()} />);
     await user.click(screen.getByRole('button', { name: '选择工作区目录' }));
-    const dialog = await screen.findByRole('dialog', { name: '工作区目录选择' });
-    await user.type(within(dialog).getByLabelText('输入工作区绝对路径'), '~/Projects');
+    const dialog = await screen.findByRole('dialog', { name: '选择工作区目录' });
+    await user.type(within(dialog).getByLabelText('自定义工作区绝对路径'), '~/Projects');
     await user.click(within(dialog).getByRole('button', { name: '确定' }));
     expect(
       within(dialog).getByText(/当前未开放主目录快捷展开/)
@@ -317,7 +317,7 @@ describe('UX-HANDY-1 portal directory picker', () => {
       });
     render(<WorkspaceDirectoryPicker onSelect={vi.fn()} />);
     await user.click(screen.getByRole('button', { name: '选择工作区目录' }));
-    const dialog = await screen.findByRole('dialog', { name: '工作区目录选择' });
+    const dialog = await screen.findByRole('dialog', { name: '选择工作区目录' });
     await waitFor(() => expect(api.browseWorkspaceDirectories).toHaveBeenCalledTimes(2));
     expect(api.browseWorkspaceDirectories).toHaveBeenLastCalledWith('/Users/me', expect.anything());
     expect(await within(dialog).findByRole('button', { name: 'Projects' })).toBeVisible();
@@ -329,8 +329,8 @@ describe('UX-HANDY-1 portal directory picker', () => {
     render(<WorkspaceDirectoryPicker onSelect={vi.fn()} />);
     const trigger = screen.getByRole('button', { name: '选择工作区目录' });
     await user.click(trigger);
-    const dialog = await screen.findByRole('dialog', { name: '工作区目录选择' });
-    const input = within(dialog).getByLabelText('输入工作区绝对路径');
+    const dialog = await screen.findByRole('dialog', { name: '选择工作区目录' });
+    const input = within(dialog).getByLabelText('自定义工作区绝对路径');
     input.focus();
     const outside = document.createElement('div');
     outside.tabIndex = -1;
@@ -373,7 +373,7 @@ describe('UX-HANDY-1 workspace drawer no-directory state', () => {
     const trigger = screen.getByRole('button', { name: '选择工作区目录' });
     expect(trigger).toHaveTextContent('选择项目文件夹…');
     await user.click(trigger);
-    expect(await screen.findByRole('dialog', { name: '工作区目录选择' })).toBeVisible();
+    expect(await screen.findByRole('dialog', { name: '选择工作区目录' })).toBeVisible();
     expect(screen.getByRole('button', { name: 'recent' })).toBeVisible();
   });
 });

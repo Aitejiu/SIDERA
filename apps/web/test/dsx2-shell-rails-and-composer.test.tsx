@@ -463,7 +463,7 @@ describe('DSX-2 WorkspaceDirectoryPicker, PermissionModeMenu, ContextUsageRing &
 
     // Open visual directory picker and drill into /repos/sidera
     await user.click(screen.getByRole('button', { name: '选择工作区目录' }));
-    const dirDialog = await screen.findByRole('dialog', { name: '工作区目录选择' });
+    const dirDialog = await screen.findByRole('dialog', { name: '选择工作区目录' });
     await user.click(within(dirDialog).getByRole('button', { name: 'sidera' }));
     await waitFor(() =>
       expect(within(dirDialog).getByText('/repos/sidera')).toBeVisible()
@@ -536,9 +536,9 @@ describe('DSX-2 WorkspaceDirectoryPicker, PermissionModeMenu, ContextUsageRing &
     );
 
     await user.click(screen.getByRole('button', { name: '选择工作区目录' }));
-    const dirDialog = await screen.findByRole('dialog', { name: '工作区目录选择' });
+    const dirDialog = await screen.findByRole('dialog', { name: '选择工作区目录' });
     expect(within(dirDialog).getByText(/未授权可视化目录浏览/)).toBeVisible();
-    const absInput = within(dirDialog).getByLabelText('输入工作区绝对路径');
+    const absInput = within(dirDialog).getByLabelText('自定义工作区绝对路径');
     await user.type(absInput, '/tmp/custom-ws');
     await user.click(within(dirDialog).getByRole('button', { name: '确定' }));
     await user.type(
@@ -1116,7 +1116,7 @@ describe('DSX-2 WorkspaceDirectoryPicker, PermissionModeMenu, ContextUsageRing &
       );
 
       await user.click(screen.getByRole('button', { name: '选择工作区目录' }));
-      const dirPopover = await screen.findByRole('dialog', { name: '工作区目录选择' });
+      const dirPopover = await screen.findByRole('dialog', { name: '选择工作区目录' });
       const dirLeft = Number.parseFloat(dirPopover.style.left);
       const dirWidth = Number.parseFloat(dirPopover.style.width);
       // The portal popover is fixed to the viewport and keeps a 12px safe edge.

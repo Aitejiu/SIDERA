@@ -566,7 +566,9 @@ export function SkillCreateDialog({
           )}
           <p className="config-footnote">
             <Info size={13} aria-hidden="true" />
-            仅导入你选定的本地技能文件，不会联网下载或自动执行脚本。
+            {mode === 'manual'
+              ? '技能保存在本机工作台目录中，不会联网上传或自动执行脚本。'
+              : '仅导入你选定的本地技能文件，不会联网下载或自动执行脚本。'}
           </p>
           {error ? <p className="form-error" role="alert">{error}</p> : null}
         </div>

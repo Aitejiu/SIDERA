@@ -127,6 +127,7 @@ interface ChatComposerProps {
   readonly rolePopover?: ComposerRolePopoverProps | null;
   readonly modelEffortPopover?: ComposerModelEffortPopoverProps | null;
   readonly modelOpenSignal?: number;
+  readonly resetSignal?: number;
   readonly globalInputEnabled?: boolean;
   readonly directorySuggestions?: readonly ChatDirectorySuggestion[];
   readonly directorySuggestionsState?: 'idle' | 'loading' | 'ready' | 'error';
@@ -296,6 +297,7 @@ export function ChatComposer({
   rolePopover = null,
   modelEffortPopover = null,
   modelOpenSignal = 0,
+  resetSignal,
   globalInputEnabled = false,
   directorySuggestions = [],
   directorySuggestionsState = 'idle',
@@ -840,6 +842,23 @@ export function ChatComposer({
       setInternalActiveSkill(null);
     }
   }, [blockedReason, internalActiveSkill, isControlledActiveSkill, mountedSkills, sending]);
+
+  const previousResetSignalRef = useRef(resetSignal);
+  useEffect(() => {
+    if (resetSignal === undefined || resetSignal === previousResetSignalRef.current) return;
+    previousResetSignalRef.current = resetSignal;
+    setSlashDismissed(true);
+    setActiveSlashIndex(0);
+    setAtDismissed(true);
+    setActiveAtIndex(0);
+    setPlusOpen(false);
+    setRefsOpen(false);
+    setRefsError(null);
+    setSuggestionsOpen(false);
+    setSuggestionsDismissed(true);
+    setActiveSuggestion(-1);
+    onCloseDirectorySuggestions();
+  }, [onCloseDirectorySuggestions, resetSignal]);
 
   useEffect(() => {
     if (suggestionsContextRef.current === directorySuggestionContext) return;

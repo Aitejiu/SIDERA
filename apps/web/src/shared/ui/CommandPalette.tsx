@@ -1,4 +1,5 @@
 import {
+  Fragment,
   useEffect,
   useMemo,
   useRef,
@@ -126,8 +127,7 @@ export function CommandPalette({
       const hint = [
         chat.parentChatId !== undefined ? '子任务' : null,
         project,
-        isWorktree ? '🌿 worktree' : null,
-        branch
+        isWorktree ? (branch !== null ? `🌿 Worktree · ${branch}` : '🌿 Worktree') : branch
       ]
         .filter((part): part is string => part !== null && part !== '')
         .join(' · ');
@@ -143,7 +143,8 @@ export function CommandPalette({
           branch ?? '',
           project,
           chat.directory ?? '',
-          role?.name ?? ''
+          role?.name ?? '',
+          isWorktree ? 'worktree' : ''
         ]
       };
     });
@@ -488,7 +489,26 @@ export function CommandPalette({
 
   const highlightHint = (hint: string): ReactNode => {
     const normalized = query.trim();
-    if (normalized === '') return hint;
+    const renderPlainSegment = (segment: string, keyPrefix: string): ReactNode => {
+      const emojiIdx = segment.indexOf('🌿 ');
+      if (emojiIdx < 0) return segment;
+      const before = segment.slice(0, emojiIdx);
+      const after = segment.slice(emojiIdx + '🌿 '.length);
+      return (
+        <Fragment key={keyPrefix}>
+          {before}
+          <span
+            key={`${keyPrefix}-wt-emoji`}
+            className="command-palette__hint-emoji"
+            style={{ marginRight: 4 }}
+          >
+            {'🌿 '}
+          </span>
+          {renderPlainSegment(after, `${keyPrefix}-rest`)}
+        </Fragment>
+      );
+    };
+    if (normalized === '') return renderPlainSegment(hint, 'plain');
     const lower = hint.toLocaleLowerCase();
     const needle = normalized.toLocaleLowerCase();
     const parts: ReactNode[] = [];
@@ -497,10 +517,12 @@ export function CommandPalette({
     while (cursor < hint.length) {
       const index = lower.indexOf(needle, cursor);
       if (index < 0) {
-        parts.push(hint.slice(cursor));
+        parts.push(renderPlainSegment(hint.slice(cursor), `tail-${key}`));
         break;
       }
-      if (index > cursor) parts.push(hint.slice(cursor, index));
+      if (index > cursor) {
+        parts.push(renderPlainSegment(hint.slice(cursor, index), `seg-${key}`));
+      }
       parts.push(
         <mark className="command-palette__mark" key={`hint-mark-${key++}`}>
           {hint.slice(index, index + normalized.length)}

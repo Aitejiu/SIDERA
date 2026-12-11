@@ -25,6 +25,7 @@ import { chatApi } from '../../shared/api/client.js';
 import { isComposingKey } from '../../shared/ui/imeGuard.js';
 import { isTopOverlay, pushOverlay, removeOverlay } from '../../shared/ui/overlayStack.js';
 import { InlineTitleInput } from '../../shared/ui/InlineTitleInput.js';
+import { middleEllipsis } from '../../shared/ui/middleEllipsis.js';
 import { ActorAvatar } from '../roles/ActorAvatar.js';
 import { RuntimeBrandIcon } from '../runtimes/RuntimeBrandIcon.js';
 import type { WorkspaceDrawerTab } from './ChatWorkspaceDrawer.js';
@@ -601,7 +602,9 @@ export function ChatHeaderBar({
                 git.dirtySummary.total > 0
                   ? '打开右侧 Git 变更'
                   : latestTurnDiff !== null
-                    ? '打开本轮变更对比'
+                    ? diffSummary !== undefined
+                      ? `工作区已干净 · 本轮累计变更 +${diffSummary.additions} -${diffSummary.deletions}（点击查看变更对比）`
+                      : '打开本轮变更对比'
                     : '打开右侧 Git 变更'
               }
               onClick={() => {
@@ -622,7 +625,9 @@ export function ChatHeaderBar({
               ) : (
                 <GitBranch size={11} aria-hidden="true" />
               )}
-              <span className="chat-header__git-branch">{branchName}</span>
+              <span className="chat-header__git-branch" title={branchName ?? undefined}>
+                {branchName === null ? null : middleEllipsis(branchName, 22)}
+              </span>
               {!git.statusAvailable ? (
                 <span className="chat-git-pill__muted">状态暂不可用</span>
               ) : git.dirtySummary.total > 0 ? (
@@ -630,10 +635,6 @@ export function ChatHeaderBar({
                   {diffSummary !== undefined
                     ? `+${diffSummary.additions} -${diffSummary.deletions}`
                     : `${git.dirtySummary.total} 项变更`}
-                </span>
-              ) : diffSummary !== undefined ? (
-                <span className="tabular-nums">
-                  +{diffSummary.additions} -{diffSummary.deletions}
                 </span>
               ) : null}
             </button>

@@ -25,6 +25,7 @@ import {
   type ToolActivityCategory
 } from './activitySummary.js';
 import { ChatCopyButton } from './ChatCopyButton.js';
+import { highlightCode } from '../../shared/ui/codeHighlight.js';
 import {
   parseWorkspaceFileReference,
   type WorkspaceFileTarget
@@ -103,12 +104,30 @@ function CategoryIcon({ category }: { readonly category: ToolActivityCategory })
   }
 }
 
+function previewLanguage(step: SemanticToolStep, preview: TracePreview): string {
+  const text = preview.text ?? '';
+  const trimmed = text.trimStart();
+  if (preview.format === 'json' || /^[\[{]/.test(trimmed)) return 'json';
+  if (
+    /^diff --git\b|^@@\s|\*\*\* Begin Patch/m.test(trimmed) ||
+    (/^---\s+\S/m.test(trimmed) && /^\+\+\+\s+\S/m.test(trimmed)) ||
+    step.rawName.toLowerCase().includes('patch') ||
+    step.rawName.toLowerCase().includes('diff')
+  ) {
+    return 'diff';
+  }
+  if (step.category === 'command') return 'bash';
+  return 'typescript';
+}
+
 function StepPreviewBlock({
   label,
-  preview
+  preview,
+  language
 }: {
   readonly label: string;
   readonly preview: TracePreview;
+  readonly language: string;
 }) {
   return (
     <div className="turn-activity__preview">
@@ -131,7 +150,13 @@ function StepPreviewBlock({
               : '未提供'}
         </p>
       ) : (
-        <pre className="turn-activity__preview-pre">{preview.text}</pre>
+        <pre className="turn-activity__preview-pre">
+          {highlightCode(preview.text, language).map((token, index) => (
+            <span key={index} className={`chat-code__token chat-code__token--${token.kind}`}>
+              {token.text}
+            </span>
+          ))}
+        </pre>
       )}
     </div>
   );
@@ -175,7 +200,9 @@ function StepRow({
     showFileButton && (step.category === 'read' || step.category === 'edit')
       ? step.category === 'read'
         ? '读取'
-        : '编辑'
+        : step.headline.startsWith('新建')
+          ? '新建'
+          : '编辑'
       : step.headline;
   const showCompactTarget = !showFileButton && compactTarget !== null;
   const hideEmptyOutput =
@@ -289,12 +316,24 @@ function StepRow({
               </ul>
             ) : (
               <>
-                <StepPreviewBlock label="输入参数" preview={tool.input} />
+                <StepPreviewBlock
+                  label="输入参数"
+                  preview={tool.input}
+                  language={previewLanguage(step, tool.input)}
+                />
                 {hideEmptyOutput ? null : (
-                  <StepPreviewBlock label="输出结果" preview={tool.output} />
+                  <StepPreviewBlock
+                    label="输出结果"
+                    preview={tool.output}
+                    language={previewLanguage(step, tool.output)}
+                  />
                 )}
                 {tool.error.state !== 'missing' || step.status === 'failed' ? (
-                  <StepPreviewBlock label="错误信息" preview={tool.error} />
+                  <StepPreviewBlock
+                    label="错误信息"
+                    preview={tool.error}
+                    language={previewLanguage(step, tool.error)}
+                  />
                 ) : null}
               </>
             )}

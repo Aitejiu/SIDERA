@@ -14,8 +14,34 @@ export interface WorkspaceFileTarget {
 }
 
 const SOURCE_EXTENSIONS =
-  /\.(?:ts|tsx|js|mjs|cjs|json|md|css|scss|html|py|rs|go|sql|sh|yml|yaml|toml|txt)$/i;
+  /\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs|json|md|mdx|css|scss|less|sass|html|py|rs|go|java|kt|kts|swift|c|cc|cpp|h|hpp|cs|rb|php|lua|zig|prisma|graphql|gql|proto|sql|sh|yml|yaml|toml|xml|csv|ini|cfg|conf|env|lock|wasm|ipynb|dart|ex|exs|scala|gradle|plist|properties|txt)$/i;
 const IMAGE_EXTENSIONS = /\.(?:png|jpe?g|gif|webp|svg)$/i;
+const DOT_CONFIG_FILES = /^\.(?:env|eslintrc|prettierrc)(?:\.[a-z0-9_-]+)*$/i;
+const KNOWN_EXTENSIONLESS_FILES = new Set([
+  'makefile',
+  'dockerfile',
+  'containerfile',
+  'procfile',
+  'gemfile',
+  'rakefile',
+  'justfile',
+  'vagrantfile',
+  'brewfile',
+  'license',
+  'readme',
+  'changelog',
+  'authors',
+  'notice',
+  'codeowners',
+  '.gitignore',
+  '.gitattributes',
+  '.editorconfig',
+  '.npmrc',
+  '.nvmrc',
+  '.dockerignore',
+  '.eslintignore',
+  '.prettierignore'
+]);
 
 function normalizeRelativePath(value: string, allowImageExtensions = false): string | null {
   const trimmed = value.trim();
@@ -30,10 +56,13 @@ function normalizeRelativePath(value: string, allowImageExtensions = false): str
   if (segments.some((segment) => segment === '' || segment === '.' || segment === '..')) {
     return null;
   }
-  const extensionAllowed =
-    SOURCE_EXTENSIONS.test(trimmed) ||
-    (allowImageExtensions && IMAGE_EXTENSIONS.test(trimmed));
-  if (!trimmed.includes('/') && !extensionAllowed) return null;
+  const basename = segments[segments.length - 1] ?? '';
+  const fileAllowed =
+    SOURCE_EXTENSIONS.test(basename) ||
+    (allowImageExtensions && IMAGE_EXTENSIONS.test(basename)) ||
+    DOT_CONFIG_FILES.test(basename) ||
+    KNOWN_EXTENSIONLESS_FILES.has(basename.toLowerCase());
+  if (!fileAllowed) return null;
   return trimmed;
 }
 

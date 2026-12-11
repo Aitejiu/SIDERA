@@ -13,10 +13,33 @@ export type ChatTodoSummaryState = ChatTodoSummary & {
 const MAX_ITEMS = 24;
 const MAX_TEXT = 160;
 
+/**
+ * Strips inline GFM wrappers (`[label](url)`, `` `code` ``, paired `**bold**`,
+ * `__bold__`, `~~strike~~`) while preserving literal single asterisks such as `*.ts`.
+ */
+export function stripTodoInlineMarkdown(raw: string): string {
+  const unlinked = raw.replace(/\[([^\]\r\n]+)\]\([^)\r\n]*\)/g, '$1');
+  const stripTextWrappers = (input: string): string =>
+    input.replace(
+      /`([^`\r\n]+)`|\*\*([^*\r\n]+(?:\*[^*\r\n]+)*)\*\*|(?<![A-Za-z0-9_])__(?!_)([^_\r\n]+(?:_[^_\r\n]+)*)__(?![A-Za-z0-9_])|~~([^~\r\n]+)~~/g,
+      (
+        _match,
+        code: string | undefined,
+        boldStar: string | undefined,
+        boldUnder: string | undefined,
+        strike: string | undefined
+      ) => {
+        if (code !== undefined) return code;
+        return stripTextWrappers(boldStar ?? boldUnder ?? strike ?? '');
+      }
+    );
+  return stripTextWrappers(unlinked).replace(/\s+/g, ' ').trim();
+}
+
 function text(value: unknown): string | undefined {
   if (typeof value !== 'string') return undefined;
-  const trimmed = value.trim();
-  return trimmed === '' ? undefined : trimmed.slice(0, MAX_TEXT);
+  const cleaned = stripTodoInlineMarkdown(value);
+  return cleaned === '' ? undefined : cleaned.slice(0, MAX_TEXT);
 }
 
 function statusOf(value: unknown): ChatTodoItemStatus | undefined {
@@ -255,12 +278,25 @@ export function publicTodoSummary(
   summary: ChatTodoSummaryState | undefined
 ): ChatTodoSummary | undefined {
   if (summary === undefined || summary.total === 0) return undefined;
+  const items: ChatTodoItem[] = [];
+  for (const item of summary.items) {
+    const content = text(item.content);
+    if (content === undefined) continue;
+    const activeForm = text(item.activeForm);
+    items.push({
+      content,
+      status: item.status,
+      ...(activeForm === undefined ? {} : { activeForm })
+    });
+  }
+  if (items.length === 0) return undefined;
+  const activeText = text(summary.activeText);
   return {
     total: summary.total,
     completed: summary.completed,
     inProgress: summary.inProgress,
-    ...(summary.activeText === undefined ? {} : { activeText: summary.activeText }),
-    items: summary.items,
+    ...(activeText === undefined ? {} : { activeText }),
+    items,
     updatedAt: summary.updatedAt
   };
 }

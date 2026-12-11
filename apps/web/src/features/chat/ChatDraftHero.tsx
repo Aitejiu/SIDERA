@@ -24,6 +24,7 @@ import {
 } from './PermissionModeMenu.js';
 import { WorkspaceDirectoryPicker } from './WorkspaceDirectoryPicker.js';
 import { ChatComposer } from './ChatComposer.js';
+import { cleanChatTaskTitle, formatChatTaskTitle } from './chatOverview.js';
 import { useVerifiedMountedSkills } from './useVerifiedMountedSkills.js';
 import { parseShellCommandInput } from './chatRecords.js';
 import {
@@ -108,12 +109,16 @@ export function deriveInitialTitle(
   attachments: readonly ChatDraftAttachment[],
   roleName: string
 ): string {
-  const normalized = firstInstructionTitleSource(text).replace(/\s+/g, ' ').trim();
-  if (normalized !== '') return normalized.slice(0, 28);
+  const rawBody = firstInstructionTitleSource(text).replace(/\s+/g, ' ').trim();
+  const cleaned = cleanChatTaskTitle(text);
+  if (cleaned !== '') return formatChatTaskTitle(rawBody, cleaned, 36);
   const filename = attachments[0]?.filename?.trim();
-  if (filename !== undefined && filename !== '') return filename.slice(0, 28);
+  if (filename !== undefined && filename !== '') {
+    return formatChatTaskTitle(filename, filename, 36);
+  }
   const name = roleName.trim();
-  return (name === '' ? '新对话' : name).slice(0, 28);
+  const fallback = name === '' ? '新对话' : name;
+  return formatChatTaskTitle(fallback, fallback, 36);
 }
 
 function attachmentContentType(file: File): string {
@@ -278,11 +283,14 @@ export function ChatDraftHero({
   const [quickStartBusy, setQuickStartBusy] = useState(false);
   const [quickStartError, setQuickStartError] = useState<string | null>(null);
   const [modelOpenSignal, setModelOpenSignal] = useState(0);
+  const [composerResetSignal, setComposerResetSignal] = useState(0);
   const composerRef = useRef<HTMLTextAreaElement>(null);
   const appliedInitialRoleIdRef = useRef<string | undefined>(undefined);
   const appliedInitialDirectoryRef = useRef<string | undefined>(initialDirectory);
   const previousInitialRoleIdRef = useRef<string | undefined>(initialRoleId);
-  const previousFocusNonceRef = useRef<number | undefined>(focusNonce);
+  const previousFocusNonceRef = useRef<number | undefined>(
+    focusNonce !== undefined && focusNonce > 0 ? 0 : focusNonce
+  );
   const autoFocusedRef = useRef(false);
   const heroRef = useRef<HTMLElement>(null);
 
@@ -443,6 +451,19 @@ export function ChatDraftHero({
     if (focusNonce === previousFocusNonceRef.current) return;
     previousFocusNonceRef.current = focusNonce;
     autoFocusedRef.current = false;
+    setComposerResetSignal((current) => current + 1);
+    const latest = loadChatDraft(NEW_CHAT_DRAFT_KEY);
+    const trimmedDraft = latest.text.trim();
+    if (
+      (trimmedDraft === '/' || trimmedDraft === '@') &&
+      latest.projectRefs.length === 0 &&
+      latest.attachments.length === 0 &&
+      (latest.pastedBlocks?.length ?? 0) === 0
+    ) {
+      const cleared = updateChatDraft(NEW_CHAT_DRAFT_KEY, '');
+      setDraftText(cleared.text);
+      setDraftUnsaved(!isChatDraftPersisted(NEW_CHAT_DRAFT_KEY));
+    }
   }, [focusNonce]);
 
   useEffect(() => {
@@ -1134,6 +1155,7 @@ export function ChatDraftHero({
             value={directory}
             allowClear
             emptyLabel="未绑定目录（日常秒聊）"
+            submitLabel={directory === undefined ? '确定' : '切换目录'}
             disabled={sending}
             busy={sending}
             recentDirectories={recentDirectories ?? readRecentWorkspaces()}
@@ -1164,6 +1186,7 @@ export function ChatDraftHero({
           mountedSkills={mountedSkills}
           mountedSkillsReady={mountedSkillsReady}
           modelOpenSignal={modelOpenSignal}
+          resetSignal={composerResetSignal}
           mentionCandidates={mentionCandidates}
           mentionLoading={mentionLoading}
           onRequestMentionCandidates={requestMentionCandidates}
