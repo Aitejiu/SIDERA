@@ -569,7 +569,6 @@ describe('CHAT-POLISH-2 sidebar', () => {
       expect(screen.queryByRole('dialog', { name: '待办会话 的待办清单' })).toBeNull()
     );
   });
-});
 
   it('hides the todo pill while renaming and offsets it past a parent toggle', async () => {
     const user = userEvent.setup();
@@ -605,6 +604,52 @@ describe('CHAT-POLISH-2 sidebar', () => {
     await user.dblClick(within(parentRow).getByText('父会话'));
     await waitFor(() => expect(container.querySelector('.workbench-todo-pill')).toBeNull());
   });
+
+  it('does not add parent toggle offset when a child row itself has children', () => {
+    const parent = makeChat({
+      chatId: CHAT_ID,
+      title: '祖先会话',
+      directory: '/repo/alpha'
+    });
+    const child = makeChat({
+      chatId: CHAT_ID_2,
+      title: '中间子会话',
+      directory: '/repo/alpha',
+      parentChatId: parent.chatId,
+      todoSummary: makeTodo()
+    });
+    const grandchild = makeChat({
+      chatId: CHAT_ID_3,
+      title: '孙会话',
+      directory: '/repo/alpha',
+      parentChatId: child.chatId
+    });
+    const { container } = render(
+      <WorkbenchSidebar
+        active="chats"
+        chats={[parent, child, grandchild]}
+        roles={[BASE_ROLE]}
+        firstMessageByChatId={{
+          [parent.chatId]: '祖先任务',
+          [child.chatId]: '中间子任务',
+          [grandchild.chatId]: '孙任务'
+        }}
+        onOpenChats={vi.fn()}
+        onOpenRoles={vi.fn()}
+        onOpenSkills={vi.fn()}
+        onOpenRuntimes={vi.fn()}
+        onOpenConnections={vi.fn()}
+      />
+    );
+    const childRow = within(container)
+      .getByText('中间子会话')
+      .closest('.workbench-row-wrap') as HTMLElement;
+    const childPill = within(childRow).getByRole('button', {
+      name: '查看 中间子会话 的待办清单'
+    });
+    expect(childPill).toHaveStyle({ left: '45px' });
+  });
+});
 
 describe('CHAT-POLISH-2 composer todo dock', () => {
   it('collapses to a 32px summary and expands the checklist', async () => {
@@ -808,8 +853,7 @@ describe('CHAT-POLISH-2 activity summary and timeline', () => {
     expect(screen.queryByLabelText('最近工具步骤')).toBeNull();
   });
 
-  it('hides empty output placeholders when a failed step already has error evidence', async () => {
-    const user = userEvent.setup();
+  it('hides empty output placeholders when a failed step already has error evidence', () => {
     const failed = makeTool({
       key: 'fail-1',
       name: 'run_command',
@@ -833,6 +877,94 @@ describe('CHAT-POLISH-2 activity summary and timeline', () => {
     expect(screen.queryByText('输出结果')).toBeNull();
     expect(screen.getByText('错误信息')).toBeVisible();
     expect(screen.getByText('eslint failed')).toBeVisible();
+  });
+
+  it('toggles details from trailing chevrons on file-chip and full-row steps without toggling on file chip click', async () => {
+    const user = userEvent.setup();
+    const onOpenWorkspaceFile = vi.fn();
+    const readTool = makeTool({
+      key: 'read-1',
+      name: 'read_file',
+      input: preview('{"path":"src/app.ts"}', 'available'),
+      output: preview('const answer = 42;', 'available')
+    });
+    const commandTool = makeTool({
+      key: 'cmd-1',
+      name: 'run_command',
+      input: preview('{"command":"npm test"}', 'available'),
+      output: preview('all tests passed', 'available')
+    });
+    const todoTool = makeTool({
+      key: 'todo-1',
+      name: 'todowrite',
+      input: preview(
+        JSON.stringify({
+          todos: [{ content: '完成检查', status: 'pending' }]
+        }),
+        'available'
+      )
+    });
+
+    render(
+      <TurnActivityTimeline
+        trace={makeTrace([readTool, commandTool, todoTool])}
+        reasoning=""
+        isRunning={false}
+        hasReplyText
+        chatDirectory="/repo/alpha"
+        onOpenWorkspaceFile={onOpenWorkspaceFile}
+      />
+    );
+
+    await user.click(screen.getByRole('button', { name: /执行了 3 个步骤/ }));
+
+    const fileButton = screen.getByRole('button', { name: '查看文件 src/app.ts' });
+    const readLine = fileButton.closest('.turn-activity__step-line') as HTMLElement;
+    const readToggle = readLine.querySelector('.turn-activity__step-toggle') as HTMLButtonElement;
+    const readTail = readLine.querySelector('.turn-activity__step-tail') as HTMLElement;
+    expect(readLine).toHaveClass('has-file-chip');
+    expect(readToggle).not.toHaveClass('is-full');
+    expect(readToggle).toHaveAttribute('aria-expanded', 'false');
+
+    await user.click(fileButton);
+    expect(onOpenWorkspaceFile).toHaveBeenCalledTimes(1);
+    expect(onOpenWorkspaceFile).toHaveBeenCalledWith(
+      expect.objectContaining({ relativePath: 'src/app.ts' })
+    );
+    expect(readToggle).toHaveAttribute('aria-expanded', 'false');
+
+    await user.click(readTail);
+    expect(readToggle).toHaveAttribute('aria-expanded', 'true');
+    expect(screen.getByText('const answer = 42;')).toBeVisible();
+    expect(onOpenWorkspaceFile).toHaveBeenCalledTimes(1);
+
+    await user.click(readLine.querySelector('.turn-activity__step-chevron') as HTMLElement);
+    expect(readToggle).toHaveAttribute('aria-expanded', 'false');
+
+    await user.click(readToggle);
+    expect(readToggle).toHaveAttribute('aria-expanded', 'true');
+    await user.click(readToggle);
+    expect(readToggle).toHaveAttribute('aria-expanded', 'false');
+
+    for (const [pattern, detailText] of [
+      [/运行 npm test/, 'all tests passed'],
+      [/更新待办清单 \(0\/1\)/, '完成检查']
+    ] as const) {
+      const toggle = screen.getByRole('button', { name: pattern });
+      const line = toggle.closest('.turn-activity__step-line') as HTMLElement;
+      const tail = toggle.querySelector('.turn-activity__step-tail') as HTMLElement;
+      expect(line).not.toHaveClass('has-file-chip');
+      expect(toggle).toHaveClass('is-full');
+      expect(tail).not.toBeNull();
+      expect(toggle).toHaveAttribute('aria-expanded', 'false');
+
+      await user.click(tail);
+      expect(toggle).toHaveAttribute('aria-expanded', 'true');
+      expect(screen.getByText(detailText)).toBeVisible();
+
+      await user.click(tail);
+      expect(toggle).toHaveAttribute('aria-expanded', 'false');
+    }
   });
 });
 

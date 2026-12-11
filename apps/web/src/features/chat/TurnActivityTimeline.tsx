@@ -182,13 +182,39 @@ function StepRow({
     if (autoOpenFailed) setStepOpen(true);
   }, [autoOpenFailed]);
 
+  const stepTail = (
+    <span className="turn-activity__step-tail">
+      {step.status !== 'completed' ? (
+        <span className={`turn-activity__step-status turn-activity__step-status--${step.status}`}>
+          {step.status === 'failed' ? <AlertTriangle size={11} aria-hidden="true" /> : null}
+          <span>{stepStatusLabel(step.status)}</span>
+        </span>
+      ) : null}
+      <span className="turn-activity__step-chevron" aria-hidden="true">
+        {stepOpen ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+      </span>
+    </span>
+  );
+
   return (
     <li className={`turn-activity__step turn-activity__step--${step.status}`}>
       <div className="turn-activity__step-main">
-        <div className="turn-activity__step-line">
+        <div
+          className={`turn-activity__step-line${showFileButton ? ' has-file-chip' : ''}`}
+          onClick={
+            showFileButton
+              ? (event) => {
+                  if (event.target instanceof Element && event.target.closest('button') !== null) {
+                    return;
+                  }
+                  setStepOpen((open) => !open);
+                }
+              : undefined
+          }
+        >
           <button
             type="button"
-            className="turn-activity__step-toggle"
+            className={`turn-activity__step-toggle${showFileButton ? '' : ' is-full'}`}
             aria-expanded={stepOpen}
             aria-controls={detailId}
             onClick={() => setStepOpen((open) => !open)}
@@ -210,28 +236,24 @@ function StepRow({
                 {compactTarget}
               </code>
             ) : null}
+            {showFileButton ? null : stepTail}
           </button>
           {showFileButton ? (
-            <button
-              type="button"
-              className="turn-activity__step-file"
-              aria-label={`查看文件 ${fileTarget.relativePath}`}
-              onClick={() => onOpenWorkspaceFile(fileTarget)}
-            >
-              {basenameOf(fileTarget.relativePath)}
-            </button>
+            <>
+              <button
+                type="button"
+                className="turn-activity__step-file"
+                aria-label={`查看文件 ${fileTarget.relativePath}`}
+                onClick={(event) => {
+                  event.stopPropagation();
+                  onOpenWorkspaceFile(fileTarget);
+                }}
+              >
+                {basenameOf(fileTarget.relativePath)}
+              </button>
+              {stepTail}
+            </>
           ) : null}
-          <span className="turn-activity__step-tail">
-            {step.status !== 'completed' ? (
-              <span className={`turn-activity__step-status turn-activity__step-status--${step.status}`}>
-                {step.status === 'failed' ? <AlertTriangle size={11} aria-hidden="true" /> : null}
-                <span>{stepStatusLabel(step.status)}</span>
-              </span>
-            ) : null}
-            <span className="turn-activity__step-chevron" aria-hidden="true">
-              {stepOpen ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
-            </span>
-          </span>
         </div>
         {stepOpen ? (
           <div id={detailId} className="turn-activity__step-detail">

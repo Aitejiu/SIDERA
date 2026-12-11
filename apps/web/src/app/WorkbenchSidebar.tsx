@@ -1038,7 +1038,7 @@ export function WorkbenchSidebar({
               left:
                 (options.child === true
                   ? 18 + Math.max(0, (options.depth ?? 1) - 1) * 14 + 27
-                  : 30) + (options.hasChildren === true ? 18 : 0)
+                  : 30) + (options.child !== true && options.hasChildren === true ? 18 : 0)
             }}
             data-todo-pill-chat-id={chat.chatId}
             aria-label={`查看 ${title} 的待办清单`}
