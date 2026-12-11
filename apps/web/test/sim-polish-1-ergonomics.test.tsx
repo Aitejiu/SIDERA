@@ -1071,8 +1071,13 @@ describe('SIM-POLISH-1 live dogfood fixes regression suite', () => {
 
     expect(css).toContain('[data-theme="dark"] .chat-code__token--type');
     expect(css).toContain('[data-theme="dark"] .chat-code__token--diff-add');
+    const gitPillMaxWidthMatch = /\.chat-git-pill\s*\{[\s\S]*?max-width:\s*(\d+)px;/.exec(css);
+    expect(gitPillMaxWidthMatch).not.toBeNull();
+    expect(Number(gitPillMaxWidthMatch![1])).toBe(260);
+    expect(Number(gitPillMaxWidthMatch![1])).toBeGreaterThanOrEqual(240);
     expect(css).toMatch(/\.chat-header__project\s*\{[\s\S]*max-width:\s*216px/);
     expect(css).toMatch(/\.chat-header__git-branch\s*\{[\s\S]*max-width:\s*184px/);
+    expect(css).toMatch(/@container chat-header \(max-width:\s*700px\)[\s\S]*\.chat-git-pill\s*\{\s*max-width:\s*204px;/);
     expect(css).toMatch(/@container chat-header \(max-width:\s*700px\)[\s\S]*\.chat-header__git-branch\s*\{\s*max-width:\s*136px;/);
     expect(css).toMatch(/\.workbench-project-row__branch\s*\{[\s\S]*max-width:\s*184px/);
     expect(css).toMatch(/\.workbench-project-row__worktree\s*\{[\s\S]*max-width:\s*196px/);

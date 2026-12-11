@@ -2790,7 +2790,7 @@
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  max-width: 140px;
+  max-width: 260px;
   min-width: 0;
   padding: 0;
   border: 0;
@@ -10449,6 +10449,10 @@
 @container chat-header (max-width: 700px) {
   .chat-header__subtasks-running {
     display: none;
+  }
+
+  .chat-git-pill {
+    max-width: 204px;
   }
 
   .chat-header__git-branch {
