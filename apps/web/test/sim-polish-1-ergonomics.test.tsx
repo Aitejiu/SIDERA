@@ -395,15 +395,24 @@ describe('SIM-POLISH-1 live dogfood fixes regression suite', () => {
     rerender(
       <WorkspaceDirectoryPicker
         value="/repo/taskpulse-wt-checkpoint-resume"
-        suggestions={[]}
-        suggestionsState="ready"
-        onRequestSuggestions={vi.fn()}
+        recentDirectories={[
+          '/tmp/repos/taskpulse',
+          '/Users/test/sidera-playground/taskpulse',
+          '/repo/unique-app'
+        ]}
+        suggestedRoots={[]}
         onSelect={vi.fn(async () => true)}
       />
     );
     expect(screen.getByRole('button', { name: '选择工作区目录' })).toHaveTextContent(
       'taskpulse…t-resume'
     );
+    const recentGroup = within(upwardDialog).getByRole('group', { name: '最近使用' });
+    expect(within(recentGroup).getByRole('button', { name: 'repos/taskpulse' })).toBeVisible();
+    expect(
+      within(recentGroup).getByRole('button', { name: 'sidera-playground/taskpulse' })
+    ).toBeVisible();
+    expect(within(recentGroup).getByRole('button', { name: 'unique-app' })).toBeVisible();
 
     // ChatDraftHero initial directory absent ('确定') vs present ('切换目录')
     rerender(
@@ -594,7 +603,7 @@ describe('SIM-POLISH-1 live dogfood fixes regression suite', () => {
         role={ROLE}
         headerRuntime={MULTI_PERM_RUNTIME}
         projectLabel="taskpulse"
-        workspaceSummary={makeWorkspace(chat, { branch: 'feat/m4-header', dirty: 0 })}
+        workspaceSummary={makeWorkspace(chat, { isWorktree: true, branch: 'feat/m4-header', dirty: 0 })}
         workspaceDrawerOpen={false}
         workspaceTab="tree"
         workspaceFilePreviewOpen={false}
@@ -633,6 +642,9 @@ describe('SIM-POLISH-1 live dogfood fixes regression suite', () => {
     expect(headerView.container.querySelector('.chat-header__git-branch')).toHaveTextContent(
       'feat/m4-header'
     );
+    const emojiEl = headerView.container.querySelector('.chat-git-pill__emoji');
+    expect(emojiEl).not.toBeNull();
+    expect(emojiEl).toHaveTextContent('🌿');
     headerView.unmount();
 
     // Sidebar worktree agent-name visibility & 14-char child branch calibration (§4.2 + R2-02)
@@ -1071,6 +1083,22 @@ describe('SIM-POLISH-1 live dogfood fixes regression suite', () => {
 
     expect(css).toContain('[data-theme="dark"] .chat-code__token--type');
     expect(css).toContain('[data-theme="dark"] .chat-code__token--diff-add');
+    const containerBreakpoints = Array.from(
+      css.matchAll(/@container\s+chat-header\s*\(max-width:\s*(\d+)px\)/g)
+    ).map((match) => Number(match[1]));
+    expect(containerBreakpoints).toEqual([1080, 700, 620, 480, 440]);
+    expect(css).toMatch(
+      /@container chat-header \(max-width:\s*620px\)[\s\S]*?\.chat-header__project-group\s*\{[\s\S]*?flex:\s*0 0 auto;[\s\S]*?\.chat-header__dir-btn\s*\{[\s\S]*?flex:\s*0 0 auto;/
+    );
+
+    expect(css).toContain('.chat-git-pill__emoji');
+    expect(css).toMatch(/\.diff-review-pane__source\s*\{[\s\S]*?flex-wrap:\s*wrap;/);
+    expect(css).toMatch(/\.diff-review-pane__source-label\s*\{[\s\S]*?white-space:\s*nowrap;/);
+    expect(css).toMatch(/\.diff-review-pane__source \.segmented button\s*\{[\s\S]*?white-space:\s*nowrap;/);
+    expect(css).toMatch(
+      /@media\s*\(max-width:\s*640px\)[\s\S]*?\.turn-changes-card__actions\s+\.open-in-app__label\s*\{\s*display:\s*none;/
+    );
+
     const gitPillMaxWidthMatch = /\.chat-git-pill\s*\{[\s\S]*?max-width:\s*(\d+)px;/.exec(css);
     expect(gitPillMaxWidthMatch).not.toBeNull();
     expect(Number(gitPillMaxWidthMatch![1])).toBe(260);

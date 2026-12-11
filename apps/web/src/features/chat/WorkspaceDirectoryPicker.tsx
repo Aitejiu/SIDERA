@@ -46,6 +46,19 @@ export function directoryLeafName(dirPath: string | undefined): string {
   return sepIndex >= 0 ? trimmed.slice(sepIndex + 1) : trimmed;
 }
 
+function recentDirectoryLabel(
+  dirPath: string,
+  leafCounts: ReadonlyMap<string, number>
+): string {
+  const leaf = directoryLeafName(dirPath);
+  if ((leafCounts.get(leaf) ?? 0) < 2) return leaf;
+  const parts = dirPath.replace(/[\\/]+$/, '').split(/[\\/]+/).filter(Boolean);
+  if (parts.length >= 2) {
+    return `${parts.at(-2)}/${parts.at(-1)}`;
+  }
+  return leaf;
+}
+
 export function isMacPlatform(
   userAgent = typeof navigator === 'undefined' ? '' : navigator.userAgent,
   platform = typeof navigator === 'undefined' ? '' : navigator.platform
@@ -363,6 +376,11 @@ export function WorkspaceDirectoryPicker({
   const recent = (recentDirectories ?? readRecentWorkspaces()).filter(
     (item) => !suggestedRoots.some((root) => root.path === item)
   );
+  const recentLeafCounts = new Map<string, number>();
+  for (const directory of recent) {
+    const recentLeaf = directoryLeafName(directory);
+    recentLeafCounts.set(recentLeaf, (recentLeafCounts.get(recentLeaf) ?? 0) + 1);
+  }
   const quickLocations: readonly WorkspaceQuickLocation[] =
     browseResult?.quickLocations ?? [];
   const shownRootPaths = new Set<string>([
@@ -485,7 +503,7 @@ export function WorkspaceDirectoryPicker({
                           disabled={busy}
                           onClick={() => void commitPath(directory)}
                         >
-                          {directoryLeafName(directory)}
+                          {recentDirectoryLabel(directory, recentLeafCounts)}
                         </button>
                       ))}
                     </div>

@@ -2810,6 +2810,11 @@
   margin-left: 2px;
 }
 
+.chat-git-pill__emoji {
+  margin-right: 1px;
+  flex-shrink: 0;
+}
+
 .chat-git-pill--btn {
   font: inherit;
   font-family: var(--font-mono);
@@ -5852,9 +5857,10 @@
 
 .diff-review-pane__source {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 6px 8px;
   padding: 8px 10px;
   border-bottom: 1px solid var(--line);
   background: var(--surface-subtle);
@@ -5865,6 +5871,11 @@
   color: var(--ink);
   font-size: 12px;
   font-weight: 600;
+  white-space: nowrap;
+}
+
+.diff-review-pane__source .segmented button {
+  white-space: nowrap;
 }
 
 .diff-review-pane__switch-live {
@@ -10439,13 +10450,6 @@
   }
 }
 
-@container chat-header (max-width: 620px) {
-  .chat-header .open-in-app__label,
-  .chat-header__dir-btn > span {
-    display: none;
-  }
-}
-
 @container chat-header (max-width: 700px) {
   .chat-header__subtasks-running {
     display: none;
@@ -10471,28 +10475,20 @@
   }
 }
 
-@container chat-header (max-width: 440px) {
-  .chat-header__git,
-  .chat-header .open-in-app--header {
+@container chat-header (max-width: 620px) {
+  .open-in-app--header .open-in-app__label,
+  .chat-header__dir-btn > span {
     display: none;
   }
-}
 
-@container chat-header (max-width: 480px) {
-  .chat-header__brand,
-  .chat-header__sidebar-toggle,
-  .chat-header__sep--parent,
-  .chat-header__subtasks-label {
-    display: none;
+  .chat-header__left {
+    gap: 5px;
   }
 
   .chat-header__breadcrumb {
     flex: 1 1 auto;
     min-width: 0;
-  }
-
-  .chat-header__breadcrumb:not(:has(.chat-header__parent-link)) .chat-header__sep--title {
-    display: none;
+    gap: 4px;
   }
 
   .chat-header__project-group {
@@ -10505,10 +10501,40 @@
     max-width: none;
     padding: 0 6px;
     gap: 3px;
+    white-space: nowrap;
   }
 
   .chat-header__dir-btn > svg:last-child {
     display: block;
+  }
+
+  .chat-header__parent-link {
+    flex: 0 2 auto;
+    min-width: 0;
+    max-width: 68px;
+  }
+
+  .chat-header__title {
+    flex: 1 1 56px;
+    min-width: 0;
+  }
+}
+
+@container chat-header (max-width: 480px) {
+  .chat-header__brand,
+  .chat-header__sidebar-toggle,
+  .chat-header__sep--parent,
+  .chat-header__subtasks-label {
+    display: none;
+  }
+
+  .chat-header__breadcrumb:not(:has(.chat-header__parent-link)) .chat-header__sep--title {
+    display: none;
+  }
+
+  .chat-header__parent-link {
+    flex: 0 1 auto;
+    max-width: 140px;
   }
 
   .chat-header__title {
@@ -10519,6 +10545,13 @@
 
   .chat-header__diff-stats {
     font-size: 10px;
+  }
+}
+
+@container chat-header (max-width: 440px) {
+  .chat-header__git,
+  .open-in-app--header {
+    display: none;
   }
 }
 
@@ -11756,5 +11789,9 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+
+  .turn-changes-card__actions .open-in-app__label {
+    display: none;
   }
 }

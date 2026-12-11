@@ -621,7 +621,9 @@ export function ChatHeaderBar({
               }}
             >
               {git.isWorktree ? (
-                <span aria-hidden="true">🌿</span>
+                <span className="chat-git-pill__emoji" aria-hidden="true">
+                  🌿
+                </span>
               ) : (
                 <GitBranch size={11} aria-hidden="true" />
               )}
