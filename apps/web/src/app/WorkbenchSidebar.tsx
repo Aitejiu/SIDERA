@@ -1028,17 +1028,19 @@ export function WorkbenchSidebar({
             </time>
           </button>
         )}
-        {hasTodo ? (
+        {hasTodo && !isRenaming ? (
           <button
             type="button"
             className={`workbench-todo-pill${
               todo.completed === todo.total ? ' is-complete' : ''
             }`}
             style={{
-              left: options.child === true
-                ? 18 + Math.max(0, (options.depth ?? 1) - 1) * 14 + 27
-                : 30
+              left:
+                (options.child === true
+                  ? 18 + Math.max(0, (options.depth ?? 1) - 1) * 14 + 27
+                  : 30) + (options.hasChildren === true ? 18 : 0)
             }}
+            data-todo-pill-chat-id={chat.chatId}
             aria-label={`查看 ${title} 的待办清单`}
             aria-haspopup="dialog"
             onClick={(event) => openTodoPreview(event, chat)}
@@ -1367,13 +1369,26 @@ export function WorkbenchSidebar({
     pushOverlay(token);
     const close = (restoreFocus: boolean) => {
       cancelTodoClose();
+      const targetChatId = todoPreview.chatId;
       setTodoPreview(null);
-      if (restoreFocus) {
-        const pill = todoPillRef.current;
-        if (pill !== null && pill.isConnected) {
-          window.requestAnimationFrame(() => pill.focus());
+      if (!restoreFocus) return;
+      const escaped =
+        typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+          ? CSS.escape(targetChatId)
+          : targetChatId;
+      const pill =
+        asideRef.current?.querySelector<HTMLButtonElement>(
+          `[data-todo-pill-chat-id="${escaped}"]`
+        ) ?? todoPillRef.current;
+      if (pill === null || !pill.isConnected) return;
+      // Focus synchronously while the triggering pill is still connected so a
+      // real Chromium keydown cannot slide focus to a neighbouring row.
+      pill.focus({ preventScroll: true });
+      window.requestAnimationFrame(() => {
+        if (document.activeElement !== pill && pill.isConnected) {
+          pill.focus({ preventScroll: true });
         }
-      }
+      });
     };
     const handleKeyDown = (event: globalThis.KeyboardEvent) => {
       if (!isTopOverlay(token)) return;
@@ -1389,7 +1404,11 @@ export function WorkbenchSidebar({
       if (target instanceof Element && target.closest('.workbench-todo-pill') !== null) return;
       close(false);
     };
-    const handleScroll = () => close(false);
+    const handleScroll = (event: Event) => {
+      const target = event.target;
+      if (target instanceof Node && todoPreviewRef.current?.contains(target)) return;
+      close(false);
+    };
     document.addEventListener('keydown', handleKeyDown, true);
     document.addEventListener('pointerdown', handlePointerDown, true);
     window.addEventListener('scroll', handleScroll, true);
@@ -1408,27 +1427,31 @@ export function WorkbenchSidebar({
     if (todoPreview === null) return undefined;
     const width = 296;
     const margin = 12;
-    const maxHeight = Math.min(360, window.innerHeight - margin * 2);
+    const gap = 6;
     const left = Math.min(
       Math.max(margin, todoPreview.anchor.right - width),
       Math.max(margin, window.innerWidth - width - margin)
     );
-    const estimatedHeight = Math.min(maxHeight, 58 + todoPreview.summary.items.length * 26);
-    const openUp =
-      todoPreview.anchor.bottom + estimatedHeight + margin > window.innerHeight;
-    return openUp
-      ? {
-          left,
-          bottom: window.innerHeight - todoPreview.anchor.top + 6,
-          width,
-          maxHeight
-        }
-      : {
-          left,
-          top: todoPreview.anchor.bottom + 6,
-          width,
-          maxHeight
-        };
+    const estimatedHeight = Math.min(
+      360,
+      58 + todoPreview.summary.items.length * 26
+    );
+    const spaceBelow = window.innerHeight - todoPreview.anchor.bottom - gap - margin;
+    const spaceAbove = todoPreview.anchor.top - gap - margin;
+    const openUp = spaceBelow < Math.min(220, estimatedHeight) && spaceAbove > spaceBelow;
+    const maxHeight = Math.max(96, Math.min(360, openUp ? spaceAbove : spaceBelow));
+    if (openUp) {
+      const bottom = Math.max(
+        margin,
+        Math.min(window.innerHeight - margin, window.innerHeight - todoPreview.anchor.top + gap)
+      );
+      return { left, bottom, width, maxHeight };
+    }
+    const top = Math.min(
+      Math.max(margin, todoPreview.anchor.bottom + gap),
+      Math.max(margin, window.innerHeight - margin - maxHeight)
+    );
+    return { left, top, width, maxHeight };
   })();
 
   const menuStyle = (() => {

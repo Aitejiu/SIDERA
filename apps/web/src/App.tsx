@@ -76,6 +76,7 @@ import {
   deriveChatTaskTitle,
   isChatAttention,
   isChatRunning,
+  isDefaultChatTitle,
   projectNameFromPath
 } from './features/chat/chatOverview.js';
 import {
@@ -1210,13 +1211,7 @@ export function App() {
         continue;
       }
       const roleName = roles.find((role) => role.roleId === chat.roleId)?.name;
-      const currentTitle = chat.title.trim();
-      const looksDefault =
-        currentTitle === '' ||
-        currentTitle === roleName ||
-        currentTitle === 'Untitled chat' ||
-        currentTitle === '未命名聊天';
-      if (!looksDefault) {
+      if (!isDefaultChatTitle(chat, roleName)) {
         firstMessageRequestedRef.current.set(chat.chatId, chat.revision);
         continue;
       }

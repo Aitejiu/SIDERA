@@ -2,6 +2,8 @@
  * Pure, dependency-free tool classification and turn activity summary selector.
  * Shared across CWUX turn timeline and future TWUX project worktree status cards.
  */
+import type { ChatTodoItem } from './types.js';
+import { extractTodoSummaryFromToolEvent, isTodoToolName } from './todoSummary.js';
 import type { TracePreview, TraceTool, TraceToolStatus } from './trace.js';
 
 export type ToolActivityCategory =
@@ -16,11 +18,7 @@ export type ToolActivityCategory =
   | 'subagent'
   | 'other';
 
-export interface SemanticTodoItem {
-  readonly content: string;
-  readonly status: 'pending' | 'in_progress' | 'completed';
-  readonly activeForm?: string;
-}
+
 
 export interface SemanticToolStep {
   readonly key: string;
@@ -31,7 +29,7 @@ export interface SemanticToolStep {
   readonly detailTarget: string | null;
   readonly rawName: string;
   readonly status: TraceToolStatus;
-  readonly todoItems?: readonly SemanticTodoItem[];
+  readonly todoItems?: readonly ChatTodoItem[];
 }
 
 export interface TurnActivitySummary {
@@ -277,72 +275,6 @@ function truncateText(text: string, maxChars = 48): string {
   return text.length <= maxChars ? text : `${text.slice(0, maxChars - 1)}…`;
 }
 
-const TODO_TOOL_NAMES: ReadonlySet<string> = new Set([
-  'todowrite',
-  'todo_write',
-  'update_plan',
-  'update_steps'
-]);
-
-function isTodoToolName(shortLower: string): boolean {
-  return (
-    TODO_TOOL_NAMES.has(shortLower) ||
-    shortLower.endsWith('__todowrite') ||
-    shortLower.endsWith('__todo_write')
-  );
-}
-
-function parseTodoItems(preview: TracePreview): readonly SemanticTodoItem[] | null {
-  if (preview.text === null || preview.text.trim() === '') return null;
-  let payload: unknown;
-  try {
-    payload = JSON.parse(preview.text) as unknown;
-  } catch {
-    return null;
-  }
-  let rawItems: unknown;
-  if (Array.isArray(payload)) {
-    rawItems = payload;
-  } else if (payload !== null && typeof payload === 'object') {
-    const record = payload as Readonly<Record<string, unknown>>;
-    rawItems = record.todos ?? record.plan ?? record.steps;
-  }
-  if (!Array.isArray(rawItems)) return null;
-  const items: SemanticTodoItem[] = [];
-  for (const entry of rawItems) {
-    if (entry === null || typeof entry !== 'object') continue;
-    const row = entry as Readonly<Record<string, unknown>>;
-    const content =
-      nonEmptyString(row.content) ??
-      nonEmptyString(row.step) ??
-      nonEmptyString(row.title) ??
-      nonEmptyString(row.text);
-    if (content === null) continue;
-    const rawStatus = nonEmptyString(row.status)?.toLowerCase() ?? 'pending';
-    if (rawStatus === 'cancelled' || rawStatus === 'canceled' || rawStatus === 'skipped') {
-      continue;
-    }
-    const status =
-      rawStatus === 'completed' || rawStatus === 'done'
-        ? 'completed'
-        : rawStatus === 'in_progress' ||
-            rawStatus === 'inprogress' ||
-            rawStatus === 'in-progress' ||
-            rawStatus === 'active' ||
-            rawStatus === 'running'
-          ? 'in_progress'
-          : 'pending';
-    const activeForm = nonEmptyString(row.activeForm);
-    items.push({
-      content,
-      status,
-      ...(activeForm === null ? {} : { activeForm })
-    });
-    if (items.length >= 24) break;
-  }
-  return items.length > 0 ? items : null;
-}
-
 function compactCommandHeadline(command: string): string {
   const firstLine = command.split(/\r?\n/, 1)[0]?.trim() ?? command;
   const shellUnwrapped = /^\/(?:bin|usr\/bin)\/(?:z|ba)?sh\s+-(?:l?c)\s+(['"])(.+)\1$/.exec(firstLine);
@@ -468,22 +400,25 @@ export function classifySingleTool(tool: TraceTool): SemanticToolStep {
   const mcpParts = splitMcpToolName(rawName);
   const generic = lower === 'execute' || lower === 'other' || lower === 'tool' || lower === 'fetch';
   const codeText = fields.code ?? (fields.rawText !== undefined ? fields.rawText : null);
-  if (isTodoToolName(shortLower)) {
-    const todoItems = parseTodoItems(tool.input);
-    const completed = todoItems?.filter((item) => item.status === 'completed').length ?? 0;
+  if (isTodoToolName(rawName)) {
+    const todoSummary = extractTodoSummaryFromToolEvent(
+      { name: rawName, input: tool.input.text ?? '' },
+      ''
+    );
+    const todoItems = todoSummary?.items;
     return {
       key: tool.key,
       tool,
       category: 'todo',
       categoryLabel: CATEGORY_LABELS.todo,
       headline:
-        todoItems === null
+        todoSummary === undefined
           ? '更新待办清单'
-          : `更新待办清单 (${completed}/${todoItems.length})`,
+          : `更新待办清单 (${todoSummary.completed}/${todoSummary.total})`,
       detailTarget: null,
       rawName,
       status: tool.status,
-      ...(todoItems === null ? {} : { todoItems })
+      ...(todoItems === undefined ? {} : { todoItems })
     };
   }
   if (generic && codeText !== null) {
@@ -593,11 +528,11 @@ export function classifySingleTool(tool: TraceTool): SemanticToolStep {
   } else if (READ_TOOLS.has(shortLower)) {
     category = 'read';
     detailTarget = fields.path ?? (fields.rawText && !fields.rawText.includes('\n') ? fields.rawText : null);
-    headline = detailTarget ? '读取' : '读取文件';
+    headline = detailTarget ? `读取 ${truncateText(basenameOf(detailTarget), 40)}` : '读取文件';
   } else if (EDIT_TOOLS.has(shortLower)) {
     category = 'edit';
     detailTarget = fields.path ?? (fields.rawText && !fields.rawText.includes('\n') ? fields.rawText : null);
-    headline = detailTarget ? '编辑' : '编辑文件';
+    headline = detailTarget ? `编辑 ${truncateText(basenameOf(detailTarget), 40)}` : '编辑文件';
   } else if (SEARCH_TOOLS.has(shortLower)) {
     category = 'search';
     const target = fields.query ?? fields.path ?? (fields.rawText && !fields.rawText.includes('\n') ? fields.rawText : null);

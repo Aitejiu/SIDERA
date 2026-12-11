@@ -19,13 +19,15 @@ import type {
 import {
   cleanChatTaskTitle,
   deriveChatTaskTitle,
-  isConfirmedEmptyDraft
+  isConfirmedEmptyDraft,
+  isDefaultChatTitle
 } from '../src/features/chat/chatOverview.js';
 import {
   classifySingleTool,
   summarizeTurnActivity
 } from '../src/features/chat/activitySummary.js';
 import type { ExecutionTrace, TraceTool } from '../src/features/chat/trace.js';
+import { extractTodoSummaryFromRecords } from '../src/features/chat/todoSummary.js';
 
 const chatApiMock = vi.hoisted(() => ({
   listChats: vi.fn(),
@@ -360,6 +362,9 @@ describe('CHAT-POLISH-2 chat overview titles', () => {
     expect(derived.endsWith('…')).toBe(true);
 
     expect(deriveChatTaskTitle(chat, '核心工程师', '')).toBe('新对话 · 核心工程师');
+    expect(isDefaultChatTitle({ ...chat, title: '新对话' }, undefined)).toBe(true);
+    expect(isDefaultChatTitle({ ...chat, title: '未命名任务' }, undefined)).toBe(true);
+    expect(isDefaultChatTitle({ ...chat, title: '保留标题' }, '核心工程师')).toBe(false);
     expect(isConfirmedEmptyDraft(chat, '核心工程师', '')).toBe(true);
     expect(isConfirmedEmptyDraft(chat, '核心工程师', undefined)).toBe(false);
     expect(
@@ -537,6 +542,7 @@ describe('CHAT-POLISH-2 sidebar', () => {
 
     const pill = screen.getByRole('button', { name: '查看 待办会话 的待办清单' });
     expect(pill).toHaveTextContent('1/3');
+    expect(pill).toHaveAttribute('data-todo-pill-chat-id', chat.chatId);
     await user.click(pill);
     expect(onSelectChat).not.toHaveBeenCalled();
 
@@ -546,13 +552,59 @@ describe('CHAT-POLISH-2 sidebar', () => {
     expect(within(dialog).getByText('实现导出')).toBeVisible();
     expect(within(dialog).getByText('补充测试')).toBeVisible();
 
-    fireEvent.keyDown(document, { key: 'Escape' });
+    const list = dialog.querySelector('.workbench-todo-popover__list') as HTMLElement;
+    fireEvent.scroll(list);
+    expect(screen.getByRole('dialog', { name: '待办会话 的待办清单' })).toBeVisible();
+
+    fireEvent.scroll(document.body);
     await waitFor(() =>
       expect(screen.queryByRole('dialog', { name: '待办会话 的待办清单' })).toBeNull()
     );
+    await user.click(pill);
+    await screen.findByRole('dialog', { name: '待办会话 的待办清单' });
+
+    fireEvent.keyDown(document, { key: 'Escape' });
     expect(pill).toHaveFocus();
+    await waitFor(() =>
+      expect(screen.queryByRole('dialog', { name: '待办会话 的待办清单' })).toBeNull()
+    );
   });
 });
+
+  it('hides the todo pill while renaming and offsets it past a parent toggle', async () => {
+    const user = userEvent.setup();
+    const parent = makeChat({
+      chatId: CHAT_ID,
+      title: '父会话',
+      directory: '/repo/alpha',
+      todoSummary: makeTodo()
+    });
+    const child = makeChat({
+      chatId: CHAT_ID_2,
+      title: '子会话',
+      directory: '/repo/alpha',
+      parentChatId: parent.chatId
+    });
+    const { container } = render(
+      <WorkbenchSidebar
+        active="chats"
+        chats={[parent, child]}
+        roles={[BASE_ROLE]}
+        firstMessageByChatId={{ [parent.chatId]: '父任务', [child.chatId]: '子任务' }}
+        onOpenChats={vi.fn()}
+        onOpenRoles={vi.fn()}
+        onOpenSkills={vi.fn()}
+        onOpenRuntimes={vi.fn()}
+        onOpenConnections={vi.fn()}
+      />
+    );
+    const parentRow = within(container).getByText('父会话').closest('.workbench-row-wrap') as HTMLElement;
+    const pill = within(parentRow).getByRole('button', { name: '查看 父会话 的待办清单' });
+    expect(pill).toHaveStyle({ left: '48px' });
+
+    await user.dblClick(within(parentRow).getByText('父会话'));
+    await waitFor(() => expect(container.querySelector('.workbench-todo-pill')).toBeNull());
+  });
 
 describe('CHAT-POLISH-2 composer todo dock', () => {
   it('collapses to a 32px summary and expands the checklist', async () => {
@@ -609,6 +661,15 @@ describe('CHAT-POLISH-2 activity summary and timeline', () => {
     expect(step.headline).toBe('更新待办清单 (1/2)');
     expect(step.todoItems).toHaveLength(2);
 
+    const readStep = classifySingleTool(
+      makeTool({
+        key: 'read-1',
+        name: 'read_file',
+        input: preview('{"path":"src/cli.mjs"}', 'available')
+      })
+    );
+    expect(readStep.headline).toBe('读取 cli.mjs');
+
     const summary = summarizeTurnActivity({
       tools: [
         step.tool,
@@ -621,6 +682,42 @@ describe('CHAT-POLISH-2 activity summary and timeline', () => {
     expect(summary.countsByCategory.todo).toBe(1);
     expect(summary.settledSummaryLabel).toContain('思考并执行了 2 个步骤');
     expect(summary.settledSummaryLabel).toContain('待办 1');
+  });
+
+  it('isolates todo trackers per execution when toolCallId is reused', () => {
+    const summary = extractTodoSummaryFromRecords(
+      [
+        {
+          kind: 'tool.start',
+          executionId: 'exec-a',
+          data: {
+            toolCallId: 'call-1',
+            name: 'todowrite',
+            input: JSON.stringify({ todos: [{ content: 'A', status: 'completed' }] })
+          }
+        },
+        { kind: 'terminal', executionId: 'exec-a', data: { outcome: 'succeeded' } },
+        {
+          kind: 'tool.start',
+          executionId: 'exec-b',
+          data: { toolCallId: 'call-1', name: 'todowrite' }
+        },
+        {
+          kind: 'tool.update',
+          executionId: 'exec-b',
+          data: {
+            toolCallId: 'call-1',
+            inputDelta: JSON.stringify({ todos: [{ content: 'B', status: 'pending' }] })
+          }
+        }
+      ],
+      '2026-12-10T00:00:00.000Z'
+    );
+    expect(summary).toMatchObject({
+      total: 1,
+      completed: 0,
+      items: [{ content: 'B', status: 'pending' }]
+    });
   });
 
   it('renders hairline steps without completed success badges, expands todo items and opens file previews', async () => {
@@ -668,6 +765,10 @@ describe('CHAT-POLISH-2 activity summary and timeline', () => {
 
     const fileButton = screen.getByRole('button', { name: '查看文件 src/app.ts' });
     expect(fileButton).toHaveTextContent('app.ts');
+    const line = fileButton.closest('.turn-activity__step-line') as HTMLElement;
+    expect(line.querySelector('.turn-activity__step-toggle')).toHaveTextContent('读取');
+    expect(line.querySelector('.turn-activity__step-toggle')).not.toHaveTextContent('app.ts');
+    expect(fileButton.nextElementSibling).toHaveClass('turn-activity__step-tail');
     await user.click(fileButton);
     expect(onOpenWorkspaceFile).toHaveBeenCalledWith(
       expect.objectContaining({ relativePath: 'src/app.ts' })
@@ -682,7 +783,7 @@ describe('CHAT-POLISH-2 activity summary and timeline', () => {
       ok: null,
       input: preview('{"command":"npm test"}', 'available')
     });
-    render(
+    const view = render(
       <TurnActivityTimeline
         trace={makeTrace([runningTool])}
         reasoning=""
@@ -694,6 +795,44 @@ describe('CHAT-POLISH-2 activity summary and timeline', () => {
     expect(trigger).toHaveTextContent('已完成 0/1 步');
     expect(trigger.querySelector('.turn-activity__spinner')).not.toBeNull();
     expect(screen.queryByText('成功')).toBeNull();
+    expect(screen.getByLabelText('最近工具步骤')).toBeVisible();
+
+    view.rerender(
+      <TurnActivityTimeline
+        trace={makeTrace([runningTool])}
+        reasoning=""
+        isRunning
+        hasReplyText
+      />
+    );
+    expect(screen.queryByLabelText('最近工具步骤')).toBeNull();
+  });
+
+  it('hides empty output placeholders when a failed step already has error evidence', async () => {
+    const user = userEvent.setup();
+    const failed = makeTool({
+      key: 'fail-1',
+      name: 'run_command',
+      status: 'failed',
+      ok: false,
+      input: preview('{"command":"npm run lint"}', 'available'),
+      output: preview(null, 'missing'),
+      error: preview('eslint failed', 'available')
+    });
+    render(
+      <TurnActivityTimeline
+        trace={makeTrace([failed])}
+        reasoning=""
+        isRunning={false}
+        hasReplyText
+        autoExpandFailed
+      />
+    );
+    const trigger = screen.getByRole('button', { name: /执行了 1 个步骤/ });
+    expect(trigger).toHaveAttribute('aria-expanded', 'true');
+    expect(screen.queryByText('输出结果')).toBeNull();
+    expect(screen.getByText('错误信息')).toBeVisible();
+    expect(screen.getByText('eslint failed')).toBeVisible();
   });
 });
 
@@ -824,6 +963,106 @@ describe('CHAT-POLISH-2 ChatWorkspace integration', () => {
 
     const timelineTrigger = screen.getByRole('button', { name: /执行了 1 个步骤/ });
     expect(timelineTrigger).not.toHaveTextContent('成功');
+  });
+
+  it('drops the default model variant noise and keeps explicit variants', async () => {
+    const chat = makeChat({ title: '变体会话', directory: '/repo/alpha' });
+    setupDefaultChatMocks(chat);
+    const input: ChatInput = {
+      inputId: 'in-1',
+      chatId: chat.chatId,
+      kind: 'message',
+      text: '检查变体',
+      status: 'succeeded',
+      queueOrder: 1,
+      revision: 1,
+      executionId: 'exec-1',
+      createdAt: '2026-12-10T00:00:10.000Z',
+      updatedAt: '2026-12-10T00:00:20.000Z'
+    };
+    chatApiMock.listInputs.mockResolvedValue([input]);
+    chatApiMock.getRecords.mockResolvedValue({
+      records: [
+        {
+          chatId: chat.chatId,
+          sequence: 1,
+          createdAt: '2026-12-10T00:00:10.000Z',
+          kind: 'input.submitted',
+          data: { inputId: 'in-1', text: '检查变体', projectRefs: [] }
+        },
+        {
+          chatId: chat.chatId,
+          sequence: 2,
+          executionId: 'exec-1',
+          createdAt: '2026-12-10T00:00:18.000Z',
+          kind: 'reply.delta',
+          data: { delta: '已检查。' }
+        },
+        {
+          chatId: chat.chatId,
+          sequence: 3,
+          executionId: 'exec-1',
+          createdAt: '2026-12-10T00:00:20.000Z',
+          kind: 'terminal',
+          data: { outcome: 'succeeded' }
+        }
+      ],
+      nextSequence: 3,
+      hasMore: false
+    });
+    const execution = (variant: string) => ({
+      executionId: 'exec-1',
+      chatId: chat.chatId,
+      inputId: 'in-1',
+      runtimeId: CODEX_RUNTIME.runtimeId,
+      roleId: BASE_ROLE.roleId,
+      roleRevision: BASE_ROLE.revision,
+      state: 'succeeded',
+      requestedModel: { providerId: 'openai', modelId: 'gpt-6.2-sol', variant },
+      reportedModel: { providerId: 'openai', modelId: 'gpt-6.2-sol', variant },
+      requestedThinking: { variant: 'xhigh' },
+      startedAt: '2026-12-10T00:00:10.500Z',
+      finishedAt: '2026-12-10T00:00:20.000Z'
+    });
+    chatApiMock.getExecution.mockResolvedValue(execution('default'));
+    const first = render(
+      <ChatWorkspace
+        chat={chat}
+        role={BASE_ROLE}
+        roles={[BASE_ROLE]}
+        configs={[CODEX_CONFIG]}
+        runtimes={[CODEX_RUNTIME]}
+        resources={[SKILL_RESOURCE]}
+        onChatChanged={vi.fn()}
+        onArchive={vi.fn()}
+      />
+    );
+    await waitFor(() => {
+      expect(document.querySelector('.assistant-role__model')?.textContent).toBe('gpt-6.2-sol');
+    });
+    expect(document.querySelector('.assistant-role__model')?.textContent).not.toContain(
+      '· default'
+    );
+    first.unmount();
+
+    chatApiMock.getExecution.mockResolvedValue(execution('high'));
+    render(
+      <ChatWorkspace
+        chat={chat}
+        role={BASE_ROLE}
+        roles={[BASE_ROLE]}
+        configs={[CODEX_CONFIG]}
+        runtimes={[CODEX_RUNTIME]}
+        resources={[SKILL_RESOURCE]}
+        onChatChanged={vi.fn()}
+        onArchive={vi.fn()}
+      />
+    );
+    await waitFor(() => {
+      expect(document.querySelector('.assistant-role__model')?.textContent).toBe(
+        'gpt-6.2-sol · high'
+      );
+    });
   });
 
   it('falls back to chat.todoSummary when loaded records contain no todo tool', async () => {

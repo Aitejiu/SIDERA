@@ -8200,7 +8200,8 @@
 }
 
 .workbench-recent-row {
-  grid-template-columns: 26px minmax(0, 1fr);
+  grid-template-columns: 16px minmax(0, 1fr) auto;
+  align-items: center;
   min-height: 48px;
   gap: 9px;
 }
@@ -8540,9 +8541,11 @@
 .workbench-row-wrap:hover .workbench-project-row__time,
 .workbench-row-wrap:hover .workbench-session-row__time,
 .workbench-row-wrap:hover .workbench-recent-row__top time,
+.workbench-row-wrap:hover .workbench-recent-row > time,
 .workbench-row-wrap:focus-within .workbench-project-row__time,
 .workbench-row-wrap:focus-within .workbench-session-row__time,
-.workbench-row-wrap:focus-within .workbench-recent-row__top time {
+.workbench-row-wrap:focus-within .workbench-recent-row__top time,
+.workbench-row-wrap:focus-within .workbench-recent-row > time {
   display: none;
 }
 
@@ -11494,11 +11497,23 @@
 }
 
 .turn-activity__step-toggle {
-  flex: 1 1 auto;
+  flex: 0 1 auto;
   width: auto;
   min-width: 0;
   min-height: 26px;
   padding: 2px 5px;
+}
+
+.turn-activity__step-tail {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: 0 0 auto;
+  margin-left: auto;
+}
+
+.turn-activity__step-tail .turn-activity__step-chevron {
+  display: inline-flex;
 }
 
 .turn-activity__step-file {

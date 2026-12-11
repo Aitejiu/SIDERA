@@ -112,7 +112,7 @@ function todoItemsFromPayload(payload: unknown): readonly ChatTodoItem[] {
   return normalizeItems(rawItems);
 }
 
-function isTodoToolName(name: string): boolean {
+export function isTodoToolName(name: string): boolean {
   const normalized = normalizeToolName(name);
   return (
     normalized.includes('todowrite') ||
@@ -151,6 +151,7 @@ export function extractTodoSummaryFromToolEvent(
 export interface TodoToolEvent {
   readonly kind: string;
   readonly data: Readonly<Record<string, unknown>>;
+  readonly executionId?: string;
 }
 
 export interface TodoToolTracker {
@@ -205,11 +206,21 @@ export function extractTodoSummaryFromRecords(
   records: readonly TodoToolEvent[],
   updatedAt: string
 ): ChatTodoSummaryState | undefined {
-  const tracker = createTodoToolTracker();
+  // Tool-call ids are only unique within one execution; keep trackers isolated
+  // exactly like the Chat service so replaying records cannot merge deltas
+  // across turns that happened to reuse a short id.
+  const trackers = new Map<string, TodoToolTracker>();
   let latest: ChatTodoSummaryState | undefined;
   for (const record of records) {
+    const executionId = record.executionId ?? '__default__';
+    let tracker = trackers.get(executionId);
+    if (tracker === undefined) {
+      tracker = createTodoToolTracker();
+      trackers.set(executionId, tracker);
+    }
     const summary = tracker.ingest(record, updatedAt);
     if (summary !== undefined) latest = summary;
+    if (record.kind === 'terminal') trackers.delete(executionId);
   }
   return latest;
 }

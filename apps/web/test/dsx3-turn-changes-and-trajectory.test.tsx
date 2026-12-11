@@ -1250,16 +1250,14 @@ describe('DSX-3 ChatTrajectoryView honest timing, filters, search & inspector', 
     ).toHaveAttribute('aria-current', 'true');
     fireEvent.keyDown(ledger, { key: 'ArrowUp' });
     expect(
-      within(ledger).getByRole('button', { name: /编辑.*app\.ts/ })
+      within(ledger).getByRole('button', { name: /编辑 app\.ts/ })
     ).toHaveAttribute('aria-current', 'true');
 
     // Collapse a turn and expand it again through the turn header
     fireEvent.click(within(ledger).getByRole('button', { name: /第 1 轮/ }));
-    expect(
-      within(ledger).queryByRole('button', { name: /编辑.*app\.ts/ })
-    ).not.toBeInTheDocument();
+    expect(within(ledger).queryByText('编辑 app.ts')).not.toBeInTheDocument();
     fireEvent.click(within(ledger).getByRole('button', { name: /第 1 轮/ }));
-    expect(within(ledger).getByRole('button', { name: /编辑.*app\.ts/ })).toBeVisible();
+    expect(within(ledger).getByText('编辑 app.ts')).toBeVisible();
   });
 });
 

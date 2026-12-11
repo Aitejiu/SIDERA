@@ -373,9 +373,9 @@ describe('CWUX-2 pure activitySummary & TurnActivityTimeline', () => {
     expect(runningSummary.hasActivity).toBe(true);
     expect(runningSummary.hasReasoning).toBe(true);
     expect(runningSummary.steps.map((s) => [s.category, s.headline])).toEqual([
-      ['read', '读取'],
-      ['read', '读取'],
-      ['edit', '编辑'],
+      ['read', '读取 App.tsx'],
+      ['read', '读取 main.ts'],
+      ['edit', '编辑 ChatWorkspace.tsx'],
       ['search', '搜索 TurnActivityTimeline'],
       ['command', '运行 npm test -- cwux2'],
       ['skill', '调用技能 code-review'],
@@ -442,7 +442,7 @@ describe('CWUX-2 pure activitySummary & TurnActivityTimeline', () => {
     });
     expect(codexNativeSummary.steps.map((s) => [s.category, s.headline])).toEqual([
       ['command', '运行 cat notes/token.txt'],
-      ['edit', '编辑'],
+      ['edit', '编辑 hello.ts'],
       ['web', '检索网页 workbench git status'],
       ['mcp', '调用 MCP github/list_issues'],
       ['skill', '调用技能 cwux2-repo-audit']

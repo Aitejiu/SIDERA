@@ -2134,7 +2134,11 @@ function ChatMessages({
                           ) : null}
                           <span>
                             {displayModel.modelId}
-                            {displayModel.variant ? ` · ${displayModel.variant}` : ''}
+                            {displayModel.variant !== undefined &&
+                            displayModel.variant.trim() !== '' &&
+                            displayModel.variant.trim().toLowerCase() !== 'default'
+                              ? ` · ${displayModel.variant.trim()}`
+                              : ''}
                             {fallbackRequestedModel !== undefined
                               ? ' · 请求值（未核验）'
                               : modelMismatch && requestedModel !== undefined

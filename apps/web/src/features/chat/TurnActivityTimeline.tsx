@@ -168,6 +168,16 @@ function StepRow({
     chatDirectory.trim() !== ''
       ? parseWorkspaceFileReference(stripDirectory(step.detailTarget), chatDirectory)
       : null;
+  const showFileButton = fileTarget !== null && onOpenWorkspaceFile !== undefined;
+  const displayHeadline =
+    showFileButton && (step.category === 'read' || step.category === 'edit')
+      ? step.category === 'read'
+        ? '读取'
+        : '编辑'
+      : step.headline;
+  const showCompactTarget = !showFileButton && compactTarget !== null;
+  const hideEmptyOutput =
+    tool.output.state === 'missing' && tool.error.state !== 'missing';
   useEffect(() => {
     if (autoOpenFailed) setStepOpen(true);
   }, [autoOpenFailed]);
@@ -193,26 +203,15 @@ function StepRow({
               )}
             </span>
             <span className="turn-activity__step-headline" title={step.detailTarget ?? step.headline}>
-              {step.headline}
+              {displayHeadline}
             </span>
-            {fileTarget === null && compactTarget !== null ? (
-              <code className="turn-activity__step-raw" title={compactTarget}>
+            {showCompactTarget ? (
+              <code className="turn-activity__step-raw" title={compactTarget ?? undefined}>
                 {compactTarget}
               </code>
             ) : null}
-            {step.status !== 'completed' ? (
-              <span className={`turn-activity__step-status turn-activity__step-status--${step.status}`}>
-                {step.status === 'failed' ? <AlertTriangle size={11} aria-hidden="true" /> : null}
-                <span>{stepStatusLabel(step.status)}</span>
-              </span>
-            ) : null}
-            {stepOpen ? (
-              <ChevronDown size={12} className="turn-activity__step-chevron" aria-hidden="true" />
-            ) : (
-              <ChevronRight size={12} className="turn-activity__step-chevron" aria-hidden="true" />
-            )}
           </button>
-          {fileTarget !== null && onOpenWorkspaceFile !== undefined ? (
+          {showFileButton ? (
             <button
               type="button"
               className="turn-activity__step-file"
@@ -222,6 +221,17 @@ function StepRow({
               {basenameOf(fileTarget.relativePath)}
             </button>
           ) : null}
+          <span className="turn-activity__step-tail">
+            {step.status !== 'completed' ? (
+              <span className={`turn-activity__step-status turn-activity__step-status--${step.status}`}>
+                {step.status === 'failed' ? <AlertTriangle size={11} aria-hidden="true" /> : null}
+                <span>{stepStatusLabel(step.status)}</span>
+              </span>
+            ) : null}
+            <span className="turn-activity__step-chevron" aria-hidden="true">
+              {stepOpen ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+            </span>
+          </span>
         </div>
         {stepOpen ? (
           <div id={detailId} className="turn-activity__step-detail">
@@ -256,7 +266,9 @@ function StepRow({
             ) : (
               <>
                 <StepPreviewBlock label="输入参数" preview={tool.input} />
-                <StepPreviewBlock label="输出结果" preview={tool.output} />
+                {hideEmptyOutput ? null : (
+                  <StepPreviewBlock label="输出结果" preview={tool.output} />
+                )}
                 {tool.error.state !== 'missing' || step.status === 'failed' ? (
                   <StepPreviewBlock label="错误信息" preview={tool.error} />
                 ) : null}
@@ -380,7 +392,7 @@ export function TurnActivityTimeline({
         </span>
       </button>
 
-      {isRunning && !expanded && summary.steps.length > 0 ? (
+      {isRunning && !expanded && !hasReplyText && summary.steps.length > 0 ? (
         <div className="turn-activity__live-peek" aria-label="最近工具步骤">
           {summary.steps.slice(-3).map((step) => (
             <div className={`turn-activity__live-step turn-activity__live-step--${step.status}`} key={step.key}>
