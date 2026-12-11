@@ -14,7 +14,6 @@ import {
   PanelLeftOpen,
   Pencil,
   Pin,
-  PinOff,
   RotateCcw,
   SquarePen,
   Terminal,
@@ -689,15 +688,16 @@ export function ChatHeaderBar({
           type="button"
           className={`icon-button chat-header__pin${chat.pinnedAt !== undefined ? ' is-pinned' : ''}`}
           aria-label={chat.pinnedAt !== undefined ? '取消置顶对话' : '置顶对话'}
+          aria-pressed={chat.pinnedAt !== undefined}
           title={chat.pinnedAt !== undefined ? '取消置顶对话' : '置顶对话'}
           disabled={pinning}
           onClick={() => void togglePin()}
         >
-          {chat.pinnedAt !== undefined ? (
-            <Pin size={15} aria-hidden="true" />
-          ) : (
-            <PinOff size={15} aria-hidden="true" />
-          )}
+          <Pin
+            size={15}
+            fill={chat.pinnedAt !== undefined ? 'currentColor' : 'none'}
+            aria-hidden="true"
+          />
         </button>
 
         <div className="chat-header__menu" ref={menuRef}>

@@ -505,7 +505,9 @@
   z-index: 30;
   top: 34px;
   right: 0;
-  width: 168px;
+  min-width: 196px;
+  width: max-content;
+  max-width: 248px;
   padding: 4px;
   border: 1px solid var(--control-border);
   border-radius: var(--radius-lg);
@@ -523,7 +525,8 @@
   border: 0;
   border-radius: var(--radius-md);
   background: transparent;
-  font-size: 14px;
+  font-size: 13px;
+  white-space: nowrap;
   text-align: left;
   cursor: pointer;
 }

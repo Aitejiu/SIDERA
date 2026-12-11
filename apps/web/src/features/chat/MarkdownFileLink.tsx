@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { ExternalLink, FileText, Clipboard, FolderOpen } from 'lucide-react';
+import { Clipboard, Code2, FileText, FolderOpen } from 'lucide-react';
 
 import { chatApi } from '../../shared/api/client.js';
 import { isTopOverlay, pushOverlay, removeOverlay } from '../../shared/ui/overlayStack.js';
@@ -217,7 +217,7 @@ export function MarkdownFileLink({
             autoFocus
             onClick={() => void openExternal()}
           >
-            <ExternalLink size={13} aria-hidden="true" />
+            <Code2 size={13} aria-hidden="true" />
             在外部编辑器打开
           </button>
           <button

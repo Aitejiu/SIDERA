@@ -114,7 +114,9 @@ function StepPreviewBlock({
     <div className="turn-activity__preview">
       <div className="turn-activity__preview-head">
         <span>{label}</span>
-        <span className="turn-activity__preview-state">{previewStateLabel(preview.state)}</span>
+        {preview.state !== 'available' ? (
+          <span className="turn-activity__preview-state">{previewStateLabel(preview.state)}</span>
+        ) : null}
         {preview.format === 'json' && preview.state === 'available' ? (
           <span className="turn-activity__preview-format">JSON</span>
         ) : null}

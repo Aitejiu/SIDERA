@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowLeft, Check, Clipboard, ExternalLink, Image as ImageIcon, LoaderCircle, Plus } from 'lucide-react';
+import { ArrowLeft, Check, Clipboard, Code2, Image as ImageIcon, LoaderCircle, Plus } from 'lucide-react';
 
 import { chatApi } from '../../shared/api/client.js';
 import { highlightCode } from '../../shared/ui/codeHighlight.js';
@@ -188,7 +188,7 @@ export function WorkspaceFilePreviewPane({
             disabled={opening}
             onClick={() => void openExternal()}
           >
-            <ExternalLink size={13} aria-hidden="true" />
+            <Code2 size={13} aria-hidden="true" />
             在编辑器打开
           </button>
         </div>

@@ -51,6 +51,7 @@ const chatApiMock = vi.hoisted(() => ({
   getSkillPackage: vi.fn(),
   getChatWorkspace: vi.fn(),
   getChatWorkspaceTree: vi.fn(),
+  getChatWorkspaceFilePreviewText: vi.fn(),
   runLocalCommand: vi.fn(),
   submitInput: vi.fn(),
   editChat: vi.fn()
@@ -82,7 +83,9 @@ class FakeEventSource {
 
 const { ChatWorkspace } = await import('../src/features/chat/ChatWorkspace.js');
 const { ChatTodoDock } = await import('../src/features/chat/ChatTodoDock.js');
+const { MarkdownFileLink } = await import('../src/features/chat/MarkdownFileLink.js');
 const { TurnActivityTimeline } = await import('../src/features/chat/TurnActivityTimeline.js');
+const { WorkspaceFilePreviewPane } = await import('../src/features/chat/WorkspaceFilePreviewPane.js');
 const { WorkbenchSidebar } = await import('../src/app/WorkbenchSidebar.js');
 
 const CHAT_ID = '11111111-1111-4111-8111-111111111111';
@@ -966,6 +969,33 @@ describe('CHAT-POLISH-2 activity summary and timeline', () => {
       expect(toggle).toHaveAttribute('aria-expanded', 'false');
     }
   });
+
+  it('omits the redundant available state badge on expanded blocks while preserving truncated and redacted badges', async () => {
+    const user = userEvent.setup();
+    const cmdTool = makeTool({
+      key: 'cmd-preview-states',
+      name: 'run_command',
+      input: preview('{"command":"cat a.ts"}', 'available'),
+      output: { state: 'truncated', format: 'text', text: 'line 1...', reason: 'content_limit_exceeded' },
+      error: { state: 'redacted', format: 'text', text: null, reason: 'secret_redacted' }
+    });
+
+    render(
+      <TurnActivityTimeline
+        trace={makeTrace([cmdTool])}
+        reasoning=""
+        isRunning={false}
+        hasReplyText
+      />
+    );
+
+    await user.click(screen.getByRole('button', { name: /执行了 1 个步骤/ }));
+    await user.click(screen.getByRole('button', { name: /运行 cat a\.ts/ }));
+
+    expect(screen.queryByText('可用')).toBeNull();
+    expect(screen.getByText('已截断')).toBeVisible();
+    expect(screen.getByText('已脱敏')).toBeVisible();
+  });
 });
 
 describe('CHAT-POLISH-2 ChatWorkspace integration', () => {
@@ -1222,5 +1252,91 @@ describe('CHAT-POLISH-2 ChatWorkspace integration', () => {
     const dock = await screen.findByRole('region', { name: '待办事项' });
     const trigger = within(dock).getByRole('button', { name: /待办事项/ });
     expect(trigger).toHaveTextContent('2/2');
+  });
+
+  it('renders positive Pin icon and aria-pressed on the chat header pin toggle in both states', async () => {
+    const unpinnedChat = makeChat({ title: '置顶图标检查', directory: '/repo/alpha', pinnedAt: undefined });
+    setupDefaultChatMocks(unpinnedChat);
+
+    const first = render(
+      <ChatWorkspace
+        chat={unpinnedChat}
+        role={BASE_ROLE}
+        roles={[BASE_ROLE]}
+        configs={[CODEX_CONFIG]}
+        runtimes={[CODEX_RUNTIME]}
+        resources={[SKILL_RESOURCE]}
+        onChatChanged={vi.fn()}
+        onArchive={vi.fn()}
+      />
+    );
+
+    const unpinnedBtn = await screen.findByRole('button', { name: '置顶对话' });
+    expect(unpinnedBtn).toHaveAttribute('aria-pressed', 'false');
+    expect(unpinnedBtn).not.toHaveClass('is-pinned');
+    expect(unpinnedBtn.querySelector('.lucide-pin')).not.toBeNull();
+    expect(unpinnedBtn.querySelector('.lucide-pin-off')).toBeNull();
+    first.unmount();
+
+    const pinnedChat = makeChat({
+      title: '置顶图标检查',
+      directory: '/repo/alpha',
+      pinnedAt: '2026-12-11T00:00:00.000Z'
+    });
+    setupDefaultChatMocks(pinnedChat);
+    render(
+      <ChatWorkspace
+        chat={pinnedChat}
+        role={BASE_ROLE}
+        roles={[BASE_ROLE]}
+        configs={[CODEX_CONFIG]}
+        runtimes={[CODEX_RUNTIME]}
+        resources={[SKILL_RESOURCE]}
+        onChatChanged={vi.fn()}
+        onArchive={vi.fn()}
+      />
+    );
+
+    const pinnedBtn = await screen.findByRole('button', { name: '取消置顶对话' });
+    expect(pinnedBtn).toHaveAttribute('aria-pressed', 'true');
+    expect(pinnedBtn).toHaveClass('is-pinned');
+    expect(pinnedBtn.querySelector('.lucide-pin')).not.toBeNull();
+    expect(pinnedBtn.querySelector('.lucide-pin-off')).toBeNull();
+  });
+
+  it('uses Code2 instead of ExternalLink for open-in-editor actions in file preview and markdown links', async () => {
+    chatApiMock.getChatWorkspaceFilePreviewText.mockResolvedValue({
+      relativePath: 'src/app.ts',
+      content: 'export const ok = true;\n',
+      truncated: false,
+      sizeBytes: 24
+    });
+
+    const previewView = render(
+      <WorkspaceFilePreviewPane
+        chatId={CHAT_ID}
+        chatDirectory="/repo/alpha"
+        target={{ relativePath: 'src/app.ts' }}
+        onBack={vi.fn()}
+        onAddProjectRef={vi.fn()}
+      />
+    );
+    const editorBtn = await screen.findByRole('button', { name: '在编辑器打开' });
+    expect(editorBtn.querySelector('.lucide-code-2')).not.toBeNull();
+    expect(editorBtn.querySelector('.lucide-external-link')).toBeNull();
+    previewView.unmount();
+
+    render(
+      <MarkdownFileLink
+        target={{ relativePath: 'src/app.ts' }}
+        chatId={CHAT_ID}
+        chatDirectory="/repo/alpha"
+        onOpenWorkspaceFile={vi.fn()}
+      />
+    );
+    fireEvent.contextMenu(screen.getByRole('button', { name: 'src/app.ts' }));
+    const menuOpenBtn = await screen.findByRole('menuitem', { name: '在外部编辑器打开' });
+    expect(menuOpenBtn.querySelector('.lucide-code-2')).not.toBeNull();
+    expect(menuOpenBtn.querySelector('.lucide-external-link')).toBeNull();
   });
 });
