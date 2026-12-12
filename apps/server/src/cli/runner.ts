@@ -831,6 +831,347 @@ export async function runSideraCli(
         });
         break;
       }
+      case 'worktree list': {
+        const params = new URLSearchParams();
+        if (typeof flags['--repo'] === 'string') {
+          params.set('repo', flags['--repo']);
+        } else if (connection.mode === 'local_owner') {
+          params.set('cwd', cwd);
+        }
+        const qs = params.toString() === '' ? '' : `?${params.toString()}`;
+        data = await client.request('GET', `/api/cli/worktrees${qs}`);
+        break;
+      }
+      case 'worktree create': {
+        const slug =
+          typeof flags['--name'] === 'string'
+            ? flags['--name'].trim()
+            : positionals[0]?.trim();
+        if (!slug && typeof flags['--branch'] !== 'string') {
+          throw new CliClientError(
+            'cli_usage_error',
+            "Command 'worktree create' requires --name <slug>.",
+            2
+          );
+        }
+        const operationId = resolveOptionalUuidFlag(flags['--retry-operation'], '--retry-operation');
+        data = await client.request('POST', '/api/cli/worktrees', {
+          ...(slug ? { name: slug } : {}),
+          ...(typeof flags['--branch'] === 'string' ? { branch: flags['--branch'].trim() } : {}),
+          ...(typeof flags['--base'] === 'string' ? { base: flags['--base'].trim() } : {}),
+          ...(typeof flags['--repo'] === 'string'
+            ? { repo: flags['--repo'] }
+            : connection.mode === 'local_owner'
+              ? { cwd }
+              : {}),
+          ...(typeof flags['--path'] === 'string' ? { path: flags['--path'] } : {}),
+          ...(operationId === undefined ? {} : { operationId })
+        });
+        break;
+      }
+      case 'worktree spawn': {
+        const role =
+          typeof flags['--role'] === 'string' && flags['--role'].trim() !== ''
+            ? flags['--role'].trim()
+            : undefined;
+        if (role === undefined) {
+          throw new CliClientError(
+            'cli_usage_error',
+            "Command 'worktree spawn' requires --role <id|name|current>.",
+            2
+          );
+        }
+        if (flags['--prompt'] !== undefined && flags['--prompt-file'] !== undefined) {
+          throw new CliClientError(
+            'cli_usage_error',
+            'Pass either --prompt or --prompt-file, not both.',
+            2
+          );
+        }
+        const slug =
+          typeof flags['--name'] === 'string'
+            ? flags['--name'].trim()
+            : positionals[0]?.trim();
+        const prompt =
+          typeof flags['--prompt-file'] === 'string'
+            ? readUtf8OptionFile(flags['--prompt-file'], cwd, '--prompt-file')
+            : typeof flags['--prompt'] === 'string'
+              ? flags['--prompt']
+              : undefined;
+        const focus = parseOptionalBoolean(flags['--focus'], '--focus');
+        const noParent = parseOptionalBoolean(flags['--no-parent'], '--no-parent');
+        const operationId = resolveOptionalUuidFlag(flags['--retry-operation'], '--retry-operation');
+        data = await client.request('POST', '/api/cli/worktrees/spawn', {
+          ...(slug ? { name: slug } : {}),
+          ...(typeof flags['--branch'] === 'string' ? { branch: flags['--branch'].trim() } : {}),
+          role,
+          ...(prompt === undefined ? {} : { prompt }),
+          ...(typeof flags['--title'] === 'string' ? { title: flags['--title'].trim() } : {}),
+          ...(typeof flags['--base'] === 'string' ? { base: flags['--base'].trim() } : {}),
+          ...(typeof flags['--repo'] === 'string'
+            ? { repo: flags['--repo'] }
+            : connection.mode === 'local_owner'
+              ? { cwd }
+              : {}),
+          ...(typeof flags['--path'] === 'string' ? { path: flags['--path'] } : {}),
+          ...(noParent === undefined ? {} : { noParent }),
+          ...(focus === undefined ? {} : { focus }),
+          ...(typeof flags['--model'] === 'string' ? { model: flags['--model'].trim() } : {}),
+          ...(typeof flags['--thinking'] === 'string'
+            ? { thinking: flags['--thinking'].trim() }
+            : {}),
+          ...(typeof flags['--permission'] === 'string'
+            ? { permissionMode: flags['--permission'].trim() }
+            : {}),
+          ...(operationId === undefined ? {} : { operationId })
+        });
+        break;
+      }
+      case 'worktree rm': {
+        const target = resolveRequiredPositional(positionals, 0, 'target', command);
+        const archiveChats = parseOptionalBoolean(flags['--archive-chats'], '--archive-chats');
+        const force = parseOptionalBoolean(flags['--force'], '--force');
+        data = await client.request('POST', '/api/cli/worktrees/remove', {
+          target,
+          ...(typeof flags['--repo'] === 'string'
+            ? { repo: flags['--repo'] }
+            : connection.mode === 'local_owner'
+              ? { cwd }
+              : {}),
+          ...(archiveChats === undefined ? {} : { archiveChats }),
+          ...(force === undefined ? {} : { force })
+        });
+        break;
+      }
+      case 'dispatch start': {
+        const title =
+          typeof flags['--title'] === 'string' && flags['--title'].trim() !== ''
+            ? flags['--title'].trim()
+            : undefined;
+        if (title === undefined) {
+          throw new CliClientError(
+            'cli_usage_error',
+            "Command 'dispatch start' requires --title <title>.",
+            2
+          );
+        }
+        if (flags['--spec'] !== undefined && flags['--spec-file'] !== undefined) {
+          throw new CliClientError(
+            'cli_usage_error',
+            'Pass either --spec or --spec-file, not both.',
+            2
+          );
+        }
+        const spec =
+          typeof flags['--spec-file'] === 'string'
+            ? readUtf8OptionFile(flags['--spec-file'], cwd, '--spec-file')
+            : typeof flags['--spec'] === 'string'
+              ? flags['--spec']
+              : undefined;
+        if (spec === undefined || spec.trim() === '') {
+          throw new CliClientError(
+            'cli_usage_error',
+            "Command 'dispatch start' requires --spec <text> or --spec-file <path>.",
+            2
+          );
+        }
+        const parentRef =
+          typeof flags['--parent'] === 'string'
+            ? flags['--parent'].trim()
+            : global.chatId === 'current' || global.chatId === 'self'
+              ? connection.defaultChatId
+              : global.chatId;
+        const operationId = resolveOptionalUuidFlag(flags['--retry-operation'], '--retry-operation');
+        data = await client.request('POST', '/api/cli/dispatches', {
+          title,
+          spec,
+          ...(typeof flags['--worktree'] === 'string'
+            ? { worktree: flags['--worktree'].trim() }
+            : {}),
+          ...(typeof flags['--name'] === 'string' ? { name: flags['--name'].trim() } : {}),
+          ...(typeof flags['--branch'] === 'string' ? { branch: flags['--branch'].trim() } : {}),
+          ...(typeof flags['--base'] === 'string' ? { base: flags['--base'].trim() } : {}),
+          ...(typeof flags['--repo'] === 'string'
+            ? { repo: flags['--repo'] }
+            : connection.mode === 'local_owner'
+              ? { cwd }
+              : {}),
+          ...(typeof flags['--role'] === 'string' ? { role: flags['--role'].trim() } : {}),
+          ...(parentRef !== undefined ? { parentChatId: parentRef } : {}),
+          ...(typeof flags['--model'] === 'string' ? { model: flags['--model'].trim() } : {}),
+          ...(typeof flags['--thinking'] === 'string'
+            ? { thinking: flags['--thinking'].trim() }
+            : {}),
+          ...(typeof flags['--permission'] === 'string'
+            ? { permissionMode: flags['--permission'].trim() }
+            : {}),
+          ...(operationId === undefined ? {} : { operationId })
+        });
+        break;
+      }
+      case 'dispatch done': {
+        const summary =
+          typeof flags['--summary'] === 'string' && flags['--summary'].trim() !== ''
+            ? flags['--summary'].trim()
+            : undefined;
+        if (summary === undefined) {
+          throw new CliClientError(
+            'cli_usage_error',
+            "Command 'dispatch done' requires --summary <text>.",
+            2
+          );
+        }
+        let reportFile: string | undefined;
+        if (typeof flags['--report-file'] === 'string') {
+          const rawReport = flags['--report-file'].trim();
+          if (rawReport === '' || /[\0\r\n]/.test(rawReport)) {
+            throw new CliClientError('cli_usage_error', "Flag '--report-file' must be a valid path.", 2);
+          }
+          reportFile = resolveAbsPath(rawReport, cwd);
+        }
+        data = await client.request('POST', '/api/cli/dispatches/done', {
+          summary,
+          ...(reportFile === undefined ? {} : { reportFile }),
+          ...(typeof flags['--dispatch'] === 'string'
+            ? { dispatchId: flags['--dispatch'].trim() }
+            : {})
+        });
+        break;
+      }
+      case 'dispatch ask': {
+        const question =
+          typeof flags['--question'] === 'string' && flags['--question'].trim() !== ''
+            ? flags['--question'].trim()
+            : undefined;
+        if (question === undefined) {
+          throw new CliClientError(
+            'cli_usage_error',
+            "Command 'dispatch ask' requires --question <text>.",
+            2
+          );
+        }
+        data = await client.request('POST', '/api/cli/dispatches/ask', {
+          question,
+          ...(typeof flags['--dispatch'] === 'string'
+            ? { dispatchId: flags['--dispatch'].trim() }
+            : {})
+        });
+        break;
+      }
+      case 'dispatch reply': {
+        const questionId =
+          typeof flags['--id'] === 'string' && flags['--id'].trim() !== ''
+            ? flags['--id'].trim()
+            : undefined;
+        if (questionId === undefined) {
+          throw new CliClientError(
+            'cli_usage_error',
+            "Command 'dispatch reply' requires --id <questionId>.",
+            2
+          );
+        }
+        if (flags['--body'] !== undefined && flags['--body-file'] !== undefined) {
+          throw new CliClientError(
+            'cli_usage_error',
+            'Pass either --body or --body-file, not both.',
+            2
+          );
+        }
+        const bodyText =
+          typeof flags['--body-file'] === 'string'
+            ? readUtf8OptionFile(flags['--body-file'], cwd, '--body-file')
+            : typeof flags['--body'] === 'string'
+              ? flags['--body']
+              : undefined;
+        if (bodyText === undefined || bodyText.trim() === '') {
+          throw new CliClientError(
+            'cli_usage_error',
+            "Command 'dispatch reply' requires --body <text> or --body-file <path>.",
+            2
+          );
+        }
+        const operationId = resolveOptionalUuidFlag(flags['--retry-operation'], '--retry-operation');
+        data = await client.request('POST', '/api/cli/dispatches/reply', {
+          id: questionId,
+          body: bodyText,
+          ...(operationId === undefined ? {} : { operationId })
+        });
+        break;
+      }
+      case 'dispatch list': {
+        const params = new URLSearchParams();
+        if (global.chatId !== undefined) {
+          const chatFilter =
+            global.chatId === 'current' || global.chatId === 'self'
+              ? connection.defaultChatId
+              : global.chatId;
+          if (chatFilter === undefined || !UUID_PATTERN.test(chatFilter)) {
+            throw new CliClientError(
+              'cli_usage_error',
+              "Flag '--chat' must be a valid UUID or 'current'.",
+              2
+            );
+          }
+          params.set('chatId', chatFilter);
+        }
+        if (typeof flags['--status'] === 'string') {
+          params.set('status', flags['--status'].trim());
+        }
+        const qs = params.toString() === '' ? '' : `?${params.toString()}`;
+        data = await client.request('GET', `/api/cli/dispatches${qs}`);
+        break;
+      }
+      case 'dispatch show': {
+        const dispatchId = resolveRequiredPositional(positionals, 0, 'dispatchId', command);
+        data = await client.request('GET', `/api/cli/dispatches/${encodeURIComponent(dispatchId)}`);
+        break;
+      }
+      case 'dispatch read': {
+        const dispatchId = resolveRequiredPositional(positionals, 0, 'dispatchId', command);
+        const turns = parseOptionalInt(flags['--turns'], '--turns');
+        const qs = turns === undefined ? '' : `?turns=${turns}`;
+        data = await client.request('GET', `/api/cli/dispatches/${encodeURIComponent(dispatchId)}/read${qs}`);
+        break;
+      }
+      case 'dispatch send': {
+        const dispatchId = resolveRequiredPositional(positionals, 0, 'dispatchId', command);
+        if (flags['--body'] !== undefined && flags['--body-file'] !== undefined) {
+          throw new CliClientError(
+            'cli_usage_error',
+            'Pass either --body or --body-file, not both.',
+            2
+          );
+        }
+        const bodyText =
+          typeof flags['--body-file'] === 'string'
+            ? readUtf8OptionFile(flags['--body-file'], cwd, '--body-file')
+            : typeof flags['--body'] === 'string'
+              ? flags['--body']
+              : undefined;
+        if (bodyText === undefined || bodyText.trim() === '') {
+          throw new CliClientError(
+            'cli_usage_error',
+            "Command 'dispatch send' requires --body <text> or --body-file <path>.",
+            2
+          );
+        }
+        const interrupt = parseOptionalBoolean(flags['--interrupt'], '--interrupt');
+        const operationId = resolveOptionalUuidFlag(flags['--retry-operation'], '--retry-operation');
+        data = await client.request('POST', `/api/cli/dispatches/${encodeURIComponent(dispatchId)}/send`, {
+          body: bodyText,
+          ...(interrupt === undefined ? {} : { interrupt }),
+          ...(operationId === undefined ? {} : { operationId })
+        });
+        break;
+      }
+      case 'dispatch stop': {
+        const dispatchId = resolveRequiredPositional(positionals, 0, 'dispatchId', command);
+        const operationId = resolveOptionalUuidFlag(flags['--retry-operation'], '--retry-operation');
+        data = await client.request('POST', `/api/cli/dispatches/${encodeURIComponent(dispatchId)}/stop`, {
+          ...(operationId === undefined ? {} : { operationId })
+        });
+        break;
+      }
       default: {
         throw new CliClientError('cli_usage_error', `Unsupported command '${command}'.`, 2);
       }

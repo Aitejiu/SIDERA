@@ -831,6 +831,245 @@ export const CLI_COMMAND_SPECS: readonly CliCommandSpec[] = [
       { name: '--path', type: 'string', valueHint: '<file>', description: 'Optional file path within workspace.' },
       { name: '--execution-id', type: 'string', valueHint: '<uuid>', description: 'Optional specific turn execution UUID.' }
     ]
+  },
+  {
+    command: 'worktree list',
+    summary: 'List Git worktrees for the repository and visible bound SIDERA chats.',
+    usage: 'sidera worktree list [--repo <absPath>] [--json]',
+    positionals: [],
+    examples: ['sidera worktree list --json', 'sidera worktree list --repo /path/to/repo --json'],
+    safetyNotes: ['Read-only; permitted in plan mode. Filters bound chats to caller scope.'],
+    mutating: false,
+    planAllowed: true,
+    flags: [{ name: '--repo', type: 'string', valueHint: '<absPath>', description: 'Absolute repository directory path.' }]
+  },
+  {
+    command: 'worktree create',
+    summary: 'Create an isolated managed Git worktree without falling back to the main working tree.',
+    usage: 'sidera worktree create --name <slug> [--branch <branch>] [--base <baseRef>] [--repo <absPath>] [--path <absPath>] [--retry-operation <uuid>] [--json]',
+    positionals: [{ name: 'slug', required: false, description: 'Managed worktree slug (or pass --name).' }],
+    examples: ['sidera worktree create --name auth-fix --branch feat/auth-fix --base main --json'],
+    safetyNotes: ['Fail-closed on non-git repo, branch conflict, invalid --base, or sandbox escape.'],
+    mutating: true,
+    planAllowed: false,
+    flags: [
+      { name: '--name', type: 'string', valueHint: '<slug>', description: 'Managed worktree slug ([a-z0-9][a-z0-9._-]{0,63}).' },
+      { name: '--branch', type: 'string', valueHint: '<branch>', description: 'Git branch name (defaults to worktree/<slug>).' },
+      { name: '--base', type: 'string', valueHint: '<baseRef>', description: 'Base commit or branch ref (defaults to HEAD).' },
+      { name: '--repo', type: 'string', valueHint: '<absPath>', description: 'Absolute repository directory path.' },
+      { name: '--path', type: 'string', valueHint: '<absPath>', description: 'Explicit target directory path inside authorized roots.' },
+      { name: '--retry-operation', type: 'string', valueHint: '<uuid>', description: 'Idempotency operation UUID.' }
+    ]
+  },
+  {
+    command: 'worktree spawn',
+    summary: 'One-way Handoff: create an isolated Git worktree, bind a new role chat, and submit initial instructions without waiting or stealing focus.',
+    usage: 'sidera worktree spawn [--name <slug>] [--branch <branch>] --role <id|name|current> [--prompt <text> | --prompt-file <path>] [--title <title>] [--base <baseRef>] [--repo <absPath>] [--path <absPath>] [--no-parent] [--focus] [--model <provider/model>] [--thinking <level>] [--permission <mode>] [--retry-operation <uuid>] [--json]',
+    positionals: [{ name: 'slug', required: false, description: 'Optional worktree slug positional.' }],
+    examples: [
+      'sidera worktree spawn --name checkpoint-resume --branch feat/checkpoint-resume --role Coder --prompt-file /tmp/brief.md --json'
+    ],
+    safetyNotes: [
+      'Enforces orchestrationDepth < 1 before touching git/disk (even with --no-parent).',
+      'Default focus=false never steals active Web UI focus.'
+    ],
+    mutating: true,
+    planAllowed: false,
+    flags: [
+      { name: '--name', type: 'string', valueHint: '<slug>', description: 'Worktree slug (derived from --branch if omitted).' },
+      { name: '--branch', type: 'string', valueHint: '<branch>', description: 'Git branch name (defaults to worktree/<slug>).' },
+      { name: '--role', type: 'string', valueHint: '<id|name|current>', required: true, description: 'Role UUID, unique name, or "current".' },
+      { name: '--prompt', type: 'string', valueHint: '<text>', description: 'Initial user prompt text to dispatch.' },
+      { name: '--prompt-file', type: 'string', valueHint: '<path>', description: 'Read initial user prompt from UTF-8 file.' },
+      { name: '--title', type: 'string', valueHint: '<title>', description: 'Optional chat title.' },
+      { name: '--base', type: 'string', valueHint: '<baseRef>', description: 'Base commit or branch ref.' },
+      { name: '--repo', type: 'string', valueHint: '<absPath>', description: 'Absolute repository directory path.' },
+      { name: '--path', type: 'string', valueHint: '<absPath>', description: 'Explicit worktree target directory.' },
+      { name: '--no-parent', type: 'boolean', description: 'Omit parentChatId so the spawned chat appears top-level while preserving depth tracking.' },
+      { name: '--focus', type: 'boolean', description: 'Activate the spawned chat in connected Web UI (default false).' },
+      { name: '--model', type: 'string', valueHint: '<provider/model>', description: 'Optional model override.' },
+      { name: '--thinking', type: 'string', valueHint: '<level>', description: 'Optional thinking variant override.' },
+      {
+        name: '--permission',
+        aliases: ['--permission-mode'],
+        type: 'string',
+        valueHint: '<mode>',
+        enumValues: PERMISSION_MODES,
+        description: 'full-access | auto | accept-edits | plan | inherit.'
+      },
+      { name: '--retry-operation', type: 'string', valueHint: '<uuid>', description: 'Idempotency operation UUID.' }
+    ]
+  },
+  {
+    command: 'worktree rm',
+    aliases: ['worktree remove'],
+    summary: 'Safely remove a managed Git worktree (with dirty & busy-chat checks unless --force).',
+    usage: 'sidera worktree rm <target> [--repo <absPath>] [--archive-chats] [--force] [--json]',
+    positionals: [{ name: 'target', required: true, description: 'Managed slug, branch name, or absolute worktree path.' }],
+    examples: ['sidera worktree rm feat/checkpoint-resume --archive-chats --json'],
+    safetyNotes: ['Refuses main worktree (400). Rejects dirty or busy worktrees unless --force.'],
+    mutating: true,
+    planAllowed: false,
+    flags: [
+      { name: '--repo', type: 'string', valueHint: '<absPath>', description: 'Absolute repository directory path.' },
+      { name: '--archive-chats', type: 'boolean', description: 'Archive visible active chats bound to the removed worktree.' },
+      { name: '--force', type: 'boolean', description: 'Stop busy chats and force removal even with uncommitted changes.' }
+    ]
+  },
+  {
+    command: 'dispatch start',
+    summary: 'Launch a supervised worker subtask in a new or existing worktree with Worker Preamble and zero-polling wakeup.',
+    usage: 'sidera dispatch start --title <title> [--worktree new|<absPath>] [--name <slug>] [--branch <branch>] [--base <baseRef>] [--repo <absPath>] [--role <id|name|current>] [--parent <chatId|current>] (--spec <text> | --spec-file <path>) [--model <provider/model>] [--thinking <level>] [--permission <mode>] [--retry-operation <uuid>] [--json]',
+    positionals: [],
+    examples: [
+      'sidera dispatch start --title "Markdown Report" --worktree new --branch feat/md-report --spec-file /tmp/spec.md --json'
+    ],
+    safetyNotes: [
+      'Injects SIDERA_DISPATCH_ID, SIDERA_ORCHESTRATION_DEPTH=1, and Worker Preamble automatically.',
+      'Coordinator should end its turn after starting workers and wait for <sidera_dispatch_wakeup>.'
+    ],
+    mutating: true,
+    planAllowed: false,
+    flags: [
+      { name: '--title', type: 'string', valueHint: '<title>', required: true, description: 'Supervised subtask title.' },
+      { name: '--worktree', type: 'string', valueHint: '<new|absPath>', description: '"new" (default) to provision an isolated worktree, or existing directory path.' },
+      { name: '--name', type: 'string', valueHint: '<slug>', description: 'Managed worktree slug.' },
+      { name: '--branch', type: 'string', valueHint: '<branch>', description: 'Git branch name (defaults to dispatch/<slug>).' },
+      { name: '--base', type: 'string', valueHint: '<baseRef>', description: 'Base commit or branch ref.' },
+      { name: '--repo', type: 'string', valueHint: '<absPath>', description: 'Absolute repository directory path.' },
+      { name: '--role', type: 'string', valueHint: '<id|name|current>', description: 'Worker role (defaults to parent chat role).' },
+      { name: '--parent', aliases: ['--parent-chat'], type: 'string', valueHint: '<chatId|current>', description: 'Coordinator parent chatId.' },
+      { name: '--spec', type: 'string', valueHint: '<text>', description: 'Task specification text.' },
+      { name: '--spec-file', type: 'string', valueHint: '<path>', description: 'Read task specification from UTF-8 file.' },
+      { name: '--model', type: 'string', valueHint: '<provider/model>', description: 'Optional model override.' },
+      { name: '--thinking', type: 'string', valueHint: '<level>', description: 'Optional thinking variant override.' },
+      {
+        name: '--permission',
+        aliases: ['--permission-mode'],
+        type: 'string',
+        valueHint: '<mode>',
+        enumValues: PERMISSION_MODES,
+        description: 'full-access | auto | accept-edits | plan | inherit.'
+      },
+      { name: '--retry-operation', type: 'string', valueHint: '<uuid>', description: 'Idempotency operation UUID.' }
+    ]
+  },
+  {
+    command: 'dispatch done',
+    summary: 'Worker completion callback notifying the coordinator through the 2s quiet-window wakeup coalescer.',
+    usage: 'sidera dispatch done --summary <text> [--report-file <path>] [--dispatch <dispatchId>] [--json]',
+    positionals: [],
+    examples: ['sidera dispatch done --summary "Implemented export and tests, commit 3d51e03" --json'],
+    safetyNotes: ['Worker may only mark its own assigned dispatch done.'],
+    mutating: true,
+    planAllowed: false,
+    flags: [
+      { name: '--summary', type: 'string', valueHint: '<text>', required: true, description: 'Concise result and verification summary.' },
+      { name: '--report-file', type: 'string', valueHint: '<path>', description: 'Optional report file inside worker worktree.' },
+      { name: '--dispatch', type: 'string', valueHint: '<dispatchId>', description: 'Explicit dispatchId (defaults to caller dispatch).' }
+    ]
+  },
+  {
+    command: 'dispatch ask',
+    summary: 'Worker escalation/question callback pausing for coordinator reply without polling.',
+    usage: 'sidera dispatch ask --question <text> [--dispatch <dispatchId>] [--json]',
+    positionals: [],
+    examples: ['sidera dispatch ask --question "Should empty exports preserve table headers?" --json'],
+    safetyNotes: ['End your turn immediately after calling ask; coordinator reply wakes this session.'],
+    mutating: true,
+    planAllowed: false,
+    flags: [
+      { name: '--question', type: 'string', valueHint: '<text>', required: true, description: 'Specific blocker or decision question.' },
+      { name: '--dispatch', type: 'string', valueHint: '<dispatchId>', description: 'Explicit dispatchId (defaults to caller dispatch).' }
+    ]
+  },
+  {
+    command: 'dispatch reply',
+    summary: 'Coordinator reply to a pending worker questionId, waking the waiting worker automatically.',
+    usage: 'sidera dispatch reply --id <questionId> (--body <text> | --body-file <path>) [--retry-operation <uuid>] [--json]',
+    positionals: [],
+    examples: ['sidera dispatch reply --id q_0123456789abcdef --body "Keep headers and emit 0 rows." --json'],
+    safetyNotes: ['Only parent coordinator or local_owner may reply.'],
+    mutating: true,
+    planAllowed: false,
+    flags: [
+      { name: '--id', aliases: ['--question-id'], type: 'string', valueHint: '<questionId>', required: true, description: 'Pending questionId (q_...).' },
+      { name: '--body', type: 'string', valueHint: '<text>', description: 'Reply message text.' },
+      { name: '--body-file', type: 'string', valueHint: '<path>', description: 'Read reply text from UTF-8 file.' },
+      { name: '--retry-operation', type: 'string', valueHint: '<uuid>', description: 'Idempotency operation UUID.' }
+    ]
+  },
+  {
+    command: 'dispatch list',
+    summary: 'List supervised dispatches visible to the current coordinator, worker, or local owner.',
+    usage: 'sidera dispatch list [--chat <id|current>] [--status running|waiting_answer|done|escalated|stopped] [--json]',
+    positionals: [],
+    examples: ['sidera dispatch list --status running --json'],
+    safetyNotes: ['Read-only; permitted in plan mode.'],
+    mutating: false,
+    planAllowed: true,
+    flags: [
+      {
+        name: '--status',
+        type: 'string',
+        valueHint: '<status>',
+        enumValues: ['running', 'waiting_answer', 'done', 'escalated', 'stopped'],
+        description: 'Filter by dispatch status.'
+      }
+    ]
+  },
+  {
+    command: 'dispatch show',
+    summary: 'Inspect dispatch metadata, event timeline, and live worker chat status.',
+    usage: 'sidera dispatch show <dispatchId> [--json]',
+    positionals: [{ name: 'dispatchId', required: true, description: 'Dispatch ID (dsp_...).' }],
+    examples: ['sidera dispatch show dsp_0123456789abcdef --json'],
+    safetyNotes: ['Read-only; permitted in plan mode. Enforces coordinator/worker scope.'],
+    mutating: false,
+    planAllowed: true,
+    flags: []
+  },
+  {
+    command: 'dispatch read',
+    summary: 'Read recent conversation turns and live todoSummary from a supervised worker chat.',
+    usage: 'sidera dispatch read <dispatchId> [--turns <n>] [--json]',
+    positionals: [{ name: 'dispatchId', required: true, description: 'Dispatch ID (dsp_...).' }],
+    examples: ['sidera dispatch read dsp_0123456789abcdef --turns 10 --json'],
+    safetyNotes: ['Read-only; permitted in plan mode.'],
+    mutating: false,
+    planAllowed: true,
+    flags: [
+      { name: '--turns', type: 'number', valueHint: '<n>', description: 'Recent turn count to return (1..200, default 10).' }
+    ]
+  },
+  {
+    command: 'dispatch send',
+    summary: 'Coordinator follow-up message or interrupt sent directly to a supervised worker chat.',
+    usage: 'sidera dispatch send <dispatchId> (--body <text> | --body-file <path>) [--interrupt] [--retry-operation <uuid>] [--json]',
+    positionals: [{ name: 'dispatchId', required: true, description: 'Dispatch ID (dsp_...).' }],
+    examples: ['sidera dispatch send dsp_0123456789abcdef --body "Also cover edge case X." --json'],
+    safetyNotes: ['Resumes waiting/escalated/stopped dispatch state back to running.'],
+    mutating: true,
+    planAllowed: false,
+    flags: [
+      { name: '--body', type: 'string', valueHint: '<text>', description: 'Follow-up instruction text.' },
+      { name: '--body-file', type: 'string', valueHint: '<path>', description: 'Read instruction from UTF-8 file.' },
+      { name: '--interrupt', type: 'boolean', description: 'Interrupt active turn and prioritize this message.' },
+      { name: '--retry-operation', type: 'string', valueHint: '<uuid>', description: 'Idempotency operation UUID.' }
+    ]
+  },
+  {
+    command: 'dispatch stop',
+    summary: 'Halt a supervised worker without triggering an escalation wakeup back to the coordinator.',
+    usage: 'sidera dispatch stop <dispatchId> [--retry-operation <uuid>] [--json]',
+    positionals: [{ name: 'dispatchId', required: true, description: 'Dispatch ID (dsp_...).' }],
+    examples: ['sidera dispatch stop dsp_0123456789abcdef --json'],
+    safetyNotes: ['Only parent coordinator or local_owner may stop a dispatch.'],
+    mutating: true,
+    planAllowed: false,
+    flags: [
+      { name: '--retry-operation', type: 'string', valueHint: '<uuid>', description: 'Idempotency operation UUID.' }
+    ]
   }
 ];
 
@@ -909,6 +1148,7 @@ export function buildAgentContextPayload(input: {
     readonly parentChatId?: string;
     readonly workspaceDirectory?: string;
     readonly permissionMode?: string;
+    readonly dispatchId?: string | null;
     readonly orchestrationDepth: number;
   };
   readonly baseUrl: string;

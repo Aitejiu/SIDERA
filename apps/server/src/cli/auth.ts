@@ -60,6 +60,15 @@ export type AuthenticatedCliCaller =
       readonly expiresAt?: number;
     };
 
+export interface CliChatOrchestrationMeta {
+  readonly dispatchId?: string;
+  readonly orchestrationDepth: number;
+}
+
+export type CliChatOrchestrationResolver = (
+  chatId: string
+) => CliChatOrchestrationMeta | undefined;
+
 export interface SharedCallerLeaseDocument {
   readonly v: 1;
   readonly baseUrl: string;
@@ -69,6 +78,7 @@ export interface SharedCallerLeaseDocument {
   readonly parentChatId?: string;
   readonly workspaceDirectory: string;
   readonly nativeSessionId: string;
+  readonly dispatchId?: string;
   readonly orchestrationDepth: number;
   readonly issuedAt: string;
   readonly expiresAt: string;
@@ -114,6 +124,7 @@ interface PendingChatTurnContext {
   readonly runtimeId: string;
   readonly runtimeKind?: string;
   readonly isShared: boolean;
+  readonly dispatchId?: string;
   readonly orchestrationDepth: number;
 }
 
@@ -157,8 +168,10 @@ export class CliAuthManager {
   readonly #leaseFilesByChatId = new Map<string, Set<string>>();
   readonly #revokedAtByChatId = new Map<string, number>();
   readonly #depthByChatId = new Map<string, number>();
+  readonly #dispatchIdByChatId = new Map<string, string>();
   readonly #idempotency = new Map<string, StoredIdempotencyEntry>();
   readonly #callerEnvironmentProvider: ChatCallerEnvironmentProvider;
+  #orchestrationResolver: CliChatOrchestrationResolver | undefined;
   #runtime: RuntimeModule | undefined;
   #chat: ChatModule | undefined;
   #catalog: CatalogModule | undefined;
@@ -213,14 +226,32 @@ export class CliAuthManager {
     if (modules.catalog !== undefined) this.#catalog = modules.catalog;
   }
 
-  setChatOrchestrationDepth(chatId: string, depth: number): void {
+  attachOrchestrationResolver(resolver: CliChatOrchestrationResolver): void {
+    this.#orchestrationResolver = resolver;
+  }
+
+  setChatOrchestrationDepth(chatId: string, depth: number, dispatchId?: string): void {
     if (UUID_PATTERN.test(chatId) && Number.isInteger(depth) && depth >= 0) {
       this.#depthByChatId.set(chatId, depth);
+      if (dispatchId !== undefined && dispatchId.trim() !== '') {
+        this.#dispatchIdByChatId.set(chatId, dispatchId.trim());
+      }
     }
   }
 
   getChatOrchestrationDepth(chatId: string): number {
-    return this.#depthByChatId.get(chatId) ?? 0;
+    return (
+      this.#depthByChatId.get(chatId) ??
+      this.#orchestrationResolver?.(chatId)?.orchestrationDepth ??
+      0
+    );
+  }
+
+  getChatDispatchId(chatId: string): string | undefined {
+    return (
+      this.#dispatchIdByChatId.get(chatId) ??
+      this.#orchestrationResolver?.(chatId)?.dispatchId
+    );
   }
 
   mintAgentSessionToken(input: {
@@ -511,12 +542,17 @@ export class CliAuthManager {
       }
     }
     const isShared = runtimeKind !== undefined && SHARED_SESSION_RUNTIME_KINDS.has(runtimeKind);
+    const resolvedMeta = this.#orchestrationResolver?.(ctx.chatId);
     const parentDepth =
-      ctx.parentChatId === undefined ? undefined : this.#depthByChatId.get(ctx.parentChatId);
-    const existingDepth = this.#depthByChatId.get(ctx.chatId);
+      ctx.parentChatId === undefined ? undefined : this.getChatOrchestrationDepth(ctx.parentChatId);
+    const existingDepth = this.#depthByChatId.get(ctx.chatId) ?? resolvedMeta?.orchestrationDepth;
     const orchestrationDepth =
       existingDepth ?? (parentDepth !== undefined ? parentDepth + 1 : ctx.parentChatId ? 1 : 0);
+    const dispatchId = this.#dispatchIdByChatId.get(ctx.chatId) ?? resolvedMeta?.dispatchId;
     this.#depthByChatId.set(ctx.chatId, orchestrationDepth);
+    if (dispatchId !== undefined) {
+      this.#dispatchIdByChatId.set(ctx.chatId, dispatchId);
+    }
 
     this.#pendingContextByChatId.set(ctx.chatId, {
       chatId: ctx.chatId,
@@ -526,6 +562,7 @@ export class CliAuthManager {
       runtimeId: ctx.runtimeId,
       ...(runtimeKind === undefined ? {} : { runtimeKind }),
       isShared,
+      ...(dispatchId === undefined ? {} : { dispatchId }),
       orchestrationDepth
     });
 
@@ -548,6 +585,7 @@ export class CliAuthManager {
           roleId: ctx.roleId,
           ...(ctx.parentChatId === undefined ? {} : { parentChatId: ctx.parentChatId }),
           workspaceDirectory: ctx.workspaceDirectory,
+          ...(dispatchId === undefined ? {} : { dispatchId }),
           orchestrationDepth,
           nativeSessionId: ctx.nativeSessionRef.sessionId
         });
@@ -569,6 +607,7 @@ export class CliAuthManager {
       ctx.roleId,
       ctx.parentChatId ?? '',
       ctx.workspaceDirectory,
+      dispatchId ?? '',
       orchestrationDepth,
       this.#baseUrl
     ]);
@@ -589,6 +628,7 @@ export class CliAuthManager {
         roleId: ctx.roleId,
         ...(ctx.parentChatId === undefined ? {} : { parentChatId: ctx.parentChatId }),
         workspaceDirectory: ctx.workspaceDirectory,
+        ...(dispatchId === undefined ? {} : { dispatchId }),
         orchestrationDepth
       });
       this.#modeATokensByChatId.set(ctx.chatId, {
@@ -609,6 +649,7 @@ export class CliAuthManager {
         SIDERA_CALLER_CHAT_ID: ctx.chatId,
         SIDERA_ROLE_ID: ctx.roleId,
         SIDERA_CALLER_ROLE_ID: ctx.roleId,
+        ...(dispatchId === undefined ? {} : { SIDERA_DISPATCH_ID: dispatchId }),
         SIDERA_ORCHESTRATION_DEPTH: String(orchestrationDepth),
         SIDERA_CALLER_TOKEN: token
       }
@@ -633,6 +674,7 @@ export class CliAuthManager {
         roleId: pending.roleId,
         ...(pending.parentChatId === undefined ? {} : { parentChatId: pending.parentChatId }),
         workspaceDirectory: pending.workspaceDirectory,
+        ...(pending.dispatchId === undefined ? {} : { dispatchId: pending.dispatchId }),
         orchestrationDepth: pending.orchestrationDepth,
         nativeSessionId: input.nativeSessionRef.sessionId
       });
@@ -646,6 +688,7 @@ export class CliAuthManager {
     readonly roleId: string;
     readonly parentChatId?: string;
     readonly workspaceDirectory: string;
+    readonly dispatchId?: string;
     readonly orchestrationDepth: number;
     readonly nativeSessionId: string;
   }): void {
@@ -668,6 +711,7 @@ export class CliAuthManager {
         ...(input.parentChatId === undefined ? {} : { parentChatId: input.parentChatId }),
         nativeSessionId: input.nativeSessionId,
         workspaceDirectory: input.workspaceDirectory,
+        ...(input.dispatchId === undefined ? {} : { dispatchId: input.dispatchId }),
         orchestrationDepth: input.orchestrationDepth,
         ttlMs: SHARED_LEASE_TTL_MS
       });
@@ -681,6 +725,7 @@ export class CliAuthManager {
         ...(input.parentChatId === undefined ? {} : { parentChatId: input.parentChatId }),
         workspaceDirectory: input.workspaceDirectory,
         nativeSessionId: input.nativeSessionId,
+        ...(input.dispatchId === undefined ? {} : { dispatchId: input.dispatchId }),
         orchestrationDepth: input.orchestrationDepth,
         issuedAt: new Date(issuedAtMs).toISOString(),
         expiresAt: new Date(expiresAtMs).toISOString()

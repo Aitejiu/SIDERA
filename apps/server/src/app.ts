@@ -61,8 +61,10 @@ import {
   type HostSkillDirectoryInput
 } from './routes/skills-import.js';
 import { CliAuthManager, CliHttpError } from './cli/auth.js';
+import { DispatchCoordinator, SERVER_CLI_MIGRATIONS } from './cli/dispatch-coordinator.js';
 import { safeRemoveRuntimeEndpoint, writeRuntimeEndpointArtifacts } from './cli/endpoint.js';
 import { UiEventBus } from './cli/ui-events.js';
+import { WorktreeManager } from './cli/worktree-manager.js';
 import { registerCliRoutes } from './routes/cli.js';
 import { registerUiEventRoutes } from './routes/ui-events.js';
 import { registerMcpProbeRoutes } from './routes/mcp-probe.js';
@@ -118,6 +120,8 @@ export interface CreateSideraAppOptions {
   readonly chatAttachmentsDirectory?: string;
   /** Read-only host skill roots for the one-click import discovery. */
   readonly hostSkillDirectories?: readonly HostSkillDirectoryInput[];
+  /** Test seam for DispatchCoordinator coalescing quiet window (defaults to 2000ms). */
+  readonly dispatchQuietWindowMs?: number;
 }
 
 export interface HealthModuleState {
@@ -210,12 +214,14 @@ async function closeResources(
     readonly dataDir: string;
     readonly uiEvents: UiEventBus;
     readonly cliAuth: CliAuthManager;
+    readonly dispatchCoordinator?: DispatchCoordinator;
   }
 ): Promise<void> {
   let primaryError: unknown;
 
   if (cliCleanup !== undefined) {
     try {
+      cliCleanup.dispatchCoordinator?.close();
       cliCleanup.uiEvents.close();
       cliCleanup.cliAuth.close();
       safeRemoveRuntimeEndpoint(cliCleanup.dataDir, {
@@ -505,18 +511,21 @@ export async function createSideraApp(
   let interactiveTerminalStreams: InteractiveTerminalStreamController | undefined;
   const cliAuth = new CliAuthManager({ dataDir: options.dataDir });
   const uiEvents = new UiEventBus();
+  let dispatchCoordinator: DispatchCoordinator | undefined;
 
   try {
     const migrations = options.modules
       ? [
           { module: 'runtime', migrations: options.modules.runtime.migrations },
           { module: 'catalog', migrations: options.modules.catalog.migrations },
-          { module: 'chat', migrations: options.modules.chat.migrations }
+          { module: 'chat', migrations: options.modules.chat.migrations },
+          { module: 'server', migrations: SERVER_CLI_MIGRATIONS }
         ]
       : [
           { module: 'runtime', migrations: runtimeMigrations },
           { module: 'catalog', migrations: catalogMigrations },
-          { module: 'chat', migrations: chatMigrations }
+          { module: 'chat', migrations: chatMigrations },
+          { module: 'server', migrations: SERVER_CLI_MIGRATIONS }
         ];
 
     database = openDatabase({
@@ -628,6 +637,24 @@ export async function createSideraApp(
       chat: openedModules.chat,
       catalog: openedModules.catalog
     });
+    const worktreeManager = new WorktreeManager({
+      dataDir: options.dataDir,
+      workspaceRoots,
+      chat: openedModules.chat
+    });
+    dispatchCoordinator = new DispatchCoordinator({
+      db: openedDatabase.db,
+      chat: openedModules.chat,
+      cliAuth,
+      uiEvents,
+      ...(options.dispatchQuietWindowMs === undefined
+        ? {}
+        : { quietWindowMs: options.dispatchQuietWindowMs })
+    });
+    const activeDispatchCoordinator = dispatchCoordinator;
+    cliAuth.attachOrchestrationResolver((chatId) =>
+      activeDispatchCoordinator.getChatOrchestrationMeta(chatId)
+    );
 
     let closing = false;
     let startupSyncPromise: Promise<void> | undefined;
@@ -697,6 +724,8 @@ export async function createSideraApp(
       runtime: openedModules.runtime,
       catalog: openedModules.catalog,
       chat: openedModules.chat,
+      worktreeManager,
+      dispatchCoordinator: activeDispatchCoordinator,
       authorizedRootsNow: () => workspaceRoots.getAuthorizedRoots(),
       defaultWorkspaceDirectory: path.join(options.dataDir, 'chat-workspace'),
       startedAt,
@@ -852,6 +881,7 @@ export async function createSideraApp(
     });
 
     await app.ready();
+    activeDispatchCoordinator.start();
     if (options.autoSyncRuntimesOnStart === true) {
       startBackgroundSyncAndWarmup();
     }
@@ -873,7 +903,7 @@ export async function createSideraApp(
           loginHost,
           interactiveTerminalStreams,
           builderWorkspaceRoot,
-          { dataDir: options.dataDir, uiEvents, cliAuth }
+          { dataDir: options.dataDir, uiEvents, cliAuth, dispatchCoordinator: activeDispatchCoordinator }
         );
         return closePromise;
       }
@@ -890,7 +920,12 @@ export async function createSideraApp(
         loginHost,
         interactiveTerminalStreams,
         undefined,
-        { dataDir: options.dataDir, uiEvents, cliAuth }
+        {
+          dataDir: options.dataDir,
+          uiEvents,
+          cliAuth,
+          ...(dispatchCoordinator === undefined ? {} : { dispatchCoordinator })
+        }
       );
     } catch (cleanupError) {
       if (typeof error === 'object' && error !== null) {

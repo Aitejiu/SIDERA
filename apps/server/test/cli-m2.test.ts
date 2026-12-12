@@ -1,0 +1,1442 @@
+import { execFileSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync
+} from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+import { afterEach, describe, expect, it } from 'vitest';
+
+import type { OarRuntimeAdapter } from '@sidera/runtime';
+
+import { createSideraApp, type SideraApp } from '../src/app.js';
+import { CliAuthManager, sharedLeaseFilename } from '../src/cli/auth.js';
+import { DispatchCoordinator, SERVER_CLI_MIGRATIONS } from '../src/cli/dispatch-coordinator.js';
+import { runSideraCli } from '../src/cli/runner.js';
+import { UiEventBus } from '../src/cli/ui-events.js';
+import { openDatabase } from '../src/storage/database.js';
+
+const openApps: SideraApp[] = [];
+const tempDirs: string[] = [];
+
+function temporaryDirectory(prefix = 'sidera-cli-m2-'): string {
+  const dir = mkdtempSync(path.join(os.tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(async () => {
+  while (openApps.length > 0) {
+    await openApps.pop()!.close().catch(() => undefined);
+  }
+  while (tempDirs.length > 0) {
+    rmSync(tempDirs.pop()!, { recursive: true, force: true });
+  }
+});
+
+function initGitRepo(repoDir: string): string {
+  mkdirSync(repoDir, { recursive: true });
+  writeFileSync(path.join(repoDir, 'README.md'), '# SIDERA M2 Repo\n', 'utf8');
+  execFileSync('git', ['init'], { cwd: repoDir });
+  execFileSync('git', ['config', 'user.email', 'dev@sidera.invalid'], { cwd: repoDir });
+  execFileSync('git', ['config', 'user.name', 'Sidera Dev'], { cwd: repoDir });
+  execFileSync('git', ['add', '.'], { cwd: repoDir });
+  execFileSync('git', ['commit', '-m', 'initial commit'], { cwd: repoDir });
+  return realpathSync(repoDir);
+}
+
+interface CapturedPromptInvocation {
+  readonly kind: string;
+  readonly sessionId: string;
+  readonly input: string;
+  readonly env: Readonly<Record<string, string | null | undefined>> | undefined;
+}
+
+interface FakeAdapterControl {
+  readonly adapter: OarRuntimeAdapter;
+  readonly prompts: CapturedPromptInvocation[];
+  resolveHeldSession(sessionId: string, outcome?: 'completed' | 'failed'): void;
+}
+
+function createControllableOarAdapter(options: {
+  readonly onPrompt?: (ctx: {
+    readonly kind: string;
+    readonly sessionId: string;
+    readonly input: string;
+    readonly env: Readonly<Record<string, string | null | undefined>> | undefined;
+  }) => Promise<'complete' | 'hold' | 'fail' | void> | 'complete' | 'hold' | 'fail' | void;
+} = {}): FakeAdapterControl {
+  const prompts: CapturedPromptInvocation[] = [];
+  const heldSessions = new Map<
+    string,
+    (outcome: 'completed' | 'failed') => void
+  >();
+
+  const adapter: OarRuntimeAdapter = {
+    probeInstallation: async (kind, executablePath) => ({
+      kind: 'available',
+      via: 'executable',
+      command: executablePath,
+      version: kind === 'opencode' ? '2.4.3' : '0.175.0'
+    }),
+    sessionCapabilities: async () => ({
+      mcpTransports: ['stdio', 'http'],
+      steer: true,
+      images: true,
+      permissionModes: ['full-access', 'auto', 'accept-edits', 'plan', 'inherit']
+    }),
+    refusedSessionOptions: async () => ({}),
+    credentialsOf: async () => undefined,
+    authStatus: async () => ({ kind: 'logged_in', source: 'synthetic' }),
+    providers: async () => [
+      { id: 'codex', name: 'Codex', configured: true, source: 'synthetic' },
+      { id: 'opencode', name: 'OpenCode', configured: true, source: 'synthetic' }
+    ] as never,
+    listModels: async (kind) => ({
+      kind: 'ok',
+      models: [
+        {
+          id: kind === 'opencode' ? 'opencode/default-model' : 'default-model',
+          displayName: 'Default Model'
+        }
+      ]
+    }),
+    accountUsage: async () => undefined,
+    openSession: async (kind, _installation, sessionOptions) => {
+      const sessionId = sessionOptions.resume ?? randomUUID();
+      const listeners = new Set<(event: Record<string, unknown>) => void>();
+      let seq = 0;
+      const emit = (event: Record<string, unknown>) => {
+        seq += 1;
+        const full = {
+          seq,
+          timestamp: Date.now(),
+          sessionId,
+          agentPath: [],
+          ...event
+        };
+        for (const l of listeners) l(full);
+      };
+
+      return {
+        id: sessionId,
+        capabilities: { images: true, steer: true },
+        records: () => [],
+        status: () => ({ value: { kind: 'idle' } }),
+        model: () => ({ value: kind === 'opencode' ? 'opencode/default-model' : 'default-model' }),
+        effort: () => ({ value: undefined }),
+        usage: () => ({ value: {} }),
+        events(listener: (event: Record<string, unknown>) => void) {
+          listeners.add(listener);
+          return () => listeners.delete(listener);
+        },
+        async prompt(input: string, promptOpts?: { inputId?: string }) {
+          const inputId = promptOpts?.inputId ?? randomUUID();
+          prompts.push({
+            kind,
+            sessionId,
+            input,
+            env: sessionOptions.env
+          });
+          const action =
+            (await options.onPrompt?.({
+              kind,
+              sessionId,
+              input,
+              env: sessionOptions.env
+            })) ?? 'complete';
+
+          const finishTurn = (outcome: 'completed' | 'failed') => {
+            emit({ kind: 'turn_active', inputIds: [inputId] });
+            if (outcome === 'completed') {
+              emit({ kind: 'text_delta', text: `ok:${kind}` });
+              emit({ kind: 'turn_ended', outcome: { kind: 'completed' }, inputIds: [inputId] });
+            } else {
+              emit({
+                kind: 'turn_ended',
+                outcome: { kind: 'failed', reason: 'simulated worker failure' },
+                inputIds: [inputId]
+              });
+            }
+          };
+
+          if (action === 'hold') {
+            heldSessions.set(sessionId, finishTurn);
+          } else if (action === 'fail') {
+            queueMicrotask(() => finishTurn('failed'));
+          } else {
+            queueMicrotask(() => finishTurn('completed'));
+          }
+          return { kind: 'accepted', seq: seq + 1, requestId: randomUUID() };
+        },
+        async abort() {
+          heldSessions.delete(sessionId);
+          return { kind: 'accepted', seq: seq + 1, requestId: randomUUID() };
+        },
+        async dispose() {
+          heldSessions.delete(sessionId);
+        }
+      } as never;
+    }
+  };
+
+  return {
+    adapter,
+    prompts,
+    resolveHeldSession(sessionId, outcome = 'completed') {
+      const resolver = heldSessions.get(sessionId);
+      if (resolver !== undefined) {
+        heldSessions.delete(sessionId);
+        resolver(outcome);
+      }
+    }
+  };
+}
+
+async function seedRole(
+  workbench: SideraApp,
+  adapterKind: 'codex' | 'opencode',
+  binBaseDir: string,
+  name = `Role-${adapterKind}`
+): Promise<{ readonly runtimeId: string; readonly runtimeConfigId: string; readonly roleId: string }> {
+  const runtime = await workbench.modules.runtime.installations.register({
+    executablePath: path.join(binBaseDir, `bin-${adapterKind}-${name}`),
+    kind: adapterKind
+  });
+  const cfg = await workbench.modules.catalog.service.createRuntimeConfig({
+    name: `${adapterKind}-${name}-cfg`,
+    runtimeId: runtime.runtimeId,
+    authSource: 'native_current',
+    model: {
+      providerId: adapterKind === 'opencode' ? 'opencode' : 'codex',
+      modelId: 'default-model'
+    }
+  });
+  const role = await workbench.modules.catalog.service.createRole({
+    name,
+    description: 'CLI-M2 role',
+    instructions: 'Follow CLI-M2 contract.',
+    runtimeConfigId: cfg.runtimeConfigId,
+    permissionMode: adapterKind === 'opencode' ? 'full-access' : 'auto'
+  });
+  return {
+    runtimeId: runtime.runtimeId,
+    runtimeConfigId: cfg.runtimeConfigId,
+    roleId: role.roleId
+  };
+}
+
+async function runCliJson(
+  args: readonly string[],
+  dataDir: string,
+  options: { readonly env?: NodeJS.ProcessEnv; readonly cwd?: string } = {}
+): Promise<{
+  readonly code: number;
+  readonly ok: boolean;
+  readonly data: Record<string, unknown>;
+  readonly error?: { readonly code: string; readonly message: string };
+  readonly rawStdout: string;
+  readonly rawStderr: string;
+}> {
+  let out = '';
+  let err = '';
+  const code = await runSideraCli([...args, '--data-dir', dataDir, '--json'], {
+    env: options.env ?? { ...process.env },
+    ...(options.cwd === undefined ? {} : { cwd: options.cwd }),
+    stdout: (s) => {
+      out += s;
+    },
+    stderr: (s) => {
+      err += s;
+    }
+  });
+  const parsed = (err.trim() ? JSON.parse(err) : out.trim() ? JSON.parse(out) : {}) as {
+    ok?: boolean;
+    data?: Record<string, unknown>;
+    error?: { code: string; message: string };
+  };
+  return {
+    code,
+    ok: parsed.ok === true,
+    data: (parsed.data ?? {}) as Record<string, unknown>,
+    ...(parsed.error === undefined ? {} : { error: parsed.error }),
+    rawStdout: out,
+    rawStderr: err
+  };
+}
+
+async function waitForCondition(
+  predicate: () => boolean | Promise<boolean>,
+  timeoutMs = 5_000,
+  stepMs = 25
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await predicate()) return;
+    await new Promise((r) => setTimeout(r, stepMs));
+  }
+  throw new Error(`Timed out after ${timeoutMs}ms waiting for condition.`);
+}
+
+describe('CLI-M2 WorktreeManager, DispatchCoordinator & Zero-Polling Coalescer', () => {
+  it('WorktreeManager covers create/list/inspect, fail-closed checks, strict sandbox, spawn --no-parent depth, and safe rm guards', async () => {
+    const dataDir = temporaryDirectory('sidera-m2-wt-data-');
+    const repoDir = initGitRepo(temporaryDirectory('sidera-m2-wt-repo-'));
+    const nonGitDir = temporaryDirectory('sidera-m2-nongit-');
+
+    const fake = createControllableOarAdapter({
+      onPrompt: async ({ sessionId }) => (sessionId ? 'hold' : 'complete')
+    });
+    const workbench = await createSideraApp({
+      dataDir,
+      runtimeOarAdapter: fake.adapter,
+      runtimePollIntervalMs: 20,
+      chatPollIntervalMs: 20,
+      defaultHomeProjectRoot: false,
+      persistUserWorkspaceRoots: false,
+      catalogSecretStore: {
+        putNew: async () => undefined,
+        replaceOwned: async () => undefined,
+        read: async () => 'unused',
+        deleteOwned: async () => undefined
+      }
+    });
+    openApps.push(workbench);
+    await workbench.app.listen({ host: '127.0.0.1', port: 0 });
+    const { roleId } = await seedRole(workbench, 'codex', dataDir, 'WorktreeEngineer');
+
+    // Subscribe to /api/ui-events SSE stream to assert chats.changed & focus=false invariant.
+    const sseEvents: Array<Record<string, unknown>> = [];
+    const abortCtrl = new AbortController();
+    const ssePump = (async () => {
+      const res = await fetch(`${workbench.cliAuth.baseUrl}/api/ui-events`, {
+        signal: abortCtrl.signal
+      });
+      if (!res.body) return;
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buf = '';
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buf += decoder.decode(value, { stream: true });
+        for (const block of buf.split('\n\n')) {
+          const dataLine = block.split('\n').find((l) => l.startsWith('data: '));
+          if (dataLine) {
+            try {
+              sseEvents.push(JSON.parse(dataLine.slice(6)));
+            } catch {
+              // ignore non-JSON
+            }
+          }
+        }
+        buf = buf.slice(buf.lastIndexOf('\n\n') + 2);
+      }
+    })();
+
+    try {
+      // 0. Check agent-context & skills guides include worktree + dispatch specs.
+      const ctxRes = await runCliJson(['agent-context'], dataDir);
+      expect(ctxRes.code, ctxRes.rawStderr).toBe(0);
+      const commands = (ctxRes.data.commands as Array<{ path: string }>).map((c) => c.path);
+      expect(commands).toEqual(
+        expect.arrayContaining([
+          'worktree list',
+          'worktree create',
+          'worktree spawn',
+          'worktree rm',
+          'dispatch start',
+          'dispatch done',
+          'dispatch ask',
+          'dispatch reply',
+          'dispatch list',
+          'dispatch show',
+          'dispatch read',
+          'dispatch send',
+          'dispatch stop'
+        ])
+      );
+      const guideRes = await runCliJson(['skills', 'get', 'orchestration'], dataDir);
+      expect(guideRes.code).toBe(0);
+      expect(String(guideRes.data.content)).toContain('sidera dispatch start');
+
+      // 1. Fail-closed checks: non-git repo, bad --base, branch conflict
+      const nonGitFail = await runCliJson(
+        ['worktree', 'create', '--name', 'bad-repo', '--repo', nonGitDir],
+        dataDir
+      );
+      expect(nonGitFail.code).toBe(1);
+      expect(nonGitFail.error?.code).toBe('worktree_not_git_repo');
+
+      const badBaseFail = await runCliJson(
+        ['worktree', 'create', '--name', 'bad-base', '--base', 'refs/heads/no-such-branch', '--repo', repoDir],
+        dataDir
+      );
+      expect(badBaseFail.code).toBe(1);
+      expect(badBaseFail.error?.code).toBe('worktree_invalid_base');
+
+      // 2. Managed worktree create + idempotent retry-operation + workspace inspector verification
+      const createOp = randomUUID();
+      const created = await runCliJson(
+        [
+          'worktree',
+          'create',
+          '--name',
+          'feat-alpha',
+          '--branch',
+          'feat/alpha',
+          '--repo',
+          repoDir,
+          '--retry-operation',
+          createOp
+        ],
+        dataDir
+      );
+      expect(created.code, created.rawStderr).toBe(0);
+      const wtPath = String(created.data.path);
+      expect(wtPath.startsWith(realpathSync(path.join(dataDir, 'worktrees')))).toBe(true);
+      expect(created.data.branch).toBe('feat/alpha');
+      expect(created.data.isManaged).toBe(true);
+
+      const replayCreate = await runCliJson(
+        [
+          'worktree',
+          'create',
+          '--name',
+          'feat-alpha',
+          '--branch',
+          'feat/alpha',
+          '--repo',
+          repoDir,
+          '--retry-operation',
+          createOp
+        ],
+        dataDir
+      );
+      expect(replayCreate.code).toBe(0);
+      expect(replayCreate.data.path).toBe(wtPath);
+
+      const conflictOp = await runCliJson(
+        [
+          'worktree',
+          'create',
+          '--name',
+          'other',
+          '--branch',
+          'feat/other',
+          '--repo',
+          repoDir,
+          '--retry-operation',
+          createOp
+        ],
+        dataDir
+      );
+      expect(conflictOp.code).toBe(1);
+      expect(conflictOp.error?.code).toBe('operation_conflict');
+
+      const branchConflict = await runCliJson(
+        ['worktree', 'create', '--name', 'dup-alpha', '--branch', 'feat/alpha', '--repo', repoDir],
+        dataDir
+      );
+      expect(branchConflict.code).toBe(1);
+      expect(branchConflict.error?.code).toBe('worktree_branch_conflict');
+
+      // managed-worktree-roots.json persisted cleanly with 0o600
+      const managedFile = path.join(dataDir, 'managed-worktree-roots.json');
+      expect(existsSync(managedFile)).toBe(true);
+      expect(lstatSync(managedFile).mode & 0o777).toBe(0o600);
+
+      // Bind a chat to managed worktree and verify workspace route recognizes git.isWorktree & repoRoot
+      const wtChat = await workbench.modules.chat.service.create({
+        roleId,
+        title: 'Alpha Worktree Chat',
+        directory: wtPath
+      });
+      const wsInspect = await workbench.app.inject({
+        method: 'GET',
+        url: `/api/chats/${encodeURIComponent(wtChat.chatId)}/workspace`
+      });
+      expect(wsInspect.statusCode).toBe(200);
+      const wsData = (wsInspect.json() as {
+        data: {
+          status: string;
+          projectContextAuthorized: boolean;
+          git: { branch: string; isWorktree: boolean; repoRoot: string };
+        };
+      }).data;
+      expect(wsData.status).toBe('ready');
+      expect(wsData.projectContextAuthorized).toBe(true);
+      expect(wsData.git.isWorktree).toBe(true);
+      expect(wsData.git.branch).toBe('feat/alpha');
+      expect(wsData.git.repoRoot).toBe(repoDir);
+
+      // 3. Coordinator (agent_session depth=0) uses `worktree spawn --no-parent`
+      const coordChat = await workbench.modules.chat.service.create({
+        roleId,
+        title: 'Coordinator Chat',
+        directory: repoDir
+      });
+      const coordToken = workbench.cliAuth.mintAgentSessionToken({
+        chatId: coordChat.chatId,
+        roleId,
+        workspaceDirectory: repoDir,
+        orchestrationDepth: 0
+      });
+      const coordEnv: NodeJS.ProcessEnv = {
+        ...process.env,
+        SIDERA_AGENT_MANAGED: '1',
+        SIDERA_URL: workbench.cliAuth.baseUrl,
+        SIDERA_CALLER_TOKEN: coordToken,
+        SIDERA_CHAT_ID: coordChat.chatId
+      };
+
+      const spawnPromptFile = path.join(temporaryDirectory('sidera-spawn-prompt-'), 'brief.md');
+      writeFileSync(spawnPromptFile, 'Implement handoff module safely.', 'utf8');
+
+      const spawnFailCountBefore = (await runCliJson(['worktree', 'list', '--repo', repoDir], dataDir)).data
+        .worktrees as unknown[];
+
+      const spawnFailBase = await runCliJson(
+        [
+          'worktree',
+          'spawn',
+          '--name',
+          'should-not-exist',
+          '--base',
+          'refs/heads/missing',
+          '--role',
+          'WorktreeEngineer',
+          '--prompt',
+          'nope'
+        ],
+        dataDir,
+        { env: coordEnv }
+      );
+      expect(spawnFailBase.code).toBe(1);
+      expect(spawnFailBase.error?.code).toBe('worktree_invalid_base');
+      const spawnFailCountAfter = (await runCliJson(['worktree', 'list', '--repo', repoDir], dataDir)).data
+        .worktrees as unknown[];
+      expect(spawnFailCountAfter.length).toBe(spawnFailCountBefore.length);
+
+      const spawned = await runCliJson(
+        [
+          'worktree',
+          'spawn',
+          '--name',
+          'handoff-branch',
+          '--branch',
+          'feat/handoff',
+          '--role',
+          'current',
+          '--prompt-file',
+          spawnPromptFile,
+          '--no-parent'
+        ],
+        dataDir,
+        { env: coordEnv }
+      );
+      expect(spawned.code, spawned.rawStderr).toBe(0);
+      const spawnedChatId = String(spawned.data.chatId);
+      const spawnedWtPath = String((spawned.data.worktree as { path: string }).path);
+      expect(spawned.data.parentChatId).toBeNull();
+      expect(spawned.data.orchestrationDepth).toBe(1);
+      expect(spawned.data.focus).toBe(false);
+
+      await waitForCondition(() =>
+        fake.prompts.some((p) => p.input.includes('Implement handoff module safely.'))
+      );
+      const spawnInvocation = fake.prompts.find((p) =>
+        p.input.includes('Implement handoff module safely.')
+      )!;
+      expect(spawnInvocation.env?.SIDERA_ORCHESTRATION_DEPTH).toBe('1');
+      expect(spawnInvocation.env?.SIDERA_CHAT_ID).toBe(spawnedChatId);
+
+      // Verify focus=false did NOT emit ui.open_chat(focus:true), while chats.changed fired.
+      await new Promise((r) => setTimeout(r, 80));
+      expect(
+        sseEvents.some((e) => e.type === 'chats.changed' && e.chatId === spawnedChatId)
+      ).toBe(true);
+      expect(
+        sseEvents.some((e) => e.type === 'ui.open_chat' && e.chatId === spawnedChatId && e.focus === true)
+      ).toBe(false);
+
+      // Verify anti-fission: spawned --no-parent child chat STILL gets depth=1 blocked cleanly!
+      const spawnedChildEnv: NodeJS.ProcessEnv = {
+        ...process.env,
+        SIDERA_AGENT_MANAGED: '1',
+        SIDERA_URL: workbench.cliAuth.baseUrl,
+        SIDERA_CALLER_TOKEN: String(spawnInvocation.env!.SIDERA_CALLER_TOKEN),
+        SIDERA_CHAT_ID: spawnedChatId
+      };
+      const nestedSpawn = await runCliJson(
+        [
+          'worktree',
+          'spawn',
+          '--name',
+          'nested-forbidden',
+          '--branch',
+          'feat/nested-forbidden',
+          '--role',
+          'current',
+          '--prompt',
+          'must be blocked'
+        ],
+        dataDir,
+        { env: spawnedChildEnv }
+      );
+      expect(nestedSpawn.code).toBe(1);
+      expect(nestedSpawn.error?.code).toBe('cli_orchestration_depth_exceeded');
+      const listAfterNested = (await runCliJson(['worktree', 'list', '--repo', repoDir], dataDir)).data
+        .worktrees as Array<{ branch: string }>;
+      expect(listAfterNested.some((w) => w.branch === 'feat/nested-forbidden')).toBe(false);
+
+      // Verify worktree list scopes bound chats for agent_session (coord cannot see unrelated wtChat).
+      const coordList = await runCliJson(['worktree', 'list'], dataDir, { env: coordEnv });
+      expect(coordList.code).toBe(0);
+      const alphaEntry = (
+        coordList.data.worktrees as Array<{ branch: string | null; chats: Array<{ chatId: string }> }>
+      ).find((w) => w.branch === 'feat/alpha');
+      expect(alphaEntry?.chats.some((c) => c.chatId === wtChat.chatId)).toBe(false);
+
+      // 4. `worktree rm` safety guards: main rejected, dirty rejected, busy chat rejected, --force --archive-chats cleans up!
+      const rmMain = await runCliJson(['worktree', 'rm', repoDir, '--repo', repoDir, '--force'], dataDir);
+      expect(rmMain.code).toBe(1);
+      expect(rmMain.error?.code).toBe('worktree_cannot_remove_main');
+
+      // Busy chat without --force -> 409 worktree_chat_busy
+      const rmBusy = await runCliJson(
+        ['worktree', 'rm', 'feat/handoff', '--repo', repoDir],
+        dataDir
+      );
+      expect(rmBusy.code).toBe(1);
+      expect(rmBusy.error?.code).toBe('worktree_chat_busy');
+
+      // Finish held turn, make dirty file, confirm 409 worktree_dirty
+      fake.resolveHeldSession(spawnInvocation.sessionId, 'completed');
+      await runCliJson(['chat', 'wait', '--chat', spawnedChatId, '--timeout', '5'], dataDir);
+      writeFileSync(path.join(spawnedWtPath, 'dirty.txt'), 'uncommitted change\n', 'utf8');
+      const rmDirty = await runCliJson(
+        ['worktree', 'rm', 'feat/handoff', '--repo', repoDir],
+        dataDir
+      );
+      expect(rmDirty.code).toBe(1);
+      expect(rmDirty.error?.code).toBe('worktree_dirty');
+
+      // `--force --archive-chats` succeeds, deletes worktree, archives chat, revokes managed root
+      const rmForce = await runCliJson(
+        ['worktree', 'rm', 'feat/handoff', '--repo', repoDir, '--force', '--archive-chats'],
+        dataDir
+      );
+      expect(rmForce.code, rmForce.rawStderr).toBe(0);
+      expect(rmForce.data.removedPath).toBe(spawnedWtPath);
+      expect(rmForce.data.archivedChatIds).toContain(spawnedChatId);
+      expect(existsSync(spawnedWtPath)).toBe(false);
+      const archivedChat = await workbench.modules.chat.service.read(spawnedChatId);
+      expect(archivedChat.status).toBe('archived');
+      const managedJsonAfter = JSON.parse(readFileSync(managedFile, 'utf8')) as { roots: string[] };
+      expect(managedJsonAfter.roots).not.toContain(spawnedWtPath);
+    } finally {
+      abortCtrl.abort();
+      await ssePump.catch(() => undefined);
+    }
+  });
+
+  it('WorktreeManager enforces strictProjectRoots=true sandbox boundaries', async () => {
+    const dataDir = temporaryDirectory('sidera-m2-sbx-data-');
+    const sandboxParent = realpathSync(temporaryDirectory('sidera-m2-sbx-parent-'));
+    const repoInside = initGitRepo(path.join(sandboxParent, 'app'));
+    const equalRepo = initGitRepo(temporaryDirectory('sidera-m2-sbx-equal-'));
+    const outsideDir = realpathSync(temporaryDirectory('sidera-m2-sbx-out-'));
+
+    // App 1: sandbox is parent of repoInside -> auto-provisions under sandbox/.sidera-worktrees
+    const fake = createControllableOarAdapter();
+    const sbxApp = await createSideraApp({
+      dataDir,
+      runtimeOarAdapter: fake.adapter,
+      projectRoots: [sandboxParent],
+      strictProjectRoots: true
+    });
+    openApps.push(sbxApp);
+    await sbxApp.app.listen({ host: '127.0.0.1', port: 0 });
+
+    const escapePath = await runCliJson(
+      ['worktree', 'create', '--name', 'escape', '--path', path.join(outsideDir, 'escape'), '--repo', repoInside],
+      dataDir
+    );
+    expect(escapePath.code).toBe(1);
+    expect(escapePath.error?.code).toBe('project_not_authorized');
+
+    const okInSandbox = await runCliJson(
+      ['worktree', 'create', '--name', 'sbx-branch', '--repo', repoInside],
+      dataDir
+    );
+    expect(okInSandbox.code, okInSandbox.rawStderr).toBe(0);
+    const sbxPath = String(okInSandbox.data.path);
+    expect(sbxPath.startsWith(path.join(sandboxParent, '.sidera-worktrees'))).toBe(true);
+    expect(existsSync(path.join(dataDir, 'managed-worktree-roots.json'))).toBe(false);
+
+    // App 2: sandbox equals repoRoot -> rejects worktree_path_outside_sandbox when --path omitted
+    const dataDir2 = temporaryDirectory('sidera-m2-sbx2-data-');
+    const sbxEqualApp = await createSideraApp({
+      dataDir: dataDir2,
+      runtimeOarAdapter: fake.adapter,
+      projectRoots: [equalRepo],
+      strictProjectRoots: true
+    });
+    openApps.push(sbxEqualApp);
+    await sbxEqualApp.app.listen({ host: '127.0.0.1', port: 0 });
+
+    const eqFail = await runCliJson(
+      ['worktree', 'create', '--name', 'cannot-escape', '--repo', equalRepo],
+      dataDir2
+    );
+    expect(eqFail.code).toBe(1);
+    expect(eqFail.error?.code).toBe('worktree_path_outside_sandbox');
+  });
+
+  it('DispatchCoordinator coalesces parallel done wakeups within quiet window, handles ask->reply roundtrip, escalates unexpected exits, enforces scope/plan gates, and recovers across restarts', async () => {
+    const dataDir = temporaryDirectory('sidera-m2-dsp-data-');
+    const repoDir = initGitRepo(temporaryDirectory('sidera-m2-dsp-repo-'));
+    const outsideReport = path.join(temporaryDirectory('sidera-m2-outside-'), 'secret.txt');
+    writeFileSync(outsideReport, 'outside report\n', 'utf8');
+
+    const holdAllWorkers = new Set<string>();
+    const failNextPrompt = new Set<string>();
+    const fake = createControllableOarAdapter({
+      onPrompt: async ({ env, input }) => {
+        const chatId = env?.SIDERA_CHAT_ID ?? '';
+        if (failNextPrompt.delete(chatId)) return 'fail';
+        if (
+          holdAllWorkers.has(chatId) ||
+          env?.SIDERA_DISPATCH_ID ||
+          input.includes('[SIDERA Supervised Subtask Dispatch]')
+        ) {
+          return 'hold';
+        }
+        return 'complete';
+      }
+    });
+
+    let app1: SideraApp | undefined = await createSideraApp({
+      dataDir,
+      runtimeOarAdapter: fake.adapter,
+      runtimePollIntervalMs: 20,
+      chatPollIntervalMs: 20,
+      dispatchQuietWindowMs: 120,
+      catalogSecretStore: {
+        putNew: async () => undefined,
+        replaceOwned: async () => undefined,
+        read: async () => 'unused',
+        deleteOwned: async () => undefined
+      }
+    });
+    openApps.push(app1);
+    await app1.app.listen({ host: '127.0.0.1', port: 0 });
+
+    const { roleId } = await seedRole(app1, 'codex', dataDir, 'Coordinator');
+    const opencodeRole = await seedRole(app1, 'opencode', dataDir, 'SharedWorker');
+
+    const coordChat = await app1.modules.chat.service.create({
+      roleId,
+      title: 'Main Coordinator',
+      directory: repoDir
+    });
+    const planChat = await app1.modules.chat.service.create({
+      roleId,
+      title: 'Plan Readonly Chat',
+      directory: repoDir,
+      permissionMode: 'plan'
+    });
+
+    const coordToken = app1.cliAuth.mintAgentSessionToken({
+      chatId: coordChat.chatId,
+      roleId,
+      workspaceDirectory: repoDir,
+      orchestrationDepth: 0
+    });
+    const coordEnv: NodeJS.ProcessEnv = {
+      ...process.env,
+      SIDERA_AGENT_MANAGED: '1',
+      SIDERA_URL: app1.cliAuth.baseUrl,
+      SIDERA_CALLER_TOKEN: coordToken,
+      SIDERA_CHAT_ID: coordChat.chatId
+    };
+    const planEnv: NodeJS.ProcessEnv = {
+      ...process.env,
+      SIDERA_AGENT_MANAGED: '1',
+      SIDERA_URL: app1.cliAuth.baseUrl,
+      SIDERA_CALLER_TOKEN: app1.cliAuth.mintAgentSessionToken({
+        chatId: planChat.chatId,
+        roleId,
+        workspaceDirectory: repoDir,
+        orchestrationDepth: 0
+      }),
+      SIDERA_CHAT_ID: planChat.chatId
+    };
+
+    // 1. Plan mode gate checks across worktree + dispatch
+    expect((await runCliJson(['worktree', 'list'], dataDir, { env: planEnv })).code).toBe(0);
+    expect((await runCliJson(['dispatch', 'list'], dataDir, { env: planEnv })).code).toBe(0);
+    for (const deniedArgs of [
+      ['worktree', 'create', '--name', 'p-wt'],
+      ['worktree', 'spawn', '--name', 'p-sp', '--role', 'Coordinator', '--prompt', 'x'],
+      ['worktree', 'rm', 'feat/x'],
+      ['dispatch', 'start', '--title', 'p-dsp', '--spec', 'do work'],
+      ['dispatch', 'done', '--summary', 'done'],
+      ['dispatch', 'ask', '--question', 'why'],
+      ['dispatch', 'reply', '--id', 'q_0000000000000000', '--body', 'yes'],
+      ['dispatch', 'send', 'dsp_0000000000000000', '--body', 'hi'],
+      ['dispatch', 'stop', 'dsp_0000000000000000']
+    ]) {
+      const res = await runCliJson(deniedArgs, dataDir, { env: planEnv });
+      expect(res.code, `Expected plan-mode block for ${deniedArgs.join(' ')}`).toBe(1);
+      expect(res.error?.code).toBe('cli_plan_mode_readonly');
+    }
+
+    // 2. Concurrent dual worker dispatch start -> Worker Preamble + SIDERA_DISPATCH_ID + coalesced <sidera_dispatch_wakeup>
+    const specFile = path.join(temporaryDirectory('sidera-spec-'), 'spec.md');
+    writeFileSync(specFile, 'Implement dual feature safely.', 'utf8');
+
+    const [startA, startB] = await Promise.all([
+      runCliJson(
+        [
+          'dispatch',
+          'start',
+          '--title',
+          'Worker Alpha',
+          '--worktree',
+          'new',
+          '--branch',
+          'dispatch/alpha',
+          '--spec',
+          'Build Alpha module'
+        ],
+        dataDir,
+        { env: coordEnv }
+      ),
+      runCliJson(
+        [
+          'dispatch',
+          'start',
+          '--title',
+          'Worker Beta',
+          '--worktree',
+          'new',
+          '--branch',
+          'dispatch/beta',
+          '--spec-file',
+          specFile
+        ],
+        dataDir,
+        { env: coordEnv }
+      )
+    ]);
+    expect(startA.code, startA.rawStderr).toBe(0);
+    expect(startB.code, startB.rawStderr).toBe(0);
+
+    const dspA = String(startA.data.dispatchId);
+    const workerChatA = String(startA.data.subtaskChatId);
+    const worktreeA = String(startA.data.worktreePath);
+    const dspB = String(startB.data.dispatchId);
+    const workerChatB = String(startB.data.subtaskChatId);
+
+    await waitForCondition(
+      () =>
+        fake.prompts.some((p) => p.env?.SIDERA_CHAT_ID === workerChatA) &&
+        fake.prompts.some((p) => p.env?.SIDERA_CHAT_ID === workerChatB)
+    );
+
+    const promptA = fake.prompts.find((p) => p.env?.SIDERA_CHAT_ID === workerChatA)!;
+    const promptB = fake.prompts.find((p) => p.env?.SIDERA_CHAT_ID === workerChatB)!;
+    expect(promptA.env?.SIDERA_DISPATCH_ID).toBe(dspA);
+    expect(promptA.env?.SIDERA_ORCHESTRATION_DEPTH).toBe('1');
+    expect(promptA.input).toContain('[SIDERA Supervised Subtask Dispatch]');
+    expect(promptA.input).toContain(`Dispatch ID: ${dspA}`);
+    expect(promptA.input).toContain('Build Alpha module');
+    expect(promptB.env?.SIDERA_DISPATCH_ID).toBe(dspB);
+    expect(promptB.input).toContain('Implement dual feature safely.');
+
+    const workerEnvA: NodeJS.ProcessEnv = {
+      ...process.env,
+      SIDERA_AGENT_MANAGED: '1',
+      SIDERA_URL: app1.cliAuth.baseUrl,
+      SIDERA_CALLER_TOKEN: String(promptA.env!.SIDERA_CALLER_TOKEN),
+      SIDERA_CHAT_ID: workerChatA
+    };
+    const workerEnvB: NodeJS.ProcessEnv = {
+      ...process.env,
+      SIDERA_AGENT_MANAGED: '1',
+      SIDERA_URL: app1.cliAuth.baseUrl,
+      SIDERA_CALLER_TOKEN: String(promptB.env!.SIDERA_CALLER_TOKEN),
+      SIDERA_CHAT_ID: workerChatB
+    };
+
+    // Status exposes caller.dispatchId & orchestrationDepth=1
+    const statusA = await runCliJson(['status'], dataDir, { env: workerEnvA });
+    expect(statusA.code).toBe(0);
+    expect((statusA.data.caller as { dispatchId: string; orchestrationDepth: number }).dispatchId).toBe(dspA);
+    expect((statusA.data.caller as { orchestrationDepth: number }).orchestrationDepth).toBe(1);
+
+    // Cross-worker scope isolation & outside reportFile rejection
+    const crossDone = await runCliJson(
+      ['dispatch', 'done', '--dispatch', dspB, '--summary', 'hijack'],
+      dataDir,
+      { env: workerEnvA }
+    );
+    expect(crossDone.code).toBe(1);
+    expect(crossDone.error?.code).toBe('cli_caller_scope_denied');
+
+    const crossShow = await runCliJson(['dispatch', 'show', dspB], dataDir, { env: workerEnvA });
+    expect(crossShow.code).toBe(1);
+    expect(crossShow.error?.code).toBe('cli_caller_scope_denied');
+
+    const escapeReport = await runCliJson(
+      ['dispatch', 'done', '--summary', 'bad report', '--report-file', outsideReport],
+      dataDir,
+      { env: workerEnvA }
+    );
+    expect(escapeReport.code).toBe(1);
+    expect(escapeReport.error?.code).toBe('cli_caller_scope_denied');
+
+      const symlinkReport = path.join(worktreeA, 'escape-link.md');
+    symlinkSync(outsideReport, symlinkReport);
+    const symlinkDone = await runCliJson(
+      ['dispatch', 'done', '--summary', 'symlink', '--report-file', 'escape-link.md'],
+      dataDir,
+      { env: workerEnvA, cwd: worktreeA }
+    );
+    expect(symlinkDone.code).toBe(1);
+    expect(symlinkDone.error?.code).toBe('workspace_symlink_refused');
+    rmSync(symlinkReport, { force: true });
+
+    // Create valid report inside worktreeA; both Worker A & Worker B call `dispatch done` within 120ms quiet window!
+    mkdirSync(path.join(worktreeA, 'reports'), { recursive: true });
+    const validReportPath = path.join(worktreeA, 'reports', 'alpha.md');
+    writeFileSync(validReportPath, '# Alpha Verification\nAll passed.\n', 'utf8');
+
+    const doneA = await runCliJson(
+      ['dispatch', 'done', '--summary', 'Alpha complete', '--report-file', 'reports/alpha.md'],
+      dataDir,
+      { env: workerEnvA, cwd: worktreeA }
+    );
+    expect(doneA.code, doneA.rawStderr).toBe(0);
+    fake.resolveHeldSession(promptA.sessionId, 'completed');
+
+    await new Promise((r) => setTimeout(r, 35));
+    const doneB = await runCliJson(
+      ['dispatch', 'done', '--summary', 'Beta complete'],
+      dataDir,
+      { env: workerEnvB }
+    );
+    expect(doneB.code, doneB.rawStderr).toBe(0);
+    fake.resolveHeldSession(promptB.sessionId, 'completed');
+
+    // Coordinator receives SINGLE coalesced wakeup containing BOTH Worker A & Worker B!
+    await waitForCondition(() =>
+      fake.prompts.some(
+        (p) => p.env?.SIDERA_CHAT_ID === coordChat.chatId && p.input.includes('<sidera_dispatch_wakeup')
+      )
+    );
+    await new Promise((r) => setTimeout(r, 80));
+    const coordWakeupsAfterBatch = fake.prompts.filter(
+      (p) => p.env?.SIDERA_CHAT_ID === coordChat.chatId && p.input.includes('<sidera_dispatch_wakeup')
+    );
+    expect(coordWakeupsAfterBatch).toHaveLength(1);
+    const batchText = coordWakeupsAfterBatch[0]!.input;
+    expect(batchText).toContain('event_count="2"');
+    expect(batchText).toContain('still_running="0"');
+    expect(batchText).toContain(`DONE · ${dspA}`);
+    expect(batchText).toContain('Alpha complete');
+    expect(batchText).toContain(`DONE · ${dspB}`);
+    expect(batchText).toContain('Beta complete');
+    expect(batchText).toContain(realpathSync(validReportPath));
+
+    // 3. Zero-polling ask -> reply -> done roundtrip + worker cannot reply to own question
+    const startC = await runCliJson(
+      [
+        'dispatch',
+        'start',
+        '--title',
+        'Worker Gamma',
+        '--worktree',
+        'new',
+        '--branch',
+        'dispatch/gamma',
+        '--spec',
+        'Ask coordinator before finishing'
+      ],
+      dataDir,
+      { env: coordEnv }
+    );
+    expect(startC.code, startC.rawStderr).toBe(0);
+    const dspC = String(startC.data.dispatchId);
+    const workerChatC = String(startC.data.subtaskChatId);
+    await waitForCondition(() => fake.prompts.some((p) => p.env?.SIDERA_CHAT_ID === workerChatC));
+    const promptC1 = fake.prompts.find((p) => p.env?.SIDERA_CHAT_ID === workerChatC)!;
+    const workerEnvC: NodeJS.ProcessEnv = {
+      ...process.env,
+      SIDERA_AGENT_MANAGED: '1',
+      SIDERA_URL: app1.cliAuth.baseUrl,
+      SIDERA_CALLER_TOKEN: String(promptC1.env!.SIDERA_CALLER_TOKEN),
+      SIDERA_CHAT_ID: workerChatC
+    };
+
+    const askRes = await runCliJson(
+      ['dispatch', 'ask', '--question', 'Keep CSV header on empty export?'],
+      dataDir,
+      { env: workerEnvC }
+    );
+    expect(askRes.code, askRes.rawStderr).toBe(0);
+    const qId = String(askRes.data.questionId);
+    expect(qId.startsWith('q_')).toBe(true);
+
+    // End Worker C's turn immediately after `ask` — status MUST remain waiting_answer (NEVER escalated!).
+    fake.resolveHeldSession(promptC1.sessionId, 'completed');
+    await waitForCondition(() =>
+      fake.prompts.some(
+        (p) => p.env?.SIDERA_CHAT_ID === coordChat.chatId && p.input.includes(`questionId: ${qId}`)
+      )
+    );
+    const showAsk = await runCliJson(['dispatch', 'show', dspC], dataDir, { env: coordEnv });
+    expect(showAsk.data.status).toBe('waiting_answer');
+    expect(showAsk.data.pendingQuestionId).toBe(qId);
+
+    // Worker cannot reply to its own question; unknown question -> 404
+    const selfReply = await runCliJson(
+      ['dispatch', 'reply', '--id', qId, '--body', 'self answer'],
+      dataDir,
+      { env: workerEnvC }
+    );
+    expect(selfReply.code).toBe(1);
+    expect(selfReply.error?.code).toBe('cli_caller_scope_denied');
+
+    const missingReply = await runCliJson(
+      ['dispatch', 'reply', '--id', 'q_missing0000000000', '--body', 'nope'],
+      dataDir,
+      { env: coordEnv }
+    );
+    expect(missingReply.code).toBe(1);
+    expect(missingReply.error?.code).toBe('dispatch_question_not_found');
+
+    // Coordinator replies with --retry-operation; replay is idempotent, second without opId hits 409 already answered
+    const replyOp = randomUUID();
+    const coordReply = await runCliJson(
+      ['dispatch', 'reply', '--id', qId, '--body', 'Yes, preserve headers.', '--retry-operation', replyOp],
+      dataDir,
+      { env: coordEnv }
+    );
+    expect(coordReply.code, coordReply.rawStderr).toBe(0);
+
+    const coordReplyReplay = await runCliJson(
+      ['dispatch', 'reply', '--id', qId, '--body', 'Yes, preserve headers.', '--retry-operation', replyOp],
+      dataDir,
+      { env: coordEnv }
+    );
+    expect(coordReplyReplay.code).toBe(0);
+
+    const dupReply = await runCliJson(
+      ['dispatch', 'reply', '--id', qId, '--body', 'Again'],
+      dataDir,
+      { env: coordEnv }
+    );
+    expect(dupReply.code).toBe(1);
+    expect(dupReply.error?.code).toBe('dispatch_question_already_answered');
+
+    // Worker C receives reply in a new resumed turn and finishes with `dispatch done`
+    await waitForCondition(
+      () => fake.prompts.filter((p) => p.env?.SIDERA_CHAT_ID === workerChatC).length >= 2
+    );
+    const promptC2 = fake.prompts.filter((p) => p.env?.SIDERA_CHAT_ID === workerChatC)[1]!;
+    expect(promptC2.input).toContain(`[Coordinator Reply to ${qId}]`);
+    expect(promptC2.input).toContain('Yes, preserve headers.');
+
+    const doneC = await runCliJson(['dispatch', 'done', '--summary', 'Preserved headers'], dataDir, {
+      env: workerEnvC
+    });
+    expect(doneC.code).toBe(0);
+    fake.resolveHeldSession(promptC2.sessionId, 'completed');
+    await waitForCondition(() =>
+      fake.prompts.some(
+        (p) => p.env?.SIDERA_CHAT_ID === coordChat.chatId && p.input.includes(`DONE · ${dspC}`)
+      )
+    );
+
+    // 4. Escalation: worker exits silently without callback -> worker_exited_without_callback; failed turn -> worker_turn_failed
+    const startSilent = await runCliJson(
+      [
+        'dispatch',
+        'start',
+        '--title',
+        'Silent Exit Worker',
+        '--worktree',
+        'new',
+        '--branch',
+        'dispatch/silent',
+        '--spec',
+        'Forget to call done'
+      ],
+      dataDir,
+      { env: coordEnv }
+    );
+    const dspSilent = String(startSilent.data.dispatchId);
+    const workerSilent = String(startSilent.data.subtaskChatId);
+    await waitForCondition(() => fake.prompts.some((p) => p.env?.SIDERA_CHAT_ID === workerSilent));
+    const promptSilent = fake.prompts.find((p) => p.env?.SIDERA_CHAT_ID === workerSilent)!;
+    fake.resolveHeldSession(promptSilent.sessionId, 'completed');
+
+    await waitForCondition(() =>
+      fake.prompts.some(
+        (p) => p.env?.SIDERA_CHAT_ID === coordChat.chatId && p.input.includes(`ESCALATED · ${dspSilent}`)
+      )
+    );
+    const showSilent = await runCliJson(['dispatch', 'show', dspSilent], dataDir, { env: coordEnv });
+    expect(showSilent.data.status).toBe('escalated');
+    expect(showSilent.data.escalationReason).toBe('worker_exited_without_callback');
+
+    const silentWakeup = fake.prompts
+      .filter((p) => p.env?.SIDERA_CHAT_ID === coordChat.chatId)
+      .find((p) => p.input.includes(`ESCALATED · ${dspSilent}`))!;
+    expect(silentWakeup.input).toContain('worker_exited_without_callback');
+
+    // Coordinator resumes silent escalated worker via `dispatch send` -> fails cleanly -> escalates as worker_turn_failed
+    failNextPrompt.add(workerSilent);
+    const sendFollowup = await runCliJson(
+      ['dispatch', 'send', dspSilent, '--body', 'Retry carefully'],
+      dataDir,
+      { env: coordEnv }
+    );
+    expect(sendFollowup.code, sendFollowup.rawStderr).toBe(0);
+    await waitForCondition(() =>
+      fake.prompts.some(
+        (p) => p.env?.SIDERA_CHAT_ID === coordChat.chatId && p.input.includes('worker_turn_failed')
+      )
+    );
+    const showFailed = await runCliJson(['dispatch', 'show', dspSilent], dataDir, { env: coordEnv });
+    expect(showFailed.data.status).toBe('escalated');
+    expect(showFailed.data.escalationReason).toBe('worker_turn_failed');
+
+    // `dispatch read` projects recent turns cleanly
+    const readSilent = await runCliJson(['dispatch', 'read', dspSilent, '--turns', '5'], dataDir, {
+      env: coordEnv
+    });
+    expect(readSilent.code, readSilent.rawStderr).toBe(0);
+    expect((readSilent.data.turns as unknown[]).length).toBeGreaterThanOrEqual(2);
+
+    // 5. `dispatch stop` halts active worker and produces zero self-escalation wakeup
+    const startStopTarget = await runCliJson(
+      [
+        'dispatch',
+        'start',
+        '--title',
+        'Stopped Worker',
+        '--worktree',
+        'new',
+        '--branch',
+        'dispatch/stop-target',
+        '--spec',
+        'Hold forever until stopped'
+      ],
+      dataDir,
+      { env: coordEnv }
+    );
+    const dspStop = String(startStopTarget.data.dispatchId);
+    const workerStop = String(startStopTarget.data.subtaskChatId);
+    await waitForCondition(() => fake.prompts.some((p) => p.env?.SIDERA_CHAT_ID === workerStop));
+
+    const wakeupsBeforeStop = fake.prompts.filter(
+      (p) => p.env?.SIDERA_CHAT_ID === coordChat.chatId && p.input.includes('<sidera_dispatch_wakeup')
+    ).length;
+    const stopRes = await runCliJson(['dispatch', 'stop', dspStop], dataDir, { env: coordEnv });
+    expect(stopRes.code, stopRes.rawStderr).toBe(0);
+    await new Promise((r) => setTimeout(r, 250));
+    const wakeupsAfterStop = fake.prompts.filter(
+      (p) => p.env?.SIDERA_CHAT_ID === coordChat.chatId && p.input.includes('<sidera_dispatch_wakeup')
+    ).length;
+    expect(wakeupsAfterStop).toBe(wakeupsBeforeStop);
+    expect((await runCliJson(['dispatch', 'show', dspStop], dataDir, { env: coordEnv })).data.status).toBe('stopped');
+
+    // 6. Mode B Shared Runtime (`opencode`) dispatch + Service Restart persistence check
+    const startShared = await runCliJson(
+      [
+        'dispatch',
+        'start',
+        '--title',
+        'Mode B Persist Worker',
+        '--worktree',
+        'new',
+        '--branch',
+        'dispatch/shared-restart',
+        '--role',
+        opencodeRole.roleId,
+        '--spec',
+        'Verify Mode B shared lease and restart persistence'
+      ],
+      dataDir,
+      { env: coordEnv }
+    );
+    expect(startShared.code, startShared.rawStderr).toBe(0);
+    const dspShared = String(startShared.data.dispatchId);
+    const workerShared = String(startShared.data.subtaskChatId);
+    await waitForCondition(() =>
+      fake.prompts.some((p) => p.input.includes(`Dispatch ID: ${dspShared}`))
+    );
+    const promptShared1 = fake.prompts.find((p) =>
+      p.input.includes(`Dispatch ID: ${dspShared}`)
+    )!;
+    // Mode B invariant: shared daemon env omits SIDERA_CHAT_ID and uses SIDERA_SHARED_CALLER_DIR leases.
+    expect(promptShared1.env?.SIDERA_CHAT_ID).toBeUndefined();
+    const sharedDir1 = String(promptShared1.env!.SIDERA_SHARED_CALLER_DIR);
+    await waitForCondition(() =>
+      existsSync(path.join(sharedDir1, sharedLeaseFilename(promptShared1.sessionId)))
+    );
+    const leaseDoc1 = JSON.parse(
+      readFileSync(path.join(sharedDir1, sharedLeaseFilename(promptShared1.sessionId)), 'utf8')
+    ) as { chatId: string; dispatchId?: string; orchestrationDepth: number };
+    expect(leaseDoc1.chatId).toBe(workerShared);
+    expect(leaseDoc1.dispatchId).toBe(dspShared);
+    expect(leaseDoc1.orchestrationDepth).toBe(1);
+
+    // Complete Mode B worker via `dispatch done` under shared lease, then restart BEFORE quiet window!
+    const doneShared = await runCliJson(
+      ['dispatch', 'done', '--summary', 'Mode B completed before restart'],
+      dataDir,
+      {
+        env: {
+          PATH: process.env.PATH ?? '',
+          SIDERA_AGENT_MANAGED: '1',
+          SIDERA_URL: app1.cliAuth.baseUrl,
+          SIDERA_SHARED_CALLER_DIR: sharedDir1,
+          OPENCODE_SESSION_ID: promptShared1.sessionId
+        }
+      }
+    );
+    expect(doneShared.code, doneShared.rawStderr).toBe(0);
+    fake.resolveHeldSession(promptShared1.sessionId, 'completed');
+    await runCliJson(['chat', 'wait', '--chat', workerShared, '--timeout', '5'], dataDir);
+    await app1.close();
+    openApps.pop();
+    app1 = undefined;
+
+    const app2 = await createSideraApp({
+      dataDir,
+      runtimeOarAdapter: fake.adapter,
+      runtimePollIntervalMs: 20,
+      chatPollIntervalMs: 20,
+      dispatchQuietWindowMs: 120,
+      catalogSecretStore: {
+        putNew: async () => undefined,
+        replaceOwned: async () => undefined,
+        read: async () => 'unused',
+        deleteOwned: async () => undefined
+      }
+    });
+    openApps.push(app2);
+    await app2.app.listen({ host: '127.0.0.1', port: 0 });
+
+    // Confirm persisted dispatches, pending_wakeup recovery, and orchestration metadata survive restart!
+    expect(app2.cliAuth.getChatOrchestrationDepth(workerShared)).toBe(1);
+    expect(app2.cliAuth.getChatDispatchId(workerShared)).toBe(dspShared);
+    await waitForCondition(() =>
+      fake.prompts.some(
+        (p) =>
+          p.env?.SIDERA_CHAT_ID === coordChat.chatId &&
+          p.input.includes(`DONE · ${dspShared}`)
+      )
+    );
+
+    const listedAfterRestart = await runCliJson(['dispatch', 'list', '--status', 'done'], dataDir);
+    expect(listedAfterRestart.code, listedAfterRestart.rawStderr).toBe(0);
+    const doneRows = listedAfterRestart.data as unknown as Array<{ dispatchId: string; status: string }>;
+    expect(doneRows.some((d) => d.dispatchId === dspA && d.status === 'done')).toBe(true);
+    expect(doneRows.every((d) => d.status === 'done')).toBe(true);
+
+    // Worker cannot remove parent's or sibling's managed worktree
+    const workerRmDeny = await runCliJson(
+      ['worktree', 'rm', 'dispatch/alpha', '--repo', repoDir, '--force'],
+      dataDir,
+      {
+        env: {
+          ...process.env,
+          SIDERA_AGENT_MANAGED: '1',
+          SIDERA_URL: app2.cliAuth.baseUrl,
+          SIDERA_CALLER_TOKEN: app2.cliAuth.mintAgentSessionToken({
+            chatId: workerChatA,
+            roleId,
+            parentChatId: coordChat.chatId,
+            workspaceDirectory: worktreeA,
+            dispatchId: dspA,
+            orchestrationDepth: 1
+          }),
+          SIDERA_CHAT_ID: workerChatA
+        }
+      }
+    );
+    expect(workerRmDeny.code).toBe(1);
+    expect(workerRmDeny.error?.code).toBe('cli_caller_scope_denied');
+
+    // dispatch start --worktree <existingAbsPath> runs inside pre-created authorized worktree
+    const preCreatedRes = await runCliJson(
+      ['worktree', 'create', '--name', 'pre-existing-wt', '--branch', 'feat/pre-existing', '--repo', repoDir],
+      dataDir
+    );
+    expect(preCreatedRes.code, preCreatedRes.rawStderr).toBe(0);
+    const preCreatedPath = String(preCreatedRes.data.path);
+    const existingStart = await runCliJson(
+      [
+        'dispatch',
+        'start',
+        '--title',
+        'Existing WT Worker',
+        '--worktree',
+        preCreatedPath,
+        '--parent',
+        coordChat.chatId,
+        '--spec',
+        'Work inside existing worktree'
+      ],
+      dataDir
+    );
+    expect(existingStart.code, existingStart.rawStderr).toBe(0);
+    expect(existingStart.data.worktreePath).toBe(preCreatedPath);
+    expect(existingStart.data.branch).toBe('feat/pre-existing');
+
+    const allRestartList = await runCliJson(['dispatch', 'list'], dataDir);
+    expect(allRestartList.code, allRestartList.rawStderr).toBe(0);
+    expect((allRestartList.data as unknown as Array<{ dispatchId: string }>).some((d) => d.dispatchId === dspShared)).toBe(true);
+
+    // Trigger follow-up send after restart -> resumed worker STILL gets Mode B lease with dispatchId + depth=1!
+    const coordEnv2: NodeJS.ProcessEnv = {
+      ...process.env,
+      SIDERA_AGENT_MANAGED: '1',
+      SIDERA_URL: app2.cliAuth.baseUrl,
+      SIDERA_CALLER_TOKEN: app2.cliAuth.mintAgentSessionToken({
+        chatId: coordChat.chatId,
+        roleId,
+        workspaceDirectory: repoDir,
+        orchestrationDepth: 0
+      }),
+      SIDERA_CHAT_ID: coordChat.chatId
+    };
+    const restartSend = await runCliJson(
+      ['dispatch', 'send', dspShared, '--body', 'Confirm after daemon restart'],
+      dataDir,
+      { env: coordEnv2 }
+    );
+    expect(restartSend.code, restartSend.rawStderr).toBe(0);
+
+    await waitForCondition(() =>
+      fake.prompts.some((p) => p.input.includes('Confirm after daemon restart'))
+    );
+    const sharedDir2 = path.join(dataDir, 'caller-leases');
+    await waitForCondition(() =>
+      existsSync(path.join(sharedDir2, sharedLeaseFilename(promptShared1.sessionId)))
+    );
+    const leaseDoc2 = JSON.parse(
+      readFileSync(path.join(sharedDir2, sharedLeaseFilename(promptShared1.sessionId)), 'utf8')
+    ) as { dispatchId?: string; orchestrationDepth: number; token: string };
+    expect(leaseDoc2.dispatchId).toBe(dspShared);
+    expect(leaseDoc2.orchestrationDepth).toBe(1);
+
+    // Calling status under Mode B shared lease resolves caller.dispatchId & depth=1
+    const modeBStatus = await runCliJson(['status'], dataDir, {
+      env: {
+        PATH: process.env.PATH ?? '',
+        SIDERA_AGENT_MANAGED: '1',
+        SIDERA_URL: app2.cliAuth.baseUrl,
+        SIDERA_SHARED_CALLER_DIR: sharedDir2,
+        OPENCODE_SESSION_ID: promptShared1.sessionId
+      }
+    });
+    expect(modeBStatus.code, modeBStatus.rawStderr).toBe(0);
+    expect((modeBStatus.data.caller as { dispatchId: string; orchestrationDepth: number }).dispatchId).toBe(dspShared);
+    expect((modeBStatus.data.caller as { orchestrationDepth: number }).orchestrationDepth).toBe(1);
+  });
+
+  it('DispatchCoordinator enforces maxCoalesceWindowMs cap against continuous wakeup starvation', async () => {
+    const dataDir = temporaryDirectory('sidera-m2-cap-data-');
+    const db = openDatabase({
+      dataDir,
+      migrations: [{ module: 'server', migrations: SERVER_CLI_MIGRATIONS }]
+    });
+    const submittedTexts: string[] = [];
+    const parentId = randomUUID();
+    const w1 = randomUUID();
+    const w2 = randomUUID();
+    const w3 = randomUUID();
+    const fakeChat = {
+      service: {
+        read: async (id: string) => ({
+          chatId: id,
+          roleId: randomUUID(),
+          title: 'Coord',
+          status: 'active',
+          queuePaused: false,
+          settings: {},
+          revision: 1,
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString()
+        }),
+        submit: async (_chatId: string, input: { readonly text: string }) => {
+          submittedTexts.push(input.text);
+          return { inputId: randomUUID(), status: 'accepted' };
+        },
+        subscribeRecords: () => () => undefined
+      }
+    } as never;
+
+    let clockMs = 1_000_000;
+    const coordinator = new DispatchCoordinator({
+      db: db.db,
+      chat: fakeChat,
+      cliAuth: new CliAuthManager({ dataDir }),
+      uiEvents: new UiEventBus(),
+      quietWindowMs: 120,
+      maxCoalesceWindowMs: 200,
+      now: () => clockMs
+    });
+
+    try {
+      const insertRow = (dispatchId: string, workerId: string) => {
+        const ts = new Date(clockMs).toISOString();
+        db.db
+          .prepare(
+            `INSERT INTO server_cli_dispatches (
+              dispatch_id, parent_chat_id, worker_chat_id, title, spec,
+              worktree_path, branch, managed_worktree, status,
+              pending_wakeup, wakeup_seq, events_json, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, 'running', 0, 0, '[]', ?, ?)`
+          )
+          .run(dispatchId, parentId, workerId, dispatchId, 'spec', '/tmp/wt', dispatchId, ts, ts);
+      };
+      insertRow('dsp_cap_1', w1);
+      insertRow('dsp_cap_2', w2);
+      insertRow('dsp_cap_3', w3);
+
+      // Reset quiet window every 80ms; maxCoalesceWindowMs=200 forces flush by ~200ms rather than 120*3!
+      coordinator.markDone({ callerMode: 'agent_session', callerChatId: w1, summary: 'one' });
+      await new Promise((r) => setTimeout(r, 80));
+      clockMs += 80;
+      coordinator.markDone({ callerMode: 'agent_session', callerChatId: w2, summary: 'two' });
+      await new Promise((r) => setTimeout(r, 80));
+      clockMs += 80;
+      coordinator.markDone({ callerMode: 'agent_session', callerChatId: w3, summary: 'three' });
+
+      await waitForCondition(() => submittedTexts.length >= 1, 1_000, 15);
+      expect(submittedTexts[0]).toContain('dsp_cap_1');
+      expect(submittedTexts[0]).toContain('dsp_cap_2');
+      expect(submittedTexts[0]).toContain('dsp_cap_3');
+    } finally {
+      coordinator.close();
+      db.close();
+    }
+  });
+});

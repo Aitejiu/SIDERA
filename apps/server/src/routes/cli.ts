@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 
 import type { FastifyInstance, FastifyReply } from 'fastify';
 
@@ -26,9 +26,15 @@ import {
   type AuthenticatedCliCaller,
   type CliAuthManager
 } from '../cli/auth.js';
+import type { DispatchCoordinator } from '../cli/dispatch-coordinator.js';
 import { getBuiltinSkillGuide, listBuiltinSkillGuides } from '../cli/skills-guides.js';
 import { buildAgentContextPayload } from '../cli/specs.js';
 import type { UiEventBus } from '../cli/ui-events.js';
+import {
+  deriveWorktreeSlugFromBranch,
+  isValidWorktreeSlug,
+  type WorktreeManager
+} from '../cli/worktree-manager.js';
 import {
   createWorkspaceAuthorizedRoots,
   inspectChatWorkspace,
@@ -53,6 +59,8 @@ export interface RegisterCliRoutesOptions {
   readonly runtime: RuntimeModule;
   readonly catalog: CatalogModule;
   readonly chat: ChatModule;
+  readonly worktreeManager?: WorktreeManager;
+  readonly dispatchCoordinator?: DispatchCoordinator;
   readonly authorizedRootsNow?: () => WorkspaceAuthorizedRoots;
   readonly defaultWorkspaceDirectory: string;
   readonly startedAt: string;
@@ -377,8 +385,55 @@ export function registerCliRoutes(
   app: FastifyInstance,
   options: RegisterCliRoutesOptions
 ): void {
-  const { auth, uiEvents, runtime, catalog, chat, defaultWorkspaceDirectory, startedAt, version } =
-    options;
+  const {
+    auth,
+    uiEvents,
+    runtime,
+    catalog,
+    chat,
+    worktreeManager,
+    dispatchCoordinator,
+    defaultWorkspaceDirectory,
+    startedAt,
+    version
+  } = options;
+
+  const requireWorktreeManager = (): WorktreeManager => {
+    if (worktreeManager === undefined) {
+      throw new CliHttpError(503, 'worktree_unavailable', 'WorktreeManager is not available.');
+    }
+    return worktreeManager;
+  };
+
+  const requireDispatchCoordinator = (): DispatchCoordinator => {
+    if (dispatchCoordinator === undefined) {
+      throw new CliHttpError(
+        503,
+        'dispatch_unavailable',
+        'DispatchCoordinator is not available.'
+      );
+    }
+    return dispatchCoordinator;
+  };
+
+  const deriveDispatchSlugFromTitle = (title: string): string => {
+    const base = parseSlugFromName(title).slice(0, 48).replace(/-+$/g, '') || 'task';
+    const candidate = `${base}-${randomBytes(3).toString('hex')}`;
+    return isValidWorktreeSlug(candidate) ? candidate : `task-${randomBytes(4).toString('hex')}`;
+  };
+
+  const rollbackCreatedChat = async (chatId: string): Promise<void> => {
+    try {
+      const current = await chat.service.read(chatId);
+      const archived =
+        current.status === 'archived'
+          ? current
+          : await chat.service.archive(chatId, { expectedRevision: current.revision });
+      await chat.service.deleteArchived(chatId, { expectedRevision: archived.revision }).catch(() => undefined);
+    } catch {
+      // Best-effort rollback on failed spawn/dispatch creation.
+    }
+  };
   const authorizedRootsNow =
     options.authorizedRootsNow ??
     (() => createWorkspaceAuthorizedRoots({ defaultWorkspaceDirectory }));
@@ -440,6 +495,15 @@ export function registerCliRoutes(
         ? chats.length
         : chats.filter((c) => c.chatId === caller.chatId || c.parentChatId === caller.chatId).length;
 
+    const effectiveDispatchId =
+      caller.mode === 'agent_session'
+        ? (caller.dispatchId ?? auth.getChatDispatchId(caller.chatId) ?? null)
+        : null;
+    const effectiveOrchestrationDepth =
+      caller.mode === 'agent_session'
+        ? Math.max(caller.orchestrationDepth, auth.getChatOrchestrationDepth(caller.chatId))
+        : 0;
+
     return sendCliSuccess(reply, {
       ok: true,
       status: 'ok',
@@ -463,8 +527,8 @@ export function registerCliRoutes(
         directory,
         branch,
         permissionMode: caller.mode === 'agent_session' ? (permissionMode ?? null) : null,
-        dispatchId: caller.mode === 'agent_session' ? (caller.dispatchId ?? null) : null,
-        orchestrationDepth: caller.orchestrationDepth,
+        dispatchId: effectiveDispatchId,
+        orchestrationDepth: effectiveOrchestrationDepth,
         ...(caller.mode === 'agent_session' && caller.parentChatId !== undefined
           ? { parentChatId: caller.parentChatId }
           : {}),
@@ -477,17 +541,25 @@ export function registerCliRoutes(
         roles: roles.length,
         runtimes: runtimes.length
       },
-      domains: ['status', 'whoami', 'agent-context', 'skills', 'chat', 'studio', 'ui']
+      domains: ['status', 'whoami', 'agent-context', 'skills', 'chat', 'worktree', 'dispatch', 'studio', 'ui']
     });
   });
 
   app.get('/api/cli/agent-context', async (request, reply) => {
     const { caller, permissionMode } = await authorize(request, true);
+    const effectiveDispatchId =
+      caller.mode === 'agent_session'
+        ? (caller.dispatchId ?? auth.getChatDispatchId(caller.chatId) ?? null)
+        : null;
+    const effectiveOrchestrationDepth =
+      caller.mode === 'agent_session'
+        ? Math.max(caller.orchestrationDepth, auth.getChatOrchestrationDepth(caller.chatId))
+        : 0;
     const payload = buildAgentContextPayload({
       baseUrl: auth.baseUrl,
       caller: {
         mode: caller.mode,
-        orchestrationDepth: caller.orchestrationDepth,
+        orchestrationDepth: effectiveOrchestrationDepth,
         ...(caller.mode === 'agent_session'
           ? {
               chatId: caller.chatId,
@@ -496,7 +568,8 @@ export function registerCliRoutes(
               ...(caller.workspaceDirectory === undefined
                 ? {}
                 : { workspaceDirectory: caller.workspaceDirectory }),
-              ...(permissionMode === undefined ? {} : { permissionMode })
+              ...(permissionMode === undefined ? {} : { permissionMode }),
+              dispatchId: effectiveDispatchId
             }
           : {})
       }
@@ -686,7 +759,8 @@ export function registerCliRoutes(
     }
 
     if (caller.mode === 'agent_session') {
-      if (caller.orchestrationDepth >= 1) {
+      const callerDepth = Math.max(caller.orchestrationDepth, auth.getChatOrchestrationDepth(caller.chatId));
+      if (callerDepth >= 1) {
         throw new CliHttpError(
           403,
           'cli_orchestration_depth_exceeded',
@@ -733,9 +807,14 @@ export function registerCliRoutes(
     if (parentChatId !== undefined) {
       const parentDepth =
         caller.mode === 'agent_session'
-          ? caller.orchestrationDepth
+          ? Math.max(caller.orchestrationDepth, auth.getChatOrchestrationDepth(caller.chatId))
           : auth.getChatOrchestrationDepth(parentChatId);
-      auth.setChatOrchestrationDepth(current.chatId, parentDepth + 1);
+      const childDepth = parentDepth + 1;
+      if (dispatchCoordinator !== undefined) {
+        dispatchCoordinator.recordChatDepth(current.chatId, childDepth);
+      } else {
+        auth.setChatOrchestrationDepth(current.chatId, childDepth);
+      }
     }
 
     if (model !== undefined || thinking !== undefined) {
@@ -2006,5 +2085,670 @@ export function registerCliRoutes(
       ...(executionId === undefined ? {} : { executionId }),
       record
     });
+  });
+
+  // --- Managed Git Worktrees (`sidera worktree`) ---
+
+  app.get('/api/cli/worktrees', async (request, reply) => {
+    const { caller } = await authorize(request, true);
+    const mgr = requireWorktreeManager();
+    const query = request.query as { repo?: string; cwd?: string };
+    const result = await mgr.listWorktrees({
+      caller,
+      ...(typeof query.repo === 'string' ? { repo: query.repo } : {}),
+      ...(typeof query.cwd === 'string' ? { fallbackCwd: query.cwd } : {})
+    });
+    return sendCliSuccess(reply, result);
+  });
+
+  app.post('/api/cli/worktrees', async (request, reply) => {
+    const { caller } = await authorize(request, false);
+    const mgr = requireWorktreeManager();
+    const body = asObject(request.body);
+    const operationId = optionalUuid(body.operationId, 'operationId');
+    const cached = auth.lookupIdempotency(caller, 'worktree.create', operationId, body);
+    if (cached !== undefined) {
+      reply.code(cached.statusCode);
+      return cached.body;
+    }
+
+    const worktree = await mgr.createWorktree({
+      caller,
+      ...(typeof body.name === 'string' ? { name: body.name } : {}),
+      ...(typeof body.branch === 'string' ? { branch: body.branch } : {}),
+      ...(typeof body.base === 'string' ? { base: body.base } : {}),
+      ...(typeof body.repo === 'string' ? { repo: body.repo } : {}),
+      ...(typeof body.path === 'string' ? { targetPath: body.path } : {}),
+      ...(typeof body.cwd === 'string' ? { fallbackCwd: body.cwd } : {}),
+      defaultBranchPrefix: 'worktree'
+    });
+
+    const responseBody = { ok: true as const, data: worktree };
+    auth.saveIdempotency(caller, 'worktree.create', operationId, body, 201, responseBody);
+    reply.code(201);
+    return responseBody;
+  });
+
+  app.post('/api/cli/worktrees/spawn', async (request, reply) => {
+    const { caller } = await authorize(request, false);
+    const mgr = requireWorktreeManager();
+    const body = asObject(request.body);
+    const operationId = optionalUuid(body.operationId, 'operationId');
+    const cached = auth.lookupIdempotency(caller, 'worktree.spawn', operationId, body);
+    if (cached !== undefined) {
+      reply.code(cached.statusCode);
+      return cached.body;
+    }
+
+    // 1. Pre-flight depth, role & flag validation BEFORE creating any worktree on disk.
+    const callerDepth =
+      caller.mode === 'agent_session'
+        ? Math.max(caller.orchestrationDepth, auth.getChatOrchestrationDepth(caller.chatId))
+        : 0;
+    if (caller.mode === 'agent_session' && callerDepth >= 1) {
+      throw new CliHttpError(
+        403,
+        'cli_orchestration_depth_exceeded',
+        'Orchestration depth >= 1 cannot spawn nested worktree chats.'
+      );
+    }
+
+    const rawRole = typeof body.role === 'string' ? body.role.trim() : '';
+    if (rawRole === '') {
+      throw new CliHttpError(400, 'invalid_request', "'role' is required for worktree spawn.");
+    }
+    const role = await resolveRoleRef(catalog, rawRole, caller, chat.service);
+
+    if (body.permissionMode !== undefined && !isExecutionPermissionMode(body.permissionMode)) {
+      throw new CliHttpError(400, 'invalid_request', 'Invalid permissionMode.');
+    }
+    const model = parseModelSelection(body.model);
+    if (model === null) {
+      throw new CliHttpError(400, 'invalid_request', "'model' cannot be null when spawning.");
+    }
+    const thinking =
+      typeof body.thinking === 'string' && body.thinking.trim() !== ''
+        ? { variant: body.thinking.trim() }
+        : undefined;
+    const focus = body.focus === true;
+    const noParent = body.noParent === true;
+
+    const rawName = typeof body.name === 'string' ? body.name.trim() : '';
+    const rawBranch = typeof body.branch === 'string' ? body.branch.trim() : '';
+    const rawTitle = typeof body.title === 'string' ? body.title.trim() : '';
+    const effectiveSlug =
+      rawName ||
+      (rawBranch ? deriveWorktreeSlugFromBranch(rawBranch) : rawTitle ? deriveDispatchSlugFromTitle(rawTitle) : '');
+    if (effectiveSlug === '') {
+      throw new CliHttpError(
+        400,
+        'invalid_request',
+        'worktree spawn requires --name <slug> or --branch <branch>.'
+      );
+    }
+
+    // 2. Provision the isolated worktree (fail-closed, zero fallback).
+    const worktree = await mgr.createWorktree({
+      caller,
+      name: effectiveSlug,
+      ...(rawBranch !== '' ? { branch: rawBranch } : {}),
+      ...(typeof body.base === 'string' ? { base: body.base } : {}),
+      ...(typeof body.repo === 'string' ? { repo: body.repo } : {}),
+      ...(typeof body.path === 'string' ? { targetPath: body.path } : {}),
+      ...(typeof body.cwd === 'string' ? { fallbackCwd: body.cwd } : {}),
+      defaultBranchPrefix: 'worktree'
+    });
+
+    const parentChatId =
+      noParent ? undefined : caller.mode === 'agent_session' ? caller.chatId : undefined;
+    const childDepth = caller.mode === 'agent_session' ? callerDepth + 1 : 0;
+
+    let createdChat: ChatSummary | undefined;
+    let initialSubmission: unknown;
+    try {
+      createdChat = await chat.service.create({
+        roleId: role.roleId,
+        title: rawTitle || `${worktree.branch ?? effectiveSlug}`,
+        directory: worktree.path,
+        ...(parentChatId === undefined ? {} : { parentChatId }),
+        ...(body.permissionMode === undefined
+          ? {}
+          : { permissionMode: body.permissionMode as ExecutionPermissionMode })
+      });
+
+      if (childDepth > 0) {
+        if (dispatchCoordinator !== undefined) {
+          dispatchCoordinator.recordChatDepth(createdChat.chatId, childDepth);
+        } else {
+          auth.setChatOrchestrationDepth(createdChat.chatId, childDepth);
+        }
+      }
+
+      if (model !== undefined || thinking !== undefined) {
+        createdChat = await chat.service.updateSettings(createdChat.chatId, {
+          expectedRevision: createdChat.revision,
+          ...(model === undefined ? {} : { model }),
+          ...(thinking === undefined ? {} : { thinking })
+        });
+      }
+
+      if (typeof body.prompt === 'string' && body.prompt.trim() !== '') {
+        const promptInputId =
+          operationId !== undefined
+            ? deterministicUuid(operationId, 'worktree-spawn-prompt')
+            : randomUUID();
+        initialSubmission = await chat.service.submit(createdChat.chatId, {
+          inputId: promptInputId,
+          kind: 'message',
+          text: body.prompt
+        });
+        createdChat = await chat.service.read(createdChat.chatId);
+      }
+    } catch (error) {
+      if (createdChat !== undefined) {
+        await rollbackCreatedChat(createdChat.chatId);
+      }
+      await mgr.rollbackCreatedWorktree(worktree.repoRoot, worktree.path);
+      throw error;
+    }
+
+    uiEvents.publish({
+      type: 'chats.changed',
+      chatId: createdChat.chatId,
+      reason: 'worktree_spawned'
+    });
+    if (focus) {
+      await chat.service.appendUiCommand(createdChat.chatId, { action: 'focus_chat' });
+      uiEvents.publish({ type: 'ui.open_chat', chatId: createdChat.chatId, focus: true });
+    }
+
+    const responseData = {
+      chat: createdChat,
+      chatId: createdChat.chatId,
+      worktree,
+      focus,
+      parentChatId: parentChatId ?? null,
+      orchestrationDepth: childDepth,
+      ...(initialSubmission === undefined ? {} : { initialSubmission })
+    };
+    const responseBody = { ok: true as const, data: responseData };
+    auth.saveIdempotency(caller, 'worktree.spawn', operationId, body, 201, responseBody);
+    reply.code(201);
+    return responseBody;
+  });
+
+  app.post('/api/cli/worktrees/remove', async (request, reply) => {
+    const { caller } = await authorize(request, false);
+    const mgr = requireWorktreeManager();
+    const body = asObject(request.body);
+    const target = typeof body.target === 'string' ? body.target.trim() : '';
+    if (target === '') {
+      throw new CliHttpError(400, 'invalid_request', "'target' is required.");
+    }
+
+    const result = await mgr.removeWorktree({
+      caller,
+      target,
+      ...(typeof body.repo === 'string' ? { repo: body.repo } : {}),
+      ...(typeof body.cwd === 'string' ? { fallbackCwd: body.cwd } : {}),
+      archiveChats: body.archiveChats === true,
+      force: body.force === true,
+      hasDispatchForWorktree: (parentChatId, wtPath) =>
+        dispatchCoordinator?.hasDispatchForWorktree(parentChatId, wtPath) ?? false
+    });
+
+    for (const archivedId of result.archivedChatIds) {
+      uiEvents.publish({ type: 'chats.changed', chatId: archivedId, reason: 'worktree_removed' });
+    }
+    return sendCliSuccess(reply, result);
+  });
+
+  // --- Supervised Subtask Dispatches (`sidera dispatch`) ---
+
+  app.get('/api/cli/dispatches', async (request, reply) => {
+    const { caller } = await authorize(request, true);
+    const coordinator = requireDispatchCoordinator();
+    const q = request.query as { chatId?: string; status?: string };
+    const status = q.status?.trim();
+    if (
+      status !== undefined &&
+      status !== '' &&
+      !['running', 'waiting_answer', 'done', 'escalated', 'stopped'].includes(status)
+    ) {
+      throw new CliHttpError(
+        400,
+        'invalid_request',
+        "'status' must be running | waiting_answer | done | escalated | stopped."
+      );
+    }
+
+    if (caller.mode === 'agent_session') {
+      const requestedChatId = optionalUuid(q.chatId, 'chatId');
+      if (requestedChatId !== undefined && requestedChatId !== caller.chatId) {
+        await auth.assertChatScope(caller, requestedChatId);
+        return sendCliSuccess(
+          reply,
+          coordinator.listDispatches({
+            visibleToChatId: requestedChatId,
+            ...(status ? { status } : {})
+          })
+        );
+      }
+      return sendCliSuccess(
+        reply,
+        coordinator.listDispatches({
+          visibleToChatId: caller.chatId,
+          ...(status ? { status } : {})
+        })
+      );
+    }
+
+    const filterChatId = optionalUuid(q.chatId, 'chatId');
+    return sendCliSuccess(
+      reply,
+      coordinator.listDispatches({
+        ...(filterChatId === undefined ? {} : { parentChatId: filterChatId }),
+        ...(status ? { status } : {})
+      })
+    );
+  });
+
+  app.post('/api/cli/dispatches', async (request, reply) => {
+    const { caller } = await authorize(request, false);
+    const mgr = requireWorktreeManager();
+    const coordinator = requireDispatchCoordinator();
+    const body = asObject(request.body);
+    const operationId = optionalUuid(body.operationId, 'operationId');
+    const cached = auth.lookupIdempotency(caller, 'dispatch.start', operationId, body);
+    if (cached !== undefined) {
+      reply.code(cached.statusCode);
+      return cached.body;
+    }
+
+    const callerDepth =
+      caller.mode === 'agent_session'
+        ? Math.max(caller.orchestrationDepth, auth.getChatOrchestrationDepth(caller.chatId))
+        : 0;
+    if (caller.mode === 'agent_session' && callerDepth >= 1) {
+      throw new CliHttpError(
+        403,
+        'cli_orchestration_depth_exceeded',
+        'Orchestration depth >= 1 cannot start nested dispatches.'
+      );
+    }
+
+    let parentChatId: string;
+    if (caller.mode === 'agent_session') {
+      if (body.parentChatId !== undefined) {
+        const rawParent = typeof body.parentChatId === 'string' ? body.parentChatId.trim() : '';
+        const resolved =
+          rawParent === 'current' || rawParent === 'self'
+            ? caller.chatId
+            : requiredUuid(rawParent, 'parentChatId');
+        if (resolved !== caller.chatId) {
+          throw new CliHttpError(
+            403,
+            'cli_caller_scope_denied',
+            'agent_session may only start dispatches under its own caller.chatId.'
+          );
+        }
+      }
+      parentChatId = caller.chatId;
+    } else {
+      parentChatId = requiredUuid(body.parentChatId, 'parentChatId');
+    }
+
+    let parentChat: ChatSummary;
+    try {
+      parentChat = await chat.service.read(parentChatId);
+    } catch {
+      throw new CliHttpError(404, 'chat_not_found', `Parent chat '${parentChatId}' was not found.`);
+    }
+    if (parentChat.status === 'archived') {
+      throw new CliHttpError(409, 'chat_archived', 'Cannot dispatch from an archived parent chat.');
+    }
+    if (auth.getChatOrchestrationDepth(parentChatId) >= 1) {
+      throw new CliHttpError(
+        403,
+        'cli_orchestration_depth_exceeded',
+        'Parent chat is already at orchestrationDepth >= 1 and cannot dispatch workers.'
+      );
+    }
+
+    const title = typeof body.title === 'string' ? body.title.trim() : '';
+    if (title === '') {
+      throw new CliHttpError(400, 'invalid_request', "'title' is required for dispatch start.");
+    }
+    const spec = typeof body.spec === 'string' ? body.spec : '';
+    if (spec.trim() === '') {
+      throw new CliHttpError(400, 'invalid_request', "'spec' must be non-empty for dispatch start.");
+    }
+    if (body.permissionMode !== undefined && !isExecutionPermissionMode(body.permissionMode)) {
+      throw new CliHttpError(400, 'invalid_request', 'Invalid permissionMode.');
+    }
+    const model = parseModelSelection(body.model);
+    if (model === null) {
+      throw new CliHttpError(400, 'invalid_request', "'model' cannot be null on dispatch start.");
+    }
+    const thinking =
+      typeof body.thinking === 'string' && body.thinking.trim() !== ''
+        ? { variant: body.thinking.trim() }
+        : undefined;
+
+    const rawRole = typeof body.role === 'string' && body.role.trim() !== '' ? body.role.trim() : undefined;
+    const role =
+      rawRole !== undefined
+        ? await resolveRoleRef(catalog, rawRole, caller, chat.service)
+        : await resolveRoleRef(catalog, parentChat.roleId, caller, chat.service);
+
+    const worktreeArg =
+      typeof body.worktree === 'string' && body.worktree.trim() !== ''
+        ? body.worktree.trim()
+        : 'new';
+
+    let worktreePath: string;
+    let repoRoot: string | undefined;
+    let branch: string | null = null;
+    let managedWorktree = false;
+    let createdNewWorktree = false;
+
+    if (worktreeArg === 'new') {
+      const slug =
+        (typeof body.name === 'string' && body.name.trim() !== '' ? body.name.trim() : '') ||
+        (typeof body.branch === 'string' && body.branch.trim() !== ''
+          ? deriveWorktreeSlugFromBranch(body.branch)
+          : deriveDispatchSlugFromTitle(title));
+      const repoSource =
+        typeof body.repo === 'string'
+          ? body.repo
+          : parentChat.directory;
+      const createdWt = await mgr.createWorktree({
+        caller,
+        name: slug,
+        ...(typeof body.branch === 'string' && body.branch.trim() !== ''
+          ? { branch: body.branch.trim() }
+          : {}),
+        ...(typeof body.base === 'string' ? { base: body.base } : {}),
+        ...(repoSource !== undefined ? { repo: repoSource } : {}),
+        ...(typeof body.cwd === 'string' ? { fallbackCwd: body.cwd } : {}),
+        defaultBranchPrefix: 'dispatch'
+      });
+      worktreePath = createdWt.path;
+      repoRoot = createdWt.repoRoot;
+      branch = createdWt.branch;
+      managedWorktree = true;
+      createdNewWorktree = true;
+    } else {
+      const inspected = await mgr.inspectExistingWorkspaceForDispatch(worktreeArg);
+      worktreePath = inspected.worktreePath;
+      repoRoot = inspected.repoRoot;
+      branch = inspected.branch;
+      managedWorktree = inspected.isManaged;
+    }
+
+    let workerChat: ChatSummary | undefined;
+    try {
+      workerChat = await chat.service.create({
+        roleId: role.roleId,
+        title,
+        directory: worktreePath,
+        parentChatId,
+        ...(body.permissionMode === undefined
+          ? {}
+          : { permissionMode: body.permissionMode as ExecutionPermissionMode })
+      });
+
+      if (model !== undefined || thinking !== undefined) {
+        workerChat = await chat.service.updateSettings(workerChat.chatId, {
+          expectedRevision: workerChat.revision,
+          ...(model === undefined ? {} : { model }),
+          ...(thinking === undefined ? {} : { thinking })
+        });
+      }
+
+      const dispatch = await coordinator.startDispatch({
+        parentChatId,
+        workerChatId: workerChat.chatId,
+        title,
+        spec,
+        ...(repoRoot === undefined ? {} : { repoRoot }),
+        worktreePath,
+        branch,
+        managedWorktree,
+        ...(operationId === undefined ? {} : { operationId })
+      });
+
+      const responseData = {
+        ...dispatch,
+        roleId: role.roleId
+      };
+      const responseBody = { ok: true as const, data: responseData };
+      auth.saveIdempotency(caller, 'dispatch.start', operationId, body, 201, responseBody);
+      reply.code(201);
+      return responseBody;
+    } catch (error) {
+      if (workerChat !== undefined) {
+        await rollbackCreatedChat(workerChat.chatId);
+      }
+      if (createdNewWorktree && repoRoot !== undefined) {
+        await mgr.rollbackCreatedWorktree(repoRoot, worktreePath);
+      }
+      throw error;
+    }
+  });
+
+  app.post('/api/cli/dispatches/done', async (request, reply) => {
+    const { caller } = await authorize(request, false);
+    const coordinator = requireDispatchCoordinator();
+    const body = asObject(request.body);
+    const summary = typeof body.summary === 'string' ? body.summary.trim() : '';
+    if (summary === '') {
+      throw new CliHttpError(400, 'invalid_request', "'summary' must be a non-empty string.");
+    }
+    const callerDispatchId =
+      caller.mode === 'agent_session'
+        ? (caller.dispatchId ?? auth.getChatDispatchId(caller.chatId))
+        : undefined;
+    const dispatch = coordinator.markDone({
+      callerMode: caller.mode,
+      ...(caller.mode === 'agent_session' ? { callerChatId: caller.chatId } : {}),
+      ...(callerDispatchId === undefined ? {} : { callerDispatchId }),
+      ...(typeof body.dispatchId === 'string' ? { dispatchId: body.dispatchId } : {}),
+      summary,
+      ...(typeof body.reportFile === 'string' ? { reportFile: body.reportFile } : {})
+    });
+    return sendCliSuccess(reply, dispatch);
+  });
+
+  app.post('/api/cli/dispatches/ask', async (request, reply) => {
+    const { caller } = await authorize(request, false);
+    const coordinator = requireDispatchCoordinator();
+    const body = asObject(request.body);
+    const question = typeof body.question === 'string' ? body.question.trim() : '';
+    if (question === '') {
+      throw new CliHttpError(400, 'invalid_request', "'question' must be a non-empty string.");
+    }
+    const callerDispatchId =
+      caller.mode === 'agent_session'
+        ? (caller.dispatchId ?? auth.getChatDispatchId(caller.chatId))
+        : undefined;
+    const result = coordinator.markAsk({
+      callerMode: caller.mode,
+      ...(caller.mode === 'agent_session' ? { callerChatId: caller.chatId } : {}),
+      ...(callerDispatchId === undefined ? {} : { callerDispatchId }),
+      ...(typeof body.dispatchId === 'string' ? { dispatchId: body.dispatchId } : {}),
+      question
+    });
+    return sendCliSuccess(reply, {
+      ...result.dispatch,
+      questionId: result.questionId,
+      question
+    });
+  });
+
+  app.post('/api/cli/dispatches/reply', async (request, reply) => {
+    const { caller } = await authorize(request, false);
+    const coordinator = requireDispatchCoordinator();
+    const body = asObject(request.body);
+    const operationId = optionalUuid(body.operationId, 'operationId');
+    const cached = auth.lookupIdempotency(caller, 'dispatch.reply', operationId, body);
+    if (cached !== undefined) {
+      reply.code(cached.statusCode);
+      return cached.body;
+    }
+
+    const questionId =
+      typeof body.id === 'string' && body.id.trim() !== ''
+        ? body.id.trim()
+        : typeof body.questionId === 'string'
+          ? body.questionId.trim()
+          : '';
+    if (questionId === '') {
+      throw new CliHttpError(400, 'invalid_request', "'id' (questionId) is required.");
+    }
+    const answerText = typeof body.body === 'string' ? body.body : '';
+    if (answerText.trim() === '') {
+      throw new CliHttpError(400, 'invalid_request', "'body' must be a non-empty string.");
+    }
+
+    const result = await coordinator.replyToQuestion({
+      callerMode: caller.mode,
+      ...(caller.mode === 'agent_session' ? { callerChatId: caller.chatId } : {}),
+      questionId,
+      body: answerText,
+      ...(operationId === undefined ? {} : { operationId })
+    });
+    const responseBody = { ok: true as const, data: result };
+    auth.saveIdempotency(caller, 'dispatch.reply', operationId, body, 200, responseBody);
+    return responseBody;
+  });
+
+  app.get('/api/cli/dispatches/:dispatchId', async (request, reply) => {
+    const { caller } = await authorize(request, true);
+    const coordinator = requireDispatchCoordinator();
+    const dispatchId = decodeURIComponent(
+      String((request.params as { dispatchId: string }).dispatchId)
+    ).trim();
+    const dispatch = coordinator.getDispatch(dispatchId);
+    if (dispatch === undefined) {
+      throw new CliHttpError(404, 'dispatch_not_found', `Dispatch '${dispatchId}' was not found.`);
+    }
+    if (
+      caller.mode === 'agent_session' &&
+      dispatch.parentChatId !== caller.chatId &&
+      dispatch.workerChatId !== caller.chatId
+    ) {
+      throw new CliHttpError(
+        403,
+        'cli_caller_scope_denied',
+        'Caller cannot inspect dispatches outside its own coordinator or worker session.'
+      );
+    }
+
+    let workerChat: ChatSummary | null = null;
+    try {
+      workerChat = await chat.service.read(dispatch.workerChatId);
+    } catch {
+      workerChat = null;
+    }
+    return sendCliSuccess(reply, { ...dispatch, workerChat });
+  });
+
+  app.get('/api/cli/dispatches/:dispatchId/read', async (request, reply) => {
+    const { caller } = await authorize(request, true);
+    const coordinator = requireDispatchCoordinator();
+    const dispatchId = decodeURIComponent(
+      String((request.params as { dispatchId: string }).dispatchId)
+    ).trim();
+    const dispatch = coordinator.getDispatch(dispatchId);
+    if (dispatch === undefined) {
+      throw new CliHttpError(404, 'dispatch_not_found', `Dispatch '${dispatchId}' was not found.`);
+    }
+    if (
+      caller.mode === 'agent_session' &&
+      dispatch.parentChatId !== caller.chatId &&
+      dispatch.workerChatId !== caller.chatId
+    ) {
+      throw new CliHttpError(
+        403,
+        'cli_caller_scope_denied',
+        'Caller cannot read dispatches outside its own coordinator or worker session.'
+      );
+    }
+
+    const rawTurns = (request.query as { turns?: string }).turns;
+    const maxTurns = rawTurns === undefined ? 10 : Number(rawTurns);
+    if (!Number.isInteger(maxTurns) || maxTurns < 1 || maxTurns > 200) {
+      throw new CliHttpError(400, 'invalid_request', "'turns' must be an integer between 1 and 200.");
+    }
+    const [summary, inputs, records] = await Promise.all([
+      chat.service.read(dispatch.workerChatId),
+      chat.service.inputs(dispatch.workerChatId, { limit: Math.max(100, maxTurns * 4) }),
+      readAllChatRecords(chat.service, dispatch.workerChatId)
+    ]);
+    const turns = projectChatTurns(inputs, records).slice(-maxTurns);
+    return sendCliSuccess(reply, {
+      dispatch,
+      chat: summary,
+      todoSummary: summary.todoSummary ?? null,
+      turns
+    });
+  });
+
+  app.post('/api/cli/dispatches/:dispatchId/send', async (request, reply) => {
+    const { caller } = await authorize(request, false);
+    const coordinator = requireDispatchCoordinator();
+    const dispatchId = decodeURIComponent(
+      String((request.params as { dispatchId: string }).dispatchId)
+    ).trim();
+    const body = asObject(request.body);
+    const operationId = optionalUuid(body.operationId, 'operationId');
+    const cached = auth.lookupIdempotency(caller, `dispatch.send:${dispatchId}`, operationId, body);
+    if (cached !== undefined) {
+      reply.code(cached.statusCode);
+      return cached.body;
+    }
+
+    const messageBody = typeof body.body === 'string' ? body.body : '';
+    if (messageBody.trim() === '') {
+      throw new CliHttpError(400, 'invalid_request', "'body' must be a non-empty string.");
+    }
+
+    const result = await coordinator.sendToWorker({
+      callerMode: caller.mode,
+      ...(caller.mode === 'agent_session' ? { callerChatId: caller.chatId } : {}),
+      dispatchId,
+      body: messageBody,
+      interrupt: body.interrupt === true,
+      ...(operationId === undefined ? {} : { operationId })
+    });
+    const responseBody = { ok: true as const, data: result };
+    auth.saveIdempotency(caller, `dispatch.send:${dispatchId}`, operationId, body, 200, responseBody);
+    return responseBody;
+  });
+
+  app.post('/api/cli/dispatches/:dispatchId/stop', async (request, reply) => {
+    const { caller } = await authorize(request, false);
+    const coordinator = requireDispatchCoordinator();
+    const dispatchId = decodeURIComponent(
+      String((request.params as { dispatchId: string }).dispatchId)
+    ).trim();
+    const body = request.body === undefined ? {} : asObject(request.body);
+    const operationId = optionalUuid(body.operationId, 'operationId');
+    const cached = auth.lookupIdempotency(caller, `dispatch.stop:${dispatchId}`, operationId, body);
+    if (cached !== undefined) {
+      reply.code(cached.statusCode);
+      return cached.body;
+    }
+
+    const result = await coordinator.stopDispatch({
+      callerMode: caller.mode,
+      ...(caller.mode === 'agent_session' ? { callerChatId: caller.chatId } : {}),
+      dispatchId,
+      ...(operationId === undefined ? {} : { operationId })
+    });
+    const responseBody = { ok: true as const, data: result };
+    auth.saveIdempotency(caller, `dispatch.stop:${dispatchId}`, operationId, body, 200, responseBody);
+    return responseBody;
   });
 }

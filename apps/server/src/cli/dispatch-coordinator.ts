@@ -1,0 +1,1264 @@
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { closeSync, existsSync, lstatSync, openSync, readSync, realpathSync } from 'node:fs';
+import path from 'node:path';
+
+import type Database from 'better-sqlite3';
+
+import type { ChatInputView, ChatModule, ChatSummary } from '@sidera/chat';
+
+import type { ModuleMigration } from '../storage/database.js';
+import { CliHttpError, type CliAuthManager } from './auth.js';
+import type { UiEventBus } from './ui-events.js';
+
+export const SERVER_CLI_MIGRATIONS: readonly ModuleMigration[] = [
+  {
+    id: '0001-cli-dispatches',
+    statements: [
+      `CREATE TABLE IF NOT EXISTS server_cli_dispatches (
+        dispatch_id TEXT PRIMARY KEY,
+        parent_chat_id TEXT NOT NULL,
+        worker_chat_id TEXT NOT NULL UNIQUE,
+        title TEXT NOT NULL,
+        spec TEXT NOT NULL,
+        repo_root TEXT,
+        worktree_path TEXT NOT NULL,
+        branch TEXT,
+        managed_worktree INTEGER NOT NULL DEFAULT 0,
+        status TEXT NOT NULL,
+        summary TEXT,
+        report_path TEXT,
+        pending_question_id TEXT UNIQUE,
+        pending_question TEXT,
+        escalation_reason TEXT,
+        active_input_id TEXT,
+        pending_wakeup INTEGER NOT NULL DEFAULT 0,
+        last_event_kind TEXT,
+        wakeup_seq INTEGER NOT NULL DEFAULT 0,
+        events_json TEXT NOT NULL DEFAULT '[]',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );`,
+      `CREATE INDEX IF NOT EXISTS idx_server_cli_dispatches_parent
+        ON server_cli_dispatches (parent_chat_id, updated_at DESC);`,
+      `CREATE INDEX IF NOT EXISTS idx_server_cli_dispatches_worker
+        ON server_cli_dispatches (worker_chat_id);`,
+      `CREATE INDEX IF NOT EXISTS idx_server_cli_dispatches_question
+        ON server_cli_dispatches (pending_question_id);`,
+      `CREATE TABLE IF NOT EXISTS server_cli_chat_depths (
+        chat_id TEXT PRIMARY KEY,
+        orchestration_depth INTEGER NOT NULL,
+        dispatch_id TEXT,
+        created_at TEXT NOT NULL
+      );`
+    ]
+  }
+];
+
+export type DispatchStatus = 'running' | 'waiting_answer' | 'done' | 'escalated' | 'stopped';
+
+export interface DispatchEventEntry {
+  readonly kind: string;
+  readonly at: string;
+  readonly summary?: string;
+  readonly reportPath?: string;
+  readonly questionId?: string;
+  readonly question?: string;
+  readonly reply?: string;
+  readonly body?: string;
+  readonly escalationReason?: string;
+  readonly inputId?: string;
+}
+
+export interface DispatchRecord {
+  readonly dispatchId: string;
+  readonly parentChatId: string;
+  readonly workerChatId: string;
+  readonly subtaskChatId: string;
+  readonly title: string;
+  readonly spec: string;
+  readonly repoRoot: string | null;
+  readonly worktreePath: string;
+  readonly branch: string | null;
+  readonly managedWorktree: boolean;
+  readonly status: DispatchStatus;
+  readonly summary: string | null;
+  readonly reportPath: string | null;
+  readonly pendingQuestionId: string | null;
+  readonly pendingQuestion: string | null;
+  readonly escalationReason: string | null;
+  readonly activeInputId: string | null;
+  readonly pendingWakeup: boolean;
+  readonly lastEventKind: string | null;
+  readonly wakeupSeq: number;
+  readonly events: readonly DispatchEventEntry[];
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+interface SqliteDispatchRow {
+  readonly dispatch_id: string;
+  readonly parent_chat_id: string;
+  readonly worker_chat_id: string;
+  readonly title: string;
+  readonly spec: string;
+  readonly repo_root: string | null;
+  readonly worktree_path: string;
+  readonly branch: string | null;
+  readonly managed_worktree: number;
+  readonly status: string;
+  readonly summary: string | null;
+  readonly report_path: string | null;
+  readonly pending_question_id: string | null;
+  readonly pending_question: string | null;
+  readonly escalation_reason: string | null;
+  readonly active_input_id: string | null;
+  readonly pending_wakeup: number;
+  readonly last_event_kind: string | null;
+  readonly wakeup_seq: number;
+  readonly events_json: string;
+  readonly created_at: string;
+  readonly updated_at: string;
+}
+
+interface SqliteChatDepthRow {
+  readonly chat_id: string;
+  readonly orchestration_depth: number;
+  readonly dispatch_id: string | null;
+}
+
+const ACTIVE_INPUT_STATUSES = new Set(['pending', 'preparing', 'accepted', 'running', 'waiting']);
+const TERMINAL_INPUT_STATUSES = new Set(['succeeded', 'failed', 'interrupted', 'rejected', 'withdrawn']);
+
+function isWithinDirectory(root: string, candidate: string): boolean {
+  const rel = path.relative(root, candidate);
+  return rel === '' || (!rel.startsWith(`..${path.sep}`) && rel !== '..' && !path.isAbsolute(rel));
+}
+
+function deterministicUuid(seed: string, purpose: string): string {
+  const bytes = createHash('sha256').update(`${purpose}:${seed}`, 'utf8').digest().subarray(0, 16);
+  bytes[6] = (bytes[6]! & 0x0f) | 0x40;
+  bytes[8] = (bytes[8]! & 0x3f) | 0x80;
+  const hex = bytes.toString('hex');
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
+}
+
+function isChatSettled(summary: ChatSummary, inputs: readonly ChatInputView[]): boolean {
+  if (summary.currentInputId !== undefined || summary.currentExecutionId !== undefined) {
+    return false;
+  }
+  for (const input of inputs) {
+    if (ACTIVE_INPUT_STATUSES.has(input.status)) return false;
+  }
+  return true;
+}
+
+function parseEventsJson(raw: string): readonly DispatchEventEntry[] {
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    return Array.isArray(parsed) ? (parsed as DispatchEventEntry[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+function mapDispatchRow(row: SqliteDispatchRow): DispatchRecord {
+  return {
+    dispatchId: row.dispatch_id,
+    parentChatId: row.parent_chat_id,
+    workerChatId: row.worker_chat_id,
+    subtaskChatId: row.worker_chat_id,
+    title: row.title,
+    spec: row.spec,
+    repoRoot: row.repo_root,
+    worktreePath: row.worktree_path,
+    branch: row.branch,
+    managedWorktree: row.managed_worktree === 1,
+    status: row.status as DispatchStatus,
+    summary: row.summary,
+    reportPath: row.report_path,
+    pendingQuestionId: row.pending_question_id,
+    pendingQuestion: row.pending_question,
+    escalationReason: row.escalation_reason,
+    activeInputId: row.active_input_id,
+    pendingWakeup: row.pending_wakeup === 1,
+    lastEventKind: row.last_event_kind,
+    wakeupSeq: row.wakeup_seq,
+    events: parseEventsJson(row.events_json),
+    createdAt: row.created_at,
+    updatedAt: row.updated_at
+  };
+}
+
+export function buildWorkerPreamble(input: {
+  readonly dispatchId: string;
+  readonly title: string;
+  readonly worktreePath: string;
+  readonly branch: string | null;
+  readonly spec: string;
+}): string {
+  const branchText = input.branch ?? 'detached';
+  return [
+    '[SIDERA Supervised Subtask Dispatch]',
+    `- Dispatch ID: ${input.dispatchId}`,
+    `- Title: ${input.title}`,
+    `- Workspace: ${input.worktreePath} (branch: ${branchText})`,
+    '- CLI Executable: "$SIDERA_CLI" (already authenticated for this worker session)',
+    '',
+    'Execution Contract:',
+    '1. Work strictly inside your assigned workspace directory above. Do NOT spawn sub-agents or worktrees.',
+    '2. When your assigned task is complete and verified, run:',
+    '   "$SIDERA_CLI" dispatch done --summary "<concise result & verification summary>" [--report-file <path>] --json',
+    '   and then end your turn immediately.',
+    '3. If you hit a genuine blocker or need a decision from the coordinator, run:',
+    '   "$SIDERA_CLI" dispatch ask --question "<specific question & options>" --json',
+    '   and then end your turn immediately (do NOT poll or sleep; the coordinator\'s reply will wake your session automatically).',
+    '',
+    '---',
+    '## Task Specification',
+    '',
+    input.spec
+  ].join('\n');
+}
+
+function resolveSafeReportFile(worktreePath: string, rawReportFile: string): {
+  readonly canonicalPath: string;
+  readonly excerpt?: string;
+} {
+  const trimmed = rawReportFile.trim();
+  if (trimmed === '' || /[\0\r\n]/.test(trimmed)) {
+    throw new CliHttpError(400, 'invalid_request', "'reportFile' must be a valid relative or workspace path.");
+  }
+  let realWorktree: string;
+  try {
+    realWorktree = realpathSync(worktreePath);
+  } catch {
+    throw new CliHttpError(400, 'invalid_request', 'Worker worktree directory no longer exists.');
+  }
+  const candidate = path.isAbsolute(trimmed)
+    ? path.resolve(trimmed)
+    : path.resolve(realWorktree, trimmed);
+  if (!existsSync(candidate)) {
+    throw new CliHttpError(400, 'invalid_request', `Report file '${trimmed}' does not exist.`);
+  }
+  const lstat = lstatSync(candidate);
+  if (lstat.isSymbolicLink() || !lstat.isFile()) {
+    throw new CliHttpError(
+      403,
+      'workspace_symlink_refused',
+      'Report file must be a regular non-symlink file inside the worker worktree.'
+    );
+  }
+  const canonicalPath = realpathSync(candidate);
+  if (!isWithinDirectory(realWorktree, canonicalPath)) {
+    throw new CliHttpError(
+      403,
+      'cli_caller_scope_denied',
+      'Report file path cannot escape the worker worktree directory.'
+    );
+  }
+  const relSegs = path.relative(realWorktree, canonicalPath).split(path.sep).filter(Boolean);
+  let cursor = realWorktree;
+  for (const seg of relSegs) {
+    cursor = path.join(cursor, seg);
+    if (lstatSync(cursor).isSymbolicLink()) {
+      throw new CliHttpError(
+        403,
+        'workspace_symlink_refused',
+        'Report file path cannot traverse symbolic links.'
+      );
+    }
+  }
+  const fd = openSync(canonicalPath, 'r');
+  try {
+    const buf = Buffer.allocUnsafe(16 * 1024);
+    const bytesRead = readSync(fd, buf, 0, buf.length, 0);
+    const excerpt = buf.subarray(0, bytesRead).toString('utf8');
+    return { canonicalPath, ...(excerpt.trim() ? { excerpt } : {}) };
+  } finally {
+    closeSync(fd);
+  }
+}
+
+export interface DispatchCoordinatorOptions {
+  readonly db: Database.Database;
+  readonly chat: ChatModule;
+  readonly cliAuth: CliAuthManager;
+  readonly uiEvents: UiEventBus;
+  readonly quietWindowMs?: number;
+  readonly maxCoalesceWindowMs?: number;
+  readonly now?: () => number;
+}
+
+interface WorkerEvaluationState {
+  busy: boolean;
+  rerun: boolean;
+  unsubscribe?: () => void;
+}
+
+interface ParentCoalesceState {
+  timer?: ReturnType<typeof setTimeout>;
+  firstEventAtMs?: number;
+  flushing: boolean;
+  flushRequestedAfter: boolean;
+}
+
+/**
+ * Coordinates supervised worker dispatches, persists state in `server_cli_dispatches`,
+ * escalates unexpected worker turn terminations, and coalesces parent wakeups across a
+ * 2-second quiet window without polling loops.
+ */
+export class DispatchCoordinator {
+  readonly #db: Database.Database;
+  readonly #chat: ChatModule;
+  readonly #cliAuth: CliAuthManager;
+  readonly #uiEvents: UiEventBus;
+  readonly #quietWindowMs: number;
+  readonly #maxCoalesceWindowMs: number;
+  readonly #now: () => number;
+  readonly #workerStates = new Map<string, WorkerEvaluationState>();
+  readonly #parentStates = new Map<string, ParentCoalesceState>();
+  #closed = false;
+
+  constructor(options: DispatchCoordinatorOptions) {
+    this.#db = options.db;
+    this.#chat = options.chat;
+    this.#cliAuth = options.cliAuth;
+    this.#uiEvents = options.uiEvents;
+    this.#quietWindowMs = Math.max(0, options.quietWindowMs ?? 2_000);
+    this.#maxCoalesceWindowMs = Math.max(
+      this.#quietWindowMs,
+      options.maxCoalesceWindowMs ?? (options.quietWindowMs !== undefined ? Math.max(options.quietWindowMs * 3, 300) : 6_000)
+    );
+    this.#now = options.now ?? Date.now;
+  }
+
+  #nowIso(): string {
+    return new Date(this.#now()).toISOString();
+  }
+
+  getChatOrchestrationMeta(
+    chatId: string
+  ): { readonly dispatchId?: string; readonly orchestrationDepth: number } | undefined {
+    if (this.#closed) return undefined;
+    try {
+      const depthRow = this.#db
+        .prepare('SELECT chat_id, orchestration_depth, dispatch_id FROM server_cli_chat_depths WHERE chat_id = ?')
+        .get(chatId) as SqliteChatDepthRow | undefined;
+      if (depthRow !== undefined) {
+        return {
+          orchestrationDepth: depthRow.orchestration_depth,
+          ...(depthRow.dispatch_id === null ? {} : { dispatchId: depthRow.dispatch_id })
+        };
+      }
+      const workerRow = this.#db
+        .prepare('SELECT dispatch_id FROM server_cli_dispatches WHERE worker_chat_id = ?')
+        .get(chatId) as { readonly dispatch_id: string } | undefined;
+      if (workerRow !== undefined) {
+        return { dispatchId: workerRow.dispatch_id, orchestrationDepth: 1 };
+      }
+    } catch {
+      return undefined;
+    }
+    return undefined;
+  }
+
+  recordChatDepth(chatId: string, orchestrationDepth: number, dispatchId?: string): void {
+    if (this.#closed) return;
+    const nowIso = this.#nowIso();
+    this.#db
+      .prepare(
+        `INSERT INTO server_cli_chat_depths (chat_id, orchestration_depth, dispatch_id, created_at)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(chat_id) DO UPDATE SET
+           orchestration_depth = excluded.orchestration_depth,
+           dispatch_id = COALESCE(excluded.dispatch_id, server_cli_chat_depths.dispatch_id)`
+      )
+      .run(chatId, orchestrationDepth, dispatchId ?? null, nowIso);
+    this.#cliAuth.setChatOrchestrationDepth(chatId, orchestrationDepth, dispatchId);
+  }
+
+  hasDispatchForWorktree(parentChatId: string, canonicalWorktreePath: string): boolean {
+    if (this.#closed) return false;
+    const row = this.#db
+      .prepare(
+        'SELECT 1 AS present FROM server_cli_dispatches WHERE parent_chat_id = ? AND worktree_path = ? LIMIT 1'
+      )
+      .get(parentChatId, canonicalWorktreePath) as { readonly present: number } | undefined;
+    return row !== undefined;
+  }
+
+  getDispatch(dispatchId: string): DispatchRecord | undefined {
+    const row = this.#db
+      .prepare('SELECT * FROM server_cli_dispatches WHERE dispatch_id = ?')
+      .get(dispatchId) as SqliteDispatchRow | undefined;
+    return row ? mapDispatchRow(row) : undefined;
+  }
+
+  findByWorkerChatId(workerChatId: string): DispatchRecord | undefined {
+    const row = this.#db
+      .prepare('SELECT * FROM server_cli_dispatches WHERE worker_chat_id = ?')
+      .get(workerChatId) as SqliteDispatchRow | undefined;
+    return row ? mapDispatchRow(row) : undefined;
+  }
+
+  listDispatches(filter: {
+    readonly parentChatId?: string;
+    readonly visibleToChatId?: string;
+    readonly status?: string;
+  } = {}): readonly DispatchRecord[] {
+    const conditions: string[] = [];
+    const params: unknown[] = [];
+
+    if (filter.visibleToChatId !== undefined) {
+      conditions.push('(parent_chat_id = ? OR worker_chat_id = ?)');
+      params.push(filter.visibleToChatId, filter.visibleToChatId);
+    } else if (filter.parentChatId !== undefined) {
+      conditions.push('parent_chat_id = ?');
+      params.push(filter.parentChatId);
+    }
+
+    if (filter.status !== undefined) {
+      conditions.push('status = ?');
+      params.push(filter.status);
+    }
+
+    const where = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+    const rows = this.#db
+      .prepare(`SELECT * FROM server_cli_dispatches ${where} ORDER BY created_at DESC, dispatch_id DESC`)
+      .all(...params) as SqliteDispatchRow[];
+    return rows.map(mapDispatchRow);
+  }
+
+  async startDispatch(input: {
+    readonly parentChatId: string;
+    readonly workerChatId: string;
+    readonly title: string;
+    readonly spec: string;
+    readonly repoRoot?: string;
+    readonly worktreePath: string;
+    readonly branch: string | null;
+    readonly managedWorktree: boolean;
+    readonly operationId?: string;
+  }): Promise<DispatchRecord> {
+    const dispatchId =
+      input.operationId !== undefined
+        ? `dsp_${createHash('sha256').update(`dispatch:${input.operationId}`).digest('hex').slice(0, 16)}`
+        : `dsp_${randomBytes(8).toString('hex')}`;
+    const activeInputId =
+      input.operationId !== undefined
+        ? deterministicUuid(input.operationId, `dispatch-start:${dispatchId}`)
+        : randomUUID();
+    const nowIso = this.#nowIso();
+    const initialEvents: readonly DispatchEventEntry[] = [
+      { kind: 'started', at: nowIso, inputId: activeInputId }
+    ];
+
+    this.#db.transaction(() => {
+      this.#db
+        .prepare(
+          `INSERT INTO server_cli_dispatches (
+            dispatch_id, parent_chat_id, worker_chat_id, title, spec,
+            repo_root, worktree_path, branch, managed_worktree,
+            status, active_input_id, pending_wakeup, last_event_kind,
+            wakeup_seq, events_json, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', ?, 0, 'started', 0, ?, ?, ?)`
+        )
+        .run(
+          dispatchId,
+          input.parentChatId,
+          input.workerChatId,
+          input.title,
+          input.spec,
+          input.repoRoot ?? null,
+          input.worktreePath,
+          input.branch,
+          input.managedWorktree ? 1 : 0,
+          activeInputId,
+          JSON.stringify(initialEvents),
+          nowIso,
+          nowIso
+        );
+
+      this.recordChatDepth(input.workerChatId, 1, dispatchId);
+    })();
+
+    this.#attachWorkerWatcher(input.workerChatId);
+
+    const preambleText = buildWorkerPreamble({
+      dispatchId,
+      title: input.title,
+      worktreePath: input.worktreePath,
+      branch: input.branch,
+      spec: input.spec
+    });
+
+    try {
+      await this.#chat.service.submit(input.workerChatId, {
+        inputId: activeInputId,
+        kind: 'message',
+        text: preambleText
+      });
+    } catch (error) {
+      this.#detachWorkerWatcher(input.workerChatId);
+      this.#db
+        .prepare('DELETE FROM server_cli_dispatches WHERE dispatch_id = ?')
+        .run(dispatchId);
+      this.#db
+        .prepare('DELETE FROM server_cli_chat_depths WHERE chat_id = ?')
+        .run(input.workerChatId);
+      throw error;
+    }
+
+    this.#uiEvents.publish({ type: 'chats.changed', chatId: input.workerChatId, reason: 'dispatch_started' });
+    this.#uiEvents.publish({ type: 'chats.changed', chatId: input.parentChatId, reason: 'dispatch_started' });
+    return this.getDispatch(dispatchId)!;
+  }
+
+  markDone(input: {
+    readonly callerMode: 'local_owner' | 'agent_session';
+    readonly callerChatId?: string;
+    readonly callerDispatchId?: string;
+    readonly dispatchId?: string;
+    readonly summary: string;
+    readonly reportFile?: string;
+  }): DispatchRecord {
+    const dispatch = this.#resolveWorkerTargetDispatch(input);
+    if (dispatch.status === 'stopped') {
+      throw new CliHttpError(
+        409,
+        'dispatch_stopped',
+        `Dispatch '${dispatch.dispatchId}' has already been stopped by the coordinator.`
+      );
+    }
+
+    let reportPath: string | null = dispatch.reportPath;
+    let finalSummary = input.summary.trim();
+    if (finalSummary === '') {
+      throw new CliHttpError(400, 'invalid_request', "'summary' must be a non-empty string.");
+    }
+    if (input.reportFile !== undefined) {
+      const checked = resolveSafeReportFile(dispatch.worktreePath, input.reportFile);
+      reportPath = checked.canonicalPath;
+    }
+
+    const nowIso = this.#nowIso();
+    const events = [
+      ...dispatch.events,
+      {
+        kind: 'done',
+        at: nowIso,
+        summary: finalSummary,
+        ...(reportPath === null ? {} : { reportPath })
+      }
+    ];
+
+    this.#db
+      .prepare(
+        `UPDATE server_cli_dispatches
+         SET status = 'done',
+             summary = ?,
+             report_path = ?,
+             pending_question_id = NULL,
+             pending_question = NULL,
+             escalation_reason = NULL,
+             pending_wakeup = 1,
+             last_event_kind = 'done',
+             wakeup_seq = wakeup_seq + 1,
+             events_json = ?,
+             updated_at = ?
+         WHERE dispatch_id = ?`
+      )
+      .run(finalSummary, reportPath, JSON.stringify(events), nowIso, dispatch.dispatchId);
+
+    this.#detachWorkerWatcher(dispatch.workerChatId);
+    this.#scheduleParentWakeup(dispatch.parentChatId);
+    this.#uiEvents.publish({ type: 'chats.changed', chatId: dispatch.workerChatId, reason: 'dispatch_done' });
+    return this.getDispatch(dispatch.dispatchId)!;
+  }
+
+  markAsk(input: {
+    readonly callerMode: 'local_owner' | 'agent_session';
+    readonly callerChatId?: string;
+    readonly callerDispatchId?: string;
+    readonly dispatchId?: string;
+    readonly question: string;
+  }): { readonly dispatch: DispatchRecord; readonly questionId: string } {
+    const question = input.question.trim();
+    if (question === '') {
+      throw new CliHttpError(400, 'invalid_request', "'question' must be a non-empty string.");
+    }
+    const dispatch = this.#resolveWorkerTargetDispatch(input);
+    if (dispatch.status === 'stopped') {
+      throw new CliHttpError(
+        409,
+        'dispatch_stopped',
+        `Dispatch '${dispatch.dispatchId}' has already been stopped by the coordinator.`
+      );
+    }
+
+    const questionId = `q_${randomBytes(8).toString('hex')}`;
+    const nowIso = this.#nowIso();
+    const events = [
+      ...dispatch.events,
+      { kind: 'waiting_answer', at: nowIso, questionId, question }
+    ];
+
+    this.#db
+      .prepare(
+        `UPDATE server_cli_dispatches
+         SET status = 'waiting_answer',
+             pending_question_id = ?,
+             pending_question = ?,
+             escalation_reason = NULL,
+             pending_wakeup = 1,
+             last_event_kind = 'waiting_answer',
+             wakeup_seq = wakeup_seq + 1,
+             events_json = ?,
+             updated_at = ?
+         WHERE dispatch_id = ?`
+      )
+      .run(questionId, question, JSON.stringify(events), nowIso, dispatch.dispatchId);
+
+    this.#detachWorkerWatcher(dispatch.workerChatId);
+    this.#scheduleParentWakeup(dispatch.parentChatId);
+    this.#uiEvents.publish({ type: 'chats.changed', chatId: dispatch.workerChatId, reason: 'dispatch_ask' });
+    return {
+      dispatch: this.getDispatch(dispatch.dispatchId)!,
+      questionId
+    };
+  }
+
+  async replyToQuestion(input: {
+    readonly callerMode: 'local_owner' | 'agent_session';
+    readonly callerChatId?: string;
+    readonly questionId: string;
+    readonly body: string;
+    readonly operationId?: string;
+  }): Promise<{ readonly dispatch: DispatchRecord; readonly questionId: string; readonly inputId: string }> {
+    const questionId = input.questionId.trim();
+    const bodyText = input.body;
+    if (questionId === '') {
+      throw new CliHttpError(400, 'invalid_request', "'id' (questionId) is required.");
+    }
+    if (bodyText.trim() === '') {
+      throw new CliHttpError(400, 'invalid_request', "'body' must be a non-empty string.");
+    }
+
+    const row = this.#db
+      .prepare('SELECT * FROM server_cli_dispatches WHERE pending_question_id = ?')
+      .get(questionId) as SqliteDispatchRow | undefined;
+
+    if (row === undefined) {
+      const allRows = this.#db
+        .prepare('SELECT * FROM server_cli_dispatches')
+        .all() as SqliteDispatchRow[];
+      for (const candidateRow of allRows) {
+        const events = parseEventsJson(candidateRow.events_json);
+        if (events.some((ev) => ev.questionId === questionId)) {
+          if (
+            input.callerMode === 'agent_session' &&
+            candidateRow.parent_chat_id !== input.callerChatId
+          ) {
+            throw new CliHttpError(
+              403,
+              'cli_caller_scope_denied',
+              'Only the parent coordinator chat or local_owner may reply to this question.'
+            );
+          }
+          throw new CliHttpError(
+            409,
+            'dispatch_question_already_answered',
+            `Question '${questionId}' on dispatch '${candidateRow.dispatch_id}' has already been answered.`
+          );
+        }
+      }
+      throw new CliHttpError(
+        404,
+        'dispatch_question_not_found',
+        `Question '${questionId}' was not found.`
+      );
+    }
+
+    const dispatch = mapDispatchRow(row);
+    if (input.callerMode === 'agent_session' && dispatch.parentChatId !== input.callerChatId) {
+      throw new CliHttpError(
+        403,
+        'cli_caller_scope_denied',
+        'Only the parent coordinator chat or local_owner may reply to this question.'
+      );
+    }
+
+    const workerSummary = await this.#chat.service.read(dispatch.workerChatId);
+    if (workerSummary.status === 'archived') {
+      throw new CliHttpError(409, 'chat_archived', 'Worker chat is archived.');
+    }
+
+    const replyInputId =
+      input.operationId !== undefined
+        ? deterministicUuid(input.operationId, `dispatch-reply:${questionId}`)
+        : randomUUID();
+    const nowIso = this.#nowIso();
+    const events = [
+      ...dispatch.events,
+      {
+        kind: 'replied',
+        at: nowIso,
+        questionId,
+        reply: bodyText,
+        inputId: replyInputId
+      }
+    ];
+
+    this.#db
+      .prepare(
+        `UPDATE server_cli_dispatches
+         SET status = 'running',
+             pending_question_id = NULL,
+             pending_question = NULL,
+             escalation_reason = NULL,
+             active_input_id = ?,
+             pending_wakeup = 0,
+             last_event_kind = 'replied',
+             events_json = ?,
+             updated_at = ?
+         WHERE dispatch_id = ?`
+      )
+      .run(replyInputId, JSON.stringify(events), nowIso, dispatch.dispatchId);
+
+    this.#attachWorkerWatcher(dispatch.workerChatId);
+
+    const formattedReply = `[Coordinator Reply to ${questionId}]\n\n${bodyText}`;
+    if (workerSummary.queuePaused) {
+      await this.#chat.service.resumeQueue(dispatch.workerChatId);
+    }
+    await this.#chat.service.submit(dispatch.workerChatId, {
+      inputId: replyInputId,
+      kind: 'message',
+      text: formattedReply
+    });
+
+    this.#uiEvents.publish({ type: 'chats.changed', chatId: dispatch.workerChatId, reason: 'dispatch_replied' });
+    this.#uiEvents.publish({ type: 'chats.changed', chatId: dispatch.parentChatId, reason: 'dispatch_replied' });
+
+    return {
+      dispatch: this.getDispatch(dispatch.dispatchId)!,
+      questionId,
+      inputId: replyInputId
+    };
+  }
+
+  async sendToWorker(input: {
+    readonly callerMode: 'local_owner' | 'agent_session';
+    readonly callerChatId?: string;
+    readonly dispatchId: string;
+    readonly body: string;
+    readonly interrupt?: boolean;
+    readonly operationId?: string;
+  }): Promise<{ readonly dispatch: DispatchRecord; readonly inputId: string }> {
+    const dispatch = this.getDispatch(input.dispatchId);
+    if (dispatch === undefined) {
+      throw new CliHttpError(404, 'dispatch_not_found', `Dispatch '${input.dispatchId}' was not found.`);
+    }
+    if (input.callerMode === 'agent_session' && dispatch.parentChatId !== input.callerChatId) {
+      throw new CliHttpError(
+        403,
+        'cli_caller_scope_denied',
+        'Only the parent coordinator chat or local_owner may send follow-up instructions to this dispatch.'
+      );
+    }
+    if (input.body.trim() === '') {
+      throw new CliHttpError(400, 'invalid_request', "'body' must be a non-empty string.");
+    }
+
+    const preSummary = await this.#chat.service.read(dispatch.workerChatId);
+    if (preSummary.status === 'archived') {
+      throw new CliHttpError(409, 'chat_archived', 'Worker chat is archived.');
+    }
+
+    const sendInputId =
+      input.operationId !== undefined
+        ? deterministicUuid(input.operationId, `dispatch-send:${dispatch.dispatchId}`)
+        : randomUUID();
+    const nowIso = this.#nowIso();
+    const events = [
+      ...dispatch.events,
+      { kind: 'sent', at: nowIso, body: input.body, inputId: sendInputId }
+    ];
+
+    this.#db
+      .prepare(
+        `UPDATE server_cli_dispatches
+         SET status = 'running',
+             pending_question_id = NULL,
+             pending_question = NULL,
+             escalation_reason = NULL,
+             active_input_id = ?,
+             pending_wakeup = 0,
+             last_event_kind = 'sent',
+             events_json = ?,
+             updated_at = ?
+         WHERE dispatch_id = ?`
+      )
+      .run(sendInputId, JSON.stringify(events), nowIso, dispatch.dispatchId);
+
+    this.#attachWorkerWatcher(dispatch.workerChatId);
+
+    if (preSummary.queuePaused) {
+      await this.#chat.service.resumeQueue(dispatch.workerChatId);
+    }
+    await this.#chat.service.submit(dispatch.workerChatId, {
+      inputId: sendInputId,
+      kind: 'message',
+      text: input.body
+    });
+    if (input.interrupt === true && preSummary.currentInputId !== undefined) {
+      try {
+        await this.#chat.service.interruptAndSend(dispatch.workerChatId, sendInputId, {
+          operationId:
+            input.operationId !== undefined
+              ? deterministicUuid(input.operationId, `dispatch-interrupt:${dispatch.dispatchId}`)
+              : randomUUID(),
+          expectedCurrentInputId: preSummary.currentInputId
+        });
+      } catch {
+        // Turn already settled between read and interrupt; queued submission remains valid.
+      }
+    }
+
+    this.#uiEvents.publish({ type: 'chats.changed', chatId: dispatch.workerChatId, reason: 'dispatch_sent' });
+    return {
+      dispatch: this.getDispatch(dispatch.dispatchId)!,
+      inputId: sendInputId
+    };
+  }
+
+  async stopDispatch(input: {
+    readonly callerMode: 'local_owner' | 'agent_session';
+    readonly callerChatId?: string;
+    readonly dispatchId: string;
+    readonly operationId?: string;
+  }): Promise<{ readonly dispatch: DispatchRecord; readonly stopReceipt: unknown }> {
+    const dispatch = this.getDispatch(input.dispatchId);
+    if (dispatch === undefined) {
+      throw new CliHttpError(404, 'dispatch_not_found', `Dispatch '${input.dispatchId}' was not found.`);
+    }
+    if (input.callerMode === 'agent_session' && dispatch.parentChatId !== input.callerChatId) {
+      throw new CliHttpError(
+        403,
+        'cli_caller_scope_denied',
+        'Only the parent coordinator chat or local_owner may stop this dispatch.'
+      );
+    }
+
+    const nowIso = this.#nowIso();
+    const events = [...dispatch.events, { kind: 'stopped', at: nowIso }];
+
+    // Mark stopped and suppress wakeup BEFORE stopping the chat so stop interruption never escalates.
+    this.#detachWorkerWatcher(dispatch.workerChatId);
+    this.#db
+      .prepare(
+        `UPDATE server_cli_dispatches
+         SET status = 'stopped',
+             pending_question_id = NULL,
+             pending_question = NULL,
+             escalation_reason = NULL,
+             pending_wakeup = 0,
+             last_event_kind = 'stopped',
+             events_json = ?,
+             updated_at = ?
+         WHERE dispatch_id = ?`
+      )
+      .run(JSON.stringify(events), nowIso, dispatch.dispatchId);
+
+    const stopOpId =
+      input.operationId !== undefined
+        ? deterministicUuid(input.operationId, `dispatch-stop:${dispatch.dispatchId}`)
+        : randomUUID();
+    const stopReceipt = await this.#chat.service.stop(dispatch.workerChatId, { operationId: stopOpId });
+
+    this.#uiEvents.publish({ type: 'chats.changed', chatId: dispatch.workerChatId, reason: 'dispatch_stopped' });
+    this.#uiEvents.publish({ type: 'chats.changed', chatId: dispatch.parentChatId, reason: 'dispatch_stopped' });
+    return {
+      dispatch: this.getDispatch(dispatch.dispatchId)!,
+      stopReceipt
+    };
+  }
+
+  start(): void {
+    if (this.#closed) return;
+    const runningRows = this.#db
+      .prepare("SELECT worker_chat_id FROM server_cli_dispatches WHERE status = 'running'")
+      .all() as Array<{ readonly worker_chat_id: string }>;
+    for (const row of runningRows) {
+      this.#attachWorkerWatcher(row.worker_chat_id);
+      void this.#evaluateWorkerChat(row.worker_chat_id);
+    }
+
+    const pendingParents = this.#db
+      .prepare(
+        'SELECT DISTINCT parent_chat_id FROM server_cli_dispatches WHERE pending_wakeup = 1'
+      )
+      .all() as Array<{ readonly parent_chat_id: string }>;
+    for (const row of pendingParents) {
+      this.#scheduleParentWakeup(row.parent_chat_id);
+    }
+  }
+
+  close(): void {
+    if (this.#closed) return;
+    this.#closed = true;
+    for (const state of this.#workerStates.values()) {
+      state.unsubscribe?.();
+    }
+    this.#workerStates.clear();
+    for (const parentState of this.#parentStates.values()) {
+      if (parentState.timer !== undefined) {
+        clearTimeout(parentState.timer);
+      }
+    }
+    this.#parentStates.clear();
+  }
+
+  #resolveWorkerTargetDispatch(input: {
+    readonly callerMode: 'local_owner' | 'agent_session';
+    readonly callerChatId?: string;
+    readonly callerDispatchId?: string;
+    readonly dispatchId?: string;
+  }): DispatchRecord {
+    const explicitId = input.dispatchId?.trim() || undefined;
+    let dispatch: DispatchRecord | undefined;
+    if (explicitId !== undefined) {
+      dispatch = this.getDispatch(explicitId);
+    } else if (input.callerDispatchId) {
+      dispatch = this.getDispatch(input.callerDispatchId);
+    } else if (input.callerMode === 'agent_session' && input.callerChatId) {
+      dispatch = this.findByWorkerChatId(input.callerChatId);
+    }
+
+    if (dispatch === undefined) {
+      throw new CliHttpError(
+        404,
+        'dispatch_not_found',
+        explicitId !== undefined
+          ? `Dispatch '${explicitId}' was not found.`
+          : 'No active dispatch matched this caller; pass --dispatch <dispatchId>.'
+      );
+    }
+
+    if (input.callerMode === 'agent_session' && dispatch.workerChatId !== input.callerChatId) {
+      throw new CliHttpError(
+        403,
+        'cli_caller_scope_denied',
+        'A worker session may only call done/ask for its own assigned dispatch.'
+      );
+    }
+    return dispatch;
+  }
+
+  #attachWorkerWatcher(workerChatId: string): void {
+    if (this.#closed) return;
+    let state = this.#workerStates.get(workerChatId);
+    if (state !== undefined) return;
+    state = { busy: false, rerun: false };
+    state.unsubscribe = this.#chat.service.subscribeRecords(
+      workerChatId,
+      () => {
+        void this.#evaluateWorkerChat(workerChatId);
+      },
+      () => {
+        this.#detachWorkerWatcher(workerChatId);
+      }
+    );
+    this.#workerStates.set(workerChatId, state);
+  }
+
+  #detachWorkerWatcher(workerChatId: string): void {
+    const state = this.#workerStates.get(workerChatId);
+    if (state === undefined) return;
+    state.unsubscribe?.();
+    state.unsubscribe = undefined;
+    this.#workerStates.delete(workerChatId);
+  }
+
+  async #evaluateWorkerChat(workerChatId: string): Promise<void> {
+    if (this.#closed) return;
+    const state = this.#workerStates.get(workerChatId);
+    if (state === undefined) return;
+    if (state.busy) {
+      state.rerun = true;
+      return;
+    }
+    state.busy = true;
+
+    try {
+      do {
+        state.rerun = false;
+        if (this.#closed) return;
+
+        const dispatch = this.findByWorkerChatId(workerChatId);
+        if (dispatch === undefined || dispatch.status !== 'running') {
+          this.#detachWorkerWatcher(workerChatId);
+          return;
+        }
+
+        let summary: ChatSummary;
+        let inputs: readonly ChatInputView[];
+        try {
+          [summary, inputs] = await Promise.all([
+            this.#chat.service.read(workerChatId),
+            this.#chat.service.inputs(workerChatId, { limit: 100 })
+          ]);
+        } catch {
+          return;
+        }
+        if (this.#closed) return;
+
+        const latest = this.findByWorkerChatId(workerChatId);
+        if (latest === undefined || latest.status !== 'running') {
+          this.#detachWorkerWatcher(workerChatId);
+          return;
+        }
+
+        if (!isChatSettled(summary, inputs)) {
+          continue;
+        }
+
+        let activeInput: ChatInputView | undefined;
+        if (latest.activeInputId !== null) {
+          activeInput =
+            inputs.find((item) => item.inputId === latest.activeInputId) ??
+            (await this.#chat.service.readInput(workerChatId, latest.activeInputId).catch(() => undefined));
+        } else {
+          activeInput = inputs[inputs.length - 1];
+        }
+        if (this.#closed) return;
+
+        if (activeInput === undefined || !TERMINAL_INPUT_STATUSES.has(activeInput.status)) {
+          continue;
+        }
+
+        const escalationReason =
+          activeInput.status === 'failed'
+            ? 'worker_turn_failed'
+            : activeInput.status === 'rejected'
+              ? 'worker_turn_rejected'
+              : activeInput.status === 'interrupted' || activeInput.status === 'withdrawn'
+                ? 'worker_turn_interrupted'
+                : 'worker_exited_without_callback';
+
+        const nowIso = this.#nowIso();
+        const latestAgain = this.findByWorkerChatId(workerChatId);
+        if (latestAgain === undefined || latestAgain.status !== 'running') {
+          this.#detachWorkerWatcher(workerChatId);
+          return;
+        }
+
+        const events = [
+          ...latestAgain.events,
+          { kind: 'escalated', at: nowIso, escalationReason }
+        ];
+
+        const updated = this.#db
+          .prepare(
+            `UPDATE server_cli_dispatches
+             SET status = 'escalated',
+                 escalation_reason = ?,
+                 pending_question_id = NULL,
+                 pending_question = NULL,
+                 pending_wakeup = 1,
+                 last_event_kind = 'escalated',
+                 wakeup_seq = wakeup_seq + 1,
+                 events_json = ?,
+                 updated_at = ?
+             WHERE dispatch_id = ? AND status = 'running'`
+          )
+          .run(escalationReason, JSON.stringify(events), nowIso, latestAgain.dispatchId);
+
+        this.#detachWorkerWatcher(workerChatId);
+        if (updated.changes > 0) {
+          this.#scheduleParentWakeup(latestAgain.parentChatId);
+          this.#uiEvents.publish({
+            type: 'chats.changed',
+            chatId: workerChatId,
+            reason: 'dispatch_escalated'
+          });
+        }
+        return;
+      } while (state.rerun && !this.#closed);
+    } finally {
+      state.busy = false;
+    }
+  }
+
+  #scheduleParentWakeup(parentChatId: string): void {
+    if (this.#closed) return;
+    let state = this.#parentStates.get(parentChatId);
+    if (state === undefined) {
+      state = { flushing: false, flushRequestedAfter: false };
+      this.#parentStates.set(parentChatId, state);
+    }
+    if (state.flushing) {
+      state.flushRequestedAfter = true;
+      return;
+    }
+    if (state.timer !== undefined) {
+      clearTimeout(state.timer);
+      state.timer = undefined;
+    }
+    const now = this.#now();
+    state.firstEventAtMs ??= now;
+    const elapsed = Math.max(0, now - state.firstEventAtMs);
+    const delay = Math.max(
+      0,
+      Math.min(this.#quietWindowMs, this.#maxCoalesceWindowMs - elapsed)
+    );
+    state.timer = setTimeout(() => {
+      void this.#flushParentWakeups(parentChatId);
+    }, delay);
+    state.timer.unref?.();
+  }
+
+  async #flushParentWakeups(parentChatId: string): Promise<void> {
+    if (this.#closed) return;
+    const state = this.#parentStates.get(parentChatId);
+    if (state === undefined || state.flushing) return;
+
+    state.flushing = true;
+    state.flushRequestedAfter = false;
+    if (state.timer !== undefined) {
+      clearTimeout(state.timer);
+      state.timer = undefined;
+    }
+
+    try {
+      const pendingRows = (
+        this.#db
+          .prepare(
+            `SELECT * FROM server_cli_dispatches
+             WHERE parent_chat_id = ? AND pending_wakeup = 1
+             ORDER BY updated_at ASC, dispatch_id ASC`
+          )
+          .all(parentChatId) as SqliteDispatchRow[]
+      ).map(mapDispatchRow);
+
+      if (pendingRows.length === 0) {
+        state.firstEventAtMs = undefined;
+        return;
+      }
+
+      const runningCountRow = this.#db
+        .prepare(
+          "SELECT COUNT(*) AS count FROM server_cli_dispatches WHERE parent_chat_id = ? AND status = 'running'"
+        )
+        .get(parentChatId) as { readonly count: number };
+      const runningCount = runningCountRow.count;
+
+      const snapshots = pendingRows.map((item) => ({
+        dispatchId: item.dispatchId,
+        wakeupSeq: item.wakeupSeq
+      }));
+
+      let parentChat: ChatSummary | undefined;
+      try {
+        parentChat = await this.#chat.service.read(parentChatId);
+      } catch {
+        parentChat = undefined;
+      }
+      if (this.#closed) return;
+
+      if (parentChat === undefined || parentChat.status === 'archived') {
+        this.#clearWakeupSnapshots(snapshots);
+        return;
+      }
+
+      const wakeupText = this.#formatWakeupMessage(parentChatId, pendingRows, runningCount);
+      const wakeupInputId = deterministicUuid(
+        `${parentChatId}:${snapshots.map((s) => `${s.dispatchId}@${s.wakeupSeq}`).join(',')}`,
+        'dispatch-wakeup'
+      );
+
+      await this.#chat.service.submit(parentChatId, {
+        inputId: wakeupInputId,
+        kind: 'message',
+        text: wakeupText
+      });
+      if (this.#closed) return;
+
+      this.#clearWakeupSnapshots(snapshots);
+      this.#uiEvents.publish({
+        type: 'chats.changed',
+        chatId: parentChatId,
+        reason: 'dispatch_wakeup'
+      });
+    } catch {
+      // Do not crash daemon loop on wakeup delivery errors; next event or restart will recover.
+    } finally {
+      state.flushing = false;
+      state.firstEventAtMs = undefined;
+      if (!this.#closed) {
+        const remaining = this.#db
+          .prepare(
+            'SELECT 1 AS present FROM server_cli_dispatches WHERE parent_chat_id = ? AND pending_wakeup = 1 LIMIT 1'
+          )
+          .get(parentChatId) as { readonly present: number } | undefined;
+        if (state.flushRequestedAfter || remaining !== undefined) {
+          this.#scheduleParentWakeup(parentChatId);
+        }
+      }
+    }
+  }
+
+  #clearWakeupSnapshots(
+    snapshots: readonly { readonly dispatchId: string; readonly wakeupSeq: number }[]
+  ): void {
+    const stmt = this.#db.prepare(
+      'UPDATE server_cli_dispatches SET pending_wakeup = 0 WHERE dispatch_id = ? AND wakeup_seq = ?'
+    );
+    this.#db.transaction(() => {
+      for (const snap of snapshots) {
+        stmt.run(snap.dispatchId, snap.wakeupSeq);
+      }
+    })();
+  }
+
+  #formatWakeupMessage(
+    parentChatId: string,
+    items: readonly DispatchRecord[],
+    runningCount: number
+  ): string {
+    const blocks: string[] = [
+      `<sidera_dispatch_wakeup parent_chat_id="${parentChatId}" event_count="${items.length}" still_running="${runningCount}">`
+    ];
+    items.forEach((item, index) => {
+      const idx = index + 1;
+      const branchText = item.branch ?? 'detached';
+      if (item.status === 'done') {
+        blocks.push(
+          `[${idx}] DONE · ${item.dispatchId} — ${item.title} (branch: ${branchText})`,
+          `    Summary: ${item.summary ?? '(no summary)'}`,
+          ...(item.reportPath ? [`    Report: ${item.reportPath}`] : []),
+          `    Worktree: ${item.worktreePath}`,
+          `    Inspect: "$SIDERA_CLI" dispatch read ${item.dispatchId} --json`
+        );
+      } else if (item.status === 'waiting_answer') {
+        const qId = item.pendingQuestionId ?? 'q_unknown';
+        blocks.push(
+          `[${idx}] WAITING_ANSWER · ${item.dispatchId} (questionId: ${qId}) — ${item.title} (branch: ${branchText})`,
+          `    Question: ${item.pendingQuestion ?? ''}`,
+          `    Reply: "$SIDERA_CLI" dispatch reply --id ${qId} --body "<your answer>" --json`
+        );
+      } else {
+        blocks.push(
+          `[${idx}] ESCALATED · ${item.dispatchId} — ${item.title} (branch: ${branchText})`,
+          `    Escalation: ${item.escalationReason ?? 'worker_exited_without_callback'}`,
+          `    Worktree: ${item.worktreePath}`,
+          `    Inspect: "$SIDERA_CLI" dispatch read ${item.dispatchId} --json`,
+          `    Resume: "$SIDERA_CLI" dispatch send ${item.dispatchId} --body "<next instruction>" --json`
+        );
+      }
+      if (index < items.length - 1) blocks.push('');
+    });
+    blocks.push('</sidera_dispatch_wakeup>');
+    return blocks.join('\n');
+  }
+}

@@ -1,0 +1,1136 @@
+import { execFile } from 'node:child_process';
+import { createHash, randomUUID } from 'node:crypto';
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readdirSync,
+  realpathSync,
+  rmSync,
+  statSync
+} from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+import type { ChatInputView, ChatModule, ChatSummary } from '@sidera/chat';
+
+import type { PinnedAuthorizedRoot, WorkspaceAuthorizedRoots } from '../workspace-inspector.js';
+import type { WorkspaceRootRegistry } from '../workspace-root-registry.js';
+import { CliHttpError, type AuthenticatedCliCaller } from './auth.js';
+
+const SLUG_PATTERN = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
+const GIT_TIMEOUT_MS = 30_000;
+const GIT_MAX_BUFFER = 4 * 1024 * 1024;
+const ACTIVE_CHAT_STATUSES = new Set(['preparing', 'accepted', 'running', 'waiting']);
+
+export interface WorktreeChatSummary {
+  readonly chatId: string;
+  readonly title: string;
+  readonly roleId: string;
+  readonly status: string;
+  readonly running: boolean;
+}
+
+export interface WorktreeInfo {
+  readonly path: string;
+  readonly slug?: string;
+  readonly branch: string | null;
+  readonly head: string | null;
+  readonly detached: boolean;
+  readonly isMain: boolean;
+  readonly isManaged: boolean;
+  readonly dirty: boolean;
+  readonly locked: boolean;
+  readonly prunable: boolean;
+  readonly repoRoot: string;
+  readonly chats: readonly WorktreeChatSummary[];
+}
+
+export interface WorktreeCreateInput {
+  readonly caller: AuthenticatedCliCaller;
+  readonly name?: string;
+  readonly branch?: string;
+  readonly base?: string;
+  readonly repo?: string;
+  readonly targetPath?: string;
+  readonly fallbackCwd?: string;
+  readonly defaultBranchPrefix?: string;
+}
+
+export interface WorktreeRemoveInput {
+  readonly caller: AuthenticatedCliCaller;
+  readonly target: string;
+  readonly repo?: string;
+  readonly fallbackCwd?: string;
+  readonly archiveChats?: boolean;
+  readonly force?: boolean;
+  readonly hasDispatchForWorktree?: (parentChatId: string, worktreePath: string) => boolean;
+}
+
+export interface WorktreeRemoveResult {
+  readonly removedPath: string;
+  readonly branch: string | null;
+  readonly archivedChatIds: readonly string[];
+  readonly forced: boolean;
+}
+
+interface GitResult {
+  readonly code: number;
+  readonly stdout: string;
+  readonly stderr: string;
+}
+
+interface ParsedPorcelainWorktree {
+  readonly path: string;
+  readonly head: string | null;
+  readonly branch: string | null;
+  readonly detached: boolean;
+  readonly locked: boolean;
+  readonly prunable: boolean;
+  readonly bare: boolean;
+}
+
+function isWithinDirectory(root: string, candidate: string): boolean {
+  const rel = path.relative(root, candidate);
+  return rel === '' || (!rel.startsWith(`..${path.sep}`) && rel !== '..' && !path.isAbsolute(relativeFix(rel)));
+}
+
+function relativeFix(rel: string): string {
+  return rel;
+}
+
+function isPinnedRootStillValid(root: PinnedAuthorizedRoot): boolean {
+  try {
+    const lstat = lstatSync(root.canonicalPath);
+    if (lstat.isSymbolicLink() || !lstat.isDirectory()) return false;
+    const real = realpathSync(root.canonicalPath);
+    if (real !== root.canonicalPath) return false;
+    const st = statSync(root.canonicalPath);
+    return st.dev === root.dev && st.ino === root.ino;
+  } catch {
+    return false;
+  }
+}
+
+function isPathInsidePinnedRoots(
+  candidate: string,
+  roots: readonly PinnedAuthorizedRoot[]
+): PinnedAuthorizedRoot | undefined {
+  let matched: PinnedAuthorizedRoot | undefined;
+  let longest = -1;
+  for (const root of roots) {
+    if (!isPinnedRootStillValid(root)) continue;
+    if (isWithinDirectory(root.canonicalPath, candidate) && root.canonicalPath.length > longest) {
+      matched = root;
+      longest = root.canonicalPath.length;
+    }
+  }
+  return matched;
+}
+
+function isChatSettled(summary: ChatSummary, inputs: readonly ChatInputView[]): boolean {
+  if (summary.currentInputId !== undefined || summary.currentExecutionId !== undefined) {
+    return false;
+  }
+  for (const input of inputs) {
+    if (ACTIVE_CHAT_STATUSES.has(input.status)) return false;
+    if (!summary.queuePaused && input.status === 'pending') return false;
+  }
+  return true;
+}
+
+function cleanGitEnv(): NodeJS.ProcessEnv {
+  return {
+    ...(process.env.PATH !== undefined ? { PATH: process.env.PATH } : {}),
+    HOME: process.env.HOME ?? os.homedir(),
+    ...(process.env.TMPDIR !== undefined ? { TMPDIR: process.env.TMPDIR } : {}),
+    ...(process.env.SYSTEMROOT !== undefined ? { SYSTEMROOT: process.env.SYSTEMROOT } : {}),
+    LC_ALL: 'C',
+    LANG: 'C',
+    GIT_TERMINAL_PROMPT: '0',
+    GIT_CONFIG_NOSYSTEM: '1',
+    GIT_CONFIG_GLOBAL: '/dev/null',
+    GIT_ATTR_NOSYSTEM: '1',
+    GIT_NO_LAZY_FETCH: '1'
+  };
+}
+
+function runSafeGit(cwd: string, args: readonly string[], timeoutMs = GIT_TIMEOUT_MS): Promise<GitResult> {
+  return new Promise((resolve, reject) => {
+    execFile(
+      'git',
+      [
+        '-c',
+        'protocol.allow=never',
+        '-c',
+        'core.hooksPath=/dev/null',
+        '-c',
+        'core.fsmonitor=false',
+        ...args
+      ],
+      {
+        cwd,
+        shell: false,
+        timeout: timeoutMs,
+        maxBuffer: GIT_MAX_BUFFER,
+        encoding: 'utf8',
+        env: cleanGitEnv()
+      },
+      (error, stdout, stderr) => {
+        if (error === null) {
+          resolve({ code: 0, stdout, stderr });
+          return;
+        }
+        const errCode = (error as { code?: unknown }).code;
+        if (typeof errCode === 'number') {
+          resolve({ code: errCode, stdout, stderr });
+          return;
+        }
+        if ((error as { killed?: boolean }).killed) {
+          resolve({ code: 124, stdout, stderr: stderr || 'Git command timed out.' });
+          return;
+        }
+        reject(error);
+      }
+    );
+  });
+}
+
+function assertValidInputPathString(raw: unknown, fieldName: string): string {
+  if (typeof raw !== 'string') {
+    throw new CliHttpError(400, 'invalid_request', `'${fieldName}' must be a non-empty path string.`);
+  }
+  if (raw !== raw.trim() || raw === '' || /[\0\r\n]/.test(raw)) {
+    throw new CliHttpError(
+      400,
+      'invalid_request',
+      `'${fieldName}' must be a clean absolute path without surrounding whitespace or control characters.`
+    );
+  }
+  if (!path.isAbsolute(raw)) {
+    throw new CliHttpError(400, 'invalid_request', `'${fieldName}' must be an absolute path.`);
+  }
+  return raw;
+}
+
+function canonicalizeExistingDirectoryStrict(rawPath: string, label: string): string {
+  const resolved = path.resolve(rawPath);
+  let st;
+  try {
+    st = lstatSync(resolved);
+  } catch {
+    throw new CliHttpError(400, 'invalid_request', `${label} directory '${resolved}' does not exist.`);
+  }
+  if (st.isSymbolicLink()) {
+    throw new CliHttpError(403, 'workspace_symlink_refused', `${label} path cannot be a symbolic link.`);
+  }
+  if (!st.isDirectory()) {
+    throw new CliHttpError(400, 'invalid_request', `${label} path '${resolved}' must be a directory.`);
+  }
+  const canonical = realpathSync(resolved);
+  if (path.dirname(canonical) === canonical) {
+    throw new CliHttpError(403, 'invalid_request', `${label} cannot be the filesystem root.`);
+  }
+  return canonical;
+}
+
+function assertNoSymlinkBetween(baseRoot: string, targetPath: string, label: string): void {
+  const rel = path.relative(baseRoot, targetPath);
+  if (rel === '') return;
+  const segments = rel.split(path.sep).filter(Boolean);
+  let cursor = baseRoot;
+  for (const seg of segments) {
+    cursor = path.join(cursor, seg);
+    if (seg.toLowerCase() === '.git') {
+      throw new CliHttpError(403, 'workspace_path_invalid', `${label} cannot enter .git internal directories.`);
+    }
+    if (!existsSync(cursor)) break;
+    const st = lstatSync(cursor);
+    if (st.isSymbolicLink()) {
+      throw new CliHttpError(403, 'workspace_symlink_refused', `${label} traverses a symbolic link at '${cursor}'.`);
+    }
+  }
+}
+
+function assertSafeTargetContainerSegments(absTarget: string, label: string): void {
+  const resolved = path.resolve(absTarget);
+  const parts = resolved.split(path.sep).filter(Boolean);
+  for (const seg of parts) {
+    if (seg.toLowerCase() === '.git') {
+      throw new CliHttpError(403, 'workspace_path_invalid', `${label} cannot be placed inside .git directories.`);
+    }
+  }
+}
+
+export function isValidWorktreeSlug(slug: string): boolean {
+  return (
+    SLUG_PATTERN.test(slug) &&
+    slug !== '.' &&
+    slug !== '..' &&
+    !slug.includes('..') &&
+    !slug.includes('/') &&
+    !slug.includes('\\')
+  );
+}
+
+export function deriveWorktreeSlugFromBranch(branch: string): string {
+  const sanitized = branch
+    .trim()
+    .replace(/[^a-z0-9._-]+/gi, '-')
+    .replace(/\.{2,}/g, '-')
+    .replace(/^[.-]+|[.-]+$/g, '')
+    .slice(0, 64)
+    .replace(/[.-]+$/g, '');
+  if (!isValidWorktreeSlug(sanitized)) {
+    throw new CliHttpError(
+      400,
+      'invalid_request',
+      `Could not derive a valid worktree slug from branch '${branch}'; pass --name <slug> explicitly.`
+    );
+  }
+  return sanitized;
+}
+
+function sanitizeRepoSlug(name: string): string {
+  const cleaned = name
+    .normalize('NFKD')
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, '-')
+    .replace(/^[.-]+|[.-]+$/g, '')
+    .slice(0, 32)
+    .replace(/[.-]+$/g, '');
+  return cleaned || 'repo';
+}
+
+function parsePorcelainWorktreesZ(rawStdout: string): ParsedPorcelainWorktree[] {
+  const tokens = rawStdout.split('\0');
+  const results: ParsedPorcelainWorktree[] = [];
+  let current: {
+    path?: string;
+    head: string | null;
+    branch: string | null;
+    detached: boolean;
+    locked: boolean;
+    prunable: boolean;
+    bare: boolean;
+  } | null = null;
+
+  const flush = (): void => {
+    if (current?.path !== undefined) {
+      let canonicalPath = path.resolve(current.path);
+      try {
+        if (existsSync(canonicalPath)) {
+          canonicalPath = realpathSync(canonicalPath);
+        }
+      } catch {
+        // Keep resolved path for prunable entries.
+      }
+      results.push({
+        path: canonicalPath,
+        head: current.head,
+        branch: current.branch,
+        detached: current.detached,
+        locked: current.locked,
+        prunable: current.prunable,
+        bare: current.bare
+      });
+    }
+    current = null;
+  };
+
+  for (const token of tokens) {
+    if (token === '') {
+      flush();
+      continue;
+    }
+    if (token.startsWith('worktree ')) {
+      flush();
+      current = {
+        path: token.slice('worktree '.length),
+        head: null,
+        branch: null,
+        detached: false,
+        locked: false,
+        prunable: false,
+        bare: false
+      };
+      continue;
+    }
+    if (current === null) continue;
+    if (token.startsWith('HEAD ')) {
+      current.head = token.slice('HEAD '.length).trim() || null;
+    } else if (token.startsWith('branch ')) {
+      const ref = token.slice('branch '.length).trim();
+      current.branch = ref.startsWith('refs/heads/') ? ref.slice('refs/heads/'.length) : ref;
+    } else if (token === 'detached') {
+      current.detached = true;
+    } else if (token === 'locked' || token.startsWith('locked ')) {
+      current.locked = true;
+    } else if (token === 'prunable' || token.startsWith('prunable ')) {
+      current.prunable = true;
+    } else if (token === 'bare') {
+      current.bare = true;
+    }
+  }
+  flush();
+  return results;
+}
+
+export interface WorktreeManagerOptions {
+  readonly dataDir: string;
+  readonly workspaceRoots: WorkspaceRootRegistry;
+  readonly chat: ChatModule;
+}
+
+/**
+ * Owns fail-closed Git Worktree creation, discovery, removal, and managed root
+ * authorization in `apps/server`.
+ */
+export class WorktreeManager {
+  readonly #dataDir: string;
+  readonly #workspaceRoots: WorkspaceRootRegistry;
+  readonly #chat: ChatModule;
+
+  constructor(options: WorktreeManagerOptions) {
+    this.#dataDir = path.resolve(options.dataDir);
+    this.#workspaceRoots = options.workspaceRoots;
+    this.#chat = options.chat;
+  }
+
+  get managedWorktreesRootDir(): string {
+    return path.join(this.#canonicalDataDir(), 'worktrees');
+  }
+
+  #canonicalDataDir(): string {
+    try {
+      mkdirSync(this.#dataDir, { recursive: true, mode: 0o700 });
+      return realpathSync(this.#dataDir);
+    } catch {
+      return this.#dataDir;
+    }
+  }
+
+  async #validateBranchName(cwd: string, rawBranch: string): Promise<string> {
+    const branch = rawBranch.trim();
+    if (
+      branch === '' ||
+      branch.startsWith('-') ||
+      /[\s\x00-\x1f\x7f]/.test(branch) ||
+      branch.includes('..') ||
+      branch.includes('@{') ||
+      branch.includes('//') ||
+      branch.endsWith('.lock') ||
+      branch.endsWith('/') ||
+      branch.endsWith('.')
+    ) {
+      throw new CliHttpError(400, 'invalid_request', `Invalid Git branch name '${rawBranch}'.`);
+    }
+    const check = await runSafeGit(cwd, ['check-ref-format', '--branch', branch]);
+    if (check.code !== 0) {
+      throw new CliHttpError(400, 'invalid_request', `Invalid Git branch name '${branch}'.`);
+    }
+    return check.stdout.trim() || branch;
+  }
+
+  async #resolveRepoContext(options: {
+    readonly caller: AuthenticatedCliCaller;
+    readonly repo?: string;
+    readonly fallbackCwd?: string;
+  }): Promise<{
+    readonly canonicalSourceDir: string;
+    readonly repoRoot: string;
+    readonly authorizedRoots: WorkspaceAuthorizedRoots;
+  }> {
+    let rawSource: string | undefined;
+    if (options.repo !== undefined) {
+      rawSource = assertValidInputPathString(options.repo, 'repo');
+    } else if (options.caller.mode === 'agent_session') {
+      try {
+        const callerChat = await this.#chat.service.read(options.caller.chatId);
+        rawSource = callerChat.directory ?? options.caller.workspaceDirectory;
+      } catch {
+        rawSource = options.caller.workspaceDirectory;
+      }
+      if (rawSource === undefined) {
+        throw new CliHttpError(
+          400,
+          'invalid_request',
+          'Caller chat has no workspace directory; pass --repo <absPath> explicitly.'
+        );
+      }
+    } else if (options.fallbackCwd !== undefined && options.fallbackCwd.trim() !== '') {
+      rawSource = assertValidInputPathString(options.fallbackCwd, 'cwd');
+    } else {
+      throw new CliHttpError(
+        400,
+        'invalid_request',
+        'A repository path is required (pass --repo <absPath>).'
+      );
+    }
+
+    const canonicalSourceDir = canonicalizeExistingDirectoryStrict(rawSource, 'Repository');
+    const authorizedRoots = this.#workspaceRoots.getAuthorizedRoots();
+
+    if (authorizedRoots.hasExplicitProjectRoots) {
+      const sourceMatched = isPathInsidePinnedRoots(canonicalSourceDir, authorizedRoots.pinnedRoots);
+      if (sourceMatched === undefined) {
+        throw new CliHttpError(
+          403,
+          'project_not_authorized',
+          'Repository source directory is outside configured authorized project roots.'
+        );
+      }
+      assertNoSymlinkBetween(sourceMatched.canonicalPath, canonicalSourceDir, 'Repository path');
+    }
+
+    const [topRes, commonRes] = await Promise.all([
+      runSafeGit(canonicalSourceDir, ['rev-parse', '--show-toplevel']),
+      runSafeGit(canonicalSourceDir, ['rev-parse', '--git-common-dir'])
+    ]);
+    if (topRes.code !== 0 || commonRes.code !== 0) {
+      throw new CliHttpError(
+        400,
+        'worktree_not_git_repo',
+        `Directory '${canonicalSourceDir}' is not inside a valid Git repository.`
+      );
+    }
+
+    const topRaw = topRes.stdout.trim();
+    const commonRaw = commonRes.stdout.trim();
+    if (!topRaw || !commonRaw) {
+      throw new CliHttpError(
+        400,
+        'worktree_not_git_repo',
+        `Unable to resolve Git repository root from '${canonicalSourceDir}'.`
+      );
+    }
+    const canonicalTop = realpathSync(path.resolve(canonicalSourceDir, topRaw));
+    const canonicalCommon = realpathSync(path.resolve(canonicalSourceDir, commonRaw));
+    const repoRoot =
+      path.basename(canonicalCommon) === '.git' ? path.dirname(canonicalCommon) : canonicalTop;
+
+    if (authorizedRoots.hasExplicitProjectRoots) {
+      const repoMatched = isPathInsidePinnedRoots(repoRoot, authorizedRoots.pinnedRoots);
+      if (repoMatched === undefined) {
+        throw new CliHttpError(
+          403,
+          'project_not_authorized',
+          'Main Git repository root is outside configured authorized project roots.'
+        );
+      }
+    }
+
+    return { canonicalSourceDir, repoRoot, authorizedRoots };
+  }
+
+  #resolveTargetWorktreePath(input: {
+    readonly repoRoot: string;
+    readonly slug: string;
+    readonly explicitPath?: string;
+    readonly authorizedRoots: WorkspaceAuthorizedRoots;
+  }): { readonly parentDir: string; readonly targetPath: string } {
+    const repoBucket = `${sanitizeRepoSlug(path.basename(input.repoRoot))}-${createHash('sha256')
+      .update(input.repoRoot, 'utf8')
+      .digest('hex')
+      .slice(0, 8)}`;
+
+    if (input.explicitPath !== undefined) {
+      const cleanPath = assertValidInputPathString(input.explicitPath, 'path');
+      const resolved = path.resolve(cleanPath);
+      if (path.dirname(resolved) === resolved) {
+        throw new CliHttpError(400, 'invalid_request', 'Target worktree path cannot be filesystem root.');
+      }
+      assertSafeTargetContainerSegments(resolved, 'Worktree target path');
+      if (isWithinDirectory(path.join(input.repoRoot, '.git'), resolved)) {
+        throw new CliHttpError(403, 'workspace_path_invalid', 'Worktree path cannot live inside .git.');
+      }
+
+      // Walk up from deepest existing ancestor so we can verify authorization & no symlinks
+      // even before creating parent directories.
+      let existingAncestor = path.dirname(resolved);
+      while (existingAncestor !== path.dirname(existingAncestor) && !existsSync(existingAncestor)) {
+        existingAncestor = path.dirname(existingAncestor);
+      }
+      const canonicalAncestor = canonicalizeExistingDirectoryStrict(existingAncestor, 'Target ancestor');
+      const relRemainder = path.relative(existingAncestor, resolved);
+      const canonicalTarget = path.join(canonicalAncestor, relRemainder);
+
+      if (this.#workspaceRoots.isStrictProjectRoots) {
+        const matched = isPathInsidePinnedRoots(
+          canonicalTarget,
+          this.#workspaceRoots.getStaticPinnedRoots()
+        );
+        if (matched === undefined) {
+          throw new CliHttpError(
+            403,
+            'project_not_authorized',
+            'Explicit worktree path is outside strict SIDERA_PROJECT_ROOT sandbox.'
+          );
+        }
+        assertNoSymlinkBetween(matched.canonicalPath, existingAncestor, 'Worktree target path');
+      } else if (input.authorizedRoots.hasExplicitProjectRoots) {
+        const matched = isPathInsidePinnedRoots(canonicalTarget, input.authorizedRoots.pinnedRoots);
+        if (matched === undefined) {
+          throw new CliHttpError(
+            403,
+            'project_not_authorized',
+            'Explicit worktree path is outside authorized project roots.'
+          );
+        }
+        assertNoSymlinkBetween(matched.canonicalPath, existingAncestor, 'Worktree target path');
+      }
+
+      return {
+        parentDir: path.dirname(canonicalTarget),
+        targetPath: canonicalTarget
+      };
+    }
+
+    if (this.#workspaceRoots.isStrictProjectRoots) {
+      const staticRoots = this.#workspaceRoots.getStaticPinnedRoots();
+      const matchedStatic = isPathInsidePinnedRoots(input.repoRoot, staticRoots);
+      if (matchedStatic === undefined) {
+        throw new CliHttpError(
+          403,
+          'project_not_authorized',
+          'Repository root is outside strict SIDERA_PROJECT_ROOT sandbox.'
+        );
+      }
+      if (input.repoRoot === matchedStatic.canonicalPath) {
+        throw new CliHttpError(
+          403,
+          'worktree_path_outside_sandbox',
+          'Repository root matches strict SIDERA_PROJECT_ROOT sandbox; pass --path inside sandbox or set SIDERA_PROJECT_ROOT to the parent directory.'
+        );
+      }
+      const containerDir = path.join(matchedStatic.canonicalPath, '.sidera-worktrees', repoBucket);
+      return {
+        parentDir: containerDir,
+        targetPath: path.join(containerDir, input.slug)
+      };
+    }
+
+    const containerDir = path.join(this.managedWorktreesRootDir, repoBucket);
+    return {
+      parentDir: containerDir,
+      targetPath: path.join(containerDir, input.slug)
+    };
+  }
+
+  #assertTargetPathAvailable(targetPath: string): void {
+    if (!existsSync(targetPath)) return;
+    let st;
+    try {
+      st = lstatSync(targetPath);
+    } catch {
+      return;
+    }
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+      throw new CliHttpError(
+        409,
+        'worktree_path_exists',
+        `Target worktree path '${targetPath}' already exists and is not an empty directory.`
+      );
+    }
+    if (readdirSync(targetPath).length > 0) {
+      throw new CliHttpError(
+        409,
+        'worktree_path_exists',
+        `Target worktree directory '${targetPath}' is not empty.`
+      );
+    }
+  }
+
+  async listWorktrees(options: {
+    readonly caller: AuthenticatedCliCaller;
+    readonly repo?: string;
+    readonly fallbackCwd?: string;
+  }): Promise<{ readonly repoRoot: string; readonly worktrees: readonly WorktreeInfo[] }> {
+    const { repoRoot } = await this.#resolveRepoContext(options);
+    const listRes = await runSafeGit(repoRoot, ['worktree', 'list', '--porcelain', '-z']);
+    if (listRes.code !== 0) {
+      throw new CliHttpError(
+        400,
+        'worktree_list_failed',
+        listRes.stderr.trim() || 'Failed to list Git worktrees.'
+      );
+    }
+
+    const parsed = parsePorcelainWorktreesZ(listRes.stdout);
+    const allChats = await this.#chat.service.list({ includeArchived: false });
+    const callerChatId = options.caller.mode === 'agent_session' ? options.caller.chatId : undefined;
+    const visibleChats =
+      callerChatId === undefined
+        ? allChats
+        : allChats.filter(
+            (c) => c.chatId === callerChatId || c.parentChatId === callerChatId
+          );
+
+    const chatsByCanonicalDir = new Map<string, ChatSummary[]>();
+    for (const chat of visibleChats) {
+      if (!chat.directory) continue;
+      let canonicalDir = path.resolve(chat.directory);
+      try {
+        canonicalDir = realpathSync(canonicalDir);
+      } catch {
+        // ignore missing directory
+      }
+      const list = chatsByCanonicalDir.get(canonicalDir) ?? [];
+      list.push(chat);
+      chatsByCanonicalDir.set(canonicalDir, list);
+    }
+
+    const managedBase = this.managedWorktreesRootDir;
+    const worktrees: WorktreeInfo[] = [];
+
+    for (let i = 0; i < parsed.length; i += 1) {
+      const entry = parsed[i]!;
+      const isMain = i === 0 || entry.path === repoRoot;
+      let dirty = false;
+      if (!entry.prunable && !entry.bare && existsSync(entry.path)) {
+        const stRes = await runSafeGit(entry.path, ['status', '--porcelain'], 5_000).catch(() => ({
+          code: 1,
+          stdout: '',
+          stderr: ''
+        }));
+        if (stRes.code === 0 && stRes.stdout.trim() !== '') {
+          dirty = true;
+        }
+      }
+
+      const isUnderManagedDir =
+        isWithinDirectory(managedBase, entry.path) && entry.path !== managedBase;
+      const isUnderSandboxWorktrees =
+        this.#workspaceRoots.isStrictProjectRoots &&
+        this.#workspaceRoots
+          .getStaticPinnedRoots()
+          .some((root) =>
+            isWithinDirectory(path.join(root.canonicalPath, '.sidera-worktrees'), entry.path)
+          );
+      const isManaged =
+        !isMain &&
+        (this.#workspaceRoots.isManagedWorktree(entry.path) ||
+          isUnderManagedDir ||
+          isUnderSandboxWorktrees);
+      const boundChats = (chatsByCanonicalDir.get(entry.path) ?? []).map((c) => ({
+        chatId: c.chatId,
+        title: c.title,
+        roleId: c.roleId,
+        status: c.status,
+        running: c.currentExecutionId !== undefined || c.currentInputId !== undefined
+      }));
+
+      worktrees.push({
+        path: entry.path,
+        ...(isManaged ? { slug: path.basename(entry.path) } : {}),
+        branch: entry.branch,
+        head: entry.head,
+        detached: entry.detached,
+        isMain,
+        isManaged,
+        dirty,
+        locked: entry.locked,
+        prunable: entry.prunable,
+        repoRoot,
+        chats: boundChats
+      });
+    }
+
+    return { repoRoot, worktrees };
+  }
+
+  async createWorktree(input: WorktreeCreateInput): Promise<WorktreeInfo> {
+    const rawSlug =
+      input.name?.trim() ||
+      (input.branch?.trim() ? deriveWorktreeSlugFromBranch(input.branch) : '');
+    if (!rawSlug) {
+      throw new CliHttpError(
+        400,
+        'invalid_request',
+        'Worktree creation requires --name <slug> or --branch <branch>.'
+      );
+    }
+    if (!isValidWorktreeSlug(rawSlug)) {
+      throw new CliHttpError(
+        400,
+        'invalid_request',
+        `Invalid worktree slug '${rawSlug}'. Allowed: [a-z0-9][a-z0-9._-]{0,63} without '..'.`
+      );
+    }
+
+    const { repoRoot, authorizedRoots } = await this.#resolveRepoContext({
+      caller: input.caller,
+      ...(input.repo === undefined ? {} : { repo: input.repo }),
+      ...(input.fallbackCwd === undefined ? {} : { fallbackCwd: input.fallbackCwd })
+    });
+
+    const prefix = input.defaultBranchPrefix ?? 'worktree';
+    const branch = await this.#validateBranchName(repoRoot, input.branch ?? `${prefix}/${rawSlug}`);
+
+    const baseRef = input.base?.trim();
+    if (baseRef !== undefined) {
+      if (baseRef === '' || baseRef.startsWith('-') || /[\0\r\n]/.test(baseRef)) {
+        throw new CliHttpError(400, 'invalid_request', `Invalid --base reference '${input.base}'.`);
+      }
+      const verifyBase = await runSafeGit(repoRoot, [
+        'rev-parse',
+        '--verify',
+        '--end-of-options',
+        `${baseRef}^{commit}`
+      ]);
+      if (verifyBase.code !== 0) {
+        throw new CliHttpError(
+          400,
+          'worktree_invalid_base',
+          `Base reference '${baseRef}' does not resolve to a valid commit in '${repoRoot}'.`
+        );
+      }
+    }
+
+    const { parentDir, targetPath } = this.#resolveTargetWorktreePath({
+      repoRoot,
+      slug: rawSlug,
+      ...(input.targetPath === undefined ? {} : { explicitPath: input.targetPath }),
+      authorizedRoots
+    });
+    this.#assertTargetPathAvailable(targetPath);
+
+    // Check active worktrees for branch conflict or target path overlap before writing anything.
+    const existingList = await runSafeGit(repoRoot, ['worktree', 'list', '--porcelain', '-z']);
+    if (existingList.code !== 0) {
+      throw new CliHttpError(400, 'worktree_list_failed', existingList.stderr.trim() || 'Git error.');
+    }
+    const parsedExisting = parsePorcelainWorktreesZ(existingList.stdout);
+    const conflictBranch = parsedExisting.find((w) => w.branch === branch);
+    if (conflictBranch !== undefined) {
+      throw new CliHttpError(
+        409,
+        'worktree_branch_conflict',
+        `Branch '${branch}' is already checked out at worktree '${conflictBranch.path}'.`
+      );
+    }
+    if (parsedExisting.some((w) => w.path === targetPath)) {
+      throw new CliHttpError(
+        409,
+        'worktree_path_exists',
+        `Target path '${targetPath}' is already registered as a Git worktree.`
+      );
+    }
+
+    const branchExistsRes = await runSafeGit(repoRoot, [
+      'show-ref',
+      '--verify',
+      '--quiet',
+      `refs/heads/${branch}`
+    ]);
+    const branchExists = branchExistsRes.code === 0;
+    if (branchExists && baseRef !== undefined) {
+      throw new CliHttpError(
+        409,
+        'worktree_branch_conflict',
+        `Branch '${branch}' already exists and cannot be combined with '--base ${baseRef}'.`
+      );
+    }
+
+    if (!branchExists && baseRef === undefined) {
+      const headCheck = await runSafeGit(repoRoot, ['rev-parse', '--verify', 'HEAD^{commit}']);
+      if (headCheck.code !== 0) {
+        throw new CliHttpError(
+          400,
+          'worktree_invalid_base',
+          'Repository has no HEAD commit yet; create an initial commit before creating worktrees.'
+        );
+      }
+    }
+
+    mkdirSync(parentDir, { recursive: true, mode: 0o700 });
+    const addArgs = branchExists
+      ? ['worktree', 'add', '--', targetPath, branch]
+      : ['worktree', 'add', '-b', branch, targetPath, baseRef ?? 'HEAD'];
+
+    const addRes = await runSafeGit(repoRoot, addArgs);
+    if (addRes.code !== 0) {
+      throw new CliHttpError(
+        409,
+        'worktree_create_failed',
+        addRes.stderr.trim() || `git worktree add failed for '${targetPath}'.`
+      );
+    }
+
+    const canonicalCreated = realpathSync(targetPath);
+    const creatorChatId = input.caller.mode === 'agent_session' ? input.caller.chatId : undefined;
+    const pinned = this.#workspaceRoots.authorizeManagedWorktree(canonicalCreated, creatorChatId);
+    if (pinned === undefined) {
+      await runSafeGit(repoRoot, ['worktree', 'remove', '--force', canonicalCreated]).catch(
+        () => undefined
+      );
+      await runSafeGit(repoRoot, ['worktree', 'prune']).catch(() => undefined);
+      throw new CliHttpError(
+        403,
+        'project_not_authorized',
+        `Created worktree '${canonicalCreated}' could not be authorized under workspace security policy.`
+      );
+    }
+
+    const headShaRes = await runSafeGit(canonicalCreated, ['rev-parse', 'HEAD']).catch(() => ({
+      code: 1,
+      stdout: '',
+      stderr: ''
+    }));
+    return {
+      path: canonicalCreated,
+      slug: rawSlug,
+      branch,
+      head: headShaRes.code === 0 ? headShaRes.stdout.trim() || null : null,
+      detached: false,
+      isMain: false,
+      isManaged: true,
+      dirty: false,
+      locked: false,
+      prunable: false,
+      repoRoot,
+      chats: []
+    };
+  }
+
+  /** Best-effort rollback used when spawn/dispatch fails cleanly after creating a worktree. */
+  async rollbackCreatedWorktree(repoRoot: string, worktreePath: string): Promise<void> {
+    this.#workspaceRoots.revokeManagedWorktree(worktreePath);
+    const rmRes = await runSafeGit(repoRoot, ['worktree', 'remove', '--force', worktreePath]).catch(
+      () => undefined
+    );
+    if (rmRes === undefined || rmRes.code !== 0) {
+      rmSync(worktreePath, { recursive: true, force: true });
+    }
+    await runSafeGit(repoRoot, ['worktree', 'prune']).catch(() => undefined);
+  }
+
+  /**
+   * Validate an existing worktree/directory path for `dispatch start --worktree <absPath>`.
+   */
+  async inspectExistingWorkspaceForDispatch(
+    rawPath: string
+  ): Promise<{
+    readonly worktreePath: string;
+    readonly repoRoot?: string;
+    readonly branch: string | null;
+    readonly isManaged: boolean;
+  }> {
+    const clean = assertValidInputPathString(rawPath, 'worktree');
+    const canonicalPath = canonicalizeExistingDirectoryStrict(clean, 'Worktree');
+    const authorizedRoots = this.#workspaceRoots.getAuthorizedRoots();
+    if (this.#workspaceRoots.isStrictProjectRoots) {
+      const matched = isPathInsidePinnedRoots(
+        canonicalPath,
+        this.#workspaceRoots.getStaticPinnedRoots()
+      );
+      if (matched === undefined) {
+        throw new CliHttpError(
+          403,
+          'project_not_authorized',
+          'Existing worktree path is outside strict SIDERA_PROJECT_ROOT sandbox.'
+        );
+      }
+      assertNoSymlinkBetween(matched.canonicalPath, canonicalPath, 'Worktree path');
+    } else if (authorizedRoots.hasExplicitProjectRoots) {
+      const matched = isPathInsidePinnedRoots(canonicalPath, authorizedRoots.pinnedRoots);
+      if (matched === undefined) {
+        throw new CliHttpError(
+          403,
+          'project_not_authorized',
+          'Existing worktree path is outside configured authorized project roots.'
+        );
+      }
+      assertNoSymlinkBetween(matched.canonicalPath, canonicalPath, 'Worktree path');
+    }
+
+    const [topRes, commonRes, branchRes] = await Promise.all([
+      runSafeGit(canonicalPath, ['rev-parse', '--show-toplevel']).catch(() => ({
+        code: 1,
+        stdout: '',
+        stderr: ''
+      })),
+      runSafeGit(canonicalPath, ['rev-parse', '--git-common-dir']).catch(() => ({
+        code: 1,
+        stdout: '',
+        stderr: ''
+      })),
+      runSafeGit(canonicalPath, ['symbolic-ref', '--quiet', '--short', 'HEAD']).catch(() => ({
+        code: 1,
+        stdout: '',
+        stderr: ''
+      }))
+    ]);
+
+    let repoRoot: string | undefined;
+    if (topRes.code === 0 && commonRes.code === 0 && topRes.stdout.trim() && commonRes.stdout.trim()) {
+      try {
+        const top = realpathSync(path.resolve(canonicalPath, topRes.stdout.trim()));
+        const common = realpathSync(path.resolve(canonicalPath, commonRes.stdout.trim()));
+        repoRoot = path.basename(common) === '.git' ? path.dirname(common) : top;
+      } catch {
+        repoRoot = undefined;
+      }
+    }
+
+    return {
+      worktreePath: canonicalPath,
+      ...(repoRoot === undefined ? {} : { repoRoot }),
+      branch: branchRes.code === 0 ? branchRes.stdout.trim() || null : null,
+      isManaged: this.#workspaceRoots.isManagedWorktree(canonicalPath)
+    };
+  }
+
+  async removeWorktree(input: WorktreeRemoveInput): Promise<WorktreeRemoveResult> {
+    const rawTarget = input.target.trim();
+    if (rawTarget === '') {
+      throw new CliHttpError(400, 'invalid_request', 'Target slug, branch, or path is required.');
+    }
+
+    const listRes = await this.listWorktrees({
+      caller: input.caller,
+      ...(input.repo === undefined ? {} : { repo: input.repo }),
+      ...(input.fallbackCwd === undefined ? {} : { fallbackCwd: input.fallbackCwd })
+    });
+
+    const resolvedTarget = path.isAbsolute(rawTarget) ? path.resolve(rawTarget) : undefined;
+    let canonicalTarget = resolvedTarget;
+    if (resolvedTarget !== undefined) {
+      try {
+        canonicalTarget = realpathSync(resolvedTarget);
+      } catch {
+        canonicalTarget = resolvedTarget;
+      }
+    }
+
+    const matches = listRes.worktrees.filter((entry) => {
+      if (canonicalTarget !== undefined && entry.path === canonicalTarget) return true;
+      if (entry.branch === rawTarget) return true;
+      if (entry.isManaged && entry.slug === rawTarget) return true;
+      return false;
+    });
+
+    if (matches.length === 0) {
+      throw new CliHttpError(404, 'worktree_not_found', `No Git worktree matched '${rawTarget}'.`);
+    }
+    if (matches.length > 1) {
+      throw new CliHttpError(
+        409,
+        'worktree_ambiguous',
+        `Multiple worktrees matched '${rawTarget}'; specify the full path.`
+      );
+    }
+
+    const entry = matches[0]!;
+    if (entry.isMain) {
+      throw new CliHttpError(
+        400,
+        'worktree_cannot_remove_main',
+        'Cannot remove the main repository worktree.'
+      );
+    }
+
+    const allActiveChats = await this.#chat.service.list({ includeArchived: false });
+    const chatsAtPath = allActiveChats.filter((chat) => {
+      if (!chat.directory) return false;
+      try {
+        return realpathSync(path.resolve(chat.directory)) === entry.path;
+      } catch {
+        return path.resolve(chat.directory) === entry.path;
+      }
+    });
+
+    const removeCallerChatId = input.caller.mode === 'agent_session' ? input.caller.chatId : undefined;
+    if (removeCallerChatId !== undefined) {
+      const hasUnrelated = chatsAtPath.some((c) => c.parentChatId !== removeCallerChatId);
+      const hasChildChat = chatsAtPath.some((c) => c.parentChatId === removeCallerChatId);
+      const hasChildDispatch =
+        input.hasDispatchForWorktree?.(removeCallerChatId, entry.path) === true;
+      const createdByCaller =
+        this.#workspaceRoots.getManagedWorktreeCreator(entry.path) === removeCallerChatId;
+
+      if (
+        !entry.isManaged ||
+        hasUnrelated ||
+        (!hasChildChat && !hasChildDispatch && !createdByCaller)
+      ) {
+        throw new CliHttpError(
+          403,
+          'cli_caller_scope_denied',
+          'agent_session may remove only managed worktrees created by itself for direct child tasks.'
+        );
+      }
+    }
+
+    const force = input.force === true;
+    if (!force) {
+      if (entry.dirty) {
+        throw new CliHttpError(
+          409,
+          'worktree_dirty',
+          `Worktree '${entry.path}' has uncommitted changes; pass --force to remove anyway.`
+        );
+      }
+      for (const chat of chatsAtPath) {
+        const inputs = await this.#chat.service.inputs(chat.chatId, { limit: 100 });
+        if (!isChatSettled(chat, inputs)) {
+          throw new CliHttpError(
+            409,
+            'worktree_chat_busy',
+            `Chat '${chat.title}' (${chat.chatId}) in worktree '${entry.path}' is still active; pass --force to stop and remove.`
+          );
+        }
+      }
+    } else {
+      for (const chat of chatsAtPath) {
+        const inputs = await this.#chat.service.inputs(chat.chatId, { limit: 100 });
+        if (!isChatSettled(chat, inputs)) {
+          await this.#chat.service
+            .stop(chat.chatId, { operationId: randomUUID() })
+            .catch(() => undefined);
+        }
+      }
+    }
+
+    const removeArgs = ['worktree', 'remove', ...(force ? ['--force'] : []), entry.path];
+    const rmRes = await runSafeGit(entry.repoRoot, removeArgs);
+    if (rmRes.code !== 0) {
+      throw new CliHttpError(
+        409,
+        'worktree_remove_failed',
+        rmRes.stderr.trim() || `git worktree remove failed for '${entry.path}'.`
+      );
+    }
+    await runSafeGit(entry.repoRoot, ['worktree', 'prune']).catch(() => undefined);
+
+    this.#workspaceRoots.revokeManagedWorktree(entry.path);
+
+    const archivedChatIds: string[] = [];
+    if (input.archiveChats === true) {
+      const targetArchiveChats =
+        removeCallerChatId === undefined
+          ? chatsAtPath
+          : chatsAtPath.filter((c) => c.parentChatId === removeCallerChatId);
+      for (const chat of targetArchiveChats) {
+        try {
+          const fresh = await this.#chat.service.read(chat.chatId);
+          if (fresh.status !== 'archived') {
+            await this.#chat.service.archive(chat.chatId, {
+              expectedRevision: fresh.revision
+            });
+            archivedChatIds.push(chat.chatId);
+          }
+        } catch {
+          // Best-effort archival if a concurrent operation just stopped/archived the chat.
+        }
+      }
+    }
+
+    return {
+      removedPath: entry.path,
+      branch: entry.branch,
+      archivedChatIds,
+      forced: force
+    };
+  }
+}
