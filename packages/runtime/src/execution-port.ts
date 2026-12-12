@@ -14,7 +14,11 @@ export interface OarExecutionPortProvider {
   openLiveSession(
     nativeSessionId: string,
     preparationId: string,
-    options?: { readonly signal?: AbortSignal }
+    options?: {
+      readonly signal?: AbortSignal;
+      readonly sessionEnvironment?: Readonly<Record<string, string>>;
+      readonly prependPath?: readonly string[];
+    }
   ): Promise<OarLiveSessionHandle>;
   getExistingLiveSession(nativeSessionId: string): OarLiveSessionHandle | undefined;
   getLiveSessionByHandleId(handleId: string): OarLiveSessionHandle | undefined;

@@ -232,6 +232,16 @@ export interface RuntimeExecutionRequest {
    * this start creates a new native session. Never appended to system prompts.
    */
   readonly handoffHistory?: readonly RuntimeHandoffTurn[];
+  /**
+   * Optional caller-context environment variables injected on standard coding
+   * turns (never on `builder_readonly` or verification-only sessions).
+   */
+  readonly sessionEnvironment?: Readonly<Record<string, string>>;
+  /**
+   * Optional absolute PATH entries prepended for standard coding turns. Empty
+   * strings and relative paths are dropped before launching OAR sessions.
+   */
+  readonly prependPath?: readonly string[];
 }
 
 export type OperationStatus = 'accepted' | 'busy' | 'rejected' | 'unknown';
@@ -937,14 +947,20 @@ export interface RuntimeNativeSession {
   readonly status: 'ready' | 'unverified';
 }
 
+export interface CreateSessionInput {
+  readonly preparationId: Uuid;
+  readonly title?: string;
+  /** Optional read-only earlier-turn snapshot for an on-demand history tool. */
+  readonly handoffHistory?: readonly RuntimeHandoffTurn[];
+  /** Optional caller-context environment variables for standard coding turns. */
+  readonly sessionEnvironment?: Readonly<Record<string, string>>;
+  /** Optional absolute PATH entries prepended for standard coding turns. */
+  readonly prependPath?: readonly string[];
+}
+
 export interface RuntimeNativeSessionService {
   prepare(request: RuntimePreparationRequest): Promise<RuntimePreparation>;
-  createSession(input: {
-    readonly preparationId: Uuid;
-    readonly title?: string;
-    /** Optional read-only earlier-turn snapshot for an on-demand history tool. */
-    readonly handoffHistory?: readonly RuntimeHandoffTurn[];
-  }): Promise<RuntimeNativeSession>;
+  createSession(input: CreateSessionInput): Promise<RuntimeNativeSession>;
   /** Reads the original owned native id; may promote an unverified row to ready. */
   getSession(reference: string | NativeSessionRef): Promise<RuntimeNativeSession>;
   /** Explicit alias for reconciling an unverified owned native id. */

@@ -14,6 +14,7 @@ import {
 } from '@sidera/catalog';
 import {
   createChatModule,
+  type ChatCallerEnvironmentProvider,
   type ChatDatabase,
   type ChatImageCapability,
   type ChatModule,
@@ -89,6 +90,7 @@ export interface CreateSideraModulesOptions {
     request: import('@sidera/chat').ChatImageCapabilityRequest
   ) => Promise<ChatImageCapability>;
   readonly chatPollIntervalMs?: number;
+  readonly chatCallerEnvironmentProvider?: ChatCallerEnvironmentProvider;
   /** Product-owned mutable memory root; omitted leaves managed memory unavailable. */
   readonly memoryConnectionsRoot?: string;
   readonly memoryEngine?: () => MemoryEngine;
@@ -366,7 +368,10 @@ export function createSideraModules(
         : { attachmentsDirectory: options.chatAttachmentsDirectory }),
       ...(options.chatPollIntervalMs === undefined
         ? {}
-        : { pollIntervalMs: options.chatPollIntervalMs })
+        : { pollIntervalMs: options.chatPollIntervalMs }),
+      ...(options.chatCallerEnvironmentProvider === undefined
+        ? {}
+        : { callerEnvironmentProvider: options.chatCallerEnvironmentProvider })
     })
   };
 }

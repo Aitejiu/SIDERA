@@ -1103,14 +1103,44 @@ export class ChatStore {
     })();
   }
 
-  setTodoSummary(chatId: string, summary: ChatTodoSummaryState): boolean {
+  setTodoSummary(chatId: string, summary: ChatTodoSummaryState | null): boolean {
     const result = this.#db
       .prepare(
         `UPDATE chat_chats SET todo_summary_json = ?, updated_at = ?
          WHERE chat_id = ? AND status = 'active'`
       )
-      .run(JSON.stringify(summary), this.#now(), chatId);
+      .run(summary === null ? null : JSON.stringify(summary), this.#now(), chatId);
     return result.changes === 1;
+  }
+
+  updateTodos(
+    chatId: string,
+    summary: ChatTodoSummaryState | null,
+    recordData: Readonly<Record<string, unknown>>
+  ):
+    | { readonly status: 'ok'; readonly record: ChatRecord }
+    | { readonly status: 'missing' }
+    | { readonly status: 'archived' } {
+    return this.#db.transaction(() => {
+      const chat = this.getChat(chatId);
+      if (chat === undefined) return { status: 'missing' as const };
+      if (chat.status === 'archived') return { status: 'archived' as const };
+      const now = this.#now();
+      this.#db
+        .prepare(
+          `UPDATE chat_chats SET todo_summary_json = ?, updated_at = ?
+           WHERE chat_id = ? AND status = 'active'`
+        )
+        .run(summary === null ? null : JSON.stringify(summary), now, chatId);
+      const record = this.#appendRecordRow({
+        chatId,
+        kind: 'chat.todo_updated',
+        data: recordData
+      });
+      return record === undefined
+        ? { status: 'missing' as const }
+        : { status: 'ok' as const, record };
+    })();
   }
 
   completeSetDirectory(input: {

@@ -201,3 +201,12 @@ Migration `0010-chat-triage-and-lineage` adds nullable `chat_chats.parent_chat_i
 ## UX-HANDY-1 dynamic project roots
 
 `ChatModuleOptions` / `ChatServiceImplOptions` expose the headless callback `additionalProjectRoots?: () => readonly string[]`. `ChatServiceImpl.#projectRootsNow()` merges the constructor roots, this live callback and the default workspace root, then keeps only canonical existing directories. The callback is re-read for every authorization decision so a host-owned native picker can authorize a directory without restarting the service; it introduces no dependency on the server, Web or a picker implementation. The existing fixed `projectRoots` behavior and the default-workspace-only fallback are unchanged.
+
+## CLI-M1 caller injection hook and chat-scoped todo/note/UI operations
+
+`ChatModuleOptions` / `ChatServiceImplOptions` expose an optional `callerEnvironmentProvider?: ChatCallerEnvironmentProvider`. When supplied, `#dispatchChat` and `#trySessionLostHandoff` request per-turn `sessionEnvironment` / `prependPath` injections (forwarded to `RuntimeExecutionGateway.start`, never persisted in SQLite), `#completeAcceptedStart` / `#recoverStarting` / `#poll` notify `bindNativeSession` whenever a `nativeSessionRef` is bound, and `archive` / `deleteArchived` / `restartContext` call `revokeChat` to invalidate shared caller leases.
+
+`ChatService` adds three active-chat methods (preserving all existing archive/validation guards and publishing live `ChatRecord` updates via SSE):
+- `updateTodos(chatId, { items })`: validates up to 24 `{ content, status, activeForm? }` items, atomically updates `chat_chats.todo_summary_json` (clearing to `NULL` when `items` is empty), and appends `chat.todo_updated` (`extractTodoSummaryFromRecords` also resets/overrides on `chat.todo_updated`).
+- `appendAgentNote(chatId, { text, status? })`: appends `chat.agent_note` for concise agent status/progress notes.
+- `appendUiCommand(chatId, { action, path?, layout?, executionId? })`: appends `ui.command` (`open_file` | `open_diff` | `focus_chat`) consumed live by mounted Web chat workspaces.

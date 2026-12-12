@@ -183,3 +183,9 @@ The internal optional port `info`/`turnSnapshot` is implemented only by the exis
 
 - `OpenCode` 的 `plan` 权限模式映射为原生 `launchArgs: ['--agent','plan']`，`Pi` 在适配器未拒绝 `disallowedTools` 时映射为只读工具禁用；`Antigravity` 在当前 OAR 适配器明确拒绝 `disallowedTools` 时仍如实只暴露 `full-access`，不伪造只读能力，且不向系统提示词注入任何角色或模型文案。
 - `probeMcpServer` 超时结果保留 `error.code === 'timeout'`，同时以中文诊断展示超时毫秒数与可用 `stderr` 摘要；`ENOENT` 启动失败格式化为缺失命令提示，敏感值仍经 `redactSecrets`。
+
+### CLI-M1 受控调用者环境注入与脱敏
+
+- `RuntimeExecutionRequest` 与 `CreateSessionInput` 支持可选 `sessionEnvironment?: Readonly<Record<string, string>>` 和 `prependPath?: readonly string[]`，两者均排除在幂等 `requestHash` 之外以保持 OAR-1 账本兼容并允许重试轮换调用者令牌。
+- `OarSessionService` 在 `createSession` / `openLiveSession` 中合并 `sessionEnvironment`（不覆盖 runtime config 显式环境键）并通过 `mergeSanitizedPath` 将 `prependPath` 前置进 `PATH`，自动剔除空段与非绝对路径段（防止 OpenCode `shared-session` 拒绝启动）。`permissionProfile === 'builder_readonly'` 与 `verificationReadOnly` 会话强制屏蔽上述注入（零 `SIDERA_CALLER_TOKEN` / zero `cli-bin` PATH）；内存会话复用签名同步校验 `callerEnvSignature`。
+- `extractProxySensitiveValues` 提取 `SIDERA_CALLER_TOKEN`，配合 `DefaultOarRuntimeAdapter` 与 `RuntimeExecutionService` 在 `reply.delta`、`reasoning.delta`、`tool.*`、`turn.completed` / `turn.failed` 及拒绝回执中进行严格字面脱敏（替换为 `[redacted]`）。

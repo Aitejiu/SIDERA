@@ -1,7 +1,11 @@
 #!/usr/bin/env node
+import { realpathSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+
+import { isServerModeInvocation } from './cli/parser.js';
+import { runSideraCli } from './cli/runner.js';
 
 import type { FastifyServerOptions } from 'fastify';
 import type {
@@ -160,10 +164,32 @@ async function runCli(): Promise<void> {
   );
 }
 
-const entry = process.argv[1] ? pathToFileURL(path.resolve(process.argv[1])).href : '';
-if (entry === import.meta.url) {
-  runCli().catch((error: unknown) => {
-    console.error(error instanceof Error ? error.message : String(error));
-    process.exitCode = 1;
-  });
+function resolvedEntryUrl(rawArg: string | undefined): string {
+  if (!rawArg) return '';
+  try {
+    return pathToFileURL(realpathSync(path.resolve(rawArg))).href;
+  } catch {
+    return pathToFileURL(path.resolve(rawArg)).href;
+  }
+}
+
+const entry = resolvedEntryUrl(process.argv[1]);
+const selfUrl = resolvedEntryUrl(new URL(import.meta.url).pathname);
+if (entry === selfUrl || entry === import.meta.url) {
+  const argv = process.argv.slice(2);
+  if (!isServerModeInvocation(argv)) {
+    runSideraCli(argv)
+      .then((code) => {
+        process.exitCode = code;
+      })
+      .catch((error: unknown) => {
+        console.error(error instanceof Error ? error.message : String(error));
+        process.exitCode = 1;
+      });
+  } else {
+    runCli().catch((error: unknown) => {
+      console.error(error instanceof Error ? error.message : String(error));
+      process.exitCode = 1;
+    });
+  }
 }

@@ -60,6 +60,11 @@ import {
   registerSkillImportRoutes,
   type HostSkillDirectoryInput
 } from './routes/skills-import.js';
+import { CliAuthManager, CliHttpError } from './cli/auth.js';
+import { safeRemoveRuntimeEndpoint, writeRuntimeEndpointArtifacts } from './cli/endpoint.js';
+import { UiEventBus } from './cli/ui-events.js';
+import { registerCliRoutes } from './routes/cli.js';
+import { registerUiEventRoutes } from './routes/ui-events.js';
 import { registerMcpProbeRoutes } from './routes/mcp-probe.js';
 import { MemoryConnectionError } from './memory/errors.js';
 import { acquireServiceLock, type ServiceLock } from './storage/lock.js';
@@ -125,6 +130,8 @@ export interface SideraApp {
   readonly app: FastifyInstance;
   readonly modules: SideraModules;
   readonly database: DatabaseHandle;
+  readonly cliAuth: CliAuthManager;
+  readonly uiEvents: UiEventBus;
   readonly startedAt: string;
   close(): Promise<void>;
 }
@@ -198,9 +205,27 @@ async function closeResources(
   lock: ServiceLock,
   loginHost: LoginHostLauncher | undefined = undefined,
   interactiveTerminalStreams: InteractiveTerminalStreamController | undefined = undefined,
-  builderWorkspaceRoot: string | undefined = undefined
+  builderWorkspaceRoot: string | undefined = undefined,
+  cliCleanup?: {
+    readonly dataDir: string;
+    readonly uiEvents: UiEventBus;
+    readonly cliAuth: CliAuthManager;
+  }
 ): Promise<void> {
   let primaryError: unknown;
+
+  if (cliCleanup !== undefined) {
+    try {
+      cliCleanup.uiEvents.close();
+      cliCleanup.cliAuth.close();
+      safeRemoveRuntimeEndpoint(cliCleanup.dataDir, {
+        pid: process.pid,
+        localCliToken: cliCleanup.cliAuth.localCliToken
+      });
+    } catch (error) {
+      primaryError ??= error;
+    }
+  }
 
   if (loginHost) {
     try {
@@ -478,6 +503,8 @@ export async function createSideraApp(
   let modules: SideraModules | undefined = options.modules;
   const loginHost = options.runtimeLoginHost ?? new UnavailableLoginHost();
   let interactiveTerminalStreams: InteractiveTerminalStreamController | undefined;
+  const cliAuth = new CliAuthManager({ dataDir: options.dataDir });
+  const uiEvents = new UiEventBus();
 
   try {
     const migrations = options.modules
@@ -592,9 +619,15 @@ export async function createSideraApp(
         memoryConnectionsRoot: path.join(options.dataDir, 'memory-connections'),
         ...(options.chatPollIntervalMs === undefined
           ? {}
-          : { chatPollIntervalMs: options.chatPollIntervalMs })
+          : { chatPollIntervalMs: options.chatPollIntervalMs }),
+        chatCallerEnvironmentProvider: cliAuth.callerEnvironmentProvider
       });
     const openedModules = modules;
+    cliAuth.attachModules({
+      runtime: openedModules.runtime,
+      chat: openedModules.chat,
+      catalog: openedModules.catalog
+    });
 
     let closing = false;
     let startupSyncPromise: Promise<void> | undefined;
@@ -657,8 +690,51 @@ export async function createSideraApp(
     registerMemoryConnectionRoutes(app, openedModules.memoryConnections);
     const startedAt = new Date().toISOString();
     const healthModules = moduleStates(openedModules);
+    registerUiEventRoutes(app, uiEvents);
+    registerCliRoutes(app, {
+      auth: cliAuth,
+      uiEvents,
+      runtime: openedModules.runtime,
+      catalog: openedModules.catalog,
+      chat: openedModules.chat,
+      defaultWorkspaceDirectory: path.join(options.dataDir, 'chat-workspace'),
+      startedAt,
+      version: SERVICE_VERSION
+    });
+    app.addHook('onListen', async () => {
+      const addresses = (app?.addresses() ?? []).filter(
+        (entry): entry is Exclude<typeof entry, string> => typeof entry !== 'string'
+      );
+      const preferred =
+        addresses.find((a) => a.family === 'IPv4' || a.address === '127.0.0.1') ?? addresses[0];
+      if (preferred === undefined) return;
+      const host =
+        preferred.family === 'IPv6' && !preferred.address.startsWith('[')
+          ? `[${preferred.address}]`
+          : preferred.address;
+      const baseUrl = `http://${host}:${preferred.port}`;
+      cliAuth.setBaseUrl(baseUrl);
+      writeRuntimeEndpointArtifacts({
+        dataDir: options.dataDir,
+        pid: process.pid,
+        baseUrl,
+        localCliToken: cliAuth.localCliToken,
+        startedAt,
+        workspaceRoot: path.resolve(options.dataDir, 'chat-workspace')
+      });
+    });
 
     app.setErrorHandler((error, request, reply) => {
+      if (error instanceof CliHttpError) {
+        reply.code(error.statusCode);
+        return {
+          ok: false,
+          error: {
+            code: error.code,
+            message: error.message
+          }
+        };
+      }
       if (error instanceof CatalogModuleError) {
         return sendCatalogError(reply, error);
       }
@@ -779,6 +855,8 @@ export async function createSideraApp(
       app,
       modules: openedModules,
       database: openedDatabase,
+      cliAuth,
+      uiEvents,
       startedAt,
       close(): Promise<void> {
         closing = true;
@@ -789,7 +867,8 @@ export async function createSideraApp(
           lock,
           loginHost,
           interactiveTerminalStreams,
-          builderWorkspaceRoot
+          builderWorkspaceRoot,
+          { dataDir: options.dataDir, uiEvents, cliAuth }
         );
         return closePromise;
       }
@@ -798,7 +877,16 @@ export async function createSideraApp(
     return handle;
   } catch (error) {
     try {
-      await closeResources(app, modules, database, lock, loginHost, interactiveTerminalStreams);
+      await closeResources(
+        app,
+        modules,
+        database,
+        lock,
+        loginHost,
+        interactiveTerminalStreams,
+        undefined,
+        { dataDir: options.dataDir, uiEvents, cliAuth }
+      );
     } catch (cleanupError) {
       if (typeof error === 'object' && error !== null) {
         (error as { cleanupError?: unknown }).cleanupError = cleanupError;

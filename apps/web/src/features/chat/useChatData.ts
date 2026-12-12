@@ -108,9 +108,13 @@ export function useChatData(
       if (!liveRef.current) return;
       if (
         record.kind === 'chat.renamed' ||
+        record.kind === 'chat.pinned' ||
+        record.kind === 'chat.unpinned' ||
         record.kind === 'chat.role_switched' ||
         record.kind === 'chat.context_boundary' ||
         record.kind === 'chat.compacted' ||
+        record.kind === 'chat.todo_updated' ||
+        record.kind === 'chat.agent_note' ||
         record.kind === 'directory.changed' ||
         record.kind === 'directory.reconciled' ||
         record.kind === 'queue.paused' ||
@@ -120,7 +124,14 @@ export function useChatData(
         record.kind.startsWith('input.') ||
         record.kind === 'approval'
       ) {
-        if (record.kind !== 'chat.role_switched' && record.kind !== 'chat.compacted') {
+        if (
+          record.kind !== 'chat.role_switched' &&
+          record.kind !== 'chat.compacted' &&
+          record.kind !== 'chat.pinned' &&
+          record.kind !== 'chat.unpinned' &&
+          record.kind !== 'chat.todo_updated' &&
+          record.kind !== 'chat.agent_note'
+        ) {
           // A batch may mix input/control records with a later role event; keep
           // the input refresh required by the earlier record instead of letting
           // the last record decide for the whole batch. A context boundary can

@@ -1552,6 +1552,68 @@ export function App() {
     },
     [chats, go, openObject, refreshChats]
   );
+  const handleOpenChatRef = useRef(handleOpenChat);
+  handleOpenChatRef.current = handleOpenChat;
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.EventSource !== 'function') {
+      return;
+    }
+    const source = new window.EventSource('/api/ui-events');
+    const parsePayload = (raw: string): Record<string, unknown> | undefined => {
+      try {
+        const parsed = JSON.parse(raw) as unknown;
+        return typeof parsed === 'object' && parsed !== null
+          ? (parsed as Record<string, unknown>)
+          : undefined;
+      } catch {
+        return undefined;
+      }
+    };
+    const onChatsChanged = () => {
+      void refreshChats();
+    };
+    const onCatalogChanged = (event: MessageEvent<string>) => {
+      const payload = parsePayload(event.data);
+      const resource = payload?.resource;
+      if (resource === 'roles') {
+        void refreshRoles();
+      } else if (resource === 'runtime-configs') {
+        void refreshConfigs();
+      } else if (resource === 'resources') {
+        void refreshResources();
+      } else {
+        void refreshRoles();
+        void refreshConfigs();
+        void refreshResources();
+      }
+    };
+    const onChatUnread = (event: MessageEvent<string>) => {
+      const payload = parsePayload(event.data);
+      if (typeof payload?.chatId === 'string' && payload.chatId !== '') {
+        setReadState(markChatUnread(payload.chatId));
+      }
+    };
+    const onUiOpenChat = (event: MessageEvent<string>) => {
+      const payload = parsePayload(event.data);
+      if (typeof payload?.chatId === 'string' && payload.chatId !== '') {
+        handleOpenChatRef.current(payload.chatId);
+      }
+    };
+
+    source.addEventListener?.('chats.changed', onChatsChanged as EventListener);
+    source.addEventListener?.('catalog.changed', onCatalogChanged as EventListener);
+    source.addEventListener?.('chat.unread', onChatUnread as EventListener);
+    source.addEventListener?.('ui.open_chat', onUiOpenChat as EventListener);
+
+    return () => {
+      source.removeEventListener?.('chats.changed', onChatsChanged as EventListener);
+      source.removeEventListener?.('catalog.changed', onCatalogChanged as EventListener);
+      source.removeEventListener?.('chat.unread', onChatUnread as EventListener);
+      source.removeEventListener?.('ui.open_chat', onUiOpenChat as EventListener);
+      source.close?.();
+    };
+  }, [refreshChats, refreshConfigs, refreshResources, refreshRoles]);
 
   const handleNewChat = useCallback(() => {
     setDraftFocusNonce((current) => current + 1);

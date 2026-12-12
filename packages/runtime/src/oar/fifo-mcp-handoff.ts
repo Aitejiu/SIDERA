@@ -232,6 +232,14 @@ export function extractProxySensitiveValues(
     }
   }
 
+  const callerToken = env.SIDERA_CALLER_TOKEN;
+  if (typeof callerToken === 'string') {
+    const trimmedToken = callerToken.trim();
+    if (trimmedToken.length >= MIN_STANDALONE_PROXY_SECRET_LENGTH) {
+      values.add(trimmedToken);
+    }
+  }
+
   return [...values].sort((left, right) => right.length - left.length);
 }
 

@@ -52,7 +52,12 @@ import {
   redactSecrets as baseRedactSecrets,
   redactText as baseRedactText
 } from './event-projection.js';
-import { redactProxyUrlUserinfo } from './oar/fifo-mcp-handoff.js';
+import {
+  extractProxySensitiveValues,
+  redactProtocolValueWithSecrets,
+  redactProxyUrlUserinfo,
+  redactSensitiveStrings
+} from './oar/fifo-mcp-handoff.js';
 import type { OarExecutionPortProvider } from './execution-port.js';
 import {
   readSessionContextUsage,
@@ -87,12 +92,16 @@ import {
   type RuntimeStore
 } from './store.js';
 
-function redactSecrets(value: string): string {
-  return baseRedactSecrets(redactProxyUrlUserinfo(value));
+function redactSecrets(value: string, secrets: readonly string[] = []): string {
+  const withoutCaller =
+    secrets.length > 0 ? redactSensitiveStrings(value, secrets) : value;
+  return baseRedactSecrets(redactProxyUrlUserinfo(withoutCaller));
 }
 
-function redactText(value: string): string {
-  return baseRedactText(redactProxyUrlUserinfo(value));
+function redactText(value: string, secrets: readonly string[] = []): string {
+  const withoutCaller =
+    secrets.length > 0 ? redactSensitiveStrings(value, secrets) : value;
+  return baseRedactText(redactProxyUrlUserinfo(withoutCaller));
 }
 
 const GENERIC_TOOL_NAMES: ReadonlySet<string> = new Set(['execute', 'other', 'tool', 'fetch']);
@@ -117,7 +126,11 @@ function acpToolCallIdOf(record: unknown): string | undefined {
 }
 
 /** Extracts a concrete ACP tool title from a raw frame when the first name was generic. */
-export function acpToolRename(record: unknown, initialName: string): AcpToolRename | undefined {
+export function acpToolRename(
+  record: unknown,
+  initialName: string,
+  secrets: readonly string[] = []
+): AcpToolRename | undefined {
   if (!GENERIC_TOOL_NAMES.has(initialName.toLowerCase())) return undefined;
   if (typeof record !== 'object' || record === null) return undefined;
   const raw = record as {
@@ -145,15 +158,25 @@ export function acpToolRename(record: unknown, initialName: string): AcpToolRena
   while (TOOL_PROGRESS_PREFIX.test(title)) {
     title = title.replace(TOOL_PROGRESS_PREFIX, '').trim();
   }
-  title = redactText(title).trim();
+  title = redactText(title, secrets).trim();
   if (title === '' || GENERIC_TOOL_NAMES.has(title.toLowerCase())) return undefined;
   return { toolCallId: fields.toolCallId, name: title };
 }
 
-function projectText(value: unknown): string | undefined {
-  return typeof value === 'string'
-    ? baseProjectText(redactProxyUrlUserinfo(value))
-    : baseProjectText(value);
+function projectText(value: unknown, secrets: readonly string[] = []): string | undefined {
+  const withoutCaller =
+    typeof value === 'string' && secrets.length > 0
+      ? redactSensitiveStrings(value, secrets)
+      : value;
+  return typeof withoutCaller === 'string'
+    ? baseProjectText(redactProxyUrlUserinfo(withoutCaller))
+    : baseProjectText(withoutCaller);
+}
+
+function projectValueWithSecrets(value: unknown, secrets: readonly string[] = []): unknown {
+  const withoutCaller =
+    secrets.length > 0 ? redactProtocolValueWithSecrets(value, secrets) : value;
+  return projectValue(withoutCaller);
 }
 
 const UUID_PATTERN =
@@ -437,6 +460,7 @@ interface ExecutionHandleBinding {
   readonly afterSeq: number;
   readonly preparationId: string;
   readonly startedWhileSessionRunning: boolean;
+  readonly callerSecrets?: readonly string[];
 }
 
 interface InFlightDispatchEntry {
@@ -490,6 +514,7 @@ interface ActiveExecutionRun {
   reportedVariant: string | undefined;
   readonly toolNames: Map<string, string>;
   readonly toolRenames: Set<string>;
+  readonly callerSecrets: readonly string[];
 }
 
 function eventInputIdsOf(event: {
@@ -556,7 +581,7 @@ function findTerminalOutcomeInRecords(
             outcome: 'failed',
             failure: body.outcome.failure,
             reasonCode: body.outcome.failure,
-            message: redactText(body.outcome.reason)
+            message: redactText(body.outcome.reason, binding.callerSecrets)
           }
         };
       }
@@ -578,7 +603,9 @@ function findTerminalOutcomeInRecords(
           data: {
             outcome: 'failed',
             reasonCode,
-            ...(body.message === undefined ? {} : { message: redactText(body.message) })
+            ...(body.message === undefined
+              ? {}
+              : { message: redactText(body.message, binding.callerSecrets) })
           }
         };
       }
@@ -839,6 +866,26 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
       }
     }
 
+    if (
+      request.sessionEnvironment !== undefined &&
+      (typeof request.sessionEnvironment !== 'object' ||
+        request.sessionEnvironment === null ||
+        Array.isArray(request.sessionEnvironment))
+    ) {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        "'sessionEnvironment' must be a plain object.",
+        'invalid_request'
+      );
+    }
+    if (request.prependPath !== undefined && !Array.isArray(request.prependPath)) {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        "'prependPath' must be an array of strings.",
+        'invalid_request'
+      );
+    }
+
     const workspaceDirectory = accessibleWorkspace(request.workspaceDirectory);
     this.#authorizer.authorize('execution.start', {
       actor: 'local-owner',
@@ -863,10 +910,16 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
       workspaceDirectory,
       ...(handoffHistory === undefined ? {} : { handoffHistory })
     };
+    const {
+      sessionEnvironment: _omittedSessionEnv,
+      prependPath: _omittedPrependPath,
+      ...hashableCanonicalRequest
+    } = canonicalRequest;
     // R1-11: Exact OAR-1 baseline requestHash compatibility for persisted SQLite
-    // `runtime_operations` rows (default `prompt` omits `delivery`).
+    // `runtime_operations` rows (default `prompt` omits `delivery`), excluding
+    // ephemeral per-turn caller environment / PATH injection.
     const requestHash = stableHash({
-      ...canonicalRequest,
+      ...hashableCanonicalRequest,
       workspaceDirectory,
       input: {
         text,
@@ -1240,6 +1293,11 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
     });
     await this.#assertNotInterruptedBeforeDispatch(executionId, request, async () => undefined);
 
+    const isBuilderReadOnly = request.settings.permissionProfile === 'builder_readonly';
+    const sessionEnvironment = isBuilderReadOnly ? undefined : request.sessionEnvironment;
+    const prependPath = isBuilderReadOnly ? undefined : request.prependPath;
+    const callerSecrets = extractProxySensitiveValues(sessionEnvironment);
+
     let live: OarLiveSessionHandle;
     let createdNewSessionHandle = false;
     if (resumeRef === undefined) {
@@ -1247,7 +1305,9 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
         preparationId: preparation.preparationId,
         ...(request.handoffHistory === undefined
           ? {}
-          : { handoffHistory: request.handoffHistory })
+          : { handoffHistory: request.handoffHistory }),
+        ...(sessionEnvironment === undefined ? {} : { sessionEnvironment }),
+        ...(prependPath === undefined ? {} : { prependPath })
       });
       const existing = this.#ports.getExistingLiveSession(created.nativeSessionId);
       if (existing === undefined) {
@@ -1293,7 +1353,9 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
 
       try {
         live = await this.#ports.openLiveSession(resumeRef.sessionId, preparation.preparationId, {
-          signal: this.#closeController.signal
+          signal: this.#closeController.signal,
+          ...(sessionEnvironment === undefined ? {} : { sessionEnvironment }),
+          ...(prependPath === undefined ? {} : { prependPath })
         });
       } catch (error) {
         // R1-08: Only settle W13-C1 permanent missing when runtime, scope, cwd,
@@ -1503,7 +1565,8 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
       delivery,
       afterSeq,
       preparationId: preparation.preparationId,
-      startedWhileSessionRunning
+      startedWhileSessionRunning,
+      ...(callerSecrets.length === 0 ? {} : { callerSecrets })
     });
 
     let resolveSettled!: () => void;
@@ -1546,7 +1609,8 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
       reportedModel: undefined,
       reportedVariant: undefined,
       toolNames: new Map(),
-      toolRenames: new Set()
+      toolRenames: new Set(),
+      callerSecrets
     };
 
     // Record any model/effort already reported by the session at open time.
@@ -1644,7 +1708,7 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
                 : (outcome.failure ?? outcome.code);
         throw new DefiniteDispatchRejected(
           reasonCode,
-          redactText(outcome.reason),
+          redactText(outcome.reason, callerSecrets),
           outcome.code === 'busy'
         );
       }
@@ -1733,7 +1797,9 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
         outcome: 'failed',
         reasonCode: 'runtime_exited',
         ...(exitInfo === undefined || exitInfo.code === null ? {} : { exitCode: exitInfo.code }),
-        ...(exitInfo?.reason === undefined ? {} : { message: redactText(exitInfo.reason) })
+        ...(exitInfo?.reason === undefined
+          ? {}
+          : { message: redactText(exitInfo.reason, activeRun.callerSecrets) })
       });
     }
 
@@ -1830,9 +1896,9 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
         : ''
     );
     if (initial === undefined || initial === '') return;
-    const rename = acpToolRename(record, initial);
+    const rename = acpToolRename(record, initial, run.callerSecrets);
     if (rename === undefined) return;
-    const resolvedName = redactText(rename.name).trim();
+    const resolvedName = redactText(rename.name, run.callerSecrets).trim();
     if (resolvedName === '') return;
     const key = `${rename.toolCallId}\0${resolvedName}`;
     if (run.toolRenames.has(key)) return;
@@ -1891,7 +1957,7 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
         if (run.startedWhileSessionRunning && !run.observedOwnTurnActive && !run.observedPriorTurnEnded) {
           return;
         }
-        const text = redactText(event.text);
+        const text = redactText(event.text, run.callerSecrets);
         run.accumulatedText += text;
         this.#store.appendExecutionEvent({
           executionId: run.executionId,
@@ -1918,7 +1984,7 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
                 ...(event.messageId === undefined ? {} : { assistantMessageId: event.messageId })
               }
             : {
-                delta: redactText(event.content.text),
+                delta: redactText(event.content.text, run.callerSecrets),
                 ...(event.messageId === undefined ? {} : { assistantMessageId: event.messageId })
               };
         this.#store.appendExecutionEvent({
@@ -1934,7 +2000,7 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
         if (run.startedWhileSessionRunning && !run.observedOwnTurnActive && !run.observedPriorTurnEnded) {
           return;
         }
-        const displayName = event.toolName ?? event.tool;
+        const displayName = redactText(event.toolName ?? event.tool, run.callerSecrets);
         run.toolNames.set(event.callId, displayName);
         this.#store.appendExecutionEvent({
           executionId: run.executionId,
@@ -1944,7 +2010,9 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
             name: displayName,
             tool: event.tool,
             ...(event.server === undefined ? {} : { server: event.server }),
-            ...(event.input === undefined ? {} : { input: projectText(event.input) })
+            ...(event.input === undefined
+              ? {}
+              : { input: projectText(event.input, run.callerSecrets) })
           },
           occurredAt: now,
           nativeEventId: `oar:${run.executionId}:${eventTag}:tool_start:${event.callId}`
@@ -1960,7 +2028,7 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
           kind: 'tool.update',
           data: {
             toolCallId: event.callId,
-            input: projectText(event.input)
+            input: projectText(event.input, run.callerSecrets)
           },
           occurredAt: now,
           nativeEventId: `oar:${run.executionId}:${eventTag}:tool_input:${event.callId}`
@@ -1976,7 +2044,7 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
           kind: 'tool.update',
           data: {
             toolCallId: event.callId,
-            inputDelta: projectText(event.delta)
+            inputDelta: projectText(event.delta, run.callerSecrets)
           },
           occurredAt: now,
           nativeEventId: `oar:${run.executionId}:${eventTag}:tool_input_delta:${event.callId}`
@@ -1992,10 +2060,12 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
           kind: 'tool.update',
           data: {
             toolCallId: event.callId,
-            ...(event.output === undefined ? {} : { output: projectText(event.output) }),
+            ...(event.output === undefined
+              ? {}
+              : { output: projectText(event.output, run.callerSecrets) }),
             ...(event.outputDelta === undefined
               ? {}
-              : { outputDelta: projectText(event.outputDelta) })
+              : { outputDelta: projectText(event.outputDelta, run.callerSecrets) })
           },
           occurredAt: now,
           nativeEventId: `oar:${run.executionId}:${eventTag}:tool_progress:${event.callId}`
@@ -2019,7 +2089,9 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
         }
         const ok = event.result === 'ok' ? true : event.result === 'failed' ? false : null;
         const projectedContent =
-          event.content === undefined ? undefined : projectValue(event.content);
+          event.content === undefined
+            ? undefined
+            : projectValueWithSecrets(event.content, run.callerSecrets);
         this.#store.appendExecutionEvent({
           executionId: run.executionId,
           kind: 'tool.result',
@@ -2033,7 +2105,7 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
             ...(event.exitCode === undefined ? {} : { exitCode: event.exitCode }),
             ...(event.fileChanges === undefined
               ? {}
-              : { fileChanges: projectValue(event.fileChanges) })
+              : { fileChanges: projectValueWithSecrets(event.fileChanges, run.callerSecrets) })
           },
           occurredAt: now,
           nativeEventId: `oar:${run.executionId}:${eventTag}:tool_end:${event.callId}`
@@ -2077,7 +2149,9 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
         if (event.outcome.kind === 'completed') {
           this.#settleRun(run, 'succeeded', 'completed', {
             outcome: 'succeeded',
-            ...(run.accumulatedText === '' ? {} : { text: redactSecrets(run.accumulatedText) })
+            ...(run.accumulatedText === ''
+              ? {}
+              : { text: redactSecrets(run.accumulatedText, run.callerSecrets) })
           });
         } else if (event.outcome.kind === 'aborted') {
           this.#settleRun(run, 'interrupted', 'interrupted', {
@@ -2088,7 +2162,7 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
             outcome: 'failed',
             failure: event.outcome.failure,
             reasonCode: event.outcome.failure,
-            message: redactText(event.outcome.reason)
+            message: redactText(event.outcome.reason, run.callerSecrets)
           });
         }
         return;
@@ -2115,7 +2189,9 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
           this.#settleRun(run, 'failed', reasonCode, {
             outcome: 'failed',
             reasonCode,
-            ...(event.message === undefined ? {} : { message: redactText(event.message) })
+            ...(event.message === undefined
+              ? {}
+              : { message: redactText(event.message, run.callerSecrets) })
           });
         }
         return;
@@ -2137,7 +2213,9 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
           outcome: 'failed',
           reasonCode: 'runtime_exited',
           ...(event.code === null ? {} : { exitCode: event.code }),
-          ...(event.reason === undefined ? {} : { message: redactText(event.reason) })
+          ...(event.reason === undefined
+            ? {}
+            : { message: redactText(event.reason, run.callerSecrets) })
         });
         return;
       }

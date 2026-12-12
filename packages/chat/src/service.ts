@@ -8,10 +8,12 @@ import { isExecutionPermissionMode } from '@sidera/runtime';
 
 import type {
   ChatCatalogPort,
+  ChatAgentNoteRequest,
   ChatApprovalReplyReceipt,
   ChatApprovalReplyRequest,
   ChatAttachmentUpload,
   ChatAttachmentView,
+  ChatCallerEnvironmentProvider,
   ChatCompactReceipt,
   ChatCompactRequest,
   ChatContextRestartReceipt,
@@ -56,7 +58,10 @@ import type {
   ChatStopRequest,
   ChatTurnSnapshot,
   ChatSummary,
-  ChatUnarchiveRequest
+  ChatUiCommandRequest,
+  ChatUnarchiveRequest,
+  ChatUpdateTodosReceipt,
+  ChatUpdateTodosRequest
 } from './contracts.js';
 import { ChatModuleError } from './contracts.js';
 import {
@@ -121,8 +126,10 @@ import {
 } from './handoff-budget.js';
 import { deriveAutoChatTitle, isDefaultChatTitle } from './titleDerivation.js';
 import {
+  buildTodoSummary,
   createTodoToolTracker,
   extractMarkdownTodoSummary,
+  publicTodoSummary,
   type TodoToolTracker
 } from './todoSummary.js';
 
@@ -393,6 +400,7 @@ export interface ChatServiceImplOptions {
   readonly pollIntervalMs?: number;
   readonly now?: () => string;
   readonly idFactory?: () => string;
+  readonly callerEnvironmentProvider?: ChatCallerEnvironmentProvider;
 }
 
 interface PreparedDispatchHandoff {
@@ -459,6 +467,7 @@ export class ChatServiceImpl implements ChatService {
   readonly #pollIntervalMs: number;
   readonly #now: () => string;
   readonly #idFactory: () => string;
+  readonly #callerEnvironmentProvider: ChatCallerEnvironmentProvider | undefined;
   readonly #listeners = new Map<string, Set<(record: ChatRecord) => void>>();
   /** Input ids whose project files are being read for this acceptance. */
   readonly #preparingInputs = new Map<string, { chatId: string; requestHash: string }>();
@@ -515,6 +524,7 @@ export class ChatServiceImpl implements ChatService {
     this.#pollIntervalMs = Math.max(20, options.pollIntervalMs ?? 250);
     this.#now = options.now ?? (() => new Date().toISOString());
     this.#idFactory = options.idFactory ?? randomUUID;
+    this.#callerEnvironmentProvider = options.callerEnvironmentProvider;
     this.#closeSignal = new Promise<void>((resolve) => {
       this.#closeResolve = resolve;
     });
@@ -658,6 +668,7 @@ export class ChatServiceImpl implements ChatService {
         'revision_conflict'
       );
     }
+    this.#callerEnvironmentProvider?.revokeChat?.(chatId);
     await this.#appendRecord(chatId, 'chat.archived', { revision: row.revision });
     return toChatSummary(row);
   }
@@ -768,6 +779,7 @@ export class ChatServiceImpl implements ChatService {
     if (result.status === 'revision') {
       throw new ChatModuleError('revision_conflict', 'Chat revision changed.', 'revision_conflict');
     }
+    this.#callerEnvironmentProvider?.revokeChat?.(chatId);
     this.#listeners.delete(chatId);
     if (this.#attachmentsDirectory !== undefined) {
       await removeAttachmentDirectory(this.#attachmentsDirectory, chatId);
@@ -993,6 +1005,7 @@ export class ChatServiceImpl implements ChatService {
     }
     switch (outcome.status) {
       case 'accepted':
+        this.#callerEnvironmentProvider?.revokeChat?.(chatId);
         if (!this.#closed) this.#publishRecord(outcome.record);
         return outcome.receipt;
       case 'duplicate':
@@ -1524,6 +1537,7 @@ export class ChatServiceImpl implements ChatService {
     }
     switch (outcome.status) {
       case 'accepted':
+        this.#callerEnvironmentProvider?.revokeChat?.(chatId);
         if (!this.#closed) this.#publishRecord(outcome.record);
         return outcome.receipt;
       case 'duplicate':
@@ -4043,6 +4057,216 @@ export class ChatServiceImpl implements ChatService {
     }
   }
 
+  async updateTodos(
+    chatId: string,
+    request: ChatUpdateTodosRequest
+  ): Promise<ChatUpdateTodosReceipt> {
+    this.#assertOpen();
+    assertUuid(chatId, 'chatId');
+    if (request === null || typeof request !== 'object' || !Array.isArray(request.items)) {
+      throw new ChatModuleError('invalid_request', "'items' must be an array.", 'invalid_request');
+    }
+    if (request.items.length > 24) {
+      throw new ChatModuleError(
+        'invalid_request',
+        "'items' supports at most 24 todo entries.",
+        'invalid_request'
+      );
+    }
+    const items: {
+      content: string;
+      status: 'pending' | 'in_progress' | 'completed';
+      activeForm?: string;
+    }[] = [];
+    for (const entry of request.items) {
+      if (entry === null || typeof entry !== 'object') {
+        throw new ChatModuleError(
+          'invalid_request',
+          'Each todo item must be an object.',
+          'invalid_request'
+        );
+      }
+      const content = typeof entry.content === 'string' ? entry.content.trim() : '';
+      if (content === '') {
+        throw new ChatModuleError(
+          'invalid_request',
+          "Each todo item requires non-empty 'content'.",
+          'invalid_request'
+        );
+      }
+      if (
+        entry.status !== 'pending' &&
+        entry.status !== 'in_progress' &&
+        entry.status !== 'completed'
+      ) {
+        throw new ChatModuleError(
+          'invalid_request',
+          "Todo item 'status' must be 'pending', 'in_progress', or 'completed'.",
+          'invalid_request'
+        );
+      }
+      const activeForm =
+        typeof entry.activeForm === 'string' && entry.activeForm.trim() !== ''
+          ? entry.activeForm.trim().slice(0, 160)
+          : undefined;
+      items.push({
+        content: content.slice(0, 160),
+        status: entry.status,
+        ...(activeForm === undefined ? {} : { activeForm })
+      });
+    }
+    const now = this.#now();
+    const summary = buildTodoSummary(items, now, 'tool');
+    const projected = publicTodoSummary(summary);
+    const outcome = this.#store.updateTodos(chatId, summary ?? null, {
+      items,
+      ...(projected === undefined ? {} : { todoSummary: projected })
+    });
+    if (outcome.status === 'missing') {
+      throw new ChatModuleError('chat_not_found', 'Chat was not found.', 'chat_not_found');
+    }
+    if (outcome.status === 'archived') {
+      throw new ChatModuleError(
+        'chat_archived',
+        'Archived chats cannot update todos.',
+        'chat_archived'
+      );
+    }
+    if (!this.#closed) this.#publishRecord(outcome.record);
+    return {
+      chatId,
+      ...(projected === undefined ? {} : { todoSummary: projected }),
+      record: outcome.record
+    };
+  }
+
+  async appendAgentNote(chatId: string, request: ChatAgentNoteRequest): Promise<ChatRecord> {
+    this.#assertOpen();
+    assertUuid(chatId, 'chatId');
+    if (request === null || typeof request !== 'object') {
+      throw new ChatModuleError(
+        'invalid_request',
+        'Agent note request must be an object.',
+        'invalid_request'
+      );
+    }
+    const text = typeof request.text === 'string' ? request.text.trim() : '';
+    if (text === '') {
+      throw new ChatModuleError(
+        'invalid_request',
+        "'text' must be a non-empty string.",
+        'invalid_request'
+      );
+    }
+    if (text.length > 16_000) {
+      throw new ChatModuleError(
+        'invalid_request',
+        "'text' exceeds the 16000 character limit.",
+        'invalid_request'
+      );
+    }
+    let status: string | undefined;
+    if (request.status !== undefined) {
+      if (typeof request.status !== 'string' || request.status.trim() === '') {
+        throw new ChatModuleError(
+          'invalid_request',
+          "'status' must be a non-empty string when provided.",
+          'invalid_request'
+        );
+      }
+      status = request.status.trim().slice(0, 120);
+    }
+    const chat = this.#chat(chatId);
+    if (chat.status === 'archived') {
+      throw new ChatModuleError(
+        'chat_archived',
+        'Archived chats cannot receive agent notes.',
+        'chat_archived'
+      );
+    }
+    const record = await this.#appendRecord(chatId, 'chat.agent_note', {
+      text,
+      ...(status === undefined ? {} : { status })
+    });
+    if (record === undefined) {
+      throw new ChatModuleError('chat_closed', 'The chat module is closed.', 'chat_closed');
+    }
+    return record;
+  }
+
+  async appendUiCommand(chatId: string, request: ChatUiCommandRequest): Promise<ChatRecord> {
+    this.#assertOpen();
+    assertUuid(chatId, 'chatId');
+    if (request === null || typeof request !== 'object') {
+      throw new ChatModuleError(
+        'invalid_request',
+        'UI command request must be an object.',
+        'invalid_request'
+      );
+    }
+    if (
+      request.action !== 'open_file' &&
+      request.action !== 'open_diff' &&
+      request.action !== 'focus_chat'
+    ) {
+      throw new ChatModuleError(
+        'invalid_request',
+        "'action' must be 'open_file', 'open_diff', or 'focus_chat'.",
+        'invalid_request'
+      );
+    }
+    let normalizedPath: string | undefined;
+    if (request.path !== undefined) {
+      if (typeof request.path !== 'string' || request.path.trim() === '') {
+        throw new ChatModuleError(
+          'invalid_request',
+          "'path' must be a non-empty string.",
+          'invalid_request'
+        );
+      }
+      normalizedPath = request.path.trim();
+    }
+    if (request.action === 'open_file' && normalizedPath === undefined) {
+      throw new ChatModuleError(
+        'invalid_request',
+        "'path' is required for 'open_file'.",
+        'invalid_request'
+      );
+    }
+    if (
+      request.layout !== undefined &&
+      request.layout !== 'unified' &&
+      request.layout !== 'split'
+    ) {
+      throw new ChatModuleError(
+        'invalid_request',
+        "'layout' must be 'unified' or 'split'.",
+        'invalid_request'
+      );
+    }
+    if (request.executionId !== undefined) {
+      assertUuid(request.executionId, 'executionId');
+    }
+    const chat = this.#chat(chatId);
+    if (chat.status === 'archived') {
+      throw new ChatModuleError(
+        'chat_archived',
+        'Archived chats cannot receive UI commands.',
+        'chat_archived'
+      );
+    }
+    const record = await this.#appendRecord(chatId, 'ui.command', {
+      action: request.action,
+      ...(normalizedPath === undefined ? {} : { path: normalizedPath }),
+      ...(request.layout === undefined ? {} : { layout: request.layout }),
+      ...(request.executionId === undefined ? {} : { executionId: request.executionId })
+    });
+    if (record === undefined) {
+      throw new ChatModuleError('chat_closed', 'The chat module is closed.', 'chat_closed');
+    }
+    return record;
+  }
+
   async reconcile(chatId: string): Promise<ChatSummary> {
     this.#assertOpen();
     const chat = this.#chat(chatId);
@@ -4321,6 +4545,12 @@ export class ChatServiceImpl implements ChatService {
             }
       );
       if (!applied) return;
+      if (receipt.nativeSessionRef !== undefined) {
+        this.#callerEnvironmentProvider?.bindNativeSession?.({
+          chatId: chat.chatId,
+          nativeSessionRef: receipt.nativeSessionRef
+        });
+      }
       await this.#appendRecord(chat.chatId, 'input.recovered', {
         inputId: input.inputId,
         operationId: input.operationId,
@@ -4538,6 +4768,12 @@ export class ChatServiceImpl implements ChatService {
             : { nativeSessionRef: snapshot.nativeSessionRef })
         });
         if (settled.status === 'stale') return 'stale';
+        if (snapshot.nativeSessionRef !== undefined) {
+          this.#callerEnvironmentProvider?.bindNativeSession?.({
+            chatId: chat.chatId,
+            nativeSessionRef: snapshot.nativeSessionRef
+          });
+        }
         this.#startupUnknown.delete(executionId);
         this.#startupTailAllowance.delete(executionId);
         this.#startupStopFailureReported.delete(executionId);
@@ -5156,6 +5392,12 @@ export class ChatServiceImpl implements ChatService {
           }
     );
     if (!applied) return false;
+    if (input.receipt.nativeSessionRef !== undefined) {
+      this.#callerEnvironmentProvider?.bindNativeSession?.({
+        chatId: input.chatId,
+        nativeSessionRef: input.receipt.nativeSessionRef
+      });
+    }
     await this.#appendRecord(input.chatId, 'input.accepted', {
       inputId: input.inputId,
       operationId: input.operationId,
@@ -5300,6 +5542,16 @@ export class ChatServiceImpl implements ChatService {
 
     let receipt: import('@sidera/runtime').ExecutionStartReceipt;
     try {
+      const callerInjection = await this.#resolveCallerTurnInjection({
+        chat: input.chat,
+        roleId: input.assignment.role.roleId,
+        runtimeId: input.assignment.runtimeId!,
+        workspaceDirectory: input.workspaceDirectory,
+        permissionMode: input.assignment.settings.permissionMode,
+        operationId: handoffOperationId,
+        inputId: input.input.inputId
+      });
+      if (this.#closed) return true;
       receipt = await this.#runtime.start({
         operationId: handoffOperationId,
         runtimeId: input.assignment.runtimeId!,
@@ -5311,7 +5563,13 @@ export class ChatServiceImpl implements ChatService {
         settings: input.assignment.settings,
         ...(handoff.omittedTurnCount > 0
           ? { handoffHistory: capHandoffHistoryForRuntime(handoff.allTurns) }
-          : {})
+          : {}),
+        ...(callerInjection?.sessionEnvironment === undefined
+          ? {}
+          : { sessionEnvironment: callerInjection.sessionEnvironment }),
+        ...(callerInjection?.prependPath === undefined
+          ? {}
+          : { prependPath: callerInjection.prependPath })
       });
     } catch (error) {
       if (this.#closed) return true;
@@ -5605,6 +5863,16 @@ export class ChatServiceImpl implements ChatService {
                 textAttachmentBytes
               })
             };
+      const callerInjection = await this.#resolveCallerTurnInjection({
+        chat: currentChat,
+        roleId: assignment.role.roleId,
+        runtimeId: assignment.runtimeId!,
+        workspaceDirectory,
+        permissionMode: assignment.settings.permissionMode,
+        operationId,
+        inputId: input.inputId
+      });
+      if (this.#closed) return;
       const receipt = await this.#runtime.start({
         operationId,
         runtimeId: assignment.runtimeId!,
@@ -5619,7 +5887,13 @@ export class ChatServiceImpl implements ChatService {
           : { nativeSessionRef: currentChat.nativeSessionRef }),
         ...(handoff !== undefined && handoff.omittedTurnCount > 0
           ? { handoffHistory: capHandoffHistoryForRuntime(handoff.allTurns) }
-          : {})
+          : {}),
+        ...(callerInjection?.sessionEnvironment === undefined
+          ? {}
+          : { sessionEnvironment: callerInjection.sessionEnvironment }),
+        ...(callerInjection?.prependPath === undefined
+          ? {}
+          : { prependPath: callerInjection.prependPath })
       });
       if (this.#closed) return;
       if (receipt.status === 'accepted' && receipt.executionId !== undefined) {
@@ -5830,6 +6104,27 @@ export class ChatServiceImpl implements ChatService {
       status: 'duplicate',
       input: toInputView(existing)
     };
+  }
+
+  #resolveCallerTurnInjection(input: {
+    readonly chat: ChatRow;
+    readonly roleId: string;
+    readonly runtimeId: string;
+    readonly workspaceDirectory: string;
+    readonly permissionMode?: import('@sidera/runtime').ExecutionPermissionMode;
+    readonly operationId: string;
+    readonly inputId: string;
+  }) {
+    return this.#callerEnvironmentProvider?.resolveTurnEnvironment({
+      chatId: input.chat.chatId,
+      roleId: input.roleId,
+      ...(input.chat.parentChatId === undefined ? {} : { parentChatId: input.chat.parentChatId }),
+      workspaceDirectory: input.workspaceDirectory,
+      runtimeId: input.runtimeId,
+      ...(input.permissionMode === undefined ? {} : { permissionMode: input.permissionMode }),
+      operationId: input.operationId,
+      inputId: input.inputId
+    });
   }
 
   #publishRecord(record: ChatRecord): void {

@@ -2560,6 +2560,16 @@ function ChatWorkspaceSession({
   const [workspaceDrawerOpen, setWorkspaceDrawerOpen] = useState(false);
   const [workspaceTab, setWorkspaceTab] = useState<WorkspaceDrawerTab>('tree');
   const [turnDiffReview, setTurnDiffReview] = useState<TurnDiffReviewRequest | null>(null);
+  const [pendingDiffLayout, setPendingDiffLayout] = useState<'unified' | 'split' | null>(null);
+  const uiCommandCursorRef = useRef<{
+    chatId: string;
+    maxSeq: number;
+    initialized: boolean;
+  }>({
+    chatId: chat.chatId,
+    maxSeq: 0,
+    initialized: false
+  });
   const [workspaceRefreshToken, setWorkspaceRefreshToken] = useState(0);
   const [directorySwitchBusy, setDirectorySwitchBusy] = useState(false);
   const [mentionRefreshToken, setMentionRefreshToken] = useState(0);
@@ -2739,12 +2749,24 @@ function ChatWorkspaceSession({
     () => mergeRecords(data.records, localCommandRecords),
     [data.records, localCommandRecords]
   );
-  const todoDockSummary = useMemo(
-    () =>
-      extractTodoSummaryFromRecords(data.records, data.chat.updatedAt) ??
-      data.chat.todoSummary,
-    [data.records, data.chat.updatedAt, data.chat.todoSummary]
-  );
+  const todoDockSummary = useMemo(() => {
+    const fromRecords = extractTodoSummaryFromRecords(data.records, data.chat.updatedAt);
+    if (fromRecords !== undefined) return fromRecords;
+    let latestTodoUpdated: ChatRecord | undefined;
+    for (const record of data.records) {
+      if (record.kind === 'chat.todo_updated') latestTodoUpdated = record;
+    }
+    if (
+      latestTodoUpdated !== undefined &&
+      Array.isArray(latestTodoUpdated.data.items) &&
+      latestTodoUpdated.data.items.length === 0 &&
+      (data.chat.todoSummary === undefined ||
+        latestTodoUpdated.createdAt >= data.chat.todoSummary.updatedAt)
+    ) {
+      return undefined;
+    }
+    return data.chat.todoSummary;
+  }, [data.records, data.chat.updatedAt, data.chat.todoSummary]);
   const activeChatIdRef = useRef(chat.chatId);
   activeChatIdRef.current = chat.chatId;
   const mountedRef = useRef(true);
@@ -7598,6 +7620,135 @@ function ChatWorkspaceSession({
     setWorkspaceFileTarget(target);
     setWorkspaceDrawerOpen(true);
   };
+
+  useEffect(() => {
+    if (uiCommandCursorRef.current.chatId !== chat.chatId) {
+      uiCommandCursorRef.current = {
+        chatId: chat.chatId,
+        maxSeq: 0,
+        initialized: false
+      };
+      setPendingDiffLayout(null);
+    }
+    if (data.loading) return;
+    let highestSeq = uiCommandCursorRef.current.maxSeq;
+    for (const record of data.records) {
+      if (record.sequence > highestSeq) highestSeq = record.sequence;
+    }
+    if (!uiCommandCursorRef.current.initialized) {
+      uiCommandCursorRef.current = {
+        chatId: chat.chatId,
+        maxSeq: highestSeq,
+        initialized: true
+      };
+      return;
+    }
+    const prevMax = uiCommandCursorRef.current.maxSeq;
+    for (const record of data.records) {
+      if (record.sequence <= prevMax) continue;
+      if (record.sequence > uiCommandCursorRef.current.maxSeq) {
+        uiCommandCursorRef.current.maxSeq = record.sequence;
+      }
+      if (record.kind !== 'ui.command') continue;
+      const action = record.data.action;
+      if (action === 'open_file') {
+        const relPath =
+          typeof record.data.path === 'string' ? record.data.path.trim() : '';
+        if (relPath !== '') {
+          setWorkspaceTab('tree');
+          setWorkspaceFileTarget({ relativePath: relPath });
+          setWorkspaceDrawerOpen(true);
+        }
+      } else if (action === 'open_diff') {
+        const layout = record.data.layout;
+        if (layout === 'unified' || layout === 'split') {
+          setPendingDiffLayout(layout);
+        }
+        const executionId =
+          typeof record.data.executionId === 'string' ? record.data.executionId : undefined;
+        let requestedTurn: TurnDiffReviewRequest | null = null;
+        if (executionId !== undefined) {
+          for (let index = timeline.turns.length - 1; index >= 0; index -= 1) {
+            const turn = timeline.turns[index];
+            const assistant = turn?.assistant;
+            if (
+              assistant !== undefined &&
+              assistant !== null &&
+              assistant.executionId === executionId &&
+              assistant.turnChangesSummary !== null
+            ) {
+              requestedTurn = {
+                chatId: data.chat.chatId,
+                executionId: assistant.executionId,
+                turnNumber: index + 1,
+                summary: assistant.turnChangesSummary,
+                workspaceDirectoryChanged:
+                  data.chat.directory === undefined ||
+                  hasLaterSuccessfulDirectoryChange(timeline.turns, index)
+              };
+              break;
+            }
+          }
+        }
+        if (requestedTurn !== null) {
+          openTurnDiffInDrawer(requestedTurn);
+        } else if (
+          latestTurnDiffRequest !== null &&
+          (gitDirtyCount === 0 || layout === 'unified' || layout === 'split')
+        ) {
+          openTurnDiffInDrawer(latestTurnDiffRequest);
+        } else {
+          setTurnDiffReview(null);
+          openWorkspacePanelTab('diff');
+        }
+      } else if (action === 'focus_chat') {
+        composerTextareaRef.current?.focus();
+      }
+    }
+  }, [
+    chat.chatId,
+    data.chat.chatId,
+    data.chat.directory,
+    data.loading,
+    data.records,
+    gitDirtyCount,
+    latestTurnDiffRequest,
+    openTurnDiffInDrawer,
+    openWorkspacePanelTab,
+    timeline.turns
+  ]);
+
+  useEffect(() => {
+    if (
+      pendingDiffLayout === null ||
+      !workspaceDrawerOpen ||
+      workspaceTab !== 'diff' ||
+      typeof document === 'undefined'
+    ) {
+      return;
+    }
+    const targetLabel = pendingDiffLayout === 'split' ? 'Split' : 'Unified';
+    const root: HTMLElement = rightDockHost ?? document.body;
+    const tryApply = (): boolean => {
+      const buttons = root.querySelectorAll('button');
+      for (const button of buttons) {
+        if (button.textContent?.trim() === targetLabel) {
+          if (button.getAttribute('aria-pressed') !== 'true') {
+            button.click();
+          }
+          setPendingDiffLayout(null);
+          return true;
+        }
+      }
+      return false;
+    };
+    if (tryApply()) return;
+    const observer = new MutationObserver(() => {
+      if (tryApply()) observer.disconnect();
+    });
+    observer.observe(root, { childList: true, subtree: true });
+    return () => observer.disconnect();
+  }, [pendingDiffLayout, rightDockHost, workspaceDrawerOpen, workspaceTab]);
 
   const canRetryTurn =
     data.chat.status === 'active' &&

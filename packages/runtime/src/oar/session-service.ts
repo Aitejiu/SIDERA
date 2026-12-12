@@ -15,6 +15,7 @@ import type {
 import {
   SIDERA_CONTRACT_VERSION,
   isExecutionPermissionMode,
+  type CreateSessionInput,
   type ExecutionPermissionMode,
   type ExecutionPermissionProfile,
   type McpPin,
@@ -499,11 +500,78 @@ export interface OarLiveSessionHandle {
   readonly permissionMode: ExecutionPermissionMode;
   readonly kind: OarRuntimeKind;
   readonly directory: string;
+  readonly callerEnvSignature?: string;
   readonly session: Session;
   readonly skillServer?: ServedMcpTools;
   exited: boolean;
   disposed: boolean;
   dispose(): Promise<void>;
+}
+
+function sanitizeCallerEnvironment(
+  raw: Readonly<Record<string, string>> | undefined
+): Readonly<Record<string, string>> | undefined {
+  if (raw === undefined) return undefined;
+  const out: Record<string, string> = {};
+  for (const [key, value] of Object.entries(raw)) {
+    if (key === '' || key === 'PATH' || typeof value !== 'string') continue;
+    out[key] = value;
+  }
+  return Object.keys(out).length === 0 ? undefined : out;
+}
+
+function sanitizePrependPath(
+  raw: readonly string[] | undefined
+): readonly string[] | undefined {
+  if (raw === undefined || raw.length === 0) return undefined;
+  const out: string[] = [];
+  for (const entry of raw) {
+    if (typeof entry !== 'string') continue;
+    const trimmed = entry.trim();
+    if (trimmed === '' || !path.isAbsolute(trimmed)) continue;
+    if (!out.includes(trimmed)) out.push(trimmed);
+  }
+  return out.length === 0 ? undefined : out;
+}
+
+function mergeSanitizedPath(
+  basePath: string | null | undefined,
+  callerPath: string | undefined,
+  prependPath: readonly string[] | undefined
+): string | undefined {
+  const parts: string[] = [];
+  const push = (entry: string): void => {
+    const trimmed = entry.trim();
+    if (trimmed === '' || !path.isAbsolute(trimmed)) return;
+    if (!parts.includes(trimmed)) parts.push(trimmed);
+  };
+  if (prependPath !== undefined) {
+    for (const entry of prependPath) push(entry);
+  }
+  if (typeof callerPath === 'string') {
+    for (const entry of callerPath.split(path.delimiter)) push(entry);
+  }
+  if (typeof basePath === 'string') {
+    for (const entry of basePath.split(path.delimiter)) push(entry);
+  }
+  return parts.length > 0 ? parts.join(path.delimiter) : undefined;
+}
+
+function computeCallerEnvSignature(
+  sessionEnvironment: Readonly<Record<string, string>> | undefined,
+  prependPath: readonly string[] | undefined
+): string | undefined {
+  const cleanEnv = sanitizeCallerEnvironment(sessionEnvironment);
+  const cleanPath = sanitizePrependPath(prependPath);
+  const callerPath = typeof sessionEnvironment?.PATH === 'string' ? sessionEnvironment.PATH : undefined;
+  if (cleanEnv === undefined && cleanPath === undefined && callerPath === undefined) {
+    return undefined;
+  }
+  return stableHash({
+    ...(cleanEnv === undefined ? {} : { env: cleanEnv }),
+    ...(callerPath === undefined ? {} : { path: callerPath }),
+    ...(cleanPath === undefined ? {} : { prependPath: cleanPath })
+  });
 }
 
 export interface OarNativeSessionServiceOptions extends OarRuntimeEnvironmentOptions {
@@ -1733,6 +1801,8 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
       readonly title?: string;
       readonly signal?: AbortSignal;
       readonly handoffHistory?: readonly RuntimeHandoffTurn[];
+      readonly sessionEnvironment?: Readonly<Record<string, string>>;
+      readonly prependPath?: readonly string[];
     }
   ): Promise<OarLiveSessionHandle> {
     if (this.#oarAdapter.openSession === undefined) {
@@ -1857,6 +1927,32 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
         ...ctx.env,
         ...modeConfig.env
       };
+      // CLI-M1: Never inject caller environment or prependPath into read-only builder sessions.
+      const callerEnvSignature = isBuilderReadOnly
+        ? undefined
+        : computeCallerEnvSignature(options.sessionEnvironment, options.prependPath);
+      if (!isBuilderReadOnly) {
+        const callerEnv = sanitizeCallerEnvironment(options.sessionEnvironment);
+        if (callerEnv !== undefined) {
+          for (const [key, value] of Object.entries(callerEnv)) {
+            if (typeof mergedEnv[key] !== 'string') {
+              mergedEnv[key] = value;
+            }
+          }
+        }
+        const sanitizedPrepend = sanitizePrependPath(options.prependPath);
+        const rawCallerPath = options.sessionEnvironment?.PATH;
+        if (sanitizedPrepend !== undefined || typeof rawCallerPath === 'string') {
+          const nextPath = mergeSanitizedPath(
+            typeof mergedEnv.PATH === 'string' ? mergedEnv.PATH : undefined,
+            rawCallerPath,
+            sanitizedPrepend
+          );
+          if (nextPath !== undefined) {
+            mergedEnv.PATH = nextPath;
+          }
+        }
+      }
       if (
         ctx.kind === 'opencode' &&
         typeof ctx.env.OPENCODE_CONFIG_CONTENT === 'string' &&
@@ -2000,6 +2096,7 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
         permissionMode: ctx.permissionMode,
         kind: ctx.kind,
         directory: options.cwdOverride ?? ctx.workspaceDirectory,
+        ...(callerEnvSignature === undefined ? {} : { callerEnvSignature }),
         session,
         ...(skillServer === undefined ? {} : { skillServer }),
         exited: false,
@@ -2230,11 +2327,7 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
     return 'unresolved';
   }
 
-  async createSession(input: {
-    readonly preparationId: string;
-    readonly title?: string;
-    readonly handoffHistory?: readonly RuntimeHandoffTurn[];
-  }): Promise<RuntimeNativeSession> {
+  async createSession(input: CreateSessionInput): Promise<RuntimeNativeSession> {
     return this.#track(async () => {
       assertUuid(input.preparationId, 'preparationId');
       const preparation = this.#store.getPreparation(input.preparationId);
@@ -2256,7 +2349,15 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
       const title = input.title?.trim() || `sidera-${preparation.scopeId.slice(0, 8)}`;
       const handle = await this.#openManagedSession(ctx, {
         title,
-        ...(input.handoffHistory === undefined ? {} : { handoffHistory: input.handoffHistory })
+        ...(input.handoffHistory === undefined ? {} : { handoffHistory: input.handoffHistory }),
+        ...(ctx.permissionProfile === 'builder_readonly'
+          ? {}
+          : {
+              ...(input.sessionEnvironment === undefined
+                ? {}
+                : { sessionEnvironment: input.sessionEnvironment }),
+              ...(input.prependPath === undefined ? {} : { prependPath: input.prependPath })
+            })
       });
       const createdAt = this.#now();
       const row: RuntimeSessionRow = {
@@ -2291,7 +2392,11 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
   async #openLiveSession(
     nativeSessionId: string,
     preparationId: string,
-    openOptions?: { readonly signal?: AbortSignal }
+    openOptions?: {
+      readonly signal?: AbortSignal;
+      readonly sessionEnvironment?: Readonly<Record<string, string>>;
+      readonly prependPath?: readonly string[];
+    }
   ): Promise<OarLiveSessionHandle> {
     return this.#track(async () => {
       const row = this.#store.getSession(nativeSessionId);
@@ -2334,6 +2439,10 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
         expectedPermissionProfile === 'builder_readonly'
           ? 'full-access'
           : (preparation.resourceSnapshot?.permissionMode ?? 'full-access');
+      const expectedCallerEnvSignature =
+        expectedPermissionProfile === 'builder_readonly'
+          ? undefined
+          : computeCallerEnvSignature(openOptions?.sessionEnvironment, openOptions?.prependPath);
       const existing = this.#liveSessions.get(nativeSessionId);
       if (
         existing !== undefined &&
@@ -2342,7 +2451,8 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
         existing.preparationId === preparation.preparationId &&
         existing.permissionProfile === expectedPermissionProfile &&
         existing.permissionMode === expectedPermissionMode &&
-        existing.directory === preparation.workspaceDirectory
+        existing.directory === preparation.workspaceDirectory &&
+        existing.callerEnvSignature === expectedCallerEnvSignature
       ) {
         return existing;
       }
@@ -2353,7 +2463,17 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
       const ctx = this.#contextForPreparation(preparation);
       const handle = await this.#openManagedSession(ctx, {
         resume: nativeSessionId,
-        ...(openOptions?.signal === undefined ? {} : { signal: openOptions.signal })
+        ...(openOptions?.signal === undefined ? {} : { signal: openOptions.signal }),
+        ...(expectedPermissionProfile === 'builder_readonly'
+          ? {}
+          : {
+              ...(openOptions?.sessionEnvironment === undefined
+                ? {}
+                : { sessionEnvironment: openOptions.sessionEnvironment }),
+              ...(openOptions?.prependPath === undefined
+                ? {}
+                : { prependPath: openOptions.prependPath })
+            })
       });
       if (
         row.preparationId !== preparation.preparationId ||

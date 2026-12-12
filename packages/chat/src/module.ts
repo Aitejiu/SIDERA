@@ -1,5 +1,6 @@
 import {
   ChatModuleError,
+  type ChatAgentNoteRequest,
   type ChatCompactReceipt,
   type ChatCreateRequest,
   type ChatInputReceipt,
@@ -7,9 +8,13 @@ import {
   type ChatInterruptAndSendReceipt,
   type ChatInterruptAndSendRequest,
   type ChatModuleOptions,
+  type ChatRecord,
   type ChatRecordsPage,
   type ChatService,
   type ChatSummary,
+  type ChatUiCommandRequest,
+  type ChatUpdateTodosReceipt,
+  type ChatUpdateTodosRequest,
   type ModuleMigration
 } from './contracts.js';
 import { chatMigrations } from './migrations.js';
@@ -130,6 +135,15 @@ class UnavailableChatService implements ChatService {
   async turnSnapshot(): Promise<import('./contracts.js').ChatTurnSnapshot> {
     throw this.#unavailable();
   }
+  async updateTodos(_chatId: string, _request: ChatUpdateTodosRequest): Promise<ChatUpdateTodosReceipt> {
+    throw this.#unavailable();
+  }
+  async appendAgentNote(_chatId: string, _request: ChatAgentNoteRequest): Promise<ChatRecord> {
+    throw this.#unavailable();
+  }
+  async appendUiCommand(_chatId: string, _request: ChatUiCommandRequest): Promise<ChatRecord> {
+    throw this.#unavailable();
+  }
   async close(): Promise<void> {
     return;
   }
@@ -178,7 +192,10 @@ export function createChatModule(options: ChatModuleOptions = {}): ChatModule {
             ? {}
             : { pollIntervalMs: options.pollIntervalMs }),
           ...(options.now === undefined ? {} : { now: options.now }),
-          ...(options.idFactory === undefined ? {} : { idFactory: options.idFactory })
+          ...(options.idFactory === undefined ? {} : { idFactory: options.idFactory }),
+          ...(options.callerEnvironmentProvider === undefined
+            ? {}
+            : { callerEnvironmentProvider: options.callerEnvironmentProvider })
         })
       : undefined);
   const resolved = service ?? new UnavailableChatService();

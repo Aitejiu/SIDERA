@@ -235,6 +235,13 @@ export function extractTodoSummaryFromRecords(
   const trackers = new Map<string, TodoToolTracker>();
   let latest: ChatTodoSummaryState | undefined;
   for (const record of records) {
+    if (record.kind === 'chat.todo_updated') {
+      const items = normalizeItems(record.data.items);
+      latest =
+        items.length === 0 ? undefined : buildTodoSummary(items, updatedAt, 'tool');
+      trackers.clear();
+      continue;
+    }
     const executionId = record.executionId ?? '__default__';
     let tracker = trackers.get(executionId);
     if (tracker === undefined) {

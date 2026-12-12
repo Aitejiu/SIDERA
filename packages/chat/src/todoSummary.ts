@@ -230,14 +230,21 @@ export function createTodoToolTracker(): TodoToolTracker {
   };
 }
 
-/** Replays persisted tool records and returns the latest tool-derived summary. */
+/** Replays persisted tool and CLI todo records and returns the latest summary. */
 export function extractTodoSummaryFromRecords(
   records: readonly TodoToolEvent[],
   updatedAt: string
 ): ChatTodoSummaryState | undefined {
-  const tracker = createTodoToolTracker();
+  let tracker = createTodoToolTracker();
   let latest: ChatTodoSummaryState | undefined;
   for (const record of records) {
+    if (record.kind === 'chat.todo_updated') {
+      const items = normalizeItems(record.data.items);
+      latest =
+        items.length === 0 ? undefined : buildTodoSummary(items, updatedAt, 'tool');
+      tracker = createTodoToolTracker();
+      continue;
+    }
     const summary = tracker.ingest(record, updatedAt);
     if (summary !== undefined) latest = summary;
   }

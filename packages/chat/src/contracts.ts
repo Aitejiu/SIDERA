@@ -128,6 +128,60 @@ export interface ChatTodoSummary {
   readonly updatedAt: string;
 }
 
+export interface ChatUpdateTodosRequest {
+  readonly items: readonly ChatTodoItem[];
+}
+
+export interface ChatUpdateTodosReceipt {
+  readonly chatId: Uuid;
+  readonly todoSummary?: ChatTodoSummary;
+  readonly record: ChatRecord;
+}
+
+export interface ChatAgentNoteRequest {
+  readonly text: string;
+  readonly status?: string;
+}
+
+export type ChatUiCommandAction = 'open_file' | 'open_diff' | 'focus_chat';
+
+export interface ChatUiCommandRequest {
+  readonly action: ChatUiCommandAction;
+  readonly path?: string;
+  readonly layout?: 'unified' | 'split';
+  readonly executionId?: string;
+}
+
+export interface ChatCallerEnvironmentContext {
+  readonly chatId: Uuid;
+  readonly roleId: Uuid;
+  readonly parentChatId?: Uuid;
+  readonly workspaceDirectory: string;
+  readonly runtimeId: Uuid;
+  readonly permissionMode?: ExecutionPermissionMode;
+  readonly operationId: Uuid;
+  readonly inputId: Uuid;
+}
+
+export interface ChatCallerEnvironmentInjection {
+  readonly sessionEnvironment?: Readonly<Record<string, string>>;
+  readonly prependPath?: readonly string[];
+}
+
+export interface ChatCallerEnvironmentProvider {
+  resolveTurnEnvironment(
+    context: ChatCallerEnvironmentContext
+  ):
+    | ChatCallerEnvironmentInjection
+    | undefined
+    | Promise<ChatCallerEnvironmentInjection | undefined>;
+  bindNativeSession?(input: {
+    readonly chatId: Uuid;
+    readonly nativeSessionRef: NativeSessionRef;
+  }): void;
+  revokeChat?(chatId: Uuid): void;
+}
+
 export interface ChatSummary {
   readonly chatId: Uuid;
   readonly roleId: Uuid;
@@ -550,6 +604,9 @@ export interface ChatService {
   records(chatId: Uuid, afterSequence?: number, limit?: number): Promise<ChatRecordsPage>;
   reconcile(chatId: Uuid): Promise<ChatSummary>;
   turnSnapshot(chatId: Uuid, executionId: Uuid): Promise<ChatTurnSnapshot>;
+  updateTodos(chatId: Uuid, request: ChatUpdateTodosRequest): Promise<ChatUpdateTodosReceipt>;
+  appendAgentNote(chatId: Uuid, request: ChatAgentNoteRequest): Promise<ChatRecord>;
+  appendUiCommand(chatId: Uuid, request: ChatUiCommandRequest): Promise<ChatRecord>;
 
   /** Called by the HTTP layer; listener receives persisted records after the call. */
   subscribeRecords(
@@ -645,4 +702,5 @@ export interface ChatModuleOptions {
   readonly pollIntervalMs?: number;
   readonly now?: () => string;
   readonly idFactory?: () => string;
+  readonly callerEnvironmentProvider?: ChatCallerEnvironmentProvider;
 }
