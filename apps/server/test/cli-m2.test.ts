@@ -23,7 +23,9 @@ import { CliAuthManager, sharedLeaseFilename } from '../src/cli/auth.js';
 import { DispatchCoordinator, SERVER_CLI_MIGRATIONS } from '../src/cli/dispatch-coordinator.js';
 import { runSideraCli } from '../src/cli/runner.js';
 import { UiEventBus } from '../src/cli/ui-events.js';
+import { WorktreeManager } from '../src/cli/worktree-manager.js';
 import { openDatabase } from '../src/storage/database.js';
+import { WorkspaceRootRegistry } from '../src/workspace-root-registry.js';
 
 const openApps: SideraApp[] = [];
 const tempDirs: string[] = [];
@@ -74,11 +76,16 @@ function createControllableOarAdapter(options: {
     readonly input: string;
     readonly env: Readonly<Record<string, string | null | undefined>> | undefined;
   }) => Promise<'complete' | 'hold' | 'fail' | void> | 'complete' | 'hold' | 'fail' | void;
+  readonly onAbort?: (ctx: {
+    readonly kind: string;
+    readonly sessionId: string;
+    readonly interruptTurn: () => void;
+  }) => Promise<void> | void;
 } = {}): FakeAdapterControl {
   const prompts: CapturedPromptInvocation[] = [];
   const heldSessions = new Map<
     string,
-    (outcome: 'completed' | 'failed') => void
+    (outcome: 'completed' | 'failed' | 'interrupted') => void
   >();
 
   const adapter: OarRuntimeAdapter = {
@@ -155,11 +162,13 @@ function createControllableOarAdapter(options: {
               env: sessionOptions.env
             })) ?? 'complete';
 
-          const finishTurn = (outcome: 'completed' | 'failed') => {
+          const finishTurn = (outcome: 'completed' | 'failed' | 'interrupted') => {
             emit({ kind: 'turn_active', inputIds: [inputId] });
             if (outcome === 'completed') {
               emit({ kind: 'text_delta', text: `ok:${kind}` });
               emit({ kind: 'turn_ended', outcome: { kind: 'completed' }, inputIds: [inputId] });
+            } else if (outcome === 'interrupted') {
+              emit({ kind: 'turn_ended', outcome: { kind: 'aborted' }, inputIds: [inputId] });
             } else {
               emit({
                 kind: 'turn_ended',
@@ -179,7 +188,17 @@ function createControllableOarAdapter(options: {
           return { kind: 'accepted', seq: seq + 1, requestId: randomUUID() };
         },
         async abort() {
+          const heldFinish = heldSessions.get(sessionId);
           heldSessions.delete(sessionId);
+          if (options.onAbort !== undefined) {
+            await options.onAbort({
+              kind,
+              sessionId,
+              interruptTurn: () => {
+                heldFinish?.('interrupted');
+              }
+            });
+          }
           return { kind: 'accepted', seq: seq + 1, requestId: randomUUID() };
         },
         async dispose() {
@@ -1438,5 +1457,780 @@ describe('CLI-M2 WorktreeManager, DispatchCoordinator & Zero-Polling Coalescer',
       coordinator.close();
       db.close();
     }
+  });
+
+  it('R2-01/R2-06: WorktreeManager allows uncanonicalized symlink-parent --path and rejects dangling & intermediate symlinks', async () => {
+    const dataDir = temporaryDirectory('sidera-m2-r2-sym-data-');
+    // Preserve uncanonicalized os.tmpdir() parent (e.g. macOS /var -> /private/var)
+    const rawSandboxParent = temporaryDirectory('sidera-m2-r2-sym-parent-');
+    const canonicalSandboxParent = realpathSync(rawSandboxParent);
+    const repoInside = initGitRepo(path.join(rawSandboxParent, 'repo-app'));
+
+    const fake = createControllableOarAdapter();
+    const sbxApp = await createSideraApp({
+      dataDir,
+      runtimeOarAdapter: fake.adapter,
+      projectRoots: [rawSandboxParent],
+      strictProjectRoots: true
+    });
+    openApps.push(sbxApp);
+    await sbxApp.app.listen({ host: '127.0.0.1', port: 0 });
+
+    // Uncanonicalized explicit --path under symlinked OS parent (and nested non-existent parent) succeeds
+    const uncanonicalExplicitWt = path.join(rawSandboxParent, 'nested-custom', 'wt-macos-alias');
+    const createOk = await runCliJson(
+      [
+        'worktree',
+        'create',
+        '--name',
+        'wt-uncanonical-ok',
+        '--path',
+        uncanonicalExplicitWt,
+        '--repo',
+        path.join(rawSandboxParent, 'repo-app')
+      ],
+      dataDir
+    );
+    expect(createOk.code, createOk.rawStderr).toBe(0);
+    expect(createOk.data.path).toBe(path.join(canonicalSandboxParent, 'nested-custom', 'wt-macos-alias'));
+    expect(existsSync(String(createOk.data.path))).toBe(true);
+
+    // Same when sandbox was pinned canonically while caller passes uncanonicalized --path (macOS /var vs /private/var)
+    if (rawSandboxParent !== canonicalSandboxParent) {
+      const dataDirCanonical = temporaryDirectory('sidera-m2-r2-canon-data-');
+      const canonApp = await createSideraApp({
+        dataDir: dataDirCanonical,
+        runtimeOarAdapter: fake.adapter,
+        projectRoots: [canonicalSandboxParent],
+        strictProjectRoots: true
+      });
+      openApps.push(canonApp);
+      await canonApp.app.listen({ host: '127.0.0.1', port: 0 });
+
+      const uncanonicalAgainstCanon = path.join(rawSandboxParent, 'nested-canon', 'wt-via-os-alias');
+      const canonOk = await runCliJson(
+        [
+          'worktree',
+          'create',
+          '--name',
+          'wt-canon-ok',
+          '--path',
+          uncanonicalAgainstCanon,
+          '--repo',
+          repoInside
+        ],
+        dataDirCanonical
+      );
+      expect(canonOk.code, canonOk.rawStderr).toBe(0);
+      expect(canonOk.data.path).toBe(path.join(canonicalSandboxParent, 'nested-canon', 'wt-via-os-alias'));
+    }
+
+    // Dangling symlink at leaf AND intermediate segment must fail closed with workspace_symlink_refused
+    const danglingPath = path.join(rawSandboxParent, 'dangling-target');
+    symlinkSync(path.join(rawSandboxParent, 'does-not-exist-target'), danglingPath);
+    const danglingLeaf = await runCliJson(
+      ['worktree', 'create', '--name', 'wt-dangle-leaf', '--path', danglingPath, '--repo', repoInside],
+      dataDir
+    );
+    expect(danglingLeaf.code).toBe(1);
+    expect(danglingLeaf.error?.code).toBe('workspace_symlink_refused');
+
+    const danglingAncestor = await runCliJson(
+      [
+        'worktree',
+        'create',
+        '--name',
+        'wt-dangle-child',
+        '--path',
+        path.join(danglingPath, 'child-wt'),
+        '--repo',
+        repoInside
+      ],
+      dataDir
+    );
+    expect(danglingAncestor.code).toBe(1);
+    expect(danglingAncestor.error?.code).toBe('workspace_symlink_refused');
+
+    // Intermediate symlink pointing inside sandbox is also rejected
+    const realSubdir = path.join(rawSandboxParent, 'real-sub');
+    mkdirSync(realSubdir, { recursive: true });
+    const symSubdir = path.join(rawSandboxParent, 'sym-sub');
+    symlinkSync(realSubdir, symSubdir);
+    const intermediateSym = await runCliJson(
+      [
+        'worktree',
+        'create',
+        '--name',
+        'wt-sym-sub',
+        '--path',
+        path.join(symSubdir, 'child-wt'),
+        '--repo',
+        repoInside
+      ],
+      dataDir
+    );
+    expect(intermediateSym.code).toBe(1);
+    expect(intermediateSym.error?.code).toBe('workspace_symlink_refused');
+  });
+
+  it('R2-02: DispatchCoordinator enforces CAS on concurrent replyToQuestion and rolls back DB state on reply/send submit failure', async () => {
+    const dataDir = temporaryDirectory('sidera-m2-r2-cas-data-');
+    const db = openDatabase({
+      dataDir,
+      migrations: [{ module: 'server', migrations: SERVER_CLI_MIGRATIONS }]
+    });
+    const parentId = randomUUID();
+    const workerId = randomUUID();
+    let failSubmit = false;
+    let yieldReadOnce = false;
+    let submitCount = 0;
+
+    const fakeChat = {
+      service: {
+        read: async (id: string) => {
+          if (yieldReadOnce) {
+            await new Promise((r) => setTimeout(r, 25));
+          }
+          return {
+            chatId: id,
+            roleId: randomUUID(),
+            title: 'Worker',
+            status: 'active',
+            queuePaused: false,
+            settings: {},
+            revision: 1,
+            createdAt: new Date().toISOString(),
+            updatedAt: new Date().toISOString()
+          };
+        },
+        resumeQueue: async () => undefined,
+        submit: async (_id: string, input: { readonly inputId: string }) => {
+          if (failSubmit) {
+            throw new Error('simulated_submit_failure');
+          }
+          submitCount += 1;
+          return { inputId: input.inputId, status: 'accepted' };
+        },
+        subscribeRecords: () => () => undefined
+      }
+    } as never;
+
+    const coordinator = new DispatchCoordinator({
+      db: db.db,
+      chat: fakeChat,
+      cliAuth: new CliAuthManager({ dataDir }),
+      uiEvents: new UiEventBus(),
+      quietWindowMs: 50
+    });
+
+    try {
+      const ts = new Date().toISOString();
+      const initialInputId = randomUUID();
+      db.db
+        .prepare(
+          `INSERT INTO server_cli_dispatches (
+            dispatch_id, parent_chat_id, worker_chat_id, title, spec,
+            worktree_path, branch, managed_worktree, status,
+            active_input_id, pending_wakeup, wakeup_seq, events_json, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, 'running', ?, 0, 0, '[]', ?, ?)`
+        )
+        .run('dsp_r2_cas', parentId, workerId, 'CAS Worker', 'spec', dataDir, 'b1', initialInputId, ts, ts);
+
+      const asked = coordinator.markAsk({
+        callerMode: 'agent_session',
+        callerChatId: workerId,
+        question: 'Choose strategy?'
+      });
+      const qId = asked.questionId;
+
+      // 1) Roll back atomically if reply submit throws
+      failSubmit = true;
+      await expect(
+        coordinator.replyToQuestion({
+          callerMode: 'local_owner',
+          questionId: qId,
+          body: 'Use Option A'
+        })
+      ).rejects.toThrow('simulated_submit_failure');
+
+      const afterFailedReply = coordinator.getDispatch('dsp_r2_cas')!;
+      expect(afterFailedReply.status).toBe('waiting_answer');
+      expect(afterFailedReply.pendingQuestionId).toBe(qId);
+      expect(afterFailedReply.pendingQuestion).toBe('Choose strategy?');
+      expect(afterFailedReply.activeInputId).toBe(initialInputId);
+      expect(afterFailedReply.events).toHaveLength(1);
+      expect(submitCount).toBe(0);
+
+      // 2) Concurrent replyToQuestion CAS allows only one winner
+      failSubmit = false;
+      yieldReadOnce = true;
+      const [r1, r2] = await Promise.allSettled([
+        coordinator.replyToQuestion({
+          callerMode: 'local_owner',
+          questionId: qId,
+          body: 'Winner'
+        }),
+        coordinator.replyToQuestion({
+          callerMode: 'local_owner',
+          questionId: qId,
+          body: 'Loser'
+        })
+      ]);
+      const fulfilled = [r1, r2].filter((r) => r.status === 'fulfilled');
+      const rejected = [r1, r2].filter((r): r is PromiseRejectedResult => r.status === 'rejected');
+      expect(fulfilled).toHaveLength(1);
+      expect(rejected).toHaveLength(1);
+      expect((rejected[0]!.reason as { code?: string }).code).toBe('dispatch_question_already_answered');
+      expect(submitCount).toBe(1);
+
+      // 3) Roll back atomically if sendToWorker submit throws
+      yieldReadOnce = false;
+      const beforeSend = coordinator.getDispatch('dsp_r2_cas')!;
+      failSubmit = true;
+      await expect(
+        coordinator.sendToWorker({
+          callerMode: 'local_owner',
+          dispatchId: 'dsp_r2_cas',
+          body: 'Follow-up must roll back'
+        })
+      ).rejects.toThrow('simulated_submit_failure');
+      const afterFailedSend = coordinator.getDispatch('dsp_r2_cas')!;
+      expect(afterFailedSend.status).toBe(beforeSend.status);
+      expect(afterFailedSend.activeInputId).toBe(beforeSend.activeInputId);
+      expect(afterFailedSend.events).toEqual(beforeSend.events);
+
+      // 4) Racing replyToQuestion against stopDispatch rejects loser with 409 dispatch_stopped
+      failSubmit = false;
+      const askedForStop = coordinator.markAsk({
+        callerMode: 'agent_session',
+        callerChatId: workerId,
+        question: 'Stop race?'
+      });
+      yieldReadOnce = true;
+      const replyPromise = coordinator.replyToQuestion({
+        callerMode: 'local_owner',
+        questionId: askedForStop.questionId,
+        body: 'Too late'
+      });
+      // Give read() a microtask to start before stopping dispatch synchronously in SQLite
+      await new Promise((r) => setTimeout(r, 5));
+      db.db
+        .prepare("UPDATE server_cli_dispatches SET status = 'stopped', pending_question_id = NULL WHERE dispatch_id = ?")
+        .run('dsp_r2_cas');
+      await expect(replyPromise).rejects.toMatchObject({ code: 'dispatch_stopped' });
+    } finally {
+      coordinator.close();
+      db.close();
+    }
+  });
+
+  it('R2-03: #flushParentWakeups clears pending_wakeup on input_conflict replay and caps transient retry loops', async () => {
+    const dataDir1 = temporaryDirectory('sidera-m2-r2-replay-data-');
+    const db1 = openDatabase({
+      dataDir: dataDir1,
+      migrations: [{ module: 'server', migrations: SERVER_CLI_MIGRATIONS }]
+    });
+    const parentId = randomUUID();
+    const wReplay = randomUUID();
+    let replaySubmitCalls = 0;
+
+    const replayChat = {
+      service: {
+        read: async (id: string) => ({
+          chatId: id,
+          roleId: randomUUID(),
+          title: 'Parent',
+          status: 'active',
+          queuePaused: false,
+          settings: {},
+          revision: 1,
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString()
+        }),
+        submit: async () => {
+          replaySubmitCalls += 1;
+          throw Object.assign(new Error('input id conflict'), { code: 'input_conflict' });
+        },
+        readInput: async (_chatId: string, inputId: string) => ({
+          inputId,
+          status: 'accepted'
+        }),
+        subscribeRecords: () => () => undefined
+      }
+    } as never;
+
+    const coordReplay = new DispatchCoordinator({
+      db: db1.db,
+      chat: replayChat,
+      cliAuth: new CliAuthManager({ dataDir: dataDir1 }),
+      uiEvents: new UiEventBus(),
+      quietWindowMs: 10,
+      maxCoalesceWindowMs: 25
+    });
+
+    try {
+      const ts = new Date().toISOString();
+      db1.db
+        .prepare(
+          `INSERT INTO server_cli_dispatches (
+            dispatch_id, parent_chat_id, worker_chat_id, title, spec,
+            worktree_path, branch, managed_worktree, status,
+            pending_wakeup, wakeup_seq, events_json, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, 'running', 0, 0, '[]', ?, ?)`
+        )
+        .run('dsp_replay', parentId, wReplay, 'Replay', 'spec', dataDir1, 'b1', ts, ts);
+
+      coordReplay.markDone({ callerMode: 'agent_session', callerChatId: wReplay, summary: 'done' });
+      await waitForCondition(() => coordReplay.getDispatch('dsp_replay')?.pendingWakeup === false, 1_500, 15);
+      await new Promise((r) => setTimeout(r, 120));
+      expect(replaySubmitCalls).toBe(1);
+    } finally {
+      coordReplay.close();
+      db1.close();
+    }
+
+    // Transient failure must stop after at most 3 backoff retries (1 initial + 3 retries = 4 calls)
+    const dataDir2 = temporaryDirectory('sidera-m2-r2-retry-data-');
+    const db2 = openDatabase({
+      dataDir: dataDir2,
+      migrations: [{ module: 'server', migrations: SERVER_CLI_MIGRATIONS }]
+    });
+    const wFail = randomUUID();
+    let transientSubmitCalls = 0;
+
+    const failingChat = {
+      service: {
+        read: async (id: string) => ({
+          chatId: id,
+          roleId: randomUUID(),
+          title: 'Parent',
+          status: 'active',
+          queuePaused: false,
+          settings: {},
+          revision: 1,
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString()
+        }),
+        submit: async () => {
+          transientSubmitCalls += 1;
+          throw new Error('transient_wakeup_delivery_error');
+        },
+        readInput: async () => undefined,
+        subscribeRecords: () => () => undefined
+      }
+    } as never;
+
+    const coordRetry = new DispatchCoordinator({
+      db: db2.db,
+      chat: failingChat,
+      cliAuth: new CliAuthManager({ dataDir: dataDir2 }),
+      uiEvents: new UiEventBus(),
+      quietWindowMs: 10,
+      maxCoalesceWindowMs: 25
+    });
+
+    try {
+      const ts = new Date().toISOString();
+      db2.db
+        .prepare(
+          `INSERT INTO server_cli_dispatches (
+            dispatch_id, parent_chat_id, worker_chat_id, title, spec,
+            worktree_path, branch, managed_worktree, status,
+            pending_wakeup, wakeup_seq, events_json, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, 'running', 0, 0, '[]', ?, ?)`
+        )
+        .run('dsp_retry_cap', parentId, wFail, 'RetryCap', 'spec', dataDir2, 'b2', ts, ts);
+
+      coordRetry.markDone({ callerMode: 'agent_session', callerChatId: wFail, summary: 'done' });
+      await waitForCondition(() => transientSubmitCalls === 4, 2_000, 15);
+      await new Promise((r) => setTimeout(r, 150));
+      expect(transientSubmitCalls).toBe(4);
+      expect(coordRetry.getDispatch('dsp_retry_cap')?.pendingWakeup).toBe(true);
+    } finally {
+      coordRetry.close();
+      db2.close();
+    }
+  });
+
+  it('R2-04/R2-06: escalates queuePaused pending & unknown worker turns, rejects intermediate symlink reportFile, and blocks local_owner dispatch under parentChatId', async () => {
+    const dataDir = temporaryDirectory('sidera-m2-r2-pause-data-');
+    const db = openDatabase({
+      dataDir,
+      migrations: [{ module: 'server', migrations: SERVER_CLI_MIGRATIONS }]
+    });
+    const parentId = randomUUID();
+    const wPaused = randomUUID();
+    const wUnknown = randomUUID();
+    const queuedPendingId = randomUUID();
+    const blockerFailedId = randomUUID();
+    const unknownInputId = randomUUID();
+
+    const pausedChatService = {
+      read: async (id: string) => ({
+        chatId: id,
+        roleId: randomUUID(),
+        title: 'Worker',
+        status: 'active',
+        queuePaused: id === wPaused,
+        settings: {},
+        revision: 1,
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString()
+      }),
+      inputs: async (id: string) =>
+        id === wPaused
+          ? [
+              { inputId: blockerFailedId, status: 'failed' },
+              { inputId: queuedPendingId, status: 'pending' }
+            ]
+          : [{ inputId: unknownInputId, status: 'unknown' }],
+      submit: async () => ({ inputId: randomUUID(), status: 'accepted' }),
+      subscribeRecords: () => () => undefined
+    } as never;
+
+    const coordinator = new DispatchCoordinator({
+      db: db.db,
+      chat: { service: pausedChatService } as never,
+      cliAuth: new CliAuthManager({ dataDir }),
+      uiEvents: new UiEventBus(),
+      quietWindowMs: 25
+    });
+
+    try {
+      const ts = new Date().toISOString();
+      const insertStmt = db.db.prepare(
+        `INSERT INTO server_cli_dispatches (
+          dispatch_id, parent_chat_id, worker_chat_id, title, spec,
+          worktree_path, branch, managed_worktree, status,
+          active_input_id, pending_wakeup, wakeup_seq, events_json, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, 'running', ?, 0, 0, '[]', ?, ?)`
+      );
+      insertStmt.run('dsp_paused', parentId, wPaused, 'Paused', 'spec', dataDir, 'b1', queuedPendingId, ts, ts);
+      insertStmt.run('dsp_unknown', parentId, wUnknown, 'Unknown', 'spec', dataDir, 'b2', unknownInputId, ts, ts);
+
+      coordinator.start();
+
+      await waitForCondition(
+        () =>
+          coordinator.getDispatch('dsp_paused')?.status === 'escalated' &&
+          coordinator.getDispatch('dsp_unknown')?.status === 'escalated',
+        2_000,
+        15
+      );
+      expect(coordinator.getDispatch('dsp_paused')?.escalationReason).toBe('worker_turn_failed');
+      expect(coordinator.getDispatch('dsp_unknown')?.escalationReason).toBe('worker_turn_failed');
+    } finally {
+      coordinator.close();
+      db.close();
+    }
+
+    // Also test local_owner --parent child chat (with parentChatId set but no depth table entry)
+    // and intermediate symlink inside worktree for `dispatch done --report-file`
+    const e2eDataDir = temporaryDirectory('sidera-m2-r2-e2e-data-');
+    const repoDir = initGitRepo(temporaryDirectory('sidera-m2-r2-e2e-repo-'));
+    const fake = createControllableOarAdapter({ onPrompt: async () => 'hold' });
+    const app = await createSideraApp({
+      dataDir: e2eDataDir,
+      runtimeOarAdapter: fake.adapter,
+      runtimePollIntervalMs: 20,
+      chatPollIntervalMs: 20,
+      dispatchQuietWindowMs: 50
+    });
+    openApps.push(app);
+    await app.app.listen({ host: '127.0.0.1', port: 0 });
+
+    const { roleId } = await seedRole(app, 'codex', e2eDataDir, 'R2-Depth-Role');
+    const rootChat = await app.modules.chat.service.create({
+      roleId,
+      title: 'Root Chat',
+      workspaceDirectory: repoDir
+    });
+    const childViaApi = await app.modules.chat.service.create({
+      roleId,
+      title: 'Child Chat Direct API',
+      workspaceDirectory: repoDir,
+      parentChatId: rootChat.chatId
+    });
+    expect(app.cliAuth.getChatOrchestrationDepth(childViaApi.chatId)).toBe(0);
+
+    const localOwnerNested = await runCliJson(
+      [
+        'dispatch',
+        'start',
+        '--title',
+        'Blocked Nested Owner Dispatch',
+        '--worktree',
+        'new',
+        '--repo',
+        repoDir,
+        '--branch',
+        'dispatch/r2-depth-block',
+        '--parent',
+        childViaApi.chatId,
+        '--spec',
+        'Must reject depth >= 1 parentChatId'
+      ],
+      e2eDataDir,
+      { cwd: repoDir }
+    );
+    expect(localOwnerNested.code).toBe(1);
+    expect(localOwnerNested.error?.code).toBe('cli_orchestration_depth_exceeded');
+
+    // Intermediate symlink inside worktree must be rejected by resolveSafeReportFile
+    const okStart = await runCliJson(
+      [
+        'dispatch',
+        'start',
+        '--title',
+        'Report Symlink Check',
+        '--worktree',
+        'new',
+        '--repo',
+        repoDir,
+        '--branch',
+        'dispatch/r2-report-sym',
+        '--parent',
+        rootChat.chatId,
+        '--spec',
+        'Check intermediate report symlink'
+      ],
+      e2eDataDir,
+      { cwd: repoDir }
+    );
+    expect(okStart.code, okStart.rawStderr).toBe(0);
+    const workerId = String(okStart.data.subtaskChatId);
+    const wtPath = String(okStart.data.worktreePath);
+    const realReportDir = path.join(wtPath, 'real-reports');
+    const symReportDir = path.join(wtPath, 'sym-reports');
+    mkdirSync(realReportDir, { recursive: true });
+    writeFileSync(path.join(realReportDir, 'out.md'), '# hello\n', 'utf8');
+    symlinkSync(realReportDir, symReportDir);
+
+    const workerEnv: NodeJS.ProcessEnv = {
+      ...process.env,
+      SIDERA_AGENT_MANAGED: '1',
+      SIDERA_URL: app.cliAuth.baseUrl,
+      SIDERA_CALLER_TOKEN: app.cliAuth.mintAgentSessionToken({
+        chatId: workerId,
+        roleId,
+        parentChatId: rootChat.chatId,
+        workspaceDirectory: wtPath,
+        dispatchId: String(okStart.data.dispatchId),
+        orchestrationDepth: 1
+      }),
+      SIDERA_CHAT_ID: workerId
+    };
+    const badReport = await runCliJson(
+      ['dispatch', 'done', '--summary', 'try sym dir', '--report-file', 'sym-reports/out.md'],
+      e2eDataDir,
+      { env: workerEnv, cwd: wtPath }
+    );
+    expect(badReport.code).toBe(1);
+    expect(badReport.error?.code).toBe('workspace_symlink_refused');
+  });
+
+  it('R2-05: worktree rm --force --archive-chats waits for async stop settle before deleting worktree, avoids escalated wakeup, and retries archive conflicts', async () => {
+    // 1) Unit verification of ordering (onBeforeForceStopChat -> stop -> wait for clear -> git rm -> archive retry)
+    const unitDataDir = temporaryDirectory('sidera-m2-r2-rm-unit-data-');
+    const unitRepo = initGitRepo(realpathSync(temporaryDirectory('sidera-m2-r2-rm-unit-repo-')));
+    const registry = new WorkspaceRootRegistry({
+      dataDir: unitDataDir,
+      projectRoots: [unitRepo]
+    });
+
+    const timeline: string[] = [];
+    const parentId = randomUUID();
+    const busyChatId = randomUUID();
+    const activeInputId = randomUUID();
+    const activeExecId = randomUUID();
+    const listeners = new Set<() => void>();
+
+    let chatCurrentInputId: string | undefined = activeInputId;
+    let chatCurrentExecId: string | undefined = activeExecId;
+    let chatStatus: 'active' | 'archived' = 'active';
+    let chatRevision = 2;
+    let archiveAttempts = 0;
+    let createdWtPath = '';
+
+    const fakeChatModule = {
+      service: {
+        list: async () => [
+          {
+            chatId: busyChatId,
+            parentChatId: parentId,
+            roleId: randomUUID(),
+            title: 'Busy Worker',
+            directory: createdWtPath,
+            status: chatStatus,
+            queuePaused: false,
+            currentInputId: chatCurrentInputId,
+            currentExecutionId: chatCurrentExecId,
+            settings: {},
+            revision: chatRevision,
+            createdAt: new Date().toISOString(),
+            updatedAt: new Date().toISOString()
+          }
+        ],
+        read: async () => ({
+          chatId: busyChatId,
+          parentChatId: parentId,
+          roleId: randomUUID(),
+          title: 'Busy Worker',
+          directory: createdWtPath,
+          status: chatStatus,
+          queuePaused: false,
+          currentInputId: chatCurrentInputId,
+          currentExecutionId: chatCurrentExecId,
+          settings: {},
+          revision: chatRevision,
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString()
+        }),
+        inputs: async () => [
+          {
+            inputId: activeInputId,
+            status: chatCurrentInputId === undefined ? 'interrupted' : 'running'
+          }
+        ],
+        stop: async () => {
+          timeline.push('stop_called');
+          setTimeout(() => {
+            timeline.push(existsSync(createdWtPath) ? 'wt_intact_before_settle' : 'wt_deleted_too_early');
+            chatCurrentInputId = undefined;
+            chatCurrentExecId = undefined;
+            chatRevision += 1;
+            for (const listener of listeners) listener();
+          }, 60);
+          return { operationId: randomUUID(), chatId: busyChatId, status: 'stopped', reasonCode: 'stop_requested' };
+        },
+        archive: async (_chatId: string, req: { readonly expectedRevision: number }) => {
+          archiveAttempts += 1;
+          expect(req.expectedRevision).toBe(chatRevision);
+          if (archiveAttempts === 1) {
+            throw Object.assign(new Error('stale revision'), { code: 'revision_conflict' });
+          }
+          chatRevision += 1;
+          chatStatus = 'archived';
+          return {
+            chatId: busyChatId,
+            status: chatStatus,
+            revision: chatRevision
+          };
+        },
+        subscribeRecords: (_chatId: string, listener: () => void) => {
+          listeners.add(listener);
+          return () => {
+            listeners.delete(listener);
+          };
+        }
+      }
+    } as never;
+
+    const mgr = new WorktreeManager({
+      dataDir: unitDataDir,
+      workspaceRoots: registry,
+      chat: fakeChatModule
+    });
+    const wtCreated = await mgr.createWorktree({
+      caller: { mode: 'local_owner', orchestrationDepth: 0 },
+      name: 'unit-rm-busy',
+      branch: 'feat/unit-rm-busy',
+      repo: unitRepo
+    });
+    createdWtPath = wtCreated.path;
+
+    const unitRmResult = await mgr.removeWorktree({
+      caller: { mode: 'local_owner', orchestrationDepth: 0 },
+      target: 'feat/unit-rm-busy',
+      repo: unitRepo,
+      force: true,
+      archiveChats: true,
+      onBeforeForceStopChat: () => {
+        timeline.push('before_force_stop');
+      }
+    });
+
+    expect(timeline).toEqual(['before_force_stop', 'stop_called', 'wt_intact_before_settle']);
+    expect(archiveAttempts).toBe(2);
+    expect(unitRmResult.forced).toBe(true);
+    expect(unitRmResult.archivedChatIds).toEqual([busyChatId]);
+    expect(existsSync(createdWtPath)).toBe(false);
+
+    // 2) E2E createSideraApp verification: busy + dirty dispatch worktree removed cleanly with archived chat & stopped dispatch
+    const e2eDataDir = temporaryDirectory('sidera-m2-r2-rm-e2e-data-');
+    const e2eRepo = initGitRepo(temporaryDirectory('sidera-m2-r2-rm-e2e-repo-'));
+    const fake = createControllableOarAdapter({
+      onPrompt: async () => 'hold',
+      onAbort: ({ interruptTurn }) => {
+        setTimeout(() => {
+          interruptTurn();
+        }, 40);
+      }
+    });
+    const app = await createSideraApp({
+      dataDir: e2eDataDir,
+      runtimeOarAdapter: fake.adapter,
+      runtimePollIntervalMs: 20,
+      chatPollIntervalMs: 20,
+      dispatchQuietWindowMs: 80
+    });
+    openApps.push(app);
+    await app.app.listen({ host: '127.0.0.1', port: 0 });
+
+    const { roleId } = await seedRole(app, 'codex', e2eDataDir, 'R2-Busy-Rm-Role');
+    const coordChat = await app.modules.chat.service.create({
+      roleId,
+      title: 'Coord Busy Rm',
+      workspaceDirectory: e2eRepo
+    });
+    const startBusy = await runCliJson(
+      [
+        'dispatch',
+        'start',
+        '--title',
+        'Busy Dirty Worker',
+        '--worktree',
+        'new',
+        '--repo',
+        e2eRepo,
+        '--branch',
+        'dispatch/r2-busy-rm',
+        '--parent',
+        coordChat.chatId,
+        '--spec',
+        'Stay held until worktree rm --force'
+      ],
+      e2eDataDir,
+      { cwd: e2eRepo }
+    );
+    expect(startBusy.code, startBusy.rawStderr).toBe(0);
+    const dspBusyId = String(startBusy.data.dispatchId);
+    const busyWorkerChatId = String(startBusy.data.subtaskChatId);
+    const busyWtPath = String(startBusy.data.worktreePath);
+
+    await waitForCondition(async () => {
+      const s = await app.modules.chat.service.read(busyWorkerChatId);
+      return s.currentInputId !== undefined;
+    });
+    writeFileSync(path.join(busyWtPath, 'dirty.txt'), 'uncommitted change\n', 'utf8');
+
+    const coordPromptsBefore = fake.prompts.filter((p) => p.input.includes('<sidera_dispatch_wakeup')).length;
+    const rmE2e = await runCliJson(
+      ['worktree', 'rm', 'dispatch/r2-busy-rm', '--repo', e2eRepo, '--force', '--archive-chats'],
+      e2eDataDir
+    );
+    expect(rmE2e.code, rmE2e.rawStderr).toBe(0);
+    expect(rmE2e.data.forced).toBe(true);
+    expect(rmE2e.data.archivedChatIds).toEqual([busyWorkerChatId]);
+    expect(existsSync(busyWtPath)).toBe(false);
+    expect((await app.modules.chat.service.read(busyWorkerChatId)).status).toBe('archived');
+
+    const shownAfterRm = await runCliJson(['dispatch', 'show', dspBusyId], e2eDataDir);
+    expect(shownAfterRm.code, shownAfterRm.rawStderr).toBe(0);
+    expect(shownAfterRm.data.status).toBe('stopped');
+
+    await new Promise((r) => setTimeout(r, 180));
+    const coordPromptsAfter = fake.prompts.filter((p) => p.input.includes('<sidera_dispatch_wakeup')).length;
+    expect(coordPromptsAfter).toBe(coordPromptsBefore);
   });
 });

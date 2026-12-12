@@ -1,5 +1,5 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import { closeSync, existsSync, lstatSync, openSync, readSync, realpathSync } from 'node:fs';
+import { closeSync, lstatSync, openSync, realpathSync } from 'node:fs';
 import path from 'node:path';
 
 import type Database from 'better-sqlite3';
@@ -9,6 +9,7 @@ import type { ChatInputView, ChatModule, ChatSummary } from '@sidera/chat';
 import type { ModuleMigration } from '../storage/database.js';
 import { CliHttpError, type CliAuthManager } from './auth.js';
 import type { UiEventBus } from './ui-events.js';
+import { isChatTurnSettled } from './worktree-manager.js';
 
 export const SERVER_CLI_MIGRATIONS: readonly ModuleMigration[] = [
   {
@@ -126,8 +127,14 @@ interface SqliteChatDepthRow {
   readonly dispatch_id: string | null;
 }
 
-const ACTIVE_INPUT_STATUSES = new Set(['pending', 'preparing', 'accepted', 'running', 'waiting']);
-const TERMINAL_INPUT_STATUSES = new Set(['succeeded', 'failed', 'interrupted', 'rejected', 'withdrawn']);
+const TERMINAL_INPUT_STATUSES = new Set([
+  'succeeded',
+  'failed',
+  'interrupted',
+  'rejected',
+  'withdrawn',
+  'unknown'
+]);
 
 function isWithinDirectory(root: string, candidate: string): boolean {
   const rel = path.relative(root, candidate);
@@ -140,16 +147,6 @@ function deterministicUuid(seed: string, purpose: string): string {
   bytes[8] = (bytes[8]! & 0x3f) | 0x80;
   const hex = bytes.toString('hex');
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
-}
-
-function isChatSettled(summary: ChatSummary, inputs: readonly ChatInputView[]): boolean {
-  if (summary.currentInputId !== undefined || summary.currentExecutionId !== undefined) {
-    return false;
-  }
-  for (const input of inputs) {
-    if (ACTIVE_INPUT_STATUSES.has(input.status)) return false;
-  }
-  return true;
 }
 
 function parseEventsJson(raw: string): readonly DispatchEventEntry[] {
@@ -220,10 +217,73 @@ export function buildWorkerPreamble(input: {
   ].join('\n');
 }
 
-function resolveSafeReportFile(worktreePath: string, rawReportFile: string): {
-  readonly canonicalPath: string;
-  readonly excerpt?: string;
-} {
+function resolveUncanonicalizedWorktreeBase(
+  worktreePath: string,
+  realWorktree: string,
+  candidate: string
+): string | undefined {
+  if (isWithinDirectory(worktreePath, candidate)) {
+    return worktreePath;
+  }
+  if (isWithinDirectory(realWorktree, candidate)) {
+    return realWorktree;
+  }
+  let cursor = path.dirname(candidate);
+  for (;;) {
+    let realCursor: string | undefined;
+    try {
+      realCursor = realpathSync(cursor);
+    } catch {
+      realCursor = undefined;
+    }
+    if (realCursor === realWorktree) {
+      let st;
+      try {
+        st = lstatSync(cursor);
+      } catch {
+        return undefined;
+      }
+      if (st.isSymbolicLink()) {
+        throw new CliHttpError(
+          403,
+          'workspace_symlink_refused',
+          'Report file path cannot traverse symbolic links.'
+        );
+      }
+      return cursor;
+    }
+    const parent = path.dirname(cursor);
+    if (parent === cursor) break;
+    cursor = parent;
+  }
+  return undefined;
+}
+
+function assertNoSymlinkSegmentsFromBase(baseRoot: string, candidate: string): void {
+  const relSegs = path.relative(baseRoot, candidate).split(path.sep).filter(Boolean);
+  let cursor = baseRoot;
+  for (const seg of relSegs) {
+    cursor = path.join(cursor, seg);
+    let st;
+    try {
+      st = lstatSync(cursor);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') {
+        break;
+      }
+      throw error;
+    }
+    if (st.isSymbolicLink()) {
+      throw new CliHttpError(
+        403,
+        'workspace_symlink_refused',
+        'Report file path cannot traverse symbolic links.'
+      );
+    }
+  }
+}
+
+function resolveSafeReportFile(worktreePath: string, rawReportFile: string): string {
   const trimmed = rawReportFile.trim();
   if (trimmed === '' || /[\0\r\n]/.test(trimmed)) {
     throw new CliHttpError(400, 'invalid_request', "'reportFile' must be a valid relative or workspace path.");
@@ -236,11 +296,29 @@ function resolveSafeReportFile(worktreePath: string, rawReportFile: string): {
   }
   const candidate = path.isAbsolute(trimmed)
     ? path.resolve(trimmed)
-    : path.resolve(realWorktree, trimmed);
-  if (!existsSync(candidate)) {
-    throw new CliHttpError(400, 'invalid_request', `Report file '${trimmed}' does not exist.`);
+    : path.resolve(worktreePath, trimmed);
+  if (!path.isAbsolute(trimmed) && !isWithinDirectory(worktreePath, candidate)) {
+    throw new CliHttpError(
+      403,
+      'cli_caller_scope_denied',
+      'Report file path cannot escape the worker worktree directory.'
+    );
   }
-  const lstat = lstatSync(candidate);
+
+  const candidateBase = resolveUncanonicalizedWorktreeBase(worktreePath, realWorktree, candidate);
+  if (candidateBase !== undefined) {
+    assertNoSymlinkSegmentsFromBase(candidateBase, candidate);
+  }
+
+  let lstat;
+  try {
+    lstat = lstatSync(candidate);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') {
+      throw new CliHttpError(400, 'invalid_request', `Report file '${trimmed}' does not exist.`);
+    }
+    throw error;
+  }
   if (lstat.isSymbolicLink() || !lstat.isFile()) {
     throw new CliHttpError(
       403,
@@ -256,27 +334,16 @@ function resolveSafeReportFile(worktreePath: string, rawReportFile: string): {
       'Report file path cannot escape the worker worktree directory.'
     );
   }
-  const relSegs = path.relative(realWorktree, canonicalPath).split(path.sep).filter(Boolean);
-  let cursor = realWorktree;
-  for (const seg of relSegs) {
-    cursor = path.join(cursor, seg);
-    if (lstatSync(cursor).isSymbolicLink()) {
-      throw new CliHttpError(
-        403,
-        'workspace_symlink_refused',
-        'Report file path cannot traverse symbolic links.'
-      );
-    }
+  if (candidateBase === undefined) {
+    throw new CliHttpError(
+      403,
+      'workspace_symlink_refused',
+      'Report file path reaches worktree only through a symbolic link.'
+    );
   }
   const fd = openSync(canonicalPath, 'r');
-  try {
-    const buf = Buffer.allocUnsafe(16 * 1024);
-    const bytesRead = readSync(fd, buf, 0, buf.length, 0);
-    const excerpt = buf.subarray(0, bytesRead).toString('utf8');
-    return { canonicalPath, ...(excerpt.trim() ? { excerpt } : {}) };
-  } finally {
-    closeSync(fd);
-  }
+  closeSync(fd);
+  return canonicalPath;
 }
 
 export interface DispatchCoordinatorOptions {
@@ -300,6 +367,7 @@ interface ParentCoalesceState {
   firstEventAtMs?: number;
   flushing: boolean;
   flushRequestedAfter: boolean;
+  consecutiveFailures: number;
 }
 
 /**
@@ -537,8 +605,7 @@ export class DispatchCoordinator {
       throw new CliHttpError(400, 'invalid_request', "'summary' must be a non-empty string.");
     }
     if (input.reportFile !== undefined) {
-      const checked = resolveSafeReportFile(dispatch.worktreePath, input.reportFile);
-      reportPath = checked.canonicalPath;
+      reportPath = resolveSafeReportFile(dispatch.worktreePath, input.reportFile);
     }
 
     const nowIso = this.#nowIso();
@@ -709,7 +776,7 @@ export class DispatchCoordinator {
       }
     ];
 
-    this.#db
+    const updateRes = this.#db
       .prepare(
         `UPDATE server_cli_dispatches
          SET status = 'running',
@@ -721,21 +788,47 @@ export class DispatchCoordinator {
              last_event_kind = 'replied',
              events_json = ?,
              updated_at = ?
-         WHERE dispatch_id = ?`
+         WHERE dispatch_id = ?
+           AND pending_question_id = ?
+           AND status != 'stopped'`
       )
-      .run(replyInputId, JSON.stringify(events), nowIso, dispatch.dispatchId);
+      .run(replyInputId, JSON.stringify(events), nowIso, dispatch.dispatchId, questionId);
+
+    if (updateRes.changes !== 1) {
+      const latest = this.getDispatch(dispatch.dispatchId);
+      if (latest?.status === 'stopped') {
+        throw new CliHttpError(
+          409,
+          'dispatch_stopped',
+          `Dispatch '${dispatch.dispatchId}' has already been stopped by the coordinator.`
+        );
+      }
+      throw new CliHttpError(
+        409,
+        'dispatch_question_already_answered',
+        `Question '${questionId}' on dispatch '${dispatch.dispatchId}' has already been answered.`
+      );
+    }
 
     this.#attachWorkerWatcher(dispatch.workerChatId);
 
-    const formattedReply = `[Coordinator Reply to ${questionId}]\n\n${bodyText}`;
-    if (workerSummary.queuePaused) {
-      await this.#chat.service.resumeQueue(dispatch.workerChatId);
+    try {
+      const formattedReply = `[Coordinator Reply to ${questionId}]\n\n${bodyText}`;
+      if (workerSummary.queuePaused) {
+        await this.#chat.service.resumeQueue(dispatch.workerChatId);
+      }
+      await this.#chat.service.submit(dispatch.workerChatId, {
+        inputId: replyInputId,
+        kind: 'message',
+        text: formattedReply
+      });
+    } catch (error) {
+      if (row.status !== 'running') {
+        this.#detachWorkerWatcher(dispatch.workerChatId);
+      }
+      this.#rollbackDispatchTransition(row, replyInputId);
+      throw error;
     }
-    await this.#chat.service.submit(dispatch.workerChatId, {
-      inputId: replyInputId,
-      kind: 'message',
-      text: formattedReply
-    });
 
     this.#uiEvents.publish({ type: 'chats.changed', chatId: dispatch.workerChatId, reason: 'dispatch_replied' });
     this.#uiEvents.publish({ type: 'chats.changed', chatId: dispatch.parentChatId, reason: 'dispatch_replied' });
@@ -775,13 +868,21 @@ export class DispatchCoordinator {
       throw new CliHttpError(409, 'chat_archived', 'Worker chat is archived.');
     }
 
+    const prevRow = this.#db
+      .prepare('SELECT * FROM server_cli_dispatches WHERE dispatch_id = ?')
+      .get(dispatch.dispatchId) as SqliteDispatchRow | undefined;
+    if (prevRow === undefined) {
+      throw new CliHttpError(404, 'dispatch_not_found', `Dispatch '${input.dispatchId}' was not found.`);
+    }
+    const prevDispatch = mapDispatchRow(prevRow);
+
     const sendInputId =
       input.operationId !== undefined
         ? deterministicUuid(input.operationId, `dispatch-send:${dispatch.dispatchId}`)
         : randomUUID();
     const nowIso = this.#nowIso();
     const events = [
-      ...dispatch.events,
+      ...prevDispatch.events,
       { kind: 'sent', at: nowIso, body: input.body, inputId: sendInputId }
     ];
 
@@ -803,26 +904,34 @@ export class DispatchCoordinator {
 
     this.#attachWorkerWatcher(dispatch.workerChatId);
 
-    if (preSummary.queuePaused) {
-      await this.#chat.service.resumeQueue(dispatch.workerChatId);
-    }
-    await this.#chat.service.submit(dispatch.workerChatId, {
-      inputId: sendInputId,
-      kind: 'message',
-      text: input.body
-    });
-    if (input.interrupt === true && preSummary.currentInputId !== undefined) {
-      try {
-        await this.#chat.service.interruptAndSend(dispatch.workerChatId, sendInputId, {
-          operationId:
-            input.operationId !== undefined
-              ? deterministicUuid(input.operationId, `dispatch-interrupt:${dispatch.dispatchId}`)
-              : randomUUID(),
-          expectedCurrentInputId: preSummary.currentInputId
-        });
-      } catch {
-        // Turn already settled between read and interrupt; queued submission remains valid.
+    try {
+      if (preSummary.queuePaused) {
+        await this.#chat.service.resumeQueue(dispatch.workerChatId);
       }
+      await this.#chat.service.submit(dispatch.workerChatId, {
+        inputId: sendInputId,
+        kind: 'message',
+        text: input.body
+      });
+      if (input.interrupt === true && preSummary.currentInputId !== undefined) {
+        try {
+          await this.#chat.service.interruptAndSend(dispatch.workerChatId, sendInputId, {
+            operationId:
+              input.operationId !== undefined
+                ? deterministicUuid(input.operationId, `dispatch-interrupt:${dispatch.dispatchId}`)
+                : randomUUID(),
+            expectedCurrentInputId: preSummary.currentInputId
+          });
+        } catch {
+          // Turn already settled between read and interrupt; queued submission remains valid.
+        }
+      }
+    } catch (error) {
+      if (prevRow.status !== 'running') {
+        this.#detachWorkerWatcher(dispatch.workerChatId);
+      }
+      this.#rollbackDispatchTransition(prevRow, sendInputId);
+      throw error;
     }
 
     this.#uiEvents.publish({ type: 'chats.changed', chatId: dispatch.workerChatId, reason: 'dispatch_sent' });
@@ -882,6 +991,64 @@ export class DispatchCoordinator {
       dispatch: this.getDispatch(dispatch.dispatchId)!,
       stopReceipt
     };
+  }
+
+  forceStopDispatchForChat(workerChatId: string): DispatchRecord | undefined {
+    const latest = this.findByWorkerChatId(workerChatId);
+    if (latest === undefined || (latest.status !== 'running' && latest.status !== 'waiting_answer')) {
+      return latest;
+    }
+    const nowIso = this.#nowIso();
+    const events = [
+      ...latest.events,
+      { kind: 'stopped', at: nowIso, reason: 'worktree_force_removed' }
+    ];
+    this.#db
+      .prepare(
+        `UPDATE server_cli_dispatches
+         SET status = 'stopped',
+             pending_question_id = NULL,
+             pending_question = NULL,
+             escalation_reason = NULL,
+             pending_wakeup = 0,
+             last_event_kind = 'stopped',
+             events_json = ?,
+             updated_at = ?
+         WHERE dispatch_id = ? AND status IN ('running', 'waiting_answer')`
+      )
+      .run(JSON.stringify(events), nowIso, latest.dispatchId);
+    this.#detachWorkerWatcher(workerChatId);
+    return this.getDispatch(latest.dispatchId);
+  }
+
+  #rollbackDispatchTransition(prevRow: SqliteDispatchRow, expectedActiveInputId: string): void {
+    this.#db
+      .prepare(
+        `UPDATE server_cli_dispatches
+         SET status = ?,
+             pending_question_id = ?,
+             pending_question = ?,
+             escalation_reason = ?,
+             active_input_id = ?,
+             pending_wakeup = ?,
+             last_event_kind = ?,
+             events_json = ?,
+             updated_at = ?
+         WHERE dispatch_id = ? AND status = 'running' AND active_input_id = ?`
+      )
+      .run(
+        prevRow.status,
+        prevRow.pending_question_id,
+        prevRow.pending_question,
+        prevRow.escalation_reason,
+        prevRow.active_input_id,
+        prevRow.pending_wakeup,
+        prevRow.last_event_kind,
+        prevRow.events_json,
+        prevRow.updated_at,
+        prevRow.dispatch_id,
+        expectedActiveInputId
+      );
   }
 
   start(): void {
@@ -1019,7 +1186,7 @@ export class DispatchCoordinator {
           return;
         }
 
-        if (!isChatSettled(summary, inputs)) {
+        if (!isChatTurnSettled(summary, inputs)) {
           continue;
         }
 
@@ -1033,18 +1200,31 @@ export class DispatchCoordinator {
         }
         if (this.#closed) return;
 
-        if (activeInput === undefined || !TERMINAL_INPUT_STATUSES.has(activeInput.status)) {
+        let escalationSource = activeInput;
+        if (summary.queuePaused && escalationSource?.status === 'pending') {
+          let blocker: ChatInputView | undefined;
+          for (let idx = inputs.length - 1; idx >= 0; idx -= 1) {
+            const candidate = inputs[idx]!;
+            if (candidate.status !== 'pending') {
+              blocker = candidate;
+              break;
+            }
+          }
+          escalationSource = blocker ?? escalationSource;
+        } else if (escalationSource === undefined || !TERMINAL_INPUT_STATUSES.has(escalationSource.status)) {
           continue;
         }
 
         const escalationReason =
-          activeInput.status === 'failed'
+          escalationSource.status === 'failed' || escalationSource.status === 'unknown'
             ? 'worker_turn_failed'
-            : activeInput.status === 'rejected'
+            : escalationSource.status === 'rejected'
               ? 'worker_turn_rejected'
-              : activeInput.status === 'interrupted' || activeInput.status === 'withdrawn'
+              : escalationSource.status === 'interrupted' || escalationSource.status === 'withdrawn'
                 ? 'worker_turn_interrupted'
-                : 'worker_exited_without_callback';
+                : summary.queuePaused && escalationSource.status === 'pending'
+                  ? 'worker_turn_failed'
+                  : 'worker_exited_without_callback';
 
         const nowIso = this.#nowIso();
         const latestAgain = this.findByWorkerChatId(workerChatId);
@@ -1094,8 +1274,10 @@ export class DispatchCoordinator {
     if (this.#closed) return;
     let state = this.#parentStates.get(parentChatId);
     if (state === undefined) {
-      state = { flushing: false, flushRequestedAfter: false };
+      state = { flushing: false, flushRequestedAfter: false, consecutiveFailures: 0 };
       this.#parentStates.set(parentChatId, state);
+    } else {
+      state.consecutiveFailures = 0;
     }
     if (state.flushing) {
       state.flushRequestedAfter = true;
@@ -1130,6 +1312,9 @@ export class DispatchCoordinator {
       state.timer = undefined;
     }
 
+    let flushSucceeded = false;
+    let scheduleBackoffMs: number | undefined;
+
     try {
       const pendingRows = (
         this.#db
@@ -1142,7 +1327,8 @@ export class DispatchCoordinator {
       ).map(mapDispatchRow);
 
       if (pendingRows.length === 0) {
-        state.firstEventAtMs = undefined;
+        flushSucceeded = true;
+        state.consecutiveFailures = 0;
         return;
       }
 
@@ -1168,6 +1354,8 @@ export class DispatchCoordinator {
 
       if (parentChat === undefined || parentChat.status === 'archived') {
         this.#clearWakeupSnapshots(snapshots);
+        flushSucceeded = true;
+        state.consecutiveFailures = 0;
         return;
       }
 
@@ -1177,32 +1365,85 @@ export class DispatchCoordinator {
         'dispatch-wakeup'
       );
 
-      await this.#chat.service.submit(parentChatId, {
-        inputId: wakeupInputId,
-        kind: 'message',
-        text: wakeupText
-      });
-      if (this.#closed) return;
+      try {
+        await this.#chat.service.submit(parentChatId, {
+          inputId: wakeupInputId,
+          kind: 'message',
+          text: wakeupText
+        });
+        this.#clearWakeupSnapshots(snapshots);
+        flushSucceeded = true;
+        state.consecutiveFailures = 0;
+        if (!this.#closed) {
+          this.#uiEvents.publish({
+            type: 'chats.changed',
+            chatId: parentChatId,
+            reason: 'dispatch_wakeup'
+          });
+        }
+      } catch (error) {
+        const code = (error as { readonly code?: unknown })?.code;
+        if (code === 'chat_archived' || code === 'chat_not_found') {
+          this.#clearWakeupSnapshots(snapshots);
+          flushSucceeded = true;
+          state.consecutiveFailures = 0;
+          return;
+        }
+        const alreadyAccepted =
+          code === 'input_conflict' ||
+          (await this.#chat.service.readInput(parentChatId, wakeupInputId).catch(() => undefined)) !==
+            undefined;
+        if (alreadyAccepted) {
+          this.#clearWakeupSnapshots(snapshots);
+          flushSucceeded = true;
+          state.consecutiveFailures = 0;
+          if (!this.#closed) {
+            this.#uiEvents.publish({
+              type: 'chats.changed',
+              chatId: parentChatId,
+              reason: 'dispatch_wakeup'
+            });
+          }
+          return;
+        }
 
-      this.#clearWakeupSnapshots(snapshots);
-      this.#uiEvents.publish({
-        type: 'chats.changed',
-        chatId: parentChatId,
-        reason: 'dispatch_wakeup'
-      });
+        state.consecutiveFailures += 1;
+        if (state.consecutiveFailures <= 3) {
+          scheduleBackoffMs = Math.min(
+            this.#maxCoalesceWindowMs,
+            Math.max(2_000, this.#quietWindowMs) * 2 ** state.consecutiveFailures
+          );
+        }
+      }
     } catch {
-      // Do not crash daemon loop on wakeup delivery errors; next event or restart will recover.
+      state.consecutiveFailures += 1;
+      if (state.consecutiveFailures <= 3) {
+        scheduleBackoffMs = Math.min(
+          this.#maxCoalesceWindowMs,
+          Math.max(2_000, this.#quietWindowMs) * 2 ** state.consecutiveFailures
+        );
+      }
     } finally {
       state.flushing = false;
       state.firstEventAtMs = undefined;
       if (!this.#closed) {
-        const remaining = this.#db
-          .prepare(
-            'SELECT 1 AS present FROM server_cli_dispatches WHERE parent_chat_id = ? AND pending_wakeup = 1 LIMIT 1'
-          )
-          .get(parentChatId) as { readonly present: number } | undefined;
-        if (state.flushRequestedAfter || remaining !== undefined) {
+        if (flushSucceeded) {
+          const remaining = this.#db
+            .prepare(
+              'SELECT 1 AS present FROM server_cli_dispatches WHERE parent_chat_id = ? AND pending_wakeup = 1 LIMIT 1'
+            )
+            .get(parentChatId) as { readonly present: number } | undefined;
+          if (state.flushRequestedAfter || remaining !== undefined) {
+            this.#scheduleParentWakeup(parentChatId);
+          }
+        } else if (state.flushRequestedAfter) {
+          state.consecutiveFailures = 0;
           this.#scheduleParentWakeup(parentChatId);
+        } else if (scheduleBackoffMs !== undefined) {
+          state.timer = setTimeout(() => {
+            void this.#flushParentWakeups(parentChatId);
+          }, scheduleBackoffMs);
+          state.timer.unref?.();
         }
       }
     }

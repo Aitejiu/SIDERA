@@ -65,6 +65,7 @@ export interface WorktreeRemoveInput {
   readonly archiveChats?: boolean;
   readonly force?: boolean;
   readonly hasDispatchForWorktree?: (parentChatId: string, worktreePath: string) => boolean;
+  readonly onBeforeForceStopChat?: (chatId: string) => void | Promise<void>;
 }
 
 export interface WorktreeRemoveResult {
@@ -92,11 +93,16 @@ interface ParsedPorcelainWorktree {
 
 function isWithinDirectory(root: string, candidate: string): boolean {
   const rel = path.relative(root, candidate);
-  return rel === '' || (!rel.startsWith(`..${path.sep}`) && rel !== '..' && !path.isAbsolute(relativeFix(rel)));
+  return rel === '' || (!rel.startsWith(`..${path.sep}`) && rel !== '..' && !path.isAbsolute(rel));
 }
 
-function relativeFix(rel: string): string {
-  return rel;
+function pathEntryExists(targetPath: string): boolean {
+  try {
+    lstatSync(targetPath);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function isPinnedRootStillValid(root: PinnedAuthorizedRoot): boolean {
@@ -128,7 +134,7 @@ function isPathInsidePinnedRoots(
   return matched;
 }
 
-function isChatSettled(summary: ChatSummary, inputs: readonly ChatInputView[]): boolean {
+export function isChatTurnSettled(summary: ChatSummary, inputs: readonly ChatInputView[]): boolean {
   if (summary.currentInputId !== undefined || summary.currentExecutionId !== undefined) {
     return false;
   }
@@ -234,9 +240,61 @@ function canonicalizeExistingDirectoryStrict(rawPath: string, label: string): st
   return canonical;
 }
 
+function resolveAuthorizedRootBaseInUserPath(
+  resolvedUserPath: string,
+  existingAncestor: string,
+  matched: PinnedAuthorizedRoot,
+  label: string
+): string {
+  if (matched.resolvedPath !== undefined && isWithinDirectory(matched.resolvedPath, resolvedUserPath)) {
+    return matched.resolvedPath;
+  }
+  if (isWithinDirectory(matched.canonicalPath, resolvedUserPath)) {
+    return matched.canonicalPath;
+  }
+
+  let cursor = existingAncestor;
+  for (;;) {
+    let realCursor: string | undefined;
+    try {
+      realCursor = realpathSync(cursor);
+    } catch {
+      realCursor = undefined;
+    }
+    if (realCursor === matched.canonicalPath) {
+      let st;
+      try {
+        st = lstatSync(cursor);
+      } catch {
+        throw new CliHttpError(403, 'workspace_path_invalid', `${label} root prefix could not be inspected.`);
+      }
+      if (st.isSymbolicLink()) {
+        throw new CliHttpError(
+          403,
+          'workspace_symlink_refused',
+          `${label} traverses a symbolic link at '${cursor}'.`
+        );
+      }
+      return cursor;
+    }
+    const parent = path.dirname(cursor);
+    if (parent === cursor) break;
+    cursor = parent;
+  }
+
+  throw new CliHttpError(
+    403,
+    'workspace_symlink_refused',
+    `${label} reaches authorized root only through a symbolic link.`
+  );
+}
+
 function assertNoSymlinkBetween(baseRoot: string, targetPath: string, label: string): void {
   const rel = path.relative(baseRoot, targetPath);
   if (rel === '') return;
+  if (rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
+    throw new CliHttpError(403, 'workspace_path_invalid', `${label} escaped authorized root boundary.`);
+  }
   const segments = rel.split(path.sep).filter(Boolean);
   let cursor = baseRoot;
   for (const seg of segments) {
@@ -244,8 +302,15 @@ function assertNoSymlinkBetween(baseRoot: string, targetPath: string, label: str
     if (seg.toLowerCase() === '.git') {
       throw new CliHttpError(403, 'workspace_path_invalid', `${label} cannot enter .git internal directories.`);
     }
-    if (!existsSync(cursor)) break;
-    const st = lstatSync(cursor);
+    let st;
+    try {
+      st = lstatSync(cursor);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') {
+        break;
+      }
+      throw new CliHttpError(403, 'workspace_path_invalid', `${label} could not inspect '${cursor}'.`);
+    }
     if (st.isSymbolicLink()) {
       throw new CliHttpError(403, 'workspace_symlink_refused', `${label} traverses a symbolic link at '${cursor}'.`);
     }
@@ -545,10 +610,10 @@ export class WorktreeManager {
         throw new CliHttpError(403, 'workspace_path_invalid', 'Worktree path cannot live inside .git.');
       }
 
-      // Walk up from deepest existing ancestor so we can verify authorization & no symlinks
-      // even before creating parent directories.
+      // Walk up from deepest existing entry (including dangling symlinks) so we can verify
+      // authorization & no symlinks even before creating parent directories.
       let existingAncestor = path.dirname(resolved);
-      while (existingAncestor !== path.dirname(existingAncestor) && !existsSync(existingAncestor)) {
+      while (existingAncestor !== path.dirname(existingAncestor) && !pathEntryExists(existingAncestor)) {
         existingAncestor = path.dirname(existingAncestor);
       }
       const canonicalAncestor = canonicalizeExistingDirectoryStrict(existingAncestor, 'Target ancestor');
@@ -567,7 +632,14 @@ export class WorktreeManager {
             'Explicit worktree path is outside strict SIDERA_PROJECT_ROOT sandbox.'
           );
         }
-        assertNoSymlinkBetween(matched.canonicalPath, existingAncestor, 'Worktree target path');
+        const userBase = resolveAuthorizedRootBaseInUserPath(
+          resolved,
+          existingAncestor,
+          matched,
+          'Worktree target path'
+        );
+        assertNoSymlinkBetween(userBase, resolved, 'Worktree target path');
+        assertNoSymlinkBetween(matched.canonicalPath, canonicalTarget, 'Worktree target path');
       } else if (input.authorizedRoots.hasExplicitProjectRoots) {
         const matched = isPathInsidePinnedRoots(canonicalTarget, input.authorizedRoots.pinnedRoots);
         if (matched === undefined) {
@@ -577,7 +649,16 @@ export class WorktreeManager {
             'Explicit worktree path is outside authorized project roots.'
           );
         }
-        assertNoSymlinkBetween(matched.canonicalPath, existingAncestor, 'Worktree target path');
+        const userBase = resolveAuthorizedRootBaseInUserPath(
+          resolved,
+          existingAncestor,
+          matched,
+          'Worktree target path'
+        );
+        assertNoSymlinkBetween(userBase, resolved, 'Worktree target path');
+        assertNoSymlinkBetween(matched.canonicalPath, canonicalTarget, 'Worktree target path');
+      } else {
+        assertNoSymlinkBetween(existingAncestor, resolved, 'Worktree target path');
       }
 
       return {
@@ -618,14 +699,21 @@ export class WorktreeManager {
   }
 
   #assertTargetPathAvailable(targetPath: string): void {
-    if (!existsSync(targetPath)) return;
     let st;
     try {
       st = lstatSync(targetPath);
-    } catch {
-      return;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') return;
+      throw error;
     }
-    if (st.isSymbolicLink() || !st.isDirectory()) {
+    if (st.isSymbolicLink()) {
+      throw new CliHttpError(
+        403,
+        'workspace_symlink_refused',
+        `Target worktree path '${targetPath}' cannot be a symbolic link.`
+      );
+    }
+    if (!st.isDirectory()) {
       throw new CliHttpError(
         409,
         'worktree_path_exists',
@@ -1073,7 +1161,7 @@ export class WorktreeManager {
       }
       for (const chat of chatsAtPath) {
         const inputs = await this.#chat.service.inputs(chat.chatId, { limit: 100 });
-        if (!isChatSettled(chat, inputs)) {
+        if (!isChatTurnSettled(chat, inputs)) {
           throw new CliHttpError(
             409,
             'worktree_chat_busy',
@@ -1083,11 +1171,17 @@ export class WorktreeManager {
       }
     } else {
       for (const chat of chatsAtPath) {
+        await input.onBeforeForceStopChat?.(chat.chatId);
         const inputs = await this.#chat.service.inputs(chat.chatId, { limit: 100 });
-        if (!isChatSettled(chat, inputs)) {
+        if (
+          !isChatTurnSettled(chat, inputs) ||
+          chat.currentInputId !== undefined ||
+          chat.currentExecutionId !== undefined
+        ) {
           await this.#chat.service
             .stop(chat.chatId, { operationId: randomUUID() })
             .catch(() => undefined);
+          await this.#waitForChatExecutionCleared(chat.chatId, 5_000);
         }
       }
     }
@@ -1112,16 +1206,25 @@ export class WorktreeManager {
           ? chatsAtPath
           : chatsAtPath.filter((c) => c.parentChatId === removeCallerChatId);
       for (const chat of targetArchiveChats) {
-        try {
-          const fresh = await this.#chat.service.read(chat.chatId);
-          if (fresh.status !== 'archived') {
+        for (let attempt = 0; attempt < 3; attempt++) {
+          try {
+            const fresh = await this.#chat.service.read(chat.chatId);
+            if (fresh.status === 'archived') {
+              break;
+            }
             await this.#chat.service.archive(chat.chatId, {
               expectedRevision: fresh.revision
             });
             archivedChatIds.push(chat.chatId);
+            break;
+          } catch (error) {
+            const code = (error as { readonly code?: unknown })?.code;
+            if ((code === 'revision_conflict' || code === 'chat_busy') && attempt < 2) {
+              await new Promise((resolve) => setTimeout(resolve, 40 * (attempt + 1)));
+              continue;
+            }
+            break;
           }
-        } catch {
-          // Best-effort archival if a concurrent operation just stopped/archived the chat.
         }
       }
     }
@@ -1132,5 +1235,72 @@ export class WorktreeManager {
       archivedChatIds,
       forced: force
     };
+  }
+
+  async #waitForChatExecutionCleared(chatId: string, timeoutMs: number): Promise<void> {
+    try {
+      const initial = await this.#chat.service.read(chatId);
+      if (initial.currentInputId === undefined && initial.currentExecutionId === undefined) {
+        return;
+      }
+    } catch {
+      return;
+    }
+
+    await new Promise<void>((resolve) => {
+      let settled = false;
+      let checking = false;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      let pollTimer: ReturnType<typeof setInterval> | undefined;
+      let unsubscribe: (() => void) | undefined;
+
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        if (timer !== undefined) clearTimeout(timer);
+        if (pollTimer !== undefined) clearInterval(pollTimer);
+        unsubscribe?.();
+        resolve();
+      };
+
+      const checkNow = () => {
+        if (settled || checking) return;
+        checking = true;
+        void this.#chat.service
+          .read(chatId)
+          .then((summary) => {
+            if (summary.currentInputId === undefined && summary.currentExecutionId === undefined) {
+              finish();
+            }
+          })
+          .catch(() => {
+            finish();
+          })
+          .finally(() => {
+            checking = false;
+          });
+      };
+
+      try {
+        unsubscribe = this.#chat.service.subscribeRecords(
+          chatId,
+          () => {
+            checkNow();
+          },
+          () => {
+            finish();
+          }
+        );
+      } catch {
+        finish();
+        return;
+      }
+
+      timer = setTimeout(finish, timeoutMs);
+      timer.unref?.();
+      pollTimer = setInterval(checkNow, 25);
+      pollTimer.unref?.();
+      checkNow();
+    });
   }
 }

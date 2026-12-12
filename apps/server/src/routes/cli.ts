@@ -32,6 +32,7 @@ import { buildAgentContextPayload } from '../cli/specs.js';
 import type { UiEventBus } from '../cli/ui-events.js';
 import {
   deriveWorktreeSlugFromBranch,
+  isChatTurnSettled,
   isValidWorktreeSlug,
   type WorktreeManager
 } from '../cli/worktree-manager.js';
@@ -47,7 +48,6 @@ import { assertLoopbackRequest } from './ui-events.js';
 
 const UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
-const ACTIVE_WAIT_INPUT_STATUSES = new Set(['preparing', 'accepted', 'running', 'waiting']);
 const SKILL_SLUG_PATTERN =
   /^[a-z0-9]+(?:-[a-z0-9]+)*(?:::[a-z0-9]+(?:-[a-z0-9]+)*)*$/;
 const TODO_STATUSES = new Set(['pending', 'in_progress', 'completed']);
@@ -134,17 +134,6 @@ function parseSlugFromName(name: string): string {
     .replace(/^-+|-+$/g, '')
     .slice(0, 64)
     .replace(/-+$/g, '');
-}
-
-function isChatSettled(summary: ChatSummary, inputs: readonly ChatInputView[]): boolean {
-  if (summary.currentInputId !== undefined || summary.currentExecutionId !== undefined) {
-    return false;
-  }
-  for (const input of inputs) {
-    if (ACTIVE_WAIT_INPUT_STATUSES.has(input.status)) return false;
-    if (!summary.queuePaused && input.status === 'pending') return false;
-  }
-  return true;
 }
 
 async function injectInternalJson(
@@ -1094,7 +1083,7 @@ export function registerCliRoutes(
         inputs,
         latestInput,
         lastTurn,
-        settled: isChatSettled(summary, inputs)
+        settled: isChatTurnSettled(summary, inputs)
       };
     };
 
@@ -2294,7 +2283,10 @@ export function registerCliRoutes(
       archiveChats: body.archiveChats === true,
       force: body.force === true,
       hasDispatchForWorktree: (parentChatId, wtPath) =>
-        dispatchCoordinator?.hasDispatchForWorktree(parentChatId, wtPath) ?? false
+        dispatchCoordinator?.hasDispatchForWorktree(parentChatId, wtPath) ?? false,
+      onBeforeForceStopChat: (chatId) => {
+        dispatchCoordinator?.forceStopDispatchForChat(chatId);
+      }
     });
 
     for (const archivedId of result.archivedChatIds) {
@@ -2407,7 +2399,7 @@ export function registerCliRoutes(
     if (parentChat.status === 'archived') {
       throw new CliHttpError(409, 'chat_archived', 'Cannot dispatch from an archived parent chat.');
     }
-    if (auth.getChatOrchestrationDepth(parentChatId) >= 1) {
+    if (parentChat.parentChatId !== undefined || auth.getChatOrchestrationDepth(parentChatId) >= 1) {
       throw new CliHttpError(
         403,
         'cli_orchestration_depth_exceeded',
