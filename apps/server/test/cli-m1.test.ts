@@ -78,6 +78,7 @@ interface CapturedSessionOpen {
 
 function createFakeCliOarAdapter(options: {
   readonly delayTurnMs?: number;
+  readonly probeVersion?: (kind: string, executablePath: string) => string;
 } = {}): {
   readonly adapter: OarRuntimeAdapter;
   readonly openedSessions: CapturedSessionOpen[];
@@ -89,7 +90,9 @@ function createFakeCliOarAdapter(options: {
       kind: 'available',
       via: 'executable',
       command: executablePath,
-      version: kind === 'opencode' ? '2.4.3' : '0.170.0'
+      version:
+        options.probeVersion?.(kind, executablePath) ??
+        (kind === 'opencode' ? '2.4.3' : '0.170.0')
     }),
     sessionCapabilities: async () => ({
       mcpTransports: ['stdio', 'http'],
@@ -963,6 +966,26 @@ describe('CLI-M1 Server, Security Gates, Auth Modes & Full CLI Domains', () => {
       expect(expRes.code, expRes.err).toBe(0);
       expect(readFileSync(outMdPath, 'utf8')).toContain('Flow Renamed');
 
+      let plainExportOut = '';
+      let plainExportErr = '';
+      const plainExportCode = await runSideraCli(
+        ['chat', 'export', '--chat', chatId, '--data-dir', dataDir],
+        {
+          env: { ...process.env },
+          stdout: (s) => {
+            plainExportOut += s;
+          },
+          stderr: (s) => {
+            plainExportErr += s;
+          }
+        }
+      );
+      expect(plainExportCode, plainExportErr).toBe(0);
+      expect(plainExportOut.startsWith('# ')).toBe(true);
+      expect(plainExportOut).toContain('Flow Renamed');
+      expect(plainExportOut.trimStart().startsWith('{')).toBe(false);
+      expect(plainExportOut.startsWith('[sidera]')).toBe(false);
+
       // studio domain (role create/list/show/update, skill create/import-dir/mount, memory items/add/mount, mcp list)
       const createdRole = await run([
         'studio',
@@ -1103,5 +1126,292 @@ describe('CLI-M1 Server, Security Gates, Auth Modes & Full CLI Domains', () => {
       abortCtrl.abort();
       await pump.catch(() => undefined);
     }
+  });
+
+  it('R3-01: creates authSource=native_current runtimeConfig on blank DB, selects supported & preferred runtime by brand or UUID, and runs chat send/wait without credential_required', async () => {
+    const dataDir = temporaryDirectory('sidera-r3-blank-data-');
+    const ws = temporaryDirectory('sidera-r3-blank-ws-');
+    const binDir = path.join(dataDir, 'fake-bins');
+    mkdirSync(binDir, { recursive: true });
+    const fake = createFakeCliOarAdapter({
+      probeVersion: (kind, executablePath) => {
+        if (kind === 'opencode') {
+          if (executablePath.includes('unsupported')) return '1.0.0';
+          return executablePath.includes('pref') ? '2.4.3' : '2.4.1';
+        }
+        return executablePath.includes('pref') ? '0.175.0' : '0.174.0';
+      }
+    });
+    const workbench = await createSideraApp({
+      dataDir,
+      runtimeOarAdapter: fake.adapter,
+      runtimePollIntervalMs: 20,
+      chatPollIntervalMs: 20,
+      projectRoots: [ws],
+      defaultHomeProjectRoot: false,
+      persistUserWorkspaceRoots: false,
+      catalogSecretStore: {
+        putNew: async () => undefined,
+        replaceOwned: async () => undefined,
+        read: async () => 'unused-secret',
+        deleteOwned: async () => undefined
+      }
+    });
+    openApps.push(workbench);
+    await workbench.app.listen({ host: '127.0.0.1', port: 0 });
+
+    // Blank catalog DB: zero roles, zero runtimeConfigs, zero credentials
+    expect(await workbench.modules.catalog.service.listRuntimeConfigs()).toEqual([]);
+    expect(await workbench.modules.catalog.service.listRoles()).toEqual([]);
+    expect(await workbench.modules.catalog.service.listCredentials()).toEqual([]);
+
+    const unsupportedOpencode = await workbench.modules.runtime.installations.register({
+      kind: 'opencode',
+      executablePath: path.join(binDir, 'opencode-unsupported')
+    });
+    const fallbackOpencode = await workbench.modules.runtime.installations.register({
+      kind: 'opencode',
+      executablePath: path.join(binDir, 'opencode-fallback')
+    });
+    const preferredOpencode = await workbench.modules.runtime.installations.register({
+      kind: 'opencode',
+      executablePath: path.join(binDir, 'opencode-pref')
+    });
+    const fallbackCodex = await workbench.modules.runtime.installations.register({
+      kind: 'codex',
+      executablePath: path.join(binDir, 'codex-fallback')
+    });
+    const preferredCodex = await workbench.modules.runtime.installations.register({
+      kind: 'codex',
+      executablePath: path.join(binDir, 'codex-pref')
+    });
+    expect(unsupportedOpencode.capabilities.execution?.status).toBe('unsupported');
+    expect(fallbackOpencode.capabilities.execution?.status).toBe('supported');
+    expect(preferredOpencode.capabilities.execution?.status).toBe('supported');
+    expect(fallbackCodex.capabilities.execution?.status).toBe('supported');
+    expect(preferredCodex.capabilities.execution?.status).toBe('supported');
+
+    const run = async (args: string[]) => {
+      let out = '';
+      let err = '';
+      const code = await runSideraCli([...args, '--data-dir', dataDir, '--json'], {
+        env: { ...process.env },
+        stdout: (s) => {
+          out += s;
+        },
+        stderr: (s) => {
+          err += s;
+        }
+      });
+      return {
+        code,
+        out: out ? (JSON.parse(out) as { ok: boolean; data: Record<string, unknown> }) : undefined,
+        err
+      };
+    };
+
+    // 1. Even if preference points to an unsupported installation, brand lookup filters to supported pool first.
+    await workbench.modules.runtime.installations.setPreferred('opencode', unsupportedOpencode.runtimeId);
+    const blankOpencodeRes = await run([
+      'studio',
+      'role',
+      'create',
+      '--name',
+      'BlankOpencodeAgent',
+      '--runtime',
+      'opencode',
+      '--model',
+      'opencode/default-model'
+    ]);
+    expect(blankOpencodeRes.code, blankOpencodeRes.err).toBe(0);
+    const blankOpencodeRole = blankOpencodeRes.out!.data as {
+      runtimeConfigId: string;
+      runnable: boolean;
+      missing: string[];
+    };
+    expect(blankOpencodeRole.runnable).toBe(true);
+    expect(blankOpencodeRole.missing).toEqual([]);
+    const blankOpencodeCfg = (await workbench.modules.catalog.service.listRuntimeConfigs()).find(
+      (cfg) => cfg.runtimeConfigId === blankOpencodeRole.runtimeConfigId
+    );
+    expect(blankOpencodeCfg).toBeDefined();
+    expect(blankOpencodeCfg!.runtimeId).toBe(preferredOpencode.runtimeId);
+    expect(blankOpencodeCfg!.authSource).toBe('native_current');
+
+    // 2. When preferred installation IS supported, brand lookup respects preference even over higher version.
+    await workbench.modules.runtime.installations.setPreferred('opencode', fallbackOpencode.runtimeId);
+    const pinnedOpencodeRes = await run([
+      'studio',
+      'role',
+      'create',
+      '--name',
+      'PinnedOpencodeAgent',
+      '--runtime',
+      'opencode',
+      '--model',
+      'opencode/default-model'
+    ]);
+    expect(pinnedOpencodeRes.code, pinnedOpencodeRes.err).toBe(0);
+    const pinnedOpencodeRole = pinnedOpencodeRes.out!.data as { runtimeConfigId: string };
+    const pinnedOpencodeCfg = (await workbench.modules.catalog.service.listRuntimeConfigs()).find(
+      (cfg) => cfg.runtimeConfigId === pinnedOpencodeRole.runtimeConfigId
+    );
+    expect(pinnedOpencodeCfg).toBeDefined();
+    expect(pinnedOpencodeCfg!.runtimeId).toBe(fallbackOpencode.runtimeId);
+    expect(pinnedOpencodeCfg!.authSource).toBe('native_current');
+
+    // 3. Blank DB R2-BUG-01 repro: `--runtime codex --model openai/gpt-6.2-sol` selects preferred/latest supported codex and creates authSource='native_current'.
+    const blankCodexRes = await run([
+      'studio',
+      'role',
+      'create',
+      '--name',
+      'BlankStudioAgent',
+      '--runtime',
+      'codex',
+      '--model',
+      'openai/gpt-6.2-sol'
+    ]);
+    expect(blankCodexRes.code, blankCodexRes.err).toBe(0);
+    const blankCodexRole = blankCodexRes.out!.data as {
+      runtimeConfigId: string;
+      runnable: boolean;
+      missing: string[];
+    };
+    expect(blankCodexRole.runnable).toBe(true);
+    expect(blankCodexRole.missing).toEqual([]);
+    const blankCodexCfg = (await workbench.modules.catalog.service.listRuntimeConfigs()).find(
+      (cfg) => cfg.runtimeConfigId === blankCodexRole.runtimeConfigId
+    );
+    expect(blankCodexCfg).toBeDefined();
+    expect(blankCodexCfg!.runtimeId).toBe(preferredCodex.runtimeId);
+    expect(blankCodexCfg!.authSource).toBe('native_current');
+
+    // 4. Explicit `--runtime <uuid>` auto-creates RuntimeConfig with authSource === 'native_current'.
+    const uuidCodexRes = await run([
+      'studio',
+      'role',
+      'create',
+      '--name',
+      'UuidCodexAgent',
+      '--runtime',
+      fallbackCodex.runtimeId,
+      '--model',
+      'openai/gpt-6.2-sol'
+    ]);
+    expect(uuidCodexRes.code, uuidCodexRes.err).toBe(0);
+    const uuidCodexRole = uuidCodexRes.out!.data as { runtimeConfigId: string; runnable: boolean };
+    expect(uuidCodexRole.runnable).toBe(true);
+    const uuidCodexCfg = (await workbench.modules.catalog.service.listRuntimeConfigs()).find(
+      (cfg) => cfg.runtimeConfigId === uuidCodexRole.runtimeConfigId
+    );
+    expect(uuidCodexCfg).toBeDefined();
+    expect(uuidCodexCfg!.runtimeId).toBe(fallbackCodex.runtimeId);
+    expect(uuidCodexCfg!.authSource).toBe('native_current');
+
+    // 5. End-to-end chat create + chat send + chat wait on BlankStudioAgent succeeds without credential_required.
+    const chatCreateRes = await run([
+      'chat',
+      'create',
+      '--title',
+      'Blank DB End-to-End',
+      '--role',
+      'BlankStudioAgent',
+      '--directory',
+      ws
+    ]);
+    expect(chatCreateRes.code, chatCreateRes.err).toBe(0);
+    const chatId = String(chatCreateRes.out!.data.chatId);
+
+    const sendRes = await run(['chat', 'send', '--chat', chatId, 'Execute blank DB smoke run']);
+    expect(sendRes.code, sendRes.err).toBe(0);
+
+    const waitRes = await run(['chat', 'wait', '--chat', chatId, '--timeout', '5']);
+    expect(waitRes.code, waitRes.err).toBe(0);
+    expect(waitRes.out!.data.settled).toBe(true);
+    expect(waitRes.out!.data.timedOut).toBe(false);
+
+    const readRes = await run(['chat', 'read', '--chat', chatId, '--turns', '5']);
+    expect(readRes.code, readRes.err).toBe(0);
+    const turns = readRes.out!.data.turns as unknown[];
+    expect(turns.length).toBeGreaterThanOrEqual(1);
+    const turnsJson = JSON.stringify(turns);
+    expect(turnsJson).toContain('done:codex');
+    expect(turnsJson).not.toContain('credential_required');
+    expect(fake.openedSessions.some((s) => s.kind === 'codex')).toBe(true);
+  });
+
+  it('R3-02: handleFileDiff rejects git worktree root escaping authorized matchedRoot with 403 project_not_authorized', async () => {
+    const dataDir = temporaryDirectory('sidera-r3-diff-data-');
+    const outerRepoDir = temporaryDirectory('sidera-r3-outer-repo-');
+    const authorizedSubdir = path.join(outerRepoDir, 'authorized-sub');
+    mkdirSync(authorizedSubdir, { recursive: true });
+    const trackedFile = path.join(authorizedSubdir, 'tracked.ts');
+    writeFileSync(trackedFile, 'export const v = 1;\n', 'utf8');
+    execFileSync('git', ['init'], { cwd: outerRepoDir });
+    execFileSync('git', ['config', 'user.email', 'test@sidera.invalid'], { cwd: outerRepoDir });
+    execFileSync('git', ['config', 'user.name', 'Sidera Test'], { cwd: outerRepoDir });
+    execFileSync('git', ['add', '.'], { cwd: outerRepoDir });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: outerRepoDir });
+    writeFileSync(trackedFile, 'export const v = 2;\n', 'utf8');
+
+    const fake = createFakeCliOarAdapter();
+    const workbench = await createSideraApp({
+      dataDir,
+      runtimeOarAdapter: fake.adapter,
+      runtimePollIntervalMs: 20,
+      chatPollIntervalMs: 20,
+      projectRoots: [authorizedSubdir],
+      defaultHomeProjectRoot: false,
+      persistUserWorkspaceRoots: false,
+      strictProjectRoots: true,
+      catalogSecretStore: {
+        putNew: async () => undefined,
+        replaceOwned: async () => undefined,
+        read: async () => 'unused-secret',
+        deleteOwned: async () => undefined
+      }
+    });
+    openApps.push(workbench);
+    await workbench.app.listen({ host: '127.0.0.1', port: 0 });
+
+    const { roleId } = await seedStudioSetup(workbench, 'codex', dataDir);
+    const createdChat = await workbench.app.inject({
+      method: 'POST',
+      url: '/api/chats',
+      payload: {
+        title: 'Subdir Boundary Check',
+        roleId,
+        directory: authorizedSubdir
+      }
+    });
+    expect(createdChat.statusCode, createdChat.body).toBe(201);
+    const chatId = String((createdChat.json() as { data: { chatId: string } }).data.chatId);
+
+    const httpRes = await workbench.app.inject({
+      method: 'GET',
+      url: `/api/chats/${encodeURIComponent(chatId)}/workspace/file-diff?path=tracked.ts`
+    });
+    expect(httpRes.statusCode).toBe(403);
+    expect((httpRes.json() as { error: string }).error).toBe('project_not_authorized');
+
+    let cliOut = '';
+    let cliErr = '';
+    const cliCode = await runSideraCli(
+      ['ui', 'open-diff', '--chat', chatId, '--path', 'tracked.ts', '--data-dir', dataDir, '--json'],
+      {
+        env: { ...process.env },
+        stdout: (s) => {
+          cliOut += s;
+        },
+        stderr: (s) => {
+          cliErr += s;
+        }
+      }
+    );
+    expect(cliCode).toBe(1);
+    const parsedErr = JSON.parse(cliErr || cliOut) as { ok: boolean; error: { code: string } };
+    expect(parsedErr.ok).toBe(false);
+    expect(parsedErr.error.code).toBe('project_not_authorized');
   });
 });

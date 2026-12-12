@@ -3303,6 +3303,17 @@ function handleFileDiff(payload) {
       reasonCode: 'outside_git_worktree'
     };
   }
+  if (
+    payload.authorizedRoots.hasExplicitProjectRoots &&
+    (rootPin.matchedRoot === undefined ||
+      !isWithinDirectory(rootPin.matchedRoot.canonicalPath, realWorktreeRoot))
+  ) {
+    throw new WorkerInspectorError(
+      403,
+      'project_not_authorized',
+      'Git worktree root extends outside the authorized project root.'
+    );
+  }
 
   if (!isGitFsmonitorBooleanSupported()) {
     return {

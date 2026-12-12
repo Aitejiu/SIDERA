@@ -13,9 +13,11 @@ import {
 import type { ChatInputView, ChatModule, ChatRecord, ChatSummary } from '@sidera/chat';
 import {
   isExecutionPermissionMode,
+  resolvePreferredRuntimeInstallation,
   validateSkillPackage,
   type ExecutionPermissionMode,
   type ModelSelection,
+  type RuntimeInstallation,
   type RuntimeModule
 } from '@sidera/runtime';
 
@@ -342,6 +344,33 @@ function projectChatTurns(
       createdAt: input.createdAt,
       ...(input.executionId === undefined ? {} : { executionId: input.executionId })
     }));
+}
+
+async function resolveOrCreateRuntimeConfigForInstallation(
+  catalog: CatalogModule,
+  inst: RuntimeInstallation,
+  options: {
+    readonly model?: ModelSelection;
+    readonly thinking?: { readonly variant: string };
+  }
+): Promise<string> {
+  const configs = await catalog.service.listRuntimeConfigs({ includeArchived: false });
+  const matched = configs.find(
+    (c) =>
+      c.runtimeId === inst.runtimeId &&
+      (c.authSource === 'native_current' || c.credentialIds.length > 0)
+  );
+  if (matched !== undefined) {
+    return matched.runtimeConfigId;
+  }
+  const created = await catalog.service.createRuntimeConfig({
+    name: `${inst.kind}-${randomUUID().slice(0, 6)}`,
+    runtimeId: inst.runtimeId,
+    authSource: 'native_current',
+    ...(options.model === undefined ? {} : { model: options.model }),
+    ...(options.thinking === undefined ? {} : { thinking: options.thinking })
+  });
+  return created.runtimeConfigId;
 }
 
 export function registerCliRoutes(
@@ -1408,6 +1437,10 @@ export function registerCliRoutes(
     let runtimeConfigId: string | undefined;
     if (typeof body.runtime === 'string' && body.runtime.trim() !== '') {
       const rawRuntime = body.runtime.trim();
+      const rcOptions = {
+        ...(model === undefined ? {} : { model }),
+        ...(thinking === undefined ? {} : { thinking })
+      };
       if (UUID_PATTERN.test(rawRuntime)) {
         try {
           const rc = await catalog.service.getRuntimeConfig({ runtimeConfigId: rawRuntime });
@@ -1418,46 +1451,39 @@ export function registerCliRoutes(
           if (inst === undefined) {
             throw new CliHttpError(404, 'runtime_not_found', `Runtime or RuntimeConfig '${rawRuntime}' was not found.`);
           }
-          const configs = await catalog.service.listRuntimeConfigs({ includeArchived: false });
-          const matched = configs.find((c) => c.runtimeId === inst.runtimeId);
-          if (matched !== undefined) {
-            runtimeConfigId = matched.runtimeConfigId;
-          } else {
-            const createdRc = await catalog.service.createRuntimeConfig({
-              name: `${inst.kind}-default`,
-              runtimeId: inst.runtimeId,
-              ...(model === undefined ? {} : { model }),
-              ...(thinking === undefined ? {} : { thinking })
-            });
-            runtimeConfigId = createdRc.runtimeConfigId;
-          }
+          runtimeConfigId = await resolveOrCreateRuntimeConfigForInstallation(
+            catalog,
+            inst,
+            rcOptions
+          );
         }
       } else {
         const lowerKind = rawRuntime.toLowerCase();
-        const installations = await runtime.installations.list();
-        const matchedInstall = installations.find(
-          (item) => item.kind.toLowerCase() === lowerKind
-        );
-        if (matchedInstall === undefined) {
+        const [installations, preferences] = await Promise.all([
+          runtime.installations.list(),
+          runtime.installations.getPreferences()
+        ]);
+        const matching = installations.filter((item) => item.kind.toLowerCase() === lowerKind);
+        if (matching.length === 0) {
           throw new CliHttpError(
             404,
             'runtime_not_found',
             `No registered installation matched runtime brand '${rawRuntime}'.`
           );
         }
-        const configs = await catalog.service.listRuntimeConfigs({ includeArchived: false });
-        const matchedRc = configs.find((c) => c.runtimeId === matchedInstall.runtimeId);
-        if (matchedRc !== undefined) {
-          runtimeConfigId = matchedRc.runtimeConfigId;
-        } else {
-          const createdRc = await catalog.service.createRuntimeConfig({
-            name: `${matchedInstall.kind}-${randomUUID().slice(0, 6)}`,
-            runtimeId: matchedInstall.runtimeId,
-            ...(model === undefined ? {} : { model }),
-            ...(thinking === undefined ? {} : { thinking })
-          });
-          runtimeConfigId = createdRc.runtimeConfigId;
-        }
+        const supported = matching.filter(
+          (item) => item.capabilities.execution?.status === 'supported'
+        );
+        const pool = supported.length > 0 ? supported : matching;
+        const canonicalKind = pool[0]!.kind;
+        const matchedInstall =
+          resolvePreferredRuntimeInstallation(canonicalKind, pool, preferences[canonicalKind]) ??
+          pool[0]!;
+        runtimeConfigId = await resolveOrCreateRuntimeConfigForInstallation(
+          catalog,
+          matchedInstall,
+          rcOptions
+        );
       }
     }
 

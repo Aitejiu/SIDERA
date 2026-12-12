@@ -1,4 +1,3 @@
-import { randomUUID } from 'node:crypto';
 import { readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 
@@ -274,6 +273,7 @@ export async function runSideraCli(
     const { command, positionals, flags, global } = parsed;
 
     let data: unknown;
+    let humanOutput: (() => string) | undefined;
     let topLevelExtras: Record<string, unknown> | undefined;
 
     switch (command) {
@@ -360,15 +360,6 @@ export async function runSideraCli(
         data = await client.request('POST', `/api/cli/chats/${encodeURIComponent(cid)}/pin`, {
           pinned: command === 'chat pin'
         });
-        break;
-      }
-      case 'chat set-pinned': {
-        const cid = resolveChatIdArg(positionals, global.chatId, connection.defaultChatId, command);
-        const pinned = parseOptionalBoolean(flags['--pinned'], '--pinned');
-        if (pinned === undefined) {
-          throw new CliClientError('cli_usage_error', "'--pinned' must be 'true' or 'false'.", 2);
-        }
-        data = await client.request('POST', `/api/cli/chats/${encodeURIComponent(cid)}/pin`, { pinned });
         break;
       }
       case 'chat unread': {
@@ -553,6 +544,7 @@ export async function runSideraCli(
           data = { ...exported, outPath };
         } else {
           data = exported;
+          humanOutput = () => exported.markdown.replace(/\n$/, '');
         }
         break;
       }
@@ -847,7 +839,7 @@ export async function runSideraCli(
     printSuccess(
       parsed.global.json,
       data,
-      () => JSON.stringify(data, null, 2),
+      humanOutput ?? (() => JSON.stringify(data, null, 2)),
       stdout,
       topLevelExtras
     );
