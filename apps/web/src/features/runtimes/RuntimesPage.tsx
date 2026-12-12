@@ -25,7 +25,10 @@ import {
   groupRuntimesByKind,
   runtimeDisplayName
 } from './runtimeCatalog.js';
-import { RuntimeWorkspacePane } from './RuntimeWorkspacePane.js';
+import {
+  RuntimeWorkspacePane,
+  deriveRuntimeUpdateInfoFromResult
+} from './RuntimeWorkspacePane.js';
 import { expandHomeInput } from '../chat/recentWorkspaces.js';
 
 interface RuntimesPageProps {
@@ -101,14 +104,14 @@ export function RuntimesPage({
     Readonly<Record<string, string>>
   >({});
 
-  const mountedRef = useRef(true);
+  const pageMountedRef = useRef(true);
   const updateCheckSeqRef = useRef(0);
   const updateCheckAbortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
-    mountedRef.current = true;
+    pageMountedRef.current = true;
     return () => {
-      mountedRef.current = false;
+      pageMountedRef.current = false;
       updateCheckAbortRef.current?.abort();
       updateCheckAbortRef.current = null;
     };
@@ -179,7 +182,7 @@ export function RuntimesPage({
     try {
       const result = await chatApi.listRuntimeUpdates({ refresh }, controller.signal);
       if (
-        !mountedRef.current ||
+        !pageMountedRef.current ||
         controller.signal.aborted ||
         seq !== updateCheckSeqRef.current
       ) {
@@ -195,7 +198,7 @@ export function RuntimesPage({
       }
     } catch (checkError) {
       if (
-        !mountedRef.current ||
+        !pageMountedRef.current ||
         controller.signal.aborted ||
         seq !== updateCheckSeqRef.current
       ) {
@@ -209,7 +212,7 @@ export function RuntimesPage({
     } finally {
       if (
         refresh &&
-        mountedRef.current &&
+        pageMountedRef.current &&
         seq === updateCheckSeqRef.current
       ) {
         setCheckingUpdates(false);
@@ -334,6 +337,11 @@ export function RuntimesPage({
 
   const handleUpdateCompleted = useCallback(
     (result: RuntimeUpdateExecutionResult) => {
+      if (!pageMountedRef.current) return;
+      updateCheckAbortRef.current?.abort();
+      updateCheckAbortRef.current = null;
+      updateCheckSeqRef.current += 1;
+      setCheckingUpdates(false);
       setOptimisticInstallations((prev) => ({
         ...prev,
         [result.updatedRuntimeId]: result.installation
@@ -345,29 +353,20 @@ export function RuntimesPage({
         }));
       }
       if (result.updatedRuntimeId !== result.runtimeId) {
-        setSelectedRuntimeByKind((prev) => ({
-          ...prev,
-          [result.installation.kind]: result.updatedRuntimeId
-        }));
+        setSelectedRuntimeByKind((prev) => {
+          const currentPinned = prev[result.installation.kind];
+          if (currentPinned !== undefined && currentPinned !== result.runtimeId) {
+            return prev;
+          }
+          return {
+            ...prev,
+            [result.installation.kind]: result.updatedRuntimeId
+          };
+        });
       }
       setUpdatesById((prev) => {
-        const previousInfo = prev[result.runtimeId];
-        const nextInfo: RuntimeUpdateInfo = {
-          runtimeId: result.updatedRuntimeId,
-          kind: result.installation.kind,
-          installedVersion: result.currentVersion.replace(/^v/i, ''),
-          latestVersion: result.latestVersion,
-          status: result.status,
-          updateAvailable: result.status === 'update_available',
-          canOneClickUpdate:
-            result.strategy === 'native_cli' && result.status === 'self_managed',
-          strategy: result.strategy,
-          strategyLabel: result.strategyLabel,
-          packageName: previousInfo?.packageName ?? null,
-          displayCommand: result.displayCommand,
-          reason: null,
-          checkedAt: new Date().toISOString()
-        };
+        const previousInfo = prev[result.runtimeId] ?? prev[result.updatedRuntimeId] ?? null;
+        const nextInfo = deriveRuntimeUpdateInfoFromResult(result, previousInfo);
         const next: Record<string, RuntimeUpdateInfo> = {
           ...prev,
           [result.updatedRuntimeId]: nextInfo

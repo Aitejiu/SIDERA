@@ -75,6 +75,31 @@ function formatBareVersion(raw: string): string {
   return raw.trim().replace(/^v/i, '');
 }
 
+export function deriveRuntimeUpdateInfoFromResult(
+  result: RuntimeUpdateExecutionResult,
+  previous?: RuntimeUpdateInfo | null
+): RuntimeUpdateInfo {
+  const canOneClickUpdate =
+    result.strategy !== 'desktop_app' &&
+    result.strategy !== 'manual' &&
+    result.status !== 'check_failed';
+  return {
+    runtimeId: result.updatedRuntimeId,
+    kind: result.installation.kind,
+    installedVersion: formatBareVersion(result.currentVersion),
+    latestVersion: result.latestVersion,
+    status: result.status,
+    updateAvailable: result.status === 'update_available',
+    canOneClickUpdate,
+    strategy: result.strategy,
+    strategyLabel: result.strategyLabel,
+    packageName: previous?.packageName ?? null,
+    displayCommand: result.displayCommand !== '' ? result.displayCommand : (previous?.displayCommand ?? null),
+    reason: previous?.status === result.status ? (previous.reason ?? null) : null,
+    checkedAt: new Date().toISOString()
+  };
+}
+
 function capabilityTone(status: string): StatusTone {
   if (status === 'supported') return 'complete';
   if (status === 'unsupported') return 'blocked';
@@ -211,10 +236,6 @@ export function RuntimeWorkspacePane({
   const [updateResult, setUpdateResult] = useState<RuntimeUpdateExecutionResult | null>(
     initialUpdateResult
   );
-  const [updateOverride, setUpdateOverride] = useState<{
-    readonly forRuntimeId: string;
-    readonly info: RuntimeUpdateInfo;
-  } | null>(null);
   const [updateError, setUpdateError] = useState<{
     readonly message: string;
     readonly displayCommand: string | null;
@@ -228,8 +249,6 @@ export function RuntimeWorkspacePane({
   const updateSeqRef = useRef(0);
   const updateResultRef = useRef(updateResult);
   updateResultRef.current = updateResult;
-  const updateOverrideRef = useRef(updateOverride);
-  updateOverrideRef.current = updateOverride;
   const activeRuntimeIdRef = useRef(runtime.runtimeId);
   const cachedStatusRef = useRef(cachedStatus);
   cachedStatusRef.current = cachedStatus;
@@ -272,28 +291,9 @@ export function RuntimeWorkspacePane({
       setUpdateResult(null);
       setUpdateLogsOpen(false);
     }
-    const keepsOverride = updateOverrideRef.current?.forRuntimeId === runtime.runtimeId;
-    if (!keepsOverride) {
-      setUpdateOverride(null);
-    }
     setUpdateError(null);
     setUpdateCommandCopied(false);
   }, [runtime.runtimeId]);
-
-  useEffect(() => {
-    setUpdateOverride((current) => {
-      if (
-        current &&
-        updateInfo &&
-        current.forRuntimeId === runtime.runtimeId &&
-        updateInfo.runtimeId === current.forRuntimeId &&
-        updateInfo.checkedAt > current.info.checkedAt
-      ) {
-        return null;
-      }
-      return current;
-    });
-  }, [runtime.runtimeId, updateInfo]);
 
   const checkAuthAndQuota = async () => {
     const targetRuntimeId = runtime.runtimeId;
@@ -429,48 +429,25 @@ export function RuntimeWorkspacePane({
     }
   };
 
-  const effectiveUpdateInfo =
-    updateOverride?.forRuntimeId === runtime.runtimeId
-      ? updateOverride.info
-      : (updateInfo ?? null);
+  const effectiveUpdateInfo = updateInfo ?? null;
   const isUpdatingCurrent = updatingRuntimeId === runtime.runtimeId;
 
   const handleApplyUpdate = async () => {
     if (updatingRuntimeId !== null || !effectiveUpdateInfo?.canOneClickUpdate) return;
     const targetRuntimeId = runtime.runtimeId;
     const fallbackDisplayCommand = effectiveUpdateInfo.displayCommand;
-    const existingPackageName = effectiveUpdateInfo.packageName;
     const seq = ++updateSeqRef.current;
     setUpdatingRuntimeId(targetRuntimeId);
     setUpdateError(null);
     setUpdateCommandCopied(false);
     try {
       const result = await chatApi.applyRuntimeUpdate(targetRuntimeId);
-      if (!mountedRef.current || seq !== updateSeqRef.current) return;
-      const nextInfo: RuntimeUpdateInfo = {
-        runtimeId: result.updatedRuntimeId,
-        kind: result.installation.kind,
-        installedVersion: formatBareVersion(result.currentVersion),
-        latestVersion: result.latestVersion,
-        status: result.status,
-        updateAvailable: result.status === 'update_available',
-        canOneClickUpdate:
-          result.strategy === 'native_cli' && result.status === 'self_managed',
-        strategy: result.strategy,
-        strategyLabel: result.strategyLabel,
-        packageName: existingPackageName,
-        displayCommand: result.displayCommand,
-        reason: null,
-        checkedAt: new Date().toISOString()
-      };
       if (
-        activeRuntimeIdRef.current === targetRuntimeId ||
-        activeRuntimeIdRef.current === result.updatedRuntimeId
+        mountedRef.current &&
+        seq === updateSeqRef.current &&
+        (activeRuntimeIdRef.current === targetRuntimeId ||
+          activeRuntimeIdRef.current === result.updatedRuntimeId)
       ) {
-        setUpdateOverride({
-          forRuntimeId: result.updatedRuntimeId,
-          info: nextInfo
-        });
         setUpdateResult(result);
         setUpdateLogsOpen(false);
       }

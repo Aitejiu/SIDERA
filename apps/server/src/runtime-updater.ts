@@ -193,7 +193,7 @@ function collectSensitiveTokens(env: NodeJS.ProcessEnv): readonly string[] {
     if (!value) continue;
     const upper = key.toUpperCase();
     if (/PROXY/.test(upper)) {
-      const authMatch = /^https?:\/\/([^/@\s]+)@/i.exec(value.trim());
+      const authMatch = /^(?:https?|socks(?:4[ah]?|5h?)):\/\/([^/@\s]+)@/i.exec(value.trim());
       if (authMatch?.[1]) {
         const creds = authMatch[1];
         if (creds.length >= 3) tokens.add(creds);
@@ -222,8 +222,8 @@ export function sanitizeOutputText(
   maxChars = DEFAULT_MAX_OUTPUT_CHARS
 ): string {
   let clean = raw.replace(ANSI_ESCAPE_PATTERN, '').replace(/\r\n/g, '\n');
-  // Redact embedded proxy/URL credentials like http://user:pass@host
-  clean = clean.replace(/(https?:\/\/)([^/@\s]+)@/gi, '$1[redacted]@');
+  // Redact embedded proxy/URL credentials like http://user:pass@host or socks5://user:pass@host
+  clean = clean.replace(/((?:https?|socks(?:4[ah]?|5h?)):\/\/)([^/@\s]+)@/gi, '$1[redacted]@');
   // Redact common bearer/token key=value fragments
   clean = clean.replace(
     /\b(authorization\s*[:=]\s*bearer\s+)([^\s"']+)/gi,
@@ -427,7 +427,7 @@ function readValidNpmPackageName(packageRoot: string): string | null {
 
 function matchNodeModulesPackage(
   realSlash: string,
-  options?: { readonly allowProjectPackageJson?: boolean; readonly allowMiseNonNode?: boolean }
+  options?: { readonly allowProjectPackageJson?: boolean }
 ): NodePackageMatch | null {
   const libIdx = realSlash.lastIndexOf('/lib/node_modules/');
   const plainIdx = realSlash.lastIndexOf('/node_modules/');
@@ -444,11 +444,9 @@ function matchNodeModulesPackage(
     return null;
   }
   // Exclude mise non-Node tool directories (e.g. /mise/installs/python/...).
-  if (!options?.allowMiseNonNode) {
-    const miseMatch = /\/mise\/installs\/([^/]+)(?:\/|$)/i.exec(prefixRaw);
-    if (miseMatch && miseMatch[1]?.toLowerCase() !== 'node') {
-      return null;
-    }
+  const miseMatch = /\/mise\/installs\/([^/]+)(?:\/|$)/i.exec(prefixRaw);
+  if (miseMatch && miseMatch[1]?.toLowerCase() !== 'node') {
+    return null;
   }
 
   const afterMarker = realSlash.slice(markerIdx + markerLen);
@@ -912,11 +910,13 @@ function versionedOriginFamily(executablePath: string): string | null {
   const slash = toSlash(executablePath);
   const versionsMatch = /^(.*\/versions)\/[^/]+(?:\/.*)?$/i.exec(slash);
   if (versionsMatch?.[1]) {
-    return `versions:${versionsMatch[1].toLowerCase()}`;
+    const normalizedParent = toSlash(safeRealPath(versionsMatch[1]));
+    return `versions:${normalizedParent.toLowerCase()}`;
   }
   const brewMatch = /^(.*\/(?:cellar|caskroom)\/[^/]+)\/[^/]+(?:\/.*)?$/i.exec(slash);
   if (brewMatch?.[1]) {
-    return `brew:${brewMatch[1].toLowerCase()}`;
+    const normalizedParent = toSlash(safeRealPath(brewMatch[1]));
+    return `brew:${normalizedParent.toLowerCase()}`;
   }
   return null;
 }
@@ -1453,6 +1453,37 @@ export function createHostRuntimeUpdater(options: HostRuntimeUpdaterOptions): Ru
       const displayCommand = buildDisplayCommand(target, knownLatestVersion) ?? '';
       let rawOutput = '';
 
+      const finalizeUpgradeResult = (
+        cmdResult: CommandRunResult,
+        output: string,
+        env: NodeJS.ProcessEnv,
+        timeoutMessage: string,
+        failurePrefix: string
+      ) => {
+        if (cmdResult.timedOut) {
+          throw new RuntimeModuleError(
+            'runtime_unavailable',
+            `${timeoutMessage}。可在终端手动执行：${displayCommand}`,
+            'runtime_update_timeout'
+          );
+        }
+        if (cmdResult.exitCode !== 0) {
+          const safeErr = sanitizeOutputText(output, env, 600);
+          throw new RuntimeModuleError(
+            'runtime_unavailable',
+            `${failurePrefix}（退出码 ${cmdResult.exitCode ?? 'unknown'}）${
+              safeErr ? `：${safeErr}` : ''
+            }。可尝试在终端手动执行：${displayCommand}`,
+            'runtime_update_failed'
+          );
+        }
+        return {
+          displayCommand,
+          outputSummary: sanitizeOutputText(output, env),
+          durationMs: Math.max(0, Date.now() - startedAtMs)
+        };
+      };
+
       if (target.kind === 'npm_global') {
         cleanupStaleNpmTempDirs(target, now().getTime());
         const targetSpec =
@@ -1509,29 +1540,13 @@ export function createHostRuntimeUpdater(options: HostRuntimeUpdaterOptions): Ru
           cmdResult = fallbackResult;
         }
 
-        if (cmdResult.timedOut) {
-          throw new RuntimeModuleError(
-            'runtime_unavailable',
-            `更新超时（超过 ${Math.round(updateTimeoutMs / 1000)} 秒）。可在终端手动执行：${displayCommand}`,
-            'runtime_update_timeout'
-          );
-        }
-        if (cmdResult.exitCode !== 0) {
-          const safeErr = sanitizeOutputText(rawOutput, npmEnv, 600);
-          throw new RuntimeModuleError(
-            'runtime_unavailable',
-            `更新失败（退出码 ${cmdResult.exitCode ?? 'unknown'}）${
-              safeErr ? `：${safeErr}` : ''
-            }。可尝试在终端手动执行：${displayCommand}`,
-            'runtime_update_failed'
-          );
-        }
-
-        return {
-          displayCommand,
-          outputSummary: sanitizeOutputText(rawOutput, npmEnv),
-          durationMs: Math.max(0, Date.now() - startedAtMs)
-        };
+        return finalizeUpgradeResult(
+          cmdResult,
+          rawOutput,
+          npmEnv,
+          `更新超时（超过 ${Math.round(updateTimeoutMs / 1000)} 秒）`,
+          '更新失败'
+        );
       }
 
       if (target.kind === 'pnpm_global') {
@@ -1542,28 +1557,7 @@ export function createHostRuntimeUpdater(options: HostRuntimeUpdaterOptions): Ru
         const env = sanitizeSubprocessEnv(baseEnv);
         const cmdResult = await runWithEnv(target.pnpmBin, ['add', '-g', targetSpec], env);
         rawOutput = [cmdResult.stdout, cmdResult.stderr].filter(Boolean).join('\n');
-        if (cmdResult.timedOut) {
-          throw new RuntimeModuleError(
-            'runtime_unavailable',
-            `更新超时。可在终端手动执行：${displayCommand}`,
-            'runtime_update_timeout'
-          );
-        }
-        if (cmdResult.exitCode !== 0) {
-          const safeErr = sanitizeOutputText(rawOutput, env, 600);
-          throw new RuntimeModuleError(
-            'runtime_unavailable',
-            `更新失败（退出码 ${cmdResult.exitCode ?? 'unknown'}）${
-              safeErr ? `：${safeErr}` : ''
-            }。可尝试在终端手动执行：${displayCommand}`,
-            'runtime_update_failed'
-          );
-        }
-        return {
-          displayCommand,
-          outputSummary: sanitizeOutputText(rawOutput, env),
-          durationMs: Math.max(0, Date.now() - startedAtMs)
-        };
+        return finalizeUpgradeResult(cmdResult, rawOutput, env, '更新超时', '更新失败');
       }
 
       if (target.kind === 'bun_global') {
@@ -1574,28 +1568,7 @@ export function createHostRuntimeUpdater(options: HostRuntimeUpdaterOptions): Ru
         const env = sanitizeSubprocessEnv(baseEnv);
         const cmdResult = await runWithEnv(target.bunBin, ['add', '-g', targetSpec], env);
         rawOutput = [cmdResult.stdout, cmdResult.stderr].filter(Boolean).join('\n');
-        if (cmdResult.timedOut) {
-          throw new RuntimeModuleError(
-            'runtime_unavailable',
-            `更新超时。可在终端手动执行：${displayCommand}`,
-            'runtime_update_timeout'
-          );
-        }
-        if (cmdResult.exitCode !== 0) {
-          const safeErr = sanitizeOutputText(rawOutput, env, 600);
-          throw new RuntimeModuleError(
-            'runtime_unavailable',
-            `更新失败（退出码 ${cmdResult.exitCode ?? 'unknown'}）${
-              safeErr ? `：${safeErr}` : ''
-            }。可尝试在终端手动执行：${displayCommand}`,
-            'runtime_update_failed'
-          );
-        }
-        return {
-          displayCommand,
-          outputSummary: sanitizeOutputText(rawOutput, env),
-          durationMs: Math.max(0, Date.now() - startedAtMs)
-        };
+        return finalizeUpgradeResult(cmdResult, rawOutput, env, '更新超时', '更新失败');
       }
 
       if (target.kind === 'homebrew') {
@@ -1609,56 +1582,20 @@ export function createHostRuntimeUpdater(options: HostRuntimeUpdaterOptions): Ru
             : ['upgrade', target.packageName];
         const cmdResult = await runWithEnv(target.brewBin, args, env);
         rawOutput = [cmdResult.stdout, cmdResult.stderr].filter(Boolean).join('\n');
-        if (cmdResult.timedOut) {
-          throw new RuntimeModuleError(
-            'runtime_unavailable',
-            `Homebrew 更新超时。可在终端手动执行：${displayCommand}`,
-            'runtime_update_timeout'
-          );
-        }
-        if (cmdResult.exitCode !== 0) {
-          const safeErr = sanitizeOutputText(rawOutput, env, 600);
-          throw new RuntimeModuleError(
-            'runtime_unavailable',
-            `Homebrew 更新失败（退出码 ${cmdResult.exitCode ?? 'unknown'}）${
-              safeErr ? `：${safeErr}` : ''
-            }。可尝试在终端手动执行：${displayCommand}`,
-            'runtime_update_failed'
-          );
-        }
-        return {
-          displayCommand,
-          outputSummary: sanitizeOutputText(rawOutput, env),
-          durationMs: Math.max(0, Date.now() - startedAtMs)
-        };
+        return finalizeUpgradeResult(
+          cmdResult,
+          rawOutput,
+          env,
+          'Homebrew 更新超时',
+          'Homebrew 更新失败'
+        );
       }
 
       if (target.kind === 'uv_tool') {
         const env = sanitizeSubprocessEnv(baseEnv);
         const cmdResult = await runWithEnv('uv', ['tool', 'upgrade', target.packageName], env);
         rawOutput = [cmdResult.stdout, cmdResult.stderr].filter(Boolean).join('\n');
-        if (cmdResult.timedOut) {
-          throw new RuntimeModuleError(
-            'runtime_unavailable',
-            `uv 更新超时。可在终端手动执行：${displayCommand}`,
-            'runtime_update_timeout'
-          );
-        }
-        if (cmdResult.exitCode !== 0) {
-          const safeErr = sanitizeOutputText(rawOutput, env, 600);
-          throw new RuntimeModuleError(
-            'runtime_unavailable',
-            `uv 更新失败（退出码 ${cmdResult.exitCode ?? 'unknown'}）${
-              safeErr ? `：${safeErr}` : ''
-            }。可尝试在终端手动执行：${displayCommand}`,
-            'runtime_update_failed'
-          );
-        }
-        return {
-          displayCommand,
-          outputSummary: sanitizeOutputText(rawOutput, env),
-          durationMs: Math.max(0, Date.now() - startedAtMs)
-        };
+        return finalizeUpgradeResult(cmdResult, rawOutput, env, 'uv 更新超时', 'uv 更新失败');
       }
 
       // native_cli: claude update / opencode upgrade / agy update
@@ -1666,28 +1603,13 @@ export function createHostRuntimeUpdater(options: HostRuntimeUpdaterOptions): Ru
       const args = target.kind === 'native_opencode' ? ['upgrade'] : ['update'];
       const cmdResult = await runWithEnv(target.executableToRun, args, env);
       rawOutput = [cmdResult.stdout, cmdResult.stderr].filter(Boolean).join('\n');
-      if (cmdResult.timedOut) {
-        throw new RuntimeModuleError(
-          'runtime_unavailable',
-          `官方 CLI 自更新超时。可在终端手动执行：${displayCommand}`,
-          'runtime_update_timeout'
-        );
-      }
-      if (cmdResult.exitCode !== 0) {
-        const safeErr = sanitizeOutputText(rawOutput, env, 600);
-        throw new RuntimeModuleError(
-          'runtime_unavailable',
-          `${installation.kind} 自更新失败（退出码 ${cmdResult.exitCode ?? 'unknown'}）${
-            safeErr ? `：${safeErr}` : ''
-          }。可尝试在终端手动执行：${displayCommand}`,
-          'runtime_update_failed'
-        );
-      }
-      return {
-        displayCommand,
-        outputSummary: sanitizeOutputText(rawOutput, env),
-        durationMs: Math.max(0, Date.now() - startedAtMs)
-      };
+      return finalizeUpgradeResult(
+        cmdResult,
+        rawOutput,
+        env,
+        '官方 CLI 自更新超时',
+        `${installation.kind} 自更新失败`
+      );
     } catch (error) {
       if (error instanceof RuntimeModuleError) throw error;
       const rawMessage = error instanceof Error ? error.message : String(error);
@@ -1711,7 +1633,7 @@ export function createHostRuntimeUpdater(options: HostRuntimeUpdaterOptions): Ru
   ): Promise<string> {
     if (updatedInstallation.kind !== 'codex') return outputSummary;
     const codexHome =
-      options.codexHomeDirectory ?? baseEnv.CODEX_HOME?.trim() ?? path.join(homeDir, '.codex');
+      options.codexHomeDirectory?.trim() || baseEnv.CODEX_HOME?.trim() || path.join(homeDir, '.codex');
     const daemonDir = path.join(codexHome, 'packages', 'app-server-daemon');
     if (!existsSync(daemonDir)) return outputSummary;
 
@@ -1805,21 +1727,48 @@ export function createHostRuntimeUpdater(options: HostRuntimeUpdaterOptions): Ru
       }
 
       // Reuse cached check info if fresh (or run one quick probe when online).
-      let knownLatestVersion: string | null = null;
-      let selectedRegistry: string | undefined;
+      let preCheckEntry: CachedCheckEntry | undefined;
       const existingCache = cache.get(cacheKeyFor(installation));
       if (existingCache && now().getTime() < existingCache.expiresAtMs) {
-        if (existingCache.info.status === 'update_available') {
-          knownLatestVersion = existingCache.info.latestVersion;
-        }
-        selectedRegistry = existingCache.selectedRegistry;
+        preCheckEntry = existingCache;
       } else if (target.kind !== 'native_antigravity') {
         const { entry } = await checkInstallation(installation, false);
-        if (entry.info.status === 'update_available') {
-          knownLatestVersion = entry.info.latestVersion;
-        }
-        selectedRegistry = entry.selectedRegistry;
+        preCheckEntry = entry;
       }
+
+      const isNodePackageManager =
+        target.kind === 'npm_global' ||
+        target.kind === 'pnpm_global' ||
+        target.kind === 'bun_global';
+      if (isNodePackageManager && preCheckEntry?.info.status === 'up_to_date') {
+        const displayCommand =
+          preCheckEntry.info.displayCommand ??
+          buildDisplayCommand(target, preCheckEntry.info.latestVersion) ??
+          '';
+        return {
+          runtimeId,
+          updatedRuntimeId: installation.runtimeId,
+          installation,
+          previousVersion: installation.version,
+          currentVersion: installation.version,
+          latestVersion: preCheckEntry.info.latestVersion,
+          updated: false,
+          status: 'up_to_date',
+          strategy: preCheckEntry.info.strategy,
+          strategyLabel: preCheckEntry.info.strategyLabel,
+          displayCommand,
+          durationMs: 0,
+          outputSummary: `当前版本 ${installation.version} 已是最新（或不低于上游稳定版本），已跳过安装以避免降级覆盖。`,
+          preferenceMigrated: false,
+          migratedRuntimeConfigIds: []
+        };
+      }
+
+      const knownLatestVersion =
+        preCheckEntry?.info.status === 'update_available'
+          ? preCheckEntry.info.latestVersion
+          : null;
+      const selectedRegistry = preCheckEntry?.selectedRegistry;
 
       const previousVersion = installation.version;
       const runOutcome = await runUpgradeProcess(

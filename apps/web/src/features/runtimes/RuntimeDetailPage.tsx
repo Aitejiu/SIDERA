@@ -14,7 +14,10 @@ import { chatApi } from '../../shared/api/client.js';
 import { ErrorNotice, LoadingState } from '../config/layout.js';
 import { groupRuntimesByKind } from './runtimeCatalog.js';
 import { runtimeTitle } from './RuntimesPage.js';
-import { RuntimeWorkspacePane } from './RuntimeWorkspacePane.js';
+import {
+  RuntimeWorkspacePane,
+  deriveRuntimeUpdateInfoFromResult
+} from './RuntimeWorkspacePane.js';
 
 interface RuntimeDetailPageProps {
   readonly runtimeId: string;
@@ -59,13 +62,28 @@ export function RuntimeDetailPage({
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [updateInfo, setUpdateInfo] = useState<RuntimeUpdateInfo | null>(null);
-  const [initialUpdateResult] = useState<RuntimeUpdateExecutionResult | null>(() => {
-    const pending = pendingDetailUpdateResults.get(runtimeId) ?? null;
-    if (pending !== null) pendingDetailUpdateResults.delete(runtimeId);
-    return pending;
-  });
+  const [initialUpdateResult] = useState<RuntimeUpdateExecutionResult | null>(
+    () => pendingDetailUpdateResults.get(runtimeId) ?? null
+  );
+  const pageMountedRef = useRef(true);
   const request = useRef(0);
   const updateRequest = useRef(0);
+
+  useEffect(() => {
+    pageMountedRef.current = true;
+    return () => {
+      pageMountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (
+      initialUpdateResult !== null &&
+      pendingDetailUpdateResults.get(runtimeId) === initialUpdateResult
+    ) {
+      pendingDetailUpdateResults.delete(runtimeId);
+    }
+  }, [initialUpdateResult, runtimeId]);
 
   const loadUpdate = useCallback(
     async (refresh = false, signal?: AbortSignal) => {
@@ -127,6 +145,8 @@ export function RuntimeDetailPage({
 
   const handleUpdateCompleted = useCallback(
     (result: RuntimeUpdateExecutionResult) => {
+      if (!pageMountedRef.current) return;
+      updateRequest.current += 1;
       if (result.updatedRuntimeId !== runtimeId) {
         if (onOpenRuntime) {
           pendingDetailUpdateResults.set(result.updatedRuntimeId, result);
@@ -134,30 +154,16 @@ export function RuntimeDetailPage({
         } else {
           setRuntime(result.installation);
           onObjectTitle(runtimeTitle(result.installation));
+          setUpdateInfo((prev) => deriveRuntimeUpdateInfoFromResult(result, prev));
         }
         return;
       }
       setRuntime(result.installation);
       onObjectTitle(runtimeTitle(result.installation));
-      setUpdateInfo({
-        runtimeId: result.updatedRuntimeId,
-        kind: result.installation.kind,
-        installedVersion: result.currentVersion.replace(/^v/i, ''),
-        latestVersion: result.latestVersion,
-        status: result.status,
-        updateAvailable: result.status === 'update_available',
-        canOneClickUpdate:
-          result.strategy === 'native_cli' && result.status === 'self_managed',
-        strategy: result.strategy,
-        strategyLabel: result.strategyLabel,
-        packageName: updateInfo?.packageName ?? null,
-        displayCommand: result.displayCommand,
-        reason: null,
-        checkedAt: new Date().toISOString()
-      });
+      setUpdateInfo((prev) => deriveRuntimeUpdateInfoFromResult(result, prev));
       void load({ background: true });
     },
-    [load, onObjectTitle, onOpenRuntime, runtimeId, updateInfo?.packageName]
+    [load, onObjectTitle, onOpenRuntime, runtimeId]
   );
 
   const brandGroup = useMemo(() => {

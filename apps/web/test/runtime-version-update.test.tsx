@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
 
-import { useState } from 'react';
+import { StrictMode, useState } from 'react';
 import { cleanup, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -544,7 +544,11 @@ describe('RUNTIME-UPDATE-M1 Magpie-style runtime version check and one-click upd
       );
     }
 
-    render(<DetailHarness />);
+    render(
+      <StrictMode>
+        <DetailHarness />
+      </StrictMode>
+    );
     expect(await screen.findByRole('heading', { name: 'Claude Code · v2.1.322' })).toBeVisible();
     // Default usage view hides raw executablePath
     expect(document.body.textContent).not.toContain(claudeOld.executablePath);
@@ -553,6 +557,228 @@ describe('RUNTIME-UPDATE-M1 Magpie-style runtime version check and one-click upd
     await waitFor(() => expect(onOpenRuntime).toHaveBeenCalledWith(claudeNew.runtimeId));
     expect(await screen.findByRole('heading', { name: 'Claude Code · v2.1.346' })).toBeVisible();
     expect(await screen.findByText(/已从 v2\.1\.322 更新至 v2\.1\.346/)).toBeVisible();
+    await user.click(screen.getByRole('button', { name: '查看更新日志' }));
+    expect(screen.getByText('claude updated cleanly')).toBeVisible();
     expect(document.body.textContent).not.toContain(claudeNew.executablePath);
+  });
+
+  it('keeps one-click update button clickable when post-update check still reports status=update_available (RU-M1-01 / RU-M1-04)', async () => {
+    const user = userEvent.setup();
+    api.applyRuntimeUpdate
+      .mockResolvedValueOnce({
+        runtimeId: codexOld.runtimeId,
+        updatedRuntimeId: codexOld.runtimeId,
+        installation: { ...codexOld, version: 'v1.8.0' },
+        previousVersion: 'v1.7.0',
+        currentVersion: 'v1.8.0',
+        latestVersion: '1.10.0',
+        updated: true,
+        status: 'update_available',
+        strategy: 'npm_global',
+        strategyLabel: 'npm 全局包',
+        displayCommand: 'npm install -g @openai/codex@1.10.0',
+        durationMs: 310,
+        outputSummary: 'mirror lagged at 1.8.0',
+        preferenceMigrated: false,
+        migratedRuntimeConfigIds: []
+      })
+      .mockResolvedValueOnce({
+        runtimeId: codexOld.runtimeId,
+        updatedRuntimeId: codexOld.runtimeId,
+        installation: { ...codexOld, version: 'v1.10.0' },
+        previousVersion: 'v1.8.0',
+        currentVersion: 'v1.10.0',
+        latestVersion: '1.10.0',
+        updated: true,
+        status: 'up_to_date',
+        strategy: 'npm_global',
+        strategyLabel: 'npm 全局包',
+        displayCommand: 'npm install -g @openai/codex@1.10.0',
+        durationMs: 280,
+        outputSummary: '+ @openai/codex@1.10.0',
+        preferenceMigrated: false,
+        migratedRuntimeConfigIds: []
+      });
+
+    render(
+      <RuntimesPage
+        runtimes={[codexOld]}
+        configs={[]}
+        loading={false}
+        error={null}
+        onRetry={() => undefined}
+        onOpenRuntime={() => undefined}
+        onChanged={() => undefined}
+      />
+    );
+
+    const firstBtn = await screen.findByRole('button', { name: '一键更新至 v1.10.0' });
+    await user.click(firstBtn);
+
+    expect(await screen.findByText(/已从 v1\.7\.0 更新至 v1\.8\.0/)).toBeVisible();
+    expect(screen.getByRole('heading', { name: 'Codex CLI · v1.8.0' })).toBeVisible();
+    expect(screen.getByText('新版本 v1.10.0')).toBeVisible();
+    // Button must stay visible & enabled so user can complete the upgrade to v1.10.0
+    const secondBtn = screen.getByRole('button', { name: '一键更新至 v1.10.0' });
+    expect(secondBtn).toBeEnabled();
+
+    await user.click(secondBtn);
+    expect(await screen.findByText(/已从 v1\.8\.0 更新至 v1\.10\.0/)).toBeVisible();
+    expect(screen.getByText('已是最新')).toBeVisible();
+    expect(screen.queryByRole('button', { name: /一键更新至/ })).not.toBeInTheDocument();
+  });
+
+  it('syncs original brand version & badges when user switches to another brand mid-update without stealing focus (RU-M1-03)', async () => {
+    const user = userEvent.setup();
+    let resolveUpdate!: (result: RuntimeUpdateExecutionResult) => void;
+    api.applyRuntimeUpdate.mockImplementationOnce(
+      () =>
+        new Promise<RuntimeUpdateExecutionResult>((resolve) => {
+          resolveUpdate = resolve;
+        })
+    );
+
+    const onChanged = vi.fn();
+    render(
+      <RuntimesPage
+        runtimes={[codexOld, opencodeCurrent]}
+        configs={[]}
+        loading={false}
+        error={null}
+        onRetry={() => undefined}
+        onOpenRuntime={() => undefined}
+        onChanged={onChanged}
+      />
+    );
+
+    const rail = screen.getByRole('list', { name: '已安装运行时品牌' });
+    expect(await screen.findByText('1 个可更新')).toBeVisible();
+    expect(within(rail).getByText('可更新 v1.10.0')).toBeVisible();
+
+    // Ensure Codex is selected and start update
+    await user.click(within(rail).getByRole('button', { name: /Codex CLI/ }));
+    await user.click(await screen.findByRole('button', { name: '一键更新至 v1.10.0' }));
+    expect(api.applyRuntimeUpdate).toHaveBeenCalledWith(codexOld.runtimeId);
+
+    // Switch to OpenCode in left rail while Codex update is still in flight
+    await user.click(within(rail).getByRole('button', { name: /OpenCode/ }));
+    expect(screen.getByRole('heading', { name: 'OpenCode · v1.19.6' })).toBeVisible();
+
+    // Codex update finishes in the background
+    resolveUpdate({
+      runtimeId: codexOld.runtimeId,
+      updatedRuntimeId: codexOld.runtimeId,
+      installation: { ...codexOld, version: 'v1.10.0' },
+      previousVersion: 'v1.7.0',
+      currentVersion: 'v1.10.0',
+      latestVersion: '1.10.0',
+      updated: true,
+      status: 'up_to_date',
+      strategy: 'npm_global',
+      strategyLabel: 'npm 全局包',
+      displayCommand: 'npm install -g @openai/codex@1.10.0',
+      durationMs: 410,
+      outputSummary: '+ @openai/codex@1.10.0',
+      preferenceMigrated: false,
+      migratedRuntimeConfigIds: []
+    });
+
+    await waitFor(() => expect(onChanged).toHaveBeenCalledTimes(1));
+    // Active stage remains OpenCode (does not steal user's selection)
+    expect(screen.getByRole('heading', { name: 'OpenCode · v1.19.6' })).toBeVisible();
+    // Rail reflects Codex v1.10.0 and clears update pill
+    expect(within(rail).getByRole('button', { name: /Codex CLI.*v1\.10\.0/ })).toBeVisible();
+    expect(within(rail).queryByText('可更新 v1.10.0')).not.toBeInTheDocument();
+    expect(screen.queryByText('1 个可更新')).not.toBeInTheDocument();
+
+    // Switching back to Codex shows updated version and up-to-date badge
+    await user.click(within(rail).getByRole('button', { name: /Codex CLI/ }));
+    expect(screen.getByRole('heading', { name: 'Codex CLI · v1.10.0' })).toBeVisible();
+    expect(screen.getByText('已是最新')).toBeVisible();
+  });
+
+  it('ignores late onOpenRuntime redirect if user already navigated away from RuntimeDetailPage mid-update (RU-M1-03)', async () => {
+    const user = userEvent.setup();
+    let resolveUpdate!: (result: RuntimeUpdateExecutionResult) => void;
+    api.applyRuntimeUpdate.mockImplementationOnce(
+      () =>
+        new Promise<RuntimeUpdateExecutionResult>((resolve) => {
+          resolveUpdate = resolve;
+        })
+    );
+    const onOpenRuntime = vi.fn();
+
+    const { unmount } = render(
+      <RuntimeDetailPage
+        runtimeId={claudeOld.runtimeId}
+        configs={[]}
+        credentials={[]}
+        onBack={() => undefined}
+        onOpenRuntime={onOpenRuntime}
+        onOpenRuntimeConfig={() => undefined}
+        onObjectTitle={() => undefined}
+      />
+    );
+
+    await user.click(await screen.findByRole('button', { name: '一键更新至 v2.1.346' }));
+    unmount();
+
+    resolveUpdate({
+      runtimeId: claudeOld.runtimeId,
+      updatedRuntimeId: claudeNew.runtimeId,
+      installation: claudeNew,
+      previousVersion: 'v2.1.322',
+      currentVersion: 'v2.1.346',
+      latestVersion: '2.1.346',
+      updated: true,
+      status: 'up_to_date',
+      strategy: 'native_cli',
+      strategyLabel: 'CLI 官方自更新',
+      displayCommand: 'claude update',
+      durationMs: 300,
+      outputSummary: 'ok',
+      preferenceMigrated: true,
+      migratedRuntimeConfigIds: []
+    });
+
+    await Promise.resolve();
+    expect(onOpenRuntime).not.toHaveBeenCalled();
+  });
+
+  it('updates RuntimeDetailPage in place via deriveRuntimeUpdateInfoFromResult when onOpenRuntime is omitted on cross-ID update (RU-M1-04)', async () => {
+    const user = userEvent.setup();
+    api.applyRuntimeUpdate.mockResolvedValueOnce({
+      runtimeId: claudeOld.runtimeId,
+      updatedRuntimeId: claudeNew.runtimeId,
+      installation: claudeNew,
+      previousVersion: 'v2.1.322',
+      currentVersion: 'v2.1.346',
+      latestVersion: '2.1.346',
+      updated: true,
+      status: 'up_to_date',
+      strategy: 'native_cli',
+      strategyLabel: 'CLI 官方自更新',
+      displayCommand: 'claude update',
+      durationMs: 320,
+      outputSummary: 'claude updated in place',
+      preferenceMigrated: true,
+      migratedRuntimeConfigIds: []
+    });
+
+    render(
+      <RuntimeDetailPage
+        runtimeId={claudeOld.runtimeId}
+        configs={[]}
+        credentials={[]}
+        onBack={() => undefined}
+        onOpenRuntimeConfig={() => undefined}
+        onObjectTitle={() => undefined}
+      />
+    );
+
+    await user.click(await screen.findByRole('button', { name: '一键更新至 v2.1.346' }));
+    expect(await screen.findByRole('heading', { name: 'Claude Code · v2.1.346' })).toBeVisible();
+    expect(screen.getByText('已是最新')).toBeVisible();
+    expect(screen.queryByRole('button', { name: /一键更新至/ })).not.toBeInTheDocument();
   });
 });

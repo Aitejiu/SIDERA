@@ -390,7 +390,7 @@ describe('runtime-updater source resolution, SemVer rules, sanitization & lifecy
       NVM_DIR: '/tmp/nvm',
       HTTP_PROXY: 'http://alice:super-secret-pass@127.0.0.1:7890',
       HTTPS_PROXY: 'https://127.0.0.1:7890',
-      ALL_PROXY: 'socks5://127.0.0.1:7891',
+      ALL_PROXY: 'socks5h://bob:socks-secret-pass@127.0.0.1:7891',
       NO_PROXY: 'localhost,127.0.0.1',
       CLAUDECODE: '1',
       CLAUDE_CODE_ENTRYPOINT: 'cli',
@@ -419,12 +419,14 @@ describe('runtime-updater source resolution, SemVer rules, sanitization & lifecy
     expect(sanitized.CI).toBeUndefined();
 
     const noisy =
-      '\u001b[32mupdated!\u001b[0m proxy=http://alice:super-secret-pass@127.0.0.1:7890 token=tok_live_987654321';
+      '\u001b[32mupdated!\u001b[0m proxy=http://alice:super-secret-pass@127.0.0.1:7890 socks=socks5h://bob:socks-secret-pass@127.0.0.1:7891 leak=socks-secret-pass token=tok_live_987654321';
     const cleaned = sanitizeOutputText(noisy, baseEnv);
     expect(cleaned).not.toContain('\u001b');
     expect(cleaned).not.toContain('super-secret-pass');
+    expect(cleaned).not.toContain('socks-secret-pass');
     expect(cleaned).not.toContain('tok_live_987654321');
     expect(cleaned).toContain('updated!');
+    expect(cleaned).toContain('socks5h://[redacted]@127.0.0.1:7891');
     expect(cleaned).toContain('[redacted]');
   });
 
@@ -461,6 +463,10 @@ describe('runtime-updater source resolution, SemVer rules, sanitization & lifecy
       kind: 'dsh'
     });
 
+    const runCommandSpy = vi.fn(async (): Promise<CommandRunResult> => {
+      throw new Error('Must not run package manager when already up_to_date or higher than mirror');
+    });
+
     const updater = createHostRuntimeUpdater({
       runtime: app.modules.runtime,
       fetch: (async (input: string | URL | Request) => {
@@ -468,7 +474,8 @@ describe('runtime-updater source resolution, SemVer rules, sanitization & lifecy
         if (url.includes('pi-coding-agent')) return jsonResponse({ version: '1.10.0' });
         if (url.includes('dsh-pkg')) return jsonResponse({ version: '0.4.0-rc.1' });
         return new Response('missing', { status: 404 });
-      }) as typeof globalThis.fetch
+      }) as typeof globalThis.fetch,
+      runCommand: runCommandSpy
     });
 
     try {
@@ -487,6 +494,31 @@ describe('runtime-updater source resolution, SemVer rules, sanitization & lifecy
         installedVersion: '0.3.0',
         latestVersion: '0.3.0'
       });
+
+      // Direct applyUpdate must NOT blindly run `@latest` and downgrade local 1.12.0 -> 1.10.0 or stable 0.3.0 -> 0.4.0-rc.1
+      const piApply = await updater.applyUpdate(piInst.runtimeId);
+      expect(piApply).toMatchObject({
+        runtimeId: piInst.runtimeId,
+        updatedRuntimeId: piInst.runtimeId,
+        previousVersion: 'v1.12.0',
+        currentVersion: 'v1.12.0',
+        latestVersion: '1.12.0',
+        updated: false,
+        status: 'up_to_date'
+      });
+
+      const dshApply = await updater.applyUpdate(dshInst.runtimeId);
+      expect(dshApply).toMatchObject({
+        runtimeId: dshInst.runtimeId,
+        updatedRuntimeId: dshInst.runtimeId,
+        previousVersion: 'v0.3.0',
+        currentVersion: 'v0.3.0',
+        latestVersion: '0.3.0',
+        updated: false,
+        status: 'up_to_date'
+      });
+
+      expect(runCommandSpy).not.toHaveBeenCalled();
     } finally {
       await updater.close();
     }
@@ -818,12 +850,6 @@ if (process.argv[2] === 'update') {
 
     let releaseCommand!: () => void;
     let commandMode: 'hold' | 'fail' | 'timeout' | 'ok' = 'hold';
-    const commandStarted = new Promise<void>((resolve) => {
-      const origResolve = resolve;
-      // Replaced below per mode
-      void origResolve;
-    });
-    void commandStarted;
     let onCommandStart: (() => void) | undefined;
 
     const runCommandMock = vi.fn(async (req: CommandRunRequest): Promise<CommandRunResult> => {
@@ -986,5 +1012,130 @@ if (process.argv[2] === 'update') {
     );
     expect(timeoutRes.statusCode).toBe(504);
     expect(timeoutRes.json().error).toBe('runtime_update_timeout');
+  });
+
+  it('migrates versioned paths across symlinked parent directories (e.g. macOS /tmp vs /private/tmp) and falls back from empty CODEX_HOME', async () => {
+    const sandbox = tempDir();
+    const realRoot = path.join(sandbox, 'real-home');
+    const linkRoot = path.join(sandbox, 'link-home');
+    const realVersionsDir = path.join(realRoot, '.local', 'share', 'claude', 'versions');
+    mkdirSync(realVersionsDir, { recursive: true });
+    symlinkSync(realRoot, linkRoot);
+
+    const oldViaLink = path.join(linkRoot, '.local', 'share', 'claude', 'versions', '2.1.322');
+    const oldReal = path.join(realVersionsDir, '2.1.322');
+    const newReal = path.join(realVersionsDir, '2.1.346');
+
+    writeExecutable(
+      oldReal,
+      `#!${process.execPath}
+const { writeFileSync, chmodSync } = require('node:fs');
+if (process.argv[2] === 'update') {
+  writeFileSync(${JSON.stringify(newReal)}, '#!/bin/sh\\necho "2.1.346"\\n', 'utf8');
+  chmodSync(${JSON.stringify(newReal)}, 0o755);
+  console.log('Updated across symlinked parent');
+}
+`
+    );
+
+    const discovery: RuntimeDiscoveryService = {
+      async discover() {
+        const candidates = [];
+        if (existsSync(newReal)) {
+          candidates.push({
+            kind: 'claude',
+            executablePath: newReal,
+            observedPath: newReal,
+            source: 'known_location' as const,
+            version: null,
+            adapter: { status: 'available' as const, reasonCode: 'claude_adapter' }
+          });
+        }
+        return {
+          observedAt: new Date().toISOString(),
+          status: 'complete',
+          candidates
+        };
+      }
+    };
+
+    const workbench = await createSideraApp({
+      dataDir: tempDir(),
+      runtimeDiscovery: discovery,
+      runtimeProbeVersion: async (execPath) => {
+        if (path.basename(execPath) === 'codex.js') return 'v1.7.0';
+        return path.basename(execPath) === '2.1.346' ? 'v2.1.346' : 'v2.1.322';
+      }
+    });
+    openApps.push(workbench);
+
+    // Register via symlinked parent path while syncDiscovered emits canonical realpath
+    const oldInstall = await workbench.modules.runtime.installations.register({
+      executablePath: oldViaLink,
+      kind: 'claude'
+    });
+    await workbench.modules.runtime.installations.setPreferred('claude', oldInstall.runtimeId);
+
+    const cfg = await workbench.modules.catalog.service.createRuntimeConfig({
+      name: 'Symlink Claude Config',
+      runtimeId: oldInstall.runtimeId,
+      authSource: 'native_current',
+      model: { providerId: 'anthropic', modelId: 'claude-sonnet-4-5' }
+    });
+
+    const updater = createHostRuntimeUpdater({
+      runtime: workbench.modules.runtime,
+      catalog: workbench.modules.catalog,
+      homeDir: realRoot,
+      env: { ...process.env, CODEX_HOME: '   ' },
+      fetch: (async (input: string | URL | Request) => {
+        if (String(input).includes('@anthropic-ai/claude-code/latest')) {
+          return jsonResponse({ version: '2.1.346' });
+        }
+        if (String(input).includes('@openai/codex/latest')) {
+          return jsonResponse({ version: '1.10.0' });
+        }
+        return new Response('missing', { status: 404 });
+      }) as typeof globalThis.fetch
+    });
+
+    try {
+      const result = await updater.applyUpdate(oldInstall.runtimeId);
+      expect(result.updated).toBe(true);
+      expect(result.updatedRuntimeId).not.toBe(oldInstall.runtimeId);
+      expect(result.currentVersion).toBe('v2.1.346');
+      expect(result.preferenceMigrated).toBe(true);
+      expect(result.migratedRuntimeConfigIds).toEqual([cfg.runtimeConfigId]);
+
+      // Empty/whitespace CODEX_HOME must fall back to <homeDir>/.codex for daemon co-update
+      const codexPrefix = path.join(sandbox, 'codex-prefix');
+      const codexPkgDir = path.join(codexPrefix, 'lib', 'node_modules', '@openai', 'codex');
+      const codexExec = path.join(codexPkgDir, 'bin', 'codex.js');
+      const codexNpm = path.join(codexPrefix, 'bin', 'npm');
+      const daemonDir = path.join(realRoot, '.codex', 'packages', 'app-server-daemon');
+      const daemonHitFile = path.join(realRoot, '.codex', 'daemon-hit.txt');
+      mkdirSync(daemonDir, { recursive: true });
+      writeJson(path.join(codexPkgDir, 'package.json'), { name: '@openai/codex', version: '1.7.0' });
+      writeExecutable(codexNpm, '#!/bin/sh\necho "+ @openai/codex@1.10.0"\n');
+      writeExecutable(
+        codexExec,
+        `#!${process.execPath}
+const { writeFileSync } = require('node:fs');
+if (process.argv[2] === 'app-server' && process.argv[3] === 'daemon') {
+  writeFileSync(${JSON.stringify(daemonHitFile)}, 'hit', 'utf8');
+  console.log('daemon synced');
+}
+`
+      );
+      const codexInst = await workbench.modules.runtime.installations.register({
+        executablePath: codexExec,
+        kind: 'codex'
+      });
+      const codexResult = await updater.applyUpdate(codexInst.runtimeId);
+      expect(existsSync(daemonHitFile)).toBe(true);
+      expect(codexResult.outputSummary).toContain('[codex daemon] 已协同更新');
+    } finally {
+      await updater.close();
+    }
   });
 });
