@@ -652,7 +652,7 @@ export class WorktreeManager {
       }
       const tailOrder = page[page.length - 1]?.queueOrder;
       if (typeof tailOrder !== 'number' || tailOrder <= afterOrder) {
-        return true;
+        return false;
       }
       afterOrder = tailOrder;
     }
@@ -1220,8 +1220,16 @@ export class WorktreeManager {
         '--force',
         canonicalCreated
       ]).catch(() => undefined);
-      if (rmFailRes === undefined || rmFailRes.code !== 0) {
-        rmSync(canonicalCreated, { recursive: true, force: true });
+      if (
+        (rmFailRes === undefined || rmFailRes.code !== 0) &&
+        pinned !== undefined &&
+        isPinnedRootStillValid(pinned)
+      ) {
+        try {
+          rmSync(canonicalCreated, { recursive: true, force: true });
+        } catch {
+          // ignore fallback cleanup error so worktree prune and original ledgerError still propagate
+        }
       }
       await runSafeGit(repoRoot, ['worktree', 'prune']).catch(() => undefined);
       throw ledgerError;

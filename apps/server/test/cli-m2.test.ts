@@ -8,8 +8,11 @@ import {
   mkdtempSync,
   readFileSync,
   realpathSync,
+  renameSync,
   rmSync,
+  statSync,
   symlinkSync,
+  unlinkSync,
   writeFileSync
 } from 'node:fs';
 import os from 'node:os';
@@ -3879,5 +3882,124 @@ describe('CLI-M2 WorktreeManager, DispatchCoordinator & Zero-Polling Coalescer',
     expect(forcedRm.archivedChatIds).toEqual([longChatId]);
     expect(existsSync(wtPath)).toBe(false);
     expect(registry.listAdditionalProjectRoots()).toEqual([]);
+  });
+
+  it('RES-R3-01: fallback rmSync only removes the pinned directory on compensation git failure and preserves any swapped directory', async () => {
+    // 1) Compensation git worktree remove --force fails (`.git` file missing inside pinned dir),
+    //    while the pinned directory identity (canonicalPath, dev, ino) is unchanged:
+    //    fallback rmSync must delete the created dir, prune git metadata, and revoke dynamic auth.
+    const sandbox1 = realpathSync(temporaryDirectory('sidera-m2-resr3-same-'));
+    const repoDir1 = initGitRepo(path.join(sandbox1, 'repo'));
+    const dataDir1 = path.join(sandbox1, 'data');
+    mkdirSync(dataDir1, { recursive: true });
+    const reg1 = new WorkspaceRootRegistry({
+      dataDir: dataDir1,
+      projectRoots: [sandbox1],
+      strictProjectRoots: false
+    });
+    const origRevoke1 = reg1.revokeManagedWorktree.bind(reg1);
+    let sawRevokeCall1 = 0;
+    let hookedTarget1 = '';
+    reg1.revokeManagedWorktree = (worktreePath: string) => {
+      origRevoke1(worktreePath);
+      sawRevokeCall1 += 1;
+      hookedTarget1 = worktreePath;
+      unlinkSync(path.join(worktreePath, '.git'));
+    };
+    const mgr1 = new WorktreeManager({
+      dataDir: dataDir1,
+      workspaceRoots: reg1,
+      chat: { service: { list: async () => [] } } as never
+    });
+    const target1 = path.join(sandbox1, 'wt-resr3-same');
+    chmodSync(dataDir1, 0o500);
+    try {
+      await expect(
+        mgr1.createWorktree({
+          caller: { mode: 'local_owner', orchestrationDepth: 0 },
+          name: 'resr3-same',
+          branch: 'feat/resr3-same',
+          targetPath: target1,
+          repo: repoDir1
+        })
+      ).rejects.toMatchObject({ statusCode: 500, code: 'worktree_ledger_write_failed' });
+    } finally {
+      chmodSync(dataDir1, 0o700);
+    }
+    expect(sawRevokeCall1).toBe(1);
+    expect(hookedTarget1).toBe(target1);
+    expect(existsSync(target1)).toBe(false);
+    expect(reg1.isManagedWorktree(target1)).toBe(false);
+    expect(reg1.listAdditionalProjectRoots()).toEqual([]);
+    expect(
+      execFileSync('git', ['worktree', 'list', '--porcelain'], { cwd: repoDir1, encoding: 'utf8' })
+        .split('\n')
+        .filter((l) => l.startsWith('worktree '))
+    ).toEqual([`worktree ${repoDir1}`]);
+
+    // 2) Before compensation git worktree remove --force runs, the path is replaced by a fresh
+    //    ordinary directory (different ino) containing `keep.txt`:
+    //    isPinnedRootStillValid(pinned) returns false, so replacement dir & `keep.txt` survive,
+    //    git worktree metadata is still pruned, and dynamic auth is still revoked.
+    const sandbox2 = realpathSync(temporaryDirectory('sidera-m2-resr3-swap-'));
+    const repoDir2 = initGitRepo(path.join(sandbox2, 'repo'));
+    const dataDir2 = path.join(sandbox2, 'data');
+    mkdirSync(dataDir2, { recursive: true });
+    const reg2 = new WorkspaceRootRegistry({
+      dataDir: dataDir2,
+      projectRoots: [sandbox2],
+      strictProjectRoots: false
+    });
+    const origRevoke2 = reg2.revokeManagedWorktree.bind(reg2);
+    const displacedDir = path.join(sandbox2, 'wt-resr3-displaced');
+    let sawRevokeCall2 = 0;
+    let originalIno = -1;
+    let replacementIno = -1;
+    reg2.revokeManagedWorktree = (worktreePath: string) => {
+      origRevoke2(worktreePath);
+      sawRevokeCall2 += 1;
+      originalIno = statSync(worktreePath).ino;
+      renameSync(worktreePath, displacedDir);
+      mkdirSync(worktreePath, { mode: 0o700 });
+      writeFileSync(path.join(worktreePath, 'keep.txt'), 'replaced-directory-must-survive\n', 'utf8');
+      replacementIno = statSync(worktreePath).ino;
+    };
+    const mgr2 = new WorktreeManager({
+      dataDir: dataDir2,
+      workspaceRoots: reg2,
+      chat: { service: { list: async () => [] } } as never
+    });
+    const target2 = path.join(sandbox2, 'wt-resr3-swap');
+    chmodSync(dataDir2, 0o500);
+    try {
+      await expect(
+        mgr2.createWorktree({
+          caller: { mode: 'local_owner', orchestrationDepth: 0 },
+          name: 'resr3-swap',
+          branch: 'feat/resr3-swap',
+          targetPath: target2,
+          repo: repoDir2
+        })
+      ).rejects.toMatchObject({ statusCode: 500, code: 'worktree_ledger_write_failed' });
+    } finally {
+      chmodSync(dataDir2, 0o700);
+    }
+    expect(sawRevokeCall2).toBe(1);
+    expect(originalIno).toBeGreaterThan(0);
+    expect(replacementIno).toBeGreaterThan(0);
+    expect(replacementIno).not.toBe(originalIno);
+    expect(existsSync(displacedDir)).toBe(true);
+    expect(existsSync(target2)).toBe(true);
+    expect(statSync(target2).ino).toBe(replacementIno);
+    expect(readFileSync(path.join(target2, 'keep.txt'), 'utf8')).toBe(
+      'replaced-directory-must-survive\n'
+    );
+    expect(reg2.isManagedWorktree(target2)).toBe(false);
+    expect(reg2.listAdditionalProjectRoots()).toEqual([]);
+    expect(
+      execFileSync('git', ['worktree', 'list', '--porcelain'], { cwd: repoDir2, encoding: 'utf8' })
+        .split('\n')
+        .filter((l) => l.startsWith('worktree '))
+    ).toEqual([`worktree ${repoDir2}`]);
   });
 });
