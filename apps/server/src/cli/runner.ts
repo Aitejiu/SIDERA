@@ -3,6 +3,25 @@ import path from 'node:path';
 
 import { resolveDataDir } from '../config.js';
 import { CliClientError, createCliHttpClient, resolveCliConnection } from './client.js';
+import {
+  getDaemonStatus,
+  installDaemon,
+  readDaemonLogs,
+  restartDaemon,
+  startDaemon,
+  stopDaemon,
+  uninstallDaemon,
+  validateDaemonHost,
+  validateDaemonLabel,
+  validateDaemonLogLines,
+  validateDaemonLogStream,
+  validateDaemonMode,
+  validateDaemonPort,
+  validateDaemonTimeoutSec,
+  type DaemonCommandRunner,
+  type DaemonRuntimeContext
+} from './daemon.js';
+import { isLoopbackHttpUrl } from './endpoint.js';
 import { parseCliArgs } from './parser.js';
 import { getBuiltinSkillGuide, listBuiltinSkillGuides } from './skills-guides.js';
 import { findCommandSpec, renderHelpText } from './specs.js';
@@ -17,6 +36,10 @@ export interface CliIoOptions {
   readonly env?: NodeJS.ProcessEnv;
   readonly cwd?: string;
   readonly fetch?: typeof fetch;
+  readonly platform?: NodeJS.Platform;
+  readonly homeDir?: string;
+  readonly uid?: number;
+  readonly daemonCommandRunner?: DaemonCommandRunner;
 }
 
 function parseOptionalInt(
@@ -260,17 +283,192 @@ export async function runSideraCli(
   const dataDir =
     parsed.global.dataDir !== undefined
       ? path.resolve(cwd, parsed.global.dataDir)
-      : resolveDataDir(env);
+      : resolveDataDir(env, {
+          ...(io.platform === undefined ? {} : { platform: io.platform }),
+          ...(io.homeDir === undefined ? {} : { homeDirectory: io.homeDir })
+        });
   let exitCode = 1;
 
   try {
+    const { command, positionals, flags, global } = parsed;
+
+    if (command.startsWith('daemon ')) {
+      if (positionals.length > 0) {
+        throw new CliClientError(
+          'cli_usage_error',
+          `Command '${command}' does not accept positional arguments.`,
+          2
+        );
+      }
+      if (global.baseUrl !== undefined && !isLoopbackHttpUrl(global.baseUrl)) {
+        throw new CliClientError(
+          'cli_loopback_required',
+          `Refusing non-loopback SIDERA baseUrl '${global.baseUrl}'.`
+        );
+      }
+      const daemonCtx: DaemonRuntimeContext = {
+        dataDir,
+        ...(global.baseUrl === undefined ? {} : { baseUrlOverride: global.baseUrl }),
+        cwd,
+        env,
+        ...(io.platform === undefined ? {} : { platform: io.platform }),
+        ...(io.homeDir === undefined ? {} : { homeDir: io.homeDir }),
+        ...(io.uid === undefined ? {} : { uid: io.uid }),
+        ...(io.fetch === undefined ? {} : { fetch: io.fetch }),
+        ...(io.daemonCommandRunner === undefined ? {} : { commandRunner: io.daemonCommandRunner })
+      };
+
+      const label =
+        typeof flags['--label'] === 'string' ? validateDaemonLabel(flags['--label']) : undefined;
+      const serviceDir =
+        typeof flags['--service-dir'] === 'string' ? flags['--service-dir'] : undefined;
+      const host =
+        typeof flags['--host'] === 'string' ? validateDaemonHost(flags['--host']) : undefined;
+      const port =
+        flags['--port'] !== undefined
+          ? validateDaemonPort(parseOptionalInt(flags['--port'], '--port'))
+          : undefined;
+      const timeoutSec =
+        flags['--timeout'] !== undefined
+          ? validateDaemonTimeoutSec(parseOptionalNumber(flags['--timeout'], '--timeout'))
+          : undefined;
+      const mode =
+        typeof flags['--mode'] === 'string' ? validateDaemonMode(flags['--mode']) : undefined;
+
+      let daemonData: unknown;
+      let daemonHumanOutput: (() => string) | undefined;
+
+      switch (command) {
+        case 'daemon status': {
+          const status = await getDaemonStatus(daemonCtx, {
+            ...(label === undefined ? {} : { label }),
+            ...(serviceDir === undefined ? {} : { serviceDir })
+          });
+          daemonData = status;
+          daemonHumanOutput = () =>
+            [
+              `SIDERA daemon: ${status.running ? `running (${status.mode}${status.pid !== null ? `, pid=${status.pid}` : ''})` : 'stopped'}`,
+              `URL: ${status.url ?? 'none'}`,
+              `Supervisor: ${status.supervisor} (installed=${status.installed}, loaded=${status.loaded}, managed=${status.managed})`,
+              `Descriptor: ${status.serviceFilePath}`,
+              `Data dir: ${status.dataDir}`,
+              `Logs: ${status.logsDir}`
+            ].join('\n');
+          break;
+        }
+        case 'daemon install': {
+          const noStart = parseOptionalBoolean(flags['--no-start'], '--no-start') === true;
+          const installed = await installDaemon(daemonCtx, {
+            ...(label === undefined ? {} : { label }),
+            ...(serviceDir === undefined ? {} : { serviceDir }),
+            ...(host === undefined ? {} : { host }),
+            ...(port === undefined ? {} : { port }),
+            start: !noStart
+          });
+          daemonData = installed;
+          daemonHumanOutput = () =>
+            `Installed SIDERA ${installed.supervisor} daemon '${installed.label}' at ${installed.serviceFilePath} (${installed.host}:${installed.port}, started=${installed.started}).`;
+          break;
+        }
+        case 'daemon uninstall': {
+          const uninstalled = await uninstallDaemon(daemonCtx, {
+            ...(label === undefined ? {} : { label }),
+            ...(serviceDir === undefined ? {} : { serviceDir })
+          });
+          daemonData = uninstalled;
+          daemonHumanOutput = () =>
+            uninstalled.removed
+              ? `Uninstalled SIDERA ${uninstalled.supervisor} daemon '${uninstalled.label}' (${uninstalled.serviceFilePath}).`
+              : `SIDERA daemon '${uninstalled.label}' was not installed (${uninstalled.serviceFilePath}).`;
+          break;
+        }
+        case 'daemon start': {
+          const started = await startDaemon(daemonCtx, {
+            ...(label === undefined ? {} : { label }),
+            ...(serviceDir === undefined ? {} : { serviceDir }),
+            ...(host === undefined ? {} : { host }),
+            ...(port === undefined ? {} : { port }),
+            ...(mode === undefined ? {} : { mode }),
+            ...(timeoutSec === undefined ? {} : { timeoutSec })
+          });
+          daemonData = started;
+          daemonHumanOutput = () =>
+            started.alreadyRunning
+              ? `SIDERA daemon already running (${started.mode}, pid=${started.pid ?? 'unknown'}, url=${started.url ?? 'unknown'}).`
+              : `Started SIDERA daemon (${started.mode}, pid=${started.pid ?? 'managed'}, url=${started.url ?? 'pending'}).`;
+          break;
+        }
+        case 'daemon stop': {
+          const stopped = await stopDaemon(daemonCtx, {
+            ...(label === undefined ? {} : { label }),
+            ...(serviceDir === undefined ? {} : { serviceDir }),
+            ...(timeoutSec === undefined ? {} : { timeoutSec })
+          });
+          daemonData = stopped;
+          daemonHumanOutput = () =>
+            stopped.alreadyStopped
+              ? `SIDERA daemon is already stopped${stopped.foreignPidIgnored !== null ? ` (preserved unrelated PID ${stopped.foreignPidIgnored})` : ''}.`
+              : `Stopped SIDERA daemon (${stopped.mode}, pid=${stopped.pid ?? 'unknown'}).`;
+          break;
+        }
+        case 'daemon restart': {
+          const restarted = await restartDaemon(daemonCtx, {
+            ...(label === undefined ? {} : { label }),
+            ...(serviceDir === undefined ? {} : { serviceDir }),
+            ...(host === undefined ? {} : { host }),
+            ...(port === undefined ? {} : { port }),
+            ...(mode === undefined ? {} : { mode }),
+            ...(timeoutSec === undefined ? {} : { timeoutSec })
+          });
+          daemonData = restarted;
+          daemonHumanOutput = () =>
+            `Restarted SIDERA daemon (${restarted.mode}, pid=${restarted.pid ?? 'managed'}, url=${restarted.url ?? 'pending'}).`;
+          break;
+        }
+        case 'daemon logs': {
+          const lines =
+            flags['--lines'] !== undefined
+              ? validateDaemonLogLines(parseOptionalInt(flags['--lines'], '--lines'))
+              : undefined;
+          const stream =
+            typeof flags['--stream'] === 'string'
+              ? validateDaemonLogStream(flags['--stream'])
+              : undefined;
+          const logs = await readDaemonLogs(daemonCtx, {
+            ...(lines === undefined ? {} : { lines }),
+            ...(stream === undefined ? {} : { stream })
+          });
+          daemonData = logs;
+          daemonHumanOutput = () =>
+            logs.entries.length === 0
+              ? `(no daemon log entries under ${logs.logsDir})`
+              : logs.entries
+                  .map((entry) =>
+                    logs.stream === 'both' ? `[${entry.stream}] ${entry.text}` : entry.text
+                  )
+                  .join('\n');
+          break;
+        }
+        default: {
+          throw new CliClientError('cli_usage_error', `Unsupported command '${command}'.`, 2);
+        }
+      }
+
+      printSuccess(
+        global.json,
+        daemonData,
+        daemonHumanOutput ?? (() => JSON.stringify(daemonData, null, 2)),
+        stdout
+      );
+      return 0;
+    }
+
     const connection = resolveCliConnection({
       dataDir,
       ...(parsed.global.baseUrl === undefined ? {} : { baseUrl: parsed.global.baseUrl }),
       env
     });
     const client = createCliHttpClient(connection, io.fetch ?? fetch);
-    const { command, positionals, flags, global } = parsed;
 
     let data: unknown;
     let humanOutput: (() => string) | undefined;

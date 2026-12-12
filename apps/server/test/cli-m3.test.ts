@@ -1,0 +1,855 @@
+import { spawn } from 'node:child_process';
+import {
+  appendFileSync,
+  chmodSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync
+} from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+import { afterEach, describe, expect, it } from 'vitest';
+
+import {
+  buildDescriptorEnv,
+  getDaemonStatus,
+  installDaemon,
+  readDaemonLogs,
+  redactDaemonSecrets,
+  renderLaunchdPlist,
+  renderSystemdUnit,
+  restartDaemon,
+  startDaemon,
+  stopDaemon,
+  uninstallDaemon,
+  type DaemonCommandResult,
+  type DaemonCommandRunner
+} from '../src/cli/daemon.js';
+import { readRuntimeEndpoint } from '../src/cli/endpoint.js';
+import { parseCliArgs } from '../src/cli/parser.js';
+import { runSideraCli } from '../src/cli/runner.js';
+import { buildAgentContextPayload, CLI_COMMAND_SPECS } from '../src/cli/specs.js';
+
+const tempDirs: string[] = [];
+const spawnedPids: number[] = [];
+const serverDistMain = fileURLToPath(new URL('../dist/main.js', import.meta.url));
+
+function temporaryDirectory(prefix = 'sidera-cli-m3-'): string {
+  const dir = mkdtempSync(path.join(os.tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+function trackPid(pid: number | null | undefined): void {
+  if (typeof pid === 'number' && Number.isInteger(pid) && pid > 1) {
+    spawnedPids.push(pid);
+  }
+}
+
+function isPidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException)?.code === 'EPERM';
+  }
+}
+
+async function execCli(
+  argv: readonly string[],
+  options: {
+    readonly env?: NodeJS.ProcessEnv;
+    readonly cwd?: string;
+    readonly platform?: NodeJS.Platform;
+    readonly homeDir?: string;
+    readonly uid?: number;
+    readonly fetch?: typeof fetch;
+    readonly daemonCommandRunner?: DaemonCommandRunner;
+  } = {}
+): Promise<{ readonly code: number; readonly stdout: string; readonly stderr: string }> {
+  let stdout = '';
+  let stderr = '';
+  const code = await runSideraCli(argv, {
+    stdout: (chunk) => {
+      stdout += chunk;
+    },
+    stderr: (chunk) => {
+      stderr += chunk;
+    },
+    ...(options.env === undefined ? {} : { env: options.env }),
+    ...(options.cwd === undefined ? {} : { cwd: options.cwd }),
+    ...(options.platform === undefined ? {} : { platform: options.platform }),
+    ...(options.homeDir === undefined ? {} : { homeDir: options.homeDir }),
+    ...(options.uid === undefined ? {} : { uid: options.uid }),
+    ...(options.fetch === undefined ? {} : { fetch: options.fetch }),
+    ...(options.daemonCommandRunner === undefined
+      ? {}
+      : { daemonCommandRunner: options.daemonCommandRunner })
+  });
+  return { code, stdout, stderr };
+}
+
+function parseJsonStream(text: string): Record<string, unknown> {
+  return JSON.parse(text.trim()) as Record<string, unknown>;
+}
+
+afterEach(async () => {
+  while (spawnedPids.length > 0) {
+    const pid = spawnedPids.pop()!;
+    if (!isPidAlive(pid)) continue;
+    try {
+      process.kill(pid, 'SIGTERM');
+    } catch {
+      continue;
+    }
+    const deadline = Date.now() + 3000;
+    while (isPidAlive(pid) && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 40));
+    }
+    if (isPidAlive(pid)) {
+      try {
+        process.kill(pid, 'SIGKILL');
+      } catch {
+        // Ignore cleanup failure.
+      }
+    }
+  }
+  while (tempDirs.length > 0) {
+    rmSync(tempDirs.pop()!, { recursive: true, force: true });
+  }
+});
+
+describe('CLI-M3 Daemon Lifecycle, Descriptor Hardening & Safe Process Control', () => {
+  it('registers all 7 daemon commands in CLI_COMMAND_SPECS, agent-context, and sidera-cli guide with strict usage validation', async () => {
+    const daemonSpecs = CLI_COMMAND_SPECS.filter((s) => s.command.startsWith('daemon '));
+    expect(daemonSpecs.map((s) => s.command)).toEqual([
+      'daemon status',
+      'daemon install',
+      'daemon uninstall',
+      'daemon start',
+      'daemon stop',
+      'daemon restart',
+      'daemon logs'
+    ]);
+
+    const readOnly = new Set(['daemon status', 'daemon logs']);
+    for (const spec of daemonSpecs) {
+      expect(spec.mutating).toBe(!readOnly.has(spec.command));
+      expect(spec.planAllowed).toBe(readOnly.has(spec.command));
+    }
+
+    const agentCtx = buildAgentContextPayload({
+      caller: { mode: 'agent_session', permissionMode: 'plan', orchestrationDepth: 0 },
+      baseUrl: 'http://127.0.0.1:4519'
+    });
+    const ctxCommands = agentCtx.commands as Array<{
+      readonly path: string;
+      readonly mutating: boolean;
+      readonly planAllowed: boolean;
+      readonly allowed: boolean;
+    }>;
+    const ctxMap = new Map(ctxCommands.map((c) => [c.path, c]));
+    expect(ctxMap.get('daemon status')?.allowed).toBe(true);
+    expect(ctxMap.get('daemon logs')?.allowed).toBe(true);
+    for (const mutCmd of [
+      'daemon install',
+      'daemon uninstall',
+      'daemon start',
+      'daemon stop',
+      'daemon restart'
+    ]) {
+      expect(ctxMap.get(mutCmd)?.mutating).toBe(true);
+      expect(ctxMap.get(mutCmd)?.planAllowed).toBe(false);
+      expect(ctxMap.get(mutCmd)?.allowed).toBe(false);
+    }
+
+    const skillsRes = await execCli(['skills', 'get', 'sidera-cli', '--json']);
+    expect(skillsRes.code).toBe(0);
+    const guideData = parseJsonStream(skillsRes.stdout).data as { content: string };
+    expect(guideData.content).toContain('sidera daemon status');
+    expect(guideData.content).toContain('sidera daemon logs');
+    expect(guideData.content).toContain('daemon_owner_only');
+
+    const helpRes = await execCli(['daemon', '--help', '--json']);
+    expect(helpRes.code).toBe(0);
+    expect(parseJsonStream(helpRes.stdout).data).toMatchObject({
+      topic: 'daemon',
+      help: expect.stringContaining('daemon install')
+    });
+
+    const root = temporaryDirectory('sidera-m3-usage-');
+    const cleanEnv: NodeJS.ProcessEnv = { PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: root };
+    const invalidInvocations: Array<readonly string[]> = [
+      ['daemon', 'install', '--label', '../bad', '--json'],
+      ['daemon', 'install', '--label', 'nodots', '--json'],
+      ['daemon', 'install', '--label', `com.${'a'.repeat(130)}`, '--json'],
+      ['daemon', 'install', '--host', '0.0.0.0', '--json'],
+      ['daemon', 'start', '--host', 'evil.example', '--json'],
+      ['daemon', 'start', '--port', '70000', '--json'],
+      ['daemon', 'start', '--port', '-1', '--json'],
+      ['daemon', 'start', '--mode', 'forked', '--json'],
+      ['daemon', 'start', '--timeout', '0', '--json'],
+      ['daemon', 'logs', '--lines', '0', '--json'],
+      ['daemon', 'logs', '--lines', '2001', '--json'],
+      ['daemon', 'logs', '--lines', '1.5', '--json'],
+      ['daemon', 'logs', '--stream', 'all', '--json'],
+      ['daemon', 'status', 'unexpected-arg', '--json']
+    ];
+    for (const argv of invalidInvocations) {
+      const parsed = parseCliArgs(argv);
+      expect(parsed).toBeDefined();
+      const res = await execCli([...argv, '--data-dir', root], { env: cleanEnv });
+      expect(res.code, `Expected exit 2 for ${argv.join(' ')}: ${res.stderr}`).toBe(2);
+      const err = parseJsonStream(res.stderr).error as { code: string };
+      expect(err.code).toBe('cli_usage_error');
+    }
+  });
+
+  it('blocks daemon install/uninstall/start/stop/restart with daemon_owner_only (403 / exit 1) in managed agent sessions while allowing read-only status & logs without leaking secrets', async () => {
+    const sandbox = temporaryDirectory('sidera-m3-guard-');
+    const dataDir = path.join(sandbox, 'data');
+    const svcDir = path.join(sandbox, 'LaunchAgents');
+    const logsDir = path.join(dataDir, 'logs');
+    mkdirSync(logsDir, { recursive: true, mode: 0o700 });
+    writeFileSync(
+      path.join(logsDir, 'daemon.out.log'),
+      [
+        'booted with caller SIDERA_CALLER_TOKEN=agent-secret-token-xyz',
+        'request header x-sidera-cli-token: my-cli-secret-token',
+        'proxy url http://alice:superpass123@127.0.0.1:7897 ready'
+      ].join('\n') + '\n',
+      { mode: 0o600 }
+    );
+
+    const mockCalls: Array<{ cmd: string; args: readonly string[] }> = [];
+    const runner: DaemonCommandRunner = async (cmd, args) => {
+      mockCalls.push({ cmd, args });
+      return { code: 0, stdout: '', stderr: '' };
+    };
+
+    const agentEnvs: Array<Record<string, string>> = [
+      { PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: sandbox, SIDERA_CALLER_TOKEN: 'tok-agent-1' },
+      { PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: sandbox, SIDERA_EXECUTION_ID: 'exec-123' },
+      { PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: sandbox, SIDERA_DISPATCH_ID: 'dsp_abc' },
+      { PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: sandbox, SIDERA_SHARED_CALLER_DIR: path.join(sandbox, 'leases') }
+    ];
+
+    for (const agentEnv of agentEnvs) {
+      for (const mutCmd of ['install', 'uninstall', 'start', 'stop', 'restart']) {
+        const res = await execCli(
+          ['daemon', mutCmd, '--data-dir', dataDir, '--service-dir', svcDir, '--json'],
+          {
+            env: agentEnv,
+            homeDir: sandbox,
+            platform: 'darwin',
+            daemonCommandRunner: runner
+          }
+        );
+        expect(res.code).toBe(1);
+        const body = parseJsonStream(res.stderr);
+        expect(body).toMatchObject({
+          ok: false,
+          error: {
+            code: 'daemon_owner_only',
+            httpStatus: 403
+          }
+        });
+      }
+    }
+    expect(mockCalls).toEqual([]);
+    expect(existsSync(svcDir)).toBe(false);
+
+    // Read-only status & logs remain allowed under agent session and redact all secrets.
+    const statusRes = await execCli(
+      ['daemon', 'status', '--data-dir', dataDir, '--service-dir', svcDir, '--json'],
+      {
+        env: agentEnvs[0],
+        homeDir: sandbox,
+        platform: 'darwin',
+        daemonCommandRunner: runner
+      }
+    );
+    expect(statusRes.code).toBe(0);
+    expect(statusRes.stdout).not.toContain('agent-secret-token');
+    expect(statusRes.stdout).not.toContain('tok-agent-1');
+    expect(parseJsonStream(statusRes.stdout)).toMatchObject({
+      ok: true,
+      data: { running: false, mode: 'stopped', installed: false }
+    });
+
+    const logsRes = await execCli(
+      ['daemon', 'logs', '--data-dir', dataDir, '--lines', '20', '--stream', 'stdout', '--json'],
+      {
+        env: agentEnvs[0],
+        homeDir: sandbox,
+        platform: 'darwin'
+      }
+    );
+    expect(logsRes.code).toBe(0);
+    expect(logsRes.stdout).not.toContain('agent-secret-token-xyz');
+    expect(logsRes.stdout).not.toContain('my-cli-secret-token');
+    expect(logsRes.stdout).not.toContain('superpass123');
+    expect(logsRes.stdout).not.toContain('alice:');
+    expect(logsRes.stdout).toContain('[REDACTED]');
+  });
+
+  it('escapes XML and systemd specifiers safely, handles spaces in paths, strips non-loopback or credentialed proxy URLs, and omits host API keys', () => {
+    const sandbox = temporaryDirectory('sidera-m3-render-');
+    const spacedDataDir = path.join(sandbox, 'Application Support', 'SIDERA & "Core" <1> \'x\' %h');
+    const logsDir = path.join(spacedDataDir, 'logs');
+    const descEnv = buildDescriptorEnv({
+      dataDir: spacedDataDir,
+      host: '127.0.0.1',
+      port: 4519,
+      homeDir: sandbox,
+      env: {
+        PATH: '/usr/local/bin:/usr/bin',
+        OPENAI_API_KEY: 'sk-should-never-enter-descriptor-123456',
+        SIDERA_CALLER_TOKEN: 'caller-tok-should-never-enter',
+        HTTP_PROXY: 'http://alice:topsecret@127.0.0.1:7897',
+        HTTPS_PROXY: 'http://127.0.0.1:7897',
+        ALL_PROXY: 'http://proxy.remote.example:8080',
+        NO_PROXY: 'localhost,127.0.0.1'
+      }
+    });
+
+    expect(descEnv.OPENAI_API_KEY).toBeUndefined();
+    expect(descEnv.SIDERA_CALLER_TOKEN).toBeUndefined();
+    expect(descEnv.HTTP_PROXY).toBeUndefined();
+    expect(descEnv.ALL_PROXY).toBeUndefined();
+    expect(descEnv.HTTPS_PROXY).toBe('http://127.0.0.1:7897');
+    expect(descEnv.NO_PROXY).toBe('localhost,127.0.0.1');
+
+    const plist = renderLaunchdPlist({
+      label: 'com.sidera.test-daemon',
+      programArguments: ['/usr/bin/node', serverDistMain, 'serve', '--data-dir', spacedDataDir],
+      env: descEnv,
+      workingDirectory: sandbox,
+      stdoutLogPath: path.join(logsDir, 'daemon.out.log'),
+      stderrLogPath: path.join(logsDir, 'daemon.err.log')
+    });
+    expect(plist).toContain('<key>SideraManaged</key>');
+    expect(plist).toContain('&amp;');
+    expect(plist).toContain('&lt;1&gt;');
+    expect(plist).toContain('&quot;Core&quot;');
+    expect(plist).toContain('&apos;x&apos;');
+    expect(plist).not.toContain('alice');
+    expect(plist).not.toContain('topsecret');
+    expect(plist).not.toContain('sk-should-never-enter-descriptor');
+    expect(plist).not.toContain('proxy.remote.example');
+    expect(plist).toContain('http://127.0.0.1:7897');
+
+    const unit = renderSystemdUnit({
+      label: 'com.sidera.test-daemon',
+      programArguments: ['/usr/bin/node', '/opt/sidera dir/main.js', 'serve', '--data-dir', spacedDataDir],
+      env: descEnv,
+      workingDirectory: sandbox,
+      stdoutLogPath: path.join(logsDir, 'daemon.out.log'),
+      stderrLogPath: path.join(logsDir, 'daemon.err.log')
+    });
+    expect(unit).toContain('# Managed by SIDERA');
+    expect(unit).toContain('%%h');
+    expect(unit).toContain('"/opt/sidera dir/main.js"');
+    expect(unit).toContain('Environment="SIDERA_DATA_DIR=');
+    expect(unit).not.toContain('topsecret');
+    expect(unit).not.toContain('OPENAI_API_KEY');
+
+    const redacted = redactDaemonSecrets(
+      'Authorization: Bearer my-bearer-token-99 http://bob:pw99@localhost:8080 tok=abc123def',
+      ['abc123def']
+    );
+    expect(redacted).not.toContain('my-bearer-token-99');
+    expect(redacted).not.toContain('pw99');
+    expect(redacted).not.toContain('bob:');
+    expect(redacted).not.toContain('abc123def');
+    expect(redacted).toContain('[REDACTED]');
+  });
+
+  it('refuses symlinks for serviceDir, descriptor target, logs dir, and log files with 403 daemon_symlink_refused', async () => {
+    const sandbox = realpathSync(temporaryDirectory('sidera-m3-sym-'));
+    const dataDir = path.join(sandbox, 'data');
+    const cleanEnv = { PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: sandbox };
+    const noopRunner: DaemonCommandRunner = async () => ({ code: 0, stdout: '', stderr: '' });
+
+    // 1) Symlinked service directory
+    const realTargetDir = path.join(sandbox, 'real-dir');
+    const symServiceDir = path.join(sandbox, 'sym-services');
+    mkdirSync(realTargetDir, { recursive: true });
+    symlinkSync(realTargetDir, symServiceDir);
+    await expect(
+      installDaemon(
+        { dataDir, homeDir: sandbox, env: cleanEnv, platform: 'darwin', uid: 501, commandRunner: noopRunner },
+        { serviceDir: symServiceDir, host: '127.0.0.1', port: 0, start: false }
+      )
+    ).rejects.toMatchObject({ statusCode: 403, code: 'daemon_symlink_refused' });
+
+    // 2) Symlinked plist file inside regular service directory
+    const regularSvcDir = path.join(sandbox, 'LaunchAgents');
+    mkdirSync(regularSvcDir, { recursive: true });
+    const decoyPlist = path.join(sandbox, 'decoy.plist');
+    writeFileSync(decoyPlist, 'decoy', 'utf8');
+    const plistSymPath = path.join(regularSvcDir, 'com.sidera.daemon.plist');
+    symlinkSync(decoyPlist, plistSymPath);
+    await expect(
+      installDaemon(
+        { dataDir, homeDir: sandbox, env: cleanEnv, platform: 'darwin', uid: 501, commandRunner: noopRunner },
+        { serviceDir: regularSvcDir, host: '127.0.0.1', port: 0, start: false }
+      )
+    ).rejects.toMatchObject({ statusCode: 403, code: 'daemon_symlink_refused' });
+    await expect(
+      uninstallDaemon(
+        { dataDir, homeDir: sandbox, env: cleanEnv, platform: 'darwin', uid: 501, commandRunner: noopRunner },
+        { serviceDir: regularSvcDir }
+      )
+    ).rejects.toMatchObject({ statusCode: 403, code: 'daemon_symlink_refused' });
+    expect(readFileSync(decoyPlist, 'utf8')).toBe('decoy');
+    expect(existsSync(dataDir)).toBe(false);
+
+    // 3) Symlinked daemon.out.log rejected on detached start and logs read
+    const symLogDataDir = path.join(sandbox, 'data-log-sym');
+    const logsDir = path.join(symLogDataDir, 'logs');
+    mkdirSync(logsDir, { recursive: true, mode: 0o700 });
+    const decoyLog = path.join(sandbox, 'decoy.log');
+    writeFileSync(decoyLog, 'keep\n', 'utf8');
+    symlinkSync(decoyLog, path.join(logsDir, 'daemon.out.log'));
+    await expect(
+      startDaemon(
+        { dataDir: symLogDataDir, homeDir: sandbox, env: cleanEnv, platform: 'darwin' },
+        { mode: 'detached', host: '127.0.0.1', port: 0 }
+      )
+    ).rejects.toMatchObject({ statusCode: 403, code: 'daemon_symlink_refused' });
+    await expect(
+      readDaemonLogs({ dataDir: symLogDataDir, homeDir: sandbox, env: cleanEnv, platform: 'darwin' }, { stream: 'stdout' })
+    ).rejects.toMatchObject({ statusCode: 403, code: 'daemon_symlink_refused' });
+    expect(readFileSync(decoyLog, 'utf8')).toBe('keep\n');
+  });
+
+  it('exercises mock launchd (macOS) and systemd --user (Linux) install, status, start, restart, and uninstall without touching host LaunchAgents or systemd', async () => {
+    // A) macOS launchd supervisor flow
+    const macBox = realpathSync(temporaryDirectory('sidera-m3-launchd-'));
+    const macDataDir = path.join(macBox, 'Application Support', 'SIDERA');
+    const macSvcDir = path.join(macBox, 'LaunchAgents');
+    const macEnv = { PATH: '/usr/local/bin:/usr/bin', HOME: macBox };
+    let launchdLoaded = false;
+    const launchdCalls: Array<{ cmd: string; args: readonly string[] }> = [];
+    const launchdRunner: DaemonCommandRunner = async (cmd, args): Promise<DaemonCommandResult> => {
+      launchdCalls.push({ cmd, args });
+      if (cmd !== 'launchctl') return { code: 1, stdout: '', stderr: 'unexpected command' };
+      const sub = args[0];
+      if (sub === 'print') {
+        return launchdLoaded
+          ? { code: 0, stdout: 'state = running\npid = 43210\n', stderr: '' }
+          : { code: 113, stdout: '', stderr: 'Could not find service' };
+      }
+      if (sub === 'enable') return { code: 0, stdout: '', stderr: '' };
+      if (sub === 'bootstrap') {
+        launchdLoaded = true;
+        return { code: 0, stdout: '', stderr: '' };
+      }
+      if (sub === 'kickstart') return { code: 0, stdout: '', stderr: '' };
+      if (sub === 'bootout') {
+        if (!launchdLoaded) return { code: 3, stdout: '', stderr: 'No such process' };
+        launchdLoaded = false;
+        return { code: 0, stdout: '', stderr: '' };
+      }
+      return { code: 0, stdout: '', stderr: '' };
+    };
+
+    const macInstall = await installDaemon(
+      { dataDir: macDataDir, homeDir: macBox, env: macEnv, platform: 'darwin', uid: 501, commandRunner: launchdRunner },
+      { serviceDir: macSvcDir, port: 0, host: '127.0.0.1', start: true }
+    );
+    expect(macInstall.supervisor).toBe('launchd');
+    expect(macInstall.started).toBe(true);
+    expect(existsSync(macInstall.serviceFilePath)).toBe(true);
+    expect(statSync(macInstall.serviceFilePath).mode & 0o777).toBe(0o644);
+    expect(statSync(path.join(macDataDir, 'logs')).mode & 0o777).toBe(0o700);
+    expect(statSync(macInstall.stdoutLogPath).mode & 0o777).toBe(0o600);
+    expect(launchdCalls.some((c) => c.args[0] === 'bootstrap')).toBe(true);
+
+    const macRestart = await restartDaemon(
+      { dataDir: macDataDir, homeDir: macBox, env: macEnv, platform: 'darwin', uid: 501, commandRunner: launchdRunner },
+      { serviceDir: macSvcDir, mode: 'auto' }
+    );
+    expect(macRestart.mode).toBe('supervisor');
+    expect(launchdCalls.some((c) => c.args[0] === 'kickstart' && c.args[1] === '-k')).toBe(true);
+
+    const macUninstall = await uninstallDaemon(
+      { dataDir: macDataDir, homeDir: macBox, env: macEnv, platform: 'darwin', uid: 501, commandRunner: launchdRunner },
+      { serviceDir: macSvcDir }
+    );
+    expect(macUninstall.removed).toBe(true);
+    expect(existsSync(macInstall.serviceFilePath)).toBe(false);
+    expect(launchdLoaded).toBe(false);
+    const macUninstallAgain = await uninstallDaemon(
+      { dataDir: macDataDir, homeDir: macBox, env: macEnv, platform: 'darwin', uid: 501, commandRunner: launchdRunner },
+      { serviceDir: macSvcDir }
+    );
+    expect(macUninstallAgain.alreadyUninstalled).toBe(true);
+
+    // B) Linux systemd --user supervisor flow
+    const linuxBox = realpathSync(temporaryDirectory('sidera-m3-systemd-'));
+    const linuxDataDir = path.join(linuxBox, 'data');
+    const linuxSvcDir = path.join(linuxBox, 'systemd-user');
+    const linuxEnv = { PATH: '/usr/bin:/bin', HOME: linuxBox };
+    let systemdActive = false;
+    const systemdCalls: Array<{ cmd: string; args: readonly string[] }> = [];
+    const systemdRunner: DaemonCommandRunner = async (cmd, args): Promise<DaemonCommandResult> => {
+      systemdCalls.push({ cmd, args });
+      if (cmd !== 'systemctl') return { code: 1, stdout: '', stderr: 'unexpected command' };
+      const joined = args.join(' ');
+      if (joined.includes('enable --now') || joined.includes(' start ') || joined.includes(' restart ')) {
+        systemdActive = true;
+      } else if (joined.includes('disable --now') || joined.includes(' stop ')) {
+        systemdActive = false;
+      } else if (joined.includes('is-active')) {
+        return { code: systemdActive ? 0 : 3, stdout: systemdActive ? 'active\n' : 'inactive\n', stderr: '' };
+      } else if (joined.includes('MainPID')) {
+        return { code: 0, stdout: systemdActive ? '54321\n' : '0\n', stderr: '' };
+      }
+      return { code: 0, stdout: '', stderr: '' };
+    };
+
+    const linuxInstall = await installDaemon(
+      { dataDir: linuxDataDir, homeDir: linuxBox, env: linuxEnv, platform: 'linux', commandRunner: systemdRunner },
+      { serviceDir: linuxSvcDir, host: '127.0.0.1', port: 4519, start: true }
+    );
+    expect(linuxInstall.supervisor).toBe('systemd');
+    expect(existsSync(linuxInstall.serviceFilePath)).toBe(true);
+    expect(systemdCalls.some((c) => c.args.includes('daemon-reload'))).toBe(true);
+    expect(systemdCalls.some((c) => c.args.includes('--now'))).toBe(true);
+
+    const linuxStatus = await getDaemonStatus({
+      dataDir: linuxDataDir,
+      homeDir: linuxBox,
+      env: linuxEnv,
+      platform: 'linux',
+      commandRunner: systemdRunner
+    }, { serviceDir: linuxSvcDir });
+    expect(linuxStatus.installed).toBe(true);
+    expect(linuxStatus.loaded).toBe(true);
+    expect(linuxStatus.managed).toBe(true);
+    expect(linuxStatus.mode).toBe('supervisor');
+
+    const linuxUninstall = await uninstallDaemon(
+      { dataDir: linuxDataDir, homeDir: linuxBox, env: linuxEnv, platform: 'linux', commandRunner: systemdRunner },
+      { serviceDir: linuxSvcDir }
+    );
+    expect(linuxUninstall.removed).toBe(true);
+    expect(existsSync(linuxInstall.serviceFilePath)).toBe(false);
+    expect(systemdActive).toBe(false);
+
+    // C) Unsupported platform rejects supervisor actions explicitly
+    await expect(
+      installDaemon(
+        { dataDir: linuxDataDir, homeDir: linuxBox, env: linuxEnv, platform: 'win32', commandRunner: systemdRunner },
+        { serviceDir: linuxSvcDir, start: false }
+      )
+    ).rejects.toMatchObject({ code: 'daemon_supervisor_unsupported' });
+  });
+
+  it('runs full detached daemon lifecycle (start -> status -> logs -> restart -> stop), guards against foreign PID recycling, caps tail reads, and surfaces startup failures fast', async () => {
+    const sandbox = realpathSync(temporaryDirectory('sidera-m3-detached-'));
+    const dataDir = path.join(sandbox, 'data dir');
+    const svcDir = path.join(sandbox, 'empty-services');
+    const ownerEnv: NodeJS.ProcessEnv = {
+      PATH: process.env.PATH ?? '/usr/bin:/bin',
+      HOME: sandbox,
+      HTTP_PROXY: 'http://user:pw-hidden@127.0.0.1:7897'
+    };
+
+    // 1) Initial stopped status and empty logs work cleanly
+    const initialStatus = await execCli(
+      ['daemon', 'status', '--data-dir', dataDir, '--service-dir', svcDir, '--json'],
+      { env: ownerEnv, homeDir: sandbox }
+    );
+    expect(initialStatus.code).toBe(0);
+    expect(parseJsonStream(initialStatus.stdout)).toMatchObject({
+      ok: true,
+      data: { running: false, mode: 'stopped', pid: null, installed: false }
+    });
+
+    const emptyLogs = await execCli(
+      ['daemon', 'logs', '--data-dir', dataDir, '--json'],
+      { env: ownerEnv, homeDir: sandbox }
+    );
+    expect(emptyLogs.code).toBe(0);
+    expect(parseJsonStream(emptyLogs.stdout)).toMatchObject({
+      ok: true,
+      data: { stdoutExists: false, stderrExists: false, entries: [] }
+    });
+
+    // 2) Real detached start on ephemeral port 0
+    const startedRes = await execCli(
+      [
+        'daemon',
+        'start',
+        '--data-dir',
+        dataDir,
+        '--service-dir',
+        svcDir,
+        '--host',
+        '127.0.0.1',
+        '--port',
+        '0',
+        '--mode',
+        'detached',
+        '--timeout',
+        '15',
+        '--json'
+      ],
+      { env: ownerEnv, homeDir: sandbox }
+    );
+    expect(startedRes.code, startedRes.stderr).toBe(0);
+    const startData = parseJsonStream(startedRes.stdout).data as {
+      running: boolean;
+      started: boolean;
+      alreadyRunning: boolean;
+      mode: string;
+      pid: number;
+      url: string;
+      port: number;
+      stdoutLogPath: string;
+      stderrLogPath: string;
+    };
+    trackPid(startData.pid);
+    expect(startData.running).toBe(true);
+    expect(startData.started).toBe(true);
+    expect(startData.mode).toBe('detached');
+    expect(startData.pid).toBeGreaterThan(1);
+    expect(startData.port).toBeGreaterThan(0);
+    expect(startData.port).not.toBe(4519);
+    expect(statSync(path.join(dataDir, 'daemon.pid')).mode & 0o777).toBe(0o600);
+    expect(statSync(path.join(dataDir, 'logs')).mode & 0o777).toBe(0o700);
+    expect(statSync(startData.stdoutLogPath).mode & 0o777).toBe(0o600);
+    expect(statSync(startData.stderrLogPath).mode & 0o777).toBe(0o600);
+
+    const healthResp = await fetch(`${startData.url}/api/health`);
+    expect(healthResp.status).toBe(200);
+    const healthJson = (await healthResp.json()) as { service: string; status: string };
+    expect(healthJson.service).toBe('sidera');
+
+    // Idempotent second start returns alreadyRunning without double-launching
+    const secondStartRes = await execCli(
+      ['daemon', 'start', '--data-dir', dataDir, '--service-dir', svcDir, '--port', '0', '--mode', 'detached', '--json'],
+      { env: ownerEnv, homeDir: sandbox }
+    );
+    expect(secondStartRes.code).toBe(0);
+    expect(parseJsonStream(secondStartRes.stdout).data).toMatchObject({
+      running: true,
+      started: false,
+      alreadyRunning: true,
+      pid: startData.pid,
+      url: startData.url
+    });
+
+    // 3) Status & redacted logs including real endpoint token redaction and >512 KiB tail bounding
+    const endpointMeta = readRuntimeEndpoint(dataDir);
+    expect(endpointMeta).toBeDefined();
+    const statusLive = await execCli(
+      ['daemon', 'status', '--data-dir', dataDir, '--service-dir', svcDir, '--json'],
+      { env: { ...ownerEnv, SIDERA_CALLER_TOKEN: 'secret-caller-99' }, homeDir: sandbox }
+    );
+    expect(statusLive.code).toBe(0);
+    expect(statusLive.stdout).not.toContain(endpointMeta!.localCliToken);
+    expect(statusLive.stdout).not.toContain('secret-caller-99');
+    expect(parseJsonStream(statusLive.stdout).data).toMatchObject({
+      running: true,
+      healthOk: true,
+      mode: 'detached',
+      pid: startData.pid,
+      url: startData.url
+    });
+
+    const bigPadding = 'x'.repeat(240) + '\n';
+    let paddingChunk = 'early-sentinel-should-be-beyond-512kib\n';
+    while (Buffer.byteLength(paddingChunk, 'utf8') < 600 * 1024) {
+      paddingChunk += bigPadding;
+    }
+    appendFileSync(
+      startData.stdoutLogPath,
+      paddingChunk +
+        [
+          `token-leak=${endpointMeta!.localCliToken}`,
+          'auth=Bearer top-secret-bearer-token-value',
+          'proxy=http://charlie:proxy-secret-9@127.0.0.1:7897',
+          'tail-line-penultimate',
+          'tail-line-final'
+        ].join('\n') +
+        '\n',
+      'utf8'
+    );
+
+    const logsRes = await execCli(
+      ['daemon', 'logs', '--data-dir', dataDir, '--lines', '5', '--stream', 'stdout', '--json'],
+      { env: ownerEnv, homeDir: sandbox }
+    );
+    expect(logsRes.code).toBe(0);
+    const logsData = parseJsonStream(logsRes.stdout).data as {
+      stdoutLines: string[];
+      entries: Array<{ stream: string; text: string }>;
+    };
+    expect(logsData.stdoutLines).toHaveLength(5);
+    expect(logsData.stdoutLines[3]).toBe('tail-line-penultimate');
+    expect(logsData.stdoutLines[4]).toBe('tail-line-final');
+    expect(logsRes.stdout).not.toContain(endpointMeta!.localCliToken);
+    expect(logsRes.stdout).not.toContain('top-secret-bearer-token-value');
+    expect(logsRes.stdout).not.toContain('proxy-secret-9');
+    expect(logsRes.stdout).not.toContain('early-sentinel-should-be-beyond-512kib');
+
+    // 4) Detached restart cleanly replaces old PID with new PID
+    const restartRes = await execCli(
+      [
+        'daemon',
+        'restart',
+        '--data-dir',
+        dataDir,
+        '--service-dir',
+        svcDir,
+        '--port',
+        '0',
+        '--mode',
+        'detached',
+        '--timeout',
+        '15',
+        '--json'
+      ],
+      { env: ownerEnv, homeDir: sandbox }
+    );
+    expect(restartRes.code, restartRes.stderr).toBe(0);
+    const restartData = parseJsonStream(restartRes.stdout).data as {
+      restarted: boolean;
+      mode: string;
+      pid: number;
+      url: string;
+      port: number;
+    };
+    trackPid(restartData.pid);
+    expect(restartData.restarted).toBe(true);
+    expect(restartData.mode).toBe('detached');
+    expect(restartData.pid).not.toBe(startData.pid);
+    expect(restartData.port).not.toBe(4519);
+    expect(isPidAlive(startData.pid)).toBe(false);
+    expect(isPidAlive(restartData.pid)).toBe(true);
+
+    // 5) Detached stop exits cleanly and removes daemon.pid & runtime-endpoint.json
+    const stopRes = await execCli(
+      ['daemon', 'stop', '--data-dir', dataDir, '--service-dir', svcDir, '--timeout', '15', '--json'],
+      { env: ownerEnv, homeDir: sandbox }
+    );
+    expect(stopRes.code, stopRes.stderr).toBe(0);
+    expect(parseJsonStream(stopRes.stdout).data).toMatchObject({
+      stopped: true,
+      alreadyStopped: false,
+      pid: restartData.pid
+    });
+    expect(isPidAlive(restartData.pid)).toBe(false);
+    expect(existsSync(path.join(dataDir, 'daemon.pid'))).toBe(false);
+    expect(existsSync(path.join(dataDir, 'runtime-endpoint.json'))).toBe(false);
+
+    // 6) Anti-PID-recycling guard: stale daemon.pid pointing to an unrelated live OS process is NEVER killed
+    const decoyChild = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {
+      stdio: 'ignore'
+    });
+    trackPid(decoyChild.pid);
+    expect(decoyChild.pid).toBeDefined();
+    writeFileSync(path.join(dataDir, 'daemon.pid'), `${decoyChild.pid}\n`, { mode: 0o600 });
+
+    const safeStopRes = await execCli(
+      ['daemon', 'stop', '--data-dir', dataDir, '--service-dir', svcDir, '--json'],
+      { env: ownerEnv, homeDir: sandbox }
+    );
+    expect(safeStopRes.code).toBe(0);
+    expect(parseJsonStream(safeStopRes.stdout).data).toMatchObject({
+      stopped: true,
+      alreadyStopped: true,
+      stalePidCleaned: true,
+      foreignPidIgnored: decoyChild.pid
+    });
+    expect(existsSync(path.join(dataDir, 'daemon.pid'))).toBe(false);
+    expect(isPidAlive(decoyChild.pid!)).toBe(true);
+    try {
+      process.kill(decoyChild.pid!, 'SIGKILL');
+    } catch {
+      // Ignore cleanup.
+    }
+
+    // 7) Premature exit diagnostics fail fast with stderr tail
+    const crashScript = path.join(sandbox, 'crash-entry.mjs');
+    writeFileSync(
+      crashScript,
+      "process.stderr.write('fatal-boot-boom\\n'); process.exit(1);\n",
+      'utf8'
+    );
+    const t0 = Date.now();
+    await expect(
+      startDaemon(
+        {
+          dataDir: path.join(sandbox, 'crash-data'),
+          homeDir: sandbox,
+          env: ownerEnv,
+          serverEntrypoint: crashScript
+        },
+        { mode: 'detached', host: '127.0.0.1', port: 0, timeoutSec: 10 }
+      )
+    ).rejects.toMatchObject({
+      code: 'daemon_start_failed',
+      message: expect.stringContaining('fatal-boot-boom')
+    });
+    expect(Date.now() - t0).toBeLessThan(4000);
+    expect(existsSync(path.join(sandbox, 'crash-data', 'daemon.pid'))).toBe(false);
+
+    // 8) SIGTERM timeout surfaces explicit daemon_stop_timeout (via verified mock ps identity)
+    const stubbornChild = spawn(
+      process.execPath,
+      ['-e', "process.on('SIGTERM', () => {}); console.log('READY'); setInterval(() => {}, 1000);"],
+      { stdio: ['ignore', 'pipe', 'ignore'] }
+    );
+    trackPid(stubbornChild.pid);
+    await new Promise<void>((resolveReady, rejectReady) => {
+      let buf = '';
+      const timer = setTimeout(() => rejectReady(new Error('stubbornChild did not emit READY')), 5000);
+      stubbornChild.stdout!.on('data', (chunk: Buffer) => {
+        buf += chunk.toString('utf8');
+        if (buf.includes('READY')) {
+          clearTimeout(timer);
+          resolveReady();
+        }
+      });
+    });
+    const stubbornDataDir = path.join(sandbox, 'stubborn-data');
+    mkdirSync(stubbornDataDir, { recursive: true, mode: 0o700 });
+    writeFileSync(path.join(stubbornDataDir, 'daemon.pid'), `${stubbornChild.pid}\n`, { mode: 0o600 });
+    await expect(
+      stopDaemon(
+        {
+          dataDir: stubbornDataDir,
+          homeDir: sandbox,
+          env: ownerEnv,
+          commandRunner: async (cmd) => {
+            if (cmd === 'ps') {
+              return { code: 0, stdout: `${process.execPath} ${serverDistMain} serve\n`, stderr: '' };
+            }
+            return { code: 1, stdout: '', stderr: '' };
+          }
+        },
+        { serviceDir: svcDir, timeoutSec: 0.25 }
+      )
+    ).rejects.toMatchObject({ code: 'daemon_stop_timeout' });
+    expect(lstatSync(path.join(stubbornDataDir, 'daemon.pid')).isFile()).toBe(true);
+    try {
+      process.kill(stubbornChild.pid!, 'SIGKILL');
+    } catch {
+      // Ignore cleanup.
+    }
+  }, 45_000);
+});

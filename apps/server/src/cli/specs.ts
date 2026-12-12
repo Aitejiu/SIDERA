@@ -132,6 +132,155 @@ export const CLI_COMMAND_SPECS: readonly CliCommandSpec[] = [
     ]
   },
   {
+    command: 'daemon status',
+    summary: 'Inspect SIDERA daemon runtime status, supervisor descriptor, PID, and loopback health.',
+    usage: 'sidera daemon status [--label <label>] [--service-dir <dir>] [--json]',
+    positionals: [],
+    examples: ['sidera daemon status --json'],
+    safetyNotes: [
+      'Read-only diagnostic; permitted in agent_session and plan mode.',
+      'Never outputs localCliToken or credentials.'
+    ],
+    mutating: false,
+    planAllowed: true,
+    flags: [
+      { name: '--label', type: 'string', valueHint: '<label>', description: 'Service label override (default com.sidera.daemon).' },
+      { name: '--service-dir', type: 'string', valueHint: '<dir>', description: 'Override LaunchAgents / systemd user service directory.' }
+    ]
+  },
+  {
+    command: 'daemon install',
+    summary: 'Install SIDERA OS user-service descriptor (LaunchAgent or systemd --user) and optionally start it.',
+    usage: 'sidera daemon install [--port <n>] [--host <loopback>] [--label <label>] [--service-dir <dir>] [--no-start] [--json]',
+    positionals: [],
+    examples: [
+      'sidera daemon install --json',
+      'sidera daemon install --port 4519 --host 127.0.0.1 --no-start --json'
+    ],
+    safetyNotes: [
+      'Owner-only lifecycle mutation; rejected inside managed agent sessions (daemon_owner_only).',
+      'Host must be loopback; credentials are never persisted into service descriptors.'
+    ],
+    mutating: true,
+    planAllowed: false,
+    flags: [
+      { name: '--port', type: 'number', valueHint: '<n>', description: 'Listening TCP port (0..65535, default 4519).' },
+      { name: '--host', type: 'string', valueHint: '<loopback>', description: 'Loopback host override (default 127.0.0.1).' },
+      { name: '--label', type: 'string', valueHint: '<label>', description: 'Reverse-DNS service label (default com.sidera.daemon).' },
+      { name: '--service-dir', type: 'string', valueHint: '<dir>', description: 'Override LaunchAgents / systemd user service directory.' },
+      { name: '--no-start', type: 'boolean', description: 'Install descriptor for login autostart without starting immediately.' }
+    ]
+  },
+  {
+    command: 'daemon uninstall',
+    summary: 'Stop and remove the SIDERA OS user-service descriptor.',
+    usage: 'sidera daemon uninstall [--label <label>] [--service-dir <dir>] [--json]',
+    positionals: [],
+    examples: ['sidera daemon uninstall --json'],
+    safetyNotes: ['Owner-only lifecycle mutation; rejected inside managed agent sessions (daemon_owner_only).'],
+    mutating: true,
+    planAllowed: false,
+    flags: [
+      { name: '--label', type: 'string', valueHint: '<label>', description: 'Service label override (default com.sidera.daemon).' },
+      { name: '--service-dir', type: 'string', valueHint: '<dir>', description: 'Override LaunchAgents / systemd user service directory.' }
+    ]
+  },
+  {
+    command: 'daemon start',
+    summary: 'Start the SIDERA daemon via OS supervisor or detached background process.',
+    usage: 'sidera daemon start [--port <n>] [--host <loopback>] [--mode auto|supervisor|detached] [--label <label>] [--service-dir <dir>] [--timeout <sec>] [--json]',
+    positionals: [],
+    examples: [
+      'sidera daemon start --json',
+      'sidera daemon start --mode detached --port 0 --data-dir /tmp/sidera-dev --json'
+    ],
+    safetyNotes: [
+      'Owner-only lifecycle mutation; rejected inside managed agent sessions (daemon_owner_only).',
+      'Waits for runtime-endpoint.json and GET /api/health readiness in detached mode.'
+    ],
+    mutating: true,
+    planAllowed: false,
+    flags: [
+      { name: '--port', type: 'number', valueHint: '<n>', description: 'Listening TCP port (0..65535, default 4519).' },
+      { name: '--host', type: 'string', valueHint: '<loopback>', description: 'Loopback host override (default 127.0.0.1).' },
+      {
+        name: '--mode',
+        type: 'string',
+        valueHint: '<auto|supervisor|detached>',
+        enumValues: ['auto', 'supervisor', 'detached'],
+        description: 'Startup mode (default auto).'
+      },
+      { name: '--label', type: 'string', valueHint: '<label>', description: 'Service label override (default com.sidera.daemon).' },
+      { name: '--service-dir', type: 'string', valueHint: '<dir>', description: 'Override LaunchAgents / systemd user service directory.' },
+      { name: '--timeout', type: 'number', valueHint: '<sec>', description: 'Readiness timeout in seconds (0..300, default 10).' }
+    ]
+  },
+  {
+    command: 'daemon stop',
+    summary: 'Stop a running SIDERA daemon safely after verifying process identity.',
+    usage: 'sidera daemon stop [--label <label>] [--service-dir <dir>] [--timeout <sec>] [--json]',
+    positionals: [],
+    examples: ['sidera daemon stop --json'],
+    safetyNotes: [
+      'Owner-only lifecycle mutation; rejected inside managed agent sessions (daemon_owner_only).',
+      'Verifies SIDERA PID identity via ps/health before signaling SIGTERM.'
+    ],
+    mutating: true,
+    planAllowed: false,
+    flags: [
+      { name: '--label', type: 'string', valueHint: '<label>', description: 'Service label override (default com.sidera.daemon).' },
+      { name: '--service-dir', type: 'string', valueHint: '<dir>', description: 'Override LaunchAgents / systemd user service directory.' },
+      { name: '--timeout', type: 'number', valueHint: '<sec>', description: 'Shutdown wait timeout in seconds (0..300, default 10).' }
+    ]
+  },
+  {
+    command: 'daemon restart',
+    summary: 'Restart the SIDERA daemon via OS supervisor or detached background process.',
+    usage: 'sidera daemon restart [--port <n>] [--host <loopback>] [--mode auto|supervisor|detached] [--label <label>] [--service-dir <dir>] [--timeout <sec>] [--json]',
+    positionals: [],
+    examples: ['sidera daemon restart --mode detached --port 0 --json'],
+    safetyNotes: ['Owner-only lifecycle mutation; rejected inside managed agent sessions (daemon_owner_only).'],
+    mutating: true,
+    planAllowed: false,
+    flags: [
+      { name: '--port', type: 'number', valueHint: '<n>', description: 'Listening TCP port (0..65535, default 4519).' },
+      { name: '--host', type: 'string', valueHint: '<loopback>', description: 'Loopback host override (default 127.0.0.1).' },
+      {
+        name: '--mode',
+        type: 'string',
+        valueHint: '<auto|supervisor|detached>',
+        enumValues: ['auto', 'supervisor', 'detached'],
+        description: 'Restart mode (default auto).'
+      },
+      { name: '--label', type: 'string', valueHint: '<label>', description: 'Service label override (default com.sidera.daemon).' },
+      { name: '--service-dir', type: 'string', valueHint: '<dir>', description: 'Override LaunchAgents / systemd user service directory.' },
+      { name: '--timeout', type: 'number', valueHint: '<sec>', description: 'Stop/start timeout in seconds (0..300, default 10).' }
+    ]
+  },
+  {
+    command: 'daemon logs',
+    summary: 'Read bounded, secret-redacted tail lines from SIDERA daemon stdout/stderr logs.',
+    usage: 'sidera daemon logs [--lines <n>] [--stream both|stdout|stderr] [--json]',
+    positionals: [],
+    examples: ['sidera daemon logs --lines 50 --stream stderr --json'],
+    safetyNotes: [
+      'Read-only diagnostic; permitted in agent_session and plan mode.',
+      'Reads at most 512 KiB from file tails via O_NOFOLLOW and redacts tokens/proxy userinfo.'
+    ],
+    mutating: false,
+    planAllowed: true,
+    flags: [
+      { name: '--lines', type: 'number', valueHint: '<n>', description: 'Tail line limit per stream (1..2000, default 100).' },
+      {
+        name: '--stream',
+        type: 'string',
+        valueHint: '<both|stdout|stderr>',
+        enumValues: ['both', 'stdout', 'stderr'],
+        description: 'Log stream filter (default both).'
+      }
+    ]
+  },
+  {
     command: 'chat current',
     summary: 'Show summary details for the current caller chat (or --chat target).',
     usage: 'sidera chat current [--chat <id|current>] [--json]',
