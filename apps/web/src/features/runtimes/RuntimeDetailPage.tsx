@@ -6,7 +6,9 @@ import type {
   RoleSummary,
   RuntimeConfigSummary,
   RuntimeInstallation,
-  RuntimeNativeStatus
+  RuntimeNativeStatus,
+  RuntimeUpdateExecutionResult,
+  RuntimeUpdateInfo
 } from '../chat/types.js';
 import { chatApi } from '../../shared/api/client.js';
 import { ErrorNotice, LoadingState } from '../config/layout.js';
@@ -33,6 +35,8 @@ interface RuntimeDetailPageProps {
   readonly onObjectTitle: (title: string) => void;
 }
 
+const pendingDetailUpdateResults = new Map<string, RuntimeUpdateExecutionResult>();
+
 export function RuntimeDetailPage({
   runtimeId,
   runtimes = [],
@@ -54,34 +58,107 @@ export function RuntimeDetailPage({
   const [runtime, setRuntime] = useState<RuntimeInstallation | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [updateInfo, setUpdateInfo] = useState<RuntimeUpdateInfo | null>(null);
+  const [initialUpdateResult] = useState<RuntimeUpdateExecutionResult | null>(() => {
+    const pending = pendingDetailUpdateResults.get(runtimeId) ?? null;
+    if (pending !== null) pendingDetailUpdateResults.delete(runtimeId);
+    return pending;
+  });
   const request = useRef(0);
+  const updateRequest = useRef(0);
 
-  const load = useCallback(async () => {
-    const requestId = ++request.current;
-    setLoading(true);
-    setError(null);
-    try {
-      const next = await chatApi.getRuntime(runtimeId);
-      if (requestId !== request.current || next.runtimeId !== runtimeId) return;
-      setRuntime(next);
-      onObjectTitle(runtimeTitle(next));
-    } catch (loadError) {
-      if (requestId !== request.current) return;
-      setRuntime(null);
-      setError(loadError instanceof Error ? loadError.message : String(loadError));
-    } finally {
-      if (requestId === request.current) setLoading(false);
-    }
-  }, [onObjectTitle, runtimeId]);
+  const loadUpdate = useCallback(
+    async (refresh = false, signal?: AbortSignal) => {
+      if (typeof chatApi.getRuntimeUpdate !== 'function') return;
+      const reqId = ++updateRequest.current;
+      try {
+        const next = await chatApi.getRuntimeUpdate(runtimeId, { refresh }, signal);
+        if (signal?.aborted || reqId !== updateRequest.current) return;
+        if (next && typeof next === 'object' && next.runtimeId === runtimeId) {
+          setUpdateInfo(next);
+        }
+      } catch {
+        // Silent failure on background single-instance update probe.
+      }
+    },
+    [runtimeId]
+  );
+
+  const load = useCallback(
+    async (options?: { readonly background?: boolean }) => {
+      const requestId = ++request.current;
+      if (!options?.background) {
+        setLoading(true);
+      }
+      setError(null);
+      try {
+        const next = await chatApi.getRuntime(runtimeId);
+        if (requestId !== request.current || next.runtimeId !== runtimeId) return;
+        setRuntime(next);
+        onObjectTitle(runtimeTitle(next));
+      } catch (loadError) {
+        if (requestId !== request.current) return;
+        if (!options?.background) {
+          setRuntime(null);
+          setError(loadError instanceof Error ? loadError.message : String(loadError));
+        }
+      } finally {
+        if (requestId === request.current && !options?.background) {
+          setLoading(false);
+        }
+      }
+    },
+    [onObjectTitle, runtimeId]
+  );
 
   useEffect(() => {
     setRuntime(null);
     setError(null);
+    setUpdateInfo(null);
+    const controller = new AbortController();
     void load();
+    void loadUpdate(false, controller.signal);
     return () => {
       request.current += 1;
+      updateRequest.current += 1;
+      controller.abort();
     };
-  }, [load]);
+  }, [load, loadUpdate]);
+
+  const handleUpdateCompleted = useCallback(
+    (result: RuntimeUpdateExecutionResult) => {
+      if (result.updatedRuntimeId !== runtimeId) {
+        if (onOpenRuntime) {
+          pendingDetailUpdateResults.set(result.updatedRuntimeId, result);
+          onOpenRuntime(result.updatedRuntimeId);
+        } else {
+          setRuntime(result.installation);
+          onObjectTitle(runtimeTitle(result.installation));
+        }
+        return;
+      }
+      setRuntime(result.installation);
+      onObjectTitle(runtimeTitle(result.installation));
+      setUpdateInfo({
+        runtimeId: result.updatedRuntimeId,
+        kind: result.installation.kind,
+        installedVersion: result.currentVersion.replace(/^v/i, ''),
+        latestVersion: result.latestVersion,
+        status: result.status,
+        updateAvailable: result.status === 'update_available',
+        canOneClickUpdate:
+          result.strategy === 'native_cli' && result.status === 'self_managed',
+        strategy: result.strategy,
+        strategyLabel: result.strategyLabel,
+        packageName: updateInfo?.packageName ?? null,
+        displayCommand: result.displayCommand,
+        reason: null,
+        checkedAt: new Date().toISOString()
+      });
+      void load({ background: true });
+    },
+    [load, onObjectTitle, onOpenRuntime, runtimeId, updateInfo?.packageName]
+  );
 
   const brandGroup = useMemo(() => {
     if (runtime === null) return null;
@@ -135,6 +212,8 @@ export function RuntimeDetailPage({
         sameKindRuntimes={brandGroup?.installations ?? [runtime]}
         preferredRuntimeId={brandGroup?.preferred.runtimeId ?? runtime.runtimeId}
         settingPreferred={settingPreferredKinds?.has(runtime.kind) ?? false}
+        updateInfo={updateInfo}
+        initialUpdateResult={initialUpdateResult}
         configs={configs}
         credentials={credentials}
         {...(roles === undefined ? {} : { roles })}
@@ -145,7 +224,11 @@ export function RuntimeDetailPage({
         {...(onCreateAgentForRuntime === undefined ? {} : { onCreateAgentForRuntime })}
         onOpenRuntimeConfig={onOpenRuntimeConfig}
         {...(onOpenRuntimeConfigs === undefined ? {} : { onOpenRuntimeConfigs })}
-        onRefreshDetail={() => void load()}
+        onRefreshDetail={() => {
+          void load();
+          void loadUpdate(true);
+        }}
+        onUpdateCompleted={handleUpdateCompleted}
         refreshing={loading}
       />
     </section>

@@ -60,6 +60,9 @@ import type {
   RuntimeNativeStatus,
   RuntimePreferenceUpdateResult,
   RuntimeSyncResult,
+  RuntimeUpdateExecutionResult,
+  RuntimeUpdateInfo,
+  RuntimeUpdatesListResult,
   RuntimeBrandInfo,
   RuntimeUsageDays,
   RuntimeUsageSummaryWithRoles,
@@ -981,6 +984,30 @@ export const chatApi = {
       `/api/runtimes/preferences/${encodeURIComponent(kind)}`,
       { method: 'PUT' },
       { runtimeId }
+    ),
+  listRuntimeUpdates: (options?: { readonly refresh?: boolean }, signal?: AbortSignal) => {
+    const qs = options?.refresh === true ? '?refresh=1' : '';
+    return request<RuntimeUpdatesListResult>(
+      `/api/runtimes/updates${qs}`,
+      signal === undefined ? {} : { signal }
+    );
+  },
+  getRuntimeUpdate: (
+    runtimeId: string,
+    options?: { readonly refresh?: boolean },
+    signal?: AbortSignal
+  ) => {
+    const qs = options?.refresh === true ? '?refresh=1' : '';
+    return request<RuntimeUpdateInfo>(
+      `/api/runtimes/${encodeURIComponent(runtimeId)}/update${qs}`,
+      signal === undefined ? {} : { signal }
+    );
+  },
+  applyRuntimeUpdate: (runtimeId: string, input?: { readonly force?: boolean }) =>
+    request<RuntimeUpdateExecutionResult>(
+      `/api/runtimes/${encodeURIComponent(runtimeId)}/update`,
+      { method: 'POST' },
+      input?.force === undefined ? {} : { force: input.force }
     ),
   discoverRuntimes: () => request<RuntimeDiscoveryResult>('/api/runtime-discovery'),
   registerRuntime: (executablePath: string, kind?: string) =>

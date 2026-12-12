@@ -1,12 +1,14 @@
-import { useEffect, useMemo, useState } from 'react';
-import { Plus, RefreshCw, Search } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { ArrowUpCircle, Loader2, Plus, RefreshCw, Search } from 'lucide-react';
 
 import type {
   CredentialSummary,
   RoleSummary,
   RuntimeConfigSummary,
   RuntimeInstallation,
-  RuntimeNativeStatus
+  RuntimeNativeStatus,
+  RuntimeUpdateExecutionResult,
+  RuntimeUpdateInfo
 } from '../chat/types.js';
 import { chatApi } from '../../shared/api/client.js';
 import { Dialog } from '../../shared/ui/Dialog.js';
@@ -89,16 +91,160 @@ export function RuntimesPage({
   const [registerOpen, setRegisterOpen] = useState(false);
   const [registerPath, setRegisterPath] = useState('');
   const [registerKind, setRegisterKind] = useState(DEFAULT_RUNTIME_KIND);
+  const [updatesById, setUpdatesById] = useState<Readonly<Record<string, RuntimeUpdateInfo>>>({});
+  const [checkingUpdates, setCheckingUpdates] = useState(false);
+  const [updateCheckError, setUpdateCheckError] = useState<string | null>(null);
+  const [optimisticInstallations, setOptimisticInstallations] = useState<
+    Readonly<Record<string, RuntimeInstallation>>
+  >({});
+  const [optimisticPreferences, setOptimisticPreferences] = useState<
+    Readonly<Record<string, string>>
+  >({});
+
+  const mountedRef = useRef(true);
+  const updateCheckSeqRef = useRef(0);
+  const updateCheckAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      updateCheckAbortRef.current?.abort();
+      updateCheckAbortRef.current = null;
+    };
+  }, []);
+
+  useEffect(() => {
+    setOptimisticInstallations((current) => {
+      if (Object.keys(current).length === 0) return current;
+      const byId = new Map(runtimes.map((item) => [item.runtimeId, item]));
+      let changed = false;
+      const next: Record<string, RuntimeInstallation> = {};
+      for (const [id, inst] of Object.entries(current)) {
+        const incoming = byId.get(id);
+        if (incoming && incoming.version === inst.version) {
+          changed = true;
+        } else {
+          next[id] = inst;
+        }
+      }
+      return changed ? next : current;
+    });
+  }, [runtimes]);
+
+  useEffect(() => {
+    setOptimisticPreferences((current) => {
+      if (Object.keys(current).length === 0) return current;
+      let changed = false;
+      const next: Record<string, string> = {};
+      for (const [kind, id] of Object.entries(current)) {
+        if (runtimePreferences[kind] === id) {
+          changed = true;
+        } else {
+          next[kind] = id;
+        }
+      }
+      return changed ? next : current;
+    });
+  }, [runtimePreferences]);
+
+  const effectiveRuntimes = useMemo(() => {
+    if (Object.keys(optimisticInstallations).length === 0) return runtimes;
+    const merged = runtimes.map((item) => optimisticInstallations[item.runtimeId] ?? item);
+    const seen = new Set(merged.map((item) => item.runtimeId));
+    for (const extra of Object.values(optimisticInstallations)) {
+      if (!seen.has(extra.runtimeId)) merged.push(extra);
+    }
+    return merged;
+  }, [optimisticInstallations, runtimes]);
+
+  const effectivePreferences = useMemo(
+    () =>
+      Object.keys(optimisticPreferences).length === 0
+        ? runtimePreferences
+        : { ...runtimePreferences, ...optimisticPreferences },
+    [optimisticPreferences, runtimePreferences]
+  );
+
+  const runUpdateCheck = useCallback(async (refresh: boolean) => {
+    if (typeof chatApi.listRuntimeUpdates !== 'function') return;
+    updateCheckAbortRef.current?.abort();
+    const controller = new AbortController();
+    updateCheckAbortRef.current = controller;
+    const seq = ++updateCheckSeqRef.current;
+    if (refresh) {
+      setCheckingUpdates(true);
+      setUpdateCheckError(null);
+    }
+    try {
+      const result = await chatApi.listRuntimeUpdates({ refresh }, controller.signal);
+      if (
+        !mountedRef.current ||
+        controller.signal.aborted ||
+        seq !== updateCheckSeqRef.current
+      ) {
+        return;
+      }
+      if (
+        result &&
+        typeof result === 'object' &&
+        result.items &&
+        typeof result.items === 'object'
+      ) {
+        setUpdatesById(result.items);
+      }
+    } catch (checkError) {
+      if (
+        !mountedRef.current ||
+        controller.signal.aborted ||
+        seq !== updateCheckSeqRef.current
+      ) {
+        return;
+      }
+      if (refresh) {
+        setUpdateCheckError(
+          checkError instanceof Error ? checkError.message : String(checkError)
+        );
+      }
+    } finally {
+      if (
+        refresh &&
+        mountedRef.current &&
+        seq === updateCheckSeqRef.current
+      ) {
+        setCheckingUpdates(false);
+      }
+    }
+  }, []);
+
+  const runtimesUpdateSignature = useMemo(
+    () =>
+      runtimes
+        .map((item) => `${item.runtimeId}:${item.version}`)
+        .sort()
+        .join('|'),
+    [runtimes]
+  );
+
+  useEffect(() => {
+    if (runtimes.length === 0) {
+      updateCheckAbortRef.current?.abort();
+      setUpdatesById({});
+      setUpdateCheckError(null);
+      return;
+    }
+    void runUpdateCheck(false);
+  }, [runUpdateCheck, runtimes.length, runtimesUpdateSignature]);
 
   const brandGroups = useMemo(
-    () => groupRuntimesByKind(runtimes, runtimePreferences),
-    [runtimePreferences, runtimes]
+    () => groupRuntimesByKind(effectiveRuntimes, effectivePreferences),
+    [effectivePreferences, effectiveRuntimes]
   );
 
   const brandAgentCounts = useMemo(() => {
     const configById = new Map(configs.map((config) => [config.runtimeConfigId, config]));
     const kindByRuntimeId = new Map(
-      runtimes.map((runtime) => [runtime.runtimeId, runtime.kind] as const)
+      effectiveRuntimes.map((runtime) => [runtime.runtimeId, runtime.kind] as const)
     );
     const counts = new Map<string, number>();
     for (const role of roles) {
@@ -113,7 +259,7 @@ export function RuntimesPage({
       counts.set(kind, (counts.get(kind) ?? 0) + 1);
     }
     return counts;
-  }, [configs, roles, runtimes]);
+  }, [configs, effectiveRuntimes, roles]);
 
   const runtimeReady = (runtimeId: string): {
     readonly tone: string;
@@ -180,11 +326,75 @@ export function RuntimesPage({
   };
 
   const handleSelectRuntimeInBrand = (runtimeId: string) => {
-    const match = runtimes.find((item) => item.runtimeId === runtimeId);
+    const match = effectiveRuntimes.find((item) => item.runtimeId === runtimeId);
     if (!match) return;
     setSelectedKind(match.kind);
     setSelectedRuntimeByKind((prev) => ({ ...prev, [match.kind]: match.runtimeId }));
   };
+
+  const handleUpdateCompleted = useCallback(
+    (result: RuntimeUpdateExecutionResult) => {
+      setOptimisticInstallations((prev) => ({
+        ...prev,
+        [result.updatedRuntimeId]: result.installation
+      }));
+      if (result.preferenceMigrated) {
+        setOptimisticPreferences((prev) => ({
+          ...prev,
+          [result.installation.kind]: result.updatedRuntimeId
+        }));
+      }
+      if (result.updatedRuntimeId !== result.runtimeId) {
+        setSelectedRuntimeByKind((prev) => ({
+          ...prev,
+          [result.installation.kind]: result.updatedRuntimeId
+        }));
+      }
+      setUpdatesById((prev) => {
+        const previousInfo = prev[result.runtimeId];
+        const nextInfo: RuntimeUpdateInfo = {
+          runtimeId: result.updatedRuntimeId,
+          kind: result.installation.kind,
+          installedVersion: result.currentVersion.replace(/^v/i, ''),
+          latestVersion: result.latestVersion,
+          status: result.status,
+          updateAvailable: result.status === 'update_available',
+          canOneClickUpdate:
+            result.strategy === 'native_cli' && result.status === 'self_managed',
+          strategy: result.strategy,
+          strategyLabel: result.strategyLabel,
+          packageName: previousInfo?.packageName ?? null,
+          displayCommand: result.displayCommand,
+          reason: null,
+          checkedAt: new Date().toISOString()
+        };
+        const next: Record<string, RuntimeUpdateInfo> = {
+          ...prev,
+          [result.updatedRuntimeId]: nextInfo
+        };
+        if (result.updatedRuntimeId !== result.runtimeId && prev[result.runtimeId]) {
+          next[result.runtimeId] = {
+            ...prev[result.runtimeId]!,
+            updateAvailable: false,
+            status: 'up_to_date'
+          };
+        }
+        return next;
+      });
+      onChanged();
+    },
+    [onChanged]
+  );
+
+  const updatableCount = useMemo(
+    () =>
+      filteredGroups.filter((group) =>
+        group.installations.some(
+          (inst) => updatesById[inst.runtimeId]?.updateAvailable === true
+        )
+      ).length,
+    [filteredGroups, updatesById]
+  );
 
   return (
     <div className="runtimes-studio" aria-label="运行时工作台">
@@ -208,6 +418,22 @@ export function RuntimesPage({
                   className={syncing ? 'spin' : undefined}
                   aria-hidden="true"
                 />
+              </button>
+            ) : null}
+            {effectiveRuntimes.length > 0 ? (
+              <button
+                type="button"
+                className="icon-button"
+                onClick={() => void runUpdateCheck(true)}
+                disabled={checkingUpdates || syncing}
+                aria-label="检查运行时版本更新"
+                title="检查更新"
+              >
+                {checkingUpdates ? (
+                  <Loader2 size={14} className="spin" aria-hidden="true" />
+                ) : (
+                  <ArrowUpCircle size={14} aria-hidden="true" />
+                )}
               </button>
             ) : null}
             <button
@@ -236,7 +462,14 @@ export function RuntimesPage({
         <div className="runtimes-rail__list">
           <div className="runtimes-rail__group-label">
             <span>本机 CLI 品牌</span>
-            <span className="tabular-nums">{filteredGroups.length}</span>
+            <span className="runtimes-rail__group-meta">
+              {updatableCount > 0 ? (
+                <span className="runtime-update-summary-pill tabular-nums">
+                  {updatableCount} 个可更新
+                </span>
+              ) : null}
+              <span className="tabular-nums">{filteredGroups.length}</span>
+            </span>
           </div>
 
           {(loading || syncing) && brandGroups.length === 0 ? (
@@ -258,6 +491,12 @@ export function RuntimesPage({
                 const multiCount = group.installations.length;
                 const agentCount = brandAgentCounts.get(group.kind) ?? 0;
                 const ready = runtimeReady(group.preferred.runtimeId);
+                const preferredUpdate = updatesById[group.preferred.runtimeId];
+                const hasOtherUpdate = group.installations.some(
+                  (inst) =>
+                    inst.runtimeId !== group.preferred.runtimeId &&
+                    updatesById[inst.runtimeId]?.updateAvailable === true
+                );
                 return (
                   <li key={group.kind}>
                     <button
@@ -282,6 +521,16 @@ export function RuntimesPage({
                         <span className="runtimes-rail__item-sub">{subtitle}</span>
                       </span>
                       <span className="runtimes-rail__item-badges">
+                        {preferredUpdate?.updateAvailable === true &&
+                        preferredUpdate.latestVersion ? (
+                          <span className="runtime-update-pill tabular-nums">
+                            可更新 v{preferredUpdate.latestVersion.replace(/^v/i, '')}
+                          </span>
+                        ) : hasOtherUpdate ? (
+                          <span className="runtime-update-pill runtime-update-pill--secondary">
+                            含可更新
+                          </span>
+                        ) : null}
                         {agentCount > 0 ? (
                           <span className="runtimes-rail__agents tabular-nums">
                             {agentCount} 个智能体
@@ -318,6 +567,16 @@ export function RuntimesPage({
           </div>
         ) : null}
 
+        {updateCheckError ? (
+          <div className="runtimes-stage__inner" style={{ marginBottom: 14 }}>
+            <ErrorNotice
+              message={`检查版本更新失败：${updateCheckError}`}
+              onRetry={() => void runUpdateCheck(true)}
+              retryLabel="重试检查"
+            />
+          </div>
+        ) : null}
+
         {(loading || syncing) && brandGroups.length === 0 ? (
           <div className="runtimes-stage__inner">
             <LoadingState
@@ -332,6 +591,8 @@ export function RuntimesPage({
             sameKindRuntimes={selectedGroup.installations}
             preferredRuntimeId={selectedGroup.preferred.runtimeId}
             settingPreferred={settingPreferredKinds?.has(selectedGroup.kind) ?? false}
+            updateInfo={updatesById[selectedRuntime.runtimeId] ?? null}
+            updateInfosById={updatesById}
             configs={configs}
             credentials={credentials}
             roles={roles}
@@ -343,6 +604,7 @@ export function RuntimesPage({
             {...(onOpenRuntimeConfig === undefined ? {} : { onOpenRuntimeConfig })}
             {...(onCreateAgentForRuntime === undefined ? {} : { onCreateAgentForRuntime })}
             {...(onRuntimeStatusUpdated === undefined ? {} : { onRuntimeStatusUpdated })}
+            onUpdateCompleted={handleUpdateCompleted}
           />
         ) : (
           <div className="runtimes-stage__inner">

@@ -42,6 +42,7 @@ import type { SystemPathPicker } from './system-path-picker.js';
 import { catalogErrorStatus, registerCatalogRoutes, sendCatalogError } from './routes/catalog.js';
 import { registerAgentBuilderRoutes } from './routes/agent-builder.js';
 import { registerRuntimeRoutes, runtimeErrorStatus } from './routes/runtimes.js';
+import { createHostRuntimeUpdater, type RuntimeUpdater } from './runtime-updater.js';
 import { UnavailableLoginHost, type LoginHostLauncher } from './login-host.js';
 import { registerExecutionRoutes } from './routes/executions.js';
 import {
@@ -94,6 +95,7 @@ export interface CreateSideraAppOptions {
   readonly runtimeInteractiveTerminalTransport?: HerdrCoreTransport;
   readonly runtimeInteractiveTerminalLeaseGraceMs?: number;
   readonly runtimeLoginHost?: LoginHostLauncher;
+  readonly runtimeUpdater?: RuntimeUpdater;
   readonly catalogService?: CatalogService;
   readonly catalogSecretStore?: SecretStore;
   readonly catalogAuthorizer?: SecretAuthorizer;
@@ -198,15 +200,24 @@ async function closeResources(
   lock: ServiceLock,
   loginHost: LoginHostLauncher | undefined = undefined,
   interactiveTerminalStreams: InteractiveTerminalStreamController | undefined = undefined,
-  builderWorkspaceRoot: string | undefined = undefined
+  builderWorkspaceRoot: string | undefined = undefined,
+  runtimeUpdater: RuntimeUpdater | undefined = undefined
 ): Promise<void> {
   let primaryError: unknown;
+
+  if (runtimeUpdater) {
+    try {
+      await runtimeUpdater.close();
+    } catch (error) {
+      primaryError = error;
+    }
+  }
 
   if (loginHost) {
     try {
       await loginHost.close();
     } catch (error) {
-      primaryError = error;
+      primaryError ??= error;
     }
   }
 
@@ -478,6 +489,7 @@ export async function createSideraApp(
   let modules: SideraModules | undefined = options.modules;
   const loginHost = options.runtimeLoginHost ?? new UnavailableLoginHost();
   let interactiveTerminalStreams: InteractiveTerminalStreamController | undefined;
+  let runtimeUpdater: RuntimeUpdater | undefined = options.runtimeUpdater;
 
   try {
     const migrations = options.modules
@@ -636,12 +648,19 @@ export async function createSideraApp(
     registerAgentBuilderRoutes(app, openedModules.runtime, openedModules.catalog, {
       dataDir: options.dataDir
     });
+    runtimeUpdater ??= createHostRuntimeUpdater({
+      runtime: openedModules.runtime,
+      catalog: openedModules.catalog,
+      ...(options.runtimeCodexHomeDirectory === undefined
+        ? {}
+        : { codexHomeDirectory: options.runtimeCodexHomeDirectory })
+    });
     registerRuntimeRoutes(
       app,
       openedModules.runtime,
       loginHost,
       openedModules.catalog,
-      { onRuntimesMutated: scheduleNativeStatusWarmup }
+      { onRuntimesMutated: scheduleNativeStatusWarmup, runtimeUpdater }
     );
     registerExecutionRoutes(app, openedModules.runtime);
     interactiveTerminalStreams = registerInteractiveTerminalRoutes(app, openedModules.runtime);
@@ -789,7 +808,8 @@ export async function createSideraApp(
           lock,
           loginHost,
           interactiveTerminalStreams,
-          builderWorkspaceRoot
+          builderWorkspaceRoot,
+          runtimeUpdater
         );
         return closePromise;
       }
@@ -798,7 +818,16 @@ export async function createSideraApp(
     return handle;
   } catch (error) {
     try {
-      await closeResources(app, modules, database, lock, loginHost, interactiveTerminalStreams);
+      await closeResources(
+        app,
+        modules,
+        database,
+        lock,
+        loginHost,
+        interactiveTerminalStreams,
+        undefined,
+        runtimeUpdater
+      );
     } catch (cleanupError) {
       if (typeof error === 'object' && error !== null) {
         (error as { cleanupError?: unknown }).cleanupError = cleanupError;
