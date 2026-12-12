@@ -3582,13 +3582,17 @@ describe('CLI-M2 WorktreeManager, DispatchCoordinator & Zero-Polling Coalescer',
         caller: { mode: 'local_owner', orchestrationDepth: 0 },
         name: 'res04-dir',
         branch: 'feat/res04-dir',
-        path: target1,
+        targetPath: target1,
         repo: repoDir
       })
     ).rejects.toMatchObject({ statusCode: 500, code: 'worktree_ledger_corrupted' });
     expect(existsSync(target1)).toBe(false);
     expect(regDir.listAdditionalProjectRoots()).toEqual([]);
-    expect(execFileSync('git', ['worktree', 'list', '--porcelain'], { cwd: repoDir, encoding: 'utf8' })).not.toContain('wt-res04-dir');
+    expect(
+      execFileSync('git', ['worktree', 'list', '--porcelain'], { cwd: repoDir, encoding: 'utf8' })
+        .split('\n')
+        .filter((l) => l.startsWith('worktree '))
+    ).toEqual([`worktree ${repoDir}`]);
 
     // 2) Ledger path is a symlink -> rejects 403 workspace_symlink_refused cleanly
     const dataDirSym = temporaryDirectory('sidera-m2-res04-sym-');
@@ -3607,15 +3611,17 @@ describe('CLI-M2 WorktreeManager, DispatchCoordinator & Zero-Polling Coalescer',
         caller: { mode: 'local_owner', orchestrationDepth: 0 },
         name: 'res04-sym',
         branch: 'feat/res04-sym',
-        path: target2,
+        targetPath: target2,
         repo: repoDir
       })
     ).rejects.toMatchObject({ statusCode: 403, code: 'workspace_symlink_refused' });
     expect(existsSync(target2)).toBe(false);
     expect(regSym.listAdditionalProjectRoots()).toEqual([]);
 
-    // 3) Write-phase failure (valid ledger preflight, read-only dataDir blocks atomic temp file write) ->
-    //    compensates newly added worktree dir, Git entry, and authorization cleanly!
+    // 3) Write-phase failure in non-strict mode (valid ledger preflight, git worktree add +
+    //    authorizeManagedWorktree populate dynamic auth, read-only dataDir fails #writeManagedLedger
+    //    with 500 worktree_ledger_write_failed) -> compensation must delete target dir, prune git
+    //    worktree, revoke listAdditionalProjectRoots() back to [], and leave original ledger intact!
     const dataDirRo = temporaryDirectory('sidera-m2-res04-ro-');
     const canonicalDataDirRo = realpathSync(dataDirRo);
     writeFileSync(
@@ -3626,7 +3632,7 @@ describe('CLI-M2 WorktreeManager, DispatchCoordinator & Zero-Polling Coalescer',
     const regRo = new WorkspaceRootRegistry({
       dataDir: canonicalDataDirRo,
       projectRoots: [repoParent],
-      strictProjectRoots: true
+      strictProjectRoots: false
     });
     const mgrRo = new WorktreeManager({
       dataDir: canonicalDataDirRo,
@@ -3641,15 +3647,19 @@ describe('CLI-M2 WorktreeManager, DispatchCoordinator & Zero-Polling Coalescer',
           caller: { mode: 'local_owner', orchestrationDepth: 0 },
           name: 'res04-ro',
           branch: 'feat/res04-ro',
-          path: target3,
+          targetPath: target3,
           repo: repoDir
         })
-      ).rejects.toThrow();
+      ).rejects.toMatchObject({ statusCode: 500, code: 'worktree_ledger_write_failed' });
     } finally {
       chmodSync(canonicalDataDirRo, 0o700);
     }
     expect(existsSync(target3)).toBe(false);
-    expect(execFileSync('git', ['worktree', 'list', '--porcelain'], { cwd: repoDir, encoding: 'utf8' })).not.toContain('wt-res04-write-fail');
+    expect(
+      execFileSync('git', ['worktree', 'list', '--porcelain'], { cwd: repoDir, encoding: 'utf8' })
+        .split('\n')
+        .filter((l) => l.startsWith('worktree '))
+    ).toEqual([`worktree ${repoDir}`]);
     expect(regRo.listAdditionalProjectRoots()).toEqual([]);
     expect(
       (JSON.parse(readFileSync(path.join(canonicalDataDirRo, 'managed-worktree-ledger.json'), 'utf8')) as { paths: string[] }).paths
@@ -3738,5 +3748,136 @@ describe('CLI-M2 WorktreeManager, DispatchCoordinator & Zero-Polling Coalescer',
       coordinator.close();
       db.close();
     }
+  });
+
+  it('RES-R2-01/02: WorktreeManager paginates settle check past 200 inputs so non-force rm rejects 201st pending and force rm stops queue before archiving', async () => {
+    const dataDir = temporaryDirectory('sidera-m2-resr2-longq-data-');
+    const repoParent = realpathSync(temporaryDirectory('sidera-m2-resr2-longq-sbx-'));
+    const repoDir = initGitRepo(path.join(repoParent, 'repo'));
+    const registry = new WorkspaceRootRegistry({
+      dataDir,
+      projectRoots: [repoParent],
+      strictProjectRoots: false
+    });
+
+    const longChatId = randomUUID();
+    const longInputs: Array<{
+      readonly inputId: string;
+      readonly chatId: string;
+      status: string;
+      readonly queueOrder: number;
+    }> = [];
+    for (let order = 1; order <= 200; order += 1) {
+      longInputs.push({ inputId: randomUUID(), chatId: longChatId, status: 'succeeded', queueOrder: order });
+    }
+    longInputs.push({ inputId: randomUUID(), chatId: longChatId, status: 'pending', queueOrder: 201 });
+
+    let chatQueuePaused = false;
+    let chatStatus: 'active' | 'archived' = 'active';
+    let stopCalledCount = 0;
+    let wtPath = '';
+
+    const longChatService = {
+      list: async () =>
+        chatStatus === 'archived'
+          ? []
+          : [
+              {
+                chatId: longChatId,
+                roleId: randomUUID(),
+                title: 'Long Queue Chat',
+                directory: wtPath,
+                status: chatStatus,
+                queuePaused: chatQueuePaused,
+                settings: {},
+                revision: 1,
+                createdAt: new Date().toISOString(),
+                updatedAt: new Date().toISOString()
+              }
+            ],
+      read: async () => ({
+        chatId: longChatId,
+        roleId: randomUUID(),
+        title: 'Long Queue Chat',
+        directory: wtPath,
+        status: chatStatus,
+        queuePaused: chatQueuePaused,
+        settings: {},
+        revision: 1,
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString()
+      }),
+      inputs: async (_id: string, opts: { afterOrder?: number; limit?: number } = {}) => {
+        const after = opts.afterOrder ?? 0;
+        const limit = Math.min(opts.limit ?? 100, 200);
+        return longInputs.filter((item) => item.queueOrder > after).slice(0, limit);
+      },
+      stop: async () => {
+        stopCalledCount += 1;
+        chatQueuePaused = true;
+        return { operationId: randomUUID(), chatId: longChatId, status: 'stopped', reasonCode: 'queue_paused' };
+      },
+      archive: async () => {
+        chatStatus = 'archived';
+        return { chatId: longChatId, status: 'archived', revision: 2 };
+      },
+      subscribeRecords: () => () => undefined
+    } as never;
+
+    const mgr = new WorktreeManager({
+      dataDir,
+      workspaceRoots: registry,
+      chat: { service: longChatService } as never
+    });
+
+    const explicitTarget = path.join(repoParent, 'wt-long-queue-201');
+    const created = await mgr.createWorktree({
+      caller: { mode: 'local_owner', orchestrationDepth: 0 },
+      name: 'res-r2-longq',
+      branch: 'feat/res-r2-longq',
+      targetPath: explicitTarget,
+      repo: repoDir
+    });
+    wtPath = created.path;
+
+    // 1) listWorktrees reports running=true because #201 is unpaused pending beyond first page
+    const listed = await mgr.listWorktrees({
+      caller: { mode: 'local_owner', orchestrationDepth: 0 },
+      repo: repoDir
+    });
+    const targetEntry = listed.worktrees.find((w) => w.path === wtPath);
+    expect(targetEntry?.isManaged).toBe(true);
+    expect(targetEntry?.chats[0]?.running).toBe(true);
+
+    // 2) Non-force rm rejects with 409 worktree_chat_busy and preserves dir, git worktree, and dynamic auth
+    await expect(
+      mgr.removeWorktree({
+        caller: { mode: 'local_owner', orchestrationDepth: 0 },
+        target: 'feat/res-r2-longq',
+        repo: repoDir,
+        force: false
+      })
+    ).rejects.toMatchObject({ statusCode: 409, code: 'worktree_chat_busy' });
+    expect(stopCalledCount).toBe(0);
+    expect(existsSync(wtPath)).toBe(true);
+    expect(registry.isManagedWorktree(wtPath)).toBe(true);
+    expect(registry.listAdditionalProjectRoots()).toContain(wtPath);
+    expect(
+      execFileSync('git', ['worktree', 'list', '--porcelain'], { cwd: repoDir, encoding: 'utf8' })
+    ).toContain(wtPath);
+
+    // 3) Force rm pauses queue via stop(), removes worktree & auth cleanly, and archives chat
+    const forcedRm = await mgr.removeWorktree({
+      caller: { mode: 'local_owner', orchestrationDepth: 0 },
+      target: 'feat/res-r2-longq',
+      repo: repoDir,
+      force: true,
+      archiveChats: true
+    });
+    expect(stopCalledCount).toBe(1);
+    expect(chatQueuePaused).toBe(true);
+    expect(forcedRm.archivedChatIds).toEqual([longChatId]);
+    expect(existsSync(wtPath)).toBe(false);
+    expect(registry.listAdditionalProjectRoots()).toEqual([]);
   });
 });

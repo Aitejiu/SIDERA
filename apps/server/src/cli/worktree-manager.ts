@@ -580,21 +580,22 @@ export class WorktreeManager {
 
   #writeManagedLedger(entries: ReadonlySet<string>): void {
     const ledgerDir = this.#canonicalDataDir();
-    mkdirSync(ledgerDir, { recursive: true, mode: 0o700 });
     const ledgerFile = path.join(ledgerDir, 'managed-worktree-ledger.json');
-    if (pathEntryExists(ledgerFile)) {
-      const existingStat = lstatSync(ledgerFile);
-      if (existingStat.isSymbolicLink() || !existingStat.isFile()) {
-        throw new CliHttpError(
-          403,
-          'workspace_symlink_refused',
-          'Managed worktree ledger path must be a regular non-symlink file.'
-        );
-      }
-    }
-    const temporary = `${ledgerFile}.${process.pid}.${Date.now()}.${randomUUID()}.tmp`;
-    const payload = JSON.stringify({ version: 1, paths: [...entries].sort() }, null, 2);
+    let temporary: string | undefined;
     try {
+      mkdirSync(ledgerDir, { recursive: true, mode: 0o700 });
+      if (pathEntryExists(ledgerFile)) {
+        const existingStat = lstatSync(ledgerFile);
+        if (existingStat.isSymbolicLink() || !existingStat.isFile()) {
+          throw new CliHttpError(
+            403,
+            'workspace_symlink_refused',
+            'Managed worktree ledger path must be a regular non-symlink file.'
+          );
+        }
+      }
+      temporary = `${ledgerFile}.${process.pid}.${Date.now()}.${randomUUID()}.tmp`;
+      const payload = JSON.stringify({ version: 1, paths: [...entries].sort() }, null, 2);
       const fd = openSync(
         temporary,
         fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL,
@@ -613,14 +614,47 @@ export class WorktreeManager {
         );
       }
       renameSync(temporary, ledgerFile);
+    } catch (error) {
+      if (error instanceof CliHttpError) throw error;
+      const msg = error instanceof Error ? error.message : String(error);
+      throw new CliHttpError(
+        500,
+        'worktree_ledger_write_failed',
+        `Failed to persist managed worktree ledger '${ledgerFile}': ${msg}`
+      );
     } finally {
-      if (pathEntryExists(temporary)) {
+      if (temporary !== undefined && pathEntryExists(temporary)) {
         try {
           unlinkSync(temporary);
         } catch {
           // ignore cleanup failure
         }
       }
+    }
+  }
+
+  async #isChatFullySettled(summary: ChatSummary): Promise<boolean> {
+    if (summary.currentInputId !== undefined || summary.currentExecutionId !== undefined) {
+      return false;
+    }
+    const PAGE_SIZE = 200;
+    let afterOrder = 0;
+    for (;;) {
+      const page = await this.#chat.service.inputs(summary.chatId, {
+        afterOrder,
+        limit: PAGE_SIZE
+      });
+      if (!isChatTurnSettled(summary, page)) {
+        return false;
+      }
+      if (page.length < PAGE_SIZE) {
+        return true;
+      }
+      const tailOrder = page[page.length - 1]?.queueOrder;
+      if (typeof tailOrder !== 'number' || tailOrder <= afterOrder) {
+        return true;
+      }
+      afterOrder = tailOrder;
     }
   }
 
@@ -1011,13 +1045,16 @@ export class WorktreeManager {
       }
 
       const isManaged = !isMain && this.#isManagedWorktreePath(entry.path, ledger);
-      const boundChats = (chatsByCanonicalDir.get(entry.path) ?? []).map((c) => ({
-        chatId: c.chatId,
-        title: c.title,
-        roleId: c.roleId,
-        status: c.status,
-        running: c.currentExecutionId !== undefined || c.currentInputId !== undefined
-      }));
+      const rawBound = chatsByCanonicalDir.get(entry.path) ?? [];
+      const boundChats = await Promise.all(
+        rawBound.map(async (c) => ({
+          chatId: c.chatId,
+          title: c.title,
+          roleId: c.roleId,
+          status: c.status,
+          running: !(await this.#isChatFullySettled(c))
+        }))
+      );
 
       worktrees.push({
         path: entry.path,
@@ -1177,9 +1214,15 @@ export class WorktreeManager {
       this.#recordManagedLedgerEntry(canonicalCreated);
     } catch (ledgerError) {
       this.#workspaceRoots.revokeManagedWorktree(canonicalCreated);
-      await runSafeGit(repoRoot, ['worktree', 'remove', '--force', canonicalCreated]).catch(
-        () => undefined
-      );
+      const rmFailRes = await runSafeGit(repoRoot, [
+        'worktree',
+        'remove',
+        '--force',
+        canonicalCreated
+      ]).catch(() => undefined);
+      if (rmFailRes === undefined || rmFailRes.code !== 0) {
+        rmSync(canonicalCreated, { recursive: true, force: true });
+      }
       await runSafeGit(repoRoot, ['worktree', 'prune']).catch(() => undefined);
       throw ledgerError;
     }
@@ -1401,8 +1444,7 @@ export class WorktreeManager {
             );
           }
           for (const chat of chatsAtPath) {
-            const inputs = await this.#chat.service.inputs(chat.chatId, { limit: 100 });
-            if (!isChatTurnSettled(chat, inputs)) {
+            if (!(await this.#isChatFullySettled(chat))) {
               throw new CliHttpError(
                 409,
                 'worktree_chat_busy',
@@ -1416,8 +1458,7 @@ export class WorktreeManager {
             if (typeof maybeRestore === 'function') {
               dispatchRestores.push(maybeRestore);
             }
-            const inputs = await this.#chat.service.inputs(chat.chatId, { limit: 100 });
-            if (!isChatTurnSettled(chat, inputs)) {
+            if (!(await this.#isChatFullySettled(chat))) {
               try {
                 await this.#chat.service.stop(chat.chatId, { operationId: randomUUID() });
               } catch (stopError) {
@@ -1451,12 +1492,13 @@ export class WorktreeManager {
 
         for (const chat of recheckById.values()) {
           let fresh: ChatSummary;
-          let latestInputs: readonly ChatInputView[];
+          let settled = false;
           try {
-            [fresh, latestInputs] = await Promise.all([
-              this.#chat.service.read(chat.chatId),
-              this.#chat.service.inputs(chat.chatId, { limit: 200 })
-            ]);
+            fresh = await this.#chat.service.read(chat.chatId);
+            if (fresh.status === 'archived') {
+              continue;
+            }
+            settled = await this.#isChatFullySettled(fresh);
           } catch {
             throw new CliHttpError(
               409,
@@ -1464,13 +1506,7 @@ export class WorktreeManager {
               `Failed to verify settle state for chat '${chat.title}' (${chat.chatId}) before removing worktree '${entry.path}'; worktree was preserved.`
             );
           }
-          if (fresh.status === 'archived') {
-            continue;
-          }
-          const dualIdsBusy =
-            fresh.currentInputId !== undefined || fresh.currentExecutionId !== undefined;
-          const tailUnsettled = !isChatTurnSettled(fresh, latestInputs);
-          if (force ? dualIdsBusy || tailUnsettled : tailUnsettled) {
+          if (!settled) {
             throw new CliHttpError(
               409,
               force ? 'worktree_chat_stop_timeout' : 'worktree_chat_busy',
