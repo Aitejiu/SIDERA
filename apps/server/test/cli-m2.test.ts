@@ -16,6 +16,7 @@ import path from 'node:path';
 
 import { afterEach, describe, expect, it } from 'vitest';
 
+import { ChatModuleError } from '@sidera/chat';
 import type { OarRuntimeAdapter } from '@sidera/runtime';
 
 import { createSideraApp, type SideraApp } from '../src/app.js';
@@ -1441,13 +1442,13 @@ describe('CLI-M2 WorktreeManager, DispatchCoordinator & Zero-Polling Coalescer',
       insertRow('dsp_cap_3', w3);
 
       // Reset quiet window every 80ms; maxCoalesceWindowMs=200 forces flush by ~200ms rather than 120*3!
-      coordinator.markDone({ callerMode: 'agent_session', callerChatId: w1, summary: 'one' });
+      await coordinator.markDone({ callerMode: 'agent_session', callerChatId: w1, summary: 'one' });
       await new Promise((r) => setTimeout(r, 80));
       clockMs += 80;
-      coordinator.markDone({ callerMode: 'agent_session', callerChatId: w2, summary: 'two' });
+      await coordinator.markDone({ callerMode: 'agent_session', callerChatId: w2, summary: 'two' });
       await new Promise((r) => setTimeout(r, 80));
       clockMs += 80;
-      coordinator.markDone({ callerMode: 'agent_session', callerChatId: w3, summary: 'three' });
+      await coordinator.markDone({ callerMode: 'agent_session', callerChatId: w3, summary: 'three' });
 
       await waitForCondition(() => submittedTexts.length >= 1, 1_000, 15);
       expect(submittedTexts[0]).toContain('dsp_cap_1');
@@ -1636,7 +1637,7 @@ describe('CLI-M2 WorktreeManager, DispatchCoordinator & Zero-Polling Coalescer',
         )
         .run('dsp_r2_cas', parentId, workerId, 'CAS Worker', 'spec', dataDir, 'b1', initialInputId, ts, ts);
 
-      const asked = coordinator.markAsk({
+      const asked = await coordinator.markAsk({
         callerMode: 'agent_session',
         callerChatId: workerId,
         question: 'Choose strategy?'
@@ -1701,7 +1702,7 @@ describe('CLI-M2 WorktreeManager, DispatchCoordinator & Zero-Polling Coalescer',
 
       // 4) Racing replyToQuestion against stopDispatch rejects loser with 409 dispatch_stopped
       failSubmit = false;
-      const askedForStop = coordinator.markAsk({
+      const askedForStop = await coordinator.markAsk({
         callerMode: 'agent_session',
         callerChatId: workerId,
         question: 'Stop race?'
@@ -1751,8 +1752,9 @@ describe('CLI-M2 WorktreeManager, DispatchCoordinator & Zero-Polling Coalescer',
           replaySubmitCalls += 1;
           throw Object.assign(new Error('input id conflict'), { code: 'input_conflict' });
         },
-        readInput: async (_chatId: string, inputId: string) => ({
+        readInput: async (chatId: string, inputId: string) => ({
           inputId,
+          chatId,
           status: 'accepted'
         }),
         subscribeRecords: () => () => undefined
@@ -1780,7 +1782,7 @@ describe('CLI-M2 WorktreeManager, DispatchCoordinator & Zero-Polling Coalescer',
         )
         .run('dsp_replay', parentId, wReplay, 'Replay', 'spec', dataDir1, 'b1', ts, ts);
 
-      coordReplay.markDone({ callerMode: 'agent_session', callerChatId: wReplay, summary: 'done' });
+      await coordReplay.markDone({ callerMode: 'agent_session', callerChatId: wReplay, summary: 'done' });
       await waitForCondition(() => coordReplay.getDispatch('dsp_replay')?.pendingWakeup === false, 1_500, 15);
       await new Promise((r) => setTimeout(r, 120));
       expect(replaySubmitCalls).toBe(1);
@@ -1841,7 +1843,7 @@ describe('CLI-M2 WorktreeManager, DispatchCoordinator & Zero-Polling Coalescer',
         )
         .run('dsp_retry_cap', parentId, wFail, 'RetryCap', 'spec', dataDir2, 'b2', ts, ts);
 
-      coordRetry.markDone({ callerMode: 'agent_session', callerChatId: wFail, summary: 'done' });
+      await coordRetry.markDone({ callerMode: 'agent_session', callerChatId: wFail, summary: 'done' });
       await waitForCondition(() => transientSubmitCalls === 4, 2_000, 15);
       await new Promise((r) => setTimeout(r, 150));
       expect(transientSubmitCalls).toBe(4);
@@ -2232,5 +2234,798 @@ describe('CLI-M2 WorktreeManager, DispatchCoordinator & Zero-Polling Coalescer',
     await new Promise((r) => setTimeout(r, 180));
     const coordPromptsAfter = fake.prompts.filter((p) => p.input.includes('<sidera_dispatch_wakeup')).length;
     expect(coordPromptsAfter).toBe(coordPromptsBefore);
+  });
+
+  it('R3-01: worktree rm --force refuses destructive removal on stop timeout, restores dispatch/auth, completes after settle, and rejects incomplete archives', async () => {
+    const dataDir = temporaryDirectory('sidera-m2-r3-stop-to-data-');
+    const repoDir = initGitRepo(realpathSync(temporaryDirectory('sidera-m2-r3-stop-to-repo-')));
+    const db = openDatabase({
+      dataDir,
+      migrations: [{ module: 'server', migrations: SERVER_CLI_MIGRATIONS }]
+    });
+    const registry = new WorkspaceRootRegistry({
+      dataDir,
+      projectRoots: [repoDir]
+    });
+
+    const parentId = randomUUID();
+    const busyChatId = randomUUID();
+    const activeInputId = randomUUID();
+    const activeExecId = randomUUID();
+    let keepBusy = true;
+    let forceArchiveBusy = false;
+    let activeWtPath = '';
+
+    const fakeChatModule = {
+      service: {
+        list: async () => [
+          {
+            chatId: busyChatId,
+            parentChatId: parentId,
+            roleId: randomUUID(),
+            title: 'Long Stop Worker',
+            directory: activeWtPath,
+            status: 'active',
+            queuePaused: false,
+            ...(keepBusy
+              ? { currentInputId: activeInputId, currentExecutionId: activeExecId }
+              : {}),
+            settings: {},
+            revision: 2,
+            createdAt: new Date().toISOString(),
+            updatedAt: new Date().toISOString()
+          }
+        ],
+        read: async () => ({
+          chatId: busyChatId,
+          parentChatId: parentId,
+          roleId: randomUUID(),
+          title: 'Long Stop Worker',
+          directory: activeWtPath,
+          status: 'active',
+          queuePaused: false,
+          ...(keepBusy
+            ? { currentInputId: activeInputId, currentExecutionId: activeExecId }
+            : {}),
+          settings: {},
+          revision: 2,
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString()
+        }),
+        inputs: async () => [
+          {
+            inputId: activeInputId,
+            chatId: busyChatId,
+            status: keepBusy ? 'running' : 'interrupted',
+            queueOrder: 1
+          }
+        ],
+        stop: async () => ({
+          operationId: randomUUID(),
+          chatId: busyChatId,
+          status: 'accepted',
+          reasonCode: 'stop_requested'
+        }),
+        archive: async () => {
+          if (forceArchiveBusy) {
+            throw new ChatModuleError('chat_busy', 'Compaction still active', 'chat_busy');
+          }
+          return {
+            chatId: busyChatId,
+            status: 'archived',
+            revision: 3
+          };
+        },
+        subscribeRecords: () => () => undefined
+      }
+    } as never;
+
+    const coordinator = new DispatchCoordinator({
+      db: db.db,
+      chat: fakeChatModule,
+      cliAuth: new CliAuthManager({ dataDir }),
+      uiEvents: new UiEventBus(),
+      quietWindowMs: 50
+    });
+    const mgr = new WorktreeManager({
+      dataDir,
+      workspaceRoots: registry,
+      chat: fakeChatModule
+    });
+    const wtCreated = await mgr.createWorktree({
+      caller: { mode: 'local_owner', orchestrationDepth: 0 },
+      name: 'r3-long-stop',
+      branch: 'feat/r3-long-stop',
+      repo: repoDir
+    });
+    activeWtPath = wtCreated.path;
+
+    const ts = new Date().toISOString();
+    db.db
+      .prepare(
+        `INSERT INTO server_cli_dispatches (
+          dispatch_id, parent_chat_id, worker_chat_id, title, spec, repo_root,
+          worktree_path, branch, managed_worktree, status, active_input_id,
+          pending_wakeup, wakeup_seq, events_json, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, 'running', ?, 0, 0, '[]', ?, ?)`
+      )
+      .run(
+        'dsp_r3_longstop',
+        parentId,
+        busyChatId,
+        'Long Stop',
+        'spec',
+        repoDir,
+        wtCreated.path,
+        'feat/r3-long-stop',
+        activeInputId,
+        ts,
+        ts
+      );
+    coordinator.start();
+
+    try {
+      // 1) Runtime still holds dual IDs beyond 5s timeout -> 409 worktree_chat_stop_timeout;
+      //    worktree directory, git registration, dynamic auth, and running dispatch are ALL preserved!
+      await expect(
+        mgr.removeWorktree({
+          caller: { mode: 'local_owner', orchestrationDepth: 0 },
+          target: 'feat/r3-long-stop',
+          repo: repoDir,
+          force: true,
+          archiveChats: true,
+          onBeforeForceStopChat: (chatId) => coordinator.forceStopDispatchForChat(chatId)
+        })
+      ).rejects.toMatchObject({ statusCode: 409, code: 'worktree_chat_stop_timeout' });
+
+      expect(existsSync(wtCreated.path)).toBe(true);
+      const listAfterTimeout = await mgr.listWorktrees({
+        caller: { mode: 'local_owner', orchestrationDepth: 0 },
+        repo: repoDir
+      });
+      expect(listAfterTimeout.worktrees.some((w) => w.path === wtCreated.path)).toBe(true);
+      expect(registry.isManagedWorktree(wtCreated.path)).toBe(true);
+      expect(coordinator.getDispatch('dsp_r3_longstop')?.status).toBe('running');
+
+      // 2) Once runtime finishes settling, retry succeeds and archives cleanly
+      keepBusy = false;
+      const retryOk = await mgr.removeWorktree({
+        caller: { mode: 'local_owner', orchestrationDepth: 0 },
+        target: 'feat/r3-long-stop',
+        repo: repoDir,
+        force: true,
+        archiveChats: true,
+        onBeforeForceStopChat: (chatId) => coordinator.forceStopDispatchForChat(chatId)
+      });
+      expect(retryOk.forced).toBe(true);
+      expect(retryOk.archivedChatIds).toEqual([busyChatId]);
+      expect(existsSync(wtCreated.path)).toBe(false);
+      expect(coordinator.getDispatch('dsp_r3_longstop')?.status).toBe('stopped');
+
+      // 3) Persistent archive busy after removal must fail loudly with 409 worktree_archive_incomplete
+      keepBusy = false;
+      forceArchiveBusy = true;
+      const wtArchiveFail = await mgr.createWorktree({
+        caller: { mode: 'local_owner', orchestrationDepth: 0 },
+        name: 'r3-archive-fail',
+        branch: 'feat/r3-archive-fail',
+        repo: repoDir
+      });
+      activeWtPath = wtArchiveFail.path;
+      await expect(
+        mgr.removeWorktree({
+          caller: { mode: 'local_owner', orchestrationDepth: 0 },
+          target: 'feat/r3-archive-fail',
+          repo: repoDir,
+          force: true,
+          archiveChats: true
+        })
+      ).rejects.toMatchObject({ statusCode: 409, code: 'worktree_archive_incomplete' });
+    } finally {
+      coordinator.close();
+      db.close();
+    }
+  }, 20_000);
+
+  it('R3-02: DispatchCoordinator serializes per-dispatch concurrency, preserves watchers cleanly, and surfaces 409 dispatch_interrupt_failed without idempotency poison', async () => {
+    const dataDir = temporaryDirectory('sidera-m2-r3-lock-data-');
+    const db = openDatabase({
+      dataDir,
+      migrations: [{ module: 'server', migrations: SERVER_CLI_MIGRATIONS }]
+    });
+    const parentId = randomUUID();
+    const workerId = randomUUID();
+    let failResumeCallsRemaining = 0;
+    const submittedInputs: Array<{ inputId: string; text: string }> = [];
+    const listenerSet = new Set<() => void>();
+
+    const fakeChat = {
+      service: {
+        read: async (id: string) => ({
+          chatId: id,
+          roleId: randomUUID(),
+          title: 'Worker',
+          status: 'active',
+          queuePaused: true,
+          settings: {},
+          revision: 1,
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString()
+        }),
+        resumeQueue: async () => {
+          await new Promise((r) => setTimeout(r, 15));
+          if (failResumeCallsRemaining > 0) {
+            failResumeCallsRemaining -= 1;
+            throw new ChatModuleError('chat_busy', 'pause lock active', 'chat_busy');
+          }
+        },
+        submit: async (_id: string, input: { readonly inputId: string; readonly text: string }) => {
+          submittedInputs.push(input);
+          return { inputId: input.inputId, status: 'accepted' };
+        },
+        subscribeRecords: (_chatId: string, listener: () => void) => {
+          listenerSet.add(listener);
+          return () => listenerSet.delete(listener);
+        }
+      }
+    } as never;
+
+    const coordinator = new DispatchCoordinator({
+      db: db.db,
+      chat: fakeChat,
+      cliAuth: new CliAuthManager({ dataDir }),
+      uiEvents: new UiEventBus(),
+      quietWindowMs: 50
+    });
+
+    try {
+      const ts = new Date().toISOString();
+      db.db
+        .prepare(
+          `INSERT INTO server_cli_dispatches (
+            dispatch_id, parent_chat_id, worker_chat_id, title, spec,
+            worktree_path, branch, managed_worktree, status,
+            pending_wakeup, wakeup_seq, events_json, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, 'running', 0, 0, '[]', ?, ?)`
+        )
+        .run('dsp_r3_conc', parentId, workerId, 'Conc', 'spec', dataDir, 'b1', ts, ts);
+
+      const asked1 = await coordinator.markAsk({
+        callerMode: 'agent_session',
+        callerChatId: workerId,
+        question: 'Conc Question?'
+      });
+
+      // Group A: concurrent replyToQuestion (resumeQueue fails) + sendToWorker (succeeds)
+      // Must serialize cleanly: 1 input submitted, watcher active, send wins!
+      failResumeCallsRemaining = 1;
+      const [resReplyA, resSendA] = await Promise.allSettled([
+        coordinator.replyToQuestion({
+          callerMode: 'local_owner',
+          questionId: asked1.questionId,
+          body: 'Failed reply'
+        }),
+        coordinator.sendToWorker({
+          callerMode: 'local_owner',
+          dispatchId: 'dsp_r3_conc',
+          body: 'Successful follow-up'
+        })
+      ]);
+      expect(resReplyA.status).toBe('rejected');
+      expect(resSendA.status).toBe('fulfilled');
+      expect(submittedInputs).toHaveLength(1);
+      expect(submittedInputs[0]!.text).toBe('Successful follow-up');
+      expect(listenerSet.size).toBe(1);
+      expect(coordinator.getDispatch('dsp_r3_conc')?.status).toBe('running');
+      expect(coordinator.getDispatch('dsp_r3_conc')?.activeInputId).toBe(submittedInputs[0]!.inputId);
+
+      // Group B: back on waiting_answer, BOTH concurrent replyToQuestion and sendToWorker fail resumeQueue
+      const asked2 = await coordinator.markAsk({
+        callerMode: 'agent_session',
+        callerChatId: workerId,
+        question: 'Preserved Question?'
+      });
+      expect(listenerSet.size).toBe(0);
+      failResumeCallsRemaining = 2;
+      const [resReplyB, resSendB] = await Promise.allSettled([
+        coordinator.replyToQuestion({
+          callerMode: 'local_owner',
+          questionId: asked2.questionId,
+          body: 'Fail both 1'
+        }),
+        coordinator.sendToWorker({
+          callerMode: 'local_owner',
+          dispatchId: 'dsp_r3_conc',
+          body: 'Fail both 2'
+        })
+      ]);
+      expect(resReplyB.status).toBe('rejected');
+      expect(resSendB.status).toBe('rejected');
+      expect(submittedInputs).toHaveLength(1);
+      const afterBothFail = coordinator.getDispatch('dsp_r3_conc')!;
+      expect(afterBothFail.status).toBe('waiting_answer');
+      expect(afterBothFail.pendingQuestionId).toBe(asked2.questionId);
+      expect(afterBothFail.pendingQuestion).toBe('Preserved Question?');
+      expect(listenerSet.size).toBe(0);
+    } finally {
+      coordinator.close();
+      db.close();
+    }
+
+    // Subtest ②: `send --interrupt` hitting operation_conflict via HTTP / CLI fails 409 without caching idempotent 200
+    const appDataDir = temporaryDirectory('sidera-m2-r3-intr-data-');
+    const repoDir = initGitRepo(temporaryDirectory('sidera-m2-r3-intr-repo-'));
+    const fake = createControllableOarAdapter({ onPrompt: async () => 'hold' });
+    const app = await createSideraApp({
+      dataDir: appDataDir,
+      runtimeOarAdapter: fake.adapter,
+      runtimePollIntervalMs: 20,
+      chatPollIntervalMs: 20
+    });
+    openApps.push(app);
+    await app.app.listen({ host: '127.0.0.1', port: 0 });
+
+    const { roleId } = await seedRole(app, 'codex', appDataDir, 'R3-Intr-Role');
+    const coord = await app.modules.chat.service.create({
+      roleId,
+      title: 'Coord Intr',
+      workspaceDirectory: repoDir
+    });
+    const started = await runCliJson(
+      [
+        'dispatch',
+        'start',
+        '--title',
+        'Interrupt Fail',
+        '--worktree',
+        'new',
+        '--repo',
+        repoDir,
+        '--branch',
+        'dispatch/r3-intr-fail',
+        '--parent',
+        coord.chatId,
+        '--spec',
+        'Hold turn'
+      ],
+      appDataDir,
+      { cwd: repoDir }
+    );
+    expect(started.code, started.rawStderr).toBe(0);
+    const dspId = String(started.data.dispatchId);
+    const workerChatId = String(started.data.subtaskChatId);
+    await waitForCondition(async () => (await app.modules.chat.service.read(workerChatId)).currentInputId !== undefined);
+
+    const origInterrupt = app.modules.chat.service.interruptAndSend.bind(app.modules.chat.service);
+    app.modules.chat.service.interruptAndSend = async () => {
+      throw new ChatModuleError('operation_conflict', 'Concurrent priority stop won', 'operation_conflict');
+    };
+
+    const opId = randomUUID();
+    try {
+      const firstAttempt = await runCliJson(
+        ['dispatch', 'send', dspId, '--body', 'Queued urgent note', '--interrupt', '--retry-operation', opId],
+        appDataDir
+      );
+      expect(firstAttempt.code).toBe(1);
+      expect(firstAttempt.error?.code).toBe('dispatch_interrupt_failed');
+
+      // Retrying with same operationId must NOT return cached 200 OK
+      const retryAttempt = await runCliJson(
+        ['dispatch', 'send', dspId, '--body', 'Queued urgent note', '--interrupt', '--retry-operation', opId],
+        appDataDir
+      );
+      expect(retryAttempt.code).toBe(1);
+
+      const dspAfter = (await runCliJson(['dispatch', 'show', dspId], appDataDir)).data;
+      expect(dspAfter.status).toBe('running');
+      const workerInputs = await app.modules.chat.service.inputs(workerChatId, { limit: 10 });
+      expect(workerInputs.some((i) => i.text === 'Queued urgent note')).toBe(true);
+    } finally {
+      app.modules.chat.service.interruptAndSend = origInterrupt;
+    }
+  });
+
+  it('R3-03: #flushParentWakeups replays frozen batch idempotently across restart, separates new wakeup B@1, and refuses false clears', async () => {
+    // 1) End-to-end frozen A@1 + new B@1 across app restart with real @sidera/chat
+    const dataDir = temporaryDirectory('sidera-m2-r3-batch-data-');
+    const repoDir = initGitRepo(temporaryDirectory('sidera-m2-r3-batch-repo-'));
+    const fake = createControllableOarAdapter();
+    let app1: SideraApp | undefined = await createSideraApp({
+      dataDir,
+      runtimeOarAdapter: fake.adapter,
+      runtimePollIntervalMs: 20,
+      chatPollIntervalMs: 20,
+      dispatchQuietWindowMs: 40
+    });
+    openApps.push(app1);
+    await app1.app.listen({ host: '127.0.0.1', port: 0 });
+
+    const { roleId } = await seedRole(app1, 'codex', dataDir, 'R3-Batch-Role');
+    const coord = await app1.modules.chat.service.create({
+      roleId,
+      title: 'Coord Batch',
+      workspaceDirectory: repoDir
+    });
+    const workerA = await app1.modules.chat.service.create({
+      roleId,
+      title: 'Worker A',
+      workspaceDirectory: repoDir,
+      parentChatId: coord.chatId
+    });
+    const workerB = await app1.modules.chat.service.create({
+      roleId,
+      title: 'Worker B',
+      workspaceDirectory: repoDir,
+      parentChatId: coord.chatId
+    });
+
+    // Pre-commit A@1 into parent chat BEFORE crash & close app1
+    const frozenAInputId = randomUUID();
+    await app1.modules.chat.service.submit(coord.chatId, {
+      inputId: frozenAInputId,
+      kind: 'message',
+      text: `<sidera_dispatch_wakeup parent_chat_id="${coord.chatId}" event_count="1" still_running="1">\n[1] DONE · dsp_r3_a — Worker A\n</sidera_dispatch_wakeup>`
+    });
+    await runCliJson(['chat', 'wait', '--chat', coord.chatId, '--timeout', '5'], dataDir);
+    await app1.close();
+    openApps.pop();
+    app1 = undefined;
+
+    // Seed frozen A@1 (wakeup_input_id = frozenAInputId) and new un-frozen B@1 into SQLite while down
+    const rawDb = openDatabase({ dataDir, migrations: [] });
+    const ts = new Date().toISOString();
+    const ins = rawDb.db.prepare(
+      `INSERT INTO server_cli_dispatches (
+        dispatch_id, parent_chat_id, worker_chat_id, title, spec,
+        worktree_path, branch, managed_worktree, status, summary,
+        pending_wakeup, last_event_kind, wakeup_seq, wakeup_input_id, wakeup_batch_seq,
+        events_json, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, 'spec', ?, ?, 1, 'done', ?, 1, 'done', 1, ?, ?, '[]', ?, ?)`
+    );
+    ins.run('dsp_r3_a', coord.chatId, workerA.chatId, 'Worker A', repoDir, 'ba', 'A ok', frozenAInputId, 1, ts, ts);
+    ins.run('dsp_r3_b', coord.chatId, workerB.chatId, 'Worker B', repoDir, 'bb', 'B ok', null, null, ts, ts);
+    rawDb.close();
+
+    const app2 = await createSideraApp({
+      dataDir,
+      runtimeOarAdapter: fake.adapter,
+      runtimePollIntervalMs: 20,
+      chatPollIntervalMs: 20,
+      dispatchQuietWindowMs: 40
+    });
+    openApps.push(app2);
+    await app2.app.listen({ host: '127.0.0.1', port: 0 });
+
+    await waitForCondition(() => {
+      const rows = app2.database.db
+        .prepare(
+          "SELECT dispatch_id, pending_wakeup, wakeup_input_id, wakeup_batch_seq FROM server_cli_dispatches WHERE dispatch_id IN ('dsp_r3_a', 'dsp_r3_b')"
+        )
+        .all() as Array<{
+        readonly dispatch_id: string;
+        readonly pending_wakeup: number;
+        readonly wakeup_input_id: string | null;
+        readonly wakeup_batch_seq: number | null;
+      }>;
+      return (
+        rows.length === 2 &&
+        rows.every(
+          (r) => r.pending_wakeup === 0 && r.wakeup_input_id === null && r.wakeup_batch_seq === null
+        )
+      );
+    }, 3_000, 20);
+
+    const parentInputs = await app2.modules.chat.service.inputs(coord.chatId, { limit: 20 });
+    const occurrencesOfA = parentInputs.filter((i) => i.text.includes('dsp_r3_a'));
+    const occurrencesOfB = parentInputs.filter((i) => i.text.includes('dsp_r3_b'));
+    expect(occurrencesOfA).toHaveLength(1);
+    expect(occurrencesOfA[0]!.inputId).toBe(frozenAInputId);
+    expect(occurrencesOfB).toHaveLength(1);
+    expect(occurrencesOfB[0]!.text).not.toContain('dsp_r3_a');
+
+    // 2) Fault injection: transient read failure + other-chat input_conflict never drop pending_wakeup,
+    //    whereas explicit ChatModuleError('chat_not_found') clears cleanly.
+    const unitDataDir = temporaryDirectory('sidera-m2-r3-err-data-');
+    const unitDb = openDatabase({
+      dataDir: unitDataDir,
+      migrations: [{ module: 'server', migrations: SERVER_CLI_MIGRATIONS }]
+    });
+    const pId = randomUUID();
+    const otherChatId = randomUUID();
+    const wId = randomUUID();
+    let mode: 'transient_read' | 'other_chat_conflict' | 'chat_not_found' = 'transient_read';
+
+    const coordUnit = new DispatchCoordinator({
+      db: unitDb.db,
+      chat: {
+        service: {
+          read: async (id: string) => {
+            if (mode === 'transient_read') {
+              throw new Error('transient_sqlite_busy');
+            }
+            if (mode === 'chat_not_found') {
+              throw new ChatModuleError('chat_not_found', 'deleted', 'chat_not_found');
+            }
+            return {
+              chatId: id,
+              roleId: randomUUID(),
+              title: 'Parent',
+              status: 'active',
+              queuePaused: false,
+              settings: {},
+              revision: 1,
+              createdAt: ts,
+              updatedAt: ts
+            };
+          },
+          submit: async () => {
+            throw new ChatModuleError('input_conflict', 'used elsewhere', 'input_conflict');
+          },
+          readInput: async (_cid: string, inputId: string) => ({
+            inputId,
+            chatId: otherChatId,
+            status: 'accepted'
+          }),
+          subscribeRecords: () => () => undefined
+        }
+      } as never,
+      cliAuth: new CliAuthManager({ dataDir: unitDataDir }),
+      uiEvents: new UiEventBus(),
+      quietWindowMs: 10,
+      maxCoalesceWindowMs: 20
+    });
+
+    try {
+      unitDb.db
+        .prepare(
+          `INSERT INTO server_cli_dispatches (
+            dispatch_id, parent_chat_id, worker_chat_id, title, spec,
+            worktree_path, branch, managed_worktree, status,
+            pending_wakeup, wakeup_seq, events_json, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, 'spec', ?, 'b1', 1, 'running', 0, 0, '[]', ?, ?)`
+        )
+        .run('dsp_r3_err', pId, wId, 'Err', unitDataDir, ts, ts);
+
+      await coordUnit.markDone({ callerMode: 'agent_session', callerChatId: wId, summary: 'done' });
+      await new Promise((r) => setTimeout(r, 120));
+      expect(coordUnit.getDispatch('dsp_r3_err')?.pendingWakeup).toBe(true);
+
+      // Conflict owned by otherChatId must NOT clear pending_wakeup!
+      mode = 'other_chat_conflict';
+      await coordUnit.markDone({ callerMode: 'agent_session', callerChatId: wId, summary: 'done 2' });
+      await new Promise((r) => setTimeout(r, 120));
+      expect(coordUnit.getDispatch('dsp_r3_err')?.pendingWakeup).toBe(true);
+
+      // Genuine ChatModuleError('chat_not_found') clears cleanly
+      mode = 'chat_not_found';
+      await coordUnit.markDone({ callerMode: 'agent_session', callerChatId: wId, summary: 'done 3' });
+      await waitForCondition(() => coordUnit.getDispatch('dsp_r3_err')?.pendingWakeup === false, 1_500, 15);
+    } finally {
+      coordUnit.close();
+      unitDb.close();
+    }
+  });
+
+  it('R3-04: DispatchCoordinator paginates inputs past 100 entries to detect interrupted pause blocker accurately', async () => {
+    const dataDir = temporaryDirectory('sidera-m2-r3-page-data-');
+    const db = openDatabase({
+      dataDir,
+      migrations: [{ module: 'server', migrations: SERVER_CLI_MIGRATIONS }]
+    });
+    const parentId = randomUUID();
+    const parentId2 = randomUUID();
+    const workerId = randomUUID();
+    const workerId2 = randomUUID();
+    const ts = new Date().toISOString();
+
+    // 102 inputs: 1..100 succeeded, 101 interrupted (paused), 102 pending active_input_id
+    const allWorkerInputs: Array<{
+      readonly inputId: string;
+      readonly chatId: string;
+      readonly status: string;
+      readonly queueOrder: number;
+    }> = [];
+    for (let order = 1; order <= 100; order += 1) {
+      allWorkerInputs.push({ inputId: randomUUID(), chatId: workerId, status: 'succeeded', queueOrder: order });
+    }
+    allWorkerInputs.push({ inputId: randomUUID(), chatId: workerId, status: 'interrupted', queueOrder: 101 });
+    const pendingLastId = randomUUID();
+    allWorkerInputs.push({ inputId: pendingLastId, chatId: workerId, status: 'pending', queueOrder: 102 });
+
+    // Cross-page boundary (201 inputs): 1..199 succeeded, 200 interrupted (tail of page 1), 201 pending (page 2)
+    const multiPageInputs: Array<{
+      readonly inputId: string;
+      readonly chatId: string;
+      readonly status: string;
+      readonly queueOrder: number;
+    }> = [];
+    for (let order = 1; order <= 199; order += 1) {
+      multiPageInputs.push({ inputId: randomUUID(), chatId: workerId2, status: 'succeeded', queueOrder: order });
+    }
+    multiPageInputs.push({ inputId: randomUUID(), chatId: workerId2, status: 'interrupted', queueOrder: 200 });
+    const pendingLastId2 = randomUUID();
+    multiPageInputs.push({ inputId: pendingLastId2, chatId: workerId2, status: 'pending', queueOrder: 201 });
+
+    const parentWakeups = new Map<string, string[]>();
+    const coordinator = new DispatchCoordinator({
+      db: db.db,
+      chat: {
+        service: {
+          read: async (id: string) => ({
+            chatId: id,
+            roleId: randomUUID(),
+            title: id === workerId || id === workerId2 ? 'Worker' : 'Parent',
+            status: 'active',
+            queuePaused: id === workerId || id === workerId2,
+            settings: {},
+            revision: 1,
+            createdAt: ts,
+            updatedAt: ts
+          }),
+          inputs: async (id: string, opts: { afterOrder?: number; limit?: number } = {}) => {
+            const after = opts.afterOrder ?? 0;
+            const limit = Math.min(opts.limit ?? 100, 200);
+            const source = id === workerId2 ? multiPageInputs : allWorkerInputs;
+            return source.filter((item) => item.queueOrder > after).slice(0, limit);
+          },
+          submit: async (id: string, input: { readonly text: string }) => {
+            const list = parentWakeups.get(id) ?? [];
+            list.push(input.text);
+            parentWakeups.set(id, list);
+            return { inputId: randomUUID(), status: 'accepted' };
+          },
+          subscribeRecords: () => () => undefined
+        }
+      } as never,
+      cliAuth: new CliAuthManager({ dataDir }),
+      uiEvents: new UiEventBus(),
+      quietWindowMs: 25
+    });
+
+    try {
+      const insertStmt = db.db.prepare(
+        `INSERT INTO server_cli_dispatches (
+          dispatch_id, parent_chat_id, worker_chat_id, title, spec,
+          worktree_path, branch, managed_worktree, status,
+          active_input_id, pending_wakeup, wakeup_seq, events_json, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, 'spec', ?, ?, 1, 'running', ?, 0, 0, '[]', ?, ?)`
+      );
+      insertStmt.run('dsp_r3_page', parentId, workerId, 'Paged', dataDir, 'b1', pendingLastId, ts, ts);
+      insertStmt.run('dsp_r3_page2', parentId2, workerId2, 'Paged2', dataDir, 'b2', pendingLastId2, ts, ts);
+
+      coordinator.start();
+
+      await waitForCondition(
+        () =>
+          (parentWakeups.get(parentId)?.length ?? 0) === 1 &&
+          (parentWakeups.get(parentId2)?.length ?? 0) === 1,
+        2_000,
+        15
+      );
+      await new Promise((r) => setTimeout(r, 100));
+      expect(parentWakeups.get(parentId)).toHaveLength(1);
+      expect(parentWakeups.get(parentId)![0]).toContain('worker_turn_interrupted');
+      expect(parentWakeups.get(parentId2)).toHaveLength(1);
+      expect(parentWakeups.get(parentId2)![0]).toContain('worker_turn_interrupted');
+      expect(coordinator.getDispatch('dsp_r3_page')?.escalationReason).toBe('worker_turn_interrupted');
+      expect(coordinator.getDispatch('dsp_r3_page2')?.escalationReason).toBe('worker_turn_interrupted');
+    } finally {
+      coordinator.close();
+      db.close();
+    }
+  });
+
+  it('R3-05: strict explicit --path creates & lists consistent isManaged=true via ledger while rejecting outward escape symlinks under alias/real-sub', async () => {
+    const dataDir = temporaryDirectory('sidera-m2-r3-mgt-data-');
+    const realTarget = realpathSync(temporaryDirectory('sidera-m2-r3-mgt-real-'));
+    const realSub = path.join(realTarget, 'real-sub');
+    mkdirSync(realSub, { recursive: true });
+    const aliasBase = temporaryDirectory('sidera-m2-r3-mgt-alias-');
+    const aliasLink = path.join(aliasBase, 'alias');
+    symlinkSync(realTarget, aliasLink);
+    const rootViaAlias = path.join(aliasLink, 'real-sub');
+
+    const outsideDir = realpathSync(temporaryDirectory('sidera-m2-r3-mgt-out-'));
+    const outsideExistingChild = path.join(outsideDir, 'existing-child');
+    mkdirSync(outsideExistingChild, { recursive: true });
+
+    const repoInside = initGitRepo(path.join(rootViaAlias, 'app-repo'));
+    const fake = createControllableOarAdapter();
+    const app = await createSideraApp({
+      dataDir,
+      runtimeOarAdapter: fake.adapter,
+      projectRoots: [rootViaAlias],
+      strictProjectRoots: true
+    });
+    openApps.push(app);
+    await app.app.listen({ host: '127.0.0.1', port: 0 });
+
+    const explicitWt = path.join(rootViaAlias, 'explicit-managed-wt');
+    const created = await runCliJson(
+      [
+        'worktree',
+        'create',
+        '--name',
+        'explicit-mgt',
+        '--branch',
+        'feat/r3-explicit-mgt',
+        '--path',
+        explicitWt,
+        '--repo',
+        repoInside
+      ],
+      dataDir
+    );
+    expect(created.code, created.rawStderr).toBe(0);
+    expect(created.data.isManaged).toBe(true);
+    const canonicalExplicitWt = String(created.data.path);
+
+    // Manual external git worktree add inside sandbox must remain isManaged: false
+    const manualWt = path.join(realSub, 'manual-external-wt');
+    execFileSync('git', ['worktree', 'add', '-b', 'feat/r3-manual-ext', manualWt, 'HEAD'], {
+      cwd: repoInside
+    });
+
+    const listed = await runCliJson(['worktree', 'list', '--repo', repoInside], dataDir);
+    expect(listed.code, listed.rawStderr).toBe(0);
+    const listedItems = listed.data.worktrees as unknown as Array<{
+      readonly path: string;
+      readonly isManaged: boolean;
+      readonly isMain: boolean;
+    }>;
+    const foundExplicit = listedItems.find((w) => w.path === canonicalExplicitWt);
+    const foundManual = listedItems.find((w) => w.path === manualWt);
+    expect(foundExplicit?.isManaged).toBe(true);
+    expect(foundManual?.isManaged).toBe(false);
+
+    // Removing removes entry from managed-worktree-ledger.json cleanly
+    const ledgerPath = path.join(realpathSync(dataDir), 'managed-worktree-ledger.json');
+    expect((JSON.parse(readFileSync(ledgerPath, 'utf8')) as { paths: string[] }).paths).toContain(
+      canonicalExplicitWt
+    );
+    const rmRes = await runCliJson(
+      ['worktree', 'rm', 'feat/r3-explicit-mgt', '--repo', repoInside],
+      dataDir
+    );
+    expect(rmRes.code, rmRes.rawStderr).toBe(0);
+    expect((JSON.parse(readFileSync(ledgerPath, 'utf8')) as { paths: string[] }).paths).not.toContain(
+      canonicalExplicitWt
+    );
+
+    // Outward escape symlink inside alias/real-sub is rejected with 403 workspace_symlink_refused
+    const escapeLink = path.join(realSub, 'escape-out');
+    symlinkSync(outsideDir, escapeLink);
+    const escapeDirect = await runCliJson(
+      [
+        'worktree',
+        'create',
+        '--name',
+        'esc1',
+        '--path',
+        path.join(rootViaAlias, 'escape-out'),
+        '--repo',
+        repoInside
+      ],
+      dataDir
+    );
+    expect(escapeDirect.code).toBe(1);
+    expect(escapeDirect.error?.code).toBe('workspace_symlink_refused');
+
+    const escapeNested = await runCliJson(
+      [
+        'worktree',
+        'create',
+        '--name',
+        'esc2',
+        '--path',
+        path.join(rootViaAlias, 'escape-out', 'existing-child', 'escaped-wt'),
+        '--repo',
+        repoInside
+      ],
+      dataDir
+    );
+    expect(escapeNested.code).toBe(1);
+    expect(escapeNested.error?.code).toBe('workspace_symlink_refused');
   });
 });

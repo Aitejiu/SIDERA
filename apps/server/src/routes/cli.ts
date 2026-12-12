@@ -2284,14 +2284,13 @@ export function registerCliRoutes(
       force: body.force === true,
       hasDispatchForWorktree: (parentChatId, wtPath) =>
         dispatchCoordinator?.hasDispatchForWorktree(parentChatId, wtPath) ?? false,
-      onBeforeForceStopChat: (chatId) => {
-        dispatchCoordinator?.forceStopDispatchForChat(chatId);
+      onBeforeForceStopChat: (chatId) =>
+        dispatchCoordinator?.forceStopDispatchForChat(chatId),
+      onChatArchived: (archivedId) => {
+        uiEvents.publish({ type: 'chats.changed', chatId: archivedId, reason: 'worktree_removed' });
       }
     });
 
-    for (const archivedId of result.archivedChatIds) {
-      uiEvents.publish({ type: 'chats.changed', chatId: archivedId, reason: 'worktree_removed' });
-    }
     return sendCliSuccess(reply, result);
   });
 
@@ -2541,7 +2540,7 @@ export function registerCliRoutes(
       caller.mode === 'agent_session'
         ? (caller.dispatchId ?? auth.getChatDispatchId(caller.chatId))
         : undefined;
-    const dispatch = coordinator.markDone({
+    const dispatch = await coordinator.markDone({
       callerMode: caller.mode,
       ...(caller.mode === 'agent_session' ? { callerChatId: caller.chatId } : {}),
       ...(callerDispatchId === undefined ? {} : { callerDispatchId }),
@@ -2564,7 +2563,7 @@ export function registerCliRoutes(
       caller.mode === 'agent_session'
         ? (caller.dispatchId ?? auth.getChatDispatchId(caller.chatId))
         : undefined;
-    const result = coordinator.markAsk({
+    const result = await coordinator.markAsk({
       callerMode: caller.mode,
       ...(caller.mode === 'agent_session' ? { callerChatId: caller.chatId } : {}),
       ...(callerDispatchId === undefined ? {} : { callerDispatchId }),

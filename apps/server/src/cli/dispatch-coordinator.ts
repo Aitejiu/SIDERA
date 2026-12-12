@@ -4,7 +4,12 @@ import path from 'node:path';
 
 import type Database from 'better-sqlite3';
 
-import type { ChatInputView, ChatModule, ChatSummary } from '@sidera/chat';
+import {
+  ChatModuleError,
+  type ChatInputView,
+  type ChatModule,
+  type ChatSummary
+} from '@sidera/chat';
 
 import type { ModuleMigration } from '../storage/database.js';
 import { CliHttpError, type CliAuthManager } from './auth.js';
@@ -51,6 +56,13 @@ export const SERVER_CLI_MIGRATIONS: readonly ModuleMigration[] = [
         dispatch_id TEXT,
         created_at TEXT NOT NULL
       );`
+    ]
+  },
+  {
+    id: '0002-cli-dispatch-wakeup-batch',
+    statements: [
+      `ALTER TABLE server_cli_dispatches ADD COLUMN wakeup_input_id TEXT;`,
+      `ALTER TABLE server_cli_dispatches ADD COLUMN wakeup_batch_seq INTEGER;`
     ]
   }
 ];
@@ -116,6 +128,8 @@ interface SqliteDispatchRow {
   readonly pending_wakeup: number;
   readonly last_event_kind: string | null;
   readonly wakeup_seq: number;
+  readonly wakeup_input_id: string | null;
+  readonly wakeup_batch_seq: number | null;
   readonly events_json: string;
   readonly created_at: string;
   readonly updated_at: string;
@@ -385,6 +399,7 @@ export class DispatchCoordinator {
   readonly #now: () => number;
   readonly #workerStates = new Map<string, WorkerEvaluationState>();
   readonly #parentStates = new Map<string, ParentCoalesceState>();
+  readonly #dispatchLocks = new Map<string, Promise<void>>();
   #closed = false;
 
   constructor(options: DispatchCoordinatorOptions) {
@@ -402,6 +417,28 @@ export class DispatchCoordinator {
 
   #nowIso(): string {
     return new Date(this.#now()).toISOString();
+  }
+
+  async #withDispatchLock<T>(dispatchId: string, fn: () => Promise<T>): Promise<T> {
+    const previous = this.#dispatchLocks.get(dispatchId) ?? Promise.resolve();
+    let release!: () => void;
+    const next = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const queued = previous.then(
+      () => next,
+      () => next
+    );
+    this.#dispatchLocks.set(dispatchId, queued);
+    await previous.catch(() => undefined);
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (this.#dispatchLocks.get(dispatchId) === queued) {
+        this.#dispatchLocks.delete(dispatchId);
+      }
+    }
   }
 
   getChatOrchestrationMeta(
@@ -582,117 +619,143 @@ export class DispatchCoordinator {
     return this.getDispatch(dispatchId)!;
   }
 
-  markDone(input: {
+  async markDone(input: {
     readonly callerMode: 'local_owner' | 'agent_session';
     readonly callerChatId?: string;
     readonly callerDispatchId?: string;
     readonly dispatchId?: string;
     readonly summary: string;
     readonly reportFile?: string;
-  }): DispatchRecord {
-    const dispatch = this.#resolveWorkerTargetDispatch(input);
-    if (dispatch.status === 'stopped') {
-      throw new CliHttpError(
-        409,
-        'dispatch_stopped',
-        `Dispatch '${dispatch.dispatchId}' has already been stopped by the coordinator.`
-      );
-    }
-
-    let reportPath: string | null = dispatch.reportPath;
-    let finalSummary = input.summary.trim();
+  }): Promise<DispatchRecord> {
+    const initial = this.#resolveWorkerTargetDispatch(input);
+    const finalSummary = input.summary.trim();
     if (finalSummary === '') {
       throw new CliHttpError(400, 'invalid_request', "'summary' must be a non-empty string.");
     }
-    if (input.reportFile !== undefined) {
-      reportPath = resolveSafeReportFile(dispatch.worktreePath, input.reportFile);
-    }
 
-    const nowIso = this.#nowIso();
-    const events = [
-      ...dispatch.events,
-      {
-        kind: 'done',
-        at: nowIso,
-        summary: finalSummary,
-        ...(reportPath === null ? {} : { reportPath })
+    return this.#withDispatchLock(initial.dispatchId, async () => {
+      const dispatch = this.getDispatch(initial.dispatchId);
+      if (dispatch === undefined) {
+        throw new CliHttpError(
+          404,
+          'dispatch_not_found',
+          `Dispatch '${initial.dispatchId}' was not found.`
+        );
       }
-    ];
+      if (dispatch.status === 'stopped') {
+        throw new CliHttpError(
+          409,
+          'dispatch_stopped',
+          `Dispatch '${dispatch.dispatchId}' has already been stopped by the coordinator.`
+        );
+      }
 
-    this.#db
-      .prepare(
-        `UPDATE server_cli_dispatches
-         SET status = 'done',
-             summary = ?,
-             report_path = ?,
-             pending_question_id = NULL,
-             pending_question = NULL,
-             escalation_reason = NULL,
-             pending_wakeup = 1,
-             last_event_kind = 'done',
-             wakeup_seq = wakeup_seq + 1,
-             events_json = ?,
-             updated_at = ?
-         WHERE dispatch_id = ?`
-      )
-      .run(finalSummary, reportPath, JSON.stringify(events), nowIso, dispatch.dispatchId);
+      let reportPath: string | null = dispatch.reportPath;
+      if (input.reportFile !== undefined) {
+        reportPath = resolveSafeReportFile(dispatch.worktreePath, input.reportFile);
+      }
 
-    this.#detachWorkerWatcher(dispatch.workerChatId);
-    this.#scheduleParentWakeup(dispatch.parentChatId);
-    this.#uiEvents.publish({ type: 'chats.changed', chatId: dispatch.workerChatId, reason: 'dispatch_done' });
-    return this.getDispatch(dispatch.dispatchId)!;
+      const nowIso = this.#nowIso();
+      const events = [
+        ...dispatch.events,
+        {
+          kind: 'done',
+          at: nowIso,
+          summary: finalSummary,
+          ...(reportPath === null ? {} : { reportPath })
+        }
+      ];
+
+      this.#db
+        .prepare(
+          `UPDATE server_cli_dispatches
+           SET status = 'done',
+               summary = ?,
+               report_path = ?,
+               pending_question_id = NULL,
+               pending_question = NULL,
+               escalation_reason = NULL,
+               pending_wakeup = 1,
+               last_event_kind = 'done',
+               wakeup_seq = wakeup_seq + 1,
+               wakeup_input_id = NULL,
+               wakeup_batch_seq = NULL,
+               events_json = ?,
+               updated_at = ?
+           WHERE dispatch_id = ?`
+        )
+        .run(finalSummary, reportPath, JSON.stringify(events), nowIso, dispatch.dispatchId);
+
+      this.#detachWorkerWatcher(dispatch.workerChatId);
+      this.#scheduleParentWakeup(dispatch.parentChatId);
+      this.#uiEvents.publish({ type: 'chats.changed', chatId: dispatch.workerChatId, reason: 'dispatch_done' });
+      return this.getDispatch(dispatch.dispatchId)!;
+    });
   }
 
-  markAsk(input: {
+  async markAsk(input: {
     readonly callerMode: 'local_owner' | 'agent_session';
     readonly callerChatId?: string;
     readonly callerDispatchId?: string;
     readonly dispatchId?: string;
     readonly question: string;
-  }): { readonly dispatch: DispatchRecord; readonly questionId: string } {
+  }): Promise<{ readonly dispatch: DispatchRecord; readonly questionId: string }> {
     const question = input.question.trim();
     if (question === '') {
       throw new CliHttpError(400, 'invalid_request', "'question' must be a non-empty string.");
     }
-    const dispatch = this.#resolveWorkerTargetDispatch(input);
-    if (dispatch.status === 'stopped') {
-      throw new CliHttpError(
-        409,
-        'dispatch_stopped',
-        `Dispatch '${dispatch.dispatchId}' has already been stopped by the coordinator.`
-      );
-    }
+    const initial = this.#resolveWorkerTargetDispatch(input);
 
-    const questionId = `q_${randomBytes(8).toString('hex')}`;
-    const nowIso = this.#nowIso();
-    const events = [
-      ...dispatch.events,
-      { kind: 'waiting_answer', at: nowIso, questionId, question }
-    ];
+    return this.#withDispatchLock(initial.dispatchId, async () => {
+      const dispatch = this.getDispatch(initial.dispatchId);
+      if (dispatch === undefined) {
+        throw new CliHttpError(
+          404,
+          'dispatch_not_found',
+          `Dispatch '${initial.dispatchId}' was not found.`
+        );
+      }
+      if (dispatch.status === 'stopped') {
+        throw new CliHttpError(
+          409,
+          'dispatch_stopped',
+          `Dispatch '${dispatch.dispatchId}' has already been stopped by the coordinator.`
+        );
+      }
 
-    this.#db
-      .prepare(
-        `UPDATE server_cli_dispatches
-         SET status = 'waiting_answer',
-             pending_question_id = ?,
-             pending_question = ?,
-             escalation_reason = NULL,
-             pending_wakeup = 1,
-             last_event_kind = 'waiting_answer',
-             wakeup_seq = wakeup_seq + 1,
-             events_json = ?,
-             updated_at = ?
-         WHERE dispatch_id = ?`
-      )
-      .run(questionId, question, JSON.stringify(events), nowIso, dispatch.dispatchId);
+      const questionId = `q_${randomBytes(8).toString('hex')}`;
+      const nowIso = this.#nowIso();
+      const events = [
+        ...dispatch.events,
+        { kind: 'waiting_answer', at: nowIso, questionId, question }
+      ];
 
-    this.#detachWorkerWatcher(dispatch.workerChatId);
-    this.#scheduleParentWakeup(dispatch.parentChatId);
-    this.#uiEvents.publish({ type: 'chats.changed', chatId: dispatch.workerChatId, reason: 'dispatch_ask' });
-    return {
-      dispatch: this.getDispatch(dispatch.dispatchId)!,
-      questionId
-    };
+      this.#db
+        .prepare(
+          `UPDATE server_cli_dispatches
+           SET status = 'waiting_answer',
+               pending_question_id = ?,
+               pending_question = ?,
+               escalation_reason = NULL,
+               pending_wakeup = 1,
+               last_event_kind = 'waiting_answer',
+               wakeup_seq = wakeup_seq + 1,
+               wakeup_input_id = NULL,
+               wakeup_batch_seq = NULL,
+               events_json = ?,
+               updated_at = ?
+           WHERE dispatch_id = ?`
+        )
+        .run(questionId, question, JSON.stringify(events), nowIso, dispatch.dispatchId);
+
+      this.#detachWorkerWatcher(dispatch.workerChatId);
+      this.#scheduleParentWakeup(dispatch.parentChatId);
+      this.#uiEvents.publish({ type: 'chats.changed', chatId: dispatch.workerChatId, reason: 'dispatch_ask' });
+      return {
+        dispatch: this.getDispatch(dispatch.dispatchId)!,
+        questionId
+      };
+    });
   }
 
   async replyToQuestion(input: {
@@ -711,11 +774,11 @@ export class DispatchCoordinator {
       throw new CliHttpError(400, 'invalid_request', "'body' must be a non-empty string.");
     }
 
-    const row = this.#db
+    const initialRow = this.#db
       .prepare('SELECT * FROM server_cli_dispatches WHERE pending_question_id = ?')
       .get(questionId) as SqliteDispatchRow | undefined;
 
-    if (row === undefined) {
+    if (initialRow === undefined) {
       const allRows = this.#db
         .prepare('SELECT * FROM server_cli_dispatches')
         .all() as SqliteDispatchRow[];
@@ -732,6 +795,16 @@ export class DispatchCoordinator {
               'Only the parent coordinator chat or local_owner may reply to this question.'
             );
           }
+          if (
+            candidateRow.status === 'stopped' &&
+            !events.some((ev) => ev.kind === 'replied' && ev.questionId === questionId)
+          ) {
+            throw new CliHttpError(
+              409,
+              'dispatch_stopped',
+              `Dispatch '${candidateRow.dispatch_id}' has already been stopped by the coordinator.`
+            );
+          }
           throw new CliHttpError(
             409,
             'dispatch_question_already_answered',
@@ -746,8 +819,7 @@ export class DispatchCoordinator {
       );
     }
 
-    const dispatch = mapDispatchRow(row);
-    if (input.callerMode === 'agent_session' && dispatch.parentChatId !== input.callerChatId) {
+    if (input.callerMode === 'agent_session' && initialRow.parent_chat_id !== input.callerChatId) {
       throw new CliHttpError(
         403,
         'cli_caller_scope_denied',
@@ -755,89 +827,126 @@ export class DispatchCoordinator {
       );
     }
 
-    const workerSummary = await this.#chat.service.read(dispatch.workerChatId);
-    if (workerSummary.status === 'archived') {
-      throw new CliHttpError(409, 'chat_archived', 'Worker chat is archived.');
-    }
-
-    const replyInputId =
-      input.operationId !== undefined
-        ? deterministicUuid(input.operationId, `dispatch-reply:${questionId}`)
-        : randomUUID();
-    const nowIso = this.#nowIso();
-    const events = [
-      ...dispatch.events,
-      {
-        kind: 'replied',
-        at: nowIso,
-        questionId,
-        reply: bodyText,
-        inputId: replyInputId
+    return this.#withDispatchLock(initialRow.dispatch_id, async () => {
+      const row = this.#db
+        .prepare('SELECT * FROM server_cli_dispatches WHERE dispatch_id = ?')
+        .get(initialRow.dispatch_id) as SqliteDispatchRow | undefined;
+      if (row === undefined) {
+        throw new CliHttpError(
+          404,
+          'dispatch_question_not_found',
+          `Question '${questionId}' was not found.`
+        );
       }
-    ];
-
-    const updateRes = this.#db
-      .prepare(
-        `UPDATE server_cli_dispatches
-         SET status = 'running',
-             pending_question_id = NULL,
-             pending_question = NULL,
-             escalation_reason = NULL,
-             active_input_id = ?,
-             pending_wakeup = 0,
-             last_event_kind = 'replied',
-             events_json = ?,
-             updated_at = ?
-         WHERE dispatch_id = ?
-           AND pending_question_id = ?
-           AND status != 'stopped'`
-      )
-      .run(replyInputId, JSON.stringify(events), nowIso, dispatch.dispatchId, questionId);
-
-    if (updateRes.changes !== 1) {
-      const latest = this.getDispatch(dispatch.dispatchId);
-      if (latest?.status === 'stopped') {
+      const dispatch = mapDispatchRow(row);
+      if (input.callerMode === 'agent_session' && dispatch.parentChatId !== input.callerChatId) {
+        throw new CliHttpError(
+          403,
+          'cli_caller_scope_denied',
+          'Only the parent coordinator chat or local_owner may reply to this question.'
+        );
+      }
+      if (row.status === 'stopped') {
         throw new CliHttpError(
           409,
           'dispatch_stopped',
           `Dispatch '${dispatch.dispatchId}' has already been stopped by the coordinator.`
         );
       }
-      throw new CliHttpError(
-        409,
-        'dispatch_question_already_answered',
-        `Question '${questionId}' on dispatch '${dispatch.dispatchId}' has already been answered.`
-      );
-    }
-
-    this.#attachWorkerWatcher(dispatch.workerChatId);
-
-    try {
-      const formattedReply = `[Coordinator Reply to ${questionId}]\n\n${bodyText}`;
-      if (workerSummary.queuePaused) {
-        await this.#chat.service.resumeQueue(dispatch.workerChatId);
+      if (row.pending_question_id !== questionId) {
+        throw new CliHttpError(
+          409,
+          'dispatch_question_already_answered',
+          `Question '${questionId}' on dispatch '${dispatch.dispatchId}' has already been answered.`
+        );
       }
-      await this.#chat.service.submit(dispatch.workerChatId, {
-        inputId: replyInputId,
-        kind: 'message',
-        text: formattedReply
-      });
-    } catch (error) {
-      if (row.status !== 'running') {
-        this.#detachWorkerWatcher(dispatch.workerChatId);
+
+      const workerSummary = await this.#chat.service.read(dispatch.workerChatId);
+      if (workerSummary.status === 'archived') {
+        throw new CliHttpError(409, 'chat_archived', 'Worker chat is archived.');
       }
-      this.#rollbackDispatchTransition(row, replyInputId);
-      throw error;
-    }
 
-    this.#uiEvents.publish({ type: 'chats.changed', chatId: dispatch.workerChatId, reason: 'dispatch_replied' });
-    this.#uiEvents.publish({ type: 'chats.changed', chatId: dispatch.parentChatId, reason: 'dispatch_replied' });
+      const replyInputId =
+        input.operationId !== undefined
+          ? deterministicUuid(input.operationId, `dispatch-reply:${questionId}`)
+          : randomUUID();
+      const nowIso = this.#nowIso();
+      const events = [
+        ...dispatch.events,
+        {
+          kind: 'replied',
+          at: nowIso,
+          questionId,
+          reply: bodyText,
+          inputId: replyInputId
+        }
+      ];
 
-    return {
-      dispatch: this.getDispatch(dispatch.dispatchId)!,
-      questionId,
-      inputId: replyInputId
-    };
+      const updateRes = this.#db
+        .prepare(
+          `UPDATE server_cli_dispatches
+           SET status = 'running',
+               pending_question_id = NULL,
+               pending_question = NULL,
+               escalation_reason = NULL,
+               active_input_id = ?,
+               pending_wakeup = 0,
+               wakeup_input_id = NULL,
+               wakeup_batch_seq = NULL,
+               last_event_kind = 'replied',
+               events_json = ?,
+               updated_at = ?
+           WHERE dispatch_id = ?
+             AND pending_question_id = ?
+             AND status != 'stopped'`
+        )
+        .run(replyInputId, JSON.stringify(events), nowIso, dispatch.dispatchId, questionId);
+
+      if (updateRes.changes !== 1) {
+        const latest = this.getDispatch(dispatch.dispatchId);
+        if (latest?.status === 'stopped') {
+          throw new CliHttpError(
+            409,
+            'dispatch_stopped',
+            `Dispatch '${dispatch.dispatchId}' has already been stopped by the coordinator.`
+          );
+        }
+        throw new CliHttpError(
+          409,
+          'dispatch_question_already_answered',
+          `Question '${questionId}' on dispatch '${dispatch.dispatchId}' has already been answered.`
+        );
+      }
+
+      let submitCompleted = false;
+      try {
+        const formattedReply = `[Coordinator Reply to ${questionId}]\n\n${bodyText}`;
+        if (workerSummary.queuePaused) {
+          await this.#chat.service.resumeQueue(dispatch.workerChatId);
+        }
+        await this.#chat.service.submit(dispatch.workerChatId, {
+          inputId: replyInputId,
+          kind: 'message',
+          text: formattedReply
+        });
+        submitCompleted = true;
+        this.#attachWorkerWatcher(dispatch.workerChatId);
+      } catch (error) {
+        if (!submitCompleted) {
+          this.#rollbackDispatchTransition(row, replyInputId);
+        }
+        throw error;
+      }
+
+      this.#uiEvents.publish({ type: 'chats.changed', chatId: dispatch.workerChatId, reason: 'dispatch_replied' });
+      this.#uiEvents.publish({ type: 'chats.changed', chatId: dispatch.parentChatId, reason: 'dispatch_replied' });
+
+      return {
+        dispatch: this.getDispatch(dispatch.dispatchId)!,
+        questionId,
+        inputId: replyInputId
+      };
+    });
   }
 
   async sendToWorker(input: {
@@ -848,11 +957,11 @@ export class DispatchCoordinator {
     readonly interrupt?: boolean;
     readonly operationId?: string;
   }): Promise<{ readonly dispatch: DispatchRecord; readonly inputId: string }> {
-    const dispatch = this.getDispatch(input.dispatchId);
-    if (dispatch === undefined) {
+    const initial = this.getDispatch(input.dispatchId);
+    if (initial === undefined) {
       throw new CliHttpError(404, 'dispatch_not_found', `Dispatch '${input.dispatchId}' was not found.`);
     }
-    if (input.callerMode === 'agent_session' && dispatch.parentChatId !== input.callerChatId) {
+    if (input.callerMode === 'agent_session' && initial.parentChatId !== input.callerChatId) {
       throw new CliHttpError(
         403,
         'cli_caller_scope_denied',
@@ -863,82 +972,110 @@ export class DispatchCoordinator {
       throw new CliHttpError(400, 'invalid_request', "'body' must be a non-empty string.");
     }
 
-    const preSummary = await this.#chat.service.read(dispatch.workerChatId);
-    if (preSummary.status === 'archived') {
-      throw new CliHttpError(409, 'chat_archived', 'Worker chat is archived.');
-    }
-
-    const prevRow = this.#db
-      .prepare('SELECT * FROM server_cli_dispatches WHERE dispatch_id = ?')
-      .get(dispatch.dispatchId) as SqliteDispatchRow | undefined;
-    if (prevRow === undefined) {
-      throw new CliHttpError(404, 'dispatch_not_found', `Dispatch '${input.dispatchId}' was not found.`);
-    }
-    const prevDispatch = mapDispatchRow(prevRow);
-
-    const sendInputId =
-      input.operationId !== undefined
-        ? deterministicUuid(input.operationId, `dispatch-send:${dispatch.dispatchId}`)
-        : randomUUID();
-    const nowIso = this.#nowIso();
-    const events = [
-      ...prevDispatch.events,
-      { kind: 'sent', at: nowIso, body: input.body, inputId: sendInputId }
-    ];
-
-    this.#db
-      .prepare(
-        `UPDATE server_cli_dispatches
-         SET status = 'running',
-             pending_question_id = NULL,
-             pending_question = NULL,
-             escalation_reason = NULL,
-             active_input_id = ?,
-             pending_wakeup = 0,
-             last_event_kind = 'sent',
-             events_json = ?,
-             updated_at = ?
-         WHERE dispatch_id = ?`
-      )
-      .run(sendInputId, JSON.stringify(events), nowIso, dispatch.dispatchId);
-
-    this.#attachWorkerWatcher(dispatch.workerChatId);
-
-    try {
-      if (preSummary.queuePaused) {
-        await this.#chat.service.resumeQueue(dispatch.workerChatId);
+    return this.#withDispatchLock(input.dispatchId, async () => {
+      const prevRow = this.#db
+        .prepare('SELECT * FROM server_cli_dispatches WHERE dispatch_id = ?')
+        .get(input.dispatchId) as SqliteDispatchRow | undefined;
+      if (prevRow === undefined) {
+        throw new CliHttpError(404, 'dispatch_not_found', `Dispatch '${input.dispatchId}' was not found.`);
       }
-      await this.#chat.service.submit(dispatch.workerChatId, {
-        inputId: sendInputId,
-        kind: 'message',
-        text: input.body
-      });
+      const prevDispatch = mapDispatchRow(prevRow);
+      if (input.callerMode === 'agent_session' && prevDispatch.parentChatId !== input.callerChatId) {
+        throw new CliHttpError(
+          403,
+          'cli_caller_scope_denied',
+          'Only the parent coordinator chat or local_owner may send follow-up instructions to this dispatch.'
+        );
+      }
+
+      const preSummary = await this.#chat.service.read(prevDispatch.workerChatId);
+      if (preSummary.status === 'archived') {
+        throw new CliHttpError(409, 'chat_archived', 'Worker chat is archived.');
+      }
+
+      const sendInputId =
+        input.operationId !== undefined
+          ? deterministicUuid(input.operationId, `dispatch-send:${prevDispatch.dispatchId}`)
+          : randomUUID();
+      const nowIso = this.#nowIso();
+      const events = [
+        ...prevDispatch.events,
+        { kind: 'sent', at: nowIso, body: input.body, inputId: sendInputId }
+      ];
+
+      this.#db
+        .prepare(
+          `UPDATE server_cli_dispatches
+           SET status = 'running',
+               pending_question_id = NULL,
+               pending_question = NULL,
+               escalation_reason = NULL,
+               active_input_id = ?,
+               pending_wakeup = 0,
+               wakeup_input_id = NULL,
+               wakeup_batch_seq = NULL,
+               last_event_kind = 'sent',
+               events_json = ?,
+               updated_at = ?
+           WHERE dispatch_id = ?`
+        )
+        .run(sendInputId, JSON.stringify(events), nowIso, prevDispatch.dispatchId);
+
+      let submitCompleted = false;
+      try {
+        if (preSummary.queuePaused) {
+          await this.#chat.service.resumeQueue(prevDispatch.workerChatId);
+        }
+        await this.#chat.service.submit(prevDispatch.workerChatId, {
+          inputId: sendInputId,
+          kind: 'message',
+          text: input.body
+        });
+        submitCompleted = true;
+        this.#attachWorkerWatcher(prevDispatch.workerChatId);
+      } catch (error) {
+        if (!submitCompleted) {
+          this.#rollbackDispatchTransition(prevRow, sendInputId);
+        }
+        throw error;
+      }
+
       if (input.interrupt === true && preSummary.currentInputId !== undefined) {
         try {
-          await this.#chat.service.interruptAndSend(dispatch.workerChatId, sendInputId, {
+          await this.#chat.service.interruptAndSend(prevDispatch.workerChatId, sendInputId, {
             operationId:
               input.operationId !== undefined
-                ? deterministicUuid(input.operationId, `dispatch-interrupt:${dispatch.dispatchId}`)
+                ? deterministicUuid(input.operationId, `dispatch-interrupt:${prevDispatch.dispatchId}`)
                 : randomUUID(),
             expectedCurrentInputId: preSummary.currentInputId
           });
-        } catch {
-          // Turn already settled between read and interrupt; queued submission remains valid.
+        } catch (interruptError) {
+          const [freshSummary, freshInput] = await Promise.all([
+            this.#chat.service.read(prevDispatch.workerChatId).catch(() => undefined),
+            this.#chat.service.readInput(prevDispatch.workerChatId, sendInputId).catch(() => undefined)
+          ]);
+          const naturallyAdvanced =
+            freshSummary?.currentInputId === sendInputId ||
+            freshInput?.status === 'running' ||
+            freshInput?.status === 'succeeded';
+          if (!naturallyAdvanced) {
+            const errMsg =
+              interruptError instanceof Error ? interruptError.message : String(interruptError);
+            throw new CliHttpError(
+              409,
+              'dispatch_interrupt_failed',
+              `Message '${sendInputId}' was enqueued on worker chat '${prevDispatch.workerChatId}', but immediate interrupt failed: ${errMsg}`
+            );
+          }
         }
       }
-    } catch (error) {
-      if (prevRow.status !== 'running') {
-        this.#detachWorkerWatcher(dispatch.workerChatId);
-      }
-      this.#rollbackDispatchTransition(prevRow, sendInputId);
-      throw error;
-    }
 
-    this.#uiEvents.publish({ type: 'chats.changed', chatId: dispatch.workerChatId, reason: 'dispatch_sent' });
-    return {
-      dispatch: this.getDispatch(dispatch.dispatchId)!,
-      inputId: sendInputId
-    };
+      this.#uiEvents.publish({ type: 'chats.changed', chatId: prevDispatch.workerChatId, reason: 'dispatch_sent' });
+      return {
+        dispatch: this.getDispatch(prevDispatch.dispatchId)!,
+        inputId: sendInputId
+      };
+    });
   }
 
   async stopDispatch(input: {
@@ -947,11 +1084,11 @@ export class DispatchCoordinator {
     readonly dispatchId: string;
     readonly operationId?: string;
   }): Promise<{ readonly dispatch: DispatchRecord; readonly stopReceipt: unknown }> {
-    const dispatch = this.getDispatch(input.dispatchId);
-    if (dispatch === undefined) {
+    const initial = this.getDispatch(input.dispatchId);
+    if (initial === undefined) {
       throw new CliHttpError(404, 'dispatch_not_found', `Dispatch '${input.dispatchId}' was not found.`);
     }
-    if (input.callerMode === 'agent_session' && dispatch.parentChatId !== input.callerChatId) {
+    if (input.callerMode === 'agent_session' && initial.parentChatId !== input.callerChatId) {
       throw new CliHttpError(
         403,
         'cli_caller_scope_denied',
@@ -959,70 +1096,140 @@ export class DispatchCoordinator {
       );
     }
 
-    const nowIso = this.#nowIso();
-    const events = [...dispatch.events, { kind: 'stopped', at: nowIso }];
+    return this.#withDispatchLock(input.dispatchId, async () => {
+      const dispatch = this.getDispatch(input.dispatchId);
+      if (dispatch === undefined) {
+        throw new CliHttpError(404, 'dispatch_not_found', `Dispatch '${input.dispatchId}' was not found.`);
+      }
+      if (input.callerMode === 'agent_session' && dispatch.parentChatId !== input.callerChatId) {
+        throw new CliHttpError(
+          403,
+          'cli_caller_scope_denied',
+          'Only the parent coordinator chat or local_owner may stop this dispatch.'
+        );
+      }
 
-    // Mark stopped and suppress wakeup BEFORE stopping the chat so stop interruption never escalates.
-    this.#detachWorkerWatcher(dispatch.workerChatId);
-    this.#db
-      .prepare(
-        `UPDATE server_cli_dispatches
-         SET status = 'stopped',
-             pending_question_id = NULL,
-             pending_question = NULL,
-             escalation_reason = NULL,
-             pending_wakeup = 0,
-             last_event_kind = 'stopped',
-             events_json = ?,
-             updated_at = ?
-         WHERE dispatch_id = ?`
-      )
-      .run(JSON.stringify(events), nowIso, dispatch.dispatchId);
+      const nowIso = this.#nowIso();
+      const events = [...dispatch.events, { kind: 'stopped', at: nowIso }];
 
-    const stopOpId =
-      input.operationId !== undefined
-        ? deterministicUuid(input.operationId, `dispatch-stop:${dispatch.dispatchId}`)
-        : randomUUID();
-    const stopReceipt = await this.#chat.service.stop(dispatch.workerChatId, { operationId: stopOpId });
+      // Mark stopped and suppress wakeup BEFORE stopping the chat so stop interruption never escalates.
+      this.#detachWorkerWatcher(dispatch.workerChatId);
+      this.#db
+        .prepare(
+          `UPDATE server_cli_dispatches
+           SET status = 'stopped',
+               pending_question_id = NULL,
+               pending_question = NULL,
+               escalation_reason = NULL,
+               pending_wakeup = 0,
+               wakeup_input_id = NULL,
+               wakeup_batch_seq = NULL,
+               last_event_kind = 'stopped',
+               events_json = ?,
+               updated_at = ?
+           WHERE dispatch_id = ?`
+        )
+        .run(JSON.stringify(events), nowIso, dispatch.dispatchId);
 
-    this.#uiEvents.publish({ type: 'chats.changed', chatId: dispatch.workerChatId, reason: 'dispatch_stopped' });
-    this.#uiEvents.publish({ type: 'chats.changed', chatId: dispatch.parentChatId, reason: 'dispatch_stopped' });
-    return {
-      dispatch: this.getDispatch(dispatch.dispatchId)!,
-      stopReceipt
-    };
+      const stopOpId =
+        input.operationId !== undefined
+          ? deterministicUuid(input.operationId, `dispatch-stop:${dispatch.dispatchId}`)
+          : randomUUID();
+      const stopReceipt = await this.#chat.service.stop(dispatch.workerChatId, { operationId: stopOpId });
+
+      this.#uiEvents.publish({ type: 'chats.changed', chatId: dispatch.workerChatId, reason: 'dispatch_stopped' });
+      this.#uiEvents.publish({ type: 'chats.changed', chatId: dispatch.parentChatId, reason: 'dispatch_stopped' });
+      return {
+        dispatch: this.getDispatch(dispatch.dispatchId)!,
+        stopReceipt
+      };
+    });
   }
 
-  forceStopDispatchForChat(workerChatId: string): DispatchRecord | undefined {
-    const latest = this.findByWorkerChatId(workerChatId);
-    if (latest === undefined || (latest.status !== 'running' && latest.status !== 'waiting_answer')) {
-      return latest;
+  async forceStopDispatchForChat(workerChatId: string): Promise<(() => Promise<void>) | undefined> {
+    const initial = this.findByWorkerChatId(workerChatId);
+    if (initial === undefined || (initial.status !== 'running' && initial.status !== 'waiting_answer')) {
+      return undefined;
     }
-    const nowIso = this.#nowIso();
-    const events = [
-      ...latest.events,
-      { kind: 'stopped', at: nowIso, reason: 'worktree_force_removed' }
-    ];
-    this.#db
-      .prepare(
-        `UPDATE server_cli_dispatches
-         SET status = 'stopped',
-             pending_question_id = NULL,
-             pending_question = NULL,
-             escalation_reason = NULL,
-             pending_wakeup = 0,
-             last_event_kind = 'stopped',
-             events_json = ?,
-             updated_at = ?
-         WHERE dispatch_id = ? AND status IN ('running', 'waiting_answer')`
-      )
-      .run(JSON.stringify(events), nowIso, latest.dispatchId);
-    this.#detachWorkerWatcher(workerChatId);
-    return this.getDispatch(latest.dispatchId);
+
+    return this.#withDispatchLock(initial.dispatchId, async () => {
+      const prevRow = this.#db
+        .prepare('SELECT * FROM server_cli_dispatches WHERE dispatch_id = ?')
+        .get(initial.dispatchId) as SqliteDispatchRow | undefined;
+      if (prevRow === undefined || (prevRow.status !== 'running' && prevRow.status !== 'waiting_answer')) {
+        return undefined;
+      }
+
+      const prevDispatch = mapDispatchRow(prevRow);
+      const nowIso = this.#nowIso();
+      const events = [
+        ...prevDispatch.events,
+        { kind: 'stopped', at: nowIso, reason: 'worktree_force_removed' }
+      ];
+      this.#db
+        .prepare(
+          `UPDATE server_cli_dispatches
+           SET status = 'stopped',
+               pending_question_id = NULL,
+               pending_question = NULL,
+               escalation_reason = NULL,
+               pending_wakeup = 0,
+               wakeup_input_id = NULL,
+               wakeup_batch_seq = NULL,
+               last_event_kind = 'stopped',
+               events_json = ?,
+               updated_at = ?
+           WHERE dispatch_id = ? AND status IN ('running', 'waiting_answer')`
+        )
+        .run(JSON.stringify(events), nowIso, prevDispatch.dispatchId);
+      this.#detachWorkerWatcher(workerChatId);
+
+      return async () => {
+        if (this.#closed) return;
+        await this.#withDispatchLock(prevRow.dispatch_id, async () => {
+          if (this.#closed) return;
+          const res = this.#db
+            .prepare(
+              `UPDATE server_cli_dispatches
+               SET status = ?,
+                   pending_question_id = ?,
+                   pending_question = ?,
+                   escalation_reason = ?,
+                   active_input_id = ?,
+                   pending_wakeup = ?,
+                   last_event_kind = ?,
+                   wakeup_input_id = ?,
+                   wakeup_batch_seq = ?,
+                   events_json = ?,
+                   updated_at = ?
+               WHERE dispatch_id = ? AND status = 'stopped' AND updated_at = ?`
+            )
+            .run(
+              prevRow.status,
+              prevRow.pending_question_id,
+              prevRow.pending_question,
+              prevRow.escalation_reason,
+              prevRow.active_input_id,
+              prevRow.pending_wakeup,
+              prevRow.last_event_kind,
+              prevRow.wakeup_input_id,
+              prevRow.wakeup_batch_seq,
+              prevRow.events_json,
+              prevRow.updated_at,
+              prevRow.dispatch_id,
+              nowIso
+            );
+          if (res.changes === 1 && prevRow.status === 'running') {
+            this.#attachWorkerWatcher(prevRow.worker_chat_id);
+            void this.#evaluateWorkerChat(prevRow.worker_chat_id);
+          }
+        });
+      };
+    });
   }
 
   #rollbackDispatchTransition(prevRow: SqliteDispatchRow, expectedActiveInputId: string): void {
-    this.#db
+    const res = this.#db
       .prepare(
         `UPDATE server_cli_dispatches
          SET status = ?,
@@ -1032,6 +1239,8 @@ export class DispatchCoordinator {
              active_input_id = ?,
              pending_wakeup = ?,
              last_event_kind = ?,
+             wakeup_input_id = ?,
+             wakeup_batch_seq = ?,
              events_json = ?,
              updated_at = ?
          WHERE dispatch_id = ? AND status = 'running' AND active_input_id = ?`
@@ -1044,11 +1253,20 @@ export class DispatchCoordinator {
         prevRow.active_input_id,
         prevRow.pending_wakeup,
         prevRow.last_event_kind,
+        prevRow.wakeup_input_id,
+        prevRow.wakeup_batch_seq,
         prevRow.events_json,
         prevRow.updated_at,
         prevRow.dispatch_id,
         expectedActiveInputId
       );
+    if (res.changes === 1) {
+      if (prevRow.status === 'running') {
+        this.#attachWorkerWatcher(prevRow.worker_chat_id);
+      } else {
+        this.#detachWorkerWatcher(prevRow.worker_chat_id);
+      }
+    }
   }
 
   start(): void {
@@ -1147,6 +1365,30 @@ export class DispatchCoordinator {
     this.#workerStates.delete(workerChatId);
   }
 
+  async #readTailInputs(chatId: string): Promise<readonly ChatInputView[]> {
+    const PAGE_SIZE = 200;
+    let afterOrder = 0;
+    let previousPage: readonly ChatInputView[] = [];
+    for (;;) {
+      const page = await this.#chat.service.inputs(chatId, {
+        afterOrder,
+        limit: PAGE_SIZE
+      });
+      if (page.length === 0) {
+        return previousPage;
+      }
+      if (page.length < PAGE_SIZE) {
+        return previousPage.length === 0 ? page : [...previousPage, ...page];
+      }
+      const tailOrder = page[page.length - 1]?.queueOrder;
+      if (typeof tailOrder !== 'number' || tailOrder <= afterOrder) {
+        return previousPage.length === 0 ? page : [...previousPage, ...page];
+      }
+      previousPage = page;
+      afterOrder = tailOrder;
+    }
+  }
+
   async #evaluateWorkerChat(workerChatId: string): Promise<void> {
     if (this.#closed) return;
     const state = this.#workerStates.get(workerChatId);
@@ -1167,13 +1409,19 @@ export class DispatchCoordinator {
           this.#detachWorkerWatcher(workerChatId);
           return;
         }
+        const inflightLock = this.#dispatchLocks.get(dispatch.dispatchId);
+        if (inflightLock !== undefined) {
+          await inflightLock.catch(() => undefined);
+          state.rerun = true;
+          continue;
+        }
 
         let summary: ChatSummary;
         let inputs: readonly ChatInputView[];
         try {
           [summary, inputs] = await Promise.all([
             this.#chat.service.read(workerChatId),
-            this.#chat.service.inputs(workerChatId, { limit: 100 })
+            this.#readTailInputs(workerChatId)
           ]);
         } catch {
           return;
@@ -1226,6 +1474,11 @@ export class DispatchCoordinator {
                   ? 'worker_turn_failed'
                   : 'worker_exited_without_callback';
 
+        if (this.#dispatchLocks.has(latest.dispatchId)) {
+          state.rerun = true;
+          continue;
+        }
+
         const nowIso = this.#nowIso();
         const latestAgain = this.findByWorkerChatId(workerChatId);
         if (latestAgain === undefined || latestAgain.status !== 'running') {
@@ -1248,6 +1501,8 @@ export class DispatchCoordinator {
                  pending_wakeup = 1,
                  last_event_kind = 'escalated',
                  wakeup_seq = wakeup_seq + 1,
+                 wakeup_input_id = NULL,
+                 wakeup_batch_seq = NULL,
                  events_json = ?,
                  updated_at = ?
              WHERE dispatch_id = ? AND status = 'running'`
@@ -1300,6 +1555,34 @@ export class DispatchCoordinator {
     state.timer.unref?.();
   }
 
+  #freezeWakeupBatch(
+    batchRows: readonly SqliteDispatchRow[],
+    parentChatId: string
+  ): {
+    readonly wakeupInputId: string;
+    readonly snapshots: readonly { readonly dispatchId: string; readonly wakeupSeq: number }[];
+  } {
+    const snapshots = batchRows.map((row) => ({
+      dispatchId: row.dispatch_id,
+      wakeupSeq: row.wakeup_seq
+    }));
+    const wakeupInputId = deterministicUuid(
+      `${parentChatId}:${snapshots.map((s) => `${s.dispatchId}@${s.wakeupSeq}`).join(',')}`,
+      'dispatch-wakeup'
+    );
+    const freezeStmt = this.#db.prepare(
+      `UPDATE server_cli_dispatches
+       SET wakeup_input_id = ?, wakeup_batch_seq = ?
+       WHERE dispatch_id = ? AND wakeup_seq = ? AND pending_wakeup = 1 AND wakeup_input_id IS NULL`
+    );
+    this.#db.transaction(() => {
+      for (const snap of snapshots) {
+        freezeStmt.run(wakeupInputId, snap.wakeupSeq, snap.dispatchId, snap.wakeupSeq);
+      }
+    })();
+    return { wakeupInputId, snapshots };
+  }
+
   async #flushParentWakeups(parentChatId: string): Promise<void> {
     if (this.#closed) return;
     const state = this.#parentStates.get(parentChatId);
@@ -1316,20 +1599,57 @@ export class DispatchCoordinator {
     let scheduleBackoffMs: number | undefined;
 
     try {
-      const pendingRows = (
-        this.#db
-          .prepare(
-            `SELECT * FROM server_cli_dispatches
-             WHERE parent_chat_id = ? AND pending_wakeup = 1
-             ORDER BY updated_at ASC, dispatch_id ASC`
-          )
-          .all(parentChatId) as SqliteDispatchRow[]
-      ).map(mapDispatchRow);
+      const allPendingRows = this.#db
+        .prepare(
+          `SELECT * FROM server_cli_dispatches
+           WHERE parent_chat_id = ? AND pending_wakeup = 1
+           ORDER BY updated_at ASC, dispatch_id ASC`
+        )
+        .all(parentChatId) as SqliteDispatchRow[];
 
-      if (pendingRows.length === 0) {
+      if (allPendingRows.length === 0) {
         flushSucceeded = true;
         state.consecutiveFailures = 0;
         return;
+      }
+
+      const frozenRow = allPendingRows.find((r) => r.wakeup_input_id !== null);
+      let batchRows: SqliteDispatchRow[];
+      let snapshots: readonly { readonly dispatchId: string; readonly wakeupSeq: number }[];
+      let wakeupInputId: string;
+
+      if (frozenRow !== undefined) {
+        const frozenInputId = frozenRow.wakeup_input_id!;
+        batchRows = allPendingRows.filter(
+          (r) =>
+            r.wakeup_input_id === frozenInputId &&
+            r.wakeup_batch_seq !== null &&
+            r.wakeup_batch_seq === r.wakeup_seq
+        );
+        if (batchRows.length === 0) {
+          this.#db
+            .prepare(
+              `UPDATE server_cli_dispatches
+               SET wakeup_input_id = NULL, wakeup_batch_seq = NULL
+               WHERE parent_chat_id = ? AND wakeup_input_id = ?`
+            )
+            .run(parentChatId, frozenInputId);
+          batchRows = allPendingRows.filter((r) => r.wakeup_input_id === null);
+          const frozen = this.#freezeWakeupBatch(batchRows, parentChatId);
+          wakeupInputId = frozen.wakeupInputId;
+          snapshots = frozen.snapshots;
+        } else {
+          wakeupInputId = frozenInputId;
+          snapshots = batchRows.map((r) => ({
+            dispatchId: r.dispatch_id,
+            wakeupSeq: r.wakeup_seq
+          }));
+        }
+      } else {
+        batchRows = allPendingRows;
+        const frozen = this.#freezeWakeupBatch(batchRows, parentChatId);
+        wakeupInputId = frozen.wakeupInputId;
+        snapshots = frozen.snapshots;
       }
 
       const runningCountRow = this.#db
@@ -1339,30 +1659,31 @@ export class DispatchCoordinator {
         .get(parentChatId) as { readonly count: number };
       const runningCount = runningCountRow.count;
 
-      const snapshots = pendingRows.map((item) => ({
-        dispatchId: item.dispatchId,
-        wakeupSeq: item.wakeupSeq
-      }));
-
       let parentChat: ChatSummary | undefined;
+      let parentNotFound = false;
       try {
         parentChat = await this.#chat.service.read(parentChatId);
-      } catch {
-        parentChat = undefined;
+      } catch (readError) {
+        const code = (readError as { readonly code?: unknown })?.code;
+        if (readError instanceof ChatModuleError && code === 'chat_not_found') {
+          parentNotFound = true;
+        } else {
+          throw readError;
+        }
       }
       if (this.#closed) return;
 
-      if (parentChat === undefined || parentChat.status === 'archived') {
+      if (parentNotFound || parentChat?.status === 'archived') {
         this.#clearWakeupSnapshots(snapshots);
         flushSucceeded = true;
         state.consecutiveFailures = 0;
         return;
       }
 
-      const wakeupText = this.#formatWakeupMessage(parentChatId, pendingRows, runningCount);
-      const wakeupInputId = deterministicUuid(
-        `${parentChatId}:${snapshots.map((s) => `${s.dispatchId}@${s.wakeupSeq}`).join(',')}`,
-        'dispatch-wakeup'
+      const wakeupText = this.#formatWakeupMessage(
+        parentChatId,
+        batchRows.map(mapDispatchRow),
+        runningCount
       );
 
       try {
@@ -1371,49 +1692,34 @@ export class DispatchCoordinator {
           kind: 'message',
           text: wakeupText
         });
-        this.#clearWakeupSnapshots(snapshots);
-        flushSucceeded = true;
-        state.consecutiveFailures = 0;
-        if (!this.#closed) {
-          this.#uiEvents.publish({
-            type: 'chats.changed',
-            chatId: parentChatId,
-            reason: 'dispatch_wakeup'
-          });
-        }
-      } catch (error) {
-        const code = (error as { readonly code?: unknown })?.code;
-        if (code === 'chat_archived' || code === 'chat_not_found') {
+      } catch (submitError) {
+        const code = (submitError as { readonly code?: unknown })?.code;
+        if (
+          submitError instanceof ChatModuleError &&
+          (code === 'chat_archived' || code === 'chat_not_found')
+        ) {
           this.#clearWakeupSnapshots(snapshots);
           flushSucceeded = true;
           state.consecutiveFailures = 0;
           return;
         }
-        const alreadyAccepted =
-          code === 'input_conflict' ||
-          (await this.#chat.service.readInput(parentChatId, wakeupInputId).catch(() => undefined)) !==
-            undefined;
-        if (alreadyAccepted) {
-          this.#clearWakeupSnapshots(snapshots);
-          flushSucceeded = true;
-          state.consecutiveFailures = 0;
-          if (!this.#closed) {
-            this.#uiEvents.publish({
-              type: 'chats.changed',
-              chatId: parentChatId,
-              reason: 'dispatch_wakeup'
-            });
-          }
-          return;
+        const existing = await this.#chat.service
+          .readInput(parentChatId, wakeupInputId)
+          .catch(() => undefined);
+        if (existing === undefined || existing.chatId !== parentChatId) {
+          throw submitError;
         }
+      }
 
-        state.consecutiveFailures += 1;
-        if (state.consecutiveFailures <= 3) {
-          scheduleBackoffMs = Math.min(
-            this.#maxCoalesceWindowMs,
-            Math.max(2_000, this.#quietWindowMs) * 2 ** state.consecutiveFailures
-          );
-        }
+      this.#clearWakeupSnapshots(snapshots);
+      flushSucceeded = true;
+      state.consecutiveFailures = 0;
+      if (!this.#closed) {
+        this.#uiEvents.publish({
+          type: 'chats.changed',
+          chatId: parentChatId,
+          reason: 'dispatch_wakeup'
+        });
       }
     } catch {
       state.consecutiveFailures += 1;
@@ -1453,7 +1759,11 @@ export class DispatchCoordinator {
     snapshots: readonly { readonly dispatchId: string; readonly wakeupSeq: number }[]
   ): void {
     const stmt = this.#db.prepare(
-      'UPDATE server_cli_dispatches SET pending_wakeup = 0 WHERE dispatch_id = ? AND wakeup_seq = ?'
+      `UPDATE server_cli_dispatches
+       SET pending_wakeup = 0,
+           wakeup_input_id = NULL,
+           wakeup_batch_seq = NULL
+       WHERE dispatch_id = ? AND wakeup_seq = ?`
     );
     this.#db.transaction(() => {
       for (const snap of snapshots) {

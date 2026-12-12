@@ -1,13 +1,20 @@
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import {
+  closeSync,
+  constants as fsConstants,
   existsSync,
   lstatSync,
   mkdirSync,
+  openSync,
   readdirSync,
+  readFileSync,
   realpathSync,
+  renameSync,
   rmSync,
-  statSync
+  statSync,
+  unlinkSync,
+  writeFileSync
 } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -65,7 +72,10 @@ export interface WorktreeRemoveInput {
   readonly archiveChats?: boolean;
   readonly force?: boolean;
   readonly hasDispatchForWorktree?: (parentChatId: string, worktreePath: string) => boolean;
-  readonly onBeforeForceStopChat?: (chatId: string) => void | Promise<void>;
+  readonly onBeforeForceStopChat?: (
+    chatId: string
+  ) => void | (() => void | Promise<void>) | Promise<void | (() => void | Promise<void>)>;
+  readonly onChatArchived?: (chatId: string) => void | Promise<void>;
 }
 
 export interface WorktreeRemoveResult {
@@ -475,6 +485,147 @@ export class WorktreeManager {
     }
   }
 
+  #managedLedgerFilePath(): string {
+    return path.join(this.#canonicalDataDir(), 'managed-worktree-ledger.json');
+  }
+
+  #readManagedLedger(): Set<string> {
+    const ledgerFile = this.#managedLedgerFilePath();
+    if (!pathEntryExists(ledgerFile)) return new Set();
+    try {
+      const st = lstatSync(ledgerFile);
+      if (st.isSymbolicLink() || !st.isFile()) return new Set();
+      const parsed = JSON.parse(readFileSync(ledgerFile, 'utf8')) as unknown;
+      const rawPaths = Array.isArray(parsed)
+        ? parsed
+        : typeof parsed === 'object' && parsed !== null && 'paths' in parsed
+          ? (parsed as { readonly paths?: unknown }).paths
+          : [];
+      if (!Array.isArray(rawPaths)) return new Set();
+      const entries = new Set<string>();
+      for (const item of rawPaths) {
+        if (typeof item !== 'string' || item.trim() === '') continue;
+        entries.add(path.resolve(item));
+      }
+      return entries;
+    } catch {
+      return new Set();
+    }
+  }
+
+  #writeManagedLedger(entries: ReadonlySet<string>): void {
+    const ledgerDir = this.#canonicalDataDir();
+    mkdirSync(ledgerDir, { recursive: true, mode: 0o700 });
+    const ledgerFile = path.join(ledgerDir, 'managed-worktree-ledger.json');
+    if (pathEntryExists(ledgerFile)) {
+      const existingStat = lstatSync(ledgerFile);
+      if (existingStat.isSymbolicLink() || !existingStat.isFile()) {
+        throw new CliHttpError(
+          403,
+          'workspace_symlink_refused',
+          'Managed worktree ledger path must be a regular non-symlink file.'
+        );
+      }
+    }
+    const temporary = `${ledgerFile}.${process.pid}.${Date.now()}.${randomUUID()}.tmp`;
+    const payload = JSON.stringify({ version: 1, paths: [...entries].sort() }, null, 2);
+    try {
+      const fd = openSync(
+        temporary,
+        fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL,
+        0o600
+      );
+      try {
+        writeFileSync(fd, payload, 'utf8');
+      } finally {
+        closeSync(fd);
+      }
+      if (pathEntryExists(ledgerFile) && lstatSync(ledgerFile).isSymbolicLink()) {
+        throw new CliHttpError(
+          403,
+          'workspace_symlink_refused',
+          'Managed worktree ledger path cannot be replaced with a symbolic link.'
+        );
+      }
+      renameSync(temporary, ledgerFile);
+    } finally {
+      if (pathEntryExists(temporary)) {
+        try {
+          unlinkSync(temporary);
+        } catch {
+          // ignore cleanup failure
+        }
+      }
+    }
+  }
+
+  #recordManagedLedgerEntry(canonicalWorktreePath: string): void {
+    const ledger = this.#readManagedLedger();
+    const normalized = path.resolve(canonicalWorktreePath);
+    if (ledger.has(normalized)) return;
+    ledger.add(normalized);
+    this.#writeManagedLedger(ledger);
+  }
+
+  #removeManagedLedgerEntry(worktreePath: string): void {
+    const ledger = this.#readManagedLedger();
+    const resolved = path.resolve(worktreePath);
+    let changed = ledger.delete(resolved);
+    try {
+      const canonical = realpathSync(resolved);
+      if (ledger.delete(canonical)) changed = true;
+    } catch {
+      // Directory already deleted; normalized entry removal is sufficient.
+    }
+    if (changed) {
+      this.#writeManagedLedger(ledger);
+    }
+  }
+
+  #isManagedWorktreePath(canonicalPath: string, ledger?: ReadonlySet<string>): boolean {
+    const managedBase = this.managedWorktreesRootDir;
+    const isUnderManagedDir =
+      isWithinDirectory(managedBase, canonicalPath) && canonicalPath !== managedBase;
+    const isUnderSandboxWorktrees =
+      this.#workspaceRoots.isStrictProjectRoots &&
+      this.#workspaceRoots
+        .getStaticPinnedRoots()
+        .some((root) =>
+          isWithinDirectory(path.join(root.canonicalPath, '.sidera-worktrees'), canonicalPath)
+        );
+    const activeLedger = ledger ?? this.#readManagedLedger();
+    return (
+      this.#workspaceRoots.isManagedWorktree(canonicalPath) ||
+      isUnderManagedDir ||
+      isUnderSandboxWorktrees ||
+      activeLedger.has(canonicalPath)
+    );
+  }
+
+  #assertNoSymlinkEscapeFromCandidateRoots(
+    resolvedUserPath: string,
+    roots: readonly PinnedAuthorizedRoot[],
+    label: string
+  ): void {
+    let bestPrefix: string | undefined;
+    for (const root of roots) {
+      if (!isPinnedRootStillValid(root)) continue;
+      if (root.resolvedPath !== undefined && isWithinDirectory(root.resolvedPath, resolvedUserPath)) {
+        if (bestPrefix === undefined || root.resolvedPath.length > bestPrefix.length) {
+          bestPrefix = root.resolvedPath;
+        }
+      }
+      if (isWithinDirectory(root.canonicalPath, resolvedUserPath)) {
+        if (bestPrefix === undefined || root.canonicalPath.length > bestPrefix.length) {
+          bestPrefix = root.canonicalPath;
+        }
+      }
+    }
+    if (bestPrefix !== undefined) {
+      assertNoSymlinkBetween(bestPrefix, resolvedUserPath, label);
+    }
+  }
+
   async #validateBranchName(cwd: string, rawBranch: string): Promise<string> {
     const branch = rawBranch.trim();
     if (
@@ -621,11 +772,14 @@ export class WorktreeManager {
       const canonicalTarget = path.join(canonicalAncestor, relRemainder);
 
       if (this.#workspaceRoots.isStrictProjectRoots) {
-        const matched = isPathInsidePinnedRoots(
-          canonicalTarget,
-          this.#workspaceRoots.getStaticPinnedRoots()
-        );
+        const staticRoots = this.#workspaceRoots.getStaticPinnedRoots();
+        const matched = isPathInsidePinnedRoots(canonicalTarget, staticRoots);
         if (matched === undefined) {
+          this.#assertNoSymlinkEscapeFromCandidateRoots(
+            resolved,
+            staticRoots,
+            'Worktree target path'
+          );
           throw new CliHttpError(
             403,
             'project_not_authorized',
@@ -643,6 +797,11 @@ export class WorktreeManager {
       } else if (input.authorizedRoots.hasExplicitProjectRoots) {
         const matched = isPathInsidePinnedRoots(canonicalTarget, input.authorizedRoots.pinnedRoots);
         if (matched === undefined) {
+          this.#assertNoSymlinkEscapeFromCandidateRoots(
+            resolved,
+            input.authorizedRoots.pinnedRoots,
+            'Worktree target path'
+          );
           throw new CliHttpError(
             403,
             'project_not_authorized',
@@ -768,7 +927,7 @@ export class WorktreeManager {
       chatsByCanonicalDir.set(canonicalDir, list);
     }
 
-    const managedBase = this.managedWorktreesRootDir;
+    const ledger = this.#readManagedLedger();
     const worktrees: WorktreeInfo[] = [];
 
     for (let i = 0; i < parsed.length; i += 1) {
@@ -786,20 +945,7 @@ export class WorktreeManager {
         }
       }
 
-      const isUnderManagedDir =
-        isWithinDirectory(managedBase, entry.path) && entry.path !== managedBase;
-      const isUnderSandboxWorktrees =
-        this.#workspaceRoots.isStrictProjectRoots &&
-        this.#workspaceRoots
-          .getStaticPinnedRoots()
-          .some((root) =>
-            isWithinDirectory(path.join(root.canonicalPath, '.sidera-worktrees'), entry.path)
-          );
-      const isManaged =
-        !isMain &&
-        (this.#workspaceRoots.isManagedWorktree(entry.path) ||
-          isUnderManagedDir ||
-          isUnderSandboxWorktrees);
+      const isManaged = !isMain && this.#isManagedWorktreePath(entry.path, ledger);
       const boundChats = (chatsByCanonicalDir.get(entry.path) ?? []).map((c) => ({
         chatId: c.chatId,
         title: c.title,
@@ -959,6 +1105,7 @@ export class WorktreeManager {
         `Created worktree '${canonicalCreated}' could not be authorized under workspace security policy.`
       );
     }
+    this.#recordManagedLedgerEntry(canonicalCreated);
 
     const headShaRes = await runSafeGit(canonicalCreated, ['rev-parse', 'HEAD']).catch(() => ({
       code: 1,
@@ -984,6 +1131,7 @@ export class WorktreeManager {
   /** Best-effort rollback used when spawn/dispatch fails cleanly after creating a worktree. */
   async rollbackCreatedWorktree(repoRoot: string, worktreePath: string): Promise<void> {
     this.#workspaceRoots.revokeManagedWorktree(worktreePath);
+    this.#removeManagedLedgerEntry(worktreePath);
     const rmRes = await runSafeGit(repoRoot, ['worktree', 'remove', '--force', worktreePath]).catch(
       () => undefined
     );
@@ -1065,7 +1213,7 @@ export class WorktreeManager {
       worktreePath: canonicalPath,
       ...(repoRoot === undefined ? {} : { repoRoot }),
       branch: branchRes.code === 0 ? branchRes.stdout.trim() || null : null,
-      isManaged: this.#workspaceRoots.isManagedWorktree(canonicalPath)
+      isManaged: this.#isManagedWorktreePath(canonicalPath)
     };
   }
 
@@ -1170,19 +1318,51 @@ export class WorktreeManager {
         }
       }
     } else {
-      for (const chat of chatsAtPath) {
-        await input.onBeforeForceStopChat?.(chat.chatId);
-        const inputs = await this.#chat.service.inputs(chat.chatId, { limit: 100 });
-        if (
-          !isChatTurnSettled(chat, inputs) ||
-          chat.currentInputId !== undefined ||
-          chat.currentExecutionId !== undefined
-        ) {
-          await this.#chat.service
-            .stop(chat.chatId, { operationId: randomUUID() })
-            .catch(() => undefined);
-          await this.#waitForChatExecutionCleared(chat.chatId, 5_000);
+      const dispatchRestores: Array<() => void | Promise<void>> = [];
+      let restored = false;
+      const restoreDispatches = async () => {
+        if (restored) return;
+        restored = true;
+        for (const restore of dispatchRestores) {
+          await Promise.resolve(restore()).catch(() => undefined);
         }
+      };
+
+      try {
+        for (const chat of chatsAtPath) {
+          const maybeRestore = await input.onBeforeForceStopChat?.(chat.chatId);
+          if (typeof maybeRestore === 'function') {
+            dispatchRestores.push(maybeRestore);
+          }
+          const inputs = await this.#chat.service.inputs(chat.chatId, { limit: 100 });
+          if (!isChatTurnSettled(chat, inputs)) {
+            try {
+              await this.#chat.service.stop(chat.chatId, { operationId: randomUUID() });
+            } catch (stopError) {
+              const fresh = await this.#chat.service.read(chat.chatId).catch(() => undefined);
+              if (
+                fresh === undefined ||
+                fresh.currentInputId !== undefined ||
+                fresh.currentExecutionId !== undefined
+              ) {
+                await restoreDispatches();
+                throw stopError;
+              }
+            }
+            const cleared = await this.#waitForChatExecutionCleared(chat.chatId, 5_000);
+            if (!cleared) {
+              await restoreDispatches();
+              throw new CliHttpError(
+                409,
+                'worktree_chat_stop_timeout',
+                `Chat '${chat.title}' (${chat.chatId}) in worktree '${entry.path}' did not finish stopping within timeout; worktree was preserved.`
+              );
+            }
+          }
+        }
+      } catch (error) {
+        await restoreDispatches();
+        throw error;
       }
     }
 
@@ -1198,6 +1378,7 @@ export class WorktreeManager {
     await runSafeGit(entry.repoRoot, ['worktree', 'prune']).catch(() => undefined);
 
     this.#workspaceRoots.revokeManagedWorktree(entry.path);
+    this.#removeManagedLedgerEntry(entry.path);
 
     const archivedChatIds: string[] = [];
     if (input.archiveChats === true) {
@@ -1205,27 +1386,53 @@ export class WorktreeManager {
         removeCallerChatId === undefined
           ? chatsAtPath
           : chatsAtPath.filter((c) => c.parentChatId === removeCallerChatId);
+      const backoffsMs = [40, 80, 160, 320];
+      const failedArchives: Array<{ readonly chatId: string; readonly reason: string }> = [];
+
       for (const chat of targetArchiveChats) {
-        for (let attempt = 0; attempt < 3; attempt++) {
+        let archivedThisChat = false;
+        let lastErrorMessage = 'unknown archive error';
+        for (let attempt = 0; attempt < 5; attempt++) {
           try {
             const fresh = await this.#chat.service.read(chat.chatId);
             if (fresh.status === 'archived') {
+              archivedChatIds.push(chat.chatId);
+              archivedThisChat = true;
+              await input.onChatArchived?.(chat.chatId);
               break;
             }
             await this.#chat.service.archive(chat.chatId, {
               expectedRevision: fresh.revision
             });
             archivedChatIds.push(chat.chatId);
+            archivedThisChat = true;
+            await input.onChatArchived?.(chat.chatId);
             break;
           } catch (error) {
+            lastErrorMessage = error instanceof Error ? error.message : String(error);
             const code = (error as { readonly code?: unknown })?.code;
-            if ((code === 'revision_conflict' || code === 'chat_busy') && attempt < 2) {
-              await new Promise((resolve) => setTimeout(resolve, 40 * (attempt + 1)));
+            if (
+              (code === 'revision_conflict' || code === 'chat_busy') &&
+              attempt < backoffsMs.length
+            ) {
+              await new Promise((resolve) => setTimeout(resolve, backoffsMs[attempt]!));
               continue;
             }
             break;
           }
         }
+        if (!archivedThisChat) {
+          failedArchives.push({ chatId: chat.chatId, reason: lastErrorMessage });
+        }
+      }
+
+      if (failedArchives.length > 0) {
+        const failedText = failedArchives.map((f) => `${f.chatId}: ${f.reason}`).join('; ');
+        throw new CliHttpError(
+          409,
+          'worktree_archive_incomplete',
+          `Worktree '${entry.path}' was removed, archived [${archivedChatIds.join(', ')}], but failed to archive [${failedText}].`
+        );
       }
     }
 
@@ -1237,30 +1444,30 @@ export class WorktreeManager {
     };
   }
 
-  async #waitForChatExecutionCleared(chatId: string, timeoutMs: number): Promise<void> {
+  async #waitForChatExecutionCleared(chatId: string, timeoutMs: number): Promise<boolean> {
     try {
       const initial = await this.#chat.service.read(chatId);
       if (initial.currentInputId === undefined && initial.currentExecutionId === undefined) {
-        return;
+        return true;
       }
     } catch {
-      return;
+      return false;
     }
 
-    await new Promise<void>((resolve) => {
+    return new Promise<boolean>((resolve) => {
       let settled = false;
       let checking = false;
       let timer: ReturnType<typeof setTimeout> | undefined;
       let pollTimer: ReturnType<typeof setInterval> | undefined;
       let unsubscribe: (() => void) | undefined;
 
-      const finish = () => {
+      const finish = (confirmed: boolean) => {
         if (settled) return;
         settled = true;
         if (timer !== undefined) clearTimeout(timer);
         if (pollTimer !== undefined) clearInterval(pollTimer);
         unsubscribe?.();
-        resolve();
+        resolve(confirmed);
       };
 
       const checkNow = () => {
@@ -1270,14 +1477,26 @@ export class WorktreeManager {
           .read(chatId)
           .then((summary) => {
             if (summary.currentInputId === undefined && summary.currentExecutionId === undefined) {
-              finish();
+              finish(true);
             }
           })
           .catch(() => {
-            finish();
+            finish(false);
           })
           .finally(() => {
             checking = false;
+          });
+      };
+
+      const verifyOrFail = () => {
+        if (settled) return;
+        void this.#chat.service
+          .read(chatId)
+          .then((summary) => {
+            finish(summary.currentInputId === undefined && summary.currentExecutionId === undefined);
+          })
+          .catch(() => {
+            finish(false);
           });
       };
 
@@ -1288,15 +1507,15 @@ export class WorktreeManager {
             checkNow();
           },
           () => {
-            finish();
+            verifyOrFail();
           }
         );
       } catch {
-        finish();
+        finish(false);
         return;
       }
 
-      timer = setTimeout(finish, timeoutMs);
+      timer = setTimeout(verifyOrFail, timeoutMs);
       timer.unref?.();
       pollTimer = setInterval(checkNow, 25);
       pollTimer.unref?.();
