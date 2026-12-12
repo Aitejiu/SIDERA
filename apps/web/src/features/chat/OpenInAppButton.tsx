@@ -167,6 +167,12 @@ function openLocalErrorLabel(error: unknown): string {
         return '工作区不在允许范围内';
       case 'workspace_path_invalid':
         return '路径无效或不存在';
+      case 'workspace_path_not_found':
+        return '未在当前工作区找到目标文件或目录';
+      case 'workspace_path_ambiguous':
+        return error.message;
+      case 'workspace_symlink_refused':
+        return '出于安全限制，暂不支持直接打开符号链接';
       case 'local_app_unavailable':
         return '所选本机应用不可用';
       case 'local_open_failed':

@@ -1,5 +1,7 @@
 // @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
+import fs from 'node:fs';
+import path from 'node:path';
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { createRef } from 'react';
@@ -10,6 +12,7 @@ import { ChatHeaderBar } from '../src/features/chat/ChatHeaderBar.js';
 import { ChatMarkdown } from '../src/features/chat/ChatMarkdown.js';
 import { ChatWorkspace } from '../src/features/chat/ChatWorkspace.js';
 import { ChatWorkspaceDrawer } from '../src/features/chat/ChatWorkspaceDrawer.js';
+import { OpenInAppButton } from '../src/features/chat/OpenInAppButton.js';
 import {
   buildWorkspaceFileIndex,
   hasPendingWorkspaceFileCandidate,
@@ -1018,6 +1021,134 @@ describe('UX-WS-FIX-1 regression suite', () => {
       expect(wtToggle).toHaveAttribute('aria-expanded', 'false');
       expect(wtLane.querySelector('.workbench-branch-group__sessions')).toBeNull();
       expect(mainLane.querySelector('.workbench-branch-group__sessions')).not.toBeNull();
+    });
+  });
+
+  describe('UX-WS-FIX-1 R2 visual polish & OpenInAppButton localized error codes', () => {
+    it('maps workspace_path_not_found, workspace_path_ambiguous, and workspace_symlink_refused to Chinese messages in OpenInAppButton (UX-WSF-P5)', async () => {
+      vi.spyOn(chatApi, 'getLocalApps').mockResolvedValue({
+        apps: [
+          { id: 'cursor', name: 'Cursor', kind: 'editor', available: true, supportsLine: true }
+        ]
+      });
+      const openSpy = vi
+        .spyOn(chatApi, 'openLocalWorkspaceTarget')
+        .mockRejectedValueOnce(
+          new ApiError(404, 'workspace_path_not_found', 'ENOENT raw server detail')
+        )
+        .mockRejectedValueOnce(
+          new ApiError(
+            409,
+            'workspace_path_ambiguous',
+            '工作区存在多个同名文件「index.ts」：src/index.ts, packages/core/index.ts'
+          )
+        )
+        .mockRejectedValueOnce(
+          new ApiError(403, 'workspace_symlink_refused', 'symlink outside workspace')
+        );
+      const onError = vi.fn();
+
+      render(
+        <OpenInAppButton
+          chatId="c-err"
+          relativePath="store.mjs"
+          onError={onError}
+        />
+      );
+
+      const primaryBtn = await screen.findByRole('button', { name: '在 Cursor 打开 store.mjs' });
+
+      fireEvent.click(primaryBtn);
+      await waitFor(() => {
+        expect(onError).toHaveBeenNthCalledWith(1, '未在当前工作区找到目标文件或目录');
+      });
+      expect(onError.mock.calls[0]?.[0]).not.toMatch(/workspace_path_not_found|ENOENT/);
+
+      fireEvent.click(primaryBtn);
+      await waitFor(() => {
+        expect(onError).toHaveBeenNthCalledWith(
+          2,
+          '工作区存在多个同名文件「index.ts」：src/index.ts, packages/core/index.ts'
+        );
+      });
+
+      fireEvent.click(primaryBtn);
+      await waitFor(() => {
+        expect(onError).toHaveBeenNthCalledWith(3, '出于安全限制，暂不支持直接打开符号链接');
+      });
+      expect(openSpy).toHaveBeenCalledTimes(3);
+      expect(onError.mock.calls[2]?.[0]).not.toMatch(/workspace_symlink_refused|symlink/);
+    });
+
+    it('enforces R2 CSS contracts for branch lane width/hover, 620px directory label, semantic preview error card, reduced motion, and split button radii', () => {
+      const css = fs.readFileSync(
+        path.resolve(__dirname, '../src/styles/editorial-studio.css'),
+        'utf8'
+      );
+
+      // UX-WSF-B1: desktop pointer hover recovers padding-right and hides count under hover/focus-within
+      expect(css).toMatch(
+        /@media \(hover: hover\) and \(pointer: fine\) \{[\s\S]*?\.workbench-project-group__toggle \{\s*padding-right:\s*4px;[\s\S]*?\.workbench-project-group__header:hover \.workbench-project-group__count,[\s\S]*?\.workbench-project-group__header:focus-within \.workbench-project-group__count \{\s*opacity:\s*0;/
+      );
+      expect(css).toMatch(
+        /@media \(hover: hover\) and \(pointer: fine\) \{[\s\S]*?\.workbench-branch-group__toggle \{\s*gap:\s*4px;\s*padding-right:\s*4px;[\s\S]*?\.workbench-branch-group__count \{\s*min-width:\s*14px;[\s\S]*?\.workbench-branch-group__header:hover \.workbench-branch-group__count,[\s\S]*?\.workbench-branch-group__header:focus-within \.workbench-branch-group__count \{\s*opacity:\s*0;/
+      );
+
+      // UX-WSF-P1: preserve exact 5 @container breakpoints while keeping directory text at 620px and collapsing at 480px
+      const containerBreakpoints = Array.from(
+        css.matchAll(/@container\s+chat-header\s*\(max-width:\s*(\d+)px\)/g)
+      ).map((match) => Number(match[1]));
+      expect(containerBreakpoints).toEqual([1080, 700, 620, 480, 440]);
+
+      const container620Match =
+        /@container chat-header \(max-width: 620px\) \{([\s\S]*?)\n\}\n\n@container chat-header \(max-width: 480px\)/.exec(
+          css
+        );
+      expect(container620Match).not.toBeNull();
+      expect(container620Match![1]).not.toContain('.chat-header__dir-btn > span');
+      expect(container620Match![1]).toContain('max-width: 144px;');
+
+      const container480Match =
+        /@container chat-header \(max-width: 480px\) \{([\s\S]*?)\n\}\n\n@container chat-header \(max-width: 440px\)/.exec(
+          css
+        );
+      expect(container480Match).not.toBeNull();
+      expect(container480Match![1]).toContain('.chat-header__dir-btn > span');
+      expect(container480Match![1]).not.toContain('.chat-header__brand');
+
+      const container440Match =
+        /@container chat-header \(max-width: 440px\) \{([\s\S]*?)\n\}/.exec(css);
+      expect(container440Match).not.toBeNull();
+      expect(container440Match![1]).not.toContain('.open-in-app--header');
+      expect(container440Match![1]).toContain('.chat-header__git');
+
+      const media640Match =
+        /@media \(max-width: 640px\) \{\s*\.chat-header \{([\s\S]*?)\n\}/.exec(css);
+      expect(media640Match).not.toBeNull();
+      expect(media640Match![1]).not.toContain('.chat-header__brand');
+      expect(media640Match![1]).not.toContain('.chat-header__dir-anchor .open-in-app');
+
+      // UX-WSF-P2: breathing gap + quiet 6px indented lane rail
+      expect(css).toMatch(/\.workbench-branch-group \+ \.workbench-branch-group \{\s*margin-top:\s*6px;/);
+      expect(css).toMatch(
+        /\.workbench-branch-group__sessions \{[\s\S]*?margin-left:\s*6px;\s*padding-left:\s*6px;\s*border-left:\s*1px solid color-mix\(in srgb, var\(--line\) 72%, transparent\);/
+      );
+
+      // UX-WSF-P3: semantic preview error card & prefers-reduced-motion coverage
+      expect(css).toMatch(
+        /\.workspace-file-preview__status--error \{[\s\S]*?color:\s*var\(--blocked\);[\s\S]*?border-radius:\s*var\(--radius-md\);[\s\S]*?color-mix\(in srgb, var\(--blocked\) 7%, var\(--surface\)\)/
+      );
+      expect(css).toMatch(
+        /@media \(prefers-reduced-motion: reduce\) \{[\s\S]*?\.workbench-project-group__count,[\s\S]*?\.workbench-branch-group__actions,[\s\S]*?\.workbench-branch-group__count \{\s*transition:\s*none;/
+      );
+
+      // UX-WSF-P4: split open-in-app inner radii
+      expect(css).toMatch(
+        /\.open-in-app__primary \{\s*border-radius:\s*calc\(var\(--radius-md\) - 1px\) 0 0 calc\(var\(--radius-md\) - 1px\);/
+      );
+      expect(css).toMatch(
+        /\.open-in-app__caret \{[\s\S]*?border-radius:\s*0 calc\(var\(--radius-md\) - 1px\) calc\(var\(--radius-md\) - 1px\) 0;/
+      );
     });
   });
 });
