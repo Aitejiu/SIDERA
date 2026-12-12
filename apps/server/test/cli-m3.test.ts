@@ -23,6 +23,7 @@ import {
   buildDescriptorEnv,
   getDaemonStatus,
   installDaemon,
+  quoteSystemdExecArg,
   readDaemonLogs,
   redactDaemonSecrets,
   renderLaunchdPlist,
@@ -34,7 +35,7 @@ import {
   type DaemonCommandResult,
   type DaemonCommandRunner
 } from '../src/cli/daemon.js';
-import { readRuntimeEndpoint } from '../src/cli/endpoint.js';
+import { readRuntimeEndpoint, writeRuntimeEndpointArtifacts } from '../src/cli/endpoint.js';
 import { parseCliArgs } from '../src/cli/parser.js';
 import { runSideraCli } from '../src/cli/runner.js';
 import { buildAgentContextPayload, CLI_COMMAND_SPECS } from '../src/cli/specs.js';
@@ -145,31 +146,73 @@ describe('CLI-M3 Daemon Lifecycle, Descriptor Hardening & Safe Process Control',
     for (const spec of daemonSpecs) {
       expect(spec.mutating).toBe(!readOnly.has(spec.command));
       expect(spec.planAllowed).toBe(readOnly.has(spec.command));
+      expect(spec.ownerOnly === true).toBe(!readOnly.has(spec.command));
     }
 
-    const agentCtx = buildAgentContextPayload({
-      caller: { mode: 'agent_session', permissionMode: 'plan', orchestrationDepth: 0 },
-      baseUrl: 'http://127.0.0.1:4519'
-    });
-    const ctxCommands = agentCtx.commands as Array<{
+    type ContextCommandProjection = {
       readonly path: string;
       readonly mutating: boolean;
       readonly planAllowed: boolean;
+      readonly ownerOnly: boolean;
       readonly allowed: boolean;
-    }>;
-    const ctxMap = new Map(ctxCommands.map((c) => [c.path, c]));
-    expect(ctxMap.get('daemon status')?.allowed).toBe(true);
-    expect(ctxMap.get('daemon logs')?.allowed).toBe(true);
-    for (const mutCmd of [
+    };
+    const mutDaemonCmds = [
       'daemon install',
       'daemon uninstall',
       'daemon start',
       'daemon stop',
       'daemon restart'
-    ]) {
-      expect(ctxMap.get(mutCmd)?.mutating).toBe(true);
-      expect(ctxMap.get(mutCmd)?.planAllowed).toBe(false);
-      expect(ctxMap.get(mutCmd)?.allowed).toBe(false);
+    ] as const;
+
+    // Plan-mode agent_session blocks mutating daemon commands as ownerOnly & !planAllowed
+    const planAgentCtx = buildAgentContextPayload({
+      caller: { mode: 'agent_session', permissionMode: 'plan', orchestrationDepth: 0 },
+      baseUrl: 'http://127.0.0.1:4519'
+    });
+    const planMap = new Map(
+      (planAgentCtx.commands as ContextCommandProjection[]).map((c) => [c.path, c])
+    );
+    expect(planMap.get('daemon status')?.allowed).toBe(true);
+    expect(planMap.get('daemon status')?.ownerOnly).toBe(false);
+    expect(planMap.get('daemon logs')?.allowed).toBe(true);
+    expect(planMap.get('daemon logs')?.ownerOnly).toBe(false);
+    for (const mutCmd of mutDaemonCmds) {
+      expect(planMap.get(mutCmd)?.mutating).toBe(true);
+      expect(planMap.get(mutCmd)?.planAllowed).toBe(false);
+      expect(planMap.get(mutCmd)?.ownerOnly).toBe(true);
+      expect(planMap.get(mutCmd)?.allowed).toBe(false);
+    }
+
+    // Non-plan agent_session (full-access / auto) STILL projects all 5 ownerOnly daemon mutations as allowed: false
+    for (const permissionMode of ['full-access', 'auto'] as const) {
+      const agentCtx = buildAgentContextPayload({
+        caller: { mode: 'agent_session', permissionMode, orchestrationDepth: 0 },
+        baseUrl: 'http://127.0.0.1:4519'
+      });
+      const agentMap = new Map(
+        (agentCtx.commands as ContextCommandProjection[]).map((c) => [c.path, c])
+      );
+      expect(agentMap.get('daemon status')?.allowed).toBe(true);
+      expect(agentMap.get('daemon logs')?.allowed).toBe(true);
+      expect(agentMap.get('chat send')?.allowed).toBe(true);
+      expect(agentMap.get('chat send')?.ownerOnly).toBe(false);
+      for (const mutCmd of mutDaemonCmds) {
+        expect(agentMap.get(mutCmd)?.ownerOnly).toBe(true);
+        expect(agentMap.get(mutCmd)?.allowed).toBe(false);
+      }
+    }
+
+    // local_owner retains allowed: true for ownerOnly daemon commands
+    const ownerCtx = buildAgentContextPayload({
+      caller: { mode: 'local_owner', orchestrationDepth: 0 },
+      baseUrl: 'http://127.0.0.1:4519'
+    });
+    const ownerMap = new Map(
+      (ownerCtx.commands as ContextCommandProjection[]).map((c) => [c.path, c])
+    );
+    for (const mutCmd of mutDaemonCmds) {
+      expect(ownerMap.get(mutCmd)?.ownerOnly).toBe(true);
+      expect(ownerMap.get(mutCmd)?.allowed).toBe(true);
     }
 
     const skillsRes = await execCli(['skills', 'get', 'sidera-cli', '--json']);
@@ -225,7 +268,15 @@ describe('CLI-M3 Daemon Lifecycle, Descriptor Hardening & Safe Process Control',
       [
         'booted with caller SIDERA_CALLER_TOKEN=agent-secret-token-xyz',
         'request header x-sidera-cli-token: my-cli-secret-token',
-        'proxy url http://alice:superpass123@127.0.0.1:7897 ready'
+        'proxy url http://alice:superpass123@127.0.0.1:7897 ready',
+        JSON.stringify({
+          level: 30,
+          localCliToken: 'historical-pino-cli-token-secret',
+          'x-sidera-cli-token': 'pino-hdr-tok-secret',
+          SIDERA_CALLER_TOKEN: 'sidera-v1.eyJ2IjoxfQ.PinoSig_778899',
+          api_key: 'pino-api-key-secret',
+          password: 'pino-password-secret'
+        })
       ].join('\n') + '\n',
       { mode: 0o600 }
     );
@@ -299,6 +350,11 @@ describe('CLI-M3 Daemon Lifecycle, Descriptor Hardening & Safe Process Control',
     expect(logsRes.stdout).not.toContain('my-cli-secret-token');
     expect(logsRes.stdout).not.toContain('superpass123');
     expect(logsRes.stdout).not.toContain('alice:');
+    expect(logsRes.stdout).not.toContain('historical-pino-cli-token-secret');
+    expect(logsRes.stdout).not.toContain('pino-hdr-tok-secret');
+    expect(logsRes.stdout).not.toContain('PinoSig_778899');
+    expect(logsRes.stdout).not.toContain('pino-api-key-secret');
+    expect(logsRes.stdout).not.toContain('pino-password-secret');
     expect(logsRes.stdout).toContain('[REDACTED]');
   });
 
@@ -350,7 +406,7 @@ describe('CLI-M3 Daemon Lifecycle, Descriptor Hardening & Safe Process Control',
 
     const unit = renderSystemdUnit({
       label: 'com.sidera.test-daemon',
-      programArguments: ['/usr/bin/node', '/opt/sidera dir/main.js', 'serve', '--data-dir', spacedDataDir],
+      programArguments: ['/usr/bin/node', '/opt/$HOME/sidera dir/main.js', 'serve', '--data-dir', spacedDataDir],
       env: descEnv,
       workingDirectory: sandbox,
       stdoutLogPath: path.join(logsDir, 'daemon.out.log'),
@@ -358,7 +414,8 @@ describe('CLI-M3 Daemon Lifecycle, Descriptor Hardening & Safe Process Control',
     });
     expect(unit).toContain('# Managed by SIDERA');
     expect(unit).toContain('%%h');
-    expect(unit).toContain('"/opt/sidera dir/main.js"');
+    expect(unit).toContain('"/opt/$$HOME/sidera dir/main.js"');
+    expect(quoteSystemdExecArg('/var/$USER/bin')).toBe('"/var/$$USER/bin"');
     expect(unit).toContain('Environment="SIDERA_DATA_DIR=');
     expect(unit).not.toContain('topsecret');
     expect(unit).not.toContain('OPENAI_API_KEY');
@@ -372,6 +429,28 @@ describe('CLI-M3 Daemon Lifecycle, Descriptor Hardening & Safe Process Control',
     expect(redacted).not.toContain('bob:');
     expect(redacted).not.toContain('abc123def');
     expect(redacted).toContain('[REDACTED]');
+
+    // Pino structured JSON key-value redaction and standalone sidera-v1 token redaction
+    const pinoLine = JSON.stringify({
+      level: 30,
+      msg: 'incoming request',
+      localCliToken: 'old-round-local-cli-token-secret',
+      'x-sidera-cli-token': 'json-header-token-secret',
+      SIDERA_CALLER_TOKEN: 'sidera-v1.eyJ2IjoxLCJtb2RlIjoiYWdlbnRfc2Vzc2lvbiJ9.AbCdEf_1234567890',
+      api_key: 'ak_json_secret_999',
+      secret: 'json-secret-val',
+      password: 'json-password-val',
+      note: 'leaked raw sidera-v1.eyJ2IjoxfQ.StandaloneSig_987654 in trace'
+    });
+    const redactedPino = redactDaemonSecrets(pinoLine);
+    expect(redactedPino).not.toContain('old-round-local-cli-token-secret');
+    expect(redactedPino).not.toContain('json-header-token-secret');
+    expect(redactedPino).not.toContain('AbCdEf_1234567890');
+    expect(redactedPino).not.toContain('ak_json_secret_999');
+    expect(redactedPino).not.toContain('json-secret-val');
+    expect(redactedPino).not.toContain('json-password-val');
+    expect(redactedPino).not.toContain('StandaloneSig_987654');
+    expect(redactedPino).toContain('[REDACTED]');
   });
 
   it('refuses symlinks for serviceDir, descriptor target, logs dir, and log files with 403 daemon_symlink_refused', async () => {
@@ -414,13 +493,28 @@ describe('CLI-M3 Daemon Lifecycle, Descriptor Hardening & Safe Process Control',
     expect(readFileSync(decoyPlist, 'utf8')).toBe('decoy');
     expect(existsSync(dataDir)).toBe(false);
 
-    // 3) Symlinked daemon.out.log rejected on detached start and logs read
+    // 3) Symlinked daemon.out.log rejected on install (ensureLogsReadyForWrite), detached start, and logs read
     const symLogDataDir = path.join(sandbox, 'data-log-sym');
     const logsDir = path.join(symLogDataDir, 'logs');
     mkdirSync(logsDir, { recursive: true, mode: 0o700 });
     const decoyLog = path.join(sandbox, 'decoy.log');
     writeFileSync(decoyLog, 'keep\n', 'utf8');
     symlinkSync(decoyLog, path.join(logsDir, 'daemon.out.log'));
+    const installSvcDir = path.join(sandbox, 'InstallAgents');
+    await expect(
+      installDaemon(
+        {
+          dataDir: symLogDataDir,
+          homeDir: sandbox,
+          env: cleanEnv,
+          platform: 'darwin',
+          uid: 501,
+          commandRunner: noopRunner
+        },
+        { serviceDir: installSvcDir, host: '127.0.0.1', port: 0, start: false }
+      )
+    ).rejects.toMatchObject({ statusCode: 403, code: 'daemon_symlink_refused' });
+    expect(existsSync(path.join(installSvcDir, 'com.sidera.daemon.plist'))).toBe(false);
     await expect(
       startDaemon(
         { dataDir: symLogDataDir, homeDir: sandbox, env: cleanEnv, platform: 'darwin' },
@@ -434,31 +528,62 @@ describe('CLI-M3 Daemon Lifecycle, Descriptor Hardening & Safe Process Control',
   });
 
   it('exercises mock launchd (macOS) and systemd --user (Linux) install, status, start, restart, and uninstall without touching host LaunchAgents or systemd', async () => {
-    // A) macOS launchd supervisor flow
+    // A) macOS launchd supervisor flow (fresh install, reload re-install, idempotent start, restart & fallback, uninstall)
     const macBox = realpathSync(temporaryDirectory('sidera-m3-launchd-'));
     const macDataDir = path.join(macBox, 'Application Support', 'SIDERA');
     const macSvcDir = path.join(macBox, 'LaunchAgents');
     const macEnv = { PATH: '/usr/local/bin:/usr/bin', HOME: macBox };
+    // Live child process used to verify SIDERA PID identity on idempotent supervisor start
+    const fakeMacDaemon = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {
+      stdio: 'ignore'
+    });
+    trackPid(fakeMacDaemon.pid);
+    expect(fakeMacDaemon.pid).toBeDefined();
+
     let launchdLoaded = false;
+    let launchdRunningPid: number | null = null;
+    let failKickstartKillOnce = false;
     const launchdCalls: Array<{ cmd: string; args: readonly string[] }> = [];
     const launchdRunner: DaemonCommandRunner = async (cmd, args): Promise<DaemonCommandResult> => {
       launchdCalls.push({ cmd, args });
+      if (cmd === 'ps') {
+        if (args.includes(String(fakeMacDaemon.pid))) {
+          return { code: 0, stdout: `${process.execPath} ${serverDistMain} serve\n`, stderr: '' };
+        }
+        return { code: 1, stdout: '', stderr: '' };
+      }
       if (cmd !== 'launchctl') return { code: 1, stdout: '', stderr: 'unexpected command' };
       const sub = args[0];
       if (sub === 'print') {
-        return launchdLoaded
-          ? { code: 0, stdout: 'state = running\npid = 43210\n', stderr: '' }
-          : { code: 113, stdout: '', stderr: 'Could not find service' };
+        if (!launchdLoaded) {
+          return { code: 113, stdout: '', stderr: 'Could not find service' };
+        }
+        return {
+          code: 0,
+          stdout:
+            launchdRunningPid !== null
+              ? `state = running\npid = ${launchdRunningPid}\n`
+              : 'state = not running\n',
+          stderr: ''
+        };
       }
       if (sub === 'enable') return { code: 0, stdout: '', stderr: '' };
       if (sub === 'bootstrap') {
         launchdLoaded = true;
         return { code: 0, stdout: '', stderr: '' };
       }
-      if (sub === 'kickstart') return { code: 0, stdout: '', stderr: '' };
+      if (sub === 'kickstart') {
+        if (args[1] === '-k' && failKickstartKillOnce) {
+          failKickstartKillOnce = false;
+          return { code: 1, stdout: '', stderr: 'kickstart failed' };
+        }
+        launchdRunningPid = fakeMacDaemon.pid!;
+        return { code: 0, stdout: '', stderr: '' };
+      }
       if (sub === 'bootout') {
         if (!launchdLoaded) return { code: 3, stdout: '', stderr: 'No such process' };
         launchdLoaded = false;
+        launchdRunningPid = null;
         return { code: 0, stdout: '', stderr: '' };
       }
       return { code: 0, stdout: '', stderr: '' };
@@ -466,7 +591,7 @@ describe('CLI-M3 Daemon Lifecycle, Descriptor Hardening & Safe Process Control',
 
     const macInstall = await installDaemon(
       { dataDir: macDataDir, homeDir: macBox, env: macEnv, platform: 'darwin', uid: 501, commandRunner: launchdRunner },
-      { serviceDir: macSvcDir, port: 0, host: '127.0.0.1', start: true }
+      { serviceDir: macSvcDir, port: 4519, host: '127.0.0.1', start: true }
     );
     expect(macInstall.supervisor).toBe('launchd');
     expect(macInstall.started).toBe(true);
@@ -474,14 +599,98 @@ describe('CLI-M3 Daemon Lifecycle, Descriptor Hardening & Safe Process Control',
     expect(statSync(macInstall.serviceFilePath).mode & 0o777).toBe(0o644);
     expect(statSync(path.join(macDataDir, 'logs')).mode & 0o777).toBe(0o700);
     expect(statSync(macInstall.stdoutLogPath).mode & 0o777).toBe(0o600);
-    expect(launchdCalls.some((c) => c.args[0] === 'bootstrap')).toBe(true);
+    // Fresh install calls launchctl enable exactly ONCE, then bootstrap and kickstart -k
+    expect(launchdCalls.filter((c) => c.args[0] === 'enable')).toHaveLength(1);
+    expect(launchdCalls.map((c) => c.args[0])).toEqual(['print', 'enable', 'bootstrap', 'kickstart']);
 
+    // Re-install with updated port while already loaded MUST bootout -> enable -> bootstrap -> kickstart -k
+    const beforeReinstall = launchdCalls.length;
+    const macReinstall = await installDaemon(
+      { dataDir: macDataDir, homeDir: macBox, env: macEnv, platform: 'darwin', uid: 501, commandRunner: launchdRunner },
+      { serviceDir: macSvcDir, port: 4520, host: '127.0.0.1', start: true }
+    );
+    expect(macReinstall.port).toBe(4520);
+    expect(readFileSync(macReinstall.serviceFilePath, 'utf8')).toContain('<string>4520</string>');
+    const reinstallVerbs = launchdCalls.slice(beforeReinstall).map((c) => c.args[0]);
+    expect(reinstallVerbs).toEqual(['print', 'bootout', 'enable', 'bootstrap', 'kickstart']);
+    expect(launchdCalls.slice(beforeReinstall).filter((c) => c.args[0] === 'enable')).toHaveLength(1);
+
+    // Idempotent start while loaded AND running with verified PID returns alreadyRunning without bootout/kickstart
+    const beforeIdempotentStart = launchdCalls.length;
+    const macIdempotentStart = await startDaemon(
+      { dataDir: macDataDir, homeDir: macBox, env: macEnv, platform: 'darwin', uid: 501, commandRunner: launchdRunner },
+      { serviceDir: macSvcDir, mode: 'supervisor' }
+    );
+    expect(macIdempotentStart).toMatchObject({
+      running: true,
+      started: false,
+      alreadyRunning: true,
+      mode: 'supervisor',
+      pid: fakeMacDaemon.pid
+    });
+    const idempotentCmds = launchdCalls
+      .slice(beforeIdempotentStart)
+      .filter((c) => c.cmd === 'launchctl')
+      .map((c) => c.args[0]);
+    expect(idempotentCmds).toEqual(['print']);
+
+    // Loaded but NOT running: startDaemon runs kickstart (without -k) and NEVER bootout
+    launchdRunningPid = null;
+    const beforeStartLoadedIdle = launchdCalls.length;
+    const macStartLoadedIdle = await startDaemon(
+      { dataDir: macDataDir, homeDir: macBox, env: macEnv, platform: 'darwin', uid: 501, commandRunner: launchdRunner },
+      { serviceDir: macSvcDir, mode: 'supervisor' }
+    );
+    expect(macStartLoadedIdle).toMatchObject({ running: true, started: true, alreadyRunning: false });
+    const startLoadedIdleLaunchctl = launchdCalls
+      .slice(beforeStartLoadedIdle)
+      .filter((c) => c.cmd === 'launchctl');
+    expect(startLoadedIdleLaunchctl.map((c) => c.args[0])).toEqual(['print', 'enable', 'kickstart']);
+    expect(startLoadedIdleLaunchctl.some((c) => c.args.includes('-k'))).toBe(false);
+    expect(startLoadedIdleLaunchctl.some((c) => c.args[0] === 'bootout')).toBe(false);
+
+    // Not loaded yet (installed plist, launchctl print returns 113): startDaemon runs bootstrap + kickstart (no -k, no bootout)
+    launchdLoaded = false;
+    launchdRunningPid = null;
+    const beforeStartUnloaded = launchdCalls.length;
+    const macStartUnloaded = await startDaemon(
+      { dataDir: macDataDir, homeDir: macBox, env: macEnv, platform: 'darwin', uid: 501, commandRunner: launchdRunner },
+      { serviceDir: macSvcDir, mode: 'supervisor' }
+    );
+    expect(macStartUnloaded).toMatchObject({ running: true, started: true, alreadyRunning: false });
+    const startUnloadedLaunchctl = launchdCalls
+      .slice(beforeStartUnloaded)
+      .filter((c) => c.cmd === 'launchctl');
+    expect(startUnloadedLaunchctl.map((c) => c.args[0])).toEqual(['print', 'enable', 'bootstrap', 'kickstart']);
+    expect(startUnloadedLaunchctl.some((c) => c.args.includes('-k'))).toBe(false);
+    expect(startUnloadedLaunchctl.some((c) => c.args[0] === 'bootout')).toBe(false);
+
+    // Restart while loaded executes kickstart -k
+    const beforeRestart = launchdCalls.length;
     const macRestart = await restartDaemon(
       { dataDir: macDataDir, homeDir: macBox, env: macEnv, platform: 'darwin', uid: 501, commandRunner: launchdRunner },
       { serviceDir: macSvcDir, mode: 'auto' }
     );
     expect(macRestart.mode).toBe('supervisor');
-    expect(launchdCalls.some((c) => c.args[0] === 'kickstart' && c.args[1] === '-k')).toBe(true);
+    const restartSlice = launchdCalls.slice(beforeRestart);
+    expect(restartSlice.some((c) => c.args[0] === 'kickstart' && c.args[1] === '-k')).toBe(true);
+    expect(restartSlice.some((c) => c.args[0] === 'bootout')).toBe(false);
+
+    // Restart fallback: when kickstart -k fails, falls back to bootout + bootstrap + kickstart
+    failKickstartKillOnce = true;
+    const beforeFallbackRestart = launchdCalls.length;
+    await restartDaemon(
+      { dataDir: macDataDir, homeDir: macBox, env: macEnv, platform: 'darwin', uid: 501, commandRunner: launchdRunner },
+      { serviceDir: macSvcDir, mode: 'supervisor' }
+    );
+    expect(launchdCalls.slice(beforeFallbackRestart).map((c) => c.args[0])).toEqual([
+      'print',
+      'enable',
+      'kickstart',
+      'bootout',
+      'bootstrap',
+      'kickstart'
+    ]);
 
     const macUninstall = await uninstallDaemon(
       { dataDir: macDataDir, homeDir: macBox, env: macEnv, platform: 'darwin', uid: 501, commandRunner: launchdRunner },
@@ -496,17 +705,24 @@ describe('CLI-M3 Daemon Lifecycle, Descriptor Hardening & Safe Process Control',
     );
     expect(macUninstallAgain.alreadyUninstalled).toBe(true);
 
-    // B) Linux systemd --user supervisor flow
+    // B) Linux systemd --user supervisor flow (fresh start, active re-install -> restart, idempotent start, unlink-before-daemon-reload)
     const linuxBox = realpathSync(temporaryDirectory('sidera-m3-systemd-'));
     const linuxDataDir = path.join(linuxBox, 'data');
     const linuxSvcDir = path.join(linuxBox, 'systemd-user');
     const linuxEnv = { PATH: '/usr/bin:/bin', HOME: linuxBox };
     let systemdActive = false;
+    let serviceFileExistedDuringUninstallReload: boolean | null = null;
+    let trackingUninstallReload = false;
     const systemdCalls: Array<{ cmd: string; args: readonly string[] }> = [];
     const systemdRunner: DaemonCommandRunner = async (cmd, args): Promise<DaemonCommandResult> => {
       systemdCalls.push({ cmd, args });
       if (cmd !== 'systemctl') return { code: 1, stdout: '', stderr: 'unexpected command' };
       const joined = args.join(' ');
+      if (trackingUninstallReload && joined.includes('daemon-reload')) {
+        serviceFileExistedDuringUninstallReload = existsSync(
+          path.join(linuxSvcDir, 'com.sidera.daemon.service')
+        );
+      }
       if (joined.includes('enable --now') || joined.includes(' start ') || joined.includes(' restart ')) {
         systemdActive = true;
       } else if (joined.includes('disable --now') || joined.includes(' stop ')) {
@@ -525,36 +741,185 @@ describe('CLI-M3 Daemon Lifecycle, Descriptor Hardening & Safe Process Control',
     );
     expect(linuxInstall.supervisor).toBe('systemd');
     expect(existsSync(linuxInstall.serviceFilePath)).toBe(true);
-    expect(systemdCalls.some((c) => c.args.includes('daemon-reload'))).toBe(true);
-    expect(systemdCalls.some((c) => c.args.includes('--now'))).toBe(true);
+    expect(systemdCalls.map((c) => c.args[1])).toEqual(['is-active', 'daemon-reload', 'enable', 'start']);
+
+    // Re-install while already active MUST run daemon-reload -> enable -> restart (not no-op enable --now)
+    const beforeLinuxReinstall = systemdCalls.length;
+    const linuxReinstall = await installDaemon(
+      { dataDir: linuxDataDir, homeDir: linuxBox, env: linuxEnv, platform: 'linux', commandRunner: systemdRunner },
+      { serviceDir: linuxSvcDir, host: '127.0.0.1', port: 4521, start: true }
+    );
+    expect(linuxReinstall.port).toBe(4521);
+    expect(readFileSync(linuxReinstall.serviceFilePath, 'utf8')).toContain('--port 4521');
+    expect(systemdCalls.slice(beforeLinuxReinstall).map((c) => c.args[1])).toEqual([
+      'is-active',
+      'daemon-reload',
+      'enable',
+      'restart'
+    ]);
+
+    // Idempotent Linux start when active AND healthy returns alreadyRunning without systemctl start
+    writeRuntimeEndpointArtifacts({
+      dataDir: linuxDataDir,
+      pid: 54321,
+      host: '127.0.0.1',
+      port: 4521,
+      baseUrl: 'http://127.0.0.1:4521',
+      localCliToken: 'linux-mock-cli-token',
+      startedAt: '2026-12-13T00:00:00.000Z',
+      serverEntrypoint: serverDistMain
+    });
+    const healthyFetch: typeof fetch = async () =>
+      new Response(JSON.stringify({ service: 'sidera', status: 'ok', version: '0.1.0' }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' }
+      });
+    const beforeLinuxStart = systemdCalls.length;
+    const linuxIdempotentStart = await startDaemon(
+      {
+        dataDir: linuxDataDir,
+        homeDir: linuxBox,
+        env: linuxEnv,
+        platform: 'linux',
+        commandRunner: systemdRunner,
+        fetch: healthyFetch
+      },
+      { serviceDir: linuxSvcDir, mode: 'supervisor' }
+    );
+    expect(linuxIdempotentStart).toMatchObject({
+      running: true,
+      started: false,
+      alreadyRunning: true,
+      mode: 'supervisor'
+    });
+    expect(
+      systemdCalls.slice(beforeLinuxStart).some((c) => c.args.includes('start'))
+    ).toBe(false);
 
     const linuxStatus = await getDaemonStatus({
       dataDir: linuxDataDir,
       homeDir: linuxBox,
       env: linuxEnv,
       platform: 'linux',
-      commandRunner: systemdRunner
+      commandRunner: systemdRunner,
+      fetch: healthyFetch
     }, { serviceDir: linuxSvcDir });
     expect(linuxStatus.installed).toBe(true);
     expect(linuxStatus.loaded).toBe(true);
     expect(linuxStatus.managed).toBe(true);
     expect(linuxStatus.mode).toBe('supervisor');
 
+    // Linux uninstall MUST unlink .service BEFORE calling systemctl --user daemon-reload
+    trackingUninstallReload = true;
     const linuxUninstall = await uninstallDaemon(
       { dataDir: linuxDataDir, homeDir: linuxBox, env: linuxEnv, platform: 'linux', commandRunner: systemdRunner },
       { serviceDir: linuxSvcDir }
     );
     expect(linuxUninstall.removed).toBe(true);
     expect(existsSync(linuxInstall.serviceFilePath)).toBe(false);
+    expect(serviceFileExistedDuringUninstallReload).toBe(false);
     expect(systemdActive).toBe(false);
 
-    // C) Unsupported platform rejects supervisor actions explicitly
+    // C) Unsupported platform & local non-HTTP errors omit invalid httpStatus: 1 in --json output (exit code stays 1)
+    const unsupportedRes = await execCli(
+      ['daemon', 'install', '--data-dir', linuxDataDir, '--service-dir', linuxSvcDir, '--no-start', '--json'],
+      { env: linuxEnv, homeDir: linuxBox, platform: 'win32', daemonCommandRunner: systemdRunner }
+    );
+    expect(unsupportedRes.code).toBe(1);
+    const unsupportedErr = parseJsonStream(unsupportedRes.stderr).error as Record<string, unknown>;
+    expect(unsupportedErr.code).toBe('daemon_supervisor_unsupported');
+    expect('httpStatus' in unsupportedErr).toBe(false);
+
+    const notInstalledRes = await execCli(
+      ['daemon', 'start', '--mode', 'supervisor', '--data-dir', linuxDataDir, '--service-dir', linuxSvcDir, '--json'],
+      { env: linuxEnv, homeDir: linuxBox, platform: 'linux', daemonCommandRunner: systemdRunner }
+    );
+    expect(notInstalledRes.code).toBe(1);
+    const notInstalledErr = parseJsonStream(notInstalledRes.stderr).error as Record<string, unknown>;
+    expect(notInstalledErr.code).toBe('daemon_not_installed');
+    expect('httpStatus' in notInstalledErr).toBe(false);
+
+    // D) Supervisor restartDaemon excludes previous endpoint (pid + startedAt) until new instance is healthy
+    const raceBox = realpathSync(temporaryDirectory('sidera-m3-restart-race-'));
+    const raceDataDir = path.join(raceBox, 'data');
+    const raceSvcDir = path.join(raceBox, 'LaunchAgents');
+    const raceEnv = { PATH: '/usr/local/bin:/usr/bin', HOME: raceBox };
+    let raceLoaded = true;
+    let shouldSwapEndpoint = true;
+    const raceRunner: DaemonCommandRunner = async (cmd, args) => {
+      if (cmd !== 'launchctl') return { code: 1, stdout: '', stderr: '' };
+      if (args[0] === 'print') {
+        return raceLoaded
+          ? { code: 0, stdout: 'state = running\npid = 41001\n', stderr: '' }
+          : { code: 113, stdout: '', stderr: 'Could not find service' };
+      }
+      if (args[0] === 'kickstart' && shouldSwapEndpoint) {
+        setTimeout(() => {
+          writeRuntimeEndpointArtifacts({
+            dataDir: raceDataDir,
+            pid: 41002,
+            host: '127.0.0.1',
+            port: 4592,
+            baseUrl: 'http://127.0.0.1:4592',
+            localCliToken: 'new-instance-cli-token',
+            startedAt: '2026-12-13T00:00:02.000Z',
+            serverEntrypoint: serverDistMain
+          });
+        }, 120);
+      }
+      return { code: 0, stdout: '', stderr: '' };
+    };
+    await installDaemon(
+      { dataDir: raceDataDir, homeDir: raceBox, env: raceEnv, platform: 'darwin', uid: 501, commandRunner: raceRunner },
+      { serviceDir: raceSvcDir, host: '127.0.0.1', port: 4591, start: false }
+    );
+    writeRuntimeEndpointArtifacts({
+      dataDir: raceDataDir,
+      pid: 41001,
+      host: '127.0.0.1',
+      port: 4591,
+      baseUrl: 'http://127.0.0.1:4591',
+      localCliToken: 'old-instance-cli-token',
+      startedAt: '2026-12-13T00:00:00.000Z',
+      serverEntrypoint: serverDistMain
+    });
+    const raceRestart = await restartDaemon(
+      {
+        dataDir: raceDataDir,
+        homeDir: raceBox,
+        env: raceEnv,
+        platform: 'darwin',
+        uid: 501,
+        commandRunner: raceRunner,
+        waitForSupervisorHealth: true,
+        fetch: healthyFetch
+      },
+      { serviceDir: raceSvcDir, mode: 'supervisor', timeoutSec: 3 }
+    );
+    expect(raceRestart).toMatchObject({
+      restarted: true,
+      mode: 'supervisor',
+      pid: 41002,
+      startedAt: '2026-12-13T00:00:02.000Z'
+    });
+
+    // If endpoint stays stuck on previous pid+startedAt despite 200 /api/health, restart times out rather than false-passing
+    shouldSwapEndpoint = false;
     await expect(
-      installDaemon(
-        { dataDir: linuxDataDir, homeDir: linuxBox, env: linuxEnv, platform: 'win32', commandRunner: systemdRunner },
-        { serviceDir: linuxSvcDir, start: false }
+      restartDaemon(
+        {
+          dataDir: raceDataDir,
+          homeDir: raceBox,
+          env: raceEnv,
+          platform: 'darwin',
+          uid: 501,
+          commandRunner: raceRunner,
+          waitForSupervisorHealth: true,
+          fetch: healthyFetch
+        },
+        { serviceDir: raceSvcDir, mode: 'supervisor', timeoutSec: 0.25 }
       )
-    ).rejects.toMatchObject({ code: 'daemon_supervisor_unsupported' });
+    ).rejects.toMatchObject({ code: 'daemon_start_failed' });
   });
 
   it('runs full detached daemon lifecycle (start -> status -> logs -> restart -> stop), guards against foreign PID recycling, caps tail reads, and surfaces startup failures fast', async () => {
@@ -741,7 +1106,45 @@ describe('CLI-M3 Daemon Lifecycle, Descriptor Hardening & Safe Process Control',
     expect(isPidAlive(startData.pid)).toBe(false);
     expect(isPidAlive(restartData.pid)).toBe(true);
 
-    // 5) Detached stop exits cleanly and removes daemon.pid & runtime-endpoint.json
+    // 5) Stale daemon.pid (dead or foreign live PID) MUST NOT shadow live runtime-endpoint.json on status/start/stop
+    writeFileSync(path.join(dataDir, 'daemon.pid'), '999999\n', { mode: 0o600 });
+    const statusWithStalePid = await execCli(
+      ['daemon', 'status', '--data-dir', dataDir, '--service-dir', svcDir, '--json'],
+      { env: ownerEnv, homeDir: sandbox }
+    );
+    expect(statusWithStalePid.code).toBe(0);
+    expect(parseJsonStream(statusWithStalePid.stdout).data).toMatchObject({
+      running: true,
+      healthOk: true,
+      mode: 'detached',
+      pid: restartData.pid,
+      url: restartData.url
+    });
+    // status is read-only and leaves daemon.pid untouched
+    expect(existsSync(path.join(dataDir, 'daemon.pid'))).toBe(true);
+
+    const startWithStalePid = await execCli(
+      ['daemon', 'start', '--data-dir', dataDir, '--service-dir', svcDir, '--port', '0', '--mode', 'detached', '--json'],
+      { env: ownerEnv, homeDir: sandbox }
+    );
+    expect(startWithStalePid.code, startWithStalePid.stderr).toBe(0);
+    expect(parseJsonStream(startWithStalePid.stdout).data).toMatchObject({
+      running: true,
+      started: false,
+      alreadyRunning: true,
+      pid: restartData.pid,
+      url: restartData.url
+    });
+    expect(existsSync(path.join(dataDir, 'daemon.pid'))).toBe(false);
+
+    // Foreign live PID in daemon.pid while real SIDERA daemon is running: stop cleans stale pid, spares decoy, stops real daemon
+    const foreignShadowDecoy = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {
+      stdio: 'ignore'
+    });
+    trackPid(foreignShadowDecoy.pid);
+    expect(foreignShadowDecoy.pid).toBeDefined();
+    writeFileSync(path.join(dataDir, 'daemon.pid'), `${foreignShadowDecoy.pid}\n`, { mode: 0o600 });
+
     const stopRes = await execCli(
       ['daemon', 'stop', '--data-dir', dataDir, '--service-dir', svcDir, '--timeout', '15', '--json'],
       { env: ownerEnv, homeDir: sandbox }
@@ -750,11 +1153,19 @@ describe('CLI-M3 Daemon Lifecycle, Descriptor Hardening & Safe Process Control',
     expect(parseJsonStream(stopRes.stdout).data).toMatchObject({
       stopped: true,
       alreadyStopped: false,
+      stalePidCleaned: true,
+      foreignPidIgnored: foreignShadowDecoy.pid,
       pid: restartData.pid
     });
     expect(isPidAlive(restartData.pid)).toBe(false);
+    expect(isPidAlive(foreignShadowDecoy.pid!)).toBe(true);
     expect(existsSync(path.join(dataDir, 'daemon.pid'))).toBe(false);
     expect(existsSync(path.join(dataDir, 'runtime-endpoint.json'))).toBe(false);
+    try {
+      process.kill(foreignShadowDecoy.pid!, 'SIGKILL');
+    } catch {
+      // Ignore cleanup.
+    }
 
     // 6) Anti-PID-recycling guard: stale daemon.pid pointing to an unrelated live OS process is NEVER killed
     const decoyChild = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {
@@ -782,6 +1193,21 @@ describe('CLI-M3 Daemon Lifecycle, Descriptor Hardening & Safe Process Control',
     } catch {
       // Ignore cleanup.
     }
+
+    // Non-numeric JSON in daemon.pid is ignored (no unreachable JSON fallback) and cleaned safely
+    writeFileSync(path.join(dataDir, 'daemon.pid'), `{"pid":${process.pid}}\n`, { mode: 0o600 });
+    const cleanInvalidPidRes = await execCli(
+      ['daemon', 'stop', '--data-dir', dataDir, '--service-dir', svcDir, '--json'],
+      { env: ownerEnv, homeDir: sandbox }
+    );
+    expect(cleanInvalidPidRes.code).toBe(0);
+    expect(parseJsonStream(cleanInvalidPidRes.stdout).data).toMatchObject({
+      stopped: true,
+      alreadyStopped: true,
+      stalePidCleaned: true,
+      foreignPidIgnored: null
+    });
+    expect(existsSync(path.join(dataDir, 'daemon.pid'))).toBe(false);
 
     // 7) Premature exit diagnostics fail fast with stderr tail
     const crashScript = path.join(sandbox, 'crash-entry.mjs');

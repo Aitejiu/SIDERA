@@ -28,6 +28,7 @@ export interface CliCommandSpec {
   readonly safetyNotes: readonly string[];
   readonly mutating: boolean;
   readonly planAllowed: boolean;
+  readonly ownerOnly?: boolean;
   readonly flags: readonly CliFlagSpec[];
 }
 
@@ -163,6 +164,7 @@ export const CLI_COMMAND_SPECS: readonly CliCommandSpec[] = [
     ],
     mutating: true,
     planAllowed: false,
+    ownerOnly: true,
     flags: [
       { name: '--port', type: 'number', valueHint: '<n>', description: 'Listening TCP port (0..65535, default 4519).' },
       { name: '--host', type: 'string', valueHint: '<loopback>', description: 'Loopback host override (default 127.0.0.1).' },
@@ -180,6 +182,7 @@ export const CLI_COMMAND_SPECS: readonly CliCommandSpec[] = [
     safetyNotes: ['Owner-only lifecycle mutation; rejected inside managed agent sessions (daemon_owner_only).'],
     mutating: true,
     planAllowed: false,
+    ownerOnly: true,
     flags: [
       { name: '--label', type: 'string', valueHint: '<label>', description: 'Service label override (default com.sidera.daemon).' },
       { name: '--service-dir', type: 'string', valueHint: '<dir>', description: 'Override LaunchAgents / systemd user service directory.' }
@@ -200,6 +203,7 @@ export const CLI_COMMAND_SPECS: readonly CliCommandSpec[] = [
     ],
     mutating: true,
     planAllowed: false,
+    ownerOnly: true,
     flags: [
       { name: '--port', type: 'number', valueHint: '<n>', description: 'Listening TCP port (0..65535, default 4519).' },
       { name: '--host', type: 'string', valueHint: '<loopback>', description: 'Loopback host override (default 127.0.0.1).' },
@@ -227,6 +231,7 @@ export const CLI_COMMAND_SPECS: readonly CliCommandSpec[] = [
     ],
     mutating: true,
     planAllowed: false,
+    ownerOnly: true,
     flags: [
       { name: '--label', type: 'string', valueHint: '<label>', description: 'Service label override (default com.sidera.daemon).' },
       { name: '--service-dir', type: 'string', valueHint: '<dir>', description: 'Override LaunchAgents / systemd user service directory.' },
@@ -242,6 +247,7 @@ export const CLI_COMMAND_SPECS: readonly CliCommandSpec[] = [
     safetyNotes: ['Owner-only lifecycle mutation; rejected inside managed agent sessions (daemon_owner_only).'],
     mutating: true,
     planAllowed: false,
+    ownerOnly: true,
     flags: [
       { name: '--port', type: 'number', valueHint: '<n>', description: 'Listening TCP port (0..65535, default 4519).' },
       { name: '--host', type: 'string', valueHint: '<loopback>', description: 'Loopback host override (default 127.0.0.1).' },
@@ -1303,6 +1309,7 @@ export function buildAgentContextPayload(input: {
   readonly baseUrl: string;
 }): Record<string, unknown> {
   const isPlan = input.caller.mode === 'agent_session' && input.caller.permissionMode === 'plan';
+  const isLocalOwner = input.caller.mode === 'local_owner';
   return {
     caller: input.caller,
     baseUrl: input.baseUrl,
@@ -1315,26 +1322,31 @@ export function buildAgentContextPayload(input: {
           : 'Unrestricted local_owner.',
       orchestrationDepthLimit: 1
     },
-    commands: CLI_COMMAND_SPECS.filter((spec) => spec.command !== 'serve').map((spec) => ({
-      path: spec.command,
-      command: spec.command,
-      summary: spec.summary,
-      usage: spec.usage,
-      positionals: spec.positionals,
-      flags: spec.flags.map((flag) => ({
-        name: flag.name,
-        type: flag.type,
-        required: flag.required === true,
-        ...(flag.valueHint === undefined ? {} : { valueHint: flag.valueHint }),
-        ...(flag.enumValues === undefined ? {} : { enumValues: flag.enumValues }),
-        description: flag.description
-      })),
-      examples: spec.examples,
-      safetyNotes: spec.safetyNotes,
-      mutating: spec.mutating,
-      planAllowed: spec.planAllowed,
-      allowed: isPlan ? spec.planAllowed : true
-    })),
+    commands: CLI_COMMAND_SPECS.filter((spec) => spec.command !== 'serve').map((spec) => {
+      const ownerOnly = spec.ownerOnly === true;
+      const allowed = ownerOnly && !isLocalOwner ? false : isPlan ? spec.planAllowed : true;
+      return {
+        path: spec.command,
+        command: spec.command,
+        summary: spec.summary,
+        usage: spec.usage,
+        positionals: spec.positionals,
+        flags: spec.flags.map((flag) => ({
+          name: flag.name,
+          type: flag.type,
+          required: flag.required === true,
+          ...(flag.valueHint === undefined ? {} : { valueHint: flag.valueHint }),
+          ...(flag.enumValues === undefined ? {} : { enumValues: flag.enumValues }),
+          description: flag.description
+        })),
+        examples: spec.examples,
+        safetyNotes: spec.safetyNotes,
+        mutating: spec.mutating,
+        planAllowed: spec.planAllowed,
+        ownerOnly,
+        allowed
+      };
+    }),
     guides: listBuiltinSkillGuides().map((guide) => ({
       id: guide.id,
       title: guide.title,

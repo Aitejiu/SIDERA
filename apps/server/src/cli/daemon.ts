@@ -4,6 +4,7 @@ import {
   chmodSync,
   closeSync,
   constants as fsConstants,
+  fchmodSync,
   fstatSync,
   lstatSync,
   mkdirSync,
@@ -49,18 +50,6 @@ const PROXY_URL_ENV_KEYS = [
 ] as const;
 
 const PROXY_BYPASS_ENV_KEYS = ['NO_PROXY', 'no_proxy'] as const;
-
-const CALLER_STRIPPED_ENV_KEYS = new Set<string>([
-  'SIDERA_CALLER_TOKEN',
-  'SIDERA_SHARED_CALLER_DIR',
-  'SIDERA_AGENT_MANAGED',
-  'SIDERA_EXECUTION_ID',
-  'SIDERA_DISPATCH_ID',
-  'SIDERA_CHAT_ID',
-  'SIDERA_CALLER_CHAT_ID',
-  'ANTIGRAVITY_CONVERSATION_ID',
-  'OPENCODE_SESSION_ID'
-]);
 
 const DETACHED_PASS_THROUGH_ENV_KEYS = [
   'PATH',
@@ -111,6 +100,7 @@ export interface DaemonRuntimeContext {
   readonly uid?: number;
   readonly fetch?: typeof fetch;
   readonly commandRunner?: DaemonCommandRunner;
+  readonly waitForSupervisorHealth?: boolean;
   readonly serverEntrypoint?: string;
 }
 
@@ -595,7 +585,7 @@ function buildCleanDetachedEnv(input: {
   const clean: Record<string, string> = {};
   for (const key of DETACHED_PASS_THROUGH_ENV_KEYS) {
     const val = input.env[key];
-    if (val !== undefined && val !== '' && !CALLER_STRIPPED_ENV_KEYS.has(key)) {
+    if (val !== undefined && val !== '') {
       clean[key] = val;
     }
   }
@@ -644,7 +634,7 @@ function escapeSystemdSpecifiers(value: string, label: string): string {
 }
 
 export function quoteSystemdExecArg(value: string, label = 'ExecStart arg'): string {
-  const escaped = escapeSystemdSpecifiers(value, label);
+  const escaped = escapeSystemdSpecifiers(value, label).replaceAll('$', () => '$$');
   if (/[\s"'\\$`]/.test(escaped)) {
     return `"${escaped.replaceAll('\\', '\\\\').replaceAll('"', '\\"')}"`;
   }
@@ -766,9 +756,10 @@ export function redactDaemonSecrets(
   );
   output = output.replace(/\b(Bearer\s+)[A-Za-z0-9._~+/=-]{6,}/gi, '$1[REDACTED]');
   output = output.replace(
-    /\b(localCliToken|SIDERA_CALLER_TOKEN|x-sidera-cli-token|authorization|api_?key|secret|password|passwd)(\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;]+)/gi,
+    /\b(localCliToken|SIDERA_CALLER_TOKEN|x-sidera-cli-token|authorization|api_?key|secret|password|passwd)((?:\\?["'])?\s*[:=]\s*)(?:\\"(?:\\\\.|[^"\\])*\\"|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;}\]]+)/gi,
     '$1$2[REDACTED]'
   );
+  output = output.replace(/\bsidera-v1\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b/g, '[REDACTED]');
   output = output.replace(/\bsk-[A-Za-z0-9_-]{12,}\b/g, '[REDACTED]');
   output = output.replace(/\bAIza[A-Za-z0-9_-]{20,}\b/g, '[REDACTED]');
   output = output.replace(/\bgh[pousr]_[A-Za-z0-9]{20,}\b/g, '[REDACTED]');
@@ -809,31 +800,11 @@ function ensureLogsReadyForWrite(
     [outPath, 'daemon.out.log'],
     [errPath, 'daemon.err.log']
   ] as const) {
-    assertRegularFileOrMissingNoSymlink(logPath, label);
-    let fd: number | undefined;
+    const fd = openLogFileFd(logPath, label, platform);
     try {
-      fd = openSync(
-        logPath,
-        fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_APPEND | fsConstants.O_NOFOLLOW,
-        0o600
-      );
-      const st = fstatSync(fd);
-      if (!st.isFile()) {
-        throw new CliClientError(
-          'daemon_symlink_refused',
-          `Refusing non-regular file for ${label}: ${logPath}`,
-          403
-        );
-      }
-      chmodSync(logPath, 0o600);
-    } finally {
-      if (fd !== undefined) {
-        try {
-          closeSync(fd);
-        } catch {
-          // Ignore close failure.
-        }
-      }
+      closeSync(fd);
+    } catch {
+      // Ignore close failure.
     }
   }
   return { outPath, errPath, logsDir };
@@ -857,7 +828,7 @@ function openLogFileFd(logPath: string, label: string, platform: NodeJS.Platform
         403
       );
     }
-    chmodSync(logPath, 0o600);
+    fchmodSync(fd, 0o600);
     return fd;
   } catch (error) {
     if (fd !== undefined) {
@@ -1037,23 +1008,9 @@ function readPidFile(pidFilePath: string, platform: NodeJS.Platform): number | u
     return undefined;
   }
   const raw = readFileSync(pidFilePath, 'utf8').trim();
-  if (raw === '') return undefined;
-  if (/^\d+$/.test(raw)) {
-    const pid = Number(raw);
-    return Number.isInteger(pid) && pid > 0 ? pid : undefined;
-  }
-  try {
-    const parsed = JSON.parse(raw) as unknown;
-    if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) {
-      const val = (parsed as Record<string, unknown>).pid;
-      if (typeof val === 'number' && Number.isInteger(val) && val > 0) {
-        return val;
-      }
-    }
-  } catch {
-    return undefined;
-  }
-  return undefined;
+  if (!/^\d+$/.test(raw)) return undefined;
+  const pid = Number(raw);
+  return Number.isInteger(pid) && pid > 0 ? pid : undefined;
 }
 
 function removePidFileIfRegular(pidFilePath: string, platform: NodeJS.Platform): boolean {
@@ -1161,6 +1118,86 @@ async function verifySideraProcessIdentity(input: {
   return false;
 }
 
+interface ResolvedDaemonCandidates {
+  readonly verifiedPid: number | null;
+  readonly pidFromFileAlive: boolean;
+  readonly pidFromFileVerified: boolean;
+  readonly foreignPidIgnored: number | null;
+}
+
+async function resolveVerifiedDaemonCandidates(input: {
+  readonly supervisorPid?: number | null;
+  readonly endpoint: RuntimeEndpointMetadata | undefined;
+  readonly pidFromFile: number | undefined;
+  readonly commandRunner: DaemonCommandRunner;
+  readonly fetchImpl: typeof fetch;
+  readonly inspectPidFromFile?: boolean;
+}): Promise<ResolvedDaemonCandidates> {
+  const orderedCandidates: number[] = [];
+  for (const raw of [input.supervisorPid, input.endpoint?.pid, input.pidFromFile]) {
+    if (
+      typeof raw === 'number' &&
+      Number.isInteger(raw) &&
+      raw > 0 &&
+      !orderedCandidates.includes(raw)
+    ) {
+      orderedCandidates.push(raw);
+    }
+  }
+
+  const inspectionCache = new Map<number, { readonly alive: boolean; readonly verified: boolean }>();
+  const inspectPid = async (
+    pid: number
+  ): Promise<{ readonly alive: boolean; readonly verified: boolean }> => {
+    const cached = inspectionCache.get(pid);
+    if (cached !== undefined) return cached;
+    const alive = isProcessAlive(pid);
+    const verified = alive
+      ? await verifySideraProcessIdentity({
+          pid,
+          endpoint: input.endpoint,
+          commandRunner: input.commandRunner,
+          fetchImpl: input.fetchImpl
+        })
+      : false;
+    const result = { alive, verified };
+    inspectionCache.set(pid, result);
+    return result;
+  };
+
+  let verifiedPid: number | null = null;
+  let foreignPidIgnored: number | null = null;
+
+  for (const pid of orderedCandidates) {
+    const result = await inspectPid(pid);
+    if (result.verified) {
+      verifiedPid = pid;
+      break;
+    }
+    if (result.alive && foreignPidIgnored === null) {
+      foreignPidIgnored = pid;
+    }
+  }
+
+  let pidFromFileAlive = false;
+  let pidFromFileVerified = false;
+  if (input.pidFromFile !== undefined && input.inspectPidFromFile !== false) {
+    const fileResult = await inspectPid(input.pidFromFile);
+    pidFromFileAlive = fileResult.alive;
+    pidFromFileVerified = fileResult.verified;
+    if (fileResult.alive && !fileResult.verified && foreignPidIgnored === null) {
+      foreignPidIgnored = input.pidFromFile;
+    }
+  }
+
+  return {
+    verifiedPid,
+    pidFromFileAlive,
+    pidFromFileVerified,
+    foreignPidIgnored
+  };
+}
+
 async function querySupervisorState(input: {
   readonly supervisor: DaemonSupervisorKind;
   readonly label: string;
@@ -1168,9 +1205,9 @@ async function querySupervisorState(input: {
   readonly uid: number;
   readonly installed: boolean;
   readonly commandRunner: DaemonCommandRunner;
-}): Promise<{ readonly loaded: boolean; readonly pid: number | null }> {
+}): Promise<{ readonly loaded: boolean; readonly active: boolean; readonly pid: number | null }> {
   if (!input.installed || input.supervisor === 'unsupported') {
-    return { loaded: false, pid: null };
+    return { loaded: false, active: false, pid: null };
   }
   if (input.supervisor === 'launchd') {
     const res = await input.commandRunner('launchctl', [
@@ -1178,13 +1215,15 @@ async function querySupervisorState(input: {
       `gui/${input.uid}/${input.label}`
     ]);
     if (res.code !== 0) {
-      return { loaded: false, pid: null };
+      return { loaded: false, active: false, pid: null };
     }
     const pidMatch = /\bpid\s*=\s*(\d+)/.exec(res.stdout);
     const pid = pidMatch ? Number(pidMatch[1]) : null;
+    const validPid = pid !== null && Number.isInteger(pid) && pid > 1 ? pid : null;
     return {
       loaded: true,
-      pid: pid !== null && Number.isInteger(pid) && pid > 1 ? pid : null
+      active: validPid !== null,
+      pid: validPid
     };
   }
   const activeRes = await input.commandRunner('systemctl', [
@@ -1194,8 +1233,9 @@ async function querySupervisorState(input: {
   ]);
   const state = activeRes.stdout.trim();
   const loaded = activeRes.code === 0 && (state === 'active' || state === 'activating');
+  const active = activeRes.code === 0 && state === 'active';
   if (!loaded) {
-    return { loaded: false, pid: null };
+    return { loaded: false, active: false, pid: null };
   }
   const pidRes = await input.commandRunner('systemctl', [
     '--user',
@@ -1207,6 +1247,7 @@ async function querySupervisorState(input: {
   const pidVal = Number(pidRes.stdout.trim());
   return {
     loaded: true,
+    active,
     pid: Number.isInteger(pidVal) && pidVal > 1 ? pidVal : null
   };
 }
@@ -1216,6 +1257,10 @@ function getDaemonUid(ctx: DaemonRuntimeContext): number {
   return typeof process.getuid === 'function' ? process.getuid() : 0;
 }
 
+function shouldWaitForSupervisorHealth(ctx: DaemonRuntimeContext): boolean {
+  return ctx.waitForSupervisorHealth ?? ctx.commandRunner === undefined;
+}
+
 function requireSupportedSupervisor(
   supervisor: DaemonSupervisorKind,
   platform: NodeJS.Platform
@@ -1223,8 +1268,7 @@ function requireSupportedSupervisor(
   if (supervisor === 'unsupported') {
     throw new CliClientError(
       'daemon_supervisor_unsupported',
-      `System supervisor management is unsupported on platform '${platform}'. Use '--mode detached'.`,
-      1
+      `System supervisor management is unsupported on platform '${platform}'. Use '--mode detached'.`
     );
   }
 }
@@ -1255,51 +1299,101 @@ async function runLaunchdStop(
   if (res.code !== 0 && !isLaunchdNotLoadedFailure(res)) {
     throw new CliClientError(
       'daemon_stop_failed',
-      `launchctl bootout failed (${res.code}): ${res.stderr.trim() || res.stdout.trim() || target}`,
-      1
+      `launchctl bootout failed (${res.code}): ${res.stderr.trim() || res.stdout.trim() || target}`
     );
   }
 }
 
-async function runLaunchdStart(input: {
+type LaunchdActionMode = 'reload' | 'start' | 'restart';
+
+async function runLaunchdAction(input: {
+  readonly mode: LaunchdActionMode;
   readonly uid: number;
   readonly label: string;
   readonly plistPath: string;
-  readonly restartIfLoaded: boolean;
   readonly commandRunner: DaemonCommandRunner;
-}): Promise<void> {
+  readonly precheckedLoaded?: boolean;
+}): Promise<{ readonly wasLoaded: boolean }> {
   const domainTarget = `gui/${input.uid}`;
   const serviceTarget = `${domainTarget}/${input.label}`;
-  const printed = await input.commandRunner('launchctl', ['print', serviceTarget]);
-  const loaded = printed.code === 0;
+  const loaded =
+    input.precheckedLoaded ??
+    (await input.commandRunner('launchctl', ['print', serviceTarget])).code === 0;
 
+  const bootstrapService = async (): Promise<void> => {
+    const bootstrap = await input.commandRunner('launchctl', [
+      'bootstrap',
+      domainTarget,
+      input.plistPath
+    ]);
+    if (bootstrap.code !== 0) {
+      throw new CliClientError(
+        'daemon_start_failed',
+        `launchctl bootstrap failed (${bootstrap.code}): ${bootstrap.stderr.trim() || bootstrap.stdout.trim() || serviceTarget}`
+      );
+    }
+  };
+
+  const kickstartService = async (killExisting: boolean): Promise<void> => {
+    const args = killExisting ? ['kickstart', '-k', serviceTarget] : ['kickstart', serviceTarget];
+    const kick = await input.commandRunner('launchctl', args);
+    if (kick.code !== 0) {
+      throw new CliClientError(
+        'daemon_start_failed',
+        `launchctl ${args.join(' ')} failed (${kick.code}): ${kick.stderr.trim() || kick.stdout.trim() || serviceTarget}`
+      );
+    }
+  };
+
+  if (input.mode === 'reload') {
+    if (loaded) {
+      await runLaunchdStop(input.uid, input.label, input.commandRunner);
+    }
+    await input.commandRunner('launchctl', ['enable', serviceTarget]);
+    await bootstrapService();
+    await kickstartService(true);
+    return { wasLoaded: loaded };
+  }
+
+  if (input.mode === 'start') {
+    await input.commandRunner('launchctl', ['enable', serviceTarget]);
+    if (!loaded) {
+      await bootstrapService();
+    }
+    await kickstartService(false);
+    return { wasLoaded: loaded };
+  }
+
+  // mode === 'restart'
   await input.commandRunner('launchctl', ['enable', serviceTarget]);
-
   if (loaded) {
-    if (input.restartIfLoaded) {
-      const kick = await input.commandRunner('launchctl', ['kickstart', '-k', serviceTarget]);
-      if (kick.code === 0) return;
+    const kick = await input.commandRunner('launchctl', ['kickstart', '-k', serviceTarget]);
+    if (kick.code === 0) {
+      return { wasLoaded: true };
     }
     await runLaunchdStop(input.uid, input.label, input.commandRunner);
   }
+  await bootstrapService();
+  await kickstartService(false);
+  return { wasLoaded: loaded };
+}
 
-  const bootstrap = await input.commandRunner('launchctl', [
-    'bootstrap',
-    domainTarget,
-    input.plistPath
-  ]);
-  if (bootstrap.code !== 0) {
-    throw new CliClientError(
-      'daemon_start_failed',
-      `launchctl bootstrap failed (${bootstrap.code}): ${bootstrap.stderr.trim() || bootstrap.stdout.trim() || serviceTarget}`,
-      1
-    );
+function isExcludedEndpoint(
+  endpoint: RuntimeEndpointMetadata,
+  excluded: { readonly pid: number; readonly startedAt?: string } | undefined
+): boolean {
+  if (excluded === undefined) return false;
+  if (endpoint.pid !== excluded.pid) return false;
+  if (excluded.startedAt !== undefined && endpoint.startedAt !== excluded.startedAt) {
+    return false;
   }
+  return true;
 }
 
 async function waitForHealthUrl(input: {
   readonly dataDir: string;
   readonly expectedPid?: number;
+  readonly excludeEndpoint?: { readonly pid: number; readonly startedAt?: string };
   readonly timeoutMs: number;
   readonly fetchImpl: typeof fetch;
 }): Promise<{
@@ -1311,7 +1405,8 @@ async function waitForHealthUrl(input: {
     const endpoint = readRuntimeEndpoint(input.dataDir);
     if (
       endpoint !== undefined &&
-      (input.expectedPid === undefined || endpoint.pid === input.expectedPid)
+      (input.expectedPid === undefined || endpoint.pid === input.expectedPid) &&
+      !isExcludedEndpoint(endpoint, input.excludeEndpoint)
     ) {
       const health = await probeHealthEndpoint(endpoint.url, input.fetchImpl);
       if (health.ok) {
@@ -1365,17 +1460,15 @@ export async function getDaemonStatus(
 
   const endpoint = readRuntimeEndpoint(dataDir);
   const pidFromFile = readPidFile(pidFilePath, platform);
-  const candidatePid = pidFromFile ?? supervisorState.pid ?? endpoint?.pid;
-  const verifiedPid =
-    candidatePid !== undefined &&
-    (await verifySideraProcessIdentity({
-      pid: candidatePid,
-      endpoint,
-      commandRunner,
-      fetchImpl
-    }))
-      ? candidatePid
-      : null;
+  const candidates = await resolveVerifiedDaemonCandidates({
+    supervisorPid: supervisorState.pid,
+    endpoint,
+    pidFromFile,
+    commandRunner,
+    fetchImpl,
+    inspectPidFromFile: false
+  });
+  const verifiedPid = candidates.verifiedPid;
 
   const probeBaseUrl =
     ctx.baseUrlOverride ?? (endpoint !== undefined ? endpoint.url : undefined);
@@ -1458,6 +1551,19 @@ export async function installDaemon(
     platform
   );
 
+  const previousEndpoint = startNow ? readRuntimeEndpoint(dataDir) : undefined;
+  let wasActiveBeforeInstall = false;
+  if (descriptor.supervisor === 'systemd' && startNow) {
+    const activeRes = await commandRunner('systemctl', [
+      '--user',
+      'is-active',
+      descriptor.unitName
+    ]);
+    const activeState = activeRes.stdout.trim();
+    wasActiveBeforeInstall =
+      activeRes.code === 0 && (activeState === 'active' || activeState === 'activating');
+  }
+
   const serverEntrypoint = ctx.serverEntrypoint ?? resolveServerEntrypoint();
   const programArguments = [
     process.execPath,
@@ -1499,43 +1605,64 @@ export async function installDaemon(
   );
 
   const uid = getDaemonUid(ctx);
+  let reloadedExisting = false;
   if (descriptor.supervisor === 'launchd') {
-    await commandRunner('launchctl', ['enable', `gui/${uid}/${label}`]);
     if (startNow) {
-      await runLaunchdStart({
+      const result = await runLaunchdAction({
+        mode: 'reload',
         uid,
         label,
         plistPath: descriptor.serviceFilePath,
-        restartIfLoaded: true,
         commandRunner
       });
+      reloadedExisting = result.wasLoaded;
+    } else {
+      await commandRunner('launchctl', ['enable', `gui/${uid}/${label}`]);
     }
   } else {
     const reload = await commandRunner('systemctl', ['--user', 'daemon-reload']);
     if (reload.code !== 0) {
       throw new CliClientError(
         'daemon_install_failed',
-        `systemctl --user daemon-reload failed (${reload.code}): ${reload.stderr.trim() || reload.stdout.trim()}`,
-        1
+        `systemctl --user daemon-reload failed (${reload.code}): ${reload.stderr.trim() || reload.stdout.trim()}`
       );
     }
-    const enableArgs = startNow
-      ? ['--user', 'enable', '--now', descriptor.unitName]
-      : ['--user', 'enable', descriptor.unitName];
-    const enableRes = await commandRunner('systemctl', enableArgs);
+    const enableRes = await commandRunner('systemctl', ['--user', 'enable', descriptor.unitName]);
     if (enableRes.code !== 0) {
       throw new CliClientError(
         'daemon_install_failed',
-        `systemctl ${enableArgs.join(' ')} failed (${enableRes.code}): ${enableRes.stderr.trim() || enableRes.stdout.trim()}`,
-        1
+        `systemctl --user enable ${descriptor.unitName} failed (${enableRes.code}): ${enableRes.stderr.trim() || enableRes.stdout.trim()}`
       );
+    }
+    if (startNow) {
+      reloadedExisting = wasActiveBeforeInstall;
+      const startVerb = wasActiveBeforeInstall ? 'restart' : 'start';
+      const actionRes = await commandRunner('systemctl', [
+        '--user',
+        startVerb,
+        descriptor.unitName
+      ]);
+      if (actionRes.code !== 0) {
+        throw new CliClientError(
+          'daemon_install_failed',
+          `systemctl --user ${startVerb} ${descriptor.unitName} failed (${actionRes.code}): ${actionRes.stderr.trim() || actionRes.stdout.trim()}`
+        );
+      }
     }
   }
 
-  // Wait for /api/health only against real OS supervisors (not injected test command runners).
-  if (startNow && ctx.commandRunner === undefined) {
+  // Wait for /api/health against real OS supervisors (or when explicitly enabled in tests).
+  if (startNow && shouldWaitForSupervisorHealth(ctx)) {
     const waited = await waitForHealthUrl({
       dataDir,
+      ...(reloadedExisting && previousEndpoint !== undefined
+        ? {
+            excludeEndpoint: {
+              pid: previousEndpoint.pid,
+              startedAt: previousEndpoint.startedAt
+            }
+          }
+        : {}),
       timeoutMs: timeoutSec * 1000,
       fetchImpl
     });
@@ -1545,8 +1672,7 @@ export async function installDaemon(
         .lines.join('\n');
       throw new CliClientError(
         'daemon_start_failed',
-        `Installed service '${label}' did not become healthy within ${timeoutSec}s.${errTail ? `\n${errTail}` : ''}`,
-        1
+        `Installed service '${label}' did not become healthy within ${timeoutSec}s.${errTail ? `\n${errTail}` : ''}`
       );
     }
   }
@@ -1611,6 +1737,13 @@ export async function uninstallDaemon(
   const uid = getDaemonUid(ctx);
   if (descriptor.supervisor === 'launchd') {
     await runLaunchdStop(uid, label, commandRunner);
+    try {
+      unlinkSync(descriptor.serviceFilePath);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+        throw error;
+      }
+    }
   } else {
     const disableRes = await commandRunner('systemctl', [
       '--user',
@@ -1624,19 +1757,17 @@ export async function uninstallDaemon(
     ) {
       throw new CliClientError(
         'daemon_uninstall_failed',
-        `systemctl --user disable --now failed (${disableRes.code}): ${disableRes.stderr.trim() || disableRes.stdout.trim()}`,
-        1
+        `systemctl --user disable --now failed (${disableRes.code}): ${disableRes.stderr.trim() || disableRes.stdout.trim()}`
       );
     }
-    await commandRunner('systemctl', ['--user', 'daemon-reload']);
-  }
-
-  try {
-    unlinkSync(descriptor.serviceFilePath);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') {
-      throw error;
+    try {
+      unlinkSync(descriptor.serviceFilePath);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+        throw error;
+      }
     }
+    await commandRunner('systemctl', ['--user', 'daemon-reload']);
   }
 
   return {
@@ -1699,33 +1830,103 @@ export async function startDaemon(
     if (!descriptorMeta.exists) {
       throw new CliClientError(
         'daemon_not_installed',
-        `Service descriptor not found at '${descriptor.serviceFilePath}'. Run 'sidera daemon install' first or pass '--mode detached'.`,
-        1
+        `Service descriptor not found at '${descriptor.serviceFilePath}'. Run 'sidera daemon install' first or pass '--mode detached'.`
       );
     }
     const uid = getDaemonUid(ctx);
+    const supervisorState = await querySupervisorState({
+      supervisor: descriptor.supervisor,
+      label,
+      unitName: descriptor.unitName,
+      uid,
+      installed: true,
+      commandRunner
+    });
+    const existingEndpoint = readRuntimeEndpoint(dataDir);
+
     if (descriptor.supervisor === 'launchd') {
-      await runLaunchdStart({
+      if (supervisorState.loaded && supervisorState.pid !== null) {
+        const verified = await verifySideraProcessIdentity({
+          pid: supervisorState.pid,
+          endpoint: existingEndpoint,
+          commandRunner,
+          fetchImpl
+        });
+        if (verified) {
+          const matchingEndpoint =
+            existingEndpoint !== undefined &&
+            (existingEndpoint.pid === supervisorState.pid ||
+              (await probeHealthEndpoint(existingEndpoint.url, fetchImpl)).ok)
+              ? existingEndpoint
+              : undefined;
+          return {
+            running: true,
+            started: false,
+            alreadyRunning: true,
+            mode: 'supervisor',
+            pid: supervisorState.pid,
+            url: matchingEndpoint?.url ?? null,
+            host: matchingEndpoint?.host ?? host,
+            port: matchingEndpoint?.port ?? port,
+            dataDir,
+            label,
+            serviceFilePath: descriptor.serviceFilePath,
+            startedAt: matchingEndpoint?.startedAt ?? null,
+            stdoutLogPath,
+            stderrLogPath
+          };
+        }
+      }
+      await runLaunchdAction({
+        mode: 'start',
         uid,
         label,
         plistPath: descriptor.serviceFilePath,
-        restartIfLoaded: false,
-        commandRunner
+        commandRunner,
+        precheckedLoaded: supervisorState.loaded
       });
     } else {
+      if (supervisorState.active && existingEndpoint !== undefined) {
+        const health = await probeHealthEndpoint(existingEndpoint.url, fetchImpl);
+        if (health.ok) {
+          const candidates = await resolveVerifiedDaemonCandidates({
+            supervisorPid: supervisorState.pid,
+            endpoint: existingEndpoint,
+            pidFromFile: undefined,
+            commandRunner,
+            fetchImpl,
+            inspectPidFromFile: false
+          });
+          return {
+            running: true,
+            started: false,
+            alreadyRunning: true,
+            mode: 'supervisor',
+            pid: candidates.verifiedPid ?? supervisorState.pid ?? existingEndpoint.pid,
+            url: existingEndpoint.url,
+            host: existingEndpoint.host,
+            port: existingEndpoint.port,
+            dataDir,
+            label,
+            serviceFilePath: descriptor.serviceFilePath,
+            startedAt: existingEndpoint.startedAt,
+            stdoutLogPath,
+            stderrLogPath
+          };
+        }
+      }
       const startRes = await commandRunner('systemctl', ['--user', 'start', descriptor.unitName]);
       if (startRes.code !== 0) {
         throw new CliClientError(
           'daemon_start_failed',
-          `systemctl --user start failed (${startRes.code}): ${startRes.stderr.trim() || startRes.stdout.trim()}`,
-          1
+          `systemctl --user start failed (${startRes.code}): ${startRes.stderr.trim() || startRes.stdout.trim()}`
         );
       }
     }
 
     let endpoint = readRuntimeEndpoint(dataDir);
     let pid = endpoint?.pid ?? null;
-    if (ctx.commandRunner === undefined) {
+    if (shouldWaitForSupervisorHealth(ctx)) {
       const waited = await waitForHealthUrl({
         dataDir,
         timeoutMs: timeoutSec * 1000,
@@ -1734,8 +1935,7 @@ export async function startDaemon(
       if (!waited.health.ok) {
         throw new CliClientError(
           'daemon_start_failed',
-          `Supervisor daemon '${label}' did not become healthy within ${timeoutSec}s.`,
-          1
+          `Supervisor daemon '${label}' did not become healthy within ${timeoutSec}s.`
         );
       }
       endpoint = waited.endpoint;
@@ -1762,37 +1962,35 @@ export async function startDaemon(
 
   // Detached mode: verify existing daemon before spawning to avoid double-launch.
   const existingEndpoint = readRuntimeEndpoint(dataDir);
-  const existingPid = readPidFile(pidFilePath, platform) ?? existingEndpoint?.pid;
-  if (existingPid !== undefined) {
-    const aliveVerified = await verifySideraProcessIdentity({
-      pid: existingPid,
-      endpoint: existingEndpoint,
-      commandRunner,
-      fetchImpl
-    });
-    if (aliveVerified && existingEndpoint !== undefined) {
-      const health = await probeHealthEndpoint(existingEndpoint.url, fetchImpl);
-      if (health.ok) {
-        return {
-          running: true,
-          started: false,
-          alreadyRunning: true,
-          mode: 'detached',
-          pid: existingPid,
-          url: existingEndpoint.url,
-          host: existingEndpoint.host,
-          port: existingEndpoint.port,
-          dataDir,
-          label,
-          serviceFilePath: descriptor.serviceFilePath,
-          startedAt: existingEndpoint.startedAt,
-          stdoutLogPath,
-          stderrLogPath
-        };
-      }
-    }
-    if (!aliveVerified) {
-      removePidFileIfRegular(pidFilePath, platform);
+  const pidFromFile = readPidFile(pidFilePath, platform);
+  const existingCandidates = await resolveVerifiedDaemonCandidates({
+    endpoint: existingEndpoint,
+    pidFromFile,
+    commandRunner,
+    fetchImpl
+  });
+  if (pidFromFile !== undefined && !existingCandidates.pidFromFileVerified) {
+    removePidFileIfRegular(pidFilePath, platform);
+  }
+  if (existingCandidates.verifiedPid !== null && existingEndpoint !== undefined) {
+    const health = await probeHealthEndpoint(existingEndpoint.url, fetchImpl);
+    if (health.ok) {
+      return {
+        running: true,
+        started: false,
+        alreadyRunning: true,
+        mode: 'detached',
+        pid: existingCandidates.verifiedPid,
+        url: existingEndpoint.url,
+        host: existingEndpoint.host,
+        port: existingEndpoint.port,
+        dataDir,
+        label,
+        serviceFilePath: descriptor.serviceFilePath,
+        startedAt: existingEndpoint.startedAt,
+        stdoutLogPath,
+        stderrLogPath
+      };
     }
   }
 
@@ -1806,8 +2004,7 @@ export async function startDaemon(
   if (!assertRegularFileOrMissingNoSymlink(serverEntrypoint, 'server entrypoint')) {
     throw new CliClientError(
       'daemon_start_failed',
-      `SIDERA server entrypoint not found at '${serverEntrypoint}'. Run 'npm run build' first.`,
-      1
+      `SIDERA server entrypoint not found at '${serverEntrypoint}'. Run 'npm run build' first.`
     );
   }
 
@@ -1873,8 +2070,7 @@ export async function startDaemon(
   if (childPid === undefined || !Number.isInteger(childPid) || childPid <= 1) {
     throw new CliClientError(
       'daemon_start_failed',
-      `Failed to obtain valid PID for detached SIDERA daemon${childState.spawnError ? `: ${childState.spawnError.message}` : '.'}`,
-      1
+      `Failed to obtain valid PID for detached SIDERA daemon${childState.spawnError ? `: ${childState.spawnError.message}` : '.'}`
     );
   }
 
@@ -1888,8 +2084,7 @@ export async function startDaemon(
       }
       throw new CliClientError(
         'daemon_start_failed',
-        `Failed to launch SIDERA daemon: ${childState.spawnError.message}`,
-        1
+        `Failed to launch SIDERA daemon: ${childState.spawnError.message}`
       );
     }
     if (childState.exited !== null) {
@@ -1906,8 +2101,7 @@ export async function startDaemon(
       ).lines.join('\n');
       throw new CliClientError(
         'daemon_start_failed',
-        `SIDERA daemon exited prematurely (code=${childState.exited.code ?? 'null'}, signal=${childState.exited.signal ?? 'none'})${errTail ? `:\n${errTail}` : '.'}`,
-        1
+        `SIDERA daemon exited prematurely (code=${childState.exited.code ?? 'null'}, signal=${childState.exited.signal ?? 'none'})${errTail ? `:\n${errTail}` : '.'}`
       );
     }
 
@@ -1962,8 +2156,7 @@ export async function startDaemon(
       ).lines.join('\n');
       throw new CliClientError(
         'daemon_start_failed',
-        `Timed out after ${timeoutSec}s waiting for detached SIDERA daemon health readiness${errTail ? `:\n${errTail}` : '.'}`,
-        1
+        `Timed out after ${timeoutSec}s waiting for detached SIDERA daemon health readiness${errTail ? `:\n${errTail}` : '.'}`
       );
     }
 
@@ -2020,19 +2213,17 @@ export async function stopDaemon(
       if (stopRes.code !== 0) {
         throw new CliClientError(
           'daemon_stop_failed',
-          `systemctl --user stop failed (${stopRes.code}): ${stopRes.stderr.trim() || stopRes.stdout.trim()}`,
-          1
+          `systemctl --user stop failed (${stopRes.code}): ${stopRes.stderr.trim() || stopRes.stdout.trim()}`
         );
       }
     }
-    if (ctx.commandRunner === undefined && supervisorState.pid !== null) {
+    if (shouldWaitForSupervisorHealth(ctx) && supervisorState.pid !== null) {
       const deadline = Date.now() + timeoutSec * 1000;
       while (isProcessAlive(supervisorState.pid)) {
         if (Date.now() >= deadline) {
           throw new CliClientError(
             'daemon_stop_timeout',
-            `Supervisor daemon PID ${supervisorState.pid} did not exit within ${timeoutSec}s.`,
-            1
+            `Supervisor daemon PID ${supervisorState.pid} did not exit within ${timeoutSec}s.`
           );
         }
         await sleepMs(50);
@@ -2054,36 +2245,24 @@ export async function stopDaemon(
 
   const endpoint = readRuntimeEndpoint(dataDir);
   const pidFromFile = readPidFile(pidFilePath, platform);
-  const candidatePid = pidFromFile ?? endpoint?.pid;
-  if (candidatePid === undefined) {
-    const cleaned = removePidFileIfRegular(pidFilePath, platform);
-    return {
-      stopped: true,
-      alreadyStopped: true,
-      stalePidCleaned: cleaned,
-      foreignPidIgnored: null,
-      mode: 'stopped',
-      pid: null,
-      dataDir,
-      label,
-      serviceFilePath: descriptor.serviceFilePath
-    };
+  const candidates = await resolveVerifiedDaemonCandidates({
+    supervisorPid: supervisorState.pid,
+    endpoint,
+    pidFromFile,
+    commandRunner,
+    fetchImpl
+  });
+
+  let stalePidCleaned = false;
+  if (pidFromFile !== undefined && !candidates.pidFromFileVerified) {
+    stalePidCleaned = removePidFileIfRegular(pidFilePath, platform);
   }
 
-  const alive = isProcessAlive(candidatePid);
-  const verified = alive
-    ? await verifySideraProcessIdentity({
-        pid: candidatePid,
-        endpoint,
-        commandRunner,
-        fetchImpl
-      })
-    : false;
-
-  if (!alive || !verified) {
-    // Stale PID or recycled foreign PID: clean stale daemon files without signaling unrelated OS processes.
-    const cleaned = removePidFileIfRegular(pidFilePath, platform);
-    if (!alive && endpoint !== undefined && endpoint.pid === candidatePid) {
+  if (candidates.verifiedPid === null) {
+    if (!stalePidCleaned) {
+      stalePidCleaned = removePidFileIfRegular(pidFilePath, platform);
+    }
+    if (endpoint !== undefined && !isProcessAlive(endpoint.pid)) {
       safeRemoveRuntimeEndpoint(dataDir, {
         pid: endpoint.pid,
         localCliToken: endpoint.localCliToken
@@ -2092,8 +2271,8 @@ export async function stopDaemon(
     return {
       stopped: true,
       alreadyStopped: true,
-      stalePidCleaned: cleaned,
-      foreignPidIgnored: alive ? candidatePid : null,
+      stalePidCleaned,
+      foreignPidIgnored: candidates.foreignPidIgnored,
       mode: 'stopped',
       pid: null,
       dataDir,
@@ -2102,16 +2281,17 @@ export async function stopDaemon(
     };
   }
 
+  const targetPid = candidates.verifiedPid;
   try {
-    process.kill(candidatePid, 'SIGTERM');
+    process.kill(targetPid, 'SIGTERM');
   } catch (error) {
     if ((error as NodeJS.ErrnoException)?.code === 'ESRCH') {
-      const cleaned = removePidFileIfRegular(pidFilePath, platform);
+      const cleaned = removePidFileIfRegular(pidFilePath, platform) || stalePidCleaned;
       return {
         stopped: true,
         alreadyStopped: true,
         stalePidCleaned: cleaned,
-        foreignPidIgnored: null,
+        foreignPidIgnored: candidates.foreignPidIgnored,
         mode: 'stopped',
         pid: null,
         dataDir,
@@ -2121,17 +2301,16 @@ export async function stopDaemon(
     }
     throw new CliClientError(
       'daemon_stop_failed',
-      `Failed to send SIGTERM to SIDERA daemon PID ${candidatePid}: ${error instanceof Error ? error.message : String(error)}`,
-      1
+      `Failed to send SIGTERM to SIDERA daemon PID ${targetPid}: ${error instanceof Error ? error.message : String(error)}`
     );
   }
 
   const deadline = Date.now() + timeoutSec * 1000;
   for (;;) {
-    const stillAlive = isProcessAlive(candidatePid);
+    const stillAlive = isProcessAlive(targetPid);
     const currentEndpoint = readRuntimeEndpoint(dataDir);
     if (!stillAlive) {
-      if (currentEndpoint !== undefined && currentEndpoint.pid === candidatePid) {
+      if (currentEndpoint !== undefined && currentEndpoint.pid === targetPid) {
         safeRemoveRuntimeEndpoint(dataDir, {
           pid: currentEndpoint.pid,
           localCliToken: currentEndpoint.localCliToken
@@ -2142,8 +2321,7 @@ export async function stopDaemon(
     if (Date.now() >= deadline) {
       throw new CliClientError(
         'daemon_stop_timeout',
-        `SIDERA daemon PID ${candidatePid} did not exit and clean runtime-endpoint.json within ${timeoutSec}s.`,
-        1
+        `SIDERA daemon PID ${targetPid} did not exit and clean runtime-endpoint.json within ${timeoutSec}s.`
       );
     }
     await sleepMs(50);
@@ -2153,10 +2331,10 @@ export async function stopDaemon(
   return {
     stopped: true,
     alreadyStopped: false,
-    stalePidCleaned: false,
-    foreignPidIgnored: null,
+    stalePidCleaned,
+    foreignPidIgnored: candidates.foreignPidIgnored,
     mode: 'detached',
-    pid: candidatePid,
+    pid: targetPid,
     dataDir,
     label,
     serviceFilePath: descriptor.serviceFilePath
@@ -2176,10 +2354,7 @@ export async function restartDaemon(
   const fetchImpl = ctx.fetch ?? fetch;
   const commandRunner = ctx.commandRunner ?? defaultCommandRunner;
   const dataDir = path.resolve(ctx.dataDir);
-  const priorEndpoint =
-    options.host === undefined || options.port === undefined
-      ? readRuntimeEndpoint(dataDir)
-      : undefined;
+  const priorEndpoint = readRuntimeEndpoint(dataDir);
   const label = validateDaemonLabel(options.label);
   const host = validateDaemonHost(options.host ?? priorEndpoint?.host);
   const port = validateDaemonPort(options.port ?? priorEndpoint?.port);
@@ -2214,17 +2389,17 @@ export async function restartDaemon(
     if (!descriptorMeta.exists) {
       throw new CliClientError(
         'daemon_not_installed',
-        `Service descriptor not found at '${descriptor.serviceFilePath}'. Run 'sidera daemon install' first or pass '--mode detached'.`,
-        1
+        `Service descriptor not found at '${descriptor.serviceFilePath}'. Run 'sidera daemon install' first or pass '--mode detached'.`
       );
     }
+    const previousEndpoint = priorEndpoint;
     const uid = getDaemonUid(ctx);
     if (descriptor.supervisor === 'launchd') {
-      await runLaunchdStart({
+      await runLaunchdAction({
+        mode: 'restart',
         uid,
         label,
         plistPath: descriptor.serviceFilePath,
-        restartIfLoaded: true,
         commandRunner
       });
     } else {
@@ -2232,24 +2407,30 @@ export async function restartDaemon(
       if (res.code !== 0) {
         throw new CliClientError(
           'daemon_restart_failed',
-          `systemctl --user restart failed (${res.code}): ${res.stderr.trim() || res.stdout.trim()}`,
-          1
+          `systemctl --user restart failed (${res.code}): ${res.stderr.trim() || res.stdout.trim()}`
         );
       }
     }
 
     let endpoint = readRuntimeEndpoint(dataDir);
-    if (ctx.commandRunner === undefined) {
+    if (shouldWaitForSupervisorHealth(ctx)) {
       const waited = await waitForHealthUrl({
         dataDir,
+        ...(previousEndpoint === undefined
+          ? {}
+          : {
+              excludeEndpoint: {
+                pid: previousEndpoint.pid,
+                startedAt: previousEndpoint.startedAt
+              }
+            }),
         timeoutMs: timeoutSec * 1000,
         fetchImpl
       });
       if (!waited.health.ok) {
         throw new CliClientError(
           'daemon_start_failed',
-          `Supervisor daemon '${label}' did not become healthy within ${timeoutSec}s after restart.`,
-          1
+          `Supervisor daemon '${label}' did not become healthy within ${timeoutSec}s after restart.`
         );
       }
       endpoint = waited.endpoint;
