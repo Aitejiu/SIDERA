@@ -15,12 +15,14 @@ import type { ExecutionPermissionMode, NativeSessionRef, RuntimeModule } from '@
 import {
   assertNoSymlinkAtPath,
   cliBinDirPath,
+  cliWrapperPath,
   ensureSecureDirectory,
   isLoopbackHttpUrl
 } from './endpoint.js';
 
 const SHARED_SESSION_RUNTIME_KINDS: ReadonlySet<string> = new Set(['antigravity', 'opencode']);
 const DEFAULT_TOKEN_TTL_MS = 24 * 60 * 60 * 1000;
+const TOKEN_REUSE_MIN_REMAINING_MS = 60 * 60 * 1000;
 const SHARED_LEASE_TTL_MS = 12 * 60 * 60 * 1000;
 const MAX_IDEMPOTENCY_ENTRIES = 512;
 const UUID_PATTERN =
@@ -143,6 +145,15 @@ export class CliAuthManager {
   #baseUrl: string;
   readonly #runtimeKindById = new Map<string, string>();
   readonly #pendingContextByChatId = new Map<string, PendingChatTurnContext>();
+  readonly #modeATokensByChatId = new Map<
+    string,
+    {
+      readonly key: string;
+      readonly token: string;
+      readonly issuedAt: number;
+      readonly expiresAt: number;
+    }
+  >();
   readonly #leaseFilesByChatId = new Map<string, Set<string>>();
   readonly #revokedAtByChatId = new Map<string, number>();
   readonly #depthByChatId = new Map<string, number>();
@@ -171,6 +182,10 @@ export class CliAuthManager {
 
   get localCliToken(): string {
     return this.#localCliToken;
+  }
+
+  get dataDir(): string {
+    return this.#dataDir;
   }
 
   get baseUrl(): string {
@@ -405,6 +420,7 @@ export class CliAuthManager {
   revokeChat(chatId: string): void {
     this.#revokedAtByChatId.set(chatId, this.#now());
     this.#pendingContextByChatId.delete(chatId);
+    this.#modeATokensByChatId.delete(chatId);
     const paths = this.#leaseFilesByChatId.get(chatId);
     if (paths !== undefined) {
       for (const filePath of paths) {
@@ -430,6 +446,7 @@ export class CliAuthManager {
     }
     this.#leaseFilesByChatId.clear();
     this.#pendingContextByChatId.clear();
+    this.#modeATokensByChatId.clear();
   }
 
   lookupIdempotency(
@@ -513,37 +530,87 @@ export class CliAuthManager {
     });
 
     const prependPath = [cliBinDirPath(this.#dataDir)];
+    const sideraCli = cliWrapperPath(this.#dataDir);
     if (isShared) {
-      const leasesDir = ensureSecureDirectory(
-        callerLeasesDirPath(this.#dataDir),
-        0o700,
-        'caller-leases'
-      );
+      let leasesDir: string;
+      try {
+        leasesDir = ensureSecureDirectory(
+          callerLeasesDirPath(this.#dataDir),
+          0o700,
+          'caller-leases'
+        );
+      } catch {
+        return undefined;
+      }
+      if (ctx.nativeSessionRef !== undefined) {
+        this.#writeSharedLeaseFile({
+          chatId: ctx.chatId,
+          roleId: ctx.roleId,
+          ...(ctx.parentChatId === undefined ? {} : { parentChatId: ctx.parentChatId }),
+          workspaceDirectory: ctx.workspaceDirectory,
+          orchestrationDepth,
+          nativeSessionId: ctx.nativeSessionRef.sessionId
+        });
+      }
       return {
         prependPath,
         sessionEnvironment: {
-          SIDERA_BASE_URL: this.#baseUrl,
           SIDERA_AGENT_MANAGED: '1',
+          SIDERA_CLI: sideraCli,
+          SIDERA_URL: this.#baseUrl,
+          SIDERA_BASE_URL: this.#baseUrl,
           SIDERA_SHARED_CALLER_DIR: leasesDir
         }
       };
     }
 
-    const token = this.mintAgentSessionToken({
-      chatId: ctx.chatId,
-      roleId: ctx.roleId,
-      ...(ctx.parentChatId === undefined ? {} : { parentChatId: ctx.parentChatId }),
-      workspaceDirectory: ctx.workspaceDirectory,
-      orchestrationDepth
-    });
+    const cacheKey = JSON.stringify([
+      ctx.chatId,
+      ctx.roleId,
+      ctx.parentChatId ?? '',
+      ctx.workspaceDirectory,
+      orchestrationDepth,
+      this.#baseUrl
+    ]);
+    const now = this.#now();
+    const revokedAt = this.#revokedAtByChatId.get(ctx.chatId);
+    const cached = this.#modeATokensByChatId.get(ctx.chatId);
+    let token: string;
+    if (
+      cached !== undefined &&
+      cached.key === cacheKey &&
+      cached.expiresAt - now > TOKEN_REUSE_MIN_REMAINING_MS &&
+      (revokedAt === undefined || cached.issuedAt > revokedAt)
+    ) {
+      token = cached.token;
+    } else {
+      token = this.mintAgentSessionToken({
+        chatId: ctx.chatId,
+        roleId: ctx.roleId,
+        ...(ctx.parentChatId === undefined ? {} : { parentChatId: ctx.parentChatId }),
+        workspaceDirectory: ctx.workspaceDirectory,
+        orchestrationDepth
+      });
+      this.#modeATokensByChatId.set(ctx.chatId, {
+        key: cacheKey,
+        token,
+        issuedAt: now,
+        expiresAt: now + DEFAULT_TOKEN_TTL_MS
+      });
+    }
     return {
       prependPath,
       sessionEnvironment: {
-        SIDERA_BASE_URL: this.#baseUrl,
         SIDERA_AGENT_MANAGED: '1',
-        SIDERA_CALLER_TOKEN: token,
+        SIDERA_CLI: sideraCli,
+        SIDERA_URL: this.#baseUrl,
+        SIDERA_BASE_URL: this.#baseUrl,
+        SIDERA_CHAT_ID: ctx.chatId,
         SIDERA_CALLER_CHAT_ID: ctx.chatId,
-        SIDERA_CALLER_ROLE_ID: ctx.roleId
+        SIDERA_ROLE_ID: ctx.roleId,
+        SIDERA_CALLER_ROLE_ID: ctx.roleId,
+        SIDERA_ORCHESTRATION_DEPTH: String(orchestrationDepth),
+        SIDERA_CALLER_TOKEN: token
       }
     };
   }
@@ -552,54 +619,77 @@ export class CliAuthManager {
     readonly chatId: string;
     readonly nativeSessionRef: NativeSessionRef;
   }): void {
-    if (!isLoopbackHttpUrl(this.#baseUrl)) return;
-    const pending = this.#pendingContextByChatId.get(input.chatId);
-    const knownKind = pending?.runtimeKind ?? this.#runtimeKindById.get(input.nativeSessionRef.runtimeId);
-    const isShared =
-      pending?.isShared === true ||
-      (knownKind !== undefined && SHARED_SESSION_RUNTIME_KINDS.has(knownKind));
-    if (!isShared || pending === undefined) return;
-
-    const leasesDir = ensureSecureDirectory(
-      callerLeasesDirPath(this.#dataDir),
-      0o700,
-      'caller-leases'
-    );
-    const filename = sharedLeaseFilename(input.nativeSessionRef.sessionId);
-    const leasePath = path.join(leasesDir, filename);
-    assertNoSymlinkAtPath(leasePath, 'shared caller lease');
-
-    const issuedAtMs = this.#now();
-    const expiresAtMs = issuedAtMs + SHARED_LEASE_TTL_MS;
-    const token = this.mintAgentSessionToken({
-      chatId: pending.chatId,
-      roleId: pending.roleId,
-      ...(pending.parentChatId === undefined ? {} : { parentChatId: pending.parentChatId }),
-      nativeSessionId: input.nativeSessionRef.sessionId,
-      workspaceDirectory: pending.workspaceDirectory,
-      orchestrationDepth: pending.orchestrationDepth,
-      ttlMs: SHARED_LEASE_TTL_MS
-    });
-
-    const doc: SharedCallerLeaseDocument = {
-      v: 1,
-      baseUrl: this.#baseUrl,
-      token,
-      chatId: pending.chatId,
-      roleId: pending.roleId,
-      ...(pending.parentChatId === undefined ? {} : { parentChatId: pending.parentChatId }),
-      workspaceDirectory: pending.workspaceDirectory,
-      nativeSessionId: input.nativeSessionRef.sessionId,
-      orchestrationDepth: pending.orchestrationDepth,
-      issuedAt: new Date(issuedAtMs).toISOString(),
-      expiresAt: new Date(expiresAtMs).toISOString()
-    };
-
-    const tmpPath = path.join(
-      leasesDir,
-      `.${filename}.tmp-${process.pid}-${randomBytes(4).toString('hex')}`
-    );
     try {
+      if (!isLoopbackHttpUrl(this.#baseUrl)) return;
+      const pending = this.#pendingContextByChatId.get(input.chatId);
+      const knownKind =
+        pending?.runtimeKind ?? this.#runtimeKindById.get(input.nativeSessionRef.runtimeId);
+      const isShared =
+        pending?.isShared === true ||
+        (knownKind !== undefined && SHARED_SESSION_RUNTIME_KINDS.has(knownKind));
+      if (!isShared || pending === undefined) return;
+      this.#writeSharedLeaseFile({
+        chatId: pending.chatId,
+        roleId: pending.roleId,
+        ...(pending.parentChatId === undefined ? {} : { parentChatId: pending.parentChatId }),
+        workspaceDirectory: pending.workspaceDirectory,
+        orchestrationDepth: pending.orchestrationDepth,
+        nativeSessionId: input.nativeSessionRef.sessionId
+      });
+    } catch {
+      // Shared caller lease failures must never disrupt chat turn state transitions.
+    }
+  }
+
+  #writeSharedLeaseFile(input: {
+    readonly chatId: string;
+    readonly roleId: string;
+    readonly parentChatId?: string;
+    readonly workspaceDirectory: string;
+    readonly orchestrationDepth: number;
+    readonly nativeSessionId: string;
+  }): void {
+    let tmpPath: string | undefined;
+    try {
+      const leasesDir = ensureSecureDirectory(
+        callerLeasesDirPath(this.#dataDir),
+        0o700,
+        'caller-leases'
+      );
+      const filename = sharedLeaseFilename(input.nativeSessionId);
+      const leasePath = path.join(leasesDir, filename);
+      assertNoSymlinkAtPath(leasePath, 'shared caller lease');
+
+      const issuedAtMs = this.#now();
+      const expiresAtMs = issuedAtMs + SHARED_LEASE_TTL_MS;
+      const token = this.mintAgentSessionToken({
+        chatId: input.chatId,
+        roleId: input.roleId,
+        ...(input.parentChatId === undefined ? {} : { parentChatId: input.parentChatId }),
+        nativeSessionId: input.nativeSessionId,
+        workspaceDirectory: input.workspaceDirectory,
+        orchestrationDepth: input.orchestrationDepth,
+        ttlMs: SHARED_LEASE_TTL_MS
+      });
+
+      const doc: SharedCallerLeaseDocument = {
+        v: 1,
+        baseUrl: this.#baseUrl,
+        token,
+        chatId: input.chatId,
+        roleId: input.roleId,
+        ...(input.parentChatId === undefined ? {} : { parentChatId: input.parentChatId }),
+        workspaceDirectory: input.workspaceDirectory,
+        nativeSessionId: input.nativeSessionId,
+        orchestrationDepth: input.orchestrationDepth,
+        issuedAt: new Date(issuedAtMs).toISOString(),
+        expiresAt: new Date(expiresAtMs).toISOString()
+      };
+
+      tmpPath = path.join(
+        leasesDir,
+        `.${filename}.tmp-${process.pid}-${randomBytes(4).toString('hex')}`
+      );
       mkdirSync(leasesDir, { recursive: true, mode: 0o700 });
       writeFileSync(tmpPath, `${JSON.stringify(doc, null, 2)}\n`, {
         encoding: 'utf8',
@@ -610,17 +700,19 @@ export class CliAuthManager {
       assertNoSymlinkAtPath(leasePath, 'shared caller lease');
       renameSync(tmpPath, leasePath);
       chmodSync(leasePath, 0o600);
-      let chatLeases = this.#leaseFilesByChatId.get(pending.chatId);
+      let chatLeases = this.#leaseFilesByChatId.get(input.chatId);
       if (chatLeases === undefined) {
         chatLeases = new Set();
-        this.#leaseFilesByChatId.set(pending.chatId, chatLeases);
+        this.#leaseFilesByChatId.set(input.chatId, chatLeases);
       }
       chatLeases.add(leasePath);
     } catch {
-      try {
-        unlinkSync(tmpPath);
-      } catch {
-        // Ignore temp file cleanup failures.
+      if (tmpPath !== undefined) {
+        try {
+          unlinkSync(tmpPath);
+        } catch {
+          // Ignore temp file cleanup failures.
+        }
       }
     }
   }

@@ -21,6 +21,7 @@ import type {
   ChatShellCommandReceipt,
   ChatSummary,
   ChatTurnSnapshot,
+  ChatWorkspaceFileDiff,
   ChatWorkspaceSummary,
   ChatWorkspaceTextPreview,
   ChatWorkspaceTreeEntry,
@@ -592,6 +593,15 @@ export const chatApi = {
   ) =>
     request<ChatWorkspaceTextPreview>(
       `/api/chats/${encodeURIComponent(chatId)}/workspace/file-preview?path=${encodeURIComponent(relativePath)}`,
+      { signal }
+    ),
+  getChatWorkspaceFileDiff: (
+    chatId: string,
+    relativePath: string,
+    signal?: AbortSignal
+  ) =>
+    request<ChatWorkspaceFileDiff>(
+      `/api/chats/${encodeURIComponent(chatId)}/workspace/file-diff?path=${encodeURIComponent(relativePath)}`,
       { signal }
     ),
   uploadAttachment: (

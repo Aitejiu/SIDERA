@@ -76,6 +76,7 @@ interface ChatWorkspaceDrawerProps {
   readonly onSelectTurnReview?: (request: TurnDiffReviewRequest) => void;
   readonly turnDiffReviewDirectoryChanged?: boolean;
   readonly onClearTurnDiffReview?: () => void;
+  readonly diffLayoutRequest?: { readonly layout: 'unified' | 'split'; readonly seq: number } | null;
   readonly filePreviewTarget?: WorkspaceFileTarget | null;
   readonly onCloseFilePreview?: () => void;
   readonly onAddProjectRefRange?: (target: WorkspaceFileTarget) => void;
@@ -193,6 +194,7 @@ export function ChatWorkspaceDrawer({
   onSelectTurnReview,
   turnDiffReviewDirectoryChanged,
   onClearTurnDiffReview,
+  diffLayoutRequest = null,
   filePreviewTarget = null,
   onCloseFilePreview,
   onAddProjectRefRange
@@ -1187,6 +1189,7 @@ export function ChatWorkspaceDrawer({
                     ? {}
                     : { workspaceDirectoryChanged: turnDiffReviewDirectoryChanged })}
                   onClearTurnReview={onClearTurnDiffReview ?? (() => {})}
+                  {...(diffLayoutRequest === null ? {} : { requestedLayout: diffLayoutRequest })}
                 />
               ) : (
                 renderTreeOrGitContent()

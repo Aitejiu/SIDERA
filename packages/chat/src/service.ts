@@ -4233,6 +4233,65 @@ export class ChatServiceImpl implements ChatService {
         'invalid_request'
       );
     }
+    let validatedLineStart: number | undefined;
+    let validatedLineEnd: number | undefined;
+    if (request.lineStart !== undefined) {
+      if (request.action !== 'open_file') {
+        throw new ChatModuleError(
+          'invalid_request',
+          "'lineStart' is only supported for 'open_file'.",
+          'invalid_request'
+        );
+      }
+      if (!Number.isInteger(request.lineStart) || request.lineStart < 1) {
+        throw new ChatModuleError(
+          'invalid_request',
+          "'lineStart' must be a positive integer.",
+          'invalid_request'
+        );
+      }
+      validatedLineStart = request.lineStart;
+    }
+    if (request.lineEnd !== undefined) {
+      if (request.action !== 'open_file') {
+        throw new ChatModuleError(
+          'invalid_request',
+          "'lineEnd' is only supported for 'open_file'.",
+          'invalid_request'
+        );
+      }
+      if (!Number.isInteger(request.lineEnd) || request.lineEnd < 1) {
+        throw new ChatModuleError(
+          'invalid_request',
+          "'lineEnd' must be a positive integer.",
+          'invalid_request'
+        );
+      }
+      if (validatedLineStart === undefined || request.lineEnd < validatedLineStart) {
+        throw new ChatModuleError(
+          'invalid_request',
+          "'lineEnd' must be >= 'lineStart'.",
+          'invalid_request'
+        );
+      }
+      validatedLineEnd = request.lineEnd;
+    }
+    if (request.source !== undefined) {
+      if (request.action !== 'open_diff') {
+        throw new ChatModuleError(
+          'invalid_request',
+          "'source' is only supported for 'open_diff'.",
+          'invalid_request'
+        );
+      }
+      if (request.source !== 'working-tree' && request.source !== 'turn') {
+        throw new ChatModuleError(
+          'invalid_request',
+          "'source' must be 'working-tree' or 'turn'.",
+          'invalid_request'
+        );
+      }
+    }
     if (
       request.layout !== undefined &&
       request.layout !== 'unified' &&
@@ -4258,6 +4317,9 @@ export class ChatServiceImpl implements ChatService {
     const record = await this.#appendRecord(chatId, 'ui.command', {
       action: request.action,
       ...(normalizedPath === undefined ? {} : { path: normalizedPath }),
+      ...(validatedLineStart === undefined ? {} : { lineStart: validatedLineStart }),
+      ...(validatedLineEnd === undefined ? {} : { lineEnd: validatedLineEnd }),
+      ...(request.source === undefined ? {} : { source: request.source }),
       ...(request.layout === undefined ? {} : { layout: request.layout }),
       ...(request.executionId === undefined ? {} : { executionId: request.executionId })
     });
@@ -4546,10 +4608,7 @@ export class ChatServiceImpl implements ChatService {
       );
       if (!applied) return;
       if (receipt.nativeSessionRef !== undefined) {
-        this.#callerEnvironmentProvider?.bindNativeSession?.({
-          chatId: chat.chatId,
-          nativeSessionRef: receipt.nativeSessionRef
-        });
+        this.#bindNativeSessionSafely(chat.chatId, receipt.nativeSessionRef);
       }
       await this.#appendRecord(chat.chatId, 'input.recovered', {
         inputId: input.inputId,
@@ -4769,10 +4828,7 @@ export class ChatServiceImpl implements ChatService {
         });
         if (settled.status === 'stale') return 'stale';
         if (snapshot.nativeSessionRef !== undefined) {
-          this.#callerEnvironmentProvider?.bindNativeSession?.({
-            chatId: chat.chatId,
-            nativeSessionRef: snapshot.nativeSessionRef
-          });
+          this.#bindNativeSessionSafely(chat.chatId, snapshot.nativeSessionRef);
         }
         this.#startupUnknown.delete(executionId);
         this.#startupTailAllowance.delete(executionId);
@@ -5393,10 +5449,7 @@ export class ChatServiceImpl implements ChatService {
     );
     if (!applied) return false;
     if (input.receipt.nativeSessionRef !== undefined) {
-      this.#callerEnvironmentProvider?.bindNativeSession?.({
-        chatId: input.chatId,
-        nativeSessionRef: input.receipt.nativeSessionRef
-      });
+      this.#bindNativeSessionSafely(input.chatId, input.receipt.nativeSessionRef);
     }
     await this.#appendRecord(input.chatId, 'input.accepted', {
       inputId: input.inputId,
@@ -6106,6 +6159,20 @@ export class ChatServiceImpl implements ChatService {
     };
   }
 
+  #bindNativeSessionSafely(
+    chatId: string,
+    nativeSessionRef: import('@sidera/runtime').NativeSessionRef
+  ): void {
+    try {
+      this.#callerEnvironmentProvider?.bindNativeSession?.({
+        chatId,
+        nativeSessionRef
+      });
+    } catch {
+      // Caller lease binding must never fail turn state persistence.
+    }
+  }
+
   #resolveCallerTurnInjection(input: {
     readonly chat: ChatRow;
     readonly roleId: string;
@@ -6121,6 +6188,9 @@ export class ChatServiceImpl implements ChatService {
       ...(input.chat.parentChatId === undefined ? {} : { parentChatId: input.chat.parentChatId }),
       workspaceDirectory: input.workspaceDirectory,
       runtimeId: input.runtimeId,
+      ...(input.chat.nativeSessionRef === undefined
+        ? {}
+        : { nativeSessionRef: input.chat.nativeSessionRef }),
       ...(input.permissionMode === undefined ? {} : { permissionMode: input.permissionMode }),
       operationId: input.operationId,
       inputId: input.inputId

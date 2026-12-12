@@ -145,9 +145,14 @@ export interface ChatAgentNoteRequest {
 
 export type ChatUiCommandAction = 'open_file' | 'open_diff' | 'focus_chat';
 
+export type ChatUiCommandDiffSource = 'working-tree' | 'turn';
+
 export interface ChatUiCommandRequest {
   readonly action: ChatUiCommandAction;
   readonly path?: string;
+  readonly lineStart?: number;
+  readonly lineEnd?: number;
+  readonly source?: ChatUiCommandDiffSource;
   readonly layout?: 'unified' | 'split';
   readonly executionId?: string;
 }
@@ -158,6 +163,7 @@ export interface ChatCallerEnvironmentContext {
   readonly parentChatId?: Uuid;
   readonly workspaceDirectory: string;
   readonly runtimeId: Uuid;
+  readonly nativeSessionRef?: NativeSessionRef;
   readonly permissionMode?: ExecutionPermissionMode;
   readonly operationId: Uuid;
   readonly inputId: Uuid;

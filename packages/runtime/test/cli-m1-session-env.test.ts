@@ -247,6 +247,33 @@ describe('CLI-M1 runtime caller env, PATH sanitization, readonly isolation & red
       expect(harness.openedSessions).toHaveLength(2);
       expect(harness.openedSessions[1]!.options.env?.SIDERA_CALLER_TOKEN).toBe(token1);
 
+      // Same token across resumed turns MUST reuse the live handle without spawning a new process.
+      const secondStdSameToken = await runtime.executions.start({
+        operationId: randomUUID(),
+        runtimeId: installed.runtimeId,
+        workspaceDirectory: ws,
+        nativeSessionRef: firstStd.nativeSessionRef!,
+        input: { text: 'turn-same-token' },
+        settings: {
+          roleRevision: 1,
+          scopeId: SCOPE_ID,
+          authSource: 'native_current',
+          model: { providerId: 'codex', modelId: 'gpt-5' },
+          instructions: [],
+          skills: [],
+          mcp: []
+        },
+        sessionEnvironment: { SIDERA_CALLER_TOKEN: token1 },
+        prependPath: [cliBin]
+      });
+      expect(secondStdSameToken.status).toBe('accepted');
+      await waitFor(
+        () => runtime.executions.observe(secondStdSameToken.executionId!),
+        (snap) => snap.state === 'succeeded'
+      );
+      expect(harness.openedSessions).toHaveLength(2);
+      expect(harness.openedSessions[1]!.disposed).toBe(false);
+
       const secondStdNewToken = await runtime.executions.start({
         operationId: randomUUID(),
         runtimeId: installed.runtimeId,

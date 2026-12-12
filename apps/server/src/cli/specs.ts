@@ -1,288 +1,747 @@
 import { listBuiltinSkillGuides } from './skills-guides.js';
 
+export type CliFlagType = 'string' | 'number' | 'boolean';
+
 export interface CliFlagSpec {
   readonly name: string;
+  readonly aliases?: readonly string[];
+  readonly type: CliFlagType;
   readonly valueHint?: string;
+  readonly required?: boolean;
+  readonly enumValues?: readonly string[];
+  readonly description: string;
+}
+
+export interface CliPositionalSpec {
+  readonly name: string;
   readonly required?: boolean;
   readonly description: string;
 }
 
 export interface CliCommandSpec {
   readonly command: string;
+  readonly aliases?: readonly string[];
   readonly summary: string;
   readonly usage: string;
+  readonly positionals: readonly CliPositionalSpec[];
+  readonly examples: readonly string[];
+  readonly safetyNotes: readonly string[];
   readonly mutating: boolean;
   readonly planAllowed: boolean;
   readonly flags: readonly CliFlagSpec[];
 }
 
 export const GLOBAL_FLAGS: readonly CliFlagSpec[] = [
-  { name: '--json', description: 'Output machine-readable JSON.' },
-  { name: '--data-dir', valueHint: '<path>', description: 'SIDERA data directory containing runtime-endpoint.json.' },
-  { name: '--base-url', valueHint: '<url>', description: 'Loopback SIDERA daemon URL override.' },
-  { name: '--chat', valueHint: '<uuid>', description: 'Default target chatId for single-chat commands.' },
-  { name: '--help', description: 'Show help text for the command.' },
-  { name: '--version', description: 'Show SIDERA CLI version.' }
+  { name: '--json', type: 'boolean', description: 'Output machine-readable JSON.' },
+  {
+    name: '--data-dir',
+    type: 'string',
+    valueHint: '<path>',
+    description: 'SIDERA data directory containing runtime-endpoint.json.'
+  },
+  {
+    name: '--url',
+    aliases: ['--base-url'],
+    type: 'string',
+    valueHint: '<url>',
+    description: 'Loopback SIDERA daemon URL override.'
+  },
+  {
+    name: '--chat',
+    type: 'string',
+    valueHint: '<uuid|current>',
+    description: 'Target chat UUID or "current" (agent_session defaults to caller chatId).'
+  },
+  { name: '--help', aliases: ['-h'], type: 'boolean', description: 'Show help text for the command.' },
+  { name: '--version', type: 'boolean', description: 'Show SIDERA CLI version.' }
 ];
+
+const PERMISSION_MODES = ['full-access', 'auto', 'accept-edits', 'plan', 'inherit'] as const;
 
 export const CLI_COMMAND_SPECS: readonly CliCommandSpec[] = [
   {
     command: 'serve',
-    summary: 'Start the SIDERA server (default when invoked with no subcommand).',
-    usage: 'sidera [serve]',
+    summary: 'Start the SIDERA server daemon (default when invoked with no subcommand).',
+    usage: 'sidera serve [--port <n>] [--host <loopback>] [--data-dir <path>]',
+    positionals: [],
+    examples: ['sidera serve --port 4519 --host 127.0.0.1', 'sidera serve --port 0 --data-dir /tmp/sidera'],
+    safetyNotes: ['Host must be loopback (localhost, 127/8, or ::1).'],
     mutating: false,
     planAllowed: true,
-    flags: []
+    flags: [
+      { name: '--port', type: 'number', valueHint: '<n>', description: 'TCP port to listen on (0..65535).' },
+      { name: '--host', type: 'string', valueHint: '<loopback>', description: 'Loopback host override.' }
+    ]
   },
   {
     command: 'status',
-    summary: 'Show SIDERA daemon health, caller identity, and runtime/chat counts.',
+    summary: 'Show SIDERA daemon health, caller identity, role, directory, and branch.',
     usage: 'sidera status [--json]',
+    positionals: [],
+    examples: ['sidera status --json'],
+    safetyNotes: ['Never outputs localCliToken or credentials.'],
     mutating: false,
     planAllowed: true,
     flags: []
   },
   {
     command: 'whoami',
-    summary: 'Alias for `status` focused on caller mode, chatId, roleId, and permissions.',
+    summary: 'Alias for `status` focused on caller mode, chatId, roleId, and permissionMode.',
     usage: 'sidera whoami [--json]',
+    positionals: [],
+    examples: ['sidera whoami --json'],
+    safetyNotes: ['Safe read-only identity check in any permissionMode.'],
     mutating: false,
     planAllowed: true,
     flags: []
   },
   {
     command: 'agent-context',
-    summary: 'Inspect agent-callable CLI contract, permissions, caller context, and guides.',
+    summary: 'Inspect machine-readable CLI specs, permissions, caller context, and guides.',
     usage: 'sidera agent-context [--json]',
+    positionals: [],
+    examples: ['sidera agent-context --json'],
+    safetyNotes: ['Derived directly from CLI_COMMAND_SPECS.'],
     mutating: false,
     planAllowed: true,
     flags: []
   },
   {
     command: 'skills list',
-    summary: 'List registered skill resources.',
-    usage: 'sidera skills list [--include-archived] [--json]',
-    mutating: false,
-    planAllowed: true,
-    flags: [{ name: '--include-archived', description: 'Include archived skill resources.' }]
-  },
-  {
-    command: 'skills show',
-    summary: 'Show a skill resource manifest and package files by ID or exact name.',
-    usage: 'sidera skills show <id-or-name> [--json]',
+    summary: 'List built-in SIDERA CLI and orchestration usage guides.',
+    usage: 'sidera skills list [--json]',
+    positionals: [],
+    examples: ['sidera skills list --json'],
+    safetyNotes: ['Catalog skill resources live under `sidera studio skill ...`.'],
     mutating: false,
     planAllowed: true,
     flags: []
   },
   {
-    command: 'skills import',
-    summary: 'Import skills from a local directory into the SIDERA catalog.',
-    usage: 'sidera skills import --dir <path> [--role <roleId>] [--json]',
-    mutating: true,
-    planAllowed: false,
+    command: 'skills get',
+    aliases: ['skills guides'],
+    summary: 'Read a built-in Markdown guide by topic id (sidera-cli | orchestration).',
+    usage: 'sidera skills get <sidera-cli|orchestration> [--json]',
+    positionals: [{ name: 'topic', required: false, description: 'Built-in guide topic ID.' }],
+    examples: ['sidera skills get sidera-cli', 'sidera skills get orchestration --json'],
+    safetyNotes: ['Permitted offline/online and in plan mode.'],
+    mutating: false,
+    planAllowed: true,
     flags: [
-      { name: '--dir', valueHint: '<path>', required: true, description: 'Directory containing SKILL.md skill folders.' },
-      { name: '--role', valueHint: '<roleId>', description: 'Optional role UUID to mount imported skills onto.' }
+      { name: '--topic', type: 'string', valueHint: '<id>', description: 'Topic id compatibility flag.' }
     ]
   },
   {
-    command: 'skills guides',
-    summary: 'Display built-in SIDERA CLI and orchestration usage guides.',
-    usage: 'sidera skills guides [--topic <id>] [--json]',
-    mutating: false,
-    planAllowed: true,
-    flags: [{ name: '--topic', valueHint: '<id>', description: 'Filter to a specific guide topic (sidera-cli | orchestration).' }]
-  },
-  {
-    command: 'chat list',
-    summary: 'List visible chats (caller chat + direct child chats for agent_session).',
-    usage: 'sidera chat list [--include-archived] [--json]',
-    mutating: false,
-    planAllowed: true,
-    flags: [{ name: '--include-archived', description: 'Include archived chats.' }]
-  },
-  {
-    command: 'chat get',
-    summary: 'Get summary details for a chat.',
-    usage: 'sidera chat get [chatId] [--json]',
+    command: 'chat current',
+    summary: 'Show summary details for the current caller chat (or --chat target).',
+    usage: 'sidera chat current [--chat <id|current>] [--json]',
+    positionals: [],
+    examples: ['sidera chat current --json'],
+    safetyNotes: ['Returns exit code 2 for local_owner unless --chat <uuid> is supplied.'],
     mutating: false,
     planAllowed: true,
     flags: []
   },
   {
-    command: 'chat records',
-    summary: 'Read chronological durable records of a chat.',
-    usage: 'sidera chat records [chatId] [--after-seq <n>] [--limit <n>] [--json]',
+    command: 'chat list',
+    summary: 'List visible chats filtered by project, branch, role, status, or limit.',
+    usage: 'sidera chat list [--project <path>] [--branch <name>] [--role <id|name>] [--status active|archived|all] [--limit <n>] [--json]',
+    positionals: [],
+    examples: ['sidera chat list --status active --limit 20 --json'],
+    safetyNotes: ['agent_session only lists self and direct child chats.'],
     mutating: false,
     planAllowed: true,
     flags: [
-      { name: '--after-seq', valueHint: '<n>', description: 'Return records strictly after sequence n.' },
-      { name: '--limit', valueHint: '<n>', description: 'Maximum records to return (default 200).' }
+      { name: '--project', type: 'string', valueHint: '<path>', description: 'Filter by workspace project directory.' },
+      { name: '--branch', type: 'string', valueHint: '<name>', description: 'Filter by git branch name.' },
+      { name: '--role', type: 'string', valueHint: '<id|name>', description: 'Filter by role UUID or name.' },
+      {
+        name: '--status',
+        type: 'string',
+        valueHint: '<active|archived|all>',
+        enumValues: ['active', 'archived', 'all'],
+        description: 'Chat archive status filter (default active).'
+      },
+      { name: '--limit', type: 'number', valueHint: '<n>', description: 'Maximum chats to return.' },
+      { name: '--include-archived', type: 'boolean', description: 'Include archived chats.' }
+    ]
+  },
+  {
+    command: 'chat read',
+    aliases: ['chat get'],
+    summary: 'Read recent structured turns and todoSummary for a chat.',
+    usage: 'sidera chat read [--chat <id|current>] [--turns <n>] [--json]',
+    positionals: [],
+    examples: ['sidera chat read --turns 10 --json'],
+    safetyNotes: ['Defaults to recent 10 turns; honors cross-session isolation.'],
+    mutating: false,
+    planAllowed: true,
+    flags: [
+      { name: '--turns', type: 'number', valueHint: '<n>', description: 'Recent turn count to project (default 10).' }
+    ]
+  },
+  {
+    command: 'chat search',
+    summary: 'Full-text search visible chats.',
+    usage: 'sidera chat search <query> [--limit <n>] [--json]',
+    positionals: [{ name: 'query', required: true, description: 'Search query text.' }],
+    examples: ['sidera chat search "oauth" --limit 10 --json'],
+    safetyNotes: ['Results are restricted to caller-visible chats for agent_session.'],
+    mutating: false,
+    planAllowed: true,
+    flags: [{ name: '--limit', type: 'number', valueHint: '<n>', description: 'Maximum hits (default 20).' }]
+  },
+  {
+    command: 'chat records',
+    summary: 'Read raw chronological durable records of a chat.',
+    usage: 'sidera chat records [--chat <id|current>] [--after-seq <n>] [--limit <n>] [--json]',
+    positionals: [],
+    examples: ['sidera chat records --after-seq 0 --limit 100 --json'],
+    safetyNotes: ['Supports cursor pagination with afterSequence.'],
+    mutating: false,
+    planAllowed: true,
+    flags: [
+      { name: '--after-seq', type: 'number', valueHint: '<n>', description: 'Return records strictly after sequence n.' },
+      { name: '--limit', type: 'number', valueHint: '<n>', description: 'Maximum records to return (default 200).' }
     ]
   },
   {
     command: 'chat diff',
-    summary: 'Inspect file changes / turn snapshot diff for a chat execution.',
-    usage: 'sidera chat diff [chatId] [--execution-id <uuid>] [--json]',
+    summary: 'Inspect turn change snapshot diff for a chat execution.',
+    usage: 'sidera chat diff [--chat <id|current>] [--execution-id <uuid>] [--json]',
+    positionals: [],
+    examples: ['sidera chat diff --json'],
+    safetyNotes: ['Defaults to the latest execution with snapshot data.'],
     mutating: false,
     planAllowed: true,
-    flags: [{ name: '--execution-id', valueHint: '<uuid>', description: 'Specific executionId (defaults to latest execution).' }]
-  },
-  {
-    command: 'chat create',
-    summary: 'Create a new chat (automatically attaches parentChatId for agent_session callers).',
-    usage: 'sidera chat create --role <roleId> [--title <text>] [--dir <path>] [--parent-chat <uuid>] [--permission-mode <mode>] [--json]',
-    mutating: true,
-    planAllowed: false,
-    flags: [
-      { name: '--role', valueHint: '<roleId>', required: true, description: 'Role UUID for the new chat.' },
-      { name: '--title', valueHint: '<text>', description: 'Optional initial title.' },
-      { name: '--dir', valueHint: '<path>', description: 'Optional authorized workspace directory.' },
-      { name: '--parent-chat', valueHint: '<uuid>', description: 'Optional parent chatId.' },
-      { name: '--permission-mode', valueHint: '<mode>', description: 'full-access | auto | accept-edits | plan | inherit.' }
-    ]
-  },
-  {
-    command: 'chat send',
-    summary: 'Submit a user prompt to a chat queue.',
-    usage: 'sidera chat send [chatId] --text <message> [--input-id <uuid>] [--json]',
-    mutating: true,
-    planAllowed: false,
-    flags: [
-      { name: '--text', valueHint: '<message>', required: true, description: 'Message content to send.' },
-      { name: '--input-id', valueHint: '<uuid>', description: 'Optional idempotent input UUID.' }
-    ]
-  },
-  {
-    command: 'chat wait',
-    summary: 'Wait event-driven for a chat to settle or timeout.',
-    usage: 'sidera chat wait [chatId] [--timeout <ms>] [--json]',
-    mutating: false,
-    planAllowed: true,
-    flags: [{ name: '--timeout', valueHint: '<ms>', description: 'Maximum wait duration in ms (0 returns immediately).' }]
-  },
-  {
-    command: 'chat interrupt',
-    summary: 'Interrupt the active execution in a chat.',
-    usage: 'sidera chat interrupt [chatId] [--json]',
-    mutating: true,
-    planAllowed: false,
-    flags: []
-  },
-  {
-    command: 'chat resume',
-    summary: 'Resume a paused chat queue.',
-    usage: 'sidera chat resume [chatId] [--json]',
-    mutating: true,
-    planAllowed: false,
-    flags: []
+    flags: [{ name: '--execution-id', type: 'string', valueHint: '<uuid>', description: 'Specific executionId.' }]
   },
   {
     command: 'chat rename',
     summary: 'Rename a chat.',
-    usage: 'sidera chat rename [chatId] --title <title> [--expected-revision <n>] [--json]',
+    usage: 'sidera chat rename <title> [--chat <id|current>] [--expected-revision <n>] [--json]',
+    positionals: [{ name: 'title', required: false, description: 'New chat title.' }],
+    examples: ['sidera chat rename "CLI Refactor" --json'],
+    safetyNotes: ['Denied in plan mode.'],
     mutating: true,
     planAllowed: false,
     flags: [
-      { name: '--title', valueHint: '<title>', required: true, description: 'New chat title.' },
-      { name: '--expected-revision', valueHint: '<n>', description: 'Optional CAS revision check.' }
+      { name: '--title', type: 'string', valueHint: '<title>', description: 'Title compatibility flag.' },
+      { name: '--expected-revision', type: 'number', valueHint: '<n>', description: 'Optional CAS revision check.' }
     ]
   },
   {
-    command: 'chat archive',
-    summary: 'Archive an idle chat.',
-    usage: 'sidera chat archive [chatId] [--expected-revision <n>] [--json]',
+    command: 'chat pin',
+    summary: 'Pin a chat in the workspace sidebar.',
+    usage: 'sidera chat pin [--chat <id|current>] [--json]',
+    positionals: [],
+    examples: ['sidera chat pin --json'],
+    safetyNotes: ['Denied in plan mode.'],
     mutating: true,
     planAllowed: false,
-    flags: [{ name: '--expected-revision', valueHint: '<n>', description: 'Expected chat revision (defaults to current revision).' }]
+    flags: []
   },
   {
-    command: 'chat set-pinned',
-    summary: 'Pin or unpin an active chat.',
-    usage: 'sidera chat set-pinned [chatId] --pinned <true|false> [--json]',
+    command: 'chat unpin',
+    summary: 'Unpin a chat in the workspace sidebar.',
+    usage: 'sidera chat unpin [--chat <id|current>] [--json]',
+    positionals: [],
+    examples: ['sidera chat unpin --json'],
+    safetyNotes: ['Denied in plan mode.'],
     mutating: true,
     planAllowed: false,
-    flags: [{ name: '--pinned', valueHint: '<true|false>', required: true, description: 'Pin state.' }]
+    flags: []
   },
   {
-    command: 'chat update-settings',
-    summary: 'Update chat overrides (model, thinking, permissionMode).',
-    usage: 'sidera chat update-settings [chatId] [--model <provider/model>] [--thinking <variant>] [--permission-mode <mode>] [--expected-revision <n>] [--json]',
+    command: 'chat unread',
+    aliases: ['ui mark-unread'],
+    summary: 'Mark a chat as unread in connected Web UI sessions.',
+    usage: 'sidera chat unread [--chat <id|current>] [--json]',
+    positionals: [],
+    examples: ['sidera chat unread --json'],
+    safetyNotes: ['Denied in plan mode.'],
     mutating: true,
     planAllowed: false,
-    flags: [
-      { name: '--model', valueHint: '<provider/model>', description: 'Override model selection or "null" to clear.' },
-      { name: '--thinking', valueHint: '<variant>', description: 'Override thinking variant or "null" to clear.' },
-      { name: '--permission-mode', valueHint: '<mode>', description: 'Permission mode or "null" to clear.' },
-      { name: '--expected-revision', valueHint: '<n>', description: 'Expected chat revision (defaults to current revision).' }
-    ]
-  },
-  {
-    command: 'chat update-todos',
-    summary: 'Update or clear live chat todo summary items.',
-    usage: 'sidera chat update-todos [chatId] --items <json> [--json]',
-    mutating: true,
-    planAllowed: false,
-    flags: [
-      { name: '--items', valueHint: '<json>', required: true, description: 'JSON array of {content,status,activeForm?} items ("[]" clears).' }
-    ]
+    flags: []
   },
   {
     command: 'chat note',
-    summary: 'Append an agent progress note record to chat history.',
-    usage: 'sidera chat note [chatId] --text <text> [--status <status>] [--json]',
+    summary: 'Append an agent progress note record to chat history (optionally mark unread).',
+    usage: 'sidera chat note <text> [--status todo|in_progress|in_review|done] [--unread] [--chat <id|current>] [--json]',
+    positionals: [{ name: 'text', required: false, description: 'Progress note text.' }],
+    examples: ['sidera chat note "All checks pass" --status done --unread --json'],
+    safetyNotes: ['Denied in plan mode.'],
     mutating: true,
     planAllowed: false,
     flags: [
-      { name: '--text', valueHint: '<text>', required: true, description: 'Note text.' },
-      { name: '--status', valueHint: '<status>', description: 'Optional short status badge.' }
+      { name: '--text', type: 'string', valueHint: '<text>', description: 'Note text compatibility flag.' },
+      {
+        name: '--status',
+        type: 'string',
+        valueHint: '<todo|in_progress|in_review|done>',
+        enumValues: ['todo', 'in_progress', 'in_review', 'done'],
+        description: 'Structured note status badge.'
+      },
+      { name: '--unread', type: 'boolean', description: 'Also notify Web UI unread indicator.' }
     ]
   },
   {
-    command: 'studio roles list',
-    summary: 'List studio roles.',
-    usage: 'sidera studio roles list [--include-archived] [--json]',
-    mutating: false,
-    planAllowed: true,
-    flags: [{ name: '--include-archived', description: 'Include archived roles.' }]
+    command: 'chat directory set',
+    summary: 'Set/change a chat workspace directory.',
+    usage: 'sidera chat directory set <absPath> [--chat <id|current>] [--retry-operation <uuid>] [--json]',
+    positionals: [{ name: 'absPath', required: true, description: 'Absolute directory path.' }],
+    examples: ['sidera chat directory set /path/to/repo --json'],
+    safetyNotes: ['Supports idempotent --retry-operation UUID.'],
+    mutating: true,
+    planAllowed: false,
+    flags: [
+      { name: '--retry-operation', type: 'string', valueHint: '<uuid>', description: 'Idempotency operation UUID.' }
+    ]
   },
   {
-    command: 'studio roles show',
-    summary: 'Inspect a studio role by roleId.',
-    usage: 'sidera studio roles show <roleId> [--json]',
+    command: 'chat todo list',
+    summary: 'Read live todoSummary items for a chat.',
+    usage: 'sidera chat todo list [--chat <id|current>] [--json]',
+    positionals: [],
+    examples: ['sidera chat todo list --json'],
+    safetyNotes: ['Read-only; permitted in plan mode.'],
     mutating: false,
     planAllowed: true,
     flags: []
   },
   {
-    command: 'studio roles update',
-    summary: 'Update a studio role metadata or runtime assignment.',
-    usage: 'sidera studio roles update <roleId> --expected-revision <n> [--name <n>] [--description <d>] [--instructions <i>] [--runtime-config-id <uuid>] [--json]',
+    command: 'chat todo set',
+    summary: 'Replace live todo items via inline JSON or a JSON file.',
+    usage: 'sidera chat todo set (--items-json <json> | --items-file <path>) [--chat <id|current>] [--json]',
+    positionals: [],
+    examples: ['sidera chat todo set --items-json \'[{"content":"Run tests","status":"in_progress"}]\' --json'],
+    safetyNotes: ['Increments chat.revision atomically.'],
     mutating: true,
     planAllowed: false,
     flags: [
-      { name: '--expected-revision', valueHint: '<n>', required: true, description: 'Current role revision.' },
-      { name: '--name', valueHint: '<name>', description: 'Updated role name.' },
-      { name: '--description', valueHint: '<text>', description: 'Updated description.' },
-      { name: '--instructions', valueHint: '<text>', description: 'Updated instructions.' },
-      { name: '--runtime-config-id', valueHint: '<uuid>', description: 'Runtime config UUID or "null" to clear.' }
+      { name: '--items-json', aliases: ['--items'], type: 'string', valueHint: '<json>', description: 'JSON array of todo items.' },
+      { name: '--items-file', type: 'string', valueHint: '<path>', description: 'Path to JSON array file.' }
     ]
   },
   {
-    command: 'studio roles set-runtime-config',
-    summary: 'Bind or unbind a role runtimeConfigId.',
-    usage: 'sidera studio roles set-runtime-config <roleId> --runtime-config-id <uuid|null> --expected-revision <n> [--json]',
+    command: 'chat todo add',
+    summary: 'Append a todo item to the chat live todo list.',
+    usage: 'sidera chat todo add <content> [--status pending|in_progress|completed] [--active-form <text>] [--chat <id|current>] [--json]',
+    positionals: [{ name: 'content', required: true, description: 'Todo item text.' }],
+    examples: ['sidera chat todo add "Write unit tests" --status in_progress --json'],
+    safetyNotes: ['Max 24 todo entries per chat.'],
     mutating: true,
     planAllowed: false,
     flags: [
-      { name: '--runtime-config-id', valueHint: '<uuid|null>', required: true, description: 'Runtime config UUID or "null".' },
-      { name: '--expected-revision', valueHint: '<n>', required: true, description: 'Current role revision.' }
+      {
+        name: '--status',
+        type: 'string',
+        valueHint: '<pending|in_progress|completed>',
+        enumValues: ['pending', 'in_progress', 'completed'],
+        description: 'Initial status (default pending).'
+      },
+      { name: '--active-form', type: 'string', valueHint: '<text>', description: 'Active verb phrase while in_progress.' }
     ]
+  },
+  {
+    command: 'chat todo check',
+    summary: 'Update the status of a todo item by 1-based index or substring.',
+    usage: 'sidera chat todo check <1-based-index-or-substring> [--status completed|in_progress|pending] [--chat <id|current>] [--json]',
+    positionals: [{ name: 'target', required: true, description: '1-based index or unique substring.' }],
+    examples: ['sidera chat todo check 1 --json', 'sidera chat todo check "unit tests" --status completed'],
+    safetyNotes: ['Rejects ambiguous or non-matching selectors.'],
+    mutating: true,
+    planAllowed: false,
+    flags: [
+      {
+        name: '--status',
+        type: 'string',
+        valueHint: '<completed|in_progress|pending>',
+        enumValues: ['completed', 'in_progress', 'pending'],
+        description: 'Target status (default completed).'
+      }
+    ]
+  },
+  {
+    command: 'chat todo clear',
+    summary: 'Clear all live todo items for a chat.',
+    usage: 'sidera chat todo clear [--chat <id|current>] [--json]',
+    positionals: [],
+    examples: ['sidera chat todo clear --json'],
+    safetyNotes: ['Denied in plan mode.'],
+    mutating: true,
+    planAllowed: false,
+    flags: []
+  },
+  {
+    command: 'chat create',
+    summary: 'Create a child/top-level chat with optional initial prompt, model, and workspace.',
+    usage: 'sidera chat create --role <id|name> [--directory <absPath>] [--title <title>] [--parent <id|current>] [--prompt <text> | --prompt-file <path>] [--model <provider/model>] [--thinking <level>] [--permission <mode>] [--retry-operation <uuid>] [--json]',
+    positionals: [],
+    examples: ['sidera chat create --role Researcher --title "Subtask" --prompt "Inspect repo" --json'],
+    safetyNotes: ['Enforces orchestrationDepth < 1 and idempotent --retry-operation.'],
+    mutating: true,
+    planAllowed: false,
+    flags: [
+      { name: '--role', type: 'string', valueHint: '<id|name>', required: true, description: 'Role UUID or unique name.' },
+      { name: '--directory', aliases: ['--dir'], type: 'string', valueHint: '<absPath>', description: 'Authorized workspace directory.' },
+      { name: '--title', type: 'string', valueHint: '<title>', description: 'Optional initial title.' },
+      { name: '--parent', aliases: ['--parent-chat'], type: 'string', valueHint: '<id|current>', description: 'Parent chatId or "current".' },
+      { name: '--prompt', type: 'string', valueHint: '<text>', description: 'Initial user prompt text to dispatch.' },
+      { name: '--prompt-file', type: 'string', valueHint: '<path>', description: 'Read initial user prompt from UTF-8 file.' },
+      { name: '--model', type: 'string', valueHint: '<provider/model>', description: 'Optional model override.' },
+      { name: '--thinking', type: 'string', valueHint: '<level>', description: 'Optional thinking variant override.' },
+      {
+        name: '--permission',
+        aliases: ['--permission-mode'],
+        type: 'string',
+        valueHint: '<mode>',
+        enumValues: PERMISSION_MODES,
+        description: 'full-access | auto | accept-edits | plan | inherit.'
+      },
+      { name: '--retry-operation', type: 'string', valueHint: '<uuid>', description: 'Idempotency operation UUID.' }
+    ]
+  },
+  {
+    command: 'chat send',
+    summary: 'Send a prompt to a chat queue, steer, or interrupt-and-send.',
+    usage: 'sidera chat send [<message>] [--body-file <path>] [--chat <id|current>] [--mode queue|steer|interrupt] [--retry-operation <uuid>] [--json]',
+    positionals: [{ name: 'message', required: false, description: 'Message text (or pass --body-file).' }],
+    examples: ['sidera chat send "Summarize diffs" --chat current --mode queue --json'],
+    safetyNotes: ['Supports idempotent --retry-operation UUID.'],
+    mutating: true,
+    planAllowed: false,
+    flags: [
+      { name: '--body-file', type: 'string', valueHint: '<path>', description: 'Read message content from file.' },
+      { name: '--text', type: 'string', valueHint: '<message>', description: 'Inline text compatibility flag.' },
+      {
+        name: '--mode',
+        type: 'string',
+        valueHint: '<queue|steer|interrupt>',
+        enumValues: ['queue', 'steer', 'interrupt'],
+        description: 'Delivery mode (default queue).'
+      },
+      { name: '--input-id', type: 'string', valueHint: '<uuid>', description: 'Explicit input UUID override.' },
+      { name: '--retry-operation', type: 'string', valueHint: '<uuid>', description: 'Idempotency operation UUID.' }
+    ]
+  },
+  {
+    command: 'chat wait',
+    summary: 'Event-driven wait for a chat turn to settle (zero polling).',
+    usage: 'sidera chat wait [--chat <id|current>] [--timeout <seconds>] [--json]',
+    positionals: [],
+    examples: ['sidera chat wait --timeout 120 --json'],
+    safetyNotes: ['Timeout is in seconds (default 120, max 600).'],
+    mutating: false,
+    planAllowed: true,
+    flags: [
+      { name: '--timeout', type: 'number', valueHint: '<seconds>', description: 'Wait limit in seconds (0..600, default 120).' }
+    ]
+  },
+  {
+    command: 'chat stop',
+    aliases: ['chat interrupt'],
+    summary: 'Stop/interrupt the active execution in a chat.',
+    usage: 'sidera chat stop [--chat <id|current>] [--retry-operation <uuid>] [--json]',
+    positionals: [],
+    examples: ['sidera chat stop --chat current --json'],
+    safetyNotes: ['Supports idempotent --retry-operation UUID.'],
+    mutating: true,
+    planAllowed: false,
+    flags: [
+      { name: '--retry-operation', type: 'string', valueHint: '<uuid>', description: 'Idempotency operation UUID.' }
+    ]
+  },
+  {
+    command: 'chat export',
+    summary: 'Export full Markdown transcript of a chat.',
+    usage: 'sidera chat export [--chat <id|current>] [--out <filePath>] [--json]',
+    positionals: [],
+    examples: ['sidera chat export --out /tmp/chat.md --json'],
+    safetyNotes: ['Excludes secrets and caller tokens.'],
+    mutating: false,
+    planAllowed: true,
+    flags: [{ name: '--out', type: 'string', valueHint: '<filePath>', description: 'Optional output Markdown file path.' }]
+  },
+  {
+    command: 'chat archive',
+    summary: 'Archive an idle chat.',
+    usage: 'sidera chat archive [--chat <id|current>] [--expected-revision <n>] [--json]',
+    positionals: [],
+    examples: ['sidera chat archive --json'],
+    safetyNotes: ['Also revokes any active CLI tokens bound to the chat.'],
+    mutating: true,
+    planAllowed: false,
+    flags: [{ name: '--expected-revision', type: 'number', valueHint: '<n>', description: 'Expected CAS revision.' }]
+  },
+  {
+    command: 'chat resume',
+    summary: 'Resume a paused chat queue.',
+    usage: 'sidera chat resume [--chat <id|current>] [--json]',
+    positionals: [],
+    examples: ['sidera chat resume --json'],
+    safetyNotes: ['Denied in plan mode.'],
+    mutating: true,
+    planAllowed: false,
+    flags: []
+  },
+  {
+    command: 'chat update-settings',
+    summary: 'Update chat overrides (model, thinking, permissionMode).',
+    usage: 'sidera chat update-settings [--chat <id|current>] [--model <provider/model>] [--thinking <variant>] [--permission-mode <mode>] [--expected-revision <n>] [--json]',
+    positionals: [],
+    examples: ['sidera chat update-settings --thinking high --json'],
+    safetyNotes: ['Denied in plan mode.'],
+    mutating: true,
+    planAllowed: false,
+    flags: [
+      { name: '--model', type: 'string', valueHint: '<provider/model>', description: 'Override model or "null".' },
+      { name: '--thinking', type: 'string', valueHint: '<variant>', description: 'Override thinking or "null".' },
+      { name: '--permission-mode', aliases: ['--permission'], type: 'string', valueHint: '<mode>', description: 'Permission mode or "null".' },
+      { name: '--expected-revision', type: 'number', valueHint: '<n>', description: 'Optional CAS revision.' }
+    ]
+  },
+  {
+    command: 'studio role list',
+    aliases: ['studio roles list'],
+    summary: 'List studio roles.',
+    usage: 'sidera studio role list [--include-archived] [--json]',
+    positionals: [],
+    examples: ['sidera studio role list --json'],
+    safetyNotes: ['Read-only; permitted in plan mode.'],
+    mutating: false,
+    planAllowed: true,
+    flags: [{ name: '--include-archived', type: 'boolean', description: 'Include archived roles.' }]
+  },
+  {
+    command: 'studio role show',
+    aliases: ['studio roles show'],
+    summary: 'Inspect a role by UUID, unique name, or "current" (including resolveExecution summary).',
+    usage: 'sidera studio role show <id|name|current> [--json]',
+    positionals: [{ name: 'role', required: true, description: 'Role UUID, unique name, or "current".' }],
+    examples: ['sidera studio role show current --json', 'sidera studio role show Coder --json'],
+    safetyNotes: ['Never includes model or MCP secrets.'],
+    mutating: false,
+    planAllowed: true,
+    flags: []
+  },
+  {
+    command: 'studio role create',
+    aliases: ['studio roles create'],
+    summary: 'Create a role (auto-matching or provisioning a RuntimeConfig when --runtime specifies a brand name).',
+    usage: 'sidera studio role create --name <name> [--runtime <kindOrRuntimeConfigId>] [--model <provider/model>] [--thinking <level>] [--permission <mode>] [--description <text>] [--prompt <text> | --prompt-file <path>] [--json]',
+    positionals: [],
+    examples: ['sidera studio role create --name Reviewer --runtime codex --model openai/gpt-5 --permission plan --json'],
+    safetyNotes: ['Denied in plan mode.'],
+    mutating: true,
+    planAllowed: false,
+    flags: [
+      { name: '--name', type: 'string', valueHint: '<name>', required: true, description: 'Role display name.' },
+      { name: '--runtime', type: 'string', valueHint: '<kind|runtimeConfigId>', description: 'Runtime kind (e.g. codex) or RuntimeConfig UUID.' },
+      { name: '--model', type: 'string', valueHint: '<provider/model>', description: 'Default model.' },
+      { name: '--thinking', type: 'string', valueHint: '<level>', description: 'Default thinking variant.' },
+      { name: '--permission', aliases: ['--permission-mode'], type: 'string', valueHint: '<mode>', enumValues: PERMISSION_MODES, description: 'Default permission mode.' },
+      { name: '--description', type: 'string', valueHint: '<text>', description: 'Role description.' },
+      { name: '--prompt', aliases: ['--instructions'], type: 'string', valueHint: '<text>', description: 'System instructions.' },
+      { name: '--prompt-file', type: 'string', valueHint: '<path>', description: 'Read instructions from UTF-8 file.' }
+    ]
+  },
+  {
+    command: 'studio role update',
+    aliases: ['studio roles update'],
+    summary: 'Update a role by UUID, unique name, or "current".',
+    usage: 'sidera studio role update <id|name|current> [--name <name>] [--description <text>] [--prompt <text> | --prompt-file <path>] [--model <provider/model>] [--thinking <level>] [--permission <mode>] [--runtime-config-id <uuid|null>] [--expected-revision <n>] [--json]',
+    positionals: [{ name: 'role', required: true, description: 'Role UUID, unique name, or "current".' }],
+    examples: ['sidera studio role update Reviewer --description "Strict auditor" --json'],
+    safetyNotes: ['Auto-reads current revision unless --expected-revision is supplied.'],
+    mutating: true,
+    planAllowed: false,
+    flags: [
+      { name: '--name', type: 'string', valueHint: '<name>', description: 'Updated role name.' },
+      { name: '--description', type: 'string', valueHint: '<text>', description: 'Updated description.' },
+      { name: '--prompt', aliases: ['--instructions'], type: 'string', valueHint: '<text>', description: 'Updated instructions.' },
+      { name: '--prompt-file', type: 'string', valueHint: '<path>', description: 'Read instructions from UTF-8 file.' },
+      { name: '--model', type: 'string', valueHint: '<provider/model>', description: 'Updated model or "null".' },
+      { name: '--thinking', type: 'string', valueHint: '<level>', description: 'Updated thinking variant or "null".' },
+      { name: '--permission', aliases: ['--permission-mode'], type: 'string', valueHint: '<mode>', description: 'Updated permissionMode or "null".' },
+      { name: '--runtime-config-id', type: 'string', valueHint: '<uuid|null>', description: 'RuntimeConfig UUID or "null".' },
+      { name: '--expected-revision', type: 'number', valueHint: '<n>', description: 'Optional CAS revision.' }
+    ]
+  },
+  {
+    command: 'studio role set-runtime-config',
+    aliases: ['studio roles set-runtime-config'],
+    summary: 'Bind or unbind a role runtimeConfigId.',
+    usage: 'sidera studio role set-runtime-config <id|name|current> --runtime-config-id <uuid|null> --expected-revision <n> [--json]',
+    positionals: [{ name: 'role', required: true, description: 'Role UUID, unique name, or "current".' }],
+    examples: ['sidera studio role set-runtime-config current --runtime-config-id <uuid> --expected-revision 1'],
+    safetyNotes: ['Denied in plan mode.'],
+    mutating: true,
+    planAllowed: false,
+    flags: [
+      { name: '--runtime-config-id', type: 'string', valueHint: '<uuid|null>', required: true, description: 'RuntimeConfig UUID or "null".' },
+      { name: '--expected-revision', type: 'number', valueHint: '<n>', required: true, description: 'Expected role revision.' }
+    ]
+  },
+  {
+    command: 'studio skill list',
+    aliases: ['studio skills list'],
+    summary: 'List registered catalog skill resources.',
+    usage: 'sidera studio skill list [--include-archived] [--json]',
+    positionals: [],
+    examples: ['sidera studio skill list --json'],
+    safetyNotes: ['Returns metadata summaries without package bodies.'],
+    mutating: false,
+    planAllowed: true,
+    flags: [{ name: '--include-archived', type: 'boolean', description: 'Include archived skill resources.' }]
+  },
+  {
+    command: 'studio skill create',
+    summary: 'Create a catalog skill resource and optionally mount it onto a role.',
+    usage: 'sidera studio skill create --name <displayName> [--slug <kebab-slug>] [--description <desc>] (--body <markdown> | --body-file <path>) [--mount <roleId|name|current>] [--json]',
+    positionals: [],
+    examples: ['sidera studio skill create --name "Code Checks" --slug code-checks --body "Always check types." --mount current --json'],
+    safetyNotes: ['Denied in plan mode.'],
+    mutating: true,
+    planAllowed: false,
+    flags: [
+      { name: '--name', type: 'string', valueHint: '<displayName>', required: true, description: 'Skill display name.' },
+      { name: '--slug', type: 'string', valueHint: '<kebab-slug>', description: 'Kebab-case SKILL.md slug.' },
+      { name: '--description', type: 'string', valueHint: '<desc>', description: 'Skill short description.' },
+      { name: '--body', type: 'string', valueHint: '<markdown>', description: 'Markdown instructions body.' },
+      { name: '--body-file', type: 'string', valueHint: '<path>', description: 'Read Markdown body from file.' },
+      { name: '--mount', aliases: ['--role'], type: 'string', valueHint: '<role>', description: 'Role UUID, unique name, or "current" to mount onto.' }
+    ]
+  },
+  {
+    command: 'studio skill import-dir',
+    aliases: ['skills import'],
+    summary: 'Import a SKILL.md directory from disk into catalog and optionally mount onto a role.',
+    usage: 'sidera studio skill import-dir <absDir> [--mount <roleId|name|current>] [--json]',
+    positionals: [{ name: 'absDir', required: false, description: 'Absolute directory path containing SKILL.md.' }],
+    examples: ['sidera studio skill import-dir /path/to/skill-dir --mount current --json'],
+    safetyNotes: ['Validates safe non-escaping directory tree before packaging.'],
+    mutating: true,
+    planAllowed: false,
+    flags: [
+      { name: '--dir', type: 'string', valueHint: '<absDir>', description: 'Directory compatibility flag.' },
+      { name: '--mount', aliases: ['--role'], type: 'string', valueHint: '<role>', description: 'Role UUID, name, or "current".' }
+    ]
+  },
+  {
+    command: 'studio skill mount',
+    summary: 'Mount a skill resource onto a role.',
+    usage: 'sidera studio skill mount <skillId|slug|name> --role <roleId|name|current> [--json]',
+    positionals: [{ name: 'skill', required: true, description: 'Skill UUID, slug, or unique name.' }],
+    examples: ['sidera studio skill mount code-checks --role current --json'],
+    safetyNotes: ['Returns 409 candidates on ambiguous resource or role names.'],
+    mutating: true,
+    planAllowed: false,
+    flags: [{ name: '--role', type: 'string', valueHint: '<roleId|name|current>', required: true, description: 'Target role.' }]
+  },
+  {
+    command: 'studio skill show',
+    aliases: ['skills show'],
+    summary: 'Show a catalog skill resource manifest and package files.',
+    usage: 'sidera studio skill show <skillId|slug|name> [--json]',
+    positionals: [{ name: 'skill', required: true, description: 'Skill UUID, slug, or unique name.' }],
+    examples: ['sidera studio skill show code-checks --json'],
+    safetyNotes: ['Read-only; permitted in plan mode.'],
+    mutating: false,
+    planAllowed: true,
+    flags: []
+  },
+  {
+    command: 'studio memory list',
+    summary: 'List managed memory connections (non-secret metadata only).',
+    usage: 'sidera studio memory list [--json]',
+    positionals: [],
+    examples: ['sidera studio memory list --json'],
+    safetyNotes: ['Read-only; never exposes secrets.'],
+    mutating: false,
+    planAllowed: true,
+    flags: [{ name: '--include-archived', type: 'boolean', description: 'Include archived connections.' }]
+  },
+  {
+    command: 'studio memory items',
+    summary: 'List or keyword-filter items stored in a managed memory connection.',
+    usage: 'sidera studio memory items <memoryId|name> [--query <keyword>] [--json]',
+    positionals: [{ name: 'memory', required: true, description: 'Memory resource UUID or unique name.' }],
+    examples: ['sidera studio memory items ProjectFacts --query "port" --json'],
+    safetyNotes: ['Reuses MemoryConnectionService.items.'],
+    mutating: false,
+    planAllowed: true,
+    flags: [{ name: '--query', type: 'string', valueHint: '<keyword>', description: 'Case-insensitive substring filter.' }]
+  },
+  {
+    command: 'studio memory add',
+    summary: 'Add an entity observation to a managed memory connection (with .lock concurrency safety).',
+    usage: 'sidera studio memory add <memoryId|name> --entity <name> [--type <entityType>] --observation <text> [--json]',
+    positionals: [{ name: 'memory', required: true, description: 'Memory resource UUID or unique name.' }],
+    examples: ['sidera studio memory add ProjectFacts --entity CLI --type module --observation "Uses single specs.ts" --json'],
+    safetyNotes: ['Denied in plan mode.'],
+    mutating: true,
+    planAllowed: false,
+    flags: [
+      { name: '--entity', type: 'string', valueHint: '<name>', required: true, description: 'Entity name.' },
+      { name: '--type', type: 'string', valueHint: '<entityType>', description: 'Optional entity type.' },
+      { name: '--observation', type: 'string', valueHint: '<text>', required: true, description: 'Observation text.' }
+    ]
+  },
+  {
+    command: 'studio memory mount',
+    summary: 'Mount a managed memory connection onto a role.',
+    usage: 'sidera studio memory mount <memoryId|name> --role <roleId|name|current> [--json]',
+    positionals: [{ name: 'memory', required: true, description: 'Memory resource UUID or unique name.' }],
+    examples: ['sidera studio memory mount ProjectFacts --role current --json'],
+    safetyNotes: ['Denied in plan mode.'],
+    mutating: true,
+    planAllowed: false,
+    flags: [{ name: '--role', type: 'string', valueHint: '<roleId|name|current>', required: true, description: 'Target role.' }]
+  },
+  {
+    command: 'studio mcp list',
+    summary: 'List MCP resources (non-secret metadata only).',
+    usage: 'sidera studio mcp list [--include-archived] [--json]',
+    positionals: [],
+    examples: ['sidera studio mcp list --json'],
+    safetyNotes: ['Header/Env secrets are never returned.'],
+    mutating: false,
+    planAllowed: true,
+    flags: [{ name: '--include-archived', type: 'boolean', description: 'Include archived MCP resources.' }]
+  },
+  {
+    command: 'studio mcp probe',
+    summary: 'Probe an MCP server by resource UUID or unique name.',
+    usage: 'sidera studio mcp probe <mcpId|name> [--timeout <ms>] [--json]',
+    positionals: [{ name: 'mcp', required: false, description: 'MCP UUID or unique name.' }],
+    examples: ['sidera studio mcp probe github-mcp --json'],
+    safetyNotes: ['Denied in plan mode.'],
+    mutating: true,
+    planAllowed: false,
+    flags: [
+      { name: '--mcp-id', type: 'string', valueHint: '<uuid>', description: 'MCP resource UUID compatibility flag.' },
+      { name: '--timeout', type: 'number', valueHint: '<ms>', description: 'Probe timeout in ms (500..30000).' }
+    ]
+  },
+  {
+    command: 'studio mcp mount',
+    summary: 'Mount an MCP resource onto a role.',
+    usage: 'sidera studio mcp mount <mcpId|name> --role <roleId|name|current> [--json]',
+    positionals: [{ name: 'mcp', required: true, description: 'MCP UUID or unique name.' }],
+    examples: ['sidera studio mcp mount github-mcp --role current --json'],
+    safetyNotes: ['Denied in plan mode.'],
+    mutating: true,
+    planAllowed: false,
+    flags: [{ name: '--role', type: 'string', valueHint: '<roleId|name|current>', required: true, description: 'Target role.' }]
   },
   {
     command: 'studio runtimes list',
     summary: 'List registered CLI runtimes and brand preferences.',
     usage: 'sidera studio runtimes list [--json]',
+    positionals: [],
+    examples: ['sidera studio runtimes list --json'],
+    safetyNotes: ['Read-only.'],
     mutating: false,
     planAllowed: true,
     flags: []
@@ -291,6 +750,9 @@ export const CLI_COMMAND_SPECS: readonly CliCommandSpec[] = [
     command: 'studio runtimes models',
     summary: 'Inspect available models for a registered runtimeId.',
     usage: 'sidera studio runtimes models <runtimeId> [--json]',
+    positionals: [{ name: 'runtimeId', required: true, description: 'Registered runtime UUID.' }],
+    examples: ['sidera studio runtimes models <uuid> --json'],
+    safetyNotes: ['Read-only.'],
     mutating: false,
     planAllowed: true,
     flags: []
@@ -299,85 +761,94 @@ export const CLI_COMMAND_SPECS: readonly CliCommandSpec[] = [
     command: 'studio runtimes status',
     summary: 'Inspect native auth/quota status for a registered runtimeId.',
     usage: 'sidera studio runtimes status <runtimeId> [--json]',
+    positionals: [{ name: 'runtimeId', required: true, description: 'Registered runtime UUID.' }],
+    examples: ['sidera studio runtimes status <uuid> --json'],
+    safetyNotes: ['Read-only.'],
     mutating: false,
     planAllowed: true,
     flags: []
   },
   {
     command: 'studio resources list',
-    summary: 'List catalog resources.',
+    summary: 'List all catalog resources.',
     usage: 'sidera studio resources list [--include-archived] [--json]',
+    positionals: [],
+    examples: ['sidera studio resources list --json'],
+    safetyNotes: ['Read-only.'],
     mutating: false,
     planAllowed: true,
-    flags: [{ name: '--include-archived', description: 'Include archived resources.' }]
-  },
-  {
-    command: 'studio mcp list',
-    summary: 'List MCP resources without exposing credential plaintext.',
-    usage: 'sidera studio mcp list [--include-archived] [--json]',
-    mutating: false,
-    planAllowed: true,
-    flags: [{ name: '--include-archived', description: 'Include archived MCP resources.' }]
-  },
-  {
-    command: 'studio mcp probe',
-    summary: 'Probe an MCP server definition or saved resourceId.',
-    usage: 'sidera studio mcp probe --mcp-id <resourceId> [--timeout <ms>] [--json]',
-    mutating: true,
-    planAllowed: false,
-    flags: [
-      { name: '--mcp-id', valueHint: '<uuid>', required: true, description: 'Saved MCP resource UUID.' },
-      { name: '--timeout', valueHint: '<ms>', description: 'Probe timeout in ms (500..30000).' }
-    ]
-  },
-  {
-    command: 'studio memory list',
-    summary: 'List managed memory connections (non-secret metadata only).',
-    usage: 'sidera studio memory list [--json]',
-    mutating: false,
-    planAllowed: true,
-    flags: []
+    flags: [{ name: '--include-archived', type: 'boolean', description: 'Include archived resources.' }]
   },
   {
     command: 'ui open-chat',
-    summary: 'Navigate/focus the connected Web UI on a visible chat.',
-    usage: 'sidera ui open-chat [chatId] [--focus <true|false>] [--json]',
+    summary: 'Refresh connected UI sidebar (or switch active view when --focus is explicitly set).',
+    usage: 'sidera ui open-chat <chatId> [--focus] [--json]',
+    positionals: [{ name: 'chatId', required: false, description: 'Target chat UUID.' }],
+    examples: ['sidera ui open-chat <uuid> --json', 'sidera ui open-chat <uuid> --focus --json'],
+    safetyNotes: ['focus defaults to false so background calls do not steal user focus.'],
     mutating: true,
     planAllowed: false,
-    flags: [{ name: '--focus', valueHint: '<true|false>', description: 'Whether to focus the chat workspace (default true).' }]
-  },
-  {
-    command: 'ui mark-unread',
-    summary: 'Mark a chat as unread in connected Web UI sessions.',
-    usage: 'sidera ui mark-unread [chatId] [--json]',
-    mutating: true,
-    planAllowed: false,
-    flags: []
+    flags: [{ name: '--focus', type: 'boolean', description: 'Actually switch the active UI focus to the chat (default false).' }]
   },
   {
     command: 'ui open-file',
-    summary: 'Open a workspace file preview in the chat drawer (supports bare filenames e.g. store.mjs).',
-    usage: 'sidera ui open-file [chatId] --path <file> [--json]',
-    mutating: false,
-    planAllowed: true,
-    flags: [{ name: '--path', valueHint: '<file>', required: true, description: 'Repo-relative path or unique filename.' }]
-  },
-  {
-    command: 'ui open-diff',
-    summary: 'Open the turn diff review drawer in unified or split layout.',
-    usage: 'sidera ui open-diff [chatId] [--path <file>] [--layout <unified|split>] [--execution-id <uuid>] [--json]',
+    summary: 'Open a workspace file preview in the drawer (with bare-filename resolution and optional --lines highlight).',
+    usage: 'sidera ui open-file <path> [--lines <start[-end]>] [--chat <id|current>] [--json]',
+    positionals: [{ name: 'path', required: false, description: 'Relative workspace path or unique bare filename.' }],
+    examples: ['sidera ui open-file store.mjs --lines 10-24 --json'],
+    safetyNotes: ['Allowed in plan mode; enforces O_NOFOLLOW symlink checks and rejects .git.'],
     mutating: false,
     planAllowed: true,
     flags: [
-      { name: '--path', valueHint: '<file>', description: 'Optional file path within the diff.' },
-      { name: '--layout', valueHint: '<unified|split>', description: 'Preferred diff layout.' },
-      { name: '--execution-id', valueHint: '<uuid>', description: 'Optional specific executionId.' }
+      { name: '--path', type: 'string', valueHint: '<file>', description: 'File path compatibility flag.' },
+      { name: '--lines', type: 'string', valueHint: '<start[-end]>', description: '1-based line or start-end range to highlight.' }
+    ]
+  },
+  {
+    command: 'ui open-diff',
+    summary: 'Open workspace working-tree or turn diff review in unified or split layout.',
+    usage: 'sidera ui open-diff [--source turn|working-tree] [--layout unified|split] [--path <file>] [--execution-id <uuid>] [--chat <id|current>] [--json]',
+    positionals: [],
+    examples: ['sidera ui open-diff --source working-tree --layout split --json'],
+    safetyNotes: ['Allowed in plan mode.'],
+    mutating: false,
+    planAllowed: true,
+    flags: [
+      {
+        name: '--source',
+        type: 'string',
+        valueHint: '<turn|working-tree>',
+        enumValues: ['turn', 'working-tree'],
+        description: 'Diff source panel.'
+      },
+      {
+        name: '--layout',
+        type: 'string',
+        valueHint: '<unified|split>',
+        enumValues: ['unified', 'split'],
+        description: 'Preferred diff viewer layout.'
+      },
+      { name: '--path', type: 'string', valueHint: '<file>', description: 'Optional file path within workspace.' },
+      { name: '--execution-id', type: 'string', valueHint: '<uuid>', description: 'Optional specific turn execution UUID.' }
     ]
   }
 ];
 
+export function buildCommandLookup(): ReadonlyMap<string, CliCommandSpec> {
+  const map = new Map<string, CliCommandSpec>();
+  for (const spec of CLI_COMMAND_SPECS) {
+    map.set(spec.command, spec);
+    for (const alias of spec.aliases ?? []) {
+      map.set(alias, spec);
+    }
+  }
+  return map;
+}
+
+const COMMAND_LOOKUP = buildCommandLookup();
+
 export function findCommandSpec(command: string): CliCommandSpec | undefined {
-  return CLI_COMMAND_SPECS.find((spec) => spec.command === command);
+  return COMMAND_LOOKUP.get(command);
 }
 
 export function renderHelpText(commandPrefix?: string): string {
@@ -446,6 +917,7 @@ export function buildAgentContextPayload(input: {
   return {
     caller: input.caller,
     baseUrl: input.baseUrl,
+    url: input.baseUrl,
     modeRules: {
       planModeReadOnly: isPlan,
       crossSessionIsolation:
@@ -455,11 +927,24 @@ export function buildAgentContextPayload(input: {
       orchestrationDepthLimit: 1
     },
     commands: CLI_COMMAND_SPECS.filter((spec) => spec.command !== 'serve').map((spec) => ({
+      path: spec.command,
       command: spec.command,
-      usage: spec.usage,
       summary: spec.summary,
-      allowed: isPlan ? spec.planAllowed : true,
-      flags: spec.flags.map((flag) => flag.name)
+      usage: spec.usage,
+      positionals: spec.positionals,
+      flags: spec.flags.map((flag) => ({
+        name: flag.name,
+        type: flag.type,
+        required: flag.required === true,
+        ...(flag.valueHint === undefined ? {} : { valueHint: flag.valueHint }),
+        ...(flag.enumValues === undefined ? {} : { enumValues: flag.enumValues }),
+        description: flag.description
+      })),
+      examples: spec.examples,
+      safetyNotes: spec.safetyNotes,
+      mutating: spec.mutating,
+      planAllowed: spec.planAllowed,
+      allowed: isPlan ? spec.planAllowed : true
     })),
     guides: listBuiltinSkillGuides().map((guide) => ({
       id: guide.id,

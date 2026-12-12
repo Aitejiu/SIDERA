@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 
 import { resolveDataDir } from '../config.js';
@@ -31,6 +32,18 @@ function parseOptionalInt(
   return num;
 }
 
+function parseOptionalNumber(
+  raw: string | boolean | undefined,
+  flagName: string
+): number | undefined {
+  if (raw === undefined) return undefined;
+  const num = Number(raw);
+  if (!Number.isFinite(num)) {
+    throw new CliClientError('cli_usage_error', `Flag '${flagName}' must be a finite number.`, 2);
+  }
+  return num;
+}
+
 function parseOptionalBoolean(
   raw: string | boolean | undefined,
   flagName: string
@@ -42,20 +55,34 @@ function parseOptionalBoolean(
   throw new CliClientError('cli_usage_error', `Flag '${flagName}' must be 'true' or 'false'.`, 2);
 }
 
+function resolveOptionalUuidFlag(
+  raw: string | boolean | undefined,
+  flagName: string
+): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const val = raw.trim();
+  if (!UUID_PATTERN.test(val)) {
+    throw new CliClientError('cli_usage_error', `Flag '${flagName}' must be a valid UUID.`, 2);
+  }
+  return val;
+}
+
 function resolveChatIdArg(
   positionals: readonly string[],
   globalChatId: string | undefined,
   defaultChatId: string | undefined,
   command: string
 ): string {
-  const candidate =
-    positionals[0] && positionals[0] !== 'self'
-      ? positionals[0]
-      : globalChatId ?? defaultChatId;
+  const fromGlobal =
+    globalChatId === 'current' || globalChatId === 'self' ? defaultChatId : globalChatId;
+  const rawPos = positionals[0];
+  const fromPos =
+    rawPos === 'current' || rawPos === 'self' ? defaultChatId : rawPos;
+  const candidate = fromGlobal ?? fromPos ?? defaultChatId;
   if (candidate === undefined || !UUID_PATTERN.test(candidate)) {
     throw new CliClientError(
       'cli_usage_error',
-      `Command '${command}' requires a valid chat UUID (pass <chatId> or --chat <uuid>).`,
+      `Command '${command}' requires a valid chat UUID (pass --chat <uuid|current>).`,
       2
     );
   }
@@ -79,14 +106,53 @@ function resolveRequiredPositional(
   return value;
 }
 
+function resolveAbsPath(rawPath: string, cwd: string): string {
+  return path.isAbsolute(rawPath) ? rawPath : path.resolve(cwd, rawPath);
+}
+
+function readUtf8OptionFile(rawFile: string, cwd: string, flagName: string): string {
+  const target = resolveAbsPath(rawFile.trim(), cwd);
+  try {
+    return readFileSync(target, 'utf8');
+  } catch (error) {
+    throw new CliClientError(
+      'cli_usage_error',
+      `Unable to read ${flagName} file '${target}': ${error instanceof Error ? error.message : String(error)}`,
+      2
+    );
+  }
+}
+
+function parseLinesRange(raw: string): { readonly lineStart: number; readonly lineEnd?: number } {
+  const match = /^(\d+)(?:-(\d+))?$/.exec(raw.trim());
+  if (!match) {
+    throw new CliClientError(
+      'cli_usage_error',
+      "Flag '--lines' must be '<line>' or '<start>-<end>' with positive integers.",
+      2
+    );
+  }
+  const start = Number(match[1]);
+  const end = match[2] === undefined ? undefined : Number(match[2]);
+  if (!Number.isInteger(start) || start < 1 || (end !== undefined && (!Number.isInteger(end) || end < start))) {
+    throw new CliClientError(
+      'cli_usage_error',
+      "Flag '--lines' must satisfy 1 <= start <= end.",
+      2
+    );
+  }
+  return { lineStart: start, ...(end === undefined ? {} : { lineEnd: end }) };
+}
+
 function printSuccess(
   json: boolean,
   data: unknown,
   humanFormatter: () => string,
-  stdout: (s: string) => void
+  stdout: (s: string) => void,
+  topLevelExtras?: Readonly<Record<string, unknown>>
 ): void {
   if (json) {
-    stdout(`${JSON.stringify({ ok: true, data }, null, 2)}\n`);
+    stdout(`${JSON.stringify({ ok: true, ...(topLevelExtras ?? {}), data }, null, 2)}\n`);
   } else {
     stdout(`${humanFormatter()}\n`);
   }
@@ -140,35 +206,55 @@ export async function runSideraCli(
 
   if (parsed.kind === 'help') {
     const text = renderHelpText(parsed.topic);
-    printSuccess(parsed.global.json, { help: text, ...(parsed.topic ? { topic: parsed.topic } : {}) }, () => text, stdout);
+    printSuccess(
+      parsed.global.json,
+      { help: text, ...(parsed.topic ? { topic: parsed.topic } : {}) },
+      () => text,
+      stdout
+    );
     return 0;
   }
 
-  // `skills guides` works both offline and online without touching daemon state.
-  if (parsed.command === 'skills guides') {
-    const topic =
-      typeof parsed.flags['--topic'] === 'string' ? parsed.flags['--topic'].trim() : undefined;
-    if (topic !== undefined) {
-      const guide = getBuiltinSkillGuide(topic);
-      if (guide === undefined) {
-        const msg = `Unknown guide topic '${topic}'. Available: sidera-cli, orchestration.`;
-        if (parsed.global.json) {
-          stderr(`${JSON.stringify({ ok: false, error: { code: 'not_found', message: msg } })}\n`);
-        } else {
-          stderr(`Error: ${msg}\n`);
-        }
-        return 1;
-      }
-      printSuccess(parsed.global.json, guide, () => guide.content, stdout);
-      return 0;
-    }
-    const guides = listBuiltinSkillGuides();
+  // `skills list` & `skills get` work offline and online cleanly for built-in CLI guides.
+  if (parsed.command === 'skills list') {
+    const guides = listBuiltinSkillGuides().map((g) => ({
+      id: g.id,
+      title: g.title,
+      summary: g.summary
+    }));
     printSuccess(
       parsed.global.json,
       guides,
       () => guides.map((g) => `- ${g.id}: ${g.summary}`).join('\n'),
       stdout
     );
+    return 0;
+  }
+
+  if (parsed.command === 'skills get') {
+    const topic =
+      (typeof parsed.flags['--topic'] === 'string' ? parsed.flags['--topic'].trim() : undefined) ||
+      parsed.positionals[0]?.trim();
+    if (!topic) {
+      const msg = "Command 'skills get' requires <sidera-cli|orchestration>.";
+      if (parsed.global.json) {
+        stderr(`${JSON.stringify({ ok: false, error: { code: 'cli_usage_error', message: msg } })}\n`);
+      } else {
+        stderr(`Error (cli_usage_error): ${msg}\n`);
+      }
+      return 2;
+    }
+    const guide = getBuiltinSkillGuide(topic);
+    if (guide === undefined) {
+      const msg = `Unknown guide topic '${topic}'. Available: sidera-cli, orchestration.`;
+      if (parsed.global.json) {
+        stderr(`${JSON.stringify({ ok: false, error: { code: 'not_found', message: msg } })}\n`);
+      } else {
+        stderr(`Error: ${msg}\n`);
+      }
+      return 1;
+    }
+    printSuccess(parsed.global.json, guide, () => guide.content, stdout);
     return 0;
   }
 
@@ -188,44 +274,53 @@ export async function runSideraCli(
     const { command, positionals, flags, global } = parsed;
 
     let data: unknown;
+    let topLevelExtras: Record<string, unknown> | undefined;
+
     switch (command) {
       case 'status':
       case 'whoami': {
-        data = await client.request('GET', '/api/cli/status');
+        const res = (await client.request<Record<string, unknown>>('GET', '/api/cli/status')) ?? {};
+        data = res;
+        if (res.server !== undefined && res.caller !== undefined) {
+          topLevelExtras = { server: res.server, caller: res.caller };
+        }
         break;
       }
       case 'agent-context': {
         data = await client.request('GET', '/api/cli/agent-context');
         break;
       }
-      case 'skills list': {
-        const qs = flags['--include-archived'] === true ? '?includeArchived=true' : '';
-        data = await client.request('GET', `/api/cli/skills${qs}`);
-        break;
-      }
-      case 'skills show': {
-        const idOrName = resolveRequiredPositional(positionals, 0, 'id-or-name', command);
-        data = await client.request('GET', `/api/cli/skills/${encodeURIComponent(idOrName)}`);
-        break;
-      }
-      case 'skills import': {
-        const rawDir = String(flags['--dir']);
-        const resolvedDir = path.isAbsolute(rawDir) ? rawDir : path.resolve(cwd, rawDir);
-        const roleId = typeof flags['--role'] === 'string' ? flags['--role'].trim() : undefined;
-        data = await client.request('POST', '/api/cli/skills/import', {
-          directory: resolvedDir,
-          ...(roleId === undefined ? {} : { roleId })
-        });
+      case 'chat current': {
+        const cid = resolveChatIdArg(positionals, global.chatId, connection.defaultChatId, command);
+        data = await client.request('GET', `/api/cli/chats/${encodeURIComponent(cid)}`);
         break;
       }
       case 'chat list': {
-        const qs = flags['--include-archived'] === true ? '?includeArchived=true' : '';
+        const params = new URLSearchParams();
+        if (flags['--include-archived'] === true) params.set('includeArchived', 'true');
+        if (typeof flags['--status'] === 'string') params.set('status', flags['--status']);
+        if (typeof flags['--project'] === 'string') params.set('project', flags['--project']);
+        if (typeof flags['--branch'] === 'string') params.set('branch', flags['--branch']);
+        if (typeof flags['--role'] === 'string') params.set('role', flags['--role']);
+        const limit = parseOptionalInt(flags['--limit'], '--limit');
+        if (limit !== undefined) params.set('limit', String(limit));
+        const qs = params.toString() === '' ? '' : `?${params.toString()}`;
         data = await client.request('GET', `/api/cli/chats${qs}`);
         break;
       }
-      case 'chat get': {
+      case 'chat read': {
         const cid = resolveChatIdArg(positionals, global.chatId, connection.defaultChatId, command);
-        data = await client.request('GET', `/api/cli/chats/${encodeURIComponent(cid)}`);
+        const turns = parseOptionalInt(flags['--turns'], '--turns');
+        const qs = turns === undefined ? '' : `?turns=${turns}`;
+        data = await client.request('GET', `/api/cli/chats/${encodeURIComponent(cid)}/read${qs}`);
+        break;
+      }
+      case 'chat search': {
+        const query = resolveRequiredPositional(positionals, 0, 'query', command);
+        const params = new URLSearchParams({ q: query });
+        const limit = parseOptionalInt(flags['--limit'], '--limit');
+        if (limit !== undefined) params.set('limit', String(limit));
+        data = await client.request('GET', `/api/cli/chats/search?${params.toString()}`);
         break;
       }
       case 'chat records': {
@@ -241,69 +336,224 @@ export async function runSideraCli(
       }
       case 'chat diff': {
         const cid = resolveChatIdArg(positionals, global.chatId, connection.defaultChatId, command);
-        const execId =
-          typeof flags['--execution-id'] === 'string' ? flags['--execution-id'].trim() : undefined;
+        const execId = resolveOptionalUuidFlag(flags['--execution-id'], '--execution-id');
         const qs = execId === undefined ? '' : `?executionId=${encodeURIComponent(execId)}`;
         data = await client.request('GET', `/api/cli/chats/${encodeURIComponent(cid)}/diff${qs}`);
         break;
       }
+      case 'chat rename': {
+        const cid = resolveChatIdArg([], global.chatId, connection.defaultChatId, command);
+        const title =
+          typeof flags['--title'] === 'string' && flags['--title'].trim() !== ''
+            ? flags['--title'].trim()
+            : resolveRequiredPositional(positionals, 0, 'title', command);
+        const expectedRevision = parseOptionalInt(flags['--expected-revision'], '--expected-revision');
+        data = await client.request('POST', `/api/cli/chats/${encodeURIComponent(cid)}/rename`, {
+          title,
+          ...(expectedRevision === undefined ? {} : { expectedRevision })
+        });
+        break;
+      }
+      case 'chat pin':
+      case 'chat unpin': {
+        const cid = resolveChatIdArg(positionals, global.chatId, connection.defaultChatId, command);
+        data = await client.request('POST', `/api/cli/chats/${encodeURIComponent(cid)}/pin`, {
+          pinned: command === 'chat pin'
+        });
+        break;
+      }
+      case 'chat set-pinned': {
+        const cid = resolveChatIdArg(positionals, global.chatId, connection.defaultChatId, command);
+        const pinned = parseOptionalBoolean(flags['--pinned'], '--pinned');
+        if (pinned === undefined) {
+          throw new CliClientError('cli_usage_error', "'--pinned' must be 'true' or 'false'.", 2);
+        }
+        data = await client.request('POST', `/api/cli/chats/${encodeURIComponent(cid)}/pin`, { pinned });
+        break;
+      }
+      case 'chat unread': {
+        const cid = resolveChatIdArg(positionals, global.chatId, connection.defaultChatId, command);
+        data = await client.request('POST', `/api/cli/chats/${encodeURIComponent(cid)}/unread`, {});
+        break;
+      }
+      case 'chat note': {
+        const cid = resolveChatIdArg([], global.chatId, connection.defaultChatId, command);
+        const text =
+          typeof flags['--text'] === 'string' && flags['--text'].trim() !== ''
+            ? flags['--text']
+            : resolveRequiredPositional(positionals, 0, 'text', command);
+        const unread = parseOptionalBoolean(flags['--unread'], '--unread');
+        data = await client.request('POST', `/api/cli/chats/${encodeURIComponent(cid)}/note`, {
+          text,
+          ...(typeof flags['--status'] === 'string' ? { status: flags['--status'] } : {}),
+          ...(unread === undefined ? {} : { unread })
+        });
+        break;
+      }
+      case 'chat directory set': {
+        const cid = resolveChatIdArg([], global.chatId, connection.defaultChatId, command);
+        const rawDir = resolveRequiredPositional(positionals, 0, 'absPath', command);
+        const operationId = resolveOptionalUuidFlag(flags['--retry-operation'], '--retry-operation');
+        data = await client.request('POST', `/api/cli/chats/${encodeURIComponent(cid)}/directory`, {
+          directory: resolveAbsPath(rawDir, cwd),
+          ...(operationId === undefined ? {} : { operationId })
+        });
+        break;
+      }
+      case 'chat todo list': {
+        const cid = resolveChatIdArg(positionals, global.chatId, connection.defaultChatId, command);
+        const summary = await client.request<Record<string, unknown>>(
+          'GET',
+          `/api/cli/chats/${encodeURIComponent(cid)}`
+        );
+        data = { chatId: cid, todoSummary: summary.todoSummary ?? { items: [], total: 0, inProgress: 0, completed: 0 } };
+        break;
+      }
+      case 'chat todo set': {
+        const cid = resolveChatIdArg(positionals, global.chatId, connection.defaultChatId, command);
+        const rawJson =
+          typeof flags['--items-json'] === 'string'
+            ? flags['--items-json']
+            : typeof flags['--items-file'] === 'string'
+              ? readUtf8OptionFile(flags['--items-file'], cwd, '--items-file')
+              : undefined;
+        if (rawJson === undefined) {
+          throw new CliClientError(
+            'cli_usage_error',
+            "Command 'chat todo set' requires --items-json <json> or --items-file <path>.",
+            2
+          );
+        }
+        let items: unknown;
+        try {
+          items = JSON.parse(rawJson) as unknown;
+        } catch {
+          throw new CliClientError('cli_usage_error', 'Todo items must be valid JSON.', 2);
+        }
+        if (!Array.isArray(items)) {
+          throw new CliClientError('cli_usage_error', 'Todo items must be a JSON array.', 2);
+        }
+        data = await client.request('POST', `/api/cli/chats/${encodeURIComponent(cid)}/todos`, { items });
+        break;
+      }
+      case 'chat todo add': {
+        const cid = resolveChatIdArg([], global.chatId, connection.defaultChatId, command);
+        const content = resolveRequiredPositional(positionals, 0, 'content', command);
+        data = await client.request('POST', `/api/cli/chats/${encodeURIComponent(cid)}/todos`, {
+          action: 'add',
+          content,
+          ...(typeof flags['--status'] === 'string' ? { status: flags['--status'] } : {}),
+          ...(typeof flags['--active-form'] === 'string' ? { activeForm: flags['--active-form'] } : {})
+        });
+        break;
+      }
+      case 'chat todo check': {
+        const cid = resolveChatIdArg([], global.chatId, connection.defaultChatId, command);
+        const target = resolveRequiredPositional(positionals, 0, 'target', command);
+        data = await client.request('POST', `/api/cli/chats/${encodeURIComponent(cid)}/todos`, {
+          action: 'check',
+          target,
+          ...(typeof flags['--status'] === 'string' ? { status: flags['--status'] } : {})
+        });
+        break;
+      }
+      case 'chat todo clear': {
+        const cid = resolveChatIdArg(positionals, global.chatId, connection.defaultChatId, command);
+        data = await client.request('POST', `/api/cli/chats/${encodeURIComponent(cid)}/todos`, {
+          action: 'clear'
+        });
+        break;
+      }
       case 'chat create': {
-        const roleId = String(flags['--role']).trim();
-        const rawDir = typeof flags['--dir'] === 'string' ? flags['--dir'].trim() : undefined;
+        const role = String(flags['--role']).trim();
         const directory =
-          rawDir === undefined
-            ? undefined
-            : path.isAbsolute(rawDir)
-              ? rawDir
-              : path.resolve(cwd, rawDir);
+          typeof flags['--directory'] === 'string'
+            ? resolveAbsPath(flags['--directory'].trim(), cwd)
+            : undefined;
+        const rawPrompt =
+          typeof flags['--prompt'] === 'string'
+            ? flags['--prompt']
+            : typeof flags['--prompt-file'] === 'string'
+              ? readUtf8OptionFile(flags['--prompt-file'], cwd, '--prompt-file')
+              : undefined;
+        const operationId = resolveOptionalUuidFlag(flags['--retry-operation'], '--retry-operation');
         data = await client.request('POST', '/api/cli/chats', {
-          roleId,
+          role,
           ...(typeof flags['--title'] === 'string' ? { title: flags['--title'] } : {}),
           ...(directory === undefined ? {} : { directory }),
-          ...(typeof flags['--parent-chat'] === 'string'
-            ? { parentChatId: flags['--parent-chat'].trim() }
+          ...(typeof flags['--parent'] === 'string' ? { parentChatId: flags['--parent'].trim() } : {}),
+          ...(rawPrompt === undefined ? {} : { prompt: rawPrompt }),
+          ...(typeof flags['--model'] === 'string' ? { model: flags['--model'].trim() } : {}),
+          ...(typeof flags['--thinking'] === 'string' ? { thinking: flags['--thinking'].trim() } : {}),
+          ...(typeof flags['--permission'] === 'string'
+            ? { permissionMode: flags['--permission'].trim() }
             : {}),
-          ...(typeof flags['--permission-mode'] === 'string'
-            ? { permissionMode: flags['--permission-mode'].trim() }
-            : {})
+          ...(operationId === undefined ? {} : { operationId })
         });
         break;
       }
       case 'chat send': {
-        const cid = resolveChatIdArg(positionals, global.chatId, connection.defaultChatId, command);
-        const text = String(flags['--text']);
-        const inputId =
-          typeof flags['--input-id'] === 'string' ? flags['--input-id'].trim() : randomUUID();
+        const cid = resolveChatIdArg([], global.chatId, connection.defaultChatId, command);
+        const text =
+          typeof flags['--body-file'] === 'string'
+            ? readUtf8OptionFile(flags['--body-file'], cwd, '--body-file')
+            : typeof flags['--text'] === 'string'
+              ? flags['--text']
+              : positionals[0];
+        if (text === undefined || text.trim() === '') {
+          throw new CliClientError(
+            'cli_usage_error',
+            "Command 'chat send' requires <message> or --body-file <path>.",
+            2
+          );
+        }
+        const operationId = resolveOptionalUuidFlag(flags['--retry-operation'], '--retry-operation');
+        const inputId = resolveOptionalUuidFlag(flags['--input-id'], '--input-id');
         data = await client.request('POST', `/api/cli/chats/${encodeURIComponent(cid)}/messages`, {
-          inputId,
-          text
+          text,
+          ...(typeof flags['--mode'] === 'string' ? { mode: flags['--mode'] } : {}),
+          ...(inputId === undefined ? {} : { inputId }),
+          ...(operationId === undefined ? {} : { operationId })
         });
         break;
       }
       case 'chat wait': {
         const cid = resolveChatIdArg(positionals, global.chatId, connection.defaultChatId, command);
-        const timeoutMs = parseOptionalInt(flags['--timeout'], '--timeout');
-        const qs = timeoutMs === undefined ? '' : `?timeoutMs=${timeoutMs}`;
+        const timeoutSeconds = parseOptionalNumber(flags['--timeout'], '--timeout');
+        if (timeoutSeconds !== undefined && (timeoutSeconds < 0 || timeoutSeconds > 600)) {
+          throw new CliClientError(
+            'cli_usage_error',
+            "Flag '--timeout' must be in seconds between 0 and 600.",
+            2
+          );
+        }
+        const qs = timeoutSeconds === undefined ? '' : `?timeoutSeconds=${timeoutSeconds}`;
         data = await client.request('GET', `/api/cli/chats/${encodeURIComponent(cid)}/wait${qs}`);
         break;
       }
-      case 'chat interrupt': {
+      case 'chat stop': {
         const cid = resolveChatIdArg(positionals, global.chatId, connection.defaultChatId, command);
-        data = await client.request('POST', `/api/cli/chats/${encodeURIComponent(cid)}/interrupt`, {});
-        break;
-      }
-      case 'chat resume': {
-        const cid = resolveChatIdArg(positionals, global.chatId, connection.defaultChatId, command);
-        data = await client.request('POST', `/api/cli/chats/${encodeURIComponent(cid)}/resume`, {});
-        break;
-      }
-      case 'chat rename': {
-        const cid = resolveChatIdArg(positionals, global.chatId, connection.defaultChatId, command);
-        const expectedRevision = parseOptionalInt(flags['--expected-revision'], '--expected-revision');
-        data = await client.request('POST', `/api/cli/chats/${encodeURIComponent(cid)}/rename`, {
-          title: String(flags['--title']),
-          ...(expectedRevision === undefined ? {} : { expectedRevision })
+        const operationId = resolveOptionalUuidFlag(flags['--retry-operation'], '--retry-operation');
+        data = await client.request('POST', `/api/cli/chats/${encodeURIComponent(cid)}/stop`, {
+          ...(operationId === undefined ? {} : { operationId })
         });
+        break;
+      }
+      case 'chat export': {
+        const cid = resolveChatIdArg(positionals, global.chatId, connection.defaultChatId, command);
+        const exported = await client.request<{
+          readonly chatId: string;
+          readonly title: string;
+          readonly markdown: string;
+          readonly bytes: number;
+        }>('GET', `/api/cli/chats/${encodeURIComponent(cid)}/export`);
+        if (typeof flags['--out'] === 'string' && flags['--out'].trim() !== '') {
+          const outPath = resolveAbsPath(flags['--out'].trim(), cwd);
+          writeFileSync(outPath, exported.markdown, 'utf8');
+          data = { ...exported, outPath };
+        } else {
+          data = exported;
+        }
         break;
       }
       case 'chat archive': {
@@ -314,15 +564,9 @@ export async function runSideraCli(
         });
         break;
       }
-      case 'chat set-pinned': {
+      case 'chat resume': {
         const cid = resolveChatIdArg(positionals, global.chatId, connection.defaultChatId, command);
-        const pinned = parseOptionalBoolean(flags['--pinned'], '--pinned');
-        if (pinned === undefined) {
-          throw new CliClientError('cli_usage_error', "'--pinned' must be 'true' or 'false'.", 2);
-        }
-        data = await client.request('POST', `/api/cli/chats/${encodeURIComponent(cid)}/pin`, {
-          pinned
-        });
+        data = await client.request('POST', `/api/cli/chats/${encodeURIComponent(cid)}/resume`, {});
         break;
       }
       case 'chat update-settings': {
@@ -338,11 +582,7 @@ export async function runSideraCli(
           } else {
             const slash = rawModel.indexOf('/');
             if (slash <= 0 || slash === rawModel.length - 1) {
-              throw new CliClientError(
-                'cli_usage_error',
-                "'--model' must be '<providerId>/<modelId>' or 'null'.",
-                2
-              );
+              throw new CliClientError('cli_usage_error', "'--model' must be '<providerId>/<modelId>' or 'null'.", 2);
             }
             payload.model = {
               providerId: rawModel.slice(0, slash),
@@ -361,70 +601,183 @@ export async function runSideraCli(
         data = await client.request('POST', `/api/cli/chats/${encodeURIComponent(cid)}/settings`, payload);
         break;
       }
-      case 'chat update-todos': {
-        const cid = resolveChatIdArg(positionals, global.chatId, connection.defaultChatId, command);
-        let items: unknown;
-        try {
-          items = JSON.parse(String(flags['--items'])) as unknown;
-        } catch {
-          throw new CliClientError('cli_usage_error', "'--items' must be valid JSON.", 2);
-        }
-        if (!Array.isArray(items)) {
-          throw new CliClientError('cli_usage_error', "'--items' must be a JSON array.", 2);
-        }
-        data = await client.request('POST', `/api/cli/chats/${encodeURIComponent(cid)}/todos`, {
-          items
-        });
-        break;
-      }
-      case 'chat note': {
-        const cid = resolveChatIdArg(positionals, global.chatId, connection.defaultChatId, command);
-        data = await client.request('POST', `/api/cli/chats/${encodeURIComponent(cid)}/note`, {
-          text: String(flags['--text']),
-          ...(typeof flags['--status'] === 'string' ? { status: flags['--status'] } : {})
-        });
-        break;
-      }
-      case 'studio roles list': {
+      case 'studio role list': {
         const qs = flags['--include-archived'] === true ? '?includeArchived=true' : '';
         data = await client.request('GET', `/api/cli/studio/roles${qs}`);
         break;
       }
-      case 'studio roles show': {
-        const roleId = resolveRequiredPositional(positionals, 0, 'roleId', command);
-        data = await client.request('GET', `/api/cli/studio/roles/${encodeURIComponent(roleId)}`);
+      case 'studio role show': {
+        const roleRef = resolveRequiredPositional(positionals, 0, 'id|name|current', command);
+        data = await client.request('GET', `/api/cli/studio/roles/${encodeURIComponent(roleRef)}`);
         break;
       }
-      case 'studio roles update': {
-        const roleId = resolveRequiredPositional(positionals, 0, 'roleId', command);
+      case 'studio role create': {
+        const instructions =
+          typeof flags['--prompt'] === 'string'
+            ? flags['--prompt']
+            : typeof flags['--prompt-file'] === 'string'
+              ? readUtf8OptionFile(flags['--prompt-file'], cwd, '--prompt-file')
+              : undefined;
+        data = await client.request('POST', '/api/cli/studio/roles', {
+          name: String(flags['--name']),
+          ...(typeof flags['--runtime'] === 'string' ? { runtime: flags['--runtime'].trim() } : {}),
+          ...(typeof flags['--model'] === 'string' ? { model: flags['--model'].trim() } : {}),
+          ...(typeof flags['--thinking'] === 'string' ? { thinking: flags['--thinking'].trim() } : {}),
+          ...(typeof flags['--permission'] === 'string'
+            ? { permissionMode: flags['--permission'].trim() }
+            : {}),
+          ...(typeof flags['--description'] === 'string' ? { description: flags['--description'] } : {}),
+          ...(instructions === undefined ? {} : { instructions })
+        });
+        break;
+      }
+      case 'studio role update': {
+        const roleRef = resolveRequiredPositional(positionals, 0, 'id|name|current', command);
         const expectedRevision = parseOptionalInt(flags['--expected-revision'], '--expected-revision');
-        const payload: Record<string, unknown> = { expectedRevision };
+        const instructions =
+          typeof flags['--prompt'] === 'string'
+            ? flags['--prompt']
+            : typeof flags['--prompt-file'] === 'string'
+              ? readUtf8OptionFile(flags['--prompt-file'], cwd, '--prompt-file')
+              : undefined;
+        const payload: Record<string, unknown> = {
+          ...(expectedRevision === undefined ? {} : { expectedRevision })
+        };
         if (typeof flags['--name'] === 'string') payload.name = flags['--name'];
         if (typeof flags['--description'] === 'string') payload.description = flags['--description'];
-        if (typeof flags['--instructions'] === 'string') payload.instructions = flags['--instructions'];
+        if (instructions !== undefined) payload.instructions = instructions;
+        if (typeof flags['--model'] === 'string') payload.model = flags['--model'].trim();
+        if (typeof flags['--thinking'] === 'string') payload.thinking = flags['--thinking'].trim();
+        if (typeof flags['--permission'] === 'string') payload.permissionMode = flags['--permission'].trim();
         if (typeof flags['--runtime-config-id'] === 'string') {
           const rc = flags['--runtime-config-id'].trim();
           payload.runtimeConfigId = rc === 'null' ? null : rc;
         }
         data = await client.request(
           'POST',
-          `/api/cli/studio/roles/${encodeURIComponent(roleId)}/update`,
+          `/api/cli/studio/roles/${encodeURIComponent(roleRef)}/update`,
           payload
         );
         break;
       }
-      case 'studio roles set-runtime-config': {
-        const roleId = resolveRequiredPositional(positionals, 0, 'roleId', command);
+      case 'studio role set-runtime-config': {
+        const roleRef = resolveRequiredPositional(positionals, 0, 'id|name|current', command);
         const expectedRevision = parseOptionalInt(flags['--expected-revision'], '--expected-revision');
         const rawRc = String(flags['--runtime-config-id']).trim();
         data = await client.request(
           'POST',
-          `/api/cli/studio/roles/${encodeURIComponent(roleId)}/runtime-config`,
+          `/api/cli/studio/roles/${encodeURIComponent(roleRef)}/runtime-config`,
           {
             expectedRevision,
             runtimeConfigId: rawRc === 'null' ? null : rawRc
           }
         );
+        break;
+      }
+      case 'studio skill list': {
+        const qs = flags['--include-archived'] === true ? '?includeArchived=true' : '';
+        data = await client.request('GET', `/api/cli/studio/skills${qs}`);
+        break;
+      }
+      case 'studio skill show': {
+        const skillRef = resolveRequiredPositional(positionals, 0, 'id|slug|name', command);
+        data = await client.request('GET', `/api/cli/studio/skills/${encodeURIComponent(skillRef)}`);
+        break;
+      }
+      case 'studio skill create': {
+        const body =
+          typeof flags['--body'] === 'string'
+            ? flags['--body']
+            : typeof flags['--body-file'] === 'string'
+              ? readUtf8OptionFile(flags['--body-file'], cwd, '--body-file')
+              : undefined;
+        if (body === undefined || body.trim() === '') {
+          throw new CliClientError(
+            'cli_usage_error',
+            "Command 'studio skill create' requires --body <markdown> or --body-file <path>.",
+            2
+          );
+        }
+        data = await client.request('POST', '/api/cli/studio/skills', {
+          name: String(flags['--name']),
+          ...(typeof flags['--slug'] === 'string' ? { slug: flags['--slug'].trim() } : {}),
+          ...(typeof flags['--description'] === 'string' ? { description: flags['--description'] } : {}),
+          body,
+          ...(typeof flags['--mount'] === 'string' ? { mount: flags['--mount'].trim() } : {})
+        });
+        break;
+      }
+      case 'studio skill import-dir': {
+        const rawDir =
+          typeof flags['--dir'] === 'string' && flags['--dir'].trim() !== ''
+            ? flags['--dir'].trim()
+            : resolveRequiredPositional(positionals, 0, 'absDir', command);
+        data = await client.request('POST', '/api/cli/studio/skills/import', {
+          directory: resolveAbsPath(rawDir, cwd),
+          ...(typeof flags['--mount'] === 'string' ? { mount: flags['--mount'].trim() } : {})
+        });
+        break;
+      }
+      case 'studio skill mount': {
+        const skill = resolveRequiredPositional(positionals, 0, 'skillId|slug|name', command);
+        data = await client.request('POST', '/api/cli/studio/skills/mount', {
+          skill,
+          role: String(flags['--role']).trim()
+        });
+        break;
+      }
+      case 'studio memory list': {
+        const qs = flags['--include-archived'] === true ? '?includeArchived=true' : '';
+        data = await client.request('GET', `/api/cli/studio/memory${qs}`);
+        break;
+      }
+      case 'studio memory items': {
+        const memRef = resolveRequiredPositional(positionals, 0, 'memoryId|name', command);
+        const query = typeof flags['--query'] === 'string' ? flags['--query'].trim() : undefined;
+        const qs = query ? `?query=${encodeURIComponent(query)}` : '';
+        data = await client.request('GET', `/api/cli/studio/memory/${encodeURIComponent(memRef)}/items${qs}`);
+        break;
+      }
+      case 'studio memory add': {
+        const memRef = resolveRequiredPositional(positionals, 0, 'memoryId|name', command);
+        data = await client.request('POST', `/api/cli/studio/memory/${encodeURIComponent(memRef)}/items`, {
+          entityName: String(flags['--entity']),
+          ...(typeof flags['--type'] === 'string' ? { entityType: flags['--type'] } : {}),
+          observation: String(flags['--observation'])
+        });
+        break;
+      }
+      case 'studio memory mount': {
+        const memory = resolveRequiredPositional(positionals, 0, 'memoryId|name', command);
+        data = await client.request('POST', '/api/cli/studio/memory/mount', {
+          memory,
+          role: String(flags['--role']).trim()
+        });
+        break;
+      }
+      case 'studio mcp list': {
+        const qs = flags['--include-archived'] === true ? '?includeArchived=true' : '';
+        data = await client.request('GET', `/api/cli/studio/mcp${qs}`);
+        break;
+      }
+      case 'studio mcp probe': {
+        const mcp =
+          typeof flags['--mcp-id'] === 'string' && flags['--mcp-id'].trim() !== ''
+            ? flags['--mcp-id'].trim()
+            : resolveRequiredPositional(positionals, 0, 'mcpId|name', command);
+        const timeoutMs = parseOptionalInt(flags['--timeout'], '--timeout');
+        data = await client.request('POST', '/api/cli/studio/mcp/probe', {
+          mcp,
+          ...(timeoutMs === undefined ? {} : { timeoutMs })
+        });
+        break;
+      }
+      case 'studio mcp mount': {
+        const mcp = resolveRequiredPositional(positionals, 0, 'mcpId|name', command);
+        data = await client.request('POST', '/api/cli/studio/mcp/mount', {
+          mcp,
+          role: String(flags['--role']).trim()
+        });
         break;
       }
       case 'studio runtimes list': {
@@ -452,40 +805,24 @@ export async function runSideraCli(
         data = await client.request('GET', `/api/cli/studio/resources${qs}`);
         break;
       }
-      case 'studio mcp list': {
-        const qs = flags['--include-archived'] === true ? '?includeArchived=true' : '';
-        data = await client.request('GET', `/api/cli/studio/mcp${qs}`);
-        break;
-      }
-      case 'studio mcp probe': {
-        const mcpId = String(flags['--mcp-id']).trim();
-        const timeoutMs = parseOptionalInt(flags['--timeout'], '--timeout');
-        data = await client.request('POST', '/api/cli/studio/mcp/probe', {
-          resourceId: mcpId,
-          ...(timeoutMs === undefined ? {} : { timeoutMs })
-        });
-        break;
-      }
-      case 'studio memory list': {
-        data = await client.request('GET', '/api/cli/studio/memory');
-        break;
-      }
       case 'ui open-chat': {
         const cid = resolveChatIdArg(positionals, global.chatId, connection.defaultChatId, command);
-        const focus = parseOptionalBoolean(flags['--focus'], '--focus') ?? true;
+        const focus = parseOptionalBoolean(flags['--focus'], '--focus') ?? false;
         data = await client.request('POST', '/api/cli/ui/open-chat', { chatId: cid, focus });
         break;
       }
-      case 'ui mark-unread': {
-        const cid = resolveChatIdArg(positionals, global.chatId, connection.defaultChatId, command);
-        data = await client.request('POST', '/api/cli/ui/mark-unread', { chatId: cid });
-        break;
-      }
       case 'ui open-file': {
-        const cid = resolveChatIdArg(positionals, global.chatId, connection.defaultChatId, command);
+        const cid = resolveChatIdArg([], global.chatId, connection.defaultChatId, command);
+        const targetPath =
+          typeof flags['--path'] === 'string' && flags['--path'].trim() !== ''
+            ? flags['--path'].trim()
+            : resolveRequiredPositional(positionals, 0, 'path', command);
+        const lineRange =
+          typeof flags['--lines'] === 'string' ? parseLinesRange(flags['--lines']) : undefined;
         data = await client.request('POST', '/api/cli/ui/open-file', {
           chatId: cid,
-          path: String(flags['--path'])
+          path: targetPath,
+          ...(lineRange === undefined ? {} : lineRange)
         });
         break;
       }
@@ -493,6 +830,7 @@ export async function runSideraCli(
         const cid = resolveChatIdArg(positionals, global.chatId, connection.defaultChatId, command);
         data = await client.request('POST', '/api/cli/ui/open-diff', {
           chatId: cid,
+          ...(typeof flags['--source'] === 'string' ? { source: flags['--source'].trim() } : {}),
           ...(typeof flags['--path'] === 'string' ? { path: flags['--path'] } : {}),
           ...(typeof flags['--layout'] === 'string' ? { layout: flags['--layout'].trim() } : {}),
           ...(typeof flags['--execution-id'] === 'string'
@@ -506,7 +844,13 @@ export async function runSideraCli(
       }
     }
 
-    printSuccess(parsed.global.json, data, () => JSON.stringify(data, null, 2), stdout);
+    printSuccess(
+      parsed.global.json,
+      data,
+      () => JSON.stringify(data, null, 2),
+      stdout,
+      topLevelExtras
+    );
     return 0;
   } catch (error) {
     if (error instanceof CliClientError) {

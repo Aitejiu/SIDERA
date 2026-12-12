@@ -1596,7 +1596,11 @@ export function App() {
     };
     const onUiOpenChat = (event: MessageEvent<string>) => {
       const payload = parsePayload(event.data);
-      if (typeof payload?.chatId === 'string' && payload.chatId !== '') {
+      if (
+        payload?.focus === true &&
+        typeof payload.chatId === 'string' &&
+        payload.chatId !== ''
+      ) {
         handleOpenChatRef.current(payload.chatId);
       }
     };

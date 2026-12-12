@@ -317,6 +317,72 @@ describe('CLI-M1 chat operations & callerEnvironmentProvider hook', () => {
       nativeSessionRef: { runtimeId: RUNTIME_ID, sessionId: 'native-sess-42' }
     });
 
+    // R2-01 / R2-04 / R2-05:
+    // - updateTodos increments chat.revision monotonically
+    // - appendUiCommand validates & preserves lineStart/lineEnd and diff source
+    // - resumed turn passes nativeSessionRef into resolveTurnEnvironment before runtime.start()
+    // - bindNativeSession exceptions never abort turn execution
+    const revBeforeTodo = (await mod.service.read(chat.chatId)).revision;
+    await mod.service.updateTodos(chat.chatId, {
+      items: [{ content: 'Verify revision bump', status: 'in_progress' }]
+    });
+    const revAfterTodo = (await mod.service.read(chat.chatId)).revision;
+    expect(revAfterTodo).toBeGreaterThan(revBeforeTodo);
+
+    const uiFileCmd = await mod.service.appendUiCommand(chat.chatId, {
+      action: 'open_file',
+      path: 'src/store.mjs',
+      lineStart: 10,
+      lineEnd: 24
+    });
+    expect(uiFileCmd.data).toMatchObject({
+      action: 'open_file',
+      path: 'src/store.mjs',
+      lineStart: 10,
+      lineEnd: 24
+    });
+    const uiDiffCmd = await mod.service.appendUiCommand(chat.chatId, {
+      action: 'open_diff',
+      source: 'working-tree',
+      layout: 'split'
+    });
+    expect(uiDiffCmd.data).toMatchObject({
+      action: 'open_diff',
+      source: 'working-tree',
+      layout: 'split'
+    });
+    await expect(
+      mod.service.appendUiCommand(chat.chatId, {
+        action: 'open_file',
+        path: 'src/store.mjs',
+        lineStart: 20,
+        lineEnd: 10
+      })
+    ).rejects.toMatchObject({ reasonCode: 'invalid_request' });
+
+    const throwProvider = provider as {
+      bindNativeSession?: (input: { chatId: string; nativeSessionRef: { runtimeId: string; sessionId: string } }) => void;
+    };
+    throwProvider.bindNativeSession = () => {
+      throw new Error('simulated lease write failure');
+    };
+    settled = false;
+    await mod.service.submit(chat.chatId, {
+      inputId: randomUUID(),
+      kind: 'message',
+      text: 'second turn with nativeSessionRef pre-check'
+    });
+    await waitFor(() => (settled ? true : false));
+    await waitFor(async () => {
+      const current = await mod.service.read(chat.chatId);
+      return current.currentInputId === undefined ? current : undefined;
+    });
+    expect(resolvedContexts).toHaveLength(2);
+    expect(resolvedContexts[1]?.nativeSessionRef).toEqual({
+      runtimeId: RUNTIME_ID,
+      sessionId: 'native-sess-42'
+    });
+
     const latest = await mod.service.read(chat.chatId);
     await mod.service.archive(chat.chatId, { expectedRevision: latest.revision });
     expect(revokedChats).toContain(chat.chatId);

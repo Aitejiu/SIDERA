@@ -4,8 +4,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
-import { isServerModeInvocation } from './cli/parser.js';
-import { runSideraCli } from './cli/runner.js';
+import { isServerModeInvocation, parseCliArgs } from './cli/parser.js';
+import { runSideraCli, SIDERA_CLI_VERSION } from './cli/runner.js';
+import { renderHelpText } from './cli/specs.js';
 
 import type { FastifyServerOptions } from 'fastify';
 import type {
@@ -22,7 +23,11 @@ import {
   type SideraApp
 } from './app.js';
 import { ForegroundTerminalLoginHost, type LoginHostLauncher } from './login-host.js';
-import { resolveServerConfig } from './config.js';
+import {
+  isLoopbackHost,
+  resolveServerConfig,
+  type ResolveServerConfigOverrides
+} from './config.js';
 import type { SystemPathPicker } from './system-path-picker.js';
 
 export interface LaunchSideraOptions {
@@ -108,8 +113,8 @@ export async function launchSidera(options: LaunchSideraOptions): Promise<Sidera
   }
 }
 
-async function runCli(): Promise<void> {
-  const config = resolveServerConfig();
+async function runCli(overrides: ResolveServerConfigOverrides = {}): Promise<void> {
+  const config = resolveServerConfig(process.env, {}, overrides);
   const loginHost = new ForegroundTerminalLoginHost();
   const explicitProjectRoot = process.env.SIDERA_PROJECT_ROOT?.trim() !== undefined &&
     process.env.SIDERA_PROJECT_ROOT?.trim() !== '';
@@ -153,15 +158,106 @@ async function runCli(): Promise<void> {
   });
   process.on('SIGTERM', () => void shutdown('SIGTERM'));
 
+  const boundAddresses = workbench.app.addresses().filter(
+    (entry): entry is Exclude<typeof entry, string> => typeof entry !== 'string'
+  );
+  const preferredAddress =
+    boundAddresses.find((a) => a.family === 'IPv4' || a.address === '127.0.0.1') ?? boundAddresses[0];
+  const boundHost =
+    preferredAddress === undefined
+      ? config.host
+      : preferredAddress.family === 'IPv6' && !preferredAddress.address.startsWith('[')
+        ? `[${preferredAddress.address}]`
+        : preferredAddress.address;
+  const boundPort = preferredAddress?.port ?? config.port;
+
   workbench.app.log.info(
     {
       service: SERVICE_NAME,
       version: SERVICE_VERSION,
       dataDir: config.dataDir,
-      url: `http://${config.host}:${config.port}`
+      url: `http://${boundHost}:${boundPort}`
     },
     'sidera listening'
   );
+}
+
+function runServeCli(argv: readonly string[]): void {
+  const parsed = parseCliArgs(argv);
+  if (parsed.kind === 'error') {
+    if (parsed.json) {
+      console.error(
+        JSON.stringify(
+          {
+            ok: false,
+            error: {
+              code: parsed.code,
+              message: parsed.message,
+              ...(parsed.command === undefined ? {} : { command: parsed.command }),
+              validFlags: parsed.validFlags,
+              usage: parsed.usage
+            }
+          },
+          null,
+          2
+        )
+      );
+    } else {
+      console.error(`Error (${parsed.code}): ${parsed.message}\nUsage: ${parsed.usage}`);
+    }
+    process.exitCode = 2;
+    return;
+  }
+  if (parsed.kind === 'version') {
+    if (parsed.global.json) {
+      console.log(JSON.stringify({ ok: true, data: { version: SIDERA_CLI_VERSION } }, null, 2));
+    } else {
+      console.log(`sidera ${SIDERA_CLI_VERSION}`);
+    }
+    return;
+  }
+  if (parsed.kind === 'help') {
+    const text = renderHelpText(parsed.topic ?? 'serve');
+    if (parsed.global.json) {
+      console.log(JSON.stringify({ ok: true, data: { help: text, topic: parsed.topic ?? 'serve' } }, null, 2));
+    } else {
+      console.log(text);
+    }
+    return;
+  }
+
+  let port: number | undefined;
+  const rawPort = parsed.flags['--port'];
+  if (typeof rawPort === 'string') {
+    const n = Number(rawPort);
+    if (!Number.isInteger(n) || n < 0 || n > 65_535) {
+      console.error(`Error (cli_usage_error): '--port' must be an integer between 0 and 65535.`);
+      process.exitCode = 2;
+      return;
+    }
+    port = n;
+  }
+
+  let host: string | undefined;
+  const rawHost = parsed.flags['--host'];
+  if (typeof rawHost === 'string') {
+    const normalizedHost = rawHost.trim();
+    if (!isLoopbackHost(normalizedHost)) {
+      console.error(`Error (cli_usage_error): '--host' must be a loopback address.`);
+      process.exitCode = 2;
+      return;
+    }
+    host = normalizedHost;
+  }
+
+  runCli({
+    ...(host === undefined ? {} : { host }),
+    ...(port === undefined ? {} : { port }),
+    ...(parsed.global.dataDir === undefined ? {} : { dataDir: parsed.global.dataDir })
+  }).catch((error: unknown) => {
+    console.error(error instanceof Error ? error.message : String(error));
+    process.exitCode = 1;
+  });
 }
 
 function resolvedEntryUrl(rawArg: string | undefined): string {
@@ -186,6 +282,8 @@ if (entry === selfUrl || entry === import.meta.url) {
         console.error(error instanceof Error ? error.message : String(error));
         process.exitCode = 1;
       });
+  } else if (argv.length > 0 && argv[0] === 'serve') {
+    runServeCli(argv);
   } else {
     runCli().catch((error: unknown) => {
       console.error(error instanceof Error ? error.message : String(error));

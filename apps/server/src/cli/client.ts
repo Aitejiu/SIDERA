@@ -111,8 +111,12 @@ export function resolveCliConnection(options: {
     env.SIDERA_AGENT_MANAGED === 'true' ||
     callerToken !== undefined ||
     sharedDir !== undefined;
-  const explicitBaseUrl = options.baseUrl?.trim() || env.SIDERA_BASE_URL?.trim() || undefined;
-  const envChatId = env.SIDERA_CALLER_CHAT_ID?.trim() || undefined;
+  const explicitBaseUrl =
+    options.baseUrl?.trim() ||
+    env.SIDERA_URL?.trim() ||
+    env.SIDERA_BASE_URL?.trim() ||
+    undefined;
+  const envChatId = env.SIDERA_CHAT_ID?.trim() || env.SIDERA_CALLER_CHAT_ID?.trim() || undefined;
 
   if (explicitBaseUrl !== undefined && !isLoopbackHttpUrl(explicitBaseUrl)) {
     throw new CliClientError(
@@ -127,7 +131,7 @@ export function resolveCliConnection(options: {
     if (baseUrl === undefined) {
       throw new CliClientError(
         'cli_auth_unavailable',
-        'SIDERA_BASE_URL is required when authenticating via SIDERA_CALLER_TOKEN.'
+        'SIDERA_URL (or SIDERA_BASE_URL) is required when authenticating via SIDERA_CALLER_TOKEN.'
       );
     }
     return {

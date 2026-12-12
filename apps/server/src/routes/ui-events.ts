@@ -2,35 +2,27 @@ import type { FastifyInstance, FastifyRequest } from 'fastify';
 
 import { CliHttpError } from '../cli/auth.js';
 import type { UiEventBus } from '../cli/ui-events.js';
-
-const LOOPBACK_REMOTE = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
-const LOOPBACK_HOST = /^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/i;
+import { isLoopbackPeer, localRequestBoundaryError } from '../config.js';
 
 export function assertLoopbackRequest(request: FastifyRequest): void {
-  const remote = request.socket?.remoteAddress;
-  if (typeof remote === 'string' && remote !== '' && !LOOPBACK_REMOTE.has(remote)) {
+  const rawHost = request.headers.host;
+  if (typeof rawHost !== 'string' || rawHost.trim() === '') {
+    throw new CliHttpError(403, 'forbidden_host', 'Requests require a valid Host header.');
+  }
+  const boundary = localRequestBoundaryError({
+    hostname: request.hostname,
+    origin: request.headers.origin,
+    remoteAddress: request.raw.socket.remoteAddress
+  });
+  if (boundary !== null) {
+    throw new CliHttpError(403, boundary.code, boundary.message);
+  }
+  if (!isLoopbackPeer(request.ip)) {
     throw new CliHttpError(
       403,
-      'cli_loopback_required',
-      'Loopback peer address is required.'
+      'forbidden_peer',
+      'Requests are limited to a loopback client address.'
     );
-  }
-  const host = request.headers.host;
-  if (typeof host === 'string' && host.trim() !== '' && !LOOPBACK_HOST.test(host.trim())) {
-    throw new CliHttpError(403, 'cli_loopback_required', 'Loopback Host header is required.');
-  }
-  const origin = request.headers.origin;
-  if (typeof origin === 'string' && origin.trim() !== '') {
-    let parsed: URL;
-    try {
-      parsed = new URL(origin);
-    } catch {
-      throw new CliHttpError(403, 'cli_loopback_required', 'Invalid Origin header.');
-    }
-    const h = parsed.hostname.toLowerCase();
-    if (h !== '127.0.0.1' && h !== 'localhost' && h !== '::1' && h !== '[::1]') {
-      throw new CliHttpError(403, 'cli_loopback_required', 'Non-loopback Origin is forbidden.');
-    }
   }
 }
 

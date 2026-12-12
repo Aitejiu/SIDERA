@@ -364,9 +364,24 @@ describe('CLI-M1 Web UI live SSE & ui.command synchronization', () => {
             data: {
               kind: 'text',
               path: 'src/store.mjs',
-              sizeBytes: 31,
+              sizeBytes: 66,
               truncated: false,
-              content: 'export const storeReady = true;\n'
+              content: 'const line1 = 1;\nexport const storeReady = true;\nconst line3 = 3;\n'
+            }
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      if (url.startsWith(`/api/chats/${CHAT_ID}/workspace/file-diff`)) {
+        return new Response(
+          JSON.stringify({
+            data: {
+              path: 'src/store.mjs',
+              status: 'ready',
+              untracked: false,
+              truncated: false,
+              patch:
+                'diff --git a/src/store.mjs b/src/store.mjs\n--- a/src/store.mjs\n+++ b/src/store.mjs\n@@ -1,2 +1,2 @@\n-const storeReady = false;\n+export const storeReady = true;\n'
             }
           }),
           { status: 200, headers: { 'content-type': 'application/json' } }
@@ -499,27 +514,33 @@ describe('CLI-M1 Web UI live SSE & ui.command synchronization', () => {
     });
     await waitFor(() => expect(getChatCalls.length).toBeGreaterThan(callsBeforeNote));
 
-    // 3. Live ui.command open_file opens workspace drawer + file preview for src/store.mjs
+    // 3. Live ui.command open_file with lineStart/lineEnd opens drawer, previews src/store.mjs & highlights lines 2-3
     pushSse({
       chatId: CHAT_ID,
       sequence: 6,
       kind: 'ui.command',
-      data: { action: 'open_file', path: 'src/store.mjs' },
+      data: { action: 'open_file', path: 'src/store.mjs', lineStart: 2, lineEnd: 3 },
       createdAt: '2026-12-12T00:00:06.000Z'
     });
     await screen.findByText(/storeReady/);
+    await waitFor(() => {
+      expect(document.querySelector('[data-line="2"]')).toHaveClass('is-highlighted-line');
+      expect(document.querySelector('[data-line="3"]')).toHaveClass('is-highlighted-line');
+      expect(document.querySelector('[data-line="1"]')).not.toHaveClass('is-highlighted-line');
+    });
 
-    // 4. Live ui.command open_diff with layout='split' switches to Diff tab & presses Split toggle
+    // 4. Live ui.command open_diff with source='working-tree' & layout='split' renders Split diff view (no MutationObserver)
     pushSse({
       chatId: CHAT_ID,
       sequence: 7,
       kind: 'ui.command',
-      data: { action: 'open_diff', layout: 'split', executionId: EXEC_ID },
+      data: { action: 'open_diff', source: 'working-tree', layout: 'split' },
       createdAt: '2026-12-12T00:00:07.000Z'
     });
     await waitFor(() => {
       const splitBtn = screen.getByRole('button', { name: 'Split' });
       expect(splitBtn).toHaveAttribute('aria-pressed', 'true');
+      expect(document.querySelector('.diff-view__split-table, .diff-view--split')).not.toBeNull();
     });
   });
 
@@ -649,6 +670,14 @@ describe('CLI-M1 Web UI live SSE & ui.command synchronization', () => {
     });
     expect(isChatUnread(chatList[0]!, loadChatReadState(), null)).toBe(true);
 
+    // focus: false MUST NOT hijack/switch the active chat!
+    act(() => {
+      uiEs.emit('ui.open_chat', { type: 'ui.open_chat', chatId: CHAT_2_ID, focus: false });
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    expect(window.location.pathname).not.toContain(CHAT_2_ID);
+
+    // focus: true navigates cleanly
     act(() => {
       uiEs.emit('ui.open_chat', { type: 'ui.open_chat', chatId: CHAT_2_ID, focus: true });
     });

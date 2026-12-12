@@ -1213,6 +1213,15 @@ export interface ChatWorkspaceTreeResult {
   readonly truncated: boolean;
 }
 
+export interface ChatWorkspaceFileDiff {
+  readonly path: string;
+  readonly status: 'ready' | 'empty' | 'binary' | 'too_large' | 'unavailable';
+  readonly untracked: boolean;
+  readonly truncated: boolean;
+  readonly patch?: string;
+  readonly reasonCode?: string;
+}
+
 export interface LocalAppDescriptor {
   readonly id: string;
   readonly name: string;

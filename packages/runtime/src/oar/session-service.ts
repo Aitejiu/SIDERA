@@ -495,7 +495,8 @@ export interface OarLiveSessionHandle {
   readonly nativeSessionId: string;
   readonly runtimeId: string;
   readonly scopeId: string;
-  readonly preparationId: string;
+  preparationId: string;
+  readonly snapshotHash: string;
   readonly permissionProfile: ExecutionPermissionProfile;
   readonly permissionMode: ExecutionPermissionMode;
   readonly kind: OarRuntimeKind;
@@ -2092,6 +2093,7 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
         runtimeId: ctx.runtimeId,
         scopeId: ctx.scopeId,
         preparationId: ctx.preparationId,
+        snapshotHash: ctx.snapshotHash,
         permissionProfile: ctx.permissionProfile,
         permissionMode: ctx.permissionMode,
         kind: ctx.kind,
@@ -2448,12 +2450,34 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
         existing !== undefined &&
         !existing.disposed &&
         !existing.exited &&
-        existing.preparationId === preparation.preparationId &&
+        (existing.preparationId === preparation.preparationId ||
+          (expectedPermissionProfile === 'standard' &&
+            existing.snapshotHash === preparation.snapshotHash)) &&
         existing.permissionProfile === expectedPermissionProfile &&
         existing.permissionMode === expectedPermissionMode &&
         existing.directory === preparation.workspaceDirectory &&
         existing.callerEnvSignature === expectedCallerEnvSignature
       ) {
+        if (existing.preparationId !== preparation.preparationId) {
+          existing.preparationId = preparation.preparationId;
+          this.#hadLiveHandleForPreparation.add(preparation.preparationId);
+        }
+        if (
+          row.preparationId !== preparation.preparationId ||
+          row.snapshotHash !== preparation.snapshotHash ||
+          row.directory !== preparation.workspaceDirectory ||
+          row.authSource !== preparation.authSource
+        ) {
+          this.#store.updateSessionBinding(nativeSessionId, {
+            preparationId: preparation.preparationId,
+            snapshotHash: preparation.snapshotHash,
+            directory: preparation.workspaceDirectory,
+            model: preparation.model,
+            agentId: preparation.agentId,
+            ...(preparation.authSource === undefined ? {} : { authSource: preparation.authSource }),
+            now: this.#now()
+          });
+        }
         return existing;
       }
       if (existing !== undefined) {

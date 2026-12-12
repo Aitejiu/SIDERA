@@ -1128,7 +1128,7 @@ export class ChatStore {
       const now = this.#now();
       this.#db
         .prepare(
-          `UPDATE chat_chats SET todo_summary_json = ?, updated_at = ?
+          `UPDATE chat_chats SET todo_summary_json = ?, revision = revision + 1, updated_at = ?
            WHERE chat_id = ? AND status = 'active'`
         )
         .run(summary === null ? null : JSON.stringify(summary), now, chatId);

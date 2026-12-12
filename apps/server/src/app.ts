@@ -697,6 +697,7 @@ export async function createSideraApp(
       runtime: openedModules.runtime,
       catalog: openedModules.catalog,
       chat: openedModules.chat,
+      authorizedRootsNow: () => workspaceRoots.getAuthorizedRoots(),
       defaultWorkspaceDirectory: path.join(options.dataDir, 'chat-workspace'),
       startedAt,
       version: SERVICE_VERSION
@@ -715,8 +716,12 @@ export async function createSideraApp(
       const baseUrl = `http://${host}:${preferred.port}`;
       cliAuth.setBaseUrl(baseUrl);
       writeRuntimeEndpointArtifacts({
+        service: SERVICE_NAME,
+        version: SERVICE_VERSION,
         dataDir: options.dataDir,
         pid: process.pid,
+        host: preferred.address,
+        port: preferred.port,
         baseUrl,
         localCliToken: cliAuth.localCliToken,
         startedAt,

@@ -2560,7 +2560,10 @@ function ChatWorkspaceSession({
   const [workspaceDrawerOpen, setWorkspaceDrawerOpen] = useState(false);
   const [workspaceTab, setWorkspaceTab] = useState<WorkspaceDrawerTab>('tree');
   const [turnDiffReview, setTurnDiffReview] = useState<TurnDiffReviewRequest | null>(null);
-  const [pendingDiffLayout, setPendingDiffLayout] = useState<'unified' | 'split' | null>(null);
+  const [diffLayoutRequest, setDiffLayoutRequest] = useState<{
+    readonly layout: 'unified' | 'split';
+    readonly seq: number;
+  } | null>(null);
   const uiCommandCursorRef = useRef<{
     chatId: string;
     maxSeq: number;
@@ -7628,7 +7631,7 @@ function ChatWorkspaceSession({
         maxSeq: 0,
         initialized: false
       };
-      setPendingDiffLayout(null);
+      setDiffLayoutRequest(null);
     }
     if (data.loading) return;
     let highestSeq = uiCommandCursorRef.current.maxSeq;
@@ -7655,51 +7658,84 @@ function ChatWorkspaceSession({
         const relPath =
           typeof record.data.path === 'string' ? record.data.path.trim() : '';
         if (relPath !== '') {
+          const rawStart = record.data.lineStart;
+          const rawEnd = record.data.lineEnd;
+          const lineStart =
+            typeof rawStart === 'number' && Number.isInteger(rawStart) && rawStart >= 1
+              ? rawStart
+              : undefined;
+          const lineEnd =
+            lineStart !== undefined &&
+            typeof rawEnd === 'number' &&
+            Number.isInteger(rawEnd) &&
+            rawEnd >= lineStart
+              ? rawEnd
+              : lineStart;
           setWorkspaceTab('tree');
-          setWorkspaceFileTarget({ relativePath: relPath });
+          setWorkspaceFileTarget({
+            relativePath: relPath,
+            ...(lineStart === undefined ? {} : { lineStart, lineEnd })
+          });
           setWorkspaceDrawerOpen(true);
         }
       } else if (action === 'open_diff') {
         const layout = record.data.layout;
         if (layout === 'unified' || layout === 'split') {
-          setPendingDiffLayout(layout);
+          setDiffLayoutRequest({ layout, seq: record.sequence });
         }
+        const source =
+          record.data.source === 'working-tree' || record.data.source === 'turn'
+            ? record.data.source
+            : undefined;
         const executionId =
           typeof record.data.executionId === 'string' ? record.data.executionId : undefined;
-        let requestedTurn: TurnDiffReviewRequest | null = null;
-        if (executionId !== undefined) {
-          for (let index = timeline.turns.length - 1; index >= 0; index -= 1) {
-            const turn = timeline.turns[index];
-            const assistant = turn?.assistant;
-            if (
-              assistant !== undefined &&
-              assistant !== null &&
-              assistant.executionId === executionId &&
-              assistant.turnChangesSummary !== null
-            ) {
-              requestedTurn = {
-                chatId: data.chat.chatId,
-                executionId: assistant.executionId,
-                turnNumber: index + 1,
-                summary: assistant.turnChangesSummary,
-                workspaceDirectoryChanged:
-                  data.chat.directory === undefined ||
-                  hasLaterSuccessfulDirectoryChange(timeline.turns, index)
-              };
-              break;
+        const findRequestedTurn = (): TurnDiffReviewRequest | null => {
+          if (executionId !== undefined) {
+            for (let index = timeline.turns.length - 1; index >= 0; index -= 1) {
+              const turn = timeline.turns[index];
+              const assistant = turn?.assistant;
+              if (
+                assistant !== undefined &&
+                assistant !== null &&
+                assistant.executionId === executionId &&
+                assistant.turnChangesSummary !== null
+              ) {
+                return {
+                  chatId: data.chat.chatId,
+                  executionId: assistant.executionId,
+                  turnNumber: index + 1,
+                  summary: assistant.turnChangesSummary,
+                  workspaceDirectoryChanged:
+                    data.chat.directory === undefined ||
+                    hasLaterSuccessfulDirectoryChange(timeline.turns, index)
+                };
+              }
             }
           }
-        }
-        if (requestedTurn !== null) {
-          openTurnDiffInDrawer(requestedTurn);
-        } else if (
-          latestTurnDiffRequest !== null &&
-          (gitDirtyCount === 0 || layout === 'unified' || layout === 'split')
-        ) {
-          openTurnDiffInDrawer(latestTurnDiffRequest);
-        } else {
+          return latestTurnDiffRequest;
+        };
+
+        if (source === 'working-tree') {
           setTurnDiffReview(null);
           openWorkspacePanelTab('diff');
+        } else if (source === 'turn') {
+          const requestedTurn = findRequestedTurn();
+          if (requestedTurn !== null) {
+            openTurnDiffInDrawer(requestedTurn);
+          } else {
+            openWorkspacePanelTab('diff');
+          }
+        } else if (gitDirtyCount > 0) {
+          setTurnDiffReview(null);
+          openWorkspacePanelTab('diff');
+        } else {
+          const requestedTurn = findRequestedTurn();
+          if (requestedTurn !== null) {
+            openTurnDiffInDrawer(requestedTurn);
+          } else {
+            setTurnDiffReview(null);
+            openWorkspacePanelTab('diff');
+          }
         }
       } else if (action === 'focus_chat') {
         composerTextareaRef.current?.focus();
@@ -7717,38 +7753,6 @@ function ChatWorkspaceSession({
     openWorkspacePanelTab,
     timeline.turns
   ]);
-
-  useEffect(() => {
-    if (
-      pendingDiffLayout === null ||
-      !workspaceDrawerOpen ||
-      workspaceTab !== 'diff' ||
-      typeof document === 'undefined'
-    ) {
-      return;
-    }
-    const targetLabel = pendingDiffLayout === 'split' ? 'Split' : 'Unified';
-    const root: HTMLElement = rightDockHost ?? document.body;
-    const tryApply = (): boolean => {
-      const buttons = root.querySelectorAll('button');
-      for (const button of buttons) {
-        if (button.textContent?.trim() === targetLabel) {
-          if (button.getAttribute('aria-pressed') !== 'true') {
-            button.click();
-          }
-          setPendingDiffLayout(null);
-          return true;
-        }
-      }
-      return false;
-    };
-    if (tryApply()) return;
-    const observer = new MutationObserver(() => {
-      if (tryApply()) observer.disconnect();
-    });
-    observer.observe(root, { childList: true, subtree: true });
-    return () => observer.disconnect();
-  }, [pendingDiffLayout, rightDockHost, workspaceDrawerOpen, workspaceTab]);
 
   const canRetryTurn =
     data.chat.status === 'active' &&
@@ -8527,6 +8531,7 @@ function ChatWorkspaceSession({
                 onSelectTurnReview={(request) => setTurnDiffReview(request)}
                 turnDiffReviewDirectoryChanged={liveTurnDiffDirectoryChanged}
                 onClearTurnDiffReview={() => setTurnDiffReview(null)}
+                diffLayoutRequest={diffLayoutRequest}
                 filePreviewTarget={workspaceFileTarget}
                 onCloseFilePreview={() => setWorkspaceFileTarget(null)}
                 onAddProjectRefRange={addProjectRefRange}

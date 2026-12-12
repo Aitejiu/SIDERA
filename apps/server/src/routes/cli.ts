@@ -1,12 +1,23 @@
-import { randomUUID } from 'node:crypto';
-import { lstatSync, readdirSync, realpathSync } from 'node:fs';
-import path from 'node:path';
+import { createHash, randomUUID } from 'node:crypto';
 
 import type { FastifyInstance, FastifyReply } from 'fastify';
 
-import type { CatalogModule, ResourceSummary, RoleDraft } from '@sidera/catalog';
-import type { ChatInputView, ChatModule, ChatSummary } from '@sidera/chat';
-import { isExecutionPermissionMode, type RuntimeModule } from '@sidera/runtime';
+import {
+  isManagedMemoryPreset,
+  type CatalogModule,
+  type ResourceRef,
+  type ResourceSummary,
+  type RoleDraft,
+  type RoleSummary
+} from '@sidera/catalog';
+import type { ChatInputView, ChatModule, ChatRecord, ChatSummary } from '@sidera/chat';
+import {
+  isExecutionPermissionMode,
+  validateSkillPackage,
+  type ExecutionPermissionMode,
+  type ModelSelection,
+  type RuntimeModule
+} from '@sidera/runtime';
 
 import {
   CliHttpError,
@@ -16,15 +27,23 @@ import {
 import { getBuiltinSkillGuide, listBuiltinSkillGuides } from '../cli/skills-guides.js';
 import { buildAgentContextPayload } from '../cli/specs.js';
 import type { UiEventBus } from '../cli/ui-events.js';
-import { validateTreeRelativePath } from '../workspace-inspector.js';
+import {
+  createWorkspaceAuthorizedRoots,
+  inspectChatWorkspace,
+  inspectWorkspaceFileDiff,
+  inspectWorkspaceFilePreview,
+  WorkspaceInspectorError,
+  type WorkspaceAuthorizedRoots
+} from '../workspace-inspector.js';
 import { assertLoopbackRequest } from './ui-events.js';
 
 const UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const ACTIVE_WAIT_INPUT_STATUSES = new Set(['preparing', 'accepted', 'running', 'waiting']);
-const SKIPPED_WALK_DIRS = new Set(['.git', 'node_modules', 'dist', '.sidera', '.next']);
-const MAX_WALK_DEPTH = 8;
-const MAX_WALK_ENTRIES = 3000;
+const SKILL_SLUG_PATTERN =
+  /^[a-z0-9]+(?:-[a-z0-9]+)*(?:::[a-z0-9]+(?:-[a-z0-9]+)*)*$/;
+const TODO_STATUSES = new Set(['pending', 'in_progress', 'completed']);
+const AGENT_NOTE_STATUSES = new Set(['todo', 'in_progress', 'in_review', 'done']);
 
 export interface RegisterCliRoutesOptions {
   readonly auth: CliAuthManager;
@@ -32,6 +51,7 @@ export interface RegisterCliRoutesOptions {
   readonly runtime: RuntimeModule;
   readonly catalog: CatalogModule;
   readonly chat: ChatModule;
+  readonly authorizedRootsNow?: () => WorkspaceAuthorizedRoots;
   readonly defaultWorkspaceDirectory: string;
   readonly startedAt: string;
   readonly version: string;
@@ -59,6 +79,53 @@ function requiredUuid(raw: unknown, fieldName: string): string {
   return raw.trim();
 }
 
+function deterministicUuid(seed: string, purpose: string): string {
+  const bytes = createHash('sha256').update(`${purpose}:${seed}`, 'utf8').digest().subarray(0, 16);
+  bytes[6] = (bytes[6]! & 0x0f) | 0x40;
+  bytes[8] = (bytes[8]! & 0x3f) | 0x80;
+  const hex = bytes.toString('hex');
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
+}
+
+function parseModelSelection(raw: unknown): ModelSelection | null | undefined {
+  if (raw === undefined) return undefined;
+  if (raw === null) return null;
+  if (typeof raw === 'object') {
+    const rec = raw as Record<string, unknown>;
+    if (typeof rec.providerId === 'string' && typeof rec.modelId === 'string') {
+      return {
+        providerId: rec.providerId,
+        modelId: rec.modelId,
+        ...(typeof rec.variant === 'string' ? { variant: rec.variant } : {})
+      };
+    }
+    throw new CliHttpError(400, 'invalid_request', "Model object requires 'providerId' and 'modelId'.");
+  }
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (trimmed === 'null') return null;
+    const slash = trimmed.indexOf('/');
+    if (slash <= 0 || slash === trimmed.length - 1) {
+      throw new CliHttpError(400, 'invalid_request', "Model must be '<providerId>/<modelId>' or null.");
+    }
+    return {
+      providerId: trimmed.slice(0, slash),
+      modelId: trimmed.slice(slash + 1)
+    };
+  }
+  throw new CliHttpError(400, 'invalid_request', 'Invalid model value.');
+}
+
+function parseSlugFromName(name: string): string {
+  return name
+    .normalize('NFKD')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 64)
+    .replace(/-+$/g, '');
+}
+
 function isChatSettled(summary: ChatSummary, inputs: readonly ChatInputView[]): boolean {
   if (summary.currentInputId !== undefined || summary.currentExecutionId !== undefined) {
     return false;
@@ -68,140 +135,6 @@ function isChatSettled(summary: ChatSummary, inputs: readonly ChatInputView[]): 
     if (!summary.queuePaused && input.status === 'pending') return false;
   }
   return true;
-}
-
-function assertNoParentEscape(rawPath: string): string {
-  if (rawPath.includes('\0')) {
-    throw new CliHttpError(400, 'invalid_request', 'Path cannot contain NUL bytes.');
-  }
-  const normalized = rawPath.trim().replaceAll('\\', '/').replace(/^\.\//, '').replace(/\/+$/, '');
-  if (normalized === '' || normalized === '.' || normalized === '..') {
-    throw new CliHttpError(400, 'invalid_request', 'A non-empty relative path is required.');
-  }
-  const parts = normalized.split('/');
-  if (parts.some((seg) => seg === '' || seg === '.' || seg === '..')) {
-    throw new CliHttpError(403, 'workspace_unauthorized', 'Path contains invalid traversal segment.');
-  }
-  return normalized;
-}
-
-function safeResolveWorkspaceFile(
-  workspaceDirectory: string,
-  rawPath: string,
-  allowUnmatchedRelative = false
-): string {
-  const trimmed = rawPath.trim();
-  if (trimmed === '' || trimmed.includes('\0')) {
-    throw new CliHttpError(400, 'invalid_request', "'path' must be a non-empty string.");
-  }
-
-  let canonicalRoot: string;
-  try {
-    canonicalRoot = realpathSync(workspaceDirectory);
-    const st = lstatSync(canonicalRoot);
-    if (!st.isDirectory()) {
-      throw new CliHttpError(403, 'workspace_unauthorized', 'Chat workspace is not a directory.');
-    }
-  } catch (error) {
-    if (error instanceof CliHttpError) throw error;
-    throw new CliHttpError(403, 'workspace_unauthorized', 'Chat workspace directory is unavailable.');
-  }
-
-  let candidateRel: string;
-  if (path.isAbsolute(trimmed)) {
-    let realTarget: string;
-    try {
-      realTarget = realpathSync(trimmed);
-    } catch {
-      realTarget = path.resolve(trimmed);
-    }
-    const relFromReal = path.relative(canonicalRoot, realTarget);
-    const relFromRaw = path.relative(path.resolve(workspaceDirectory), path.resolve(trimmed));
-    const chosen =
-      !relFromReal.startsWith('..') && !path.isAbsolute(relFromReal)
-        ? relFromReal
-        : !relFromRaw.startsWith('..') && !path.isAbsolute(relFromRaw)
-          ? relFromRaw
-          : undefined;
-    if (chosen === undefined || chosen === '') {
-      throw new CliHttpError(
-        403,
-        'workspace_unauthorized',
-        'Absolute path outside the authorized chat workspace is forbidden.'
-      );
-    }
-    candidateRel = assertNoParentEscape(chosen);
-  } else {
-    candidateRel = assertNoParentEscape(trimmed);
-  }
-
-  // Try exact match first
-  const exactAbs = path.join(canonicalRoot, candidateRel);
-  try {
-    const st = lstatSync(exactAbs);
-    if (st.isSymbolicLink()) {
-      throw new CliHttpError(403, 'workspace_unauthorized', 'Refusing symlink path in workspace.');
-    }
-    if (st.isDirectory()) {
-      throw new CliHttpError(400, 'invalid_request', `'${candidateRel}' is a directory, not a file.`);
-    }
-    if (st.isFile()) {
-      const realFile = realpathSync(exactAbs);
-      if (!realFile.startsWith(`${canonicalRoot}${path.sep}`)) {
-        throw new CliHttpError(403, 'workspace_unauthorized', 'Resolved file escapes workspace.');
-      }
-      return candidateRel;
-    }
-  } catch (error) {
-    if (error instanceof CliHttpError) throw error;
-  }
-
-  // Bare filename or suffix lookup within bounded workspace BFS
-  const isBare = !candidateRel.includes('/');
-  const suffix = `/${candidateRel}`;
-  const matches: string[] = [];
-  const queue: { readonly dir: string; readonly relPrefix: string; readonly depth: number }[] = [
-    { dir: canonicalRoot, relPrefix: '', depth: 0 }
-  ];
-  let visited = 0;
-
-  while (queue.length > 0 && visited < MAX_WALK_ENTRIES) {
-    const current = queue.shift()!;
-    let entries;
-    try {
-      entries = readdirSync(current.dir, { withFileTypes: true });
-    } catch {
-      continue;
-    }
-    for (const entry of entries) {
-      visited += 1;
-      if (visited > MAX_WALK_ENTRIES) break;
-      if (entry.isSymbolicLink()) continue;
-      if (entry.isDirectory()) {
-        if (SKIPPED_WALK_DIRS.has(entry.name) || current.depth >= MAX_WALK_DEPTH) continue;
-        queue.push({
-          dir: path.join(current.dir, entry.name),
-          relPrefix: current.relPrefix === '' ? entry.name : `${current.relPrefix}/${entry.name}`,
-          depth: current.depth + 1
-        });
-      } else if (entry.isFile()) {
-        const rel = current.relPrefix === '' ? entry.name : `${current.relPrefix}/${entry.name}`;
-        if (isBare ? entry.name === candidateRel : rel === candidateRel || rel.endsWith(suffix)) {
-          matches.push(rel);
-        }
-      }
-    }
-  }
-
-  if (matches.length > 0) {
-    matches.sort((a, b) => a.split('/').length - b.split('/').length || a.localeCompare(b));
-    return matches[0]!;
-  }
-
-  if (allowUnmatchedRelative) {
-    return validateTreeRelativePath(candidateRel);
-  }
-  throw new CliHttpError(404, 'file_not_found', `File '${trimmed}' was not found in workspace.`);
 }
 
 async function injectInternalJson(
@@ -242,12 +175,184 @@ function sendCliSuccess(reply: FastifyReply, data: unknown, statusCode = 200): {
   return { ok: true, data };
 }
 
+async function resolveRoleRef(
+  catalog: CatalogModule,
+  rawRef: string,
+  caller: AuthenticatedCliCaller,
+  chatService: ChatModule['service']
+): Promise<RoleSummary> {
+  const key = rawRef.trim();
+  if (key === '') {
+    throw new CliHttpError(400, 'invalid_request', 'Role reference cannot be empty.');
+  }
+  let effectiveKey = key;
+  if (key === 'current' || key === 'self') {
+    if (caller.mode !== 'agent_session') {
+      throw new CliHttpError(
+        400,
+        'invalid_request',
+        "Role 'current' is only available inside a managed agent session."
+      );
+    }
+    const chatSummary = await chatService.read(caller.chatId);
+    effectiveKey = caller.roleId ?? chatSummary.roleId;
+  }
+  if (UUID_PATTERN.test(effectiveKey)) {
+    try {
+      return await catalog.service.getRole({ roleId: effectiveKey });
+    } catch {
+      throw new CliHttpError(404, 'role_not_found', `Role '${effectiveKey}' was not found.`);
+    }
+  }
+  const allRoles = await catalog.service.listRoles({ includeArchived: true });
+  const active = allRoles.filter((r) => !r.archived);
+  const exactActive = active.filter((r) => r.name === effectiveKey);
+  const ciActive = exactActive.length > 0 ? exactActive : active.filter((r) => r.name.toLowerCase() === effectiveKey.toLowerCase());
+  const candidates = ciActive.length > 0 ? ciActive : allRoles.filter((r) => r.name.toLowerCase() === effectiveKey.toLowerCase());
+  if (candidates.length === 0) {
+    throw new CliHttpError(404, 'role_not_found', `Role '${effectiveKey}' was not found.`);
+  }
+  if (candidates.length > 1) {
+    const desc = candidates.map((c) => `${c.name} (${c.roleId})`).join('、');
+    throw new CliHttpError(
+      409,
+      'ambiguous_role_name',
+      `存在多个同名角色「${effectiveKey}」：${desc}，请改用具体 roleId UUID。`
+    );
+  }
+  return candidates[0]!;
+}
+
+async function resolveResourceRef(
+  catalog: CatalogModule,
+  kind: 'skill' | 'mcp' | 'memory',
+  rawRef: string
+): Promise<ResourceSummary> {
+  const key = rawRef.trim();
+  if (key === '') {
+    throw new CliHttpError(400, 'invalid_request', 'Resource reference cannot be empty.');
+  }
+  const all = (await catalog.service.listResources({ includeArchived: true })).filter((res) =>
+    kind === 'memory'
+      ? res.kind === 'memory' || (res.kind === 'mcp' && isManagedMemoryPreset(res.configuration))
+      : res.kind === kind
+  );
+  if (UUID_PATTERN.test(key)) {
+    const found = all.find((res) => res.resourceId === key);
+    if (found === undefined) {
+      throw new CliHttpError(404, 'resource_not_found', `Resource '${key}' (${kind}) was not found.`);
+    }
+    return found;
+  }
+  const matchesKey = (res: ResourceSummary, exact: boolean): boolean => {
+    const slug = typeof res.configuration.skillSlug === 'string' ? res.configuration.skillSlug : undefined;
+    if (exact) return res.name === key || slug === key;
+    const lower = key.toLowerCase();
+    return res.name.toLowerCase() === lower || slug?.toLowerCase() === lower;
+  };
+  const active = all.filter((res) => !res.archived);
+  let candidates = active.filter((res) => matchesKey(res, true));
+  if (candidates.length === 0) candidates = active.filter((res) => matchesKey(res, false));
+  if (candidates.length === 0) candidates = all.filter((res) => matchesKey(res, false));
+  if (candidates.length === 0) {
+    throw new CliHttpError(404, 'resource_not_found', `Resource '${key}' (${kind}) was not found.`);
+  }
+  if (candidates.length > 1) {
+    const desc = candidates.map((c) => `${c.name} (${c.resourceId})`).join('、');
+    throw new CliHttpError(
+      409,
+      'ambiguous_resource_name',
+      `存在多个同名 ${kind} 资源「${key}」：${desc}，请改用具体 UUID。`
+    );
+  }
+  return candidates[0]!;
+}
+
+async function mountResourceOnRole(
+  catalog: CatalogModule,
+  resource: ResourceSummary,
+  role: RoleSummary,
+  uiEvents: UiEventBus
+): Promise<RoleSummary> {
+  if (role.archived) {
+    throw new CliHttpError(403, 'forbidden', `Target role '${role.name}' is archived.`);
+  }
+  const byId = new Map<string, ResourceRef>();
+  for (const ref of role.resources) {
+    const prev = byId.get(ref.resourceId);
+    if (prev === undefined || ref.revision > prev.revision) {
+      byId.set(ref.resourceId, ref);
+    }
+  }
+  byId.set(resource.resourceId, { resourceId: resource.resourceId, revision: resource.revision });
+  const updated = await catalog.service.updateRole(role.roleId, role.revision, {
+    resources: [...byId.values()]
+  });
+  uiEvents.publish({ type: 'catalog.changed', resource: 'roles', resourceId: role.roleId });
+  return updated;
+}
+
+async function readAllChatRecords(
+  chatService: ChatModule['service'],
+  chatId: string
+): Promise<readonly ChatRecord[]> {
+  const all: ChatRecord[] = [];
+  let afterSeq = 0;
+  for (let page = 0; page < 50; page += 1) {
+    const res = await chatService.records(chatId, afterSeq, 500);
+    if (res.records.length === 0) break;
+    all.push(...res.records);
+    afterSeq = res.records[res.records.length - 1]!.sequence;
+    if (!res.hasMore) break;
+  }
+  return all;
+}
+
+interface ProjectedChatTurn {
+  readonly inputId: string;
+  readonly userText: string;
+  readonly assistantText: string;
+  readonly status: string;
+  readonly createdAt: string;
+  readonly executionId?: string;
+}
+
+function projectChatTurns(
+  inputs: readonly ChatInputView[],
+  records: readonly ChatRecord[]
+): readonly ProjectedChatTurn[] {
+  const assistantByExecution = new Map<string, string>();
+  for (const rec of records) {
+    if (rec.executionId === undefined) continue;
+    if (rec.kind === 'reply.delta') {
+      const delta = rec.data.delta;
+      if (typeof delta === 'string') {
+        assistantByExecution.set(rec.executionId, (assistantByExecution.get(rec.executionId) ?? '') + delta);
+      }
+    }
+  }
+  return inputs
+    .filter((i) => i.kind === 'message')
+    .sort((a, b) => (a.queueOrder === b.queueOrder ? a.createdAt.localeCompare(b.createdAt) : a.queueOrder - b.queueOrder))
+    .map((input) => ({
+      inputId: input.inputId,
+      userText: input.text,
+      assistantText: input.executionId !== undefined ? (assistantByExecution.get(input.executionId) ?? '') : '',
+      status: input.status,
+      createdAt: input.createdAt,
+      ...(input.executionId === undefined ? {} : { executionId: input.executionId })
+    }));
+}
+
 export function registerCliRoutes(
   app: FastifyInstance,
   options: RegisterCliRoutesOptions
 ): void {
   const { auth, uiEvents, runtime, catalog, chat, defaultWorkspaceDirectory, startedAt, version } =
     options;
+  const authorizedRootsNow =
+    options.authorizedRootsNow ??
+    (() => createWorkspaceAuthorizedRoots({ defaultWorkspaceDirectory }));
 
   const authorize = async (
     request: import('fastify').FastifyRequest,
@@ -266,28 +371,76 @@ export function registerCliRoutes(
       catalog.service.listRoles({ includeArchived: false }),
       runtime.installations.list()
     ]);
+
+    let roleName: string | null = null;
+    let directory: string | null = null;
+    let branch: string | null = null;
+    let effectiveChatId: string | null = null;
+    let effectiveRoleId: string | null = null;
+
+    if (caller.mode === 'agent_session') {
+      effectiveChatId = caller.chatId;
+      effectiveRoleId = caller.roleId ?? null;
+      try {
+        const callerChat = await chat.service.read(caller.chatId);
+        directory = callerChat.directory ?? caller.workspaceDirectory ?? null;
+        effectiveRoleId = effectiveRoleId ?? callerChat.roleId;
+      } catch {
+        directory = caller.workspaceDirectory ?? null;
+      }
+      if (effectiveRoleId !== null) {
+        try {
+          const role = await catalog.service.getRole({ roleId: effectiveRoleId });
+          roleName = role.name;
+        } catch {
+          roleName = null;
+        }
+      }
+      if (directory !== null) {
+        try {
+          const ws = await inspectChatWorkspace(chat.service, caller.chatId, authorizedRootsNow());
+          branch = ws.git?.branch ?? null;
+        } catch {
+          branch = null;
+        }
+      }
+    }
+
     const visibleChats =
       caller.mode === 'local_owner'
         ? chats.length
         : chats.filter((c) => c.chatId === caller.chatId || c.parentChatId === caller.chatId).length;
+
     return sendCliSuccess(reply, {
+      ok: true,
       status: 'ok',
       version,
       startedAt,
       baseUrl: auth.baseUrl,
+      server: {
+        running: true,
+        service: 'sidera',
+        version,
+        url: auth.baseUrl,
+        pid: process.pid,
+        dataDir: auth.dataDir
+      },
       caller: {
+        kind: caller.mode,
         mode: caller.mode,
+        chatId: effectiveChatId,
+        roleId: effectiveRoleId,
+        roleName,
+        directory,
+        branch,
+        permissionMode: caller.mode === 'agent_session' ? (permissionMode ?? null) : null,
+        dispatchId: caller.mode === 'agent_session' ? (caller.dispatchId ?? null) : null,
         orchestrationDepth: caller.orchestrationDepth,
-        ...(caller.mode === 'agent_session'
-          ? {
-              chatId: caller.chatId,
-              ...(caller.roleId === undefined ? {} : { roleId: caller.roleId }),
-              ...(caller.parentChatId === undefined ? {} : { parentChatId: caller.parentChatId }),
-              ...(caller.workspaceDirectory === undefined
-                ? {}
-                : { workspaceDirectory: caller.workspaceDirectory }),
-              ...(permissionMode === undefined ? {} : { permissionMode })
-            }
+        ...(caller.mode === 'agent_session' && caller.parentChatId !== undefined
+          ? { parentChatId: caller.parentChatId }
+          : {}),
+        ...(caller.mode === 'agent_session' && caller.workspaceDirectory !== undefined
+          ? { workspaceDirectory: caller.workspaceDirectory }
           : {})
       },
       counts: {
@@ -322,7 +475,19 @@ export function registerCliRoutes(
     return sendCliSuccess(reply, payload);
   });
 
-  // --- Skills ---
+  // --- Built-in CLI Skill Guides ---
+
+  app.get('/api/cli/skills', async (request, reply) => {
+    await authorize(request, true);
+    return sendCliSuccess(
+      reply,
+      listBuiltinSkillGuides().map((g) => ({
+        id: g.id,
+        title: g.title,
+        summary: g.summary
+      }))
+    );
+  });
 
   app.get('/api/cli/skills/guides', async (request, reply) => {
     await authorize(request, true);
@@ -337,79 +502,159 @@ export function registerCliRoutes(
     return sendCliSuccess(reply, listBuiltinSkillGuides());
   });
 
-  app.get('/api/cli/skills', async (request, reply) => {
+  app.get('/api/cli/skills/:topic', async (request, reply) => {
     await authorize(request, true);
-    const includeArchived = (request.query as { includeArchived?: string }).includeArchived === 'true';
-    const all = await catalog.service.listResources({ includeArchived });
-    return sendCliSuccess(
-      reply,
-      all.filter((res) => res.kind === 'skill')
-    );
-  });
-
-  app.get('/api/cli/skills/:idOrName', async (request, reply) => {
-    await authorize(request, true);
-    const rawKey = decodeURIComponent(String((request.params as { idOrName: string }).idOrName)).trim();
-    if (rawKey === '') {
-      throw new CliHttpError(400, 'invalid_request', 'Skill id or name is required.');
+    const topic = decodeURIComponent(String((request.params as { topic: string }).topic)).trim();
+    const guide = getBuiltinSkillGuide(topic);
+    if (guide === undefined) {
+      throw new CliHttpError(404, 'not_found', `Skill guide '${topic}' was not found. Available: sidera-cli, orchestration.`);
     }
-    const allSkills = (await catalog.service.listResources({ includeArchived: true })).filter(
-      (res) => res.kind === 'skill'
-    );
-    let target: ResourceSummary | undefined;
-    if (UUID_PATTERN.test(rawKey)) {
-      target = allSkills.find((res) => res.resourceId === rawKey);
-    } else {
-      target =
-        allSkills.find((res) => !res.archived && res.name === rawKey) ??
-        allSkills.find((res) => res.name === rawKey);
-    }
-    if (target === undefined) {
-      throw new CliHttpError(404, 'resource_not_found', `Skill '${rawKey}' was not found.`);
-    }
-    const pkg = await catalog.service.readResourcePackage(
-      {
-        resourceId: target.resourceId,
-        revision: target.revision
-      },
-      { actor: 'local-owner', action: 'manage' }
-    );
-    return sendCliSuccess(reply, { resource: target, package: pkg });
-  });
-
-  app.post('/api/cli/skills/import', async (request, reply) => {
-    await authorize(request, false);
-    const body = asObject(request.body);
-    if (typeof body.directory !== 'string' || body.directory.trim() === '') {
-      throw new CliHttpError(400, 'invalid_request', "'directory' must be a non-empty string.");
-    }
-    const roleId = optionalUuid(body.roleId, 'roleId');
-    const data = await injectInternalJson(app, 'POST', '/api/skills/import-directory', {
-      directory: body.directory.trim(),
-      ...(roleId === undefined ? {} : { roleId })
-    });
-    uiEvents.publish({ type: 'catalog.changed', resource: 'resources' });
-    return sendCliSuccess(reply, data);
+    return sendCliSuccess(reply, guide);
   });
 
   // --- Chats ---
 
   app.get('/api/cli/chats', async (request, reply) => {
     const { caller } = await authorize(request, true);
-    const includeArchived = (request.query as { includeArchived?: string }).includeArchived === 'true';
-    const all = await chat.service.list({ includeArchived });
-    const filtered =
+    const q = request.query as {
+      includeArchived?: string;
+      status?: string;
+      project?: string;
+      branch?: string;
+      role?: string;
+      limit?: string;
+    };
+    const statusFilter =
+      q.status === 'archived' || q.status === 'all' || q.status === 'active'
+        ? q.status
+        : q.includeArchived === 'true'
+          ? 'all'
+          : 'active';
+
+    const all = await chat.service.list({ includeArchived: statusFilter !== 'active' });
+    let items =
       caller.mode === 'local_owner'
         ? all
         : all.filter((c) => c.chatId === caller.chatId || c.parentChatId === caller.chatId);
+
+    if (statusFilter === 'active') {
+      items = items.filter((c) => c.status === 'active');
+    } else if (statusFilter === 'archived') {
+      items = items.filter((c) => c.status === 'archived');
+    }
+
+    if (typeof q.role === 'string' && q.role.trim() !== '') {
+      const resolvedRole = await resolveRoleRef(catalog, q.role.trim(), caller, chat.service);
+      items = items.filter((c) => c.roleId === resolvedRole.roleId);
+    }
+
+    if (typeof q.project === 'string' && q.project.trim() !== '') {
+      const targetProj = q.project.trim().replace(/\/+$/, '');
+      items = items.filter(
+        (c) =>
+          c.directory !== undefined &&
+          (c.directory === targetProj || c.directory.startsWith(`${targetProj}/`))
+      );
+    }
+
+    if (typeof q.branch === 'string' && q.branch.trim() !== '') {
+      const targetBranch = q.branch.trim();
+      const matched: ChatSummary[] = [];
+      for (const item of items) {
+        if (item.directory === undefined) continue;
+        try {
+          const ws = await inspectChatWorkspace(chat.service, item.chatId, authorizedRootsNow());
+          if (ws.git?.branch === targetBranch) {
+            matched.push(item);
+          }
+        } catch {
+          // Ignore unavailable directories in branch filter.
+        }
+      }
+      items = matched;
+    }
+
+    if (q.limit !== undefined) {
+      const limit = Number(q.limit);
+      if (!Number.isInteger(limit) || limit < 1) {
+        throw new CliHttpError(400, 'invalid_request', "'limit' must be a positive integer.");
+      }
+      items = items.slice(0, limit);
+    }
+
+    return sendCliSuccess(reply, items);
+  });
+
+  app.get('/api/cli/chats/search', async (request, reply) => {
+    const { caller } = await authorize(request, true);
+    const q = request.query as { q?: string; limit?: string };
+    const queryText = typeof q.q === 'string' ? q.q.trim() : '';
+    if (queryText === '') {
+      throw new CliHttpError(400, 'invalid_request', "'q' query parameter is required.");
+    }
+    const limit = q.limit === undefined ? 20 : Number(q.limit);
+    if (!Number.isInteger(limit) || limit < 1 || limit > 100) {
+      throw new CliHttpError(400, 'invalid_request', "'limit' must be between 1 and 100.");
+    }
+
+    const visibleChats = await chat.service.list({ includeArchived: true });
+    const visibleById = new Map<string, ChatSummary>();
+    for (const c of visibleChats) {
+      if (caller.mode === 'local_owner' || c.chatId === caller.chatId || c.parentChatId === caller.chatId) {
+        visibleById.set(c.chatId, c);
+      }
+    }
+
+    const rawHits = await chat.service.search({ query: queryText, limit: Math.min(100, limit * 3) });
+    const filtered = rawHits
+      .filter((hit) => visibleById.has(hit.chatId))
+      .slice(0, limit)
+      .map((hit) => {
+        const meta = visibleById.get(hit.chatId)!;
+        return {
+          chatId: hit.chatId,
+          title: meta.title,
+          ...(meta.directory === undefined ? {} : { directory: meta.directory }),
+          status: meta.status,
+          snippet: hit.snippet
+        };
+      });
     return sendCliSuccess(reply, filtered);
   });
 
   app.post('/api/cli/chats', async (request, reply) => {
     const { caller } = await authorize(request, false);
     const body = asObject(request.body);
-    const roleId = requiredUuid(body.roleId, 'roleId');
-    const requestedParent = optionalUuid(body.parentChatId, 'parentChatId');
+    const operationId = optionalUuid(body.operationId, 'operationId');
+    const cached = auth.lookupIdempotency(caller, 'chat.create', operationId, body);
+    if (cached !== undefined) {
+      reply.code(cached.statusCode);
+      return cached.body;
+    }
+
+    const rawRole =
+      typeof body.role === 'string'
+        ? body.role
+        : typeof body.roleId === 'string'
+          ? body.roleId
+          : '';
+    if (rawRole.trim() === '') {
+      throw new CliHttpError(400, 'invalid_request', "'role' (or 'roleId') is required.");
+    }
+    const role = await resolveRoleRef(catalog, rawRole, caller, chat.service);
+
+    let requestedParent: string | undefined;
+    if (typeof body.parentChatId === 'string') {
+      const trimmedParent = body.parentChatId.trim();
+      if (trimmedParent === 'current' || trimmedParent === 'self') {
+        if (caller.mode !== 'agent_session') {
+          throw new CliHttpError(400, 'invalid_request', "Parent 'current' requires agent_session.");
+        }
+        requestedParent = caller.chatId;
+      } else {
+        requestedParent = requiredUuid(trimmedParent, 'parentChatId');
+      }
+    }
 
     if (caller.mode === 'agent_session') {
       if (caller.orchestrationDepth >= 1) {
@@ -433,9 +678,17 @@ export function registerCliRoutes(
     if (body.permissionMode !== undefined && !isExecutionPermissionMode(body.permissionMode)) {
       throw new CliHttpError(400, 'invalid_request', 'Invalid permissionMode.');
     }
+    const model = parseModelSelection(body.model);
+    if (model === null) {
+      throw new CliHttpError(400, 'invalid_request', "'model' cannot be null when creating a chat.");
+    }
+    const thinking =
+      typeof body.thinking === 'string' && body.thinking.trim() !== ''
+        ? { variant: body.thinking.trim() }
+        : undefined;
 
-    const created = await chat.service.create({
-      roleId,
+    let current = await chat.service.create({
+      roleId: role.roleId,
       ...(typeof body.title === 'string' && body.title.trim() !== ''
         ? { title: body.title.trim() }
         : {}),
@@ -453,11 +706,39 @@ export function registerCliRoutes(
         caller.mode === 'agent_session'
           ? caller.orchestrationDepth
           : auth.getChatOrchestrationDepth(parentChatId);
-      auth.setChatOrchestrationDepth(created.chatId, parentDepth + 1);
+      auth.setChatOrchestrationDepth(current.chatId, parentDepth + 1);
     }
 
-    uiEvents.publish({ type: 'chats.changed', chatId: created.chatId, reason: 'created' });
-    return sendCliSuccess(reply, created, 201);
+    if (model !== undefined || thinking !== undefined) {
+      current = await chat.service.updateSettings(current.chatId, {
+        expectedRevision: current.revision,
+        ...(model === undefined ? {} : { model }),
+        ...(thinking === undefined ? {} : { thinking })
+      });
+    }
+
+    let initialSubmission: unknown;
+    if (typeof body.prompt === 'string' && body.prompt.trim() !== '') {
+      const promptInputId =
+        operationId !== undefined
+          ? deterministicUuid(operationId, 'chat-create-prompt')
+          : randomUUID();
+      initialSubmission = await chat.service.submit(current.chatId, {
+        inputId: promptInputId,
+        kind: 'message',
+        text: body.prompt
+      });
+      current = await chat.service.read(current.chatId);
+    }
+
+    uiEvents.publish({ type: 'chats.changed', chatId: current.chatId, reason: 'created' });
+    const responseBody = {
+      ok: true as const,
+      data: initialSubmission === undefined ? current : { ...current, initialSubmission }
+    };
+    auth.saveIdempotency(caller, 'chat.create', operationId, body, 201, responseBody);
+    reply.code(201);
+    return responseBody;
   });
 
   app.get('/api/cli/chats/:chatId', async (request, reply) => {
@@ -465,6 +746,85 @@ export function registerCliRoutes(
     const chatId = String((request.params as { chatId: string }).chatId);
     const summary = await auth.assertChatScope(caller, chatId);
     return sendCliSuccess(reply, summary);
+  });
+
+  app.get('/api/cli/chats/:chatId/read', async (request, reply) => {
+    const { caller } = await authorize(request, true);
+    const chatId = String((request.params as { chatId: string }).chatId);
+    const summary = await auth.assertChatScope(caller, chatId);
+    const rawTurns = (request.query as { turns?: string }).turns;
+    const maxTurns = rawTurns === undefined ? 10 : Number(rawTurns);
+    if (!Number.isInteger(maxTurns) || maxTurns < 1 || maxTurns > 200) {
+      throw new CliHttpError(400, 'invalid_request', "'turns' must be an integer between 1 and 200.");
+    }
+    const [inputs, records] = await Promise.all([
+      chat.service.inputs(chatId, { limit: Math.max(100, maxTurns * 4) }),
+      readAllChatRecords(chat.service, chatId)
+    ]);
+    const projected = projectChatTurns(inputs, records);
+    const recentTurns = projected.slice(-maxTurns);
+    return sendCliSuccess(reply, {
+      chat: summary,
+      todoSummary: summary.todoSummary ?? null,
+      turns: recentTurns
+    });
+  });
+
+  app.get('/api/cli/chats/:chatId/export', async (request, reply) => {
+    const { caller } = await authorize(request, true);
+    const chatId = String((request.params as { chatId: string }).chatId);
+    const summary = await auth.assertChatScope(caller, chatId);
+    const [inputs, records] = await Promise.all([
+      chat.service.inputs(chatId, { limit: 1000 }),
+      readAllChatRecords(chat.service, chatId)
+    ]);
+    const turns = projectChatTurns(inputs, records);
+    const lines: string[] = [
+      `# ${summary.title}`,
+      '',
+      `- Chat ID: ${summary.chatId}`,
+      `- Role ID: ${summary.roleId}`,
+      `- Status: ${summary.status}`,
+      ...(summary.directory ? [`- Directory: ${summary.directory}`] : []),
+      ''
+    ];
+    if (summary.todoSummary && summary.todoSummary.items.length > 0) {
+      lines.push('## Todos', '');
+      for (const item of summary.todoSummary.items) {
+        lines.push(`- [${item.status}] ${item.content}`);
+      }
+      lines.push('');
+    }
+    lines.push('## Conversation', '');
+    for (let i = 0; i < turns.length; i += 1) {
+      const turn = turns[i]!;
+      lines.push(`### Turn ${i + 1} (${turn.status})`, '');
+      lines.push('**User:**', '', turn.userText, '');
+      if (turn.assistantText.trim() !== '') {
+        lines.push('**Assistant:**', '', turn.assistantText, '');
+      }
+    }
+    const shellRecords = records.filter((r) => r.kind === 'chat.shell_command');
+    if (shellRecords.length > 0) {
+      lines.push('## Local Shell Commands', '');
+      for (const rec of shellRecords) {
+        const cmd = typeof rec.data.command === 'string' ? rec.data.command : '';
+        const exitCode = rec.data.exitCode;
+        const out = typeof rec.data.stdout === 'string' ? rec.data.stdout : '';
+        const err = typeof rec.data.stderr === 'string' ? rec.data.stderr : '';
+        lines.push(`- \`! ${cmd}\` (exit=${String(exitCode)})`);
+        if (out.trim() !== '') lines.push('```', out.trimEnd(), '```');
+        if (err.trim() !== '') lines.push('```stderr', err.trimEnd(), '```');
+      }
+      lines.push('');
+    }
+    const markdown = `${lines.join('\n').trimEnd()}\n`;
+    return sendCliSuccess(reply, {
+      chatId: summary.chatId,
+      title: summary.title,
+      markdown,
+      bytes: Buffer.byteLength(markdown, 'utf8')
+    });
   });
 
   app.get('/api/cli/chats/:chatId/records', async (request, reply) => {
@@ -514,33 +874,99 @@ export function registerCliRoutes(
     return sendCliSuccess(reply, { chatId, executionId, snapshot });
   });
 
+  app.post('/api/cli/chats/:chatId/directory', async (request, reply) => {
+    const { caller } = await authorize(request, false);
+    const chatId = String((request.params as { chatId: string }).chatId);
+    await auth.assertChatScope(caller, chatId);
+    const body = asObject(request.body);
+    const operationId = optionalUuid(body.operationId, 'operationId');
+    const cached = auth.lookupIdempotency(caller, `chat.directory:${chatId}`, operationId, body);
+    if (cached !== undefined) {
+      reply.code(cached.statusCode);
+      return cached.body;
+    }
+    if (typeof body.directory !== 'string' || body.directory.trim() === '') {
+      throw new CliHttpError(400, 'invalid_request', "'directory' must be a non-empty string.");
+    }
+    const receipt = await chat.service.setDirectory(chatId, {
+      directory: body.directory.trim(),
+      operationId: operationId ?? randomUUID()
+    });
+    uiEvents.publish({ type: 'chats.changed', chatId, reason: 'directory_changed' });
+    const responseBody = { ok: true as const, data: receipt };
+    auth.saveIdempotency(caller, `chat.directory:${chatId}`, operationId, body, 200, responseBody);
+    return responseBody;
+  });
+
   app.post('/api/cli/chats/:chatId/messages', async (request, reply) => {
     const { caller } = await authorize(request, false);
     const chatId = String((request.params as { chatId: string }).chatId);
     await auth.assertChatScope(caller, chatId);
     const body = asObject(request.body);
-    const inputId = optionalUuid(body.inputId, 'inputId') ?? randomUUID();
+    const operationId = optionalUuid(body.operationId, 'operationId');
+    const cached = auth.lookupIdempotency(caller, `chat.send:${chatId}`, operationId, body);
+    if (cached !== undefined) {
+      reply.code(cached.statusCode);
+      return cached.body;
+    }
+
     if (typeof body.text !== 'string' || body.text.trim() === '') {
       throw new CliHttpError(400, 'invalid_request', "'text' must be a non-empty string.");
     }
+    const mode = body.mode === undefined ? 'queue' : String(body.mode);
+    if (mode !== 'queue' && mode !== 'steer' && mode !== 'interrupt') {
+      throw new CliHttpError(400, 'invalid_request', "'mode' must be 'queue', 'steer', or 'interrupt'.");
+    }
+
+    const inputId =
+      optionalUuid(body.inputId, 'inputId') ??
+      (operationId !== undefined ? deterministicUuid(operationId, `chat-send:${chatId}`) : randomUUID());
+
+    const preSummary = mode === 'interrupt' ? await chat.service.read(chatId) : undefined;
     const receipt = await chat.service.submit(chatId, {
       inputId,
       kind: 'message',
       text: body.text
     });
+    let interruptReceipt: unknown;
+    if (mode === 'interrupt' && preSummary?.currentInputId !== undefined) {
+      try {
+        interruptReceipt = await chat.service.interruptAndSend(chatId, inputId, {
+          operationId:
+            operationId !== undefined
+              ? deterministicUuid(operationId, `chat-interrupt-send:${chatId}`)
+              : randomUUID(),
+          expectedCurrentInputId: preSummary.currentInputId
+        });
+      } catch {
+        // Turn already settled between read and submit; queued submission stays valid.
+      }
+    }
     uiEvents.publish({ type: 'chats.changed', chatId, reason: 'message_submitted' });
-    return sendCliSuccess(reply, receipt);
+    const data = interruptReceipt === undefined ? receipt : { ...receipt, mode, interrupt: interruptReceipt };
+    const responseBody = { ok: true as const, data };
+    auth.saveIdempotency(caller, `chat.send:${chatId}`, operationId, body, 200, responseBody);
+    return responseBody;
   });
 
   app.get('/api/cli/chats/:chatId/wait', async (request, reply) => {
     const { caller } = await authorize(request, true);
     const chatId = String((request.params as { chatId: string }).chatId);
     await auth.assertChatScope(caller, chatId);
-    const rawTimeout = (request.query as { timeoutMs?: string }).timeoutMs;
-    const timeoutMs =
-      rawTimeout === undefined ? 30_000 : Math.min(600_000, Math.max(0, Number(rawTimeout)));
-    if (!Number.isFinite(timeoutMs)) {
-      throw new CliHttpError(400, 'invalid_request', "'timeoutMs' must be a finite number.");
+    const query = request.query as { timeoutSeconds?: string; timeoutMs?: string };
+    let timeoutMs = 120_000;
+    if (query.timeoutSeconds !== undefined) {
+      const secs = Number(query.timeoutSeconds);
+      if (!Number.isFinite(secs) || secs < 0 || secs > 600) {
+        throw new CliHttpError(400, 'invalid_request', "'timeoutSeconds' must be between 0 and 600.");
+      }
+      timeoutMs = Math.round(secs * 1000);
+    } else if (query.timeoutMs !== undefined) {
+      const ms = Number(query.timeoutMs);
+      if (!Number.isFinite(ms) || ms < 0 || ms > 600_000) {
+        throw new CliHttpError(400, 'invalid_request', "'timeoutMs' must be between 0 and 600000.");
+      }
+      timeoutMs = Math.round(ms);
     }
 
     const snapshotState = async () => {
@@ -548,18 +974,28 @@ export function registerCliRoutes(
         chat.service.read(chatId),
         chat.service.inputs(chatId, { limit: 100 })
       ]);
+      const latestInput = inputs[inputs.length - 1];
+      let lastTurn: ProjectedChatTurn | undefined;
+      if (latestInput !== undefined) {
+        const records = await readAllChatRecords(chat.service, chatId);
+        const turns = projectChatTurns(inputs, records);
+        lastTurn = turns[turns.length - 1];
+      }
       return {
         summary,
         inputs,
-        latestInput: inputs[inputs.length - 1],
+        latestInput,
+        lastTurn,
         settled: isChatSettled(summary, inputs)
       };
     };
 
     const result = await new Promise<{
+      readonly ok: true;
       readonly settled: boolean;
-      readonly timedOut?: boolean;
+      readonly timedOut: boolean;
       readonly chat: ChatSummary;
+      readonly lastTurn?: ProjectedChatTurn;
       readonly latestInput?: ChatInputView;
     }>((resolve, reject) => {
       let finished = false;
@@ -569,9 +1005,11 @@ export function registerCliRoutes(
       let rerunNeeded = false;
 
       const finish = (value: {
+        readonly ok: true;
         readonly settled: boolean;
-        readonly timedOut?: boolean;
+        readonly timedOut: boolean;
         readonly chat: ChatSummary;
+        readonly lastTurn?: ProjectedChatTurn;
         readonly latestInput?: ChatInputView;
       }): void => {
         if (finished) return;
@@ -593,7 +1031,15 @@ export function registerCliRoutes(
 
       const onAbort = (): void => {
         void snapshotState().then(
-          (snap) => finish({ settled: snap.settled, chat: snap.summary, ...(snap.latestInput ? { latestInput: snap.latestInput } : {}) }),
+          (snap) =>
+            finish({
+              ok: true,
+              settled: snap.settled,
+              timedOut: !snap.settled,
+              chat: snap.summary,
+              ...(snap.lastTurn ? { lastTurn: snap.lastTurn } : {}),
+              ...(snap.latestInput ? { latestInput: snap.latestInput } : {})
+            }),
           fail
         );
       };
@@ -611,9 +1057,11 @@ export function registerCliRoutes(
             const snap = await snapshotState();
             if (snap.settled || timeoutMs === 0) {
               finish({
+                ok: true,
                 settled: snap.settled,
-                ...(snap.settled || timeoutMs > 0 ? {} : { timedOut: true }),
+                timedOut: !snap.settled,
                 chat: snap.summary,
+                ...(snap.lastTurn ? { lastTurn: snap.lastTurn } : {}),
                 ...(snap.latestInput ? { latestInput: snap.latestInput } : {})
               });
               return;
@@ -642,9 +1090,11 @@ export function registerCliRoutes(
           void snapshotState().then(
             (snap) =>
               finish({
+                ok: true,
                 settled: snap.settled,
-                ...(!snap.settled ? { timedOut: true } : {}),
+                timedOut: !snap.settled,
                 chat: snap.summary,
+                ...(snap.lastTurn ? { lastTurn: snap.lastTurn } : {}),
                 ...(snap.latestInput ? { latestInput: snap.latestInput } : {})
               }),
             fail
@@ -659,13 +1109,40 @@ export function registerCliRoutes(
     return sendCliSuccess(reply, result);
   });
 
+  app.post('/api/cli/chats/:chatId/stop', async (request, reply) => {
+    const { caller } = await authorize(request, false);
+    const chatId = String((request.params as { chatId: string }).chatId);
+    await auth.assertChatScope(caller, chatId);
+    const body = request.body === undefined ? {} : asObject(request.body);
+    const operationId = optionalUuid(body.operationId, 'operationId');
+    const cached = auth.lookupIdempotency(caller, `chat.stop:${chatId}`, operationId, body);
+    if (cached !== undefined) {
+      reply.code(cached.statusCode);
+      return cached.body;
+    }
+    const receipt = await chat.service.stop(chatId, { operationId: operationId ?? randomUUID() });
+    uiEvents.publish({ type: 'chats.changed', chatId, reason: 'interrupted' });
+    const responseBody = { ok: true as const, data: receipt };
+    auth.saveIdempotency(caller, `chat.stop:${chatId}`, operationId, body, 200, responseBody);
+    return responseBody;
+  });
+
   app.post('/api/cli/chats/:chatId/interrupt', async (request, reply) => {
     const { caller } = await authorize(request, false);
     const chatId = String((request.params as { chatId: string }).chatId);
     await auth.assertChatScope(caller, chatId);
-    const receipt = await chat.service.stop(chatId, { operationId: randomUUID() });
+    const body = request.body === undefined ? {} : asObject(request.body);
+    const operationId = optionalUuid(body.operationId, 'operationId');
+    const cached = auth.lookupIdempotency(caller, `chat.stop:${chatId}`, operationId, body);
+    if (cached !== undefined) {
+      reply.code(cached.statusCode);
+      return cached.body;
+    }
+    const receipt = await chat.service.stop(chatId, { operationId: operationId ?? randomUUID() });
     uiEvents.publish({ type: 'chats.changed', chatId, reason: 'interrupted' });
-    return sendCliSuccess(reply, receipt);
+    const responseBody = { ok: true as const, data: receipt };
+    auth.saveIdempotency(caller, `chat.stop:${chatId}`, operationId, body, 200, responseBody);
+    return responseBody;
   });
 
   app.post('/api/cli/chats/:chatId/resume', async (request, reply) => {
@@ -720,6 +1197,15 @@ export function registerCliRoutes(
     return sendCliSuccess(reply, updated);
   });
 
+  app.post('/api/cli/chats/:chatId/unread', async (request, reply) => {
+    const { caller } = await authorize(request, false);
+    const chatId = String((request.params as { chatId: string }).chatId);
+    await auth.assertChatScope(caller, chatId);
+    const event = uiEvents.publish({ type: 'chat.unread', chatId });
+    uiEvents.publish({ type: 'chats.changed', chatId, reason: 'unread' });
+    return sendCliSuccess(reply, { chatId, unread: true, event });
+  });
+
   app.post('/api/cli/chats/:chatId/settings', async (request, reply) => {
     const { caller } = await authorize(request, false);
     const chatId = String((request.params as { chatId: string }).chatId);
@@ -753,13 +1239,91 @@ export function registerCliRoutes(
   app.post('/api/cli/chats/:chatId/todos', async (request, reply) => {
     const { caller } = await authorize(request, false);
     const chatId = String((request.params as { chatId: string }).chatId);
-    await auth.assertChatScope(caller, chatId);
+    const summary = await auth.assertChatScope(caller, chatId);
     const body = asObject(request.body);
-    if (!Array.isArray(body.items)) {
-      throw new CliHttpError(400, 'invalid_request', "'items' must be an array.");
+
+    type MutableTodoItem = {
+      content: string;
+      status: 'pending' | 'in_progress' | 'completed';
+      activeForm?: string;
+    };
+
+    let nextItems: MutableTodoItem[];
+    if (Array.isArray(body.items)) {
+      nextItems = body.items as MutableTodoItem[];
+    } else if (body.action === 'clear') {
+      nextItems = [];
+    } else if (body.action === 'add') {
+      const content = typeof body.content === 'string' ? body.content.trim() : '';
+      if (content === '') {
+        throw new CliHttpError(400, 'invalid_request', "'content' must be non-empty.");
+      }
+      const statusRaw = typeof body.status === 'string' ? body.status : 'pending';
+      if (!TODO_STATUSES.has(statusRaw)) {
+        throw new CliHttpError(400, 'invalid_request', "'status' must be pending|in_progress|completed.");
+      }
+      const existing: MutableTodoItem[] = (summary.todoSummary?.items ?? []).map((item) => ({
+        content: item.content,
+        status: item.status,
+        ...(item.activeForm === undefined ? {} : { activeForm: item.activeForm })
+      }));
+      existing.push({
+        content,
+        status: statusRaw as MutableTodoItem['status'],
+        ...(typeof body.activeForm === 'string' && body.activeForm.trim() !== ''
+          ? { activeForm: body.activeForm.trim() }
+          : {})
+      });
+      nextItems = existing;
+    } else if (body.action === 'check') {
+      const targetRaw = typeof body.target === 'string' ? body.target.trim() : '';
+      if (targetRaw === '') {
+        throw new CliHttpError(400, 'invalid_request', "'target' (1-based index or substring) is required.");
+      }
+      const statusRaw = typeof body.status === 'string' ? body.status : 'completed';
+      if (!TODO_STATUSES.has(statusRaw)) {
+        throw new CliHttpError(400, 'invalid_request', "'status' must be completed|in_progress|pending.");
+      }
+      const current = (summary.todoSummary?.items ?? []).map((item) => ({
+        content: item.content,
+        status: item.status,
+        ...(item.activeForm === undefined ? {} : { activeForm: item.activeForm })
+      }));
+      let matchIdx = -1;
+      if (/^\d+$/.test(targetRaw)) {
+        const idx = Number(targetRaw) - 1;
+        if (idx < 0 || idx >= current.length) {
+          throw new CliHttpError(404, 'todo_not_found', `Todo #${targetRaw} out of range (1..${current.length}).`);
+        }
+        matchIdx = idx;
+      } else {
+        const lower = targetRaw.toLowerCase();
+        const matches = current
+          .map((item, idx) => ({ item, idx }))
+          .filter(({ item }) => item.content.toLowerCase().includes(lower));
+        if (matches.length === 0) {
+          throw new CliHttpError(404, 'todo_not_found', `No todo matched '${targetRaw}'.`);
+        }
+        if (matches.length > 1) {
+          throw new CliHttpError(
+            409,
+            'todo_ambiguous',
+            `Multiple todos matched '${targetRaw}'; pass a 1-based index or specific substring.`
+          );
+        }
+        matchIdx = matches[0]!.idx;
+      }
+      current[matchIdx] = {
+        ...current[matchIdx]!,
+        status: statusRaw as MutableTodoItem['status']
+      };
+      nextItems = current;
+    } else {
+      throw new CliHttpError(400, 'invalid_request', "'items' array or valid 'action' (add|check|clear) is required.");
     }
+
     const receipt = await chat.service.updateTodos(chatId, {
-      items: body.items as Parameters<ChatModule['service']['updateTodos']>[1]['items']
+      items: nextItems
     });
     uiEvents.publish({ type: 'chats.changed', chatId, reason: 'todo_updated' });
     return sendCliSuccess(reply, receipt);
@@ -770,10 +1334,22 @@ export function registerCliRoutes(
     const chatId = String((request.params as { chatId: string }).chatId);
     await auth.assertChatScope(caller, chatId);
     const body = asObject(request.body);
+    if (body.status !== undefined) {
+      if (typeof body.status !== 'string' || !AGENT_NOTE_STATUSES.has(body.status)) {
+        throw new CliHttpError(
+          400,
+          'invalid_request',
+          "'status' must be todo | in_progress | in_review | done."
+        );
+      }
+    }
     const record = await chat.service.appendAgentNote(chatId, {
       text: typeof body.text === 'string' ? body.text : '',
       ...(typeof body.status === 'string' ? { status: body.status } : {})
     });
+    if (body.unread === true) {
+      uiEvents.publish({ type: 'chat.unread', chatId });
+    }
     uiEvents.publish({ type: 'chats.changed', chatId, reason: 'agent_note' });
     return sendCliSuccess(reply, record);
   });
@@ -787,42 +1363,170 @@ export function registerCliRoutes(
     return sendCliSuccess(reply, roles);
   });
 
-  app.get('/api/cli/studio/roles/:roleId', async (request, reply) => {
-    await authorize(request, true);
-    const roleId = requiredUuid((request.params as { roleId: string }).roleId, 'roleId');
-    const role = await catalog.service.getRole({ roleId });
-    return sendCliSuccess(reply, role);
+  app.get('/api/cli/studio/roles/:roleRef', async (request, reply) => {
+    const { caller } = await authorize(request, true);
+    const rawRef = decodeURIComponent(String((request.params as { roleRef: string }).roleRef));
+    const role = await resolveRoleRef(catalog, rawRef, caller, chat.service);
+    let resolvedExecution: unknown = null;
+    try {
+      const resolved = await catalog.service.resolveExecution({
+        roleRef: { roleId: role.roleId, revision: role.revision }
+      });
+      resolvedExecution = {
+        runtimeConfig: resolved.runtimeConfig,
+        runtimeId: resolved.runtimeId,
+        settings: resolved.settings,
+        runnable: resolved.runnable,
+        missing: resolved.missing,
+        fieldSources: resolved.fieldSources
+      };
+    } catch {
+      resolvedExecution = null;
+    }
+    return sendCliSuccess(reply, { ...role, resolvedExecution });
   });
 
-  app.post('/api/cli/studio/roles/:roleId/update', async (request, reply) => {
+  app.post('/api/cli/studio/roles', async (request, reply) => {
     await authorize(request, false);
-    const roleId = requiredUuid((request.params as { roleId: string }).roleId, 'roleId');
     const body = asObject(request.body);
-    if (typeof body.expectedRevision !== 'number' || !Number.isInteger(body.expectedRevision)) {
-      throw new CliHttpError(400, 'invalid_request', "'expectedRevision' must be an integer.");
+    const name = typeof body.name === 'string' ? body.name.trim() : '';
+    if (name === '') {
+      throw new CliHttpError(400, 'invalid_request', "'name' is required.");
     }
-    const draft: {
-      name?: string;
-      description?: string;
-      instructions?: string;
-      runtimeConfigId?: string | null;
-    } = {};
+    const model = parseModelSelection(body.model);
+    if (model === null) {
+      throw new CliHttpError(400, 'invalid_request', "'model' cannot be null on role create.");
+    }
+    const thinking =
+      typeof body.thinking === 'string' && body.thinking.trim() !== ''
+        ? { variant: body.thinking.trim() }
+        : undefined;
+    if (body.permissionMode !== undefined && !isExecutionPermissionMode(body.permissionMode)) {
+      throw new CliHttpError(400, 'invalid_request', 'Invalid permissionMode.');
+    }
+
+    let runtimeConfigId: string | undefined;
+    if (typeof body.runtime === 'string' && body.runtime.trim() !== '') {
+      const rawRuntime = body.runtime.trim();
+      if (UUID_PATTERN.test(rawRuntime)) {
+        try {
+          const rc = await catalog.service.getRuntimeConfig({ runtimeConfigId: rawRuntime });
+          runtimeConfigId = rc.runtimeConfigId;
+        } catch {
+          const installations = await runtime.installations.list();
+          const inst = installations.find((item) => item.runtimeId === rawRuntime);
+          if (inst === undefined) {
+            throw new CliHttpError(404, 'runtime_not_found', `Runtime or RuntimeConfig '${rawRuntime}' was not found.`);
+          }
+          const configs = await catalog.service.listRuntimeConfigs({ includeArchived: false });
+          const matched = configs.find((c) => c.runtimeId === inst.runtimeId);
+          if (matched !== undefined) {
+            runtimeConfigId = matched.runtimeConfigId;
+          } else {
+            const createdRc = await catalog.service.createRuntimeConfig({
+              name: `${inst.kind}-default`,
+              runtimeId: inst.runtimeId,
+              ...(model === undefined ? {} : { model }),
+              ...(thinking === undefined ? {} : { thinking })
+            });
+            runtimeConfigId = createdRc.runtimeConfigId;
+          }
+        }
+      } else {
+        const lowerKind = rawRuntime.toLowerCase();
+        const installations = await runtime.installations.list();
+        const matchedInstall = installations.find(
+          (item) => item.kind.toLowerCase() === lowerKind
+        );
+        if (matchedInstall === undefined) {
+          throw new CliHttpError(
+            404,
+            'runtime_not_found',
+            `No registered installation matched runtime brand '${rawRuntime}'.`
+          );
+        }
+        const configs = await catalog.service.listRuntimeConfigs({ includeArchived: false });
+        const matchedRc = configs.find((c) => c.runtimeId === matchedInstall.runtimeId);
+        if (matchedRc !== undefined) {
+          runtimeConfigId = matchedRc.runtimeConfigId;
+        } else {
+          const createdRc = await catalog.service.createRuntimeConfig({
+            name: `${matchedInstall.kind}-${randomUUID().slice(0, 6)}`,
+            runtimeId: matchedInstall.runtimeId,
+            ...(model === undefined ? {} : { model }),
+            ...(thinking === undefined ? {} : { thinking })
+          });
+          runtimeConfigId = createdRc.runtimeConfigId;
+        }
+      }
+    }
+
+    const created = await catalog.service.createRole({
+      name,
+      ...(typeof body.description === 'string' ? { description: body.description } : {}),
+      ...(typeof body.instructions === 'string' ? { instructions: body.instructions } : {}),
+      ...(runtimeConfigId === undefined ? {} : { runtimeConfigId }),
+      ...(model === undefined ? {} : { model }),
+      ...(thinking === undefined ? {} : { thinking }),
+      ...(body.permissionMode === undefined
+        ? {}
+        : { permissionMode: body.permissionMode as ExecutionPermissionMode })
+    });
+    uiEvents.publish({ type: 'catalog.changed', resource: 'roles', resourceId: created.roleId });
+    return sendCliSuccess(reply, created, 201);
+  });
+
+  app.post('/api/cli/studio/roles/:roleRef/update', async (request, reply) => {
+    const { caller } = await authorize(request, false);
+    const rawRef = decodeURIComponent(String((request.params as { roleRef: string }).roleRef));
+    const currentRole = await resolveRoleRef(catalog, rawRef, caller, chat.service);
+    const body = asObject(request.body);
+    const expectedRevision =
+      body.expectedRevision === undefined ? currentRole.revision : Number(body.expectedRevision);
+    if (!Number.isInteger(expectedRevision) || expectedRevision < 1) {
+      throw new CliHttpError(400, 'invalid_request', "'expectedRevision' must be a positive integer.");
+    }
+
+    const draft: Record<string, unknown> = {};
     if (typeof body.name === 'string') draft.name = body.name;
     if (typeof body.description === 'string') draft.description = body.description;
     if (typeof body.instructions === 'string') draft.instructions = body.instructions;
+    if (body.model !== undefined) draft.model = parseModelSelection(body.model);
+    if (body.thinking !== undefined) {
+      draft.thinking =
+        body.thinking === null || body.thinking === 'null'
+          ? null
+          : typeof body.thinking === 'string'
+            ? { variant: body.thinking.trim() }
+            : body.thinking;
+    }
+    if (body.permissionMode !== undefined) {
+      if (body.permissionMode === null || body.permissionMode === 'null') {
+        draft.permissionMode = null;
+      } else if (isExecutionPermissionMode(body.permissionMode)) {
+        draft.permissionMode = body.permissionMode;
+      } else {
+        throw new CliHttpError(400, 'invalid_request', 'Invalid permissionMode.');
+      }
+    }
     if (body.runtimeConfigId === null) {
       draft.runtimeConfigId = null;
     } else if (body.runtimeConfigId !== undefined) {
       draft.runtimeConfigId = requiredUuid(body.runtimeConfigId, 'runtimeConfigId');
     }
-    const updated = await catalog.service.updateRole(roleId, body.expectedRevision, draft as RoleDraft);
-    uiEvents.publish({ type: 'catalog.changed', resource: 'roles', resourceId: roleId });
+    const updated = await catalog.service.updateRole(
+      currentRole.roleId,
+      expectedRevision,
+      draft as RoleDraft
+    );
+    uiEvents.publish({ type: 'catalog.changed', resource: 'roles', resourceId: currentRole.roleId });
     return sendCliSuccess(reply, updated);
   });
 
-  app.post('/api/cli/studio/roles/:roleId/runtime-config', async (request, reply) => {
-    await authorize(request, false);
-    const roleId = requiredUuid((request.params as { roleId: string }).roleId, 'roleId');
+  app.post('/api/cli/studio/roles/:roleRef/runtime-config', async (request, reply) => {
+    const { caller } = await authorize(request, false);
+    const rawRef = decodeURIComponent(String((request.params as { roleRef: string }).roleRef));
+    const currentRole = await resolveRoleRef(catalog, rawRef, caller, chat.service);
     const body = asObject(request.body);
     if (typeof body.expectedRevision !== 'number' || !Number.isInteger(body.expectedRevision)) {
       throw new CliHttpError(400, 'invalid_request', "'expectedRevision' must be an integer.");
@@ -831,11 +1535,136 @@ export function registerCliRoutes(
       body.runtimeConfigId === null
         ? null
         : requiredUuid(body.runtimeConfigId, 'runtimeConfigId');
-    const updated = await catalog.service.updateRole(roleId, body.expectedRevision, {
+    const updated = await catalog.service.updateRole(currentRole.roleId, body.expectedRevision, {
       runtimeConfigId
     });
-    uiEvents.publish({ type: 'catalog.changed', resource: 'roles', resourceId: roleId });
+    uiEvents.publish({ type: 'catalog.changed', resource: 'roles', resourceId: currentRole.roleId });
     return sendCliSuccess(reply, updated);
+  });
+
+  app.get('/api/cli/studio/skills', async (request, reply) => {
+    await authorize(request, true);
+    const includeArchived = (request.query as { includeArchived?: string }).includeArchived === 'true';
+    const all = await catalog.service.listResources({ includeArchived });
+    return sendCliSuccess(
+      reply,
+      all.filter((res) => res.kind === 'skill')
+    );
+  });
+
+  app.get('/api/cli/studio/skills/:skillRef', async (request, reply) => {
+    await authorize(request, true);
+    const rawKey = decodeURIComponent(String((request.params as { skillRef: string }).skillRef));
+    const target = await resolveResourceRef(catalog, 'skill', rawKey);
+    const pkg = await catalog.service.readResourcePackage(
+      { resourceId: target.resourceId, revision: target.revision },
+      { actor: 'local-owner', action: 'manage' }
+    );
+    return sendCliSuccess(reply, { resource: target, package: pkg });
+  });
+
+  app.post('/api/cli/studio/skills', async (request, reply) => {
+    const { caller } = await authorize(request, false);
+    const body = asObject(request.body);
+    const displayName = typeof body.name === 'string' ? body.name.trim() : '';
+    const markdownBody = typeof body.body === 'string' ? body.body : '';
+    if (displayName === '') {
+      throw new CliHttpError(400, 'invalid_request', "'name' is required.");
+    }
+    if (markdownBody.trim() === '') {
+      throw new CliHttpError(400, 'invalid_request', "'body' must be non-empty Markdown.");
+    }
+    const description =
+      typeof body.description === 'string' && body.description.trim() !== ''
+        ? body.description.trim()
+        : displayName;
+    const slug =
+      typeof body.slug === 'string' && body.slug.trim() !== ''
+        ? body.slug.trim()
+        : parseSlugFromName(displayName);
+    if (!SKILL_SLUG_PATTERN.test(slug)) {
+      throw new CliHttpError(400, 'invalid_request', `Skill slug '${slug}' is invalid kebab-case.`);
+    }
+
+    let mountRole: RoleSummary | undefined;
+    if (typeof body.mount === 'string' && body.mount.trim() !== '') {
+      mountRole = await resolveRoleRef(catalog, body.mount.trim(), caller, chat.service);
+    }
+
+    const skillMd = [
+      '---',
+      `name: ${slug}`,
+      `description: ${JSON.stringify(description)}`,
+      '---',
+      '',
+      markdownBody.trimEnd(),
+      ''
+    ].join('\n');
+    const packageInput = {
+      format: 'sidera-skill-v1' as const,
+      files: [{ path: 'SKILL.md', encoding: 'utf8' as const, content: skillMd }]
+    };
+    validateSkillPackage(packageInput);
+
+    const created = await catalog.service.createResource({
+      kind: 'skill',
+      name: displayName,
+      description,
+      ownership: { kind: 'shared' },
+      configuration: { skillSlug: slug }
+    });
+    const saved = await catalog.service.saveResourcePackage(
+      created.resourceId,
+      created.revision,
+      { actor: 'local-owner', action: 'manage' },
+      packageInput
+    );
+    uiEvents.publish({ type: 'catalog.changed', resource: 'resources', resourceId: saved.resourceId });
+
+    let mountedRole: RoleSummary | undefined;
+    if (mountRole !== undefined) {
+      mountedRole = await mountResourceOnRole(catalog, saved, mountRole, uiEvents);
+    }
+    return sendCliSuccess(
+      reply,
+      mountedRole === undefined ? { resource: saved } : { resource: saved, role: mountedRole },
+      201
+    );
+  });
+
+  app.post('/api/cli/studio/skills/import', async (request, reply) => {
+    const { caller } = await authorize(request, false);
+    const body = asObject(request.body);
+    if (typeof body.directory !== 'string' || body.directory.trim() === '') {
+      throw new CliHttpError(400, 'invalid_request', "'directory' must be a non-empty string.");
+    }
+    const rawMount =
+      typeof body.mount === 'string'
+        ? body.mount.trim()
+        : typeof body.roleId === 'string'
+          ? body.roleId.trim()
+          : undefined;
+    const role = rawMount ? await resolveRoleRef(catalog, rawMount, caller, chat.service) : undefined;
+    const data = await injectInternalJson(app, 'POST', '/api/skills/import-directory', {
+      directory: body.directory.trim(),
+      ...(role === undefined ? {} : { roleId: role.roleId })
+    });
+    uiEvents.publish({ type: 'catalog.changed', resource: 'resources' });
+    return sendCliSuccess(reply, data);
+  });
+
+  app.post('/api/cli/studio/skills/mount', async (request, reply) => {
+    const { caller } = await authorize(request, false);
+    const body = asObject(request.body);
+    if (typeof body.skill !== 'string' || typeof body.role !== 'string') {
+      throw new CliHttpError(400, 'invalid_request', "'skill' and 'role' are required.");
+    }
+    const [skill, role] = await Promise.all([
+      resolveResourceRef(catalog, 'skill', body.skill),
+      resolveRoleRef(catalog, body.role, caller, chat.service)
+    ]);
+    const updatedRole = await mountResourceOnRole(catalog, skill, role, uiEvents);
+    return sendCliSuccess(reply, { skill, role: updatedRole });
   });
 
   app.get('/api/cli/studio/runtimes', async (request, reply) => {
@@ -893,10 +1722,7 @@ export function registerCliRoutes(
       mcpResources.map(async (res) => {
         try {
           const pkg = await catalog.service.readResourcePackage(
-            {
-              resourceId: res.resourceId,
-              revision: res.revision
-            },
+            { resourceId: res.resourceId, revision: res.revision },
             { actor: 'local-owner', action: 'manage' }
           );
           if ('definition' in pkg) {
@@ -919,18 +1745,104 @@ export function registerCliRoutes(
   app.post('/api/cli/studio/mcp/probe', async (request, reply) => {
     await authorize(request, false);
     const body = asObject(request.body);
-    const resourceId = requiredUuid(body.resourceId, 'resourceId');
+    const rawMcp =
+      typeof body.mcp === 'string'
+        ? body.mcp
+        : typeof body.resourceId === 'string'
+          ? body.resourceId
+          : '';
+    if (rawMcp.trim() === '') {
+      throw new CliHttpError(400, 'invalid_request', "'mcp' (or 'resourceId') is required.");
+    }
+    const mcp = await resolveResourceRef(catalog, 'mcp', rawMcp);
     const data = await injectInternalJson(app, 'POST', '/api/mcp/probe', {
-      resourceId,
+      resourceId: mcp.resourceId,
       ...(typeof body.timeoutMs === 'number' ? { timeoutMs: body.timeoutMs } : {})
     });
     return sendCliSuccess(reply, data);
   });
 
+  app.post('/api/cli/studio/mcp/mount', async (request, reply) => {
+    const { caller } = await authorize(request, false);
+    const body = asObject(request.body);
+    if (typeof body.mcp !== 'string' || typeof body.role !== 'string') {
+      throw new CliHttpError(400, 'invalid_request', "'mcp' and 'role' are required.");
+    }
+    const [mcp, role] = await Promise.all([
+      resolveResourceRef(catalog, 'mcp', body.mcp),
+      resolveRoleRef(catalog, body.role, caller, chat.service)
+    ]);
+    const updatedRole = await mountResourceOnRole(catalog, mcp, role, uiEvents);
+    return sendCliSuccess(reply, { mcp, role: updatedRole });
+  });
+
   app.get('/api/cli/studio/memory', async (request, reply) => {
     await authorize(request, true);
-    const data = await injectInternalJson(app, 'GET', '/api/memory-connections');
+    const includeArchived = (request.query as { includeArchived?: string }).includeArchived === 'true';
+    const qs = includeArchived ? '?includeArchived=true' : '';
+    const data = await injectInternalJson(app, 'GET', `/api/memory-connections${qs}`);
     return sendCliSuccess(reply, data);
+  });
+
+  app.get('/api/cli/studio/memory/:memoryRef/items', async (request, reply) => {
+    await authorize(request, true);
+    const rawRef = decodeURIComponent(String((request.params as { memoryRef: string }).memoryRef));
+    const mem = await resolveResourceRef(catalog, 'memory', rawRef);
+    const rawItems = await injectInternalJson(
+      app,
+      'GET',
+      `/api/memory-connections/${encodeURIComponent(mem.resourceId)}/items`
+    );
+    const queryText = (request.query as { query?: string }).query?.trim().toLowerCase();
+    if (!queryText) {
+      return sendCliSuccess(reply, { resource: mem, items: rawItems });
+    }
+    const record = typeof rawItems === 'object' && rawItems !== null ? (rawItems as Record<string, unknown>) : undefined;
+    const entities = Array.isArray(record?.entities) ? record.entities : Array.isArray(rawItems) ? rawItems : [];
+    const filtered = entities.filter((entry) => JSON.stringify(entry).toLowerCase().includes(queryText));
+    return sendCliSuccess(reply, {
+      resource: mem,
+      items: Array.isArray(rawItems) ? filtered : { ...(record ?? {}), entities: filtered }
+    });
+  });
+
+  app.post('/api/cli/studio/memory/:memoryRef/items', async (request, reply) => {
+    await authorize(request, false);
+    const rawRef = decodeURIComponent(String((request.params as { memoryRef: string }).memoryRef));
+    const mem = await resolveResourceRef(catalog, 'memory', rawRef);
+    const body = asObject(request.body);
+    const entityName = typeof body.entityName === 'string' ? body.entityName.trim() : '';
+    const observation = typeof body.observation === 'string' ? body.observation.trim() : '';
+    if (entityName === '' || observation === '') {
+      throw new CliHttpError(400, 'invalid_request', "'entityName' and 'observation' are required.");
+    }
+    const data = await injectInternalJson(
+      app,
+      'POST',
+      `/api/memory-connections/${encodeURIComponent(mem.resourceId)}/items`,
+      {
+        entityName,
+        ...(typeof body.entityType === 'string' && body.entityType.trim() !== ''
+          ? { entityType: body.entityType.trim() }
+          : {}),
+        observation
+      }
+    );
+    return sendCliSuccess(reply, data);
+  });
+
+  app.post('/api/cli/studio/memory/mount', async (request, reply) => {
+    const { caller } = await authorize(request, false);
+    const body = asObject(request.body);
+    if (typeof body.memory !== 'string' || typeof body.role !== 'string') {
+      throw new CliHttpError(400, 'invalid_request', "'memory' and 'role' are required.");
+    }
+    const [mem, role] = await Promise.all([
+      resolveResourceRef(catalog, 'memory', body.memory),
+      resolveRoleRef(catalog, body.role, caller, chat.service)
+    ]);
+    const updatedRole = await mountResourceOnRole(catalog, mem, role, uiEvents);
+    return sendCliSuccess(reply, { memory: mem, role: updatedRole });
   });
 
   // --- UI Navigation & Signals ---
@@ -940,11 +1852,15 @@ export function registerCliRoutes(
     const body = asObject(request.body);
     const chatId = requiredUuid(body.chatId, 'chatId');
     await auth.assertChatScope(caller, chatId);
-    const focus = typeof body.focus === 'boolean' ? body.focus : true;
+    const focus = body.focus === true;
+    if (!focus) {
+      uiEvents.publish({ type: 'chats.changed', chatId, reason: 'ui.open_chat' });
+      return sendCliSuccess(reply, { chatId, focus: false });
+    }
     const record = await chat.service.appendUiCommand(chatId, { action: 'focus_chat' });
-    uiEvents.publish({ type: 'ui.open_chat', chatId, focus });
+    uiEvents.publish({ type: 'ui.open_chat', chatId, focus: true });
     uiEvents.publish({ type: 'chats.changed', chatId, reason: 'ui.open_chat' });
-    return sendCliSuccess(reply, { chatId, focus, record });
+    return sendCliSuccess(reply, { chatId, focus: true, record });
   });
 
   app.post('/api/cli/ui/mark-unread', async (request, reply) => {
@@ -960,40 +1876,98 @@ export function registerCliRoutes(
     const { caller } = await authorize(request, true);
     const body = asObject(request.body);
     const chatId = requiredUuid(body.chatId, 'chatId');
-    const summary = await auth.assertChatScope(caller, chatId);
+    await auth.assertChatScope(caller, chatId);
     if (typeof body.path !== 'string' || body.path.trim() === '') {
       throw new CliHttpError(400, 'invalid_request', "'path' must be a non-empty string.");
     }
-    const workspaceDir = summary.directory ?? defaultWorkspaceDirectory;
-    const resolvedPath = safeResolveWorkspaceFile(workspaceDir, body.path, false);
+    const lineStart = body.lineStart;
+    const lineEnd = body.lineEnd;
+    if (lineStart !== undefined && (!Number.isInteger(lineStart) || (lineStart as number) < 1)) {
+      throw new CliHttpError(400, 'invalid_request', "'lineStart' must be a positive integer.");
+    }
+    if (
+      lineEnd !== undefined &&
+      (!Number.isInteger(lineEnd) ||
+        lineStart === undefined ||
+        (lineEnd as number) < (lineStart as number))
+    ) {
+      throw new CliHttpError(400, 'invalid_request', "'lineEnd' must be an integer >= lineStart.");
+    }
+
+    let resolvedPath: string;
+    try {
+      const preview = await inspectWorkspaceFilePreview(
+        chat.service,
+        chatId,
+        body.path.trim(),
+        authorizedRootsNow()
+      );
+      resolvedPath = preview.path;
+    } catch (error) {
+      if (error instanceof WorkspaceInspectorError) {
+        throw new CliHttpError(error.status, error.code, error.message);
+      }
+      throw error;
+    }
+
     const record = await chat.service.appendUiCommand(chatId, {
       action: 'open_file',
-      path: resolvedPath
+      path: resolvedPath,
+      ...(typeof lineStart === 'number' ? { lineStart } : {}),
+      ...(typeof lineEnd === 'number' ? { lineEnd } : {})
     });
     uiEvents.publish({ type: 'chats.changed', chatId, reason: 'ui.open_file' });
-    return sendCliSuccess(reply, { chatId, path: resolvedPath, record });
+    return sendCliSuccess(reply, {
+      chatId,
+      path: resolvedPath,
+      ...(typeof lineStart === 'number' ? { lineStart } : {}),
+      ...(typeof lineEnd === 'number' ? { lineEnd } : {}),
+      record
+    });
   });
 
   app.post('/api/cli/ui/open-diff', async (request, reply) => {
     const { caller } = await authorize(request, true);
     const body = asObject(request.body);
     const chatId = requiredUuid(body.chatId, 'chatId');
-    const summary = await auth.assertChatScope(caller, chatId);
+    await auth.assertChatScope(caller, chatId);
     let resolvedPath: string | undefined;
     if (body.path !== undefined) {
       if (typeof body.path !== 'string' || body.path.trim() === '') {
         throw new CliHttpError(400, 'invalid_request', "'path' must be a non-empty string.");
       }
-      const workspaceDir = summary.directory ?? defaultWorkspaceDirectory;
-      resolvedPath = safeResolveWorkspaceFile(workspaceDir, body.path, true);
+      try {
+        const diff = await inspectWorkspaceFileDiff(
+          chat.service,
+          chatId,
+          body.path.trim(),
+          authorizedRootsNow()
+        );
+        resolvedPath = diff.path;
+      } catch (error) {
+        if (error instanceof WorkspaceInspectorError) {
+          throw new CliHttpError(error.status, error.code, error.message);
+        }
+        throw error;
+      }
+    }
+    if (
+      body.source !== undefined &&
+      body.source !== 'working-tree' &&
+      body.source !== 'turn'
+    ) {
+      throw new CliHttpError(400, 'invalid_request', "'source' must be 'working-tree' or 'turn'.");
     }
     if (body.layout !== undefined && body.layout !== 'unified' && body.layout !== 'split') {
       throw new CliHttpError(400, 'invalid_request', "'layout' must be 'unified' or 'split'.");
     }
     const executionId = optionalUuid(body.executionId, 'executionId');
+    const source =
+      body.source === 'turn' || body.source === 'working-tree' ? body.source : undefined;
     const record = await chat.service.appendUiCommand(chatId, {
       action: 'open_diff',
       ...(resolvedPath === undefined ? {} : { path: resolvedPath }),
+      ...(source === undefined ? {} : { source }),
       ...(body.layout === undefined ? {} : { layout: body.layout }),
       ...(executionId === undefined ? {} : { executionId })
     });
@@ -1001,6 +1975,7 @@ export function registerCliRoutes(
     return sendCliSuccess(reply, {
       chatId,
       ...(resolvedPath === undefined ? {} : { path: resolvedPath }),
+      ...(source === undefined ? {} : { source }),
       ...(body.layout === undefined ? {} : { layout: body.layout }),
       ...(executionId === undefined ? {} : { executionId }),
       record

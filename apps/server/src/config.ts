@@ -148,11 +148,18 @@ export function resolveWebDistDir(): string {
   return fileURLToPath(new URL('../../web/dist', import.meta.url));
 }
 
+export interface ResolveServerConfigOverrides {
+  readonly host?: string;
+  readonly port?: number;
+  readonly dataDir?: string;
+}
+
 export function resolveServerConfig(
   env: NodeJS.ProcessEnv = process.env,
-  options: ResolveDataDirOptions = {}
+  options: ResolveDataDirOptions = {},
+  overrides: ResolveServerConfigOverrides = {}
 ): ServerConfig {
-  const rawHost = env.SIDERA_HOST?.trim() || DEFAULT_HOST;
+  const rawHost = overrides.host?.trim() || env.SIDERA_HOST?.trim() || DEFAULT_HOST;
   const host = stripBrackets(rawHost);
   if (!isLoopbackHost(host)) {
     throw new SideraConfigError(
@@ -160,11 +167,17 @@ export function resolveServerConfig(
     );
   }
   const rawPort = env.SIDERA_PORT?.trim();
-  const port = rawPort === undefined || rawPort === '' ? DEFAULT_PORT : Number(rawPort);
+  const port =
+    overrides.port !== undefined
+      ? overrides.port
+      : rawPort === undefined || rawPort === ''
+        ? DEFAULT_PORT
+        : Number(rawPort);
 
-  if (!Number.isInteger(port) || port < 1 || port > 65_535) {
+  const minPort = overrides.port !== undefined ? 0 : 1;
+  if (!Number.isInteger(port) || port < minPort || port > 65_535) {
     throw new SideraConfigError(
-      `SIDERA_PORT must be an integer between 1 and 65535, received '${rawPort}'.`
+      `SIDERA_PORT must be an integer between ${minPort} and 65535, received '${overrides.port ?? rawPort}'.`
     );
   }
 
@@ -181,8 +194,13 @@ export function resolveServerConfig(
     );
   }
 
+  const dataDir =
+    overrides.dataDir !== undefined && overrides.dataDir.trim() !== ''
+      ? path.resolve(overrides.dataDir.trim())
+      : resolveDataDir(env, options);
+
   return {
-    dataDir: resolveDataDir(env, options),
+    dataDir,
     host,
     port,
     webDistDir,

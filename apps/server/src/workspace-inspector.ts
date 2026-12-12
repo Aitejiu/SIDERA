@@ -120,6 +120,15 @@ export interface ChatWorkspaceTreeResult {
   readonly truncated: boolean;
 }
 
+export interface ChatWorkspaceFileDiff {
+  readonly path: string;
+  readonly status: 'ready' | 'empty' | 'binary' | 'too_large' | 'unavailable';
+  readonly untracked: boolean;
+  readonly truncated: boolean;
+  readonly patch?: string;
+  readonly reasonCode?: string;
+}
+
 export class WorkspaceInspectorError extends Error {
   readonly status: number;
   readonly code: string;
@@ -3137,6 +3146,461 @@ function handleResolveTargetWithRelative(payload, targetRelativePath) {
   }
 }
 
+function handleFileDiff(payload) {
+  const rootPin = resolveAndPinWorkspaceRootWithAuthorization(
+    payload.directory,
+    payload.authorizedRoots
+  );
+  if (!rootPin.ok) {
+    throw new WorkerInspectorError(409, rootPin.reasonCode, rootPin.message);
+  }
+  if (payload.authorizedRoots.hasExplicitProjectRoots && !rootPin.projectContextAuthorized) {
+    throw new WorkerInspectorError(
+      403,
+      'project_not_authorized',
+      'Chat workspace directory is outside authorized roots.'
+    );
+  }
+
+  const targetRelativePath = String(payload.relativePath || '');
+  const segs = targetRelativePath.split('/');
+  if (
+    targetRelativePath === '' ||
+    targetRelativePath.startsWith('/') ||
+    targetRelativePath.includes(String.fromCharCode(0)) ||
+    targetRelativePath.includes(path.win32.sep) ||
+    segs.some((seg) => seg === '' || seg === '.' || seg === '..')
+  ) {
+    throw new WorkerInspectorError(
+      400,
+      'workspace_path_invalid',
+      "'path' must be a valid non-empty relative POSIX path within the workspace."
+    );
+  }
+  if (segs.some((seg) => seg.toLowerCase() === '.git')) {
+    throw new WorkerInspectorError(
+      400,
+      'workspace_path_invalid',
+      'Git internal directories cannot be inspected.'
+    );
+  }
+
+  const gitInternalDirs = readGitInternalDirsFailClosed();
+  const parentSegs = segs.slice(0, -1);
+  const leafName = segs[segs.length - 1];
+  let cursorPath = rootPin.canonicalRoot;
+  let allParentsPresent = true;
+  for (const segment of parentSegs) {
+    const step = stepIntoDirectorySegmentNoFollow(segment);
+    if (!step.ok) {
+      if (step.reason === 'missing') {
+        allParentsPresent = false;
+        break;
+      }
+      if (step.reason === 'symlink' || step.reason === 'identity_changed') {
+        throw new WorkerInspectorError(
+          403,
+          'workspace_symlink_refused',
+          'Symbolic links cannot be traversed or opened in workspace access.'
+        );
+      }
+      throw new WorkerInspectorError(400, 'workspace_path_invalid', 'Parent segment is not a directory.');
+    }
+    cursorPath = path.join(cursorPath, segment);
+    const cwdReal = fs.realpathSync('.');
+    if (
+      cwdReal !== cursorPath ||
+      !isWithinDirectory(rootPin.canonicalRoot, cwdReal) ||
+      hasCaseInsensitiveGitSegment(rootPin.canonicalRoot, cwdReal) ||
+      isInsideAnyDirectory(cwdReal, gitInternalDirs)
+    ) {
+      throw new WorkerInspectorError(
+        403,
+        'workspace_symlink_refused',
+        'Target resolves outside the chat workspace.'
+      );
+    }
+  }
+
+  let leafOnDisk = false;
+  if (allParentsPresent) {
+    try {
+      const leafLstat = fs.lstatSync(leafName);
+      if (leafLstat.isSymbolicLink()) {
+        throw new WorkerInspectorError(
+          403,
+          'workspace_symlink_refused',
+          'Symbolic links cannot be accessed inside the chat workspace.'
+        );
+      }
+      if (leafLstat.isDirectory()) {
+        throw new WorkerInspectorError(
+          400,
+          'workspace_not_a_file',
+          'Diff target must be a regular file, not a directory.'
+        );
+      }
+      if (!leafLstat.isFile()) {
+        throw new WorkerInspectorError(
+          403,
+          'workspace_unsupported_file_type',
+          'Only regular files can be diffed.'
+        );
+      }
+      leafOnDisk = true;
+    } catch (error) {
+      if (error instanceof WorkerInspectorError) throw error;
+      if (errorCode(error) !== 'ENOENT') {
+        throw new WorkerInspectorError(400, 'workspace_path_invalid', 'Unable to inspect the target workspace path.');
+      }
+    }
+  }
+
+  const repin = pinDirectCanonicalDirectory(rootPin.canonicalRoot, rootPin.rootStat, undefined);
+  if (!repin.ok) {
+    throw new WorkerInspectorError(403, 'workspace_symlink_refused', 'Workspace root identity changed.');
+  }
+
+  const toplevelProbe = readSingleGitPathSync('--show-toplevel');
+  const gitDirProbe = readSingleGitPathSync('--git-dir');
+  const gitCommonDirProbe = readSingleGitPathSync('--git-common-dir');
+  if (!toplevelProbe.ok || !gitDirProbe.ok || !gitCommonDirProbe.ok) {
+    if (!leafOnDisk) {
+      throw new WorkerInspectorError(404, 'workspace_path_not_found', 'Target path does not exist inside the chat workspace.');
+    }
+    return {
+      path: targetRelativePath,
+      status: 'unavailable',
+      untracked: false,
+      truncated: false,
+      reasonCode: 'not_git_repo'
+    };
+  }
+
+  let realWorktreeRoot;
+  let realGitDir;
+  let realGitCommonDir;
+  try {
+    realWorktreeRoot = fs.realpathSync(toplevelProbe.raw);
+    realGitDir = fs.realpathSync(gitDirProbe.raw);
+    realGitCommonDir = fs.realpathSync(gitCommonDirProbe.raw);
+  } catch {
+    return {
+      path: targetRelativePath,
+      status: 'unavailable',
+      untracked: false,
+      truncated: false,
+      reasonCode: 'git_status_failed'
+    };
+  }
+
+  if (!isWithinDirectory(realWorktreeRoot, rootPin.canonicalRoot)) {
+    return {
+      path: targetRelativePath,
+      status: 'unavailable',
+      untracked: false,
+      truncated: false,
+      reasonCode: 'outside_git_worktree'
+    };
+  }
+
+  if (!isGitFsmonitorBooleanSupported()) {
+    return {
+      path: targetRelativePath,
+      status: 'unavailable',
+      untracked: false,
+      truncated: false,
+      reasonCode: 'git_diff_failed'
+    };
+  }
+
+  const repoConfigPath = path.join(realGitCommonDir, 'config');
+  if (isNonSymlinkRegularFile(repoConfigPath) !== true) {
+    return {
+      path: targetRelativePath,
+      status: 'unavailable',
+      untracked: false,
+      truncated: false,
+      reasonCode: 'git_diff_failed'
+    };
+  }
+
+  const configRes = runGitSync(['config', '--file', repoConfigPath, '--no-includes', '--list', '-z']);
+  if (!configRes.ok) {
+    return {
+      path: targetRelativePath,
+      status: 'unavailable',
+      untracked: false,
+      truncated: false,
+      reasonCode: 'git_diff_failed'
+    };
+  }
+
+  const headInfo = readLightweightHeadInfo();
+  const builtConfig = buildSafeGitConfigAndUpstream(configRes.stdout, headInfo.branch);
+  if (builtConfig === null) {
+    return {
+      path: targetRelativePath,
+      status: 'unavailable',
+      untracked: false,
+      truncated: false,
+      reasonCode: 'git_diff_failed'
+    };
+  }
+
+  let prepared = null;
+  try {
+    prepared = prepareSafeGitDir(
+      realGitDir,
+      realGitCommonDir,
+      builtConfig.configText,
+      payload.scratchDir
+    );
+    if (prepared === null) {
+      return {
+        path: targetRelativePath,
+        status: 'unavailable',
+        untracked: false,
+        truncated: false,
+        reasonCode: 'git_diff_failed'
+      };
+    }
+
+    const workTreeForGit = path.relative(rootPin.canonicalRoot, realWorktreeRoot) || '.';
+    const gitEnv = {
+      GIT_DIR: prepared.safeGitDir,
+      GIT_WORK_TREE: workTreeForGit,
+      GIT_INDEX_FILE: prepared.indexFilePath,
+      GIT_OBJECT_DIRECTORY: prepared.objectDirectory
+    };
+
+    const absTarget = path.join(rootPin.canonicalRoot, ...segs);
+    const relFromWorktree = path.relative(realWorktreeRoot, absTarget);
+    const pathInWorktree =
+      path.sep === '/' ? relFromWorktree : relFromWorktree.split(path.sep).join('/');
+    if (
+      pathInWorktree === '' ||
+      pathInWorktree === '..' ||
+      pathInWorktree.startsWith('../') ||
+      path.isAbsolute(pathInWorktree)
+    ) {
+      throw new WorkerInspectorError(
+        400,
+        'workspace_path_invalid',
+        'Target path escapes Git worktree.'
+      );
+    }
+
+    const hasHead = runGitSync(['rev-parse', '--verify', '--quiet', 'HEAD'], gitEnv).ok;
+    const isTracked = runGitSync(
+      [...SAFE_FSMONITOR_STATUS_ARGS, 'ls-files', '--error-unmatch', '--', pathInWorktree],
+      gitEnv
+    ).ok;
+    const inHead =
+      !isTracked &&
+      hasHead &&
+      runGitSync(['cat-file', '-e', 'HEAD:' + pathInWorktree], gitEnv).ok;
+
+    if (isTracked || inHead) {
+      const diffArgs = [
+        ...SAFE_FSMONITOR_STATUS_ARGS,
+        'diff',
+        '--no-ext-diff',
+        '--no-color',
+        ...(hasHead ? ['HEAD'] : []),
+        '--',
+        pathInWorktree
+      ];
+      const diffRes = runGitSync(diffArgs, gitEnv);
+      if (!diffRes.ok) {
+        return {
+          path: targetRelativePath,
+          status: diffRes.reason === 'overflow' ? 'too_large' : 'unavailable',
+          untracked: false,
+          truncated: diffRes.reason === 'overflow',
+          reasonCode: diffRes.reason === 'overflow' ? 'diff_too_large' : 'git_diff_failed'
+        };
+      }
+      const patchText = diffRes.stdout;
+      if (Buffer.byteLength(patchText, 'utf8') > ${MAX_TEXT_PREVIEW_BYTES}) {
+        return {
+          path: targetRelativePath,
+          status: 'too_large',
+          untracked: false,
+          truncated: true,
+          reasonCode: 'diff_too_large'
+        };
+      }
+      if (
+        (!patchText.includes('@@ ') && /^Binary files .+ differ$/m.test(patchText)) ||
+        (!patchText.includes('@@ ') && patchText.includes('GIT binary patch'))
+      ) {
+        return {
+          path: targetRelativePath,
+          status: 'binary',
+          untracked: false,
+          truncated: false,
+          reasonCode: 'binary_file'
+        };
+      }
+      if (patchText.trim() === '') {
+        return {
+          path: targetRelativePath,
+          status: 'empty',
+          untracked: false,
+          truncated: false
+        };
+      }
+      return {
+        path: targetRelativePath,
+        status: 'ready',
+        untracked: false,
+        truncated: false,
+        patch: patchText
+      };
+    }
+
+    if (!leafOnDisk) {
+      throw new WorkerInspectorError(
+        404,
+        'workspace_path_not_found',
+        'Target path does not exist inside the chat workspace.'
+      );
+    }
+
+    const walked = pinAndWalkAuthorizedTargetSegments(
+      payload.directory,
+      payload.authorizedRoots,
+      targetRelativePath,
+      { rejectGit: true }
+    );
+    const parentStatBefore = fs.statSync('.');
+    const fileLstat = fs.lstatSync(walked.leafName);
+    if (fileLstat.isSymbolicLink() || !fileLstat.isFile()) {
+      throw new WorkerInspectorError(
+        403,
+        fileLstat.isSymbolicLink() ? 'workspace_symlink_refused' : 'workspace_unsupported_file_type',
+        'Untracked file must be a regular non-symlink file.'
+      );
+    }
+    let fd;
+    try {
+      fd = fs.openSync(walked.leafName, fileOpenNoFollowReadFlags());
+      const fdStat = fs.fstatSync(fd);
+      if (!fdStat.isFile() || !sameFileIdentity(fdStat, fileLstat)) {
+        throw new WorkerInspectorError(
+          403,
+          'workspace_symlink_refused',
+          'Target file identity changed before opening.'
+        );
+      }
+      if (fdStat.size > ${MAX_TEXT_PREVIEW_BYTES}) {
+        return {
+          path: targetRelativePath,
+          status: 'too_large',
+          untracked: true,
+          truncated: true,
+          reasonCode: 'diff_too_large'
+        };
+      }
+      const rawBuffer = Buffer.allocUnsafe(fdStat.size);
+      let offset = 0;
+      while (offset < fdStat.size) {
+        const bytesRead = fs.readSync(fd, rawBuffer, offset, fdStat.size - offset, offset);
+        if (bytesRead === 0) break;
+        offset += bytesRead;
+      }
+      const bounded = offset === rawBuffer.length ? rawBuffer : rawBuffer.subarray(0, offset);
+      if (bounded.includes(0)) {
+        return {
+          path: targetRelativePath,
+          status: 'binary',
+          untracked: true,
+          truncated: false,
+          reasonCode: 'binary_file'
+        };
+      }
+      let content;
+      try {
+        content = strictUtf8Decoder.decode(bounded);
+      } catch {
+        return {
+          path: targetRelativePath,
+          status: 'binary',
+          untracked: true,
+          truncated: false,
+          reasonCode: 'binary_file'
+        };
+      }
+      const parentStatAfter = fs.statSync('.');
+      const fileLstatAfter = fs.lstatSync(walked.leafName);
+      const rootValidity = verifyWorkspaceRootIdentity(
+        payload.directory,
+        walked.rootPin.canonicalRoot,
+        walked.rootPin.rootStat,
+        walked.rootPin.matchedRoot
+      );
+      if (
+        rootValidity !== 'ok' ||
+        !sameFileIdentity(parentStatAfter, parentStatBefore) ||
+        fileLstatAfter.isSymbolicLink() ||
+        !fileLstatAfter.isFile() ||
+        !sameFileIdentity(fileLstatAfter, fdStat)
+      ) {
+        throw new WorkerInspectorError(
+          403,
+          'workspace_symlink_refused',
+          'Workspace file identity changed during diff.'
+        );
+      }
+
+      const normalized = content.replace(/\\r\\n/g, '\\n');
+      let patch;
+      if (normalized === '') {
+        patch = [
+          'diff --git a/' + targetRelativePath + ' b/' + targetRelativePath,
+          'new file mode 100644',
+          '--- /dev/null',
+          '+++ b/' + targetRelativePath,
+          ''
+        ].join('\\n');
+      } else {
+        const hasTrailingNewline = normalized.endsWith('\\n');
+        const rawLines = normalized.split('\\n');
+        const lines = hasTrailingNewline ? rawLines.slice(0, -1) : rawLines;
+        patch = [
+          'diff --git a/' + targetRelativePath + ' b/' + targetRelativePath,
+          'new file mode 100644',
+          '--- /dev/null',
+          '+++ b/' + targetRelativePath,
+          '@@ -0,0 +1,' + lines.length + ' @@',
+          ...lines.map((line) => '+' + line),
+          ...(hasTrailingNewline ? [] : ['\\\\ No newline at end of file'])
+        ].join('\\n') + '\\n';
+      }
+      return {
+        path: targetRelativePath,
+        status: 'ready',
+        untracked: true,
+        truncated: false,
+        patch
+      };
+    } finally {
+      if (fd !== undefined) {
+        try {
+          fs.closeSync(fd);
+        } catch {}
+      }
+    }
+  } finally {
+    if (prepared !== null) {
+      try {
+        fs.rmSync(prepared.safeGitDir, { recursive: true, force: true });
+      } catch {}
+    }
+  }
+}
+
 function handleResolveTarget(payload) {
   try {
     return handleResolveTargetWithRelative(payload, payload.relativePath);
@@ -3163,11 +3627,13 @@ try {
       ? handleSummary(payload)
       : payload.mode === 'file-preview'
         ? handleFilePreview(payload)
-        : payload.mode === 'browse'
-          ? handleBrowse(payload)
-          : payload.mode === 'resolve-target'
-            ? handleResolveTarget(payload)
-            : handleTree(payload);
+        : payload.mode === 'file-diff'
+          ? handleFileDiff(payload)
+          : payload.mode === 'browse'
+            ? handleBrowse(payload)
+            : payload.mode === 'resolve-target'
+              ? handleResolveTarget(payload)
+              : handleTree(payload);
   process.stdout.write(JSON.stringify({ ok: true, data }));
 } catch (error) {
   if (error instanceof WorkerInspectorError) {
@@ -3214,6 +3680,14 @@ interface WorkerFilePreviewPayload {
   readonly mode: 'file-preview';
   readonly directory: string;
   readonly relativePath: string;
+  readonly authorizedRoots: WorkspaceAuthorizedRoots;
+}
+
+interface WorkerFileDiffPayload {
+  readonly mode: 'file-diff';
+  readonly directory: string;
+  readonly relativePath: string;
+  readonly scratchDir: string;
   readonly authorizedRoots: WorkspaceAuthorizedRoots;
 }
 
@@ -3295,6 +3769,7 @@ async function runPinnedInspectorWorker<T>(
     | WorkerSummaryPayload
     | WorkerTreePayload
     | WorkerFilePreviewPayload
+    | WorkerFileDiffPayload
     | WorkerBrowsePayload
     | WorkerResolveTargetPayload
 ): Promise<T> {
@@ -3970,4 +4445,38 @@ export async function inspectWorkspaceFilePreview(
     };
   }
   return workerRes;
+}
+
+/**
+ * Controlled read-only unified diff of a modified, staged, deleted, or untracked
+ * file inside an authorized chat workspace Git repository.
+ */
+export async function inspectWorkspaceFileDiff(
+  chat: ChatWorkspaceServicePort,
+  chatId: string,
+  relativePath: string,
+  authorizedRoots: WorkspaceAuthorizedRoots
+): Promise<ChatWorkspaceFileDiff> {
+  const summary = await chat.read(chatId);
+  if (summary.directory === undefined) {
+    throw new WorkspaceInspectorError(
+      409,
+      'workspace_no_directory',
+      'This chat does not have an associated workspace directory.'
+    );
+  }
+  const safeRelative = validateSafeRelativeTargetPath(relativePath);
+  const scratchDir = realpathSync(await mkdtemp(path.join(os.tmpdir(), 'cwux-diff-')));
+  await chmod(scratchDir, 0o700);
+  try {
+    return await runPinnedInspectorWorker<ChatWorkspaceFileDiff>({
+      mode: 'file-diff',
+      directory: summary.directory,
+      relativePath: safeRelative,
+      scratchDir,
+      authorizedRoots
+    });
+  } finally {
+    await rm(scratchDir, { recursive: true, force: true }).catch(() => undefined);
+  }
 }

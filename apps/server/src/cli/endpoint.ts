@@ -12,27 +12,37 @@ import {
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { isLoopbackHost } from '../config.js';
+
 export interface RuntimeEndpointMetadata {
+  readonly service: string;
+  readonly version: string;
   readonly pid: number;
+  readonly host: string;
+  readonly port: number;
+  readonly url: string;
   readonly baseUrl: string;
-  readonly localCliToken: string;
+  readonly dataDir: string;
   readonly startedAt: string;
+  readonly localCliToken: string;
   readonly workspaceRoot?: string;
   readonly cliBinDir: string;
   readonly serverEntrypoint: string;
 }
 
 export interface RuntimeEndpointWriteOptions {
+  readonly service?: string;
+  readonly version?: string;
   readonly dataDir: string;
   readonly pid: number;
+  readonly host?: string;
+  readonly port?: number;
   readonly baseUrl: string;
   readonly localCliToken: string;
   readonly startedAt: string;
   readonly workspaceRoot?: string;
   readonly serverEntrypoint?: string;
 }
-
-const LOOPBACK_HOSTNAMES = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
 
 export function runtimeEndpointPath(dataDir: string): string {
   return path.join(path.resolve(dataDir), 'runtime-endpoint.json');
@@ -56,7 +66,7 @@ export function isLoopbackHttpUrl(raw: string): boolean {
   if (parsed.protocol !== 'http:') return false;
   if (parsed.username !== '' || parsed.password !== '') return false;
   if (parsed.port === '') return false;
-  return LOOPBACK_HOSTNAMES.has(parsed.hostname.toLowerCase());
+  return isLoopbackHost(parsed.hostname);
 }
 
 export function quotePosixShell(value: string): string {
@@ -146,10 +156,16 @@ export function writeRuntimeEndpointArtifacts(options: RuntimeEndpointWriteOptio
     throw new Error(`Refusing non-loopback runtime baseUrl: ${options.baseUrl}`);
   }
   const dataDir = ensureSecureDirectory(options.dataDir, 0o700, 'dataDir');
-  const cliBinDir = ensureSecureDirectory(cliBinDirPath(dataDir), 0o755, 'cli-bin');
+  const cliBinDir = ensureSecureDirectory(cliBinDirPath(dataDir), 0o700, 'cli-bin');
   const wrapperPath = cliWrapperPath(dataDir);
   const endpointPath = runtimeEndpointPath(dataDir);
   const serverEntrypoint = options.serverEntrypoint ?? resolveServerEntrypoint();
+  const parsedUrl = new URL(options.baseUrl);
+  const rawHostname = parsedUrl.hostname.startsWith('[') && parsedUrl.hostname.endsWith(']')
+    ? parsedUrl.hostname.slice(1, -1)
+    : parsedUrl.hostname;
+  const host = options.host ?? rawHostname;
+  const port = options.port ?? Number(parsedUrl.port);
 
   const wrapperScript = [
     '#!/bin/sh',
@@ -159,10 +175,16 @@ export function writeRuntimeEndpointArtifacts(options: RuntimeEndpointWriteOptio
   writeAtomicSecureFile(wrapperPath, wrapperScript, 0o755, 'cli-bin/sidera');
 
   const metadata: RuntimeEndpointMetadata = {
+    service: options.service ?? 'sidera',
+    version: options.version ?? '0.1.0',
     pid: options.pid,
+    host,
+    port,
+    url: options.baseUrl,
     baseUrl: options.baseUrl,
-    localCliToken: options.localCliToken,
+    dataDir,
     startedAt: options.startedAt,
+    localCliToken: options.localCliToken,
     ...(options.workspaceRoot === undefined ? {} : { workspaceRoot: options.workspaceRoot }),
     cliBinDir,
     serverEntrypoint
@@ -192,12 +214,18 @@ export function readRuntimeEndpoint(dataDir: string): RuntimeEndpointMetadata | 
     const parsed = JSON.parse(raw) as unknown;
     if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return undefined;
     const record = parsed as Record<string, unknown>;
+    const rawUrl =
+      typeof record.url === 'string'
+        ? record.url
+        : typeof record.baseUrl === 'string'
+          ? record.baseUrl
+          : undefined;
     if (
       typeof record.pid !== 'number' ||
       !Number.isInteger(record.pid) ||
       record.pid <= 0 ||
-      typeof record.baseUrl !== 'string' ||
-      !isLoopbackHttpUrl(record.baseUrl) ||
+      rawUrl === undefined ||
+      !isLoopbackHttpUrl(rawUrl) ||
       typeof record.localCliToken !== 'string' ||
       record.localCliToken.trim() === '' ||
       typeof record.startedAt !== 'string' ||
@@ -206,11 +234,26 @@ export function readRuntimeEndpoint(dataDir: string): RuntimeEndpointMetadata | 
     ) {
       return undefined;
     }
+    const parsedUrl = new URL(rawUrl);
+    const derivedHost = parsedUrl.hostname.startsWith('[') && parsedUrl.hostname.endsWith(']')
+      ? parsedUrl.hostname.slice(1, -1)
+      : parsedUrl.hostname;
+    const host = typeof record.host === 'string' && record.host !== '' ? record.host : derivedHost;
+    const port =
+      typeof record.port === 'number' && Number.isInteger(record.port) && record.port > 0
+        ? record.port
+        : Number(parsedUrl.port);
     return {
+      service: typeof record.service === 'string' && record.service !== '' ? record.service : 'sidera',
+      version: typeof record.version === 'string' && record.version !== '' ? record.version : '0.1.0',
       pid: record.pid,
-      baseUrl: record.baseUrl,
-      localCliToken: record.localCliToken,
+      host,
+      port,
+      url: rawUrl,
+      baseUrl: typeof record.baseUrl === 'string' ? record.baseUrl : rawUrl,
+      dataDir: typeof record.dataDir === 'string' && record.dataDir !== '' ? record.dataDir : resolvedDataDir,
       startedAt: record.startedAt,
+      localCliToken: record.localCliToken,
       ...(typeof record.workspaceRoot === 'string'
         ? { workspaceRoot: record.workspaceRoot }
         : {}),

@@ -10,6 +10,7 @@ import { UnifiedDiffView, type DiffViewLayout } from './UnifiedDiffView.js';
 import type {
   ChatTurnSnapshot,
   ChatWorkspaceChangedFile,
+  ChatWorkspaceFileDiff,
   ChatWorkspaceSummary,
   ChatWorkspaceTextPreview
 } from './types.js';
@@ -24,6 +25,7 @@ export interface WorkspaceDiffReviewPaneProps {
   readonly onSelectTurnReview?: (request: TurnDiffReviewRequest) => void;
   readonly workspaceDirectoryChanged?: boolean;
   readonly onClearTurnReview: () => void;
+  readonly requestedLayout?: { readonly layout: DiffViewLayout; readonly seq: number } | null;
 }
 
 type TurnSnapState =
@@ -38,6 +40,12 @@ type LivePreviewState =
   | { readonly kind: 'ready'; readonly path: string; readonly preview: ChatWorkspaceTextPreview }
   | { readonly kind: 'error'; readonly path: string; readonly message: string };
 
+type LiveFileDiffState =
+  | { readonly kind: 'idle' }
+  | { readonly kind: 'loading'; readonly path: string }
+  | { readonly kind: 'ready'; readonly path: string; readonly diff: ChatWorkspaceFileDiff }
+  | { readonly kind: 'error'; readonly path: string; readonly message: string };
+
 export function WorkspaceDiffReviewPane({
   chatId,
   chatDirectory,
@@ -47,13 +55,21 @@ export function WorkspaceDiffReviewPane({
   latestTurnReview = null,
   onSelectTurnReview,
   workspaceDirectoryChanged,
-  onClearTurnReview
+  onClearTurnReview,
+  requestedLayout = null
 }: WorkspaceDiffReviewPaneProps) {
   const [layout, setLayout] = useState<DiffViewLayout>('unified');
   const [selectedPath, setSelectedPath] = useState<string>('');
   const [turnSnapState, setTurnSnapState] = useState<TurnSnapState>({ kind: 'idle' });
   const [livePreview, setLivePreview] = useState<LivePreviewState>({ kind: 'idle' });
+  const [liveFileDiff, setLiveFileDiff] = useState<LiveFileDiffState>({ kind: 'idle' });
   const [copied, setCopied] = useState(false);
+
+  useEffect(() => {
+    if (requestedLayout !== null) {
+      setLayout(requestedLayout.layout);
+    }
+  }, [requestedLayout]);
 
   const ownerRef = useRef(chatId);
   ownerRef.current = chatId;
@@ -107,28 +123,54 @@ export function WorkspaceDiffReviewPane({
 
   useEffect(() => {
     if (turnReview !== null || activeGitFile === undefined) {
+      setLiveFileDiff({ kind: 'idle' });
       setLivePreview({ kind: 'idle' });
       return;
     }
-    if (activeGitFile.status === 'deleted' || isPreviewableImagePath(activeGitFile.path)) {
+    if (isPreviewableImagePath(activeGitFile.path)) {
+      setLiveFileDiff({ kind: 'idle' });
       setLivePreview({ kind: 'idle' });
       return;
     }
     const controller = new AbortController();
     const targetPath = activeGitFile.path;
-    setLivePreview({ kind: 'loading', path: targetPath });
+    setLiveFileDiff({ kind: 'loading', path: targetPath });
+    setLivePreview({ kind: 'idle' });
+
     chatApi
-      .getChatWorkspaceFilePreviewText(chatId, targetPath, controller.signal)
-      .then((preview) => {
+      .getChatWorkspaceFileDiff(chatId, targetPath, controller.signal)
+      .then((diff) => {
         if (controller.signal.aborted || ownerRef.current !== chatId) return;
-        setLivePreview({ kind: 'ready', path: targetPath, preview });
+        setLiveFileDiff({ kind: 'ready', path: targetPath, diff });
+        if (
+          activeGitFile.status !== 'deleted' &&
+          diff.status !== 'ready' &&
+          diff.status !== 'binary' &&
+          diff.status !== 'too_large'
+        ) {
+          setLivePreview({ kind: 'loading', path: targetPath });
+          chatApi
+            .getChatWorkspaceFilePreviewText(chatId, targetPath, controller.signal)
+            .then((preview) => {
+              if (controller.signal.aborted || ownerRef.current !== chatId) return;
+              setLivePreview({ kind: 'ready', path: targetPath, preview });
+            })
+            .catch((error: unknown) => {
+              if (controller.signal.aborted || ownerRef.current !== chatId) return;
+              setLivePreview({
+                kind: 'error',
+                path: targetPath,
+                message: error instanceof Error ? error.message : '无法读取文件预览。'
+              });
+            });
+        }
       })
       .catch((error: unknown) => {
         if (controller.signal.aborted || ownerRef.current !== chatId) return;
-        setLivePreview({
+        setLiveFileDiff({
           kind: 'error',
           path: targetPath,
-          message: error instanceof Error ? error.message : '无法读取文件预览。'
+          message: error instanceof Error ? error.message : '无法读取工作区文件差异。'
         });
       });
     return () => controller.abort();
@@ -191,13 +233,25 @@ export function WorkspaceDiffReviewPane({
     turnReview !== null ? selectedTurnFile?.file : activeGitFile?.path;
   const activeStatus =
     turnReview !== null ? selectedTurnFile?.status : activeGitFile?.status;
-  const activePatch = selectedTurnFile?.patch;
+  const workingTreePatch =
+    turnReview === null &&
+    liveFileDiff.kind === 'ready' &&
+    liveFileDiff.path === activePath &&
+    liveFileDiff.diff.status === 'ready' &&
+    typeof liveFileDiff.diff.patch === 'string' &&
+    liveFileDiff.diff.patch.trim() !== ''
+      ? liveFileDiff.diff.patch
+      : undefined;
+
+  const activePatch = turnReview !== null ? selectedTurnFile?.patch : workingTreePatch;
   const copySource =
     turnReview !== null
-      ? activePatch
-      : livePreview.kind === 'ready' && livePreview.path === activePath
-        ? livePreview.preview.content
-        : undefined;
+      ? selectedTurnFile?.patch
+      : workingTreePatch !== undefined
+        ? workingTreePatch
+        : livePreview.kind === 'ready' && livePreview.path === activePath
+          ? livePreview.preview.content
+          : undefined;
   const jumpLine = firstChangedNewLine(activePatch);
 
   return (
@@ -278,7 +332,7 @@ export function WorkspaceDiffReviewPane({
             />
 
             <div className="diff-review-pane__controls">
-              {turnReview !== null ? (
+              {turnReview !== null || activeGitFile !== undefined ? (
                 <div className="diff-review-pane__mode" role="group" aria-label="对比视图格式">
                   <button
                     type="button"
@@ -389,11 +443,7 @@ export function WorkspaceDiffReviewPane({
                 ) : null}
               </>
             ) : activeGitFile !== undefined ? (
-              activeGitFile.status === 'deleted' ? (
-                <p className="workspace-drawer__empty">
-                  <code>{activeGitFile.path}</code> 已从工作区删除。
-                </p>
-              ) : isPreviewableImagePath(activeGitFile.path) ? (
+              isPreviewableImagePath(activeGitFile.path) ? (
                 <div className="diff-review-pane__image-preview">
                   <img
                     src={chatWorkspaceFilePreviewUrl(chatId, activeGitFile.path)}
@@ -401,6 +451,28 @@ export function WorkspaceDiffReviewPane({
                     loading="lazy"
                   />
                 </div>
+              ) : workingTreePatch !== undefined ? (
+                <UnifiedDiffView
+                  patch={workingTreePatch}
+                  layout={layout}
+                  filePath={activeGitFile.path}
+                />
+              ) : liveFileDiff.kind === 'loading' ? (
+                <p className="workspace-drawer__status">正在计算工作区文件差异…</p>
+              ) : liveFileDiff.kind === 'ready' && liveFileDiff.diff.status === 'binary' ? (
+                <p className="workspace-drawer__empty">
+                  该文件为二进制或非 UTF-8 文件，暂不支持文本 Diff 对比。
+                </p>
+              ) : liveFileDiff.kind === 'ready' && liveFileDiff.diff.status === 'too_large' ? (
+                <p className="workspace-drawer__empty">
+                  文件或差异补丁超过 256 KiB 对比上限，请在本地编辑器查看。
+                </p>
+              ) : activeGitFile.status === 'deleted' ? (
+                <p className="workspace-drawer__empty">
+                  <code>{activeGitFile.path}</code> 已从工作区删除。
+                </p>
+              ) : liveFileDiff.kind === 'error' && livePreview.kind !== 'ready' ? (
+                <p className="workspace-drawer__status">{liveFileDiff.message}</p>
               ) : livePreview.kind === 'loading' ? (
                 <p className="workspace-drawer__status">正在读取只读文件内容…</p>
               ) : livePreview.kind === 'error' ? (

@@ -1,4 +1,11 @@
-import { findCommandSpec, GLOBAL_FLAGS, renderHelpText } from './specs.js';
+import {
+  buildCommandLookup,
+  CLI_COMMAND_SPECS,
+  GLOBAL_FLAGS,
+  renderHelpText,
+  type CliCommandSpec,
+  type CliFlagSpec
+} from './specs.js';
 
 export interface CliGlobalOptions {
   readonly json: boolean;
@@ -12,7 +19,13 @@ export interface CliGlobalOptions {
 export type ParsedCliAction =
   | { readonly kind: 'help'; readonly topic?: string; readonly global: CliGlobalOptions }
   | { readonly kind: 'version'; readonly global: CliGlobalOptions }
-  | { readonly kind: 'command'; readonly command: string; readonly positionals: readonly string[]; readonly flags: Readonly<Record<string, string | boolean>>; readonly global: CliGlobalOptions };
+  | {
+      readonly kind: 'command';
+      readonly command: string;
+      readonly positionals: readonly string[];
+      readonly flags: Readonly<Record<string, string | boolean>>;
+      readonly global: CliGlobalOptions;
+    };
 
 export interface CliParseFailure {
   readonly kind: 'error';
@@ -26,181 +39,122 @@ export interface CliParseFailure {
 
 export type ParsedCliOutcome = ParsedCliAction | CliParseFailure;
 
-const VALUE_FLAGS_BY_COMMAND: Readonly<Record<string, ReadonlySet<string>>> = {
-  'status': new Set([]),
-  'whoami': new Set([]),
-  'agent-context': new Set([]),
-  'skills list': new Set([]),
-  'skills show': new Set([]),
-  'skills import': new Set(['--dir', '--role']),
-  'skills guides': new Set(['--topic']),
-  'chat list': new Set([]),
-  'chat get': new Set([]),
-  'chat records': new Set(['--after-seq', '--limit']),
-  'chat diff': new Set(['--execution-id']),
-  'chat create': new Set(['--role', '--title', '--dir', '--parent-chat', '--permission-mode']),
-  'chat send': new Set(['--text', '--input-id']),
-  'chat wait': new Set(['--timeout']),
-  'chat interrupt': new Set([]),
-  'chat resume': new Set([]),
-  'chat rename': new Set(['--title', '--expected-revision']),
-  'chat archive': new Set(['--expected-revision']),
-  'chat set-pinned': new Set(['--pinned']),
-  'chat update-settings': new Set(['--model', '--thinking', '--permission-mode', '--expected-revision']),
-  'chat update-todos': new Set(['--items']),
-  'chat note': new Set(['--text', '--status']),
-  'studio roles list': new Set([]),
-  'studio roles show': new Set([]),
-  'studio roles update': new Set(['--expected-revision', '--name', '--description', '--instructions', '--runtime-config-id']),
-  'studio roles set-runtime-config': new Set(['--runtime-config-id', '--expected-revision']),
-  'studio runtimes list': new Set([]),
-  'studio runtimes models': new Set([]),
-  'studio runtimes status': new Set([]),
-  'studio resources list': new Set([]),
-  'studio mcp list': new Set([]),
-  'studio mcp probe': new Set(['--mcp-id', '--timeout']),
-  'studio memory list': new Set([]),
-  'ui open-chat': new Set(['--focus']),
-  'ui mark-unread': new Set([]),
-  'ui open-file': new Set(['--path']),
-  'ui open-diff': new Set(['--path', '--layout', '--execution-id'])
-};
+function indexFlagSpecs(specs: readonly CliFlagSpec[]): ReadonlyMap<string, CliFlagSpec> {
+  const map = new Map<string, CliFlagSpec>();
+  for (const spec of specs) {
+    map.set(spec.name, spec);
+    for (const alias of spec.aliases ?? []) {
+      map.set(alias, spec);
+    }
+  }
+  return map;
+}
 
-const BOOLEAN_FLAGS_BY_COMMAND: Readonly<Record<string, ReadonlySet<string>>> = {
-  'skills list': new Set(['--include-archived']),
-  'chat list': new Set(['--include-archived']),
-  'studio roles list': new Set(['--include-archived']),
-  'studio resources list': new Set(['--include-archived']),
-  'studio mcp list': new Set(['--include-archived'])
-};
-
-const GLOBAL_VALUE_FLAGS = new Set(['--data-dir', '--base-url', '--chat']);
-const GLOBAL_BOOL_FLAGS = new Set(['--json', '--help', '-h', '--version']);
-
-const THREE_TOKEN_COMMANDS = new Set([
-  'studio roles list',
-  'studio roles show',
-  'studio roles update',
-  'studio roles set-runtime-config',
-  'studio runtimes list',
-  'studio runtimes models',
-  'studio runtimes status',
-  'studio resources list',
-  'studio mcp list',
-  'studio mcp probe',
-  'studio memory list'
-]);
-
-const TWO_TOKEN_COMMANDS = new Set([
-  'skills list',
-  'skills show',
-  'skills import',
-  'skills guides',
-  'chat list',
-  'chat get',
-  'chat records',
-  'chat diff',
-  'chat create',
-  'chat send',
-  'chat wait',
-  'chat interrupt',
-  'chat resume',
-  'chat rename',
-  'chat archive',
-  'chat set-pinned',
-  'chat update-settings',
-  'chat update-todos',
-  'chat note',
-  'ui open-chat',
-  'ui mark-unread',
-  'ui open-file',
-  'ui open-diff'
-]);
-
-const ONE_TOKEN_COMMANDS = new Set(['status', 'whoami', 'agent-context']);
+const GLOBAL_FLAG_MAP = indexFlagSpecs(GLOBAL_FLAGS);
+const COMMAND_LOOKUP = buildCommandLookup();
+const MAX_COMMAND_TOKENS = Math.max(
+  1,
+  ...CLI_COMMAND_SPECS.flatMap((s) => [s.command, ...(s.aliases ?? [])]).map(
+    (name) => name.split(' ').length
+  )
+);
 
 export function isServerModeInvocation(argv: readonly string[]): boolean {
   if (argv.length === 0) return true;
   return argv[0] === 'serve';
 }
 
-function validFlagListFor(command?: string): readonly string[] {
+function validFlagListFor(spec?: CliCommandSpec): readonly string[] {
   const globalNames = GLOBAL_FLAGS.map((flag) => flag.name);
-  if (command === undefined) return globalNames;
-  const spec = findCommandSpec(command);
   if (spec === undefined) return globalNames;
   return [...spec.flags.map((flag) => flag.name), ...globalNames];
 }
 
+function consumeBooleanValue(
+  flagName: string,
+  inlineValue: string | undefined,
+  argv: readonly string[],
+  indexRef: { value: number }
+): { readonly ok: true; readonly value: boolean } | { readonly ok: false; readonly message: string } {
+  if (inlineValue !== undefined) {
+    if (inlineValue === 'true') return { ok: true, value: true };
+    if (inlineValue === 'false') return { ok: true, value: false };
+    return {
+      ok: false,
+      message: `Boolean flag '${flagName}' does not accept '${inlineValue}'.`
+    };
+  }
+  const next = argv[indexRef.value + 1];
+  if (next === 'true' || next === 'false') {
+    indexRef.value += 1;
+    return { ok: true, value: next === 'true' };
+  }
+  return { ok: true, value: true };
+}
+
 export function parseCliArgs(argv: readonly string[]): ParsedCliOutcome {
-  let json = argv.includes('--json');
+  let json = false;
   let help = false;
   let version = false;
   let dataDir: string | undefined;
   let baseUrl: string | undefined;
   let chatId: string | undefined;
 
-  const bareTokens: string[] = [];
-  const rawFlagPairs: { readonly name: string; readonly explicitValue?: string }[] = [];
-
+  const cleanLeading: string[] = [];
   for (let i = 0; i < argv.length; i += 1) {
     const token = argv[i]!;
-    if (token === '--') {
-      bareTokens.push(...argv.slice(i + 1));
-      break;
-    }
-    if (!token.startsWith('-') || token === '-') {
-      bareTokens.push(token);
-      continue;
-    }
+    if (token === '--') break;
+    if (token.startsWith('-') && token !== '-') {
+      const eqIdx = token.indexOf('=');
+      const rawFlag = eqIdx >= 0 ? token.slice(0, eqIdx) : token;
+      const inlineValue = eqIdx >= 0 ? token.slice(eqIdx + 1) : undefined;
+      const globalSpec = GLOBAL_FLAG_MAP.get(rawFlag);
+      if (globalSpec === undefined) break;
 
-    const eqIdx = token.indexOf('=');
-    const flagName = eqIdx >= 0 ? token.slice(0, eqIdx) : token;
-    const inlineValue = eqIdx >= 0 ? token.slice(eqIdx + 1) : undefined;
+      if (globalSpec.type === 'boolean') {
+        const ref = { value: i };
+        const parsedBool = consumeBooleanValue(globalSpec.name, inlineValue, argv, ref);
+        i = ref.value;
+        if (!parsedBool.ok) {
+          return {
+            kind: 'error',
+            code: 'cli_usage_error',
+            message: parsedBool.message,
+            validFlags: validFlagListFor(),
+            usage: 'sidera <command> [options]',
+            json: json || rawFlag === '--json'
+          };
+        }
+        if (globalSpec.name === '--json') json = parsedBool.value;
+        else if (globalSpec.name === '--help') help = parsedBool.value;
+        else if (globalSpec.name === '--version') version = parsedBool.value;
+        continue;
+      }
 
-    if (flagName === '--json') {
-      json = true;
-      continue;
-    }
-    if (flagName === '--help' || flagName === '-h') {
-      help = true;
-      continue;
-    }
-    if (flagName === '--version') {
-      version = true;
-      continue;
-    }
-    if (GLOBAL_VALUE_FLAGS.has(flagName)) {
-      const value = inlineValue ?? argv[++i];
-      if (value === undefined || value.startsWith('--')) {
+      const val = inlineValue ?? argv[++i];
+      if (val === undefined || val.startsWith('--')) {
         return {
           kind: 'error',
           code: 'cli_usage_error',
-          message: `Flag '${flagName}' requires a value.`,
+          message: `Flag '${rawFlag}' requires a value.`,
           validFlags: validFlagListFor(),
           usage: 'sidera <command> [options]',
-          json
+          json: json || argv.includes('--json')
         };
       }
-      if (flagName === '--data-dir') dataDir = value;
-      else if (flagName === '--base-url') baseUrl = value;
-      else if (flagName === '--chat') chatId = value;
+      if (globalSpec.name === '--data-dir') dataDir = val;
+      else if (globalSpec.name === '--url') baseUrl = val;
+      else if (globalSpec.name === '--chat') chatId = val;
       continue;
     }
-
-    rawFlagPairs.push({
-      name: flagName,
-      ...(inlineValue === undefined ? {} : { explicitValue: inlineValue }),
-      ...(inlineValue === undefined && i + 1 < argv.length && !argv[i + 1]!.startsWith('--')
-        ? { nextIndex: i + 1 }
-        : {})
-    } as { readonly name: string; readonly explicitValue?: string });
-    // Note: command-specific parsing below resolves whether non-inline next tokens belong to value vs bool flags.
+    cleanLeading.push(token);
   }
 
-  // Re-scan cleanly once command is identified if mixed positionals/flags are present.
-  const global: CliGlobalOptions = {
-    json,
+  // Also detect trailing --json so parse errors format as JSON when requested.
+  const jsonRequested = json || argv.includes('--json');
+
+  const partialGlobal: CliGlobalOptions = {
+    json: jsonRequested,
     help,
     version,
     ...(dataDir === undefined ? {} : { dataDir }),
@@ -208,58 +162,40 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliOutcome {
     ...(chatId === undefined ? {} : { chatId })
   };
 
-  if (version && bareTokens.length === 0) {
-    return { kind: 'version', global };
-  }
-
-  // Extract leading non-flag command tokens cleanly before validating command-specific flags.
-  const cleanLeading: string[] = [];
-  for (let i = 0; i < argv.length; i += 1) {
-    const token = argv[i]!;
-    if (token === '--') break;
-    if (token.startsWith('-')) {
-      const flagName = token.includes('=') ? token.slice(0, token.indexOf('=')) : token;
-      if (GLOBAL_BOOL_FLAGS.has(flagName)) continue;
-      if (GLOBAL_VALUE_FLAGS.has(flagName)) {
-        if (!token.includes('=')) i += 1;
-        continue;
-      }
-      break;
-    }
-    cleanLeading.push(token);
+  if (version && cleanLeading.length === 0) {
+    return { kind: 'version', global: partialGlobal };
   }
 
   if (cleanLeading[0] === 'help') {
     return {
       kind: 'help',
       ...(cleanLeading.length > 1 ? { topic: cleanLeading.slice(1).join(' ') } : {}),
-      global
+      global: partialGlobal
     };
   }
 
-  let command: string | undefined;
+  let matchedSpec: CliCommandSpec | undefined;
   let consumedTokens = 0;
-  if (cleanLeading.length >= 3 && THREE_TOKEN_COMMANDS.has(cleanLeading.slice(0, 3).join(' '))) {
-    command = cleanLeading.slice(0, 3).join(' ');
-    consumedTokens = 3;
-  } else if (cleanLeading.length >= 2 && TWO_TOKEN_COMMANDS.has(cleanLeading.slice(0, 2).join(' '))) {
-    command = cleanLeading.slice(0, 2).join(' ');
-    consumedTokens = 2;
-  } else if (cleanLeading.length >= 1 && ONE_TOKEN_COMMANDS.has(cleanLeading[0]!)) {
-    command = cleanLeading[0]!;
-    consumedTokens = 1;
+  for (let len = Math.min(MAX_COMMAND_TOKENS, cleanLeading.length); len >= 1; len -= 1) {
+    const candidate = cleanLeading.slice(0, len).join(' ');
+    const spec = COMMAND_LOOKUP.get(candidate);
+    if (spec !== undefined) {
+      matchedSpec = spec;
+      consumedTokens = len;
+      break;
+    }
   }
 
-  if (help) {
-    const topic = command ?? (cleanLeading.length > 0 ? cleanLeading.join(' ') : undefined);
+  if (help || argv.includes('--help') || argv.includes('-h')) {
+    const topic = matchedSpec?.command ?? (cleanLeading.length > 0 ? cleanLeading.join(' ') : undefined);
     return {
       kind: 'help',
       ...(topic === undefined ? {} : { topic }),
-      global
+      global: { ...partialGlobal, help: true }
     };
   }
 
-  if (command === undefined) {
+  if (matchedSpec === undefined) {
     const unknownText = cleanLeading.join(' ') || '(empty)';
     return {
       kind: 'error',
@@ -267,14 +203,11 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliOutcome {
       message: `Unknown command '${unknownText}'. Run 'sidera --help' to inspect valid commands.`,
       validFlags: validFlagListFor(),
       usage: renderHelpText(),
-      json
+      json: jsonRequested
     };
   }
 
-  const allowedValueFlags = VALUE_FLAGS_BY_COMMAND[command] ?? new Set<string>();
-  const allowedBoolFlags = BOOLEAN_FLAGS_BY_COMMAND[command] ?? new Set<string>();
-  const spec = findCommandSpec(command);
-
+  const commandFlagMap = indexFlagSpecs(matchedSpec.flags);
   const flags: Record<string, string | boolean> = {};
   const positionals: string[] = [];
   let sawCommandTokens = 0;
@@ -288,59 +221,106 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliOutcome {
     }
     if (!afterDoubleDash && token.startsWith('-') && token !== '-') {
       const eqIdx = token.indexOf('=');
-      const flagName = eqIdx >= 0 ? token.slice(0, eqIdx) : token;
+      const rawFlag = eqIdx >= 0 ? token.slice(0, eqIdx) : token;
       const inlineValue = eqIdx >= 0 ? token.slice(eqIdx + 1) : undefined;
 
-      if (GLOBAL_BOOL_FLAGS.has(flagName)) continue;
-      if (GLOBAL_VALUE_FLAGS.has(flagName)) {
-        if (inlineValue === undefined) i += 1;
-        continue;
-      }
-      if (allowedBoolFlags.has(flagName)) {
-        if (inlineValue !== undefined) {
-          if (inlineValue !== 'true' && inlineValue !== 'false') {
+      const globalSpec = GLOBAL_FLAG_MAP.get(rawFlag);
+      if (globalSpec !== undefined) {
+        if (globalSpec.type === 'boolean') {
+          const ref = { value: i };
+          const parsedBool = consumeBooleanValue(globalSpec.name, inlineValue, argv, ref);
+          i = ref.value;
+          if (!parsedBool.ok) {
             return {
               kind: 'error',
               code: 'cli_usage_error',
-              message: `Boolean flag '${flagName}' does not accept '${inlineValue}'.`,
-              command,
-              validFlags: validFlagListFor(command),
-              usage: spec?.usage ?? command,
-              json
+              message: parsedBool.message,
+              command: matchedSpec.command,
+              validFlags: validFlagListFor(matchedSpec),
+              usage: matchedSpec.usage,
+              json: jsonRequested
             };
           }
-          flags[flagName] = inlineValue === 'true';
-        } else {
-          flags[flagName] = true;
+          if (globalSpec.name === '--json') json = parsedBool.value;
+          else if (globalSpec.name === '--help') help = parsedBool.value;
+          else if (globalSpec.name === '--version') version = parsedBool.value;
+          continue;
         }
-        continue;
-      }
-      if (allowedValueFlags.has(flagName)) {
-        const value = inlineValue ?? argv[++i];
-        if (value === undefined) {
+        const val = inlineValue ?? argv[++i];
+        if (val === undefined || val.startsWith('--')) {
           return {
             kind: 'error',
             code: 'cli_usage_error',
-            message: `Flag '${flagName}' requires a value.`,
-            command,
-            validFlags: validFlagListFor(command),
-            usage: spec?.usage ?? command,
-            json
+            message: `Flag '${rawFlag}' requires a value.`,
+            command: matchedSpec.command,
+            validFlags: validFlagListFor(matchedSpec),
+            usage: matchedSpec.usage,
+            json: jsonRequested
           };
         }
-        flags[flagName] = value;
+        if (globalSpec.name === '--data-dir') dataDir = val;
+        else if (globalSpec.name === '--url') baseUrl = val;
+        else if (globalSpec.name === '--chat') chatId = val;
         continue;
       }
 
-      return {
-        kind: 'error',
-        code: 'cli_usage_error',
-        message: `Unknown flag '${flagName}' for command '${command}'.`,
-        command,
-        validFlags: validFlagListFor(command),
-        usage: spec?.usage ?? command,
-        json
-      };
+      const cmdFlagSpec = commandFlagMap.get(rawFlag);
+      if (cmdFlagSpec === undefined) {
+        return {
+          kind: 'error',
+          code: 'cli_usage_error',
+          message: `Unknown flag '${rawFlag}' for command '${matchedSpec.command}'.`,
+          command: matchedSpec.command,
+          validFlags: validFlagListFor(matchedSpec),
+          usage: matchedSpec.usage,
+          json: jsonRequested
+        };
+      }
+
+      if (cmdFlagSpec.type === 'boolean') {
+        const ref = { value: i };
+        const parsedBool = consumeBooleanValue(cmdFlagSpec.name, inlineValue, argv, ref);
+        i = ref.value;
+        if (!parsedBool.ok) {
+          return {
+            kind: 'error',
+            code: 'cli_usage_error',
+            message: parsedBool.message,
+            command: matchedSpec.command,
+            validFlags: validFlagListFor(matchedSpec),
+            usage: matchedSpec.usage,
+            json: jsonRequested
+          };
+        }
+        flags[cmdFlagSpec.name] = parsedBool.value;
+        continue;
+      }
+
+      const value = inlineValue ?? argv[++i];
+      if (value === undefined) {
+        return {
+          kind: 'error',
+          code: 'cli_usage_error',
+          message: `Flag '${rawFlag}' requires a value.`,
+          command: matchedSpec.command,
+          validFlags: validFlagListFor(matchedSpec),
+          usage: matchedSpec.usage,
+          json: jsonRequested
+        };
+      }
+      if (cmdFlagSpec.enumValues !== undefined && !cmdFlagSpec.enumValues.includes(value)) {
+        return {
+          kind: 'error',
+          code: 'cli_usage_error',
+          message: `Flag '${rawFlag}' must be one of: ${cmdFlagSpec.enumValues.join(', ')}.`,
+          command: matchedSpec.command,
+          validFlags: validFlagListFor(matchedSpec),
+          usage: matchedSpec.usage,
+          json: jsonRequested
+        };
+      }
+      flags[cmdFlagSpec.name] = value;
+      continue;
     }
 
     if (sawCommandTokens < consumedTokens) {
@@ -350,31 +330,32 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliOutcome {
     positionals.push(token);
   }
 
-  if (rawFlagPairs.length === -1) {
-    // Unreachable guard avoided; rawFlagPairs above was exploratory only.
-  }
-
-  if (spec !== undefined) {
-    for (const flagSpec of spec.flags) {
-      if (flagSpec.required && flags[flagSpec.name] === undefined) {
-        return {
-          kind: 'error',
-          code: 'cli_usage_error',
-          message: `Missing required flag '${flagSpec.name}' for '${command}'.`,
-          command,
-          validFlags: validFlagListFor(command),
-          usage: spec.usage,
-          json
-        };
-      }
+  for (const flagSpec of matchedSpec.flags) {
+    if (flagSpec.required && flags[flagSpec.name] === undefined) {
+      return {
+        kind: 'error',
+        code: 'cli_usage_error',
+        message: `Missing required flag '${flagSpec.name}' for '${matchedSpec.command}'.`,
+        command: matchedSpec.command,
+        validFlags: validFlagListFor(matchedSpec),
+        usage: matchedSpec.usage,
+        json: jsonRequested
+      };
     }
   }
 
   return {
     kind: 'command',
-    command,
+    command: matchedSpec.command,
     positionals,
     flags,
-    global
+    global: {
+      json,
+      help,
+      version,
+      ...(dataDir === undefined ? {} : { dataDir }),
+      ...(baseUrl === undefined ? {} : { baseUrl }),
+      ...(chatId === undefined ? {} : { chatId })
+    }
   };
 }

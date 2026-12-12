@@ -19,6 +19,7 @@ import {
   browseWorkspaceDirectories,
   createWorkspaceAuthorizedRoots,
   inspectChatWorkspace,
+  inspectWorkspaceFileDiff,
   inspectWorkspaceFilePreview,
   readAuthorizedDirectoryTree,
   readChatWorkspaceTree,
@@ -498,6 +499,49 @@ export function registerChatWorkspaceRoutes(
           return reply.send(preview.content);
         }
         return { data: preview };
+      } catch (error) {
+        if (error instanceof WorkspaceInspectorError) {
+          return reply.code(error.status).send({
+            error: error.code,
+            message: error.message
+          });
+        }
+        throw error;
+      }
+    }
+  );
+
+  app.get(
+    '/api/chats/:chatId/workspace/file-diff',
+    { exposeHeadRoute: false },
+    async (request, reply) => {
+      const chatId = beginWorkspaceRequest(request, reply);
+      if (chatId === null) return;
+
+      const query = (request.query ?? {}) as Record<string, unknown>;
+      for (const key of Object.keys(query)) {
+        if (key !== 'path') {
+          return reply.code(400).send({
+            error: 'invalid_request',
+            message: `Query contains unknown parameter '${key}'.`
+          });
+        }
+      }
+      if (typeof query.path !== 'string' || query.path === '') {
+        return reply.code(400).send({
+          error: 'workspace_path_invalid',
+          message: "'path' query parameter is required."
+        });
+      }
+
+      try {
+        const diff = await inspectWorkspaceFileDiff(
+          chat.service,
+          chatId,
+          query.path,
+          authorizedRootsNow()
+        );
+        return { data: diff };
       } catch (error) {
         if (error instanceof WorkspaceInspectorError) {
           return reply.code(error.status).send({
