@@ -1,7 +1,6 @@
 import { useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent, type RefObject } from 'react';
 import { createPortal } from 'react-dom';
 import {
-  Bot,
   ChevronDown,
   Download,
   FileDiff,
@@ -26,10 +25,7 @@ import { isComposingKey } from '../../shared/ui/imeGuard.js';
 import { isTopOverlay, pushOverlay, removeOverlay } from '../../shared/ui/overlayStack.js';
 import { InlineTitleInput } from '../../shared/ui/InlineTitleInput.js';
 import { middleEllipsis } from '../../shared/ui/middleEllipsis.js';
-import { ActorAvatar } from '../roles/ActorAvatar.js';
-import { RuntimeBrandIcon } from '../runtimes/RuntimeBrandIcon.js';
 import type { WorkspaceDrawerTab } from './ChatWorkspaceDrawer.js';
-import { OpenInAppButton } from './OpenInAppButton.js';
 import { WorkspaceDirectoryPicker } from './WorkspaceDirectoryPicker.js';
 import {
   mergeRecentWorkspaces,
@@ -89,7 +85,7 @@ interface ContextMenuState {
 export interface ChatHeaderBarProps {
   readonly chat: ChatSummary;
   readonly role: RoleSummary | undefined;
-  readonly headerRuntime: RuntimeInstallation | undefined;
+  readonly headerRuntime?: RuntimeInstallation | undefined;
   readonly projectLabel: string;
   readonly chats?: readonly ChatSummary[];
   readonly workspaceByChatId?: Readonly<Record<string, ChatWorkspaceSummary>>;
@@ -141,7 +137,7 @@ export interface ChatHeaderBarProps {
 export function ChatHeaderBar({
   chat,
   role,
-  headerRuntime,
+  headerRuntime: _headerRuntime,
   projectLabel,
   chats,
   workspaceByChatId,
@@ -428,15 +424,6 @@ export function ChatHeaderBar({
             )}
           </button>
         ) : null}
-        <span className="chat-header__brand" aria-hidden="true">
-          {role?.avatar !== undefined && role.avatar.trim() !== '' ? (
-            <ActorAvatar name={role.name} avatar={role.avatar} size={16} />
-          ) : headerRuntime !== undefined ? (
-            <RuntimeBrandIcon kind={headerRuntime.kind} brand={headerRuntime.brand} size={16} />
-          ) : (
-            <Bot size={15} />
-          )}
-        </span>
         <div className="chat-header__breadcrumb">
           <span className="chat-header__project-group">
             <WorkspaceDirectoryPicker
@@ -577,10 +564,6 @@ export function ChatHeaderBar({
       </div>
 
       <div className="chat-header__actions">
-        {chat.directory !== undefined ? (
-          <OpenInAppButton chatId={chat.chatId} className="open-in-app--header" />
-        ) : null}
-
         {workspaceSummary?.isGitRepo && git !== null ? (
           <div
             className="chat-header__git"

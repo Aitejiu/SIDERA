@@ -196,11 +196,10 @@ describe('CHAT-POLISH-1 header contract', () => {
     expect(within(menu).queryByRole('menuitem', { name: '更换智能体' })).toBeNull();
     expect(within(menu).queryByRole('menuitem', { name: /置顶/ })).toBeNull();
 
-    expect(
-      await screen.findByRole('button', { name: '在 Cursor 打开' })
-    ).toBeVisible();
-    expect(document.querySelector('.lucide-code-2')).not.toBeNull();
-    expect(document.querySelector('.lucide-external-link')).toBeNull();
+    // WSF-02: top header bar removes redundant runtime brand icon and open-in-app button (relocated to workspace drawer)
+    expect(document.querySelector('.chat-header__brand')).toBeNull();
+    expect(document.querySelector('.open-in-app--header')).toBeNull();
+    expect(screen.queryByRole('button', { name: '在 Cursor 打开' })).toBeNull();
   });
 
   it('hides the duplicated workspace button while the right mini rail is visible', () => {

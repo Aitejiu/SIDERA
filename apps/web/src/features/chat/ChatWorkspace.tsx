@@ -67,7 +67,12 @@ import {
 import { ChatTrajectoryView } from './ChatTrajectoryView.js';
 import { ChatMarkdown } from './ChatMarkdown.js';
 import { extractTodoSummaryFromRecords } from './todoSummary.js';
-import type { WorkspaceFileTarget } from './MarkdownFileLink.js';
+import {
+  buildWorkspaceFileIndex,
+  hasPendingWorkspaceFileCandidate,
+  type WorkspaceFileIndex,
+  type WorkspaceFileTarget
+} from './MarkdownFileLink.js';
 import { AssistantSelectionToolbar } from './AssistantSelectionToolbar.js';
 import { TimelineMinimap } from './TimelineMinimap.js';
 import {
@@ -81,7 +86,6 @@ import {
   mergeRecentWorkspaces,
   readRecentWorkspaces
 } from './recentWorkspaces.js';
-import { OpenInAppButton } from './OpenInAppButton.js';
 import {
   TurnChangesCard,
   type TurnDiffReviewRequest
@@ -1631,6 +1635,7 @@ function ChatMessages({
   onForkTurn,
   onQuoteText,
   onOpenWorkspaceFile,
+  workspaceFileIndex,
   canRetryTurn,
   unreadTurnIndex,
   composerTextareaRef
@@ -1661,6 +1666,7 @@ function ChatMessages({
   readonly onForkTurn: (turnIndex: number) => void;
   readonly onQuoteText: (text: string) => void;
   readonly onOpenWorkspaceFile: (target: WorkspaceFileTarget) => void;
+  readonly workspaceFileIndex?: WorkspaceFileIndex;
   readonly canRetryTurn: boolean;
   readonly unreadTurnIndex: number | null;
   readonly composerTextareaRef: RefObject<HTMLTextAreaElement | null>;
@@ -2165,6 +2171,7 @@ function ChatMessages({
                         : { endedAtMs: Date.parse(turn.input.updatedAt) })}
                       autoExpandFailed
                       chatDirectory={chat.directory}
+                      fileIndex={workspaceFileIndex}
                       onOpenWorkspaceFile={onOpenWorkspaceFile}
                     />
                     {assistant.text ? (
@@ -2172,6 +2179,7 @@ function ChatMessages({
                         source={assistant.text}
                         chatId={chat.chatId}
                         chatDirectory={chat.directory}
+                        fileIndex={workspaceFileIndex}
                         onOpenWorkspaceFile={onOpenWorkspaceFile}
                       />
                     ) : assistant.isRunning ? (
@@ -3320,6 +3328,7 @@ function ChatWorkspaceSession({
   const mentionTreeStateRef = useRef(mentionTreeState);
   mentionTreeStateRef.current = mentionTreeState;
   const [mentionLoading, setMentionLoading] = useState(false);
+  const [mentionCrawledSucceededKey, setMentionCrawledSucceededKey] = useState<string | null>(null);
   const mentionSeqRef = useRef(0);
   const mentionAbortRef = useRef<{
     readonly ctxKey: string;
@@ -3346,6 +3355,7 @@ function ChatWorkspaceSession({
     if (mentionCrawledContextRef.current !== mentionContextKey) {
       mentionCrawledContextRef.current = null;
     }
+    setMentionCrawledSucceededKey((prev) => (prev === mentionContextKey ? prev : null));
     setMentionTreeState((prev) =>
       prev.contextKey === mentionContextKey
         ? prev
@@ -3404,12 +3414,15 @@ function ChatWorkspaceSession({
         mentionTreeStateRef.current.contextKey === ctxKey
           ? mentionTreeStateRef.current.map
           : EMPTY_MENTION_TREE_MAP;
+      let rootFetchSucceeded = currentTreeMap.has('');
       await collectWorkspaceMentionTree({
         fetchTree: async (dirPath, signal) => {
           const result = await chatApi.getChatWorkspaceTree(targetChatId, dirPath, signal);
-          return result.chatId === targetChatId && result.status === 'ready'
-            ? result.entries
-            : [];
+          if (result.chatId === targetChatId && result.status === 'ready') {
+            if (dirPath === '') rootFetchSucceeded = true;
+            return result.entries;
+          }
+          return [];
         },
         signal: controller.signal,
         ...(currentTreeMap.size === 0 ? {} : { existing: currentTreeMap }),
@@ -3430,6 +3443,9 @@ function ChatWorkspaceSession({
         ctxKey === mentionContextLatestRef.current
       ) {
         mentionCrawledContextRef.current = ctxKey;
+        if (rootFetchSucceeded) {
+          setMentionCrawledSucceededKey(ctxKey);
+        }
       }
     } catch {
       // Fail silently on mention pre-index, and mark this context cycle attempted so
@@ -3468,8 +3484,55 @@ function ChatWorkspaceSession({
     mentionTreeState
   ]);
 
+  const workspaceFileIndex = useMemo(() => {
+    if (data.chat.directory === undefined || mentionCandidates === undefined) {
+      return undefined;
+    }
+    const activeMap =
+      mentionTreeState.contextKey === mentionContextKey
+        ? mentionTreeState.map
+        : EMPTY_MENTION_TREE_MAP;
+    const indexedComplete =
+      mentionCrawledSucceededKey === mentionContextKey && activeMap.has('');
+    return buildWorkspaceFileIndex(mentionCandidates, data.chat.directory, indexedComplete);
+  }, [
+    data.chat.directory,
+    mentionCandidates,
+    mentionContextKey,
+    mentionCrawledSucceededKey,
+    mentionTreeState
+  ]);
+
+  const hasPendingAssistantFileCandidate = useMemo(() => {
+    if (data.chat.directory === undefined) return false;
+    return timeline.turns.some(
+      (turn) =>
+        turn.assistant !== null &&
+        turn.assistant.text !== '' &&
+        hasPendingWorkspaceFileCandidate(turn.assistant.text, data.chat.directory)
+    );
+  }, [data.chat.directory, timeline.turns]);
+
+  useEffect(() => {
+    if (
+      data.chat.directory !== undefined &&
+      effectiveWorkspaceSummary?.status === 'ready' &&
+      effectiveWorkspaceSummary.projectContextAuthorized !== false &&
+      hasPendingAssistantFileCandidate
+    ) {
+      void ensureMentionCandidates();
+    }
+  }, [
+    data.chat.directory,
+    effectiveWorkspaceSummary?.projectContextAuthorized,
+    effectiveWorkspaceSummary?.status,
+    ensureMentionCandidates,
+    hasPendingAssistantFileCandidate
+  ]);
+
   const handleRefreshWorkspace = useCallback(() => {
     mentionCrawledContextRef.current = null;
+    setMentionCrawledSucceededKey(null);
     void fetchWorkspaceSummary();
     setWorkspaceRefreshToken((count) => count + 1);
     setMentionRefreshToken((count) => count + 1);
@@ -8091,6 +8154,7 @@ function ChatWorkspaceSession({
             onForkTurn={forkTurn}
             onQuoteText={quoteSelectedText}
             onOpenWorkspaceFile={openWorkspaceFile}
+            workspaceFileIndex={workspaceFileIndex}
             canRetryTurn={canRetryTurn}
             unreadTurnIndex={unreadTurnIndex}
             composerTextareaRef={composerTextareaRef}

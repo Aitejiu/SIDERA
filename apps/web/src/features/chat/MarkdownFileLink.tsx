@@ -11,6 +11,14 @@ export interface WorkspaceFileTarget {
   readonly relativePath: string;
   readonly lineStart?: number;
   readonly lineEnd?: number;
+  readonly displayLabel?: string;
+}
+
+export interface WorkspaceFileIndex {
+  readonly exactLowerToActual: ReadonlyMap<string, string>;
+  readonly byBasenameLower: ReadonlyMap<string, readonly string[]>;
+  readonly repoFolderLower: string | null;
+  readonly indexedComplete: boolean;
 }
 
 const SOURCE_EXTENSIONS =
@@ -44,7 +52,7 @@ const KNOWN_EXTENSIONLESS_FILES = new Set([
 ]);
 
 function normalizeRelativePath(value: string, allowImageExtensions = false): string | null {
-  const trimmed = value.trim();
+  const trimmed = value.trim().replace(/^(?:\.\/)+/, '');
   if (
     trimmed === '' ||
     trimmed.startsWith('/') ||
@@ -105,6 +113,11 @@ export function parseWorkspaceFileReference(
     } catch {
       return null;
     }
+  } else if (candidate.startsWith('/')) {
+    if (chatDirectory === undefined) return null;
+    const root = chatDirectory.replace(/\/+$/, '');
+    if (root === '' || !candidate.startsWith(`${root}/`)) return null;
+    candidate = candidate.slice(root.length + 1);
   }
   const parsed = lineSuffix(candidate);
   if (parsed === null) return null;
@@ -123,6 +136,156 @@ export function fileLabel(target: WorkspaceFileTarget): string {
   return target.lineEnd === undefined || target.lineEnd === target.lineStart
     ? `${target.relativePath}:${target.lineStart}`
     : `${target.relativePath}:${target.lineStart}-${target.lineEnd}`;
+}
+
+function repoFolderLowerFor(chatDirectory: string | undefined): string | null {
+  if (chatDirectory === undefined) return null;
+  const trimmedDir = chatDirectory.replace(/\/+$/, '');
+  const sep = trimmedDir.lastIndexOf('/');
+  const folder = sep >= 0 ? trimmedDir.slice(sep + 1) : trimmedDir;
+  return folder === '' ? null : folder.toLowerCase();
+}
+
+export function buildWorkspaceFileIndex(
+  candidates: readonly { readonly path: string }[],
+  chatDirectory: string | undefined,
+  indexedComplete: boolean
+): WorkspaceFileIndex {
+  const exactLowerToActual = new Map<string, string>();
+  const byBasenameBuckets = new Map<string, string[]>();
+  const seenPaths = new Set<string>();
+
+  for (const candidate of candidates) {
+    const relPath = candidate.path;
+    if (!relPath || seenPaths.has(relPath)) continue;
+    seenPaths.add(relPath);
+    const lower = relPath.toLowerCase();
+    if (!exactLowerToActual.has(lower)) {
+      exactLowerToActual.set(lower, relPath);
+    }
+    const slash = relPath.lastIndexOf('/');
+    const baseLower = (slash >= 0 ? relPath.slice(slash + 1) : relPath).toLowerCase();
+    const bucket = byBasenameBuckets.get(baseLower);
+    if (bucket !== undefined) {
+      bucket.push(relPath);
+    } else {
+      byBasenameBuckets.set(baseLower, [relPath]);
+    }
+  }
+
+  for (const bucket of byBasenameBuckets.values()) {
+    bucket.sort((left, right) => {
+      const depthDiff = left.split('/').length - right.split('/').length;
+      if (depthDiff !== 0) return depthDiff;
+      return left.localeCompare(right);
+    });
+  }
+
+  const repoFolderLower = repoFolderLowerFor(chatDirectory);
+
+  return {
+    exactLowerToActual,
+    byBasenameLower: byBasenameBuckets,
+    repoFolderLower,
+    indexedComplete
+  };
+}
+
+function targetNeedsIndexResolution(
+  target: WorkspaceFileTarget | null,
+  repoFolderLower: string | null
+): boolean {
+  if (target === null) return false;
+  const rel = target.relativePath;
+  if (!rel.includes('/')) return true;
+  return repoFolderLower !== null && rel.toLowerCase().startsWith(`${repoFolderLower}/`);
+}
+
+/**
+ * Scan assistant markdown prose (excluding fenced code blocks) to determine
+ * whether background workspace tree indexing is needed to resolve bare or
+ * repo-prefixed inline file references.
+ */
+export function hasPendingWorkspaceFileCandidate(
+  source: string,
+  chatDirectory: string | undefined
+): boolean {
+  if (chatDirectory === undefined || source.trim() === '') return false;
+  const repoFolderLower = repoFolderLowerFor(chatDirectory);
+  const withoutFences = source.replace(
+    /(?:^|\n)[ \t]*(?:```|~~~)[^\n]*(?:\n[\s\S]*?(?:\n[ \t]*(?:```|~~~)[^\n]*(?=\n|$)|$))?/g,
+    '\n'
+  );
+  for (const match of withoutFences.matchAll(/`([^`\r\n]+)`/g)) {
+    const raw = match[1];
+    if (
+      raw !== undefined &&
+      targetNeedsIndexResolution(parseWorkspaceFileReference(raw, chatDirectory), repoFolderLower)
+    ) {
+      return true;
+    }
+  }
+  for (const match of withoutFences.matchAll(
+    /\[[^\]\r\n]*\]\((<[^>\r\n]+>|[^)\s\r\n]+)(?:\s+["'][^"']*["'])?\)/g
+  )) {
+    const rawDest = match[1];
+    if (rawDest === undefined) continue;
+    const dest =
+      rawDest.startsWith('<') && rawDest.endsWith('>') ? rawDest.slice(1, -1) : rawDest;
+    if (
+      targetNeedsIndexResolution(parseWorkspaceFileReference(dest, chatDirectory), repoFolderLower)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function resolveWorkspaceFileTarget(
+  target: WorkspaceFileTarget | null,
+  fileIndex?: WorkspaceFileIndex
+): WorkspaceFileTarget | null {
+  if (target === null) return null;
+  if (fileIndex === undefined) return target;
+  const rel = target.relativePath;
+  const relLower = rel.toLowerCase();
+
+  const exact = fileIndex.exactLowerToActual.get(relLower);
+  if (exact !== undefined) {
+    return exact === rel ? target : { ...target, relativePath: exact };
+  }
+
+  if (
+    fileIndex.repoFolderLower !== null &&
+    relLower.startsWith(`${fileIndex.repoFolderLower}/`)
+  ) {
+    const innerLower = relLower.slice(fileIndex.repoFolderLower.length + 1);
+    const strippedExact = fileIndex.exactLowerToActual.get(innerLower);
+    if (strippedExact !== undefined) {
+      return { ...target, relativePath: strippedExact };
+    }
+  }
+
+  if (!rel.includes('/')) {
+    const matches = fileIndex.byBasenameLower.get(relLower);
+    if (matches !== undefined && matches.length > 0) {
+      const preferred =
+        matches.find((candidate) => {
+          const slash = candidate.lastIndexOf('/');
+          return (slash >= 0 ? candidate.slice(slash + 1) : candidate) === rel;
+        }) ?? matches[0]!;
+      return {
+        ...target,
+        relativePath: preferred,
+        ...(preferred === rel ? {} : { displayLabel: fileLabel(target) })
+      };
+    }
+    if (fileIndex.indexedComplete) {
+      return null;
+    }
+  }
+
+  return target;
 }
 
 export interface MarkdownFileLinkProps {
@@ -203,6 +366,8 @@ export function MarkdownFileLink({
     }
   };
 
+  const displayText = target.displayLabel ?? fileLabel(target);
+
   return (
     <span className="chat-file-link-wrap">
       <button
@@ -217,7 +382,7 @@ export function MarkdownFileLink({
         }}
       >
         <FileText size={12} aria-hidden="true" />
-        <span>{highlightFindString(fileLabel(target), query, target.relativePath)}</span>
+        <span>{highlightFindString(displayText, query, target.relativePath)}</span>
       </button>
       {menuOpen && typeof document !== 'undefined' ? createPortal(
         <div

@@ -759,17 +759,25 @@ describe('SIM-POLISH-1 live dogfood fixes regression suite', () => {
       .closest('.workbench-row-wrap') as HTMLElement;
     expect(wtSharedRow.querySelector('.workbench-project-row__agent-name')).toBeNull();
 
-    // Standalone single idle worktree chat with unique role retains agent name in project grouping & 18-char branch
+    // WSF-03: multi-branch project groups roots by branch lanes; root agent name stays visible while redundant inline branch pill moves to lane header
+    const branchHeaders = Array.from(
+      sidebarContainer.querySelectorAll('.workbench-branch-group__header')
+    );
+    expect(branchHeaders.some((el) => el.textContent?.includes('main'))).toBe(true);
+    const featLaneHeader = branchHeaders.find((el) =>
+      el.textContent?.includes('🌿') && el.textContent?.includes('feat/')
+    ) as HTMLElement | undefined;
+    expect(featLaneHeader).toBeTruthy();
+    const featLaneName = featLaneHeader!.querySelector('.workbench-branch-group__name') as HTMLElement;
+    expect(Array.from(featLaneName.textContent ?? '').length).toBeLessThanOrEqual(22);
+
     const wtOtherRow = within(sidebarContainer)
       .getByText('独立角色空闲 Worktree')
       .closest('.workbench-row-wrap') as HTMLElement;
     expect(wtOtherRow.querySelector('.workbench-project-row__agent-name')).toHaveTextContent(
       'reviewer'
     );
-    const topBranchMeta = wtOtherRow.querySelector('.workbench-project-row__worktree') as HTMLElement;
-    expect(Array.from(topBranchMeta.textContent?.replace(/^🌿\s+/, '') ?? '').length).toBeLessThanOrEqual(
-      18
-    );
+    expect(wtOtherRow.querySelector('.workbench-project-row__worktree')).toBeNull();
 
     // Recent grouping hides agent name for worktree with branch
     rerenderSidebar(

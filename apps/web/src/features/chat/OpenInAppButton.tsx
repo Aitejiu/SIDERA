@@ -153,6 +153,7 @@ export interface OpenInAppButtonProps {
   readonly compact?: boolean;
   readonly disabled?: boolean;
   readonly className?: string;
+  readonly caretAriaLabel?: string;
   readonly onOpened?: (receipt: OpenLocalWorkspaceTargetReceipt) => void;
   readonly onError?: (message: string) => void;
 }
@@ -184,6 +185,7 @@ export function OpenInAppButton({
   compact = false,
   disabled = false,
   className,
+  caretAriaLabel = '选择打开方式',
   onOpened,
   onError
 }: OpenInAppButtonProps) {
@@ -356,7 +358,7 @@ export function OpenInAppButton({
         ref={caretBtnRef}
         type="button"
         className={`open-in-app__caret${menuOpen ? ' is-open' : ''}`}
-        aria-label="选择打开方式"
+        aria-label={caretAriaLabel}
         aria-haspopup="menu"
         aria-expanded={menuOpen}
         title="选择本机编辑器或系统打开方式"

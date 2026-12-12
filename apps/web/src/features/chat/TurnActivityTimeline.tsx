@@ -28,6 +28,8 @@ import { ChatCopyButton } from './ChatCopyButton.js';
 import { highlightCode } from '../../shared/ui/codeHighlight.js';
 import {
   parseWorkspaceFileReference,
+  resolveWorkspaceFileTarget,
+  type WorkspaceFileIndex,
   type WorkspaceFileTarget
 } from './MarkdownFileLink.js';
 import type { ExecutionTrace, TracePreview, TraceToolStatus } from './trace.js';
@@ -41,6 +43,7 @@ interface TurnActivityTimelineProps {
   readonly endedAtMs?: number;
   readonly autoExpandFailed?: boolean;
   readonly chatDirectory?: string;
+  readonly fileIndex?: WorkspaceFileIndex;
   readonly onOpenWorkspaceFile?: (target: WorkspaceFileTarget) => void;
 }
 
@@ -166,11 +169,13 @@ function StepRow({
   step,
   autoOpenFailed,
   chatDirectory,
+  fileIndex,
   onOpenWorkspaceFile
 }: {
   readonly step: SemanticToolStep;
   readonly autoOpenFailed: boolean;
   readonly chatDirectory?: string;
+  readonly fileIndex?: WorkspaceFileIndex;
   readonly onOpenWorkspaceFile?: (target: WorkspaceFileTarget) => void;
 }) {
   const [stepOpen, setStepOpen] = useState(autoOpenFailed);
@@ -183,18 +188,17 @@ function StepRow({
     !genericRawName
       ? step.detailTarget
       : null;
-  const stripDirectory = (value: string): string => {
-    if (chatDirectory === undefined) return value;
-    const root = chatDirectory.replace(/\/+$/, '');
-    return value.startsWith(`${root}/`) ? value.slice(root.length + 1) : value;
-  };
-  const fileTarget =
+  const parsedFileTarget =
     (step.category === 'read' || step.category === 'edit') &&
     step.detailTarget !== null &&
     chatDirectory !== undefined &&
     chatDirectory.trim() !== ''
-      ? parseWorkspaceFileReference(stripDirectory(step.detailTarget), chatDirectory)
+      ? parseWorkspaceFileReference(step.detailTarget, chatDirectory)
       : null;
+  const fileTarget =
+    parsedFileTarget === null
+      ? null
+      : resolveWorkspaceFileTarget(parsedFileTarget, fileIndex) ?? parsedFileTarget;
   const showFileButton = fileTarget !== null && onOpenWorkspaceFile !== undefined;
   const displayHeadline =
     showFileButton && (step.category === 'read' || step.category === 'edit')
@@ -353,6 +357,7 @@ export function TurnActivityTimeline({
   endedAtMs,
   autoExpandFailed = false,
   chatDirectory,
+  fileIndex,
   onOpenWorkspaceFile
 }: TurnActivityTimelineProps) {
   const [expanded, setExpanded] = useState(false);
@@ -494,6 +499,7 @@ export function TurnActivityTimeline({
                   step={step}
                   autoOpenFailed={autoExpandFailed && step.status === 'failed'}
                   chatDirectory={chatDirectory}
+                  fileIndex={fileIndex}
                   onOpenWorkspaceFile={onOpenWorkspaceFile}
                 />
               ))}

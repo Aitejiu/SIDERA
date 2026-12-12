@@ -18,6 +18,8 @@ import {
 import {
   MarkdownFileLink,
   parseWorkspaceFileReference,
+  resolveWorkspaceFileTarget,
+  type WorkspaceFileIndex,
   type WorkspaceFileTarget
 } from './MarkdownFileLink.js';
 import { MermaidBlock } from './MermaidBlock.js';
@@ -31,6 +33,7 @@ const MarkdownSource = createContext('');
 interface WorkspaceMarkdownContextValue {
   readonly chatId?: string;
   readonly chatDirectory?: string;
+  readonly fileIndex?: WorkspaceFileIndex;
   readonly onOpenWorkspaceFile?: (target: WorkspaceFileTarget) => void;
 }
 
@@ -129,10 +132,11 @@ function MarkdownLink({
   children
 }: ComponentProps<'a'> & ExtraProps) {
   const workspace = useContext(WorkspaceMarkdownContext);
-  const target =
+  const parsed =
     href === undefined
       ? null
       : parseWorkspaceFileReference(href, workspace.chatDirectory);
+  const target = resolveWorkspaceFileTarget(parsed, workspace.fileIndex);
   const chip = useWorkspaceFile(target);
   if (chip !== null) return <>{chip}</>;
   try {
@@ -160,10 +164,11 @@ function MarkdownInlineCode({
 }: ComponentProps<'code'> & ExtraProps) {
   const workspace = useContext(WorkspaceMarkdownContext);
   const text = typeof children === 'string' ? children : null;
-  const target =
+  const parsed =
     text === null
       ? null
       : parseWorkspaceFileReference(text, workspace.chatDirectory);
+  const target = resolveWorkspaceFileTarget(parsed, workspace.fileIndex);
   const chip = useWorkspaceFile(target);
   if (chip !== null) return <>{chip}</>;
   return <code {...props}>{children}</code>;
@@ -253,6 +258,7 @@ export interface ChatMarkdownProps {
   readonly source: string;
   readonly chatId?: string;
   readonly chatDirectory?: string;
+  readonly fileIndex?: WorkspaceFileIndex;
   readonly onOpenWorkspaceFile?: (target: WorkspaceFileTarget) => void;
 }
 
@@ -260,12 +266,13 @@ export function ChatMarkdown({
   source,
   chatId,
   chatDirectory,
+  fileIndex,
   onOpenWorkspaceFile
 }: ChatMarkdownProps) {
   return (
     <div className="chat-markdown">
       <WorkspaceMarkdownContext.Provider
-        value={{ chatId, chatDirectory, onOpenWorkspaceFile }}
+        value={{ chatId, chatDirectory, fileIndex, onOpenWorkspaceFile }}
       >
         <MarkdownSource.Provider value={source}>
           <Markdown

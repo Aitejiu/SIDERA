@@ -871,7 +871,7 @@ describe('WBX-2 ChatWorkspace topbar, popover, stream, @ lazy crawl & unified ri
     // Zero letter-circle avatars in header or assistant stream
     expect(container.querySelector('.chat-header__avatar')).toBeNull();
     expect(container.querySelector('.assistant-avatar')).toBeNull();
-    expect(container.querySelector('.chat-header .runtime-brand-icon')).not.toBeNull();
+    expect(container.querySelector('.chat-header .runtime-brand-icon')).toBeNull();
     expect(screen.getByText('当前目录：/repo/wbx2')).toBeVisible();
     expect(document.querySelector('.chat-header__meta')).not.toBeNull();
 

@@ -60,7 +60,8 @@ import {
   isChatAttention,
   isChatRunning,
   isConfirmedEmptyDraft,
-  projectNameFromPath
+  projectNameFromPath,
+  workspaceForChat
 } from '../features/chat/chatOverview.js';
 import { RuntimeBrandIcon } from '../features/runtimes/RuntimeBrandIcon.js';
 import { ActorAvatar } from '../features/roles/ActorAvatar.js';
@@ -137,6 +138,93 @@ function shortDirectoryName(directory: string | undefined): string | null {
   if (trimmed === '') return '/';
   const sepIndex = Math.max(trimmed.lastIndexOf('/'), trimmed.lastIndexOf('\\'));
   return sepIndex >= 0 ? trimmed.slice(sepIndex + 1) : trimmed;
+}
+
+interface ResolvedBranchIdentity {
+  readonly laneKey: string;
+  readonly branch: string;
+  readonly isWorktree: boolean;
+  readonly realBranchKey: string | null;
+  readonly directory: string | undefined;
+}
+
+function resolveBranchIdentity(
+  chat: ChatSummary,
+  workspace: ChatWorkspaceSummary | undefined
+): ResolvedBranchIdentity {
+  const branch = chatBranchLabel(chat, workspace);
+  const isWorktree = chatIsWorktree(chat, workspace);
+  const matched = workspaceForChat(chat, workspace);
+  const dirName = shortDirectoryName(chat.directory);
+  if (branch !== null) {
+    return {
+      laneKey: branch,
+      branch,
+      isWorktree,
+      realBranchKey: branch,
+      directory: matched?.git?.worktreeRoot ?? chat.directory
+    };
+  }
+  if (isWorktree && dirName !== null) {
+    return {
+      laneKey: `worktree:${dirName}`,
+      branch: dirName,
+      isWorktree: true,
+      realBranchKey: `worktree:${dirName}`,
+      directory: matched?.git?.worktreeRoot ?? chat.directory
+    };
+  }
+  return {
+    laneKey: '__default__',
+    branch: '未识别分支',
+    isWorktree: false,
+    realBranchKey: null,
+    directory: chat.directory
+  };
+}
+
+function buildGroupHierarchy(
+  groupChats: readonly ChatSummary[],
+  compare: (left: ChatSummary, right: ChatSummary) => number,
+  sort = true
+) {
+  const orderedChats = sort ? [...groupChats].sort(compare) : [...groupChats];
+  const roleCountInGroup = new Map<string, number>();
+  for (const chat of groupChats) {
+    roleCountInGroup.set(chat.roleId, (roleCountInGroup.get(chat.roleId) ?? 0) + 1);
+  }
+  const ids = new Set(orderedChats.map((chat) => chat.chatId));
+  const childrenByParent = new Map<string, ChatSummary[]>();
+  const roots: ChatSummary[] = [];
+  for (const chat of orderedChats) {
+    if (
+      chat.parentChatId !== undefined &&
+      chat.parentChatId !== chat.chatId &&
+      ids.has(chat.parentChatId)
+    ) {
+      const list = childrenByParent.get(chat.parentChatId);
+      if (list) list.push(chat);
+      else childrenByParent.set(chat.parentChatId, [chat]);
+    } else {
+      roots.push(chat);
+    }
+  }
+  const structurallyReachable = new Set<string>();
+  const markReachable = (chat: ChatSummary): void => {
+    if (structurallyReachable.has(chat.chatId)) return;
+    structurallyReachable.add(chat.chatId);
+    for (const descendant of childrenByParent.get(chat.chatId) ?? []) {
+      markReachable(descendant);
+    }
+  };
+  for (const root of roots) markReachable(root);
+  const allRoots = [...roots];
+  for (const chat of orderedChats) {
+    if (!structurallyReachable.has(chat.chatId)) {
+      allRoots.push(chat);
+    }
+  }
+  return { allRoots, childrenByParent, roleCountInGroup };
 }
 
 function resolveRoleRuntime(
@@ -385,6 +473,9 @@ export function WorkbenchSidebar({
   const [searchQuery, setSearchQuery] = useState('');
   const [collapsedRoleIds, setCollapsedRoleIds] = useState<ReadonlySet<string>>(() => new Set());
   const [collapsedProjectKeys, setCollapsedProjectKeys] = useState<ReadonlySet<string>>(
+    () => new Set()
+  );
+  const [collapsedBranchKeys, setCollapsedBranchKeys] = useState<ReadonlySet<string>>(
     () => new Set()
   );
   const [collapsedParentIds, setCollapsedParentIds] = useState<ReadonlySet<string>>(
@@ -705,6 +796,24 @@ export function WorkbenchSidebar({
       });
   }, [normalizedQuery, roleById, unpinnedChats, workspaceByChatId]);
 
+  const projectRealBranchesByKey = useMemo(() => {
+    const map = new Map<string, Set<string>>();
+    for (const chat of chats) {
+      const workspace = workspaceByChatId[chat.chatId];
+      const projectPath = chatProjectPath(chat, workspace);
+      if (projectPath === null) continue;
+      const { realBranchKey } = resolveBranchIdentity(chat, workspace);
+      if (realBranchKey === null) continue;
+      let branches = map.get(projectPath);
+      if (branches === undefined) {
+        branches = new Set<string>();
+        map.set(projectPath, branches);
+      }
+      branches.add(realBranchKey);
+    }
+    return map;
+  }, [chats, workspaceByChatId]);
+
   const toggleRoleCollapse = (roleId: string) => {
     setCollapsedRoleIds((current) => {
       const next = new Set(current);
@@ -719,6 +828,15 @@ export function WorkbenchSidebar({
       const next = new Set(current);
       if (next.has(projectKey)) next.delete(projectKey);
       else next.add(projectKey);
+      return next;
+    });
+  };
+
+  const toggleBranchCollapse = (branchKey: string) => {
+    setCollapsedBranchKeys((current) => {
+      const next = new Set(current);
+      if (next.has(branchKey)) next.delete(branchKey);
+      else next.add(branchKey);
       return next;
     });
   };
@@ -788,12 +906,15 @@ export function WorkbenchSidebar({
       readonly variant: 'project' | 'session' | 'recent';
       readonly child?: boolean;
       readonly sharedRoleInGroup?: boolean;
+      readonly forceAgentName?: boolean;
+      readonly laneKey?: string;
       readonly className?: string;
     }
   ) => {
     const workspace = workspaceByChatId[chat.chatId];
     const branch = chatBranchLabel(chat, workspace);
     const isWorktree = chatIsWorktree(chat, workspace);
+    const identity = resolveBranchIdentity(chat, workspace);
     const running = isChatRunning(chat);
     const hasStatus =
       running || chat.queuePaused || chat.currentExecutionState === 'failed';
@@ -803,8 +924,14 @@ export function WorkbenchSidebar({
       (options.variant === 'recent' ||
         (options.variant === 'project' &&
           (hasStatus || options.sharedRoleInGroup === true)));
-    const showAgent = options.showAgentName && role !== undefined && !hideWorktreeAgent;
-    if (!hasStatus && !showAgent && !isWorktree && branch === null) return null;
+    const showAgent =
+      options.showAgentName &&
+      role !== undefined &&
+      (options.forceAgentName === true || !hideWorktreeAgent);
+    const suppressBranchPill =
+      options.laneKey !== undefined && identity.laneKey === options.laneKey;
+    const showBranchMeta = !suppressBranchPill && (isWorktree || branch !== null);
+    if (!hasStatus && !showAgent && !showBranchMeta) return null;
     return (
       <span className={options.className ?? 'workbench-project-row__sub'}>
         {running ? (
@@ -828,7 +955,7 @@ export function WorkbenchSidebar({
             {role.name}
           </span>
         ) : null}
-        {isWorktree ? (
+        {showBranchMeta && isWorktree ? (
           <span
             className="workbench-project-row__worktree"
             title={
@@ -843,7 +970,7 @@ export function WorkbenchSidebar({
               ? `🌿 ${formatSidebarBranch(branch, options.child === true)}`
               : '🌿 worktree'}
           </span>
-        ) : branch !== null ? (
+        ) : showBranchMeta && branch !== null ? (
           <span
             className="workbench-project-row__branch"
             title={workspace?.git?.repoRoot ? `${branch} · ${workspace.git.repoRoot}` : branch}
@@ -935,6 +1062,8 @@ export function WorkbenchSidebar({
       readonly hasChildren?: boolean;
       readonly showAgentName?: boolean;
       readonly sharedRoleInGroup?: boolean;
+      readonly forceAgentName?: boolean;
+      readonly laneKey?: string;
       readonly depth?: number;
     }
   ) => {
@@ -1061,6 +1190,10 @@ export function WorkbenchSidebar({
                 ...(options.sharedRoleInGroup === undefined
                   ? {}
                   : { sharedRoleInGroup: options.sharedRoleInGroup }),
+                ...(options.forceAgentName === undefined
+                  ? {}
+                  : { forceAgentName: options.forceAgentName }),
+                ...(options.laneKey === undefined ? {} : { laneKey: options.laneKey }),
                 ...(variant === 'recent'
                   ? { className: 'workbench-recent-row__sub' }
                   : options.child === true
@@ -1124,43 +1257,18 @@ export function WorkbenchSidebar({
     );
   };
 
-  const renderTree = (
-    groupChats: readonly ChatSummary[],
-    variant: 'project' | 'session' | 'recent' = 'project',
-    options: { readonly showAgentName?: boolean; readonly sort?: boolean } = {}
+  const renderHierarchyNodes = (
+    roots: readonly ChatSummary[],
+    childrenByParent: ReadonlyMap<string, readonly ChatSummary[]>,
+    roleCountInGroup: ReadonlyMap<string, number>,
+    variant: 'project' | 'session' | 'recent',
+    options: {
+      readonly showAgentName?: boolean;
+      readonly forceRootAgentName?: boolean;
+      readonly laneKey?: string;
+    } = {}
   ) => {
-    const orderedChats =
-      options.sort === false ? [...groupChats] : [...groupChats].sort(compareChats);
-    const roleCountInGroup = new Map<string, number>();
-    for (const chat of groupChats) {
-      roleCountInGroup.set(chat.roleId, (roleCountInGroup.get(chat.roleId) ?? 0) + 1);
-    }
-    const ids = new Set(orderedChats.map((chat) => chat.chatId));
-    const childrenByParent = new Map<string, ChatSummary[]>();
-    const roots: ChatSummary[] = [];
-    for (const chat of orderedChats) {
-      if (
-        chat.parentChatId !== undefined &&
-        chat.parentChatId !== chat.chatId &&
-        ids.has(chat.parentChatId)
-      ) {
-        const list = childrenByParent.get(chat.parentChatId);
-        if (list) list.push(chat);
-        else childrenByParent.set(chat.parentChatId, [chat]);
-      } else {
-        roots.push(chat);
-      }
-    }
     const visited = new Set<string>();
-    const structurallyReachable = new Set<string>();
-    const markReachable = (chat: ChatSummary): void => {
-      if (structurallyReachable.has(chat.chatId)) return;
-      structurallyReachable.add(chat.chatId);
-      for (const descendant of childrenByParent.get(chat.chatId) ?? []) {
-        markReachable(descendant);
-      }
-    };
-    for (const root of roots) markReachable(root);
     const rows: ReactNode[] = [];
     const renderNode = (chat: ChatSummary, depth: number, child: boolean): void => {
       if (visited.has(chat.chatId)) return;
@@ -1172,6 +1280,8 @@ export function WorkbenchSidebar({
           ...(child ? { child: true, depth } : {}),
           hasChildren: children.length > 0,
           sharedRoleInGroup: (roleCountInGroup.get(chat.roleId) ?? 0) >= 2,
+          ...(!child && options.forceRootAgentName ? { forceAgentName: true } : {}),
+          ...(options.laneKey === undefined ? {} : { laneKey: options.laneKey }),
           ...(options.showAgentName === undefined
             ? {}
             : { showAgentName: options.showAgentName })
@@ -1181,13 +1291,178 @@ export function WorkbenchSidebar({
       for (const descendant of children) renderNode(descendant, depth + 1, true);
     };
     for (const root of roots) renderNode(root, 0, false);
-    // Cyclic or otherwise unrooted nodes still render as top-level rows.
-    for (const chat of orderedChats) {
-      if (!structurallyReachable.has(chat.chatId) && !visited.has(chat.chatId)) {
-        renderNode(chat, 0, false);
+    return rows;
+  };
+
+  const renderTree = (
+    groupChats: readonly ChatSummary[],
+    variant: 'project' | 'session' | 'recent' = 'project',
+    options: { readonly showAgentName?: boolean; readonly sort?: boolean } = {}
+  ) => {
+    const { allRoots, childrenByParent, roleCountInGroup } = buildGroupHierarchy(
+      groupChats,
+      compareChats,
+      options.sort !== false
+    );
+    return renderHierarchyNodes(allRoots, childrenByParent, roleCountInGroup, variant, {
+      ...(options.showAgentName === undefined ? {} : { showAgentName: options.showAgentName })
+    });
+  };
+
+  const renderProjectGroupBody = (group: (typeof projectGroups)[number]) => {
+    if (group.path === null) {
+      return renderTree(group.chats);
+    }
+    const { allRoots, childrenByParent, roleCountInGroup } = buildGroupHierarchy(
+      group.chats,
+      compareChats,
+      true
+    );
+    const realBranches = projectRealBranchesByKey.get(group.key);
+    const rootLaneKeys = new Set(
+      allRoots.map((root) => resolveBranchIdentity(root, workspaceByChatId[root.chatId]).laneKey)
+    );
+    const multiBranch = (realBranches?.size ?? 0) >= 2 || rootLaneKeys.size >= 2;
+    if (!multiBranch) {
+      return renderHierarchyNodes(allRoots, childrenByParent, roleCountInGroup, 'project');
+    }
+
+    const collectSubtreeStats = (root: ChatSummary) => {
+      const seen = new Set<string>();
+      const stack = [root];
+      let urgent = false;
+      let latestAt = root.updatedAt;
+      while (stack.length > 0) {
+        const current = stack.pop()!;
+        if (seen.has(current.chatId)) continue;
+        seen.add(current.chatId);
+        if (isChatAttention(current) || isChatRunning(current)) urgent = true;
+        if (current.updatedAt.localeCompare(latestAt) > 0) latestAt = current.updatedAt;
+        for (const child of childrenByParent.get(current.chatId) ?? []) {
+          stack.push(child);
+        }
+      }
+      return { count: seen.size, urgent, latestAt };
+    };
+
+    const lanesMap = new Map<
+      string,
+      {
+        readonly key: string;
+        readonly laneKey: string;
+        readonly branch: string;
+        isWorktree: boolean;
+        directory: string | undefined;
+        readonly roots: ChatSummary[];
+        totalCount: number;
+        urgent: boolean;
+        latestAt: string;
+      }
+    >();
+
+    for (const root of allRoots) {
+      const identity = resolveBranchIdentity(root, workspaceByChatId[root.chatId]);
+      const stats = collectSubtreeStats(root);
+      const existing = lanesMap.get(identity.laneKey);
+      if (existing === undefined) {
+        lanesMap.set(identity.laneKey, {
+          key: `${group.key}\u0000${identity.laneKey}`,
+          laneKey: identity.laneKey,
+          branch: identity.branch,
+          isWorktree: identity.isWorktree,
+          directory: identity.directory ?? group.path ?? undefined,
+          roots: [root],
+          totalCount: stats.count,
+          urgent: stats.urgent,
+          latestAt: stats.latestAt
+        });
+      } else {
+        existing.roots.push(root);
+        existing.totalCount += stats.count;
+        if (identity.isWorktree) existing.isWorktree = true;
+        if (existing.directory === undefined && identity.directory !== undefined) {
+          existing.directory = identity.directory;
+        }
+        if (stats.urgent) existing.urgent = true;
+        if (stats.latestAt.localeCompare(existing.latestAt) > 0) {
+          existing.latestAt = stats.latestAt;
+        }
       }
     }
-    return rows;
+
+    const lanes = [...lanesMap.values()].sort((left, right) => {
+      if (left.urgent !== right.urgent) return left.urgent ? -1 : 1;
+      const leftUnknown = left.laneKey === '__default__';
+      const rightUnknown = right.laneKey === '__default__';
+      if (leftUnknown !== rightUnknown) return leftUnknown ? 1 : -1;
+      const leftPrimary =
+        !leftUnknown &&
+        (!left.isWorktree || left.branch === 'main' || left.branch === 'master');
+      const rightPrimary =
+        !rightUnknown &&
+        (!right.isWorktree || right.branch === 'main' || right.branch === 'master');
+      if (leftPrimary !== rightPrimary) return leftPrimary ? -1 : 1;
+      const latestDiff = right.latestAt.localeCompare(left.latestAt);
+      if (latestDiff !== 0) return latestDiff;
+      return left.branch.localeCompare(right.branch);
+    });
+
+    return lanes.map((lane) => {
+      const branchExpanded = normalizedQuery !== '' || !collapsedBranchKeys.has(lane.key);
+      const branchTitle = lane.directory ? `${lane.branch} · ${lane.directory}` : lane.branch;
+      return (
+        <section key={lane.key} className="workbench-branch-group">
+          <div className="workbench-branch-group__header">
+            <button
+              type="button"
+              className="workbench-branch-group__toggle"
+              aria-expanded={branchExpanded}
+              onClick={() => toggleBranchCollapse(lane.key)}
+            >
+              {branchExpanded ? (
+                <ChevronDown size={12} aria-hidden="true" />
+              ) : (
+                <ChevronRight size={12} aria-hidden="true" />
+              )}
+              {lane.isWorktree ? (
+                <span className="workbench-branch-group__worktree-icon" aria-hidden="true">
+                  🌿
+                </span>
+              ) : (
+                <GitBranch size={11} className="workbench-branch-group__git-icon" aria-hidden="true" />
+              )}
+              <span className="workbench-branch-group__name" title={branchTitle}>
+                {middleEllipsis(lane.branch, 22)}
+              </span>
+              <span className="workbench-branch-group__count tabular-nums">
+                {lane.totalCount}
+              </span>
+            </button>
+            {lane.directory !== undefined && onNewChatInProject ? (
+              <div className="workbench-branch-group__actions">
+                <button
+                  type="button"
+                  className="workbench-branch-group__action-btn"
+                  aria-label={`在分支 ${lane.branch} 新建对话`}
+                  title={`在分支 ${lane.branch} 新建对话`}
+                  onClick={() => onNewChatInProject(lane.directory!)}
+                >
+                  <Plus size={12} aria-hidden="true" />
+                </button>
+              </div>
+            ) : null}
+          </div>
+          {branchExpanded ? (
+            <div className="workbench-branch-group__sessions">
+              {renderHierarchyNodes(lane.roots, childrenByParent, roleCountInGroup, 'project', {
+                forceRootAgentName: true,
+                laneKey: lane.laneKey
+              })}
+            </div>
+          ) : null}
+        </section>
+      );
+    });
   };
 
   const archivedRows = archivedChats.map((chat) => {
@@ -1837,7 +2112,7 @@ export function WorkbenchSidebar({
                             </div>
                             {expanded ? (
                               <div className="workbench-project-group__sessions">
-                                {renderTree(group.chats)}
+                                {renderProjectGroupBody(group)}
                               </div>
                             ) : null}
                           </section>

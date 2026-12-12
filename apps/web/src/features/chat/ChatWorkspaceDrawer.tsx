@@ -1054,6 +1054,17 @@ export function ChatWorkspaceDrawer({
             </div>
           ) : null}
 
+          {chatDirectory !== undefined && workspaceSummary?.status !== 'no_directory' ? (
+            <div className="workspace-drawer__open-row">
+              <span className="workspace-drawer__open-label">本地打开</span>
+              <OpenInAppButton
+                chatId={chatId}
+                className="open-in-app--drawer"
+                caretAriaLabel="选择工作区打开方式"
+              />
+            </div>
+          ) : null}
+
           {workspaceSummary?.isGitRepo && git !== null ? (
             <div className="workspace-drawer__git-meta">
               <span className="chat-git-pill">

@@ -2381,11 +2381,165 @@ function pinAndWalkAuthorizedTargetSegments(
   };
 }
 
-function handleFilePreview(payload) {
+function resolveFallbackRelativeFile(payload, rejectGit) {
+  const rootPin = resolveAndPinWorkspaceRootWithAuthorization(
+    payload.directory,
+    payload.authorizedRoots
+  );
+  if (!rootPin.ok) {
+    throw new WorkerInspectorError(409, rootPin.reasonCode, rootPin.message);
+  }
+  if (rootPin.matchedRoot === undefined) {
+    throw new WorkerInspectorError(
+      403,
+      'project_not_authorized',
+      'Chat workspace directory is outside authorized roots.'
+    );
+  }
+
+  const rawRelativePath = payload.relativePath;
+  const segments = rawRelativePath.split('/');
+  const canonicalBase = path.basename(rootPin.canonicalRoot).toLowerCase();
+  const rawBase = path.basename(path.resolve(String(payload.directory))).toLowerCase();
+  if (
+    segments.length >= 2 &&
+    (segments[0].toLowerCase() === canonicalBase || segments[0].toLowerCase() === rawBase)
+  ) {
+    return { kind: 'direct', path: segments.slice(1).join('/') };
+  }
+
+  if (segments.length !== 1) {
+    return null;
+  }
+
+  const targetName = segments[0];
+  const targetLower = targetName.toLowerCase();
+  if (targetLower === '.git') {
+    return null;
+  }
+
+  const gitInternalDirs = rejectGit ? readGitInternalDirsFailClosed() : [];
+  const MAX_BFS_DEPTH = 6;
+  const MAX_BFS_ENTRIES = 1500;
+  const queue = [{ segments: [], depth: 0 }];
+  let scanned = 0;
+  const exactMatches = [];
+  const ciMatches = [];
+
+  while (queue.length > 0 && scanned < MAX_BFS_ENTRIES) {
+    const current = queue.shift();
+    const repin = pinDirectCanonicalDirectory(
+      rootPin.canonicalRoot,
+      rootPin.rootStat,
+      undefined
+    );
+    if (!repin.ok) break;
+
+    let dirOk = true;
+    let cursorPath = rootPin.canonicalRoot;
+    for (const seg of current.segments) {
+      const step = stepIntoDirectorySegmentNoFollow(seg);
+      if (!step.ok) {
+        dirOk = false;
+        break;
+      }
+      cursorPath = path.join(cursorPath, seg);
+      const cwdReal = fs.realpathSync('.');
+      if (
+        cwdReal !== cursorPath ||
+        !isWithinDirectory(rootPin.canonicalRoot, cwdReal) ||
+        hasCaseInsensitiveGitSegment(rootPin.canonicalRoot, cwdReal) ||
+        isInsideAnyDirectory(cwdReal, gitInternalDirs)
+      ) {
+        dirOk = false;
+        break;
+      }
+    }
+    if (!dirOk) continue;
+
+    let names;
+    try {
+      names = fs.readdirSync('.');
+    } catch {
+      continue;
+    }
+    names.sort();
+
+    const parentReal =
+      current.segments.length === 0 ? rootPin.canonicalRoot : fs.realpathSync('.');
+    for (const name of names) {
+      if (scanned >= MAX_BFS_ENTRIES) break;
+      scanned += 1;
+      if (
+        name.toLowerCase() === '.git' ||
+        isGitInternalChildEntryName(parentReal, name, gitInternalDirs)
+      ) {
+        continue;
+      }
+      let st;
+      try {
+        st = fs.lstatSync(name);
+      } catch {
+        continue;
+      }
+      if (st.isSymbolicLink()) continue;
+      if (st.isDirectory()) {
+        if (HEAVY_DIRECTORY_NAMES.has(name)) continue;
+        if (gitInternalDirs.length > 0) {
+          try {
+            if (isInsideAnyDirectory(fs.realpathSync(name), gitInternalDirs)) {
+              continue;
+            }
+          } catch {
+            continue;
+          }
+        }
+        if (current.depth < MAX_BFS_DEPTH) {
+          queue.push({ segments: current.segments.concat(name), depth: current.depth + 1 });
+        }
+      } else if (st.isFile()) {
+        const relPath =
+          current.segments.length === 0 ? name : current.segments.join('/') + '/' + name;
+        if (name === targetName) {
+          exactMatches.push(relPath);
+          if (exactMatches.length >= 3) break;
+        }
+        if (name.toLowerCase() === targetLower) {
+          ciMatches.push(relPath);
+        }
+      }
+    }
+    if (exactMatches.length >= 3) break;
+  }
+
+  if (exactMatches.length === 1) {
+    return { kind: 'resolved', path: exactMatches[0] };
+  }
+  if (exactMatches.length >= 2) {
+    throw new WorkerInspectorError(
+      409,
+      'workspace_path_ambiguous',
+      '工作区存在多个同名文件：' + exactMatches.slice(0, 3).join('、') + '，请从右侧文件树选择具体文件。'
+    );
+  }
+  if (ciMatches.length === 1) {
+    return { kind: 'resolved', path: ciMatches[0] };
+  }
+  if (ciMatches.length >= 2) {
+    throw new WorkerInspectorError(
+      409,
+      'workspace_path_ambiguous',
+      '工作区存在多个同名文件：' + ciMatches.slice(0, 3).join('、') + '，请从右侧文件树选择具体文件。'
+    );
+  }
+  return null;
+}
+
+function handleFilePreviewWithRelative(payload, targetRelativePath) {
   const walked = pinAndWalkAuthorizedTargetSegments(
     payload.directory,
     payload.authorizedRoots,
-    payload.relativePath,
+    targetRelativePath,
     { rejectGit: true }
   );
   const rootPin = walked.rootPin;
@@ -2494,7 +2648,7 @@ function handleFilePreview(payload) {
       const bounded = offset === buffer.length ? buffer : buffer.subarray(0, offset);
       result = {
         kind: 'image',
-        path: payload.relativePath,
+        path: targetRelativePath,
         contentType: imageSpec.mime,
         sizeBytes: offset,
         base64: bounded.toString('base64')
@@ -2533,7 +2687,7 @@ function handleFilePreview(payload) {
       }
       result = {
         kind: 'text',
-        path: payload.relativePath,
+        path: targetRelativePath,
         sizeBytes: fdStat.size,
         truncated,
         content
@@ -2569,6 +2723,21 @@ function handleFilePreview(payload) {
         fs.closeSync(fd);
       } catch {}
     }
+  }
+}
+
+function handleFilePreview(payload) {
+  try {
+    return handleFilePreviewWithRelative(payload, payload.relativePath);
+  } catch (error) {
+    if (!(error instanceof WorkerInspectorError) || error.code !== 'workspace_path_not_found') {
+      throw error;
+    }
+    const fallback = resolveFallbackRelativeFile(payload, true);
+    if (fallback === null) {
+      throw error;
+    }
+    return handleFilePreviewWithRelative(payload, fallback.path);
   }
 }
 
@@ -2767,16 +2936,16 @@ function handleBrowse(payload) {
   };
 }
 
-function handleResolveTarget(payload) {
+function handleResolveTargetWithRelative(payload, targetRelativePath) {
   const walked = pinAndWalkAuthorizedTargetSegments(
     payload.directory,
     payload.authorizedRoots,
-    payload.relativePath,
+    targetRelativePath,
     { rejectGit: false }
   );
   const rootPin = walked.rootPin;
 
-  if (payload.relativePath === undefined) {
+  if (targetRelativePath === undefined) {
     if (payload.requireFile) {
       throw new WorkerInspectorError(
         400,
@@ -2881,7 +3050,7 @@ function handleResolveTarget(payload) {
     return {
       targetPath: targetReal,
       isDirectory: true,
-      relativePath: payload.relativePath,
+      relativePath: targetRelativePath,
       sizeBytes: step.stat.size,
       pinnedChain: [...walked.ancestors, { path: targetReal, dev: step.stat.dev, ino: step.stat.ino }]
     };
@@ -2955,7 +3124,7 @@ function handleResolveTarget(payload) {
     return {
       targetPath: targetReal,
       isDirectory: false,
-      relativePath: payload.relativePath,
+      relativePath: targetRelativePath,
       sizeBytes: fdStat.size,
       pinnedChain: [...walked.ancestors, { path: targetReal, dev: fdStat.dev, ino: fdStat.ino }]
     };
@@ -2965,6 +3134,25 @@ function handleResolveTarget(payload) {
         fs.closeSync(fd);
       } catch {}
     }
+  }
+}
+
+function handleResolveTarget(payload) {
+  try {
+    return handleResolveTargetWithRelative(payload, payload.relativePath);
+  } catch (error) {
+    if (
+      typeof payload.relativePath !== 'string' ||
+      !(error instanceof WorkerInspectorError) ||
+      error.code !== 'workspace_path_not_found'
+    ) {
+      throw error;
+    }
+    const fallback = resolveFallbackRelativeFile(payload, false);
+    if (fallback === null) {
+      throw error;
+    }
+    return handleResolveTargetWithRelative(payload, fallback.path);
   }
 }
 
