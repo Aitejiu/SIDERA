@@ -30,7 +30,7 @@ import {
 } from './endpoint.js';
 
 export const DEFAULT_DAEMON_LABEL = 'com.sidera.daemon';
-export const DEFAULT_DAEMON_TIMEOUT_SEC = 10;
+export const DEFAULT_DAEMON_TIMEOUT_SEC = 30;
 export const DEFAULT_DAEMON_LOG_LINES = 100;
 export const MAX_DAEMON_LOG_LINES = 2000;
 export const MAX_DAEMON_LOG_TAIL_BYTES = 512 * 1024;

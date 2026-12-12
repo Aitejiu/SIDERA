@@ -21,6 +21,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 
 import {
   buildDescriptorEnv,
+  DEFAULT_DAEMON_TIMEOUT_SEC,
   getDaemonStatus,
   installDaemon,
   quoteSystemdExecArg,
@@ -32,6 +33,7 @@ import {
   startDaemon,
   stopDaemon,
   uninstallDaemon,
+  validateDaemonTimeoutSec,
   type DaemonCommandResult,
   type DaemonCommandRunner
 } from '../src/cli/daemon.js';
@@ -147,6 +149,14 @@ describe('CLI-M3 Daemon Lifecycle, Descriptor Hardening & Safe Process Control',
       expect(spec.mutating).toBe(!readOnly.has(spec.command));
       expect(spec.planAllowed).toBe(readOnly.has(spec.command));
       expect(spec.ownerOnly === true).toBe(!readOnly.has(spec.command));
+    }
+
+    expect(DEFAULT_DAEMON_TIMEOUT_SEC).toBe(30);
+    expect(validateDaemonTimeoutSec(undefined)).toBe(30);
+    for (const timeoutCmd of ['daemon start', 'daemon stop', 'daemon restart']) {
+      const spec = daemonSpecs.find((s) => s.command === timeoutCmd);
+      const timeoutFlag = spec?.flags.find((f) => f.name === '--timeout');
+      expect(timeoutFlag?.description).toContain('default 30');
     }
 
     type ContextCommandProjection = {
@@ -953,7 +963,7 @@ describe('CLI-M3 Daemon Lifecycle, Descriptor Hardening & Safe Process Control',
       data: { stdoutExists: false, stderrExists: false, entries: [] }
     });
 
-    // 2) Real detached start on ephemeral port 0
+    // 2) Real detached start on ephemeral port 0 (exercises public default 30s timeout)
     const startedRes = await execCli(
       [
         'daemon',
@@ -968,8 +978,6 @@ describe('CLI-M3 Daemon Lifecycle, Descriptor Hardening & Safe Process Control',
         '0',
         '--mode',
         'detached',
-        '--timeout',
-        '15',
         '--json'
       ],
       { env: ownerEnv, homeDir: sandbox }
@@ -1071,7 +1079,7 @@ describe('CLI-M3 Daemon Lifecycle, Descriptor Hardening & Safe Process Control',
     expect(logsRes.stdout).not.toContain('proxy-secret-9');
     expect(logsRes.stdout).not.toContain('early-sentinel-should-be-beyond-512kib');
 
-    // 4) Detached restart cleanly replaces old PID with new PID
+    // 4) Detached restart cleanly replaces old PID with new PID (exercises public default 30s timeout)
     const restartRes = await execCli(
       [
         'daemon',
@@ -1084,8 +1092,6 @@ describe('CLI-M3 Daemon Lifecycle, Descriptor Hardening & Safe Process Control',
         '0',
         '--mode',
         'detached',
-        '--timeout',
-        '15',
         '--json'
       ],
       { env: ownerEnv, homeDir: sandbox }
@@ -1146,7 +1152,7 @@ describe('CLI-M3 Daemon Lifecycle, Descriptor Hardening & Safe Process Control',
     writeFileSync(path.join(dataDir, 'daemon.pid'), `${foreignShadowDecoy.pid}\n`, { mode: 0o600 });
 
     const stopRes = await execCli(
-      ['daemon', 'stop', '--data-dir', dataDir, '--service-dir', svcDir, '--timeout', '15', '--json'],
+      ['daemon', 'stop', '--data-dir', dataDir, '--service-dir', svcDir, '--json'],
       { env: ownerEnv, homeDir: sandbox }
     );
     expect(stopRes.code, stopRes.stderr).toBe(0);
@@ -1225,7 +1231,7 @@ describe('CLI-M3 Daemon Lifecycle, Descriptor Hardening & Safe Process Control',
           env: ownerEnv,
           serverEntrypoint: crashScript
         },
-        { mode: 'detached', host: '127.0.0.1', port: 0, timeoutSec: 10 }
+        { mode: 'detached', host: '127.0.0.1', port: 0 }
       )
     ).rejects.toMatchObject({
       code: 'daemon_start_failed',
@@ -1277,5 +1283,123 @@ describe('CLI-M3 Daemon Lifecycle, Descriptor Hardening & Safe Process Control',
     } catch {
       // Ignore cleanup.
     }
+  }, 45_000);
+
+  it('CLI-M3-QA-01: defaults to 30s timeout so >10s graceful drain completes on default restart/stop while explicit --timeout 1 still fails with daemon_stop_timeout', async () => {
+    const sandbox = realpathSync(temporaryDirectory('sidera-m3-slow-drain-'));
+    const svcDir = path.join(sandbox, 'empty-services');
+    const ownerEnv: NodeJS.ProcessEnv = {
+      PATH: process.env.PATH ?? '/usr/bin:/bin',
+      HOME: sandbox
+    };
+
+    const waitForReadyStdout = async (child: ReturnType<typeof spawn>, label: string): Promise<void> => {
+      await new Promise<void>((resolveReady, rejectReady) => {
+        let buf = '';
+        const timer = setTimeout(() => rejectReady(new Error(`${label} did not emit READY`)), 5000);
+        child.stdout!.on('data', (chunk: Buffer) => {
+          buf += chunk.toString('utf8');
+          if (buf.includes('READY')) {
+            clearTimeout(timer);
+            resolveReady();
+          }
+        });
+      });
+    };
+
+    // 1) Explicit small --timeout 1 still fails cleanly with daemon_stop_timeout (exit 1, no httpStatus)
+    const explicitTimeoutChild = spawn(
+      process.execPath,
+      ['-e', "process.on('SIGTERM', () => {}); console.log('READY'); setInterval(() => {}, 1000);"],
+      { stdio: ['ignore', 'pipe', 'ignore'] }
+    );
+    trackPid(explicitTimeoutChild.pid);
+    await waitForReadyStdout(explicitTimeoutChild, 'explicitTimeoutChild');
+    const shortDataDir = path.join(sandbox, 'short-timeout-data');
+    mkdirSync(shortDataDir, { recursive: true, mode: 0o700 });
+    writeFileSync(path.join(shortDataDir, 'daemon.pid'), `${explicitTimeoutChild.pid}\n`, { mode: 0o600 });
+
+    const shortStopRes = await execCli(
+      ['daemon', 'stop', '--data-dir', shortDataDir, '--service-dir', svcDir, '--timeout', '1', '--json'],
+      {
+        env: ownerEnv,
+        homeDir: sandbox,
+        daemonCommandRunner: async (cmd) => {
+          if (cmd === 'ps') {
+            return { code: 0, stdout: `${process.execPath} ${serverDistMain} serve\n`, stderr: '' };
+          }
+          return { code: 1, stdout: '', stderr: '' };
+        }
+      }
+    );
+    expect(shortStopRes.code).toBe(1);
+    const shortErr = parseJsonStream(shortStopRes.stderr).error as Record<string, unknown>;
+    expect(shortErr.code).toBe('daemon_stop_timeout');
+    expect('httpStatus' in shortErr).toBe(false);
+    try {
+      process.kill(explicitTimeoutChild.pid!, 'SIGKILL');
+    } catch {
+      // Ignore cleanup.
+    }
+
+    // 2) Slow-draining process taking >10s (10.6s) after SIGTERM succeeds under default 30s timeout on restartDaemon
+    const slowDrainChild = spawn(
+      process.execPath,
+      [
+        '-e',
+        "let draining = false; process.on('SIGTERM', () => { if (draining) return; draining = true; setTimeout(() => process.exit(0), 10600); }); console.log('READY'); setInterval(() => {}, 1000);"
+      ],
+      { stdio: ['ignore', 'pipe', 'ignore'] }
+    );
+    trackPid(slowDrainChild.pid);
+    await waitForReadyStdout(slowDrainChild, 'slowDrainChild');
+    const slowDataDir = path.join(sandbox, 'slow-drain-data');
+    mkdirSync(slowDataDir, { recursive: true, mode: 0o700 });
+    writeFileSync(path.join(slowDataDir, 'daemon.pid'), `${slowDrainChild.pid}\n`, { mode: 0o600 });
+
+    const restartStartMs = Date.now();
+    const restarted = await restartDaemon(
+      {
+        dataDir: slowDataDir,
+        homeDir: sandbox,
+        env: ownerEnv,
+        commandRunner: async (cmd, args) => {
+          if (cmd === 'ps' && args.includes(String(slowDrainChild.pid))) {
+            return { code: 0, stdout: `${process.execPath} ${serverDistMain} serve\n`, stderr: '' };
+          }
+          return { code: 1, stdout: '', stderr: '' };
+        }
+      },
+      {
+        serviceDir: svcDir,
+        host: '127.0.0.1',
+        port: 0,
+        mode: 'detached'
+      }
+    );
+    const restartElapsedMs = Date.now() - restartStartMs;
+    trackPid(restarted.pid);
+    expect(restartElapsedMs).toBeGreaterThanOrEqual(10_200);
+    expect(restarted.restarted).toBe(true);
+    expect(restarted.mode).toBe('detached');
+    expect(restarted.pid).not.toBeNull();
+    expect(restarted.pid).not.toBe(slowDrainChild.pid);
+    expect(isPidAlive(slowDrainChild.pid!)).toBe(false);
+    expect(isPidAlive(restarted.pid!)).toBe(true);
+    const healthResp = await fetch(`${restarted.url}/api/health`);
+    expect(healthResp.status).toBe(200);
+
+    // Cleanly stop the restarted real daemon using default 30s timeout (no --timeout flag)
+    const finalStopRes = await execCli(
+      ['daemon', 'stop', '--data-dir', slowDataDir, '--service-dir', svcDir, '--json'],
+      { env: ownerEnv, homeDir: sandbox }
+    );
+    expect(finalStopRes.code, finalStopRes.stderr).toBe(0);
+    expect(parseJsonStream(finalStopRes.stdout).data).toMatchObject({
+      stopped: true,
+      alreadyStopped: false,
+      pid: restarted.pid
+    });
+    expect(isPidAlive(restarted.pid!)).toBe(false);
   }, 45_000);
 });

@@ -216,7 +216,7 @@ export const CLI_COMMAND_SPECS: readonly CliCommandSpec[] = [
       },
       { name: '--label', type: 'string', valueHint: '<label>', description: 'Service label override (default com.sidera.daemon).' },
       { name: '--service-dir', type: 'string', valueHint: '<dir>', description: 'Override LaunchAgents / systemd user service directory.' },
-      { name: '--timeout', type: 'number', valueHint: '<sec>', description: 'Readiness timeout in seconds (0..300, default 10).' }
+      { name: '--timeout', type: 'number', valueHint: '<sec>', description: 'Readiness timeout in seconds (0..300, default 30).' }
     ]
   },
   {
@@ -235,7 +235,7 @@ export const CLI_COMMAND_SPECS: readonly CliCommandSpec[] = [
     flags: [
       { name: '--label', type: 'string', valueHint: '<label>', description: 'Service label override (default com.sidera.daemon).' },
       { name: '--service-dir', type: 'string', valueHint: '<dir>', description: 'Override LaunchAgents / systemd user service directory.' },
-      { name: '--timeout', type: 'number', valueHint: '<sec>', description: 'Shutdown wait timeout in seconds (0..300, default 10).' }
+      { name: '--timeout', type: 'number', valueHint: '<sec>', description: 'Shutdown wait timeout in seconds (0..300, default 30).' }
     ]
   },
   {
@@ -260,7 +260,7 @@ export const CLI_COMMAND_SPECS: readonly CliCommandSpec[] = [
       },
       { name: '--label', type: 'string', valueHint: '<label>', description: 'Service label override (default com.sidera.daemon).' },
       { name: '--service-dir', type: 'string', valueHint: '<dir>', description: 'Override LaunchAgents / systemd user service directory.' },
-      { name: '--timeout', type: 'number', valueHint: '<sec>', description: 'Stop/start timeout in seconds (0..300, default 10).' }
+      { name: '--timeout', type: 'number', valueHint: '<sec>', description: 'Stop/start timeout in seconds (0..300, default 30).' }
     ]
   },
   {
