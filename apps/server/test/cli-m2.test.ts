@@ -1,6 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import {
+  chmodSync,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -3027,5 +3028,715 @@ describe('CLI-M2 WorktreeManager, DispatchCoordinator & Zero-Polling Coalescer',
     );
     expect(escapeNested.code).toBe(1);
     expect(escapeNested.error?.code).toBe('workspace_symlink_refused');
+  });
+
+  it('RES-01: worktree removal mutex blocks concurrent dispatch/chat sends and secondary settle recheck prevents deleting restarted chats', async () => {
+    // 1) E2E removal-window mutex: Chat A (settled) + Chat B (1.2s slow abort) share one worktree;
+    //    sending to Chat A via dispatch send or chat send during B stop wait returns 409 worktree_removal_in_progress.
+    const dataDir = temporaryDirectory('sidera-m2-res01-data-');
+    const repoDir = initGitRepo(temporaryDirectory('sidera-m2-res01-repo-'));
+    const slowSessionIds = new Set<string>();
+    let abortStarted = false;
+
+    const fake = createControllableOarAdapter({
+      onPrompt: async ({ env }) => {
+        if (env?.SIDERA_TEST_SLOW === '1') {
+          return 'hold';
+        }
+        return 'hold';
+      },
+      onAbort: ({ sessionId, interruptTurn }) => {
+        if (slowSessionIds.has(sessionId)) {
+          abortStarted = true;
+          setTimeout(() => {
+            interruptTurn();
+          }, 900);
+          return;
+        }
+        queueMicrotask(() => interruptTurn());
+      }
+    });
+
+    const app = await createSideraApp({
+      dataDir,
+      runtimeOarAdapter: fake.adapter,
+      runtimePollIntervalMs: 20,
+      chatPollIntervalMs: 20,
+      dispatchQuietWindowMs: 40
+    });
+    openApps.push(app);
+    await app.app.listen({ host: '127.0.0.1', port: 0 });
+
+    const { roleId } = await seedRole(app, 'codex', dataDir, 'RES01-Role');
+    const coord = await app.modules.chat.service.create({
+      roleId,
+      title: 'Coord RES01',
+      workspaceDirectory: repoDir
+    });
+    const started = await runCliJson(
+      [
+        'dispatch',
+        'start',
+        '--title',
+        'Fast Settled Worker A',
+        '--worktree',
+        'new',
+        '--repo',
+        repoDir,
+        '--branch',
+        'dispatch/res01-shared',
+        '--parent',
+        coord.chatId,
+        '--spec',
+        'Worker A settles cleanly'
+      ],
+      dataDir,
+      { cwd: repoDir }
+    );
+    expect(started.code, started.rawStderr).toBe(0);
+    const dspA = String(started.data.dispatchId);
+    const chatA = String(started.data.subtaskChatId);
+    const sharedWt = String(started.data.worktreePath);
+
+    await waitForCondition(() => fake.prompts.some((p) => p.env?.SIDERA_CHAT_ID === chatA));
+    const promptA = fake.prompts.find((p) => p.env?.SIDERA_CHAT_ID === chatA)!;
+    const workerAEnv: NodeJS.ProcessEnv = {
+      ...process.env,
+      SIDERA_AGENT_MANAGED: '1',
+      SIDERA_URL: app.cliAuth.baseUrl,
+      SIDERA_CALLER_TOKEN: String(promptA.env!.SIDERA_CALLER_TOKEN),
+      SIDERA_CHAT_ID: chatA,
+      SIDERA_DISPATCH_ID: dspA
+    };
+    await runCliJson(['dispatch', 'done', '--summary', 'A finished'], dataDir, {
+      env: workerAEnv,
+      cwd: sharedWt
+    });
+    fake.resolveHeldSession(promptA.sessionId, 'completed');
+    await runCliJson(['chat', 'wait', '--chat', chatA, '--timeout', '5'], dataDir);
+
+    // Bind slow Chat B to the SAME worktree and hold its turn
+    const chatB = await app.modules.chat.service.create({
+      roleId,
+      title: 'Slow Worker B',
+      directory: sharedWt,
+      parentChatId: coord.chatId
+    });
+    await app.modules.chat.service.submit(chatB.chatId, {
+      inputId: randomUUID(),
+      kind: 'message',
+      text: 'Hold B cleanly'
+    });
+    await waitForCondition(() =>
+      fake.prompts.some((p) => p.env?.SIDERA_CHAT_ID === chatB.chatId)
+    );
+    const promptB = fake.prompts.find((p) => p.env?.SIDERA_CHAT_ID === chatB.chatId)!;
+    slowSessionIds.add(promptB.sessionId);
+    await waitForCondition(async () => (await app.modules.chat.service.read(chatB.chatId)).currentInputId !== undefined);
+
+    const rmPromise = runCliJson(
+      ['worktree', 'rm', 'dispatch/res01-shared', '--repo', repoDir, '--force', '--archive-chats'],
+      dataDir
+    );
+    await waitForCondition(() => abortStarted, 3_000, 15);
+
+    const restartDispatch = await runCliJson(
+      ['dispatch', 'send', dspA, '--body', 'Should fail while removing'],
+      dataDir
+    );
+    expect(restartDispatch.code).toBe(1);
+    expect(restartDispatch.error?.code).toBe('worktree_removal_in_progress');
+
+    const restartChat = await runCliJson(
+      ['chat', 'send', '--chat', chatA, '--text', 'Should fail chat send while removing'],
+      dataDir
+    );
+    expect(restartChat.code).toBe(1);
+    expect(restartChat.error?.code).toBe('worktree_removal_in_progress');
+
+    const rmResult = await rmPromise;
+    expect(rmResult.code, rmResult.rawStderr).toBe(0);
+    expect(rmResult.data.archivedChatIds).toEqual(expect.arrayContaining([chatA, chatB.chatId]));
+    expect(existsSync(sharedWt)).toBe(false);
+
+    // 2) Unit test: out-of-band external restart of Chat A during slow stop of Chat B is caught
+    //    by secondary pre-delete settle check -> 409 worktree_chat_stop_timeout, preserves directory & auth,
+    //    and blocks replyToQuestion while removal is in progress.
+    const unitDataDir = temporaryDirectory('sidera-m2-res01-unit-data-');
+    const unitRepo = initGitRepo(realpathSync(temporaryDirectory('sidera-m2-res01-unit-repo-')));
+    const db = openDatabase({
+      dataDir: unitDataDir,
+      migrations: [{ module: 'server', migrations: SERVER_CLI_MIGRATIONS }]
+    });
+    const registry = new WorkspaceRootRegistry({ dataDir: unitDataDir, projectRoots: [unitRepo] });
+    const chatAId = randomUUID();
+    const chatBId = randomUUID();
+    const parentId = randomUUID();
+    const bInputId = randomUUID();
+    const bExecId = randomUUID();
+    const bListeners = new Set<() => void>();
+
+    let chatARestarted = false;
+    let chatBSettled = false;
+    let wtDirPath = '';
+
+    const unitChat = {
+      service: {
+        list: async () => [
+          {
+            chatId: chatAId,
+            parentChatId: parentId,
+            roleId: randomUUID(),
+            title: 'Chat A',
+            directory: wtDirPath,
+            status: 'active',
+            queuePaused: false,
+            ...(chatARestarted ? { currentInputId: randomUUID(), currentExecutionId: randomUUID() } : {}),
+            settings: {},
+            revision: 1,
+            createdAt: new Date().toISOString(),
+            updatedAt: new Date().toISOString()
+          },
+          {
+            chatId: chatBId,
+            parentChatId: parentId,
+            roleId: randomUUID(),
+            title: 'Chat B',
+            directory: wtDirPath,
+            status: 'active',
+            queuePaused: false,
+            ...(chatBSettled ? {} : { currentInputId: bInputId, currentExecutionId: bExecId }),
+            settings: {},
+            revision: 1,
+            createdAt: new Date().toISOString(),
+            updatedAt: new Date().toISOString()
+          }
+        ],
+        read: async (id: string) => ({
+          chatId: id,
+          parentChatId: parentId,
+          roleId: randomUUID(),
+          title: id === chatAId ? 'Chat A' : 'Chat B',
+          directory: wtDirPath,
+          status: 'active',
+          queuePaused: false,
+          ...(id === chatAId && chatARestarted
+            ? { currentInputId: randomUUID(), currentExecutionId: randomUUID() }
+            : id === chatBId && !chatBSettled
+              ? { currentInputId: bInputId, currentExecutionId: bExecId }
+              : {}),
+          settings: {},
+          revision: 1,
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString()
+        }),
+        inputs: async (id: string) =>
+          id === chatAId && chatARestarted
+            ? [{ inputId: randomUUID(), chatId: chatAId, status: 'running', queueOrder: 1 }]
+            : id === chatBId && !chatBSettled
+              ? [{ inputId: bInputId, chatId: chatBId, status: 'running', queueOrder: 1 }]
+              : [],
+        stop: async (id: string) => {
+          if (id === chatBId) {
+            // While removeWorktree waits for B, sendToWorker on sibling chatA must hit 409 worktree_removal_in_progress!
+            await expect(
+              coordinator.sendToWorker({
+                callerMode: 'local_owner',
+                dispatchId: 'dsp_res01_a',
+                body: 'restart while removing'
+              })
+            ).rejects.toMatchObject({ statusCode: 409, code: 'worktree_removal_in_progress' });
+            setTimeout(() => {
+              chatARestarted = true;
+              chatBSettled = true;
+              for (const l of bListeners) l();
+            }, 40);
+          }
+          return { operationId: randomUUID(), chatId: id, status: 'accepted', reasonCode: 'stop_requested' };
+        },
+        subscribeRecords: (id: string, l: () => void) => {
+          if (id === chatBId) bListeners.add(l);
+          return () => bListeners.delete(l);
+        }
+      }
+    } as never;
+
+    const mgr = new WorktreeManager({ dataDir: unitDataDir, workspaceRoots: registry, chat: unitChat });
+    const wt2 = await mgr.createWorktree({
+      caller: { mode: 'local_owner', orchestrationDepth: 0 },
+      name: 'res01-unit',
+      branch: 'feat/res01-unit',
+      repo: unitRepo
+    });
+    wtDirPath = wt2.path;
+
+    const coordinator = new DispatchCoordinator({
+      db: db.db,
+      chat: unitChat,
+      cliAuth: new CliAuthManager({ dataDir: unitDataDir }),
+      uiEvents: new UiEventBus(),
+      quietWindowMs: 50,
+      isWorktreeRemovalInProgress: (dir) => mgr.isWorktreeRemovalInProgress(dir)
+    });
+    const ts = new Date().toISOString();
+    db.db
+      .prepare(
+        `INSERT INTO server_cli_dispatches (
+          dispatch_id, parent_chat_id, worker_chat_id, title, spec,
+          worktree_path, branch, managed_worktree, status,
+          pending_wakeup, wakeup_seq, events_json, created_at, updated_at
+        ) VALUES (?, ?, ?, 'A', 'spec', ?, 'feat/res01-unit', 1, 'running', 0, 0, '[]', ?, ?)`
+      )
+      .run('dsp_res01_a', parentId, chatAId, wtDirPath, ts, ts);
+    const askedA = await coordinator.markAsk({
+      callerMode: 'agent_session',
+      callerChatId: chatAId,
+      question: 'Pending question on A'
+    });
+
+    try {
+      await expect(
+        mgr.removeWorktree({
+          caller: { mode: 'local_owner', orchestrationDepth: 0 },
+          target: 'feat/res01-unit',
+          repo: unitRepo,
+          force: true,
+          onBeforeForceStopChat: (id) => coordinator.forceStopDispatchForChat(id)
+        })
+      ).rejects.toMatchObject({ statusCode: 409, code: 'worktree_chat_stop_timeout' });
+
+      expect(existsSync(wtDirPath)).toBe(true);
+      expect(registry.isManagedWorktree(wtDirPath)).toBe(true);
+      expect(coordinator.getDispatch('dsp_res01_a')?.status).toBe('waiting_answer');
+      expect(coordinator.getDispatch('dsp_res01_a')?.pendingQuestionId).toBe(askedA.questionId);
+
+      coordinator.setWorktreeRemovalGuard((dir) => dir === wtDirPath);
+      await expect(
+        coordinator.replyToQuestion({
+          callerMode: 'local_owner',
+          questionId: askedA.questionId,
+          body: 'reply while removal guard active'
+        })
+      ).rejects.toMatchObject({ statusCode: 409, code: 'worktree_removal_in_progress' });
+      coordinator.setWorktreeRemovalGuard((dir) => mgr.isWorktreeRemovalInProgress(dir));
+    } finally {
+      coordinator.close();
+      db.close();
+    }
+  });
+
+  it('RES-02: stop-timeout rollback of waiting_answer dispatch reschedules parent wakeup once without extra events', async () => {
+    const dataDir = temporaryDirectory('sidera-m2-res02-data-');
+    const repoDir = initGitRepo(realpathSync(temporaryDirectory('sidera-m2-res02-repo-')));
+    const db = openDatabase({
+      dataDir,
+      migrations: [{ module: 'server', migrations: SERVER_CLI_MIGRATIONS }]
+    });
+    const registry = new WorkspaceRootRegistry({ dataDir, projectRoots: [repoDir] });
+    const parentId = randomUUID();
+    const askWorkerId = randomUUID();
+    const slowChatId = randomUUID();
+    const slowInputId = randomUUID();
+    const slowExecId = randomUUID();
+    const submittedWakeups: Array<{ readonly inputId: string; readonly text: string }> = [];
+    let wtDir = '';
+
+    const fakeChat = {
+      service: {
+        list: async () => [
+          {
+            chatId: askWorkerId,
+            parentChatId: parentId,
+            roleId: randomUUID(),
+            title: 'Ask Worker',
+            directory: wtDir,
+            status: 'active',
+            queuePaused: false,
+            settings: {},
+            revision: 1,
+            createdAt: new Date().toISOString(),
+            updatedAt: new Date().toISOString()
+          },
+          {
+            chatId: slowChatId,
+            parentChatId: parentId,
+            roleId: randomUUID(),
+            title: 'Never Stop Chat',
+            directory: wtDir,
+            status: 'active',
+            queuePaused: false,
+            currentInputId: slowInputId,
+            currentExecutionId: slowExecId,
+            settings: {},
+            revision: 1,
+            createdAt: new Date().toISOString(),
+            updatedAt: new Date().toISOString()
+          }
+        ],
+        read: async (id: string) => ({
+          chatId: id,
+          parentChatId: parentId,
+          roleId: randomUUID(),
+          title: id,
+          directory: wtDir,
+          status: 'active',
+          queuePaused: false,
+          ...(id === slowChatId
+            ? { currentInputId: slowInputId, currentExecutionId: slowExecId }
+            : {}),
+          settings: {},
+          revision: 1,
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString()
+        }),
+        inputs: async (id: string) =>
+          id === slowChatId
+            ? [{ inputId: slowInputId, chatId: slowChatId, status: 'running', queueOrder: 1 }]
+            : [],
+        stop: async (id: string) => ({
+          operationId: randomUUID(),
+          chatId: id,
+          status: 'accepted',
+          reasonCode: 'stop_requested'
+        }),
+        submit: async (_id: string, input: { readonly inputId: string; readonly text: string }) => {
+          submittedWakeups.push(input);
+          return { inputId: input.inputId, status: 'accepted' };
+        },
+        subscribeRecords: () => () => undefined
+      }
+    } as never;
+
+    const mgr = new WorktreeManager({ dataDir, workspaceRoots: registry, chat: fakeChat });
+    const wt = await mgr.createWorktree({
+      caller: { mode: 'local_owner', orchestrationDepth: 0 },
+      name: 'res02-wt',
+      branch: 'feat/res02-wt',
+      repo: repoDir
+    });
+    wtDir = wt.path;
+
+    const coordinator = new DispatchCoordinator({
+      db: db.db,
+      chat: fakeChat,
+      cliAuth: new CliAuthManager({ dataDir }),
+      uiEvents: new UiEventBus(),
+      quietWindowMs: 50,
+      maxCoalesceWindowMs: 100
+    });
+    const ts = new Date().toISOString();
+    db.db
+      .prepare(
+        `INSERT INTO server_cli_dispatches (
+          dispatch_id, parent_chat_id, worker_chat_id, title, spec,
+          worktree_path, branch, managed_worktree, status,
+          pending_wakeup, wakeup_seq, events_json, created_at, updated_at
+        ) VALUES (?, ?, ?, 'Ask Timeout', 'spec', ?, 'feat/res02-wt', 1, 'running', 0, 0, '[]', ?, ?)`
+      )
+      .run('dsp_res02_ask', parentId, askWorkerId, wtDir, ts, ts);
+
+    try {
+      // Worker asks question (pending_wakeup = 1, 50ms alarm active); immediately trigger slow-stop rm!
+      const asked = await coordinator.markAsk({
+        callerMode: 'agent_session',
+        callerChatId: askWorkerId,
+        question: 'Confirm RES-02 wakeup recovery?'
+      });
+      await expect(
+        mgr.removeWorktree({
+          caller: { mode: 'local_owner', orchestrationDepth: 0 },
+          target: 'feat/res02-wt',
+          repo: repoDir,
+          force: true,
+          onBeforeForceStopChat: (chatId) => coordinator.forceStopDispatchForChat(chatId)
+        })
+      ).rejects.toMatchObject({ statusCode: 409, code: 'worktree_chat_stop_timeout' });
+
+      // Original 50ms alarm expired empty during 5s wait; rollback MUST reschedule & deliver WAITING_ANSWER once!
+      await waitForCondition(() => submittedWakeups.length >= 1, 1_500, 15);
+      await new Promise((r) => setTimeout(r, 150));
+      expect(submittedWakeups).toHaveLength(1);
+      expect(submittedWakeups[0]!.text).toContain('WAITING_ANSWER · dsp_res02_ask');
+      expect(submittedWakeups[0]!.text).toContain(asked.questionId);
+      expect(coordinator.getDispatch('dsp_res02_ask')?.pendingWakeup).toBe(false);
+    } finally {
+      coordinator.close();
+      db.close();
+    }
+  }, 20_000);
+
+  it('RES-03: non-throwing interruptAndSend returning stop.status unknown/failed throws 409 dispatch_interrupt_failed without caching 200', async () => {
+    const appDataDir = temporaryDirectory('sidera-m2-res03-data-');
+    const repoDir = initGitRepo(temporaryDirectory('sidera-m2-res03-repo-'));
+    const fake = createControllableOarAdapter({ onPrompt: async () => 'hold' });
+    const app = await createSideraApp({
+      dataDir: appDataDir,
+      runtimeOarAdapter: fake.adapter,
+      runtimePollIntervalMs: 20,
+      chatPollIntervalMs: 20
+    });
+    openApps.push(app);
+    await app.app.listen({ host: '127.0.0.1', port: 0 });
+
+    const { roleId } = await seedRole(app, 'codex', appDataDir, 'RES03-Role');
+    const coord = await app.modules.chat.service.create({
+      roleId,
+      title: 'Coord RES03',
+      workspaceDirectory: repoDir
+    });
+    const started = await runCliJson(
+      [
+        'dispatch',
+        'start',
+        '--title',
+        'RES03 Interrupt Return',
+        '--worktree',
+        'new',
+        '--repo',
+        repoDir,
+        '--branch',
+        'dispatch/res03-ret',
+        '--parent',
+        coord.chatId,
+        '--spec',
+        'Hold turn'
+      ],
+      appDataDir,
+      { cwd: repoDir }
+    );
+    expect(started.code, started.rawStderr).toBe(0);
+    const dspId = String(started.data.dispatchId);
+    const workerChatId = String(started.data.subtaskChatId);
+    await waitForCondition(async () => (await app.modules.chat.service.read(workerChatId)).currentInputId !== undefined);
+
+    const origInterrupt = app.modules.chat.service.interruptAndSend.bind(app.modules.chat.service);
+    let returnStatus: 'unknown' | 'failed' = 'unknown';
+    app.modules.chat.service.interruptAndSend = async (_chatId, inputId, req) => {
+      const targetInput = await app.modules.chat.service.readInput(workerChatId, inputId);
+      return {
+        operationId: req.operationId,
+        chatId: workerChatId,
+        inputId,
+        stop: {
+          operationId: req.operationId,
+          chatId: workerChatId,
+          status: returnStatus,
+          reasonCode: `mock_${returnStatus}`
+        },
+        input: targetInput,
+        priority: {
+          inputId,
+          operationId: req.operationId,
+          priority: 'selected'
+        }
+      };
+    };
+
+    try {
+      for (const status of ['unknown', 'failed'] as const) {
+        returnStatus = status;
+        const opId = randomUUID();
+        const text = `Enqueued despite ${status} interrupt`;
+        const first = await runCliJson(
+          ['dispatch', 'send', dspId, '--body', text, '--interrupt', '--retry-operation', opId],
+          appDataDir
+        );
+        expect(first.code).toBe(1);
+        expect(first.error?.code).toBe('dispatch_interrupt_failed');
+        expect(first.error?.message).toContain(status);
+
+        // Retrying same operationId must NOT return cached 200 OK
+        const retry = await runCliJson(
+          ['dispatch', 'send', dspId, '--body', text, '--interrupt', '--retry-operation', opId],
+          appDataDir
+        );
+        expect(retry.code).toBe(1);
+        expect(retry.error?.code).toBe('dispatch_interrupt_failed');
+
+        const inputs = await app.modules.chat.service.inputs(workerChatId, { limit: 20 });
+        expect(inputs.some((i) => i.text === text && i.status === 'pending')).toBe(true);
+        const shown = (await runCliJson(['dispatch', 'show', dspId], appDataDir)).data;
+        expect(shown.status).toBe('running');
+      }
+    } finally {
+      app.modules.chat.service.interruptAndSend = origInterrupt;
+    }
+  });
+
+  it('RES-04: WorktreeManager rejects corrupt/directory/symlink ledger before Git add and rolls back dir, git worktree & auth on write failure', async () => {
+    const repoParent = realpathSync(temporaryDirectory('sidera-m2-res04-sbx-'));
+    const repoDir = initGitRepo(path.join(repoParent, 'repo'));
+
+    // 1) Ledger path is a directory -> fails preflight without creating worktree, git entry, or dynamic auth
+    const dataDirDir = temporaryDirectory('sidera-m2-res04-dir-');
+    mkdirSync(path.join(realpathSync(dataDirDir), 'managed-worktree-ledger.json'), { recursive: true });
+    const regDir = new WorkspaceRootRegistry({ dataDir: dataDirDir, projectRoots: [repoParent] });
+    const mgrDir = new WorktreeManager({
+      dataDir: dataDirDir,
+      workspaceRoots: regDir,
+      chat: { service: { list: async () => [] } } as never
+    });
+    const target1 = path.join(repoParent, 'wt-res04-dir');
+    await expect(
+      mgrDir.createWorktree({
+        caller: { mode: 'local_owner', orchestrationDepth: 0 },
+        name: 'res04-dir',
+        branch: 'feat/res04-dir',
+        path: target1,
+        repo: repoDir
+      })
+    ).rejects.toMatchObject({ statusCode: 500, code: 'worktree_ledger_corrupted' });
+    expect(existsSync(target1)).toBe(false);
+    expect(regDir.listAdditionalProjectRoots()).toEqual([]);
+    expect(execFileSync('git', ['worktree', 'list', '--porcelain'], { cwd: repoDir, encoding: 'utf8' })).not.toContain('wt-res04-dir');
+
+    // 2) Ledger path is a symlink -> rejects 403 workspace_symlink_refused cleanly
+    const dataDirSym = temporaryDirectory('sidera-m2-res04-sym-');
+    const realTargetJson = path.join(temporaryDirectory('sidera-m2-res04-ext-'), 'real.json');
+    writeFileSync(realTargetJson, '{"version":1,"paths":[]}', 'utf8');
+    symlinkSync(realTargetJson, path.join(realpathSync(dataDirSym), 'managed-worktree-ledger.json'));
+    const regSym = new WorkspaceRootRegistry({ dataDir: dataDirSym, projectRoots: [repoParent] });
+    const mgrSym = new WorktreeManager({
+      dataDir: dataDirSym,
+      workspaceRoots: regSym,
+      chat: { service: { list: async () => [] } } as never
+    });
+    const target2 = path.join(repoParent, 'wt-res04-sym');
+    await expect(
+      mgrSym.createWorktree({
+        caller: { mode: 'local_owner', orchestrationDepth: 0 },
+        name: 'res04-sym',
+        branch: 'feat/res04-sym',
+        path: target2,
+        repo: repoDir
+      })
+    ).rejects.toMatchObject({ statusCode: 403, code: 'workspace_symlink_refused' });
+    expect(existsSync(target2)).toBe(false);
+    expect(regSym.listAdditionalProjectRoots()).toEqual([]);
+
+    // 3) Write-phase failure (valid ledger preflight, read-only dataDir blocks atomic temp file write) ->
+    //    compensates newly added worktree dir, Git entry, and authorization cleanly!
+    const dataDirRo = temporaryDirectory('sidera-m2-res04-ro-');
+    const canonicalDataDirRo = realpathSync(dataDirRo);
+    writeFileSync(
+      path.join(canonicalDataDirRo, 'managed-worktree-ledger.json'),
+      JSON.stringify({ version: 1, paths: ['/existing/preserved'] }),
+      'utf8'
+    );
+    const regRo = new WorkspaceRootRegistry({
+      dataDir: canonicalDataDirRo,
+      projectRoots: [repoParent],
+      strictProjectRoots: true
+    });
+    const mgrRo = new WorktreeManager({
+      dataDir: canonicalDataDirRo,
+      workspaceRoots: regRo,
+      chat: { service: { list: async () => [] } } as never
+    });
+    const target3 = path.join(repoParent, 'wt-res04-write-fail');
+    chmodSync(canonicalDataDirRo, 0o500);
+    try {
+      await expect(
+        mgrRo.createWorktree({
+          caller: { mode: 'local_owner', orchestrationDepth: 0 },
+          name: 'res04-ro',
+          branch: 'feat/res04-ro',
+          path: target3,
+          repo: repoDir
+        })
+      ).rejects.toThrow();
+    } finally {
+      chmodSync(canonicalDataDirRo, 0o700);
+    }
+    expect(existsSync(target3)).toBe(false);
+    expect(execFileSync('git', ['worktree', 'list', '--porcelain'], { cwd: repoDir, encoding: 'utf8' })).not.toContain('wt-res04-write-fail');
+    expect(regRo.listAdditionalProjectRoots()).toEqual([]);
+    expect(
+      (JSON.parse(readFileSync(path.join(canonicalDataDirRo, 'managed-worktree-ledger.json'), 'utf8')) as { paths: string[] }).paths
+    ).toEqual(['/existing/preserved']);
+  });
+
+  it('RES-05: #scanInputsForSettlement accumulates last non-pending input across full-page 201..400 pending runs', async () => {
+    const dataDir = temporaryDirectory('sidera-m2-res05-data-');
+    const db = openDatabase({
+      dataDir,
+      migrations: [{ module: 'server', migrations: SERVER_CLI_MIGRATIONS }]
+    });
+    const parentId = randomUUID();
+    const workerId = randomUUID();
+    const ts = new Date().toISOString();
+
+    // Exactly 400 inputs: 1..199 succeeded, 200 interrupted (paused), 201..400 full second page ALL pending!
+    const inputs400: Array<{
+      readonly inputId: string;
+      readonly chatId: string;
+      readonly status: string;
+      readonly queueOrder: number;
+    }> = [];
+    for (let order = 1; order <= 199; order += 1) {
+      inputs400.push({ inputId: randomUUID(), chatId: workerId, status: 'succeeded', queueOrder: order });
+    }
+    inputs400.push({ inputId: randomUUID(), chatId: workerId, status: 'interrupted', queueOrder: 200 });
+    for (let order = 201; order <= 400; order += 1) {
+      inputs400.push({ inputId: randomUUID(), chatId: workerId, status: 'pending', queueOrder: order });
+    }
+    const lastPendingId = inputs400[inputs400.length - 1]!.inputId;
+
+    const wakeups: string[] = [];
+    const coordinator = new DispatchCoordinator({
+      db: db.db,
+      chat: {
+        service: {
+          read: async (id: string) => ({
+            chatId: id,
+            roleId: randomUUID(),
+            title: id === workerId ? 'Worker 400' : 'Parent 400',
+            status: 'active',
+            queuePaused: id === workerId,
+            settings: {},
+            revision: 1,
+            createdAt: ts,
+            updatedAt: ts
+          }),
+          inputs: async (_id: string, opts: { afterOrder?: number; limit?: number } = {}) => {
+            const after = opts.afterOrder ?? 0;
+            const limit = Math.min(opts.limit ?? 100, 200);
+            return inputs400.filter((item) => item.queueOrder > after).slice(0, limit);
+          },
+          submit: async (_id: string, input: { readonly text: string }) => {
+            wakeups.push(input.text);
+            return { inputId: randomUUID(), status: 'accepted' };
+          },
+          subscribeRecords: () => () => undefined
+        }
+      } as never,
+      cliAuth: new CliAuthManager({ dataDir }),
+      uiEvents: new UiEventBus(),
+      quietWindowMs: 25
+    });
+
+    try {
+      db.db
+        .prepare(
+          `INSERT INTO server_cli_dispatches (
+            dispatch_id, parent_chat_id, worker_chat_id, title, spec,
+            worktree_path, branch, managed_worktree, status,
+            active_input_id, pending_wakeup, wakeup_seq, events_json, created_at, updated_at
+          ) VALUES (?, ?, ?, 'Paged 400', 'spec', ?, 'b400', 1, 'running', ?, 0, 0, '[]', ?, ?)`
+        )
+        .run('dsp_res05_400', parentId, workerId, dataDir, lastPendingId, ts, ts);
+
+      coordinator.start();
+
+      await waitForCondition(() => wakeups.length === 1, 2_000, 15);
+      await new Promise((r) => setTimeout(r, 100));
+      expect(wakeups).toHaveLength(1);
+      expect(wakeups[0]).toContain('worker_turn_interrupted');
+      expect(coordinator.getDispatch('dsp_res05_400')?.status).toBe('escalated');
+      expect(coordinator.getDispatch('dsp_res05_400')?.escalationReason).toBe('worker_turn_interrupted');
+    } finally {
+      coordinator.close();
+      db.close();
+    }
   });
 });

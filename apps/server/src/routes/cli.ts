@@ -405,6 +405,22 @@ export function registerCliRoutes(
     return dispatchCoordinator;
   };
 
+  if (worktreeManager !== undefined && dispatchCoordinator !== undefined) {
+    dispatchCoordinator.setWorktreeRemovalGuard((directory) =>
+      worktreeManager.isWorktreeRemovalInProgress(directory)
+    );
+  }
+
+  const assertChatWorktreeNotRemoving = (directory: string | undefined): void => {
+    if (worktreeManager?.isWorktreeRemovalInProgress(directory)) {
+      throw new CliHttpError(
+        409,
+        'worktree_removal_in_progress',
+        `Worktree '${directory}' is currently being removed.`
+      );
+    }
+  };
+
   const deriveDispatchSlugFromTitle = (title: string): string => {
     const base = parseSlugFromName(title).slice(0, 48).replace(/-+$/g, '') || 'task';
     const candidate = `${base}-${randomBytes(3).toString('hex')}`;
@@ -1019,7 +1035,8 @@ export function registerCliRoutes(
       optionalUuid(body.inputId, 'inputId') ??
       (operationId !== undefined ? deterministicUuid(operationId, `chat-send:${chatId}`) : randomUUID());
 
-    const preSummary = mode === 'interrupt' ? await chat.service.read(chatId) : undefined;
+    const preSummary = await chat.service.read(chatId);
+    assertChatWorktreeNotRemoving(preSummary.directory);
     const receipt = await chat.service.submit(chatId, {
       inputId,
       kind: 'message',
@@ -1246,6 +1263,8 @@ export function registerCliRoutes(
     const { caller } = await authorize(request, false);
     const chatId = String((request.params as { chatId: string }).chatId);
     await auth.assertChatScope(caller, chatId);
+    const summary = await chat.service.read(chatId);
+    assertChatWorktreeNotRemoving(summary.directory);
     const receipt = await chat.service.resumeQueue(chatId);
     uiEvents.publish({ type: 'chats.changed', chatId, reason: 'resumed' });
     return sendCliSuccess(reply, receipt);
@@ -2475,6 +2494,7 @@ export function registerCliRoutes(
       repoRoot = inspected.repoRoot;
       branch = inspected.branch;
       managedWorktree = inspected.isManaged;
+      assertChatWorktreeNotRemoving(worktreePath);
     }
 
     let workerChat: ChatSummary | undefined;

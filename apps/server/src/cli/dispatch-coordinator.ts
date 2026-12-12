@@ -368,6 +368,7 @@ export interface DispatchCoordinatorOptions {
   readonly quietWindowMs?: number;
   readonly maxCoalesceWindowMs?: number;
   readonly now?: () => number;
+  readonly isWorktreeRemovalInProgress?: (directory: string | undefined) => boolean;
 }
 
 interface WorkerEvaluationState {
@@ -400,6 +401,7 @@ export class DispatchCoordinator {
   readonly #workerStates = new Map<string, WorkerEvaluationState>();
   readonly #parentStates = new Map<string, ParentCoalesceState>();
   readonly #dispatchLocks = new Map<string, Promise<void>>();
+  #isWorktreeRemovalInProgress?: (directory: string | undefined) => boolean;
   #closed = false;
 
   constructor(options: DispatchCoordinatorOptions) {
@@ -413,6 +415,26 @@ export class DispatchCoordinator {
       options.maxCoalesceWindowMs ?? (options.quietWindowMs !== undefined ? Math.max(options.quietWindowMs * 3, 300) : 6_000)
     );
     this.#now = options.now ?? Date.now;
+    this.#isWorktreeRemovalInProgress = options.isWorktreeRemovalInProgress;
+  }
+
+  setWorktreeRemovalGuard(guard: (directory: string | undefined) => boolean): void {
+    this.#isWorktreeRemovalInProgress = guard;
+  }
+
+  #assertWorktreeNotRemoving(worktreePath: string | undefined, chatDirectory?: string): void {
+    if (this.#isWorktreeRemovalInProgress === undefined) return;
+    if (
+      this.#isWorktreeRemovalInProgress(chatDirectory) ||
+      this.#isWorktreeRemovalInProgress(worktreePath)
+    ) {
+      const target = worktreePath ?? chatDirectory ?? '';
+      throw new CliHttpError(
+        409,
+        'worktree_removal_in_progress',
+        `Worktree '${target}' is currently being removed.`
+      );
+    }
   }
 
   #nowIso(): string {
@@ -865,6 +887,7 @@ export class DispatchCoordinator {
       if (workerSummary.status === 'archived') {
         throw new CliHttpError(409, 'chat_archived', 'Worker chat is archived.');
       }
+      this.#assertWorktreeNotRemoving(dispatch.worktreePath, workerSummary.directory);
 
       const replyInputId =
         input.operationId !== undefined
@@ -992,6 +1015,7 @@ export class DispatchCoordinator {
       if (preSummary.status === 'archived') {
         throw new CliHttpError(409, 'chat_archived', 'Worker chat is archived.');
       }
+      this.#assertWorktreeNotRemoving(prevDispatch.worktreePath, preSummary.directory);
 
       const sendInputId =
         input.operationId !== undefined
@@ -1041,15 +1065,31 @@ export class DispatchCoordinator {
       }
 
       if (input.interrupt === true && preSummary.currentInputId !== undefined) {
+        let caughtInterruptError: unknown;
+        let returnedUnconfirmedStatus: string | undefined;
         try {
-          await this.#chat.service.interruptAndSend(prevDispatch.workerChatId, sendInputId, {
-            operationId:
-              input.operationId !== undefined
-                ? deterministicUuid(input.operationId, `dispatch-interrupt:${prevDispatch.dispatchId}`)
-                : randomUUID(),
-            expectedCurrentInputId: preSummary.currentInputId
-          });
+          const interruptReceipt = await this.#chat.service.interruptAndSend(
+            prevDispatch.workerChatId,
+            sendInputId,
+            {
+              operationId:
+                input.operationId !== undefined
+                  ? deterministicUuid(input.operationId, `dispatch-interrupt:${prevDispatch.dispatchId}`)
+                  : randomUUID(),
+              expectedCurrentInputId: preSummary.currentInputId
+            }
+          );
+          if (
+            interruptReceipt.stop.status === 'unknown' ||
+            interruptReceipt.stop.status === 'failed'
+          ) {
+            returnedUnconfirmedStatus = interruptReceipt.stop.status;
+          }
         } catch (interruptError) {
+          caughtInterruptError = interruptError;
+        }
+
+        if (caughtInterruptError !== undefined || returnedUnconfirmedStatus !== undefined) {
           const [freshSummary, freshInput] = await Promise.all([
             this.#chat.service.read(prevDispatch.workerChatId).catch(() => undefined),
             this.#chat.service.readInput(prevDispatch.workerChatId, sendInputId).catch(() => undefined)
@@ -1059,12 +1099,18 @@ export class DispatchCoordinator {
             freshInput?.status === 'running' ||
             freshInput?.status === 'succeeded';
           if (!naturallyAdvanced) {
-            const errMsg =
-              interruptError instanceof Error ? interruptError.message : String(interruptError);
+            const detail =
+              caughtInterruptError !== undefined
+                ? `but immediate interrupt failed: ${
+                    caughtInterruptError instanceof Error
+                      ? caughtInterruptError.message
+                      : String(caughtInterruptError)
+                  }`
+                : `but interrupt returned status '${returnedUnconfirmedStatus}'.`;
             throw new CliHttpError(
               409,
               'dispatch_interrupt_failed',
-              `Message '${sendInputId}' was enqueued on worker chat '${prevDispatch.workerChatId}', but immediate interrupt failed: ${errMsg}`
+              `Message '${sendInputId}' was enqueued on worker chat '${prevDispatch.workerChatId}', ${detail}`
             );
           }
         }
@@ -1219,9 +1265,14 @@ export class DispatchCoordinator {
               prevRow.dispatch_id,
               nowIso
             );
-          if (res.changes === 1 && prevRow.status === 'running') {
-            this.#attachWorkerWatcher(prevRow.worker_chat_id);
-            void this.#evaluateWorkerChat(prevRow.worker_chat_id);
+          if (res.changes === 1) {
+            if (prevRow.status === 'running') {
+              this.#attachWorkerWatcher(prevRow.worker_chat_id);
+              void this.#evaluateWorkerChat(prevRow.worker_chat_id);
+            }
+            if (prevRow.pending_wakeup === 1) {
+              this.#scheduleParentWakeup(prevRow.parent_chat_id);
+            }
           }
         });
       };
@@ -1265,6 +1316,9 @@ export class DispatchCoordinator {
         this.#attachWorkerWatcher(prevRow.worker_chat_id);
       } else {
         this.#detachWorkerWatcher(prevRow.worker_chat_id);
+      }
+      if (prevRow.pending_wakeup === 1) {
+        this.#scheduleParentWakeup(prevRow.parent_chat_id);
       }
     }
   }
@@ -1365,28 +1419,63 @@ export class DispatchCoordinator {
     this.#workerStates.delete(workerChatId);
   }
 
-  async #readTailInputs(chatId: string): Promise<readonly ChatInputView[]> {
+  async #scanInputsForSettlement(
+    chatId: string,
+    summary: ChatSummary,
+    activeInputId: string | null
+  ): Promise<
+    | { readonly settled: false }
+    | {
+        readonly settled: true;
+        readonly activeInput: ChatInputView | undefined;
+        readonly lastNonPendingInput: ChatInputView | undefined;
+      }
+  > {
+    if (summary.currentInputId !== undefined || summary.currentExecutionId !== undefined) {
+      return { settled: false };
+    }
+
     const PAGE_SIZE = 200;
     let afterOrder = 0;
-    let previousPage: readonly ChatInputView[] = [];
+    let matchedActiveInput: ChatInputView | undefined;
+    let lastInput: ChatInputView | undefined;
+    let lastNonPendingInput: ChatInputView | undefined;
+
     for (;;) {
       const page = await this.#chat.service.inputs(chatId, {
         afterOrder,
         limit: PAGE_SIZE
       });
       if (page.length === 0) {
-        return previousPage;
+        break;
+      }
+      if (!isChatTurnSettled(summary, page)) {
+        return { settled: false };
+      }
+      for (const item of page) {
+        if (activeInputId !== null && item.inputId === activeInputId) {
+          matchedActiveInput = item;
+        }
+        if (item.status !== 'pending') {
+          lastNonPendingInput = item;
+        }
+        lastInput = item;
       }
       if (page.length < PAGE_SIZE) {
-        return previousPage.length === 0 ? page : [...previousPage, ...page];
+        break;
       }
       const tailOrder = page[page.length - 1]?.queueOrder;
       if (typeof tailOrder !== 'number' || tailOrder <= afterOrder) {
-        return previousPage.length === 0 ? page : [...previousPage, ...page];
+        break;
       }
-      previousPage = page;
       afterOrder = tailOrder;
     }
+
+    return {
+      settled: true,
+      activeInput: activeInputId !== null ? matchedActiveInput : lastInput,
+      lastNonPendingInput
+    };
   }
 
   async #evaluateWorkerChat(workerChatId: string): Promise<void> {
@@ -1417,12 +1506,21 @@ export class DispatchCoordinator {
         }
 
         let summary: ChatSummary;
-        let inputs: readonly ChatInputView[];
+        let scanResult:
+          | { readonly settled: false }
+          | {
+              readonly settled: true;
+              readonly activeInput: ChatInputView | undefined;
+              readonly lastNonPendingInput: ChatInputView | undefined;
+            };
         try {
-          [summary, inputs] = await Promise.all([
-            this.#chat.service.read(workerChatId),
-            this.#readTailInputs(workerChatId)
-          ]);
+          summary = await this.#chat.service.read(workerChatId);
+          if (this.#closed) return;
+          scanResult = await this.#scanInputsForSettlement(
+            workerChatId,
+            summary,
+            dispatch.activeInputId
+          );
         } catch {
           return;
         }
@@ -1434,31 +1532,21 @@ export class DispatchCoordinator {
           return;
         }
 
-        if (!isChatTurnSettled(summary, inputs)) {
+        if (!scanResult.settled) {
           continue;
         }
 
-        let activeInput: ChatInputView | undefined;
-        if (latest.activeInputId !== null) {
-          activeInput =
-            inputs.find((item) => item.inputId === latest.activeInputId) ??
-            (await this.#chat.service.readInput(workerChatId, latest.activeInputId).catch(() => undefined));
-        } else {
-          activeInput = inputs[inputs.length - 1];
+        let activeInput = scanResult.activeInput;
+        if (activeInput === undefined && latest.activeInputId !== null) {
+          activeInput = await this.#chat.service
+            .readInput(workerChatId, latest.activeInputId)
+            .catch(() => undefined);
         }
         if (this.#closed) return;
 
         let escalationSource = activeInput;
         if (summary.queuePaused && escalationSource?.status === 'pending') {
-          let blocker: ChatInputView | undefined;
-          for (let idx = inputs.length - 1; idx >= 0; idx -= 1) {
-            const candidate = inputs[idx]!;
-            if (candidate.status !== 'pending') {
-              blocker = candidate;
-              break;
-            }
-          }
-          escalationSource = blocker ?? escalationSource;
+          escalationSource = scanResult.lastNonPendingInput ?? escalationSource;
         } else if (escalationSource === undefined || !TERMINAL_INPUT_STATUSES.has(escalationSource.status)) {
           continue;
         }

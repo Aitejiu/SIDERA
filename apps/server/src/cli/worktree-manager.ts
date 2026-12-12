@@ -465,11 +465,23 @@ export class WorktreeManager {
   readonly #dataDir: string;
   readonly #workspaceRoots: WorkspaceRootRegistry;
   readonly #chat: ChatModule;
+  readonly #removingWorktreePaths = new Set<string>();
 
   constructor(options: WorktreeManagerOptions) {
     this.#dataDir = path.resolve(options.dataDir);
     this.#workspaceRoots = options.workspaceRoots;
     this.#chat = options.chat;
+  }
+
+  isWorktreeRemovalInProgress(directory: string | undefined): boolean {
+    if (directory === undefined || directory.trim() === '') return false;
+    const resolved = path.resolve(directory);
+    if (this.#removingWorktreePaths.has(resolved)) return true;
+    try {
+      return this.#removingWorktreePaths.has(realpathSync(resolved));
+    } catch {
+      return false;
+    }
   }
 
   get managedWorktreesRootDir(): string {
@@ -491,26 +503,79 @@ export class WorktreeManager {
 
   #readManagedLedger(): Set<string> {
     const ledgerFile = this.#managedLedgerFilePath();
-    if (!pathEntryExists(ledgerFile)) return new Set();
+    let st;
     try {
-      const st = lstatSync(ledgerFile);
-      if (st.isSymbolicLink() || !st.isFile()) return new Set();
-      const parsed = JSON.parse(readFileSync(ledgerFile, 'utf8')) as unknown;
-      const rawPaths = Array.isArray(parsed)
-        ? parsed
-        : typeof parsed === 'object' && parsed !== null && 'paths' in parsed
-          ? (parsed as { readonly paths?: unknown }).paths
-          : [];
-      if (!Array.isArray(rawPaths)) return new Set();
-      const entries = new Set<string>();
-      for (const item of rawPaths) {
-        if (typeof item !== 'string' || item.trim() === '') continue;
-        entries.add(path.resolve(item));
+      st = lstatSync(ledgerFile);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') {
+        return new Set();
       }
-      return entries;
-    } catch {
-      return new Set();
+      throw new CliHttpError(
+        500,
+        'worktree_ledger_corrupted',
+        `Failed to inspect managed worktree ledger at '${ledgerFile}'.`
+      );
     }
+    if (st.isSymbolicLink()) {
+      throw new CliHttpError(
+        403,
+        'workspace_symlink_refused',
+        `Managed worktree ledger path '${ledgerFile}' cannot be a symbolic link.`
+      );
+    }
+    if (!st.isFile()) {
+      throw new CliHttpError(
+        500,
+        'worktree_ledger_corrupted',
+        `Managed worktree ledger path '${ledgerFile}' must be a regular file.`
+      );
+    }
+
+    let rawContent: string;
+    try {
+      rawContent = readFileSync(ledgerFile, 'utf8');
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      throw new CliHttpError(
+        500,
+        'worktree_ledger_corrupted',
+        `Failed to read managed worktree ledger '${ledgerFile}': ${msg}`
+      );
+    }
+
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(rawContent) as unknown;
+    } catch {
+      throw new CliHttpError(
+        500,
+        'worktree_ledger_corrupted',
+        `Managed worktree ledger '${ledgerFile}' contains invalid JSON.`
+      );
+    }
+
+    if (
+      typeof parsed !== 'object' ||
+      parsed === null ||
+      Array.isArray(parsed) ||
+      !('paths' in parsed) ||
+      !Array.isArray((parsed as { readonly paths?: unknown }).paths) ||
+      (parsed as { readonly paths: unknown[] }).paths.some(
+        (item) => typeof item !== 'string' || item.trim() === ''
+      )
+    ) {
+      throw new CliHttpError(
+        500,
+        'worktree_ledger_corrupted',
+        `Managed worktree ledger '${ledgerFile}' must contain a valid { paths: string[] } object.`
+      );
+    }
+
+    const entries = new Set<string>();
+    for (const item of (parsed as { readonly paths: readonly string[] }).paths) {
+      entries.add(path.resolve(item));
+    }
+    return entries;
   }
 
   #writeManagedLedger(entries: ReadonlySet<string>): void {
@@ -1077,6 +1142,9 @@ export class WorktreeManager {
       }
     }
 
+    // Validate managed ledger integrity before touching Git worktree state or disk directories.
+    this.#readManagedLedger();
+
     mkdirSync(parentDir, { recursive: true, mode: 0o700 });
     const addArgs = branchExists
       ? ['worktree', 'add', '--', targetPath, branch]
@@ -1105,7 +1173,16 @@ export class WorktreeManager {
         `Created worktree '${canonicalCreated}' could not be authorized under workspace security policy.`
       );
     }
-    this.#recordManagedLedgerEntry(canonicalCreated);
+    try {
+      this.#recordManagedLedgerEntry(canonicalCreated);
+    } catch (ledgerError) {
+      this.#workspaceRoots.revokeManagedWorktree(canonicalCreated);
+      await runSafeGit(repoRoot, ['worktree', 'remove', '--force', canonicalCreated]).catch(
+        () => undefined
+      );
+      await runSafeGit(repoRoot, ['worktree', 'prune']).catch(() => undefined);
+      throw ledgerError;
+    }
 
     const headShaRes = await runSafeGit(canonicalCreated, ['rev-parse', 'HEAD']).catch(() => ({
       code: 1,
@@ -1266,15 +1343,18 @@ export class WorktreeManager {
       );
     }
 
+    const filterChatsAtEntryPath = (chats: readonly ChatSummary[]): ChatSummary[] =>
+      chats.filter((chat) => {
+        if (!chat.directory) return false;
+        try {
+          return realpathSync(path.resolve(chat.directory)) === entry.path;
+        } catch {
+          return path.resolve(chat.directory) === entry.path;
+        }
+      });
+
     const allActiveChats = await this.#chat.service.list({ includeArchived: false });
-    const chatsAtPath = allActiveChats.filter((chat) => {
-      if (!chat.directory) return false;
-      try {
-        return realpathSync(path.resolve(chat.directory)) === entry.path;
-      } catch {
-        return path.resolve(chat.directory) === entry.path;
-      }
-    });
+    const chatsAtPath = filterChatsAtEntryPath(allActiveChats);
 
     const removeCallerChatId = input.caller.mode === 'agent_session' ? input.caller.chatId : undefined;
     if (removeCallerChatId !== undefined) {
@@ -1298,150 +1378,192 @@ export class WorktreeManager {
       }
     }
 
-    const force = input.force === true;
-    if (!force) {
-      if (entry.dirty) {
-        throw new CliHttpError(
-          409,
-          'worktree_dirty',
-          `Worktree '${entry.path}' has uncommitted changes; pass --force to remove anyway.`
-        );
-      }
-      for (const chat of chatsAtPath) {
-        const inputs = await this.#chat.service.inputs(chat.chatId, { limit: 100 });
-        if (!isChatTurnSettled(chat, inputs)) {
-          throw new CliHttpError(
-            409,
-            'worktree_chat_busy',
-            `Chat '${chat.title}' (${chat.chatId}) in worktree '${entry.path}' is still active; pass --force to stop and remove.`
-          );
-        }
-      }
-    } else {
+    if (this.#removingWorktreePaths.has(entry.path)) {
+      throw new CliHttpError(
+        409,
+        'worktree_removal_in_progress',
+        `Worktree '${entry.path}' is currently being removed.`
+      );
+    }
+
+    this.#removingWorktreePaths.add(entry.path);
+    try {
+      const force = input.force === true;
       const dispatchRestores: Array<() => void | Promise<void>> = [];
-      let restored = false;
-      const restoreDispatches = async () => {
-        if (restored) return;
-        restored = true;
-        for (const restore of dispatchRestores) {
-          await Promise.resolve(restore()).catch(() => undefined);
-        }
-      };
 
       try {
-        for (const chat of chatsAtPath) {
-          const maybeRestore = await input.onBeforeForceStopChat?.(chat.chatId);
-          if (typeof maybeRestore === 'function') {
-            dispatchRestores.push(maybeRestore);
+        if (!force) {
+          if (entry.dirty) {
+            throw new CliHttpError(
+              409,
+              'worktree_dirty',
+              `Worktree '${entry.path}' has uncommitted changes; pass --force to remove anyway.`
+            );
           }
-          const inputs = await this.#chat.service.inputs(chat.chatId, { limit: 100 });
-          if (!isChatTurnSettled(chat, inputs)) {
-            try {
-              await this.#chat.service.stop(chat.chatId, { operationId: randomUUID() });
-            } catch (stopError) {
-              const fresh = await this.#chat.service.read(chat.chatId).catch(() => undefined);
-              if (
-                fresh === undefined ||
-                fresh.currentInputId !== undefined ||
-                fresh.currentExecutionId !== undefined
-              ) {
-                await restoreDispatches();
-                throw stopError;
-              }
-            }
-            const cleared = await this.#waitForChatExecutionCleared(chat.chatId, 5_000);
-            if (!cleared) {
-              await restoreDispatches();
+          for (const chat of chatsAtPath) {
+            const inputs = await this.#chat.service.inputs(chat.chatId, { limit: 100 });
+            if (!isChatTurnSettled(chat, inputs)) {
               throw new CliHttpError(
                 409,
-                'worktree_chat_stop_timeout',
-                `Chat '${chat.title}' (${chat.chatId}) in worktree '${entry.path}' did not finish stopping within timeout; worktree was preserved.`
+                'worktree_chat_busy',
+                `Chat '${chat.title}' (${chat.chatId}) in worktree '${entry.path}' is still active; pass --force to stop and remove.`
               );
             }
           }
+        } else {
+          for (const chat of chatsAtPath) {
+            const maybeRestore = await input.onBeforeForceStopChat?.(chat.chatId);
+            if (typeof maybeRestore === 'function') {
+              dispatchRestores.push(maybeRestore);
+            }
+            const inputs = await this.#chat.service.inputs(chat.chatId, { limit: 100 });
+            if (!isChatTurnSettled(chat, inputs)) {
+              try {
+                await this.#chat.service.stop(chat.chatId, { operationId: randomUUID() });
+              } catch (stopError) {
+                const fresh = await this.#chat.service.read(chat.chatId).catch(() => undefined);
+                if (
+                  fresh === undefined ||
+                  fresh.currentInputId !== undefined ||
+                  fresh.currentExecutionId !== undefined
+                ) {
+                  throw stopError;
+                }
+              }
+              const cleared = await this.#waitForChatExecutionCleared(chat.chatId, 5_000);
+              if (!cleared) {
+                throw new CliHttpError(
+                  409,
+                  'worktree_chat_stop_timeout',
+                  `Chat '${chat.title}' (${chat.chatId}) in worktree '${entry.path}' did not finish stopping within timeout; worktree was preserved.`
+                );
+              }
+            }
+          }
+        }
+
+        // Secondary real-time settle barrier immediately prior to destructive removal.
+        const currentActiveChats = await this.#chat.service.list({ includeArchived: false });
+        const recheckChats = filterChatsAtEntryPath(currentActiveChats);
+        const recheckById = new Map<string, ChatSummary>();
+        for (const c of chatsAtPath) recheckById.set(c.chatId, c);
+        for (const c of recheckChats) recheckById.set(c.chatId, c);
+
+        for (const chat of recheckById.values()) {
+          let fresh: ChatSummary;
+          let latestInputs: readonly ChatInputView[];
+          try {
+            [fresh, latestInputs] = await Promise.all([
+              this.#chat.service.read(chat.chatId),
+              this.#chat.service.inputs(chat.chatId, { limit: 200 })
+            ]);
+          } catch {
+            throw new CliHttpError(
+              409,
+              force ? 'worktree_chat_stop_timeout' : 'worktree_chat_busy',
+              `Failed to verify settle state for chat '${chat.title}' (${chat.chatId}) before removing worktree '${entry.path}'; worktree was preserved.`
+            );
+          }
+          if (fresh.status === 'archived') {
+            continue;
+          }
+          const dualIdsBusy =
+            fresh.currentInputId !== undefined || fresh.currentExecutionId !== undefined;
+          const tailUnsettled = !isChatTurnSettled(fresh, latestInputs);
+          if (force ? dualIdsBusy || tailUnsettled : tailUnsettled) {
+            throw new CliHttpError(
+              409,
+              force ? 'worktree_chat_stop_timeout' : 'worktree_chat_busy',
+              `Chat '${fresh.title}' (${fresh.chatId}) in worktree '${entry.path}' became active again before removal; worktree was preserved.`
+            );
+          }
         }
       } catch (error) {
-        await restoreDispatches();
+        for (const restore of dispatchRestores) {
+          await Promise.resolve(restore()).catch(() => undefined);
+        }
         throw error;
       }
-    }
 
-    const removeArgs = ['worktree', 'remove', ...(force ? ['--force'] : []), entry.path];
-    const rmRes = await runSafeGit(entry.repoRoot, removeArgs);
-    if (rmRes.code !== 0) {
-      throw new CliHttpError(
-        409,
-        'worktree_remove_failed',
-        rmRes.stderr.trim() || `git worktree remove failed for '${entry.path}'.`
-      );
-    }
-    await runSafeGit(entry.repoRoot, ['worktree', 'prune']).catch(() => undefined);
+      const removeArgs = ['worktree', 'remove', ...(force ? ['--force'] : []), entry.path];
+      const rmRes = await runSafeGit(entry.repoRoot, removeArgs);
+      if (rmRes.code !== 0) {
+        throw new CliHttpError(
+          409,
+          'worktree_remove_failed',
+          rmRes.stderr.trim() || `git worktree remove failed for '${entry.path}'.`
+        );
+      }
+      await runSafeGit(entry.repoRoot, ['worktree', 'prune']).catch(() => undefined);
 
-    this.#workspaceRoots.revokeManagedWorktree(entry.path);
-    this.#removeManagedLedgerEntry(entry.path);
+      this.#workspaceRoots.revokeManagedWorktree(entry.path);
+      this.#removeManagedLedgerEntry(entry.path);
 
-    const archivedChatIds: string[] = [];
-    if (input.archiveChats === true) {
-      const targetArchiveChats =
-        removeCallerChatId === undefined
-          ? chatsAtPath
-          : chatsAtPath.filter((c) => c.parentChatId === removeCallerChatId);
-      const backoffsMs = [40, 80, 160, 320];
-      const failedArchives: Array<{ readonly chatId: string; readonly reason: string }> = [];
+      const archivedChatIds: string[] = [];
+      if (input.archiveChats === true) {
+        const targetArchiveChats =
+          removeCallerChatId === undefined
+            ? chatsAtPath
+            : chatsAtPath.filter((c) => c.parentChatId === removeCallerChatId);
+        const backoffsMs = [40, 80, 160, 320];
+        const failedArchives: Array<{ readonly chatId: string; readonly reason: string }> = [];
 
-      for (const chat of targetArchiveChats) {
-        let archivedThisChat = false;
-        let lastErrorMessage = 'unknown archive error';
-        for (let attempt = 0; attempt < 5; attempt++) {
-          try {
-            const fresh = await this.#chat.service.read(chat.chatId);
-            if (fresh.status === 'archived') {
+        for (const chat of targetArchiveChats) {
+          let archivedThisChat = false;
+          let lastErrorMessage = 'unknown archive error';
+          for (let attempt = 0; attempt < 5; attempt++) {
+            try {
+              const fresh = await this.#chat.service.read(chat.chatId);
+              if (fresh.status === 'archived') {
+                archivedChatIds.push(chat.chatId);
+                archivedThisChat = true;
+                await input.onChatArchived?.(chat.chatId);
+                break;
+              }
+              await this.#chat.service.archive(chat.chatId, {
+                expectedRevision: fresh.revision
+              });
               archivedChatIds.push(chat.chatId);
               archivedThisChat = true;
               await input.onChatArchived?.(chat.chatId);
               break;
+            } catch (error) {
+              lastErrorMessage = error instanceof Error ? error.message : String(error);
+              const code = (error as { readonly code?: unknown })?.code;
+              if (
+                (code === 'revision_conflict' || code === 'chat_busy') &&
+                attempt < backoffsMs.length
+              ) {
+                await new Promise((resolve) => setTimeout(resolve, backoffsMs[attempt]!));
+                continue;
+              }
+              break;
             }
-            await this.#chat.service.archive(chat.chatId, {
-              expectedRevision: fresh.revision
-            });
-            archivedChatIds.push(chat.chatId);
-            archivedThisChat = true;
-            await input.onChatArchived?.(chat.chatId);
-            break;
-          } catch (error) {
-            lastErrorMessage = error instanceof Error ? error.message : String(error);
-            const code = (error as { readonly code?: unknown })?.code;
-            if (
-              (code === 'revision_conflict' || code === 'chat_busy') &&
-              attempt < backoffsMs.length
-            ) {
-              await new Promise((resolve) => setTimeout(resolve, backoffsMs[attempt]!));
-              continue;
-            }
-            break;
+          }
+          if (!archivedThisChat) {
+            failedArchives.push({ chatId: chat.chatId, reason: lastErrorMessage });
           }
         }
-        if (!archivedThisChat) {
-          failedArchives.push({ chatId: chat.chatId, reason: lastErrorMessage });
+
+        if (failedArchives.length > 0) {
+          const failedText = failedArchives.map((f) => `${f.chatId}: ${f.reason}`).join('; ');
+          throw new CliHttpError(
+            409,
+            'worktree_archive_incomplete',
+            `Worktree '${entry.path}' was removed, archived [${archivedChatIds.join(', ')}], but failed to archive [${failedText}].`
+          );
         }
       }
 
-      if (failedArchives.length > 0) {
-        const failedText = failedArchives.map((f) => `${f.chatId}: ${f.reason}`).join('; ');
-        throw new CliHttpError(
-          409,
-          'worktree_archive_incomplete',
-          `Worktree '${entry.path}' was removed, archived [${archivedChatIds.join(', ')}], but failed to archive [${failedText}].`
-        );
-      }
+      return {
+        removedPath: entry.path,
+        branch: entry.branch,
+        archivedChatIds,
+        forced: force
+      };
+    } finally {
+      this.#removingWorktreePaths.delete(entry.path);
     }
-
-    return {
-      removedPath: entry.path,
-      branch: entry.branch,
-      archivedChatIds,
-      forced: force
-    };
   }
 
   async #waitForChatExecutionCleared(chatId: string, timeoutMs: number): Promise<boolean> {
