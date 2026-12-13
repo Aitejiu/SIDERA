@@ -1305,7 +1305,7 @@ export interface ChatWorkspaceFileDiff {
 export interface LocalAppDescriptor {
   readonly id: string;
   readonly name: string;
-  readonly kind: 'system' | 'editor';
+  readonly kind: 'system' | 'editor' | 'terminal';
   readonly available: boolean;
   readonly supportsLine: boolean;
   readonly bundlePath?: string;

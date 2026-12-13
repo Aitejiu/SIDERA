@@ -1,4 +1,4 @@
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { constants as fsConstants, statSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -6,7 +6,7 @@ import path from 'node:path';
 export interface LocalAppDescriptor {
   readonly id: string;
   readonly name: string;
-  readonly kind: 'system' | 'editor';
+  readonly kind: 'system' | 'editor' | 'terminal';
   readonly available: boolean;
   readonly supportsLine: boolean;
   readonly bundlePath?: string;
@@ -24,10 +24,15 @@ export interface LocalAppExecRequest {
   readonly args: readonly string[];
 }
 
+export interface LocalAppExecutorOptions {
+  readonly shell: false;
+  readonly detached?: boolean;
+}
+
 export type LocalAppExecutor = (
   command: string,
   args: readonly string[],
-  options: { readonly shell: false }
+  options: LocalAppExecutorOptions
 ) => Promise<void>;
 
 export interface OpenLocalTargetInput {
@@ -112,6 +117,87 @@ const KNOWN_EDITORS: readonly EditorDefinition[] = [
   }
 ];
 
+interface TerminalDefinition {
+  readonly id: string;
+  readonly name: string;
+  readonly macAppBundles: readonly string[];
+  readonly cliNames: readonly string[];
+  readonly cliArgs: (dirTarget: string) => readonly string[];
+}
+
+const KNOWN_TERMINALS: readonly TerminalDefinition[] = [
+  {
+    id: 'ghostty',
+    name: 'Ghostty',
+    macAppBundles: ['Ghostty.app'],
+    cliNames: ['ghostty'],
+    cliArgs: (dirTarget) => [`--working-directory=${dirTarget}`]
+  },
+  {
+    id: 'iterm2',
+    name: 'iTerm2',
+    macAppBundles: ['iTerm.app'],
+    cliNames: [],
+    cliArgs: (dirTarget) => [dirTarget]
+  },
+  {
+    id: 'warp',
+    name: 'Warp',
+    macAppBundles: ['Warp.app'],
+    cliNames: ['warp-terminal'],
+    cliArgs: (dirTarget) => [dirTarget]
+  },
+  {
+    id: 'wezterm',
+    name: 'WezTerm',
+    macAppBundles: ['WezTerm.app'],
+    cliNames: ['wezterm'],
+    cliArgs: (dirTarget) => ['start', '--cwd', dirTarget]
+  },
+  {
+    id: 'kitty',
+    name: 'Kitty',
+    macAppBundles: ['kitty.app'],
+    cliNames: ['kitty'],
+    cliArgs: (dirTarget) => ['--directory', dirTarget]
+  },
+  {
+    id: 'alacritty',
+    name: 'Alacritty',
+    macAppBundles: ['Alacritty.app'],
+    cliNames: ['alacritty'],
+    cliArgs: (dirTarget) => ['--working-directory', dirTarget]
+  },
+  {
+    id: 'apple-terminal',
+    name: '系统终端',
+    macAppBundles: ['Terminal.app', path.join('Utilities', 'Terminal.app')],
+    cliNames: [],
+    cliArgs: (dirTarget) => [dirTarget]
+  },
+  {
+    id: 'gnome-terminal',
+    name: 'GNOME Terminal',
+    macAppBundles: [],
+    cliNames: ['gnome-terminal'],
+    cliArgs: (dirTarget) => [`--working-directory=${dirTarget}`]
+  },
+  {
+    id: 'konsole',
+    name: 'Konsole',
+    macAppBundles: [],
+    cliNames: ['konsole'],
+    cliArgs: (dirTarget) => ['--workdir', dirTarget]
+  },
+  {
+    id: 'xfce4-terminal',
+    name: 'Xfce Terminal',
+    macAppBundles: [],
+    cliNames: ['xfce4-terminal'],
+    cliArgs: (dirTarget) => [`--working-directory=${dirTarget}`]
+  }
+];
+
 function directoryExistsSync(candidate: string): boolean {
   try {
     return statSync(candidate).isDirectory();
@@ -164,7 +250,7 @@ function findCliInPath(
 
 /**
  * Pure passive filesystem probe (zero subprocess spawning) returning locally installed
- * editors alongside built-in system location/default actions.
+ * editors and native terminals alongside built-in system location/default actions.
  */
 export function discoverLocalApps(
   options: DiscoverLocalAppsOptions = {}
@@ -172,7 +258,12 @@ export function discoverLocalApps(
   const platform = options.platform ?? process.platform;
   const defaultAppDirs =
     platform === 'darwin'
-      ? ['/Applications', path.join(os.homedir(), 'Applications')]
+      ? [
+          '/Applications',
+          '/Applications/Utilities',
+          '/System/Applications/Utilities',
+          path.join(os.homedir(), 'Applications')
+        ]
       : [];
   const appDirs = options.applicationsDirs ?? defaultAppDirs;
   const pathEnv = options.pathEnv ?? process.env.PATH ?? '';
@@ -210,11 +301,100 @@ export function discoverLocalApps(
     });
   }
 
+  for (const terminal of KNOWN_TERMINALS) {
+    const bundlePath =
+      platform === 'darwin' && terminal.macAppBundles.length > 0
+        ? findBundlePath(terminal.macAppBundles, appDirs)
+        : undefined;
+    const cliPath =
+      terminal.cliNames.length > 0
+        ? findCliInPath(terminal.cliNames, pathEnv, platform)
+        : undefined;
+    if (bundlePath === undefined && cliPath === undefined) continue;
+    apps.push({
+      id: terminal.id,
+      name: terminal.name,
+      kind: 'terminal',
+      available: true,
+      supportsLine: false,
+      ...(bundlePath === undefined ? {} : { bundlePath }),
+      ...(cliPath === undefined ? {} : { cliPath })
+    });
+  }
+
   return apps;
 }
 
-export const defaultLocalAppExecutor: LocalAppExecutor = (command, args, options) =>
-  new Promise((resolve, reject) => {
+const DETACHED_LAUNCH_SETTLE_MS = 120;
+
+export const defaultLocalAppExecutor: LocalAppExecutor = (command, args, options) => {
+  if (options.detached === true) {
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      let settleTimer: ReturnType<typeof setTimeout> | undefined;
+      let child: ReturnType<typeof spawn>;
+
+      try {
+        child = spawn(command, [...args], {
+          shell: false,
+          detached: true,
+          stdio: 'ignore',
+          windowsHide: true
+        });
+      } catch (error) {
+        reject(error instanceof Error ? error : new Error(String(error)));
+        return;
+      }
+
+      const finish = (error?: Error) => {
+        if (settled) return;
+        settled = true;
+        if (settleTimer !== undefined) {
+          clearTimeout(settleTimer);
+          settleTimer = undefined;
+        }
+        child.removeListener('error', onError);
+        child.removeListener('spawn', onSpawn);
+        child.removeListener('exit', onEarlyExit);
+        if (error !== undefined) {
+          reject(error);
+          return;
+        }
+        child.unref();
+        resolve();
+      };
+
+      const onError = (error: Error) => {
+        finish(error);
+      };
+
+      const onSpawn = () => {
+        if (settled) return;
+        settleTimer = setTimeout(() => {
+          finish();
+        }, DETACHED_LAUNCH_SETTLE_MS);
+        settleTimer.unref?.();
+      };
+
+      const onEarlyExit = (code: number | null, signal: NodeJS.Signals | null) => {
+        if (code === 0) {
+          finish();
+          return;
+        }
+        const reason =
+          signal !== null
+            ? `exited immediately with signal ${signal}`
+            : `exited immediately with code ${code ?? 'unknown'}`;
+        finish(new Error(`Terminal launcher '${path.basename(command)}' ${reason}.`));
+      };
+
+      child.once('error', onError);
+      child.once('spawn', onSpawn);
+      child.once('exit', onEarlyExit);
+    });
+  }
+
+  return new Promise((resolve, reject) => {
     execFile(
       command,
       [...args],
@@ -232,6 +412,7 @@ export const defaultLocalAppExecutor: LocalAppExecutor = (command, args, options
       }
     );
   });
+};
 
 function buildOpenInvocation(
   app: LocalAppDescriptor,
@@ -261,6 +442,19 @@ function buildOpenInvocation(
     };
   }
 
+  if (app.kind === 'terminal') {
+    const dirTarget = isDirectory ? targetPath : path.dirname(targetPath);
+    if (platform === 'darwin' && app.bundlePath !== undefined) {
+      return { command: 'open', args: ['-a', app.bundlePath, dirTarget] };
+    }
+    const terminal = KNOWN_TERMINALS.find((item) => item.id === app.id);
+    if (app.cliPath !== undefined) {
+      const args = terminal ? terminal.cliArgs(dirTarget) : [dirTarget];
+      return { command: app.cliPath, args };
+    }
+    throw new LocalAppError(409, 'local_app_unavailable', `Local application '${app.id}' is not available.`);
+  }
+
   const editor = KNOWN_EDITORS.find((item) => item.id === app.id);
   const lineTarget = line !== undefined && !isDirectory ? `${targetPath}:${line}` : undefined;
   if (lineTarget !== undefined && app.cliPath !== undefined && editor !== undefined) {
@@ -280,7 +474,8 @@ function buildOpenInvocation(
 const KNOWN_APP_IDS = new Set<string>([
   'reveal',
   'system-default',
-  ...KNOWN_EDITORS.map((item) => item.id)
+  ...KNOWN_EDITORS.map((item) => item.id),
+  ...KNOWN_TERMINALS.map((item) => item.id)
 ]);
 
 /**
@@ -316,8 +511,12 @@ export async function openLocalTarget(
     platform
   );
   const executor = input.executor ?? defaultLocalAppExecutor;
+  const execOptions: LocalAppExecutorOptions =
+    app.kind === 'terminal' && invocation.command !== 'open'
+      ? { shell: false, detached: true }
+      : { shell: false };
   try {
-    await executor(invocation.command, invocation.args, { shell: false });
+    await executor(invocation.command, invocation.args, execOptions);
   } catch (error) {
     throw new LocalAppError(
       502,
@@ -325,10 +524,15 @@ export async function openLocalTarget(
       error instanceof Error ? error.message : 'Failed to open target with the requested local application.'
     );
   }
+  const resolvedTargetPath =
+    app.kind === 'terminal' && !input.isDirectory
+      ? path.dirname(input.targetPath)
+      : input.targetPath;
+
   return {
     opened: true,
     appId,
-    targetPath: input.targetPath,
+    targetPath: resolvedTargetPath,
     command: invocation.command,
     args: invocation.args
   };

@@ -37,6 +37,7 @@ import {
 import type { TurnDiffReviewRequest } from './TurnChangesCard.js';
 import { isChatRunning } from './chatOverview.js';
 import { ShareConversationTrigger } from '../task-space/index.js';
+import { WorkspaceTerminalTrigger } from '../workspace-terminal/index.js';
 import type {
   ChatDirectorySuggestion,
   ChatSummary,
@@ -746,6 +747,11 @@ export function ChatHeaderBar({
           <span>工作区文件</span>
         </button>
         ) : null}
+
+        <WorkspaceTerminalTrigger
+          chatId={chat.chatId}
+          chatDirectory={chat.directory}
+        />
 
         <ShareConversationTrigger
           chatId={chat.chatId}
