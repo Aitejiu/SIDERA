@@ -76,6 +76,7 @@ import { middleEllipsis } from '../shared/ui/middleEllipsis.js';
 import { matchesAnyPinyin } from '../shared/ui/pinyinMatch.js';
 import { stripTodoInlineMarkdown } from '../features/chat/todoSummary.js';
 import { isTopOverlay, pushOverlay, removeOverlay } from '../shared/ui/overlayStack.js';
+import { ProjectTaskSpaceNavSlot } from '../features/task-space/index.js';
 
 export interface WorkbenchSidebarProps {
   readonly active: SidebarSection;
@@ -142,6 +143,8 @@ export interface WorkbenchSidebarProps {
   readonly appearanceButtonRef?: RefObject<HTMLButtonElement | null>;
   readonly isDrawer?: boolean;
   readonly showSessionTree?: boolean;
+  readonly activeTaskSpaceProject?: string | null;
+  readonly onOpenTaskSpace?: (projectDirectory: string) => void;
 }
 
 function updatedLabel(value: string): string {
@@ -523,7 +526,9 @@ export function WorkbenchSidebar({
   appearanceOpen = false,
   appearanceButtonRef,
   isDrawer = false,
-  showSessionTree = true
+  showSessionTree = true,
+  activeTaskSpaceProject = null,
+  onOpenTaskSpace
 }: WorkbenchSidebarProps) {
   const asideRef = useRef<HTMLElement>(null);
   const [searchQuery, setSearchQuery] = useState('');
@@ -2745,6 +2750,14 @@ export function WorkbenchSidebar({
                             </div>
                             {expanded ? (
                               <div className="workbench-project-group__sessions">
+                                {group.path !== null ? (
+                                  <ProjectTaskSpaceNavSlot
+                                    projectPath={group.path}
+                                    projectLabel={group.label}
+                                    active={activeTaskSpaceProject === group.path}
+                                    onOpen={onOpenTaskSpace}
+                                  />
+                                ) : null}
                                 {renderProjectGroupBody(group)}
                               </div>
                             ) : null}

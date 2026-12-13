@@ -102,6 +102,11 @@ import { SkillsPage } from './features/skills/SkillsPage.js';
 import { SkillDetailPage } from './features/skills/SkillDetailPage.js';
 import { Dialog } from './shared/ui/Dialog.js';
 import { ErrorNotice } from './features/config/layout.js';
+import {
+  ProjectTaskSpacePage,
+  notifyTaskSpaceUpdated,
+  subscribeTaskSpaceNavigate
+} from './features/task-space/index.js';
 
 const TAB_STORAGE_KEY = 'sidera.workspace-tabs.v2';
 const LEGACY_TAB_STORAGE_KEY = 'sidera.chat-tabs.v1';
@@ -144,6 +149,7 @@ type Route =
       readonly subtopic?: string;
     }
   | { readonly kind: 'chat'; readonly id: string }
+  | { readonly kind: 'task-space'; readonly project: string }
   | { readonly kind: 'roles' }
   | { readonly kind: 'role'; readonly id: string }
   | { readonly kind: 'runtimes' }
@@ -187,6 +193,10 @@ function readRoute(): Route {
   if (chat) {
     const id = decodeId(chat[1]);
     return id === null ? { kind: 'unknown', path: pathname } : { kind: 'chat', id };
+  }
+  if (pathname === '/task-space' || pathname === '/task-space/') {
+    const project = new URLSearchParams(window.location.search).get('project')?.trim() ?? '';
+    return project === '' ? { kind: 'chat-list' } : { kind: 'task-space', project };
   }
   if (pathname === '/roles' || pathname === '/roles/') return { kind: 'roles' };
   const role = pathname.match(/^\/roles\/([^/]+)\/?$/);
@@ -1023,7 +1033,10 @@ export function App() {
 
   useEffect(() => {
     const isChatRoute =
-      route.kind === 'chat' || route.kind === 'chat-list' || route.kind === 'chat-draft';
+      route.kind === 'chat' ||
+      route.kind === 'chat-list' ||
+      route.kind === 'chat-draft' ||
+      route.kind === 'task-space';
     const period = hasBackgroundRunningChat
       ? 1_000
       : isChatRoute && chats.length > 0
@@ -1209,7 +1222,10 @@ export function App() {
 
   useEffect(() => {
     const workspaceEligible =
-      route.kind === 'chat' || route.kind === 'chat-list' || route.kind === 'chat-draft';
+      route.kind === 'chat' ||
+      route.kind === 'chat-list' ||
+      route.kind === 'chat-draft' ||
+      route.kind === 'task-space';
     const rolesReady = !(loadingRoles && roles.length === 0);
     for (const chat of chats) {
       if (chat.status !== 'active') continue;
@@ -1574,6 +1590,24 @@ export function App() {
     },
     [chats, go, openObject, refreshChats]
   );
+  const handleOpenTaskSpace = useCallback(
+    (project: string) => {
+      go(`/task-space?project=${encodeURIComponent(project)}`, {
+        kind: 'task-space',
+        project
+      });
+      setTabs((current) => ({ ...current, activeKey: null }));
+    },
+    [go]
+  );
+  useEffect(
+    () =>
+      subscribeTaskSpaceNavigate((target) => {
+        if (target.kind === 'board') handleOpenTaskSpace(target.project);
+        else handleOpenChat(target.chatId);
+      }),
+    [handleOpenChat, handleOpenTaskSpace]
+  );
   const handleOpenChatRef = useRef(handleOpenChat);
   handleOpenChatRef.current = handleOpenChat;
 
@@ -1594,6 +1628,15 @@ export function App() {
     };
     const onChatsChanged = () => {
       void refreshChats();
+      notifyTaskSpaceUpdated({ reason: 'chats.changed' });
+    };
+    const onTaskSpaceUpdated = (event: MessageEvent<string>) => {
+      const payload = parsePayload(event.data);
+      notifyTaskSpaceUpdated({
+        reason: 'task_space.updated',
+        ...(typeof payload?.projectKey === 'string' ? { projectKey: payload.projectKey } : {}),
+        ...(typeof payload?.taskId === 'string' ? { taskId: payload.taskId } : {})
+      });
     };
     const onCatalogChanged = (event: MessageEvent<string>) => {
       const payload = parsePayload(event.data);
@@ -1628,12 +1671,14 @@ export function App() {
     };
 
     source.addEventListener?.('chats.changed', onChatsChanged as EventListener);
+    source.addEventListener?.('task_space.updated', onTaskSpaceUpdated as EventListener);
     source.addEventListener?.('catalog.changed', onCatalogChanged as EventListener);
     source.addEventListener?.('chat.unread', onChatUnread as EventListener);
     source.addEventListener?.('ui.open_chat', onUiOpenChat as EventListener);
 
     return () => {
       source.removeEventListener?.('chats.changed', onChatsChanged as EventListener);
+      source.removeEventListener?.('task_space.updated', onTaskSpaceUpdated as EventListener);
       source.removeEventListener?.('catalog.changed', onCatalogChanged as EventListener);
       source.removeEventListener?.('chat.unread', onChatUnread as EventListener);
       source.removeEventListener?.('ui.open_chat', onUiOpenChat as EventListener);
@@ -2162,7 +2207,10 @@ export function App() {
   }, [refreshResources, refreshRoles]);
 
   const sidebarActive: SidebarSection =
-    route.kind === 'chat-list' || route.kind === 'chat' || route.kind === 'chat-draft'
+    route.kind === 'chat-list' ||
+    route.kind === 'chat' ||
+    route.kind === 'chat-draft' ||
+    route.kind === 'task-space'
       ? 'chats'
       : route.kind === 'roles' || route.kind === 'role'
         ? 'roles'
@@ -2224,7 +2272,10 @@ export function App() {
   ]);
 
   const isChatSection =
-    route.kind === 'chat-list' || route.kind === 'chat' || route.kind === 'chat-draft';
+    route.kind === 'chat-list' ||
+    route.kind === 'chat' ||
+    route.kind === 'chat-draft' ||
+    route.kind === 'task-space';
   const showGlobalSidebar = !isNarrowViewport;
   const globalRailWidth = showGlobalSidebar
     ? layoutPrefs.globalSidebarCollapsed
@@ -2470,7 +2521,14 @@ export function App() {
   const chatPanel = (
     <>
       {newChatOpen || !activeChat ? objectTabsBar : null}
-      {newChatOpen ? (
+      {route.kind === 'task-space' ? (
+        <ProjectTaskSpacePage
+          project={route.project}
+          roles={roles}
+          onOpenChat={handleOpenChat}
+          onChatMutated={() => void refreshChats()}
+        />
+      ) : newChatOpen ? (
         renderDraftHero(true)
       ) : activeChat ? (
         <ChatWorkspace
@@ -2932,6 +2990,8 @@ export function App() {
       appearanceButtonRef={sidebarAppearanceBtnRef}
       isDrawer={isDrawer}
       showSessionTree={isChatSection}
+      activeTaskSpaceProject={route.kind === 'task-space' ? route.project : null}
+      onOpenTaskSpace={handleOpenTaskSpace}
     />
   );
 

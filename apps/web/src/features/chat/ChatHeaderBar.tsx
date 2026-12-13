@@ -36,6 +36,7 @@ import {
 } from './recentWorkspaces.js';
 import type { TurnDiffReviewRequest } from './TurnChangesCard.js';
 import { isChatRunning } from './chatOverview.js';
+import { ShareConversationTrigger } from '../task-space/index.js';
 import type {
   ChatDirectorySuggestion,
   ChatSummary,
@@ -745,6 +746,14 @@ export function ChatHeaderBar({
           <span>工作区文件</span>
         </button>
         ) : null}
+
+        <ShareConversationTrigger
+          chatId={chat.chatId}
+          chatTitle={chat.title}
+          chatDirectory={workspaceSummary?.git?.repoRoot ?? chat.directory}
+          chats={chats}
+          onOpenChat={onOpenChat}
+        />
 
         <button
           type="button"
