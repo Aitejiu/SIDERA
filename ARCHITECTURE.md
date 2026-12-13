@@ -22,7 +22,9 @@ Mac / Linux 用户从角色页或运行时页开始：工作台通过统一底�
 | [Runtime 接入](packages/runtime/ARCHITECTURE.md) | 安装发现与能力、原生适配、执行、Session、进程和事件；资源正文读取合同 |
 | [聊天管理](packages/chat/ARCHITECTURE.md) | 聊天、输入与引用、队列、控制、记录和原生会话关联 |
 | [产品入口](apps/server/ARCHITECTURE.md) | 启动时装配、本机连接管理（含[托管记忆](docs/api/memory-connections.md)）、HTTP/SSE |
-| [产品界面](apps/web/ARCHITECTURE.md) | 角色配置、页面与标签导航、聊天交互和客户端草稿 |
+| [产品界面](ui-redesign/) | 角色配置、页面与标签导航、聊天交互和客户端草稿 |
+
+`ui-redesign/` 是默认生产 Web UI 构建源。根目录 `npm run build` 同时构建[原版 Web](apps/web/ARCHITECTURE.md) 与新版界面，服务端 `resolveWebDistDir()` 优先读取 `ui-redesign/dist`。
 
 产品入口消费各模块公开接口；chat 可调用 catalog/runtime；catalog 可读取 runtime 的公开能力描述；runtime 不依赖 catalog/chat 的内部对象或存储。Web 只消费公开 API，不导入后端或厂商协议。server/web 属于同一产品层，不是新增两块业务内核。
 

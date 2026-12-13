@@ -1,0 +1,277 @@
+import React, { useState, useEffect, useRef, useContext, createContext, useLayoutEffect } from 'react';
+import { createPortal } from 'react-dom';
+import { Check, ChevronDown, Search, X, Copy, Bot } from 'lucide-react';
+export type Row = Record<string, any>;
+export const id = () => crypto.randomUUID(),
+  base = (s = '') => s.split('/').pop() || s,
+  clock = (d: string) => new Date(d).toTimeString().slice(0, 5),
+  date = (s: string) => new Date(s).toLocaleDateString('zh-CN', {
+    month: 'numeric',
+    day: 'numeric'
+  });
+export const matches = (q: string, ...s: any[]) => s.join(' ').toLowerCase().includes(q.trim().toLowerCase());
+export const active = (x: Row) => !x.archived;
+export const by = (xs: Row[], k: string, v: any) => xs.find(x => x[k] === v);
+export const ctx = createContext<any>(null),
+  useApp = () => useContext(ctx);
+export function notice(s: string) {
+  window.dispatchEvent(new CustomEvent('notice', {
+    detail: s
+  }));
+}
+export async function run(f: () => any) {
+  try {
+    await f();
+  } catch (e: any) {
+    notice(e.message);
+  }
+}
+export async function api(path: string, body?: any, method = body === undefined ? 'GET' : 'POST', raw = false) {
+  const file = body instanceof File;
+  const r = await fetch('/api/' + path, {
+    method,
+    headers: file ? {
+      'Content-Type': 'application/octet-stream',
+      'X-Filename': encodeURIComponent(body.name),
+      'X-Client-Upload-Id': id()
+    } : body !== undefined ? {
+      'Content-Type': 'application/json'
+    } : {},
+    body: file ? body : JSON.stringify(body)
+  });
+  const v = await r.json();
+  if (!r.ok) throw Object.assign(Error(v.message || v.error?.message || v.error || r.statusText), {
+    status: r.status
+  });
+  return raw ? v : v.data;
+}
+export function useGet(path?: string, version = 0) {
+  const [result, set] = useState<any>({});
+  useEffect(() => {
+    let live = true;
+    if (path) api(path).then(data => live && set({
+      path,
+      data
+    })).catch(error => live && set({
+      path,
+      error
+    }));
+    return () => {
+      live = false;
+    };
+  }, [path, version]);
+  return result.path === path ? result : {};
+}
+export function saved<T>(k: string, v: T): [T, React.Dispatch<React.SetStateAction<T>>] {
+  const pair = useState<T>(() => JSON.parse(localStorage.getItem('astra:' + k) ?? 'null') ?? v);
+  useEffect(() => localStorage.setItem('astra:' + k, JSON.stringify(pair[0])), [pair[0]]);
+  return pair;
+}
+export function Icon({
+  i: I,
+  label,
+  doIt,
+  className = '',
+  ...rest
+}: any) {
+  return <button type="button" title={label} aria-label={label} className={'icon ' + className} onClick={doIt} {...rest}><I /></button>;
+}
+export function Clip({
+  text
+}: any) {
+  return <Icon i={Copy} label="复制" doIt={() => run(async () => {
+    await navigator.clipboard.writeText(text);
+    notice('已复制');
+  })} />;
+}
+export function Avatar({
+  role
+}: any) {
+  let s = role?.avatar?.split(':');
+  return <span className={'avatar a' + (role?.name?.charCodeAt(0) || 0) % 4}>{s?.[0] === 'emoji' ? s[1] : role?.name?.slice(0, 1) || <Bot />}</span>;
+}
+export function Tabs({
+  items,
+  value,
+  on,
+  bar = false
+}: any) {
+  return <div className={bar ? 'tabs' : 'seg'}>{items.map((x, i) => <button type="button" key={i} aria-pressed={value === i} onClick={() => on(i)}>{x}</button>)}</div>;
+}
+export function SearchBox({
+  q,
+  set,
+  hint = '搜索'
+}: any) {
+  return <div className="search line"><Search /><input aria-label={hint} placeholder={hint} value={q} onChange={e => set(e.target.value)} />{q && <Icon label="清空" i={X} doIt={() => set('')} />}</div>;
+}
+export function Modal({
+  title,
+  close,
+  children,
+  drawer = false, wide = false
+}: any) {
+  const ref = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const prev = document.activeElement as HTMLElement;
+    ;
+    (ref.current?.querySelector<HTMLElement>('input:not([type=checkbox]),textarea') || ref.current)?.focus({
+      preventScroll: true
+    });
+    return () => prev?.focus({
+      preventScroll: true
+    });
+  }, []);
+  return createPortal(<div className="shade" onMouseDown={e => {
+    if (e.target === e.currentTarget) close();
+  }}><div ref={ref} tabIndex={-1} role="dialog" aria-modal aria-label={title} className={'modal '+(drawer?'sheet ': '')+(wide?'wide':'')} onKeyDown={e => {
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        close();
+      }
+      if(e.key==='Tab'&&document.querySelector('.popup'))return
+      if (e.key === 'Tab') {
+        const all = [...e.currentTarget.querySelectorAll<HTMLElement>('input,button,textarea,[tabindex="0"]')].filter(n => !n.matches(':disabled') && n.offsetHeight);
+        let last = all.at(-1);
+        if (e.shiftKey && (document.activeElement === all[0] || document.activeElement === ref.current)) {
+          e.preventDefault();
+          last?.focus();
+        } else if (!e.shiftKey && document.activeElement === last) {
+          e.preventDefault();
+          all[0]?.focus();
+        }
+      }
+    }}><header className="line"><h2 className="grow">{title}</h2><Icon label="关闭弹窗" i={X} doIt={close} /></header><div className="form">{children}</div></div></div>, document.body);
+}
+export function Pop({
+  button,
+  children,
+  open,
+  on,
+  width = 256
+}: any) {
+  const [local, set] = useState(false),
+    is = open ?? local,
+    change = on || set,
+    anchor = useRef<HTMLSpanElement>(null),
+    box = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    if (!is) return;
+    const el = box.current!,
+      a = anchor.current!,
+      r = a.getBoundingClientRect(),
+      up = r.top > innerHeight / 2;
+    Object.assign(el.style, {
+      maxHeight: Math.max(120, (up ? r.top : innerHeight - r.bottom) - 16) + 'px',
+      left: Math.max(8, Math.min(innerWidth - el.offsetWidth - 8, r.left)) + 'px',
+      [up ? 'bottom' : 'top']: (up ? innerHeight - r.top + 6 : r.bottom + 6) + 'px'
+    });
+    const hide = (e: any) => {
+      if (!a.contains(e.target) && !el.contains(e.target)) change(false);
+    };
+    const key = (e: KeyboardEvent) => {
+      if (e.key === 'Escape'||e.key==='Tab') {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        change(false);
+        a.querySelector('button')?.focus();
+      }
+    };
+    document.addEventListener('pointerdown', hide, true);
+    document.addEventListener('keydown', key, true);
+    el.querySelector<HTMLElement>('input,button:not(:disabled)')?.focus({
+      preventScroll: true
+    });
+    return () => {
+      document.removeEventListener('pointerdown', hide, true);
+      document.removeEventListener('keydown', key, true);
+    };
+  }, [is]);
+  return <><span className="anchor" ref={anchor}>{React.cloneElement(button, {
+        'aria-expanded': !!is,
+        onClick: () => change(!is)
+      })}</span>{is && createPortal(<div ref={box} className="popup" style={{
+      width
+    }} onKeyDown={e => {
+      if (['ArrowUp', 'ArrowDown', 'Enter'].includes(e.key)) {
+        const els = [...e.currentTarget.querySelectorAll<HTMLButtonElement>('button:not(:disabled)')],
+          i = els.indexOf(e.target as HTMLButtonElement);
+        e.preventDefault();
+        if (e.key === 'Enter') els[Math.max(0, i)]?.click();else els[(i + (e.key === 'ArrowDown' ? 1 : -1) + els.length) % els.length]?.focus();
+      }
+    }}>{children(() => {
+      change(false);
+      anchor.current?.querySelector('button')?.focus({preventScroll:true});
+    })}</div>, document.body)}</>;
+}
+export function Options({
+  options,
+  value,
+  on,
+  close
+}: any) {
+  const [q, set] = useState('');
+  return <>{options.length > 3 && <SearchBox q={q} set={set} />}<div role="listbox">{options.filter(x => matches(q, x.label, x.hint)).map((x, i) => <button key={i} role="option" aria-selected={x.id === value} disabled={x.disabled} onClick={() => {
+        close();
+        on(x.id, x);
+      }}>{x.icon}<span className="grow">{x.label}{x.hint && <small>{x.hint}</small>}</span>{x.id === value && <Check />}</button>)}</div>{!options.length && <small>暂无可选项</small>}</>;
+}
+export function Pick({
+  options,
+  value,
+  on,
+  label,
+  button,
+  ...props
+}: any) {
+  const opts = options.map(x => typeof x === 'string' ? {
+    label: x,
+    id: x
+  } : x);
+  return <Pop width={310} {...props} button={button || <button className="pick" aria-label={label}><span className="cut grow">{opts.find(x => x.id === value)?.label || value || label}</span><ChevronDown /></button>}>{close => <Options {...{
+      options: opts,
+      value,
+      on,
+      close
+    }} />}</Pop>;
+}
+export function Field({
+  label,
+  value,
+  on,
+  multi = false,
+  ...props
+}: any) {
+  let El = multi ? 'textarea' : 'input';
+  return <label>{label}{React.createElement(El, {
+      value: value ?? '',
+      onChange: e => on(e.target.value),
+      ...props
+    })}</label>;
+}
+export function Empty({
+  children = '暂无记录'
+}: any) {
+  return <div className="empty">{children}</div>;
+}
+export function Menu({
+  items,
+  button
+}: any) {
+  return <Pop button={button}>{close => items.filter(Boolean).map(([I, s, f], i) => <button key={i} onClick={() => {
+      close();
+      run(f);
+    }}><I />{s}</button>)}</Pop>;
+}
+export const permissions = {
+  'full-access': '全自动',
+  auto: '询问确认',
+  'accept-edits': '自动接受编辑',
+  plan: '只读规划',
+  inherit: '继承本机配置'
+};
+export const modes = (rt: any) => Object.entries(permissions).map(([id, label]) => ({
+  id,
+  label,
+  disabled: !rt?.capabilities?.permissionModes?.constraints?.supportedModes?.includes(id)
+}));

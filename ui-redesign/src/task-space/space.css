@@ -1,0 +1,78 @@
+.chatHost:not([hidden]){display:contents}
+.chatHost[hidden]{display:none}
+.crumb .shareBtn{white-space:nowrap;flex:none}
+.projectNav{margin:2px 0 4px 14px;color:var(--sub);width:calc(100% - 14px);padding:6px 9px}
+.projectNav small,.cat{border-radius:5px;background:var(--hover);padding:1px 5px;font-size:11px}
+.projectNav svg,.taskRow small svg{width:14px;height:14px}
+.projectNav[aria-pressed=true],.cat.feature,.in_progress>.line>svg,.running,.projectNav small:has(svg){background:var(--wash);color:var(--accent,#465bb3)}
+.projectNav .attn,.focusBand,.cat.research{background:color-mix(in srgb,#ca8624 10%,var(--paper));color:color-mix(in srgb,#cf841d 65%,var(--ink))}
+.actual{display:flex;align-items:center;margin-left:24px}
+.space,.stack{display:flex;flex-direction:column;gap:12px}
+.space{flex:1;gap:0}
+.spaceHead{height:57px;flex:none;padding:0 21px}
+.spaceHead>small{max-width:32%}
+.boardArea{display:flex;flex:1;min-height:0}
+.boardScroll{flex:1;padding:13px 27px 55px;container-type:inline-size}
+.boardTitle{margin-bottom:27px;flex-wrap:wrap;gap:12px}
+.boardTitle h1{font-size:21px}
+.toolsPanel{width:clamp(258px,21%,336px);padding:18px 21px;border-left:1px solid var(--edge)}
+.toolsBody hr{margin:10px 0}
+.manager,.writeBoard{padding:10px 12px;background:var(--soft);color:var(--sub)}
+.lanes{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:17px}
+.lane>.line{padding:0 2px 12px;border-bottom:1px solid var(--edge);gap:7px}
+.lane>.line>svg{color:var(--sub);width:15px}
+.in_progress>.line>svg{border-radius:100%;color:var(--accent,#465bb3)}
+.done>.line>svg{color:var(--ok)}
+.addFirst,.noTask{width:100%;padding:16px 3px;color:var(--sub)}
+.addFirst{margin-top:8px;padding:8px 4px}
+.taskRow{background:var(--panel);border:1px solid var(--edge);border-radius:8px;margin-top:10px;overflow:hidden}
+.taskRow:hover{border-color:color-mix(in srgb,var(--sub) 35%,var(--edge))}
+.taskBody{flex-direction:column;align-items:flex-start;padding:13px;width:100%;gap:8px}
+.taskBody small,.taskBody b{max-width:100%}
+.taskBody:hover{background:var(--soft)}
+.taskRow>.line{padding:2px 12px 9px;min-height:34px}
+.taskRow>.line button{padding:3px;color:var(--sub);font-size:12px}
+.cat.bugfix,.unshare{color:var(--bad)}
+.taskList .lane+.lane{margin-top:30px}
+.taskList .taskRow{display:flex;align-items:center;margin:0;border:none;border-bottom:1px solid var(--edge);background:none;border-radius:0}
+.taskList .taskRow>.line{padding:4px 9px;max-width:40%}
+.taskList .taskBody{flex:1;flex-direction:row;align-items:center;flex-wrap:wrap;padding:12px 6px}
+.focusBand{margin-bottom:27px;padding:15px 18px;border-radius:8px}
+.focusTask{color:var(--ink);margin-top:8px;gap:8px}
+.focusTask+.focusTask{border-top:1px solid var(--edge);padding-top:9px}
+.focusTask .line button.grow{padding-left:0}
+.focusTask p,.relayEvent p,.turnText{white-space:pre-wrap;overflow-wrap:anywhere}
+.modal.sheet{margin-left:auto;width:min(510px,100%);max-height:none;height:100dvh;border-radius:0;animation:slideIn .17s ease-out}
+@keyframes slideIn{from{transform:translateX(32px);opacity:.5}}
+.sheet .tabs{justify-content:space-between}
+.relayEvent{border-left:2px solid var(--edge);padding-left:12px}
+.deliver{display:grid;grid-template-columns:minmax(142px,35%) minmax(0,1fr);gap:9px}
+.turns{height:31dvh;min-height:145px;border-block:1px solid var(--edge)}
+.turn{padding:11px 5px}
+.turn+.turn{border-top:1px solid var(--edge)}
+.turn label{cursor:pointer}
+.turn summary,.packet>summary{display:flex;width:100%;padding:6px 4px;color:var(--sub)}
+.turn summary:hover,.packet>summary:hover{background:var(--soft)}
+.turn summary{padding-left:26px}
+.turn details[open]>summary svg,.packet[open]>summary svg{transform:rotate(180deg)}
+.turnText{padding:12px;background:var(--soft);margin:6px 0;border-radius:6px;line-height:1.8}
+.turnText p{margin-top:6px}
+.packet{border-block-start:1px solid var(--edge);padding-top:8px}
+.packet .stack{padding:12px 0}
+.unshare{align-self:flex-end}
+@container(max-width:615px){
+ .lanes{grid-template-columns:1fr;gap:24px}
+ .boardTitle{gap:7px}
+ .boardTitle h1{font-size:17px}
+ .boardTitle button{font-size:12px;padding:6px}
+ .taskList .taskRow{flex-direction:column;align-items:stretch}
+ .taskList .taskRow>.line{max-width:none}
+}
+@media(max-width:820px){
+ .boardScroll{padding:14px 16px}
+ .spaceHead{padding:0 12px 0 45px}
+ .spaceHead button[aria-label="展开侧栏"]{display:none}
+ .shareBtn span{display:none}
+ .sheet .tabs button{padding:8px 5px}
+}
+@media(prefers-reduced-motion:reduce){.modal.sheet{animation:none}}

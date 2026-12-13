@@ -1,0 +1,182 @@
+.studio .heading{border-bottom:1px solid var(--edge);padding-bottom:19px;margin-bottom:20px}
+.studio .heading h1{font-size:21px}
+.studio .row{padding-block:12px}
+.studio .row:hover{background:var(--soft)}
+.studio .row .grow.line{gap:12px}
+.studio .row .grow.line:hover{background:none}
+.studio .row .grow.line>svg{width:19px;height:19px;color:var(--sub)}
+.studio .row b{font-size:14px}
+.brandUpdate{color:var(--accent,#465bb3)}
+.versionBand{padding:12px 14px;border-radius:7px;background:var(--soft)}
+.versionBand .line>svg{width:19px;height:19px;color:var(--ok)}
+.versionBand .line:has(.primary)>svg{color:var(--accent,#465bb3)}
+.versionBand [role=alert]{color:var(--bad);margin-top:8px}
+.versionBand details{padding-top:10px}
+.versionBand pre{max-height:230px;overflow:auto;white-space:pre-wrap}
+.copyUpgrade{font-size:12px;padding:4px 0 0;color:var(--sub)}
+@media(max-width:760px){
+ .studio .heading{gap:6px;padding:0 0 14px}
+ .studio .heading .grow{padding-left:32px}
+ .studio .heading button{font-size:12px;padding:6px}
+}
+
+.workspace{--rail-width:64px}
+.switcher{display:flex;flex-direction:column;align-items:center;width:var(--rail-width);flex:none;background:var(--paper);border-right:1px solid var(--edge);padding:18px 0 12px;gap:6px;overflow:auto}
+.switcher .railLogo{width:26px;height:26px;margin-bottom:15px}
+.switcher button{height:53px;width:50px;flex:none;position:relative;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:4px;color:var(--sub);font-size:11px;padding:0}
+.switcher svg{height:19px;width:19px}
+.switcher button[aria-current]{background:var(--wash);color:var(--accent,#465bb3);font-weight:600}
+.switcher button[aria-current]:before{content:'';position:absolute;left:-6px;height:24px;border-radius:0 3px 3px 0;width:3px;background:currentColor}
+.switcher button[aria-current] svg{stroke-width:2}
+.switcher .anchor button{height:38px}
+.side.shelf{width:268px}
+@media(max-width:800px){
+ .workspace .switcher{display:none}
+ .workspace.mobile .switcher{display:flex;position:fixed;inset:0 auto 0 0;z-index:21}
+ .app.workspace.mobile .side{left:var(--rail-width);max-width:calc(100vw - var(--rail-width) - 24px)}
+}
+@media(max-height:435px){.switcher .railLogo{display:none}.switcher button{height:43px}.switcher{gap:2px;padding:6px 0}}
+.shelfTitle{margin:7px 3px 0;font-size:15px}
+.shelfTitle button{color:var(--sub)}
+.shelfList{margin:0 -6px}
+.shelfItem{gap:4px;margin-bottom:4px}
+.shelfItem>button{padding:11px 9px;gap:10px}
+.shelfItem>button[aria-pressed=true]{background:var(--veil);color:var(--ink)}
+.shelfItem b{font-size:13px;font-weight:550}
+.shelfItem small{font-size:11px;margin-top:3px}
+.shelfItem img,.shelfItem .avatar{height:26px;width:26px;flex:none;object-fit:contain}
+.shelfItem input{margin-left:9px;flex:none}
+.shelfFilter .anchor{max-width:120px}
+.shelfFilter .pick{font-size:12px;padding:5px 8px;background:none}
+.shelfFilter small{margin-left:auto}
+.brandUpdate{font-size:11px;flex:none}
+.health{width:6px;height:6px;border-radius:50%;background:var(--bad);flex:none}
+.health.ready{background:var(--ok)}
+.studio .heading img,.studio .heading .avatar,.studio .heading h1 svg{width:28px;height:28px;object-fit:contain;font-size:15px}
+.studio .heading .grow small{font-size:12px}
+.studio .heading .grow{min-width:160px}
+.studio{padding:30px max(3.5%,(100% - 1332px)/2) 50px}
+.studio .tabs{gap:12px}
+.studio .tabs button{padding-inline:8px}
+.roleGrid{display:grid;grid-template-columns:minmax(0,1fr) minmax(200px,26%);gap:34px}
+.related{display:flex;flex-direction:column;gap:3px;padding-left:20px;border-left:1px solid var(--edge)}
+.related b{padding:11px 6px 9px;font-size:13px}
+.related *+b{margin-top:15px;border-top:1px solid var(--edge);padding-top:20px}
+.related button,.related small{padding:8px 6px;color:var(--sub)}
+.related button:hover{color:var(--ink)}
+.related svg{width:15px}
+.identity .avatar{width:42px;height:42px;font-size:21px}
+.identity{align-items:flex-end}
+.identity button{padding:0}
+.editor .sectionLabel{border-top:1px solid var(--edge);margin-top:2px;padding-bottom:0}
+.editor label,.form label:not(.line){font-size:13px;color:var(--sub)}
+.form label input,.form label textarea,.form label .pick{color:var(--ink)}
+.editor textarea{line-height:1.65}
+.editor footer,.skillDocument footer{position:sticky;bottom:-1px;background:var(--paper);border-top:1px solid var(--edge);padding:12px 0}
+.skillDocument>p{color:var(--sub);font-size:14px}
+.skillDocument textarea,.skillDocument pre{font:12px/1.75 Menlo,monospace;white-space:pre-wrap}
+.skillDocument .rich{font-size:14px}
+.compactTypes{display:none}
+.connectionEmpty{max-width:740px;margin:28px auto 0}
+.connectionEmpty h2{margin-bottom:16px}
+.setupChoice{display:flex;align-items:center;width:100%;padding:17px 10px;gap:14px;border-radius:0;border-top:1px solid var(--edge);font-size:14px;font-weight:550}
+.setupChoice small{margin-top:3px}
+.setupChoice svg{color:var(--sub)}
+.setupChoice>svg:first-child{color:var(--accent,#465bb3);width:20px;height:20px}
+@container(max-width:775px){
+ .roleGrid{grid-template-columns:1fr;gap:22px}
+ .related{border:0;padding:0}
+ .studio .tabs{gap:4px}
+ .studio .tabs button{padding:9px 6px;font-size:12px}
+}
+@media(max-width:760px){
+ .management .studio{padding:17px 15px 40px}
+ .compactTypes{display:block}
+ .management .heading .grow{padding-left:32px}
+ .management .heading h1{font-size:17px}
+ .management .heading .grow small{font-size:11px}
+ .management .heading .grow{margin-bottom:4px}
+ .management .heading{gap:8px}
+ .management .heading .primary{margin-left:auto}
+ .management .studio .twocol,.modal .twocol{gap:10px}
+ .skillDocument .line .grow{flex-basis:100%}
+}
+.studio .editor{gap:13px}
+.studio .editor>.line{padding:3px 0}
+.studio .editor footer.line{padding:11px 0}
+.studio .skillDocument .rich{border-top:1px solid var(--edge);padding-top:12px}
+
+.runtimeItem>button{min-height:58px}
+.runtimeItem .brandUpdate{font-size:11px;color:var(--accent,#465bb3)}
+.studio.runtimePage{font-variant-numeric:tabular-nums;padding-top:29px}
+.runtimeTitle{gap:14px}
+.runtimeTitle>img{width:40px;height:40px;object-fit:contain}
+.runtimeTitle>.grow{min-width:255px}
+.runtimeTitle h1{font-size:22px}
+.runtimeTitle .anchor:has(.pick){width:auto}
+.runtimeTitle .pick{font-size:12px;padding:4px 8px;color:var(--sub);background:var(--soft)}
+.runtimeTitle small{margin-top:3px}
+.runtimeActions>button:first-child{border:1px solid var(--edge)}
+.runtimePage .versionBand{background:none;padding:12px 0 16px;min-height:47px;color:var(--sub);font-size:12px}
+.runtimePage .versionBand .line>svg{width:15px;height:15px}
+.runtimePage .versionBand b{font-weight:500;color:var(--ink)}
+.runtimePage .versionBand small{display:inline-block;margin-left:10px}
+.runtimePage .versionBand .copyUpgrade{padding:3px 0}
+.runtimeTabs{justify-content:space-between;border-bottom:1px solid var(--edge);margin-bottom:20px}
+.runtimeTabs .tabs{border:0;gap:17px;margin-bottom:-1px}
+.runtimeTabs .tabs button{font-size:13px;padding:10px 4px}
+.runtimePage .seg button{padding:4px 10px;font-size:12px}
+.usageMetrics{display:grid;grid-template-columns:repeat(4,1fr);margin:26px 0 30px}
+.usageMetrics>div+div{border-left:1px solid var(--edge);padding-left:20px}
+.usageMetrics strong{display:block;font-size:24px;font-weight:600;line-height:1.25;margin-top:9px}
+.usageMetrics svg{width:15px;height:15px}
+.usageMetrics>div:nth-child(3) svg{color:var(--ok)}
+.usageMetrics>div:nth-child(2) svg{color:var(--accent,#465bb3)}
+.plotHeading b,.usageLists b{font-size:14px}
+.plotHeading .seg:first-of-type{margin-left:8px}
+.usageGraph{position:relative;padding:0 16px 0 55px;margin:25px 0 49px;height:158px;font-size:11px;color:var(--sub)}
+.plotAxis{position:absolute;left:0;inset-block:-8px;display:flex;flex-direction:column;justify-content:space-between}
+.plotArea{position:relative;height:100%;cursor:crosshair;touch-action:pan-y;color:var(--accent,#465bb3);border-bottom:1px solid var(--edge);border-top:1px dashed var(--edge)}
+.plotArea:before{content:'';position:absolute;top:50%;width:100%;border-top:1px dashed var(--edge)}
+.plotArea svg{position:absolute;width:100%;height:100%;inset:0;overflow:visible}
+.plotSample,.plotGuide{position:absolute;top:0;height:100%;pointer-events:none}
+.plotSample i{position:absolute;width:7px;height:7px;background:var(--paper);border:2px solid currentColor;border-radius:50%;transform:translate(-50%,-50%)}
+.plotSample span{position:absolute;white-space:nowrap;width:max-content;transform:translateX(-50%);top:calc(100% + 8px);color:var(--sub)}
+.plotGuide{border-left:1px solid currentColor}
+.plotGuide small{position:absolute;white-space:nowrap;top:6px;background:var(--ink);color:var(--paper);border-radius:5px;padding:5px 9px}
+.usageLists{display:grid;grid-template-columns:minmax(0,1.5fr) minmax(0,1fr);gap:40px}
+.usageLists section>.line:first-child{padding-bottom:12px;border-bottom:1px solid var(--edge);margin-bottom:5px}
+.usageLists section:first-child>.line>:last-child{min-width:72px;text-align:right}
+.usageLists section>button{width:100%;height:43px;padding-inline:4px}
+.usageLists section>button svg{color:var(--sub)}
+.usageRow{position:relative;height:43px;border-bottom:1px solid var(--edge)}
+.usageRow i{position:absolute;height:2px;left:0;bottom:-1px;background:var(--accent,#465bb3);opacity:.62}
+.usageRow small{display:inline;font-size:11px}
+.usageRow strong{font-size:12px}
+.modelSearch{justify-content:space-between;margin:0 0 14px}
+.modelSearch .search{width:min(70%,380px)}
+.accountPanel>.line:first-child{margin-bottom:12px}
+@container(max-width:680px){
+ .runtimeTabs{gap:10px;align-items:flex-start;flex-direction:column-reverse}
+ .runtimeTabs .tabs{gap:7px}
+ .runtimeTabs .tabs button{font-size:12px}
+ .usageLists{grid-template-columns:1fr;gap:24px}
+ .usageMetrics{grid-template-columns:repeat(2,1fr);row-gap:18px;margin:20px 0}
+ .usageMetrics>div:nth-child(3){border:0;padding:0}
+ .usageMetrics strong{font-size:21px;margin-top:4px}
+ .runtimePage .seg button{padding:3px 6px;font-size:11px}
+ .plotSample .minor{display:none}
+ .usageGraph{height:132px;padding-left:40px;font-size:10px}
+ .runtimeTitle>.grow{min-width:190px}
+ .runtimeTitle h1{font-size:18px}
+ .runtimeTitle>img{width:31px;height:31px}
+ .runtimeTitle{gap:9px}
+ .plotHeading{gap:4px}
+ .plotHeading .seg:first-of-type{margin:0}
+}
+@media(max-width:800px){
+ .studio.runtimePage{padding-top:13px}
+ .runtimeTitle{padding-left:31px}
+ .runtimeActions{width:100%;justify-content:flex-end}
+ .runtimePage .versionBand small{font-size:11px}
+}

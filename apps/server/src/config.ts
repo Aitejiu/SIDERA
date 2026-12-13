@@ -145,6 +145,10 @@ function projectRoot(value: string): string {
 }
 
 export function resolveWebDistDir(): string {
+  const redesign = fileURLToPath(new URL('../../../ui-redesign/dist', import.meta.url));
+  if (statSync(path.join(redesign, 'index.html'), { throwIfNoEntry: false })?.isFile()) {
+    return redesign;
+  }
   return fileURLToPath(new URL('../../web/dist', import.meta.url));
 }
 

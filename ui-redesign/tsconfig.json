@@ -1,0 +1,1 @@
+{"compilerOptions":{"jsx":"react-jsx","target":"ES2023","moduleResolution":"Bundler","module":"ESNext","skipLibCheck":true,"strictNullChecks":true,"noEmit":true},"include":["src","vite.config.ts"]}

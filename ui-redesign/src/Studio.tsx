@@ -1,0 +1,373 @@
+import {Shelf} from './Navigation'
+import { useState, useEffect } from 'react';
+import { Plus, ChevronRight, RefreshCw, ArrowLeft, Archive, Copy, Ellipsis, SquarePen, MessageSquare, Scan, Blocks, SlidersHorizontal, Check, File, UsersRound } from 'lucide-react';
+import { useApp, useGet, api, by, id, Pop, active, notice, run, matches, Avatar, SearchBox, Pick, Menu, Modal, Tabs, Icon, Field, Empty, modes } from './core';
+import { Rich } from './Stream';
+import { Runtime, Connections } from './Systems';
+import { stringify } from 'yaml';
+export function Head({
+  title,
+  sub,
+  back,
+  children
+}: any) {
+  const {
+    go
+  } = useApp();
+  return <header className="line wrap heading">{back && <Icon i={ArrowLeft} label="返回" doIt={() => go(back)} />}<div className="grow"><h1>{title}</h1><small>{sub}</small></div>{children}</header>;
+}
+export function Save({
+  on,
+  children = '保存',
+  disabled = false
+}: any) {
+  const [busy, B] = useState(false);
+  return <button className="primary" disabled={busy || disabled} onClick={() => run(async () => {
+    B(true);
+    try {
+      await on();
+    } finally {
+      B(false);
+    }
+  })}><SaveIcon />{busy ? '处理中…' : children}</button>;
+}
+const SaveIcon = Check;
+const trim = (x, ks) => Object.fromEntries(ks.split(' ').filter(k => x[k] !== undefined).map(k => [k, x[k]]));
+export const roleBody = x => trim(x, 'name description instructions avatar runtimeConfigId resources permissionMode');
+
+export const toggle = (xs, x) => xs.includes(x) ? xs.filter(i => i !== x) : [...xs, x];
+export function useForm(initial: any) {
+  const [x, S] = useState<any>(initial);
+  function patch(obj) {
+    S(v => ({
+      ...v,
+      ...obj
+    }));
+  }
+  function field(k, label, props = {}) {
+    return <Field label={label} value={x[k]} on={v => patch({
+      [k]: v
+    })} {...props} />;
+  }
+  return {
+    x,
+    patch,
+    field
+  };
+}
+export function Studio(){
+ const app=useApp()
+ if(app.section==='runtimes')return <Runtime/>
+ if(app.section==='connections')return <Connections/>
+ return <Library skill={app.section==='skills'}/>
+}
+function Library({skill}){
+ const {roles,res,configs,key,section,go,pop,refresh,fresh,rt}=useApp()
+ const title=skill?'技能':'智能体',pk=skill?'resourceId':'roleId'
+ const items=skill?res.filter(x=>x.kind==='skill'):roles
+ const item=by(items,pk,key)||items.find(active)
+ const [tab,T]=useState(+!!item?.archived),[q,Q]=useState(''),[selected,S]=useState<any[]>([])
+ const visible=items.filter(x=>+x.archived===tab&&matches(q,x.name,x.description,x.configuration?.sources))
+ const edit=(copy?)=>pop(skill?<NewSkill/>:<Editor copy={copy}/>)
+ const assign=xs=>pop(<Assign xs={xs}/>)
+ const archive=async()=>{
+   if(!item||!confirm('归档 '+item.name+'？'))return
+   await api((skill?'resources':'roles')+'/'+item[pk]+'/archive',{expectedRevision:item.revision})
+   await refresh();go(section)
+ }
+ const next=skill?roles.filter(r=>active(r)&&by(r.resources,'resourceId',item?.resourceId)):[]
+ return <><Shelf title={skill?'技能库':'智能体'} action={<>
+ {skill&&<Icon i={Scan} label="从本机导入技能" doIt={()=>pop(<ScanSkills/>)}/>}
+ <Icon i={Plus} label={'新建'+title} doIt={()=>edit()}/></>}>
+ <SearchBox q={q} set={Q} hint={'搜索'+title}/>
+ <Tabs items={[(skill?'当前':'使用中')+' '+items.filter(active).length,'已归档 '+items.filter(x=>x.archived).length]} value={tab} on={v=>{T(v);S([])}}/>
+ <div className="scroll grow shelfList">
+ {visible.map(x=>{
+  const cfg=by(configs,'runtimeConfigId',x.runtimeConfigId),r=by(rt,'runtimeId',cfg?.runtimeId)
+  return <div className="line shelfItem" key={x[pk]}>
+  {skill&&!tab&&<input type="checkbox" aria-label={'选择 '+x.name} checked={selected.includes(x)} onChange={()=>S(toggle(selected,x))}/>}
+  <button className="grow" aria-pressed={x===item} onClick={()=>go(section+'/'+x[pk])}>
+  {skill?<Blocks/>:<Avatar role={x}/>}<span className="grow cut"><b>{x.name}</b><small className="cut">{skill?(x.configuration.sources?.join(' · ')||'本地创建')+' · '+(x.package?.files.length||0)+' 个文件':(r?.brand.name||'未关联')+' · '+(x.model?.modelId||cfg?.model?.modelId||'默认模型')}</small></span>
+  {!skill&&<i className={'health '+(x.runnable?'ready':'')} title={x.runnable?'就绪':'待配置'}/>}</button>
+  </div>
+ })}
+ {!visible.length&&<Empty>暂无匹配的{title}</Empty>}</div>
+ {!!selected.length&&<button className="primary" onClick={()=>assign(selected)}><UsersRound/>批量分配 · {selected.length}</button>}
+ </Shelf>
+ <main className="studio scroll">
+ {item?<><Head title={<span className="line">{skill?<Blocks/>:<Avatar role={item}/>} {item.name}</span>} sub={item.archived?'已归档':skill?(item.configuration.sources?.join(' · ')||'本地创建')+' · '+next.length+' 个智能体使用':item.runnable?'就绪':'待配置'}>
+ {!item.archived&&(skill?<button className="primary" onClick={()=>assign([item])}><UsersRound/>分配给智能体</button>:<button className="primary" onClick={()=>fresh(item.roleId)}><MessageSquare/>开始对话</button>)}
+ <Menu button={<button aria-label="更多操作"><Ellipsis/></button>} items={[[Plus,'新建'+title,()=>edit()],skill?[Scan,'从本机导入',()=>pop(<ScanSkills/>)]:[Copy,'复制智能体',()=>edit(item)],!item.archived&&[Archive,'归档',archive]]}/>
+ </Head>
+ {skill?<SkillDetail item={item} key={item.resourceId} users={next}/>:<Editor key={item.roleId+item.revision} item={item}/>}</>:<Empty><button onClick={()=>edit()}><Plus/>新建{title}</button></Empty>}
+ </main></>
+}
+export function Editor({
+
+  item,
+  copy,
+  preset
+}: any) {
+  const {
+      go, chats, prefs,
+      rt,
+      configs,
+      res,
+      close,
+      refresh,
+      fresh,
+      keys
+    } = useApp(),
+    initial = item || copy || {},
+    original=by(configs,'runtimeConfigId',initial.runtimeConfigId),
+    [tick,U]=useState(0),
+    [mode, M] = useState(0),
+    [tab, T] = useState(0),
+    [prev, V] = useState(0),
+    [q, Q] = useState(''),
+    [attached, A] = useState(0),
+    [request, R] = useState(''),
+    [generation, G] = useState('');
+  const {
+    x,
+    field,
+    patch
+  } = useForm({
+    resources: [],
+    ...initial,
+    runtimeId: original?.runtimeId||prefs[rt[0]?.kind]||rt[0]?.runtimeId,
+    authSource:original?.authSource??(original?undefined:'native_current'),
+    credentialIds:original?.credentialIds||[],
+    model:initial.model||original?.model,
+    thinking:initial.thinking||original?.thinking,
+    ...preset,
+    name: copy ? copy.name + ' 副本' : initial.name || preset?.name
+  });
+  const cfg=x,
+    runtime = by(rt, 'runtimeId', cfg?.runtimeId);
+  const auth = useGet(runtime && 'runtimes/' + runtime.runtimeId + '/auth-status',tick).data;
+  useEffect(()=>{
+    const m=auth?.models?.find(m=>m.isDefault)
+    if(!x.model&&m&&(!item||original?.runtimeId!==x.runtimeId))patch({model:trim(m,'providerId modelId')})
+  },[auth,x.runtimeId])
+  const selected = auth?.models?.find(m=>m.providerId===x.model?.providerId&&m.modelId===x.model?.modelId);
+  const choices = res.filter(o => o.kind === (tab === 3 ? 'mcp' : 'skill') && active(o) && matches(q, o.name, o.description) && (!attached || by(x.resources, 'resourceId', o.resourceId)));
+  async function save(chat = false) {
+    const binding=trim(x,'runtimeId authSource credentialIds model thinking')
+    // Keep shared defaults immutable: reuse the binding until a user changes it.
+    const unchanged=original&&JSON.stringify(binding)===JSON.stringify(trim({...original,model:initial.model||original.model,thinking:initial.thinking||original.thinking,authSource:original.authSource},'runtimeId authSource credentialIds model thinking'))
+    const config=unchanged?original:await api('runtime-configs',{...binding,name:x.name,description:x.description||''})
+    const draft={...roleBody(x),runtimeConfigId:config.runtimeConfigId,...(item?{...(!unchanged?{model:null,thinking:null}:{}),permissionMode:x.permissionMode||null}:unchanged?trim(initial,'model thinking'):{})}
+    const out=await api(item?'roles/'+item.roleId:'roles',{...draft,expectedRevision:item?.revision},item?'PATCH':'POST')
+    await refresh();close();notice('智能体已保存')
+    if(chat)fresh(out.roleId);else go('roles/'+out.roleId)
+  }
+  async function build() {
+    const p = 'agent-builder/turns',
+      a = await api(p, {
+        sessionId: id(),
+        operationId: id(),
+        runtimeId: runtime?.runtimeId,
+        authSource: cfg.authSource,
+        credentialId: cfg.credentialIds?.[0],
+        model: cfg.model,
+        userRequest: request
+      });
+    G(a.executionId);
+    try {
+      for (let i = 0; i < 180; i++) {
+        await new Promise(r => setTimeout(r, 1200));
+        let v = await api(p + '/' + a.executionId);
+        if (v.draft) {
+          patch(trim(v.draft, 'name description instructions'));
+          return;
+        }
+        if (v.errorMessage || v.draftParseFailed || ['failed', 'interrupted'].includes(v.state)) throw Error(v.errorMessage || '未生成有效草案');
+      }
+      throw Error('生成仍在进行');
+    } finally {
+      G('');
+    }
+  }
+  const changeRuntime=runtimeId=>patch({runtimeId,model:undefined,thinking:undefined,permissionMode:undefined,authSource:'native_current',credentialIds:[]})
+  const recent=chats.filter(c=>c.roleId===item?.roleId&&c.status!=='archived')
+  const form = <>
+ {!item && <><Tabs items={['快速创建', 'AI 帮我创建']} value={mode} on={M} />{mode === 1 && <><Field multi label="希望智能体完成什么？" value={request} on={R} /><Save disabled={!request} on={build}>生成草案</Save>{generation && <button onClick={() => run(() => api('agent-builder/turns/' + generation + '/interrupt', {
+          operationId: id()
+        }))}>停止生成</button>}</>}</>}
+ <Tabs bar items={['通用与模型','角色指令',...['skill','mcp'].map((k,i)=>(i?'MCP':'技能')+' '+x.resources.filter(v=>by(res,'resourceId',v.resourceId)?.kind===k).length)]} value={tab} on={v => {
+      T(v);
+      Q('');
+      A(0);
+    }} />
+ {!tab && <>
+ <div className="identity line"><Pop width={224} button={<button title="选择头像" aria-label="选择头像"><Avatar role={x}/></button>}>{done=><div className="line wrap">{['⚡','🧠','💡','🧩','🔧','📝','🔍','💻'].map(e=><button key={e} onClick={()=>{patch({avatar:'emoji:'+e+':blue'});done()}}>{e}</button>)}<button onClick={()=>{patch({avatar:item?null:undefined});done()}}>恢复默认</button></div>}</Pop>
+ <div className="grow">{field('name','名称',{placeholder:'智能体名称'})}</div></div>
+ {field('description','职责简介',{multi:true,rows:2})}
+ <div className="line sectionLabel"><b className="grow">运行与权限</b><Icon i={RefreshCw} label="重新检查模型" doIt={()=>U(n=>n+1)}/></div>
+ <div className="twocol">
+ <label>运行环境<Pick label="运行环境" options={rt.filter((r,i)=>rt.findIndex(x=>x.kind===r.kind)===i).map(r=>({id:r.kind,label:r.brand.name}))} value={runtime?.kind} on={kind=>changeRuntime(prefs[kind]||rt.find(r=>r.kind===kind).runtimeId)}/></label>
+ <label>已安装版本<Pick label="已安装版本" options={rt.filter(r=>r.kind===runtime?.kind).map(r=>({id:r.runtimeId,label:r.version+(prefs[r.kind]===r.runtimeId?' · 首选':''),hint:r.executablePath}))} value={x.runtimeId} on={changeRuntime}/></label></div>
+ <label>模型<Pick label="选择模型" options={[...(auth?.models || []).map(o => ({
+            id: o.providerId + '/' + o.modelId,
+            label: o.displayName || o.modelId,
+            hint: o.providerId,
+            m: o
+          }))]} value={cfg.model ? cfg.model.providerId + '/' + cfg.model.modelId : ''} on={(_, o) => patch({
+            model: o.m?trim(o.m, 'providerId modelId'):undefined,
+            thinking: undefined
+          })} /></label>
+ <div className="twocol"><label>思考强度<Pick label="思考强度" options={['默认', ...(selected?.efforts || [])]} value={x.thinking?.variant || '默认'} on={v => patch({
+              thinking: v === '默认' ? undefined : {
+                variant: v
+              }
+            })} /></label>
+ <label>默认权限<Pick label="默认权限" options={[{id:'',label:'跟随运行时'},...modes(runtime).filter(m=>!m.disabled)]} value={x.permissionMode||''} on={v=>patch({permissionMode:v||undefined})}/></label></div>
+ <label>认证来源<Pick label="认证来源" options={[{
+            id: '',
+            label: '本机账号'
+          }, ...keys.filter(a => a.status === "active"&&a.usage==='model-provider').map(a => ({
+            id: a.credentialId,
+            label: a.alias
+          }))]} value={x.credentialIds?.[0] || ''} on={v => patch({
+            credentialIds: v ? [v] : [],
+            authSource: v ? 'workbench_credential' : 'native_current'
+          })} /></label>
+ </>}
+ {tab === 1 && <><div className="line"><Tabs items={['编辑', '预览']} value={prev} on={V} /><button onClick={() => patch({
+          instructions: (x.instructions || '') + '\n## 角色\n' + (x.name || '') + '\n## 目标\n\n## 工作边界\n\n## 交付格式\n'
+        })}>插入角色模板</button></div>{prev ? <Rich text={x.instructions} /> : field('instructions', '角色指令', {
+        multi: true,
+        rows: 12
+      })}</>}
+ {tab >= 2 && <><div className="line wrap"><SearchBox q={q} set={Q} /><Tabs items={['全部', '已启用']} value={attached} on={A} /></div>{choices.map(o => {
+        const mounted = by(x.resources, 'resourceId', o.resourceId);
+        return <button key={o.resourceId} aria-pressed={!!mounted} onClick={() => patch({
+          resources: mounted ? x.resources.filter(r => r !== mounted) : [...x.resources, trim(o, 'resourceId revision')]
+        })}>{mounted && <Check />}{o.name}</button>;
+      })}<button onClick={() => go(tab === 2 ? 'skills' : 'connections')}>管理{tab === 2 ? '技能' : 'MCP 服务'}<ChevronRight /></button></>}
+ <footer className="line wrap"><div className="grow" />{!item && <button onClick={close}>取消</button>}<Save disabled={!x.name?.trim()||!runtime||item?.archived} on={() => save()}>{item ? '保存修改' : x.model?'创建':'保存草稿'}</Save>{!item && <Save disabled={!x.name?.trim()||!runtime||!x.model} on={() => save(true)}>创建并开始对话</Save>}</footer></>;
+  return item?<div className="roleGrid"><div className="form editor">{form}</div>
+ <div className="related"><b>最近对话</b>{recent.slice(0,8).map(c=><button key={c.chatId} onClick={()=>go('chats/'+c.chatId)}><MessageSquare/><span className="cut">{c.title}</span></button>)}
+ {!recent.length&&<small>暂无对话</small>}
+ <b>已挂载</b>{item.resources.map(v=>by(res,'resourceId',v.resourceId)).filter(Boolean).map(r=><button key={r.resourceId} onClick={()=>go(r.kind==='skill'?'skills/'+r.resourceId:'connections')}><Blocks/>{r.name}</button>)}
+ {!item.resources.length&&<small>未挂载资源</small>}</div></div>:<Modal wide title="新建智能体" close={close}>{form}</Modal>;
+}
+function ScanSkills() {
+  const {
+      close,
+      refresh
+    } = useApp(),
+    {
+      data: list = [],
+      error
+    } = useGet('skills/host-discovered'),
+    [q, Q] = useState(''),
+    [tab, T] = useState(0),
+    [keys, K] = useState<string[]>([]);
+  return <Modal title="从本机导入技能" close={close} wide>
+  <button onClick={()=>run(async()=>{
+    const picked=await api('system/pick-path',{mode:'directory',prompt:'选择技能目录'})
+    if(!picked.path)return
+    await api('skills/import-directory',{directory:picked.path});await refresh();notice('已导入技能');close()
+  })}><Scan/>选择本地技能目录</button><SearchBox q={q} set={Q} /><Tabs value={tab} on={T} items={['全部', '新发现', '可更新', '已导入']} /><div className="scroll picker">{error?.message}{list.filter(x => matches(q, x.name,x.description) && (!tab || x.status === ['', 'new', 'update_available', 'already_up_to_date'][tab])).map(x => <label className="row line" key={x.key}><input type="checkbox" checked={keys.includes(x.key)} disabled={!x.importable} onChange={() => K(toggle(keys, x.key))} /><b className="grow">{x.name}</b><small>{x.fileCount} 个文件</small></label>)}</div><Save disabled={!keys.length} on={async () => {
+      await api('skills/import-host', {
+        keys
+      });
+      await refresh();
+      close();
+    }}>导入所选 · {keys.length}</Save></Modal>;
+}
+export function Assign({
+  xs
+}: any) {
+  const {
+      roles,
+      close,
+      refresh
+    } = useApp(),
+    [sel, S] = useState(() => roles.filter(r => xs.every(x => by(r.resources, 'resourceId', x.resourceId))));
+  return <Modal title="分配给智能体" close={close}>{roles.filter(active).map(r => <label className="line" key={r.roleId}><input type="checkbox" checked={sel.includes(r)} onChange={() => S(toggle(sel, r))} /><Avatar role={r} />{r.name}</label>)}<Save on={async () => {
+      for (const r of roles.filter(active)) {
+        let resources = r.resources.filter(v => !by(xs, 'resourceId', v.resourceId));
+        if (sel.includes(r)) {if(xs.every(x=>by(r.resources,'resourceId',x.resourceId)?.revision===x.revision))continue;resources.push(...xs.map(x => trim(x, 'resourceId revision')))}else if (!xs.every(x => by(r.resources, 'resourceId', x.resourceId))) continue;
+        await api('roles/' + r.roleId, {
+          ...roleBody(r),
+          resources,
+          expectedRevision: r.revision
+        }, 'PATCH');
+      }
+      await refresh();
+      close();
+    }}>保存分配</Save></Modal>;
+}
+async function savePackage(x, files) {
+  return api('resources/' + x.resourceId + '/package', {
+    expectedRevision: x.revision,
+    package: {
+      format: 'sidera-skill-v1',
+      files
+    }
+  }, 'PUT');
+}
+function NewSkill() {
+  const {
+      field,
+      x
+    } = useForm({}),
+    {
+      close,
+      refresh,
+      go
+    } = useApp();
+  return <Modal title="新建技能" close={close}>{field('name', '技能名称', {
+      placeholder: 'example-skill'
+    })}{field('description', '技能说明')}{field('content', '技能指令正文', {
+      multi: true,
+      rows: 8
+    })}<Save disabled={!x.name || !x.content || !x.description} on={async () => {
+      const a = await api('resources', {
+        kind: 'skill',
+        name: x.name,
+        description: x.description,
+        ownership: {
+          kind: 'shared'
+        },
+        configuration: {}
+      });
+      await savePackage(a, [{
+        path: 'SKILL.md',
+        encoding: 'utf8',
+        content: '---\n' + stringify(trim(x, 'name description')) + '---\n' + x.content
+      }]);
+      await refresh();
+      go('skills/' + a.resourceId);
+    }}>创建技能</Save></Modal>;
+}
+function SkillDetail({item,users}:any){
+ const {refresh,go}=useApp()
+ const {data,error}=useGet('resources/'+item.resourceId+'/package?revision='+item.revision)
+ const [i,I]=useState(0),[edit,E]=useState(0),[files,F]=useState<any[]>([])
+ const [baseRevision,B]=useState(item.revision)
+ useEffect(()=>{
+   if(!data||edit)return
+   F(data.files)
+   B(item.revision)
+   I(old=>old<data.files.length?old:0)
+ },[data,edit])
+ const file=files[i],binary=file?.encoding!=='utf8'
+ const dirty=JSON.stringify(files)!==JSON.stringify(data?.files)
+ const choose=j=>{I(j)}
+ return <div className="roleGrid"><div className="form skillDocument">
+ <p>{item.description}</p>
+ <div className="line wrap"><div className="grow"><Pick label="浏览技能文件" options={files.map((f,j)=>({id:j,label:f.path}))} value={i} on={choose}/></div>
+ {!item.archived&&<Tabs items={['预览','源码编辑']} value={edit} on={v=>{if(!v&&dirty&&!confirm('放弃未保存的修改？'))return;E(v)}}/>}</div>
+ {error?<Empty>{error.message}</Empty>:!file?<Empty>正在加载…</Empty>:binary?<Empty>二进制文件</Empty>:edit?<Field label="" multi rows={19} value={file.content} on={content=>F(files.map((f,j)=>j===i?{...f,content}:f))}/>:file.path.endsWith('.md')?<Rich text={file.content.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n/,'')}/>:<pre>{file.content}</pre>}
+ {!!edit&&<footer className="line"><span className="grow"/><Save disabled={!dirty||!files.length||item.archived} on={async()=>{
+   await savePackage({...item,revision:baseRevision},files);await refresh();E(0);notice('技能已保存')
+ }}>保存文件包</Save></footer>}
+ </div><div className="related"><b>文件包 · {item.package?.totalBytes||0} B</b>
+ {files.map((f,j)=><button key={f.path} aria-pressed={j===i} title={f.path} onClick={()=>choose(j)}><File/><span className="cut">{f.path}</span></button>)}
+ <b>使用此技能</b>{users.map(r=><button key={r.roleId} onClick={()=>go('roles/'+r.roleId)}><Avatar role={r}/>{r.name}</button>)}
+ {!users.length&&<small>暂未分配</small>}</div></div>
+}

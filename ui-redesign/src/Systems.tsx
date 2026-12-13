@@ -1,0 +1,308 @@
+import {Shelf} from './Navigation'
+import {useUpdates,Updates} from './Updates'
+import { useState } from 'react';
+import { Plus, ChevronRight, RefreshCw, KeyRound, Server, Database, Archive, Activity, Trash2, UsersRound, FolderOpen } from 'lucide-react';
+import { Head, Save, Editor, Assign, useForm } from './Studio';
+import { api, run, notice, by, matches, Avatar, Icon, Pick, Clip, Tabs, SearchBox, Modal, Empty, useApp, useGet } from './core';
+import {UsageTrend,compact} from './UsageTrend'
+export function Runtime() {
+  const {
+      rt,roles,configs,
+      key,
+      go,
+      pop,
+      refresh,
+      dark,
+      prefs
+    } = useApp(),
+    [q, Q] = useState(''),
+    [filter, F] = useState('全部版本');
+  const updates=useUpdates(rt)
+  const kinds = [...new Set<string>(rt.map(r => r.kind))],
+    cur = by(rt, 'runtimeId', key) ||by(rt,'runtimeId',prefs[rt[0]?.kind])||rt[0],
+    kind = cur?.kind;
+  const versions = k => rt.filter(r => r.kind === k),
+    preferred = k => by(rt, 'runtimeId', prefs[k]) || versions(k)[0];
+  const [tab, T] = useState(0),
+    [days, D] = useState(0),
+    [mq, M] = useState(''),
+    [tick, U] = useState(0);
+  const id = cur?.runtimeId,
+    p = 'runtimes/' + id;
+  const {
+    data: u,
+    error
+  } = useGet(cur && tab === 0 ? 'runtimes/kinds/' + kind + '/usage?days=' + [7, 30, 90][days] : undefined, tick);
+  const {
+    data: auth,error:authError
+  } = useGet(cur && tab > 0 ? p + '/auth-status' : undefined, tick);
+  const users=k=>roles.filter(role=>!role.archived&&versions(k).some(r=>r.runtimeId===by(configs,'runtimeConfigId',role.runtimeConfigId)?.runtimeId))
+  const src=r=>r.brand.icons?.[dark?'dark':'light']||r.brand.icon
+  const register=()=>pop(<Register/>)
+  const sync=()=>run(async()=>{await api('runtimes/sync',{});await refresh();notice('已同步本机运行时')})
+  const options=kinds.filter(k=>matches(q,preferred(k).brand.name,k)&&(!filter.startsWith('多')||versions(k).length>1)&&(!filter.startsWith('单')||versions(k).length===1))
+  const linked=users(kind)
+  const models=auth?.models?.filter(m=>matches(mq,m.displayName,m.providerId,m.modelId))||[]
+  return <><Shelf title="运行时" action={<><Icon i={RefreshCw} label="同步本机运行时" doIt={sync}/><Icon i={Plus} label="登记运行时" doIt={register}/></>}>
+  <SearchBox q={q} set={Q} hint="搜索运行时"/>
+  <div className="line shelfFilter"><Pick options={['全部版本','多版本','单版本']} value={filter} on={F}/><small>{updates.count?updates.count+' 个可更新':rt.length+' 个安装'}</small></div>
+  <div className="scroll grow shelfList">{!options.length&&<Empty>没有匹配的运行时</Empty>}{options.map(k=>{
+   const x=preferred(k)
+   return <div className="line shelfItem runtimeItem" key={k}>
+   <button className="grow" aria-pressed={kind===k} onClick={()=>go('runtimes/'+x.runtimeId)}>
+   <img src={src(x)}/><span className="grow cut"><b>{x.brand.name}</b><small className="cut">{x.version}{versions(k).length>1?' · '+versions(k).length+' 个版本':''}</small></span>
+   {versions(k).some(r=>updates.item(r.runtimeId)?.updateAvailable)&&<span className="brandUpdate">可更新</span>}</button></div>
+  })}</div></Shelf>
+  <main className="studio scroll runtimePage">
+  {!cur?<Head title="运行时"><button className="primary" onClick={register}><Plus/>登记运行时</button></Head>:<>
+  <header className="runtimeTitle line wrap">
+   <img src={src(cur)} alt=""/>
+   <div className="grow">
+    <div className="line wrap">
+     <h1>{cur.brand.name}</h1>
+     <Pick label="安装版本" value={id} on={v=>go('runtimes/'+v)} options={versions(kind).map(r=>({
+       id:r.runtimeId,label:r.version+(preferred(kind)===r?' · 首选':'')+(updates.item(r.runtimeId)?.updateAvailable?' ↑':''),
+       hint:r.executablePath
+     }))}/>
+     {preferred(kind)!==cur&&<Save on={async()=>{await api('runtimes/preferences/'+kind,{runtimeId:id},'PUT');await refresh()}}>设为首选</Save>}
+    </div>
+    <small className="cut" title={cur.executablePath}>{cur.executablePath}</small>
+   </div>
+   <div className="line runtimeActions">{updates.button}<button className="primary" onClick={()=>pop(<Editor preset={{runtimeId:id}}/>)}><Plus/>新建智能体</button></div>
+  </header>
+  <Updates info={updates.item(id)} failed={updates.failed}/>
+  <div className="runtimeTabs line wrap"><Tabs bar value={tab} on={T} items={['用量概览','账号与认证','模型能力','环境诊断']}/>
+  {tab===0&&<div className="line"><Tabs value={days} on={D} items={['7 天','30 天','90 天']}/><Icon label="刷新用量" i={RefreshCw} doIt={()=>U(tick+1)}/></div>}</div>
+  {tab===0&&<>
+    {u?<UsageTrend usage={u}/>:<Empty>{error?.message||'正在读取本机用量…'}</Empty>}
+    <div className="usageLists">
+    <section><div className="line"><b className="grow">模型用量</b><small>执行次数</small><small>Token</small></div>
+    {u?.byModel.map((m,i)=><div className="line usageRow" key={i}>
+      <div className="grow cut" title={m.modelId}>{m.modelId} <small>{m.variant}</small></div>
+      <small>{m.executions}</small><strong>{compact(m.totalTokens)}</strong>
+      <i style={{width:100*m.totalTokens/Math.max(u.totals.totalTokens,1)+'%'}}/>
+    </div>)}
+    {u&&!u.byModel.length&&<small>暂无模型用量</small>}</section>
+    <section><div className="line"><b>关联智能体</b><small>{linked.length}</small></div>
+    {linked.map(r=><button key={r.roleId} onClick={()=>go('roles/'+r.roleId)}><Avatar role={r}/><span className="grow cut">{r.name}</span><ChevronRight/></button>)}
+    {!linked.length&&<button onClick={()=>pop(<Editor preset={{runtimeId:id}}/>)}><Plus/>使用此 CLI 新建智能体</button>}</section>
+    </div></>}
+  {tab===1&&<div className="accountPanel">
+    <div className="line wrap"><h2 className="grow">本机账号</h2><button onClick={()=>U(tick+1)}><RefreshCw/>检查账号与配额</button><button onClick={()=>go('connections')}>管理凭据</button></div>
+    {auth?<>{[['供应商',auth.auth?.providerId],['认证状态',auth.auth?.status==='present'?'已连接':auth.auth?.status],['连接数',auth.auth?.connectionCount],['可用模型',auth.models?.length],['上次检查',new Date(auth.checkedAt).toLocaleString()]].map(([label,v])=><div className="line row" key={label}><small className="grow">{label}</small>{v??'–'}</div>)}</>:<Empty>{authError?.message||'正在检查…'}</Empty>}
+  </div>}
+  {tab===2&&<><div className="line modelSearch"><SearchBox q={mq} set={M} hint="搜索模型或供应商"/><small>{models.length} 个模型</small></div>
+   {!models.length&&<Empty>{authError?.message||(auth?'暂无匹配的模型':'正在读取模型…')}</Empty>}
+   {models.map((m,i)=><div key={i} className="line row"><div className="grow">{m.displayName||m.modelId} {m.isDefault&&<small className="plus">默认模型</small>}<small>{m.providerId} · {m.modelId}</small></div>
+   <small>{m.efforts?.join(' / ')}</small><Icon i={Plus} label={'使用 '+m.modelId+' 新建智能体'} doIt={()=>pop(<Editor preset={{runtimeId:id,model:{providerId:m.providerId,modelId:m.modelId}}}/>)}/></div>)}</>}
+  {tab === 3 && <><div className="line">{cur.executablePath}<Clip text={cur.executablePath} /></div>{Object.entries<any>(cur.capabilities).map(([k, v]) => <div className="line row wrap" key={k}><b className="grow">{{version:'版本',metadata:'元信息',session:'会话',move:'会话迁移',execution:'执行',approvals:'审批',resources:'资源',permissionModes:'权限模式',manualCompaction:'手动压缩',interactiveTerminal:'交互终端'}[k]||k}</b><small>{v.reasonCode}</small><span className={v.status === 'supported' ? 'plus' : ''}>{v.status==='supported'?'支持':v.status==='unsupported'?'不支持':v.status}</span></div>)}</>}</>}</main></>;
+}
+function Register() {
+  const {
+      close,
+      refresh
+    } = useApp(),
+    {
+      data
+    } = useGet('runtime-brands'),
+    {
+      x,
+      patch,
+      field
+    } = useForm({
+      kind: 'opencode'
+    });
+  return <Modal title="登记运行时" close={close}><Pick options={Object.values<any>(data || {}).map(x => ({
+      label: x.name,
+      id: x.kind
+    }))} value={x.kind} on={kind => patch({
+      kind
+    })} />{field('executablePath', '可执行文件路径')}<Save on={async () => {
+      await api('runtimes', x);
+      await refresh();
+      close();
+    }}>登记并探测版本</Save></Modal>;
+}
+const names = ['MCP 服务', 'API 密钥', '记忆连接'];
+export function Connections() {
+  const {
+      keys,roles,mob,
+      mem,
+      res,
+      pop,
+      refresh
+    } = useApp(),
+    [tab, T] = useState(0),
+    [q, Q] = useState(''),
+    [arch, A] = useState(0);
+  const items = [res.filter(x => x.kind === 'mcp'), keys, mem][tab].filter(x => !!(x.archived || x.revoked || x.revokedAt || x.status === "revoked") === !!arch && matches(q,x.name,x.alias,x.providerId,x.description)),
+    I = [Server, KeyRound, Database][tab];
+  const create=()=>pop(<Connection tab={tab}/>)
+  const select=v=>{T(v);A(0);Q('');mob(false)}
+  const counts=[res.filter(x=>x.kind==='mcp'&&!x.archived).length,keys.filter(k=>k.status==='active').length,mem.filter(x=>!x.archived).length]
+  return <><Shelf title="连接与凭据" action={<Icon i={Plus} label={'添加'+names[tab]} doIt={create}/>}>
+  <div className="shelfList grow scroll">{names.map((name,i)=>{
+    const Icon=[Server,KeyRound,Database][i]
+    return <div key={i} className="line shelfItem"><button className="grow" aria-pressed={tab===i} onClick={()=>select(i)}><Icon/><span className="grow">{name}</span><small>{counts[i]}</small></button></div>
+  })}</div></Shelf>
+  <main className="studio scroll"><Head title={names[tab]} sub="本机工具、访问凭据与长期记忆"><button className="primary" onClick={create}><Plus />新建{names[tab]}</button></Head><div className="compactTypes"><Tabs bar items={names} value={tab} on={select}/></div><div className="filters line wrap"><SearchBox q={q} set={Q} hint={'搜索' + names[tab]} /><div className="grow" /><Tabs value={arch} on={A} items={['当前', tab === 1 ? '已吊销' : '已归档']} /></div>
+ {!tab&&!arch&&items.length>0&&<button onClick={()=>run(async()=>{for(const x of items)await probe({resourceId:x.resourceId,revision:x.revision})})}><Activity/>全部测试连接</button>}
+ {items.map((x, i) => <div className="row line wrap" key={i}><I /><div className="grow"><b>{x.name||x.alias}</b><small>{x.description||x.providerId||x.package?.transport||x.usage}</small></div>
+ {!arch&&tab!==1&&<button onClick={()=>pop(<Assign xs={[x.resourceRef||x]}/>)}><UsersRound/>{roles.filter(r=>!r.archived&&by(r.resources,'resourceId',x.connectionId||x.resourceId)).length} 个智能体</button>}{tab === 2 ? <button onClick={() => pop(<Memory item={x} />)}>查看记忆</button> : !arch && (tab === 1 ? <button onClick={() => pop(<Connection tab={1} item={x} />)}>轮换</button> : <button onClick={() => run(() => probe({
+        resourceId: x.resourceId,
+        revision: x.revision
+      }))}>测试连接</button>)}{!arch && <button onClick={() => run(async () => {
+        if (!confirm('确认操作 ' + (x.name||x.alias) + '？')) return;
+        await api(['resources/' + x.resourceId + '/archive', 'credentials/' + x.credentialId + '/revoke', 'memory-connections/' + x.connectionId + '/archive'][tab], tab === 1 ? {
+          expectedVersion: x.version
+        } : {
+          expectedRevision: x.revision || x.resourceRef?.revision
+        });
+        await refresh();
+      })}><Archive />{tab === 1 ? '吊销' : '归档'}</button>}</div>)}
+ {!items.length&&<div className="connectionEmpty">
+ {q||arch?<Empty>暂无匹配记录</Empty>:<>
+ <h2>{['添加 MCP 服务','添加 API 密钥','建立记忆连接'][tab]}</h2>
+ {(tab===0?[['本地文件系统','npx',['-y','@modelcontextprotocol/server-filesystem']],['Git 仓库工具','uvx',['mcp-server-git']],['网页抓取','uvx',['mcp-server-fetch']],['远程 HTTP 服务','',[]]]:tab===1?[['模型供应商','model-provider'],['MCP 服务','mcp']]:[['共享记忆库','']]).map(([label,value,args]:any)=>
+ <button className="setupChoice" key={label} onClick={()=>pop(<Connection tab={tab} preset={{name:tab===0?label:'',command:value,args:args?.join('\n')||'',purpose:value,http:!value}}/>)}><I/><span className="grow">{label}<small>{tab===0?(value?[value,...args].join(' '):'HTTPS'):tab===1?value:'server-memory'}</small></span><Plus/></button>)}
+ </>}</div>}</main></>;
+}
+async function probe(body) {
+  let r = await api('mcp/probe', body);
+  notice(r.message || r.status || r.reasonCode || (r.ok?'连接成功':'未能建立连接'));
+}
+function Connection({
+  tab,
+  item,preset
+}: any) {
+  const {
+      close,
+      refresh
+    } = useApp(),
+    [mode, M] = useState(0),
+    [http, H] = useState(preset?.http?1:0);
+  const {
+    x,
+    patch,
+    field
+  } = useForm({
+    name: item?.alias || '',
+    purpose: 'model-provider',
+    args: '',...preset
+  });
+  async function def() {
+    const json = mode ? x.json : JSON.stringify({
+      mcpServers: {
+        [x.name]: http ? {
+          url: x.url,
+          type: 'http'
+        } : {
+          command: x.command,
+          args: x.args.split('\n').filter(Boolean),
+          cwd: x.cwd || undefined
+        }
+      }
+    });
+    const entries = (await api('mcp/parse-json', {
+      json
+    })).servers;
+    if (entries.length !== 1) throw Error('请一次配置一个服务');
+    return entries[0];
+  }
+  async function save() {
+    if (tab === 1) {
+      if (item) await api('credentials/' + item.credentialId + '/secret', {
+        expectedVersion: item.version,
+        secret: x.secret
+      }, 'PUT');else {
+        const key = await api('credentials', {
+          alias: x.name,
+          usage: x.purpose,
+          providerId: x.providerId || undefined
+        });
+        await api('credentials/' + key.credentialId + '/secret', {
+          expectedVersion: key.version,
+          secret: x.secret
+        }, 'PUT');
+      }
+    } else if (tab === 2) await api('memory-connections', {
+      name: x.name,
+      description: x.description || '',
+      ownership: {
+        kind: 'shared'
+      }
+    });else {
+      const {
+        name,
+        definition
+      } = await def();
+      const resource = await api('resources', {
+        kind: 'mcp',
+        name,
+        description: '',
+        ownership: {
+          kind: 'shared'
+        },
+        configuration: {}
+      });
+      await api('resources/' + resource.resourceId + '/package', {
+        expectedRevision: resource.revision,
+        package: definition
+      }, 'PUT');
+    }
+    await refresh();
+    close();
+  }
+  return <Modal title={(item ? '轮换' : '新建') + names[tab]} close={close}>
+ {tab === 0 && <Tabs value={mode} on={M} items={['表单配置', 'JSON 配置']} />}
+ {!mode && !item && field('name', '名称')}
+ {tab === 0 ? mode ? field('json', 'MCP JSON', {
+      multi: true,
+      rows: 10
+    }) : <><Tabs value={http} on={H} items={['STDIO', 'HTTP']} />{http ? field('url', '服务地址') : <>{field('command', '启动命令')}{field('args', '参数 · 每行一个', {
+          multi: true
+        })}<div className="line">{field('cwd', '工作目录')}<Icon label="选择目录" i={FolderOpen} doIt={()=>run(async()=>{const r=await api('system/pick-path',{mode:'directory',prompt:'选择工作目录'});if(r.path)patch({cwd:r.path})})}/></div></>}</> : tab === 1 ? <>{!item && <><Pick options={[{
+          id: 'model-provider',
+          label: '模型供应商'
+        }, {
+          id: 'mcp',
+          label: 'MCP 服务'
+        }]} value={x.purpose} on={purpose => patch({
+          purpose
+        })} />{field('providerId', '供应商')}</>}{field('secret', '密钥', {
+        type: 'password',
+        autoComplete: 'new-password'
+      })}</> : field('description', '说明', {
+      multi: true
+    })}
+ <footer className="line">{tab === 0 && <button onClick={() => run(async () => probe({
+        definition: (await def()).definition
+      }))}><Activity />测试连接</button>}<div className="grow" /><Save disabled={tab === 1 && (!x.secret || !x.name)} on={save} /></footer></Modal>;
+}
+function Memory({
+  item
+}: any) {
+  const {
+      close
+    } = useApp(),
+    p = 'memory-connections/' + item.connectionId + '/items',
+    [tick, U] = useState(0),
+    {
+      data,
+      error
+    } = useGet(p, tick),
+    {
+      x,
+      field
+    } = useForm({});
+  return <Modal title={item.name} close={close}>{error?.message}
+ {data?.entities.map(entity=><section className="memoryEntity" key={entity.name}><b>{entity.name}</b><small>{entity.entityType}</small>
+ {entity.observations.map(obs=><div className="row line" key={obs}><span className="grow">{obs}</span>
+ {!item.archived&&<Icon i={Trash2} label="删除记忆" doIt={()=>run(async()=>{if(confirm('删除这条记忆？')){await api(p+'/delete',{entityName:entity.name,observation:obs});U(tick+1)}})}/>}</div>)}</section>)}
+ {data&&!data.entities.length&&<small>暂无记忆</small>}{item.archived?'已归档':<>{field('entityName', '实体名称')}{field('observation', '记忆内容', {
+        multi: true
+      })}<Save on={async () => {
+        await api(p, x);
+        U(tick + 1);
+      }}>新增记忆</Save></>}</Modal>;
+}
