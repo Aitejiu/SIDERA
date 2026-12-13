@@ -10,16 +10,17 @@ import type {
   ChatSummary,
   CredentialSummary,
   RoleSummary,
+  RuntimeAnalyticsSummary,
   RuntimeConfigSummary,
   RuntimeInstallation,
-  RuntimeSyncResult,
-  RuntimeUsageSummaryWithRoles
+  RuntimeSyncResult
 } from '../src/features/chat/types.js';
 import {
   classifyInstallationOrigin,
   groupRuntimesByKind,
   installationOriginTier
 } from '../src/features/runtimes/runtimeCatalog.js';
+import { resetRuntimeHubStoreForTests } from '../src/features/runtimes/runtimeHubStore.js';
 import { clearAllDrafts } from '../src/app/objectDrafts.js';
 import { clearAllObjectSaves } from '../src/app/objectSave.js';
 
@@ -34,7 +35,7 @@ const api = vi.hoisted(() => ({
   listCredentials: vi.fn(),
   listResources: vi.fn(),
   discoverRuntimes: vi.fn(),
-  runtimeKindUsage: vi.fn(),
+  getRuntimeAnalytics: vi.fn(),
   nativeStatus: vi.fn(),
   resolveRole: vi.fn(),
   updateRole: vi.fn(),
@@ -60,7 +61,7 @@ vi.mock('../src/shared/api/client.js', async (importOriginal) => {
       listCredentials: api.listCredentials,
       listResources: api.listResources,
       discoverRuntimes: api.discoverRuntimes,
-      runtimeKindUsage: api.runtimeKindUsage,
+      getRuntimeAnalytics: api.getRuntimeAnalytics,
       nativeStatus: api.nativeStatus,
       resolveRole: api.resolveRole,
       updateRole: api.updateRole,
@@ -141,36 +142,51 @@ const codexNvm: RuntimeInstallation = {
   registeredAt: '2026-12-01T00:00:00.000Z'
 };
 
-const emptyUsage: RuntimeUsageSummaryWithRoles = {
-  contractVersion: 'sidera.v1',
-  runtimeId: rtBrewNew.runtimeId,
+const emptyUsage: RuntimeAnalyticsSummary = {
   kind: 'opencode',
   days: 30,
-  windowStart: '2026-11-04T00:00:00.000Z',
-  windowEnd: '2026-12-04T00:00:00.000Z',
-  activeExecutions: 0,
+  scope: 'all',
+  providerFilter: null,
+  windowStart: '2026-11-04',
+  windowEnd: '2026-12-04',
+  computedAt: '2026-12-04T00:00:00.000Z',
+  stale: false,
+  refreshing: false,
+  availableProviders: [],
+  scopeTotals: {
+    all: { sessions: 0, requests: 0, totalTokens: 0, costUsd: 0 },
+    sidera: { sessions: 0, requests: 0, totalTokens: 0, costUsd: 0 },
+    local: { sessions: 0, requests: 0, totalTokens: 0, costUsd: 0 }
+  },
   totals: {
-    executions: 0,
+    sessions: 0,
+    requests: 0,
     succeeded: 0,
     failed: 0,
-    interrupted: 0,
     running: 0,
-    successRate: null,
     inputTokens: 0,
-    outputTokens: 0,
-    reasoningTokens: 0,
+    uncachedInputTokens: 0,
     cacheReadTokens: 0,
     cacheWriteTokens: 0,
+    outputTokens: 0,
+    reasoningTokens: 0,
     totalTokens: 0,
-    cacheHitRate: null
+    cacheHitRate: null,
+    costUsd: 0,
+    baseCostUsd: 0,
+    cacheSavingsUsd: 0,
+    pricedRequests: 0,
+    unpricedRequests: 0
   },
-  daily: [],
-  byScope: [],
+  series: [],
   byModel: [],
-  linkedRoles: []
+  byProvider: [],
+  byRuntimeKind: [],
+  byRole: []
 };
 
 beforeEach(() => {
+  resetRuntimeHubStoreForTests();
   window.sessionStorage.clear();
   window.history.replaceState({}, '', '/runtimes');
   clearAllDrafts();
@@ -195,7 +211,7 @@ beforeEach(() => {
     status: 'complete',
     candidates: []
   });
-  api.runtimeKindUsage.mockResolvedValue(emptyUsage);
+  api.getRuntimeAnalytics.mockResolvedValue(emptyUsage);
   api.resolveRole.mockResolvedValue({
     role: { roleId: 'role-a', revision: 1 },
     runtimeConfig: { runtimeConfigId: 'cfg-shared', revision: 2 },
@@ -211,6 +227,7 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   vi.clearAllMocks();
+  resetRuntimeHubStoreForTests();
 });
 
 describe('RUX2-R1-01: RoleSettings safe preferred upgrade (saved binding, idle check, shared config cloning)', () => {
@@ -416,6 +433,57 @@ describe('RUX2-R1-02 & RUX2-R1-08: App-owned preference concurrency, stale-read 
       installations: [rtDesktopOld, rtBrewNew, rtNvmMid],
       preferences: { opencode: rtBrewNew.runtimeId }
     });
+    const cfgDesktopOld: RuntimeConfigSummary = {
+      runtimeConfigId: 'cfg-desktop-old',
+      name: 'Desktop Old Config',
+      description: '',
+      runtimeId: rtDesktopOld.runtimeId,
+      revision: 1,
+      createdAt: '2026-12-01T00:00:00.000Z',
+      updatedAt: '2026-12-01T00:00:00.000Z',
+      archived: false,
+      authSource: 'native_current',
+      credentialIds: [],
+      missing: [],
+      runnable: true
+    };
+    const cfgNvmMid: RuntimeConfigSummary = {
+      ...cfgDesktopOld,
+      runtimeConfigId: 'cfg-nvm-mid',
+      name: 'NVM Mid Config',
+      runtimeId: rtNvmMid.runtimeId
+    };
+    api.listRuntimeConfigs.mockResolvedValue([cfgDesktopOld, cfgNvmMid]);
+    api.listRoles.mockResolvedValue([
+      {
+        roleId: 'role-desktop-old',
+        name: 'Desktop Old Agent',
+        description: '',
+        instructions: '',
+        revision: 1,
+        createdAt: '2026-12-01T00:00:00.000Z',
+        updatedAt: '2026-12-01T00:00:00.000Z',
+        archived: false,
+        runtimeConfigId: cfgDesktopOld.runtimeConfigId,
+        resources: [],
+        missing: [],
+        runnable: true
+      },
+      {
+        roleId: 'role-nvm-mid',
+        name: 'NVM Mid Agent',
+        description: '',
+        instructions: '',
+        revision: 1,
+        createdAt: '2026-12-01T00:00:00.000Z',
+        updatedAt: '2026-12-01T00:00:00.000Z',
+        archived: false,
+        runtimeConfigId: cfgNvmMid.runtimeConfigId,
+        resources: [],
+        missing: [],
+        runnable: true
+      }
+    ]);
 
     let resolveSync!: (value: RuntimeSyncResult) => void;
     api.syncRuntimes.mockImplementationOnce(
@@ -430,6 +498,8 @@ describe('RUX2-R1-02 & RUX2-R1-08: App-owned preference concurrency, stale-read 
     });
 
     render(<App />);
+    const rail = await screen.findByRole('list', { name: '已安装运行时品牌' });
+    await user.click(within(rail).getByRole('button', { name: /OpenCode/ }));
     await waitFor(() =>
       expect(screen.getByRole('heading', { name: 'OpenCode · v1.21.0' })).toBeVisible()
     );

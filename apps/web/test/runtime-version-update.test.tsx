@@ -7,16 +7,19 @@ import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type {
+  RoleSummary,
+  RuntimeAnalyticsSummary,
+  RuntimeConfigSummary,
   RuntimeInstallation,
   RuntimeUpdateExecutionResult,
   RuntimeUpdateInfo,
-  RuntimeUpdatesListResult,
-  RuntimeUsageSummaryWithRoles
+  RuntimeUpdatesListResult
 } from '../src/features/chat/types.js';
 import { ApiError } from '../src/shared/api/client.js';
+import { resetRuntimeHubStoreForTests } from '../src/features/runtimes/runtimeHubStore.js';
 
 const api = vi.hoisted(() => ({
-  runtimeKindUsage: vi.fn(),
+  getRuntimeAnalytics: vi.fn(),
   getRuntime: vi.fn(),
   listRuntimeUpdates: vi.fn(),
   getRuntimeUpdate: vi.fn(),
@@ -29,7 +32,7 @@ vi.mock('../src/shared/api/client.js', async (importOriginal) => {
     ...actual,
     chatApi: {
       ...actual.chatApi,
-      runtimeKindUsage: api.runtimeKindUsage,
+      getRuntimeAnalytics: api.getRuntimeAnalytics,
       getRuntime: api.getRuntime,
       listRuntimeUpdates: api.listRuntimeUpdates,
       getRuntimeUpdate: api.getRuntimeUpdate,
@@ -107,35 +110,84 @@ const agyRuntime: RuntimeInstallation = {
   registeredAt: '2026-12-01T00:00:00.000Z'
 };
 
-function makeUsage(runtimeId: string, kind: string): RuntimeUsageSummaryWithRoles {
+function makeUsage(kind: string): RuntimeAnalyticsSummary {
   return {
-    contractVersion: 'sidera.v1',
-    runtimeId,
     kind,
     days: 30,
-    windowStart: '2026-11-13T00:00:00.000Z',
-    windowEnd: '2026-12-13T00:00:00.000Z',
-    activeExecutions: 0,
+    scope: 'all',
+    providerFilter: null,
+    windowStart: '2026-11-13',
+    windowEnd: '2026-12-13',
+    computedAt: '2026-12-13T00:00:00.000Z',
+    stale: false,
+    refreshing: false,
+    availableProviders: [],
+    scopeTotals: {
+      all: { sessions: 0, requests: 0, totalTokens: 0, costUsd: 0 },
+      sidera: { sessions: 0, requests: 0, totalTokens: 0, costUsd: 0 },
+      local: { sessions: 0, requests: 0, totalTokens: 0, costUsd: 0 }
+    },
     totals: {
-      executions: 0,
+      sessions: 0,
+      requests: 0,
       succeeded: 0,
       failed: 0,
-      interrupted: 0,
       running: 0,
-      successRate: null,
       inputTokens: 0,
-      outputTokens: 0,
-      reasoningTokens: 0,
+      uncachedInputTokens: 0,
       cacheReadTokens: 0,
       cacheWriteTokens: 0,
+      outputTokens: 0,
+      reasoningTokens: 0,
       totalTokens: 0,
-      cacheHitRate: null
+      cacheHitRate: null,
+      costUsd: 0,
+      baseCostUsd: 0,
+      cacheSavingsUsd: 0,
+      pricedRequests: 0,
+      unpricedRequests: 0
     },
-    daily: [],
-    byScope: [],
+    series: [],
     byModel: [],
-    linkedRoles: []
+    byProvider: [],
+    byRuntimeKind: [],
+    byRole: []
   };
+}
+
+function makeBoundRoleFixture(runtimeId: string, prefix: string): {
+  readonly config: RuntimeConfigSummary;
+  readonly role: RoleSummary;
+} {
+  const config: RuntimeConfigSummary = {
+    runtimeConfigId: `cfg-${prefix}`,
+    name: `Config ${prefix}`,
+    description: '',
+    runtimeId,
+    revision: 1,
+    createdAt: '2026-12-01T00:00:00.000Z',
+    updatedAt: '2026-12-01T00:00:00.000Z',
+    archived: false,
+    authSource: 'native_current',
+    credentialIds: [],
+    missing: [],
+    runnable: true
+  };
+  const role: RoleSummary = {
+    roleId: `role-${prefix}`,
+    name: `Role ${prefix}`,
+    description: '',
+    instructions: '',
+    revision: 1,
+    createdAt: '2026-12-01T00:00:00.000Z',
+    updatedAt: '2026-12-01T00:00:00.000Z',
+    archived: false,
+    runtimeConfigId: config.runtimeConfigId,
+    resources: [],
+    missing: [],
+    runnable: true
+  };
+  return { config, role };
 }
 
 const defaultUpdateItems: Readonly<Record<string, RuntimeUpdateInfo>> = {
@@ -212,8 +264,9 @@ function makeListResult(
 }
 
 beforeEach(() => {
-  api.runtimeKindUsage.mockImplementation(async (kind: string) =>
-    makeUsage(codexOld.runtimeId, kind)
+  resetRuntimeHubStoreForTests();
+  api.getRuntimeAnalytics.mockImplementation(async (params: { readonly kind?: string }) =>
+    makeUsage(params.kind ?? 'all')
   );
   api.listRuntimeUpdates.mockResolvedValue(makeListResult());
   api.getRuntime.mockResolvedValue(claudeOld);
@@ -241,15 +294,18 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   vi.resetAllMocks();
+  resetRuntimeHubStoreForTests();
 });
 
 describe('RUNTIME-UPDATE-M1 Magpie-style runtime version check and one-click update UI', () => {
   it('silently fetches updates on load, renders rail summary & badges, up-to-date, desktop_app, self_managed, and handles refresh=true', async () => {
     const user = userEvent.setup();
+    const boundDesktop = makeBoundRoleFixture(codexDesktop.runtimeId, 'codex-desktop');
     render(
       <RuntimesPage
         runtimes={[opencodeCurrent, codexOld, codexDesktop, agyRuntime]}
-        configs={[]}
+        configs={[boundDesktop.config]}
+        roles={[boundDesktop.role]}
         loading={false}
         error={null}
         onRetry={() => undefined}
@@ -271,7 +327,8 @@ describe('RUNTIME-UPDATE-M1 Magpie-style runtime version check and one-click upd
     const rail = screen.getByRole('list', { name: '已安装运行时品牌' });
     expect(within(rail).getByText('可更新 v1.10.0')).toBeVisible();
 
-    // OpenCode is up-to-date
+    // Open OpenCode -> up-to-date
+    await user.click(within(rail).getByRole('button', { name: /OpenCode/ }));
     expect(screen.getByText('已是最新')).toBeVisible();
     expect(screen.queryByRole('button', { name: /一键更新至/ })).not.toBeInTheDocument();
 
@@ -394,6 +451,8 @@ describe('RUNTIME-UPDATE-M1 Magpie-style runtime version check and one-click upd
     );
 
     render(<Harness />);
+    const rail = screen.getByRole('list', { name: '已安装运行时品牌' });
+    await user.click(within(rail).getByRole('button', { name: /Claude Code/ }));
     const updateBtn = await screen.findByRole('button', { name: '一键更新至 v2.1.346' });
     await user.click(updateBtn);
 
@@ -472,6 +531,8 @@ describe('RUNTIME-UPDATE-M1 Magpie-style runtime version check and one-click upd
       />
     );
 
+    const rail = screen.getByRole('list', { name: '已安装运行时品牌' });
+    await user.click(within(rail).getByRole('button', { name: /Codex CLI/ }));
     await user.click(await screen.findByRole('button', { name: '一键更新至 v1.10.0' }));
     expect(
       await screen.findByText('当前运行时有正在执行的对话回合，请等待回合结束或停止后再升级。')
@@ -612,6 +673,8 @@ describe('RUNTIME-UPDATE-M1 Magpie-style runtime version check and one-click upd
       />
     );
 
+    const rail = screen.getByRole('list', { name: '已安装运行时品牌' });
+    await user.click(within(rail).getByRole('button', { name: /Codex CLI/ }));
     const firstBtn = await screen.findByRole('button', { name: '一键更新至 v1.10.0' });
     await user.click(firstBtn);
 
@@ -857,11 +920,8 @@ describe('RUNTIME-UPDATE-M1 Magpie-style runtime version check and one-click upd
     expect(await screen.findByRole('heading', { name: 'Claude Code · v2.1.346' })).toBeVisible();
     expect(screen.getByText('首选版本')).toBeVisible();
     expect(screen.queryByRole('button', { name: '设为首选版本' })).not.toBeInTheDocument();
-
-    const switcher = screen.getByRole('group', { name: '同品牌已安装版本切换' });
-    expect(within(switcher).getByRole('button', { name: /v2\.1\.346 · 官方安装 · 首选/ })).toBeVisible();
-    expect(within(switcher).queryByRole('button', { name: /v2\.1\.322 · 官方安装 · 首选/ })).not.toBeInTheDocument();
-    expect(within(switcher).getByRole('button', { name: /v2\.1\.322 · 官方安装/ })).toBeVisible();
+    // Unused superseded v2.1.322 is silently hidden rather than rendered as preferred
+    expect(screen.queryByRole('button', { name: /v2\.1\.322 · 官方安装/ })).not.toBeInTheDocument();
     expect(
       screen.getByText(/已从 v2\.1\.322 更新至 v2\.1\.346 · 已自动同步首选与关联智能体配置/)
     ).toBeVisible();
@@ -904,11 +964,13 @@ describe('RUNTIME-UPDATE-M1 Magpie-style runtime version check and one-click upd
       })
     );
 
+    const boundClaudeOld = makeBoundRoleFixture(claudeOld.runtimeId, 'claude-old');
     render(
       <RuntimesPage
         runtimes={[claudeOld, claudeNew]}
         runtimePreferences={{ claude: claudeNew.runtimeId }}
-        configs={[]}
+        configs={[boundClaudeOld.config]}
+        roles={[boundClaudeOld.role]}
         loading={false}
         error={null}
         onRetry={() => undefined}
@@ -917,6 +979,8 @@ describe('RUNTIME-UPDATE-M1 Magpie-style runtime version check and one-click upd
       />
     );
 
+    const rail = screen.getByRole('list', { name: '已安装运行时品牌' });
+    await user.click(within(rail).getByRole('button', { name: /Claude Code/ }));
     expect(await screen.findByText('已是最新')).toBeVisible();
     expect(screen.queryByText(/个可更新/)).not.toBeInTheDocument();
     expect(screen.queryByText('含可更新')).not.toBeInTheDocument();

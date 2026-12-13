@@ -12420,3 +12420,345 @@
   background: color-mix(in srgb, var(--line) 65%, transparent);
 }
 
+/* ============================================================
+   Runtime Hub V2: Overview, Magpie Stacked Chart & Batch Updates
+   ============================================================ */
+.runtimes-rail__overview-wrap {
+  display: grid;
+  gap: 6px;
+  padding-bottom: 10px;
+  margin-bottom: 4px;
+  border-bottom: 1px solid var(--line);
+}
+
+.runtimes-rail__overview-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border-radius: var(--radius-sm);
+  background: var(--primary-soft);
+  color: var(--primary);
+  flex: 0 0 auto;
+}
+
+.runtimes-rail__batch-btn {
+  width: 100%;
+  justify-content: center;
+  min-height: 30px;
+  font-size: 12px;
+}
+
+.runtimes-overview-hero__icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 36px;
+  height: 36px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--primary-line);
+  background: var(--primary-soft);
+  color: var(--primary);
+  flex: 0 0 auto;
+}
+
+.runtime-update-pill--running {
+  border-color: var(--primary-line);
+  background: var(--primary-soft);
+  color: var(--primary);
+}
+
+.runtime-update-pill--queued {
+  border-color: var(--control-border);
+  background: var(--surface-subtle);
+  color: var(--secondary);
+}
+
+.runtime-update-pill--done {
+  border-color: var(--complete-line);
+  background: var(--complete-bg);
+  color: var(--complete);
+}
+
+.runtime-update-notice--info {
+  border-color: var(--primary-line);
+  background: var(--primary-soft);
+  color: var(--ink);
+}
+
+.runtime-batch-queue {
+  display: grid;
+  gap: 8px;
+  margin-top: 14px;
+  padding-top: 14px;
+  border-top: 1px solid var(--line);
+}
+
+.runtime-batch-queue__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--ink);
+}
+
+.runtime-batch-queue__list {
+  display: grid;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.runtime-batch-queue__item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  background: var(--canvas);
+}
+
+.runtime-batch-queue__link {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--ink);
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.runtime-batch-queue__link:hover .runtime-batch-queue__name {
+  color: var(--primary);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.runtime-batch-queue__name {
+  font-weight: 500;
+}
+
+.runtime-batch-queue__ver {
+  color: var(--secondary);
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+
+.runtime-batch-queue__strategy {
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.usage-filter-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-bottom: 14px;
+}
+
+.usage-pill-count {
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 400;
+}
+
+.usage-provider-pills {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.usage-provider-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 9px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--canvas);
+  color: var(--secondary);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: border-color 120ms ease, background-color 120ms ease, color 120ms ease;
+}
+
+.usage-provider-pill:hover {
+  border-color: var(--control-border);
+  color: var(--ink);
+}
+
+.usage-provider-pill.is-active {
+  border-color: var(--primary-line);
+  background: var(--primary-soft);
+  color: var(--primary);
+}
+
+.usage-provider-pill__meta {
+  color: var(--muted);
+  font-size: 10.5px;
+  font-weight: 400;
+}
+
+.usage-kpi__value--empty {
+  color: var(--muted);
+  font-weight: 500;
+}
+
+.usage-chart-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-bottom: 10px;
+}
+
+.usage-chart-header__title {
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.usage-model-legend {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 12px;
+}
+
+.usage-model-legend__chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 240px;
+  padding: 3px 8px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--canvas);
+  color: var(--secondary);
+  font-size: 11px;
+  cursor: pointer;
+  transition: opacity 120ms ease, border-color 120ms ease, background-color 120ms ease;
+}
+
+.usage-model-legend__chip:hover {
+  border-color: var(--control-border);
+  color: var(--ink);
+}
+
+.usage-model-legend__chip.is-active {
+  border-color: var(--primary-line);
+  background: var(--primary-soft);
+  color: var(--ink);
+  font-weight: 500;
+}
+
+.usage-model-legend__chip.is-dimmed {
+  opacity: 0.45;
+}
+
+.usage-model-legend__label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.usage-model-legend__val {
+  color: var(--muted);
+  font-size: 10.5px;
+  flex: 0 0 auto;
+}
+
+.usage-bar-col--interactive {
+  cursor: pointer;
+  border-radius: 3px 3px 0 0;
+  outline: none;
+}
+
+.usage-bar-col--interactive:hover,
+.usage-bar-col--interactive:focus-visible,
+.usage-bar-col--interactive.is-hovered {
+  background: color-mix(in srgb, var(--line) 42%, transparent);
+}
+
+.usage-bar-seg {
+  width: 100%;
+  transition: opacity 120ms ease;
+}
+
+.usage-bar-seg.is-dimmed {
+  opacity: 0.22;
+}
+
+.usage-chart-detail {
+  display: grid;
+  gap: 8px;
+  margin-top: 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  background: var(--canvas);
+  font-size: 12px;
+}
+
+.usage-chart-detail__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  color: var(--ink);
+}
+
+.usage-chart-detail__models {
+  display: grid;
+  gap: 4px;
+  margin: 0;
+  padding: 8px 0 0;
+  border-top: 1px solid var(--line);
+  list-style: none;
+}
+
+.usage-chart-detail__models > li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  color: var(--secondary);
+  font-size: 11.5px;
+}
+
+.usage-chart-detail__model-name {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.usage-row__swatch {
+  margin-right: 0;
+}
+
+.usage-row__cost {
+  color: var(--ink);
+  min-width: 56px;
+  text-align: right;
+}
+
+

@@ -23,6 +23,15 @@ export type UiEventInput =
       readonly projectKey?: string | null;
       readonly taskId?: string;
       readonly revision?: number;
+    }
+  | {
+      readonly type: 'runtimes.updates_changed';
+      readonly runtimeId?: string;
+      readonly status?: string;
+    }
+  | {
+      readonly type: 'runtimes.usage_updated';
+      readonly computedAt?: string;
     };
 
 export type UiEvent = UiEventInput & {

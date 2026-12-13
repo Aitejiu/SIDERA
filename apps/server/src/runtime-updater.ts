@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import {
   existsSync,
@@ -54,10 +55,47 @@ export interface RuntimeUpdateInfo {
   readonly checkedAt: string;
 }
 
+export type RuntimeUpdateJobStatus = 'queued' | 'running' | 'succeeded' | 'failed';
+
+export interface RuntimeUpdateJobSnapshot {
+  readonly jobId: string;
+  readonly runtimeId: string;
+  readonly kind: string;
+  readonly status: RuntimeUpdateJobStatus;
+  readonly strategy: RuntimeUpdateStrategy;
+  readonly strategyLabel: string;
+  readonly lockKey: string | null;
+  readonly previousVersion: string;
+  readonly targetVersion: string | null;
+  readonly currentVersion: string | null;
+  readonly updatedRuntimeId: string | null;
+  readonly updated: boolean;
+  readonly displayCommand: string | null;
+  readonly outputSummary: string;
+  readonly errorCode: string | null;
+  readonly errorMessage: string | null;
+  readonly preferenceMigrated: boolean;
+  readonly migratedRuntimeConfigIds: readonly string[];
+  readonly queuedAt: string;
+  readonly startedAt: string | null;
+  readonly finishedAt: string | null;
+  readonly durationMs: number | null;
+}
+
 export interface RuntimeUpdatesListResult {
   readonly items: Readonly<Record<string, RuntimeUpdateInfo>>;
+  readonly jobs?: Readonly<Record<string, RuntimeUpdateJobSnapshot>>;
   readonly checkedAt: string;
   readonly cached: boolean;
+}
+
+export interface RuntimeBatchUpdateOptions {
+  readonly runtimeIds?: readonly string[];
+  readonly force?: boolean;
+}
+
+export interface RuntimeBatchUpdateResult {
+  readonly jobs: readonly RuntimeUpdateJobSnapshot[];
 }
 
 export interface RuntimeUpdateExecutionResult {
@@ -85,6 +123,8 @@ export interface RuntimeUpdater {
     runtimeId: string,
     options?: { readonly force?: boolean }
   ): Promise<RuntimeUpdateExecutionResult>;
+  startBatchUpdates?(options?: RuntimeBatchUpdateOptions): Promise<RuntimeBatchUpdateResult>;
+  getJobsSnapshot?(): Readonly<Record<string, RuntimeUpdateJobSnapshot>>;
   close(): Promise<void>;
 }
 
@@ -123,6 +163,8 @@ export interface HostRuntimeUpdaterOptions {
   readonly brewInfoTimeoutMs?: number;
   readonly updateTimeoutMs?: number;
   readonly daemonUpdateTimeoutMs?: number;
+  readonly onJobChanged?: (job: RuntimeUpdateJobSnapshot) => void;
+  readonly onUpdateSucceeded?: (result: RuntimeUpdateExecutionResult) => void;
 }
 
 const DEFAULT_CACHE_TTL_MS = 10 * 60 * 1000;
@@ -1063,11 +1105,71 @@ export function createHostRuntimeUpdater(options: HostRuntimeUpdaterOptions): Ru
 
   const cache = new Map<string, CachedCheckEntry>();
   const inFlightChecks = new Map<string, Promise<CachedCheckEntry>>();
-  const activeRuntimeLocks = new Set<string>();
-  const activeManagerLocks = new Set<string>();
+  const jobsByRuntimeId = new Map<string, RuntimeUpdateJobSnapshot>();
+  const activeJobsByRuntimeId = new Map<
+    string,
+    {
+      readonly jobId: string;
+      readonly promise: Promise<RuntimeUpdateExecutionResult>;
+    }
+  >();
+  const runningManagerLocks = new Set<string>();
+
+  interface QueuedManagerTask {
+    readonly jobId: string;
+    readonly installation: RuntimeInstallation;
+    readonly target: Exclude<ResolvedTarget, { readonly kind: 'managed_externally' | 'manual' }>;
+    readonly force: boolean;
+    readonly resolve: (result: RuntimeUpdateExecutionResult) => void;
+    readonly reject: (error: unknown) => void;
+  }
+
+  const managerQueues = new Map<string, QueuedManagerTask[]>();
   const activeAbortControllers = new Set<AbortController>();
   const activeOperations = new Set<Promise<unknown>>();
   let closed = false;
+  const MAX_RETAINED_JOBS = 128;
+
+  function emitJobChanged(job: RuntimeUpdateJobSnapshot): void {
+    try {
+      options.onJobChanged?.(job);
+    } catch {
+      // Observer errors must never interrupt upgrade progression.
+    }
+  }
+
+  function recordJobSnapshot(
+    job: RuntimeUpdateJobSnapshot,
+    aliasRuntimeId?: string
+  ): RuntimeUpdateJobSnapshot {
+    jobsByRuntimeId.set(job.runtimeId, job);
+    if (aliasRuntimeId !== undefined && aliasRuntimeId !== job.runtimeId) {
+      jobsByRuntimeId.set(aliasRuntimeId, job);
+    }
+    if (jobsByRuntimeId.size > MAX_RETAINED_JOBS) {
+      const terminalEntries = [...jobsByRuntimeId.entries()]
+        .filter(([, entry]) => entry.status === 'succeeded' || entry.status === 'failed')
+        .sort((left, right) =>
+          (left[1].finishedAt ?? left[1].queuedAt).localeCompare(
+            right[1].finishedAt ?? right[1].queuedAt
+          )
+        );
+      for (const [key] of terminalEntries) {
+        if (jobsByRuntimeId.size <= MAX_RETAINED_JOBS) break;
+        jobsByRuntimeId.delete(key);
+      }
+    }
+    emitJobChanged(job);
+    return job;
+  }
+
+  function getJobsSnapshot(): Readonly<Record<string, RuntimeUpdateJobSnapshot>> {
+    const out: Record<string, RuntimeUpdateJobSnapshot> = {};
+    for (const [runtimeId, job] of jobsByRuntimeId.entries()) {
+      out[runtimeId] = job;
+    }
+    return out;
+  }
 
   function trackOperation<T>(promise: Promise<T>): Promise<T> {
     activeOperations.add(promise);
@@ -1461,6 +1563,7 @@ export function createHostRuntimeUpdater(options: HostRuntimeUpdaterOptions): Ru
     if (installations.length === 0) {
       return {
         items: {},
+        jobs: getJobsSnapshot(),
         checkedAt: now().toISOString(),
         cached: false
       };
@@ -1503,6 +1606,7 @@ export function createHostRuntimeUpdater(options: HostRuntimeUpdaterOptions): Ru
 
     return {
       items,
+      jobs: getJobsSnapshot(),
       checkedAt: latestCheckedAt || now().toISOString(),
       cached: allFromCache
     };
@@ -1761,6 +1865,447 @@ export function createHostRuntimeUpdater(options: HostRuntimeUpdaterOptions): Ru
     }
   }
 
+  async function executeQueuedUpdate(
+    installation: RuntimeInstallation,
+    target: Exclude<ResolvedTarget, { readonly kind: 'managed_externally' | 'manual' }>,
+    force: boolean
+  ): Promise<RuntimeUpdateExecutionResult> {
+    assertOpen();
+    const runtimeId = installation.runtimeId;
+    if (!force && runtime.availability.execution === 'available') {
+      try {
+        const usage = await runtime.executions.summarizeUsage({ runtimeId, days: 7 });
+        if (usage.activeExecutions > 0) {
+          throw new RuntimeModuleError(
+            'runtime_unavailable',
+            '当前运行时有正在执行的对话回合，请等待回合结束或停止后再升级。',
+            'runtime_busy_active_executions'
+          );
+        }
+      } catch (error) {
+        if (
+          error instanceof RuntimeModuleError &&
+          (error.reasonCode === 'runtime_busy_active_executions' ||
+            error.reasonCode === 'runtime_closed')
+        ) {
+          throw error;
+        }
+        if (
+          !(error instanceof RuntimeModuleError && error.reasonCode === 'not_implemented')
+        ) {
+          throw error;
+        }
+      }
+    }
+
+    // Short-circuit superseded versioned snapshots without spawning any package manager.
+    const existingInstallations = await runtime.installations.list();
+    const higherSibling = findHigherVersionedFamilySibling(installation, existingInstallations);
+    if (higherSibling !== null) {
+      const siblingVersion = formatInstalledVersion(higherSibling.version);
+      const cachedSibling = cache.get(cacheKeyFor(higherSibling, null));
+      const hasFreshSiblingCache =
+        cachedSibling !== undefined && now().getTime() < cachedSibling.expiresAtMs;
+      const siblingStatus = hasFreshSiblingCache ? cachedSibling.info.status : 'up_to_date';
+      const siblingLatest = hasFreshSiblingCache
+        ? cachedSibling.info.latestVersion
+        : siblingVersion;
+      const displayCommand =
+        (hasFreshSiblingCache ? cachedSibling.info.displayCommand : null) ??
+        buildDisplayCommand(target, siblingLatest) ??
+        '';
+      return {
+        runtimeId,
+        updatedRuntimeId: higherSibling.runtimeId,
+        installation: higherSibling,
+        previousVersion: installation.version,
+        currentVersion: higherSibling.version,
+        latestVersion: siblingLatest,
+        updated: false,
+        status: siblingStatus,
+        strategy: target.strategy,
+        strategyLabel: target.strategyLabel,
+        displayCommand,
+        durationMs: 0,
+        outputSummary: `同一安装目录下已安装更高版本 v${siblingVersion}，已跳过对旧版本快照的重复升级。`,
+        preferenceMigrated: false,
+        migratedRuntimeConfigIds: []
+      };
+    }
+
+    // Reuse cached check info if fresh (or run one quick probe when online).
+    let preCheckEntry: CachedCheckEntry | undefined;
+    const existingCache = cache.get(cacheKeyFor(installation, null));
+    if (existingCache && now().getTime() < existingCache.expiresAtMs) {
+      preCheckEntry = existingCache;
+    } else if (target.kind !== 'native_antigravity') {
+      const { entry } = await checkInstallation(installation, false, null);
+      preCheckEntry = entry;
+    }
+
+    const isNodePackageManager =
+      target.kind === 'npm_global' ||
+      target.kind === 'pnpm_global' ||
+      target.kind === 'bun_global';
+    if (isNodePackageManager && preCheckEntry?.info.status === 'up_to_date') {
+      const displayCommand =
+        preCheckEntry.info.displayCommand ??
+        buildDisplayCommand(target, preCheckEntry.info.latestVersion) ??
+        '';
+      return {
+        runtimeId,
+        updatedRuntimeId: installation.runtimeId,
+        installation,
+        previousVersion: installation.version,
+        currentVersion: installation.version,
+        latestVersion: preCheckEntry.info.latestVersion,
+        updated: false,
+        status: 'up_to_date',
+        strategy: preCheckEntry.info.strategy,
+        strategyLabel: preCheckEntry.info.strategyLabel,
+        displayCommand,
+        durationMs: 0,
+        outputSummary: `当前版本 ${installation.version} 已是最新（或不低于上游稳定版本），已跳过安装以避免降级覆盖。`,
+        preferenceMigrated: false,
+        migratedRuntimeConfigIds: []
+      };
+    }
+
+    const knownLatestVersion =
+      preCheckEntry?.info.status === 'update_available'
+        ? preCheckEntry.info.latestVersion
+        : null;
+    const selectedRegistry = preCheckEntry?.selectedRegistry;
+
+    const previousVersion = installation.version;
+    const runOutcome = await runUpgradeProcess(
+      installation,
+      target,
+      knownLatestVersion,
+      selectedRegistry
+    );
+
+    // Step 1: refresh original executablePath in place if it still exists.
+    if (existsSync(installation.executablePath)) {
+      try {
+        await runtime.installations.register({
+          executablePath: installation.executablePath,
+          kind: installation.kind
+        });
+      } catch {
+        // Versioned binaries may move or disappear during upgrade; proceed to syncDiscovered.
+      }
+    }
+
+    // Step 2: best-effort syncDiscovered to pick up new versioned paths (Claude versions/, Homebrew Cellar/).
+    try {
+      await runtime.installations.syncDiscovered();
+    } catch (error) {
+      if (!(error instanceof RuntimeModuleError && error.reasonCode === 'not_implemented')) {
+        throw error;
+      }
+    }
+
+    // Step 3: locate updatedInstallation (prefer higher semver in same versioned family).
+    const allInstallations = await runtime.installations.list();
+    const originalAfter = allInstallations.find((item) => item.runtimeId === runtimeId);
+    let updatedInstallation: RuntimeInstallation = originalAfter ?? installation;
+
+    const originalVersionBumped =
+      originalAfter !== undefined &&
+      ((compareSemver(originalAfter.version, previousVersion) ?? 0) > 0 ||
+        stripLeadingV(originalAfter.version) !== stripLeadingV(previousVersion));
+
+    if (!originalVersionBumped && isVersionedInstallPath(installation.executablePath)) {
+      const family = versionedOriginFamily(installation.executablePath);
+      const newerCandidates = allInstallations
+        .filter((candidate) => {
+          if (candidate.kind !== installation.kind) return false;
+          if ((compareSemver(candidate.version, previousVersion) ?? 0) <= 0) return false;
+          if (family === null) return true;
+          return versionedOriginFamily(candidate.executablePath) === family;
+        })
+        .sort((left, right) => {
+          const cmp = compareSemver(right.version, left.version);
+          if (cmp !== null && cmp !== 0) return cmp;
+          return right.registeredAt.localeCompare(left.registeredAt);
+        });
+      if (newerCandidates[0] !== undefined) {
+        updatedInstallation = newerCandidates[0];
+      }
+    }
+
+    const finalOutputSummary = await maybeUpdateCodexDaemon(
+      updatedInstallation,
+      runOutcome.outputSummary
+    );
+
+    const updatedRuntimeId = updatedInstallation.runtimeId;
+    let preferenceMigrated = false;
+    const migratedRuntimeConfigIds: string[] = [];
+
+    // Step 4: migrate brand preference and non-archived RuntimeConfigs when runtimeId changed.
+    if (updatedRuntimeId !== runtimeId) {
+      const preferences = await runtime.installations.getPreferences();
+      if (preferences[installation.kind] === runtimeId) {
+        await runtime.installations.setPreferred(installation.kind, updatedRuntimeId);
+        preferenceMigrated = true;
+      }
+      if (catalog?.availability === 'available') {
+        const configs = await catalog.service.listRuntimeConfigs({ includeArchived: false });
+        for (const config of configs) {
+          if (config.runtimeId !== runtimeId) continue;
+          const migrated = await updateRuntimeConfigWithConflictRetry(
+            catalog,
+            config,
+            updatedRuntimeId
+          );
+          if (migrated) {
+            migratedRuntimeConfigIds.push(migrated.runtimeConfigId);
+          }
+        }
+      }
+    }
+
+    // Step 5: invalidate kind cache and produce fresh post-update RuntimeUpdateInfo.
+    invalidateKindCache(installation.kind);
+    const cmpAfter = compareSemver(updatedInstallation.version, previousVersion);
+    const updated =
+      cmpAfter !== null
+        ? cmpAfter > 0
+        : stripLeadingV(updatedInstallation.version) !== stripLeadingV(previousVersion);
+
+    let freshInfo = await checkOne(updatedRuntimeId, { refresh: true });
+    if (
+      updated &&
+      freshInfo.status === 'check_failed' &&
+      (knownLatestVersion === null ||
+        (compareSemver(updatedInstallation.version, knownLatestVersion) ?? 0) >= 0)
+    ) {
+      const currentNorm = formatInstalledVersion(updatedInstallation.version);
+      const fallbackInfo: RuntimeUpdateInfo = {
+        ...freshInfo,
+        latestVersion: knownLatestVersion ?? currentNorm,
+        status: 'up_to_date',
+        updateAvailable: false,
+        canOneClickUpdate: true,
+        displayCommand: buildDisplayCommand(target, knownLatestVersion ?? currentNorm),
+        reason: null
+      };
+      cache.set(cacheKeyFor(updatedInstallation), {
+        info: fallbackInfo,
+        ...(selectedRegistry === undefined ? {} : { selectedRegistry }),
+        expiresAtMs: now().getTime() + cacheTtlMs
+      });
+      freshInfo = fallbackInfo;
+    }
+
+    return {
+      runtimeId,
+      updatedRuntimeId,
+      installation: updatedInstallation,
+      previousVersion,
+      currentVersion: updatedInstallation.version,
+      latestVersion: freshInfo.latestVersion,
+      updated,
+      status: freshInfo.status,
+      strategy: freshInfo.strategy,
+      strategyLabel: freshInfo.strategyLabel,
+      displayCommand: runOutcome.displayCommand,
+      durationMs: runOutcome.durationMs,
+      outputSummary: finalOutputSummary,
+      preferenceMigrated,
+      migratedRuntimeConfigIds
+    };
+  }
+
+  function pumpManagerQueue(lockKey: string): void {
+    if (closed || runningManagerLocks.has(lockKey)) return;
+    const queue = managerQueues.get(lockKey);
+    if (!queue || queue.length === 0) {
+      managerQueues.delete(lockKey);
+      return;
+    }
+    const next = queue.shift()!;
+    if (queue.length === 0) {
+      managerQueues.delete(lockKey);
+    }
+
+    runningManagerLocks.add(lockKey);
+    const runtimeId = next.installation.runtimeId;
+    const existing = jobsByRuntimeId.get(runtimeId);
+    const startedAtIso = now().toISOString();
+    const startedAtMs = Date.now();
+    if (existing && existing.jobId === next.jobId) {
+      recordJobSnapshot({
+        ...existing,
+        status: 'running',
+        startedAt: startedAtIso
+      });
+    }
+
+    const runner = trackOperation(
+      (async () => {
+        try {
+          const result = await executeQueuedUpdate(next.installation, next.target, next.force);
+          const finishedAtIso = now().toISOString();
+          const currentSnapshot = jobsByRuntimeId.get(runtimeId);
+          recordJobSnapshot(
+            {
+              jobId: next.jobId,
+              runtimeId,
+              kind: next.installation.kind,
+              status: 'succeeded',
+              strategy: result.strategy,
+              strategyLabel: result.strategyLabel,
+              lockKey,
+              previousVersion: result.previousVersion,
+              targetVersion: result.latestVersion ?? currentSnapshot?.targetVersion ?? null,
+              currentVersion: result.currentVersion,
+              updatedRuntimeId: result.updatedRuntimeId,
+              updated: result.updated,
+              displayCommand: result.displayCommand || currentSnapshot?.displayCommand || null,
+              outputSummary: result.outputSummary,
+              errorCode: null,
+              errorMessage: null,
+              preferenceMigrated: result.preferenceMigrated,
+              migratedRuntimeConfigIds: result.migratedRuntimeConfigIds,
+              queuedAt: currentSnapshot?.queuedAt ?? startedAtIso,
+              startedAt: currentSnapshot?.startedAt ?? startedAtIso,
+              finishedAt: finishedAtIso,
+              durationMs: result.durationMs
+            },
+            result.updatedRuntimeId
+          );
+          try {
+            options.onUpdateSucceeded?.(result);
+          } catch {
+            // Ignore post-update notification callback errors.
+          }
+          next.resolve(result);
+        } catch (error) {
+          const finishedAtIso = now().toISOString();
+          const currentSnapshot = jobsByRuntimeId.get(runtimeId);
+          const errorCode =
+            error instanceof RuntimeModuleError
+              ? (error.reasonCode ?? 'runtime_update_failed')
+              : 'runtime_update_failed';
+          const rawMessage = error instanceof Error ? error.message : String(error);
+          const errorMessage = sanitizeOutputText(rawMessage, baseEnv, 600);
+          recordJobSnapshot({
+            jobId: next.jobId,
+            runtimeId,
+            kind: next.installation.kind,
+            status: 'failed',
+            strategy: next.target.strategy,
+            strategyLabel: next.target.strategyLabel,
+            lockKey,
+            previousVersion: next.installation.version,
+            targetVersion: currentSnapshot?.targetVersion ?? null,
+            currentVersion: null,
+            updatedRuntimeId: null,
+            updated: false,
+            displayCommand: currentSnapshot?.displayCommand ?? null,
+            outputSummary: '',
+            errorCode,
+            errorMessage,
+            preferenceMigrated: false,
+            migratedRuntimeConfigIds: [],
+            queuedAt: currentSnapshot?.queuedAt ?? startedAtIso,
+            startedAt: currentSnapshot?.startedAt ?? startedAtIso,
+            finishedAt: finishedAtIso,
+            durationMs: Math.max(0, Date.now() - startedAtMs)
+          });
+          next.reject(error);
+        } finally {
+          if (activeJobsByRuntimeId.get(runtimeId)?.jobId === next.jobId) {
+            activeJobsByRuntimeId.delete(runtimeId);
+          }
+          runningManagerLocks.delete(lockKey);
+          pumpManagerQueue(lockKey);
+        }
+      })()
+    );
+    void runner;
+  }
+
+  function enqueueUpdate(
+    installation: RuntimeInstallation,
+    target: Exclude<ResolvedTarget, { readonly kind: 'managed_externally' | 'manual' }>,
+    force: boolean
+  ): {
+    readonly job: RuntimeUpdateJobSnapshot;
+    readonly promise: Promise<RuntimeUpdateExecutionResult>;
+  } {
+    const runtimeId = installation.runtimeId;
+    const jobId = randomUUID();
+    const cached = cache.get(cacheKeyFor(installation, null));
+    const targetVersion =
+      cached?.info.status === 'update_available' ? cached.info.latestVersion : null;
+    const displayCommand =
+      cached?.info.displayCommand ?? buildDisplayCommand(target, targetVersion);
+    const queuedAt = now().toISOString();
+
+    let resolveJob!: (result: RuntimeUpdateExecutionResult) => void;
+    let rejectJob!: (error: unknown) => void;
+    const promise = new Promise<RuntimeUpdateExecutionResult>((resolve, reject) => {
+      resolveJob = resolve;
+      rejectJob = reject;
+    });
+
+    activeJobsByRuntimeId.set(runtimeId, { jobId, promise });
+
+    const initialJob: RuntimeUpdateJobSnapshot = {
+      jobId,
+      runtimeId,
+      kind: installation.kind,
+      status: 'queued',
+      strategy: target.strategy,
+      strategyLabel: target.strategyLabel,
+      lockKey: target.lockKey,
+      previousVersion: installation.version,
+      targetVersion,
+      currentVersion: null,
+      updatedRuntimeId: null,
+      updated: false,
+      displayCommand,
+      outputSummary: '',
+      errorCode: null,
+      errorMessage: null,
+      preferenceMigrated: false,
+      migratedRuntimeConfigIds: [],
+      queuedAt,
+      startedAt: null,
+      finishedAt: null,
+      durationMs: null
+    };
+
+    const willStartImmediately = !runningManagerLocks.has(target.lockKey);
+    if (!willStartImmediately) {
+      recordJobSnapshot(initialJob);
+    } else {
+      jobsByRuntimeId.set(runtimeId, initialJob);
+    }
+
+    let queue = managerQueues.get(target.lockKey);
+    if (queue === undefined) {
+      queue = [];
+      managerQueues.set(target.lockKey, queue);
+    }
+    queue.push({
+      jobId,
+      installation,
+      target,
+      force,
+      resolve: resolveJob,
+      reject: rejectJob
+    });
+
+    pumpManagerQueue(target.lockKey);
+    const currentJob = jobsByRuntimeId.get(runtimeId) ?? initialJob;
+    return { job: currentJob, promise };
+  }
+
   async function applyUpdate(
     runtimeId: string,
     opts?: { readonly force?: boolean }
@@ -1776,267 +2321,93 @@ export function createHostRuntimeUpdater(options: HostRuntimeUpdaterOptions): Ru
       );
     }
 
-    if (activeRuntimeLocks.has(runtimeId) || activeManagerLocks.has(target.lockKey)) {
+    if (activeJobsByRuntimeId.has(runtimeId)) {
       throw new RuntimeModuleError(
         'runtime_unavailable',
-        '该运行时或同一包管理器正在执行更新，请等待当前更新完成后重试。',
+        '该运行时正在执行更新，请等待当前更新完成后重试。',
         'runtime_update_in_progress'
       );
     }
 
-    activeRuntimeLocks.add(runtimeId);
-    activeManagerLocks.add(target.lockKey);
+    const { promise } = enqueueUpdate(installation, target, opts?.force === true);
+    return promise;
+  }
 
-    try {
-      if (opts?.force !== true && runtime.availability.execution === 'available') {
-        try {
-          const usage = await runtime.executions.summarizeUsage({ runtimeId, days: 7 });
-          if (usage.activeExecutions > 0) {
-            throw new RuntimeModuleError(
-              'runtime_unavailable',
-              '当前运行时有正在执行的对话回合，请等待回合结束或停止后再升级。',
-              'runtime_busy_active_executions'
-            );
-          }
-        } catch (error) {
-          if (
-            error instanceof RuntimeModuleError &&
-            (error.reasonCode === 'runtime_busy_active_executions' ||
-              error.reasonCode === 'runtime_closed')
-          ) {
-            throw error;
-          }
-          if (
-            !(error instanceof RuntimeModuleError && error.reasonCode === 'not_implemented')
-          ) {
-            throw error;
-          }
+  async function startBatchUpdates(
+    opts?: RuntimeBatchUpdateOptions
+  ): Promise<RuntimeBatchUpdateResult> {
+    assertOpen();
+    const force = opts?.force === true;
+    let targetIds: string[];
+
+    if (opts?.runtimeIds !== undefined) {
+      targetIds = [...new Set(opts.runtimeIds)];
+    } else {
+      const checked = await checkAll({ refresh: false });
+      targetIds = Object.values(checked.items)
+        .filter((info) => info.updateAvailable && info.canOneClickUpdate)
+        .map((info) => info.runtimeId);
+    }
+
+    if (targetIds.length === 0) {
+      return { jobs: [] };
+    }
+
+    // Validate all requested runtimeIds exist before enqueuing any jobs.
+    const installations: RuntimeInstallation[] = [];
+    for (const id of targetIds) {
+      installations.push(await runtime.installations.describe(id));
+    }
+
+    const jobs: RuntimeUpdateJobSnapshot[] = [];
+    for (const installation of installations) {
+      const existingActive = activeJobsByRuntimeId.get(installation.runtimeId);
+      if (existingActive !== undefined) {
+        const snapshot = jobsByRuntimeId.get(installation.runtimeId);
+        if (snapshot !== undefined) {
+          jobs.push(snapshot);
+          continue;
         }
       }
 
-      // Short-circuit superseded versioned snapshots without spawning any package manager.
-      const existingInstallations = await runtime.installations.list();
-      const higherSibling = findHigherVersionedFamilySibling(installation, existingInstallations);
-      if (higherSibling !== null) {
-        const siblingVersion = formatInstalledVersion(higherSibling.version);
-        const cachedSibling = cache.get(cacheKeyFor(higherSibling, null));
-        const hasFreshSiblingCache =
-          cachedSibling !== undefined && now().getTime() < cachedSibling.expiresAtMs;
-        const siblingStatus = hasFreshSiblingCache ? cachedSibling.info.status : 'up_to_date';
-        const siblingLatest = hasFreshSiblingCache
-          ? cachedSibling.info.latestVersion
-          : siblingVersion;
-        const displayCommand =
-          (hasFreshSiblingCache ? cachedSibling.info.displayCommand : null) ??
-          buildDisplayCommand(target, siblingLatest) ??
-          '';
-        return {
-          runtimeId,
-          updatedRuntimeId: higherSibling.runtimeId,
-          installation: higherSibling,
-          previousVersion: installation.version,
-          currentVersion: higherSibling.version,
-          latestVersion: siblingLatest,
-          updated: false,
-          status: siblingStatus,
+      const target = resolveUpdateTarget(installation);
+      if (!target.canUpdate) {
+        const ts = now().toISOString();
+        const failedSnapshot = recordJobSnapshot({
+          jobId: randomUUID(),
+          runtimeId: installation.runtimeId,
+          kind: installation.kind,
+          status: 'failed',
           strategy: target.strategy,
           strategyLabel: target.strategyLabel,
-          displayCommand,
-          durationMs: 0,
-          outputSummary: `同一安装目录下已安装更高版本 v${siblingVersion}，已跳过对旧版本快照的重复升级。`,
-          preferenceMigrated: false,
-          migratedRuntimeConfigIds: []
-        };
-      }
-
-      // Reuse cached check info if fresh (or run one quick probe when online).
-      let preCheckEntry: CachedCheckEntry | undefined;
-      const existingCache = cache.get(cacheKeyFor(installation, null));
-      if (existingCache && now().getTime() < existingCache.expiresAtMs) {
-        preCheckEntry = existingCache;
-      } else if (target.kind !== 'native_antigravity') {
-        const { entry } = await checkInstallation(installation, false, null);
-        preCheckEntry = entry;
-      }
-
-      const isNodePackageManager =
-        target.kind === 'npm_global' ||
-        target.kind === 'pnpm_global' ||
-        target.kind === 'bun_global';
-      if (isNodePackageManager && preCheckEntry?.info.status === 'up_to_date') {
-        const displayCommand =
-          preCheckEntry.info.displayCommand ??
-          buildDisplayCommand(target, preCheckEntry.info.latestVersion) ??
-          '';
-        return {
-          runtimeId,
-          updatedRuntimeId: installation.runtimeId,
-          installation,
+          lockKey: null,
           previousVersion: installation.version,
-          currentVersion: installation.version,
-          latestVersion: preCheckEntry.info.latestVersion,
+          targetVersion: null,
+          currentVersion: null,
+          updatedRuntimeId: null,
           updated: false,
-          status: 'up_to_date',
-          strategy: preCheckEntry.info.strategy,
-          strategyLabel: preCheckEntry.info.strategyLabel,
-          displayCommand,
-          durationMs: 0,
-          outputSummary: `当前版本 ${installation.version} 已是最新（或不低于上游稳定版本），已跳过安装以避免降级覆盖。`,
+          displayCommand: null,
+          outputSummary: '',
+          errorCode: 'runtime_update_unsupported',
+          errorMessage: target.reason,
           preferenceMigrated: false,
-          migratedRuntimeConfigIds: []
-        };
-      }
-
-      const knownLatestVersion =
-        preCheckEntry?.info.status === 'update_available'
-          ? preCheckEntry.info.latestVersion
-          : null;
-      const selectedRegistry = preCheckEntry?.selectedRegistry;
-
-      const previousVersion = installation.version;
-      const runOutcome = await runUpgradeProcess(
-        installation,
-        target,
-        knownLatestVersion,
-        selectedRegistry
-      );
-
-      // Step 1: refresh original executablePath in place if it still exists.
-      if (existsSync(installation.executablePath)) {
-        try {
-          await runtime.installations.register({
-            executablePath: installation.executablePath,
-            kind: installation.kind
-          });
-        } catch {
-          // Versioned binaries may move or disappear during upgrade; proceed to syncDiscovered.
-        }
-      }
-
-      // Step 2: best-effort syncDiscovered to pick up new versioned paths (Claude versions/, Homebrew Cellar/).
-      try {
-        await runtime.installations.syncDiscovered();
-      } catch (error) {
-        if (!(error instanceof RuntimeModuleError && error.reasonCode === 'not_implemented')) {
-          throw error;
-        }
-      }
-
-      // Step 3: locate updatedInstallation (prefer higher semver in same versioned family).
-      const allInstallations = await runtime.installations.list();
-      const originalAfter = allInstallations.find((item) => item.runtimeId === runtimeId);
-      let updatedInstallation: RuntimeInstallation = originalAfter ?? installation;
-
-      const originalVersionBumped =
-        originalAfter !== undefined &&
-        ((compareSemver(originalAfter.version, previousVersion) ?? 0) > 0 ||
-          stripLeadingV(originalAfter.version) !== stripLeadingV(previousVersion));
-
-      if (!originalVersionBumped && isVersionedInstallPath(installation.executablePath)) {
-        const family = versionedOriginFamily(installation.executablePath);
-        const newerCandidates = allInstallations
-          .filter((candidate) => {
-            if (candidate.kind !== installation.kind) return false;
-            if ((compareSemver(candidate.version, previousVersion) ?? 0) <= 0) return false;
-            if (family === null) return true;
-            return versionedOriginFamily(candidate.executablePath) === family;
-          })
-          .sort((left, right) => {
-            const cmp = compareSemver(right.version, left.version);
-            if (cmp !== null && cmp !== 0) return cmp;
-            return right.registeredAt.localeCompare(left.registeredAt);
-          });
-        if (newerCandidates[0] !== undefined) {
-          updatedInstallation = newerCandidates[0];
-        }
-      }
-
-      const finalOutputSummary = await maybeUpdateCodexDaemon(
-        updatedInstallation,
-        runOutcome.outputSummary
-      );
-
-      const updatedRuntimeId = updatedInstallation.runtimeId;
-      let preferenceMigrated = false;
-      const migratedRuntimeConfigIds: string[] = [];
-
-      // Step 4: migrate brand preference and non-archived RuntimeConfigs when runtimeId changed.
-      if (updatedRuntimeId !== runtimeId) {
-        const preferences = await runtime.installations.getPreferences();
-        if (preferences[installation.kind] === runtimeId) {
-          await runtime.installations.setPreferred(installation.kind, updatedRuntimeId);
-          preferenceMigrated = true;
-        }
-        if (catalog?.availability === 'available') {
-          const configs = await catalog.service.listRuntimeConfigs({ includeArchived: false });
-          for (const config of configs) {
-            if (config.runtimeId !== runtimeId) continue;
-            const migrated = await updateRuntimeConfigWithConflictRetry(
-              catalog,
-              config,
-              updatedRuntimeId
-            );
-            if (migrated) {
-              migratedRuntimeConfigIds.push(migrated.runtimeConfigId);
-            }
-          }
-        }
-      }
-
-      // Step 5: invalidate kind cache and produce fresh post-update RuntimeUpdateInfo.
-      invalidateKindCache(installation.kind);
-      const cmpAfter = compareSemver(updatedInstallation.version, previousVersion);
-      const updated =
-        cmpAfter !== null
-          ? cmpAfter > 0
-          : stripLeadingV(updatedInstallation.version) !== stripLeadingV(previousVersion);
-
-      let freshInfo = await checkOne(updatedRuntimeId, { refresh: true });
-      if (
-        updated &&
-        freshInfo.status === 'check_failed' &&
-        (knownLatestVersion === null ||
-          (compareSemver(updatedInstallation.version, knownLatestVersion) ?? 0) >= 0)
-      ) {
-        const currentNorm = formatInstalledVersion(updatedInstallation.version);
-        const fallbackInfo: RuntimeUpdateInfo = {
-          ...freshInfo,
-          latestVersion: knownLatestVersion ?? currentNorm,
-          status: 'up_to_date',
-          updateAvailable: false,
-          canOneClickUpdate: true,
-          displayCommand: buildDisplayCommand(target, knownLatestVersion ?? currentNorm),
-          reason: null
-        };
-        cache.set(cacheKeyFor(updatedInstallation), {
-          info: fallbackInfo,
-          ...(selectedRegistry === undefined ? {} : { selectedRegistry }),
-          expiresAtMs: now().getTime() + cacheTtlMs
+          migratedRuntimeConfigIds: [],
+          queuedAt: ts,
+          startedAt: ts,
+          finishedAt: ts,
+          durationMs: 0
         });
-        freshInfo = fallbackInfo;
+        jobs.push(failedSnapshot);
+        continue;
       }
 
-      return {
-        runtimeId,
-        updatedRuntimeId,
-        installation: updatedInstallation,
-        previousVersion,
-        currentVersion: updatedInstallation.version,
-        latestVersion: freshInfo.latestVersion,
-        updated,
-        status: freshInfo.status,
-        strategy: freshInfo.strategy,
-        strategyLabel: freshInfo.strategyLabel,
-        displayCommand: runOutcome.displayCommand,
-        durationMs: runOutcome.durationMs,
-        outputSummary: finalOutputSummary,
-        preferenceMigrated,
-        migratedRuntimeConfigIds
-      };
-    } finally {
-      activeRuntimeLocks.delete(runtimeId);
-      activeManagerLocks.delete(target.lockKey);
+      const { job, promise } = enqueueUpdate(installation, target, force);
+      // Detach rejection handling so background batch failures never trigger unhandledRejection.
+      void promise.catch(() => undefined);
+      jobs.push(job);
     }
+
+    return { jobs };
   }
 
   async function close(): Promise<void> {
@@ -2045,6 +2416,23 @@ export function createHostRuntimeUpdater(options: HostRuntimeUpdaterOptions): Ru
       controller.abort();
     }
     activeAbortControllers.clear();
+
+    // Cancel any queued jobs that have not started yet.
+    const closedError = new RuntimeModuleError(
+      'runtime_unavailable',
+      'Runtime updater is closing.',
+      'runtime_closed'
+    );
+    for (const [, queue] of managerQueues.entries()) {
+      for (const task of queue) {
+        if (activeJobsByRuntimeId.get(task.installation.runtimeId)?.jobId === task.jobId) {
+          activeJobsByRuntimeId.delete(task.installation.runtimeId);
+        }
+        task.reject(closedError);
+      }
+    }
+    managerQueues.clear();
+
     if (activeOperations.size > 0) {
       await Promise.allSettled([...activeOperations]);
     }
@@ -2056,6 +2444,8 @@ export function createHostRuntimeUpdater(options: HostRuntimeUpdaterOptions): Ru
     checkAll: (opts) => trackOperation(checkAll(opts)),
     checkOne: (runtimeId, opts) => trackOperation(checkOne(runtimeId, opts)),
     applyUpdate: (runtimeId, opts) => trackOperation(applyUpdate(runtimeId, opts)),
+    startBatchUpdates: (opts) => trackOperation(startBatchUpdates(opts)),
+    getJobsSnapshot,
     close
   };
 }

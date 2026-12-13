@@ -48,6 +48,10 @@ import { catalogErrorStatus, registerCatalogRoutes, sendCatalogError } from './r
 import { registerAgentBuilderRoutes } from './routes/agent-builder.js';
 import { registerRuntimeRoutes, runtimeErrorStatus } from './routes/runtimes.js';
 import { createHostRuntimeUpdater, type RuntimeUpdater } from './runtime-updater.js';
+import {
+  createRuntimeUsageAnalyticsService,
+  type RuntimeUsageAnalytics
+} from './runtime-usage-analytics/index.js';
 import { UnavailableLoginHost, type LoginHostLauncher } from './login-host.js';
 import { registerExecutionRoutes } from './routes/executions.js';
 import {
@@ -235,7 +239,8 @@ async function closeResources(
     readonly dispatchCoordinator?: DispatchCoordinator;
     readonly titleSummarizer?: ChatTitleSummarizer;
   },
-  runtimeUpdater: RuntimeUpdater | undefined = undefined
+  runtimeUpdater: RuntimeUpdater | undefined = undefined,
+  runtimeUsageAnalytics: RuntimeUsageAnalytics | undefined = undefined
 ): Promise<void> {
   let primaryError: unknown;
 
@@ -305,6 +310,14 @@ async function closeResources(
     }
   }
 
+  if (runtimeUsageAnalytics) {
+    try {
+      await runtimeUsageAnalytics.close();
+    } catch (error) {
+      primaryError ??= error;
+    }
+  }
+
   // Runtime owns children/SSE/process state and must finish before the DB closes.
   if (modules) {
     try {
@@ -367,6 +380,7 @@ function isWebPagePath(pathname: string): boolean {
 export interface StartRuntimeAutoSyncOptions {
   readonly isClosing?: () => boolean;
   readonly warmUsageCache?: boolean;
+  readonly warmAnalytics?: () => Promise<void>;
 }
 
 const sideraStartupSyncStarters = new WeakMap<SideraApp, () => void>();
@@ -531,6 +545,16 @@ export function startRuntimeAutoSync(
           }
         }
       }
+      if (options?.warmAnalytics !== undefined && options?.isClosing?.() !== true) {
+        try {
+          await options.warmAnalytics();
+        } catch (error: unknown) {
+          logger.warn(
+            { error: error instanceof Error ? error.message : String(error) },
+            'startup runtime analytics cache warm-up failed'
+          );
+        }
+      }
     }
 
     await nativeStatusWarmup;
@@ -552,6 +576,7 @@ export async function createSideraApp(
   let dispatchCoordinator: DispatchCoordinator | undefined;
   let titleSummarizer: ChatTitleSummarizer | undefined;
   let runtimeUpdater: RuntimeUpdater | undefined = options.runtimeUpdater;
+  let runtimeUsageAnalytics: RuntimeUsageAnalytics | undefined;
 
   try {
     const serverMigrations = [...SERVER_CLI_MIGRATIONS, ...SERVER_TASK_SPACE_MIGRATIONS];
@@ -779,19 +804,70 @@ export async function createSideraApp(
     registerAgentBuilderRoutes(app, openedModules.runtime, openedModules.catalog, {
       dataDir: options.dataDir
     });
+    runtimeUsageAnalytics = createRuntimeUsageAnalyticsService({
+      dataDir: options.dataDir,
+      db: openedDatabase.db,
+      runtime: openedModules.runtime,
+      catalog: openedModules.catalog,
+      ...(options.runtimeNativeHistoricalUsage === undefined
+        ? {}
+        : { nativeHistoricalUsage: options.runtimeNativeHistoricalUsage }),
+      ...(options.runtimeNativeDataDirectory === undefined
+        ? {}
+        : { nativeDataDirectory: options.runtimeNativeDataDirectory }),
+      ...(options.runtimeCodexHomeDirectory === undefined
+        ? {}
+        : { codexHomeDirectory: options.runtimeCodexHomeDirectory }),
+      ...(options.runtimeCodexEnvironment === undefined
+        ? {}
+        : { codexEnvironment: options.runtimeCodexEnvironment }),
+      ...(options.runtimeClaudeConfigDirectory === undefined
+        ? {}
+        : { claudeConfigDirectory: options.runtimeClaudeConfigDirectory }),
+      ...(options.runtimeClaudeEnvironment === undefined
+        ? {}
+        : { claudeEnvironment: options.runtimeClaudeEnvironment }),
+      ...(options.runtimePiAgentDirectory === undefined
+        ? {}
+        : { piAgentDirectory: options.runtimePiAgentDirectory }),
+      ...(options.runtimePiEnvironment === undefined
+        ? {}
+        : { piEnvironment: options.runtimePiEnvironment }),
+      ...(options.runtimeEnvironmentOverrides === undefined
+        ? {}
+        : { runtimeEnvironmentOverrides: options.runtimeEnvironmentOverrides }),
+      onUpdated: (computedAt) => {
+        uiEvents.publish({ type: 'runtimes.usage_updated', computedAt });
+      }
+    });
+    const activeRuntimeUsageAnalytics = runtimeUsageAnalytics;
     runtimeUpdater ??= createHostRuntimeUpdater({
       runtime: openedModules.runtime,
       catalog: openedModules.catalog,
       ...(options.runtimeCodexHomeDirectory === undefined
         ? {}
-        : { codexHomeDirectory: options.runtimeCodexHomeDirectory })
+        : { codexHomeDirectory: options.runtimeCodexHomeDirectory }),
+      onJobChanged: (job) => {
+        uiEvents.publish({
+          type: 'runtimes.updates_changed',
+          runtimeId: job.runtimeId,
+          status: job.status
+        });
+      },
+      onUpdateSucceeded: (result) => {
+        scheduleNativeStatusWarmup([result.installation]);
+      }
     });
     registerRuntimeRoutes(
       app,
       openedModules.runtime,
       loginHost,
       openedModules.catalog,
-      { onRuntimesMutated: scheduleNativeStatusWarmup, runtimeUpdater }
+      {
+        onRuntimesMutated: scheduleNativeStatusWarmup,
+        runtimeUpdater,
+        runtimeUsageAnalytics: activeRuntimeUsageAnalytics
+      }
     );
     registerExecutionRoutes(app, openedModules.runtime);
     interactiveTerminalStreams = registerInteractiveTerminalRoutes(app, openedModules.runtime);
@@ -977,7 +1053,8 @@ export async function createSideraApp(
       if (closing || startupSyncPromise !== undefined) return;
       startupSyncPromise = startRuntimeAutoSync(openedModules.runtime, app!.log, {
         isClosing: () => closing,
-        warmUsageCache
+        warmUsageCache,
+        warmAnalytics: () => activeRuntimeUsageAnalytics.warmup()
       });
     };
     app.addHook('preClose', async () => {
@@ -1023,7 +1100,8 @@ export async function createSideraApp(
             dispatchCoordinator: activeDispatchCoordinator,
             ...(titleSummarizer === undefined ? {} : { titleSummarizer })
           },
-          runtimeUpdater
+          runtimeUpdater,
+          runtimeUsageAnalytics
         );
         return closePromise;
       }
@@ -1047,7 +1125,8 @@ export async function createSideraApp(
           ...(dispatchCoordinator === undefined ? {} : { dispatchCoordinator }),
           ...(titleSummarizer === undefined ? {} : { titleSummarizer })
         },
-        runtimeUpdater
+        runtimeUpdater,
+        runtimeUsageAnalytics
       );
     } catch (cleanupError) {
       if (typeof error === 'object' && error !== null) {
