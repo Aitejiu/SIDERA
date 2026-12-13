@@ -71,8 +71,17 @@ import { safeRemoveRuntimeEndpoint, writeRuntimeEndpointArtifacts } from './cli/
 import { UiEventBus } from './cli/ui-events.js';
 import { WorktreeManager } from './cli/worktree-manager.js';
 import { registerCliRoutes } from './routes/cli.js';
+import { registerTaskSpaceRoutes } from './routes/task-space.js';
 import { registerUiEventRoutes } from './routes/ui-events.js';
 import { registerMcpProbeRoutes } from './routes/mcp-probe.js';
+import {
+  createServerTaskExecutionBridge,
+  SERVER_TASK_SPACE_MIGRATIONS,
+  TaskConversationRetriever,
+  TaskSpaceCoordinator,
+  TaskSpaceError,
+  TaskSpaceStore
+} from './task-space/index.js';
 import { MemoryConnectionError } from './memory/errors.js';
 import { acquireServiceLock, type ServiceLock } from './storage/lock.js';
 import { openDatabase, type DatabaseHandle } from './storage/database.js';
@@ -338,7 +347,9 @@ function isWebPagePath(pathname: string): boolean {
     /^\/runtime-configs\/[^/]+$/.test(clean) ||
     clean === '/skills' ||
     /^\/skills\/[^/]+$/.test(clean) ||
-    clean === '/connections'
+    clean === '/connections' ||
+    clean === '/task-space' ||
+    /^\/task-space\/[^/]+$/.test(clean)
   );
 }
 
@@ -531,18 +542,19 @@ export async function createSideraApp(
   let titleSummarizer: ChatTitleSummarizer | undefined;
 
   try {
+    const serverMigrations = [...SERVER_CLI_MIGRATIONS, ...SERVER_TASK_SPACE_MIGRATIONS];
     const migrations = options.modules
       ? [
           { module: 'runtime', migrations: options.modules.runtime.migrations },
           { module: 'catalog', migrations: options.modules.catalog.migrations },
           { module: 'chat', migrations: options.modules.chat.migrations },
-          { module: 'server', migrations: SERVER_CLI_MIGRATIONS }
+          { module: 'server', migrations: serverMigrations }
         ]
       : [
           { module: 'runtime', migrations: runtimeMigrations },
           { module: 'catalog', migrations: catalogMigrations },
           { module: 'chat', migrations: chatMigrations },
-          { module: 'server', migrations: SERVER_CLI_MIGRATIONS }
+          { module: 'server', migrations: serverMigrations }
         ];
 
     database = openDatabase({
@@ -692,6 +704,28 @@ export async function createSideraApp(
     cliAuth.attachOrchestrationResolver((chatId) =>
       activeDispatchCoordinator.getChatOrchestrationMeta(chatId)
     );
+    const taskSpaceRetriever = new TaskConversationRetriever(openedDatabase.db);
+    const taskSpaceStore = new TaskSpaceStore(openedDatabase.db, taskSpaceRetriever);
+    const taskExecutionBridge = createServerTaskExecutionBridge({
+      chat: openedModules.chat,
+      catalog: openedModules.catalog,
+      dispatchCoordinator: activeDispatchCoordinator,
+      workspaceRoots,
+      uiEvents
+    });
+    const taskSpaceCoordinator = new TaskSpaceCoordinator({
+      store: taskSpaceStore,
+      retriever: taskSpaceRetriever,
+      bridge: taskExecutionBridge,
+      onMutated: (event) => {
+        uiEvents.publish({
+          type: 'task_space.updated',
+          ...(event.projectKey === undefined ? {} : { projectKey: event.projectKey }),
+          ...(event.taskId === undefined ? {} : { taskId: event.taskId }),
+          ...(event.revision === undefined ? {} : { revision: event.revision })
+        });
+      }
+    });
 
     let closing = false;
     let startupSyncPromise: Promise<void> | undefined;
@@ -774,6 +808,13 @@ export async function createSideraApp(
       startedAt,
       version: SERVICE_VERSION
     });
+    registerTaskSpaceRoutes(app, {
+      coordinator: taskSpaceCoordinator,
+      auth: cliAuth,
+      chat: openedModules.chat,
+      catalog: openedModules.catalog,
+      bridge: taskExecutionBridge
+    });
     app.addHook('onListen', async () => {
       const addresses = (app?.addresses() ?? []).filter(
         (entry): entry is Exclude<typeof entry, string> => typeof entry !== 'string'
@@ -803,6 +844,16 @@ export async function createSideraApp(
 
     app.setErrorHandler((error, request, reply) => {
       if (error instanceof CliHttpError) {
+        reply.code(error.statusCode);
+        return {
+          ok: false,
+          error: {
+            code: error.code,
+            message: error.message
+          }
+        };
+      }
+      if (error instanceof TaskSpaceError) {
         reply.code(error.statusCode);
         return {
           ok: false,

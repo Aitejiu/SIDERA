@@ -1327,6 +1327,257 @@ export const CLI_COMMAND_SPECS: readonly CliCommandSpec[] = [
     flags: [
       { name: '--retry-operation', type: 'string', valueHint: '<uuid>', description: 'Idempotency operation UUID.' }
     ]
+  },
+  {
+    command: 'task board',
+    summary: 'Show the project Task Space board, shared blackboard, live Agent pulses, and needs-me focus summary.',
+    usage: 'sidera task board [--project <dir>] [--json]',
+    positionals: [],
+    examples: ['sidera task board --json', 'sidera task board --project /path/to/repo --json'],
+    safetyNotes: ['Read-only; permitted in plan mode. Linked Git worktrees resolve to the same main repo projectKey.'],
+    mutating: false,
+    planAllowed: true,
+    flags: [
+      { name: '--project', aliases: ['--dir', '--repo'], type: 'string', valueHint: '<dir>', description: 'Project or worktree directory path.' }
+    ]
+  },
+  {
+    command: 'task list',
+    summary: 'List task cards in a project Task Space with live effectiveStatus filtering.',
+    usage: 'sidera task list [--project <dir>] [--status backlog|in_progress|needs_me|done] [--include-archived] [--json]',
+    positionals: [],
+    examples: ['sidera task list --status needs_me --json'],
+    safetyNotes: ['Read-only; permitted in plan mode. Filters by synthesized effectiveStatus.'],
+    mutating: false,
+    planAllowed: true,
+    flags: [
+      { name: '--project', aliases: ['--dir', '--repo'], type: 'string', valueHint: '<dir>', description: 'Project or worktree directory path.' },
+      {
+        name: '--status',
+        type: 'string',
+        valueHint: '<status>',
+        enumValues: ['backlog', 'in_progress', 'needs_me', 'done'],
+        description: 'Filter by effective task status.'
+      },
+      { name: '--include-archived', type: 'boolean', description: 'Include soft-archived task cards.' }
+    ]
+  },
+  {
+    command: 'task get',
+    summary: 'Inspect a single task card, its handoff relay timeline, and attached conversation shares.',
+    usage: 'sidera task get <taskId> [--json]',
+    positionals: [{ name: 'taskId', required: true, description: 'Task ID (tsk_...).' }],
+    examples: ['sidera task get tsk_0123456789abcdef --json'],
+    safetyNotes: ['Read-only; permitted in plan mode. Enforces project scope for agent_session callers.'],
+    mutating: false,
+    planAllowed: true,
+    flags: []
+  },
+  {
+    command: 'task create',
+    summary: 'Create a persistent task card in the project Task Space (optionally dispatching to Manager or a role).',
+    usage: 'sidera task create --title <title> [--category feature|bugfix|maintenance|research] [--status backlog|in_progress|needs_me|done] [--needs-me question|review|blocked|manual] [--goal <md> | --goal-file <path>] [--progress <summary>] [--owner-role <role>] [--chat <chatId>] [--branch <b>] [--worktree <path>] [--project <dir>] [--dispatch-to-manager] [--assign-role <role>] [--retry-operation <uuid>] [--json]',
+    positionals: [],
+    examples: [
+      'sidera task create --title "Export billing CSV" --category feature --goal "Support tax_rate_bps column" --json'
+    ],
+    safetyNotes: ['Denied in plan mode (403 plan_mode_readonly). Supports idempotent --retry-operation UUID.'],
+    mutating: true,
+    planAllowed: false,
+    flags: [
+      { name: '--title', type: 'string', valueHint: '<title>', required: true, description: 'Task card title (1..160 chars).' },
+      {
+        name: '--category',
+        type: 'string',
+        valueHint: '<category>',
+        enumValues: ['feature', 'bugfix', 'maintenance', 'research'],
+        description: 'Task category (default feature).'
+      },
+      {
+        name: '--status',
+        type: 'string',
+        valueHint: '<status>',
+        enumValues: ['backlog', 'in_progress', 'needs_me', 'done'],
+        description: 'Initial status (default backlog).'
+      },
+      {
+        name: '--needs-me',
+        type: 'string',
+        valueHint: '<reason>',
+        enumValues: ['question', 'review', 'blocked', 'manual'],
+        description: 'Reason when status is needs_me.'
+      },
+      { name: '--goal', type: 'string', valueHint: '<md>', description: 'Goal and acceptance summary (<=16 KiB).' },
+      { name: '--goal-file', type: 'string', valueHint: '<path>', description: 'Read goal summary from UTF-8 file.' },
+      { name: '--progress', type: 'string', valueHint: '<summary>', description: 'Initial progress brief (<=8 KiB).' },
+      { name: '--owner-role', type: 'string', valueHint: '<roleId|name>', description: 'Initial owner role UUID or name.' },
+      { name: '--branch', type: 'string', valueHint: '<branch>', description: 'Associated Git branch name.' },
+      { name: '--worktree', type: 'string', valueHint: '<path>', description: 'Associated worktree directory path.' },
+      { name: '--project', aliases: ['--dir', '--repo'], type: 'string', valueHint: '<dir>', description: 'Project directory path.' },
+      { name: '--dispatch-to-manager', type: 'boolean', description: 'Immediately hand off to the project default Manager role.' },
+      { name: '--assign-role', type: 'string', valueHint: '<roleId|name>', description: 'Immediately hand off to a target role.' },
+      { name: '--retry-operation', type: 'string', valueHint: '<uuid>', description: 'Idempotency operation UUID.' }
+    ]
+  },
+  {
+    command: 'task update',
+    summary: 'Update a task card status, progress brief, goal, linked chat/branch, or archive state with optional CAS revision.',
+    usage: 'sidera task update <taskId> [--title <t>] [--category feature|bugfix|maintenance|research] [--status backlog|in_progress|needs_me|done] [--needs-me question|review|blocked|manual|null] [--progress <summary>] [--goal <md> | --goal-file <path>] [--owner-role <role|null>] [--chat <chatId>] [--branch <b|null>] [--worktree <path|null>] [--archive | --unarchive] [--expected-revision <n>] [--json]',
+    positionals: [{ name: 'taskId', required: true, description: 'Task ID (tsk_...).' }],
+    examples: [
+      'sidera task update tsk_0123456789abcdef --status in_progress --progress "Implemented FTS5 retriever" --expected-revision 1 --json'
+    ],
+    safetyNotes: ['Denied in plan mode (403 plan_mode_readonly). Returns 409 revision_conflict on CAS mismatch.'],
+    mutating: true,
+    planAllowed: false,
+    flags: [
+      { name: '--title', type: 'string', valueHint: '<title>', description: 'Updated task title.' },
+      {
+        name: '--category',
+        type: 'string',
+        valueHint: '<category>',
+        enumValues: ['feature', 'bugfix', 'maintenance', 'research'],
+        description: 'Updated category.'
+      },
+      {
+        name: '--status',
+        type: 'string',
+        valueHint: '<status>',
+        enumValues: ['backlog', 'in_progress', 'needs_me', 'done'],
+        description: 'Updated task status.'
+      },
+      {
+        name: '--needs-me',
+        type: 'string',
+        valueHint: '<reason|null>',
+        enumValues: ['question', 'review', 'blocked', 'manual', 'null'],
+        description: 'Updated needs_me reason or "null" to clear.'
+      },
+      { name: '--progress', type: 'string', valueHint: '<summary>', description: 'Latest concise progress summary.' },
+      { name: '--goal', type: 'string', valueHint: '<md>', description: 'Updated task goal summary.' },
+      { name: '--goal-file', type: 'string', valueHint: '<path>', description: 'Read updated goal from UTF-8 file.' },
+      { name: '--owner-role', type: 'string', valueHint: '<roleId|name|null>', description: 'Updated owner role or "null".' },
+      { name: '--branch', type: 'string', valueHint: '<branch|null>', description: 'Updated Git branch or "null".' },
+      { name: '--worktree', type: 'string', valueHint: '<path|null>', description: 'Updated worktree path or "null".' },
+      { name: '--archive', type: 'boolean', description: 'Soft-archive the task card.' },
+      { name: '--unarchive', type: 'boolean', description: 'Restore a soft-archived task card.' },
+      { name: '--expected-revision', type: 'number', valueHint: '<n>', description: 'Optimistic lock expected revision.' }
+    ]
+  },
+  {
+    command: 'task blackboard',
+    summary: 'Read, set, or append conventions on the project shared blackboard Markdown.',
+    usage: 'sidera task blackboard [--project <dir>] [--set <md> | --append <md> | --set-file <path> | --append-file <path>] [--expected-revision <n>] [--json]',
+    positionals: [],
+    examples: [
+      'sidera task blackboard --append "All CSV exports use UTF-8 with tax_rate_bps column." --json'
+    ],
+    safetyNotes: ['Writes (--set/--append) are denied in plan mode (403 plan_mode_readonly). Max 64 KiB.'],
+    mutating: true,
+    planAllowed: false,
+    flags: [
+      { name: '--project', aliases: ['--dir', '--repo'], type: 'string', valueHint: '<dir>', description: 'Project directory path.' },
+      { name: '--set', type: 'string', valueHint: '<md>', description: 'Replace blackboard Markdown content.' },
+      { name: '--append', type: 'string', valueHint: '<md>', description: 'Append a Markdown block to the blackboard.' },
+      { name: '--set-file', type: 'string', valueHint: '<path>', description: 'Replace blackboard from UTF-8 file.' },
+      { name: '--append-file', type: 'string', valueHint: '<path>', description: 'Append blackboard from UTF-8 file.' },
+      { name: '--expected-revision', type: 'number', valueHint: '<n>', description: 'Optimistic lock expected space revision.' }
+    ]
+  },
+  {
+    command: 'task handoff',
+    summary: 'Relay a task to another role (or record human reply/takeover/verdict), optionally snapshotting the current chat for search.',
+    usage: 'sidera task handoff <taskId> [--kind role_relay|assign_role|assign_manager|human_reply|human_takeover|review_verdict] [--to-role <roleId|name>] [--to-chat <chatId>] [--note <msg> | --note-file <path>] [--share-current-chat] [--share-id <shareId>] [--worktree <path>] [--branch <b>] [--verdict approve|rework] [--expected-revision <n>] [--retry-operation <uuid>] [--json]',
+    positionals: [{ name: 'taskId', required: true, description: 'Task ID (tsk_...).' }],
+    examples: [
+      'sidera task handoff tsk_0123456789abcdef --to-role Coder --note "Design frozen, please implement" --share-current-chat --json'
+    ],
+    safetyNotes: ['Denied in plan mode (403 plan_mode_readonly). Delivers handoff prompt before atomic DB commit.'],
+    mutating: true,
+    planAllowed: false,
+    flags: [
+      {
+        name: '--kind',
+        type: 'string',
+        valueHint: '<kind>',
+        enumValues: ['assign_manager', 'assign_role', 'role_relay', 'human_reply', 'human_takeover', 'review_verdict'],
+        description: 'Handoff kind (default role_relay).'
+      },
+      { name: '--to-role', type: 'string', valueHint: '<roleId|name>', description: 'Target role UUID or unique name.' },
+      { name: '--to-chat', type: 'string', valueHint: '<chatId>', description: 'Existing target chat UUID.' },
+      { name: '--note', type: 'string', valueHint: '<msg>', description: 'Handoff note, reply text, or review feedback.' },
+      { name: '--note-file', type: 'string', valueHint: '<path>', description: 'Read handoff note from UTF-8 file.' },
+      { name: '--share-current-chat', type: 'boolean', description: 'Automatically snapshot and index the source chat for on-demand search.' },
+      { name: '--share-id', type: 'string', valueHint: '<shareId>', description: 'Attach an existing shareId to the handoff.' },
+      { name: '--worktree', type: 'string', valueHint: '<path>', description: 'Worktree directory path for the next role.' },
+      { name: '--branch', type: 'string', valueHint: '<branch>', description: 'Branch name snapshot.' },
+      {
+        name: '--verdict',
+        type: 'string',
+        valueHint: '<approve|rework>',
+        enumValues: ['approve', 'rework'],
+        description: 'Review verdict when --kind review_verdict.'
+      },
+      { name: '--expected-revision', type: 'number', valueHint: '<n>', description: 'Optimistic lock expected revision.' },
+      { name: '--retry-operation', type: 'string', valueHint: '<uuid>', description: 'Idempotency operation UUID.' }
+    ]
+  },
+  {
+    command: 'task share-chat',
+    summary: 'Share selected turns or a redacted summary + searchable turn snapshot to a task, project blackboard, or target chat.',
+    usage: 'sidera task share-chat [--from-chat <chatId|current>] [--turns <1,2,3> | --summary <md> | --summary-file <path>] [--title <t>] [--searchable] [--to-task <taskId> | --to-blackboard | --to-chat <chatId> | --create-task <title>] [--project <dir>] [--retry-operation <uuid>] [--json]',
+    positionals: [],
+    examples: [
+      'sidera task share-chat --from-chat current --summary "Agreed on tax_rate_bps schema" --searchable --to-task tsk_0123456789abcdef --json',
+      'sidera task share-chat --from-chat current --turns 2,3 --to-blackboard --json'
+    ],
+    safetyNotes: ['Denied in plan mode (403 plan_mode_readonly). Secrets are redacted before persistence and indexing.'],
+    mutating: true,
+    planAllowed: false,
+    flags: [
+      { name: '--from-chat', type: 'string', valueHint: '<chatId|current>', description: 'Source chat UUID or "current" (default current).' },
+      { name: '--turns', type: 'string', valueHint: '<n,m,...>', description: 'Comma-separated 1-based turn indices to forward verbatim.' },
+      { name: '--summary', type: 'string', valueHint: '<md>', description: 'Concise summary Markdown.' },
+      { name: '--summary-file', type: 'string', valueHint: '<path>', description: 'Read summary Markdown from UTF-8 file.' },
+      { name: '--title', type: 'string', valueHint: '<title>', description: 'Optional share snapshot title.' },
+      { name: '--searchable', type: 'boolean', description: 'Index all completed turns up to now for authorized FTS5 search.' },
+      { name: '--to-task', type: 'string', valueHint: '<taskId>', description: 'Attach share to an existing task card.' },
+      { name: '--to-blackboard', type: 'boolean', description: 'Pin share onto the project shared blackboard.' },
+      { name: '--to-chat', type: 'string', valueHint: '<chatId>', description: 'Deliver share directly to a target chat.' },
+      { name: '--create-task', type: 'string', valueHint: '<title>', description: 'Create a new backlog task card from this share.' },
+      { name: '--project', aliases: ['--dir', '--repo'], type: 'string', valueHint: '<dir>', description: 'Target project directory.' },
+      { name: '--retry-operation', type: 'string', valueHint: '<uuid>', description: 'Idempotency operation UUID.' }
+    ]
+  },
+  {
+    command: 'task search-shared',
+    summary: 'Search an authorized conversation share snapshot using local FTS5 BM25 + short-token hybrid matching.',
+    usage: 'sidera task search-shared <shareId> <query> [--limit <n>] [--json]',
+    positionals: [
+      { name: 'shareId', required: true, description: 'Conversation share ID (shr_...).' },
+      { name: 'query', required: true, description: 'Keywords, CJK short terms, or code identifiers.' }
+    ],
+    examples: ['sidera task search-shared shr_0123456789abcdef "tax_rate_bps" --limit 5 --json'],
+    safetyNotes: ['Read-only; permitted in plan mode. Enforces strict ShareGrant access control (403 share_access_denied).'],
+    mutating: false,
+    planAllowed: true,
+    flags: [
+      { name: '--limit', type: 'number', valueHint: '<n>', description: 'Maximum matching turns to return (1..50, default 5).' }
+    ]
+  },
+  {
+    command: 'task read-shared',
+    summary: 'Read a complete Q&A turn and ±window neighboring turns from an authorized conversation share snapshot.',
+    usage: 'sidera task read-shared <shareId> --turn <n> [--window <w>] [--json]',
+    positionals: [{ name: 'shareId', required: true, description: 'Conversation share ID (shr_...).' }],
+    examples: ['sidera task read-shared shr_0123456789abcdef --turn 4 --window 1 --json'],
+    safetyNotes: ['Read-only; permitted in plan mode. Enforces strict ShareGrant access control (403 share_access_denied).'],
+    mutating: false,
+    planAllowed: true,
+    flags: [
+      { name: '--turn', type: 'number', valueHint: '<n>', required: true, description: '1-based center turn index.' },
+      { name: '--window', type: 'number', valueHint: '<w>', description: 'Neighbor turn window radius ±w (0..10, default 1).' }
+    ]
   }
 ];
 

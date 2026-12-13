@@ -1,0 +1,700 @@
+import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
+
+import type { CatalogModule } from '@sidera/catalog';
+import type { ChatModule } from '@sidera/chat';
+
+import type { AuthenticatedCliCaller, CliAuthManager } from '../cli/auth.js';
+import {
+  TaskSpaceError,
+  type CreateConversationShareInput,
+  type CreateTaskInput,
+  type HandoffTaskInput,
+  type TaskExecutionBridge,
+  type TaskSpaceCaller,
+  type TaskSpaceCoordinator,
+  type UpdateProjectBoardInput,
+  type UpdateTaskInput
+} from '../task-space/index.js';
+import { assertLoopbackRequest } from './ui-events.js';
+
+export interface RegisterTaskSpaceRoutesOptions {
+  readonly coordinator: TaskSpaceCoordinator;
+  readonly auth: CliAuthManager;
+  readonly chat: ChatModule;
+  readonly catalog: CatalogModule;
+  readonly bridge: TaskExecutionBridge;
+}
+
+function setNoStore(reply: FastifyReply): void {
+  reply.header('cache-control', 'no-store');
+  reply.header('pragma', 'no-cache');
+}
+
+function asObject(body: unknown, label = 'Request body'): Record<string, unknown> {
+  if (typeof body !== 'object' || body === null || Array.isArray(body)) {
+    throw new TaskSpaceError(400, 'invalid_request', `${label} must be a JSON object.`);
+  }
+  return body as Record<string, unknown>;
+}
+
+function assertAllowedKeys(
+  body: Record<string, unknown>,
+  allowed: readonly string[],
+  label = 'Request'
+): void {
+  const allowedSet = new Set(allowed);
+  for (const key of Object.keys(body)) {
+    if (!allowedSet.has(key)) {
+      throw new TaskSpaceError(400, 'invalid_request', `${label} contains unknown field '${key}'.`);
+    }
+  }
+}
+
+function optionalString(raw: unknown, field: string): string | undefined {
+  if (raw === undefined) return undefined;
+  if (typeof raw !== 'string') {
+    throw new TaskSpaceError(400, 'invalid_request', `'${field}' must be a string.`);
+  }
+  return raw;
+}
+
+function optionalNullableString(raw: unknown, field: string): string | null | undefined {
+  if (raw === undefined) return undefined;
+  if (raw === null) return null;
+  if (typeof raw !== 'string') {
+    throw new TaskSpaceError(400, 'invalid_request', `'${field}' must be a string or null.`);
+  }
+  return raw;
+}
+
+function optionalBoolean(raw: unknown, field: string): boolean | undefined {
+  if (raw === undefined) return undefined;
+  if (typeof raw !== 'boolean') {
+    throw new TaskSpaceError(400, 'invalid_request', `'${field}' must be a boolean.`);
+  }
+  return raw;
+}
+
+function optionalInteger(raw: unknown, field: string): number | undefined {
+  if (raw === undefined) return undefined;
+  if (typeof raw !== 'number' || !Number.isInteger(raw)) {
+    throw new TaskSpaceError(400, 'invalid_request', `'${field}' must be an integer.`);
+  }
+  return raw;
+}
+
+function optionalNumber(raw: unknown, field: string): number | undefined {
+  if (raw === undefined) return undefined;
+  if (typeof raw !== 'number' || !Number.isFinite(raw)) {
+    throw new TaskSpaceError(400, 'invalid_request', `'${field}' must be a finite number.`);
+  }
+  return raw;
+}
+
+function optionalOperationId(raw: unknown): string | undefined {
+  if (raw === undefined) return undefined;
+  if (typeof raw !== 'string') {
+    throw new TaskSpaceError(400, 'invalid_request', "'operationId' must be a non-empty string.");
+  }
+  const trimmed = raw.trim();
+  if (trimmed === '' || trimmed.length > 128 || /[\0\r\n]/.test(trimmed)) {
+    throw new TaskSpaceError(
+      400,
+      'invalid_request',
+      "'operationId' must be a clean string (1..128 chars)."
+    );
+  }
+  return trimmed;
+}
+
+function parseQueryInt(raw: unknown, field: string): number | undefined {
+  if (raw === undefined) return undefined;
+  if (typeof raw !== 'string' || !/^-?\d+$/.test(raw.trim())) {
+    throw new TaskSpaceError(400, 'invalid_request', `Query parameter '${field}' must be an integer.`);
+  }
+  return Number(raw.trim());
+}
+
+function extractRequestToken(request: FastifyRequest): string | undefined {
+  const cliHeader = request.headers['x-sidera-cli-token'];
+  if (cliHeader !== undefined) {
+    return Array.isArray(cliHeader) ? cliHeader[0] ?? '' : cliHeader;
+  }
+  const authHeader = request.headers.authorization;
+  if (authHeader !== undefined) {
+    const raw = Array.isArray(authHeader) ? authHeader[0] ?? '' : authHeader;
+    const match = /^Bearer\s+(.+)$/i.exec(raw.trim());
+    return match ? match[1]!.trim() : '';
+  }
+  return undefined;
+}
+
+function assertNotPlanMode(caller: TaskSpaceCaller): void {
+  if (caller.mode === 'agent_session' && caller.permissionMode === 'plan') {
+    throw new TaskSpaceError(
+      403,
+      'plan_mode_readonly',
+      'Task space write operations are forbidden while chat permissionMode is "plan".'
+    );
+  }
+}
+
+export function registerTaskSpaceRoutes(
+  app: FastifyInstance,
+  options: RegisterTaskSpaceRoutesOptions
+): void {
+  const { coordinator, auth, chat, catalog, bridge } = options;
+
+  const resolveRequestContext = async (
+    request: FastifyRequest
+  ): Promise<{
+    readonly authCaller: AuthenticatedCliCaller;
+    readonly caller: TaskSpaceCaller;
+  }> => {
+    assertLoopbackRequest(request);
+    const token = extractRequestToken(request);
+
+    if (token === undefined) {
+      return {
+        authCaller: { mode: 'local_owner', orchestrationDepth: 0 },
+        caller: { mode: 'local_owner', actorLabel: 'human' }
+      };
+    }
+
+    const authCaller = auth.authenticateHeaderToken(token);
+    if (authCaller.mode === 'local_owner') {
+      return {
+        authCaller,
+        caller: { mode: 'local_owner', actorLabel: 'human' }
+      };
+    }
+
+    // Verify caller chat is still active and read live permissionMode without throwing
+    // cli_plan_mode_readonly yet so TaskSpaceCoordinator returns the canonical `plan_mode_readonly`.
+    const permissionMode = await auth.assertCallerActiveAndPlanGate(authCaller, true);
+
+    const summary = await chat.service.read(authCaller.chatId);
+    let actorLabel = authCaller.roleId ?? authCaller.chatId;
+    try {
+      const role = await catalog.service.getRole({ roleId: summary.roleId });
+      actorLabel = role.name;
+    } catch {
+      // Keep roleId/chatId fallback label if role lookup is unavailable.
+    }
+
+    let callerProjectKey: string | null = null;
+    if (summary.directory !== undefined) {
+      try {
+        const identity = await bridge.resolveProjectIdentity(summary.directory);
+        callerProjectKey = identity.projectKey;
+      } catch {
+        callerProjectKey = null;
+      }
+    }
+
+    return {
+      authCaller,
+      caller: {
+        mode: 'agent_session',
+        chatId: authCaller.chatId,
+        roleId: summary.roleId,
+        actorLabel,
+        ...(permissionMode === undefined ? {} : { permissionMode }),
+        projectKey: callerProjectKey,
+        workspaceDirectory: summary.directory ?? null
+      }
+    };
+  };
+
+  app.get('/api/task-space/summaries', async (request, reply) => {
+    setNoStore(reply);
+    const { caller } = await resolveRequestContext(request);
+    const summaries = await coordinator.listProjectSummaries(caller);
+    return { ok: true, data: summaries };
+  });
+
+  app.get('/api/task-space/board', async (request, reply) => {
+    setNoStore(reply);
+    const { caller } = await resolveRequestContext(request);
+    const query = asObject(request.query ?? {}, 'Query');
+    assertAllowedKeys(query, ['project'], 'Query');
+    const project = optionalString(query.project, 'project');
+    const board = await coordinator.getProjectBoard(project, caller);
+    return { ok: true, data: board };
+  });
+
+  app.patch('/api/task-space/board', async (request, reply) => {
+    setNoStore(reply);
+    const { caller } = await resolveRequestContext(request);
+    const body = asObject(request.body);
+    assertAllowedKeys(body, [
+      'project',
+      'displayName',
+      'managerRoleId',
+      'managerChatId',
+      'blackboardMarkdown',
+      'appendBlackboardMarkdown',
+      'expectedRevision'
+    ]);
+
+    const project = optionalString(body.project, 'project');
+    const displayName = optionalString(body.displayName, 'displayName');
+    const managerRoleId = optionalNullableString(body.managerRoleId, 'managerRoleId');
+    const managerChatId = optionalNullableString(body.managerChatId, 'managerChatId');
+    const blackboardMarkdown = optionalString(body.blackboardMarkdown, 'blackboardMarkdown');
+    const appendBlackboardMarkdown = optionalString(
+      body.appendBlackboardMarkdown,
+      'appendBlackboardMarkdown'
+    );
+    const expectedRevision = optionalInteger(body.expectedRevision, 'expectedRevision');
+
+    const input: UpdateProjectBoardInput = {
+      ...(project === undefined ? {} : { project }),
+      ...(displayName === undefined ? {} : { displayName }),
+      ...(managerRoleId === undefined ? {} : { managerRoleId }),
+      ...(managerChatId === undefined ? {} : { managerChatId }),
+      ...(blackboardMarkdown === undefined ? {} : { blackboardMarkdown }),
+      ...(appendBlackboardMarkdown === undefined ? {} : { appendBlackboardMarkdown }),
+      ...(expectedRevision === undefined ? {} : { expectedRevision })
+    };
+    const updated = await coordinator.updateProjectBoard(input, caller);
+    return { ok: true, data: updated };
+  });
+
+  app.get('/api/task-space/tasks', async (request, reply) => {
+    setNoStore(reply);
+    const { caller } = await resolveRequestContext(request);
+    const query = asObject(request.query ?? {}, 'Query');
+    assertAllowedKeys(query, ['project', 'status', 'includeArchived'], 'Query');
+    const project = optionalString(query.project, 'project');
+    const status = optionalString(query.status, 'status');
+    if (
+      query.includeArchived !== undefined &&
+      query.includeArchived !== 'true' &&
+      query.includeArchived !== 'false'
+    ) {
+      throw new TaskSpaceError(
+        400,
+        'invalid_request',
+        "Query parameter 'includeArchived' must be 'true' or 'false'."
+      );
+    }
+    const includeArchived = query.includeArchived === 'true';
+    const result = await coordinator.listTasks(
+      project,
+      {
+        ...(status === undefined ? {} : { status: status as never }),
+        includeArchived
+      },
+      caller
+    );
+    return { ok: true, data: result };
+  });
+
+  app.post('/api/task-space/tasks', async (request, reply) => {
+    setNoStore(reply);
+    const { authCaller, caller } = await resolveRequestContext(request);
+    const body = asObject(request.body);
+    assertAllowedKeys(body, [
+      'project',
+      'title',
+      'category',
+      'status',
+      'needsMeReason',
+      'goalSummary',
+      'progressSummary',
+      'ownerRoleId',
+      'activeChatId',
+      'activeDispatchId',
+      'worktreePath',
+      'branch',
+      'dispatchToManager',
+      'assignRoleId',
+      'note',
+      'operationId'
+    ]);
+
+    assertNotPlanMode(caller);
+
+    const operationId = optionalOperationId(body.operationId);
+    const cached = auth.lookupIdempotency(authCaller, 'task_space:create_task', operationId, body);
+    if (cached !== undefined) {
+      reply.code(cached.statusCode);
+      return cached.body;
+    }
+
+    const title = optionalString(body.title, 'title');
+    if (title === undefined) {
+      throw new TaskSpaceError(400, 'invalid_request', "'title' is required.");
+    }
+    const project = optionalString(body.project, 'project');
+    const category = optionalString(body.category, 'category');
+    const status = optionalString(body.status, 'status');
+    const needsMeReason = optionalNullableString(body.needsMeReason, 'needsMeReason');
+    const goalSummary = optionalString(body.goalSummary, 'goalSummary');
+    const progressSummary = optionalString(body.progressSummary, 'progressSummary');
+    const ownerRoleId = optionalNullableString(body.ownerRoleId, 'ownerRoleId');
+    const activeChatId = optionalNullableString(body.activeChatId, 'activeChatId');
+    const activeDispatchId = optionalNullableString(body.activeDispatchId, 'activeDispatchId');
+    const worktreePath = optionalNullableString(body.worktreePath, 'worktreePath');
+    const branch = optionalNullableString(body.branch, 'branch');
+    const dispatchToManager = optionalBoolean(body.dispatchToManager, 'dispatchToManager');
+    const assignRoleId = optionalString(body.assignRoleId, 'assignRoleId');
+    const note = optionalString(body.note, 'note');
+
+    const input: CreateTaskInput = {
+      title,
+      ...(project === undefined ? {} : { project }),
+      ...(category === undefined ? {} : { category: category as never }),
+      ...(status === undefined ? {} : { status: status as never }),
+      ...(needsMeReason === undefined ? {} : { needsMeReason: needsMeReason as never }),
+      ...(goalSummary === undefined ? {} : { goalSummary }),
+      ...(progressSummary === undefined ? {} : { progressSummary }),
+      ...(ownerRoleId === undefined ? {} : { ownerRoleId }),
+      ...(activeChatId === undefined ? {} : { activeChatId }),
+      ...(activeDispatchId === undefined ? {} : { activeDispatchId }),
+      ...(worktreePath === undefined ? {} : { worktreePath }),
+      ...(branch === undefined ? {} : { branch }),
+      ...(dispatchToManager === undefined ? {} : { dispatchToManager }),
+      ...(assignRoleId === undefined ? {} : { assignRoleId }),
+      ...(note === undefined ? {} : { note }),
+      ...(operationId === undefined ? {} : { operationId })
+    };
+
+    const created = await coordinator.createTask(input, caller);
+    const responseBody = { ok: true, data: created };
+    auth.saveIdempotency(authCaller, 'task_space:create_task', operationId, body, 201, responseBody);
+    reply.code(201);
+    return responseBody;
+  });
+
+  app.get('/api/task-space/tasks/:taskId', async (request, reply) => {
+    setNoStore(reply);
+    const { caller } = await resolveRequestContext(request);
+    const params = request.params as { readonly taskId: string };
+    const detail = await coordinator.getTaskDetail(params.taskId, caller);
+    return { ok: true, data: detail };
+  });
+
+  app.patch('/api/task-space/tasks/:taskId', async (request, reply) => {
+    setNoStore(reply);
+    const { caller } = await resolveRequestContext(request);
+    const params = request.params as { readonly taskId: string };
+    const body = asObject(request.body);
+    assertAllowedKeys(body, [
+      'title',
+      'category',
+      'status',
+      'needsMeReason',
+      'goalSummary',
+      'progressSummary',
+      'ownerRoleId',
+      'activeChatId',
+      'activeDispatchId',
+      'worktreePath',
+      'branch',
+      'sortOrder',
+      'archived',
+      'expectedRevision'
+    ]);
+
+    const title = optionalString(body.title, 'title');
+    const category = optionalString(body.category, 'category');
+    const status = optionalString(body.status, 'status');
+    const needsMeReason = optionalNullableString(body.needsMeReason, 'needsMeReason');
+    const goalSummary = optionalString(body.goalSummary, 'goalSummary');
+    const progressSummary = optionalString(body.progressSummary, 'progressSummary');
+    const ownerRoleId = optionalNullableString(body.ownerRoleId, 'ownerRoleId');
+    const activeChatId = optionalNullableString(body.activeChatId, 'activeChatId');
+    const activeDispatchId = optionalNullableString(body.activeDispatchId, 'activeDispatchId');
+    const worktreePath = optionalNullableString(body.worktreePath, 'worktreePath');
+    const branch = optionalNullableString(body.branch, 'branch');
+    const sortOrder = optionalNumber(body.sortOrder, 'sortOrder');
+    const archived = optionalBoolean(body.archived, 'archived');
+    const expectedRevision = optionalInteger(body.expectedRevision, 'expectedRevision');
+
+    const input: UpdateTaskInput = {
+      ...(title === undefined ? {} : { title }),
+      ...(category === undefined ? {} : { category: category as never }),
+      ...(status === undefined ? {} : { status: status as never }),
+      ...(needsMeReason === undefined ? {} : { needsMeReason: needsMeReason as never }),
+      ...(goalSummary === undefined ? {} : { goalSummary }),
+      ...(progressSummary === undefined ? {} : { progressSummary }),
+      ...(ownerRoleId === undefined ? {} : { ownerRoleId }),
+      ...(activeChatId === undefined ? {} : { activeChatId }),
+      ...(activeDispatchId === undefined ? {} : { activeDispatchId }),
+      ...(worktreePath === undefined ? {} : { worktreePath }),
+      ...(branch === undefined ? {} : { branch }),
+      ...(sortOrder === undefined ? {} : { sortOrder }),
+      ...(archived === undefined ? {} : { archived }),
+      ...(expectedRevision === undefined ? {} : { expectedRevision })
+    };
+
+    const updated = await coordinator.updateTask(params.taskId, input, caller);
+    return { ok: true, data: updated };
+  });
+
+  app.post('/api/task-space/tasks/:taskId/handoff', async (request, reply) => {
+    setNoStore(reply);
+    const { authCaller, caller } = await resolveRequestContext(request);
+    const params = request.params as { readonly taskId: string };
+    const body = asObject(request.body);
+    assertAllowedKeys(body, [
+      'kind',
+      'toRoleId',
+      'toChatId',
+      'fromChatId',
+      'worktreePath',
+      'branch',
+      'note',
+      'shareSourceChat',
+      'shareId',
+      'dispatchId',
+      'questionId',
+      'verdict',
+      'nextStatus',
+      'needsMeReason',
+      'expectedRevision',
+      'operationId'
+    ]);
+
+    assertNotPlanMode(caller);
+
+    const operationId = optionalOperationId(body.operationId);
+    const routeKey = `task_space:handoff:${params.taskId}`;
+    const cached = auth.lookupIdempotency(authCaller, routeKey, operationId, body);
+    if (cached !== undefined) {
+      reply.code(cached.statusCode);
+      return cached.body;
+    }
+
+    const kind = optionalString(body.kind, 'kind');
+    if (kind === undefined) {
+      throw new TaskSpaceError(400, 'invalid_request', "'kind' is required.");
+    }
+    const toRoleId = optionalNullableString(body.toRoleId, 'toRoleId');
+    const toChatId = optionalNullableString(body.toChatId, 'toChatId');
+    const fromChatId = optionalNullableString(body.fromChatId, 'fromChatId');
+    const worktreePath = optionalNullableString(body.worktreePath, 'worktreePath');
+    const branch = optionalNullableString(body.branch, 'branch');
+    const note = optionalString(body.note, 'note');
+    const shareSourceChat = optionalBoolean(body.shareSourceChat, 'shareSourceChat');
+    const shareId = optionalNullableString(body.shareId, 'shareId');
+    const dispatchId = optionalNullableString(body.dispatchId, 'dispatchId');
+    const questionId = optionalNullableString(body.questionId, 'questionId');
+    const verdict = optionalString(body.verdict, 'verdict');
+    const nextStatus = optionalString(body.nextStatus, 'nextStatus');
+    const needsMeReason = optionalNullableString(body.needsMeReason, 'needsMeReason');
+    const expectedRevision = optionalInteger(body.expectedRevision, 'expectedRevision');
+
+    const input: HandoffTaskInput = {
+      kind: kind as never,
+      ...(toRoleId === undefined ? {} : { toRoleId }),
+      ...(toChatId === undefined ? {} : { toChatId }),
+      ...(fromChatId === undefined ? {} : { fromChatId }),
+      ...(worktreePath === undefined ? {} : { worktreePath }),
+      ...(branch === undefined ? {} : { branch }),
+      ...(note === undefined ? {} : { note }),
+      ...(shareSourceChat === undefined ? {} : { shareSourceChat }),
+      ...(shareId === undefined ? {} : { shareId }),
+      ...(dispatchId === undefined ? {} : { dispatchId }),
+      ...(questionId === undefined ? {} : { questionId }),
+      ...(verdict === undefined ? {} : { verdict: verdict as never }),
+      ...(nextStatus === undefined ? {} : { nextStatus: nextStatus as never }),
+      ...(needsMeReason === undefined ? {} : { needsMeReason: needsMeReason as never }),
+      ...(expectedRevision === undefined ? {} : { expectedRevision }),
+      ...(operationId === undefined ? {} : { operationId })
+    };
+
+    const result = await coordinator.handoffTask(params.taskId, input, caller);
+    const responseBody = { ok: true, data: result };
+    auth.saveIdempotency(authCaller, routeKey, operationId, body, 200, responseBody);
+    return responseBody;
+  });
+
+  app.post('/api/task-space/shares/preview', async (request, reply) => {
+    setNoStore(reply);
+    const { caller } = await resolveRequestContext(request);
+    const body = asObject(request.body);
+    assertAllowedKeys(body, ['chatId', 'generateSummary']);
+    const chatId = optionalString(body.chatId, 'chatId');
+    if (chatId === undefined || chatId.trim() === '') {
+      throw new TaskSpaceError(400, 'invalid_request', "'chatId' is required.");
+    }
+    const generateSummary = optionalBoolean(body.generateSummary, 'generateSummary');
+    const preview = await coordinator.previewConversationShare(
+      chatId.trim(),
+      { ...(generateSummary === undefined ? {} : { generateSummary }) },
+      caller
+    );
+    return { ok: true, data: preview };
+  });
+
+  app.post('/api/task-space/shares', async (request, reply) => {
+    setNoStore(reply);
+    const { authCaller, caller } = await resolveRequestContext(request);
+    const body = asObject(request.body);
+    assertAllowedKeys(body, [
+      'sourceChatId',
+      'mode',
+      'targetKind',
+      'project',
+      'taskId',
+      'targetChatId',
+      'createTargetChat',
+      'createTask',
+      'title',
+      'summaryMarkdown',
+      'selectedTurnIndices',
+      'searchable',
+      'operationId'
+    ]);
+
+    assertNotPlanMode(caller);
+
+    const operationId = optionalOperationId(body.operationId);
+    const cached = auth.lookupIdempotency(authCaller, 'task_space:create_share', operationId, body);
+    if (cached !== undefined) {
+      reply.code(cached.statusCode);
+      return cached.body;
+    }
+
+    const sourceChatId = optionalString(body.sourceChatId, 'sourceChatId')?.trim();
+    const mode = optionalString(body.mode, 'mode');
+    const targetKind = optionalString(body.targetKind, 'targetKind');
+    if (!sourceChatId) {
+      throw new TaskSpaceError(400, 'invalid_request', "'sourceChatId' is required.");
+    }
+    if (!mode) {
+      throw new TaskSpaceError(400, 'invalid_request', "'mode' is required.");
+    }
+    if (!targetKind) {
+      throw new TaskSpaceError(400, 'invalid_request', "'targetKind' is required.");
+    }
+
+    let selectedTurnIndices: number[] | undefined;
+    if (body.selectedTurnIndices !== undefined) {
+      if (
+        !Array.isArray(body.selectedTurnIndices) ||
+        body.selectedTurnIndices.some((item) => typeof item !== 'number' || !Number.isInteger(item))
+      ) {
+        throw new TaskSpaceError(
+          400,
+          'invalid_request',
+          "'selectedTurnIndices' must be an array of integers."
+        );
+      }
+      selectedTurnIndices = body.selectedTurnIndices as number[];
+    }
+
+    let createTargetChat: CreateConversationShareInput['createTargetChat'];
+    if (body.createTargetChat !== undefined) {
+      const obj = asObject(body.createTargetChat, 'createTargetChat');
+      assertAllowedKeys(obj, ['roleId', 'directory', 'title'], 'createTargetChat');
+      const roleId = optionalString(obj.roleId, 'createTargetChat.roleId');
+      if (!roleId) {
+        throw new TaskSpaceError(400, 'invalid_request', "'createTargetChat.roleId' is required.");
+      }
+      const directory = optionalString(obj.directory, 'createTargetChat.directory');
+      const title = optionalString(obj.title, 'createTargetChat.title');
+      createTargetChat = {
+        roleId,
+        ...(directory === undefined ? {} : { directory }),
+        ...(title === undefined ? {} : { title })
+      };
+    }
+
+    let createTask: CreateConversationShareInput['createTask'];
+    if (body.createTask !== undefined) {
+      const obj = asObject(body.createTask, 'createTask');
+      assertAllowedKeys(obj, ['title', 'category', 'goalSummary'], 'createTask');
+      const title = optionalString(obj.title, 'createTask.title');
+      if (!title) {
+        throw new TaskSpaceError(400, 'invalid_request', "'createTask.title' is required.");
+      }
+      const category = optionalString(obj.category, 'createTask.category');
+      const goalSummary = optionalString(obj.goalSummary, 'createTask.goalSummary');
+      createTask = {
+        title,
+        ...(category === undefined ? {} : { category: category as never }),
+        ...(goalSummary === undefined ? {} : { goalSummary })
+      };
+    }
+
+    const project = optionalString(body.project, 'project');
+    const taskId = optionalString(body.taskId, 'taskId');
+    const targetChatId = optionalString(body.targetChatId, 'targetChatId');
+    const title = optionalString(body.title, 'title');
+    const summaryMarkdown = optionalString(body.summaryMarkdown, 'summaryMarkdown');
+    const searchable = optionalBoolean(body.searchable, 'searchable');
+
+    const input: CreateConversationShareInput = {
+      sourceChatId,
+      mode: mode as never,
+      targetKind: targetKind as never,
+      ...(project === undefined ? {} : { project }),
+      ...(taskId === undefined ? {} : { taskId }),
+      ...(targetChatId === undefined ? {} : { targetChatId }),
+      ...(createTargetChat === undefined ? {} : { createTargetChat }),
+      ...(createTask === undefined ? {} : { createTask }),
+      ...(title === undefined ? {} : { title }),
+      ...(summaryMarkdown === undefined ? {} : { summaryMarkdown }),
+      ...(selectedTurnIndices === undefined ? {} : { selectedTurnIndices }),
+      ...(searchable === undefined ? {} : { searchable }),
+      ...(operationId === undefined ? {} : { operationId })
+    };
+
+    const created = await coordinator.createConversationShare(input, caller);
+    const responseBody = { ok: true, data: created };
+    auth.saveIdempotency(authCaller, 'task_space:create_share', operationId, body, 201, responseBody);
+    reply.code(201);
+    return responseBody;
+  });
+
+  app.post('/api/task-space/shares/:shareId/revoke', async (request, reply) => {
+    setNoStore(reply);
+    const { caller } = await resolveRequestContext(request);
+    if (request.body !== undefined) {
+      const body = asObject(request.body);
+      assertAllowedKeys(body, []);
+    }
+    const params = request.params as { readonly shareId: string };
+    const revoked = await coordinator.revokeConversationShare(params.shareId, caller);
+    return { ok: true, data: revoked };
+  });
+
+  app.get('/api/task-space/shares/:shareId/search', async (request, reply) => {
+    setNoStore(reply);
+    const { caller } = await resolveRequestContext(request);
+    const params = request.params as { readonly shareId: string };
+    const query = asObject(request.query ?? {}, 'Query');
+    assertAllowedKeys(query, ['q', 'limit'], 'Query');
+    const q = optionalString(query.q, 'q');
+    if (q === undefined) {
+      throw new TaskSpaceError(400, 'invalid_request', "Query parameter 'q' is required.");
+    }
+    const limit = parseQueryInt(query.limit, 'limit');
+    const result = await coordinator.searchSharedConversation(params.shareId, q, limit, caller);
+    return { ok: true, data: result };
+  });
+
+  app.get('/api/task-space/shares/:shareId/turns', async (request, reply) => {
+    setNoStore(reply);
+    const { caller } = await resolveRequestContext(request);
+    const params = request.params as { readonly shareId: string };
+    const query = asObject(request.query ?? {}, 'Query');
+    assertAllowedKeys(query, ['turn', 'window'], 'Query');
+    const turn = parseQueryInt(query.turn, 'turn');
+    if (turn === undefined) {
+      throw new TaskSpaceError(400, 'invalid_request', "Query parameter 'turn' is required.");
+    }
+    const window = parseQueryInt(query.window, 'window');
+    const result = await coordinator.readSharedConversationTurns(
+      params.shareId,
+      turn,
+      window,
+      caller
+    );
+    return { ok: true, data: result };
+  });
+}

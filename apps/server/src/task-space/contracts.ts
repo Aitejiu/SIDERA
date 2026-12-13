@@ -1,0 +1,426 @@
+export const TASK_CATEGORIES = ['feature', 'bugfix', 'maintenance', 'research'] as const;
+export type TaskCategory = (typeof TASK_CATEGORIES)[number];
+
+export const TASK_STATUSES = ['backlog', 'in_progress', 'needs_me', 'done'] as const;
+export type TaskStatus = (typeof TASK_STATUSES)[number];
+
+export const TASK_NEEDS_ME_REASONS = ['question', 'review', 'blocked', 'manual'] as const;
+export type TaskNeedsMeReason = (typeof TASK_NEEDS_ME_REASONS)[number];
+
+export const TASK_HANDOFF_KINDS = [
+  'assign_manager',
+  'assign_role',
+  'role_relay',
+  'human_reply',
+  'human_takeover',
+  'review_verdict'
+] as const;
+export type TaskHandoffKind = (typeof TASK_HANDOFF_KINDS)[number];
+
+export const TASK_SHARE_TARGET_KINDS = ['blackboard', 'task', 'chat'] as const;
+export type TaskShareTargetKind = (typeof TASK_SHARE_TARGET_KINDS)[number];
+
+export const TASK_SHARE_MODES = ['selected_turns', 'summary_and_index'] as const;
+export type TaskShareMode = (typeof TASK_SHARE_MODES)[number];
+
+export const TASK_SPACE_LIMITS = {
+  maxTitleChars: 160,
+  maxDisplayNameChars: 120,
+  maxBlackboardBytes: 64 * 1024,
+  maxGoalSummaryBytes: 16 * 1024,
+  maxProgressSummaryBytes: 8 * 1024,
+  maxNoteBytes: 16 * 1024,
+  maxSummaryMarkdownBytes: 32 * 1024,
+  maxSearchLimit: 50,
+  maxWindowRadius: 10
+} as const;
+
+export class TaskSpaceError extends Error {
+  readonly statusCode: number;
+  readonly code: string;
+
+  constructor(statusCode: number, code: string, message: string) {
+    super(message);
+    this.name = 'TaskSpaceError';
+    this.statusCode = statusCode;
+    this.code = code;
+  }
+}
+
+export interface TaskSpaceCaller {
+  readonly mode: 'local_owner' | 'agent_session';
+  readonly chatId?: string;
+  readonly roleId?: string;
+  readonly actorLabel?: string;
+  readonly permissionMode?: string;
+  readonly projectKey?: string | null;
+  readonly workspaceDirectory?: string | null;
+}
+
+export interface ProjectIdentity {
+  readonly projectKey: string;
+  readonly displayName: string;
+  readonly branch: string | null;
+  readonly isWorktree: boolean;
+}
+
+export interface ProjectTaskSpace {
+  readonly projectKey: string;
+  readonly displayName: string;
+  readonly managerRoleId: string | null;
+  readonly managerChatId: string | null;
+  readonly blackboardMarkdown: string;
+  readonly revision: number;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+export interface TaskSpaceStats {
+  readonly total: number;
+  readonly backlog: number;
+  readonly inProgress: number;
+  readonly needsMe: number;
+  readonly done: number;
+}
+
+export interface ProjectTaskSpaceSummary {
+  readonly projectKey: string;
+  readonly displayName: string;
+  readonly total: number;
+  readonly backlog: number;
+  readonly inProgress: number;
+  readonly needsMe: number;
+  readonly done: number;
+  readonly hasBlackboard: boolean;
+  readonly managerRoleId: string | null;
+}
+
+export interface TaskItem {
+  readonly taskId: string;
+  readonly projectKey: string;
+  readonly title: string;
+  readonly category: TaskCategory;
+  readonly status: TaskStatus;
+  readonly needsMeReason: TaskNeedsMeReason | null;
+  readonly goalSummary: string;
+  readonly progressSummary: string;
+  readonly ownerRoleId: string | null;
+  readonly activeChatId: string | null;
+  readonly activeDispatchId: string | null;
+  readonly worktreePath: string | null;
+  readonly branch: string | null;
+  readonly sortOrder: number;
+  readonly revision: number;
+  readonly archivedAt: string | null;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+export interface TaskExecutionPulse {
+  readonly chatId: string;
+  readonly exists: boolean;
+  readonly archived: boolean;
+  readonly title: string;
+  readonly runState: 'running' | 'queued' | 'waiting_answer' | 'paused_error' | 'idle';
+  readonly sessionDetached?: boolean;
+  readonly todoSummary?: {
+    readonly completed: number;
+    readonly total: number;
+    readonly activeText?: string;
+  };
+  readonly pendingQuestion?: {
+    readonly dispatchId: string;
+    readonly questionId: string;
+    readonly prompt: string;
+    readonly options?: readonly string[];
+  };
+}
+
+export interface TaskItemView extends TaskItem {
+  readonly effectiveStatus: TaskStatus;
+  readonly effectiveNeedsMeReason: TaskNeedsMeReason | null;
+  readonly pulse: TaskExecutionPulse | null;
+  readonly sessionDetached: boolean;
+}
+
+export interface TaskHandoff {
+  readonly handoffId: string;
+  readonly taskId: string;
+  readonly projectKey: string;
+  readonly kind: TaskHandoffKind;
+  readonly fromActor: string;
+  readonly toRoleId: string | null;
+  readonly fromChatId: string | null;
+  readonly toChatId: string | null;
+  readonly worktreePath: string | null;
+  readonly branch: string | null;
+  readonly note: string;
+  readonly shareId: string | null;
+  readonly createdAt: string;
+}
+
+export interface TaskConversationTurn {
+  readonly turnIndex: number;
+  readonly userText: string;
+  readonly assistantText: string;
+  readonly timestamp: string;
+}
+
+export interface TaskSelectedTurn {
+  readonly turnIndex: number;
+  readonly userText: string;
+  readonly assistantText: string;
+}
+
+export interface TaskShare {
+  readonly shareId: string;
+  readonly projectKey: string | null;
+  readonly taskId: string | null;
+  readonly targetKind: TaskShareTargetKind;
+  readonly targetChatId: string | null;
+  readonly sourceChatId: string;
+  readonly sourceTitle: string;
+  readonly mode: TaskShareMode;
+  readonly title: string;
+  readonly summaryMarkdown: string;
+  readonly selectedTurns: readonly TaskSelectedTurn[];
+  readonly snapshotTurnCount: number;
+  readonly searchable: boolean;
+  readonly revokedAt: string | null;
+  readonly createdBy: string;
+  readonly createdAt: string;
+}
+
+export interface TaskSharedTurnHit {
+  readonly shareId: string;
+  readonly turnIndex: number;
+  readonly userText: string;
+  readonly assistantText: string;
+  readonly snippet: string;
+  readonly score: number;
+  readonly matchedVia: 'fts5' | 'like_fallback';
+}
+
+export interface ProjectTaskBoardView {
+  readonly space: ProjectTaskSpace;
+  readonly currentBranch: string | null;
+  readonly isWorktree: boolean;
+  readonly stats: TaskSpaceStats;
+  readonly tasks: readonly TaskItemView[];
+  readonly blackboardShares: readonly TaskShare[];
+}
+
+export interface TaskDetailView {
+  readonly task: TaskItemView;
+  readonly space: ProjectTaskSpace;
+  readonly handoffs: readonly TaskHandoff[];
+  readonly shares: readonly TaskShare[];
+}
+
+export interface UpdateProjectBoardInput {
+  readonly project?: string;
+  readonly displayName?: string;
+  readonly managerRoleId?: string | null;
+  readonly managerChatId?: string | null;
+  readonly blackboardMarkdown?: string;
+  readonly appendBlackboardMarkdown?: string;
+  readonly expectedRevision?: number;
+}
+
+export interface CreateTaskInput {
+  readonly project?: string;
+  readonly title: string;
+  readonly category?: TaskCategory;
+  readonly status?: TaskStatus;
+  readonly needsMeReason?: TaskNeedsMeReason | null;
+  readonly goalSummary?: string;
+  readonly progressSummary?: string;
+  readonly ownerRoleId?: string | null;
+  readonly activeChatId?: string | null;
+  readonly activeDispatchId?: string | null;
+  readonly worktreePath?: string | null;
+  readonly branch?: string | null;
+  readonly dispatchToManager?: boolean;
+  readonly assignRoleId?: string;
+  readonly note?: string;
+  readonly operationId?: string;
+}
+
+export interface ListTasksFilter {
+  readonly status?: TaskStatus;
+  readonly includeArchived?: boolean;
+}
+
+export interface UpdateTaskInput {
+  readonly title?: string;
+  readonly category?: TaskCategory;
+  readonly status?: TaskStatus;
+  readonly needsMeReason?: TaskNeedsMeReason | null;
+  readonly goalSummary?: string;
+  readonly progressSummary?: string;
+  readonly ownerRoleId?: string | null;
+  readonly activeChatId?: string | null;
+  readonly activeDispatchId?: string | null;
+  readonly worktreePath?: string | null;
+  readonly branch?: string | null;
+  readonly sortOrder?: number;
+  readonly archived?: boolean;
+  readonly expectedRevision?: number;
+}
+
+export interface HandoffTaskInput {
+  readonly kind: TaskHandoffKind;
+  readonly toRoleId?: string | null;
+  readonly toChatId?: string | null;
+  readonly fromChatId?: string | null;
+  readonly worktreePath?: string | null;
+  readonly branch?: string | null;
+  readonly note?: string;
+  readonly shareSourceChat?: boolean;
+  readonly shareId?: string | null;
+  readonly dispatchId?: string | null;
+  readonly questionId?: string | null;
+  readonly verdict?: 'approve' | 'rework';
+  readonly nextStatus?: TaskStatus;
+  readonly needsMeReason?: TaskNeedsMeReason | null;
+  readonly expectedRevision?: number;
+  readonly operationId?: string;
+}
+
+export interface HandoffTaskResult {
+  readonly task: TaskItemView;
+  readonly handoff: TaskHandoff;
+  readonly deliveredChatId?: string;
+  readonly deliveredInputId?: string;
+  readonly share?: TaskShare;
+}
+
+export interface ConversationSharePreview {
+  readonly chatId: string;
+  readonly title: string;
+  readonly directory: string | null;
+  readonly turnCount: number;
+  readonly turns: readonly TaskConversationTurn[];
+  readonly summaryDraft?: string;
+}
+
+export interface CreateConversationShareInput {
+  readonly sourceChatId: string;
+  readonly mode: TaskShareMode;
+  readonly targetKind: TaskShareTargetKind;
+  readonly project?: string;
+  readonly taskId?: string;
+  readonly targetChatId?: string;
+  readonly createTargetChat?: {
+    readonly roleId: string;
+    readonly directory?: string;
+    readonly title?: string;
+  };
+  readonly createTask?: {
+    readonly title: string;
+    readonly category?: TaskCategory;
+    readonly goalSummary?: string;
+  };
+  readonly title?: string;
+  readonly summaryMarkdown?: string;
+  readonly selectedTurnIndices?: readonly number[];
+  readonly searchable?: boolean;
+  readonly operationId?: string;
+}
+
+export interface CreateConversationShareResult {
+  readonly share: TaskShare;
+  readonly task?: TaskItemView;
+  readonly deliveredChatId?: string;
+  readonly deliveredInputId?: string;
+}
+
+export interface SearchSharedConversationResult {
+  readonly shareId: string;
+  readonly query: string;
+  readonly totalHits: number;
+  readonly hits: readonly TaskSharedTurnHit[];
+}
+
+export interface ReadSharedTurnsResult {
+  readonly shareId: string;
+  readonly centerTurn: number;
+  readonly window: number;
+  readonly snapshotTurnCount: number;
+  readonly turns: readonly TaskConversationTurn[];
+}
+
+export interface TaskResolvedRole {
+  readonly roleId: string;
+  readonly name: string;
+  readonly archived: boolean;
+}
+
+export interface TaskCompletedTurnsRead {
+  readonly title: string;
+  readonly directory: string | null;
+  readonly parentChatId?: string | null;
+  readonly roleId?: string;
+  readonly turns: readonly TaskConversationTurn[];
+}
+
+export interface TaskExecutionBridge {
+  resolveProjectIdentity(directory: string): Promise<ProjectIdentity>;
+  readExecutionPulses(
+    links: readonly { readonly chatId?: string | null; readonly dispatchId?: string | null }[]
+  ): Promise<ReadonlyMap<string, TaskExecutionPulse>>;
+  readCompletedTurns(chatId: string): Promise<TaskCompletedTurnsRead | null>;
+  summarizeConversationDraft(input: {
+    readonly chatId?: string;
+    readonly title: string;
+    readonly turns: readonly TaskConversationTurn[];
+  }): Promise<string>;
+  deliverHandoffPrompt(input: {
+    readonly targetChatId?: string | null;
+    readonly createIfMissing?: {
+      readonly roleId: string;
+      readonly directory?: string;
+      readonly title: string;
+      readonly topic?: string;
+      readonly subtopic?: string;
+      readonly parentChatId?: string;
+    };
+    readonly prompt: string;
+    readonly operationId?: string;
+  }): Promise<{ readonly chatId: string; readonly inputId: string }>;
+  replyPendingQuestion(input: {
+    readonly dispatchId: string;
+    readonly questionId?: string;
+    readonly answer: string;
+    readonly callerMode?: 'local_owner' | 'agent_session';
+    readonly callerChatId?: string;
+    readonly operationId?: string;
+  }): Promise<void>;
+  resolveRole?(roleRef: string): Promise<TaskResolvedRole | null>;
+}
+
+export function isTaskCategory(value: unknown): value is TaskCategory {
+  return typeof value === 'string' && (TASK_CATEGORIES as readonly string[]).includes(value);
+}
+
+export function isTaskStatus(value: unknown): value is TaskStatus {
+  return typeof value === 'string' && (TASK_STATUSES as readonly string[]).includes(value);
+}
+
+export function isTaskNeedsMeReason(value: unknown): value is TaskNeedsMeReason {
+  return typeof value === 'string' && (TASK_NEEDS_ME_REASONS as readonly string[]).includes(value);
+}
+
+export function isTaskHandoffKind(value: unknown): value is TaskHandoffKind {
+  return typeof value === 'string' && (TASK_HANDOFF_KINDS as readonly string[]).includes(value);
+}
+
+export function isTaskShareTargetKind(value: unknown): value is TaskShareTargetKind {
+  return (
+    typeof value === 'string' && (TASK_SHARE_TARGET_KINDS as readonly string[]).includes(value)
+  );
+}
+
+export function isTaskShareMode(value: unknown): value is TaskShareMode {
+  return typeof value === 'string' && (TASK_SHARE_MODES as readonly string[]).includes(value);
+}

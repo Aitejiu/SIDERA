@@ -2,7 +2,12 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 
 import { resolveDataDir } from '../config.js';
-import { CliClientError, createCliHttpClient, resolveCliConnection } from './client.js';
+import {
+  CliClientError,
+  createCliHttpClient,
+  resolveCliConnection,
+  type ResolvedCliConnection
+} from './client.js';
 import {
   getDaemonStatus,
   installDaemon,
@@ -164,6 +169,129 @@ function parseLinesRange(raw: string): { readonly lineStart: number; readonly li
     );
   }
   return { lineStart: start, ...(end === undefined ? {} : { lineEnd: end }) };
+}
+
+function parseTurnIndexList(raw: string): readonly number[] {
+  const parts = raw
+    .split(',')
+    .map((p) => p.trim())
+    .filter(Boolean);
+  if (parts.length === 0) {
+    throw new CliClientError(
+      'cli_usage_error',
+      "Flag '--turns' must be a comma-separated list of positive turn numbers (e.g. 1,2,4).",
+      2
+    );
+  }
+  const indices: number[] = [];
+  for (const part of parts) {
+    if (!/^\d+$/.test(part)) {
+      throw new CliClientError(
+        'cli_usage_error',
+        `Invalid turn number '${part}' in '--turns'; expected positive integers.`,
+        2
+      );
+    }
+    const n = Number(part);
+    if (!Number.isInteger(n) || n < 1) {
+      throw new CliClientError(
+        'cli_usage_error',
+        `Turn number '${part}' in '--turns' must be >= 1.`,
+        2
+      );
+    }
+    indices.push(n);
+  }
+  return indices;
+}
+
+async function requestTaskSpacePatch<T = unknown>(
+  connection: ResolvedCliConnection,
+  fetchImpl: typeof fetch,
+  pathname: string,
+  body: unknown
+): Promise<T> {
+  const targetUrl = new URL(pathname, connection.baseUrl).toString();
+  if (!isLoopbackHttpUrl(targetUrl)) {
+    throw new CliClientError(
+      'cli_loopback_required',
+      `Refusing non-loopback target URL: ${targetUrl}`
+    );
+  }
+  let response: Response;
+  try {
+    response = await fetchImpl(targetUrl, {
+      method: 'PATCH',
+      redirect: 'error',
+      headers: {
+        accept: 'application/json',
+        'content-type': 'application/json',
+        'x-sidera-cli-token': connection.token
+      },
+      body: JSON.stringify(body)
+    });
+  } catch (error) {
+    throw new CliClientError(
+      'daemon_unreachable',
+      error instanceof Error ? error.message : 'Failed to reach SIDERA daemon.'
+    );
+  }
+  let parsed: unknown;
+  try {
+    parsed = (await response.json()) as unknown;
+  } catch {
+    throw new CliClientError(
+      'invalid_server_response',
+      `SIDERA server returned non-JSON response (${response.status}).`,
+      response.status
+    );
+  }
+  const record =
+    typeof parsed === 'object' && parsed !== null ? (parsed as Record<string, unknown>) : {};
+  if (!response.ok) {
+    const errObj =
+      typeof record.error === 'object' && record.error !== null
+        ? (record.error as Record<string, unknown>)
+        : undefined;
+    const code =
+      typeof errObj?.code === 'string'
+        ? errObj.code
+        : typeof record.error === 'string'
+          ? record.error
+          : `http_${response.status}`;
+    const message =
+      typeof errObj?.message === 'string'
+        ? errObj.message
+        : typeof record.message === 'string'
+          ? record.message
+          : `Request failed with HTTP ${response.status}.`;
+    throw new CliClientError(code, message, response.status);
+  }
+  return (record.data !== undefined ? record.data : parsed) as T;
+}
+
+function resolveTaskProjectParam(
+  flags: Readonly<Record<string, string | boolean>>,
+  connectionMode: 'local_owner' | 'agent_session',
+  cwd: string
+): string | undefined {
+  if (typeof flags['--project'] === 'string' && flags['--project'].trim() !== '') {
+    return resolveAbsPath(flags['--project'].trim(), cwd);
+  }
+  return connectionMode === 'local_owner' ? cwd : undefined;
+}
+
+function formatTaskLine(task: Record<string, unknown>): string {
+  const id = String(task.taskId ?? '');
+  const eff = String(task.effectiveStatus ?? task.status ?? '');
+  const cat = String(task.category ?? '');
+  const title = String(task.title ?? '');
+  const branch = typeof task.branch === 'string' && task.branch ? ` [${task.branch}]` : '';
+  const reason =
+    eff === 'needs_me' && typeof task.effectiveNeedsMeReason === 'string'
+      ? ` (${task.effectiveNeedsMeReason})`
+      : '';
+  return `- ${id} [${eff}${reason}] (${cat}) ${title}${branch}`;
 }
 
 function printSuccess(
@@ -1530,6 +1658,477 @@ export async function runSideraCli(
         data = await client.request('POST', `/api/cli/dispatches/${encodeURIComponent(dispatchId)}/stop`, {
           ...(operationId === undefined ? {} : { operationId })
         });
+        break;
+      }
+      case 'task board': {
+        const project = resolveTaskProjectParam(flags, connection.mode, cwd);
+        const qs = project === undefined ? '' : `?project=${encodeURIComponent(project)}`;
+        const board = await client.request<Record<string, unknown>>(
+          'GET',
+          `/api/task-space/board${qs}`
+        );
+        data = board;
+        humanOutput = () => {
+          const space = (board.space ?? {}) as Record<string, unknown>;
+          const stats = (board.stats ?? {}) as Record<string, unknown>;
+          const tasks = Array.isArray(board.tasks)
+            ? (board.tasks as Record<string, unknown>[])
+            : [];
+          const lines: string[] = [
+            `Task Space: ${String(space.displayName ?? '')} (${String(space.projectKey ?? '')})`,
+            `Stats: total=${String(stats.total ?? 0)} | needs_me=${String(stats.needsMe ?? 0)} | in_progress=${String(stats.inProgress ?? 0)} | backlog=${String(stats.backlog ?? 0)} | done=${String(stats.done ?? 0)}`
+          ];
+          const bb = typeof space.blackboardMarkdown === 'string' ? space.blackboardMarkdown.trim() : '';
+          if (bb !== '') {
+            lines.push('', 'Blackboard:', bb);
+          }
+          if (tasks.length > 0) {
+            lines.push('', 'Tasks:', ...tasks.map(formatTaskLine));
+          } else {
+            lines.push('', '(no active tasks)');
+          }
+          return lines.join('\n');
+        };
+        break;
+      }
+      case 'task list': {
+        const project = resolveTaskProjectParam(flags, connection.mode, cwd);
+        const params = new URLSearchParams();
+        if (project !== undefined) params.set('project', project);
+        if (typeof flags['--status'] === 'string') params.set('status', flags['--status'].trim());
+        if (flags['--include-archived'] === true) params.set('includeArchived', 'true');
+        const qs = params.toString() === '' ? '' : `?${params.toString()}`;
+        const listRes = await client.request<Record<string, unknown>>(
+          'GET',
+          `/api/task-space/tasks${qs}`
+        );
+        data = listRes;
+        humanOutput = () => {
+          const tasks = Array.isArray(listRes.tasks)
+            ? (listRes.tasks as Record<string, unknown>[])
+            : [];
+          if (tasks.length === 0) return '(no matching tasks)';
+          return tasks.map(formatTaskLine).join('\n');
+        };
+        break;
+      }
+      case 'task get': {
+        const taskId = resolveRequiredPositional(positionals, 0, 'taskId', command);
+        const detail = await client.request<Record<string, unknown>>(
+          'GET',
+          `/api/task-space/tasks/${encodeURIComponent(taskId)}`
+        );
+        data = detail;
+        humanOutput = () => {
+          const task = (detail.task ?? {}) as Record<string, unknown>;
+          const handoffs = Array.isArray(detail.handoffs) ? detail.handoffs.length : 0;
+          const shares = Array.isArray(detail.shares) ? detail.shares.length : 0;
+          const lines = [
+            formatTaskLine(task),
+            `Revision: ${String(task.revision ?? 1)} | Handoffs: ${handoffs} | Shares: ${shares}`
+          ];
+          if (typeof task.goalSummary === 'string' && task.goalSummary.trim() !== '') {
+            lines.push(`Goal: ${task.goalSummary.trim()}`);
+          }
+          if (typeof task.progressSummary === 'string' && task.progressSummary.trim() !== '') {
+            lines.push(`Progress: ${task.progressSummary.trim()}`);
+          }
+          return lines.join('\n');
+        };
+        break;
+      }
+      case 'task create': {
+        const title = String(flags['--title'] ?? '').trim();
+        if (title === '') {
+          throw new CliClientError('cli_usage_error', "Command 'task create' requires --title <title>.", 2);
+        }
+        if (flags['--goal'] !== undefined && flags['--goal-file'] !== undefined) {
+          throw new CliClientError('cli_usage_error', 'Pass either --goal or --goal-file, not both.', 2);
+        }
+        const goalSummary =
+          typeof flags['--goal-file'] === 'string'
+            ? readUtf8OptionFile(flags['--goal-file'], cwd, '--goal-file')
+            : typeof flags['--goal'] === 'string'
+              ? flags['--goal']
+              : undefined;
+        const project = resolveTaskProjectParam(flags, connection.mode, cwd);
+        const worktreePath =
+          typeof flags['--worktree'] === 'string' && flags['--worktree'].trim() !== ''
+            ? resolveAbsPath(flags['--worktree'].trim(), cwd)
+            : undefined;
+        let activeChatId: string | undefined;
+        if (global.chatId !== undefined) {
+          const resolvedChat =
+            global.chatId === 'current' || global.chatId === 'self'
+              ? connection.defaultChatId
+              : global.chatId;
+          if (!resolvedChat || !UUID_PATTERN.test(resolvedChat)) {
+            throw new CliClientError('cli_usage_error', "Flag '--chat' must be a valid UUID or 'current'.", 2);
+          }
+          activeChatId = resolvedChat;
+        }
+        const dispatchToManager = parseOptionalBoolean(
+          flags['--dispatch-to-manager'],
+          '--dispatch-to-manager'
+        );
+        const operationId = resolveOptionalUuidFlag(flags['--retry-operation'], '--retry-operation');
+        const created = await client.request<Record<string, unknown>>('POST', '/api/task-space/tasks', {
+          title,
+          ...(project === undefined ? {} : { project }),
+          ...(typeof flags['--category'] === 'string' ? { category: flags['--category'].trim() } : {}),
+          ...(typeof flags['--status'] === 'string' ? { status: flags['--status'].trim() } : {}),
+          ...(typeof flags['--needs-me'] === 'string'
+            ? { needsMeReason: flags['--needs-me'].trim() }
+            : {}),
+          ...(goalSummary === undefined ? {} : { goalSummary }),
+          ...(typeof flags['--progress'] === 'string' ? { progressSummary: flags['--progress'] } : {}),
+          ...(typeof flags['--owner-role'] === 'string'
+            ? { ownerRoleId: flags['--owner-role'].trim() }
+            : {}),
+          ...(activeChatId === undefined ? {} : { activeChatId }),
+          ...(typeof flags['--branch'] === 'string' ? { branch: flags['--branch'].trim() } : {}),
+          ...(worktreePath === undefined ? {} : { worktreePath }),
+          ...(dispatchToManager === undefined ? {} : { dispatchToManager }),
+          ...(typeof flags['--assign-role'] === 'string'
+            ? { assignRoleId: flags['--assign-role'].trim() }
+            : {}),
+          ...(operationId === undefined ? {} : { operationId })
+        });
+        data = created;
+        humanOutput = () => `Created ${formatTaskLine(created)}`;
+        break;
+      }
+      case 'task update': {
+        const taskId = resolveRequiredPositional(positionals, 0, 'taskId', command);
+        if (flags['--goal'] !== undefined && flags['--goal-file'] !== undefined) {
+          throw new CliClientError('cli_usage_error', 'Pass either --goal or --goal-file, not both.', 2);
+        }
+        if (flags['--archive'] === true && flags['--unarchive'] === true) {
+          throw new CliClientError('cli_usage_error', 'Pass either --archive or --unarchive, not both.', 2);
+        }
+        const goalSummary =
+          typeof flags['--goal-file'] === 'string'
+            ? readUtf8OptionFile(flags['--goal-file'], cwd, '--goal-file')
+            : typeof flags['--goal'] === 'string'
+              ? flags['--goal']
+              : undefined;
+        const expectedRevision = parseOptionalInt(flags['--expected-revision'], '--expected-revision');
+        const payload: Record<string, unknown> = {
+          ...(expectedRevision === undefined ? {} : { expectedRevision })
+        };
+        if (typeof flags['--title'] === 'string') payload.title = flags['--title'];
+        if (typeof flags['--category'] === 'string') payload.category = flags['--category'].trim();
+        if (typeof flags['--status'] === 'string') payload.status = flags['--status'].trim();
+        if (typeof flags['--needs-me'] === 'string') {
+          const val = flags['--needs-me'].trim();
+          payload.needsMeReason = val === 'null' ? null : val;
+        }
+        if (typeof flags['--progress'] === 'string') payload.progressSummary = flags['--progress'];
+        if (goalSummary !== undefined) payload.goalSummary = goalSummary;
+        if (typeof flags['--owner-role'] === 'string') {
+          const val = flags['--owner-role'].trim();
+          payload.ownerRoleId = val === 'null' ? null : val;
+        }
+        if (global.chatId !== undefined) {
+          if (global.chatId === 'null') {
+            payload.activeChatId = null;
+          } else {
+            const resolvedChat =
+              global.chatId === 'current' || global.chatId === 'self'
+                ? connection.defaultChatId
+                : global.chatId;
+            if (!resolvedChat || !UUID_PATTERN.test(resolvedChat)) {
+              throw new CliClientError('cli_usage_error', "Flag '--chat' must be a valid UUID, 'current', or 'null'.", 2);
+            }
+            payload.activeChatId = resolvedChat;
+          }
+        }
+        if (typeof flags['--branch'] === 'string') {
+          const val = flags['--branch'].trim();
+          payload.branch = val === 'null' ? null : val;
+        }
+        if (typeof flags['--worktree'] === 'string') {
+          const val = flags['--worktree'].trim();
+          payload.worktreePath = val === 'null' ? null : resolveAbsPath(val, cwd);
+        }
+        if (flags['--archive'] === true) payload.archived = true;
+        if (flags['--unarchive'] === true) payload.archived = false;
+
+        const updated = await requestTaskSpacePatch<Record<string, unknown>>(
+          connection,
+          io.fetch ?? fetch,
+          `/api/task-space/tasks/${encodeURIComponent(taskId)}`,
+          payload
+        );
+        data = updated;
+        humanOutput = () => `Updated ${formatTaskLine(updated)}`;
+        break;
+      }
+      case 'task blackboard': {
+        const writeSources = [
+          flags['--set'],
+          flags['--set-file'],
+          flags['--append'],
+          flags['--append-file']
+        ].filter((v) => v !== undefined);
+        if (writeSources.length > 1) {
+          throw new CliClientError(
+            'cli_usage_error',
+            'Pass at most one of --set, --set-file, --append, or --append-file.',
+            2
+          );
+        }
+        const project = resolveTaskProjectParam(flags, connection.mode, cwd);
+        if (writeSources.length === 0) {
+          const qs = project === undefined ? '' : `?project=${encodeURIComponent(project)}`;
+          const board = await client.request<Record<string, unknown>>(
+            'GET',
+            `/api/task-space/board${qs}`
+          );
+          const space = (board.space ?? {}) as Record<string, unknown>;
+          data = {
+            projectKey: space.projectKey,
+            displayName: space.displayName,
+            blackboardMarkdown: space.blackboardMarkdown ?? '',
+            revision: space.revision ?? 0,
+            blackboardShares: board.blackboardShares ?? []
+          };
+          humanOutput = () =>
+            typeof space.blackboardMarkdown === 'string' && space.blackboardMarkdown.trim() !== ''
+              ? space.blackboardMarkdown
+              : '(blackboard is empty)';
+          break;
+        }
+
+        const expectedRevision = parseOptionalInt(flags['--expected-revision'], '--expected-revision');
+        const setMarkdown =
+          typeof flags['--set-file'] === 'string'
+            ? readUtf8OptionFile(flags['--set-file'], cwd, '--set-file')
+            : typeof flags['--set'] === 'string'
+              ? flags['--set']
+              : undefined;
+        const appendMarkdown =
+          typeof flags['--append-file'] === 'string'
+            ? readUtf8OptionFile(flags['--append-file'], cwd, '--append-file')
+            : typeof flags['--append'] === 'string'
+              ? flags['--append']
+              : undefined;
+
+        const updatedSpace = await requestTaskSpacePatch<Record<string, unknown>>(
+          connection,
+          io.fetch ?? fetch,
+          '/api/task-space/board',
+          {
+            ...(project === undefined ? {} : { project }),
+            ...(setMarkdown === undefined ? {} : { blackboardMarkdown: setMarkdown }),
+            ...(appendMarkdown === undefined ? {} : { appendBlackboardMarkdown: appendMarkdown }),
+            ...(expectedRevision === undefined ? {} : { expectedRevision })
+          }
+        );
+        data = updatedSpace;
+        humanOutput = () =>
+          `Updated blackboard for '${String(updatedSpace.displayName ?? '')}' (revision ${String(updatedSpace.revision ?? '')}).`;
+        break;
+      }
+      case 'task handoff': {
+        const taskId = resolveRequiredPositional(positionals, 0, 'taskId', command);
+        if (flags['--note'] !== undefined && flags['--note-file'] !== undefined) {
+          throw new CliClientError('cli_usage_error', 'Pass either --note or --note-file, not both.', 2);
+        }
+        const kind = typeof flags['--kind'] === 'string' ? flags['--kind'].trim() : 'role_relay';
+        const note =
+          typeof flags['--note-file'] === 'string'
+            ? readUtf8OptionFile(flags['--note-file'], cwd, '--note-file')
+            : typeof flags['--note'] === 'string'
+              ? flags['--note']
+              : undefined;
+        const shareSourceChat = parseOptionalBoolean(
+          flags['--share-current-chat'],
+          '--share-current-chat'
+        );
+        const worktreePath =
+          typeof flags['--worktree'] === 'string' && flags['--worktree'].trim() !== ''
+            ? resolveAbsPath(flags['--worktree'].trim(), cwd)
+            : undefined;
+        const expectedRevision = parseOptionalInt(flags['--expected-revision'], '--expected-revision');
+        const operationId = resolveOptionalUuidFlag(flags['--retry-operation'], '--retry-operation');
+
+        const result = await client.request<Record<string, unknown>>(
+          'POST',
+          `/api/task-space/tasks/${encodeURIComponent(taskId)}/handoff`,
+          {
+            kind,
+            ...(typeof flags['--to-role'] === 'string'
+              ? { toRoleId: flags['--to-role'].trim() }
+              : {}),
+            ...(typeof flags['--to-chat'] === 'string'
+              ? { toChatId: flags['--to-chat'].trim() }
+              : {}),
+            ...(note === undefined ? {} : { note }),
+            ...(shareSourceChat === undefined ? {} : { shareSourceChat }),
+            ...(typeof flags['--share-id'] === 'string'
+              ? { shareId: flags['--share-id'].trim() }
+              : {}),
+            ...(worktreePath === undefined ? {} : { worktreePath }),
+            ...(typeof flags['--branch'] === 'string' ? { branch: flags['--branch'].trim() } : {}),
+            ...(typeof flags['--verdict'] === 'string' ? { verdict: flags['--verdict'].trim() } : {}),
+            ...(expectedRevision === undefined ? {} : { expectedRevision }),
+            ...(operationId === undefined ? {} : { operationId })
+          }
+        );
+        data = result;
+        humanOutput = () => {
+          const handoff = (result.handoff ?? {}) as Record<string, unknown>;
+          const share = result.share as Record<string, unknown> | undefined;
+          const shareNote = share?.shareId ? ` (shareId=${String(share.shareId)})` : '';
+          return `Handoff ${String(handoff.handoffId ?? '')} [${String(handoff.kind ?? '')}] committed for ${taskId}${shareNote}.`;
+        };
+        break;
+      }
+      case 'task share-chat': {
+        const rawFrom =
+          typeof flags['--from-chat'] === 'string' ? flags['--from-chat'].trim() : undefined;
+        const sourceCandidate =
+          rawFrom === undefined || rawFrom === 'current' || rawFrom === 'self'
+            ? global.chatId === 'current' || global.chatId === 'self'
+              ? connection.defaultChatId
+              : (global.chatId ?? connection.defaultChatId)
+            : rawFrom;
+        if (!sourceCandidate || !UUID_PATTERN.test(sourceCandidate)) {
+          throw new CliClientError(
+            'cli_usage_error',
+            "Command 'task share-chat' requires a valid source chat UUID (pass --from-chat <uuid|current>).",
+            2
+          );
+        }
+
+        if (flags['--summary'] !== undefined && flags['--summary-file'] !== undefined) {
+          throw new CliClientError(
+            'cli_usage_error',
+            'Pass either --summary or --summary-file, not both.',
+            2
+          );
+        }
+        const summaryMarkdown =
+          typeof flags['--summary-file'] === 'string'
+            ? readUtf8OptionFile(flags['--summary-file'], cwd, '--summary-file')
+            : typeof flags['--summary'] === 'string'
+              ? flags['--summary']
+              : undefined;
+        const selectedTurnIndices =
+          typeof flags['--turns'] === 'string' ? parseTurnIndexList(flags['--turns']) : undefined;
+        const mode =
+          selectedTurnIndices !== undefined && summaryMarkdown === undefined
+            ? 'selected_turns'
+            : 'summary_and_index';
+
+        const targetsSelected = [
+          flags['--to-task'] !== undefined,
+          flags['--to-blackboard'] === true,
+          flags['--to-chat'] !== undefined,
+          flags['--create-task'] !== undefined
+        ].filter(Boolean).length;
+        if (targetsSelected !== 1) {
+          throw new CliClientError(
+            'cli_usage_error',
+            "Command 'task share-chat' requires exactly one target: --to-task <id>, --to-blackboard, --to-chat <chatId>, or --create-task <title>.",
+            2
+          );
+        }
+
+        const targetKind =
+          flags['--to-blackboard'] === true
+            ? 'blackboard'
+            : flags['--to-chat'] !== undefined
+              ? 'chat'
+              : 'task';
+        const project =
+          typeof flags['--project'] === 'string' && flags['--project'].trim() !== ''
+            ? resolveAbsPath(flags['--project'].trim(), cwd)
+            : targetKind === 'blackboard' || flags['--create-task'] !== undefined
+              ? connection.mode === 'local_owner'
+                ? cwd
+                : undefined
+              : undefined;
+        const searchable = parseOptionalBoolean(flags['--searchable'], '--searchable');
+        const operationId = resolveOptionalUuidFlag(flags['--retry-operation'], '--retry-operation');
+
+        const shared = await client.request<Record<string, unknown>>('POST', '/api/task-space/shares', {
+          sourceChatId: sourceCandidate,
+          mode,
+          targetKind,
+          ...(project === undefined ? {} : { project }),
+          ...(typeof flags['--to-task'] === 'string' ? { taskId: flags['--to-task'].trim() } : {}),
+          ...(typeof flags['--to-chat'] === 'string'
+            ? { targetChatId: flags['--to-chat'].trim() }
+            : {}),
+          ...(typeof flags['--create-task'] === 'string'
+            ? { createTask: { title: flags['--create-task'].trim() } }
+            : {}),
+          ...(typeof flags['--title'] === 'string' ? { title: flags['--title'].trim() } : {}),
+          ...(summaryMarkdown === undefined ? {} : { summaryMarkdown }),
+          ...(selectedTurnIndices === undefined ? {} : { selectedTurnIndices }),
+          ...(searchable === undefined ? {} : { searchable }),
+          ...(operationId === undefined ? {} : { operationId })
+        });
+        data = shared;
+        humanOutput = () => {
+          const share = (shared.share ?? {}) as Record<string, unknown>;
+          return `Created conversation share ${String(share.shareId ?? '')} (${String(share.mode ?? '')}, searchable=${String(share.searchable ?? false)}, turns=${String(share.snapshotTurnCount ?? 0)}).`;
+        };
+        break;
+      }
+      case 'task search-shared': {
+        const shareId = resolveRequiredPositional(positionals, 0, 'shareId', command);
+        const query = resolveRequiredPositional(positionals, 1, 'query', command);
+        const limit = parseOptionalInt(flags['--limit'], '--limit');
+        const params = new URLSearchParams({ q: query });
+        if (limit !== undefined) params.set('limit', String(limit));
+        const res = await client.request<Record<string, unknown>>(
+          'GET',
+          `/api/task-space/shares/${encodeURIComponent(shareId)}/search?${params.toString()}`
+        );
+        data = res;
+        humanOutput = () => {
+          const hits = Array.isArray(res.hits) ? (res.hits as Record<string, unknown>[]) : [];
+          if (hits.length === 0) return `(no matches for "${query}" in ${shareId})`;
+          return hits
+            .map(
+              (h) =>
+                `- Turn #${String(h.turnIndex ?? '')} [${String(h.matchedVia ?? '')} score=${String(h.score ?? '')}]: ${String(h.snippet ?? '')}`
+            )
+            .join('\n');
+        };
+        break;
+      }
+      case 'task read-shared': {
+        const shareId = resolveRequiredPositional(positionals, 0, 'shareId', command);
+        const turn = parseOptionalInt(flags['--turn'], '--turn');
+        if (turn === undefined || turn < 1) {
+          throw new CliClientError(
+            'cli_usage_error',
+            "Command 'task read-shared' requires --turn <n> (>= 1).",
+            2
+          );
+        }
+        const window = parseOptionalInt(flags['--window'], '--window');
+        const params = new URLSearchParams({ turn: String(turn) });
+        if (window !== undefined) params.set('window', String(window));
+        const res = await client.request<Record<string, unknown>>(
+          'GET',
+          `/api/task-space/shares/${encodeURIComponent(shareId)}/turns?${params.toString()}`
+        );
+        data = res;
+        humanOutput = () => {
+          const turns = Array.isArray(res.turns) ? (res.turns as Record<string, unknown>[]) : [];
+          if (turns.length === 0) return `(no turns found around #${turn} in ${shareId})`;
+          return turns
+            .map(
+              (t) =>
+                `--- Turn #${String(t.turnIndex ?? '')} ---\nUser: ${String(t.userText ?? '')}\nAssistant: ${String(t.assistantText ?? '')}`
+            )
+            .join('\n\n');
+        };
         break;
       }
       default: {

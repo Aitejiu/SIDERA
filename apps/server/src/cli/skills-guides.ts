@@ -51,6 +51,15 @@ export const BUILTIN_SKILL_GUIDES: readonly BuiltinSkillGuide[] = [
       '- Worker callbacks: `sidera dispatch done --summary <text> [--report-file <path>] --json`, `sidera dispatch ask --question <text> --json`',
       '- Coordinator follow-up: `sidera dispatch list|show|read|reply|send|stop`',
       '',
+      '## Project Task Space, Role Handoffs & Shared Conversation Search (`task`)',
+      '- `sidera task board [--project <dir>] --json` / `sidera task list [--project <dir>] [--status backlog|in_progress|needs_me|done] --json` / `sidera task get <taskId> --json`',
+      '- `sidera task create --title <t> [--category feature|bugfix|maintenance|research] [--goal <md>] [--owner-role <role>] [--chat <chatId>] [--branch <b>] [--worktree <path>] [--retry-operation <uuid>] --json`',
+      '- `sidera task update <taskId> [--status <s>] [--needs-me question|review|blocked|manual|null] [--progress <summary>] [--goal <md>] [--expected-revision <n>] --json`',
+      '- `sidera task blackboard [--project <dir>] [--set <md> | --append <md>] --json`',
+      '- `sidera task handoff <taskId> --to-role <roleId|name> [--note <msg>] [--share-current-chat] [--worktree <path>] [--retry-operation <uuid>] --json`',
+      '- `sidera task share-chat [--from-chat <chatId|current>] [--turns 4,5,12 | --summary <md>] [--searchable] [--to-task <taskId> | --to-blackboard | --to-chat <chatId>] --json`',
+      '- `sidera task search-shared <shareId> <query> [--limit 5] --json` / `sidera task read-shared <shareId> --turn <n> [--window 1] --json`',
+      '',
       '## Studio Resource Catalog',
       '- `sidera studio role list|show|create|update`',
       '- `sidera studio skill list|create|import-dir|mount`',
@@ -96,7 +105,12 @@ export const BUILTIN_SKILL_GUIDES: readonly BuiltinSkillGuide[] = [
       '- **Cross-Session Isolation**: An `agent_session` caller may read or mutate only its own `chatId` or direct child chats (`parentChatId === caller.chatId`); workers cannot touch sibling dispatches or answer questions.',
       '- **Bounded Depth**: Orchestration depth limit `orchestrationDepth < 1` (`403 cli_orchestration_depth_exceeded`) is enforced across `chat create`, `worktree spawn` (even with `--no-parent`), and `dispatch start` before touching git/disk.',
       '- **Fail-Closed Git Worktrees**: Non-repo directories, branch conflicts, invalid `--base`, or sandbox escapes reject immediately with zero fallback to the parent working tree.',
-      '- **Plan Read-Only Mode**: When effective `permissionMode === "plan"`, mutating `worktree`/`dispatch` commands return `403 cli_plan_mode_readonly`; read commands (`worktree list`, `dispatch list|show|read`) remain permitted.'
+      '- **Plan Read-Only Mode**: When effective `permissionMode === "plan"`, mutating `worktree`/`dispatch` commands return `403 cli_plan_mode_readonly` and mutating `task` commands return `403 plan_mode_readonly`; read commands (`worktree list`, `dispatch list|show|read`, `task board|list|get|search-shared|read-shared`) remain permitted.',
+      '',
+      '## 6. Project Task Space & Shared Conversation Handoffs (`sidera task`)',
+      '- **Persistent Global Ledger**: Managers recover complete project state across context compactions or fresh sessions by running `sidera task board --json` and `sidera task list --status needs_me --json`. Linked Git worktrees automatically normalize to the same main repository `projectKey`.',
+      '- **Role Relay with On-Demand History Retrieval**: Use `sidera task handoff <taskId> --to-role <role> --note "..." --share-current-chat --json` to pass a clean capsule plus a secret-redacted, FTS5-indexed `shareId` snapshot. The receiving role calls `sidera task search-shared <shareId> "<keywords>" --json` and `sidera task read-shared <shareId> --turn <N> --window 1 --json` only when it needs detailed prior rationale.',
+      '- **Strict Privacy Fence**: `agent_session` callers are restricted to their own project space (`403 task_project_forbidden`) and may only share their own or direct child chats and search explicitly granted, non-revoked snapshots (`403 share_access_denied`).'
     ].join('\n')
   }
 ];

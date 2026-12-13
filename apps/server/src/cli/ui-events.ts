@@ -17,6 +17,12 @@ export type UiEventInput =
       readonly type: 'ui.open_chat';
       readonly chatId: string;
       readonly focus: boolean;
+    }
+  | {
+      readonly type: 'task_space.updated';
+      readonly projectKey?: string | null;
+      readonly taskId?: string;
+      readonly revision?: number;
     };
 
 export type UiEvent = UiEventInput & {
@@ -31,7 +37,7 @@ interface Subscriber {
 
 /**
  * In-memory SSE event bus broadcasting lightweight UI synchronization
- * invalidations (`chats.changed`, `catalog.changed`, `chat.unread`, `ui.open_chat`).
+ * invalidations (`chats.changed`, `catalog.changed`, `chat.unread`, `ui.open_chat`, `task_space.updated`).
  */
 export class UiEventBus {
   readonly #now: () => string;
