@@ -26,6 +26,7 @@ import { ChatMarkdown } from '../chat/ChatMarkdown.js';
 import { ActorAvatar } from '../roles/ActorAvatar.js';
 import { Dialog } from '../../shared/ui/Dialog.js';
 import { isComposingKey } from '../../shared/ui/imeGuard.js';
+import { isTopOverlay, pushOverlay, removeOverlay } from '../../shared/ui/overlayStack.js';
 import { StudioSelect, type StudioSelectOption } from '../../shared/ui/StudioSelect.js';
 import {
   TaskSpaceApiError,
@@ -91,9 +92,14 @@ export function ProjectTaskSpacePage({
 }: ProjectTaskSpacePageProps) {
   const { board, loading, error, reload } = useProjectTaskBoard(project);
   const [viewMode, setViewMode] = useState<ViewMode>('kanban');
-  const [sidePanelOpen, setSidePanelOpen] = useState<boolean>(() =>
-    typeof window === 'undefined' ? true : window.innerWidth >= 1200
+  const [isNarrowSidePanel, setIsNarrowSidePanel] = useState<boolean>(() =>
+    typeof window !== 'undefined' && window.innerWidth > 0 ? window.innerWidth < 1200 : false
   );
+  const [sidePanelOpen, setSidePanelOpen] = useState<boolean>(() =>
+    typeof window === 'undefined' || window.innerWidth === 0 ? true : window.innerWidth >= 1200
+  );
+  const sidePanelToggleRef = useRef<HTMLButtonElement>(null);
+  const sidePanelToken = useRef(Symbol('task-space-side-panel')).current;
   const [drawerState, setDrawerState] = useState<{
     readonly taskId: string;
     readonly initialSection: 'details' | 'handoff';
@@ -163,6 +169,51 @@ export function ProjectTaskSpacePage({
       setBlackboardDraft(board.space.blackboardMarkdown);
     }
   }, [blackboardEditing, board]);
+
+  useEffect(() => {
+    setDrawerState(null);
+    setBlackboardEditing(false);
+    setBlackboardError(null);
+    setBlackboardConflict(false);
+    setReworkOpenTaskId(null);
+    setReworkNoteDraft('');
+    setPageNotice(null);
+    setReplyDraftByTaskId({});
+  }, [project]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const syncNarrowMode = () => {
+      if (window.innerWidth <= 0) return;
+      const narrow = window.innerWidth < 1200;
+      setIsNarrowSidePanel((prev) => {
+        if (!prev && narrow) {
+          setSidePanelOpen(false);
+        }
+        return narrow;
+      });
+    };
+    window.addEventListener('resize', syncNarrowMode);
+    return () => window.removeEventListener('resize', syncNarrowMode);
+  }, []);
+
+  useEffect(() => {
+    if (!isNarrowSidePanel || !sidePanelOpen) return;
+    pushOverlay(sidePanelToken);
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || !isTopOverlay(sidePanelToken)) return;
+      if (isComposingKey(event)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      setSidePanelOpen(false);
+      sidePanelToggleRef.current?.focus();
+    };
+    document.addEventListener('keydown', onKeyDown, true);
+    return () => {
+      removeOverlay(sidePanelToken);
+      document.removeEventListener('keydown', onKeyDown, true);
+    };
+  }, [isNarrowSidePanel, sidePanelOpen, sidePanelToken]);
 
   const tasks = board?.tasks ?? [];
   const needsMeTasks = useMemo(
@@ -700,6 +751,7 @@ export function ProjectTaskSpacePage({
           </div>
 
           <button
+            ref={sidePanelToggleRef}
             type="button"
             className="quiet-button"
             aria-expanded={sidePanelOpen}
@@ -902,92 +954,105 @@ export function ProjectTaskSpacePage({
                                 </button>
                               </div>
                             </>
-                          ) : reason === 'review' ? (
-                            <>
-                              {task.progressSummary.trim() !== '' ? (
-                                <p className="ts-needs-me-card__prompt">{task.progressSummary}</p>
-                              ) : null}
-                              <div className="ts-needs-me-card__actions">
-                                <button
-                                  type="button"
-                                  className="ts-btn-xs ts-btn-xs--complete"
-                                  disabled={busy}
-                                  onClick={() => void handleReviewVerdict(task, 'approve')}
-                                >
-                                  <CheckCircle2 size={12} aria-hidden="true" />
-                                  <span>通过完成</span>
-                                </button>
-                                <button
-                                  type="button"
-                                  className="ts-btn-xs ts-btn-xs--danger"
-                                  disabled={busy}
-                                  onClick={() => {
-                                    setReworkOpenTaskId(isReworkOpen ? null : task.taskId);
-                                    setReworkNoteDraft('');
-                                  }}
-                                >
-                                  <span>{isReworkOpen ? '取消打回' : '打回修改'}</span>
-                                </button>
-                              </div>
-                              {isReworkOpen ? (
-                                <div className="ts-needs-me-card__reply-row">
-                                  <input
-                                    type="text"
-                                    name={`rework-${task.taskId}`}
-                                    autoComplete="off"
-                                    className="ts-input ts-needs-me-card__reply-input"
-                                    aria-label={`打回说明 ${task.title}`}
-                                    placeholder="说明需要补充修改的具体点…"
-                                    value={reworkNoteDraft}
-                                    disabled={busy}
-                                    onChange={(event) => setReworkNoteDraft(event.target.value)}
-                                    onKeyDown={(event) => {
-                                      if (isComposingKey(event)) return;
-                                      if (event.key === 'Enter') {
-                                        event.preventDefault();
-                                        void handleReviewVerdict(task, 'rework', reworkNoteDraft);
-                                      }
-                                    }}
-                                  />
+                          ) : (() => {
+                            const hasDeliverableTarget =
+                              (!task.sessionDetached && task.activeChatId !== null) ||
+                              task.ownerRoleId !== null;
+                            const isReview = reason === 'review';
+                            const summaryNotice =
+                              task.progressSummary.trim() ||
+                              (task.pulse?.runState === 'paused_error' && !task.sessionDetached
+                                ? '关联执行已暂停，可发送补充指令唤醒继续，或转交其他角色。'
+                                : '');
+                            return (
+                              <>
+                                {summaryNotice !== '' ? (
+                                  <p className="ts-needs-me-card__prompt">{summaryNotice}</p>
+                                ) : null}
+                                <div className="ts-needs-me-card__actions">
                                   <button
                                     type="button"
-                                    className="ts-btn-xs ts-btn-xs--danger"
-                                    disabled={busy || reworkNoteDraft.trim() === ''}
-                                    onClick={() =>
-                                      void handleReviewVerdict(task, 'rework', reworkNoteDraft)
-                                    }
+                                    className="ts-btn-xs ts-btn-xs--complete"
+                                    disabled={busy}
+                                    onClick={() => void handleReviewVerdict(task, 'approve')}
                                   >
-                                    确认打回
+                                    <CheckCircle2 size={12} aria-hidden="true" />
+                                    <span>通过完成</span>
                                   </button>
+                                  {hasDeliverableTarget ? (
+                                    <button
+                                      type="button"
+                                      className="ts-btn-xs ts-btn-xs--danger"
+                                      disabled={busy}
+                                      onClick={() => {
+                                        setReworkOpenTaskId(isReworkOpen ? null : task.taskId);
+                                        setReworkNoteDraft('');
+                                      }}
+                                    >
+                                      <span>
+                                        {isReview
+                                          ? isReworkOpen
+                                            ? '取消打回'
+                                            : '打回修改'
+                                          : isReworkOpen
+                                            ? '取消补充'
+                                            : '补充指令继续'}
+                                      </span>
+                                    </button>
+                                  ) : (
+                                    <button
+                                      type="button"
+                                      className="ts-btn-xs"
+                                      disabled={busy}
+                                      onClick={() => void handleQuickStatusChange(task, 'in_progress')}
+                                    >
+                                      <span>继续推进</span>
+                                    </button>
+                                  )}
                                 </div>
-                              ) : null}
-                            </>
-                          ) : (
-                            <>
-                              {task.progressSummary.trim() !== '' ? (
-                                <p className="ts-needs-me-card__prompt">{task.progressSummary}</p>
-                              ) : null}
-                              <div className="ts-needs-me-card__actions">
-                                <button
-                                  type="button"
-                                  className="ts-btn-xs ts-btn-xs--complete"
-                                  disabled={busy}
-                                  onClick={() => void handleQuickStatusChange(task, 'done')}
-                                >
-                                  <Check size={11} aria-hidden="true" />
-                                  <span>标记已完成</span>
-                                </button>
-                                <button
-                                  type="button"
-                                  className="ts-btn-xs"
-                                  disabled={busy}
-                                  onClick={() => void handleQuickStatusChange(task, 'in_progress')}
-                                >
-                                  <span>继续推进</span>
-                                </button>
-                              </div>
-                            </>
-                          )}
+                                {hasDeliverableTarget && isReworkOpen ? (
+                                  <div className="ts-needs-me-card__reply-row">
+                                    <input
+                                      type="text"
+                                      name={`rework-${task.taskId}`}
+                                      autoComplete="off"
+                                      className="ts-input ts-needs-me-card__reply-input"
+                                      aria-label={
+                                        isReview
+                                          ? `打回说明 ${task.title}`
+                                          : `补充指令 ${task.title}`
+                                      }
+                                      placeholder={
+                                        isReview
+                                          ? '说明需要补充修改的具体点…'
+                                          : '输入补充指示或修复要求以唤醒并继续推进…'
+                                      }
+                                      value={reworkNoteDraft}
+                                      disabled={busy}
+                                      onChange={(event) => setReworkNoteDraft(event.target.value)}
+                                      onKeyDown={(event) => {
+                                        if (isComposingKey(event)) return;
+                                        if (event.key === 'Enter') {
+                                          event.preventDefault();
+                                          void handleReviewVerdict(task, 'rework', reworkNoteDraft);
+                                        }
+                                      }}
+                                    />
+                                    <button
+                                      type="button"
+                                      className="ts-btn-xs ts-btn-xs--danger"
+                                      disabled={busy || reworkNoteDraft.trim() === ''}
+                                      onClick={() =>
+                                        void handleReviewVerdict(task, 'rework', reworkNoteDraft)
+                                      }
+                                    >
+                                      {isReview ? '确认打回' : '发送并继续'}
+                                    </button>
+                                  </div>
+                                ) : null}
+                              </>
+                            );
+                          })()}
                         </article>
                       );
                     })}
@@ -1074,7 +1139,12 @@ export function ProjectTaskSpacePage({
             <div
               className="ts-side-panel__backdrop"
               aria-hidden="true"
-              onClick={() => setSidePanelOpen(false)}
+              onClick={() => {
+                setSidePanelOpen(false);
+                if (isNarrowSidePanel) {
+                  sidePanelToggleRef.current?.focus();
+                }
+              }}
             />
             <aside className="ts-side-panel" aria-label="项目概况与共享黑板">
               <div className="ts-side-section">
@@ -1084,7 +1154,12 @@ export function ProjectTaskSpacePage({
                     type="button"
                     className="ts-btn-xs"
                     aria-label="收起侧板"
-                    onClick={() => setSidePanelOpen(false)}
+                    onClick={() => {
+                      setSidePanelOpen(false);
+                      if (isNarrowSidePanel) {
+                        sidePanelToggleRef.current?.focus();
+                      }
+                    }}
                   >
                     收起
                   </button>

@@ -93,20 +93,45 @@ export function ShareConversationModal({
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [result, setResult] = useState<CreateConversationShareResult | null>(null);
 
+  const knownChatsRef = useRef(knownChats);
+  knownChatsRef.current = knownChats;
+  const knownRolesRef = useRef(knownRoles);
+  knownRolesRef.current = knownRoles;
+  const chatDirectoryRef = useRef(chatDirectory);
+  chatDirectoryRef.current = chatDirectory;
+  const chatTitleRef = useRef(chatTitle);
+  chatTitleRef.current = chatTitle;
+
+  useEffect(() => {
+    if (knownChats !== undefined) {
+      setChats(Array.isArray(knownChats) ? knownChats : []);
+    }
+  }, [knownChats]);
+
+  useEffect(() => {
+    if (knownRoles !== undefined) {
+      setRoles(Array.isArray(knownRoles) ? knownRoles : []);
+    }
+  }, [knownRoles]);
+
   useEffect(() => {
     let active = true;
     setLoading(true);
     setLoadError(null);
+    const initialKnownRoles = knownRolesRef.current;
+    const initialKnownChats = knownChatsRef.current;
+    const initialDir = chatDirectoryRef.current;
+    const initialTitle = chatTitleRef.current;
     void (async () => {
       try {
         const [previewRes, summariesRes, rolesRes, chatsRes] = await Promise.all([
           taskSpaceApi.previewShare({ chatId, generateSummary: true }),
           taskSpaceApi.listSummaries().catch(() => [] as readonly ProjectTaskSpaceSummary[]),
-          knownRoles !== undefined
-            ? Promise.resolve(knownRoles)
+          initialKnownRoles !== undefined
+            ? Promise.resolve(initialKnownRoles)
             : chatApi.listRoles(false).catch(() => [] as readonly RoleSummary[]),
-          knownChats !== undefined
-            ? Promise.resolve(knownChats)
+          initialKnownChats !== undefined
+            ? Promise.resolve(initialKnownChats)
             : chatApi.listChats(false).catch(() => [] as readonly ChatSummary[])
         ]);
         if (!active) return;
@@ -117,22 +142,37 @@ export function ShareConversationModal({
         setSummaries(safeSummaries);
         setRoles(safeRoles);
         setChats(safeChats);
-        setShareTitle(previewRes.title || chatTitle);
-        setNewTaskTitle(previewRes.title || chatTitle);
+        setShareTitle(previewRes.title || initialTitle);
+        setNewTaskTitle(previewRes.title || initialTitle);
         setSummaryMarkdown(previewRes.summaryDraft ?? '');
         const defaultRecentTurns = previewRes.turns
           .slice(-3)
           .map((turn) => turn.turnIndex);
         setSelectedTurns(new Set(defaultRecentTurns));
 
+        const normalizedChatDir = normalizeProjectPath(initialDir);
+        const normalizedPreviewDir = normalizeProjectPath(previewRes.directory);
+        const matchedSummaryForDir = (candidate: string): string => {
+          if (candidate === '') return '';
+          const hit = safeSummaries.find((summary) => {
+            const key = normalizeProjectPath(summary.projectKey);
+            return key !== '' && (candidate === key || candidate.startsWith(`${key}/`));
+          });
+          return hit ? normalizeProjectPath(hit.projectKey) : candidate;
+        };
+        const preferredSourceProject =
+          normalizedChatDir !== ''
+            ? matchedSummaryForDir(normalizedChatDir)
+            : matchedSummaryForDir(normalizedPreviewDir);
         const resolvedInitial =
-          normalizeProjectPath(chatDirectory) ||
-          normalizeProjectPath(previewRes.directory) ||
+          preferredSourceProject ||
           normalizeProjectPath(safeSummaries[0]?.projectKey) ||
           normalizeProjectPath(safeChats.find((c) => c.directory)?.directory) ||
           normalizeProjectPath(readRecentWorkspaces()[0]);
         if (resolvedInitial !== '') {
-          setSelectedProject((current) => (current !== '' ? current : resolvedInitial));
+          setSelectedProject((current) =>
+            current !== '' && current === preferredSourceProject ? current : resolvedInitial
+          );
         }
       } catch (err) {
         if (!active) return;
@@ -144,7 +184,7 @@ export function ShareConversationModal({
     return () => {
       active = false;
     };
-  }, [chatDirectory, chatId, chatTitle, knownChats, knownRoles]);
+  }, [chatId]);
 
   const effectiveProject = useMemo(() => {
     const custom = normalizeProjectPath(customProjectPath);
@@ -182,18 +222,29 @@ export function ShareConversationModal({
   const projectOptions = useMemo<readonly StudioSelectOption[]>(() => {
     const seen = new Set<string>();
     const options: StudioSelectOption[] = [];
+    const displayNameByKey = new Map<string, string>();
+    for (const summary of summaries) {
+      const normalized = normalizeProjectPath(summary.projectKey);
+      if (normalized !== '' && summary.displayName.trim() !== '') {
+        displayNameByKey.set(normalized, summary.displayName.trim());
+      }
+    }
     const addProject = (rawPath: string | null | undefined, label?: string) => {
       const normalized = normalizeProjectPath(rawPath);
       if (normalized === '' || seen.has(normalized)) return;
       seen.add(normalized);
       options.push({
         value: normalized,
-        label: label || projectNameFromPath(normalized),
+        label: label || displayNameByKey.get(normalized) || projectNameFromPath(normalized),
         description: normalized
       });
     };
-    addProject(chatDirectory);
-    addProject(preview?.directory);
+    const normalizedChatDir = normalizeProjectPath(chatDirectory);
+    if (normalizedChatDir !== '') {
+      addProject(normalizedChatDir);
+    } else {
+      addProject(preview?.directory);
+    }
     for (const summary of summaries) {
       addProject(summary.projectKey, summary.displayName);
     }
@@ -353,20 +404,25 @@ export function ShareConversationModal({
           }
         };
       } else {
-        payload = {
-          ...base,
-          targetKind: 'chat',
-          ...(effectiveProject !== '' ? { project: effectiveProject } : {}),
-          ...(chatSubMode === 'existing_chat'
-            ? { targetChatId }
+        const sourceProject =
+          normalizeProjectPath(chatDirectory) || normalizeProjectPath(preview?.directory);
+        payload =
+          chatSubMode === 'existing_chat'
+            ? {
+                ...base,
+                targetKind: 'chat',
+                targetChatId
+              }
             : {
+                ...base,
+                targetKind: 'chat',
+                ...(sourceProject !== '' ? { project: sourceProject } : {}),
                 createTargetChat: {
                   roleId: targetRoleId,
-                  ...(effectiveProject !== '' ? { directory: effectiveProject } : {}),
+                  ...(sourceProject !== '' ? { directory: sourceProject } : {}),
                   title: shareTitle.trim() || chatTitle
                 }
-              })
-        };
+              };
       }
 
       const created = await taskSpaceApi.createShare(payload);

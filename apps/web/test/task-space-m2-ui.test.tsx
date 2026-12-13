@@ -22,8 +22,10 @@ import {
   ProjectTaskSpacePage,
   ShareConversationModal,
   TaskDetailDrawer,
+  TaskSpaceApiError,
   notifyTaskSpaceUpdated,
   resetTaskSpaceClientCacheForTests,
+  taskSpaceApi,
   type ConversationSharePreview,
   type ProjectTaskBoardView,
   type ProjectTaskSpaceSummary,
@@ -1387,7 +1389,7 @@ describe('TASK-SPACE-M2 SSE live refresh & static Web redline audit', () => {
     }
   });
 
-  it('keeps apps/web/src/features/task-space 100% free of forbidden Web redlines', () => {
+  it('keeps apps/web/src/features/task-space 100% free of forbidden Web redlines and keeps overlays below StudioSelect z-index 70', () => {
     const dir = path.resolve(import.meta.dirname, '../src/features/task-space');
     const files = fs.readdirSync(dir).map((name) => path.join(dir, name));
     expect(files.length).toBeGreaterThanOrEqual(8);
@@ -1395,8 +1397,637 @@ describe('TASK-SPACE-M2 SSE live refresh & static Web redline audit', () => {
       const content = fs.readFileSync(file, 'utf8');
       expect(content).not.toMatch(/<select\b/);
       expect(content).not.toMatch(/var\(--text\)/);
+      expect(content).not.toMatch(/var\(--font-sans\)/);
       expect(content).not.toMatch(/var\(--accent\)/);
       expect(content).not.toMatch(/transition\s*:\s*all\b/);
     }
+    const css = fs.readFileSync(path.join(dir, 'task-space.css'), 'utf8');
+    const zIndexes = [...css.matchAll(/z-index\s*:\s*(\d+)/g)].map((m) => Number(m[1]));
+    expect(zIndexes.length).toBeGreaterThanOrEqual(3);
+    for (const z of zIndexes) {
+      expect(z).toBeLessThan(70);
+    }
+  });
+});
+
+describe('TASK-SPACE-M2 R2 regressions (R2-01..R2-05)', () => {
+  it('R2-01: merges topic===defaultLabel [Task] chats into one project group and deduplicates ProjectTaskSpaceNavSlot across custom topic groups', async () => {
+    const summaries: ProjectTaskSpaceSummary[] = [
+      {
+        projectKey: '/repos/billing-hub',
+        displayName: 'billing-hub',
+        total: 3,
+        backlog: 1,
+        inProgress: 2,
+        needsMe: 0,
+        done: 0,
+        hasBlackboard: true,
+        managerRoleId: MANAGER_ROLE.roleId
+      }
+    ];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes('/api/task-space/summaries')) {
+        return jsonResponse({ ok: true, data: summaries });
+      }
+      return jsonResponse({ ok: true, data: [] });
+    });
+
+    const plainChat = makeChat({
+      chatId: 'bh-plain',
+      title: '普通项目对话',
+      directory: '/repos/billing-hub'
+    });
+    const worktreeChat = makeChat({
+      chatId: 'bh-wt',
+      title: 'Worktree 导出改造',
+      directory: '/repos/billing-hub-wt-export'
+    });
+    const taskChat = makeChat({
+      chatId: 'bh-task',
+      title: '[Task] 拆解账单任务',
+      directory: '/repos/billing-hub',
+      topic: 'billing-hub'
+    });
+    const customTopicChat = makeChat({
+      chatId: 'bh-custom',
+      title: '自定义主话题讨论',
+      directory: '/repos/billing-hub',
+      topic: 'PulseBoard v0.2'
+    });
+
+    const { container } = render(
+      <WorkbenchSidebar
+        active="chats"
+        grouping="by-project"
+        chats={[plainChat, worktreeChat, taskChat, customTopicChat]}
+        roles={[MANAGER_ROLE, CODER_ROLE]}
+        configs={[CONFIG]}
+        runtimes={[RUNTIME]}
+        workspaceByChatId={{
+          [plainChat.chatId]: makeWorkspace(plainChat.chatId, '/repos/billing-hub', '/repos/billing-hub', 'main', false),
+          [worktreeChat.chatId]: makeWorkspace(
+            worktreeChat.chatId,
+            '/repos/billing-hub-wt-export',
+            '/repos/billing-hub',
+            'feat/wt-export',
+            true
+          ),
+          [taskChat.chatId]: makeWorkspace(taskChat.chatId, '/repos/billing-hub', '/repos/billing-hub', 'main', false),
+          [customTopicChat.chatId]: makeWorkspace(
+            customTopicChat.chatId,
+            '/repos/billing-hub',
+            '/repos/billing-hub',
+            'main',
+            false
+          )
+        }}
+        onOpenChats={vi.fn()}
+        onOpenRoles={vi.fn()}
+        onOpenSkills={vi.fn()}
+        onOpenRuntimes={vi.fn()}
+        onOpenConnections={vi.fn()}
+      />
+    );
+
+    const groupNames = [...container.querySelectorAll('.workbench-project-group__name')].map(
+      (el) => el.textContent
+    );
+    expect(groupNames.filter((name) => name === 'billing-hub')).toHaveLength(1);
+    expect(groupNames).toContain('PulseBoard v0.2');
+
+    await waitFor(() => {
+      const slots = container.querySelectorAll('.ts-nav-slot[data-task-space-project="/repos/billing-hub"]');
+      expect(slots).toHaveLength(1);
+      expect(slots[0]).toHaveTextContent('运行 2');
+    });
+  });
+
+  it('R2-02: closes narrow blackboard on Escape returning focus, auto-collapses on <1200 resize, traps Tab in TaskDetailDrawer, and falls back focus when original trigger disconnects', async () => {
+    const user = userEvent.setup();
+    const originalWidth = window.innerWidth;
+    Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: 1440 });
+
+    const task1 = makeTask({ taskId: 'task-focus-1', title: '焦点守卫测试任务', status: 'backlog' });
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes('/api/task-space/board')) {
+        return jsonResponse({ ok: true, data: makeBoard({ tasks: [task1] }) });
+      }
+      if (url.endsWith('/api/task-space/tasks/task-focus-1')) {
+        return jsonResponse({
+          ok: true,
+          data: { task: task1, space: makeBoard().space, handoffs: [], shares: [] } satisfies TaskDetailView
+        });
+      }
+      return jsonResponse({ ok: true, data: [] });
+    });
+
+    try {
+      const view = render(
+        <ProjectTaskSpacePage project="/repos/sidera" roles={[MANAGER_ROLE, CODER_ROLE]} />
+      );
+      await screen.findByText('焦点守卫测试任务');
+      expect(screen.getByRole('complementary', { name: '项目概况与共享黑板' })).toBeVisible();
+
+      // Resizing across 1200px into narrow mode automatically collapses default-open blackboard
+      Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: 1100 });
+      fireEvent(window, new Event('resize'));
+      await waitFor(() => {
+        expect(screen.queryByRole('complementary', { name: '项目概况与共享黑板' })).toBeNull();
+      });
+
+      // Re-opening in narrow mode and pressing Escape closes blackboard and restores focus to toggle button
+      const toggleBtn = screen.getByRole('button', { name: '展开共享黑板' });
+      await user.click(toggleBtn);
+      expect(screen.getByRole('complementary', { name: '项目概况与共享黑板' })).toBeVisible();
+      fireEvent.keyDown(document, { key: 'Escape' });
+      await waitFor(() => {
+        expect(screen.queryByRole('complementary', { name: '项目概况与共享黑板' })).toBeNull();
+      });
+      expect(document.activeElement).toBe(toggleBtn);
+
+      // Drawer Tab focus trap & disconnected-trigger fallback to card title button
+      const detachedTrigger = document.createElement('button');
+      const onDrawerClose = vi.fn();
+      const drawerView = render(
+        <TaskDetailDrawer
+          taskId="task-focus-1"
+          roles={[MANAGER_ROLE, CODER_ROLE]}
+          returnFocusTo={detachedTrigger}
+          onClose={onDrawerClose}
+        />
+      );
+      const dialog = await screen.findByRole('dialog', { name: '任务详情：焦点守卫测试任务' });
+      const closeBtn = within(dialog).getByRole('button', { name: '关闭任务详情抽屉' });
+      closeBtn.focus();
+      fireEvent.keyDown(document, { key: 'Tab', shiftKey: true });
+      expect(dialog.contains(document.activeElement)).toBe(true);
+      expect(document.activeElement).not.toBe(closeBtn);
+
+      drawerView.unmount();
+      const fallbackCardBtn = view.container.querySelector<HTMLElement>(
+        '[data-task-id="task-focus-1"] .ts-card__title-btn'
+      );
+      expect(fallbackCardBtn).not.toBeNull();
+      expect(document.activeElement).toBe(fallbackCardBtn);
+      view.unmount();
+    } finally {
+      Object.defineProperty(window, 'innerWidth', {
+        configurable: true,
+        writable: true,
+        value: originalWidth
+      });
+    }
+  });
+
+  it('R2-03: omits project on daily->chat existing/new-role shares and prefers canonical repoRoot over worktree preview dir', async () => {
+    const user = userEvent.setup();
+    const sharePayloads: Array<Record<string, unknown>> = [];
+
+    const dailyPreview: ConversationSharePreview = {
+      chatId: 'chat-private-1',
+      title: '私人备忘',
+      directory: null,
+      turnCount: 1,
+      turns: [{ turnIndex: 1, userText: '私密事项', assistantText: '已记录。', timestamp: NOW }],
+      summaryDraft: '私人备忘摘要'
+    };
+    const wtPreview: ConversationSharePreview = {
+      chatId: 'chat-wt-1',
+      title: 'Worktree 讨论',
+      directory: '/repos/billing-hub-wt-export',
+      turnCount: 1,
+      turns: [{ turnIndex: 1, userText: '导表设计', assistantText: '已梳理。', timestamp: NOW }],
+      summaryDraft: 'Worktree 摘要'
+    };
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (url.endsWith('/api/task-space/shares/preview') && method === 'POST') {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { chatId: string };
+        return jsonResponse({ ok: true, data: body.chatId === 'chat-wt-1' ? wtPreview : dailyPreview });
+      }
+      if (url.includes('/api/task-space/summaries')) {
+        return jsonResponse({
+          ok: true,
+          data: [
+            {
+              projectKey: '/repos/billing-hub',
+              displayName: 'billing-hub',
+              total: 1,
+              backlog: 1,
+              inProgress: 0,
+              needsMe: 0,
+              done: 0,
+              hasBlackboard: true,
+              managerRoleId: MANAGER_ROLE.roleId
+            }
+          ]
+        });
+      }
+      if (url.endsWith('/api/task-space/shares') && method === 'POST') {
+        const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        sharePayloads.push(body);
+        return jsonResponse(
+          { ok: true, data: { share: makeShare({ projectKey: null }), deliveredChatId: 'chat-private-2' } },
+          201
+        );
+      }
+      return jsonResponse({ ok: true, data: [] });
+    });
+
+    // 1. Daily chat -> existing daily chat: must NOT send project
+    const v1 = render(
+      <ShareConversationModal
+        chatId="chat-private-1"
+        chatTitle="私人备忘"
+        chatDirectory={undefined}
+        knownRoles={[MANAGER_ROLE, CODER_ROLE]}
+        knownChats={[
+          makeChat({ chatId: 'chat-private-1', title: '私人备忘', directory: undefined }),
+          makeChat({ chatId: 'chat-private-2', title: '另一日常私聊', directory: undefined })
+        ]}
+        onClose={vi.fn()}
+      />
+    );
+    const m1 = await screen.findByRole('dialog', { name: '分享 / 转发对话' });
+    await within(m1).findByLabelText('摘要内容（可按需修订）');
+    await user.click(within(m1).getByRole('button', { name: '转发给另一个对话' }));
+    await user.click(within(m1).getByRole('combobox', { name: '选择已有目标对话' }));
+    await user.click(await screen.findByRole('option', { name: /另一日常私聊/ }));
+    await user.click(within(m1).getByRole('button', { name: '确认分享' }));
+    await waitFor(() => expect(sharePayloads).toHaveLength(1));
+    expect('project' in sharePayloads[0]!).toBe(false);
+    expect('operationId' in sharePayloads[0]!).toBe(false);
+    v1.unmount();
+
+    // 2. Daily chat -> new_role_chat: must NOT inject unrelated summaries[0] project/directory
+    const v2 = render(
+      <ShareConversationModal
+        chatId="chat-private-1"
+        chatTitle="私人备忘"
+        chatDirectory={undefined}
+        knownRoles={[MANAGER_ROLE, CODER_ROLE]}
+        knownChats={[]}
+        onClose={vi.fn()}
+      />
+    );
+    const m2 = await screen.findByRole('dialog', { name: '分享 / 转发对话' });
+    await within(m2).findByLabelText('摘要内容（可按需修订）');
+    await user.click(within(m2).getByRole('button', { name: '转发给另一个对话' }));
+    await user.click(within(m2).getByRole('button', { name: '新建目标角色对话' }));
+    await user.click(within(m2).getByRole('combobox', { name: '选择新建对话的角色' }));
+    await user.click(await screen.findByRole('option', { name: /全栈开发/ }));
+    await user.click(within(m2).getByRole('button', { name: '确认分享' }));
+    await waitFor(() => expect(sharePayloads).toHaveLength(2));
+    expect('project' in sharePayloads[1]!).toBe(false);
+    expect((sharePayloads[1]!.createTargetChat as Record<string, unknown>).directory).toBeUndefined();
+    v2.unmount();
+
+    // 3. Linked Worktree chat with repoRoot chatDirectory displays canonical main repo name
+    const v3 = render(
+      <ShareConversationModal
+        chatId="chat-wt-1"
+        chatTitle="Worktree 讨论"
+        chatDirectory="/repos/billing-hub"
+        knownRoles={[CODER_ROLE]}
+        knownChats={[]}
+        onClose={vi.fn()}
+      />
+    );
+    const m3 = await screen.findByRole('dialog', { name: '分享 / 转发对话' });
+    await within(m3).findByLabelText('摘要内容（可按需修订）');
+    const projectCombo = within(m3).getByRole('combobox', { name: '选择目标项目' });
+    expect(projectCombo).toHaveTextContent('billing-hub');
+    expect(projectCombo).not.toHaveTextContent('billing-hub-wt-export');
+    v3.unmount();
+  });
+
+  it('R2-04: preserves ShareConversationModal & TaskDetailDrawer drafts under polling/chats.changed, localizes User: snippet, catches up in-flight summaries, and refreshes worktree board SSE', async () => {
+    const user = userEvent.setup();
+    let previewCalls = 0;
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (url.endsWith('/api/task-space/shares/preview') && method === 'POST') {
+        previewCalls += 1;
+        return jsonResponse({
+          ok: true,
+          data: {
+            chatId: 'chat-poll-1',
+            title: '运行中对话',
+            directory: '/repos/sidera',
+            turnCount: 1,
+            turns: [{ turnIndex: 1, userText: '问题', assistantText: '回答', timestamp: NOW }],
+            summaryDraft: '初始草稿'
+          }
+        });
+      }
+      if (url.includes('/api/task-space/summaries')) {
+        return jsonResponse({ ok: true, data: [] });
+      }
+      return jsonResponse({ ok: true, data: [] });
+    });
+
+    // 1. ShareConversationModal does NOT reload or overwrite user edit when knownChats updates
+    const chatA = makeChat({ chatId: 'chat-poll-1', title: '运行中对话', directory: '/repos/sidera' });
+    const modalView = render(
+      <ShareConversationModal
+        chatId="chat-poll-1"
+        chatTitle="运行中对话"
+        chatDirectory="/repos/sidera"
+        knownRoles={[CODER_ROLE]}
+        knownChats={[chatA]}
+        onClose={vi.fn()}
+      />
+    );
+    const summaryInput = await screen.findByLabelText('摘要内容（可按需修订）');
+    await user.clear(summaryInput);
+    await user.type(summaryInput, '用户正在编辑的自定义摘要');
+    expect(previewCalls).toBe(1);
+
+    modalView.rerender(
+      <ShareConversationModal
+        chatId="chat-poll-1"
+        chatTitle="运行中对话"
+        chatDirectory="/repos/sidera"
+        knownRoles={[CODER_ROLE]}
+        knownChats={[{ ...chatA, updatedAt: '2026-12-13T12:05:00.000Z' }]}
+        onClose={vi.fn()}
+      />
+    );
+    expect(previewCalls).toBe(1);
+    expect(screen.getByLabelText('摘要内容（可按需修订）')).toHaveValue('用户正在编辑的自定义摘要');
+    modalView.unmount();
+
+    // 2. TaskDetailDrawer preserves dirty drafts on background chats.changed & localizes User: snippet
+    let detailCalls = 0;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith('/api/task-space/tasks/task-dirty-1')) {
+        detailCalls += 1;
+        return jsonResponse({
+          ok: true,
+          data: {
+            task: makeTask({
+              taskId: 'task-dirty-1',
+              title: '原始标题',
+              revision: detailCalls > 1 ? 2 : 1
+            }),
+            space: makeBoard().space,
+            handoffs: [],
+            shares: [makeShare({ shareId: 'share-cn-1', taskId: 'task-dirty-1', title: '中文前缀测试' })]
+          }
+        });
+      }
+      if (url.includes('/api/task-space/shares/share-cn-1/search')) {
+        return jsonResponse({
+          ok: true,
+          data: {
+            shareId: 'share-cn-1',
+            query: '税率',
+            totalHits: 1,
+            hits: [
+              {
+                shareId: 'share-cn-1',
+                turnIndex: 1,
+                userText: '税率规则怎么定？',
+                assistantText: '按万分位。',
+                snippet: 'User: 税率规则怎么定？',
+                score: 1,
+                matchedVia: 'like_fallback'
+              }
+            ]
+          }
+        });
+      }
+      return jsonResponse({ ok: true, data: [] });
+    });
+
+    const drawerView = render(
+      <TaskDetailDrawer
+        taskId="task-dirty-1"
+        roles={[CODER_ROLE]}
+        onClose={vi.fn()}
+      />
+    );
+    const titleInput = await screen.findByLabelText('任务标题');
+    await user.clear(titleInput);
+    await user.type(titleInput, '尚未保存的新标题');
+
+    notifyTaskSpaceUpdated({ reason: 'chats.changed' });
+    await waitFor(() => expect(detailCalls).toBeGreaterThanOrEqual(2));
+    expect(screen.getByLabelText('任务标题')).toHaveValue('尚未保存的新标题');
+    expect(await screen.findByText(/远端任务已有新版本/)).toBeVisible();
+
+    const shareSearch = screen.getByRole('searchbox', { name: '检索共享对话 中文前缀测试' });
+    await user.type(shareSearch, '税率{Enter}');
+    expect(await screen.findByText('用户：税率规则怎么定？')).toBeVisible();
+    drawerView.unmount();
+
+    // 3. Worktree board matches canonical space.projectKey on task_space.updated SSE
+    let wtBoardCalls = 0;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes('/api/task-space/board')) {
+        wtBoardCalls += 1;
+        return jsonResponse({
+          ok: true,
+          data: makeBoard({
+            space: { ...makeBoard().space, projectKey: '/repos/sidera' },
+            tasks:
+              wtBoardCalls === 1
+                ? [makeTask({ taskId: 'wt-1', title: 'Worktree 初始卡' })]
+                : [
+                    makeTask({ taskId: 'wt-1', title: 'Worktree 初始卡' }),
+                    makeTask({ taskId: 'wt-2', title: '主仓 SSE 同步卡' })
+                  ]
+          })
+        });
+      }
+      return jsonResponse({ ok: true, data: [] });
+    });
+
+    const wtView = render(
+      <ProjectTaskSpacePage project="/repos/sidera-wt-m2" roles={[CODER_ROLE]} />
+    );
+    expect(await screen.findByText('Worktree 初始卡')).toBeVisible();
+    notifyTaskSpaceUpdated({ reason: 'task_space.updated', projectKey: '/repos/sidera' });
+    expect(await screen.findByText('主仓 SSE 同步卡')).toBeVisible();
+    wtView.unmount();
+
+    // 4. In-flight summaries catchup: mutation during first request triggers follow-up fetch
+    resetTaskSpaceClientCacheForTests();
+    let resolveFirstSummaries!: (res: Response) => void;
+    let summariesFetchCount = 0;
+    vi.spyOn(globalThis, 'fetch').mockImplementation((input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes('/api/task-space/summaries')) {
+        summariesFetchCount += 1;
+        if (summariesFetchCount === 1) {
+          return new Promise<Response>((resolve) => {
+            resolveFirstSummaries = resolve;
+          });
+        }
+        return Promise.resolve(
+          jsonResponse({
+            ok: true,
+            data: [
+              {
+                projectKey: '/repos/sidera',
+                displayName: 'SIDERA',
+                total: 2,
+                backlog: 0,
+                inProgress: 2,
+                needsMe: 0,
+                done: 0,
+                hasBlackboard: false,
+                managerRoleId: null
+              }
+            ]
+          })
+        );
+      }
+      return Promise.resolve(jsonResponse({ ok: true, data: [] }));
+    });
+
+    const sidebarView = render(
+      <WorkbenchSidebar
+        active="chats"
+        grouping="by-project"
+        chats={[makeChat({ chatId: 's-1', title: '开发', directory: '/repos/sidera' })]}
+        roles={[CODER_ROLE]}
+        configs={[CONFIG]}
+        runtimes={[RUNTIME]}
+        onOpenChats={vi.fn()}
+        onOpenRoles={vi.fn()}
+        onOpenSkills={vi.fn()}
+        onOpenRuntimes={vi.fn()}
+        onOpenConnections={vi.fn()}
+      />
+    );
+    await waitFor(() => expect(summariesFetchCount).toBe(1));
+    notifyTaskSpaceUpdated({ reason: 'task_space.updated', projectKey: '/repos/sidera' });
+    resolveFirstSummaries(jsonResponse({ ok: true, data: [] }));
+    await waitFor(() => {
+      expect(summariesFetchCount).toBe(2);
+      expect(sidebarView.container.querySelector('.ts-nav-slot')).toHaveTextContent('运行 2');
+    });
+    sidebarView.unmount();
+  });
+
+  it('R2-05: wakes paused_error blocked cards via review_verdict rework, keeps pure manual fallback, and parses flat error message cleanly', async () => {
+    const user = userEvent.setup();
+    const handoffBodies: Array<Record<string, unknown>> = [];
+
+    const blockedTask = makeTask({
+      taskId: 'task-blocked-1',
+      title: '运行报错阻塞任务',
+      status: 'in_progress',
+      effectiveStatus: 'needs_me',
+      needsMeReason: null,
+      effectiveNeedsMeReason: 'blocked',
+      activeChatId: 'chat-paused-1',
+      ownerRoleId: CODER_ROLE.roleId,
+      pulse: {
+        chatId: 'chat-paused-1',
+        exists: true,
+        archived: false,
+        title: '报错会话',
+        runState: 'paused_error'
+      }
+    });
+    const pureManualTask = makeTask({
+      taskId: 'task-manual-pure',
+      title: '纯手工待处理卡',
+      status: 'needs_me',
+      effectiveStatus: 'needs_me',
+      needsMeReason: 'manual',
+      effectiveNeedsMeReason: 'manual',
+      activeChatId: null,
+      ownerRoleId: null
+    });
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (url.includes('/api/task-space/board')) {
+        return jsonResponse({
+          ok: true,
+          data: makeBoard({ tasks: [blockedTask, pureManualTask] })
+        });
+      }
+      if (url.endsWith('/api/task-space/tasks/task-blocked-1/handoff') && method === 'POST') {
+        const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        handoffBodies.push(body);
+        return jsonResponse({
+          ok: true,
+          data: {
+            task: { ...blockedTask, effectiveStatus: 'in_progress', effectiveNeedsMeReason: null },
+            handoff: {
+              handoffId: 'hf-resume',
+              taskId: 'task-blocked-1',
+              projectKey: '/repos/sidera',
+              kind: 'review_verdict',
+              fromActor: 'local_owner',
+              toRoleId: CODER_ROLE.roleId,
+              fromChatId: null,
+              toChatId: 'chat-paused-1',
+              worktreePath: null,
+              branch: null,
+              note: String(body.note ?? ''),
+              shareId: null,
+              createdAt: NOW
+            }
+          }
+        });
+      }
+      if (url.includes('/api/task-space/tasks/flat-err')) {
+        return jsonResponse(
+          { error: 'forbidden_origin', message: 'Cross-origin write rejected.' },
+          403
+        );
+      }
+      return jsonResponse({ ok: true, data: [] });
+    });
+
+    render(
+      <ProjectTaskSpacePage project="/repos/sidera" roles={[MANAGER_ROLE, CODER_ROLE]} />
+    );
+
+    const blockedCard = (await screen.findByText('运行报错阻塞任务')).closest('article')!;
+    expect(within(blockedCard).getByRole('button', { name: '通过完成' })).toBeVisible();
+    await user.click(within(blockedCard).getByRole('button', { name: '补充指令继续' }));
+    const noteInput = within(blockedCard).getByRole('textbox', { name: '补充指令 运行报错阻塞任务' });
+    await user.type(noteInput, '改用离线 mock 重跑单测');
+    await user.click(within(blockedCard).getByRole('button', { name: '发送并继续' }));
+
+    await waitFor(() => {
+      expect(handoffBodies).toHaveLength(1);
+      expect(handoffBodies[0]).toMatchObject({
+        kind: 'review_verdict',
+        verdict: 'rework',
+        note: '改用离线 mock 重跑单测'
+      });
+      expect('operationId' in handoffBodies[0]!).toBe(false);
+    });
+
+    // Pure manual card without chat or role keeps fallback [继续推进] alongside [通过完成]
+    const manualCard = screen.getByText('纯手工待处理卡').closest('article')!;
+    expect(within(manualCard).getByRole('button', { name: '通过完成' })).toBeVisible();
+    expect(within(manualCard).getByRole('button', { name: '继续推进' })).toBeVisible();
+
+    // Flat error envelope extracts code + human message
+    await expect(taskSpaceApi.getTaskDetail('flat-err')).rejects.toSatisfy((err: unknown) => {
+      return (
+        err instanceof TaskSpaceApiError &&
+        err.status === 403 &&
+        err.code === 'forbidden_origin' &&
+        err.message === 'Cross-origin write rejected.'
+      );
+    });
   });
 });

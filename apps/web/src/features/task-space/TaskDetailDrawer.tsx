@@ -55,6 +55,20 @@ function formatTimestamp(iso: string): string {
   }).format(date);
 }
 
+function formatShareSnippet(raw: string): string {
+  return raw
+    .replace(/^User:\s*/, '用户：')
+    .replace(/^Assistant:\s*/, '助手：');
+}
+
+function getDrawerFocusableElements(root: HTMLElement): HTMLElement[] {
+  return Array.from(
+    root.querySelectorAll<HTMLElement>(
+      'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), summary, [tabindex]:not([tabindex="-1"])'
+    )
+  );
+}
+
 export interface TaskShareCardProps {
   readonly share: TaskShare;
   readonly onRevoked?: (updated: TaskShare) => void;
@@ -72,45 +86,69 @@ export function TaskShareCard({ share, onRevoked }: TaskShareCardProps) {
   const [windowError, setWindowError] = useState<string | null>(null);
   const [revoking, setRevoking] = useState(false);
   const [revokeError, setRevokeError] = useState<string | null>(null);
+  const mountedRef = useRef(true);
+  const searchReqIdRef = useRef(0);
+  const windowReqIdRef = useRef(0);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const isRevoked = share.revokedAt !== null;
   const canSearch = share.searchable && !isRevoked;
 
   const runSearch = async () => {
     const trimmed = query.trim();
-    if (trimmed === '' || searching || !canSearch) return;
+    if (trimmed === '' || !canSearch) return;
+    const reqId = ++searchReqIdRef.current;
+    windowReqIdRef.current += 1;
     setSearching(true);
     setSearchError(null);
     setExpandedWindowTurn(null);
     setWindowTurns([]);
     setWindowError(null);
+    setWindowLoading(false);
     try {
       const result = await taskSpaceApi.searchShare(share.shareId, trimmed, 10);
+      if (!mountedRef.current || reqId !== searchReqIdRef.current) return;
       setHits(result.hits);
     } catch (err) {
+      if (!mountedRef.current || reqId !== searchReqIdRef.current) return;
       setSearchError(err instanceof Error ? err.message : String(err));
     } finally {
-      setSearching(false);
+      if (mountedRef.current && reqId === searchReqIdRef.current) {
+        setSearching(false);
+      }
     }
   };
 
   const toggleTurnWindow = async (turnIndex: number) => {
     if (expandedWindowTurn === turnIndex) {
+      windowReqIdRef.current += 1;
       setExpandedWindowTurn(null);
       setWindowTurns([]);
       setWindowError(null);
+      setWindowLoading(false);
       return;
     }
+    const reqId = ++windowReqIdRef.current;
     setExpandedWindowTurn(turnIndex);
     setWindowLoading(true);
     setWindowError(null);
     try {
       const result = await taskSpaceApi.readShareTurns(share.shareId, turnIndex, 1);
+      if (!mountedRef.current || reqId !== windowReqIdRef.current) return;
       setWindowTurns(result.turns);
     } catch (err) {
+      if (!mountedRef.current || reqId !== windowReqIdRef.current) return;
       setWindowError(err instanceof Error ? err.message : String(err));
     } finally {
-      setWindowLoading(false);
+      if (mountedRef.current && reqId === windowReqIdRef.current) {
+        setWindowLoading(false);
+      }
     }
   };
 
@@ -120,6 +158,9 @@ export function TaskShareCard({ share, onRevoked }: TaskShareCardProps) {
     setRevokeError(null);
     try {
       const updated = await taskSpaceApi.revokeShare(share.shareId);
+      if (!mountedRef.current) return;
+      searchReqIdRef.current += 1;
+      windowReqIdRef.current += 1;
       setHits(null);
       setExpandedWindowTurn(null);
       setWindowTurns([]);
@@ -130,9 +171,12 @@ export function TaskShareCard({ share, onRevoked }: TaskShareCardProps) {
         ...(updated.taskId !== null ? { taskId: updated.taskId } : {})
       });
     } catch (err) {
+      if (!mountedRef.current) return;
       setRevokeError(err instanceof Error ? err.message : String(err));
     } finally {
-      setRevoking(false);
+      if (mountedRef.current) {
+        setRevoking(false);
+      }
     }
   };
 
@@ -270,7 +314,9 @@ export function TaskShareCard({ share, onRevoked }: TaskShareCardProps) {
                           {isOpen ? '收起前后轮' : '查看前后轮上下文'}
                         </button>
                       </div>
-                      <p className="ts-share-hit__snippet">{hit.snippet || hit.assistantText || hit.userText}</p>
+                      <p className="ts-share-hit__snippet">
+                        {formatShareSnippet(hit.snippet || hit.assistantText || hit.userText)}
+                      </p>
                       {isOpen ? (
                         <div className="ts-turn-window">
                           {windowLoading ? (
@@ -342,11 +388,16 @@ export function TaskDetailDrawer({
   const returnFocusRef = useRef<HTMLElement | null>(
     returnFocusTo ?? (document.activeElement instanceof HTMLElement ? document.activeElement : null)
   );
+  const taskIdRef = useRef(taskId);
+  taskIdRef.current = taskId;
   const mountedRef = useRef(true);
+  const detailReqIdRef = useRef(0);
+  const hydratedTaskRef = useRef<TaskDetailView['task'] | null>(null);
 
   const [detail, setDetail] = useState<TaskDetailView | null>(null);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [remoteNewerRevision, setRemoteNewerRevision] = useState<number | null>(null);
 
   // Editable detail fields
   const [titleDraft, setTitleDraft] = useState('');
@@ -401,7 +452,30 @@ export function TaskDetailDrawer({
     [activeRoles]
   );
 
+  const isDraftDirtyRef = useRef(false);
+  const saveConflictRef = useRef(false);
+  saveConflictRef.current = saveConflict;
+
+  const hydrated = hydratedTaskRef.current;
+  isDraftDirtyRef.current =
+    hydrated !== null &&
+    (titleDraft !== hydrated.title ||
+      categoryDraft !== hydrated.category ||
+      statusDraft !== hydrated.status ||
+      (statusDraft === 'needs_me' &&
+        needsMeReasonDraft !== (hydrated.needsMeReason ?? 'manual')) ||
+      ownerRoleDraft !== (hydrated.ownerRoleId ?? '') ||
+      goalDraft !== hydrated.goalSummary ||
+      progressDraft !== hydrated.progressSummary ||
+      branchDraft !== (hydrated.branch ?? '') ||
+      handoffRoleId !== '' ||
+      handoffNote !== '' ||
+      handoffWorktree !== (hydrated.worktreePath ?? '') ||
+      handoffBranch !== (hydrated.branch ?? '') ||
+      shareSourceChat !== (hydrated.activeChatId !== null));
+
   const hydrateFromDetail = useCallback((next: TaskDetailView) => {
+    hydratedTaskRef.current = next.task;
     setDetail(next);
     setTitleDraft(next.task.title);
     setCategoryDraft(next.task.category);
@@ -415,21 +489,51 @@ export function TaskDetailDrawer({
     setHandoffBranch(next.task.branch ?? '');
     setShareSourceChat(next.task.activeChatId !== null);
     setSaveConflict(false);
+    setRemoteNewerRevision(null);
   }, []);
 
   const loadDetail = useCallback(
-    async (silent = false) => {
-      if (!silent) setLoading(true);
+    async (mode: 'initial' | 'background' | 'force' = 'initial') => {
+      const reqId = ++detailReqIdRef.current;
+      if (mode === 'initial') setLoading(true);
       try {
         const next = await taskSpaceApi.getTaskDetail(taskId);
-        if (!mountedRef.current) return;
-        hydrateFromDetail(next);
+        if (!mountedRef.current || reqId !== detailReqIdRef.current) return;
+        if (
+          mode === 'background' &&
+          hydratedTaskRef.current !== null &&
+          (isDraftDirtyRef.current || saveConflictRef.current)
+        ) {
+          setDetail((current) =>
+            current === null
+              ? next
+              : {
+                  ...current,
+                  task: {
+                    ...current.task,
+                    pulse: next.task.pulse,
+                    sessionDetached: next.task.sessionDetached,
+                    effectiveStatus: next.task.effectiveStatus,
+                    effectiveNeedsMeReason: next.task.effectiveNeedsMeReason
+                  },
+                  handoffs: next.handoffs,
+                  shares: next.shares
+                }
+          );
+          if (next.task.revision !== hydratedTaskRef.current.revision) {
+            setRemoteNewerRevision(next.task.revision);
+          }
+        } else {
+          hydrateFromDetail(next);
+        }
         setLoadError(null);
       } catch (err) {
-        if (!mountedRef.current) return;
+        if (!mountedRef.current || reqId !== detailReqIdRef.current) return;
         setLoadError(err instanceof Error ? err.message : String(err));
       } finally {
-        if (mountedRef.current) setLoading(false);
+        if (mountedRef.current && reqId === detailReqIdRef.current) {
+          setLoading(false);
+        }
       }
     },
     [hydrateFromDetail, taskId]
@@ -437,7 +541,8 @@ export function TaskDetailDrawer({
 
   useEffect(() => {
     mountedRef.current = true;
-    void loadDetail(false);
+    hydratedTaskRef.current = null;
+    void loadDetail('initial');
     return () => {
       mountedRef.current = false;
     };
@@ -446,7 +551,7 @@ export function TaskDetailDrawer({
   useEffect(() => {
     return subscribeTaskSpaceUpdated((event) => {
       if (event.taskId !== undefined && event.taskId !== taskId) return;
-      void loadDetail(true);
+      void loadDetail('background');
     });
   }, [loadDetail, taskId]);
 
@@ -460,11 +565,36 @@ export function TaskDetailDrawer({
     pushOverlay(token);
     drawerRef.current?.focus();
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape' || !isTopOverlay(token)) return;
-      if (isComposingKey(event)) return;
-      event.preventDefault();
-      event.stopPropagation();
-      onCloseRef.current();
+      if (!isTopOverlay(token)) return;
+      if (event.key === 'Escape') {
+        if (isComposingKey(event)) return;
+        event.preventDefault();
+        event.stopPropagation();
+        onCloseRef.current();
+        return;
+      }
+      if (event.key !== 'Tab' || !drawerRef.current) return;
+      const elements = getDrawerFocusableElements(drawerRef.current);
+      if (elements.length === 0) {
+        event.preventDefault();
+        drawerRef.current.focus();
+        return;
+      }
+      const first = elements[0]!;
+      const last = elements[elements.length - 1]!;
+      const active = document.activeElement;
+      if (!drawerRef.current.contains(active)) {
+        event.preventDefault();
+        (event.shiftKey ? last : first).focus();
+        return;
+      }
+      if (!event.shiftKey && active === last) {
+        event.preventDefault();
+        first.focus();
+      } else if (event.shiftKey && (active === first || active === drawerRef.current)) {
+        event.preventDefault();
+        last.focus();
+      }
     };
     document.addEventListener('keydown', onKeyDown, true);
     return () => {
@@ -472,6 +602,17 @@ export function TaskDetailDrawer({
       document.removeEventListener('keydown', onKeyDown, true);
       if (returnFocusRef.current?.isConnected) {
         returnFocusRef.current.focus();
+      } else {
+        const escaped =
+          typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+            ? CSS.escape(taskIdRef.current)
+            : taskIdRef.current;
+        const fallback =
+          document.querySelector<HTMLElement>(
+            `[data-task-id="${escaped}"] .ts-card__title-btn, [data-needs-me-task-id="${escaped}"] .ts-needs-me-card__title`
+          ) ??
+          document.querySelector<HTMLElement>('.ts-header button:not([disabled])');
+        fallback?.focus();
       }
     };
   }, [token]);
@@ -499,7 +640,7 @@ export function TaskDetailDrawer({
         branch: branchDraft.trim() === '' ? null : branchDraft.trim(),
         expectedRevision: detail.task.revision
       });
-      await loadDetail(true);
+      await loadDetail('force');
       setSaveNotice('任务更改已保存');
       notifyTaskSpaceUpdated({
         reason: 'local_mutation',
@@ -562,9 +703,10 @@ export function TaskDetailDrawer({
         ...(detail.task.activeChatId !== null ? { shareSourceChat } : {}),
         expectedRevision: detail.task.revision
       });
+      setHandoffRoleId('');
       setHandoffNote('');
       setHandoffResultChatId(result.deliveredChatId ?? result.task.activeChatId ?? null);
-      await loadDetail(true);
+      await loadDetail('force');
       notifyTaskSpaceUpdated({
         reason: 'local_mutation',
         projectKey: detail.task.projectKey,
@@ -622,7 +764,7 @@ export function TaskDetailDrawer({
           ) : loadError !== null && detail === null ? (
             <div className="ts-inline-notice ts-inline-notice--error" role="alert">
               <span>加载任务详情失败：{loadError}</span>
-              <button type="button" className="ts-btn-xs" onClick={() => void loadDetail(false)}>
+              <button type="button" className="ts-btn-xs" onClick={() => void loadDetail('initial')}>
                 重试
               </button>
             </div>
@@ -766,6 +908,18 @@ export function TaskDetailDrawer({
                   />
                 </div>
 
+                {remoteNewerRevision !== null && !saveConflict ? (
+                  <div className="ts-inline-notice ts-inline-notice--info" role="status">
+                    <span>远端任务已有新版本，已保留你当前未保存草稿。</span>
+                    <button
+                      type="button"
+                      className="ts-btn-xs"
+                      onClick={() => void loadDetail('force')}
+                    >
+                      重新加载最新内容
+                    </button>
+                  </div>
+                ) : null}
                 {saveError !== null ? (
                   <div className="ts-inline-notice ts-inline-notice--error" role="alert">
                     <span>{saveError}</span>
@@ -773,7 +927,7 @@ export function TaskDetailDrawer({
                       <button
                         type="button"
                         className="ts-btn-xs"
-                        onClick={() => void loadDetail(false)}
+                        onClick={() => void loadDetail('force')}
                       >
                         重新加载最新内容
                       </button>

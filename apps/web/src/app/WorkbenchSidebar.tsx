@@ -820,8 +820,9 @@ export function WorkbenchSidebar({
     >();
     for (const chat of unpinnedChats) {
       const path = chatProjectPath(chat, workspaceByChatId[chat.chatId]);
-      const explicitTopic = chat.topic?.trim() || null;
       const defaultLabel = projectNameFromPath(path);
+      const rawTopic = chat.topic?.trim() || null;
+      const explicitTopic = rawTopic !== null && rawTopic !== defaultLabel ? rawTopic : null;
       const key =
         explicitTopic === null
           ? (path ?? '__temporary__')
@@ -2575,14 +2576,29 @@ export function WorkbenchSidebar({
                     ) : null
                   ) : (
                     <div className="workbench-project-tree">
-                      {projectGroups.map((group) => {
-                        const expanded =
-                          normalizedQuery !== '' || !collapsedProjectKeys.has(group.key);
-                        const isRenamingGroup = renamingProjectKey === group.key;
-                        const canCreateInGroup =
-                          (group.path !== null && onNewChatInProject !== undefined) ||
-                          onNewChatInTopic !== undefined;
-                        return (
+                      {(() => {
+                        const renderedTaskSpacePaths = new Set<string>();
+                        return projectGroups.map((group) => {
+                          const expanded =
+                            normalizedQuery !== '' || !collapsedProjectKeys.has(group.key);
+                          const isRenamingGroup = renamingProjectKey === group.key;
+                          const canCreateInGroup =
+                            (group.path !== null && onNewChatInProject !== undefined) ||
+                            onNewChatInTopic !== undefined;
+                          const normalizedTaskSpacePath =
+                            group.path === null
+                              ? null
+                              : group.path.length > 1
+                                ? group.path.replace(/[\\/]+$/, '')
+                                : group.path;
+                          const showTaskSpaceSlot =
+                            expanded &&
+                            normalizedTaskSpacePath !== null &&
+                            !renderedTaskSpacePaths.has(normalizedTaskSpacePath);
+                          if (showTaskSpaceSlot) {
+                            renderedTaskSpacePaths.add(normalizedTaskSpacePath);
+                          }
+                          return (
                           <section key={group.key} className="workbench-project-group">
                             <div
                               className="workbench-project-group__header"
@@ -2750,7 +2766,7 @@ export function WorkbenchSidebar({
                             </div>
                             {expanded ? (
                               <div className="workbench-project-group__sessions">
-                                {group.path !== null ? (
+                                {showTaskSpaceSlot && group.path !== null ? (
                                   <ProjectTaskSpaceNavSlot
                                     projectPath={group.path}
                                     projectLabel={group.label}
@@ -2763,7 +2779,8 @@ export function WorkbenchSidebar({
                             ) : null}
                           </section>
                         );
-                      })}
+                      });
+                      })()}
                     </div>
                   )
                 ) : null}

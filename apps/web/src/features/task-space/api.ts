@@ -55,8 +55,11 @@ function parseErrorPayload(
     if (typeof nested === 'string' && nested !== '') {
       const code = typeof record.code === 'string' && record.code !== ''
         ? record.code
-        : `http_${status}`;
-      return { code, message: nested };
+        : nested;
+      const message = typeof record.message === 'string' && record.message !== ''
+        ? record.message
+        : nested;
+      return { code, message };
     }
     if (typeof record.message === 'string' && record.message !== '') {
       return { code: `http_${status}`, message: record.message };
@@ -149,10 +152,7 @@ export const taskSpaceApi = {
   createTask(input: CreateTaskInput): Promise<TaskItemView> {
     return requestTaskSpace<TaskItemView>('/api/task-space/tasks', {
       method: 'POST',
-      body: JSON.stringify({
-        operationId: createOperationId(),
-        ...input
-      })
+      body: JSON.stringify(input)
     });
   },
 
@@ -177,10 +177,7 @@ export const taskSpaceApi = {
       `/api/task-space/tasks/${encodeURIComponent(taskId)}/handoff`,
       {
         method: 'POST',
-        body: JSON.stringify({
-          operationId: createOperationId(),
-          ...input
-        })
+        body: JSON.stringify(input)
       }
     );
   },
@@ -198,10 +195,7 @@ export const taskSpaceApi = {
   createShare(input: CreateConversationShareInput): Promise<CreateConversationShareResult> {
     return requestTaskSpace<CreateConversationShareResult>('/api/task-space/shares', {
       method: 'POST',
-      body: JSON.stringify({
-        operationId: createOperationId(),
-        ...input
-      })
+      body: JSON.stringify(input)
     });
   },
 
@@ -244,6 +238,7 @@ const navigateListeners = new Set<(target: TaskSpaceNavigateTarget) => void>();
 export function notifyTaskSpaceUpdated(
   event: TaskSpaceUpdateEvent = { reason: 'local_mutation' }
 ): void {
+  summariesMutationSeq += 1;
   summariesDirty = true;
   for (const listener of updateListeners) {
     listener(event);
@@ -281,6 +276,7 @@ export function subscribeTaskSpaceNavigate(
 let summariesCache: readonly ProjectTaskSpaceSummary[] = [];
 let summariesLoaded = false;
 let summariesDirty = false;
+let summariesMutationSeq = 0;
 let summariesInFlight: Promise<void> | null = null;
 const summarySubscribers = new Set<(items: readonly ProjectTaskSpaceSummary[]) => void>();
 
@@ -310,12 +306,15 @@ function summariesEqual(
 
 async function refreshSharedSummaries(): Promise<void> {
   if (summariesInFlight !== null) return summariesInFlight;
+  const startedSeq = summariesMutationSeq;
   const promise = (async () => {
     try {
       const raw = await taskSpaceApi.listSummaries();
       const next = Array.isArray(raw) ? raw : [];
       summariesLoaded = true;
-      summariesDirty = false;
+      if (summariesMutationSeq === startedSeq) {
+        summariesDirty = false;
+      }
       if (!summariesEqual(summariesCache, next)) {
         summariesCache = next;
         for (const subscriber of summarySubscribers) {
@@ -331,6 +330,9 @@ async function refreshSharedSummaries(): Promise<void> {
     if (summariesInFlight === promise) {
       summariesInFlight = null;
     }
+    if (summariesMutationSeq !== startedSeq && summarySubscribers.size > 0) {
+      void refreshSharedSummaries();
+    }
   });
   return promise;
 }
@@ -339,6 +341,7 @@ export function resetTaskSpaceClientCacheForTests(): void {
   summariesCache = [];
   summariesLoaded = false;
   summariesDirty = false;
+  summariesMutationSeq = 0;
   summariesInFlight = null;
 }
 
@@ -382,6 +385,7 @@ export function useProjectTaskBoard(project: string): UseProjectTaskBoardResult 
   const [error, setError] = useState<string | null>(null);
   const reqIdRef = useRef(0);
   const mountedRef = useRef(true);
+  const resolvedProjectKeyRef = useRef('');
 
   useEffect(() => {
     mountedRef.current = true;
@@ -399,6 +403,7 @@ export function useProjectTaskBoard(project: string): UseProjectTaskBoardResult 
       try {
         const next = await taskSpaceApi.getBoard(project);
         if (!mountedRef.current || reqId !== reqIdRef.current) return;
+        resolvedProjectKeyRef.current = normalizeProjectPath(next.space.projectKey);
         setBoard(next);
         setError(null);
       } catch (err) {
@@ -414,6 +419,7 @@ export function useProjectTaskBoard(project: string): UseProjectTaskBoardResult 
   );
 
   useEffect(() => {
+    resolvedProjectKeyRef.current = '';
     setBoard(null);
     void load(false);
   }, [load]);
@@ -421,11 +427,12 @@ export function useProjectTaskBoard(project: string): UseProjectTaskBoardResult 
   useEffect(() => {
     const normalized = normalizeProjectPath(project);
     return subscribeTaskSpaceUpdated((event) => {
-      if (
-        event.projectKey !== undefined &&
-        normalizeProjectPath(event.projectKey) !== normalized
-      ) {
-        return;
+      if (event.projectKey !== undefined) {
+        const eventKey = normalizeProjectPath(event.projectKey);
+        const resolvedKey = resolvedProjectKeyRef.current;
+        if (eventKey !== normalized && (resolvedKey === '' || eventKey !== resolvedKey)) {
+          return;
+        }
       }
       void load(true);
     });
