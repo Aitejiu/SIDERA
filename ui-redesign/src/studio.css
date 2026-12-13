@@ -126,33 +126,6 @@
 .runtimeTabs .tabs{border:0;gap:17px;margin-bottom:-1px}
 .runtimeTabs .tabs button{font-size:13px;padding:10px 4px}
 .runtimePage .seg button{padding:4px 10px;font-size:12px}
-.usageMetrics{display:grid;grid-template-columns:repeat(4,1fr);margin:26px 0 30px}
-.usageMetrics>div+div{border-left:1px solid var(--edge);padding-left:20px}
-.usageMetrics strong{display:block;font-size:24px;font-weight:600;line-height:1.25;margin-top:9px}
-.usageMetrics svg{width:15px;height:15px}
-.usageMetrics>div:nth-child(3) svg{color:var(--ok)}
-.usageMetrics>div:nth-child(2) svg{color:var(--accent,#465bb3)}
-.plotHeading b,.usageLists b{font-size:14px}
-.plotHeading .seg:first-of-type{margin-left:8px}
-.usageGraph{position:relative;padding:0 16px 0 55px;margin:25px 0 49px;height:158px;font-size:11px;color:var(--sub)}
-.plotAxis{position:absolute;left:0;inset-block:-8px;display:flex;flex-direction:column;justify-content:space-between}
-.plotArea{position:relative;height:100%;cursor:crosshair;touch-action:pan-y;color:var(--accent,#465bb3);border-bottom:1px solid var(--edge);border-top:1px dashed var(--edge)}
-.plotArea:before{content:'';position:absolute;top:50%;width:100%;border-top:1px dashed var(--edge)}
-.plotArea svg{position:absolute;width:100%;height:100%;inset:0;overflow:visible}
-.plotSample,.plotGuide{position:absolute;top:0;height:100%;pointer-events:none}
-.plotSample i{position:absolute;width:7px;height:7px;background:var(--paper);border:2px solid currentColor;border-radius:50%;transform:translate(-50%,-50%)}
-.plotSample span{position:absolute;white-space:nowrap;width:max-content;transform:translateX(-50%);top:calc(100% + 8px);color:var(--sub)}
-.plotGuide{border-left:1px solid currentColor}
-.plotGuide small{position:absolute;white-space:nowrap;top:6px;background:var(--ink);color:var(--paper);border-radius:5px;padding:5px 9px}
-.usageLists{display:grid;grid-template-columns:minmax(0,1.5fr) minmax(0,1fr);gap:40px}
-.usageLists section>.line:first-child{padding-bottom:12px;border-bottom:1px solid var(--edge);margin-bottom:5px}
-.usageLists section:first-child>.line>:last-child{min-width:72px;text-align:right}
-.usageLists section>button{width:100%;height:43px;padding-inline:4px}
-.usageLists section>button svg{color:var(--sub)}
-.usageRow{position:relative;height:43px;border-bottom:1px solid var(--edge)}
-.usageRow i{position:absolute;height:2px;left:0;bottom:-1px;background:var(--accent,#465bb3);opacity:.62}
-.usageRow small{display:inline;font-size:11px}
-.usageRow strong{font-size:12px}
 .modelSearch{justify-content:space-between;margin:0 0 14px}
 .modelSearch .search{width:min(70%,380px)}
 .accountPanel>.line:first-child{margin-bottom:12px}
@@ -160,19 +133,11 @@
  .runtimeTabs{gap:10px;align-items:flex-start;flex-direction:column-reverse}
  .runtimeTabs .tabs{gap:7px}
  .runtimeTabs .tabs button{font-size:12px}
- .usageLists{grid-template-columns:1fr;gap:24px}
- .usageMetrics{grid-template-columns:repeat(2,1fr);row-gap:18px;margin:20px 0}
- .usageMetrics>div:nth-child(3){border:0;padding:0}
- .usageMetrics strong{font-size:21px;margin-top:4px}
  .runtimePage .seg button{padding:3px 6px;font-size:11px}
- .plotSample .minor{display:none}
- .usageGraph{height:132px;padding-left:40px;font-size:10px}
  .runtimeTitle>.grow{min-width:190px}
  .runtimeTitle h1{font-size:18px}
  .runtimeTitle>img{width:31px;height:31px}
  .runtimeTitle{gap:9px}
- .plotHeading{gap:4px}
- .plotHeading .seg:first-of-type{margin:0}
 }
 @media(max-width:800px){
  .studio.runtimePage{padding-top:13px}
@@ -180,3 +145,78 @@
  .runtimeActions{width:100%;justify-content:flex-end}
  .runtimePage .versionBand small{font-size:11px}
 }
+
+.runtimeAll{margin-bottom:10px}
+.runtimeAll button{min-height:40px}
+.runtimeAll svg{color:var(--accent,#465bb3)}
+.runtimePage [role=alert],.updateQueue .failed svg{color:var(--bad)}
+.updateQueue:not(:empty){margin:12px 0;color:var(--sub);font-size:12px}
+.updateQueue details{padding:7px 0;border-bottom:1px solid var(--edge)}
+.updateQueue summary{cursor:pointer}
+.updateQueue svg{margin:0 7px;vertical-align:middle;color:var(--accent,#465bb3)}
+.updateQueue .succeeded svg{color:var(--ok)}
+.updateQueue pre{max-height:210px;overflow:auto;white-space:pre-wrap;background:var(--soft);padding:12px}
+.usageControls{margin:21px 0 13px;gap:15px}
+.providerPills{gap:5px}
+.providerPills button{border-radius:20px;font-size:12px;color:var(--sub);padding:4px 10px;max-width:100%}
+.providerPills button[aria-pressed=true]{color:var(--accent,#465bb3);background:color-mix(in srgb,currentColor 11%,transparent)}
+.usageMetrics{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));margin:22px 0 28px;gap:12px}
+.usageMetrics>div{border:1px solid var(--edge);border-radius:8px;padding:15px}
+.usageMetrics strong{display:block;font-size:23px;font-weight:600;line-height:1.35;margin:7px 0;white-space:nowrap}
+.usageMetrics strong span{font-size:12px;font-weight:400;color:var(--sub)}
+.usageMetrics>div:nth-child(2) strong{font-size:19px;line-height:31px}
+.usageMetrics small{display:flex;align-items:center;gap:7px;font-size:12px}
+.usageMetrics small:last-child{font-size:11px}
+.usageMetrics .unpriced{margin-top:2px;color:var(--sub)}
+.usageMetrics svg{width:15px;height:15px}
+.plotHeading h2{font-size:15px}
+.usageGraph{position:relative;display:flex;align-items:end;margin:25px 18px 41px 53px;height:180px;font-size:11px;color:var(--sub)}
+.gridLine{position:absolute;width:100%;border-top:1px dashed var(--edge);pointer-events:none}
+.gridLine span{position:absolute;right:calc(100% + 8px);transform:translateY(-50%);white-space:nowrap}
+.axisLabel{position:absolute;top:calc(100% + 9px);transform:translateX(-50%);white-space:nowrap;pointer-events:none}
+button.dayBar{position:relative;flex:1;height:100%;padding:0;justify-content:center;align-items:end;min-height:0;cursor:crosshair}
+.dayBar:is(:hover,:focus-visible){background:var(--soft)}
+.dayBar:focus-visible{outline:2px solid var(--accent,#465bb3)}
+.dayBar>span{display:flex;flex-direction:column-reverse;overflow:hidden;width:68%;max-width:62px;border-radius:3px 3px 0 0}
+.dayBar i{transition:opacity .14s}
+.dayInfo{position:absolute;top:-14px;width:min(100%,310px);padding:10px 13px;color:var(--ink);background:var(--paper);border:1px solid var(--edge);box-shadow:0 5px 22px #0002;border-radius:7px;pointer-events:none;z-index:1;font-size:12px;line-height:1.8}
+.modelLegend{gap:3px 10px}
+.modelLegend button{max-width:100%;color:var(--sub);padding:3px 5px;font-size:12px}
+.modelLegend button[aria-pressed=true]{background:var(--soft);color:var(--ink)}
+.mutedModel{opacity:.55}
+.modelLegend i,.dayInfo i{flex:none;width:9px;height:9px;border-radius:2px}
+.breakdown,.usageLists{margin-top:25px}
+.breakdown .tabs{margin:0}
+.breakRow{position:relative;display:grid;grid-template-columns:2.8fr 1fr 1fr 1fr 1.2fr;gap:7px;align-items:center;border-bottom:1px solid var(--edge);padding:11px 0;text-align:right}
+.breakRow>:first-child{text-align:left}
+.breakRow:nth-child(2){color:var(--sub);font-size:12px}
+.breakRow i{position:absolute;bottom:-1px;height:2px;background:var(--accent,#465bb3);opacity:.5}
+.usageLists section>.line{padding-bottom:12px;border-bottom:1px solid var(--edge)}
+.usageLists section>button{width:100%;height:43px;padding-inline:4px}
+@container(max-width:920px){
+ .usageMetrics{grid-template-columns:repeat(2,minmax(0,1fr))}
+}
+@container(max-width:600px){
+ .usageControls{gap:8px;justify-content:space-between}
+ .usageControls>.grow{display:none}
+ .usageControls>.line{order:1}
+ .usageControls>.seg:nth-child(2){order:2;flex-basis:100%}
+ .providerPills{gap:3px}
+ .providerPills button{padding:4px 7px;font-size:11px}
+ .usageMetrics{gap:8px;margin:16px 0 20px}
+ .usageMetrics>div{padding:10px}
+ .usageMetrics strong{font-size:18px;margin:4px 0}
+ .usageMetrics>div:nth-child(2) strong{font-size:14px;line-height:24px}
+ .usageMetrics strong span,.usageMetrics small:last-child{font-size:10px}
+ .usageGraph{height:145px;margin-left:42px;font-size:10px}
+ .modelLegend{gap:1px}
+ .modelLegend button{font-size:11px}
+ .breakdown .tabs{gap:7px;justify-content:space-between}
+ .breakdown .tabs button{font-size:12px;padding:8px 2px}
+ .breakRow{font-size:11px;grid-template-columns:1.75fr .8fr .95fr 1fr 1.3fr;gap:3px}
+ .breakRow span{white-space:nowrap}
+}
+
+.shelfBatch button.primary{width:100%;margin-bottom:10px;background:var(--soft);color:var(--ink)}
+.shelfBatch button.primary:hover{background:var(--hover)}
+.noTrend{position:absolute;inset:45% 0 auto;text-align:center;font-size:13px}

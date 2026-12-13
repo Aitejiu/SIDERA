@@ -1,10 +1,19 @@
 import {Shelf} from './Navigation'
-import {useUpdates,Updates} from './Updates'
+import {useUpdates,Updates,Receipts} from './Updates'
 import { useState } from 'react';
-import { Plus, ChevronRight, RefreshCw, KeyRound, Server, Database, Archive, Activity, Trash2, UsersRound, FolderOpen } from 'lucide-react';
+import { ChartNoAxesCombined, Plus, ChevronRight, RefreshCw, KeyRound, Server, Database, Archive, Activity, Trash2, UsersRound, FolderOpen } from 'lucide-react';
 import { Head, Save, Editor, Assign, useForm } from './Studio';
 import { api, run, notice, by, matches, Avatar, Icon, Pick, Clip, Tabs, SearchBox, Modal, Empty, useApp, useGet } from './core';
-import {UsageTrend,compact} from './UsageTrend'
+import {UsageTrend} from './UsageTrend'
+import semver from 'semver'
+
+function selectVisibleBrandInstallations(installs,pref,bound,selected){
+ const version=r=>semver.valid(r.version,true)||semver.coerce(r.version)?.version||'0.0.0'
+ const latest=installs.reduce((a,b)=>semver.gt(version(b),version(a))?b:a)
+ return installs.filter(r=>r===latest||r.runtimeId===pref||bound.has(r.runtimeId)||r.runtimeId===selected)
+   .sort((a,b)=>semver.rcompare(version(a),version(b)))
+}
+
 export function Runtime() {
   const {
       rt,roles,configs,
@@ -17,26 +26,25 @@ export function Runtime() {
     } = useApp(),
     [q, Q] = useState(''),
     [filter, F] = useState('全部版本');
-  const updates=useUpdates(rt)
   const kinds = [...new Set<string>(rt.map(r => r.kind))],
-    cur = by(rt, 'runtimeId', key) ||by(rt,'runtimeId',prefs[rt[0]?.kind])||rt[0],
-    kind = cur?.kind;
-  const versions = k => rt.filter(r => r.kind === k),
-    preferred = k => by(rt, 'runtimeId', prefs[k]) || versions(k)[0];
+    cur = by(rt, 'runtimeId', key),
+    kind = cur?.kind||'all'
+  const bindings=new Map(configs.filter(c=>!c.archived).map(c=>[c.runtimeConfigId,c.runtimeId]))
+  const activeRoles=roles.filter(role=>!role.archived)
+  const bound=new Set(activeRoles.map(role=>bindings.get(role.runtimeConfigId)))
+  const visible=kinds.flatMap(k=>selectVisibleBrandInstallations(rt.filter(r=>r.kind===k),prefs[k],bound,key))
+  const versions = k => visible.filter(r => r.kind === k),
+    preferred = k => by(visible, 'runtimeId', prefs[k]) || versions(k)[0]
+  const updates=useUpdates(visible)
   const [tab, T] = useState(0),
-    [days, D] = useState(0),
     [mq, M] = useState(''),
     [tick, U] = useState(0);
   const id = cur?.runtimeId,
     p = 'runtimes/' + id;
   const {
-    data: u,
-    error
-  } = useGet(cur && tab === 0 ? 'runtimes/kinds/' + kind + '/usage?days=' + [7, 30, 90][days] : undefined, tick);
-  const {
     data: auth,error:authError
   } = useGet(cur && tab > 0 ? p + '/auth-status' : undefined, tick);
-  const users=k=>roles.filter(role=>!role.archived&&versions(k).some(r=>r.runtimeId===by(configs,'runtimeConfigId',role.runtimeConfigId)?.runtimeId))
+  const users=k=>activeRoles.filter(role=>versions(k).some(r=>r.runtimeId===bindings.get(role.runtimeConfigId)))
   const src=r=>r.brand.icons?.[dark?'dark':'light']||r.brand.icon
   const register=()=>pop(<Register/>)
   const sync=()=>run(async()=>{await api('runtimes/sync',{});await refresh();notice('已同步本机运行时')})
@@ -44,17 +52,29 @@ export function Runtime() {
   const linked=users(kind)
   const models=auth?.models?.filter(m=>matches(mq,m.displayName,m.providerId,m.modelId))||[]
   return <><Shelf title="运行时" action={<><Icon i={RefreshCw} label="同步本机运行时" doIt={sync}/><Icon i={Plus} label="登记运行时" doIt={register}/></>}>
+  <div className="line shelfItem runtimeAll"><button className="grow" aria-pressed={!cur} onClick={()=>go('runtimes')}><ChartNoAxesCombined/><b>全部运行时汇总</b></button></div>
+  {cur&&updates.count>0&&<div className="shelfBatch">{updates.batch}</div>}
   <SearchBox q={q} set={Q} hint="搜索运行时"/>
-  <div className="line shelfFilter"><Pick options={['全部版本','多版本','单版本']} value={filter} on={F}/><small>{updates.count?updates.count+' 个可更新':rt.length+' 个安装'}</small></div>
+  <div className="line shelfFilter"><Pick options={['全部版本','多版本','单版本']} value={filter} on={F}/><small>{updates.count?updates.count+' 个可更新':visible.length+' 个安装'}</small></div>
   <div className="scroll grow shelfList">{!options.length&&<Empty>没有匹配的运行时</Empty>}{options.map(k=>{
    const x=preferred(k)
+   const installs=versions(k)
+   const pending=installs.some(r=>updates.busy(r.runtimeId))
+   const status=pending?updates.jobs.some(j=>j.kind===k&&j.status==='running')?'正在更新…':'排队中…':
+    installs.some(r=>updates.item(r.runtimeId)?.updateAvailable)?'可更新':''
    return <div className="line shelfItem runtimeItem" key={k}>
    <button className="grow" aria-pressed={kind===k} onClick={()=>go('runtimes/'+x.runtimeId)}>
    <img src={src(x)}/><span className="grow cut"><b>{x.brand.name}</b><small className="cut">{x.version}{versions(k).length>1?' · '+versions(k).length+' 个版本':''}</small></span>
-   {versions(k).some(r=>updates.item(r.runtimeId)?.updateAvailable)&&<span className="brandUpdate">可更新</span>}</button></div>
+   {status&&<span className="brandUpdate">{status}</span>}</button></div>
   })}</div></Shelf>
   <main className="studio scroll runtimePage">
-  {!cur?<Head title="运行时"><button className="primary" onClick={register}><Plus/>登记运行时</button></Head>:<>
+  {!cur?<><header className="runtimeTitle line wrap"><h1 className="grow">全部运行时汇总</h1>
+   <div className="line runtimeActions">{updates.button}{updates.batch}</div>
+  </header>
+  {updates.failed&&<p role="alert">版本检查失败，请重新检查更新</p>}
+  {updates.errors.batch&&<p role="alert">{updates.errors.batch}</p>}
+  <Receipts jobs={updates.jobs}/>
+  <UsageTrend kind="all"/></>:<>
   <header className="runtimeTitle line wrap">
    <img src={src(cur)} alt=""/>
    <div className="grow">
@@ -70,19 +90,12 @@ export function Runtime() {
    </div>
    <div className="line runtimeActions">{updates.button}<button className="primary" onClick={()=>pop(<Editor preset={{runtimeId:id}}/>)}><Plus/>新建智能体</button></div>
   </header>
-  <Updates info={updates.item(id)} failed={updates.failed}/>
+  <Updates updates={updates} id={id}/>
   <div className="runtimeTabs line wrap"><Tabs bar value={tab} on={T} items={['用量概览','账号与认证','模型能力','环境诊断']}/>
-  {tab===0&&<div className="line"><Tabs value={days} on={D} items={['7 天','30 天','90 天']}/><Icon label="刷新用量" i={RefreshCw} doIt={()=>U(tick+1)}/></div>}</div>
+  </div>
   {tab===0&&<>
-    {u?<UsageTrend usage={u}/>:<Empty>{error?.message||'正在读取本机用量…'}</Empty>}
+    <UsageTrend kind={kind}/>
     <div className="usageLists">
-    <section><div className="line"><b className="grow">模型用量</b><small>执行次数</small><small>Token</small></div>
-    {u?.byModel.map((m,i)=><div className="line usageRow" key={i}>
-      <div className="grow cut" title={m.modelId}>{m.modelId} <small>{m.variant}</small></div>
-      <small>{m.executions}</small><strong>{compact(m.totalTokens)}</strong>
-      <i style={{width:100*m.totalTokens/Math.max(u.totals.totalTokens,1)+'%'}}/>
-    </div>)}
-    {u&&!u.byModel.length&&<small>暂无模型用量</small>}</section>
     <section><div className="line"><b>关联智能体</b><small>{linked.length}</small></div>
     {linked.map(r=><button key={r.roleId} onClick={()=>go('roles/'+r.roleId)}><Avatar role={r}/><span className="grow cut">{r.name}</span><ChevronRight/></button>)}
     {!linked.length&&<button onClick={()=>pop(<Editor preset={{runtimeId:id}}/>)}><Plus/>使用此 CLI 新建智能体</button>}</section>

@@ -275,3 +275,8 @@ export const modes = (rt: any) => Object.entries(permissions).map(([id, label]) 
   label,
   disabled: !rt?.capabilities?.permissionModes?.constraints?.supportedModes?.includes(id)
 }));
+
+let runtimeStream:EventSource|undefined
+export function runtimeEvents(){
+  return runtimeStream??=new EventSource('/api/ui-events')
+}
