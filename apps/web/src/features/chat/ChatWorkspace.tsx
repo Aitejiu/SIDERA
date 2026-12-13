@@ -49,9 +49,18 @@ import {
 import {
   ConversationShareMessageBlock,
   ShareConversationModal,
+  composeStagedShareOutgoingText,
+  getStagedShareDraft,
   parseConversationShareMessage,
+  setStagedShareDraft,
   type TaskShareMode
 } from '../task-space/index.js';
+import {
+  extractStagedShareDraftFromMessage,
+  formatShareHistoryEntry,
+  formatShareMessageForMarkdownExport,
+  formatShareSidebarFirstMessage
+} from '../task-space/shareEnvelope.js';
 import { isComposingKey } from '../../shared/ui/imeGuard.js';
 import {
   hasOpenOverlay,
@@ -3876,7 +3885,14 @@ function ChatWorkspaceSession({
       for (const entry of shellExport.beforeInput.get(turn.input.inputId) ?? []) {
         pushShellCommand(entry);
       }
-      lines.push(`## 第 ${index + 1} 轮`, '', '### 用户', '', turn.input.text.trim(), '');
+      lines.push(
+        `## 第 ${index + 1} 轮`,
+        '',
+        '### 用户',
+        '',
+        formatShareMessageForMarkdownExport(turn.input.text),
+        ''
+      );
       const refs = turn.input.projectRefs ?? [];
       if (refs.length > 0) {
         lines.push('引用文件：');
@@ -4002,9 +4018,11 @@ function ChatWorkspaceSession({
       .sort((left, right) => left.queueOrder - right.queueOrder);
     const deduped: string[] = [];
     for (const input of messages) {
+      const historyEntry = formatShareHistoryEntry(input.text);
+      if (historyEntry === null) continue;
       const previous = deduped.at(-1);
-      if (previous === input.text) continue;
-      deduped.push(input.text);
+      if (previous === historyEntry) continue;
+      deduped.push(historyEntry);
     }
     return deduped.slice(-50);
   }, [data.inputs]);
@@ -6081,12 +6099,17 @@ function ChatWorkspaceSession({
     }
     const focusOwner = currentFocusOwner();
     const persisted = loadChatDraft(chat.chatId);
-    const expectedText = composeQuotedText(
+    const expectedBaseText = composeQuotedText(
       persisted.quotedText,
       composeTextWithPastedBlocks(persisted.text, persisted.pastedBlocks ?? [])
     );
+    const stagedShare = getStagedShareDraft(chat.chatId);
+    const expectedText =
+      stagedShare !== null
+        ? composeStagedShareOutgoingText(stagedShare.stagedEnvelopeMarkdown, expectedBaseText)
+        : expectedBaseText;
     if (
-      expectedText !== text ||
+      (expectedText !== text && expectedBaseText !== text) ||
       !sameProjectRefs(persisted.projectRefs, refs)
     ) {
       setSendError('草稿已变化；请重新选择“作为普通消息发送”。');
@@ -7765,8 +7788,15 @@ function ChatWorkspaceSession({
   };
 
   const editAndResend = (input: ChatInput) => {
-    const parsed = parseFormattedSkillMessage(input.text);
-    updateDraft(parsed === null ? input.text : parsed.body);
+    const parsedSkill = parseFormattedSkillMessage(input.text);
+    const body = parsedSkill === null ? input.text : parsedSkill.body;
+    const extractedShare = extractStagedShareDraftFromMessage(body, chat.chatId);
+    if (extractedShare !== null) {
+      setStagedShareDraft(extractedShare.draft);
+      updateDraft(extractedShare.trailingNote);
+    } else {
+      updateDraft(body);
+    }
     updateProjectRefs(
       (input.projectRefs ?? []).map((ref) => ({
         relativePath: ref.relativePath,
@@ -7775,7 +7805,7 @@ function ChatWorkspaceSession({
           : { lineStart: ref.lineStart, lineEnd: ref.lineEnd })
       }))
     );
-    updateActiveSkill(parsed === null ? null : parsed.skillName);
+    updateActiveSkill(parsedSkill === null ? null : parsedSkill.skillName);
     window.requestAnimationFrame(() => composerTextareaRef.current?.focus());
   };
 
@@ -7791,7 +7821,10 @@ function ChatWorkspaceSession({
     const summary = timeline.turns
       .slice(0, turnIndex + 1)
       .map((turn, index) => {
-        const user = turn.input.text.replace(/\s+/g, ' ').trim().slice(0, 180);
+        const user = formatShareSidebarFirstMessage(turn.input.text)
+          .replace(/\s+/g, ' ')
+          .trim()
+          .slice(0, 180);
         const assistant = turn.assistant?.text.replace(/\s+/g, ' ').trim().slice(0, 320);
         return `第 ${index + 1} 轮用户：${user}${assistant ? `\n助手：${assistant}` : ''}`;
       })

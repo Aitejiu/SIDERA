@@ -1636,6 +1636,10 @@
   gap: 8px;
 }
 
+.studio-context-menu {
+  max-height: min(calc(100vh - 24px), 520px);
+}
+
 /* ---- Empty / Loading States ---- */
 .ts-state-box {
   display: flex;

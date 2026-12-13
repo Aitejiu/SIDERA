@@ -40,6 +40,8 @@ export interface StudioContextMenuProps {
 }
 
 const VIEWPORT_MARGIN = 8;
+const VERTICAL_VIEWPORT_PADDING = 24;
+const MAX_MENU_HEIGHT = 520;
 const DEFAULT_MENU_WIDTH = 224;
 const LONG_PRESS_MS = 500;
 const LONG_PRESS_MOVE_TOLERANCE_PX = 10;
@@ -212,10 +214,16 @@ export function StudioContextMenu({
     if (!isVisible || anchor === null) return;
     const viewportW = typeof window !== 'undefined' && window.innerWidth > 0 ? window.innerWidth : 1280;
     const viewportH = typeof window !== 'undefined' && window.innerHeight > 0 ? window.innerHeight : 800;
+    const maxAllowedHeight = Math.min(MAX_MENU_HEIGHT, Math.max(120, viewportH - VERTICAL_VIEWPORT_PADDING));
     const measured = menuRef.current?.getBoundingClientRect();
     const width = measured && measured.width > 0 ? measured.width : minWidth;
-    const estimatedHeight = Math.min(380, 16 + items.length * 32);
-    const height = measured && measured.height > 0 ? measured.height : estimatedHeight;
+    const dividerCount = items.reduce(
+      (count, item, idx) => (item.dividerBefore === true && idx > 0 ? count + 1 : count),
+      0
+    );
+    const estimatedHeight = Math.min(maxAllowedHeight, 12 + items.length * 30 + dividerCount * 9);
+    const height =
+      measured && measured.height > 0 ? Math.min(measured.height, maxAllowedHeight) : estimatedHeight;
 
     let left = anchor.x;
     let top = anchor.y;
@@ -236,7 +244,7 @@ export function StudioContextMenu({
       top = VIEWPORT_MARGIN;
     }
     setCoords({ left: Math.round(left), top: Math.round(top) });
-  }, [anchor, isVisible, items.length, minWidth]);
+  }, [anchor, isVisible, items, minWidth]);
 
   // Focus active item on open so screen readers and keyboard users land inside the menu
   useEffect(() => {
@@ -244,7 +252,9 @@ export function StudioContextMenu({
     const frame = window.requestAnimationFrame(() => {
       const idx = activeIndexRef.current;
       if (idx >= 0) {
-        itemRefs.current[idx]?.focus({ preventScroll: true });
+        const el = itemRefs.current[idx];
+        el?.focus({ preventScroll: true });
+        el?.scrollIntoView?.({ block: 'nearest' });
       } else {
         menuRef.current?.focus({ preventScroll: true });
       }
@@ -261,6 +271,12 @@ export function StudioContextMenu({
     const enabledIndexes = () =>
       itemsRef.current.flatMap((item, index) => (item.disabled === true ? [] : [index]));
 
+    const focusItem = (index: number) => {
+      const el = itemRefs.current[index];
+      el?.focus({ preventScroll: true });
+      el?.scrollIntoView?.({ block: 'nearest' });
+    };
+
     const move = (direction: 1 | -1) => {
       const indexes = enabledIndexes();
       if (indexes.length === 0) return;
@@ -271,7 +287,7 @@ export function StudioContextMenu({
           ? indexes[direction === 1 ? 0 : indexes.length - 1]!
           : indexes[(pos + direction + indexes.length) % indexes.length]!;
       setActiveIndex(nextIndex);
-      itemRefs.current[nextIndex]?.focus({ preventScroll: true });
+      focusItem(nextIndex);
     };
 
     const handlePointerDown = (event: PointerEvent) => {
@@ -316,7 +332,7 @@ export function StudioContextMenu({
         const indexes = enabledIndexes();
         if (indexes.length > 0) {
           setActiveIndex(indexes[0]!);
-          itemRefs.current[indexes[0]!]?.focus({ preventScroll: true });
+          focusItem(indexes[0]!);
         }
         return;
       }
@@ -327,7 +343,7 @@ export function StudioContextMenu({
         if (indexes.length > 0) {
           const last = indexes[indexes.length - 1]!;
           setActiveIndex(last);
-          itemRefs.current[last]?.focus({ preventScroll: true });
+          focusItem(last);
         }
         return;
       }
@@ -369,6 +385,7 @@ export function StudioContextMenu({
         left: coords.left,
         top: coords.top,
         minWidth,
+        maxHeight: `min(calc(100vh - ${VERTICAL_VIEWPORT_PADDING}px), ${MAX_MENU_HEIGHT}px)`,
         background: 'var(--surface-raised)',
         borderColor: 'var(--control-border)',
         boxShadow: 'var(--shadow-menu)'

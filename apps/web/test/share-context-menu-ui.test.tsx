@@ -31,6 +31,7 @@ import {
   parseConversationShareMessage,
   resetStagedShareDraftsForTests,
   resetTaskSpaceClientCacheForTests,
+  setStagedShareDraft,
   type ProjectTaskBoardResponse,
   type TaskItemView,
   type TaskShare
@@ -967,6 +968,421 @@ describe('SHARE-CONTEXT-M1 All 5 Right-Click Context Menu Surfaces', () => {
     expect(within(skillMenu).getByRole('menuitem', { name: '挂载到智能体…' })).toBeVisible();
     await user.click(within(skillMenu).getByRole('menuitem', { name: '查看 / 编辑详情' }));
     expect(onOpenSkill).toHaveBeenCalledWith(skill.resourceId);
+  });
+});
+
+describe('SHARE-CONTEXT-M1 R2 Regression Closures (QA-SHARECTX-R1-01/02 & SCM1-R1-01)', () => {
+  it('QA-SHARECTX-R1-01: relaxes StudioContextMenu maxHeight to 520px/viewport cap, flips bottom-edge tall menus accurately, and scrolls focused items into view on keyboard navigation', async () => {
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 1440 });
+    Object.defineProperty(window, 'innerHeight', { configurable: true, value: 900 });
+
+    const scrollSpy = vi.fn();
+    const originalScrollIntoView = HTMLElement.prototype.scrollIntoView;
+    HTMLElement.prototype.scrollIntoView = scrollSpy;
+    try {
+      const runningDirChat = makeChat({
+        chatId: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc',
+        title: '带目录运行中会话',
+        directory: '/repos/sidera',
+        currentExecutionState: 'running'
+      });
+
+      render(
+        <WorkbenchSidebar
+          active="chats"
+          chats={[runningDirChat]}
+          roles={[MANAGER_ROLE]}
+          workspaceByChatId={{
+            [runningDirChat.chatId]: {
+              chatId: runningDirChat.chatId,
+              directory: '/repos/sidera',
+              directoryName: 'sidera',
+              status: 'ready',
+              projectContextAuthorized: true,
+              isGitRepo: true,
+              git: {
+                repoRoot: '/repos/sidera',
+                worktreeRoot: '/repos/sidera',
+                isWorktree: false,
+                branch: 'feat/share-and-context-menu',
+                detached: false,
+                headShortSha: '6ed866e',
+                ahead: 0,
+                behind: 0,
+                statusAvailable: true,
+                dirtySummary: {
+                  total: 0,
+                  modified: 0,
+                  added: 0,
+                  deleted: 0,
+                  renamed: 0,
+                  untracked: 0,
+                  conflicted: 0
+                },
+                changedFiles: [],
+                changedFilesTruncated: false
+              }
+            }
+          }}
+          onOpenChats={vi.fn()}
+          onOpenRoles={vi.fn()}
+          onOpenSkills={vi.fn()}
+          onOpenRuntimes={vi.fn()}
+          onOpenConnections={vi.fn()}
+          onRenameChat={vi.fn()}
+          onUpdateChatMetadata={vi.fn()}
+          onSummarizeChatTitle={vi.fn()}
+          onPinChat={vi.fn()}
+          onMarkUnread={vi.fn()}
+          onNewChatInProject={vi.fn()}
+          onStopChat={vi.fn()}
+          onArchiveChat={vi.fn()}
+        />
+      );
+
+      const chatBtn = screen.getByRole('button', { name: /带目录运行中会话/ });
+      fireEvent.contextMenu(chatBtn, { clientX: 160, clientY: 860 });
+      const menu = await screen.findByRole('menu', { name: '带目录运行中会话 的会话操作' });
+      const items = within(menu).getAllByRole('menuitem');
+      expect(items.length).toBeGreaterThanOrEqual(12);
+      expect(items[0]).toHaveTextContent('分享到其他对话…');
+      expect(items[items.length - 1]).toHaveTextContent('归档');
+      expect(menu.style.maxHeight).toMatch(/min\(.*100vh.*520px\)/);
+      // Upward flip from y=860 must place top well above 480 so the full 13-item menu (~420px+) fits inside 900px viewport
+      expect(parseFloat(menu.style.top)).toBeLessThanOrEqual(900 - 410);
+
+      // Keyboard navigation must scroll focused item into view
+      scrollSpy.mockClear();
+      fireEvent.keyDown(document, { key: 'End' });
+      fireEvent.keyDown(document, { key: 'ArrowUp' });
+      fireEvent.keyDown(document, { key: 'Home' });
+      fireEvent.keyDown(document, { key: 'ArrowDown' });
+      expect(scrollSpy).toHaveBeenCalledWith({ block: 'nearest' });
+      expect(scrollSpy.mock.calls.length).toBeGreaterThanOrEqual(4);
+    } finally {
+      HTMLElement.prototype.scrollIntoView = originalScrollIntoView;
+    }
+  });
+
+  it('QA-SHARECTX-R1-02: prevents raw <sidera_conversation_share> XML/UUID/CLI leakage in editAndResend, ArrowUp sentHistory, unnamed sidebar titles, and Markdown export', async () => {
+    const user = userEvent.setup();
+    const targetChat = makeChat({
+      chatId: 'dddddddd-dddd-4ddd-8ddd-dddddddddddd',
+      title: '目标复核对话'
+    });
+    const shareOnlyEnvelope = [
+      '<sidera_conversation_share id="shr_only1111" source_chat="aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" source_title="纯分享来源" mode="summary_and_index" turns="2" searchable="true" sender="human">',
+      '只含摘要无附言的分享内容。',
+      '',
+      'On-demand history search authorized for this snapshot:',
+      '- `sidera task search-shared shr_only1111 --query "<keywords>"`',
+      '</sidera_conversation_share>'
+    ].join('\n');
+    const shareWithNoteEnvelope = [
+      '<sidera_conversation_share id="shr_edit2222" source_chat="aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" source_title="架构评审记录" mode="summary_and_index" turns="3" searchable="true" sender="human">',
+      '已确认私聊围栏必须坚持 null !== null。',
+      '',
+      'On-demand history search authorized for this snapshot:',
+      '- `sidera task search-shared shr_edit2222 --query "<keywords>"`',
+      '</sidera_conversation_share>',
+      '',
+      '请重点检查鉴权边界'
+    ].join('\n');
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes('/api/executions/')) {
+        return jsonResponse(
+          { ok: false, error: { code: 'not_found', message: 'not found' } },
+          404
+        );
+      }
+      if (url.includes(`/api/chats/${targetChat.chatId}/inputs`)) {
+        return jsonResponse({
+          ok: true,
+          data: [
+            {
+              inputId: 'inp-share-1',
+              chatId: targetChat.chatId,
+              kind: 'message',
+              text: shareOnlyEnvelope,
+              status: 'succeeded',
+              queueOrder: 1,
+              executionId: 'exec-share-1',
+              createdAt: NOW,
+              updatedAt: NOW
+            },
+            {
+              inputId: 'inp-share-2',
+              chatId: targetChat.chatId,
+              kind: 'message',
+              text: shareWithNoteEnvelope,
+              status: 'succeeded',
+              queueOrder: 2,
+              executionId: 'exec-share-2',
+              createdAt: NOW,
+              updatedAt: NOW
+            }
+          ]
+        });
+      }
+      if (url.includes(`/api/chats/${targetChat.chatId}/records`)) {
+        return jsonResponse({
+          ok: true,
+          data: {
+            records: [
+              {
+                sequence: 1,
+                kind: 'reply.delta',
+                chatId: targetChat.chatId,
+                inputId: 'inp-share-1',
+                executionId: 'exec-share-1',
+                createdAt: NOW,
+                data: { delta: '收到第一份分享。' }
+              },
+              {
+                sequence: 2,
+                kind: 'terminal',
+                chatId: targetChat.chatId,
+                inputId: 'inp-share-1',
+                executionId: 'exec-share-1',
+                createdAt: NOW,
+                data: { outcome: 'succeeded', text: '收到第一份分享。' }
+              },
+              {
+                sequence: 3,
+                kind: 'reply.delta',
+                chatId: targetChat.chatId,
+                inputId: 'inp-share-2',
+                executionId: 'exec-share-2',
+                createdAt: NOW,
+                data: { delta: '已核对鉴权边界。' }
+              },
+              {
+                sequence: 4,
+                kind: 'terminal',
+                chatId: targetChat.chatId,
+                inputId: 'inp-share-2',
+                executionId: 'exec-share-2',
+                createdAt: NOW,
+                data: { outcome: 'succeeded', text: '已核对鉴权边界。' }
+              }
+            ],
+            hasMore: false,
+            nextSequence: 4
+          }
+        });
+      }
+      if (url.includes(`/api/chats/${targetChat.chatId}/workspace/summary`)) {
+        return jsonResponse({
+          ok: true,
+          data: {
+            chatId: targetChat.chatId,
+            directory: targetChat.directory,
+            directoryName: 'sidera',
+            status: 'ready',
+            projectContextAuthorized: true,
+            isGitRepo: false,
+            git: null
+          }
+        });
+      }
+      if (url.endsWith(`/api/chats/${targetChat.chatId}`)) {
+        return jsonResponse({ ok: true, data: targetChat });
+      }
+      return jsonResponse({ ok: true, data: [] });
+    });
+
+    const workspaceView = render(
+      <ChatWorkspace
+        chat={targetChat}
+        role={MANAGER_ROLE}
+        roles={[MANAGER_ROLE, CODER_ROLE]}
+        configs={[CONFIG]}
+        chats={[targetChat]}
+        onChatChanged={vi.fn()}
+        onArchive={vi.fn(async () => {})}
+      />
+    );
+
+    await screen.findByText('已核对鉴权边界。');
+
+    // (b) ArrowUp on empty composer recalls ONLY the clean trailing note and skips the share-only turn
+    const composer = screen.getByRole('textbox') as HTMLTextAreaElement;
+    composer.focus();
+    fireEvent.keyDown(composer, { key: 'ArrowUp' });
+    expect(composer.value).toBe('请重点检查鉴权边界');
+    fireEvent.keyDown(composer, { key: 'ArrowUp' });
+    expect(composer.value).toBe('请重点检查鉴权边界');
+    expect(composer.value).not.toContain('<sidera_conversation_share');
+    expect(composer.value).not.toContain('shr_');
+    expect(composer.value).not.toContain('sidera task search-shared');
+    await user.clear(composer);
+
+    // (a) Clicking "编辑并重发" on shared turn restores StagedShareDraftSlot and populates ONLY clean trailingNote
+    const editButtons = screen.getAllByRole('button', { name: '编辑并重发' });
+    expect(editButtons).toHaveLength(2);
+    await user.click(editButtons[1]!);
+    expect(screen.getByRole('group', { name: '待发送对话分享：架构评审记录' })).toBeVisible();
+    expect(composer.value).toBe('请重点检查鉴权边界');
+    expect(composer.value).not.toContain('<sidera_conversation_share');
+    expect(composer.value).not.toContain('shr_edit2222');
+    expect(composer.value).not.toContain('aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa');
+
+    // Clicking "编辑并重发" on pure share turn (no note) restores StagedShareDraftSlot and leaves textarea empty
+    await user.click(editButtons[0]!);
+    expect(screen.getByRole('group', { name: '待发送对话分享：纯分享来源' })).toBeVisible();
+    expect(composer.value).toBe('');
+
+    // (d) Exporting conversation Markdown outputs human-readable blockquote with ZERO raw XML/UUID/CLI
+    let exportedBlob: Blob | null = null;
+    const origCreateObjectURL = URL.createObjectURL;
+    const origRevokeObjectURL = URL.revokeObjectURL;
+    URL.createObjectURL = vi.fn((blob: Blob | MediaSource) => {
+      exportedBlob = blob as Blob;
+      return 'blob:mock-export';
+    });
+    URL.revokeObjectURL = vi.fn();
+    try {
+      await user.click(screen.getByRole('button', { name: '聊天菜单' }));
+      await user.click(await screen.findByRole('menuitem', { name: '导出对话为 Markdown' }));
+    } finally {
+      URL.createObjectURL = origCreateObjectURL;
+      URL.revokeObjectURL = origRevokeObjectURL;
+    }
+    expect(exportedBlob).not.toBeNull();
+    const exportedText = await new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result ?? ''));
+      reader.onerror = () => reject(reader.error ?? new Error('read failed'));
+      reader.readAsText(exportedBlob!);
+    });
+    expect(exportedText).toContain('> **对话分享：架构评审记录**（智能总结 · 可检索）');
+    expect(exportedText).toContain('已确认私聊围栏必须坚持 null !== null。');
+    expect(exportedText).toContain('请重点检查鉴权边界');
+    expect(exportedText).not.toContain('<sidera_conversation_share');
+    expect(exportedText).not.toContain('shr_edit2222');
+    expect(exportedText).not.toContain('shr_only1111');
+    expect(exportedText).not.toContain('aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa');
+    expect(exportedText).not.toContain('sidera task search-shared');
+    workspaceView.unmount();
+
+    // (c) Unnamed default-title chats in WorkbenchSidebar derive clean human titles from share messages
+    const unnamedPure = makeChat({
+      chatId: 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeee1',
+      title: '新对话'
+    });
+    const unnamedWithNote = makeChat({
+      chatId: 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeee2',
+      title: '新对话'
+    });
+    const sidebarView = render(
+      <WorkbenchSidebar
+        active="chats"
+        chats={[unnamedPure, unnamedWithNote]}
+        roles={[MANAGER_ROLE]}
+        firstMessageByChatId={{
+          [unnamedPure.chatId]: shareOnlyEnvelope,
+          [unnamedWithNote.chatId]: shareWithNoteEnvelope
+        }}
+        onOpenChats={vi.fn()}
+        onOpenRoles={vi.fn()}
+        onOpenSkills={vi.fn()}
+        onOpenRuntimes={vi.fn()}
+        onOpenConnections={vi.fn()}
+      />
+    );
+    expect(screen.getByText('分享：纯分享来源')).toBeVisible();
+    expect(screen.getByText('请重点检查鉴权边界')).toBeVisible();
+    expect(sidebarView.container.textContent).not.toContain('<sidera_conversation_share');
+    expect(sidebarView.container.textContent).not.toContain('shr_only1111');
+    expect(sidebarView.container.textContent).not.toContain('shr_edit2222');
+  });
+
+  it('SCM1-R1-01: allows sending unknown single-line /slash text via 作为普通消息发送 while a staged share draft is attached', async () => {
+    const user = userEvent.setup();
+    const chat = makeChat({
+      chatId: 'ffffffff-ffff-4fff-8fff-fffffffffff9',
+      title: '普通斜杠消息测试'
+    });
+    const envelope =
+      '<sidera_conversation_share id="shr_ord123" source_chat="aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" source_title="接口排查" mode="summary_and_index" turns="1" searchable="false" sender="human">\n接口摘要\n</sidera_conversation_share>';
+
+    setStagedShareDraft({
+      shareId: 'shr_ord123',
+      targetChatId: chat.chatId,
+      sourceChatId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+      sourceTitle: '接口排查',
+      title: '接口排查',
+      mode: 'summary_and_index',
+      turnCount: 1,
+      searchable: false,
+      stagedEnvelopeMarkdown: envelope,
+      summaryPreview: '接口摘要',
+      stagedAt: NOW
+    });
+
+    const submittedTexts: string[] = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (url.includes(`/api/chats/${chat.chatId}/inputs`) && method === 'POST') {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { text?: string };
+        if (typeof body.text === 'string') submittedTexts.push(body.text);
+        return jsonResponse(
+          {
+            ok: true,
+            data: {
+              chat,
+              input: {
+                inputId: 'inp-ord-1',
+                chatId: chat.chatId,
+                kind: 'message',
+                text: body.text ?? '',
+                status: 'pending',
+                queueOrder: 1,
+                createdAt: NOW,
+                updatedAt: NOW
+              },
+              receipt: 'accepted'
+            }
+          },
+          201
+        );
+      }
+      if (url.includes(`/api/chats/${chat.chatId}/inputs`)) {
+        return jsonResponse({ ok: true, data: [] });
+      }
+      if (url.includes(`/api/chats/${chat.chatId}/records`)) {
+        return jsonResponse({ ok: true, data: { records: [], hasMore: false, nextSequence: 0 } });
+      }
+      if (url.endsWith(`/api/chats/${chat.chatId}`)) {
+        return jsonResponse({ ok: true, data: chat });
+      }
+      return jsonResponse({ ok: true, data: [] });
+    });
+
+    render(
+      <ChatWorkspace
+        chat={chat}
+        role={MANAGER_ROLE}
+        roles={[MANAGER_ROLE]}
+        configs={[CONFIG]}
+        chats={[chat]}
+        onChatChanged={vi.fn()}
+        onArchive={vi.fn(async () => {})}
+      />
+    );
+
+    expect(await screen.findByRole('group', { name: '待发送对话分享：接口排查' })).toBeVisible();
+    const composer = screen.getByRole('textbox');
+    await user.type(composer, '/unknowncmd 帮我看看这个路由');
+    await user.click(await screen.findByRole('button', { name: '作为普通消息发送' }));
+
+    await waitFor(() => expect(submittedTexts).toHaveLength(1));
+    expect(submittedTexts[0]).toBe(`${envelope}\n\n/unknowncmd 帮我看看这个路由`);
+    expect(screen.queryByText(/草稿已变化/)).toBeNull();
+    expect(screen.queryByRole('group', { name: '待发送对话分享：接口排查' })).toBeNull();
   });
 });
 

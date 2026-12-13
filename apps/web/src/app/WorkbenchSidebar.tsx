@@ -93,6 +93,7 @@ import {
   ShareConversationModal,
   dispatchTaskSpaceNavigate
 } from '../features/task-space/index.js';
+import { formatShareSidebarFirstMessage } from '../features/task-space/shareEnvelope.js';
 
 export interface WorkbenchSidebarProps {
   readonly active: SidebarSection;
@@ -726,7 +727,7 @@ export function WorkbenchSidebar({
   const activeRoles = useMemo(() => roles.filter((role) => !role.archived), [roles]);
   const firstMessageFor = (chat: ChatSummary): string | undefined => {
     const first = firstMessageByChatId[chat.chatId];
-    if (first !== undefined) return first;
+    if (first !== undefined) return formatShareSidebarFirstMessage(first);
     return emptyFirstMessageByChatId[chat.chatId] === chat.revision ? '' : undefined;
   };
   const activeRoleIdSet = useMemo(
