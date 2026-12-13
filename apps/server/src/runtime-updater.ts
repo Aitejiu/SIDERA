@@ -899,26 +899,62 @@ function compareVersionsForUpdate(
 }
 
 function isVersionedInstallPath(executablePath: string): boolean {
-  const slash = toSlash(executablePath);
-  return (
-    /\/versions\/[^/]+(?:\/|$)/i.test(slash) ||
-    /\/(?:cellar|caskroom)\/[^/]+\/[^/]+(?:\/|$)/i.test(slash)
-  );
+  return versionedOriginFamily(executablePath) !== null;
 }
 
-function versionedOriginFamily(executablePath: string): string | null {
-  const slash = toSlash(executablePath);
-  const versionsMatch = /^(.*\/versions)\/[^/]+(?:\/.*)?$/i.exec(slash);
-  if (versionsMatch?.[1]) {
+function matchVersionedOriginFamily(slashPath: string): string | null {
+  const versionsMatch = /^(.*\/versions)\/([^/]+)(?:\/.*)?$/i.exec(slashPath);
+  if (versionsMatch?.[1] && versionsMatch[2]?.toLowerCase() !== 'node') {
     const normalizedParent = toSlash(safeRealPath(versionsMatch[1]));
     return `versions:${normalizedParent.toLowerCase()}`;
   }
-  const brewMatch = /^(.*\/(?:cellar|caskroom)\/[^/]+)\/[^/]+(?:\/.*)?$/i.exec(slash);
+  const brewMatch = /^(.*\/(?:cellar|caskroom)\/[^/]+)\/[^/]+(?:\/.*)?$/i.exec(slashPath);
   if (brewMatch?.[1]) {
     const normalizedParent = toSlash(safeRealPath(brewMatch[1]));
     return `brew:${normalizedParent.toLowerCase()}`;
   }
   return null;
+}
+
+function versionedOriginFamily(executablePath: string): string | null {
+  const direct = matchVersionedOriginFamily(toSlash(executablePath));
+  if (direct !== null) return direct;
+  const resolved = toSlash(safeRealPath(executablePath));
+  if (resolved === toSlash(executablePath)) return null;
+  return matchVersionedOriginFamily(resolved);
+}
+
+function findHigherVersionedFamilySibling(
+  installation: RuntimeInstallation,
+  allInstallations: readonly RuntimeInstallation[]
+): RuntimeInstallation | null {
+  const family = versionedOriginFamily(installation.executablePath);
+  if (family === null) return null;
+  const currentVersion = formatInstalledVersion(installation.version);
+  if (parseSemver(currentVersion) === null) return null;
+
+  let maxSibling: RuntimeInstallation | null = null;
+  for (const other of allInstallations) {
+    if (other.runtimeId === installation.runtimeId) continue;
+    if (other.kind !== installation.kind) continue;
+    if (versionedOriginFamily(other.executablePath) !== family) continue;
+    const otherVersion = formatInstalledVersion(other.version);
+    const cmpCurrent = compareSemver(otherVersion, currentVersion);
+    if (cmpCurrent === null || cmpCurrent <= 0) continue;
+    if (maxSibling === null) {
+      maxSibling = other;
+    } else {
+      const cmpMax = compareSemver(otherVersion, formatInstalledVersion(maxSibling.version));
+      if (
+        (cmpMax !== null && cmpMax > 0) ||
+        ((cmpMax === null || cmpMax === 0) &&
+          other.registeredAt.localeCompare(maxSibling.registeredAt) > 0)
+      ) {
+        maxSibling = other;
+      }
+    }
+  }
+  return maxSibling;
 }
 
 function cleanupStaleNpmTempDirs(
@@ -1040,8 +1076,15 @@ export function createHostRuntimeUpdater(options: HostRuntimeUpdaterOptions): Ru
     });
   }
 
-  function cacheKeyFor(installation: RuntimeInstallation): string {
-    return `${installation.runtimeId}\0${installation.version}\0${installation.executablePath}`;
+  function cacheKeyFor(
+    installation: RuntimeInstallation,
+    higherSibling: RuntimeInstallation | null = null
+  ): string {
+    const siblingSuffix =
+      higherSibling === null
+        ? ''
+        : `\0superseded:${higherSibling.runtimeId}:${higherSibling.version}`;
+    return `${installation.runtimeId}\0${installation.version}\0${installation.executablePath}${siblingSuffix}`;
   }
 
   function assertOpen(): void {
@@ -1173,7 +1216,8 @@ export function createHostRuntimeUpdater(options: HostRuntimeUpdaterOptions): Ru
   }
 
   async function probeInstallationUpdate(
-    installation: RuntimeInstallation
+    installation: RuntimeInstallation,
+    higherSibling: RuntimeInstallation | null = null
   ): Promise<CachedCheckEntry> {
     const target = resolveUpdateTarget(installation);
     const installedVersion = formatInstalledVersion(installation.version);
@@ -1195,6 +1239,28 @@ export function createHostRuntimeUpdater(options: HostRuntimeUpdaterOptions): Ru
           packageName: null,
           displayCommand: null,
           reason: target.reason,
+          checkedAt
+        },
+        expiresAtMs
+      };
+    }
+
+    if (higherSibling !== null) {
+      const siblingVersion = formatInstalledVersion(higherSibling.version);
+      return {
+        info: {
+          runtimeId: installation.runtimeId,
+          kind: installation.kind,
+          installedVersion,
+          latestVersion: null,
+          status: 'managed_externally',
+          updateAvailable: false,
+          canOneClickUpdate: false,
+          strategy: target.strategy,
+          strategyLabel: target.strategyLabel,
+          packageName: target.packageName,
+          displayCommand: null,
+          reason: `同一安装目录下已安装更高版本 v${siblingVersion}`,
           checkedAt
         },
         expiresAtMs
@@ -1317,9 +1383,10 @@ export function createHostRuntimeUpdater(options: HostRuntimeUpdaterOptions): Ru
 
   async function checkInstallation(
     installation: RuntimeInstallation,
-    refresh: boolean
+    refresh: boolean,
+    higherSibling: RuntimeInstallation | null = null
   ): Promise<{ readonly entry: CachedCheckEntry; readonly fromCache: boolean }> {
-    const key = cacheKeyFor(installation);
+    const key = cacheKeyFor(installation, higherSibling);
     const existing = cache.get(key);
     if (!refresh && existing && now().getTime() < existing.expiresAtMs) {
       return { entry: existing, fromCache: true };
@@ -1331,7 +1398,7 @@ export function createHostRuntimeUpdater(options: HostRuntimeUpdaterOptions): Ru
       return { entry, fromCache: false };
     }
 
-    const promise = probeInstallationUpdate(installation).then((entry) => {
+    const promise = probeInstallationUpdate(installation, higherSibling).then((entry) => {
       cache.set(key, entry);
       return entry;
     });
@@ -1360,7 +1427,13 @@ export function createHostRuntimeUpdater(options: HostRuntimeUpdaterOptions): Ru
   ): Promise<RuntimeUpdateInfo> {
     assertOpen();
     const installation = await runtime.installations.describe(runtimeId);
-    const { entry } = await checkInstallation(installation, opts?.refresh === true);
+    const allInstallations = await runtime.installations.list();
+    const higherSibling = findHigherVersionedFamilySibling(installation, allInstallations);
+    const { entry } = await checkInstallation(
+      installation,
+      opts?.refresh === true,
+      higherSibling
+    );
     return entry.info;
   }
 
@@ -1370,7 +1443,17 @@ export function createHostRuntimeUpdater(options: HostRuntimeUpdaterOptions): Ru
     assertOpen();
     const refresh = opts?.refresh === true;
     const installations = await runtime.installations.list();
-    const validKeys = new Set(installations.map(cacheKeyFor));
+    const higherSiblingById = new Map<string, RuntimeInstallation | null>(
+      installations.map((inst) => [
+        inst.runtimeId,
+        findHigherVersionedFamilySibling(inst, installations)
+      ])
+    );
+    const validKeys = new Set(
+      installations.map((inst) =>
+        cacheKeyFor(inst, higherSiblingById.get(inst.runtimeId) ?? null)
+      )
+    );
     for (const key of cache.keys()) {
       if (!validKeys.has(key)) cache.delete(key);
     }
@@ -1395,7 +1478,12 @@ export function createHostRuntimeUpdater(options: HostRuntimeUpdaterOptions): Ru
           const idx = nextIndex;
           nextIndex += 1;
           if (idx >= installations.length) return;
-          results[idx] = await checkInstallation(installations[idx]!, refresh);
+          const inst = installations[idx]!;
+          results[idx] = await checkInstallation(
+            inst,
+            refresh,
+            higherSiblingById.get(inst.runtimeId) ?? null
+          );
         }
       })
     );
@@ -1726,13 +1814,48 @@ export function createHostRuntimeUpdater(options: HostRuntimeUpdaterOptions): Ru
         }
       }
 
+      // Short-circuit superseded versioned snapshots without spawning any package manager.
+      const existingInstallations = await runtime.installations.list();
+      const higherSibling = findHigherVersionedFamilySibling(installation, existingInstallations);
+      if (higherSibling !== null) {
+        const siblingVersion = formatInstalledVersion(higherSibling.version);
+        const cachedSibling = cache.get(cacheKeyFor(higherSibling, null));
+        const hasFreshSiblingCache =
+          cachedSibling !== undefined && now().getTime() < cachedSibling.expiresAtMs;
+        const siblingStatus = hasFreshSiblingCache ? cachedSibling.info.status : 'up_to_date';
+        const siblingLatest = hasFreshSiblingCache
+          ? cachedSibling.info.latestVersion
+          : siblingVersion;
+        const displayCommand =
+          (hasFreshSiblingCache ? cachedSibling.info.displayCommand : null) ??
+          buildDisplayCommand(target, siblingLatest) ??
+          '';
+        return {
+          runtimeId,
+          updatedRuntimeId: higherSibling.runtimeId,
+          installation: higherSibling,
+          previousVersion: installation.version,
+          currentVersion: higherSibling.version,
+          latestVersion: siblingLatest,
+          updated: false,
+          status: siblingStatus,
+          strategy: target.strategy,
+          strategyLabel: target.strategyLabel,
+          displayCommand,
+          durationMs: 0,
+          outputSummary: `同一安装目录下已安装更高版本 v${siblingVersion}，已跳过对旧版本快照的重复升级。`,
+          preferenceMigrated: false,
+          migratedRuntimeConfigIds: []
+        };
+      }
+
       // Reuse cached check info if fresh (or run one quick probe when online).
       let preCheckEntry: CachedCheckEntry | undefined;
-      const existingCache = cache.get(cacheKeyFor(installation));
+      const existingCache = cache.get(cacheKeyFor(installation, null));
       if (existingCache && now().getTime() < existingCache.expiresAtMs) {
         preCheckEntry = existingCache;
       } else if (target.kind !== 'native_antigravity') {
-        const { entry } = await checkInstallation(installation, false);
+        const { entry } = await checkInstallation(installation, false, null);
         preCheckEntry = entry;
       }
 

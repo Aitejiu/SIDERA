@@ -1138,4 +1138,204 @@ if (process.argv[2] === 'app-server' && process.argv[3] === 'daemon') {
       await updater.close();
     }
   });
+
+  it('suppresses stale updateAvailable/canOneClickUpdate and short-circuits applyUpdate for older siblings in the same versionedOriginFamily (DEF-01)', async () => {
+    const sandbox = tempDir();
+
+    // 1. Claude versions/2.1.322 (older) + versions/2.1.346 (newer)
+    const claudeVersions = path.join(sandbox, 'home', '.local', 'share', 'claude', 'versions');
+    const claudeOldBin = path.join(claudeVersions, '2.1.322');
+    const claudeNewBin = path.join(claudeVersions, '2.1.346');
+    writeExecutable(claudeOldBin, '#!/bin/sh\necho "2.1.322"\n');
+    writeExecutable(claudeNewBin, '#!/bin/sh\necho "2.1.346"\n');
+
+    // 2. Homebrew Cellar/pi/1.8.0 (older) + Cellar/pi/1.9.0 (newer)
+    const brewPrefix = path.join(sandbox, 'opt', 'homebrew');
+    const piOldBin = path.join(brewPrefix, 'Cellar', 'pi', '1.8.0', 'bin', 'pi');
+    const piNewBin = path.join(brewPrefix, 'Cellar', 'pi', '1.9.0', 'bin', 'pi');
+    writeExecutable(piOldBin, '#!/bin/sh\necho "1.8.0"\n');
+    writeExecutable(piNewBin, '#!/bin/sh\necho "1.9.0"\n');
+    writeExecutable(path.join(brewPrefix, 'bin', 'brew'), '#!/bin/sh\nexit 0\n');
+
+    // 3. Separate nvm Node prefixes must NOT suppress each other (/versions/node/<ver> is not a CLI versioned family)
+    const nvm22Prefix = path.join(sandbox, '.nvm', 'versions', 'node', 'v22.0.0');
+    const nvm24Prefix = path.join(sandbox, '.nvm', 'versions', 'node', 'v24.0.0');
+    const codex22Pkg = path.join(nvm22Prefix, 'lib', 'node_modules', '@openai', 'codex');
+    const codex24Pkg = path.join(nvm24Prefix, 'lib', 'node_modules', '@openai', 'codex');
+    const codex22Bin = path.join(codex22Pkg, 'bin', 'codex.js');
+    const codex24Bin = path.join(codex24Pkg, 'bin', 'codex.js');
+    writeJson(path.join(codex22Pkg, 'package.json'), { name: '@openai/codex', version: '1.7.0' });
+    writeJson(path.join(codex24Pkg, 'package.json'), { name: '@openai/codex', version: '1.10.0' });
+    writeExecutable(codex22Bin, '#!/bin/sh\necho "1.7.0"\n');
+    writeExecutable(codex24Bin, '#!/bin/sh\necho "1.10.0"\n');
+
+    const versionMap = new Map<string, string>([
+      [path.resolve(claudeOldBin), 'v2.1.322'],
+      [path.resolve(claudeNewBin), 'v2.1.346'],
+      [path.resolve(piOldBin), 'v1.8.0'],
+      [path.resolve(piNewBin), 'v1.9.0'],
+      [path.resolve(codex22Bin), 'v1.7.0'],
+      [path.resolve(codex24Bin), 'v1.10.0']
+    ]);
+
+    const workbench = await createSideraApp({
+      dataDir: tempDir(),
+      runtimeProbeVersion: async (execPath) => versionMap.get(path.resolve(execPath)) ?? 'v1.0.0'
+    });
+    openApps.push(workbench);
+
+    let claudeUpstream = '2.1.346';
+    const fetchMock = vi.fn(async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.includes('@anthropic-ai/claude-code/latest')) {
+        return jsonResponse({ version: claudeUpstream });
+      }
+      if (url.includes('formulae.brew.sh/api/formula/pi.json')) {
+        return jsonResponse({ versions: { stable: '1.9.0' } });
+      }
+      if (url.includes('@openai/codex/latest')) {
+        return jsonResponse({ version: '1.10.0' });
+      }
+      return new Response('missing', { status: 404 });
+    }) as unknown as typeof globalThis.fetch;
+
+    const runCommandSpy = vi.fn(async (): Promise<CommandRunResult> => {
+      throw new Error('Must not execute upgrade command for superseded versioned snapshot');
+    });
+
+    const updater = createHostRuntimeUpdater({
+      runtime: workbench.modules.runtime,
+      catalog: workbench.modules.catalog,
+      fetch: fetchMock,
+      runCommand: runCommandSpy
+    });
+
+    try {
+      // Register old Claude first and warm cache as update_available
+      const claudeOld = await workbench.modules.runtime.installations.register({
+        executablePath: claudeOldBin,
+        kind: 'claude'
+      });
+      const initialOld = await updater.checkOne(claudeOld.runtimeId);
+      expect(initialOld.updateAvailable).toBe(true);
+      expect(initialOld.status).toBe('update_available');
+
+      // Now register newer siblings in the same versioned families + two separate nvm installs
+      const claudeNew = await workbench.modules.runtime.installations.register({
+        executablePath: claudeNewBin,
+        kind: 'claude'
+      });
+      const piOld = await workbench.modules.runtime.installations.register({
+        executablePath: piOldBin,
+        kind: 'pi'
+      });
+      const piNew = await workbench.modules.runtime.installations.register({
+        executablePath: piNewBin,
+        kind: 'pi'
+      });
+      const codex22 = await workbench.modules.runtime.installations.register({
+        executablePath: codex22Bin,
+        kind: 'codex'
+      });
+      const codex24 = await workbench.modules.runtime.installations.register({
+        executablePath: codex24Bin,
+        kind: 'codex'
+      });
+
+      // checkAll must immediately supersede old Claude (even without manual cache clear) and old Pi
+      const all = await updater.checkAll();
+      expect(all.items[claudeOld.runtimeId]).toMatchObject({
+        status: 'managed_externally',
+        updateAvailable: false,
+        canOneClickUpdate: false,
+        latestVersion: null,
+        strategy: 'native_cli',
+        reason: '同一安装目录下已安装更高版本 v2.1.346'
+      });
+      expect(all.items[claudeNew.runtimeId]).toMatchObject({
+        status: 'up_to_date',
+        updateAvailable: false,
+        canOneClickUpdate: true,
+        latestVersion: '2.1.346'
+      });
+      expect(all.items[piOld.runtimeId]).toMatchObject({
+        status: 'managed_externally',
+        updateAvailable: false,
+        canOneClickUpdate: false,
+        latestVersion: null,
+        strategy: 'homebrew',
+        reason: '同一安装目录下已安装更高版本 v1.9.0'
+      });
+      expect(all.items[piNew.runtimeId]).toMatchObject({
+        status: 'up_to_date',
+        updateAvailable: false,
+        canOneClickUpdate: true,
+        latestVersion: '1.9.0'
+      });
+      // Separate nvm Node versions remain independently updatable
+      expect(all.items[codex22.runtimeId]).toMatchObject({
+        status: 'update_available',
+        updateAvailable: true,
+        canOneClickUpdate: true,
+        latestVersion: '1.10.0'
+      });
+      expect(all.items[codex24.runtimeId]).toMatchObject({
+        status: 'up_to_date',
+        updateAvailable: false,
+        latestVersion: '1.10.0'
+      });
+
+      // checkOne(oldId) matches checkAll semantics 100%, even when an even newer upstream 2.1.350 appears
+      claudeUpstream = '2.1.350';
+      const fetchCountBeforeOldCheck = fetchMock.mock.calls.length;
+      const singleClaudeOld = await updater.checkOne(claudeOld.runtimeId, { refresh: true });
+      const singlePiOld = await updater.checkOne(piOld.runtimeId, { refresh: true });
+      expect(fetchMock.mock.calls.length).toBe(fetchCountBeforeOldCheck);
+      expect(singleClaudeOld).toMatchObject({
+        status: 'managed_externally',
+        updateAvailable: false,
+        canOneClickUpdate: false,
+        latestVersion: null,
+        reason: '同一安装目录下已安装更高版本 v2.1.346'
+      });
+      expect(singlePiOld).toMatchObject({
+        status: 'managed_externally',
+        updateAvailable: false,
+        canOneClickUpdate: false,
+        latestVersion: null,
+        reason: '同一安装目录下已安装更高版本 v1.9.0'
+      });
+      // Only the latest sibling in the family participates in upstream update detection
+      const singleClaudeNew = await updater.checkOne(claudeNew.runtimeId, { refresh: true });
+      expect(singleClaudeNew).toMatchObject({
+        status: 'update_available',
+        updateAvailable: true,
+        canOneClickUpdate: true,
+        latestVersion: '2.1.350'
+      });
+
+      // applyUpdate on superseded old snapshots short-circuits cleanly with zero subprocess spawns
+      const oldClaudeApply = await updater.applyUpdate(claudeOld.runtimeId);
+      expect(oldClaudeApply).toMatchObject({
+        runtimeId: claudeOld.runtimeId,
+        updatedRuntimeId: claudeNew.runtimeId,
+        installation: claudeNew,
+        previousVersion: 'v2.1.322',
+        currentVersion: 'v2.1.346',
+        updated: false
+      });
+      const oldPiApply = await updater.applyUpdate(piOld.runtimeId);
+      expect(oldPiApply).toMatchObject({
+        runtimeId: piOld.runtimeId,
+        updatedRuntimeId: piNew.runtimeId,
+        installation: piNew,
+        previousVersion: 'v1.8.0',
+        currentVersion: 'v1.9.0',
+        updated: false
+      });
+      expect(runCommandSpy).not.toHaveBeenCalled();
+    } finally {
+      await updater.close();
+    }
+  });
 });

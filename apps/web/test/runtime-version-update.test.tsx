@@ -781,4 +781,155 @@ describe('RUNTIME-UPDATE-M1 Magpie-style runtime version check and one-click upd
     expect(screen.getByText('已是最新')).toBeVisible();
     expect(screen.queryByRole('button', { name: /一键更新至/ })).not.toBeInTheDocument();
   });
+
+  it('calls onChanged and renders the migrated runtime as preferred on first frame after cross-ID detail jump even before parent props refresh (DEF-02)', async () => {
+    const user = userEvent.setup();
+    const onChanged = vi.fn();
+    const onSetPreferredRuntime = vi.fn();
+    api.applyRuntimeUpdate.mockResolvedValueOnce({
+      runtimeId: claudeOld.runtimeId,
+      updatedRuntimeId: claudeNew.runtimeId,
+      installation: claudeNew,
+      previousVersion: 'v2.1.322',
+      currentVersion: 'v2.1.346',
+      latestVersion: '2.1.346',
+      updated: true,
+      status: 'up_to_date',
+      strategy: 'native_cli',
+      strategyLabel: 'CLI 官方自更新',
+      displayCommand: 'claude update',
+      durationMs: 420,
+      outputSummary: 'claude updated cleanly',
+      preferenceMigrated: true,
+      migratedRuntimeConfigIds: ['cfg-claude-1']
+    });
+
+    function StaleParentDetailHarness() {
+      const [id, setId] = useState(claudeOld.runtimeId);
+      api.getRuntime.mockImplementation(async (requestedId: string) =>
+        requestedId === claudeNew.runtimeId ? claudeNew : claudeOld
+      );
+      api.getRuntimeUpdate.mockImplementation(async (requestedId: string) => ({
+        runtimeId: requestedId,
+        kind: 'claude',
+        installedVersion: requestedId === claudeNew.runtimeId ? '2.1.346' : '2.1.322',
+        latestVersion: '2.1.346',
+        status: requestedId === claudeNew.runtimeId ? 'up_to_date' : 'update_available',
+        updateAvailable: requestedId !== claudeNew.runtimeId,
+        canOneClickUpdate: true,
+        strategy: 'native_cli',
+        strategyLabel: 'CLI 官方自更新',
+        packageName: '@anthropic-ai/claude-code',
+        displayCommand: 'claude update',
+        reason: null,
+        checkedAt: '2026-12-13T00:00:00.000Z'
+      }));
+      // Intentionally keep parent runtimes & runtimePreferences stale on the first frame
+      // to verify RuntimeDetailPage's initialUpdateResult fallback prevents preferred-state contradiction.
+      return (
+        <RuntimeDetailPage
+          key={id}
+          runtimeId={id}
+          runtimes={[claudeOld]}
+          runtimePreferences={{ claude: claudeOld.runtimeId }}
+          configs={[]}
+          credentials={[]}
+          onBack={() => undefined}
+          onOpenRuntime={(nextId) => setId(nextId)}
+          onSetPreferredRuntime={onSetPreferredRuntime}
+          onOpenRuntimeConfig={() => undefined}
+          onObjectTitle={() => undefined}
+          onChanged={onChanged}
+        />
+      );
+    }
+
+    render(
+      <StrictMode>
+        <StaleParentDetailHarness />
+      </StrictMode>
+    );
+
+    expect(await screen.findByRole('heading', { name: 'Claude Code · v2.1.322' })).toBeVisible();
+    await user.click(await screen.findByRole('button', { name: '一键更新至 v2.1.346' }));
+
+    await waitFor(() => expect(onChanged).toHaveBeenCalledTimes(1));
+    expect(await screen.findByRole('heading', { name: 'Claude Code · v2.1.346' })).toBeVisible();
+    expect(screen.getByText('首选版本')).toBeVisible();
+    expect(screen.queryByRole('button', { name: '设为首选版本' })).not.toBeInTheDocument();
+
+    const switcher = screen.getByRole('group', { name: '同品牌已安装版本切换' });
+    expect(within(switcher).getByRole('button', { name: /v2\.1\.346 · 官方安装 · 首选/ })).toBeVisible();
+    expect(within(switcher).queryByRole('button', { name: /v2\.1\.322 · 官方安装 · 首选/ })).not.toBeInTheDocument();
+    expect(within(switcher).getByRole('button', { name: /v2\.1\.322 · 官方安装/ })).toBeVisible();
+    expect(
+      screen.getByText(/已从 v2\.1\.322 更新至 v2\.1\.346 · 已自动同步首选与关联智能体配置/)
+    ).toBeVisible();
+  });
+
+  it('renders 已安装更高版本 for non-desktop superseded versioned snapshots and clears rail update counters (DEF-01)', async () => {
+    const user = userEvent.setup();
+    api.listRuntimeUpdates.mockResolvedValueOnce(
+      makeListResult({
+        [claudeNew.runtimeId]: {
+          runtimeId: claudeNew.runtimeId,
+          kind: 'claude',
+          installedVersion: '2.1.346',
+          latestVersion: '2.1.346',
+          status: 'up_to_date',
+          updateAvailable: false,
+          canOneClickUpdate: true,
+          strategy: 'native_cli',
+          strategyLabel: 'CLI 官方自更新',
+          packageName: '@anthropic-ai/claude-code',
+          displayCommand: 'claude update',
+          reason: null,
+          checkedAt: '2026-12-13T00:00:00.000Z'
+        },
+        [claudeOld.runtimeId]: {
+          runtimeId: claudeOld.runtimeId,
+          kind: 'claude',
+          installedVersion: '2.1.322',
+          latestVersion: null,
+          status: 'managed_externally',
+          updateAvailable: false,
+          canOneClickUpdate: false,
+          strategy: 'native_cli',
+          strategyLabel: 'CLI 官方自更新',
+          packageName: '@anthropic-ai/claude-code',
+          displayCommand: null,
+          reason: '同一安装目录下已安装更高版本 v2.1.346',
+          checkedAt: '2026-12-13T00:00:00.000Z'
+        }
+      })
+    );
+
+    render(
+      <RuntimesPage
+        runtimes={[claudeOld, claudeNew]}
+        runtimePreferences={{ claude: claudeNew.runtimeId }}
+        configs={[]}
+        loading={false}
+        error={null}
+        onRetry={() => undefined}
+        onOpenRuntime={() => undefined}
+        onChanged={() => undefined}
+      />
+    );
+
+    expect(await screen.findByText('已是最新')).toBeVisible();
+    expect(screen.queryByText(/个可更新/)).not.toBeInTheDocument();
+    expect(screen.queryByText('含可更新')).not.toBeInTheDocument();
+
+    const switcher = screen.getByRole('group', { name: '同品牌已安装版本切换' });
+    const oldPill = within(switcher).getByRole('button', { name: /v2\.1\.322 · 官方安装/ });
+    expect(oldPill.textContent).not.toContain('↑');
+
+    await user.click(oldPill);
+    const supersededBadge = screen.getByText('已安装更高版本');
+    expect(supersededBadge).toBeVisible();
+    expect(supersededBadge).toHaveAttribute('title', '同一安装目录下已安装更高版本 v2.1.346');
+    expect(screen.queryByText('随宿主应用更新')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /一键更新至/ })).not.toBeInTheDocument();
+  });
 });

@@ -258,9 +258,10 @@
 
 .runtimes-rail__item {
   display: grid;
-  grid-template-columns: auto minmax(0, 1fr) auto;
+  grid-template-columns: auto minmax(0, 1fr);
   align-items: center;
-  gap: 9px;
+  column-gap: 9px;
+  row-gap: 5px;
   width: 100%;
   padding: 8px 9px;
   border: 1px solid transparent;
@@ -453,6 +454,43 @@
 }
 
 /* Magpie-style runtime version check & one-click update surfaces */
+.runtimes-rail__item .runtimes-rail__item-name {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.runtimes-rail__item .runtimes-rail__item-name-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.runtimes-rail__item .runtimes-rail__item-badges {
+  grid-column: 2;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 4px 8px;
+  min-width: 0;
+}
+
+.runtimes-rail__item .runtimes-rail__item-badges:empty {
+  display: none;
+}
+
+.runtimes-rail__item .runtimes-rail__agents,
+.runtimes-rail__item .runtimes-rail__count-badge {
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 16px;
+  white-space: nowrap;
+}
+
 .runtimes-rail__group-meta {
   display: inline-flex;
   align-items: center;

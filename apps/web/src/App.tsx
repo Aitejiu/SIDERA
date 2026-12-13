@@ -2492,6 +2492,7 @@ export function App() {
             }}
             onChanged={() => {
               void refreshRuntimes();
+              void refreshConfigs();
             }}
           />
         );
@@ -2519,6 +2520,10 @@ export function App() {
             onOpenRuntimeConfig={(configId) => openObject('runtime-config', configId)}
             onOpenRuntimeConfigs={handleOpenRuntimeConfigs}
             onObjectTitle={renameRuntimeTitle}
+            onChanged={() => {
+              void refreshRuntimes();
+              void refreshConfigs();
+            }}
           />
         );
       }

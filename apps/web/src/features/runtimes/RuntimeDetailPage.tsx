@@ -36,6 +36,7 @@ interface RuntimeDetailPageProps {
   readonly onOpenRuntimeConfig: (runtimeConfigId: string) => void;
   readonly onOpenRuntimeConfigs?: () => void;
   readonly onObjectTitle: (title: string) => void;
+  readonly onChanged?: () => Promise<void> | void;
 }
 
 const pendingDetailUpdateResults = new Map<string, RuntimeUpdateExecutionResult>();
@@ -56,7 +57,8 @@ export function RuntimeDetailPage({
   onCreateAgentForRuntime,
   onOpenRuntimeConfig,
   onOpenRuntimeConfigs,
-  onObjectTitle
+  onObjectTitle,
+  onChanged
 }: RuntimeDetailPageProps) {
   const [runtime, setRuntime] = useState<RuntimeInstallation | null>(null);
   const [loading, setLoading] = useState(true);
@@ -65,6 +67,8 @@ export function RuntimeDetailPage({
   const [initialUpdateResult] = useState<RuntimeUpdateExecutionResult | null>(
     () => pendingDetailUpdateResults.get(runtimeId) ?? null
   );
+  const [activeUpdateResult, setActiveUpdateResult] =
+    useState<RuntimeUpdateExecutionResult | null>(initialUpdateResult);
   const pageMountedRef = useRef(true);
   const request = useRef(0);
   const updateRequest = useRef(0);
@@ -147,37 +151,84 @@ export function RuntimeDetailPage({
     (result: RuntimeUpdateExecutionResult) => {
       if (!pageMountedRef.current) return;
       updateRequest.current += 1;
+      void onChanged?.();
       if (result.updatedRuntimeId !== runtimeId) {
         if (onOpenRuntime) {
           pendingDetailUpdateResults.set(result.updatedRuntimeId, result);
           onOpenRuntime(result.updatedRuntimeId);
         } else {
+          setActiveUpdateResult(result);
           setRuntime(result.installation);
           onObjectTitle(runtimeTitle(result.installation));
           setUpdateInfo((prev) => deriveRuntimeUpdateInfoFromResult(result, prev));
         }
         return;
       }
+      setActiveUpdateResult(result);
       setRuntime(result.installation);
       onObjectTitle(runtimeTitle(result.installation));
       setUpdateInfo((prev) => deriveRuntimeUpdateInfoFromResult(result, prev));
       void load({ background: true });
     },
-    [load, onObjectTitle, onOpenRuntime, runtimeId]
+    [load, onChanged, onObjectTitle, onOpenRuntime, runtimeId]
   );
+
+  const effectiveRuntimes = useMemo(() => {
+    const byId = new Map(runtimes.map((item) => [item.runtimeId, item] as const));
+    if (runtime !== null) {
+      byId.set(runtime.runtimeId, runtime);
+    }
+    if (activeUpdateResult?.installation) {
+      byId.set(activeUpdateResult.installation.runtimeId, activeUpdateResult.installation);
+    }
+    return [...byId.values()];
+  }, [activeUpdateResult, runtime, runtimes]);
+
+  const effectivePreferences = useMemo(() => {
+    const targetRuntimeId = runtime?.runtimeId ?? runtimeId;
+    if (
+      activeUpdateResult === null ||
+      !activeUpdateResult.preferenceMigrated ||
+      activeUpdateResult.updatedRuntimeId !== targetRuntimeId
+    ) {
+      return runtimePreferences;
+    }
+    const kind = activeUpdateResult.installation.kind;
+    const parentPref = runtimePreferences[kind];
+    if (parentPref === undefined || parentPref === activeUpdateResult.runtimeId) {
+      return {
+        ...runtimePreferences,
+        [kind]: activeUpdateResult.updatedRuntimeId
+      };
+    }
+    return runtimePreferences;
+  }, [activeUpdateResult, runtime?.runtimeId, runtimeId, runtimePreferences]);
+
+  const effectiveConfigs = useMemo(() => {
+    if (
+      activeUpdateResult === null ||
+      activeUpdateResult.migratedRuntimeConfigIds.length === 0
+    ) {
+      return configs;
+    }
+    const migratedSet = new Set(activeUpdateResult.migratedRuntimeConfigIds);
+    return configs.map((config) =>
+      migratedSet.has(config.runtimeConfigId) &&
+      config.runtimeId === activeUpdateResult.runtimeId
+        ? { ...config, runtimeId: activeUpdateResult.updatedRuntimeId }
+        : config
+    );
+  }, [activeUpdateResult, configs]);
 
   const brandGroup = useMemo(() => {
     if (runtime === null) return null;
-    const pool = runtimes.some((item) => item.runtimeId === runtime.runtimeId)
-      ? runtimes
-      : [runtime, ...runtimes];
     return (
       groupRuntimesByKind(
-        pool.filter((item) => item.kind === runtime.kind),
-        runtimePreferences
+        effectiveRuntimes.filter((item) => item.kind === runtime.kind),
+        effectivePreferences
       )[0] ?? null
     );
-  }, [runtime, runtimePreferences, runtimes]);
+  }, [effectivePreferences, effectiveRuntimes, runtime]);
 
   if (loading) {
     return (
@@ -220,7 +271,7 @@ export function RuntimeDetailPage({
         settingPreferred={settingPreferredKinds?.has(runtime.kind) ?? false}
         updateInfo={updateInfo}
         initialUpdateResult={initialUpdateResult}
-        configs={configs}
+        configs={effectiveConfigs}
         credentials={credentials}
         {...(roles === undefined ? {} : { roles })}
         headingLevel="h1"

@@ -82,7 +82,9 @@ export function deriveRuntimeUpdateInfoFromResult(
   const canOneClickUpdate =
     result.strategy !== 'desktop_app' &&
     result.strategy !== 'manual' &&
-    result.status !== 'check_failed';
+    result.status !== 'check_failed' &&
+    result.status !== 'managed_externally' &&
+    result.status !== 'unsupported';
   return {
     runtimeId: result.updatedRuntimeId,
     kind: result.installation.kind,
@@ -617,7 +619,9 @@ export function RuntimeWorkspacePane({
                       className="runtime-version-badge runtime-version-badge--managed"
                       title={effectiveUpdateInfo.reason ?? undefined}
                     >
-                      随宿主应用更新
+                      {effectiveUpdateInfo.strategy === 'desktop_app'
+                        ? '随宿主应用更新'
+                        : '已安装更高版本'}
                     </span>
                   ) : null}
                   {runtime.suggestedMinVersion ? (

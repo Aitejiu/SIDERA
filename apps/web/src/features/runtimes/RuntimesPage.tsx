@@ -374,8 +374,12 @@ export function RuntimesPage({
         if (result.updatedRuntimeId !== result.runtimeId && prev[result.runtimeId]) {
           next[result.runtimeId] = {
             ...prev[result.runtimeId]!,
+            latestVersion: null,
             updateAvailable: false,
-            status: 'up_to_date'
+            canOneClickUpdate: false,
+            status: 'managed_externally',
+            displayCommand: null,
+            reason: `同一安装目录下已安装更高版本 v${result.currentVersion.replace(/^v/i, '')}`
           };
         }
         return next;
@@ -491,11 +495,16 @@ export function RuntimesPage({
                 const agentCount = brandAgentCounts.get(group.kind) ?? 0;
                 const ready = runtimeReady(group.preferred.runtimeId);
                 const preferredUpdate = updatesById[group.preferred.runtimeId];
+                const hasPreferredUpdate =
+                  preferredUpdate?.updateAvailable === true &&
+                  preferredUpdate.latestVersion !== null;
                 const hasOtherUpdate = group.installations.some(
                   (inst) =>
                     inst.runtimeId !== group.preferred.runtimeId &&
                     updatesById[inst.runtimeId]?.updateAvailable === true
                 );
+                const hasBadges =
+                  hasPreferredUpdate || hasOtherUpdate || agentCount > 0 || multiCount > 1;
                 return (
                   <li key={group.kind}>
                     <button
@@ -510,7 +519,9 @@ export function RuntimesPage({
                       <RuntimeBrandIcon kind={group.kind} brand={group.brand} size={16} />
                       <span className="runtimes-rail__item-body">
                         <span className="runtimes-rail__item-name">
-                          {group.displayName}
+                          <span className="runtimes-rail__item-name-text">
+                            {group.displayName}
+                          </span>
                           <span
                             className={`runtime-choice__dot ${ready.tone}`.trim()}
                             title={ready.label}
@@ -519,28 +530,29 @@ export function RuntimesPage({
                         </span>
                         <span className="runtimes-rail__item-sub">{subtitle}</span>
                       </span>
-                      <span className="runtimes-rail__item-badges">
-                        {preferredUpdate?.updateAvailable === true &&
-                        preferredUpdate.latestVersion ? (
-                          <span className="runtime-update-pill tabular-nums">
-                            可更新 v{preferredUpdate.latestVersion.replace(/^v/i, '')}
-                          </span>
-                        ) : hasOtherUpdate ? (
-                          <span className="runtime-update-pill runtime-update-pill--secondary">
-                            含可更新
-                          </span>
-                        ) : null}
-                        {agentCount > 0 ? (
-                          <span className="runtimes-rail__agents tabular-nums">
-                            {agentCount} 个智能体
-                          </span>
-                        ) : null}
-                        {multiCount > 1 ? (
-                          <span className="runtimes-rail__count-badge tabular-nums">
-                            {multiCount} 个版本
-                          </span>
-                        ) : null}
-                      </span>
+                      {hasBadges ? (
+                        <span className="runtimes-rail__item-badges">
+                          {hasPreferredUpdate ? (
+                            <span className="runtime-update-pill tabular-nums">
+                              可更新 v{preferredUpdate!.latestVersion!.replace(/^v/i, '')}
+                            </span>
+                          ) : hasOtherUpdate ? (
+                            <span className="runtime-update-pill runtime-update-pill--secondary">
+                              含可更新
+                            </span>
+                          ) : null}
+                          {agentCount > 0 ? (
+                            <span className="runtimes-rail__agents tabular-nums">
+                              {agentCount} 个智能体
+                            </span>
+                          ) : null}
+                          {multiCount > 1 ? (
+                            <span className="runtimes-rail__count-badge tabular-nums">
+                              {multiCount} 个版本
+                            </span>
+                          ) : null}
+                        </span>
+                      ) : null}
                     </button>
                   </li>
                 );
