@@ -1,6 +1,7 @@
+import {contextMenu} from './ContextMenu'
 import {Shelf} from './Navigation'
 import { useState, useEffect } from 'react';
-import { Plus, ChevronRight, RefreshCw, ArrowLeft, Archive, Copy, Ellipsis, SquarePen, MessageSquare, Scan, Blocks, SlidersHorizontal, Check, File, UsersRound } from 'lucide-react';
+import { Plus, ChevronRight, RefreshCw, ArrowLeft, Archive, Copy, SquarePen, MessageSquare, Scan, Blocks, SlidersHorizontal, Check, File, UsersRound } from 'lucide-react';
 import { useApp, useGet, api, by, id, Pop, active, notice, run, matches, Avatar, SearchBox, Pick, Menu, Modal, Tabs, Icon, Field, Empty, modes } from './core';
 import { Rich } from './Stream';
 import { Runtime, Connections } from './Systems';
@@ -62,7 +63,7 @@ export function Studio(){
  return <Library skill={app.section==='skills'}/>
 }
 function Library({skill}){
- const {roles,res,configs,key,section,go,pop,refresh,fresh,rt}=useApp()
+ const {roles,res,configs,key,section,go,pop,refresh,fresh,rt,seed}=useApp()
  const title=skill?'技能':'智能体',pk=skill?'resourceId':'roleId'
  const items=skill?res.filter(x=>x.kind==='skill'):roles
  const item=by(items,pk,key)||items.find(active)
@@ -70,7 +71,7 @@ function Library({skill}){
  const visible=items.filter(x=>+x.archived===tab&&matches(q,x.name,x.description,x.configuration?.sources))
  const edit=(copy?)=>pop(skill?<NewSkill/>:<Editor copy={copy}/>)
  const assign=xs=>pop(<Assign xs={xs}/>)
- const archive=async()=>{
+ const archive=async(item)=>{
    if(!item||!confirm('归档 '+item.name+'？'))return
    await api((skill?'resources':'roles')+'/'+item[pk]+'/archive',{expectedRevision:item.revision})
    await refresh();go(section)
@@ -84,7 +85,21 @@ function Library({skill}){
  <div className="scroll grow shelfList">
  {visible.map(x=>{
   const cfg=by(configs,'runtimeConfigId',x.runtimeConfigId),r=by(rt,'runtimeId',cfg?.runtimeId)
-  return <div className="line shelfItem" key={x[pk]}>
+  const route=section+'/'+x[pk]
+  const useSkill=()=>{
+   const available=roles.filter(r=>active(r)&&by(r.resources,'resourceId',x.resourceId))
+   if(!available.length){notice('请先将技能分配给智能体');assign([x]);return}
+   const start=r=>fresh(r.roleId,undefined,{text:'/'+x.name+' '})
+   if(available.length===1)start(available[0])
+   else pop(<Modal title="选择使用技能的智能体" close={()=>pop(null)}>{available.map(r=><button key={r.roleId} onClick={()=>start(r)}><Avatar role={r}/>{r.name}</button>)}</Modal>)
+  }
+  const menu=contextMenu(tab?[[File,'查看详情',()=>go(route)]]:[
+    [MessageSquare,skill?'新建对话使用':'用此智能体新建对话',skill?useSkill:()=>fresh(x.roleId)],
+    [SquarePen,skill?'编辑技能':'编辑智能体',()=>go(route,{editing:true})],
+    skill?[UsersRound,'启用 / 停用 · 分配给智能体',()=>assign([x])]:[Copy,'复制智能体',()=>edit(x)],
+    [Archive,'归档'+title,()=>archive(x),'danger']
+  ])
+  return <div className="line shelfItem" key={x[pk]} {...menu}>
   {skill&&!tab&&<input type="checkbox" aria-label={'选择 '+x.name} checked={selected.includes(x)} onChange={()=>S(toggle(selected,x))}/>}
   <button className="grow" aria-pressed={x===item} onClick={()=>go(section+'/'+x[pk])}>
   {skill?<Blocks/>:<Avatar role={x}/>}<span className="grow cut"><b>{x.name}</b><small className="cut">{skill?(x.configuration.sources?.join(' · ')||'本地创建')+' · '+(x.package?.files.length||0)+' 个文件':(r?.brand.name||'未关联')+' · '+(x.model?.modelId||cfg?.model?.modelId||'默认模型')}</small></span>
@@ -97,9 +112,9 @@ function Library({skill}){
  <main className="studio scroll">
  {item?<><Head title={<span className="line">{skill?<Blocks/>:<Avatar role={item}/>} {item.name}</span>} sub={item.archived?'已归档':skill?(item.configuration.sources?.join(' · ')||'本地创建')+' · '+next.length+' 个智能体使用':item.runnable?'就绪':'待配置'}>
  {!item.archived&&(skill?<button className="primary" onClick={()=>assign([item])}><UsersRound/>分配给智能体</button>:<button className="primary" onClick={()=>fresh(item.roleId)}><MessageSquare/>开始对话</button>)}
- <Menu button={<button aria-label="更多操作"><Ellipsis/></button>} items={[[Plus,'新建'+title,()=>edit()],skill?[Scan,'从本机导入',()=>pop(<ScanSkills/>)]:[Copy,'复制智能体',()=>edit(item)],!item.archived&&[Archive,'归档',archive]]}/>
+
  </Head>
- {skill?<SkillDetail item={item} key={item.resourceId} users={next}/>:<Editor key={item.roleId+item.revision} item={item}/>}</>:<Empty><button onClick={()=>edit()}><Plus/>新建{title}</button></Empty>}
+ {skill?<SkillDetail item={item} key={item.resourceId+':'+!!seed.editing} users={next}/>:<Editor key={item.roleId+item.revision} item={item}/>}</>:<Empty><button onClick={()=>edit()}><Plus/>新建{title}</button></Empty>}
  </main></>
 }
 export function Editor({
@@ -345,13 +360,14 @@ function NewSkill() {
     }}>创建技能</Save></Modal>;
 }
 function SkillDetail({item,users}:any){
- const {refresh,go}=useApp()
+ const {refresh,go,seed}=useApp()
  const {data,error}=useGet('resources/'+item.resourceId+'/package?revision='+item.revision)
  const [i,I]=useState(0),[edit,E]=useState(0),[files,F]=useState<any[]>([])
  const [baseRevision,B]=useState(item.revision)
  useEffect(()=>{
    if(!data||edit)return
    F(data.files)
+   if(seed.editing&&!files.length)E(1)
    B(item.revision)
    I(old=>old<data.files.length?old:0)
  },[data,edit])

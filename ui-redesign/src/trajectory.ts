@@ -1,3 +1,4 @@
+import {visibleText} from './task-space/shareText'
 export type Entry = {
   id: number
   lane: 0 | 1 | 2
@@ -67,7 +68,7 @@ function events(records:any[]){
       thinking=undefined
     }
     switch(r.kind){
-      case 'input.submitted':rows.push({id,at,lane:0,label:'用户',title:d.text||'附件'});break
+      case 'input.submitted':rows.push({id,at,lane:0,label:'用户',title:visibleText(d.text)||'附件'});break
       case 'directory.changed':rows.push({id,at,lane:0,label:'工作区',title:d.toDirectory||'切换工作目录'});break
       case 'chat.shell_command':rows.push({id,at,lane:2,label:'终端',title:d.command,input:d.command,
         output:[d.stdout,d.stderr].filter(Boolean).join('\n'),failed:d.exitCode!==0,ms:d.durationMs});break
@@ -94,7 +95,7 @@ function events(records:any[]){
         if(reply){
           reply.ms=at-reply.at
           reply.failed=failed
-        }else rows.push({id:change?-id:id,at,lane:1,label:'助手',title:d.text||d.reasonCode||(failed?'执行失败':d.outcome==='interrupted'?'已中断':'本轮完成'),failed})
+        }else rows.push({id:change?-id:id,at,lane:1,label:'助手',title:visibleText(d.text)||d.reasonCode||(failed?'执行失败':d.outcome==='interrupted'?'已中断':'本轮完成'),failed})
         break
       }
     }

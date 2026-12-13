@@ -1,3 +1,7 @@
+import {contextMenu,copyText} from './ContextMenu'
+import {ShareCard,openShare} from './task-space/Sharing'
+import {parseShare,visibleText,stage} from './task-space/shareText'
+import {Share2,ListChecks,Quote,Copy} from 'lucide-react'
 import {actions,duration} from './trajectory'
 import {useState} from 'react'
 import Markdown from 'react-markdown'
@@ -37,18 +41,29 @@ function Steps({records,change,diff,show}:any){
  {change&&<div className="patches line wrap">{change.files?.map(f=><button key={f.file} title={f.file} onClick={()=>diff(f.file)}><FileCode2/>{base(f.file)}<span className="plus">+{f.additions}</span><span className="minus">−{f.deletions}</span></button>)}<button onClick={()=>diff()}><GitCompare/>审阅<ArrowUpRight/></button></div>}
  </div>
 }
-function Turn({x,records,trace,diff,preview,write,reload}:any){
- const {roles,current:c,fresh,configs}=useApp(),role=by(roles,'roleId',x.responsibleRole?.roleId||c.roleId),[full,F]=useState(false)
+function Turn({x,records,trace,diff,preview,write,reload,turnIndex}:any){
+ const app=useApp(),{roles,current:c,fresh,configs}=app,role=by(roles,'roleId',x.responsibleRole?.roleId||c.roleId),[full,F]=useState(false)
  const model=c.settings?.model||by(configs,'runtimeConfigId',role?.runtimeConfigId)?.model
  const term=records.findLast(r=>r.kind==='terminal')?.data,change=term?.turnChangesSummary
- const reply=term?.text||records.filter(r=>r.kind==='reply.delta').map(r=>r.data.delta).join('')||x.reasonCode||x.status
- const long=x.text?.length>180||x.text?.split('\n').length>4
+ const reply=visibleText(term?.text||records.filter(r=>r.kind==='reply.delta').map(r=>r.data.delta).join('')||x.reasonCode||x.status)
+ const card=parseShare(x.text),question=card?.note??visibleText(x.text)
+ const plain=card?.plain||question
+ const focus=()=>document.querySelector<HTMLTextAreaElement>('.compose textarea')?.focus()
+ const menu=text=>contextMenu([
+  turnIndex&&[Share2,'分享此轮到其他对话…',()=>openShare(app,c,turnIndex)],
+  [ListChecks,'多选几轮分享…',()=>openShare(app,c)],
+  c.status!=='archived'&&[Quote,'引用到输入框',()=>{write(prev=>[prev,text.replace(/^/gm,'> ')+'\n'].filter(Boolean).join('\n'));focus()},'divider'],
+  [Copy,'复制消息内容',()=>copyText(text)]
+ ])
+ const long=question.length>180||question.split('\n').length>4
  return <article>
- <div className="bubble">
- <div className={'ask '+(full||!long?'unfold':'')}><Rich text={x.text?.replace(/(^|\s)@([\w./-]+\.\w+(?::\d+(?:-\d+)?)?)/g,'$1\x60@$2\x60')} preview={preview}/></div>
+ <div className="bubble" tabIndex={0} {...menu(plain)}>
+ {card&&<ShareCard card={card}/>}
+ {question&&<div className={'ask '+(full||!long?'unfold':'')}><Rich text={question.replace(/(^|\s)@([\w./-]+\.\w+(?::\d+(?:-\d+)?)?)/g,'$1\x60@$2\x60')} preview={preview}/></div>}
  {long&&<button className="readMore" onClick={()=>F(!full)}>{full?'收起提问':'展开全文'}<ChevronDown/></button>}
- <div className="line askTools"><small>{clock(x.createdAt)}</small><Clip text={x.text}/><Icon label="复用提问" i={Pencil} doIt={()=>{write(x.text);document.querySelector<HTMLTextAreaElement>('.compose textarea')?.focus()}}/></div>
+ <div className="line askTools"><small>{clock(x.createdAt)}</small><Clip text={plain}/><Icon label="复用提问" i={Pencil} doIt={()=>{stage(c.chatId,card?.envelope);write(question);focus()}}/></div>
  </div>
+ <div tabIndex={0} {...menu(reply)}>
  <div className="line author"><Avatar role={role}/><b>{role?.name||'智能体'}</b><small className="cut">{model?.modelId}</small><small>{clock(x.updatedAt)}</small></div>
  <Steps show={()=>trace(x.executionId)} records={records} change={change} diff={file=>diff(x.executionId,file)}/>
  <Rich text={reply} preview={preview}/>
@@ -63,14 +78,17 @@ function Turn({x,records,trace,diff,preview,write,reload}:any){
         }
       })} /><Icon label="从此轮分叉" i={GitFork} doIt={() => fresh(c.roleId, c.directory, {
         parentChatId: c.chatId,
-        text: x.text
-      })} /><button onClick={() => trace(x.executionId)}><Activity />轨迹</button></div></article>;
+        text: plain
+      })} /><button onClick={() => trace(x.executionId)}><Activity />轨迹</button></div></div></article>;
 }
 export function Stream(props: any) {
   const {
     records,
     inputs
   } = props;
+  const turns=inputs.filter(x=>x.kind==='message'&&['succeeded','failed','interrupted'].includes(x.status))
+   .sort((a,b)=>a.queueOrder-b.queueOrder||a.createdAt.localeCompare(b.createdAt))
+  const indices=new Map(turns.map((x,i)=>[x.inputId,i+1]))
   const events = [...inputs, ...records.filter(x => x.kind === 'chat.shell_command')].sort((a, b) => a.createdAt.localeCompare(b.createdAt));
-  return <div className="reader">{events.map(x => x.inputId ? <Turn key={x.inputId} {...props} x={x} records={x.executionId ? records.filter(r => r.executionId === x.executionId) : []} /> : <Command key={x.sequence} d={x.data} />)}{!events.length && <Empty>暂无消息</Empty>}</div>;
+  return <div className="reader">{events.map(x => x.inputId ? <Turn turnIndex={indices.get(x.inputId)} key={x.inputId} {...props} x={x} records={x.executionId ? records.filter(r => r.executionId === x.executionId) : []} /> : <Command key={x.sequence} d={x.data} />)}{!events.length && <Empty>暂无消息</Empty>}</div>;
 }

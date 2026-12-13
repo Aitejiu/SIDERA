@@ -1,3 +1,5 @@
+import {ContextHost} from './ContextMenu'
+import {visibleTitle} from './task-space/shareText'
 import { useState, useEffect,useRef } from 'react';
 import { createRoot } from 'react-dom/client';
 import { MessagesSquare, Sun, PanelLeft, Menu as Bars, Plus, X } from 'lucide-react';
@@ -45,6 +47,7 @@ function App() {
     const request=++loadId.current
     const [chats, roles, configs, r, res, keys, mem, apps] = await Promise.all(['chats?includeArchived=1', 'roles?includeArchived=true', 'runtime-configs?includeArchived=true', 'runtimes', 'resources?includeArchived=true', 'credentials?includeRevoked=true', 'memory-connections?includeArchived=true', 'local-apps'].map(s => api(s, undefined, 'GET', s === 'runtimes')));
     if(request!==loadId.current)return
+    chats.forEach(c=>{c.title=visibleTitle(c.title)})
     chats.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
     update({
       chats,
@@ -153,7 +156,7 @@ function App() {
     ...extra
   });
   return <ctx.Provider value={{
-    ...db,visit:visit.current,project,openProject,pulse,invalidate,chatPulse,unread,theme,setTheme,width,setWidth,command:()=>{query('');pop('cmd')},
+    ...db,visit:visit.current,project,openProject,pulse,invalidate,chatPulse,unread,setUnread,theme,setTheme,width,setWidth,command:()=>{query('');pop('cmd')},
     refresh,
     seed,
     path,
@@ -186,6 +189,7 @@ function App() {
         side(true);
       }} />
  {section === 'chats' ? <Chat /> : <Studio key={path} />}
+ <ContextHost/>
  {popup === 'cmd' ? <Modal title="命令面板" close={close}><div onKeyDown={e => {
           const buttons = [...e.currentTarget.querySelectorAll<HTMLButtonElement>('.commands button')];
           const i = buttons.indexOf(e.target as HTMLButtonElement);

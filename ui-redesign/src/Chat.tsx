@@ -1,8 +1,11 @@
+import {contextMenu,copyText,ExternalApps} from './ContextMenu'
+import {visibleText} from './task-space/shareText'
+import {Share2,Copy,Mail,Square,ExternalLink,Columns3,Settings2} from 'lucide-react'
 import {TerminalProvider,TerminalTrigger,TerminalDrawer} from './workspace-terminal/WorkspaceTerminal'
 import { useState, useEffect, useRef } from 'react';
-import { Folder, GitBranch, Plus, PanelLeft, PanelRight, Pin, Archive, ArchiveRestore, Trash2, Ellipsis, Pencil, ChevronDown, ChevronRight, ListChecks, SquarePen, MessagesSquare, Download, FileClock, X, GitCompare, Files, GitPullRequest, CheckCircle2, Circle, FolderOpen,Search,RotateCcw,Sparkles,Check,ChevronDown as Down,PanelRightOpen,ListFilter,Clock3,Folders,Waypoints } from 'lucide-react';
+import { Folder, GitBranch, Plus, PanelLeft, PanelRight, Pin, Archive, ArchiveRestore, Trash2, Pencil, ChevronDown, ChevronRight, ListChecks, SquarePen, MessagesSquare, Download, FileClock, X, GitCompare, Files, GitPullRequest, CheckCircle2, Circle, FolderOpen,Search,RotateCcw,Sparkles,Check,ChevronDown as Down,PanelRightOpen,ListFilter,Clock3,Folders,Waypoints } from 'lucide-react';
 import {ProjectNav,TaskSpace} from './task-space/TaskSpace'
-import {ShareTrigger} from './task-space/Sharing'
+import {ShareTrigger,openShare} from './task-space/Sharing'
 import { Directory } from './Directory';
 import { ctx,api,useGet,notice, useApp, by, base, date, run, saved, Modal, SearchBox, Icon, Pop, Menu, Avatar, matches, Field, Empty } from './core';
 import { Composer } from './Composer';
@@ -46,7 +49,13 @@ function actions(app,c,start,extra:any[]=[]){
  await app.refresh()
  notice(result.changed?'标题已更新':'保留当前标题')
  }
- return arch?[[ArchiveRestore,'恢复对话',()=>move('/unarchive')],[Trash2,'永久删除',()=>move('')]]:[[Pencil,'重命名',()=>start(c.title)],[Sparkles,'智能总结标题',summarize],[Folder,'设置主话题 / 子话题',()=>app.pop(<AssignTopic c={c}/>)],[Pin,c.pinnedAt?'取消置顶':'置顶',async()=>{await api(path+'/pin',{pinned:!c.pinnedAt});await app.refresh()}],...extra,[Archive,'归档',()=>move('/archive')]]
+ return arch?[[ArchiveRestore,'恢复对话',()=>move('/unarchive')],[Trash2,'永久删除',()=>move(''),'danger']]:[[Share2,'分享到其他对话…',()=>openShare(app,c)],[Pencil,'重命名对话',()=>start(c.title),'divider'],[Sparkles,'智能总结标题',summarize],[Folder,'设置主话题 / 子话题',()=>app.pop(<AssignTopic c={c}/>)],[Pin,c.pinnedAt?'取消置顶':'置顶',async()=>{await api(path+'/pin',{pinned:!c.pinnedAt});await app.refresh()}],
+ [Mail,'标为未读',()=>app.setUnread(xs=>[...new Set([...xs,c.chatId])])],
+ c.directory&&[ExternalLink,'在外部应用打开',()=>app.pop(<ExternalApps chat={c}/>)],
+ [Copy,'复制会话 ID',()=>copyText(c.chatId)],
+ ...extra,
+ (app.running===c.chatId||c.runState==='running')&&[Square,'停止运行',()=>api(path+'/stop',{operationId:crypto.randomUUID()})],
+ [Archive,'归档',()=>move('/archive'),'danger']]
 }
 function Group({rows,name,add,level,icon,children}:any){
  const app=useApp(),[fold,F]=useState(false),[edit,E]=useState(false)
@@ -59,11 +68,16 @@ function Group({rows,name,add,level,icon,children}:any){
    await app.refresh()
    E(false)
  }
- return <section className={'branchGroup '+level}><div className="groupHead line">
+ const project=topics(app,rows[0]).path
+ const menu=contextMenu([
+  level!=='fixed'&&[Pencil,level==='main'?'重命名主话题':'重命名子话题',()=>E(true)],
+  custom&&[RotateCcw,'恢复默认名称',()=>update('')],
+  add&&[Plus,'在此新建对话',add],
+  level!=='fixed'&&project&&[Columns3,'打开项目任务空间',()=>{app.openProject(project);app.mob(false)}]
+ ])
+ return <section className={'branchGroup '+level}><div className="groupHead line" {...(!edit&&menu)}>
  {edit?<Edit value={name} cancel={()=>E(false)} save={update}/>:<>
  <button className="grow" aria-expanded={!fold} onClick={()=>F(!fold)}>{fold?<ChevronRight/>:<ChevronDown/>}{icon}<span className="grow cut" title={name}>{name}</span>{level!=='sub'&&<small>{rows.length}</small>}</button>
- {custom&&<Icon i={RotateCcw} label="恢复默认名称" doIt={()=>run(()=>update(''))}/>}
- {level!=='fixed'&&<Icon i={Pencil} label={'改名 '+name} doIt={()=>E(true)}/>}
  {add&&<Icon i={Plus} label={'在 '+name+' 新建'} doIt={add}/>}</>}
  </div>{branch&&(branch!==name||custom)&&<small className="actual" title={branch}>{rows.some(x=>topics(app,x).linked)?<Waypoints/>:<GitBranch/>}{branch}</small>}
  {!fold&&children}</section>
@@ -74,13 +88,13 @@ function ChatRow({c}:any){
  const active=!app.project&&app.current===c
  const recent=app.view===1,role=by(app.roles,'roleId',c.roleId)
  const workspace=topics(app,c)
- return <div className={'thread line'+(recent?' recent':'')} data-active={active}>
+ return <div className={'thread line'+(recent?' recent':'')} data-active={active} {...(!edit&&contextMenu(actions(app,c,E)))}>
  {edit?<Edit value={edit} save={async v=>{await rename(app,c,v);E('')}} cancel={()=>E('')}/>:<>
  {app.unread.includes(c.chatId)&&<i className="unread" title="未读"/>}
  {(app.running===c.chatId||c.queuePaused)&&<span className={c.queuePaused?'paused':'pulse'}/>}
  <button className="grow" title={c.title} onClick={launch} onDoubleClick={()=>E(c.title)}>{recent&&<Avatar role={role}/>}<span className="grow cut"><span className="cut">{c.title}</span>{recent&&<small className="cut">{role?.name||'Agent'} · {workspace.main}</small>}</span></button>
  {t?<Pop width={343} open={peek} on={P} button={<button className="progress" onMouseEnter={()=>{if(matchMedia('(hover:hover)').matches)P(true)}} aria-label={'查看待办 '+c.title}><ListChecks/>{t.completed}/{t.total}</button>}>{()=> <Todo todo={t}/>}</Pop>:<small>{date(c.updatedAt)}</small>}
- <Menu button={<button className="more" aria-label={'更多 '+c.title}><Ellipsis/></button>} items={actions(app,c,E)}/></>}
+ </>}
  </div>
 }
 function Side(){
@@ -214,7 +228,7 @@ function Conversation() {
   const download = () => {
     let a = document.createElement('a');
     a.download = c.title + '.md';
-    a.href = URL.createObjectURL(new Blob([data.records.filter(x => ['input.submitted', 'terminal', 'chat.shell_command'].includes(x.kind)).map(x => x.kind === 'input.submitted' ? '## ' + x.data.text : x.data.text || x.data.command + '\n' + x.data.stdout).join('\n\n')]));
+    a.href = URL.createObjectURL(new Blob([data.records.filter(x => ['input.submitted', 'terminal', 'chat.shell_command'].includes(x.kind)).map(x => x.kind === 'input.submitted' ? '## ' + visibleText(x.data.text) : visibleText(x.data.text) || x.data.command + '\n' + x.data.stdout).join('\n\n')]));
     a.click();
     URL.revokeObjectURL(a.href);
   };
@@ -255,7 +269,7 @@ function Conversation() {
  <TerminalTrigger/>
  <button aria-label="对话轨迹" title="轨迹" className="traceToggle" aria-pressed={scope!==null} onClick={()=>setScope(scope===null?'':null)}><Activity/><span>轨迹</span></button>
  <ShareTrigger chat={c}/>
- <Menu button={<button aria-label="对话菜单"><Ellipsis/></button>} items={actions(app,c,E,[[FolderOpen,'切换工作目录',editDir],...extras])}/></>:<b>新对话</b>}</header>
+ <Menu button={<button aria-label="对话菜单"><Settings2/></button>} items={actions(app,c,E,[[FolderOpen,'切换工作目录',editDir],...extras])}/></>:<b>新对话</b>}</header>
  {scope!==null&&!app.project&&<Trace key={scope} records={data.records} initial={scope} close={()=>setScope(null)}/>}
  <div className="chatHost" hidden={scope!==null}>
  {k && <div ref={scroll} className="grow scroll" onScroll={e => {

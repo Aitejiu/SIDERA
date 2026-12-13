@@ -1,3 +1,5 @@
+import {ShareCard} from './task-space/Sharing'
+import {useShareDraft,compose,parseShare,stage,visibleText} from './task-space/shareText'
 import {useTerminal} from './workspace-terminal/WorkspaceTerminal'
 import { useState, useEffect, useRef } from 'react';
 import { ArrowUp, ArrowDown, AtSign, Terminal, Plus, Command, WandSparkles, SquarePen, Shrink, Paperclip, FolderOpen, ShieldCheck, ChevronDown, ListChecks, Square, X, Brain, FilePlus, Check, Pencil, CornerUpLeft, FileCode, Orbit, GitBranch, Layers, Bug, GitCompare, ListTodo } from 'lucide-react';
@@ -49,6 +51,8 @@ export function Composer({
     p = 'chats/' + k,
     t = c?.todoSummary,
     usage = data.records.findLast(x => x.data?.contextWindow)?.data;
+  const card=useShareDraft(k)
+  useEffect(()=>{if(card)field.current?.focus()},[card])
   const queue = data.inputs.filter(x => ['queued', 'pending', 'submitted'].includes(x.status)),
     running = data.inputs.some(x => ['running', 'accepted', 'dispatching', 'waiting_approval'].includes(x.status));
   const skills = res.filter(x => x.kind === 'skill' && by(role?.resources || [], 'resourceId', x.resourceId));
@@ -64,7 +68,7 @@ export function Composer({
   ])
   if(!k||draft.trim()&&!draft.startsWith('/'))commands.delete('/compact')
   const slash = [...commands.keys(), ...skills.map(x => '/' + x.name)];
-  const shell = draft.startsWith('!');
+  const shell = !card&&draft.startsWith('!');
   const [fileQuery,query]=useState('')
   const [index,indexSet]=useState(0)
   const currentBranch=Object.values<any>(work).find(x=>x.workspaceDirectory===dir)?.git?.branch
@@ -108,9 +112,9 @@ export function Composer({
     });
   }
   async function send() {
-    if (busy || (!draft.trim()&&!quotes.length) || (shell && (attach.length||quotes.length))) return;
+    if (busy || (!draft.trim()&&!quotes.length&&!card) || (shell && (attach.length||quotes.length))) return;
     const text = draft.trim();
-    if (['/new', '/model', '/permission'].includes(text)) {
+    if (!card&&['/new', '/model', '/permission'].includes(text)) {
       choose(text);
       return;
     }
@@ -135,7 +139,7 @@ export function Composer({
       if (shell) await api(url + '/shell-commands', {
         commandId: id(),
         command: text.slice(1).trim()
-      });else if (text === '/compact') await api(url + '/compact', {
+      });else if (!card&&text === '/compact') await api(url + '/compact', {
         operationId: id()
       });else {
         const attachmentIds = file ? [(await api(url + '/attachments', file)).attachmentId] : undefined;
@@ -151,10 +155,11 @@ export function Composer({
         await api(url + '/inputs', {
           inputId: id(),
           kind: 'message',
-          text: [text,...attach.map(s=>'@'+s),...quotes].filter(Boolean).join('\n'),
+          text: compose(card?.envelope,[text,...attach.map(s=>'@'+s),...quotes].filter(Boolean).join('\n')),
           attachmentIds,
           projectRefs: refs.length && dir ? refs : undefined
         });
+        if(card)stage(k)
         setQuotes([]);
       }
       write('');
@@ -205,6 +210,7 @@ export function Composer({
     </button>
   </div>
  }):!dir&&panel==='@'?<button onClick={()=>{P('');editDir()}}><FolderOpen/>选择工作区</button>:<small>没有匹配项</small>}</div>}
+ {card&&<ShareCard card={card} remove={()=>stage(k)}/>}
  <div className="refs line wrap">{quotes.map((text,i)=><button key={i} className="chip terminalRef" title={text} aria-label="移除终端引用" onClick={()=>setQuotes(old=>old.filter((_,j)=>j!==i))}><Terminal/><span className="cut">{text.split('\n').slice(1).join(' ').trim()}</span><X/></button>)}{attach.map((v,i)=><button className="chip" key={i} aria-label={'移除 '+v} title={v} onClick={()=>setAttach(attach.filter(x=>x!==v))}><FileCode/>{base(v)}<X/></button>)}{file&&<button onClick={()=>F(undefined)}>{file.name}<X/></button>}</div>
  {shell&&<small><Terminal/> {attach.length||quotes.length?'请先移除引用 · ':''}Shell · {base(dir)||'未绑定工作目录'}</small>}
   <textarea ref={field} onFocus={() => {
@@ -213,6 +219,16 @@ export function Composer({
         if(e.key==='Escape'){P('');e.stopPropagation();return}
         if(e.nativeEvent.isComposing)return
         if(suggestions.length&&['ArrowUp','ArrowDown'].includes(e.key)){e.preventDefault();indexSet((index+(e.key==='ArrowDown'?1:-1)+suggestions.length)%suggestions.length);return}
+        if(e.key==='ArrowUp'&&!draft&&!card){
+          const last=data.inputs.findLast(x=>x.kind==='message')
+          if(last){
+           e.preventDefault()
+           const prev=parseShare(last.text)
+           if(prev)stage(k,prev.envelope)
+           write(prev?.note??visibleText(last.text))
+          }
+          return
+        }
         if (e.key === 'Enter' && !e.shiftKey) {
           e.preventDefault();
           if (suggestions.length) choose(suggestions[index]||suggestions[0]);else run(send);
@@ -261,15 +277,16 @@ export function Composer({
           });
           reload();
         })} />}
- <Icon i={ArrowUp} className="primary send" label={running ? '排队发送' : '发送'} disabled={busy || (!draft.trim()&&!quotes.length) || !rid || (shell&&(attach.length>0||quotes.length>0))} doIt={() => run(send)} /></div>
+ <Icon i={ArrowUp} className="primary send" label={running ? '排队发送' : '发送'} disabled={busy || (!draft.trim()&&!quotes.length&&!card) || !rid || (shell&&(attach.length>0||quotes.length>0))} doIt={() => run(send)} /></div>
  </div>
  {!k&&<div className="ideas">{[[Layers,'梳理项目架构'],[GitCompare,'审查近期改动'],[Bug,'定位测试失败'],[ListTodo,'制定实施计划']].map(([I,s]:any)=><button key={s} onClick={()=>insert(s)}><I/>{s}</button>)}</div>}
  </div>;
 }
 function Queue({x,p,reload,current}:any){
- const [editing,E]=useState(false),[value,V]=useState(x.text)
+ const card=parseShare(x.text)
+ const [editing,E]=useState(false),[value,V]=useState(card?.note??visibleText(x.text))
  const act=(suffix,body,method='POST')=>run(async()=>{await api(p+'/inputs/'+x.inputId+suffix,body,method);E(false);reload()})
- return <div className="line"><small>排队中</small>{editing?<><input value={value} onChange={e=>V(e.target.value)}/><Icon label="保存" i={Check} doIt={()=>act('',{expectedRevision:x.revision,text:value},'PATCH')}/><Icon label="取消" i={X} doIt={()=>E(false)}/></>:<><span className="cut grow">{x.text}</span>
+ return <div className="line"><small>排队中</small>{editing?<><input value={value} onChange={e=>V(e.target.value)}/><Icon label="保存" i={Check} doIt={()=>act('',{expectedRevision:x.revision,text:compose(card?.envelope,value)},'PATCH')}/><Icon label="取消" i={X} doIt={()=>E(false)}/></>:<><span className="cut grow">{visibleText(x.text)}</span>
  {current&&<button onClick={()=>{if(confirm('打断当前执行并立即发送这条消息？'))act('/interrupt-and-send',{operationId:id(),expectedCurrentInputId:current.inputId})}}>打断并发送</button>}
  <Icon label="编辑" i={Pencil} doIt={()=>E(true)}/><Icon label="撤回" i={CornerUpLeft} doIt={()=>act('/withdraw',{expectedRevision:x.revision})}/></>}</div>
 }

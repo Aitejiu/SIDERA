@@ -16,8 +16,8 @@
 .groupHead .grow{padding:4px 2px;gap:6px;font-weight:600}
 .groupHead>.grow>svg:first-child{width:12px;color:var(--quiet)}
 .groupHead .grow small{font-size:11px;padding-left:2px}
-.groupHead>.icon,.thread .more{opacity:0;width:23px;flex:none;padding:3px;transition:opacity .15s}
-.groupHead:is(:hover,:focus-within)>.icon,.thread:is(:hover,:focus-within) .more,.more[aria-expanded=true]{opacity:1}
+.groupHead>.icon{opacity:.75;width:23px;flex:none;padding:3px;transition:opacity .15s}
+.groupHead:is(:hover,:focus-within)>.icon{opacity:1}
 .branchGroup.main,.branchGroup.fixed{margin-bottom:13px}
 .branchGroup.sub{padding-left:11px;margin:1px 0 4px 5px;border-left:1px solid var(--edge)}
 .branchGroup.sub .groupHead .grow{font-weight:500;color:var(--sub);font-size:12px}
@@ -144,7 +144,7 @@
 .workspace .drawer .mono i{user-select:none;flex:none;margin-right:5px}
 .workspace .drawer .pair>div{line-height:1.8}
 .workspace .drawer .tree svg{color:var(--quiet)}
-@media(hover:none){.thread .more,.groupHead>.icon{opacity:1}}
+@media(hover:none){.groupHead>.icon{opacity:1}}
 @media(min-width:1101px){.app.workspace:has(.drawer) .drawer{max-width:calc(100vw - 650px)}}
 @media(max-width:800px){
  .app.workspace.mobile .side{left:0;width:320px!important;max-width:88vw;display:flex}
@@ -158,7 +158,7 @@
  .workspace .hamb{top:12px}
  .workspace .crumb{padding-left:43px}
  .workspace .crumb>.icon{display:none}
- .workspace .thread .more,.workspace .groupHead>.icon{opacity:1}
+ .workspace .groupHead>.icon{opacity:1}
 }
 @container(max-width:710px){
  .workspace .toolbar .roleName{display:none}
@@ -246,3 +246,29 @@
 .commandChoice+.commandChoice>small{border-top:1px solid var(--edge);margin-top:4px;padding-top:10px}
 .commandChoice span small{font-size:11px;margin-top:2px}
 .suggest:has(.commandChoice){width:min(368px,100%);max-height:min(40dvh,352px)}
+
+.desktopMenu{position:fixed;z-index:2000;width:min(238px,100vw - 24px);max-height:min(calc(100vh - 24px),520px);overflow:auto;border:1px solid var(--edge);background:var(--paper);color:var(--ink);border-radius:8px;box-shadow:0 8px 36px #0002,0 2px 6px #0001;padding:5px;overscroll-behavior:contain}
+.desktopMenu button{width:100%;min-height:34px;justify-content:flex-start;gap:10px;padding:6px 10px;font-size:13px}
+.desktopMenu button svg{width:16px;height:16px;color:var(--sub)}
+.desktopMenu button:focus{background:var(--hover);outline:none}
+.desktopMenu :is(.divider,.danger){margin-top:5px;position:relative}
+.desktopMenu :is(.divider,.danger)::before{content:'';position:absolute;left:5px;right:5px;top:-3px;border-top:1px solid var(--edge)}
+.desktopMenu button.danger,.desktopMenu button.danger svg{color:var(--bad)}
+[aria-haspopup=menu]{-webkit-touch-callout:none}
+.bubble:has(.conversationShare){background:none;padding:0;width:min(352px,82%)}
+.bubble:has(.conversationShare) .ask{margin-top:6px;background:var(--soft);padding:10px 14px;border-radius:8px 8px 3px 8px}
+button.conversationShare{display:grid;grid-template-columns:minmax(0,1fr);width:100%;justify-content:stretch;text-align:left;gap:8px;border:1px solid var(--edge);border-radius:8px;background:var(--panel);padding:14px 16px;white-space:normal}
+.conversationShare:hover{background:var(--soft)}
+.conversationShare>.line{color:var(--sub);font-size:12px}
+.conversationShare>.line:first-child svg,.stagedShare svg{color:var(--accent,#465bb3)}
+.conversationShare small{margin-left:auto;font-size:11px}
+.conversationShare b{font-size:15px}
+.shareExcerpt{font-size:13px;line-height:1.6;white-space:pre-line;color:var(--sub);display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden;overflow-wrap:anywhere}
+.conversationShare>.line:last-child{border-top:1px solid var(--edge);padding-top:9px;justify-content:space-between;color:var(--ink)}
+.stagedShare{padding:4px 6px;margin:7px 8px 3px;border:1px solid var(--edge);background:var(--soft);border-radius:8px}
+.stagedShare button{font-size:12px;color:var(--sub);text-align:left}
+.stagedShare b{display:block;color:var(--ink);font-size:13px;margin-bottom:3px}
+.stagedShare svg{flex:none}
+.modal.sheet[aria-label="对话分享"]{animation:shareSlide .16s ease-out}
+@keyframes shareSlide{from{transform:translateX(24px);opacity:.65}}
+@media(max-width:600px){.workspace .bubble:has(.conversationShare){padding:0;width:92%}}

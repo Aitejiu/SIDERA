@@ -1,3 +1,5 @@
+import {contextMenu,copyText,ExternalApps} from './ContextMenu'
+import {Copy,GitCompare as Compare} from 'lucide-react'
 import {useTerminal} from './workspace-terminal/WorkspaceTerminal'
 import {Rich} from './Stream'
 import { useEffect, useState } from 'react';
@@ -36,7 +38,7 @@ export function Drawer({
 }: any) {
   const {
       current,
-      apps,
+      apps,pop,
       work,
       refresh
     } = useApp(),
@@ -92,6 +94,15 @@ export function Drawer({
     if(terminal)rememberNative(appId)
     else I(appId)
   });
+  function fileMenu(file,isFolder=false,changed=false){
+   return contextMenu([
+    [AtSign,'引用到对话 (@file)',()=>{setAttach(xs=>[...new Set([...xs,file])]);open(null);document.querySelector<HTMLTextAreaElement>('.compose textarea')?.focus()}],
+    !isFolder&&[FileCode,'查看文件',()=>preview(file)],
+    (changed||git?.changedFiles?.some(f=>path(f)===file))&&[Compare,'查看 Diff',()=>open({tab:2,file})],
+    [Copy,'复制相对路径',()=>copyText(file),'divider'],
+    [ExternalLink,'在外部编辑器 / 终端打开',()=>pop(<ExternalApps chat={current} path={file}/>)]
+   ])
+  }
   const code = data?.content || '';
   return <aside className={full?"drawer immersive":"drawer"} style={{
     width
@@ -112,7 +123,7 @@ export function Drawer({
         run(refresh);
       }} /><Icon label={full?'退出全屏':'全屏'} i={full?Minimize2:Maximize2} doIt={()=>setFull(!full)}/><Icon label="收起工作区" i={X} doIt={() => open(null)} /></header>
 
- {tab === 0 && !file && <><SearchBox q={q} set={Q} hint="搜索工作区文件" /><div className="scroll tree">{tree.filter(x => matches(q, x.path)).map(x => <button key={x.path} style={{
+ {tab === 0 && !file && <><SearchBox q={q} set={Q} hint="搜索工作区文件" /><div className="scroll tree">{tree.filter(x => matches(q, x.path)).map(x => <button key={x.path} {...fileMenu(x.path,x.kind==='directory')} style={{
           paddingLeft: q ? 12 : 14 * x.path.split('/').length
         }} onClick={() => x.kind === 'directory' ? D(folders.includes(x.path) ? folders.filter(v => v !== x.path) : [...folders, x.path]) : preview(x.path)}>{x.kind === 'directory' ? <Folder /> : <FileCode />}<span className="grow cut">{q ? x.path : x.name}</span><small>{x.sizeBytes != null ? x.sizeBytes + ' B' : ''}</small></button>)}</div></>}
  {tab === 0 && file && <><div className="line strip"><Icon i={ArrowLeft} label="返回文件树" doIt={() => open({
@@ -130,7 +141,7 @@ export function Drawer({
             block: 'center'
           });
         }} className={i+1>=line && i+1<=(drawer.end||line) ? 'on' : ''} onClick={() => preview(file, i + 1)}><i>{i + 1}</i><span>{s.split(/(\b(?:function|const|let|return|import|async|await|class|export|throw|new)\b|"[^"]*"|'[^']*'|\/\/.*$)/g).map((x,j)=>j%2?<em key={j}>{x}</em>:x)}</span></div>)}</div>}</>}
- {tab === 1 && <div className="form"><b><GitBranch /> {git?.branch} · {git?.headShortSha}</b>{git?.changedFiles?.map(f => <button key={path(f)} onClick={() => open({
+ {tab === 1 && <div className="form"><b><GitBranch /> {git?.branch} · {git?.headShortSha}</b>{git?.changedFiles?.map(f => <button key={path(f)} {...fileMenu(path(f),false,true)} onClick={() => open({
         tab: 2,
         file: path(f)
       })}>{f.status} {path(f)}</button>)}{!git?.changedFiles?.length && <Empty>{git?.statusAvailable ? '工作区干净，暂无未提交变更' : 'Git 状态不可用'}</Empty>}</div>}

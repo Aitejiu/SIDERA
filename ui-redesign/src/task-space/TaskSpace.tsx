@@ -4,7 +4,7 @@ import {api,base,id,Icon,Modal,Pick,Field,by,useApp,useGet,saved,notice,Empty,Ta
 import {Rich} from '../Stream'
 import {Packets} from './Sharing'
 import {Action,roleOptions,boardPath,categories,states} from './shared'
-import {FocusTask,Details,TaskEditor,ChatLink,tasksPath,endpoint} from './Details'
+import {FocusTask,taskMenu,Details,TaskEditor,ChatLink,tasksPath,endpoint} from './Details'
 
 export function ProjectNav({path}){
  const app=useApp(),s=by(app.summaries,'projectKey',path)||{}
@@ -52,12 +52,12 @@ function Card({t,open}){
  },[])
  const {data}=useGet(visible?endpoint(t):undefined,app.pulse)
  const count=data?.shares.filter(s=>!s.revokedAt).length
- return <div ref={el} className="taskRow">
- <button onClick={open} className="taskBody"><small className={'cat '+t.category}>{categories[t.category]}</small><b>{t.title}</b>
+ return <div ref={el} className="taskRow" {...taskMenu(app,t,open)}>
+ <button onClick={()=>open()} className="taskBody"><small className={'cat '+t.category}>{categories[t.category]}</small><b>{t.title}</b>
  {todo?.total>0&&<small className="cut">{todo.completed}/{todo.total} · {todo.activeText||'待办'}</small>}
  {(t.branch||t.worktreePath)&&<small className="cut" title={t.worktreePath}><GitBranch/> {t.branch||base(t.worktreePath)}</small>}</button>
  <div className="line wrap"><small className="cut grow">{role?.name||'未分配'}</small>
- {count>0&&<button onClick={open} title="关联分享"><Share2/>{count}</button>}
+ {count>0&&<button onClick={()=>open()} title="关联分享"><Share2/>{count}</button>}
  {pulse&&!t.sessionDetached&&<small className={pulse.runState}><Activity/> {pulseLabel[pulse.runState]}</small>}<ChatLink t={t}/></div>
  </div>
 }
@@ -82,12 +82,12 @@ export function TaskSpace({project}){
  <Tabs value={view} on={V} items={[<><Columns3/>看板</>,<><List/>列表</>]}/>
  <button className="primary" onClick={()=>D('new')}><Plus/>新建任务</button></div>
  {data.stats.needsMe>0&&<section className="focusBand"><div className="line"><Inbox/><b>需要我处理</b>{data.stats.needsMe}</div>
- {lane('needs_me').map(t=><FocusTask key={t.taskId+':'+t.revision} t={t} open={()=>D(t)}/>)}</section>}
+ {lane('needs_me').map(t=><FocusTask key={t.taskId+':'+t.revision} t={t} open={(tab=0)=>D({...t,tab})}/>)}</section>}
  <div className={view?'taskList':'lanes'}>
  {['backlog','in_progress','done'].map((k,i)=>{
   const rows=lane(k),I=[CircleDashed,Circle,CheckCircle2][i]
   return <section key={k} className={'lane '+k}><div className="line"><I/><b>{states[k]}</b><small>{rows.length||''}</small></div>
-  {rows.map(t=><Card key={t.taskId} t={t} open={()=>D(t)}/>)}
+  {rows.map(t=><Card key={t.taskId} t={t} open={(tab=0)=>D({...t,tab})}/>)}
   {!rows.length&&(i===0?<button className="addFirst" onClick={()=>D('new')}><Plus/>添加任务</button>:<small className="noTask">{i===1?'暂无进行中的任务':'暂无已完成任务'}</small>)}</section>
  })}</div></div>
  {wide&&tools&&<div className="toolsPanel scroll"><ProjectTools data={data}/></div>}

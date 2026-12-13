@@ -1,3 +1,5 @@
+import {contextMenu} from '../ContextMenu'
+import {CircleDashed,Circle,CheckCircle2,UserRound} from 'lucide-react'
 import {useState} from 'react'
 import {Archive,ArrowRight,MessagesSquare,Share2} from 'lucide-react'
 import {Field,Modal,Tabs,Pick,useApp,useGet,api,notice,id,by,date,clock,Empty,Icon} from '../core'
@@ -16,11 +18,27 @@ async function handoff(t,kind,note,extra={}){
  await api(endpoint(t)+'/handoff',{expectedRevision:t.revision,operationId:id(),kind,note,...extra})
  notice('已提交 · '+types[kind])
 }
+export function taskMenu(app,t,open){
+ const patch=async fields=>{
+  await api(endpoint(t),{expectedRevision:t.revision,...fields},'PATCH')
+  app.invalidate()
+ }
+ return contextMenu([
+  t.activeChatId&&!t.sessionDetached&&[MessagesSquare,'打开关联对话',()=>app.go('chats/'+t.activeChatId)],
+  [UserRound,'转交其他角色…',()=>open(1)],
+  ...['backlog','in_progress','done'].filter(k=>k!==t.status).map((status,i)=>[
+   {backlog:CircleDashed,in_progress:Circle,done:CheckCircle2}[status],'移至'+states[status],
+   ()=>patch({status,needsMeReason:null}),i===0?'divider':''
+  ]),
+  [Archive,'归档任务',()=>{if(confirm('归档此任务？'))return patch({archived:true})},'danger']
+ ])
+}
 export function FocusTask({t,open}){
+ const app=useApp()
  const [note,N]=useState(''),q=t.pulse?.pendingQuestion
  const rework=!t.sessionDetached&&(t.activeChatId||t.ownerRoleId)
- return <div className="focusTask stack">
- <div className="line"><small>{reasons[t.effectiveNeedsMeReason]}</small><button className="grow" onClick={open}><b>{t.title}</b></button><ChatLink t={t}/></div>
+ return <div className="focusTask stack" {...taskMenu(app,t,open)}>
+ <div className="line"><small>{reasons[t.effectiveNeedsMeReason]}</small><button className="grow" onClick={()=>open()}><b>{t.title}</b></button><ChatLink t={t}/></div>
  <p>{q?.prompt||t.progressSummary||t.goalSummary}</p>
  {q?.options?.length>0&&<div className="line wrap">{q.options.map(x=><button key={x} aria-pressed={note===x} onClick={()=>N(x)}>{x}</button>)}</div>}
  <Field label="" placeholder={q?'回复提问…':'处理意见…'} value={note} on={N}/>
@@ -65,7 +83,7 @@ function Relay({t,space,close}){
  <div className="line"><small className="grow">转交后将唤醒接收角色</small><Action className="primary" disabled={!role} submit={send}>确认转交<ArrowRight/></Action></div></>
 }
 export function Details({task,close}){
- const app=useApp(),[tab,T]=useState(0),{data,error}=useGet(endpoint(task),app.pulse)
+ const app=useApp(),[tab,T]=useState(task.tab||0),{data,error}=useGet(endpoint(task),app.pulse)
  const t=data?.task
  return <Modal title="任务详情" drawer close={close}>
  {t?<><div className="line"><b className="grow">{t.title}</b><small>{states[t.effectiveStatus]}</small><ChatLink t={t}/></div>
