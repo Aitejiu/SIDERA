@@ -61,6 +61,21 @@ import {
   sendChatError
 } from './routes/chats.js';
 import { registerChatWorkspaceRoutes } from './routes/chat-workspace.js';
+import {
+  registerWorkspaceTerminalRoutes,
+  type WorkspaceTerminalStreamController
+} from './routes/workspace-terminals.js';
+import {
+  WorkspaceInspectorError,
+  resolveChatAuthorizedTarget,
+  verifyResolvedChatTargetIdentity
+} from './workspace-inspector.js';
+import {
+  WorkspaceTerminalError,
+  WorkspaceTerminalManager,
+  type PtySpawner,
+  type WorkspaceTerminalDirectoryResolver
+} from './workspace-terminal/index.js';
 import { registerMemoryConnectionRoutes } from './routes/memory-connections.js';
 import {
   registerSkillImportRoutes,
@@ -140,6 +155,8 @@ export interface CreateSideraAppOptions {
   readonly dispatchQuietWindowMs?: number;
   /** Optional override for background Codex-style chat title summarization (`null` disables, `'runtime'` forces built-in runtime summarizer). */
   readonly chatTitleSummarizer?: ChatTitleSummarizer | 'runtime' | null;
+  /** Optional PTY spawner seam for isolated workspace terminal tests. */
+  readonly workspaceTerminalSpawner?: PtySpawner;
 }
 
 export interface HealthModuleState {
@@ -235,7 +252,11 @@ async function closeResources(
     readonly dispatchCoordinator?: DispatchCoordinator;
     readonly titleSummarizer?: ChatTitleSummarizer;
   },
-  runtimeUpdater: RuntimeUpdater | undefined = undefined
+  runtimeUpdater: RuntimeUpdater | undefined = undefined,
+  workspaceTerminalCleanup?: {
+    readonly streams?: WorkspaceTerminalStreamController;
+    readonly manager?: WorkspaceTerminalManager;
+  }
 ): Promise<void> {
   let primaryError: unknown;
 
@@ -277,10 +298,18 @@ async function closeResources(
     }
   }
 
-  // Close open interactive-terminal SSE observers before draining Fastify ingress.
+  // Close open interactive-terminal and workspace-terminal SSE observers before draining Fastify ingress.
   if (interactiveTerminalStreams) {
     try {
       interactiveTerminalStreams.closeStreams();
+    } catch (error) {
+      primaryError ??= error;
+    }
+  }
+
+  if (workspaceTerminalCleanup?.streams) {
+    try {
+      workspaceTerminalCleanup.streams.closeStreams();
     } catch (error) {
       primaryError ??= error;
     }
@@ -300,6 +329,15 @@ async function closeResources(
   if (app) {
     try {
       await app.close();
+    } catch (error) {
+      primaryError ??= error;
+    }
+  }
+
+  // Terminate owned workspace terminal PTY sessions cleanly.
+  if (workspaceTerminalCleanup?.manager) {
+    try {
+      await workspaceTerminalCleanup.manager.close();
     } catch (error) {
       primaryError ??= error;
     }
@@ -547,6 +585,8 @@ export async function createSideraApp(
   let modules: SideraModules | undefined = options.modules;
   const loginHost = options.runtimeLoginHost ?? new UnavailableLoginHost();
   let interactiveTerminalStreams: InteractiveTerminalStreamController | undefined;
+  let workspaceTerminalStreams: WorkspaceTerminalStreamController | undefined;
+  let workspaceTerminals: WorkspaceTerminalManager | undefined;
   const cliAuth = new CliAuthManager({ dataDir: options.dataDir });
   const uiEvents = new UiEventBus();
   let dispatchCoordinator: DispatchCoordinator | undefined;
@@ -810,6 +850,61 @@ export async function createSideraApp(
         ? {}
         : { systemPathPicker: options.systemPathPicker })
     });
+    const workspaceTerminalDirectoryResolver: WorkspaceTerminalDirectoryResolver = {
+      async resolveChatDirectory(chatId: string) {
+        try {
+          const target = await resolveChatAuthorizedTarget(
+            openedModules.chat.service,
+            chatId,
+            undefined,
+            workspaceRoots.getAuthorizedRoots(),
+            { requireFile: false }
+          );
+          verifyResolvedChatTargetIdentity(target);
+          if (!target.isDirectory) {
+            throw new WorkspaceTerminalError(
+              409,
+              'chat_directory_unavailable',
+              'The chat workspace path is not a directory.'
+            );
+          }
+          return { chatId, directory: target.targetPath };
+        } catch (error) {
+          if (error instanceof WorkspaceTerminalError) throw error;
+          if (error instanceof ChatModuleError) {
+            const code = error.reasonCode ?? error.code;
+            if (code === 'chat_not_found') {
+              throw new WorkspaceTerminalError(404, 'chat_not_found', error.message);
+            }
+          }
+          if (error instanceof WorkspaceInspectorError) {
+            if (error.code === 'workspace_no_directory') {
+              throw new WorkspaceTerminalError(
+                409,
+                'chat_directory_missing',
+                'This chat does not have an associated workspace directory.'
+              );
+            }
+            if (error.code === 'project_not_authorized') {
+              throw new WorkspaceTerminalError(
+                403,
+                'workspace_root_unauthorized',
+                error.message
+              );
+            }
+            throw new WorkspaceTerminalError(error.status, error.code, error.message);
+          }
+          throw error;
+        }
+      }
+    };
+    workspaceTerminals = new WorkspaceTerminalManager({
+      directoryResolver: workspaceTerminalDirectoryResolver,
+      ...(options.workspaceTerminalSpawner === undefined
+        ? {}
+        : { spawner: options.workspaceTerminalSpawner })
+    });
+    workspaceTerminalStreams = registerWorkspaceTerminalRoutes(app, workspaceTerminals);
     registerMemoryConnectionRoutes(app, openedModules.memoryConnections);
     const startedAt = new Date().toISOString();
     const healthModules = moduleStates(openedModules);
@@ -896,6 +991,13 @@ export async function createSideraApp(
         return sendChatError(reply, error);
       }
       if (error instanceof MemoryConnectionError) {
+        reply.code(error.status);
+        return {
+          error: error.code,
+          message: error.message
+        };
+      }
+      if (error instanceof WorkspaceTerminalError) {
         reply.code(error.status);
         return {
           error: error.code,
@@ -1023,7 +1125,11 @@ export async function createSideraApp(
             dispatchCoordinator: activeDispatchCoordinator,
             ...(titleSummarizer === undefined ? {} : { titleSummarizer })
           },
-          runtimeUpdater
+          runtimeUpdater,
+          {
+            ...(workspaceTerminalStreams === undefined ? {} : { streams: workspaceTerminalStreams }),
+            ...(workspaceTerminals === undefined ? {} : { manager: workspaceTerminals })
+          }
         );
         return closePromise;
       }
@@ -1047,7 +1153,11 @@ export async function createSideraApp(
           ...(dispatchCoordinator === undefined ? {} : { dispatchCoordinator }),
           ...(titleSummarizer === undefined ? {} : { titleSummarizer })
         },
-        runtimeUpdater
+        runtimeUpdater,
+        {
+          ...(workspaceTerminalStreams === undefined ? {} : { streams: workspaceTerminalStreams }),
+          ...(workspaceTerminals === undefined ? {} : { manager: workspaceTerminals })
+        }
       );
     } catch (cleanupError) {
       if (typeof error === 'object' && error !== null) {

@@ -6,7 +6,7 @@ import {
   useSyncExternalStore
 } from 'react';
 import { createPortal } from 'react-dom';
-import { Check, ChevronDown, Code2, FolderOpen } from 'lucide-react';
+import { Check, ChevronDown, Code2, FolderOpen, Terminal } from 'lucide-react';
 
 import { ApiError, chatApi } from '../../shared/api/client.js';
 import { isTopOverlay, pushOverlay, removeOverlay } from '../../shared/ui/overlayStack.js';
@@ -334,7 +334,12 @@ export function OpenInAppButton({
       ? `${preferred.name}${relativePath ? `：${relativePath}` : ''}`
       : `在 ${preferred.name} 打开${relativePath ? `文件 ${relativePath}` : '工作区目录'}`
   }${inlineError ? `（${inlineError}）` : ''}`;
-  const PrimaryIcon = preferred.kind === 'editor' ? Code2 : FolderOpen;
+  const PrimaryIcon =
+    preferred.kind === 'editor'
+      ? Code2
+      : preferred.kind === 'terminal'
+        ? Terminal
+        : FolderOpen;
 
   return (
     <span
@@ -367,7 +372,7 @@ export function OpenInAppButton({
         aria-label={caretAriaLabel}
         aria-haspopup="menu"
         aria-expanded={menuOpen}
-        title="选择本机编辑器或系统打开方式"
+        title="选择本机编辑器、终端或系统打开方式"
         disabled={disabled}
         aria-disabled={disabled || opening}
         onClick={() => {
@@ -434,6 +439,8 @@ export function OpenInAppButton({
         >
           {apps.map((app) => {
             const isSelected = app.id === preferred.id;
+            const OptionIcon =
+              app.kind === 'editor' ? Code2 : app.kind === 'terminal' ? Terminal : FolderOpen;
             return (
               <button
                 key={app.id}
@@ -450,6 +457,7 @@ export function OpenInAppButton({
                 }}
               >
                 <span className="open-in-app__option-main">
+                  <OptionIcon size={12} aria-hidden="true" />
                   <span>{app.name}</span>
                   {app.supportsLine && relativePath !== undefined && line !== undefined ? (
                     <span className="open-in-app__line-tag">L{line}</span>

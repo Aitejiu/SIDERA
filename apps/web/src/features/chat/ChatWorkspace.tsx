@@ -269,6 +269,7 @@ import type {
 import { RuntimeBrandIcon } from '../runtimes/RuntimeBrandIcon.js';
 import { ActorAvatar } from '../roles/ActorAvatar.js';
 import { describeRuntimeImageCapability, runtimeDisplayName } from '../runtimes/runtimeCatalog.js';
+import { WorkspaceTerminalDrawerSlot } from '../workspace-terminal/index.js';
 
 const EMPTY_MENTION_TREE_MAP: ReadonlyMap<string, readonly ChatWorkspaceTreeEntry[]> = new Map();
 
@@ -8486,6 +8487,12 @@ function ChatWorkspaceSession({
               !compacting &&
               !permissionBusy
             }
+          />
+          <WorkspaceTerminalDrawerSlot
+            chatId={data.chat.chatId}
+            chatDirectory={data.chat.directory}
+            gitBranch={effectiveWorkspaceSummary?.git?.branch ?? undefined}
+            onQuoteText={quoteSelectedText}
           />
           </div>
       </div>
