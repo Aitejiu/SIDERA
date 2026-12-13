@@ -9,9 +9,10 @@
 > **强制防错门禁（2026-12-07 固化，2026-12-11 增加断流自愈守护）**：启动或派发任何开发/审查角色前，**必须**先读取 [roles-and-verification-governance.md](docs/private/development/roles-and-verification-governance.md) 与 [herdr-team.json](docs/private/development/herdr-team.json)，并运行 `node docs/private/development/verify-role-binding.mjs` 校验实际存活终端的 CLI/模型启动参数与落库角色表 100% 一致且独立错误自愈守护 `herdr-error-watchdog.mjs` 存活（校验不过严禁发送 `GO`）：
 
 - **Main**（`Manager`）：需求、架构、设计、模块实施计划、审查结论研判与后续执行调整、争议诊断和模块最终验收。Main 不写产品实现代码或测试，也不挂起轮询等待；空闲待命，由 Executor / Reviewer / Verifier 通过 `hc send t3d` 事件唤醒。当前运行于本机 Antigravity CLI（可见 Herdr 终端 `t3d`，稳定原生会话 `4cfdcf58-35a3-4abb-925f-1925aee066e3`）。
-- **Executor**（`Executor`）：按 Main 有界模块计划写代码与同步白盒测试；**2026-12-11 用户指示升级固定绑定 `Antigravity CLI`（`agy --model gemini-4-hydrogen-xhigh --dangerously-skip-permissions`，即 `Gemini 4 Hydrogen (XHigh)`）**。先零工具 READY 核验再 GO；模块间持续复用同一原生会话，不自行换模型或新建替代会话；完成后通知 Main 交 `CodeReviewer` 审查，遇执行模糊或需确认边界直接通过 `hc send t3d` 向 Main 确认。
-- **Verifier**（`Verifier`）：实验与拟人核验者，**2026-12-11 用户指示升级固定绑定 `Antigravity CLI`（`agy --model gemini-4-hydrogen-xhigh --dangerously-skip-permissions`，即 `Gemini 4 Hydrogen (XHigh)`）**；严禁改产品业务源码，仅在隔离临时环境（或 Main 显式授权的实操沙盒目录）执行黑盒/真机验证计划并产出实测报告。
-- **CodeReviewer / UxReviewer / QaReviewer**（对应同名 Herdr Tab）：只读独立审查角色，**当前全部固定绑定 `Antigravity CLI`（`agy --model gemini-4-neon-high --dangerously-skip-permissions`）**，绝不编写大段代码。其中 `CodeReviewer` 每轮先读 [REVIEW.md](REVIEW.md) 执行源码合同、静态/定向 Guard 消融与反过度防御审查；`QaReviewer` 制定黑盒能力验证计划直发 `Verifier` 执行并审定结果（**2026-12-08 固化节奏：每个模块的 Review 环节均同步执行 `CodeReviewer` 白盒审查 + `QaReviewer` × `Verifier` 模块细粒度功能点黑盒验证；全部模块完成后再执行跨模块多功能串联多 Trace 黑盒验证**）；`UxReviewer` 按 Google `gemini-frontend-design` + Vercel `web-design-guidelines` + `impeccable`/`oil-ui` 与实景截图审查界面交互（**统一留到全部功能模块完成后集中执行，不在单模块阶段逐次派发**）。所有审查角色每轮使用独立新会话（零工具 READY + 模型核验后再 GO，替换时先关旧空闲 Reviewer Tab），审查完成后**直接通知 Main（`t3d`）**，由 Main 决策下一步。
+- **Executor**（`Executor`）：按 Main 有界模块计划写代码与同步白盒测试；**2026-12-13 用户指示切换绑定 `Antigravity CLI`（`agy --model gemini-4-neon-xhigh --dangerously-skip-permissions`，即 `Gemini 4 Neon (XHigh)`）**。先零工具 READY 核验再 GO；模块间持续复用同一原生会话（同 CLI 切模型走 `--conversation <uuid>` 无损恢复，不关 Tab 丢上下文）；完成后通知 Main 交 `CodeReviewer` 审查，遇执行模糊或需确认边界直接通过 `hc send t3d` 向 Main 确认。
+- **Verifier**（`Verifier`）：实验与拟人核验者，**2026-12-13 用户指示切换绑定 `Antigravity CLI`（`agy --model gemini-4-neon-xhigh --dangerously-skip-permissions`，即 `Gemini 4 Neon (XHigh)`）**；严禁改产品业务源码，仅在隔离临时环境（或 Main 显式授权的实操沙盒目录）执行黑盒/真机验证计划并产出实测报告。
+- **CodeReviewer / UxReviewer / QaReviewer**（对应同名 Herdr Tab）：只读独立审查角色，**2026-12-13 用户指示全部固定绑定 `Antigravity CLI`（`agy --model gemini-4-carbon-medium --dangerously-skip-permissions`）**，绝不编写大段代码。其中 `CodeReviewer` 每轮先读 [REVIEW.md](REVIEW.md) 执行源码合同、耦合扩散度、静态/定向 Guard 消融与反过度防御审查；`QaReviewer` 制定黑盒能力验证计划直发 `Verifier` 执行并审定结果（**2026-12-13 固化按需增量节奏：每个新功能点/分支标配 `CodeReviewer` 白盒 + `QaReviewer × Verifier` 本功能点黑盒；无前端 UI 改动直接免除 `UxReviewer`，有局部 UI 改动时 `UxReviewer` 仅审查本次新增/改动的页面与组件，绝不每次重演全站无关历史功能**）。所有审查角色每轮使用独立新会话（零工具 READY + 模型核验后再 GO，替换时先关旧空闲 Reviewer Tab），审查完成后**直接通知 Main（`t3d`）**，由 Main 决策下一步。
+- **UiArchitect**（`UiArchitect`）：前端 UI/UX 探索与重构设计师，**固定绑定 `Codex CLI`（`codex --no-daemon --model gpt-6.3-astra --config model_reasoning_effort="high"`）**。
 
 所有开发角色在可见 Herdr（`herdr-app` / `hc`）终端中运行。启动参数/原生会话设置选模型，提示词不算模型选择。不改全局配置，不复用不同模型的旧执行上下文。终端身份和模型证据写 docs/private/development。任一角色均不得派生额外 Agent。模块内 Executor 可按规则刷新既有 Reviewer 终端的原生聊天上下文（如 `/new`），不创建额外角色/进程；新上下文须核对零工具 READY、实际选定模型和强度与回调后再 GO。
 
@@ -37,7 +38,7 @@ Main 先定义模块目标、可写路径、公开接口、保留行为、验证
 
 任务必须写清目标、公开接口、精确写路径、基线、保留行为、验证和停点。超出边界或真正产品决策交 Main；普通实现选择和计划内修复不用问用户。暂停时停止 owned 角色工作并保留编辑；超时先检查同一终端，不重复派发。
 
-实现与审查优先用最小改动满足已承诺行为。新增 guard、包装层、兼容分支或校验须能对应本项目支持的用法/真实数据；静态消融先判断删去后影响哪个合同。已有结论与检查复用，额外运行须能改变下一步决定。必要授权、秘密边界、异步所有权与真实旧数据兼容照常保留。方法见 REVIEW.md，不以减少行数代替正确性。
+实现与审查优先用最小改动满足已承诺行为，并强制执行**高内聚低耦合 · 独立深模块与窄接缝标准（2026-12-13 固化）**：任何新增独立业务能力必须封装在独立模块目录与自有存储表内，仅在装配根通过窄桥接接口（Adapter/Port）与 1~3 处单行 UI 插槽接入，严禁把新域字段、状态机或交互态网状侵入既有核心大表/大类/大组件（如 `chat_chats`、`ChatService`、`ChatWorkspace`）。新增 guard、包装层、兼容分支或校验须能对应本项目支持的用法/真实数据；静态消融先判断删去后影响哪个合同。已有结论与检查复用，额外运行须能改变下一步决定。必要授权、秘密边界、异步所有权与真实旧数据兼容照常保留。方法见 REVIEW.md，不以减少行数代替正确性。
 
 Reviewer 按 [REVIEW.md](REVIEW.md) 给出判定与证据；同一有界改动最多三轮。功能阶段只验功能、合同和实际可用性，不做 Multica 视觉评分，缺对照图不阻断交付。前端设计另开模块时，可读 [Multica 设计语言参考](docs/private/references/multica-design-language.md)。
 
