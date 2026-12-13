@@ -7,6 +7,7 @@ import path from 'node:path';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
 
+import { buildTitleSummaryContext, deriveAutoChatTitle } from '@sidera/chat';
 import type { OarRuntimeAdapter } from '@sidera/runtime';
 
 import { createSideraApp, type SideraApp } from '../src/app.js';
@@ -770,5 +771,167 @@ describe('SHARE-CONTEXT-M1 HTTP routes & CLI `task share-chat` / `task share` in
     });
     expect(revokedGet.statusCode).toBe(410);
     expect(revokedGet.json().error.code).toBe('share_revoked');
+
+    // 6. QA-SHARECTX-R2-01 (R3): first-message auto-title on unnamed default-title chats & buildTitleSummaryContext
+    const unnamedPure = await sidera.modules.chat.service.create({
+      roleId: coderRoleId,
+      title: '新对话',
+      directory: repoA
+    });
+    const unnamedWithNote = await sidera.modules.chat.service.create({
+      roleId: coderRoleId,
+      title: 'Coder',
+      directory: repoA
+    });
+
+    const stageForPureRes = await sidera.app.inject({
+      method: 'POST',
+      url: '/api/task-space/shares',
+      headers: { host: '127.0.0.1', 'content-type': 'application/json' },
+      payload: JSON.stringify({
+        sourceChatId: sourceChat.chatId,
+        mode: 'summary_and_index',
+        summaryMarkdown: '已确认费率按基点计算。',
+        searchable: true,
+        targetKind: 'chat',
+        targetChatId: unnamedPure.chatId,
+        deliveryMode: 'stage_draft'
+      })
+    });
+    expect(stageForPureRes.statusCode).toBe(201);
+    const pureEnvelope = String(stageForPureRes.json().data.stagedEnvelopeMarkdown);
+
+    // Send pure share card (no trailing note) as first message of unnamedPure
+    const pureSubmitRes = await sidera.app.inject({
+      method: 'POST',
+      url: `/api/chats/${unnamedPure.chatId}/inputs`,
+      headers: { host: '127.0.0.1', 'content-type': 'application/json' },
+      payload: JSON.stringify({
+        inputId: randomUUID(),
+        kind: 'message',
+        text: pureEnvelope
+      })
+    });
+    expect(pureSubmitRes.statusCode).toBe(202);
+    await waitForChatIdle(sidera, unnamedPure.chatId);
+
+    const pureChatAfter = await sidera.app.inject({
+      method: 'GET',
+      url: `/api/chats/${unnamedPure.chatId}`,
+      headers: { host: '127.0.0.1' }
+    });
+    expect(pureChatAfter.statusCode).toBe(200);
+    const pureChatData = pureChatAfter.json().data as { title: string; titleSource?: string };
+    expect(pureChatData.title).toBe('分享：架构评审对话');
+    expect(pureChatData.titleSource).toBe('auto_initial');
+    expect(pureChatData.title).not.toContain('shr_');
+    expect(pureChatData.title).not.toContain('<sidera_conversation_share');
+
+    // Send share card + trailing note as first message of unnamedWithNote via send_now
+    const noteShareRes = await sidera.app.inject({
+      method: 'POST',
+      url: '/api/task-space/shares',
+      headers: { host: '127.0.0.1', 'content-type': 'application/json' },
+      payload: JSON.stringify({
+        sourceChatId: sourceChat.chatId,
+        mode: 'summary_and_index',
+        summaryMarkdown: '已确认费率按基点计算。',
+        searchable: true,
+        targetKind: 'chat',
+        targetChatId: unnamedWithNote.chatId,
+        deliveryMode: 'send_now',
+        note: '汇总第三季度结算差异'
+      })
+    });
+    expect(noteShareRes.statusCode).toBe(201);
+    await waitForChatIdle(sidera, unnamedWithNote.chatId);
+
+    const noteChatAfter = await sidera.app.inject({
+      method: 'GET',
+      url: `/api/chats/${unnamedWithNote.chatId}`,
+      headers: { host: '127.0.0.1' }
+    });
+    expect(noteChatAfter.statusCode).toBe(200);
+    const noteChatData = noteChatAfter.json().data as { title: string; titleSource?: string };
+    expect(noteChatData.title).toBe('汇总第三季度结算差异');
+    expect(noteChatData.titleSource).toBe('auto_initial');
+    expect(noteChatData.title).not.toContain('shr_');
+    expect(noteChatData.title).not.toContain('<sidera_conversation_share');
+  });
+
+  it('QA-SHARECTX-R2-01 (unit): deriveAutoChatTitle & buildTitleSummaryContext strip <sidera_conversation_share> XML/UUID/CLI and legacy share headers', () => {
+    // 1. Pure share envelope with XML entities in source_title (and non-double-decoding of &amp;quot;)
+    const entityEnvelope = [
+      '<sidera_conversation_share id="shr_abcdef0123456789" source_chat="aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" source_title="登录 &amp; &quot;OAuth&quot; &lt;v2&gt; &apos;边界&apos;" mode="summary_and_index" turns="3" searchable="true" sender="human">',
+      '摘要内容',
+      'On-demand history search authorized for this snapshot:',
+      '- `sidera task search-shared shr_abcdef0123456789 "<keywords>" --json`',
+      '</sidera_conversation_share>'
+    ].join('\n');
+    expect(deriveAutoChatTitle(entityEnvelope)).toBe('分享：登录 & "OAuth" <v2> \'边界\'');
+    expect(
+      deriveAutoChatTitle(
+        '<sidera_conversation_share id="shr_esc" source_title="字面量 &amp;quot;不二次解码&amp;quot;">\n内容\n</sidera_conversation_share>'
+      )
+    ).toBe('分享：字面量 &quot;不二次解码&quot;');
+
+    // 2. title="..." fallback when source_title is absent, and fallback to 对话分享 when empty
+    expect(
+      deriveAutoChatTitle(
+        '<sidera_conversation_share id="shr_1234" title="接口重构结论">\n内容\n</sidera_conversation_share>'
+      )
+    ).toBe('分享：接口重构结论');
+    expect(
+      deriveAutoChatTitle(
+        '<sidera_conversation_share id="shr_1234" source_title="">\n内容\n</sidera_conversation_share>'
+      )
+    ).toBe('对话分享');
+
+    // 3. Share envelope + trailing human note derives title from trailing note
+    expect(deriveAutoChatTitle(`${entityEnvelope}\n\n帮我排查网关 504 超时原因`)).toBe(
+      '帮我排查网关 504 超时原因'
+    );
+
+    // 4. Legacy [SIDERA Shared Conversation: ...] header block
+    const legacyShare = [
+      '[SIDERA Shared Conversation: 旧版税率讨论]',
+      '- Source: 税率排查会话 (aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa)',
+      '- Share ID: shr_legacy999999 (summary_and_index, 2 turns snapshot)',
+      '',
+      '旧版摘要正文。'
+    ].join('\n');
+    const legacyTitle = deriveAutoChatTitle(legacyShare);
+    expect(legacyTitle).toBe('分享：税率排查会话');
+    expect(legacyTitle).not.toContain('shr_');
+    expect(legacyTitle).not.toContain('aaaaaaaa');
+
+    // 5. buildTitleSummaryContext strips XML/UUID/CLI and keeps concise [分享对话：<sourceTitle>] + trailing note
+    const summaryContext = buildTitleSummaryContext([
+      {
+        turnNumber: 1,
+        userText: `${entityEnvelope}\n\n汇总第三季度结算差异`,
+        assistantText: '已完成结算差异核对。'
+      }
+    ]);
+    expect(summaryContext).toContain('[分享对话：登录 & "OAuth" <v2> \'边界\']');
+    expect(summaryContext).toContain('汇总第三季度结算差异');
+    expect(summaryContext).not.toContain('<sidera_conversation_share');
+    expect(summaryContext).not.toContain('shr_abcdef0123456789');
+    expect(summaryContext).not.toContain('aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa');
+    expect(summaryContext).not.toContain('sidera task search-shared');
+
+    // 6. buildTitleSummaryContext also strips legacy share metadata & CLI lines
+    const legacyWithCli = [
+      legacyShare,
+      'Retrieve detailed turns from the previous conversation on demand:',
+      '- `sidera task search-shared shr_legacy999999 "<query>" --json`'
+    ].join('\n');
+    const legacySummaryContext = buildTitleSummaryContext([
+      { turnNumber: 1, userText: legacyWithCli, assistantText: '已确认旧版税率规则。' }
+    ]);
+    expect(legacySummaryContext).toContain('[分享对话：税率排查会话]');
+    expect(legacySummaryContext).not.toContain('shr_legacy999999');
+    expect(legacySummaryContext).not.toContain('aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa');
+    expect(legacySummaryContext).not.toContain('sidera task search-shared');
   });
 });
