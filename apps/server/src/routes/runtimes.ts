@@ -3,6 +3,7 @@ import type { FastifyInstance } from 'fastify';
 import type { CatalogModule } from '@sidera/catalog';
 
 import type { LoginHostLauncher } from '../login-host.js';
+import { createHostRuntimeUpdater, type RuntimeUpdater } from '../runtime-updater.js';
 
 import {
   RuntimeModuleError,
@@ -114,8 +115,52 @@ function parseRefreshQuery(value: unknown): boolean {
   );
 }
 
+function parseUpdatesRefreshQuery(query: unknown): boolean {
+  if (query === undefined || query === null) return false;
+  if (typeof query !== 'object' || Array.isArray(query)) {
+    throw new RuntimeModuleError(
+      'runtime_unavailable',
+      'Invalid query parameters.',
+      'invalid_request'
+    );
+  }
+  const record = query as Record<string, unknown>;
+  for (const key of Object.keys(record)) {
+    if (key !== 'refresh') {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        `Query contains unknown parameter '${key}'.`,
+        'invalid_request'
+      );
+    }
+  }
+  return parseRefreshQuery(record.refresh);
+}
+
+function parseUpdateApplyBody(rawBody: unknown): { readonly force?: boolean } {
+  const body = rawBody === undefined ? {} : bodyObject(rawBody);
+  for (const key of Object.keys(body)) {
+    if (key !== 'force') {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        `Request contains unknown field '${key}'.`,
+        'invalid_request'
+      );
+    }
+  }
+  if (body.force !== undefined && typeof body.force !== 'boolean') {
+    throw new RuntimeModuleError(
+      'runtime_unavailable',
+      "'force' must be a boolean.",
+      'invalid_request'
+    );
+  }
+  return body.force === undefined ? {} : { force: body.force };
+}
+
 export interface RegisterRuntimeRoutesOptions {
   readonly onRuntimesMutated?: (targets: readonly RuntimeInstallation[]) => void;
+  readonly runtimeUpdater?: RuntimeUpdater;
 }
 
 export function registerRuntimeRoutes(
@@ -125,6 +170,13 @@ export function registerRuntimeRoutes(
   catalog?: CatalogModule,
   options?: RegisterRuntimeRoutesOptions
 ): void {
+  const runtimeUpdater =
+    options?.runtimeUpdater ??
+    createHostRuntimeUpdater({
+      runtime,
+      ...(catalog === undefined ? {} : { catalog })
+    });
+
   app.get('/api/runtimes', async () => {
     const [installations, preferences] = await Promise.all([
       runtime.installations.list(),
@@ -204,6 +256,51 @@ export function registerRuntimeRoutes(
         runtimeId
       }
     };
+  });
+
+  app.get('/api/runtimes/updates', async (request) => {
+    const refresh = parseUpdatesRefreshQuery(request.query);
+    return {
+      data: await runtimeUpdater.checkAll({ refresh })
+    };
+  });
+
+  app.get('/api/runtimes/:runtimeId/update', async (request) => {
+    const runtimeId = (request.params as { runtimeId?: string }).runtimeId;
+    if (typeof runtimeId !== 'string' || runtimeId === '') {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        'A runtime id is required.',
+        'invalid_request'
+      );
+    }
+    const refresh = parseUpdatesRefreshQuery(request.query);
+    return {
+      data: await runtimeUpdater.checkOne(runtimeId, { refresh })
+    };
+  });
+
+  app.post('/api/runtimes/:runtimeId/update', async (request) => {
+    const runtimeId = (request.params as { runtimeId?: string }).runtimeId;
+    if (typeof runtimeId !== 'string' || runtimeId === '') {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        'A runtime id is required.',
+        'invalid_request'
+      );
+    }
+    const body = parseUpdateApplyBody(request.body);
+    const result = await runtimeUpdater.applyUpdate(runtimeId, body);
+    let allInstallations: readonly RuntimeInstallation[];
+    try {
+      allInstallations = await runtime.installations.list();
+    } catch {
+      allInstallations = [result.installation];
+    }
+    options?.onRuntimesMutated?.(
+      allInstallations.length > 0 ? allInstallations : [result.installation]
+    );
+    return { data: result };
   });
 
   app.get('/api/runtimes/kinds/:kind/usage', async (request) => {
@@ -749,7 +846,14 @@ export function runtimeErrorStatus(error: RuntimeModuleError): number {
     case 'compaction_timeout':
     case 'compaction_unconfirmed':
     case 'session_runtime_mismatch':
+    case 'runtime_update_in_progress':
+    case 'runtime_update_unsupported':
+    case 'runtime_busy_active_executions':
       return 409;
+    case 'runtime_update_failed':
+      return 502;
+    case 'runtime_update_timeout':
+      return 504;
     default:
       return 503;
   }

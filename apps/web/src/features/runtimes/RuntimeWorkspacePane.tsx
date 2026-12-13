@@ -1,13 +1,20 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertCircle,
+  ArrowUpCircle,
+  Check,
+  ChevronDown,
+  ChevronUp,
   Copy,
   ExternalLink,
   KeyRound,
+  Loader2,
   Plus,
   RefreshCw,
   Search,
   ShieldCheck,
-  Star
+  Star,
+  X
 } from 'lucide-react';
 
 import type {
@@ -15,7 +22,9 @@ import type {
   RoleSummary,
   RuntimeConfigSummary,
   RuntimeInstallation,
-  RuntimeNativeStatus
+  RuntimeNativeStatus,
+  RuntimeUpdateExecutionResult,
+  RuntimeUpdateInfo
 } from '../chat/types.js';
 import { chatApi, publishRuntimeNativeStatus } from '../../shared/api/client.js';
 import { missingLabel, modelLabel } from '../config/format.js';
@@ -39,6 +48,9 @@ interface RuntimeWorkspacePaneProps {
   readonly sameKindRuntimes?: readonly RuntimeInstallation[];
   readonly preferredRuntimeId?: string;
   readonly settingPreferred?: boolean;
+  readonly updateInfo?: RuntimeUpdateInfo | null;
+  readonly updateInfosById?: Readonly<Record<string, RuntimeUpdateInfo>>;
+  readonly initialUpdateResult?: RuntimeUpdateExecutionResult | null;
   readonly configs: readonly RuntimeConfigSummary[];
   readonly credentials?: readonly CredentialSummary[];
   readonly roles?: readonly RoleSummary[];
@@ -55,7 +67,39 @@ interface RuntimeWorkspacePaneProps {
   readonly onOpenRuntimeConfigs?: () => void;
   readonly onRefreshDetail?: () => void;
   readonly onRuntimeStatusUpdated?: (status: RuntimeNativeStatus) => void;
+  readonly onUpdateCompleted?: (result: RuntimeUpdateExecutionResult) => void;
   readonly refreshing?: boolean;
+}
+
+function formatBareVersion(raw: string): string {
+  return raw.trim().replace(/^v/i, '');
+}
+
+export function deriveRuntimeUpdateInfoFromResult(
+  result: RuntimeUpdateExecutionResult,
+  previous?: RuntimeUpdateInfo | null
+): RuntimeUpdateInfo {
+  const canOneClickUpdate =
+    result.strategy !== 'desktop_app' &&
+    result.strategy !== 'manual' &&
+    result.status !== 'check_failed' &&
+    result.status !== 'managed_externally' &&
+    result.status !== 'unsupported';
+  return {
+    runtimeId: result.updatedRuntimeId,
+    kind: result.installation.kind,
+    installedVersion: formatBareVersion(result.currentVersion),
+    latestVersion: result.latestVersion,
+    status: result.status,
+    updateAvailable: result.status === 'update_available',
+    canOneClickUpdate,
+    strategy: result.strategy,
+    strategyLabel: result.strategyLabel,
+    packageName: previous?.packageName ?? null,
+    displayCommand: result.displayCommand !== '' ? result.displayCommand : (previous?.displayCommand ?? null),
+    reason: previous?.status === result.status ? (previous.reason ?? null) : null,
+    checkedAt: new Date().toISOString()
+  };
 }
 
 function capabilityTone(status: string): StatusTone {
@@ -161,6 +205,9 @@ export function RuntimeWorkspacePane({
   sameKindRuntimes = [],
   preferredRuntimeId,
   settingPreferred = false,
+  updateInfo = null,
+  updateInfosById,
+  initialUpdateResult = null,
   configs,
   credentials = [],
   roles = [],
@@ -173,6 +220,7 @@ export function RuntimeWorkspacePane({
   onOpenRuntimeConfig,
   onRefreshDetail,
   onRuntimeStatusUpdated,
+  onUpdateCompleted,
   refreshing = false
 }: RuntimeWorkspacePaneProps) {
   const [authStatus, setAuthStatus] = useState<RuntimeNativeStatus | null>(cachedStatus ?? null);
@@ -186,10 +234,23 @@ export function RuntimeWorkspacePane({
   const [pathCopied, setPathCopied] = useState(false);
   const [activeTab, setActiveTab] = useState<RuntimeWorkspaceTab>('usage');
   const [modelQuery, setModelQuery] = useState('');
+  const [updatingRuntimeId, setUpdatingRuntimeId] = useState<string | null>(null);
+  const [updateResult, setUpdateResult] = useState<RuntimeUpdateExecutionResult | null>(
+    initialUpdateResult
+  );
+  const [updateError, setUpdateError] = useState<{
+    readonly message: string;
+    readonly displayCommand: string | null;
+  } | null>(null);
+  const [updateLogsOpen, setUpdateLogsOpen] = useState(false);
+  const [updateCommandCopied, setUpdateCommandCopied] = useState(false);
   const authRequestSeq = useRef(0);
   const loginActionSeq = useRef(0);
   const loginNoticeSeq = useRef(0);
   const preferSeq = useRef(0);
+  const updateSeqRef = useRef(0);
+  const updateResultRef = useRef(updateResult);
+  updateResultRef.current = updateResult;
   const activeRuntimeIdRef = useRef(runtime.runtimeId);
   const cachedStatusRef = useRef(cachedStatus);
   cachedStatusRef.current = cachedStatus;
@@ -205,6 +266,7 @@ export function RuntimeWorkspacePane({
       loginActionSeq.current += 1;
       loginNoticeSeq.current += 1;
       preferSeq.current += 1;
+      updateSeqRef.current += 1;
     };
   }, []);
 
@@ -223,6 +285,16 @@ export function RuntimeWorkspacePane({
     setPathCopied(false);
     setActiveTab('usage');
     setModelQuery('');
+    const keepsResult =
+      updateResultRef.current !== null &&
+      (updateResultRef.current.updatedRuntimeId === runtime.runtimeId ||
+        updateResultRef.current.runtimeId === runtime.runtimeId);
+    if (!keepsResult) {
+      setUpdateResult(null);
+      setUpdateLogsOpen(false);
+    }
+    setUpdateError(null);
+    setUpdateCommandCopied(false);
   }, [runtime.runtimeId]);
 
   const checkAuthAndQuota = async () => {
@@ -359,6 +431,61 @@ export function RuntimeWorkspacePane({
     }
   };
 
+  const effectiveUpdateInfo = updateInfo ?? null;
+  const isUpdatingCurrent = updatingRuntimeId === runtime.runtimeId;
+
+  const handleApplyUpdate = async () => {
+    if (updatingRuntimeId !== null || !effectiveUpdateInfo?.canOneClickUpdate) return;
+    const targetRuntimeId = runtime.runtimeId;
+    const fallbackDisplayCommand = effectiveUpdateInfo.displayCommand;
+    const seq = ++updateSeqRef.current;
+    setUpdatingRuntimeId(targetRuntimeId);
+    setUpdateError(null);
+    setUpdateCommandCopied(false);
+    try {
+      const result = await chatApi.applyRuntimeUpdate(targetRuntimeId);
+      if (
+        mountedRef.current &&
+        seq === updateSeqRef.current &&
+        (activeRuntimeIdRef.current === targetRuntimeId ||
+          activeRuntimeIdRef.current === result.updatedRuntimeId)
+      ) {
+        setUpdateResult(result);
+        setUpdateLogsOpen(false);
+      }
+      onUpdateCompleted?.(result);
+    } catch (err) {
+      if (
+        !mountedRef.current ||
+        activeRuntimeIdRef.current !== targetRuntimeId ||
+        seq !== updateSeqRef.current
+      ) {
+        return;
+      }
+      setUpdateError({
+        message: err instanceof Error ? err.message : String(err),
+        displayCommand: fallbackDisplayCommand
+      });
+    } finally {
+      if (mountedRef.current && seq === updateSeqRef.current) {
+        setUpdatingRuntimeId(null);
+      }
+    }
+  };
+
+  const copyUpdateCommand = async (command: string) => {
+    try {
+      await navigator.clipboard.writeText(command);
+      if (mountedRef.current) {
+        setUpdateCommandCopied(true);
+      }
+    } catch {
+      if (mountedRef.current) {
+        setUpdateCommandCopied(false);
+      }
+    }
+  };
+
   const handleSetPreferred = async () => {
     if (!onSetPreferredRuntime || preferBusy) return;
     const targetRuntimeId = runtime.runtimeId;
@@ -446,6 +573,14 @@ export function RuntimeWorkspacePane({
     quota !== undefined && quota.status === 'available';
   const hasModelQuery = modelQuery.trim() !== '';
 
+  const showOneClickUpdate =
+    effectiveUpdateInfo?.status === 'update_available' &&
+    effectiveUpdateInfo.canOneClickUpdate &&
+    effectiveUpdateInfo.latestVersion !== null;
+  const showSelfManagedCheck =
+    effectiveUpdateInfo?.status === 'self_managed' &&
+    effectiveUpdateInfo.canOneClickUpdate;
+
   const tabs: readonly {
     readonly key: RuntimeWorkspaceTab;
     readonly label: string;
@@ -470,6 +605,25 @@ export function RuntimeWorkspacePane({
                   </Heading>
                   <span className="runtime-hero__origin">{origin.label}</span>
                   {isPreferred ? <span className="runtime-hero__origin">首选版本</span> : null}
+                  {effectiveUpdateInfo?.status === 'update_available' &&
+                  effectiveUpdateInfo.latestVersion ? (
+                    <span className="runtime-version-badge runtime-version-badge--available tabular-nums">
+                      新版本 v{formatBareVersion(effectiveUpdateInfo.latestVersion)}
+                    </span>
+                  ) : effectiveUpdateInfo?.status === 'up_to_date' ? (
+                    <span className="runtime-version-badge runtime-version-badge--current">
+                      已是最新
+                    </span>
+                  ) : effectiveUpdateInfo?.status === 'managed_externally' ? (
+                    <span
+                      className="runtime-version-badge runtime-version-badge--managed"
+                      title={effectiveUpdateInfo.reason ?? undefined}
+                    >
+                      {effectiveUpdateInfo.strategy === 'desktop_app'
+                        ? '随宿主应用更新'
+                        : '已安装更高版本'}
+                    </span>
+                  ) : null}
                   {runtime.suggestedMinVersion ? (
                     <span className="config-badge tabular-nums">
                       建议 ≥ {runtime.suggestedMinVersion}
@@ -483,6 +637,38 @@ export function RuntimeWorkspacePane({
             </div>
 
             <div className="runtime-hero__actions">
+              {showOneClickUpdate ? (
+                <button
+                  type="button"
+                  className="primary-button"
+                  onClick={() => void handleApplyUpdate()}
+                  disabled={isUpdatingCurrent || updatingRuntimeId !== null}
+                >
+                  {isUpdatingCurrent ? (
+                    <Loader2 size={14} className="spin" aria-hidden="true" />
+                  ) : (
+                    <ArrowUpCircle size={14} aria-hidden="true" />
+                  )}
+                  {isUpdatingCurrent
+                    ? '正在更新…'
+                    : `一键更新至 v${formatBareVersion(effectiveUpdateInfo!.latestVersion!)}`}
+                </button>
+              ) : showSelfManagedCheck ? (
+                <button
+                  type="button"
+                  className="quiet-button"
+                  onClick={() => void handleApplyUpdate()}
+                  disabled={isUpdatingCurrent || updatingRuntimeId !== null}
+                  title={effectiveUpdateInfo?.reason ?? '运行官方自更新命令'}
+                >
+                  {isUpdatingCurrent ? (
+                    <Loader2 size={13} className="spin" aria-hidden="true" />
+                  ) : (
+                    <ArrowUpCircle size={13} aria-hidden="true" />
+                  )}
+                  {isUpdatingCurrent ? '正在更新…' : '自检更新'}
+                </button>
+              ) : null}
               {sameKindRuntimes.length > 1 && !isPreferred && onSetPreferredRuntime ? (
                 <button
                   type="button"
@@ -496,7 +682,7 @@ export function RuntimeWorkspacePane({
               ) : null}
               <button
                 type="button"
-                className="primary-button"
+                className={showOneClickUpdate ? 'quiet-button' : 'primary-button'}
                 onClick={() => void checkAuthAndQuota()}
                 disabled={authLoading}
               >
@@ -531,6 +717,13 @@ export function RuntimeWorkspacePane({
               {sameKindRuntimes.map((candidate) => {
                 const candidateOrigin = classifyInstallationOrigin(candidate.executablePath);
                 const candidatePreferred = candidate.runtimeId === resolvedPreferredId;
+                const candidateUpdate =
+                  candidate.runtimeId === runtime.runtimeId
+                    ? effectiveUpdateInfo
+                    : updateInfosById?.[candidate.runtimeId];
+                const hasCandidateUpdate =
+                  candidateUpdate?.updateAvailable === true &&
+                  candidateUpdate.latestVersion !== null;
                 const pillText = `${formatRuntimeVersion(candidate.version)} · ${candidateOrigin.label}${
                   candidatePreferred ? ' · 首选' : ''
                 }`;
@@ -543,12 +736,103 @@ export function RuntimeWorkspacePane({
                     }`}
                     aria-pressed={candidate.runtimeId === runtime.runtimeId}
                     onClick={() => onSelectRuntime(candidate.runtimeId)}
-                    title={`${displayName} · ${pillText}`}
+                    title={`${displayName} · ${pillText}${
+                      hasCandidateUpdate
+                        ? ` · 可更新至 v${formatBareVersion(candidateUpdate!.latestVersion!)}`
+                        : ''
+                    }`}
                   >
-                    {pillText}
+                    <span>{pillText}</span>
+                    {hasCandidateUpdate ? (
+                      <span className="runtime-multi-pill__update tabular-nums">
+                        ↑ v{formatBareVersion(candidateUpdate!.latestVersion!)}
+                      </span>
+                    ) : null}
                   </button>
                 );
               })}
+            </div>
+          ) : null}
+
+          {updateResult ? (
+            <div className="runtime-update-notice runtime-update-notice--success" role="status">
+              <div className="runtime-update-notice__row">
+                <span className="runtime-update-notice__message">
+                  <Check size={14} aria-hidden="true" />
+                  <span>
+                    {updateResult.updated
+                      ? `已从 ${formatRuntimeVersion(updateResult.previousVersion)} 更新至 ${formatRuntimeVersion(updateResult.currentVersion)}`
+                      : `已完成检查，当前版本为 ${formatRuntimeVersion(updateResult.currentVersion)}`}
+                    {updateResult.preferenceMigrated ||
+                    updateResult.migratedRuntimeConfigIds.length > 0
+                      ? ' · 已自动同步首选与关联智能体配置'
+                      : ''}
+                  </span>
+                </span>
+                <span className="runtime-update-notice__actions">
+                  <button
+                    type="button"
+                    className="quiet-button"
+                    aria-expanded={updateLogsOpen}
+                    onClick={() => setUpdateLogsOpen((open) => !open)}
+                  >
+                    {updateLogsOpen ? (
+                      <ChevronUp size={13} aria-hidden="true" />
+                    ) : (
+                      <ChevronDown size={13} aria-hidden="true" />
+                    )}
+                    {updateLogsOpen ? '收起更新日志' : '查看更新日志'}
+                  </button>
+                  <button
+                    type="button"
+                    className="icon-button"
+                    aria-label="关闭更新回执"
+                    onClick={() => {
+                      setUpdateResult(null);
+                      setUpdateLogsOpen(false);
+                    }}
+                  >
+                    <X size={13} aria-hidden="true" />
+                  </button>
+                </span>
+              </div>
+              {updateLogsOpen ? (
+                <pre className="runtime-update-log__pre">
+                  <code>{updateResult.outputSummary || '（无输出摘要）'}</code>
+                </pre>
+              ) : null}
+            </div>
+          ) : null}
+
+          {updateError ? (
+            <div className="runtime-update-notice runtime-update-notice--error" role="alert">
+              <div className="runtime-update-notice__row">
+                <span className="runtime-update-notice__message">
+                  <AlertCircle size={14} aria-hidden="true" />
+                  <span>{updateError.message}</span>
+                </span>
+                <span className="runtime-update-notice__actions">
+                  {updateError.displayCommand ? (
+                    <button
+                      type="button"
+                      className="quiet-button"
+                      onClick={() => void copyUpdateCommand(updateError.displayCommand!)}
+                    >
+                      <Copy size={12} aria-hidden="true" />
+                      {updateCommandCopied ? '已复制命令' : '复制终端命令'}
+                    </button>
+                  ) : null}
+                  <button
+                    type="button"
+                    className="quiet-button"
+                    disabled={isUpdatingCurrent || updatingRuntimeId !== null}
+                    onClick={() => void handleApplyUpdate()}
+                  >
+                    <RefreshCw size={12} aria-hidden="true" />
+                    重试更新
+                  </button>
+                </span>
+              </div>
             </div>
           ) : null}
 

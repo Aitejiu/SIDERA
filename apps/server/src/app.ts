@@ -47,6 +47,7 @@ import type { SystemPathPicker } from './system-path-picker.js';
 import { catalogErrorStatus, registerCatalogRoutes, sendCatalogError } from './routes/catalog.js';
 import { registerAgentBuilderRoutes } from './routes/agent-builder.js';
 import { registerRuntimeRoutes, runtimeErrorStatus } from './routes/runtimes.js';
+import { createHostRuntimeUpdater, type RuntimeUpdater } from './runtime-updater.js';
 import { UnavailableLoginHost, type LoginHostLauncher } from './login-host.js';
 import { registerExecutionRoutes } from './routes/executions.js';
 import {
@@ -115,6 +116,7 @@ export interface CreateSideraAppOptions {
   readonly runtimeInteractiveTerminalTransport?: HerdrCoreTransport;
   readonly runtimeInteractiveTerminalLeaseGraceMs?: number;
   readonly runtimeLoginHost?: LoginHostLauncher;
+  readonly runtimeUpdater?: RuntimeUpdater;
   readonly catalogService?: CatalogService;
   readonly catalogSecretStore?: SecretStore;
   readonly catalogAuthorizer?: SecretAuthorizer;
@@ -232,9 +234,18 @@ async function closeResources(
     readonly cliAuth: CliAuthManager;
     readonly dispatchCoordinator?: DispatchCoordinator;
     readonly titleSummarizer?: ChatTitleSummarizer;
-  }
+  },
+  runtimeUpdater: RuntimeUpdater | undefined = undefined
 ): Promise<void> {
   let primaryError: unknown;
+
+  if (runtimeUpdater) {
+    try {
+      await runtimeUpdater.close();
+    } catch (error) {
+      primaryError ??= error;
+    }
+  }
 
   if (cliCleanup?.titleSummarizer?.close !== undefined) {
     try {
@@ -262,7 +273,7 @@ async function closeResources(
     try {
       await loginHost.close();
     } catch (error) {
-      primaryError = error;
+      primaryError ??= error;
     }
   }
 
@@ -540,6 +551,7 @@ export async function createSideraApp(
   const uiEvents = new UiEventBus();
   let dispatchCoordinator: DispatchCoordinator | undefined;
   let titleSummarizer: ChatTitleSummarizer | undefined;
+  let runtimeUpdater: RuntimeUpdater | undefined = options.runtimeUpdater;
 
   try {
     const serverMigrations = [...SERVER_CLI_MIGRATIONS, ...SERVER_TASK_SPACE_MIGRATIONS];
@@ -767,12 +779,19 @@ export async function createSideraApp(
     registerAgentBuilderRoutes(app, openedModules.runtime, openedModules.catalog, {
       dataDir: options.dataDir
     });
+    runtimeUpdater ??= createHostRuntimeUpdater({
+      runtime: openedModules.runtime,
+      catalog: openedModules.catalog,
+      ...(options.runtimeCodexHomeDirectory === undefined
+        ? {}
+        : { codexHomeDirectory: options.runtimeCodexHomeDirectory })
+    });
     registerRuntimeRoutes(
       app,
       openedModules.runtime,
       loginHost,
       openedModules.catalog,
-      { onRuntimesMutated: scheduleNativeStatusWarmup }
+      { onRuntimesMutated: scheduleNativeStatusWarmup, runtimeUpdater }
     );
     registerExecutionRoutes(app, openedModules.runtime);
     interactiveTerminalStreams = registerInteractiveTerminalRoutes(app, openedModules.runtime);
@@ -1003,7 +1022,8 @@ export async function createSideraApp(
             cliAuth,
             dispatchCoordinator: activeDispatchCoordinator,
             ...(titleSummarizer === undefined ? {} : { titleSummarizer })
-          }
+          },
+          runtimeUpdater
         );
         return closePromise;
       }
@@ -1026,7 +1046,8 @@ export async function createSideraApp(
           cliAuth,
           ...(dispatchCoordinator === undefined ? {} : { dispatchCoordinator }),
           ...(titleSummarizer === undefined ? {} : { titleSummarizer })
-        }
+        },
+        runtimeUpdater
       );
     } catch (cleanupError) {
       if (typeof error === 'object' && error !== null) {

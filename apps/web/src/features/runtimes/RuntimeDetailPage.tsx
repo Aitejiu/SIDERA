@@ -6,13 +6,18 @@ import type {
   RoleSummary,
   RuntimeConfigSummary,
   RuntimeInstallation,
-  RuntimeNativeStatus
+  RuntimeNativeStatus,
+  RuntimeUpdateExecutionResult,
+  RuntimeUpdateInfo
 } from '../chat/types.js';
 import { chatApi } from '../../shared/api/client.js';
 import { ErrorNotice, LoadingState } from '../config/layout.js';
 import { groupRuntimesByKind } from './runtimeCatalog.js';
 import { runtimeTitle } from './RuntimesPage.js';
-import { RuntimeWorkspacePane } from './RuntimeWorkspacePane.js';
+import {
+  RuntimeWorkspacePane,
+  deriveRuntimeUpdateInfoFromResult
+} from './RuntimeWorkspacePane.js';
 
 interface RuntimeDetailPageProps {
   readonly runtimeId: string;
@@ -31,7 +36,10 @@ interface RuntimeDetailPageProps {
   readonly onOpenRuntimeConfig: (runtimeConfigId: string) => void;
   readonly onOpenRuntimeConfigs?: () => void;
   readonly onObjectTitle: (title: string) => void;
+  readonly onChanged?: () => Promise<void> | void;
 }
+
+const pendingDetailUpdateResults = new Map<string, RuntimeUpdateExecutionResult>();
 
 export function RuntimeDetailPage({
   runtimeId,
@@ -49,52 +57,178 @@ export function RuntimeDetailPage({
   onCreateAgentForRuntime,
   onOpenRuntimeConfig,
   onOpenRuntimeConfigs,
-  onObjectTitle
+  onObjectTitle,
+  onChanged
 }: RuntimeDetailPageProps) {
   const [runtime, setRuntime] = useState<RuntimeInstallation | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [updateInfo, setUpdateInfo] = useState<RuntimeUpdateInfo | null>(null);
+  const [initialUpdateResult] = useState<RuntimeUpdateExecutionResult | null>(
+    () => pendingDetailUpdateResults.get(runtimeId) ?? null
+  );
+  const [activeUpdateResult, setActiveUpdateResult] =
+    useState<RuntimeUpdateExecutionResult | null>(initialUpdateResult);
+  const pageMountedRef = useRef(true);
   const request = useRef(0);
+  const updateRequest = useRef(0);
 
-  const load = useCallback(async () => {
-    const requestId = ++request.current;
-    setLoading(true);
-    setError(null);
-    try {
-      const next = await chatApi.getRuntime(runtimeId);
-      if (requestId !== request.current || next.runtimeId !== runtimeId) return;
-      setRuntime(next);
-      onObjectTitle(runtimeTitle(next));
-    } catch (loadError) {
-      if (requestId !== request.current) return;
-      setRuntime(null);
-      setError(loadError instanceof Error ? loadError.message : String(loadError));
-    } finally {
-      if (requestId === request.current) setLoading(false);
+  useEffect(() => {
+    pageMountedRef.current = true;
+    return () => {
+      pageMountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (
+      initialUpdateResult !== null &&
+      pendingDetailUpdateResults.get(runtimeId) === initialUpdateResult
+    ) {
+      pendingDetailUpdateResults.delete(runtimeId);
     }
-  }, [onObjectTitle, runtimeId]);
+  }, [initialUpdateResult, runtimeId]);
+
+  const loadUpdate = useCallback(
+    async (refresh = false, signal?: AbortSignal) => {
+      if (typeof chatApi.getRuntimeUpdate !== 'function') return;
+      const reqId = ++updateRequest.current;
+      try {
+        const next = await chatApi.getRuntimeUpdate(runtimeId, { refresh }, signal);
+        if (signal?.aborted || reqId !== updateRequest.current) return;
+        if (next && typeof next === 'object' && next.runtimeId === runtimeId) {
+          setUpdateInfo(next);
+        }
+      } catch {
+        // Silent failure on background single-instance update probe.
+      }
+    },
+    [runtimeId]
+  );
+
+  const load = useCallback(
+    async (options?: { readonly background?: boolean }) => {
+      const requestId = ++request.current;
+      if (!options?.background) {
+        setLoading(true);
+      }
+      setError(null);
+      try {
+        const next = await chatApi.getRuntime(runtimeId);
+        if (requestId !== request.current || next.runtimeId !== runtimeId) return;
+        setRuntime(next);
+        onObjectTitle(runtimeTitle(next));
+      } catch (loadError) {
+        if (requestId !== request.current) return;
+        if (!options?.background) {
+          setRuntime(null);
+          setError(loadError instanceof Error ? loadError.message : String(loadError));
+        }
+      } finally {
+        if (requestId === request.current && !options?.background) {
+          setLoading(false);
+        }
+      }
+    },
+    [onObjectTitle, runtimeId]
+  );
 
   useEffect(() => {
     setRuntime(null);
     setError(null);
+    setUpdateInfo(null);
+    const controller = new AbortController();
     void load();
+    void loadUpdate(false, controller.signal);
     return () => {
       request.current += 1;
+      updateRequest.current += 1;
+      controller.abort();
     };
-  }, [load]);
+  }, [load, loadUpdate]);
+
+  const handleUpdateCompleted = useCallback(
+    (result: RuntimeUpdateExecutionResult) => {
+      if (!pageMountedRef.current) return;
+      updateRequest.current += 1;
+      void onChanged?.();
+      if (result.updatedRuntimeId !== runtimeId) {
+        if (onOpenRuntime) {
+          pendingDetailUpdateResults.set(result.updatedRuntimeId, result);
+          onOpenRuntime(result.updatedRuntimeId);
+        } else {
+          setActiveUpdateResult(result);
+          setRuntime(result.installation);
+          onObjectTitle(runtimeTitle(result.installation));
+          setUpdateInfo((prev) => deriveRuntimeUpdateInfoFromResult(result, prev));
+        }
+        return;
+      }
+      setActiveUpdateResult(result);
+      setRuntime(result.installation);
+      onObjectTitle(runtimeTitle(result.installation));
+      setUpdateInfo((prev) => deriveRuntimeUpdateInfoFromResult(result, prev));
+      void load({ background: true });
+    },
+    [load, onChanged, onObjectTitle, onOpenRuntime, runtimeId]
+  );
+
+  const effectiveRuntimes = useMemo(() => {
+    const byId = new Map(runtimes.map((item) => [item.runtimeId, item] as const));
+    if (runtime !== null) {
+      byId.set(runtime.runtimeId, runtime);
+    }
+    if (activeUpdateResult?.installation) {
+      byId.set(activeUpdateResult.installation.runtimeId, activeUpdateResult.installation);
+    }
+    return [...byId.values()];
+  }, [activeUpdateResult, runtime, runtimes]);
+
+  const effectivePreferences = useMemo(() => {
+    const targetRuntimeId = runtime?.runtimeId ?? runtimeId;
+    if (
+      activeUpdateResult === null ||
+      !activeUpdateResult.preferenceMigrated ||
+      activeUpdateResult.updatedRuntimeId !== targetRuntimeId
+    ) {
+      return runtimePreferences;
+    }
+    const kind = activeUpdateResult.installation.kind;
+    const parentPref = runtimePreferences[kind];
+    if (parentPref === undefined || parentPref === activeUpdateResult.runtimeId) {
+      return {
+        ...runtimePreferences,
+        [kind]: activeUpdateResult.updatedRuntimeId
+      };
+    }
+    return runtimePreferences;
+  }, [activeUpdateResult, runtime?.runtimeId, runtimeId, runtimePreferences]);
+
+  const effectiveConfigs = useMemo(() => {
+    if (
+      activeUpdateResult === null ||
+      activeUpdateResult.migratedRuntimeConfigIds.length === 0
+    ) {
+      return configs;
+    }
+    const migratedSet = new Set(activeUpdateResult.migratedRuntimeConfigIds);
+    return configs.map((config) =>
+      migratedSet.has(config.runtimeConfigId) &&
+      config.runtimeId === activeUpdateResult.runtimeId
+        ? { ...config, runtimeId: activeUpdateResult.updatedRuntimeId }
+        : config
+    );
+  }, [activeUpdateResult, configs]);
 
   const brandGroup = useMemo(() => {
     if (runtime === null) return null;
-    const pool = runtimes.some((item) => item.runtimeId === runtime.runtimeId)
-      ? runtimes
-      : [runtime, ...runtimes];
     return (
       groupRuntimesByKind(
-        pool.filter((item) => item.kind === runtime.kind),
-        runtimePreferences
+        effectiveRuntimes.filter((item) => item.kind === runtime.kind),
+        effectivePreferences
       )[0] ?? null
     );
-  }, [runtime, runtimePreferences, runtimes]);
+  }, [effectivePreferences, effectiveRuntimes, runtime]);
 
   if (loading) {
     return (
@@ -135,7 +269,9 @@ export function RuntimeDetailPage({
         sameKindRuntimes={brandGroup?.installations ?? [runtime]}
         preferredRuntimeId={brandGroup?.preferred.runtimeId ?? runtime.runtimeId}
         settingPreferred={settingPreferredKinds?.has(runtime.kind) ?? false}
-        configs={configs}
+        updateInfo={updateInfo}
+        initialUpdateResult={initialUpdateResult}
+        configs={effectiveConfigs}
         credentials={credentials}
         {...(roles === undefined ? {} : { roles })}
         headingLevel="h1"
@@ -145,7 +281,11 @@ export function RuntimeDetailPage({
         {...(onCreateAgentForRuntime === undefined ? {} : { onCreateAgentForRuntime })}
         onOpenRuntimeConfig={onOpenRuntimeConfig}
         {...(onOpenRuntimeConfigs === undefined ? {} : { onOpenRuntimeConfigs })}
-        onRefreshDetail={() => void load()}
+        onRefreshDetail={() => {
+          void load();
+          void loadUpdate(true);
+        }}
+        onUpdateCompleted={handleUpdateCompleted}
         refreshing={loading}
       />
     </section>

@@ -1049,6 +1049,64 @@ export interface RuntimePreferenceUpdateResult {
   readonly runtimeId: string;
 }
 
+export type RuntimeUpdateStrategy =
+  | 'npm_global'
+  | 'pnpm_global'
+  | 'bun_global'
+  | 'homebrew'
+  | 'uv_tool'
+  | 'native_cli'
+  | 'desktop_app'
+  | 'manual';
+
+export type RuntimeUpdateStatus =
+  | 'update_available'
+  | 'up_to_date'
+  | 'self_managed'
+  | 'managed_externally'
+  | 'check_failed'
+  | 'unsupported';
+
+export interface RuntimeUpdateInfo {
+  readonly runtimeId: string;
+  readonly kind: string;
+  readonly installedVersion: string;
+  readonly latestVersion: string | null;
+  readonly status: RuntimeUpdateStatus;
+  readonly updateAvailable: boolean;
+  readonly canOneClickUpdate: boolean;
+  readonly strategy: RuntimeUpdateStrategy;
+  readonly strategyLabel: string;
+  readonly packageName: string | null;
+  readonly displayCommand: string | null;
+  readonly reason: string | null;
+  readonly checkedAt: string;
+}
+
+export interface RuntimeUpdatesListResult {
+  readonly items: Readonly<Record<string, RuntimeUpdateInfo>>;
+  readonly checkedAt: string;
+  readonly cached: boolean;
+}
+
+export interface RuntimeUpdateExecutionResult {
+  readonly runtimeId: string;
+  readonly updatedRuntimeId: string;
+  readonly installation: RuntimeInstallation;
+  readonly previousVersion: string;
+  readonly currentVersion: string;
+  readonly latestVersion: string | null;
+  readonly updated: boolean;
+  readonly status: RuntimeUpdateStatus;
+  readonly strategy: RuntimeUpdateStrategy;
+  readonly strategyLabel: string;
+  readonly displayCommand: string;
+  readonly durationMs: number;
+  readonly outputSummary: string;
+  readonly preferenceMigrated: boolean;
+  readonly migratedRuntimeConfigIds: readonly string[];
+}
+
 export interface RuntimeLoginActionResult {
   readonly status: 'opened' | 'busy' | 'unavailable' | 'not_needed' | 'unsupported';
   readonly runtimeId: string;
