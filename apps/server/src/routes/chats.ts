@@ -1,3 +1,6 @@
+import { realpathSync } from 'node:fs';
+import path from 'node:path';
+
 import type { FastifyInstance, FastifyReply } from 'fastify';
 
 import {
@@ -200,6 +203,26 @@ function optionalTitleSource(value: unknown): ChatTitleSource | undefined {
   );
 }
 
+function normalizeDirForPrefixMatch(dir: string): string {
+  const resolved = path.resolve(dir);
+  let target = resolved;
+  try {
+    target = realpathSync(resolved);
+  } catch {
+    // Non-existent path falls back to path.resolve.
+  }
+  return target.length > 1 ? target.replace(/[\\/]+$/, '') : target;
+}
+
+function matchesAnyDirectoryPrefix(chatDir: string, roots: readonly string[]): boolean {
+  for (const root of roots) {
+    if (chatDir === root) return true;
+    const prefix = root.endsWith(path.sep) ? root : `${root}${path.sep}`;
+    if (chatDir.startsWith(prefix)) return true;
+  }
+  return false;
+}
+
 export interface RegisterChatRoutesOptions {
   readonly uiEvents?: UiEventBus;
   readonly resolveRepoWorktreeDirectories?: (directory: string) => Promise<readonly string[]>;
@@ -334,7 +357,6 @@ export function registerChatRoutes(
       }
       directories = body.directories.map((entry) => string(entry, 'directories').trim());
     } else if (
-      chatIds === undefined &&
       typeof directory === 'string' &&
       options.resolveRepoWorktreeDirectories !== undefined
     ) {
@@ -345,11 +367,21 @@ export function registerChatRoutes(
       body.branch === undefined ? undefined : string(body.branch, 'branch').trim();
     if (branchFilter !== undefined && chatIds === undefined && options.resolveDirectoryGitBranch !== undefined) {
       const allChats = await service.list({ includeArchived: body.includeArchived === true });
-      const dirSet = directories === undefined ? undefined : new Set(directories);
+      const normalizedRoots =
+        directories !== undefined && directories.length > 0
+          ? [...new Set(directories.map(normalizeDirForPrefixMatch))]
+          : typeof directory === 'string'
+            ? [normalizeDirForPrefixMatch(directory)]
+            : undefined;
       const matchedIds: string[] = [];
       for (const candidate of allChats) {
         if (candidate.directory === undefined) continue;
-        if (dirSet !== undefined && !dirSet.has(candidate.directory)) continue;
+        if (
+          normalizedRoots !== undefined &&
+          !matchesAnyDirectoryPrefix(normalizeDirForPrefixMatch(candidate.directory), normalizedRoots)
+        ) {
+          continue;
+        }
         const currentBranch = await options.resolveDirectoryGitBranch(candidate.directory);
         if (currentBranch === branchFilter) {
           matchedIds.push(candidate.chatId);
@@ -358,18 +390,19 @@ export function registerChatRoutes(
       chatIds = matchedIds;
     }
 
+    const useExpandedDirectories = directories !== undefined && directories.length > 0;
     const receipt = await service.renameTopicGroup({
       scope,
       ...(chatIds === undefined ? {} : { chatIds }),
-      ...(directory === undefined ? {} : { directory }),
-      ...(directories === undefined ? {} : { directories }),
+      ...(useExpandedDirectories
+        ? { directories }
+        : directory === undefined
+          ? {}
+          : { directory }),
       ...(fromValue === undefined ? {} : { fromValue }),
       toValue,
       ...(body.includeArchived === true ? { includeArchived: true } : {})
     });
-    if (receipt.updatedChatIds.length > 0) {
-      uiEvents?.publish({ type: 'chats.changed', reason: 'topic_group_renamed' });
-    }
     return { data: receipt };
   });
 

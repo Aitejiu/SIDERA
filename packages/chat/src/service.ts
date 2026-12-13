@@ -918,8 +918,11 @@ export class ChatServiceImpl implements ChatService {
       }
     }
     const summaries = result.chats.map(toChatSummary);
-    for (const summary of summaries) {
-      this.#notifySummaryChanged(summary, 'topic_group_renamed');
+    if (summaries.length > 0) {
+      this.#notifySummaryChanged(
+        summaries[0]!,
+        request.scope === 'topic' ? 'topic_group_renamed' : 'subtopic_group_renamed'
+      );
     }
     return {
       scope: request.scope,
@@ -939,6 +942,7 @@ export class ChatServiceImpl implements ChatService {
         'chat_archived'
       );
     }
+    const initialTitle = chat.title;
     this.#abortChatTitleSummary(chatId);
 
     const turns = this.#extractTurnsForTitleSummary(chatId, true);
@@ -957,89 +961,137 @@ export class ChatServiceImpl implements ChatService {
       ...(chat.subtopic === undefined ? {} : { subtopic: chat.subtopic })
     };
 
-    let candidate: string | undefined;
-    if (this.#titleSummarizer !== undefined) {
-      const controller = new AbortController();
-      const onCloseAbort = () => controller.abort();
-      if (this.#titleSummaryAbort.signal.aborted) {
-        controller.abort();
-      } else {
-        this.#titleSummaryAbort.signal.addEventListener('abort', onCloseAbort, { once: true });
-      }
-      try {
-        const raw = await this.#titleSummarizer.summarize({
-          chatId: chat.chatId,
-          roleId: chat.roleId,
-          currentTitle: chat.title,
-          titleSource: chat.titleSource,
-          ...(chat.directory === undefined ? {} : { directory: chat.directory }),
-          ...(projectName === undefined ? {} : { projectName }),
-          ...(chat.topic === undefined ? {} : { topic: chat.topic }),
-          ...(chat.subtopic === undefined ? {} : { subtopic: chat.subtopic }),
-          turns,
-          manual: true,
-          signal: controller.signal
-        });
-        if (typeof raw === 'string') {
-          const cleaned = sanitizeSummarizedTitle(raw, sanitizeOptions);
-          if (cleaned !== '') candidate = cleaned;
+    const controller = new AbortController();
+    this.#chatTitleSummaryControllers.set(chatId, controller);
+    const onCloseAbort = () => controller.abort();
+    if (this.#titleSummaryAbort.signal.aborted) {
+      controller.abort();
+    } else {
+      this.#titleSummaryAbort.signal.addEventListener('abort', onCloseAbort, { once: true });
+    }
+
+    let resolveDrain!: () => void;
+    const drainPromise = new Promise<void>((resolve) => {
+      resolveDrain = resolve;
+    });
+    this.#pendingTitleSummaries.add(drainPromise);
+
+    try {
+      let candidate: string | undefined;
+      if (this.#titleSummarizer !== undefined) {
+        try {
+          const raw = await this.#titleSummarizer.summarize({
+            chatId: chat.chatId,
+            roleId: chat.roleId,
+            currentTitle: initialTitle,
+            titleSource: chat.titleSource,
+            ...(chat.directory === undefined ? {} : { directory: chat.directory }),
+            ...(projectName === undefined ? {} : { projectName }),
+            ...(chat.topic === undefined ? {} : { topic: chat.topic }),
+            ...(chat.subtopic === undefined ? {} : { subtopic: chat.subtopic }),
+            turns,
+            manual: true,
+            signal: controller.signal
+          });
+          if (!controller.signal.aborted && typeof raw === 'string') {
+            const cleaned = sanitizeSummarizedTitle(raw, sanitizeOptions);
+            if (cleaned !== '') candidate = cleaned;
+          }
+        } catch {
+          // Fall through to deterministic multi-turn heuristic fallback unless aborted.
         }
-      } catch {
-        // Fall through to deterministic multi-turn heuristic fallback when model is unavailable.
-      } finally {
-        this.#titleSummaryAbort.signal.removeEventListener('abort', onCloseAbort);
       }
-    }
 
-    this.#assertOpen();
-    if (candidate === undefined) {
-      const fallback = deriveMultiTurnFallbackTitle(turns, sanitizeOptions);
-      if (fallback !== '') candidate = fallback;
-    }
+      this.#assertOpen();
 
-    const latestBeforeApply = this.#store.getChat(chatId);
-    if (latestBeforeApply === undefined) {
-      throw new ChatModuleError('chat_not_found', 'Chat was not found.', 'chat_not_found');
-    }
-    if (latestBeforeApply.status === 'archived') {
-      throw new ChatModuleError('chat_archived', 'Archived chats cannot be summarized.', 'chat_archived');
-    }
-    if (candidate === undefined) {
+      // If aborted while in flight (e.g. concurrent manual rename, archive, or a
+      // newer summary call), skip fallback & writeback and return the latest state.
+      if (controller.signal.aborted) {
+        const latest = this.#store.getChat(chatId);
+        if (latest === undefined) {
+          throw new ChatModuleError('chat_not_found', 'Chat was not found.', 'chat_not_found');
+        }
+        if (latest.status === 'archived') {
+          throw new ChatModuleError(
+            'chat_archived',
+            'Archived chats cannot be summarized.',
+            'chat_archived'
+          );
+        }
+        return {
+          chatId,
+          title: latest.title,
+          previousTitle: initialTitle,
+          changed: false,
+          titleSource: latest.titleSource,
+          chat: toChatSummary(latest)
+        };
+      }
+
+      if (candidate === undefined) {
+        const fallback = deriveMultiTurnFallbackTitle(turns, sanitizeOptions);
+        if (fallback !== '') candidate = fallback;
+      }
+
+      const latestBeforeApply = this.#store.getChat(chatId);
+      if (latestBeforeApply === undefined) {
+        throw new ChatModuleError('chat_not_found', 'Chat was not found.', 'chat_not_found');
+      }
+      if (latestBeforeApply.status === 'archived') {
+        throw new ChatModuleError(
+          'chat_archived',
+          'Archived chats cannot be summarized.',
+          'chat_archived'
+        );
+      }
+      if (candidate === undefined || latestBeforeApply.title !== initialTitle) {
+        return {
+          chatId,
+          title: latestBeforeApply.title,
+          previousTitle: initialTitle,
+          changed: false,
+          titleSource: latestBeforeApply.titleSource,
+          chat: toChatSummary(latestBeforeApply)
+        };
+      }
+
+      const applied = this.#store.applyAutoSummaryTitle({
+        chatId,
+        title: candidate,
+        manual: true,
+        expectedTitle: initialTitle,
+        now: this.#now()
+      });
+      if (applied === undefined) {
+        throw new ChatModuleError(
+          'chat_archived',
+          'Archived chats cannot be summarized.',
+          'chat_archived'
+        );
+      }
+      if (applied.record !== undefined && !this.#closed) {
+        this.#publishRecord(applied.record);
+      }
+      const summary = toChatSummary(applied.chat);
+      if (applied.changed) {
+        this.#notifySummaryChanged(summary, 'auto_title_summary');
+      }
       return {
         chatId,
-        title: latestBeforeApply.title,
-        previousTitle: latestBeforeApply.title,
-        changed: false,
-        titleSource: latestBeforeApply.titleSource,
-        chat: toChatSummary(latestBeforeApply)
+        title: summary.title,
+        previousTitle: initialTitle,
+        changed: applied.changed,
+        titleSource: summary.titleSource,
+        chat: summary
       };
+    } finally {
+      this.#titleSummaryAbort.signal.removeEventListener('abort', onCloseAbort);
+      if (this.#chatTitleSummaryControllers.get(chatId) === controller) {
+        this.#chatTitleSummaryControllers.delete(chatId);
+      }
+      this.#pendingTitleSummaries.delete(drainPromise);
+      resolveDrain();
     }
-
-    const previousTitle = latestBeforeApply.title;
-    const applied = this.#store.applyAutoSummaryTitle({
-      chatId,
-      title: candidate,
-      manual: true,
-      now: this.#now()
-    });
-    if (applied === undefined) {
-      throw new ChatModuleError('chat_archived', 'Archived chats cannot be summarized.', 'chat_archived');
-    }
-    if (applied.record !== undefined && !this.#closed) {
-      this.#publishRecord(applied.record);
-    }
-    const summary = toChatSummary(applied.chat);
-    if (applied.changed) {
-      this.#notifySummaryChanged(summary, 'auto_title_summary');
-    }
-    return {
-      chatId,
-      title: summary.title,
-      previousTitle,
-      changed: applied.changed,
-      titleSource: summary.titleSource,
-      chat: summary
-    };
   }
 
   async archive(chatId: string, request: { readonly expectedRevision: number }): Promise<ChatSummary> {

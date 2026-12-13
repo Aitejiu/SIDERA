@@ -1,5 +1,6 @@
 import type { RuntimeCompactionReceipt } from '@sidera/runtime';
 import { randomUUID } from 'node:crypto';
+import { realpathSync } from 'node:fs';
 import path from 'node:path';
 import type {
   ChatDatabase,
@@ -327,7 +328,26 @@ function parseTitleSource(value: unknown): ChatTitleSource {
 
 function normalizeDirForMatch(value: string): string {
   const resolved = path.resolve(value);
-  return resolved.length > 1 ? resolved.replace(/[\\/]+$/, '') : resolved;
+  let target = resolved;
+  try {
+    target = realpathSync(resolved);
+  } catch {
+    // Non-existent or virtual test paths fall back to path.resolve.
+  }
+  return target.length > 1 ? target.replace(/[\\/]+$/, '') : target;
+}
+
+function matchesDirectoryPrefix(chatDir: string, rootDir: string): boolean {
+  if (chatDir === rootDir) return true;
+  const prefix = rootDir.endsWith(path.sep) ? rootDir : `${rootDir}${path.sep}`;
+  return chatDir.startsWith(prefix);
+}
+
+function matchesAnyDirectoryPrefix(chatDir: string, rootDirs: readonly string[]): boolean {
+  for (const root of rootDirs) {
+    if (matchesDirectoryPrefix(chatDir, root)) return true;
+  }
+  return false;
 }
 
 function chatRow(value: unknown): ChatRow {
@@ -1018,7 +1038,7 @@ export class ChatStore {
       const idFilter = input.chatIds === undefined ? undefined : new Set(input.chatIds);
       const dirsFilter =
         input.directories !== undefined && input.directories.length > 0
-          ? new Set(input.directories.map(normalizeDirForMatch))
+          ? [...new Set(input.directories.map(normalizeDirForMatch))]
           : undefined;
       const singleDirFilter =
         input.directory === undefined
@@ -1032,14 +1052,14 @@ export class ChatStore {
         if (dirsFilter !== undefined) {
           if (chat.directory === undefined) return false;
           const chatDir = normalizeDirForMatch(chat.directory);
-          if (!dirsFilter.has(chatDir)) return false;
+          if (!matchesAnyDirectoryPrefix(chatDir, dirsFilter)) return false;
         } else if (singleDirFilter !== undefined) {
           if (singleDirFilter === null) {
             if (chat.directory !== undefined) return false;
           } else {
             if (chat.directory === undefined) return false;
             const chatDir = normalizeDirForMatch(chat.directory);
-            if (chatDir !== singleDirFilter && !chatDir.startsWith(`${singleDirFilter}${path.sep}`)) {
+            if (!matchesDirectoryPrefix(chatDir, singleDirFilter)) {
               return false;
             }
           }
@@ -1378,12 +1398,15 @@ export class ChatStore {
   /**
    * Atomically applies a summarized title. Automatic runs enforce a SQLite CAS
    * (`title_source != 'explicit'`) so a concurrent user/Manager rename can
-   * never be overwritten; manual runs are explicitly requested by the caller.
+   * never be overwritten; manual runs also enforce `expectedTitle` CAS when
+   * provided so an in-flight manual summary cannot clobber a concurrent manual
+   * rename.
    */
   applyAutoSummaryTitle(input: {
     readonly chatId: string;
     readonly title: string;
     readonly manual?: boolean;
+    readonly expectedTitle?: string;
     readonly now: string;
   }):
     | { readonly chat: ChatRow; readonly changed: boolean; readonly record?: ChatRecord }
@@ -1392,6 +1415,9 @@ export class ChatStore {
       const chat = this.getChat(input.chatId);
       if (chat === undefined || chat.status !== 'active') return undefined;
       if (input.manual !== true && chat.titleSource === 'explicit') return undefined;
+      if (input.expectedTitle !== undefined && chat.title !== input.expectedTitle) {
+        return { chat, changed: false };
+      }
 
       const titleChanged = chat.title !== input.title;
       const sourceChanged = this.#hasTopicColumns && chat.titleSource !== 'auto_summary';
@@ -1403,15 +1429,24 @@ export class ChatStore {
       const setSource = this.#hasTopicColumns ? ", title_source = 'auto_summary'" : '';
       const guardSource =
         input.manual === true || !this.#hasTopicColumns ? '' : " AND title_source != 'explicit'";
+      const guardTitle = input.expectedTitle !== undefined ? ' AND title = ?' : '';
       const revBump = titleChanged ? ', revision = revision + 1' : '';
+      const params: unknown[] = [input.title, input.now, input.chatId];
+      if (input.expectedTitle !== undefined) {
+        params.push(input.expectedTitle);
+      }
       const result = this.#db
         .prepare(
           `UPDATE chat_chats
            SET title = ?${setSource}${revBump}, updated_at = ?
-           WHERE chat_id = ? AND status = 'active'${guardSource}`
+           WHERE chat_id = ? AND status = 'active'${guardSource}${guardTitle}`
         )
-        .run(input.title, input.now, input.chatId);
-      if (result.changes !== 1) return undefined;
+        .run(...params);
+      if (result.changes !== 1) {
+        const latest = this.getChat(input.chatId);
+        if (latest === undefined || latest.status !== 'active') return undefined;
+        return { chat: latest, changed: false };
+      }
 
       const updated = this.getChat(input.chatId);
       if (updated === undefined) return undefined;

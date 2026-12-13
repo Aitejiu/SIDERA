@@ -212,25 +212,26 @@ function resolveBranchIdentity(
 function buildGroupHierarchy(
   groupChats: readonly ChatSummary[],
   compare: (left: ChatSummary, right: ChatSummary) => number,
-  sort = true
+  sort = true,
+  shouldDetachChild?: (child: ChatSummary, parent: ChatSummary) => boolean
 ) {
   const orderedChats = sort ? [...groupChats].sort(compare) : [...groupChats];
   const roleCountInGroup = new Map<string, number>();
   for (const chat of groupChats) {
     roleCountInGroup.set(chat.roleId, (roleCountInGroup.get(chat.roleId) ?? 0) + 1);
   }
-  const ids = new Set(orderedChats.map((chat) => chat.chatId));
+  const byId = new Map(orderedChats.map((chat) => [chat.chatId, chat]));
   const childrenByParent = new Map<string, ChatSummary[]>();
   const roots: ChatSummary[] = [];
   for (const chat of orderedChats) {
-    if (
-      chat.parentChatId !== undefined &&
-      chat.parentChatId !== chat.chatId &&
-      ids.has(chat.parentChatId)
-    ) {
-      const list = childrenByParent.get(chat.parentChatId);
+    const parent =
+      chat.parentChatId !== undefined && chat.parentChatId !== chat.chatId
+        ? byId.get(chat.parentChatId)
+        : undefined;
+    if (parent !== undefined && shouldDetachChild?.(chat, parent) !== true) {
+      const list = childrenByParent.get(parent.chatId);
       if (list) list.push(chat);
-      else childrenByParent.set(chat.parentChatId, [chat]);
+      else childrenByParent.set(parent.chatId, [chat]);
     } else {
       roots.push(chat);
     }
@@ -1456,29 +1457,37 @@ export function WorkbenchSidebar({
     if (group.path === null && !hasCustomSubtopic) {
       return renderTree(group.chats);
     }
+    const effectiveLaneKeyFor = (chat: ChatSummary): string => {
+      const customSubtopic = chat.subtopic?.trim() || null;
+      return customSubtopic !== null
+        ? `subtopic:${customSubtopic}`
+        : resolveBranchIdentity(chat, workspaceByChatId[chat.chatId]).laneKey;
+    };
+    // Detach children that have an explicit non-empty subtopic differing from
+    // their parent's effective lane so orchestrated subtopic lanes render as
+    // independent secondary lanes while preserving nested display for children
+    // without an explicit custom subtopic (e.g. ux-ws-fix-1 cross-branch child).
     const { allRoots, childrenByParent, roleCountInGroup } = buildGroupHierarchy(
       group.chats,
       compareChats,
-      true
+      true,
+      (child, parent) => {
+        const childSub = child.subtopic?.trim() ?? '';
+        if (childSub === '') return false;
+        return effectiveLaneKeyFor(child) !== effectiveLaneKeyFor(parent);
+      }
     );
     const realBranches =
       group.path !== null ? projectRealBranchesByKey.get(group.path) : undefined;
-    const rootLaneKeys = new Set(
-      allRoots.map((root) => {
-        const customSubtopic = root.subtopic?.trim() || null;
-        return customSubtopic !== null
-          ? `subtopic:${customSubtopic}`
-          : resolveBranchIdentity(root, workspaceByChatId[root.chatId]).laneKey;
-      })
-    );
+    const rootLaneKeys = new Set(allRoots.map((root) => effectiveLaneKeyFor(root)));
     const multiBranch = (realBranches?.size ?? 0) >= 2 || rootLaneKeys.size >= 2;
     if (!multiBranch && !hasCustomSubtopic) {
       return renderHierarchyNodes(allRoots, childrenByParent, roleCountInGroup, 'project');
     }
 
-    const collectSubtreeStats = (root: ChatSummary) => {
+    const collectSubtreeStats = (root: ChatSummary, targetLaneKey: string) => {
       const seen = new Set<string>();
-      const chatIds: string[] = [];
+      const laneChatIds: string[] = [];
       const stack = [root];
       let urgent = false;
       let latestAt = root.updatedAt;
@@ -1486,14 +1495,16 @@ export function WorkbenchSidebar({
         const current = stack.pop()!;
         if (seen.has(current.chatId)) continue;
         seen.add(current.chatId);
-        chatIds.push(current.chatId);
+        if (effectiveLaneKeyFor(current) === targetLaneKey) {
+          laneChatIds.push(current.chatId);
+        }
         if (isChatAttention(current) || isChatRunning(current)) urgent = true;
         if (current.updatedAt.localeCompare(latestAt) > 0) latestAt = current.updatedAt;
         for (const child of childrenByParent.get(current.chatId) ?? []) {
           stack.push(child);
         }
       }
-      return { count: seen.size, chatIds, urgent, latestAt };
+      return { count: seen.size, laneChatIds, urgent, latestAt };
     };
 
     const lanesMap = new Map<
@@ -1519,7 +1530,7 @@ export function WorkbenchSidebar({
       const customSubtopic = root.subtopic?.trim() || null;
       const laneKey = customSubtopic !== null ? `subtopic:${customSubtopic}` : identity.laneKey;
       const displayLabel = customSubtopic ?? identity.branch;
-      const stats = collectSubtreeStats(root);
+      const stats = collectSubtreeStats(root, laneKey);
       const existing = lanesMap.get(laneKey);
       if (existing === undefined) {
         const physicalBranches = new Set<string>();
@@ -1533,14 +1544,14 @@ export function WorkbenchSidebar({
           isWorktree: identity.isWorktree,
           directory: identity.directory ?? group.path ?? undefined,
           roots: [root],
-          chatIds: [...stats.chatIds],
+          chatIds: [...stats.laneChatIds],
           totalCount: stats.count,
           urgent: stats.urgent,
           latestAt: stats.latestAt
         });
       } else {
         existing.roots.push(root);
-        existing.chatIds.push(...stats.chatIds);
+        existing.chatIds.push(...stats.laneChatIds);
         existing.totalCount += stats.count;
         if (identity.realBranchKey !== null) existing.physicalBranches.add(identity.branch);
         if (identity.isWorktree) existing.isWorktree = true;

@@ -441,4 +441,108 @@ describe('CLI-TOPIC-M4 @sidera/chat topics, title_source, and Codex-style auto-s
     dbs.pop();
     modules.pop();
   });
+
+  it('M4-R1-03 & HERO: protects manual summarizeTitle against concurrent rename/close, coalesces batch notifications, and prefix-matches directories', async () => {
+    let releaseManual: ((value: string | null) => void) | undefined;
+    let manualSignalAborted = false;
+    let callCount = 0;
+    const summaryChangedEvents: Array<{ chatId: string; reason: string }> = [];
+
+    const summarizer: ChatTitleSummarizer = {
+      summarize(context) {
+        callCount += 1;
+        if (context.manual && callCount === 1) {
+          return new Promise((resolve) => {
+            context.signal.addEventListener(
+              'abort',
+              () => {
+                manualSignalAborted = true;
+              },
+              { once: true }
+            );
+            releaseManual = resolve;
+          });
+        }
+        return Promise.resolve('空闲显式会话的新总结');
+      }
+    };
+
+    const { service, mod, db, root } = setup({
+      titleSummarizer: summarizer,
+      onChatSummaryChanged: (chat, reason) => {
+        summaryChangedEvents.push({ chatId: chat.chatId, reason });
+      }
+    });
+
+    // 1. Concurrent rename during slow manual summarizeTitle aborts signal & refuses late overwrite
+    const chat = await service.create({
+      roleId: ROLE_ID,
+      directory: root,
+      title: '初始显式标题'
+    });
+    await service.submit(chat.chatId, {
+      inputId: randomUUID(),
+      kind: 'message',
+      text: '帮我重构支付对账脚本'
+    });
+    await waitFor(async () => {
+      const inputs = await service.inputs(chat.chatId, { limit: 10 });
+      return inputs.some((i) => i.status === 'succeeded');
+    });
+
+    const manualPromise = service.summarizeTitle(chat.chatId);
+    await waitFor(() => releaseManual !== undefined);
+
+    await service.rename(chat.chatId, { title: '用户并发手改标题' });
+    expect(manualSignalAborted).toBe(true);
+
+    // Even if a stubborn summarizer ignores abort and returns a late title, CAS refuses overwrite
+    releaseManual!('迟到的手动总结结果');
+    const raceReceipt = await manualPromise;
+    expect(raceReceipt.changed).toBe(false);
+    expect(raceReceipt.title).toBe('用户并发手改标题');
+    expect(raceReceipt.titleSource).toBe('explicit');
+    const persisted = await service.read(chat.chatId);
+    expect(persisted.title).toBe('用户并发手改标题');
+    expect(persisted.titleSource).toBe('explicit');
+
+    // 2. Idle explicit chat calling summarizeTitle still updates normally
+    const idleReceipt = await service.summarizeTitle(chat.chatId);
+    expect(idleReceipt.changed).toBe(true);
+    expect(idleReceipt.title).toBe('空闲显式会话的新总结');
+    expect(idleReceipt.titleSource).toBe('auto_summary');
+
+    // 3. renameTopicGroup matches subdirectories under directories[] and emits a single coalesced notification
+    const wtRoot = realpathSync(mkdtempSync(path.join(root, 'linked-wt-')));
+    const wtSubdir = realpathSync(mkdtempSync(path.join(wtRoot, 'pkg-sub-')));
+    const chatInSub = await service.create({
+      roleId: ROLE_ID,
+      directory: wtSubdir,
+      title: '子目录会话'
+    });
+    summaryChangedEvents.length = 0;
+    const batch = await service.renameTopicGroup({
+      scope: 'topic',
+      directories: [root, wtRoot],
+      toValue: '合并通知主话题'
+    });
+    expect(batch.updatedChatIds).toEqual(expect.arrayContaining([chat.chatId, chatInSub.chatId]));
+    expect(summaryChangedEvents).toHaveLength(1);
+    expect(summaryChangedEvents[0]!.reason).toBe('topic_group_renamed');
+
+    // 4. close() aborts & drains an in-flight manual summarizeTitle cleanly
+    callCount = 0;
+    releaseManual = undefined;
+    manualSignalAborted = false;
+    const inflightManual = service.summarizeTitle(chat.chatId);
+    await waitFor(() => releaseManual !== undefined);
+    const closeTask = mod.close();
+    expect(manualSignalAborted).toBe(true);
+    releaseManual!('关闭期间迟到结果');
+    await expect(inflightManual).rejects.toThrow(/closed/i);
+    await expect(closeTask).resolves.toBeUndefined();
+    db.close();
+    dbs.pop();
+    modules.pop();
+  });
 });

@@ -430,4 +430,160 @@ describe('CLI-TOPIC-M4 GUI three-tier topic/subtopic/title & draft auto_initial'
       titleSource: 'auto_initial'
     });
   });
+
+  it('M4-R1-02 / QA-02: detaches parented child chats with explicit distinct subtopics into 4 independent lanes while keeping non-subtopic children nested and excluded from parent lane rename chatIds', async () => {
+    const user = userEvent.setup();
+    const onRenameTopicGroup = vi.fn();
+
+    const managerChat = makeChat({
+      chatId: 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeee1',
+      title: '任务统计、周报导出与发布验收',
+      directory: '/repos/pulseboard',
+      topic: 'PulseBoard v0.2 迭代',
+      subtopic: '总控调度台',
+      updatedAt: '2026-12-13T05:00:00.000Z'
+    });
+    const architectChild = makeChat({
+      chatId: 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeee2',
+      parentChatId: managerChat.chatId,
+      title: '发布清单与架构评审',
+      directory: '/repos/pulseboard',
+      topic: 'PulseBoard v0.2 迭代',
+      subtopic: '架构与发布清单',
+      updatedAt: '2026-12-13T04:00:00.000Z'
+    });
+    const statsChild = makeChat({
+      chatId: 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeee3',
+      parentChatId: managerChat.chatId,
+      title: '实现优先级与逾期统计',
+      directory: '/repos/pulseboard-wt-stats',
+      topic: 'PulseBoard v0.2 迭代',
+      subtopic: '优先级与逾期统计',
+      updatedAt: '2026-12-13T03:00:00.000Z'
+    });
+    const cliChild = makeChat({
+      chatId: 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeee4',
+      parentChatId: managerChat.chatId,
+      title: '实现 Markdown 周报导出',
+      directory: '/repos/pulseboard-wt-md',
+      topic: 'PulseBoard v0.2 迭代',
+      subtopic: 'Markdown 周报导出',
+      updatedAt: '2026-12-13T02:00:00.000Z'
+    });
+    // A child WITHOUT explicit subtopic on another branch stays nested under managerChat
+    // (preserving ux-ws-fix-1 contract) and must NOT be swept into manager lane rename chatIds.
+    const nestedHelperChild = makeChat({
+      chatId: 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeee5',
+      parentChatId: managerChat.chatId,
+      title: '辅助核对子任务',
+      directory: '/repos/pulseboard-wt-helper',
+      topic: 'PulseBoard v0.2 迭代',
+      updatedAt: '2026-12-13T01:00:00.000Z'
+    });
+
+    const workspaceByChatId: Record<string, ChatWorkspaceSummary> = {
+      [managerChat.chatId]: makeWorkspace(
+        managerChat.chatId,
+        '/repos/pulseboard',
+        '/repos/pulseboard',
+        'main',
+        false
+      ),
+      [architectChild.chatId]: makeWorkspace(
+        architectChild.chatId,
+        '/repos/pulseboard',
+        '/repos/pulseboard',
+        'main',
+        false
+      ),
+      [statsChild.chatId]: makeWorkspace(
+        statsChild.chatId,
+        '/repos/pulseboard-wt-stats',
+        '/repos/pulseboard',
+        'feat/priority-stats',
+        true
+      ),
+      [cliChild.chatId]: makeWorkspace(
+        cliChild.chatId,
+        '/repos/pulseboard-wt-md',
+        '/repos/pulseboard',
+        'feat/weekly-md',
+        true
+      ),
+      [nestedHelperChild.chatId]: makeWorkspace(
+        nestedHelperChild.chatId,
+        '/repos/pulseboard-wt-helper',
+        '/repos/pulseboard',
+        'feat/helper-check',
+        true
+      )
+    };
+
+    const { container } = render(
+      <WorkbenchSidebar
+        active="chats"
+        chats={[managerChat, architectChild, statsChild, cliChild, nestedHelperChild]}
+        roles={[ROLE]}
+        configs={[CONFIG]}
+        runtimes={[RUNTIME]}
+        workspaceByChatId={workspaceByChatId}
+        grouping="by-project"
+        onOpenChats={vi.fn()}
+        onOpenRoles={vi.fn()}
+        onOpenSkills={vi.fn()}
+        onOpenRuntimes={vi.fn()}
+        onOpenConnections={vi.fn()}
+        onRenameTopicGroup={onRenameTopicGroup}
+      />
+    );
+
+    const lanes = [...container.querySelectorAll('.workbench-branch-group')];
+    expect(lanes).toHaveLength(4);
+    const laneNames = lanes.map(
+      (lane) => lane.querySelector('.workbench-branch-group__name')?.textContent
+    );
+    expect(laneNames).toEqual(
+      expect.arrayContaining([
+        '总控调度台',
+        '架构与发布清单',
+        '优先级与逾期统计',
+        'Markdown 周报导出'
+      ])
+    );
+
+    // Manager lane keeps visible subtree count = 2 (managerChat + nestedHelperChild)
+    const managerLane = lanes.find(
+      (lane) => lane.querySelector('.workbench-branch-group__name')?.textContent === '总控调度台'
+    )!;
+    expect(managerLane.querySelector('.workbench-branch-group__count')).toHaveTextContent('2');
+
+    // Cross-worktree explicit subtopic lanes show compact physical branch hints
+    const statsLane = lanes.find(
+      (lane) =>
+        lane.querySelector('.workbench-branch-group__name')?.textContent === '优先级与逾期统计'
+    )!;
+    const statsBadge = statsLane.querySelector('.workbench-branch-group__physical-branch')!;
+    expect(statsBadge).toHaveAttribute('title', '物理 Git 分支：feat/priority-stats');
+    expect(statsBadge).toHaveTextContent('🌿 feat/prio…-stats');
+    const cliLane = lanes.find(
+      (lane) =>
+        lane.querySelector('.workbench-branch-group__name')?.textContent === 'Markdown 周报导出'
+    )!;
+    expect(cliLane.querySelector('.workbench-branch-group__physical-branch')).toHaveTextContent(
+      '🌿 feat/weekly-md'
+    );
+
+    // Renaming Manager's lane ONLY passes [managerChat.chatId], NEVER touching detached subtopic
+    // children or the cross-branch nestedHelperChild!
+    await user.click(screen.getByRole('button', { name: '重命名子话题 总控调度台' }));
+    const laneInput = screen.getByRole('textbox', { name: '重命名子话题 总控调度台' });
+    await user.clear(laneInput);
+    await user.type(laneInput, '调度总控 v2{Enter}');
+    expect(onRenameTopicGroup).toHaveBeenCalledWith({
+      scope: 'subtopic',
+      chatIds: [managerChat.chatId],
+      toValue: '调度总控 v2',
+      projectDirectory: '/repos/pulseboard'
+    });
+  });
 });

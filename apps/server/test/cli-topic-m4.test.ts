@@ -737,4 +737,150 @@ describe('CLI-TOPIC-M4 HTTP routes, CLI topic/subtopic/summarize commands, and r
     expect(summaryOpen!.cwd).not.toBe(repoDir);
     expect(existsSync(summaryOpen!.cwd)).toBe(false);
   });
+
+  it('M4-R1-01 / QA-01: POST /api/chats/topics/rename with chatIds + projectDirectory updates external sibling Linked Worktrees and subdirectories atomically', async () => {
+    const dataDir = temporaryDirectory('sidera-m4-r2-data-');
+    const workspaceRoot = temporaryDirectory('sidera-m4-r2-ws-');
+    const repoDir = initGitRepo(path.join(workspaceRoot, 'alpha-repo'));
+    const siblingWtDir = path.join(workspaceRoot, 'alpha-repo-wt-billing');
+    execFileSync('git', ['worktree', 'add', '-b', 'feat/billing-export', siblingWtDir, 'main'], {
+      cwd: repoDir
+    });
+    const realSiblingWt = realpathSync(siblingWtDir);
+    const wtSubdir = path.join(realSiblingWt, 'packages', 'billing');
+    mkdirSync(wtSubdir, { recursive: true });
+    const unrelatedRepoDir = initGitRepo(path.join(workspaceRoot, 'other-repo'));
+
+    const fake = createFakeOarAdapter();
+    const workbench = await createSideraApp({
+      dataDir,
+      projectRoots: [workspaceRoot],
+      runtimeOarAdapter: fake.adapter,
+      chatPollIntervalMs: 15
+    });
+    openApps.push(workbench);
+    await workbench.app.listen({ host: '127.0.0.1', port: 0 });
+    const { roleId } = await seedRole(workbench, dataDir, 'Lead');
+
+    const chatMain = await workbench.modules.chat.service.create({
+      roleId,
+      directory: repoDir,
+      title: '主仓总控',
+      topic: 'Alpha 平台 Q4',
+      subtopic: '总控'
+    });
+    const chatWt = await workbench.modules.chat.service.create({
+      roleId,
+      directory: realSiblingWt,
+      title: '账单导出实现',
+      topic: 'Alpha 平台 Q4',
+      subtopic: '账单导出'
+    });
+    const chatWtSub = await workbench.modules.chat.service.create({
+      roleId,
+      directory: wtSubdir,
+      title: '账单子目录测试',
+      topic: 'Alpha 平台 Q4',
+      subtopic: '账单导出'
+    });
+    const chatUnrelated = await workbench.modules.chat.service.create({
+      roleId,
+      directory: unrelatedRepoDir,
+      title: '其他仓会话',
+      topic: 'Other'
+    });
+
+    const uiEventsCaptured: string[] = [];
+    const unsubscribe = workbench.uiEvents.subscribe((event) => {
+      if (event.type === 'chats.changed' && typeof event.reason === 'string') {
+        uiEventsCaptured.push(event.reason);
+      }
+    });
+
+    try {
+      // 1. GUI payload: subtopic rename on external sibling Linked Worktree + subdir with projectDirectory = repoRoot
+      const subRenameRes = await workbench.app.inject({
+        method: 'POST',
+        url: '/api/chats/topics/rename',
+        payload: {
+          scope: 'subtopic',
+          chatIds: [chatWt.chatId, chatWtSub.chatId],
+          toValue: '账单导出 v2',
+          projectDirectory: repoDir
+        }
+      });
+      expect(subRenameRes.statusCode).toBe(200);
+      expect(subRenameRes.json().data.updatedChatIds).toEqual(
+        expect.arrayContaining([chatWt.chatId, chatWtSub.chatId])
+      );
+      expect((await workbench.modules.chat.service.read(chatWt.chatId)).subtopic).toBe('账单导出 v2');
+      expect((await workbench.modules.chat.service.read(chatWtSub.chatId)).subtopic).toBe(
+        '账单导出 v2'
+      );
+      expect(currentGitBranch(realSiblingWt)).toBe('feat/billing-export');
+
+      // 2. GUI payload: primary topic rename across main + sibling Linked Worktree + subdir (and ignores unrelated repo chat)
+      uiEventsCaptured.length = 0;
+      const topicRenameRes = await workbench.app.inject({
+        method: 'POST',
+        url: '/api/chats/topics/rename',
+        payload: {
+          scope: 'topic',
+          chatIds: [chatMain.chatId, chatWt.chatId, chatWtSub.chatId, chatUnrelated.chatId],
+          toValue: 'Alpha 平台 Q4（终版）',
+          projectDirectory: repoDir
+        }
+      });
+      expect(topicRenameRes.statusCode).toBe(200);
+      expect(topicRenameRes.json().data.updatedChatIds).toHaveLength(3);
+      expect(topicRenameRes.json().data.updatedChatIds).toEqual(
+        expect.arrayContaining([chatMain.chatId, chatWt.chatId, chatWtSub.chatId])
+      );
+      expect(topicRenameRes.json().data.updatedChatIds).not.toContain(chatUnrelated.chatId);
+      expect((await workbench.modules.chat.service.read(chatUnrelated.chatId)).topic).toBe('Other');
+      // HERO: single coalesced UI event for the entire 3-chat batch
+      expect(uiEventsCaptured).toEqual(['topic_group_renamed']);
+
+      // 3. GUI payload: reset Linked Worktree subtopic back to default (null)
+      const subResetRes = await workbench.app.inject({
+        method: 'POST',
+        url: '/api/chats/topics/rename',
+        payload: {
+          scope: 'subtopic',
+          chatIds: [chatWt.chatId, chatWtSub.chatId],
+          toValue: null,
+          projectDirectory: repoDir
+        }
+      });
+      expect(subResetRes.statusCode).toBe(200);
+      expect(subResetRes.json().data.updatedChatIds).toEqual(
+        expect.arrayContaining([chatWt.chatId, chatWtSub.chatId])
+      );
+      expect((await workbench.modules.chat.service.read(chatWt.chatId)).subtopic).toBeUndefined();
+      expect((await workbench.modules.chat.service.read(chatWtSub.chatId)).subtopic).toBeUndefined();
+
+      // 4. CLI topic rename --project <repoDir> also matches subdirectory chats under Linked Worktree
+      const cliSubdirRename = await runCliJson([
+        'chat',
+        'topic',
+        'rename',
+        '--project',
+        repoDir,
+        '--to',
+        'Alpha CLI 全仓统一',
+        '--data-dir',
+        dataDir,
+        '--json'
+      ]);
+      expect(cliSubdirRename.code, cliSubdirRename.err).toBe(0);
+      expect((cliSubdirRename.json!.data as { updatedChatIds: string[] }).updatedChatIds).toEqual(
+        expect.arrayContaining([chatMain.chatId, chatWt.chatId, chatWtSub.chatId])
+      );
+      expect((await workbench.modules.chat.service.read(chatWtSub.chatId)).topic).toBe(
+        'Alpha CLI 全仓统一'
+      );
+    } finally {
+      unsubscribe();
+    }
+  });
 });

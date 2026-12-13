@@ -758,6 +758,19 @@ export function registerCliRoutes(
     }
   };
 
+  const matchesDirPrefix = (chatDir: string, rootDir: string): boolean => {
+    if (chatDir === rootDir) return true;
+    const prefix = rootDir.endsWith(path.sep) ? rootDir : `${rootDir}${path.sep}`;
+    return chatDir.startsWith(prefix);
+  };
+
+  const matchesAnyDirPrefix = (chatDir: string, rootDirs: Iterable<string>): boolean => {
+    for (const root of rootDirs) {
+      if (matchesDirPrefix(chatDir, root)) return true;
+    }
+    return false;
+  };
+
   app.post('/api/cli/chats/topics/rename', async (request, reply) => {
     const { caller } = await authorize(request, false);
     const body = asObject(request.body);
@@ -842,13 +855,6 @@ export function registerCliRoutes(
         chatIds: ids,
         toValue
       });
-      if (receipt.updatedChatIds.length > 0) {
-        uiEvents.publish({
-          type: 'chats.changed',
-          ...(receipt.chats[0] ? { chatId: receipt.chats[0].chatId } : {}),
-          reason: scope === 'topic' ? 'topic_group_renamed' : 'subtopic_group_renamed'
-        });
-      }
       return sendCliSuccess(reply, receipt);
     }
 
@@ -903,10 +909,13 @@ export function registerCliRoutes(
         }
         let overlaps = false;
         for (const d of candidateDirSet) {
-          if (callerDirs.has(d)) {
-            overlaps = true;
-            break;
+          for (const callerDir of callerDirs) {
+            if (matchesDirPrefix(d, callerDir) || matchesDirPrefix(callerDir, d)) {
+              overlaps = true;
+              break;
+            }
           }
+          if (overlaps) break;
         }
         if (!overlaps) {
           throw new CliHttpError(
@@ -923,7 +932,9 @@ export function registerCliRoutes(
       candidates = candidates.filter((c) => c.directory === undefined);
     } else if (candidateDirSet !== undefined) {
       candidates = candidates.filter(
-        (c) => c.directory !== undefined && candidateDirSet!.has(normalizeCompareDir(c.directory))
+        (c) =>
+          c.directory !== undefined &&
+          matchesAnyDirPrefix(normalizeCompareDir(c.directory), candidateDirSet!)
       );
     }
 
@@ -976,13 +987,6 @@ export function registerCliRoutes(
             chatIds: matchedIds,
             toValue
           });
-    if (receipt.updatedChatIds.length > 0) {
-      uiEvents.publish({
-        type: 'chats.changed',
-        ...(receipt.chats[0] ? { chatId: receipt.chats[0].chatId } : {}),
-        reason: scope === 'topic' ? 'topic_group_renamed' : 'subtopic_group_renamed'
-      });
-    }
     return sendCliSuccess(reply, receipt);
   });
 
