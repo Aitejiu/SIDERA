@@ -209,10 +209,9 @@ describe('CLI-TOPIC-M4 GUI three-tier topic/subtopic/title & draft auto_initial'
       subtopic: '认证改造'
     });
 
-    // Inline rename primary topic header
-    await user.click(
-      screen.getByRole('button', { name: '重命名主话题 TaskPulse v0.3 多端编排' })
-    );
+    // Inline rename primary topic header via right-click context menu
+    fireEvent.contextMenu(screen.getByRole('button', { name: /^TaskPulse v0\.3 多端编排/ }));
+    await user.click(screen.getByRole('menuitem', { name: '重命名主话题' }));
     const topicInput = screen.getByRole('textbox', {
       name: '重命名主话题 TaskPulse v0.3 多端编排'
     });
@@ -225,8 +224,9 @@ describe('CLI-TOPIC-M4 GUI three-tier topic/subtopic/title & draft auto_initial'
       projectDirectory: '/repos/taskpulse'
     });
 
-    // Inline rename subtopic header
-    await user.click(screen.getByRole('button', { name: '重命名子话题 需求与架构评审' }));
+    // Inline rename subtopic header via right-click context menu
+    fireEvent.contextMenu(screen.getByRole('button', { name: /^需求与架构评审/ }));
+    await user.click(screen.getByRole('menuitem', { name: '重命名子话题' }));
     const subtopicInput = screen.getByRole('textbox', { name: '重命名子话题 需求与架构评审' });
     await user.clear(subtopicInput);
     await user.type(subtopicInput, '架构定稿{Enter}');
@@ -585,7 +585,8 @@ describe('CLI-TOPIC-M4 GUI three-tier topic/subtopic/title & draft auto_initial'
 
     // Renaming Manager's lane ONLY passes [managerChat.chatId], NEVER touching detached subtopic
     // children or the cross-branch nestedHelperChild!
-    await user.click(screen.getByRole('button', { name: '重命名子话题 总控调度台' }));
+    fireEvent.contextMenu(screen.getByRole('button', { name: /^总控调度台/ }));
+    await user.click(screen.getByRole('menuitem', { name: '重命名子话题' }));
     const laneInput = screen.getByRole('textbox', { name: '重命名子话题 总控调度台' });
     await user.clear(laneInput);
     await user.type(laneInput, '调度总控 v2{Enter}');
@@ -730,9 +731,8 @@ describe('CLI-TOPIC-M4 GUI three-tier topic/subtopic/title & draft auto_initial'
     );
 
     // 1. Primary topic inline rename -> type new text -> fire real capture pointerdown + click on reset button
-    await user.click(
-      screen.getByRole('button', { name: '重命名主话题 TaskPulse v0.3 多端编排' })
-    );
+    fireEvent.contextMenu(screen.getByRole('button', { name: /^TaskPulse v0\.3 多端编排/ }));
+    await user.click(screen.getByRole('menuitem', { name: '重命名主话题' }));
     const topicInput = screen.getByRole('textbox', {
       name: '重命名主话题 TaskPulse v0.3 多端编排'
     });
@@ -759,7 +759,8 @@ describe('CLI-TOPIC-M4 GUI three-tier topic/subtopic/title & draft auto_initial'
 
     // 2. Subtopic inline rename -> type new text -> fire real capture pointerdown + click on reset button
     onRenameTopicGroup.mockClear();
-    await user.click(screen.getByRole('button', { name: '重命名子话题 需求与架构评审' }));
+    fireEvent.contextMenu(screen.getByRole('button', { name: /^需求与架构评审/ }));
+    await user.click(screen.getByRole('menuitem', { name: '重命名子话题' }));
     const subtopicInput = screen.getByRole('textbox', { name: '重命名子话题 需求与架构评审' });
     await user.clear(subtopicInput);
     await user.type(subtopicInput, '临时草稿子话题');
@@ -784,7 +785,8 @@ describe('CLI-TOPIC-M4 GUI three-tier topic/subtopic/title & draft auto_initial'
 
     // 3. Escape cancels without submitting and restores focus to toggle
     onRenameTopicGroup.mockClear();
-    await user.click(screen.getByRole('button', { name: '重命名子话题 需求与架构评审' }));
+    fireEvent.contextMenu(screen.getByRole('button', { name: /^需求与架构评审/ }));
+    await user.click(screen.getByRole('menuitem', { name: '重命名子话题' }));
     await user.keyboard('{Escape}');
     expect(onRenameTopicGroup).not.toHaveBeenCalled();
     await waitFor(() => {

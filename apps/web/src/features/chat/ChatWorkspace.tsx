@@ -24,10 +24,13 @@ import {
   Copy,
   Folder,
   FolderTree,
+  ListChecks,
   LoaderCircle,
   Minimize2,
   Pause,
+  Quote,
   RotateCcw,
+  Share2,
   Sparkles,
   Terminal,
   Users,
@@ -37,6 +40,27 @@ import {
 
 import { ApiError, chatApi, listAllInputs, listAllRecords } from '../../shared/api/client.js';
 import { Dialog } from '../../shared/ui/Dialog.js';
+import {
+  StudioContextMenu,
+  useContextMenuTrigger,
+  type StudioContextMenuAnchor,
+  type StudioContextMenuItem
+} from '../../shared/ui/StudioContextMenu.js';
+import {
+  ConversationShareMessageBlock,
+  ShareConversationModal,
+  composeStagedShareOutgoingText,
+  getStagedShareDraft,
+  parseConversationShareMessage,
+  setStagedShareDraft,
+  type TaskShareMode
+} from '../task-space/index.js';
+import {
+  extractStagedShareDraftFromMessage,
+  formatShareHistoryEntry,
+  formatShareMessageForMarkdownExport,
+  formatShareSidebarFirstMessage
+} from '../task-space/shareEnvelope.js';
 import { isComposingKey } from '../../shared/ui/imeGuard.js';
 import {
   hasOpenOverlay,
@@ -1561,17 +1585,25 @@ function focusApprovalFallback(root: HTMLElement | null): void {
   if (input !== null && !input.disabled) input.focus();
 }
 
-function UserMessageContent({ input }: { readonly input: ChatInput }) {
+function UserMessageContent({
+  input,
+  onOpenChat
+}: {
+  readonly input: ChatInput;
+  readonly onOpenChat?: (chatId: string) => void;
+}) {
   const query = useContext(ThreadFindContext);
   const [expanded, setExpanded] = useState(false);
   const [measuredOverflow, setMeasuredOverflow] = useState(false);
   const wrapRef = useRef<HTMLDivElement>(null);
   const parsedSkill = parseFormattedSkillMessage(input.text);
   const body = parsedSkill === null ? input.text : parsedSkill.body;
+  const parsedShare = parseConversationShareMessage(body);
   const lineCount = body === '' ? 1 : body.split(/\r?\n/).length;
-  const foldable = lineCount > 8 || body.length > 480 || measuredOverflow;
+  const foldable = parsedShare === null && (lineCount > 8 || body.length > 480 || measuredOverflow);
 
   useLayoutEffect(() => {
+    if (parsedShare !== null) return;
     const element = wrapRef.current;
     if (element === null) return;
     const measure = () => {
@@ -1582,7 +1614,30 @@ function UserMessageContent({ input }: { readonly input: ChatInput }) {
     const observer = new ResizeObserver(measure);
     observer.observe(element);
     return () => observer.disconnect();
-  }, [body]);
+  }, [body, parsedShare]);
+
+  if (parsedShare !== null) {
+    const block = (
+      <ConversationShareMessageBlock
+        rawText={body}
+        onOpenChat={onOpenChat}
+        renderTrailingNote={(note) => (
+          <p className="user-text">{highlightFindString(note, query, input.inputId)}</p>
+        )}
+      />
+    );
+    if (parsedSkill !== null) {
+      return (
+        <div className="user-skill-message">
+          <span className="user-skill-badge">
+            <span>✦ {parsedSkill.skillName}</span>
+          </span>
+          {block}
+        </div>
+      );
+    }
+    return block;
+  }
 
   const textNode = (
     <p className="user-text">{highlightFindString(body, query, input.inputId)}</p>
@@ -1648,6 +1703,8 @@ function ChatMessages({
   onRetryTurn,
   onForkTurn,
   onQuoteText,
+  onOpenChat,
+  onOpenTurnShare,
   onOpenWorkspaceFile,
   workspaceFileIndex,
   canRetryTurn,
@@ -1679,6 +1736,11 @@ function ChatMessages({
   readonly onRetryTurn: (input: ChatInput) => void;
   readonly onForkTurn: (turnIndex: number) => void;
   readonly onQuoteText: (text: string) => void;
+  readonly onOpenChat?: (chatId: string) => void;
+  readonly onOpenTurnShare?: (request: {
+    readonly mode: TaskShareMode;
+    readonly selectedTurnIndices?: readonly number[];
+  }) => void;
   readonly onOpenWorkspaceFile: (target: WorkspaceFileTarget) => void;
   readonly workspaceFileIndex?: WorkspaceFileIndex;
   readonly canRetryTurn: boolean;
@@ -1690,6 +1752,94 @@ function ChatMessages({
   const [findOpen, setFindOpen] = useState(false);
   const [findQuery, setFindQuery] = useState('');
   const [activeTurnIndex, setActiveTurnIndex] = useState(0);
+  const [bubbleContextMenu, setBubbleContextMenu] = useState<{
+    readonly anchor: StudioContextMenuAnchor;
+    readonly completedTurnNumber: number | null;
+    readonly text: string;
+  } | null>(null);
+  const completedTurnNumberByInputId = useMemo(() => {
+    const settled = new Set(['succeeded', 'failed', 'interrupted']);
+    const map = new Map<string, number>();
+    let idx = 0;
+    for (const turn of turns) {
+      if (
+        (turn.input.kind === 'message' || turn.input.kind === undefined) &&
+        settled.has(turn.input.status)
+      ) {
+        idx += 1;
+        map.set(turn.input.inputId, idx);
+      }
+    }
+    return map;
+  }, [turns]);
+  const openBubbleMenu = useCallback(
+    (
+      payload: { readonly completedTurnNumber: number | null; readonly text: string },
+      anchor: StudioContextMenuAnchor
+    ) => {
+      const selected =
+        typeof window !== 'undefined' ? window.getSelection()?.toString().trim() ?? '' : '';
+      setBubbleContextMenu({
+        anchor,
+        completedTurnNumber: payload.completedTurnNumber,
+        text: selected !== '' ? selected : payload.text
+      });
+    },
+    []
+  );
+  const bindBubbleContextMenu = useContextMenuTrigger(openBubbleMenu);
+  const bubbleContextMenuItems = useMemo<readonly StudioContextMenuItem[]>(() => {
+    if (bubbleContextMenu === null) return [];
+    const { completedTurnNumber, text } = bubbleContextMenu;
+    const canShare = onOpenTurnShare !== undefined && chat.status !== 'archived';
+    const items: StudioContextMenuItem[] = [];
+    if (canShare) {
+      items.push({
+        key: 'share-this-turn',
+        label: '分享此轮到其他对话…',
+        icon: <Share2 size={13} />,
+        disabled: completedTurnNumber === null,
+        note: completedTurnNumber === null ? '需本轮完成' : undefined,
+        onSelect: () => {
+          if (completedTurnNumber === null) return;
+          onOpenTurnShare({
+            mode: 'selected_turns',
+            selectedTurnIndices: [completedTurnNumber]
+          });
+        }
+      });
+      items.push({
+        key: 'share-multi-turns',
+        label: '多选几轮分享…',
+        icon: <ListChecks size={13} />,
+        onSelect: () => {
+          onOpenTurnShare({ mode: 'selected_turns' });
+        }
+      });
+    }
+    items.push({
+      key: 'quote-to-composer',
+      label: '引用到输入框',
+      icon: <Quote size={13} />,
+      dividerBefore: items.length > 0,
+      disabled: text.trim() === '' || chat.status === 'archived',
+      onSelect: () => {
+        if (text.trim() !== '') onQuoteText(text.trim());
+      }
+    });
+    items.push({
+      key: 'copy-message',
+      label: '复制消息内容',
+      icon: <Copy size={13} />,
+      disabled: text.trim() === '',
+      onSelect: () => {
+        if (text.trim() !== '') {
+          void navigator.clipboard?.writeText(text);
+        }
+      }
+    });
+    return items;
+  }, [bubbleContextMenu, chat.status, onOpenTurnShare, onQuoteText]);
   const getMessagesContainer = useCallback(() => scrollRef.current, []);
   const lastTurn = turns.at(-1);
   const contentVersion = `${turns.length}:${lastTurn?.input.updatedAt ?? ''}:${
@@ -1936,6 +2086,19 @@ function ChatMessages({
           const parsedUserSkill = parseFormattedSkillMessage(turn.input.text);
           const rawPromptText =
             parsedUserSkill === null ? turn.input.text : parsedUserSkill.body;
+          const parsedUserShare = parseConversationShareMessage(rawPromptText);
+          const copyableUserText =
+            parsedUserShare !== null
+              ? [
+                  `对话分享：${parsedUserShare.sourceTitle}`,
+                  parsedUserShare.cleanBodyMarkdown,
+                  parsedUserShare.trailingNote
+                ]
+                  .filter((part) => part.trim() !== '')
+                  .join('\n\n')
+              : rawPromptText;
+          const completedTurnNumber =
+            completedTurnNumberByInputId.get(turn.input.inputId) ?? null;
           const beforeRows = [
             ...beforeCommands.map((entry) => ({
               kind: 'local' as const,
@@ -2020,9 +2183,16 @@ function ChatMessages({
                   </span>
                 </div>
               ) : (
-              <article className="turn turn--user" aria-label="用户消息">
+              <article
+                className="turn turn--user"
+                aria-label="用户消息"
+                {...bindBubbleContextMenu({
+                  completedTurnNumber,
+                  text: copyableUserText
+                })}
+              >
                 <div className="turn__bubble">
-                  <UserMessageContent input={turn.input} />
+                  <UserMessageContent input={turn.input} onOpenChat={onOpenChat} />
                   {turn.input.attachments && turn.input.attachments.length > 0 ? (
                     <ul className="turn-attachments" aria-label="本次输入的附件">
                       {turn.input.attachments.map((attachment) => (
@@ -2082,7 +2252,7 @@ function ChatMessages({
                     <time dateTime={turn.input.createdAt}>{formatTime(turn.input.createdAt)}</time>
                   </div>
                   <div className="turn-user-actions">
-                    <ChatCopyButton source={rawPromptText} kind="message" label="复制" />
+                    <ChatCopyButton source={copyableUserText} kind="message" label="复制" />
                     <button
                       type="button"
                       className="quiet-button"
@@ -2115,7 +2285,14 @@ function ChatMessages({
                       ? 'is-mismatch'
                       : 'is-verified';
                 return (
-                <article className="turn turn--assistant" aria-label="助手回复">
+                <article
+                  className="turn turn--assistant"
+                  aria-label="助手回复"
+                  {...bindBubbleContextMenu({
+                    completedTurnNumber,
+                    text: assistant.text
+                  })}
+                >
                   <div className="assistant-body">
                     <p className="assistant-role">
                       {turnRole?.avatar !== undefined && turnRole.avatar.trim() !== '' ? (
@@ -2492,6 +2669,13 @@ function ChatMessages({
         </button>
       ) : null}
       <AssistantSelectionToolbar containerRef={rootRef} onQuote={onQuoteText} />
+      <StudioContextMenu
+        open={bubbleContextMenu !== null}
+        anchor={bubbleContextMenu?.anchor ?? null}
+        ariaLabel="对话消息操作菜单"
+        items={bubbleContextMenuItems}
+        onClose={() => setBubbleContextMenu(null)}
+      />
     </div>
     </ThreadFindContext.Provider>
   );
@@ -2576,6 +2760,10 @@ function ChatWorkspaceSession({
   const [workspaceDrawerOpen, setWorkspaceDrawerOpen] = useState(false);
   const [workspaceTab, setWorkspaceTab] = useState<WorkspaceDrawerTab>('tree');
   const [turnDiffReview, setTurnDiffReview] = useState<TurnDiffReviewRequest | null>(null);
+  const [turnShareIntent, setTurnShareIntent] = useState<{
+    readonly mode: TaskShareMode;
+    readonly selectedTurnIndices?: readonly number[];
+  } | null>(null);
   const [diffLayoutRequest, setDiffLayoutRequest] = useState<{
     readonly layout: 'unified' | 'split';
     readonly seq: number;
@@ -3698,7 +3886,14 @@ function ChatWorkspaceSession({
       for (const entry of shellExport.beforeInput.get(turn.input.inputId) ?? []) {
         pushShellCommand(entry);
       }
-      lines.push(`## 第 ${index + 1} 轮`, '', '### 用户', '', turn.input.text.trim(), '');
+      lines.push(
+        `## 第 ${index + 1} 轮`,
+        '',
+        '### 用户',
+        '',
+        formatShareMessageForMarkdownExport(turn.input.text),
+        ''
+      );
       const refs = turn.input.projectRefs ?? [];
       if (refs.length > 0) {
         lines.push('引用文件：');
@@ -3824,9 +4019,11 @@ function ChatWorkspaceSession({
       .sort((left, right) => left.queueOrder - right.queueOrder);
     const deduped: string[] = [];
     for (const input of messages) {
+      const historyEntry = formatShareHistoryEntry(input.text);
+      if (historyEntry === null) continue;
       const previous = deduped.at(-1);
-      if (previous === input.text) continue;
-      deduped.push(input.text);
+      if (previous === historyEntry) continue;
+      deduped.push(historyEntry);
     }
     return deduped.slice(-50);
   }, [data.inputs]);
@@ -5903,12 +6100,17 @@ function ChatWorkspaceSession({
     }
     const focusOwner = currentFocusOwner();
     const persisted = loadChatDraft(chat.chatId);
-    const expectedText = composeQuotedText(
+    const expectedBaseText = composeQuotedText(
       persisted.quotedText,
       composeTextWithPastedBlocks(persisted.text, persisted.pastedBlocks ?? [])
     );
+    const stagedShare = getStagedShareDraft(chat.chatId);
+    const expectedText =
+      stagedShare !== null
+        ? composeStagedShareOutgoingText(stagedShare.stagedEnvelopeMarkdown, expectedBaseText)
+        : expectedBaseText;
     if (
-      expectedText !== text ||
+      (expectedText !== text && expectedBaseText !== text) ||
       !sameProjectRefs(persisted.projectRefs, refs)
     ) {
       setSendError('草稿已变化；请重新选择“作为普通消息发送”。');
@@ -7587,8 +7789,15 @@ function ChatWorkspaceSession({
   };
 
   const editAndResend = (input: ChatInput) => {
-    const parsed = parseFormattedSkillMessage(input.text);
-    updateDraft(parsed === null ? input.text : parsed.body);
+    const parsedSkill = parseFormattedSkillMessage(input.text);
+    const body = parsedSkill === null ? input.text : parsedSkill.body;
+    const extractedShare = extractStagedShareDraftFromMessage(body, chat.chatId);
+    if (extractedShare !== null) {
+      setStagedShareDraft(extractedShare.draft);
+      updateDraft(extractedShare.trailingNote);
+    } else {
+      updateDraft(body);
+    }
     updateProjectRefs(
       (input.projectRefs ?? []).map((ref) => ({
         relativePath: ref.relativePath,
@@ -7597,7 +7806,7 @@ function ChatWorkspaceSession({
           : { lineStart: ref.lineStart, lineEnd: ref.lineEnd })
       }))
     );
-    updateActiveSkill(parsed === null ? null : parsed.skillName);
+    updateActiveSkill(parsedSkill === null ? null : parsedSkill.skillName);
     window.requestAnimationFrame(() => composerTextareaRef.current?.focus());
   };
 
@@ -7613,7 +7822,10 @@ function ChatWorkspaceSession({
     const summary = timeline.turns
       .slice(0, turnIndex + 1)
       .map((turn, index) => {
-        const user = turn.input.text.replace(/\s+/g, ' ').trim().slice(0, 180);
+        const user = formatShareSidebarFirstMessage(turn.input.text)
+          .replace(/\s+/g, ' ')
+          .trim()
+          .slice(0, 180);
         const assistant = turn.assistant?.text.replace(/\s+/g, ' ').trim().slice(0, 320);
         return `第 ${index + 1} 轮用户：${user}${assistant ? `\n助手：${assistant}` : ''}`;
       })
@@ -8326,6 +8538,8 @@ function ChatWorkspaceSession({
             onRetryTurn={retryTurn}
             onForkTurn={forkTurn}
             onQuoteText={quoteSelectedText}
+            onOpenChat={onOpenChat}
+            onOpenTurnShare={(request) => setTurnShareIntent(request)}
             onOpenWorkspaceFile={openWorkspaceFile}
             workspaceFileIndex={workspaceFileIndex}
             canRetryTurn={canRetryTurn}
@@ -8433,6 +8647,7 @@ function ChatWorkspaceSession({
                 : undefined
             }
             onStartNewChat={onStartNewChat}
+            onOpenChat={onOpenChat}
             permissionMode={effectivePermissionMode}
             permissionModeIsOverride={permissionModeIsOverride}
             permissionSupportedModes={permissionSupportedModes}
@@ -8651,6 +8866,21 @@ function ChatWorkspaceSession({
           onClose={() => setSettingsOpen(false)}
           onSaved={onChatChanged}
           returnFocusRef={menuTriggerRef}
+        />
+      ) : null}
+
+      {turnShareIntent !== null ? (
+        <ShareConversationModal
+          chatId={data.chat.chatId}
+          chatTitle={data.chat.title}
+          chatDirectory={effectiveWorkspaceSummary?.git?.repoRoot ?? data.chat.directory}
+          knownChats={chats}
+          knownRoles={roles}
+          initialMode={turnShareIntent.mode}
+          initialSelectedTurnIndices={turnShareIntent.selectedTurnIndices}
+          initialTargetKind="chat"
+          onClose={() => setTurnShareIntent(null)}
+          onOpenChat={onOpenChat}
         />
       ) : null}
 

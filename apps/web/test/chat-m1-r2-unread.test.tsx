@@ -185,8 +185,9 @@ describe('CHAT-M1 R2 unread lifecycle', () => {
     const user = userEvent.setup();
     api.archiveChat.mockRejectedValueOnce(new Error('409 conflict'));
     render(<App />);
-    await screen.findByRole('button', { name: '归档 会话 A' });
-    await user.click(screen.getByRole('button', { name: '归档 会话 A' }));
+    const sidebar = await screen.findByRole('complementary', { name: '对话与智能体列表' });
+    fireEvent.contextMenu(await within(sidebar).findByText('会话 A'));
+    await user.click(screen.getByRole('menuitem', { name: '归档' }));
     expect(await screen.findByText('409 conflict')).toBeVisible();
     expect(window.location.pathname).toBe(`/chats/${chatA.chatId}`);
   });

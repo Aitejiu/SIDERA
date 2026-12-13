@@ -10,6 +10,100 @@ const DEFAULT_TITLES: ReadonlySet<string> = new Set([
 
 const LEADING_SKILL = /^\s*\[Skill:\s*[^\]]+\]\s*/i;
 const LEADING_MENTION = /^@[^\s]+\s*/;
+const LEADING_SHARE_BLOCK =
+  /^\s*<sidera_conversation_share\b([^>]*)>[\s\S]*?<\/sidera_conversation_share>(?:\s*\n?([\s\S]*))?$/i;
+const LEADING_LEGACY_SHARE_HEADER = /^\[SIDERA Shared Conversation:\s*([^\]]+)\]\s*$/;
+const LEGACY_SHARE_SOURCE_LINE = /^-\s*Source:\s*(.+?)\s*\([^)]+\)\s*$/i;
+const LEGACY_SHARE_ID_LINE = /^-\s*Share ID:\s*\S+/i;
+const LEGACY_SHARE_SEARCH_HEADER = /^Retrieve detailed turns from the previous conversation on demand/i;
+const LEGACY_SHARE_CLI_LINE = /^-\s*`?sidera\s+task\s+(?:search-shared|read-shared)\b/i;
+
+function decodeXmlEntities(value: string): string {
+  return value.replace(/&(quot|apos|#39|lt|gt|amp);/g, (full, entity: string) => {
+    switch (entity) {
+      case 'quot':
+        return '"';
+      case 'apos':
+      case '#39':
+        return "'";
+      case 'lt':
+        return '<';
+      case 'gt':
+        return '>';
+      case 'amp':
+        return '&';
+      default:
+        return full;
+    }
+  });
+}
+
+function extractShareTitleFromAttrs(attrsRaw: string): string {
+  const attrs: Record<string, string> = {};
+  const attrRe = /([a-zA-Z_][\w-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
+  let match: RegExpExecArray | null;
+  while ((match = attrRe.exec(attrsRaw)) !== null) {
+    attrs[match[1]!.toLowerCase()] = decodeXmlEntities(match[2] ?? match[3] ?? '');
+  }
+  const sourceTitle = attrs.source_title?.trim() ?? '';
+  if (sourceTitle !== '') return sourceTitle;
+  return attrs.title?.trim() ?? '';
+}
+
+function parseLegacyShareBlock(
+  text: string
+): { readonly sourceTitle: string; readonly restLines: readonly string[] } | null {
+  const trimmedStart = text.trimStart();
+  if (!trimmedStart.startsWith('[SIDERA Shared Conversation:')) return null;
+  const lines = trimmedStart.split(/\r?\n/);
+  const header = LEADING_LEGACY_SHARE_HEADER.exec(lines[0] ?? '');
+  if (header === null) return null;
+  let sourceTitle = header[1]!.trim();
+  let idx = 1;
+  while (idx < lines.length && idx < 6) {
+    const line = (lines[idx] ?? '').trim();
+    if (line === '') {
+      idx += 1;
+      break;
+    }
+    const src = LEGACY_SHARE_SOURCE_LINE.exec(line);
+    if (src !== null) {
+      if (src[1]!.trim() !== '') sourceTitle = src[1]!.trim();
+      idx += 1;
+      continue;
+    }
+    if (LEGACY_SHARE_ID_LINE.test(line)) {
+      idx += 1;
+      continue;
+    }
+    break;
+  }
+  return { sourceTitle, restLines: lines.slice(idx) };
+}
+
+function parseLeadingShareEnvelope(
+  rawText: string
+): { readonly sourceTitle: string; readonly trailingNote: string } | null {
+  let withoutSkill = rawText;
+  while (LEADING_SKILL.test(withoutSkill)) {
+    withoutSkill = withoutSkill.replace(LEADING_SKILL, '');
+  }
+  const trimmedStart = withoutSkill.trimStart();
+  if (trimmedStart.startsWith('<')) {
+    const match = LEADING_SHARE_BLOCK.exec(withoutSkill);
+    if (match !== null) {
+      return {
+        sourceTitle: extractShareTitleFromAttrs(match[1] ?? ''),
+        trailingNote: (match[2] ?? '').trim()
+      };
+    }
+  }
+  const legacy = parseLegacyShareBlock(trimmedStart);
+  if (legacy !== null) {
+    return { sourceTitle: legacy.sourceTitle, trailingNote: '' };
+  }
+  return null;
+}
 const UNCONDITIONAL_SPOKEN_PREFIX =
   /^(?:(?:你好|您好|嗨|hi|hello)[，,！!\s]*)?(?:我想要做一个|我想做一个|我想开发一个|我想写一个|帮我做一个|帮我写一个|帮我建一个|帮我实现一个|帮我开发一个|请帮我(?:在当前)?|麻烦帮我(?:在当前)?|请在当前)(?:[\s，,：:]+)?/i;
 const GREETING_PREFIX = /^(?:你好|您好|嗨)[，,！!\s]+/;
@@ -158,10 +252,12 @@ export function deriveAutoChatTitle(
   projectRefs: readonly { readonly relativePath: string }[] = [],
   attachments: readonly { readonly filename: string }[] = []
 ): string {
+  const leadingShare = parseLeadingShareEnvelope(rawText);
+  const textToDerive = leadingShare !== null ? leadingShare.trailingNote : rawText;
   const bodyLines: string[] = [];
   const quoteLines: string[] = [];
   let started = false;
-  for (const rawLine of rawText.split(/\r?\n/)) {
+  for (const rawLine of textToDerive.split(/\r?\n/)) {
     let line = rawLine.replace(LEADING_SKILL, '');
     if (!started) {
       if (line.trim() === '') continue;
@@ -180,6 +276,10 @@ export function deriveAutoChatTitle(
   const backticked = extractBacktickedSubjects(normalizedBody);
   const body = stripSpokenPrefixes(stripTodoInlineMarkdown(normalizedBody));
   if (body !== '') return truncateTitle(body, backticked, 36);
+  if (leadingShare !== null) {
+    const cleanSource = leadingShare.sourceTitle.replace(/\s+/g, ' ').trim();
+    return cleanSource !== '' ? truncateTitle(`分享：${cleanSource}`, [], 36) : '对话分享';
+  }
   // A referenced or attached file is the user's real subject when only a
   // leading quote block remains; the quoted text is the last fallback.
   const ref = projectRefs[0]?.relativePath;
@@ -205,6 +305,8 @@ export const MAX_TITLE_SUMMARY_CONTEXT_CHARS = 4_000;
 const TITLE_TRUNCATED_MARKER = '\n[Content truncated]\n';
 const HANDOFF_BLOCK_PATTERN =
   /<sidera_conversation_handoff>[\s\S]*?<\/sidera_conversation_handoff>/gi;
+const SHARE_BLOCK_PATTERN =
+  /<sidera_conversation_share\b([^>]*)>[\s\S]*?<\/sidera_conversation_share>/gi;
 const DISPATCH_PREAMBLE_SPLIT = /\n---\n## Task Specification\s*\n+/i;
 const FENCED_CODE_BLOCK = /```[^\n]*\n[\s\S]*?```/g;
 const TITLE_LABEL_PREFIX =
@@ -278,7 +380,24 @@ function limitSectionText(text: string, budget: number): string {
 }
 
 function stripSyntheticContextNoise(raw: string): string {
-  let cleaned = raw.replace(HANDOFF_BLOCK_PATTERN, '').trim();
+  let cleaned = raw.replace(HANDOFF_BLOCK_PATTERN, '');
+  cleaned = cleaned.replace(SHARE_BLOCK_PATTERN, (_full, attrsRaw: string) => {
+    const title = extractShareTitleFromAttrs(attrsRaw);
+    return title !== '' ? `[分享对话：${title}]` : '[分享对话]';
+  });
+  const legacy = parseLegacyShareBlock(cleaned);
+  if (legacy !== null) {
+    const rest = legacy.restLines
+      .filter((line) => {
+        const trimmed = line.trim();
+        return !LEGACY_SHARE_SEARCH_HEADER.test(trimmed) && !LEGACY_SHARE_CLI_LINE.test(trimmed);
+      })
+      .join('\n')
+      .trim();
+    const marker = legacy.sourceTitle !== '' ? `[分享对话：${legacy.sourceTitle}]` : '[分享对话]';
+    cleaned = rest !== '' ? `${marker}\n${rest}` : marker;
+  }
+  cleaned = cleaned.trim();
   if (cleaned.startsWith('[SIDERA Supervised Subtask Dispatch]')) {
     const parts = cleaned.split(DISPATCH_PREAMBLE_SPLIT);
     if (parts.length > 1) {

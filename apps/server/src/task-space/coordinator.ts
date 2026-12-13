@@ -4,6 +4,7 @@ import {
   isTaskCategory,
   isTaskHandoffKind,
   isTaskNeedsMeReason,
+  isTaskShareDeliveryMode,
   isTaskShareMode,
   isTaskShareTargetKind,
   isTaskStatus,
@@ -32,6 +33,7 @@ import {
   type TaskNeedsMeReason,
   type TaskSelectedTurn,
   type TaskShare,
+  type TaskShareDeliveryMode,
   type TaskSpaceCaller,
   type TaskSpaceStats,
   type TaskStatus,
@@ -188,38 +190,72 @@ function buildHandoffPromptCapsule(input: {
   return sections.join('\n').trim();
 }
 
-function buildShareChatMessage(share: TaskShare): string {
-  const lines: string[] = [
-    `[SIDERA Shared Conversation: ${share.title}]`,
-    `- Source: ${share.sourceTitle} (${share.sourceChatId})`,
-    `- Share ID: ${share.shareId} (${share.mode}, ${share.snapshotTurnCount} turns snapshot)`,
-    ''
-  ];
+function escapeXmlAttr(value: string): string {
+  return value
+    .replace(/[\r\n]+/g, ' ')
+    .replace(/&/g, '&amp;')
+    .replace(/"/g, '&quot;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
 
+function escapeShareEnvelopeBody(body: string): string {
+  return body.replace(/<\/sidera_conversation_share\s*>/gi, '&lt;/sidera_conversation_share&gt;');
+}
+
+function buildShareChatEnvelope(share: TaskShare, sender: 'human' | 'agent'): string {
+  const turnsCount =
+    share.mode === 'selected_turns' ? share.selectedTurns.length : share.snapshotTurnCount;
+  const sourceTitle = share.sourceTitle.trim() !== '' ? share.sourceTitle : share.title;
+  const titleAttr =
+    share.title.trim() !== '' && share.title.trim() !== sourceTitle.trim()
+      ? ` title="${escapeXmlAttr(share.title.trim())}"`
+      : '';
+  const openTag =
+    `<sidera_conversation_share` +
+    ` id="${escapeXmlAttr(share.shareId)}"` +
+    ` source_chat="${escapeXmlAttr(share.sourceChatId)}"` +
+    ` source_title="${escapeXmlAttr(sourceTitle)}"` +
+    `${titleAttr}` +
+    ` mode="${share.mode}"` +
+    ` turns="${turnsCount}"` +
+    ` searchable="${share.searchable ? 'true' : 'false'}"` +
+    ` sender="${sender}">`;
+
+  const bodyLines: string[] = [];
   if (share.mode === 'selected_turns' && share.selectedTurns.length > 0) {
-    lines.push('### Selected Turns');
+    bodyLines.push('### Selected Turns');
     for (const turn of share.selectedTurns) {
-      lines.push('', `**Turn #${turn.turnIndex}**`);
+      bodyLines.push('', `**Turn #${turn.turnIndex}**`);
       if (turn.userText.trim() !== '') {
-        lines.push(`> User: ${turn.userText.trim()}`);
+        bodyLines.push(`> User: ${turn.userText.trim()}`);
       }
       if (turn.assistantText.trim() !== '') {
-        lines.push(`Assistant: ${turn.assistantText.trim()}`);
+        bodyLines.push(`Assistant: ${turn.assistantText.trim()}`);
       }
     }
-    lines.push('');
   } else if (share.summaryMarkdown.trim() !== '') {
-    lines.push(share.summaryMarkdown.trim(), '');
+    bodyLines.push(share.summaryMarkdown.trim());
   }
 
   if (share.searchable) {
-    lines.push(
+    if (bodyLines.length > 0) bodyLines.push('');
+    bodyLines.push(
       'On-demand history search authorized for this snapshot:',
       `- \`sidera task search-shared ${share.shareId} "<keywords>" --json\``,
       `- \`sidera task read-shared ${share.shareId} --turn <N> --window 1 --json\``
     );
   }
-  return lines.join('\n').trim();
+
+  const safeBody = escapeShareEnvelopeBody(bodyLines.join('\n').trim());
+  return safeBody === ''
+    ? `${openTag}\n</sidera_conversation_share>`
+    : `${openTag}\n${safeBody}\n</sidera_conversation_share>`;
+}
+
+function appendShareNote(envelope: string, note: string): string {
+  const trimmed = note.trim();
+  return trimmed === '' ? envelope : `${envelope}\n\n${trimmed}`;
 }
 
 /**
@@ -1231,6 +1267,29 @@ export class TaskSpaceCoordinator {
       );
     }
 
+    const deliveryMode: TaskShareDeliveryMode = input.deliveryMode ?? 'send_now';
+    if (!isTaskShareDeliveryMode(deliveryMode)) {
+      throw new TaskSpaceError(
+        400,
+        'invalid_request',
+        `Invalid deliveryMode '${String(input.deliveryMode)}'.`
+      );
+    }
+    if (deliveryMode === 'stage_draft' && input.targetKind !== 'chat') {
+      throw new TaskSpaceError(
+        400,
+        'invalid_request',
+        "'deliveryMode: stage_draft' is only supported when targetKind is 'chat'."
+      );
+    }
+
+    const note =
+      input.note === undefined
+        ? ''
+        : assertCleanBoundedText(input.note, 'note', TASK_SPACE_LIMITS.maxNoteBytes, {
+            allowEmpty: true
+          }).trim();
+
     const source = await this.#readAuthorizedSourceChat(input.sourceChatId, caller);
     const cleanTurns: TaskConversationTurn[] = source.turns.map((turn) => ({
       turnIndex: turn.turnIndex,
@@ -1445,6 +1504,15 @@ export class TaskSpaceCoordinator {
     }
 
     // Target 3: Deliver directly to an existing chat or create a new target role chat
+    if (input.targetChatId !== undefined && input.createTargetChat !== undefined) {
+      throw new TaskSpaceError(
+        400,
+        'invalid_request',
+        "Provide either 'targetChatId' or 'createTargetChat', not both."
+      );
+    }
+
+    const senderKind: 'human' | 'agent' = caller.mode === 'local_owner' ? 'human' : 'agent';
     let resolvedTargetChatId = input.targetChatId ?? null;
     let projectKey: string | null = null;
     let defaultDisplayName: string | undefined;
@@ -1458,18 +1526,14 @@ export class TaskSpaceCoordinator {
           `Target chat '${input.targetChatId}' was not found.`
         );
       }
-      if (input.project !== undefined) {
-        const identity = await this.#resolveProjectForRequest(input.project, caller);
-        projectKey = identity.projectKey;
-        defaultDisplayName = identity.displayName;
-      } else if (targetInfo.directory !== null) {
-        const identity = await this.#bridge.resolveProjectIdentity(targetInfo.directory);
-        if (caller.mode === 'agent_session') {
-          this.#assertProjectScope(caller, identity.projectKey);
-        }
-        projectKey = identity.projectKey;
-        defaultDisplayName = identity.displayName;
-      } else {
+      if (targetInfo.archived === true) {
+        throw new TaskSpaceError(
+          409,
+          'chat_archived',
+          `Target chat '${input.targetChatId}' is archived.`
+        );
+      }
+      if (targetInfo.directory === null) {
         // Daily private chat share: keep projectKey = null so only targetChatId/sourceChatId can access.
         if (caller.mode === 'agent_session') {
           const isSelfOrChild =
@@ -1483,7 +1547,24 @@ export class TaskSpaceCoordinator {
             );
           }
         }
-        projectKey = null;
+        if (input.project !== undefined) {
+          const identity = await this.#resolveProjectForRequest(input.project, caller);
+          projectKey = identity.projectKey;
+          defaultDisplayName = identity.displayName;
+        } else {
+          projectKey = null;
+        }
+      } else if (input.project !== undefined) {
+        const identity = await this.#resolveProjectForRequest(input.project, caller);
+        projectKey = identity.projectKey;
+        defaultDisplayName = identity.displayName;
+      } else {
+        const identity = await this.#bridge.resolveProjectIdentity(targetInfo.directory);
+        if (caller.mode === 'agent_session') {
+          this.#assertProjectScope(caller, identity.projectKey);
+        }
+        projectKey = identity.projectKey;
+        defaultDisplayName = identity.displayName;
       }
     } else if (input.createTargetChat !== undefined) {
       const targetRoleId = await this.#resolveActiveRoleId(input.createTargetChat.roleId);
@@ -1499,6 +1580,46 @@ export class TaskSpaceCoordinator {
         const identity = await this.#resolveProjectForRequest(targetDir, caller);
         projectKey = identity.projectKey;
         defaultDisplayName = identity.displayName;
+      }
+
+      if (deliveryMode === 'stage_draft') {
+        if (this.#bridge.createEmptyTargetChat === undefined) {
+          throw new TaskSpaceError(
+            501,
+            'not_supported',
+            'Bridge does not support creating empty target chats for stage_draft.'
+          );
+        }
+        const createdChat = await this.#bridge.createEmptyTargetChat({
+          roleId: targetRoleId,
+          ...(targetDir === undefined ? {} : { directory: targetDir }),
+          title: input.createTargetChat.title ?? `分享：${shareTitle}`
+        });
+        const share = this.#store.createShare({
+          projectKey,
+          ...(defaultDisplayName === undefined ? {} : { defaultDisplayName }),
+          taskId: null,
+          targetKind: 'chat',
+          targetChatId: createdChat.chatId,
+          sourceChatId: input.sourceChatId,
+          sourceTitle: source.title,
+          mode: input.mode,
+          title: shareTitle,
+          summaryMarkdown,
+          selectedTurns,
+          snapshotTurnCount: cleanTurns.length,
+          searchable,
+          ...(searchable ? { indexedTurns: cleanTurns } : {}),
+          createdBy,
+          nowIso
+        });
+        const stagedEnvelopeMarkdown = buildShareChatEnvelope(share, senderKind);
+        this.#emitMutated({ projectKey });
+        return {
+          share,
+          targetChatId: createdChat.chatId,
+          stagedEnvelopeMarkdown
+        };
       }
 
       // Persist share + FTS5 index BEFORE delivery so the new chat can search shareId immediately;
@@ -1522,6 +1643,8 @@ export class TaskSpaceCoordinator {
         nowIso
       });
 
+      const prompt = appendShareNote(buildShareChatEnvelope(createdShare, senderKind), note);
+
       let delivered: { readonly chatId: string; readonly inputId: string };
       try {
         delivered = await this.#bridge.deliverHandoffPrompt({
@@ -1530,7 +1653,7 @@ export class TaskSpaceCoordinator {
             ...(targetDir === undefined ? {} : { directory: targetDir }),
             title: input.createTargetChat.title ?? `分享：${shareTitle}`
           },
-          prompt: buildShareChatMessage(createdShare),
+          prompt,
           ...(input.operationId === undefined ? {} : { operationId: input.operationId })
         });
       } catch (error) {
@@ -1546,6 +1669,7 @@ export class TaskSpaceCoordinator {
       this.#emitMutated({ projectKey });
       return {
         share,
+        targetChatId: delivered.chatId,
         deliveredChatId: delivered.chatId,
         deliveredInputId: delivered.inputId
       };
@@ -1557,7 +1681,7 @@ export class TaskSpaceCoordinator {
       );
     }
 
-    // Persist share before delivering to existing chat so the receiving agent immediately finds shareId;
+    // Persist share before delivering/staging to existing chat so the receiving agent immediately finds shareId;
     // roll back if delivery fails so no orphaned share remains.
     const share = this.#store.createShare({
       projectKey,
@@ -1578,11 +1702,21 @@ export class TaskSpaceCoordinator {
       nowIso
     });
 
+    const envelope = buildShareChatEnvelope(share, senderKind);
+    if (deliveryMode === 'stage_draft') {
+      this.#emitMutated({ projectKey });
+      return {
+        share,
+        ...(resolvedTargetChatId !== null ? { targetChatId: resolvedTargetChatId } : {}),
+        stagedEnvelopeMarkdown: envelope
+      };
+    }
+
     let delivered: { readonly chatId: string; readonly inputId: string };
     try {
       delivered = await this.#bridge.deliverHandoffPrompt({
         targetChatId: resolvedTargetChatId,
-        prompt: buildShareChatMessage(share),
+        prompt: appendShareNote(envelope, note),
         ...(input.operationId === undefined ? {} : { operationId: input.operationId })
       });
     } catch (error) {
@@ -1597,9 +1731,26 @@ export class TaskSpaceCoordinator {
     this.#emitMutated({ projectKey });
     return {
       share,
+      targetChatId: delivered.chatId,
       deliveredChatId: delivered.chatId,
       deliveredInputId: delivered.inputId
     };
+  }
+
+  async getConversationShare(shareId: string, caller: TaskSpaceCaller): Promise<TaskShare> {
+    const share = this.#store.getShare(shareId);
+    if (share === undefined) {
+      throw new TaskSpaceError(404, 'share_not_found', `Share '${shareId}' was not found.`);
+    }
+    this.#assertShareReadScope(share, caller);
+    if (share.revokedAt !== null) {
+      throw new TaskSpaceError(
+        410,
+        'share_revoked',
+        'This conversation share has been revoked.'
+      );
+    }
+    return share;
   }
 
   async revokeConversationShare(shareId: string, caller: TaskSpaceCaller): Promise<TaskShare> {
@@ -1875,16 +2026,7 @@ export class TaskSpaceCoordinator {
     }
   }
 
-  #assertShareSearchReadAccess(share: TaskShare, caller: TaskSpaceCaller): void {
-    if (!share.searchable || share.revokedAt !== null) {
-      throw new TaskSpaceError(
-        403,
-        'share_access_denied',
-        share.revokedAt !== null
-          ? 'This conversation share has been revoked.'
-          : 'This conversation share does not enable history search.'
-      );
-    }
+  #assertShareReadScope(share: TaskShare, caller: TaskSpaceCaller): void {
     if (caller.mode === 'local_owner') return;
 
     const callerChatId = caller.chatId;
@@ -1905,6 +2047,19 @@ export class TaskSpaceCoordinator {
         'Caller is not authorized to search or read this conversation share.'
       );
     }
+  }
+
+  #assertShareSearchReadAccess(share: TaskShare, caller: TaskSpaceCaller): void {
+    if (!share.searchable || share.revokedAt !== null) {
+      throw new TaskSpaceError(
+        403,
+        'share_access_denied',
+        share.revokedAt !== null
+          ? 'This conversation share has been revoked.'
+          : 'This conversation share does not enable history search.'
+      );
+    }
+    this.#assertShareReadScope(share, caller);
   }
 
   async #summarizeTurnsSafely(

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Archive, Copy, MessageSquare, Plus, Search, SlidersHorizontal } from 'lucide-react';
 
 import type {
@@ -22,7 +22,12 @@ import { NewAgentDialog, type RoleCreatedOptions } from './NewAgentDialog.js';
 import { ActorAvatar } from './ActorAvatar.js';
 import { RuntimeBrandIcon } from '../runtimes/RuntimeBrandIcon.js';
 import { runtimeDisplayName } from '../runtimes/runtimeCatalog.js';
-import { RowMenu } from '../config/RowMenu.js';
+import {
+  StudioContextMenu,
+  useContextMenuTrigger,
+  type StudioContextMenuAnchor,
+  type StudioContextMenuItem
+} from '../../shared/ui/StudioContextMenu.js';
 import { modelLabel } from '../config/format.js';
 import {
   EmptyState,
@@ -95,6 +100,17 @@ export function RolesPage({
   const [dialog, setDialog] = useState<{ readonly template?: RoleSummary } | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [roleMenu, setRoleMenu] = useState<{
+    readonly role: RoleSummary;
+    readonly anchor: StudioContextMenuAnchor;
+  } | null>(null);
+  const openRoleMenu = useCallback(
+    (role: RoleSummary, anchor: StudioContextMenuAnchor) => {
+      setRoleMenu({ role, anchor });
+    },
+    []
+  );
+  const bindRoleMenu = useContextMenuTrigger(openRoleMenu);
   const createTriggerRef = useRef<HTMLButtonElement | null>(null);
   const savingCreate = useObjectSaving(CREATE_AGENT_TASK_KEY);
   const [, refreshCreateSession] = useState(0);
@@ -343,12 +359,18 @@ export function RolesPage({
                   const effectiveModel =
                     role.model ?? roleConfig?.model ?? roleConfig?.nativeDefaults?.model;
                   const latestChat = latestChats.get(role.roleId);
+                  const menuHandlers = bindRoleMenu(role);
                   return (
                     <tr
                       key={role.roleId}
                       className="config-row-clickable"
                       tabIndex={0}
                       aria-label={`打开 ${role.name || role.roleId}`}
+                      onContextMenu={menuHandlers.onContextMenu}
+                      onTouchStart={menuHandlers.onTouchStart}
+                      onTouchMove={menuHandlers.onTouchMove}
+                      onTouchEnd={menuHandlers.onTouchEnd}
+                      onTouchCancel={menuHandlers.onTouchCancel}
                       onClick={(event) => {
                         if (
                           event.button !== 0 ||
@@ -365,6 +387,8 @@ export function RolesPage({
                         onOpenRole(role.roleId);
                       }}
                       onKeyDown={(event) => {
+                        menuHandlers.onKeyDown(event);
+                        if (event.defaultPrevented) return;
                         if (event.target !== event.currentTarget) return;
                         if (event.key !== 'Enter' && event.key !== ' ') return;
                         event.preventDefault();
@@ -459,32 +483,6 @@ export function RolesPage({
                               开始对话
                             </button>
                           ) : null}
-                          <RowMenu
-                            label={role.name || role.roleId}
-                            items={[
-                              {
-                                label: '设置',
-                                icon: <SlidersHorizontal size={13} aria-hidden="true" />,
-                                onSelect: () => onOpenRole(role.roleId)
-                              },
-                              ...(role.archived
-                                ? []
-                                : [
-                                    {
-                                      label: '复制智能体',
-                                      icon: <Copy size={13} aria-hidden="true" />,
-                                      onSelect: () => openCreate(null, role)
-                                    },
-                                    {
-                                      label: '归档',
-                                      icon: <Archive size={13} aria-hidden="true" />,
-                                      danger: true,
-                                      disabled: busyId === role.roleId,
-                                      onSelect: () => void archive(role)
-                                    }
-                                  ])
-                            ]}
-                          />
                         </div>
                       </td>
                     </tr>
@@ -527,6 +525,59 @@ export function RolesPage({
           {...(onReloadResources === undefined ? {} : { onReloadResources })}
         />
       ) : null}
+
+      <StudioContextMenu
+        open={roleMenu !== null}
+        anchor={roleMenu?.anchor ?? null}
+        ariaLabel={
+          roleMenu !== null
+            ? `${roleMenu.role.name || roleMenu.role.roleId} 的智能体操作`
+            : '智能体操作'
+        }
+        items={
+          roleMenu === null
+            ? []
+            : (() => {
+                const role = roleMenu.role;
+                const items: StudioContextMenuItem[] = [];
+                if (!role.archived && onChatWithRole !== undefined) {
+                  items.push({
+                    key: 'chat-with-role',
+                    label: '用此智能体新建对话',
+                    icon: <MessageSquare size={13} aria-hidden="true" />,
+                    disabled: !role.runnable,
+                    note: !role.runnable ? '待补全配置' : undefined,
+                    onSelect: () => onChatWithRole(role.roleId)
+                  });
+                }
+                items.push({
+                  key: 'edit-role',
+                  label: '编辑配置',
+                  icon: <SlidersHorizontal size={13} aria-hidden="true" />,
+                  onSelect: () => onOpenRole(role.roleId)
+                });
+                if (!role.archived) {
+                  items.push({
+                    key: 'duplicate-role',
+                    label: '复制智能体',
+                    icon: <Copy size={13} aria-hidden="true" />,
+                    onSelect: () => openCreate(null, role)
+                  });
+                  items.push({
+                    key: 'archive-role',
+                    label: '归档',
+                    icon: <Archive size={13} aria-hidden="true" />,
+                    danger: true,
+                    dividerBefore: true,
+                    disabled: busyId === role.roleId,
+                    onSelect: () => void archive(role)
+                  });
+                }
+                return items;
+              })()
+        }
+        onClose={() => setRoleMenu(null)}
+      />
     </>
   );
 }

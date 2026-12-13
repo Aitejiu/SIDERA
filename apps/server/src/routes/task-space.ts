@@ -547,6 +547,8 @@ export function registerTaskSpaceRoutes(
       'summaryMarkdown',
       'selectedTurnIndices',
       'searchable',
+      'deliveryMode',
+      'note',
       'operationId'
     ]);
 
@@ -627,6 +629,8 @@ export function registerTaskSpaceRoutes(
     const title = optionalString(body.title, 'title');
     const summaryMarkdown = optionalString(body.summaryMarkdown, 'summaryMarkdown');
     const searchable = optionalBoolean(body.searchable, 'searchable');
+    const deliveryMode = optionalString(body.deliveryMode, 'deliveryMode');
+    const note = optionalString(body.note, 'note');
 
     const input: CreateConversationShareInput = {
       sourceChatId,
@@ -641,6 +645,8 @@ export function registerTaskSpaceRoutes(
       ...(summaryMarkdown === undefined ? {} : { summaryMarkdown }),
       ...(selectedTurnIndices === undefined ? {} : { selectedTurnIndices }),
       ...(searchable === undefined ? {} : { searchable }),
+      ...(deliveryMode === undefined ? {} : { deliveryMode: deliveryMode as never }),
+      ...(note === undefined ? {} : { note }),
       ...(operationId === undefined ? {} : { operationId })
     };
 
@@ -649,6 +655,16 @@ export function registerTaskSpaceRoutes(
     auth.saveIdempotency(authCaller, 'task_space:create_share', operationId, body, 201, responseBody);
     reply.code(201);
     return responseBody;
+  });
+
+  app.get('/api/task-space/shares/:shareId', async (request, reply) => {
+    setNoStore(reply);
+    const { caller } = await resolveRequestContext(request);
+    const query = asObject(request.query ?? {}, 'Query');
+    assertAllowedKeys(query, [], 'Query');
+    const params = request.params as { readonly shareId: string };
+    const share = await coordinator.getConversationShare(params.shareId, caller);
+    return { ok: true, data: share };
   });
 
   app.post('/api/task-space/shares/:shareId/revoke', async (request, reply) => {

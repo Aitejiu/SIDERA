@@ -199,6 +199,10 @@ export const taskSpaceApi = {
     });
   },
 
+  getShare(shareId: string): Promise<TaskShare> {
+    return requestTaskSpace<TaskShare>(`/api/task-space/shares/${encodeURIComponent(shareId)}`);
+  },
+
   revokeShare(shareId: string): Promise<TaskShare> {
     return requestTaskSpace<TaskShare>(
       `/api/task-space/shares/${encodeURIComponent(shareId)}/revoke`,

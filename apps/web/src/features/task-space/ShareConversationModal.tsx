@@ -14,6 +14,11 @@ import {
   taskSpaceApi
 } from './api.js';
 import {
+  buildFallbackEnvelopeFromShare,
+  extractSharePreviewLines,
+  setStagedShareDraft
+} from './shareEnvelope.js';
+import {
   TASK_CATEGORIES,
   TASK_CATEGORY_LABELS,
   type ConversationSharePreview,
@@ -22,6 +27,7 @@ import {
   type ProjectTaskSpaceSummary,
   type TaskCategory,
   type TaskItemView,
+  type TaskShareDeliveryMode,
   type TaskShareMode
 } from './types.js';
 import './task-space.css';
@@ -35,6 +41,9 @@ export interface ShareConversationModalProps {
   readonly chatDirectory?: string | null;
   readonly knownChats?: readonly ChatSummary[];
   readonly knownRoles?: readonly RoleSummary[];
+  readonly initialMode?: TaskShareMode;
+  readonly initialSelectedTurnIndices?: readonly number[];
+  readonly initialTargetKind?: DeliveryTargetChoice;
   readonly onClose: () => void;
   readonly onOpenChat?: (chatId: string) => void;
 }
@@ -51,6 +60,9 @@ export function ShareConversationModal({
   chatDirectory,
   knownChats,
   knownRoles,
+  initialMode,
+  initialSelectedTurnIndices,
+  initialTargetKind,
   onClose,
   onOpenChat
 }: ShareConversationModalProps) {
@@ -63,19 +75,21 @@ export function ShareConversationModal({
   const [chats, setChats] = useState<readonly ChatSummary[]>(knownChats ?? []);
 
   // Mode & content state
-  const [mode, setMode] = useState<TaskShareMode>('summary_and_index');
+  const [mode, setMode] = useState<TaskShareMode>(initialMode ?? 'summary_and_index');
   const [shareTitle, setShareTitle] = useState(chatTitle);
   const [summaryMarkdown, setSummaryMarkdown] = useState('');
   const [searchable, setSearchable] = useState(true);
   const [turnFilter, setTurnFilter] = useState('');
-  const [selectedTurns, setSelectedTurns] = useState<ReadonlySet<number>>(() => new Set());
+  const [selectedTurns, setSelectedTurns] = useState<ReadonlySet<number>>(
+    () => new Set(initialSelectedTurnIndices ?? [])
+  );
   const [expandedTurnIndices, setExpandedTurnIndices] = useState<ReadonlySet<number>>(
     () => new Set()
   );
 
   // Target state
   const [targetChoice, setTargetChoice] = useState<DeliveryTargetChoice>(
-    initialProject !== '' ? 'blackboard' : 'new_task'
+    initialTargetKind ?? (initialProject !== '' ? 'blackboard' : 'new_task')
   );
   const [selectedProject, setSelectedProject] = useState(initialProject);
   const [customProjectPath, setCustomProjectPath] = useState('');
@@ -85,6 +99,8 @@ export function ShareConversationModal({
   const [newTaskTitle, setNewTaskTitle] = useState(chatTitle);
   const [newTaskCategory, setNewTaskCategory] = useState<TaskCategory>('feature');
   const [chatSubMode, setChatSubMode] = useState<ChatDeliverySubMode>('existing_chat');
+  const [chatDeliveryMode, setChatDeliveryMode] = useState<TaskShareDeliveryMode>('stage_draft');
+  const [chatDeliveryNote, setChatDeliveryNote] = useState('');
   const [targetChatId, setTargetChatId] = useState('');
   const [targetRoleId, setTargetRoleId] = useState('');
 
@@ -101,6 +117,8 @@ export function ShareConversationModal({
   chatDirectoryRef.current = chatDirectory;
   const chatTitleRef = useRef(chatTitle);
   chatTitleRef.current = chatTitle;
+  const initialSelectedTurnIndicesRef = useRef(initialSelectedTurnIndices);
+  initialSelectedTurnIndicesRef.current = initialSelectedTurnIndices;
 
   useEffect(() => {
     if (knownChats !== undefined) {
@@ -145,10 +163,16 @@ export function ShareConversationModal({
         setShareTitle(previewRes.title || initialTitle);
         setNewTaskTitle(previewRes.title || initialTitle);
         setSummaryMarkdown(previewRes.summaryDraft ?? '');
+        const availableTurnSet = new Set(previewRes.turns.map((turn) => turn.turnIndex));
+        const requestedTurns = (initialSelectedTurnIndicesRef.current ?? []).filter((idx) =>
+          availableTurnSet.has(idx)
+        );
         const defaultRecentTurns = previewRes.turns
           .slice(-3)
           .map((turn) => turn.turnIndex);
-        setSelectedTurns(new Set(defaultRecentTurns));
+        setSelectedTurns(
+          new Set(requestedTurns.length > 0 ? requestedTurns : defaultRecentTurns)
+        );
 
         const normalizedChatDir = normalizeProjectPath(initialDir);
         const normalizedPreviewDir = normalizeProjectPath(previewRes.directory);
@@ -406,16 +430,25 @@ export function ShareConversationModal({
       } else {
         const sourceProject =
           normalizeProjectPath(chatDirectory) || normalizeProjectPath(preview?.directory);
+        const trimmedNote = chatDeliveryNote.trim();
         payload =
           chatSubMode === 'existing_chat'
             ? {
                 ...base,
                 targetKind: 'chat',
-                targetChatId
+                targetChatId,
+                deliveryMode: chatDeliveryMode,
+                ...(chatDeliveryMode === 'send_now' && trimmedNote !== ''
+                  ? { note: trimmedNote }
+                  : {})
               }
             : {
                 ...base,
                 targetKind: 'chat',
+                deliveryMode: chatDeliveryMode,
+                ...(chatDeliveryMode === 'send_now' && trimmedNote !== ''
+                  ? { note: trimmedNote }
+                  : {}),
                 ...(sourceProject !== '' ? { project: sourceProject } : {}),
                 createTargetChat: {
                   roleId: targetRoleId,
@@ -426,12 +459,54 @@ export function ShareConversationModal({
       }
 
       const created = await taskSpaceApi.createShare(payload);
-      setResult(created);
       notifyTaskSpaceUpdated({
         reason: 'local_mutation',
         ...(created.share.projectKey !== null ? { projectKey: created.share.projectKey } : {}),
         ...(created.share.taskId !== null ? { taskId: created.share.taskId } : {})
       });
+      if (targetChoice === 'chat' && chatDeliveryMode === 'stage_draft') {
+        const resolvedTargetChatId =
+          created.targetChatId ??
+          created.deliveredChatId ??
+          (chatSubMode === 'existing_chat' ? targetChatId : '');
+        const envelope =
+          created.stagedEnvelopeMarkdown ?? buildFallbackEnvelopeFromShare(created.share);
+        const previewSource =
+          created.share.summaryMarkdown.trim() !== ''
+            ? created.share.summaryMarkdown
+            : created.share.selectedTurns
+                .map((turn) => turn.userText || turn.assistantText)
+                .join('\n');
+        const previewLines = extractSharePreviewLines(previewSource, 2);
+        const summaryPreview =
+          previewLines.length > 0 ? previewLines.join(' · ') : created.share.title;
+        if (resolvedTargetChatId !== '') {
+          setStagedShareDraft({
+            shareId: created.share.shareId,
+            targetChatId: resolvedTargetChatId,
+            sourceChatId: created.share.sourceChatId,
+            sourceTitle: created.share.sourceTitle || chatTitle,
+            title: created.share.title,
+            mode: created.share.mode,
+            turnCount:
+              created.share.mode === 'selected_turns'
+                ? created.share.selectedTurns.length
+                : created.share.snapshotTurnCount,
+            searchable: created.share.searchable,
+            stagedEnvelopeMarkdown: envelope,
+            summaryPreview,
+            stagedAt: created.share.createdAt
+          });
+          onClose();
+          if (onOpenChat !== undefined) {
+            onOpenChat(resolvedTargetChatId);
+          } else {
+            dispatchTaskSpaceNavigate({ kind: 'chat', chatId: resolvedTargetChatId });
+          }
+          return;
+        }
+      }
+      setResult(created);
     } catch (err) {
       setSubmitError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -847,6 +922,49 @@ export function ShareConversationModal({
                     emptyMessage="没有可用角色"
                   />
                 )}
+                <div className="ts-field" style={{ marginTop: 8 }}>
+                  <span className="ts-field__label">送达方式</span>
+                  <div className="ts-pill-group" role="group" aria-label="目标对话送达方式">
+                    <button
+                      type="button"
+                      className={`ts-pill-choice${
+                        chatDeliveryMode === 'stage_draft' ? ' is-selected' : ''
+                      }`}
+                      aria-pressed={chatDeliveryMode === 'stage_draft'}
+                      onClick={() => setChatDeliveryMode('stage_draft')}
+                    >
+                      放入目标输入框补充指令
+                    </button>
+                    <button
+                      type="button"
+                      className={`ts-pill-choice${
+                        chatDeliveryMode === 'send_now' ? ' is-selected' : ''
+                      }`}
+                      aria-pressed={chatDeliveryMode === 'send_now'}
+                      onClick={() => setChatDeliveryMode('send_now')}
+                    >
+                      直接后台发送
+                    </button>
+                  </div>
+                </div>
+                {chatDeliveryMode === 'send_now' ? (
+                  <div className="ts-field" style={{ marginTop: 6 }}>
+                    <label className="ts-field__label" htmlFor="ts-share-delivery-note">
+                      附言说明（可选）
+                    </label>
+                    <input
+                      id="ts-share-delivery-note"
+                      type="text"
+                      name="chatDeliveryNote"
+                      autoComplete="off"
+                      className="ts-input"
+                      maxLength={2000}
+                      placeholder="例如：帮我接着排查这里的超时问题…"
+                      value={chatDeliveryNote}
+                      onChange={(event) => setChatDeliveryNote(event.target.value)}
+                    />
+                  </div>
+                ) : null}
               </div>
             ) : null}
 

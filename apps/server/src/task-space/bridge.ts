@@ -581,6 +581,7 @@ export function createServerTaskExecutionBridge(
         directory: summary.directory ?? null,
         parentChatId: summary.parentChatId ?? null,
         roleId: summary.roleId,
+        archived: summary.status === 'archived',
         turns
       };
     },
@@ -688,6 +689,28 @@ export function createServerTaskExecutionBridge(
         });
         uiEvents.publish({ type: 'chats.changed', chatId: targetChatId, reason: 'task_handoff' });
         return { chatId: targetChatId, inputId };
+      } catch (error) {
+        throw mapExternalError(error);
+      }
+    },
+
+    async createEmptyTargetChat(input): Promise<{ readonly chatId: string }> {
+      try {
+        const created = await chat.service.create({
+          roleId: input.roleId,
+          ...(input.directory === undefined ? {} : { directory: input.directory }),
+          title: input.title,
+          titleSource: 'explicit',
+          ...(input.topic === undefined ? {} : { topic: input.topic }),
+          ...(input.subtopic === undefined ? {} : { subtopic: input.subtopic }),
+          ...(input.parentChatId === undefined ? {} : { parentChatId: input.parentChatId })
+        });
+        uiEvents.publish({
+          type: 'chats.changed',
+          chatId: created.chatId,
+          reason: 'task_share_stage'
+        });
+        return { chatId: created.chatId };
       } catch (error) {
         throw mapExternalError(error);
       }

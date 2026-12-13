@@ -86,6 +86,12 @@ import {
   permissionModeLabel
 } from './PermissionModeMenu.js';
 import { useContainedPopoverStyle } from './useContainedPopoverStyle.js';
+import {
+  StagedShareDraftSlot,
+  clearStagedShareDraft,
+  composeStagedShareOutgoingText,
+  useStagedShareDraft
+} from '../task-space/index.js';
 
 interface ChatComposerProps {
   readonly chatId?: string;
@@ -105,6 +111,7 @@ interface ChatComposerProps {
   readonly modelSummaryTitle?: string;
   readonly onOpenSettings?: () => void;
   readonly onStartNewChat?: () => void;
+  readonly onOpenChat?: (chatId: string) => void;
   readonly permissionMode?: ExecutionPermissionMode;
   readonly permissionModeIsOverride?: boolean;
   readonly permissionSupportedModes?: ReadonlySet<ExecutionPermissionMode> | null;
@@ -275,6 +282,7 @@ export function ChatComposer({
   modelSummaryTitle,
   onOpenSettings,
   onStartNewChat,
+  onOpenChat,
   permissionMode,
   permissionModeIsOverride = false,
   permissionSupportedModes = null,
@@ -761,8 +769,10 @@ export function ChatComposer({
       })
       .filter((suggestion): suggestion is DirectoryOption => suggestion !== null);
   }, [directorySuggestions, suggestionPrefix]);
+  const stagedShareKey = draftStorageChatId ?? chatId;
+  const stagedShare = useStagedShareDraft(stagedShareKey);
   const validDirectoryCommand = directoryIntent.kind === 'valid';
-  const selectionConflict = projectRefs.length > 0 || attachments.length > 0;
+  const selectionConflict = projectRefs.length > 0 || attachments.length > 0 || stagedShare !== null;
   const directoryConflict = validDirectoryCommand && selectionConflict;
   const localCommandConflict = localCommand !== null && selectionConflict;
   const canReference = projectContext !== null && projectContext.authorized;
@@ -789,6 +799,7 @@ export function ChatComposer({
   const hasSendPayload =
     trimmed !== '' ||
     selectionConflict ||
+    stagedShare !== null ||
     pastedBlocks.length > 0 ||
     (quotedText !== undefined && quotedText.trim() !== '') ||
     activeSkill !== null ||
@@ -1143,9 +1154,13 @@ export function ChatComposer({
     }
     const body = composeTextWithPastedBlocks(value, pastedBlocks);
     const combined = composeQuotedText(quotedText, body);
-    if (commandLike) return combined;
+    const attachStagedShare = (text: string) =>
+      stagedShare !== null
+        ? composeStagedShareOutgoingText(stagedShare.stagedEnvelopeMarkdown, text)
+        : text;
+    if (commandLike) return attachStagedShare(combined);
     if (activeSkill !== null) {
-      return formatSkillInvocationMessage(activeSkill, combined);
+      return attachStagedShare(formatSkillInvocationMessage(activeSkill, combined));
     }
     if (typedSkillInvocation !== null) {
       const typedBody = composeQuotedText(
@@ -1157,9 +1172,11 @@ export function ChatComposer({
             : [])
         ].join('\n\n')
       );
-      return formatSkillInvocationMessage(typedSkillInvocation.skillName, typedBody);
+      return attachStagedShare(
+        formatSkillInvocationMessage(typedSkillInvocation.skillName, typedBody)
+      );
     }
-    return combined;
+    return attachStagedShare(combined);
   };
 
   const submit = async () => {
@@ -1219,6 +1236,9 @@ export function ChatComposer({
       if (ok !== false) {
         setHistoryIndex(null);
         savedDraftBeforeHistoryRef.current = '';
+        if (stagedShare !== null && localCommand === null && !specialSlash) {
+          clearStagedShareDraft(stagedShareKey);
+        }
       }
       if (!isControlledActiveSkill && ok !== false && activeSkill !== null) {
         setInternalActiveSkill(null);
@@ -1242,6 +1262,9 @@ export function ChatComposer({
     await onSendOrdinary(resolveOutgoingText(), projectRefs);
     setHistoryIndex(null);
     savedDraftBeforeHistoryRef.current = '';
+    if (stagedShare !== null) {
+      clearStagedShareDraft(stagedShareKey);
+    }
   };
 
   const interruptAndSend = async () => {
@@ -1252,6 +1275,9 @@ export function ChatComposer({
       if (ok !== false) {
         setHistoryIndex(null);
         savedDraftBeforeHistoryRef.current = '';
+        if (stagedShare !== null) {
+          clearStagedShareDraft(stagedShareKey);
+        }
       }
       if (!isControlledActiveSkill && ok !== false && activeSkill !== null) {
         setInternalActiveSkill(null);
@@ -1611,6 +1637,11 @@ export function ChatComposer({
           if (files.length > 0) void onFiles(files);
         }}
       >
+        <StagedShareDraftSlot
+          chatId={stagedShareKey}
+          disabled={disabled || sending}
+          onOpenChat={onOpenChat}
+        />
         {activeSkill !== null ? (
           <div className="composer-active-skill" role="group" aria-label="已选技能">
             <span className="composer-skill-chip">

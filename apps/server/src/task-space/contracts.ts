@@ -23,6 +23,9 @@ export type TaskShareTargetKind = (typeof TASK_SHARE_TARGET_KINDS)[number];
 export const TASK_SHARE_MODES = ['selected_turns', 'summary_and_index'] as const;
 export type TaskShareMode = (typeof TASK_SHARE_MODES)[number];
 
+export const TASK_SHARE_DELIVERY_MODES = ['send_now', 'stage_draft'] as const;
+export type TaskShareDeliveryMode = (typeof TASK_SHARE_DELIVERY_MODES)[number];
+
 export const TASK_SPACE_LIMITS = {
   maxTitleChars: 160,
   maxDisplayNameChars: 120,
@@ -325,14 +328,18 @@ export interface CreateConversationShareInput {
   readonly summaryMarkdown?: string;
   readonly selectedTurnIndices?: readonly number[];
   readonly searchable?: boolean;
+  readonly deliveryMode?: TaskShareDeliveryMode;
+  readonly note?: string;
   readonly operationId?: string;
 }
 
 export interface CreateConversationShareResult {
   readonly share: TaskShare;
   readonly task?: TaskItemView;
+  readonly targetChatId?: string;
   readonly deliveredChatId?: string;
   readonly deliveredInputId?: string;
+  readonly stagedEnvelopeMarkdown?: string;
 }
 
 export interface SearchSharedConversationResult {
@@ -361,6 +368,7 @@ export interface TaskCompletedTurnsRead {
   readonly directory: string | null;
   readonly parentChatId?: string | null;
   readonly roleId?: string;
+  readonly archived?: boolean;
   readonly turns: readonly TaskConversationTurn[];
 }
 
@@ -388,6 +396,14 @@ export interface TaskExecutionBridge {
     readonly prompt: string;
     readonly operationId?: string;
   }): Promise<{ readonly chatId: string; readonly inputId: string }>;
+  createEmptyTargetChat?(input: {
+    readonly roleId: string;
+    readonly directory?: string;
+    readonly title: string;
+    readonly topic?: string;
+    readonly subtopic?: string;
+    readonly parentChatId?: string;
+  }): Promise<{ readonly chatId: string }>;
   replyPendingQuestion(input: {
     readonly dispatchId: string;
     readonly questionId?: string;
@@ -423,4 +439,11 @@ export function isTaskShareTargetKind(value: unknown): value is TaskShareTargetK
 
 export function isTaskShareMode(value: unknown): value is TaskShareMode {
   return typeof value === 'string' && (TASK_SHARE_MODES as readonly string[]).includes(value);
+}
+
+export function isTaskShareDeliveryMode(value: unknown): value is TaskShareDeliveryMode {
+  return (
+    typeof value === 'string' &&
+    (TASK_SHARE_DELIVERY_MODES as readonly string[]).includes(value)
+  );
 }

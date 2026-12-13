@@ -451,7 +451,7 @@ describe('NCS-M1 skills directory and detail studio', () => {
     );
     await user.click(screen.getByRole('checkbox', { name: '选择 可归档技能' }));
     expect(screen.getByText('已选 1 项')).toBeVisible();
-    await user.click(screen.getByRole('button', { name: '更多操作 可归档技能' }));
+    fireEvent.contextMenu(screen.getByRole('listitem', { name: '打开 可归档技能' }));
     await user.click(screen.getByRole('menuitem', { name: '归档' }));
     await waitFor(() => expect(api.archiveResource).toHaveBeenCalledTimes(1));
     expect(screen.queryByText('已选 1 项')).not.toBeInTheDocument();
@@ -460,8 +460,8 @@ describe('NCS-M1 skills directory and detail studio', () => {
     await user.click(screen.getByRole('tab', { name: /已归档/ }));
     expect(screen.getByText('已归档技能')).toBeVisible();
     expect(screen.queryByRole('button', { name: '+ 分配智能体' })).not.toBeInTheDocument();
-    await user.click(screen.getByRole('button', { name: '更多操作 已归档技能' }));
-    expect(screen.queryByRole('menuitem', { name: '分配给智能体' })).not.toBeInTheDocument();
+    fireEvent.contextMenu(screen.getByRole('listitem', { name: '打开 已归档技能' }));
+    expect(screen.queryByRole('menuitem', { name: /挂载到智能体|分配给智能体/ })).not.toBeInTheDocument();
     await user.keyboard('{Escape}');
     await user.click(screen.getByRole('checkbox', { name: '选择 已归档技能' }));
     expect(screen.getByText('已选 1 项')).toBeVisible();

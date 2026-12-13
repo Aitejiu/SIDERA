@@ -1524,12 +1524,20 @@ export const CLI_COMMAND_SPECS: readonly CliCommandSpec[] = [
   },
   {
     command: 'task share-chat',
-    summary: 'Share selected turns or a redacted summary + searchable turn snapshot to a task, project blackboard, or target chat.',
-    usage: 'sidera task share-chat [--from-chat <chatId|current>] [--turns <1,2,3> | --summary <md> | --summary-file <path>] [--title <t>] [--searchable] [--to-task <taskId> | --to-blackboard | --to-chat <chatId> | --create-task <title>] [--project <dir>] [--retry-operation <uuid>] [--json]',
-    positionals: [],
+    aliases: ['task share'],
+    summary: 'Share selected turns or a redacted summary + searchable turn snapshot to a task, project blackboard, existing chat, or new role chat.',
+    usage: 'sidera task share-chat [<sourceChatId|current>] [--from-chat <chatId|current>] [--turns <1,2,3> | --summary <md> | --summary-file <path>] [--title <t>] [--note <text> | --note-file <path>] [--searchable] [--stage] (--to-task <taskId> | --to-blackboard | --to-chat <chatId> | --to-role <roleId|name> | --create-task <title>) [--worktree <dir>] [--chat-title <title>] [--project <dir>] [--retry-operation <uuid>] [--json]',
+    positionals: [
+      {
+        name: 'sourceChatId',
+        required: false,
+        description: 'Optional source chat UUID or "current" (or pass --from-chat).'
+      }
+    ],
     examples: [
       'sidera task share-chat --from-chat current --summary "Agreed on tax_rate_bps schema" --searchable --to-task tsk_0123456789abcdef --json',
-      'sidera task share-chat --from-chat current --turns 2,3 --to-blackboard --json'
+      'sidera task share-chat <sourceChatId> --to-chat <targetChatId> --note "Please implement per spec" --json',
+      'sidera task share <sourceChatId> --to-role Coder --worktree /path/to/wt --chat-title "Impl" --note "Start coding" --json'
     ],
     safetyNotes: ['Denied in plan mode (403 plan_mode_readonly). Secrets are redacted before persistence and indexing.'],
     mutating: true,
@@ -1540,10 +1548,16 @@ export const CLI_COMMAND_SPECS: readonly CliCommandSpec[] = [
       { name: '--summary', type: 'string', valueHint: '<md>', description: 'Concise summary Markdown.' },
       { name: '--summary-file', type: 'string', valueHint: '<path>', description: 'Read summary Markdown from UTF-8 file.' },
       { name: '--title', type: 'string', valueHint: '<title>', description: 'Optional share snapshot title.' },
+      { name: '--note', type: 'string', valueHint: '<text>', description: 'Optional trailing instruction note appended after the share block.' },
+      { name: '--note-file', type: 'string', valueHint: '<path>', description: 'Read trailing instruction note from UTF-8 file.' },
       { name: '--searchable', type: 'boolean', description: 'Index all completed turns up to now for authorized FTS5 search.' },
+      { name: '--stage', type: 'boolean', description: 'Stage as composer draft without triggering execution (chat targets only).' },
       { name: '--to-task', type: 'string', valueHint: '<taskId>', description: 'Attach share to an existing task card.' },
       { name: '--to-blackboard', type: 'boolean', description: 'Pin share onto the project shared blackboard.' },
-      { name: '--to-chat', type: 'string', valueHint: '<chatId>', description: 'Deliver share directly to a target chat.' },
+      { name: '--to-chat', type: 'string', valueHint: '<chatId>', description: 'Deliver share directly to an existing target chat.' },
+      { name: '--to-role', type: 'string', valueHint: '<roleId|name>', description: 'Create a new target role chat and deliver the share.' },
+      { name: '--worktree', type: 'string', valueHint: '<dir>', description: 'Optional workspace/worktree directory for the newly created target chat.' },
+      { name: '--chat-title', type: 'string', valueHint: '<title>', description: 'Optional chat title for the newly created target chat.' },
       { name: '--create-task', type: 'string', valueHint: '<title>', description: 'Create a new backlog task card from this share.' },
       { name: '--project', aliases: ['--dir', '--repo'], type: 'string', valueHint: '<dir>', description: 'Target project directory.' },
       { name: '--retry-operation', type: 'string', valueHint: '<uuid>', description: 'Idempotency operation UUID.' }
