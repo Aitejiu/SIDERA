@@ -1,3 +1,4 @@
+import {useTerminal} from './workspace-terminal/WorkspaceTerminal'
 import { useState, useEffect, useRef } from 'react';
 import { ArrowUp, ArrowDown, AtSign, Terminal, Plus, Command, WandSparkles, SquarePen, Shrink, Paperclip, FolderOpen, ShieldCheck, ChevronDown, ListChecks, Square, X, Brain, FilePlus, Check, Pencil, CornerUpLeft, FileCode, Orbit, GitBranch, Layers, Bug, GitCompare, ListTodo } from 'lucide-react';
 import { SearchBox,api, id, run, by, active, base, matches, Icon, Pop, Options, Pick, Avatar, Field, useApp, useGet, modes, permissions } from './core';
@@ -24,6 +25,7 @@ export function Composer({
     go,
     fresh
   } = useApp();
+  const {quotes,setQuotes}=useTerminal()
   const [rid, R] = useState(c?.roleId || seed.roleId || roles.find(active)?.roleId),
     role = by(roles, 'roleId', rid),
     cfg = by(configs, 'runtimeConfigId', role?.runtimeConfigId),
@@ -106,7 +108,7 @@ export function Composer({
     });
   }
   async function send() {
-    if (busy || !draft.trim() || (shell && attach.length)) return;
+    if (busy || (!draft.trim()&&!quotes.length) || (shell && (attach.length||quotes.length))) return;
     const text = draft.trim();
     if (['/new', '/model', '/permission'].includes(text)) {
       choose(text);
@@ -149,10 +151,11 @@ export function Composer({
         await api(url + '/inputs', {
           inputId: id(),
           kind: 'message',
-          text: [text,...attach.map(s=>'@'+s)].join('\n'),
+          text: [text,...attach.map(s=>'@'+s),...quotes].filter(Boolean).join('\n'),
           attachmentIds,
           projectRefs: refs.length && dir ? refs : undefined
         });
+        setQuotes([]);
       }
       write('');
       F(undefined);setAttach([]);
@@ -202,8 +205,8 @@ export function Composer({
     </button>
   </div>
  }):!dir&&panel==='@'?<button onClick={()=>{P('');editDir()}}><FolderOpen/>选择工作区</button>:<small>没有匹配项</small>}</div>}
- <div className="refs line wrap">{attach.map((v,i)=><button className="chip" key={i} aria-label={'移除 '+v} title={v} onClick={()=>setAttach(attach.filter(x=>x!==v))}><FileCode/>{base(v)}<X/></button>)}{file&&<button onClick={()=>F(undefined)}>{file.name}<X/></button>}</div>
- {shell&&<small><Terminal/> {attach.length?'请先移除文件引用 · ':''}Shell · {base(dir)||'未绑定工作目录'}</small>}
+ <div className="refs line wrap">{quotes.map((text,i)=><button key={i} className="chip terminalRef" title={text} aria-label="移除终端引用" onClick={()=>setQuotes(old=>old.filter((_,j)=>j!==i))}><Terminal/><span className="cut">{text.split('\n').slice(1).join(' ').trim()}</span><X/></button>)}{attach.map((v,i)=><button className="chip" key={i} aria-label={'移除 '+v} title={v} onClick={()=>setAttach(attach.filter(x=>x!==v))}><FileCode/>{base(v)}<X/></button>)}{file&&<button onClick={()=>F(undefined)}>{file.name}<X/></button>}</div>
+ {shell&&<small><Terminal/> {attach.length||quotes.length?'请先移除引用 · ':''}Shell · {base(dir)||'未绑定工作目录'}</small>}
   <textarea ref={field} onFocus={() => {
         if (!['@', '/'].includes(panel)) P('');
       }} value={draft} disabled={busy} placeholder={shell ? '输入命令' : '给 ' + (role?.name || '智能体') + ' 发消息…'} onChange={e => type(e.target.value)} onKeyDown={e => {
@@ -258,7 +261,7 @@ export function Composer({
           });
           reload();
         })} />}
- <Icon i={ArrowUp} className="primary send" label={running ? '排队发送' : '发送'} disabled={busy || !draft.trim() || !rid || (shell&&attach.length>0)} doIt={() => run(send)} /></div>
+ <Icon i={ArrowUp} className="primary send" label={running ? '排队发送' : '发送'} disabled={busy || (!draft.trim()&&!quotes.length) || !rid || (shell&&(attach.length>0||quotes.length>0))} doIt={() => run(send)} /></div>
  </div>
  {!k&&<div className="ideas">{[[Layers,'梳理项目架构'],[GitCompare,'审查近期改动'],[Bug,'定位测试失败'],[ListTodo,'制定实施计划']].map(([I,s]:any)=><button key={s} onClick={()=>insert(s)}><I/>{s}</button>)}</div>}
  </div>;

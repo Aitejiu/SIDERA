@@ -128,6 +128,7 @@ function App() {
   }, [db]);
   useEffect(() => {
     window.onkeydown = e => {
+      if ((e.target as Element)?.closest?.('.ptySurface')&&!e.metaKey)return
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
         query('');

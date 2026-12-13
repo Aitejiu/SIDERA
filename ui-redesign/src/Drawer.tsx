@@ -1,3 +1,4 @@
+import {useTerminal} from './workspace-terminal/WorkspaceTerminal'
 import {Rich} from './Stream'
 import { useEffect, useState } from 'react';
 import { GitBranch, Folder, FileCode, ArrowLeft, X, Maximize2, Minimize2, ChevronDown, AtSign, RefreshCw, ExternalLink } from 'lucide-react';
@@ -49,6 +50,7 @@ export function Drawer({
       line,
       exec
     } = drawer;
+  const {rememberNative}=useTerminal()
   const [full,setFull]=useState(false)
   const [source,showSource]=useState(false)
   useEffect(()=>showSource(Boolean(line)),[file,line])
@@ -84,11 +86,12 @@ export function Drawer({
     error
   } = useGet(tab === 0 && file && !image ? url : undefined, tick);
   const tree = useTree(tab === 0 ? dir : '', k, !!q || !!error, folders, tick);
-  const launch = (appId = ide) => run(() => api(p + '/workspace/open-local', {
-    appId,
-    relativePath: currentFile,
-    line: line || undefined
-  }));
+  const launch = (appId = ide) => run(async()=>{
+    const terminal=by(apps,'id',appId)?.kind==='terminal'
+    await api(p+'/workspace/open-local',terminal?{appId}:{appId,relativePath:currentFile,line:line||undefined})
+    if(terminal)rememberNative(appId)
+    else I(appId)
+  });
   const code = data?.content || '';
   return <aside className={full?"drawer immersive":"drawer"} style={{
     width
@@ -97,12 +100,11 @@ export function Drawer({
       if (e.currentTarget.hasPointerCapture(e.pointerId)) W(Math.max(340, innerWidth - e.clientX));
     }} />
  <header className="line"><Tabs bar items={['文件树','Git 变更 '+(git?.dirtySummary?.total??0),'变更对比']} value={tab} on={i=>open({tab:i,exec:i===2?last:null})}/><div className="grow"/>
- <div className="dual line"><button onClick={() => launch()} title="在本地打开"><ExternalLink /><span>{by(apps, 'id', ide)?.name || '打开'}</span></button><Pick button={<button aria-label="选择打开方式"><ChevronDown /></button>} options={apps.map(x => ({
+ <div className="dual line"><button onClick={() => launch()} title="在本地打开"><ExternalLink /><span>{by(apps, 'id', ide)?.name || '打开'}</span></button><Pick button={<button aria-label="选择打开方式"><ChevronDown /></button>} options={apps.filter(x=>x.kind!=='terminal'||x.available).map(x => ({
           id: x.id,
           label: x.name,
           disabled: !x.available
         }))} value={ide} on={v => {
-          I(v);
           launch(v);
         }} /></div>
  <Icon i={RefreshCw} label="刷新工作区" doIt={() => {

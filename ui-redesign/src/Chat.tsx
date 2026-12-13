@@ -1,3 +1,4 @@
+import {TerminalProvider,TerminalTrigger,TerminalDrawer} from './workspace-terminal/WorkspaceTerminal'
 import { useState, useEffect, useRef } from 'react';
 import { Folder, GitBranch, Plus, PanelLeft, PanelRight, Pin, Archive, ArchiveRestore, Trash2, Ellipsis, Pencil, ChevronDown, ChevronRight, ListChecks, SquarePen, MessagesSquare, Download, FileClock, X, GitCompare, Files, GitPullRequest, CheckCircle2, Circle, FolderOpen,Search,RotateCcw,Sparkles,Check,ChevronDown as Down,PanelRightOpen,ListFilter,Clock3,Folders,Waypoints } from 'lucide-react';
 import {ProjectNav,TaskSpace} from './task-space/TaskSpace'
@@ -243,14 +244,15 @@ function Conversation() {
   }} />);
   const topic=topics(app,c),summary=data.records.findLast(x=>x.data?.turnChangesSummary)?.data.turnChangesSummary
  const subtasks=data.records.filter(r=>r.executionId===last&&r.kind==='tool.start'&&/agent|task|dispatch/i.test(r.data.name)).length
- useEffect(()=>{const hide=e=>{if(e.key==='Escape'&&!document.querySelector('.popup,.modal')&&!e.defaultPrevented)open(null)};window.addEventListener('keydown',hide);return()=>window.removeEventListener('keydown',hide)},[])
- return <><main className="conversation">
+ useEffect(()=>{const hide=e=>{if(e.key==='Escape'&&!e.target.closest?.('.ptySurface')&&!document.querySelector('.popup,.modal')&&!e.defaultPrevented)open(null)};window.addEventListener('keydown',hide);return()=>window.removeEventListener('keydown',hide)},[])
+ return <TerminalProvider hidden={scope!==null} reveal={()=>setScope(null)}><main className="conversation">
  <header className="crumb line">{!sidebar&&<Icon label="展开侧栏" i={PanelLeft} doIt={()=>side(true)}/>}
  {c?<><button className="project" title={dir||'选择目录'} onClick={editDir}><FolderOpen/><span className="cut">{topic.main}</span></button><ChevronRight/>
  {edit?<div className="grow"><Edit value={edit} cancel={()=>E('')} save={async v=>{await rename(app,c,v);E('')}}/></div>:<button className="title grow" onClick={()=>E(c.title)} title={c.title}><b className="cut">{c.title}</b></button>}
  {topic.branch&&<button className="gitTag" title={topic.branch} onClick={()=>{setScope(null);open({tab:1})}}><GitBranch/><span className="cut">{topic.branch}</span></button>}
  {!!subtasks&&<button onClick={()=>trace(last)}>子任务 {subtasks}</button>}
  {dir&&<button className="review" aria-label="文件与变更" aria-pressed={scope===null&&!!drawer} onClick={()=>{setScope(null);open(scope===null&&drawer?null:{tab:0})}}><PanelRightOpen/><span>文件与变更</span>{!!summary?.fileCount&&<small>{summary.fileCount}</small>}</button>}
+ <TerminalTrigger/>
  <button aria-label="对话轨迹" title="轨迹" className="traceToggle" aria-pressed={scope!==null} onClick={()=>setScope(scope===null?'':null)}><Activity/><span>轨迹</span></button>
  <ShareTrigger chat={c}/>
  <Menu button={<button aria-label="对话菜单"><Ellipsis/></button>} items={actions(app,c,E,[[FolderOpen,'切换工作目录',editDir],...extras])}/></>:<b>新对话</b>}</header>
@@ -277,6 +279,7 @@ function Conversation() {
         bottom,
         jump
       }} />}
+ <TerminalDrawer branch={topic.branch}/>
  </div></main>
 
- {scope===null&&k&&dir&&drawer&&<Drawer {...{drawer,open,dir,preview,last,setAttach}}/>}</>}
+ {scope===null&&k&&dir&&drawer&&<Drawer {...{drawer,open,dir,preview,last,setAttach}}/>}</TerminalProvider>}

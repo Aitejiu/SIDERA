@@ -1,0 +1,27 @@
+.crumb .ptyTrigger{position:relative;flex:none}
+.ptyTrigger i{width:7px;height:7px;border-radius:50%;background:var(--ok);position:absolute;top:3px;right:3px;box-shadow:0 0 0 1px var(--paper)}
+.ptyPanel[hidden]{display:none}
+.ptyPanel{flex:none;min-height:180px;max-height:min(560px,60dvh);position:relative;display:flex;flex-direction:column;border-top:1px solid var(--edge);background:var(--panel);container:pty / inline-size}
+.ptyGrip{position:absolute;inset:-4px 0 auto;z-index:3;height:8px;cursor:ns-resize;touch-action:none}
+.ptyGrip:hover,.ptyGrip:focus-visible{background:var(--wash)}
+.ptyBar{padding:0 12px;min-height:38px;gap:5px;color:var(--sub);background:var(--soft);border-bottom:1px solid var(--edge)}
+.ptyBar button{padding:4px 6px;white-space:nowrap;font-size:12px;gap:5px}
+.ptyBar .icon{width:27px;height:27px;flex:none}
+.ptyTabs{overflow:auto;scrollbar-width:none;gap:2px}
+.ptyTab{height:37px;flex:none;gap:0;padding-right:5px;border-bottom:2px solid transparent}
+.ptyTab .icon{width:20px;height:20px;padding:3px}
+.ptyTab .icon svg,.ptyNative svg{width:14px;height:14px}
+.ptyTab[data-active=true]{color:var(--ink);border-color:var(--accent,#465bb3)}
+.ptyNative{flex:none;gap:0}
+.ptyNative .anchor button{padding-inline:3px}
+.ptyPanel>small{padding:14px}
+.terminalRef{max-width:min(240px,100%)}
+@container pty (max-width:545px){.ptyNative span:not(.anchor){display:none}.ptyBar{padding:0 6px}}
+@container (max-width:660px){
+ .crumb .review span,.crumb .gitTag,.crumb .project,.crumb>svg{display:none}
+ .workspace .crumb{gap:2px}
+ .crumb button{padding-inline:6px}
+}
+@media(max-height:640px){
+ .conversation:has(.ptyPanel:not([hidden])) .foot{max-height:calc(40dvh - 57px);overflow-y:auto}
+}
