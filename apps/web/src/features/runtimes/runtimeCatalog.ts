@@ -1,6 +1,8 @@
 import type {
   CredentialSummary,
+  RoleSummary,
   RuntimeBrandInfo,
+  RuntimeConfigSummary,
   RuntimeInstallation
 } from '../chat/types.js';
 
@@ -440,6 +442,45 @@ export function formatCompactTokens(value: number): string {
   return Math.round(value).toLocaleString();
 }
 
+export function formatUsdCost(usd: number): string {
+  if (!Number.isFinite(usd) || usd <= 0) return '$0.00';
+  if (usd < 0.0001) return '<$0.0001';
+  if (usd < 0.01) return `$${usd.toFixed(4)}`;
+  if (usd < 100) return `$${usd.toFixed(2)}`;
+  return `$${usd.toLocaleString('en-US', {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2
+  })}`;
+}
+
+/**
+ * High-contrast, colorblind-friendly Magpie multi-model stacked chart palette.
+ * Top 7 models receive distinct hues; remaining models collapse into "其他模型".
+ */
+export const MODEL_CHART_PALETTE: readonly string[] = [
+  '#2563eb', // cobalt
+  '#0d9488', // teal
+  '#d97706', // amber
+  '#7c3aed', // violet
+  '#e11d48', // rose
+  '#059669', // emerald
+  '#ea580c'  // terracotta
+];
+
+export const MODEL_CHART_OTHER_COLOR = '#94a3b8';
+
+export function buildModelColorMap(
+  orderedModelKeys: readonly string[]
+): ReadonlyMap<string, string> {
+  const map = new Map<string, string>();
+  const topLimit = MODEL_CHART_PALETTE.length;
+  for (let i = 0; i < orderedModelKeys.length; i += 1) {
+    const key = orderedModelKeys[i]!;
+    map.set(key, i < topLimit ? MODEL_CHART_PALETTE[i]! : MODEL_CHART_OTHER_COLOR);
+  }
+  return map;
+}
+
 export function formatRatePercent(ratio: number | null | undefined, emptyText = '— / 未报告'): string {
   if (ratio === null || ratio === undefined || !Number.isFinite(ratio)) return emptyText;
   const clamped = Math.max(0, Math.min(1, ratio));
@@ -725,6 +766,80 @@ export function groupRuntimesByKind(
   });
 
   return groups;
+}
+
+export interface SelectVisibleBrandInstallationsInput {
+  readonly installations: readonly RuntimeInstallation[];
+  readonly preferredRuntimeId?: string;
+  readonly configs?: readonly RuntimeConfigSummary[];
+  readonly roles?: readonly RoleSummary[];
+  readonly activeRuntimeId?: string;
+}
+
+export interface VisibleBrandInstallationsResult {
+  readonly visible: readonly RuntimeInstallation[];
+  readonly hidden: readonly RuntimeInstallation[];
+}
+
+/**
+ * Silently hides redundant older installations within the same brand that are:
+ * - NOT the preferred installation (`preferredRuntimeId`),
+ * - NOT bound to any active (non-archived) Role -> non-archived RuntimeConfig,
+ * - NOT at the highest installed SemVer version for this brand, and
+ * - NOT the explicitly opened `activeRuntimeId`.
+ */
+export function selectVisibleBrandInstallations(
+  input: SelectVisibleBrandInstallationsInput
+): VisibleBrandInstallationsResult {
+  const { installations, preferredRuntimeId, configs = [], roles = [], activeRuntimeId } = input;
+  if (installations.length <= 1) {
+    return { visible: installations, hidden: [] };
+  }
+
+  const activeConfigById = new Map<string, RuntimeConfigSummary>();
+  for (const cfg of configs) {
+    if (!cfg.archived) {
+      activeConfigById.set(cfg.runtimeConfigId, cfg);
+    }
+  }
+
+  const boundRuntimeIds = new Set<string>();
+  for (const role of roles) {
+    if (role.archived || role.runtimeConfigId === undefined) continue;
+    const cfg = activeConfigById.get(role.runtimeConfigId);
+    if (cfg !== undefined && cfg.runtimeId !== undefined) {
+      boundRuntimeIds.add(cfg.runtimeId);
+    }
+  }
+
+  // Find highest installed SemVer in this brand.
+  const sortedByPreference = [...installations].sort(compareInstallationsForPreference);
+  const topCandidate = sortedByPreference[0]!;
+  const topParsed = parseSemver(topCandidate.version);
+
+  const isHighestVersion = (inst: RuntimeInstallation): boolean => {
+    if (inst.runtimeId === topCandidate.runtimeId) return true;
+    if (topParsed === null) return false;
+    const cmp = compareSemver(inst.version, topCandidate.version);
+    return cmp !== null && cmp >= 0;
+  };
+
+  const visible: RuntimeInstallation[] = [];
+  const hidden: RuntimeInstallation[] = [];
+  for (const inst of installations) {
+    const keep =
+      inst.runtimeId === preferredRuntimeId ||
+      boundRuntimeIds.has(inst.runtimeId) ||
+      isHighestVersion(inst) ||
+      (activeRuntimeId !== undefined && inst.runtimeId === activeRuntimeId);
+    if (keep) visible.push(inst);
+    else hidden.push(inst);
+  }
+
+  return {
+    visible: visible.length > 0 ? visible : [topCandidate],
+    hidden
+  };
 }
 
 export interface StandardCredentialProvider {

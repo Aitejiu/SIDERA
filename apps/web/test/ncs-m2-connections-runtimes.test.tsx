@@ -715,6 +715,8 @@ describe('NCS-M2 runtimes studio', () => {
     );
     expect(screen.getByLabelText('已就绪')).toBeVisible();
     expect(screen.getByText('1 个智能体')).toBeVisible();
+    const rail = screen.getByRole('list', { name: '已安装运行时品牌' });
+    await user.click(within(rail).getByRole('button', { name: /OpenCode/ }));
     expect(screen.getByLabelText('使用此运行环境的智能体')).toBeVisible();
     expect(screen.getByText('工作室智能体')).toBeVisible();
     await user.click(screen.getByRole('button', { name: /用此 CLI 新建智能体/ }));

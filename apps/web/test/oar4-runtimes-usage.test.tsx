@@ -6,9 +6,11 @@ import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type {
+  RoleSummary,
+  RuntimeAnalyticsSummary,
+  RuntimeConfigSummary,
   RuntimeInstallation,
-  RuntimeNativeStatus,
-  RuntimeUsageSummaryWithRoles
+  RuntimeNativeStatus
 } from '../src/features/chat/types.js';
 import {
   RUNTIME_KINDS,
@@ -16,9 +18,10 @@ import {
   describeRuntimeImageCapability,
   supportsWorkbenchCredentialMode
 } from '../src/features/runtimes/runtimeCatalog.js';
+import { resetRuntimeHubStoreForTests } from '../src/features/runtimes/runtimeHubStore.js';
 
 const api = vi.hoisted(() => ({
-  runtimeKindUsage: vi.fn(),
+  getRuntimeAnalytics: vi.fn(),
   nativeStatus: vi.fn(),
   openRuntimeLogin: vi.fn(),
   registerRuntime: vi.fn()
@@ -30,7 +33,7 @@ vi.mock('../src/shared/api/client.js', async (importOriginal) => {
     ...actual,
     chatApi: {
       ...actual.chatApi,
-      runtimeKindUsage: api.runtimeKindUsage,
+      getRuntimeAnalytics: api.getRuntimeAnalytics,
       nativeStatus: api.nativeStatus,
       openRuntimeLogin: api.openRuntimeLogin,
       registerRuntime: api.registerRuntime
@@ -81,97 +84,185 @@ const dshRuntime: RuntimeInstallation = {
   registeredAt: '2026-12-02T00:00:00.000Z'
 };
 
-function makeUsage(kind: string, days: 7 | 30 | 90): RuntimeUsageSummaryWithRoles {
+function makeUsage(kind: string, days: 7 | 30 | 90): RuntimeAnalyticsSummary {
+  const requests = days === 7 ? 5 : days === 90 ? 40 : 12;
+  const totalTokens = days * 1400;
+  const costUsd = days === 7 ? 0.14 : days === 90 ? 1.8 : 0.6;
   return {
-    contractVersion: 'sidera.v1',
-    runtimeId: kind === 'dsh' ? dshRuntime.runtimeId : opencodeB.runtimeId,
     kind,
     days,
-    windowStart: '2026-11-01T00:00:00.000Z',
-    windowEnd: '2026-12-01T00:00:00.000Z',
-    activeExecutions: 1,
+    scope: 'all',
+    providerFilter: null,
+    windowStart: '2026-11-01',
+    windowEnd: '2026-12-01',
+    computedAt: '2026-12-01T00:00:00.000Z',
+    stale: false,
+    refreshing: false,
+    availableProviders: [{ providerId: 'openai', requests, totalTokens, costUsd }],
+    scopeTotals: {
+      all: { sessions: 3, requests, totalTokens, costUsd },
+      sidera: { sessions: 3, requests, totalTokens, costUsd },
+      local: { sessions: 0, requests: 0, totalTokens: 0, costUsd: 0 }
+    },
     totals: {
-      executions: days === 7 ? 5 : days === 90 ? 40 : 12,
+      sessions: 3,
+      requests,
       succeeded: days === 7 ? 4 : days === 90 ? 38 : 11,
       failed: 1,
-      interrupted: 0,
       running: 1,
-      successRate: days === 7 ? 0.8 : 0.916,
       inputTokens: days * 1000,
-      outputTokens: days * 400,
-      reasoningTokens: 0,
+      uncachedInputTokens: days === 7 ? days * 1000 : days * 750,
       cacheReadTokens: days === 7 ? 0 : days * 250,
       cacheWriteTokens: 0,
-      totalTokens: days * 1400,
-      cacheHitRate: days === 7 ? null : 0.2
+      outputTokens: days * 400,
+      reasoningTokens: 0,
+      totalTokens,
+      cacheHitRate: days === 7 ? null : 0.2,
+      costUsd,
+      baseCostUsd: costUsd,
+      cacheSavingsUsd: 0,
+      pricedRequests: requests,
+      unpricedRequests: 0
     },
-    daily: [
+    series: [
       {
         date: '2026-11-28',
-        executions: 4,
-        succeeded: 4,
-        failed: 0,
-        interrupted: 0,
+        sessions: 1,
+        requests: 4,
         inputTokens: 12000,
-        outputTokens: 4800,
-        reasoningTokens: 0,
         cacheReadTokens: 3000,
         cacheWriteTokens: 0,
-        totalTokens: 16800
+        outputTokens: 4800,
+        totalTokens: 16800,
+        costUsd: 0.24,
+        byModel: [
+          {
+            modelKey: 'openai/gpt-5.4',
+            providerId: 'openai',
+            modelId: 'gpt-5.4',
+            requests: 4,
+            totalTokens: 16800,
+            costUsd: 0.24
+          }
+        ]
       },
       {
         date: '2026-11-29',
-        executions: 8,
-        succeeded: 7,
-        failed: 1,
-        interrupted: 0,
+        sessions: 2,
+        requests: 8,
         inputTokens: 18000,
-        outputTokens: 7200,
-        reasoningTokens: 0,
         cacheReadTokens: 4500,
         cacheWriteTokens: 0,
-        totalTokens: 25200
+        outputTokens: 7200,
+        totalTokens: 25200,
+        costUsd: 0.36,
+        byModel: [
+          {
+            modelKey: 'openai/gpt-5.4',
+            providerId: 'openai',
+            modelId: 'gpt-5.4',
+            requests: 8,
+            totalTokens: 25200,
+            costUsd: 0.36
+          }
+        ]
       }
     ],
-    byScope: [],
     byModel: [
       {
+        modelKey: 'openai/gpt-5.4',
         providerId: 'openai',
         modelId: 'gpt-5.4',
-        executions: 12,
-        inputTokens: 30000,
-        outputTokens: 12000,
-        reasoningTokens: 0,
-        cacheReadTokens: 7500,
+        runtimeKinds: [kind === 'all' ? 'opencode' : kind],
+        sessions: 3,
+        requests,
+        inputTokens: days * 1000,
+        cacheReadTokens: days === 7 ? 0 : days * 250,
         cacheWriteTokens: 0,
-        totalTokens: 42000
+        outputTokens: days * 400,
+        totalTokens,
+        costUsd,
+        baseCostUsd: costUsd,
+        cacheSavingsUsd: 0,
+        priced: true
       }
     ],
-    linkedRoles: [
+    byProvider: [
+      {
+        providerId: 'openai',
+        sessions: 3,
+        requests,
+        inputTokens: days * 1000,
+        cacheReadTokens: days === 7 ? 0 : days * 250,
+        cacheWriteTokens: 0,
+        outputTokens: days * 400,
+        totalTokens,
+        costUsd
+      }
+    ],
+    byRuntimeKind: [
+      { kind: kind === 'all' ? 'opencode' : kind, sessions: 3, requests, totalTokens, costUsd }
+    ],
+    byRole: [
       {
         roleId: 'role-reviewer',
         name: '代码审查员',
         boundToRuntime: true,
         authSource: 'native_current',
         model: { providerId: 'openai', modelId: 'gpt-5.4' },
-        executions: 12,
+        sessions: 3,
+        requests,
         activeExecutions: 1,
-        totalTokens: 42000,
+        totalTokens,
+        costUsd,
         tokenShare: 1
       }
     ]
   };
 }
 
+const boundOpencodeAConfig: RuntimeConfigSummary = {
+  runtimeConfigId: 'cfg-opencode-a',
+  name: 'Homebrew OpenCode Config',
+  description: '',
+  runtimeId: opencodeA.runtimeId,
+  revision: 1,
+  createdAt: '2026-12-01T00:00:00.000Z',
+  updatedAt: '2026-12-01T00:00:00.000Z',
+  archived: false,
+  authSource: 'native_current',
+  credentialIds: [],
+  missing: [],
+  runnable: true
+};
+
+const boundOpencodeARole: RoleSummary = {
+  roleId: 'role-opencode-a',
+  name: 'OpenCode 旧版助手',
+  description: '',
+  instructions: '',
+  revision: 1,
+  createdAt: '2026-12-01T00:00:00.000Z',
+  updatedAt: '2026-12-01T00:00:00.000Z',
+  archived: false,
+  runtimeConfigId: boundOpencodeAConfig.runtimeConfigId,
+  resources: [],
+  missing: [],
+  runnable: true
+};
+
 beforeEach(() => {
-  api.runtimeKindUsage.mockImplementation(async (kind: string, days: 7 | 30 | 90) =>
-    makeUsage(kind, days)
+  resetRuntimeHubStoreForTests();
+  api.getRuntimeAnalytics.mockImplementation(
+    async (params: { readonly kind?: string; readonly days?: 7 | 30 | 90 }) =>
+      makeUsage(params.kind ?? 'all', params.days ?? 30)
   );
 });
 
 afterEach(() => {
   cleanup();
   vi.clearAllMocks();
+  resetRuntimeHubStoreForTests();
 });
 
 describe('OAR-4 + RUX-2 14-CLI runtimes catalog, safe brand SVG, brand grouping & usage dashboard', () => {
@@ -226,7 +317,8 @@ describe('OAR-4 + RUX-2 14-CLI runtimes catalog, safe brand SVG, brand grouping 
     render(
       <RuntimesPage
         runtimes={[opencodeA, opencodeB, dshRuntime]}
-        configs={[]}
+        configs={[boundOpencodeAConfig]}
+        roles={[boundOpencodeARole]}
         credentials={[]}
         loading={false}
         error={null}
@@ -247,6 +339,9 @@ describe('OAR-4 + RUX-2 14-CLI runtimes catalog, safe brand SVG, brand grouping 
     expect(within(railList).getByText('2 个版本')).toBeVisible();
     expect(within(railList).getByText('DeepSeek CLI (dsh)')).toBeVisible();
 
+    // Open OpenCode brand workspace
+    await user.click(within(railList).getByRole('button', { name: /OpenCode/ }));
+
     // Safe <img src="data:image/svg+xml;utf8,..."> is rendered for OpenCode, while unsafe SVG on dsh falls back to monogram "DS"
     const brandImgs = document.querySelectorAll('img.runtime-brand-icon__img');
     expect(brandImgs.length).toBeGreaterThanOrEqual(2);
@@ -265,13 +360,16 @@ describe('OAR-4 + RUX-2 14-CLI runtimes catalog, safe brand SVG, brand grouping 
     await user.click(within(switcher).getByRole('button', { name: /v1\.20\.0 · Homebrew/ }));
     expect(screen.getByRole('heading', { name: 'OpenCode · v1.20.0' })).toBeVisible();
 
-    // Brand-level usage dashboard loads 30d by default, switches to 7d (null cacheHitRate -> — / 未报告), weekly & model breakdown
+    // Brand-level usage dashboard loads 30d by default, shows Magpie CostSplit USD, switches to 7d (null cacheHitRate -> — / 未报告), weekly & model breakdown
     await waitFor(() => expect(screen.getByText('20.0%')).toBeVisible());
-    expect(document.body.textContent).not.toMatch(/\$\d/);
+    expect(within(screen.getByLabelText('关键用量指标')).getByText('$0.60')).toBeVisible();
 
     await user.click(screen.getByRole('button', { name: '7天' }));
     await waitFor(() =>
-      expect(api.runtimeKindUsage).toHaveBeenCalledWith('opencode', 7, expect.any(AbortSignal))
+      expect(api.getRuntimeAnalytics).toHaveBeenCalledWith(
+        expect.objectContaining({ kind: 'opencode', days: 7 }),
+        expect.any(AbortSignal)
+      )
     );
     await waitFor(() => expect(screen.getByText('— / 未报告')).toBeVisible());
 
@@ -338,6 +436,8 @@ describe('OAR-4 + RUX-2 14-CLI runtimes catalog, safe brand SVG, brand grouping 
     );
 
     expect(api.nativeStatus).not.toHaveBeenCalled();
+    const rail = screen.getByRole('list', { name: '已安装运行时品牌' });
+    await user.click(within(rail).getByRole('button', { name: /OpenCode/ }));
     await user.click(screen.getByRole('button', { name: '检查账号与配额' }));
     await waitFor(() => expect(screen.getByText('5 小时窗口')).toBeVisible());
     expect(screen.getByText('已用 42%')).toBeVisible();
@@ -375,7 +475,8 @@ describe('OAR-4 + RUX-2 14-CLI runtimes catalog, safe brand SVG, brand grouping 
     render(
       <RuntimesPage
         runtimes={[opencodeA, opencodeB]}
-        configs={[]}
+        configs={[boundOpencodeAConfig]}
+        roles={[boundOpencodeARole]}
         credentials={[]}
         loading={false}
         error={null}
@@ -384,6 +485,9 @@ describe('OAR-4 + RUX-2 14-CLI runtimes catalog, safe brand SVG, brand grouping 
         onChanged={() => undefined}
       />
     );
+
+    const rail = screen.getByRole('list', { name: '已安装运行时品牌' });
+    await user.click(within(rail).getByRole('button', { name: /OpenCode/ }));
 
     // Expand diagnostics on preferred installation B -> reveals path, NO ModelInspectionCard
     await user.click(screen.getByRole('tab', { name: /诊断与能力/ }));
@@ -414,22 +518,26 @@ describe('OAR-4 + RUX-2 14-CLI runtimes catalog, safe brand SVG, brand grouping 
 
   it('shows loading state while switching usage window or brand and discards stale out-of-order responses', async () => {
     const user = userEvent.setup();
-    let resolve90d!: (value: RuntimeUsageSummaryWithRoles) => void;
-    let resolveDsh!: (value: RuntimeUsageSummaryWithRoles) => void;
+    let resolve90d!: (value: RuntimeAnalyticsSummary) => void;
+    let resolveDsh!: (value: RuntimeAnalyticsSummary) => void;
 
-    api.runtimeKindUsage.mockImplementation((kind: string, days: 7 | 30 | 90) => {
-      if (kind === 'opencode' && days === 30) {
-        return Promise.resolve(makeUsage('opencode', 30));
-      }
-      if (kind === 'opencode' && days === 90) {
-        return new Promise<RuntimeUsageSummaryWithRoles>((resolve) => {
-          resolve90d = resolve;
+    api.getRuntimeAnalytics.mockImplementation(
+      (params: { readonly kind?: string; readonly days?: 7 | 30 | 90 }) => {
+        const kind = params.kind ?? 'all';
+        const days = params.days ?? 30;
+        if ((kind === 'all' || kind === 'opencode') && days === 30) {
+          return Promise.resolve(makeUsage(kind, 30));
+        }
+        if (kind === 'opencode' && days === 90) {
+          return new Promise<RuntimeAnalyticsSummary>((resolve) => {
+            resolve90d = resolve;
+          });
+        }
+        return new Promise<RuntimeAnalyticsSummary>((resolve) => {
+          resolveDsh = resolve;
         });
       }
-      return new Promise<RuntimeUsageSummaryWithRoles>((resolve) => {
-        resolveDsh = resolve;
-      });
-    });
+    );
 
     render(
       <RuntimesPage
@@ -444,6 +552,9 @@ describe('OAR-4 + RUX-2 14-CLI runtimes catalog, safe brand SVG, brand grouping 
       />
     );
 
+    const rail = screen.getByRole('list', { name: '已安装运行时品牌' });
+    await user.click(within(rail).getByRole('button', { name: /OpenCode/ }));
+
     // 30d loaded -> displays 42.0K total tokens (30 * 1400)
     await waitFor(() =>
       expect(within(screen.getByLabelText('关键用量指标')).getByText('42.0K')).toBeVisible()
@@ -455,7 +566,7 @@ describe('OAR-4 + RUX-2 14-CLI runtimes catalog, safe brand SVG, brand grouping 
     expect(screen.queryByText('42.0K')).not.toBeInTheDocument();
 
     // Switch to dsh brand while 90d for opencode is still in flight
-    await user.click(screen.getByRole('button', { name: /DeepSeek CLI \(dsh\)/ }));
+    await user.click(within(rail).getByRole('button', { name: /DeepSeek CLI \(dsh\)/ }));
     expect(screen.getByText('正在读取近 30 天真实运行记录…')).toBeVisible();
 
     // Resolving opencode's delayed 90d response must be discarded by dsh
@@ -471,49 +582,114 @@ describe('OAR-4 + RUX-2 14-CLI runtimes catalog, safe brand SVG, brand grouping 
   });
 
   it('scales bar height strictly by totalTokens without double-counting cacheReadTokens (OAR4-R1-05)', async () => {
-    api.runtimeKindUsage.mockResolvedValue({
-      ...makeUsage('opencode', 30),
+    api.getRuntimeAnalytics.mockResolvedValue({
+      ...makeUsage('all', 30),
       totals: {
-        executions: 2,
+        sessions: 2,
+        requests: 2,
         succeeded: 2,
         failed: 0,
-        interrupted: 0,
         running: 0,
-        successRate: 1,
         inputTokens: 2500,
-        outputTokens: 500,
-        reasoningTokens: 0,
+        uncachedInputTokens: 1700,
         cacheReadTokens: 800,
         cacheWriteTokens: 0,
+        outputTokens: 500,
+        reasoningTokens: 0,
         totalTokens: 3000,
-        cacheHitRate: 0.32
+        cacheHitRate: 0.32,
+        costUsd: 0.05,
+        baseCostUsd: 0.08,
+        cacheSavingsUsd: 0.03,
+        pricedRequests: 2,
+        unpricedRequests: 0
       },
-      daily: [
+      series: [
         {
           date: '2026-12-01',
-          executions: 1,
-          succeeded: 1,
-          failed: 0,
-          interrupted: 0,
+          sessions: 1,
+          requests: 1,
           inputTokens: 1000,
-          outputTokens: 500,
-          reasoningTokens: 0,
           cacheReadTokens: 800,
           cacheWriteTokens: 0,
-          totalTokens: 1500
+          outputTokens: 500,
+          totalTokens: 1500,
+          costUsd: 0.02,
+          byModel: [
+            {
+              modelKey: 'openai/gpt-5.4',
+              providerId: 'openai',
+              modelId: 'gpt-5.4',
+              requests: 1,
+              totalTokens: 1000,
+              costUsd: 0.015
+            },
+            {
+              modelKey: 'deepseek/deepseek-chat',
+              providerId: 'deepseek',
+              modelId: 'deepseek-chat',
+              requests: 1,
+              totalTokens: 500,
+              costUsd: 0.005
+            }
+          ]
         },
         {
           date: '2026-12-02',
-          executions: 1,
-          succeeded: 1,
-          failed: 0,
-          interrupted: 0,
+          sessions: 1,
+          requests: 1,
           inputTokens: 1500,
-          outputTokens: 0,
-          reasoningTokens: 0,
           cacheReadTokens: 0,
           cacheWriteTokens: 0,
-          totalTokens: 1500
+          outputTokens: 0,
+          totalTokens: 1500,
+          costUsd: 0.03,
+          byModel: [
+            {
+              modelKey: 'openai/gpt-5.4',
+              providerId: 'openai',
+              modelId: 'gpt-5.4',
+              requests: 1,
+              totalTokens: 1500,
+              costUsd: 0.03
+            }
+          ]
+        }
+      ],
+      byModel: [
+        {
+          modelKey: 'openai/gpt-5.4',
+          providerId: 'openai',
+          modelId: 'gpt-5.4',
+          runtimeKinds: ['opencode'],
+          sessions: 2,
+          requests: 2,
+          inputTokens: 2000,
+          cacheReadTokens: 800,
+          cacheWriteTokens: 0,
+          outputTokens: 500,
+          totalTokens: 2500,
+          costUsd: 0.045,
+          baseCostUsd: 0.075,
+          cacheSavingsUsd: 0.03,
+          priced: true
+        },
+        {
+          modelKey: 'deepseek/deepseek-chat',
+          providerId: 'deepseek',
+          modelId: 'deepseek-chat',
+          runtimeKinds: ['opencode'],
+          sessions: 1,
+          requests: 1,
+          inputTokens: 500,
+          cacheReadTokens: 0,
+          cacheWriteTokens: 0,
+          outputTokens: 0,
+          totalTokens: 500,
+          costUsd: 0.005,
+          baseCostUsd: 0.005,
+          cacheSavingsUsd: 0,
+          priced: true
         }
       ]
     });
@@ -539,18 +715,13 @@ describe('OAR-4 + RUX-2 14-CLI runtimes catalog, safe brand SVG, brand grouping 
     expect(bar1.getAttribute('data-height-pct')).toBe('100');
     expect(bar2.getAttribute('data-height-pct')).toBe('100');
 
-    // Day 1 inner segments sum to 100%: uncached 200/1500, cached 800/1500, output 500/1500
-    const segUncached = bar1.querySelector('[data-segment="uncached-input"]') as HTMLElement;
-    const segCached = bar1.querySelector('[data-segment="cached-input"]') as HTMLElement;
-    const segOutput = bar1.querySelector('[data-segment="output"]') as HTMLElement;
-    const sum =
-      parseFloat(segUncached.style.height) +
-      parseFloat(segCached.style.height) +
-      parseFloat(segOutput.style.height);
+    // Day 1 inner model-stacked segments sum to 100%: gpt-5.4 1000/1500, deepseek-chat 500/1500
+    const segGpt = bar1.querySelector('[data-model-key="openai/gpt-5.4"]') as HTMLElement;
+    const segDs = bar1.querySelector('[data-model-key="deepseek/deepseek-chat"]') as HTMLElement;
+    const sum = parseFloat(segGpt.style.height) + parseFloat(segDs.style.height);
     expect(sum).toBeCloseTo(100, 3);
-    expect(parseFloat(segUncached.style.height)).toBeCloseTo((200 / 1500) * 100, 2);
-    expect(parseFloat(segCached.style.height)).toBeCloseTo((800 / 1500) * 100, 2);
-    expect(parseFloat(segOutput.style.height)).toBeCloseTo((500 / 1500) * 100, 2);
+    expect(parseFloat(segGpt.style.height)).toBeCloseTo((1000 / 1500) * 100, 2);
+    expect(parseFloat(segDs.style.height)).toBeCloseTo((500 / 1500) * 100, 2);
   });
 
   it('matches OAR workbench credential providers per (kind, providerId) with exact case and returns direct image capability text (OAR4-R1-03 + ablation)', () => {
@@ -623,6 +794,8 @@ describe('OAR-4 + RUX-2 14-CLI runtimes catalog, safe brand SVG, brand grouping 
       />
     );
 
+    const rail = screen.getByRole('list', { name: '已安装运行时品牌' });
+    await user.click(within(rail).getByRole('button', { name: /OpenCode/ }));
     await user.click(screen.getByRole('button', { name: '检查账号与配额' }));
     await user.click(screen.getByRole('tab', { name: /账号与模型/ }));
     const loginBtn = await screen.findByRole('button', { name: '打开官方登录' });
@@ -656,62 +829,91 @@ describe('OAR-4 + RUX-2 14-CLI runtimes catalog, safe brand SVG, brand grouping 
   });
 
   it('draws low-usage bars with exact totalTokens/maxTotalTokens percentages without 4% clamping or rounding (OAR4-R1-05)', async () => {
-    api.runtimeKindUsage.mockResolvedValue({
-      ...makeUsage('opencode', 30),
+    api.getRuntimeAnalytics.mockResolvedValue({
+      ...makeUsage('all', 30),
       totals: {
-        executions: 3,
+        sessions: 3,
+        requests: 3,
         succeeded: 3,
         failed: 0,
-        interrupted: 0,
         running: 0,
-        successRate: 1,
         inputTokens: 10400,
-        outputTokens: 0,
-        reasoningTokens: 0,
+        uncachedInputTokens: 10400,
         cacheReadTokens: 0,
         cacheWriteTokens: 0,
+        outputTokens: 0,
+        reasoningTokens: 0,
         totalTokens: 10400,
-        cacheHitRate: 0
+        cacheHitRate: 0,
+        costUsd: 0.1,
+        baseCostUsd: 0.1,
+        cacheSavingsUsd: 0,
+        pricedRequests: 3,
+        unpricedRequests: 0
       },
-      daily: [
+      series: [
         {
           date: '2026-12-01',
-          executions: 1,
-          succeeded: 1,
-          failed: 0,
-          interrupted: 0,
+          sessions: 1,
+          requests: 1,
           inputTokens: 100,
-          outputTokens: 0,
-          reasoningTokens: 0,
           cacheReadTokens: 0,
           cacheWriteTokens: 0,
-          totalTokens: 100
+          outputTokens: 0,
+          totalTokens: 100,
+          costUsd: 0.001,
+          byModel: [
+            {
+              modelKey: 'openai/gpt-5.4',
+              providerId: 'openai',
+              modelId: 'gpt-5.4',
+              requests: 1,
+              totalTokens: 100,
+              costUsd: 0.001
+            }
+          ]
         },
         {
           date: '2026-12-02',
-          executions: 1,
-          succeeded: 1,
-          failed: 0,
-          interrupted: 0,
+          sessions: 1,
+          requests: 1,
           inputTokens: 300,
-          outputTokens: 0,
-          reasoningTokens: 0,
           cacheReadTokens: 0,
           cacheWriteTokens: 0,
-          totalTokens: 300
+          outputTokens: 0,
+          totalTokens: 300,
+          costUsd: 0.003,
+          byModel: [
+            {
+              modelKey: 'openai/gpt-5.4',
+              providerId: 'openai',
+              modelId: 'gpt-5.4',
+              requests: 1,
+              totalTokens: 300,
+              costUsd: 0.003
+            }
+          ]
         },
         {
           date: '2026-12-03',
-          executions: 1,
-          succeeded: 1,
-          failed: 0,
-          interrupted: 0,
+          sessions: 1,
+          requests: 1,
           inputTokens: 10000,
-          outputTokens: 0,
-          reasoningTokens: 0,
           cacheReadTokens: 0,
           cacheWriteTokens: 0,
-          totalTokens: 10000
+          outputTokens: 0,
+          totalTokens: 10000,
+          costUsd: 0.096,
+          byModel: [
+            {
+              modelKey: 'openai/gpt-5.4',
+              providerId: 'openai',
+              modelId: 'gpt-5.4',
+              requests: 1,
+              totalTokens: 10000,
+              costUsd: 0.096
+            }
+          ]
         }
       ]
     });

@@ -4,9 +4,15 @@ import type { CatalogModule } from '@sidera/catalog';
 
 import type { LoginHostLauncher } from '../login-host.js';
 import { createHostRuntimeUpdater, type RuntimeUpdater } from '../runtime-updater.js';
+import type {
+  RuntimeAnalyticsDays,
+  RuntimeAnalyticsScope,
+  RuntimeUsageAnalytics
+} from '../runtime-usage-analytics/index.js';
 
 import {
   RuntimeModuleError,
+  isOarRuntimeKind,
   listRuntimeBrandIcons,
   type ModelSelection,
   type RuntimeAuthSource,
@@ -158,9 +164,163 @@ function parseUpdateApplyBody(rawBody: unknown): { readonly force?: boolean } {
   return body.force === undefined ? {} : { force: body.force };
 }
 
+function parseBatchUpdateBody(rawBody: unknown): {
+  readonly runtimeIds?: readonly string[];
+  readonly force?: boolean;
+} {
+  const body = rawBody === undefined ? {} : bodyObject(rawBody);
+  for (const key of Object.keys(body)) {
+    if (key !== 'runtimeIds' && key !== 'force') {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        `Request contains unknown field '${key}'.`,
+        'invalid_request'
+      );
+    }
+  }
+  if (body.force !== undefined && typeof body.force !== 'boolean') {
+    throw new RuntimeModuleError(
+      'runtime_unavailable',
+      "'force' must be a boolean.",
+      'invalid_request'
+    );
+  }
+  let runtimeIds: string[] | undefined;
+  if (body.runtimeIds !== undefined) {
+    if (!Array.isArray(body.runtimeIds)) {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        "'runtimeIds' must be an array of runtime IDs.",
+        'invalid_request'
+      );
+    }
+    runtimeIds = [];
+    for (const item of body.runtimeIds) {
+      if (typeof item !== 'string' || item.trim() === '') {
+        throw new RuntimeModuleError(
+          'runtime_unavailable',
+          "Each entry in 'runtimeIds' must be a non-empty string.",
+          'invalid_request'
+        );
+      }
+      runtimeIds.push(item.trim());
+    }
+  }
+  return {
+    ...(runtimeIds === undefined ? {} : { runtimeIds }),
+    ...(body.force === undefined ? {} : { force: body.force })
+  };
+}
+
+const ALLOWED_ANALYTICS_SCOPES = new Set<RuntimeAnalyticsScope>(['all', 'sidera', 'local']);
+
+function parseAnalyticsQuery(query: unknown): {
+  readonly days: RuntimeAnalyticsDays;
+  readonly scope: RuntimeAnalyticsScope;
+  readonly kind: 'all' | string;
+  readonly provider: string | null;
+  readonly refresh: boolean;
+} {
+  if (query === undefined || query === null) {
+    return { days: 30, scope: 'all', kind: 'all', provider: null, refresh: false };
+  }
+  if (typeof query !== 'object' || Array.isArray(query)) {
+    throw new RuntimeModuleError(
+      'runtime_unavailable',
+      'Invalid query parameters.',
+      'invalid_request'
+    );
+  }
+  const record = query as Record<string, unknown>;
+  for (const key of Object.keys(record)) {
+    if (
+      key !== 'days' &&
+      key !== 'scope' &&
+      key !== 'kind' &&
+      key !== 'provider' &&
+      key !== 'refresh'
+    ) {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        `Query contains unknown parameter '${key}'.`,
+        'invalid_request'
+      );
+    }
+  }
+
+  const rawDays = record.days;
+  let days: RuntimeAnalyticsDays = 30;
+  if (rawDays !== undefined) {
+    if (typeof rawDays === 'number' && ALLOWED_USAGE_DAYS.has(rawDays)) {
+      days = rawDays as RuntimeAnalyticsDays;
+    } else if (typeof rawDays === 'string' && /^(?:7|30|90)$/.test(rawDays)) {
+      days = Number(rawDays) as RuntimeAnalyticsDays;
+    } else {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        "'days' must be one of 7, 30, or 90.",
+        'invalid_request'
+      );
+    }
+  }
+
+  let scope: RuntimeAnalyticsScope = 'all';
+  if (record.scope !== undefined) {
+    if (
+      typeof record.scope === 'string' &&
+      ALLOWED_ANALYTICS_SCOPES.has(record.scope as RuntimeAnalyticsScope)
+    ) {
+      scope = record.scope as RuntimeAnalyticsScope;
+    } else {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        "'scope' must be one of all, sidera, or local.",
+        'invalid_request'
+      );
+    }
+  }
+
+  let kind: 'all' | string = 'all';
+  if (record.kind !== undefined) {
+    if (typeof record.kind !== 'string' || record.kind.trim() === '') {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        "'kind' must be 'all' or a supported runtime kind.",
+        'invalid_request'
+      );
+    }
+    const trimmed = record.kind.trim();
+    if (trimmed !== 'all' && !isOarRuntimeKind(trimmed)) {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        `Runtime kind '${trimmed}' is not supported by this build.`,
+        'invalid_request'
+      );
+    }
+    kind = trimmed;
+  }
+
+  let provider: string | null = null;
+  if (record.provider !== undefined) {
+    if (typeof record.provider !== 'string') {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        "'provider' must be a string.",
+        'invalid_request'
+      );
+    }
+    const normalized = record.provider.trim().toLowerCase();
+    provider = normalized === '' || normalized === 'all' ? null : normalized;
+  }
+
+  const refresh = parseRefreshQuery(record.refresh);
+  return { days, scope, kind, provider, refresh };
+}
+
 export interface RegisterRuntimeRoutesOptions {
   readonly onRuntimesMutated?: (targets: readonly RuntimeInstallation[]) => void;
   readonly runtimeUpdater?: RuntimeUpdater;
+  readonly runtimeUsageAnalytics?: RuntimeUsageAnalytics;
 }
 
 export function registerRuntimeRoutes(
@@ -258,10 +418,43 @@ export function registerRuntimeRoutes(
     };
   });
 
+  app.get('/api/runtimes/usage', async (request) => {
+    const query = parseAnalyticsQuery(request.query);
+    if (options?.runtimeUsageAnalytics === undefined) {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        'Runtime usage analytics service is unavailable.',
+        'not_implemented'
+      );
+    }
+    return {
+      data: await options.runtimeUsageAnalytics.getSummary(query)
+    };
+  });
+
   app.get('/api/runtimes/updates', async (request) => {
     const refresh = parseUpdatesRefreshQuery(request.query);
+    const result = await runtimeUpdater.checkAll({ refresh });
+    const jobs = result.jobs ?? runtimeUpdater.getJobsSnapshot?.() ?? {};
     return {
-      data: await runtimeUpdater.checkAll({ refresh })
+      data: {
+        ...result,
+        jobs
+      }
+    };
+  });
+
+  app.post('/api/runtimes/updates/batch', async (request) => {
+    const body = parseBatchUpdateBody(request.body);
+    if (runtimeUpdater.startBatchUpdates === undefined) {
+      throw new RuntimeModuleError(
+        'runtime_unavailable',
+        'Batch runtime updates are not supported by the configured updater.',
+        'not_implemented'
+      );
+    }
+    return {
+      data: await runtimeUpdater.startBatchUpdates(body)
     };
   });
 

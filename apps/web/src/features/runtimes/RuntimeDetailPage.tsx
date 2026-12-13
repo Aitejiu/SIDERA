@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { ArrowLeft } from 'lucide-react';
 
 import type {
@@ -12,12 +12,18 @@ import type {
 } from '../chat/types.js';
 import { chatApi } from '../../shared/api/client.js';
 import { ErrorNotice, LoadingState } from '../config/layout.js';
-import { groupRuntimesByKind } from './runtimeCatalog.js';
+import { groupRuntimesByKind, selectVisibleBrandInstallations } from './runtimeCatalog.js';
 import { runtimeTitle } from './RuntimesPage.js';
 import {
   RuntimeWorkspacePane,
   deriveRuntimeUpdateInfoFromResult
 } from './RuntimeWorkspacePane.js';
+import {
+  getRuntimeHubSnapshot,
+  reconcileRuntimeHubParentProps,
+  registerRuntimeHubChangedCallback,
+  subscribeRuntimeHub
+} from './runtimeHubStore.js';
 
 interface RuntimeDetailPageProps {
   readonly runtimeId: string;
@@ -60,6 +66,7 @@ export function RuntimeDetailPage({
   onObjectTitle,
   onChanged
 }: RuntimeDetailPageProps) {
+  const hub = useSyncExternalStore(subscribeRuntimeHub, getRuntimeHubSnapshot);
   const [runtime, setRuntime] = useState<RuntimeInstallation | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -72,6 +79,17 @@ export function RuntimeDetailPage({
   const pageMountedRef = useRef(true);
   const request = useRef(0);
   const updateRequest = useRef(0);
+
+  useEffect(() => {
+    if (!onChanged) return undefined;
+    return registerRuntimeHubChangedCallback(() => {
+      void onChanged();
+    });
+  }, [onChanged]);
+
+  useEffect(() => {
+    reconcileRuntimeHubParentProps(runtimes, runtimePreferences);
+  }, [runtimePreferences, runtimes]);
 
   useEffect(() => {
     pageMountedRef.current = true;
@@ -151,7 +169,6 @@ export function RuntimeDetailPage({
     (result: RuntimeUpdateExecutionResult) => {
       if (!pageMountedRef.current) return;
       updateRequest.current += 1;
-      void onChanged?.();
       if (result.updatedRuntimeId !== runtimeId) {
         if (onOpenRuntime) {
           pendingDetailUpdateResults.set(result.updatedRuntimeId, result);
@@ -170,39 +187,52 @@ export function RuntimeDetailPage({
       setUpdateInfo((prev) => deriveRuntimeUpdateInfoFromResult(result, prev));
       void load({ background: true });
     },
-    [load, onChanged, onObjectTitle, onOpenRuntime, runtimeId]
+    [load, onObjectTitle, onOpenRuntime, runtimeId]
   );
 
   const effectiveRuntimes = useMemo(() => {
     const byId = new Map(runtimes.map((item) => [item.runtimeId, item] as const));
+    for (const [id, inst] of Object.entries(hub.optimisticInstallations)) {
+      byId.set(id, inst);
+    }
     if (runtime !== null) {
-      byId.set(runtime.runtimeId, runtime);
+      byId.set(runtime.runtimeId, hub.optimisticInstallations[runtime.runtimeId] ?? runtime);
     }
     if (activeUpdateResult?.installation) {
       byId.set(activeUpdateResult.installation.runtimeId, activeUpdateResult.installation);
     }
     return [...byId.values()];
-  }, [activeUpdateResult, runtime, runtimes]);
+  }, [activeUpdateResult, hub.optimisticInstallations, runtime, runtimes]);
 
   const effectivePreferences = useMemo(() => {
+    const mergedBase =
+      Object.keys(hub.optimisticPreferences).length === 0
+        ? runtimePreferences
+        : { ...runtimePreferences, ...hub.optimisticPreferences };
     const targetRuntimeId = runtime?.runtimeId ?? runtimeId;
     if (
       activeUpdateResult === null ||
       !activeUpdateResult.preferenceMigrated ||
       activeUpdateResult.updatedRuntimeId !== targetRuntimeId
     ) {
-      return runtimePreferences;
+      return mergedBase;
     }
     const kind = activeUpdateResult.installation.kind;
-    const parentPref = runtimePreferences[kind];
+    const parentPref = mergedBase[kind];
     if (parentPref === undefined || parentPref === activeUpdateResult.runtimeId) {
       return {
-        ...runtimePreferences,
+        ...mergedBase,
         [kind]: activeUpdateResult.updatedRuntimeId
       };
     }
-    return runtimePreferences;
-  }, [activeUpdateResult, runtime?.runtimeId, runtimeId, runtimePreferences]);
+    return mergedBase;
+  }, [
+    activeUpdateResult,
+    hub.optimisticPreferences,
+    runtime?.runtimeId,
+    runtimeId,
+    runtimePreferences
+  ]);
 
   const effectiveConfigs = useMemo(() => {
     if (
@@ -230,6 +260,22 @@ export function RuntimeDetailPage({
     );
   }, [effectivePreferences, effectiveRuntimes, runtime]);
 
+  const visibleSameKindRuntimes = useMemo(() => {
+    if (runtime === null) return [];
+    if (brandGroup === null) return [runtime];
+    return selectVisibleBrandInstallations({
+      installations: brandGroup.installations,
+      preferredRuntimeId: brandGroup.preferred.runtimeId,
+      configs: effectiveConfigs,
+      ...(roles === undefined ? {} : { roles }),
+      activeRuntimeId: runtime.runtimeId
+    }).visible;
+  }, [brandGroup, effectiveConfigs, roles, runtime]);
+
+  const effectiveRuntime =
+    runtime === null ? null : (hub.optimisticInstallations[runtime.runtimeId] ?? runtime);
+  const resolvedUpdateInfo = updateInfo ?? hub.updatesById[runtimeId] ?? null;
+
   if (loading) {
     return (
       <section className="config-page">
@@ -237,7 +283,7 @@ export function RuntimeDetailPage({
       </section>
     );
   }
-  if (error || runtime === null) {
+  if (error || effectiveRuntime === null) {
     return (
       <section className="config-page">
         <button type="button" className="config-back" onClick={onBack}>
@@ -260,16 +306,17 @@ export function RuntimeDetailPage({
           运行时
         </button>
         <span aria-hidden="true">/</span>
-        <span>{runtimeTitle(runtime)}</span>
+        <span>{runtimeTitle(effectiveRuntime)}</span>
       </div>
 
       <RuntimeWorkspacePane
-        runtime={runtime}
-        cachedStatus={runtimeStatuses[runtime.runtimeId]}
-        sameKindRuntimes={brandGroup?.installations ?? [runtime]}
-        preferredRuntimeId={brandGroup?.preferred.runtimeId ?? runtime.runtimeId}
-        settingPreferred={settingPreferredKinds?.has(runtime.kind) ?? false}
-        updateInfo={updateInfo}
+        runtime={effectiveRuntime}
+        cachedStatus={runtimeStatuses[effectiveRuntime.runtimeId]}
+        sameKindRuntimes={visibleSameKindRuntimes}
+        preferredRuntimeId={brandGroup?.preferred.runtimeId ?? effectiveRuntime.runtimeId}
+        settingPreferred={settingPreferredKinds?.has(effectiveRuntime.kind) ?? false}
+        updateInfo={resolvedUpdateInfo}
+        updateInfosById={hub.updatesById}
         initialUpdateResult={initialUpdateResult}
         configs={effectiveConfigs}
         credentials={credentials}

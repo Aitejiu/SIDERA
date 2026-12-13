@@ -1,5 +1,15 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowUpCircle, Loader2, Plus, RefreshCw, Search } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from 'react';
+import {
+  AlertCircle,
+  ArrowUpCircle,
+  BarChart3,
+  Check,
+  Clock,
+  Loader2,
+  Plus,
+  RefreshCw,
+  Search
+} from 'lucide-react';
 
 import type {
   CredentialSummary,
@@ -8,14 +18,15 @@ import type {
   RuntimeInstallation,
   RuntimeNativeStatus,
   RuntimeUpdateExecutionResult,
-  RuntimeUpdateInfo
+  RuntimeUpdateJobSnapshot
 } from '../chat/types.js';
 import { chatApi } from '../../shared/api/client.js';
 import { Dialog } from '../../shared/ui/Dialog.js';
 import { StudioSelect } from '../../shared/ui/StudioSelect.js';
-import { EmptyState, ErrorNotice, LoadingState } from '../config/layout.js';
+import { EmptyState, ErrorNotice, LoadingState, StatusBadge } from '../config/layout.js';
 import { RuntimeBrandIcon } from './RuntimeBrandIcon.js';
 import { RuntimeInstallGuide } from './RuntimeInstallGuide.js';
+import { RuntimeUsageDashboard } from './RuntimeUsageDashboard.js';
 import {
   DEFAULT_RUNTIME_KIND,
   RUNTIME_KINDS,
@@ -23,12 +34,19 @@ import {
   formatRuntimeVersion,
   formatTimestampSafe,
   groupRuntimesByKind,
-  runtimeDisplayName
+  runtimeDisplayName,
+  selectVisibleBrandInstallations
 } from './runtimeCatalog.js';
+import { RuntimeWorkspacePane } from './RuntimeWorkspacePane.js';
 import {
-  RuntimeWorkspacePane,
-  deriveRuntimeUpdateInfoFromResult
-} from './RuntimeWorkspacePane.js';
+  clearRuntimeHubUpdates,
+  getRuntimeHubSnapshot,
+  reconcileRuntimeHubParentProps,
+  refreshRuntimeHubUpdates,
+  registerRuntimeHubChangedCallback,
+  startRuntimeHubBatchUpdate,
+  subscribeRuntimeHub
+} from './runtimeHubStore.js';
 import { expandHomeInput } from '../chat/recentWorkspaces.js';
 
 interface RuntimesPageProps {
@@ -86,139 +104,41 @@ export function RuntimesPage({
   onOpenRuntimeConfig,
   onChanged
 }: RuntimesPageProps) {
+  const hub = useSyncExternalStore(subscribeRuntimeHub, getRuntimeHubSnapshot);
   const [query, setQuery] = useState('');
-  const [selectedKind, setSelectedKind] = useState<string | null>(null);
+  const [selectedTarget, setSelectedTarget] = useState<'all' | string | null>(() =>
+    runtimes.length > 0 ? 'all' : null
+  );
   const [selectedRuntimeByKind, setSelectedRuntimeByKind] = useState<
     Readonly<Record<string, string>>
   >({});
   const [registerOpen, setRegisterOpen] = useState(false);
   const [registerPath, setRegisterPath] = useState('');
   const [registerKind, setRegisterKind] = useState(DEFAULT_RUNTIME_KIND);
-  const [updatesById, setUpdatesById] = useState<Readonly<Record<string, RuntimeUpdateInfo>>>({});
-  const [checkingUpdates, setCheckingUpdates] = useState(false);
-  const [updateCheckError, setUpdateCheckError] = useState<string | null>(null);
-  const [optimisticInstallations, setOptimisticInstallations] = useState<
-    Readonly<Record<string, RuntimeInstallation>>
-  >({});
-  const [optimisticPreferences, setOptimisticPreferences] = useState<
-    Readonly<Record<string, string>>
-  >({});
 
-  const pageMountedRef = useRef(true);
-  const updateCheckSeqRef = useRef(0);
-  const updateCheckAbortRef = useRef<AbortController | null>(null);
+  useEffect(() => registerRuntimeHubChangedCallback(onChanged), [onChanged]);
 
   useEffect(() => {
-    pageMountedRef.current = true;
-    return () => {
-      pageMountedRef.current = false;
-      updateCheckAbortRef.current?.abort();
-      updateCheckAbortRef.current = null;
-    };
-  }, []);
-
-  useEffect(() => {
-    setOptimisticInstallations((current) => {
-      if (Object.keys(current).length === 0) return current;
-      const byId = new Map(runtimes.map((item) => [item.runtimeId, item]));
-      let changed = false;
-      const next: Record<string, RuntimeInstallation> = {};
-      for (const [id, inst] of Object.entries(current)) {
-        const incoming = byId.get(id);
-        if (incoming && incoming.version === inst.version) {
-          changed = true;
-        } else {
-          next[id] = inst;
-        }
-      }
-      return changed ? next : current;
-    });
-  }, [runtimes]);
-
-  useEffect(() => {
-    setOptimisticPreferences((current) => {
-      if (Object.keys(current).length === 0) return current;
-      let changed = false;
-      const next: Record<string, string> = {};
-      for (const [kind, id] of Object.entries(current)) {
-        if (runtimePreferences[kind] === id) {
-          changed = true;
-        } else {
-          next[kind] = id;
-        }
-      }
-      return changed ? next : current;
-    });
-  }, [runtimePreferences]);
+    reconcileRuntimeHubParentProps(runtimes, runtimePreferences);
+  }, [runtimePreferences, runtimes]);
 
   const effectiveRuntimes = useMemo(() => {
-    if (Object.keys(optimisticInstallations).length === 0) return runtimes;
-    const merged = runtimes.map((item) => optimisticInstallations[item.runtimeId] ?? item);
+    if (Object.keys(hub.optimisticInstallations).length === 0) return runtimes;
+    const merged = runtimes.map((item) => hub.optimisticInstallations[item.runtimeId] ?? item);
     const seen = new Set(merged.map((item) => item.runtimeId));
-    for (const extra of Object.values(optimisticInstallations)) {
+    for (const extra of Object.values(hub.optimisticInstallations)) {
       if (!seen.has(extra.runtimeId)) merged.push(extra);
     }
     return merged;
-  }, [optimisticInstallations, runtimes]);
+  }, [hub.optimisticInstallations, runtimes]);
 
   const effectivePreferences = useMemo(
     () =>
-      Object.keys(optimisticPreferences).length === 0
+      Object.keys(hub.optimisticPreferences).length === 0
         ? runtimePreferences
-        : { ...runtimePreferences, ...optimisticPreferences },
-    [optimisticPreferences, runtimePreferences]
+        : { ...runtimePreferences, ...hub.optimisticPreferences },
+    [hub.optimisticPreferences, runtimePreferences]
   );
-
-  const runUpdateCheck = useCallback(async (refresh: boolean) => {
-    if (typeof chatApi.listRuntimeUpdates !== 'function') return;
-    updateCheckAbortRef.current?.abort();
-    const controller = new AbortController();
-    updateCheckAbortRef.current = controller;
-    const seq = ++updateCheckSeqRef.current;
-    if (refresh) {
-      setCheckingUpdates(true);
-      setUpdateCheckError(null);
-    }
-    try {
-      const result = await chatApi.listRuntimeUpdates({ refresh }, controller.signal);
-      if (
-        !pageMountedRef.current ||
-        controller.signal.aborted ||
-        seq !== updateCheckSeqRef.current
-      ) {
-        return;
-      }
-      if (
-        result &&
-        typeof result === 'object' &&
-        result.items &&
-        typeof result.items === 'object'
-      ) {
-        setUpdatesById(result.items);
-      }
-    } catch (checkError) {
-      if (
-        !pageMountedRef.current ||
-        controller.signal.aborted ||
-        seq !== updateCheckSeqRef.current
-      ) {
-        return;
-      }
-      if (refresh) {
-        setUpdateCheckError(
-          checkError instanceof Error ? checkError.message : String(checkError)
-        );
-      }
-    } finally {
-      if (
-        refresh &&
-        pageMountedRef.current &&
-        seq === updateCheckSeqRef.current
-      ) {
-        setCheckingUpdates(false);
-      }
-    }
-  }, []);
 
   const runtimesUpdateSignature = useMemo(
     () =>
@@ -231,18 +151,44 @@ export function RuntimesPage({
 
   useEffect(() => {
     if (runtimes.length === 0) {
-      updateCheckAbortRef.current?.abort();
-      setUpdatesById({});
-      setUpdateCheckError(null);
+      clearRuntimeHubUpdates();
       return;
     }
-    void runUpdateCheck(false);
-  }, [runUpdateCheck, runtimes.length, runtimesUpdateSignature]);
+    void refreshRuntimeHubUpdates({ refresh: false });
+  }, [runtimes.length, runtimesUpdateSignature]);
 
   const brandGroups = useMemo(
     () => groupRuntimesByKind(effectiveRuntimes, effectivePreferences),
     [effectivePreferences, effectiveRuntimes]
   );
+
+  const visibleByKind = useMemo(() => {
+    const map = new Map<
+      string,
+      {
+        readonly visible: readonly RuntimeInstallation[];
+        readonly hidden: readonly RuntimeInstallation[];
+      }
+    >();
+    for (const group of brandGroups) {
+      const pinnedId = selectedRuntimeByKind[group.kind];
+      const redirectedId =
+        pinnedId !== undefined
+          ? (hub.jobsByRuntimeId[pinnedId]?.updatedRuntimeId ?? pinnedId)
+          : undefined;
+      map.set(
+        group.kind,
+        selectVisibleBrandInstallations({
+          installations: group.installations,
+          preferredRuntimeId: group.preferred.runtimeId,
+          configs,
+          roles,
+          ...(redirectedId !== undefined ? { activeRuntimeId: redirectedId } : {})
+        })
+      );
+    }
+    return map;
+  }, [brandGroups, configs, hub.jobsByRuntimeId, roles, selectedRuntimeByKind]);
 
   const brandAgentCounts = useMemo(() => {
     const configById = new Map(configs.map((config) => [config.runtimeConfigId, config]));
@@ -252,12 +198,10 @@ export function RuntimesPage({
     const counts = new Map<string, number>();
     for (const role of roles) {
       if (role.archived) continue;
-      const config = role.runtimeConfigId === undefined
-        ? undefined
-        : configById.get(role.runtimeConfigId);
-      const kind = config?.runtimeId === undefined
-        ? undefined
-        : kindByRuntimeId.get(config.runtimeId);
+      const config =
+        role.runtimeConfigId === undefined ? undefined : configById.get(role.runtimeConfigId);
+      const kind =
+        config?.runtimeId === undefined ? undefined : kindByRuntimeId.get(config.runtimeId);
       if (kind === undefined) continue;
       counts.set(kind, (counts.get(kind) ?? 0) + 1);
     }
@@ -278,14 +222,13 @@ export function RuntimesPage({
 
   useEffect(() => {
     if (brandGroups.length === 0) {
-      setSelectedKind(null);
+      setSelectedTarget(null);
       return;
     }
-    setSelectedKind((current) =>
-      current !== null && brandGroups.some((group) => group.kind === current)
-        ? current
-        : brandGroups[0]!.kind
-    );
+    setSelectedTarget((current) => {
+      if (current === null || current === 'all') return 'all';
+      return brandGroups.some((group) => group.kind === current) ? current : 'all';
+    });
   }, [brandGroups]);
 
   const normalizedQuery = query.trim().toLowerCase();
@@ -299,7 +242,8 @@ export function RuntimesPage({
       ) {
         return true;
       }
-      return group.installations.some((inst) => {
+      const visible = visibleByKind.get(group.kind)?.visible ?? group.installations;
+      return visible.some((inst) => {
         const origin = classifyInstallationOrigin(inst.executablePath).label.toLowerCase();
         return (
           inst.version.toLowerCase().includes(normalizedQuery) ||
@@ -307,20 +251,30 @@ export function RuntimesPage({
         );
       });
     });
-  }, [brandGroups, normalizedQuery]);
+  }, [brandGroups, normalizedQuery, visibleByKind]);
+
+  const isOverviewSelected = brandGroups.length > 0 && selectedTarget === 'all';
 
   const selectedGroup =
-    brandGroups.find((group) => group.kind === selectedKind) ?? brandGroups[0] ?? null;
+    isOverviewSelected || selectedTarget === null
+      ? null
+      : (brandGroups.find((group) => group.kind === selectedTarget) ?? null);
+
+  const selectedVisibleInstallations = useMemo(() => {
+    if (selectedGroup === null) return [];
+    return visibleByKind.get(selectedGroup.kind)?.visible ?? selectedGroup.installations;
+  }, [selectedGroup, visibleByKind]);
 
   const selectedRuntime = useMemo(() => {
     if (selectedGroup === null) return null;
     const pinnedViewId = selectedRuntimeByKind[selectedGroup.kind];
     if (pinnedViewId !== undefined) {
-      const found = selectedGroup.installations.find((item) => item.runtimeId === pinnedViewId);
+      const redirectedId = hub.jobsByRuntimeId[pinnedViewId]?.updatedRuntimeId ?? pinnedViewId;
+      const found = selectedVisibleInstallations.find((item) => item.runtimeId === redirectedId);
       if (found) return found;
     }
     return selectedGroup.preferred;
-  }, [selectedGroup, selectedRuntimeByKind]);
+  }, [hub.jobsByRuntimeId, selectedGroup, selectedRuntimeByKind, selectedVisibleInstallations]);
 
   const openRegister = (initialPath = '', initialKind = DEFAULT_RUNTIME_KIND) => {
     setRegisterPath(initialPath);
@@ -331,73 +285,85 @@ export function RuntimesPage({
   const handleSelectRuntimeInBrand = (runtimeId: string) => {
     const match = effectiveRuntimes.find((item) => item.runtimeId === runtimeId);
     if (!match) return;
-    setSelectedKind(match.kind);
+    setSelectedTarget(match.kind);
     setSelectedRuntimeByKind((prev) => ({ ...prev, [match.kind]: match.runtimeId }));
   };
 
-  const handleUpdateCompleted = useCallback(
-    (result: RuntimeUpdateExecutionResult) => {
-      if (!pageMountedRef.current) return;
-      updateCheckAbortRef.current?.abort();
-      updateCheckAbortRef.current = null;
-      updateCheckSeqRef.current += 1;
-      setCheckingUpdates(false);
-      setOptimisticInstallations((prev) => ({
-        ...prev,
-        [result.updatedRuntimeId]: result.installation
-      }));
-      if (result.preferenceMigrated) {
-        setOptimisticPreferences((prev) => ({
+  const handleUpdateCompleted = useCallback((result: RuntimeUpdateExecutionResult) => {
+    if (result.updatedRuntimeId !== result.runtimeId) {
+      setSelectedRuntimeByKind((prev) => {
+        const currentPinned = prev[result.installation.kind];
+        if (currentPinned !== undefined && currentPinned !== result.runtimeId) {
+          return prev;
+        }
+        return {
           ...prev,
           [result.installation.kind]: result.updatedRuntimeId
-        }));
-      }
-      if (result.updatedRuntimeId !== result.runtimeId) {
-        setSelectedRuntimeByKind((prev) => {
-          const currentPinned = prev[result.installation.kind];
-          if (currentPinned !== undefined && currentPinned !== result.runtimeId) {
-            return prev;
-          }
-          return {
-            ...prev,
-            [result.installation.kind]: result.updatedRuntimeId
-          };
-        });
-      }
-      setUpdatesById((prev) => {
-        const previousInfo = prev[result.runtimeId] ?? prev[result.updatedRuntimeId] ?? null;
-        const nextInfo = deriveRuntimeUpdateInfoFromResult(result, previousInfo);
-        const next: Record<string, RuntimeUpdateInfo> = {
-          ...prev,
-          [result.updatedRuntimeId]: nextInfo
         };
-        if (result.updatedRuntimeId !== result.runtimeId && prev[result.runtimeId]) {
-          next[result.runtimeId] = {
-            ...prev[result.runtimeId]!,
-            latestVersion: null,
-            updateAvailable: false,
-            canOneClickUpdate: false,
-            status: 'managed_externally',
-            displayCommand: null,
-            reason: `同一安装目录下已安装更高版本 v${result.currentVersion.replace(/^v/i, '')}`
-          };
-        }
-        return next;
       });
-      onChanged();
-    },
-    [onChanged]
+    }
+  }, []);
+
+  // Unique background jobs across all runtimes (deduplicated by jobId).
+  const uniqueJobs = useMemo<readonly RuntimeUpdateJobSnapshot[]>(() => {
+    const byJobId = new Map<string, RuntimeUpdateJobSnapshot>();
+    for (const job of Object.values(hub.jobsByRuntimeId)) {
+      byJobId.set(job.jobId, job);
+    }
+    const order: Record<RuntimeUpdateJobSnapshot['status'], number> = {
+      running: 0,
+      queued: 1,
+      failed: 2,
+      succeeded: 3
+    };
+    return [...byJobId.values()].sort(
+      (left, right) =>
+        order[left.status] - order[right.status] || right.queuedAt.localeCompare(left.queuedAt)
+    );
+  }, [hub.jobsByRuntimeId]);
+
+  const activeJobsCount = useMemo(
+    () => uniqueJobs.filter((job) => job.status === 'running' || job.status === 'queued').length,
+    [uniqueJobs]
   );
+
+  // Only visible installations participate in batch updates and updatable count.
+  const batchUpdatableIds = useMemo(() => {
+    const ids: string[] = [];
+    for (const group of brandGroups) {
+      const visible = visibleByKind.get(group.kind)?.visible ?? group.installations;
+      for (const inst of visible) {
+        const info = hub.updatesById[inst.runtimeId];
+        const job = hub.jobsByRuntimeId[inst.runtimeId];
+        const isBusy = job?.status === 'running' || job?.status === 'queued';
+        if (
+          !isBusy &&
+          info?.updateAvailable === true &&
+          info.canOneClickUpdate === true
+        ) {
+          ids.push(inst.runtimeId);
+        }
+      }
+    }
+    return ids;
+  }, [brandGroups, hub.jobsByRuntimeId, hub.updatesById, visibleByKind]);
 
   const updatableCount = useMemo(
     () =>
-      filteredGroups.filter((group) =>
-        group.installations.some(
-          (inst) => updatesById[inst.runtimeId]?.updateAvailable === true
-        )
-      ).length,
-    [filteredGroups, updatesById]
+      filteredGroups.filter((group) => {
+        const visible = visibleByKind.get(group.kind)?.visible ?? group.installations;
+        return visible.some((inst) => hub.updatesById[inst.runtimeId]?.updateAvailable === true);
+      }).length,
+    [filteredGroups, hub.updatesById, visibleByKind]
   );
+
+  const totalVisibleInstallations = useMemo(() => {
+    let count = 0;
+    for (const group of brandGroups) {
+      count += (visibleByKind.get(group.kind)?.visible ?? group.installations).length;
+    }
+    return count;
+  }, [brandGroups, visibleByKind]);
 
   return (
     <div className="runtimes-studio" aria-label="运行时工作台">
@@ -427,12 +393,12 @@ export function RuntimesPage({
               <button
                 type="button"
                 className="icon-button"
-                onClick={() => void runUpdateCheck(true)}
-                disabled={checkingUpdates || syncing}
+                onClick={() => void refreshRuntimeHubUpdates({ refresh: true })}
+                disabled={hub.checkingUpdates || syncing}
                 aria-label="检查运行时版本更新"
                 title="检查更新"
               >
-                {checkingUpdates ? (
+                {hub.checkingUpdates ? (
                   <Loader2 size={14} className="spin" aria-hidden="true" />
                 ) : (
                   <ArrowUpCircle size={14} aria-hidden="true" />
@@ -463,6 +429,49 @@ export function RuntimesPage({
         </label>
 
         <div className="runtimes-rail__list">
+          {brandGroups.length > 0 ? (
+            <div className="runtimes-rail__overview-wrap">
+              <button
+                type="button"
+                className={`runtimes-rail__item runtimes-rail__item--overview${
+                  isOverviewSelected ? ' is-selected' : ''
+                }`}
+                aria-current={isOverviewSelected ? 'true' : undefined}
+                onClick={() => setSelectedTarget('all')}
+              >
+                <span className="runtimes-rail__overview-icon" aria-hidden="true">
+                  <BarChart3 size={15} />
+                </span>
+                <span className="runtimes-rail__item-body">
+                  <span className="runtimes-rail__item-name">
+                    <span className="runtimes-rail__item-name-text">全部运行时汇总</span>
+                  </span>
+                  <span className="runtimes-rail__item-sub">
+                    {brandGroups.length} 个品牌 · 跨运行时费用与趋势
+                  </span>
+                </span>
+              </button>
+
+              {batchUpdatableIds.length > 0 || activeJobsCount > 0 ? (
+                <button
+                  type="button"
+                  className="primary-button runtimes-rail__batch-btn"
+                  disabled={hub.batchStarting || (batchUpdatableIds.length === 0 && activeJobsCount > 0)}
+                  onClick={() => void startRuntimeHubBatchUpdate(batchUpdatableIds)}
+                >
+                  {hub.batchStarting || activeJobsCount > 0 ? (
+                    <Loader2 size={13} className="spin" aria-hidden="true" />
+                  ) : (
+                    <ArrowUpCircle size={13} aria-hidden="true" />
+                  )}
+                  {activeJobsCount > 0 && batchUpdatableIds.length === 0
+                    ? `批量更新中 (${activeJobsCount})`
+                    : `全部更新 (${batchUpdatableIds.length})`}
+                </button>
+              ) : null}
+            </div>
+          ) : null}
+
           <div className="runtimes-rail__group-label">
             <span>本机 CLI 品牌</span>
             <span className="runtimes-rail__group-meta">
@@ -486,32 +495,52 @@ export function RuntimesPage({
           ) : (
             <ul className="runtimes-rail__items" aria-label="已安装运行时品牌">
               {filteredGroups.map((group) => {
-                const isSelected = selectedGroup?.kind === group.kind;
+                const isSelected = !isOverviewSelected && selectedGroup?.kind === group.kind;
+                const visibleInstallations =
+                  visibleByKind.get(group.kind)?.visible ?? group.installations;
                 const preferredOrigin = classifyInstallationOrigin(
                   group.preferred.executablePath
                 ).label;
                 const subtitle = `${formatRuntimeVersion(group.preferred.version)} · ${preferredOrigin}`;
-                const multiCount = group.installations.length;
+                const multiCount = visibleInstallations.length;
                 const agentCount = brandAgentCounts.get(group.kind) ?? 0;
                 const ready = runtimeReady(group.preferred.runtimeId);
-                const preferredUpdate = updatesById[group.preferred.runtimeId];
+                const preferredUpdate = hub.updatesById[group.preferred.runtimeId];
                 const hasPreferredUpdate =
                   preferredUpdate?.updateAvailable === true &&
                   preferredUpdate.latestVersion !== null;
-                const hasOtherUpdate = group.installations.some(
+                const hasOtherUpdate = visibleInstallations.some(
                   (inst) =>
                     inst.runtimeId !== group.preferred.runtimeId &&
-                    updatesById[inst.runtimeId]?.updateAvailable === true
+                    hub.updatesById[inst.runtimeId]?.updateAvailable === true
                 );
+                const brandJobs = visibleInstallations
+                  .map((inst) => hub.jobsByRuntimeId[inst.runtimeId])
+                  .filter((job): job is RuntimeUpdateJobSnapshot => job !== undefined);
+                const hasRunningJob = brandJobs.some((job) => job.status === 'running');
+                const hasQueuedJob =
+                  !hasRunningJob && brandJobs.some((job) => job.status === 'queued');
+                const hasSucceededJob =
+                  !hasRunningJob &&
+                  !hasQueuedJob &&
+                  !hasPreferredUpdate &&
+                  !hasOtherUpdate &&
+                  brandJobs.some((job) => job.status === 'succeeded');
                 const hasBadges =
-                  hasPreferredUpdate || hasOtherUpdate || agentCount > 0 || multiCount > 1;
+                  hasRunningJob ||
+                  hasQueuedJob ||
+                  hasSucceededJob ||
+                  hasPreferredUpdate ||
+                  hasOtherUpdate ||
+                  agentCount > 0 ||
+                  multiCount > 1;
                 return (
                   <li key={group.kind}>
                     <button
                       type="button"
                       className={`runtimes-rail__item${isSelected ? ' is-selected' : ''}`}
                       aria-current={isSelected ? 'true' : undefined}
-                      onClick={() => setSelectedKind(group.kind)}
+                      onClick={() => setSelectedTarget(group.kind)}
                       title={`${group.displayName} · ${subtitle} · ${ready.label}${
                         agentCount > 0 ? ` · ${agentCount} 个智能体` : ''
                       }`}
@@ -532,13 +561,25 @@ export function RuntimesPage({
                       </span>
                       {hasBadges ? (
                         <span className="runtimes-rail__item-badges">
-                          {hasPreferredUpdate ? (
+                          {hasRunningJob ? (
+                            <span className="runtime-update-pill runtime-update-pill--running">
+                              正在更新…
+                            </span>
+                          ) : hasQueuedJob ? (
+                            <span className="runtime-update-pill runtime-update-pill--queued">
+                              排队中…
+                            </span>
+                          ) : hasPreferredUpdate ? (
                             <span className="runtime-update-pill tabular-nums">
                               可更新 v{preferredUpdate!.latestVersion!.replace(/^v/i, '')}
                             </span>
                           ) : hasOtherUpdate ? (
                             <span className="runtime-update-pill runtime-update-pill--secondary">
                               含可更新
+                            </span>
+                          ) : hasSucceededJob ? (
+                            <span className="runtime-update-pill runtime-update-pill--done">
+                              已更新
                             </span>
                           ) : null}
                           {agentCount > 0 ? (
@@ -573,16 +614,18 @@ export function RuntimesPage({
           <div className="runtimes-stage__inner" style={{ marginBottom: 14 }}>
             <ErrorNotice
               message={`同步本机运行时失败：${syncError}`}
-              {...(onSyncRuntimes ? { onRetry: () => void onSyncRuntimes(), retryLabel: '重新同步' } : {})}
+              {...(onSyncRuntimes
+                ? { onRetry: () => void onSyncRuntimes(), retryLabel: '重新同步' }
+                : {})}
             />
           </div>
         ) : null}
 
-        {updateCheckError ? (
+        {hub.updateCheckError ? (
           <div className="runtimes-stage__inner" style={{ marginBottom: 14 }}>
             <ErrorNotice
-              message={`检查版本更新失败：${updateCheckError}`}
-              onRetry={() => void runUpdateCheck(true)}
+              message={`检查版本更新失败：${hub.updateCheckError}`}
+              onRetry={() => void refreshRuntimeHubUpdates({ refresh: true })}
               retryLabel="重试检查"
             />
           </div>
@@ -594,16 +637,149 @@ export function RuntimesPage({
               label={syncing ? '正在同步本机已安装的 CLI 运行时…' : '正在读取运行时…'}
             />
           </div>
+        ) : isOverviewSelected ? (
+          <div className="runtimes-stage__inner">
+            <section className="editorial-sheet" aria-label="全部运行时汇总概览">
+              <div className="editorial-sheet__section">
+                <div className="runtime-hero">
+                  <div className="runtime-hero__identity">
+                    <span className="runtimes-overview-hero__icon" aria-hidden="true">
+                      <BarChart3 size={22} />
+                    </span>
+                    <div className="runtime-hero__text">
+                      <div className="runtime-hero__titleline">
+                        <h2>全部运行时汇总</h2>
+                        <span className="runtime-hero__origin tabular-nums">
+                          {brandGroups.length} 个品牌 · {totalVisibleInstallations} 个活跃版本
+                        </span>
+                      </div>
+                      <p style={{ margin: 0, fontSize: 12, color: 'var(--muted)' }}>
+                        统一查看本机全部 CLI 品牌的等价费用、对话与请求数、多模型堆叠趋势，并跨包管理器并行批量升级。
+                      </p>
+                    </div>
+                  </div>
+                  <div className="runtime-hero__actions">
+                    {batchUpdatableIds.length > 0 || activeJobsCount > 0 ? (
+                      <button
+                        type="button"
+                        className="primary-button"
+                        disabled={
+                          hub.batchStarting ||
+                          (batchUpdatableIds.length === 0 && activeJobsCount > 0)
+                        }
+                        onClick={() => void startRuntimeHubBatchUpdate(batchUpdatableIds)}
+                      >
+                        {hub.batchStarting || activeJobsCount > 0 ? (
+                          <Loader2 size={14} className="spin" aria-hidden="true" />
+                        ) : (
+                          <ArrowUpCircle size={14} aria-hidden="true" />
+                        )}
+                        {activeJobsCount > 0 && batchUpdatableIds.length === 0
+                          ? `后台更新中 (${activeJobsCount})`
+                          : `一键全部更新 (${batchUpdatableIds.length})`}
+                      </button>
+                    ) : null}
+                    <button
+                      type="button"
+                      className="quiet-button"
+                      disabled={hub.checkingUpdates || syncing}
+                      onClick={() => void refreshRuntimeHubUpdates({ refresh: true })}
+                    >
+                      <RefreshCw
+                        size={13}
+                        className={hub.checkingUpdates ? 'spin' : undefined}
+                        aria-hidden="true"
+                      />
+                      检查更新
+                    </button>
+                  </div>
+                </div>
+
+                {uniqueJobs.length > 0 ? (
+                  <div className="runtime-batch-queue" aria-label="后台更新任务">
+                    <div className="runtime-batch-queue__head">
+                      <strong>后台更新队列</strong>
+                      <span className="config-section__hint tabular-nums">
+                        {activeJobsCount > 0
+                          ? `${activeJobsCount} 个进行中 · 异源包管理器并发，同源自动排队`
+                          : `最近 ${uniqueJobs.length} 项已完成`}
+                      </span>
+                    </div>
+                    <ul className="runtime-batch-queue__list">
+                      {uniqueJobs.map((job) => (
+                        <li key={job.jobId} className="runtime-batch-queue__item">
+                          <button
+                            type="button"
+                            className="runtime-batch-queue__link"
+                            onClick={() => setSelectedTarget(job.kind)}
+                          >
+                            <RuntimeBrandIcon kind={job.kind} size={15} />
+                            <span className="runtime-batch-queue__name">
+                              {runtimeDisplayName(job.kind)}
+                            </span>
+                            <span className="runtime-batch-queue__ver tabular-nums">
+                              {formatRuntimeVersion(job.previousVersion)}
+                              {job.currentVersion
+                                ? ` → ${formatRuntimeVersion(job.currentVersion)}`
+                                : job.targetVersion
+                                  ? ` → v${job.targetVersion.replace(/^v/i, '')}`
+                                  : ''}
+                            </span>
+                            <span className="runtime-batch-queue__strategy">
+                              {job.strategyLabel}
+                            </span>
+                          </button>
+                          <StatusBadge
+                            tone={
+                              job.status === 'succeeded'
+                                ? 'complete'
+                                : job.status === 'failed'
+                                  ? 'blocked'
+                                  : 'attention'
+                            }
+                          >
+                            {job.status === 'running' ? (
+                              <>
+                                <Loader2 size={11} className="spin" aria-hidden="true" /> 正在更新…
+                              </>
+                            ) : job.status === 'queued' ? (
+                              <>
+                                <Clock size={11} aria-hidden="true" /> 排队中…
+                              </>
+                            ) : job.status === 'succeeded' ? (
+                              <>
+                                <Check size={11} aria-hidden="true" /> 已更新
+                              </>
+                            ) : (
+                              <>
+                                <AlertCircle size={11} aria-hidden="true" /> 更新失败
+                              </>
+                            )}
+                          </StatusBadge>
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                ) : null}
+              </div>
+            </section>
+
+            <RuntimeUsageDashboard
+              kind="all"
+              {...(onOpenRole === undefined ? {} : { onOpenRole })}
+              onSelectKind={(nextKind) => setSelectedTarget(nextKind)}
+            />
+          </div>
         ) : selectedGroup !== null && selectedRuntime !== null ? (
           <RuntimeWorkspacePane
             key={selectedGroup.kind}
             runtime={selectedRuntime}
             cachedStatus={runtimeStatuses[selectedRuntime.runtimeId]}
-            sameKindRuntimes={selectedGroup.installations}
+            sameKindRuntimes={selectedVisibleInstallations}
             preferredRuntimeId={selectedGroup.preferred.runtimeId}
             settingPreferred={settingPreferredKinds?.has(selectedGroup.kind) ?? false}
-            updateInfo={updatesById[selectedRuntime.runtimeId] ?? null}
-            updateInfosById={updatesById}
+            updateInfo={hub.updatesById[selectedRuntime.runtimeId] ?? null}
+            updateInfosById={hub.updatesById}
             configs={configs}
             credentials={credentials}
             roles={roles}
@@ -670,7 +846,7 @@ export function RuntimesPage({
           onClose={() => setRegisterOpen(false)}
           onRegistered={(runtime) => {
             setRegisterOpen(false);
-            setSelectedKind(runtime.kind);
+            setSelectedTarget(runtime.kind);
             setSelectedRuntimeByKind((prev) => ({
               ...prev,
               [runtime.kind]: runtime.runtimeId

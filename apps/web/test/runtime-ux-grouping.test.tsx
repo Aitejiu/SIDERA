@@ -8,19 +8,20 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type {
   CredentialSummary,
   RoleSummary,
+  RuntimeAnalyticsSummary,
   RuntimeConfigSummary,
   RuntimeInstallation,
-  RuntimeNativeStatus,
-  RuntimeUsageSummaryWithRoles
+  RuntimeNativeStatus
 } from '../src/features/chat/types.js';
 import {
   classifyInstallationOrigin,
   filterCredentialsForProvider,
   groupRuntimesByKind
 } from '../src/features/runtimes/runtimeCatalog.js';
+import { resetRuntimeHubStoreForTests } from '../src/features/runtimes/runtimeHubStore.js';
 
 const api = vi.hoisted(() => ({
-  runtimeKindUsage: vi.fn(),
+  getRuntimeAnalytics: vi.fn(),
   createCredential: vi.fn(),
   registerRuntime: vi.fn(),
   nativeStatus: vi.fn(),
@@ -39,7 +40,7 @@ vi.mock('../src/shared/api/client.js', async (importOriginal) => {
     ...actual,
     chatApi: {
       ...actual.chatApi,
-      runtimeKindUsage: api.runtimeKindUsage,
+      getRuntimeAnalytics: api.getRuntimeAnalytics,
       createCredential: api.createCredential,
       registerRuntime: api.registerRuntime,
       nativeStatus: api.nativeStatus,
@@ -107,83 +108,130 @@ const codexOfficial: RuntimeInstallation = {
   registeredAt: '2026-12-02T00:00:00.000Z'
 };
 
-const nativeOnlyUsage: RuntimeUsageSummaryWithRoles = {
-  contractVersion: 'sidera.v1',
-  runtimeId: opencodeBrewNew.runtimeId,
+const nativeOnlyUsage: RuntimeAnalyticsSummary = {
   kind: 'opencode',
   days: 30,
-  windowStart: '2026-11-04T00:00:00.000Z',
-  windowEnd: '2026-12-04T00:00:00.000Z',
-  activeExecutions: 0,
-  nativeUsage: {
-    supported: true,
-    sessions: 12,
-    turns: 120,
-    totalTokens: 5_400_000
+  scope: 'all',
+  providerFilter: null,
+  windowStart: '2026-11-04',
+  windowEnd: '2026-12-04',
+  computedAt: '2026-12-04T00:00:00.000Z',
+  stale: false,
+  refreshing: false,
+  availableProviders: [
+    { providerId: 'openai', requests: 120, totalTokens: 5_400_000, costUsd: 9.6 }
+  ],
+  scopeTotals: {
+    all: { sessions: 12, requests: 120, totalTokens: 5_400_000, costUsd: 9.6 },
+    sidera: { sessions: 0, requests: 0, totalTokens: 0, costUsd: 0 },
+    local: { sessions: 12, requests: 120, totalTokens: 5_400_000, costUsd: 9.6 }
   },
   totals: {
-    executions: 0,
+    sessions: 12,
+    requests: 120,
     succeeded: 0,
     failed: 0,
-    interrupted: 0,
     running: 0,
-    successRate: null,
     inputTokens: 4_800_000,
-    outputTokens: 600_000,
-    reasoningTokens: 0,
+    uncachedInputTokens: 1_200_000,
     cacheReadTokens: 3_600_000,
     cacheWriteTokens: 0,
+    outputTokens: 600_000,
+    reasoningTokens: 0,
     totalTokens: 5_400_000,
-    cacheHitRate: 0.75
+    cacheHitRate: 0.75,
+    costUsd: 9.6,
+    baseCostUsd: 17.7,
+    cacheSavingsUsd: 8.1,
+    pricedRequests: 120,
+    unpricedRequests: 0
   },
-  daily: [
+  series: [
     {
       date: '2026-12-02',
-      executions: 0,
-      succeeded: 0,
-      failed: 0,
-      interrupted: 0,
+      sessions: 6,
+      requests: 60,
       inputTokens: 2_400_000,
-      outputTokens: 300_000,
-      reasoningTokens: 0,
       cacheReadTokens: 1_800_000,
       cacheWriteTokens: 0,
-      totalTokens: 2_700_000
+      outputTokens: 300_000,
+      totalTokens: 2_700_000,
+      costUsd: 4.8,
+      byModel: [
+        {
+          modelKey: 'openai/gpt-5.4',
+          providerId: 'openai',
+          modelId: 'gpt-5.4',
+          requests: 60,
+          totalTokens: 2_700_000,
+          costUsd: 4.8
+        }
+      ]
     },
     {
       date: '2026-12-03',
-      executions: 0,
-      succeeded: 0,
-      failed: 0,
-      interrupted: 0,
+      sessions: 6,
+      requests: 60,
       inputTokens: 2_400_000,
-      outputTokens: 300_000,
-      reasoningTokens: 0,
       cacheReadTokens: 1_800_000,
       cacheWriteTokens: 0,
-      totalTokens: 2_700_000
+      outputTokens: 300_000,
+      totalTokens: 2_700_000,
+      costUsd: 4.8,
+      byModel: [
+        {
+          modelKey: 'openai/gpt-5.4',
+          providerId: 'openai',
+          modelId: 'gpt-5.4',
+          requests: 60,
+          totalTokens: 2_700_000,
+          costUsd: 4.8
+        }
+      ]
     }
   ],
-  byScope: [],
   byModel: [
     {
+      modelKey: 'openai/gpt-5.4',
       providerId: 'openai',
       modelId: 'gpt-5.4',
-      executions: 0,
+      runtimeKinds: ['opencode'],
+      sessions: 12,
+      requests: 120,
       inputTokens: 4_800_000,
-      outputTokens: 600_000,
-      reasoningTokens: 0,
       cacheReadTokens: 3_600_000,
       cacheWriteTokens: 0,
-      totalTokens: 5_400_000
+      outputTokens: 600_000,
+      totalTokens: 5_400_000,
+      costUsd: 9.6,
+      baseCostUsd: 17.7,
+      cacheSavingsUsd: 8.1,
+      priced: true
     }
   ],
-  linkedRoles: []
+  byProvider: [
+    {
+      providerId: 'openai',
+      sessions: 12,
+      requests: 120,
+      inputTokens: 4_800_000,
+      cacheReadTokens: 3_600_000,
+      cacheWriteTokens: 0,
+      outputTokens: 600_000,
+      totalTokens: 5_400_000,
+      costUsd: 9.6
+    }
+  ],
+  byRuntimeKind: [
+    { kind: 'opencode', sessions: 12, requests: 120, totalTokens: 5_400_000, costUsd: 9.6 }
+  ],
+  byRole: []
 };
 
 beforeEach(() => {
+  resetRuntimeHubStoreForTests();
   window.sessionStorage.clear();
-  api.runtimeKindUsage.mockResolvedValue(nativeOnlyUsage);
+  api.getRuntimeAnalytics.mockResolvedValue(nativeOnlyUsage);
   api.createCredential.mockResolvedValue({
     credentialId: 'cred-new',
     alias: 'OpenAI Key',
@@ -216,6 +264,7 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   vi.clearAllMocks();
+  resetRuntimeHubStoreForTests();
 });
 
 describe('RUX-2 pure origin classification, brand grouping & provider credential filtering', () => {
@@ -344,11 +393,41 @@ describe('RUX-2 /runtimes native-only usage, zero raw paths, collapsed diagnosti
     const user = userEvent.setup();
     const onSetPreferred = vi.fn().mockResolvedValue(undefined);
 
+    const boundCfg: RuntimeConfigSummary = {
+      runtimeConfigId: 'cfg-desktop-old',
+      name: 'Desktop Old Config',
+      description: '',
+      runtimeId: opencodeDesktopOld.runtimeId,
+      revision: 1,
+      createdAt: '2026-12-01T00:00:00.000Z',
+      updatedAt: '2026-12-01T00:00:00.000Z',
+      archived: false,
+      authSource: 'native_current',
+      credentialIds: [],
+      missing: [],
+      runnable: true
+    };
+    const boundRole: RoleSummary = {
+      roleId: 'role-desktop-old',
+      name: '桌面版助手',
+      description: '',
+      instructions: '',
+      revision: 1,
+      createdAt: '2026-12-01T00:00:00.000Z',
+      updatedAt: '2026-12-01T00:00:00.000Z',
+      archived: false,
+      runtimeConfigId: boundCfg.runtimeConfigId,
+      resources: [],
+      missing: [],
+      runnable: true
+    };
+
     render(
       <RuntimesPage
         runtimes={[opencodeDesktopOld, opencodeBrewNew]}
         runtimePreferences={{}}
-        configs={[]}
+        configs={[boundCfg]}
+        roles={[boundRole]}
         loading={false}
         error={null}
         onRetry={() => undefined}
@@ -358,24 +437,25 @@ describe('RUX-2 /runtimes native-only usage, zero raw paths, collapsed diagnosti
       />
     );
 
-    // 1 brand row in rail with "2 个版本" badge; zero raw paths in default collapsed DOM
+    // 1 brand row in rail with "2 个版本" badge (older version kept because active role is bound); zero raw paths
     const rail = screen.getByRole('list', { name: '已安装运行时品牌' });
     expect(within(rail).getAllByRole('button')).toHaveLength(1);
     expect(within(rail).getByText('2 个版本')).toBeVisible();
     expect(document.body.textContent).not.toContain('/opt/homebrew/bin/opencode');
     expect(document.body.textContent).not.toContain('/Applications/OpenCode.app');
 
-    // Native-only usage dashboard renders KPIs, chart & model breakdown tagged "本机 CLI" (NOT empty state!)
+    // Open OpenCode brand workspace
+    await user.click(within(rail).getByRole('button', { name: /OpenCode/ }));
+
+    // Native-only usage dashboard renders consistent sessions/requests, CostSplit USD, tokens & model breakdown (NOT empty state!)
     await waitFor(() =>
       expect(within(screen.getByLabelText('关键用量指标')).getByText('5.40M')).toBeVisible()
     );
-    expect(screen.getByText('120 轮')).toBeVisible();
-    expect(screen.getByText(/本机 CLI 120 轮（12 会话）/)).toBeVisible();
+    expect(screen.getByText('12 会话 · 120 次')).toBeVisible();
     expect(screen.getByText('75.0%')).toBeVisible();
-    expect(screen.getByText('仅统计工作台任务')).toBeVisible();
+    expect(within(screen.getByLabelText('关键用量指标')).getByText('$9.60')).toBeVisible();
     expect(screen.queryByText(/暂无用量记录/)).not.toBeInTheDocument();
     expect(screen.getByText('openai / gpt-5.4')).toBeVisible();
-    expect(screen.getByText('本机 CLI')).toBeVisible();
 
     // Switch to non-preferred Desktop App version and set it as preferred
     const switcher = screen.getByRole('group', { name: '同品牌已安装版本切换' });

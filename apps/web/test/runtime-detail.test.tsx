@@ -5,13 +5,14 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/re
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type {
-  RuntimeInstallation,
-  RuntimeUsageSummaryWithRoles
+  RuntimeAnalyticsSummary,
+  RuntimeInstallation
 } from '../src/features/chat/types.js';
+import { resetRuntimeHubStoreForTests } from '../src/features/runtimes/runtimeHubStore.js';
 
 const api = vi.hoisted(() => ({
   getRuntime: vi.fn(),
-  runtimeKindUsage: vi.fn()
+  getRuntimeAnalytics: vi.fn()
 }));
 
 vi.mock('../src/shared/api/client.js', async (importOriginal) => {
@@ -21,7 +22,7 @@ vi.mock('../src/shared/api/client.js', async (importOriginal) => {
     chatApi: {
       ...actual.chatApi,
       getRuntime: api.getRuntime,
-      runtimeKindUsage: api.runtimeKindUsage
+      getRuntimeAnalytics: api.getRuntimeAnalytics
     }
   };
 });
@@ -44,43 +45,59 @@ const runtime: RuntimeInstallation = {
   registeredAt: '2026-11-18T00:00:00.000Z'
 };
 
-const usage: RuntimeUsageSummaryWithRoles = {
-  contractVersion: 'sidera.v1',
-  runtimeId: runtime.runtimeId,
+const usage: RuntimeAnalyticsSummary = {
   kind: runtime.kind,
   days: 30,
-  windowStart: '2026-11-01T00:00:00.000Z',
-  windowEnd: '2026-12-01T00:00:00.000Z',
-  activeExecutions: 0,
+  scope: 'all',
+  providerFilter: null,
+  windowStart: '2026-11-01',
+  windowEnd: '2026-12-01',
+  computedAt: '2026-12-01T00:00:00.000Z',
+  stale: false,
+  refreshing: false,
+  availableProviders: [],
+  scopeTotals: {
+    all: { sessions: 0, requests: 0, totalTokens: 0, costUsd: 0 },
+    sidera: { sessions: 0, requests: 0, totalTokens: 0, costUsd: 0 },
+    local: { sessions: 0, requests: 0, totalTokens: 0, costUsd: 0 }
+  },
   totals: {
-    executions: 0,
+    sessions: 0,
+    requests: 0,
     succeeded: 0,
     failed: 0,
-    interrupted: 0,
     running: 0,
-    successRate: null,
     inputTokens: 0,
-    outputTokens: 0,
-    reasoningTokens: 0,
+    uncachedInputTokens: 0,
     cacheReadTokens: 0,
     cacheWriteTokens: 0,
+    outputTokens: 0,
+    reasoningTokens: 0,
     totalTokens: 0,
-    cacheHitRate: null
+    cacheHitRate: null,
+    costUsd: 0,
+    baseCostUsd: 0,
+    cacheSavingsUsd: 0,
+    pricedRequests: 0,
+    unpricedRequests: 0
   },
-  daily: [],
-  byScope: [],
+  series: [],
   byModel: [],
-  linkedRoles: []
+  byProvider: [],
+  byRuntimeKind: [],
+  byRole: []
 };
 
 beforeEach(() => {
+  resetRuntimeHubStoreForTests();
   api.getRuntime.mockResolvedValue(runtime);
-  api.runtimeKindUsage.mockResolvedValue(usage);
+  api.getRuntimeAnalytics.mockResolvedValue(usage);
 });
 
 afterEach(() => {
   cleanup();
   vi.clearAllMocks();
+  resetRuntimeHubStoreForTests();
 });
 
 describe('runtime detail information boundary', () => {
@@ -102,7 +119,7 @@ describe('runtime detail information boundary', () => {
 
     await waitFor(() => expect(screen.getByText('— / 未报告')).toBeVisible());
     expect(screen.getByText('近 30 天暂无用量记录')).toBeVisible();
-    expect(document.body.textContent).not.toMatch(/\$\d/);
+    expect(screen.getByText('$0.00')).toBeVisible();
 
     // Diagnostics tab renders path and capabilities directly.
     fireEvent.click(screen.getByRole('tab', { name: /诊断与能力/ }));

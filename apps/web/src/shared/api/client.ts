@@ -55,6 +55,9 @@ import type {
   ResourceSummary,
   RoleDraft,
   RoleSummary,
+  RuntimeAnalyticsScope,
+  RuntimeAnalyticsSummary,
+  RuntimeBatchUpdateResult,
   RuntimeConfigDraft,
   RuntimeConfigSummary,
   RuntimeDiscoveryResult,
@@ -1078,6 +1081,43 @@ export const chatApi = {
       { method: 'POST' },
       input?.force === undefined ? {} : { force: input.force }
     ),
+  startBatchRuntimeUpdates: (input?: {
+    readonly runtimeIds?: readonly string[];
+    readonly force?: boolean;
+  }) =>
+    request<RuntimeBatchUpdateResult>(
+      '/api/runtimes/updates/batch',
+      { method: 'POST' },
+      {
+        ...(input?.runtimeIds === undefined ? {} : { runtimeIds: input.runtimeIds }),
+        ...(input?.force === undefined ? {} : { force: input.force })
+      }
+    ),
+  getRuntimeAnalytics: (
+    options?: {
+      readonly days?: RuntimeUsageDays;
+      readonly scope?: RuntimeAnalyticsScope;
+      readonly kind?: 'all' | string;
+      readonly provider?: string | null;
+      readonly refresh?: boolean;
+    },
+    signal?: AbortSignal
+  ) => {
+    const params = new URLSearchParams();
+    params.set('days', String(options?.days ?? 30));
+    params.set('scope', options?.scope ?? 'all');
+    params.set('kind', options?.kind ?? 'all');
+    if (options?.provider !== undefined && options.provider !== null && options.provider.trim() !== '') {
+      params.set('provider', options.provider.trim());
+    }
+    if (options?.refresh === true) {
+      params.set('refresh', '1');
+    }
+    return request<RuntimeAnalyticsSummary>(
+      `/api/runtimes/usage?${params.toString()}`,
+      signal === undefined ? {} : { signal }
+    );
+  },
   discoverRuntimes: () => request<RuntimeDiscoveryResult>('/api/runtime-discovery'),
   registerRuntime: (executablePath: string, kind?: string) =>
     request<RuntimeInstallation>(

@@ -6,19 +6,20 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/re
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type {
-  RuntimeInstallation,
-  RuntimeUsageSummaryWithRoles
+  RuntimeAnalyticsSummary,
+  RuntimeInstallation
 } from '../src/features/chat/types.js';
+import { resetRuntimeHubStoreForTests } from '../src/features/runtimes/runtimeHubStore.js';
 
 const api = vi.hoisted(() => ({
-  runtimeKindUsage: vi.fn()
+  getRuntimeAnalytics: vi.fn()
 }));
 
 vi.mock('../src/shared/api/client.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../src/shared/api/client.js')>();
   return {
     ...actual,
-    chatApi: { ...actual.chatApi, runtimeKindUsage: api.runtimeKindUsage }
+    chatApi: { ...actual.chatApi, getRuntimeAnalytics: api.getRuntimeAnalytics }
   };
 });
 
@@ -35,33 +36,47 @@ const runtime: RuntimeInstallation = {
   registeredAt: '2026-11-18T00:00:00.000Z'
 };
 
-const emptyUsage: RuntimeUsageSummaryWithRoles = {
-  contractVersion: 'sidera.v1',
-  runtimeId: runtime.runtimeId,
-  kind: runtime.kind,
+const emptyUsage: RuntimeAnalyticsSummary = {
+  kind: 'all',
   days: 30,
-  windowStart: '2026-11-01T00:00:00.000Z',
-  windowEnd: '2026-12-01T00:00:00.000Z',
-  activeExecutions: 0,
+  scope: 'all',
+  providerFilter: null,
+  windowStart: '2026-11-01',
+  windowEnd: '2026-12-01',
+  computedAt: '2026-12-01T00:00:00.000Z',
+  stale: false,
+  refreshing: false,
+  availableProviders: [],
+  scopeTotals: {
+    all: { sessions: 0, requests: 0, totalTokens: 0, costUsd: 0 },
+    sidera: { sessions: 0, requests: 0, totalTokens: 0, costUsd: 0 },
+    local: { sessions: 0, requests: 0, totalTokens: 0, costUsd: 0 }
+  },
   totals: {
-    executions: 0,
+    sessions: 0,
+    requests: 0,
     succeeded: 0,
     failed: 0,
-    interrupted: 0,
     running: 0,
-    successRate: null,
     inputTokens: 0,
-    outputTokens: 0,
-    reasoningTokens: 0,
+    uncachedInputTokens: 0,
     cacheReadTokens: 0,
     cacheWriteTokens: 0,
+    outputTokens: 0,
+    reasoningTokens: 0,
     totalTokens: 0,
-    cacheHitRate: null
+    cacheHitRate: null,
+    costUsd: 0,
+    baseCostUsd: 0,
+    cacheSavingsUsd: 0,
+    pricedRequests: 0,
+    unpricedRequests: 0
   },
-  daily: [],
-  byScope: [],
+  series: [],
   byModel: [],
-  linkedRoles: []
+  byProvider: [],
+  byRuntimeKind: [],
+  byRole: []
 };
 
 function renderPage(overrides: Partial<ComponentProps<typeof RuntimesPage>> = {}) {
@@ -81,12 +96,14 @@ function renderPage(overrides: Partial<ComponentProps<typeof RuntimesPage>> = {}
 }
 
 beforeEach(() => {
-  api.runtimeKindUsage.mockResolvedValue(emptyUsage);
+  resetRuntimeHubStoreForTests();
+  api.getRuntimeAnalytics.mockResolvedValue(emptyUsage);
 });
 
 afterEach(() => {
   cleanup();
   vi.clearAllMocks();
+  resetRuntimeHubStoreForTests();
 });
 
 describe('runtimes studio empty state, manual registration and honest zero-usage state', () => {
@@ -131,6 +148,6 @@ describe('runtimes studio empty state, manual registration and honest zero-usage
     expect(screen.queryByText('/usr/local/bin/opencode')).not.toBeInTheDocument();
     await waitFor(() => expect(screen.getByText('— / 未报告')).toBeVisible());
     expect(screen.getByText('近 30 天暂无用量记录')).toBeVisible();
-    expect(document.body.textContent).not.toMatch(/\$\d/);
+    expect(screen.getByText('$0.00')).toBeVisible();
   });
 });

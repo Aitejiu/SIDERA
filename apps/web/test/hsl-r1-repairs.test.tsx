@@ -431,9 +431,10 @@ describe('HSL-R1 runtime status cache', () => {
         onChanged={() => undefined}
       />
     );
+    const rail = screen.getByRole('list', { name: '已安装运行时品牌' });
+    await user.click(within(rail).getByRole('button', { name: /OpenCode/ }));
     await user.click(screen.getByRole('tab', { name: /账号与模型/ }));
     expect(screen.getByRole('heading', { name: '可用模型列表' })).toBeVisible();
-    const rail = screen.getByRole('list', { name: '已安装运行时品牌' });
     await user.click(within(rail).getByRole('button', { name: /Claude Code/ }));
     await waitFor(() =>
       expect(screen.queryByRole('heading', { name: '可用模型列表' })).not.toBeInTheDocument()

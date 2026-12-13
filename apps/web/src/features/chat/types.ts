@@ -1083,10 +1083,181 @@ export interface RuntimeUpdateInfo {
   readonly checkedAt: string;
 }
 
+export type RuntimeUpdateJobStatus = 'queued' | 'running' | 'succeeded' | 'failed';
+
+export interface RuntimeUpdateJobSnapshot {
+  readonly jobId: string;
+  readonly runtimeId: string;
+  readonly kind: string;
+  readonly status: RuntimeUpdateJobStatus;
+  readonly strategy: RuntimeUpdateStrategy;
+  readonly strategyLabel: string;
+  readonly lockKey: string | null;
+  readonly previousVersion: string;
+  readonly targetVersion: string | null;
+  readonly currentVersion: string | null;
+  readonly updatedRuntimeId: string | null;
+  readonly updated: boolean;
+  readonly displayCommand: string | null;
+  readonly outputSummary: string;
+  readonly errorCode: string | null;
+  readonly errorMessage: string | null;
+  readonly preferenceMigrated: boolean;
+  readonly migratedRuntimeConfigIds: readonly string[];
+  readonly queuedAt: string;
+  readonly startedAt: string | null;
+  readonly finishedAt: string | null;
+  readonly durationMs: number | null;
+}
+
 export interface RuntimeUpdatesListResult {
   readonly items: Readonly<Record<string, RuntimeUpdateInfo>>;
+  readonly jobs?: Readonly<Record<string, RuntimeUpdateJobSnapshot>>;
   readonly checkedAt: string;
   readonly cached: boolean;
+}
+
+export interface RuntimeBatchUpdateResult {
+  readonly jobs: readonly RuntimeUpdateJobSnapshot[];
+}
+
+export type RuntimeAnalyticsScope = 'all' | 'sidera' | 'local';
+
+export interface RuntimeAnalyticsScopeCounter {
+  readonly sessions: number;
+  readonly requests: number;
+  readonly totalTokens: number;
+  readonly costUsd: number;
+}
+
+export interface RuntimeAnalyticsProviderOption {
+  readonly providerId: string;
+  readonly requests: number;
+  readonly totalTokens: number;
+  readonly costUsd: number;
+}
+
+export interface RuntimeAnalyticsTotals {
+  readonly sessions: number;
+  readonly requests: number;
+  readonly succeeded: number;
+  readonly failed: number;
+  readonly running: number;
+  readonly inputTokens: number;
+  readonly uncachedInputTokens: number;
+  readonly cacheReadTokens: number;
+  readonly cacheWriteTokens: number;
+  readonly outputTokens: number;
+  readonly reasoningTokens: number;
+  readonly totalTokens: number;
+  readonly cacheHitRate: number | null;
+  readonly costUsd: number;
+  readonly baseCostUsd: number;
+  readonly cacheSavingsUsd: number;
+  readonly pricedRequests: number;
+  readonly unpricedRequests: number;
+}
+
+export interface RuntimeAnalyticsSeriesModelSlice {
+  readonly modelKey: string;
+  readonly providerId: string;
+  readonly modelId: string;
+  readonly requests: number;
+  readonly totalTokens: number;
+  readonly costUsd: number;
+}
+
+export interface RuntimeAnalyticsSeriesBucket {
+  readonly date: string;
+  readonly sessions: number;
+  readonly requests: number;
+  readonly inputTokens: number;
+  readonly cacheReadTokens: number;
+  readonly cacheWriteTokens: number;
+  readonly outputTokens: number;
+  readonly totalTokens: number;
+  readonly costUsd: number;
+  readonly byModel: readonly RuntimeAnalyticsSeriesModelSlice[];
+}
+
+export interface RuntimeAnalyticsModelRow {
+  readonly modelKey: string;
+  readonly providerId: string;
+  readonly modelId: string;
+  readonly runtimeKinds: readonly string[];
+  readonly sessions: number;
+  readonly requests: number;
+  readonly inputTokens: number;
+  readonly cacheReadTokens: number;
+  readonly cacheWriteTokens: number;
+  readonly outputTokens: number;
+  readonly totalTokens: number;
+  readonly costUsd: number;
+  readonly baseCostUsd: number;
+  readonly cacheSavingsUsd: number;
+  readonly priced: boolean;
+}
+
+export interface RuntimeAnalyticsProviderRow {
+  readonly providerId: string;
+  readonly sessions: number;
+  readonly requests: number;
+  readonly inputTokens: number;
+  readonly cacheReadTokens: number;
+  readonly cacheWriteTokens: number;
+  readonly outputTokens: number;
+  readonly totalTokens: number;
+  readonly costUsd: number;
+}
+
+export interface RuntimeAnalyticsKindRow {
+  readonly kind: string;
+  readonly sessions: number;
+  readonly requests: number;
+  readonly totalTokens: number;
+  readonly costUsd: number;
+}
+
+export interface RuntimeAnalyticsRoleRow {
+  readonly roleId: string;
+  readonly name: string;
+  readonly boundToRuntime: boolean;
+  readonly runtimeKind?: string;
+  readonly runtimeId?: string;
+  readonly runtimeVersion?: string;
+  readonly authSource?: 'native_current' | 'workbench_credential';
+  readonly model?: ModelSelection;
+  readonly sessions: number;
+  readonly requests: number;
+  readonly activeExecutions: number;
+  readonly totalTokens: number;
+  readonly costUsd: number;
+  readonly tokenShare: number | null;
+  readonly lastUsedAt?: string;
+}
+
+export interface RuntimeAnalyticsSummary {
+  readonly kind: 'all' | string;
+  readonly days: RuntimeUsageDays;
+  readonly scope: RuntimeAnalyticsScope;
+  readonly providerFilter: string | null;
+  readonly windowStart: string;
+  readonly windowEnd: string;
+  readonly computedAt: string;
+  readonly stale: boolean;
+  readonly refreshing: boolean;
+  readonly availableProviders: readonly RuntimeAnalyticsProviderOption[];
+  readonly scopeTotals: {
+    readonly all: RuntimeAnalyticsScopeCounter;
+    readonly sidera: RuntimeAnalyticsScopeCounter;
+    readonly local: RuntimeAnalyticsScopeCounter;
+  };
+  readonly totals: RuntimeAnalyticsTotals;
+  readonly series: readonly RuntimeAnalyticsSeriesBucket[];
+  readonly byModel: readonly RuntimeAnalyticsModelRow[];
+  readonly byProvider: readonly RuntimeAnalyticsProviderRow[];
+  readonly byRuntimeKind: readonly RuntimeAnalyticsKindRow[];
+  readonly byRole: readonly RuntimeAnalyticsRoleRow[];
 }
 
 export interface RuntimeUpdateExecutionResult {

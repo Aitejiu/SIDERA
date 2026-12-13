@@ -1,12 +1,12 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import {
   AlertCircle,
   ArrowUpCircle,
   Check,
   ChevronDown,
   ChevronUp,
+  Clock,
   Copy,
-  ExternalLink,
   KeyRound,
   Loader2,
   Plus,
@@ -39,6 +39,13 @@ import {
   runtimeDisplayName
 } from './runtimeCatalog.js';
 import { RuntimeUsageDashboard } from './RuntimeUsageDashboard.js';
+import {
+  dismissRuntimeUpdateError,
+  dismissRuntimeUpdateReceipt,
+  getRuntimeHubSnapshot,
+  runSingleRuntimeUpdate,
+  subscribeRuntimeHub
+} from './runtimeHubStore.js';
 
 type RuntimeWorkspaceTab = 'usage' | 'models' | 'diagnostics';
 
@@ -223,6 +230,7 @@ export function RuntimeWorkspacePane({
   onUpdateCompleted,
   refreshing = false
 }: RuntimeWorkspacePaneProps) {
+  const hub = useSyncExternalStore(subscribeRuntimeHub, getRuntimeHubSnapshot);
   const [authStatus, setAuthStatus] = useState<RuntimeNativeStatus | null>(cachedStatus ?? null);
   const [authLoading, setAuthLoading] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
@@ -234,23 +242,17 @@ export function RuntimeWorkspacePane({
   const [pathCopied, setPathCopied] = useState(false);
   const [activeTab, setActiveTab] = useState<RuntimeWorkspaceTab>('usage');
   const [modelQuery, setModelQuery] = useState('');
-  const [updatingRuntimeId, setUpdatingRuntimeId] = useState<string | null>(null);
-  const [updateResult, setUpdateResult] = useState<RuntimeUpdateExecutionResult | null>(
+  const [localUpdateResult, setLocalUpdateResult] = useState<RuntimeUpdateExecutionResult | null>(
     initialUpdateResult
   );
-  const [updateError, setUpdateError] = useState<{
-    readonly message: string;
-    readonly displayCommand: string | null;
-  } | null>(null);
   const [updateLogsOpen, setUpdateLogsOpen] = useState(false);
   const [updateCommandCopied, setUpdateCommandCopied] = useState(false);
   const authRequestSeq = useRef(0);
   const loginActionSeq = useRef(0);
   const loginNoticeSeq = useRef(0);
   const preferSeq = useRef(0);
-  const updateSeqRef = useRef(0);
-  const updateResultRef = useRef(updateResult);
-  updateResultRef.current = updateResult;
+  const localUpdateResultRef = useRef(localUpdateResult);
+  localUpdateResultRef.current = localUpdateResult;
   const activeRuntimeIdRef = useRef(runtime.runtimeId);
   const cachedStatusRef = useRef(cachedStatus);
   cachedStatusRef.current = cachedStatus;
@@ -266,7 +268,6 @@ export function RuntimeWorkspacePane({
       loginActionSeq.current += 1;
       loginNoticeSeq.current += 1;
       preferSeq.current += 1;
-      updateSeqRef.current += 1;
     };
   }, []);
 
@@ -286,14 +287,13 @@ export function RuntimeWorkspacePane({
     setActiveTab('usage');
     setModelQuery('');
     const keepsResult =
-      updateResultRef.current !== null &&
-      (updateResultRef.current.updatedRuntimeId === runtime.runtimeId ||
-        updateResultRef.current.runtimeId === runtime.runtimeId);
+      localUpdateResultRef.current !== null &&
+      (localUpdateResultRef.current.updatedRuntimeId === runtime.runtimeId ||
+        localUpdateResultRef.current.runtimeId === runtime.runtimeId);
     if (!keepsResult) {
-      setUpdateResult(null);
+      setLocalUpdateResult(null);
       setUpdateLogsOpen(false);
     }
-    setUpdateError(null);
     setUpdateCommandCopied(false);
   }, [runtime.runtimeId]);
 
@@ -431,45 +431,74 @@ export function RuntimeWorkspacePane({
     }
   };
 
-  const effectiveUpdateInfo = updateInfo ?? null;
-  const isUpdatingCurrent = updatingRuntimeId === runtime.runtimeId;
+  const effectiveUpdateInfo = updateInfo ?? hub.updatesById[runtime.runtimeId] ?? null;
+  const activeJob = useMemo(() => {
+    const direct = hub.jobsByRuntimeId[runtime.runtimeId];
+    if (direct !== undefined) return direct;
+    for (const job of Object.values(hub.jobsByRuntimeId)) {
+      if (job.updatedRuntimeId === runtime.runtimeId) return job;
+    }
+    return null;
+  }, [hub.jobsByRuntimeId, runtime.runtimeId]);
+
+  const isRunningCurrent =
+    hub.inFlightSingleIds.has(runtime.runtimeId) || activeJob?.status === 'running';
+  const isQueuedCurrent = !isRunningCurrent && activeJob?.status === 'queued';
+  const isBusyCurrent = isRunningCurrent || isQueuedCurrent;
+
+  const storeResult = hub.resultsByRuntimeId[runtime.runtimeId] ?? null;
+  const displayedUpdateReceipt = useMemo(() => {
+    const base = localUpdateResult ?? storeResult;
+    if (base !== null) {
+      return {
+        updated: base.updated,
+        previousVersion: base.previousVersion,
+        currentVersion: base.currentVersion,
+        preferenceMigrated: base.preferenceMigrated,
+        migratedRuntimeConfigIds: base.migratedRuntimeConfigIds,
+        outputSummary: base.outputSummary
+      };
+    }
+    if (activeJob?.status === 'succeeded' && activeJob.currentVersion !== null) {
+      return {
+        updated: activeJob.updated,
+        previousVersion: activeJob.previousVersion,
+        currentVersion: activeJob.currentVersion,
+        preferenceMigrated: activeJob.preferenceMigrated,
+        migratedRuntimeConfigIds: activeJob.migratedRuntimeConfigIds,
+        outputSummary: activeJob.outputSummary
+      };
+    }
+    return null;
+  }, [activeJob, localUpdateResult, storeResult]);
+
+  const displayedUpdateError = useMemo(() => {
+    const storedErr = hub.errorsByRuntimeId[runtime.runtimeId];
+    if (storedErr !== undefined) return storedErr;
+    if (activeJob?.status === 'failed' && activeJob.errorMessage !== null) {
+      return {
+        message: activeJob.errorMessage,
+        displayCommand: activeJob.displayCommand ?? effectiveUpdateInfo?.displayCommand ?? null
+      };
+    }
+    return null;
+  }, [activeJob, effectiveUpdateInfo?.displayCommand, hub.errorsByRuntimeId, runtime.runtimeId]);
 
   const handleApplyUpdate = async () => {
-    if (updatingRuntimeId !== null || !effectiveUpdateInfo?.canOneClickUpdate) return;
-    const targetRuntimeId = runtime.runtimeId;
-    const fallbackDisplayCommand = effectiveUpdateInfo.displayCommand;
-    const seq = ++updateSeqRef.current;
-    setUpdatingRuntimeId(targetRuntimeId);
-    setUpdateError(null);
+    if (isBusyCurrent || !effectiveUpdateInfo?.canOneClickUpdate) return;
     setUpdateCommandCopied(false);
-    try {
-      const result = await chatApi.applyRuntimeUpdate(targetRuntimeId);
-      if (
-        mountedRef.current &&
-        seq === updateSeqRef.current &&
-        (activeRuntimeIdRef.current === targetRuntimeId ||
-          activeRuntimeIdRef.current === result.updatedRuntimeId)
-      ) {
-        setUpdateResult(result);
-        setUpdateLogsOpen(false);
-      }
-      onUpdateCompleted?.(result);
-    } catch (err) {
-      if (
-        !mountedRef.current ||
-        activeRuntimeIdRef.current !== targetRuntimeId ||
-        seq !== updateSeqRef.current
-      ) {
-        return;
-      }
-      setUpdateError({
-        message: err instanceof Error ? err.message : String(err),
-        displayCommand: fallbackDisplayCommand
-      });
-    } finally {
-      if (mountedRef.current && seq === updateSeqRef.current) {
-        setUpdatingRuntimeId(null);
-      }
+    dismissRuntimeUpdateError(runtime.runtimeId);
+    const result = await runSingleRuntimeUpdate(runtime, effectiveUpdateInfo, {
+      ...(onUpdateCompleted === undefined ? {} : { onCompleted: onUpdateCompleted })
+    });
+    if (
+      result !== null &&
+      mountedRef.current &&
+      (activeRuntimeIdRef.current === runtime.runtimeId ||
+        activeRuntimeIdRef.current === result.updatedRuntimeId)
+    ) {
+      setLocalUpdateResult(result);
+      setUpdateLogsOpen(false);
     }
   };
 
@@ -642,31 +671,46 @@ export function RuntimeWorkspacePane({
                   type="button"
                   className="primary-button"
                   onClick={() => void handleApplyUpdate()}
-                  disabled={isUpdatingCurrent || updatingRuntimeId !== null}
+                  disabled={isBusyCurrent}
                 >
-                  {isUpdatingCurrent ? (
+                  {isRunningCurrent ? (
                     <Loader2 size={14} className="spin" aria-hidden="true" />
+                  ) : isQueuedCurrent ? (
+                    <Clock size={14} aria-hidden="true" />
                   ) : (
                     <ArrowUpCircle size={14} aria-hidden="true" />
                   )}
-                  {isUpdatingCurrent
-                    ? '正在更新…'
-                    : `一键更新至 v${formatBareVersion(effectiveUpdateInfo!.latestVersion!)}`}
+                  {isQueuedCurrent
+                    ? '排队中…'
+                    : isRunningCurrent
+                      ? '正在更新…'
+                      : `一键更新至 v${formatBareVersion(effectiveUpdateInfo!.latestVersion!)}`}
                 </button>
               ) : showSelfManagedCheck ? (
                 <button
                   type="button"
                   className="quiet-button"
                   onClick={() => void handleApplyUpdate()}
-                  disabled={isUpdatingCurrent || updatingRuntimeId !== null}
+                  disabled={isBusyCurrent}
                   title={effectiveUpdateInfo?.reason ?? '运行官方自更新命令'}
                 >
-                  {isUpdatingCurrent ? (
+                  {isRunningCurrent ? (
                     <Loader2 size={13} className="spin" aria-hidden="true" />
+                  ) : isQueuedCurrent ? (
+                    <Clock size={13} aria-hidden="true" />
                   ) : (
                     <ArrowUpCircle size={13} aria-hidden="true" />
                   )}
-                  {isUpdatingCurrent ? '正在更新…' : '自检更新'}
+                  {isQueuedCurrent ? '排队中…' : isRunningCurrent ? '正在更新…' : '自检更新'}
+                </button>
+              ) : isBusyCurrent ? (
+                <button type="button" className="primary-button" disabled>
+                  {isRunningCurrent ? (
+                    <Loader2 size={14} className="spin" aria-hidden="true" />
+                  ) : (
+                    <Clock size={14} aria-hidden="true" />
+                  )}
+                  {isQueuedCurrent ? '排队中…' : '正在更新…'}
                 </button>
               ) : null}
               {sameKindRuntimes.length > 1 && !isPreferred && onSetPreferredRuntime ? (
@@ -720,7 +764,9 @@ export function RuntimeWorkspacePane({
                 const candidateUpdate =
                   candidate.runtimeId === runtime.runtimeId
                     ? effectiveUpdateInfo
-                    : updateInfosById?.[candidate.runtimeId];
+                    : (updateInfosById?.[candidate.runtimeId] ??
+                      hub.updatesById[candidate.runtimeId]);
+                const candidateJob = hub.jobsByRuntimeId[candidate.runtimeId];
                 const hasCandidateUpdate =
                   candidateUpdate?.updateAvailable === true &&
                   candidateUpdate.latestVersion !== null;
@@ -743,7 +789,11 @@ export function RuntimeWorkspacePane({
                     }`}
                   >
                     <span>{pillText}</span>
-                    {hasCandidateUpdate ? (
+                    {candidateJob?.status === 'running' ? (
+                      <span className="runtime-multi-pill__update">更新中</span>
+                    ) : candidateJob?.status === 'queued' ? (
+                      <span className="runtime-multi-pill__update">排队中</span>
+                    ) : hasCandidateUpdate ? (
                       <span className="runtime-multi-pill__update tabular-nums">
                         ↑ v{formatBareVersion(candidateUpdate!.latestVersion!)}
                       </span>
@@ -754,17 +804,40 @@ export function RuntimeWorkspacePane({
             </div>
           ) : null}
 
-          {updateResult ? (
+          {isBusyCurrent ? (
+            <div className="runtime-update-notice runtime-update-notice--info" role="status">
+              <div className="runtime-update-notice__row">
+                <span className="runtime-update-notice__message">
+                  {isRunningCurrent ? (
+                    <Loader2 size={14} className="spin" aria-hidden="true" />
+                  ) : (
+                    <Clock size={14} aria-hidden="true" />
+                  )}
+                  <span>
+                    {isQueuedCurrent
+                      ? `排队中：等待同源包管理器（${activeJob?.strategyLabel ?? '更新队列'}）前序任务完成后自动升级。`
+                      : `正在后台更新 ${displayName}${
+                          activeJob?.targetVersion
+                            ? ` 至 v${formatBareVersion(activeJob.targetVersion)}`
+                            : ''
+                        }… 切换页面不会中断升级进度。`}
+                  </span>
+                </span>
+              </div>
+            </div>
+          ) : null}
+
+          {displayedUpdateReceipt && !isBusyCurrent ? (
             <div className="runtime-update-notice runtime-update-notice--success" role="status">
               <div className="runtime-update-notice__row">
                 <span className="runtime-update-notice__message">
                   <Check size={14} aria-hidden="true" />
                   <span>
-                    {updateResult.updated
-                      ? `已从 ${formatRuntimeVersion(updateResult.previousVersion)} 更新至 ${formatRuntimeVersion(updateResult.currentVersion)}`
-                      : `已完成检查，当前版本为 ${formatRuntimeVersion(updateResult.currentVersion)}`}
-                    {updateResult.preferenceMigrated ||
-                    updateResult.migratedRuntimeConfigIds.length > 0
+                    {displayedUpdateReceipt.updated
+                      ? `已从 ${formatRuntimeVersion(displayedUpdateReceipt.previousVersion)} 更新至 ${formatRuntimeVersion(displayedUpdateReceipt.currentVersion)}`
+                      : `已完成检查，当前版本为 ${formatRuntimeVersion(displayedUpdateReceipt.currentVersion)}`}
+                    {displayedUpdateReceipt.preferenceMigrated ||
+                    displayedUpdateReceipt.migratedRuntimeConfigIds.length > 0
                       ? ' · 已自动同步首选与关联智能体配置'
                       : ''}
                   </span>
@@ -788,8 +861,9 @@ export function RuntimeWorkspacePane({
                     className="icon-button"
                     aria-label="关闭更新回执"
                     onClick={() => {
-                      setUpdateResult(null);
+                      setLocalUpdateResult(null);
                       setUpdateLogsOpen(false);
+                      dismissRuntimeUpdateReceipt(runtime.runtimeId);
                     }}
                   >
                     <X size={13} aria-hidden="true" />
@@ -798,25 +872,25 @@ export function RuntimeWorkspacePane({
               </div>
               {updateLogsOpen ? (
                 <pre className="runtime-update-log__pre">
-                  <code>{updateResult.outputSummary || '（无输出摘要）'}</code>
+                  <code>{displayedUpdateReceipt.outputSummary || '（无输出摘要）'}</code>
                 </pre>
               ) : null}
             </div>
           ) : null}
 
-          {updateError ? (
+          {displayedUpdateError && !isBusyCurrent ? (
             <div className="runtime-update-notice runtime-update-notice--error" role="alert">
               <div className="runtime-update-notice__row">
                 <span className="runtime-update-notice__message">
                   <AlertCircle size={14} aria-hidden="true" />
-                  <span>{updateError.message}</span>
+                  <span>{displayedUpdateError.message}</span>
                 </span>
                 <span className="runtime-update-notice__actions">
-                  {updateError.displayCommand ? (
+                  {displayedUpdateError.displayCommand ? (
                     <button
                       type="button"
                       className="quiet-button"
-                      onClick={() => void copyUpdateCommand(updateError.displayCommand!)}
+                      onClick={() => void copyUpdateCommand(displayedUpdateError.displayCommand!)}
                     >
                       <Copy size={12} aria-hidden="true" />
                       {updateCommandCopied ? '已复制命令' : '复制终端命令'}
@@ -825,7 +899,7 @@ export function RuntimeWorkspacePane({
                   <button
                     type="button"
                     className="quiet-button"
-                    disabled={isUpdatingCurrent || updatingRuntimeId !== null}
+                    disabled={isBusyCurrent}
                     onClick={() => void handleApplyUpdate()}
                   >
                     <RefreshCw size={12} aria-hidden="true" />

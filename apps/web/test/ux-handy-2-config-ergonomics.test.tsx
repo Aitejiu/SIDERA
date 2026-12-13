@@ -25,7 +25,7 @@ const api = vi.hoisted(() => ({
   deleteMemoryItem: vi.fn(),
   listMemoryConnections: vi.fn(),
   createMemoryConnection: vi.fn(),
-  runtimeKindUsage: vi.fn()
+  getRuntimeAnalytics: vi.fn()
 }));
 
 vi.mock('../src/shared/api/client.js', async (importOriginal) => {
@@ -135,33 +135,47 @@ beforeEach(() => {
   api.deleteMemoryItem.mockResolvedValue(EMPTY_ITEMS);
   api.listMemoryConnections.mockResolvedValue([]);
   api.createMemoryConnection.mockResolvedValue({ ...CONNECTION, status: 'incomplete' });
-  api.runtimeKindUsage.mockResolvedValue({
-    contractVersion: 'sidera.v1',
-    runtimeId: '44444444-4444-4444-8444-444444444444',
+  api.getRuntimeAnalytics.mockResolvedValue({
     kind: 'opencode',
     days: 30,
-    windowStart: '2026-11-10T00:00:00.000Z',
-    windowEnd: '2026-12-10T00:00:00.000Z',
-    activeExecutions: 0,
+    scope: 'all',
+    providerFilter: null,
+    windowStart: '2026-11-10',
+    windowEnd: '2026-12-10',
+    computedAt: '2026-12-10T00:00:00.000Z',
+    stale: false,
+    refreshing: false,
+    availableProviders: [],
+    scopeTotals: {
+      all: { sessions: 0, requests: 0, totalTokens: 0, costUsd: 0 },
+      sidera: { sessions: 0, requests: 0, totalTokens: 0, costUsd: 0 },
+      local: { sessions: 0, requests: 0, totalTokens: 0, costUsd: 0 }
+    },
     totals: {
-      executions: 0,
+      sessions: 0,
+      requests: 0,
       succeeded: 0,
       failed: 0,
-      interrupted: 0,
       running: 0,
-      successRate: null,
       inputTokens: 0,
-      outputTokens: 0,
-      reasoningTokens: 0,
+      uncachedInputTokens: 0,
       cacheReadTokens: 0,
       cacheWriteTokens: 0,
+      outputTokens: 0,
+      reasoningTokens: 0,
       totalTokens: 0,
-      cacheHitRate: null
+      cacheHitRate: null,
+      costUsd: 0,
+      baseCostUsd: 0,
+      cacheSavingsUsd: 0,
+      pricedRequests: 0,
+      unpricedRequests: 0
     },
-    daily: [],
-    byScope: [],
+    series: [],
     byModel: [],
-    linkedRoles: []
+    byProvider: [],
+    byRuntimeKind: [],
+    byRole: []
   });
 });
 

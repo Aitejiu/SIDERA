@@ -12,14 +12,14 @@ import type {
   ExecutionSnapshot,
   ResourceSummary,
   RoleSummary,
+  RuntimeAnalyticsSummary,
   RuntimeConfigSummary,
   RuntimeInstallation,
-  RuntimeNativeStatus,
-  RuntimeUsageSummaryWithRoles
+  RuntimeNativeStatus
 } from '../src/features/chat/types.js';
 
 const api = vi.hoisted(() => ({
-  runtimeKindUsage: vi.fn(),
+  getRuntimeAnalytics: vi.fn(),
   nativeStatus: vi.fn(),
   openRuntimeLogin: vi.fn(),
   getChat: vi.fn(),
@@ -42,7 +42,7 @@ vi.mock('../src/shared/api/client.js', async (importOriginal) => {
     ...actual,
     chatApi: {
       ...actual.chatApi,
-      runtimeKindUsage: api.runtimeKindUsage,
+      getRuntimeAnalytics: api.getRuntimeAnalytics,
       nativeStatus: api.nativeStatus,
       openRuntimeLogin: api.openRuntimeLogin,
       getChat: api.getChat,
@@ -188,63 +188,107 @@ const role: RoleSummary = {
   model: { providerId: 'opencode-go', modelId: 'model-1' }
 };
 
-const usage: RuntimeUsageSummaryWithRoles = {
-  contractVersion: 'sidera.v1',
-  runtimeId,
+const usage: RuntimeAnalyticsSummary = {
   kind: 'opencode',
   days: 30,
-  windowStart: '2026-11-07T00:00:00.000Z',
-  windowEnd: '2026-12-07T00:00:00.000Z',
-  activeExecutions: 1,
+  scope: 'all',
+  providerFilter: null,
+  windowStart: '2026-11-07',
+  windowEnd: '2026-12-07',
+  computedAt: '2026-12-07T00:00:00.000Z',
+  stale: false,
+  refreshing: false,
+  availableProviders: [
+    { providerId: 'opencode-go', requests: 12, totalTokens: 42000, costUsd: 0 }
+  ],
+  scopeTotals: {
+    all: { sessions: 3, requests: 12, totalTokens: 42000, costUsd: 0 },
+    sidera: { sessions: 3, requests: 12, totalTokens: 42000, costUsd: 0 },
+    local: { sessions: 0, requests: 0, totalTokens: 0, costUsd: 0 }
+  },
   totals: {
-    executions: 12,
+    sessions: 3,
+    requests: 12,
     succeeded: 11,
     failed: 1,
-    interrupted: 0,
     running: 0,
-    successRate: 0.916,
     inputTokens: 30000,
-    outputTokens: 12000,
-    reasoningTokens: 0,
+    uncachedInputTokens: 22500,
     cacheReadTokens: 7500,
     cacheWriteTokens: 0,
+    outputTokens: 12000,
+    reasoningTokens: 0,
     totalTokens: 42000,
-    cacheHitRate: 0.2
+    cacheHitRate: 0.2,
+    costUsd: 0,
+    baseCostUsd: 0,
+    cacheSavingsUsd: 0,
+    pricedRequests: 0,
+    unpricedRequests: 12
   },
-  daily: [
+  series: [
     {
       date: '2026-12-06',
-      executions: 12,
-      succeeded: 11,
-      failed: 1,
-      interrupted: 0,
+      sessions: 3,
+      requests: 12,
       inputTokens: 30000,
-      outputTokens: 12000,
-      reasoningTokens: 0,
       cacheReadTokens: 7500,
       cacheWriteTokens: 0,
-      totalTokens: 42000
+      outputTokens: 12000,
+      totalTokens: 42000,
+      costUsd: 0,
+      byModel: [
+        {
+          modelKey: 'opencode-go/model-1',
+          providerId: 'opencode-go',
+          modelId: 'model-1',
+          requests: 12,
+          totalTokens: 42000,
+          costUsd: 0
+        }
+      ]
     }
   ],
-  byScope: [],
   byModel: [
     {
+      modelKey: 'opencode-go/model-1',
       providerId: 'opencode-go',
       modelId: 'model-1',
-      executions: 12,
+      runtimeKinds: ['opencode'],
+      sessions: 3,
+      requests: 12,
       inputTokens: 30000,
-      outputTokens: 12000,
-      reasoningTokens: 0,
       cacheReadTokens: 7500,
       cacheWriteTokens: 0,
-      totalTokens: 42000
+      outputTokens: 12000,
+      totalTokens: 42000,
+      costUsd: 0,
+      baseCostUsd: 0,
+      cacheSavingsUsd: 0,
+      priced: false
     }
   ],
-  linkedRoles: []
+  byProvider: [
+    {
+      providerId: 'opencode-go',
+      sessions: 3,
+      requests: 12,
+      inputTokens: 30000,
+      cacheReadTokens: 7500,
+      cacheWriteTokens: 0,
+      outputTokens: 12000,
+      totalTokens: 42000,
+      costUsd: 0
+    }
+  ],
+  byRuntimeKind: [
+    { kind: 'opencode', sessions: 3, requests: 12, totalTokens: 42000, costUsd: 0 }
+  ],
+  byRole: []
 };
 
 beforeEach(() => {
-  api.runtimeKindUsage.mockResolvedValue(usage);
+  api.getRuntimeAnalytics.mockResolvedValue(usage);
   api.nativeStatus.mockResolvedValue(nativeStatus);
   api.openRuntimeLogin.mockResolvedValue({ status: 'opened' });
   api.getChat.mockResolvedValue({
