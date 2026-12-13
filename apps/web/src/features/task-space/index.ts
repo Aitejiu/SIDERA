@@ -23,4 +23,30 @@ export type {
   ShareConversationModalProps,
   ShareConversationTriggerProps
 } from './ShareConversationModal.js';
+export {
+  ConversationShareMessageBlock,
+  ShareBlockReaderDrawer,
+  StagedShareDraftSlot
+} from './ConversationShareCard.js';
+export type {
+  ConversationShareMessageBlockProps,
+  ShareBlockReaderDrawerProps,
+  StagedShareDraftSlotProps
+} from './ConversationShareCard.js';
+export {
+  buildFallbackEnvelopeFromShare,
+  clearStagedShareDraft,
+  composeStagedShareOutgoingText,
+  extractSharePreviewLines,
+  getStagedShareDraft,
+  parseConversationShareMessage,
+  resetStagedShareDraftsForTests,
+  setStagedShareDraft,
+  subscribeStagedShareDrafts,
+  useStagedShareDraft
+} from './shareEnvelope.js';
+export type {
+  ParsedConversationShareBlock,
+  StagedShareDraft
+} from './shareEnvelope.js';
 export * from './types.js';

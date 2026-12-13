@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
 
-import { cleanup, render, screen, waitFor } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -343,20 +343,20 @@ describe('role directory interactions', () => {
     expect(screen.getByRole('heading', { name: '智能体', level: 1 })).toBeVisible();
   });
 
-  it('offers an accessible row menu and returns focus on Escape', async () => {
+  it('offers an accessible row context menu and returns focus on Escape', async () => {
     const user = userEvent.setup();
     const onOpenRole = renderPage();
-    const trigger = await screen.findByRole('button', { name: '更多操作 目录角色' });
-    await user.click(trigger);
-    expect(screen.getByRole('menu', { name: '目录角色 操作' })).toBeVisible();
-    expect(screen.getByRole('menuitem', { name: '设置' })).toBeVisible();
+    const row = await screen.findByRole('row', { name: '打开 目录角色' });
+    fireEvent.contextMenu(row, { clientX: 200, clientY: 160 });
+    expect(screen.getByRole('menu', { name: '目录角色 的智能体操作' })).toBeVisible();
+    expect(screen.getByRole('menuitem', { name: '编辑配置' })).toBeVisible();
     expect(screen.getByRole('menuitem', { name: '复制智能体' })).toBeVisible();
     expect(screen.getByRole('menuitem', { name: '归档' })).toBeVisible();
     await user.keyboard('{Escape}');
-    await waitFor(() => expect(trigger).toHaveFocus());
+    await waitFor(() => expect(row).toHaveFocus());
     expect(screen.queryByRole('menu')).not.toBeInTheDocument();
-    await user.click(trigger);
-    await user.click(screen.getByRole('menuitem', { name: '设置' }));
+    fireEvent.contextMenu(row, { clientX: 200, clientY: 160 });
+    await user.click(screen.getByRole('menuitem', { name: '编辑配置' }));
     expect(onOpenRole).toHaveBeenCalledWith(role.roleId);
   });
 });

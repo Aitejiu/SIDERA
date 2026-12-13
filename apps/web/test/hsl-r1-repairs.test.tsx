@@ -276,7 +276,7 @@ describe('HSL-R1 archive safety and readable missing labels', () => {
         onChanged={onChanged}
       />
     );
-    await user.click(screen.getByRole('button', { name: '更多操作 归档技能' }));
+    fireEvent.contextMenu(screen.getByRole('listitem', { name: '打开 归档技能' }));
     await user.click(screen.getByRole('menuitem', { name: '归档' }));
     await waitFor(() => expect(api.archiveResource).toHaveBeenCalledWith(skillId, 1));
     await waitFor(() =>

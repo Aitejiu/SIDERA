@@ -1,12 +1,14 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
+  Archive,
   ArrowRightLeft,
   BookOpen,
   Check,
   CheckCircle2,
   CircleDot,
   ExternalLink,
+  FileText,
   GitBranch,
   Info,
   Kanban,
@@ -28,6 +30,12 @@ import { Dialog } from '../../shared/ui/Dialog.js';
 import { isComposingKey } from '../../shared/ui/imeGuard.js';
 import { isTopOverlay, pushOverlay, removeOverlay } from '../../shared/ui/overlayStack.js';
 import { StudioSelect, type StudioSelectOption } from '../../shared/ui/StudioSelect.js';
+import {
+  StudioContextMenu,
+  useContextMenuTrigger,
+  type StudioContextMenuAnchor,
+  type StudioContextMenuItem
+} from '../../shared/ui/StudioContextMenu.js';
 import {
   TaskSpaceApiError,
   notifyTaskSpaceUpdated,
@@ -105,6 +113,17 @@ export function ProjectTaskSpacePage({
     readonly initialSection: 'details' | 'handoff';
     readonly trigger: HTMLElement | null;
   } | null>(null);
+  const [taskContextMenu, setTaskContextMenu] = useState<{
+    readonly task: TaskItemView;
+    readonly anchor: StudioContextMenuAnchor;
+  } | null>(null);
+  const openTaskContextMenu = useCallback(
+    (task: TaskItemView, anchor: StudioContextMenuAnchor) => {
+      setTaskContextMenu({ task, anchor });
+    },
+    []
+  );
+  const bindTaskContextMenu = useContextMenuTrigger(openTaskContextMenu);
 
   // Action feedback
   const [actionBusyTaskId, setActionBusyTaskId] = useState<string | null>(null);
@@ -414,7 +433,10 @@ export function ProjectTaskSpacePage({
     }
   };
 
-  const handleQuickStatusChange = async (task: TaskItemView, nextStatus: 'done' | 'in_progress') => {
+  const handleQuickStatusChange = async (
+    task: TaskItemView,
+    nextStatus: 'backlog' | 'done' | 'in_progress'
+  ) => {
     if (actionBusyTaskId !== null) return;
     setActionBusyTaskId(task.taskId);
     setPageNotice(null);
@@ -429,6 +451,26 @@ export function ProjectTaskSpacePage({
       setPageNotice({
         kind: 'error',
         text: `更新状态失败：${err instanceof Error ? err.message : String(err)}`
+      });
+    } finally {
+      setActionBusyTaskId(null);
+    }
+  };
+
+  const handleArchiveTask = async (task: TaskItemView) => {
+    if (actionBusyTaskId !== null) return;
+    setActionBusyTaskId(task.taskId);
+    setPageNotice(null);
+    try {
+      await taskSpaceApi.updateTask(task.taskId, {
+        archived: true,
+        expectedRevision: task.revision
+      });
+      await afterMutation(task.taskId);
+    } catch (err) {
+      setPageNotice({
+        kind: 'error',
+        text: `归档任务失败：${err instanceof Error ? err.message : String(err)}`
       });
     } finally {
       setActionBusyTaskId(null);
@@ -492,7 +534,12 @@ export function ProjectTaskSpacePage({
     const canOpenChat = task.activeChatId !== null && !task.sessionDetached;
 
     return (
-      <article key={task.taskId} className="ts-card" data-task-id={task.taskId}>
+      <article
+        key={task.taskId}
+        className="ts-card"
+        data-task-id={task.taskId}
+        {...bindTaskContextMenu(task)}
+      >
         <div className="ts-card__top">
           <span className={`ts-badge ts-badge--${task.category}`}>
             {TASK_CATEGORY_LABELS[task.category]}
@@ -645,7 +692,12 @@ export function ProjectTaskSpacePage({
           const owner = task.ownerRoleId !== null ? roleById.get(task.ownerRoleId) : undefined;
           const canOpenChat = task.activeChatId !== null && !task.sessionDetached;
           return (
-            <div key={task.taskId} className="ts-list-row" data-task-id={task.taskId}>
+            <div
+              key={task.taskId}
+              className="ts-list-row"
+              data-task-id={task.taskId}
+              {...bindTaskContextMenu(task)}
+            >
               <div className="ts-list-row__main">
                 <span className={`ts-badge ts-badge--${task.category}`}>
                   {TASK_CATEGORY_LABELS[task.category]}
@@ -840,6 +892,7 @@ export function ProjectTaskSpacePage({
                           key={task.taskId}
                           className="ts-needs-me-card"
                           data-needs-me-task-id={task.taskId}
+                          {...bindTaskContextMenu(task)}
                         >
                           <div className="ts-needs-me-card__top">
                             <div className="ts-needs-me-card__meta">
@@ -1473,6 +1526,79 @@ export function ProjectTaskSpacePage({
           </div>
         </Dialog>
       ) : null}
+
+      <StudioContextMenu
+        open={taskContextMenu !== null}
+        anchor={taskContextMenu?.anchor ?? null}
+        ariaLabel={
+          taskContextMenu !== null ? `${taskContextMenu.task.title} 的任务操作` : '任务操作'
+        }
+        items={
+          taskContextMenu === null
+            ? []
+            : (() => {
+                const task = taskContextMenu.task;
+                const busy = actionBusyTaskId === task.taskId;
+                const canOpenChat = task.activeChatId !== null && !task.sessionDetached;
+                const triggerEl = taskContextMenu.anchor.returnFocusEl ?? null;
+                const items: StudioContextMenuItem[] = [];
+                if (canOpenChat && onOpenChat !== undefined) {
+                  items.push({
+                    key: 'open-task-chat',
+                    label: '打开关联对话',
+                    icon: <ExternalLink size={13} />,
+                    onSelect: () => onOpenChat(task.activeChatId!)
+                  });
+                }
+                items.push({
+                  key: 'open-task-details',
+                  label: '查看任务详情',
+                  icon: <FileText size={13} />,
+                  onSelect: () => openDrawer(task.taskId, 'details', triggerEl)
+                });
+                items.push({
+                  key: 'handoff-task',
+                  label: '转交其他角色…',
+                  icon: <ArrowRightLeft size={13} />,
+                  disabled: busy,
+                  onSelect: () => openDrawer(task.taskId, 'handoff', triggerEl)
+                });
+                items.push({
+                  key: 'move-backlog',
+                  label: '移至待规划',
+                  icon: <RotateCcw size={13} />,
+                  dividerBefore: true,
+                  disabled: busy || task.effectiveStatus === 'backlog',
+                  onSelect: () => void handleQuickStatusChange(task, 'backlog')
+                });
+                items.push({
+                  key: 'move-in-progress',
+                  label: '移至推进中',
+                  icon: <CircleDot size={13} />,
+                  disabled: busy || task.effectiveStatus === 'in_progress',
+                  onSelect: () => void handleQuickStatusChange(task, 'in_progress')
+                });
+                items.push({
+                  key: 'move-done',
+                  label: '移至已完成',
+                  icon: <Check size={13} />,
+                  disabled: busy || task.effectiveStatus === 'done',
+                  onSelect: () => void handleQuickStatusChange(task, 'done')
+                });
+                items.push({
+                  key: 'archive-task',
+                  label: '归档任务',
+                  icon: <Archive size={13} />,
+                  danger: true,
+                  dividerBefore: true,
+                  disabled: busy,
+                  onSelect: () => void handleArchiveTask(task)
+                });
+                return items;
+              })()
+        }
+        onClose={() => setTaskContextMenu(null)}
+      />
     </div>
   );
 }

@@ -1,8 +1,9 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Archive,
   Boxes,
   Download,
+  FileText,
   Plus,
   RefreshCw,
   Search,
@@ -16,7 +17,12 @@ import type {
   SkillPackageManifest
 } from '../chat/types.js';
 import { chatApi } from '../../shared/api/client.js';
-import { RowMenu } from '../config/RowMenu.js';
+import {
+  StudioContextMenu,
+  useContextMenuTrigger,
+  type StudioContextMenuAnchor,
+  type StudioContextMenuItem
+} from '../../shared/ui/StudioContextMenu.js';
 import {
   EmptyState,
   ErrorNotice,
@@ -120,6 +126,17 @@ export function SkillsPage({
   const [assignTargets, setAssignTargets] = useState<readonly ResourceSummary[] | null>(null);
   const [hostUpdates, setHostUpdates] = useState<ReadonlyMap<string, string>>(new Map());
   const [syncingHostId, setSyncingHostId] = useState<string | null>(null);
+  const [skillMenu, setSkillMenu] = useState<{
+    readonly skill: ResourceSummary;
+    readonly anchor: StudioContextMenuAnchor;
+  } | null>(null);
+  const openSkillMenu = useCallback(
+    (skill: ResourceSummary, anchor: StudioContextMenuAnchor) => {
+      setSkillMenu({ skill, anchor });
+    },
+    []
+  );
+  const bindSkillMenu = useContextMenuTrigger(openSkillMenu);
 
   const skills = useMemo(
     () => resources.filter((resource) => resource.kind === 'skill'),
@@ -487,6 +504,7 @@ export function SkillsPage({
           {visible.map((skill) => {
             const labels = skillSources(skill);
             const hostKey = hostUpdates.get(skill.resourceId);
+            const menuHandlers = bindSkillMenu(skill);
             return (
               <div
                 key={skill.resourceId}
@@ -494,6 +512,11 @@ export function SkillsPage({
                 className="skills-list__row"
                 tabIndex={0}
                 aria-label={`打开 ${skill.name || '未命名技能'}`}
+                onContextMenu={menuHandlers.onContextMenu}
+                onTouchStart={menuHandlers.onTouchStart}
+                onTouchMove={menuHandlers.onTouchMove}
+                onTouchEnd={menuHandlers.onTouchEnd}
+                onTouchCancel={menuHandlers.onTouchCancel}
                 onClick={(event) => {
                   if (
                     event.button !== 0 ||
@@ -509,6 +532,8 @@ export function SkillsPage({
                   onOpenSkill(skill.resourceId);
                 }}
                 onKeyDown={(event) => {
+                  menuHandlers.onKeyDown(event);
+                  if (event.defaultPrevented) return;
                   if (event.target !== event.currentTarget) return;
                   if (event.key !== 'Enter' && event.key !== ' ') return;
                   event.preventDefault();
@@ -581,30 +606,6 @@ export function SkillsPage({
                     {...(skill.archived ? {} : { onAssign: () => setAssignTargets([skill]) })}
                   />
                 </div>
-                <div className="skills-list__menu" onClick={(event) => event.stopPropagation()}>
-                  <RowMenu
-                    label={skill.name || '未命名技能'}
-                    items={[
-                      { label: '打开详情', onSelect: () => onOpenSkill(skill.resourceId) },
-                      ...(skill.archived
-                        ? []
-                        : [
-                            {
-                              label: '分配给智能体',
-                              icon: <UserPlus size={13} aria-hidden="true" />,
-                              onSelect: () => setAssignTargets([skill])
-                            },
-                            {
-                              label: busyId === skill.resourceId ? '正在归档…' : '归档',
-                              icon: <Archive size={13} aria-hidden="true" />,
-                              danger: true,
-                              disabled: busyId !== null,
-                              onSelect: () => void archive(skill)
-                            }
-                          ])
-                    ]}
-                  />
-                </div>
               </div>
             );
           })}
@@ -658,6 +659,59 @@ export function SkillsPage({
           }}
         />
       ) : null}
+
+      <StudioContextMenu
+        open={skillMenu !== null}
+        anchor={skillMenu?.anchor ?? null}
+        ariaLabel={
+          skillMenu !== null ? `${skillMenu.skill.name || '未命名技能'} 的技能操作` : '技能操作'
+        }
+        items={
+          skillMenu === null
+            ? []
+            : (() => {
+                const skill = skillMenu.skill;
+                const hostKey = hostUpdates.get(skill.resourceId);
+                const items: StudioContextMenuItem[] = [];
+                if (!skill.archived) {
+                  items.push({
+                    key: 'assign-skill',
+                    label: '挂载到智能体…',
+                    icon: <UserPlus size={13} aria-hidden="true" />,
+                    onSelect: () => setAssignTargets([skill])
+                  });
+                }
+                items.push({
+                  key: 'open-skill',
+                  label: '查看 / 编辑详情',
+                  icon: <FileText size={13} aria-hidden="true" />,
+                  onSelect: () => onOpenSkill(skill.resourceId)
+                });
+                if (hostKey !== undefined && !skill.archived) {
+                  items.push({
+                    key: 'sync-host-skill',
+                    label: syncingHostId === skill.resourceId ? '正在同步…' : '从本机同步最新',
+                    icon: <RefreshCw size={13} aria-hidden="true" />,
+                    disabled: syncingHostId !== null,
+                    onSelect: () => void syncFromHost(skill)
+                  });
+                }
+                if (!skill.archived) {
+                  items.push({
+                    key: 'archive-skill',
+                    label: busyId === skill.resourceId ? '正在归档…' : '归档',
+                    icon: <Archive size={13} aria-hidden="true" />,
+                    danger: true,
+                    dividerBefore: true,
+                    disabled: busyId !== null,
+                    onSelect: () => void archive(skill)
+                  });
+                }
+                return items;
+              })()
+        }
+        onClose={() => setSkillMenu(null)}
+      />
     </section>
   );
 }

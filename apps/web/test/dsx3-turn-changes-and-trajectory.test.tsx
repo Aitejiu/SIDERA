@@ -1045,7 +1045,7 @@ describe('DSX-3 R2 regression closures', () => {
     );
     const drawer = screen.getByRole('dialog', { name: '工作区文件与 Git 变更' });
     await within(drawer).findByText('src/app.ts');
-    fireEvent.click(within(drawer).getByRole('button', { name: '选择打开方式' }));
+    fireEvent.click(within(drawer).getByRole('button', { name: '选择工作区打开方式' }));
     const drawerMenu = await screen.findByRole('menu', { name: '打开方式列表' });
     await waitFor(() => expect(drawerMenu.contains(document.activeElement)).toBe(true));
     fireEvent.keyDown(drawerMenu, { key: 'ArrowDown' });
@@ -1945,7 +1945,7 @@ describe('DSX-3 Post-R3 closures', () => {
     });
     await within(drawer).findByText('src/app.ts');
     const caret = within(drawer).getByRole('button', {
-      name: '选择打开方式'
+      name: '选择工作区打开方式'
     });
     fireEvent.click(caret);
     const menu = await screen.findByRole('menu', { name: '打开方式列表' });

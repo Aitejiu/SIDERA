@@ -1067,11 +1067,18 @@ describe('CHAT-M4 workspace drawer and preview', () => {
     ).toBeVisible();
 
     await user.click(within(drawer).getByRole('tab', { name: /Git 变更/ }));
-    expect(
-      within(drawer).queryByRole('button', { name: '查看原文件 src/deleted.ts' })
-    ).toBeNull();
-    expect(within(drawer).getByText('src/deleted.ts')).toBeVisible();
-    await user.click(within(drawer).getByRole('button', { name: '查看原文件 src/app.ts' }));
+    const deletedRow = within(drawer)
+      .getByText('src/deleted.ts')
+      .closest('.workspace-git__file') as HTMLElement;
+    expect(deletedRow).toBeVisible();
+    fireEvent.contextMenu(deletedRow);
+    expect(screen.queryByRole('menuitem', { name: '查看原文件' })).toBeNull();
+    fireEvent.keyDown(document, { key: 'Escape' });
+    const appRow = within(drawer)
+      .getByText('src/app.ts')
+      .closest('.workspace-git__file') as HTMLElement;
+    fireEvent.contextMenu(appRow);
+    await user.click(screen.getByRole('menuitem', { name: '查看原文件' }));
     expect(await screen.findByRole('region', { name: '工作区文件预览' })).toBeVisible();
   });
 });

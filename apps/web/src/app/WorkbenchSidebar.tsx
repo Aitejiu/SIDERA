@@ -1,4 +1,5 @@
 import {
+  useCallback,
   useEffect,
   useMemo,
   useRef,
@@ -21,8 +22,10 @@ import {
   CircleDot,
   Copy,
   Cpu,
+  ExternalLink,
   FolderPlus,
   GitBranch,
+  Kanban,
   KeyRound,
   ListChecks,
   LoaderCircle,
@@ -37,6 +40,7 @@ import {
   RotateCcw,
   Search,
   Settings,
+  Share2,
   SlidersHorizontal,
   Sparkles,
   Square,
@@ -69,6 +73,8 @@ import {
 } from '../features/chat/chatOverview.js';
 import { RuntimeBrandIcon } from '../features/runtimes/RuntimeBrandIcon.js';
 import { ActorAvatar } from '../features/roles/ActorAvatar.js';
+import { getPreferredLocalAppId } from '../features/chat/OpenInAppButton.js';
+import { chatApi } from '../shared/api/client.js';
 import { Dialog } from '../shared/ui/Dialog.js';
 import { isComposingKey } from '../shared/ui/imeGuard.js';
 import { InlineTitleInput } from '../shared/ui/InlineTitleInput.js';
@@ -76,7 +82,17 @@ import { middleEllipsis } from '../shared/ui/middleEllipsis.js';
 import { matchesAnyPinyin } from '../shared/ui/pinyinMatch.js';
 import { stripTodoInlineMarkdown } from '../features/chat/todoSummary.js';
 import { isTopOverlay, pushOverlay, removeOverlay } from '../shared/ui/overlayStack.js';
-import { ProjectTaskSpaceNavSlot } from '../features/task-space/index.js';
+import {
+  StudioContextMenu,
+  useContextMenuTrigger,
+  type StudioContextMenuAnchor,
+  type StudioContextMenuItem
+} from '../shared/ui/StudioContextMenu.js';
+import {
+  ProjectTaskSpaceNavSlot,
+  ShareConversationModal,
+  dispatchTaskSpaceNavigate
+} from '../features/task-space/index.js';
 
 export interface WorkbenchSidebarProps {
   readonly active: SidebarSection;
@@ -432,12 +448,14 @@ function getFocusableElements(container: HTMLElement): HTMLElement[] {
   });
 }
 
-type ContextMenuState =
+type ContextMenuPayload =
   | {
       readonly kind: 'chat';
       readonly chat: ChatSummary;
-      readonly x: number;
-      readonly y: number;
+    }
+  | {
+      readonly kind: 'archived-chat';
+      readonly chat: ChatSummary;
     }
   | {
       readonly kind: 'topic-group';
@@ -447,8 +465,6 @@ type ContextMenuState =
       readonly explicitTopic: string | null;
       readonly path: string | null;
       readonly chatIds: readonly string[];
-      readonly x: number;
-      readonly y: number;
     }
   | {
       readonly kind: 'subtopic-group';
@@ -459,18 +475,11 @@ type ContextMenuState =
       readonly directory: string | undefined;
       readonly explicitTopic: string | null;
       readonly chatIds: readonly string[];
-      readonly x: number;
-      readonly y: number;
     };
 
-interface MenuItem {
-  readonly key: string;
-  readonly label: string;
-  readonly icon: ReactNode;
-  readonly disabled?: boolean;
-  readonly note?: string;
-  readonly run: () => void;
-}
+type ContextMenuState = ContextMenuPayload & {
+  readonly anchor: StudioContextMenuAnchor;
+};
 
 function copyText(value: string): void {
   const clipboard = navigator.clipboard;
@@ -553,7 +562,7 @@ export function WorkbenchSidebar({
   const [topicDialogSaving, setTopicDialogSaving] = useState(false);
   const [topicDialogError, setTopicDialogError] = useState<string | null>(null);
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
-  const [contextIndex, setContextIndex] = useState(0);
+  const [sharingChat, setSharingChat] = useState<ChatSummary | null>(null);
   const [confirmingDeleteId, setConfirmingDeleteId] = useState<string | null>(null);
   const [todoPreview, setTodoPreview] = useState<{
     readonly chatId: string;
@@ -564,14 +573,16 @@ export function WorkbenchSidebar({
   const todoPreviewRef = useRef<HTMLDivElement>(null);
   const todoPillRef = useRef<HTMLButtonElement | null>(null);
   const todoCloseTimerRef = useRef<number | null>(null);
-  const menuRef = useRef<HTMLDivElement>(null);
-  const contextToken = useRef<symbol>(Symbol('chat-context-menu'));
-  const contextTriggerRef = useRef<HTMLButtonElement | null>(null);
-  const contextIndexRef = useRef(0);
-  const menuItemsRef = useRef<readonly MenuItem[]>([]);
   const prevArchivedCountRef = useRef(archivedChats.length);
   const archivedView = showArchived ?? internalArchivedView;
   const setArchivedView = onShowArchivedChange ?? setInternalArchivedView;
+  const openContextMenu = useCallback(
+    (payload: ContextMenuPayload, anchor: StudioContextMenuAnchor) => {
+      setContextMenu({ ...payload, anchor });
+    },
+    []
+  );
+  const bindContextMenu = useContextMenuTrigger(openContextMenu);
 
   useEffect(() => {
     const previous = prevArchivedCountRef.current;
@@ -589,7 +600,12 @@ export function WorkbenchSidebar({
     const handleFocusIn = (event: FocusEvent) => {
       const target = event.target as Node | null;
       if (!target || container.contains(target)) return;
-      if (target instanceof HTMLElement && target.closest('[role="dialog"]')) return;
+      if (
+        target instanceof HTMLElement &&
+        (target.closest('[role="dialog"]') || target.closest('[data-studio-context-menu]'))
+      ) {
+        return;
+      }
       const elements = getFocusableElements(container);
       (elements[0] ?? container).focus();
     };
@@ -1162,69 +1178,6 @@ export function WorkbenchSidebar({
     }
   };
 
-  const rowActions = (chat: ChatSummary) => {
-    const running = isChatRunning(chat);
-    return (
-      <span className="workbench-row-actions">
-        <button
-          type="button"
-          className="workbench-row-actions__btn"
-          aria-label={chat.pinnedAt === undefined ? `置顶 ${chat.title}` : `取消置顶 ${chat.title}`}
-          title={chat.pinnedAt === undefined ? '置顶' : '取消置顶'}
-          onClick={(event) => {
-            event.stopPropagation();
-            onPinChat?.(chat);
-          }}
-        >
-          {chat.pinnedAt === undefined ? (
-            <Pin size={12} aria-hidden="true" />
-          ) : (
-            <PinOff size={12} aria-hidden="true" />
-          )}
-        </button>
-        <button
-          type="button"
-          className="workbench-row-actions__btn"
-          aria-label={`重命名 ${chat.title}`}
-          title="重命名"
-          onClick={(event) => {
-            event.stopPropagation();
-            startRename(chat);
-          }}
-        >
-          <Pencil size={12} aria-hidden="true" />
-        </button>
-        {running ? (
-          <button
-            type="button"
-            className="workbench-row-actions__btn is-danger"
-            aria-label={`停止 ${chat.title}`}
-            title="停止运行"
-            onClick={(event) => {
-              event.stopPropagation();
-              onStopChat?.(chat);
-            }}
-          >
-            <Square size={11} aria-hidden="true" />
-          </button>
-        ) : (
-          <button
-            type="button"
-            className="workbench-row-actions__btn"
-            aria-label={`归档 ${chat.title}`}
-            title="归档"
-            onClick={(event) => {
-              event.stopPropagation();
-              onArchiveChat?.(chat);
-            }}
-          >
-            <Archive size={12} aria-hidden="true" />
-          </button>
-        )}
-      </span>
-    );
-  };
-
   const renderRow = (
     chat: ChatSummary,
     role: RoleSummary | undefined,
@@ -1286,13 +1239,7 @@ export function WorkbenchSidebar({
             ? { paddingLeft: 18 + Math.max(0, (options.depth ?? 1) - 1) * 14 }
             : undefined
         }
-        onContextMenu={(event) => {
-          event.preventDefault();
-          const trigger = (event.target as HTMLElement | null)?.closest('button');
-          contextTriggerRef.current = trigger instanceof HTMLButtonElement ? trigger : null;
-          setContextMenu({ kind: 'chat', chat, x: event.clientX, y: event.clientY });
-          setContextIndex(0);
-        }}
+        {...bindContextMenu({ kind: 'chat', chat })}
       >
         {options.child === true ? (
           <span className="workbench-row-guide" aria-hidden="true">
@@ -1426,7 +1373,6 @@ export function WorkbenchSidebar({
             ) : null}
           </button>
         ) : null}
-        {!isRenaming ? rowActions(chat) : null}
       </div>
     );
   };
@@ -1642,25 +1588,18 @@ export function WorkbenchSidebar({
         <section key={lane.key} className="workbench-branch-group">
           <div
             className="workbench-branch-group__header"
-            onContextMenu={(event) => {
-              if (onRenameTopicGroup === undefined && !canCreateInLane) return;
-              event.preventDefault();
-              const trigger = (event.target as HTMLElement | null)?.closest('button');
-              contextTriggerRef.current = trigger instanceof HTMLButtonElement ? trigger : null;
-              setContextMenu({
-                kind: 'subtopic-group',
-                laneKey: lane.key,
-                displayLabel: lane.displayLabel,
-                explicitSubtopic: lane.explicitSubtopic,
-                physicalBranch,
-                directory: lane.directory,
-                explicitTopic: group.explicitTopic,
-                chatIds: lane.chatIds,
-                x: event.clientX,
-                y: event.clientY
-              });
-              setContextIndex(0);
-            }}
+            {...(onRenameTopicGroup !== undefined || canCreateInLane
+              ? bindContextMenu({
+                  kind: 'subtopic-group',
+                  laneKey: lane.key,
+                  displayLabel: lane.displayLabel,
+                  explicitSubtopic: lane.explicitSubtopic,
+                  physicalBranch,
+                  directory: lane.directory,
+                  explicitTopic: group.explicitTopic,
+                  chatIds: lane.chatIds
+                })
+              : {})}
           >
             {isRenamingLane ? (
               <div className="workbench-group-rename">
@@ -1785,48 +1724,31 @@ export function WorkbenchSidebar({
                     </span>
                   ) : null}
                 </button>
-                {onRenameTopicGroup !== undefined || canCreateInLane ? (
+                {canCreateInLane ? (
                   <div className="workbench-branch-group__actions">
-                    {onRenameTopicGroup !== undefined ? (
-                      <button
-                        type="button"
-                        className="workbench-branch-group__action-btn"
-                        aria-label={`重命名子话题 ${lane.displayLabel}`}
-                        title="重命名子话题（不修改物理 Git 分支）"
-                        onClick={() => {
-                          setRenamingBranchKey(lane.key);
-                          setRenamingProjectKey(null);
-                          setRenamingChatId(null);
-                        }}
-                      >
-                        <Pencil size={11} aria-hidden="true" />
-                      </button>
-                    ) : null}
-                    {canCreateInLane ? (
-                      <button
-                        type="button"
-                        className="workbench-branch-group__action-btn"
-                        aria-label={
-                          lane.explicitSubtopic !== null
-                            ? `在子话题 ${lane.displayLabel} 新建对话`
-                            : `在分支 ${lane.displayLabel} 新建对话`
-                        }
-                        title={
-                          lane.explicitSubtopic !== null
-                            ? `在子话题 ${lane.displayLabel} 新建对话`
-                            : `在分支 ${lane.displayLabel} 新建对话`
-                        }
-                        onClick={() =>
-                          triggerNewChatInGroup({
-                            directory: lane.directory,
-                            topic: group.explicitTopic,
-                            subtopic: lane.explicitSubtopic
-                          })
-                        }
-                      >
-                        <Plus size={12} aria-hidden="true" />
-                      </button>
-                    ) : null}
+                    <button
+                      type="button"
+                      className="workbench-branch-group__action-btn"
+                      aria-label={
+                        lane.explicitSubtopic !== null
+                          ? `在子话题 ${lane.displayLabel} 新建对话`
+                          : `在分支 ${lane.displayLabel} 新建对话`
+                      }
+                      title={
+                        lane.explicitSubtopic !== null
+                          ? `在子话题 ${lane.displayLabel} 新建对话`
+                          : `在分支 ${lane.displayLabel} 新建对话`
+                      }
+                      onClick={() =>
+                        triggerNewChatInGroup({
+                          directory: lane.directory,
+                          topic: group.explicitTopic,
+                          subtopic: lane.explicitSubtopic
+                        })
+                      }
+                    >
+                      <Plus size={12} aria-hidden="true" />
+                    </button>
                   </div>
                 ) : null}
               </>
@@ -1853,7 +1775,11 @@ export function WorkbenchSidebar({
     const isWorktree = chatIsWorktree(chat, workspace);
     const confirming = confirmingDeleteId === chat.chatId;
     return (
-      <div key={chat.chatId} className="workbench-archive-row">
+      <div
+        key={chat.chatId}
+        className="workbench-archive-row"
+        {...bindContextMenu({ kind: 'archived-chat', chat })}
+      >
         <span className="workbench-project-row__avatar">{renderChatStatusSlot(chat, role)}</span>
         <span className="workbench-project-row__body">
           <span className="workbench-project-row__title">{chat.title || '未命名聊天'}</span>
@@ -1935,16 +1861,35 @@ export function WorkbenchSidebar({
     );
   });
 
-  const menuItems: readonly MenuItem[] = useMemo(() => {
+  const menuItems: readonly StudioContextMenuItem[] = useMemo(() => {
     if (contextMenu === null) return [];
+    if (contextMenu.kind === 'archived-chat') {
+      const chat = contextMenu.chat;
+      return [
+        {
+          key: 'restore-archived-chat',
+          label: '恢复对话',
+          icon: <ArchiveRestore size={13} aria-hidden="true" />,
+          onSelect: () => onUnarchiveChat?.(chat)
+        },
+        {
+          key: 'delete-archived-chat',
+          label: '永久删除',
+          icon: <Trash2 size={13} aria-hidden="true" />,
+          danger: true,
+          dividerBefore: true,
+          onSelect: () => setConfirmingDeleteId(chat.chatId)
+        }
+      ];
+    }
     if (contextMenu.kind === 'topic-group') {
-      const items: MenuItem[] = [];
+      const items: StudioContextMenuItem[] = [];
       if (onRenameTopicGroup !== undefined) {
         items.push({
           key: 'rename-topic-group',
           label: '重命名主话题',
           icon: <Pencil size={13} aria-hidden="true" />,
-          run: () => {
+          onSelect: () => {
             setRenamingProjectKey(contextMenu.groupKey);
             setRenamingBranchKey(null);
             setRenamingChatId(null);
@@ -1955,7 +1900,7 @@ export function WorkbenchSidebar({
             key: 'reset-topic-group',
             label: `恢复默认项目名（${contextMenu.defaultLabel}）`,
             icon: <RotateCcw size={13} aria-hidden="true" />,
-            run: () => {
+            onSelect: () => {
               void onRenameTopicGroup({
                 scope: 'topic',
                 chatIds: contextMenu.chatIds,
@@ -1974,23 +1919,39 @@ export function WorkbenchSidebar({
           key: 'new-in-topic-group',
           label: '在此主话题新建对话',
           icon: <FolderPlus size={13} aria-hidden="true" />,
-          run: () =>
+          dividerBefore: items.length > 0,
+          onSelect: () =>
             triggerNewChatInGroup({
               ...(contextMenu.path === null ? {} : { directory: contextMenu.path }),
               topic: contextMenu.explicitTopic
             })
         });
       }
+      if (contextMenu.path !== null) {
+        const targetPath = contextMenu.path;
+        items.push({
+          key: 'open-project-task-space',
+          label: '打开项目任务空间',
+          icon: <Kanban size={13} aria-hidden="true" />,
+          onSelect: () => {
+            if (onOpenTaskSpace !== undefined) {
+              onOpenTaskSpace(targetPath);
+            } else {
+              dispatchTaskSpaceNavigate({ kind: 'board', project: targetPath });
+            }
+          }
+        });
+      }
       return items;
     }
     if (contextMenu.kind === 'subtopic-group') {
-      const items: MenuItem[] = [];
+      const items: StudioContextMenuItem[] = [];
       if (onRenameTopicGroup !== undefined) {
         items.push({
           key: 'rename-subtopic-group',
           label: '重命名子话题',
           icon: <Pencil size={13} aria-hidden="true" />,
-          run: () => {
+          onSelect: () => {
             setRenamingBranchKey(contextMenu.laneKey);
             setRenamingProjectKey(null);
             setRenamingChatId(null);
@@ -2004,7 +1965,7 @@ export function WorkbenchSidebar({
                 ? `恢复默认分支名（${contextMenu.physicalBranch}）`
                 : '恢复默认分支名',
             icon: <RotateCcw size={13} aria-hidden="true" />,
-            run: () => {
+            onSelect: () => {
               void onRenameTopicGroup({
                 scope: 'subtopic',
                 chatIds: contextMenu.chatIds,
@@ -2022,7 +1983,8 @@ export function WorkbenchSidebar({
           key: 'new-in-subtopic-group',
           label: '在此子话题新建对话',
           icon: <FolderPlus size={13} aria-hidden="true" />,
-          run: () =>
+          dividerBefore: items.length > 0,
+          onSelect: () =>
             triggerNewChatInGroup({
               directory: contextMenu.directory,
               topic: contextMenu.explicitTopic,
@@ -2039,30 +2001,37 @@ export function WorkbenchSidebar({
     const unread = unreadChatIds.has(chat.chatId);
     return [
       {
+        key: 'share-chat',
+        label: '分享到其他对话…',
+        icon: <Share2 size={13} aria-hidden="true" />,
+        onSelect: () => setSharingChat(chat)
+      },
+      {
         key: 'rename',
         label: '重命名对话',
         icon: <Pencil size={13} aria-hidden="true" />,
-        run: () => startRename(chat)
+        dividerBefore: true,
+        onSelect: () => startRename(chat)
       },
-      ...(onUpdateChatMetadata !== undefined
-        ? [
-            {
-              key: 'edit-topics',
-              label: '设置主话题 / 子话题',
-              icon: <Tag size={13} aria-hidden="true" />,
-              run: () => openChatTopicDialog(chat)
-            }
-          ]
-        : []),
       ...(onSummarizeChatTitle !== undefined
         ? [
             {
               key: 'summarize-title',
               label: '智能总结标题',
               icon: <Sparkles size={13} aria-hidden="true" />,
-              run: () => {
+              onSelect: () => {
                 void onSummarizeChatTitle(chat.chatId);
               }
+            }
+          ]
+        : []),
+      ...(onUpdateChatMetadata !== undefined
+        ? [
+            {
+              key: 'edit-topics',
+              label: '设置主话题 / 子话题',
+              icon: <Tag size={13} aria-hidden="true" />,
+              onSelect: () => openChatTopicDialog(chat)
             }
           ]
         : []),
@@ -2075,7 +2044,7 @@ export function WorkbenchSidebar({
           ) : (
             <PinOff size={13} aria-hidden="true" />
           ),
-        run: () => onPinChat?.(chat)
+        onSelect: () => onPinChat?.(chat)
       },
       {
         key: 'unread',
@@ -2087,15 +2056,30 @@ export function WorkbenchSidebar({
           : running
             ? { note: '运行中不能标为未读' }
             : {}),
-        run: () => onMarkUnread?.(chat)
+        onSelect: () => onMarkUnread?.(chat)
       },
       ...(chat.directory !== undefined
         ? [
             {
+              key: 'open-external-app',
+              label: '在外部应用打开',
+              icon: <ExternalLink size={13} aria-hidden="true" />,
+              dividerBefore: true,
+              onSelect: () => {
+                const preferredAppId = getPreferredLocalAppId();
+                void chatApi
+                  .openLocalWorkspaceTarget(
+                    chat.chatId,
+                    preferredAppId === null ? {} : { appId: preferredAppId }
+                  )
+                  .catch(() => undefined);
+              }
+            },
+            {
               key: 'new-in-directory',
               label: '在此目录新建对话',
               icon: <FolderPlus size={13} aria-hidden="true" />,
-              run: () =>
+              onSelect: () =>
                 triggerNewChatInGroup({
                   directory: chat.directory,
                   topic: chat.topic,
@@ -2106,7 +2090,7 @@ export function WorkbenchSidebar({
               key: 'copy-directory',
               label: '复制目录路径',
               icon: <Copy size={13} aria-hidden="true" />,
-              run: () => copyText(chat.directory!)
+              onSelect: () => copyText(chat.directory!)
             }
           ]
         : []),
@@ -2116,7 +2100,7 @@ export function WorkbenchSidebar({
               key: 'copy-branch',
               label: '复制 Git 分支',
               icon: <GitBranch size={13} aria-hidden="true" />,
-              run: () => copyText(branch)
+              onSelect: () => copyText(branch)
             }
           ]
         : []),
@@ -2124,15 +2108,29 @@ export function WorkbenchSidebar({
         key: 'copy-id',
         label: '复制会话 ID',
         icon: <Copy size={13} aria-hidden="true" />,
-        run: () => copyText(chat.chatId)
+        onSelect: () => copyText(chat.chatId)
       },
+      ...(running && onStopChat !== undefined
+        ? [
+            {
+              key: 'stop',
+              label: '停止运行',
+              icon: <Square size={12} aria-hidden="true" />,
+              danger: true,
+              dividerBefore: true,
+              onSelect: () => onStopChat(chat)
+            }
+          ]
+        : []),
       {
         key: 'archive',
         label: '归档',
         icon: <Archive size={13} aria-hidden="true" />,
+        danger: true,
+        dividerBefore: !(running && onStopChat !== undefined),
         disabled: running,
         ...(running ? { note: '请先停止运行中的对话' } : {}),
-        run: () => onArchiveChat?.(chat)
+        onSelect: () => onArchiveChat?.(chat)
       }
     ];
   }, [
@@ -2142,79 +2140,16 @@ export function WorkbenchSidebar({
     onMarkUnread,
     onNewChatInProject,
     onNewChatInTopic,
+    onOpenTaskSpace,
     onPinChat,
     onRenameTopicGroup,
+    onStopChat,
     onSummarizeChatTitle,
+    onUnarchiveChat,
     onUpdateChatMetadata,
     unreadChatIds,
     workspaceByChatId
   ]);
-
-  menuItemsRef.current = menuItems;
-  contextIndexRef.current = contextIndex;
-
-  useEffect(() => {
-    if (contextMenu === null) return;
-    pushOverlay(contextToken.current);
-    const enabledIndexes = () =>
-      menuItemsRef.current.flatMap((item, index) => (item.disabled === true ? [] : [index]));
-    const move = (direction: 1 | -1) => {
-      const indexes = enabledIndexes();
-      if (indexes.length === 0) return;
-      setContextIndex((current) => {
-        const position = indexes.indexOf(current);
-        if (position < 0) return indexes[0]!;
-        const next = (position + direction + indexes.length) % indexes.length;
-        return indexes[next]!;
-      });
-    };
-    const handlePointerDown = (event: PointerEvent) => {
-      const target = event.target as Node | null;
-      if (target !== null && menuRef.current?.contains(target)) return;
-      setContextMenu(null);
-    };
-    const handleKeyDown = (event: globalThis.KeyboardEvent) => {
-      if (!isTopOverlay(contextToken.current)) return;
-      if (event.key === 'Escape') {
-        event.preventDefault();
-        event.stopPropagation();
-        setContextMenu(null);
-        const trigger = contextTriggerRef.current;
-        if (trigger !== null && trigger.isConnected) {
-          window.requestAnimationFrame(() => trigger.focus());
-        }
-        return;
-      }
-      if (event.key === 'ArrowDown') {
-        event.preventDefault();
-        move(1);
-      } else if (event.key === 'ArrowUp') {
-        event.preventDefault();
-        move(-1);
-      } else if (event.key === 'Home') {
-        event.preventDefault();
-        const indexes = enabledIndexes();
-        if (indexes.length > 0) setContextIndex(indexes[0]!);
-      } else if (event.key === 'End') {
-        event.preventDefault();
-        const indexes = enabledIndexes();
-        if (indexes.length > 0) setContextIndex(indexes[indexes.length - 1]!);
-      } else if (event.key === 'Enter') {
-        const item = menuItemsRef.current[contextIndexRef.current];
-        if (item === undefined || item.disabled === true) return;
-        event.preventDefault();
-        setContextMenu(null);
-        item.run();
-      }
-    };
-    document.addEventListener('pointerdown', handlePointerDown, true);
-    document.addEventListener('keydown', handleKeyDown, true);
-    return () => {
-      removeOverlay(contextToken.current);
-      document.removeEventListener('pointerdown', handlePointerDown, true);
-      document.removeEventListener('keydown', handleKeyDown, true);
-    };
-  }, [contextMenu]);
 
   useEffect(() => {
     if (todoPreview === null) return;
@@ -2305,15 +2240,6 @@ export function WorkbenchSidebar({
       Math.max(margin, window.innerHeight - margin - maxHeight)
     );
     return { left, top, width, maxHeight };
-  })();
-
-  const menuStyle = (() => {
-    if (contextMenu === null) return undefined;
-    const width = 220;
-    const height = Math.min(360, 44 + menuItems.length * 30);
-    const left = Math.max(8, Math.min(contextMenu.x, window.innerWidth - width - 8));
-    const top = Math.max(8, Math.min(contextMenu.y, window.innerHeight - height - 8));
-    return { left, top, width };
   })();
 
   return (
@@ -2602,27 +2528,19 @@ export function WorkbenchSidebar({
                           <section key={group.key} className="workbench-project-group">
                             <div
                               className="workbench-project-group__header"
-                              onContextMenu={(event) => {
-                                if (onRenameTopicGroup === undefined && !canCreateInGroup) return;
-                                event.preventDefault();
-                                const trigger = (event.target as HTMLElement | null)?.closest(
-                                  'button'
-                                );
-                                contextTriggerRef.current =
-                                  trigger instanceof HTMLButtonElement ? trigger : null;
-                                setContextMenu({
-                                  kind: 'topic-group',
-                                  groupKey: group.key,
-                                  label: group.label,
-                                  defaultLabel: group.defaultLabel,
-                                  explicitTopic: group.explicitTopic,
-                                  path: group.path,
-                                  chatIds: group.allChatIds,
-                                  x: event.clientX,
-                                  y: event.clientY
-                                });
-                                setContextIndex(0);
-                              }}
+                              {...(onRenameTopicGroup !== undefined ||
+                              canCreateInGroup ||
+                              group.path !== null
+                                ? bindContextMenu({
+                                    kind: 'topic-group',
+                                    groupKey: group.key,
+                                    label: group.label,
+                                    defaultLabel: group.defaultLabel,
+                                    explicitTopic: group.explicitTopic,
+                                    path: group.path,
+                                    chatIds: group.allChatIds
+                                  })
+                                : {})}
                             >
                               {isRenamingGroup ? (
                                 <div className="workbench-group-rename">
@@ -2724,41 +2642,24 @@ export function WorkbenchSidebar({
                                       {group.chats.length}
                                     </span>
                                   </button>
-                                  {onRenameTopicGroup !== undefined || canCreateInGroup ? (
+                                  {canCreateInGroup ? (
                                     <div className="workbench-project-group__actions">
-                                      {onRenameTopicGroup !== undefined ? (
-                                        <button
-                                          type="button"
-                                          className="workbench-project-group__action-btn"
-                                          aria-label={`重命名主话题 ${group.label}`}
-                                          title="重命名主话题"
-                                          onClick={() => {
-                                            setRenamingProjectKey(group.key);
-                                            setRenamingBranchKey(null);
-                                            setRenamingChatId(null);
-                                          }}
-                                        >
-                                          <Pencil size={11} aria-hidden="true" />
-                                        </button>
-                                      ) : null}
-                                      {canCreateInGroup ? (
-                                        <button
-                                          type="button"
-                                          className="workbench-project-group__action-btn"
-                                          aria-label={`在 ${group.label} 新建对话`}
-                                          title={`在 ${group.label} 新建对话`}
-                                          onClick={() =>
-                                            triggerNewChatInGroup({
-                                              ...(group.path === null
-                                                ? {}
-                                                : { directory: group.path }),
-                                              topic: group.explicitTopic
-                                            })
-                                          }
-                                        >
-                                          <Plus size={12} aria-hidden="true" />
-                                        </button>
-                                      ) : null}
+                                      <button
+                                        type="button"
+                                        className="workbench-project-group__action-btn"
+                                        aria-label={`在 ${group.label} 新建对话`}
+                                        title={`在 ${group.label} 新建对话`}
+                                        onClick={() =>
+                                          triggerNewChatInGroup({
+                                            ...(group.path === null
+                                              ? {}
+                                              : { directory: group.path }),
+                                            topic: group.explicitTopic
+                                          })
+                                        }
+                                      >
+                                        <Plus size={12} aria-hidden="true" />
+                                      </button>
                                     </div>
                                   ) : null}
                                 </>
@@ -2990,44 +2891,42 @@ export function WorkbenchSidebar({
           )
         : null}
 
-      {contextMenu !== null && menuItems.length > 0 ? (
-        <div
-          ref={menuRef}
-          className="workbench-context-menu"
-          role="menu"
-          aria-label={
-            contextMenu.kind === 'chat'
+      <StudioContextMenu
+        open={contextMenu !== null}
+        anchor={contextMenu?.anchor ?? null}
+        ariaLabel={
+          contextMenu === null
+            ? '会话操作'
+            : contextMenu.kind === 'chat'
               ? `${contextMenu.chat.title} 的会话操作`
-              : contextMenu.kind === 'topic-group'
-                ? `${contextMenu.label} 的主话题操作`
-                : `${contextMenu.displayLabel} 的子话题操作`
-          }
-          style={menuStyle}
-        >
-          {menuItems.map((item, index) => (
-            <button
-              key={item.key}
-              type="button"
-              role="menuitem"
-              className={`workbench-context-menu__item${
-                index === contextIndex ? ' is-active' : ''
-              }${item.disabled === true ? ' is-disabled' : ''}`}
-              aria-disabled={item.disabled === true}
-              onPointerMove={() => setContextIndex(index)}
-              onClick={() => {
-                if (item.disabled === true) return;
-                setContextMenu(null);
-                item.run();
-              }}
-            >
-              {item.icon}
-              <span>{item.label}</span>
-              {item.note !== undefined ? (
-                <span className="workbench-context-menu__note">{item.note}</span>
-              ) : null}
-            </button>
-          ))}
-        </div>
+              : contextMenu.kind === 'archived-chat'
+                ? `${contextMenu.chat.title} 的已归档会话操作`
+                : contextMenu.kind === 'topic-group'
+                  ? `${contextMenu.label} 的主话题操作`
+                  : `${contextMenu.displayLabel} 的子话题操作`
+        }
+        items={menuItems}
+        onClose={() => setContextMenu(null)}
+      />
+
+      {sharingChat !== null ? (
+        <ShareConversationModal
+          chatId={sharingChat.chatId}
+          chatTitle={renderTaskTitle(sharingChat, roleById.get(sharingChat.roleId))}
+          chatDirectory={workspaceByChatId[sharingChat.chatId]?.git?.repoRoot ?? sharingChat.directory}
+          knownChats={chats}
+          knownRoles={roles}
+          initialTargetKind="chat"
+          onClose={() => setSharingChat(null)}
+          onOpenChat={(targetChatId) => {
+            const target = chats.find((item) => item.chatId === targetChatId);
+            if (target !== undefined && onSelectChat !== undefined) {
+              onSelectChat(target);
+            } else {
+              dispatchTaskSpaceNavigate({ kind: 'chat', chatId: targetChatId });
+            }
+          }}
+        />
       ) : null}
 
       {editingTopicChat !== null ? (

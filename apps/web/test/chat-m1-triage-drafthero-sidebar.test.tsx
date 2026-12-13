@@ -312,14 +312,18 @@ describe('CHAT-M1 sidebar triage and lineage', () => {
       />
     );
 
-    await user.click(screen.getByRole('button', { name: '置顶 运行中的会话' }));
+    fireEvent.contextMenu(screen.getByText('运行中的会话'));
+    await user.click(screen.getByRole('menuitem', { name: '置顶' }));
     expect(onPinChat).toHaveBeenCalledWith(running);
-    await user.click(screen.getByRole('button', { name: '停止 运行中的会话' }));
+    fireEvent.contextMenu(screen.getByText('运行中的会话'));
+    await user.click(screen.getByRole('menuitem', { name: '停止运行' }));
     expect(onStopChat).toHaveBeenCalledWith(running);
-    await user.click(screen.getByRole('button', { name: '归档 空闲的会话' }));
+    fireEvent.contextMenu(screen.getByText('空闲的会话'));
+    await user.click(screen.getByRole('menuitem', { name: '归档' }));
     expect(onArchiveChat).toHaveBeenCalledWith(idle);
 
-    await user.click(screen.getByRole('button', { name: '重命名 空闲的会话' }));
+    fireEvent.contextMenu(screen.getByText('空闲的会话'));
+    await user.click(screen.getByRole('menuitem', { name: '重命名对话' }));
     const input = screen.getByRole('textbox', { name: '重命名 空闲的会话' });
     await user.clear(input);
     await user.type(input, '新的任务名{Enter}');
@@ -444,9 +448,10 @@ describe('CHAT-M1 sidebar triage and lineage', () => {
     const user = userEvent.setup();
     render(<App />);
 
-    await screen.findAllByText('第一个会话');
-    await screen.findByRole('button', { name: '归档 第一个会话' });
-    await user.click(screen.getByRole('button', { name: '归档 第一个会话' }));
+    const sidebar = await screen.findByRole('complementary', { name: '对话与智能体列表' });
+    const firstRow = await within(sidebar).findByText('第一个会话');
+    fireEvent.contextMenu(firstRow);
+    await user.click(screen.getByRole('menuitem', { name: '归档' }));
     await waitFor(() =>
       expect(api.archiveChat).toHaveBeenCalledWith(first.chatId, first.revision)
     );

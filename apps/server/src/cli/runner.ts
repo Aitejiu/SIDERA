@@ -1986,8 +1986,17 @@ export async function runSideraCli(
         break;
       }
       case 'task share-chat': {
-        const rawFrom =
+        const rawFromFlag =
           typeof flags['--from-chat'] === 'string' ? flags['--from-chat'].trim() : undefined;
+        const rawPositional = positionals[0]?.trim() || undefined;
+        if (rawFromFlag !== undefined && rawPositional !== undefined && rawFromFlag !== rawPositional) {
+          throw new CliClientError(
+            'cli_usage_error',
+            'Specify source chat either as positional <sourceChatId> or --from-chat, not both.',
+            2
+          );
+        }
+        const rawFrom = rawFromFlag ?? rawPositional;
         const sourceCandidate =
           rawFrom === undefined || rawFrom === 'current' || rawFrom === 'self'
             ? global.chatId === 'current' || global.chatId === 'self'
@@ -1997,7 +2006,7 @@ export async function runSideraCli(
         if (!sourceCandidate || !UUID_PATTERN.test(sourceCandidate)) {
           throw new CliClientError(
             'cli_usage_error',
-            "Command 'task share-chat' requires a valid source chat UUID (pass --from-chat <uuid|current>).",
+            "Command 'task share-chat' requires a valid source chat UUID (pass <sourceChatId> or --from-chat <uuid|current>).",
             2
           );
         }
@@ -2009,11 +2018,24 @@ export async function runSideraCli(
             2
           );
         }
+        if (flags['--note'] !== undefined && flags['--note-file'] !== undefined) {
+          throw new CliClientError(
+            'cli_usage_error',
+            'Pass either --note or --note-file, not both.',
+            2
+          );
+        }
         const summaryMarkdown =
           typeof flags['--summary-file'] === 'string'
             ? readUtf8OptionFile(flags['--summary-file'], cwd, '--summary-file')
             : typeof flags['--summary'] === 'string'
               ? flags['--summary']
+              : undefined;
+        const note =
+          typeof flags['--note-file'] === 'string'
+            ? readUtf8OptionFile(flags['--note-file'], cwd, '--note-file')
+            : typeof flags['--note'] === 'string'
+              ? flags['--note']
               : undefined;
         const selectedTurnIndices =
           typeof flags['--turns'] === 'string' ? parseTurnIndexList(flags['--turns']) : undefined;
@@ -2022,16 +2044,21 @@ export async function runSideraCli(
             ? 'selected_turns'
             : 'summary_and_index';
 
+        const toRole =
+          typeof flags['--to-role'] === 'string' && flags['--to-role'].trim() !== ''
+            ? flags['--to-role'].trim()
+            : undefined;
         const targetsSelected = [
           flags['--to-task'] !== undefined,
           flags['--to-blackboard'] === true,
           flags['--to-chat'] !== undefined,
+          toRole !== undefined,
           flags['--create-task'] !== undefined
         ].filter(Boolean).length;
         if (targetsSelected !== 1) {
           throw new CliClientError(
             'cli_usage_error',
-            "Command 'task share-chat' requires exactly one target: --to-task <id>, --to-blackboard, --to-chat <chatId>, or --create-task <title>.",
+            "Command 'task share-chat' requires exactly one target: --to-task <id>, --to-blackboard, --to-chat <chatId>, --to-role <role>, or --create-task <title>.",
             2
           );
         }
@@ -2039,7 +2066,7 @@ export async function runSideraCli(
         const targetKind =
           flags['--to-blackboard'] === true
             ? 'blackboard'
-            : flags['--to-chat'] !== undefined
+            : flags['--to-chat'] !== undefined || toRole !== undefined
               ? 'chat'
               : 'task';
         const project =
@@ -2050,7 +2077,16 @@ export async function runSideraCli(
                 ? cwd
                 : undefined
               : undefined;
+        const worktreeDir =
+          typeof flags['--worktree'] === 'string' && flags['--worktree'].trim() !== ''
+            ? resolveAbsPath(flags['--worktree'].trim(), cwd)
+            : undefined;
+        const chatTitle =
+          typeof flags['--chat-title'] === 'string' && flags['--chat-title'].trim() !== ''
+            ? flags['--chat-title'].trim()
+            : undefined;
         const searchable = parseOptionalBoolean(flags['--searchable'], '--searchable');
+        const stage = parseOptionalBoolean(flags['--stage'], '--stage');
         const operationId = resolveOptionalUuidFlag(flags['--retry-operation'], '--retry-operation');
 
         const shared = await client.request<Record<string, unknown>>('POST', '/api/task-space/shares', {
@@ -2062,6 +2098,15 @@ export async function runSideraCli(
           ...(typeof flags['--to-chat'] === 'string'
             ? { targetChatId: flags['--to-chat'].trim() }
             : {}),
+          ...(toRole !== undefined
+            ? {
+                createTargetChat: {
+                  roleId: toRole,
+                  ...(worktreeDir === undefined ? {} : { directory: worktreeDir }),
+                  ...(chatTitle === undefined ? {} : { title: chatTitle })
+                }
+              }
+            : {}),
           ...(typeof flags['--create-task'] === 'string'
             ? { createTask: { title: flags['--create-task'].trim() } }
             : {}),
@@ -2069,6 +2114,8 @@ export async function runSideraCli(
           ...(summaryMarkdown === undefined ? {} : { summaryMarkdown }),
           ...(selectedTurnIndices === undefined ? {} : { selectedTurnIndices }),
           ...(searchable === undefined ? {} : { searchable }),
+          ...(stage === true ? { deliveryMode: 'stage_draft' } : {}),
+          ...(note === undefined ? {} : { note }),
           ...(operationId === undefined ? {} : { operationId })
         });
         data = shared;

@@ -944,14 +944,21 @@ describe('CWUX-2 ChatWorkspace header badges, lazy ChatWorkspaceDrawer, runtime 
       expect(within(drawer).getByText('index.ts')).toBeVisible();
     });
 
-    // Click '插入路径' & '@ 引用' on src/index.ts
+    // Click '插入路径' & '引用到输入框 (@)' via file row context menu on src/index.ts
     const indexRow = within(drawer).getByText('index.ts').closest('.workspace-tree__file-row') as HTMLElement;
-    await user.click(within(indexRow).getByRole('button', { name: '插入路径' }));
+    fireEvent.contextMenu(indexRow);
+    await user.click(screen.getByRole('menuitem', { name: '插入路径' }));
     expect((screen.getByLabelText('给 前端工程师 发消息') as HTMLTextAreaElement).value).toBe('`src/index.ts`');
 
-    await user.click(within(indexRow).getByRole('button', { name: '@ 引用' }));
+    fireEvent.contextMenu(indexRow);
+    await user.click(screen.getByRole('menuitem', { name: '引用到输入框 (@)' }));
     expect(screen.getByText('src/index.ts')).toBeVisible();
-    expect(within(indexRow).getByRole('button', { name: '已引用' })).toBeDisabled();
+    fireEvent.contextMenu(indexRow);
+    expect(screen.getByRole('menuitem', { name: /引用到输入框 \(@\)/ })).toHaveAttribute(
+      'aria-disabled',
+      'true'
+    );
+    fireEvent.keyDown(document, { key: 'Escape' });
 
     // Switch to 'Git 变更' tab
     await user.click(within(drawer).getByRole('tab', { name: /Git 变更/ }));
@@ -1101,8 +1108,11 @@ describe('CWUX-2 ChatWorkspace header badges, lazy ChatWorkspaceDrawer, runtime 
     await waitFor(() => {
       expect(within(drawer).getByText('readme.md')).toBeVisible();
     });
-    expect(within(drawer).getByRole('button', { name: '插入路径' })).toBeVisible();
-    expect(within(drawer).queryByRole('button', { name: /@ 引用/ })).toBeNull();
+    const readmeRow = within(drawer).getByText('readme.md').closest('.workspace-tree__file-row') as HTMLElement;
+    fireEvent.contextMenu(readmeRow);
+    expect(screen.getByRole('menuitem', { name: '插入路径' })).toBeVisible();
+    expect(screen.queryByRole('menuitem', { name: /引用到输入框 \(@\)/ })).toBeNull();
+    fireEvent.keyDown(document, { key: 'Escape' });
     expect(within(drawer).getByText(/可在启动服务时配置/)).toBeVisible();
     expect(within(drawer).getByText('SIDERA_PROJECT_ROOT')).toBeVisible();
   });
@@ -1435,9 +1445,13 @@ describe('CWUX-2 ChatWorkspace header badges, lazy ChatWorkspaceDrawer, runtime 
     await user.click(within(drawer).getByRole('tab', { name: /Git 变更/ }));
     const symRow = within(drawer).getByText('symlink-hello.ts').closest('.workspace-git__file') as HTMLElement;
     const okRow = within(drawer).getByText('src/ok.ts').closest('.workspace-git__file') as HTMLElement;
-    expect(within(symRow).getByRole('button', { name: '插入路径' })).toBeVisible();
-    expect(within(symRow).queryByRole('button', { name: /@ 引用/ })).toBeNull();
-    expect(within(okRow).getByRole('button', { name: '@ 引用' })).toBeVisible();
+    fireEvent.contextMenu(symRow);
+    expect(screen.getByRole('menuitem', { name: '插入路径' })).toBeVisible();
+    expect(screen.queryByRole('menuitem', { name: /引用到输入框 \(@\)/ })).toBeNull();
+    fireEvent.keyDown(document, { key: 'Escape' });
+    fireEvent.contextMenu(okRow);
+    expect(screen.getByRole('menuitem', { name: '引用到输入框 (@)' })).toBeVisible();
+    fireEvent.keyDown(document, { key: 'Escape' });
 
     // Switch back to 文件 -> must NOT remain stuck on loading; auto-retries and renders `src`
     await user.click(within(drawer).getByRole('tab', { name: '文件' }));
@@ -1921,9 +1935,18 @@ describe('CWUX-2 ChatWorkspace header badges, lazy ChatWorkspaceDrawer, runtime 
     await user.click((screen.queryByRole('button', { name: '工作区文件' }) ?? screen.getByRole('button', { name: '打开工作区文件面板' })));
     const drawer = await screen.findByRole('complementary', { name: '工作区文件与 Git 变更' });
     await user.click(within(drawer).getByRole('tab', { name: /Git 变更/ }));
-    expect(within(drawer).getByText('a-only.ts')).toBeVisible();
-    expect(within(drawer).getByRole('button', { name: '插入路径' })).toBeEnabled();
-    expect(within(drawer).getByRole('button', { name: /@ 引用/ })).toBeEnabled();
+    const aOnlyRow = within(drawer).getByText('a-only.ts').closest('.workspace-git__file') as HTMLElement;
+    expect(aOnlyRow).toBeVisible();
+    fireEvent.contextMenu(aOnlyRow);
+    expect(screen.getByRole('menuitem', { name: '插入路径' })).not.toHaveAttribute(
+      'aria-disabled',
+      'true'
+    );
+    expect(screen.getByRole('menuitem', { name: '引用到输入框 (@)' })).not.toHaveAttribute(
+      'aria-disabled',
+      'true'
+    );
+    fireEvent.keyDown(document, { key: 'Escape' });
 
     await user.click(within(drawer).getByRole('button', { name: '刷新工作区' }));
     await waitFor(() => {

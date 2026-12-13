@@ -23,6 +23,9 @@ export type TaskShareTargetKind = (typeof TASK_SHARE_TARGET_KINDS)[number];
 export const TASK_SHARE_MODES = ['selected_turns', 'summary_and_index'] as const;
 export type TaskShareMode = (typeof TASK_SHARE_MODES)[number];
 
+export const TASK_SHARE_DELIVERY_MODES = ['send_now', 'stage_draft'] as const;
+export type TaskShareDeliveryMode = (typeof TASK_SHARE_DELIVERY_MODES)[number];
+
 export interface ProjectTaskSpace {
   readonly projectKey: string;
   readonly displayName: string;
@@ -286,14 +289,18 @@ export interface CreateConversationShareInput {
   readonly summaryMarkdown?: string;
   readonly selectedTurnIndices?: readonly number[];
   readonly searchable?: boolean;
+  readonly deliveryMode?: TaskShareDeliveryMode;
+  readonly note?: string;
   readonly operationId?: string;
 }
 
 export interface CreateConversationShareResult {
   readonly share: TaskShare;
   readonly task?: TaskItemView;
+  readonly targetChatId?: string;
   readonly deliveredChatId?: string;
   readonly deliveredInputId?: string;
+  readonly stagedEnvelopeMarkdown?: string;
 }
 
 export interface SearchSharedConversationResult {

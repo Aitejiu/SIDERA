@@ -4,6 +4,8 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
+  Copy,
+  ExternalLink,
   FileDiff,
   FileText,
   Folder,
@@ -21,12 +23,18 @@ import {
 
 import { chatApi } from '../../shared/api/client.js';
 import {
+  StudioContextMenu,
+  useContextMenuTrigger,
+  type StudioContextMenuAnchor,
+  type StudioContextMenuItem
+} from '../../shared/ui/StudioContextMenu.js';
+import {
   RIGHT_PANEL_WIDTH_DEFAULT,
   RIGHT_PANEL_WIDTH_MAX,
   RIGHT_PANEL_WIDTH_WIDE
 } from '../../app/workbenchLayoutPrefs.js';
 import { ChatCopyButton } from './ChatCopyButton.js';
-import { OpenInAppButton } from './OpenInAppButton.js';
+import { OpenInAppButton, getPreferredLocalAppId } from './OpenInAppButton.js';
 import type { TurnDiffReviewRequest } from './TurnChangesCard.js';
 import { WorkspaceDiffReviewPane } from './WorkspaceDiffReviewPane.js';
 import { WorkspaceFilePreviewPane } from './WorkspaceFilePreviewPane.js';
@@ -212,6 +220,34 @@ export function ChatWorkspaceDrawer({
   );
   const [expandedDirs, setExpandedDirs] = useState<ReadonlySet<string>>(() => new Set());
   const [dirStates, setDirStates] = useState<Readonly<Record<string, TreeDirectoryState>>>({});
+  const [rowMenu, setRowMenu] = useState<{
+    readonly anchor: StudioContextMenuAnchor;
+    readonly path: string;
+    readonly isDirectory: boolean;
+    readonly expandable?: boolean;
+    readonly isExpanded?: boolean;
+    readonly deleted?: boolean;
+    readonly referenceable: boolean;
+    readonly hasGitChange: boolean;
+  } | null>(null);
+  const openRowMenu = useCallback(
+    (
+      payload: {
+        readonly path: string;
+        readonly isDirectory: boolean;
+        readonly expandable?: boolean;
+        readonly isExpanded?: boolean;
+        readonly deleted?: boolean;
+        readonly referenceable: boolean;
+        readonly hasGitChange: boolean;
+      },
+      anchor: StudioContextMenuAnchor
+    ) => {
+      setRowMenu({ ...payload, anchor });
+    },
+    []
+  );
+  const bindRowMenu = useContextMenuTrigger(openRowMenu);
   const treeControllersRef = useRef<Map<string, AbortController>>(new Map());
   const treeGenerationRef = useRef(0);
   const contextKeyRef = useRef('');
@@ -389,6 +425,7 @@ export function ChatWorkspaceDrawer({
       if (focusTarget === null || container.contains(focusTarget)) return;
       if (focusTarget.closest?.('[data-open-in-app-menu]')) return;
       if (focusTarget.closest?.('[data-studio-select-popup]')) return;
+      if (focusTarget.closest?.('[data-studio-context-menu]')) return;
       const otherDialog = focusTarget.closest?.('[role="dialog"]');
       if (otherDialog && otherDialog !== container) return;
       (closeBtnRef.current ?? container).focus();
@@ -417,11 +454,158 @@ export function ChatWorkspaceDrawer({
     [projectRefs]
   );
 
+  const refLimitReached = projectRefs.length >= 20;
+
+  const toggleDirectory = useCallback(
+    (dirPath: string) => {
+      setExpandedDirs((current) => {
+        const next = new Set(current);
+        if (next.has(dirPath)) {
+          next.delete(dirPath);
+          return next;
+        }
+        next.add(dirPath);
+        return next;
+      });
+      if (dirStates[dirPath] === undefined) {
+        void fetchTreeDir(dirPath, treeGenerationRef.current);
+      }
+    },
+    [dirStates, fetchTreeDir]
+  );
+
+  const rowMenuItems = useMemo<readonly StudioContextMenuItem[]>(() => {
+    if (rowMenu === null) return [];
+    const { path, isDirectory, expandable, isExpanded, deleted, referenceable, hasGitChange } =
+      rowMenu;
+    const alreadyReferenced = referencedPaths.has(path);
+    const canInsert = canInsertWorkspacePath(path);
+    const items: StudioContextMenuItem[] = [];
+    if (isDirectory) {
+      if (expandable) {
+        items.push({
+          key: 'toggle-dir',
+          label: isExpanded ? '收起目录' : '展开目录',
+          icon: isExpanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />,
+          onSelect: () => toggleDirectory(path)
+        });
+      }
+      if (canInsert) {
+        items.push({
+          key: 'insert-dir-path',
+          label: '插入路径',
+          icon: <Plus size={13} />,
+          onSelect: () => onInsertPath(path)
+        });
+      }
+      items.push({
+        key: 'copy-dir-path',
+        label: '复制相对路径',
+        icon: <Copy size={13} />,
+        dividerBefore: items.length > 0,
+        onSelect: () => {
+          void navigator.clipboard?.writeText(path).catch(() => undefined);
+        }
+      });
+      items.push({
+        key: 'open-dir-external',
+        label: '在外部应用打开',
+        icon: <ExternalLink size={13} />,
+        onSelect: () => {
+          const preferredAppId = getPreferredLocalAppId();
+          void chatApi
+            .openLocalWorkspaceTarget(chatId, {
+              relativePath: path,
+              ...(preferredAppId === null ? {} : { appId: preferredAppId })
+            })
+            .catch(() => undefined);
+        }
+      });
+      return items;
+    }
+
+    if (referenceable) {
+      items.push({
+        key: 'ref-file',
+        label: '引用到输入框 (@)',
+        icon: alreadyReferenced ? <Check size={13} /> : <AtSign size={13} />,
+        disabled: alreadyReferenced || refLimitReached,
+        note: alreadyReferenced ? '已引用' : refLimitReached ? '已达 20 项上限' : undefined,
+        onSelect: () => onAddProjectRef(path)
+      });
+    }
+    if (canInsert) {
+      items.push({
+        key: 'insert-file-path',
+        label: '插入路径',
+        icon: <Plus size={13} />,
+        onSelect: () => onInsertPath(path)
+      });
+    }
+    if (!deleted && onOpenFilePreview !== undefined) {
+      items.push({
+        key: 'preview-file',
+        label: '查看原文件',
+        icon: <FileText size={13} />,
+        dividerBefore: items.length > 0,
+        onSelect: () => onOpenFilePreview({ relativePath: path })
+      });
+    }
+    if (hasGitChange) {
+      items.push({
+        key: 'view-diff',
+        label: '查看变更对比',
+        icon: <FileDiff size={13} />,
+        dividerBefore: items.length > 0 && deleted,
+        onSelect: () => {
+          onCloseFilePreview?.();
+          onTabChange('diff');
+        }
+      });
+    }
+    items.push({
+      key: 'copy-relative-path',
+      label: '复制相对路径',
+      icon: <Copy size={13} />,
+      dividerBefore: items.length > 0,
+      onSelect: () => {
+        void navigator.clipboard?.writeText(path).catch(() => undefined);
+      }
+    });
+    if (!deleted) {
+      items.push({
+        key: 'open-file-external',
+        label: '在外部应用打开',
+        icon: <ExternalLink size={13} />,
+        onSelect: () => {
+          const preferredAppId = getPreferredLocalAppId();
+          void chatApi
+            .openLocalWorkspaceTarget(chatId, {
+              relativePath: path,
+              ...(preferredAppId === null ? {} : { appId: preferredAppId })
+            })
+            .catch(() => undefined);
+        }
+      });
+    }
+    return items;
+  }, [
+    chatId,
+    onAddProjectRef,
+    onCloseFilePreview,
+    onInsertPath,
+    onOpenFilePreview,
+    onTabChange,
+    refLimitReached,
+    referencedPaths,
+    rowMenu,
+    toggleDirectory
+  ]);
+
   if (!open) return null;
 
   const git = workspaceSummary?.git ?? null;
   const projectAuthorized = workspaceSummary?.projectContextAuthorized === true;
-  const refLimitReached = projectRefs.length >= 20;
   const normalizedFilter = filterText.trim().toLowerCase();
   const wideTarget = Math.min(RIGHT_PANEL_WIDTH_WIDE, maxWidth ?? RIGHT_PANEL_WIDTH_MAX);
   const wideThreshold = Math.min(520, wideTarget);
@@ -429,21 +613,6 @@ export function ChatWorkspaceDrawer({
   const isWide = !wideToggleDisabled &&
     (currentWidth ?? RIGHT_PANEL_WIDTH_DEFAULT) >= wideThreshold;
   const wideToggleLabel = isWide ? '恢复标准宽' : '加宽检视';
-
-  const toggleDirectory = (dirPath: string) => {
-    setExpandedDirs((current) => {
-      const next = new Set(current);
-      if (next.has(dirPath)) {
-        next.delete(dirPath);
-        return next;
-      }
-      next.add(dirPath);
-      return next;
-    });
-    if (dirStates[dirPath] === undefined) {
-      void fetchTreeDir(dirPath, treeGenerationRef.current);
-    }
-  };
 
   const entryMatchesFilter = (entry: ChatWorkspaceTreeEntry, query: string): boolean => {
     if (query === '') return true;
@@ -522,8 +691,6 @@ export function ChatWorkspaceDrawer({
               (expandedDirs.has(entry.path) ||
                 (normalizedFilter !== '' && hasFilteredDescendant(entry.path, normalizedFilter)));
             const gitChange = gitChangedByPath.get(entry.path);
-            const alreadyReferenced = referencedPaths.has(entry.path);
-            const canInsert = entry.kind === 'file' && canInsertWorkspacePath(entry.path);
             const indentStyle = { paddingLeft: `${depth * 14 + 8}px` };
 
             return (
@@ -538,6 +705,14 @@ export function ChatWorkspaceDrawer({
                       onClick={() => {
                         if (entry.expandable) toggleDirectory(entry.path);
                       }}
+                      {...bindRowMenu({
+                        path: entry.path,
+                        isDirectory: true,
+                        expandable: entry.expandable,
+                        isExpanded,
+                        referenceable: false,
+                        hasGitChange: false
+                      })}
                     >
                       {entry.expandable ? (
                         isExpanded ? (
@@ -560,7 +735,18 @@ export function ChatWorkspaceDrawer({
                       ) : null}
                     </button>
                   ) : (
-                    <div className="workspace-tree__file-row">
+                    <div
+                      className="workspace-tree__file-row"
+                      {...(entry.kind === 'file'
+                        ? bindRowMenu({
+                            path: entry.path,
+                            isDirectory: false,
+                            deleted: gitChange?.status === 'deleted',
+                            referenceable: entry.referenceable,
+                            hasGitChange: gitChange !== undefined
+                          })
+                        : {})}
+                    >
                       <span className="workspace-tree__file-label">
                         {entry.kind === 'symlink' ? (
                           <Link2 size={13} aria-hidden="true" />
@@ -572,7 +758,7 @@ export function ChatWorkspaceDrawer({
                             type="button"
                             className="workspace-tree__file-btn workspace-tree__name"
                             onClick={() => onOpenFilePreview({ relativePath: entry.path })}
-                            title={`预览文件 ${entry.path}`}
+                            title={`预览文件 ${entry.path}（右键查看更多操作）`}
                           >
                             {entry.name}
                           </button>
@@ -600,45 +786,6 @@ export function ChatWorkspaceDrawer({
                             {gitStatusCodeLabel(gitChange.status)}
                           </span>
                         ) : null}
-                        {entry.kind === 'file' ? (
-                          <span className="workspace-tree__actions">
-                            <OpenInAppButton chatId={chatId} relativePath={entry.path} compact />
-                            <ChatCopyButton source={entry.path} kind="code" />
-                            {canInsert ? (
-                              <button
-                                type="button"
-                                className="workspace-tree__action-btn"
-                                aria-label="插入路径"
-                                onClick={() => onInsertPath(entry.path)}
-                                title={`插入路径 \`${entry.path}\``}
-                              >
-                                <Plus size={12} aria-hidden="true" />
-                              </button>
-                            ) : null}
-                            {entry.referenceable ? (
-                              <button
-                                type="button"
-                                className="workspace-tree__action-btn"
-                                aria-label={alreadyReferenced ? '已引用' : '@ 引用'}
-                                disabled={alreadyReferenced || refLimitReached}
-                                title={
-                                  alreadyReferenced
-                                    ? '已添加到当前输入引用'
-                                    : refLimitReached
-                                      ? '项目引用已达 20 项上限'
-                                      : `添加 @ 引用：${entry.path}`
-                                }
-                                onClick={() => onAddProjectRef(entry.path)}
-                              >
-                                {alreadyReferenced ? (
-                                  <Check size={12} aria-hidden="true" />
-                                ) : (
-                                  <AtSign size={12} aria-hidden="true" />
-                                )}
-                              </button>
-                            ) : null}
-                          </span>
-                        ) : null}
                       </div>
                     </div>
                   )}
@@ -658,10 +805,18 @@ export function ChatWorkspaceDrawer({
   };
 
   const renderGitFileRow = (file: ChatWorkspaceChangedFile) => {
-    const alreadyReferenced = referencedPaths.has(file.path);
-    const canInsert = canInsertWorkspacePath(file.path);
     return (
-      <li key={file.path} className="workspace-git__file workspace-tree__file-row">
+      <li
+        key={file.path}
+        className="workspace-git__file workspace-tree__file-row"
+        {...bindRowMenu({
+          path: file.path,
+          isDirectory: false,
+          deleted: file.status === 'deleted',
+          referenceable: file.referenceable,
+          hasGitChange: true
+        })}
+      >
         <div className="workspace-git__file-info">
           <FileText size={13} aria-hidden="true" />
           {file.status !== 'deleted' && onOpenFilePreview !== undefined ? (
@@ -669,7 +824,7 @@ export function ChatWorkspaceDrawer({
               type="button"
               className="workspace-tree__file-btn workspace-tree__name"
               onClick={() => onOpenFilePreview({ relativePath: file.path })}
-              title={`预览文件 ${file.path}`}
+              title={`预览文件 ${file.path}（右键查看更多操作）`}
             >
               {file.path}
             </button>
@@ -695,53 +850,6 @@ export function ChatWorkspaceDrawer({
             title={file.status}
           >
             {gitStatusCodeLabel(file.status)}
-          </span>
-          <span className="workspace-tree__actions">
-            {file.status !== 'deleted' && onOpenFilePreview !== undefined ? (
-              <button
-                type="button"
-                className="workspace-tree__action-btn"
-                aria-label={`查看原文件 ${file.path}`}
-                title={`查看原文件 ${file.path}`}
-                onClick={() => onOpenFilePreview({ relativePath: file.path })}
-              >
-                <FileText size={12} aria-hidden="true" />
-              </button>
-            ) : null}
-            <ChatCopyButton source={file.path} kind="code" />
-            {canInsert ? (
-              <button
-                type="button"
-                className="workspace-tree__action-btn"
-                aria-label="插入路径"
-                title={`插入路径 \`${file.path}\``}
-                onClick={() => onInsertPath(file.path)}
-              >
-                <Plus size={12} aria-hidden="true" />
-              </button>
-            ) : null}
-            {file.referenceable ? (
-              <button
-                type="button"
-                className="workspace-tree__action-btn"
-                aria-label={alreadyReferenced ? '已引用' : '@ 引用'}
-                disabled={alreadyReferenced || refLimitReached}
-                title={
-                  alreadyReferenced
-                    ? '已添加到当前输入引用'
-                    : refLimitReached
-                      ? '项目引用已达 20 项上限'
-                      : `添加 @ 引用：${file.path}`
-                }
-                onClick={() => onAddProjectRef(file.path)}
-              >
-                {alreadyReferenced ? (
-                  <Check size={12} aria-hidden="true" />
-                ) : (
-                  <AtSign size={12} aria-hidden="true" />
-                )}
-              </button>
-            ) : null}
           </span>
         </div>
       </li>
@@ -962,6 +1070,7 @@ export function ChatWorkspaceDrawer({
           if (event.defaultPrevented) return;
           const activeInMenu = document.activeElement as HTMLElement | null;
           if (activeInMenu?.closest?.('[data-open-in-app-menu="true"]')) return;
+          if (activeInMenu?.closest?.('[data-studio-context-menu="true"]')) return;
           if (event.key === 'Escape') {
             event.preventDefault();
             event.stopPropagation();
@@ -1198,6 +1307,13 @@ export function ChatWorkspaceDrawer({
           </div>
         </div>
       </aside>
+      <StudioContextMenu
+        open={rowMenu !== null}
+        anchor={rowMenu?.anchor ?? null}
+        ariaLabel={rowMenu !== null ? `${rowMenu.path} 的文件操作` : '工作区文件操作'}
+        items={rowMenuItems}
+        onClose={() => setRowMenu(null)}
+      />
     </>
   );
 }
