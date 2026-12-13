@@ -416,6 +416,22 @@
   height: 100%;
 }
 
+.wt-viewport .xterm,
+.wt-viewport .xterm .xterm-viewport,
+.wt-viewport .xterm .xterm-screen {
+  background-color: var(--surface) !important;
+}
+
+.wt-viewport .xterm .xterm-viewport {
+  overflow-y: auto;
+}
+
+[data-theme="dark"] .wt-viewport .xterm,
+[data-theme="dark"] .wt-viewport .xterm .xterm-viewport,
+[data-theme="dark"] .wt-viewport .xterm .xterm-screen {
+  background-color: var(--canvas) !important;
+}
+
 .wt-drawer__empty {
   flex: 1 1 auto;
   display: flex;

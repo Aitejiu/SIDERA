@@ -1,8 +1,10 @@
 import { randomUUID } from 'node:crypto';
 import {
   chmodSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   realpathSync,
   rmSync,
   symlinkSync,
@@ -15,6 +17,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { createSideraApp, type SideraApp } from '../src/app.js';
 import {
+  LocalAppError,
   discoverLocalApps,
   openLocalTarget,
   type LocalAppExecutor
@@ -225,9 +228,13 @@ describe('Task 1: local native terminal discovery & launch', () => {
     mkdirSync(ghosttyBundle, { recursive: true });
     mkdirSync(projectDir, { recursive: true });
 
-    const calls: Array<{ command: string; args: readonly string[]; shell: false }> = [];
+    const calls: Array<{
+      command: string;
+      args: readonly string[];
+      options: { readonly shell: false; readonly detached?: boolean };
+    }> = [];
     const executor: LocalAppExecutor = vi.fn(async (command, args, options) => {
-      calls.push({ command, args, shell: options.shell });
+      calls.push({ command, args, options });
     });
 
     const result = await openLocalTarget({
@@ -248,7 +255,7 @@ describe('Task 1: local native terminal discovery & launch', () => {
       {
         command: 'open',
         args: ['-a', ghosttyBundle, projectDir],
-        shell: false
+        options: { shell: false }
       }
     ]);
   });
@@ -301,9 +308,13 @@ describe('Task 1: local native terminal discovery & launch', () => {
     writeFileSync(weztermBin, '#!/bin/sh\nexit 0\n', 'utf8');
     chmodSync(weztermBin, 0o755);
 
-    const calls: Array<{ command: string; args: readonly string[]; shell: false }> = [];
+    const calls: Array<{
+      command: string;
+      args: readonly string[];
+      options: { readonly shell: false; readonly detached?: boolean };
+    }> = [];
     const executor: LocalAppExecutor = vi.fn(async (command, args, options) => {
-      calls.push({ command, args, shell: options.shell });
+      calls.push({ command, args, options });
     });
 
     const result = await openLocalTarget({
@@ -323,9 +334,110 @@ describe('Task 1: local native terminal discovery & launch', () => {
       {
         command: weztermBin,
         args: ['start', '--cwd', projectDir],
-        shell: false
+        options: { shell: false, detached: true }
       }
     ]);
+  });
+
+  it('launches long-lived CLI terminals detached via real defaultLocalAppExecutor without 5s kill and surfaces broken binaries as 502', async () => {
+    const root = createTempDir();
+    const binDir = path.join(root, 'bin');
+    const projectDir = path.join(root, 'repo');
+    const pidFile = path.join(root, 'terminal.pid');
+    mkdirSync(binDir, { recursive: true });
+    mkdirSync(projectDir, { recursive: true });
+
+    // Long-lived foreground process simulating alacritty/kitty/ghostty GUI window
+    const ghosttyBin = path.join(binDir, 'ghostty');
+    writeFileSync(
+      ghosttyBin,
+      `#!/bin/sh\necho $$ > "${pidFile}"\nexec sleep 30\n`,
+      'utf8'
+    );
+    chmodSync(ghosttyBin, 0o755);
+
+    // Broken binary (nonexistent interpreter -> ENOENT on spawn)
+    const brokenBin = path.join(binDir, 'kitty');
+    writeFileSync(brokenBin, '#!/nonexistent/sidera-missing-interpreter\n', 'utf8');
+    chmodSync(brokenBin, 0o755);
+
+    // Immediate non-zero crash binary (use OS /usr/bin/false when present to avoid macOS XProtect delay on fresh scripts)
+    const crashBin = path.join(binDir, 'alacritty');
+    if (existsSync('/usr/bin/false')) {
+      symlinkSync('/usr/bin/false', crashBin);
+    } else {
+      writeFileSync(crashBin, '#!/bin/sh\nexit 2\n', 'utf8');
+      chmodSync(crashBin, 0o755);
+    }
+
+    let spawnedPid = 0;
+    try {
+      const startedAt = Date.now();
+      const result = await openLocalTarget({
+        targetPath: projectDir,
+        isDirectory: true,
+        appId: 'ghostty',
+        discoverOptions: {
+          platform: 'linux',
+          applicationsDirs: [],
+          pathEnv: binDir
+        }
+      });
+      const elapsedMs = Date.now() - startedAt;
+
+      expect(result.opened).toBe(true);
+      expect(result.appId).toBe('ghostty');
+      expect(elapsedMs).toBeLessThan(1_000);
+
+      await waitForCondition(() => existsSync(pidFile) && readFileSync(pidFile, 'utf8').trim() !== '');
+      spawnedPid = Number(readFileSync(pidFile, 'utf8').trim());
+      expect(spawnedPid).toBeGreaterThan(1);
+      expect(isProcessAlive(spawnedPid)).toBe(true);
+
+      // Broken binary immediately rejects with 502 local_open_failed
+      await expect(
+        openLocalTarget({
+          targetPath: projectDir,
+          isDirectory: true,
+          appId: 'kitty',
+          discoverOptions: {
+            platform: 'linux',
+            applicationsDirs: [],
+            pathEnv: binDir
+          }
+        })
+      ).rejects.toMatchObject({
+        name: 'LocalAppError',
+        status: 502,
+        code: 'local_open_failed'
+      });
+
+      // Immediate non-zero exit also rejects with 502 local_open_failed
+      await expect(
+        openLocalTarget({
+          targetPath: projectDir,
+          isDirectory: true,
+          appId: 'alacritty',
+          discoverOptions: {
+            platform: 'linux',
+            applicationsDirs: [],
+            pathEnv: binDir
+          }
+        })
+      ).rejects.toBeInstanceOf(LocalAppError);
+    } finally {
+      if (spawnedPid > 1) {
+        try {
+          process.kill(-spawnedPid, 'SIGKILL');
+        } catch {
+          try {
+            process.kill(spawnedPid, 'SIGKILL');
+          } catch {
+            // Already exited.
+          }
+        }
+      }
+    }
   });
 });
 

@@ -76,14 +76,11 @@ function clampRows(rows: number): number {
   return Math.max(5, Math.min(200, Math.round(rows)));
 }
 
-export interface TerminalViewportHandle {
-  clearSelection(): void;
-  focus(): void;
-}
-
 export interface TerminalViewportProps {
   readonly chatId: string;
   readonly terminalId: string;
+  readonly initialCols: number;
+  readonly initialRows: number;
   readonly status: 'running' | 'exited';
   readonly clearSelectionSignal: number;
   readonly onSelectionChange: (selectedText: string) => void;
@@ -93,6 +90,8 @@ export interface TerminalViewportProps {
 export function TerminalViewport({
   chatId,
   terminalId,
+  initialCols,
+  initialRows,
   status,
   clearSelectionSignal,
   onSelectionChange,
@@ -100,6 +99,8 @@ export function TerminalViewport({
 }: TerminalViewportProps) {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const terminalRef = useRef<Terminal | null>(null);
+  const initialSizeRef = useRef({ cols: initialCols, rows: initialRows });
+  initialSizeRef.current = { cols: initialCols, rows: initialRows };
   const statusRef = useRef(status);
   statusRef.current = status;
   const onSelectionChangeRef = useRef(onSelectionChange);
@@ -116,7 +117,12 @@ export function TerminalViewport({
     const host = hostRef.current;
     if (host === null) return;
 
+    const serverCols = clampCols(initialSizeRef.current.cols);
+    const serverRows = clampRows(initialSizeRef.current.rows);
+
     const term = new Terminal({
+      cols: serverCols,
+      rows: serverRows,
       cursorBlink: true,
       fontSize: 12.5,
       lineHeight: 1.35,
@@ -136,8 +142,8 @@ export function TerminalViewport({
       term.write(initialBuffer.text);
     }
 
-    let lastCols = term.cols;
-    let lastRows = term.rows;
+    let lastCols = serverCols;
+    let lastRows = serverRows;
     let fitRafId = 0;
     let disposed = false;
 

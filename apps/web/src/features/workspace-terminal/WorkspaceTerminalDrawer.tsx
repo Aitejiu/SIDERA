@@ -548,6 +548,8 @@ export function WorkspaceTerminalDrawerSlot({
             key={activeSession.terminalId}
             chatId={chatId}
             terminalId={activeSession.terminalId}
+            initialCols={activeSession.cols}
+            initialRows={activeSession.rows}
             status={activeSession.status}
             clearSelectionSignal={clearSelectionSignal}
             onSelectionChange={setSelectedText}

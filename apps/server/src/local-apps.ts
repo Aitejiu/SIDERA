@@ -1,4 +1,4 @@
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { constants as fsConstants, statSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -24,10 +24,15 @@ export interface LocalAppExecRequest {
   readonly args: readonly string[];
 }
 
+export interface LocalAppExecutorOptions {
+  readonly shell: false;
+  readonly detached?: boolean;
+}
+
 export type LocalAppExecutor = (
   command: string,
   args: readonly string[],
-  options: { readonly shell: false }
+  options: LocalAppExecutorOptions
 ) => Promise<void>;
 
 export interface OpenLocalTargetInput {
@@ -320,8 +325,76 @@ export function discoverLocalApps(
   return apps;
 }
 
-export const defaultLocalAppExecutor: LocalAppExecutor = (command, args, options) =>
-  new Promise((resolve, reject) => {
+const DETACHED_LAUNCH_SETTLE_MS = 120;
+
+export const defaultLocalAppExecutor: LocalAppExecutor = (command, args, options) => {
+  if (options.detached === true) {
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      let settleTimer: ReturnType<typeof setTimeout> | undefined;
+      let child: ReturnType<typeof spawn>;
+
+      try {
+        child = spawn(command, [...args], {
+          shell: false,
+          detached: true,
+          stdio: 'ignore',
+          windowsHide: true
+        });
+      } catch (error) {
+        reject(error instanceof Error ? error : new Error(String(error)));
+        return;
+      }
+
+      const finish = (error?: Error) => {
+        if (settled) return;
+        settled = true;
+        if (settleTimer !== undefined) {
+          clearTimeout(settleTimer);
+          settleTimer = undefined;
+        }
+        child.removeListener('error', onError);
+        child.removeListener('spawn', onSpawn);
+        child.removeListener('exit', onEarlyExit);
+        if (error !== undefined) {
+          reject(error);
+          return;
+        }
+        child.unref();
+        resolve();
+      };
+
+      const onError = (error: Error) => {
+        finish(error);
+      };
+
+      const onSpawn = () => {
+        if (settled) return;
+        settleTimer = setTimeout(() => {
+          finish();
+        }, DETACHED_LAUNCH_SETTLE_MS);
+        settleTimer.unref?.();
+      };
+
+      const onEarlyExit = (code: number | null, signal: NodeJS.Signals | null) => {
+        if (code === 0) {
+          finish();
+          return;
+        }
+        const reason =
+          signal !== null
+            ? `exited immediately with signal ${signal}`
+            : `exited immediately with code ${code ?? 'unknown'}`;
+        finish(new Error(`Terminal launcher '${path.basename(command)}' ${reason}.`));
+      };
+
+      child.once('error', onError);
+      child.once('spawn', onSpawn);
+      child.once('exit', onEarlyExit);
+    });
+  }
+
+  return new Promise((resolve, reject) => {
     execFile(
       command,
       [...args],
@@ -339,6 +412,7 @@ export const defaultLocalAppExecutor: LocalAppExecutor = (command, args, options
       }
     );
   });
+};
 
 function buildOpenInvocation(
   app: LocalAppDescriptor,
@@ -437,8 +511,12 @@ export async function openLocalTarget(
     platform
   );
   const executor = input.executor ?? defaultLocalAppExecutor;
+  const execOptions: LocalAppExecutorOptions =
+    app.kind === 'terminal' && invocation.command !== 'open'
+      ? { shell: false, detached: true }
+      : { shell: false };
   try {
-    await executor(invocation.command, invocation.args, { shell: false });
+    await executor(invocation.command, invocation.args, execOptions);
   } catch (error) {
     throw new LocalAppError(
       502,

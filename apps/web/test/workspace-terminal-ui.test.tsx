@@ -20,13 +20,14 @@ interface MockTerminalRecord {
 }
 
 const xtermHarness = vi.hoisted(() => ({
-  instances: [] as MockTerminalRecord[]
+  instances: [] as MockTerminalRecord[],
+  fitDimensions: null as { cols: number; rows: number } | null
 }));
 
 vi.mock('@xterm/xterm', () => {
   class MockTerminal {
-    cols = 120;
-    rows = 30;
+    cols: number;
+    rows: number;
     options: Record<string, unknown>;
     private dataListeners = new Set<(data: string) => void>();
     private selectionListeners = new Set<() => void>();
@@ -34,6 +35,8 @@ vi.mock('@xterm/xterm', () => {
     private hostEl: HTMLElement | null = null;
 
     constructor(options: Record<string, unknown> = {}) {
+      this.cols = typeof options.cols === 'number' ? options.cols : 80;
+      this.rows = typeof options.rows === 'number' ? options.rows : 24;
       this.options = { ...options };
       this.record = {
         written: [],
@@ -110,9 +113,19 @@ vi.mock('@xterm/xterm', () => {
 
 vi.mock('@xterm/addon-fit', () => {
   class MockFitAddon {
-    activate() {}
-    fit() {}
-    dispose() {}
+    private terminal: { cols: number; rows: number } | null = null;
+    activate(terminal: { cols: number; rows: number }) {
+      this.terminal = terminal;
+    }
+    fit() {
+      if (this.terminal !== null && xtermHarness.fitDimensions !== null) {
+        this.terminal.cols = xtermHarness.fitDimensions.cols;
+        this.terminal.rows = xtermHarness.fitDimensions.rows;
+      }
+    }
+    dispose() {
+      this.terminal = null;
+    }
   }
   return { FitAddon: MockFitAddon };
 });
@@ -266,6 +279,7 @@ function renderHeader(chat: ChatSummary) {
 beforeEach(() => {
   localStorage.clear();
   xtermHarness.instances.length = 0;
+  xtermHarness.fitDimensions = null;
   FakeEventSource.instances.length = 0;
   clearLocalAppsCacheForTest();
   resetWorkspaceTerminalStoreForTests();
@@ -763,6 +777,70 @@ describe('Task 3: Workspace Terminal Drawer & Native Terminal Launcher UI', () =
     expect(await screen.findByText(/进程已结束（退出码 1）/)).toBeVisible();
     expect(trigger.querySelector('.wt-trigger__live-dot')).toBeNull();
     document.documentElement.removeAttribute('data-theme');
+  });
+
+  it('syncs POST /resize when FitAddon resolves to 80x24 against a 120x30 backend session', async () => {
+    xtermHarness.fitDimensions = { cols: 80, rows: 24 };
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (url === '/api/local-apps') return jsonResponse({ data: { apps: LOCAL_APPS } });
+      if (url === `/api/chats/${CHAT_ID}/terminals` && method === 'GET') {
+        return jsonResponse({
+          data: {
+            items: [
+              {
+                terminalId: TERM_1_ID,
+                chatId: CHAT_ID,
+                title: '终端 1',
+                cwd: '/workspace/my-repo',
+                shell: '/bin/zsh',
+                cols: 120,
+                rows: 30,
+                status: 'running',
+                exitCode: null,
+                signal: null,
+                pid: 4101,
+                latestSeq: 0,
+                createdAt: NOW,
+                exitedAt: null
+              }
+            ]
+          }
+        });
+      }
+      if (url === `/api/workspace-terminals/${TERM_1_ID}/resize` && method === 'POST') {
+        return jsonResponse({ data: { cols: 80, rows: 24 } });
+      }
+      return jsonResponse({ data: { accepted: true } });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    render(
+      <div>
+        <WorkspaceTerminalTrigger chatId={CHAT_ID} chatDirectory="/workspace/my-repo" />
+        <WorkspaceTerminalDrawerSlot
+          chatId={CHAT_ID}
+          chatDirectory="/workspace/my-repo"
+          onQuoteText={() => undefined}
+        />
+      </div>
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: '工作区终端' }));
+    await screen.findByLabelText('工作区终端抽屉');
+
+    await waitFor(() =>
+      expect(fetchMock).toHaveBeenCalledWith(
+        `/api/workspace-terminals/${TERM_1_ID}/resize`,
+        expect.objectContaining({
+          method: 'POST',
+          body: JSON.stringify({ cols: 80, rows: 24 })
+        })
+      )
+    );
+    expect(xtermHarness.instances.at(-1)?.options.cols).toBe(120);
+    expect(xtermHarness.instances.at(-1)?.options.rows).toBe(30);
   });
 
   it('complies strictly with SIDERA Web UI redlines across features/workspace-terminal', () => {
