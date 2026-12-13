@@ -60,6 +60,7 @@ import {
 import { clearObjectDrafts, hasAnyDrafts, hasObjectDrafts } from './app/objectDrafts.js';
 import type {
   ChatSummary,
+  ChatTopicGroupScope,
   ChatWorkspaceSummary,
   CredentialSummary,
   ResourceSummary,
@@ -135,7 +136,13 @@ function prefetchTaskKey(task: PrefetchTask): string {
 
 type Route =
   | { readonly kind: 'chat-list' }
-  | { readonly kind: 'chat-draft'; readonly roleId?: string; readonly directory?: string }
+  | {
+      readonly kind: 'chat-draft';
+      readonly roleId?: string;
+      readonly directory?: string;
+      readonly topic?: string;
+      readonly subtopic?: string;
+    }
   | { readonly kind: 'chat'; readonly id: string }
   | { readonly kind: 'roles' }
   | { readonly kind: 'role'; readonly id: string }
@@ -166,10 +173,14 @@ function readRoute(): Route {
     const params = new URLSearchParams(window.location.search);
     const roleId = params.get('roleId') ?? undefined;
     const directory = params.get('directory') ?? undefined;
+    const topic = params.get('topic') ?? undefined;
+    const subtopic = params.get('subtopic') ?? undefined;
     return {
       kind: 'chat-draft',
       ...(roleId === undefined || roleId === '' ? {} : { roleId }),
-      ...(directory === undefined || directory === '' ? {} : { directory })
+      ...(directory === undefined || directory === '' ? {} : { directory }),
+      ...(topic === undefined || topic === '' ? {} : { topic }),
+      ...(subtopic === undefined || subtopic === '' ? {} : { subtopic })
     };
   }
   const chat = pathname.match(/^\/chats\/([^/]+)\/?$/);
@@ -769,6 +780,17 @@ export function App() {
     previousAttentionIdsRef.current = attentionNow;
     chatActivityBaselineReadyRef.current = true;
     setChats(sorted);
+    setTabs((current) => {
+      let next = current;
+      for (const tab of current.tabs) {
+        if (tab.kind !== 'chat') continue;
+        const matched = chatsByIdRef.current.get(tab.id);
+        if (matched !== undefined && matched.title !== tab.title) {
+          next = renameObjectTab(next, 'chat', tab.id, matched.title);
+        }
+      }
+      return next;
+    });
   }, [confirmBackgroundCompletion]);
 
   const refreshChatsTask = useCallback(async (): Promise<void> => {
@@ -1625,20 +1647,58 @@ export function App() {
     setTabs((current) => ({ ...current, activeKey: null }));
   }, [go]);
 
-  const handleNewChatInProject = useCallback(
-    (directory: string, roleId?: string) => {
+  const handleNewChatInTopic = useCallback(
+    (options: {
+      readonly directory?: string;
+      readonly roleId?: string;
+      readonly topic?: string;
+      readonly subtopic?: string;
+    }) => {
       setDraftFocusNonce((current) => current + 1);
       const query = new URLSearchParams();
-      if (roleId !== undefined && roleId !== '') query.set('roleId', roleId);
-      query.set('directory', directory);
-      go(`/chats/new?${query.toString()}`, {
+      if (options.roleId !== undefined && options.roleId !== '') query.set('roleId', options.roleId);
+      if (options.directory !== undefined && options.directory !== '') {
+        query.set('directory', options.directory);
+      }
+      if (options.topic !== undefined && options.topic.trim() !== '') {
+        query.set('topic', options.topic.trim());
+      }
+      if (options.subtopic !== undefined && options.subtopic.trim() !== '') {
+        query.set('subtopic', options.subtopic.trim());
+      }
+      const qs = query.toString();
+      go(qs === '' ? '/chats/new' : `/chats/new?${qs}`, {
         kind: 'chat-draft',
-        directory,
-        ...(roleId === undefined ? {} : { roleId })
+        ...(options.directory === undefined || options.directory === ''
+          ? {}
+          : { directory: options.directory }),
+        ...(options.roleId === undefined || options.roleId === '' ? {} : { roleId: options.roleId }),
+        ...(options.topic === undefined || options.topic.trim() === ''
+          ? {}
+          : { topic: options.topic.trim() }),
+        ...(options.subtopic === undefined || options.subtopic.trim() === ''
+          ? {}
+          : { subtopic: options.subtopic.trim() })
       });
       setTabs((current) => ({ ...current, activeKey: null }));
     },
     [go]
+  );
+
+  const handleNewChatInProject = useCallback(
+    (
+      directory: string,
+      roleId?: string,
+      options?: { readonly topic?: string; readonly subtopic?: string }
+    ) => {
+      handleNewChatInTopic({
+        directory,
+        ...(roleId === undefined ? {} : { roleId }),
+        ...(options?.topic === undefined ? {} : { topic: options.topic }),
+        ...(options?.subtopic === undefined ? {} : { subtopic: options.subtopic })
+      });
+    },
+    [handleNewChatInTopic]
   );
 
   const handleOpenRoleNewChat = useCallback(
@@ -1963,6 +2023,71 @@ export function App() {
         setChatError(error instanceof Error ? error.message : String(error));
       });
   }, []);
+
+  const handleUpdateChatMetadata = useCallback(
+    async (
+      chatId: string,
+      patch: {
+        readonly title?: string;
+        readonly topic?: string | null;
+        readonly subtopic?: string | null;
+      }
+    ): Promise<ChatSummary | undefined> => {
+      try {
+        const updated = await chatApi.updateChatMetadata(chatId, patch);
+        handleChatChanged(updated);
+        return updated;
+      } catch (error) {
+        setChatError(error instanceof Error ? error.message : String(error));
+        throw error;
+      }
+    },
+    [handleChatChanged]
+  );
+
+  const handleRenameTopicGroup = useCallback(
+    async (request: {
+      readonly scope: ChatTopicGroupScope;
+      readonly chatIds: readonly string[];
+      readonly toValue: string | null;
+      readonly projectDirectory?: string | null;
+    }): Promise<void> => {
+      try {
+        const receipt = await chatApi.renameChatTopicGroup({
+          scope: request.scope,
+          chatIds: request.chatIds,
+          toValue: request.toValue,
+          ...(request.projectDirectory === undefined
+            ? {}
+            : { projectDirectory: request.projectDirectory })
+        });
+        if (receipt.chats.length > 0) {
+          const updatedById = new Map(receipt.chats.map((item) => [item.chatId, item]));
+          setChats((current) => {
+            const next = current.map((item) => updatedById.get(item.chatId) ?? item);
+            return [...next].sort((left, right) => right.updatedAt.localeCompare(left.updatedAt));
+          });
+        }
+      } catch (error) {
+        setChatError(error instanceof Error ? error.message : String(error));
+      }
+    },
+    []
+  );
+
+  const handleSummarizeChatTitle = useCallback(
+    async (chatId: string): Promise<ChatSummary | undefined> => {
+      try {
+        const receipt = await chatApi.summarizeChatTitle(chatId);
+        handleChatChanged(receipt.chat);
+        return receipt.chat;
+      } catch (error) {
+        setChatError(error instanceof Error ? error.message : String(error));
+        throw error;
+      }
+    },
+    [handleChatChanged]
+  );
 
   const handleStopChat = useCallback(
     async (chat: ChatSummary) => {
@@ -2329,6 +2454,8 @@ export function App() {
       recentDirectories={mergeRecentWorkspaces(readRecentWorkspaces(), chats)}
       initialRoleId={route.kind === 'chat-draft' ? route.roleId : undefined}
       initialDirectory={route.kind === 'chat-draft' ? route.directory : undefined}
+      initialTopic={route.kind === 'chat-draft' ? route.topic : undefined}
+      initialSubtopic={route.kind === 'chat-draft' ? route.subtopic : undefined}
       focusNonce={draftFocusNonce}
       loading={!rolesLoaded}
       error={roleError}
@@ -2400,6 +2527,8 @@ export function App() {
           onRightPanelWidthReset={handleRightWidthReset}
           onRightDrawerDockedChange={setChatRightDrawerDocked}
           onChatChanged={handleChatChanged}
+          onUpdateChatMetadata={handleUpdateChatMetadata}
+          onSummarizeChatTitle={handleSummarizeChatTitle}
           onArchive={handleArchive}
           onStartNewChat={
             activeChat.roleId
@@ -2771,6 +2900,7 @@ export function App() {
       firstMessageByChatId={firstMessageByChatId}
       emptyFirstMessageByChatId={emptyFirstMessageByChatId}
       onNewChatInProject={handleNewChatInProject}
+      onNewChatInTopic={handleNewChatInTopic}
       onSelectChat={handleSelectChat}
       onChatWithRole={handleChatWithRole}
       onOpenRoleSettings={handleOpenRoleSettings}
@@ -2778,6 +2908,9 @@ export function App() {
       onRetryRoles={() => void refreshRoles()}
       onPinChat={handlePinChat}
       onRenameChat={handleRenameChat}
+      onUpdateChatMetadata={handleUpdateChatMetadata}
+      onRenameTopicGroup={handleRenameTopicGroup}
+      onSummarizeChatTitle={handleSummarizeChatTitle}
       onArchiveChat={(chat) => {
         void handleArchive(chat).catch(() => undefined);
       }}

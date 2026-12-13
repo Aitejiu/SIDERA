@@ -1,4 +1,6 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { realpathSync } from 'node:fs';
+import path from 'node:path';
 
 import type { FastifyInstance, FastifyReply } from 'fastify';
 
@@ -10,7 +12,13 @@ import {
   type RoleDraft,
   type RoleSummary
 } from '@sidera/catalog';
-import type { ChatInputView, ChatModule, ChatRecord, ChatSummary } from '@sidera/chat';
+import type {
+  ChatInputView,
+  ChatModule,
+  ChatRecord,
+  ChatSummary,
+  ChatTopicGroupScope
+} from '@sidera/chat';
 import {
   isExecutionPermissionMode,
   resolvePreferredRuntimeInstallation,
@@ -628,6 +636,8 @@ export function registerCliRoutes(
       status?: string;
       project?: string;
       branch?: string;
+      topic?: string;
+      subtopic?: string;
       role?: string;
       limit?: string;
     };
@@ -681,6 +691,16 @@ export function registerCliRoutes(
       items = matched;
     }
 
+    if (typeof q.topic === 'string' && q.topic.trim() !== '') {
+      const targetTopic = q.topic.trim();
+      items = items.filter((c) => c.topic === targetTopic);
+    }
+
+    if (typeof q.subtopic === 'string' && q.subtopic.trim() !== '') {
+      const targetSubtopic = q.subtopic.trim();
+      items = items.filter((c) => c.subtopic === targetSubtopic);
+    }
+
     if (q.limit !== undefined) {
       const limit = Number(q.limit);
       if (!Number.isInteger(limit) || limit < 1) {
@@ -727,6 +747,243 @@ export function registerCliRoutes(
         };
       });
     return sendCliSuccess(reply, filtered);
+  });
+
+  const normalizeCompareDir = (dir: string): string => {
+    const resolved = path.resolve(dir).replace(/\/+$/, '') || '/';
+    try {
+      return realpathSync(resolved).replace(/\/+$/, '') || '/';
+    } catch {
+      return resolved;
+    }
+  };
+
+  app.post('/api/cli/chats/topics/rename', async (request, reply) => {
+    const { caller } = await authorize(request, false);
+    const body = asObject(request.body);
+    if (body.scope !== 'topic' && body.scope !== 'subtopic') {
+      throw new CliHttpError(400, 'invalid_request', "'scope' must be 'topic' or 'subtopic'.");
+    }
+    const scope: ChatTopicGroupScope = body.scope;
+    const rawTo =
+      body.toValue !== undefined
+        ? body.toValue
+        : scope === 'topic'
+          ? body.toTopic
+          : body.toSubtopic;
+    if (rawTo !== null && typeof rawTo !== 'string') {
+      throw new CliHttpError(
+        400,
+        'invalid_request',
+        `'${scope === 'topic' ? 'toTopic' : 'toSubtopic'}' (or 'toValue') must be a string or null.`
+      );
+    }
+    const toValue: string | null = rawTo === null ? null : rawTo.trim() === '' ? null : rawTo.trim();
+
+    const rawFrom =
+      body.fromValue !== undefined
+        ? body.fromValue
+        : scope === 'topic'
+          ? body.fromTopic
+          : body.fromSubtopic;
+    if (rawFrom !== undefined && rawFrom !== null && typeof rawFrom !== 'string') {
+      throw new CliHttpError(400, 'invalid_request', "'from' filter must be a string or null.");
+    }
+    const fromValue: string | null | undefined =
+      rawFrom === undefined ? undefined : rawFrom === null ? null : rawFrom.trim();
+
+    const rawBranch = body.branch;
+    if (rawBranch !== undefined && rawBranch !== null && typeof rawBranch !== 'string') {
+      throw new CliHttpError(400, 'invalid_request', "'branch' must be a string or null.");
+    }
+    const branchFilter =
+      typeof rawBranch === 'string' && rawBranch.trim() !== '' ? rawBranch.trim() : undefined;
+
+    const rawProjectDir =
+      body.projectDirectory !== undefined ? body.projectDirectory : body.directory;
+    if (rawProjectDir !== undefined && rawProjectDir !== null && typeof rawProjectDir !== 'string') {
+      throw new CliHttpError(400, 'invalid_request', "'projectDirectory' must be a string or null.");
+    }
+    let projectDirectory: string | null | undefined =
+      rawProjectDir === undefined
+        ? undefined
+        : rawProjectDir === null
+          ? null
+          : rawProjectDir.trim() === ''
+            ? undefined
+            : rawProjectDir.trim();
+
+    const allActive = await chat.service.list({ includeArchived: false });
+    const visibleActive =
+      caller.mode === 'local_owner'
+        ? allActive
+        : allActive.filter((c) => c.chatId === caller.chatId || c.parentChatId === caller.chatId);
+    const visibleById = new Map(visibleActive.map((c) => [c.chatId, c]));
+
+    // Explicit chatIds path
+    if (body.chatIds !== undefined) {
+      if (!Array.isArray(body.chatIds)) {
+        throw new CliHttpError(400, 'invalid_request', "'chatIds' must be an array of chat UUIDs.");
+      }
+      const ids: string[] = [];
+      for (const rawId of body.chatIds) {
+        const cid = requiredUuid(rawId, 'chatIds[]');
+        if (caller.mode === 'agent_session' && !visibleById.has(cid)) {
+          throw new CliHttpError(
+            403,
+            'cli_caller_scope_denied',
+            `agent_session may not rename topics for chat '${cid}' outside its caller scope.`
+          );
+        }
+        ids.push(cid);
+      }
+      const receipt = await chat.service.renameTopicGroup({
+        scope,
+        chatIds: ids,
+        toValue
+      });
+      if (receipt.updatedChatIds.length > 0) {
+        uiEvents.publish({
+          type: 'chats.changed',
+          ...(receipt.chats[0] ? { chatId: receipt.chats[0].chatId } : {}),
+          reason: scope === 'topic' ? 'topic_group_renamed' : 'subtopic_group_renamed'
+        });
+      }
+      return sendCliSuccess(reply, receipt);
+    }
+
+    // Default project scope to caller workspace for agent_session when no selector is specified.
+    if (
+      projectDirectory === undefined &&
+      fromValue === undefined &&
+      branchFilter === undefined &&
+      caller.mode === 'agent_session' &&
+      caller.workspaceDirectory !== undefined
+    ) {
+      projectDirectory = caller.workspaceDirectory;
+    }
+
+    if (projectDirectory === undefined && fromValue === undefined && branchFilter === undefined) {
+      throw new CliHttpError(
+        400,
+        'invalid_request',
+        'Topic group rename requires --project, --from, --branch, or chatIds.'
+      );
+    }
+
+    const resolveRepoDirSet = async (dir: string): Promise<Set<string>> => {
+      const dirs =
+        worktreeManager !== undefined
+          ? await worktreeManager.resolveRepoWorktreeDirectories(dir)
+          : [path.resolve(dir)];
+      const set = new Set<string>();
+      for (const d of dirs) {
+        set.add(normalizeCompareDir(d));
+        set.add(path.resolve(d).replace(/\/+$/, '') || '/');
+      }
+      set.add(normalizeCompareDir(dir));
+      set.add(path.resolve(dir).replace(/\/+$/, '') || '/');
+      return set;
+    };
+
+    let candidateDirSet: Set<string> | undefined;
+    if (typeof projectDirectory === 'string') {
+      candidateDirSet = await resolveRepoDirSet(projectDirectory);
+      if (caller.mode === 'agent_session') {
+        const callerDirs = new Set<string>();
+        if (caller.workspaceDirectory !== undefined) {
+          for (const d of await resolveRepoDirSet(caller.workspaceDirectory)) {
+            callerDirs.add(d);
+          }
+        }
+        for (const c of visibleActive) {
+          if (c.directory !== undefined) {
+            callerDirs.add(normalizeCompareDir(c.directory));
+          }
+        }
+        let overlaps = false;
+        for (const d of candidateDirSet) {
+          if (callerDirs.has(d)) {
+            overlaps = true;
+            break;
+          }
+        }
+        if (!overlaps) {
+          throw new CliHttpError(
+            403,
+            'cli_caller_scope_denied',
+            `agent_session may not rename topics for unrelated project directory '${projectDirectory}'.`
+          );
+        }
+      }
+    }
+
+    let candidates = visibleActive;
+    if (projectDirectory === null) {
+      candidates = candidates.filter((c) => c.directory === undefined);
+    } else if (candidateDirSet !== undefined) {
+      candidates = candidates.filter(
+        (c) => c.directory !== undefined && candidateDirSet!.has(normalizeCompareDir(c.directory))
+      );
+    }
+
+    if (fromValue !== undefined) {
+      if (scope === 'topic') {
+        candidates =
+          fromValue === null || fromValue === ''
+            ? candidates.filter((c) => c.topic === undefined)
+            : candidates.filter((c) => c.topic === fromValue);
+      } else {
+        candidates =
+          fromValue === null || fromValue === ''
+            ? candidates.filter((c) => c.subtopic === undefined)
+            : candidates.filter((c) => c.subtopic === fromValue);
+      }
+    }
+
+    if (scope === 'subtopic' && branchFilter !== undefined) {
+      const branchCache = new Map<string, string | null>();
+      const matched: ChatSummary[] = [];
+      for (const item of candidates) {
+        if (item.directory === undefined) continue;
+        const key = normalizeCompareDir(item.directory);
+        let gitBranch = branchCache.get(key);
+        if (gitBranch === undefined) {
+          gitBranch =
+            worktreeManager !== undefined
+              ? await worktreeManager.resolveDirectoryGitBranch(item.directory)
+              : null;
+          branchCache.set(key, gitBranch);
+        }
+        if (gitBranch === branchFilter) {
+          matched.push(item);
+        }
+      }
+      candidates = matched;
+    }
+
+    const matchedIds = candidates.map((c) => c.chatId);
+    const receipt =
+      matchedIds.length === 0
+        ? {
+            scope,
+            toValue,
+            updatedChatIds: [] as readonly string[],
+            chats: [] as readonly ChatSummary[]
+          }
+        : await chat.service.renameTopicGroup({
+            scope,
+            chatIds: matchedIds,
+            toValue
+          });
+    if (receipt.updatedChatIds.length > 0) {
+      uiEvents.publish({
+        type: 'chats.changed',
+        ...(receipt.chats[0] ? { chatId: receipt.chats[0].chatId } : {}),
+        reason: scope === 'topic' ? 'topic_group_renamed' : 'subtopic_group_renamed'
+      });
+    }
+    return sendCliSuccess(reply, receipt);
   });
 
   app.post('/api/cli/chats', async (request, reply) => {
@@ -799,6 +1056,12 @@ export function registerCliRoutes(
       roleId: role.roleId,
       ...(typeof body.title === 'string' && body.title.trim() !== ''
         ? { title: body.title.trim() }
+        : {}),
+      ...(typeof body.topic === 'string' && body.topic.trim() !== ''
+        ? { topic: body.topic.trim() }
+        : {}),
+      ...(typeof body.subtopic === 'string' && body.subtopic.trim() !== ''
+        ? { subtopic: body.subtopic.trim() }
         : {}),
       ...(typeof body.directory === 'string' && body.directory.trim() !== ''
         ? { directory: body.directory.trim() }
@@ -1286,6 +1549,51 @@ export function registerCliRoutes(
     });
     uiEvents.publish({ type: 'chats.changed', chatId, reason: 'renamed' });
     return sendCliSuccess(reply, updated);
+  });
+
+  app.post('/api/cli/chats/:chatId/metadata', async (request, reply) => {
+    const { caller } = await authorize(request, false);
+    const chatId = String((request.params as { chatId: string }).chatId);
+    await auth.assertChatScope(caller, chatId);
+    const body = asObject(request.body);
+    const hasTitle = body.title !== undefined;
+    const hasTopic = body.topic !== undefined;
+    const hasSubtopic = body.subtopic !== undefined;
+    if (!hasTitle && !hasTopic && !hasSubtopic) {
+      throw new CliHttpError(
+        400,
+        'invalid_request',
+        "At least one of 'title', 'topic', or 'subtopic' must be provided."
+      );
+    }
+    if (hasTitle && (typeof body.title !== 'string' || body.title.trim() === '')) {
+      throw new CliHttpError(400, 'invalid_request', "'title' must be a non-empty string.");
+    }
+    if (hasTopic && body.topic !== null && typeof body.topic !== 'string') {
+      throw new CliHttpError(400, 'invalid_request', "'topic' must be a string or null.");
+    }
+    if (hasSubtopic && body.subtopic !== null && typeof body.subtopic !== 'string') {
+      throw new CliHttpError(400, 'invalid_request', "'subtopic' must be a string or null.");
+    }
+    const updated = await chat.service.updateMetadata(chatId, {
+      ...(typeof body.expectedRevision === 'number'
+        ? { expectedRevision: body.expectedRevision }
+        : {}),
+      ...(hasTitle ? { title: (body.title as string).trim() } : {}),
+      ...(hasTopic ? { topic: body.topic as string | null } : {}),
+      ...(hasSubtopic ? { subtopic: body.subtopic as string | null } : {})
+    });
+    uiEvents.publish({ type: 'chats.changed', chatId, reason: 'metadata_updated' });
+    return sendCliSuccess(reply, updated);
+  });
+
+  app.post('/api/cli/chats/:chatId/summarize-title', async (request, reply) => {
+    const { caller } = await authorize(request, false);
+    const chatId = String((request.params as { chatId: string }).chatId);
+    await auth.assertChatScope(caller, chatId);
+    const receipt = await chat.service.summarizeTitle(chatId);
+    uiEvents.publish({ type: 'chats.changed', chatId, reason: 'title_summarized' });
+    return sendCliSuccess(reply, receipt);
   });
 
   app.post('/api/cli/chats/:chatId/archive', async (request, reply) => {
@@ -2214,9 +2522,17 @@ export function registerCliRoutes(
     let createdChat: ChatSummary | undefined;
     let initialSubmission: unknown;
     try {
+      const rawTopic = typeof body.topic === 'string' && body.topic.trim() !== '' ? body.topic.trim() : undefined;
+      const rawSubtopic =
+        typeof body.subtopic === 'string' && body.subtopic.trim() !== ''
+          ? body.subtopic.trim()
+          : undefined;
       createdChat = await chat.service.create({
         roleId: role.roleId,
         title: rawTitle || `${worktree.branch ?? effectiveSlug}`,
+        ...(rawTitle === '' ? { titleSource: 'auto_initial' as const } : {}),
+        ...(rawTopic === undefined ? {} : { topic: rawTopic }),
+        ...(rawSubtopic === undefined ? {} : { subtopic: rawSubtopic }),
         directory: worktree.path,
         ...(parentChatId === undefined ? {} : { parentChatId }),
         ...(body.permissionMode === undefined
@@ -2498,10 +2814,18 @@ export function registerCliRoutes(
     }
 
     let workerChat: ChatSummary | undefined;
+    const dispatchTopic =
+      typeof body.topic === 'string' && body.topic.trim() !== '' ? body.topic.trim() : undefined;
+    const dispatchSubtopic =
+      typeof body.subtopic === 'string' && body.subtopic.trim() !== ''
+        ? body.subtopic.trim()
+        : undefined;
     try {
       workerChat = await chat.service.create({
         roleId: role.roleId,
         title,
+        ...(dispatchTopic === undefined ? {} : { topic: dispatchTopic }),
+        ...(dispatchSubtopic === undefined ? {} : { subtopic: dispatchSubtopic }),
         directory: worktreePath,
         parentChatId,
         ...(body.permissionMode === undefined
@@ -2521,6 +2845,8 @@ export function registerCliRoutes(
         parentChatId,
         workerChatId: workerChat.chatId,
         title,
+        ...(dispatchTopic === undefined ? {} : { topic: dispatchTopic }),
+        ...(dispatchSubtopic === undefined ? {} : { subtopic: dispatchSubtopic }),
         spec,
         ...(repoRoot === undefined ? {} : { repoRoot }),
         worktreePath,
@@ -2531,7 +2857,9 @@ export function registerCliRoutes(
 
       const responseData = {
         ...dispatch,
-        roleId: role.roleId
+        roleId: role.roleId,
+        ...(workerChat.topic === undefined ? {} : { topic: workerChat.topic }),
+        ...(workerChat.subtopic === undefined ? {} : { subtopic: workerChat.subtopic })
       };
       const responseBody = { ok: true as const, data: responseData };
       auth.saveIdempotency(caller, 'dispatch.start', operationId, body, 201, responseBody);

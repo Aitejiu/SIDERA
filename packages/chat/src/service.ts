@@ -22,6 +22,8 @@ import type {
   ChatDeleteReceipt,
   ChatDeleteRequest,
   ChatEditInputRequest,
+  ChatGroupTopicRenameReceipt,
+  ChatGroupTopicRenameRequest,
   ChatInputReceipt,
   ChatImageCapability,
   ChatImageCapabilityRequest,
@@ -56,10 +58,15 @@ import type {
   ChatShellCommandRequest,
   ChatStopReceipt,
   ChatStopRequest,
+  ChatSummarizeTitleReceipt,
+  ChatTitleSource,
+  ChatTitleSummarizer,
+  ChatTitleSummaryTurn,
   ChatTurnSnapshot,
   ChatSummary,
   ChatUiCommandRequest,
   ChatUnarchiveRequest,
+  ChatUpdateMetadataRequest,
   ChatUpdateTodosReceipt,
   ChatUpdateTodosRequest
 } from './contracts.js';
@@ -124,7 +131,12 @@ import {
   selectHandoffTurns,
   type ExtractedChatTurn
 } from './handoff-budget.js';
-import { deriveAutoChatTitle, isDefaultChatTitle } from './titleDerivation.js';
+import {
+  deriveAutoChatTitle,
+  deriveMultiTurnFallbackTitle,
+  isDefaultChatTitle,
+  sanitizeSummarizedTitle
+} from './titleDerivation.js';
 import {
   buildTodoSummary,
   createTodoToolTracker,
@@ -157,6 +169,63 @@ function assertUuid(value: string, field: string): void {
 function assertText(value: string, field: string): string {
   if (value.trim() === '') throw new ChatModuleError('invalid_request', `'${field}' must not be empty.`);
   return value;
+}
+const MAX_TOPIC_LABEL_CHARS = 120;
+const VALID_TITLE_SOURCES: ReadonlySet<string> = new Set([
+  'default',
+  'auto_initial',
+  'auto_summary',
+  'explicit'
+]);
+function normalizeTopicLabel(
+  value: unknown,
+  field: 'topic' | 'subtopic',
+  allowNull: true
+): string | null | undefined;
+function normalizeTopicLabel(
+  value: unknown,
+  field: 'topic' | 'subtopic',
+  allowNull: false
+): string | undefined;
+function normalizeTopicLabel(
+  value: unknown,
+  field: 'topic' | 'subtopic',
+  allowNull: boolean
+): string | null | undefined {
+  if (value === undefined) return undefined;
+  if (value === null) {
+    if (allowNull) return null;
+    throw new ChatModuleError('invalid_request', `'${field}' must be a string.`, 'invalid_request');
+  }
+  if (typeof value !== 'string') {
+    throw new ChatModuleError('invalid_request', `'${field}' must be a string.`, 'invalid_request');
+  }
+  if (/[\0\r\n]/.test(value)) {
+    throw new ChatModuleError(
+      'invalid_request',
+      `'${field}' must be a single line without control characters.`,
+      'invalid_request'
+    );
+  }
+  const trimmed = value.trim();
+  if (trimmed === '') {
+    return allowNull ? null : undefined;
+  }
+  if (Array.from(trimmed).length > MAX_TOPIC_LABEL_CHARS) {
+    throw new ChatModuleError(
+      'invalid_request',
+      `'${field}' must be at most ${MAX_TOPIC_LABEL_CHARS} characters.`,
+      'invalid_request'
+    );
+  }
+  return trimmed;
+}
+function projectNameFromDirectory(directory: string | undefined): string | undefined {
+  if (directory === undefined) return undefined;
+  const trimmed = directory.replace(/[\\/]+$/, '');
+  if (trimmed === '' || trimmed === '/') return undefined;
+  const base = path.basename(trimmed);
+  return base === '' ? undefined : base;
 }
 function hash(value: unknown): string {
   return createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -401,6 +470,8 @@ export interface ChatServiceImplOptions {
   readonly now?: () => string;
   readonly idFactory?: () => string;
   readonly callerEnvironmentProvider?: ChatCallerEnvironmentProvider;
+  readonly titleSummarizer?: ChatTitleSummarizer;
+  readonly onChatSummaryChanged?: (chat: ChatSummary, reason: string) => void;
 }
 
 interface PreparedDispatchHandoff {
@@ -468,6 +539,12 @@ export class ChatServiceImpl implements ChatService {
   readonly #now: () => string;
   readonly #idFactory: () => string;
   readonly #callerEnvironmentProvider: ChatCallerEnvironmentProvider | undefined;
+  #titleSummarizer: ChatTitleSummarizer | undefined;
+  #onChatSummaryChanged: ((chat: ChatSummary, reason: string) => void) | undefined;
+  readonly #titleSummaryAbort = new AbortController();
+  readonly #chatTitleSummaryControllers = new Map<string, AbortController>();
+  readonly #pendingTitleSummaries = new Set<Promise<void>>();
+  readonly #autoSummaryTriggerCount = new Map<string, number>();
   readonly #listeners = new Map<string, Set<(record: ChatRecord) => void>>();
   /** Input ids whose project files are being read for this acceptance. */
   readonly #preparingInputs = new Map<string, { chatId: string; requestHash: string }>();
@@ -525,6 +602,8 @@ export class ChatServiceImpl implements ChatService {
     this.#now = options.now ?? (() => new Date().toISOString());
     this.#idFactory = options.idFactory ?? randomUUID;
     this.#callerEnvironmentProvider = options.callerEnvironmentProvider;
+    this.#titleSummarizer = options.titleSummarizer;
+    this.#onChatSummaryChanged = options.onChatSummaryChanged;
     this.#closeSignal = new Promise<void>((resolve) => {
       this.#closeResolve = resolve;
     });
@@ -550,22 +629,56 @@ export class ChatServiceImpl implements ChatService {
     });
   }
 
+  setTitleSummarizer(
+    summarizer: ChatTitleSummarizer | undefined,
+    options?: {
+      readonly onChatSummaryChanged?: (chat: ChatSummary, reason: string) => void;
+    }
+  ): void {
+    this.#titleSummarizer = summarizer;
+    if (options?.onChatSummaryChanged !== undefined) {
+      this.#onChatSummaryChanged = options.onChatSummaryChanged;
+    }
+  }
+
   async create(request: ChatCreateRequest): Promise<ChatSummary> {
     this.#assertOpen();
     assertUuid(request.roleId, 'roleId');
     assertValidPermissionMode(request.permissionMode, false);
     if (request.parentChatId !== undefined) assertUuid(request.parentChatId, 'parentChatId');
+    if (request.titleSource !== undefined && !VALID_TITLE_SOURCES.has(request.titleSource)) {
+      throw new ChatModuleError(
+        'invalid_request',
+        "'titleSource' must be 'default', 'auto_initial', 'auto_summary', or 'explicit'.",
+        'invalid_request'
+      );
+    }
+    const topic = normalizeTopicLabel(request.topic, 'topic', false);
+    const subtopic = normalizeTopicLabel(request.subtopic, 'subtopic', false);
     const role = await this.#catalog.getRole({ roleId: request.roleId });
     this.#assertOpen();
     const directory = request.directory === undefined ? undefined : assertDirectory(request.directory);
     const initialSettings: ChatSettingsOverrides =
       request.permissionMode === undefined ? {} : { permissionMode: request.permissionMode };
+    const rawTitle = request.title?.trim();
+    const title = rawTitle || role.name || 'Untitled chat';
+    const hasExplicitNonDefaultTitle =
+      rawTitle !== undefined && rawTitle !== '' && !isDefaultChatTitle(rawTitle, role.name);
+    const titleSource: ChatTitleSource =
+      request.titleSource !== undefined
+        ? request.titleSource
+        : hasExplicitNonDefaultTitle
+          ? 'explicit'
+          : 'default';
     const now = this.#now();
     const chatId = this.#idFactory();
     const row = this.#store.createChat({
       chatId,
       roleId: role.roleId,
-      title: request.title?.trim() || role.name || 'Untitled chat',
+      title,
+      ...(topic === undefined ? {} : { topic }),
+      ...(subtopic === undefined ? {} : { subtopic }),
+      titleSource,
       ...(directory === undefined ? {} : { directory }),
       ...(request.parentChatId === undefined ? {} : { parentChatId: request.parentChatId }),
       settings: initialSettings,
@@ -582,6 +695,8 @@ export class ChatServiceImpl implements ChatService {
       roleId: role.roleId,
       revision: row.revision,
       ...(directory === undefined ? {} : { directory }),
+      ...(topic === undefined ? {} : { topic }),
+      ...(subtopic === undefined ? {} : { subtopic }),
       ...(request.parentChatId === undefined ? {} : { parentChatId: request.parentChatId })
     });
     if (this.#closed) return toChatSummary(row);
@@ -605,6 +720,7 @@ export class ChatServiceImpl implements ChatService {
       throw new ChatModuleError('chat_archived', 'Archived chats cannot be renamed.', 'chat_archived');
     }
     const title = assertText(request.title, 'title');
+    this.#abortChatTitleSummary(chatId);
     if (request.expectedRevision !== undefined) {
       if (!Number.isInteger(request.expectedRevision) || request.expectedRevision < 1) {
         throw new ChatModuleError(
@@ -618,7 +734,9 @@ export class ChatServiceImpl implements ChatService {
         throw new ChatModuleError('revision_conflict', 'Chat revision changed.', 'revision_conflict');
       }
       await this.#appendRecord(chatId, 'chat.renamed', { title: row.title, revision: row.revision });
-      return toChatSummary(row);
+      const summary = toChatSummary(row);
+      this.#notifySummaryChanged(summary, 'renamed');
+      return summary;
     }
     // Conflict-free rename: never compares a revision that a running turn may
     // advance between the caller's read and this write.
@@ -629,7 +747,299 @@ export class ChatServiceImpl implements ChatService {
       throw new ChatModuleError('chat_busy', 'Chat could not be renamed.', 'chat_busy');
     }
     await this.#appendRecord(chatId, 'chat.renamed', { title: row.title, revision: row.revision });
-    return toChatSummary(row);
+    const summary = toChatSummary(row);
+    this.#notifySummaryChanged(summary, 'renamed');
+    return summary;
+  }
+
+  async updateMetadata(chatId: string, request: ChatUpdateMetadataRequest): Promise<ChatSummary> {
+    this.#assertOpen();
+    assertUuid(chatId, 'chatId');
+    if (request === null || typeof request !== 'object') {
+      throw new ChatModuleError('invalid_request', 'Metadata update must be an object.', 'invalid_request');
+    }
+    if (
+      request.title === undefined &&
+      request.topic === undefined &&
+      request.subtopic === undefined
+    ) {
+      throw new ChatModuleError(
+        'invalid_request',
+        "At least one of 'title', 'topic', or 'subtopic' must be provided.",
+        'invalid_request'
+      );
+    }
+    if (
+      request.expectedRevision !== undefined &&
+      (!Number.isInteger(request.expectedRevision) || request.expectedRevision < 1)
+    ) {
+      throw new ChatModuleError(
+        'invalid_request',
+        "'expectedRevision' must be a positive integer.",
+        'invalid_request'
+      );
+    }
+    const title = request.title === undefined ? undefined : assertText(request.title, 'title').trim();
+    const topic = normalizeTopicLabel(request.topic, 'topic', true);
+    const subtopic = normalizeTopicLabel(request.subtopic, 'subtopic', true);
+    if (title !== undefined) {
+      this.#abortChatTitleSummary(chatId);
+    }
+    const result = this.#store.updateChatMetadata({
+      chatId,
+      ...(request.expectedRevision === undefined ? {} : { expectedRevision: request.expectedRevision }),
+      ...(title === undefined ? {} : { title }),
+      ...(topic === undefined ? {} : { topic }),
+      ...(subtopic === undefined ? {} : { subtopic })
+    });
+    if (result.status === 'missing') {
+      throw new ChatModuleError('chat_not_found', 'Chat was not found.', 'chat_not_found');
+    }
+    if (result.status === 'archived') {
+      throw new ChatModuleError(
+        'chat_archived',
+        'Archived chats cannot be updated.',
+        'chat_archived'
+      );
+    }
+    if (result.status === 'revision') {
+      throw new ChatModuleError('revision_conflict', 'Chat revision changed.', 'revision_conflict');
+    }
+    if (!this.#closed) {
+      for (const rec of result.records) {
+        this.#publishRecord(rec);
+      }
+    }
+    const summary = toChatSummary(result.chat);
+    if (result.changed) {
+      this.#notifySummaryChanged(summary, title !== undefined ? 'renamed' : 'metadata_updated');
+    }
+    return summary;
+  }
+
+  async renameTopicGroup(
+    request: ChatGroupTopicRenameRequest
+  ): Promise<ChatGroupTopicRenameReceipt> {
+    this.#assertOpen();
+    if (request === null || typeof request !== 'object') {
+      throw new ChatModuleError('invalid_request', 'Topic group rename must be an object.', 'invalid_request');
+    }
+    if (request.scope !== 'topic' && request.scope !== 'subtopic') {
+      throw new ChatModuleError(
+        'invalid_request',
+        "'scope' must be 'topic' or 'subtopic'.",
+        'invalid_request'
+      );
+    }
+    const toValue = normalizeTopicLabel(request.toValue, request.scope, true);
+    if (toValue === undefined) {
+      throw new ChatModuleError(
+        'invalid_request',
+        "'toValue' must be a string or null.",
+        'invalid_request'
+      );
+    }
+    let chatIds: string[] | undefined;
+    if (request.chatIds !== undefined) {
+      if (!Array.isArray(request.chatIds)) {
+        throw new ChatModuleError('invalid_request', "'chatIds' must be an array of UUIDs.", 'invalid_request');
+      }
+      chatIds = [];
+      for (const id of request.chatIds) {
+        if (typeof id !== 'string') {
+          throw new ChatModuleError('invalid_request', "'chatIds' must contain UUID strings.", 'invalid_request');
+        }
+        assertUuid(id, 'chatIds');
+        chatIds.push(id);
+      }
+    }
+    let directories: string[] | undefined;
+    if (request.directories !== undefined) {
+      if (!Array.isArray(request.directories)) {
+        throw new ChatModuleError('invalid_request', "'directories' must be an array of paths.", 'invalid_request');
+      }
+      directories = [];
+      for (const dir of request.directories) {
+        if (typeof dir !== 'string' || dir.trim() === '') {
+          throw new ChatModuleError(
+            'invalid_request',
+            "'directories' must contain non-empty strings.",
+            'invalid_request'
+          );
+        }
+        directories.push(dir.trim());
+      }
+    }
+    if (
+      request.directory !== undefined &&
+      request.directory !== null &&
+      (typeof request.directory !== 'string' || request.directory.trim() === '')
+    ) {
+      throw new ChatModuleError(
+        'invalid_request',
+        "'directory' must be a non-empty string or null.",
+        'invalid_request'
+      );
+    }
+    const fromValue =
+      request.fromValue === undefined
+        ? undefined
+        : request.fromValue === null
+          ? null
+          : normalizeTopicLabel(request.fromValue, request.scope, true);
+    if (
+      chatIds === undefined &&
+      request.directory === undefined &&
+      (directories === undefined || directories.length === 0) &&
+      fromValue === undefined
+    ) {
+      throw new ChatModuleError(
+        'invalid_request',
+        "At least one target filter ('chatIds', 'directory', 'directories', or 'fromValue') is required.",
+        'invalid_request'
+      );
+    }
+
+    const result = this.#store.renameChatTopicGroup({
+      scope: request.scope,
+      ...(chatIds === undefined ? {} : { chatIds }),
+      ...(request.directory === undefined
+        ? {}
+        : { directory: request.directory === null ? null : request.directory.trim() }),
+      ...(directories === undefined ? {} : { directories }),
+      ...(fromValue === undefined ? {} : { fromValue }),
+      toValue,
+      ...(request.includeArchived === undefined ? {} : { includeArchived: request.includeArchived })
+    });
+
+    if (!this.#closed) {
+      for (const rec of result.records) {
+        this.#publishRecord(rec);
+      }
+    }
+    const summaries = result.chats.map(toChatSummary);
+    for (const summary of summaries) {
+      this.#notifySummaryChanged(summary, 'topic_group_renamed');
+    }
+    return {
+      scope: request.scope,
+      toValue,
+      updatedChatIds: summaries.map((chat) => chat.chatId),
+      chats: summaries
+    };
+  }
+
+  async summarizeTitle(chatId: string): Promise<ChatSummarizeTitleReceipt> {
+    this.#assertOpen();
+    const chat = this.#chat(chatId);
+    if (chat.status === 'archived') {
+      throw new ChatModuleError(
+        'chat_archived',
+        'Archived chats cannot be summarized.',
+        'chat_archived'
+      );
+    }
+    this.#abortChatTitleSummary(chatId);
+
+    const turns = this.#extractTurnsForTitleSummary(chatId, true);
+    if (turns.length === 0) {
+      throw new ChatModuleError(
+        'invalid_request',
+        'Chat has no messages to summarize yet.',
+        'no_messages_to_summarize'
+      );
+    }
+
+    const projectName = projectNameFromDirectory(chat.directory);
+    const sanitizeOptions = {
+      ...(projectName === undefined ? {} : { projectName }),
+      ...(chat.topic === undefined ? {} : { topic: chat.topic }),
+      ...(chat.subtopic === undefined ? {} : { subtopic: chat.subtopic })
+    };
+
+    let candidate: string | undefined;
+    if (this.#titleSummarizer !== undefined) {
+      const controller = new AbortController();
+      const onCloseAbort = () => controller.abort();
+      if (this.#titleSummaryAbort.signal.aborted) {
+        controller.abort();
+      } else {
+        this.#titleSummaryAbort.signal.addEventListener('abort', onCloseAbort, { once: true });
+      }
+      try {
+        const raw = await this.#titleSummarizer.summarize({
+          chatId: chat.chatId,
+          roleId: chat.roleId,
+          currentTitle: chat.title,
+          titleSource: chat.titleSource,
+          ...(chat.directory === undefined ? {} : { directory: chat.directory }),
+          ...(projectName === undefined ? {} : { projectName }),
+          ...(chat.topic === undefined ? {} : { topic: chat.topic }),
+          ...(chat.subtopic === undefined ? {} : { subtopic: chat.subtopic }),
+          turns,
+          manual: true,
+          signal: controller.signal
+        });
+        if (typeof raw === 'string') {
+          const cleaned = sanitizeSummarizedTitle(raw, sanitizeOptions);
+          if (cleaned !== '') candidate = cleaned;
+        }
+      } catch {
+        // Fall through to deterministic multi-turn heuristic fallback when model is unavailable.
+      } finally {
+        this.#titleSummaryAbort.signal.removeEventListener('abort', onCloseAbort);
+      }
+    }
+
+    this.#assertOpen();
+    if (candidate === undefined) {
+      const fallback = deriveMultiTurnFallbackTitle(turns, sanitizeOptions);
+      if (fallback !== '') candidate = fallback;
+    }
+
+    const latestBeforeApply = this.#store.getChat(chatId);
+    if (latestBeforeApply === undefined) {
+      throw new ChatModuleError('chat_not_found', 'Chat was not found.', 'chat_not_found');
+    }
+    if (latestBeforeApply.status === 'archived') {
+      throw new ChatModuleError('chat_archived', 'Archived chats cannot be summarized.', 'chat_archived');
+    }
+    if (candidate === undefined) {
+      return {
+        chatId,
+        title: latestBeforeApply.title,
+        previousTitle: latestBeforeApply.title,
+        changed: false,
+        titleSource: latestBeforeApply.titleSource,
+        chat: toChatSummary(latestBeforeApply)
+      };
+    }
+
+    const previousTitle = latestBeforeApply.title;
+    const applied = this.#store.applyAutoSummaryTitle({
+      chatId,
+      title: candidate,
+      manual: true,
+      now: this.#now()
+    });
+    if (applied === undefined) {
+      throw new ChatModuleError('chat_archived', 'Archived chats cannot be summarized.', 'chat_archived');
+    }
+    if (applied.record !== undefined && !this.#closed) {
+      this.#publishRecord(applied.record);
+    }
+    const summary = toChatSummary(applied.chat);
+    if (applied.changed) {
+      this.#notifySummaryChanged(summary, 'auto_title_summary');
+    }
+    return {
+      chatId,
+      title: summary.title,
+      previousTitle,
+      changed: applied.changed,
+      titleSource: summary.titleSource,
+      chat: summary
+    };
   }
 
   async archive(chatId: string, request: { readonly expectedRevision: number }): Promise<ChatSummary> {
@@ -668,6 +1078,7 @@ export class ChatServiceImpl implements ChatService {
         'revision_conflict'
       );
     }
+    this.#abortChatTitleSummary(chatId);
     this.#callerEnvironmentProvider?.revokeChat?.(chatId);
     await this.#appendRecord(chatId, 'chat.archived', { revision: row.revision });
     return toChatSummary(row);
@@ -779,6 +1190,8 @@ export class ChatServiceImpl implements ChatService {
     if (result.status === 'revision') {
       throw new ChatModuleError('revision_conflict', 'Chat revision changed.', 'revision_conflict');
     }
+    this.#abortChatTitleSummary(chatId);
+    this.#autoSummaryTriggerCount.delete(chatId);
     this.#callerEnvironmentProvider?.revokeChat?.(chatId);
     this.#listeners.delete(chatId);
     if (this.#attachmentsDirectory !== undefined) {
@@ -2064,7 +2477,7 @@ export class ChatServiceImpl implements ChatService {
     } catch {
       if (this.#closed) return;
     }
-    if (!isDefaultChatTitle(current.title, roleName)) return;
+    if (current.titleSource === 'explicit' || !isDefaultChatTitle(current.title, roleName)) return;
     const title = deriveAutoChatTitle(row.text, row.projectRefs, row.attachments);
     if (title === '' || title === current.title) return;
     const record = this.#store.autoTitleChat({
@@ -2073,7 +2486,13 @@ export class ChatServiceImpl implements ChatService {
       title,
       now: this.#now()
     });
-    if (record !== undefined && !this.#closed) this.#publishRecord(record);
+    if (record !== undefined && !this.#closed) {
+      this.#publishRecord(record);
+      const updated = this.#store.getChat(row.chatId);
+      if (updated !== undefined) {
+        this.#notifySummaryChanged(toChatSummary(updated), 'auto_initial_title');
+      }
+    }
   }
 
   #maybeUpdateTodoSummary(
@@ -4369,6 +4788,11 @@ export class ChatServiceImpl implements ChatService {
   close(): Promise<void> {
     if (this.#closePromise) return this.#closePromise;
     this.#closed = true;
+    this.#titleSummaryAbort.abort();
+    for (const controller of this.#chatTitleSummaryControllers.values()) {
+      controller.abort();
+    }
+    this.#chatTitleSummaryControllers.clear();
     for (const child of this.#shellChildren) {
       this.#terminateShellChild(child);
     }
@@ -4380,10 +4804,13 @@ export class ChatServiceImpl implements ChatService {
     for (const close of [...this.#closeListeners]) close();
     this.#closeListeners.clear();
     this.#listeners.clear();
-    // Do not block shutdown on a Runtime/Catalog call that only the Runtime
-    // close can settle. Every tracked task has an observed rejection and checks
-    // #closed before its next DB write.
-    this.#closePromise = Promise.resolve();
+    // Drain in-flight background title summaries (all signalled via AbortSignal
+    // above) so none can write to SQLite after close() resolves.
+    const pendingSummaries = [...this.#pendingTitleSummaries];
+    this.#closePromise =
+      pendingSummaries.length === 0
+        ? Promise.resolve()
+        : Promise.allSettled(pendingSummaries).then(() => undefined);
     return this.#closePromise;
   }
 
@@ -4918,6 +5345,9 @@ export class ChatServiceImpl implements ChatService {
           );
         }
         if (this.#closed) return 'done';
+        if (snapshot.state === 'succeeded') {
+          this.#maybeScheduleAutoTitleSummary(chat.chatId, inputId);
+        }
         const current = this.#store.getChat(chat.chatId);
         if (
           current &&
@@ -6195,6 +6625,139 @@ export class ChatServiceImpl implements ChatService {
       operationId: input.operationId,
       inputId: input.inputId
     });
+  }
+
+  #notifySummaryChanged(chat: ChatSummary, reason: string): void {
+    if (this.#closed) return;
+    try {
+      this.#onChatSummaryChanged?.(chat, reason);
+    } catch {
+      // Host UI notification errors must never fail chat persistence.
+    }
+  }
+
+  #abortChatTitleSummary(chatId: string): void {
+    const controller = this.#chatTitleSummaryControllers.get(chatId);
+    if (controller !== undefined) {
+      this.#chatTitleSummaryControllers.delete(chatId);
+      controller.abort();
+    }
+  }
+
+  #extractTurnsForTitleSummary(
+    chatId: string,
+    includeUnfinishedFallback: boolean
+  ): readonly ChatTitleSummaryTurn[] {
+    const inputs = this.#store.handoffInputs(chatId);
+    const records = this.#store.handoffRecords(chatId);
+    const completed = extractCompletedChatTurns(inputs, records);
+    if (completed.length > 0) {
+      return completed.map((turn) => ({
+        turnNumber: turn.turnNumber,
+        userText: turn.userText,
+        assistantText: turn.assistantText
+      }));
+    }
+    if (!includeUnfinishedFallback) return [];
+    const fallbackTurns: ChatTitleSummaryTurn[] = [];
+    const messageInputs = inputs
+      .filter((item) => item.kind === 'message' && item.status !== 'withdrawn' && item.status !== 'rejected')
+      .sort((a, b) => (a.queueOrder === b.queueOrder ? a.createdAt.localeCompare(b.createdAt) : a.queueOrder - b.queueOrder));
+    for (const item of messageInputs) {
+      if (item.text.trim() === '') continue;
+      fallbackTurns.push({
+        turnNumber: fallbackTurns.length + 1,
+        userText: item.text,
+        assistantText: ''
+      });
+    }
+    return fallbackTurns;
+  }
+
+  #maybeScheduleAutoTitleSummary(chatId: string, finishedInputId: string): void {
+    if (this.#closed || this.#titleSummarizer === undefined) return;
+    const finishedInput = this.#store.getInput(finishedInputId);
+    if (finishedInput === undefined || finishedInput.kind !== 'message') return;
+    const chat = this.#store.getChat(chatId);
+    if (chat === undefined || chat.status !== 'active' || chat.titleSource === 'explicit') return;
+
+    const succeededCount = this.#store.countSucceededMessageInputs(chatId);
+    if (succeededCount !== 1 && succeededCount !== 2) return;
+
+    const priorAutoCount = Math.max(
+      this.#autoSummaryTriggerCount.get(chatId) ?? 0,
+      this.#store.countAutoSummaryRenames(chatId)
+    );
+    if (priorAutoCount >= 2) return;
+
+    const turns = this.#extractTurnsForTitleSummary(chatId, false);
+    if (turns.length === 0) return;
+
+    this.#autoSummaryTriggerCount.set(chatId, priorAutoCount + 1);
+    this.#abortChatTitleSummary(chatId);
+
+    const controller = new AbortController();
+    this.#chatTitleSummaryControllers.set(chatId, controller);
+    const onCloseAbort = () => controller.abort();
+    if (this.#titleSummaryAbort.signal.aborted) {
+      controller.abort();
+    } else {
+      this.#titleSummaryAbort.signal.addEventListener('abort', onCloseAbort, { once: true });
+    }
+
+    const summarizer = this.#titleSummarizer;
+    const projectName = projectNameFromDirectory(chat.directory);
+    const sanitizeOptions = {
+      ...(projectName === undefined ? {} : { projectName }),
+      ...(chat.topic === undefined ? {} : { topic: chat.topic }),
+      ...(chat.subtopic === undefined ? {} : { subtopic: chat.subtopic })
+    };
+
+    let task!: Promise<void>;
+    task = (async () => {
+      try {
+        if (this.#closed || controller.signal.aborted) return;
+        const raw = await summarizer.summarize({
+          chatId: chat.chatId,
+          roleId: chat.roleId,
+          currentTitle: chat.title,
+          titleSource: chat.titleSource,
+          ...(chat.directory === undefined ? {} : { directory: chat.directory }),
+          ...(projectName === undefined ? {} : { projectName }),
+          ...(chat.topic === undefined ? {} : { topic: chat.topic }),
+          ...(chat.subtopic === undefined ? {} : { subtopic: chat.subtopic }),
+          turns,
+          manual: false,
+          signal: controller.signal
+        });
+        if (this.#closed || controller.signal.aborted) return;
+        if (typeof raw !== 'string' || raw.trim() === '') return;
+        const sanitized = sanitizeSummarizedTitle(raw, sanitizeOptions);
+        if (sanitized === '') return;
+        if (this.#closed || controller.signal.aborted) return;
+
+        const applied = this.#store.applyAutoSummaryTitle({
+          chatId,
+          title: sanitized,
+          manual: false,
+          now: this.#now()
+        });
+        if (applied?.record !== undefined && !this.#closed) {
+          this.#publishRecord(applied.record);
+          this.#notifySummaryChanged(toChatSummary(applied.chat), 'auto_title_summary');
+        }
+      } catch {
+        // Background title summarization is strictly best-effort and never affects chat execution.
+      } finally {
+        this.#titleSummaryAbort.signal.removeEventListener('abort', onCloseAbort);
+        if (this.#chatTitleSummaryControllers.get(chatId) === controller) {
+          this.#chatTitleSummaryControllers.delete(chatId);
+        }
+        this.#pendingTitleSummaries.delete(task);
+      }
+    })();
+
+    this.#pendingTitleSummaries.add(task);
   }
 
   #publishRecord(record: ChatRecord): void {

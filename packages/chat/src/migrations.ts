@@ -183,5 +183,13 @@ export const chatMigrations: readonly ModuleMigration[] = [
   {
     id: '0011-chat-todo-summary',
     statements: [`ALTER TABLE chat_chats ADD COLUMN todo_summary_json TEXT NULL;`]
+  },
+  {
+    id: '0012-chat-topics-and-title-source',
+    statements: [
+      `ALTER TABLE chat_chats ADD COLUMN topic TEXT NULL;`,
+      `ALTER TABLE chat_chats ADD COLUMN subtopic TEXT NULL;`,
+      `ALTER TABLE chat_chats ADD COLUMN title_source TEXT NOT NULL DEFAULT 'default';`
+    ]
   }
 ];

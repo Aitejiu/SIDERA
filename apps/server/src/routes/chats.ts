@@ -7,6 +7,8 @@ import {
   type ChatProjectRefRequest,
   type ChatRecord,
   type ChatSettingsUpdate,
+  type ChatTitleSource,
+  type ChatTopicGroupScope,
   MAX_ATTACHMENT_BYTES,
   contentTypeForFilename
 } from '@sidera/chat';
@@ -17,6 +19,7 @@ import {
   type ThinkingSelection
 } from '@sidera/runtime';
 
+import type { UiEventBus } from '../cli/ui-events.js';
 import { localRequestBoundaryError } from '../config.js';
 
 function bodyObject(body: unknown): Record<string, unknown> {
@@ -172,24 +175,76 @@ export function registerChatAttachmentUploadParser(app: FastifyInstance): void {
   );
 }
 
-export function registerChatRoutes(app: FastifyInstance, chat: ChatModule): void {
+function optionalNullableLabel(value: unknown, field: string): string | null | undefined {
+  if (value === undefined) return undefined;
+  if (value === null) return null;
+  if (typeof value !== 'string') {
+    throw new ChatModuleError('invalid_request', `'${field}' must be a string or null.`);
+  }
+  return value;
+}
+
+function optionalTitleSource(value: unknown): ChatTitleSource | undefined {
+  if (value === undefined) return undefined;
+  if (
+    value === 'default' ||
+    value === 'auto_initial' ||
+    value === 'auto_summary' ||
+    value === 'explicit'
+  ) {
+    return value;
+  }
+  throw new ChatModuleError(
+    'invalid_request',
+    "'titleSource' must be 'default', 'auto_initial', 'auto_summary', or 'explicit'."
+  );
+}
+
+export interface RegisterChatRoutesOptions {
+  readonly uiEvents?: UiEventBus;
+  readonly resolveRepoWorktreeDirectories?: (directory: string) => Promise<readonly string[]>;
+  readonly resolveDirectoryGitBranch?: (directory: string) => Promise<string | null>;
+}
+
+export function registerChatRoutes(
+  app: FastifyInstance,
+  chat: ChatModule,
+  options: RegisterChatRoutesOptions = {}
+): void {
   const service = chat.service;
+  const uiEvents = options.uiEvents;
 
   app.post('/api/chats', async (request, reply) => {
     const body = bodyObject(request.body);
-    assertKeys(body, ['roleId', 'directory', 'title', 'permissionMode', 'parentChatId']);
+    assertKeys(body, [
+      'roleId',
+      'directory',
+      'title',
+      'titleSource',
+      'topic',
+      'subtopic',
+      'permissionMode',
+      'parentChatId'
+    ]);
     const initialPermissionMode = permissionMode(body.permissionMode, false);
+    const titleSource = optionalTitleSource(body.titleSource);
+    const topic = body.topic === undefined ? undefined : string(body.topic, 'topic');
+    const subtopic = body.subtopic === undefined ? undefined : string(body.subtopic, 'subtopic');
     const created = await service.create({
       roleId: string(body.roleId, 'roleId'),
       ...(body.directory === undefined
         ? {}
         : { directory: string(body.directory, 'directory') }),
       ...(body.title === undefined ? {} : { title: string(body.title, 'title') }),
+      ...(titleSource === undefined ? {} : { titleSource }),
+      ...(topic === undefined ? {} : { topic }),
+      ...(subtopic === undefined ? {} : { subtopic }),
       ...(body.parentChatId === undefined
         ? {}
         : { parentChatId: uuid(body.parentChatId, 'parentChatId') }),
       ...(initialPermissionMode === undefined ? {} : { permissionMode: initialPermissionMode })
     });
+    uiEvents?.publish({ type: 'chats.changed', chatId: created.chatId, reason: 'created' });
     reply.code(201);
     return { data: created };
   });
@@ -215,24 +270,151 @@ export function registerChatRoutes(app: FastifyInstance, chat: ChatModule): void
     };
   });
 
+  app.post('/api/chats/topics/rename', async (request) => {
+    const body = bodyObject(request.body);
+    assertKeys(body, [
+      'scope',
+      'chatIds',
+      'projectDirectory',
+      'directory',
+      'directories',
+      'fromTopic',
+      'fromSubtopic',
+      'fromValue',
+      'toTopic',
+      'toSubtopic',
+      'toValue',
+      'branch',
+      'includeArchived'
+    ]);
+    if (body.scope !== 'topic' && body.scope !== 'subtopic') {
+      throw new ChatModuleError('invalid_request', "'scope' must be 'topic' or 'subtopic'.");
+    }
+    const scope: ChatTopicGroupScope = body.scope;
+    const rawTo =
+      body.toValue !== undefined
+        ? body.toValue
+        : scope === 'topic'
+          ? body.toTopic
+          : body.toSubtopic;
+    if (rawTo === undefined) {
+      throw new ChatModuleError(
+        'invalid_request',
+        `'${scope === 'topic' ? 'toTopic' : 'toSubtopic'}' (or 'toValue') is required.`
+      );
+    }
+    const toValue = optionalNullableLabel(rawTo, 'toValue')!;
+    const rawFrom =
+      body.fromValue !== undefined
+        ? body.fromValue
+        : scope === 'topic'
+          ? body.fromTopic
+          : body.fromSubtopic;
+    const fromValue = optionalNullableLabel(rawFrom, 'fromValue');
+
+    let chatIds: string[] | undefined;
+    if (body.chatIds !== undefined) {
+      if (!Array.isArray(body.chatIds)) {
+        throw new ChatModuleError('invalid_request', "'chatIds' must be an array of UUIDs.");
+      }
+      chatIds = body.chatIds.map((entry) => uuid(entry, 'chatIds'));
+    }
+
+    const rawDir = body.directory !== undefined ? body.directory : body.projectDirectory;
+    if (rawDir !== undefined && rawDir !== null && (typeof rawDir !== 'string' || rawDir.trim() === '')) {
+      throw new ChatModuleError('invalid_request', "'directory' must be a non-empty string or null.");
+    }
+    const directory =
+      rawDir === undefined ? undefined : rawDir === null ? null : rawDir.trim();
+
+    let directories: string[] | undefined;
+    if (body.directories !== undefined) {
+      if (!Array.isArray(body.directories)) {
+        throw new ChatModuleError('invalid_request', "'directories' must be an array of strings.");
+      }
+      directories = body.directories.map((entry) => string(entry, 'directories').trim());
+    } else if (
+      chatIds === undefined &&
+      typeof directory === 'string' &&
+      options.resolveRepoWorktreeDirectories !== undefined
+    ) {
+      directories = [...(await options.resolveRepoWorktreeDirectories(directory))];
+    }
+
+    const branchFilter =
+      body.branch === undefined ? undefined : string(body.branch, 'branch').trim();
+    if (branchFilter !== undefined && chatIds === undefined && options.resolveDirectoryGitBranch !== undefined) {
+      const allChats = await service.list({ includeArchived: body.includeArchived === true });
+      const dirSet = directories === undefined ? undefined : new Set(directories);
+      const matchedIds: string[] = [];
+      for (const candidate of allChats) {
+        if (candidate.directory === undefined) continue;
+        if (dirSet !== undefined && !dirSet.has(candidate.directory)) continue;
+        const currentBranch = await options.resolveDirectoryGitBranch(candidate.directory);
+        if (currentBranch === branchFilter) {
+          matchedIds.push(candidate.chatId);
+        }
+      }
+      chatIds = matchedIds;
+    }
+
+    const receipt = await service.renameTopicGroup({
+      scope,
+      ...(chatIds === undefined ? {} : { chatIds }),
+      ...(directory === undefined ? {} : { directory }),
+      ...(directories === undefined ? {} : { directories }),
+      ...(fromValue === undefined ? {} : { fromValue }),
+      toValue,
+      ...(body.includeArchived === true ? { includeArchived: true } : {})
+    });
+    if (receipt.updatedChatIds.length > 0) {
+      uiEvents?.publish({ type: 'chats.changed', reason: 'topic_group_renamed' });
+    }
+    return { data: receipt };
+  });
+
   app.get('/api/chats/:chatId', async (request) => ({
     data: await service.read(string((request.params as { chatId?: string }).chatId, 'chatId'))
   }));
 
   app.patch('/api/chats/:chatId', async (request) => {
     const body = bodyObject(request.body);
-    assertKeys(body, ['expectedRevision', 'title']);
-    return {
-      data: await service.rename(
-        string((request.params as { chatId?: string }).chatId, 'chatId'),
-        {
-          ...(body.expectedRevision === undefined
-            ? {}
-            : { expectedRevision: revision(body.expectedRevision) }),
-          title: string(body.title, 'title')
-        }
-      )
-    };
+    assertKeys(body, ['expectedRevision', 'title', 'topic', 'subtopic']);
+    const chatId = string((request.params as { chatId?: string }).chatId, 'chatId');
+    const expectedRevision =
+      body.expectedRevision === undefined ? undefined : revision(body.expectedRevision);
+    const hasTopicChange = body.topic !== undefined || body.subtopic !== undefined;
+    if (!hasTopicChange) {
+      const updated = await service.rename(chatId, {
+        ...(expectedRevision === undefined ? {} : { expectedRevision }),
+        title: string(body.title, 'title')
+      });
+      uiEvents?.publish({ type: 'chats.changed', chatId, reason: 'renamed' });
+      return { data: updated };
+    }
+    const updated = await service.updateMetadata(chatId, {
+      ...(expectedRevision === undefined ? {} : { expectedRevision }),
+      ...(body.title === undefined ? {} : { title: string(body.title, 'title') }),
+      ...(body.topic === undefined ? {} : { topic: optionalNullableLabel(body.topic, 'topic') }),
+      ...(body.subtopic === undefined
+        ? {}
+        : { subtopic: optionalNullableLabel(body.subtopic, 'subtopic') })
+    });
+    uiEvents?.publish({ type: 'chats.changed', chatId, reason: 'metadata_updated' });
+    return { data: updated };
+  });
+
+  app.post('/api/chats/:chatId/summarize-title', async (request) => {
+    if (request.body !== undefined) {
+      const body = bodyObject(request.body);
+      assertKeys(body, []);
+    }
+    const chatId = string((request.params as { chatId?: string }).chatId, 'chatId');
+    const receipt = await service.summarizeTitle(chatId);
+    if (receipt.changed) {
+      uiEvents?.publish({ type: 'chats.changed', chatId, reason: 'auto_title_summary' });
+    }
+    return { data: receipt };
   });
 
   app.post('/api/chats/:chatId/pin', async (request) => {

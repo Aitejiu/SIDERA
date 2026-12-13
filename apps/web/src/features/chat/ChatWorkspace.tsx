@@ -492,9 +492,22 @@ interface ChatWorkspaceProps {
   readonly onRightPanelWidthReset?: () => void;
   readonly onRightDrawerDockedChange?: (docked: boolean) => void;
   readonly onChatChanged: (chat: ChatSummary) => void;
+  readonly onUpdateChatMetadata?: (
+    chatId: string,
+    patch: {
+      readonly title?: string;
+      readonly topic?: string | null;
+      readonly subtopic?: string | null;
+    }
+  ) => Promise<ChatSummary | undefined> | void;
+  readonly onSummarizeChatTitle?: (chatId: string) => Promise<ChatSummary | undefined> | void;
   readonly onArchive: (chat: ChatSummary) => Promise<void>;
   readonly onStartNewChat?: () => void;
-  readonly onStartNewChatInDirectory?: (directory: string, roleId?: string) => void;
+  readonly onStartNewChatInDirectory?: (
+    directory: string,
+    roleId?: string,
+    options?: { readonly topic?: string; readonly subtopic?: string }
+  ) => void;
   readonly onOpenRoleSettings?: (roleId: string) => void;
   readonly chats?: readonly ChatSummary[];
   readonly workspaceByChatId?: Readonly<Record<string, ChatWorkspaceSummary>>;
@@ -2540,6 +2553,8 @@ function ChatWorkspaceSession({
   rightDockHost,
   onDrawerOpenChange,
   onChatChanged,
+  onUpdateChatMetadata,
+  onSummarizeChatTitle,
   onArchive,
   onStartNewChat,
   onStartNewChatInDirectory,
@@ -7943,9 +7958,11 @@ function ChatWorkspaceSession({
           });
         }}
         onExportMarkdown={exportConversationMarkdown}
-        onStartNewChatInDirectory={(directory) =>
-          onStartNewChatInDirectory?.(directory, data.chat.roleId)
+        onStartNewChatInDirectory={(directory, options) =>
+          onStartNewChatInDirectory?.(directory, data.chat.roleId, options)
         }
+        onUpdateChatMetadata={onUpdateChatMetadata}
+        onSummarizeChatTitle={onSummarizeChatTitle}
         onChatChanged={onChatChanged}
         onError={setActionError}
       />

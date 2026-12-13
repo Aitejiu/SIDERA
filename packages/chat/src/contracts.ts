@@ -12,6 +12,8 @@ import type {
 } from '@sidera/runtime';
 
 export type ChatStatus = 'active' | 'archived';
+export type ChatTitleSource = 'default' | 'auto_initial' | 'auto_summary' | 'explicit';
+export type ChatTopicGroupScope = 'topic' | 'subtopic';
 export type ChatInputKind = 'message' | 'directory_command';
 export type ChatInputStatus =
   | 'pending'
@@ -188,10 +190,41 @@ export interface ChatCallerEnvironmentProvider {
   revokeChat?(chatId: Uuid): void;
 }
 
+export interface ChatTitleSummaryTurn {
+  readonly turnNumber: number;
+  readonly userText: string;
+  readonly assistantText: string;
+}
+
+export interface ChatTitleSummarizeContext {
+  readonly chatId: Uuid;
+  readonly roleId: Uuid;
+  readonly currentTitle: string;
+  readonly titleSource: ChatTitleSource;
+  readonly directory?: string;
+  readonly projectName?: string;
+  readonly topic?: string;
+  readonly subtopic?: string;
+  readonly turns: readonly ChatTitleSummaryTurn[];
+  readonly manual?: boolean;
+  readonly signal: AbortSignal;
+}
+
+export interface ChatTitleSummarizer {
+  summarize(context: ChatTitleSummarizeContext): Promise<string | null | undefined>;
+  close?(): Promise<void> | void;
+}
+
 export interface ChatSummary {
   readonly chatId: Uuid;
   readonly roleId: Uuid;
   readonly title: string;
+  /** Optional custom primary topic label (defaults in UI to project/repo name). */
+  readonly topic?: string;
+  /** Optional custom subtopic label (defaults in UI to Git branch; never renames physical Git branch). */
+  readonly subtopic?: string;
+  /** Provenance of `title`; `'explicit'` locks out automatic background summarization. */
+  readonly titleSource: ChatTitleSource;
   readonly directory?: string;
   /** Parent chat for a delegated Worktree subtask; omitted for top-level chats. */
   readonly parentChatId?: Uuid;
@@ -229,6 +262,12 @@ export interface ChatCreateRequest {
   readonly roleId: Uuid;
   readonly directory?: string;
   readonly title?: string;
+  /** Optional provenance override (e.g. `'auto_initial'` for client-derived draft placeholders). */
+  readonly titleSource?: ChatTitleSource;
+  /** Optional primary topic label. */
+  readonly topic?: string;
+  /** Optional subtopic label (UI/organization label only; never renames physical Git branch). */
+  readonly subtopic?: string;
   readonly permissionMode?: ExecutionPermissionMode;
   /** Optional parent chat; the parent must already exist in the same store. */
   readonly parentChatId?: Uuid;
@@ -238,6 +277,49 @@ export interface ChatRenameRequest {
   /** Omit for a conflict-free rename of a running chat; pass for CAS. */
   readonly expectedRevision?: number;
   readonly title: string;
+}
+
+export interface ChatUpdateMetadataRequest {
+  /** Omit for a conflict-free metadata update of a running chat; pass for CAS. */
+  readonly expectedRevision?: number;
+  /** Omit to preserve; non-empty string renames the chat and locks `titleSource = 'explicit'`. */
+  readonly title?: string;
+  /** Omit to preserve; null or empty string clears the custom primary topic back to default. */
+  readonly topic?: string | null;
+  /** Omit to preserve; null or empty string clears the custom subtopic back to default Git branch. */
+  readonly subtopic?: string | null;
+}
+
+export interface ChatGroupTopicRenameRequest {
+  readonly scope: ChatTopicGroupScope;
+  /** Explicit chat ids to update (preferred when caller already resolved the exact group membership). */
+  readonly chatIds?: readonly Uuid[];
+  /** Optional directory prefix / canonical directory filter when `chatIds` is omitted (`null` targets no-directory chats). */
+  readonly directory?: string | null;
+  /** Optional exact set of worktree directories belonging to the same repository. */
+  readonly directories?: readonly string[];
+  /** Optional filter matching the current custom topic/subtopic (`null` matches chats with no custom label). */
+  readonly fromValue?: string | null;
+  /** Target label; `null` or empty string clears the custom topic/subtopic back to default. */
+  readonly toValue: string | null;
+  /** Include archived chats when updating; defaults to false (active chats only). */
+  readonly includeArchived?: boolean;
+}
+
+export interface ChatGroupTopicRenameReceipt {
+  readonly scope: ChatTopicGroupScope;
+  readonly toValue: string | null;
+  readonly updatedChatIds: readonly Uuid[];
+  readonly chats: readonly ChatSummary[];
+}
+
+export interface ChatSummarizeTitleReceipt {
+  readonly chatId: Uuid;
+  readonly title: string;
+  readonly previousTitle: string;
+  readonly changed: boolean;
+  readonly titleSource: ChatTitleSource;
+  readonly chat: ChatSummary;
 }
 
 export interface ChatPinRequest {
@@ -558,6 +640,15 @@ export interface ChatService {
   read(chatId: Uuid): Promise<ChatSummary>;
   list(options?: { readonly includeArchived?: boolean }): Promise<readonly ChatSummary[]>;
   rename(chatId: Uuid, request: ChatRenameRequest): Promise<ChatSummary>;
+  updateMetadata(chatId: Uuid, request: ChatUpdateMetadataRequest): Promise<ChatSummary>;
+  renameTopicGroup(request: ChatGroupTopicRenameRequest): Promise<ChatGroupTopicRenameReceipt>;
+  summarizeTitle(chatId: Uuid): Promise<ChatSummarizeTitleReceipt>;
+  setTitleSummarizer?(
+    summarizer: ChatTitleSummarizer | undefined,
+    options?: {
+      readonly onChatSummaryChanged?: (chat: ChatSummary, reason: string) => void;
+    }
+  ): void;
   archive(chatId: Uuid, request: ChatArchiveRequest): Promise<ChatSummary>;
   setPinned(chatId: Uuid, request: ChatPinRequest): Promise<ChatSummary>;
   unarchive(chatId: Uuid, request: ChatUnarchiveRequest): Promise<ChatSummary>;
@@ -709,4 +800,6 @@ export interface ChatModuleOptions {
   readonly now?: () => string;
   readonly idFactory?: () => string;
   readonly callerEnvironmentProvider?: ChatCallerEnvironmentProvider;
+  readonly titleSummarizer?: ChatTitleSummarizer;
+  readonly onChatSummaryChanged?: (chat: ChatSummary, reason: string) => void;
 }

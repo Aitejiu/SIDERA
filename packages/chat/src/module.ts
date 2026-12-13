@@ -33,6 +33,18 @@ class UnavailableChatService implements ChatService {
   async rename(): Promise<ChatSummary> {
     throw this.#unavailable();
   }
+  async updateMetadata(): Promise<ChatSummary> {
+    throw this.#unavailable();
+  }
+  async renameTopicGroup(): Promise<import('./contracts.js').ChatGroupTopicRenameReceipt> {
+    throw this.#unavailable();
+  }
+  async summarizeTitle(): Promise<import('./contracts.js').ChatSummarizeTitleReceipt> {
+    throw this.#unavailable();
+  }
+  setTitleSummarizer(): void {
+    return;
+  }
   async archive(): Promise<ChatSummary> {
     throw this.#unavailable();
   }
@@ -195,7 +207,13 @@ export function createChatModule(options: ChatModuleOptions = {}): ChatModule {
           ...(options.idFactory === undefined ? {} : { idFactory: options.idFactory }),
           ...(options.callerEnvironmentProvider === undefined
             ? {}
-            : { callerEnvironmentProvider: options.callerEnvironmentProvider })
+            : { callerEnvironmentProvider: options.callerEnvironmentProvider }),
+          ...(options.titleSummarizer === undefined
+            ? {}
+            : { titleSummarizer: options.titleSummarizer }),
+          ...(options.onChatSummaryChanged === undefined
+            ? {}
+            : { onChatSummaryChanged: options.onChatSummaryChanged })
         })
       : undefined);
   const resolved = service ?? new UnavailableChatService();

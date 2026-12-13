@@ -8,6 +8,7 @@ import type {
   ChatContextRestartReceipt,
   ChatContextRestartRequest,
   ChatDirectorySuggestions,
+  ChatGroupTopicRenameReceipt,
   ChatInput,
   ChatInterruptAndSendReceipt,
   ChatLocalCommandReceipt,
@@ -19,7 +20,10 @@ import type {
   ChatSearchHit,
   ChatSetDirectoryReceipt,
   ChatShellCommandReceipt,
+  ChatSummarizeTitleReceipt,
   ChatSummary,
+  ChatTitleSource,
+  ChatTopicGroupScope,
   ChatTurnSnapshot,
   ChatWorkspaceFileDiff,
   ChatWorkspaceSummary,
@@ -390,6 +394,23 @@ export interface AuthorizedDirectoryTreeResult {
   readonly truncated: boolean;
 }
 
+let pendingCreateChatTitleSource: ChatTitleSource | undefined;
+
+/**
+ * Scope a provenance hint (`titleSource`) onto the synchronous `chatApi.createChat`
+ * call made inside `fn` so client-derived placeholder titles send `titleSource: 'auto_initial'`
+ * on the wire without adding unexpected fields to call sites that do not specify one.
+ */
+export function withCreateChatTitleSource<T>(source: ChatTitleSource, fn: () => T): T {
+  const previous = pendingCreateChatTitleSource;
+  pendingCreateChatTitleSource = source;
+  try {
+    return fn();
+  } finally {
+    pendingCreateChatTitleSource = previous;
+  }
+}
+
 export const chatApi = {
   runLocalCommand: (
     chatId: string,
@@ -426,9 +447,19 @@ export const chatApi = {
     roleId: string;
     directory?: string;
     title?: string;
+    titleSource?: ChatTitleSource;
+    topic?: string;
+    subtopic?: string;
     parentChatId?: string;
     permissionMode?: ExecutionPermissionMode;
-  }) => request<ChatSummary>('/api/chats', { method: 'POST' }, input),
+  }) => {
+    const effectiveTitleSource = input.titleSource ?? pendingCreateChatTitleSource;
+    const body =
+      effectiveTitleSource === undefined
+        ? input
+        : { ...input, titleSource: effectiveTitleSource };
+    return request<ChatSummary>('/api/chats', { method: 'POST' }, body);
+  },
   browseWorkspaceDirectories: (dirPath?: string, signal?: AbortSignal) => {
     const query =
       dirPath === undefined || dirPath === ''
@@ -499,6 +530,34 @@ export const chatApi = {
   },
   renameChat: (chatId: string, input: { expectedRevision?: number; title: string }) =>
     request<ChatSummary>(`/api/chats/${chatId}`, { method: 'PATCH' }, input),
+  updateChatMetadata: (
+    chatId: string,
+    input: {
+      expectedRevision?: number;
+      title?: string;
+      topic?: string | null;
+      subtopic?: string | null;
+    }
+  ) => request<ChatSummary>(`/api/chats/${chatId}`, { method: 'PATCH' }, input),
+  renameChatTopicGroup: (input: {
+    scope: ChatTopicGroupScope;
+    chatIds?: readonly string[];
+    projectDirectory?: string | null;
+    fromTopic?: string | null;
+    fromSubtopic?: string | null;
+    fromValue?: string | null;
+    toTopic?: string | null;
+    toSubtopic?: string | null;
+    toValue?: string | null;
+    branch?: string | null;
+    includeArchived?: boolean;
+  }) => request<ChatGroupTopicRenameReceipt>('/api/chats/topics/rename', { method: 'POST' }, input),
+  summarizeChatTitle: (chatId: string) =>
+    request<ChatSummarizeTitleReceipt>(
+      `/api/chats/${encodeURIComponent(chatId)}/summarize-title`,
+      { method: 'POST' },
+      {}
+    ),
   pinChat: (chatId: string, pinned: boolean) =>
     request<ChatSummary>(`/api/chats/${chatId}/pin`, { method: 'POST' }, { pinned }),
   unarchiveChat: (chatId: string, expectedRevision?: number) =>

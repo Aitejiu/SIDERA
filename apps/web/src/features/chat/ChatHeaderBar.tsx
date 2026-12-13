@@ -14,13 +14,16 @@ import {
   Pencil,
   Pin,
   RotateCcw,
+  Sparkles,
   SquarePen,
+  Tag,
   Terminal,
   Trash2,
   X
 } from 'lucide-react';
 
 import { chatApi } from '../../shared/api/client.js';
+import { Dialog } from '../../shared/ui/Dialog.js';
 import { isComposingKey } from '../../shared/ui/imeGuard.js';
 import { isTopOverlay, pushOverlay, removeOverlay } from '../../shared/ui/overlayStack.js';
 import { InlineTitleInput } from '../../shared/ui/InlineTitleInput.js';
@@ -129,7 +132,19 @@ export interface ChatHeaderBarProps {
   readonly onReconcile: () => void;
   readonly onArchive: () => void;
   readonly onExportMarkdown: () => void;
-  readonly onStartNewChatInDirectory?: (directory: string) => void;
+  readonly onStartNewChatInDirectory?: (
+    directory: string,
+    options?: { readonly topic?: string; readonly subtopic?: string }
+  ) => void;
+  readonly onUpdateChatMetadata?: (
+    chatId: string,
+    patch: {
+      readonly title?: string;
+      readonly topic?: string | null;
+      readonly subtopic?: string | null;
+    }
+  ) => Promise<ChatSummary | undefined> | void;
+  readonly onSummarizeChatTitle?: (chatId: string) => Promise<ChatSummary | undefined> | void;
   readonly onChatChanged: (chat: ChatSummary) => void;
   readonly onError: (message: string) => void;
 }
@@ -179,12 +194,20 @@ export function ChatHeaderBar({
   onArchive,
   onExportMarkdown,
   onStartNewChatInDirectory,
+  onUpdateChatMetadata,
+  onSummarizeChatTitle,
   onChatChanged,
   onError
 }: ChatHeaderBarProps) {
   const [renaming, setRenaming] = useState(false);
   const [renameDraft, setRenameDraft] = useState(chat.title);
   const [renameError, setRenameError] = useState<string | null>(null);
+  const [topicDialogOpen, setTopicDialogOpen] = useState(false);
+  const [topicDraft, setTopicDraft] = useState(chat.topic ?? '');
+  const [subtopicDraft, setSubtopicDraft] = useState(chat.subtopic ?? '');
+  const [topicSaving, setTopicSaving] = useState(false);
+  const [topicError, setTopicError] = useState<string | null>(null);
+  const [summarizingTitle, setSummarizingTitle] = useState(false);
   const renameRef = useRef<HTMLInputElement>(null);
   const renameCancelRef = useRef(false);
   const renameSubmittingRef = useRef(false);
@@ -384,6 +407,59 @@ export function ChatHeaderBar({
       onError(`置顶操作失败：${error instanceof Error ? error.message : String(error)}`);
     } finally {
       setPinning(false);
+    }
+  };
+
+  const openTopicDialog = () => {
+    setTopicDraft(chat.topic ?? '');
+    setSubtopicDraft(chat.subtopic ?? '');
+    setTopicError(null);
+    setTopicDialogOpen(true);
+  };
+
+  const saveTopicMetadata = async () => {
+    if (topicSaving) return;
+    setTopicSaving(true);
+    setTopicError(null);
+    const nextTopic = topicDraft.trim() === '' ? null : topicDraft.trim();
+    const nextSubtopic = subtopicDraft.trim() === '' ? null : subtopicDraft.trim();
+    try {
+      if (onUpdateChatMetadata !== undefined) {
+        const updated = await onUpdateChatMetadata(chat.chatId, {
+          topic: nextTopic,
+          subtopic: nextSubtopic
+        });
+        if (updated !== undefined) onChatChanged(updated);
+      } else {
+        const updated = await chatApi.updateChatMetadata(chat.chatId, {
+          topic: nextTopic,
+          subtopic: nextSubtopic
+        });
+        onChatChanged(updated);
+      }
+      setTopicDialogOpen(false);
+    } catch (error) {
+      setTopicError(`保存话题失败：${error instanceof Error ? error.message : String(error)}`);
+    } finally {
+      setTopicSaving(false);
+    }
+  };
+
+  const runSummarizeTitle = async () => {
+    if (summarizingTitle || chat.status !== 'active') return;
+    setSummarizingTitle(true);
+    try {
+      if (onSummarizeChatTitle !== undefined) {
+        const updated = await onSummarizeChatTitle(chat.chatId);
+        if (updated !== undefined) onChatChanged(updated);
+      } else {
+        const receipt = await chatApi.summarizeChatTitle(chat.chatId);
+        onChatChanged(receipt.chat);
+      }
+    } catch (error) {
+      onError(`智能总结标题失败：${error instanceof Error ? error.message : String(error)}`);
+    } finally {
+      setSummarizingTitle(false);
     }
   };
 
@@ -704,6 +780,43 @@ export function ChatHeaderBar({
               <button
                 type="button"
                 role="menuitem"
+                disabled={chat.status !== 'active'}
+                onClick={() => {
+                  onMenuOpenChange(false);
+                  startRename();
+                }}
+              >
+                <Pencil size={15} aria-hidden="true" />
+                重命名对话
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                disabled={chat.status !== 'active'}
+                onClick={() => {
+                  onMenuOpenChange(false);
+                  openTopicDialog();
+                }}
+              >
+                <Tag size={15} aria-hidden="true" />
+                设置主话题 / 子话题
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                disabled={chat.status !== 'active' || summarizingTitle}
+                onClick={() => {
+                  onMenuOpenChange(false);
+                  void runSummarizeTitle();
+                }}
+              >
+                <Sparkles size={15} aria-hidden="true" />
+                {summarizingTitle ? '正在总结标题…' : '智能总结标题'}
+              </button>
+              <div className="chat-menu__separator" />
+              <button
+                type="button"
+                role="menuitem"
                 onClick={() => {
                   onMenuOpenChange(false);
                   onOpenTrajectory();
@@ -743,7 +856,10 @@ export function ChatHeaderBar({
                 onClick={() => {
                   onMenuOpenChange(false);
                   if (chat.directory !== undefined && onStartNewChatInDirectory !== undefined) {
-                    onStartNewChatInDirectory(chat.directory);
+                    onStartNewChatInDirectory(chat.directory, {
+                      ...(chat.topic === undefined ? {} : { topic: chat.topic }),
+                      ...(chat.subtopic === undefined ? {} : { subtopic: chat.subtopic })
+                    });
                   } else {
                     onStartNewChat?.();
                   }
@@ -941,6 +1057,91 @@ export function ChatHeaderBar({
             document.body
           )
         : null}
+
+      {topicDialogOpen ? (
+        <Dialog
+          title="设置主话题 / 子话题"
+          description="主话题用于一级分组展示，子话题用于同 Worktree 分泳道或自定义分支显示名，绝不修改真实 Git 分支。"
+          onClose={() => {
+            if (!topicSaving) setTopicDialogOpen(false);
+          }}
+          footer={
+            <>
+              <button
+                type="button"
+                className="quiet-button"
+                disabled={topicSaving}
+                onClick={() => {
+                  setTopicDraft('');
+                  setSubtopicDraft('');
+                }}
+              >
+                恢复默认
+              </button>
+              <button
+                type="button"
+                className="quiet-button"
+                disabled={topicSaving}
+                onClick={() => setTopicDialogOpen(false)}
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                className="primary-button"
+                disabled={topicSaving}
+                onClick={() => void saveTopicMetadata()}
+              >
+                {topicSaving ? '保存中…' : '保存'}
+              </button>
+            </>
+          }
+        >
+          <div className="chat-topic-dialog__fields">
+            <label className="chat-topic-dialog__field">
+              <span>主话题（留空恢复默认项目名）</span>
+              <input
+                type="text"
+                aria-label="主话题"
+                placeholder={projectLabel || '例如：TaskPulse v0.3 多端编排'}
+                value={topicDraft}
+                maxLength={120}
+                onChange={(event) => setTopicDraft(event.target.value)}
+                onKeyDown={(event) => {
+                  if (isComposingKey(event)) return;
+                  if (event.key === 'Enter') {
+                    event.preventDefault();
+                    void saveTopicMetadata();
+                  }
+                }}
+              />
+            </label>
+            <label className="chat-topic-dialog__field">
+              <span>子话题（留空恢复物理 Git 分支名）</span>
+              <input
+                type="text"
+                aria-label="子话题"
+                placeholder={branchName ?? '例如：需求与架构评审'}
+                value={subtopicDraft}
+                maxLength={120}
+                onChange={(event) => setSubtopicDraft(event.target.value)}
+                onKeyDown={(event) => {
+                  if (isComposingKey(event)) return;
+                  if (event.key === 'Enter') {
+                    event.preventDefault();
+                    void saveTopicMetadata();
+                  }
+                }}
+              />
+            </label>
+            {topicError !== null ? (
+              <p className="form-error" role="alert">
+                {topicError}
+              </p>
+            ) : null}
+          </div>
+        </Dialog>
+      ) : null}
 
       {copyNotice !== null ? (
         <span className="chat-header__copy-toast" role="status">

@@ -89,10 +89,16 @@ export interface ChatTodoSummary {
   readonly updatedAt: string;
 }
 
+export type ChatTitleSource = 'default' | 'auto_initial' | 'auto_summary' | 'explicit';
+export type ChatTopicGroupScope = 'topic' | 'subtopic';
+
 export interface ChatSummary {
   readonly chatId: string;
   readonly roleId: string;
   readonly title: string;
+  readonly topic?: string;
+  readonly subtopic?: string;
+  readonly titleSource?: ChatTitleSource;
   readonly directory?: string;
   readonly parentChatId?: string;
   readonly pinnedAt?: string;
@@ -121,6 +127,22 @@ export interface ChatSetDirectoryReceipt {
   readonly handoffArmed: boolean;
   readonly chat: ChatSummary;
   readonly record?: ChatRecord;
+}
+
+export interface ChatGroupTopicRenameReceipt {
+  readonly scope: ChatTopicGroupScope;
+  readonly toValue: string | null;
+  readonly updatedChatIds: readonly string[];
+  readonly chats: readonly ChatSummary[];
+}
+
+export interface ChatSummarizeTitleReceipt {
+  readonly chatId: string;
+  readonly title: string;
+  readonly previousTitle: string;
+  readonly changed: boolean;
+  readonly titleSource: ChatTitleSource;
+  readonly chat: ChatSummary;
 }
 
 export interface ChatCompactReceipt {

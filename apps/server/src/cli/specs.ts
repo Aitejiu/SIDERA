@@ -309,6 +309,8 @@ export const CLI_COMMAND_SPECS: readonly CliCommandSpec[] = [
     flags: [
       { name: '--project', type: 'string', valueHint: '<path>', description: 'Filter by workspace project directory.' },
       { name: '--branch', type: 'string', valueHint: '<name>', description: 'Filter by git branch name.' },
+      { name: '--topic', type: 'string', valueHint: '<label>', description: 'Filter by custom primary topic.' },
+      { name: '--subtopic', type: 'string', valueHint: '<label>', description: 'Filter by custom subtopic.' },
       { name: '--role', type: 'string', valueHint: '<id|name>', description: 'Filter by role UUID or name.' },
       {
         name: '--status',
@@ -377,13 +379,107 @@ export const CLI_COMMAND_SPECS: readonly CliCommandSpec[] = [
     usage: 'sidera chat rename <title> [--chat <id|current>] [--expected-revision <n>] [--json]',
     positionals: [{ name: 'title', required: false, description: 'New chat title.' }],
     examples: ['sidera chat rename "CLI Refactor" --json'],
-    safetyNotes: ['Denied in plan mode.'],
+    safetyNotes: ['Denied in plan mode. Locks titleSource to explicit so auto-summary will not overwrite it.'],
     mutating: true,
     planAllowed: false,
     flags: [
       { name: '--title', type: 'string', valueHint: '<title>', description: 'Title compatibility flag.' },
       { name: '--expected-revision', type: 'number', valueHint: '<n>', description: 'Optional CAS revision check.' }
     ]
+  },
+  {
+    command: 'chat topic set',
+    summary: 'Set or clear the primary topic display label for a chat.',
+    usage: 'sidera chat topic set [<topic>] [--topic <label>] [--clear] [--chat <id|current>] [--expected-revision <n>] [--json]',
+    positionals: [{ name: 'topic', required: false, description: 'New primary topic label.' }],
+    examples: [
+      'sidera chat topic set "TaskPulse v0.3" --chat current --json',
+      'sidera chat topic set --clear --chat current --json'
+    ],
+    safetyNotes: ['Denied in plan mode. Clearing restores the default project/repository display name.'],
+    mutating: true,
+    planAllowed: false,
+    flags: [
+      { name: '--topic', type: 'string', valueHint: '<label>', description: 'Primary topic label compatibility flag.' },
+      { name: '--clear', type: 'boolean', description: 'Clear custom topic back to default project name.' },
+      { name: '--expected-revision', type: 'number', valueHint: '<n>', description: 'Optional CAS revision check.' }
+    ]
+  },
+  {
+    command: 'chat topic rename',
+    summary: 'Batch rename or clear the primary topic across chats in a project/repository or topic group.',
+    usage: 'sidera chat topic rename [--to <topic>] [--from <oldTopic>] [--project <absPath>] [--clear] [--json]',
+    positionals: [{ name: 'to', required: false, description: 'Optional positional target topic name.' }],
+    examples: [
+      'sidera chat topic rename --project /path/to/repo --to "TaskPulse v0.3" --json',
+      'sidera chat topic rename --from "Old Topic" --to "New Topic" --json',
+      'sidera chat topic rename --project /path/to/repo --clear --json'
+    ],
+    safetyNotes: [
+      'Denied in plan mode.',
+      'Automatically resolves all worktrees of the same Git repository without modifying Git state.'
+    ],
+    mutating: true,
+    planAllowed: false,
+    flags: [
+      { name: '--to', type: 'string', valueHint: '<topic>', description: 'New primary topic name for matching chats.' },
+      { name: '--from', type: 'string', valueHint: '<oldTopic>', description: 'Optional existing topic filter.' },
+      { name: '--project', aliases: ['--dir', '--repo'], type: 'string', valueHint: '<absPath>', description: 'Project or worktree directory (matches all worktrees of the same repo).' },
+      { name: '--clear', type: 'boolean', description: 'Restore default project display name for matching chats.' }
+    ]
+  },
+  {
+    command: 'chat subtopic set',
+    summary: 'Set or clear the subtopic display label for a chat without modifying Git branches.',
+    usage: 'sidera chat subtopic set [<subtopic>] [--subtopic <label>] [--clear] [--chat <id|current>] [--expected-revision <n>] [--json]',
+    positionals: [{ name: 'subtopic', required: false, description: 'New subtopic display label.' }],
+    examples: [
+      'sidera chat subtopic set "需求与架构评审" --chat current --json',
+      'sidera chat subtopic set --clear --chat current --json'
+    ],
+    safetyNotes: ['Denied in plan mode. Never modifies physical Git branch or worktree directory names.'],
+    mutating: true,
+    planAllowed: false,
+    flags: [
+      { name: '--subtopic', type: 'string', valueHint: '<label>', description: 'Subtopic label compatibility flag.' },
+      { name: '--clear', type: 'boolean', description: 'Clear custom subtopic back to physical Git branch display.' },
+      { name: '--expected-revision', type: 'number', valueHint: '<n>', description: 'Optional CAS revision check.' }
+    ]
+  },
+  {
+    command: 'chat subtopic rename',
+    summary: 'Batch rename or clear subtopic display labels by subtopic, Git branch, or project without touching Git.',
+    usage: 'sidera chat subtopic rename [--to <subtopic>] [--from <oldSubtopic>] [--branch <gitBranch>] [--project <absPath>] [--clear] [--json]',
+    positionals: [{ name: 'to', required: false, description: 'Optional positional target subtopic label.' }],
+    examples: [
+      'sidera chat subtopic rename --project /path/to/repo --branch feat/auth --to "认证改造" --json',
+      'sidera chat subtopic rename --from "旧子话题" --to "新子话题" --json',
+      'sidera chat subtopic rename --branch feat/auth --clear --json'
+    ],
+    safetyNotes: [
+      'Denied in plan mode.',
+      'Never runs git branch -m or alters physical Git branches/worktrees.'
+    ],
+    mutating: true,
+    planAllowed: false,
+    flags: [
+      { name: '--to', type: 'string', valueHint: '<subtopic>', description: 'New subtopic display label for matching chats.' },
+      { name: '--from', type: 'string', valueHint: '<oldSubtopic>', description: 'Optional existing custom subtopic filter.' },
+      { name: '--branch', type: 'string', valueHint: '<gitBranch>', description: 'Optional physical Git branch filter.' },
+      { name: '--project', aliases: ['--dir', '--repo'], type: 'string', valueHint: '<absPath>', description: 'Optional project/worktree scope.' },
+      { name: '--clear', type: 'boolean', description: 'Clear custom subtopic back to physical Git branch name.' }
+    ]
+  },
+  {
+    command: 'chat summarize-title',
+    summary: 'Generate and apply a concise title summarizing the conversation.',
+    usage: 'sidera chat summarize-title [--chat <id|current>] [--json]',
+    positionals: [],
+    examples: ['sidera chat summarize-title --chat current --json'],
+    safetyNotes: ['Denied in plan mode. Summarizes recent turns in an isolated read-only context.'],
+    mutating: true,
+    planAllowed: false,
+    flags: []
   },
   {
     command: 'chat pin',
@@ -530,17 +626,19 @@ export const CLI_COMMAND_SPECS: readonly CliCommandSpec[] = [
   },
   {
     command: 'chat create',
-    summary: 'Create a child/top-level chat with optional initial prompt, model, and workspace.',
-    usage: 'sidera chat create --role <id|name> [--directory <absPath>] [--title <title>] [--parent <id|current>] [--prompt <text> | --prompt-file <path>] [--model <provider/model>] [--thinking <level>] [--permission <mode>] [--retry-operation <uuid>] [--json]',
+    summary: 'Create a child/top-level chat with optional initial prompt, topic/subtopic, model, and workspace.',
+    usage: 'sidera chat create --role <id|name> [--directory <absPath>] [--title <title>] [--topic <label>] [--subtopic <label>] [--parent <id|current>] [--prompt <text> | --prompt-file <path>] [--model <provider/model>] [--thinking <level>] [--permission <mode>] [--retry-operation <uuid>] [--json]',
     positionals: [],
-    examples: ['sidera chat create --role Researcher --title "Subtask" --prompt "Inspect repo" --json'],
+    examples: ['sidera chat create --role Researcher --topic "SIDERA" --subtopic "API调研" --title "Subtask" --prompt "Inspect repo" --json'],
     safetyNotes: ['Enforces orchestrationDepth < 1 and idempotent --retry-operation.'],
     mutating: true,
     planAllowed: false,
     flags: [
       { name: '--role', type: 'string', valueHint: '<id|name>', required: true, description: 'Role UUID or unique name.' },
       { name: '--directory', aliases: ['--dir'], type: 'string', valueHint: '<absPath>', description: 'Authorized workspace directory.' },
-      { name: '--title', type: 'string', valueHint: '<title>', description: 'Optional initial title.' },
+      { name: '--title', type: 'string', valueHint: '<title>', description: 'Optional explicit initial title (locks against auto-summary).' },
+      { name: '--topic', type: 'string', valueHint: '<label>', description: 'Optional primary topic label.' },
+      { name: '--subtopic', type: 'string', valueHint: '<label>', description: 'Optional subtopic display label.' },
       { name: '--parent', aliases: ['--parent-chat'], type: 'string', valueHint: '<id|current>', description: 'Parent chatId or "current".' },
       { name: '--prompt', type: 'string', valueHint: '<text>', description: 'Initial user prompt text to dispatch.' },
       { name: '--prompt-file', type: 'string', valueHint: '<path>', description: 'Read initial user prompt from UTF-8 file.' },
@@ -1019,10 +1117,10 @@ export const CLI_COMMAND_SPECS: readonly CliCommandSpec[] = [
   {
     command: 'worktree spawn',
     summary: 'One-way Handoff: create an isolated Git worktree, bind a new role chat, and submit initial instructions without waiting or stealing focus.',
-    usage: 'sidera worktree spawn [--name <slug>] [--branch <branch>] --role <id|name|current> [--prompt <text> | --prompt-file <path>] [--title <title>] [--base <baseRef>] [--repo <absPath>] [--path <absPath>] [--no-parent] [--focus] [--model <provider/model>] [--thinking <level>] [--permission <mode>] [--retry-operation <uuid>] [--json]',
+    usage: 'sidera worktree spawn [--name <slug>] [--branch <branch>] --role <id|name|current> [--prompt <text> | --prompt-file <path>] [--title <title>] [--topic <label>] [--subtopic <label>] [--base <baseRef>] [--repo <absPath>] [--path <absPath>] [--no-parent] [--focus] [--model <provider/model>] [--thinking <level>] [--permission <mode>] [--retry-operation <uuid>] [--json]',
     positionals: [{ name: 'slug', required: false, description: 'Optional worktree slug positional.' }],
     examples: [
-      'sidera worktree spawn --name checkpoint-resume --branch feat/checkpoint-resume --role Coder --prompt-file /tmp/brief.md --json'
+      'sidera worktree spawn --name checkpoint-resume --branch feat/checkpoint-resume --role Coder --topic "Release v2" --subtopic "断点恢复" --prompt-file /tmp/brief.md --json'
     ],
     safetyNotes: [
       'Enforces orchestrationDepth < 1 before touching git/disk (even with --no-parent).',
@@ -1036,7 +1134,9 @@ export const CLI_COMMAND_SPECS: readonly CliCommandSpec[] = [
       { name: '--role', type: 'string', valueHint: '<id|name|current>', required: true, description: 'Role UUID, unique name, or "current".' },
       { name: '--prompt', type: 'string', valueHint: '<text>', description: 'Initial user prompt text to dispatch.' },
       { name: '--prompt-file', type: 'string', valueHint: '<path>', description: 'Read initial user prompt from UTF-8 file.' },
-      { name: '--title', type: 'string', valueHint: '<title>', description: 'Optional chat title.' },
+      { name: '--title', type: 'string', valueHint: '<title>', description: 'Optional explicit chat title (locks against auto-summary).' },
+      { name: '--topic', type: 'string', valueHint: '<label>', description: 'Optional primary topic label.' },
+      { name: '--subtopic', type: 'string', valueHint: '<label>', description: 'Optional subtopic display label.' },
       { name: '--base', type: 'string', valueHint: '<baseRef>', description: 'Base commit or branch ref.' },
       { name: '--repo', type: 'string', valueHint: '<absPath>', description: 'Absolute repository directory path.' },
       { name: '--path', type: 'string', valueHint: '<absPath>', description: 'Explicit worktree target directory.' },
@@ -1074,10 +1174,10 @@ export const CLI_COMMAND_SPECS: readonly CliCommandSpec[] = [
   {
     command: 'dispatch start',
     summary: 'Launch a supervised worker subtask in a new or existing worktree with Worker Preamble and zero-polling wakeup.',
-    usage: 'sidera dispatch start --title <title> [--worktree new|<absPath>] [--name <slug>] [--branch <branch>] [--base <baseRef>] [--repo <absPath>] [--role <id|name|current>] [--parent <chatId|current>] (--spec <text> | --spec-file <path>) [--model <provider/model>] [--thinking <level>] [--permission <mode>] [--retry-operation <uuid>] [--json]',
+    usage: 'sidera dispatch start --title <title> [--topic <label>] [--subtopic <label>] [--worktree new|<absPath>] [--name <slug>] [--branch <branch>] [--base <baseRef>] [--repo <absPath>] [--role <id|name|current>] [--parent <chatId|current>] (--spec <text> | --spec-file <path>) [--model <provider/model>] [--thinking <level>] [--permission <mode>] [--retry-operation <uuid>] [--json]',
     positionals: [],
     examples: [
-      'sidera dispatch start --title "Markdown Report" --worktree new --branch feat/md-report --spec-file /tmp/spec.md --json'
+      'sidera dispatch start --title "Markdown Report" --topic "Release v2" --subtopic "导出报表" --worktree new --branch feat/md-report --spec-file /tmp/spec.md --json'
     ],
     safetyNotes: [
       'Injects SIDERA_DISPATCH_ID, SIDERA_ORCHESTRATION_DEPTH=1, and Worker Preamble automatically.',
@@ -1087,6 +1187,8 @@ export const CLI_COMMAND_SPECS: readonly CliCommandSpec[] = [
     planAllowed: false,
     flags: [
       { name: '--title', type: 'string', valueHint: '<title>', required: true, description: 'Supervised subtask title.' },
+      { name: '--topic', type: 'string', valueHint: '<label>', description: 'Optional primary topic label for the worker chat.' },
+      { name: '--subtopic', type: 'string', valueHint: '<label>', description: 'Optional subtopic display label for the worker chat.' },
       { name: '--worktree', type: 'string', valueHint: '<new|absPath>', description: '"new" (default) to provision an isolated worktree, or existing directory path.' },
       { name: '--name', type: 'string', valueHint: '<slug>', description: 'Managed worktree slug.' },
       { name: '--branch', type: 'string', valueHint: '<branch>', description: 'Git branch name (defaults to dispatch/<slug>).' },

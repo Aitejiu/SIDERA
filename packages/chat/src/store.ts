@@ -1,5 +1,6 @@
 import type { RuntimeCompactionReceipt } from '@sidera/runtime';
 import { randomUUID } from 'node:crypto';
+import path from 'node:path';
 import type {
   ChatDatabase,
   ChatApprovalReplyReceipt,
@@ -23,6 +24,8 @@ import type {
   ChatStatus,
   ChatSummary,
   ChatStopReceipt,
+  ChatTitleSource,
+  ChatTopicGroupScope,
   ChatInputView,
   ChatAttachmentView,
   ChatProjectRefView
@@ -49,6 +52,9 @@ export interface ChatRow {
   readonly chatId: string;
   readonly roleId: string;
   readonly title: string;
+  readonly topic?: string;
+  readonly subtopic?: string;
+  readonly titleSource: ChatTitleSource;
   readonly directory?: string;
   readonly parentChatId?: string;
   readonly pinnedAt?: string;
@@ -171,6 +177,17 @@ export type ChatSetPinnedResult =
   | { readonly status: 'ok'; readonly chat: ChatRow; readonly changed: boolean }
   | { readonly status: 'missing' }
   | { readonly status: 'archived' };
+
+export type ChatUpdateMetadataResult =
+  | {
+      readonly status: 'ok';
+      readonly chat: ChatRow;
+      readonly changed: boolean;
+      readonly records: readonly ChatRecord[];
+    }
+  | { readonly status: 'missing' }
+  | { readonly status: 'archived' }
+  | { readonly status: 'revision' };
 
 export type ChatUnarchiveResult =
   | { readonly status: 'ok'; readonly chat: ChatRow; readonly changed: boolean }
@@ -296,12 +313,32 @@ function pendingHandoffFrom(value: unknown): ChatPendingHandoff | undefined {
   };
 }
 
+function parseTitleSource(value: unknown): ChatTitleSource {
+  if (
+    value === 'default' ||
+    value === 'auto_initial' ||
+    value === 'auto_summary' ||
+    value === 'explicit'
+  ) {
+    return value;
+  }
+  return 'default';
+}
+
+function normalizeDirForMatch(value: string): string {
+  const resolved = path.resolve(value);
+  return resolved.length > 1 ? resolved.replace(/[\\/]+$/, '') : resolved;
+}
+
 function chatRow(value: unknown): ChatRow {
   const row = record(value);
   return {
     chatId: string(row.chat_id),
     roleId: string(row.role_id),
     title: string(row.title),
+    topic: optionalString(row.topic),
+    subtopic: optionalString(row.subtopic),
+    titleSource: parseTitleSource(row.title_source),
     directory: optionalString(row.directory),
     parentChatId: optionalString(row.parent_chat_id),
     pinnedAt: optionalString(row.pinned_at),
@@ -649,6 +686,9 @@ export function toChatSummary(row: ChatRow): ChatSummary {
     chatId: row.chatId,
     roleId: row.roleId,
     title: row.title,
+    ...(row.topic === undefined ? {} : { topic: row.topic }),
+    ...(row.subtopic === undefined ? {} : { subtopic: row.subtopic }),
+    titleSource: row.titleSource,
     ...(row.directory === undefined ? {} : { directory: row.directory }),
     ...(row.parentChatId === undefined ? {} : { parentChatId: row.parentChatId }),
     ...(row.pinnedAt === undefined ? {} : { pinnedAt: row.pinnedAt }),
@@ -736,16 +776,33 @@ export function toInputView(row: ChatInputRow): ChatInputView {
 export class ChatStore {
   readonly #db: ChatDatabase;
   readonly #now: () => string;
+  readonly #hasTopicColumns: boolean;
 
   constructor(db: ChatDatabase, now: () => string) {
     this.#db = db;
     this.#now = now;
+    this.#hasTopicColumns = this.#detectTopicColumns();
+  }
+
+  #detectTopicColumns(): boolean {
+    try {
+      const cols = this.#db.prepare('PRAGMA table_info(chat_chats)').all() as Array<{
+        readonly name?: unknown;
+      }>;
+      const names = new Set(cols.map((col) => String(col.name ?? '')));
+      return names.has('topic') && names.has('subtopic') && names.has('title_source');
+    } catch {
+      return false;
+    }
   }
 
   createChat(input: {
     chatId: string;
     roleId: string;
     title: string;
+    topic?: string;
+    subtopic?: string;
+    titleSource?: ChatTitleSource;
     directory?: string;
     parentChatId?: string;
     settings: ChatSettingsOverrides;
@@ -758,23 +815,39 @@ export class ChatStore {
           .get(input.parentChatId);
         if (parent === undefined) return undefined;
       }
+      const extraCols: string[] = [];
+      const extraVals: unknown[] = [];
+      if (input.parentChatId !== undefined) {
+        extraCols.push('parent_chat_id');
+        extraVals.push(input.parentChatId);
+      }
+      if (this.#hasTopicColumns) {
+        if (input.topic !== undefined) {
+          extraCols.push('topic');
+          extraVals.push(input.topic);
+        }
+        if (input.subtopic !== undefined) {
+          extraCols.push('subtopic');
+          extraVals.push(input.subtopic);
+        }
+        extraCols.push('title_source');
+        extraVals.push(input.titleSource ?? 'default');
+      }
+      const extraColSql = extraCols.length === 0 ? '' : `, ${extraCols.join(', ')}`;
+      const extraPlaceholderSql = extraCols.length === 0 ? '' : `, ${extraCols.map(() => '?').join(', ')}`;
       this.#db
         .prepare(
           `INSERT INTO chat_chats
-           (chat_id, role_id, title, directory${
-             input.parentChatId === undefined ? '' : ', parent_chat_id'
-           }, status, queue_paused, settings_json,
+           (chat_id, role_id, title, directory${extraColSql}, status, queue_paused, settings_json,
             revision, created_at, updated_at)
-           VALUES (?, ?, ?, ?${
-             input.parentChatId === undefined ? '' : ', ?'
-           }, 'active', 0, ?, 1, ?, ?)`
+           VALUES (?, ?, ?, ?${extraPlaceholderSql}, 'active', 0, ?, 1, ?, ?)`
         )
         .run(
           input.chatId,
           input.roleId,
           input.title,
           input.directory ?? null,
-          ...(input.parentChatId === undefined ? [] : [input.parentChatId]),
+          ...extraVals,
           JSON.stringify(input.settings),
           input.now,
           input.now
@@ -799,9 +872,10 @@ export class ChatStore {
 
   renameChat(chatId: string, expectedRevision: number, title: string): ChatRow | undefined {
     const now = this.#now();
+    const titleSourceClause = this.#hasTopicColumns ? ", title_source = 'explicit'" : '';
     const result = this.#db
       .prepare(
-        `UPDATE chat_chats SET title = ?, revision = revision + 1, updated_at = ?
+        `UPDATE chat_chats SET title = ?${titleSourceClause}, revision = revision + 1, updated_at = ?
          WHERE chat_id = ? AND revision = ?`
       )
       .run(title, now, chatId, expectedRevision);
@@ -811,13 +885,208 @@ export class ChatStore {
   /** Conflict-free rename for a live chat; archived rows are never touched. */
   renameChatUnconditional(chatId: string, title: string): ChatRow | undefined {
     const now = this.#now();
+    const titleSourceClause = this.#hasTopicColumns ? ", title_source = 'explicit'" : '';
     const result = this.#db
       .prepare(
-        `UPDATE chat_chats SET title = ?, revision = revision + 1, updated_at = ?
+        `UPDATE chat_chats SET title = ?${titleSourceClause}, revision = revision + 1, updated_at = ?
          WHERE chat_id = ? AND status = 'active'`
       )
       .run(title, now, chatId);
     return result.changes === 1 ? this.getChat(chatId) : undefined;
+  }
+
+  updateChatMetadata(input: {
+    readonly chatId: string;
+    readonly expectedRevision?: number;
+    readonly title?: string;
+    readonly topic?: string | null;
+    readonly subtopic?: string | null;
+  }): ChatUpdateMetadataResult {
+    return this.#db.transaction((): ChatUpdateMetadataResult => {
+      const chat = this.getChat(input.chatId);
+      if (chat === undefined) return { status: 'missing' };
+      if (chat.status === 'archived') return { status: 'archived' };
+      if (input.expectedRevision !== undefined && chat.revision !== input.expectedRevision) {
+        return { status: 'revision' };
+      }
+      const nextTitle = input.title === undefined ? chat.title : input.title;
+      const nextTitleSource: ChatTitleSource =
+        input.title !== undefined ? 'explicit' : chat.titleSource;
+      const nextTopic =
+        input.topic === undefined ? chat.topic : input.topic === null ? undefined : input.topic;
+      const nextSubtopic =
+        input.subtopic === undefined
+          ? chat.subtopic
+          : input.subtopic === null
+            ? undefined
+            : input.subtopic;
+
+      const titleChanged = nextTitle !== chat.title;
+      const titleSourceChanged = this.#hasTopicColumns && nextTitleSource !== chat.titleSource;
+      const topicChanged = this.#hasTopicColumns && nextTopic !== chat.topic;
+      const subtopicChanged = this.#hasTopicColumns && nextSubtopic !== chat.subtopic;
+
+      if (!titleChanged && !titleSourceChanged && !topicChanged && !subtopicChanged) {
+        return { status: 'ok', chat, changed: false, records: [] };
+      }
+
+      const now = this.#now();
+      if (this.#hasTopicColumns) {
+        const res = this.#db
+          .prepare(
+            `UPDATE chat_chats
+             SET title = ?, topic = ?, subtopic = ?, title_source = ?,
+                 revision = revision + 1, updated_at = ?
+             WHERE chat_id = ? AND status = 'active'${
+               input.expectedRevision === undefined ? '' : ' AND revision = ?'
+             }`
+          )
+          .run(
+            nextTitle,
+            nextTopic ?? null,
+            nextSubtopic ?? null,
+            nextTitleSource,
+            now,
+            input.chatId,
+            ...(input.expectedRevision === undefined ? [] : [input.expectedRevision])
+          );
+        if (res.changes !== 1) return { status: 'revision' };
+      } else {
+        const res = this.#db
+          .prepare(
+            `UPDATE chat_chats
+             SET title = ?, revision = revision + 1, updated_at = ?
+             WHERE chat_id = ? AND status = 'active'${
+               input.expectedRevision === undefined ? '' : ' AND revision = ?'
+             }`
+          )
+          .run(
+            nextTitle,
+            now,
+            input.chatId,
+            ...(input.expectedRevision === undefined ? [] : [input.expectedRevision])
+          );
+        if (res.changes !== 1) return { status: 'revision' };
+      }
+
+      const updated = this.getChat(input.chatId);
+      if (updated === undefined) return { status: 'missing' };
+
+      const records: ChatRecord[] = [];
+      if (titleChanged) {
+        const rec = this.#appendRecordRow({
+          chatId: input.chatId,
+          kind: 'chat.renamed',
+          data: {
+            title: updated.title,
+            revision: updated.revision,
+            titleSource: updated.titleSource
+          }
+        });
+        if (rec !== undefined) records.push(rec);
+      }
+      if (topicChanged || subtopicChanged) {
+        const rec = this.#appendRecordRow({
+          chatId: input.chatId,
+          kind: 'chat.metadata_updated',
+          data: {
+            ...(topicChanged ? { topic: updated.topic ?? null } : {}),
+            ...(subtopicChanged ? { subtopic: updated.subtopic ?? null } : {}),
+            revision: updated.revision
+          }
+        });
+        if (rec !== undefined) records.push(rec);
+      }
+      return { status: 'ok', chat: updated, changed: true, records };
+    })();
+  }
+
+  renameChatTopicGroup(input: {
+    readonly scope: ChatTopicGroupScope;
+    readonly chatIds?: readonly string[];
+    readonly directory?: string | null;
+    readonly directories?: readonly string[];
+    readonly fromValue?: string | null;
+    readonly toValue: string | null;
+    readonly includeArchived?: boolean;
+  }): { readonly chats: readonly ChatRow[]; readonly records: readonly ChatRecord[] } {
+    if (!this.#hasTopicColumns) {
+      return { chats: [], records: [] };
+    }
+    return this.#db.transaction(() => {
+      const candidates = this.listChats(input.includeArchived === true);
+      const idFilter = input.chatIds === undefined ? undefined : new Set(input.chatIds);
+      const dirsFilter =
+        input.directories !== undefined && input.directories.length > 0
+          ? new Set(input.directories.map(normalizeDirForMatch))
+          : undefined;
+      const singleDirFilter =
+        input.directory === undefined
+          ? undefined
+          : input.directory === null
+            ? null
+            : normalizeDirForMatch(input.directory);
+
+      const matched = candidates.filter((chat) => {
+        if (idFilter !== undefined && !idFilter.has(chat.chatId)) return false;
+        if (dirsFilter !== undefined) {
+          if (chat.directory === undefined) return false;
+          const chatDir = normalizeDirForMatch(chat.directory);
+          if (!dirsFilter.has(chatDir)) return false;
+        } else if (singleDirFilter !== undefined) {
+          if (singleDirFilter === null) {
+            if (chat.directory !== undefined) return false;
+          } else {
+            if (chat.directory === undefined) return false;
+            const chatDir = normalizeDirForMatch(chat.directory);
+            if (chatDir !== singleDirFilter && !chatDir.startsWith(`${singleDirFilter}${path.sep}`)) {
+              return false;
+            }
+          }
+        }
+        if (input.fromValue !== undefined) {
+          const current = input.scope === 'topic' ? chat.topic : chat.subtopic;
+          if (input.fromValue === null) {
+            if (current !== undefined) return false;
+          } else if (current !== input.fromValue) {
+            return false;
+          }
+        }
+        return true;
+      });
+
+      const column = input.scope === 'topic' ? 'topic' : 'subtopic';
+      const targetNormalized = input.toValue === null ? undefined : input.toValue;
+      const now = this.#now();
+      const updatedChats: ChatRow[] = [];
+      const records: ChatRecord[] = [];
+      const stmt = this.#db.prepare(
+        `UPDATE chat_chats
+         SET ${column} = ?, revision = revision + 1, updated_at = ?
+         WHERE chat_id = ?`
+      );
+
+      for (const chat of matched) {
+        const current = input.scope === 'topic' ? chat.topic : chat.subtopic;
+        if (current === targetNormalized) continue;
+        stmt.run(input.toValue, now, chat.chatId);
+        const updated = this.getChat(chat.chatId);
+        if (updated === undefined) continue;
+        updatedChats.push(updated);
+        const rec = this.#appendRecordRow({
+          chatId: chat.chatId,
+          kind: 'chat.metadata_updated',
+          data: {
+            [input.scope]: input.toValue,
+            groupRename: true,
+            revision: updated.revision
+          }
+        });
+        if (rec !== undefined) records.push(rec);
+      }
+
+      return { chats: updatedChats, records };
+    })();
   }
 
   setPinned(
@@ -1077,15 +1346,18 @@ export class ChatStore {
       if (
         chat === undefined ||
         chat.title !== input.expectedTitle ||
-        chat.status !== 'active'
+        chat.status !== 'active' ||
+        chat.titleSource === 'explicit'
       ) {
         return undefined;
       }
+      const setSource = this.#hasTopicColumns ? ", title_source = 'auto_initial'" : '';
+      const guardSource = this.#hasTopicColumns ? " AND title_source != 'explicit'" : '';
       const result = this.#db
         .prepare(
           `UPDATE chat_chats
-           SET title = ?, revision = revision + 1, updated_at = ?
-           WHERE chat_id = ? AND title = ? AND status = 'active'`
+           SET title = ?${setSource}, revision = revision + 1, updated_at = ?
+           WHERE chat_id = ? AND title = ? AND status = 'active'${guardSource}`
         )
         .run(input.title, input.now, input.chatId, input.expectedTitle);
       if (result.changes !== 1) return undefined;
@@ -1101,6 +1373,99 @@ export class ChatStore {
         }
       });
     })();
+  }
+
+  /**
+   * Atomically applies a summarized title. Automatic runs enforce a SQLite CAS
+   * (`title_source != 'explicit'`) so a concurrent user/Manager rename can
+   * never be overwritten; manual runs are explicitly requested by the caller.
+   */
+  applyAutoSummaryTitle(input: {
+    readonly chatId: string;
+    readonly title: string;
+    readonly manual?: boolean;
+    readonly now: string;
+  }):
+    | { readonly chat: ChatRow; readonly changed: boolean; readonly record?: ChatRecord }
+    | undefined {
+    return this.#db.transaction(() => {
+      const chat = this.getChat(input.chatId);
+      if (chat === undefined || chat.status !== 'active') return undefined;
+      if (input.manual !== true && chat.titleSource === 'explicit') return undefined;
+
+      const titleChanged = chat.title !== input.title;
+      const sourceChanged = this.#hasTopicColumns && chat.titleSource !== 'auto_summary';
+
+      if (!titleChanged && !sourceChanged) {
+        return { chat, changed: false };
+      }
+
+      const setSource = this.#hasTopicColumns ? ", title_source = 'auto_summary'" : '';
+      const guardSource =
+        input.manual === true || !this.#hasTopicColumns ? '' : " AND title_source != 'explicit'";
+      const revBump = titleChanged ? ', revision = revision + 1' : '';
+      const result = this.#db
+        .prepare(
+          `UPDATE chat_chats
+           SET title = ?${setSource}${revBump}, updated_at = ?
+           WHERE chat_id = ? AND status = 'active'${guardSource}`
+        )
+        .run(input.title, input.now, input.chatId);
+      if (result.changes !== 1) return undefined;
+
+      const updated = this.getChat(input.chatId);
+      if (updated === undefined) return undefined;
+      if (!titleChanged) {
+        return { chat: updated, changed: false };
+      }
+      const record = this.#appendRecordRow({
+        chatId: input.chatId,
+        kind: 'chat.renamed',
+        data: {
+          title: updated.title,
+          revision: updated.revision,
+          autoDerived: true,
+          summaryGenerated: true,
+          ...(input.manual === true ? { manualSummary: true } : {})
+        }
+      });
+      return {
+        chat: updated,
+        changed: true,
+        ...(record === undefined ? {} : { record })
+      };
+    })();
+  }
+
+  countSucceededMessageInputs(chatId: string): number {
+    const row = this.#db
+      .prepare(
+        `SELECT COUNT(*) AS count FROM chat_inputs
+         WHERE chat_id = ? AND kind = 'message' AND status = 'succeeded'`
+      )
+      .get(chatId) as { readonly count?: unknown } | undefined;
+    return Number(row?.count ?? 0);
+  }
+
+  countAutoSummaryRenames(chatId: string): number {
+    const rows = this.#db
+      .prepare(
+        `SELECT data_json FROM chat_records
+         WHERE chat_id = ? AND kind = 'chat.renamed'`
+      )
+      .all(chatId) as Array<{ readonly data_json?: unknown }>;
+    let count = 0;
+    for (const row of rows) {
+      try {
+        const parsed = parseJson(row.data_json) as Record<string, unknown> | undefined;
+        if (parsed?.summaryGenerated === true && parsed?.manualSummary !== true) {
+          count += 1;
+        }
+      } catch {
+        // ignore malformed json
+      }
+    }
+    return count;
   }
 
   setTodoSummary(chatId: string, summary: ChatTodoSummaryState | null): boolean {

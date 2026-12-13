@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { AlertCircle, Sparkles } from 'lucide-react';
+import { AlertCircle, Sparkles, Tag, X } from 'lucide-react';
 
 import type {
   ChatProjectRef,
@@ -51,7 +51,7 @@ import {
   getAttachmentBlob,
   putAttachmentBlob
 } from './attachmentStorage.js';
-import { chatApi } from '../../shared/api/client.js';
+import { chatApi, withCreateChatTitleSource } from '../../shared/api/client.js';
 import { readRecentWorkspaces, recordRecentWorkspace } from './recentWorkspaces.js';
 import { hasOpenOverlay } from '../../shared/ui/overlayStack.js';
 
@@ -65,6 +65,8 @@ export interface ChatDraftHeroProps {
   readonly runtimeStatuses?: Readonly<Record<string, RuntimeNativeStatus>>;
   readonly initialRoleId?: string;
   readonly initialDirectory?: string;
+  readonly initialTopic?: string;
+  readonly initialSubtopic?: string;
   readonly focusNonce?: number;
   readonly loading: boolean;
   readonly error: string | null;
@@ -167,6 +169,8 @@ export function ChatDraftHero({
   runtimeStatuses = {},
   initialRoleId,
   initialDirectory,
+  initialTopic,
+  initialSubtopic,
   focusNonce,
   loading,
   error,
@@ -203,6 +207,8 @@ export function ChatDraftHero({
   const [directory, setDirectory] = useState<string | undefined>(
     initialDirectory ?? storedMeta.directory
   );
+  const [draftTopic, setDraftTopic] = useState<string>(() => initialTopic?.trim() ?? '');
+  const [draftSubtopic, setDraftSubtopic] = useState<string>(() => initialSubtopic?.trim() ?? '');
   const [permissionOverride, setPermissionOverride] = useState<ExecutionPermissionMode | null>(
     storedMeta.permissionMode ?? null
   );
@@ -328,6 +334,20 @@ export function ChatDraftHero({
     if (available.some((role) => role.roleId === roleId)) return;
     setRoleId(available[0]?.roleId ?? '');
   }, [available, initialBlocked, initialRoleId, roleId]);
+
+  useEffect(() => {
+    if (initialDirectory !== undefined) {
+      setDirectory(initialDirectory);
+    }
+  }, [initialDirectory, focusNonce]);
+
+  useEffect(() => {
+    setDraftTopic(initialTopic?.trim() ?? '');
+  }, [initialTopic, focusNonce]);
+
+  useEffect(() => {
+    setDraftSubtopic(initialSubtopic?.trim() ?? '');
+  }, [initialSubtopic, focusNonce]);
 
   const selectedRole = available.find((role) => role.roleId === roleId);
   const selectedConfig = useMemo(
@@ -747,15 +767,21 @@ export function ChatDraftHero({
       setSending(true);
       setSendError(null);
       let created: ChatSummary;
+      const trimmedTopic = draftTopic.trim();
+      const trimmedSubtopic = draftSubtopic.trim();
       try {
-        created = await chatApi.createChat({
-          roleId: selectedRole.roleId,
-          title: `! ${shellCommand}`.slice(0, 28),
-          directory,
-          ...(permissionOverride === null || permissionOverride === roleDefaultPermissionMode
-            ? {}
-            : { permissionMode: permissionOverride })
-        });
+        created = await withCreateChatTitleSource('auto_initial', () =>
+          chatApi.createChat({
+            roleId: selectedRole.roleId,
+            title: `! ${shellCommand}`.slice(0, 28),
+            directory,
+            ...(trimmedTopic === '' ? {} : { topic: trimmedTopic }),
+            ...(trimmedSubtopic === '' ? {} : { subtopic: trimmedSubtopic }),
+            ...(permissionOverride === null || permissionOverride === roleDefaultPermissionMode
+              ? {}
+              : { permissionMode: permissionOverride })
+          })
+        );
       } catch (error) {
         setSendError(`创建会话失败：${errorMessage(error)}。草稿已保留。`);
         setSending(false);
@@ -812,16 +838,22 @@ export function ChatDraftHero({
     const title = deriveInitialTitle(titleSource, attachments, selectedRole.name);
     setSending(true);
     setSendError(null);
+    const trimmedTopic = draftTopic.trim();
+    const trimmedSubtopic = draftSubtopic.trim();
     let created: ChatSummary | undefined;
     try {
-      created = await chatApi.createChat({
-        roleId: selectedRole.roleId,
-        title,
-        ...(directory === undefined ? {} : { directory }),
-        ...(permissionOverride === null || permissionOverride === roleDefaultPermissionMode
-          ? {}
-          : { permissionMode: permissionOverride })
-      });
+      created = await withCreateChatTitleSource('auto_initial', () =>
+        chatApi.createChat({
+          roleId: selectedRole.roleId,
+          title,
+          ...(directory === undefined ? {} : { directory }),
+          ...(trimmedTopic === '' ? {} : { topic: trimmedTopic }),
+          ...(trimmedSubtopic === '' ? {} : { subtopic: trimmedSubtopic }),
+          ...(permissionOverride === null || permissionOverride === roleDefaultPermissionMode
+            ? {}
+            : { permissionMode: permissionOverride })
+        })
+      );
     } catch (error) {
       setSendError(`创建会话失败：${errorMessage(error)}。草稿已保留。`);
       setSending(false);
@@ -1172,6 +1204,34 @@ export function ChatDraftHero({
             busy={sending}
             onSelect={changePermissionMode}
           />
+          {draftTopic.trim() !== '' ? (
+            <span className="chat-draft-hero__topic-pill" title={`主话题：${draftTopic.trim()}`}>
+              <Tag size={11} aria-hidden="true" />
+              <span>主话题：{draftTopic.trim()}</span>
+              <button
+                type="button"
+                className="chat-draft-hero__topic-clear"
+                aria-label="清除预选主话题"
+                onClick={() => setDraftTopic('')}
+              >
+                <X size={11} aria-hidden="true" />
+              </button>
+            </span>
+          ) : null}
+          {draftSubtopic.trim() !== '' ? (
+            <span className="chat-draft-hero__topic-pill" title={`子话题：${draftSubtopic.trim()}`}>
+              <Tag size={11} aria-hidden="true" />
+              <span>子话题：{draftSubtopic.trim()}</span>
+              <button
+                type="button"
+                className="chat-draft-hero__topic-clear"
+                aria-label="清除预选子话题"
+                onClick={() => setDraftSubtopic('')}
+              >
+                <X size={11} aria-hidden="true" />
+              </button>
+            </span>
+          ) : null}
           <span className="chat-draft-hero__context-hint">
             目录与权限只作用于当前新对话，发送后仍可随时调整。
           </span>

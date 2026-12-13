@@ -18,7 +18,9 @@ import {
   type ChatDatabase,
   type ChatImageCapability,
   type ChatModule,
-  type ChatService
+  type ChatService,
+  type ChatSummary,
+  type ChatTitleSummarizer
 } from '@sidera/chat';
 import {
   createRuntimeModule,
@@ -39,12 +41,14 @@ import {
 import { MemoryConnectionService, isManagedMemorySummary } from './memory/connections.js';
 import { MemoryConnectionError } from './memory/errors.js';
 import type { MemoryEngine } from './memory/engine.js';
+import { createRuntimeChatTitleSummarizer } from './title-summarizer.js';
 
 export interface SideraModules {
   readonly runtime: RuntimeModule;
   readonly catalog: CatalogModule;
   readonly chat: ChatModule;
   readonly memoryConnections?: MemoryConnectionService;
+  readonly titleSummarizer?: ChatTitleSummarizer;
 }
 
 export interface CreateSideraModulesOptions {
@@ -91,6 +95,10 @@ export interface CreateSideraModulesOptions {
   ) => Promise<ChatImageCapability>;
   readonly chatPollIntervalMs?: number;
   readonly chatCallerEnvironmentProvider?: ChatCallerEnvironmentProvider;
+  /** Optional override for background Codex-style chat title summarization (`null` disables, `'runtime'` forces the built-in runtime summarizer even with test runtime seams). */
+  readonly chatTitleSummarizer?: ChatTitleSummarizer | 'runtime' | null;
+  /** Optional observer invoked when chat metadata/title changes (e.g. background auto-summary). */
+  readonly chatOnSummaryChanged?: (chat: ChatSummary, reason: string) => void;
   /** Product-owned mutable memory root; omitted leaves managed memory unavailable. */
   readonly memoryConnectionsRoot?: string;
   readonly memoryEngine?: () => MemoryEngine;
@@ -287,10 +295,31 @@ export function createSideraModules(
     });
   }
 
+  const titleSummarizer: ChatTitleSummarizer | undefined =
+    options.chatTitleSummarizer === null
+      ? undefined
+      : options.chatTitleSummarizer === 'runtime'
+        ? options.chatDatabase !== undefined
+          ? createRuntimeChatTitleSummarizer({
+              catalog: catalog.service,
+              runtime
+            })
+          : undefined
+        : options.chatTitleSummarizer ??
+          (options.chatDatabase !== undefined &&
+          options.runtimeExecutionGateway === undefined &&
+          options.runtimeOarAdapter === undefined
+            ? createRuntimeChatTitleSummarizer({
+                catalog: catalog.service,
+                runtime
+              })
+            : undefined);
+
   return {
     runtime,
     catalog,
     ...(memoryConnections === undefined ? {} : { memoryConnections }),
+    ...(titleSummarizer === undefined ? {} : { titleSummarizer }),
     chat: createChatModule({
       ...(options.chatImageCapability === undefined
         ? {
@@ -371,7 +400,11 @@ export function createSideraModules(
         : { pollIntervalMs: options.chatPollIntervalMs }),
       ...(options.chatCallerEnvironmentProvider === undefined
         ? {}
-        : { callerEnvironmentProvider: options.chatCallerEnvironmentProvider })
+        : { callerEnvironmentProvider: options.chatCallerEnvironmentProvider }),
+      ...(titleSummarizer === undefined ? {} : { titleSummarizer }),
+      ...(options.chatOnSummaryChanged === undefined
+        ? {}
+        : { onChatSummaryChanged: options.chatOnSummaryChanged })
     })
   };
 }

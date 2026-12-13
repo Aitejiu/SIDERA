@@ -499,6 +499,8 @@ export async function runSideraCli(
         if (typeof flags['--status'] === 'string') params.set('status', flags['--status']);
         if (typeof flags['--project'] === 'string') params.set('project', flags['--project']);
         if (typeof flags['--branch'] === 'string') params.set('branch', flags['--branch']);
+        if (typeof flags['--topic'] === 'string') params.set('topic', flags['--topic']);
+        if (typeof flags['--subtopic'] === 'string') params.set('subtopic', flags['--subtopic']);
         if (typeof flags['--role'] === 'string') params.set('role', flags['--role']);
         const limit = parseOptionalInt(flags['--limit'], '--limit');
         if (limit !== undefined) params.set('limit', String(limit));
@@ -550,6 +552,148 @@ export async function runSideraCli(
           title,
           ...(expectedRevision === undefined ? {} : { expectedRevision })
         });
+        break;
+      }
+      case 'chat topic set': {
+        const cid = resolveChatIdArg([], global.chatId, connection.defaultChatId, command);
+        const clear = parseOptionalBoolean(flags['--clear'], '--clear') === true;
+        const rawTopic =
+          typeof flags['--topic'] === 'string'
+            ? flags['--topic'].trim()
+            : positionals[0]?.trim() ?? '';
+        if (clear && rawTopic !== '') {
+          throw new CliClientError(
+            'cli_usage_error',
+            "Command 'chat topic set' accepts either <topic> or --clear, not both.",
+            2
+          );
+        }
+        if (!clear && rawTopic === '') {
+          throw new CliClientError(
+            'cli_usage_error',
+            "Command 'chat topic set' requires <topic> (or --topic <label>) or --clear.",
+            2
+          );
+        }
+        const expectedRevision = parseOptionalInt(flags['--expected-revision'], '--expected-revision');
+        data = await client.request('POST', `/api/cli/chats/${encodeURIComponent(cid)}/metadata`, {
+          topic: clear ? null : rawTopic,
+          ...(expectedRevision === undefined ? {} : { expectedRevision })
+        });
+        break;
+      }
+      case 'chat topic rename': {
+        const clear = parseOptionalBoolean(flags['--clear'], '--clear') === true;
+        const rawTo =
+          typeof flags['--to'] === 'string'
+            ? flags['--to'].trim()
+            : positionals[0]?.trim() ?? '';
+        if (clear && rawTo !== '') {
+          throw new CliClientError(
+            'cli_usage_error',
+            "Command 'chat topic rename' accepts either --to <topic> or --clear, not both.",
+            2
+          );
+        }
+        if (!clear && rawTo === '') {
+          throw new CliClientError(
+            'cli_usage_error',
+            "Command 'chat topic rename' requires --to <topic> or --clear.",
+            2
+          );
+        }
+        const projectDirectory =
+          typeof flags['--project'] === 'string' && flags['--project'].trim() !== ''
+            ? resolveAbsPath(flags['--project'].trim(), cwd)
+            : undefined;
+        const fromTopic =
+          typeof flags['--from'] === 'string' && flags['--from'].trim() !== ''
+            ? flags['--from'].trim()
+            : undefined;
+        data = await client.request('POST', '/api/cli/chats/topics/rename', {
+          scope: 'topic',
+          toTopic: clear ? null : rawTo,
+          ...(fromTopic === undefined ? {} : { fromTopic }),
+          ...(projectDirectory === undefined ? {} : { projectDirectory })
+        });
+        break;
+      }
+      case 'chat subtopic set': {
+        const cid = resolveChatIdArg([], global.chatId, connection.defaultChatId, command);
+        const clear = parseOptionalBoolean(flags['--clear'], '--clear') === true;
+        const rawSubtopic =
+          typeof flags['--subtopic'] === 'string'
+            ? flags['--subtopic'].trim()
+            : positionals[0]?.trim() ?? '';
+        if (clear && rawSubtopic !== '') {
+          throw new CliClientError(
+            'cli_usage_error',
+            "Command 'chat subtopic set' accepts either <subtopic> or --clear, not both.",
+            2
+          );
+        }
+        if (!clear && rawSubtopic === '') {
+          throw new CliClientError(
+            'cli_usage_error',
+            "Command 'chat subtopic set' requires <subtopic> (or --subtopic <label>) or --clear.",
+            2
+          );
+        }
+        const expectedRevision = parseOptionalInt(flags['--expected-revision'], '--expected-revision');
+        data = await client.request('POST', `/api/cli/chats/${encodeURIComponent(cid)}/metadata`, {
+          subtopic: clear ? null : rawSubtopic,
+          ...(expectedRevision === undefined ? {} : { expectedRevision })
+        });
+        break;
+      }
+      case 'chat subtopic rename': {
+        const clear = parseOptionalBoolean(flags['--clear'], '--clear') === true;
+        const rawTo =
+          typeof flags['--to'] === 'string'
+            ? flags['--to'].trim()
+            : positionals[0]?.trim() ?? '';
+        if (clear && rawTo !== '') {
+          throw new CliClientError(
+            'cli_usage_error',
+            "Command 'chat subtopic rename' accepts either --to <subtopic> or --clear, not both.",
+            2
+          );
+        }
+        if (!clear && rawTo === '') {
+          throw new CliClientError(
+            'cli_usage_error',
+            "Command 'chat subtopic rename' requires --to <subtopic> or --clear.",
+            2
+          );
+        }
+        const projectDirectory =
+          typeof flags['--project'] === 'string' && flags['--project'].trim() !== ''
+            ? resolveAbsPath(flags['--project'].trim(), cwd)
+            : undefined;
+        const fromSubtopic =
+          typeof flags['--from'] === 'string' && flags['--from'].trim() !== ''
+            ? flags['--from'].trim()
+            : undefined;
+        const branch =
+          typeof flags['--branch'] === 'string' && flags['--branch'].trim() !== ''
+            ? flags['--branch'].trim()
+            : undefined;
+        data = await client.request('POST', '/api/cli/chats/topics/rename', {
+          scope: 'subtopic',
+          toSubtopic: clear ? null : rawTo,
+          ...(fromSubtopic === undefined ? {} : { fromSubtopic }),
+          ...(branch === undefined ? {} : { branch }),
+          ...(projectDirectory === undefined ? {} : { projectDirectory })
+        });
+        break;
+      }
+      case 'chat summarize-title': {
+        const cid = resolveChatIdArg(positionals, global.chatId, connection.defaultChatId, command);
+        data = await client.request(
+          'POST',
+          `/api/cli/chats/${encodeURIComponent(cid)}/summarize-title`,
+          {}
+        );
         break;
       }
       case 'chat pin':
@@ -669,6 +813,12 @@ export async function runSideraCli(
         data = await client.request('POST', '/api/cli/chats', {
           role,
           ...(typeof flags['--title'] === 'string' ? { title: flags['--title'] } : {}),
+          ...(typeof flags['--topic'] === 'string' && flags['--topic'].trim() !== ''
+            ? { topic: flags['--topic'].trim() }
+            : {}),
+          ...(typeof flags['--subtopic'] === 'string' && flags['--subtopic'].trim() !== ''
+            ? { subtopic: flags['--subtopic'].trim() }
+            : {}),
           ...(directory === undefined ? {} : { directory }),
           ...(typeof flags['--parent'] === 'string' ? { parentChatId: flags['--parent'].trim() } : {}),
           ...(rawPrompt === undefined ? {} : { prompt: rawPrompt }),
@@ -1105,6 +1255,12 @@ export async function runSideraCli(
           role,
           ...(prompt === undefined ? {} : { prompt }),
           ...(typeof flags['--title'] === 'string' ? { title: flags['--title'].trim() } : {}),
+          ...(typeof flags['--topic'] === 'string' && flags['--topic'].trim() !== ''
+            ? { topic: flags['--topic'].trim() }
+            : {}),
+          ...(typeof flags['--subtopic'] === 'string' && flags['--subtopic'].trim() !== ''
+            ? { subtopic: flags['--subtopic'].trim() }
+            : {}),
           ...(typeof flags['--base'] === 'string' ? { base: flags['--base'].trim() } : {}),
           ...(typeof flags['--repo'] === 'string'
             ? { repo: flags['--repo'] }
@@ -1182,6 +1338,12 @@ export async function runSideraCli(
         const operationId = resolveOptionalUuidFlag(flags['--retry-operation'], '--retry-operation');
         data = await client.request('POST', '/api/cli/dispatches', {
           title,
+          ...(typeof flags['--topic'] === 'string' && flags['--topic'].trim() !== ''
+            ? { topic: flags['--topic'].trim() }
+            : {}),
+          ...(typeof flags['--subtopic'] === 'string' && flags['--subtopic'].trim() !== ''
+            ? { subtopic: flags['--subtopic'].trim() }
+            : {}),
           spec,
           ...(typeof flags['--worktree'] === 'string'
             ? { worktree: flags['--worktree'].trim() }

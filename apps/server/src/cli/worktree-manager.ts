@@ -33,6 +33,8 @@ const ACTIVE_CHAT_STATUSES = new Set(['preparing', 'accepted', 'running', 'waiti
 export interface WorktreeChatSummary {
   readonly chatId: string;
   readonly title: string;
+  readonly topic?: string;
+  readonly subtopic?: string;
   readonly roleId: string;
   readonly status: string;
   readonly running: boolean;
@@ -1050,6 +1052,8 @@ export class WorktreeManager {
         rawBound.map(async (c) => ({
           chatId: c.chatId,
           title: c.title,
+          ...(c.topic === undefined ? {} : { topic: c.topic }),
+          ...(c.subtopic === undefined ? {} : { subtopic: c.subtopic }),
           roleId: c.roleId,
           status: c.status,
           running: !(await this.#isChatFullySettled(c))
@@ -1608,6 +1612,73 @@ export class WorktreeManager {
     } finally {
       this.#removingWorktreePaths.delete(entry.path);
     }
+  }
+
+  /**
+   * Read-only lookup resolving all Git worktree directories that share the same
+   * repository as `directory` (falls back to `[canonicalDir]` for non-git dirs).
+   * Never mutates Git state or physical branches.
+   */
+  async resolveRepoWorktreeDirectories(directory: string): Promise<readonly string[]> {
+    const resolved = path.resolve(directory);
+    let canonical = resolved;
+    try {
+      canonical = realpathSync(resolved);
+    } catch {
+      return [resolved];
+    }
+    const [topRes, commonRes] = await Promise.all([
+      runSafeGit(canonical, ['rev-parse', '--show-toplevel'], 5_000).catch(() => ({
+        code: 1,
+        stdout: '',
+        stderr: ''
+      })),
+      runSafeGit(canonical, ['rev-parse', '--git-common-dir'], 5_000).catch(() => ({
+        code: 1,
+        stdout: '',
+        stderr: ''
+      }))
+    ]);
+    if (topRes.code !== 0 || commonRes.code !== 0 || !topRes.stdout.trim() || !commonRes.stdout.trim()) {
+      return [canonical];
+    }
+    let repoRoot = canonical;
+    try {
+      const top = realpathSync(path.resolve(canonical, topRes.stdout.trim()));
+      const common = realpathSync(path.resolve(canonical, commonRes.stdout.trim()));
+      repoRoot = path.basename(common) === '.git' ? path.dirname(common) : top;
+    } catch {
+      return [canonical];
+    }
+    const listRes = await runSafeGit(repoRoot, ['worktree', 'list', '--porcelain', '-z'], 5_000).catch(
+      () => ({ code: 1, stdout: '', stderr: '' })
+    );
+    const dirs = new Set<string>([canonical, repoRoot]);
+    if (listRes.code === 0) {
+      for (const entry of parsePorcelainWorktreesZ(listRes.stdout)) {
+        dirs.add(entry.path);
+      }
+    }
+    return [...dirs];
+  }
+
+  /**
+   * Read-only lookup of a directory's current Git branch name (never mutates Git).
+   */
+  async resolveDirectoryGitBranch(directory: string): Promise<string | null> {
+    const resolved = path.resolve(directory);
+    let canonical = resolved;
+    try {
+      canonical = realpathSync(resolved);
+    } catch {
+      return null;
+    }
+    const branchRes = await runSafeGit(canonical, ['symbolic-ref', '--quiet', '--short', 'HEAD'], 5_000).catch(
+      () => ({ code: 1, stdout: '', stderr: '' })
+    );
+    if (branchRes.code !== 0) return null;
+    const branch = branchRes.stdout.trim();
+    return branch === '' ? null : branch;
   }
 
   async #waitForChatExecutionCleared(chatId: string, timeoutMs: number): Promise<boolean> {

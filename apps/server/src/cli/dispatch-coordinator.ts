@@ -203,6 +203,8 @@ function mapDispatchRow(row: SqliteDispatchRow): DispatchRecord {
 export function buildWorkerPreamble(input: {
   readonly dispatchId: string;
   readonly title: string;
+  readonly topic?: string;
+  readonly subtopic?: string;
   readonly worktreePath: string;
   readonly branch: string | null;
   readonly spec: string;
@@ -212,6 +214,8 @@ export function buildWorkerPreamble(input: {
     '[SIDERA Supervised Subtask Dispatch]',
     `- Dispatch ID: ${input.dispatchId}`,
     `- Title: ${input.title}`,
+    ...(input.topic === undefined ? [] : [`- Topic: ${input.topic}`]),
+    ...(input.subtopic === undefined ? [] : [`- Subtopic: ${input.subtopic}`]),
     `- Workspace: ${input.worktreePath} (branch: ${branchText})`,
     '- CLI Executable: "$SIDERA_CLI" (already authenticated for this worker session)',
     '',
@@ -560,6 +564,8 @@ export class DispatchCoordinator {
     readonly parentChatId: string;
     readonly workerChatId: string;
     readonly title: string;
+    readonly topic?: string;
+    readonly subtopic?: string;
     readonly spec: string;
     readonly repoRoot?: string;
     readonly worktreePath: string;
@@ -614,6 +620,8 @@ export class DispatchCoordinator {
     const preambleText = buildWorkerPreamble({
       dispatchId,
       title: input.title,
+      ...(input.topic === undefined ? {} : { topic: input.topic }),
+      ...(input.subtopic === undefined ? {} : { subtopic: input.subtopic }),
       worktreePath: input.worktreePath,
       branch: input.branch,
       spec: input.spec

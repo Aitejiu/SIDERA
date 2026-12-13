@@ -200,3 +200,318 @@ export function isDefaultChatTitle(title: string, roleName?: string): boolean {
   if (DEFAULT_TITLES.has(normalized)) return true;
   return roleName !== undefined && roleName.trim() !== '' && normalized === roleName.trim();
 }
+
+export const MAX_TITLE_SUMMARY_CONTEXT_CHARS = 4_000;
+const TITLE_TRUNCATED_MARKER = '\n[Content truncated]\n';
+const HANDOFF_BLOCK_PATTERN =
+  /<sidera_conversation_handoff>[\s\S]*?<\/sidera_conversation_handoff>/gi;
+const DISPATCH_PREAMBLE_SPLIT = /\n---\n## Task Specification\s*\n+/i;
+const FENCED_CODE_BLOCK = /```[^\n]*\n[\s\S]*?```/g;
+const TITLE_LABEL_PREFIX =
+  /^(?:(?:title|chat\s*title|thread\s*title|subject|summary|标题|对话标题|会话标题|主题)\s*[:：]\s*)+/i;
+const GENERIC_SUMMARIZED_TITLES: ReadonlySet<string> = new Set([
+  'new thread',
+  'new chat',
+  'untitled',
+  'untitled chat',
+  'conversation',
+  'chat',
+  'summary',
+  'title',
+  '对话',
+  '会话',
+  '新对话',
+  '未命名聊天',
+  '未命名任务',
+  '总结',
+  '标题'
+]);
+
+const VAGUE_OPENING_PATTERNS: readonly RegExp[] = [
+  /^(?:你好|您好|嗨|hi|hello|hey|在吗|哈喽|早上好|下午好|晚上好)$/i,
+  /^(?:先)?(?:看下|看看|查看|了解|浏览|读一下|读下|熟悉一下)(?:一下)?(?:这个|当前)?(?:项目|仓库|代码|目录|工程|repo|project|codebase)?$/i,
+  /^(?:帮我|请)?(?:排查|看下|看看|查一下|查下|分析|诊断)(?:一个|个)?(?:问题|bug|错误|情况)?$/i,
+  /^(?:检查一下|分析一下|看一下|看下|帮忙看看|帮个忙|有个问题|问个问题|开始吧|继续)$/i,
+  /^(?:take a look|look at this(?: repo| project)?|check this(?: repo| project)?|help me(?: debug| with a problem)?)$/i
+];
+
+export interface TitleSummaryTurnInput {
+  readonly turnNumber: number;
+  readonly userText: string;
+  readonly assistantText: string;
+}
+
+export interface TitleSanitizeOptions {
+  readonly projectName?: string;
+  readonly topic?: string;
+  readonly subtopic?: string;
+  readonly maxChars?: number;
+}
+
+function safeSurrogateSliceHead(text: string, count: number): string {
+  if (count <= 0) return '';
+  if (count >= text.length) return text;
+  let end = count;
+  const last = text.charCodeAt(end - 1);
+  if (last >= 0xd800 && last <= 0xdbff) end -= 1;
+  return text.slice(0, end);
+}
+
+function safeSurrogateSliceTail(text: string, count: number): string {
+  if (count <= 0) return '';
+  if (count >= text.length) return text;
+  let start = text.length - count;
+  const first = text.charCodeAt(start);
+  if (first >= 0xdc00 && first <= 0xdfff) start += 1;
+  return text.slice(start);
+}
+
+function limitSectionText(text: string, budget: number): string {
+  if (text.length <= budget) return text;
+  if (budget <= TITLE_TRUNCATED_MARKER.length + 4) {
+    return safeSurrogateSliceHead(text, Math.max(0, budget));
+  }
+  const available = budget - TITLE_TRUNCATED_MARKER.length;
+  const head = Math.ceil(available * 0.65);
+  const tail = available - head;
+  return `${safeSurrogateSliceHead(text, head)}${TITLE_TRUNCATED_MARKER}${safeSurrogateSliceTail(text, tail)}`;
+}
+
+function stripSyntheticContextNoise(raw: string): string {
+  let cleaned = raw.replace(HANDOFF_BLOCK_PATTERN, '').trim();
+  if (cleaned.startsWith('[SIDERA Supervised Subtask Dispatch]')) {
+    const parts = cleaned.split(DISPATCH_PREAMBLE_SPLIT);
+    if (parts.length > 1) {
+      cleaned = parts.slice(1).join('\n').trim();
+    }
+  }
+  // Collapse huge code/log blocks so conversational subject stays within budget.
+  cleaned = cleaned.replace(FENCED_CODE_BLOCK, (block) =>
+    block.length > 320 ? '[code/output omitted]' : block
+  );
+  return cleaned.replace(/\n{3,}/g, '\n\n').trim();
+}
+
+/**
+ * Formats up to 3 chronological turns (anchored on turn 1 + latest turns) into
+ * a bounded <= 4000-char plain user/assistant transcript suitable for lightweight
+ * title summarization. Strips `<sidera_conversation_handoff>` blocks and large
+ * fenced tool/code dumps.
+ */
+export function buildTitleSummaryContext(
+  turns: readonly TitleSummaryTurnInput[],
+  options: { readonly maxChars?: number; readonly maxTurns?: number } = {}
+): string {
+  const maxChars = Math.max(200, options.maxChars ?? MAX_TITLE_SUMMARY_CONTEXT_CHARS);
+  const maxTurns = Math.max(1, options.maxTurns ?? 3);
+  if (turns.length === 0) return '';
+
+  const selected: TitleSummaryTurnInput[] =
+    turns.length <= maxTurns
+      ? [...turns]
+      : [turns[0]!, ...turns.slice(-(maxTurns - 1))];
+
+  const perTurnBudget = Math.max(200, Math.floor((maxChars - selected.length * 24) / selected.length));
+  const userBudget = Math.max(120, Math.floor(perTurnBudget * 0.55));
+  const assistantBudget = Math.max(80, perTurnBudget - userBudget);
+
+  const blocks: string[] = [];
+  let totalLength = 0;
+
+  for (const turn of selected) {
+    const userClean = stripSyntheticContextNoise(turn.userText);
+    const assistantClean = stripSyntheticContextNoise(turn.assistantText);
+    if (userClean === '' && assistantClean === '') continue;
+
+    const lines = [`Turn ${turn.turnNumber}`];
+    if (userClean !== '') {
+      lines.push(`User: ${limitSectionText(userClean, userBudget)}`);
+    }
+    if (assistantClean !== '') {
+      lines.push(`Assistant: ${limitSectionText(assistantClean, assistantBudget)}`);
+    }
+    const block = lines.join('\n');
+    const separator = blocks.length > 0 ? 2 : 0;
+    if (totalLength + separator + block.length > maxChars) {
+      const remaining = maxChars - totalLength - separator;
+      if (remaining > 60) {
+        blocks.push(limitSectionText(block, remaining));
+      }
+      break;
+    }
+    blocks.push(block);
+    totalLength += separator + block.length;
+  }
+
+  return blocks.join('\n\n');
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function stripLeadingContextName(value: string, name: string | undefined): string {
+  const trimmedName = name?.trim();
+  if (trimmedName === undefined || trimmedName === '' || Array.from(trimmedName).length < 2) {
+    return value;
+  }
+  const escaped = escapeRegExp(trimmedName);
+  const patterns = [
+    new RegExp(`^(?:\\[|【|\\(|（)?${escaped}(?:\\]|】|\\)|）)?\\s*[:：\\-—·/|]+\\s*`, 'i'),
+    new RegExp(`^${escaped}\\s+`, 'i')
+  ];
+  for (const pattern of patterns) {
+    const stripped = trimPunctuation(value.replace(pattern, ''));
+    if (stripped !== value && Array.from(stripped).length >= 4) {
+      return stripped;
+    }
+  }
+  return value;
+}
+
+function extractTitleFromModelOutput(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed === '') return '';
+  // Handle JSON outputs like {"title": "..."} (optionally wrapped in ```json fences).
+  const unfenced = trimmed
+    .replace(/^```(?:json|text|markdown)?\s*/i, '')
+    .replace(/\s*```$/, '')
+    .trim();
+  if (unfenced.startsWith('{') && unfenced.endsWith('}')) {
+    try {
+      const parsed = JSON.parse(unfenced) as { readonly title?: unknown };
+      if (typeof parsed.title === 'string' && parsed.title.trim() !== '') {
+        return parsed.title.trim();
+      }
+    } catch {
+      // Fall through to plain line extraction.
+    }
+  }
+  for (const line of unfenced.split(/\r?\n/)) {
+    const clean = line.replace(/^[-*•\d.)\s]+/, '').trim();
+    if (clean !== '') return clean;
+  }
+  return '';
+}
+
+/**
+ * Cleans and bounds a summarized title: extracts JSON/first-line title, strips
+ * quotes/labels/trailing punctuation/project-name prefix, rejects generic
+ * placeholders, and truncates safely to <= 36 characters.
+ */
+export function sanitizeSummarizedTitle(
+  raw: string,
+  options: TitleSanitizeOptions = {}
+): string {
+  const maxChars = Math.max(8, options.maxChars ?? 36);
+  let text = extractTitleFromModelOutput(raw);
+  if (text === '') return '';
+
+  text = text.replace(/\s+/g, ' ').trim();
+  text = text.replace(TITLE_LABEL_PREFIX, '').trim();
+  text = stripTodoInlineMarkdown(text);
+  // Strip outer brackets/quotes repeatedly (e.g. "《标题》", "「标题」").
+  let previous = '';
+  while (text !== previous) {
+    previous = text;
+    text = text
+      .replace(/^[\s"'`“”‘’「」『』《》【】[\]()（）]+/, '')
+      .replace(/[\s"'`“”‘’「」『』《》【】[\]()（）]+$/, '')
+      .trim();
+    text = trimPunctuation(text);
+  }
+
+  for (const avoid of [options.projectName, options.topic, options.subtopic]) {
+    text = stripLeadingContextName(text, avoid);
+  }
+  text = trimPunctuation(text);
+  if (text === '') return '';
+  if (isDefaultChatTitle(text) || GENERIC_SUMMARIZED_TITLES.has(text.toLowerCase())) {
+    return '';
+  }
+
+  const chars = Array.from(text);
+  if (chars.length <= maxChars) return text;
+  const head = chars.slice(0, maxChars - 1).join('');
+  const boundary = Math.max(
+    head.lastIndexOf(' '),
+    head.lastIndexOf('，'),
+    head.lastIndexOf('、'),
+    head.lastIndexOf('·')
+  );
+  const sliced = boundary >= Math.floor(maxChars / 2) ? head.slice(0, boundary) : head;
+  return `${trimPunctuation(sliced)}…`;
+}
+
+function isVagueOpeningText(cleaned: string): boolean {
+  const normalized = trimPunctuation(cleaned).replace(/\s+/g, ' ');
+  if (normalized === '') return true;
+  if (VAGUE_OPENING_PATTERNS.some((pattern) => pattern.test(normalized))) {
+    return true;
+  }
+  const hasCjk = /[\u4e00-\u9fff]/.test(normalized);
+  const len = Array.from(normalized).length;
+  return hasCjk ? len <= 5 : len <= 9;
+}
+
+function extractAssistantTopicFallback(assistantText: string): string {
+  const cleaned = stripSyntheticContextNoise(assistantText);
+  if (cleaned === '') return '';
+  for (const rawLine of cleaned.split(/\r?\n/)) {
+    const heading = rawLine.match(/^\s*#{1,3}\s+(.+)$/);
+    if (heading?.[1]) {
+      const candidate = trimPunctuation(stripTodoInlineMarkdown(heading[1]));
+      if (Array.from(candidate).length >= 4) return candidate;
+    }
+  }
+  return '';
+}
+
+/**
+ * Multi-turn heuristic fallback title generator used when the model summarizer
+ * is unavailable, busy, or offline. Skips vague opening greetings/exploratory
+ * prompts (e.g. "先看下这个项目") to surface the substantive multi-turn topic.
+ */
+export function deriveMultiTurnFallbackTitle(
+  turns: readonly TitleSummaryTurnInput[],
+  options: TitleSanitizeOptions = {}
+): string {
+  if (turns.length === 0) return '';
+  const candidates: Array<{ readonly text: string; readonly vague: boolean }> = [];
+
+  for (const turn of turns.slice(0, 5)) {
+    const cleanUser = stripSyntheticContextNoise(turn.userText);
+    if (cleanUser === '') continue;
+    const derived = deriveAutoChatTitle(cleanUser);
+    const sanitized = sanitizeSummarizedTitle(derived, options);
+    if (sanitized === '') continue;
+    candidates.push({
+      text: sanitized,
+      vague: isVagueOpeningText(sanitized)
+    });
+  }
+
+  const substantive = candidates.find((entry) => !entry.vague);
+  if (substantive !== undefined) return substantive.text;
+
+  // If all user turns were vague, try extracting a concise heading from assistant replies.
+  for (const turn of turns.slice(0, 3)) {
+    const fromAssistant = sanitizeSummarizedTitle(
+      extractAssistantTopicFallback(turn.assistantText),
+      options
+    );
+    if (fromAssistant !== '' && !isVagueOpeningText(fromAssistant)) {
+      return fromAssistant;
+    }
+  }
+
+  if (candidates.length > 0) {
+    // Prefer the most informative (longest) candidate.
+    const sorted = [...candidates].sort(
+      (left, right) => Array.from(right.text).length - Array.from(left.text).length
+    );
+    return sorted[0]!.text;
+  }
+
+  return '';
+}

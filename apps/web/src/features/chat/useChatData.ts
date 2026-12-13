@@ -108,6 +108,7 @@ export function useChatData(
       if (!liveRef.current) return;
       if (
         record.kind === 'chat.renamed' ||
+        record.kind === 'chat.metadata_updated' ||
         record.kind === 'chat.pinned' ||
         record.kind === 'chat.unpinned' ||
         record.kind === 'chat.role_switched' ||
@@ -126,6 +127,7 @@ export function useChatData(
       ) {
         if (
           record.kind !== 'chat.role_switched' &&
+          record.kind !== 'chat.metadata_updated' &&
           record.kind !== 'chat.compacted' &&
           record.kind !== 'chat.pinned' &&
           record.kind !== 'chat.unpinned' &&
