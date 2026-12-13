@@ -1,4 +1,3 @@
-import { randomBytes } from 'node:crypto';
 import path from 'node:path';
 
 import {
@@ -862,6 +861,22 @@ export class TaskSpaceCoordinator {
       if (!isTaskStatus(nextStatus)) {
         throw new TaskSpaceError(400, 'invalid_request', `Invalid nextStatus '${String(nextStatus)}'.`);
       }
+      if (
+        input.needsMeReason !== undefined &&
+        input.needsMeReason !== null &&
+        !isTaskNeedsMeReason(input.needsMeReason)
+      ) {
+        throw new TaskSpaceError(
+          400,
+          'invalid_request',
+          `Invalid needsMeReason '${String(input.needsMeReason)}'.`
+        );
+      }
+      const nextWorktree = await this.#resolveHandoffWorktree(
+        task,
+        input.worktreePath,
+        input.branch
+      );
       const nextNeedsMeReason: TaskNeedsMeReason | null =
         nextStatus === 'needs_me' ? (input.needsMeReason ?? 'manual') : null;
       const committed = this.#store.commitHandoff({
@@ -872,14 +887,16 @@ export class TaskSpaceCoordinator {
         toRoleId: null,
         fromChatId: task.activeChatId,
         toChatId: null,
-        worktreePath: input.worktreePath ?? task.worktreePath,
-        branch: input.branch ?? task.branch,
+        worktreePath: nextWorktree.worktreePath,
+        branch: nextWorktree.branch,
         note,
         shareId: null,
         taskUpdates: {
           status: nextStatus,
           needsMeReason: nextNeedsMeReason,
           ownerRoleId: null,
+          worktreePath: nextWorktree.worktreePath,
+          branch: nextWorktree.branch,
           ...(note.trim() !== '' ? { progressSummary: truncateText(note.trim(), 500) } : {})
         },
         nowIso: this.#now()
@@ -947,14 +964,19 @@ export class TaskSpaceCoordinator {
           "Rework verdict requires an existing active chat or explicit 'toRoleId'."
         );
       }
-      const worktreeDir = input.worktreePath ?? task.worktreePath ?? task.projectKey;
+      const nextWorktree = await this.#resolveHandoffWorktree(
+        task,
+        input.worktreePath,
+        input.branch
+      );
+      const worktreeDir = nextWorktree.worktreePath ?? task.projectKey;
       const reworkPrompt = buildHandoffPromptCapsule({
         task,
         space,
         kind: 'review_verdict (rework)',
         fromActor,
         worktreePath: worktreeDir,
-        branch: input.branch ?? task.branch,
+        branch: nextWorktree.branch,
         note: note || 'Please revise based on review feedback.'
       });
       const delivered = await this.#bridge.deliverHandoffPrompt({
@@ -966,7 +988,7 @@ export class TaskSpaceCoordinator {
                 directory: worktreeDir,
                 title: `[Task] ${task.title}`,
                 topic: space.displayName,
-                ...(task.branch ? { subtopic: task.branch } : {})
+                ...(nextWorktree.branch ? { subtopic: nextWorktree.branch } : {})
               }
             }
           : {}),
@@ -982,15 +1004,17 @@ export class TaskSpaceCoordinator {
         toRoleId: targetRoleId,
         fromChatId: caller.chatId ?? task.activeChatId,
         toChatId: delivered.chatId,
-        worktreePath: input.worktreePath ?? task.worktreePath,
-        branch: input.branch ?? task.branch,
+        worktreePath: nextWorktree.worktreePath,
+        branch: nextWorktree.branch,
         note,
         shareId: null,
         taskUpdates: {
           status: 'in_progress',
           needsMeReason: null,
           ownerRoleId: targetRoleId,
-          activeChatId: delivered.chatId
+          activeChatId: delivered.chatId,
+          worktreePath: nextWorktree.worktreePath,
+          branch: nextWorktree.branch
         },
         nowIso: this.#now()
       });
@@ -1028,22 +1052,13 @@ export class TaskSpaceCoordinator {
     const resolvedRoleId = await this.#resolveActiveRoleId(rawTargetRole);
 
     // Step 2: Validate optional worktreePath belongs to same project before delivery.
-    let nextWorktreePath = task.worktreePath;
-    let nextBranch = input.branch ?? task.branch;
-    if (input.worktreePath !== undefined && input.worktreePath !== null) {
-      const wtIdentity = await this.#bridge.resolveProjectIdentity(input.worktreePath);
-      if (wtIdentity.projectKey !== task.projectKey) {
-        throw new TaskSpaceError(
-          403,
-          'task_project_forbidden',
-          'Handoff worktree directory must belong to the same project repository.'
-        );
-      }
-      nextWorktreePath = input.worktreePath;
-      if (input.branch === undefined && wtIdentity.branch !== null) {
-        nextBranch = wtIdentity.branch;
-      }
-    }
+    const nextWorktree = await this.#resolveHandoffWorktree(
+      task,
+      input.worktreePath,
+      input.branch
+    );
+    const nextWorktreePath = nextWorktree.worktreePath;
+    const nextBranch = nextWorktree.branch;
     if (input.toChatId !== undefined && input.toChatId !== null) {
       await this.#assertTargetChatInProjectScope(input.toChatId, task.projectKey, caller);
     }
@@ -1472,48 +1487,28 @@ export class TaskSpaceCoordinator {
       }
     } else if (input.createTargetChat !== undefined) {
       const targetRoleId = await this.#resolveActiveRoleId(input.createTargetChat.roleId);
-      const targetDir = input.createTargetChat.directory ?? input.project;
-      if (targetDir !== undefined) {
+      let targetDir = input.createTargetChat.directory ?? input.project;
+      if (caller.mode === 'agent_session') {
+        const identity = await this.#resolveProjectForRequest(targetDir, caller);
+        projectKey = identity.projectKey;
+        defaultDisplayName = identity.displayName;
+        if (targetDir === undefined) {
+          targetDir = caller.workspaceDirectory ?? identity.projectKey;
+        }
+      } else if (targetDir !== undefined) {
         const identity = await this.#resolveProjectForRequest(targetDir, caller);
         projectKey = identity.projectKey;
         defaultDisplayName = identity.displayName;
       }
-      // Pre-allocate shareId so the delivered message and stored row share the exact same ID.
-      const preShareId = `shr_${randomBytes(8).toString('hex')}`;
-      const previewShare: TaskShare = {
-        shareId: preShareId,
-        projectKey,
-        taskId: null,
-        targetKind: 'chat',
-        targetChatId: null,
-        sourceChatId: input.sourceChatId,
-        sourceTitle: source.title,
-        mode: input.mode,
-        title: shareTitle,
-        summaryMarkdown,
-        selectedTurns,
-        snapshotTurnCount: cleanTurns.length,
-        searchable,
-        revokedAt: null,
-        createdBy,
-        createdAt: nowIso
-      };
-      const delivered = await this.#bridge.deliverHandoffPrompt({
-        createIfMissing: {
-          roleId: targetRoleId,
-          ...(targetDir === undefined ? {} : { directory: targetDir }),
-          title: input.createTargetChat.title ?? `分享：${shareTitle}`
-        },
-        prompt: buildShareChatMessage(previewShare),
-        ...(input.operationId === undefined ? {} : { operationId: input.operationId })
-      });
-      const share = this.#store.createShare({
-        shareId: preShareId,
+
+      // Persist share + FTS5 index BEFORE delivery so the new chat can search shareId immediately;
+      // roll back on delivery failure and atomically backfill target_chat_id once delivered.
+      const createdShare = this.#store.createShare({
         projectKey,
         ...(defaultDisplayName === undefined ? {} : { defaultDisplayName }),
         taskId: null,
         targetKind: 'chat',
-        targetChatId: delivered.chatId,
+        targetChatId: null,
         sourceChatId: input.sourceChatId,
         sourceTitle: source.title,
         mode: input.mode,
@@ -1526,6 +1521,28 @@ export class TaskSpaceCoordinator {
         createdBy,
         nowIso
       });
+
+      let delivered: { readonly chatId: string; readonly inputId: string };
+      try {
+        delivered = await this.#bridge.deliverHandoffPrompt({
+          createIfMissing: {
+            roleId: targetRoleId,
+            ...(targetDir === undefined ? {} : { directory: targetDir }),
+            title: input.createTargetChat.title ?? `分享：${shareTitle}`
+          },
+          prompt: buildShareChatMessage(createdShare),
+          ...(input.operationId === undefined ? {} : { operationId: input.operationId })
+        });
+      } catch (error) {
+        try {
+          this.#store.deleteShare(createdShare.shareId);
+        } catch {
+          // Best-effort cleanup of pre-persisted share on failed delivery.
+        }
+        throw error;
+      }
+
+      const share = this.#store.updateShareTargetChat(createdShare.shareId, delivered.chatId);
       this.#emitMutated({ projectKey });
       return {
         share,
@@ -1685,6 +1702,34 @@ export class TaskSpaceCoordinator {
         'Agent session may only access the task space of its own project.'
       );
     }
+  }
+
+  async #resolveHandoffWorktree(
+    task: TaskItem,
+    inputWorktreePath: string | null | undefined,
+    inputBranch: string | null | undefined
+  ): Promise<{ readonly worktreePath: string | null; readonly branch: string | null }> {
+    let nextWorktreePath = task.worktreePath;
+    let nextBranch = inputBranch === undefined ? task.branch : inputBranch;
+    if (inputWorktreePath !== undefined) {
+      if (inputWorktreePath === null) {
+        nextWorktreePath = null;
+      } else {
+        const wtIdentity = await this.#bridge.resolveProjectIdentity(inputWorktreePath);
+        if (wtIdentity.projectKey !== task.projectKey) {
+          throw new TaskSpaceError(
+            403,
+            'task_project_forbidden',
+            'Handoff worktree directory must belong to the same project repository.'
+          );
+        }
+        nextWorktreePath = inputWorktreePath;
+        if (inputBranch === undefined && wtIdentity.branch !== null) {
+          nextBranch = wtIdentity.branch;
+        }
+      }
+    }
+    return { worktreePath: nextWorktreePath, branch: nextBranch };
   }
 
   async #assertTargetChatInProjectScope(

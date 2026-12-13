@@ -322,6 +322,12 @@ describe('TASK-SPACE-M1 redaction & FTS5 hybrid retriever', () => {
     expect(clean).not.toContain('MIIEpAIBAAKCAQEA1234567890');
     expect(clean).toContain('[REDACTED]');
     expect(clean).toContain('tax_rate_bps = 825');
+    // R2-03: strictly idempotent on repeated redaction (no trailing extra `]`)
+    expect(clean).toContain('Authorization: Bearer [REDACTED]');
+    expect(clean).not.toContain('Authorization: Bearer [REDACTED]]');
+    expect(clean).toContain('x-sidera-cli-token: [REDACTED]');
+    expect(clean).not.toContain('x-sidera-cli-token: [REDACTED]]');
+    expect(redactSharedConversationSecrets(clean)).toBe(clean);
   });
 
   it('indexes completed turns with FTS5 BM25 (>=3 chars), 2-char CJK fallback, LIKE wildcard escaping, special punctuation safety, and window expansion', () => {
@@ -401,10 +407,16 @@ describe('TASK-SPACE-M1 TaskSpaceCoordinator white-box (in-memory fake bridge)',
       }
     >;
     readonly roles: Map<string, { readonly roleId: string; readonly name: string; readonly archived: boolean }>;
-    readonly deliveredPrompts: { readonly chatId: string; readonly prompt: string; readonly inputId: string }[];
+    readonly deliveredPrompts: {
+      readonly chatId: string;
+      readonly prompt: string;
+      readonly inputId: string;
+      readonly directory?: string;
+    }[];
     readonly repliedQuestions: { readonly dispatchId: string; readonly questionId?: string; readonly answer: string }[];
     pulseBatchCalls: number;
     failNextDelivery: boolean;
+    onDeliver?: (input: { readonly prompt: string; readonly directory?: string }) => void;
   }
 
   function createFakeHarness(): FakeHarness {
@@ -428,7 +440,12 @@ describe('TASK-SPACE-M1 TaskSpaceCoordinator white-box (in-memory fake bridge)',
       ['role-coder', { roleId: 'role-coder', name: 'Coder', archived: false }],
       ['role-archived', { roleId: 'role-archived', name: 'Retired', archived: true }]
     ]);
-    const deliveredPrompts: { readonly chatId: string; readonly prompt: string; readonly inputId: string }[] = [];
+    const deliveredPrompts: {
+      readonly chatId: string;
+      readonly prompt: string;
+      readonly inputId: string;
+      readonly directory?: string;
+    }[] = [];
     const repliedQuestions: { readonly dispatchId: string; readonly questionId?: string; readonly answer: string }[] = [];
 
     const harness: FakeHarness = {
@@ -445,6 +462,9 @@ describe('TASK-SPACE-M1 TaskSpaceCoordinator white-box (in-memory fake bridge)',
 
     const bridge: TaskExecutionBridge = {
       async resolveProjectIdentity(directory: string): Promise<ProjectIdentity> {
+        if (directory.includes('symlink')) {
+          throw new TaskSpaceError(403, 'workspace_symlink_refused', 'Symlink refused.');
+        }
         if (directory === '/repo' || directory === '/repo/packages/api') {
           return { projectKey: '/repo', displayName: 'repo', branch: 'main', isWorktree: false };
         }
@@ -482,13 +502,26 @@ describe('TASK-SPACE-M1 TaskSpaceCoordinator white-box (in-memory fake bridge)',
         return `Summary(${title}): ${turns.length} turns`;
       },
       async deliverHandoffPrompt(input) {
+        harness.onDeliver?.({
+          prompt: input.prompt,
+          ...(input.createIfMissing?.directory === undefined
+            ? {}
+            : { directory: input.createIfMissing.directory })
+        });
         if (harness.failNextDelivery) {
           harness.failNextDelivery = false;
           throw new TaskSpaceError(503, 'delivery_failed', 'Simulated delivery failure.');
         }
         const chatId = input.targetChatId ?? `chat_${deliveredPrompts.length + 1}`;
         const inputId = `inp_${deliveredPrompts.length + 1}`;
-        deliveredPrompts.push({ chatId, prompt: input.prompt, inputId });
+        deliveredPrompts.push({
+          chatId,
+          prompt: input.prompt,
+          inputId,
+          ...(input.createIfMissing?.directory === undefined
+            ? {}
+            : { directory: input.createIfMissing.directory })
+        });
         if (!chats.has(chatId)) {
           chats.set(chatId, {
             title: input.createIfMissing?.title ?? 'Delivered Chat',
@@ -919,6 +952,268 @@ describe('TASK-SPACE-M1 TaskSpaceCoordinator white-box (in-memory fake bridge)',
       await expect(
         h.coordinator.searchSharedConversation(privateShare.share.shareId, '牙医', 5, dailyAgentB)
       ).rejects.toMatchObject({ statusCode: 403, code: 'share_access_denied' });
+    } finally {
+      h.db.close();
+    }
+  });
+
+  it('R2-01 & R2-02: enforces worktree/needsMeReason validation in rework & human_takeover and agent_session scope + pre-persist ordering in createTargetChat', async () => {
+    const h = createFakeHarness();
+    try {
+      const task = await h.coordinator.createTask(
+        { project: '/repo', title: 'R2 hardened handoff task' },
+        owner
+      );
+
+      // R2-01: review_verdict (rework) rejects cross-project and symlink worktreePath before delivery
+      await expect(
+        h.coordinator.handoffTask(
+          task.taskId,
+          {
+            kind: 'review_verdict',
+            verdict: 'rework',
+            toRoleId: 'Coder',
+            worktreePath: '/other-repo',
+            note: 'Cross-project escape attempt'
+          },
+          owner
+        )
+      ).rejects.toMatchObject({ statusCode: 403, code: 'task_project_forbidden' });
+      await expect(
+        h.coordinator.handoffTask(
+          task.taskId,
+          {
+            kind: 'review_verdict',
+            verdict: 'rework',
+            toRoleId: 'Coder',
+            worktreePath: '/repo/symlink-escape',
+            note: 'Symlink escape attempt'
+          },
+          owner
+        )
+      ).rejects.toMatchObject({ statusCode: 403, code: 'workspace_symlink_refused' });
+      expect(h.deliveredPrompts).toHaveLength(0);
+
+      // Valid same-repo linked worktree on rework syncs BOTH task_handoffs and task_items.{worktreePath, branch}
+      const reworked = await h.coordinator.handoffTask(
+        task.taskId,
+        {
+          kind: 'review_verdict',
+          verdict: 'rework',
+          toRoleId: 'Coder',
+          worktreePath: '/repo-wt-billing',
+          note: 'Fix edge case on billing worktree'
+        },
+        owner
+      );
+      expect(reworked.task.worktreePath).toBe('/repo-wt-billing');
+      expect(reworked.task.branch).toBe('feat/billing');
+      expect(reworked.handoff.worktreePath).toBe('/repo-wt-billing');
+      expect(reworked.handoff.branch).toBe('feat/billing');
+      expect(h.deliveredPrompts[0]?.directory).toBe('/repo-wt-billing');
+
+      // R2-01: human_takeover rejects invalid needsMeReason (400), cross-project (403), and symlink (403)
+      await expect(
+        h.coordinator.handoffTask(
+          task.taskId,
+          {
+            kind: 'human_takeover',
+            needsMeReason: 'bogus_reason' as never
+          },
+          owner
+        )
+      ).rejects.toMatchObject({ statusCode: 400, code: 'invalid_request' });
+      await expect(
+        h.coordinator.handoffTask(
+          task.taskId,
+          {
+            kind: 'human_takeover',
+            worktreePath: '/other-repo'
+          },
+          owner
+        )
+      ).rejects.toMatchObject({ statusCode: 403, code: 'task_project_forbidden' });
+      await expect(
+        h.coordinator.handoffTask(
+          task.taskId,
+          {
+            kind: 'human_takeover',
+            worktreePath: '/repo/symlink-bad'
+          },
+          owner
+        )
+      ).rejects.toMatchObject({ statusCode: 403, code: 'workspace_symlink_refused' });
+
+      // Valid human_takeover updates task_items.{worktreePath, branch, needsMeReason}
+      const takenOver = await h.coordinator.handoffTask(
+        task.taskId,
+        {
+          kind: 'human_takeover',
+          worktreePath: '/repo',
+          needsMeReason: 'review',
+          note: 'Taking over on main repo'
+        },
+        owner
+      );
+      expect(takenOver.task.worktreePath).toBe('/repo');
+      expect(takenOver.task.branch).toBe('main');
+      expect(takenOver.task.needsMeReason).toBe('review');
+      expect(takenOver.handoff.worktreePath).toBe('/repo');
+      expect(takenOver.handoff.branch).toBe('main');
+
+      // R2-02: createTargetChat scope fence & pre-persist/backfill/rollback ordering
+      h.chats.set('daily-agent-src', {
+        title: 'Daily Source',
+        directory: null,
+        turns: [
+          {
+            turnIndex: 1,
+            userText: '日常私聊问题',
+            assistantText: '日常私聊回答',
+            timestamp: '2026-12-13T10:00:00.000Z'
+          }
+        ]
+      });
+      h.chats.set('repo-agent-src', {
+        title: 'Repo Source',
+        directory: '/repo-wt-billing',
+        turns: [
+          {
+            turnIndex: 1,
+            userText: '税率常量怎么设？',
+            assistantText: '使用 tax_rate_bps = 10000',
+            timestamp: '2026-12-13T10:00:00.000Z'
+          }
+        ]
+      });
+
+      const dailyAgent: TaskSpaceCaller = {
+        mode: 'agent_session',
+        chatId: 'daily-agent-src',
+        roleId: 'role-coder',
+        permissionMode: 'full-access',
+        projectKey: null,
+        workspaceDirectory: null
+      };
+      const repoAgent: TaskSpaceCaller = {
+        mode: 'agent_session',
+        chatId: 'repo-agent-src',
+        roleId: 'role-coder',
+        permissionMode: 'full-access',
+        projectKey: '/repo',
+        workspaceDirectory: '/repo-wt-billing'
+      };
+
+      // No-directory agent_session omitting directory is rejected (403 task_project_forbidden)
+      await expect(
+        h.coordinator.createConversationShare(
+          {
+            sourceChatId: 'daily-agent-src',
+            mode: 'summary_and_index',
+            targetKind: 'chat',
+            createTargetChat: { roleId: 'Coder' }
+          },
+          dailyAgent
+        )
+      ).rejects.toMatchObject({ statusCode: 403, code: 'task_project_forbidden' });
+
+      // Project agent_session omitting directory auto-binds to caller's project & pre-persists share BEFORE delivery
+      let shareCountDuringDelivery = 0;
+      let indexedCountDuringDelivery = 0;
+      let capturedDeliveredDir: string | undefined;
+      h.onDeliver = (deliverInput) => {
+        capturedDeliveredDir = deliverInput.directory;
+        const match = /shr_[0-9a-f]{16}/.exec(deliverInput.prompt);
+        if (match) {
+          const shareRow = h.db
+            .prepare('SELECT COUNT(*) AS cnt FROM task_shares WHERE share_id = ?')
+            .get(match[0]) as { readonly cnt: number };
+          const ftsRow = h.db
+            .prepare('SELECT COUNT(*) AS cnt FROM task_shared_turns WHERE share_id = ?')
+            .get(match[0]) as { readonly cnt: number };
+          shareCountDuringDelivery = shareRow.cnt;
+          indexedCountDuringDelivery = ftsRow.cnt;
+        }
+      };
+
+      const projectShareRes = await h.coordinator.createConversationShare(
+        {
+          sourceChatId: 'repo-agent-src',
+          mode: 'summary_and_index',
+          targetKind: 'chat',
+          createTargetChat: { roleId: 'Coder' },
+          searchable: true
+        },
+        repoAgent
+      );
+      expect(shareCountDuringDelivery).toBe(1);
+      expect(indexedCountDuringDelivery).toBe(1);
+      expect(capturedDeliveredDir).toBe('/repo-wt-billing');
+      expect(projectShareRes.share.projectKey).toBe('/repo');
+      expect(projectShareRes.share.targetChatId).toBe(projectShareRes.deliveredChatId);
+
+      // Delivery failure during createTargetChat cleanly rolls back pre-persisted share + FTS rows
+      const shareCountBeforeFail = (
+        h.db.prepare('SELECT COUNT(*) AS cnt FROM task_shares').get() as { readonly cnt: number }
+      ).cnt;
+      const turnCountBeforeFail = (
+        h.db.prepare('SELECT COUNT(*) AS cnt FROM task_shared_turns').get() as {
+          readonly cnt: number;
+        }
+      ).cnt;
+      h.onDeliver = undefined;
+      h.failNextDelivery = true;
+      await expect(
+        h.coordinator.createConversationShare(
+          {
+            sourceChatId: 'repo-agent-src',
+            mode: 'summary_and_index',
+            targetKind: 'chat',
+            createTargetChat: { roleId: 'Coder' },
+            searchable: true
+          },
+          repoAgent
+        )
+      ).rejects.toMatchObject({ statusCode: 503, code: 'delivery_failed' });
+      expect(
+        (h.db.prepare('SELECT COUNT(*) AS cnt FROM task_shares').get() as { readonly cnt: number })
+          .cnt
+      ).toBe(shareCountBeforeFail);
+      expect(
+        (
+          h.db.prepare('SELECT COUNT(*) AS cnt FROM task_shared_turns').get() as {
+            readonly cnt: number;
+          }
+        ).cnt
+      ).toBe(turnCountBeforeFail);
+
+      // local_owner omitting directory in createTargetChat remains allowed for daily private target chat
+      const ownerDailyShare = await h.coordinator.createConversationShare(
+        {
+          sourceChatId: 'daily-agent-src',
+          mode: 'summary_and_index',
+          targetKind: 'chat',
+          createTargetChat: { roleId: 'Coder' },
+          searchable: true
+        },
+        owner
+      );
+      expect(ownerDailyShare.share.projectKey).toBeNull();
+      expect(ownerDailyShare.share.targetChatId).toBe(ownerDailyShare.deliveredChatId);
+      const targetDailyCaller: TaskSpaceCaller = {
+        mode: 'agent_session',
+        chatId: ownerDailyShare.deliveredChatId!,
+        permissionMode: 'full-access',
+        projectKey: null,
+        workspaceDirectory: null
+      };
+      const targetHit = await h.coordinator.searchSharedConversation(
+        ownerDailyShare.share.shareId,
+        '私聊',
+        5,
+        targetDailyCaller
+      );
+      expect(targetHit.totalHits).toBe(1);
     } finally {
       h.db.close();
     }
@@ -1567,5 +1862,174 @@ describe('TASK-SPACE-M1 full-app HTTP, SSE, Git Linked Worktree & `sidera task` 
     expect(replyRes.json().data.handoff.kind).toBe('human_reply');
     await waitForChatIdle(sidera, dispatchWorkerChatId);
     expect(workerChat.chatId).toBeTruthy();
+  });
+
+  it('R2 HTTP integration: enforces rework/human_takeover symlink & cross-project worktree checks and createTargetChat agent_session scoping', async () => {
+    const workspaceRoot = temporaryDirectory('sidera-ts-r2-root-');
+    const repoA = initGitRepo(path.join(workspaceRoot, 'repo-a'));
+    const repoB = initGitRepo(path.join(workspaceRoot, 'repo-b'));
+    const wtA = path.join(workspaceRoot, 'repo-a-wt');
+    execFileSync('git', ['worktree', 'add', '-b', 'feat/r2-wt', wtA], { cwd: repoA });
+    const canonicalWtA = realpathSync(wtA);
+    const symlinkInRoot = path.join(workspaceRoot, 'sym-to-b');
+    symlinkSync(repoB, symlinkInRoot);
+
+    const { sidera, managerRoleId, coderRoleId } = await setupServerWithRoles({
+      projectRoots: [workspaceRoot],
+      strictProjectRoots: true
+    });
+
+    const projectChatA = await sidera.modules.chat.service.create({
+      roleId: managerRoleId,
+      directory: repoA,
+      title: 'Project A Chat'
+    });
+    await sidera.modules.chat.service.submit(projectChatA.chatId, {
+      inputId: randomUUID(),
+      kind: 'message',
+      text: '确认 tax_rate_bps 方案'
+    });
+    await waitForChatIdle(sidera, projectChatA.chatId);
+
+    const dailyChat = await sidera.modules.chat.service.create({
+      roleId: managerRoleId,
+      title: 'Daily No-Dir Chat'
+    });
+    await sidera.modules.chat.service.submit(dailyChat.chatId, {
+      inputId: randomUUID(),
+      kind: 'message',
+      text: '日常想法'
+    });
+    await waitForChatIdle(sidera, dailyChat.chatId);
+
+    const projectTokenA = sidera.cliAuth.mintAgentSessionToken({
+      chatId: projectChatA.chatId,
+      roleId: managerRoleId,
+      workspaceDirectory: repoA,
+      orchestrationDepth: 0
+    });
+    const dailyToken = sidera.cliAuth.mintAgentSessionToken({
+      chatId: dailyChat.chatId,
+      roleId: managerRoleId,
+      orchestrationDepth: 0
+    });
+
+    const createdTaskRes = await sidera.app.inject({
+      method: 'POST',
+      url: '/api/task-space/tasks',
+      headers: { host: '127.0.0.1', 'content-type': 'application/json' },
+      payload: JSON.stringify({ project: repoA, title: 'R2 HTTP Task' })
+    });
+    expect(createdTaskRes.statusCode).toBe(201);
+    const taskId = String(createdTaskRes.json().data.taskId);
+
+    // review_verdict (rework) rejects cross-project repoB and symlink path
+    const reworkCross = await sidera.app.inject({
+      method: 'POST',
+      url: `/api/task-space/tasks/${taskId}/handoff`,
+      headers: {
+        host: '127.0.0.1',
+        'content-type': 'application/json',
+        'x-sidera-cli-token': projectTokenA
+      },
+      payload: JSON.stringify({
+        kind: 'review_verdict',
+        verdict: 'rework',
+        toRoleId: coderRoleId,
+        worktreePath: repoB,
+        note: 'Attempt escape to repoB'
+      })
+    });
+    expect(reworkCross.statusCode).toBe(403);
+    expect(reworkCross.json().error.code).toBe('task_project_forbidden');
+
+    const reworkSymlink = await sidera.app.inject({
+      method: 'POST',
+      url: `/api/task-space/tasks/${taskId}/handoff`,
+      headers: {
+        host: '127.0.0.1',
+        'content-type': 'application/json',
+        'x-sidera-cli-token': projectTokenA
+      },
+      payload: JSON.stringify({
+        kind: 'review_verdict',
+        verdict: 'rework',
+        toRoleId: coderRoleId,
+        worktreePath: symlinkInRoot,
+        note: 'Attempt symlink'
+      })
+    });
+    expect(reworkSymlink.statusCode).toBe(403);
+    expect(reworkSymlink.json().error.code).toBe('workspace_symlink_refused');
+
+    // human_takeover rejects invalid needsMeReason with 400 and accepts valid same-repo worktree
+    const badReasonRes = await sidera.app.inject({
+      method: 'POST',
+      url: `/api/task-space/tasks/${taskId}/handoff`,
+      headers: { host: '127.0.0.1', 'content-type': 'application/json' },
+      payload: JSON.stringify({ kind: 'human_takeover', needsMeReason: 'invalid_enum' })
+    });
+    expect(badReasonRes.statusCode).toBe(400);
+    expect(badReasonRes.json().error.code).toBe('invalid_request');
+
+    const goodTakeover = await sidera.app.inject({
+      method: 'POST',
+      url: `/api/task-space/tasks/${taskId}/handoff`,
+      headers: { host: '127.0.0.1', 'content-type': 'application/json' },
+      payload: JSON.stringify({
+        kind: 'human_takeover',
+        worktreePath: canonicalWtA,
+        needsMeReason: 'review'
+      })
+    });
+    expect(goodTakeover.statusCode).toBe(200);
+    expect(goodTakeover.json().data.task.worktreePath).toBe(canonicalWtA);
+    expect(goodTakeover.json().data.task.branch).toBe('feat/r2-wt');
+
+    // No-directory daily agent_session cannot use createTargetChat omitting directory -> 403
+    const dailyCreateTarget = await sidera.app.inject({
+      method: 'POST',
+      url: '/api/task-space/shares',
+      headers: {
+        host: '127.0.0.1',
+        'content-type': 'application/json',
+        'x-sidera-cli-token': dailyToken
+      },
+      payload: JSON.stringify({
+        sourceChatId: dailyChat.chatId,
+        mode: 'summary_and_index',
+        targetKind: 'chat',
+        createTargetChat: { roleId: coderRoleId }
+      })
+    });
+    expect(dailyCreateTarget.statusCode).toBe(403);
+    expect(dailyCreateTarget.json().error.code).toBe('task_project_forbidden');
+
+    // Project agent_session omitting directory auto-binds created target chat to repoA and backfills targetChatId
+    const projectCreateTarget = await sidera.app.inject({
+      method: 'POST',
+      url: '/api/task-space/shares',
+      headers: {
+        host: '127.0.0.1',
+        'content-type': 'application/json',
+        'x-sidera-cli-token': projectTokenA
+      },
+      payload: JSON.stringify({
+        sourceChatId: projectChatA.chatId,
+        mode: 'summary_and_index',
+        targetKind: 'chat',
+        createTargetChat: { roleId: coderRoleId },
+        searchable: true
+      })
+    });
+    expect(projectCreateTarget.statusCode).toBe(201);
+    const shareData = projectCreateTarget.json().data as Record<string, unknown>;
+    const deliveredChatId = String(shareData.deliveredChatId);
+    const shareRec = shareData.share as Record<string, unknown>;
+    expect(shareRec.projectKey).toBe(repoA);
+    expect(shareRec.targetChatId).toBe(deliveredChatId);
+    const createdTargetChat = await sidera.modules.chat.service.read(deliveredChatId);
+    expect(createdTargetChat.directory).toBe(repoA);
+    await waitForChatIdle(sidera, deliveredChatId);
   });
 });

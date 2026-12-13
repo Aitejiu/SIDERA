@@ -7,11 +7,14 @@ const SECRET_PATTERNS: readonly (readonly [RegExp, string])[] = [
     '[REDACTED PRIVATE KEY]'
   ],
   // 2. Authorization headers (Bearer / Basic / Token)
-  [/(\bAuthorization\s*[:=]\s*(?:Bearer|Basic|Token)\s+)[^\s"',;}\]]+/gi, `$1${REDACTED}`],
+  [
+    /(\bAuthorization\s*[:=]\s*(?:Bearer|Basic|Token)\s+)(?:\[REDACTED\]|[^\s"',;}\]]+)/gi,
+    `$1${REDACTED}`
+  ],
   // 3. Standalone Bearer tokens
   [/(\bBearer\s+)[A-Za-z0-9._~+/=-]{8,}/g, `$1${REDACTED}`],
   // 4. SIDERA CLI headers & signed caller tokens
-  [/(\bx-sidera-cli-token\s*[:=]\s*)[^\s"',;}\]]+/gi, `$1${REDACTED}`],
+  [/(\bx-sidera-cli-token\s*[:=]\s*)(?:\[REDACTED\]|[^\s"',;}\]]+)/gi, `$1${REDACTED}`],
   [/\bsidera-v1\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b/g, REDACTED],
   [/\bsdr_[A-Za-z0-9_-]{10,}\b/g, REDACTED],
   // 5. URL embedded credentials / proxy userinfo (http://user:pass@host, postgres://..., socks5://...)

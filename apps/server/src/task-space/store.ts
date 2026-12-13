@@ -712,6 +712,16 @@ export class TaskSpaceStore {
     return run();
   }
 
+  updateShareTargetChat(shareId: string, targetChatId: string): TaskShare {
+    const res = this.#db
+      .prepare('UPDATE task_shares SET target_chat_id = ? WHERE share_id = ?')
+      .run(targetChatId, shareId);
+    if (res.changes !== 1) {
+      throw new TaskSpaceError(404, 'share_not_found', `Share '${shareId}' was not found.`);
+    }
+    return this.getShare(shareId)!;
+  }
+
   deleteShare(shareId: string): void {
     const run = this.#db.transaction(() => {
       this.#retriever.deleteIndex(shareId);
