@@ -40,6 +40,15 @@ export function InlineTitleInput({
       const input = inputRef.current;
       if (input === null) return;
       if (input.contains(event.target as Node)) return;
+      const targetEl =
+        event.target instanceof Element
+          ? event.target
+          : event.target instanceof Node
+            ? event.target.parentElement
+            : null;
+      if (targetEl !== null && targetEl.closest('[data-inline-rename-action="true"]') !== null) {
+        return;
+      }
       if (settledRef.current) return;
       settledRef.current = true;
       onSubmitRef.current(valueRef.current);
@@ -72,9 +81,16 @@ export function InlineTitleInput({
       onChange={(event) => setValue(event.target.value)}
       onClick={(event) => event.stopPropagation()}
       onPointerDown={(event) => event.stopPropagation()}
-      onBlur={() => {
+      onBlur={(event) => {
         // A click on a non-focusable surface may not produce a pointerdown
-        // target change; committing on blur keeps the edit durable.
+        // target change; committing on blur keeps the edit durable, except when
+        // focus intentionally moves to a companion inline-rename action button.
+        if (
+          event.relatedTarget instanceof Element &&
+          event.relatedTarget.closest('[data-inline-rename-action="true"]') !== null
+        ) {
+          return;
+        }
         if (!settledRef.current) submit();
       }}
       onKeyDown={(event) => {

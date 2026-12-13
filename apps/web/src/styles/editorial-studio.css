@@ -8790,12 +8790,19 @@
   width: 100%;
   min-width: 0;
   padding: 3px 5px;
-  border: 1px solid var(--accent-soft);
+  border: 1px solid var(--control-border);
   border-radius: 6px;
   background: var(--surface);
   color: var(--ink);
   font-size: 13px;
   outline: none;
+}
+
+.inline-title-input:focus,
+.inline-title-input:focus-visible {
+  outline: none;
+  border-color: var(--focus);
+  box-shadow: 0 0 0 2px var(--focus-ring);
 }
 
 .workbench-project-row__status {
@@ -12015,6 +12022,18 @@
 }
 
 /* CLI-TOPIC-M4: Three-tier topic / subtopic renaming & metadata controls */
+@media (hover: hover) and (pointer: fine) {
+  .workbench-project-group__header:hover .workbench-project-group__toggle,
+  .workbench-project-group__header:focus-within .workbench-project-group__toggle {
+    padding-right: 28px;
+  }
+
+  .workbench-branch-group__header:hover .workbench-branch-group__toggle,
+  .workbench-branch-group__header:focus-within .workbench-branch-group__toggle {
+    padding-right: 28px;
+  }
+}
+
 .workbench-group-rename {
   display: flex;
   align-items: center;
@@ -12027,6 +12046,23 @@
 .workbench-group-rename .inline-title-input {
   flex: 1 1 auto;
   min-width: 0;
+  height: 24px;
+  padding: 2px 6px;
+  font-size: 12px;
+  line-height: 18px;
+}
+
+.workbench-project-group__header .workbench-group-rename .inline-title-input {
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.chat-header__breadcrumb .rename-input {
+  width: clamp(160px, 28vw, 300px);
+  min-height: 26px;
+  padding: 2px 6px;
+  border-radius: var(--radius-md);
+  font-size: 13px;
 }
 
 .workbench-group-rename__reset {
@@ -12044,10 +12080,14 @@
   cursor: pointer;
 }
 
-.workbench-group-rename__reset:hover,
-.workbench-group-rename__reset:focus-visible {
+.workbench-group-rename__reset:hover {
   color: var(--ink);
   border-color: var(--primary);
+}
+
+.workbench-group-rename__reset:focus-visible {
+  color: var(--ink);
+  border-color: var(--focus);
 }
 
 .workbench-branch-group__subtopic-icon {
@@ -12055,19 +12095,58 @@
   color: var(--muted);
 }
 
+.workbench-branch-group__name.is-subtopic {
+  font-family: var(--font-ui);
+}
+
+.workbench-branch-group__toggle.has-branch-hint {
+  display: grid;
+  grid-template-columns: 12px 11px minmax(0, 1fr) auto;
+  column-gap: 4px;
+  row-gap: 2px;
+  align-items: center;
+  padding-top: 3px;
+  padding-bottom: 3px;
+}
+
+.workbench-branch-group__toggle.has-branch-hint .workbench-branch-group__count {
+  grid-column: 4;
+  grid-row: 1;
+}
+
+.workbench-branch-group__header:has(.workbench-branch-group__toggle.has-branch-hint)
+  .workbench-branch-group__actions {
+  top: 2px;
+  transform: none;
+}
+
 .workbench-branch-group__physical-branch {
+  grid-column: 3 / -1;
+  grid-row: 2;
+  justify-self: start;
   display: inline-flex;
   align-items: center;
-  flex: 0 1 auto;
-  max-width: 112px;
-  padding: 0 5px;
+  gap: 3px;
+  max-width: 100%;
+  padding: 0 6px;
   border-radius: 999px;
   border: 1px solid color-mix(in srgb, var(--line) 85%, transparent);
   background: color-mix(in srgb, var(--surface) 72%, transparent);
   color: var(--muted);
+  font-family: var(--font-mono);
   font-size: 10px;
-  line-height: 16px;
+  line-height: 15px;
   white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.workbench-branch-group__physical-branch > svg {
+  flex: 0 0 auto;
+}
+
+.workbench-branch-group__physical-branch > span:last-child {
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
 }
@@ -12097,7 +12176,12 @@
 
 .chat-topic-dialog__field input:focus-visible {
   outline: none;
-  border-color: var(--primary);
+  border-color: var(--focus);
+  box-shadow: 0 0 0 3px var(--focus-ring);
+}
+
+.chat-topic-dialog__reset {
+  margin-right: auto;
 }
 
 .chat-draft-hero__topic-pill {
@@ -12105,14 +12189,19 @@
   align-items: center;
   gap: 5px;
   max-width: 220px;
-  min-height: 26px;
-  padding: 0 8px;
+  min-height: var(--control-h-sm);
+  padding: 0 8px 0 9px;
   border: 1px solid var(--control-border);
   border-radius: 999px;
   background: var(--surface);
   color: var(--ink);
   font-size: 12px;
   line-height: 1;
+}
+
+.chat-draft-hero__topic-pill > svg {
+  flex: 0 0 auto;
+  color: var(--muted);
 }
 
 .chat-draft-hero__topic-pill > span {
@@ -12125,8 +12214,10 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 16px;
-  height: 16px;
+  flex: 0 0 auto;
+  width: 20px;
+  height: 20px;
+  margin-right: -3px;
   padding: 0;
   border: 0;
   border-radius: 999px;

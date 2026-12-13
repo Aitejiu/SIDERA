@@ -1212,6 +1212,8 @@ export function ChatDraftHero({
                 type="button"
                 className="chat-draft-hero__topic-clear"
                 aria-label="清除预选主话题"
+                title="清除预选主话题"
+                disabled={sending}
                 onClick={() => setDraftTopic('')}
               >
                 <X size={11} aria-hidden="true" />
@@ -1226,6 +1228,8 @@ export function ChatDraftHero({
                 type="button"
                 className="chat-draft-hero__topic-clear"
                 aria-label="清除预选子话题"
+                title="清除预选子话题"
+                disabled={sending}
                 onClick={() => setDraftSubtopic('')}
               >
                 <X size={11} aria-hidden="true" />

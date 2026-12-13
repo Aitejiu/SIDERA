@@ -1062,6 +1062,7 @@ export function ChatHeaderBar({
         <Dialog
           title="设置主话题 / 子话题"
           description="主话题用于一级分组展示，子话题用于同 Worktree 分泳道或自定义分支显示名，绝不修改真实 Git 分支。"
+          busy={topicSaving}
           onClose={() => {
             if (!topicSaving) setTopicDialogOpen(false);
           }}
@@ -1069,8 +1070,8 @@ export function ChatHeaderBar({
             <>
               <button
                 type="button"
-                className="quiet-button"
-                disabled={topicSaving}
+                className="quiet-button chat-topic-dialog__reset"
+                disabled={topicSaving || (topicDraft === '' && subtopicDraft === '')}
                 onClick={() => {
                   setTopicDraft('');
                   setSubtopicDraft('');
@@ -1102,6 +1103,8 @@ export function ChatHeaderBar({
               <span>主话题（留空恢复默认项目名）</span>
               <input
                 type="text"
+                name="topic"
+                autoComplete="off"
                 aria-label="主话题"
                 placeholder={projectLabel || '例如：TaskPulse v0.3 多端编排'}
                 value={topicDraft}
@@ -1120,6 +1123,8 @@ export function ChatHeaderBar({
               <span>子话题（留空恢复物理 Git 分支名）</span>
               <input
                 type="text"
+                name="subtopic"
+                autoComplete="off"
                 aria-label="子话题"
                 placeholder={branchName ?? '例如：需求与架构评审'}
                 value={subtopicDraft}

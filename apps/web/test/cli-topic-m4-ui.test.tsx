@@ -1,6 +1,8 @@
 // @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
 
+import fs from 'node:fs';
+import path from 'node:path';
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { createRef } from 'react';
@@ -341,7 +343,15 @@ describe('CLI-TOPIC-M4 GUI three-tier topic/subtopic/title & draft auto_initial'
     // Trigger '设置主话题 / 子话题'
     await user.click(within(menu).getByRole('menuitem', { name: '设置主话题 / 子话题' }));
     const dialog = screen.getByRole('dialog', { name: '设置主话题 / 子话题' });
-    await user.click(within(dialog).getByRole('button', { name: '恢复默认' }));
+    expect(within(dialog).getByLabelText('主话题')).toHaveAttribute('name', 'topic');
+    expect(within(dialog).getByLabelText('主话题')).toHaveAttribute('autocomplete', 'off');
+    expect(within(dialog).getByLabelText('子话题')).toHaveAttribute('name', 'subtopic');
+    expect(within(dialog).getByLabelText('子话题')).toHaveAttribute('autocomplete', 'off');
+    const headerResetBtn = within(dialog).getByRole('button', { name: '恢复默认' });
+    expect(headerResetBtn).toHaveClass('chat-topic-dialog__reset');
+    expect(headerResetBtn).toBeEnabled();
+    await user.click(headerResetBtn);
+    expect(headerResetBtn).toBeDisabled();
     await user.click(within(dialog).getByRole('button', { name: '保存' }));
     await waitFor(() =>
       expect(onUpdateChatMetadata).toHaveBeenCalledWith(chat.chatId, {
@@ -585,5 +595,269 @@ describe('CLI-TOPIC-M4 GUI three-tier topic/subtopic/title & draft auto_initial'
       toValue: '调度总控 v2',
       projectDirectory: '/repos/pulseboard'
     });
+  });
+
+  it('CLI-TOPIC-M4-UX-01: renders GitBranch icon (without 🌿) for non-worktree main subtopics, applies two-row grid/UI-font classes, and avoids premature truncation', () => {
+    const mainChat = makeChat({
+      chatId: 'ffffffff-ffff-4fff-8fff-fffffffffff1',
+      title: '主干总控任务',
+      directory: '/repos/pulseboard',
+      topic: 'PulseBoard v0.2 迭代',
+      subtopic: '主干发布与跨工作树总控调度台',
+      updatedAt: '2026-12-13T05:00:00.000Z'
+    });
+    const wtChat = makeChat({
+      chatId: 'ffffffff-ffff-4fff-8fff-fffffffffff2',
+      title: '周报导出任务',
+      directory: '/repos/pulseboard-wt-md',
+      topic: 'PulseBoard v0.2 迭代',
+      subtopic: 'Markdown 周报导出',
+      updatedAt: '2026-12-13T04:00:00.000Z'
+    });
+
+    const workspaceByChatId: Record<string, ChatWorkspaceSummary> = {
+      [mainChat.chatId]: makeWorkspace(
+        mainChat.chatId,
+        '/repos/pulseboard',
+        '/repos/pulseboard',
+        'main',
+        false
+      ),
+      [wtChat.chatId]: makeWorkspace(
+        wtChat.chatId,
+        '/repos/pulseboard-wt-md',
+        '/repos/pulseboard',
+        'feat/weekly-md',
+        true
+      )
+    };
+
+    const { container } = render(
+      <WorkbenchSidebar
+        active="chats"
+        chats={[mainChat, wtChat]}
+        roles={[ROLE]}
+        configs={[CONFIG]}
+        runtimes={[RUNTIME]}
+        workspaceByChatId={workspaceByChatId}
+        grouping="by-project"
+        onOpenChats={vi.fn()}
+        onOpenRoles={vi.fn()}
+        onOpenSkills={vi.fn()}
+        onOpenRuntimes={vi.fn()}
+        onOpenConnections={vi.fn()}
+        onRenameTopicGroup={vi.fn()}
+      />
+    );
+
+    const lanes = [...container.querySelectorAll('.workbench-branch-group')];
+    expect(lanes).toHaveLength(2);
+
+    const mainLane = lanes.find((lane) =>
+      lane.querySelector('.workbench-branch-group__name')?.textContent?.includes('总控调度台')
+    )!;
+    const mainToggle = mainLane.querySelector('.workbench-branch-group__toggle')!;
+    const mainName = mainLane.querySelector('.workbench-branch-group__name')!;
+    const mainBadge = mainLane.querySelector('.workbench-branch-group__physical-branch')!;
+    expect(mainToggle).toHaveClass('has-branch-hint');
+    expect(mainName).toHaveClass('is-subtopic');
+    expect(mainName).toHaveTextContent('主干发布与跨工作树总控调度台');
+    expect(mainBadge).toHaveAttribute('title', '物理 Git 分支：main');
+    expect(mainBadge).toHaveTextContent('main');
+    expect(mainBadge.textContent).not.toContain('🌿');
+    expect(mainBadge.querySelector('svg')).not.toBeNull();
+
+    const wtLane = lanes.find(
+      (lane) =>
+        lane.querySelector('.workbench-branch-group__name')?.textContent === 'Markdown 周报导出'
+    )!;
+    const wtBadge = wtLane.querySelector('.workbench-branch-group__physical-branch')!;
+    expect(wtLane.querySelector('.workbench-branch-group__toggle')).toHaveClass('has-branch-hint');
+    expect(wtBadge).toHaveTextContent('🌿 feat/weekly-md');
+    expect(wtBadge.querySelector('svg')).toBeNull();
+
+    // CSS contracts for UX-01..03
+    const css = fs.readFileSync(
+      path.resolve(__dirname, '../src/styles/editorial-studio.css'),
+      'utf8'
+    );
+    expect(css).toMatch(
+      /\.workbench-project-group__header:hover \.workbench-project-group__toggle,[\s\S]*?padding-right:\s*28px;/
+    );
+    expect(css).toMatch(
+      /\.workbench-branch-group__header:hover \.workbench-branch-group__toggle,[\s\S]*?padding-right:\s*28px;/
+    );
+    expect(css).toMatch(/\.workbench-branch-group__toggle\.has-branch-hint\s*\{[\s\S]*?display:\s*grid;/);
+    expect(css).toMatch(/\.workbench-branch-group__physical-branch\s*\{[\s\S]*?max-width:\s*100%;/);
+    expect(css).not.toMatch(/\.workbench-branch-group__physical-branch\s*\{[^}]*max-width:\s*112px;/);
+    expect(css).toMatch(/\.inline-title-input\s*\{[^}]*border:\s*1px solid var\(--control-border\);/);
+    expect(css).toMatch(/\.chat-draft-hero__topic-pill\s*\{[^}]*min-height:\s*var\(--control-h-sm\);/);
+  });
+
+  it('CLI-TOPIC-M4-UX-02: clicking inline rename reset after typing triggers toValue=null once (not premature pointerdown submit) and restores toggle focus', async () => {
+    const user = userEvent.setup();
+    const onRenameTopicGroup = vi.fn();
+
+    const chat = makeChat({
+      chatId: '12121212-1212-4121-8121-121212121212',
+      title: '测试会话',
+      directory: '/repos/taskpulse',
+      topic: 'TaskPulse v0.3 多端编排',
+      subtopic: '需求与架构评审',
+      updatedAt: '2026-12-13T05:00:00.000Z'
+    });
+
+    const workspaceByChatId: Record<string, ChatWorkspaceSummary> = {
+      [chat.chatId]: makeWorkspace(chat.chatId, '/repos/taskpulse', '/repos/taskpulse', 'main', false)
+    };
+
+    const { container } = render(
+      <WorkbenchSidebar
+        active="chats"
+        chats={[chat]}
+        roles={[ROLE]}
+        configs={[CONFIG]}
+        runtimes={[RUNTIME]}
+        workspaceByChatId={workspaceByChatId}
+        grouping="by-project"
+        onOpenChats={vi.fn()}
+        onOpenRoles={vi.fn()}
+        onOpenSkills={vi.fn()}
+        onOpenRuntimes={vi.fn()}
+        onOpenConnections={vi.fn()}
+        onRenameTopicGroup={onRenameTopicGroup}
+      />
+    );
+
+    // 1. Primary topic inline rename -> type new text -> fire real capture pointerdown + click on reset button
+    await user.click(
+      screen.getByRole('button', { name: '重命名主话题 TaskPulse v0.3 多端编排' })
+    );
+    const topicInput = screen.getByRole('textbox', {
+      name: '重命名主话题 TaskPulse v0.3 多端编排'
+    });
+    await user.clear(topicInput);
+    await user.type(topicInput, '临时草稿主话题');
+
+    const topicResetBtn = screen.getByRole('button', { name: '恢复默认主话题' });
+    expect(topicResetBtn).toHaveAttribute('data-inline-rename-action', 'true');
+    fireEvent.pointerDown(topicResetBtn);
+    await user.click(topicResetBtn);
+
+    expect(onRenameTopicGroup).toHaveBeenCalledTimes(1);
+    expect(onRenameTopicGroup).toHaveBeenCalledWith({
+      scope: 'topic',
+      chatIds: [chat.chatId],
+      toValue: null,
+      projectDirectory: '/repos/taskpulse'
+    });
+    await waitFor(() => {
+      const topicToggle = container.querySelector<HTMLButtonElement>('[data-topic-toggle-key]');
+      expect(topicToggle).not.toBeNull();
+      expect(document.activeElement).toBe(topicToggle);
+    });
+
+    // 2. Subtopic inline rename -> type new text -> fire real capture pointerdown + click on reset button
+    onRenameTopicGroup.mockClear();
+    await user.click(screen.getByRole('button', { name: '重命名子话题 需求与架构评审' }));
+    const subtopicInput = screen.getByRole('textbox', { name: '重命名子话题 需求与架构评审' });
+    await user.clear(subtopicInput);
+    await user.type(subtopicInput, '临时草稿子话题');
+
+    const subtopicResetBtn = screen.getByRole('button', { name: '恢复默认分支名' });
+    expect(subtopicResetBtn).toHaveAttribute('data-inline-rename-action', 'true');
+    fireEvent.pointerDown(subtopicResetBtn);
+    await user.click(subtopicResetBtn);
+
+    expect(onRenameTopicGroup).toHaveBeenCalledTimes(1);
+    expect(onRenameTopicGroup).toHaveBeenCalledWith({
+      scope: 'subtopic',
+      chatIds: [chat.chatId],
+      toValue: null,
+      projectDirectory: '/repos/taskpulse'
+    });
+    await waitFor(() => {
+      const branchToggle = container.querySelector<HTMLButtonElement>('[data-branch-toggle-key]');
+      expect(branchToggle).not.toBeNull();
+      expect(document.activeElement).toBe(branchToggle);
+    });
+
+    // 3. Escape cancels without submitting and restores focus to toggle
+    onRenameTopicGroup.mockClear();
+    await user.click(screen.getByRole('button', { name: '重命名子话题 需求与架构评审' }));
+    await user.keyboard('{Escape}');
+    expect(onRenameTopicGroup).not.toHaveBeenCalled();
+    await waitFor(() => {
+      const branchToggle = container.querySelector<HTMLButtonElement>('[data-branch-toggle-key]');
+      expect(branchToggle).not.toBeNull();
+      expect(document.activeElement).toBe(branchToggle);
+    });
+  });
+
+  it('CLI-TOPIC-M4-UX-03: topic dialogs set name/autocomplete, disable reset when both fields are empty, and guard Esc while busy', async () => {
+    const user = userEvent.setup();
+    let resolveSave: (() => void) | undefined;
+    const onUpdateChatMetadata = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveSave = resolve;
+        })
+    );
+
+    const chat = makeChat({
+      chatId: '34343434-3434-4343-8343-343434343434',
+      title: '弹窗表单检查',
+      directory: '/repos/taskpulse',
+      topic: '主话题 A',
+      subtopic: '子话题 B'
+    });
+
+    render(
+      <WorkbenchSidebar
+        active="chats"
+        chats={[chat]}
+        roles={[ROLE]}
+        configs={[CONFIG]}
+        runtimes={[RUNTIME]}
+        workspaceByChatId={{
+          [chat.chatId]: makeWorkspace(chat.chatId, '/repos/taskpulse', '/repos/taskpulse', 'main', false)
+        }}
+        grouping="by-project"
+        onOpenChats={vi.fn()}
+        onOpenRoles={vi.fn()}
+        onOpenSkills={vi.fn()}
+        onOpenRuntimes={vi.fn()}
+        onOpenConnections={vi.fn()}
+        onUpdateChatMetadata={onUpdateChatMetadata}
+      />
+    );
+
+    fireEvent.contextMenu(screen.getByText('弹窗表单检查'));
+    const menu = screen.getByRole('menu', { name: '弹窗表单检查 的会话操作' });
+    await user.click(within(menu).getByRole('menuitem', { name: '设置主话题 / 子话题' }));
+
+    const dialog = screen.getByRole('dialog', { name: '设置主话题 / 子话题' });
+    const topicField = within(dialog).getByLabelText('主话题');
+    const subtopicField = within(dialog).getByLabelText('子话题');
+    expect(topicField).toHaveAttribute('name', 'topic');
+    expect(topicField).toHaveAttribute('autocomplete', 'off');
+    expect(subtopicField).toHaveAttribute('name', 'subtopic');
+    expect(subtopicField).toHaveAttribute('autocomplete', 'off');
+
+    const resetBtn = within(dialog).getByRole('button', { name: '恢复默认' });
+    expect(resetBtn).toHaveClass('chat-topic-dialog__reset');
+    expect(resetBtn).toBeEnabled();
+    await user.click(resetBtn);
+    expect(resetBtn).toBeDisabled();
+
+    // Trigger save and verify Dialog busy blocks Escape dismissal while saving
+    await user.click(within(dialog).getByRole('button', { name: '保存' }));
+    await user.keyboard('{Escape}');
+    expect(screen.getByRole('dialog', { name: '设置主话题 / 子话题' })).toBeInTheDocument();
+
+    resolveSave?.();
+    await waitFor(() =>
+      expect(screen.queryByRole('dialog', { name: '设置主话题 / 子话题' })).toBeNull()
+    );
   });
 });

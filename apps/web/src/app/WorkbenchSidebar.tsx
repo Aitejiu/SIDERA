@@ -919,6 +919,35 @@ export function WorkbenchSidebar({
     });
   };
 
+  const restoreFocusToToggle = (
+    attr: 'data-topic-toggle-key' | 'data-branch-toggle-key',
+    key: string,
+    fallbackTopicKey?: string
+  ) => {
+    window.requestAnimationFrame(() => {
+      const active = document.activeElement;
+      if (active !== null && active !== document.body && active !== document.documentElement) {
+        return;
+      }
+      const root = asideRef.current;
+      if (root === null) return;
+      for (const button of root.querySelectorAll<HTMLButtonElement>(`[${attr}]`)) {
+        if (button.getAttribute(attr) === key) {
+          button.focus({ preventScroll: true });
+          return;
+        }
+      }
+      if (fallbackTopicKey !== undefined) {
+        for (const button of root.querySelectorAll<HTMLButtonElement>('[data-topic-toggle-key]')) {
+          if (button.getAttribute('data-topic-toggle-key') === fallbackTopicKey) {
+            button.focus({ preventScroll: true });
+            return;
+          }
+        }
+      }
+    });
+  };
+
   const toggleParentCollapse = (chatId: string) => {
     setCollapsedParentIds((current) => {
       const next = new Set(current);
@@ -1634,6 +1663,7 @@ export function WorkbenchSidebar({
                   ariaLabel={`重命名子话题 ${lane.displayLabel}`}
                   onSubmit={(value) => {
                     setRenamingBranchKey(null);
+                    restoreFocusToToggle('data-branch-toggle-key', lane.key, group.key);
                     const trimmed = value.trim();
                     if (trimmed === '' || (physicalBranch !== null && trimmed === physicalBranch)) {
                       if (lane.explicitSubtopic !== null) {
@@ -1655,17 +1685,34 @@ export function WorkbenchSidebar({
                       });
                     }
                   }}
-                  onCancel={() => setRenamingBranchKey(null)}
+                  onCancel={() => {
+                    setRenamingBranchKey(null);
+                    restoreFocusToToggle('data-branch-toggle-key', lane.key, group.key);
+                  }}
                 />
                 {lane.explicitSubtopic !== null ? (
                   <button
                     type="button"
                     className="workbench-group-rename__reset"
+                    data-inline-rename-action="true"
                     title="恢复默认分支名"
                     aria-label="恢复默认分支名"
+                    onPointerDown={(event) => {
+                      event.preventDefault();
+                      event.stopPropagation();
+                    }}
                     onMouseDown={(event) => event.preventDefault()}
+                    onKeyDown={(event) => {
+                      if (event.key === 'Escape') {
+                        event.preventDefault();
+                        event.stopPropagation();
+                        setRenamingBranchKey(null);
+                        restoreFocusToToggle('data-branch-toggle-key', lane.key, group.key);
+                      }
+                    }}
                     onClick={() => {
                       setRenamingBranchKey(null);
+                      restoreFocusToToggle('data-branch-toggle-key', lane.key, group.key);
                       void onRenameTopicGroup?.({
                         scope: 'subtopic',
                         chatIds: lane.chatIds,
@@ -1682,7 +1729,8 @@ export function WorkbenchSidebar({
               <>
                 <button
                   type="button"
-                  className="workbench-branch-group__toggle"
+                  data-branch-toggle-key={lane.key}
+                  className={`workbench-branch-group__toggle${showPhysicalBranchHint ? ' has-branch-hint' : ''}`}
                   aria-expanded={branchExpanded}
                   onClick={() => toggleBranchCollapse(lane.key)}
                 >
@@ -1708,20 +1756,28 @@ export function WorkbenchSidebar({
                       aria-hidden="true"
                     />
                   )}
-                  <span className="workbench-branch-group__name" title={branchTitle}>
-                    {middleEllipsis(lane.displayLabel, 22)}
+                  <span
+                    className={`workbench-branch-group__name${lane.explicitSubtopic !== null ? ' is-subtopic' : ''}`}
+                    title={branchTitle}
+                  >
+                    {middleEllipsis(lane.displayLabel, lane.explicitSubtopic !== null ? 28 : 22)}
+                  </span>
+                  <span className="workbench-branch-group__count tabular-nums">
+                    {lane.totalCount}
                   </span>
                   {showPhysicalBranchHint ? (
                     <span
                       className="workbench-branch-group__physical-branch"
                       title={`物理 Git 分支：${physicalBranch}`}
                     >
-                      🌿 {middleEllipsis(physicalBranch, 16)}
+                      {lane.isWorktree ? (
+                        <span aria-hidden="true">🌿 </span>
+                      ) : (
+                        <GitBranch size={10} aria-hidden="true" />
+                      )}
+                      <span>{middleEllipsis(physicalBranch, 16)}</span>
                     </span>
                   ) : null}
-                  <span className="workbench-branch-group__count tabular-nums">
-                    {lane.totalCount}
-                  </span>
                 </button>
                 {onRenameTopicGroup !== undefined || canCreateInLane ? (
                   <div className="workbench-branch-group__actions">
@@ -2554,6 +2610,7 @@ export function WorkbenchSidebar({
                                     ariaLabel={`重命名主话题 ${group.label}`}
                                     onSubmit={(value) => {
                                       setRenamingProjectKey(null);
+                                      restoreFocusToToggle('data-topic-toggle-key', group.key);
                                       const trimmed = value.trim();
                                       if (trimmed === '' || trimmed === group.defaultLabel) {
                                         if (group.explicitTopic !== null) {
@@ -2578,17 +2635,34 @@ export function WorkbenchSidebar({
                                         });
                                       }
                                     }}
-                                    onCancel={() => setRenamingProjectKey(null)}
+                                    onCancel={() => {
+                                      setRenamingProjectKey(null);
+                                      restoreFocusToToggle('data-topic-toggle-key', group.key);
+                                    }}
                                   />
                                   {group.explicitTopic !== null ? (
                                     <button
                                       type="button"
                                       className="workbench-group-rename__reset"
+                                      data-inline-rename-action="true"
                                       title={`恢复默认项目名（${group.defaultLabel}）`}
                                       aria-label="恢复默认主话题"
+                                      onPointerDown={(event) => {
+                                        event.preventDefault();
+                                        event.stopPropagation();
+                                      }}
                                       onMouseDown={(event) => event.preventDefault()}
+                                      onKeyDown={(event) => {
+                                        if (event.key === 'Escape') {
+                                          event.preventDefault();
+                                          event.stopPropagation();
+                                          setRenamingProjectKey(null);
+                                          restoreFocusToToggle('data-topic-toggle-key', group.key);
+                                        }
+                                      }}
                                       onClick={() => {
                                         setRenamingProjectKey(null);
+                                        restoreFocusToToggle('data-topic-toggle-key', group.key);
                                         void onRenameTopicGroup?.({
                                           scope: 'topic',
                                           chatIds: group.allChatIds,
@@ -2605,6 +2679,7 @@ export function WorkbenchSidebar({
                                 <>
                                   <button
                                     type="button"
+                                    data-topic-toggle-key={group.key}
                                     className="workbench-project-group__toggle"
                                     aria-expanded={expanded}
                                     onClick={() => toggleProjectCollapse(group.key)}
@@ -2929,6 +3004,7 @@ export function WorkbenchSidebar({
         <Dialog
           title="设置主话题 / 子话题"
           description="主话题用于一级分组展示，子话题用于同 Worktree 分泳道或自定义分支显示名，绝不修改真实 Git 分支。"
+          busy={topicDialogSaving}
           onClose={() => {
             if (!topicDialogSaving) setEditingTopicChat(null);
           }}
@@ -2936,8 +3012,8 @@ export function WorkbenchSidebar({
             <>
               <button
                 type="button"
-                className="quiet-button"
-                disabled={topicDialogSaving}
+                className="quiet-button chat-topic-dialog__reset"
+                disabled={topicDialogSaving || (topicDialogTopic === '' && topicDialogSubtopic === '')}
                 onClick={() => {
                   setTopicDialogTopic('');
                   setTopicDialogSubtopic('');
@@ -2969,6 +3045,8 @@ export function WorkbenchSidebar({
               <span>主话题（留空恢复默认项目名）</span>
               <input
                 type="text"
+                name="topic"
+                autoComplete="off"
                 aria-label="主话题"
                 placeholder={projectNameFromPath(
                   chatProjectPath(editingTopicChat, workspaceByChatId[editingTopicChat.chatId])
@@ -2989,6 +3067,8 @@ export function WorkbenchSidebar({
               <span>子话题（留空恢复物理 Git 分支名）</span>
               <input
                 type="text"
+                name="subtopic"
+                autoComplete="off"
                 aria-label="子话题"
                 placeholder={
                   chatBranchLabel(editingTopicChat, workspaceByChatId[editingTopicChat.chatId]) ??
