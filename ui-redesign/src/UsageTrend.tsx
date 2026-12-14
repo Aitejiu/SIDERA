@@ -1,4 +1,4 @@
-import {useEffect,useState} from 'react'
+import {type CSSProperties,useEffect,useState} from 'react'
 import {CircleDollarSign,Layers,MessagesSquare,Database,RefreshCw} from 'lucide-react'
 import {api,clock,Empty,Icon,Row,runtimeEvents,Tabs,useApp} from './core'
 
@@ -28,7 +28,7 @@ function Metrics({t}){
 function Trend({usage,metric,setMetric}){
  const [selected,highlight]=useState(''),[hover,focus]=useState<number|null>(null)
  const field=metric?'costUsd':'totalTokens'
- const format=metric?usd:compact
+ const format=metric?(n:number)=>n>=1000?'$'+compact(n):usd(n):compact
  const models:Row[]=[...usage.byModel].sort((a,b)=>b[field]-a[field])
  const entries=models.slice(0,7).map(m=>({
   key:m.modelKey,label:models.some(n=>n!==m&&n.modelId===m.modelId)?m.providerId+' / '+m.modelId:m.modelId
@@ -68,7 +68,7 @@ function Trend({usage,metric,setMetric}){
     const i=Math.round(k*(points.length-1)/6)
     return <span key={k} className="axisLabel" style={{left:'clamp(16px,'+x(i)+'%,100% - 16px)'}}>{points[i].date.slice(5).replace('-','/')}</span>
    })}
-   {day&&hover!==null&&<div className="dayInfo" role="tooltip" style={{left:x(hover)+'%',transform:'translateX(-'+x(hover)+'%)'}}>
+   {day&&hover!==null&&<div className="dayInfo" role="tooltip" style={{'--day-x':x(hover)+'%'} as CSSProperties}>
     <div className="line"><b className="grow">{day.date}</b>{metric?usd(day.total):exact(day.total)+' Token'}</div>
     {entries.map((e,k)=>day.values[k]>0&&<div key={e.key} className="line">
      <i style={{background:colors[k]}}/><span className="grow cut">{e.label}</span>{metric?usd(day.values[k]):exact(day.values[k])}

@@ -101,6 +101,10 @@
  .management .studio .twocol,.modal .twocol{gap:10px}
  .skillDocument .line .grow{flex-basis:100%}
 }
+@media(max-width:560px){
+ .studio .twocol{grid-template-columns:1fr}
+ .studio .pick{min-height:42px}
+}
 .studio .editor{gap:13px}
 .studio .editor>.line{padding:3px 0}
 .studio .editor footer.line{padding:11px 0}
@@ -141,8 +145,10 @@
 }
 @media(max-width:800px){
  .studio.runtimePage{padding-top:13px}
- .runtimeTitle{padding-left:31px}
- .runtimeActions{width:100%;justify-content:flex-end}
+ .runtimeTitle{padding-left:38px}
+ .runtimeTitle>.grow{min-width:0;min-height:36px}
+ .runtimeActions{width:100%;justify-content:flex-end;flex-wrap:wrap}
+ .runtimeActions button{min-height:42px}
  .runtimePage .versionBand small{font-size:11px}
 }
 
@@ -167,7 +173,7 @@
 .providerPills button[aria-pressed=true]{color:var(--accent,#465bb3);background:color-mix(in srgb,currentColor 11%,transparent)}
 .usageMetrics{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));margin:22px 0 28px;gap:12px}
 .usageMetrics>div{border:1px solid var(--edge);border-radius:8px;padding:15px}
-.usageMetrics strong{display:block;font-size:23px;font-weight:600;line-height:1.35;margin:7px 0;white-space:nowrap}
+.usageMetrics strong{display:block;font-size:23px;font-weight:600;line-height:1.35;margin:7px 0;overflow-wrap:anywhere}
 .usageMetrics strong span{font-size:12px;font-weight:400;color:var(--sub)}
 .usageMetrics>div:nth-child(2) strong{font-size:19px;line-height:31px}
 .usageMetrics small{display:flex;align-items:center;gap:7px;font-size:12px}
@@ -184,7 +190,7 @@ button.dayBar{position:relative;flex:1;height:100%;padding:0;justify-content:cen
 .dayBar:focus-visible{outline:2px solid var(--accent,#465bb3)}
 .dayBar>span{display:flex;flex-direction:column-reverse;overflow:hidden;width:68%;max-width:62px;border-radius:3px 3px 0 0}
 .dayBar i{transition:opacity .14s}
-.dayInfo{position:absolute;top:-14px;width:min(100%,310px);padding:10px 13px;color:var(--ink);background:var(--paper);border:1px solid var(--edge);box-shadow:0 5px 22px #0002;border-radius:7px;pointer-events:none;z-index:1;font-size:12px;line-height:1.8}
+.dayInfo{position:absolute;top:-14px;left:var(--day-x);transform:translateX(calc(-1 * var(--day-x)));width:min(100%,310px);padding:10px 13px;color:var(--ink);background:var(--paper);border:1px solid var(--edge);box-shadow:0 5px 22px #0002;border-radius:7px;pointer-events:none;z-index:1;font-size:12px;line-height:1.8}
 .modelLegend{gap:3px 10px}
 .modelLegend button{max-width:100%;color:var(--sub);padding:3px 5px;font-size:12px}
 .modelLegend button[aria-pressed=true]{background:var(--soft);color:var(--ink)}
@@ -213,13 +219,29 @@ button.dayBar{position:relative;flex:1;height:100%;padding:0;justify-content:cen
  .usageMetrics strong{font-size:18px;margin:4px 0}
  .usageMetrics>div:nth-child(2) strong{font-size:14px;line-height:24px}
  .usageMetrics strong span,.usageMetrics small:last-child{font-size:10px}
- .usageGraph{height:145px;margin-left:42px;font-size:10px}
+ .usageGraph{height:145px;margin-inline:54px 4px;font-size:10px}
+ .gridLine span{right:calc(100% + 6px);width:54px;text-align:right;white-space:normal;line-height:1.15}
  .modelLegend{gap:1px}
  .modelLegend button{font-size:11px}
  .breakdown .tabs{gap:7px;justify-content:space-between}
  .breakdown .tabs button{font-size:12px;padding:8px 2px}
- .breakRow{font-size:11px;grid-template-columns:1.75fr .8fr .95fr 1fr 1.3fr;gap:3px}
- .breakRow span{white-space:nowrap}
+ .breakRow{font-size:11px;grid-template-columns:1.6fr .8fr .8fr .9fr 1.6fr;gap:3px}
+ .breakRow span{overflow-wrap:anywhere}
+}
+@container(max-width:360px){
+ .axisLabel:nth-last-of-type(even){display:none}
+}
+@media(max-width:600px){
+ .dayInfo{position:fixed;top:50%;left:50%;transform:translate(-50%,-50%);width:min(310px,100vw - 16px);line-height:1.6}
+ .dayInfo .line:first-child{flex-wrap:wrap}
+ .dayInfo b{min-width:max-content}
+ .runtimePage :is(.seg,.tabs,.providerPills,.modelLegend) button{min-height:40px}
+}
+@media(min-width:350px) and (max-width:380px){
+ .usageMetrics strong{font-size:15px}
+}
+@media(width < 350px){
+ .usageMetrics{grid-template-columns:1fr}
 }
 
 .shelfBatch button.primary{width:100%;margin-bottom:10px;background:var(--soft);color:var(--ink)}
