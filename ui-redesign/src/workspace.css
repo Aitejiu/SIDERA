@@ -35,6 +35,14 @@
 .thread button:hover{background:none}
 .thread .progress,.thread>small{display:inline-flex;align-items:center;white-space:nowrap;flex:none;height:22px;min-height:22px;line-height:1;padding:0 7px;border-radius:999px;font-variant-numeric:tabular-nums}
 .thread .progress:hover{background:var(--panel)}
+.rowMore{display:none}
+@media(max-width:760px),(pointer:coarse){
+ .thread{min-height:44px}
+ .thread>.grow{min-height:40px}
+ .rowMore{display:inline-flex;width:40px;height:40px;color:var(--sub)}
+ .rowMore:focus-visible{outline:2px solid var(--accent);outline-offset:-3px}
+ .desktopMenu[role=menu] button{min-height:42px}
+}
 .inlineEdit{height:30px}
 .pulse,.paused{width:6px;height:6px;border-radius:50%;background:var(--accent);margin-right:5px}
 .pulse{animation:breathe 1.4s ease-in-out infinite alternate}
@@ -158,8 +166,8 @@
  .workspace .drawer .dual button{font-size:11px}
  .workspace .drawer header .tabs{gap:3px}
  .workspace .drawer header .tabs button{font-size:11px}
- .workspace .hamb{top:12px}
- .workspace .crumb{padding-left:43px}
+ .workspace:not(.management) .hamb{top:calc(8px + env(safe-area-inset-top));width:40px;height:40px}
+ .workspace .crumb{margin:env(safe-area-inset-top) 0 0 48px;padding-left:0}
  .workspace .crumb>.icon{display:none}
  .workspace .groupHead>.icon{opacity:1}
 }
@@ -169,25 +177,45 @@
  .crumb .review span,.crumb .traceToggle span,.crumb .shareBtn span,.crumb .project,.crumb>svg,.crumb .gitTag{display:none}
  .crumb .review{padding:6px 9px}
 }
-@container(max-width:550px){
+@container(max-width:600px){
+ .workspace .crumb{gap:2px;padding-right:6px}
+ .workspace .crumb button{min-height:38px;padding-inline:11px;justify-content:center}
+ .workspace .crumb .title{min-width:0;justify-content:flex-start}
+ .workspace .crumb .anchor{flex:none}
+ .workspace .crumb .review small{max-width:4ch;overflow:hidden;text-overflow:ellipsis}
  .workspace .reader,.workspace .compose{width:calc(100% - 30px)}
+ .workspace .compose{padding:6px 8px;border-radius:16px}
  .workspace .rich{font-size:14px}
  .workspace .bubble{max-width:92%;padding:11px 14px}
  .bubble .ask{font-size:14px}
- .workspace .toolbar{flex-wrap:wrap}
- .composeTools,.composeSettings{display:flex;align-items:center;gap:2px;flex:0 0 100%}
+ .workspace .toolbar{flex-direction:column;align-items:stretch}
+ .composeTools,.composeSettings{display:flex;align-items:center;gap:2px}
+ .workspace .toolbar button{font-size:12px;padding-inline:4px;min-height:38px}
+ .workspace .toolbar :is(.icon,[aria-label="添加附件或引用"],[aria-label="上下文占用"]){width:38px;justify-content:center}
+ .workspace .toolbar .composeTools>.anchor:first-child{flex:none}
  .workspace .toolbar .composeTools .anchor{max-width:none}
  .workspace .toolbar .composeTools .roleName{display:block;max-width:110px}
  .workspace .toolbar .composeSettings>.anchor{max-width:none;flex:none}
  .workspace .toolbar .composeSettings>.anchor:has([aria-label="选择模型"]){max-width:43%;flex:0 1 auto}
  .workspace .author small:last-child{display:none}
  .workspace .dock progress{display:none}
- .workspace .compose textarea{min-height:48px;font-size:14px}
+ .workspace .compose textarea{min-height:48px;font-size:16px;padding-top:7px}
  .workspace .history>summary span:nth-child(4){display:none}
- .workspace .foot:not(.new){padding-bottom:10px}
+ .workspace .foot:not(.new){padding-bottom:max(10px,env(safe-area-inset-bottom))}
  .workspace .reader{padding-top:10px}
- .workspace .toolbar button{font-size:12px;padding-inline:4px}
  .ideas{padding:0 12px}
+}
+@container(max-width:360px){
+ .workspace .crumb button{padding-inline:8px}
+ .workspace .crumb .title{padding-inline:2px}
+ .workspace .crumb .review small{display:none}
+ .workspace .toolbar :is(.icon,[aria-label="添加附件或引用"],[aria-label="上下文占用"]){width:34px}
+}
+@media(max-width:600px){
+ .workspace .drawer{inset:0;height:100dvh;border:0;padding-block:env(safe-area-inset-top) env(safe-area-inset-bottom)}
+ .workspace .drawer>.resize,.workspace .drawer .dual button>span{display:none}
+ .workspace .drawer header :is(.dual button,.icon){width:36px;min-height:38px;justify-content:center}
+ .workspace .drawer header .tabs button{min-height:40px;font-size:12px}
 }
 @media(prefers-reduced-motion:reduce){.workspace *{animation:none!important;transition:none!important}}
 

@@ -20,12 +20,12 @@ async function handoff(t,kind,note,extra={}){
  notice('已提交 · '+types[kind])
 }
 const archiveTask=t=>askConfirm({title:'归档任务「'+t.title+'」？',description:'归档后任务将移出活跃看板，关联对话不会受影响。',action:'归档任务'})
-export function taskMenu(app,t,open){
+export function taskActions(app,t,open){
  const patch=async fields=>{
   await api(endpoint(t),{expectedRevision:t.revision,...fields},'PATCH')
   app.invalidate()
  }
- return contextMenu([
+ return [
   t.activeChatId&&!t.sessionDetached&&[MessagesSquare,'打开关联对话',()=>app.go('chats/'+t.activeChatId)],
   [UserRound,'转交其他角色…',()=>open(1)],
   ...['backlog','in_progress','done'].filter(k=>k!==t.status).map((status,i)=>[
@@ -33,13 +33,13 @@ export function taskMenu(app,t,open){
    ()=>patch({status,needsMeReason:null}),i===0?'divider':''
   ]),
   [Archive,'归档任务',async()=>{if(await archiveTask(t))return patch({archived:true})},'danger']
- ])
+ ]
 }
 export function FocusTask({t,open}){
  const app=useApp()
  const [note,N]=useState(''),q=t.pulse?.pendingQuestion
  const rework=!t.sessionDetached&&(t.activeChatId||t.ownerRoleId)
- return <div className="focusTask stack" {...taskMenu(app,t,open)}>
+ return <div className="focusTask stack" {...contextMenu(taskActions(app,t,open))}>
  <div className="line"><small>{reasons[t.effectiveNeedsMeReason]}</small><button className="grow" onClick={()=>open()}><b>{t.title}</b></button><ChatLink t={t}/></div>
  <p>{q?.prompt||t.progressSummary||t.goalSummary}</p>
  {q?.options?.length>0&&<div className="line wrap">{q.options.map(x=><button key={x} aria-pressed={note===x} onClick={()=>N(x)}>{x}</button>)}</div>}

@@ -25,3 +25,14 @@
 @media(max-height:640px){
  .conversation:has(.ptyPanel:not([hidden])) .foot{max-height:calc(40dvh - 57px);overflow-y:auto}
 }
+@media(max-width:600px){
+ .ptyPanel{min-height:min(180px,46dvh);max-height:min(46dvh,380px);padding-bottom:env(safe-area-inset-bottom)}
+ .ptyBar{flex:none;gap:2px}
+ .ptyTabs{min-width:0;overflow-x:auto;overflow-y:hidden;overscroll-behavior-x:contain}
+ .ptyTab{height:42px;padding-right:0}
+ .ptyBar .icon,.ptyNative button{width:34px;height:38px;justify-content:center}
+ .ptyTab button[role=tab]{min-height:38px}
+}
+@media(max-width:600px) and (prefers-reduced-motion:no-preference){
+ .ptyTabs{scroll-behavior:smooth}
+}

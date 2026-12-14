@@ -4,7 +4,8 @@ import {api,base,id,Icon,Modal,Pick,Field,by,useApp,useGet,saved,notice,Empty,Ta
 import {Rich} from '../Stream'
 import {Packets} from './Sharing'
 import {Action,roleOptions,chatOptions,options,rootOf,boardPath,categories,states,branchPolicies,reviewPolicies,rosterSlots,pulseLabel} from './shared'
-import {FocusTask,taskMenu,Details,TaskEditor,ChatLink,tasksPath,endpoint} from './Details'
+import {FocusTask,taskActions,Details,TaskEditor,ChatLink,tasksPath,endpoint} from './Details'
+import {contextMenu,RowMenu} from '../ContextMenu'
 
 export function ProjectNav({path}){
  const app=useApp(),s=by(app.summaries,'projectKey',path)||{}
@@ -211,7 +212,8 @@ function Card({t,open}){
  const count=data?.shares.filter(s=>!s.revokedAt).length
  const dep=t.dependencyState
  const pendingDeps=dep&&dep.total>0?dep.total-dep.completed:0
- return <div ref={el} className="taskRow" {...taskMenu(app,t,open)}>
+ const options=taskActions(app,t,open)
+ return <div ref={el} className="taskRow" {...contextMenu(options)}>
  <button onClick={()=>open()} className="taskBody">
  <div className="line wrap cardChips">
   <small className={'cat '+t.category}>{categories[t.category]}</small>
@@ -229,7 +231,8 @@ function Card({t,open}){
  </button>
  <div className="line wrap"><small className="cut grow">{role?.name||'未分配'}</small>
  {count>0&&<button onClick={()=>open()} title="关联分享"><Share2/>{count}</button>}
- {pulse&&!t.sessionDetached&&<small className={pulse.runState}><Activity/> {pulseLabel[pulse.runState]}</small>}<ChatLink t={t}/></div>
+ {pulse&&!t.sessionDetached&&<small className={pulse.runState}><Activity/> {pulseLabel[pulse.runState]}</small>}<ChatLink t={t}/>
+ <RowMenu options={options} label={'更多任务操作：'+t.title}/></div>
  </div>
 }
 

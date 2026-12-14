@@ -8,14 +8,15 @@
 .projectNav .attn,.focusBand,.cat.research{background:color-mix(in srgb,#ca8624 10%,var(--paper));color:color-mix(in srgb,#cf841d 65%,var(--ink))}
 .actual{display:flex;align-items:center;margin-left:24px}
 .space,.stack{display:flex;flex-direction:column;gap:12px}
-.space{flex:1;gap:0}
+main.space,.boardArea{min-width:0;overflow-x:hidden}
+main.space{flex:1;gap:0}
 .spaceHead{height:57px;flex:none;padding:0 21px}
 .spaceHead>small{max-width:32%}
 .boardArea{display:flex;flex:1;min-height:0}
-.boardScroll{flex:1;padding:13px 27px 55px;container-type:inline-size}
+.boardScroll{flex:1;min-width:0;overflow:auto;padding:13px 27px 55px;container-type:inline-size}
 .boardTitle{margin-bottom:27px;flex-wrap:wrap;gap:12px}
 .boardTitle h1{font-size:21px}
-.toolsPanel{width:clamp(258px,21%,336px);padding:18px 21px;border-left:1px solid var(--edge)}
+.toolsPanel{flex:none;width:clamp(258px,21%,336px);padding:18px 21px;border-left:1px solid var(--edge)}
 .toolsBody hr{margin:10px 0}
 .manager,.writeBoard{padding:10px 12px;background:var(--soft);color:var(--sub)}
 .lanes{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:17px}
@@ -61,7 +62,7 @@
 .packet .stack{padding:12px 0}
 .unshare{align-self:flex-end}
 @container(max-width:615px){
- .lanes{grid-template-columns:1fr;gap:24px}
+ .lanes{grid-template-columns:minmax(0,1fr);gap:24px}
  .boardTitle{gap:7px}
  .boardTitle h1{font-size:17px}
  .boardTitle button{font-size:12px;padding:6px}
@@ -70,12 +71,36 @@
 }
 @media(max-width:820px){
  .boardScroll{padding:14px 16px}
- .spaceHead{padding:0 12px 0 45px;gap:6px}
+ .spaceHead{padding:0 12px 0 50px;gap:6px}
  .spaceHead button[aria-label="展开侧栏"]{display:none}
  .spaceHead .branchTag{display:none}
  .spaceHead .isolationBadge{max-width:40%;font-size:11px;padding:2px 6px}
  .spaceHead .managerJump span{display:none}
  .sheet .tabs button{padding:8px 5px}
+}
+@media(max-width:600px){
+ .boardScroll{padding:8px 14px calc(24px + env(safe-area-inset-bottom))}
+ .boardTitle,.focusBand{margin-bottom:18px}
+ .boardTitle h1{flex:1 0 auto}
+ .boardTitle button,.spaceHead button,.focusTask button,.taskRow>.line button,.addFirst{min-height:40px}
+ .spaceHead .icon,.focusTask .icon,.taskRow>.line .icon{width:40px}
+ .spaceHead .managerJump{padding-inline:7px;gap:4px}
+ .focusBand{padding:12px}
+ .focusTask>.line:first-child small{flex:none}
+ .focusTask>.line:last-child{gap:4px}
+ .focusTask>.line:last-child button{padding-inline:7px}
+ .taskRow>.line{gap:4px;padding:0 6px 4px 12px}
+ .modal.sheet,.modal[aria-label="分享对话"]{width:100%;height:100dvh;max-height:none;border-radius:0;padding-block:env(safe-area-inset-top) env(safe-area-inset-bottom)}
+ .modal:is(.sheet,[aria-label="分享对话"])>header{padding-block:8px}
+ .modal:is(.sheet,[aria-label="分享对话"])>header .icon{width:40px;height:40px}
+ .modal.sheet[aria-label="任务详情"] .tabs{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:0}
+ .modal.sheet .tabs button{min-height:44px;padding-inline:0;font-size:12px}
+ .deliver{grid-template-columns:1fr}
+ .deliver .pick,.turn label,.turn summary,.packet>summary,.modal[aria-label="分享对话"] button{min-height:40px}
+ .modal[aria-label="对话分享"] h2.grow{flex-basis:100%}
+ .modal[aria-label="分享对话"]>.form{flex:1}
+ .modal[aria-label="分享对话"]>.form>.modalFoot{margin-top:auto}
+ .turnText{padding:10px}
 }
 @media(prefers-reduced-motion:reduce){.modal.sheet{animation:none}}
 
@@ -103,7 +128,8 @@
 .docPill svg{width:12px;height:12px}
 .docPill[aria-pressed=true]{border-color:var(--accent);background:var(--wash);color:var(--accent)}
 
-.cardChips,.cardMeta{gap:5px}
+.cardChips,.cardMeta{gap:5px;max-width:100%}
+.cardChips .subtopicChip{display:block;text-overflow:ellipsis}
 .chip{display:inline-flex;align-items:center;gap:4px;border-radius:5px;padding:1px 6px;font-size:11px;background:var(--soft);color:var(--sub);max-width:100%}
 .chip svg{width:11px;height:11px}
 .subtopicChip{background:var(--wash);color:var(--accent)}

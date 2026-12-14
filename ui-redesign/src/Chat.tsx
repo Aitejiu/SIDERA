@@ -1,5 +1,5 @@
 import {askConfirm,ModalFoot,PathTag} from './core'
-import {contextMenu,copyText,ExternalApps} from './ContextMenu'
+import {contextMenu,copyText,ExternalApps,RowMenu} from './ContextMenu'
 import {visibleText} from './task-space/shareText'
 import {Share2,Copy,Mail,Square,ExternalLink,Columns3,Settings2} from 'lucide-react'
 import {TerminalProvider,TerminalTrigger,TerminalDrawer} from './workspace-terminal/WorkspaceTerminal'
@@ -139,12 +139,14 @@ function ChatRow({c}:any){
  const active=!app.project&&app.current===c
  const recent=app.view===1,role=by(app.roles,'roleId',c.roleId)
  const workspace=topics(app,c)
- return <div className={'thread line'+(recent?' recent':'')} data-active={active} {...(!edit&&contextMenu(actions(app,c,E)))}>
+ const options=edit?[]:actions(app,c,E)
+ return <div className={'thread line'+(recent?' recent':'')} data-active={active} {...contextMenu(options)}>
  {edit?<Edit value={edit} save={async v=>{await rename(app,c,v);E('')}} cancel={()=>E('')}/>:<>
  {app.unread.includes(c.chatId)&&<i className="unread" title="未读"/>}
  {(app.running===c.chatId||c.queuePaused)&&<span className={c.queuePaused?'paused':'pulse'}/>}
  <button className="grow" title={c.title} onClick={launch} onDoubleClick={()=>E(c.title)}>{recent&&<Avatar role={role}/>}<span className="grow cut"><span className="cut">{c.title}</span>{recent&&<small className="cut">{role?.name||'Agent'} · {workspace.main}</small>}</span></button>
  {t?<Pop width={343} open={peek} on={P} button={<button className="progress" onMouseEnter={()=>{if(matchMedia('(hover:hover)').matches)P(true)}} aria-label={'查看待办 '+c.title}><ListChecks/>{t.completed}/{t.total}</button>}>{()=> <Todo todo={t}/>}</Pop>:<small>{date(c.updatedAt)}</small>}
+ <RowMenu options={options} label={'更多对话操作：'+c.title}/>
  </>}
  </div>
 }

@@ -1,4 +1,4 @@
-import {Terminal,Folder,Code2,ArrowUpRight} from 'lucide-react'
+import {Terminal,Folder,Code2,ArrowUpRight,Ellipsis} from 'lucide-react'
 import {PathTag,Empty} from './core'
 import {useEffect,useLayoutEffect,useRef,useState} from 'react'
 import {createPortal} from 'react-dom'
@@ -7,33 +7,43 @@ import {api,Modal,notice,run,useApp} from './core'
 type Menu={items:any[][],trigger:HTMLElement,x:number,y:number}
 let press:number,held:HTMLElement|undefined
 function cancel(){clearTimeout(press)}
+function show(el:HTMLElement,x:number,y:number,items:any[][]){
+ cancel()
+ const trigger=el.matches('button,[tabindex="0"]')?el:el.querySelector<HTMLElement>('button')||el
+ window.dispatchEvent(new CustomEvent<Menu>('sidera-menu',{detail:{trigger,x,y,items}}))
+}
+export function RowMenu({options,label}:{options:any[],label:string}){
+ const {onContextMenu,onKeyDown}=contextMenu(options)
+ return <button type="button" className="icon rowMore" aria-label={label} title={label} aria-haspopup="menu"
+  onContextMenu={onContextMenu} onKeyDown={onKeyDown} onPointerDown={e=>e.stopPropagation()}
+  onClick={e=>{
+   e.stopPropagation()
+   const r=e.currentTarget.getBoundingClientRect()
+   show(e.currentTarget,r.right,r.bottom,options.filter(Boolean))
+  }}><Ellipsis/></button>
+}
 export function contextMenu(options:any[]){
  const items=options.filter(Boolean)
  if(!items.length)return {}
- function show(el:HTMLElement,x:number,y:number){
-  cancel()
-  const trigger=el.matches('button,[tabindex="0"]')?el:el.querySelector<HTMLElement>('button')||el
-  window.dispatchEvent(new CustomEvent<Menu>('sidera-menu',{detail:{trigger,x,y,items}}))
- }
  return {
   'aria-haspopup':'menu' as const,
   onContextMenu(e){
    if(e.target.closest('input,textarea'))return
    e.preventDefault();e.stopPropagation()
-   show(e.currentTarget,e.clientX,e.clientY)
+   show(e.currentTarget,e.clientX,e.clientY,items)
   },
   onKeyDown(e){
    if(e.key!=='ContextMenu'&&!(e.shiftKey&&e.key==='F10'))return
    e.preventDefault();e.stopPropagation()
    const r=e.target.getBoundingClientRect()
-   show(e.currentTarget,r.left+16,r.bottom)
+   show(e.currentTarget,r.left+16,r.bottom,items)
   },
   onPointerDown(e){
    held=undefined
    if(e.pointerType==='mouse'||e.target.closest('input,textarea'))return
    const {currentTarget:el,clientX:x,clientY:y}=e
    cancel()
-   press=window.setTimeout(()=>{held=el;show(el,x,y)},500)
+   press=window.setTimeout(()=>{held=el;show(el,x,y,items)},500)
   },
   onPointerMove:e=>{if(e.pointerType!=='mouse'&&Math.hypot(e.movementX,e.movementY)>3)cancel()},
   onPointerUp:cancel,onPointerCancel:cancel,
