@@ -12,6 +12,7 @@ export type Session={
   rows:number
   status:'running'|'exited'
 }
+export const terminalFont='"MesloLGS NF", "Hack Nerd Font Mono", "Hack Nerd Font", "JetBrainsMono Nerd Font", "FiraCode Nerd Font", "Symbols Nerd Font Mono", "SF Mono", Menlo, Monaco, monospace'
 const remembered=new Map<string,{id:string,open:boolean}>()
 const nativeKey='sidera.open-in-terminal.choice'
 
@@ -25,6 +26,7 @@ function useTerminals(reveal:()=>void,hidden:boolean){
   const [mounted,mount]=useState(open)
   const [busy,setBusy]=useState(false)
   const [native,prefer]=useState(()=>localStorage.getItem(nativeKey)||'')
+  const [height,H]=saved('workspace-terminal-height',260)
   const [quotes,setQuotes]=useState<string[]>([])
   const version=useRef(0)
   const active=items.find(x=>x.terminalId===id)||items.find(x=>x.status==='running')||items[0]
@@ -57,7 +59,18 @@ function useTerminals(reveal:()=>void,hidden:boolean){
   },[chat,busy,running,visible,items.length])
 
   async function create(){
-    const session:Session=await api(path,{cols:100,rows:14})
+    const panel=document.querySelector<HTMLElement>('.conversation .ptyPanel')
+    const width=panel?.clientWidth||document.querySelector('.conversation')?.clientWidth||innerWidth
+    const ctx=document.createElement('canvas').getContext('2d')!
+    ctx.font='13px '+terminalFont
+    const metrics=ctx.measureText('W')
+    const ratio=window.devicePixelRatio
+    // Match xterm's device pixel rounding before applying its line height.
+    const cellHeight=Math.floor(Math.ceil((metrics.fontBoundingBoxAscent+metrics.fontBoundingBoxDescent)*ratio)*1.22)/ratio
+    // Exclude the panel header, surface padding and xterm scrollbar before the first prompt.
+    const cols=Math.max(20,Math.min(500,Math.floor((width-30)/metrics.width)))
+    const rows=Math.max(5,Math.min(200,Math.floor(((panel?.clientHeight||clamp(height))-50)/cellHeight)))
+    const session:Session=await api(path,{cols,rows})
     version.current++
     setItems(old=>[...old.filter(x=>x.terminalId!==session.terminalId),session])
     select(session.terminalId)
@@ -101,7 +114,7 @@ function useTerminals(reveal:()=>void,hidden:boolean){
     window.addEventListener('keydown',shortcut,true)
     return ()=>window.removeEventListener('keydown',shortcut,true)
   })
-  return {chat,mounted,items,select,active,toggle,visible,running,busy,terminate,
+  return {height,H,chat,mounted,items,select,active,toggle,visible,running,busy,terminate,
     native,rememberNative,quotes,setQuotes,add:()=>mutate(create),refresh:()=>run(list)}
 }
 
@@ -140,7 +153,7 @@ const clamp=(v:number)=>Math.max(180,Math.min(560,Math.round(innerHeight*.6),v))
 export function TerminalDrawer({branch}){
   const t=useTerminal()
   const {current}=useApp()
-  const [height,H]=saved('workspace-terminal-height',260)
+  const {height,H}=t
   const tabs=useRef<HTMLDivElement>(null)
   const active=t.active
   useEffect(()=>{

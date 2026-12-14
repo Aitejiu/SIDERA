@@ -275,3 +275,20 @@ button.conversationShare{display:grid;grid-template-columns:minmax(0,1fr);width:
 .modal.sheet[aria-label="对话分享"]{animation:shareSlide .16s ease-out}
 @keyframes shareSlide{from{transform:translateX(24px);opacity:.65}}
 @media(max-width:600px){.workspace .bubble:has(.conversationShare){padding:0;width:92%}}
+
+.phase{font-size:13px;line-height:26px;color:var(--sub)}
+.phase i{width:6px;height:6px;border-radius:50%;background:currentColor;animation:breathe 1.5s ease-in-out infinite alternate}
+@keyframes breathe{from{opacity:.35}to{opacity:1}}
+.stepSpin{animation:stepSpin 1.6s linear infinite}
+@keyframes stepSpin{to{transform:rotate(360deg)}}
+.turnFailure{background:var(--soft);border-radius:7px;padding:10px 13px;color:var(--bad);font-size:13px}
+.timeline .thought summary span{flex:1;color:var(--sub)}
+.thought p{white-space:pre-wrap;color:var(--sub);font-size:13px;max-height:170px;overflow:auto;padding-left:22px}
+.toolStep summary{gap:7px;min-height:29px}
+.toolStep summary small{white-space:nowrap;flex:none}
+.timeline .stepFile{padding:2px 6px;background:var(--soft);font-size:12px;min-height:22px}
+.timeline .stepFile span{flex:auto}
+.timeline .stepFile:hover{background:var(--hover)}
+.stepTodo{margin:4px 0 4px 23px;font-size:13px}
+.timeline .output pre{max-height:250px;font-size:12px}
+@media(prefers-reduced-motion:reduce){.phase i,.stepSpin{animation:none}}

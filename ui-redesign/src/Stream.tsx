@@ -1,9 +1,9 @@
 import {contextMenu,copyText} from './ContextMenu'
 import {ShareCard,openShare} from './task-space/Sharing'
 import {parseShare,visibleText,stage} from './task-space/shareText'
-import {Share2,ListChecks,Quote,Copy} from 'lucide-react'
+import {Share2,ListChecks,Quote,Copy,Check,Circle,LoaderCircle,Brain,AlertCircle} from 'lucide-react'
 import {actions,duration} from './trajectory'
-import {useState} from 'react'
+import {memo,useState} from 'react'
 import Markdown from 'react-markdown'
 import gfm from 'remark-gfm'
 import {GitFork,FileCode2,ChevronRight,Terminal,GitCompare,RotateCcw,Pencil,Workflow,FileSearch,Search,FilePenLine,Network,ChevronDown,ArrowUpRight,Activity} from 'lucide-react'
@@ -20,24 +20,62 @@ export function Rich({text,preview}:any){
  return preview&&f&&isFile&&!className?<button className="inline" onClick={()=>preview(f[1],Number(f[2])||undefined,Number(f[3])||undefined)}><FileCode2/>{children}</button>:<code>{children}</code>}
  }}>{text||''}</Markdown></div>
 }
-function Output({text}:any){
+function Output({text,label}:any){
  const [full,F]=useState(false),lines=text.split('\n')
  return <div className="output"><pre>{full?text:lines.slice(0,7).join('\n')}</pre>
- <div className="line">{lines.length>7&&<button onClick={()=>F(!full)}>{full?'收起':'展开全部 '+lines.length+' 行'}</button>}<div className="grow"/><Clip text={text}/></div></div>
+ <div className="line">{label&&<small>{label}</small>}{lines.length>7&&<button onClick={()=>F(!full)}>{full?'收起':'展开全部 '+lines.length+' 行'}</button>}<div className="grow"/><Clip text={text}/></div></div>
 }
 function Command({d}:any){
  return <details className="command"><summary><Terminal/><code className="grow cut" title={d.command}>{d.command}</code><small>{d.durationMs} ms</small><span className={d.exitCode===0?'plus':'minus'}>exit {d.exitCode??'–'}</span><ChevronRight/></summary><Output text={[d.stdout,d.stderr].filter(Boolean).join('\n').trim()||'无输出'}/></details>
 }
-function Steps({records,change,diff,show}:any){
+function failure(reason=''){
+ if(/auth|credential|login|api_key/i.test(reason))return '认证未通过，请检查账号与凭据。'
+ if(/timeout|timed_out/i.test(reason))return '响应超时，请稍后重试。'
+ if(/quota|rate_limit/i.test(reason))return '请求受限，请检查可用额度或稍后重试。'
+ if(/network|connection/i.test(reason))return '连接中断，请检查网络后重试。'
+ if(/context|too_long/i.test(reason))return '上下文过长，请压缩对话后重试。'
+ if(/permission|denied/i.test(reason))return '权限不足，请检查执行权限。'
+ return '本轮未能完成，请重试或查看轨迹。'
+}
+function Steps({records,change,diff,show,preview,live}:any){
+ const [manual,setManual]=useState<boolean>()
+ const [all,showAll]=useState(false)
  const calls=actions(records)
+ const active=calls.findLast(v=>v.pending)
+ const thinking=visibleText(records.filter(r=>r.kind==='reasoning.delta').map(r=>r.data.delta).join('')).trim()
+ const open=manual??live
+ const recent=live&&!all&&manual===undefined
  const elapsed=records.length?Date.parse(records.at(-1).createdAt)-Date.parse(records[0].createdAt):0
- const icons={运行:Terminal,读取:FileSearch,写入:FilePenLine,编辑:FilePenLine,搜索:Search,子任务:Network}
+ const icons={运行:Terminal,读取:FileSearch,写入:FilePenLine,编辑:FilePenLine,搜索:Search,子任务:Network,更新待办清单:ListChecks}
+ const phase=active?active.label==='运行'?'正在运行命令':'正在'+active.label+(active.path?' '+base(active.path):''):
+   thinking?'正在思考':'正在响应'
  return <div className="process">
- {!!calls.length&&<details className="history"><summary><Activity/><b>{calls.length} 次工具调用</b>{elapsed>0&&<small>{duration(elapsed)}</small>}<ChevronRight/></summary>
- <div className="timeline">{calls.map(v=>{
- const I=icons[v.label]||Workflow
- return <details key={v.id}><summary title={v.title}><I/><span>{v.label}</span><code className="cut grow">{v.title}</code><small className={v.failed?'minus':''}>{v.failed?'失败':v.ms!=null?duration(v.ms):'执行中'}</small><ChevronRight/></summary><Output text={[v.input,v.output].filter(Boolean).join('\n')}/></details>
+ {(!!calls.length||!!thinking)&&<details className="history" open={open}>
+ <summary onClick={e=>{e.preventDefault();setManual(!open)}}><Activity/><b>{calls.length?(live?'执行中 · ':'已执行 ')+calls.length+' 步':'思考过程'}</b>
+ {elapsed>0&&<small>· {duration(elapsed)}</small>}<ChevronRight/></summary>
+ <div className="timeline">
+ {thinking&&<details className="thought"><summary><Brain/><span className="cut">{thinking.slice(-100)}</span><ChevronRight/></summary><p>{thinking}</p></details>}
+ {recent&&calls.length>5&&<button onClick={()=>showAll(true)}>查看之前的 {calls.length-5} 步</button>}
+ {(recent?calls.slice(-5):calls).map(v=>{
+ const I=v.pending&&live?LoaderCircle:icons[v.label]||Workflow
+ return <details key={v.id} className="toolStep"><summary>
+ <I className={v.pending&&live?'stepSpin':''}/><span>{v.label}</span>
+ {v.path?<button type="button" className="stepFile" title={v.path} onClick={e=>{e.preventDefault();preview(v.path,v.line)}}><FileCode2/><span className="cut">{base(v.path)}</span></button>:
+ <code className="cut" title={v.title}>{v.title}</code>}
+ {v.additions!=null&&<small className="plus">+{v.additions}</small>}
+ {v.deletions!=null&&<small className="minus">−{v.deletions}</small>}
+ <i className="grow"/>
+ {v.failed&&<small className="minus">{v.exitCode?'exit '+v.exitCode:'失败'}</small>}
+ <small>{v.ms!=null?duration(v.ms):live?'进行中':'已结束'}</small><ChevronRight/></summary>
+ {v.todos?.map((task,i)=>{
+ const Status=task.status==='completed'?Check:task.status==='in_progress'?LoaderCircle:Circle
+ return <div key={i} className="stepTodo line"><Status className={task.status==='in_progress'&&live?'stepSpin':''}/>{task.text}</div>
+ })}
+ {v.input&&<Output label={v.label==='运行'?'命令':'参数'} text={v.input}/>}
+ {v.output&&<Output label="输出" text={v.output}/>}
+ </details>
  })}<button className="openTrace" onClick={show}><Activity/>查看本轮轨迹<ArrowUpRight/></button></div></details>}
+ {live&&<div className="phase line" role="status"><i/>{phase}…</div>}
  {change&&<div className="patches line wrap">{change.files?.map(f=><button key={f.file} title={f.file} onClick={()=>diff(f.file)}><FileCode2/>{base(f.file)}<span className="plus">+{f.additions}</span><span className="minus">−{f.deletions}</span></button>)}<button onClick={()=>diff()}><GitCompare/>审阅<ArrowUpRight/></button></div>}
  </div>
 }
@@ -45,7 +83,9 @@ function Turn({x,records,trace,diff,preview,write,reload,turnIndex}:any){
  const app=useApp(),{roles,current:c,fresh,configs}=app,role=by(roles,'roleId',x.responsibleRole?.roleId||c.roleId),[full,F]=useState(false)
  const model=c.settings?.model||by(configs,'runtimeConfigId',role?.runtimeConfigId)?.model
  const term=records.findLast(r=>r.kind==='terminal')?.data,change=term?.turnChangesSummary
- const reply=visibleText(term?.text||records.filter(r=>r.kind==='reply.delta').map(r=>r.data.delta).join('')||x.reasonCode||x.status)
+ const reply=visibleText(term?.text||records.filter(r=>r.kind==='reply.delta').map(r=>r.data.delta).join('')).trim()
+ const failed=x.status==='failed'||term?.outcome==='failed'
+ const settled=!!term||failed||['succeeded','interrupted','withdrawn','cancelled'].includes(x.status)
  const card=parseShare(x.text),question=card?.note??visibleText(x.text)
  const plain=card?.plain||question
  const focus=()=>document.querySelector<HTMLTextAreaElement>('.compose textarea')?.focus()
@@ -65,9 +105,9 @@ function Turn({x,records,trace,diff,preview,write,reload,turnIndex}:any){
  </div>
  <div tabIndex={0} {...menu(reply)}>
  <div className="line author"><Avatar role={role}/><b>{role?.name||'智能体'}</b><small className="cut">{model?.modelId}</small><small>{clock(x.updatedAt)}</small></div>
- <Steps show={()=>trace(x.executionId)} records={records} change={change} diff={file=>diff(x.executionId,file)}/>
- <Rich text={reply} preview={preview}/>
- <div className="line meta"><Clip text={reply} /><Icon label="重试本轮" i={RotateCcw} doIt={() => run(async () => {
+ <Steps live={!settled&&!reply} preview={preview} show={()=>trace(x.executionId)} records={records} change={change} diff={file=>diff(x.executionId,file)}/>
+ {reply?<Rich text={reply} preview={preview}/>:failed&&<div role="alert" className="turnFailure line"><AlertCircle/>{failure(term?.reasonCode||x.reasonCode)}</div>}
+ {settled&&<div className="line meta">{reply&&<Clip text={reply} />}<Icon label="重试本轮" i={RotateCcw} doIt={() => run(async () => {
         if (confirm('重新发送此消息？')) {
           await api('chats/' + c.chatId + '/inputs', {
             inputId: id(),
@@ -79,8 +119,10 @@ function Turn({x,records,trace,diff,preview,write,reload,turnIndex}:any){
       })} /><Icon label="从此轮分叉" i={GitFork} doIt={() => fresh(c.roleId, c.directory, {
         parentChatId: c.chatId,
         text: plain
-      })} /><button onClick={() => trace(x.executionId)}><Activity />轨迹</button></div></div></article>;
+      })} /><button onClick={() => trace(x.executionId)}><Activity />轨迹</button></div>}</div></article>;
 }
+// Records are append-only. Skip Markdown rendering for every unchanged historical turn.
+const RecordedTurn=memo(Turn,(a:any,b:any)=>a.x===b.x&&a.preview===b.preview&&a.turnIndex===b.turnIndex&&a.records.length===b.records.length)
 export function Stream(props: any) {
   const {
     records,
@@ -89,6 +131,13 @@ export function Stream(props: any) {
   const turns=inputs.filter(x=>x.kind==='message'&&['succeeded','failed','interrupted'].includes(x.status))
    .sort((a,b)=>a.queueOrder-b.queueOrder||a.createdAt.localeCompare(b.createdAt))
   const indices=new Map(turns.map((x,i)=>[x.inputId,i+1]))
-  const events = [...inputs, ...records.filter(x => x.kind === 'chat.shell_command')].sort((a, b) => a.createdAt.localeCompare(b.createdAt));
-  return <div className="reader">{events.map(x => x.inputId ? <Turn turnIndex={indices.get(x.inputId)} key={x.inputId} {...props} x={x} records={x.executionId ? records.filter(r => r.executionId === x.executionId) : []} /> : <Command key={x.sequence} d={x.data} />)}{!events.length && <Empty>暂无消息</Empty>}</div>;
+  const grouped=new Map<string,any[]>()
+  for(const record of records){
+    if(!record.executionId)continue
+    if(!grouped.has(record.executionId))grouped.set(record.executionId,[])
+    grouped.get(record.executionId)!.push(record)
+  }
+  const started=inputs.filter(x=>x.executionId||!['queued','pending','submitted'].includes(x.status))
+  const events = [...started, ...records.filter(x => x.kind === 'chat.shell_command')].sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+  return <div className="reader">{events.map(x => x.inputId ? <RecordedTurn turnIndex={indices.get(x.inputId)} key={x.inputId} {...props} x={x} records={grouped.get(x.executionId)||[]} /> : <Command key={x.sequence} d={x.data} />)}{!events.length && <Empty>暂无消息</Empty>}</div>;
 }

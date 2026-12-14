@@ -10,6 +10,12 @@ export type Entry = {
   output?: string
   failed?: boolean
   pending?: boolean
+  path?:string
+  line?:number
+  additions?:number
+  deletions?:number
+  exitCode?:number
+  todos?:{text:string,status:string}[]
 }
 export const duration = (ms:number) => ms < 1000 ? Math.round(ms)+' ms'
   : ms < 60000 ? +(ms/1000).toFixed(1)+' 秒'
@@ -20,42 +26,68 @@ function parse(text:any) {
   try{return JSON.parse(text)}catch{return text}
 }
 
-function toolInfo(d){
-  const arg=parse(d.input)||{}
-  const name=d.name||d.tool||'工具'
-  const code=arg.code||''
-  const skill=/read_role_skill/.test(code)
-  const label=skill?(/search\(/.test(code)?'搜索技能':'读取技能'):
-    /shell|bash|terminal|exec_command/i.test(name)?'运行':/edit|patch/i.test(name)?'编辑':
-    /write/i.test(name)?'写入':/search|grep|glob/i.test(name)?'搜索':/read|list/i.test(name)?'读取':
-    /agent|task|dispatch/i.test(name)?'子任务':name==='execute'?'执行':'工具'
-  const title=arg.command||arg.cmd||arg.path||arg.filePath||arg.file_path||arg.pattern||
-    arg.description||arg.prompt||code.match(/(?:skillName|query):\s*["']([^"']+)/)?.[1]||code||
-    (typeof arg==='string'?arg:name)
-  const input=[arg.command||arg.cmd||code||title,arg.oldText||arg.old_string,arg.newText||arg.new_string||arg.content].filter(Boolean).join('\n')
-  const content=Array.isArray(d.content)?d.content.map(x=>x.text).join('\n'):d.content
-  const result=parse(content)
-  const items=result?.items
-  const output=Array.isArray(items)&&items.every(x=>x?.path)?items.map(x=>[x.path,x.description].filter(Boolean).join('\n')).join('\n\n'):
-    typeof content==='string'?content:result?.text||result?.message||''
-  return {label,title:String(title),input,output}
+function readable(value:any):string{
+ const data=parse(value)
+ if(data==null)return ''
+ if(typeof data!=='object')return String(data)
+ if(Array.isArray(data.items)&&data.items.every(x=>x?.path))
+  return data.items.map(x=>[x.path,x.description].filter(Boolean).join('\n')).join('\n\n')
+ return [data.text,data.stdout,data.stderr,data.message].filter(x=>typeof x==='string').join('\n')||JSON.stringify(data,null,2)
 }
 
-// Merge streamed tool updates within one execution, keeping the original start order.
+function toolInfo(d){
+ const arg=parse(d.input)||{}
+ const name=String(d.name||d.tool||'')
+ const code=typeof arg.code==='string'?arg.code:''
+ const skill=/read_role_skill/.test(code)
+ const list=arg.todos||arg.steps||arg.plan
+ const todo=/todo_?write|update_(plan|steps)/i.test(name)||Array.isArray(list)
+ const todos=Array.isArray(list)?list.map(x=>({
+  text:typeof x==='string'?x:x?.content||x?.step||x?.text||x?.title||x?.description||'待办事项',
+  status:x?.status||'pending'
+ })):undefined
+ const label=todo?'更新待办清单':skill?(/search\(/.test(code)?'搜索技能':'读取技能'):
+  /shell|bash|terminal|exec_command/i.test(name)?'运行':/edit|patch/i.test(name)?'编辑':
+  /write/i.test(name)?'写入':/search|grep|glob/i.test(name)?'搜索':/read|list/i.test(name)?'读取':
+  /agent|task|dispatch/i.test(name)?'子任务':'执行'
+ const file=arg.path||arg.filePath||arg.file_path
+ const path=['读取','编辑','写入'].includes(label)&&typeof file==='string'?file:undefined
+ const command=arg.command||arg.cmd
+ const subject=command||file||arg.pattern||arg.query||arg.description||arg.prompt||
+  code.match(/(?:skillName|query):\s*["']([^"']+)/)?.[1]||
+  (/execute/i.test(name)||code?'脚本':name.replace(/_/g,' ')||'操作')
+ const title=todo?(todos?'('+todos.filter(x=>x.status==='completed').length+'/'+todos.length+')':''):
+  String(subject).trim().split('\n')[0]
+ const before=arg.oldText??arg.old_string??arg.oldString
+ const after=arg.newText??arg.new_string??arg.newString??arg.content
+ const input=todo?'':command||code||(after!=null?[before,after].filter(Boolean).join('\n'):readable(arg))
+ const content=Array.isArray(d.content)?d.content.map(x=>x.text).join('\n'):d.content
+ const result=parse(content||d.output)
+ const exitCode=d.exitCode??result?.exitCode??result?.exit_code
+ return {label,title,path,todos,input:String(input),output:todo?'':readable(result),exitCode,
+   line:arg.startLine??arg.start_line??arg.line??arg.offset,
+   additions:d.additions??result?.additions,deletions:d.deletions??result?.deletions}
+}
+
+// A full tool.update is a snapshot; subsequent deltas extend that snapshot.
 export function actions(records:any[]):Entry[]{
-  const calls=new Map<string,any>()
-  for(const r of records){
-    const d=r.data
-    if(!d?.toolCallId)continue
-    const at=Date.parse(r.createdAt)
-    const call=calls.get(d.toolCallId)||{at,id:r.sequence}
-    Object.assign(call,d,{end:at,finished:r.kind==='tool.result'})
-    calls.set(d.toolCallId,call)
-  }
-  return [...calls.values()].map(d=>({
-    id:d.id,at:d.at,ms:d.finished?d.end-d.at:undefined,lane:2,...toolInfo(d),
-    failed:d.ok===false,pending:!d.finished
-  }))
+ const calls=new Map<string,any>()
+ for(const r of records){
+  const d=r.data
+  if(!r.kind.startsWith('tool.')||!d?.toolCallId)continue
+  const at=Date.parse(r.createdAt)
+  const call=calls.get(d.toolCallId)||{at,id:r.sequence}
+  Object.assign(call,d)
+  if(d.inputDelta)call.input=(typeof call.input==='string'?call.input:'')+d.inputDelta
+  if(d.outputDelta)call.output=(call.output||'')+d.outputDelta
+  if(r.kind==='tool.result')call.end=at
+  calls.set(d.toolCallId,call)
+ }
+ return [...calls.values()].map(d=>{
+  const info=toolInfo(d)
+  return {id:d.id,at:d.at,ms:d.end==null?undefined:d.end-d.at,lane:2,...info,
+   failed:d.ok===false||!!info.exitCode,pending:d.end==null}
+ })
 }
 
 function events(records:any[]){

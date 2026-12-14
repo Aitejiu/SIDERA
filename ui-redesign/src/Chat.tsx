@@ -2,7 +2,7 @@ import {contextMenu,copyText,ExternalApps} from './ContextMenu'
 import {visibleText} from './task-space/shareText'
 import {Share2,Copy,Mail,Square,ExternalLink,Columns3,Settings2} from 'lucide-react'
 import {TerminalProvider,TerminalTrigger,TerminalDrawer} from './workspace-terminal/WorkspaceTerminal'
-import { useState, useEffect, useRef } from 'react';
+import { useState, useEffect, useLayoutEffect, useRef, useCallback } from 'react';
 import { Folder, GitBranch, Plus, PanelLeft, PanelRight, Pin, Archive, ArchiveRestore, Trash2, Pencil, ChevronDown, ChevronRight, ListChecks, SquarePen, MessagesSquare, Download, FileClock, X, GitCompare, Files, GitPullRequest, CheckCircle2, Circle, FolderOpen,Search,RotateCcw,Sparkles,Check,ChevronDown as Down,PanelRightOpen,ListFilter,Clock3,Folders,Waypoints } from 'lucide-react';
 import {ProjectNav,TaskSpace} from './task-space/TaskSpace'
 import {ShareTrigger,openShare} from './task-space/Sharing'
@@ -177,54 +177,100 @@ function Conversation() {
   useEffect(() => {
     sessionStorage.setItem('draft' + (k || 'new'), draft);
   }, [draft]);
-  useEffect(() => {
-    if (!k) return;
-    let live = true,
-      timer: number;
-    async function load() {
-      let records: any[] = [],
-        inputs: any[] = [],
-        r: any,
-        i: any[];
-      do {
-        r = await api(p + '/records?after=' + (r?.nextSequence || 0) + '&limit=200');
-        records.push(...r.records);
-      } while (live && r.hasMore);
-      do {
-        i = await api(p + '/inputs?limit=200&afterOrder=' + (inputs.at(-1)?.queueOrder || 0));
-        inputs.push(...i);
-      } while (live && i.length === 200);
-      if (!live) return;
-      set({
-        records,
-        inputs
-      });
-      if (inputs.some(x => ['running', 'accepted', 'queued', 'submitted', 'pending', 'dispatching', 'waiting_approval'].includes(x.status))) timer = window.setTimeout(() => run(load), 1400);else if (timer) await refresh();
+  const syncInputs=useRef<()=>void>(()=>{})
+  useEffect(()=>{
+    if(!k)return
+    let live=true,source:EventSource|undefined,frame=0,cursor=0
+    let fetching=false,dirty=false,ready=false
+    let pending:any[]=[],nextInputs:any[]|undefined
+    async function inputs(){
+      const rows:any[]=[]
+      let page:any[]
+      do{
+        page=await api(p+'/inputs?limit=200&afterOrder='+(rows.at(-1)?.queueOrder||0))
+        rows.push(...page)
+      }while(live&&page.length===200)
+      return rows
     }
-    run(load);
-    return () => {
-      live = false;
-      clearTimeout(timer);
-    };
-  }, [k, tick,app.chatPulse]);
-  const jump = () => {
-    let el = scroll.current;
-    if (el) el.scrollTop = el.scrollHeight;
-  };
-  useEffect(() => {
-    if (data.records.length && (initial.current || !bottom)) {
-      const first=initial.current
-      requestAnimationFrame(()=>{
-       const el=scroll.current,turn=el?.querySelector('article:last-of-type')
-       if(first&&el&&turn)el.scrollTop+=turn.getBoundingClientRect().top-el.getBoundingClientRect().top-14
-       else jump()
-      });
-      initial.current = false;
+    // Keep the buffer local to this subscription. A late frame cannot cross chats.
+    function schedule(){
+      if(!live||frame)return
+      frame=requestAnimationFrame(()=>{
+        frame=0
+        const batch=pending,rows=nextInputs
+        pending=[];nextInputs=undefined
+        set(prev=>({records:batch.length?prev.records.concat(batch):prev.records,inputs:rows||prev.inputs}))
+      })
     }
-  }, [data]);
-  useEffect(()=>{app.R(data.inputs.some(x=>['running','accepted','dispatching'].includes(x.status))?k:'')},[data])
+    async function sync(){
+      dirty=true
+      if(fetching||!ready)return
+      fetching=true
+      try{
+        while(live&&dirty){
+          dirty=false
+          nextInputs=await inputs()
+          schedule()
+        }
+      }finally{fetching=false}
+    }
+    syncInputs.current=()=>run(sync)
+    run(async()=>{
+      let page:any
+      do{
+        page=await api(p+'/records?after='+cursor+'&limit=200')
+        if(!live)return
+        pending.push(...page.records)
+        cursor=page.nextSequence
+      }while(page.hasMore)
+      nextInputs=await inputs()
+      if(!live)return
+      ready=true
+      schedule()
+      if(dirty)run(sync)
+      // The server replays the gap and honors Last-Event-ID on reconnect.
+      source=new EventSource('/api/'+p+'/events?after='+cursor)
+      source.onmessage=e=>{
+        if(!live)return
+        const record=JSON.parse(e.data)
+        if(record.sequence<=cursor)return
+        cursor=record.sequence
+        pending.push(record)
+        schedule()
+        if(record.kind.startsWith('input.')||record.kind==='terminal')run(sync)
+        if(record.kind==='terminal')run(refresh)
+      }
+    })
+    return ()=>{
+      live=false
+      source?.close()
+      cancelAnimationFrame(frame)
+      syncInputs.current=()=>{}
+    }
+  },[k])
+  const syncKey=tick+':'+app.chatPulse
+  const previousKey=useRef(syncKey)
+  useEffect(()=>{
+    if(previousKey.current!==syncKey)syncInputs.current()
+    previousKey.current=syncKey
+  },[syncKey])
+  const jump=()=>{
+    const el=scroll.current
+    if(el)el.scrollTop=el.scrollHeight
+  }
+  useLayoutEffect(()=>{
+    const el=scroll.current
+    if(!el||!data.records.length)return
+    if(initial.current){
+      const turn=el.querySelector('article:last-of-type')
+      if(turn)el.scrollTop+=turn.getBoundingClientRect().top-el.getBoundingClientRect().top-14
+      else jump()
+      initial.current=false
+    }else if(!bottom)jump()
+  },[data])
+  useEffect(()=>{app.R(data.inputs.some(x=>['running','accepted','dispatching'].includes(x.status))?k:'')},[data.inputs])
   const [scope,setScope]=useState<string|null>(null)
-  const trace=(id='')=>setScope(id)
+  const trace=useCallback((id='')=>setScope(id),[])
   const download = () => {
     let a = document.createElement('a');
     a.download = c.title + '.md';
@@ -233,17 +279,17 @@ function Conversation() {
     URL.revokeObjectURL(a.href);
   };
   const extras = [[Download, '导出 Markdown', download], [FileClock, '全部执行记录', () => trace()], [Plus, '在此目录新建', () => fresh(c.roleId, dir)]];
-  const preview = (file, line?,end?) => open({
+  const preview = useCallback((file, line?,end?) => open({
     tab: 0,
-    file,end,
-    line
-  });
+    file:dir&&file.startsWith(dir+'/')?file.slice(dir.length+1):file,
+    end,line
+  }),[dir]);
   const last = data.records.findLast(x => x.data?.turnChangesSummary)?.executionId;
-  const diff = (exec = last, file?) => open({
+  const diff = useCallback((exec = last, file?) => open({
     tab: 2,
     exec,
     file
-  });
+  }),[last]);
   const editDir = () => pop(<Directory value={dir} change={async d => {
     if (k) {
       await api(p + '/directory', {
@@ -281,7 +327,7 @@ function Conversation() {
           diff,
           write,
           trace,
-          reload: () => reload(t => t + 1)
+          reload: syncInputs.current
         }} /></div>}
  {c?.status !== 'archived' && <Composer {...{
         data,
