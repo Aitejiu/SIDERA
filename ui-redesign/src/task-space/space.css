@@ -85,8 +85,9 @@
 .rolePresetBtn .avatar{width:20px;height:20px;font-size:11px}
 .rolePresetBtn[aria-pressed=true]{border-color:var(--accent);background:var(--wash);color:var(--accent)}
 
-.isolationBadge{display:inline-flex;align-items:center;gap:5px;padding:3px 9px;border-radius:999px;font-size:11px;font-weight:550;white-space:nowrap;flex-shrink:1;background:color-mix(in srgb,#ca8624 14%,var(--paper));color:color-mix(in srgb,#b56d12 75%,var(--ink));border:1px solid color-mix(in srgb,#ca8624 32%,var(--edge))}
-.isolationBadge svg{width:13px;height:13px}
+.isolationBadge{display:inline-flex;align-items:center;gap:5px;min-width:0;padding:3px 9px;border-radius:999px;font-size:11px;font-weight:550;white-space:nowrap;flex-shrink:1;background:color-mix(in srgb,#ca8624 14%,var(--paper));color:color-mix(in srgb,#b56d12 75%,var(--ink));border:1px solid color-mix(in srgb,#ca8624 32%,var(--edge))}
+.isolationBadge svg{width:13px;height:13px;flex:none}
+.isolationBadge .cut{min-width:0}
 .managerJump{padding:4px 10px;min-height:30px;font-size:12px;border:1px solid var(--edge);background:var(--panel);white-space:nowrap;flex-shrink:0}
 .managerJump small,.managerJumpInline small{padding:1px 6px;border-radius:999px;background:var(--soft);font-size:11px}
 .managerJumpInline{width:100%;padding:8px 10px;border:1px solid var(--edge);background:var(--panel);font-size:12px}

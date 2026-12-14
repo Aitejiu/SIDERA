@@ -22,7 +22,10 @@ import { runSideraCli } from '../src/cli/runner.js';
 import type { UiEvent } from '../src/cli/ui-events.js';
 import {
   applyTaskSpaceMigrations,
+  createServerTaskExecutionBridge,
+  DEFAULT_PROJECT_CONVENTIONS,
   formatProjectConventionsBlock,
+  hasNonDefaultConventions,
   SERVER_TASK_SPACE_MIGRATIONS,
   TaskConversationRetriever,
   TaskSpaceCoordinator,
@@ -1008,5 +1011,412 @@ describe('COLLAB-V2 full-app HTTP, SSE, Git worktree handoff & dispatch <-> task
     } finally {
       unsubEvents();
     }
+  });
+
+  it('R2-01/02/03 regressions: clears stale activeDispatchId on handoff & takeover, enforces orchestrationDepth < 1 & worktree ownership, and detects custom branchPrefix', async () => {
+    // R2-03 unit check: custom branchPrefix alone marks conventions as non-default and renders capsule
+    expect(hasNonDefaultConventions(DEFAULT_PROJECT_CONVENTIONS)).toBe(false);
+    const customPrefixOnly = {
+      ...DEFAULT_PROJECT_CONVENTIONS,
+      branchPrefix: 'release/'
+    };
+    expect(hasNonDefaultConventions(customPrefixOnly)).toBe(true);
+    const prefixBlock = formatProjectConventionsBlock(customPrefixOnly);
+    expect(prefixBlock).not.toBeNull();
+    expect(prefixBlock).toContain('- Branch Prefix: release/');
+
+    const workspaceRoot = temporaryDirectory('sidera-collab-v2-r2-');
+    const repoMain = initGitRepo(path.join(workspaceRoot, 'repo-r2'));
+    const repoPrefixOnly = initGitRepo(path.join(workspaceRoot, 'repo-prefix-only'));
+
+    const capturedPrompts: string[] = [];
+    const { sidera, baseUrl, roles } = await setupServerWithSquad({
+      projectRoots: [workspaceRoot],
+      strictProjectRoots: true,
+      onPrompt: (text) => {
+        capturedPrompts.push(text);
+        return 'R2 worker reply ok';
+      }
+    });
+
+    // R2-03 integration: project with ONLY custom branchPrefix appears in summaries and injects conventions
+    const prefixPatch = await sidera.app.inject({
+      method: 'PATCH',
+      url: '/api/task-space/board',
+      headers: { host: '127.0.0.1', 'content-type': 'application/json' },
+      payload: JSON.stringify({
+        project: repoPrefixOnly,
+        conventions: { branchPrefix: 'release/' }
+      })
+    });
+    expect(prefixPatch.statusCode).toBe(200);
+
+    const summariesRes = await sidera.app.inject({
+      method: 'GET',
+      url: '/api/task-space/summaries',
+      headers: { host: '127.0.0.1' }
+    });
+    expect(summariesRes.statusCode).toBe(200);
+    const summaries = (summariesRes.json().data as Record<string, unknown>[]) ?? [];
+    expect(summaries.some((s) => s.projectKey === repoPrefixOnly)).toBe(true);
+
+    // Manager chat at depth 0 in repoMain
+    const managerChat = await sidera.modules.chat.service.create({
+      roleId: roles.managerId,
+      directory: repoMain,
+      title: 'R2 Manager Session'
+    });
+    const managerToken = sidera.cliAuth.mintAgentSessionToken({
+      chatId: managerChat.chatId,
+      roleId: roles.managerId,
+      workspaceDirectory: repoMain,
+      orchestrationDepth: 0
+    });
+    const managerEnv: NodeJS.ProcessEnv = {
+      SIDERA_AGENT_MANAGED: '1',
+      SIDERA_URL: baseUrl,
+      SIDERA_CALLER_TOKEN: managerToken,
+      SIDERA_CHAT_ID: managerChat.chatId
+    };
+
+    // --- R2-01 Scenario A: waiting_answer task reassigned via role_relay clears activeDispatchId & ignores late done ---
+    const tRelayCreate = await runCliCapture(
+      ['task', 'create', '--title', 'R2 Relay Task', '--goal', 'Test relay dispatch detach', '--json'],
+      { env: managerEnv }
+    );
+    expect(tRelayCreate.code).toBe(0);
+    const tRelayId = String((tRelayCreate.json!.data as Record<string, unknown>).taskId);
+
+    const dsp1Start = await runCliCapture(
+      [
+        'dispatch',
+        'start',
+        '--task',
+        tRelayId,
+        '--title',
+        'Worker 1',
+        '--role',
+        'Coder',
+        '--worktree',
+        'new',
+        '--branch',
+        'feat/r2-dsp1',
+        '--spec',
+        'Work on relay task',
+        '--json'
+      ],
+      { env: managerEnv }
+    );
+    expect(dsp1Start.code).toBe(0);
+    const dsp1Data = dsp1Start.json!.data as Record<string, unknown>;
+    const dsp1Id = String(dsp1Data.dispatchId);
+    const dsp1ChatId = String(dsp1Data.workerChatId);
+    const dsp1Worktree = String(dsp1Data.worktreePath);
+    await waitForChatIdle(sidera, dsp1ChatId);
+
+    const dsp1Token = sidera.cliAuth.mintAgentSessionToken({
+      chatId: dsp1ChatId,
+      roleId: roles.coderId,
+      parentChatId: managerChat.chatId,
+      workspaceDirectory: dsp1Worktree,
+      dispatchId: dsp1Id,
+      orchestrationDepth: 1
+    });
+    const dsp1Env: NodeJS.ProcessEnv = {
+      SIDERA_AGENT_MANAGED: '1',
+      SIDERA_URL: baseUrl,
+      SIDERA_CALLER_TOKEN: dsp1Token,
+      SIDERA_CHAT_ID: dsp1ChatId,
+      SIDERA_DISPATCH_ID: dsp1Id
+    };
+
+    // Worker 1 blocks on a question -> task becomes needs_me / waiting_answer
+    const ask1 = await runCliCapture(
+      ['dispatch', 'ask', '--question', 'Need decision before continuing?', '--json'],
+      { env: dsp1Env }
+    );
+    expect(ask1.code).toBe(0);
+    const q1Id = String((ask1.json!.data as Record<string, unknown>).questionId);
+
+    const detailWhileWaiting = await runCliCapture(['task', 'get', tRelayId, '--json'], {
+      env: managerEnv
+    });
+    expect(detailWhileWaiting.code).toBe(0);
+    const taskWaiting = (detailWhileWaiting.json!.data as Record<string, unknown>)
+      .task as Record<string, unknown>;
+    expect(taskWaiting.effectiveStatus).toBe('needs_me');
+    expect((taskWaiting.pulse as Record<string, unknown>).runState).toBe('waiting_answer');
+
+    // Manager reassigns task to Reviewer in a new chat -> activeDispatchId cleared, pulse clean, in_progress!
+    const relayRes = await runCliCapture(
+      [
+        'task',
+        'handoff',
+        tRelayId,
+        '--kind',
+        'role_relay',
+        '--to-role',
+        'Reviewer',
+        '--note',
+        'Reassigning to fresh Reviewer chat',
+        '--json'
+      ],
+      { env: managerEnv }
+    );
+    expect(relayRes.code).toBe(0);
+    const relayedTask = (relayRes.json!.data as Record<string, unknown>)
+      .task as Record<string, unknown>;
+    const newReviewerChatId = String(relayedTask.activeChatId);
+    expect(newReviewerChatId).not.toBe(dsp1ChatId);
+    expect(relayedTask.activeDispatchId).toBeNull();
+    expect(relayedTask.effectiveStatus).toBe('in_progress');
+    expect((relayedTask.pulse as Record<string, unknown>).runState).not.toBe('waiting_answer');
+    expect((relayedTask.pulse as Record<string, unknown>).pendingQuestion).toBeUndefined();
+    await waitForChatIdle(sidera, newReviewerChatId);
+
+    // Record known progress/commit on the reassigned task
+    const markRes = await runCliCapture(
+      [
+        'task',
+        'update',
+        tRelayId,
+        '--progress',
+        'Reviewer owns this task now',
+        '--commit',
+        '1111111aaaa',
+        '--json'
+      ],
+      { env: managerEnv }
+    );
+    expect(markRes.code).toBe(0);
+
+    // Old dsp1 receives reply and calls late `dispatch done` with a new commit -> must NOT overwrite reassigned task!
+    await runCliCapture(['dispatch', 'reply', '--id', q1Id, '--body', 'Wrap up', '--json'], {
+      env: managerEnv
+    });
+    await waitForChatIdle(sidera, dsp1ChatId);
+    writeFileSync(path.join(dsp1Worktree, 'stale.txt'), 'late commit\n', 'utf8');
+    execFileSync('git', ['add', 'stale.txt'], { cwd: dsp1Worktree });
+    execFileSync('git', ['commit', '-m', 'chore: late stale commit'], { cwd: dsp1Worktree });
+    const lateDone = await runCliCapture(
+      ['dispatch', 'done', '--summary', 'STALE LATE SUMMARY MUST NOT OVERWRITE', '--json'],
+      { env: dsp1Env }
+    );
+    expect(lateDone.code).toBe(0);
+
+    const afterLateDone = await runCliCapture(['task', 'get', tRelayId, '--json'], {
+      env: managerEnv
+    });
+    const afterLateTask = (afterLateDone.json!.data as Record<string, unknown>)
+      .task as Record<string, unknown>;
+    expect(afterLateTask.activeDispatchId).toBeNull();
+    expect(afterLateTask.activeChatId).toBe(newReviewerChatId);
+    expect(afterLateTask.progressSummary).toBe('Reviewer owns this task now');
+    expect(afterLateTask.commitSha).toBe('1111111aaaa');
+
+    // --- R2-01 Scenario B: human_takeover on waiting_answer dispatch clears activeDispatchId & yields clean pulse ---
+    const tTakeoverCreate = await runCliCapture(
+      ['task', 'create', '--title', 'R2 Takeover Task', '--json'],
+      { env: managerEnv }
+    );
+    const tTakeoverId = String((tTakeoverCreate.json!.data as Record<string, unknown>).taskId);
+    const dsp2Start = await runCliCapture(
+      [
+        'dispatch',
+        'start',
+        '--task',
+        tTakeoverId,
+        '--title',
+        'Worker 2',
+        '--role',
+        'Coder',
+        '--worktree',
+        'new',
+        '--branch',
+        'feat/r2-dsp2',
+        '--spec',
+        'Ask and wait',
+        '--json'
+      ],
+      { env: managerEnv }
+    );
+    expect(dsp2Start.code).toBe(0);
+    const dsp2Data = dsp2Start.json!.data as Record<string, unknown>;
+    const dsp2Id = String(dsp2Data.dispatchId);
+    const dsp2ChatId = String(dsp2Data.workerChatId);
+    const dsp2Worktree = String(dsp2Data.worktreePath);
+    await waitForChatIdle(sidera, dsp2ChatId);
+
+    const dsp2Token = sidera.cliAuth.mintAgentSessionToken({
+      chatId: dsp2ChatId,
+      roleId: roles.coderId,
+      parentChatId: managerChat.chatId,
+      workspaceDirectory: dsp2Worktree,
+      dispatchId: dsp2Id,
+      orchestrationDepth: 1
+    });
+    const ask2 = await runCliCapture(
+      ['dispatch', 'ask', '--question', 'Waiting question before takeover?', '--json'],
+      {
+        env: {
+          SIDERA_AGENT_MANAGED: '1',
+          SIDERA_URL: baseUrl,
+          SIDERA_CALLER_TOKEN: dsp2Token,
+          SIDERA_CHAT_ID: dsp2ChatId,
+          SIDERA_DISPATCH_ID: dsp2Id
+        }
+      }
+    );
+    expect(ask2.code).toBe(0);
+
+    const takeoverRes = await sidera.app.inject({
+      method: 'POST',
+      url: `/api/task-space/tasks/${tTakeoverId}/handoff`,
+      headers: { host: '127.0.0.1', 'content-type': 'application/json' },
+      payload: JSON.stringify({
+        kind: 'human_takeover',
+        nextStatus: 'in_progress',
+        note: 'Human taking direct control'
+      })
+    });
+    expect(takeoverRes.statusCode).toBe(200);
+    const takenTask = (takeoverRes.json().data as Record<string, unknown>)
+      .task as Record<string, unknown>;
+    expect(takenTask.activeDispatchId).toBeNull();
+    expect(takenTask.ownerRoleId).toBeNull();
+    expect(takenTask.effectiveStatus).toBe('in_progress');
+    expect((takenTask.pulse as Record<string, unknown>).runState).toBe('idle');
+    expect((takenTask.pulse as Record<string, unknown>).pendingQuestion).toBeUndefined();
+
+    // --- R2-01 Scenario C: bridge.readExecutionPulses rejects mismatched workerChatId and lets live running beat escalated ---
+    const syntheticBridge = createServerTaskExecutionBridge({
+      chat: {
+        service: {
+          list: async () => [
+            {
+              chatId: 'chat-a',
+              title: 'Active Worker',
+              status: 'active',
+              queuePaused: false,
+              currentExecutionId: 'exec-live-1'
+            },
+            {
+              chatId: 'chat-b',
+              title: 'Fresh Reviewer',
+              status: 'active',
+              queuePaused: false
+            }
+          ]
+        }
+      } as never,
+      catalog: {} as never,
+      workspaceRoots: {} as never,
+      dispatchCoordinator: {
+        listDispatches: () => [
+          {
+            dispatchId: 'dsp-esc',
+            workerChatId: 'chat-a',
+            status: 'escalated',
+            pendingQuestionId: null,
+            pendingQuestion: null
+          }
+        ]
+      } as never,
+      uiEvents: { publish: () => undefined } as never
+    });
+    const pulseMap = await syntheticBridge.readExecutionPulses([
+      { chatId: 'chat-a', dispatchId: 'dsp-esc' },
+      { chatId: 'chat-b', dispatchId: 'dsp-esc' }
+    ]);
+    expect(pulseMap.get('chat-a')?.runState).toBe('running');
+    expect(pulseMap.get('chat-b')?.runState).toBe('idle');
+
+    // --- R2-02 Check 1: depth=1 Worker CANNOT call `task handoff --create-worktree` (403 cli_orchestration_depth_exceeded, zero worktree created) ---
+    const tNestedCreate = await runCliCapture(
+      ['task', 'create', '--title', 'R2 Depth Fence Task', '--json'],
+      { env: managerEnv }
+    );
+    const tNestedId = String((tNestedCreate.json!.data as Record<string, unknown>).taskId);
+    const wtListBeforeNested = execFileSync('git', ['worktree', 'list', '--porcelain'], {
+      cwd: repoMain,
+      encoding: 'utf8'
+    });
+
+    const depthBlocked = await runCliCapture(
+      [
+        'task',
+        'handoff',
+        tNestedId,
+        '--kind',
+        'assign_role',
+        '--to-role',
+        'Coder',
+        '--create-worktree',
+        '--branch',
+        'feat/forbidden-nested',
+        '--json'
+      ],
+      { env: dsp1Env }
+    );
+    expect(depthBlocked.code).toBe(1);
+    expect((depthBlocked.json!.error as Record<string, unknown>).code).toBe(
+      'cli_orchestration_depth_exceeded'
+    );
+    const wtListAfterNested = execFileSync('git', ['worktree', 'list', '--porcelain'], {
+      cwd: repoMain,
+      encoding: 'utf8'
+    });
+    expect(wtListAfterNested).toBe(wtListBeforeNested);
+
+    // --- R2-02 Check 2: depth=0 Manager `task handoff --create-worktree` records ownership, child parentChatId & depth=1, visible in `worktree list` and removable via `worktree rm --archive-chats` ---
+    const mgrHandoff = await runCliCapture(
+      [
+        'task',
+        'handoff',
+        tNestedId,
+        '--kind',
+        'assign_role',
+        '--to-role',
+        'Designer',
+        '--create-worktree',
+        '--branch',
+        'feat/mgr-owned-wt',
+        '--subtopic',
+        '经理直派',
+        '--note',
+        'Check worktree ownership',
+        '--json'
+      ],
+      { env: managerEnv }
+    );
+    expect(mgrHandoff.code).toBe(0);
+    const mgrHandoffTask = (mgrHandoff.json!.data as Record<string, unknown>)
+      .task as Record<string, unknown>;
+    const childChatId = String(mgrHandoffTask.activeChatId);
+    const childWorktreePath = String(mgrHandoffTask.worktreePath);
+    await waitForChatIdle(sidera, childChatId);
+
+    // Child chat has parentChatId = managerChat.chatId and recorded orchestrationDepth = 1
+    const childSummary = await sidera.modules.chat.service.read(childChatId);
+    expect(childSummary.parentChatId).toBe(managerChat.chatId);
+    expect(sidera.cliAuth.getChatOrchestrationDepth(childChatId)).toBe(1);
+
+    // Manager sees bound child chat in `sidera worktree list`
+    const wtListRes = await runCliCapture(['worktree', 'list', '--json'], { env: managerEnv });
+    expect(wtListRes.code).toBe(0);
+    const worktrees = ((wtListRes.json!.data as Record<string, unknown>).worktrees ??
+      []) as Record<string, unknown>[];
+    const ownedEntry = worktrees.find((w) => w.branch === 'feat/mgr-owned-wt');
+    expect(ownedEntry).toBeDefined();
+    expect(ownedEntry!.path).toBe(childWorktreePath);
+    const boundChats = (ownedEntry!.chats ?? []) as Record<string, unknown>[];
+    expect(boundChats.some((c) => c.chatId === childChatId)).toBe(true);
+
+    // Manager can remove its own handoff-created worktree with `--archive-chats` (exit 0, no 403 cli_caller_scope_denied)
+    const wtRmRes = await runCliCapture(
+      ['worktree', 'rm', 'feat/mgr-owned-wt', '--archive-chats', '--json'],
+      { env: managerEnv }
+    );
+    expect(wtRmRes.code).toBe(0);
   });
 });

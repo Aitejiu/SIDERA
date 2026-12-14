@@ -210,11 +210,23 @@ export function Editor({
   const changeRuntime=runtimeId=>patch({runtimeId,model:undefined,thinking:undefined,permissionMode:undefined,authSource:'native_current',credentialIds:[]})
   const applyPreset = (p: RolePreset) => {
     setActivePreset(p.id);
+    let permissionMode = p.permissionMode;
+    if (permissionMode && runtime) {
+      const modeOpt = modes(runtime).find((m) => m.id === permissionMode);
+      if (!modeOpt || modeOpt.disabled) {
+        permissionMode = undefined;
+        notice(
+          p.permissionMode === 'plan'
+            ? '当前运行环境不支持只读规划权限，已设为跟随运行时'
+            : `当前运行环境不支持${modeOpt?.label || p.permissionMode}权限，已设为跟随运行时`
+        );
+      }
+    }
     patch({
       name: p.name,
       avatar: p.avatar,
       description: p.description,
-      permissionMode: p.permissionMode,
+      permissionMode,
       instructions: p.instructions
     });
   };

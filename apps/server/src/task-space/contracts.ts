@@ -95,6 +95,7 @@ export interface TaskSpaceCaller {
   readonly roleId?: string;
   readonly actorLabel?: string;
   readonly permissionMode?: string;
+  readonly orchestrationDepth?: number;
   readonly projectKey?: string | null;
   readonly workspaceDirectory?: string | null;
 }
@@ -523,6 +524,7 @@ export interface TaskExecutionBridge {
       readonly topic?: string;
       readonly subtopic?: string;
       readonly parentChatId?: string;
+      readonly orchestrationDepth?: number;
     };
     readonly prompt: string;
     readonly operationId?: string;
@@ -550,6 +552,7 @@ export interface TaskExecutionBridge {
     readonly slug: string;
     readonly branch?: string;
     readonly baseRef?: string;
+    readonly caller?: TaskSpaceCaller;
   }): Promise<{ readonly worktreePath: string; readonly branch: string }>;
   rollbackProvisionedWorktree?(repoDir: string, worktreePath: string): Promise<void>;
   inspectWorktreeHead?(worktreePath: string): Promise<string | null>;
@@ -610,6 +613,7 @@ export function hasNonDefaultConventions(conventions: ProjectConventions): boole
   return (
     conventions.branchPolicy !== DEFAULT_PROJECT_CONVENTIONS.branchPolicy ||
     conventions.baseBranch.trim() !== '' ||
+    conventions.branchPrefix !== DEFAULT_PROJECT_CONVENTIONS.branchPrefix ||
     conventions.docPaths.length > 0 ||
     conventions.protectedPaths.length > 0 ||
     conventions.verificationCommands.length > 0 ||

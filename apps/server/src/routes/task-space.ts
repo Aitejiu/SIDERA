@@ -165,7 +165,7 @@ export function registerTaskSpaceRoutes(
     if (token === undefined) {
       return {
         authCaller: { mode: 'local_owner', orchestrationDepth: 0 },
-        caller: { mode: 'local_owner', actorLabel: 'human' }
+        caller: { mode: 'local_owner', actorLabel: 'human', orchestrationDepth: 0 }
       };
     }
 
@@ -173,13 +173,17 @@ export function registerTaskSpaceRoutes(
     if (authCaller.mode === 'local_owner') {
       return {
         authCaller,
-        caller: { mode: 'local_owner', actorLabel: 'human' }
+        caller: { mode: 'local_owner', actorLabel: 'human', orchestrationDepth: 0 }
       };
     }
 
     // Verify caller chat is still active and read live permissionMode without throwing
     // cli_plan_mode_readonly yet so TaskSpaceCoordinator returns the canonical `plan_mode_readonly`.
     const permissionMode = await auth.assertCallerActiveAndPlanGate(authCaller, true);
+    const orchestrationDepth = Math.max(
+      authCaller.orchestrationDepth,
+      auth.getChatOrchestrationDepth(authCaller.chatId)
+    );
 
     const summary = await chat.service.read(authCaller.chatId);
     let actorLabel = authCaller.roleId ?? authCaller.chatId;
@@ -208,6 +212,7 @@ export function registerTaskSpaceRoutes(
         roleId: summary.roleId,
         actorLabel,
         ...(permissionMode === undefined ? {} : { permissionMode }),
+        orchestrationDepth,
         projectKey: callerProjectKey,
         workspaceDirectory: summary.directory ?? null
       }

@@ -194,7 +194,7 @@ describe('COLLAB-V2 role presets & Studio Editor integration', () => {
     expect(assistant.permissionMode).toBeUndefined();
   });
 
-  it('prefills new agent form fields when clicking a role preset without native select elements', () => {
+  it('prefills new agent form fields when clicking a role preset and respects runtime plan capability matrix', () => {
     vi.stubGlobal(
       'fetch',
       vi.fn().mockResolvedValue({
@@ -202,11 +202,24 @@ describe('COLLAB-V2 role presets & Studio Editor integration', () => {
         json: async () => ({ data: { models: [] } })
       })
     );
-    const app = {
+    const appSupported = {
       go: vi.fn(),
       chats: [],
       prefs: {},
-      rt: [{ runtimeId: 'rt-1', kind: 'codex', version: '0.1', brand: { name: 'Codex' }, capabilities: { execution: { constraints: { permissionModes: ['full-access', 'plan'] } } } }],
+      rt: [
+        {
+          runtimeId: 'rt-1',
+          kind: 'codex',
+          version: '0.1',
+          brand: { name: 'Codex' },
+          capabilities: {
+            permissionModes: {
+              status: 'supported',
+              constraints: { supportedModes: ['full-access', 'plan'] }
+            }
+          }
+        }
+      ],
       configs: [],
       res: [],
       close: vi.fn(),
@@ -215,27 +228,79 @@ describe('COLLAB-V2 role presets & Studio Editor integration', () => {
       keys: []
     };
 
-    flushSync(() => {
-      root.render(
-        <ctx.Provider value={app}>
-          <Editor />
-        </ctx.Provider>
-      );
-    });
+    const notices: string[] = [];
+    const onNotice = (e: Event) => notices.push(String((e as CustomEvent).detail ?? ''));
+    window.addEventListener('notice', onNotice);
+    try {
+      flushSync(() => {
+        root.render(
+          <ctx.Provider value={appSupported}>
+            <Editor />
+          </ctx.Provider>
+        );
+      });
 
-    const modal = document.body.querySelector('.modal')!;
-    expect(modal.querySelectorAll('select')).toHaveLength(0);
-    const presetButtons = modal.querySelectorAll<HTMLButtonElement>('.rolePresetBtn');
-    expect(presetButtons).toHaveLength(6);
+      const modal = document.body.querySelector('.modal')!;
+      expect(modal.querySelectorAll('select')).toHaveLength(0);
+      const presetButtons = modal.querySelectorAll<HTMLButtonElement>('.rolePresetBtn');
+      expect(presetButtons).toHaveLength(6);
 
-    const reviewerBtn = [...presetButtons].find((b) => b.textContent?.includes('代码审查'))!;
-    flushSync(() => reviewerBtn.click());
-    expect(reviewerBtn.getAttribute('aria-pressed')).toBe('true');
+      const reviewerBtn = [...presetButtons].find((b) => b.textContent?.includes('代码审查'))!;
+      flushSync(() => reviewerBtn.click());
+      expect(reviewerBtn.getAttribute('aria-pressed')).toBe('true');
 
-    const nameInput = modal.querySelector<HTMLInputElement>('input[placeholder="智能体名称"]')!;
-    expect(nameInput.value).toBe('代码审查');
-    const descArea = modal.querySelector<HTMLTextAreaElement>('textarea')!;
-    expect(descArea.value).toContain('plan');
+      const nameInput = modal.querySelector<HTMLInputElement>('input[placeholder="智能体名称"]')!;
+      expect(nameInput.value).toBe('代码审查');
+      const descArea = modal.querySelector<HTMLTextAreaElement>('textarea')!;
+      expect(descArea.value).toContain('plan');
+      const permPickSupported = modal.querySelector<HTMLButtonElement>('button[aria-label="默认权限"]')!;
+      expect(permPickSupported.textContent).toContain('只读规划');
+      expect(notices).toEqual([]);
+
+      // Unsupported runtime (only full-access, e.g. kimi/grok): falls back to 跟随运行时 and shows explicit notice
+      const appUnsupported = {
+        ...appSupported,
+        rt: [
+          {
+            runtimeId: 'rt-kimi',
+            kind: 'kimi',
+            version: '0.1',
+            brand: { name: 'Kimi' },
+            capabilities: {
+              permissionModes: {
+                status: 'supported',
+                constraints: { supportedModes: ['full-access'] }
+              }
+            }
+          }
+        ]
+      };
+
+      flushSync(() => {
+        root.unmount();
+      });
+      root = createRoot(container);
+      flushSync(() => {
+        root.render(
+          <ctx.Provider value={appUnsupported}>
+            <Editor />
+          </ctx.Provider>
+        );
+      });
+
+      const modal2 = document.body.querySelector('.modal')!;
+      const reviewerBtn2 = [...modal2.querySelectorAll<HTMLButtonElement>('.rolePresetBtn')].find(
+        (b) => b.textContent?.includes('代码审查')
+      )!;
+      flushSync(() => reviewerBtn2.click());
+
+      const permPickUnsupported = modal2.querySelector<HTMLButtonElement>('button[aria-label="默认权限"]')!;
+      expect(permPickUnsupported.textContent).toContain('跟随运行时');
+      expect(permPickUnsupported.textContent).not.toContain('plan');
+      expect(notices).toContain('当前运行环境不支持只读规划权限，已设为跟随运行时');
+    } finally {
+      window.removeEventListener('notice', onNotice);
+    }
   });
 });
 
@@ -279,7 +344,8 @@ describe('COLLAB-V2 TaskSpace board, conventions/roster panel, and worktree hand
     await new Promise((r) => setTimeout(r, 20));
 
     expect(container.querySelectorAll('select')).toHaveLength(0);
-    expect(container.textContent).toContain('严格分支隔离 · 禁合入 main');
+    const isolationCut = container.querySelector('.isolationBadge > span.cut');
+    expect(isolationCut?.textContent).toBe('严格分支隔离 · 禁合入 main');
     expect(container.textContent).toContain('打开 Manager 对话');
     expect(container.textContent).toContain('运行中');
     expect(container.textContent).toContain('移动端壳层');

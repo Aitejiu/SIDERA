@@ -242,13 +242,14 @@ export function TaskSpace({project}){
  const toggle=()=>wide?H(!tools):O(!drawer)
  const managerTarget=resolveManagerChat(app,data)
  const isolated=data?.space?.conventions?.branchPolicy==='isolated_no_merge'
+ const baseBranch=data?.space?.conventions?.baseBranch?.trim()||'main'
  return <main className="space">
  <header className="line spaceHead">
  {!app.sidebar&&<Icon i={PanelLeft} label="展开侧栏" doIt={()=>app.side(true)}/>}
  <Icon i={ArrowLeft} label="返回对话" doIt={()=>app.openProject('')}/>
  <b className="cut" title={project}>{data?.space.displayName||base(project)}</b>
  {data?.currentBranch&&<small className="cut branchTag"><GitBranch/> {data.currentBranch}</small>}
- {isolated&&<span className="isolationBadge cut" title="严格分支隔离：禁止触碰或合入 main"><ShieldAlert/>严格分支隔离 · 禁合入 main</span>}
+ {isolated&&<span className="isolationBadge" title={`严格分支隔离：禁止触碰或合入 ${baseBranch}`}><ShieldAlert/><span className="cut">严格分支隔离 · 禁合入 {baseBranch}</span></span>}
  <span className="grow"/>
  {managerTarget&&<button className="managerJump" onClick={()=>app.go('chats/'+managerTarget.chatId)}><MessagesSquare/><span>打开 Manager 对话</span>{managerTarget.pulse&&<small className={managerTarget.pulse.runState}>{pulseLabel[managerTarget.pulse.runState]}</small>}</button>}
  <Icon i={PanelRight} aria-pressed={wide?tools:drawer} label="派活、班底与约定" doIt={toggle}/></header>

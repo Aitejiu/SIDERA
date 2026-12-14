@@ -1440,6 +1440,7 @@ export class TaskSpaceCoordinator {
           status: nextStatus,
           needsMeReason: nextNeedsMeReason,
           ownerRoleId: null,
+          activeDispatchId: null,
           worktreePath: nextWorktree.worktreePath,
           branch: nextWorktree.branch,
           ...(note.trim() !== '' ? { progressSummary: truncateText(note.trim(), 500) } : {})
@@ -1480,6 +1481,7 @@ export class TaskSpaceCoordinator {
           taskUpdates: {
             status: 'done',
             needsMeReason: null,
+            activeDispatchId: null,
             ...(note.trim() !== '' ? { progressSummary: truncateText(note.trim(), 500) } : {})
           },
           nowIso: this.#now()
@@ -1509,6 +1511,14 @@ export class TaskSpaceCoordinator {
           "Rework verdict requires an existing active chat or explicit 'toRoleId'."
         );
       }
+      const callerDepth = caller.orchestrationDepth ?? 0;
+      if (caller.mode === 'agent_session' && callerDepth >= 1 && !targetChatId) {
+        throw new TaskSpaceError(
+          403,
+          'cli_orchestration_depth_exceeded',
+          'Agent session is already at orchestrationDepth >= 1 and cannot spawn child role chats.'
+        );
+      }
       const nextWorktree = await this.#resolveHandoffWorktree(
         task,
         input.worktreePath,
@@ -1524,16 +1534,20 @@ export class TaskSpaceCoordinator {
         branch: nextWorktree.branch,
         note: note || 'Please revise based on review feedback.'
       });
+      const canCreateReworkChat = !(caller.mode === 'agent_session' && callerDepth >= 1);
       const delivered = await this.#bridge.deliverHandoffPrompt({
         ...(targetChatId ? { targetChatId } : {}),
-        ...(targetRoleId
+        ...(targetRoleId && canCreateReworkChat
           ? {
               createIfMissing: {
                 roleId: targetRoleId,
                 directory: worktreeDir,
                 title: `[Task] ${task.title}`,
                 topic: space.displayName,
-                ...(nextWorktree.branch ? { subtopic: nextWorktree.branch } : {})
+                ...(nextWorktree.branch ? { subtopic: nextWorktree.branch } : {}),
+                ...(caller.mode === 'agent_session' && caller.chatId !== undefined
+                  ? { parentChatId: caller.chatId, orchestrationDepth: callerDepth + 1 }
+                  : {})
               }
             }
           : {}),
@@ -1558,6 +1572,7 @@ export class TaskSpaceCoordinator {
           needsMeReason: null,
           ownerRoleId: targetRoleId,
           activeChatId: delivered.chatId,
+          activeDispatchId: null,
           worktreePath: nextWorktree.worktreePath,
           branch: nextWorktree.branch
         },
@@ -1593,7 +1608,7 @@ export class TaskSpaceCoordinator {
       );
     }
 
-    // Step 1: Validate target role existence BEFORE any side effect or prompt delivery.
+    // Step 1: Validate target role existence and orchestrationDepth fence BEFORE any side effect or Git/disk touch.
     const resolvedRoleId = await this.#resolveActiveRoleId(rawTargetRole);
     const normalizedSubtopic = normalizeOptionalSubtopic(input.subtopic);
     const effectiveSubtopic =
@@ -1614,6 +1629,22 @@ export class TaskSpaceCoordinator {
           "'createWorktree' cannot be combined with an explicit 'worktreePath'."
         );
       }
+    }
+
+    const preferredTargetChatId =
+      input.toChatId ??
+      (input.kind === 'assign_manager' && input.createWorktree !== true ? space.managerChatId : null);
+    const callerDepth = caller.orchestrationDepth ?? 0;
+    if (
+      caller.mode === 'agent_session' &&
+      callerDepth >= 1 &&
+      (input.createWorktree === true || !preferredTargetChatId)
+    ) {
+      throw new TaskSpaceError(
+        403,
+        'cli_orchestration_depth_exceeded',
+        'Agent session is already at orchestrationDepth >= 1 and cannot create worktrees or spawn child role chats.'
+      );
     }
 
     // Step 2: Validate optional worktreePath OR provision isolated Git worktree fail-closed.
@@ -1647,7 +1678,8 @@ export class TaskSpaceCoordinator {
         repoDir: task.projectKey,
         slug,
         branch: targetBranch,
-        ...(rawBase !== '' ? { baseRef: rawBase } : {})
+        ...(rawBase !== '' ? { baseRef: rawBase } : {}),
+        caller
       });
       provisionedWorktreePath = provisioned.worktreePath;
       try {
@@ -1747,22 +1779,26 @@ export class TaskSpaceCoordinator {
       ...(attachedShare === undefined ? {} : { share: attachedShare })
     });
 
-    const preferredTargetChatId =
-      input.toChatId ??
-      (input.kind === 'assign_manager' && input.createWorktree !== true ? space.managerChatId : null);
-
+    const canCreateChildChat = !(caller.mode === 'agent_session' && callerDepth >= 1);
     let delivered: { readonly chatId: string; readonly inputId: string };
     try {
       const chatSubtopic = effectiveSubtopic ?? nextBranch ?? undefined;
       delivered = await this.#bridge.deliverHandoffPrompt({
         ...(preferredTargetChatId ? { targetChatId: preferredTargetChatId } : {}),
-        createIfMissing: {
-          roleId: resolvedRoleId,
-          directory: effectiveWorkDir,
-          title: `[Task] ${task.title}`,
-          topic: space.displayName,
-          ...(chatSubtopic ? { subtopic: chatSubtopic } : {})
-        },
+        ...(canCreateChildChat
+          ? {
+              createIfMissing: {
+                roleId: resolvedRoleId,
+                directory: effectiveWorkDir,
+                title: `[Task] ${task.title}`,
+                topic: space.displayName,
+                ...(chatSubtopic ? { subtopic: chatSubtopic } : {}),
+                ...(caller.mode === 'agent_session' && caller.chatId !== undefined
+                  ? { parentChatId: caller.chatId, orchestrationDepth: callerDepth + 1 }
+                  : {})
+              }
+            }
+          : {}),
         prompt: handoffPrompt,
         ...(input.operationId === undefined ? {} : { operationId: input.operationId })
       });
@@ -1800,6 +1836,7 @@ export class TaskSpaceCoordinator {
         needsMeReason: null,
         ownerRoleId: resolvedRoleId,
         activeChatId: delivered.chatId,
+        activeDispatchId: null,
         worktreePath: nextWorktreePath,
         branch: nextBranch,
         ...(normalizedSubtopic !== undefined ? { subtopic: effectiveSubtopic } : {})

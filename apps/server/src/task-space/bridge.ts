@@ -443,9 +443,17 @@ export function createServerTaskExecutionBridge(
       }
 
       for (const link of links) {
+        const rawDispatchById = link.dispatchId ? dispatchById.get(link.dispatchId) : undefined;
+        const matchedById =
+          rawDispatchById !== undefined &&
+          (!link.chatId || rawDispatchById.workerChatId === link.chatId)
+            ? rawDispatchById
+            : undefined;
         const dispatch =
-          (link.dispatchId ? dispatchById.get(link.dispatchId) : undefined) ??
-          (link.chatId ? dispatchByWorkerChatId.get(link.chatId) : undefined);
+          matchedById ??
+          (link.dispatchId === undefined && link.chatId
+            ? dispatchByWorkerChatId.get(link.chatId)
+            : undefined);
         const resolvedChatId = link.chatId ?? dispatch?.workerChatId ?? '';
         const summary = resolvedChatId !== '' ? chatById.get(resolvedChatId) : undefined;
         const exists = summary !== undefined;
@@ -465,12 +473,11 @@ export function createServerTaskExecutionBridge(
             questionId: dispatch.pendingQuestionId,
             prompt: dispatch.pendingQuestion
           };
-        } else if (
-          dispatch?.status === 'escalated' ||
-          (summary?.queuePaused === true && summary.currentExecutionId === undefined)
-        ) {
+        } else if (summary?.currentExecutionId !== undefined) {
+          runState = 'running';
+        } else if (dispatch?.status === 'escalated' || summary?.queuePaused === true) {
           runState = 'paused_error';
-        } else if (summary?.currentExecutionId !== undefined || dispatch?.status === 'running') {
+        } else if (dispatch?.status === 'running') {
           runState = 'running';
         } else if (summary?.currentInputId !== undefined) {
           runState = 'queued';
@@ -500,7 +507,7 @@ export function createServerTaskExecutionBridge(
         if (link.chatId) {
           result.set(link.chatId, pulse);
         }
-        if (link.dispatchId) {
+        if (link.dispatchId && (matchedById !== undefined || !link.chatId)) {
           result.set(link.dispatchId, pulse);
         }
       }
@@ -678,6 +685,15 @@ export function createServerTaskExecutionBridge(
               ? {}
               : { parentChatId: input.createIfMissing.parentChatId })
           });
+          if (
+            input.createIfMissing.orchestrationDepth !== undefined &&
+            input.createIfMissing.orchestrationDepth > 0
+          ) {
+            dispatchCoordinator.recordChatDepth(
+              created.chatId,
+              input.createIfMissing.orchestrationDepth
+            );
+          }
           targetChatId = created.chatId;
         }
 
@@ -821,8 +837,23 @@ export function createServerTaskExecutionBridge(
         );
       }
       try {
+        const callerDepth = input.caller?.orchestrationDepth ?? 0;
+        const worktreeCaller =
+          input.caller?.mode === 'agent_session' && input.caller.chatId !== undefined
+            ? {
+                mode: 'agent_session' as const,
+                chatId: input.caller.chatId,
+                ...(input.caller.roleId === undefined ? {} : { roleId: input.caller.roleId }),
+                ...(input.caller.workspaceDirectory != null
+                  ? { workspaceDirectory: input.caller.workspaceDirectory }
+                  : {}),
+                orchestrationDepth: callerDepth,
+                issuedAt: Date.now()
+              }
+            : { mode: 'local_owner' as const, orchestrationDepth: 0 as const };
+
         const created = await deps.worktreeManager.createWorktree({
-          caller: { mode: 'local_owner', orchestrationDepth: 0 },
+          caller: worktreeCaller,
           repo: input.repoDir,
           name: input.slug,
           ...(input.branch === undefined ? {} : { branch: input.branch }),
