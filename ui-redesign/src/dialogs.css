@@ -41,6 +41,8 @@
 .spotlight .modal{width:min(600px,94vw);max-height:80dvh}
 .spotlight .modal>.form{padding:0;gap:0}
 .commandSearch{border-bottom:1px solid var(--edge);padding:9px 15px;gap:5px;color:var(--sub)}
+.commandSearch input{flex:1;min-width:0;width:auto}
+.commandSearch button,.commandSearch kbd{flex:none;white-space:nowrap}
 .commandSearch input,.commandSearch input:focus{border:none;background:none;box-shadow:none;outline:none;font-size:16px;color:var(--ink)}
 .commandSearch kbd,.usagePop kbd{font:11px Menlo,monospace;padding:2px 5px;border:1px solid var(--edge);border-radius:4px}
 .commands{padding:6px 8px 10px;max-height:56dvh}
