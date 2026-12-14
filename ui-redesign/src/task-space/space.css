@@ -1,7 +1,7 @@
 .chatHost:not([hidden]){display:contents}
 .chatHost[hidden]{display:none}
 .crumb .shareBtn{white-space:nowrap;flex:none}
-.projectNav{margin:2px 0 4px 14px;color:var(--sub);width:calc(100% - 14px);padding:6px 9px}
+.projectNav{margin:2px 0 4px 14px;color:var(--sub);width:calc(100% - 14px);padding:6px var(--row-end) 6px 9px}
 .projectNav small,.cat{border-radius:5px;background:var(--hover);padding:1px 5px;font-size:11px}
 .projectNav svg,.taskRow small svg{width:14px;height:14px}
 .projectNav[aria-pressed=true],.cat.feature,.in_progress>.line>svg,.running,.projectNav small:has(svg){background:var(--wash);color:var(--accent,#465bb3)}
@@ -19,8 +19,8 @@
 .toolsBody hr{margin:10px 0}
 .manager,.writeBoard{padding:10px 12px;background:var(--soft);color:var(--sub)}
 .lanes{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:17px}
-.lane>.line{padding:0 2px 12px;border-bottom:1px solid var(--edge);gap:7px}
-.lane>.line>svg{color:var(--sub);width:15px}
+.lane>.line{height:38px;padding:0 2px 8px;align-items:center;border-bottom:1px solid var(--edge);gap:7px}
+.lane>.line>svg{color:var(--sub);width:15px;height:15px}
 .in_progress>.line>svg{border-radius:100%;color:var(--accent,#465bb3)}
 .done>.line>svg{color:var(--ok)}
 .addFirst,.noTask{width:100%;padding:16px 3px;color:var(--sub)}
@@ -72,7 +72,6 @@
  .boardScroll{padding:14px 16px}
  .spaceHead{padding:0 12px 0 45px}
  .spaceHead button[aria-label="展开侧栏"]{display:none}
- .shareBtn span{display:none}
  .sheet .tabs button{padding:8px 5px}
 }
 @media(prefers-reduced-motion:reduce){.modal.sheet{animation:none}}

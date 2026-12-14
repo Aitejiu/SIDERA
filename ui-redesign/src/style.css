@@ -249,10 +249,10 @@ label :is(input,textarea,button) {
   height: 30px;
   margin-bottom: 12px;
 }
-.app:has(.drawer) .side {
-  max-width: 23vw;
-}
 @media(min-width:1101px) {
+  .app:has(.drawer:not(.immersive)) .side {
+    max-width: clamp(244px, 24vw, 320px);
+  }
   .app:has(.drawer) .drawer {
     max-width: calc(100vw - 720px);
   }
@@ -347,6 +347,7 @@ nav hr {
 }
 .group>.line:first-child>button svg:first-child,.sub>.line:first-child>button svg:first-child {
   width: 13px;
+  height: 13px;
   color: var(--sub);
 }
 .sub {
@@ -386,20 +387,11 @@ nav hr {
   gap: 3px;
   color: var(--ok);
   background: color-mix(in srgb,var(--ok) 9%,transparent);
-  min-height: 21px;
-  padding: 2px 5px;
-  border-radius: 10px;
+  min-width: 42px;
 }
 .progress svg {
   width: 12px;
-}
-.chatrow .anchor:last-child {
-  width: 0;
-  overflow: hidden;
-}
-.chatrow:is(:hover,:focus-within) .anchor:last-child {
-  width: 23px;
-  flex: none;
+  height: 12px;
 }
 .rowmore {
   padding: 3px;
@@ -466,6 +458,7 @@ nav hr {
 }
 .objects svg {
   width: 13px;
+  height: 13px;
 }
 .objects [data-active=true] {
   background: var(--panel);
@@ -481,6 +474,7 @@ nav hr {
 }
 .context svg {
   width: 15px;
+  height: 15px;
 }
 .tools {
   width: 42px;
@@ -593,6 +587,7 @@ pre {
 }
 .inline svg {
   width: 13px;
+  height: 13px;
   margin-right: 3px;
 }
 .meta {
@@ -1171,16 +1166,6 @@ progress {
   }
   .toolbar .send {
     margin-left: auto;
-  }
-  .toolbar>.anchor:has([aria-label="切换智能体"]) button:after {
-    content: "智能体";
-    font-size: 11px;
-  }
-  .toolbar>.anchor:has([aria-label="切换智能体"]) {
-    margin-right: calc(100% - 238px);
-  }
-  .toolbar>.anchor:has([aria-label="选择模型"]) {
-    max-width: 38%;
   }
   .foot {
     padding-bottom: 10px;

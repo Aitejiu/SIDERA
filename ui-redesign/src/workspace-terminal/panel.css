@@ -11,6 +11,7 @@
 .ptyTab{height:37px;flex:none;gap:0;padding-right:5px;border-bottom:2px solid transparent}
 .ptyTab .icon{width:20px;height:20px;padding:3px}
 .ptyTab .icon svg,.ptyNative svg{width:14px;height:14px}
+.ptyTab button[aria-selected=true]{background:none}
 .ptyTab[data-active=true]{color:var(--ink);border-color:var(--accent,#465bb3)}
 .ptyNative{flex:none;gap:0}
 .ptyNative .anchor button{padding-inline:3px}
@@ -18,7 +19,6 @@
 .terminalRef{max-width:min(240px,100%)}
 @container pty (max-width:545px){.ptyNative span:not(.anchor){display:none}.ptyBar{padding:0 6px}}
 @container (max-width:660px){
- .crumb .review span,.crumb .gitTag,.crumb .project,.crumb>svg{display:none}
  .workspace .crumb{gap:2px}
  .crumb button{padding-inline:6px}
 }

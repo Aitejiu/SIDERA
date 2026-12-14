@@ -64,7 +64,7 @@
 .related *+b{margin-top:15px;border-top:1px solid var(--edge);padding-top:20px}
 .related button,.related small{padding:8px 6px;color:var(--sub)}
 .related button:hover{color:var(--ink)}
-.related svg{width:15px}
+.related svg{width:15px;height:15px}
 .identity .avatar{width:42px;height:42px;font-size:21px}
 .identity{align-items:flex-end}
 .identity button{padding:0}

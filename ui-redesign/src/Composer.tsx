@@ -236,6 +236,7 @@ export function Composer({
       }} />
  <input hidden type="file" ref={upload} accept="image/png" onChange={e => F(e.target.files?.[0])} />
  <div className="toolbar line">
+ <div className="composeTools">
  <Pop {...props('+')} button={<button aria-label="添加附件或引用" title="添加内容"><Plus/></button>}>{close=><>
  <button onClick={()=>{close();upload.current?.click()}}><Paperclip/>上传附件</button>
  <button onClick={()=>{query('');P('ref')}}><FilePlus/>添加工作区文件</button>
@@ -261,6 +262,8 @@ export function Composer({
             R(r);
             S({});
           })} />}</Pop>
+ </div>
+ <div className="composeSettings">
  <Pop {...props('model')} width={345} button={<button aria-label="选择模型" title={model?.modelId}><span className="cut">{model?.modelId || '默认模型'}{variant ? ' · ' + variant : ''}</span><ChevronDown /></button>}>{() => <ModelList {...{
             models,
             selected,
@@ -277,7 +280,7 @@ export function Composer({
           });
           reload();
         })} />}
- <Icon i={ArrowUp} className="primary send" label={running ? '排队发送' : '发送'} disabled={busy || (!draft.trim()&&!quotes.length&&!card) || !rid || (shell&&(attach.length>0||quotes.length>0))} doIt={() => run(send)} /></div>
+ <Icon i={ArrowUp} className="primary send" label={running ? '排队发送' : '发送'} disabled={busy || (!draft.trim()&&!quotes.length&&!card) || !rid || (shell&&(attach.length>0||quotes.length>0))} doIt={() => run(send)} /></div></div>
  </div>
  {!k&&<div className="ideas">{[[Layers,'梳理项目架构'],[GitCompare,'审查近期改动'],[Bug,'定位测试失败'],[ListTodo,'制定实施计划']].map(([I,s]:any)=><button key={s} onClick={()=>insert(s)}><I/>{s}</button>)}</div>}
  </div>;

@@ -41,7 +41,7 @@
 .eventRound span,.eventRound small{color:var(--sub)}
 .eventRound small{font-size:11px;flex:none}
 .eventRound small:last-child{min-width:70px}
-.eventRound svg{width:13px}
+.eventRound svg{width:13px;height:13px}
 .eventRound b{flex:none}
 .inspectEvent{max-width:55%;min-width:280px;position:relative;display:flex;flex-direction:column;border-left:1px solid var(--edge);background:var(--panel)}
 .traceGrip{position:absolute;top:0;bottom:0;left:-4px;width:7px;cursor:col-resize;touch-action:none}
@@ -68,4 +68,3 @@
  .traceBar .anchor:has(.pick){width:91px}
  .traceBar>b{display:none}
 }
-@container (max-width:720px){.crumb .traceToggle span{display:none}}
