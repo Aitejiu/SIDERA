@@ -84,10 +84,22 @@ export function Clip({
     notice('已复制');
   })} />;
 }
+export const pixelAvatars = [
+  ['manager','星盘总督','总管调度'],['marshal','战术统帅','多线指挥'],
+  ['coder','魔导黑客','全栈研发'],['architect','星界大匠','系统架构'],
+  ['reviewer','真理审判','代码审查'],['detective','霓虹侦探','问题排查'],
+  ['qa','炼金核验','测试验证'],['designer','幻彩绘师','界面设计'],
+  ['devops','熔炉锻师','终端运维'],['security','结界圣卫','安全审计'],
+  ['researcher','星典学者','深度调研'],['assistant','魔导执事','日常助手']
+] as const
+
 export function Avatar({
   role
 }: any) {
-  let s = role?.avatar?.split(':');
+  const s = role?.avatar?.split(':');
+  if(s?.length===2&&s[0]==='pixel'&&pixelAvatars.some(([key])=>key===s[1])){
+    return <span className="avatar pixelAvatar"><img src={'/avatars/'+s[1]+'.png'} alt=""/></span>
+  }
   return <span className={'avatar a' + (role?.name?.charCodeAt(0) || 0) % 4}>{s?.[0] === 'emoji' ? s[1] : role?.name?.slice(0, 1) || <Bot />}</span>;
 }
 export function Tabs({

@@ -1,6 +1,6 @@
 import {askConfirm} from './core'
-import {useEffect,useSyncExternalStore} from 'react'
-import {ArrowUp,ArrowUpCircle,CheckCircle2,RefreshCw,Copy,Clock3,LoaderCircle,CircleAlert} from 'lucide-react'
+import {useEffect,useRef,useState,useSyncExternalStore} from 'react'
+import {ArrowUp,ArrowUpCircle,CheckCircle2,RefreshCw,Copy,Clock3,LoaderCircle,CircleAlert,X} from 'lucide-react'
 import {api,clock,run,notice,useApp,runtimeEvents,Row} from './core'
 
 type Job=Row & {jobId:string,runtimeId:string,status:'queued'|'running'|'succeeded'|'failed'}
@@ -12,7 +12,19 @@ let state:State={items:{},jobs:[],pending:[],errors:{},checking:false,failed:fal
 const listeners=new Set<()=>void>()
 const subscribe=(fn:()=>void)=>{listeners.add(fn);return ()=>{listeners.delete(fn)}}
 const snapshot=()=>state
+const completed=new Set<string>()
+const brands=new Map<string,string>()
 function publish(change:Partial<State>){
+ // The first snapshot can contain old successes. Only announce new completions.
+ if(change.jobs){
+  for(const job of change.jobs){
+   if(job.status!=='succeeded'||completed.has(job.jobId))continue
+   completed.add(job.jobId)
+   if(Object.keys(state.items).length){
+    notice((brands.get(job.kind)||job.kind)+' 已更新至 '+(job.currentVersion||job.targetVersion||'最新版本'))
+   }
+  }
+ }
  state={...state,...change}
  listeners.forEach(fn=>fn())
 }
@@ -89,7 +101,10 @@ export function useUpdates(rt:Row[]){
  const {refresh,go}=useApp()
  const {items,checking,failed,jobs,errors}=useSyncExternalStore(subscribe,snapshot)
  const ids=rt.map(x=>x.runtimeId+':'+x.version).join()
- useEffect(()=>observe(refresh),[ids])
+ useEffect(()=>{
+  for(const r of rt)brands.set(r.kind,r.brand.name)
+  observe(refresh)
+ },[ids])
  const item=id=>items[id]
  const targets=rt.filter(({runtimeId:id})=>item(id)?.updateAvailable&&item(id).canOneClickUpdate&&!busy(id))
  const count=targets.length
@@ -117,22 +132,63 @@ function CopyUpgrade({command}){
  })}><Copy/>复制终端升级命令</button>
 }
 const labels={queued:'排队中…',running:'正在更新…',failed:'更新失败',succeeded:'更新完成'}
+const dismissKey='astra:dismissed-update-jobs'
+function dismissed():string[]{
+ return JSON.parse(localStorage.getItem(dismissKey)||'[]')
+}
+function markRead(id:string){
+ const ids=dismissed()
+ if(!ids.includes(id))localStorage.setItem(dismissKey,JSON.stringify([...ids,id]))
+}
 export function Receipts({jobs,id}:{jobs:Job[],id?:string}){
  const {rt}=useApp()
  const shown=jobs.filter(j=>!id||forId(j,id)).sort((a,b)=>Number(active(b))-Number(active(a))||b.queuedAt.localeCompare(a.queuedAt))
- return <div className="updateQueue" aria-live="polite">{shown.map(j=>{
-  const Icon={queued:Clock3,running:LoaderCircle,failed:CircleAlert,succeeded:CheckCircle2}[j.status]
-  const name=rt.find(r=>r.kind===j.kind)?.brand.name||j.kind
-  const end=j.currentVersion||j.targetVersion
-  return <details key={j.jobId} className={j.status}>
-   <summary><Icon/><b>{name}</b> {j.previousVersion}{end&&end!==j.previousVersion?' → '+end:''} · {j.strategyLabel} · {labels[j.status]}
-    {j.preferenceMigrated?' · 首选版本已迁移':''}{j.migratedRuntimeConfigIds.length?' · 已迁移 '+j.migratedRuntimeConfigIds.length+' 个配置':''}
+ return <div className="updateQueue" aria-live="polite">{shown.map(j=>
+  <Receipt key={j.jobId} job={j} name={rt.find(r=>r.kind===j.kind)?.brand.name||j.kind}/>
+ )}</div>
+}
+
+function Receipt({job:j,name}:{job:Job,name:string}){
+ const details=useRef<HTMLDetailsElement>(null)
+ const [hidden,hide]=useState(()=>dismissed().includes(j.jobId))
+ const [expanded,expand]=useState(false)
+ const success=j.status==='succeeded'
+ const id=j.jobId
+ // Mark only successes actually rendered on this page, not background completions.
+ useEffect(()=>{
+  if(dismissed().includes(id)){hide(true);return}
+  if(success)return ()=>markRead(id)
+ },[id,success])
+ useEffect(()=>{
+  if(!success||hidden||expanded)return
+  const timer=window.setTimeout(()=>{
+   if(!details.current?.open){markRead(id);hide(true)}
+  },12000)
+  return ()=>clearTimeout(timer)
+ },[id,success,hidden,expanded])
+ if(hidden&&!active(j))return null
+ const Icon={queued:Clock3,running:LoaderCircle,failed:CircleAlert,succeeded:CheckCircle2}[j.status]
+ const end=j.currentVersion||j.targetVersion
+ const migrated=j.migratedRuntimeConfigIds.length
+ return <div className="updateReceipt">
+  <details className={j.status} ref={details} onToggle={e=>expand(e.currentTarget.open)}>
+   <summary><Icon/><b>{name}</b>{' '}
+    <span className="receiptVersion">{j.previousVersion}{end&&end!==j.previousVersion?' → '+end:''}</span>
+    <span>{j.strategyLabel} · {labels[j.status]}</span>
+    {j.preferenceMigrated&&<span>首选版本已迁移</span>}
+    {migrated>0&&<span>已迁移 {migrated} 个配置</span>}
    </summary>
    {j.errorMessage&&<p role="alert">{j.errorMessage}</p>}
    {j.status==='failed'&&j.displayCommand&&<CopyUpgrade command={j.displayCommand}/>}
    {j.outputSummary?<pre>{strip(j.outputSummary)}</pre>:<small>{j.displayCommand||j.strategyLabel}</small>}
   </details>
- })}</div>
+  {!active(j)&&<button className="icon" aria-label="关闭更新提示" title="关闭更新提示" onClick={e=>{
+   e.preventDefault()
+   e.stopPropagation()
+   markRead(id)
+   hide(true)
+  }}><X/></button>}
+ </div>
 }
 export function Updates({updates,id}){
  const x=updates.item(id),error=updates.errors[id],busy=updates.busy(id)

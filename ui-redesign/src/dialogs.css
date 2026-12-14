@@ -67,7 +67,17 @@
 .usagePop{padding:9px;display:grid;gap:8px}
 .usagePop progress{width:100%;height:6px;accent-color:var(--accent,#465bb3)}
 .usagePop button,.avatarGrid button:last-child{margin-top:5px;justify-content:center;border-top:1px solid var(--edge);border-top-left-radius:0;border-top-right-radius:0;padding-top:10px}
-.avatarGrid{display:grid;grid-template-columns:repeat(4,1fr);gap:4px}
+.avatar.pixelAvatar{overflow:hidden;aspect-ratio:1;background:none}
+.avatar.pixelAvatar img{display:block;width:100%;height:100%;object-fit:cover}
+.avatarLibrary{padding:6px}
+.avatarLibrary>b{display:block;color:var(--sub);font-size:12px;margin:4px 4px 8px}
+.pixelGrid,.avatarGrid{display:grid;gap:4px}
+.pixelGrid{grid-template-columns:repeat(4,1fr);margin-bottom:15px}
+.pixelGrid button{flex-direction:column;justify-content:center;padding:6px 0;border:1px solid transparent;gap:4px;font-size:12px}
+.pixelGrid button[aria-pressed=true]{border-color:var(--accent,#465bb3);background:var(--wash)}
+.pixelGrid .avatar{width:44px;height:44px}
+.avatarGrid{grid-template-columns:repeat(8,1fr)}
+@media(max-width:320px){.avatarGrid{grid-template-columns:repeat(4,1fr)}}
 .avatarGrid button{justify-content:center}
 .avatarGrid button:not(:last-child){font-size:19px;min-height:40px}
 .avatarGrid button:last-child{grid-column:1/-1}

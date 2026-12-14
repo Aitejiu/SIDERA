@@ -151,9 +151,14 @@
 .runtimeAll svg{color:var(--accent,#465bb3)}
 .runtimePage [role=alert],.updateQueue .failed svg{color:var(--bad)}
 .updateQueue:not(:empty){margin:12px 0;color:var(--sub);font-size:12px}
-.updateQueue details{padding:7px 0;border-bottom:1px solid var(--edge)}
-.updateQueue summary{cursor:pointer}
-.updateQueue svg{margin:0 7px;vertical-align:middle;color:var(--accent,#465bb3)}
+.updateReceipt{display:flex;align-items:flex-start;border-bottom:1px solid var(--edge);padding:5px 0;gap:8px}
+.updateReceipt details{flex:1}
+.updateQueue summary{cursor:pointer;display:flex;align-items:center;flex-wrap:wrap;gap:3px 10px;min-height:30px;padding:4px 0}
+.updateQueue summary b{color:var(--ink)}
+.updateQueue summary svg{color:var(--accent,#465bb3)}
+.receiptVersion{font-variant-numeric:tabular-nums;color:var(--ink)}
+.updateReceipt>.icon{color:var(--sub)}
+.updateReceipt>.icon:hover{color:var(--ink)}
 .updateQueue .succeeded svg{color:var(--ok)}
 .updateQueue pre{max-height:210px;overflow:auto;white-space:pre-wrap;background:var(--soft);padding:12px}
 .usageControls{margin:21px 0 13px;gap:15px}

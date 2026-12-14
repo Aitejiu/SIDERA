@@ -1,4 +1,4 @@
-import {askConfirm,ModalFoot,Alert} from './core'
+import {pixelAvatars,askConfirm,ModalFoot,Alert} from './core'
 import {contextMenu} from './ContextMenu'
 import {Shelf} from './Navigation'
 import { useState, useEffect } from 'react';
@@ -217,7 +217,16 @@ export function Editor({
       A(0);
     }} />
  {!tab && <>
- <div className="identity line"><Pop width={224} button={<button title="选择头像" aria-label="选择头像"><Avatar role={x}/></button>}>{done=><div className="avatarGrid">{['⚡','🧠','💡','🧩','🔧','📝','🔍','💻'].map(e=><button key={e} onClick={()=>{patch({avatar:'emoji:'+e+':blue'});done()}}>{e}</button>)}<button onClick={()=>{patch({avatar:item?null:undefined});done()}}>恢复默认</button></div>}</Pop>
+ <div className="identity line"><Pop width={328} button={<button title="选择头像" aria-label="选择头像"><Avatar role={x}/></button>}>{done=><div className="avatarLibrary">
+ <b>魔法赛博角色库</b>
+ <div className="pixelGrid">{pixelAvatars.map(([key,label,hint])=>{
+   const avatar='pixel:'+key
+   return <button key={key} title={hint} aria-pressed={x.avatar===avatar} onClick={()=>{patch({avatar});done()}}>
+     <Avatar role={{avatar}}/>{label}
+   </button>
+ })}</div>
+ <b>简约符号</b>
+ <div className="avatarGrid">{['⚡','🧠','💡','🧩','🔧','📝','🔍','💻'].map(e=><button key={e} onClick={()=>{patch({avatar:'emoji:'+e+':blue'});done()}}>{e}</button>)}<button onClick={()=>{patch({avatar:item?null:undefined});done()}}>恢复默认</button></div></div>}</Pop>
  <div className="grow">{field('name','名称',{placeholder:'智能体名称'})}</div></div>
  {field('description','职责简介',{multi:true,rows:2})}
  <div className="line sectionLabel"><b className="grow">运行与权限</b><Icon i={RefreshCw} label="重新检查模型" doIt={()=>U(n=>n+1)}/></div>
