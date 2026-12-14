@@ -85,12 +85,12 @@ export function Clip({
   })} />;
 }
 export const pixelAvatars = [
-  ['manager','星盘总督','总管调度'],['marshal','战术统帅','多线指挥'],
-  ['coder','魔导黑客','全栈研发'],['architect','星界大匠','系统架构'],
-  ['reviewer','真理审判','代码审查'],['detective','霓虹侦探','问题排查'],
-  ['qa','炼金核验','测试验证'],['designer','幻彩绘师','界面设计'],
-  ['devops','熔炉锻师','终端运维'],['security','结界圣卫','安全审计'],
-  ['researcher','星典学者','深度调研'],['assistant','魔导执事','日常助手']
+  ['manager','项目总管','统筹与任务分发'],['marshal','调度指挥','多线协调推进'],
+  ['coder','全栈开发','功能编码实现'],['architect','系统架构','技术方案设计'],
+  ['reviewer','代码审查','质量与边界把关'],['detective','Bug 排查','故障定位修复'],
+  ['qa','测试验证','用例与验收测试'],['designer','UI 设计','界面与交互体验'],
+  ['devops','终端运维','构建部署与环境'],['security','安全审计','权限与风险检查'],
+  ['researcher','技术调研','资料检索与分析'],['assistant','日常助手','通用问答与杂务']
 ] as const
 
 export function Avatar({
