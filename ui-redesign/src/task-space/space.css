@@ -70,8 +70,52 @@
 }
 @media(max-width:820px){
  .boardScroll{padding:14px 16px}
- .spaceHead{padding:0 12px 0 45px}
+ .spaceHead{padding:0 12px 0 45px;gap:6px}
  .spaceHead button[aria-label="展开侧栏"]{display:none}
+ .spaceHead .branchTag{display:none}
+ .spaceHead .isolationBadge{max-width:40%;font-size:11px;padding:2px 6px}
+ .spaceHead .managerJump span{display:none}
  .sheet .tabs button{padding:8px 5px}
 }
 @media(prefers-reduced-motion:reduce){.modal.sheet{animation:none}}
+
+.rolePresetBar{display:flex;flex-direction:column;gap:7px;padding:10px 12px;border-radius:8px;background:var(--soft);border:1px solid var(--edge)}
+.rolePresetList{display:flex;flex-wrap:wrap;gap:6px}
+.rolePresetBtn{padding:4px 10px 4px 6px;min-height:32px;border:1px solid var(--edge);background:var(--panel);border-radius:999px;font-size:12px;transition:background .13s,border-color .13s,color .13s}
+.rolePresetBtn .avatar{width:20px;height:20px;font-size:11px}
+.rolePresetBtn[aria-pressed=true]{border-color:var(--accent);background:var(--wash);color:var(--accent)}
+
+.isolationBadge{display:inline-flex;align-items:center;gap:5px;padding:3px 9px;border-radius:999px;font-size:11px;font-weight:550;white-space:nowrap;flex-shrink:1;background:color-mix(in srgb,#ca8624 14%,var(--paper));color:color-mix(in srgb,#b56d12 75%,var(--ink));border:1px solid color-mix(in srgb,#ca8624 32%,var(--edge))}
+.isolationBadge svg{width:13px;height:13px}
+.managerJump{padding:4px 10px;min-height:30px;font-size:12px;border:1px solid var(--edge);background:var(--panel);white-space:nowrap;flex-shrink:0}
+.managerJump small,.managerJumpInline small{padding:1px 6px;border-radius:999px;background:var(--soft);font-size:11px}
+.managerJumpInline{width:100%;padding:8px 10px;border:1px solid var(--edge);background:var(--panel);font-size:12px}
+
+.rosterList{display:flex;flex-direction:column;gap:6px}
+.rosterRow{padding:6px 9px;border-radius:6px;background:var(--soft);font-size:12px}
+.rosterLabel{width:58px;flex:none}
+.linkBtn{padding:2px 7px;min-height:24px;font-size:12px;color:var(--accent)}
+
+.conventionsCard{padding:10px 12px;border-radius:8px;background:var(--soft);border:1px solid var(--edge);gap:8px}
+.docCapsules{display:flex;flex-direction:column;gap:6px}
+.docPill{padding:3px 8px;min-height:26px;font-size:11px;border-radius:999px;border:1px solid var(--edge);background:var(--panel);transition:background .13s,border-color .13s,color .13s}
+.docPill svg{width:12px;height:12px}
+.docPill[aria-pressed=true]{border-color:var(--accent);background:var(--wash);color:var(--accent)}
+
+.cardChips,.cardMeta{gap:5px}
+.chip{display:inline-flex;align-items:center;gap:4px;border-radius:5px;padding:1px 6px;font-size:11px;background:var(--soft);color:var(--sub);max-width:100%}
+.chip svg{width:11px;height:11px}
+.subtopicChip{background:var(--wash);color:var(--accent)}
+.isolationChip{background:color-mix(in srgb,#ca8624 14%,var(--paper));color:color-mix(in srgb,#b56d12 75%,var(--ink))}
+.mutedChip{opacity:.72}
+.verifyPassed,.depReady{background:color-mix(in srgb,var(--ok) 13%,var(--paper));color:var(--ok)}
+.verifyFailed{background:color-mix(in srgb,var(--bad) 13%,var(--paper));color:var(--bad)}
+.depBlocked{background:color-mix(in srgb,#ca8624 12%,var(--paper));color:color-mix(in srgb,#b56d12 72%,var(--ink))}
+.commitChip{display:inline-flex;align-items:center;gap:3px;padding:1px 6px;border-radius:5px;background:var(--soft);color:var(--sub);font:11px/1.4 Menlo,monospace}
+.commitChip svg{width:11px;height:11px}
+
+.depSection{gap:6px}
+.depChecklist{max-height:140px;border:1px solid var(--edge);border-radius:7px;background:var(--panel);padding:4px 6px}
+.depOption{padding:5px 4px;cursor:pointer;font-size:12px}
+.depOption+.depOption{border-top:1px solid var(--edge)}
+.isolationHint{color:color-mix(in srgb,#b56d12 75%,var(--ink))}

@@ -208,12 +208,19 @@ export function buildWorkerPreamble(input: {
   readonly worktreePath: string;
   readonly branch: string | null;
   readonly spec: string;
+  readonly task?: {
+    readonly taskId: string;
+    readonly title: string;
+    readonly goalSummary?: string;
+  };
+  readonly projectConventionsMarkdown?: string | null;
 }): string {
   const branchText = input.branch ?? 'detached';
-  return [
+  const lines: string[] = [
     '[SIDERA Supervised Subtask Dispatch]',
     `- Dispatch ID: ${input.dispatchId}`,
     `- Title: ${input.title}`,
+    ...(input.task === undefined ? [] : [`- Task ID: ${input.task.taskId}`, `- Task Title: ${input.task.title}`]),
     ...(input.topic === undefined ? [] : [`- Topic: ${input.topic}`]),
     ...(input.subtopic === undefined ? [] : [`- Subtopic: ${input.subtopic}`]),
     `- Workspace: ${input.worktreePath} (branch: ${branchText})`,
@@ -226,13 +233,22 @@ export function buildWorkerPreamble(input: {
     '   and then end your turn immediately.',
     '3. If you hit a genuine blocker or need a decision from the coordinator, run:',
     '   "$SIDERA_CLI" dispatch ask --question "<specific question & options>" --json',
-    '   and then end your turn immediately (do NOT poll or sleep; the coordinator\'s reply will wake your session automatically).',
-    '',
-    '---',
-    '## Task Specification',
-    '',
-    input.spec
-  ].join('\n');
+    '   and then end your turn immediately (do NOT poll or sleep; the coordinator\'s reply will wake your session automatically).'
+  ];
+
+  if (
+    typeof input.projectConventionsMarkdown === 'string' &&
+    input.projectConventionsMarkdown.trim() !== ''
+  ) {
+    lines.push('', '## Project Collaboration Conventions', '', input.projectConventionsMarkdown.trim());
+  }
+
+  if (input.task?.goalSummary !== undefined && input.task.goalSummary.trim() !== '') {
+    lines.push('', '## Linked Task Goal', '', input.task.goalSummary.trim());
+  }
+
+  lines.push('', '---', '## Task Specification', '', input.spec);
+  return lines.join('\n');
 }
 
 function resolveUncanonicalizedWorktreeBase(
@@ -364,6 +380,11 @@ function resolveSafeReportFile(worktreePath: string, rawReportFile: string): str
   return canonicalPath;
 }
 
+export interface DispatchLifecycleEvent {
+  readonly kind: 'done' | 'ask' | 'reply' | 'escalated' | 'stopped';
+  readonly dispatch: DispatchRecord;
+}
+
 export interface DispatchCoordinatorOptions {
   readonly db: Database.Database;
   readonly chat: ChatModule;
@@ -373,6 +394,8 @@ export interface DispatchCoordinatorOptions {
   readonly maxCoalesceWindowMs?: number;
   readonly now?: () => number;
   readonly isWorktreeRemovalInProgress?: (directory: string | undefined) => boolean;
+  readonly resolveProjectConventions?: (worktreePath: string) => Promise<string | null>;
+  readonly onDispatchEvent?: (event: DispatchLifecycleEvent) => void | Promise<void>;
 }
 
 interface WorkerEvaluationState {
@@ -406,6 +429,8 @@ export class DispatchCoordinator {
   readonly #parentStates = new Map<string, ParentCoalesceState>();
   readonly #dispatchLocks = new Map<string, Promise<void>>();
   #isWorktreeRemovalInProgress?: (directory: string | undefined) => boolean;
+  #resolveProjectConventions?: (worktreePath: string) => Promise<string | null>;
+  #onDispatchEvent?: (event: DispatchLifecycleEvent) => void | Promise<void>;
   #closed = false;
 
   constructor(options: DispatchCoordinatorOptions) {
@@ -420,10 +445,32 @@ export class DispatchCoordinator {
     );
     this.#now = options.now ?? Date.now;
     this.#isWorktreeRemovalInProgress = options.isWorktreeRemovalInProgress;
+    this.#resolveProjectConventions = options.resolveProjectConventions;
+    this.#onDispatchEvent = options.onDispatchEvent;
   }
 
   setWorktreeRemovalGuard(guard: (directory: string | undefined) => boolean): void {
     this.#isWorktreeRemovalInProgress = guard;
+  }
+
+  setTaskSpaceHooks(hooks: {
+    readonly resolveProjectConventions?: (worktreePath: string) => Promise<string | null>;
+    readonly onDispatchEvent?: (event: DispatchLifecycleEvent) => void | Promise<void>;
+  }): void {
+    this.#resolveProjectConventions = hooks.resolveProjectConventions;
+    this.#onDispatchEvent = hooks.onDispatchEvent;
+  }
+
+  async #emitDispatchEvent(
+    kind: DispatchLifecycleEvent['kind'],
+    dispatch: DispatchRecord
+  ): Promise<void> {
+    if (this.#closed || this.#onDispatchEvent === undefined) return;
+    try {
+      await this.#onDispatchEvent({ kind, dispatch });
+    } catch {
+      // Never allow external observer errors to disrupt dispatch lifecycle.
+    }
   }
 
   #assertWorktreeNotRemoving(worktreePath: string | undefined, chatDirectory?: string): void {
@@ -571,6 +618,12 @@ export class DispatchCoordinator {
     readonly worktreePath: string;
     readonly branch: string | null;
     readonly managedWorktree: boolean;
+    readonly task?: {
+      readonly taskId: string;
+      readonly title: string;
+      readonly goalSummary?: string;
+    };
+    readonly projectConventionsMarkdown?: string | null;
     readonly operationId?: string;
   }): Promise<DispatchRecord> {
     const dispatchId =
@@ -585,6 +638,13 @@ export class DispatchCoordinator {
     const initialEvents: readonly DispatchEventEntry[] = [
       { kind: 'started', at: nowIso, inputId: activeInputId }
     ];
+
+    let conventionsMarkdown = input.projectConventionsMarkdown;
+    if (conventionsMarkdown === undefined && this.#resolveProjectConventions !== undefined) {
+      conventionsMarkdown = await this.#resolveProjectConventions(input.worktreePath).catch(
+        () => null
+      );
+    }
 
     this.#db.transaction(() => {
       this.#db
@@ -624,7 +684,11 @@ export class DispatchCoordinator {
       ...(input.subtopic === undefined ? {} : { subtopic: input.subtopic }),
       worktreePath: input.worktreePath,
       branch: input.branch,
-      spec: input.spec
+      spec: input.spec,
+      ...(input.task === undefined ? {} : { task: input.task }),
+      ...(conventionsMarkdown === undefined
+        ? {}
+        : { projectConventionsMarkdown: conventionsMarkdown })
     });
 
     try {
@@ -719,7 +783,9 @@ export class DispatchCoordinator {
       this.#detachWorkerWatcher(dispatch.workerChatId);
       this.#scheduleParentWakeup(dispatch.parentChatId);
       this.#uiEvents.publish({ type: 'chats.changed', chatId: dispatch.workerChatId, reason: 'dispatch_done' });
-      return this.getDispatch(dispatch.dispatchId)!;
+      const updated = this.getDispatch(dispatch.dispatchId)!;
+      await this.#emitDispatchEvent('done', updated);
+      return updated;
     });
   }
 
@@ -781,8 +847,10 @@ export class DispatchCoordinator {
       this.#detachWorkerWatcher(dispatch.workerChatId);
       this.#scheduleParentWakeup(dispatch.parentChatId);
       this.#uiEvents.publish({ type: 'chats.changed', chatId: dispatch.workerChatId, reason: 'dispatch_ask' });
+      const updated = this.getDispatch(dispatch.dispatchId)!;
+      await this.#emitDispatchEvent('ask', updated);
       return {
-        dispatch: this.getDispatch(dispatch.dispatchId)!,
+        dispatch: updated,
         questionId
       };
     });
@@ -971,9 +1039,11 @@ export class DispatchCoordinator {
 
       this.#uiEvents.publish({ type: 'chats.changed', chatId: dispatch.workerChatId, reason: 'dispatch_replied' });
       this.#uiEvents.publish({ type: 'chats.changed', chatId: dispatch.parentChatId, reason: 'dispatch_replied' });
+      const updated = this.getDispatch(dispatch.dispatchId)!;
+      await this.#emitDispatchEvent('reply', updated);
 
       return {
-        dispatch: this.getDispatch(dispatch.dispatchId)!,
+        dispatch: updated,
         questionId,
         inputId: replyInputId
       };
@@ -1193,8 +1263,10 @@ export class DispatchCoordinator {
 
       this.#uiEvents.publish({ type: 'chats.changed', chatId: dispatch.workerChatId, reason: 'dispatch_stopped' });
       this.#uiEvents.publish({ type: 'chats.changed', chatId: dispatch.parentChatId, reason: 'dispatch_stopped' });
+      const updated = this.getDispatch(dispatch.dispatchId)!;
+      await this.#emitDispatchEvent('stopped', updated);
       return {
-        dispatch: this.getDispatch(dispatch.dispatchId)!,
+        dispatch: updated,
         stopReceipt
       };
     });
@@ -1613,6 +1685,10 @@ export class DispatchCoordinator {
             chatId: workerChatId,
             reason: 'dispatch_escalated'
           });
+          const escalated = this.getDispatch(latestAgain.dispatchId);
+          if (escalated !== undefined) {
+            await this.#emitDispatchEvent('escalated', escalated);
+          }
         }
         return;
       } while (state.rerun && !this.#closed);

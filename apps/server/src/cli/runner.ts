@@ -281,17 +281,43 @@ function resolveTaskProjectParam(
   return connectionMode === 'local_owner' ? cwd : undefined;
 }
 
+function parseCommaSeparatedList(raw: string): readonly string[] {
+  const trimmed = raw.trim();
+  if (trimmed === '' || trimmed === 'null') return [];
+  return trimmed
+    .split(/[,\n]/)
+    .map((item) => item.trim())
+    .filter(Boolean);
+}
+
+function parseCommandList(raw: string): readonly string[] {
+  const trimmed = raw.trim();
+  if (trimmed === '' || trimmed === 'null') return [];
+  return trimmed
+    .split(/\r?\n|;;/)
+    .map((item) => item.trim())
+    .filter(Boolean);
+}
+
 function formatTaskLine(task: Record<string, unknown>): string {
   const id = String(task.taskId ?? '');
   const eff = String(task.effectiveStatus ?? task.status ?? '');
   const cat = String(task.category ?? '');
   const title = String(task.title ?? '');
+  const subtopic = typeof task.subtopic === 'string' && task.subtopic ? ` {${task.subtopic}}` : '';
   const branch = typeof task.branch === 'string' && task.branch ? ` [${task.branch}]` : '';
+  const commit = typeof task.commitSha === 'string' && task.commitSha ? ` @${task.commitSha.slice(0, 8)}` : '';
+  const verify =
+    task.verificationStatus === 'passed'
+      ? ' [verified]'
+      : task.verificationStatus === 'failed'
+        ? ' [verify:failed]'
+        : '';
   const reason =
     eff === 'needs_me' && typeof task.effectiveNeedsMeReason === 'string'
       ? ` (${task.effectiveNeedsMeReason})`
       : '';
-  return `- ${id} [${eff}${reason}] (${cat}) ${title}${branch}`;
+  return `- ${id} [${eff}${reason}] (${cat}) ${title}${subtopic}${branch}${commit}${verify}`;
 }
 
 function printSuccess(
@@ -1466,6 +1492,9 @@ export async function runSideraCli(
         const operationId = resolveOptionalUuidFlag(flags['--retry-operation'], '--retry-operation');
         data = await client.request('POST', '/api/cli/dispatches', {
           title,
+          ...(typeof flags['--task'] === 'string' && flags['--task'].trim() !== ''
+            ? { taskId: flags['--task'].trim() }
+            : {}),
           ...(typeof flags['--topic'] === 'string' && flags['--topic'].trim() !== ''
             ? { topic: flags['--topic'].trim() }
             : {}),
@@ -1772,6 +1801,10 @@ export async function runSideraCli(
           '--dispatch-to-manager'
         );
         const operationId = resolveOptionalUuidFlag(flags['--retry-operation'], '--retry-operation');
+        const dependsOnTaskIds =
+          typeof flags['--depends-on'] === 'string'
+            ? parseCommaSeparatedList(flags['--depends-on'])
+            : undefined;
         const created = await client.request<Record<string, unknown>>('POST', '/api/task-space/tasks', {
           title,
           ...(project === undefined ? {} : { project }),
@@ -1779,6 +1812,15 @@ export async function runSideraCli(
           ...(typeof flags['--status'] === 'string' ? { status: flags['--status'].trim() } : {}),
           ...(typeof flags['--needs-me'] === 'string'
             ? { needsMeReason: flags['--needs-me'].trim() }
+            : {}),
+          ...(typeof flags['--subtopic'] === 'string' ? { subtopic: flags['--subtopic'].trim() } : {}),
+          ...(dependsOnTaskIds === undefined ? {} : { dependsOnTaskIds }),
+          ...(typeof flags['--commit'] === 'string' ? { commitSha: flags['--commit'].trim() } : {}),
+          ...(typeof flags['--verification'] === 'string'
+            ? { verificationStatus: flags['--verification'].trim() }
+            : {}),
+          ...(typeof flags['--verification-summary'] === 'string'
+            ? { verificationSummary: flags['--verification-summary'] }
             : {}),
           ...(goalSummary === undefined ? {} : { goalSummary }),
           ...(typeof flags['--progress'] === 'string' ? { progressSummary: flags['--progress'] } : {}),
@@ -1851,6 +1893,23 @@ export async function runSideraCli(
           const val = flags['--worktree'].trim();
           payload.worktreePath = val === 'null' ? null : resolveAbsPath(val, cwd);
         }
+        if (typeof flags['--subtopic'] === 'string') {
+          const val = flags['--subtopic'].trim();
+          payload.subtopic = val === 'null' ? null : val;
+        }
+        if (typeof flags['--depends-on'] === 'string') {
+          payload.dependsOnTaskIds = parseCommaSeparatedList(flags['--depends-on']);
+        }
+        if (typeof flags['--commit'] === 'string') {
+          const val = flags['--commit'].trim();
+          payload.commitSha = val === 'null' ? null : val;
+        }
+        if (typeof flags['--verification'] === 'string') {
+          payload.verificationStatus = flags['--verification'].trim();
+        }
+        if (typeof flags['--verification-summary'] === 'string') {
+          payload.verificationSummary = flags['--verification-summary'];
+        }
         if (flags['--archive'] === true) payload.archived = true;
         if (flags['--unarchive'] === true) payload.archived = false;
 
@@ -1862,6 +1921,127 @@ export async function runSideraCli(
         );
         data = updated;
         humanOutput = () => `Updated ${formatTaskLine(updated)}`;
+        break;
+      }
+      case 'task conventions': {
+        const project = resolveTaskProjectParam(flags, connection.mode, cwd);
+        const hasConventionWrites =
+          flags['--branch-policy'] !== undefined ||
+          flags['--base-branch'] !== undefined ||
+          flags['--branch-prefix'] !== undefined ||
+          flags['--docs'] !== undefined ||
+          flags['--protected'] !== undefined ||
+          flags['--verify-cmd'] !== undefined ||
+          flags['--review-policy'] !== undefined;
+        const hasRosterWrites =
+          flags['--executor-role'] !== undefined ||
+          flags['--designer-role'] !== undefined ||
+          flags['--reviewer-role'] !== undefined ||
+          flags['--verifier-role'] !== undefined;
+        const hasManagerWrite = flags['--manager-role'] !== undefined;
+
+        if (!hasConventionWrites && !hasRosterWrites && !hasManagerWrite) {
+          const qs = project === undefined ? '' : `?project=${encodeURIComponent(project)}`;
+          const board = await client.request<Record<string, unknown>>(
+            'GET',
+            `/api/task-space/board${qs}`
+          );
+          const space = (board.space ?? {}) as Record<string, unknown>;
+          data = {
+            projectKey: space.projectKey,
+            displayName: space.displayName,
+            conventions: space.conventions,
+            roster: space.roster,
+            resolvedRoster: board.resolvedRoster,
+            detectedDocPaths: board.detectedDocPaths ?? [],
+            managerRoleId: space.managerRoleId ?? null,
+            managerChatId: space.managerChatId ?? null,
+            revision: space.revision ?? 0
+          };
+          humanOutput = () => {
+            const conv = (space.conventions ?? {}) as Record<string, unknown>;
+            const lines = [
+              `Project Conventions: ${String(space.displayName ?? '')} (${String(space.projectKey ?? '')})`,
+              `Branch Policy: ${String(conv.branchPolicy ?? 'verify_then_merge')} (base=${String(conv.baseBranch || 'default')}, prefix=${String(conv.branchPrefix || 'feat/')})`,
+              `Review Policy: ${String(conv.reviewPolicy ?? 'none')}`
+            ];
+            if (Array.isArray(conv.docPaths) && conv.docPaths.length > 0) {
+              lines.push(`Docs: ${(conv.docPaths as string[]).join(', ')}`);
+            }
+            if (Array.isArray(conv.protectedPaths) && conv.protectedPaths.length > 0) {
+              lines.push(`Protected: ${(conv.protectedPaths as string[]).join(', ')}`);
+            }
+            if (Array.isArray(conv.verificationCommands) && conv.verificationCommands.length > 0) {
+              lines.push(`Verify Gates: ${(conv.verificationCommands as string[]).join(' ; ')}`);
+            }
+            return lines.join('\n');
+          };
+          break;
+        }
+
+        const expectedRevision = parseOptionalInt(flags['--expected-revision'], '--expected-revision');
+        const payload: Record<string, unknown> = {
+          ...(project === undefined ? {} : { project }),
+          ...(expectedRevision === undefined ? {} : { expectedRevision })
+        };
+
+        if (hasManagerWrite && typeof flags['--manager-role'] === 'string') {
+          const val = flags['--manager-role'].trim();
+          payload.managerRoleId = val === 'null' || val === '' ? null : val;
+        }
+
+        if (hasConventionWrites) {
+          const conventions: Record<string, unknown> = {};
+          if (typeof flags['--branch-policy'] === 'string') {
+            conventions.branchPolicy = flags['--branch-policy'].trim();
+          }
+          if (typeof flags['--base-branch'] === 'string') {
+            const val = flags['--base-branch'].trim();
+            conventions.baseBranch = val === 'null' ? '' : val;
+          }
+          if (typeof flags['--branch-prefix'] === 'string') {
+            const val = flags['--branch-prefix'].trim();
+            conventions.branchPrefix = val === 'null' ? '' : val;
+          }
+          if (typeof flags['--docs'] === 'string') {
+            conventions.docPaths = parseCommaSeparatedList(flags['--docs']);
+          }
+          if (typeof flags['--protected'] === 'string') {
+            conventions.protectedPaths = parseCommaSeparatedList(flags['--protected']);
+          }
+          if (typeof flags['--verify-cmd'] === 'string') {
+            conventions.verificationCommands = parseCommandList(flags['--verify-cmd']);
+          }
+          if (typeof flags['--review-policy'] === 'string') {
+            conventions.reviewPolicy = flags['--review-policy'].trim();
+          }
+          payload.conventions = conventions;
+        }
+
+        if (hasRosterWrites) {
+          const roster: Record<string, unknown> = {};
+          const setSlot = (flagKey: string, slotKey: string) => {
+            if (typeof flags[flagKey] === 'string') {
+              const val = (flags[flagKey] as string).trim();
+              roster[slotKey] = val === 'null' || val === '' ? null : val;
+            }
+          };
+          setSlot('--executor-role', 'executorRoleId');
+          setSlot('--designer-role', 'designerRoleId');
+          setSlot('--reviewer-role', 'reviewerRoleId');
+          setSlot('--verifier-role', 'verifierRoleId');
+          payload.roster = roster;
+        }
+
+        const updatedSpace = await requestTaskSpacePatch<Record<string, unknown>>(
+          connection,
+          io.fetch ?? fetch,
+          '/api/task-space/board',
+          payload
+        );
+        data = updatedSpace;
+        humanOutput = () =>
+          `Updated conventions & roster for '${String(updatedSpace.displayName ?? '')}' (revision ${String(updatedSpace.revision ?? '')}).`;
         break;
       }
       case 'task blackboard': {
@@ -1946,6 +2126,7 @@ export async function runSideraCli(
           flags['--share-current-chat'],
           '--share-current-chat'
         );
+        const createWorktree = parseOptionalBoolean(flags['--create-worktree'], '--create-worktree');
         const worktreePath =
           typeof flags['--worktree'] === 'string' && flags['--worktree'].trim() !== ''
             ? resolveAbsPath(flags['--worktree'].trim(), cwd)
@@ -1969,8 +2150,13 @@ export async function runSideraCli(
             ...(typeof flags['--share-id'] === 'string'
               ? { shareId: flags['--share-id'].trim() }
               : {}),
+            ...(createWorktree === undefined ? {} : { createWorktree }),
             ...(worktreePath === undefined ? {} : { worktreePath }),
             ...(typeof flags['--branch'] === 'string' ? { branch: flags['--branch'].trim() } : {}),
+            ...(typeof flags['--base'] === 'string' ? { baseBranch: flags['--base'].trim() } : {}),
+            ...(typeof flags['--subtopic'] === 'string'
+              ? { subtopic: flags['--subtopic'].trim() }
+              : {}),
             ...(typeof flags['--verdict'] === 'string' ? { verdict: flags['--verdict'].trim() } : {}),
             ...(expectedRevision === undefined ? {} : { expectedRevision }),
             ...(operationId === undefined ? {} : { operationId })

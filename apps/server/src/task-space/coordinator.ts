@@ -1,6 +1,12 @@
 import path from 'node:path';
 
 import {
+  DEFAULT_PROJECT_CONVENTIONS,
+  DEFAULT_PROJECT_TEAM_ROSTER,
+  hasAnyRosterMember,
+  hasNonDefaultConventions,
+  isProjectBranchPolicy,
+  isProjectReviewPolicy,
   isTaskCategory,
   isTaskHandoffKind,
   isTaskNeedsMeReason,
@@ -8,6 +14,7 @@ import {
   isTaskShareMode,
   isTaskShareTargetKind,
   isTaskStatus,
+  isTaskVerificationStatus,
   TASK_SPACE_LIMITS,
   TaskSpaceError,
   type ConversationSharePreview,
@@ -17,15 +24,21 @@ import {
   type HandoffTaskInput,
   type HandoffTaskResult,
   type ListTasksFilter,
+  type ProjectConventions,
   type ProjectIdentity,
   type ProjectTaskBoardView,
   type ProjectTaskSpace,
   type ProjectTaskSpaceSummary,
+  type ProjectTeamRoster,
   type ReadSharedTurnsResult,
+  type ResolvedProjectRoster,
+  type ResolvedRosterSlot,
   type SearchSharedConversationResult,
   type TaskCategory,
   type TaskConversationTurn,
+  type TaskDependencyState,
   type TaskDetailView,
+  type TaskDispatchLifecycleEvent,
   type TaskExecutionBridge,
   type TaskExecutionPulse,
   type TaskItem,
@@ -37,6 +50,7 @@ import {
   type TaskSpaceCaller,
   type TaskSpaceStats,
   type TaskStatus,
+  type TaskVerificationStatus,
   type UpdateProjectBoardInput,
   type UpdateTaskInput
 } from './contracts.js';
@@ -94,6 +108,376 @@ function truncateText(value: string, maxChars: number): string {
   return `${chars.slice(0, maxChars - 1).join('')}…`;
 }
 
+function truncateUtf8Bytes(value: string, maxBytes: number): string {
+  if (Buffer.byteLength(value, 'utf8') <= maxBytes) return value;
+  const chars = Array.from(value);
+  let out = '';
+  let used = 0;
+  for (const ch of chars) {
+    const size = Buffer.byteLength(ch, 'utf8');
+    if (used + size + 3 > maxBytes) break;
+    out += ch;
+    used += size;
+  }
+  return `${out}…`;
+}
+
+function defaultProjectSpace(
+  projectKey: string,
+  displayName: string,
+  timestamp: string
+): ProjectTaskSpace {
+  return {
+    projectKey,
+    displayName,
+    managerRoleId: null,
+    managerChatId: null,
+    blackboardMarkdown: '',
+    conventions: DEFAULT_PROJECT_CONVENTIONS,
+    roster: DEFAULT_PROJECT_TEAM_ROSTER,
+    revision: 0,
+    createdAt: timestamp,
+    updatedAt: timestamp
+  };
+}
+
+function validateRelativeRepoPath(raw: string, field: string, maxChars: number): string {
+  if (/[\x00-\x1f\x7f]/.test(raw)) {
+    throw new TaskSpaceError(
+      400,
+      'invalid_request',
+      `'${field}' entries cannot contain NUL or control characters.`
+    );
+  }
+  const trimmed = raw.trim();
+  if (trimmed === '') {
+    throw new TaskSpaceError(400, 'invalid_request', `'${field}' entries cannot be empty.`);
+  }
+  if (Array.from(trimmed).length > maxChars) {
+    throw new TaskSpaceError(
+      400,
+      'invalid_request',
+      `'${field}' entry exceeds maximum length of ${maxChars} characters.`
+    );
+  }
+  if (
+    trimmed.startsWith('/') ||
+    trimmed.includes('\\') ||
+    /^[a-zA-Z]:/.test(trimmed) ||
+    trimmed.endsWith('/')
+  ) {
+    throw new TaskSpaceError(
+      400,
+      'invalid_request',
+      `'${field}' entry '${trimmed}' must be a clean relative POSIX repository path.`
+    );
+  }
+  const segments = trimmed.split('/');
+  if (segments.some((seg) => seg === '' || seg === '.' || seg === '..')) {
+    throw new TaskSpaceError(
+      400,
+      'invalid_request',
+      `'${field}' entry '${trimmed}' cannot contain '.', '..', or empty path segments.`
+    );
+  }
+  return trimmed;
+}
+
+function validateCleanStringArray(
+  raw: unknown,
+  field: string,
+  maxItems: number,
+  normalizeItem: (item: string) => string
+): readonly string[] {
+  if (!Array.isArray(raw)) {
+    throw new TaskSpaceError(400, 'invalid_request', `'${field}' must be an array of strings.`);
+  }
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const entry of raw) {
+    if (typeof entry !== 'string') {
+      throw new TaskSpaceError(400, 'invalid_request', `'${field}' entries must be strings.`);
+    }
+    const clean = normalizeItem(entry);
+    if (!seen.has(clean)) {
+      seen.add(clean);
+      out.push(clean);
+    }
+  }
+  if (out.length > maxItems) {
+    throw new TaskSpaceError(
+      400,
+      'invalid_request',
+      `'${field}' exceeds maximum limit of ${maxItems} entries.`
+    );
+  }
+  return out;
+}
+
+function validateConventionsPatch(
+  existing: ProjectConventions,
+  patch: Partial<ProjectConventions>
+): ProjectConventions {
+  let branchPolicy = existing.branchPolicy;
+  if (patch.branchPolicy !== undefined) {
+    if (!isProjectBranchPolicy(patch.branchPolicy)) {
+      throw new TaskSpaceError(
+        400,
+        'invalid_request',
+        `Invalid branchPolicy '${String(patch.branchPolicy)}'.`
+      );
+    }
+    branchPolicy = patch.branchPolicy;
+  }
+
+  let reviewPolicy = existing.reviewPolicy;
+  if (patch.reviewPolicy !== undefined) {
+    if (!isProjectReviewPolicy(patch.reviewPolicy)) {
+      throw new TaskSpaceError(
+        400,
+        'invalid_request',
+        `Invalid reviewPolicy '${String(patch.reviewPolicy)}'.`
+      );
+    }
+    reviewPolicy = patch.reviewPolicy;
+  }
+
+  let baseBranch = existing.baseBranch;
+  if (patch.baseBranch !== undefined) {
+    if (typeof patch.baseBranch !== 'string' || /[\x00-\x1f\x7f]/.test(patch.baseBranch)) {
+      throw new TaskSpaceError(400, 'invalid_request', "'conventions.baseBranch' must be a clean string.");
+    }
+    const trimmed = patch.baseBranch.trim();
+    if (Array.from(trimmed).length > TASK_SPACE_LIMITS.maxBaseBranchChars) {
+      throw new TaskSpaceError(
+        400,
+        'invalid_request',
+        `'conventions.baseBranch' exceeds maximum length of ${TASK_SPACE_LIMITS.maxBaseBranchChars} characters.`
+      );
+    }
+    if (trimmed !== '' && (/[\s\\]/.test(trimmed) || trimmed.startsWith('-') || trimmed.includes('..'))) {
+      throw new TaskSpaceError(
+        400,
+        'invalid_request',
+        `'conventions.baseBranch' value '${trimmed}' is not a valid Git branch name.`
+      );
+    }
+    baseBranch = trimmed;
+  }
+
+  let branchPrefix = existing.branchPrefix;
+  if (patch.branchPrefix !== undefined) {
+    if (typeof patch.branchPrefix !== 'string' || /[\x00-\x1f\x7f]/.test(patch.branchPrefix)) {
+      throw new TaskSpaceError(
+        400,
+        'invalid_request',
+        "'conventions.branchPrefix' must be a clean string."
+      );
+    }
+    const trimmed = patch.branchPrefix.trim();
+    if (Array.from(trimmed).length > TASK_SPACE_LIMITS.maxBranchPrefixChars) {
+      throw new TaskSpaceError(
+        400,
+        'invalid_request',
+        `'conventions.branchPrefix' exceeds maximum length of ${TASK_SPACE_LIMITS.maxBranchPrefixChars} characters.`
+      );
+    }
+    if (
+      trimmed !== '' &&
+      (/[\s\\]/.test(trimmed) ||
+        trimmed.startsWith('/') ||
+        trimmed.startsWith('-') ||
+        trimmed.includes('..'))
+    ) {
+      throw new TaskSpaceError(
+        400,
+        'invalid_request',
+        `'conventions.branchPrefix' value '${trimmed}' is not a valid Git branch prefix.`
+      );
+    }
+    branchPrefix = trimmed;
+  }
+
+  const docPaths =
+    patch.docPaths === undefined
+      ? existing.docPaths
+      : validateCleanStringArray(
+          patch.docPaths,
+          'conventions.docPaths',
+          TASK_SPACE_LIMITS.maxDocPaths,
+          (entry) =>
+            validateRelativeRepoPath(entry, 'conventions.docPaths', TASK_SPACE_LIMITS.maxDocPathChars)
+        );
+
+  const protectedPaths =
+    patch.protectedPaths === undefined
+      ? existing.protectedPaths
+      : validateCleanStringArray(
+          patch.protectedPaths,
+          'conventions.protectedPaths',
+          TASK_SPACE_LIMITS.maxProtectedPaths,
+          (entry) =>
+            validateRelativeRepoPath(
+              entry,
+              'conventions.protectedPaths',
+              TASK_SPACE_LIMITS.maxProtectedPathChars
+            )
+        );
+
+  const verificationCommands =
+    patch.verificationCommands === undefined
+      ? existing.verificationCommands
+      : validateCleanStringArray(
+          patch.verificationCommands,
+          'conventions.verificationCommands',
+          TASK_SPACE_LIMITS.maxVerificationCommands,
+          (entry) => {
+            if (/[\0\r\n]/.test(entry)) {
+              throw new TaskSpaceError(
+                400,
+                'invalid_request',
+                "'conventions.verificationCommands' entries must be single-line commands."
+              );
+            }
+            const trimmed = entry.trim();
+            if (trimmed === '') {
+              throw new TaskSpaceError(
+                400,
+                'invalid_request',
+                "'conventions.verificationCommands' entries cannot be empty."
+              );
+            }
+            if (Array.from(trimmed).length > TASK_SPACE_LIMITS.maxVerificationCommandChars) {
+              throw new TaskSpaceError(
+                400,
+                'invalid_request',
+                `'conventions.verificationCommands' entry exceeds ${TASK_SPACE_LIMITS.maxVerificationCommandChars} characters.`
+              );
+            }
+            return trimmed;
+          }
+        );
+
+  return {
+    branchPolicy,
+    baseBranch,
+    branchPrefix,
+    docPaths,
+    protectedPaths,
+    verificationCommands,
+    reviewPolicy
+  };
+}
+
+function normalizeOptionalSubtopic(raw: string | null | undefined): string | null | undefined {
+  if (raw === undefined) return undefined;
+  if (raw === null) return null;
+  if (/[\0\r\n]/.test(raw)) {
+    throw new TaskSpaceError(
+      400,
+      'invalid_request',
+      "'subtopic' cannot contain NUL or newline characters."
+    );
+  }
+  const trimmed = raw.trim();
+  if (trimmed === '') return null;
+  if (Array.from(trimmed).length > TASK_SPACE_LIMITS.maxSubtopicChars) {
+    throw new TaskSpaceError(
+      400,
+      'invalid_request',
+      `'subtopic' exceeds maximum length of ${TASK_SPACE_LIMITS.maxSubtopicChars} characters.`
+    );
+  }
+  return trimmed;
+}
+
+function normalizeOptionalCommitSha(raw: string | null | undefined): string | null | undefined {
+  if (raw === undefined) return undefined;
+  if (raw === null) return null;
+  if (/[\x00-\x1f\x7f\s]/.test(raw)) {
+    throw new TaskSpaceError(
+      400,
+      'invalid_request',
+      "'commitSha' must be a clean revision or commit SHA without whitespace."
+    );
+  }
+  const trimmed = raw.trim();
+  if (trimmed === '') return null;
+  if (
+    trimmed.length > TASK_SPACE_LIMITS.maxCommitShaChars ||
+    trimmed.startsWith('-') ||
+    trimmed.includes('..')
+  ) {
+    throw new TaskSpaceError(
+      400,
+      'invalid_request',
+      `'commitSha' '${trimmed}' is invalid (max ${TASK_SPACE_LIMITS.maxCommitShaChars} chars).`
+    );
+  }
+  return trimmed;
+}
+
+function deriveSafeWorktreeSlug(seed: string, taskId: string): string {
+  const cleanSeed = seed
+    .normalize('NFKD')
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, '-')
+    .replace(/\.{2,}/g, '-')
+    .replace(/^[.-]+|[.-]+$/g, '')
+    .slice(0, 44)
+    .replace(/[.-]+$/g, '');
+  const suffix = taskId.replace(/[^a-z0-9]/gi, '').slice(-6).toLowerCase() || 'task';
+  const base = cleanSeed || 'task';
+  const candidate = `${base}-${suffix}`;
+  return /^[a-z0-9][a-z0-9._-]{0,63}$/i.test(candidate) ? candidate : `task-${suffix}`;
+}
+
+export function formatProjectConventionsBlock(conventions: ProjectConventions): string | null {
+  if (!hasNonDefaultConventions(conventions)) {
+    return null;
+  }
+  const lines: string[] = [];
+  if (conventions.branchPolicy === 'isolated_no_merge') {
+    lines.push(
+      `- Branch Isolation Policy: STRICT ISOLATION (isolated_no_merge) — Work ONLY in your assigned feature branch / worktree${conventions.baseBranch ? ` (branched from ${conventions.baseBranch})` : ''}. NEVER checkout, commit to, or merge back into 'main' or the primary root checkout.`
+    );
+  } else if (conventions.branchPolicy === 'verify_then_merge') {
+    lines.push(
+      `- Branch Policy: verify_then_merge${conventions.baseBranch ? ` (base branch: ${conventions.baseBranch})` : ''} — Verify all required gates before merging back.`
+    );
+  } else {
+    lines.push(
+      `- Branch Policy: direct_branch${conventions.baseBranch ? ` (base branch: ${conventions.baseBranch})` : ''}`
+    );
+  }
+
+  if (conventions.branchPrefix.trim() !== '') {
+    lines.push(`- Branch Prefix: ${conventions.branchPrefix.trim()}`);
+  }
+  if (conventions.docPaths.length > 0) {
+    lines.push(`- Required Repo Docs: ${conventions.docPaths.join(', ')}`);
+  }
+  if (conventions.protectedPaths.length > 0) {
+    lines.push(
+      `- Protected Zero-Diff Paths (MUST remain 0 diff): ${conventions.protectedPaths.join(', ')}`
+    );
+  }
+  if (conventions.verificationCommands.length > 0) {
+    lines.push('- Verification Gates:');
+    for (const cmd of conventions.verificationCommands) {
+      lines.push(`  - \`${cmd}\``);
+    }
+  }
+  if (conventions.reviewPolicy !== 'none') {
+    const label =
+      conventions.reviewPolicy === 'code_and_ux_review'
+        ? 'code_and_ux_review (CodeReviewer + UxReviewer required)'
+        : 'code_review (CodeReviewer required)';
+    lines.push(`- Review Policy: ${label}`);
+  }
+  return lines.join('\n');
+}
+
 function buildDeterministicSummary(title: string, turns: readonly TaskConversationTurn[]): string {
   if (turns.length === 0) {
     return `### ${title}\n\n（暂无已完结问答回合）`;
@@ -137,19 +521,26 @@ function buildHandoffPromptCapsule(input: {
   readonly fromActor: string;
   readonly worktreePath: string;
   readonly branch: string | null;
+  readonly subtopic?: string | null;
   readonly note: string;
   readonly share?: TaskShare;
 }): string {
+  const effectiveSubtopic = input.subtopic ?? input.task.subtopic;
   const sections: string[] = [
     '[SIDERA Task Handoff]',
     `- Task ID: ${input.task.taskId}`,
     `- Title: ${input.task.title}`,
     `- Category: ${input.task.category}`,
+    ...(effectiveSubtopic ? [`- Subtopic: ${effectiveSubtopic}`] : []),
     `- Handoff Kind: ${input.kind} (from: ${input.fromActor})`,
     `- Workspace: ${input.worktreePath}${input.branch ? ` (branch: ${input.branch})` : ''}`,
     ''
   ];
 
+  const conventionsBlock = formatProjectConventionsBlock(input.space.conventions);
+  if (conventionsBlock !== null) {
+    sections.push('## Project Collaboration Conventions', conventionsBlock, '');
+  }
   if (input.task.goalSummary.trim() !== '') {
     sections.push('## Task Goal', input.task.goalSummary.trim(), '');
   }
@@ -331,9 +722,12 @@ export class TaskSpaceCoordinator {
         (space?.blackboardMarkdown.trim().length ?? 0) > 0 ||
         (blackboardShareCounts.get(projectKey) ?? 0) > 0;
       const managerRoleId = space?.managerRoleId ?? null;
+      const hasConventions =
+        space !== undefined && hasNonDefaultConventions(space.conventions);
+      const hasRoster = space !== undefined && hasAnyRosterMember(space.roster);
 
-      // Silent empty-state invariant: omit projects with 0 tasks, empty blackboard, and no bound manager.
-      if (stats.total === 0 && !hasBlackboard && managerRoleId === null) {
+      // Silent empty-state invariant: omit projects with 0 tasks, empty blackboard, no bound manager/roster, and default conventions.
+      if (stats.total === 0 && !hasBlackboard && managerRoleId === null && !hasConventions && !hasRoster) {
         continue;
       }
 
@@ -360,21 +754,42 @@ export class TaskSpaceCoordinator {
     const identity = await this.#resolveProjectForRequest(projectInput, caller);
     const persistedSpace = this.#store.getSpace(identity.projectKey);
     const nowIso = this.#now();
-    const space: ProjectTaskSpace = persistedSpace ?? {
-      projectKey: identity.projectKey,
-      displayName: identity.displayName,
-      managerRoleId: null,
-      managerChatId: null,
-      blackboardMarkdown: '',
-      revision: 0,
-      createdAt: nowIso,
-      updatedAt: nowIso
-    };
+    const space: ProjectTaskSpace =
+      persistedSpace ?? defaultProjectSpace(identity.projectKey, identity.displayName, nowIso);
 
     const rawTasks = this.#store.listTasksByProject(identity.projectKey, { includeArchived: false });
-    const tasks = await this.#projectTaskViews(rawTasks);
+    const [projectedResult, detectedDocPaths, resolvedRoster] = await Promise.all([
+      this.#projectTaskViewsWithExtraChats(
+        rawTasks,
+        space.managerChatId !== null ? [space.managerChatId] : []
+      ),
+      this.#bridge.detectProjectDocs !== undefined
+        ? this.#bridge.detectProjectDocs(identity.projectKey).catch(() => [] as readonly string[])
+        : Promise.resolve([] as readonly string[]),
+      this.#resolveProjectRoster(space)
+    ]);
+
+    const tasks = projectedResult.views;
     const stats = computeStats(tasks);
     const blackboardShares = this.#store.listBlackboardSharesByProject(identity.projectKey);
+
+    let managerChatPulse: TaskExecutionPulse | null = null;
+    if (space.managerChatId !== null) {
+      const rawPulse = projectedResult.pulseMap.get(space.managerChatId);
+      if (rawPulse !== undefined) {
+        const sessionDetached = !rawPulse.exists || rawPulse.archived;
+        managerChatPulse = { ...rawPulse, sessionDetached };
+      } else {
+        managerChatPulse = {
+          chatId: space.managerChatId,
+          exists: false,
+          archived: false,
+          title: '',
+          runState: 'idle',
+          sessionDetached: true
+        };
+      }
+    }
 
     return {
       space,
@@ -382,7 +797,10 @@ export class TaskSpaceCoordinator {
       isWorktree: identity.isWorktree,
       stats,
       tasks,
-      blackboardShares
+      blackboardShares,
+      detectedDocPaths,
+      managerChatPulse,
+      resolvedRoster
     };
   }
 
@@ -469,7 +887,36 @@ export class TaskSpaceCoordinator {
     }
 
     if (input.managerChatId !== undefined && input.managerChatId !== null) {
-      await this.#assertTargetChatInProjectScope(input.managerChatId, identity.projectKey, caller);
+      await this.#assertManagerChatInProjectScope(input.managerChatId, identity.projectKey);
+    }
+
+    const existingSpace = this.#store.getSpace(identity.projectKey);
+
+    let conventions: ProjectConventions | undefined;
+    if (input.conventions !== undefined) {
+      conventions = validateConventionsPatch(
+        existingSpace?.conventions ?? DEFAULT_PROJECT_CONVENTIONS,
+        input.conventions
+      );
+    }
+
+    let roster: ProjectTeamRoster | undefined;
+    if (input.roster !== undefined) {
+      const baseRoster = existingSpace?.roster ?? DEFAULT_PROJECT_TEAM_ROSTER;
+      const resolveSlot = async (
+        val: string | null | undefined,
+        fallback: string | null
+      ): Promise<string | null> => {
+        if (val === undefined) return fallback;
+        if (val === null) return null;
+        return this.#resolveActiveRoleId(val);
+      };
+      roster = {
+        executorRoleId: await resolveSlot(input.roster.executorRoleId, baseRoster.executorRoleId),
+        designerRoleId: await resolveSlot(input.roster.designerRoleId, baseRoster.designerRoleId),
+        reviewerRoleId: await resolveSlot(input.roster.reviewerRoleId, baseRoster.reviewerRoleId),
+        verifierRoleId: await resolveSlot(input.roster.verifierRoleId, baseRoster.verifierRoleId)
+      };
     }
 
     if (
@@ -491,6 +938,8 @@ export class TaskSpaceCoordinator {
       ...(input.managerChatId === undefined ? {} : { managerChatId: input.managerChatId }),
       ...(blackboardMarkdown === undefined ? {} : { blackboardMarkdown }),
       ...(appendBlackboardMarkdown === undefined ? {} : { appendBlackboardMarkdown }),
+      ...(conventions === undefined ? {} : { conventions }),
+      ...(roster === undefined ? {} : { roster }),
       ...(input.expectedRevision === undefined ? {} : { expectedRevision: input.expectedRevision }),
       nowIso: this.#now()
     });
@@ -600,6 +1049,30 @@ export class TaskSpaceCoordinator {
       await this.#assertTargetChatInProjectScope(input.activeChatId, identity.projectKey, caller);
     }
 
+    const subtopic = normalizeOptionalSubtopic(input.subtopic) ?? null;
+    const commitSha = normalizeOptionalCommitSha(input.commitSha) ?? null;
+    const verificationStatus: TaskVerificationStatus = input.verificationStatus ?? 'unverified';
+    if (!isTaskVerificationStatus(verificationStatus)) {
+      throw new TaskSpaceError(
+        400,
+        'invalid_request',
+        `Invalid verificationStatus '${String(verificationStatus)}'.`
+      );
+    }
+    const verificationSummary =
+      input.verificationSummary === undefined
+        ? ''
+        : assertCleanBoundedText(
+            input.verificationSummary,
+            'verificationSummary',
+            TASK_SPACE_LIMITS.maxVerificationSummaryBytes,
+            { allowEmpty: true }
+          );
+    const dependsOnTaskIds =
+      input.dependsOnTaskIds === undefined
+        ? []
+        : this.#validateTaskDependencies(identity.projectKey, undefined, input.dependsOnTaskIds);
+
     const { task } = this.#store.createTask({
       projectKey: identity.projectKey,
       defaultDisplayName: identity.displayName,
@@ -614,6 +1087,11 @@ export class TaskSpaceCoordinator {
       activeDispatchId: input.activeDispatchId ?? null,
       worktreePath: resolvedWorktreePath,
       branch: resolvedBranch,
+      subtopic,
+      dependsOnTaskIds,
+      commitSha,
+      verificationStatus,
+      verificationSummary,
       nowIso: this.#now()
     });
 
@@ -653,16 +1131,13 @@ export class TaskSpaceCoordinator {
 
   async getTaskDetail(taskId: string, caller: TaskSpaceCaller): Promise<TaskDetailView> {
     const task = this.#requireTaskInScope(taskId, caller);
-    const space = this.#store.getSpace(task.projectKey) ?? {
-      projectKey: task.projectKey,
-      displayName: path.basename(task.projectKey) || task.projectKey,
-      managerRoleId: null,
-      managerChatId: null,
-      blackboardMarkdown: '',
-      revision: 0,
-      createdAt: task.createdAt,
-      updatedAt: task.updatedAt
-    };
+    const space =
+      this.#store.getSpace(task.projectKey) ??
+      defaultProjectSpace(
+        task.projectKey,
+        path.basename(task.projectKey) || task.projectKey,
+        task.createdAt
+      );
     const [projected] = await this.#projectTaskViews([task]);
     const handoffs = this.#store.listHandoffsByTask(task.taskId);
     const shares = this.#store.listSharesByTask(task.taskId);
@@ -766,6 +1241,36 @@ export class TaskSpaceCoordinator {
       throw new TaskSpaceError(400, 'invalid_request', "'sortOrder' must be a finite number.");
     }
 
+    const subtopic = normalizeOptionalSubtopic(input.subtopic);
+    const commitSha = normalizeOptionalCommitSha(input.commitSha);
+    if (
+      input.verificationStatus !== undefined &&
+      !isTaskVerificationStatus(input.verificationStatus)
+    ) {
+      throw new TaskSpaceError(
+        400,
+        'invalid_request',
+        `Invalid verificationStatus '${String(input.verificationStatus)}'.`
+      );
+    }
+    let verificationSummary: string | undefined;
+    if (input.verificationSummary !== undefined) {
+      verificationSummary = assertCleanBoundedText(
+        input.verificationSummary,
+        'verificationSummary',
+        TASK_SPACE_LIMITS.maxVerificationSummaryBytes,
+        { allowEmpty: true }
+      );
+    }
+    const dependsOnTaskIds =
+      input.dependsOnTaskIds === undefined
+        ? undefined
+        : this.#validateTaskDependencies(
+            existing.projectKey,
+            existing.taskId,
+            input.dependsOnTaskIds
+          );
+
     const updated = this.#store.updateTask(
       existing.taskId,
       {
@@ -782,6 +1287,13 @@ export class TaskSpaceCoordinator {
           : { activeDispatchId: input.activeDispatchId }),
         ...(input.worktreePath === undefined ? {} : { worktreePath: input.worktreePath }),
         ...(input.branch === undefined ? {} : { branch: input.branch }),
+        ...(subtopic === undefined ? {} : { subtopic }),
+        ...(dependsOnTaskIds === undefined ? {} : { dependsOnTaskIds }),
+        ...(commitSha === undefined ? {} : { commitSha }),
+        ...(input.verificationStatus === undefined
+          ? {}
+          : { verificationStatus: input.verificationStatus }),
+        ...(verificationSummary === undefined ? {} : { verificationSummary }),
         ...(input.sortOrder === undefined ? {} : { sortOrder: input.sortOrder }),
         ...(input.archived === undefined ? {} : { archived: input.archived })
       },
@@ -825,16 +1337,13 @@ export class TaskSpaceCoordinator {
           });
 
     const fromActor = this.#callerActorLabel(caller);
-    const space = this.#store.getSpace(task.projectKey) ?? {
-      projectKey: task.projectKey,
-      displayName: path.basename(task.projectKey) || task.projectKey,
-      managerRoleId: null,
-      managerChatId: null,
-      blackboardMarkdown: '',
-      revision: 0,
-      createdAt: task.createdAt,
-      updatedAt: task.updatedAt
-    };
+    const space =
+      this.#store.getSpace(task.projectKey) ??
+      defaultProjectSpace(
+        task.projectKey,
+        path.basename(task.projectKey) || task.projectKey,
+        task.createdAt
+      );
 
     // Case 1: Inline reply to pending worker dispatch question
     if (input.kind === 'human_reply') {
@@ -1086,15 +1595,87 @@ export class TaskSpaceCoordinator {
 
     // Step 1: Validate target role existence BEFORE any side effect or prompt delivery.
     const resolvedRoleId = await this.#resolveActiveRoleId(rawTargetRole);
+    const normalizedSubtopic = normalizeOptionalSubtopic(input.subtopic);
+    const effectiveSubtopic =
+      normalizedSubtopic !== undefined ? normalizedSubtopic : task.subtopic;
 
-    // Step 2: Validate optional worktreePath belongs to same project before delivery.
-    const nextWorktree = await this.#resolveHandoffWorktree(
-      task,
-      input.worktreePath,
-      input.branch
-    );
-    const nextWorktreePath = nextWorktree.worktreePath;
-    const nextBranch = nextWorktree.branch;
+    if (input.createWorktree === true) {
+      if (input.toChatId !== undefined && input.toChatId !== null) {
+        throw new TaskSpaceError(
+          400,
+          'invalid_request',
+          "'createWorktree' cannot be combined with an existing 'toChatId'."
+        );
+      }
+      if (input.worktreePath !== undefined && input.worktreePath !== null) {
+        throw new TaskSpaceError(
+          400,
+          'invalid_request',
+          "'createWorktree' cannot be combined with an explicit 'worktreePath'."
+        );
+      }
+    }
+
+    // Step 2: Validate optional worktreePath OR provision isolated Git worktree fail-closed.
+    let nextWorktreePath: string | null;
+    let nextBranch: string | null;
+    let provisionedWorktreePath: string | undefined;
+
+    if (input.createWorktree === true) {
+      if (this.#bridge.provisionWorktree === undefined) {
+        throw new TaskSpaceError(
+          501,
+          'not_supported',
+          'Bridge does not support automated Git worktree provisioning.'
+        );
+      }
+      const explicitBranch =
+        typeof input.branch === 'string' && input.branch.trim() !== ''
+          ? input.branch.trim()
+          : undefined;
+      const slugSeed = explicitBranch ?? effectiveSubtopic ?? task.title;
+      const slug = deriveSafeWorktreeSlug(slugSeed, task.taskId);
+      const rawPrefix = space.conventions.branchPrefix.trim();
+      const branchPrefix =
+        rawPrefix === '' ? 'feat/' : rawPrefix.endsWith('/') ? rawPrefix : `${rawPrefix}/`;
+      const targetBranch = explicitBranch ?? `${branchPrefix}${slug}`;
+      const rawBase =
+        (typeof input.baseBranch === 'string' ? input.baseBranch.trim() : '') ||
+        space.conventions.baseBranch.trim();
+
+      const provisioned = await this.#bridge.provisionWorktree({
+        repoDir: task.projectKey,
+        slug,
+        branch: targetBranch,
+        ...(rawBase !== '' ? { baseRef: rawBase } : {})
+      });
+      provisionedWorktreePath = provisioned.worktreePath;
+      try {
+        const wtIdentity = await this.#bridge.resolveProjectIdentity(provisioned.worktreePath);
+        if (wtIdentity.projectKey !== task.projectKey) {
+          throw new TaskSpaceError(
+            403,
+            'task_project_forbidden',
+            'Provisioned worktree directory does not belong to the task project repository.'
+          );
+        }
+        nextWorktreePath = provisioned.worktreePath;
+        nextBranch = provisioned.branch || wtIdentity.branch || targetBranch;
+      } catch (error) {
+        await this.#bridge
+          .rollbackProvisionedWorktree?.(task.projectKey, provisioned.worktreePath)
+          .catch(() => undefined);
+        throw error;
+      }
+    } else {
+      const nextWorktree = await this.#resolveHandoffWorktree(
+        task,
+        input.worktreePath,
+        input.branch
+      );
+      nextWorktreePath = nextWorktree.worktreePath;
+      nextBranch = nextWorktree.branch;
+    }
     if (input.toChatId !== undefined && input.toChatId !== null) {
       await this.#assertTargetChatInProjectScope(input.toChatId, task.projectKey, caller);
     }
@@ -1107,41 +1688,50 @@ export class TaskSpaceCoordinator {
     let attachedShare: TaskShare | undefined;
     let createdAutoShareId: string | undefined;
 
-    if (input.shareId !== undefined && input.shareId !== null) {
-      const existingShare = this.#store.getShare(input.shareId);
-      if (existingShare === undefined) {
-        throw new TaskSpaceError(404, 'share_not_found', `Share '${input.shareId}' was not found.`);
+    try {
+      if (input.shareId !== undefined && input.shareId !== null) {
+        const existingShare = this.#store.getShare(input.shareId);
+        if (existingShare === undefined) {
+          throw new TaskSpaceError(404, 'share_not_found', `Share '${input.shareId}' was not found.`);
+        }
+        this.#assertShareCanBeReferenced(existingShare, task.projectKey, caller);
+        attachedShare = existingShare;
+      } else if (input.shareSourceChat === true && fromChatId !== null) {
+        const source = await this.#readAuthorizedSourceChat(fromChatId, caller);
+        const cleanTurns = source.turns.map((turn) => ({
+          turnIndex: turn.turnIndex,
+          userText: redactSharedConversationSecrets(turn.userText),
+          assistantText: redactSharedConversationSecrets(turn.assistantText),
+          timestamp: turn.timestamp
+        }));
+        const summaryMarkdown = await this.#summarizeTurnsSafely(fromChatId, source.title, cleanTurns);
+        attachedShare = this.#store.createShare({
+          projectKey: task.projectKey,
+          defaultDisplayName: space.displayName,
+          taskId: task.taskId,
+          targetKind: 'task',
+          targetChatId: null,
+          sourceChatId: fromChatId,
+          sourceTitle: source.title,
+          mode: 'summary_and_index',
+          title: `交接快照：${source.title}`,
+          summaryMarkdown,
+          selectedTurns: [],
+          snapshotTurnCount: cleanTurns.length,
+          searchable: true,
+          indexedTurns: cleanTurns,
+          createdBy: fromActor,
+          nowIso: this.#now()
+        });
+        createdAutoShareId = attachedShare.shareId;
       }
-      this.#assertShareCanBeReferenced(existingShare, task.projectKey, caller);
-      attachedShare = existingShare;
-    } else if (input.shareSourceChat === true && fromChatId !== null) {
-      const source = await this.#readAuthorizedSourceChat(fromChatId, caller);
-      const cleanTurns = source.turns.map((turn) => ({
-        turnIndex: turn.turnIndex,
-        userText: redactSharedConversationSecrets(turn.userText),
-        assistantText: redactSharedConversationSecrets(turn.assistantText),
-        timestamp: turn.timestamp
-      }));
-      const summaryMarkdown = await this.#summarizeTurnsSafely(fromChatId, source.title, cleanTurns);
-      attachedShare = this.#store.createShare({
-        projectKey: task.projectKey,
-        defaultDisplayName: space.displayName,
-        taskId: task.taskId,
-        targetKind: 'task',
-        targetChatId: null,
-        sourceChatId: fromChatId,
-        sourceTitle: source.title,
-        mode: 'summary_and_index',
-        title: `交接快照：${source.title}`,
-        summaryMarkdown,
-        selectedTurns: [],
-        snapshotTurnCount: cleanTurns.length,
-        searchable: true,
-        indexedTurns: cleanTurns,
-        createdBy: fromActor,
-        nowIso: this.#now()
-      });
-      createdAutoShareId = attachedShare.shareId;
+    } catch (error) {
+      if (provisionedWorktreePath !== undefined) {
+        await this.#bridge
+          .rollbackProvisionedWorktree?.(task.projectKey, provisionedWorktreePath)
+          .catch(() => undefined);
+      }
+      throw error;
     }
 
     // Step 4: Assemble clean handoff prompt and deliver FIRST before committing task_items/task_handoffs.
@@ -1152,15 +1742,18 @@ export class TaskSpaceCoordinator {
       fromActor,
       worktreePath: effectiveWorkDir,
       branch: nextBranch,
+      subtopic: effectiveSubtopic,
       note,
       ...(attachedShare === undefined ? {} : { share: attachedShare })
     });
 
     const preferredTargetChatId =
-      input.toChatId ?? (input.kind === 'assign_manager' ? space.managerChatId : null);
+      input.toChatId ??
+      (input.kind === 'assign_manager' && input.createWorktree !== true ? space.managerChatId : null);
 
     let delivered: { readonly chatId: string; readonly inputId: string };
     try {
+      const chatSubtopic = effectiveSubtopic ?? nextBranch ?? undefined;
       delivered = await this.#bridge.deliverHandoffPrompt({
         ...(preferredTargetChatId ? { targetChatId: preferredTargetChatId } : {}),
         createIfMissing: {
@@ -1168,7 +1761,7 @@ export class TaskSpaceCoordinator {
           directory: effectiveWorkDir,
           title: `[Task] ${task.title}`,
           topic: space.displayName,
-          ...(nextBranch ? { subtopic: nextBranch } : {})
+          ...(chatSubtopic ? { subtopic: chatSubtopic } : {})
         },
         prompt: handoffPrompt,
         ...(input.operationId === undefined ? {} : { operationId: input.operationId })
@@ -1180,6 +1773,11 @@ export class TaskSpaceCoordinator {
         } catch {
           // Best-effort cleanup of auto-created snapshot on failed delivery.
         }
+      }
+      if (provisionedWorktreePath !== undefined) {
+        await this.#bridge
+          .rollbackProvisionedWorktree?.(task.projectKey, provisionedWorktreePath)
+          .catch(() => undefined);
       }
       throw error;
     }
@@ -1203,7 +1801,8 @@ export class TaskSpaceCoordinator {
         ownerRoleId: resolvedRoleId,
         activeChatId: delivered.chatId,
         worktreePath: nextWorktreePath,
-        branch: nextBranch
+        branch: nextBranch,
+        ...(normalizedSubtopic !== undefined ? { subtopic: effectiveSubtopic } : {})
       },
       nowIso: this.#now()
     });
@@ -1439,6 +2038,11 @@ export class TaskSpaceCoordinator {
           activeDispatchId: null,
           worktreePath: null,
           branch: null,
+          subtopic: null,
+          dependsOnTaskIds: [],
+          commitSha: null,
+          verificationStatus: 'unverified',
+          verificationSummary: '',
           nowIso
         });
 
@@ -1834,6 +2438,170 @@ export class TaskSpaceCoordinator {
     };
   }
 
+  async resolveProjectKeyForDirectory(directory: string): Promise<string | null> {
+    try {
+      const identity = await this.#bridge.resolveProjectIdentity(directory);
+      return identity.projectKey;
+    } catch {
+      return null;
+    }
+  }
+
+  async renderProjectConventionsBlock(workspaceDir: string): Promise<string | null> {
+    const projectKey = await this.resolveProjectKeyForDirectory(workspaceDir);
+    if (projectKey === null) return null;
+    const space = this.#store.getSpace(projectKey);
+    if (space === undefined) return null;
+    return formatProjectConventionsBlock(space.conventions);
+  }
+
+  async prepareTaskForDispatch(input: {
+    readonly taskId: string;
+    readonly candidateWorkspaceDir?: string;
+    readonly caller: TaskSpaceCaller;
+  }): Promise<{
+    readonly task: TaskItem;
+    readonly space: ProjectTaskSpace;
+    readonly conventionsBlock: string | null;
+  }> {
+    this.#assertCanMutate(input.caller);
+    const task = this.#requireTaskInScope(input.taskId, input.caller);
+    if (task.archivedAt !== null) {
+      throw new TaskSpaceError(409, 'task_archived', `Task '${task.taskId}' is archived.`);
+    }
+    if (input.candidateWorkspaceDir !== undefined) {
+      const wtId = await this.#bridge.resolveProjectIdentity(input.candidateWorkspaceDir);
+      if (wtId.projectKey !== task.projectKey) {
+        throw new TaskSpaceError(
+          403,
+          'task_project_forbidden',
+          'Dispatch workspace directory must belong to the same project repository as the task.'
+        );
+      }
+    }
+    const space =
+      this.#store.getSpace(task.projectKey) ??
+      defaultProjectSpace(
+        task.projectKey,
+        path.basename(task.projectKey) || task.projectKey,
+        task.createdAt
+      );
+    return {
+      task,
+      space,
+      conventionsBlock: formatProjectConventionsBlock(space.conventions)
+    };
+  }
+
+  async assertWorkspaceMatchesTask(
+    taskId: string,
+    workspaceDir: string,
+    caller: TaskSpaceCaller
+  ): Promise<void> {
+    const task = this.#requireTaskInScope(taskId, caller);
+    const wtId = await this.#bridge.resolveProjectIdentity(workspaceDir);
+    if (wtId.projectKey !== task.projectKey) {
+      throw new TaskSpaceError(
+        403,
+        'task_project_forbidden',
+        'Dispatch worktree directory must belong to the same project repository as the task.'
+      );
+    }
+  }
+
+  async bindDispatchToTask(input: {
+    readonly taskId: string;
+    readonly dispatchId: string;
+    readonly workerRoleId: string;
+    readonly workerChatId: string;
+    readonly fromChatId: string | null;
+    readonly worktreePath: string;
+    readonly branch: string | null;
+    readonly subtopic: string | null;
+    readonly title: string;
+    readonly caller: TaskSpaceCaller;
+  }): Promise<TaskItemView> {
+    const task = this.#requireTaskInScope(input.taskId, input.caller);
+    const fromActor = this.#callerActorLabel(input.caller);
+    const kind = input.caller.mode === 'agent_session' ? 'role_relay' : 'assign_role';
+    const committed = this.#store.commitHandoff({
+      taskId: task.taskId,
+      kind,
+      fromActor,
+      toRoleId: input.workerRoleId,
+      fromChatId: input.fromChatId,
+      toChatId: input.workerChatId,
+      worktreePath: input.worktreePath,
+      branch: input.branch,
+      note: input.title,
+      shareId: null,
+      taskUpdates: {
+        status: 'in_progress',
+        needsMeReason: null,
+        ownerRoleId: input.workerRoleId,
+        activeChatId: input.workerChatId,
+        activeDispatchId: input.dispatchId,
+        worktreePath: input.worktreePath,
+        branch: input.branch,
+        ...(input.subtopic !== null ? { subtopic: input.subtopic } : {})
+      },
+      nowIso: this.#now()
+    });
+    this.#emitMutated({
+      projectKey: committed.task.projectKey,
+      taskId: committed.task.taskId,
+      revision: committed.task.revision
+    });
+    const [projected] = await this.#projectTaskViews([committed.task]);
+    return projected!;
+  }
+
+  async syncFromDispatchEvent(event: TaskDispatchLifecycleEvent): Promise<void> {
+    const task = this.#store.findTaskByActiveDispatchId(event.dispatchId);
+    if (task === undefined) return;
+
+    if (event.kind === 'done') {
+      let commitSha: string | null = null;
+      if (this.#bridge.inspectWorktreeHead !== undefined) {
+        commitSha = await this.#bridge.inspectWorktreeHead(event.worktreePath).catch(() => null);
+      }
+      const nextProgress =
+        event.summary !== null && event.summary.trim() !== ''
+          ? truncateUtf8Bytes(event.summary.trim(), TASK_SPACE_LIMITS.maxProgressSummaryBytes)
+          : undefined;
+      try {
+        const updated = this.#store.updateTask(
+          task.taskId,
+          {
+            ...(nextProgress === undefined ? {} : { progressSummary: nextProgress }),
+            ...(commitSha === null ? {} : { commitSha }),
+            ...(event.branch !== null && task.branch === null ? { branch: event.branch } : {})
+          },
+          undefined,
+          this.#now()
+        );
+        this.#emitMutated({
+          projectKey: updated.projectKey,
+          taskId: updated.taskId,
+          revision: updated.revision
+        });
+      } catch {
+        this.#emitMutated({
+          projectKey: task.projectKey,
+          taskId: task.taskId,
+          revision: task.revision
+        });
+      }
+      return;
+    }
+
+    this.#emitMutated({
+      projectKey: task.projectKey,
+      taskId: task.taskId,
+      revision: task.revision
+    });
+  }
+
   #assertCanMutate(caller: TaskSpaceCaller): void {
     if (caller.mode === 'agent_session' && caller.permissionMode === 'plan') {
       throw new TaskSpaceError(
@@ -2082,11 +2850,218 @@ export class TaskSpaceCoordinator {
     return redactSharedConversationSecrets(buildDeterministicSummary(title, cleanTurns));
   }
 
-  async #projectTaskViews(tasks: readonly TaskItem[]): Promise<readonly TaskItemView[]> {
-    if (tasks.length === 0) return [];
+  async #assertManagerChatInProjectScope(managerChatId: string, projectKey: string): Promise<void> {
+    if (managerChatId.trim() === '') {
+      throw new TaskSpaceError(400, 'invalid_request', "'managerChatId' cannot be empty.");
+    }
+    const targetInfo = await this.#bridge.readCompletedTurns(managerChatId);
+    if (targetInfo === null) {
+      throw new TaskSpaceError(404, 'chat_not_found', `Manager chat '${managerChatId}' was not found.`);
+    }
+    if (targetInfo.archived === true) {
+      throw new TaskSpaceError(409, 'chat_archived', `Manager chat '${managerChatId}' is archived.`);
+    }
+    if (targetInfo.directory === null) {
+      throw new TaskSpaceError(
+        400,
+        'invalid_request',
+        'Manager chat must belong to this project directory (cannot bind a no-directory chat).'
+      );
+    }
+    const targetIdentity = await this.#bridge.resolveProjectIdentity(targetInfo.directory);
+    if (targetIdentity.projectKey !== projectKey) {
+      throw new TaskSpaceError(
+        403,
+        'task_project_forbidden',
+        'Target manager chat belongs to a different project.'
+      );
+    }
+  }
 
-    const links: { readonly chatId?: string | null; readonly dispatchId?: string | null }[] = [];
+  #validateTaskDependencies(
+    projectKey: string,
+    currentTaskId: string | undefined,
+    rawIds: readonly string[]
+  ): readonly string[] {
+    if (!Array.isArray(rawIds)) {
+      throw new TaskSpaceError(
+        400,
+        'invalid_task_dependency',
+        "'dependsOnTaskIds' must be an array of task IDs."
+      );
+    }
+    const uniqueIds: string[] = [];
+    const seen = new Set<string>();
+    for (const raw of rawIds) {
+      if (typeof raw !== 'string') {
+        throw new TaskSpaceError(
+          400,
+          'invalid_task_dependency',
+          "'dependsOnTaskIds' entries must be task ID strings."
+        );
+      }
+      const id = raw.trim();
+      if (id === '') {
+        throw new TaskSpaceError(
+          400,
+          'invalid_task_dependency',
+          "'dependsOnTaskIds' cannot contain empty task IDs."
+        );
+      }
+      if (!seen.has(id)) {
+        seen.add(id);
+        uniqueIds.push(id);
+      }
+    }
+    if (uniqueIds.length > TASK_SPACE_LIMITS.maxDependsOnCount) {
+      throw new TaskSpaceError(
+        400,
+        'invalid_request',
+        `'dependsOnTaskIds' exceeds maximum limit of ${TASK_SPACE_LIMITS.maxDependsOnCount} dependencies.`
+      );
+    }
+    if (currentTaskId !== undefined && seen.has(currentTaskId)) {
+      throw new TaskSpaceError(
+        400,
+        'task_dependency_cycle',
+        `Task '${currentTaskId}' cannot depend on itself.`
+      );
+    }
+    if (uniqueIds.length === 0) return [];
+
+    const activeTasks = this.#store.listTasksByProject(projectKey, { includeArchived: false });
+    const byId = new Map<string, TaskItem>();
+    for (const item of activeTasks) {
+      byId.set(item.taskId, item);
+    }
+    for (const depId of uniqueIds) {
+      if (!byId.has(depId)) {
+        throw new TaskSpaceError(
+          400,
+          'invalid_task_dependency',
+          `Dependency task '${depId}' does not exist as an active task in this project.`
+        );
+      }
+    }
+
+    if (currentTaskId !== undefined) {
+      const visited = new Set<string>();
+      const stack = [...uniqueIds];
+      while (stack.length > 0) {
+        const nodeId = stack.pop()!;
+        if (nodeId === currentTaskId) {
+          throw new TaskSpaceError(
+            400,
+            'task_dependency_cycle',
+            `Adding dependencies creates a cycle involving task '${currentTaskId}'.`
+          );
+        }
+        if (visited.has(nodeId)) continue;
+        visited.add(nodeId);
+        const node = byId.get(nodeId);
+        if (node !== undefined) {
+          for (const nextDep of node.dependsOnTaskIds) {
+            if (!visited.has(nextDep)) {
+              stack.push(nextDep);
+            }
+          }
+        }
+      }
+    }
+
+    return uniqueIds;
+  }
+
+  async #resolveProjectRoster(space: ProjectTaskSpace): Promise<ResolvedProjectRoster> {
+    const slotIds = [
+      space.managerRoleId,
+      space.roster.executorRoleId,
+      space.roster.designerRoleId,
+      space.roster.reviewerRoleId,
+      space.roster.verifierRoleId
+    ];
+    const uniqueRoleIds = [...new Set(slotIds.filter((id): id is string => id !== null))];
+    const resolvedMap = new Map<string, ResolvedRosterSlot>();
+
+    await Promise.all(
+      uniqueRoleIds.map(async (roleId) => {
+        if (this.#bridge.resolveRole === undefined) {
+          resolvedMap.set(roleId, {
+            roleId,
+            name: roleId,
+            archived: false,
+            permissionMode: null
+          });
+          return;
+        }
+        try {
+          const found = await this.#bridge.resolveRole(roleId);
+          if (found !== null) {
+            resolvedMap.set(roleId, {
+              roleId: found.roleId,
+              name: found.name,
+              archived: found.archived,
+              permissionMode: found.permissionMode ?? null
+            });
+            return;
+          }
+        } catch {
+          // Fall through to honest missing/archived marker.
+        }
+        resolvedMap.set(roleId, {
+          roleId,
+          name: '(已删除角色)',
+          archived: true,
+          permissionMode: null
+        });
+      })
+    );
+
+    const pick = (id: string | null): ResolvedRosterSlot | null =>
+      id === null ? null : (resolvedMap.get(id) ?? null);
+
+    return {
+      manager: pick(space.managerRoleId),
+      executor: pick(space.roster.executorRoleId),
+      designer: pick(space.roster.designerRoleId),
+      reviewer: pick(space.roster.reviewerRoleId),
+      verifier: pick(space.roster.verifierRoleId)
+    };
+  }
+
+  async #projectTaskViews(tasks: readonly TaskItem[]): Promise<readonly TaskItemView[]> {
+    const result = await this.#projectTaskViewsWithExtraChats(tasks, []);
+    return result.views;
+  }
+
+  async #projectTaskViewsWithExtraChats(
+    tasks: readonly TaskItem[],
+    extraChatIds: readonly string[]
+  ): Promise<{
+    readonly views: readonly TaskItemView[];
+    readonly pulseMap: ReadonlyMap<string, TaskExecutionPulse>;
+  }> {
+    const taskById = new Map<string, TaskItem>();
     for (const task of tasks) {
+      taskById.set(task.taskId, task);
+    }
+
+    const extraDepTasks: TaskItem[] = [];
+    for (const task of tasks) {
+      for (const depId of task.dependsOnTaskIds) {
+        if (!taskById.has(depId)) {
+          const dep = this.#store.getTask(depId);
+          if (dep !== undefined && dep.projectKey === task.projectKey) {
+            taskById.set(dep.taskId, dep);
+            extraDepTasks.push(dep);
+          }
+        }
+      }
+    }
+
+    const allTasksForPulse = extraDepTasks.length > 0 ? [...tasks, ...extraDepTasks] : tasks;
+    const links: { readonly chatId?: string | null; readonly dispatchId?: string | null }[] = [];
+    for (const task of allTasksForPulse) {
       if (task.activeChatId !== null || task.activeDispatchId !== null) {
         links.push({
           chatId: task.activeChatId,
@@ -2094,13 +3069,16 @@ export class TaskSpaceCoordinator {
         });
       }
     }
+    for (const chatId of extraChatIds) {
+      links.push({ chatId });
+    }
 
     const pulseMap =
       links.length > 0
         ? await this.#bridge.readExecutionPulses(links)
         : new Map<string, TaskExecutionPulse>();
 
-    return tasks.map((task): TaskItemView => {
+    const synthesizeBase = (task: TaskItem) => {
       const rawPulse =
         (task.activeChatId !== null ? pulseMap.get(task.activeChatId) : undefined) ??
         (task.activeDispatchId !== null ? pulseMap.get(task.activeDispatchId) : undefined);
@@ -2139,14 +3117,49 @@ export class TaskSpaceCoordinator {
         }
       }
 
+      return { task, pulse, sessionDetached, effectiveStatus, effectiveNeedsMeReason };
+    };
+
+    const baseById = new Map<string, ReturnType<typeof synthesizeBase>>();
+    for (const task of allTasksForPulse) {
+      baseById.set(task.taskId, synthesizeBase(task));
+    }
+
+    const views = tasks.map((task): TaskItemView => {
+      const base = baseById.get(task.taskId)!;
+      const total = task.dependsOnTaskIds.length;
+      let dependencyState: TaskDependencyState;
+      if (total === 0) {
+        dependencyState = { total: 0, completed: 0, ready: true, blockingTitles: [] };
+      } else {
+        let completed = 0;
+        const blockingTitles: string[] = [];
+        for (const depId of task.dependsOnTaskIds) {
+          const depBase = baseById.get(depId);
+          if (depBase !== undefined && depBase.effectiveStatus === 'done') {
+            completed += 1;
+          } else {
+            blockingTitles.push(depBase?.task.title ?? depId);
+          }
+        }
+        dependencyState = {
+          total,
+          completed,
+          ready: completed === total,
+          blockingTitles
+        };
+      }
       return {
         ...task,
-        effectiveStatus,
-        effectiveNeedsMeReason,
-        pulse,
-        sessionDetached
+        effectiveStatus: base.effectiveStatus,
+        effectiveNeedsMeReason: base.effectiveNeedsMeReason,
+        pulse: base.pulse,
+        sessionDetached: base.sessionDetached,
+        dependencyState
       };
     });
+
+    return { views, pulseMap };
   }
 
   #callerActorLabel(caller: TaskSpaceCaller): string {

@@ -1173,20 +1173,21 @@ export const CLI_COMMAND_SPECS: readonly CliCommandSpec[] = [
   },
   {
     command: 'dispatch start',
-    summary: 'Launch a supervised worker subtask in a new or existing worktree with Worker Preamble and zero-polling wakeup.',
-    usage: 'sidera dispatch start --title <title> [--topic <label>] [--subtopic <label>] [--worktree new|<absPath>] [--name <slug>] [--branch <branch>] [--base <baseRef>] [--repo <absPath>] [--role <id|name|current>] [--parent <chatId|current>] (--spec <text> | --spec-file <path>) [--model <provider/model>] [--thinking <level>] [--permission <mode>] [--retry-operation <uuid>] [--json]',
+    summary: 'Launch a supervised worker subtask in a new or existing worktree with Worker Preamble, project conventions, optional task binding, and zero-polling wakeup.',
+    usage: 'sidera dispatch start --title <title> [--task <taskId>] [--topic <label>] [--subtopic <label>] [--worktree new|<absPath>] [--name <slug>] [--branch <branch>] [--base <baseRef>] [--repo <absPath>] [--role <id|name|current>] [--parent <chatId|current>] (--spec <text> | --spec-file <path>) [--model <provider/model>] [--thinking <level>] [--permission <mode>] [--retry-operation <uuid>] [--json]',
     positionals: [],
     examples: [
-      'sidera dispatch start --title "Markdown Report" --topic "Release v2" --subtopic "导出报表" --worktree new --branch feat/md-report --spec-file /tmp/spec.md --json'
+      'sidera dispatch start --title "Markdown Report" --task tsk_0123456789abcdef --subtopic "导出报表" --worktree new --branch feat/md-report --spec-file /tmp/spec.md --json'
     ],
     safetyNotes: [
-      'Injects SIDERA_DISPATCH_ID, SIDERA_ORCHESTRATION_DEPTH=1, and Worker Preamble automatically.',
+      'Injects SIDERA_DISPATCH_ID, SIDERA_ORCHESTRATION_DEPTH=1, Project Collaboration Conventions, and Worker Preamble automatically.',
       'Coordinator should end its turn after starting workers and wait for <sidera_dispatch_wakeup>.'
     ],
     mutating: true,
     planAllowed: false,
     flags: [
       { name: '--title', type: 'string', valueHint: '<title>', required: true, description: 'Supervised subtask title.' },
+      { name: '--task', type: 'string', valueHint: '<taskId>', description: 'Optional Task Space card ID (tsk_...) to auto-bind and sync.' },
       { name: '--topic', type: 'string', valueHint: '<label>', description: 'Optional primary topic label for the worker chat.' },
       { name: '--subtopic', type: 'string', valueHint: '<label>', description: 'Optional subtopic display label for the worker chat.' },
       { name: '--worktree', type: 'string', valueHint: '<new|absPath>', description: '"new" (default) to provision an isolated worktree, or existing directory path.' },
@@ -1376,10 +1377,10 @@ export const CLI_COMMAND_SPECS: readonly CliCommandSpec[] = [
   {
     command: 'task create',
     summary: 'Create a persistent task card in the project Task Space (optionally dispatching to Manager or a role).',
-    usage: 'sidera task create --title <title> [--category feature|bugfix|maintenance|research] [--status backlog|in_progress|needs_me|done] [--needs-me question|review|blocked|manual] [--goal <md> | --goal-file <path>] [--progress <summary>] [--owner-role <role>] [--chat <chatId>] [--branch <b>] [--worktree <path>] [--project <dir>] [--dispatch-to-manager] [--assign-role <role>] [--retry-operation <uuid>] [--json]',
+    usage: 'sidera task create --title <title> [--category feature|bugfix|maintenance|research] [--status backlog|in_progress|needs_me|done] [--needs-me question|review|blocked|manual] [--subtopic <label>] [--depends-on <id1,id2>] [--commit <sha>] [--verification unverified|passed|failed] [--verification-summary <text>] [--goal <md> | --goal-file <path>] [--progress <summary>] [--owner-role <role>] [--chat <chatId>] [--branch <b>] [--worktree <path>] [--project <dir>] [--dispatch-to-manager] [--assign-role <role>] [--retry-operation <uuid>] [--json]',
     positionals: [],
     examples: [
-      'sidera task create --title "Export billing CSV" --category feature --goal "Support tax_rate_bps column" --json'
+      'sidera task create --title "Export billing CSV" --category feature --subtopic "导出" --goal "Support tax_rate_bps column" --json'
     ],
     safetyNotes: ['Denied in plan mode (403 plan_mode_readonly). Supports idempotent --retry-operation UUID.'],
     mutating: true,
@@ -1407,6 +1408,17 @@ export const CLI_COMMAND_SPECS: readonly CliCommandSpec[] = [
         enumValues: ['question', 'review', 'blocked', 'manual'],
         description: 'Reason when status is needs_me.'
       },
+      { name: '--subtopic', type: 'string', valueHint: '<label>', description: 'Subtopic lane label (<=120 chars).' },
+      { name: '--depends-on', type: 'string', valueHint: '<id1,id2>', description: 'Comma-separated prerequisite task IDs in the same project.' },
+      { name: '--commit', type: 'string', valueHint: '<sha>', description: 'Associated Git commit SHA or revision (<=64 chars).' },
+      {
+        name: '--verification',
+        type: 'string',
+        valueHint: '<unverified|passed|failed>',
+        enumValues: ['unverified', 'passed', 'failed'],
+        description: 'Verification status (default unverified).'
+      },
+      { name: '--verification-summary', type: 'string', valueHint: '<text>', description: 'Verification gate or review summary (<=8 KiB).' },
       { name: '--goal', type: 'string', valueHint: '<md>', description: 'Goal and acceptance summary (<=16 KiB).' },
       { name: '--goal-file', type: 'string', valueHint: '<path>', description: 'Read goal summary from UTF-8 file.' },
       { name: '--progress', type: 'string', valueHint: '<summary>', description: 'Initial progress brief (<=8 KiB).' },
@@ -1421,11 +1433,11 @@ export const CLI_COMMAND_SPECS: readonly CliCommandSpec[] = [
   },
   {
     command: 'task update',
-    summary: 'Update a task card status, progress brief, goal, linked chat/branch, or archive state with optional CAS revision.',
-    usage: 'sidera task update <taskId> [--title <t>] [--category feature|bugfix|maintenance|research] [--status backlog|in_progress|needs_me|done] [--needs-me question|review|blocked|manual|null] [--progress <summary>] [--goal <md> | --goal-file <path>] [--owner-role <role|null>] [--chat <chatId>] [--branch <b|null>] [--worktree <path|null>] [--archive | --unarchive] [--expected-revision <n>] [--json]',
+    summary: 'Update a task card status, progress brief, goal, dependencies, verification state, linked chat/branch, or archive state with optional CAS revision.',
+    usage: 'sidera task update <taskId> [--title <t>] [--category feature|bugfix|maintenance|research] [--status backlog|in_progress|needs_me|done] [--needs-me question|review|blocked|manual|null] [--subtopic <label|null>] [--depends-on <id1,id2|null>] [--commit <sha|null>] [--verification unverified|passed|failed] [--verification-summary <text>] [--progress <summary>] [--goal <md> | --goal-file <path>] [--owner-role <role|null>] [--chat <chatId>] [--branch <b|null>] [--worktree <path|null>] [--archive | --unarchive] [--expected-revision <n>] [--json]',
     positionals: [{ name: 'taskId', required: true, description: 'Task ID (tsk_...).' }],
     examples: [
-      'sidera task update tsk_0123456789abcdef --status in_progress --progress "Implemented FTS5 retriever" --expected-revision 1 --json'
+      'sidera task update tsk_0123456789abcdef --status in_progress --commit 3d51e03 --verification passed --progress "Implemented FTS5 retriever" --expected-revision 1 --json'
     ],
     safetyNotes: ['Denied in plan mode (403 plan_mode_readonly). Returns 409 revision_conflict on CAS mismatch.'],
     mutating: true,
@@ -1453,6 +1465,17 @@ export const CLI_COMMAND_SPECS: readonly CliCommandSpec[] = [
         enumValues: ['question', 'review', 'blocked', 'manual', 'null'],
         description: 'Updated needs_me reason or "null" to clear.'
       },
+      { name: '--subtopic', type: 'string', valueHint: '<label|null>', description: 'Updated subtopic lane label or "null" to clear.' },
+      { name: '--depends-on', type: 'string', valueHint: '<id1,id2|null>', description: 'Comma-separated prerequisite task IDs or "null" to clear.' },
+      { name: '--commit', type: 'string', valueHint: '<sha|null>', description: 'Updated commit SHA/revision or "null" to clear.' },
+      {
+        name: '--verification',
+        type: 'string',
+        valueHint: '<unverified|passed|failed>',
+        enumValues: ['unverified', 'passed', 'failed'],
+        description: 'Updated verification status.'
+      },
+      { name: '--verification-summary', type: 'string', valueHint: '<text>', description: 'Updated verification summary.' },
       { name: '--progress', type: 'string', valueHint: '<summary>', description: 'Latest concise progress summary.' },
       { name: '--goal', type: 'string', valueHint: '<md>', description: 'Updated task goal summary.' },
       { name: '--goal-file', type: 'string', valueHint: '<path>', description: 'Read updated goal from UTF-8 file.' },
@@ -1462,6 +1485,50 @@ export const CLI_COMMAND_SPECS: readonly CliCommandSpec[] = [
       { name: '--archive', type: 'boolean', description: 'Soft-archive the task card.' },
       { name: '--unarchive', type: 'boolean', description: 'Restore a soft-archived task card.' },
       { name: '--expected-revision', type: 'number', valueHint: '<n>', description: 'Optimistic lock expected revision.' }
+    ]
+  },
+  {
+    command: 'task conventions',
+    summary: 'Inspect or update project collaboration conventions (branch policy, repo docs, protected paths, verification gates, review policy) and team roster.',
+    usage: 'sidera task conventions [--project <dir>] [--branch-policy isolated_no_merge|verify_then_merge|direct_branch] [--base-branch <name>] [--branch-prefix <prefix>] [--docs <p1,p2|null>] [--protected <g1,g2|null>] [--verify-cmd <cmd1;;cmd2|null>] [--review-policy none|code_review|code_and_ux_review] [--manager-role <role|null>] [--executor-role <role|null>] [--designer-role <role|null>] [--reviewer-role <role|null>] [--verifier-role <role|null>] [--expected-revision <n>] [--json]',
+    positionals: [],
+    examples: [
+      'sidera task conventions --json',
+      'sidera task conventions --branch-policy isolated_no_merge --base-branch main --docs ARCHITECTURE.md,AGENTS.md --protected packages/**,package*.json --verify-cmd "npm run build;;npm run typecheck" --review-policy code_review --executor-role Coder --reviewer-role Reviewer --json'
+    ],
+    safetyNotes: [
+      'Read-only inspection (no write flags) is permitted in plan mode.',
+      'Write mutations are denied in plan mode (403 plan_mode_readonly).'
+    ],
+    mutating: false,
+    planAllowed: true,
+    flags: [
+      { name: '--project', aliases: ['--dir', '--repo'], type: 'string', valueHint: '<dir>', description: 'Project directory path.' },
+      {
+        name: '--branch-policy',
+        type: 'string',
+        valueHint: '<policy>',
+        enumValues: ['isolated_no_merge', 'verify_then_merge', 'direct_branch'],
+        description: 'Project branch isolation policy.'
+      },
+      { name: '--base-branch', type: 'string', valueHint: '<name>', description: 'Base branch name (e.g. main).' },
+      { name: '--branch-prefix', type: 'string', valueHint: '<prefix>', description: 'Default feature branch prefix (e.g. feat/).' },
+      { name: '--docs', type: 'string', valueHint: '<p1,p2|null>', description: 'Comma-separated relative repo doc paths or "null" to clear.' },
+      { name: '--protected', type: 'string', valueHint: '<g1,g2|null>', description: 'Comma-separated protected zero-diff paths/globs or "null" to clear.' },
+      { name: '--verify-cmd', type: 'string', valueHint: '<cmd1;;cmd2|null>', description: 'Verification commands separated by newline or ";;", or "null" to clear.' },
+      {
+        name: '--review-policy',
+        type: 'string',
+        valueHint: '<policy>',
+        enumValues: ['none', 'code_review', 'code_and_ux_review'],
+        description: 'Independent review policy.'
+      },
+      { name: '--manager-role', type: 'string', valueHint: '<role|null>', description: 'Default Manager role UUID/name or "null".' },
+      { name: '--executor-role', type: 'string', valueHint: '<role|null>', description: 'Roster Executor role UUID/name or "null".' },
+      { name: '--designer-role', type: 'string', valueHint: '<role|null>', description: 'Roster Designer role UUID/name or "null".' },
+      { name: '--reviewer-role', type: 'string', valueHint: '<role|null>', description: 'Roster Reviewer role UUID/name or "null".' },
+      { name: '--verifier-role', type: 'string', valueHint: '<role|null>', description: 'Roster Verifier role UUID/name or "null".' },
+      { name: '--expected-revision', type: 'number', valueHint: '<n>', description: 'Optimistic lock expected space revision.' }
     ]
   },
   {
@@ -1486,11 +1553,11 @@ export const CLI_COMMAND_SPECS: readonly CliCommandSpec[] = [
   },
   {
     command: 'task handoff',
-    summary: 'Relay a task to another role (or record human reply/takeover/verdict), optionally snapshotting the current chat for search.',
-    usage: 'sidera task handoff <taskId> [--kind role_relay|assign_role|assign_manager|human_reply|human_takeover|review_verdict] [--to-role <roleId|name>] [--to-chat <chatId>] [--note <msg> | --note-file <path>] [--share-current-chat] [--share-id <shareId>] [--worktree <path>] [--branch <b>] [--verdict approve|rework] [--expected-revision <n>] [--retry-operation <uuid>] [--json]',
+    summary: 'Relay a task to another role (or record human reply/takeover/verdict), optionally creating an isolated Git worktree or snapshotting the current chat for search.',
+    usage: 'sidera task handoff <taskId> [--kind role_relay|assign_role|assign_manager|human_reply|human_takeover|review_verdict] [--to-role <roleId|name>] [--to-chat <chatId>] [--note <msg> | --note-file <path>] [--share-current-chat] [--share-id <shareId>] [--create-worktree] [--worktree <path>] [--branch <b>] [--base <baseRef>] [--subtopic <label>] [--verdict approve|rework] [--expected-revision <n>] [--retry-operation <uuid>] [--json]',
     positionals: [{ name: 'taskId', required: true, description: 'Task ID (tsk_...).' }],
     examples: [
-      'sidera task handoff tsk_0123456789abcdef --to-role Coder --note "Design frozen, please implement" --share-current-chat --json'
+      'sidera task handoff tsk_0123456789abcdef --to-role Coder --create-worktree --branch feat/csv-export --subtopic "导出功能" --note "Design frozen, please implement" --share-current-chat --json'
     ],
     safetyNotes: ['Denied in plan mode (403 plan_mode_readonly). Delivers handoff prompt before atomic DB commit.'],
     mutating: true,
@@ -1509,8 +1576,11 @@ export const CLI_COMMAND_SPECS: readonly CliCommandSpec[] = [
       { name: '--note-file', type: 'string', valueHint: '<path>', description: 'Read handoff note from UTF-8 file.' },
       { name: '--share-current-chat', type: 'boolean', description: 'Automatically snapshot and index the source chat for on-demand search.' },
       { name: '--share-id', type: 'string', valueHint: '<shareId>', description: 'Attach an existing shareId to the handoff.' },
+      { name: '--create-worktree', type: 'boolean', description: 'Fail-closed: provision an isolated managed Git worktree before starting the target role chat.' },
       { name: '--worktree', type: 'string', valueHint: '<path>', description: 'Worktree directory path for the next role.' },
-      { name: '--branch', type: 'string', valueHint: '<branch>', description: 'Branch name snapshot.' },
+      { name: '--branch', type: 'string', valueHint: '<branch>', description: 'Branch name snapshot or branch name for --create-worktree.' },
+      { name: '--base', type: 'string', valueHint: '<baseRef>', description: 'Optional base branch/commit ref when --create-worktree is set.' },
+      { name: '--subtopic', type: 'string', valueHint: '<label>', description: 'Optional subtopic lane label for the task and target role chat.' },
       {
         name: '--verdict',
         type: 'string',

@@ -788,7 +788,8 @@ export async function createSideraApp(
       catalog: openedModules.catalog,
       dispatchCoordinator: activeDispatchCoordinator,
       workspaceRoots,
-      uiEvents
+      uiEvents,
+      worktreeManager
     });
     const taskSpaceCoordinator = new TaskSpaceCoordinator({
       store: taskSpaceStore,
@@ -802,6 +803,19 @@ export async function createSideraApp(
           ...(event.revision === undefined ? {} : { revision: event.revision })
         });
       }
+    });
+    activeDispatchCoordinator.setTaskSpaceHooks({
+      resolveProjectConventions: (worktreePath) =>
+        taskSpaceCoordinator.renderProjectConventionsBlock(worktreePath),
+      onDispatchEvent: (event) =>
+        taskSpaceCoordinator.syncFromDispatchEvent({
+          kind: event.kind,
+          dispatchId: event.dispatch.dispatchId,
+          workerChatId: event.dispatch.workerChatId,
+          worktreePath: event.dispatch.worktreePath,
+          branch: event.dispatch.branch,
+          summary: event.dispatch.summary
+        })
     });
 
     let closing = false;
@@ -993,6 +1007,7 @@ export async function createSideraApp(
       chat: openedModules.chat,
       worktreeManager,
       dispatchCoordinator: activeDispatchCoordinator,
+      taskSpaceCoordinator,
       authorizedRootsNow: () => workspaceRoots.getAuthorizedRoots(),
       defaultWorkspaceDirectory: path.join(options.dataDir, 'chat-workspace'),
       startedAt,

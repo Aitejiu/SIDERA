@@ -6,6 +6,7 @@ import { Plus, ChevronRight, RefreshCw, ArrowLeft, Archive, Copy, SquarePen, Mes
 import { useApp, useGet, api, by, id, Pop, active, notice, run, matches, Avatar, SearchBox, Pick, Menu, Modal, Tabs, Icon, Field, Empty, modes } from './core';
 import { Rich } from './Stream';
 import { Runtime, Connections } from './Systems';
+import { ROLE_PRESETS, type RolePreset } from './rolePresets';
 import { stringify } from 'yaml';
 export function Head({
   title,
@@ -143,7 +144,8 @@ export function Editor({
     [q, Q] = useState(''),
     [attached, A] = useState(0),
     [request, R] = useState(''),
-    [generation, G] = useState('');
+    [generation, G] = useState(''),
+    [activePreset, setActivePreset] = useState('');
   const {
     x,
     field,
@@ -206,9 +208,19 @@ export function Editor({
     }
   }
   const changeRuntime=runtimeId=>patch({runtimeId,model:undefined,thinking:undefined,permissionMode:undefined,authSource:'native_current',credentialIds:[]})
+  const applyPreset = (p: RolePreset) => {
+    setActivePreset(p.id);
+    patch({
+      name: p.name,
+      avatar: p.avatar,
+      description: p.description,
+      permissionMode: p.permissionMode,
+      instructions: p.instructions
+    });
+  };
   const recent=chats.filter(c=>c.roleId===item?.roleId&&c.status!=='archived')
   const form = <>
- {!item && <><Tabs items={['快速创建', 'AI 帮我创建']} value={mode} on={M} />{mode === 1 && <><Field multi label="希望智能体完成什么？" value={request} on={R} /><Save disabled={!request} on={build}>生成草案</Save>{generation && <button onClick={() => run(() => api('agent-builder/turns/' + generation + '/interrupt', {
+ {!item && <><Tabs items={['快速创建', 'AI 帮我创建']} value={mode} on={M} />{mode === 0 && !copy && <div className="rolePresetBar"><small>协作职能模板（一键预填）</small><div className="rolePresetList">{ROLE_PRESETS.map(p => <button type="button" key={p.id} className="rolePresetBtn" title={p.description} aria-pressed={activePreset === p.id} onClick={() => applyPreset(p)}><Avatar role={{ avatar: p.avatar, name: p.name }} /><span>{p.name}</span></button>)}</div></div>}{mode === 1 && <><Field multi label="希望智能体完成什么？" value={request} on={R} /><Save disabled={!request} on={build}>生成草案</Save>{generation && <button onClick={() => run(() => api('agent-builder/turns/' + generation + '/interrupt', {
           operationId: id()
         }))}>停止生成</button>}</>}</>}
  <Tabs bar items={['通用与模型','角色指令',...['skill','mcp'].map((k,i)=>(i?'MCP':'技能')+' '+x.resources.filter(v=>by(res,'resourceId',v.resourceId)?.kind===k).length)]} value={tab} on={v => {

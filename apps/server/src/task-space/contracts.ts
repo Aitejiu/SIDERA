@@ -26,16 +26,55 @@ export type TaskShareMode = (typeof TASK_SHARE_MODES)[number];
 export const TASK_SHARE_DELIVERY_MODES = ['send_now', 'stage_draft'] as const;
 export type TaskShareDeliveryMode = (typeof TASK_SHARE_DELIVERY_MODES)[number];
 
+export const PROJECT_BRANCH_POLICIES = [
+  'isolated_no_merge',
+  'verify_then_merge',
+  'direct_branch'
+] as const;
+export type ProjectBranchPolicy = (typeof PROJECT_BRANCH_POLICIES)[number];
+
+export const PROJECT_REVIEW_POLICIES = [
+  'none',
+  'code_review',
+  'code_and_ux_review'
+] as const;
+export type ProjectReviewPolicy = (typeof PROJECT_REVIEW_POLICIES)[number];
+
+export const TASK_VERIFICATION_STATUSES = ['unverified', 'passed', 'failed'] as const;
+export type TaskVerificationStatus = (typeof TASK_VERIFICATION_STATUSES)[number];
+
+export const PROJECT_DOC_CANDIDATES = [
+  'ARCHITECTURE.md',
+  'AGENTS.md',
+  'CLAUDE.md',
+  'REVIEW.md',
+  'DESIGN.md',
+  'CONTRIBUTING.md',
+  'README.md'
+] as const;
+
 export const TASK_SPACE_LIMITS = {
   maxTitleChars: 160,
   maxDisplayNameChars: 120,
+  maxSubtopicChars: 120,
+  maxCommitShaChars: 64,
   maxBlackboardBytes: 64 * 1024,
   maxGoalSummaryBytes: 16 * 1024,
   maxProgressSummaryBytes: 8 * 1024,
+  maxVerificationSummaryBytes: 8 * 1024,
   maxNoteBytes: 16 * 1024,
   maxSummaryMarkdownBytes: 32 * 1024,
   maxSearchLimit: 50,
-  maxWindowRadius: 10
+  maxWindowRadius: 10,
+  maxDependsOnCount: 20,
+  maxBaseBranchChars: 120,
+  maxBranchPrefixChars: 64,
+  maxDocPaths: 20,
+  maxDocPathChars: 200,
+  maxProtectedPaths: 30,
+  maxProtectedPathChars: 200,
+  maxVerificationCommands: 15,
+  maxVerificationCommandChars: 300
 } as const;
 
 export class TaskSpaceError extends Error {
@@ -67,12 +106,63 @@ export interface ProjectIdentity {
   readonly isWorktree: boolean;
 }
 
+export interface ProjectConventions {
+  readonly branchPolicy: ProjectBranchPolicy;
+  readonly baseBranch: string;
+  readonly branchPrefix: string;
+  readonly docPaths: readonly string[];
+  readonly protectedPaths: readonly string[];
+  readonly verificationCommands: readonly string[];
+  readonly reviewPolicy: ProjectReviewPolicy;
+}
+
+export const DEFAULT_PROJECT_CONVENTIONS: ProjectConventions = {
+  branchPolicy: 'verify_then_merge',
+  baseBranch: '',
+  branchPrefix: 'feat/',
+  docPaths: [],
+  protectedPaths: [],
+  verificationCommands: [],
+  reviewPolicy: 'none'
+};
+
+export interface ProjectTeamRoster {
+  readonly executorRoleId: string | null;
+  readonly designerRoleId: string | null;
+  readonly reviewerRoleId: string | null;
+  readonly verifierRoleId: string | null;
+}
+
+export const DEFAULT_PROJECT_TEAM_ROSTER: ProjectTeamRoster = {
+  executorRoleId: null,
+  designerRoleId: null,
+  reviewerRoleId: null,
+  verifierRoleId: null
+};
+
+export interface ResolvedRosterSlot {
+  readonly roleId: string;
+  readonly name: string;
+  readonly archived: boolean;
+  readonly permissionMode: string | null;
+}
+
+export interface ResolvedProjectRoster {
+  readonly manager: ResolvedRosterSlot | null;
+  readonly executor: ResolvedRosterSlot | null;
+  readonly designer: ResolvedRosterSlot | null;
+  readonly reviewer: ResolvedRosterSlot | null;
+  readonly verifier: ResolvedRosterSlot | null;
+}
+
 export interface ProjectTaskSpace {
   readonly projectKey: string;
   readonly displayName: string;
   readonly managerRoleId: string | null;
   readonly managerChatId: string | null;
   readonly blackboardMarkdown: string;
+  readonly conventions: ProjectConventions;
+  readonly roster: ProjectTeamRoster;
   readonly revision: number;
   readonly createdAt: string;
   readonly updatedAt: string;
@@ -112,11 +202,23 @@ export interface TaskItem {
   readonly activeDispatchId: string | null;
   readonly worktreePath: string | null;
   readonly branch: string | null;
+  readonly subtopic: string | null;
+  readonly dependsOnTaskIds: readonly string[];
+  readonly commitSha: string | null;
+  readonly verificationStatus: TaskVerificationStatus;
+  readonly verificationSummary: string;
   readonly sortOrder: number;
   readonly revision: number;
   readonly archivedAt: string | null;
   readonly createdAt: string;
   readonly updatedAt: string;
+}
+
+export interface TaskDependencyState {
+  readonly total: number;
+  readonly completed: number;
+  readonly ready: boolean;
+  readonly blockingTitles: readonly string[];
 }
 
 export interface TaskExecutionPulse {
@@ -144,6 +246,7 @@ export interface TaskItemView extends TaskItem {
   readonly effectiveNeedsMeReason: TaskNeedsMeReason | null;
   readonly pulse: TaskExecutionPulse | null;
   readonly sessionDetached: boolean;
+  readonly dependencyState: TaskDependencyState;
 }
 
 export interface TaskHandoff {
@@ -211,6 +314,9 @@ export interface ProjectTaskBoardView {
   readonly stats: TaskSpaceStats;
   readonly tasks: readonly TaskItemView[];
   readonly blackboardShares: readonly TaskShare[];
+  readonly detectedDocPaths: readonly string[];
+  readonly managerChatPulse: TaskExecutionPulse | null;
+  readonly resolvedRoster: ResolvedProjectRoster;
 }
 
 export interface TaskDetailView {
@@ -227,6 +333,8 @@ export interface UpdateProjectBoardInput {
   readonly managerChatId?: string | null;
   readonly blackboardMarkdown?: string;
   readonly appendBlackboardMarkdown?: string;
+  readonly conventions?: Partial<ProjectConventions>;
+  readonly roster?: Partial<ProjectTeamRoster>;
   readonly expectedRevision?: number;
 }
 
@@ -243,6 +351,11 @@ export interface CreateTaskInput {
   readonly activeDispatchId?: string | null;
   readonly worktreePath?: string | null;
   readonly branch?: string | null;
+  readonly subtopic?: string | null;
+  readonly dependsOnTaskIds?: readonly string[];
+  readonly commitSha?: string | null;
+  readonly verificationStatus?: TaskVerificationStatus;
+  readonly verificationSummary?: string;
   readonly dispatchToManager?: boolean;
   readonly assignRoleId?: string;
   readonly note?: string;
@@ -266,6 +379,11 @@ export interface UpdateTaskInput {
   readonly activeDispatchId?: string | null;
   readonly worktreePath?: string | null;
   readonly branch?: string | null;
+  readonly subtopic?: string | null;
+  readonly dependsOnTaskIds?: readonly string[];
+  readonly commitSha?: string | null;
+  readonly verificationStatus?: TaskVerificationStatus;
+  readonly verificationSummary?: string;
   readonly sortOrder?: number;
   readonly archived?: boolean;
   readonly expectedRevision?: number;
@@ -278,6 +396,9 @@ export interface HandoffTaskInput {
   readonly fromChatId?: string | null;
   readonly worktreePath?: string | null;
   readonly branch?: string | null;
+  readonly createWorktree?: boolean;
+  readonly baseBranch?: string | null;
+  readonly subtopic?: string | null;
   readonly note?: string;
   readonly shareSourceChat?: boolean;
   readonly shareId?: string | null;
@@ -361,6 +482,16 @@ export interface TaskResolvedRole {
   readonly roleId: string;
   readonly name: string;
   readonly archived: boolean;
+  readonly permissionMode?: string | null;
+}
+
+export interface TaskDispatchLifecycleEvent {
+  readonly kind: 'done' | 'ask' | 'reply' | 'escalated' | 'stopped';
+  readonly dispatchId: string;
+  readonly workerChatId: string;
+  readonly worktreePath: string;
+  readonly branch: string | null;
+  readonly summary: string | null;
 }
 
 export interface TaskCompletedTurnsRead {
@@ -413,6 +544,15 @@ export interface TaskExecutionBridge {
     readonly operationId?: string;
   }): Promise<void>;
   resolveRole?(roleRef: string): Promise<TaskResolvedRole | null>;
+  detectProjectDocs?(projectKey: string): Promise<readonly string[]>;
+  provisionWorktree?(input: {
+    readonly repoDir: string;
+    readonly slug: string;
+    readonly branch?: string;
+    readonly baseRef?: string;
+  }): Promise<{ readonly worktreePath: string; readonly branch: string }>;
+  rollbackProvisionedWorktree?(repoDir: string, worktreePath: string): Promise<void>;
+  inspectWorktreeHead?(worktreePath: string): Promise<string | null>;
 }
 
 export function isTaskCategory(value: unknown): value is TaskCategory {
@@ -445,5 +585,43 @@ export function isTaskShareDeliveryMode(value: unknown): value is TaskShareDeliv
   return (
     typeof value === 'string' &&
     (TASK_SHARE_DELIVERY_MODES as readonly string[]).includes(value)
+  );
+}
+
+export function isProjectBranchPolicy(value: unknown): value is ProjectBranchPolicy {
+  return (
+    typeof value === 'string' && (PROJECT_BRANCH_POLICIES as readonly string[]).includes(value)
+  );
+}
+
+export function isProjectReviewPolicy(value: unknown): value is ProjectReviewPolicy {
+  return (
+    typeof value === 'string' && (PROJECT_REVIEW_POLICIES as readonly string[]).includes(value)
+  );
+}
+
+export function isTaskVerificationStatus(value: unknown): value is TaskVerificationStatus {
+  return (
+    typeof value === 'string' && (TASK_VERIFICATION_STATUSES as readonly string[]).includes(value)
+  );
+}
+
+export function hasNonDefaultConventions(conventions: ProjectConventions): boolean {
+  return (
+    conventions.branchPolicy !== DEFAULT_PROJECT_CONVENTIONS.branchPolicy ||
+    conventions.baseBranch.trim() !== '' ||
+    conventions.docPaths.length > 0 ||
+    conventions.protectedPaths.length > 0 ||
+    conventions.verificationCommands.length > 0 ||
+    conventions.reviewPolicy !== DEFAULT_PROJECT_CONVENTIONS.reviewPolicy
+  );
+}
+
+export function hasAnyRosterMember(roster: ProjectTeamRoster): boolean {
+  return (
+    roster.executorRoleId !== null ||
+    roster.designerRoleId !== null ||
+    roster.reviewerRoleId !== null ||
+    roster.verifierRoleId !== null
   );
 }

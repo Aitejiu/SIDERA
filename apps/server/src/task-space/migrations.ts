@@ -93,13 +93,38 @@ export const SERVER_TASK_SPACE_MIGRATIONS: readonly ModuleMigration[] = [
         tokenize='trigram'
       );`
     ]
+  },
+  {
+    id: '0003-task-space-collaboration',
+    statements: [
+      `ALTER TABLE task_spaces ADD COLUMN conventions_json TEXT NOT NULL DEFAULT '{}';`,
+      `ALTER TABLE task_spaces ADD COLUMN roster_json TEXT NOT NULL DEFAULT '{}';`,
+      `ALTER TABLE task_items ADD COLUMN subtopic TEXT;`,
+      `ALTER TABLE task_items ADD COLUMN depends_on_json TEXT NOT NULL DEFAULT '[]';`,
+      `ALTER TABLE task_items ADD COLUMN commit_sha TEXT;`,
+      `ALTER TABLE task_items ADD COLUMN verification_status TEXT NOT NULL DEFAULT 'unverified';`,
+      `ALTER TABLE task_items ADD COLUMN verification_summary TEXT NOT NULL DEFAULT '';`
+    ]
   }
 ];
+
+const ADD_COLUMN_PATTERN = /^\s*ALTER\s+TABLE\s+([a-zA-Z_][a-zA-Z0-9_]*)\s+ADD\s+COLUMN\s+([a-zA-Z_][a-zA-Z0-9_]*)\b/i;
+
+function tableHasColumn(db: Database.Database, tableName: string, columnName: string): boolean {
+  const rows = db.prepare(`PRAGMA table_info(${tableName})`).all() as Array<{
+    readonly name: string;
+  }>;
+  return rows.some((row) => row.name === columnName);
+}
 
 export function applyTaskSpaceMigrations(db: Database.Database): void {
   db.transaction(() => {
     for (const migration of SERVER_TASK_SPACE_MIGRATIONS) {
       for (const statement of migration.statements) {
+        const match = ADD_COLUMN_PATTERN.exec(statement);
+        if (match !== null && tableHasColumn(db, match[1]!, match[2]!)) {
+          continue;
+        }
         db.exec(statement);
       }
     }

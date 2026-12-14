@@ -44,6 +44,7 @@ import {
   isValidWorktreeSlug,
   type WorktreeManager
 } from '../cli/worktree-manager.js';
+import type { TaskSpaceCaller, TaskSpaceCoordinator } from '../task-space/index.js';
 import {
   createWorkspaceAuthorizedRoots,
   inspectChatWorkspace,
@@ -69,6 +70,7 @@ export interface RegisterCliRoutesOptions {
   readonly chat: ChatModule;
   readonly worktreeManager?: WorktreeManager;
   readonly dispatchCoordinator?: DispatchCoordinator;
+  readonly taskSpaceCoordinator?: TaskSpaceCoordinator;
   readonly authorizedRootsNow?: () => WorkspaceAuthorizedRoots;
   readonly defaultWorkspaceDirectory: string;
   readonly startedAt: string;
@@ -390,6 +392,7 @@ export function registerCliRoutes(
     chat,
     worktreeManager,
     dispatchCoordinator,
+    taskSpaceCoordinator,
     defaultWorkspaceDirectory,
     startedAt,
     version
@@ -2683,8 +2686,11 @@ export function registerCliRoutes(
     );
   });
 
-  app.post('/api/cli/dispatches', async (request, reply) => {
-    const { caller } = await authorize(request, false);
+  const handleStartDispatch = async (
+    request: import('fastify').FastifyRequest,
+    reply: FastifyReply
+  ) => {
+    const { caller, permissionMode } = await authorize(request, false);
     const mgr = requireWorktreeManager();
     const coordinator = requireDispatchCoordinator();
     const body = asObject(request.body);
@@ -2776,6 +2782,67 @@ export function registerCliRoutes(
         ? body.worktree.trim()
         : 'new';
 
+    let taskId: string | undefined;
+    if (body.taskId !== undefined) {
+      if (typeof body.taskId !== 'string' || body.taskId.trim() === '') {
+        throw new CliHttpError(400, 'invalid_request', "'taskId' must be a non-empty string.");
+      }
+      taskId = body.taskId.trim();
+      if (taskSpaceCoordinator === undefined) {
+        throw new CliHttpError(
+          503,
+          'task_space_unavailable',
+          'TaskSpaceCoordinator is not available.'
+        );
+      }
+    }
+
+    let taskSpaceCaller: TaskSpaceCaller | undefined;
+    let preparedTask:
+      | Awaited<ReturnType<TaskSpaceCoordinator['prepareTaskForDispatch']>>
+      | undefined;
+
+    if (taskId !== undefined && taskSpaceCoordinator !== undefined) {
+      if (caller.mode === 'agent_session') {
+        let actorLabel = caller.roleId ?? caller.chatId;
+        try {
+          const parentRole = await catalog.service.getRole({ roleId: parentChat.roleId });
+          actorLabel = parentRole.name;
+        } catch {
+          // Keep roleId/chatId fallback label.
+        }
+        const callerProjectKey =
+          parentChat.directory !== undefined
+            ? await taskSpaceCoordinator.resolveProjectKeyForDirectory(parentChat.directory)
+            : null;
+        taskSpaceCaller = {
+          mode: 'agent_session',
+          chatId: caller.chatId,
+          roleId: parentChat.roleId,
+          actorLabel,
+          ...(permissionMode === undefined ? {} : { permissionMode }),
+          projectKey: callerProjectKey,
+          workspaceDirectory: parentChat.directory ?? null
+        };
+      } else {
+        taskSpaceCaller = { mode: 'local_owner', actorLabel: 'human' };
+      }
+
+      const preCheckDir =
+        worktreeArg !== 'new'
+          ? worktreeArg
+          : typeof body.repo === 'string' && body.repo.trim() !== ''
+            ? body.repo.trim()
+            : parentChat.directory ??
+              (typeof body.cwd === 'string' && body.cwd.trim() !== '' ? body.cwd.trim() : undefined);
+
+      preparedTask = await taskSpaceCoordinator.prepareTaskForDispatch({
+        taskId,
+        caller: taskSpaceCaller,
+        ...(preCheckDir === undefined ? {} : { candidateWorkspaceDir: preCheckDir })
+      });
+    }
+
     let worktreePath: string;
     let repoRoot: string | undefined;
     let branch: string | null = null;
@@ -2789,9 +2856,9 @@ export function registerCliRoutes(
           ? deriveWorktreeSlugFromBranch(body.branch)
           : deriveDispatchSlugFromTitle(title));
       const repoSource =
-        typeof body.repo === 'string'
+        typeof body.repo === 'string' && body.repo.trim() !== ''
           ? body.repo
-          : parentChat.directory;
+          : (parentChat.directory ?? preparedTask?.task.projectKey);
       const createdWt = await mgr.createWorktree({
         caller,
         name: slug,
@@ -2817,13 +2884,31 @@ export function registerCliRoutes(
       assertChatWorktreeNotRemoving(worktreePath);
     }
 
+    if (preparedTask !== undefined && taskSpaceCoordinator !== undefined && taskSpaceCaller !== undefined) {
+      try {
+        await taskSpaceCoordinator.assertWorkspaceMatchesTask(
+          preparedTask.task.taskId,
+          worktreePath,
+          taskSpaceCaller
+        );
+      } catch (error) {
+        if (createdNewWorktree && repoRoot !== undefined) {
+          await mgr.rollbackCreatedWorktree(repoRoot, worktreePath);
+        }
+        throw error;
+      }
+    }
+
     let workerChat: ChatSummary | undefined;
     const dispatchTopic =
       typeof body.topic === 'string' && body.topic.trim() !== '' ? body.topic.trim() : undefined;
     const dispatchSubtopic =
       typeof body.subtopic === 'string' && body.subtopic.trim() !== ''
         ? body.subtopic.trim()
-        : undefined;
+        : preparedTask !== undefined
+          ? (preparedTask.task.subtopic ??
+            Array.from(preparedTask.task.title).slice(0, 48).join(''))
+          : undefined;
     try {
       workerChat = await chat.service.create({
         roleId: role.roleId,
@@ -2856,12 +2941,42 @@ export function registerCliRoutes(
         worktreePath,
         branch,
         managedWorktree,
+        ...(preparedTask === undefined
+          ? {}
+          : {
+              task: {
+                taskId: preparedTask.task.taskId,
+                title: preparedTask.task.title,
+                goalSummary: preparedTask.task.goalSummary
+              },
+              projectConventionsMarkdown: preparedTask.conventionsBlock
+            }),
         ...(operationId === undefined ? {} : { operationId })
       });
+
+      if (
+        preparedTask !== undefined &&
+        taskSpaceCoordinator !== undefined &&
+        taskSpaceCaller !== undefined
+      ) {
+        await taskSpaceCoordinator.bindDispatchToTask({
+          taskId: preparedTask.task.taskId,
+          dispatchId: dispatch.dispatchId,
+          workerRoleId: role.roleId,
+          workerChatId: workerChat.chatId,
+          fromChatId: parentChatId,
+          worktreePath,
+          branch,
+          subtopic: dispatchSubtopic ?? null,
+          title,
+          caller: taskSpaceCaller
+        });
+      }
 
       const responseData = {
         ...dispatch,
         roleId: role.roleId,
+        ...(preparedTask === undefined ? {} : { taskId: preparedTask.task.taskId }),
         ...(workerChat.topic === undefined ? {} : { topic: workerChat.topic }),
         ...(workerChat.subtopic === undefined ? {} : { subtopic: workerChat.subtopic })
       };
@@ -2878,7 +2993,10 @@ export function registerCliRoutes(
       }
       throw error;
     }
-  });
+  };
+
+  app.post('/api/cli/dispatches', handleStartDispatch);
+  app.post('/api/cli/dispatches/start', handleStartDispatch);
 
   app.post('/api/cli/dispatches/done', async (request, reply) => {
     const { caller } = await authorize(request, false);

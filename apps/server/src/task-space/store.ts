@@ -3,9 +3,16 @@ import { randomBytes } from 'node:crypto';
 import type Database from 'better-sqlite3';
 
 import {
+  DEFAULT_PROJECT_CONVENTIONS,
+  DEFAULT_PROJECT_TEAM_ROSTER,
+  isProjectBranchPolicy,
+  isProjectReviewPolicy,
+  isTaskVerificationStatus,
   TASK_SPACE_LIMITS,
   TaskSpaceError,
+  type ProjectConventions,
   type ProjectTaskSpace,
+  type ProjectTeamRoster,
   type TaskCategory,
   type TaskConversationTurn,
   type TaskHandoff,
@@ -16,7 +23,8 @@ import {
   type TaskShare,
   type TaskShareMode,
   type TaskShareTargetKind,
-  type TaskStatus
+  type TaskStatus,
+  type TaskVerificationStatus
 } from './contracts.js';
 import { redactSharedConversationSecrets } from './redact.js';
 import type { TaskConversationRetriever } from './retriever.js';
@@ -27,6 +35,8 @@ interface SqliteSpaceRow {
   readonly manager_role_id: string | null;
   readonly manager_chat_id: string | null;
   readonly blackboard_markdown: string;
+  readonly conventions_json?: string;
+  readonly roster_json?: string;
   readonly revision: number;
   readonly created_at: string;
   readonly updated_at: string;
@@ -46,6 +56,11 @@ interface SqliteTaskRow {
   readonly active_dispatch_id: string | null;
   readonly worktree_path: string | null;
   readonly branch: string | null;
+  readonly subtopic?: string | null;
+  readonly depends_on_json?: string;
+  readonly commit_sha?: string | null;
+  readonly verification_status?: string;
+  readonly verification_summary?: string;
   readonly sort_order: number;
   readonly revision: number;
   readonly archived_at: string | null;
@@ -88,6 +103,71 @@ interface SqliteShareRow {
   readonly created_at: string;
 }
 
+function parseStringList(raw: unknown): readonly string[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.filter((item): item is string => typeof item === 'string');
+}
+
+function parseConventionsJson(raw: string | undefined): ProjectConventions {
+  if (!raw) return DEFAULT_PROJECT_CONVENTIONS;
+  try {
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+      return DEFAULT_PROJECT_CONVENTIONS;
+    }
+    return {
+      branchPolicy: isProjectBranchPolicy(parsed.branchPolicy)
+        ? parsed.branchPolicy
+        : DEFAULT_PROJECT_CONVENTIONS.branchPolicy,
+      baseBranch:
+        typeof parsed.baseBranch === 'string'
+          ? parsed.baseBranch
+          : DEFAULT_PROJECT_CONVENTIONS.baseBranch,
+      branchPrefix:
+        typeof parsed.branchPrefix === 'string'
+          ? parsed.branchPrefix
+          : DEFAULT_PROJECT_CONVENTIONS.branchPrefix,
+      docPaths: parseStringList(parsed.docPaths),
+      protectedPaths: parseStringList(parsed.protectedPaths),
+      verificationCommands: parseStringList(parsed.verificationCommands),
+      reviewPolicy: isProjectReviewPolicy(parsed.reviewPolicy)
+        ? parsed.reviewPolicy
+        : DEFAULT_PROJECT_CONVENTIONS.reviewPolicy
+    };
+  } catch {
+    return DEFAULT_PROJECT_CONVENTIONS;
+  }
+}
+
+function parseRosterJson(raw: string | undefined): ProjectTeamRoster {
+  if (!raw) return DEFAULT_PROJECT_TEAM_ROSTER;
+  try {
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+      return DEFAULT_PROJECT_TEAM_ROSTER;
+    }
+    const readSlot = (val: unknown): string | null =>
+      typeof val === 'string' && val.trim() !== '' ? val.trim() : null;
+    return {
+      executorRoleId: readSlot(parsed.executorRoleId),
+      designerRoleId: readSlot(parsed.designerRoleId),
+      reviewerRoleId: readSlot(parsed.reviewerRoleId),
+      verifierRoleId: readSlot(parsed.verifierRoleId)
+    };
+  } catch {
+    return DEFAULT_PROJECT_TEAM_ROSTER;
+  }
+}
+
+function parseDependsOnJson(raw: string | undefined): readonly string[] {
+  if (!raw) return [];
+  try {
+    return parseStringList(JSON.parse(raw) as unknown);
+  } catch {
+    return [];
+  }
+}
+
 function mapSpaceRow(row: SqliteSpaceRow): ProjectTaskSpace {
   return {
     projectKey: row.project_key,
@@ -95,6 +175,8 @@ function mapSpaceRow(row: SqliteSpaceRow): ProjectTaskSpace {
     managerRoleId: row.manager_role_id,
     managerChatId: row.manager_chat_id,
     blackboardMarkdown: row.blackboard_markdown,
+    conventions: parseConventionsJson(row.conventions_json),
+    roster: parseRosterJson(row.roster_json),
     revision: row.revision,
     createdAt: row.created_at,
     updatedAt: row.updated_at
@@ -102,6 +184,11 @@ function mapSpaceRow(row: SqliteSpaceRow): ProjectTaskSpace {
 }
 
 function mapTaskRow(row: SqliteTaskRow): TaskItem {
+  const verificationStatus: TaskVerificationStatus = isTaskVerificationStatus(
+    row.verification_status
+  )
+    ? row.verification_status
+    : 'unverified';
   return {
     taskId: row.task_id,
     projectKey: row.project_key,
@@ -116,6 +203,11 @@ function mapTaskRow(row: SqliteTaskRow): TaskItem {
     activeDispatchId: row.active_dispatch_id,
     worktreePath: row.worktree_path,
     branch: row.branch,
+    subtopic: row.subtopic ?? null,
+    dependsOnTaskIds: parseDependsOnJson(row.depends_on_json),
+    commitSha: row.commit_sha ?? null,
+    verificationStatus,
+    verificationSummary: row.verification_summary ?? '',
     sortOrder: row.sort_order,
     revision: row.revision,
     archivedAt: row.archived_at,
@@ -184,6 +276,8 @@ export interface UpdateSpaceStoreInput {
   readonly managerChatId?: string | null;
   readonly blackboardMarkdown?: string;
   readonly appendBlackboardMarkdown?: string;
+  readonly conventions?: ProjectConventions;
+  readonly roster?: ProjectTeamRoster;
   readonly expectedRevision?: number;
   readonly nowIso: string;
 }
@@ -202,6 +296,11 @@ export interface CreateTaskStoreInput {
   readonly activeDispatchId: string | null;
   readonly worktreePath: string | null;
   readonly branch: string | null;
+  readonly subtopic: string | null;
+  readonly dependsOnTaskIds: readonly string[];
+  readonly commitSha: string | null;
+  readonly verificationStatus: TaskVerificationStatus;
+  readonly verificationSummary: string;
   readonly nowIso: string;
 }
 
@@ -217,6 +316,11 @@ export interface UpdateTaskStorePatch {
   readonly activeDispatchId?: string | null;
   readonly worktreePath?: string | null;
   readonly branch?: string | null;
+  readonly subtopic?: string | null;
+  readonly dependsOnTaskIds?: readonly string[];
+  readonly commitSha?: string | null;
+  readonly verificationStatus?: TaskVerificationStatus;
+  readonly verificationSummary?: string;
   readonly sortOrder?: number;
   readonly archived?: boolean;
 }
@@ -242,6 +346,7 @@ export interface CommitHandoffStoreInput {
     readonly activeDispatchId?: string | null;
     readonly worktreePath?: string | null;
     readonly branch?: string | null;
+    readonly subtopic?: string | null;
   };
   readonly nowIso: string;
 }
@@ -326,6 +431,18 @@ export class TaskSpaceStore {
     return row ? mapTaskRow(row) : undefined;
   }
 
+  findTaskByActiveDispatchId(dispatchId: string): TaskItem | undefined {
+    const row = this.#db
+      .prepare(
+        `SELECT * FROM task_items
+         WHERE active_dispatch_id = ? AND archived_at IS NULL
+         ORDER BY updated_at DESC
+         LIMIT 1`
+      )
+      .get(dispatchId) as SqliteTaskRow | undefined;
+    return row ? mapTaskRow(row) : undefined;
+  }
+
   updateSpace(input: UpdateSpaceStoreInput): ProjectTaskSpace {
     const run = this.#db.transaction((): ProjectTaskSpace => {
       const existing = this.getSpace(input.projectKey);
@@ -351,12 +468,15 @@ export class TaskSpaceStore {
           );
         }
         const displayName = input.displayName ?? input.defaultDisplayName;
+        const conventionsJson = JSON.stringify(input.conventions ?? DEFAULT_PROJECT_CONVENTIONS);
+        const rosterJson = JSON.stringify(input.roster ?? DEFAULT_PROJECT_TEAM_ROSTER);
         this.#db
           .prepare(
             `INSERT INTO task_spaces (
               project_key, display_name, manager_role_id, manager_chat_id,
-              blackboard_markdown, revision, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, 1, ?, ?)`
+              blackboard_markdown, conventions_json, roster_json,
+              revision, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`
           )
           .run(
             input.projectKey,
@@ -364,6 +484,8 @@ export class TaskSpaceStore {
             input.managerRoleId ?? null,
             input.managerChatId ?? null,
             blackboard,
+            conventionsJson,
+            rosterJson,
             input.nowIso,
             input.nowIso
           );
@@ -401,6 +523,8 @@ export class TaskSpaceStore {
         input.managerRoleId === undefined ? existing.managerRoleId : input.managerRoleId;
       const nextManagerChatId =
         input.managerChatId === undefined ? existing.managerChatId : input.managerChatId;
+      const nextConventions = input.conventions ?? existing.conventions;
+      const nextRoster = input.roster ?? existing.roster;
 
       const res = this.#db
         .prepare(
@@ -409,6 +533,8 @@ export class TaskSpaceStore {
                manager_role_id = ?,
                manager_chat_id = ?,
                blackboard_markdown = ?,
+               conventions_json = ?,
+               roster_json = ?,
                revision = revision + 1,
                updated_at = ?
            WHERE project_key = ? AND revision = ?`
@@ -418,6 +544,8 @@ export class TaskSpaceStore {
           nextManagerRoleId,
           nextManagerChatId,
           nextBlackboard,
+          JSON.stringify(nextConventions),
+          JSON.stringify(nextRoster),
           input.nowIso,
           input.projectKey,
           existing.revision
@@ -446,9 +574,10 @@ export class TaskSpaceStore {
           `INSERT INTO task_items (
             task_id, project_key, title, category, status, needs_me_reason,
             goal_summary, progress_summary, owner_role_id, active_chat_id,
-            active_dispatch_id, worktree_path, branch, sort_order,
-            revision, archived_at, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, NULL, ?, ?)`
+            active_dispatch_id, worktree_path, branch,
+            subtopic, depends_on_json, commit_sha, verification_status, verification_summary,
+            sort_order, revision, archived_at, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, NULL, ?, ?)`
         )
         .run(
           taskId,
@@ -464,6 +593,11 @@ export class TaskSpaceStore {
           input.activeDispatchId,
           input.worktreePath,
           input.branch,
+          input.subtopic,
+          JSON.stringify(input.dependsOnTaskIds),
+          input.commitSha,
+          input.verificationStatus,
+          input.verificationSummary,
           sortOrder,
           input.nowIso,
           input.nowIso
@@ -528,6 +662,11 @@ export class TaskSpaceStore {
                active_dispatch_id = ?,
                worktree_path = ?,
                branch = ?,
+               subtopic = ?,
+               depends_on_json = ?,
+               commit_sha = ?,
+               verification_status = ?,
+               verification_summary = ?,
                sort_order = ?,
                archived_at = ?,
                revision = revision + 1,
@@ -546,6 +685,15 @@ export class TaskSpaceStore {
           patch.activeDispatchId === undefined ? existing.activeDispatchId : patch.activeDispatchId,
           patch.worktreePath === undefined ? existing.worktreePath : patch.worktreePath,
           patch.branch === undefined ? existing.branch : patch.branch,
+          patch.subtopic === undefined ? existing.subtopic : patch.subtopic,
+          JSON.stringify(
+            patch.dependsOnTaskIds === undefined
+              ? existing.dependsOnTaskIds
+              : patch.dependsOnTaskIds
+          ),
+          patch.commitSha === undefined ? existing.commitSha : patch.commitSha,
+          patch.verificationStatus ?? existing.verificationStatus,
+          patch.verificationSummary ?? existing.verificationSummary,
           patch.sortOrder ?? existing.sortOrder,
           nextArchivedAt,
           nowIso,
@@ -619,6 +767,7 @@ export class TaskSpaceStore {
                active_dispatch_id = ?,
                worktree_path = ?,
                branch = ?,
+               subtopic = ?,
                revision = revision + 1,
                updated_at = ?
            WHERE task_id = ? AND revision = ?`
@@ -632,6 +781,7 @@ export class TaskSpaceStore {
           u.activeDispatchId === undefined ? existing.activeDispatchId : u.activeDispatchId,
           u.worktreePath === undefined ? existing.worktreePath : u.worktreePath,
           u.branch === undefined ? existing.branch : u.branch,
+          u.subtopic === undefined ? existing.subtopic : u.subtopic,
           input.nowIso,
           existing.taskId,
           existing.revision
@@ -799,8 +949,9 @@ export class TaskSpaceStore {
       .prepare(
         `INSERT INTO task_spaces (
           project_key, display_name, manager_role_id, manager_chat_id,
-          blackboard_markdown, revision, created_at, updated_at
-        ) VALUES (?, ?, NULL, NULL, '', 1, ?, ?)`
+          blackboard_markdown, conventions_json, roster_json,
+          revision, created_at, updated_at
+        ) VALUES (?, ?, NULL, NULL, '', '{}', '{}', 1, ?, ?)`
       )
       .run(projectKey, defaultDisplayName, nowIso, nowIso);
     return this.getSpace(projectKey)!;

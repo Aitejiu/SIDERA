@@ -91,6 +91,14 @@ function optionalNumber(raw: unknown, field: string): number | undefined {
   return raw;
 }
 
+function optionalStringArray(raw: unknown, field: string): readonly string[] | undefined {
+  if (raw === undefined) return undefined;
+  if (!Array.isArray(raw) || raw.some((item) => typeof item !== 'string')) {
+    throw new TaskSpaceError(400, 'invalid_request', `'${field}' must be an array of strings.`);
+  }
+  return raw as string[];
+}
+
 function optionalOperationId(raw: unknown): string | undefined {
   if (raw === undefined) return undefined;
   if (typeof raw !== 'string') {
@@ -234,6 +242,8 @@ export function registerTaskSpaceRoutes(
       'managerChatId',
       'blackboardMarkdown',
       'appendBlackboardMarkdown',
+      'conventions',
+      'roster',
       'expectedRevision'
     ]);
 
@@ -248,6 +258,78 @@ export function registerTaskSpaceRoutes(
     );
     const expectedRevision = optionalInteger(body.expectedRevision, 'expectedRevision');
 
+    let conventions: UpdateProjectBoardInput['conventions'];
+    if (body.conventions !== undefined) {
+      const convObj = asObject(body.conventions, 'conventions');
+      assertAllowedKeys(
+        convObj,
+        [
+          'branchPolicy',
+          'baseBranch',
+          'branchPrefix',
+          'docPaths',
+          'protectedPaths',
+          'verificationCommands',
+          'reviewPolicy'
+        ],
+        'conventions'
+      );
+      const branchPolicy = optionalString(convObj.branchPolicy, 'conventions.branchPolicy');
+      const baseBranch = optionalString(convObj.baseBranch, 'conventions.baseBranch');
+      const branchPrefix = optionalString(convObj.branchPrefix, 'conventions.branchPrefix');
+      const docPaths = optionalStringArray(convObj.docPaths, 'conventions.docPaths');
+      const protectedPaths = optionalStringArray(
+        convObj.protectedPaths,
+        'conventions.protectedPaths'
+      );
+      const verificationCommands = optionalStringArray(
+        convObj.verificationCommands,
+        'conventions.verificationCommands'
+      );
+      const reviewPolicy = optionalString(convObj.reviewPolicy, 'conventions.reviewPolicy');
+      conventions = {
+        ...(branchPolicy === undefined ? {} : { branchPolicy: branchPolicy as never }),
+        ...(baseBranch === undefined ? {} : { baseBranch }),
+        ...(branchPrefix === undefined ? {} : { branchPrefix }),
+        ...(docPaths === undefined ? {} : { docPaths }),
+        ...(protectedPaths === undefined ? {} : { protectedPaths }),
+        ...(verificationCommands === undefined ? {} : { verificationCommands }),
+        ...(reviewPolicy === undefined ? {} : { reviewPolicy: reviewPolicy as never })
+      };
+    }
+
+    let roster: UpdateProjectBoardInput['roster'];
+    if (body.roster !== undefined) {
+      const rosterObj = asObject(body.roster, 'roster');
+      assertAllowedKeys(
+        rosterObj,
+        ['executorRoleId', 'designerRoleId', 'reviewerRoleId', 'verifierRoleId'],
+        'roster'
+      );
+      const executorRoleId = optionalNullableString(
+        rosterObj.executorRoleId,
+        'roster.executorRoleId'
+      );
+      const designerRoleId = optionalNullableString(
+        rosterObj.designerRoleId,
+        'roster.designerRoleId'
+      );
+      const reviewerRoleId = optionalNullableString(
+        rosterObj.reviewerRoleId,
+        'roster.reviewerRoleId'
+      );
+      const verifierRoleId = optionalNullableString(
+        rosterObj.verifierRoleId,
+        'roster.verifierRoleId'
+      );
+      roster = {
+        ...(executorRoleId === undefined ? {} : { executorRoleId }),
+        ...(designerRoleId === undefined ? {} : { designerRoleId }),
+        ...(reviewerRoleId === undefined ? {} : { reviewerRoleId }),
+        ...(verifierRoleId === undefined ? {} : { verifierRoleId })
+      };
+    }
+
     const input: UpdateProjectBoardInput = {
       ...(project === undefined ? {} : { project }),
       ...(displayName === undefined ? {} : { displayName }),
@@ -255,6 +337,8 @@ export function registerTaskSpaceRoutes(
       ...(managerChatId === undefined ? {} : { managerChatId }),
       ...(blackboardMarkdown === undefined ? {} : { blackboardMarkdown }),
       ...(appendBlackboardMarkdown === undefined ? {} : { appendBlackboardMarkdown }),
+      ...(conventions === undefined ? {} : { conventions }),
+      ...(roster === undefined ? {} : { roster }),
       ...(expectedRevision === undefined ? {} : { expectedRevision })
     };
     const updated = await coordinator.updateProjectBoard(input, caller);
@@ -308,6 +392,11 @@ export function registerTaskSpaceRoutes(
       'activeDispatchId',
       'worktreePath',
       'branch',
+      'subtopic',
+      'dependsOnTaskIds',
+      'commitSha',
+      'verificationStatus',
+      'verificationSummary',
       'dispatchToManager',
       'assignRoleId',
       'note',
@@ -338,6 +427,11 @@ export function registerTaskSpaceRoutes(
     const activeDispatchId = optionalNullableString(body.activeDispatchId, 'activeDispatchId');
     const worktreePath = optionalNullableString(body.worktreePath, 'worktreePath');
     const branch = optionalNullableString(body.branch, 'branch');
+    const subtopic = optionalNullableString(body.subtopic, 'subtopic');
+    const dependsOnTaskIds = optionalStringArray(body.dependsOnTaskIds, 'dependsOnTaskIds');
+    const commitSha = optionalNullableString(body.commitSha, 'commitSha');
+    const verificationStatus = optionalString(body.verificationStatus, 'verificationStatus');
+    const verificationSummary = optionalString(body.verificationSummary, 'verificationSummary');
     const dispatchToManager = optionalBoolean(body.dispatchToManager, 'dispatchToManager');
     const assignRoleId = optionalString(body.assignRoleId, 'assignRoleId');
     const note = optionalString(body.note, 'note');
@@ -355,6 +449,13 @@ export function registerTaskSpaceRoutes(
       ...(activeDispatchId === undefined ? {} : { activeDispatchId }),
       ...(worktreePath === undefined ? {} : { worktreePath }),
       ...(branch === undefined ? {} : { branch }),
+      ...(subtopic === undefined ? {} : { subtopic }),
+      ...(dependsOnTaskIds === undefined ? {} : { dependsOnTaskIds }),
+      ...(commitSha === undefined ? {} : { commitSha }),
+      ...(verificationStatus === undefined
+        ? {}
+        : { verificationStatus: verificationStatus as never }),
+      ...(verificationSummary === undefined ? {} : { verificationSummary }),
       ...(dispatchToManager === undefined ? {} : { dispatchToManager }),
       ...(assignRoleId === undefined ? {} : { assignRoleId }),
       ...(note === undefined ? {} : { note }),
@@ -393,6 +494,11 @@ export function registerTaskSpaceRoutes(
       'activeDispatchId',
       'worktreePath',
       'branch',
+      'subtopic',
+      'dependsOnTaskIds',
+      'commitSha',
+      'verificationStatus',
+      'verificationSummary',
       'sortOrder',
       'archived',
       'expectedRevision'
@@ -409,6 +515,11 @@ export function registerTaskSpaceRoutes(
     const activeDispatchId = optionalNullableString(body.activeDispatchId, 'activeDispatchId');
     const worktreePath = optionalNullableString(body.worktreePath, 'worktreePath');
     const branch = optionalNullableString(body.branch, 'branch');
+    const subtopic = optionalNullableString(body.subtopic, 'subtopic');
+    const dependsOnTaskIds = optionalStringArray(body.dependsOnTaskIds, 'dependsOnTaskIds');
+    const commitSha = optionalNullableString(body.commitSha, 'commitSha');
+    const verificationStatus = optionalString(body.verificationStatus, 'verificationStatus');
+    const verificationSummary = optionalString(body.verificationSummary, 'verificationSummary');
     const sortOrder = optionalNumber(body.sortOrder, 'sortOrder');
     const archived = optionalBoolean(body.archived, 'archived');
     const expectedRevision = optionalInteger(body.expectedRevision, 'expectedRevision');
@@ -425,6 +536,13 @@ export function registerTaskSpaceRoutes(
       ...(activeDispatchId === undefined ? {} : { activeDispatchId }),
       ...(worktreePath === undefined ? {} : { worktreePath }),
       ...(branch === undefined ? {} : { branch }),
+      ...(subtopic === undefined ? {} : { subtopic }),
+      ...(dependsOnTaskIds === undefined ? {} : { dependsOnTaskIds }),
+      ...(commitSha === undefined ? {} : { commitSha }),
+      ...(verificationStatus === undefined
+        ? {}
+        : { verificationStatus: verificationStatus as never }),
+      ...(verificationSummary === undefined ? {} : { verificationSummary }),
       ...(sortOrder === undefined ? {} : { sortOrder }),
       ...(archived === undefined ? {} : { archived }),
       ...(expectedRevision === undefined ? {} : { expectedRevision })
@@ -446,6 +564,9 @@ export function registerTaskSpaceRoutes(
       'fromChatId',
       'worktreePath',
       'branch',
+      'createWorktree',
+      'baseBranch',
+      'subtopic',
       'note',
       'shareSourceChat',
       'shareId',
@@ -477,6 +598,9 @@ export function registerTaskSpaceRoutes(
     const fromChatId = optionalNullableString(body.fromChatId, 'fromChatId');
     const worktreePath = optionalNullableString(body.worktreePath, 'worktreePath');
     const branch = optionalNullableString(body.branch, 'branch');
+    const createWorktree = optionalBoolean(body.createWorktree, 'createWorktree');
+    const baseBranch = optionalNullableString(body.baseBranch, 'baseBranch');
+    const subtopic = optionalNullableString(body.subtopic, 'subtopic');
     const note = optionalString(body.note, 'note');
     const shareSourceChat = optionalBoolean(body.shareSourceChat, 'shareSourceChat');
     const shareId = optionalNullableString(body.shareId, 'shareId');
@@ -494,6 +618,9 @@ export function registerTaskSpaceRoutes(
       ...(fromChatId === undefined ? {} : { fromChatId }),
       ...(worktreePath === undefined ? {} : { worktreePath }),
       ...(branch === undefined ? {} : { branch }),
+      ...(createWorktree === undefined ? {} : { createWorktree }),
+      ...(baseBranch === undefined ? {} : { baseBranch }),
+      ...(subtopic === undefined ? {} : { subtopic }),
       ...(note === undefined ? {} : { note }),
       ...(shareSourceChat === undefined ? {} : { shareSourceChat }),
       ...(shareId === undefined ? {} : { shareId }),

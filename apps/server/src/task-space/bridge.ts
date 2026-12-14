@@ -16,10 +16,12 @@ import {
 import { CliHttpError } from '../cli/auth.js';
 import type { DispatchCoordinator, DispatchRecord } from '../cli/dispatch-coordinator.js';
 import type { UiEventBus } from '../cli/ui-events.js';
+import type { WorktreeManager } from '../cli/worktree-manager.js';
 import { catalogErrorStatus } from '../routes/catalog.js';
 import type { PinnedAuthorizedRoot } from '../workspace-inspector.js';
 import type { WorkspaceRootRegistry } from '../workspace-root-registry.js';
 import {
+  PROJECT_DOC_CANDIDATES,
   TaskSpaceError,
   type ProjectIdentity,
   type TaskCompletedTurnsRead,
@@ -244,6 +246,7 @@ export interface ServerTaskExecutionBridgeDeps {
   readonly dispatchCoordinator: DispatchCoordinator;
   readonly workspaceRoots: WorkspaceRootRegistry;
   readonly uiEvents: UiEventBus;
+  readonly worktreeManager?: WorktreeManager;
   readonly summarizeConversation?: (input: {
     readonly chatId?: string;
     readonly title: string;
@@ -748,7 +751,12 @@ export function createServerTaskExecutionBridge(
       if (UUID_PATTERN.test(key)) {
         try {
           const role = await catalog.service.getRole({ roleId: key });
-          return { roleId: role.roleId, name: role.name, archived: role.archived };
+          return {
+            roleId: role.roleId,
+            name: role.name,
+            archived: role.archived,
+            permissionMode: role.permissionMode ?? null
+          };
         } catch {
           return null;
         }
@@ -774,7 +782,78 @@ export function createServerTaskExecutionBridge(
         );
       }
       const picked = candidates[0]!;
-      return { roleId: picked.roleId, name: picked.name, archived: picked.archived };
+      return {
+        roleId: picked.roleId,
+        name: picked.name,
+        archived: picked.archived,
+        permissionMode: picked.permissionMode ?? null
+      };
+    },
+
+    async detectProjectDocs(projectKey: string): Promise<readonly string[]> {
+      try {
+        const rootStat = lstatSync(projectKey);
+        if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) return [];
+      } catch {
+        return [];
+      }
+      const detected: string[] = [];
+      for (const candidate of PROJECT_DOC_CANDIDATES) {
+        const fullPath = path.join(projectKey, candidate);
+        try {
+          const st = lstatSync(fullPath);
+          if (!st.isSymbolicLink() && st.isFile()) {
+            detected.push(candidate);
+          }
+        } catch {
+          // Candidate doc does not exist; skip silently.
+        }
+      }
+      return detected;
+    },
+
+    async provisionWorktree(input): Promise<{ readonly worktreePath: string; readonly branch: string }> {
+      if (deps.worktreeManager === undefined) {
+        throw new TaskSpaceError(
+          501,
+          'not_supported',
+          'Worktree provisioning is not available in this server configuration.'
+        );
+      }
+      try {
+        const created = await deps.worktreeManager.createWorktree({
+          caller: { mode: 'local_owner', orchestrationDepth: 0 },
+          repo: input.repoDir,
+          name: input.slug,
+          ...(input.branch === undefined ? {} : { branch: input.branch }),
+          ...(input.baseRef === undefined ? {} : { base: input.baseRef }),
+          defaultBranchPrefix: 'feat'
+        });
+        return {
+          worktreePath: created.path,
+          branch: created.branch ?? input.branch ?? ''
+        };
+      } catch (error) {
+        throw mapExternalError(error);
+      }
+    },
+
+    async rollbackProvisionedWorktree(repoDir: string, worktreePath: string): Promise<void> {
+      if (deps.worktreeManager === undefined) return;
+      await deps.worktreeManager.rollbackCreatedWorktree(repoDir, worktreePath);
+    },
+
+    async inspectWorktreeHead(worktreePath: string): Promise<string | null> {
+      try {
+        const st = lstatSync(worktreePath);
+        if (st.isSymbolicLink() || !st.isDirectory()) return null;
+      } catch {
+        return null;
+      }
+      const res = await runSafeGit(worktreePath, ['rev-parse', '--short=12', 'HEAD']);
+      if (res.code !== 0) return null;
+      const sha = res.stdout.trim();
+      return /^[0-9a-f]{7,64}$/i.test(sha) ? sha : null;
     }
   };
 }

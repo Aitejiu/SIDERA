@@ -4,6 +4,7 @@ export { redactSharedConversationSecrets } from './redact.js';
 export { TaskConversationRetriever } from './retriever.js';
 export { TaskSpaceStore } from './store.js';
 export {
+  formatProjectConventionsBlock,
   TaskSpaceCoordinator,
   type TaskSpaceCoordinatorOptions,
   type TaskSpaceMutationEvent

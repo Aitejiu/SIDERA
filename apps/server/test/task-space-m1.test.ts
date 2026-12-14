@@ -333,7 +333,10 @@ describe('TASK-SPACE-M1 redaction & FTS5 hybrid retriever', () => {
   it('indexes completed turns with FTS5 BM25 (>=3 chars), 2-char CJK fallback, LIKE wildcard escaping, special punctuation safety, and window expansion', () => {
     const db = new Database(':memory:');
     try {
-      expect(SERVER_TASK_SPACE_MIGRATIONS.map((m) => m.id)).toEqual(['0002-task-space']);
+      expect(SERVER_TASK_SPACE_MIGRATIONS.map((m) => m.id)).toEqual([
+        '0002-task-space',
+        '0003-task-space-collaboration'
+      ]);
       applyTaskSpaceMigrations(db);
       const retriever = new TaskConversationRetriever(db);
 
@@ -1365,6 +1368,7 @@ describe('TASK-SPACE-M1 full-app HTTP, SSE, Git Linked Worktree & `sidera task` 
 
       const expectedTaskCommands = [
         'task board',
+        'task conventions',
         'task list',
         'task get',
         'task create',
