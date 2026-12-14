@@ -8,6 +8,7 @@ import {afterEach,expect,it,vi} from 'vitest'
 import {ctx,pixelAvatars} from './core'
 import {Editor} from './Studio'
 import {Runtime} from './Systems'
+import {TerminalDrawer,TerminalProvider,TerminalTrigger} from './workspace-terminal/WorkspaceTerminal'
 
 const host=document.createElement('div')
 const root=createRoot(host)
@@ -71,8 +72,56 @@ it('keeps all avatar names, sticky form actions and keyboard dismissal in the ro
  expect(document.activeElement).toBe(pick)
 })
 
+it('resizes the terminal from its visible height across viewport changes and reopening',async()=>{
+ // Model the live computed style returned by browsers, including fractional dvh.
+ const style={minHeight:'180px',maxHeight:'380px'}
+ vi.stubGlobal('getComputedStyle',()=>style)
+ const resize=(min:number,max:number)=>{
+  style.minHeight=min+'px'
+  style.maxHeight=max+'px'
+  flushSync(()=>window.dispatchEvent(new Event('resize')))
+ }
+ vi.stubGlobal('fetch',()=>new Promise(()=>{}))
+ document.body.append(host)
+ const current={chatId:'terminal-resize',directory:'/project'}
+ flushSync(()=>root.render(<ctx.Provider value={{...app,current,apps:[]}}>
+  <TerminalProvider reveal={()=>{}} hidden={false}><TerminalTrigger/><TerminalDrawer branch=""/></TerminalProvider>
+ </ctx.Provider>))
+ const trigger=button('.ptyTrigger')
+ click(trigger)
+ const grip=button('.ptyGrip')
+ const panel=grip.parentElement!
+ const check=(min:number,max:number,now:number)=>{
+  expect(['min','max','now'].map(k=>grip.getAttribute('aria-value'+k))).toEqual([min,max,now].map(String))
+  expect(panel.style.height).toBe(now+'px')
+ }
+ const key=(key:string)=>flushSync(()=>grip.dispatchEvent(new KeyboardEvent('keydown',{key,bubbles:true})))
+ grip.hasPointerCapture=()=>true
+ panel.getBoundingClientRect=()=>new DOMRect(0,0,390,844)
+ grip.dispatchEvent(new MouseEvent('pointermove',{clientY:344,bubbles:true}))
+ await vi.waitFor(()=>expect(grip.getAttribute('aria-valuenow')).toBe('380'))
+ check(180,380,380)
+ key('ArrowDown')
+ check(180,380,360)
+ resize(161,161)
+ check(161,161,161)
+ resize(180,540)
+ check(180,540,360)
+ key('ArrowUp')
+ check(180,540,380)
+ resize(180,560)
+ check(180,560,380)
+ click(trigger)
+ resize(180,322.46)
+ click(trigger)
+ check(180,322.46,322.46)
+ key('ArrowDown')
+ check(180,322.46,302.46)
+ localStorage.removeItem('astra:workspace-terminal-height')
+})
+
 // jsdom has no layout engine. Check the actual conditional rules separately from the DOM.
-const css=parse(['style','studio','dialogs'].map(name=>
+const css=parse(['style','studio','dialogs','workspace-terminal/panel'].map(name=>
  readFileSync(join(import.meta.dirname,name+'.css'),'utf8')).join('\n'))
 function declaration(selector:string,property:string,condition=''){
  let value:string|undefined
@@ -84,6 +133,12 @@ function declaration(selector:string,property:string,condition=''){
  })
  return value
 }
+it('applies matching terminal height limits at the phone breakpoint',()=>{
+ expect(declaration('.ptyPanel','min-height')).toBe('180px')
+ expect(declaration('.ptyPanel','max-height')).toBe('min(560px,60dvh)')
+ expect(declaration('.ptyPanel','min-height','media(max-width:600px)')).toBe('min(180px,46dvh)')
+ expect(declaration('.ptyPanel','max-height','media(max-width:600px)')).toBe('min(46dvh,380px)')
+})
 it('switches four KPI tracks to two in narrow containers and one below 350px',()=>{
  expect(declaration('.usageMetrics','grid-template-columns')).toBe('repeat(4,minmax(0,1fr))')
  expect(declaration('.usageMetrics','grid-template-columns','container(max-width:920px)')).toBe('repeat(2,minmax(0,1fr))')

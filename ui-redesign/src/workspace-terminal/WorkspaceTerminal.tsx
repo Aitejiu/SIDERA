@@ -1,4 +1,4 @@
-import {createContext,lazy,Suspense,useContext,useEffect,useRef,useState} from 'react'
+import {createContext,lazy,Suspense,useContext,useEffect,useLayoutEffect,useRef,useState} from 'react'
 import {ChevronDown,ExternalLink,Minus,Plus,Terminal,X} from 'lucide-react'
 import {api,base,Icon,notice,Pick,run,saved,useApp} from '../core'
 import './panel.css'
@@ -69,7 +69,7 @@ function useTerminals(reveal:()=>void,hidden:boolean){
     const cellHeight=Math.floor(Math.ceil((metrics.fontBoundingBoxAscent+metrics.fontBoundingBoxDescent)*ratio)*1.22)/ratio
     // Exclude the panel header, surface padding and xterm scrollbar before the first prompt.
     const cols=Math.max(20,Math.min(500,Math.floor((width-30)/metrics.width)))
-    const rows=Math.max(5,Math.min(200,Math.floor(((panel?.clientHeight||clamp(height))-50)/cellHeight)))
+    const rows=Math.max(5,Math.min(200,Math.floor(((panel?.clientHeight||estimateHeight(height))-50)/cellHeight)))
     const session:Session=await api(path,{cols,rows})
     version.current++
     setItems(old=>[...old.filter(x=>x.terminalId!==session.terminalId),session])
@@ -149,11 +149,33 @@ function NativeLauncher(){
   </div>
 }
 
-const clamp=(v:number)=>Math.max(180,Math.min(560,Math.round(innerHeight*.6),v))
+// Before the panel mounts, estimate the initial PTY size from the viewport.
+function estimateHeight(height:number){
+  return innerWidth<=600?Math.min(innerHeight*46/100,380,Math.max(180,height))
+    :Math.max(180,Math.min(560,innerHeight*60/100,height))
+}
 export function TerminalDrawer({branch}){
   const t=useTerminal()
   const {current}=useApp()
-  const {height,H}=t
+  const panel=useRef<HTMLElement>(null)
+  const [{min,max},setBounds]=useState({min:180,max:560})
+  useLayoutEffect(()=>{
+    if(!t.visible||!panel.current)return
+    const style=getComputedStyle(panel.current)
+    function measure(){
+      const min=parseFloat(style.minHeight)
+      setBounds({min,max:Math.max(min,parseFloat(style.maxHeight))})
+    }
+    measure()
+    window.addEventListener('resize',measure)
+    window.visualViewport?.addEventListener('resize',measure)
+    return ()=>{
+      window.removeEventListener('resize',measure)
+      window.visualViewport?.removeEventListener('resize',measure)
+    }
+  },[t.visible])
+  const clamp=(v:number)=>Math.max(min,Math.min(max,v))
+  const height=clamp(t.height)
   const tabs=useRef<HTMLDivElement>(null)
   const active=t.active
   useEffect(()=>{
@@ -167,12 +189,12 @@ export function TerminalDrawer({branch}){
     t.setQuotes(xs=>[...xs,'[终端 · '+label+']\n'+text])
     field.focus()
   }
-  return <section hidden={!t.visible} className="ptyPanel" aria-label="工作区交互终端" style={{height}}>
+  return <section ref={panel} hidden={!t.visible} className="ptyPanel" aria-label="工作区交互终端" style={{height}}>
     <div className="ptyGrip" role="separator" aria-label="调整终端高度" tabIndex={0} aria-orientation="horizontal"
-      aria-valuemin={180} aria-valuemax={clamp(560)} aria-valuenow={clamp(height)}
+      aria-valuemin={min} aria-valuemax={max} aria-valuenow={height}
       onPointerDown={e=>e.currentTarget.setPointerCapture(e.pointerId)}
-      onPointerMove={e=>{if(e.currentTarget.hasPointerCapture(e.pointerId))H(clamp(e.currentTarget.parentElement!.getBoundingClientRect().bottom-e.clientY))}}
-      onKeyDown={e=>{if(['ArrowUp','ArrowDown'].includes(e.key)){e.preventDefault();H(clamp(clamp(height)+(e.key==='ArrowUp'?20:-20)))}}}/>
+      onPointerMove={e=>{if(e.currentTarget.hasPointerCapture(e.pointerId))t.H(clamp(panel.current!.getBoundingClientRect().bottom-e.clientY))}}
+      onKeyDown={e=>{if(['ArrowUp','ArrowDown'].includes(e.key)){e.preventDefault();t.H(clamp(height+(e.key==='ArrowUp'?20:-20)))}}}/>
     <div className="ptyBar line">
       <div className="ptyTabs line" role="tablist" ref={tabs}>
         {t.items.map(s=><div className="ptyTab line" key={s.terminalId} data-active={active===s}>
