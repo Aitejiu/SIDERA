@@ -90,8 +90,11 @@ main.space{flex:1;gap:0}
  .focusTask>.line:last-child{gap:4px}
  .focusTask>.line:last-child button{padding-inline:7px}
  .taskRow>.line{gap:4px;padding:0 6px 4px 12px}
- .modal.sheet,.modal[aria-label="分享对话"]{width:100%;height:100dvh;max-height:none;border-radius:0;padding-block:env(safe-area-inset-top) env(safe-area-inset-bottom)}
- .modal:is(.sheet,[aria-label="分享对话"])>header{padding-block:8px}
+ /* Fullscreen dialogs own both insets, including drawers without a footer. */
+ .modal:is(.sheet,[aria-label="分享对话"]){width:100%;height:100dvh;max-width:none;max-height:none;border-radius:0;padding-block:env(safe-area-inset-top) env(safe-area-inset-bottom)}
+ .modal.sheet>header{padding-block:17px 8px}
+ .modal[aria-label="分享对话"]>header{padding-block:8px}
+ .modal:is(.sheet,[aria-label="分享对话"]) .modalFoot{padding-bottom:12px}
  .modal:is(.sheet,[aria-label="分享对话"])>header .icon{width:40px;height:40px}
  .modal.sheet[aria-label="任务详情"] .tabs{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:0}
  .modal.sheet .tabs button{min-height:44px;padding-inline:0;font-size:12px}

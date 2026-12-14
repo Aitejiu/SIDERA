@@ -86,8 +86,7 @@
 .toast:before{content:'';background:var(--accent,#465bb3);width:7px;height:7px;border-radius:50%;flex:none}
 @media(max-width:600px){
  .modal{--pad:15px}
- .shade:not(.spotlight) .modal:not(.sheet){max-width:calc(100vw - 16px);max-height:calc(100dvh - max(16px,env(safe-area-inset-top)) * 2)}
- .modal.sheet>header{padding-top:max(17px,env(safe-area-inset-top))}
+ :where(.shade:not(.spotlight)) .modal{max-width:calc(100vw - 16px);max-height:calc(100dvh - max(16px,env(safe-area-inset-top)) * 2)}
  .modalFoot{gap:5px;padding-bottom:calc(12px + env(safe-area-inset-bottom))}
  .modalFoot button{min-height:42px;font-size:12px;padding-inline:9px}
  .modal .pick,.popup [role=option]{min-height:42px}

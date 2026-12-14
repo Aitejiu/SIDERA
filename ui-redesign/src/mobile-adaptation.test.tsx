@@ -5,7 +5,7 @@ import {parse} from 'postcss'
 import {flushSync} from 'react-dom'
 import {createRoot} from 'react-dom/client'
 import {afterEach,expect,it,vi} from 'vitest'
-import {ctx,pixelAvatars} from './core'
+import {ctx,Modal,ModalFoot,pixelAvatars} from './core'
 import {Editor} from './Studio'
 import {Runtime} from './Systems'
 import {TerminalDrawer,TerminalProvider,TerminalTrigger} from './workspace-terminal/WorkspaceTerminal'
@@ -121,7 +121,7 @@ it('resizes the terminal from its visible height across viewport changes and reo
 })
 
 // jsdom has no layout engine. Check the actual conditional rules separately from the DOM.
-const css=parse(['style','studio','dialogs','workspace-terminal/panel'].map(name=>
+const css=parse(['style','studio','task-space/space','dialogs','workspace-terminal/panel'].map(name=>
  readFileSync(join(import.meta.dirname,name+'.css'),'utf8')).join('\n'))
 function declaration(selector:string,property:string,condition=''){
  let value:string|undefined
@@ -133,6 +133,34 @@ function declaration(selector:string,property:string,condition=''){
  })
  return value
 }
+it('keeps phone share and drawer dialogs fullscreen with only one safe area',()=>{
+ // Apply the phone rules in import order with nonzero insets, without needing layout.
+ let phone=''
+ css.walkAtRules('media',rule=>{
+  if(rule.nodes&&rule.params.replace(/\s/g,'')==='(max-width:600px)')
+   phone+=rule.nodes.join('\n').replaceAll('env(safe-area-inset-top)','44px').replaceAll('env(safe-area-inset-bottom)','34px')
+ })
+ document.body.append(host)
+ for(const title of ['分享对话','对话分享','任务详情','新建智能体']){
+  const drawer=title==='对话分享'||title==='任务详情'
+  const hasFooter=title!=='对话分享'
+  flushSync(()=>root.render(<><style>{phone}</style><Modal title={title} drawer={drawer} wide={!drawer}>
+   {hasFooter&&<ModalFoot/>}
+  </Modal></>))
+  const modal=document.querySelector('.modal')!
+  const box=getComputedStyle(modal)
+  if(title==='新建智能体'){
+   expect(box.maxWidth).toBe(innerWidth-16+'px')
+   expect(box.maxHeight).toBe(innerHeight-88+'px')
+   expect(getComputedStyle(modal.querySelector('.modalFoot')!).paddingBottom).toBe('46px')
+   continue
+  }
+  expect([box.width,box.height,box.maxWidth,box.maxHeight]).toEqual(['100%',innerHeight+'px','none','none'])
+  expect(box.paddingBlock).toBe('44px 34px')
+  expect(getComputedStyle(modal.querySelector('header')!).paddingTop).toBe(drawer?'17px':'8px')
+  if(hasFooter)expect(getComputedStyle(modal.querySelector('.modalFoot')!).paddingBottom).toBe('12px')
+ }
+})
 it('applies matching terminal height limits at the phone breakpoint',()=>{
  expect(declaration('.ptyPanel','min-height')).toBe('180px')
  expect(declaration('.ptyPanel','max-height')).toBe('min(560px,60dvh)')
