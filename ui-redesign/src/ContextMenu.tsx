@@ -1,3 +1,5 @@
+import {Terminal,Folder,Code2,ArrowUpRight} from 'lucide-react'
+import {PathTag,Empty} from './core'
 import {useEffect,useLayoutEffect,useRef,useState} from 'react'
 import {createPortal} from 'react-dom'
 import {api,Modal,notice,run,useApp} from './core'
@@ -91,9 +93,11 @@ export async function copyText(text:string){
 export function ExternalApps({chat,path}:any){
  const {apps,close}=useApp()
  return <Modal title="在外部应用打开" close={close}>
- {apps.filter(a=>a.available).map(a=><button key={a.id} onClick={()=>run(async()=>{
+ <PathTag path={path||chat.directory}/>
+ {!apps.some(a=>a.available)&&<Empty>未找到可用的本机应用</Empty>}
+ <div className="choiceList">{apps.filter(a=>a.available).map(a=><button className="choiceRow" key={a.id} onClick={()=>run(async()=>{
   await api('chats/'+chat.chatId+'/workspace/open-local',{appId:a.id,relativePath:a.kind==='terminal'?undefined:path})
   close()
- })}>{a.name}</button>)}
+ })}>{a.kind==='terminal'?<Terminal/>:a.id==='finder'?<Folder/>:<Code2/>}<b className="grow">{a.name}</b><small>{a.kind==='terminal'?'终端':a.id==='finder'?'系统':'编辑器'}</small><ArrowUpRight/></button>)}</div>
  </Modal>
 }

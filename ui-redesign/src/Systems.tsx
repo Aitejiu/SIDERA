@@ -1,3 +1,4 @@
+import {askConfirm,ModalFoot,Alert} from './core'
 import {Shelf} from './Navigation'
 import {useUpdates,Updates,Receipts} from './Updates'
 import { useState } from 'react';
@@ -125,16 +126,16 @@ function Register() {
     } = useForm({
       kind: 'opencode'
     });
-  return <Modal title="登记运行时" close={close}><Pick options={Object.values<any>(data || {}).map(x => ({
+  return <Modal title="登记运行时" close={close}><label>运行时类型<Pick label="运行时类型" options={Object.values<any>(data || {}).map(x => ({
       label: x.name,
       id: x.kind
     }))} value={x.kind} on={kind => patch({
       kind
-    })} />{field('executablePath', '可执行文件路径')}<Save on={async () => {
+    })} /></label>{field('executablePath', '可执行文件路径',{className:'monoPath',placeholder:'/usr/local/bin/cli'})}<ModalFoot close={close}><Save on={async () => {
       await api('runtimes', x);
       await refresh();
       close();
-    }}>登记并探测版本</Save></Modal>;
+    }}>登记并探测版本</Save></ModalFoot></Modal>;
 }
 const names = ['MCP 服务', 'API 密钥', '记忆连接'];
 export function Connections() {
@@ -165,7 +166,9 @@ export function Connections() {
         resourceId: x.resourceId,
         revision: x.revision
       }))}>测试连接</button>)}{!arch && <button onClick={() => run(async () => {
-        if (!confirm('确认操作 ' + (x.name||x.alias) + '？')) return;
+        if (!await askConfirm(tab===1?{
+          title:'吊销 API 密钥「'+x.alias+'」？',description:'吊销后绑定该凭据的请求将立即失效，此操作不可撤销。',tone:'danger',action:'立即吊销'
+        }:{title:'归档'+names[tab]+'「'+x.name+'」？',description:tab===0?'归档后新回合将不再挂载此 MCP 服务。':'归档后智能体将停止读写此记忆连接。',action:'归档'})) return;
         await api(['resources/' + x.resourceId + '/archive', 'credentials/' + x.credentialId + '/revoke', 'memory-connections/' + x.connectionId + '/archive'][tab], tab === 1 ? {
           expectedVersion: x.version
         } : {
@@ -274,7 +277,7 @@ function Connection({
       rows: 10
     }) : <><Tabs value={http} on={H} items={['STDIO', 'HTTP']} />{http ? field('url', '服务地址') : <>{field('command', '启动命令')}{field('args', '参数 · 每行一个', {
           multi: true
-        })}<div className="line">{field('cwd', '工作目录')}<Icon label="选择目录" i={FolderOpen} doIt={()=>run(async()=>{const r=await api('system/pick-path',{mode:'directory',prompt:'选择工作目录'});if(r.path)patch({cwd:r.path})})}/></div></>}</> : tab === 1 ? <>{!item && <><Pick options={[{
+        })}<div className="line pathInput">{field('cwd', '工作目录')}<Icon label="选择目录" i={FolderOpen} doIt={()=>run(async()=>{const r=await api('system/pick-path',{mode:'directory',prompt:'选择工作目录'});if(r.path)patch({cwd:r.path})})}/></div></>}</> : tab === 1 ? <>{!item && <><label>密钥用途<Pick label="密钥用途" options={[{
           id: 'model-provider',
           label: '模型供应商'
         }, {
@@ -282,15 +285,15 @@ function Connection({
           label: 'MCP 服务'
         }]} value={x.purpose} on={purpose => patch({
           purpose
-        })} />{field('providerId', '供应商')}</>}{field('secret', '密钥', {
+        })} /></label>{field('providerId', '供应商')}</>}{field('secret', '密钥', {
         type: 'password',
         autoComplete: 'new-password'
       })}</> : field('description', '说明', {
       multi: true
     })}
- <footer className="line">{tab === 0 && <button onClick={() => run(async () => probe({
+ <ModalFoot close={close} left={tab === 0 && <button onClick={() => run(async () => probe({
         definition: (await def()).definition
-      }))}><Activity />测试连接</button>}<div className="grow" /><Save disabled={tab === 1 && (!x.secret || !x.name)} on={save} /></footer></Modal>;
+      }))}><Activity />测试连接</button>}><Save disabled={tab === 1 && (!x.secret || !x.name)} on={save} /></ModalFoot></Modal>;
 }
 function Memory({
   item
@@ -305,17 +308,18 @@ function Memory({
       error
     } = useGet(p, tick),
     {
-      x,
+      x,patch,
       field
     } = useForm({});
-  return <Modal title={item.name} close={close}>{error?.message}
+  return <Modal title={item.name} sub="记忆条目" close={close}><Alert>{error?.message}</Alert>
  {data?.entities.map(entity=><section className="memoryEntity" key={entity.name}><b>{entity.name}</b><small>{entity.entityType}</small>
  {entity.observations.map(obs=><div className="row line" key={obs}><span className="grow">{obs}</span>
- {!item.archived&&<Icon i={Trash2} label="删除记忆" doIt={()=>run(async()=>{if(confirm('删除这条记忆？')){await api(p+'/delete',{entityName:entity.name,observation:obs});U(tick+1)}})}/>}</div>)}</section>)}
- {data&&!data.entities.length&&<small>暂无记忆</small>}{item.archived?'已归档':<>{field('entityName', '实体名称')}{field('observation', '记忆内容', {
+ {!item.archived&&<Icon i={Trash2} label="删除记忆" doIt={()=>run(async()=>{if(await askConfirm({title:'删除这条记忆？',description:'这条记忆将从「'+entity.name+'」中永久移除。',tone:'danger',action:'删除记忆',detail:<blockquote>{obs}</blockquote>})){await api(p+'/delete',{entityName:entity.name,observation:obs});U(tick+1)}})}/>}</div>)}</section>)}
+ {data&&!data.entities.length&&<small>暂无记忆</small>}{item.archived?<div className="pathTag">已归档 · 仅供查看</div>:<>{field('entityName', '实体名称')}{field('observation', '记忆内容', {
         multi: true
-      })}<Save on={async () => {
+      })}<ModalFoot close={close}><Save disabled={!x.entityName?.trim()||!x.observation?.trim()} on={async () => {
         await api(p, x);
+        patch({entityName:'',observation:''});
         U(tick + 1);
-      }}>新增记忆</Save></>}</Modal>;
+      }}>新增记忆</Save></ModalFoot></>}</Modal>;
 }

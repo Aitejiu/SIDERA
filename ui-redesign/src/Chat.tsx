@@ -1,3 +1,4 @@
+import {askConfirm,ModalFoot,PathTag} from './core'
 import {contextMenu,copyText,ExternalApps} from './ContextMenu'
 import {visibleText} from './task-space/shareText'
 import {Share2,Copy,Mail,Square,ExternalLink,Columns3,Settings2} from 'lucide-react'
@@ -19,9 +20,19 @@ export function Todo({
   return <div className="todos">{t.items.map((x, i) => <div className={'line ' + (x.status === 'completed' ? 'done' : '')} key={i}>{x.status === 'completed' ? <CheckCircle2 /> : <Circle />}{x.content}</div>)}</div>;
 }
 
+// The checkout may change or disappear before the user opens the archive.
+function branchKey(c){return 'astra:archived-branch:'+c.chatId}
+function rememberBranch(app,c,archived){
+ const git=app.work[c.chatId]?.git
+ if(!archived)localStorage.removeItem(branchKey(c))
+ else if(git?.branch)localStorage.setItem(branchKey(c),JSON.stringify({
+   branch:git.branch,repoRoot:git.repoRoot,isWorktree:git.isWorktree
+ }))
+}
 // A label never changes the physical directory used for execution.
 function topics(app,c){
- const git=app.work[c?.chatId]?.git, path=git?.repoRoot||c?.directory||''
+ const saved=c?.status==='archived'&&localStorage.getItem(branchKey(c))
+ const git=saved?JSON.parse(saved):app.work[c?.chatId]?.git, path=git?.repoRoot||c?.directory||''
  return {main:c?.topic||base(path)||'日常对话',sub:c?.subtopic||git?.branch||'',branch:git?.branch,path,linked:git?.isWorktree}
 }
 function Edit({value,save,cancel}:any){
@@ -33,16 +44,20 @@ function AssignTopic({c}:any){
  return <Modal title="设置主话题与子话题" close={app.close}>
  <Field label="主话题" value={m} on={M} list="projects"/><Field label="子话题" value={s} on={S} list="topics"/>
  {['projects','topics'].map((k,i)=><datalist key={k} id={k}>{[...new Set<string>(app.chats.map(x=>topics(app,x)[i?'sub':'main']))].map(x=><option value={x} key={x}/>)}</datalist>)}
- <small>工作目录 · {c.directory||'未绑定'}</small>
- <div className="line"><button onClick={()=>{run(async()=>{await app.tag([c],{});app.close()})}}>恢复默认</button><div className="grow"/><button className="primary" onClick={()=>{run(async()=>{await app.tag([c],{main:m.trim(),sub:s.trim()});app.close()})}}>保存</button></div></Modal>
+ <PathTag path={c.directory}/>
+ <ModalFoot close={app.close} left={<button onClick={()=>{run(async()=>{await app.tag([c],{});app.close()})}}>恢复默认</button>}><button className="primary" onClick={()=>{run(async()=>{await app.tag([c],{main:m.trim(),sub:s.trim()});app.close()})}}>保存</button></ModalFoot></Modal>
 }
 async function rename(app,c,title){
  if(title!==c.title){await api('chats/'+c.chatId,{expectedRevision:c.revision,title},'PATCH');await app.refresh()}
 }
 function actions(app,c,start,extra:any[]=[]){
  const path='chats/'+c.chatId,arch=c.status==='archived'
- const move=async suffix=>{if(!confirm((!suffix?'永久删除':arch?'恢复':'归档')+'此对话？'))return
- await api(path+suffix,{expectedRevision:c.revision},suffix?'POST':'DELETE');await app.refresh();if(app.current===c)app.go('chats')}
+ const move=async suffix=>{if(!await askConfirm(!suffix?{
+   title:'永久删除「'+c.title+'」？',description:'此操作将彻底清除该对话记录且无法恢复（不会删除磁盘上的本地项目文件）。',action:'永久删除',tone:'danger'
+ }:arch?{title:'恢复「'+c.title+'」？',description:'对话将回到原来的话题中。',action:'恢复对话',icon:ArchiveRestore}:{
+   title:'归档「'+c.title+'」？',description:'归档后对话将移入左栏底部「已归档」，历史消息与工作区分支均完整保留，随时可恢复。',action:'归档对话'
+ }))return
+ await api(path+suffix,{expectedRevision:c.revision},suffix?'POST':'DELETE');rememberBranch(app,c,suffix==='/archive');await app.refresh();if(app.current===c)app.go('chats')}
  async function summarize(){
  notice('正在总结标题…')
  const result=await api(path+'/summarize-title',{})
@@ -55,9 +70,38 @@ function actions(app,c,start,extra:any[]=[]){
  [Copy,'复制会话 ID',()=>copyText(c.chatId)],
  ...extra,
  (app.running===c.chatId||c.runState==='running')&&[Square,'停止运行',()=>api(path+'/stop',{operationId:crypto.randomUUID()})],
- [Archive,'归档',()=>move('/archive'),'danger']]
+ [Archive,'归档',()=>move('/archive'),'divider']]
 }
-function Group({rows,name,add,level,icon,children}:any){
+async function moveBranch(app,rows,restore){
+ const failed=new Map<string,string>()
+ for(const row of rows){
+  try{
+   await api('chats/'+row.chatId+(restore?'/unarchive':'/archive'),{expectedRevision:row.revision})
+   rememberBranch(app,row,!restore)
+  }catch{failed.set(row.chatId,row.title)}
+ }
+ await app.refresh()
+ const count=rows.length-failed.size
+ const message=(restore?'已恢复 ':'已归档 ')+count+' 条对话'
+ notice(failed.size?message+'，'+failed.size+' 条未完成：'+[...failed.values()].join('、'):message)
+ if(!restore&&rows.some(x=>x.chatId===app.current?.chatId&&!failed.has(x.chatId)))app.go('chats')
+}
+function RestoreBranch({rows,branch}){
+ const app=useApp()
+ const [chosen,choose]=useState<string[]>(rows.map(x=>x.chatId)),[busy,setBusy]=useState(false)
+ const all=chosen.length===rows.length
+ return <Modal title="恢复分支对话" close={app.close} sub={branch}>
+  <label className="line"><input type="checkbox" checked={all} onChange={()=>choose(all?[]:rows.map(x=>x.chatId))}/>整个分支 · {rows.length} 条对话</label>
+  <div className="choiceList">{rows.map(x=><label key={x.chatId} className="choiceRow">
+   <input type="checkbox" checked={chosen.includes(x.chatId)} onChange={e=>choose(e.target.checked?[...chosen,x.chatId]:chosen.filter(id=>id!==x.chatId))}/>
+   <span className="grow">{x.title}</span><small>{date(x.updatedAt)}</small></label>)}</div>
+  <ModalFoot close={app.close}><button className="primary" disabled={busy||!chosen.length} onClick={()=>run(async()=>{
+   setBusy(true)
+   try{await moveBranch(app,rows.filter(x=>chosen.includes(x.chatId)),true);app.close()}finally{setBusy(false)}
+  })}>{busy?'恢复中…':all?'恢复整个分支':'恢复所选 ('+chosen.length+')'}</button></ModalFoot>
+ </Modal>
+}
+function Group({rows,name,add,level,icon,children,branchRows}:any){
  const app=useApp(),[fold,F]=useState(false),[edit,E]=useState(false)
  const branch=level==='sub'?[...new Set(rows.map(x=>topics(app,x).branch).filter(Boolean))].join(' · '):''
  const scope=level==='main'?'topic':'subtopic'
@@ -69,17 +113,24 @@ function Group({rows,name,add,level,icon,children}:any){
    E(false)
  }
  const project=topics(app,rows[0]).path
+ const archived=rows[0].status==='archived'
+ const canMove=branchRows?.length&&branch&&branch!=='main'
+ const restore=()=>app.pop(<RestoreBranch branch={branch} rows={branchRows}/>)
  const menu=contextMenu([
   level!=='fixed'&&[Pencil,level==='main'?'重命名主话题':'重命名子话题',()=>E(true)],
   custom&&[RotateCcw,'恢复默认名称',()=>update('')],
-  add&&[Plus,'在此新建对话',add],
-  level!=='fixed'&&project&&[Columns3,'打开项目任务空间',()=>{app.openProject(project);app.mob(false)}]
+  add&&!archived&&[Plus,'在此新建对话',add],
+  level!=='fixed'&&project&&[Columns3,'打开项目任务空间',()=>{app.openProject(project);app.mob(false)}],
+  canMove&&(archived?[ArchiveRestore,'恢复分支对话…',restore,'divider']:[Archive,'归档分支…',async()=>{
+   if(await askConfirm({title:'归档分支「'+branch+'」？',description:'将此分支的 '+branchRows.length+' 条对话移入「已归档」，可整组或单独恢复。不会更改 Git 分支或工作目录。',action:'归档分支'}))
+     await moveBranch(app,branchRows,false)
+  },'divider'])
  ])
  return <section className={'branchGroup '+level}><div className="groupHead line" {...(!edit&&menu)}>
  {edit?<Edit value={name} cancel={()=>E(false)} save={update}/>:<>
- <button className="grow" aria-expanded={!fold} onClick={()=>F(!fold)}>{fold?<ChevronRight/>:<ChevronDown/>}{icon}<span className="grow cut" title={name}>{name}</span>{level!=='sub'&&<small>{rows.length}</small>}</button>
- {add&&<Icon i={Plus} label={'在 '+name+' 新建'} doIt={add}/>}</>}
- </div>{branch&&(branch!==name||custom)&&<small className="actual" title={branch}>{rows.some(x=>topics(app,x).linked)?<Waypoints/>:<GitBranch/>}{branch}</small>}
+ <button className="grow" aria-expanded={!fold} onClick={()=>F(!fold)}>{fold?<ChevronRight/>:<ChevronDown/>}{icon}<span className="branchLabel grow"><span className="cut" title={name}>{name}</span>{branch&&branch!==name&&<code title={branch} className="cut actual">{branch}</code>}</span>{level!=='sub'&&<small>{rows.length}</small>}</button>
+ {archived&&canMove?<Icon i={ArchiveRestore} label="恢复分支对话" doIt={restore}/>:!archived&&add&&<Icon i={Plus} label={'在 '+name+' 新建'} doIt={add}/>}</>}
+ </div>
  {!fold&&children}</section>
 }
 function ChatRow({c}:any){
@@ -102,7 +153,7 @@ function Side(){
  const [arch,A]=useState(false),[size,W]=saved('tree-width',292)
  const rows=cs=>cs.map(c=><ChatRow key={c.chatId} c={c}/>)
  const all=chats.filter(c=>(c.status==='archived')===arch)
- const pins=all.filter(c=>c.pinnedAt),rest=all.filter(c=>!c.pinnedAt)
+ const pins=arch?[]:all.filter(c=>c.pinnedAt),rest=all.filter(c=>!c.pinnedAt)
  const group=(cs,fn,render)=>[...new Set<string>(cs.map(fn))].map(k=>render(k,cs.filter(c=>fn(c)===k)))
  function create(cs){const first=cs[0],tag={main:first.topic,sub:first.subtopic,branch:topics(app,first).branch};fresh(first.roleId,first.directory,{tag})}
  return <aside className="side" style={{width:size}}>
@@ -117,14 +168,20 @@ function Side(){
 
  <div className="scroll grow outline">
  {pins.length>0&&<Group rows={pins} level="fixed" name="置顶" icon={<Pin/>}>{rows(pins)}</Group>}
- {view===1?<><small className="recentLabel">最近活跃</small>{rows(rest)}</>:group(all,c=>JSON.stringify([topics(app,c).path,topics(app,c).main]),(key,cs)=>{
+ {view===1&&!arch?<><small className="recentLabel">最近活跃</small>{rows(rest)}</>:group(all,c=>JSON.stringify([topics(app,c).path,topics(app,c).main]),(key,cs)=>{
  const {main:name,path}=topics(app,cs[0])
- const visible=cs.filter(c=>!c.pinnedAt)
+ const visible=cs.filter(c=>arch||!c.pinnedAt).sort((a,b)=>Number(topics(app,b).branch==='main')-Number(topics(app,a).branch==='main'))
  if(!visible.length&&(!path||arch))return null
  return (
  <Group key={key} rows={cs} level="main" name={name} icon={cs[0].directory?<Folder/>:<MessagesSquare/>} add={()=>fresh(undefined,cs[0].directory,{tag:{main:cs[0].topic}})}>
  {path&&!arch&&<ProjectNav path={path}/>}
- {group(visible,c=>topics(app,c).sub,(sub,xs)=>sub?<Group level="sub" key={sub} rows={xs} name={sub} icon={xs.some(x=>topics(app,x).linked)?<Waypoints/>:<GitBranch/>} add={()=>create(xs)}>{rows(xs)}</Group>:rows(xs))}
+ {group(visible,c=>JSON.stringify([topics(app,c).branch,topics(app,c).sub]),(key,xs)=>{
+  const {sub,branch}=topics(app,xs[0])
+  if(!sub)return rows(xs)
+  return <Group level="sub" key={key} rows={xs} name={sub}
+    branchRows={cs.filter(x=>topics(app,x).branch===branch)}
+    icon={xs.some(x=>topics(app,x).linked)?<Waypoints/>:<GitBranch/>} add={()=>create(xs)}>{rows(xs)}</Group>
+ })}
  </Group>)})}
  {!all.length&&<Empty>暂无{arch?'归档':''}对话</Empty>}
  </div>

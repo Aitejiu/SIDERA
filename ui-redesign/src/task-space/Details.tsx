@@ -1,3 +1,4 @@
+import {askConfirm,ModalFoot} from '../core'
 import {contextMenu} from '../ContextMenu'
 import {CircleDashed,Circle,CheckCircle2,UserRound} from 'lucide-react'
 import {useState} from 'react'
@@ -18,6 +19,7 @@ async function handoff(t,kind,note,extra={}){
  await api(endpoint(t)+'/handoff',{expectedRevision:t.revision,operationId:id(),kind,note,...extra})
  notice('已提交 · '+types[kind])
 }
+const archiveTask=t=>askConfirm({title:'归档任务「'+t.title+'」？',description:'归档后任务将移出活跃看板，关联对话不会受影响。',action:'归档任务'})
 export function taskMenu(app,t,open){
  const patch=async fields=>{
   await api(endpoint(t),{expectedRevision:t.revision,...fields},'PATCH')
@@ -30,7 +32,7 @@ export function taskMenu(app,t,open){
    {backlog:CircleDashed,in_progress:Circle,done:CheckCircle2}[status],'移至'+states[status],
    ()=>patch({status,needsMeReason:null}),i===0?'divider':''
   ]),
-  [Archive,'归档任务',()=>{if(confirm('归档此任务？'))return patch({archived:true})},'danger']
+  [Archive,'归档任务',async()=>{if(await archiveTask(t))return patch({archived:true})},'danger']
  ])
 }
 export function FocusTask({t,open}){
@@ -64,8 +66,8 @@ export function TaskEditor({space,t,close}:any){
  {status==='needs_me'&&<Pick label="待处理原因" options={options(reasons)} value={reason} on={R}/>}
  <Field label="目标" multi rows={3} value={goal} on={G}/>
  {t&&<Field label="当前进展" multi rows={3} value={progress} on={P}/>}
- <div className="line">{t&&<Action submit={async()=>{if(confirm('归档此任务？')){await api(endpoint(t),{expectedRevision:revision,archived:true},'PATCH');close()}}}><Archive/>归档</Action>}
- <span className="grow"/><Action className="primary" disabled={!title.trim()} submit={save}>{t?'保存更改':'创建任务'}</Action></div></>
+ <ModalFoot close={close} left={t&&<Action submit={async()=>{if(await archiveTask(t)){await api(endpoint(t),{expectedRevision:revision,archived:true},'PATCH');close()}}}><Archive/>归档</Action>}>
+ <Action className="primary" disabled={!title.trim()} submit={save}>{t?'保存更改':'创建任务'}</Action></ModalFoot></>
 }
 function Relay({t,space,close}){
  const app=useApp(),[role,R]=useState(space.managerRoleId||''),[chat,C]=useState(''),[note,N]=useState('')

@@ -822,11 +822,15 @@ progress {
   top: 14px;
   left: 50%;
   transform: translateX(-50%);
-  border-radius: 7px;
-  background: var(--ink);
-  color: var(--paper);
-  padding: 10px 15px;
-  box-shadow: var(--lift);
+  display:flex;
+  align-items:center;
+  gap:9px;
+  max-width:min(90vw,480px);
+  border-radius:18px;
+  border:1px solid var(--edge);
+  background:var(--panel);
+  padding:9px 16px;
+  box-shadow:var(--lift);
 }
 .resize {
   position: absolute;

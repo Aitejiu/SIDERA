@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useRef, useContext, createContext, useLayoutEffect } from 'react';
 import { createPortal } from 'react-dom';
-import { Check, ChevronDown, Search, X, Copy, Bot } from 'lucide-react';
+import { Check, ChevronDown, Search, X, Copy, Bot, CircleAlert, Archive, TriangleAlert, Folder, ArrowUpCircle, Send } from 'lucide-react';
 export type Row = Record<string, any>;
 export const id = () => crypto.randomUUID(),
   base = (s = '') => s.split('/').pop() || s,
@@ -105,11 +105,94 @@ export function SearchBox({
 }: any) {
   return <div className="search line"><Search /><input aria-label={hint} placeholder={hint} value={q} onChange={e => set(e.target.value)} />{q && <Icon label="清空" i={X} doIt={() => set('')} />}</div>;
 }
+type Confirmation={
+  title:string
+  description:string
+  action:string
+  tone?:'default'|'danger'
+  icon?:typeof Archive
+  detail?:React.ReactNode
+}
+type Request=Confirmation & {resolve:(value:boolean)=>void,trigger:HTMLElement}
+let requestDialog:((request:Request)=>void)|undefined
+
+export function askConfirm(options:Confirmation):Promise<boolean>{
+  const trigger=document.activeElement as HTMLElement
+  return new Promise(resolve=>{
+    if(!requestDialog)return resolve(false)
+    requestDialog({...options,resolve,trigger})
+  })
+}
+
+// Keep secondary confirmations independent of the form or sheet that opened them.
+export function ConfirmHost(){
+  const [queue,setQueue]=useState<Request[]>([])
+  const current=queue[0]
+  const target=useRef<HTMLButtonElement>(null)
+  useLayoutEffect(()=>{
+    requestDialog=request=>setQueue(prev=>[...prev,request])
+    return ()=>{requestDialog=undefined}
+  },[])
+  const finish=(answer:boolean)=>{
+    current.resolve(answer)
+    setQueue(q=>q.slice(1))
+  }
+  useLayoutEffect(()=>{
+    if(!current)return
+    const under=[...document.querySelectorAll<HTMLElement>('#root,.shade:not(.confirmLayer),.popup')].filter(el=>!el.inert)
+    under.forEach(el=>el.inert=true)
+    target.current?.focus()
+    return ()=>{
+      under.forEach(el=>el.inert=false)
+      current.trigger?.focus({preventScroll:true})
+    }
+  },[current])
+  if(!current)return null
+  const danger=current.tone==='danger'
+  const Badge=current.icon||(danger?TriangleAlert:current.action.includes('更新')?ArrowUpCircle:current.action.includes('发送')?Send:Archive)
+  return createPortal(<div className="shade confirmLayer" onMouseDown={e=>{
+    if(e.target===e.currentTarget){e.preventDefault();finish(false)}
+  }}>
+    <div role="alertdialog" aria-modal aria-labelledby="questionTitle" aria-describedby="questionText" className={'confirmBox'+(danger?' destructive':'')}
+      onKeyDown={e=>{
+        e.stopPropagation()
+        if(e.key==='Escape'){e.preventDefault();finish(false)}
+        if(e.key==='Tab'){
+          e.preventDefault()
+          const buttons=e.currentTarget.querySelectorAll('button')
+          buttons[document.activeElement===target.current?0:1].focus()
+        }
+      }}>
+      <div className="confirmBody">
+        <span className="confirmBadge"><Badge/></span>
+        <h2 id="questionTitle">{current.title}</h2>
+        <p id="questionText">{current.description}</p>
+        {current.detail}
+      </div>
+      <div className="modalFoot">
+        <button onClick={()=>finish(false)}>取消</button>
+        <button className="primary" ref={target} onClick={()=>finish(true)}>{current.action}</button>
+      </div>
+    </div>
+  </div>,document.body)
+}
+
+export function Alert({children}:React.PropsWithChildren){
+  return children?<div role="alert" className="line"><CircleAlert/>{children}</div>:null
+}
+export function PathTag({path}:{path:string}){
+  return <div className="line pathTag" title={path}><Folder/><code className="cut">{path||'未绑定工作目录'}</code></div>
+}
+export function ModalFoot({close,left,children}:any){
+  return <div className="modalFoot">{left&&<div className="footLeft">{left}</div>}
+    <button onClick={close}>取消</button>{children}</div>
+}
+
 export function Modal({
   title,
   close,
   children,
-  drawer = false, wide = false
+  sub, commands=false, drawer = false, wide = false
 }: any) {
   const ref = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
@@ -122,7 +205,7 @@ export function Modal({
       preventScroll: true
     });
   }, []);
-  return createPortal(<div className="shade" onMouseDown={e => {
+  return createPortal(<div className={commands?'shade spotlight':'shade'} onMouseDown={e => {
     if (e.target === e.currentTarget) close();
   }}><div ref={ref} tabIndex={-1} role="dialog" aria-modal aria-label={title} className={'modal '+(drawer?'sheet ': '')+(wide?'wide':'')} onKeyDown={e => {
       if (e.key === 'Escape') {
@@ -141,7 +224,7 @@ export function Modal({
           all[0]?.focus();
         }
       }
-    }}><header className="line"><h2 className="grow">{title}</h2><Icon label="关闭弹窗" i={X} doIt={close} /></header><div className="form">{children}</div></div></div>, document.body);
+    }}>{!commands&&<header className="line"><div className="grow"><h2>{title}</h2>{sub&&<small>{sub}</small>}</div><Icon label="关闭弹窗" i={X} doIt={close} /></header>}<div className="form">{children}</div></div></div>, document.body);
 }
 export function Pop({
   button,
@@ -158,14 +241,18 @@ export function Pop({
   useLayoutEffect(() => {
     if (!is) return;
     const el = box.current!,
-      a = anchor.current!,
-      r = a.getBoundingClientRect(),
-      up = r.top > innerHeight / 2;
-    Object.assign(el.style, {
-      maxHeight: Math.max(120, (up ? r.top : innerHeight - r.bottom) - 16) + 'px',
-      left: Math.max(8, Math.min(innerWidth - el.offsetWidth - 8, r.left)) + 'px',
-      [up ? 'bottom' : 'top']: (up ? innerHeight - r.top + 6 : r.bottom + 6) + 'px'
-    });
+      a = anchor.current!
+    const position=()=>{
+      const r=a.getBoundingClientRect(),up=r.top>innerHeight/2
+      Object.assign(el.style,{
+        maxHeight:Math.max(120,(up?r.top:innerHeight-r.bottom)-16)+'px',
+        left:Math.max(8,Math.min(innerWidth-el.offsetWidth-8,r.left))+'px',
+        bottom:up?innerHeight-r.top+6+'px':'auto',
+        top:up?'auto':r.bottom+6+'px'
+      })
+    }
+    position()
+    window.addEventListener('resize',position)
     const hide = (e: any) => {
       if (!a.contains(e.target) && !el.contains(e.target)) change(false);
     };
@@ -183,6 +270,7 @@ export function Pop({
       preventScroll: true
     });
     return () => {
+      window.removeEventListener('resize',position)
       document.removeEventListener('pointerdown', hide, true);
       document.removeEventListener('keydown', key, true);
     };

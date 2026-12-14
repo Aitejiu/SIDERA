@@ -1,3 +1,4 @@
+import {askConfirm} from './core'
 import {useEffect,useSyncExternalStore} from 'react'
 import {ArrowUp,ArrowUpCircle,CheckCircle2,RefreshCw,Copy,Clock3,LoaderCircle,CircleAlert} from 'lucide-react'
 import {api,clock,run,notice,useApp,runtimeEvents,Row} from './core'
@@ -92,13 +93,17 @@ export function useUpdates(rt:Row[]){
  const item=id=>items[id]
  const targets=rt.filter(({runtimeId:id})=>item(id)?.updateAvailable&&item(id).canOneClickUpdate&&!busy(id))
  const count=targets.length
- const batch=()=>{
-  if(!confirm('确认更新以下本机运行时？\n'+targets.map(x=>x.brand.name+' '+x.version+' → '+item(x.runtimeId).latestVersion).join('\n')))return
+ const batch=async()=>{
+  if(!await askConfirm({title:'批量更新 '+count+' 个本机运行时？',description:'同一包管理器的更新将依次执行。',action:'开始更新',
+   detail:<div className="versionList">{targets.map(x=><div key={x.runtimeId} className="line"><b className="grow">{x.brand.name}</b><code>{x.version} → {item(x.runtimeId).latestVersion}</code></div>)}</div>}))return
   publish({errors:{...state.errors,batch:''}})
   void submit(targets.map(x=>x.runtimeId),false,refresh,go)
  }
- const update=x=>{
-  if(confirm('确认更新本机运行时？'+(x.displayCommand?'\n'+x.displayCommand:'')))void submit([x.runtimeId],true,refresh,go)
+ const update=async x=>{
+  const brand=rt.find(r=>r.runtimeId===x.runtimeId)?.brand.name||x.kind
+  if(await askConfirm({title:'更新 '+brand+' 运行时？',action:'立即更新',
+   description:x.latestVersion?x.installedVersion+' → '+x.latestVersion:'当前版本 '+x.installedVersion+'，将通过内置更新通道升级。',
+   detail:x.displayCommand&&<pre>{x.displayCommand}</pre>}))void submit([x.runtimeId],true,refresh,go)
  }
  return {item,count,failed,update,errors,busy,jobs,
   button:<button disabled={checking} onClick={()=>readUpdates(true)}><RefreshCw/>{checking?'检查中…':'检查更新'}</button>,

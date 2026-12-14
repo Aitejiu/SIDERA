@@ -1,3 +1,4 @@
+import {askConfirm,ModalFoot,Alert} from './core'
 import {contextMenu} from './ContextMenu'
 import {Shelf} from './Navigation'
 import { useState, useEffect } from 'react';
@@ -72,7 +73,7 @@ function Library({skill}){
  const edit=(copy?)=>pop(skill?<NewSkill/>:<Editor copy={copy}/>)
  const assign=xs=>pop(<Assign xs={xs}/>)
  const archive=async(item)=>{
-   if(!item||!confirm('归档 '+item.name+'？'))return
+   if(!item||!await askConfirm({title:'归档'+title+'「'+item.name+'」？',description:'归档后可在筛选器的「已归档」中随时查看。',action:'归档'}))return
    await api((skill?'resources':'roles')+'/'+item[pk]+'/archive',{expectedRevision:item.revision})
    await refresh();go(section)
  }
@@ -91,7 +92,7 @@ function Library({skill}){
    if(!available.length){notice('请先将技能分配给智能体');assign([x]);return}
    const start=r=>fresh(r.roleId,undefined,{text:'/'+x.name+' '})
    if(available.length===1)start(available[0])
-   else pop(<Modal title="选择使用技能的智能体" close={()=>pop(null)}>{available.map(r=><button key={r.roleId} onClick={()=>start(r)}><Avatar role={r}/>{r.name}</button>)}</Modal>)
+   else pop(<Modal title="选择使用技能的智能体" close={()=>pop(null)}><div className="choiceList">{available.map(r=><button className="choiceRow" key={r.roleId} onClick={()=>start(r)}><RoleSummary role={r}/><ChevronRight/></button>)}</div></Modal>)
   }
   const menu=contextMenu(tab?[[File,'查看详情',()=>go(route)]]:[
     [MessageSquare,skill?'新建对话使用':'用此智能体新建对话',skill?useSkill:()=>fresh(x.roleId)],
@@ -216,7 +217,7 @@ export function Editor({
       A(0);
     }} />
  {!tab && <>
- <div className="identity line"><Pop width={224} button={<button title="选择头像" aria-label="选择头像"><Avatar role={x}/></button>}>{done=><div className="line wrap">{['⚡','🧠','💡','🧩','🔧','📝','🔍','💻'].map(e=><button key={e} onClick={()=>{patch({avatar:'emoji:'+e+':blue'});done()}}>{e}</button>)}<button onClick={()=>{patch({avatar:item?null:undefined});done()}}>恢复默认</button></div>}</Pop>
+ <div className="identity line"><Pop width={224} button={<button title="选择头像" aria-label="选择头像"><Avatar role={x}/></button>}>{done=><div className="avatarGrid">{['⚡','🧠','💡','🧩','🔧','📝','🔍','💻'].map(e=><button key={e} onClick={()=>{patch({avatar:'emoji:'+e+':blue'});done()}}>{e}</button>)}<button onClick={()=>{patch({avatar:item?null:undefined});done()}}>恢复默认</button></div>}</Pop>
  <div className="grow">{field('name','名称',{placeholder:'智能体名称'})}</div></div>
  {field('description','职责简介',{multi:true,rows:2})}
  <div className="line sectionLabel"><b className="grow">运行与权限</b><Icon i={RefreshCw} label="重新检查模型" doIt={()=>U(n=>n+1)}/></div>
@@ -261,12 +262,18 @@ export function Editor({
           resources: mounted ? x.resources.filter(r => r !== mounted) : [...x.resources, trim(o, 'resourceId revision')]
         })}>{mounted && <Check />}{o.name}</button>;
       })}<button onClick={() => go(tab === 2 ? 'skills' : 'connections')}>管理{tab === 2 ? '技能' : 'MCP 服务'}<ChevronRight /></button></>}
- <footer className="line wrap"><div className="grow" />{!item && <button onClick={close}>取消</button>}<Save disabled={!x.name?.trim()||!runtime||item?.archived} on={() => save()}>{item ? '保存修改' : x.model?'创建':'保存草稿'}</Save>{!item && <Save disabled={!x.name?.trim()||!runtime||!x.model} on={() => save(true)}>创建并开始对话</Save>}</footer></>;
+ <footer className={item?"line wrap":"modalFoot"}><div className="grow" />{!item && <button onClick={close}>取消</button>}<Save disabled={!x.name?.trim()||!runtime||item?.archived} on={() => save()}>{item ? '保存修改' : x.model?'创建':'保存草稿'}</Save>{!item && <Save disabled={!x.name?.trim()||!runtime||!x.model} on={() => save(true)}>创建并开始对话</Save>}</footer></>;
   return item?<div className="roleGrid"><div className="form editor">{form}</div>
  <div className="related"><b>最近对话</b>{recent.slice(0,8).map(c=><button key={c.chatId} onClick={()=>go('chats/'+c.chatId)}><MessageSquare/><span className="cut">{c.title}</span></button>)}
  {!recent.length&&<small>暂无对话</small>}
  <b>已挂载</b>{item.resources.map(v=>by(res,'resourceId',v.resourceId)).filter(Boolean).map(r=><button key={r.resourceId} onClick={()=>go(r.kind==='skill'?'skills/'+r.resourceId:'connections')}><Blocks/>{r.name}</button>)}
  {!item.resources.length&&<small>未挂载资源</small>}</div></div>:<Modal wide title="新建智能体" close={close}>{form}</Modal>;
+}
+function RoleSummary({role}){
+ const {configs,rt}=useApp()
+ const config=by(configs,'runtimeConfigId',role.runtimeConfigId)
+ const runtime=by(rt,'runtimeId',config?.runtimeId)
+ return <><Avatar role={role}/><span className="grow cut">{role.name}<small className="cut">{runtime?.brand.name||'未关联'} · {role.model?.modelId||config?.model?.modelId||'默认模型'}</small></span></>
 }
 function ScanSkills() {
   const {
@@ -281,17 +288,17 @@ function ScanSkills() {
     [tab, T] = useState(0),
     [keys, K] = useState<string[]>([]);
   return <Modal title="从本机导入技能" close={close} wide>
-  <button onClick={()=>run(async()=>{
+  <button className="browseSkills" onClick={()=>run(async()=>{
     const picked=await api('system/pick-path',{mode:'directory',prompt:'选择技能目录'})
     if(!picked.path)return
     await api('skills/import-directory',{directory:picked.path});await refresh();notice('已导入技能');close()
-  })}><Scan/>选择本地技能目录</button><SearchBox q={q} set={Q} /><Tabs value={tab} on={T} items={['全部', '新发现', '可更新', '已导入']} /><div className="scroll picker">{error?.message}{list.filter(x => matches(q, x.name,x.description) && (!tab || x.status === ['', 'new', 'update_available', 'already_up_to_date'][tab])).map(x => <label className="row line" key={x.key}><input type="checkbox" checked={keys.includes(x.key)} disabled={!x.importable} onChange={() => K(toggle(keys, x.key))} /><b className="grow">{x.name}</b><small>{x.fileCount} 个文件</small></label>)}</div><Save disabled={!keys.length} on={async () => {
+  })}><Scan/>选择本地技能目录</button><SearchBox q={q} set={Q} /><Tabs value={tab} on={T} items={['全部', '新发现', '可更新', '已导入']} /><div className="scroll picker choiceList"><Alert>{error?.message}</Alert>{list.filter(x => matches(q, x.name,x.description) && (!tab || x.status === ['', 'new', 'update_available', 'already_up_to_date'][tab])).map(x => <label className="choiceRow" key={x.key}><input type="checkbox" checked={keys.includes(x.key)} disabled={!x.importable} onChange={() => K(toggle(keys, x.key))} /><span className="grow cut"><b>{x.name}</b><small className="cut">{x.description}</small></span><small className="currentPath">{{new:'新发现',update_available:'可更新',already_up_to_date:'已导入'}[x.status]||'不可导入'}</small><small>{x.fileCount} 个文件</small></label>)}</div><ModalFoot close={close} left={<small>已选 {keys.length} 项</small>}><Save disabled={!keys.length} on={async () => {
       await api('skills/import-host', {
         keys
       });
       await refresh();
       close();
-    }}>导入所选 · {keys.length}</Save></Modal>;
+    }}>导入所选</Save></ModalFoot></Modal>;
 }
 export function Assign({
   xs
@@ -302,7 +309,7 @@ export function Assign({
       refresh
     } = useApp(),
     [sel, S] = useState(() => roles.filter(r => xs.every(x => by(r.resources, 'resourceId', x.resourceId))));
-  return <Modal title="分配给智能体" close={close}>{roles.filter(active).map(r => <label className="line" key={r.roleId}><input type="checkbox" checked={sel.includes(r)} onChange={() => S(toggle(sel, r))} /><Avatar role={r} />{r.name}</label>)}<Save on={async () => {
+  return <Modal title="分配给智能体" close={close}><div className="choiceList">{roles.filter(active).map(r => <label className="choiceRow" key={r.roleId}><input type="checkbox" checked={sel.includes(r)} onChange={() => S(toggle(sel, r))} /><RoleSummary role={r}/></label>)}</div><ModalFoot close={close} left={<small>已选 {sel.filter(active).length} 个智能体</small>}><Save on={async () => {
       for (const r of roles.filter(active)) {
         let resources = r.resources.filter(v => !by(xs, 'resourceId', v.resourceId));
         if (sel.includes(r)) {if(xs.every(x=>by(r.resources,'resourceId',x.resourceId)?.revision===x.revision))continue;resources.push(...xs.map(x => trim(x, 'resourceId revision')))}else if (!xs.every(x => by(r.resources, 'resourceId', x.resourceId))) continue;
@@ -314,7 +321,7 @@ export function Assign({
       }
       await refresh();
       close();
-    }}>保存分配</Save></Modal>;
+    }}>保存分配</Save></ModalFoot></Modal>;
 }
 async function savePackage(x, files) {
   return api('resources/' + x.resourceId + '/package', {
@@ -340,7 +347,7 @@ function NewSkill() {
     })}{field('description', '技能说明')}{field('content', '技能指令正文', {
       multi: true,
       rows: 8
-    })}<Save disabled={!x.name || !x.content || !x.description} on={async () => {
+    })}<ModalFoot close={close}><Save disabled={!x.name || !x.content || !x.description} on={async () => {
       const a = await api('resources', {
         kind: 'skill',
         name: x.name,
@@ -357,7 +364,7 @@ function NewSkill() {
       }]);
       await refresh();
       go('skills/' + a.resourceId);
-    }}>创建技能</Save></Modal>;
+    }}>创建技能</Save></ModalFoot></Modal>;
 }
 function SkillDetail({item,users}:any){
  const {refresh,go,seed}=useApp()
@@ -377,7 +384,7 @@ function SkillDetail({item,users}:any){
  return <div className="roleGrid"><div className="form skillDocument">
  <p>{item.description}</p>
  <div className="line wrap"><div className="grow"><Pick label="浏览技能文件" options={files.map((f,j)=>({id:j,label:f.path}))} value={i} on={choose}/></div>
- {!item.archived&&<Tabs items={['预览','源码编辑']} value={edit} on={v=>{if(!v&&dirty&&!confirm('放弃未保存的修改？'))return;E(v)}}/>}</div>
+ {!item.archived&&<Tabs items={['预览','源码编辑']} value={edit} on={async v=>{if(!v&&dirty&&!await askConfirm({title:'放弃未保存的修改？',description:'切换回预览将丢弃当前编辑器中尚未保存的改动。',tone:'danger',action:'放弃修改'}))return;E(v)}}/>}</div>
  {error?<Empty>{error.message}</Empty>:!file?<Empty>正在加载…</Empty>:binary?<Empty>二进制文件</Empty>:edit?<Field label="" multi rows={19} value={file.content} on={content=>F(files.map((f,j)=>j===i?{...f,content}:f))}/>:file.path.endsWith('.md')?<Rich text={file.content.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n/,'')}/>:<pre>{file.content}</pre>}
  {!!edit&&<footer className="line"><span className="grow"/><Save disabled={!dirty||!files.length||item.archived} on={async()=>{
    await savePackage({...item,revision:baseRevision},files);await refresh();E(0);notice('技能已保存')

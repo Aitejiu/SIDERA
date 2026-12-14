@@ -11,8 +11,8 @@ export function Switcher(){
  <I/>{key==='connections'?'连接':name}</button>)}
  <div className="grow"/>
  <Pop width={266} button={<button aria-label="外观与布局" title="外观与布局">{app.dark?<Moon/>:<Sun/>}</button>}>
- {()=> <div className="form"><b>外观</b><Tabs value={app.theme} on={app.setTheme} items={[<><Sun/>浅色</>,<><Moon/>深色</>,<><Monitor/>系统</>]}/>
- 阅读宽度<Tabs items={['标准','宽幅','全宽']} value={app.width} on={app.setWidth}/></div>}</Pop>
+ {()=> <div className="form preferences"><b>外观</b><Tabs value={app.theme} on={app.setTheme} items={[<><Sun/>浅色</>,<><Moon/>深色</>,<><Monitor/>系统</>]}/>
+ <b>阅读宽度</b><Tabs items={['标准','宽幅','全宽']} value={app.width} on={app.setWidth}/></div>}</Pop>
  </div>
 }
 

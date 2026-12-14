@@ -1,11 +1,12 @@
 import { useState } from 'react'
 import {ArrowUp, Check, ChevronRight, Folder, FolderOpen, GitBranch, HardDrive, History} from 'lucide-react'
-import {api,base,Icon,matches,Modal,SearchBox,Tabs,useApp,useGet,Empty} from './core'
+import {api,base,Icon,matches,Modal,ModalFoot,Alert,SearchBox,Tabs,useApp,useGet,Empty} from './core'
 
 export function Directory({value, change}:any){
  const {chats,work,close}=useApp()
  const [q,Q]=useState(''),[path,P]=useState(value),[busy,B]=useState(false),[error,E]=useState('')
  const recent=[...new Set<string>(chats.map(c=>c.directory).filter(Boolean))]
+ const [picked,select]=useState(value)
  const [tab,T]=useState(recent.length?0:1)
  const {data:roots}=useGet('workspace-directories')
  const home=roots?.homeDirectory
@@ -42,10 +43,10 @@ export function Directory({value, change}:any){
  <div className="folders scroll">{absolute?<button onClick={()=>browse(direct)}><FolderOpen/>前往 {direct}</button>:list.map(x=>{
  const git=Object.values<any>(work).find(w=>w.workspaceDirectory===x.path)?.git
  return <div className="line" key={x.path}>
- <button className="grow" disabled={busy} onClick={()=>tab?browse(x.path):choose(x.path)}><Folder/><span className="grow"><b>{x.name}</b>{!tab&&<small>{x.path}</small>}</span>{git?.branch&&<small><GitBranch/>{git.branch}</small>}{x.path===value&&<Check/>}{!!tab&&<ChevronRight/>}</button>
+ <button className="grow" aria-pressed={!tab&&picked===x.path} disabled={busy} onClick={()=>tab?browse(x.path):select(x.path)}><Folder/><span className="grow"><b>{x.name}</b>{!tab&&<small>{x.path}</small>}</span>{git?.branch&&<small><GitBranch/>{git.branch}</small>}{x.path===value&&<small className="currentPath">当前</small>}{!tab&&picked===x.path&&<Check/>}{!!tab&&<ChevronRight/>}</button>
  {!tab&&<Icon i={ChevronRight} label={'浏览 '+x.name} doIt={()=>browse(x.path)}/>}</div>
  })}{!absolute&&!list.length&&<Empty>{failure?.message||(!listing&&tab?'正在读取目录…':q?'未找到文件夹':'没有子目录')}</Empty>}</div>
- {error&&<span className="minus" role="alert">{error}</span>}
- {tab===1&&<button className="primary" disabled={busy||!listing?.currentPath} onClick={()=>choose(dir)}>选择 {base(dir)}</button>}
+ <Alert>{error||failure?.message}</Alert>
+ <ModalFoot close={close}><button className="primary" disabled={busy||!(tab?listing?.currentPath:picked)} onClick={()=>choose(tab?dir:picked)}><span className="cut">选择 {base((tab?dir:picked)||'')}</span></button></ModalFoot>
  </Modal>
 }

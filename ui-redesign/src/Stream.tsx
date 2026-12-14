@@ -1,3 +1,4 @@
+import {askConfirm,Alert} from './core'
 import {contextMenu,copyText} from './ContextMenu'
 import {ShareCard,openShare} from './task-space/Sharing'
 import {parseShare,visibleText,stage} from './task-space/shareText'
@@ -108,7 +109,7 @@ function Turn({x,records,trace,diff,preview,write,reload,turnIndex}:any){
  <Steps live={!settled&&!reply} preview={preview} show={()=>trace(x.executionId)} records={records} change={change} diff={file=>diff(x.executionId,file)}/>
  {reply?<Rich text={reply} preview={preview}/>:failed&&<div role="alert" className="turnFailure line"><AlertCircle/>{failure(term?.reasonCode||x.reasonCode)}</div>}
  {settled&&<div className="line meta">{reply&&<Clip text={reply} />}<Icon label="重试本轮" i={RotateCcw} doIt={() => run(async () => {
-        if (confirm('重新发送此消息？')) {
+        if (await askConfirm({title:'重新发送此消息？',description:'将从该轮次重新提交发送，适合重试或沿着此节点继续。',action:'重新发送'})) {
           await api('chats/' + c.chatId + '/inputs', {
             inputId: id(),
             kind: 'message',

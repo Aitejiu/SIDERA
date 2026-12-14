@@ -1,3 +1,4 @@
+import {askConfirm} from './core'
 import {ShareCard} from './task-space/Sharing'
 import {useShareDraft,compose,parseShare,stage,visibleText} from './task-space/shareText'
 import {useTerminal} from './workspace-terminal/WorkspaceTerminal'
@@ -272,8 +273,12 @@ export function Composer({
           }} />}</Pop>
  <Pop {...props('permission')} button={<button aria-label="权限模式"><ShieldCheck />{permissions[perm] || '默认'}</button>}>{() => modes(runtime).map(o => <button key={o.id} disabled={o.disabled} aria-pressed={o.id === perm} onClick={() => adjust({
             permissionMode: o.id
-          })}>{o.label}{o.id===perm&&<Check/>}{o.disabled && <small>不可用</small>}</button>)}</Pop>
- <div className="grow" />{usage && <Pop {...props('usage')} button={<button title="上下文占用" aria-label="上下文占用"><span className="meter" style={{background:"conic-gradient(var(--accent) "+100*usage.contextTokens/usage.contextWindow+"%,var(--edge) 0)"}}/></button>}>{() => <><small>{usage.contextTokens} / {usage.contextWindow} tokens</small><button onClick={() => insert('/compact ')}>压缩上下文</button></>}</Pop>}
+          })}><span className="grow">{o.label}</span>{o.id===perm&&<Check/>}{o.disabled && <small>不可用</small>}</button>)}</Pop>
+ <div className="grow" />{usage && <Pop {...props('usage')} button={<button title="上下文占用" aria-label="上下文占用"><span className="meter" style={{background:"conic-gradient(var(--accent) "+100*usage.contextTokens/usage.contextWindow+"%,var(--edge) 0)"}}/></button>}>{close => <div className="usagePop">
+ <div className="line"><b className="grow">上下文占用</b>{Math.round(100*usage.contextTokens/usage.contextWindow)}%</div>
+ <progress value={usage.contextTokens} max={usage.contextWindow}/>
+ <small>{usage.contextTokens.toLocaleString('en-US')} / {usage.contextWindow.toLocaleString('en-US')} tokens</small>
+ <button onClick={() => {close();insert('/compact ')}}><Shrink/>压缩上下文 <kbd>/compact</kbd></button></div>}</Pop>}
  {running && <Icon label="停止执行" i={Square} doIt={() => run(async () => {
           await api(p + '/stop', {
             operationId: id()
@@ -290,7 +295,7 @@ function Queue({x,p,reload,current}:any){
  const [editing,E]=useState(false),[value,V]=useState(card?.note??visibleText(x.text))
  const act=(suffix,body,method='POST')=>run(async()=>{await api(p+'/inputs/'+x.inputId+suffix,body,method);E(false);reload()})
  return <div className="line"><small>排队中</small>{editing?<><input value={value} onChange={e=>V(e.target.value)}/><Icon label="保存" i={Check} doIt={()=>act('',{expectedRevision:x.revision,text:compose(card?.envelope,value)},'PATCH')}/><Icon label="取消" i={X} doIt={()=>E(false)}/></>:<><span className="cut grow">{visibleText(x.text)}</span>
- {current&&<button onClick={()=>{if(confirm('打断当前执行并立即发送这条消息？'))act('/interrupt-and-send',{operationId:id(),expectedCurrentInputId:current.inputId})}}>打断并发送</button>}
+ {current&&<button onClick={async()=>{if(await askConfirm({title:'打断当前执行并立即发送？',description:'当前正在运行的回合将被中止，并立刻提交你刚输入的新指令。',action:'打断并发送'}))act('/interrupt-and-send',{operationId:id(),expectedCurrentInputId:current.inputId})}}>打断并发送</button>}
  <Icon label="编辑" i={Pencil} doIt={()=>E(true)}/><Icon label="撤回" i={CornerUpLeft} doIt={()=>act('/withdraw',{expectedRevision:x.revision})}/></>}</div>
 }
 function ModelList({

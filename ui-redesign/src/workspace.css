@@ -22,8 +22,10 @@
 .branchGroup.main,.branchGroup.fixed{margin-bottom:13px}
 .branchGroup.sub{padding-left:11px;margin:1px 0 4px 5px;border-left:1px solid var(--edge)}
 .branchGroup.sub .groupHead .grow{font-weight:500;color:var(--sub);font-size:12px}
-.actual{margin:0 0 3px 22px;line-height:1.45;font:11px/1.5 Menlo,monospace;overflow-wrap:anywhere}
-.actual svg{width:12px;height:12px;margin-right:5px}
+.branchLabel{display:flex;align-items:center;gap:6px}
+.branchLabel>span{flex:0 1 auto}
+.branchLabel .actual{flex:0 3 auto;max-width:49%;padding:1px 5px;border:1px solid var(--edge);border-radius:5px;color:var(--sub);font:10px/1.5 Menlo,monospace;background:var(--paper)}
+.branchLabel:has(.actual)>span{min-width:min(4em,45%)}
 .thread{border-radius:7px;height:34px;padding-left:10px}
 .thread>.grow{min-width:0;padding:0 6px 0 0;font-size:13px}
 .thread .anchor{flex:none}

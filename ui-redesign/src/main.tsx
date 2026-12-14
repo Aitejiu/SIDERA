@@ -2,14 +2,15 @@ import {ContextHost} from './ContextMenu'
 import {visibleTitle} from './task-space/shareText'
 import { useState, useEffect,useRef } from 'react';
 import { createRoot } from 'react-dom/client';
-import { MessagesSquare, Sun, PanelLeft, Menu as Bars, Plus, X } from 'lucide-react';
-import { api, ctx, saved, Modal, Icon, SearchBox, matches, by } from './core';
+import { MessagesSquare, Sun, PanelLeft, Menu as Bars, Plus, X, Search, CornerDownLeft } from 'lucide-react';
+import { api, ctx, saved, Modal, Icon, ConfirmHost, Empty, matches, by } from './core';
 import { Chat } from './Chat';
 import { Studio } from './Studio';
 import './style.css';
 import './workspace.css';
 import './studio.css';
 import './task-space/space.css';
+import './dialogs.css';
 import {nav,Switcher} from './Navigation'
 function App() {
   const [path, route] = useState(location.pathname.startsWith('/runtime-configs')?'runtimes':location.pathname.slice(1) || 'chats'),
@@ -23,7 +24,6 @@ function App() {
     [view, setView] = saved('chatGrouping', 0),
     [sidebar, side] = saved('side', true),
     [mobile, mob] = useState(false),
-    [q, query] = useState(''),
     [seed, seedSet] = useState<any>({}),
     [tabs, setTabs] = saved<string[]>('tabs', []),
     [work, workSet] = useState<any>({}),
@@ -134,7 +134,7 @@ function App() {
       if ((e.target as Element)?.closest?.('.ptySurface')&&!e.metaKey)return
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
-        query('');
+
         pop(popup === 'cmd' ? null : 'cmd');
       }
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'b') {
@@ -148,7 +148,11 @@ function App() {
     document.documentElement.classList.toggle('dark', dark);
   }, [dark]);
   if (!db) return <div className="empty">{error || '正在连接本地工作台…'}</div>;
-  const commands = [...nav.map(([s, n, I]) => [n, I, () => go(s)]), ['新建对话', Plus, () => go('chats/new')], ['切换外观', Sun, () => setTheme(+!dark)], ['切换会话侧栏', PanelLeft, () => side(!sidebar)], ...db.chats.map(c => [c.title, MessagesSquare, () => go('chats/' + c.chatId)])].filter(([s]) => matches(q, s));
+  const groups=[
+    ['快捷操作', [['新建对话',Plus,()=>go('chats/new')],['切换外观',Sun,()=>setTheme(+!dark)],['切换会话侧栏',PanelLeft,()=>side(!sidebar)]]],
+    ['工作台导航',nav.map(([s,n,I])=>[n,I,()=>go(s)])],
+    ['最近对话',db.chats.filter(c=>c.status!=='archived').map(c=>[c.title,MessagesSquare,()=>go('chats/'+c.chatId)])]
+  ]
   const close = () => pop(null);
   const fresh = (roleId?, directory?, extra = {}) => go('chats/new', {
     roleId,
@@ -156,7 +160,7 @@ function App() {
     ...extra
   });
   return <ctx.Provider value={{
-    ...db,visit:visit.current,project,openProject,pulse,invalidate,chatPulse,unread,setUnread,theme,setTheme,width,setWidth,command:()=>{query('');pop('cmd')},
+    ...db,visit:visit.current,project,openProject,pulse,invalidate,chatPulse,unread,setUnread,theme,setTheme,width,setWidth,command:()=>{pop('cmd')},
     refresh,
     seed,
     path,
@@ -189,20 +193,41 @@ function App() {
         side(true);
       }} />
  {section === 'chats' ? <Chat /> : <Studio key={path} />}
- <ContextHost/>
- {popup === 'cmd' ? <Modal title="命令面板" close={close}><div onKeyDown={e => {
-          const buttons = [...e.currentTarget.querySelectorAll<HTMLButtonElement>('.commands button')];
-          const i = buttons.indexOf(e.target as HTMLButtonElement);
-          if (e.key === 'Enter' && i < 0) buttons[0]?.click();
-          if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
-            e.preventDefault();
-            buttons[(i + (e.key === 'ArrowDown' ? 1 : -1) + buttons.length) % buttons.length]?.focus();
-          }
-        }}><SearchBox q={q} set={query} hint="搜索命令、对话…" /><div className="commands">{commands.map(([s, I, f], i) => <button key={i} onClick={() => {
-              close();
-              f();
-            }}><I />{s}</button>)}</div></div></Modal> : popup}
+ <ContextHost/><ConfirmHost/>
+ {popup==='cmd'?<Commands groups={groups} close={close}/>:popup}
  {toast && <div role="status" className="toast">{toast}</div>}
  </div></ctx.Provider>;
+}
+function Commands({groups,close}){
+ const [q,query]=useState(''),[index,select]=useState(0)
+ const results=groups.flatMap(([name,rows])=>rows.filter(([label])=>matches(q,label)).map(row=>[name,...row]))
+ const active=Math.min(index,results.length-1)
+ const list=useRef<HTMLDivElement>(null)
+ function choose(i){
+   if(!results[i])return
+   close()
+   results[i][3]()
+ }
+ return <Modal title="命令面板" commands close={close}>
+ <div className="commandSearch line"><Search/><input role="combobox" aria-expanded aria-controls="commandResults"
+   aria-activedescendant={active>=0?'cmd-'+active:undefined} aria-label="搜索命令、对话" value={q} placeholder="搜索命令、对话…"
+   onChange={e=>{query(e.target.value);select(0);if(list.current)list.current.scrollTop=0}}
+   onKeyDown={e=>{
+     if(e.nativeEvent.isComposing||!results.length)return
+     if(e.key==='Enter'){e.preventDefault();choose(active)}
+     if(['ArrowDown','ArrowUp'].includes(e.key)){
+       e.preventDefault()
+       const next=(active+(e.key==='ArrowDown'?1:-1)+results.length)%results.length
+       select(next)
+       document.getElementById('cmd-'+next)?.scrollIntoView({block:'nearest'})
+     }
+   }}/><button onClick={close} aria-label="关闭命令面板"><kbd>ESC</kbd></button></div>
+ <div ref={list} id="commandResults" className="commands scroll" role="listbox">
+ {results.map(([name,label,I],i)=><div key={i}>
+  {name!==results[i-1]?.[0]&&<small>{name}</small>}
+  <button id={'cmd-'+i} role="option" aria-selected={active===i} tabIndex={-1} onMouseMove={()=>select(i)} onClick={()=>choose(i)}>
+   <I/><span className="grow cut">{label}</span>{active===i&&<CornerDownLeft/>}</button></div>)}
+ {!results.length&&<Empty>没有匹配的命令或对话</Empty>}</div>
+ </Modal>
 }
 createRoot(document.getElementById('root')!).render(<App />);

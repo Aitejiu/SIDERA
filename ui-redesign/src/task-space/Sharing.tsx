@@ -1,3 +1,4 @@
+import {askConfirm,ModalFoot} from '../core'
 import {useState,useEffect} from 'react'
 import {Share2,ChevronDown,Plus,Send,MessagesSquare,ArrowRight,ArrowUpRight,X} from 'lucide-react'
 import {api,base,useApp,Modal,Pick,Tabs,Field,SearchBox,matches,notice,id,useGet,Empty} from '../core'
@@ -80,8 +81,8 @@ function Sharing({chat,close,turnIndex}:any){
  {!!mode&&<label className="line"><input type="checkbox" checked={index} onChange={e=>I(e.target.checked)}/>授权接收方检索本次脱敏历史快照（{turns.length} 轮）</label>}
  {toChat&&<label className="line"><input type="checkbox" checked={direct} onChange={e=>setDirect(e.target.checked)}/>直接后台发送</label>}
  {(toChat?direct:!mode)&&<Field value={note} on={N} placeholder="添加附言（可选）" label="附言"/>}
- <div className="line"><small className="grow">{toChat?(direct?'发送后将唤醒接收方':'待发送，可继续补充指令'):dest==='plan'?'保存到待规划，不派活':'项目成员可见'}</small>
- <Action className="primary" submit={send} disabled={!valid}>{dest==='plan'?<><Plus/>转为任务</>:<><Send/>{toChat&&!direct?'放入输入框':'确认分享'}</>}</Action></div>
+ <ModalFoot close={close} left={<small>{toChat?(direct?'发送后将唤醒接收方':'待发送，可继续补充指令'):dest==='plan'?'保存到待规划，不派活':'项目成员可见'}</small>}>
+ <Action className="primary" submit={send} disabled={!valid}>{dest==='plan'?<><Plus/>转为任务</>:<><Send/>{toChat&&!direct?'放入输入框':'确认分享'}</>}</Action></ModalFoot>
  </Modal>
 }
 function Turn({t}){
@@ -105,7 +106,7 @@ function Packet({s,reading=false}){
  if(reading)return content
  return <details className="packet"><summary><ChevronDown/><b className="grow cut">{s.title||s.sourceTitle}</b><small>{s.searchable?'可检索 · '+s.snapshotTurnCount+' 轮':'仅分享内容'}</small></summary>
  {content}
- <Action className="unshare" submit={async()=>{if(confirm('撤销后将无法再检索此快照，已发送的消息会保留。确认撤销？'))await api(shares+'/'+s.shareId+'/revoke',{})}}>撤销分享</Action></details>
+ <Action className="unshare" submit={async()=>{if(await askConfirm({title:'撤销此次对话分享？',description:'撤销后接收方智能体将无法再检索此快照内容，已发送的对话消息仍会保留。',tone:'danger',action:'撤销分享'}))await api(shares+'/'+s.shareId+'/revoke',{})}}>撤销分享</Action></details>
 }
 export function Packets({items}){
  return <>{items.filter(s=>!s.revokedAt).map(s=><Packet key={s.shareId} s={s}/>)}</>
