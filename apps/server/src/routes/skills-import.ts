@@ -31,13 +31,19 @@ import {
   SKILL_NAME_PATTERN,
   SkillUpdaterError,
   advanceMountedRoles,
+  buildSyncedHostConfiguration,
   collectSkillFiles,
   createSkillUpdater,
+  findLockEntry,
   insideRoot,
+  isHostStaleBehindUpstream,
+  lockUpstreamRef,
   normalizeSkillSlug,
+  readSkillLockMap,
   resourceManageContext,
   type CollectedSkillFile,
   type CreateSkillUpdaterOptions,
+  type SkillLockEntry,
   type SkillUpdater
 } from '../skill-updater.js';
 
@@ -137,11 +143,21 @@ function rewriteFrontmatterName(content: string, name: string): string {
   return rewriteSkillFrontmatterName(content, name);
 }
 
+function hasUpstreamTracking(config: Readonly<Record<string, unknown>>): boolean {
+  return (
+    config.upstreamCommit !== undefined ||
+    config.wellKnownDigest !== undefined ||
+    config.importedHostLockRef !== undefined ||
+    config.importedHostPackageHash !== undefined
+  );
+}
+
 function findExistingSkill(
   resources: readonly ResourceSummary[],
   skillSlug: string,
   displayName: string,
-  packageHash: string
+  packageHash: string,
+  lockEntries?: readonly SkillLockEntry[]
 ): {
   readonly status: 'new' | 'already_up_to_date' | 'update_available';
   readonly existingResourceId?: string;
@@ -160,15 +176,25 @@ function findExistingSkill(
     existing.package !== undefined && 'packageHash' in existing.package
       ? existing.package.packageHash
       : undefined;
+  if (existingHash === packageHash) {
+    return { status: 'already_up_to_date', existingResourceId: existing.resourceId };
+  }
+  if (lockEntries !== undefined) {
+    const lock = findLockEntry(lockEntries, skillSlug, displayName);
+    if (isHostStaleBehindUpstream(existing, lock, packageHash)) {
+      return { status: 'already_up_to_date', existingResourceId: existing.resourceId };
+    }
+  }
   return {
-    status: existingHash === packageHash ? 'already_up_to_date' : 'update_available',
+    status: 'update_available',
     existingResourceId: existing.resourceId
   };
 }
 
 async function discoverHostSkills(
   catalog: CatalogModule,
-  directories: readonly HostSkillDirectory[]
+  directories: readonly HostSkillDirectory[],
+  lockEntries: readonly SkillLockEntry[]
 ): Promise<readonly DiscoveredHostSkill[]> {
   const allowedRealRoots: string[] = [];
   for (const directory of directories) {
@@ -316,7 +342,8 @@ async function discoverHostSkills(
         resources,
         skillSlug,
         displayName,
-        validated.manifest.packageHash
+        validated.manifest.packageHash,
+        lockEntries
       );
       discovered.push({
         key,
@@ -465,6 +492,7 @@ function optionalBoolean(value: unknown, field: string): boolean {
 const manageContext = resourceManageContext;
 
 export interface SkillImportRoutesOptions {
+  readonly homeDir?: string;
   readonly skillUpdater?: SkillUpdater;
   readonly skillUpdaterOptions?: Omit<
     CreateSkillUpdaterOptions,
@@ -514,13 +542,16 @@ export function registerSkillImportRoutes(
   options?: SkillImportRoutesOptions
 ): void {
   const directories = normalizeHostDirectories(hostSkillDirectories);
+  const configuredHomeDir = options?.homeDir ?? options?.skillUpdaterOptions?.homeDir;
+  const resolveHomeDir = () => configuredHomeDir ?? os.homedir();
   const ownedUpdater = options?.skillUpdater === undefined;
   const skillUpdater =
     options?.skillUpdater ??
     createSkillUpdater({
       catalog,
       hostSkillDirectories: directories,
-      ...options?.skillUpdaterOptions
+      ...options?.skillUpdaterOptions,
+      ...(configuredHomeDir === undefined ? {} : { homeDir: configuredHomeDir })
     });
   if (ownedUpdater) {
     app.addHook('onClose', async () => {
@@ -577,8 +608,9 @@ export function registerSkillImportRoutes(
 
   app.get('/api/skills/host-discovered', async (_request, reply) => {
     reply.header('cache-control', 'no-store');
+    const lockEntries = readSkillLockMap(resolveHomeDir());
     return {
-      data: (await discoverHostSkills(catalog, directories)).map(publicDto)
+      data: (await discoverHostSkills(catalog, directories, lockEntries)).map(publicDto)
     };
   });
 
@@ -615,7 +647,8 @@ export function registerSkillImportRoutes(
       }
     }
 
-    const discovered = await discoverHostSkills(catalog, directories);
+    const lockEntries = readSkillLockMap(resolveHomeDir());
+    const discovered = await discoverHostSkills(catalog, directories, lockEntries);
     const byKey = new Map(discovered.map((skill) => [skill.key, skill]));
     const selected: Array<DiscoveredHostSkill & { readonly packageInput: SkillPackageInput }> = [];
     for (const key of keys) {
@@ -650,9 +683,29 @@ export function registerSkillImportRoutes(
         summary = await catalog.service.getResource({
           resourceId: skill.existingResourceId
         });
-        if (summary.description !== skill.description) {
+        const lock = findLockEntry(lockEntries, skill.skillSlug, skill.name);
+        if (isHostStaleBehindUpstream(summary, lock, skill.packageHash)) {
+          counts.upToDate += 1;
+          imported.push(summary);
+          continue;
+        }
+        const nextConfig =
+          lock !== undefined || hasUpstreamTracking(summary.configuration)
+            ? buildSyncedHostConfiguration(summary.configuration, {
+                packageHash: skill.packageHash,
+                lock,
+                syncFromLock: true
+              })
+            : undefined;
+        const configChanged =
+          nextConfig !== undefined &&
+          JSON.stringify(nextConfig) !== JSON.stringify(summary.configuration);
+        if (summary.description !== skill.description || configChanged) {
           summary = await catalog.service.updateResource(summary.resourceId, summary.revision, {
-            description: skill.description
+            ...(summary.description === skill.description
+              ? {}
+              : { description: skill.description }),
+            ...(configChanged ? { configuration: nextConfig } : {})
           });
         }
         const saved = await catalog.service.saveResourcePackage(
@@ -666,6 +719,8 @@ export function registerSkillImportRoutes(
         imported.push(saved);
         continue;
       }
+      const lock = findLockEntry(lockEntries, skill.skillSlug, skill.name);
+      const initialLockRef = lockUpstreamRef(lock);
       const created = await catalog.service.createResource({
         kind: 'skill',
         name: skill.name,
@@ -674,7 +729,14 @@ export function registerSkillImportRoutes(
         configuration: {
           importedFromHost: true,
           skillSlug: skill.skillSlug,
-          sources: skill.sources
+          sources: skill.sources,
+          ...(lock === undefined
+            ? {}
+            : {
+                packageHash: skill.packageHash,
+                importedHostPackageHash: skill.packageHash,
+                ...(initialLockRef === undefined ? {} : { importedHostLockRef: initialLockRef })
+              })
         }
       });
       const saved = await catalog.service.saveResourcePackage(
@@ -805,9 +867,22 @@ export function registerSkillImportRoutes(
       let summary = await catalog.service.getResource({
         resourceId: selected.existingResourceId
       });
-      if (summary.description !== selected.description) {
+      const nextConfig = hasUpstreamTracking(summary.configuration)
+        ? buildSyncedHostConfiguration(summary.configuration, {
+            packageHash: selected.packageHash,
+            lock: undefined,
+            syncFromLock: false
+          })
+        : undefined;
+      const configChanged =
+        nextConfig !== undefined &&
+        JSON.stringify(nextConfig) !== JSON.stringify(summary.configuration);
+      if (summary.description !== selected.description || configChanged) {
         summary = await catalog.service.updateResource(summary.resourceId, summary.revision, {
-          description: selected.description
+          ...(summary.description === selected.description
+            ? {}
+            : { description: selected.description }),
+          ...(configChanged ? { configuration: nextConfig } : {})
         });
       }
       imported = await catalog.service.saveResourcePackage(

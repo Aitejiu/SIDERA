@@ -208,7 +208,7 @@ export interface CreateSkillUpdaterOptions {
   readonly updateTimeoutMs?: number;
 }
 
-interface SkillLockEntry {
+export interface SkillLockEntry {
   readonly lockKey: string;
   readonly sourceType: string;
   readonly source?: string;
@@ -544,7 +544,7 @@ function parseRepoSkillDir(rawSkillPath: string): {
   return { skillDir: segments.join('/'), segments };
 }
 
-function readSkillLockMap(homeDir: string): readonly SkillLockEntry[] {
+export function readSkillLockMap(homeDir: string): readonly SkillLockEntry[] {
   const lockPath = path.join(homeDir, '.agents', '.skill-lock.json');
   try {
     if (!existsSync(lockPath)) return [];
@@ -590,7 +590,7 @@ function readSkillLockMap(homeDir: string): readonly SkillLockEntry[] {
   }
 }
 
-function findLockEntry(
+export function findLockEntry(
   entries: readonly SkillLockEntry[],
   skillSlug: string,
   resourceName: string
@@ -600,6 +600,86 @@ function findLockEntry(
     entries.find((entry) => entry.lockKey === resourceName) ??
     entries.find((entry) => normalizeSkillSlug(entry.lockKey) === skillSlug)
   );
+}
+
+export function lockUpstreamRef(lock: SkillLockEntry | undefined): string | undefined {
+  if (lock?.sourceType === 'github') return readCommitSha(lock.commit);
+  if (lock?.sourceType === 'well-known') return normalizeDigest(lock.wellKnownDigest) ?? undefined;
+  return undefined;
+}
+
+/**
+ * Returns true when an imported skill in Catalog has been updated directly from
+ * upstream (GitHub or Well-Known) while the host skill directory still matches
+ * the untouched pre-update host copy and an older/mismatched `.skill-lock.json`
+ * entry. Shared by `skill-updater` and `skills-import` so `ScanSkills` never
+ * flags or silently downgrades upstream-ahead skills back to stale host files.
+ */
+export function isHostStaleBehindUpstream(
+  resource: ResourceSummary,
+  lock: SkillLockEntry | undefined,
+  hostPackageHash: string
+): boolean {
+  if (lock === undefined) return false;
+  if (skillPackageHash(resource) === hostPackageHash) return false;
+  const importedHostHash = readOptionalString(resource.configuration.importedHostPackageHash);
+  if (importedHostHash !== undefined && hostPackageHash !== importedHostHash) {
+    return false;
+  }
+  if (lock.sourceType === 'github') {
+    const configCommit = readCommitSha(resource.configuration.upstreamCommit);
+    const lockCommit = readCommitSha(lock.commit);
+    return configCommit !== undefined && (lockCommit === undefined || configCommit !== lockCommit);
+  }
+  if (lock.sourceType === 'well-known') {
+    const configDigest = normalizeDigest(resource.configuration.wellKnownDigest);
+    const lockDigest = normalizeDigest(lock.wellKnownDigest);
+    return configDigest !== null && (lockDigest === null || configDigest !== lockDigest);
+  }
+  return false;
+}
+
+export function buildSyncedHostConfiguration(
+  current: Readonly<Record<string, unknown>>,
+  options: {
+    readonly packageHash: string;
+    readonly lock: SkillLockEntry | undefined;
+    readonly syncFromLock: boolean;
+  }
+): Readonly<Record<string, unknown>> {
+  const next: Record<string, unknown> = {
+    ...current,
+    packageHash: options.packageHash,
+    importedHostPackageHash: options.packageHash
+  };
+  const previousLockRef = readOptionalString(current.importedHostLockRef);
+  const currentLock = options.syncFromLock ? options.lock : undefined;
+  if (currentLock?.sourceType === 'github') {
+    delete next.wellKnownDigest;
+    const lockCommit = readCommitSha(currentLock.commit);
+    if (lockCommit !== undefined && (previousLockRef === undefined || lockCommit !== previousLockRef)) {
+      next.upstreamCommit = lockCommit;
+      next.importedHostLockRef = lockCommit;
+    } else {
+      delete next.upstreamCommit;
+      delete next.importedHostLockRef;
+    }
+  } else if (currentLock?.sourceType === 'well-known') {
+    delete next.upstreamCommit;
+    const lockDigest = normalizeDigest(currentLock.wellKnownDigest);
+    if (lockDigest !== null && (previousLockRef === undefined || lockDigest !== previousLockRef)) {
+      next.wellKnownDigest = lockDigest;
+      next.importedHostLockRef = lockDigest;
+    } else {
+      delete next.wellKnownDigest;
+      delete next.importedHostLockRef;
+    }
+  } else {
+    delete next.upstreamCommit;
+    delete next.wellKnownDigest;
+    delete next.importedHostLockRef;
+  }
+  return next;
 }
 
 function detectCliCoupled(
@@ -1403,7 +1483,7 @@ export function createSkillUpdater(options: CreateSkillUpdaterOptions): SkillUpd
         canOneClickUpdate: false,
         strategy: 'local_created',
         strategyLabel: '本地自建',
-        sourceLabel: '本地自建',
+        sourceLabel: null,
         displayCommand: null,
         reason: '工作台内自建技能，不检测外部更新。',
         checkedAt
@@ -1417,9 +1497,10 @@ export function createSkillUpdater(options: CreateSkillUpdaterOptions): SkillUpd
       const configCommit = readCommitSha(resource.configuration.upstreamCommit);
       const lockCommit = readCommitSha(lock.commit);
       const installedCommit = configCommit ?? lockCommit;
-      const hostSyncedToUpstream = configCommit === undefined || configCommit === lockCommit;
       const hostChanged =
-        hostSyncedToUpstream && hostMatch?.built !== undefined && hostHash !== currentHash;
+        hostMatch?.built !== undefined &&
+        hostHash !== currentHash &&
+        !isHostStaleBehindUpstream(resource, lock, hostHash);
       let sourceLabel = lock.source ?? null;
       try {
         const parsedUrl = validateHttpsUrl(sourceUrl, 'github');
@@ -1519,9 +1600,10 @@ export function createSkillUpdater(options: CreateSkillUpdaterOptions): SkillUpd
       const configDigest = normalizeDigest(resource.configuration.wellKnownDigest);
       const lockDigest = normalizeDigest(lock.wellKnownDigest);
       const installedDigest = configDigest ?? lockDigest;
-      const hostSyncedToUpstream = configDigest === null || configDigest === lockDigest;
       const hostChanged =
-        hostSyncedToUpstream && hostMatch?.built !== undefined && hostHash !== currentHash;
+        hostMatch?.built !== undefined &&
+        hostHash !== currentHash &&
+        !isHostStaleBehindUpstream(resource, lock, hostHash);
       let sourceLabel = lock.source ?? null;
       try {
         const baseUrl = validateHttpsUrl(sourceBaseUrl, 'well_known_base');
@@ -1738,7 +1820,9 @@ export function createSkillUpdater(options: CreateSkillUpdaterOptions): SkillUpd
   async function persistUpdatedSkill(
     resource: ResourceSummary,
     built: BuiltSkillPackage,
-    configPatch: Readonly<Record<string, unknown>>
+    configUpdate:
+      | Readonly<Record<string, unknown>>
+      | ((current: Readonly<Record<string, unknown>>) => Readonly<Record<string, unknown>>)
   ): Promise<{
     readonly resource: ResourceSummary;
     readonly updated: boolean;
@@ -1750,7 +1834,16 @@ export function createSkillUpdater(options: CreateSkillUpdaterOptions): SkillUpd
     }
     const previousRevision = current.revision;
     const packageChanged = built.packageHash !== skillPackageHash(current);
-    const nextConfig: Record<string, unknown> = { ...current.configuration, ...configPatch };
+    let nextConfig: Record<string, unknown>;
+    if (typeof configUpdate === 'function') {
+      nextConfig = { ...configUpdate(current.configuration) };
+    } else {
+      nextConfig = { ...current.configuration };
+      for (const [key, value] of Object.entries(configUpdate)) {
+        if (value === undefined) delete nextConfig[key];
+        else nextConfig[key] = value;
+      }
+    }
     const configChanged = JSON.stringify(nextConfig) !== JSON.stringify(current.configuration);
     const nextDescription =
       built.description !== '' && built.description !== current.description
@@ -1782,7 +1875,8 @@ export function createSkillUpdater(options: CreateSkillUpdaterOptions): SkillUpd
   async function executeGitHubUpdate(
     resource: ResourceSummary,
     lock: SkillLockEntry,
-    slug: string
+    slug: string,
+    hostMatch: HostSkillMatch | undefined
   ): Promise<{
     readonly updated: boolean;
     readonly currentVersion: string;
@@ -1892,9 +1986,24 @@ export function createSkillUpdater(options: CreateSkillUpdaterOptions): SkillUpd
       }
       const targetDir = cursor;
       const built = buildSkillPackageFromDirectory(targetDir, slug);
+      const priorConfigCommit = readCommitSha(resource.configuration.upstreamCommit);
+      const currentHostHash = hostMatch?.built?.packageHash;
+      const priorHostHash =
+        priorConfigCommit === undefined
+          ? (currentHostHash ??
+            readOptionalString(resource.configuration.importedHostPackageHash) ??
+            skillPackageHash(resource))
+          : (readOptionalString(resource.configuration.importedHostPackageHash) ?? currentHostHash);
+      const priorHostLockRef =
+        priorConfigCommit === undefined
+          ? (readCommitSha(lock.commit) ??
+            readOptionalString(resource.configuration.importedHostLockRef))
+          : readOptionalString(resource.configuration.importedHostLockRef);
       const persisted = await persistUpdatedSkill(resource, built, {
         upstreamCommit: fetchedCommit,
-        packageHash: built.packageHash
+        packageHash: built.packageHash,
+        ...(priorHostHash === undefined ? {} : { importedHostPackageHash: priorHostHash }),
+        ...(priorHostLockRef === undefined ? {} : { importedHostLockRef: priorHostLockRef })
       });
       return {
         updated: persisted.updated,
@@ -1943,7 +2052,6 @@ export function createSkillUpdater(options: CreateSkillUpdaterOptions): SkillUpd
     const configDigest = normalizeDigest(resource.configuration.wellKnownDigest);
     const lockDigest = normalizeDigest(lock.wellKnownDigest);
     const installedDigest = configDigest ?? lockDigest;
-    const hostSyncedToUpstream = configDigest === null || configDigest === lockDigest;
     const currentHash = skillPackageHash(resource);
 
     const index = await fetchWellKnownIndex(lock.sourceBaseUrl!);
@@ -1954,13 +2062,18 @@ export function createSkillUpdater(options: CreateSkillUpdaterOptions): SkillUpd
 
     if (
       !digestChanged &&
-      hostSyncedToUpstream &&
       hostMatch?.built !== undefined &&
-      hostMatch.built.packageHash !== currentHash
+      hostMatch.built.packageHash !== currentHash &&
+      !isHostStaleBehindUpstream(resource, lock, hostMatch.built.packageHash)
     ) {
-      const persisted = await persistUpdatedSkill(resource, hostMatch.built, {
-        packageHash: hostMatch.built.packageHash
-      });
+      const hostBuilt = hostMatch.built;
+      const persisted = await persistUpdatedSkill(resource, hostBuilt, (current) =>
+        buildSyncedHostConfiguration(current, {
+          packageHash: hostBuilt.packageHash,
+          lock,
+          syncFromLock: true
+        })
+      );
       return {
         updated: persisted.updated,
         currentVersion: `库内 r${persisted.resource.revision}`,
@@ -2036,9 +2149,22 @@ export function createSkillUpdater(options: CreateSkillUpdaterOptions): SkillUpd
       );
     }
 
+    const currentHostHash = hostMatch?.built?.packageHash;
+    const priorHostHash =
+      configDigest === null
+        ? (currentHostHash ??
+          readOptionalString(resource.configuration.importedHostPackageHash) ??
+          currentHash)
+        : (readOptionalString(resource.configuration.importedHostPackageHash) ?? currentHostHash);
+    const priorHostLockRef =
+      configDigest === null
+        ? (lockDigest ?? readOptionalString(resource.configuration.importedHostLockRef))
+        : readOptionalString(resource.configuration.importedHostLockRef);
     const persisted = await persistUpdatedSkill(resource, built, {
       wellKnownDigest: actualDigest,
-      packageHash: built.packageHash
+      packageHash: built.packageHash,
+      ...(priorHostHash === undefined ? {} : { importedHostPackageHash: priorHostHash }),
+      ...(priorHostLockRef === undefined ? {} : { importedHostLockRef: priorHostLockRef })
     });
     return {
       updated: persisted.updated,
@@ -2075,9 +2201,14 @@ export function createSkillUpdater(options: CreateSkillUpdaterOptions): SkillUpd
         `本机技能目录校验失败（${hostMatch.errorReason ?? 'invalid'}）。`
       );
     }
-    const persisted = await persistUpdatedSkill(resource, hostMatch.built, {
-      packageHash: hostMatch.built.packageHash
-    });
+    const hostBuilt = hostMatch.built;
+    const persisted = await persistUpdatedSkill(resource, hostBuilt, (current) =>
+      buildSyncedHostConfiguration(current, {
+        packageHash: hostBuilt.packageHash,
+        lock: undefined,
+        syncFromLock: false
+      })
+    );
     return {
       updated: persisted.updated,
       currentVersion: `库内 r${persisted.resource.revision}`,
@@ -2118,7 +2249,7 @@ export function createSkillUpdater(options: CreateSkillUpdaterOptions): SkillUpd
     }
 
     if (source.kind === 'github') {
-      const outcome = await executeGitHubUpdate(resource, source.lock, slug);
+      const outcome = await executeGitHubUpdate(resource, source.lock, slug, hostMatch);
       return { ...outcome, strategy: meta.strategy, strategyLabel: meta.strategyLabel, displayCommand: meta.displayCommand };
     }
     if (source.kind === 'well_known') {

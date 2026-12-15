@@ -198,7 +198,8 @@ function writeSkillLock(homeDir: string, skills: Record<string, unknown>): strin
 async function createRouteServer(
   workbench: SideraApp,
   hostSkillDirectories: readonly string[],
-  updater: ReturnType<typeof createSkillUpdater>
+  updater: ReturnType<typeof createSkillUpdater>,
+  homeDir?: string
 ) {
   const server = Fastify();
   server.setErrorHandler((error, _req, reply) => {
@@ -206,7 +207,8 @@ async function createRouteServer(
     throw error;
   });
   registerSkillImportRoutes(server, workbench.modules.catalog, hostSkillDirectories, {
-    skillUpdater: updater
+    skillUpdater: updater,
+    ...(homeDir === undefined ? {} : { homeDir })
   });
   await server.ready();
   return server;
@@ -579,6 +581,7 @@ describe('C1 Task 1: 4-channel skill version detection, safe updates & queue', (
       expect(data1.items[localCreated.resourceId]).toMatchObject({
         strategy: 'local_created',
         strategyLabel: '本地自建',
+        sourceLabel: null,
         status: 'up_to_date',
         updateAvailable: false,
         canOneClickUpdate: false
@@ -1101,6 +1104,337 @@ describe('C1 Task 1: 4-channel skill version detection, safe updates & queue', (
       expect(dirRoleAfter.resources).toEqual([
         { resourceId: dirRes2.resourceId, revision: dirRes2.revision }
       ]);
+    } finally {
+      await updater.close();
+      await server.close();
+    }
+  });
+
+  it('C1-QA-DEF-01: guards upstream-updated github & well-known skills against false update_available and downgrade on stale host v1, then cleanly syncs genuine host v3 and import-directory overwrites', async () => {
+    const home = makeTempDir('sidera-c1-r2-home-');
+    const skillsRoot = path.join(home, '.agents', 'skills');
+    const ghDir = writeSkillDir(path.join(skillsRoot, 'gh-docs'), 'gh-docs', 'gh v1', '# gh v1\n');
+    const ghNoCommitDir = writeSkillDir(
+      path.join(skillsRoot, 'gh-nocommit'),
+      'gh-nocommit',
+      'nc v1',
+      '# nc v1\n'
+    );
+    const wkDir = writeSkillDir(path.join(skillsRoot, 'wk-docs'), 'wk-docs', 'wk v1', '# wk v1\n');
+    const wkLockMoveDir = writeSkillDir(
+      path.join(skillsRoot, 'wk-lock'),
+      'wk-lock',
+      'wkl v1',
+      '# wkl v1\n'
+    );
+
+    const shaV1 = '1111111111111111111111111111111111111111';
+    const shaV2 = '2222222222222222222222222222222222222222';
+    const shaV3 = '3333333333333333333333333333333333333333';
+    const shaV4 = '4444444444444444444444444444444444444444';
+    const digestV1 = `sha256:${'1'.repeat(64)}`;
+    const digestV3 = `sha256:${'3'.repeat(64)}`;
+    const wkV2Archive = buildTarGz([
+      {
+        name: 'wk-docs/SKILL.md',
+        content: '---\nname: wk-docs\ndescription: "wk v2"\n---\n\n# wk v2\n'
+      }
+    ]);
+    const wkLockV2Archive = buildTarGz([
+      {
+        name: 'wk-lock/SKILL.md',
+        content: '---\nname: wk-lock\ndescription: "wkl v2"\n---\n\n# wkl v2\n'
+      }
+    ]);
+
+    const base = 'https://open.feishu.cn/lark-cli/skills/regular';
+    const writeLock = (overrides: {
+      ghCommit?: string;
+      wkDigest?: string;
+      wkLockDigest?: string;
+    }) =>
+      writeSkillLock(home, {
+        'gh-docs': {
+          sourceType: 'github',
+          source: 'acme/docs',
+          sourceUrl: 'https://github.com/acme/docs.git',
+          skillPath: 'skills/gh-docs/SKILL.md',
+          commit: overrides.ghCommit ?? shaV1
+        },
+        'gh-nocommit': {
+          sourceType: 'github',
+          source: 'acme/docs',
+          sourceUrl: 'https://github.com/acme/docs.git',
+          skillPath: 'skills/gh-nocommit/SKILL.md',
+          skillFolderHash: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+        },
+        'wk-docs': {
+          sourceType: 'well-known',
+          source: 'open.feishu.cn',
+          sourceBaseUrl: base,
+          sourceUrl: `${base}/.well-known/agent-skills/wk-docs.tar.gz`,
+          wellKnownDigest: overrides.wkDigest ?? digestV1
+        },
+        'wk-lock': {
+          sourceType: 'well-known',
+          source: 'open.feishu.cn',
+          sourceBaseUrl: base,
+          sourceUrl: `${base}/.well-known/agent-skills/wk-lock.tar.gz`,
+          wellKnownDigest: overrides.wkLockDigest ?? digestV1
+        }
+      });
+    writeLock({});
+
+    let remoteGhSha = shaV2;
+    let remoteWkLockDigest = wkLockV2Archive.digest;
+    const runCommand = vi.fn(async (req: CommandRunRequest): Promise<CommandRunResult> => {
+      const args = [...req.args];
+      if (args.includes('clone')) {
+        mkdirSync(args[args.length - 1]!, { recursive: true });
+        return { exitCode: 0, signal: null, timedOut: false, stdout: '', stderr: '' };
+      }
+      if (args.includes('sparse-checkout')) {
+        const dir = args[args.indexOf('-C') + 1]!;
+        const target = args[args.length - 1]!;
+        const slug = path.basename(target);
+        writeSkillDir(path.join(dir, target), slug, `${slug} v2`, `# ${slug} v2\n`);
+        return { exitCode: 0, signal: null, timedOut: false, stdout: '', stderr: '' };
+      }
+      if (args.includes('rev-parse')) {
+        return { exitCode: 0, signal: null, timedOut: false, stdout: `${remoteGhSha}\n`, stderr: '' };
+      }
+      throw new Error(`Unexpected command: ${args.join(' ')}`);
+    });
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith('/index.json')) {
+        return new Response(
+          JSON.stringify({
+            skills: [
+              { name: 'wk-docs', digest: wkV2Archive.digest, url: `${base}/.well-known/agent-skills/wk-docs.tar.gz` },
+              { name: 'wk-lock', digest: remoteWkLockDigest, url: `${base}/.well-known/agent-skills/wk-lock.tar.gz` }
+            ]
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      if (url.endsWith('wk-docs.tar.gz')) {
+        return new Response(new Uint8Array(wkV2Archive.buffer), { status: 200 });
+      }
+      if (url.endsWith('wk-lock.tar.gz')) {
+        return new Response(new Uint8Array(wkLockV2Archive.buffer), { status: 200 });
+      }
+      return new Response('not found', { status: 404 });
+    });
+
+    const workbench = await createTestApp([skillsRoot]);
+    const updater = createSkillUpdater({
+      catalog: workbench.modules.catalog,
+      hostSkillDirectories: [{ source: 'agents', path: skillsRoot }],
+      homeDir: home,
+      probeGitHead: async () => remoteGhSha,
+      runCommand,
+      fetch: fetchMock as unknown as typeof globalThis.fetch
+    });
+    const server = await createRouteServer(workbench, [skillsRoot], updater, home);
+
+    const readSkillBody = async (resourceId: string, revision: number): Promise<string> => {
+      const pkg = await workbench.modules.catalog.service.readResourcePackage(
+        { resourceId, revision },
+        { actor: 'local-owner', action: 'manage' }
+      );
+      if (!('files' in pkg)) throw new Error('expected skill package');
+      return pkg.files.find((f) => f.path === 'SKILL.md')!.content;
+    };
+
+    try {
+      // 1) Import all v1 skills via POST /api/skills/import-host
+      const disc1 = await server.inject({ method: 'GET', url: '/api/skills/host-discovered' });
+      expect(disc1.statusCode).toBe(200);
+      const list1 = disc1.json().data as Array<{ key: string; name: string; status: string; packageHash: string }>;
+      const imp1 = await server.inject({
+        method: 'POST',
+        url: '/api/skills/import-host',
+        headers: { 'content-type': 'application/json' },
+        payload: JSON.stringify({ keys: list1.map((item) => item.key) })
+      });
+      expect(imp1.statusCode).toBe(200);
+      expect(imp1.json().data.counts).toEqual({ created: 4, updated: 0, upToDate: 0 });
+      const imported1 = imp1.json().data.imported as Array<{
+        resourceId: string;
+        name: string;
+        revision: number;
+      }>;
+      const byName = (name: string) => imported1.find((r) => r.name === name)!;
+      const gh = byName('gh-docs');
+      const ghNc = byName('gh-nocommit');
+      const wk = byName('wk-docs');
+      const wkLock = byName('wk-lock');
+
+      const role = await workbench.modules.catalog.service.createRole({
+        name: 'Mounted Guard Role',
+        resources: imported1.map((r) => ({ resourceId: r.resourceId, revision: r.revision }))
+      });
+
+      // 2) Update all 4 skills to v2 via POST /api/skills/:id/update (host remains at v1)
+      for (const r of [gh, ghNc, wk, wkLock]) {
+        const up = await server.inject({
+          method: 'POST',
+          url: `/api/skills/${r.resourceId}/update`,
+          headers: { 'content-type': 'application/json' },
+          payload: '{}'
+        });
+        expect(up.statusCode).toBe(200);
+        expect((up.json().data as SkillUpdateJobSnapshot).updated).toBe(true);
+      }
+      const ghV2 = await workbench.modules.catalog.service.getResource({ resourceId: gh.resourceId });
+      const wkV2 = await workbench.modules.catalog.service.getResource({ resourceId: wk.resourceId });
+      const roleAfterV2 = await workbench.modules.catalog.service.getRole({ roleId: role.roleId });
+      expect(readFileSync(path.join(ghDir, 'SKILL.md'), 'utf8')).toContain('# gh v1');
+      expect(readFileSync(path.join(ghNoCommitDir, 'SKILL.md'), 'utf8')).toContain('# nc v1');
+      expect(readFileSync(path.join(wkDir, 'SKILL.md'), 'utf8')).toContain('# wk v1');
+
+      // 3) GET /api/skills/host-discovered MUST mark all untouched v1 host copies as already_up_to_date
+      const disc2 = await server.inject({ method: 'GET', url: '/api/skills/host-discovered' });
+      expect(disc2.statusCode).toBe(200);
+      const list2 = disc2.json().data as Array<{ key: string; name: string; status: string }>;
+      for (const name of ['gh-docs', 'gh-nocommit', 'wk-docs', 'wk-lock']) {
+        expect(list2.find((i) => i.name === name)?.status, name).toBe('already_up_to_date');
+      }
+
+      // 4) Explicitly calling POST /api/skills/import-host with stale v1 keys MUST NOT downgrade v2 -> v1
+      const impStale = await server.inject({
+        method: 'POST',
+        url: '/api/skills/import-host',
+        headers: { 'content-type': 'application/json' },
+        payload: JSON.stringify({ keys: list2.map((i) => i.key) })
+      });
+      expect(impStale.statusCode).toBe(200);
+      expect(impStale.json().data.counts).toEqual({ created: 0, updated: 0, upToDate: 4 });
+      const ghStillV2 = await workbench.modules.catalog.service.getResource({ resourceId: gh.resourceId });
+      const wkStillV2 = await workbench.modules.catalog.service.getResource({ resourceId: wk.resourceId });
+      expect(ghStillV2.revision).toBe(ghV2.revision);
+      expect(wkStillV2.revision).toBe(wkV2.revision);
+      expect(await readSkillBody(gh.resourceId, ghStillV2.revision)).toContain('# gh-docs v2');
+      expect(await readSkillBody(wk.resourceId, wkStillV2.revision)).toContain('# wk v2');
+      const roleStillV2 = await workbench.modules.catalog.service.getRole({ roleId: role.roleId });
+      expect(roleStillV2.revision).toBe(roleAfterV2.revision);
+
+      // 4b) Default process.env.HOME path (no explicit homeDir option) also guards properly
+      const prevHome = process.env.HOME;
+      process.env.HOME = home;
+      const defaultServer = Fastify();
+      registerSkillImportRoutes(defaultServer, workbench.modules.catalog, [skillsRoot]);
+      await defaultServer.ready();
+      try {
+        const defaultDisc = await defaultServer.inject({ method: 'GET', url: '/api/skills/host-discovered' });
+        const defaultList = defaultDisc.json().data as Array<{ name: string; status: string }>;
+        expect(defaultList.find((i) => i.name === 'wk-docs')?.status).toBe('already_up_to_date');
+      } finally {
+        await defaultServer.close();
+        if (prevHome === undefined) delete process.env.HOME;
+        else process.env.HOME = prevHome;
+      }
+
+      // 5) Genuine host v3 updates:
+      // - gh-docs: npx skills update advances both files AND lock.commit to shaV3
+      // - wk-docs: manual edit advances files to v3 while lock.wellKnownDigest stays digestV1
+      // - wk-lock: npx skills update advances both files AND lock.wellKnownDigest to digestV3
+      writeSkillDir(ghDir, 'gh-docs', 'gh v3', '# gh v3\n');
+      writeSkillDir(wkDir, 'wk-docs', 'wk v3 manual', '# wk v3 manual\n');
+      writeSkillDir(wkLockMoveDir, 'wk-lock', 'wkl v3', '# wkl v3\n');
+      writeLock({ ghCommit: shaV3, wkDigest: digestV1, wkLockDigest: digestV3 });
+
+      const disc3 = await server.inject({ method: 'GET', url: '/api/skills/host-discovered' });
+      const list3 = disc3.json().data as Array<{ key: string; name: string; status: string; packageHash: string }>;
+      expect(list3.find((i) => i.name === 'gh-docs')?.status).toBe('update_available');
+      expect(list3.find((i) => i.name === 'wk-docs')?.status).toBe('update_available');
+      expect(list3.find((i) => i.name === 'wk-lock')?.status).toBe('update_available');
+      expect(list3.find((i) => i.name === 'gh-nocommit')?.status).toBe('already_up_to_date');
+
+      const impV3 = await server.inject({
+        method: 'POST',
+        url: '/api/skills/import-host',
+        headers: { 'content-type': 'application/json' },
+        payload: JSON.stringify({
+          keys: ['gh-docs', 'wk-docs', 'wk-lock'].map(
+            (name) => list3.find((i) => i.name === name)!.key
+          )
+        })
+      });
+      expect(impV3.statusCode).toBe(200);
+      expect(impV3.json().data.counts).toEqual({ created: 0, updated: 3, upToDate: 0 });
+
+      const ghV3 = await workbench.modules.catalog.service.getResource({ resourceId: gh.resourceId });
+      const wkV3 = await workbench.modules.catalog.service.getResource({ resourceId: wk.resourceId });
+      const wkLockV3 = await workbench.modules.catalog.service.getResource({ resourceId: wkLock.resourceId });
+      const ghV3Hash = list3.find((i) => i.name === 'gh-docs')!.packageHash;
+      const wkV3Hash = list3.find((i) => i.name === 'wk-docs')!.packageHash;
+      const wkLockV3Hash = list3.find((i) => i.name === 'wk-lock')!.packageHash;
+
+      expect(await readSkillBody(gh.resourceId, ghV3.revision)).toContain('# gh v3');
+      expect(ghV3.configuration.upstreamCommit).toBe(shaV3);
+      expect(ghV3.configuration.importedHostPackageHash).toBe(ghV3Hash);
+      expect(ghV3.configuration.packageHash).toBe(ghV3Hash);
+
+      expect(await readSkillBody(wk.resourceId, wkV3.revision)).toContain('# wk v3 manual');
+      // Manual edit without lockfile bump MUST clear stale v2 wellKnownDigest
+      expect(wkV3.configuration.wellKnownDigest).toBeUndefined();
+      expect(wkV3.configuration.importedHostPackageHash).toBe(wkV3Hash);
+      expect(wkV3.configuration.packageHash).toBe(wkV3Hash);
+
+      expect(wkLockV3.configuration.wellKnownDigest).toBe(digestV3);
+      expect(wkLockV3.configuration.importedHostPackageHash).toBe(wkLockV3Hash);
+
+      // Mounted role advanced to the new v3 revisions
+      const roleAfterV3 = await workbench.modules.catalog.service.getRole({ roleId: role.roleId });
+      expect(roleAfterV3.resources).toEqual(
+        expect.arrayContaining([
+          { resourceId: gh.resourceId, revision: ghV3.revision },
+          { resourceId: wk.resourceId, revision: wkV3.revision },
+          { resourceId: wkLock.resourceId, revision: wkLockV3.revision }
+        ])
+      );
+
+      // GET /api/skills/updates?refresh=1 accurately reflects synced/cleared metadata
+      remoteGhSha = shaV4;
+      remoteWkLockDigest = digestV3;
+      const updatesAfterV3 = await server.inject({
+        method: 'GET',
+        url: '/api/skills/updates?refresh=1'
+      });
+      const uItems = (updatesAfterV3.json().data as SkillUpdatesListResult).items;
+      expect(uItems[gh.resourceId]).toMatchObject({
+        status: 'update_available',
+        installedVersion: shaV3.slice(0, 7),
+        latestVersion: shaV4.slice(0, 7)
+      });
+      expect(uItems[wk.resourceId]).toMatchObject({
+        status: 'update_available',
+        installedVersion: digestV1.slice(0, 15)
+      });
+      expect(uItems[wkLock.resourceId]).toMatchObject({
+        status: 'up_to_date',
+        installedVersion: digestV3.slice(0, 15)
+      });
+
+      // 6) Explicit import-directory overwrite clears stale upstreamCommit
+      const customDir = writeSkillDir(
+        path.join(makeTempDir('sidera-c1-r2-dir-'), 'gh-docs'),
+        'gh-docs',
+        'gh custom dir',
+        '# gh custom dir\n'
+      );
+      const dirImp = await server.inject({
+        method: 'POST',
+        url: '/api/skills/import-directory',
+        headers: { 'content-type': 'application/json' },
+        payload: JSON.stringify({ directory: customDir })
+      });
+      expect(dirImp.statusCode).toBe(200);
+      const ghCustom = await workbench.modules.catalog.service.getResource({ resourceId: gh.resourceId });
+      expect(ghCustom.configuration.upstreamCommit).toBeUndefined();
+      expect(await readSkillBody(gh.resourceId, ghCustom.revision)).toContain('# gh custom dir');
     } finally {
       await updater.close();
       await server.close();
