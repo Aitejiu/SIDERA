@@ -3,12 +3,46 @@ import {ShareCard} from './task-space/Sharing'
 import {useShareDraft,compose,parseShare,stage,visibleText} from './task-space/shareText'
 import {useTerminal} from './workspace-terminal/WorkspaceTerminal'
 import { useState, useEffect, useRef } from 'react';
-import { ArrowUp, ArrowDown, AtSign, Terminal, Plus, Command, WandSparkles, SquarePen, Shrink, Paperclip, FolderOpen, ShieldCheck, Gauge, ChevronDown, ListChecks, Square, X, Brain, FilePlus, Check, Pencil, CornerUpLeft, FileCode, Orbit, GitBranch, Layers, Bug, GitCompare, ListTodo, TriangleAlert, RotateCcw, Play } from 'lucide-react';
+import { ArrowUp, ArrowDown, AtSign, Terminal, Plus, Command, WandSparkles, SquarePen, Shrink, Paperclip, FolderOpen, ShieldCheck, Gauge, ChevronDown, ListChecks, Square, X, Brain, FilePlus, Check, Pencil, CornerUpLeft, FileCode, Orbit, GitBranch, Layers, Bug, GitCompare, ListTodo, TriangleAlert, RotateCcw, Play, Inbox } from 'lucide-react';
 import { SearchBox,api, id, run, notice, by, active, base, matches, Icon, Pop, Options, Pick, Avatar, Field, useApp, useGet, modes, permissions } from './core';
 import { Todo } from './Chat';
 import { useTree } from './Drawer';
 const ACTIVE_STATUSES = ['preparing', 'running', 'accepted', 'dispatching', 'waiting', 'waiting_approval'];
 const STALL_THRESHOLD_MS = 20_000;
+const PRESENCE_HEARTBEAT_MS = 8_000;
+const INBOX_REFRESH_MS = 4_000;
+interface OrchestrationInbox {
+  readonly parkedCount: number;
+  readonly runningDispatchesCount: number;
+}
+function parseOrchestrationInbox(raw: unknown): OrchestrationInbox | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const wrapped = 'data' in raw ? (raw as { data?: unknown }).data : undefined;
+  const body = (wrapped && typeof wrapped === 'object' ? wrapped : raw) as Record<string, unknown>;
+  if (typeof body.parkedCount !== 'number' || !Number.isFinite(body.parkedCount)) return null;
+  return {
+    parkedCount: Math.max(0, Math.floor(body.parkedCount)),
+    runningDispatchesCount:
+      typeof body.runningDispatchesCount === 'number' && Number.isFinite(body.runningDispatchesCount)
+        ? Math.max(0, Math.floor(body.runningDispatchesCount))
+        : 0
+  };
+}
+function reportPresence(chatId: string, isActive: boolean, reason: 'typing' | 'message_sent' | 'idle') {
+  void fetch('/api/cli/orchestration/presence', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ chatId, active: isActive, reason })
+  }).catch(() => undefined);
+}
+function applySettingsPatch(current: Record<string, any>, patch: Record<string, any>) {
+  const next = { ...current };
+  for (const [key, value] of Object.entries(patch)) {
+    if (value === null || value === undefined) delete next[key];
+    else next[key] = value;
+  }
+  return next;
+}
 const AUTONOMY_OPTIONS = [
   { id: 'plan_then_merge_gate', label: '先报安排 · 合入前等我', hint: '先确认简要安排，中间自动闭环，合入前等你拍板' },
   { id: 'auto_until_merge_gate', label: '直接放手 · 合入前等我', hint: '贴出安排后直接开干，全部验收通过后合入前等你' },
@@ -67,7 +101,11 @@ export function Composer({
       data: auth
     } = useGet(runtime && 'runtimes/' + runtime.runtimeId + '/auth-status'),
     models = auth?.models || [],
-    selected = by(models, 'modelId', model?.modelId);
+    selected = model?.modelId
+      ? models.find(m => m.modelId === model.modelId && (!model.providerId || m.providerId === model.providerId)) ||
+        by(models, 'modelId', model.modelId)
+      : undefined,
+    hasChatModelOverride = Boolean(settings?.model || settings?.thinking?.variant);
   const [panel, P] = useState(''),
     [expanded, E] = useState(false),
     [file, F] = useState<File>(),
@@ -80,6 +118,98 @@ export function Composer({
     p = 'chats/' + k,
     t = c?.todoSummary,
     usage = data.records.findLast(x => x.data?.contextWindow)?.data;
+  const settingsKey = JSON.stringify(c?.settings ?? null);
+  const prevChatIdRef = useRef<string | undefined>(k);
+  const chatRef = useRef<string | undefined>(k);
+  chatRef.current = k;
+  useEffect(() => {
+    const switchedFromSaved = Boolean(prevChatIdRef.current && !k);
+    prevChatIdRef.current = k;
+    if (!k) {
+      if (switchedFromSaved) S({});
+      return;
+    }
+    const next = c?.settings ? { ...c.settings } : {};
+    S(prev => (JSON.stringify(prev) === JSON.stringify(next) ? prev : next));
+  }, [k, c?.revision, settingsKey]);
+  const isManagerChat = Boolean(k && !c?.parentChatId && role?.studioAuthority);
+  const hasDraft = draft.trim().length > 0;
+  const presenceActiveChat = useRef<string | undefined>(undefined);
+  const sentDraftRef = useRef(false);
+  useEffect(() => {
+    if (isManagerChat && k && hasDraft) {
+      sentDraftRef.current = false;
+      presenceActiveChat.current = k;
+      reportPresence(k, true, 'typing');
+      const timer = setInterval(() => reportPresence(k, true, 'typing'), PRESENCE_HEARTBEAT_MS);
+      return () => clearInterval(timer);
+    }
+    const shouldRelease = Boolean(isManagerChat && k && presenceActiveChat.current === k && !sentDraftRef.current);
+    presenceActiveChat.current = undefined;
+    sentDraftRef.current = false;
+    if (shouldRelease && k) reportPresence(k, false, 'idle');
+  }, [isManagerChat, k, hasDraft]);
+  const [inboxState, setInboxState] = useState<{ chatId: string; data: OrchestrationInbox } | null>(null);
+  const [inboxFlushing, setInboxFlushing] = useState(false);
+  const inboxSeq = useRef(0);
+  const inbox = isManagerChat && inboxState && inboxState.chatId === k ? inboxState.data : null;
+  const shouldPollInbox = Boolean(
+    isManagerChat && k && inbox && (inbox.parkedCount > 0 || inbox.runningDispatchesCount > 0)
+  );
+  async function loadInbox(chatId: string, isLive: () => boolean = () => true) {
+    const seq = ++inboxSeq.current;
+    const res = await fetch('/api/cli/orchestration/inbox?chatId=' + encodeURIComponent(chatId)).catch(() => undefined);
+    if (!isLive() || seq !== inboxSeq.current || !res) return;
+    if (!res.ok) {
+      if (res.status === 404) setInboxState(null);
+      return;
+    }
+    const json = await res.json().catch(() => null);
+    if (!isLive() || seq !== inboxSeq.current) return;
+    const parsed = parseOrchestrationInbox(json);
+    setInboxState(parsed ? { chatId, data: parsed } : null);
+  }
+  useEffect(() => {
+    setInboxFlushing(false);
+  }, [k]);
+  useEffect(() => {
+    if (!isManagerChat || !k) {
+      inboxSeq.current += 1;
+      setInboxState(null);
+      return;
+    }
+    let live = true;
+    void loadInbox(k, () => live);
+    return () => {
+      live = false;
+    };
+  }, [isManagerChat, k, pulse]);
+  useEffect(() => {
+    if (!shouldPollInbox || !k) return;
+    let live = true;
+    const timer = setInterval(() => {
+      void loadInbox(k, () => live);
+    }, INBOX_REFRESH_MS);
+    return () => {
+      live = false;
+      clearInterval(timer);
+    };
+  }, [shouldPollInbox, k]);
+  const flushInbox = () => {
+    if (!k || inboxFlushing) return;
+    const targetChatId = k;
+    run(async () => {
+      setInboxFlushing(true);
+      try {
+        await api('cli/orchestration/inbox/flush', { chatId: targetChatId });
+        await loadInbox(targetChatId, () => chatRef.current === targetChatId);
+        await refresh();
+        if (chatRef.current === targetChatId) reload();
+      } finally {
+        if (chatRef.current === targetChatId) setInboxFlushing(false);
+      }
+    });
+  };
   const card=useShareDraft(k)
   useEffect(()=>{if(card)field.current?.focus()},[card])
   const queue = data.inputs.filter(x => ['queued', 'pending', 'submitted'].includes(x.status)),
@@ -303,10 +433,7 @@ export function Composer({
         }, 'PUT');
         await refresh();
       }
-      S({
-        ...settings,
-        ...patch
-      });
+      S(prev => applySettingsPatch(prev, patch));
     });
   }
   async function send() {
@@ -360,6 +487,7 @@ export function Composer({
         if(card)stage(k)
         setQuotes([]);
       }
+      if (presenceActiveChat.current === k && text) sentDraftRef.current = true;
       write('');
       F(undefined);setAttach([]);
       await refresh();
@@ -389,6 +517,7 @@ export function Composer({
  {t&&<div className="dock"><button aria-expanded={expanded} onClick={()=>E(!expanded)}><ListChecks/><b>{t.completed}/{t.total}</b><progress value={t.completed} max={t.total}/><span className="cut grow">{t.activeText||'待办事项'}</span><ChevronDown/></button>{expanded&&<Todo todo={t}/>}</div>}
  {k&&running&&<div className={'runBanner line wrap'+(stalled?' stalled':'')} role="status" aria-live="polite"><span className={stalled?'paused':'pulse'} aria-hidden="true"/><span className="grow cut">{stalled?`已等待 ${idleSec}s 无新响应，可能连接缓慢或卡住`:phaseLabel}</span><small className="elapsed">{formatElapsed(elapsedMs)}</small>{stalled&&<button type="button" className="bannerBtn stopNow" disabled={recovering} onClick={stopRun}><Square aria-hidden="true"/>立即停止</button>}</div>}
  {showRecovery&&<div className="recoveryBar" role="alert"><div className="recoveryHead line"><TriangleAlert aria-hidden="true"/><div className="grow recoveryCopy"><div className="line wrap"><b>{recoveryTitle}</b>{rejectionReason&&!wasStoppedBeforeDispatch&&<code>{rejectionReason}</code>}</div>{recoveryDetail&&<p>{recoveryDetail}</p>}</div><div className="recoveryActions line">{canResume&&<button type="button" className="bannerBtn primaryAction" disabled={recovering} onClick={resumeQueue}><Play aria-hidden="true"/>恢复队列继续</button>}{canRetry&&<button type="button" className="bannerBtn" disabled={recovering} onClick={retryLast}><RotateCcw aria-hidden="true"/>重试上一条</button>}</div></div></div>}
+ {inbox&&inbox.parkedCount>0&&<div className="inboxHoldBar line wrap" role="status" aria-live="polite"><Inbox className="inboxHoldIcon" aria-hidden="true"/><div className="inboxHoldCopy grow"><b>后台信箱有 {inbox.parkedCount} 条子任务回执待处理</b><small>对话保护中，暂未打断当前输入</small></div><button type="button" className="bannerBtn primaryAction inboxFlushBtn" disabled={inboxFlushing} onClick={flushInbox}>立即让总管处理</button></div>}
  {queue.length>0&&<div className="queue scroll">{queue.map(x=><Queue key={x.inputId} {...{x,p,reload}} current={data.inputs.find(v=>['running','accepted','dispatching'].includes(v.status))}/>)}</div>}
 
  {panel==='ref'&&<div className="suggest scroll fileSuggest">
@@ -464,11 +593,12 @@ export function Composer({
           })} />}</Pop>
  </div>
  <div className="composeSettings">
- <Pop {...props('model')} width={345} button={<button aria-label="选择模型" title={model?.modelId}><span className="cut">{model?.modelId || '默认模型'}{variant ? ' · ' + variant : ''}</span><ChevronDown /></button>}>{() => <ModelList {...{
+ <Pop {...props('model')} width={345} button={<button type="button" aria-label="选择模型" title={hasChatModelOverride ? `${model?.modelId || '默认模型'}${variant ? ' · ' + variant : ''}（仅当前对话覆盖，不影响智能体默认设置）` : model?.modelId}>{hasChatModelOverride && <span className="modelOverrideDot" aria-hidden="true" />}<span className="cut">{model?.modelId || '默认模型'}{variant ? ' · ' + variant : ''}</span><ChevronDown aria-hidden="true" /></button>}>{() => <ModelList {...{
             models,
             selected,
             variant,
-            adjust
+            adjust,
+            hasOverride: hasChatModelOverride
           }} />}</Pop>
  <Pop {...props('permission')} button={<button aria-label="权限模式"><ShieldCheck />{permissions[perm] || '默认'}</button>}>{() => modes(runtime).map(o => <button key={o.id} disabled={o.disabled} aria-pressed={o.id === perm} onClick={() => adjust({
             permissionMode: o.id
@@ -497,20 +627,21 @@ function ModelList({
   models,
   selected,
   variant,
-  adjust
+  adjust,
+  hasOverride
 }: any) {
   const [q,Q]=useState('');
-  return <><div className="line wrap"><Brain />{['', ...(selected?.efforts || [])].map(v => <button key={v} aria-pressed={v === (variant || '')} onClick={() => adjust({
+  return <><div className="modelScopeHead line"><small className="grow">仅当前对话生效 · 不影响该智能体的其它对话</small>{hasOverride&&<button type="button" className="modelResetBtn" onClick={()=>adjust({model:null,thinking:null})}>恢复智能体默认</button>}</div><div className="line wrap"><span className="modelEffortLabel"><Brain aria-hidden="true"/>思考强度</span>{['', ...(selected?.efforts || [])].map(v => <button type="button" key={v} aria-pressed={v === (variant || '')} onClick={() => adjust({
         thinking: v ? {
           variant: v
         } : null
-      })}>{v || '默认'}</button>)}</div><input aria-label="搜索模型" placeholder="搜索模型" value={q} onChange={e => Q(e.target.value)} />{models.filter(m => matches(q, m.modelId, m.displayName)).map(m => <button key={m.providerId + m.modelId} aria-pressed={m === selected} onClick={() => adjust({
+      })}>{v || '默认'}</button>)}</div><input aria-label="搜索模型" placeholder="搜索模型" value={q} onChange={e => Q(e.target.value)} />{models.filter(m => matches(q, m.modelId, m.displayName)).map(m => <button type="button" key={(m.providerId || '') + ':' + m.modelId} aria-pressed={m === selected} onClick={() => adjust({
       model: {
         modelId: m.modelId,
         providerId: m.providerId
       },
       thinking: null
-    })}>{m.displayName||m.modelId}{m===selected&&<Check/>}</button>)}</>;
+    })}>{m.displayName||m.modelId}{m===selected&&<Check aria-hidden="true"/>}</button>)}</>;
 }
 
 function FilePicker({files,dir,attach,setAttach,fileQuery,query,editDir,finish}:any){

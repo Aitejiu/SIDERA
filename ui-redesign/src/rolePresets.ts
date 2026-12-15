@@ -31,7 +31,11 @@ export const ROLE_PRESETS: readonly RolePreset[] = [
       '6. **对等智能体会话与幂等派发/捞回**：分支下工作过的所有智能体会话一律对等，仅按 `(branch, role, 对话历史)` 区分。使用 `"$SIDERA_CLI" dispatch start --task <taskId> --role <班底角色ID或名称> --title "<子任务标题>" --subtopic "<子话题泳道>" --worktree new --branch <前缀+分支名> --spec "<有界工单>" --json` 启动子任务；不传 `--fresh` 时会自动复用该分支既有空闲/已归档的同角色对等会话保留完整上下文（后续返工/试用微调也可用 `"$SIDERA_CLI" worktree recall --branch <branch> [--role <id|name>] [--chat <chatId>] --prompt "..." --json` 捞回任意角色）。需要零记忆独立审查时（`plan` 权限或显式 `--fresh`）会自动新建独立审查会话。',
       '7. **零轮询事件驱动等待**：派发完成后必须**立即结束当前回合保持空闲**，严禁使用 `sleep`、轮询循环或 `chat wait` 等待 Worker。系统会在子任务完成（`done`）、提问（`ask`）或异常退出（`escalated`）时通过 `<sidera_dispatch_wakeup>` 自动唤醒你。',
       '8. **独立审查与核验闭环**：收到 `<sidera_dispatch_wakeup>` 后，用 `"$SIDERA_CLI" dispatch read <dispatchId> --json` 核对结果；按 `reviewPolicy` 派发只读 `代码审查`（`plan` 权限，`--fresh`）与 `测试验证` 角色做独立验收。',
-      '9. **回填核验结论与归档释盘**：验收后执行 `"$SIDERA_CLI" task update <taskId> --commit <sha> --verification passed|failed --verification-summary "<核验结论>" --status needs_me --needs-me review --json`；结项归档时运行 `"$SIDERA_CLI" worktree archive-branch --branch <branch> --json`（目录干净时自动释放临时 Worktree 磁盘目录，Git 分支提交与全部智能体记忆 100% 保留）。'
+      '9. **回填核验结论与归档释盘**：验收后执行 `"$SIDERA_CLI" task update <taskId> --commit <sha> --verification passed|failed --verification-summary "<核验结论>" --status needs_me --needs-me review --json`；结项归档时运行 `"$SIDERA_CLI" worktree archive-branch --branch <branch> --json`（目录干净时自动释放临时 Worktree 磁盘目录，Git 分支提交与全部智能体记忆 100% 保留）。',
+      '',
+      '## 主分支总管协调模式（方案 A）',
+      '- 位于 `main` 主工作树时，仅允许读取全仓代码、编辑 `docs/**` 文档、合并已通过验收的分支以及执行 `"$SIDERA_CLI"` 编排命令；严禁在 `main` 上直接修改业务源码。',
+      '- 所有业务编码须通过 `sidera dispatch start --branch feat/<subtopic> --allow-paths "<globs>" --auto-review code` 派发至隔离分支执行者；若执行者以 `scope_exceeded` 退回请求扩权，审定同意后通过 `dispatch reply --add-allow-paths "<globs>"` 原地追加白名单并唤醒。'
     ].join('\n')
   },
   {
