@@ -2068,6 +2068,22 @@ export async function runSideraCli(
           break;
         }
 
+        if (connection.mode === 'agent_session' && hasManagerWrite) {
+          const status = await client.request<{
+            readonly caller?: {
+              readonly orchestrationDepth?: number;
+              readonly studioAuthority?: boolean;
+            };
+          }>('GET', '/api/cli/status');
+          if (status.caller?.orchestrationDepth !== 0 || status.caller?.studioAuthority !== true) {
+            throw new CliClientError(
+              'studio_authority_required',
+              "Caller role does not have studioAuthority enabled. Enable '允许管理工作台与编排角色' on this Manager role first.",
+              403
+            );
+          }
+        }
+
         const expectedRevision = parseOptionalInt(flags['--expected-revision'], '--expected-revision');
         const payload: Record<string, unknown> = {
           ...(project === undefined ? {} : { project }),

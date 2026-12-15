@@ -792,7 +792,7 @@ export const CLI_COMMAND_SPECS: readonly CliCommandSpec[] = [
     ],
     safetyNotes: [
       'Denied in plan mode.',
-      'In agent_session, requires orchestrationDepth < 1 and caller role studioAuthority (or project managerRoleId).'
+      'In agent_session, requires orchestrationDepth < 1 and an unarchived caller role with studioAuthority.'
     ],
     mutating: true,
     planAllowed: false,
@@ -820,7 +820,7 @@ export const CLI_COMMAND_SPECS: readonly CliCommandSpec[] = [
     examples: ['sidera studio role update Reviewer --description "Strict auditor" --json'],
     safetyNotes: [
       'Auto-reads current revision unless --expected-revision is supplied.',
-      'In agent_session, requires orchestrationDepth < 1 and caller role studioAuthority (or project managerRoleId).'
+      'In agent_session, requires orchestrationDepth < 1 and an unarchived caller role with studioAuthority.'
     ],
     mutating: true,
     planAllowed: false,
@@ -849,7 +849,7 @@ export const CLI_COMMAND_SPECS: readonly CliCommandSpec[] = [
     examples: ['sidera studio role archive LegacyReviewer --json'],
     safetyNotes: [
       'Denied in plan mode.',
-      'In agent_session, requires orchestrationDepth < 1 and caller role studioAuthority (or project managerRoleId).'
+      'In agent_session, requires orchestrationDepth < 1 and an unarchived caller role with studioAuthority.'
     ],
     mutating: true,
     planAllowed: false,
@@ -867,7 +867,7 @@ export const CLI_COMMAND_SPECS: readonly CliCommandSpec[] = [
     examples: ['sidera studio role unarchive LegacyReviewer --json'],
     safetyNotes: [
       'Denied in plan mode.',
-      'In agent_session, requires orchestrationDepth < 1 and caller role studioAuthority (or project managerRoleId).'
+      'In agent_session, requires orchestrationDepth < 1 and an unarchived caller role with studioAuthority.'
     ],
     mutating: true,
     planAllowed: false,
@@ -885,7 +885,7 @@ export const CLI_COMMAND_SPECS: readonly CliCommandSpec[] = [
     examples: ['sidera studio role set-runtime-config current --runtime-config-id <uuid> --expected-revision 1'],
     safetyNotes: [
       'Denied in plan mode.',
-      'In agent_session, requires orchestrationDepth < 1 and caller role studioAuthority (or project managerRoleId).'
+      'In agent_session, requires orchestrationDepth < 1 and an unarchived caller role with studioAuthority.'
     ],
     mutating: true,
     planAllowed: false,
@@ -915,7 +915,7 @@ export const CLI_COMMAND_SPECS: readonly CliCommandSpec[] = [
     examples: ['sidera studio skill create --name "Code Checks" --slug code-checks --body "Always check types." --mount current --json'],
     safetyNotes: [
       'Denied in plan mode.',
-      'In agent_session, requires orchestrationDepth < 1 and caller role studioAuthority (or project managerRoleId).'
+      'In agent_session, requires orchestrationDepth < 1 and an unarchived caller role with studioAuthority.'
     ],
     mutating: true,
     planAllowed: false,
@@ -938,7 +938,7 @@ export const CLI_COMMAND_SPECS: readonly CliCommandSpec[] = [
     examples: ['sidera studio skill import-dir /path/to/skill-dir --mount current --json'],
     safetyNotes: [
       'Validates safe non-escaping directory tree before packaging.',
-      'In agent_session, requires orchestrationDepth < 1 and caller role studioAuthority (or project managerRoleId).'
+      'In agent_session, requires orchestrationDepth < 1 and an unarchived caller role with studioAuthority.'
     ],
     mutating: true,
     planAllowed: false,
@@ -969,7 +969,7 @@ export const CLI_COMMAND_SPECS: readonly CliCommandSpec[] = [
     examples: ['sidera studio skill import-host --keys key_a,key_b --mount Coder --json'],
     safetyNotes: [
       'Accepts only keys returned by studio skill discover-host.',
-      'In agent_session, requires orchestrationDepth < 1 and caller role studioAuthority (or project managerRoleId).'
+      'In agent_session, requires orchestrationDepth < 1 and an unarchived caller role with studioAuthority.'
     ],
     mutating: true,
     planAllowed: false,
@@ -988,7 +988,7 @@ export const CLI_COMMAND_SPECS: readonly CliCommandSpec[] = [
     examples: ['sidera studio skill mount code-checks --role current --json'],
     safetyNotes: [
       'Returns 409 candidates on ambiguous resource or role names.',
-      'In agent_session, requires orchestrationDepth < 1 and caller role studioAuthority (or project managerRoleId).'
+      'In agent_session, requires orchestrationDepth < 1 and an unarchived caller role with studioAuthority.'
     ],
     mutating: true,
     planAllowed: false,
@@ -1004,7 +1004,7 @@ export const CLI_COMMAND_SPECS: readonly CliCommandSpec[] = [
     examples: ['sidera studio skill unmount code-checks --role Coder --json'],
     safetyNotes: [
       'Idempotent when the skill is not currently mounted on the role.',
-      'In agent_session, requires orchestrationDepth < 1 and caller role studioAuthority (or project managerRoleId).'
+      'In agent_session, requires orchestrationDepth < 1 and an unarchived caller role with studioAuthority.'
     ],
     mutating: true,
     planAllowed: false,
@@ -1066,9 +1066,13 @@ export const CLI_COMMAND_SPECS: readonly CliCommandSpec[] = [
     usage: 'sidera studio memory mount <memoryId|name> --role <roleId|name|current> [--json]',
     positionals: [{ name: 'memory', required: true, description: 'Memory resource UUID or unique name.' }],
     examples: ['sidera studio memory mount ProjectFacts --role current --json'],
-    safetyNotes: ['Denied in plan mode.'],
+    safetyNotes: [
+      'Denied in plan mode.',
+      'In agent_session, requires orchestrationDepth < 1 and an unarchived caller role with studioAuthority.'
+    ],
     mutating: true,
     planAllowed: false,
+    studioAuthorityRequired: true,
     flags: [{ name: '--role', type: 'string', valueHint: '<roleId|name|current>', required: true, description: 'Target role.' }]
   },
   {
@@ -1090,7 +1094,7 @@ export const CLI_COMMAND_SPECS: readonly CliCommandSpec[] = [
     examples: ['sidera studio mcp probe github-mcp --json'],
     safetyNotes: [
       'Denied in plan mode.',
-      'In agent_session, requires orchestrationDepth < 1 and caller role studioAuthority (or project managerRoleId).'
+      'In agent_session, requires orchestrationDepth < 1 and an unarchived caller role with studioAuthority.'
     ],
     mutating: true,
     planAllowed: false,
@@ -1108,7 +1112,7 @@ export const CLI_COMMAND_SPECS: readonly CliCommandSpec[] = [
     examples: ['sidera studio mcp mount github-mcp --role current --json'],
     safetyNotes: [
       'Denied in plan mode.',
-      'In agent_session, requires orchestrationDepth < 1 and caller role studioAuthority (or project managerRoleId).'
+      'In agent_session, requires orchestrationDepth < 1 and an unarchived caller role with studioAuthority.'
     ],
     mutating: true,
     planAllowed: false,
@@ -1123,7 +1127,7 @@ export const CLI_COMMAND_SPECS: readonly CliCommandSpec[] = [
     examples: ['sidera studio mcp unmount github-mcp --role Coder --json'],
     safetyNotes: [
       'Denied in plan mode. Idempotent when not currently mounted.',
-      'In agent_session, requires orchestrationDepth < 1 and caller role studioAuthority (or project managerRoleId).'
+      'In agent_session, requires orchestrationDepth < 1 and an unarchived caller role with studioAuthority.'
     ],
     mutating: true,
     planAllowed: false,

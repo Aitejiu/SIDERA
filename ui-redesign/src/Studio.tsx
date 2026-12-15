@@ -112,7 +112,7 @@ function Library({skill}){
  {!!selected.length&&<button className="primary" onClick={()=>assign(selected)}><UsersRound/>批量分配 · {selected.length}</button>}
  </Shelf>
  <main className="studio scroll">
- {item?<><Head title={<span className="line wrap">{skill?<Blocks/>:<Avatar role={item}/>} {item.name}{!skill&&item.studioAuthority&&<small className="chip subtopicChip"><ShieldCheck/>总管权限</small>}</span>} sub={item.archived?'已归档':skill?(item.configuration.sources?.join(' · ')||'本地创建')+' · '+next.length+' 个智能体使用':item.runnable?'就绪':'待配置'}>
+ {item?<><Head title={<span className="line wrap">{skill?<Blocks/>:<Avatar role={item}/>} {item.name}{!skill&&item.studioAuthority&&<small className="chip subtopicChip"><ShieldCheck style={{width:13,height:13}}/>总管权限</small>}</span>} sub={item.archived?'已归档':skill?(item.configuration.sources?.join(' · ')||'本地创建')+' · '+next.length+' 个智能体使用':item.runnable?'就绪':'待配置'}>
  {!item.archived&&(skill?<button className="primary" onClick={()=>assign([item])}><UsersRound/>分配给智能体</button>:<button className="primary" onClick={()=>fresh(item.roleId)}><MessageSquare/>开始对话</button>)}
 
  </Head>

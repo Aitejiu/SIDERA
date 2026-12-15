@@ -43,15 +43,20 @@ const ATTR_RE = /([a-zA-Z_][\w-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
 const ITEM_HEADER =
   /^\[(\d+)\]\s+(\[DONE\s*·\s*auto_readonly_turn\]|DONE(?:\s*·\s*auto_readonly_turn)?|WAITING_ANSWER|ASK|ESCALATED)\s*·\s*(dsp_\S+)(?:\s*\(questionId:\s*([^)]*)\))?\s*(?:—|--|-)\s*(.+?)(?:\s*\(branch:\s*([^)]*)\))?\s*$/i;
 const FIELD_LINE =
-  /^\s*(Summary|Question|Escalation|Worktree|Report|Inspect|Reply|Resume):\s*(.*)$/i;
+  /^ {4}(Summary|Question|Escalation|Worktree|Report|Inspect|Reply|Resume):\s*(.*)$/i;
 const UUID_RE = /[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}/gi;
 
 const ESCALATION_LABELS: Readonly<Record<string, string>> = {
   worker_exited_without_callback: '子任务未主动回调即结束，请检查其对话输出',
   worker_turn_failed: '子任务执行失败，请检查错误详情或继续跟进',
   worker_turn_rejected: '子任务启动被拒绝，请检查运行环境或配置状态',
-  worker_turn_interrupted: '子任务执行已中断'
+  worker_turn_interrupted: '子任务执行已中断',
+  worker_paused_with_pending_input: '子任务队列已暂停且仍有未执行的后续输入，请检查后继续'
 };
+
+function unescapeWakeupEnvelopeBody(value: string): string {
+  return value.replace(/&lt;\/sidera_dispatch_wakeup&gt;/gi, '</sidera_dispatch_wakeup>');
+}
 
 function decodeXmlEntities(value: string): string {
   return value.replace(/&(quot|apos|#39|lt|gt|amp);/g, (full, entity: string) => {
@@ -90,7 +95,7 @@ function parseNonNegativeInt(raw: string | undefined, fallback: number): number 
 }
 
 function stripUuidNoise(value: string): string {
-  return value.replace(UUID_RE, '').replace(/\s{2,}/g, ' ').trim();
+  return value.replace(UUID_RE, '').replace(/[ \t]{2,}/g, ' ').trim();
 }
 
 function statusLabel(status: DispatchWakeupItemStatus): string {
@@ -132,19 +137,30 @@ export function parseDispatchWakeup(raw = ''): ParsedDispatchWakeup | null {
     report?: string;
   } | null = null;
   let activeField: 'summary' | 'question' | null = null;
+  let pendingBlankLines = 0;
+
+  const finishActiveField = () => {
+    if (current !== null && activeField !== null && current[activeField] !== undefined) {
+      current[activeField] = current[activeField]!.replace(/\n+$/, '');
+    }
+    activeField = null;
+    pendingBlankLines = 0;
+  };
 
   const flush = () => {
+    finishActiveField();
     if (current !== null) {
       items.push({ ...current });
       current = null;
     }
-    activeField = null;
   };
 
   for (const rawLine of body.split(/\r?\n/)) {
     const lineTrimmed = rawLine.trim();
     if (lineTrimmed === '') {
-      activeField = null;
+      if (activeField !== null) {
+        pendingBlankLines += 1;
+      }
       continue;
     }
     const headerMatch = ITEM_HEADER.exec(lineTrimmed);
@@ -163,10 +179,10 @@ export function parseDispatchWakeup(raw = ''): ParsedDispatchWakeup | null {
         index: Number(headerMatch[1]) || items.length + 1,
         status,
         autoReadonly,
-        dispatchId: headerMatch[3]!.trim(),
-        ...(questionId ? { questionId } : {}),
-        title: headerMatch[5]!.trim(),
-        ...(branch ? { branch } : {})
+        dispatchId: unescapeWakeupEnvelopeBody(headerMatch[3]!.trim()),
+        ...(questionId ? { questionId: unescapeWakeupEnvelopeBody(questionId) } : {}),
+        title: unescapeWakeupEnvelopeBody(headerMatch[5]!.trim()),
+        ...(branch ? { branch: unescapeWakeupEnvelopeBody(branch) } : {})
       };
       continue;
     }
@@ -174,8 +190,9 @@ export function parseDispatchWakeup(raw = ''): ParsedDispatchWakeup | null {
 
     const fieldMatch = FIELD_LINE.exec(rawLine);
     if (fieldMatch !== null) {
+      finishActiveField();
       const key = fieldMatch[1]!.toLowerCase();
-      const value = fieldMatch[2]!.trim();
+      const value = unescapeWakeupEnvelopeBody(fieldMatch[2]!.trim());
       if (key === 'summary') {
         current.summary = value;
         activeField = 'summary';
@@ -184,24 +201,20 @@ export function parseDispatchWakeup(raw = ''): ParsedDispatchWakeup | null {
         activeField = 'question';
       } else if (key === 'escalation') {
         current.escalation = value;
-        activeField = null;
       } else if (key === 'worktree') {
         current.worktree = value;
-        activeField = null;
       } else if (key === 'report') {
         current.report = value;
-        activeField = null;
-      } else {
-        // Ignore CLI helper boilerplate (Inspect / Reply / Resume) in UI cards.
-        activeField = null;
       }
       continue;
     }
 
     if (activeField !== null && /^\s+/.test(rawLine)) {
-      const cont = rawLine.replace(/^\s{1,4}/, '');
+      const cont = unescapeWakeupEnvelopeBody(rawLine.replace(/^\s{1,4}/, ''));
       const prev = current[activeField] ?? '';
-      current[activeField] = prev !== '' ? `${prev}\n${cont}` : cont;
+      const gap = prev !== '' ? '\n'.repeat(pendingBlankLines + 1) : '';
+      current[activeField] = `${prev}${gap}${cont}`;
+      pendingBlankLines = 0;
     }
   }
   flush();
@@ -337,6 +350,7 @@ function WakeupItemRow({
           {isLong && (
             <button
               type="button"
+              aria-expanded={expanded}
               onClick={() => setExpanded((v) => !v)}
               style={{ fontSize: 11, padding: '2px 6px', color: 'var(--sub)' }}
             >

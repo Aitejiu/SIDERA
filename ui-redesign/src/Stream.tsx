@@ -133,7 +133,7 @@ export function Stream(props: any) {
     records,
     inputs
   } = props;
-  const turns=inputs.filter(x=>x.kind==='message'&&['succeeded','failed','rejected','interrupted'].includes(x.status))
+  const turns=inputs.filter(x=>x.kind==='message'&&['succeeded','failed','interrupted'].includes(x.status))
    .sort((a,b)=>a.queueOrder-b.queueOrder||a.createdAt.localeCompare(b.createdAt))
   const indices=new Map(turns.map((x,i)=>[x.inputId,i+1]))
   const grouped=new Map<string,any[]>()
@@ -142,7 +142,7 @@ export function Stream(props: any) {
     if(!grouped.has(record.executionId))grouped.set(record.executionId,[])
     grouped.get(record.executionId)!.push(record)
   }
-  const started=inputs.filter(x=>x.executionId||x.status==='rejected'||!['queued','pending','submitted'].includes(x.status))
+  const started=inputs.filter(x=>x.executionId||!['queued','pending','submitted'].includes(x.status))
   const events = [...started, ...records.filter(x => x.kind === 'chat.shell_command')].sort((a, b) => a.createdAt.localeCompare(b.createdAt));
   return <div className="reader">{events.map(x => x.inputId ? <RecordedTurn turnIndex={indices.get(x.inputId)} key={x.inputId} {...props} x={x} records={grouped.get(x.executionId)||[]} /> : <Command key={x.sequence} d={x.data} />)}{!events.length && <Empty>暂无消息</Empty>}</div>;
 }

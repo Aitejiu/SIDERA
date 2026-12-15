@@ -183,6 +183,25 @@ function formatIndentedValue(text: string): string {
   return text.replace(/\r\n?/g, '\n').replace(/\n/g, '\n    ');
 }
 
+function escapeXmlAttr(value: string): string {
+  return value
+    .replace(/[\r\n]+/g, ' ')
+    .replace(/&/g, '&amp;')
+    .replace(/"/g, '&quot;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
+function escapeWakeupEnvelopeBody(body: string): string {
+  return body.replace(/<\/sidera_dispatch_wakeup\s*>/gi, '&lt;/sidera_dispatch_wakeup&gt;');
+}
+
+const UNSETTLED_QUEUED_INPUT_STATUSES: ReadonlySet<string> = new Set([
+  'pending',
+  'queued',
+  'submitted'
+]);
+
 function isAutoReadonlyCompletion(dispatch: DispatchRecord): boolean {
   for (let i = dispatch.events.length - 1; i >= 0; i -= 1) {
     const ev = dispatch.events[i]!;
@@ -1645,6 +1664,8 @@ export class DispatchCoordinator {
         readonly settled: true;
         readonly activeInput: ChatInputView | undefined;
         readonly lastNonPendingInput: ChatInputView | undefined;
+        readonly hasPendingAfterLastNonPending: boolean;
+        readonly maxPendingQueueOrder: number | undefined;
       }
   > {
     if (summary.currentInputId !== undefined || summary.currentExecutionId !== undefined) {
@@ -1656,6 +1677,8 @@ export class DispatchCoordinator {
     let matchedActiveInput: ChatInputView | undefined;
     let lastInput: ChatInputView | undefined;
     let lastNonPendingInput: ChatInputView | undefined;
+    let hasPendingAfterLastNonPending = false;
+    let maxPendingQueueOrder: number | undefined;
 
     for (;;) {
       const page = await this.#chat.service.inputs(chatId, {
@@ -1672,8 +1695,17 @@ export class DispatchCoordinator {
         if (activeInputId !== null && item.inputId === activeInputId) {
           matchedActiveInput = item;
         }
-        if (item.status !== 'pending') {
+        if (UNSETTLED_QUEUED_INPUT_STATUSES.has(item.status)) {
+          hasPendingAfterLastNonPending = true;
+          if (typeof item.queueOrder === 'number') {
+            maxPendingQueueOrder =
+              maxPendingQueueOrder === undefined
+                ? item.queueOrder
+                : Math.max(maxPendingQueueOrder, item.queueOrder);
+          }
+        } else {
           lastNonPendingInput = item;
+          hasPendingAfterLastNonPending = false;
         }
         lastInput = item;
       }
@@ -1690,7 +1722,9 @@ export class DispatchCoordinator {
     return {
       settled: true,
       activeInput: activeInputId !== null ? matchedActiveInput : lastInput,
-      lastNonPendingInput
+      lastNonPendingInput,
+      hasPendingAfterLastNonPending,
+      maxPendingQueueOrder
     };
   }
 
@@ -1728,6 +1762,8 @@ export class DispatchCoordinator {
               readonly settled: true;
               readonly activeInput: ChatInputView | undefined;
               readonly lastNonPendingInput: ChatInputView | undefined;
+              readonly hasPendingAfterLastNonPending: boolean;
+              readonly maxPendingQueueOrder: number | undefined;
             };
         try {
           summary = await this.#chat.service.read(workerChatId);
@@ -1760,14 +1796,26 @@ export class DispatchCoordinator {
         }
         if (this.#closed) return;
 
-        let escalationSource = activeInput;
-        if (summary.queuePaused && escalationSource?.status === 'pending') {
-          escalationSource = scanResult.lastNonPendingInput ?? escalationSource;
-        } else if (escalationSource === undefined || !TERMINAL_INPUT_STATUSES.has(escalationSource.status)) {
+        if (activeInput === undefined) {
+          continue;
+        }
+        const activeIsPending = UNSETTLED_QUEUED_INPUT_STATUSES.has(activeInput.status);
+        let escalationSource: ChatInputView = activeInput;
+        if (summary.queuePaused && activeIsPending) {
+          escalationSource = scanResult.lastNonPendingInput ?? activeInput;
+        } else if (!TERMINAL_INPUT_STATUSES.has(escalationSource.status)) {
           continue;
         }
 
-        if (escalationSource.status === 'succeeded') {
+        const pausedWithPendingFollowUp =
+          summary.queuePaused &&
+          (activeIsPending ||
+            scanResult.hasPendingAfterLastNonPending ||
+            (scanResult.maxPendingQueueOrder !== undefined &&
+              (escalationSource.queueOrder === undefined ||
+                scanResult.maxPendingQueueOrder > escalationSource.queueOrder)));
+
+        if (!pausedWithPendingFollowUp && escalationSource.status === 'succeeded') {
           const effectivePermissionMode =
             summary.settings?.permissionMode ??
             (await this.#cliAuth.resolveEffectivePermissionMode({
@@ -1844,9 +1892,11 @@ export class DispatchCoordinator {
               ? 'worker_turn_rejected'
               : escalationSource.status === 'interrupted' || escalationSource.status === 'withdrawn'
                 ? 'worker_turn_interrupted'
-                : summary.queuePaused && escalationSource.status === 'pending'
+                : summary.queuePaused && UNSETTLED_QUEUED_INPUT_STATUSES.has(escalationSource.status)
                   ? 'worker_turn_failed'
-                  : 'worker_exited_without_callback';
+                  : pausedWithPendingFollowUp
+                    ? 'worker_paused_with_pending_input'
+                    : 'worker_exited_without_callback';
 
         if (this.#dispatchLocks.has(latest.dispatchId)) {
           state.rerun = true;
@@ -2155,15 +2205,14 @@ export class DispatchCoordinator {
     items: readonly DispatchRecord[],
     runningCount: number
   ): string {
-    const blocks: string[] = [
-      `<sidera_dispatch_wakeup parent_chat_id="${parentChatId}" event_count="${items.length}" still_running="${runningCount}">`
-    ];
+    const openTag = `<sidera_dispatch_wakeup parent_chat_id="${escapeXmlAttr(parentChatId)}" event_count="${items.length}" still_running="${runningCount}">`;
+    const bodyBlocks: string[] = [];
     items.forEach((item, index) => {
       const idx = index + 1;
       const branchText = item.branch ?? 'detached';
       if (item.status === 'done') {
         const tag = isAutoReadonlyCompletion(item) ? '[DONE · auto_readonly_turn]' : 'DONE';
-        blocks.push(
+        bodyBlocks.push(
           `[${idx}] ${tag} · ${item.dispatchId} — ${item.title} (branch: ${branchText})`,
           `    Summary: ${formatIndentedValue(item.summary ?? '(no summary)')}`,
           ...(item.reportPath ? [`    Report: ${item.reportPath}`] : []),
@@ -2172,13 +2221,13 @@ export class DispatchCoordinator {
         );
       } else if (item.status === 'waiting_answer') {
         const qId = item.pendingQuestionId ?? 'q_unknown';
-        blocks.push(
+        bodyBlocks.push(
           `[${idx}] WAITING_ANSWER · ${item.dispatchId} (questionId: ${qId}) — ${item.title} (branch: ${branchText})`,
           `    Question: ${formatIndentedValue(item.pendingQuestion ?? '')}`,
           `    Reply: "$SIDERA_CLI" dispatch reply --id ${qId} --body "<your answer>" --json`
         );
       } else {
-        blocks.push(
+        bodyBlocks.push(
           `[${idx}] ESCALATED · ${item.dispatchId} — ${item.title} (branch: ${branchText})`,
           `    Escalation: ${item.escalationReason ?? 'worker_exited_without_callback'}`,
           `    Worktree: ${item.worktreePath}`,
@@ -2186,9 +2235,11 @@ export class DispatchCoordinator {
           `    Resume: "$SIDERA_CLI" dispatch send ${item.dispatchId} --body "<next instruction>" --json`
         );
       }
-      if (index < items.length - 1) blocks.push('');
+      if (index < items.length - 1) bodyBlocks.push('');
     });
-    blocks.push('</sidera_dispatch_wakeup>');
-    return blocks.join('\n');
+    const body = escapeWakeupEnvelopeBody(bodyBlocks.join('\n'));
+    return body === ''
+      ? `${openTag}\n</sidera_dispatch_wakeup>`
+      : `${openTag}\n${body}\n</sidera_dispatch_wakeup>`;
   }
 }

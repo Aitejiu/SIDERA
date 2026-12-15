@@ -6,6 +6,7 @@ import { ctx } from './core';
 import { ROLE_PRESETS } from './rolePresets';
 import { Editor, Studio, roleBody } from './Studio';
 import { DispatchWakeupCard, parseDispatchWakeup } from './DispatchWakeupCard';
+import { ContextHost } from './ContextMenu';
 import { Stream } from './Stream';
 
 let container: HTMLDivElement;
@@ -25,6 +26,7 @@ beforeEach(() => {
     }))
   });
   Object.defineProperty(window, 'innerWidth', { writable: true, value: 1440 });
+  HTMLElement.prototype.scrollIntoView = vi.fn();
   container = document.createElement('div');
   document.body.appendChild(container);
   root = createRoot(container);
@@ -148,6 +150,10 @@ describe('B3 Manager authority UI & rolePresets', () => {
       );
     });
     expect(container.textContent).toContain('总管权限');
+    const shieldSvg = container.querySelector<SVGElement>('.heading h1 .subtopicChip svg');
+    expect(shieldSvg).not.toBeNull();
+    expect(shieldSvg!.style.width).toBe('13px');
+    expect(shieldSvg!.style.height).toBe('13px');
 
     const checkbox = container.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
     expect(checkbox.checked).toBe(true);
@@ -344,5 +350,162 @@ describe('B3 DispatchWakeupCard & Stream rejected visibility', () => {
       '运行环境会话启动超时或失败，请检查该运行环境状态或点击下方恢复重试。'
     );
     expect(container.querySelectorAll('.phase')).toHaveLength(0);
+  });
+
+  it('preserves multi-paragraph summaries, unescapes inner </sidera_dispatch_wakeup> without spilling into note, and toggles aria-expanded', () => {
+    const escapedWakeup = [
+      '<sidera_dispatch_wakeup parent_chat_id="11111111-1111-4111-8111-111111111111" event_count="2" still_running="0">',
+      '[1] [DONE · auto_readonly_turn] · dsp_0123456789abcdef — 审查报告 (branch: feat/r2)',
+      '    Summary: 第一段：正文引用了 &lt;/sidera_dispatch_wakeup&gt; 标签。',
+      '    ',
+      '    第二段：空行后内容必须完整保留，且不应泄漏到 note。',
+      '    ',
+      '    Worktree: /tmp/wt-r2-1',
+      '    Inspect: "$SIDERA_CLI" dispatch read dsp_0123456789abcdef --json',
+      '',
+      '[2] WAITING_ANSWER · dsp_abcdef0123456789 (questionId: q_r2) — 确认 &lt;/sidera_dispatch_wakeup&gt; (branch: feat/r2b)',
+      '    Question: 段落 A',
+      '    ',
+      '    段落 B 含 &lt;/sidera_dispatch_wakeup&gt;',
+      '    Reply: "$SIDERA_CLI" dispatch reply --id q_r2 --body "<your answer>" --json',
+      '</sidera_dispatch_wakeup>'
+    ].join('\n');
+
+    const parsed = parseDispatchWakeup(escapedWakeup)!;
+    expect(parsed).not.toBeNull();
+    expect(parsed.note).toBe('');
+    expect(parsed.items).toHaveLength(2);
+    expect(parsed.items[0]!.summary).toBe(
+      '第一段：正文引用了 </sidera_dispatch_wakeup> 标签。\n\n第二段：空行后内容必须完整保留，且不应泄漏到 note。'
+    );
+    expect(parsed.items[0]!.worktree).toBe('/tmp/wt-r2-1');
+    expect(parsed.items[1]!.title).toBe('确认 </sidera_dispatch_wakeup>');
+    expect(parsed.items[1]!.question).toBe('段落 A\n\n段落 B 含 </sidera_dispatch_wakeup>');
+
+    flushSync(() => {
+      root.render(
+        <ctx.Provider value={{ go: vi.fn(), chats: [], work: {} }}>
+          <DispatchWakeupCard wakeup={parsed} />
+        </ctx.Provider>
+      );
+    });
+
+    const toggleButtons = [...container.querySelectorAll<HTMLButtonElement>('button')].filter((b) =>
+      b.textContent?.includes('展开摘要')
+    );
+    expect(toggleButtons.length).toBeGreaterThanOrEqual(1);
+    const firstToggle = toggleButtons[0]!;
+    expect(firstToggle.getAttribute('aria-expanded')).toBe('false');
+    flushSync(() => firstToggle.click());
+    expect(firstToggle.getAttribute('aria-expanded')).toBe('true');
+    expect(firstToggle.textContent).toContain('收起摘要');
+    expect(container.textContent).toContain('第一段：正文引用了 </sidera_dispatch_wakeup> 标签。');
+    expect(container.textContent).toContain('第二段：空行后内容必须完整保留，且不应泄漏到 note。');
+    expect(container.textContent).toContain(
+      '第一段：正文引用了 </sidera_dispatch_wakeup> 标签。\n\n第二段：空行后内容必须完整保留，且不应泄漏到 note。'
+    );
+  });
+
+  it('keeps share turnIndex aligned with settled backend turns when a rejected input sits between Turn 1 and Turn 3', () => {
+    const pop = vi.fn();
+    const appValue = {
+      go: vi.fn(),
+      fresh: vi.fn(),
+      pop,
+      close: vi.fn(),
+      chats: [],
+      work: {},
+      configs: [],
+      roles: [{ roleId: 'r1', name: '项目总管' }],
+      current: { chatId: '11111111-1111-4111-8111-111111111111', roleId: 'r1', status: 'active' }
+    };
+
+    flushSync(() => {
+      root.render(
+        <ctx.Provider value={appValue}>
+          <ContextHost />
+          <Stream
+            inputs={[
+              {
+                inputId: 'inp-1',
+                kind: 'message',
+                text: '第一轮问题',
+                status: 'succeeded',
+                executionId: 'exec-1',
+                queueOrder: 1,
+                createdAt: '2026-12-15T12:00:00.000Z',
+                updatedAt: '2026-12-15T12:00:05.000Z'
+              },
+              {
+                inputId: 'inp-2',
+                kind: 'message',
+                text: '第二轮被拒绝',
+                status: 'rejected',
+                reasonCode: 'oar_session_open_failed',
+                queueOrder: 2,
+                createdAt: '2026-12-15T12:01:00.000Z',
+                updatedAt: '2026-12-15T12:01:01.000Z'
+              },
+              {
+                inputId: 'inp-3',
+                kind: 'message',
+                text: '第三轮恢复成功',
+                status: 'succeeded',
+                executionId: 'exec-3',
+                queueOrder: 3,
+                createdAt: '2026-12-15T12:02:00.000Z',
+                updatedAt: '2026-12-15T12:02:05.000Z'
+              }
+            ]}
+            records={[]}
+            trace={vi.fn()}
+            diff={vi.fn()}
+            preview={vi.fn()}
+            write={vi.fn()}
+            reload={vi.fn()}
+          />
+        </ctx.Provider>
+      );
+    });
+
+    const articles = [...container.querySelectorAll('article')];
+    expect(articles).toHaveLength(3);
+    expect(articles[1]!.querySelector('.turnFailure[role="alert"]')?.textContent).toBe(
+      '运行环境会话启动超时或失败，请检查该运行环境状态或点击下方恢复重试。'
+    );
+
+    // Rejected turn (Turn 2) has no single-turn share menu entry, while other menu items still open.
+    const turn2Bubble = articles[1]!.querySelector<HTMLElement>('.bubble')!;
+    flushSync(() => {
+      turn2Bubble.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+    });
+    const turn2MenuItems = [...document.body.querySelectorAll('[role="menuitem"], .menu button')];
+    expect(turn2MenuItems.some((el) => el.textContent?.includes('多选几轮分享'))).toBe(true);
+    expect(turn2MenuItems.some((el) => el.textContent?.includes('分享此轮到其他对话'))).toBe(false);
+
+    // Turn 1 gets turnIndex = 1.
+    const turn1Bubble = articles[0]!.querySelector<HTMLElement>('.bubble')!;
+    flushSync(() => {
+      turn1Bubble.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+    });
+    const shareTurn1Btn = [...document.body.querySelectorAll('button')].find((el) =>
+      el.textContent?.includes('分享此轮到其他对话')
+    )!;
+    expect(shareTurn1Btn).toBeDefined();
+    flushSync(() => shareTurn1Btn.click());
+    expect(pop.mock.calls[0]![0]?.props?.turnIndex).toBe(1);
+
+    // Turn 3 must receive turnIndex = 2 (skipping rejected Turn 2), not 3.
+    const turn3Bubble = articles[2]!.querySelector<HTMLElement>('.bubble')!;
+    flushSync(() => {
+      turn3Bubble.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+    });
+    const shareTurnBtn = [...document.body.querySelectorAll('button')].find((el) =>
+      el.textContent?.includes('分享此轮到其他对话')
+    )!;
+    expect(shareTurnBtn).toBeDefined();
+    flushSync(() => shareTurnBtn.click());
+    expect(pop).toHaveBeenCalledTimes(2);
+    expect(pop.mock.calls[1]![0]?.props?.turnIndex).toBe(2);
   });
 });

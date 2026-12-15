@@ -639,39 +639,14 @@ export function registerCliRoutes(
     if (effectiveDepth >= 1) {
       return { allowed: false, reason: 'depth' };
     }
-    let activeRole: RoleSummary;
+    let activeRole: RoleSummary | undefined;
     try {
       activeRole = await catalog.service.getRole({ roleId: callerChat.roleId });
     } catch {
       return { allowed: false, reason: 'authority' };
     }
-    if (activeRole.studioAuthority === true) {
+    if (activeRole !== undefined && !activeRole.archived && activeRole.studioAuthority === true) {
       return { allowed: true };
-    }
-    const projectDir = callerChat.directory ?? caller.workspaceDirectory;
-    if (projectDir !== undefined && taskSpaceCoordinator !== undefined) {
-      const projectKey = await taskSpaceCoordinator
-        .resolveProjectKeyForDirectory(projectDir)
-        .catch(() => null);
-      if (projectKey !== null) {
-        const summaries = await taskSpaceCoordinator
-          .listProjectSummaries({
-            mode: 'agent_session',
-            chatId: caller.chatId,
-            roleId: activeRole.roleId,
-            actorLabel: activeRole.name,
-            projectKey,
-            workspaceDirectory: projectDir
-          })
-          .catch(() => []);
-        if (
-          summaries.some(
-            (entry) => entry.projectKey === projectKey && entry.managerRoleId === activeRole.roleId
-          )
-        ) {
-          return { allowed: true };
-        }
-      }
     }
     return { allowed: false, reason: 'authority' };
   };
@@ -2654,7 +2629,7 @@ export function registerCliRoutes(
   });
 
   app.post('/api/cli/studio/memory/mount', async (request, reply) => {
-    const { caller } = await authorize(request, false);
+    const { caller } = await authorizeStudioMutation(request);
     const body = asObject(request.body);
     if (typeof body.memory !== 'string' || typeof body.role !== 'string') {
       throw new CliHttpError(400, 'invalid_request', "'memory' and 'role' are required.");
