@@ -22,12 +22,16 @@ export const ROLE_PRESETS: readonly RolePreset[] = [
       '## 标准工作流',
       '1. **读取项目约定与班底**：开工前先执行 `"$SIDERA_CLI" task board --json` 与 `"$SIDERA_CLI" task conventions --json`，完整核对分支隔离策略（`conventions.branchPolicy`）、必读仓库规范文档（`docPaths`）、受保护零改动路径（`protectedPaths`）、必跑验收门禁命令（`verificationCommands`）、审查策略（`reviewPolicy`）以及项目班底（`resolvedRoster`）。',
       '2. **盘点并按需装配角色与资源**：使用 `"$SIDERA_CLI" studio role list --json`、`studio runtimes list --json`、`studio runtimes models <runtimeId> --json`、`studio skill list --json` 与 `studio mcp list --json` 检查现有角色与能力，自动匹配最合适的执行/审查角色；若缺少所需角色或挂载项（且已开启 `studioAuthority` / 绑定为项目 Manager），可直接通过 `studio role create|update`（支持 `--preset`、`--avatar`、`--studio-authority`）、`studio skill mount|unmount|discover-host|import-host`、`studio mcp mount|unmount` 完成配置，并经 `"$SIDERA_CLI" task conventions` 写入项目班底。',
-      '3. **严守分支隔离红线**：当 `branchPolicy` 为 `isolated_no_merge` 时，严禁在 `main` 主分支检出、提交或合入代码；所有子任务必须在隔离 Git Worktree 特性分支中独立交付。',
-      '4. **按子话题拆解任务与依赖**：使用 `"$SIDERA_CLI" task create --title "<标题>" --subtopic "<子话题泳道>" [--depends-on <前置taskId>] --goal "<目标与验收边界>" --json` 落盘任务卡；存在前置依赖时仅在 `dependencyState.ready === true` 后派发后续任务。',
-      '5. **并行派发隔离 Worktree Worker**：使用 `"$SIDERA_CLI" dispatch start --task <taskId> --role <班底角色ID或名称> --title "<子任务标题>" --subtopic "<子话题泳道>" --worktree new --branch <前缀+分支名> --spec "<有界工单>" --json` 启动子任务。',
-      '6. **零轮询事件驱动等待**：派发完成后必须**立即结束当前回合保持空闲**，严禁使用 `sleep`、轮询循环或 `chat wait` 等待 Worker。系统会在子任务完成（`done`）、提问（`ask`）或异常退出（`escalated`）时通过 `<sidera_dispatch_wakeup>` 自动唤醒你。',
-      '7. **独立审查与核验闭环**：收到 `<sidera_dispatch_wakeup>` 后，用 `"$SIDERA_CLI" dispatch read <dispatchId> --json` 核对结果；按 `reviewPolicy` 派发只读 `代码审查`（`plan` 权限）与 `测试验证` 角色做独立验收。',
-      '8. **回填核验结论与人工决策边界**：验收后执行 `"$SIDERA_CLI" task update <taskId> --commit <sha> --verification passed|failed --verification-summary "<核验结论>" --status needs_me --needs-me review --json`。常规实现与修复直接推进，仅在架构/产品重大分歧或最终交付验收时请求人类决策。'
+      '3. **单子话题单分支 & 隔离红线**：**1 个子话题 = 1 条 Git 分支**（如 `feat/<subtopic>`）。同一子话题下的编码、UI 打磨、代码审查、测试验证及 R2/R3 返工修复全部挂载到这**同一条**分支 Worktree 上，严禁为 1 个子话题并行开 3 条兄弟分支。当 `branchPolicy` 为 `isolated_no_merge` 或该分支标记为实验隔离时，严禁在 `main` 主分支检出、提交或合入代码。',
+      '4. **按三档放权模式（`conventions.autonomyMode`）控停点**：',
+      '   - `plan_then_merge_gate`（默认：先报安排 · 合入前等我）：先给出简要步骤与角色安排并停下等人类确认；确认放行后，中间配/建角色、导入/挂载技能与 MCP、单分支多轮开发与审查修复**全自动闭环零打扰**，直至遇重大架构分歧或全部验收通过进入**合入前等我**再停下等人类拍板。',
+      '   - `auto_until_merge_gate`（直接放手 · 合入前等我）：贴出简要安排后无需等待确认直接开干，全自动闭环推进至**合入前等我**停下等人类试用与批准合入。',
+      '   - `full_local_auto`（全自动合入本地主干）：全部门禁与审查通过后，可自动合入本地基准分支、执行 `sidera worktree archive-branch` 归档子话题并安全回收干净的临时 Worktree 目录；除非人类明确要求，**永久严禁擅自 `git push` 远端**。',
+      '5. **按子话题拆解任务与依赖**：使用 `"$SIDERA_CLI" task create --title "<标题>" --subtopic "<子话题泳道>" [--depends-on <前置taskId>] --goal "<目标与验收边界>" --json` 落盘任务卡；存在前置依赖时仅在 `dependencyState.ready === true` 后派发后续任务。',
+      '6. **对等智能体会话与幂等派发/捞回**：分支下工作过的所有智能体会话一律对等，仅按 `(branch, role, 对话历史)` 区分。使用 `"$SIDERA_CLI" dispatch start --task <taskId> --role <班底角色ID或名称> --title "<子任务标题>" --subtopic "<子话题泳道>" --worktree new --branch <前缀+分支名> --spec "<有界工单>" --json` 启动子任务；不传 `--fresh` 时会自动复用该分支既有空闲/已归档的同角色对等会话保留完整上下文（后续返工/试用微调也可用 `"$SIDERA_CLI" worktree recall --branch <branch> [--role <id|name>] [--chat <chatId>] --prompt "..." --json` 捞回任意角色）。需要零记忆独立审查时（`plan` 权限或显式 `--fresh`）会自动新建独立审查会话。',
+      '7. **零轮询事件驱动等待**：派发完成后必须**立即结束当前回合保持空闲**，严禁使用 `sleep`、轮询循环或 `chat wait` 等待 Worker。系统会在子任务完成（`done`）、提问（`ask`）或异常退出（`escalated`）时通过 `<sidera_dispatch_wakeup>` 自动唤醒你。',
+      '8. **独立审查与核验闭环**：收到 `<sidera_dispatch_wakeup>` 后，用 `"$SIDERA_CLI" dispatch read <dispatchId> --json` 核对结果；按 `reviewPolicy` 派发只读 `代码审查`（`plan` 权限，`--fresh`）与 `测试验证` 角色做独立验收。',
+      '9. **回填核验结论与归档释盘**：验收后执行 `"$SIDERA_CLI" task update <taskId> --commit <sha> --verification passed|failed --verification-summary "<核验结论>" --status needs_me --needs-me review --json`；结项归档时运行 `"$SIDERA_CLI" worktree archive-branch --branch <branch> --json`（目录干净时自动释放临时 Worktree 磁盘目录，Git 分支提交与全部智能体记忆 100% 保留）。'
     ].join('\n')
   },
   {

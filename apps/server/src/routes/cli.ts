@@ -34,7 +34,7 @@ import {
   type AuthenticatedCliCaller,
   type CliAuthManager
 } from '../cli/auth.js';
-import type { DispatchCoordinator } from '../cli/dispatch-coordinator.js';
+import type { DispatchCoordinator, PeerBranchBinding } from '../cli/dispatch-coordinator.js';
 import { getBuiltinSkillGuide, listBuiltinSkillGuides } from '../cli/skills-guides.js';
 import { buildAgentContextPayload } from '../cli/specs.js';
 import type { UiEventBus } from '../cli/ui-events.js';
@@ -86,12 +86,16 @@ const CLI_ROLE_PRESETS: Readonly<Record<CliRolePreset['id'], CliRolePreset>> = {
       '## 标准工作流',
       '1. **读取项目约定与班底**：开工前先执行 `"$SIDERA_CLI" task board --json` 与 `"$SIDERA_CLI" task conventions --json`，完整核对分支隔离策略（`conventions.branchPolicy`）、必读仓库规范文档（`docPaths`）、受保护零改动路径（`protectedPaths`）、必跑验收门禁命令（`verificationCommands`）、审查策略（`reviewPolicy`）以及项目班底（`resolvedRoster`）。',
       '2. **盘点并按需装配角色与资源**：使用 `"$SIDERA_CLI" studio role list --json`、`studio runtimes list --json`、`studio runtimes models <runtimeId> --json`、`studio skill list --json` 与 `studio mcp list --json` 检查现有角色与能力，自动匹配最合适的执行/审查角色；若缺少所需角色或挂载项（且已开启 `studioAuthority` / 绑定为项目 Manager），可直接通过 `studio role create|update`（支持 `--preset`、`--avatar`、`--studio-authority`）、`studio skill mount|unmount|discover-host|import-host`、`studio mcp mount|unmount` 完成配置，并经 `"$SIDERA_CLI" task conventions` 写入项目班底。',
-      '3. **严守分支隔离红线**：当 `branchPolicy` 为 `isolated_no_merge` 时，严禁在 `main` 主分支检出、提交或合入代码；所有子任务必须在隔离 Git Worktree 特性分支中独立交付。',
-      '4. **按子话题拆解任务与依赖**：使用 `"$SIDERA_CLI" task create --title "<标题>" --subtopic "<子话题泳道>" [--depends-on <前置taskId>] --goal "<目标与验收边界>" --json` 落盘任务卡；存在前置依赖时仅在 `dependencyState.ready === true` 后派发后续任务。',
-      '5. **并行派发隔离 Worktree Worker**：使用 `"$SIDERA_CLI" dispatch start --task <taskId> --role <班底角色ID或名称> --title "<子任务标题>" --subtopic "<子话题泳道>" --worktree new --branch <前缀+分支名> --spec "<有界工单>" --json` 启动子任务。',
-      '6. **零轮询事件驱动等待**：派发完成后必须**立即结束当前回合保持空闲**，严禁使用 `sleep`、轮询循环或 `chat wait` 等待 Worker。系统会在子任务完成（`done`）、提问（`ask`）或异常退出（`escalated`）时通过 `<sidera_dispatch_wakeup>` 自动唤醒你。',
-      '7. **独立审查与核验闭环**：收到 `<sidera_dispatch_wakeup>` 后，用 `"$SIDERA_CLI" dispatch read <dispatchId> --json` 核对结果；按 `reviewPolicy` 派发只读 `代码审查`（`plan` 权限）与 `测试验证` 角色做独立验收。',
-      '8. **回填核验结论与人工决策边界**：验收后执行 `"$SIDERA_CLI" task update <taskId> --commit <sha> --verification passed|failed --verification-summary "<核验结论>" --status needs_me --needs-me review --json`。常规实现与修复直接推进，仅在架构/产品重大分歧或最终交付验收时请求人类决策。'
+      '3. **单子话题单分支 & 隔离红线**：**1 个子话题 = 1 条 Git 分支**（如 `feat/<subtopic>`）。同一子话题下的编码、UI 打磨、代码审查、测试验证及 R2/R3 返工修复全部挂载到这**同一条**分支 Worktree 上，严禁为 1 个子话题并行开 3 条兄弟分支。当 `branchPolicy` 为 `isolated_no_merge` 或该分支标记为实验隔离时，严禁在 `main` 主分支检出、提交或合入代码。',
+      '4. **按三档放权模式（`conventions.autonomyMode`）控停点**：',
+      '   - `plan_then_merge_gate`（默认：先报安排 · 合入前等我）：先给出简要步骤与角色安排并停下等人类确认；确认放行后，中间配/建角色、导入/挂载技能与 MCP、单分支多轮开发与审查修复**全自动闭环零打扰**，直至遇重大架构分歧或全部验收通过进入**合入前等我**再停下等人类拍板。',
+      '   - `auto_until_merge_gate`（直接放手 · 合入前等我）：贴出简要安排后无需等待确认直接开干，全自动闭环推进至**合入前等我**停下等人类试用与批准合入。',
+      '   - `full_local_auto`（全自动合入本地主干）：全部门禁与审查通过后，可自动合入本地基准分支、执行 `sidera worktree archive-branch` 归档子话题并安全回收干净的临时 Worktree 目录；除非人类明确要求，**永久严禁擅自 `git push` 远端**。',
+      '5. **按子话题拆解任务与依赖**：使用 `"$SIDERA_CLI" task create --title "<标题>" --subtopic "<子话题泳道>" [--depends-on <前置taskId>] --goal "<目标与验收边界>" --json` 落盘任务卡；存在前置依赖时仅在 `dependencyState.ready === true` 后派发后续任务。',
+      '6. **对等智能体会话与幂等派发/捞回**：分支下工作过的所有智能体会话一律对等，仅按 `(branch, role, 对话历史)` 区分。使用 `"$SIDERA_CLI" dispatch start --task <taskId> --role <班底角色ID或名称> --title "<子任务标题>" --subtopic "<子话题泳道>" --worktree new --branch <前缀+分支名> --spec "<有界工单>" --json` 启动子任务；不传 `--fresh` 时会自动复用该分支既有空闲/已归档的同角色对等会话保留完整上下文（后续返工/试用微调也可用 `"$SIDERA_CLI" worktree recall --branch <branch> [--role <id|name>] [--chat <chatId>] --prompt "..." --json` 捞回任意角色）。需要零记忆独立审查时（`plan` 权限或显式 `--fresh`）会自动新建独立审查会话。',
+      '7. **零轮询事件驱动等待**：派发完成后必须**立即结束当前回合保持空闲**，严禁使用 `sleep`、轮询循环或 `chat wait` 等待 Worker。系统会在子任务完成（`done`）、提问（`ask`）或异常退出（`escalated`）时通过 `<sidera_dispatch_wakeup>` 自动唤醒你。',
+      '8. **独立审查与核验闭环**：收到 `<sidera_dispatch_wakeup>` 后，用 `"$SIDERA_CLI" dispatch read <dispatchId> --json` 核对结果；按 `reviewPolicy` 派发只读 `代码审查`（`plan` 权限，`--fresh`）与 `测试验证` 角色做独立验收。',
+      '9. **回填核验结论与归档释盘**：验收后执行 `"$SIDERA_CLI" task update <taskId> --commit <sha> --verification passed|failed --verification-summary "<核验结论>" --status needs_me --needs-me review --json`；结项归档时运行 `"$SIDERA_CLI" worktree archive-branch --branch <branch> --json`（目录干净时自动释放临时 Worktree 磁盘目录，Git 分支提交与全部智能体记忆 100% 保留）。'
     ].join('\n')
   },
   coder: {
@@ -2944,6 +2948,16 @@ export function registerCliRoutes(
         });
         createdChat = await chat.service.read(createdChat.chatId);
       }
+
+      if (worktree.branch !== null) {
+        dispatchCoordinator?.recordPeerBranchBinding({
+          chatId: createdChat.chatId,
+          repoRoot: worktree.repoRoot,
+          branch: worktree.branch,
+          ...(createdChat.subtopic === undefined ? {} : { subtopic: createdChat.subtopic }),
+          worktreePath: worktree.path
+        });
+      }
     } catch (error) {
       if (createdChat !== undefined) {
         await rollbackCreatedChat(createdChat.chatId);
@@ -3003,6 +3017,617 @@ export function registerCliRoutes(
     });
 
     return sendCliSuccess(reply, result);
+  });
+
+  // --- Uniform Peer Sessions, Branch Archive & Recall (Web UI loopback + CLI + depth-0 Manager) ---
+
+  interface PeerSessionDto {
+    readonly chatId: string;
+    readonly roleId: string;
+    readonly roleName: string;
+    readonly roleAvatar: string | null;
+    readonly permissionMode: string | null;
+    readonly title: string;
+    readonly subtopic: string | null;
+    readonly branch: string;
+    readonly directory: string | null;
+    readonly status: 'active' | 'archived';
+    readonly turnCount: number;
+    readonly updatedAt: string;
+  }
+
+  const authorizeWorktreePeerCaller = async (
+    request: import('fastify').FastifyRequest,
+    reply: FastifyReply,
+    planAllowed: boolean
+  ): Promise<{
+    readonly caller: AuthenticatedCliCaller;
+    readonly callerChat?: ChatSummary;
+  }> => {
+    reply.header('cache-control', 'no-store');
+    reply.header('pragma', 'no-cache');
+    assertLoopbackRequest(request);
+
+    const cliHeader = request.headers['x-sidera-cli-token'];
+    const authHeader = request.headers.authorization;
+    let rawToken: string | undefined;
+    if (cliHeader !== undefined) {
+      rawToken = Array.isArray(cliHeader) ? (cliHeader[0] ?? '') : cliHeader;
+    } else if (authHeader !== undefined) {
+      const raw = Array.isArray(authHeader) ? (authHeader[0] ?? '') : authHeader;
+      const match = /^Bearer\s+(.+)$/i.exec(raw.trim());
+      rawToken = match ? match[1]!.trim() : '';
+    }
+
+    if (rawToken === undefined) {
+      return { caller: { mode: 'local_owner', orchestrationDepth: 0 } };
+    }
+
+    const caller = auth.authenticateHeaderToken(rawToken);
+    if (caller.mode === 'local_owner') {
+      return { caller };
+    }
+
+    await auth.assertCallerActiveAndPlanGate(caller, planAllowed);
+    const callerChat = await chat.service.read(caller.chatId);
+    const effectiveDepth = Math.max(
+      caller.orchestrationDepth,
+      auth.getChatOrchestrationDepth(caller.chatId),
+      callerChat.parentChatId !== undefined ? 1 : 0
+    );
+    if (effectiveDepth >= 1) {
+      throw new CliHttpError(
+        403,
+        'cli_orchestration_depth_exceeded',
+        'Orchestration depth >= 1 cannot inspect or manage branch peer sessions.'
+      );
+    }
+    return { caller, callerChat };
+  };
+
+  const resolveScopedPeerRepoRoot = async (
+    caller: AuthenticatedCliCaller,
+    callerChat: ChatSummary | undefined,
+    mgr: WorktreeManager,
+    rawProject: unknown
+  ): Promise<string> => {
+    const projectStr =
+      typeof rawProject === 'string' && rawProject.trim() !== '' ? rawProject.trim() : undefined;
+    if (caller.mode === 'local_owner') {
+      if (projectStr === undefined) {
+        throw new CliHttpError(400, 'invalid_request', "'project' must be a non-empty directory path.");
+      }
+      return mgr.resolveRepoRoot({ caller, repo: projectStr });
+    }
+    const callerDir = callerChat?.directory ?? caller.workspaceDirectory;
+    if (callerDir === undefined || callerDir.trim() === '') {
+      throw new CliHttpError(
+        403,
+        'cli_caller_scope_denied',
+        'Caller agent session has no associated workspace directory.'
+      );
+    }
+    const callerRepoRoot = await mgr.resolveRepoRoot({ caller, repo: callerDir });
+    if (projectStr === undefined) {
+      return callerRepoRoot;
+    }
+    const requestedRepoRoot = await mgr.resolveRepoRoot({ caller, repo: projectStr });
+    if (requestedRepoRoot !== callerRepoRoot) {
+      throw new CliHttpError(
+        403,
+        'cli_caller_scope_denied',
+        `agent_session may only access branch peers inside its own repository (${callerRepoRoot}).`
+      );
+    }
+    return requestedRepoRoot;
+  };
+
+  const requireBranchParam = (raw: unknown): string => {
+    if (typeof raw !== 'string') {
+      throw new CliHttpError(400, 'invalid_request', "'branch' must be a non-empty string.");
+    }
+    const trimmed = raw.trim();
+    if (trimmed === '' || /[\0\r\n]/.test(trimmed)) {
+      throw new CliHttpError(400, 'invalid_request', "'branch' must be a clean branch name.");
+    }
+    return trimmed;
+  };
+
+  const resolveBranchPeers = async (input: {
+    readonly caller: AuthenticatedCliCaller;
+    readonly mgr: WorktreeManager;
+    readonly repoRoot: string;
+    readonly branch: string;
+    readonly subtopic?: string;
+    readonly includeTurnCounts?: boolean;
+  }): Promise<{
+    readonly liveWorktree:
+      | Awaited<ReturnType<WorktreeManager['listWorktrees']>>['worktrees'][number]
+      | undefined;
+    readonly isMainBranch: boolean;
+    readonly entries: readonly {
+      readonly chat: ChatSummary;
+      readonly binding?: PeerBranchBinding;
+      readonly dto?: PeerSessionDto;
+    }[];
+    readonly peers: readonly PeerSessionDto[];
+    readonly preferredSlug: string | undefined;
+  }> => {
+    const listed = await input.mgr.listWorktrees({ caller: input.caller, repo: input.repoRoot });
+    const liveWorktree = listed.worktrees.find((w) => w.branch === input.branch && !w.prunable);
+    const isMainBranch = listed.worktrees.some((w) => w.isMain && w.branch === input.branch);
+    const sortedWorktrees = [...listed.worktrees].sort((a, b) => b.path.length - a.path.length);
+
+    const [allChats, allRoles] = await Promise.all([
+      chat.service.list({ includeArchived: true }),
+      catalog.service.listRoles({ includeArchived: true })
+    ]);
+    const caller = input.caller;
+    const visibleChats =
+      caller.mode === 'local_owner'
+        ? allChats
+        : allChats.filter(
+            (c) => c.chatId === caller.chatId || c.parentChatId === caller.chatId
+          );
+    const roleById = new Map(allRoles.map((r) => [r.roleId, r]));
+
+    const bindings = dispatchCoordinator?.listPeerBranchBindings({ repoRoot: input.repoRoot }) ?? [];
+    const bindingByChatId = new Map(bindings.map((b) => [b.chatId, b]));
+    const repoDispatches = dispatchCoordinator?.listDispatchesForRepo(input.repoRoot) ?? [];
+    const latestDispatchByWorker = new Map<string, (typeof repoDispatches)[number]>();
+    for (const d of repoDispatches) {
+      if (!latestDispatchByWorker.has(d.workerChatId)) {
+        latestDispatchByWorker.set(d.workerChatId, d);
+      }
+    }
+
+    const matched: Array<{
+      readonly chat: ChatSummary;
+      readonly binding?: PeerBranchBinding;
+      readonly resolvedBranch: string;
+    }> = [];
+    for (const c of visibleChats) {
+      const binding = bindingByChatId.get(c.chatId);
+      const latestDispatch = latestDispatchByWorker.get(c.chatId);
+      const canonDir = c.directory !== undefined ? normalizeCompareDir(c.directory) : undefined;
+      const liveWt =
+        canonDir !== undefined
+          ? sortedWorktrees.find((w) => matchesDirPrefix(canonDir, w.path))
+          : undefined;
+
+      let belongs = false;
+      if (liveWt !== undefined) {
+        belongs = liveWt.branch === input.branch;
+      } else if (binding !== undefined) {
+        belongs = binding.branch === input.branch;
+      } else if (latestDispatch !== undefined) {
+        belongs = latestDispatch.branch === input.branch;
+      } else if (
+        canonDir !== undefined &&
+        input.mgr.isPathInRepoManagedBucket(input.repoRoot, canonDir)
+      ) {
+        belongs =
+          c.subtopic === input.branch ||
+          (input.subtopic !== undefined && input.subtopic !== '' && c.subtopic === input.subtopic);
+      }
+
+      if (belongs) {
+        matched.push({
+          chat: c,
+          ...(binding === undefined ? {} : { binding }),
+          resolvedBranch: liveWt?.branch ?? binding?.branch ?? input.branch
+        });
+      }
+    }
+
+    matched.sort((a, b) => {
+      if (a.chat.status !== b.chat.status) {
+        return a.chat.status === 'active' ? -1 : 1;
+      }
+      const timeCmp = b.chat.updatedAt.localeCompare(a.chat.updatedAt);
+      return timeCmp !== 0 ? timeCmp : a.chat.chatId.localeCompare(b.chat.chatId);
+    });
+
+    let preferredSlug: string | undefined;
+    const slugCandidates: Array<string | null | undefined> = [];
+    for (const m of matched) {
+      slugCandidates.push(m.binding?.worktreePath, m.chat.directory);
+    }
+    for (const d of repoDispatches) {
+      if (d.branch === input.branch) slugCandidates.push(d.worktreePath);
+    }
+    for (const candidate of slugCandidates) {
+      if (typeof candidate !== 'string' || candidate.trim() === '') continue;
+      const slug = input.mgr.resolveManagedSlugInRepoBucket(input.repoRoot, candidate);
+      if (slug !== undefined) {
+        preferredSlug = slug;
+        break;
+      }
+    }
+
+    if (input.includeTurnCounts === false) {
+      return {
+        liveWorktree,
+        isMainBranch,
+        entries: matched.map((m) => ({
+          chat: m.chat,
+          ...(m.binding === undefined ? {} : { binding: m.binding })
+        })),
+        peers: [],
+        preferredSlug
+      };
+    }
+
+    const projected = await Promise.all(
+      matched.map(async (m) => {
+        const role = roleById.get(m.chat.roleId);
+        const inputs = await chat.service.inputs(m.chat.chatId, { limit: 1000 }).catch(() => []);
+        const turnCount = inputs.filter((i) => i.kind === 'message').length;
+        const dto: PeerSessionDto = {
+          chatId: m.chat.chatId,
+          roleId: m.chat.roleId,
+          roleName: role?.name ?? 'Agent',
+          roleAvatar: role?.avatar ?? null,
+          permissionMode: m.chat.settings.permissionMode ?? role?.permissionMode ?? null,
+          title: m.chat.title,
+          subtopic: m.chat.subtopic ?? m.binding?.subtopic ?? null,
+          branch: m.resolvedBranch,
+          directory: m.chat.directory ?? null,
+          status: m.chat.status,
+          turnCount,
+          updatedAt: m.chat.updatedAt
+        };
+        return {
+          chat: m.chat,
+          ...(m.binding === undefined ? {} : { binding: m.binding }),
+          dto
+        };
+      })
+    );
+
+    return {
+      liveWorktree,
+      isMainBranch,
+      entries: projected,
+      peers: projected.map((p) => p.dto),
+      preferredSlug
+    };
+  };
+
+  app.get('/api/cli/worktrees/peers', async (request, reply) => {
+    const { caller, callerChat } = await authorizeWorktreePeerCaller(request, reply, true);
+    const mgr = requireWorktreeManager();
+    const q = request.query as { project?: string; branch?: string; subtopic?: string };
+    const branch = requireBranchParam(q.branch);
+    const subtopic =
+      typeof q.subtopic === 'string' && q.subtopic.trim() !== '' ? q.subtopic.trim() : undefined;
+    const repoRoot = await resolveScopedPeerRepoRoot(caller, callerChat, mgr, q.project);
+    const resolved = await resolveBranchPeers({
+      caller,
+      mgr,
+      repoRoot,
+      branch,
+      ...(subtopic === undefined ? {} : { subtopic })
+    });
+    return sendCliSuccess(reply, {
+      project: repoRoot,
+      branch,
+      worktreeExists: resolved.liveWorktree !== undefined,
+      worktreePath: resolved.liveWorktree?.path ?? null,
+      dirty: resolved.liveWorktree?.dirty ?? false,
+      peers: resolved.peers
+    });
+  });
+
+  app.post('/api/cli/worktrees/archive-branch', async (request, reply) => {
+    const { caller, callerChat } = await authorizeWorktreePeerCaller(request, reply, false);
+    const mgr = requireWorktreeManager();
+    const body = asObject(request.body);
+    const branch = requireBranchParam(body.branch);
+    if (body.subtopic !== undefined && typeof body.subtopic !== 'string') {
+      throw new CliHttpError(400, 'invalid_request', "'subtopic' must be a string.");
+    }
+    const subtopic =
+      typeof body.subtopic === 'string' && body.subtopic.trim() !== ''
+        ? body.subtopic.trim()
+        : undefined;
+    if (body.releaseWorktree !== undefined && typeof body.releaseWorktree !== 'boolean') {
+      throw new CliHttpError(400, 'invalid_request', "'releaseWorktree' must be a boolean.");
+    }
+    const releaseWorktree = body.releaseWorktree !== false;
+
+    let explicitChatIds: string[] | undefined;
+    if (body.chatIds !== undefined) {
+      if (!Array.isArray(body.chatIds)) {
+        throw new CliHttpError(400, 'invalid_request', "'chatIds' must be an array of chat UUIDs.");
+      }
+      explicitChatIds = [...new Set(body.chatIds.map((raw) => requiredUuid(raw, 'chatIds[]')))];
+    }
+
+    const repoRoot = await resolveScopedPeerRepoRoot(caller, callerChat, mgr, body.project);
+    const resolved = await resolveBranchPeers({
+      caller,
+      mgr,
+      repoRoot,
+      branch,
+      ...(subtopic === undefined ? {} : { subtopic }),
+      includeTurnCounts: false
+    });
+    if (resolved.isMainBranch || branch === 'main') {
+      throw new CliHttpError(
+        400,
+        'worktree_cannot_archive_main',
+        'Cannot bulk-archive the main repository branch.'
+      );
+    }
+
+    const entryById = new Map(resolved.entries.map((e) => [e.chat.chatId, e]));
+    if (explicitChatIds !== undefined) {
+      for (const cid of explicitChatIds) {
+        if (caller.mode === 'agent_session') {
+          await auth.assertChatScope(caller, cid);
+        }
+        if (!entryById.has(cid)) {
+          await chat.service.read(cid).catch(() => {
+            throw new CliHttpError(404, 'chat_not_found', `Chat '${cid}' was not found.`);
+          });
+          throw new CliHttpError(
+            409,
+            'chat_branch_mismatch',
+            `Chat '${cid}' does not belong to branch '${branch}' in '${repoRoot}'.`
+          );
+        }
+      }
+    }
+
+    // Persist branch associations for ALL peers on this branch (active & already archived)
+    // before archiving or releasing the managed worktree directory.
+    for (const entry of resolved.entries) {
+      dispatchCoordinator?.recordPeerBranchBinding({
+        chatId: entry.chat.chatId,
+        repoRoot,
+        branch,
+        ...(entry.chat.subtopic !== undefined
+          ? { subtopic: entry.chat.subtopic }
+          : subtopic !== undefined
+            ? { subtopic }
+            : {}),
+        worktreePath:
+          entry.chat.directory ?? resolved.liveWorktree?.path ?? entry.binding?.worktreePath ?? null
+      });
+    }
+
+    const targets =
+      explicitChatIds !== undefined
+        ? explicitChatIds.map((cid) => entryById.get(cid)!.chat)
+        : resolved.entries
+            .map((e) => e.chat)
+            .filter(
+              (c) =>
+                c.status === 'active' &&
+                (caller.mode !== 'agent_session' || c.chatId !== caller.chatId)
+            );
+
+    const archivedChatIds: string[] = [];
+    for (const target of targets) {
+      const fresh = await chat.service.read(target.chatId);
+      if (fresh.status === 'archived') continue;
+      try {
+        await chat.service.archive(fresh.chatId, { expectedRevision: fresh.revision });
+        archivedChatIds.push(fresh.chatId);
+      } catch (error) {
+        const code = (error as { readonly code?: unknown })?.code;
+        if (code === 'chat_busy') {
+          continue;
+        }
+        throw error;
+      }
+    }
+
+    let worktreeReleased = false;
+    let releaseSkipReason: string | undefined;
+    let removedWorktreePath: string | null = null;
+    if (releaseWorktree) {
+      const rel = await mgr.releaseCleanBranchWorktree({
+        caller,
+        repoRoot,
+        branch,
+        hasDispatchForWorktree: (parentId, wtPath) =>
+          dispatchCoordinator?.hasDispatchForWorktree(parentId, wtPath) ?? false
+      });
+      if (rel.released) {
+        worktreeReleased = true;
+        removedWorktreePath = rel.removedPath;
+      } else {
+        releaseSkipReason = rel.reason;
+      }
+    }
+
+    for (const cid of archivedChatIds) {
+      uiEvents.publish({ type: 'chats.changed', chatId: cid, reason: 'branch_archived' });
+    }
+    if (archivedChatIds.length === 0 && worktreeReleased) {
+      uiEvents.publish({ type: 'chats.changed', reason: 'branch_archived' });
+    }
+
+    return sendCliSuccess(reply, {
+      archivedChatIds,
+      worktreeReleased,
+      ...(releaseSkipReason === undefined ? {} : { releaseSkipReason }),
+      removedWorktreePath,
+      branch
+    });
+  });
+
+  app.post('/api/cli/worktrees/recall-branch', async (request, reply) => {
+    const { caller, callerChat } = await authorizeWorktreePeerCaller(request, reply, false);
+    const mgr = requireWorktreeManager();
+    const body = asObject(request.body);
+    const branch = requireBranchParam(body.branch);
+    if (body.subtopic !== undefined && typeof body.subtopic !== 'string') {
+      throw new CliHttpError(400, 'invalid_request', "'subtopic' must be a string.");
+    }
+    const subtopic =
+      typeof body.subtopic === 'string' && body.subtopic.trim() !== ''
+        ? body.subtopic.trim()
+        : undefined;
+    if (body.prompt !== undefined && typeof body.prompt !== 'string') {
+      throw new CliHttpError(400, 'invalid_request', "'prompt' must be a string.");
+    }
+    const prompt =
+      typeof body.prompt === 'string' && body.prompt.trim() !== '' ? body.prompt : undefined;
+
+    let explicitChatIds: string[] | undefined;
+    if (body.chatIds !== undefined) {
+      if (!Array.isArray(body.chatIds) || body.chatIds.length === 0) {
+        throw new CliHttpError(
+          400,
+          'invalid_request',
+          "'chatIds' must be a non-empty array of chat UUIDs when provided."
+        );
+      }
+      explicitChatIds = [...new Set(body.chatIds.map((raw) => requiredUuid(raw, 'chatIds[]')))];
+      if (caller.mode === 'agent_session') {
+        for (const cid of explicitChatIds) {
+          await auth.assertChatScope(caller, cid);
+        }
+      }
+    }
+
+    const rawRole =
+      typeof body.roleId === 'string' && body.roleId.trim() !== ''
+        ? body.roleId.trim()
+        : typeof body.role === 'string' && body.role.trim() !== ''
+          ? body.role.trim()
+          : undefined;
+    const roleFilter =
+      rawRole !== undefined
+        ? await resolveRoleRef(catalog, rawRole, caller, chat.service)
+        : undefined;
+
+    const repoRoot = await resolveScopedPeerRepoRoot(caller, callerChat, mgr, body.project);
+    const preResolved = await resolveBranchPeers({
+      caller,
+      mgr,
+      repoRoot,
+      branch,
+      ...(subtopic === undefined ? {} : { subtopic }),
+      includeTurnCounts: false
+    });
+
+    const preEntryById = new Map(preResolved.entries.map((e) => [e.chat.chatId, e]));
+    let targetIds: string[];
+    if (explicitChatIds !== undefined) {
+      for (const cid of explicitChatIds) {
+        if (!preEntryById.has(cid)) {
+          await chat.service.read(cid).catch(() => {
+            throw new CliHttpError(404, 'chat_not_found', `Chat '${cid}' was not found.`);
+          });
+          throw new CliHttpError(
+            409,
+            'chat_branch_mismatch',
+            `Chat '${cid}' does not belong to branch '${branch}' in '${repoRoot}'.`
+          );
+        }
+      }
+      targetIds = explicitChatIds;
+    } else if (roleFilter !== undefined) {
+      const matching = preResolved.entries.filter((e) => e.chat.roleId === roleFilter.roleId);
+      if (matching.length === 0) {
+        throw new CliHttpError(
+          404,
+          'peer_not_found',
+          `No peer session with role '${roleFilter.name}' was found on branch '${branch}'.`
+        );
+      }
+      targetIds = [matching[0]!.chat.chatId];
+    } else {
+      targetIds = preResolved.entries.map((e) => e.chat.chatId);
+    }
+
+    if (prompt !== undefined && targetIds.length !== 1) {
+      throw new CliHttpError(
+        400,
+        'invalid_request',
+        "'prompt' requires recalling exactly one target peer chat (pass 'chatIds' or 'roleId')."
+      );
+    }
+
+    const ensured = await mgr.ensureBranchWorktree({
+      caller,
+      repo: repoRoot,
+      branch,
+      ...(preResolved.preferredSlug === undefined ? {} : { name: preResolved.preferredSlug })
+    });
+
+    for (const cid of targetIds) {
+      let fresh = await chat.service.read(cid);
+      if (fresh.status === 'archived') {
+        fresh = await chat.service.unarchive(cid, {});
+      }
+      let currentCanon: string | undefined;
+      if (fresh.directory !== undefined) {
+        try {
+          currentCanon = realpathSync(path.resolve(fresh.directory));
+        } catch {
+          currentCanon = undefined;
+        }
+      }
+      if (currentCanon !== ensured.worktree.path) {
+        const receipt = await chat.service.setDirectory(cid, {
+          operationId: randomUUID(),
+          directory: ensured.worktree.path
+        });
+        fresh = receipt.chat;
+      }
+      dispatchCoordinator?.recordPeerBranchBinding({
+        chatId: cid,
+        repoRoot,
+        branch,
+        ...(fresh.subtopic !== undefined
+          ? { subtopic: fresh.subtopic }
+          : subtopic !== undefined
+            ? { subtopic }
+            : {}),
+        worktreePath: ensured.worktree.path
+      });
+    }
+
+    if (prompt !== undefined && targetIds.length === 1) {
+      const singleId = targetIds[0]!;
+      const latest = await chat.service.read(singleId);
+      if (latest.queuePaused) {
+        await chat.service.resumeQueue(singleId);
+      }
+      await chat.service.submit(singleId, {
+        inputId: randomUUID(),
+        kind: 'message',
+        text: prompt
+      });
+    }
+
+    for (const cid of targetIds) {
+      uiEvents.publish({ type: 'chats.changed', chatId: cid, reason: 'branch_recalled' });
+    }
+    if (targetIds.length === 0 && (ensured.created || ensured.rehydrated)) {
+      uiEvents.publish({ type: 'chats.changed', reason: 'branch_recalled' });
+    }
+
+    const refreshed = await resolveBranchPeers({
+      caller,
+      mgr,
+      repoRoot,
+      branch,
+      ...(subtopic === undefined ? {} : { subtopic })
+    });
+    return sendCliSuccess(reply, {
+      branch,
+      worktreePath: ensured.worktree.path,
+      rehydrated: ensured.rehydrated,
+      recalledChatIds: targetIds,
+      primaryChatId: targetIds[0] ?? null,
+      peers: refreshed.peers
+    });
   });
 
   // --- Supervised Subtask Dispatches (`sidera dispatch`) ---
@@ -3188,6 +3813,10 @@ export function registerCliRoutes(
       typeof body.worktree === 'string' && body.worktree.trim() !== ''
         ? body.worktree.trim()
         : 'new';
+    if (body.fresh !== undefined && typeof body.fresh !== 'boolean') {
+      throw new CliHttpError(400, 'invalid_request', "'fresh' must be a boolean.");
+    }
+    const fresh = body.fresh === true;
 
     let taskId: string | undefined;
     if (body.taskId !== undefined) {
@@ -3255,33 +3884,74 @@ export function registerCliRoutes(
     let branch: string | null = null;
     let managedWorktree = false;
     let createdNewWorktree = false;
+    let sharedBranchWorktree = false;
+    let rehydratedWorktree = false;
 
     if (worktreeArg === 'new') {
-      const slug =
-        (typeof body.name === 'string' && body.name.trim() !== '' ? body.name.trim() : '') ||
-        (typeof body.branch === 'string' && body.branch.trim() !== ''
-          ? deriveWorktreeSlugFromBranch(body.branch)
-          : deriveDispatchSlugFromTitle(title));
+      const explicitName =
+        typeof body.name === 'string' && body.name.trim() !== '' ? body.name.trim() : '';
+      const rawBranch =
+        typeof body.branch === 'string' && body.branch.trim() !== '' ? body.branch.trim() : '';
       const repoSource =
         typeof body.repo === 'string' && body.repo.trim() !== ''
           ? body.repo
           : (parentChat.directory ?? preparedTask?.task.projectKey);
-      const createdWt = await mgr.createWorktree({
-        caller,
-        name: slug,
-        ...(typeof body.branch === 'string' && body.branch.trim() !== ''
-          ? { branch: body.branch.trim() }
-          : {}),
-        ...(typeof body.base === 'string' ? { base: body.base } : {}),
-        ...(repoSource !== undefined ? { repo: repoSource } : {}),
-        ...(typeof body.cwd === 'string' ? { fallbackCwd: body.cwd } : {}),
-        defaultBranchPrefix: 'dispatch'
-      });
-      worktreePath = createdWt.path;
-      repoRoot = createdWt.repoRoot;
-      branch = createdWt.branch;
-      managedWorktree = true;
-      createdNewWorktree = true;
+
+      if (rawBranch !== '') {
+        let preferredSlug: string | undefined;
+        if (explicitName === '') {
+          const probeRepoRoot = await mgr
+            .resolveRepoRoot({
+              caller,
+              ...(repoSource !== undefined ? { repo: repoSource } : {}),
+              ...(typeof body.cwd === 'string' ? { fallbackCwd: body.cwd } : {})
+            })
+            .catch(() => undefined);
+          if (probeRepoRoot !== undefined) {
+            const bindings = coordinator.listPeerBranchBindings({
+              repoRoot: probeRepoRoot,
+              branch: rawBranch
+            });
+            for (const b of bindings) {
+              if (b.worktreePath) {
+                preferredSlug = mgr.resolveManagedSlugInRepoBucket(probeRepoRoot, b.worktreePath);
+                if (preferredSlug !== undefined) break;
+              }
+            }
+          }
+        }
+        const slug = explicitName || preferredSlug || deriveWorktreeSlugFromBranch(rawBranch);
+        const ensured = await mgr.ensureBranchWorktree({
+          caller,
+          name: slug,
+          branch: rawBranch,
+          ...(typeof body.base === 'string' ? { base: body.base } : {}),
+          ...(repoSource !== undefined ? { repo: repoSource } : {}),
+          ...(typeof body.cwd === 'string' ? { fallbackCwd: body.cwd } : {})
+        });
+        worktreePath = ensured.worktree.path;
+        repoRoot = ensured.worktree.repoRoot;
+        branch = ensured.worktree.branch;
+        managedWorktree = ensured.worktree.isManaged;
+        createdNewWorktree = ensured.created || ensured.rehydrated;
+        sharedBranchWorktree = true;
+        rehydratedWorktree = ensured.rehydrated;
+      } else {
+        const slug = explicitName || deriveDispatchSlugFromTitle(title);
+        const createdWt = await mgr.createWorktree({
+          caller,
+          name: slug,
+          ...(typeof body.base === 'string' ? { base: body.base } : {}),
+          ...(repoSource !== undefined ? { repo: repoSource } : {}),
+          ...(typeof body.cwd === 'string' ? { fallbackCwd: body.cwd } : {}),
+          defaultBranchPrefix: 'dispatch'
+        });
+        worktreePath = createdWt.path;
+        repoRoot = createdWt.repoRoot;
+        branch = createdWt.branch;
+        managedWorktree = true;
+        createdNewWorktree = true;
+      }
     } else {
       const inspected = await mgr.inspectExistingWorkspaceForDispatch(worktreeArg);
       worktreePath = inspected.worktreePath;
@@ -3291,6 +3961,31 @@ export function registerCliRoutes(
       assertChatWorktreeNotRemoving(worktreePath);
     }
 
+    const rollbackDispatchWorktree = async (): Promise<void> => {
+      if (!createdNewWorktree || repoRoot === undefined) return;
+      if (sharedBranchWorktree && branch !== null) {
+        const canonicalWt = normalizeCompareDir(worktreePath);
+        const activeChats = await chat.service.list({ includeArchived: false }).catch(() => null);
+        if (
+          activeChats === null ||
+          activeChats.some(
+            (c) => c.directory !== undefined && normalizeCompareDir(c.directory) === canonicalWt
+          )
+        ) {
+          return;
+        }
+        await mgr
+          .releaseCleanBranchWorktree({
+            caller: { mode: 'local_owner', orchestrationDepth: 0 },
+            repoRoot,
+            branch
+          })
+          .catch(() => undefined);
+        return;
+      }
+      await mgr.rollbackCreatedWorktree(repoRoot, worktreePath);
+    };
+
     if (preparedTask !== undefined && taskSpaceCoordinator !== undefined && taskSpaceCaller !== undefined) {
       try {
         await taskSpaceCoordinator.assertWorkspaceMatchesTask(
@@ -3299,14 +3994,13 @@ export function registerCliRoutes(
           taskSpaceCaller
         );
       } catch (error) {
-        if (createdNewWorktree && repoRoot !== undefined) {
-          await mgr.rollbackCreatedWorktree(repoRoot, worktreePath);
-        }
+        await rollbackDispatchWorktree();
         throw error;
       }
     }
 
     let workerChat: ChatSummary | undefined;
+    let reusedExistingChat = false;
     const dispatchTopic =
       typeof body.topic === 'string' && body.topic.trim() !== '' ? body.topic.trim() : undefined;
     const dispatchSubtopic =
@@ -3317,23 +4011,138 @@ export function registerCliRoutes(
             Array.from(preparedTask.task.title).slice(0, 48).join(''))
           : undefined;
     try {
-      workerChat = await chat.service.create({
-        roleId: role.roleId,
-        title,
-        ...(dispatchTopic === undefined ? {} : { topic: dispatchTopic }),
-        ...(dispatchSubtopic === undefined ? {} : { subtopic: dispatchSubtopic }),
-        directory: worktreePath,
-        parentChatId,
-        ...(body.permissionMode === undefined
-          ? {}
-          : { permissionMode: body.permissionMode as ExecutionPermissionMode })
-      });
+      // Idempotently reuse an idle/archived peer child chat matching (parentChatId, roleId, branch/worktree)
+      // unless `--fresh` is requested or the target effective permissionMode is read-only `plan`.
+      const targetPermissionMode =
+        (body.permissionMode as ExecutionPermissionMode | undefined) ??
+        resolvedRole.settings.permissionMode;
+      const shouldTryReuse =
+        !fresh && targetPermissionMode !== 'plan' && (branch !== null || worktreeArg !== 'new');
 
-      if (model !== undefined || thinking !== undefined) {
+      if (shouldTryReuse) {
+        const allChats = await chat.service.list({ includeArchived: true });
+        const canonicalTargetWt = normalizeCompareDir(worktreePath);
+        const branchBindings =
+          repoRoot !== undefined && branch !== null
+            ? new Map(
+                coordinator.listPeerBranchBindings({ repoRoot, branch }).map((b) => [b.chatId, b])
+              )
+            : new Map<string, PeerBranchBinding>();
+        const latestBranchDispatchWorkers = new Set<string>();
+        if (repoRoot !== undefined && branch !== null) {
+          const seenWorker = new Set<string>();
+          for (const d of coordinator.listDispatchesForRepo(repoRoot)) {
+            if (seenWorker.has(d.workerChatId)) continue;
+            seenWorker.add(d.workerChatId);
+            if (d.branch === branch) latestBranchDispatchWorkers.add(d.workerChatId);
+          }
+        }
+        const liveWorktreesForRepo =
+          repoRoot !== undefined
+            ? [...(await mgr.listWorktrees({ caller, repo: repoRoot })).worktrees].sort(
+                (a, b) => b.path.length - a.path.length
+              )
+            : [];
+
+        const candidates = allChats
+          .filter((c) => {
+            if (c.parentChatId !== parentChatId) return false;
+            if (c.roleId !== role.roleId) return false;
+            if (c.settings.permissionMode === 'plan') return false;
+            const cDir = c.directory !== undefined ? normalizeCompareDir(c.directory) : undefined;
+            if (cDir === canonicalTargetWt) return true;
+            if (repoRoot !== undefined && branch !== null) {
+              const liveWt =
+                cDir !== undefined
+                  ? liveWorktreesForRepo.find((w) => matchesDirPrefix(cDir, w.path))
+                  : undefined;
+              if (liveWt !== undefined) {
+                return liveWt.branch === branch;
+              }
+              return branchBindings.has(c.chatId) || latestBranchDispatchWorkers.has(c.chatId);
+            }
+            return false;
+          })
+          .sort((a, b) => {
+            if (a.status !== b.status) return a.status === 'active' ? -1 : 1;
+            const timeCmp = b.updatedAt.localeCompare(a.updatedAt);
+            return timeCmp !== 0 ? timeCmp : a.chatId.localeCompare(b.chatId);
+          });
+
+        for (const candidate of candidates) {
+          if (coordinator.getInflightDispatchForWorker(candidate.chatId) !== undefined) continue;
+          if (!(await mgr.isChatSettled(candidate))) continue;
+          let resumed = candidate;
+          if (resumed.status === 'archived') {
+            resumed = await chat.service.unarchive(resumed.chatId, {});
+          }
+          let currentCanon: string | undefined;
+          if (resumed.directory !== undefined) {
+            try {
+              currentCanon = realpathSync(path.resolve(resumed.directory));
+            } catch {
+              currentCanon = undefined;
+            }
+          }
+          if (currentCanon !== canonicalTargetWt) {
+            const receipt = await chat.service.setDirectory(resumed.chatId, {
+              operationId: randomUUID(),
+              directory: worktreePath
+            });
+            resumed = receipt.chat;
+          }
+          if (resumed.queuePaused) {
+            await chat.service.resumeQueue(resumed.chatId);
+            resumed = await chat.service.read(resumed.chatId);
+          }
+          if (
+            (resumed.topic === undefined && dispatchTopic !== undefined) ||
+            (resumed.subtopic === undefined && dispatchSubtopic !== undefined)
+          ) {
+            resumed = await chat.service.updateMetadata(resumed.chatId, {
+              expectedRevision: resumed.revision,
+              ...(resumed.topic === undefined && dispatchTopic !== undefined
+                ? { topic: dispatchTopic }
+                : {}),
+              ...(resumed.subtopic === undefined && dispatchSubtopic !== undefined
+                ? { subtopic: dispatchSubtopic }
+                : {})
+            });
+          }
+          workerChat = resumed;
+          reusedExistingChat = true;
+          break;
+        }
+      }
+
+      if (workerChat === undefined) {
+        workerChat = await chat.service.create({
+          roleId: role.roleId,
+          title,
+          ...(dispatchTopic === undefined ? {} : { topic: dispatchTopic }),
+          ...(dispatchSubtopic === undefined ? {} : { subtopic: dispatchSubtopic }),
+          directory: worktreePath,
+          parentChatId,
+          ...(body.permissionMode === undefined
+            ? {}
+            : { permissionMode: body.permissionMode as ExecutionPermissionMode })
+        });
+      }
+
+      if (
+        model !== undefined ||
+        thinking !== undefined ||
+        (reusedExistingChat &&
+          body.permissionMode !== undefined &&
+          workerChat.settings.permissionMode !== body.permissionMode)
+      ) {
         workerChat = await chat.service.updateSettings(workerChat.chatId, {
           expectedRevision: workerChat.revision,
           ...(model === undefined ? {} : { model }),
-          ...(thinking === undefined ? {} : { thinking })
+          ...(thinking === undefined ? {} : { thinking }),
+          ...(reusedExistingChat && body.permissionMode !== undefined
+            ? { permissionMode: body.permissionMode as ExecutionPermissionMode }
+            : {})
         });
       }
 
@@ -3383,6 +4192,8 @@ export function registerCliRoutes(
       const responseData = {
         ...dispatch,
         roleId: role.roleId,
+        reusedPeer: reusedExistingChat,
+        rehydratedWorktree,
         ...(preparedTask === undefined ? {} : { taskId: preparedTask.task.taskId }),
         ...(workerChat.topic === undefined ? {} : { topic: workerChat.topic }),
         ...(workerChat.subtopic === undefined ? {} : { subtopic: workerChat.subtopic })
@@ -3392,12 +4203,10 @@ export function registerCliRoutes(
       reply.code(201);
       return responseBody;
     } catch (error) {
-      if (workerChat !== undefined) {
+      if (!reusedExistingChat && workerChat !== undefined) {
         await rollbackCreatedChat(workerChat.chatId);
       }
-      if (createdNewWorktree && repoRoot !== undefined) {
-        await mgr.rollbackCreatedWorktree(repoRoot, worktreePath);
-      }
+      await rollbackDispatchWorktree();
       throw error;
     }
   };

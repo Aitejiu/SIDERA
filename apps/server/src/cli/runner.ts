@@ -1540,6 +1540,71 @@ export async function runSideraCli(
         });
         break;
       }
+      case 'worktree recall': {
+        const branch = typeof flags['--branch'] === 'string' ? flags['--branch'].trim() : '';
+        if (branch === '') {
+          throw new CliClientError(
+            'cli_usage_error',
+            "Command 'worktree recall' requires --branch <branch>.",
+            2
+          );
+        }
+        const project = resolveTaskProjectParam(flags, connection.mode, cwd);
+        const role =
+          typeof flags['--role'] === 'string' && flags['--role'].trim() !== ''
+            ? flags['--role'].trim()
+            : undefined;
+        const all = parseOptionalBoolean(flags['--all'], '--all') === true;
+        const chatId =
+          global.chatId !== undefined ? resolveOptionalUuidFlag(global.chatId, '--chat') : undefined;
+        if (all && (role !== undefined || chatId !== undefined)) {
+          throw new CliClientError(
+            'cli_usage_error',
+            "Flag '--all' cannot be combined with '--role' or '--chat'.",
+            2
+          );
+        }
+        if (role !== undefined && chatId !== undefined) {
+          throw new CliClientError(
+            'cli_usage_error',
+            "Pass either '--role' or '--chat', not both.",
+            2
+          );
+        }
+        const prompt =
+          typeof flags['--prompt'] === 'string' && flags['--prompt'].trim() !== ''
+            ? flags['--prompt']
+            : undefined;
+        data = await client.request('POST', '/api/cli/worktrees/recall-branch', {
+          branch,
+          ...(project === undefined ? {} : { project }),
+          ...(chatId !== undefined
+            ? { chatIds: [chatId] }
+            : role !== undefined
+              ? { roleId: role }
+              : {}),
+          ...(prompt === undefined ? {} : { prompt })
+        });
+        break;
+      }
+      case 'worktree archive-branch': {
+        const branch = typeof flags['--branch'] === 'string' ? flags['--branch'].trim() : '';
+        if (branch === '') {
+          throw new CliClientError(
+            'cli_usage_error',
+            "Command 'worktree archive-branch' requires --branch <branch>.",
+            2
+          );
+        }
+        const project = resolveTaskProjectParam(flags, connection.mode, cwd);
+        const keepWorktree = parseOptionalBoolean(flags['--keep-worktree'], '--keep-worktree') === true;
+        data = await client.request('POST', '/api/cli/worktrees/archive-branch', {
+          branch,
+          ...(project === undefined ? {} : { project }),
+          releaseWorktree: !keepWorktree
+        });
+        break;
+      }
       case 'dispatch start': {
         const title =
           typeof flags['--title'] === 'string' && flags['--title'].trim() !== ''
@@ -1578,6 +1643,7 @@ export async function runSideraCli(
             : global.chatId === 'current' || global.chatId === 'self'
               ? connection.defaultChatId
               : global.chatId;
+        const fresh = parseOptionalBoolean(flags['--fresh'], '--fresh');
         const operationId = resolveOptionalUuidFlag(flags['--retry-operation'], '--retry-operation');
         data = await client.request('POST', '/api/cli/dispatches', {
           title,
@@ -1611,6 +1677,7 @@ export async function runSideraCli(
           ...(typeof flags['--permission'] === 'string'
             ? { permissionMode: flags['--permission'].trim() }
             : {}),
+          ...(fresh === undefined ? {} : { fresh }),
           ...(operationId === undefined ? {} : { operationId })
         });
         break;
@@ -2015,6 +2082,7 @@ export async function runSideraCli(
       case 'task conventions': {
         const project = resolveTaskProjectParam(flags, connection.mode, cwd);
         const hasConventionWrites =
+          flags['--autonomy'] !== undefined ||
           flags['--branch-policy'] !== undefined ||
           flags['--base-branch'] !== undefined ||
           flags['--branch-prefix'] !== undefined ||
@@ -2051,6 +2119,7 @@ export async function runSideraCli(
             const conv = (space.conventions ?? {}) as Record<string, unknown>;
             const lines = [
               `Project Conventions: ${String(space.displayName ?? '')} (${String(space.projectKey ?? '')})`,
+              `Autonomy Mode: ${String(conv.autonomyMode ?? 'plan_then_merge_gate')}`,
               `Branch Policy: ${String(conv.branchPolicy ?? 'verify_then_merge')} (base=${String(conv.baseBranch || 'default')}, prefix=${String(conv.branchPrefix || 'feat/')})`,
               `Review Policy: ${String(conv.reviewPolicy ?? 'none')}`
             ];
@@ -2097,6 +2166,9 @@ export async function runSideraCli(
 
         if (hasConventionWrites) {
           const conventions: Record<string, unknown> = {};
+          if (typeof flags['--autonomy'] === 'string') {
+            conventions.autonomyMode = flags['--autonomy'].trim();
+          }
           if (typeof flags['--branch-policy'] === 'string') {
             conventions.branchPolicy = flags['--branch-policy'].trim();
           }

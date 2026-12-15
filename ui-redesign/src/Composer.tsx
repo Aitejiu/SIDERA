@@ -3,12 +3,17 @@ import {ShareCard} from './task-space/Sharing'
 import {useShareDraft,compose,parseShare,stage,visibleText} from './task-space/shareText'
 import {useTerminal} from './workspace-terminal/WorkspaceTerminal'
 import { useState, useEffect, useRef } from 'react';
-import { ArrowUp, ArrowDown, AtSign, Terminal, Plus, Command, WandSparkles, SquarePen, Shrink, Paperclip, FolderOpen, ShieldCheck, ChevronDown, ListChecks, Square, X, Brain, FilePlus, Check, Pencil, CornerUpLeft, FileCode, Orbit, GitBranch, Layers, Bug, GitCompare, ListTodo, TriangleAlert, RotateCcw, Play } from 'lucide-react';
-import { SearchBox,api, id, run, by, active, base, matches, Icon, Pop, Options, Pick, Avatar, Field, useApp, useGet, modes, permissions } from './core';
+import { ArrowUp, ArrowDown, AtSign, Terminal, Plus, Command, WandSparkles, SquarePen, Shrink, Paperclip, FolderOpen, ShieldCheck, Gauge, ChevronDown, ListChecks, Square, X, Brain, FilePlus, Check, Pencil, CornerUpLeft, FileCode, Orbit, GitBranch, Layers, Bug, GitCompare, ListTodo, TriangleAlert, RotateCcw, Play } from 'lucide-react';
+import { SearchBox,api, id, run, notice, by, active, base, matches, Icon, Pop, Options, Pick, Avatar, Field, useApp, useGet, modes, permissions } from './core';
 import { Todo } from './Chat';
 import { useTree } from './Drawer';
 const ACTIVE_STATUSES = ['preparing', 'running', 'accepted', 'dispatching', 'waiting', 'waiting_approval'];
 const STALL_THRESHOLD_MS = 20_000;
+const AUTONOMY_OPTIONS = [
+  { id: 'plan_then_merge_gate', label: '先报安排 · 合入前等我', hint: '先确认简要安排，中间自动闭环，合入前等你拍板' },
+  { id: 'auto_until_merge_gate', label: '直接放手 · 合入前等我', hint: '贴出安排后直接开干，全部验收通过后合入前等你' },
+  { id: 'full_local_auto', label: '全自动合入本地主干', hint: '验收全绿后自动合入本地主干并归档，绝不擅自推送远端' }
+] as const;
 
 function formatElapsed(ms: number): string {
   const sec = Math.max(0, Math.floor(ms / 1000));
@@ -45,7 +50,9 @@ export function Composer({
     seed,
     refresh,
     go,
-    fresh
+    fresh,
+    pulse,
+    invalidate
   } = useApp();
   const {quotes,setQuotes}=useTerminal()
   const [rid, R] = useState(c?.roleId || seed.roleId || roles.find(active)?.roleId),
@@ -226,6 +233,43 @@ export function Composer({
   const [fileQuery,query]=useState('')
   const [index,indexSet]=useState(0)
   const currentBranch=Object.values<any>(work).find(x=>x.workspaceDirectory===dir)?.git?.branch
+  const chatWork=k?work?.[k]:Object.values<any>(work||{}).find(x=>x?.workspaceDirectory===dir)
+  const projectRoot=dir?(chatWork?.git?.repoRoot||dir):''
+  const showAutonomy=Boolean(projectRoot&&role?.studioAuthority===true)
+  const boardPath=showAutonomy?'task-space/board?project='+encodeURIComponent(projectRoot):undefined
+  const {data:board}=useGet(boardPath,pulse??0)
+  const [autonomyOverride,setAutonomyOverride]=useState<string|undefined>()
+  const [autonomyBusy,setAutonomyBusy]=useState(false)
+  const serverAutonomy=board?.space?.conventions?.autonomyMode
+  useEffect(()=>{setAutonomyOverride(undefined)},[projectRoot])
+  useEffect(()=>{if(serverAutonomy!==undefined)setAutonomyOverride(undefined)},[serverAutonomy])
+  const autonomyMode=autonomyOverride??(AUTONOMY_OPTIONS.some(o=>o.id===serverAutonomy)?serverAutonomy:'plan_then_merge_gate')
+  const autonomyLabel=AUTONOMY_OPTIONS.find(o=>o.id===autonomyMode)?.label??AUTONOMY_OPTIONS[0].label
+  function setAutonomy(next:string){
+    if(!projectRoot||autonomyBusy||next===autonomyMode)return
+    run(async()=>{
+      setAutonomyBusy(true)
+      setAutonomyOverride(next)
+      try{
+        const expectedRevision=board?.space?.revision
+        const updated=await api('task-space/board',{
+          project:projectRoot,
+          ...(typeof expectedRevision==='number'?{expectedRevision}:{}),
+          conventions:{autonomyMode:next}
+        },'PATCH')
+        const persisted=updated?.conventions?.autonomyMode??updated?.space?.conventions?.autonomyMode??next
+        setAutonomyOverride(persisted)
+        invalidate?.()
+        const picked=AUTONOMY_OPTIONS.find(o=>o.id===persisted)
+        notice('放权模式已切换：'+(picked?.label??persisted))
+      }catch(error){
+        setAutonomyOverride(undefined)
+        throw error
+      }finally{
+        setAutonomyBusy(false)
+      }
+    })
+  }
   function type(s) {
     write(s);indexSet(0);
     P(/(?:^|\s)@\S*$/.test(s) ? '@' : /^\/\S*$/.test(s) ? '/' : '');
@@ -429,6 +473,7 @@ export function Composer({
  <Pop {...props('permission')} button={<button aria-label="权限模式"><ShieldCheck />{permissions[perm] || '默认'}</button>}>{() => modes(runtime).map(o => <button key={o.id} disabled={o.disabled} aria-pressed={o.id === perm} onClick={() => adjust({
             permissionMode: o.id
           })}><span className="grow">{o.label}</span>{o.id===perm&&<Check/>}{o.disabled && <small>不可用</small>}</button>)}</Pop>
+ {showAutonomy&&<Pop {...props('autonomy')} width={320} button={<button type="button" className="autonomyPick" aria-label="放权模式" title={'放权模式：'+autonomyLabel} disabled={autonomyBusy}><Gauge aria-hidden="true"/><span className="cut">{autonomyLabel}</span><ChevronDown aria-hidden="true"/></button>}>{close=><Options options={AUTONOMY_OPTIONS} value={autonomyMode} on={setAutonomy} close={close}/>}</Pop>}
  <div className="grow" />{usage && <Pop {...props('usage')} button={<button title="上下文占用" aria-label="上下文占用"><span className="meter" style={{background:"conic-gradient(var(--accent) "+100*usage.contextTokens/usage.contextWindow+"%,var(--edge) 0)"}}/></button>}>{close => <div className="usagePop">
  <div className="line"><b className="grow">上下文占用</b>{Math.round(100*usage.contextTokens/usage.contextWindow)}%</div>
  <progress value={usage.contextTokens} max={usage.contextWindow}/>
