@@ -53,10 +53,11 @@ function roleTypeLabel(peer:any,role?:any):string{
  const perm=peer?.permissionMode??role?.permissionMode
  const avatar=peer?.roleAvatar??role?.avatar??''
  const name=peer?.roleName??role?.name??''
- if(perm==='plan'||avatar==='pixel:reviewer'||/审查|review/i.test(name))return '代码审查'
- if(avatar==='pixel:designer'||/设计|\bui\b/i.test(name))return 'UI 设计'
- if(avatar==='pixel:qa'||/测试|验证|\bqa\b/i.test(name))return '测试验证'
  if(role?.studioAuthority||avatar==='pixel:manager'||/总管|manager/i.test(name))return '项目总管'
+ if(avatar==='pixel:designer'||/设计|\bui\b|\bux\b/i.test(name))return 'UI 设计'
+ if(avatar==='pixel:qa'||/测试|验证|\bqa\b/i.test(name))return '测试验证'
+ if(avatar==='pixel:reviewer'||/审查|review/i.test(name))return '代码审查'
+ if(perm==='plan')return '代码审查'
  return '全栈开发'
 }
 function readDirGit(directory?:string){
@@ -102,9 +103,17 @@ export function topics(app,c){
   }catch{}
  }
  const liveWork=c?.chatId?app?.work?.[c.chatId]:undefined
- const git=savedGit??liveWork?.git??(liveWork===undefined?readDirGit(c?.directory):undefined)
+ const liveGit=liveWork?.git
+ const serverBinding=c?.chatId?app?.peerBindings?.[c.chatId]:undefined
+ const bindingGit=serverBinding?.repoRoot&&serverBinding?.branch
+  ?{branch:serverBinding.branch,repoRoot:serverBinding.repoRoot,isWorktree:serverBinding.isWorktree!==false}
+  :undefined
+ const hasSaved=Boolean(savedGit?.repoRoot&&savedGit?.branch)
+ const hasLive=Boolean(liveGit?.repoRoot&&liveGit?.branch)
+ const git=hasSaved?savedGit:hasLive?liveGit:bindingGit??savedGit??liveGit??(liveWork===undefined?readDirGit(c?.directory):undefined)
  const path=git?.repoRoot||c?.directory||''
- return {main:c?.topic||base(path)||'日常对话',sub:c?.subtopic||git?.branch||'',branch:git?.branch,path,linked:git?.isWorktree}
+ const bindingSub=serverBinding&&serverBinding.branch===git?.branch?serverBinding.subtopic:''
+ return {main:c?.topic||base(path)||'日常对话',sub:c?.subtopic||bindingSub||git?.branch||'',branch:git?.branch,path,linked:git?.isWorktree}
 }
 function Edit({value,save,cancel}:any){
  const [text,T]=useState(value)
@@ -404,6 +413,17 @@ function Side(){
 export function Chat(){
  const app=useApp(),{current:c,sidebar,mobile,seed}=app,[running,R]=useState('')
  const {data:summaries=[]}=useGet('task-space/summaries',app.pulse)
+ const chatsSig=(app.chats||[]).map((x:any)=>x.chatId+':'+x.status).join(',')
+ const [peerBindings,setPeerBindings]=useState<Record<string,any>>({})
+ useEffect(()=>{
+  let live=true
+  api('cli/worktrees/peer-bindings').then(res=>{
+   if(!live)return
+   const next=res?.bindings&&typeof res.bindings==='object'?res.bindings:undefined
+   setPeerBindings(prev=>next??(Object.keys(prev).length?{}:prev))
+  }).catch(()=>{})
+  return ()=>{live=false}
+ },[app.pulse,chatsSig])
  useEffect(()=>{
   for(const chat of app.chats||[])syncDirGit(chat.directory,app.work?.[chat.chatId])
  },[app.chats,app.work])
@@ -411,7 +431,7 @@ export function Chat(){
    await api('chats/'+chat.chatId,{expectedRevision:chat.revision,topic:patch.main||null,subtopic:patch.sub||null},'PATCH')
    await app.refresh()
  }
-  return <ctx.Provider value={{...app,summaries,tag,running,R}}>{(sidebar||mobile)&&<Side/>}<div className="chatHost" hidden={!!app.project}><Conversation key={c?.chatId||JSON.stringify(seed)}/></div>{app.project&&<TaskSpace key={app.project} project={app.project}/>}</ctx.Provider>
+  return <ctx.Provider value={{...app,summaries,peerBindings,tag,running,R}}>{(sidebar||mobile)&&<Side/>}<div className="chatHost" hidden={!!app.project}><Conversation key={c?.chatId||JSON.stringify(seed)}/></div>{app.project&&<TaskSpace key={app.project} project={app.project}/>}</ctx.Provider>
 }
 function Conversation() {
   const app = useApp(),

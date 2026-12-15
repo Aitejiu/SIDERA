@@ -39,7 +39,7 @@ vi.mock('./task-space/Sharing', () => ({
 
 import { ConfirmHost, ctx } from './core';
 import { ContextHost } from './ContextMenu';
-import { Chat, RestoreBranch } from './Chat';
+import { Chat, RestoreBranch, topics } from './Chat';
 import { Composer } from './Composer';
 import { ROLE_PRESETS } from './rolePresets';
 
@@ -401,6 +401,142 @@ describe('C2 sidebar persistent folding, review collapse & branch archive', () =
     });
     expect(app.go).toHaveBeenCalledWith('chats');
   });
+
+  it('R2-01: groups CLI-archived branch with released worktree under project via server peer-bindings when storage is empty and renders recall entry', async () => {
+    const now = '2026-12-15T12:00:00.000Z';
+    const deletedWt = '/tmp/sidera-wt/repo-app/feat-legacy-auth-cleanup';
+    expect(localStorage.length).toBe(0);
+    expect(sessionStorage.length).toBe(0);
+
+    const activeMain = {
+      chatId: 'c-main',
+      roleId: 'role-mgr',
+      title: 'Main Manager',
+      directory: '/repo/app',
+      status: 'active',
+      revision: 1,
+      updatedAt: now
+    };
+    const arch1 = {
+      chatId: 'c-cli-1',
+      roleId: 'role-coder',
+      title: 'Legacy Coder',
+      directory: deletedWt,
+      status: 'archived',
+      revision: 2,
+      updatedAt: now
+    };
+    const arch2 = {
+      chatId: 'c-cli-2',
+      roleId: 'role-designer',
+      title: 'Legacy Designer',
+      subtopic: '旧认证清理',
+      directory: deletedWt,
+      status: 'archived',
+      revision: 2,
+      updatedAt: now
+    };
+
+    const pop = vi.fn();
+    const app = makeApp({
+      chats: [activeMain, arch1, arch2],
+      current: activeMain,
+      pop,
+      work: {
+        'c-main': { workspaceDirectory: '/repo/app', git: { repoRoot: '/repo/app', branch: 'main', isWorktree: false } },
+        'c-cli-1': { workspaceDirectory: deletedWt, status: 'unavailable', reasonCode: 'directory_missing', git: null },
+        'c-cli-2': { workspaceDirectory: deletedWt, status: 'unavailable', reasonCode: 'directory_missing', git: null }
+      }
+    });
+
+    const bindings = {
+      'c-cli-1': { repoRoot: '/repo/app', branch: 'feat/legacy-auth-cleanup', subtopic: '旧认证清理', isWorktree: true as const },
+      'c-cli-2': { repoRoot: '/repo/app', branch: 'feat/legacy-auth-cleanup', subtopic: '旧认证清理', isWorktree: true as const }
+    };
+    stubFetch((url) => {
+      if (url === '/api/cli/worktrees/peer-bindings') {
+        return { body: { ok: true, data: { bindings } } };
+      }
+      return undefined as any;
+    });
+
+    // Direct topics() checks: uses binding when git is null; prefers liveWork.git when present
+    expect(topics({ ...app, peerBindings: bindings }, arch1)).toEqual({
+      main: 'app',
+      sub: '旧认证清理',
+      branch: 'feat/legacy-auth-cleanup',
+      path: '/repo/app',
+      linked: true
+    });
+    expect(
+      topics(
+        {
+          work: { 'c-cli-1': { git: { repoRoot: '/repo/app', branch: 'feat/live', isWorktree: true } } },
+          peerBindings: bindings
+        },
+        { ...arch1, status: 'active' }
+      )
+    ).toEqual({
+      main: 'app',
+      sub: 'feat/live',
+      branch: 'feat/live',
+      path: '/repo/app',
+      linked: true
+    });
+
+    flushSync(() => {
+      root.render(
+        <ctx.Provider value={app}>
+          <Chat />
+          <ContextHost />
+          <ConfirmHost />
+        </ctx.Provider>
+      );
+    });
+
+    await vi.waitFor(() => {
+      expect(calls.some((c) => c.url === '/api/cli/worktrees/peer-bindings')).toBe(true);
+    });
+
+    // Switch sidebar to archived view
+    const archBtn = [...container.querySelectorAll<HTMLButtonElement>('footer button')].find((b) =>
+      b.textContent?.includes('已归档')
+    )!;
+    flushSync(() => archBtn.click());
+
+    await vi.waitFor(() => {
+      const recallBtn = container.querySelector<HTMLButtonElement>('button[aria-label="捞回分支与智能体"]');
+      expect(recallBtn).not.toBeNull();
+    });
+
+    const mainGroups = [...container.querySelectorAll('.branchGroup.main')];
+    expect(mainGroups).toHaveLength(1);
+    expect(mainGroups[0]!.querySelector('.groupHead')?.textContent).toContain('app');
+    const subHead = mainGroups[0]!.querySelector<HTMLElement>('.branchGroup.sub > .groupHead')!;
+    expect(subHead.textContent).toContain('旧认证清理');
+    expect(subHead.textContent).toContain('feat/legacy-auth-cleanup');
+
+    // Context menu also offers recall entry
+    flushSync(() => {
+      subHead.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+    });
+    expect(
+      [...document.body.querySelectorAll('[role="menuitem"]')].some((el) =>
+        el.textContent?.includes('捞回分支与智能体…')
+      )
+    ).toBe(true);
+
+    // Clicking recall icon opens RestoreBranch bound to repoRoot + branch
+    const recallBtn = container.querySelector<HTMLButtonElement>('button[aria-label="捞回分支与智能体"]')!;
+    flushSync(() => recallBtn.click());
+    expect(pop).toHaveBeenCalledTimes(1);
+    const popped = pop.mock.calls[0]![0];
+    expect(popped.props).toMatchObject({
+      branch: 'feat/legacy-auth-cleanup',
+      project: '/repo/app',
+      subtopic: '旧认证清理'
+    });
+  });
 });
 
 describe('C2 peer agent recall modal (RestoreBranch)', () => {
@@ -481,6 +617,36 @@ describe('C2 peer agent recall modal (RestoreBranch)', () => {
       expect(app.go).toHaveBeenCalledWith('chats/p-des');
     });
     expect(notices.some((n) => n.includes('已重挂分支 Worktree'))).toBe(true);
+  });
+
+  it('R2-03: prioritizes explicit domain avatar/name signals over permissionMode === plan in roleTypeLabel', async () => {
+    const now = '2026-12-15T12:00:00.000Z';
+    const peers = [
+      { chatId: 'q1', roleId: 'r-q1', roleName: 'QA 审查', roleAvatar: 'pixel:qa', permissionMode: 'plan', title: 'QA Plan', subtopic: null, branch: 'feat/b', directory: '/wt/b', status: 'archived', turnCount: 1, updatedAt: now },
+      { chatId: 'd1', roleId: 'r-d1', roleName: 'UI 审查', roleAvatar: 'pixel:designer', permissionMode: 'plan', title: 'UI Plan', subtopic: null, branch: 'feat/b', directory: '/wt/b', status: 'archived', turnCount: 1, updatedAt: now },
+      { chatId: 'd2', roleId: 'r-d2', roleName: 'UX Review', roleAvatar: 'pixel:default', permissionMode: 'plan', title: 'UX Plan', subtopic: null, branch: 'feat/b', directory: '/wt/b', status: 'archived', turnCount: 1, updatedAt: now },
+      { chatId: 'm1', roleId: 'r-m1', roleName: '项目总管', roleAvatar: 'pixel:manager', permissionMode: 'plan', title: 'Mgr Plan', subtopic: null, branch: 'feat/b', directory: '/wt/b', status: 'archived', turnCount: 1, updatedAt: now },
+      { chatId: 'r1', roleId: 'r-r1', roleName: '只读复核', roleAvatar: 'pixel:default', permissionMode: 'plan', title: 'Fallback Plan', subtopic: null, branch: 'feat/b', directory: '/wt/b', status: 'archived', turnCount: 1, updatedAt: now }
+    ];
+    stubFetch((url) => {
+      if (url.startsWith('/api/cli/worktrees/peers?')) {
+        return { body: { ok: true, data: { project: '/repo/app', branch: 'feat/b', worktreeExists: false, worktreePath: null, dirty: false, peers } } };
+      }
+      return undefined as any;
+    });
+    const app = makeApp();
+    flushSync(() => {
+      root.render(
+        <ctx.Provider value={app}>
+          <RestoreBranch branch="feat/b" project="/repo/app" rows={[]} />
+        </ctx.Provider>
+      );
+    });
+    await vi.waitFor(() => {
+      expect(document.body.querySelectorAll('.peerBadge')).toHaveLength(5);
+    });
+    const badges = [...document.body.querySelectorAll('.peerBadge')].map((el) => el.textContent);
+    expect(badges).toEqual(['测试验证', 'UI 设计', 'UI 设计', '项目总管', '代码审查']);
   });
 });
 
@@ -631,18 +797,66 @@ describe('C2 static web redlines, CSS responsive rules & manager preset', () => 
 
     const container600: AtRule[] = [];
     const media600: AtRule[] = [];
+    const media760: AtRule[] = [];
     css.walkAtRules('container', (r) => {
       if (r.params.replace(/\s+/g, '') === '(max-width:600px)') container600.push(r);
     });
     css.walkAtRules('media', (r) => {
-      if (r.params.replace(/\s+/g, '') === '(max-width:600px)') media600.push(r);
+      const compact = r.params.replace(/\s+/g, '');
+      if (compact === '(max-width:600px)') media600.push(r);
+      if (compact === '(max-width:760px),(pointer:coarse)') media760.push(r);
     });
     expect(container600.length).toBeGreaterThan(0);
     expect(media600.length).toBeGreaterThan(0);
+    expect(media760.length).toBeGreaterThan(0);
     expect(
       declsAcross(container600, '.workspace .toolbar .composeSettings:has(.autonomyPick)').get('flex-wrap')
     ).toBe('wrap');
     expect(declsAcross(media600, '.peerRecallRow').get('flex-wrap')).toBe('wrap');
+    expect(declsAcross(media600, '.peerRecallRow .peerPick').get('flex')).toBe('1 1 100%');
+    expect(declsAcross(media600, '.peerRecallRow .peerPick').get('min-width')).toBe('0');
+    expect(declsAcross(media600, '.peerRecallRow .peerDate').get('margin-left')).toBe('auto');
+
+    // R2-03: verify mobile min-height overrides appear strictly AFTER base rules in CSS cascade
+    const lastDeclOrder = (scope: Container, selector: string, prop: string) => {
+      const norm = (s: string) => s.replace(/\s+/g, ' ').replace(/\s*>\s*/g, '>').trim();
+      const target = norm(selector);
+      let found: { offset: number; value: string } | undefined;
+      scope.each((n) => {
+        if (n.type !== 'rule' || !n.selectors.some((s) => norm(s) === target)) return;
+        n.walkDecls(prop, (d) => {
+          found = { offset: d.source!.start!.offset, value: d.value.trim() };
+        });
+      });
+      return found;
+    };
+    const baseReview = lastDeclOrder(css, '.reviewToggle', 'min-height')!;
+    const mobReview = media760.map((s) => lastDeclOrder(s, '.reviewToggle', 'min-height')).filter(Boolean).at(-1)!;
+    expect(baseReview.value).toBe('30px');
+    expect(mobReview.value).toBe('40px');
+    expect(mobReview.offset).toBeGreaterThan(baseReview.offset);
+
+    const basePeerBtn = lastDeclOrder(css, '.peerOneBtn', 'min-height')!;
+    const mobPeerBtn = media600.map((s) => lastDeclOrder(s, '.peerOneBtn', 'min-height')).filter(Boolean).at(-1)!;
+    expect(basePeerBtn.value).toBe('28px');
+    expect(mobPeerBtn.value).toBe('36px');
+    expect(mobPeerBtn.offset).toBeGreaterThan(basePeerBtn.offset);
+
+    const baseAuto = lastDeclOrder(css, '.workspace .toolbar .autonomyPick', 'min-height')!;
+    const mobAuto = container600
+      .map((s) => lastDeclOrder(s, '.workspace .toolbar .autonomyPick', 'min-height'))
+      .filter(Boolean)
+      .at(-1)!;
+    expect(baseAuto.value).toBe('28px');
+    expect(mobAuto.value).toBe('36px');
+    expect(mobAuto.offset).toBeGreaterThan(baseAuto.offset);
+    expect(declsAcross(container600, '.workspace .toolbar .autonomyPick').get('padding')).toBe('4px 10px');
+
+    // Reduced-motion block stays at the very end of workspace.css
+    const lastNode = css.nodes.filter((n) => n.type !== 'comment').at(-1);
+    expect(lastNode?.type).toBe('atrule');
+    expect((lastNode as AtRule).name).toBe('media');
+    expect((lastNode as AtRule).params.replace(/\s+/g, '')).toBe('(prefers-reduced-motion:reduce)');
 
     const manager = ROLE_PRESETS.find((p) => p.id === 'manager')!;
     expect(manager.instructions).toContain('1 个子话题 = 1 条 Git 分支');

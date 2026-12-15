@@ -1112,4 +1112,209 @@ describe('C2 Subtopic Single-Branch & Uniform Peer Session Recall', () => {
     expect(orchGuide).toContain('full_local_auto');
     expect(orchGuide).toContain('git push');
   });
+
+  it('R2-01: persists bindings on CLI archive-branch (including manual chats) and serves scoped GET /api/cli/worktrees/peer-bindings', async () => {
+    const h = await setupHarness();
+    const dChild = await runCli(
+      [
+        'dispatch',
+        'start',
+        '--title',
+        'Cleanup Auth',
+        '--role',
+        'Coder',
+        '--branch',
+        'feat/legacy-cli',
+        '--subtopic',
+        '旧认证清理',
+        '--spec',
+        'Remove legacy auth'
+      ],
+      h.dataDir,
+      h.managerEnv
+    );
+    expect(dChild.code, dChild.rawStderr).toBe(0);
+    const wtPath = String(dChild.data.worktreePath);
+    const childChatId = String(dChild.data.workerChatId);
+    await waitForSettled(h.sidera, childChatId, 1);
+    await runCli(['dispatch', 'done', '--dispatch', dChild.data.dispatchId, '--summary', 'done'], h.dataDir);
+
+    // Manual chat created directly inside the branch worktree (never dispatched)
+    const manualChat = await h.sidera.modules.chat.service.create({
+      roleId: h.coderRole.roleId,
+      title: 'Manual Legacy Notes',
+      subtopic: '旧认证清理',
+      directory: wtPath
+    });
+
+    // Separate repoB chat archived via API to test ?project filtering & cross-repo isolation
+    const mgrB = await h.sidera.modules.chat.service.create({
+      roleId: h.managerRole.roleId,
+      title: 'Repo B Manager',
+      directory: h.repoB
+    });
+    const mgrBEnv = makeAgentEnv(h.sidera, mgrB.chatId, h.managerRole.roleId, h.repoB, 0);
+    const dB = await runCli(
+      ['dispatch', 'start', '--title', 'B Task', '--role', 'Coder', '--branch', 'feat/repo-b', '--spec', 'Do B'],
+      h.dataDir,
+      mgrBEnv
+    );
+    expect(dB.code, dB.rawStderr).toBe(0);
+    const bChatId = String(dB.data.workerChatId);
+    await waitForSettled(h.sidera, bChatId, 1);
+
+    // Archive feat/legacy-cli via CLI (releasing clean worktree dir; no browser storage involved)
+    const archived = await runCli(
+      ['worktree', 'archive-branch', '--branch', 'feat/legacy-cli', '--project', h.repoA],
+      h.dataDir
+    );
+    expect(archived.code, archived.rawStderr).toBe(0);
+    expect(archived.data.worktreeReleased).toBe(true);
+    expect(existsSync(wtPath)).toBe(false);
+
+    // Loopback Web UI (no token) sees both dispatched & manual archived bindings + repoB with no-store
+    const webAll = await h.sidera.app.inject({
+      method: 'GET',
+      url: '/api/cli/worktrees/peer-bindings',
+      headers: { host: '127.0.0.1' }
+    });
+    expect(webAll.statusCode).toBe(200);
+    expect(String(webAll.headers['cache-control'] ?? '')).toContain('no-store');
+    const allBindings = webAll.json().data.bindings;
+    expect(allBindings[childChatId]).toEqual({
+      repoRoot: h.repoA,
+      branch: 'feat/legacy-cli',
+      subtopic: '旧认证清理',
+      isWorktree: true
+    });
+    expect(allBindings[manualChat.chatId]).toEqual({
+      repoRoot: h.repoA,
+      branch: 'feat/legacy-cli',
+      subtopic: '旧认证清理',
+      isWorktree: true
+    });
+    expect(allBindings[bChatId]).toMatchObject({
+      repoRoot: h.repoB,
+      branch: 'feat/repo-b',
+      isWorktree: true
+    });
+
+    // Optional ?project filters to repoA only
+    const webRepoA = await h.sidera.app.inject({
+      method: 'GET',
+      url: `/api/cli/worktrees/peer-bindings?project=${encodeURIComponent(h.repoA)}`,
+      headers: { host: '127.0.0.1' }
+    });
+    expect(webRepoA.statusCode).toBe(200);
+    expect(webRepoA.json().data.bindings[manualChat.chatId]).toBeDefined();
+    expect(webRepoA.json().data.bindings[bChatId]).toBeUndefined();
+
+    // Depth-0 Manager in repoA sees only its own child chat, not unrelated manualChat or repoB
+    const mgrRes = await h.sidera.app.inject({
+      method: 'GET',
+      url: '/api/cli/worktrees/peer-bindings',
+      headers: { host: '127.0.0.1', authorization: `Bearer ${h.managerEnv.SIDERA_CALLER_TOKEN}` }
+    });
+    expect(mgrRes.statusCode).toBe(200);
+    expect(mgrRes.json().data.bindings[childChatId]).toBeDefined();
+    expect(mgrRes.json().data.bindings[manualChat.chatId]).toBeUndefined();
+    expect(mgrRes.json().data.bindings[bChatId]).toBeUndefined();
+
+    // Cross-repo query denied for Manager, depth-1 worker denied, invalid token 401
+    const crossRepo = await h.sidera.app.inject({
+      method: 'GET',
+      url: `/api/cli/worktrees/peer-bindings?project=${encodeURIComponent(h.repoB)}`,
+      headers: { host: '127.0.0.1', authorization: `Bearer ${h.managerEnv.SIDERA_CALLER_TOKEN}` }
+    });
+    expect(crossRepo.statusCode).toBe(403);
+    expect(crossRepo.json().error.code).toBe('cli_caller_scope_denied');
+
+    const workerEnv = makeAgentEnv(h.sidera, h.managerChat.chatId, h.coderRole.roleId, h.repoA, 1);
+    const workerRes = await h.sidera.app.inject({
+      method: 'GET',
+      url: '/api/cli/worktrees/peer-bindings',
+      headers: { host: '127.0.0.1', authorization: `Bearer ${workerEnv.SIDERA_CALLER_TOKEN}` }
+    });
+    expect(workerRes.statusCode).toBe(403);
+    expect(workerRes.json().error.code).toBe('cli_orchestration_depth_exceeded');
+
+    const badTok = await h.sidera.app.inject({
+      method: 'GET',
+      url: '/api/cli/worktrees/peer-bindings',
+      headers: { host: '127.0.0.1', authorization: 'Bearer invalid-token' }
+    });
+    expect(badTok.statusCode).toBe(401);
+  });
+
+  it('R2-02: serializes concurrent releaseCleanBranchWorktree and ensureBranchWorktree on the same (repo, branch) via shared lock', async () => {
+    const h = await setupHarness();
+    const workspaceRoots = new WorkspaceRootRegistry({
+      dataDir: h.dataDir,
+      projectRoots: [h.rootParent],
+      strictProjectRoots: false
+    });
+    const mgr = new WorktreeManager({
+      dataDir: h.dataDir,
+      workspaceRoots,
+      chat: h.sidera.modules.chat
+    });
+    const owner: AuthenticatedCliCaller = { mode: 'local_owner', orchestrationDepth: 0 };
+
+    const initial = await mgr.ensureBranchWorktree({
+      caller: owner,
+      repo: h.repoA,
+      branch: 'feat/race-lock',
+      base: 'main'
+    });
+    const wtPath = initial.worktree.path;
+    expect(existsSync(wtPath)).toBe(true);
+
+    // Interleave release + ensure concurrently in both launch orders
+    for (let round = 0; round < 4; round += 1) {
+      const releaseFirst = round % 2 === 0;
+      const [relRes, ensRes] = releaseFirst
+        ? await Promise.all([
+            mgr.releaseCleanBranchWorktree({ caller: owner, repoRoot: h.repoA, branch: 'feat/race-lock' }),
+            mgr.ensureBranchWorktree({ caller: owner, repo: h.repoA, branch: 'feat/race-lock' })
+          ])
+        : await (async () => {
+            const [e, r] = await Promise.all([
+              mgr.ensureBranchWorktree({ caller: owner, repo: h.repoA, branch: 'feat/race-lock' }),
+              mgr.releaseCleanBranchWorktree({ caller: owner, repoRoot: h.repoA, branch: 'feat/race-lock' })
+            ]);
+            return [r, e] as const;
+          })();
+      expect(ensRes.worktree.branch).toBe('feat/race-lock');
+      expect(ensRes.worktree.isManaged).toBe(true);
+
+      const listed = await mgr.listWorktrees({ caller: owner, repo: h.repoA });
+      const entry = listed.worktrees.find((w) => w.branch === 'feat/race-lock');
+      // Regardless of which async git pre-check reached #withBranchEnsureLock first,
+      // the lock strictly serializes both operations with zero orphan dir or revoked ledger:
+      if (entry !== undefined) {
+        expect(entry.isManaged).toBe(true);
+        expect(entry.prunable).not.toBe(true);
+        expect(existsSync(entry.path)).toBe(true);
+        expect(ensRes.rehydrated).toBe(true);
+      } else {
+        expect(relRes).toMatchObject({ released: true, branch: 'feat/race-lock' });
+        expect(existsSync(wtPath)).toBe(false);
+      }
+      // Git branch ref stays intact across all concurrent races
+      const refCheck = execFileSync('git', ['rev-parse', '--verify', 'refs/heads/feat/race-lock'], {
+        cwd: h.repoA,
+        encoding: 'utf8'
+      }).trim();
+      expect(refCheck).toMatch(/^[0-9a-f]{40}$/);
+    }
+
+    // Final ensure cleanly rehydrates after last release
+    const finalEnsured = await mgr.ensureBranchWorktree({
+      caller: owner,
+      repo: h.repoA,
+      branch: 'feat/race-lock'
+    });
+    expect(existsSync(finalEnsured.worktree.path)).toBe(true);
+    expect(finalEnsured.worktree.isManaged).toBe(true);
+  });
 });

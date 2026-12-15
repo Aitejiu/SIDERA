@@ -36,6 +36,12 @@
 .thread .progress,.thread>small{display:inline-flex;align-items:center;white-space:nowrap;flex:none;height:22px;min-height:22px;line-height:1;padding:0 7px;border-radius:999px;font-variant-numeric:tabular-nums}
 .thread .progress:hover{background:var(--panel)}
 .rowMore{display:none}
+.reviewCollapse{margin-top:2px}
+.reviewToggle{width:100%;min-height:30px;padding:4px 8px;gap:6px;border-radius:7px;font-size:12px;color:var(--sub);transition:background .13s,color .13s}
+.reviewToggle svg:first-child{width:12px;height:12px;color:var(--sub)}
+.reviewToggle svg:nth-child(2){width:13px;height:13px;color:var(--sub)}
+.reviewToggle:hover{background:var(--hover);color:var(--text)}
+.reviewList{padding-left:10px;margin-left:6px;border-left:1px dashed var(--edge)}
 @media(max-width:760px),(pointer:coarse){
  .thread{min-height:44px}
  .thread>.grow{min-height:40px}
@@ -156,6 +162,22 @@
 .workspace .drawer .mono i{user-select:none;flex:none;margin-right:5px}
 .workspace .drawer .pair>div{line-height:1.8}
 .workspace .drawer .tree svg{color:var(--quiet)}
+.peerRecallHint{background:var(--soft);border:1px solid var(--edge);border-radius:8px;padding:8px 11px;font-size:12px;line-height:1.55;color:var(--sub)}
+.choiceList .peerRecallRow{cursor:default;gap:8px}
+.peerPick{cursor:pointer;min-width:0;gap:10px}
+.peerPick .avatar{width:28px;height:28px;flex:none}
+.peerMeta{display:flex;flex-direction:column;min-width:0;gap:2px}
+.peerHead{gap:6px;font-size:13px}
+.peerBadge{font-size:11px;font-weight:500;padding:1px 6px;border-radius:999px;background:var(--wash);color:var(--accent);border:1px solid color-mix(in srgb,var(--accent) 26%,transparent);white-space:nowrap}
+.peerState{font-size:11px;font-weight:500;color:var(--ok);white-space:nowrap}
+.peerTitle{font-size:12px;color:var(--sub);font-weight:400}
+.peerDate{font-size:11px;color:var(--sub);white-space:nowrap;flex:none}
+.peerOneBtn{font-size:12px;font-weight:500;padding:4px 9px;min-height:28px;border:1px solid var(--edge);border-radius:6px;background:var(--panel);color:var(--text);white-space:nowrap;flex:none;transition:background .13s,border-color .13s}
+.peerOneBtn:hover:not(:disabled){background:var(--hover)}
+.workspace .toolbar .anchor:has(.autonomyPick){max-width:24%;flex:0 1 auto}
+.workspace .toolbar .autonomyPick{font-size:12px;color:var(--sub);border:1px solid var(--edge);border-radius:999px;padding:3px 9px;min-height:28px;background:var(--soft);max-width:100%;transition:background .13s,color .13s,border-color .13s}
+.workspace .toolbar .autonomyPick:hover:not(:disabled){background:var(--hover);color:var(--text)}
+.workspace .toolbar .autonomyPick svg:first-child{width:14px;height:14px}
 @media(hover:none){.groupHead>.icon{opacity:1}}
 @media(min-width:1101px){.app.workspace:has(.drawer) .drawer{max-width:calc(100vw - 764px)}}
 @media(max-width:800px){
@@ -222,8 +244,10 @@
  .workspace .drawer>.resize,.workspace .drawer .dual button>span{display:none}
  .workspace .drawer header :is(.dual button,.icon){width:36px;min-height:38px;justify-content:center}
  .workspace .drawer header .tabs button{min-height:40px;font-size:12px}
- .peerRecallRow{flex-wrap:wrap}
- .peerOneBtn{min-height:36px;padding:4px 9px}
+ .peerRecallRow{flex-wrap:wrap;row-gap:8px}
+ .peerRecallRow .peerPick{flex:1 1 100%;min-width:0}
+ .peerRecallRow .peerDate{margin-left:auto}
+ .peerOneBtn{min-height:36px;padding:4px 10px}
 }
 @media(prefers-reduced-motion:reduce){.workspace *{animation:none!important;transition:none!important}}
 
@@ -356,26 +380,4 @@ button.conversationShare{display:grid;grid-template-columns:minmax(0,1fr);width:
 .bannerBtn.primaryAction:hover:not(:disabled){filter:brightness(.94)}
 .bannerBtn.stopNow,.bannerBtn.stopNow:hover:not(:disabled){border-color:color-mix(in srgb,var(--bad) 36%,var(--edge));color:var(--bad)}
 .bannerBtn:disabled{opacity:.55;cursor:not-allowed}
-.reviewCollapse{margin-top:2px}
-.reviewToggle{width:100%;min-height:30px;padding:4px 8px;gap:6px;border-radius:7px;font-size:12px;color:var(--sub);transition:background .13s,color .13s}
-.reviewToggle svg:first-child{width:12px;height:12px;color:var(--sub)}
-.reviewToggle svg:nth-child(2){width:13px;height:13px;color:var(--sub)}
-.reviewToggle:hover{background:var(--hover);color:var(--text)}
-.reviewList{padding-left:10px;margin-left:6px;border-left:1px dashed var(--edge)}
-.peerRecallHint{background:var(--soft);border:1px solid var(--edge);border-radius:8px;padding:8px 11px;font-size:12px;line-height:1.55;color:var(--sub)}
-.choiceList .peerRecallRow{cursor:default;gap:8px}
-.peerPick{cursor:pointer;min-width:0;gap:10px}
-.peerPick .avatar{width:28px;height:28px;flex:none}
-.peerMeta{display:flex;flex-direction:column;min-width:0;gap:2px}
-.peerHead{gap:6px;font-size:13px}
-.peerBadge{font-size:11px;font-weight:500;padding:1px 6px;border-radius:999px;background:var(--wash);color:var(--accent);border:1px solid color-mix(in srgb,var(--accent) 26%,transparent);white-space:nowrap}
-.peerState{font-size:11px;font-weight:500;color:var(--ok);white-space:nowrap}
-.peerTitle{font-size:12px;color:var(--sub);font-weight:400}
-.peerDate{font-size:11px;color:var(--sub);white-space:nowrap;flex:none}
-.peerOneBtn{font-size:12px;font-weight:500;padding:4px 9px;min-height:28px;border:1px solid var(--edge);border-radius:6px;background:var(--panel);color:var(--text);white-space:nowrap;flex:none;transition:background .13s,border-color .13s}
-.peerOneBtn:hover:not(:disabled){background:var(--hover)}
-.workspace .toolbar .anchor:has(.autonomyPick){max-width:24%;flex:0 1 auto}
-.workspace .toolbar .autonomyPick{font-size:12px;color:var(--sub);border:1px solid var(--edge);border-radius:999px;padding:3px 9px;min-height:28px;background:var(--soft);max-width:100%;transition:background .13s,color .13s,border-color .13s}
-.workspace .toolbar .autonomyPick:hover:not(:disabled){background:var(--hover);color:var(--text)}
-.workspace .toolbar .autonomyPick svg:first-child{width:14px;height:14px}
 @media(prefers-reduced-motion:reduce){.phase i,.stepSpin,.runBanner .pulse{animation:none}}

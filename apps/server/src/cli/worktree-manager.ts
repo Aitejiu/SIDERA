@@ -1503,6 +1503,9 @@ export class WorktreeManager {
       repo: input.repoRoot
     });
     const branch = await this.#validateBranchName(repoRoot, input.branch);
+    const lockKey = `${repoRoot}\0${branch}`;
+
+    return this.#withBranchEnsureLock(lockKey, async () => {
     const listed = await this.listWorktrees({ caller: input.caller, repo: repoRoot });
     const entry = listed.worktrees.find((w) => w.branch === branch);
     if (entry === undefined) {
@@ -1596,6 +1599,7 @@ export class WorktreeManager {
     } finally {
       this.#removingWorktreePaths.delete(entry.path);
     }
+    });
   }
 
   /** Best-effort rollback used when spawn/dispatch fails cleanly after creating a worktree. */

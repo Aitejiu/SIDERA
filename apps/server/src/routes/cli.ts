@@ -3294,6 +3294,94 @@ export function registerCliRoutes(
     };
   };
 
+  app.get('/api/cli/worktrees/peer-bindings', async (request, reply) => {
+    const { caller, callerChat } = await authorizeWorktreePeerCaller(request, reply, true);
+    const q = request.query as { project?: unknown };
+    if (q.project !== undefined && typeof q.project !== 'string') {
+      throw new CliHttpError(400, 'invalid_request', "'project' must be a string.");
+    }
+    const hasProject = typeof q.project === 'string' && q.project.trim() !== '';
+    const scopedRepoRoot =
+      caller.mode === 'agent_session' || hasProject
+        ? await resolveScopedPeerRepoRoot(caller, callerChat, requireWorktreeManager(), q.project)
+        : undefined;
+
+    if (dispatchCoordinator === undefined) {
+      return sendCliSuccess(reply, { bindings: {} });
+    }
+
+    const allChats = await chat.service.list({ includeArchived: true });
+    const visibleChatById = new Map<string, ChatSummary>();
+    for (const c of allChats) {
+      if (
+        caller.mode === 'local_owner' ||
+        c.chatId === caller.chatId ||
+        c.parentChatId === caller.chatId
+      ) {
+        visibleChatById.set(c.chatId, c);
+      }
+    }
+
+    const bindings: Record<
+      string,
+      {
+        readonly repoRoot: string;
+        readonly branch: string;
+        readonly subtopic: string | null;
+        readonly isWorktree: true;
+      }
+    > = {};
+
+    const dispatches =
+      scopedRepoRoot !== undefined
+        ? dispatchCoordinator.listDispatchesForRepo(scopedRepoRoot)
+        : dispatchCoordinator.listDispatches(
+            caller.mode === 'agent_session' ? { visibleToChatId: caller.chatId } : {}
+          );
+    const seenDispatchWorker = new Set<string>();
+    for (const d of dispatches) {
+      if (seenDispatchWorker.has(d.workerChatId)) continue;
+      seenDispatchWorker.add(d.workerChatId);
+      const visibleChat = visibleChatById.get(d.workerChatId);
+      if (visibleChat === undefined) continue;
+      if (d.repoRoot === null || d.branch === null || d.branch.trim() === '') continue;
+      if (scopedRepoRoot !== undefined && d.repoRoot !== scopedRepoRoot) continue;
+      const isLinked =
+        d.managedWorktree ||
+        normalizeCompareDir(d.worktreePath) !== normalizeCompareDir(d.repoRoot);
+      if (!isLinked) continue;
+      bindings[d.workerChatId] = {
+        repoRoot: d.repoRoot,
+        branch: d.branch,
+        subtopic: visibleChat.subtopic ?? null,
+        isWorktree: true
+      };
+    }
+
+    const storedBindings = dispatchCoordinator.listPeerBranchBindings(
+      scopedRepoRoot !== undefined ? { repoRoot: scopedRepoRoot } : {}
+    );
+    for (const b of storedBindings) {
+      const visibleChat = visibleChatById.get(b.chatId);
+      if (visibleChat === undefined) continue;
+      if (b.branch.trim() === '') continue;
+      if (
+        b.worktreePath !== null &&
+        normalizeCompareDir(b.worktreePath) === normalizeCompareDir(b.repoRoot)
+      ) {
+        continue;
+      }
+      bindings[b.chatId] = {
+        repoRoot: b.repoRoot,
+        branch: b.branch,
+        subtopic: b.subtopic ?? visibleChat.subtopic ?? null,
+        isWorktree: true
+      };
+    }
+
+    return sendCliSuccess(reply, { bindings });
+  });
+
   app.get('/api/cli/worktrees/peers', async (request, reply) => {
     const { caller, callerChat } = await authorizeWorktreePeerCaller(request, reply, true);
     const mgr = requireWorktreeManager();
@@ -3387,14 +3475,37 @@ export function registerCliRoutes(
         chatId: entry.chat.chatId,
         repoRoot,
         branch,
-        ...(entry.chat.subtopic !== undefined
-          ? { subtopic: entry.chat.subtopic }
-          : subtopic !== undefined
-            ? { subtopic }
-            : {}),
+        subtopic: subtopic ?? entry.chat.subtopic ?? entry.binding?.subtopic ?? null,
         worktreePath:
           entry.chat.directory ?? resolved.liveWorktree?.path ?? entry.binding?.worktreePath ?? null
       });
+    }
+    if (
+      caller.mode === 'agent_session' &&
+      releaseWorktree &&
+      resolved.liveWorktree !== undefined &&
+      dispatchCoordinator !== undefined
+    ) {
+      const wtPath = resolved.liveWorktree.path;
+      const recordedIds = new Set(resolved.entries.map((e) => e.chat.chatId));
+      for (const b of dispatchCoordinator.listPeerBranchBindings({ repoRoot })) {
+        recordedIds.add(b.chatId);
+      }
+      const allChats = await chat.service.list({ includeArchived: true });
+      for (const c of allChats) {
+        if (c.status !== 'archived' || recordedIds.has(c.chatId) || c.directory === undefined) {
+          continue;
+        }
+        if (matchesDirPrefix(normalizeCompareDir(c.directory), wtPath)) {
+          dispatchCoordinator.recordPeerBranchBinding({
+            chatId: c.chatId,
+            repoRoot,
+            branch,
+            subtopic: c.subtopic ?? subtopic ?? null,
+            worktreePath: c.directory
+          });
+        }
+      }
     }
 
     const targets =
