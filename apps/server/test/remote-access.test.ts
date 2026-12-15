@@ -926,6 +926,25 @@ describe('paired device access, host-GUI guard, CLI whitelist, and CSRF', () => 
         })
       ).statusCode
     ).toBe(200);
+    // Reaches the 7th whitelisted route handler (missing branch -> 400 invalid_request, not 403 cli_endpoint_local_only).
+    const peersMissingBranch = await workbench.app.inject({
+      method: 'GET',
+      url: '/api/cli/worktrees/peers',
+      remoteAddress: '100.88.1.9',
+      headers: directHeaders
+    });
+    expect(peersMissingBranch.statusCode).toBe(400);
+    expect(peersMissingBranch.json().error.code).not.toBe('cli_endpoint_local_only');
+    const peersWithBranch = await workbench.app.inject({
+      method: 'GET',
+      url: `/api/cli/worktrees/peers?project=${encodeURIComponent(projectRoot)}&branch=main`,
+      remoteAddress: '127.0.0.1',
+      headers: proxyHeaders
+    });
+    expect(peersWithBranch.json().error?.code).not.toBe('cli_endpoint_local_only');
+    expect(peersWithBranch.statusCode).not.toBe(403);
+    expect(peersWithBranch.statusCode).not.toBe(401);
+
     expect(
       (
         await workbench.app.inject({
@@ -984,14 +1003,12 @@ describe('paired device access, host-GUI guard, CLI whitelist, and CSRF', () => 
     expect(openLocalRes.statusCode).toBe(403);
     expect(openLocalRes.json().error).toBe('host_gui_action_local_only');
 
-    // Non-whitelisted /api/cli/** and whitelisted route with x-sidera-cli-token -> 403 cli_endpoint_local_only.
+    // Non-whitelisted /api/cli/** and whitelisted routes with x-sidera-cli-token -> 403 cli_endpoint_local_only.
     for (const req of [
       { method: 'GET' as const, url: '/api/cli/status' },
       { method: 'POST' as const, url: '/api/cli/dispatch/start' },
-      {
-        method: 'GET' as const,
-        url: `/api/cli/worktrees/peers?project=${encodeURIComponent(projectRoot)}&branch=main`
-      }
+      { method: 'GET' as const, url: '/api/cli/worktrees' },
+      { method: 'POST' as const, url: '/api/cli/worktrees/peers' }
     ]) {
       const res = await workbench.app.inject({
         method: req.method,

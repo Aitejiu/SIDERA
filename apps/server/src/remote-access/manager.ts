@@ -45,6 +45,7 @@ export const FORWARDED_PROXY_HEADERS = [
 
 export const REMOTE_ALLOWED_CLI_ROUTES: ReadonlySet<string> = new Set([
   'GET /api/cli/worktrees/peer-bindings',
+  'GET /api/cli/worktrees/peers',
   'POST /api/cli/worktrees/archive-branch',
   'POST /api/cli/worktrees/recall-branch',
   'GET /api/cli/orchestration/inbox',
