@@ -64,7 +64,56 @@ export interface WorktreeCreateInput {
   readonly targetPath?: string;
   readonly fallbackCwd?: string;
   readonly defaultBranchPrefix?: string;
+  /** When true, delegate to idempotent single-branch resolution (`ensureBranchWorktree`). */
+  readonly reuseExistingBranch?: boolean;
 }
+
+export interface WorktreeEnsureBranchInput {
+  readonly caller: AuthenticatedCliCaller;
+  readonly branch: string;
+  readonly name?: string;
+  readonly base?: string;
+  readonly repo?: string;
+  readonly targetPath?: string;
+  readonly fallbackCwd?: string;
+}
+
+export interface WorktreeEnsureBranchResult {
+  readonly worktree: WorktreeInfo;
+  readonly created: boolean;
+  readonly rehydrated: boolean;
+}
+
+export interface ReleaseCleanBranchWorktreeInput {
+  readonly caller: AuthenticatedCliCaller;
+  readonly repoRoot: string;
+  readonly branch: string;
+  readonly hasDispatchForWorktree?: (parentChatId: string, worktreePath: string) => boolean;
+}
+
+export type ReleaseCleanBranchWorktreeSkipReason =
+  | 'worktree_not_found'
+  | 'worktree_is_main'
+  | 'worktree_unmanaged'
+  | 'worktree_dirty'
+  | 'worktree_busy'
+  | 'worktree_removal_in_progress'
+  | 'worktree_scope_denied'
+  | 'worktree_status_unknown'
+  | 'worktree_remove_failed';
+
+export type ReleaseCleanBranchWorktreeResult =
+  | {
+      readonly released: true;
+      readonly removedPath: string;
+      readonly branch: string;
+    }
+  | {
+      readonly released: false;
+      readonly reason: ReleaseCleanBranchWorktreeSkipReason;
+      readonly path: string | null;
+      readonly branch: string;
+    };
 
 export interface WorktreeRemoveInput {
   readonly caller: AuthenticatedCliCaller;
@@ -468,6 +517,7 @@ export class WorktreeManager {
   readonly #workspaceRoots: WorkspaceRootRegistry;
   readonly #chat: ChatModule;
   readonly #removingWorktreePaths = new Set<string>();
+  readonly #branchEnsureLocks = new Map<string, Promise<void>>();
 
   constructor(options: WorktreeManagerOptions) {
     this.#dataDir = path.resolve(options.dataDir);
@@ -840,16 +890,86 @@ export class WorktreeManager {
     return { canonicalSourceDir, repoRoot, authorizedRoots };
   }
 
+  async #withBranchEnsureLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
+    const previous = this.#branchEnsureLocks.get(key) ?? Promise.resolve();
+    let release!: () => void;
+    const next = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const queued = previous.then(
+      () => next,
+      () => next
+    );
+    this.#branchEnsureLocks.set(key, queued);
+    await previous.catch(() => undefined);
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (this.#branchEnsureLocks.get(key) === queued) {
+        this.#branchEnsureLocks.delete(key);
+      }
+    }
+  }
+
+  #repoBucketName(repoRoot: string): string {
+    return `${sanitizeRepoSlug(path.basename(repoRoot))}-${createHash('sha256')
+      .update(repoRoot, 'utf8')
+      .digest('hex')
+      .slice(0, 8)}`;
+  }
+
+  #repoManagedContainerDir(repoRoot: string): string | undefined {
+    const repoBucket = this.#repoBucketName(repoRoot);
+    if (this.#workspaceRoots.isStrictProjectRoots) {
+      const matchedStatic = isPathInsidePinnedRoots(
+        repoRoot,
+        this.#workspaceRoots.getStaticPinnedRoots()
+      );
+      if (matchedStatic === undefined || repoRoot === matchedStatic.canonicalPath) {
+        return undefined;
+      }
+      return path.join(matchedStatic.canonicalPath, '.sidera-worktrees', repoBucket);
+    }
+    return path.join(this.managedWorktreesRootDir, repoBucket);
+  }
+
+  isPathInRepoManagedBucket(repoRoot: string, candidatePath: string): boolean {
+    const containerDir = this.#repoManagedContainerDir(repoRoot);
+    if (containerDir === undefined) return false;
+    const resolved = path.resolve(candidatePath);
+    return resolved !== containerDir && isWithinDirectory(containerDir, resolved);
+  }
+
+  resolveManagedSlugInRepoBucket(repoRoot: string, candidatePath: string): string | undefined {
+    const containerDir = this.#repoManagedContainerDir(repoRoot);
+    if (containerDir === undefined) return undefined;
+    const resolved = path.resolve(candidatePath);
+    if (path.dirname(resolved) !== containerDir) return undefined;
+    const slug = path.basename(resolved);
+    return isValidWorktreeSlug(slug) ? slug : undefined;
+  }
+
+  async resolveRepoRoot(options: {
+    readonly caller: AuthenticatedCliCaller;
+    readonly repo?: string;
+    readonly fallbackCwd?: string;
+  }): Promise<string> {
+    const { repoRoot } = await this.#resolveRepoContext(options);
+    return repoRoot;
+  }
+
+  async isChatSettled(summary: ChatSummary): Promise<boolean> {
+    return this.#isChatFullySettled(summary);
+  }
+
   #resolveTargetWorktreePath(input: {
     readonly repoRoot: string;
     readonly slug: string;
     readonly explicitPath?: string;
     readonly authorizedRoots: WorkspaceAuthorizedRoots;
   }): { readonly parentDir: string; readonly targetPath: string } {
-    const repoBucket = `${sanitizeRepoSlug(path.basename(input.repoRoot))}-${createHash('sha256')
-      .update(input.repoRoot, 'utf8')
-      .digest('hex')
-      .slice(0, 8)}`;
+    const repoBucket = this.#repoBucketName(input.repoRoot);
 
     if (input.explicitPath !== undefined) {
       const cleanPath = assertValidInputPathString(input.explicitPath, 'path');
@@ -1107,6 +1227,19 @@ export class WorktreeManager {
     const prefix = input.defaultBranchPrefix ?? 'worktree';
     const branch = await this.#validateBranchName(repoRoot, input.branch ?? `${prefix}/${rawSlug}`);
 
+    if (input.reuseExistingBranch === true) {
+      const ensured = await this.ensureBranchWorktree({
+        caller: input.caller,
+        branch,
+        name: rawSlug,
+        ...(input.base === undefined ? {} : { base: input.base }),
+        repo: repoRoot,
+        ...(input.targetPath === undefined ? {} : { targetPath: input.targetPath }),
+        ...(input.fallbackCwd === undefined ? {} : { fallbackCwd: input.fallbackCwd })
+      });
+      return ensured.worktree;
+    }
+
     const baseRef = input.base?.trim();
     if (baseRef !== undefined) {
       if (baseRef === '' || baseRef.startsWith('-') || /[\0\r\n]/.test(baseRef)) {
@@ -1258,6 +1391,215 @@ export class WorktreeManager {
       repoRoot,
       chats: []
     };
+  }
+
+  /**
+   * Idempotent single-branch worktree resolution (1 Subtopic = 1 Branch Worktree):
+   * - Active non-main worktree already on `branch` -> returns it (`created: false, rehydrated: false`).
+   * - Existing local `refs/heads/<branch>` not currently checked out -> re-checks out without `-b`,
+   *   registers it in workspace roots & managed ledger (`created: false, rehydrated: true`).
+   * - Absent branch -> creates a new branch worktree from `base` (`created: true, rehydrated: false`).
+   * - Refuses returning the main worktree (`409 worktree_branch_conflict`).
+   */
+  async ensureBranchWorktree(
+    input: WorktreeEnsureBranchInput
+  ): Promise<WorktreeEnsureBranchResult> {
+    const { repoRoot, authorizedRoots } = await this.#resolveRepoContext({
+      caller: input.caller,
+      ...(input.repo === undefined ? {} : { repo: input.repo }),
+      ...(input.fallbackCwd === undefined ? {} : { fallbackCwd: input.fallbackCwd })
+    });
+    const branch = await this.#validateBranchName(repoRoot, input.branch);
+    const lockKey = `${repoRoot}\0${branch}`;
+
+    return this.#withBranchEnsureLock(lockKey, async () => {
+      let listed = await this.listWorktrees({ caller: input.caller, repo: repoRoot });
+      let existing = listed.worktrees.find((w) => w.branch === branch);
+      if (existing?.prunable === true) {
+        await runSafeGit(repoRoot, ['worktree', 'prune']).catch(() => undefined);
+        listed = await this.listWorktrees({ caller: input.caller, repo: repoRoot });
+        existing = listed.worktrees.find((w) => w.branch === branch);
+      }
+
+      if (existing !== undefined) {
+        if (existing.isMain) {
+          throw new CliHttpError(
+            409,
+            'worktree_branch_conflict',
+            `Branch '${branch}' is already checked out at the main worktree '${existing.path}'.`
+          );
+        }
+        if (this.#removingWorktreePaths.has(existing.path)) {
+          throw new CliHttpError(
+            409,
+            'worktree_removal_in_progress',
+            `Worktree '${existing.path}' is currently being removed.`
+          );
+        }
+        if (this.#workspaceRoots.isStrictProjectRoots) {
+          const matched = isPathInsidePinnedRoots(
+            existing.path,
+            this.#workspaceRoots.getStaticPinnedRoots()
+          );
+          if (matched === undefined) {
+            throw new CliHttpError(
+              403,
+              'project_not_authorized',
+              `Existing worktree '${existing.path}' for branch '${branch}' is outside strict SIDERA_PROJECT_ROOT sandbox.`
+            );
+          }
+          assertNoSymlinkBetween(matched.canonicalPath, existing.path, 'Worktree path');
+        } else if (existing.isManaged) {
+          this.#workspaceRoots.authorizeManagedWorktree(existing.path);
+        } else if (authorizedRoots.hasExplicitProjectRoots) {
+          const matched = isPathInsidePinnedRoots(existing.path, authorizedRoots.pinnedRoots);
+          if (matched === undefined) {
+            throw new CliHttpError(
+              403,
+              'project_not_authorized',
+              `Existing worktree '${existing.path}' for branch '${branch}' is outside configured authorized project roots.`
+            );
+          }
+          assertNoSymlinkBetween(matched.canonicalPath, existing.path, 'Worktree path');
+        }
+        return { worktree: existing, created: false, rehydrated: false };
+      }
+
+      const branchExistsRes = await runSafeGit(repoRoot, [
+        'show-ref',
+        '--verify',
+        '--quiet',
+        `refs/heads/${branch}`
+      ]);
+      const branchExists = branchExistsRes.code === 0;
+      const worktree = await this.createWorktree({
+        caller: input.caller,
+        ...(input.name === undefined ? {} : { name: input.name }),
+        branch,
+        ...(!branchExists && input.base !== undefined ? { base: input.base } : {}),
+        repo: repoRoot,
+        ...(input.targetPath === undefined ? {} : { targetPath: input.targetPath }),
+        ...(input.fallbackCwd === undefined ? {} : { fallbackCwd: input.fallbackCwd }),
+        reuseExistingBranch: false
+      });
+      return {
+        worktree,
+        created: !branchExists,
+        rehydrated: branchExists
+      };
+    });
+  }
+
+  /**
+   * Fail-closed disk release of a clean, idle, non-main managed worktree checkout.
+   * Never deletes the main repository, unmanaged directories, dirty checkouts, or
+   * checkouts with active/running chats. Always preserves `refs/heads/<branch>` and commits.
+   */
+  async releaseCleanBranchWorktree(
+    input: ReleaseCleanBranchWorktreeInput
+  ): Promise<ReleaseCleanBranchWorktreeResult> {
+    const { repoRoot } = await this.#resolveRepoContext({
+      caller: input.caller,
+      repo: input.repoRoot
+    });
+    const branch = await this.#validateBranchName(repoRoot, input.branch);
+    const lockKey = `${repoRoot}\0${branch}`;
+
+    return this.#withBranchEnsureLock(lockKey, async () => {
+    const listed = await this.listWorktrees({ caller: input.caller, repo: repoRoot });
+    const entry = listed.worktrees.find((w) => w.branch === branch);
+    if (entry === undefined) {
+      return { released: false, reason: 'worktree_not_found', path: null, branch };
+    }
+    if (entry.isMain) {
+      return { released: false, reason: 'worktree_is_main', path: entry.path, branch };
+    }
+    if (!entry.isManaged) {
+      return { released: false, reason: 'worktree_unmanaged', path: entry.path, branch };
+    }
+    if (this.#removingWorktreePaths.has(entry.path)) {
+      return { released: false, reason: 'worktree_removal_in_progress', path: entry.path, branch };
+    }
+
+    const matchesEntryPath = (directory: string | undefined): boolean => {
+      if (!directory) return false;
+      try {
+        const canonical = realpathSync(path.resolve(directory));
+        return canonical === entry.path || isWithinDirectory(entry.path, canonical);
+      } catch {
+        const resolved = path.resolve(directory);
+        return resolved === entry.path || isWithinDirectory(entry.path, resolved);
+      }
+    };
+
+    this.#removingWorktreePaths.add(entry.path);
+    try {
+      const allChats = await this.#chat.service.list({ includeArchived: true });
+      const activeChatsAtPath = allChats.filter(
+        (c) => c.status === 'active' && matchesEntryPath(c.directory)
+      );
+      if (input.caller.mode === 'agent_session') {
+        const callerChatId = input.caller.chatId;
+        const hasUnrelatedActive = activeChatsAtPath.some((c) => c.parentChatId !== callerChatId);
+        const hasAnyChild = allChats.some(
+          (c) => c.parentChatId === callerChatId && matchesEntryPath(c.directory)
+        );
+        const hasChildDispatch =
+          input.hasDispatchForWorktree?.(callerChatId, entry.path) === true;
+        const createdByCaller =
+          this.#workspaceRoots.getManagedWorktreeCreator(entry.path) === callerChatId;
+        if (hasUnrelatedActive || (!hasAnyChild && !hasChildDispatch && !createdByCaller)) {
+          return { released: false, reason: 'worktree_scope_denied', path: entry.path, branch };
+        }
+      }
+
+      for (const chat of activeChatsAtPath) {
+        if (!(await this.#isChatFullySettled(chat))) {
+          return { released: false, reason: 'worktree_busy', path: entry.path, branch };
+        }
+      }
+
+      if (!existsSync(entry.path)) {
+        await runSafeGit(repoRoot, ['worktree', 'prune']).catch(() => undefined);
+        this.#workspaceRoots.revokeManagedWorktree(entry.path);
+        this.#removeManagedLedgerEntry(entry.path);
+        return { released: true, removedPath: entry.path, branch };
+      }
+
+      const stRes = await runSafeGit(entry.path, ['status', '--porcelain'], 10_000).catch(() => ({
+        code: 1,
+        stdout: '',
+        stderr: 'git status failed'
+      }));
+      if (stRes.code !== 0) {
+        return { released: false, reason: 'worktree_status_unknown', path: entry.path, branch };
+      }
+      if (stRes.stdout.trim() !== '') {
+        return { released: false, reason: 'worktree_dirty', path: entry.path, branch };
+      }
+
+      // Secondary settle recheck immediately before `git worktree remove` (no `--force`).
+      const recheckActive = (await this.#chat.service.list({ includeArchived: false })).filter((c) =>
+        matchesEntryPath(c.directory)
+      );
+      for (const chat of recheckActive) {
+        if (!(await this.#isChatFullySettled(chat))) {
+          return { released: false, reason: 'worktree_busy', path: entry.path, branch };
+        }
+      }
+
+      const rmRes = await runSafeGit(repoRoot, ['worktree', 'remove', entry.path]);
+      if (rmRes.code !== 0) {
+        return { released: false, reason: 'worktree_remove_failed', path: entry.path, branch };
+      }
+      await runSafeGit(repoRoot, ['worktree', 'prune']).catch(() => undefined);
+      this.#workspaceRoots.revokeManagedWorktree(entry.path);
+      this.#removeManagedLedgerEntry(entry.path);
+      return { released: true, removedPath: entry.path, branch };
+    } finally {
+      this.#removingWorktreePaths.delete(entry.path);
+    }
+    });
   }
 
   /** Best-effort rollback used when spawn/dispatch fails cleanly after creating a worktree. */

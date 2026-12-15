@@ -64,6 +64,74 @@ export const SERVER_CLI_MIGRATIONS: readonly ModuleMigration[] = [
       `ALTER TABLE server_cli_dispatches ADD COLUMN wakeup_input_id TEXT;`,
       `ALTER TABLE server_cli_dispatches ADD COLUMN wakeup_batch_seq INTEGER;`
     ]
+  },
+  {
+    id: '0003-cli-peer-sessions',
+    statements: [
+      `CREATE TABLE server_cli_dispatches_v3 (
+        dispatch_id TEXT PRIMARY KEY,
+        parent_chat_id TEXT NOT NULL,
+        worker_chat_id TEXT NOT NULL,
+        title TEXT NOT NULL,
+        spec TEXT NOT NULL,
+        repo_root TEXT,
+        worktree_path TEXT NOT NULL,
+        branch TEXT,
+        managed_worktree INTEGER NOT NULL DEFAULT 0,
+        status TEXT NOT NULL,
+        summary TEXT,
+        report_path TEXT,
+        pending_question_id TEXT UNIQUE,
+        pending_question TEXT,
+        escalation_reason TEXT,
+        active_input_id TEXT,
+        pending_wakeup INTEGER NOT NULL DEFAULT 0,
+        last_event_kind TEXT,
+        wakeup_seq INTEGER NOT NULL DEFAULT 0,
+        events_json TEXT NOT NULL DEFAULT '[]',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        wakeup_input_id TEXT,
+        wakeup_batch_seq INTEGER
+      );`,
+      `INSERT INTO server_cli_dispatches_v3 (
+        dispatch_id, parent_chat_id, worker_chat_id, title, spec,
+        repo_root, worktree_path, branch, managed_worktree,
+        status, summary, report_path, pending_question_id, pending_question,
+        escalation_reason, active_input_id, pending_wakeup, last_event_kind,
+        wakeup_seq, events_json, created_at, updated_at, wakeup_input_id, wakeup_batch_seq
+      )
+      SELECT
+        dispatch_id, parent_chat_id, worker_chat_id, title, spec,
+        repo_root, worktree_path, branch, managed_worktree,
+        status, summary, report_path, pending_question_id, pending_question,
+        escalation_reason, active_input_id, pending_wakeup, last_event_kind,
+        wakeup_seq, events_json, created_at, updated_at, wakeup_input_id, wakeup_batch_seq
+      FROM server_cli_dispatches;`,
+      `DROP TABLE server_cli_dispatches;`,
+      `ALTER TABLE server_cli_dispatches_v3 RENAME TO server_cli_dispatches;`,
+      `CREATE INDEX IF NOT EXISTS idx_server_cli_dispatches_parent
+        ON server_cli_dispatches (parent_chat_id, updated_at DESC);`,
+      `CREATE INDEX IF NOT EXISTS idx_server_cli_dispatches_worker
+        ON server_cli_dispatches (worker_chat_id, created_at DESC);`,
+      `CREATE UNIQUE INDEX IF NOT EXISTS idx_server_cli_dispatches_worker_inflight
+        ON server_cli_dispatches (worker_chat_id)
+        WHERE status IN ('running', 'waiting_answer');`,
+      `CREATE INDEX IF NOT EXISTS idx_server_cli_dispatches_question
+        ON server_cli_dispatches (pending_question_id);`,
+      `CREATE INDEX IF NOT EXISTS idx_server_cli_dispatches_branch
+        ON server_cli_dispatches (repo_root, branch);`,
+      `CREATE TABLE IF NOT EXISTS server_cli_peer_branch_bindings (
+        chat_id TEXT PRIMARY KEY,
+        repo_root TEXT NOT NULL,
+        branch TEXT NOT NULL,
+        subtopic TEXT,
+        worktree_path TEXT,
+        updated_at TEXT NOT NULL
+      );`,
+      `CREATE INDEX IF NOT EXISTS idx_server_cli_peer_branch_lookup
+        ON server_cli_peer_branch_bindings (repo_root, branch);`
+    ]
   }
 ];
 
@@ -115,6 +183,24 @@ export interface DispatchRecord {
 export interface DispatchWithActivity extends DispatchRecord {
   readonly lastActivityAt: string;
   readonly stalled: boolean;
+}
+
+export interface PeerBranchBinding {
+  readonly chatId: string;
+  readonly repoRoot: string;
+  readonly branch: string;
+  readonly subtopic: string | null;
+  readonly worktreePath: string | null;
+  readonly updatedAt: string;
+}
+
+interface SqlitePeerBranchBindingRow {
+  readonly chat_id: string;
+  readonly repo_root: string;
+  readonly branch: string;
+  readonly subtopic: string | null;
+  readonly worktree_path: string | null;
+  readonly updated_at: string;
 }
 
 interface SqliteDispatchRow {
@@ -588,7 +674,14 @@ export class DispatchCoordinator {
         };
       }
       const workerRow = this.#db
-        .prepare('SELECT dispatch_id FROM server_cli_dispatches WHERE worker_chat_id = ?')
+        .prepare(
+          `SELECT dispatch_id FROM server_cli_dispatches
+           WHERE worker_chat_id = ?
+           ORDER BY CASE WHEN status IN ('running', 'waiting_answer') THEN 0 ELSE 1 END ASC,
+                    created_at DESC,
+                    rowid DESC
+           LIMIT 1`
+        )
         .get(chatId) as { readonly dispatch_id: string } | undefined;
       if (workerRow !== undefined) {
         return { dispatchId: workerRow.dispatch_id, orchestrationDepth: 1 };
@@ -633,9 +726,106 @@ export class DispatchCoordinator {
 
   findByWorkerChatId(workerChatId: string): DispatchRecord | undefined {
     const row = this.#db
-      .prepare('SELECT * FROM server_cli_dispatches WHERE worker_chat_id = ?')
+      .prepare(
+        `SELECT * FROM server_cli_dispatches
+         WHERE worker_chat_id = ?
+         ORDER BY CASE WHEN status IN ('running', 'waiting_answer') THEN 0 ELSE 1 END ASC,
+                  created_at DESC,
+                  rowid DESC
+         LIMIT 1`
+      )
       .get(workerChatId) as SqliteDispatchRow | undefined;
     return row ? mapDispatchRow(row) : undefined;
+  }
+
+  getInflightDispatchForWorker(workerChatId: string): DispatchRecord | undefined {
+    const row = this.#db
+      .prepare(
+        `SELECT * FROM server_cli_dispatches
+         WHERE worker_chat_id = ? AND status IN ('running', 'waiting_answer')
+         LIMIT 1`
+      )
+      .get(workerChatId) as SqliteDispatchRow | undefined;
+    return row ? mapDispatchRow(row) : undefined;
+  }
+
+  listDispatchesForRepo(repoRoot: string): readonly DispatchRecord[] {
+    if (this.#closed) return [];
+    const rows = this.#db
+      .prepare(
+        `SELECT * FROM server_cli_dispatches
+         WHERE repo_root = ?
+         ORDER BY updated_at DESC, rowid DESC`
+      )
+      .all(repoRoot) as SqliteDispatchRow[];
+    return rows.map(mapDispatchRow);
+  }
+
+  recordPeerBranchBinding(input: {
+    readonly chatId: string;
+    readonly repoRoot: string;
+    readonly branch: string;
+    readonly subtopic?: string | null;
+    readonly worktreePath?: string | null;
+  }): void {
+    if (this.#closed) return;
+    const nowIso = this.#nowIso();
+    const hasSubtopic = input.subtopic !== undefined;
+    const hasWorktreePath = input.worktreePath !== undefined;
+    this.#db
+      .prepare(
+        `INSERT INTO server_cli_peer_branch_bindings (
+           chat_id, repo_root, branch, subtopic, worktree_path, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(chat_id) DO UPDATE SET
+           repo_root = excluded.repo_root,
+           branch = excluded.branch,
+           subtopic = CASE WHEN ? = 1 THEN excluded.subtopic ELSE server_cli_peer_branch_bindings.subtopic END,
+           worktree_path = CASE WHEN ? = 1 THEN excluded.worktree_path ELSE server_cli_peer_branch_bindings.worktree_path END,
+           updated_at = excluded.updated_at`
+      )
+      .run(
+        input.chatId,
+        input.repoRoot,
+        input.branch,
+        input.subtopic ?? null,
+        input.worktreePath ?? null,
+        nowIso,
+        hasSubtopic ? 1 : 0,
+        hasWorktreePath ? 1 : 0
+      );
+  }
+
+  listPeerBranchBindings(
+    filter: { readonly repoRoot?: string; readonly branch?: string } = {}
+  ): readonly PeerBranchBinding[] {
+    if (this.#closed) return [];
+    const conditions: string[] = [];
+    const params: unknown[] = [];
+    if (filter.repoRoot !== undefined) {
+      conditions.push('repo_root = ?');
+      params.push(filter.repoRoot);
+    }
+    if (filter.branch !== undefined) {
+      conditions.push('branch = ?');
+      params.push(filter.branch);
+    }
+    const where = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+    const rows = this.#db
+      .prepare(
+        `SELECT chat_id, repo_root, branch, subtopic, worktree_path, updated_at
+         FROM server_cli_peer_branch_bindings ${where}
+         ORDER BY updated_at DESC`
+      )
+      .all(...params) as SqlitePeerBranchBindingRow[];
+    return rows.map((row) => ({
+      chatId: row.chat_id,
+      repoRoot: row.repo_root,
+      branch: row.branch,
+      subtopic: row.subtopic,
+      worktreePath: row.worktree_path,
+      updatedAt: row.updated_at
+    }));
   }
 
   listDispatches(filter: {
@@ -795,34 +985,51 @@ export class DispatchCoordinator {
       );
     }
 
-    this.#db.transaction(() => {
-      this.#db
-        .prepare(
-          `INSERT INTO server_cli_dispatches (
-            dispatch_id, parent_chat_id, worker_chat_id, title, spec,
-            repo_root, worktree_path, branch, managed_worktree,
-            status, active_input_id, pending_wakeup, last_event_kind,
-            wakeup_seq, events_json, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', ?, 0, 'started', 0, ?, ?, ?)`
-        )
-        .run(
-          dispatchId,
-          input.parentChatId,
-          input.workerChatId,
-          input.title,
-          input.spec,
-          input.repoRoot ?? null,
-          input.worktreePath,
-          input.branch,
-          input.managedWorktree ? 1 : 0,
-          activeInputId,
-          JSON.stringify(initialEvents),
-          nowIso,
-          nowIso
-        );
+    const prevDepthRow = this.#db
+      .prepare('SELECT chat_id, orchestration_depth, dispatch_id FROM server_cli_chat_depths WHERE chat_id = ?')
+      .get(input.workerChatId) as SqliteChatDepthRow | undefined;
 
-      this.recordChatDepth(input.workerChatId, 1, dispatchId);
-    })();
+    try {
+      this.#db.transaction(() => {
+        this.#db
+          .prepare(
+            `INSERT INTO server_cli_dispatches (
+              dispatch_id, parent_chat_id, worker_chat_id, title, spec,
+              repo_root, worktree_path, branch, managed_worktree,
+              status, active_input_id, pending_wakeup, last_event_kind,
+              wakeup_seq, events_json, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', ?, 0, 'started', 0, ?, ?, ?)`
+          )
+          .run(
+            dispatchId,
+            input.parentChatId,
+            input.workerChatId,
+            input.title,
+            input.spec,
+            input.repoRoot ?? null,
+            input.worktreePath,
+            input.branch,
+            input.managedWorktree ? 1 : 0,
+            activeInputId,
+            JSON.stringify(initialEvents),
+            nowIso,
+            nowIso
+          );
+
+        this.recordChatDepth(input.workerChatId, 1, dispatchId);
+      })();
+    } catch (error) {
+      const code = (error as { readonly code?: unknown })?.code;
+      const message = error instanceof Error ? error.message : String(error);
+      if (code === 'SQLITE_CONSTRAINT_UNIQUE' && message.includes('worker_chat_id')) {
+        throw new CliHttpError(
+          409,
+          'dispatch_worker_busy',
+          `Worker chat '${input.workerChatId}' already has an active dispatch in progress.`
+        );
+      }
+      throw error;
+    }
 
     this.#lastActivityAtByWorker.set(input.workerChatId, nowIso);
     this.#attachWorkerWatcher(input.workerChatId);
@@ -852,10 +1059,35 @@ export class DispatchCoordinator {
       this.#db
         .prepare('DELETE FROM server_cli_dispatches WHERE dispatch_id = ?')
         .run(dispatchId);
-      this.#db
-        .prepare('DELETE FROM server_cli_chat_depths WHERE chat_id = ?')
-        .run(input.workerChatId);
+      if (prevDepthRow !== undefined) {
+        this.#db
+          .prepare(
+            `UPDATE server_cli_chat_depths
+             SET orchestration_depth = ?, dispatch_id = ?
+             WHERE chat_id = ?`
+          )
+          .run(prevDepthRow.orchestration_depth, prevDepthRow.dispatch_id, input.workerChatId);
+        this.#cliAuth.setChatOrchestrationDepth(
+          input.workerChatId,
+          prevDepthRow.orchestration_depth,
+          prevDepthRow.dispatch_id ?? undefined
+        );
+      } else {
+        this.#db
+          .prepare('DELETE FROM server_cli_chat_depths WHERE chat_id = ?')
+          .run(input.workerChatId);
+      }
       throw error;
+    }
+
+    if (input.repoRoot !== undefined && input.branch !== null) {
+      this.recordPeerBranchBinding({
+        chatId: input.workerChatId,
+        repoRoot: input.repoRoot,
+        branch: input.branch,
+        ...(input.subtopic === undefined ? {} : { subtopic: input.subtopic }),
+        worktreePath: input.worktreePath
+      });
     }
 
     this.#uiEvents.publish({ type: 'chats.changed', chatId: input.workerChatId, reason: 'dispatch_started' });
@@ -1256,23 +1488,36 @@ export class DispatchCoordinator {
         { kind: 'sent', at: nowIso, body: input.body, inputId: sendInputId }
       ];
 
-      this.#db
-        .prepare(
-          `UPDATE server_cli_dispatches
-           SET status = 'running',
-               pending_question_id = NULL,
-               pending_question = NULL,
-               escalation_reason = NULL,
-               active_input_id = ?,
-               pending_wakeup = 0,
-               wakeup_input_id = NULL,
-               wakeup_batch_seq = NULL,
-               last_event_kind = 'sent',
-               events_json = ?,
-               updated_at = ?
-           WHERE dispatch_id = ?`
-        )
-        .run(sendInputId, JSON.stringify(events), nowIso, prevDispatch.dispatchId);
+      try {
+        this.#db
+          .prepare(
+            `UPDATE server_cli_dispatches
+             SET status = 'running',
+                 pending_question_id = NULL,
+                 pending_question = NULL,
+                 escalation_reason = NULL,
+                 active_input_id = ?,
+                 pending_wakeup = 0,
+                 wakeup_input_id = NULL,
+                 wakeup_batch_seq = NULL,
+                 last_event_kind = 'sent',
+                 events_json = ?,
+                 updated_at = ?
+             WHERE dispatch_id = ?`
+          )
+          .run(sendInputId, JSON.stringify(events), nowIso, prevDispatch.dispatchId);
+      } catch (error) {
+        const code = (error as { readonly code?: unknown })?.code;
+        const message = error instanceof Error ? error.message : String(error);
+        if (code === 'SQLITE_CONSTRAINT_UNIQUE' && message.includes('worker_chat_id')) {
+          throw new CliHttpError(
+            409,
+            'dispatch_worker_busy',
+            `Worker chat '${prevDispatch.workerChatId}' already has a newer active dispatch in progress.`
+          );
+        }
+        throw error;
+      }
 
       let submitCompleted = false;
       try {

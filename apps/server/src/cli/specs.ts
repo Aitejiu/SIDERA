@@ -1318,9 +1318,53 @@ export const CLI_COMMAND_SPECS: readonly CliCommandSpec[] = [
     ]
   },
   {
+    command: 'worktree recall',
+    summary: 'Recall one or more peer agent sessions on a subtopic branch, auto-rehydrating its managed Git worktree if previously released.',
+    usage: 'sidera worktree recall --branch <branch> [--role <id|name>] [--chat <chatId>] [--all] [--prompt <text>] [--project <dir>] [--json]',
+    positionals: [],
+    examples: [
+      'sidera worktree recall --branch feat/login --role Coder --prompt "Fix spacing on mobile" --json',
+      'sidera worktree recall --branch feat/login --all --json'
+    ],
+    safetyNotes: [
+      'Rehydrates local refs/heads/<branch> into a managed worktree when its checkout was previously released.',
+      'Requires orchestrationDepth === 0 (or local_owner) and --prompt requires targeting a single peer chat.'
+    ],
+    mutating: true,
+    planAllowed: false,
+    flags: [
+      { name: '--branch', type: 'string', valueHint: '<branch>', required: true, description: 'Subtopic Git branch name to recall.' },
+      { name: '--role', type: 'string', valueHint: '<id|name>', description: 'Recall the most recently active peer session for this role.' },
+      { name: '--all', type: 'boolean', description: 'Recall all peer sessions on this branch.' },
+      { name: '--prompt', type: 'string', valueHint: '<text>', description: 'Optional follow-up message to submit immediately (single target peer only).' },
+      { name: '--project', aliases: ['--dir', '--repo'], type: 'string', valueHint: '<dir>', description: 'Project or repository directory path.' }
+    ]
+  },
+  {
+    command: 'worktree archive-branch',
+    summary: 'Archive all active peer chats on a non-main subtopic branch and safely release its clean managed worktree directory.',
+    usage: 'sidera worktree archive-branch --branch <branch> [--keep-worktree] [--project <dir>] [--json]',
+    positionals: [],
+    examples: [
+      'sidera worktree archive-branch --branch feat/login --json',
+      'sidera worktree archive-branch --branch feat/login --keep-worktree --json'
+    ],
+    safetyNotes: [
+      'Refuses main branch. Always preserves refs/heads/<branch> commits and all archived peer chat histories.',
+      'Fail-closed: skips deleting the worktree directory if git status is dirty or any chat is running.'
+    ],
+    mutating: true,
+    planAllowed: false,
+    flags: [
+      { name: '--branch', type: 'string', valueHint: '<branch>', required: true, description: 'Non-main subtopic Git branch name to archive.' },
+      { name: '--keep-worktree', type: 'boolean', description: 'Keep the managed worktree directory on disk after archiving chats.' },
+      { name: '--project', aliases: ['--dir', '--repo'], type: 'string', valueHint: '<dir>', description: 'Project or repository directory path.' }
+    ]
+  },
+  {
     command: 'dispatch start',
     summary: 'Launch a supervised worker subtask in a new or existing worktree with Worker Preamble, project conventions, optional task binding, and zero-polling wakeup.',
-    usage: 'sidera dispatch start --title <title> [--task <taskId>] [--topic <label>] [--subtopic <label>] [--worktree new|<absPath>] [--name <slug>] [--branch <branch>] [--base <baseRef>] [--repo <absPath>] [--role <id|name|current>] [--parent <chatId|current>] (--spec <text> | --spec-file <path>) [--model <provider/model>] [--thinking <level>] [--permission <mode>] [--retry-operation <uuid>] [--json]',
+    usage: 'sidera dispatch start --title <title> [--task <taskId>] [--topic <label>] [--subtopic <label>] [--worktree new|<absPath>] [--name <slug>] [--branch <branch>] [--base <baseRef>] [--repo <absPath>] [--role <id|name|current>] [--parent <chatId|current>] (--spec <text> | --spec-file <path>) [--model <provider/model>] [--thinking <level>] [--permission <mode>] [--fresh] [--retry-operation <uuid>] [--json]',
     positionals: [],
     examples: [
       'sidera dispatch start --title "Markdown Report" --task tsk_0123456789abcdef --subtopic "导出报表" --worktree new --branch feat/md-report --spec-file /tmp/spec.md --json'
@@ -1355,6 +1399,7 @@ export const CLI_COMMAND_SPECS: readonly CliCommandSpec[] = [
         enumValues: PERMISSION_MODES,
         description: 'full-access | auto | accept-edits | plan | inherit.'
       },
+      { name: '--fresh', type: 'boolean', description: 'Create a fresh independent worker chat instead of reusing an idle/archived peer session on the same branch (default false).' },
       { name: '--retry-operation', type: 'string', valueHint: '<uuid>', description: 'Idempotency operation UUID.' }
     ]
   },
@@ -1635,8 +1680,8 @@ export const CLI_COMMAND_SPECS: readonly CliCommandSpec[] = [
   },
   {
     command: 'task conventions',
-    summary: 'Inspect or update project collaboration conventions (branch policy, repo docs, protected paths, verification gates, review policy) and team roster.',
-    usage: 'sidera task conventions [--project <dir>] [--branch-policy isolated_no_merge|verify_then_merge|direct_branch] [--base-branch <name>] [--branch-prefix <prefix>] [--docs <p1,p2|null>] [--protected <g1,g2|null>] [--verify-cmd <cmd1;;cmd2|null>] [--review-policy none|code_review|code_and_ux_review] [--manager-role <role|null>] [--executor-role <role|null>] [--designer-role <role|null>] [--reviewer-role <role|null>] [--verifier-role <role|null>] [--expected-revision <n>] [--json]',
+    summary: 'Inspect or update project collaboration conventions (autonomy mode, branch policy, repo docs, protected paths, verification gates, review policy) and team roster.',
+    usage: 'sidera task conventions [--project <dir>] [--autonomy plan_then_merge_gate|auto_until_merge_gate|full_local_auto] [--branch-policy isolated_no_merge|verify_then_merge|direct_branch] [--base-branch <name>] [--branch-prefix <prefix>] [--docs <p1,p2|null>] [--protected <g1,g2|null>] [--verify-cmd <cmd1;;cmd2|null>] [--review-policy none|code_review|code_and_ux_review] [--manager-role <role|null>] [--executor-role <role|null>] [--designer-role <role|null>] [--reviewer-role <role|null>] [--verifier-role <role|null>] [--expected-revision <n>] [--json]',
     positionals: [],
     examples: [
       'sidera task conventions --json',
@@ -1650,6 +1695,13 @@ export const CLI_COMMAND_SPECS: readonly CliCommandSpec[] = [
     planAllowed: true,
     flags: [
       { name: '--project', aliases: ['--dir', '--repo'], type: 'string', valueHint: '<dir>', description: 'Project directory path.' },
+      {
+        name: '--autonomy',
+        type: 'string',
+        valueHint: '<mode>',
+        enumValues: ['plan_then_merge_gate', 'auto_until_merge_gate', 'full_local_auto'],
+        description: 'Autonomy checkpoint mode (plan_then_merge_gate | auto_until_merge_gate | full_local_auto).'
+      },
       {
         name: '--branch-policy',
         type: 'string',

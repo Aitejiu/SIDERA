@@ -4,7 +4,7 @@ import {visibleText} from './task-space/shareText'
 import {Share2,Copy,Mail,Square,ExternalLink,Columns3,Settings2} from 'lucide-react'
 import {TerminalProvider,TerminalTrigger,TerminalDrawer} from './workspace-terminal/WorkspaceTerminal'
 import { useState, useEffect, useLayoutEffect, useRef, useCallback } from 'react';
-import { Folder, GitBranch, Plus, PanelLeft, PanelRight, Pin, Archive, ArchiveRestore, Trash2, Pencil, ChevronDown, ChevronRight, ListChecks, SquarePen, MessagesSquare, Download, FileClock, X, GitCompare, Files, GitPullRequest, CheckCircle2, Circle, FolderOpen,Search,RotateCcw,Sparkles,Check,ChevronDown as Down,PanelRightOpen,ListFilter,Clock3,Folders,Waypoints } from 'lucide-react';
+import { Folder, GitBranch, Plus, PanelLeft, PanelRight, Pin, Archive, ArchiveRestore, Trash2, Pencil, ChevronDown, ChevronRight, ChevronsDownUp, ShieldCheck, ListChecks, SquarePen, MessagesSquare, Download, FileClock, X, GitCompare, Files, GitPullRequest, CheckCircle2, Circle, FolderOpen,Search,RotateCcw,Sparkles,Check,ChevronDown as Down,PanelRightOpen,ListFilter,Clock3,Folders,Waypoints } from 'lucide-react';
 import {ProjectNav,TaskSpace} from './task-space/TaskSpace'
 import {ShareTrigger,openShare} from './task-space/Sharing'
 import { Directory } from './Directory';
@@ -21,7 +21,45 @@ export function Todo({
 }
 
 const DIR_GIT_PREFIX='astra:dir-git:'
+const FOLDED_GROUPS_KEY='astra:folded-groups'
 const ACTIVE_RUN_STATUSES=['preparing','running','accepted','dispatching','waiting','waiting_approval']
+function readFoldedGroups():Record<string,boolean>{
+ try{
+  const raw=localStorage.getItem(FOLDED_GROUPS_KEY)
+  if(!raw)return {}
+  const parsed=JSON.parse(raw)
+  return parsed&&typeof parsed==='object'&&!Array.isArray(parsed)?parsed:{}
+ }catch{return {}}
+}
+function writeFoldedGroups(next:Record<string,boolean>){
+ try{localStorage.setItem(FOLDED_GROUPS_KEY,JSON.stringify(next))}catch{}
+}
+function isChatRunning(app:any,c:any):boolean{
+ return Boolean(
+  app?.running===c?.chatId||
+  ACTIVE_RUN_STATUSES.includes(c?.runState)||
+  ACTIVE_RUN_STATUSES.includes(c?.currentExecutionState)||
+  c?.currentInputId||
+  c?.currentExecutionId||
+  c?.queuePaused
+ )
+}
+function isSettledReviewChat(app:any,c:any):boolean{
+ const role=by(app?.roles||[],'roleId',c?.roleId)
+ const perm=c?.settings?.permissionMode??role?.permissionMode
+ return perm==='plan'&&!isChatRunning(app,c)
+}
+function roleTypeLabel(peer:any,role?:any):string{
+ const perm=peer?.permissionMode??role?.permissionMode
+ const avatar=peer?.roleAvatar??role?.avatar??''
+ const name=peer?.roleName??role?.name??''
+ if(role?.studioAuthority||avatar==='pixel:manager'||/总管|manager/i.test(name))return '项目总管'
+ if(avatar==='pixel:designer'||/设计|\bui\b|\bux\b/i.test(name))return 'UI 设计'
+ if(avatar==='pixel:qa'||/测试|验证|\bqa\b/i.test(name))return '测试验证'
+ if(avatar==='pixel:reviewer'||/审查|review/i.test(name))return '代码审查'
+ if(perm==='plan')return '代码审查'
+ return '全栈开发'
+}
 function readDirGit(directory?:string){
  if(!directory)return undefined
  try{
@@ -49,7 +87,7 @@ export function syncDirGit(directory?:string,workEntry?:any){
 // The checkout may change or disappear before the user opens the archive.
 function branchKey(c){return 'astra:archived-branch:'+c.chatId}
 function rememberBranch(app,c,archived){
- const git=app.work[c.chatId]?.git
+ const git=app?.work?.[c.chatId]?.git??readDirGit(c?.directory)
  if(!archived)localStorage.removeItem(branchKey(c))
  else if(git?.branch)localStorage.setItem(branchKey(c),JSON.stringify({
    branch:git.branch,repoRoot:git.repoRoot,isWorktree:git.isWorktree
@@ -65,9 +103,17 @@ export function topics(app,c){
   }catch{}
  }
  const liveWork=c?.chatId?app?.work?.[c.chatId]:undefined
- const git=savedGit??liveWork?.git??(liveWork===undefined?readDirGit(c?.directory):undefined)
+ const liveGit=liveWork?.git
+ const serverBinding=c?.chatId?app?.peerBindings?.[c.chatId]:undefined
+ const bindingGit=serverBinding?.repoRoot&&serverBinding?.branch
+  ?{branch:serverBinding.branch,repoRoot:serverBinding.repoRoot,isWorktree:serverBinding.isWorktree!==false}
+  :undefined
+ const hasSaved=Boolean(savedGit?.repoRoot&&savedGit?.branch)
+ const hasLive=Boolean(liveGit?.repoRoot&&liveGit?.branch)
+ const git=hasSaved?savedGit:hasLive?liveGit:bindingGit??savedGit??liveGit??(liveWork===undefined?readDirGit(c?.directory):undefined)
  const path=git?.repoRoot||c?.directory||''
- return {main:c?.topic||base(path)||'日常对话',sub:c?.subtopic||git?.branch||'',branch:git?.branch,path,linked:git?.isWorktree}
+ const bindingSub=serverBinding&&serverBinding.branch===git?.branch?serverBinding.subtopic:''
+ return {main:c?.topic||base(path)||'日常对话',sub:c?.subtopic||bindingSub||git?.branch||'',branch:git?.branch,path,linked:git?.isWorktree}
 }
 function Edit({value,save,cancel}:any){
  const [text,T]=useState(value)
@@ -106,38 +152,140 @@ export function actions(app,c,start,extra:any[]=[]){
  (app.running===c.chatId||ACTIVE_RUN_STATUSES.includes(c.runState))&&[Square,'停止运行',async()=>{await api(path+'/stop',{operationId:crypto.randomUUID()});await app.refresh()}],
  [Archive,'归档',()=>move('/archive'),'divider']]
 }
-async function moveBranch(app,rows,restore){
- const failed=new Map<string,string>()
+async function archiveBranchAction(app:any,project:string,branch:string,rows:any[],subtopic?:string){
+ const res=await api('cli/worktrees/archive-branch',{
+  project,
+  branch,
+  ...(subtopic?{subtopic}:{}),
+  chatIds:rows.map(x=>x.chatId),
+  releaseWorktree:true
+ })
+ const archivedIds:string[]=Array.isArray(res?.archivedChatIds)?res.archivedChatIds:[]
+ const archivedSet=new Set(archivedIds)
  for(const row of rows){
-  try{
-   await api('chats/'+row.chatId+(restore?'/unarchive':'/archive'),{expectedRevision:row.revision})
-   rememberBranch(app,row,!restore)
-  }catch{failed.set(row.chatId,row.title)}
+  if(archivedSet.has(row.chatId))rememberBranch(app,row,true)
  }
  await app.refresh()
- const count=rows.length-failed.size
- const message=(restore?'已恢复 ':'已归档 ')+count+' 条对话'
- notice(failed.size?message+'，'+failed.size+' 条未完成：'+[...failed.values()].join('、'):message)
- if(!restore&&rows.some(x=>x.chatId===app.current?.chatId&&!failed.has(x.chatId)))app.go('chats')
+ const count=archivedIds.length
+ if(res?.releaseSkipReason==='worktree_dirty'){
+  notice('已归档 '+count+' 条对话；检测到未提交改动，已保留 Worktree 目录未删除。')
+ }else if(res?.releaseSkipReason==='worktree_busy'){
+  notice('已归档 '+count+' 条对话；仍有运行中会话，已保留 Worktree 目录。')
+ }else if(res?.worktreeReleased){
+  notice('已归档 '+count+' 条对话，并释放干净的临时 Worktree 目录（分支与记忆已保留）。')
+ }else{
+  notice('已归档 '+count+' 条对话（分支与记忆已保留）。')
+ }
+ if(archivedSet.has(app.current?.chatId))app.go('chats')
 }
-function RestoreBranch({rows,branch}){
+function mapFallbackPeers(app:any,rows:any[],branch:string){
+ return rows.map(x=>{
+  const role=by(app.roles||[],'roleId',x.roleId)
+  return {
+   chatId:x.chatId,
+   roleId:x.roleId,
+   roleName:role?.name||'Agent',
+   roleAvatar:role?.avatar??null,
+   permissionMode:x.settings?.permissionMode??role?.permissionMode??null,
+   title:x.title,
+   subtopic:x.subtopic??null,
+   branch,
+   directory:x.directory??null,
+   status:x.status==='archived'?'archived':'active',
+   turnCount:0,
+   updatedAt:x.updatedAt
+  }
+ })
+}
+function defaultPeerSelection(peers:any[]):string[]{
+ const archived=peers.filter(p=>p.status==='archived').map(p=>p.chatId)
+ return archived.length?archived:peers.map(p=>p.chatId)
+}
+export function RestoreBranch({rows=[],branch,project,subtopic}:any){
  const app=useApp()
- const [chosen,choose]=useState<string[]>(rows.map(x=>x.chatId)),[busy,setBusy]=useState(false)
- const all=chosen.length===rows.length
- return <Modal title="恢复分支对话" close={app.close} sub={branch}>
-  <label className="line"><input type="checkbox" checked={all} onChange={()=>choose(all?[]:rows.map(x=>x.chatId))}/>整个分支 · {rows.length} 条对话</label>
-  <div className="choiceList">{rows.map(x=><label key={x.chatId} className="choiceRow">
-   <input type="checkbox" checked={chosen.includes(x.chatId)} onChange={e=>choose(e.target.checked?[...chosen,x.chatId]:chosen.filter(id=>id!==x.chatId))}/>
-   <span className="grow">{x.title}</span><small>{date(x.updatedAt)}</small></label>)}</div>
-  <ModalFoot close={app.close}><button className="primary" disabled={busy||!chosen.length} onClick={()=>run(async()=>{
-   setBusy(true)
-   try{await moveBranch(app,rows.filter(x=>chosen.includes(x.chatId)),true);app.close()}finally{setBusy(false)}
-  })}>{busy?'恢复中…':all?'恢复整个分支':'恢复所选 ('+chosen.length+')'}</button></ModalFoot>
+ const [peers,setPeers]=useState<any[]>(()=>mapFallbackPeers(app,rows,branch))
+ const [worktreeExists,setWorktreeExists]=useState<boolean|undefined>(undefined)
+ const [chosen,choose]=useState<string[]>(()=>defaultPeerSelection(mapFallbackPeers(app,rows,branch)))
+ const [loading,setLoading]=useState(Boolean(project&&branch))
+ const [busy,setBusy]=useState(false)
+ const touched=useRef(false)
+ useEffect(()=>{
+  if(!project||!branch)return
+  let live=true
+  setLoading(true)
+  const qs='?project='+encodeURIComponent(project)+'&branch='+encodeURIComponent(branch)+(subtopic?'&subtopic='+encodeURIComponent(subtopic):'')
+  api('cli/worktrees/peers'+qs).then(res=>{
+   if(!live)return
+   if(typeof res?.worktreeExists==='boolean')setWorktreeExists(res.worktreeExists)
+   if(Array.isArray(res?.peers)&&res.peers.length){
+    setPeers(res.peers)
+    if(!touched.current)choose(defaultPeerSelection(res.peers))
+   }
+  }).catch(()=>{}).finally(()=>{if(live)setLoading(false)})
+  return ()=>{live=false}
+ },[project,branch,subtopic])
+ const all=peers.length>0&&chosen.length===peers.length
+ async function recall(targetIds:string[]){
+  if(!targetIds.length)return
+  setBusy(true)
+  try{
+   const res=await api('cli/worktrees/recall-branch',{
+    project,
+    branch,
+    ...(subtopic?{subtopic}:{}),
+    chatIds:targetIds
+   })
+   const recalledIds:string[]=Array.isArray(res?.recalledChatIds)?res.recalledChatIds:targetIds
+   for(const cid of recalledIds)localStorage.removeItem(branchKey({chatId:cid}))
+   if(res?.worktreePath){
+    syncDirGit(res.worktreePath,{git:{branch,repoRoot:project,isWorktree:true}})
+   }
+   await app.refresh()
+   notice(res?.rehydrated?'已重挂分支 Worktree 并捞回 '+recalledIds.length+' 个智能体会话':'已捞回 '+recalledIds.length+' 个智能体会话')
+   const primary=res?.primaryChatId||recalledIds[0]
+   app.close()
+   if(primary)app.go('chats/'+primary)
+  }finally{setBusy(false)}
+ }
+ return <Modal title="捞回分支与智能体" close={app.close} sub={branch}>
+  {worktreeExists===false&&<p className="peerRecallHint">临时 Worktree 目录已回收，捞回时将自动按原本地 Git 分支重挂并保留全部对话记忆。</p>}
+  {loading&&!peers.length?<Empty>正在加载分支对等会话…</Empty>:peers.length===0?<Empty>该分支暂无可捞回的智能体会话</Empty>:<>
+  <label className="line"><input type="checkbox" checked={all} onChange={()=>{touched.current=true;choose(all?[]:peers.map(x=>x.chatId))}}/>整个分支全部会话 · {peers.length} 个会话</label>
+  <div className="choiceList peerRecallList">{peers.map(peer=>{
+   const role=by(app.roles||[],'roleId',peer.roleId)
+   const avatarRole=role??{name:peer.roleName,avatar:peer.roleAvatar}
+   const badge=roleTypeLabel(peer,role)
+   return <div key={peer.chatId} className="choiceRow peerRecallRow">
+    <label className="peerPick grow line">
+     <input type="checkbox" checked={chosen.includes(peer.chatId)} onChange={e=>{touched.current=true;choose(e.target.checked?[...chosen,peer.chatId]:chosen.filter(id=>id!==peer.chatId))}}/>
+     <Avatar role={avatarRole}/>
+     <span className="grow peerMeta">
+      <span className="line wrap peerHead"><strong className="cut">{peer.roleName||role?.name||'Agent'}</strong><span className="peerBadge">{badge}</span>{peer.status==='active'&&<span className="peerState">活跃</span>}</span>
+      <span className="cut peerTitle" title={peer.title}>{peer.title}</span>
+     </span>
+    </label>
+    <small className="peerDate">{date(peer.updatedAt)}</small>
+    <button type="button" className="peerOneBtn" disabled={busy} onClick={()=>run(()=>recall([peer.chatId]))}>单独捞回</button>
+   </div>
+  })}</div></>}
+  <ModalFoot close={app.close}><button type="button" className="primary" disabled={busy||!chosen.length} onClick={()=>run(()=>recall(chosen))}>{busy?'捞回中…':all?'捞回整个分支':'捞回所选 ('+chosen.length+')'}</button></ModalFoot>
  </Modal>
 }
-function Group({rows,name,add,level,icon,children,branchRows}:any){
- const app=useApp(),[fold,F]=useState(false),[edit,E]=useState(false)
- const branch=level==='sub'?[...new Set(rows.map(x=>topics(app,x).branch).filter(Boolean))].join(' · '):''
+function ReviewCollapse({rows:items,render}:any){
+ const app=useApp()
+ const [open,setOpen]=useState(()=>items.some((c:any)=>c.chatId===app.current?.chatId))
+ return <div className="reviewCollapse">
+  <button type="button" className="reviewToggle grow" aria-expanded={open} onClick={()=>setOpen((v:boolean)=>!v)}>
+   {open?<ChevronDown/>:<ChevronRight/>}<ShieldCheck/><span className="cut grow">已归档/已完成审查记录 ({items.length})</span>
+  </button>
+  {open&&<div className="reviewList">{render(items)}</div>}
+ </div>
+}
+function Group({rows,name,add,level,icon,children,branchRows,foldKey,fold,onToggleFold,onFoldInactive}:any){
+ const app=useApp(),[edit,E]=useState(false)
+ const branches=level==='sub'?[...new Set<string>(rows.map(x=>topics(app,x).branch).filter(Boolean))]:[]
+ const branch=branches.join(' · ')
+ const singleBranch=branches.length===1?branches[0]:''
  const scope=level==='main'?'topic':'subtopic'
  const custom=level!=='fixed'&&rows.some(x=>x[scope])
  async function update(v){
@@ -148,22 +296,26 @@ function Group({rows,name,add,level,icon,children,branchRows}:any){
  }
  const project=topics(app,rows[0]).path
  const archived=rows[0].status==='archived'
- const canMove=branchRows?.length&&branch&&branch!=='main'
- const restore=()=>app.pop(<RestoreBranch branch={branch} rows={branchRows}/>)
+ const canMove=Boolean(branchRows?.length&&singleBranch&&singleBranch!=='main'&&project)
+ const customSub=level==='sub'&&name&&name!==singleBranch?name:undefined
+ const hasArchivedOnBranch=canMove&&!archived&&(app.chats||[]).some(x=>x.status==='archived'&&topics(app,x).branch===singleBranch&&topics(app,x).path===project)
+ const restore=()=>app.pop(<RestoreBranch branch={singleBranch} project={project} subtopic={customSub} rows={branchRows}/>)
  const menu=contextMenu([
   level!=='fixed'&&[Pencil,level==='main'?'重命名主话题':'重命名子话题',()=>E(true)],
   custom&&[RotateCcw,'恢复默认名称',()=>update('')],
   add&&!archived&&[Plus,'在此新建对话',add],
+  level==='main'&&!archived&&onFoldInactive&&[ChevronsDownUp,'折叠全部非活跃分支',onFoldInactive],
   level!=='fixed'&&project&&[Columns3,'打开项目任务空间',()=>{app.openProject(project);app.mob(false)}],
-  canMove&&(archived?[ArchiveRestore,'恢复分支对话…',restore,'divider']:[Archive,'归档分支…',async()=>{
-   if(await askConfirm({title:'归档分支「'+branch+'」？',description:'将此分支的 '+branchRows.length+' 条对话移入「已归档」，可整组或单独恢复。不会更改 Git 分支或工作目录。',action:'归档分支'}))
-     await moveBranch(app,branchRows,false)
-  },'divider'])
+  canMove&&(archived?[ArchiveRestore,'捞回分支与智能体…',restore,'divider']:[Archive,'归档分支…',async()=>{
+   if(await askConfirm({title:'归档分支「'+singleBranch+'」？',description:'将此分支的 '+branchRows.length+' 条对话移入「已归档」；若临时托管 Worktree 目录干净且无运行中会话，将自动释放其磁盘目录（Git 分支提交与全部智能体记忆将 100% 保留，随时可捞回重挂）。若存在未提交改动，将保留目录不删。',action:'归档分支'}))
+     await archiveBranchAction(app,project,singleBranch,branchRows,customSub)
+  },'divider']),
+  hasArchivedOnBranch&&[ArchiveRestore,'捞回分支与智能体…',restore]
  ])
  return <section className={'branchGroup '+level}><div className="groupHead line" {...(!edit&&menu)}>
  {edit?<Edit value={name} cancel={()=>E(false)} save={update}/>:<>
- <button className="grow" aria-expanded={!fold} onClick={()=>F(!fold)}>{fold?<ChevronRight/>:<ChevronDown/>}{icon}<span className="branchLabel grow"><span className="cut" title={name}>{name}</span>{branch&&branch!==name&&<code title={branch} className="cut actual">{branch}</code>}</span>{level!=='sub'&&<small>{rows.length}</small>}</button>
- {archived&&canMove?<Icon i={ArchiveRestore} label="恢复分支对话" doIt={restore}/>:!archived&&add&&<Icon i={Plus} label={'在 '+name+' 新建'} doIt={add}/>}</>}
+ <button type="button" className="grow" aria-expanded={!fold} onClick={()=>onToggleFold(foldKey)}>{fold?<ChevronRight/>:<ChevronDown/>}{icon}<span className="branchLabel grow"><span className="cut" title={name}>{name}</span>{branch&&branch!==name&&<code title={branch} className="cut actual">{branch}</code>}</span>{level!=='sub'&&<small>{rows.length}</small>}</button>
+ {archived&&canMove?<Icon i={ArchiveRestore} label="捞回分支与智能体" doIt={restore}/>:!archived&&add&&<Icon i={Plus} label={'在 '+name+' 新建'} doIt={add}/>}</>}
  </div>
  {!fold&&children}</section>
 }
@@ -187,7 +339,31 @@ function ChatRow({c}:any){
 function Side(){
  const app=useApp(),{chats,roles,view,setView,fresh,side,go,command,mob}=app
  const [arch,A]=useState(false),[size,W]=saved('tree-width',292)
+ const [folded,setFolded]=useState<Record<string,boolean>>(readFoldedGroups)
+ const toggleFold=useCallback((fk:string)=>{
+  setFolded(prev=>{
+   const next={...prev}
+   if(next[fk])delete next[fk];else next[fk]=true
+   writeFoldedGroups(next)
+   return next
+  })
+ },[])
+ const foldMany=useCallback((keys:string[])=>{
+  if(!keys.length)return
+  setFolded(prev=>{
+   const next={...prev}
+   for(const fk of keys)next[fk]=true
+   writeFoldedGroups(next)
+   return next
+  })
+ },[])
  const rows=cs=>cs.map(c=><ChatRow key={c.chatId} c={c}/>)
+ const renderSubRows=(xs:any[])=>{
+  const settledReviews=xs.filter(c=>isSettledReviewChat(app,c))
+  if(settledReviews.length<2)return rows(xs)
+  const reviewIds=new Set(settledReviews.map(c=>c.chatId))
+  return <>{rows(xs.filter(c=>!reviewIds.has(c.chatId)))}<ReviewCollapse rows={settledReviews} render={rows}/></>
+ }
  const all=chats.filter(c=>(c.status==='archived')===arch)
  const pins=arch?[]:all.filter(c=>c.pinnedAt),rest=all.filter(c=>!c.pinnedAt)
  const group=(cs,fn,render)=>[...new Set<string>(cs.map(fn))].map(k=>render(k,cs.filter(c=>fn(c)===k)))
@@ -203,20 +379,28 @@ function Side(){
  <div className="line launch"><button className="grow" onClick={command}><Search/><span className="grow">搜索对话</span><kbd>⌘ K</kbd></button><Icon i={SquarePen} label="新建对话" doIt={()=>fresh()}/></div>
 
  <div className="scroll grow outline">
- {pins.length>0&&<Group rows={pins} level="fixed" name="置顶" icon={<Pin/>}>{rows(pins)}</Group>}
+ {pins.length>0&&<Group rows={pins} level="fixed" name="置顶" icon={<Pin/>} foldKey="fixed:pins" fold={Boolean(folded['fixed:pins'])} onToggleFold={toggleFold}>{rows(pins)}</Group>}
  {view===1&&!arch?<><small className="recentLabel">最近活跃</small>{rows(rest)}</>:group(all,c=>JSON.stringify([topics(app,c).path,topics(app,c).main]),(key,cs)=>{
  const {main:name,path}=topics(app,cs[0])
  const visible=cs.filter(c=>arch||!c.pinnedAt).sort((a,b)=>Number(topics(app,b).branch==='main')-Number(topics(app,a).branch==='main'))
  if(!visible.length&&(!path||arch))return null
- return (
- <Group key={key} rows={cs} level="main" name={name} icon={cs[0].directory?<Folder/>:<MessagesSquare/>} add={()=>fresh(undefined,cs[0].directory,{tag:{main:cs[0].topic}})}>
- {path&&!arch&&<ProjectNav path={path}/>}
- {group(visible,c=>JSON.stringify([topics(app,c).branch,topics(app,c).sub]),(key,xs)=>{
+ const scopePrefix=arch?'arch:':''
+ const mainFoldKey=scopePrefix+'main:'+key
+ const subEntries=group(visible,c=>JSON.stringify([topics(app,c).branch,topics(app,c).sub]),(subKey,xs)=>{
   const {sub,branch}=topics(app,xs[0])
+  const subFoldKey=scopePrefix+'sub:'+JSON.stringify([path,branch||'',sub])
+  return {subKey,xs,sub,branch,subFoldKey}
+ })
+ const inactiveSubKeys=arch?[]:subEntries.filter(e=>e.sub&&e.branch&&e.branch!=='main'&&!e.xs.some(c=>isChatRunning(app,c))).map(e=>e.subFoldKey)
+ return (
+ <Group key={key} rows={cs} level="main" name={name} foldKey={mainFoldKey} fold={Boolean(folded[mainFoldKey])} onToggleFold={toggleFold} onFoldInactive={inactiveSubKeys.length?()=>foldMany(inactiveSubKeys):undefined} icon={cs[0].directory?<Folder/>:<MessagesSquare/>} add={()=>fresh(undefined,cs[0].directory,{tag:{main:cs[0].topic}})}>
+ {path&&!arch&&<ProjectNav path={path}/>}
+ {subEntries.map(({subKey,xs,sub,branch,subFoldKey})=>{
   if(!sub)return rows(xs)
-  return <Group level="sub" key={key} rows={xs} name={sub}
+  return <Group level="sub" key={subKey} rows={xs} name={sub}
+    foldKey={subFoldKey} fold={Boolean(folded[subFoldKey])} onToggleFold={toggleFold}
     branchRows={cs.filter(x=>topics(app,x).branch===branch)}
-    icon={xs.some(x=>topics(app,x).linked)?<Waypoints/>:<GitBranch/>} add={()=>create(xs)}>{rows(xs)}</Group>
+    icon={xs.some(x=>topics(app,x).linked)?<Waypoints/>:<GitBranch/>} add={()=>create(xs)}>{renderSubRows(xs)}</Group>
  })}
  </Group>)})}
  {!all.length&&<Empty>暂无{arch?'归档':''}对话</Empty>}
@@ -229,6 +413,17 @@ function Side(){
 export function Chat(){
  const app=useApp(),{current:c,sidebar,mobile,seed}=app,[running,R]=useState('')
  const {data:summaries=[]}=useGet('task-space/summaries',app.pulse)
+ const chatsSig=(app.chats||[]).map((x:any)=>x.chatId+':'+x.status).join(',')
+ const [peerBindings,setPeerBindings]=useState<Record<string,any>>({})
+ useEffect(()=>{
+  let live=true
+  api('cli/worktrees/peer-bindings').then(res=>{
+   if(!live)return
+   const next=res?.bindings&&typeof res.bindings==='object'?res.bindings:undefined
+   setPeerBindings(prev=>next??(Object.keys(prev).length?{}:prev))
+  }).catch(()=>{})
+  return ()=>{live=false}
+ },[app.pulse,chatsSig])
  useEffect(()=>{
   for(const chat of app.chats||[])syncDirGit(chat.directory,app.work?.[chat.chatId])
  },[app.chats,app.work])
@@ -236,7 +431,7 @@ export function Chat(){
    await api('chats/'+chat.chatId,{expectedRevision:chat.revision,topic:patch.main||null,subtopic:patch.sub||null},'PATCH')
    await app.refresh()
  }
-  return <ctx.Provider value={{...app,summaries,tag,running,R}}>{(sidebar||mobile)&&<Side/>}<div className="chatHost" hidden={!!app.project}><Conversation key={c?.chatId||JSON.stringify(seed)}/></div>{app.project&&<TaskSpace key={app.project} project={app.project}/>}</ctx.Provider>
+  return <ctx.Provider value={{...app,summaries,peerBindings,tag,running,R}}>{(sidebar||mobile)&&<Side/>}<div className="chatHost" hidden={!!app.project}><Conversation key={c?.chatId||JSON.stringify(seed)}/></div>{app.project&&<TaskSpace key={app.project} project={app.project}/>}</ctx.Provider>
 }
 function Conversation() {
   const app = useApp(),
