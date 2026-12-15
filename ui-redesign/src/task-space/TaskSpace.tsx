@@ -1442,7 +1442,7 @@ export function TaskSpace({project}:{project:string}){
    <span className="grow headSpacer"/>
    {data&&<button type="button" className="border headActionBtn" onClick={()=>setModal({kind:'charter'})}><BookOpen/><span>项目资料与红线</span></button>}
    {data&&<button type="button" className="border headActionBtn" onClick={()=>setModal({kind:'pool'})}><UsersRound/><span>智能体池与总管</span></button>}
-   {managerTarget&&<button type="button" className="managerJump" onClick={()=>app.go('chats/'+managerTarget.chatId)}><MessagesSquare/><span>打开 Manager 对话</span>{managerTarget.pulse&&<small className={managerTarget.pulse.runState}>{pulseLabel[managerTarget.pulse.runState as keyof typeof pulseLabel]}</small>}</button>}
+   {managerTarget&&<button type="button" className="managerJump" aria-label="打开 Manager 对话" onClick={()=>app.go('chats/'+managerTarget.chatId)}><MessagesSquare/><span>打开 Manager 对话</span>{managerTarget.pulse&&<small className={managerTarget.pulse.runState}>{pulseLabel[managerTarget.pulse.runState as keyof typeof pulseLabel]}</small>}</button>}
    {data&&<button type="button" className="primary headPrimaryBtn" onClick={()=>setModal({kind:'new'})}><Plus/><span>新需求</span></button>}
   </header>
 

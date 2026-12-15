@@ -352,6 +352,7 @@ describe('DEMAND-SPACE-V2 Home, Decision Band, Kanban, Workspace & Modals', () =
     expect(container.querySelector('button[aria-label*="班底"]')).toBeNull();
     expect(container.querySelector('[role="progressbar"]')).toBeNull();
     expect(container.querySelector('.focusBand')).toBeNull();
+    expect(container.querySelector('.managerJump')?.getAttribute('aria-label')).toBe('打开 Manager 对话');
     const text = container.textContent ?? '';
     expect(text).not.toContain('并行推进');
     expect(text).not.toContain('问题与备忘池');
@@ -896,12 +897,14 @@ describe('DEMAND-SPACE-V2 Studio ephemeral role hygiene, rolePresets & static/co
       expect(container.querySelector('.ephemeralToggleBtn')).toBeNull();
       expect(notices).toEqual([]);
 
-      // Ephemeral role hidden by default, revealed by toggle, promoted on click
+      // Ephemeral role hidden by default, revealed by toggle, preserved across route remount without duplicate fetch, promoted on click
       const posts: any[] = [];
+      let ephemeralFetchCount = 0;
       vi.stubGlobal(
         'fetch',
         vi.fn().mockImplementation(async (url: string, init?: RequestInit) => {
           if (String(url).includes('/api/task-space/ephemeral-roles')) {
+            ephemeralFetchCount += 1;
             return {
               ok: true,
               json: async () => ({
@@ -919,29 +922,69 @@ describe('DEMAND-SPACE-V2 Studio ephemeral role hygiene, rolePresets & static/co
           return { ok: true, json: async () => ({ data: { models: [] } }) };
         })
       );
-      const app = makeApp({ pulse: 2 });
+      const app = makeApp({ pulse: 2, key: '' });
       flushSync(() => {
         root.render(
           <ctx.Provider value={app}>
-            <Studio />
+            <Studio key="roles" />
           </ctx.Provider>
         );
       });
       await tick();
+      expect(ephemeralFetchCount).toBe(1);
 
       const shelf = container.querySelector('.shelf')!;
       expect(shelf.textContent).not.toContain('临时性能专家');
       const toggle = shelf.querySelector<HTMLButtonElement>('.ephemeralToggleBtn')!;
       expect(toggle.textContent).toContain('显示临时补位角色 (1)');
+      expect(toggle.getAttribute('aria-pressed')).toBe('false');
       click(toggle);
       expect(shelf.textContent).toContain('临时性能专家');
-      expect(shelf.textContent).toContain('临时补位');
+      expect(shelf.textContent).toContain('临时补位 · 需求 B');
+      // UX-E2-P3-02: left shelf row omits duplicate inline .ephemeralChip badge (subtitle + header chip remain)
+      expect(shelf.querySelector('.shelfItem .ephemeralChip')).toBeNull();
 
-      const promoteBtn = shelf.querySelector<HTMLButtonElement>('.promoteRoleBtn')!;
+      // R2-02: Simulate `<Studio key={path} />` remount navigating to `/roles/role-eph` (synchronous frame-0 check, 0 extra GET)
+      flushSync(() => {
+        root.render(
+          <ctx.Provider value={makeApp({ pulse: 2, key: 'role-eph', refresh: app.refresh })}>
+            <Studio key="roles/role-eph" />
+          </ctx.Provider>
+        );
+      });
+      const remountedHeading = container.querySelector('.heading')!;
+      expect(remountedHeading.querySelector('.ephemeralChip')?.textContent).toBe('临时补位');
+      expect(remountedHeading.textContent).toContain('转为常驻智能体');
+      expect(remountedHeading.querySelector('small')?.textContent).not.toBe('就绪');
+      const remountedToggle = container.querySelector<HTMLButtonElement>('.ephemeralToggleBtn')!;
+      expect(remountedToggle.getAttribute('aria-pressed')).toBe('true');
+      expect(container.querySelector('.shelfList')?.textContent).toContain('临时性能专家');
+      expect(ephemeralFetchCount).toBe(1);
+
+      // Toggle still collapses and re-expands while viewing the selected ephemeral role
+      click(remountedToggle);
+      expect(remountedToggle.getAttribute('aria-pressed')).toBe('false');
+      expect(container.querySelector('.shelfList')?.textContent).not.toContain('临时性能专家');
+      click(remountedToggle);
+      expect(remountedToggle.getAttribute('aria-pressed')).toBe('true');
+      expect(container.querySelector('.shelfList')?.textContent).toContain('临时性能专家');
+
+      const promoteBtn = container.querySelector<HTMLButtonElement>('.shelf .promoteRoleBtn')!;
       click(promoteBtn);
       await tick();
       expect(posts[0]).toEqual({ roleId: 'role-eph', project: '/repo/sidera' });
       expect(app.refresh).toHaveBeenCalled();
+      expect(container.querySelector('.ephemeralToggleBtn')).toBeNull();
+      // Remount after promote keeps module cache synchronized (0 stale ephemeral toggle)
+      flushSync(() => {
+        root.render(
+          <ctx.Provider value={makeApp({ pulse: 2, key: 'role-eph', refresh: app.refresh })}>
+            <Studio key="roles/role-eph-post-promote" />
+          </ctx.Provider>
+        );
+      });
+      expect(container.querySelector('.ephemeralToggleBtn')).toBeNull();
+      expect(container.querySelector('.heading .ephemeralChip')).toBeNull();
     } finally {
       window.removeEventListener('notice', onNotice);
     }
@@ -973,7 +1016,7 @@ describe('DEMAND-SPACE-V2 Studio ephemeral role hygiene, rolePresets & static/co
       }
     }
 
-    // Verify space.css cascade: base rules exist, mobile min-height >= 36px, prefers-reduced-motion last
+    // Verify space.css cascade: .ephemeralChip after .chip, R2 mobile rules, and prefers-reduced-motion last
     const cssText = readFileSync(join(dir, 'space.css'), 'utf8');
     const ast = parse(cssText);
     const lastNode = ast.nodes.filter((n) => n.type !== 'comment').at(-1);
@@ -981,6 +1024,47 @@ describe('DEMAND-SPACE-V2 Studio ephemeral role hygiene, rolePresets & static/co
     expect((lastNode as AtRule).name).toBe('media');
     expect((lastNode as AtRule).params.replace(/\s+/g, '')).toBe('(prefers-reduced-motion:reduce)');
     expect(cssText).toContain('min-height:36px');
+
+    let chipOffset = -1;
+    let ephemeralChipOffset = -1;
+    let focusTitleBaseFlex = '';
+    let focusTitleMobileFlex = '';
+    let focusTitleCutMobileWhiteSpace = '';
+    let nextStepMobileFlex = '';
+    let spaceHeadTabletPadding = '';
+    let backBtnTabletMarginLeft = '';
+    ast.walkRules((rule) => {
+      const parent = rule.parent?.type === 'atrule' ? `${rule.parent.name}${rule.parent.params}`.replace(/\s/g, '') : '';
+      const offset = rule.source?.start?.offset ?? -1;
+      if (parent === '' && rule.selectors.includes('.chip')) chipOffset = Math.max(chipOffset, offset);
+      if (parent === '' && rule.selectors.includes('.ephemeralChip')) ephemeralChipOffset = Math.max(ephemeralChipOffset, offset);
+      if (parent === '' && rule.selectors.includes('.focusTitleBtn')) {
+        rule.walkDecls('flex', (d) => { focusTitleBaseFlex = d.value.trim(); });
+      }
+      if (parent === 'media(max-width:600px)' && rule.selectors.includes('.focusTitleBtn')) {
+        rule.walkDecls('flex', (d) => { focusTitleMobileFlex = d.value.trim(); });
+      }
+      if (parent === 'media(max-width:600px)' && rule.selectors.includes('.focusTitleBtn>.cut')) {
+        rule.walkDecls('white-space', (d) => { focusTitleCutMobileWhiteSpace = d.value.trim(); });
+      }
+      if (parent === 'media(max-width:600px)' && rule.selectors.includes('.nextStepValue')) {
+        rule.walkDecls('flex', (d) => { nextStepMobileFlex = d.value.trim(); });
+      }
+      if (parent === 'media(max-width:820px)' && rule.selectors.includes('.spaceHead')) {
+        rule.walkDecls('padding', (d) => { spaceHeadTabletPadding = d.value.trim(); });
+      }
+      if (parent === 'media(max-width:820px)' && rule.selectors.includes('.spaceHead>button[aria-label="返回对话"]')) {
+        rule.walkDecls('margin-left', (d) => { backBtnTabletMarginLeft = d.value.trim(); });
+      }
+    });
+    expect(chipOffset).toBeGreaterThanOrEqual(0);
+    expect(ephemeralChipOffset).toBeGreaterThan(chipOffset);
+    expect(focusTitleBaseFlex).toContain('200px');
+    expect(focusTitleMobileFlex).toContain('100%');
+    expect(focusTitleCutMobileWhiteSpace).toBe('normal');
+    expect(nextStepMobileFlex).toBe('1 1 180px');
+    expect(spaceHeadTabletPadding).toBe('8px 12px');
+    expect(backBtnTabletMarginLeft).toBe('38px');
 
     // Verify WCAG AA >= 4.5:1 for light & dark semantic token pairs defined in space.css
     const lightPaper = '#fdfcfb';
