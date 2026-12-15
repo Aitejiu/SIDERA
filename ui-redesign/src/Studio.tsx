@@ -8,6 +8,7 @@ import { Rich } from './Stream';
 import { Runtime, Connections } from './Systems';
 import { SkillUpdateReceipts, SkillUpdatesBand, useSkillUpdates } from './SkillUpdates';
 import { ROLE_PRESETS, type RolePreset } from './rolePresets';
+import { fetchEphemeralRoles, type EphemeralRoleRecord } from './task-space/shared';
 import { stringify } from 'yaml';
 export function Head({
   title,
@@ -65,13 +66,71 @@ export function Studio(){
  if(app.section==='connections')return <Connections/>
  return <Library skill={app.section==='skills'}/>
 }
+// Persists across `<Studio key={path} />` remounts while invalidating when `fetch` (e.g. test stubs) or role/pulse stamp changes.
+let ephemeralCache:{
+ fetchRef:typeof globalThis.fetch
+ stamp:string
+ items:readonly EphemeralRoleRecord[]
+ showEphemeral:boolean
+}|null=null
+
 function Library({skill}){
- const {roles,res,configs,key,section,go,pop,refresh,fresh,rt,seed}=useApp()
+ const {roles,res,configs,key,section,go,pop,refresh,fresh,rt,seed,pulse}=useApp()
  const title=skill?'技能':'智能体',pk=skill?'resourceId':'roleId'
  const items=skill?res.filter(x=>x.kind==='skill'):roles
- const item=by(items,pk,key)||items.find(active)
+ const currentFetch=globalThis.fetch
+ const stamp=skill?'':`${pulse ?? ''}:${roles.map((r:any)=>`${r.roleId}:${r.revision ?? ''}`).join(',')}`
+ const sameFetch=Boolean(ephemeralCache&&ephemeralCache.fetchRef===currentFetch)
+ const cacheHit=Boolean(!skill&&sameFetch&&ephemeralCache&&ephemeralCache.stamp===stamp)
+ const [ephemeralItems,setEphemeralItems]=useState<readonly EphemeralRoleRecord[]>(()=>cacheHit&&ephemeralCache?ephemeralCache.items:[])
+ const [showEphemeral,setShowEphemeral]=useState(()=>Boolean(!skill&&sameFetch&&ephemeralCache?.showEphemeral))
+ const [toggleOverride,setToggleOverride]=useState<boolean|null>(null)
+ useEffect(()=>{
+  setToggleOverride(null)
+ },[key,skill])
+ useEffect(()=>{
+  if(skill){setEphemeralItems([]);return}
+  if(!sameFetch){setShowEphemeral(false);setToggleOverride(null)}
+  if(cacheHit&&ephemeralCache){setEphemeralItems(ephemeralCache.items);return}
+  let live=true
+  fetchEphemeralRoles().then(list=>{
+   if(!live||globalThis.fetch!==currentFetch)return
+   const prevShow=ephemeralCache?.fetchRef===currentFetch?ephemeralCache.showEphemeral:false
+   ephemeralCache={fetchRef:currentFetch,stamp,items:list,showEphemeral:prevShow}
+   setEphemeralItems(list)
+  })
+  return()=>{live=false}
+ },[skill,stamp,currentFetch,sameFetch,cacheHit])
+ const ephemeralMap=new Map(ephemeralItems.map(e=>[e.roleId,e]))
+ const isEphemeral=(x:any)=>!skill&&ephemeralMap.has(x.roleId)
+ const ephemeralCount=skill?0:roles.filter(r=>ephemeralMap.has(r.roleId)).length
+ const selectedIsEphemeral=Boolean(!skill&&key&&ephemeralMap.has(key))
+ const effectiveShowEphemeral=toggleOverride!==null?toggleOverride:(showEphemeral||selectedIsEphemeral)
+ const toggleShowEphemeral=()=>{
+  const next=!effectiveShowEphemeral
+  setShowEphemeral(next)
+  setToggleOverride(next)
+  if(ephemeralCache&&ephemeralCache.fetchRef===currentFetch){
+   ephemeralCache={...ephemeralCache,showEphemeral:next}
+  }
+ }
+ const visiblePool=skill||effectiveShowEphemeral?items:items.filter(x=>!isEphemeral(x))
+ const item=by(items,pk,key)||visiblePool.find(active)
+ const itemEphemeral=item&&isEphemeral(item)?ephemeralMap.get(item.roleId):undefined
  const [tab,T]=useState(+!!item?.archived),[q,Q]=useState(''),[selected,S]=useState<any[]>([])
- const visible=items.filter(x=>+x.archived===tab&&matches(q,x.name,x.description,x.configuration?.sources))
+ const visible=visiblePool.filter(x=>+x.archived===tab&&matches(q,x.name,x.description,x.configuration?.sources))
+ const promoteEphemeral=async(role:any)=>{
+  const info=ephemeralMap.get(role.roleId)
+  await api('task-space/agent-pool/promote-role',{roleId:role.roleId,...(info?.projectKey?{project:info.projectKey}:{})})
+  const baseItems=ephemeralCache?.fetchRef===currentFetch?ephemeralCache.items:ephemeralItems
+  const next=baseItems.filter(e=>e.roleId!==role.roleId)
+  if(globalThis.fetch===currentFetch){
+   ephemeralCache={fetchRef:currentFetch,stamp,items:next,showEphemeral:ephemeralCache?.fetchRef===currentFetch?ephemeralCache.showEphemeral:effectiveShowEphemeral}
+  }
+  setEphemeralItems(next)
+  await refresh()
+  notice(`已将「${role.name}」转为常驻智能体`)
+ }
  const edit=(copy?)=>pop(skill?<NewSkill/>:<Editor copy={copy}/>)
  const assign=xs=>pop(<Assign xs={xs}/>)
  const archive=async(item)=>{
@@ -88,7 +147,8 @@ function Library({skill}){
  <Icon i={Plus} label={'新建'+title} doIt={()=>edit()}/></>}>
  {skill&&skillUpdates.batch&&<div className="shelfBatch">{skillUpdates.batch}</div>}
  <SearchBox q={q} set={Q} hint={'搜索'+title}/>
- <Tabs items={[(skill?'当前':'使用中')+' '+items.filter(active).length,'已归档 '+items.filter(x=>x.archived).length]} value={tab} on={v=>{T(v);S([])}}/>
+ <Tabs items={[(skill?'当前':'使用中')+' '+visiblePool.filter(active).length,'已归档 '+visiblePool.filter(x=>x.archived).length]} value={tab} on={v=>{T(v);S([])}}/>
+ {!skill&&ephemeralCount>0&&<button type="button" className="ephemeralToggleBtn" aria-pressed={effectiveShowEphemeral} onClick={toggleShowEphemeral}>显示临时补位角色 ({ephemeralCount})</button>}
  <div className="scroll grow shelfList">
  {visible.map(x=>{
   const cfg=by(configs,'runtimeConfigId',x.runtimeConfigId),r=by(rt,'runtimeId',cfg?.runtimeId)
@@ -114,16 +174,18 @@ function Library({skill}){
   return <div className="line shelfItem" key={x[pk]} {...menu}>
   {skill&&!tab&&<input type="checkbox" aria-label={'选择 '+x.name} checked={selected.includes(x)} onChange={()=>S(toggle(selected,x))}/>}
   <button className="grow" aria-pressed={x===item} onClick={()=>go(section+'/'+x[pk])}>
-  {skill?<Blocks/>:<Avatar role={x}/>}<span className="grow cut"><b>{x.name}</b><small className="cut">{skill?(x.configuration?.sources?.join(' · ')||'本地创建')+' · '+(x.package?.files.length||0)+' 个文件':(r?.brand.name||'未关联')+' · '+(x.model?.modelId||cfg?.model?.modelId||'默认模型')}</small></span>
+  {skill?<Blocks/>:<Avatar role={x}/>}<span className="grow cut"><b>{x.name}</b><small className="cut">{isEphemeral(x)?'临时补位 · '+(ephemeralMap.get(x.roleId)?.demandTitle||ephemeralMap.get(x.roleId)?.demandId):skill?(x.configuration?.sources?.join(' · ')||'本地创建')+' · '+(x.package?.files.length||0)+' 个文件':(r?.brand.name||'未关联')+' · '+(x.model?.modelId||cfg?.model?.modelId||'默认模型')}</small></span>
   {skill&&skillStatus&&<span className="brandUpdate">{skillStatus}</span>}
-  {!skill&&<i className={'health '+(x.runnable?'ready':'')} title={x.runnable?'就绪':'待配置'}/>}</button>
+  {!skill&&!isEphemeral(x)&&<i className={'health '+(x.runnable?'ready':'')} title={x.runnable?'就绪':'待配置'}/>}</button>
+  {isEphemeral(x)&&<button type="button" className="border compactBtn promoteRoleBtn" onClick={()=>run(()=>promoteEphemeral(x))}>转为常驻</button>}
   </div>
  })}
  {!visible.length&&<Empty>暂无匹配的{title}</Empty>}</div>
  {!!selected.length&&<button className="primary" onClick={()=>assign(selected)}><UsersRound/>批量分配 · {selected.length}</button>}
  </Shelf>
  <main className="studio scroll">
- {item?<><Head title={<span className="line wrap">{skill?<Blocks/>:<Avatar role={item}/>} {item.name}{!skill&&item.studioAuthority&&<small className="chip subtopicChip"><ShieldCheck style={{width:13,height:13}}/>总管权限</small>}</span>} sub={item.archived?'已归档':skill?(item.configuration?.sources?.join(' · ')||'本地创建')+' · '+next.length+' 个智能体使用':item.runnable?'就绪':'待配置'}>
+ {item?<><Head title={<span className="line wrap">{skill?<Blocks/>:<Avatar role={item}/>} {item.name}{!skill&&item.studioAuthority&&<small className="chip subtopicChip"><ShieldCheck style={{width:13,height:13}}/>总管权限</small>}{itemEphemeral&&<small className="chip ephemeralChip">临时补位</small>}</span>} sub={itemEphemeral?`临时补位 · 所属需求：${itemEphemeral.demandTitle||itemEphemeral.demandId}${item.archived?'（已归档）':''}`:item.archived?'已归档':skill?(item.configuration?.sources?.join(' · ')||'本地创建')+' · '+next.length+' 个智能体使用':item.runnable?'就绪':'待配置'}>
+ {itemEphemeral&&<button type="button" className="border promoteRoleBtn" onClick={()=>run(()=>promoteEphemeral(item))}>转为常驻智能体</button>}
  {skill&&<button type="button" className="border" onClick={openScanSkills}><Scan/>从本机导入</button>}
  {skill&&skillUpdates.button}
  {skill&&skillUpdates.batch}

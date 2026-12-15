@@ -1,19 +1,19 @@
-import {useEffect,useState,useRef} from 'react'
-import {ArrowLeft,PanelLeft,PanelRight,Columns3,List,Plus,Activity,Share2,GitBranch,Send,Pencil,NotebookPen,UserRound,CheckCircle2,Circle,CircleDashed,Inbox,ShieldAlert,MessagesSquare,Tag,GitCommitHorizontal,UsersRound,FileText,Link2,Compass,Flag,StickyNote,Trash2,Lock,ChevronDown,ChevronUp,ChevronRight,FlaskConical,RotateCcw,SlidersHorizontal,Waypoints} from 'lucide-react'
-import {api,Avatar,base,id,Icon,Modal,ModalFoot,Pick,Field,by,useApp,useGet,saved,notice,Empty,Tabs,date,run,askConfirm} from '../core'
+import {useEffect,useLayoutEffect,useMemo,useRef,useState} from 'react'
+import {Activity,Archive,ArrowLeft,ArrowRightLeft,BookOpen,ChevronDown,ChevronUp,Columns3,Compass,Eye,FileText,Flag,FlaskConical,GitBranch,GitCommitHorizontal,Inbox,Link2,List,Lock,MessagesSquare,PanelLeft,Pencil,Plus,RotateCcw,Send,Share2,ShieldAlert,SlidersHorizontal,Tag,Trash2,UserPlus,UserRound,UsersRound} from 'lucide-react'
+import {api,askConfirm,Avatar,base,by,date,Empty,Field,Icon,id,matches,Modal,ModalFoot,notice,permissions,Pick,run,saved,SearchBox,Tabs,useApp,useGet} from '../core'
 import {Rich} from '../Stream'
 import {Packets} from './Sharing'
-import {Action,autonomyModes,autonomyModeOptions,buildWorkstreamTracks,DEFAULT_AUTONOMY_MODE,fetchBranchPeers,recallPeerSessions,roleOptions,chatOptions,options,rootOf,boardPath,categories,states,branchPolicies,reviewPolicies,rosterSlots,pulseLabel,milestoneStatuses,EMPTY_OVERVIEW,lifecycleLaneOf,needsMeLaneBadge,extractBlackboardSummary,resolveProjectProgress,mergeBranchPanorama} from './shared'
-import {FocusTask,taskActions,Details,TaskEditor,ChatLink,tasksPath,endpoint} from './Details'
-import {contextMenu,RowMenu,copyText} from '../ContextMenu'
+import {Action,type AgentRecruitingPolicy,agentRecruitingPolicies,autonomyModeOptions,autonomyModes,boardPath,branchPolicies,categories,chatOptions,DEFAULT_AUTONOMY_MODE,type DemandNextStepOwner,demandNextStepOwners,type DemandParticipantSessionView,type DemandParticipantView,demandStatuses,EMPTY_OVERVIEW,fetchBranchPeers,formatRelativeTime,milestoneStatuses,needsMeLaneBadge,normalizeBoardDemands,type NormalizedDemand,options,participantStateLabels,poolRoleOptions,pulseLabel,recallPeerSessions,resolveAgentPool,type ResolvedAgentPool,reviewPolicies,rootOf} from './shared'
+import {ChatLink,Details,endpoint,FocusTask,taskActions,TaskEditor,tasksPath} from './Details'
+import {contextMenu,copyText,RowMenu} from '../ContextMenu'
 
-export function ProjectNav({path}){
- const app=useApp(),s=by(app.summaries,'projectKey',path)||{}
- return <button className="projectNav" aria-pressed={path===app.project} title={path} onClick={()=>{app.openProject(path);app.mob(false)}}>
+export function ProjectNav({path}:{path:string}){
+ const app=useApp(),s=by(app.summaries||[],'projectKey',path)||{}
+ return <button type="button" className="projectNav" aria-pressed={path===app.project} title={path} onClick={()=>{app.openProject(path);app.mob(false)}}>
  <Columns3/><span className="grow">任务空间</span>
  {s?.needsMe>0&&<small className="attn">{s.needsMe} 待处理</small>}
  {s?.inProgress>0&&<small title="推进中"><Activity/>{s.inProgress}</small>}
- {s?.total>0?<small title="总任务">{s.total}</small>:s?.hasBlackboard?<NotebookPen/>:null}
+ {s?.total>0&&<small title="总任务">{s.total}</small>}
  </button>
 }
 
@@ -34,6 +34,7 @@ const cleanNotePayload=(n:any)=>({
  resolved:Boolean(n.resolved),
  ...(n.createdAt?{createdAt:n.createdAt}:{})
 })
+const permLabel=(mode?:string|null)=>mode?(permissions[mode as keyof typeof permissions]||mode):'跟随运行时'
 
 function resolveManagerChat(app:any,data:any){
  const space=data?.space
@@ -48,495 +49,18 @@ function resolveManagerChat(app:any,data:any){
  return null
 }
 
-function ProjectTools({data,onLiftGlobalIsolation,onOpenCharter}:any){
- const {space:s}=data,app=useApp()
- const [toolTab,setToolTab]=useState(0)
- const [squadDraft,setSquadDraft]=useState<any>()
- const [convDraft,setConvDraft]=useState<any>()
- const [boardDraft,setBoardDraft]=useState<any>()
- const [line,L]=useState('')
- const project=s.projectKey
- const manager=by(app.roles,'roleId',s.managerRoleId)
- const managerTarget=resolveManagerChat(app,data)
- const conv=s.conventions||{branchPolicy:'verify_then_merge',baseBranch:'',branchPrefix:'feat/',docPaths:[],protectedPaths:[],verificationCommands:[],reviewPolicy:'none'}
- const roster=s.roster||{executorRoleId:null,designerRoleId:null,reviewerRoleId:null,verifierRoleId:null}
- const resolvedRoster=data.resolvedRoster||{}
- const detectedDocs:readonly string[]=data.detectedDocPaths||[]
- const projectChats=chatOptions((app.chats||[]).filter((c:any)=>c.status!=='archived'&&rootOf(app,c)===project))
-
- const openSquadEdit=()=>setSquadDraft({
-  managerRoleId:s.managerRoleId||null,
-  managerChatId:s.managerChatId||null,
-  executorRoleId:roster.executorRoleId||null,
-  designerRoleId:roster.designerRoleId||null,
-  reviewerRoleId:roster.reviewerRoleId||null,
-  verifierRoleId:roster.verifierRoleId||null,
-  revision:s.revision
- })
-
- const openConvEdit=()=>setConvDraft({
-  branchPolicy:conv.branchPolicy||'verify_then_merge',
-  baseBranch:conv.baseBranch||'',
-  branchPrefix:conv.branchPrefix??'feat/',
-  docsText:toLines(conv.docPaths),
-  protectedText:toLines(conv.protectedPaths),
-  verifyText:toLines(conv.verificationCommands),
-  reviewPolicy:conv.reviewPolicy||'none',
-  revision:s.revision
- })
-
- const toggleDetectedDoc=(doc:string)=>{
-  if(!convDraft)return
-  const current=fromLines(convDraft.docsText)
-  const next=current.includes(doc)?current.filter(x=>x!==doc):[...current,doc]
-  setConvDraft({...convDraft,docsText:toLines(next)})
- }
-
- async function saveSquad(){
-  await api('task-space/board',{
-   project,
-   expectedRevision:squadDraft.revision,
-   managerRoleId:squadDraft.managerRoleId||null,
-   managerChatId:squadDraft.managerChatId||null,
-   roster:{
-    executorRoleId:squadDraft.executorRoleId||null,
-    designerRoleId:squadDraft.designerRoleId||null,
-    reviewerRoleId:squadDraft.reviewerRoleId||null,
-    verifierRoleId:squadDraft.verifierRoleId||null
-   }
-  },'PATCH')
-  setSquadDraft(null);notice('项目班底已保存')
- }
-
- async function saveConventions(){
-  await api('task-space/board',{
-   project,
-   expectedRevision:convDraft.revision,
-   conventions:{
-    branchPolicy:convDraft.branchPolicy,
-    baseBranch:convDraft.baseBranch.trim(),
-    branchPrefix:convDraft.branchPrefix.trim(),
-    docPaths:fromLines(convDraft.docsText),
-    protectedPaths:fromLines(convDraft.protectedText),
-    verificationCommands:fromLines(convDraft.verifyText),
-    reviewPolicy:convDraft.reviewPolicy
-   }
-  },'PATCH')
-  setConvDraft(null);notice('项目约定已保存')
- }
-
- async function saveBlackboard(){
-  await api('task-space/board',{
-   project,
-   expectedRevision:boardDraft.revision,
-   blackboardMarkdown:boardDraft.text
-  },'PATCH')
-  setBoardDraft(null);notice('共享黑板已保存')
- }
-
- async function submit(dispatchToManager){
-  await api(tasksPath,{project,operationId:id(),title:line.trim().slice(0,160),goalSummary:line.trim(),dispatchToManager})
-  L('');notice(dispatchToManager?'已派给 Manager':'已加入待规划')
- }
-
- const activeDocsList=convDraft?fromLines(convDraft.docsText):conv.docPaths||[]
-
- return <div className="toolsBody stack">
- <Tabs value={toolTab} on={setToolTab} items={['派活与班底','约定与黑板']}/>
- {toolTab===0?<>
-  <div className="line"><b className="grow">默认 Manager</b>{!squadDraft&&<Icon label="配置班底与 Manager" i={Pencil} doIt={openSquadEdit}/>}</div>
-  {squadDraft?<>
-   <label>项目总管 (Manager)<Pick label="项目总管 (Manager)" options={[{id:null,label:'暂不指定'},...roleOptions(app)]} value={squadDraft.managerRoleId} on={managerRoleId=>setSquadDraft({...squadDraft,managerRoleId})}/></label>
-   <label>关联 Manager 主对话<Pick label="关联 Manager 主对话" options={[{id:null,label:'自动匹配 / 暂不绑定'},...projectChats]} value={squadDraft.managerChatId} on={managerChatId=>setSquadDraft({...squadDraft,managerChatId})}/></label>
-   <hr/>
-   <div className="line"><UsersRound/><b>项目协作班底</b></div>
-   {rosterSlots.map(([roleKey,,slotLabel])=><label key={roleKey}>{slotLabel}<Pick label={slotLabel} options={[{id:null,label:'暂不指定'},...roleOptions(app)]} value={squadDraft[roleKey]} on={v=>setSquadDraft({...squadDraft,[roleKey]:v})}/></label>)}
-   <div className="line"><button onClick={()=>setSquadDraft(null)}>取消</button><span className="grow"/><Action className="primary" submit={saveSquad}>保存班底</Action></div>
-  </>:<>
-   <button className="manager" onClick={openSquadEdit}><UserRound/>{manager?.name||'指定项目 Manager'}</button>
-   {managerTarget&&<button className="managerJumpInline" onClick={()=>app.go('chats/'+managerTarget.chatId)}><MessagesSquare/><span className="grow">打开 Manager 主控对话</span>{managerTarget.pulse&&<small className={managerTarget.pulse.runState}>{pulseLabel[managerTarget.pulse.runState]}</small>}</button>}
-   <Field label="" multi rows={3} placeholder="一句话描述任务…" value={line} on={L}/>
-   <div className="line wrap"><Action disabled={!line.trim()} submit={()=>submit(false)}><Plus/>待规划</Action><span className="grow"/>
-   <Action className="primary" disabled={!line.trim()||!manager||manager.archived} submit={()=>submit(true)}><Send/>派活</Action></div>
-   <hr/>
-   <div className="line"><UsersRound/><b className="grow">项目协作班底</b><button className="linkBtn" onClick={openSquadEdit}>调整</button></div>
-   <div className="rosterList">
-    {rosterSlots.map(([roleKey,slotKey,slotLabel])=>{
-     const resolved=resolvedRoster[slotKey]
-     const fallbackRole=roster[roleKey]?by(app.roles,'roleId',roster[roleKey]):null
-     const display=resolved||fallbackRole
-     return <div className="rosterRow line" key={roleKey}>
-      <small className="rosterLabel">{slotLabel}</small>
-      <span className="grow cut">{display?display.name:<small>未指定</small>}</span>
-      {display?.permissionMode==='plan'&&<small className="chip">只读</small>}
-      {display?.archived&&<small className="chip verifyFailed">已归档</small>}
-     </div>
-    })}
-   </div>
-  </>}
- </>:<>
-  <div className="line"><ShieldAlert/><b className="grow">项目协作约定</b>{!convDraft&&<Icon label="编辑项目约定" i={Pencil} doIt={openConvEdit}/>}</div>
-  {convDraft?<div className="stack">
-   <label>分支隔离策略<Pick label="分支隔离策略" options={options(branchPolicies)} value={convDraft.branchPolicy} on={branchPolicy=>setConvDraft({...convDraft,branchPolicy})}/></label>
-   <div className="twocol">
-    <Field label="基准分支" placeholder="如 main" value={convDraft.baseBranch} on={baseBranch=>setConvDraft({...convDraft,baseBranch})}/>
-    <Field label="分支前缀" placeholder="如 feat/" value={convDraft.branchPrefix} on={branchPrefix=>setConvDraft({...convDraft,branchPrefix})}/>
-   </div>
-   {detectedDocs.length>0&&<div className="docCapsules">
-    <small>仓库规范文档锚点（点击勾选）</small>
-    <div className="line wrap">{detectedDocs.map(doc=><button type="button" key={doc} className="docPill" aria-pressed={activeDocsList.includes(doc)} onClick={()=>toggleDetectedDoc(doc)}><FileText/>{doc}</button>)}</div>
-   </div>}
-   <Field label="规范文档路径（每行一条）" multi rows={3} placeholder="ARCHITECTURE.md&#10;AGENTS.md" value={convDraft.docsText} on={docsText=>setConvDraft({...convDraft,docsText})}/>
-   <Field label="受保护零改动路径（每行一条）" multi rows={3} placeholder="packages/**&#10;package*.json" value={convDraft.protectedText} on={protectedText=>setConvDraft({...convDraft,protectedText})}/>
-   <Field label="必跑验收门禁命令（每行一条）" multi rows={3} placeholder="npm run build&#10;npm run typecheck" value={convDraft.verifyText} on={verifyText=>setConvDraft({...convDraft,verifyText})}/>
-   <label>独立审查策略<Pick label="独立审查策略" options={options(reviewPolicies)} value={convDraft.reviewPolicy} on={reviewPolicy=>setConvDraft({...convDraft,reviewPolicy})}/></label>
-   <div className="line"><button onClick={()=>setConvDraft(null)}>取消</button><span className="grow"/><Action className="primary" submit={saveConventions}>保存约定</Action></div>
-  </div>:<div className="conventionsCard stack">
-   <div className="line wrap">
-    <small className={conv.branchPolicy==='isolated_no_merge'?'chip isolationChip':'chip'}>{branchPolicies[conv.branchPolicy]||conv.branchPolicy}</small>
-    {conv.baseBranch&&<small className="chip">基准 {conv.baseBranch}</small>}
-    {conv.branchPrefix&&<small className="chip">前缀 {conv.branchPrefix}</small>}
-   </div>
-   <small>审查策略：{reviewPolicies[conv.reviewPolicy]||conv.reviewPolicy}</small>
-   {(conv.docPaths?.length>0||detectedDocs.length>0)&&<div className="line wrap">
-    {(conv.docPaths?.length>0?conv.docPaths:detectedDocs).map(doc=><small key={doc} className={conv.docPaths?.includes(doc)?'chip':'chip mutedChip'}><FileText/>{doc}</small>)}
-   </div>}
-   {conv.protectedPaths?.length>0&&<small className="cut" title={conv.protectedPaths.join(', ')}>零改动保护：{conv.protectedPaths.length} 条路径</small>}
-   {conv.verificationCommands?.length>0&&<small className="cut" title={conv.verificationCommands.join(' && ')}>验收门禁：{conv.verificationCommands.length} 条命令</small>}
-   {conv.branchPolicy==='isolated_no_merge'&&onLiftGlobalIsolation&&<Action className="border compactBtn" submit={onLiftGlobalIsolation}>解除全局隔离（下沉至单分支）</Action>}
-   <button className="writeBoard" onClick={openConvEdit}><Pencil/>配置分支隔离、文档与门禁</button>
-   {onOpenCharter&&<button type="button" className="writeBoard" onClick={onOpenCharter}><Compass/>打开项目宪章与演进账</button>}
-  </div>}
-  <hr/>
-  <div className="line"><NotebookPen/><b className="grow">项目共享黑板</b>{!boardDraft&&<Icon label="编辑共享黑板" i={Pencil} doIt={()=>setBoardDraft({text:s.blackboardMarkdown,revision:s.revision})}/>}</div>
-  {boardDraft?<><Field label="Markdown" multi rows={10} value={boardDraft.text} on={text=>setBoardDraft({...boardDraft,text})}/>
-  <div className="line"><button onClick={()=>setBoardDraft(null)}>取消</button><span className="grow"/><Action className="primary" submit={saveBlackboard}>保存黑板</Action></div></>:
-  s.blackboardMarkdown?<Rich text={s.blackboardMarkdown}/>:<button className="writeBoard" onClick={()=>setBoardDraft({text:'',revision:s.revision})}><Pencil/>写下项目共享黑板</button>}
-  <Packets items={data.blackboardShares}/>
- </>}
- </div>
-}
-
-function OverviewDeck({data,openTask}:any){
- const app=useApp(),s=data.space
- const overview=data.projectOverview||s.projectOverview||EMPTY_OVERVIEW
- const progress=resolveProjectProgress(data)
- const branches=mergeBranchPanorama(app,data)
- const [draft,setDraft]=useState<{text:string,revision:number}|null>(null)
- const [expanded,setExpanded]=useState(false)
-
- const ownSummary=(overview.summary||'').trim()
- const fallbackSummary=!ownSummary?extractBlackboardSummary(s.blackboardMarkdown||''):''
- const displaySummary=ownSummary||fallbackSummary
- const isFallback=!ownSummary&&Boolean(fallbackSummary)
- const isLong=ownSummary.length>650||ownSummary.split('\n').length>10
-
- const verifiedOnly=(data.tasks||[]).filter((t:any)=>t.effectiveStatus!=='done'&&t.verificationStatus==='passed').length
- const useMilestones=progress.totalTasks===0&&progress.milestonesTotal>0
- const donePct=useMilestones
-  ?Math.round(progress.milestonesCompleted/progress.milestonesTotal*100)
-  :progress.completionRate
- const verifiedPct=progress.totalTasks>0
-  ?Math.min(100-donePct,Math.round(verifiedOnly/progress.totalTasks*100))
-  :0
-
- async function saveSummary(){
-  if(!draft)return
-  await api('task-space/board',{
-   project:s.projectKey,
-   expectedRevision:draft.revision,
-   projectOverview:{summary:draft.text}
-  },'PATCH')
-  setDraft(null);notice('项目总览已保存')
- }
-
- return <div className="homeDeck stack">
-  <section className="overviewCard stack">
-   <div className="line wrap overviewHead">
-    <span className="overviewKicker line"><Compass/><b>项目全局总览</b></span>
-    {isFallback&&<small className="chip mutedChip">摘自共享黑板</small>}
-    <span className="grow"/>
-    {!draft&&<button type="button" className="border compactBtn" onClick={()=>setDraft({text:ownSummary||fallbackSummary,revision:s.revision})}><Pencil/>编辑项目总览</button>}
-   </div>
-   {draft?<div className="stack">
-    <Field label="项目目标与架构定位（Markdown）" multi rows={5} placeholder="沉淀项目定位、核心架构边界与当前阶段目标…" value={draft.text} on={text=>setDraft({...draft,text})}/>
-    <div className="line"><button type="button" onClick={()=>setDraft(null)}>取消</button><span className="grow"/><Action className="primary" submit={saveSummary}>保存总览</Action></div>
-   </div>:displaySummary?<div className="stack overviewBody">
-    <div className={'overviewProse'+(isLong&&!expanded?' clamped':'')}><Rich text={displaySummary}/></div>
-    {isLong&&<button type="button" className="linkBtn selfStart" onClick={()=>setExpanded(v=>!v)}>{expanded?<><ChevronUp/>收起总览</>:<><ChevronDown/>展开完整总览</>}</button>}
-   </div>:<p className="overviewEmpty">尚未填写项目定位与全局目标，点击「编辑项目总览」沉淀核心上下文。</p>}
-
-   <div className="progressStrip stack">
-    <div className="line wrap progressMeta">
-     <b className="progressHeadline">
-      {progress.totalTasks>0?`已完成 ${progress.completedTasks}/${progress.totalTasks}`:useMilestones?`里程碑已完成 ${progress.milestonesCompleted}/${progress.milestonesTotal}`:'暂无任务'}
-     </b>
-     <small className="progressSub">
-      {progress.totalTasks>0&&`已核验 ${progress.verifiedTasks} 项`}
-      {progress.awaitingSignoffTasks>0&&` · 待你确认 ${progress.awaitingSignoffTasks} 项`}
-      {progress.totalTasks>0&&progress.milestonesTotal>0&&` · 里程碑 ${progress.milestonesCompleted}/${progress.milestonesTotal}`}
-     </small>
-     <span className="grow"/>
-     <span className="progressPct" title={progress.totalTasks>0?`核验率 ${progress.verificationRate}%`:undefined}>{donePct}%</span>
-    </div>
-    <div className="progressTrack" role="progressbar" aria-label="项目完成进度" aria-valuemin={0} aria-valuemax={100} aria-valuenow={donePct}>
-     {donePct>0&&<span className="progressDone" style={{width:donePct+'%'}}/>}
-     {verifiedPct>0&&<span className="progressVerified" style={{width:verifiedPct+'%'}} title={`已核验待确认 ${verifiedOnly} 项`}/>}
-    </div>
-    <div className="homeKpis">
-     <div className="kpiItem"><small>总任务</small><b>{data.stats.total}</b></div>
-     <div className="kpiItem"><small>推进中</small><b>{data.stats.inProgress}</b></div>
-     <div className="kpiItem"><small>待处理</small><b className={data.stats.needsMe>0?'kpiWarn':''}>{data.stats.needsMe}</b></div>
-     <div className="kpiItem"><small>已核验</small><b className={progress.verifiedTasks>0?'kpiOk':''}>{progress.verifiedTasks}</b></div>
-    </div>
-   </div>
-  </section>
-
-  <section className="branchStrip stack">
-   <div className="line wrap branchStripHead">
-    <GitBranch/><b>活跃分支与子话题</b><small className="tabCount">{branches.length}</small>
-    <span className="grow"/><small>聚合任务与项目对话</small>
-   </div>
-   {branches.length>0?<div className="branchGrid">
-    {branches.map(b=><article key={b.key} className={'branchCard'+(b.isBase?' isBase':'')}>
-     <div className="line branchCardTop">
-      {b.branch?<GitBranch/>:<Tag/>}
-      <b className="cut grow" title={b.worktreePaths.join('\n')||b.label}>{b.label}</b>
-      {b.isBase&&<small className="chip">基准</small>}
-      {b.isCurrent&&!b.isBase&&<small className="chip subtopicChip">当前</small>}
-      {b.runningCount>0&&<small className="chip running"><Activity/>{b.runningCount}</small>}
-     </div>
-     {(b.branch&&b.subtopic&&b.subtopic!==b.branch||b.latestCommitSha||b.verifiedCount>0||b.failedCount>0||b.needsMeCount>0||(b.taskCount>0&&b.doneCount===b.taskCount))&&<div className="line wrap branchCardTags">
-      {b.branch&&b.subtopic&&b.subtopic!==b.branch&&<small className="chip subtopicChip cut"><Tag/>{b.subtopic}</small>}
-      {b.latestCommitSha&&<code className="commitChip" title={b.latestCommitSha}><GitCommitHorizontal/>{b.latestCommitSha.slice(0,8)}</code>}
-      {b.verifiedCount>0&&<small className="chip verifyPassed">✓ 已核验 {b.verifiedCount}/{b.taskCount}</small>}
-      {b.verifiedCount===0&&b.taskCount>0&&b.doneCount===b.taskCount&&<small className="chip verifyPassed">✓ 已完成</small>}
-      {b.failedCount>0&&<small className="chip verifyFailed">✕ 未通过 {b.failedCount}</small>}
-      {b.needsMeCount>0&&<small className="chip attnBadge">待处理 {b.needsMeCount}</small>}
-     </div>}
-     <div className="line branchCardFoot">
-      <small className="grow cut">{b.taskCount} 任务 · {b.chatCount} 对话</small>
-      {b.primaryChatId&&<button type="button" className="branchJump" onClick={()=>app.go('chats/'+b.primaryChatId)}><MessagesSquare/>对话</button>}
-      {b.primaryTask&&<button type="button" className="branchJump" onClick={()=>openTask(b.primaryTask)}>任务</button>}
-     </div>
-    </article>)}
-   </div>:<p className="branchEmpty">暂无关联分支或子话题，新建任务或创建带目录对话后将自动汇总。</p>}
-  </section>
- </div>
-}
-
-function MilestoneLedger({data}:any){
- const s=data.space
- const overview=data.projectOverview||s.projectOverview||EMPTY_OVERVIEW
- const milestones:readonly any[]=overview.milestones||[]
- const progress=resolveProjectProgress(data)
- const [draft,setDraft]=useState<any>(null)
-
- const existingTitles=new Set(milestones.map(m=>(m.title||'').trim()))
- const promotable=(data.tasks||[]).filter((t:any)=>(t.effectiveStatus==='done'||t.verificationStatus==='passed')&&!existingTitles.has(t.title.trim()))
-
- const openNew=()=>setDraft({id:undefined,title:'',status:'planned',branch:'',commitSha:'',summary:'',revision:s.revision})
- const openEdit=(m:any)=>setDraft({id:m.id,title:m.title,status:m.status,branch:m.branch||'',commitSha:m.commitSha||'',summary:m.summary||'',revision:s.revision})
-
- async function saveMilestones(nextList:any[],revision:number,msg:string){
-  await api('task-space/board',{
-   project:s.projectKey,
-   expectedRevision:revision,
-   projectOverview:{milestones:nextList.map(cleanMilestonePayload)}
-  },'PATCH')
-  notice(msg)
- }
-
- async function submitDraft(){
-  if(!draft)return
-  const entry={id:draft.id,title:draft.title,status:draft.status,branch:draft.branch,commitSha:draft.commitSha,summary:draft.summary}
-  const next=draft.id?milestones.map(m=>m.id===draft.id?entry:m):[entry,...milestones]
-  await saveMilestones(next,draft.revision,draft.id?'里程碑已更新':'里程碑已添加')
-  setDraft(null)
- }
-
- async function removeMilestone(m:any){
-  if(!await askConfirm({title:'删除里程碑「'+m.title+'」？',description:'删除后将从项目验收账本中移除该记录，不影响关联任务或 Git 提交。',action:'删除里程碑',tone:'danger'}))return false
-  await saveMilestones(milestones.filter(x=>x.id!==m.id),s.revision,'里程碑已删除')
- }
-
- async function promoteTask(t:any){
-  const entry={
-   title:t.title,
-   status:t.effectiveStatus==='done'&&t.verificationStatus==='passed'?'locked_pass':'verified',
-   branch:t.branch||'',
-   commitSha:t.commitSha||'',
-   summary:t.verificationSummary||t.progressSummary||''
-  }
-  await saveMilestones([entry,...milestones],s.revision,'已收入里程碑账本')
- }
-
- return <section className="ledgerSection stack">
-  <div className="line wrap sectionHead">
-   <Flag/><b>里程碑与验收账本</b>
-   <small className="grow">已锁定 {progress.milestonesLocked} · 已核验 {progress.milestonesCompleted} · 共 {milestones.length}</small>
-   {!draft&&<button type="button" className="border compactBtn" onClick={openNew}><Plus/>新增里程碑</button>}
-  </div>
-  {draft&&<div className="inlineEditorCard stack">
-   <Field label="里程碑名称" placeholder="例如：M3 移动端适配封板" value={draft.title} on={title=>setDraft({...draft,title})} maxLength={160}/>
-   <div className="twocol">
-    <label>状态<Pick label="里程碑状态" options={options(milestoneStatuses)} value={draft.status} on={status=>setDraft({...draft,status})}/></label>
-    <Field label="关联分支（可选）" placeholder="如 feat/mobile" value={draft.branch} on={branch=>setDraft({...draft,branch})} maxLength={120}/>
-   </div>
-   <Field label="交付 Commit（可选）" placeholder="如 7032e7f" value={draft.commitSha} on={commitSha=>setDraft({...draft,commitSha})} maxLength={64}/>
-   <Field label="验收摘要（可选）" multi rows={2} placeholder="核心交付、门禁结果或封板说明…" value={draft.summary} on={summary=>setDraft({...draft,summary})}/>
-   <div className="line"><button type="button" onClick={()=>setDraft(null)}>取消</button><span className="grow"/><Action className="primary" disabled={!draft.title.trim()} submit={submitDraft}>{draft.id?'保存里程碑':'添加里程碑'}</Action></div>
-  </div>}
-  {milestones.length>0?<div className="milestoneList stack">
-   {milestones.map(m=><article key={m.id} className={'milestoneRow ms-'+m.status}>
-    <div className="line wrap milestoneTop">
-     <span className={'chip msPill ms-'+m.status}>{m.status==='locked_pass'&&<Lock/>}{milestoneStatuses[m.status]||m.status}</span>
-     <b className="grow milestoneTitle">{m.title}</b>
-     {m.branch&&<small className="chip"><GitBranch/>{m.branch}</small>}
-     {m.commitSha&&<button type="button" className="commitChip commitBtn" title={'复制 SHA：'+m.commitSha} onClick={()=>run(()=>copyText(m.commitSha))}><GitCommitHorizontal/>{m.commitSha.slice(0,8)}</button>}
-     <small>{date(m.updatedAt)}</small>
-     <Icon i={Pencil} label={'编辑里程碑：'+m.title} doIt={()=>openEdit(m)}/>
-     <Action className="icon subtleDanger" aria-label={'删除里程碑：'+m.title} title="删除里程碑" submit={()=>removeMilestone(m)}><Trash2/></Action>
-    </div>
-    {m.summary&&<div className="milestoneSummary"><Rich text={m.summary}/></div>}
-   </article>)}
-  </div>:!draft&&<div className="ledgerEmpty stack">
-   <Empty>尚无里程碑记录，沉淀重要封板、分支与验收 Commit 以便全局回溯。</Empty>
-   <button type="button" className="border selfCenter" onClick={openNew}><Plus/>记录首个里程碑</button>
-  </div>}
-  {promotable.length>0&&<div className="promoteBox stack">
-   <small>近期已核验任务（可一键收入账本）</small>
-   {promotable.slice(0,5).map((t:any)=><div key={t.taskId} className="line wrap promoteRow">
-    <CheckCircle2 className="okIcon"/>
-    <span className="grow cut">{t.title}</span>
-    {t.commitSha&&<code className="commitChip">{t.commitSha.slice(0,8)}</code>}
-    <Action className="border compactBtn" submit={()=>promoteTask(t)}>收入账本</Action>
-   </div>)}
-  </div>}
- </section>
-}
-
-function MemoPool({data}:any){
- const s=data.space,app=useApp()
- const overview=data.projectOverview||s.projectOverview||EMPTY_OVERVIEW
- const notes:readonly any[]=overview.notes||[]
- const manager=by(app.roles||[],'roleId',s.managerRoleId)
- const hasManager=Boolean(manager&&!manager.archived)
- const [text,setText]=useState('')
- const [filter,setFilter]=useState(0)
- const [busy,setBusy]=useState(false)
-
- async function saveNotes(nextList:any[],msg?:string){
-  await api('task-space/board',{
-   project:s.projectKey,
-   expectedRevision:s.revision,
-   projectOverview:{notes:nextList.map(cleanNotePayload)}
-  },'PATCH')
-  if(msg)notice(msg)
- }
-
- async function addNote(){
-  const clean=text.trim()
-  if(!clean||busy)return
-  setBusy(true)
-  try{
-   await saveNotes([{text:clean,resolved:false},...notes],'备忘已添加')
-   setText('');app.invalidate()
-  }catch(e:any){
-   if(e.status===409)app.invalidate()
-   notice(e.status===409?'内容已变更，请重试':e.message)
-  }finally{setBusy(false)}
- }
-
- async function toggleNote(note:any){
-  await saveNotes(notes.map(n=>n.id===note.id?{...n,resolved:!n.resolved}:n))
- }
-
- async function removeNote(note:any){
-  if(!await askConfirm({title:'删除这条备忘？',description:note.text,action:'删除备忘',tone:'danger'}))return false
-  await saveNotes(notes.filter(n=>n.id!==note.id),'备忘已删除')
- }
-
- async function dispatchNote(note:any){
-  const clean=note.text.trim()
-  if(!clean)return false
-  await api(tasksPath,{
-   project:s.projectKey,
-   operationId:id(),
-   title:clean.slice(0,160),
-   goalSummary:clean,
-   dispatchToManager:hasManager
-  })
-  let resolvedOk=true
-  try{
-   await saveNotes(notes.map(n=>n.id===note.id?{...n,resolved:true}:n))
-  }catch{
-   resolvedOk=false
-  }
-  notice(resolvedOk?(hasManager?'已交给 Manager 推进':'已转为待规划任务（尚未指定 Manager）'):'任务已创建，但备忘状态更新失败，请刷新后手动勾选')
- }
-
- const openCount=notes.filter(n=>!n.resolved).length
- const resolvedCount=notes.length-openCount
- const visible=[...notes]
-  .filter(n=>filter===1?!n.resolved:filter===2?n.resolved:true)
-  .sort((a,b)=>Number(a.resolved)-Number(b.resolved)||(b.createdAt||'').localeCompare(a.createdAt||''))
-
- return <section className="memoSection stack">
-  <div className="line wrap sectionHead">
-   <StickyNote/><b>问题与备忘池</b>
-   <small className="grow">未解决 {openCount} · 已解决 {resolvedCount}</small>
-   {notes.length>0&&<Tabs value={filter} on={setFilter} items={['全部',`未解决 ${openCount}`,`已解决 ${resolvedCount}`]}/>}
-  </div>
-  <div className="memoComposer line">
-   <input aria-label="新增问题或备忘" placeholder="记录待排查问题、技术债或架构备忘，回车快速添加…" value={text} maxLength={2000} onChange={e=>setText(e.target.value)} onKeyDown={e=>{if(e.key==='Enter'&&!e.nativeEvent.isComposing){e.preventDefault();addNote()}}}/>
-   <button type="button" className="primary" disabled={!text.trim()||busy} onClick={addNote}><Plus/>{busy?'添加中…':'添加'}</button>
-  </div>
-  {visible.length>0?<div className="memoList stack">
-   {visible.map(n=><div key={n.id} className={'memoRow line wrap'+(n.resolved?' isResolved':'')}>
-    <Action className="icon memoCheck" aria-label={n.resolved?'标记为未解决':'标记为已解决'} aria-pressed={n.resolved} submit={()=>toggleNote(n)}>{n.resolved?<CheckCircle2/>:<Circle/>}</Action>
-    <span className="grow memoText">{n.text}</span>
-    {!n.resolved&&<Action className="border compactBtn memoDispatchBtn" submit={()=>dispatchNote(n)}><Send/>交给 Manager 推进</Action>}
-    <small>{date(n.createdAt)}</small>
-    <Action className="icon subtleDanger" aria-label={'删除备忘：'+n.text.slice(0,20)} title="删除备忘" submit={()=>removeNote(n)}><Trash2/></Action>
-   </div>)}
-  </div>:<Empty>{notes.length?'当前筛选下无备忘记录':'备忘池为空，随时记录未决问题与后续待办。'}</Empty>}
- </section>
-}
-
-function QuickMemoBar({data,openNotes,onOpenPool}:any){
- const s=data.space,app=useApp()
- const overview=data.projectOverview||s.projectOverview||EMPTY_OVERVIEW
- const notes:readonly any[]=overview.notes||[]
- const [text,setText]=useState('')
- const [busy,setBusy]=useState(false)
-
- async function submit(){
-  const clean=text.trim()
-  if(!clean||busy)return
-  setBusy(true)
-  try{
-   await api('task-space/board',{
-    project:s.projectKey,
-    expectedRevision:s.revision,
-    projectOverview:{notes:[{text:clean,resolved:false},...notes.map(cleanNotePayload)]}
-   },'PATCH')
-   setText('');notice('备忘已存入池中');app.invalidate()
-  }catch(e:any){
-   if(e.status===409)app.invalidate()
-   notice(e.status===409?'内容已变更，请重试':e.message)
-  }finally{setBusy(false)}
- }
-
- return <section className="quickMemoBar line wrap" aria-label="一句话备忘池">
-  <StickyNote className="quickMemoIcon"/>
-  <input aria-label="快速记录备忘" placeholder="一句话记下问题或灵感，回车存入备忘池…" value={text} maxLength={2000} onChange={e=>setText(e.target.value)} onKeyDown={e=>{if(e.key==='Enter'&&!e.nativeEvent.isComposing){e.preventDefault();submit()}}}/>
-  <button type="button" className="border compactBtn" disabled={!text.trim()||busy} onClick={submit}><Plus/>{busy?'添加中…':'记一条'}</button>
-  <button type="button" className="linkBtn" onClick={onOpenPool}>备忘池{openNotes>0?` (${openNotes})`:''}</button>
- </section>
+function derivedNextStep(d:NormalizedDemand):string{
+ if(d.nextStepText.trim())return d.nextStepText.trim()
+ if(d.status==='archived')return '已完结归档（只读）'
+ if(d.status==='inbox')return '待整理，尚未立项'
+ if(d.effectiveStatus==='awaiting_plan')return '等待你确认安排'
+ if(d.effectiveStatus==='awaiting_merge')return '等待你确认合入'
+ if(d.effectiveStatus==='blocked')return '存在待答复子任务'
+ return '等待推进'
 }
 
 const DONE_PREVIEW_LIMIT=5
+const DECISION_PREVIEW_LIMIT=3
 
 function DoneCompactRow({t,open}:any){
  return <button type="button" className="doneCompactRow" onClick={()=>open()} title={t.title}>
@@ -558,256 +82,25 @@ function DoneCompactGroup({tasks,openTask}:any){
  </div>
 }
 
-function FocusGate({track,space,managerTarget,onRework}:any){
- const app=useApp()
- const [note,setNote]=useState('')
- const isPlan=track.gateState==='awaiting_plan_approval'
- const summary=isPlan?track.planSummary:track.mergeSummary
-
- async function postGate(action:'approve_plan'|'approve_merge'){
-  await api('task-space/workstreams/gate',{
-   project:space.projectKey,
-   branch:track.branch,
-   subtopic:track.subtopic,
-   title:track.title,
-   action,
-   expectedRevision:space.revision
-  })
-  notice(action==='approve_plan'?'已批准开干':'已批准合入并归档')
- }
-
- return <article className="focusTask focusGate stack">
-  <div className="line wrap">
-   <small className="gateKindPill">{isPlan?'待确认简要安排':'已验收 · 待确认合入'}</small>
-   <b className="grow cut">{track.title}</b>
-   {track.branch&&track.branch!==track.title&&<code className="wsBranch cut">{track.branch}</code>}
-   {track.latestCommitSha&&<code className="commitChip"><GitCommitHorizontal/>{track.latestCommitSha.slice(0,8)}</code>}
-   {track.isolatedExperiment&&<small className="chip isolationChip"><FlaskConical/>仅实验不合入</small>}
-  </div>
-  {summary?.trim()?<div className="gateSummary"><Rich text={summary}/></div>:<p>{isPlan?'Manager 已提交简要步骤与角色安排，等待你确认后开始推进。':'该分支已完成验证与审查，等待你确认合入并归档。'}</p>}
-  {!isPlan&&<Field label="" placeholder="返工说明（退回时可选）…" value={note} on={setNote}/>}
-  <div className="line wrap">
-   {isPlan&&managerTarget&&<button type="button" onClick={()=>app.go('chats/'+managerTarget.chatId)}><MessagesSquare/>在 Manager 对话讨论</button>}
-   <button type="button" onClick={()=>onRework(track,note)}><RotateCcw/>退回返工</button>
-   <span className="grow"/>
-   {isPlan
-    ?<Action className="primary" submit={()=>postGate('approve_plan')}>批准开干</Action>
-    :<Action className="primary" submit={()=>postGate('approve_merge')}>批准合入并归档</Action>}
-  </div>
- </article>
-}
-
-function WorkstreamCard({track,space,openTask,onOpenRecall}:any){
- const app=useApp()
- const gateState=track.gateState
- const statusInfo=gateState==='awaiting_plan_approval'
-  ?{label:'待你确认安排',attn:true}
-  :gateState==='awaiting_merge_approval'
-   ?{label:'待你确认合入',attn:true}
-   :track.needsMeCount>0
-    ?{label:'有卡点待答复',attn:true}
-    :{label:'自动推进中 · 无需介入',attn:false}
-
- async function toggleIsolated(){
-  const next=!track.isolatedExperiment
-  await api('task-space/workstreams/gate',{
-   project:space.projectKey,
-   branch:track.branch,
-   subtopic:track.subtopic,
-   title:track.title,
-   action:'set_isolated',
-   isolatedExperiment:next,
-   expectedRevision:space.revision
-  })
-  notice(next?'已标记为仅实验不合入':'已解除该分支实验隔离')
- }
-
- async function openOrRecallPeer(peer:any){
-  if(!peer.archived){
-   app.go('chats/'+peer.chatId)
-   return false
-  }
-  const res=await recallPeerSessions(app,{
-   project:space.projectKey,
-   branch:track.branch,
-   subtopic:track.subtopic,
-   chatIds:[peer.chatId]
-  })
-  notice(res.rehydrated?'已重挂分支工作树并捞回 '+peer.roleName:'已捞回 '+peer.roleName+' 原会话')
-  if(res.primaryChatId)app.go('chats/'+res.primaryChatId)
- }
-
- return <article className={'workstreamCard stack'+(statusInfo.attn?' isAttn':'')}>
-  <div className="line wrap wsHead">
-   {track.branch?<GitBranch className="wsIcon"/>:<Tag className="wsIcon"/>}
-   <b className="wsTitle cut" title={track.title}>{track.title}</b>
-   {track.branch&&track.branch!==track.title&&<code className="wsBranch cut" title={track.worktreePaths?.join('\n')||track.branch}>{track.branch}</code>}
-   {track.latestCommitSha&&<button type="button" className="commitChip commitBtn" title={'复制 SHA：'+track.latestCommitSha} onClick={()=>run(()=>copyText(track.latestCommitSha))}><GitCommitHorizontal/>{track.latestCommitSha.slice(0,8)}</button>}
-   <span className={'wsStatus'+(statusInfo.attn?' wsStatusAttn':' wsStatusCalm')}>
-    {track.runningCount>0&&<i className="peerDot running" aria-hidden="true"/>}
-    {statusInfo.label}
-   </span>
-   <span className="grow"/>
-   <Action type="button" className={'wsIsoBtn'+(track.isolatedExperiment?' isIsolated':'')} aria-pressed={track.isolatedExperiment} title={track.isolatedExperiment?'点击解除该分支的仅实验隔离':'将此分支设为仅实验不合入（禁止自动合入归档）'} submit={toggleIsolated}>
-    <FlaskConical/>{track.isolatedExperiment?'仅实验不合入':'仅实验'}
-   </Action>
-  </div>
-
-  {(track.peers.length>0||track.branch)&&<div className="line wrap wsPeers">
-   {track.peers.map((peer:any)=><Action key={peer.chatId} type="button" className={'peerPill'+(peer.archived?' isArchived':'')} title={peer.archived?`点击捞回 ${peer.roleName}：${peer.title}`:`打开 ${peer.roleName}：${peer.title}`} submit={()=>openOrRecallPeer(peer)}>
-    <Avatar role={peer.role||{name:peer.roleName}}/>
-    <span className="cut">{peer.roleName}</span>
-    {peer.running&&<i className="peerDot running" aria-hidden="true"/>}
-    {peer.archived&&<small className="peerArchTag">已归档</small>}
-   </Action>)}
-   <button type="button" className="border compactBtn wsRecallBtn" onClick={()=>onOpenRecall(track,'recall')}><RotateCcw/>捞回角色返工</button>
-  </div>}
-
-  {track.openTasks.length>0&&<div className="wsOpenTasks">
-   {track.openTasks.map((t:any)=><Card key={t.taskId} t={t} open={(tab=0)=>openTask({...t,tab})}/>)}
-  </div>}
-  <DoneCompactGroup tasks={track.doneTasks} openTask={(t:any)=>openTask({...t,tab:0})}/>
-  {track.openTasks.length===0&&track.doneTasks.length===0&&<small className="wsQuietHint">{track.peers.length>0?'该分支暂无子任务，点击上方角色头像即可进入对话。':track.gateState==='awaiting_plan_approval'?'该分支暂无子任务与角色会话，批准安排后将自动派发。':'该分支暂无子任务与角色会话。'}</small>}
- </article>
-}
-
-function PeerRecallModal({target,space,close}:any){
- const app=useApp()
- const {track,mode,initialNote=''}=target
- const [peers,setPeers]=useState<any[]>(track.peers||[])
- const [chosen,setChosen]=useState<string[]>(track.peers?.length?[track.peers[0].chatId]:[])
- const touchedRef=useRef(false)
- const [note,setNote]=useState(initialNote)
- const [loading,setLoading]=useState(Boolean(track.branch))
-
- useEffect(()=>{
-  let live=true
-  if(!track.branch){setLoading(false);return}
-  fetchBranchPeers(space.projectKey,track.branch,track.subtopic)
-   .then(remote=>{
-    if(!live||!remote)return
-    const merged=new Map<string,any>()
-    for(const p of track.peers||[])merged.set(p.chatId,p)
-    for(const r of remote){
-     const prev=merged.get(r.chatId)
-     const role=r.roleId?by(app.roles||[],'roleId',r.roleId):prev?.role||null
-     merged.set(r.chatId,{
-      chatId:r.chatId,
-      roleId:r.roleId||prev?.roleId||null,
-      role:role||(r.roleAvatar?{name:r.roleName,avatar:r.roleAvatar}:{name:r.roleName||'智能体'}),
-      roleName:r.roleName||role?.name||prev?.roleName||'智能体',
-      title:r.title||prev?.title||r.roleName||'对话',
-      archived:r.status==='archived',
-      updatedAt:r.updatedAt||prev?.updatedAt||''
-     })
-    }
-    const list=[...merged.values()].sort((a,b)=>(b.updatedAt||'').localeCompare(a.updatedAt||''))
-    setPeers(list)
-    if(!touchedRef.current&&list.length>0)setChosen(prev=>prev.length?prev:[list[0].chatId])
-   })
-   .catch((e:any)=>{if(live&&e?.message)notice(e.message)})
-   .finally(()=>{if(live)setLoading(false)})
-  return()=>{live=false}
- },[space.projectKey,track.branch,track.subtopic])
-
- const allSelected=peers.length>0&&chosen.length===peers.length
- const toggleOne=(cid:string)=>{
-  touchedRef.current=true
-  setChosen(prev=>prev.includes(cid)?prev.filter(x=>x!==cid):[...prev,cid])
- }
- const toggleAll=()=>{
-  touchedRef.current=true
-  setChosen(allSelected?[]:peers.map(p=>p.chatId))
- }
-
- async function confirm(){
-  const cleanNote=note.trim()
-  if(mode==='rework'){
-   await api('task-space/workstreams/gate',{
-    project:space.projectKey,
-    branch:track.branch,
-    subtopic:track.subtopic,
-    title:track.title,
-    action:'rework',
-    summary:cleanNote,
-    expectedRevision:space.revision
-   })
-  }else if(track.gateState==='merged_archived'){
-   await api('task-space/workstreams/gate',{
-    project:space.projectKey,
-    branch:track.branch,
-    subtopic:track.subtopic,
-    title:track.title,
-    action:'unarchive',
-    ...(cleanNote?{summary:cleanNote}:{}),
-    expectedRevision:space.revision
-   })
-  }
-
-  let primaryChatId:string|null=null
-  let rehydrated=false
-  if(chosen.length>0){
-   try{
-    const res=await recallPeerSessions(app,{
-     project:space.projectKey,
-     branch:track.branch,
-     subtopic:track.subtopic,
-     chatIds:chosen,
-     ...(chosen.length===1&&cleanNote?{prompt:cleanNote}:{})
-    })
-    primaryChatId=res.primaryChatId
-    rehydrated=res.rehydrated
-   }catch(e){
-    app.invalidate?.()
-    throw e
-   }
-  }else{
-   app.invalidate?.()
-  }
-
-  notice(rehydrated?'已重挂分支工作树并捞回原会话':mode==='rework'?'已退回返工并恢复战线':'已捞回分支与所选角色')
-  close()
-  if(primaryChatId)app.go('chats/'+primaryChatId)
- }
-
- return <Modal title={mode==='rework'?'退回返工并唤醒角色':'捞回分支与对等角色'} sub={track.branch||track.title} close={close}>
-  {loading&&peers.length===0?<small>正在读取该分支的对等角色会话…</small>:peers.length>0?<>
-   {peers.length>1&&<label className="line"><input type="checkbox" checked={allSelected} onChange={toggleAll}/>全选全部对等角色（{peers.length}）</label>}
-   <div className="choiceList">{peers.map(p=><label key={p.chatId} className="choiceRow recallPeerRow">
-    <input type="checkbox" checked={chosen.includes(p.chatId)} onChange={()=>toggleOne(p.chatId)}/>
-    <Avatar role={p.role||{name:p.roleName}}/>
-    <span className="grow cut"><b>{p.roleName}</b> <small className="inlineSub cut">{p.title}</small></span>
-    <small className="chip">{p.archived?'已归档':'活跃'}</small>
-    {p.updatedAt&&<small>{date(p.updatedAt)}</small>}
-   </label>)}</div>
-  </>:<small>该分支暂无已登记的对等角色会话，确认后将仅恢复战线为推进中状态。</small>}
-  <Field label={mode==='rework'?'返工说明（可选）':'补充说明（可选）'} multi rows={2} placeholder="说明需要修改或继续推进的要点…" value={note} on={setNote}/>
-  <ModalFoot close={close}>
-   <Action className="primary" disabled={mode==='recall'&&track.gateState!=='merged_archived'&&chosen.length===0} submit={confirm}>
-    {mode==='rework'?(chosen.length?`退回并唤醒 (${chosen.length})`:'确认退回返工'):(chosen.length?`捞回所选 (${chosen.length})`:track.gateState==='merged_archived'?'恢复战线':'请选择角色')}
-   </Action>
-  </ModalFoot>
- </Modal>
-}
-
-function Card({t,open}){
- const app=useApp(),role=by(app.roles,'roleId',t.ownerRoleId),pulse=t.pulse,todo=pulse?.todoSummary
- const el=useRef(null),[visible,V]=useState(false)
+function Card({t,open,archived=false}:any){
+ const app=useApp(),role=by(app.roles||[],'roleId',t.ownerRoleId),pulse=t.pulse,todo=pulse?.todoSummary
+ const el=useRef<HTMLDivElement>(null),[visible,V]=useState(false)
  // Board summaries omit share counts. Only request details for visible rows.
  useEffect(()=>{
   const watcher=new IntersectionObserver(([entry])=>V(entry.isIntersecting))
-  watcher.observe(el.current!);return()=>watcher.disconnect()
+  if(el.current)watcher.observe(el.current)
+  return()=>watcher.disconnect()
  },[])
  const {data}=useGet(visible?endpoint(t):undefined,app.pulse)
- const count=data?.shares.filter(s=>!s.revokedAt).length
+ const count=data?.shares?.filter((s:any)=>!s.revokedAt).length||0
  const dep=t.dependencyState
  const pendingDeps=dep&&dep.total>0?dep.total-dep.completed:0
  const attnBadge=needsMeLaneBadge(t)
- const options=taskActions(app,t,open)
- return <div ref={el} className={'taskRow'+(attnBadge?' isNeedsMe':'')} {...contextMenu(options)}>
- <button onClick={()=>open()} className="taskBody">
+ const menuOpts=taskActions(app,t,open)
+ return <div ref={el} className={'taskRow'+(attnBadge?' isNeedsMe':'')} {...contextMenu(menuOpts)}>
+ <button type="button" onClick={()=>open()} className="taskBody">
  <div className="line wrap cardChips">
-  <small className={'cat '+t.category}>{categories[t.category]}</small>
+  <small className={'cat '+t.category}>{categories[t.category as keyof typeof categories]}</small>
   {attnBadge&&<small className="chip attnBadge">{attnBadge}</small>}
   {t.subtopic&&<small className="chip subtopicChip cut"><Tag/>{t.subtopic}</small>}
   {t.verificationStatus==='passed'&&<small className="chip verifyPassed">✓ 已核验</small>}
@@ -822,33 +115,1285 @@ function Card({t,open}){
  </div>}
  </button>
  <div className="line wrap"><small className="cut grow">{role?.name||'未分配'}</small>
- {count>0&&<button onClick={()=>open()} title="关联分享"><Share2/>{count}</button>}
- {pulse&&!t.sessionDetached&&<small className={pulse.runState}><Activity/> {pulseLabel[pulse.runState]}</small>}<ChatLink t={t}/>
- <RowMenu options={options} label={'更多任务操作：'+t.title}/></div>
+ {count>0&&<button type="button" onClick={()=>open()} title="关联分享"><Share2/>{count}</button>}
+ {pulse&&!t.sessionDetached&&!(archived&&pulse.runState==='paused_error')&&<small className={pulse.runState}><Activity/> {pulseLabel[pulse.runState as keyof typeof pulseLabel]}</small>}<ChatLink t={t}/>
+ <RowMenu options={menuOpts} label={'更多任务操作：'+t.title}/></div>
  </div>
 }
 
-export function TaskSpace({project}){
- const app=useApp(),[view,V]=saved('boardView',0),[homeTab,setHomeTab]=useState(0),[detail,D]=useState<any>()
- const [recallTarget,setRecallTarget]=useState<any>(null)
+function ParticipantAvatars({participants,leadRoleName}:{participants:readonly DemandParticipantView[],leadRoleName:string|null}){
+ const primary=leadRoleName||participants[0]?.roleName||''
+ if(!primary&&participants.length===0)return <span className="demandUnassigned">待认领</span>
+ const shown=participants.slice(0,3)
+ const extra=Math.max(0,participants.length-shown.length)
+ return <span className="avatarGroup line">
+  {shown.length>0&&<span className="avatarStack">{shown.map(p=><span key={p.roleId} className="avatarWrap" title={p.roleName+(p.duties.length?' · '+p.duties.join('、'):'')}><Avatar role={{name:p.roleName,avatar:p.roleAvatar}}/></span>)}</span>}
+  {primary&&<span className="cut leadName">{primary}</span>}
+  {extra>0&&<small className="avatarExtra">+{extra}</small>}
+ </span>
+}
+
+function DemandGateCard({demand,managerTarget,inWorkspace=false,onOpenDemand,onRework}:{
+ demand:NormalizedDemand
+ managerTarget:{chatId:string,pulse:any}|null
+ inWorkspace?:boolean
+ onOpenDemand?:(demandId:string)=>void
+ onRework:(demand:NormalizedDemand,note:string)=>void
+}){
+ const app=useApp()
+ const isPlan=demand.status==='awaiting_plan'
+ const summary=isPlan?demand.planSummary:demand.mergeSummary
+ const sha=demand.mergeCommitSha||demand.latestCommitSha
+ const [note,setNote]=useState('')
+ const [approvedDraftIds,setApprovedDraftIds]=useState<string[]>(()=>(demand.proposedRoles||[]).map(r=>r.draftId))
+
+ const toggleDraft=(draftId:string)=>{
+  setApprovedDraftIds(prev=>prev.includes(draftId)?prev.filter(x=>x!==draftId):[...prev,draftId])
+ }
+
+ async function approve(){
+  if(isPlan){
+   await api(`task-space/demands/${encodeURIComponent(demand.demandId)}/gate`,{
+    action:'approve_plan',
+    expectedRevision:demand.revision,
+    ...(demand.proposedRoles.length>0?{approvedRoleDraftIds:approvedDraftIds}:{})
+   })
+   if(approvedDraftIds.length>0)await app.refresh?.()
+   notice(approvedDraftIds.length>0?`已批准开干并新增 ${approvedDraftIds.length} 个常驻智能体`:'已批准开干')
+  }else{
+   await api(`task-space/demands/${encodeURIComponent(demand.demandId)}/gate`,{
+    action:'approve_merge',
+    expectedRevision:demand.revision
+   })
+   if(demand.ephemeralRoleIds.length>0)await app.refresh?.()
+   notice('已批准合入并归档需求')
+  }
+ }
+
+ return <article className="focusTask focusGate stack">
+  <div className="line wrap">
+   <small className="gateKindPill">{isPlan?'待确认安排':'已验收 · 待确认合入'}</small>
+   {inWorkspace
+    ?<b className="grow cut">{demand.title}</b>
+    :<button type="button" className="grow focusTitleBtn" onClick={()=>onOpenDemand?.(demand.demandId)}><b className="cut">{demand.title}</b></button>}
+   {demand.branches.length>0
+    ?demand.branches.slice(0,2).map(b=><code key={b} className="wsBranch cut">{b}</code>)
+    :<small className="chip">无分支</small>}
+   {demand.branches.length>2&&<small className="chip">+{demand.branches.length-2} 分支</small>}
+   {sha&&<code className="commitChip" title={sha}><GitCommitHorizontal/>{sha.slice(0,8)}</code>}
+   {demand.isolatedExperiment&&<small className="chip isolationChip"><FlaskConical/>仅实验不合入</small>}
+  </div>
+  {demand.allowPaths.length>0&&<small className="gateScope cut" title={demand.allowPaths.join(', ')}>作用范围：{demand.allowPaths.join('、')}</small>}
+  {summary?.trim()
+   ?<div className="gateSummary"><Rich text={summary}/></div>
+   :<p>{isPlan?'Manager 已提交本需求的简要步骤与参与安排，等待你确认后开始推进。':'本需求已完成验证与审查，等待你确认合入并归档。'}</p>}
+  <small className="gateConsequence">
+   {isPlan
+    ?'批准后果：需求将转为进行中，仅在本需求隔离上下文内开始推进。'
+    :'批准后果：需求将标记为已完结归档，本需求创建的临时补位角色将自动归档。'}
+  </small>
+  {isPlan&&demand.proposedRoles.length>0&&<div className="proposedRolesBox stack">
+   <small className="proposedRolesTitle"><UserPlus/>新常驻智能体提案（勾选后随批准一并创建）</small>
+   {demand.proposedRoles.map(pr=><label key={pr.draftId} className="line proposedRoleRow">
+    <input type="checkbox" checked={approvedDraftIds.includes(pr.draftId)} onChange={()=>toggleDraft(pr.draftId)}/>
+    <span className="grow">
+     <b>批准同时新增常驻智能体「{pr.name}」</b>
+     <small className="inlineMeta">（{permLabel(pr.permissionMode)}）</small>
+     {pr.description&&<small className="proposedRoleDesc">{pr.description}</small>}
+    </span>
+   </label>)}
+  </div>}
+  {!isPlan&&<Field label="" placeholder="返工说明（退回时可选）…" value={note} on={setNote}/>}
+  <div className="line wrap gateActions">
+   {isPlan&&managerTarget&&<button type="button" onClick={()=>app.go('chats/'+managerTarget.chatId)}><MessagesSquare/>跳 Manager 对话讨论</button>}
+   {!isPlan&&!inWorkspace&&<button type="button" onClick={()=>onOpenDemand?.(demand.demandId)}><Eye/>查看需求与证据</button>}
+   <button type="button" onClick={()=>onRework(demand,note)}><RotateCcw/>{isPlan?'退回调整':'退回返工'}</button>
+   <span className="grow"/>
+   <Action className="primary" submit={approve}>{isPlan?'批准开干':'批准合入并归档'}</Action>
+  </div>
+ </article>
+}
+
+type DecisionItem=
+ |{readonly key:string,readonly kind:'merge'|'plan',readonly updatedAt:string,readonly demand:NormalizedDemand}
+ |{readonly key:string,readonly kind:'task',readonly updatedAt:string,readonly task:any,readonly demand:NormalizedDemand|null}
+
+function DecisionBand({items,managerTarget,onOpenDemand,onRework,onOpenTask}:{
+ items:readonly DecisionItem[]
+ managerTarget:{chatId:string,pulse:any}|null
+ onOpenDemand:(demandId:string)=>void
+ onRework:(demand:NormalizedDemand,note:string)=>void
+ onOpenTask:(task:any,demand:NormalizedDemand|null)=>void
+}){
+ const [expanded,setExpanded]=useState(false)
+ if(!items.length)return null
+ const visible=expanded?items:items.slice(0,DECISION_PREVIEW_LIMIT)
+ const hidden=items.length-visible.length
+ return <section className="focusBand stack" aria-label="需要我决定">
+  <div className="line wrap">
+   <Inbox/><b>需要我决定</b>
+   <small className="tabCount attnCount">{items.length}</small>
+   <span className="grow"/>
+   {items.length>DECISION_PREVIEW_LIMIT&&<button type="button" className="linkBtn" onClick={()=>setExpanded(v=>!v)}>
+    {expanded?<><ChevronUp/>收起</>:<><ChevronDown/>展开其余 {hidden} 项待决定</>}
+   </button>}
+  </div>
+  {visible.map(item=>item.kind==='task'
+   ?<FocusTask key={item.key+':'+item.task.revision} t={item.task} demand={item.demand} onOpenDemand={onOpenDemand} open={(tab=0)=>onOpenTask({...item.task,tab},item.demand)}/>
+   :<DemandGateCard key={item.key+':'+item.demand.revision} demand={item.demand} managerTarget={managerTarget} onOpenDemand={onOpenDemand} onRework={onRework}/>)}
+ </section>
+}
+
+function DemandList({demands,activeTab,activeDemands,space,overview,hasManager,onOpenDemand,onNewDemand,onConvertTarget}:{
+ demands:readonly NormalizedDemand[]
+ activeTab:number
+ activeDemands:readonly NormalizedDemand[]
+ space:any
+ overview:any
+ hasManager:boolean
+ onOpenDemand:(demandId:string)=>void
+ onNewDemand:(dest?:'active'|'inbox')=>void
+ onConvertTarget:(demand:NormalizedDemand)=>void
+}){
+ const isInbox=activeTab===1
+ const isArchived=activeTab===2
+
+ async function promoteInbox(d:NormalizedDemand){
+  if(d.synthetic&&d.syntheticNoteId){
+   const clean=(d.briefMarkdown||d.title).trim()
+   await api('task-space/demands',{
+    project:space.projectKey,
+    operationId:id(),
+    title:clean.slice(0,160),
+    briefMarkdown:clean,
+    status:'active',
+    dispatchToManager:hasManager
+   })
+   const notes=(overview.notes||[]).map((n:any)=>n.id===d.syntheticNoteId?{...n,resolved:true}:n).map(cleanNotePayload)
+   try{
+    await api('task-space/board',{project:space.projectKey,expectedRevision:space.revision,projectOverview:{notes}},'PATCH')
+   }catch{
+    notice('已创建新需求，但旧备忘标记失败，请刷新后核对')
+    return
+   }
+  }else{
+   await api(`task-space/demands/${encodeURIComponent(d.demandId)}`,{
+    expectedRevision:d.revision,
+    status:'active',
+    nextStepOwner:hasManager?'manager':'none'
+   },'PATCH')
+  }
+  notice(hasManager?'已立项并交由 Manager 推进':'已立项为进行中需求')
+ }
+
+ if(!demands.length){
+  return <div className="ledgerEmpty stack">
+   <Empty>
+    {isInbox?'待整理备忘为空，随时把零散想法收进这里。'
+     :isArchived?'暂无已完结的历史需求。'
+     :'当前无进行中需求'}
+   </Empty>
+   {!isArchived&&<button type="button" className="border selfCenter" onClick={()=>onNewDemand(isInbox?'inbox':'active')}>
+    <Plus/>{isInbox?'记一条待整理备忘':'新需求'}
+   </button>}
+  </div>
+ }
+
+ return <div className="demandTable" role="list">
+  <div className="demandHead" aria-hidden="true">
+   <span>需求</span>
+   <span>{isArchived?'交付摘要与归档':'当前状态与下一步'}</span>
+   <span>{isArchived?'参与与完结时间':'负责人与参与智能体'}</span>
+   <span className="demandColRight">步骤进度</span>
+  </div>
+  {demands.map(d=>{
+   const stamp=isArchived?formatRelativeTime(d.archivedAt||d.updatedAt):formatRelativeTime(d.nextStepUpdatedAt||d.updatedAt)
+   const sha=d.mergeCommitSha||d.latestCommitSha
+   const isAttn=d.effectiveStatus==='awaiting_plan'||d.effectiveStatus==='awaiting_merge'||d.effectiveStatus==='blocked'
+   return <article key={d.demandId} role="listitem" className={'demandRow'+(isAttn?' isAttn':'')+(isArchived?' isArchivedRow':'')+(isInbox?' isInboxRow':'')}>
+    <div className="demandCellTitle">
+     <button type="button" className="demandOpenBtn" onClick={()=>onOpenDemand(d.demandId)}>
+      <b className="cut demandTitleText">{d.title}</b>
+      <span className="line wrap demandSubPills">
+       {d.branches.length>0
+        ?<small className="chip" title={d.branches.join(', ')}><GitBranch/>{d.branches.length} 分支</small>
+        :<small className="chip mutedChip">无分支</small>}
+       {d.isolatedExperiment&&<small className="chip isolationChip"><FlaskConical/>仅实验</small>}
+       {isArchived&&sha&&<code className="commitChip" title={sha}><GitCommitHorizontal/>{sha.slice(0,8)}</code>}
+       {isArchived&&<small className="chip mutedChip">只读</small>}
+      </span>
+     </button>
+    </div>
+    <div className="demandCellState">
+     <span className="line wrap demandStateTop">
+      <span className={'demandStatus ds-'+d.effectiveStatus}>{demandStatuses[d.effectiveStatus]}</span>
+      {stamp&&<small className="demandStamp">{stamp}</small>}
+     </span>
+     <small className="cut demandNextText" title={derivedNextStep(d)}>{derivedNextStep(d)}</small>
+    </div>
+    <div className="demandCellPeople">
+     <ParticipantAvatars participants={d.participants} leadRoleName={d.leadRoleName}/>
+     {isArchived&&d.archivedAt&&<small className="demandStamp">{date(d.archivedAt)} 归档</small>}
+    </div>
+    <div className="demandCellProgress demandColRight">
+     <span className="demandStepCount">{d.taskStats.total>0?`${d.taskStats.completed}/${d.taskStats.total}`:'直推'}</span>
+    </div>
+    {isInbox&&<div className="demandInboxActions line wrap">
+     <Action className="border compactBtn" submit={()=>promoteInbox(d)}><Send/>交给 Manager 立项</Action>
+     <button type="button" className="border compactBtn" disabled={!activeDemands.length} title={activeDemands.length?'将本条备忘转为某在途需求的子任务':'当前没有进行中的需求'} onClick={()=>onConvertTarget(d)}><ArrowRightLeft/>转为在途需求子任务…</button>
+    </div>}
+   </article>
+  })}
+ </div>
+}
+
+function DemandKanban({demands,onOpenDemand}:{demands:readonly NormalizedDemand[],onOpenDemand:(demandId:string)=>void}){
+ const columns=[
+  {key:'inbox',label:'待整理',match:(d:NormalizedDemand)=>d.effectiveStatus==='inbox'},
+  {key:'active',label:'进行中',match:(d:NormalizedDemand)=>d.effectiveStatus==='active'},
+  {key:'attn',label:'待我决定 / 受阻',match:(d:NormalizedDemand)=>d.effectiveStatus==='awaiting_plan'||d.effectiveStatus==='awaiting_merge'||d.effectiveStatus==='blocked'},
+  {key:'archived',label:'已完结',match:(d:NormalizedDemand)=>d.effectiveStatus==='archived'}
+ ] as const
+ return <div className="demandLanes">
+  {columns.map(col=>{
+   const rows=demands.filter(col.match)
+   return <section key={col.key} className={'demandLane dl-'+col.key}>
+    <div className="line demandLaneHead">
+     <b>{col.label}</b>
+     <small className="tabCount">{rows.length}</small>
+    </div>
+    <div className="demandLaneBody stack">
+     {rows.map(d=><button key={d.demandId} type="button" className={'demandCard stack'+(col.key==='attn'?' isAttn':'')} onClick={()=>onOpenDemand(d.demandId)}>
+      <div className="line wrap">
+       <span className={'demandStatus ds-'+d.effectiveStatus}>{demandStatuses[d.effectiveStatus]}</span>
+       {d.isolatedExperiment&&<small className="chip isolationChip"><FlaskConical/>仅实验</small>}
+       <span className="grow"/>
+       <small className="demandStepCount">{d.taskStats.total>0?`${d.taskStats.completed}/${d.taskStats.total}`:'直推'}</small>
+      </div>
+      <b className="demandCardTitle">{d.title}</b>
+      <small className="cut demandNextText">{derivedNextStep(d)}</small>
+      <div className="line wrap demandCardFoot">
+       <ParticipantAvatars participants={d.participants} leadRoleName={d.leadRoleName}/>
+       <span className="grow"/>
+       {d.branches.length>0?<small className="chip"><GitBranch/>{d.branches.length} 分支</small>:<small className="chip mutedChip">无分支</small>}
+      </div>
+     </button>)}
+     {!rows.length&&<small className="noTask">暂无需求</small>}
+    </div>
+   </section>
+  })}
+ </div>
+}
+
+function DemandParticipants({demand,space,isArchived,expandAll,onOpenRecall}:{
+ demand:NormalizedDemand
+ space:any
+ isArchived:boolean
+ expandAll:boolean
+ onOpenRecall:()=>void
+}){
+ const app=useApp()
+ const [openRoles,setOpenRoles]=useState<Record<string,boolean>>({})
+ const toggleRole=(roleId:string)=>setOpenRoles(prev=>({...prev,[roleId]:!prev[roleId]}))
+
+ async function promoteRole(p:DemandParticipantView){
+  await api('task-space/agent-pool/promote-role',{roleId:p.roleId,project:space.projectKey})
+  await app.refresh?.()
+  notice(`已将「${p.roleName}」转为常驻智能体`)
+ }
+
+ async function openSession(p:DemandParticipantView,s:DemandParticipantSessionView){
+  if(isArchived||!s.archived){
+   app.go('chats/'+s.chatId)
+   return false
+  }
+  const res=await recallPeerSessions(app,{
+   project:space.projectKey,
+   branch:s.branch||demand.branches[0]||null,
+   chatIds:[s.chatId]
+  })
+  notice(res.rehydrated?`已重挂分支工作树并捞回 ${p.roleName}`:`已捞回 ${p.roleName} 原会话`)
+  if(res.primaryChatId)app.go('chats/'+res.primaryChatId)
+ }
+
+ return <section className="dwSection stack" id="demand-participants">
+  <div className="line wrap sectionHead">
+   <UsersRound/><b>本需求参与智能体</b>
+   <small className="tabCount">{demand.participants.length}</small>
+   <span className="grow"/>
+   {!isArchived&&(demand.branches.length>0||demand.participants.some(p=>p.sessions.length>0))&&<button type="button" className="border compactBtn" onClick={onOpenRecall}><RotateCcw/>捞回角色返工</button>}
+  </div>
+  {demand.participants.length>0?<div className="participantGrid">
+   {demand.participants.map(p=>{
+    const isExpanded=expandAll||(openRoles[p.roleId]??p.sessions.length<=1)
+    const dutyText=p.duties.length>0?p.duties.join(' · '):p.assignedTaskCount>0?`${p.completedTaskCount}/${p.assignedTaskCount} 子任务`:'参与协作'
+    return <article key={p.roleId} className="participantCard stack">
+     <div className="line wrap participantHead">
+      <Avatar role={{name:p.roleName,avatar:p.roleAvatar}}/>
+      <div className="grow cut">
+       <div className="line wrap participantNameRow">
+        <b className="cut">{p.roleName}</b>
+        {p.isLead&&<small className="chip subtopicChip">负责人</small>}
+        {p.permissionMode==='plan'&&<small className="chip">只读</small>}
+        {p.isEphemeral&&<small className="chip ephemeralChip">临时补位</small>}
+       </div>
+       <small className="cut" title={dutyText}>{dutyText}</small>
+      </div>
+      <span className={'pulsePill '+p.activeState}><i/>{participantStateLabels[p.activeState]}</span>
+      {p.isEphemeral&&<Action className="border compactBtn promoteRoleBtn" submit={()=>promoteRole(p)}>转为常驻</Action>}
+     </div>
+     {p.sessions.length>0&&<div className="participantSessions stack">
+      {p.sessions.length>1&&<button type="button" className="linkBtn selfStart sessionToggleBtn" aria-expanded={isExpanded} onClick={()=>toggleRole(p.roleId)}>
+       {isExpanded?<><ChevronUp/>收起 {p.sessions.length} 段会话</>:<><ChevronDown/>展开 {p.sessions.length} 段会话</>}
+      </button>}
+      {isExpanded&&<div className="line wrap sessionPills">
+       {p.sessions.map(s=><Action key={s.chatId} className={'peerPill'+(s.archived?' isArchived':'')} title={isArchived?`只读查看历史会话（不唤醒）：${s.title}`:s.archived?`点击捞回 ${p.roleName}：${s.title}`:`打开 ${p.roleName}：${s.title}`} submit={()=>openSession(p,s)}>
+        <MessagesSquare/>
+        <span className="cut">{s.title}</span>
+        {s.branch&&<small className="peerBranchTag cut">{s.branch}</small>}
+        {!isArchived&&(s.runState==='running'||s.runState==='queued')&&<i className="peerDot running" aria-hidden="true"/>}
+        {s.archived&&<small className="peerArchTag">{isArchived?'只读':'已归档'}</small>}
+       </Action>)}
+      </div>}
+     </div>}
+    </article>
+   })}
+  </div>:<p className="proseEmpty">暂未登记参与智能体。</p>}
+ </section>
+}
+
+function DemandWorkspace({demand:boardDemand,boardTasks,space,managerTarget,onBack,onAddSubtask,onOpenTask,onOpenRecall}:{
+ demand:NormalizedDemand
+ boardTasks:readonly any[]
+ space:any
+ managerTarget:{chatId:string,pulse:any}|null
+ onBack:()=>void
+ onAddSubtask:(demand:NormalizedDemand)=>void
+ onOpenTask:(task:any,demand:NormalizedDemand)=>void
+ onOpenRecall:(demand:NormalizedDemand,mode:'recall'|'rework'|'reopen',initialNote?:string)=>void
+}){
+ const app=useApp()
+ const {data:detail}=useGet(!boardDemand.synthetic?`task-space/demands/${encodeURIComponent(boardDemand.demandId)}`:undefined,app.pulse)
+ const hasFreshDetail=detail?.demand?.demandId===boardDemand.demandId&&(Number(detail.demand.revision)||0)>=(boardDemand.revision||0)
+ const demand:NormalizedDemand=useMemo(()=>{
+  if(hasFreshDetail){
+   const merged=normalizeBoardDemands(app,{space,demands:[detail.demand],tasks:Array.isArray(detail.tasks)?detail.tasks:boardTasks})
+   return merged.demands[0]||boardDemand
+  }
+  return boardDemand
+ },[hasFreshDetail,detail,boardDemand,app,space,boardTasks])
+ const tasks:readonly any[]=hasFreshDetail&&Array.isArray(detail.tasks)?detail.tasks:boardTasks
+ const shares:readonly any[]=hasFreshDetail&&Array.isArray(detail.shares)?detail.shares:[]
+
+ const isArchived=demand.status==='archived'
+ const isPendingGate=demand.status==='awaiting_plan'||demand.status==='awaiting_merge'
+ const [nextDraft,setNextDraft]=useState<{text:string,owner:DemandNextStepOwner,revision:number}|null>(null)
+ const [briefDraft,setBriefDraft]=useState<{brief:string,branchesText:string,allowPathsText:string,revision:number}|null>(null)
+ const [expandAllSessions,setExpandAllSessions]=useState(false)
+ const totalSessions=demand.participants.reduce((sum,p)=>sum+p.sessions.length,0)
+ const sha=demand.mergeCommitSha||demand.latestCommitSha
+
+ const openTasks=tasks.filter(t=>(t.effectiveStatus||t.status)!=='done')
+ const doneTasks=tasks.filter(t=>(t.effectiveStatus||t.status)==='done')
+
+ async function toggleIsolated(){
+  const next=!demand.isolatedExperiment
+  await api(`task-space/demands/${encodeURIComponent(demand.demandId)}/gate`,{
+   action:'set_isolated',
+   isolatedExperiment:next,
+   expectedRevision:demand.revision
+  })
+  notice(next?'已标记为仅实验不合入':'已解除该需求的实验隔离')
+ }
+
+ async function saveNextStep(){
+  if(!nextDraft)return
+  await api(`task-space/demands/${encodeURIComponent(demand.demandId)}`,{
+   expectedRevision:nextDraft.revision,
+   nextStepText:nextDraft.text.trim(),
+   nextStepOwner:nextDraft.owner
+  },'PATCH')
+  setNextDraft(null)
+  notice('下一步已更新')
+ }
+
+ async function saveBrief(){
+  if(!briefDraft)return
+  await api(`task-space/demands/${encodeURIComponent(demand.demandId)}`,{
+   expectedRevision:briefDraft.revision,
+   briefMarkdown:briefDraft.brief,
+   branches:fromLines(briefDraft.branchesText),
+   allowPaths:fromLines(briefDraft.allowPathsText)
+  },'PATCH')
+  setBriefDraft(null)
+  notice('需求说明已保存')
+ }
+
+ async function archiveDemand(){
+  if(!await askConfirm({
+   title:`归档完结需求「${demand.title}」？`,
+   description:'归档后该需求将移入「已完结历史」以只读模式保留，本需求创建的临时补位角色将自动归档。随时可显式重开返工。',
+   action:'归档完结'
+  }))return false
+  await api(`task-space/demands/${encodeURIComponent(demand.demandId)}/gate`,{
+   action:'archive',
+   expectedRevision:demand.revision
+  })
+  if(demand.ephemeralRoleIds.length>0)await app.refresh?.()
+  notice('需求已归档完结')
+ }
+
+ return <div className="demandWorkspace stack">
+  <div className="dwHeader stack">
+   <div className="line wrap dwCrumb" role="navigation" aria-label="需求路径">
+    <button type="button" className="crumbBack" onClick={onBack}><ArrowLeft/>全部需求</button>
+    <span className="crumbSep" aria-hidden="true">/</span>
+    <span className="cut crumbCurrent">{demand.title}</span>
+   </div>
+   <div className="line wrap dwTitleRow">
+    <h1 className="dwTitle">{demand.title}</h1>
+    <span className={'demandStatus ds-'+demand.effectiveStatus}>{demandStatuses[demand.effectiveStatus]}</span>
+    {!isArchived&&<Action className={'wsIsoBtn'+(demand.isolatedExperiment?' isIsolated':'')} aria-pressed={demand.isolatedExperiment} title="仅实验不合入：禁止自动合入基准分支" submit={toggleIsolated}>
+     <FlaskConical/>{demand.isolatedExperiment?'仅实验不合入':'仅实验'}
+    </Action>}
+    <span className="grow"/>
+    {!isArchived&&<div className="line wrap dwActions">
+     <button type="button" className="border compactBtn" onClick={()=>setBriefDraft({brief:demand.briefMarkdown,branchesText:toLines(demand.branches),allowPathsText:toLines(demand.allowPaths),revision:demand.revision})}><Pencil/>编辑需求说明</button>
+     <button type="button" className="primary compactBtn" onClick={()=>onAddSubtask(demand)}><Plus/>添加子任务</button>
+     <Action className="border compactBtn" submit={archiveDemand}><Archive/>归档完结</Action>
+    </div>}
+   </div>
+   <div className="line wrap dwMetaRow">
+    {demand.branches.length>0
+     ?demand.branches.map(b=><code key={b} className="wsBranch cut"><GitBranch/> {b}</code>)
+     :<small className="chip mutedChip">无分支</small>}
+    {sha&&<button type="button" className="commitChip commitBtn" title={'复制完整 SHA：'+sha} onClick={()=>run(()=>copyText(sha))}><GitCommitHorizontal/>{sha.slice(0,8)}</button>}
+    {demand.allowPaths.length>0&&<small className="chip" title={demand.allowPaths.join(', ')}>允许路径：{demand.allowPaths.join('、')}</small>}
+    <small>{demand.taskStats.total>0?`子任务 ${demand.taskStats.completed}/${demand.taskStats.total}`:'直推需求'}</small>
+   </div>
+  </div>
+
+  {isArchived&&<section className="archiveReadOnlyBanner line wrap" role="status">
+   <Eye className="bannerIcon"/>
+   <span className="grow">
+    <b>已完结历史归档 · 当前为只读查阅，不会唤醒后台进程</b>
+    {demand.archivedAt&&<small>归档于 {date(demand.archivedAt)}{sha?` · 提交 ${sha.slice(0,8)}`:''}</small>}
+   </span>
+   <button type="button" className="border compactBtn" disabled={totalSessions===0} onClick={()=>{setExpandAllSessions(true);document.getElementById('demand-participants')?.scrollIntoView?.({behavior:'smooth',block:'nearest'})}}>
+    <MessagesSquare/>只读查看历史会话{totalSessions>0?` (${totalSessions})`:''}
+   </button>
+   <button type="button" className="primary compactBtn" onClick={()=>onOpenRecall(demand,'reopen')}>
+    <RotateCcw/>重开需求并捞回角色返工
+   </button>
+  </section>}
+
+  {isPendingGate&&<section className="focusBand stack">
+   <DemandGateCard key={demand.demandId+':'+demand.status+':'+demand.revision} demand={demand} managerTarget={managerTarget} inWorkspace onRework={(d,n)=>onOpenRecall(d,'rework',n)}/>
+  </section>}
+
+  <section className="nextStepStrip stack">
+   {nextDraft?<div className="stack">
+    <Field label="下一步" placeholder="明确接下来要完成的一件事…" value={nextDraft.text} maxLength={280} on={(text:string)=>setNextDraft({...nextDraft,text})}/>
+    <div className="line wrap">
+     <label className="inlinePickLabel">当前负责方<Pick label="当前负责方" options={options(demandNextStepOwners)} value={nextDraft.owner} on={(owner:DemandNextStepOwner)=>setNextDraft({...nextDraft,owner})}/></label>
+     <span className="grow"/>
+     <button type="button" onClick={()=>setNextDraft(null)}>取消</button>
+     <Action className="primary" submit={saveNextStep}>保存下一步</Action>
+    </div>
+   </div>:<div className="line wrap">
+    <span className="nextStepLabel">下一步：</span>
+    <b className="grow nextStepValue">{demand.nextStepText.trim()||(isArchived?'本需求已完结归档':'尚未填写下一步')}</b>
+    <span className="chip">{demandNextStepOwners[demand.nextStepOwner]}</span>
+    {demand.nextStepUpdatedAt&&<small>{formatRelativeTime(demand.nextStepUpdatedAt)}</small>}
+    {!isArchived&&<button type="button" className="border compactBtn" onClick={()=>setNextDraft({text:demand.nextStepText,owner:demand.nextStepOwner,revision:demand.revision})}><Pencil/>更新下一步</button>}
+   </div>}
+  </section>
+
+  <DemandParticipants demand={demand} space={space} isArchived={isArchived} expandAll={expandAllSessions} onOpenRecall={()=>onOpenRecall(demand,'recall')}/>
+
+  <section className="dwSection demandBriefCard stack">
+   <div className="line wrap sectionHead">
+    <FileText/><b className="grow">本需求目标与方案黑板</b>
+    <small className="chip mutedChip">仅限本需求隔离</small>
+    {!isArchived&&!briefDraft&&<button type="button" className="border compactBtn" onClick={()=>setBriefDraft({brief:demand.briefMarkdown,branchesText:toLines(demand.branches),allowPathsText:toLines(demand.allowPaths),revision:demand.revision})}><Pencil/>编辑</button>}
+   </div>
+   {briefDraft?<div className="stack">
+    <Field label="目标、非目标与方案说明（Markdown）" multi rows={8} placeholder="仅沉淀本需求的目标、非目标、边界限制与交付结论…" value={briefDraft.brief} on={(brief:string)=>setBriefDraft({...briefDraft,brief})}/>
+    <div className="twocol">
+     <Field label="关联分支（每行一条）" multi rows={3} placeholder="feat/..." value={briefDraft.branchesText} on={(branchesText:string)=>setBriefDraft({...briefDraft,branchesText})}/>
+     <Field label="本需求允许改动路径（每行一条）" multi rows={3} placeholder="ui-redesign/src/..." value={briefDraft.allowPathsText} on={(allowPathsText:string)=>setBriefDraft({...briefDraft,allowPathsText})}/>
+    </div>
+    <div className="line"><button type="button" onClick={()=>setBriefDraft(null)}>取消</button><span className="grow"/><Action className="primary" submit={saveBrief}>保存需求说明</Action></div>
+   </div>:demand.briefMarkdown.trim()?<div className="proseBody"><Rich text={demand.briefMarkdown}/></div>:<p className="proseEmpty">尚未填写本需求的目标与方案说明（严格隔离于项目其他需求）。</p>}
+  </section>
+
+  <section className="dwSection demandTasksSection stack">
+   <div className="line wrap sectionHead">
+    <List/><b>子任务与执行步骤</b>
+    <small className="tabCount">{tasks.length}</small>
+    <span className="grow"/>
+    {!isArchived&&<button type="button" className="border compactBtn" onClick={()=>onAddSubtask(demand)}><Plus/>添加子任务</button>}
+   </div>
+   {openTasks.length>0&&<div className="wsOpenTasks">
+    {openTasks.map((t:any)=><Card key={t.taskId} t={t} archived={isArchived} open={(tab=0)=>onOpenTask({...t,tab},demand)}/>)}
+   </div>}
+   <DoneCompactGroup tasks={doneTasks} openTask={(t:any)=>onOpenTask({...t,tab:0},demand)}/>
+   {tasks.length===0&&<p className="proseEmpty">当前无子任务（轻量需求可直接推进，无需强行拆解）。</p>}
+  </section>
+
+  {shares.some((s:any)=>!s.revokedAt)&&<section className="dwSection stack">
+   <div className="line wrap sectionHead"><Share2/><b>本需求关联共享对话</b></div>
+   <Packets items={shares}/>
+  </section>}
+ </div>
+}
+
+function NewDemandModal({space,pool,activeDemands,hasManager,initialDest,close}:{
+ space:any
+ pool:ResolvedAgentPool
+ activeDemands:readonly NormalizedDemand[]
+ hasManager:boolean
+ initialDest?:'active'|'inbox'
+ close:()=>void
+}){
+ const app=useApp()
+ const [dest,setDest]=useState<'active'|'inbox'|'subtask'>(initialDest||(hasManager?'active':'inbox'))
+ const [targetDemandId,setTargetDemandId]=useState<string>(activeDemands[0]?.demandId||'')
+ const [title,setTitle]=useState('')
+ const [brief,setBrief]=useState('')
+ const [leadRoleId,setLeadRoleId]=useState('')
+ const [isolatedExperiment,setIsolatedExperiment]=useState(false)
+
+ const leadOptions=[
+  {id:'',label:hasManager?'交给 Manager 安排':'暂不指定（待认领）'},
+  ...poolRoleOptions(app,pool.config,space,null,pool.ephemeralRoleIds)
+ ]
+ const targetDemand=activeDemands.find(d=>d.demandId===targetDemandId)
+ const canSubmit=Boolean(title.trim())&&(dest!=='subtask'||Boolean(targetDemandId))
+
+ const previewHint=dest==='active'
+  ?(hasManager?'将作为新需求立项并唤醒 Manager':'尚未指定 Manager，将先立项为进行中')
+  :dest==='inbox'
+   ?'仅存入待整理备忘，不唤醒智能体'
+   :targetDemand?`将作为子任务加入「${targetDemand.title}」`:'请选择目标在途需求'
+
+ async function submit(){
+  const cleanTitle=title.trim().slice(0,160)
+  const cleanBrief=brief.trim()
+  if(dest==='subtask'){
+   await api(tasksPath,{
+    project:space.projectKey,
+    operationId:id(),
+    demandId:targetDemandId,
+    title:cleanTitle,
+    category:'feature',
+    status:'backlog',
+    goalSummary:cleanBrief
+   })
+   notice('已作为子任务加入需求')
+  }else if(dest==='inbox'){
+   await api('task-space/demands',{
+    project:space.projectKey,
+    operationId:id(),
+    title:cleanTitle,
+    ...(cleanBrief?{briefMarkdown:cleanBrief}:{}),
+    status:'inbox',
+    ...(leadRoleId?{leadRoleId}:{}),
+    dispatchToManager:false
+   })
+   notice('已记录到待整理备忘')
+  }else{
+   await api('task-space/demands',{
+    project:space.projectKey,
+    operationId:id(),
+    title:cleanTitle,
+    ...(cleanBrief?{briefMarkdown:cleanBrief}:{}),
+    status:'active',
+    ...(leadRoleId?{leadRoleId}:{}),
+    ...(isolatedExperiment?{isolatedExperiment:true}:{}),
+    dispatchToManager:hasManager
+   })
+   notice(hasManager?'已立项并交给 Manager 推进':'已创建进行中需求')
+  }
+  close()
+ }
+
+ return <Modal title="新建录入" sub="提交前确认落点与接收方" wide close={close}>
+  <div className="destGrid" role="group" aria-label="选择录入落点">
+   <button type="button" className="destOption stack" aria-pressed={dest==='active'} onClick={()=>setDest('active')}>
+    <b className="line"><Send/>新需求 · 交给 Manager 推进</b>
+    <small>{hasManager?'立项为进行中并通知 Manager':'立项为进行中（待指定 Manager）'}</small>
+   </button>
+   <button type="button" className="destOption stack" aria-pressed={dest==='inbox'} onClick={()=>setDest('inbox')}>
+    <b className="line"><Inbox/>新需求 · 仅记录到待整理备忘</b>
+    <small>先收下想法，不唤醒任何智能体</small>
+   </button>
+   <button type="button" className="destOption stack" aria-pressed={dest==='subtask'} disabled={!activeDemands.length} onClick={()=>setDest('subtask')}>
+    <b className="line"><Plus/>加为现有在途需求的子任务</b>
+    <small>{activeDemands.length?'挂接到已有进行中需求下':'当前无进行中需求可选'}</small>
+   </button>
+  </div>
+
+  {dest==='subtask'&&<label>目标在途需求
+   <Pick label="目标在途需求" options={activeDemands.map(d=>({id:d.demandId,label:d.title,hint:demandStatuses[d.effectiveStatus]}))} value={targetDemandId} on={setTargetDemandId}/>
+  </label>}
+
+  <Field label={dest==='subtask'?'子任务标题':'需求标题'} placeholder={dest==='inbox'?'一句话记下问题、想法或待办…':'可以独立决定与验收的一件事…'} value={title} on={setTitle} maxLength={160}/>
+  <Field label="目标与背景说明（可选）" multi rows={4} placeholder="目标、非目标、验收要点或补充背景（仅归属本条需求）…" value={brief} on={setBrief}/>
+
+  {dest!=='subtask'&&<label>负责人（可选）
+   <Pick label="负责人" options={leadOptions} value={leadRoleId} on={setLeadRoleId}/>
+  </label>}
+  {dest==='active'&&<label className="line"><input type="checkbox" checked={isolatedExperiment} onChange={e=>setIsolatedExperiment(e.target.checked)}/>标记为仅实验不合入</label>}
+
+  <ModalFoot close={close} left={<small>{previewHint}</small>}>
+   <Action className="primary" disabled={!canSubmit} submit={submit}>
+    {dest==='subtask'?'添加子任务':dest==='inbox'?'存入待整理':'立项并推进'}
+   </Action>
+  </ModalFoot>
+ </Modal>
+}
+
+function ConvertInboxModal({demand,activeDemands,space,overview,close}:{
+ demand:NormalizedDemand
+ activeDemands:readonly NormalizedDemand[]
+ space:any
+ overview:any
+ close:()=>void
+}){
+ const [targetId,setTargetId]=useState<string>(activeDemands[0]?.demandId||'')
+ const target=activeDemands.find(d=>d.demandId===targetId)
+
+ async function submitConvert(){
+  if(!targetId||!target)return false
+  await api(tasksPath,{
+   project:space.projectKey,
+   operationId:id(),
+   demandId:targetId,
+   title:demand.title.slice(0,160),
+   category:'feature',
+   status:'backlog',
+   goalSummary:demand.briefMarkdown||demand.title
+  })
+  try{
+   if(demand.synthetic&&demand.syntheticNoteId){
+    const notes=(overview.notes||[]).map((n:any)=>n.id===demand.syntheticNoteId?{...n,resolved:true}:n).map(cleanNotePayload)
+    await api('task-space/board',{project:space.projectKey,expectedRevision:space.revision,projectOverview:{notes}},'PATCH')
+   }else{
+    await api(`task-space/demands/${encodeURIComponent(demand.demandId)}/gate`,{
+     action:'archive',
+     summary:`已转为子任务并入：${target.title}`,
+     expectedRevision:demand.revision
+    })
+   }
+   notice(`已转为「${target.title}」的子任务`)
+  }catch{
+   notice('子任务已创建，但原备忘归档失败，请刷新后手动归档')
+  }
+  close()
+ }
+
+ return <Modal title="转为在途需求子任务" sub={demand.title} close={close}>
+  <label>选择目标在途需求
+   <Pick label="选择目标在途需求" options={activeDemands.map(d=>({id:d.demandId,label:d.title,hint:demandStatuses[d.effectiveStatus]}))} value={targetId} on={setTargetId}/>
+  </label>
+  <small>确认后将在目标需求下新建一条子任务，并将当前备忘归档。</small>
+  <ModalFoot close={close}>
+   <Action className="primary" disabled={!targetId} submit={submitConvert}>确认转入</Action>
+  </ModalFoot>
+ </Modal>
+}
+
+function MilestoneLedger({data}:{data:any}){
+ const s=data.space
+ const overview=data.projectOverview||s.projectOverview||EMPTY_OVERVIEW
+ const milestones:readonly any[]=overview.milestones||[]
+ const [draft,setDraft]=useState<any>(null)
+
+ const lockedCount=milestones.filter(m=>m.status==='locked_pass').length
+ const verifiedCount=milestones.filter(m=>m.status==='locked_pass'||m.status==='verified').length
+ const openNew=()=>setDraft({id:undefined,title:'',status:'planned',branch:'',commitSha:'',summary:'',revision:s.revision})
+ const openEdit=(m:any)=>setDraft({id:m.id,title:m.title,status:m.status,branch:m.branch||'',commitSha:m.commitSha||'',summary:m.summary||'',revision:s.revision})
+
+ async function saveMilestones(nextList:any[],revision:number,msg:string){
+  await api('task-space/board',{
+   project:s.projectKey,
+   expectedRevision:revision,
+   projectOverview:{milestones:nextList.map(cleanMilestonePayload)}
+  },'PATCH')
+  notice(msg)
+ }
+
+ async function submitDraft(){
+  if(!draft)return
+  const entry={id:draft.id,title:draft.title,status:draft.status,branch:draft.branch,commitSha:draft.commitSha,summary:draft.summary}
+  const next=draft.id?milestones.map(m=>m.id===draft.id?entry:m):[entry,...milestones]
+  await saveMilestones(next,draft.revision,draft.id?'里程碑已更新':'里程碑已添加')
+  setDraft(null)
+ }
+
+ async function removeMilestone(m:any){
+  if(!await askConfirm({title:'删除里程碑「'+m.title+'」？',description:'删除后将从项目大版本里程碑账本中移除该记录，不影响关联需求或 Git 提交。',action:'删除里程碑',tone:'danger'}))return false
+  await saveMilestones(milestones.filter(x=>x.id!==m.id),s.revision,'里程碑已删除')
+ }
+
+ return <section className="ledgerSection stack">
+  <div className="line wrap sectionHead">
+   <Flag/><b>大版本里程碑账本</b>
+   <small className="grow">已锁定 {lockedCount} · 已核验 {verifiedCount} · 共 {milestones.length}</small>
+   {!draft&&<button type="button" className="border compactBtn" onClick={openNew}><Plus/>新增里程碑</button>}
+  </div>
+  {draft&&<div className="inlineEditorCard stack">
+   <Field label="里程碑名称" placeholder="例如：M3 移动端适配封板" value={draft.title} on={(title:string)=>setDraft({...draft,title})} maxLength={160}/>
+   <div className="twocol">
+    <label>状态<Pick label="里程碑状态" options={options(milestoneStatuses)} value={draft.status} on={(status:string)=>setDraft({...draft,status})}/></label>
+    <Field label="关联分支（可选）" placeholder="如 main" value={draft.branch} on={(branch:string)=>setDraft({...draft,branch})} maxLength={120}/>
+   </div>
+   <Field label="交付 Commit（可选）" placeholder="如 7032e7f" value={draft.commitSha} on={(commitSha:string)=>setDraft({...draft,commitSha})} maxLength={64}/>
+   <Field label="验收摘要（可选）" multi rows={2} placeholder="核心交付、门禁结果或封板说明…" value={draft.summary} on={(summary:string)=>setDraft({...draft,summary})}/>
+   <div className="line"><button type="button" onClick={()=>setDraft(null)}>取消</button><span className="grow"/><Action className="primary" disabled={!draft.title.trim()} submit={submitDraft}>{draft.id?'保存里程碑':'添加里程碑'}</Action></div>
+  </div>}
+  {milestones.length>0?<div className="milestoneList stack">
+   {milestones.map(m=><article key={m.id} className={'milestoneRow ms-'+m.status}>
+    <div className="line wrap milestoneTop">
+     <span className={'chip msPill ms-'+m.status}>{m.status==='locked_pass'&&<Lock/>}{milestoneStatuses[m.status as keyof typeof milestoneStatuses]||m.status}</span>
+     <b className="grow milestoneTitle">{m.title}</b>
+     {m.branch&&<small className="chip"><GitBranch/>{m.branch}</small>}
+     {m.commitSha&&<button type="button" className="commitChip commitBtn" title={'复制 SHA：'+m.commitSha} onClick={()=>run(()=>copyText(m.commitSha))}><GitCommitHorizontal/>{m.commitSha.slice(0,8)}</button>}
+     <small>{date(m.updatedAt)}</small>
+     <Icon i={Pencil} label={'编辑里程碑：'+m.title} doIt={()=>openEdit(m)}/>
+     <Action className="icon subtleDanger" aria-label={'删除里程碑：'+m.title} title="删除里程碑" submit={()=>removeMilestone(m)}><Trash2/></Action>
+    </div>
+    {m.summary&&<div className="milestoneSummary"><Rich text={m.summary}/></div>}
+   </article>)}
+  </div>:!draft&&<p className="proseEmpty">尚无大版本里程碑记录，可按需沉淀重要封板与验收 Commit。</p>}
+ </section>
+}
+
+function ProjectCharterModal({data,onLiftGlobalIsolation,close}:{data:any,onLiftGlobalIsolation:()=>Promise<any>,close:()=>void}){
+ const s=data.space
+ const overview=data.projectOverview||s.projectOverview||EMPTY_OVERVIEW
+ const conv=s.conventions||{branchPolicy:'verify_then_merge',baseBranch:'',branchPrefix:'feat/',docPaths:[],protectedPaths:[],verificationCommands:[],reviewPolicy:'none'}
+ const detectedDocs:readonly string[]=data.detectedDocPaths||[]
+ const [summaryDraft,setSummaryDraft]=useState<{text:string,revision:number}|null>(null)
+ const [convDraft,setConvDraft]=useState<any>(null)
+
+ // Strictly durable positioning — zero fallback to retired space.blackboardMarkdown.
+ const ownSummary=(overview.summary||'').trim()
+ const activeDocsList=convDraft?fromLines(convDraft.docsText):conv.docPaths||[]
+ const displayDocs=conv.docPaths?.length>0?conv.docPaths:detectedDocs
+
+ const openConvEdit=()=>setConvDraft({
+  branchPolicy:conv.branchPolicy||'verify_then_merge',
+  baseBranch:conv.baseBranch||'',
+  branchPrefix:conv.branchPrefix??'feat/',
+  docsText:toLines(conv.docPaths),
+  protectedText:toLines(conv.protectedPaths),
+  verifyText:toLines(conv.verificationCommands),
+  reviewPolicy:conv.reviewPolicy||'none',
+  revision:s.revision
+ })
+
+ const toggleDetectedDoc=(doc:string)=>{
+  if(!convDraft)return
+  const current=fromLines(convDraft.docsText)
+  const next=current.includes(doc)?current.filter(x=>x!==doc):[...current,doc]
+  setConvDraft({...convDraft,docsText:toLines(next)})
+ }
+
+ async function saveSummary(){
+  if(!summaryDraft)return
+  await api('task-space/board',{
+   project:s.projectKey,
+   expectedRevision:summaryDraft.revision,
+   projectOverview:{summary:summaryDraft.text}
+  },'PATCH')
+  setSummaryDraft(null);notice('项目定位已保存')
+ }
+
+ async function saveConventions(){
+  if(!convDraft)return
+  await api('task-space/board',{
+   project:s.projectKey,
+   expectedRevision:convDraft.revision,
+   conventions:{
+    branchPolicy:convDraft.branchPolicy,
+    baseBranch:convDraft.baseBranch.trim(),
+    branchPrefix:convDraft.branchPrefix.trim(),
+    docPaths:fromLines(convDraft.docsText),
+    protectedPaths:fromLines(convDraft.protectedText),
+    verificationCommands:fromLines(convDraft.verifyText),
+    reviewPolicy:convDraft.reviewPolicy
+   }
+  },'PATCH')
+  setConvDraft(null);notice('项目约定已保存')
+ }
+
+ return <Modal title="项目资料与红线" sub={s.projectKey} wide close={close}>
+  <section className="charterSection stack">
+   <div className="line wrap sectionHead">
+    <Compass/><b className="grow">项目长期定位</b>
+    {!summaryDraft&&<button type="button" className="border compactBtn" onClick={()=>setSummaryDraft({text:ownSummary,revision:s.revision})}><Pencil/>编辑项目定位</button>}
+   </div>
+   {summaryDraft?<div className="stack">
+    <Field label="长期定位与架构边界（Markdown）" multi rows={5} placeholder="仅沉淀项目长期定位与边界，勿写入单次需求的临时禁令…" value={summaryDraft.text} on={(text:string)=>setSummaryDraft({...summaryDraft,text})}/>
+    <div className="line"><button type="button" onClick={()=>setSummaryDraft(null)}>取消</button><span className="grow"/><Action className="primary" submit={saveSummary}>保存定位</Action></div>
+   </div>:ownSummary?<div className="proseBody"><Rich text={ownSummary}/></div>:<p className="proseEmpty">尚未填写项目长期定位（单次需求说明请维护在各自需求工作页内）。</p>}
+  </section>
+
+  <hr className="modalDivider"/>
+
+  <section className="charterSection stack">
+   <div className="line wrap sectionHead">
+    <ShieldAlert/><b className="grow">仓库规范与全局红线</b>
+    {!convDraft&&<button type="button" className="border compactBtn" aria-label="编辑项目约定" onClick={openConvEdit}><Pencil/>编辑约定</button>}
+   </div>
+   {convDraft?<div className="stack">
+    <label>分支隔离策略<Pick label="分支隔离策略" options={options(branchPolicies)} value={convDraft.branchPolicy} on={(branchPolicy:string)=>setConvDraft({...convDraft,branchPolicy})}/></label>
+    <div className="twocol">
+     <Field label="基准分支" placeholder="如 main" value={convDraft.baseBranch} on={(baseBranch:string)=>setConvDraft({...convDraft,baseBranch})}/>
+     <Field label="分支前缀" placeholder="如 feat/" value={convDraft.branchPrefix} on={(branchPrefix:string)=>setConvDraft({...convDraft,branchPrefix})}/>
+    </div>
+    {detectedDocs.length>0&&<div className="docCapsules">
+     <small>仓库规范文档锚点（点击勾选）</small>
+     <div className="line wrap">{detectedDocs.map(doc=><button type="button" key={doc} className="docPill" aria-pressed={activeDocsList.includes(doc)} onClick={()=>toggleDetectedDoc(doc)}><FileText/>{doc}</button>)}</div>
+    </div>}
+    <Field label="规范文档路径（每行一条）" multi rows={3} placeholder="ARCHITECTURE.md&#10;AGENTS.md" value={convDraft.docsText} on={(docsText:string)=>setConvDraft({...convDraft,docsText})}/>
+    <Field label="受保护零改动路径（每行一条）" multi rows={3} placeholder="packages/**&#10;package*.json" value={convDraft.protectedText} on={(protectedText:string)=>setConvDraft({...convDraft,protectedText})}/>
+    <Field label="必跑验收门禁命令（每行一条）" multi rows={3} placeholder="npm run build&#10;npm run typecheck" value={convDraft.verifyText} on={(verifyText:string)=>setConvDraft({...convDraft,verifyText})}/>
+    <label>独立审查策略<Pick label="独立审查策略" options={options(reviewPolicies)} value={convDraft.reviewPolicy} on={(reviewPolicy:string)=>setConvDraft({...convDraft,reviewPolicy})}/></label>
+    <div className="line"><button type="button" onClick={()=>setConvDraft(null)}>取消</button><span className="grow"/><Action className="primary" submit={saveConventions}>保存约定</Action></div>
+   </div>:<div className="conventionsCard stack">
+    <div className="line wrap">
+     <small className={conv.branchPolicy==='isolated_no_merge'?'chip isolationChip':'chip'}>{branchPolicies[conv.branchPolicy as keyof typeof branchPolicies]||conv.branchPolicy}</small>
+     {conv.baseBranch&&<small className="chip">基准 {conv.baseBranch}</small>}
+     {conv.branchPrefix&&<small className="chip">前缀 {conv.branchPrefix}</small>}
+     <small className="chip">审查：{reviewPolicies[conv.reviewPolicy as keyof typeof reviewPolicies]||conv.reviewPolicy}</small>
+    </div>
+    {displayDocs.length>0&&<div className="line wrap">
+     {displayDocs.map((doc:string)=><button type="button" key={doc} className={'docPill'+(conv.docPaths?.includes(doc)?'':' mutedChip')} aria-pressed={Boolean(conv.docPaths?.includes(doc))} title={'复制路径：'+doc} onClick={()=>run(async()=>{await copyText(doc);notice('已复制 '+doc)})}><FileText/>{doc}</button>)}
+    </div>}
+    {conv.protectedPaths?.length>0&&<div className="stack compactList">
+     <small>受保护零改动路径（{conv.protectedPaths.length}）</small>
+     <div className="line wrap">{conv.protectedPaths.map((p:string)=><code key={p} className="commitChip">{p}</code>)}</div>
+    </div>}
+    {conv.verificationCommands?.length>0&&<div className="stack compactList">
+     <small>必跑验收门禁命令（{conv.verificationCommands.length}）</small>
+     <div className="line wrap">{conv.verificationCommands.map((cmd:string)=><code key={cmd} className="commitChip">{cmd}</code>)}</div>
+    </div>}
+    {conv.branchPolicy==='isolated_no_merge'&&<Action className="border compactBtn selfStart" submit={onLiftGlobalIsolation}>解除全局隔离（下沉至单需求）</Action>}
+   </div>}
+  </section>
+
+  <hr className="modalDivider"/>
+
+  <MilestoneLedger data={data}/>
+ </Modal>
+}
+
+function AgentPoolModal({data,pool,managerTarget,close}:{
+ data:any
+ pool:ResolvedAgentPool
+ managerTarget:{chatId:string,pulse:any}|null
+ close:()=>void
+}){
+ const app=useApp()
+ const s=data.space
+ const [draft,setDraft]=useState(()=>({
+  managerRoleId:s.managerRoleId||null as string|null,
+  managerChatId:s.managerChatId||null as string|null,
+  mode:pool.config.mode as 'all_active'|'selected',
+  allowedRoleIds:[...pool.config.allowedRoleIds],
+  recruitingPolicy:pool.config.recruitingPolicy as AgentRecruitingPolicy,
+  defaultReviewerRoleId:pool.config.defaultReviewerRoleId||null as string|null,
+  defaultVerifierRoleId:pool.config.defaultVerifierRoleId||null as string|null,
+  revision:s.revision
+ }))
+
+ const permanentMembers=pool.members.filter(m=>!m.isEphemeral&&!m.archived)
+ const permanentOptions=permanentMembers.map(m=>({
+  id:m.roleId,
+  label:m.name,
+  hint:m.permissionMode==='plan'?'只读规划':m.activeDemandCount>0?`忙于 ${m.activeDemandCount} 项需求`:undefined
+ }))
+ const projectChats=chatOptions((app.chats||[]).filter((c:any)=>c.status!=='archived'&&rootOf(app,c)===s.projectKey))
+
+ const toggleMember=(roleId:string)=>setDraft(prev=>({
+  ...prev,
+  allowedRoleIds:prev.allowedRoleIds.includes(roleId)?prev.allowedRoleIds.filter(x=>x!==roleId):[...prev.allowedRoleIds,roleId]
+ }))
+
+ async function savePool(){
+  await api('task-space/board',{
+   project:s.projectKey,
+   expectedRevision:draft.revision,
+   managerRoleId:draft.managerRoleId||null,
+   managerChatId:draft.managerChatId||null,
+   agentPool:{
+    mode:draft.mode,
+    allowedRoleIds:draft.allowedRoleIds,
+    recruitingPolicy:draft.recruitingPolicy,
+    defaultReviewerRoleId:draft.defaultReviewerRoleId||null,
+    defaultVerifierRoleId:draft.defaultVerifierRoleId||null
+   }
+  },'PATCH')
+  notice('智能体池与总管配置已保存')
+  close()
+ }
+
+ async function promoteEphemeral(roleId:string,name:string){
+  await api('task-space/agent-pool/promote-role',{roleId,project:s.projectKey})
+  await app.refresh?.()
+  notice(`已将「${name}」保留为常驻智能体`)
+ }
+
+ return <Modal title="智能体池与总管" sub="按需求动态指派，优先复用常驻配置" wide close={close}>
+  <section className="charterSection stack">
+   <div className="line wrap sectionHead">
+    <UserRound/><b className="grow">项目总管 (Manager)</b>
+    {managerTarget&&<button type="button" className="border compactBtn" onClick={()=>{close();app.go('chats/'+managerTarget.chatId)}}><MessagesSquare/>打开 Manager 主控对话</button>}
+   </div>
+   <div className="twocol">
+    <label>项目总管 (Manager)<Pick label="项目总管 (Manager)" options={[{id:null,label:'暂不指定'},...permanentOptions]} value={draft.managerRoleId} on={(managerRoleId:string|null)=>setDraft({...draft,managerRoleId})}/></label>
+    <label>关联 Manager 主对话<Pick label="关联 Manager 主对话" options={[{id:null,label:'自动匹配 / 暂不绑定'},...projectChats]} value={draft.managerChatId} on={(managerChatId:string|null)=>setDraft({...draft,managerChatId})}/></label>
+   </div>
+  </section>
+
+  <hr className="modalDivider"/>
+
+  <section className="charterSection stack">
+   <div className="line wrap sectionHead"><ShieldAlert/><b>招募与补位策略（方案 A）</b></div>
+   <div className="choiceList" role="radiogroup" aria-label="招募与补位策略">
+    {(['confirm_permanent_allow_ephemeral','pool_only','allow_permanent'] as const).map(key=>{
+     const meta=agentRecruitingPolicies[key]
+     const active=draft.recruitingPolicy===key
+     return <button type="button" key={key} role="radio" aria-checked={active} className={'choiceRow policyChoice'+(active?' isSelected':'')} onClick={()=>setDraft({...draft,recruitingPolicy:key})}>
+      <span className="policyRadioDot" aria-hidden="true"/>
+      <span className="grow stack policyText">
+       <span className="line wrap"><b>{meta.label}</b>{meta.recommended&&<small className="chip subtopicChip">推荐</small>}</span>
+       <small>{meta.hint}</small>
+      </span>
+     </button>
+    })}
+   </div>
+  </section>
+
+  <hr className="modalDivider"/>
+
+  <section className="charterSection stack">
+   <div className="line wrap sectionHead">
+    <UsersRound/><b className="grow">项目智能体池范围</b>
+   </div>
+   <Tabs value={draft.mode==='selected'?1:0} on={(i:number)=>setDraft({...draft,mode:i===1?'selected':'all_active'})} items={['允许全部活跃常驻智能体','仅限勾选的本项目智能体池']}/>
+   <div className="choiceList poolMemberList">
+    {permanentMembers.map(m=>{
+     const checked=draft.mode==='all_active'||draft.allowedRoleIds.includes(m.roleId)
+     const content=<>
+      <Avatar role={{name:m.name,avatar:m.avatar}}/>
+      <span className="grow cut"><b>{m.name}</b></span>
+      {m.permissionMode==='plan'&&<small className="chip">只读</small>}
+      {m.studioAuthority&&<small className="chip subtopicChip">总管权限</small>}
+      <small className={'chip'+(m.activeDemandCount>0?'':' mutedChip')}>{m.activeDemandCount>0?`忙于 ${m.activeDemandCount} 项需求`:'空闲'}</small>
+     </>
+     return draft.mode==='selected'
+      ?<label key={m.roleId} className="choiceRow poolMemberRow">
+       <input type="checkbox" checked={checked} onChange={()=>toggleMember(m.roleId)}/>
+       {content}
+      </label>
+      :<div key={m.roleId} className="choiceRow poolMemberRow isReadOnly">{content}</div>
+    })}
+    {!permanentMembers.length&&<small className="proseEmpty">暂无活跃常驻智能体，请先在「智能体」页创建。</small>}
+   </div>
+   <div className="twocol">
+    <label>默认代码审查角色（可选）<Pick label="默认代码审查角色" options={[{id:null,label:'自动匹配（优先只读）'},...permanentOptions]} value={draft.defaultReviewerRoleId} on={(defaultReviewerRoleId:string|null)=>setDraft({...draft,defaultReviewerRoleId})}/></label>
+    <label>默认测试验证角色（可选）<Pick label="默认测试验证角色" options={[{id:null,label:'暂不指定'},...permanentOptions]} value={draft.defaultVerifierRoleId} on={(defaultVerifierRoleId:string|null)=>setDraft({...draft,defaultVerifierRoleId})}/></label>
+   </div>
+  </section>
+
+  {pool.ephemeralRoles.length>0&&<>
+   <hr className="modalDivider"/>
+   <section className="charterSection stack">
+    <div className="line wrap sectionHead"><UserPlus/><b>当前需求临时补位角色</b><small className="tabCount">{pool.ephemeralRoles.length}</small></div>
+    <div className="choiceList">
+     {pool.ephemeralRoles.map(er=><div key={er.roleId} className="choiceRow poolMemberRow">
+      <Avatar role={{name:er.name,avatar:er.avatar}}/>
+      <span className="grow cut">
+       <b>{er.name}</b>
+       {er.demandTitle&&<small className="cut">所属需求：{er.demandTitle}</small>}
+      </span>
+      <small className="chip ephemeralChip">临时补位</small>
+      {er.archived&&<small className="chip mutedChip">已归档</small>}
+      <Action className="border compactBtn promoteRoleBtn" submit={()=>promoteEphemeral(er.roleId,er.name)}>保留为常驻智能体</Action>
+     </div>)}
+    </div>
+   </section>
+  </>}
+
+  <ModalFoot close={close}>
+   <Action className="primary" submit={savePool}>保存智能体池配置</Action>
+  </ModalFoot>
+ </Modal>
+}
+
+interface RecallPeerItem{
+ readonly chatId:string
+ readonly roleId:string|null
+ readonly role:any
+ readonly roleName:string
+ readonly title:string
+ readonly branch:string|null
+ readonly archived:boolean
+ readonly updatedAt:string
+}
+
+function PeerRecallModal({target,space,close}:{
+ target:{demand:NormalizedDemand,mode:'recall'|'rework'|'reopen',initialNote?:string}
+ space:any
+ close:()=>void
+}){
+ const app=useApp()
+ const {demand,mode,initialNote=''}=target
+ const primaryBranch=demand.branches[0]||null
+
+ const initialPeers=useMemo(()=>{
+  const map=new Map<string,RecallPeerItem>()
+  for(const p of demand.participants){
+   for(const s of p.sessions){
+    if(map.has(s.chatId))continue
+    map.set(s.chatId,{
+     chatId:s.chatId,
+     roleId:p.roleId,
+     role:{name:p.roleName,avatar:p.roleAvatar},
+     roleName:p.roleName,
+     title:s.title||p.roleName,
+     branch:s.branch||primaryBranch,
+     archived:s.archived,
+     updatedAt:s.updatedAt||''
+    })
+   }
+  }
+  return [...map.values()].sort((a,b)=>(b.updatedAt||'').localeCompare(a.updatedAt||''))
+ },[demand.participants,primaryBranch])
+
+ const [peers,setPeers]=useState<RecallPeerItem[]>(initialPeers)
+ const [chosen,setChosen]=useState<string[]>(initialPeers.length?[initialPeers[0].chatId]:[])
+ const touchedRef=useRef(false)
+ const [note,setNote]=useState(initialNote)
+ const [loading,setLoading]=useState(Boolean(primaryBranch))
+
+ const branchKey=demand.branches.join('\0')
+ useEffect(()=>{
+  let live=true
+  if(!demand.branches.length){setLoading(false);return}
+  Promise.all(demand.branches.map(br=>fetchBranchPeers(space.projectKey,br).then(list=>list?list.map((r:any)=>({...r,_branch:br})):null).catch((e:any)=>{if(live&&e?.message)notice(e.message);return null})))
+   .then(groups=>{
+    if(!live)return
+    const remote=groups.flatMap(g=>g||[])
+    if(!remote.length)return
+    const merged=new Map<string,RecallPeerItem>()
+    for(const p of initialPeers)merged.set(p.chatId,p)
+    for(const r of remote){
+     const prev=merged.get(r.chatId)
+     const role=r.roleId?by(app.roles||[],'roleId',r.roleId):prev?.role||null
+     merged.set(r.chatId,{
+      chatId:r.chatId,
+      roleId:r.roleId||prev?.roleId||null,
+      role:role||(r.roleAvatar?{name:r.roleName,avatar:r.roleAvatar}:{name:r.roleName||'智能体'}),
+      roleName:r.roleName||role?.name||prev?.roleName||'智能体',
+      title:r.title||prev?.title||r.roleName||'对话',
+      branch:r.branch||r._branch||prev?.branch||primaryBranch,
+      archived:r.status==='archived',
+      updatedAt:r.updatedAt||prev?.updatedAt||''
+     })
+    }
+    const list=[...merged.values()].sort((a,b)=>(b.updatedAt||'').localeCompare(a.updatedAt||''))
+    setPeers(list)
+    if(!touchedRef.current&&list.length>0)setChosen(prev=>prev.length?prev:[list[0].chatId])
+   })
+   .finally(()=>{if(live)setLoading(false)})
+  return()=>{live=false}
+ },[space.projectKey,branchKey])
+
+ const allSelected=peers.length>0&&chosen.length===peers.length
+ const toggleOne=(cid:string)=>{
+  touchedRef.current=true
+  setChosen(prev=>prev.includes(cid)?prev.filter(x=>x!==cid):[...prev,cid])
+ }
+ const toggleAll=()=>{
+  touchedRef.current=true
+  setChosen(allSelected?[]:peers.map(p=>p.chatId))
+ }
+
+ async function submitRecall(){
+  const cleanNote=note.trim()
+  if(mode==='rework'||mode==='reopen'){
+   await api(`task-space/demands/${encodeURIComponent(demand.demandId)}/gate`,{
+    action:mode,
+    ...(cleanNote?{summary:cleanNote}:{}),
+    expectedRevision:demand.revision
+   })
+  }
+
+  let primaryChatId:string|null=null
+  let rehydrated=false
+  if(chosen.length>0){
+   const peerById=new Map(peers.map(p=>[p.chatId,p]))
+   const byBranch=new Map<string,string[]>()
+   for(const cid of chosen){
+    const br=peerById.get(cid)?.branch||primaryBranch||''
+    const bucket=byBranch.get(br)||[]
+    bucket.push(cid)
+    byBranch.set(br,bucket)
+   }
+   try{
+    for(const [br,chatIds] of byBranch.entries()){
+     const res=await recallPeerSessions(app,{
+      project:space.projectKey,
+      branch:br||null,
+      chatIds,
+      ...(chosen.length===1&&cleanNote?{prompt:cleanNote}:{})
+     })
+     if(!primaryChatId&&res.primaryChatId)primaryChatId=res.primaryChatId
+     if(res.rehydrated)rehydrated=true
+    }
+   }catch(e){
+    app.invalidate?.()
+    throw e
+   }
+  }else{
+   app.invalidate?.()
+  }
+
+  notice(rehydrated?'已重挂分支工作树并捞回原会话':mode==='reopen'?'已重开需求并恢复所选角色':mode==='rework'?'已退回返工并恢复需求':'已捞回所选角色会话')
+  close()
+  if(primaryChatId)app.go('chats/'+primaryChatId)
+ }
+
+ const modalTitle=mode==='reopen'?'重开需求并捞回角色返工':mode==='rework'?'退回返工并唤醒角色':'捞回对等角色会话'
+ const previewCopy=mode==='reopen'
+  ?'确认后将把本需求从已完结历史重开为进行中；勾选的历史会话将被捞回（如有对应分支将尝试重挂工作树）。'
+  :mode==='rework'
+   ?'确认后将把本需求退回为进行中返工；勾选的会话将被唤醒。'
+   :'勾选需要捞回的对等角色会话。'
+
+ return <Modal title={modalTitle} sub={demand.title+(primaryBranch?` · ${primaryBranch}`:'')} close={close}>
+  <small>{previewCopy}</small>
+  {loading&&peers.length===0?<small>正在读取该需求的对等角色会话…</small>:peers.length>0?<>
+   {peers.length>1&&<label className="line"><input type="checkbox" checked={allSelected} onChange={toggleAll}/>全选全部对等角色会话（{peers.length}）</label>}
+   <div className="choiceList">{peers.map(p=><label key={p.chatId} className="choiceRow recallPeerRow">
+    <input type="checkbox" checked={chosen.includes(p.chatId)} onChange={()=>toggleOne(p.chatId)}/>
+    <Avatar role={p.role||{name:p.roleName}}/>
+    <span className="grow cut"><b>{p.roleName}</b> <small className="inlineSub cut">{p.title}</small></span>
+    {p.branch&&<small className="chip">{p.branch}</small>}
+    <small className="chip">{p.archived?'已归档':'活跃'}</small>
+    {p.updatedAt&&<small>{date(p.updatedAt)}</small>}
+   </label>)}</div>
+  </>:<small>该需求暂无已登记的对等角色会话，确认后将仅变更需求状态。</small>}
+  <Field label={mode==='recall'?'补充说明（可选）':'返工说明（可选）'} multi rows={2} placeholder="说明需要修改或继续推进的要点…" value={note} on={setNote}/>
+  <ModalFoot close={close}>
+   <Action className="primary" disabled={mode==='recall'&&chosen.length===0} submit={submitRecall}>
+    {mode==='reopen'?(chosen.length?`确认重开并捞回 (${chosen.length})`:'确认重开需求')
+     :mode==='rework'?(chosen.length?`退回并唤醒 (${chosen.length})`:'确认退回返工')
+     :(chosen.length?`捞回所选 (${chosen.length})`:'请选择角色')}
+   </Action>
+  </ModalFoot>
+ </Modal>
+}
+
+export function TaskSpace({project}:{project:string}){
+ const app=useApp()
+ const [viewMode,setViewMode]=saved('demandBoardView',0)
+ const [homeTab,setHomeTab]=useState(0)
+ const [searchQuery,setSearchQuery]=useState('')
+ const [branchFilter,setBranchFilter]=useState('')
+ const [selectedDemandId,setSelectedDemandId]=useState<string|null>(null)
+ const [modal,setModal]=useState<null|{kind:'new',dest?:'active'|'inbox'}|{kind:'charter'}|{kind:'pool'}>(null)
+ const [convertTarget,setConvertTarget]=useState<NormalizedDemand|null>(null)
+ const [detail,setDetail]=useState<any>(null)
+ const [recallTarget,setRecallTarget]=useState<{demand:NormalizedDemand,mode:'recall'|'rework'|'reopen',initialNote?:string}|null>(null)
  const [savingAutonomy,setSavingAutonomy]=useState(false)
- const [tools,H]=saved('projectTools',true),[drawer,O]=useState(false),[wide,W]=useState(innerWidth>=1200)
- useEffect(()=>{const m=matchMedia('(min-width:1200px)');m.onchange=()=>{W(m.matches);O(false)};return()=>{m.onchange=null}},[])
+ const scrollRef=useRef<HTMLDivElement>(null)
+ const savedScrollRef=useRef(0)
+
  const {data,error}=useGet(boardPath(project),app.pulse)
- const close=()=>D(null)
- const activeView=view===1?1:view===2?2:0
- const lane=(k:'backlog'|'in_progress'|'done')=>data.tasks.filter(t=>lifecycleLaneOf(t)===k)
- const attentionTasks=data?data.tasks.filter(t=>t.effectiveStatus==='needs_me'):[]
- const toggle=()=>wide?H(!tools):O(!drawer)
+ const activeView=viewMode===1?1:0
+ const manager=data?.space?.managerRoleId?by(app.roles||[],'roleId',data.space.managerRoleId):null
+ const hasManager=Boolean(manager&&!manager.archived)
  const managerTarget=resolveManagerChat(app,data)
  const isolated=data?.space?.conventions?.branchPolicy==='isolated_no_merge'
  const baseBranch=data?.space?.conventions?.baseBranch?.trim()||'main'
  const autonomyMode=(data?.space?.conventions?.autonomyMode||DEFAULT_AUTONOMY_MODE) as keyof typeof autonomyModes
- const progress=data?resolveProjectProgress(data):null
- const grouped=data?buildWorkstreamTracks(app,data):{activeTracks:[],completedTracks:[],pendingGates:[],unassignedOpenTasks:[],standaloneDoneTasks:[]}
- const totalAttention=grouped.pendingGates.length+attentionTasks.length
- const activeBadgeCount=grouped.activeTracks.length+grouped.unassignedOpenTasks.length
- const archivedDoneCount=activeView===0?grouped.completedTracks.length+grouped.standaloneDoneTasks.length:grouped.completedTracks.length
+ const overview=data?.projectOverview||data?.space?.projectOverview||EMPTY_OVERVIEW
+
+ const {demands,counts}=useMemo(()=>data?normalizeBoardDemands(app,data):{demands:[],counts:{active:0,inbox:0,archived:0,needsHuman:0}},[app,data])
+ const pool=useMemo(()=>data?resolveAgentPool(app,data,demands):null,[app,data,demands])
+
+ const activeDemands=useMemo(()=>demands.filter(d=>d.status!=='inbox'&&d.status!=='archived'),[demands])
+ const allBranches=useMemo(()=>{
+  const set=new Set<string>()
+  for(const d of demands){for(const b of d.branches)set.add(b)}
+  return [...set].sort()
+ },[demands])
+
+ const demandById=useMemo(()=>new Map(demands.map(d=>[d.demandId,d])),[demands])
+ const demandByTaskId=useMemo(()=>{
+  const map=new Map<string,NormalizedDemand>()
+  for(const d of demands){for(const tid of d.taskIds)map.set(tid,d)}
+  return map
+ },[demands])
+
+ const decisionItems=useMemo(()=>{
+  if(!data)return [] as DecisionItem[]
+  const map=new Map<string,DecisionItem>()
+  for(const d of demands){
+   if(d.status==='awaiting_merge'){
+    map.set('merge:'+d.demandId,{key:'merge:'+d.demandId,kind:'merge',updatedAt:d.updatedAt,demand:d})
+   }else if(d.status==='awaiting_plan'){
+    map.set('plan:'+d.demandId,{key:'plan:'+d.demandId,kind:'plan',updatedAt:d.updatedAt,demand:d})
+   }
+  }
+  for(const t of data.tasks||[]){
+   if(t.archivedAt||t.effectiveStatus!=='needs_me')continue
+   const parent=(t.demandId?demandById.get(t.demandId):undefined)||demandByTaskId.get(t.taskId)||null
+   if(parent?.status==='archived')continue
+   const qid=t.pulse?.pendingQuestion?.questionId||t.effectiveNeedsMeReason||'manual'
+   const key=`task:${t.taskId}:${qid}`
+   if(!map.has(key))map.set(key,{key,kind:'task',updatedAt:t.updatedAt||'',task:t,demand:parent})
+  }
+  const rank=(k:DecisionItem['kind'])=>k==='merge'?0:k==='plan'?1:2
+  return [...map.values()].sort((a,b)=>rank(a.kind)-rank(b.kind)||(b.updatedAt||'').localeCompare(a.updatedAt||''))
+ },[data,demands,demandById,demandByTaskId])
+
+ const filteredAll=useMemo(()=>demands.filter(d=>{
+  if(branchFilter&&!d.branches.includes(branchFilter))return false
+  if(searchQuery.trim()&&!matches(searchQuery,d.title,d.nextStepText,d.leadRoleName||'',d.branches.join(' ')))return false
+  return true
+ }),[demands,branchFilter,searchQuery])
+
+ const visibleTabDemands=useMemo(()=>filteredAll.filter(d=>homeTab===1?d.status==='inbox':homeTab===2?d.status==='archived':d.status!=='inbox'&&d.status!=='archived'),[filteredAll,homeTab])
+
+ const selectedDemand=selectedDemandId?demandById.get(selectedDemandId)||null:null
+ const selectedDemandTasks=useMemo(()=>{
+  if(!selectedDemand||!data)return []
+  const idSet=new Set(selectedDemand.taskIds)
+  return (data.tasks||[]).filter((t:any)=>!t.archivedAt&&(idSet.has(t.taskId)||t.demandId===selectedDemand.demandId))
+ },[selectedDemand,data])
+
+ const openDemand=(demandId:string)=>{
+  if(scrollRef.current)savedScrollRef.current=scrollRef.current.scrollTop
+  setSelectedDemandId(demandId)
+ }
+ const closeDemand=()=>{
+  setSelectedDemandId(null)
+ }
+
+ useLayoutEffect(()=>{
+  if(!selectedDemandId&&scrollRef.current){
+   scrollRef.current.scrollTop=savedScrollRef.current
+  }else if(selectedDemandId&&scrollRef.current){
+   scrollRef.current.scrollTop=0
+  }
+ },[selectedDemandId])
 
  async function changeAutonomyMode(next:string){
   if(!data||next===autonomyMode||savingAutonomy)return
@@ -871,111 +1416,98 @@ export function TaskSpace({project}){
   if(!data)return false
   if(!await askConfirm({
    title:'解除全局严格分支隔离？',
-   description:`解除后全局策略将切换为「核验通过后合并」（仍受放权模式合入前确认保护）。你随时可以在具体子话题分支上单独开启「仅实验不合入」。`,
-   action:'下沉至单分支'
+   description:'解除后全局策略将切换为「核验通过后合并」（仍受放权模式合入前确认保护）。你随时可以在具体需求上单独开启「仅实验不合入」。',
+   action:'下沉至单需求'
   }))return false
   await api('task-space/board',{
    project:data.space.projectKey,
    expectedRevision:data.space.revision,
    conventions:{branchPolicy:'verify_then_merge'}
   },'PATCH')
-  notice('已解除全局隔离，可按需在单分支开启「仅实验不合入」')
+  notice('已解除全局隔离，可按需在单需求开启「仅实验不合入」')
   app.invalidate()
  }
 
- const openCharter=()=>{setHomeTab(2);O(false)}
-
  return <main className="space">
- <header className="line spaceHead">
- {!app.sidebar&&<Icon i={PanelLeft} label="展开侧栏" doIt={()=>app.side(true)}/>}
- <Icon i={ArrowLeft} label="返回对话" doIt={()=>app.openProject('')}/>
- <b className="cut spaceTitle" title={project}>{data?.space.displayName||base(project)}</b>
- {data?.currentBranch&&<small className="cut branchTag"><GitBranch/> {data.currentBranch}</small>}
- {isolated&&<span className="isolationBadge" title={`严格分支隔离：禁止触碰或合入 ${baseBranch}`}><ShieldAlert/><span className="cut">严格分支隔离 · 禁合入 {baseBranch}</span><button type="button" className="isolationLiftBtn" title="解除全局隔离（下沉至单分支）" onClick={()=>run(liftGlobalIsolation)}>解除全局隔离（下沉至单分支）</button></span>}
- {data&&<Pick label="放权模式" width={320} options={autonomyModeOptions()} value={autonomyMode} on={changeAutonomyMode} button={<button type="button" className="pick autonomyPickBtn" aria-label="放权模式" disabled={savingAutonomy}><SlidersHorizontal/><span className="cut">{autonomyModes[autonomyMode]||autonomyMode}</span><ChevronDown/></button>}/>}
- <span className="grow"/>
- {managerTarget&&<button className="managerJump" onClick={()=>app.go('chats/'+managerTarget.chatId)}><MessagesSquare/><span>打开 Manager 对话</span>{managerTarget.pulse&&<small className={managerTarget.pulse.runState}>{pulseLabel[managerTarget.pulse.runState]}</small>}</button>}
- <Icon i={PanelRight} aria-pressed={wide?tools:drawer} label="派活、班底与项目宪章" doIt={toggle}/></header>
- {!data?<Empty>{error?.message||'正在读取任务空间…'}</Empty>:
- <div className="boardArea"><div className="scroll boardScroll">
- <div className="boardTitle line"><div className="grow boardTitleText"><h1>项目主页</h1><small className="cut" title={data.space.projectKey}>{data.space.projectKey}</small></div>
- <button className="primary" onClick={()=>D('new')}><Plus/>新建任务</button></div>
+  <header className="line spaceHead">
+   {!app.sidebar&&<Icon i={PanelLeft} label="展开侧栏" doIt={()=>app.side(true)}/>}
+   <Icon i={ArrowLeft} label="返回对话" doIt={()=>app.openProject('')}/>
+   <b className="cut spaceTitle" title={project}>{data?.space.displayName||base(project)}</b>
+   {data?.currentBranch&&<small className="cut branchTag"><GitBranch/> {data.currentBranch}</small>}
+   {isolated&&<span className="isolationBadge" title={`严格分支隔离：禁止触碰或合入 ${baseBranch}`}>
+    <ShieldAlert/><span className="cut">严格分支隔离 · 禁合入 {baseBranch}</span>
+    <button type="button" className="isolationLiftBtn" onClick={()=>run(liftGlobalIsolation)}>解除全局隔离</button>
+   </span>}
+   {data&&<Pick label="放权模式" width={320} options={autonomyModeOptions()} value={autonomyMode} on={changeAutonomyMode} button={<button type="button" className="pick autonomyPickBtn" aria-label="放权模式" disabled={savingAutonomy}><SlidersHorizontal/><span className="cut">{autonomyModes[autonomyMode]||autonomyMode}</span><ChevronDown/></button>}/>}
+   <span className="grow headSpacer"/>
+   {data&&<button type="button" className="border headActionBtn" onClick={()=>setModal({kind:'charter'})}><BookOpen/><span>项目资料与红线</span></button>}
+   {data&&<button type="button" className="border headActionBtn" onClick={()=>setModal({kind:'pool'})}><UsersRound/><span>智能体池与总管</span></button>}
+   {managerTarget&&<button type="button" className="managerJump" aria-label="打开 Manager 对话" onClick={()=>app.go('chats/'+managerTarget.chatId)}><MessagesSquare/><span>打开 Manager 对话</span>{managerTarget.pulse&&<small className={managerTarget.pulse.runState}>{pulseLabel[managerTarget.pulse.runState as keyof typeof pulseLabel]}</small>}</button>}
+   {data&&<button type="button" className="primary headPrimaryBtn" onClick={()=>setModal({kind:'new'})}><Plus/><span>新需求</span></button>}
+  </header>
 
- <div className="homeTabsBar line wrap">
-  <Tabs bar value={homeTab} on={setHomeTab} items={[
-   <>并行推进<small className="tabCount">{activeBadgeCount}</small></>,
-   <>问题与备忘池<small className="tabCount">{progress.openNotes}</small></>,
-   <>项目宪章与演进账<small className="tabCount">{progress.milestonesTotal}</small></>
-  ]}/>
-  <span className="grow"/>
-  {homeTab===0&&<Tabs value={activeView} on={V} items={[<><Waypoints/>按子话题战线</>,<><Columns3/>看板</>,<><List/>列表</>]}/>}
- </div>
+  {!data?<Empty>{error?.message||'正在读取任务空间…'}</Empty>:
+  <div className="boardArea">
+   <div ref={scrollRef} className="scroll boardScroll">
+    {selectedDemand&&pool
+     ?<DemandWorkspace
+       demand={selectedDemand}
+       boardTasks={selectedDemandTasks}
+       space={data.space}
+       managerTarget={managerTarget}
+       onBack={closeDemand}
+       onAddSubtask={d=>setDetail({kind:'new',demandId:d.demandId,demandTitle:d.title})}
+       onOpenTask={(t,d)=>setDetail({kind:'task',task:t,demand:d})}
+       onOpenRecall={(demand,mode,initialNote)=>setRecallTarget({demand,mode,initialNote})}
+      />
+     :<div className="demandHome stack">
+       <DecisionBand
+        items={decisionItems}
+        managerTarget={managerTarget}
+        onOpenDemand={openDemand}
+        onRework={(demand,initialNote)=>setRecallTarget({demand,mode:'rework',initialNote})}
+        onOpenTask={(task,demand)=>setDetail({kind:'task',task,demand})}
+       />
 
- {homeTab===0&&<div className="firstFold stack">
-  {totalAttention>0&&<section className="focusBand"><div className="line"><Inbox/><b>需要我介入</b><small className="tabCount attnCount">{totalAttention}</small></div>
-  {grouped.pendingGates.map(track=><FocusGate key={track.key+':'+track.gateState+':'+data.space.revision} track={track} space={data.space} managerTarget={managerTarget} onRework={(tr:any,initialNote:string)=>setRecallTarget({track:tr,mode:'rework',initialNote})}/>)}
-  {attentionTasks.map(t=><FocusTask key={t.taskId+':'+t.revision} t={t} open={(tab=0)=>D({...t,tab})}/>)}</section>}
+       <div className="homeTabsBar line wrap">
+        <Tabs bar value={activeView===0?homeTab:-1} on={(i:number)=>{setHomeTab(i);setViewMode(0)}} items={[
+         <>进行中<small className="tabCount">{counts.active}</small></>,
+         <>待整理备忘<small className="tabCount">{counts.inbox}</small></>,
+         <>已完结历史<small className="tabCount">{counts.archived}</small></>
+        ]}/>
+        <span className="grow"/>
+        <div className="line wrap demandFilterTools">
+         <SearchBox q={searchQuery} set={setSearchQuery} hint="筛选需求或分支"/>
+         {allBranches.length>0&&<Pick label="按分支筛选" width={240} options={[{id:'',label:'全部分支'},...allBranches.map(b=>({id:b,label:b}))]} value={branchFilter} on={setBranchFilter} button={<button type="button" className="pick branchFilterBtn" aria-label="按分支筛选"><GitBranch/><span className="cut">{branchFilter||'全部分支'}</span><ChevronDown/></button>}/>}
+         <Tabs value={activeView} on={setViewMode} items={[<><List/>列表</>,<><Columns3/>看板</>]}/>
+        </div>
+       </div>
 
-  {activeView===0?<section className="wsSection stack">
-   <div className="line wrap sectionHead">
-    <Waypoints/><b>并行推进中的子话题战线</b><small className="tabCount">{grouped.activeTracks.length}</small>
-    <span className="grow"/><small>1 子话题 = 1 分支</small>
+       {activeView===0
+        ?<DemandList
+          demands={visibleTabDemands}
+          activeTab={homeTab}
+          activeDemands={activeDemands}
+          space={data.space}
+          overview={overview}
+          hasManager={hasManager}
+          onOpenDemand={openDemand}
+          onNewDemand={dest=>setModal({kind:'new',dest})}
+          onConvertTarget={setConvertTarget}
+         />
+        :<DemandKanban demands={filteredAll} onOpenDemand={openDemand}/>}
+      </div>}
    </div>
-   {grouped.activeTracks.length>0?<div className="wsList stack">
-    {grouped.activeTracks.map(track=><WorkstreamCard key={track.key} track={track} space={data.space} openTask={(t:any)=>D(t)} onOpenRecall={(tr:any,mode:'recall'|'rework')=>setRecallTarget({track:tr,mode})}/>)}
-   </div>:grouped.unassignedOpenTasks.length===0&&<div className="ledgerEmpty stack">
-    <Empty>当前暂无并行推进中的子话题战线，新建任务或前往 Manager 对话开启一条新分支。</Empty>
-    <button type="button" className="border selfCenter" onClick={()=>D('new')}><Plus/>新建任务</button>
-   </div>}
-   {grouped.unassignedOpenTasks.length>0&&<article className="workstreamCard isUnassigned stack">
-    <div className="line wrap wsHead">
-     <CircleDashed className="wsIcon"/><b className="wsTitle">未归属分支 / 待分配</b><small className="tabCount">{grouped.unassignedOpenTasks.length}</small>
-    </div>
-    <div className="wsOpenTasks">
-     {grouped.unassignedOpenTasks.map((t:any)=><Card key={t.taskId} t={t} open={(tab=0)=>D({...t,tab})}/>)}
-    </div>
-   </article>}
-  </section>:<div className={activeView===2?'taskList':'lanes'}>
-  {(['backlog','in_progress','done'] as const).map((k,i)=>{
-   const rows=lane(k),I=[CircleDashed,Circle,CheckCircle2][i]
-   const attnInLane=rows.filter(t=>t.effectiveStatus==='needs_me').length
-   const signoffRows=k==='done'?rows.filter(t=>t.effectiveStatus==='needs_me'):[]
-   const pureDoneRows=k==='done'?rows.filter(t=>t.effectiveStatus!=='needs_me'):[]
-   return <section key={k} className={'lane '+k}><div className="line"><I/><b>{states[k]}</b><small>{rows.length||''}</small>{attnInLane>0&&<small className="laneAttn">含 {attnInLane} 待处理</small>}</div>
-   {k==='done'?<>
-    {signoffRows.map(t=><Card key={t.taskId} t={t} open={(tab=0)=>D({...t,tab})}/>)}
-    <DoneCompactGroup tasks={pureDoneRows} openTask={(t:any)=>D({...t,tab:0})}/>
-   </>:rows.map(t=><Card key={t.taskId} t={t} open={(tab=0)=>D({...t,tab})}/>)}
-   {!rows.length&&(i===0?<button className="addFirst" onClick={()=>D('new')}><Plus/>添加任务</button>:<small className="noTask">{i===1?'暂无进行中的任务':'暂无已完成任务'}</small>)}</section>
-  })}</div>}
 
-  {archivedDoneCount>0&&<details className="doneArchiveFold">
-   <summary className="doneArchiveSummary line">
-    <ChevronRight className="foldChevron" aria-hidden="true"/>
-    <CheckCircle2 className="okIcon" aria-hidden="true"/>
-    <b className="grow">已完成与已归档折叠区</b>
-    <small className="tabCount">{archivedDoneCount}</small>
-   </summary>
-   <div className="doneArchiveBody stack">
-    {grouped.completedTracks.map(track=><div key={track.key} className="doneArchiveRow line">
-     <span className="doneCheck" aria-hidden="true">✓</span>
-     <span className="cut grow" title={track.branch||track.title}>{track.title}{track.branch&&track.branch!==track.title?` · ${track.branch}`:''}</span>
-     {(track.archivedAt||track.latestUpdatedAt)&&<small>{date(track.archivedAt||track.latestUpdatedAt)}</small>}
-     <button type="button" className="border compactBtn recallBtn" onClick={()=>setRecallTarget({track,mode:'recall'})}><RotateCcw/>捞回返工</button>
-    </div>)}
-    {activeView===0&&grouped.standaloneDoneTasks.map((t:any)=><DoneCompactRow key={t.taskId} t={t} open={()=>D({...t,tab:0})}/>)}
-   </div>
-  </details>}
-
-  <QuickMemoBar data={data} openNotes={progress.openNotes} onOpenPool={()=>setHomeTab(1)}/>
- </div>}
- {homeTab===1&&<MemoPool data={data}/>}
- {homeTab===2&&<div className="charterTab stack"><OverviewDeck data={data} openTask={(t:any)=>D({...t,tab:0})}/><MilestoneLedger data={data}/></div>}
- </div>
- {wide&&tools&&<div className="toolsPanel scroll"><ProjectTools data={data} onLiftGlobalIsolation={liftGlobalIsolation} onOpenCharter={homeTab!==2?openCharter:undefined}/></div>}
- {!wide&&drawer&&<Modal drawer title="派活、班底与项目宪章" close={()=>O(false)}><ProjectTools data={data} onLiftGlobalIsolation={liftGlobalIsolation} onOpenCharter={homeTab!==2?openCharter:undefined}/></Modal>}
- {detail==='new'?<Modal title="新建任务" close={close}><TaskEditor space={data.space} tasks={data.tasks} close={close}/></Modal>:detail&&<Details key={detail.taskId} task={detail} tasks={data.tasks} close={close} onSelectTask={(next:any)=>D({...next,tab:0})}/>}
- {recallTarget&&<PeerRecallModal target={recallTarget} space={data.space} close={()=>setRecallTarget(null)}/>}
- </div>}
+   {modal?.kind==='new'&&pool&&<NewDemandModal space={data.space} pool={pool} activeDemands={activeDemands} hasManager={hasManager} initialDest={modal.dest} close={()=>setModal(null)}/>}
+   {modal?.kind==='charter'&&<ProjectCharterModal data={data} onLiftGlobalIsolation={liftGlobalIsolation} close={()=>setModal(null)}/>}
+   {modal?.kind==='pool'&&pool&&<AgentPoolModal data={data} pool={pool} managerTarget={managerTarget} close={()=>setModal(null)}/>}
+   {convertTarget&&<ConvertInboxModal demand={convertTarget} activeDemands={activeDemands} space={data.space} overview={overview} close={()=>setConvertTarget(null)}/>}
+   {detail?.kind==='new'&&<Modal title="添加子任务" sub={detail.demandTitle} close={()=>setDetail(null)}>
+    <TaskEditor space={data.space} demandId={detail.demandId} tasks={selectedDemandTasks} close={()=>setDetail(null)}/>
+   </Modal>}
+   {detail?.kind==='task'&&<Details key={detail.task.taskId} task={detail.task} tasks={detail.demand?selectedDemandTasks:(data.tasks||[])} demand={detail.demand} pool={pool?.config} close={()=>setDetail(null)} onSelectTask={(next:any)=>setDetail({kind:'task',task:{...next,tab:0},demand:detail.demand})}/>}
+   {recallTarget&&<PeerRecallModal target={recallTarget} space={data.space} close={()=>setRecallTarget(null)}/>}
+  </div>}
  </main>
 }

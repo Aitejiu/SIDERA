@@ -304,8 +304,8 @@ describe('COLLAB-V2 role presets & Studio Editor integration', () => {
   });
 });
 
-describe('COLLAB-V2 TaskSpace board, conventions/roster panel, and worktree handoff UI', () => {
-  it('renders isolation badge, direct Manager chat jump with pulse, roster, conventions doc pills, and task metadata chips', async () => {
+describe('COLLAB-V2 TaskSpace board, conventions/pool modals, and worktree handoff UI', () => {
+  it('renders isolation badge, direct Manager chat jump with pulse, Demand Workspace task chips, conventions doc pills modal, and agent pool modal', async () => {
     const fetchMock = vi.fn().mockImplementation(async (url: string, init?: RequestInit) => {
       if (url.includes('/api/task-space/board') && (!init?.method || init.method === 'GET')) {
         return { ok: true, json: async () => ({ ok: true, data: mockBoard }) };
@@ -347,42 +347,61 @@ describe('COLLAB-V2 TaskSpace board, conventions/roster panel, and worktree hand
     const isolationCut = container.querySelector('.isolationBadge > span.cut');
     expect(isolationCut?.textContent).toBe('严格分支隔离 · 禁合入 main');
     expect(container.querySelector('.isolationLiftBtn')?.textContent).toContain('解除全局隔离');
-    expect(container.querySelector('.overviewCard')).toBeNull();
-    expect(container.querySelectorAll('.workstreamCard').length).toBeGreaterThanOrEqual(2);
-    expect(container.querySelector('.wsIsoBtn')?.textContent).toContain('仅实验');
+    expect(container.querySelector('.toolsPanel')).toBeNull();
+    expect(container.querySelectorAll('.demandRow').length).toBeGreaterThanOrEqual(2);
     expect(container.textContent).toContain('打开 Manager 对话');
     expect(container.textContent).toContain('运行中');
     expect(container.textContent).toContain('移动端壳层');
+
+    // Open `移动端壳层` Demand Workspace -> verify subtask metadata chips
+    const mobileRow = [...container.querySelectorAll('.demandRow')].find((r) => r.textContent?.includes('移动端壳层'))!;
+    flushSync(() => mobileRow.querySelector<HTMLButtonElement>('.demandOpenBtn')!.click());
+    expect(container.querySelector('.wsIsoBtn')?.textContent).toContain('仅实验');
     expect(container.textContent).toContain('abcdef12');
     expect(container.textContent).toContain('✓ 已核验');
+    flushSync(() => container.querySelector<HTMLButtonElement>('.crumbBack')!.click());
+
+    // Open `回归验收` Demand Workspace -> verify failed & dependency chip
+    const qaRow = [...container.querySelectorAll('.demandRow')].find((r) => r.textContent?.includes('回归验收'))!;
+    flushSync(() => qaRow.querySelector<HTMLButtonElement>('.demandOpenBtn')!.click());
     expect(container.textContent).toContain('✕ 未通过');
     expect(container.textContent).toContain('等待前置 1');
-    expect(container.textContent).toContain('项目协作班底');
-    expect(container.textContent).toContain('只读');
+    flushSync(() => container.querySelector<HTMLButtonElement>('.crumbBack')!.click());
 
     // Click Manager jump button -> navigates directly to Manager chat
     const jumpBtn = container.querySelector<HTMLButtonElement>('.managerJump')!;
     flushSync(() => jumpBtn.click());
     expect(go).toHaveBeenCalledWith('chats/chat-mgr-1');
 
-    // Switch to `约定与黑板` tab and toggle detected doc pill `AGENTS.md`
-    const convTab = [...container.querySelectorAll<HTMLButtonElement>('.toolsBody .seg button')].find(
-      (b) => b.textContent?.includes('约定与黑板')
+    // Open `智能体池与总管` modal -> shows permanent roles with readonly tag
+    const poolBtn = [...container.querySelectorAll<HTMLButtonElement>('.headActionBtn')].find((b) =>
+      b.textContent?.includes('智能体池与总管')
     )!;
-    flushSync(() => convTab.click());
+    flushSync(() => poolBtn.click());
+    const poolModal = document.body.querySelector('.modal[aria-label="智能体池与总管"]')!;
+    expect(poolModal.textContent).toContain('代码审查');
+    expect(poolModal.textContent).toContain('只读');
+    flushSync(() => poolModal.querySelector<HTMLButtonElement>('button[aria-label="关闭弹窗"]')!.click());
 
-    const editConvBtn = container.querySelector<HTMLButtonElement>('button[aria-label="编辑项目约定"]')!;
+    // Open `项目资料与红线` modal and toggle detected doc pill `AGENTS.md`
+    const charterBtn = [...container.querySelectorAll<HTMLButtonElement>('.headActionBtn')].find((b) =>
+      b.textContent?.includes('项目资料与红线')
+    )!;
+    flushSync(() => charterBtn.click());
+    const charterModal = document.body.querySelector('.modal[aria-label="项目资料与红线"]')!;
+
+    const editConvBtn = charterModal.querySelector<HTMLButtonElement>('button[aria-label="编辑项目约定"]')!;
     flushSync(() => editConvBtn.click());
 
-    const agentsPill = [...container.querySelectorAll<HTMLButtonElement>('.docPill')].find((b) =>
+    const agentsPill = [...charterModal.querySelectorAll<HTMLButtonElement>('.docPill')].find((b) =>
       b.textContent?.includes('AGENTS.md')
     )!;
     expect(agentsPill.getAttribute('aria-pressed')).toBe('false');
     flushSync(() => agentsPill.click());
     expect(agentsPill.getAttribute('aria-pressed')).toBe('true');
 
-    const saveConvBtn = [...container.querySelectorAll<HTMLButtonElement>('.toolsBody button.primary')].find(
-      (b) => b.textContent?.includes('保存约定')
+    const saveConvBtn = [...charterModal.querySelectorAll<HTMLButtonElement>('button.primary')].find((b) =>
+      b.textContent?.includes('保存约定')
     )!;
     flushSync(() => saveConvBtn.click());
     await new Promise((r) => setTimeout(r, 20));
