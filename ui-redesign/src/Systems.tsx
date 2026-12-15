@@ -280,7 +280,8 @@ function Connection({
 }: any) {
   const {
       close,
-      refresh
+      refresh,
+      remote
     } = useApp(),
     [mode, M] = useState(0),
     [http, H] = useState(preset?.http?1:0);
@@ -364,7 +365,7 @@ function Connection({
       rows: 10
     }) : <><Tabs value={http} on={H} items={['STDIO', 'HTTP']} />{http ? field('url', '服务地址') : <>{field('command', '启动命令')}{field('args', '参数 · 每行一个', {
           multi: true
-        })}<div className="line pathInput">{field('cwd', '工作目录')}<Icon label="选择目录" i={FolderOpen} doIt={()=>run(async()=>{const r=await api('system/pick-path',{mode:'directory',prompt:'选择工作目录'});if(r.path)patch({cwd:r.path})})}/></div></>}</> : tab === 1 ? <>{!item && <><label>密钥用途<Pick label="密钥用途" options={[{
+        })}<div className="line pathInput">{field('cwd', '工作目录')}{remote?.authMode!=='paired_device'&&<Icon label="选择目录" i={FolderOpen} doIt={()=>run(async()=>{const r=await api('system/pick-path',{mode:'directory',prompt:'选择工作目录'});if(r.path)patch({cwd:r.path})})}/>}</div></>}</> : tab === 1 ? <>{!item && <><label>密钥用途<Pick label="密钥用途" options={[{
           id: 'model-provider',
           label: '模型供应商'
         }, {

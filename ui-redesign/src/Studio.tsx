@@ -403,7 +403,8 @@ function ScanSkills({
 } = {}) {
   const {
       close,
-      refresh
+      refresh,
+      remote
     } = useApp(),
     dismiss = onClose ?? close,
     {
@@ -422,7 +423,7 @@ function ScanSkills({
       (!tab || x.status === ['', 'new', 'update_available', 'already_up_to_date'][tab])
   );
   return <Modal title="从本机导入技能" close={dismiss} wide>
-  <button type="button" className="browseSkills" onClick={()=>run(async()=>{
+  {remote?.authMode!=='paired_device'&&<button type="button" className="browseSkills" onClick={()=>run(async()=>{
     const picked=await api('system/pick-path',{mode:'directory',prompt:'选择技能目录'})
     if(!picked.path)return
     const result=await api('skills/import-directory',{directory:picked.path});
@@ -430,7 +431,7 @@ function ScanSkills({
     onImported?.(result?.imported??[]);
     notice(`已导入 ${result?.imported?.length??1} 个技能`);
     dismiss();
-  })}><Scan/>选择本地技能目录</button>
+  })}><Scan/>选择本地技能目录</button>}
   <SearchBox q={q} set={Q} hint="搜索技能名称或说明" />
   <Tabs value={tab} on={T} items={['全部', '新发现', '可更新', '已导入']} />
   <div className="line wrap skillQuickSelect">
