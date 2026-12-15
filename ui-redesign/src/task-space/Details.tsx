@@ -1,16 +1,15 @@
-import {askConfirm,ModalFoot} from '../core'
-import {contextMenu} from '../ContextMenu'
-import {CircleDashed,Circle,CheckCircle2,UserRound,Tag,GitCommitHorizontal} from 'lucide-react'
-import {useState} from 'react'
-import {Archive,ArrowRight,MessagesSquare,Share2} from 'lucide-react'
-import {Field,Modal,Tabs,Pick,useApp,useGet,api,notice,id,by,date,clock,Empty,Icon} from '../core'
-import {Action,roleOptions,chatOptions,options,categories,states,verificationStatuses,rootOf} from './shared'
+import {useEffect,useState} from 'react'
+import {Activity,AlertCircle,Archive,ArrowRight,CheckCircle2,Circle,CircleDashed,Copy,GitBranch,GitCommitHorizontal,MessagesSquare,Pencil,Share2,Shield,ShieldAlert,ShieldCheck,Tag,Target,UserRound,XCircle} from 'lucide-react'
+import {askConfirm,Avatar,api,base,by,clock,date,Empty,Field,Icon,id,Modal,ModalFoot,notice,Pick,run,Tabs,useApp,useGet} from '../core'
+import {contextMenu,copyText} from '../ContextMenu'
+import {Rich} from '../Stream'
+import {Action,categories,chatOptions,options,pulseLabel,reasons,roleOptions,rootOf,states,verificationStatuses} from './shared'
 import {Packets} from './Sharing'
 
 export const tasksPath='task-space/tasks'
 export const endpoint=t=>tasksPath+'/'+t.taskId
 const types={assign_manager:'交给 Manager',assign_role:'分配角色',role_relay:'角色接力',human_reply:'人工答复',human_takeover:'人工接管',review_verdict:'人工验收'}
-const reasons={question:'待答复',review:'待验收',blocked:'遇到阻塞',manual:'待处理'}
+
 export function ChatLink({t}){
  const app=useApp()
  return t.sessionDetached?<small>会话已归档或移除</small>:t.activeChatId?<Icon i={MessagesSquare} label="打开关联对话" doIt={()=>app.go('chats/'+t.activeChatId)}/>:null
@@ -19,7 +18,8 @@ async function handoff(t,kind,note,extra={}){
  await api(endpoint(t)+'/handoff',{expectedRevision:t.revision,operationId:id(),kind,note,...extra})
  notice('已提交 · '+types[kind])
 }
-const archiveTask=t=>askConfirm({title:'归档任务「'+t.title+'」？',description:'归档后任务将移出活跃看板，关联对话不会受影响。',action:'归档任务'})
+const archiveTask=t=>askConfirm({title:'归档任务「'+t.title+'」？',description:'归档后任务将移出活跃看板，关联对话不会受影响。',action:'归档任务',tone:'danger'})
+
 export function taskActions(app,t,open){
  const patch=async fields=>{
   await api(endpoint(t),{expectedRevision:t.revision,...fields},'PATCH')
@@ -35,6 +35,7 @@ export function taskActions(app,t,open){
   [Archive,'归档任务',async()=>{if(await archiveTask(t))return patch({archived:true})},'danger']
  ]
 }
+
 export function FocusTask({t,open}){
  const app=useApp()
  const [note,N]=useState(''),q=t.pulse?.pendingQuestion
@@ -50,7 +51,8 @@ export function FocusTask({t,open}){
  {rework&&<Action submit={()=>handoff(t,'review_verdict',note,{verdict:'rework'})}>{t.pulse?.runState==='paused_error'?'唤醒重试':'退回修改'}</Action>}
  <Action className="primary" submit={()=>handoff(t,'review_verdict',note,{verdict:'approve'})}>验收通过</Action></>}</div></div>
 }
-export function TaskEditor({space,t,tasks=[],close}:any){
+
+export function TaskEditor({space,t,tasks=[],close,onArchived}:any){
  const [title,T]=useState(t?.title||''),[goal,G]=useState(t?.goalSummary||''),[progress,P]=useState(t?.progressSummary||'')
  const [category,C]=useState(t?.category||'feature'),[status,S]=useState(t?.status||'backlog'),[reason,R]=useState(t?.needsMeReason||'manual')
  const [subtopic,setSubtopic]=useState(t?.subtopic||'')
@@ -62,22 +64,22 @@ export function TaskEditor({space,t,tasks=[],close}:any){
  const candidateDeps=(tasks||[]).filter((item:any)=>item.taskId!==t?.taskId&&!item.archivedAt)
  const toggleDep=(depId:string)=>setDeps(prev=>prev.includes(depId)?prev.filter(x=>x!==depId):[...prev,depId])
  async function save(){
-   const item={
-    title:title.trim(),
-    category,
-    status,
-    goalSummary:goal,
-    progressSummary:progress,
-    needsMeReason:status==='needs_me'?reason:null,
-    subtopic:subtopic.trim()||null,
-    dependsOnTaskIds:deps,
-    commitSha:commitSha.trim()||null,
-    verificationStatus,
-    verificationSummary
-   }
-   if(t)await api(endpoint(t),{...item,expectedRevision:revision},'PATCH')
-   else await api(tasksPath,{...item,project:space.projectKey,operationId:id()})
-   notice(t?'任务已保存':'任务已创建');close()
+  const item={
+   title:title.trim(),
+   category,
+   status,
+   goalSummary:goal,
+   progressSummary:progress,
+   needsMeReason:status==='needs_me'?reason:null,
+   subtopic:subtopic.trim()||null,
+   dependsOnTaskIds:deps,
+   commitSha:commitSha.trim()||null,
+   verificationStatus,
+   verificationSummary
+  }
+  if(t)await api(endpoint(t),{...item,expectedRevision:revision},'PATCH')
+  else await api(tasksPath,{...item,project:space.projectKey,operationId:id()})
+  notice(t?'任务已保存':'任务已创建');close()
  }
  return <><Field label="任务标题" placeholder="要达成什么目标？" value={title} on={T} maxLength={160}/>
  <div className="deliver"><Pick label="任务分类" options={options(categories)} value={category} on={C}/>
@@ -99,9 +101,10 @@ export function TaskEditor({space,t,tasks=[],close}:any){
   <Field label="交付 Commit（可选）" placeholder="例如 3d51e03" value={commitSha} on={setCommitSha} maxLength={64}/>
  </div>
  <Field label="核验摘要（可选）" multi rows={2} placeholder="门禁执行结果、审查意见或真机核验摘要…" value={verificationSummary} on={setVerificationSummary}/>
- <ModalFoot close={close} left={t&&<Action submit={async()=>{if(await archiveTask(t)){await api(endpoint(t),{expectedRevision:revision,archived:true},'PATCH');close()}}}><Archive/>归档</Action>}>
+ <ModalFoot close={close} left={t&&<Action className="subtleDanger" submit={async()=>{if(!await archiveTask(t))return false;await api(endpoint(t),{expectedRevision:revision,archived:true},'PATCH');notice('任务已归档');(onArchived||close)()}}><Archive/>归档</Action>}>
  <Action className="primary" disabled={!title.trim()} submit={save}>{t?'保存更改':'创建任务'}</Action></ModalFoot></>
 }
+
 function Relay({t,space,close}){
  const app=useApp(),[role,R]=useState(space.roster?.executorRoleId||space.managerRoleId||''),[chat,C]=useState(''),[note,N]=useState('')
  const [work,W]=useState(''),[createWorktree,setCreateWorktree]=useState(false)
@@ -111,26 +114,27 @@ function Relay({t,space,close}){
  const chats=chatOptions(app.chats.filter(c=>c.roleId===role&&rootOf(app,c)===space.projectKey))
  const branchPrefix=space.conventions?.branchPrefix||'feat/'
  async function send(){
-   const extra:Record<string,any>={
-    toRoleId:role,
-    shareSourceChat:share,
-    ...(subtopic.trim()?{subtopic:subtopic.trim()}:{})
-   }
-   if(chat){
-    extra.toChatId=chat
-   }else if(createWorktree){
-    extra.createWorktree=true
-    if(branch.trim())extra.branch=branch.trim()
-    if(baseBranch.trim())extra.baseBranch=baseBranch.trim()
-   }else if(work.trim()){
-    extra.worktreePath=work.trim()
-   }
-   await handoff(source,'assign_role',note,extra)
-   close()
+  const extra:Record<string,any>={
+   toRoleId:role,
+   shareSourceChat:share,
+   ...(subtopic.trim()?{subtopic:subtopic.trim()}:{})
+  }
+  if(chat){
+   extra.toChatId=chat
+  }else if(createWorktree){
+   extra.createWorktree=true
+   if(branch.trim())extra.branch=branch.trim()
+   if(baseBranch.trim())extra.baseBranch=baseBranch.trim()
+  }else if(work.trim()){
+   extra.worktreePath=work.trim()
+  }
+  await handoff(source,'assign_role',note,extra)
+  close()
  }
- return <><small>接收角色</small><Pick label="接收角色" options={roleOptions(app)} value={role} on={v=>{R(v);C('')}}/>
- <Pick label="接收对话" options={[{id:'',label:'新建角色对话'},...chats]} value={chat} on={v=>{C(v);if(v)setCreateWorktree(false)}}/>
- {!chat&&<>
+ return <div className="stack relayForm">
+ <label>接收角色<Pick label="接收角色" options={roleOptions(app)} value={role} on={v=>{R(v);C('')}}/></label>
+ <label>接收对话<Pick label="接收对话" options={[{id:'',label:'新建角色对话'},...chats]} value={chat} on={v=>{C(v);if(v)setCreateWorktree(false)}}/></label>
+ {!chat&&<div className="relayBox stack">
   <label className="line"><input type="checkbox" checked={createWorktree} onChange={e=>setCreateWorktree(e.target.checked)}/>自动创建隔离 Git Worktree 子分支</label>
   {createWorktree?<>
    <div className="twocol">
@@ -140,28 +144,189 @@ function Relay({t,space,close}){
    {space.conventions?.branchPolicy==='isolated_no_merge'&&<small className="isolationHint">严格分支隔离模式：将在受管目录创建独立特性分支，绝不改动 main。</small>}
   </>:<Field label="Worktree 路径（可选）" placeholder={t.worktreePath||space.projectKey} value={work} on={W}/>}
   <Field label="子话题泳道名（可选）" placeholder={t.subtopic||t.title.slice(0,32)} value={subtopic} on={setSubtopic} maxLength={120}/>
- </>}
+ </div>}
  <Field label="交接说明" multi rows={4} value={note} on={N}/>
  {source.activeChatId&&!source.sessionDetached&&<label className="line"><input type="checkbox" checked={share} onChange={e=>S(e.target.checked)}/>随交接授权共享来源对话</label>}
- <div className="line"><small className="grow">转交后将唤醒接收角色</small><Action className="primary" disabled={!role} submit={send}>确认转交<ArrowRight/></Action></div></>
+ <div className="line"><small className="grow">转交后将唤醒接收角色</small><Action className="primary" disabled={!role} submit={send}>确认转交<ArrowRight/></Action></div>
+ </div>
 }
-export function Details({task,tasks=[],close}:any){
- const app=useApp(),[tab,T]=useState(task.tab||0),{data,error}=useGet(endpoint(task),app.pulse)
+
+function VerificationBadge({status}:{status:string}){
+ if(status==='passed')return <span className="chip verifyPassed"><CheckCircle2/>已核验</span>
+ if(status==='failed')return <span className="chip verifyFailed"><XCircle/>未通过</span>
+ return <span className="chip mutedChip">未核验</span>
+}
+
+function TaskInspect({t,tasks,openDep}:any){
+ const app=useApp()
+ const role=t.ownerRoleId?by(app.roles||[],'roleId',t.ownerRoleId):null
+ const pulse=t.pulse
+ const todo=pulse?.todoSummary
+ const depIds:readonly string[]=t.dependsOnTaskIds||[]
+ const verifyIcon=t.verificationStatus==='passed'?<ShieldCheck/>:t.verificationStatus==='failed'?<ShieldAlert/>:<Shield/>
+ const worktreeBase=t.worktreePath?base(t.worktreePath):''
+
+ return <div className="inspectSheet stack">
+  {t.effectiveStatus==='needs_me'&&<div className="inspectAlert stack">
+   <div className="line wrap">
+    <AlertCircle/><b>{reasons[t.effectiveNeedsMeReason]||'待处理'}</b>
+    <span className="grow"/>
+    {t.activeChatId&&!t.sessionDetached&&<button type="button" className="factAction" onClick={()=>app.go('chats/'+t.activeChatId)}><MessagesSquare/>前往对话</button>}
+   </div>
+   {pulse?.pendingQuestion?.prompt&&<p>{pulse.pendingQuestion.prompt}</p>}
+  </div>}
+
+  <dl className="factGrid">
+   <div className="factCell">
+    <dt className="factLabel">负责角色</dt>
+    <dd className="factValue line wrap">
+     {role?<Avatar role={role}/>:<span className="avatar unassignedAvatar"><UserRound/></span>}
+     <span className="factStrong cut">{role?.name||'未分配'}</span>
+     {pulse&&!t.sessionDetached&&<span className={'pulsePill '+pulse.runState}><i/>{pulseLabel[pulse.runState]}</span>}
+     {t.activeChatId&&!t.sessionDetached&&<button type="button" className="factAction" onClick={()=>app.go('chats/'+t.activeChatId)}><MessagesSquare/>打开对话</button>}
+     {t.sessionDetached&&<small>会话已归档或移除</small>}
+    </dd>
+   </div>
+   <div className="factCell">
+    <dt className="factLabel">核验状态</dt>
+    <dd className="factValue line wrap">
+     <span className={'chip '+(t.verificationStatus==='passed'?'verifyPassed':t.verificationStatus==='failed'?'verifyFailed':'mutedChip')}>
+      {verificationStatuses[t.verificationStatus]||t.verificationStatus}
+     </span>
+     {todo&&todo.total>0&&<small>待办 {todo.completed}/{todo.total}</small>}
+    </dd>
+   </div>
+   <div className="factCell factFull">
+    <dt className="factLabel">隔离分支 / Commit</dt>
+    <dd className="factValue line wrap">
+     {(t.branch||worktreeBase)&&<span className="branchPill cut" title={t.worktreePath||t.branch}><GitBranch/><span className="cut">{t.branch||worktreeBase}</span>{t.branch&&worktreeBase&&worktreeBase!==t.branch&&<small className="cut">({worktreeBase})</small>}</span>}
+     {t.commitSha&&<button type="button" className="commitCopyBtn" title={'复制完整 SHA：'+t.commitSha} onClick={()=>run(()=>copyText(t.commitSha))}><GitCommitHorizontal/><span>{t.commitSha.slice(0,8)}</span><Copy/></button>}
+     {!t.branch&&!worktreeBase&&!t.commitSha&&<span className="factMuted">未绑定分支或提交</span>}
+    </dd>
+   </div>
+   <div className="factCell factFull">
+    <dt className="factLabel">前置依赖任务</dt>
+    <dd className="factValue line wrap">
+     {depIds.length>0?depIds.map(depId=>{
+      const depTask=(tasks||[]).find((item:any)=>item.taskId===depId)
+      const isDone=depTask?(depTask.effectiveStatus||depTask.status)==='done':false
+      return <button type="button" key={depId} className={'depPill '+(isDone?'depReady':'depBlocked')} disabled={!depTask} onClick={()=>depTask&&openDep(depTask)}>
+       {isDone?<CheckCircle2/>:<CircleDashed/>}
+       <span className="cut">{depTask?.title||depId}</span>
+      </button>
+     }):<span className="factMuted">无前置依赖</span>}
+    </dd>
+   </div>
+  </dl>
+
+  <section className="proseSection stack">
+   <h4 className="proseHeading line"><Target/><span>任务目标</span></h4>
+   {t.goalSummary?.trim()?<div className="proseBody"><Rich text={t.goalSummary}/></div>:<p className="proseEmpty">尚未填写任务目标。</p>}
+  </section>
+
+  <section className="proseSection stack">
+   <h4 className="proseHeading line"><Activity/><span>当前进展</span></h4>
+   {t.progressSummary?.trim()?<div className="proseBody"><Rich text={t.progressSummary}/></div>:<p className="proseEmpty">尚未记录推进进展。</p>}
+  </section>
+
+  <section className={'verifyLedger stack is-'+(t.verificationStatus||'unverified')}>
+   <div className="line wrap verifyLedgerHead">
+    {verifyIcon}<h4 className="proseHeading">审查与门禁核验账本</h4>
+    <span className="grow"/>
+    <VerificationBadge status={t.verificationStatus}/>
+    {t.commitSha&&<button type="button" className="commitCopyBtn" title={'复制完整 SHA：'+t.commitSha} onClick={()=>run(()=>copyText(t.commitSha))}><GitCommitHorizontal/><span>{t.commitSha.slice(0,8)}</span><Copy/></button>}
+   </div>
+   {t.verificationSummary?.trim()?<div className="proseBody"><Rich text={t.verificationSummary}/></div>:<p className="proseEmpty">尚未填写核验结论或门禁摘要。</p>}
+  </section>
+ </div>
+}
+
+export function Details({task,tasks=[],close,onSelectTask}:any){
+ const app=useApp()
+ const [currentTask,setCurrentTask]=useState(task)
+ const [tab,T]=useState(task.tab||0)
+ const [editing,setEditing]=useState(false)
+ useEffect(()=>{setCurrentTask(task);setEditing(false)},[task.taskId])
+ const {data,error}=useGet(endpoint(currentTask),app.pulse)
  const t=data?.task
+
+ const switchTab=(next:number)=>{T(next);if(next!==0)setEditing(false)}
+ const openDep=(dep:any)=>{
+  if(onSelectTask)onSelectTask(dep)
+  else{setCurrentTask({...dep,tab:0});setEditing(false);T(0)}
+ }
+ async function transition(status:string){
+  await api(endpoint(t),{expectedRevision:t.revision,status,needsMeReason:null},'PATCH')
+  notice('已更新为「'+states[status]+'」')
+ }
+ async function handleArchive(){
+  if(!await archiveTask(t))return false
+  await api(endpoint(t),{expectedRevision:t.revision,archived:true},'PATCH')
+  notice('任务已归档');close()
+ }
+
  return <Modal title="任务详情" drawer close={close}>
- {t?<><div className="line wrap"><b className="grow">{t.title}</b>
- {t.subtopic&&<small className="chip subtopicChip"><Tag/>{t.subtopic}</small>}
- {t.commitSha&&<code className="commitChip"><GitCommitHorizontal/>{t.commitSha.slice(0,8)}</code>}
- {t.verificationStatus==='passed'&&<small className="chip verifyPassed">✓ 已核验</small>}
- {t.verificationStatus==='failed'&&<small className="chip verifyFailed">✕ 未通过</small>}
- <small>{states[t.effectiveStatus]}</small><ChatLink t={t}/></div>
- <Tabs bar value={tab} on={T} items={['概览','角色交手','交手记录','共享对话']}/>
- {tab===0&&<TaskEditor space={data.space} t={t} tasks={tasks} close={close}/>}
- {tab===1&&<Relay space={data.space} t={t} close={close}/>}
- {tab===2&&(data.handoffs.length?data.handoffs.map(h=><div className="relayEvent" key={h.handoffId}>
- <small>{date(h.createdAt)} {clock(h.createdAt)} · {h.fromActor}</small>
- <b>{types[h.kind]} {by(app.roles,'roleId',h.toRoleId)?.name}</b>
- <p>{h.note}</p><small>{h.worktreePath} {h.branch}</small>{h.shareId&&<button onClick={()=>T(3)}><Share2/>共享对话</button>}</div>):<Empty>尚无交手记录</Empty>)}
- {tab===3&&(data.shares.some(s=>!s.revokedAt)?<Packets items={data.shares}/>:<Empty>暂无共享对话</Empty>)}</>:<Empty>{error?.message||'读取中…'}</Empty>}
+ {t?<>
+  <div className="detailHero stack">
+   <div className="line wrap detailHeroTop">
+    <span className={'cat '+t.category}>{categories[t.category]}</span>
+    <span className={'statusPill st-'+t.effectiveStatus}>{states[t.effectiveStatus]}</span>
+    <VerificationBadge status={t.verificationStatus}/>
+    {t.subtopic&&<span className="chip subtopicChip"><Tag/>{t.subtopic}</span>}
+    <span className="grow"/>
+    {tab===0&&<button type="button" className="border editToggleBtn" aria-pressed={editing} onClick={()=>setEditing(v=>!v)}>{editing?'取消编辑':<><Pencil/>编辑</>}</button>}
+   </div>
+   <h3 className="detailTitle">{t.title}</h3>
+   <small className="detailStamp">更新于 {date(t.updatedAt)} {clock(t.updatedAt)} · #{t.taskId.slice(-6)}</small>
+  </div>
+
+  <Tabs bar value={tab} on={switchTab} items={['概览','角色交手','交手记录','共享对话']}/>
+
+  {tab===0&&(editing
+   ?<TaskEditor key={t.taskId} space={data.space} t={t} tasks={tasks} close={()=>setEditing(false)} onArchived={close}/>
+   :<>
+    <TaskInspect t={t} tasks={tasks} openDep={openDep}/>
+    <div className="modalFoot inspectFoot">
+     <div className="footLeft"><Action className="subtleDanger" submit={handleArchive}><Archive/>归档</Action></div>
+     <button type="button" className="border" onClick={()=>setEditing(true)}><Pencil/>编辑详情</button>
+     {t.effectiveStatus==='backlog'&&<Action className="primary" submit={()=>transition('in_progress')}>开始推进</Action>}
+     {t.effectiveStatus==='in_progress'&&<Action className="primary" submit={()=>transition('done')}>标记完成</Action>}
+     {t.effectiveStatus==='needs_me'&&<Action className="primary" submit={()=>handoff(t,'review_verdict','',{verdict:'approve'})}>验收通过</Action>}
+     {t.effectiveStatus==='done'&&<Action className="border" submit={()=>transition('in_progress')}>重新打开</Action>}
+    </div>
+   </>)}
+
+  {tab===1&&<Relay space={data.space} t={t} close={close}/>}
+
+  {tab===2&&(data.handoffs.length?<div className="timelineList stack">
+   {data.handoffs.map(h=>{
+    const toRole=h.toRoleId?by(app.roles||[],'roleId',h.toRoleId):null
+    const wtLabel=h.branch||(h.worktreePath?base(h.worktreePath):'')
+    return <article className="timelineCard" key={h.handoffId}>
+     <div className="timelineRail" aria-hidden="true">
+      {toRole?<Avatar role={toRole}/>:<span className="timelineDot"/>}
+     </div>
+     <div className="timelineBody stack">
+      <div className="line wrap timelineHead">
+       <span className="handoffPill">{types[h.kind]||h.kind}</span>
+       <span className="timelineActors">
+        <b>{h.fromActor}</b>
+        {toRole&&<><ArrowRight/><b>{toRole.name}</b></>}
+       </span>
+       <span className="grow"/>
+       <small>{date(h.createdAt)} {clock(h.createdAt)}</small>
+      </div>
+      {h.note?.trim()&&<div className="timelineNote"><Rich text={h.note}/></div>}
+      {(wtLabel||h.shareId)&&<div className="line wrap timelineFoot">
+       {wtLabel&&<small className="chip" title={h.worktreePath||h.branch}><GitBranch/>{wtLabel}</small>}
+       {h.shareId&&<button type="button" className="factAction" onClick={()=>switchTab(3)}><Share2/>查看共享对话</button>}
+      </div>}
+     </div>
+    </article>
+   })}
+  </div>:<Empty>尚无交手记录</Empty>)}
+
+  {tab===3&&(data.shares.some(s=>!s.revokedAt)?<Packets items={data.shares}/>:<Empty>暂无共享对话</Empty>)}
+ </>:<Empty>{error?.message||'读取中…'}</Empty>}
  </Modal>
 }

@@ -12,9 +12,14 @@ import {
   type TaskExecutionBridge,
   type TaskSpaceCaller,
   type TaskSpaceCoordinator,
-  type UpdateProjectBoardInput,
   type UpdateTaskInput
 } from '../task-space/index.js';
+import type {
+  ProjectMemoNoteInput,
+  ProjectMilestoneInput,
+  ProjectOverviewPatch,
+  UpdateProjectBoardWithOverviewInput
+} from '../task-space/types.js';
 import { assertLoopbackRequest } from './ui-events.js';
 
 export interface RegisterTaskSpaceRoutesOptions {
@@ -249,6 +254,7 @@ export function registerTaskSpaceRoutes(
       'appendBlackboardMarkdown',
       'conventions',
       'roster',
+      'projectOverview',
       'expectedRevision'
     ]);
 
@@ -263,7 +269,7 @@ export function registerTaskSpaceRoutes(
     );
     const expectedRevision = optionalInteger(body.expectedRevision, 'expectedRevision');
 
-    let conventions: UpdateProjectBoardInput['conventions'];
+    let conventions: UpdateProjectBoardWithOverviewInput['conventions'];
     if (body.conventions !== undefined) {
       const convObj = asObject(body.conventions, 'conventions');
       assertAllowedKeys(
@@ -303,7 +309,7 @@ export function registerTaskSpaceRoutes(
       };
     }
 
-    let roster: UpdateProjectBoardInput['roster'];
+    let roster: UpdateProjectBoardWithOverviewInput['roster'];
     if (body.roster !== undefined) {
       const rosterObj = asObject(body.roster, 'roster');
       assertAllowedKeys(
@@ -335,7 +341,120 @@ export function registerTaskSpaceRoutes(
       };
     }
 
-    const input: UpdateProjectBoardInput = {
+    let projectOverview: ProjectOverviewPatch | undefined;
+    if (body.projectOverview !== undefined) {
+      const ovObj = asObject(body.projectOverview, 'projectOverview');
+      assertAllowedKeys(ovObj, ['summary', 'milestones', 'notes'], 'projectOverview');
+      const summary = optionalString(ovObj.summary, 'projectOverview.summary');
+
+      let milestones: ProjectMilestoneInput[] | undefined;
+      if (ovObj.milestones !== undefined) {
+        if (!Array.isArray(ovObj.milestones)) {
+          throw new TaskSpaceError(
+            400,
+            'invalid_request',
+            "'projectOverview.milestones' must be an array."
+          );
+        }
+        milestones = ovObj.milestones.map((rawItem, idx) => {
+          const item = asObject(rawItem, `projectOverview.milestones[${idx}]`);
+          assertAllowedKeys(
+            item,
+            ['id', 'title', 'status', 'branch', 'commitSha', 'summary', 'updatedAt'],
+            `projectOverview.milestones[${idx}]`
+          );
+          const id = optionalString(item.id, `projectOverview.milestones[${idx}].id`);
+          const title = optionalString(item.title, `projectOverview.milestones[${idx}].title`);
+          const status = optionalString(item.status, `projectOverview.milestones[${idx}].status`);
+          if (title === undefined) {
+            throw new TaskSpaceError(
+              400,
+              'invalid_request',
+              `'projectOverview.milestones[${idx}].title' is required.`
+            );
+          }
+          if (status === undefined) {
+            throw new TaskSpaceError(
+              400,
+              'invalid_request',
+              `'projectOverview.milestones[${idx}].status' is required.`
+            );
+          }
+          const branch = optionalNullableString(
+            item.branch,
+            `projectOverview.milestones[${idx}].branch`
+          );
+          const commitSha = optionalNullableString(
+            item.commitSha,
+            `projectOverview.milestones[${idx}].commitSha`
+          );
+          const itemSummary = optionalNullableString(
+            item.summary,
+            `projectOverview.milestones[${idx}].summary`
+          );
+          const updatedAt = optionalString(
+            item.updatedAt,
+            `projectOverview.milestones[${idx}].updatedAt`
+          );
+          return {
+            ...(id === undefined ? {} : { id }),
+            title,
+            status: status as never,
+            ...(branch === undefined ? {} : { branch }),
+            ...(commitSha === undefined ? {} : { commitSha }),
+            ...(itemSummary === undefined ? {} : { summary: itemSummary }),
+            ...(updatedAt === undefined ? {} : { updatedAt })
+          };
+        });
+      }
+
+      let notes: ProjectMemoNoteInput[] | undefined;
+      if (ovObj.notes !== undefined) {
+        if (!Array.isArray(ovObj.notes)) {
+          throw new TaskSpaceError(
+            400,
+            'invalid_request',
+            "'projectOverview.notes' must be an array."
+          );
+        }
+        notes = ovObj.notes.map((rawItem, idx) => {
+          const item = asObject(rawItem, `projectOverview.notes[${idx}]`);
+          assertAllowedKeys(
+            item,
+            ['id', 'text', 'resolved', 'createdAt'],
+            `projectOverview.notes[${idx}]`
+          );
+          const id = optionalString(item.id, `projectOverview.notes[${idx}].id`);
+          const text = optionalString(item.text, `projectOverview.notes[${idx}].text`);
+          if (text === undefined) {
+            throw new TaskSpaceError(
+              400,
+              'invalid_request',
+              `'projectOverview.notes[${idx}].text' is required.`
+            );
+          }
+          const resolved = optionalBoolean(item.resolved, `projectOverview.notes[${idx}].resolved`);
+          const createdAt = optionalString(
+            item.createdAt,
+            `projectOverview.notes[${idx}].createdAt`
+          );
+          return {
+            ...(id === undefined ? {} : { id }),
+            text,
+            ...(resolved === undefined ? {} : { resolved }),
+            ...(createdAt === undefined ? {} : { createdAt })
+          };
+        });
+      }
+
+      projectOverview = {
+        ...(summary === undefined ? {} : { summary }),
+        ...(milestones === undefined ? {} : { milestones }),
+        ...(notes === undefined ? {} : { notes })
+      };
+    }
+
+    const input: UpdateProjectBoardWithOverviewInput = {
       ...(project === undefined ? {} : { project }),
       ...(displayName === undefined ? {} : { displayName }),
       ...(managerRoleId === undefined ? {} : { managerRoleId }),
@@ -344,6 +463,7 @@ export function registerTaskSpaceRoutes(
       ...(appendBlackboardMarkdown === undefined ? {} : { appendBlackboardMarkdown }),
       ...(conventions === undefined ? {} : { conventions }),
       ...(roster === undefined ? {} : { roster }),
+      ...(projectOverview === undefined ? {} : { projectOverview }),
       ...(expectedRevision === undefined ? {} : { expectedRevision })
     };
     const updated = await coordinator.updateProjectBoard(input, caller);

@@ -28,6 +28,15 @@ import {
 } from './contracts.js';
 import { redactSharedConversationSecrets } from './redact.js';
 import type { TaskConversationRetriever } from './retriever.js';
+import {
+  DEFAULT_PROJECT_OVERVIEW,
+  hasProjectOverviewContent,
+  isProjectMilestoneStatus,
+  type ProjectMemoNote,
+  type ProjectMilestone,
+  type ProjectOverview,
+  type ProjectTaskSpaceWithOverview
+} from './types.js';
 
 interface SqliteSpaceRow {
   readonly project_key: string;
@@ -168,7 +177,86 @@ function parseDependsOnJson(raw: string | undefined): readonly string[] {
   }
 }
 
-function mapSpaceRow(row: SqliteSpaceRow): ProjectTaskSpace {
+function parseProjectOverviewJson(raw: string | undefined): ProjectOverview {
+  if (!raw) return DEFAULT_PROJECT_OVERVIEW;
+  try {
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+      return DEFAULT_PROJECT_OVERVIEW;
+    }
+    const rawOverview = parsed.projectOverview;
+    if (typeof rawOverview !== 'object' || rawOverview === null || Array.isArray(rawOverview)) {
+      return DEFAULT_PROJECT_OVERVIEW;
+    }
+    const record = rawOverview as Record<string, unknown>;
+    const summary = typeof record.summary === 'string' ? record.summary : '';
+
+    const milestones: ProjectMilestone[] = [];
+    if (Array.isArray(record.milestones)) {
+      for (const entry of record.milestones) {
+        if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) continue;
+        const m = entry as Record<string, unknown>;
+        if (
+          typeof m.id !== 'string' ||
+          typeof m.title !== 'string' ||
+          !isProjectMilestoneStatus(m.status) ||
+          typeof m.updatedAt !== 'string'
+        ) {
+          continue;
+        }
+        milestones.push({
+          id: m.id,
+          title: m.title,
+          status: m.status,
+          ...(typeof m.branch === 'string' && m.branch !== '' ? { branch: m.branch } : {}),
+          ...(typeof m.commitSha === 'string' && m.commitSha !== ''
+            ? { commitSha: m.commitSha }
+            : {}),
+          ...(typeof m.summary === 'string' && m.summary !== '' ? { summary: m.summary } : {}),
+          updatedAt: m.updatedAt
+        });
+      }
+    }
+
+    const notes: ProjectMemoNote[] = [];
+    if (Array.isArray(record.notes)) {
+      for (const entry of record.notes) {
+        if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) continue;
+        const n = entry as Record<string, unknown>;
+        if (
+          typeof n.id !== 'string' ||
+          typeof n.text !== 'string' ||
+          typeof n.resolved !== 'boolean' ||
+          typeof n.createdAt !== 'string'
+        ) {
+          continue;
+        }
+        notes.push({
+          id: n.id,
+          text: n.text,
+          resolved: n.resolved,
+          createdAt: n.createdAt
+        });
+      }
+    }
+
+    return { summary, milestones, notes };
+  } catch {
+    return DEFAULT_PROJECT_OVERVIEW;
+  }
+}
+
+function serializeConventionsJson(
+  conventions: ProjectConventions,
+  projectOverview: ProjectOverview
+): string {
+  if (!hasProjectOverviewContent(projectOverview)) {
+    return JSON.stringify(conventions);
+  }
+  return JSON.stringify({ ...conventions, projectOverview });
+}
+
+function mapSpaceRow(row: SqliteSpaceRow): ProjectTaskSpaceWithOverview {
   return {
     projectKey: row.project_key,
     displayName: row.display_name,
@@ -177,6 +265,7 @@ function mapSpaceRow(row: SqliteSpaceRow): ProjectTaskSpace {
     blackboardMarkdown: row.blackboard_markdown,
     conventions: parseConventionsJson(row.conventions_json),
     roster: parseRosterJson(row.roster_json),
+    projectOverview: parseProjectOverviewJson(row.conventions_json),
     revision: row.revision,
     createdAt: row.created_at,
     updatedAt: row.updated_at
@@ -278,6 +367,7 @@ export interface UpdateSpaceStoreInput {
   readonly appendBlackboardMarkdown?: string;
   readonly conventions?: ProjectConventions;
   readonly roster?: ProjectTeamRoster;
+  readonly projectOverview?: ProjectOverview;
   readonly expectedRevision?: number;
   readonly nowIso: string;
 }
@@ -384,14 +474,14 @@ export class TaskSpaceStore {
     this.#retriever = retriever;
   }
 
-  getSpace(projectKey: string): ProjectTaskSpace | undefined {
+  getSpace(projectKey: string): ProjectTaskSpaceWithOverview | undefined {
     const row = this.#db
       .prepare('SELECT * FROM task_spaces WHERE project_key = ?')
       .get(projectKey) as SqliteSpaceRow | undefined;
     return row ? mapSpaceRow(row) : undefined;
   }
 
-  listSpaces(): readonly ProjectTaskSpace[] {
+  listSpaces(): readonly ProjectTaskSpaceWithOverview[] {
     const rows = this.#db
       .prepare('SELECT * FROM task_spaces ORDER BY updated_at DESC, project_key ASC')
       .all() as SqliteSpaceRow[];
@@ -443,8 +533,8 @@ export class TaskSpaceStore {
     return row ? mapTaskRow(row) : undefined;
   }
 
-  updateSpace(input: UpdateSpaceStoreInput): ProjectTaskSpace {
-    const run = this.#db.transaction((): ProjectTaskSpace => {
+  updateSpace(input: UpdateSpaceStoreInput): ProjectTaskSpaceWithOverview {
+    const run = this.#db.transaction((): ProjectTaskSpaceWithOverview => {
       const existing = this.getSpace(input.projectKey);
       if (existing === undefined) {
         if (input.expectedRevision !== undefined && input.expectedRevision !== 0) {
@@ -468,7 +558,10 @@ export class TaskSpaceStore {
           );
         }
         const displayName = input.displayName ?? input.defaultDisplayName;
-        const conventionsJson = JSON.stringify(input.conventions ?? DEFAULT_PROJECT_CONVENTIONS);
+        const conventionsJson = serializeConventionsJson(
+          input.conventions ?? DEFAULT_PROJECT_CONVENTIONS,
+          input.projectOverview ?? DEFAULT_PROJECT_OVERVIEW
+        );
         const rosterJson = JSON.stringify(input.roster ?? DEFAULT_PROJECT_TEAM_ROSTER);
         this.#db
           .prepare(
@@ -525,6 +618,7 @@ export class TaskSpaceStore {
         input.managerChatId === undefined ? existing.managerChatId : input.managerChatId;
       const nextConventions = input.conventions ?? existing.conventions;
       const nextRoster = input.roster ?? existing.roster;
+      const nextProjectOverview = input.projectOverview ?? existing.projectOverview;
 
       const res = this.#db
         .prepare(
@@ -544,7 +638,7 @@ export class TaskSpaceStore {
           nextManagerRoleId,
           nextManagerChatId,
           nextBlackboard,
-          JSON.stringify(nextConventions),
+          serializeConventionsJson(nextConventions, nextProjectOverview),
           JSON.stringify(nextRoster),
           input.nowIso,
           input.projectKey,
