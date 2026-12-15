@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { parse, type AtRule, type Container } from 'postcss';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createRoot, type Root } from 'react-dom/client';
 import { flushSync } from 'react-dom';
@@ -272,15 +273,56 @@ describe('Composer preparing stop, stall banner & recovery bar', () => {
     expect(menuItems.some((item) => item[1] === '停止运行')).toBe(true);
   });
 
-  it('enforces dark primary contrast, outer focus ring, tabular-nums, AA elapsed color, and mobile wrap/touch styles', () => {
-    const css = readFileSync(join(import.meta.dirname, 'workspace.css'), 'utf8');
-    expect(css).toMatch(/\.dark\s+\.bannerBtn\.primaryAction\s*\{[^}]*color\s*:\s*var\(--paper\)/);
-    expect(css).toMatch(/\.bannerBtn\.primaryAction:focus-visible\s*\{[^}]*outline-offset\s*:\s*2px/);
-    expect(css).toMatch(/\.runBanner\s*\{[^}]*font-variant-numeric\s*:\s*tabular-nums/);
-    expect(css).toMatch(/\.runBanner\s+\.elapsed\s*\{[^}]*color\s*:\s*var\(--sub\)/);
-    const mobileBlock = css.match(/@container\s*\(max-width\s*:\s*600px\)\s*\{[\s\S]*?\n\}/)?.[0] ?? '';
-    expect(mobileBlock).toMatch(/\.workspace\s+\.runBanner\.stalled\s*>\s*\.cut\s*\{[^}]*white-space\s*:\s*normal/);
-    expect(mobileBlock).toMatch(/\.workspace\s+\.bannerBtn\s*\{[^}]*min-height\s*:\s*32px[^}]*padding\s*:\s*4px\s+10px/);
+  it('enforces dark primary contrast, hover specificity, outer focus ring, tabular-nums, AA elapsed color, and mobile wrap/touch styles via PostCSS AST', () => {
+    const normalizeSelector = (sel: string) =>
+      sel.replace(/\s+/g, ' ').replace(/\s*>\s*/g, '>').trim();
+    const declsFor = (scope: Container, targetSelector: string) => {
+      const target = normalizeSelector(targetSelector);
+      const decls = new Map<string, string>();
+      scope.each((node) => {
+        if (node.type !== 'rule') return;
+        if (!node.selectors.some((sel) => normalizeSelector(sel) === target)) return;
+        node.walkDecls((decl) => {
+          decls.set(decl.prop, decl.value.trim());
+        });
+      });
+      return decls;
+    };
+
+    const rootAst = parse(readFileSync(join(import.meta.dirname, 'workspace.css'), 'utf8'));
+    expect(declsFor(rootAst, '.dark .bannerBtn.primaryAction').get('color')).toBe('var(--paper)');
+    expect(declsFor(rootAst, '.bannerBtn.primaryAction:focus-visible').get('outline-offset')).toBe(
+      '2px'
+    );
+    expect(declsFor(rootAst, '.runBanner').get('font-variant-numeric')).toBe('tabular-nums');
+    expect(declsFor(rootAst, '.runBanner .elapsed').get('color')).toBe('var(--sub)');
+
+    const primaryHover = declsFor(rootAst, '.bannerBtn.primaryAction:hover:not(:disabled)');
+    expect(primaryHover.get('background')).toBe('var(--accent)');
+    expect(primaryHover.get('border-color')).toBe('var(--accent)');
+    expect(primaryHover.get('color')).toBe('#fff');
+    expect(primaryHover.get('filter')).toBe('brightness(.94)');
+
+    expect(
+      declsFor(rootAst, '.dark .bannerBtn.primaryAction:hover:not(:disabled)').get('color')
+    ).toBe('var(--paper)');
+    expect(declsFor(rootAst, '.bannerBtn.stopNow:hover:not(:disabled)').get('color')).toBe(
+      'var(--bad)'
+    );
+
+    let mobileContainer: AtRule | undefined;
+    rootAst.walkAtRules('container', (atRule) => {
+      if (atRule.params.replace(/\s+/g, '') === '(max-width:600px)') {
+        mobileContainer = atRule;
+      }
+    });
+    expect(mobileContainer).toBeDefined();
+    expect(declsFor(mobileContainer!, '.workspace .runBanner.stalled>.cut').get('white-space')).toBe(
+      'normal'
+    );
+    const mobileBtn = declsFor(mobileContainer!, '.workspace .bannerBtn');
+    expect(mobileBtn.get('min-height')).toBe('32px');
+    expect(mobileBtn.get('padding')).toBe('4px 10px');
   });
 });
 

@@ -344,10 +344,10 @@ button.conversationShare{display:grid;grid-template-columns:minmax(0,1fr);width:
 .bannerBtn{display:inline-flex;align-items:center;gap:5px;min-height:26px;padding:3px 9px;border-radius:7px;font-size:12px;font-weight:500;border:1px solid var(--edge);background:var(--panel);color:var(--text);white-space:nowrap;flex:none}
 .bannerBtn:hover:not(:disabled){background:var(--hover)}
 .bannerBtn svg{width:12px;height:12px;flex:none}
-.bannerBtn.primaryAction{background:var(--accent);border-color:var(--accent);color:#fff}
-.dark .bannerBtn.primaryAction{color:var(--paper)}
+.bannerBtn.primaryAction,.bannerBtn.primaryAction:hover:not(:disabled){background:var(--accent);border-color:var(--accent);color:#fff}
+.dark .bannerBtn.primaryAction,.dark .bannerBtn.primaryAction:hover:not(:disabled){color:var(--paper)}
 .bannerBtn.primaryAction:focus-visible{outline-offset:2px}
 .bannerBtn.primaryAction:hover:not(:disabled){filter:brightness(.94)}
-.bannerBtn.stopNow{border-color:color-mix(in srgb,var(--bad) 36%,var(--edge));color:var(--bad)}
+.bannerBtn.stopNow,.bannerBtn.stopNow:hover:not(:disabled){border-color:color-mix(in srgb,var(--bad) 36%,var(--edge));color:var(--bad)}
 .bannerBtn:disabled{opacity:.55;cursor:not-allowed}
 @media(prefers-reduced-motion:reduce){.phase i,.stepSpin,.runBanner .pulse{animation:none}}
