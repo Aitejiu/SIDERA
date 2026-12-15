@@ -1,9 +1,10 @@
 import {askConfirm,ModalFoot,Alert} from './core'
+import {contextMenu} from './ContextMenu'
 import {Shelf} from './Navigation'
 import {useUpdates,Updates,Receipts} from './Updates'
 import { useState } from 'react';
-import { ChartNoAxesCombined, Plus, ChevronRight, RefreshCw, KeyRound, Server, Database, Archive, Activity, Trash2, UsersRound, FolderOpen } from 'lucide-react';
-import { Head, Save, Editor, Assign, useForm } from './Studio';
+import { ChartNoAxesCombined, Plus, ChevronRight, RefreshCw, KeyRound, Server, Database, Archive, Activity, Trash2, UsersRound, FolderOpen, Scan } from 'lucide-react';
+import { Head, Save, Editor, Assign, useForm, toggle } from './Studio';
 import { api, run, notice, by, matches, Avatar, Icon, Pick, Clip, Tabs, SearchBox, Modal, Empty, useApp, useGet } from './core';
 import {UsageTrend} from './UsageTrend'
 import semver from 'semver'
@@ -152,36 +153,110 @@ export function Connections() {
   const items = [res.filter(x => x.kind === 'mcp'), keys, mem][tab].filter(x => !!(x.archived || x.revoked || x.revokedAt || x.status === "revoked") === !!arch && matches(q,x.name,x.alias,x.providerId,x.description)),
     I = [Server, KeyRound, Database][tab];
   const create=()=>pop(<Connection tab={tab}/>)
+  const scanMcp=()=>pop(<ScanMcp/>)
   const select=v=>{T(v);A(0);Q('');mob(false)}
+  const archiveItem=async(x:any)=>{
+    if (!await askConfirm(tab===1?{
+      title:'吊销 API 密钥「'+x.alias+'」？',description:'吊销后绑定该凭据的请求将立即失效，此操作不可撤销。',tone:'danger',action:'立即吊销'
+    }:{title:'归档'+names[tab]+'「'+x.name+'」？',description:tab===0?'归档后新回合将不再挂载此 MCP 服务。':'归档后智能体将停止读写此记忆连接。',action:'归档'})) return;
+    await api(['resources/' + x.resourceId + '/archive', 'credentials/' + x.credentialId + '/revoke', 'memory-connections/' + x.connectionId + '/archive'][tab], tab === 1 ? {
+      expectedVersion: x.version
+    } : {
+      expectedRevision: x.revision || x.resourceRef?.revision
+    });
+    await refresh();
+  }
   const counts=[res.filter(x=>x.kind==='mcp'&&!x.archived).length,keys.filter(k=>k.status==='active').length,mem.filter(x=>!x.archived).length]
-  return <><Shelf title="连接与凭据" action={<Icon i={Plus} label={'添加'+names[tab]} doIt={create}/>}>
+  return <><Shelf title="连接与凭据" action={<>{tab===0&&<Icon i={Scan} label="从本机导入 MCP" doIt={scanMcp}/>}<Icon i={Plus} label={'添加'+names[tab]} doIt={create}/></>}>
   <div className="shelfList grow scroll">{names.map((name,i)=>{
     const Icon=[Server,KeyRound,Database][i]
     return <div key={i} className="line shelfItem"><button className="grow" aria-pressed={tab===i} onClick={()=>select(i)}><Icon/><span className="grow">{name}</span><small>{counts[i]}</small></button></div>
   })}</div></Shelf>
-  <main className="studio scroll"><Head title={names[tab]} sub="本机工具、访问凭据与长期记忆"><button className="primary" onClick={create}><Plus />新建{names[tab]}</button></Head><div className="compactTypes"><Tabs bar items={names} value={tab} on={select}/></div><div className="filters line wrap"><SearchBox q={q} set={Q} hint={'搜索' + names[tab]} /><div className="grow" /><Tabs value={arch} on={A} items={['当前', tab === 1 ? '已吊销' : '已归档']} /></div>
+  <main className="studio scroll"><Head title={names[tab]} sub="本机工具、访问凭据与长期记忆">{tab===0&&<button type="button" onClick={scanMcp}><Scan />从本机导入 MCP</button>}<button type="button" className="primary" onClick={create}><Plus />新建{names[tab]}</button></Head><div className="compactTypes"><Tabs bar items={names} value={tab} on={select}/></div><div className="filters line wrap"><SearchBox q={q} set={Q} hint={'搜索' + names[tab]} /><div className="grow" /><Tabs value={arch} on={A} items={['当前', tab === 1 ? '已吊销' : '已归档']} /></div>
  {!tab&&!arch&&items.length>0&&<button onClick={()=>run(async()=>{for(const x of items)await probe({resourceId:x.resourceId,revision:x.revision})})}><Activity/>全部测试连接</button>}
- {items.map((x, i) => <div className="row line wrap" key={i}><I /><div className="grow"><b>{x.name||x.alias}</b><small>{x.description||x.providerId||x.package?.transport||x.usage}</small></div>
- {!arch&&tab!==1&&<button onClick={()=>pop(<Assign xs={[x.resourceRef||x]}/>)}><UsersRound/>{roles.filter(r=>!r.archived&&by(r.resources,'resourceId',x.connectionId||x.resourceId)).length} 个智能体</button>}{tab === 2 ? <button onClick={() => pop(<Memory item={x} />)}>查看记忆</button> : !arch && (tab === 1 ? <button onClick={() => pop(<Connection tab={1} item={x} />)}>轮换</button> : <button onClick={() => run(() => probe({
+ {items.map((x, i) => {
+  const mountedCount = roles.filter(r=>!r.archived&&by(r.resources,'resourceId',x.connectionId||x.resourceId)).length;
+  const rowMenu = !arch && tab === 0 ? contextMenu([
+    [UsersRound, '分配给智能体', () => pop(<Assign xs={[x]} />)],
+    [Activity, '测试连接', () => probe({ resourceId: x.resourceId, revision: x.revision })],
+    [Archive, '归档' + names[tab], () => archiveItem(x), 'danger']
+  ]) : {};
+  return <div className="row line wrap" key={x.resourceId||x.credentialId||x.connectionId||i} {...rowMenu}><I /><div className="grow"><b>{x.name||x.alias}</b><small>{tab===0?[x.description||x.package?.transport,`${mountedCount} 个智能体已挂载`].filter(Boolean).join(' · '):(x.description||x.providerId||x.package?.transport||x.usage)}</small></div>
+ {!arch&&tab===0&&<button type="button" onClick={()=>pop(<Assign xs={[x]}/>)}><UsersRound/>分配给智能体</button>}
+ {!arch&&tab===2&&<button type="button" onClick={()=>pop(<Assign xs={[x.resourceRef||x]}/>)}><UsersRound/>{mountedCount} 个智能体</button>}{tab === 2 ? <button onClick={() => pop(<Memory item={x} />)}>查看记忆</button> : !arch && (tab === 1 ? <button onClick={() => pop(<Connection tab={1} item={x} />)}>轮换</button> : <button onClick={() => run(() => probe({
         resourceId: x.resourceId,
         revision: x.revision
-      }))}>测试连接</button>)}{!arch && <button onClick={() => run(async () => {
-        if (!await askConfirm(tab===1?{
-          title:'吊销 API 密钥「'+x.alias+'」？',description:'吊销后绑定该凭据的请求将立即失效，此操作不可撤销。',tone:'danger',action:'立即吊销'
-        }:{title:'归档'+names[tab]+'「'+x.name+'」？',description:tab===0?'归档后新回合将不再挂载此 MCP 服务。':'归档后智能体将停止读写此记忆连接。',action:'归档'})) return;
-        await api(['resources/' + x.resourceId + '/archive', 'credentials/' + x.credentialId + '/revoke', 'memory-connections/' + x.connectionId + '/archive'][tab], tab === 1 ? {
-          expectedVersion: x.version
-        } : {
-          expectedRevision: x.revision || x.resourceRef?.revision
-        });
-        await refresh();
-      })}><Archive />{tab === 1 ? '吊销' : '归档'}</button>}</div>)}
+      }))}>测试连接</button>)}{!arch && <button onClick={() => run(() => archiveItem(x))}><Archive />{tab === 1 ? '吊销' : '归档'}</button>}</div>;
+ })}
  {!items.length&&<div className="connectionEmpty">
  {q||arch?<Empty>暂无匹配记录</Empty>:<>
  <h2>{['添加 MCP 服务','添加 API 密钥','建立记忆连接'][tab]}</h2>
  {(tab===0?[['本地文件系统','npx',['-y','@modelcontextprotocol/server-filesystem']],['Git 仓库工具','uvx',['mcp-server-git']],['网页抓取','uvx',['mcp-server-fetch']],['远程 HTTP 服务','',[]]]:tab===1?[['模型供应商','model-provider'],['MCP 服务','mcp']]:[['共享记忆库','']]).map(([label,value,args]:any)=>
  <button className="setupChoice" key={label} onClick={()=>pop(<Connection tab={tab} preset={{name:tab===0?label:'',command:value,args:args?.join('\n')||'',purpose:value,http:!value}}/>)}><I/><span className="grow">{label}<small>{tab===0?(value?[value,...args].join(' '):'HTTPS'):tab===1?value:'server-memory'}</small></span><Plus/></button>)}
  </>}</div>}</main></>;
+}
+function mcpSourceLabel(source: string): string {
+  if (source === 'claude-desktop' || source === 'claude-cli' || source === 'claude') return 'Claude';
+  if (source === 'codex') return 'Codex';
+  if (source === 'cursor') return 'Cursor';
+  if (source === 'gemini' || source === 'antigravity') return 'Gemini';
+  return source;
+}
+function ScanMcp() {
+  const {
+      close,
+      refresh
+    } = useApp(),
+    {
+      data,
+      error
+    } = useGet('mcp/host-discovered'),
+    [q, Q] = useState(''),
+    [tab, T] = useState(0),
+    [keys, K] = useState<string[]>([]);
+  const list: any[] = data ?? [];
+  const filtered = list.filter(
+    x =>
+      matches(q, x.name, x.summary, x.source, mcpSourceLabel(x.source)) &&
+      (!tab || x.status === ['', 'new', 'already_imported'][tab])
+  );
+  return <Modal title="从本机导入 MCP" close={close} wide>
+  <SearchBox q={q} set={Q} hint="搜索 MCP 服务或来源" />
+  <Tabs value={tab} on={T} items={['全部', '新发现', '已导入']} />
+  <div className="scroll picker choiceList">
+    <Alert>{error?.message}</Alert>
+    {!error && data === undefined && <Empty>正在扫描本机 MCP 配置…</Empty>}
+    {!error && data !== undefined && !filtered.length && <Empty>暂无匹配的本机 MCP 服务</Empty>}
+    {filtered.map(x => {
+      const disabled = !x.importable || x.status === 'already_imported';
+      return <label className="choiceRow mcpImportRow" key={x.key}>
+        <input
+          type="checkbox"
+          aria-label={'选择 ' + x.name}
+          checked={keys.includes(x.key)}
+          disabled={disabled}
+          onChange={() => K(toggle(keys, x.key))}
+        />
+        <span className="grow cut">
+          <b>{x.name}</b>
+          <small className="cut">{x.summary}</small>
+          {x.hasInlineEnv && <small className="mcpEnvHint">含环境变量或请求头 · 导入时仅保留键名</small>}
+        </span>
+        <span className="mcpSourceTag">{mcpSourceLabel(x.source)}</span>
+        <small className="mcpTransportTag">{String(x.transport || '').toUpperCase()}</small>
+        <small className="currentPath">{!x.importable ? '不可导入' : x.status === 'already_imported' ? '已导入' : '新发现'}</small>
+      </label>;
+    })}
+  </div>
+  <ModalFoot close={close} left={<small>已选 {keys.length} 项</small>}>
+    <Save disabled={!keys.length} on={async () => {
+      const result = await api('mcp/import-host', { keys });
+      await refresh();
+      const created = result?.counts?.created ?? keys.length;
+      notice(created > 0 ? `已导入 ${created} 个 MCP 服务` : '所选 MCP 服务均已存在');
+      close();
+    }}>导入所选</Save>
+  </ModalFoot></Modal>;
 }
 async function probe(body) {
   let r = await api('mcp/probe', body);

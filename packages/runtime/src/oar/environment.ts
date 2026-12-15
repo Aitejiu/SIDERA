@@ -171,6 +171,17 @@ export function defaultNativeDataDirectory(
   return path.join(home, '.local', 'share');
 }
 
+export function defaultXdgConfigHome(
+  env: NodeJS.ProcessEnv = process.env,
+  home: string = os.homedir()
+): string {
+  const xdg = env.XDG_CONFIG_HOME?.trim();
+  if (xdg !== undefined && xdg !== '' && path.isAbsolute(xdg)) {
+    return xdg;
+  }
+  return path.join(home, '.config');
+}
+
 /**
  * Returns the OpenCode SQLite ledger path under `dataRoot`, or `undefined`
  * when any non-empty `OPENCODE_DB` override is set in `env`.

@@ -2,7 +2,8 @@ import type { FastifyInstance } from 'fastify';
 
 import {
   CatalogModuleError,
-  type CatalogModule
+  type CatalogModule,
+  type ResourceSummary
 } from '@sidera/catalog';
 import {
   formatMcpServersJson,
@@ -12,6 +13,14 @@ import {
   type McpDefinition,
   type ValidatedMcpDefinition
 } from '@sidera/runtime';
+
+import { localRequestBoundaryError } from '../config.js';
+import {
+  discoverHostMcpServers,
+  toDiscoveredHostMcpDto,
+  type DiscoveredHostMcpEntry,
+  type HostMcpDiscoveryOptions
+} from '../host-mcp-discovery.js';
 
 function bodyObject(body: unknown): Record<string, unknown> {
   if (typeof body !== 'object' || body === null || Array.isArray(body)) {
@@ -59,7 +68,131 @@ function validatedMcpDefinition(value: unknown): ValidatedMcpDefinition {
   }
 }
 
-export function registerMcpProbeRoutes(app: FastifyInstance, catalog: CatalogModule): void {
+export interface RegisterMcpProbeRoutesOptions {
+  readonly hostMcpDiscovery?: HostMcpDiscoveryOptions;
+}
+
+function findExistingMcpResource(
+  resources: readonly ResourceSummary[],
+  entry: DiscoveredHostMcpEntry
+): ResourceSummary | undefined {
+  return resources.find(
+    (resource) =>
+      resource.kind === 'mcp' &&
+      !resource.archived &&
+      (resource.configuration.hostMcpKey === entry.key || resource.name === entry.name)
+  );
+}
+
+function buildImportedMcpDescription(entry: DiscoveredHostMcpEntry): string {
+  const notes: string[] = [];
+  if (entry.envKeys.length > 0) {
+    notes.push(`需补充环境变量: ${entry.envKeys.join(', ')}`);
+  }
+  if (entry.headerKeys.length > 0) {
+    notes.push(`需补充请求头: ${entry.headerKeys.join(', ')}`);
+  }
+  return notes.length === 0 ? `从 ${entry.source} 导入` : `从 ${entry.source} 导入 · ${notes.join(' · ')}`;
+}
+
+export function registerMcpProbeRoutes(
+  app: FastifyInstance,
+  catalog: CatalogModule,
+  options?: RegisterMcpProbeRoutesOptions
+): void {
+  app.get('/api/mcp/host-discovered', async (request, reply) => {
+    const boundary = localRequestBoundaryError({
+      hostname: request.hostname,
+      origin: request.headers.origin,
+      remoteAddress: request.raw.socket.remoteAddress
+    });
+    if (boundary !== null) {
+      return reply.code(403).send({ error: boundary.code, message: boundary.message });
+    }
+    reply.header('cache-control', 'no-store');
+    const discovered = discoverHostMcpServers(options?.hostMcpDiscovery);
+    const resources = await catalog.service.listResources({ includeArchived: false });
+    return {
+      data: discovered.map((entry) =>
+        toDiscoveredHostMcpDto(entry, findExistingMcpResource(resources, entry)?.resourceId)
+      )
+    };
+  });
+
+  app.post('/api/mcp/import-host', async (request) => {
+    const body = bodyObject(request.body);
+    assertKeys(body, ['keys']);
+    const rawKeys = body.keys;
+    if (!Array.isArray(rawKeys) || rawKeys.length < 1 || rawKeys.length > 500) {
+      throw new CatalogModuleError('invalid_request', "'keys' must contain 1-500 non-empty keys.");
+    }
+    const keys: string[] = [];
+    for (const raw of rawKeys) {
+      const key = stringValue(raw, 'keys[]');
+      if (!keys.includes(key)) keys.push(key);
+    }
+
+    const discovered = discoverHostMcpServers(options?.hostMcpDiscovery);
+    const byKey = new Map(discovered.map((entry) => [entry.key, entry] as const));
+    const selected: Array<DiscoveredHostMcpEntry & { readonly definition: McpDefinition }> = [];
+    for (const key of keys) {
+      const entry = byKey.get(key);
+      if (entry === undefined) {
+        throw new CatalogModuleError('invalid_request', `Host MCP server '${key}' was not found.`);
+      }
+      if (!entry.importable || entry.definition === undefined) {
+        throw new CatalogModuleError(
+          'invalid_request',
+          `Host MCP server '${entry.name}' cannot be imported (${entry.skipReason ?? 'invalid'}).`
+        );
+      }
+      selected.push(entry as DiscoveredHostMcpEntry & { readonly definition: McpDefinition });
+    }
+
+    const resources = [...(await catalog.service.listResources({ includeArchived: false }))];
+    const imported: ResourceSummary[] = [];
+    const counts = { created: 0, alreadyImported: 0 };
+
+    for (const entry of selected) {
+      const existing = findExistingMcpResource(resources, entry);
+      if (existing !== undefined) {
+        const current = await catalog.service.getResource({ resourceId: existing.resourceId });
+        counts.alreadyImported += 1;
+        imported.push(current);
+        continue;
+      }
+      const validated = validatedMcpDefinition(entry.definition);
+      const created = await catalog.service.createResource({
+        kind: 'mcp',
+        name: entry.name,
+        description: buildImportedMcpDescription(entry),
+        ownership: { kind: 'shared' },
+        configuration: {
+          importedFromHost: true,
+          source: entry.source,
+          hostMcpKey: entry.key,
+          ...(entry.envKeys.length > 0 ? { envKeys: entry.envKeys } : {}),
+          ...(entry.headerKeys.length > 0 ? { headerKeys: entry.headerKeys } : {})
+        }
+      });
+      const saved = await catalog.service.saveResourcePackage(
+        created.resourceId,
+        created.revision,
+        { actor: 'local-owner', action: 'manage' },
+        validated.definition
+      );
+      resources.push(saved);
+      counts.created += 1;
+      imported.push(saved);
+    }
+
+    return {
+      data: {
+        imported,
+        counts
+      }
+    };
+  });
   app.post('/api/mcp/parse-json', async (request) => {
     const body = bodyObject(request.body);
     assertKeys(body, ['json', 'fallbackName']);
