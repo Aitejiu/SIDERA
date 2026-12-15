@@ -5,8 +5,8 @@
 .projectNav small,.cat{border-radius:5px;background:var(--hover);padding:1px 5px;font-size:11px}
 .projectNav svg,.taskRow small svg{width:14px;height:14px}
 .projectNav[aria-pressed=true],.cat.feature,.in_progress>.line>svg,.running,.projectNav small:has(svg){background:var(--wash);color:var(--accent,#465bb3)}
-.space,.modal.sheet{--warn-bg:color-mix(in srgb,#c97f17 11%,var(--paper));--warn-ink:#7d4908;--warn-edge:color-mix(in srgb,#c97f17 34%,var(--edge))}
-.dark .space,.dark .modal.sheet{--warn-bg:color-mix(in srgb,#e5a93c 16%,var(--paper));--warn-ink:#f3c873;--warn-edge:color-mix(in srgb,#e5a93c 38%,var(--edge))}
+.space,.modal.sheet,.projectNav{--warn-bg:color-mix(in srgb,#c97f17 11%,var(--paper));--warn-ink:#7d4908;--warn-edge:color-mix(in srgb,#c97f17 34%,var(--edge))}
+.dark .space,.dark .modal.sheet,.dark .projectNav{--warn-bg:color-mix(in srgb,#e5a93c 16%,var(--paper));--warn-ink:#f3c873;--warn-edge:color-mix(in srgb,#e5a93c 38%,var(--edge))}
 .projectNav .attn,.focusBand,.cat.research{background:var(--warn-bg,color-mix(in srgb,#c97f17 11%,var(--paper)));color:var(--warn-ink,#7d4908)}
 .actual{display:flex;align-items:center;margin-left:24px}
 .space,.stack{display:flex;flex-direction:column;gap:12px}

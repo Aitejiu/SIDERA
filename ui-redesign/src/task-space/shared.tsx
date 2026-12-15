@@ -205,12 +205,13 @@ export function mergeBranchPanorama(app:any,data:any){
  for(const e of map.values()){
   for(const cid of e.chatIds)linkedChatBuckets.set(cid,e)
  }
+ const chatBranchOf=(cid:string)=>app.work?.[cid]?.git?.branch?.trim()||null
  const chatById=new Map<string,any>()
  for(const c of app.chats||[]){
   chatById.set(c.chatId,c)
   if(c.status==='archived'||rootOf(app,c)!==project)continue
-  const git=app.work[c.chatId]?.git
-  const branch=git?.branch?.trim()||null
+  const git=app.work?.[c.chatId]?.git
+  const branch=chatBranchOf(c.chatId)
   const subtopic=c.subtopic?.trim()||null
   const isRunning=app.running===c.chatId||c.runState==='running'
   const existingBucket=linkedChatBuckets.get(c.chatId)
@@ -241,8 +242,17 @@ export function mergeBranchPanorama(app:any,data:any){
   })
   .map(e=>{
    const linkedChats=[...e.chatIds]
-    .filter(cid=>chatById.get(cid)?.status!=='archived')
-    .sort((a,b)=>(chatById.get(b)?.updatedAt||'').localeCompare(chatById.get(a)?.updatedAt||''))
+    .filter(cid=>{
+     if(chatById.get(cid)?.status==='archived')return false
+     const chatBranch=chatBranchOf(cid)
+     return !(e.branch&&chatBranch&&chatBranch!==e.branch)
+    })
+    .sort((a,b)=>{
+     const ma=e.branch&&chatBranchOf(a)===e.branch?1:0
+     const mb=e.branch&&chatBranchOf(b)===e.branch?1:0
+     if(ma!==mb)return mb-ma
+     return (chatById.get(b)?.updatedAt||'').localeCompare(chatById.get(a)?.updatedAt||'')
+    })
    const linkedTasks=[...e.taskIds]
     .map(tid=>taskById.get(tid))
     .filter(Boolean)

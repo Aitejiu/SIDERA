@@ -8,7 +8,7 @@ import { flushSync } from 'react-dom';
 import { ConfirmHost, ctx } from '../core';
 import { TaskSpace } from './TaskSpace';
 import { Details } from './Details';
-import { extractBlackboardSummary, lifecycleLaneOf, needsMeLaneBadge } from './shared';
+import { extractBlackboardSummary, lifecycleLaneOf, mergeBranchPanorama, needsMeLaneBadge } from './shared';
 
 class MockIntersectionObserver {
   observe() {}
@@ -140,12 +140,24 @@ describe('PROJECT-HOME-V3 helpers & static guardrails', () => {
     let hasKpiTwoCol = false;
     let hasBranchMinMax = false;
     let hasReducedMotionProgress = false;
+    let projectNavWarnInk: string | undefined;
+    let darkProjectNavWarnInk: string | undefined;
 
     ast.walkDecls('transition', (d) => {
       transitions.push(d.value.trim());
     });
     ast.walkRules((rule) => {
       const parent = rule.parent?.type === 'atrule' ? `${rule.parent.name}${rule.parent.params}`.replace(/\s/g, '') : '';
+      if (parent === '' && rule.selectors.includes('.projectNav')) {
+        rule.walkDecls('--warn-ink', (d) => {
+          projectNavWarnInk = d.value.trim().toLowerCase();
+        });
+      }
+      if (parent === '' && rule.selectors.includes('.dark .projectNav')) {
+        rule.walkDecls('--warn-ink', (d) => {
+          darkProjectNavWarnInk = d.value.trim().toLowerCase();
+        });
+      }
       if (rule.selectors.includes('.factGrid') && parent === 'media(max-width:600px)') {
         rule.walkDecls('grid-template-columns', (d) => {
           if (d.value.replace(/\s/g, '') === 'minmax(0,1fr)') hasFactGridSingleCol = true;
@@ -171,12 +183,114 @@ describe('PROJECT-HOME-V3 helpers & static guardrails', () => {
     expect(hasKpiTwoCol).toBe(true);
     expect(hasBranchMinMax).toBe(true);
     expect(hasReducedMotionProgress).toBe(true);
+    expect(projectNavWarnInk).toBe('#7d4908');
+    expect(darkProjectNavWarnInk).toBe('#f3c873');
 
     for (const file of ['TaskSpace.tsx', 'Details.tsx', 'shared.tsx']) {
       const src = readFileSync(join(import.meta.dirname, file), 'utf8');
       expect(src, `${file} must not use native <select>`).not.toMatch(/<select[\s>]/);
       expect(src, `${file} must not use window.confirm`).not.toContain('window.confirm');
     }
+  });
+
+  it('avoids cross-branch activeChatId double-counting and prefers exact-branch primaryChatId in mergeBranchPanorama (B4-QA-02)', () => {
+    const app = {
+      chats: [
+        { chatId: 'chat-main', directory: '/repo/sidera', status: 'active', updatedAt: '2026-12-15T12:00:00.000Z' },
+        { chatId: 'chat-feat', directory: '/wt/project-home', status: 'active', updatedAt: '2026-12-15T10:00:00.000Z' },
+        { chatId: 'chat-mobile', directory: '/wt/mobile-shell', status: 'active', updatedAt: '2026-12-15T11:00:00.000Z' }
+      ],
+      work: {
+        'chat-main': { git: { repoRoot: '/repo/sidera', branch: 'main', isWorktree: false } },
+        'chat-feat': { git: { repoRoot: '/repo/sidera', branch: 'feat/project-home', isWorktree: true } },
+        'chat-mobile': { git: { repoRoot: '/repo/sidera', branch: 'feat/mobile-shell', isWorktree: true } }
+      }
+    };
+    const taskCross = makeTask({
+      taskId: 'tsk_3',
+      branch: 'feat/project-home',
+      activeChatId: 'chat-main'
+    });
+    const data = {
+      space: { projectKey: '/repo/sidera', conventions: { baseBranch: 'main' } },
+      currentBranch: 'main',
+      tasks: [taskCross],
+      panorama: {
+        baseBranch: 'main',
+        branches: [
+          {
+            key: 'branch:main',
+            branch: 'main',
+            subtopic: null,
+            isBase: true,
+            isCurrent: true,
+            worktreePaths: [],
+            latestCommitSha: null,
+            latestUpdatedAt: '',
+            taskIds: [],
+            chatIds: [],
+            taskCount: 0,
+            doneCount: 0,
+            verifiedCount: 0,
+            failedCount: 0,
+            needsMeCount: 0,
+            runningCount: 0
+          },
+          {
+            key: 'branch:feat/project-home',
+            branch: 'feat/project-home',
+            subtopic: null,
+            isBase: false,
+            isCurrent: false,
+            worktreePaths: ['/wt/project-home'],
+            latestCommitSha: null,
+            latestUpdatedAt: '2026-12-15T10:00:00.000Z',
+            taskIds: ['tsk_3'],
+            chatIds: ['chat-main'],
+            taskCount: 1,
+            doneCount: 0,
+            verifiedCount: 0,
+            failedCount: 0,
+            needsMeCount: 0,
+            runningCount: 0
+          }
+        ]
+      }
+    };
+
+    const items = mergeBranchPanorama(app, data);
+    const byBranch = new Map(items.map((item) => [item.branch, item]));
+    expect(byBranch.get('main')?.chatCount).toBe(1);
+    expect(byBranch.get('feat/project-home')?.chatCount).toBe(1);
+    expect(byBranch.get('feat/mobile-shell')?.chatCount).toBe(1);
+    expect(items.reduce((sum, item) => sum + item.chatCount, 0)).toBe(3);
+    expect(byBranch.get('feat/project-home')?.primaryChatId).toBe('chat-feat');
+
+    // Unloaded git metadata (app.work[cid] missing): keep task-linked activeChatId counted & reachable,
+    // while preferring an exact-branch chat when both exist even if the unloaded chat is newer.
+    const appWithUnloaded = {
+      chats: [
+        { chatId: 'chat-unloaded', directory: '/repo/sidera', status: 'active', updatedAt: '2026-12-15T13:00:00.000Z' },
+        { chatId: 'chat-feat', directory: '/wt/project-home', status: 'active', updatedAt: '2026-12-15T10:00:00.000Z' }
+      ],
+      work: {
+        'chat-feat': { git: { repoRoot: '/repo/sidera', branch: 'feat/project-home', isWorktree: true } }
+      }
+    };
+    const dataUnloaded = {
+      space: { projectKey: '/repo/sidera', conventions: { baseBranch: 'main' } },
+      currentBranch: 'main',
+      tasks: [
+        makeTask({ taskId: 'tsk_u', branch: 'feat/unloaded-only', activeChatId: 'chat-unloaded' }),
+        makeTask({ taskId: 'tsk_f', branch: 'feat/project-home', activeChatId: 'chat-unloaded' })
+      ]
+    };
+    const unloadedItems = mergeBranchPanorama(appWithUnloaded, dataUnloaded);
+    const unloadedByBranch = new Map(unloadedItems.map((item) => [item.branch, item]));
+    expect(unloadedByBranch.get('feat/unloaded-only')?.chatCount).toBe(1);
+    expect(unloadedByBranch.get('feat/unloaded-only')?.primaryChatId).toBe('chat-unloaded');
+    expect(unloadedByBranch.get('feat/project-home')?.chatCount).toBe(2);
+    expect(unloadedByBranch.get('feat/project-home')?.primaryChatId).toBe('chat-feat');
   });
 });
 
