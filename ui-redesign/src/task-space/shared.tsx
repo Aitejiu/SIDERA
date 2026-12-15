@@ -1,5 +1,5 @@
 import {useState} from 'react'
-import {base,notice,useApp} from '../core'
+import {api,base,by,notice,useApp} from '../core'
 
 export const categories={feature:'功能',maintenance:'维护',bugfix:'缺陷',research:'调研'}
 export const states={backlog:'待规划',in_progress:'推进中',done:'已完成',needs_me:'需要我处理'}
@@ -38,7 +38,25 @@ export const chatOptions=cs=>cs.filter(c=>c.status!=='archived').map(c=>({id:c.c
 export const rootOf=(app,c)=>app.work[c.chatId]?.git?.repoRoot||c.directory||''
 export const boardPath=p=>'task-space/board?project='+encodeURIComponent(p)
 
-export const EMPTY_OVERVIEW={summary:'',milestones:[],notes:[]}
+export const autonomyModes={
+ plan_then_merge_gate:'先报安排 · 合入前等我',
+ auto_until_merge_gate:'直接放手 · 合入前等我',
+ full_local_auto:'全自动合入本地主干'
+} as const
+export const autonomyModeHints={
+ plan_then_merge_gate:'先提交简要步骤与角色安排等确认，通过后自动闭环至合入前停下',
+ auto_until_merge_gate:'贴出安排后直接自动推进，验收通过后在合入前停下等确认',
+ full_local_auto:'验收全绿后自动合入本地基准分支并归档（绝不擅自 push 远端）'
+} as const
+export const DEFAULT_AUTONOMY_MODE='plan_then_merge_gate'
+export const autonomyModeOptions=()=>Object.entries(autonomyModes).map(([id,label])=>({id,label,hint:autonomyModeHints[id as keyof typeof autonomyModeHints]}))
+export const workstreamGateLabels={
+ active:'推进中',
+ awaiting_plan_approval:'待你确认安排',
+ awaiting_merge_approval:'待你确认合入',
+ merged_archived:'已合入归档'
+} as const
+export const EMPTY_OVERVIEW={summary:'',milestones:[],notes:[],workstreams:[]}
 
 export function lifecycleLaneOf(t:any):'backlog'|'in_progress'|'done'{
  const eff=t.effectiveStatus||t.status
@@ -269,6 +287,292 @@ export function mergeBranchPanorama(app:any,data:any){
     primaryTask:linkedTasks[0]||null
    }
   })
+}
+
+export function readArchivedChatGit(chatId:string){
+ try{
+  const raw=localStorage.getItem('astra:archived-branch:'+chatId)
+  if(!raw)return null
+  const parsed=JSON.parse(raw)
+  if(!parsed||typeof parsed!=='object')return null
+  return {
+   branch:typeof parsed.branch==='string'?parsed.branch.trim()||null:null,
+   repoRoot:typeof parsed.repoRoot==='string'?parsed.repoRoot||null:null,
+   isWorktree:Boolean(parsed.isWorktree)
+  }
+ }catch{return null}
+}
+
+export function findWorkstreamForTask(spaceOrData:any,task:any){
+ const list:readonly any[]=spaceOrData?.projectOverview?.workstreams||spaceOrData?.space?.projectOverview?.workstreams||[]
+ if(!list.length||!task)return null
+ const branch=task.branch?.trim()||null
+ const subtopic=task.subtopic?.trim()||null
+ const key=branch?'branch:'+branch:subtopic?'subtopic:'+subtopic:null
+ if(!key)return null
+ return list.find(w=>w.key===key)||(branch?list.find(w=>w.branch===branch):null)||null
+}
+
+export function buildWorkstreamTracks(app:any,data:any){
+ const project=data?.space?.projectKey||''
+ const baseBranch=data?.panorama?.baseBranch||data?.space?.conventions?.baseBranch?.trim()||'main'
+ const currentBranch=data?.currentBranch||null
+ const tasks:readonly any[]=data?.tasks||[]
+ const overview=data?.projectOverview||data?.space?.projectOverview||EMPTY_OVERVIEW
+ const workstreams:readonly any[]=Array.isArray(overview.workstreams)?overview.workstreams:[]
+ const panorama=mergeBranchPanorama(app,data)
+
+ const map=new Map<string,any>()
+ const ensure=(key:string,branch:string|null,subtopic:string|null)=>{
+  let entry=map.get(key)
+  if(!entry){
+   entry={
+    key,branch,subtopic,
+    title:subtopic||branch||key.replace(/^(branch|subtopic|worktree):/,''),
+    label:branch||subtopic||key.replace(/^worktree:/,''),
+    isBase:branch!==null&&branch===baseBranch,
+    isCurrent:branch!==null&&currentBranch!==null&&branch===currentBranch,
+    gateState:'active' as 'active'|'awaiting_plan_approval'|'awaiting_merge_approval'|'merged_archived',
+    isolatedExperiment:false,
+    planSummary:'',
+    mergeSummary:'',
+    archivedAt:null as string|null,
+    hasWorkstreamRecord:false,
+    latestCommitSha:null as string|null,
+    latestCommitAt:'',
+    latestUpdatedAt:'',
+    worktreePaths:new Set<string>(),
+    linkedChatIds:new Set<string>(),
+    tasks:[] as any[],
+    peersMap:new Map<string,any>(),
+    taskCount:0,doneCount:0,needsMeCount:0,runningCount:0
+   }
+   map.set(key,entry)
+  }else{
+   if(!entry.branch&&branch)entry.branch=branch
+   if(!entry.subtopic&&subtopic){
+    entry.subtopic=subtopic
+    if(!entry.hasWorkstreamRecord&&entry.title===entry.branch)entry.title=subtopic
+   }
+  }
+  return entry
+ }
+
+ for(const ws of workstreams){
+  const branch=ws.branch?.trim()||null
+  const subtopic=ws.subtopic?.trim()||null
+  const key=ws.key||(branch?'branch:'+branch:subtopic?'subtopic:'+subtopic:null)
+  if(!key)continue
+  const e=ensure(key,branch,subtopic)
+  e.hasWorkstreamRecord=true
+  if(ws.title?.trim())e.title=ws.title.trim()
+  e.gateState=ws.gateState||'active'
+  e.isolatedExperiment=Boolean(ws.isolatedExperiment)
+  e.planSummary=ws.planSummary||''
+  e.mergeSummary=ws.mergeSummary||''
+  e.archivedAt=ws.archivedAt??null
+  if((ws.updatedAt||'')>e.latestUpdatedAt)e.latestUpdatedAt=ws.updatedAt||''
+ }
+
+ for(const b of panorama){
+  const e=ensure(b.key,b.branch??null,b.subtopic??null)
+  e.isBase=Boolean(b.isBase)
+  e.isCurrent=Boolean(b.isCurrent)
+  if(b.latestCommitSha&&!e.latestCommitSha)e.latestCommitSha=b.latestCommitSha
+  if((b.latestUpdatedAt||'')>e.latestUpdatedAt)e.latestUpdatedAt=b.latestUpdatedAt||''
+  for(const wp of b.worktreePaths||[])e.worktreePaths.add(wp)
+ }
+
+ const unassignedOpenTasks:any[]=[]
+ const standaloneDoneTasks:any[]=[]
+ const taskChatTrack=new Map<string,any>()
+ const taskOrder=(t:any)=>(t.effectiveStatus==='needs_me'?0:t.effectiveStatus==='in_progress'?1:t.effectiveStatus==='backlog'?2:3)
+
+ for(const t of tasks){
+  const branch=t.branch?.trim()||null
+  const subtopic=t.subtopic?.trim()||null
+  const key=branch?'branch:'+branch:subtopic?'subtopic:'+subtopic:t.worktreePath?'worktree:'+base(t.worktreePath):null
+  if(!key){
+   if(t.effectiveStatus==='done')standaloneDoneTasks.push(t)
+   else unassignedOpenTasks.push(t)
+   continue
+  }
+  const e=ensure(key,branch,subtopic)
+  e.tasks.push(t)
+  e.taskCount+=1
+  if(t.effectiveStatus==='done')e.doneCount+=1
+  if(t.effectiveStatus==='needs_me')e.needsMeCount+=1
+  if(!t.sessionDetached&&(t.pulse?.runState==='running'||t.pulse?.runState==='queued'))e.runningCount+=1
+  if(t.worktreePath)e.worktreePaths.add(t.worktreePath)
+  if(t.activeChatId){e.linkedChatIds.add(t.activeChatId);taskChatTrack.set(t.activeChatId,e)}
+  if((t.updatedAt||'')>e.latestUpdatedAt)e.latestUpdatedAt=t.updatedAt||''
+  if(t.commitSha&&(t.updatedAt||'')>=e.latestCommitAt){e.latestCommitSha=t.commitSha;e.latestCommitAt=t.updatedAt||''}
+ }
+
+ const byWorktree=new Map<string,any>()
+ for(const e of map.values()){
+  for(const wp of e.worktreePaths)byWorktree.set(wp,e)
+ }
+
+ const attachPeer=(e:any,c:any,branch:string|null)=>{
+  if(e.peersMap.has(c.chatId))return
+  const role=c.roleId?by(app.roles||[],'roleId',c.roleId):null
+  const archived=c.status==='archived'
+  const running=!archived&&(app.running===c.chatId||c.runState==='running')
+  e.peersMap.set(c.chatId,{
+   chatId:c.chatId,
+   roleId:c.roleId||null,
+   role,
+   roleName:role?.name||'智能体',
+   permissionMode:role?.permissionMode||null,
+   title:c.title||role?.name||'对话',
+   branch,
+   subtopic:c.subtopic||e.subtopic||null,
+   directory:c.directory||null,
+   archived,
+   status:archived?'archived':'active',
+   running,
+   revision:c.revision,
+   updatedAt:c.updatedAt||''
+  })
+  if(running)e.runningCount=Math.max(e.runningCount,1)
+  if((c.updatedAt||'')>e.latestUpdatedAt)e.latestUpdatedAt=c.updatedAt||''
+ }
+
+ for(const c of app.chats||[]){
+  const archived=c.status==='archived'
+  const liveGit=app.work?.[c.chatId]?.git
+  const savedGit=archived?readArchivedChatGit(c.chatId):null
+  const branch=liveGit?.branch?.trim()||savedGit?.branch||null
+  const repoRoot=liveGit?.repoRoot||savedGit?.repoRoot||c.directory||''
+  const subtopic=c.subtopic?.trim()||null
+  const linkedTrack=taskChatTrack.get(c.chatId)||(c.directory?byWorktree.get(c.directory):undefined)
+  const inProject=repoRoot===project||Boolean(linkedTrack)
+  if(!inProject)continue
+
+  if(branch){
+   if(branch===baseBranch&&!map.has('branch:'+branch))continue
+   const e=ensure('branch:'+branch,branch,subtopic)
+   attachPeer(e,c,branch)
+  }else if(linkedTrack){
+   attachPeer(linkedTrack,c,linkedTrack.branch)
+  }else if(subtopic){
+   const bySub=map.get('subtopic:'+subtopic)||[...map.values()].find(x=>x.subtopic===subtopic)
+   const e=bySub||ensure('subtopic:'+subtopic,null,subtopic)
+   attachPeer(e,c,e.branch)
+  }
+ }
+
+ const managerChatId=data?.space?.managerChatId||null
+ const activeTracks:any[]=[]
+ const completedTracks:any[]=[]
+ const pendingGates:any[]=[]
+
+ for(const e of map.values()){
+  const peers=[...e.peersMap.values()].sort((a,b)=>{
+   if(a.archived!==b.archived)return a.archived?1:-1
+   if(a.running!==b.running)return a.running?-1:1
+   return (b.updatedAt||'').localeCompare(a.updatedAt||'')
+  })
+  const openTasks=e.tasks.filter((t:any)=>t.effectiveStatus!=='done').sort((a:any,b:any)=>taskOrder(a)-taskOrder(b)||(b.updatedAt||'').localeCompare(a.updatedAt||''))
+  const doneTasks=e.tasks.filter((t:any)=>t.effectiveStatus==='done').sort((a:any,b:any)=>(b.updatedAt||'').localeCompare(a.updatedAt||''))
+  const isPendingGate=e.gateState==='awaiting_plan_approval'||e.gateState==='awaiting_merge_approval'
+  const hasNonManagerActivePeer=peers.some(p=>!p.archived&&p.chatId!==managerChatId)
+  const track={
+   key:e.key,branch:e.branch,subtopic:e.subtopic,title:e.title,label:e.label,
+   isBase:e.isBase,isCurrent:e.isCurrent,
+   gateState:e.gateState,isolatedExperiment:e.isolatedExperiment,
+   planSummary:e.planSummary,mergeSummary:e.mergeSummary,archivedAt:e.archivedAt,
+   hasWorkstreamRecord:e.hasWorkstreamRecord,
+   latestCommitSha:e.latestCommitSha,latestUpdatedAt:e.latestUpdatedAt,
+   worktreePaths:[...e.worktreePaths],
+   tasks:e.tasks,openTasks,doneTasks,peers,
+   taskCount:e.taskCount,doneCount:e.doneCount,needsMeCount:e.needsMeCount,runningCount:e.runningCount
+  }
+
+  if(e.isBase&&e.taskCount===0&&!isPendingGate&&!e.isolatedExperiment&&e.gateState!=='merged_archived'){
+   continue
+  }
+  if(e.gateState==='merged_archived'){
+   completedTracks.push(track)
+   continue
+  }
+  if(isPendingGate)pendingGates.push(track)
+  const allTasksDone=!e.isBase&&e.taskCount>0&&e.doneCount===e.taskCount&&e.needsMeCount===0&&e.runningCount===0&&!isPendingGate
+  const onlyArchivedPeers=!e.isBase&&e.taskCount===0&&!isPendingGate&&!e.hasWorkstreamRecord&&peers.length>0&&!hasNonManagerActivePeer
+  if(allTasksDone||onlyArchivedPeers){
+   completedTracks.push(track)
+  }else if(e.taskCount>0||isPendingGate||e.isolatedExperiment||hasNonManagerActivePeer||(e.hasWorkstreamRecord&&!e.isBase)){
+   activeTracks.push(track)
+  }
+ }
+
+ const gateRank=(g:string)=>g==='awaiting_merge_approval'?0:g==='awaiting_plan_approval'?1:2
+ pendingGates.sort((a,b)=>gateRank(a.gateState)-gateRank(b.gateState)||(b.latestUpdatedAt||'').localeCompare(a.latestUpdatedAt||''))
+ activeTracks.sort((a,b)=>{
+  const ga=gateRank(a.gateState),gb=gateRank(b.gateState)
+  if(ga!==gb)return ga-gb
+  if((a.needsMeCount>0)!==(b.needsMeCount>0))return a.needsMeCount>0?-1:1
+  if((a.runningCount>0)!==(b.runningCount>0))return a.runningCount>0?-1:1
+  if(a.latestUpdatedAt!==b.latestUpdatedAt)return b.latestUpdatedAt.localeCompare(a.latestUpdatedAt)
+  return a.title.localeCompare(b.title)
+ })
+ completedTracks.sort((a,b)=>(b.archivedAt||b.latestUpdatedAt||'').localeCompare(a.archivedAt||a.latestUpdatedAt||''))
+ unassignedOpenTasks.sort((a,b)=>taskOrder(a)-taskOrder(b)||(b.updatedAt||'').localeCompare(a.updatedAt||''))
+ standaloneDoneTasks.sort((a,b)=>(b.updatedAt||'').localeCompare(a.updatedAt||''))
+
+ return {activeTracks,completedTracks,pendingGates,unassignedOpenTasks,standaloneDoneTasks}
+}
+
+export async function fetchBranchPeers(project:string,branch:string,subtopic?:string|null){
+ try{
+  const qs=new URLSearchParams({project,branch,...(subtopic?{subtopic}:{})})
+  const res=await api('cli/worktrees/peers?'+qs.toString())
+  return Array.isArray(res?.peers)?res.peers:null
+ }catch(e:any){
+  if(e?.status===404)return null
+  throw e
+ }
+}
+
+export async function recallPeerSessions(app:any,input:{project:string,branch:string|null,subtopic?:string|null,chatIds?:string[],roleId?:string,prompt?:string}){
+ const targets=input.chatIds?.filter(Boolean)||[]
+ let primaryChatId:string|null=targets[0]||null
+ let rehydrated=false
+ const unarchiveFallback=async()=>{
+  const chatById=new Map<string,any>((app.chats||[]).map((c:any)=>[c.chatId,c]))
+  for(const cid of targets){
+   const row=chatById.get(cid)
+   if(!row||row.status==='archived'){
+    await api('chats/'+cid+'/unarchive',row?.revision!==undefined?{expectedRevision:row.revision}:{})
+   }
+  }
+ }
+ if(input.branch){
+  try{
+   const res=await api('cli/worktrees/recall-branch',{
+    project:input.project,
+    branch:input.branch,
+    ...(targets.length?{chatIds:targets}:{}),
+    ...(input.roleId?{roleId:input.roleId}:{}),
+    ...(input.subtopic?{subtopic:input.subtopic}:{}),
+    ...(input.prompt?{prompt:input.prompt}:{})
+   })
+   primaryChatId=res?.primaryChatId||res?.recalledChatIds?.[0]||primaryChatId
+   rehydrated=Boolean(res?.rehydrated)
+  }catch(e:any){
+   if(e?.status===404){
+    await unarchiveFallback()
+   }else{
+    throw e
+   }
+  }
+ }else if(targets.length){
+  await unarchiveFallback()
+ }
+ if(app.refresh)await app.refresh()
+ app.invalidate?.()
+ return {primaryChatId,rehydrated}
 }
 
 export function Action({submit,children,...props}:any){

@@ -2,10 +2,8 @@ import { randomBytes } from 'node:crypto';
 import path from 'node:path';
 
 import {
-  DEFAULT_PROJECT_CONVENTIONS,
   DEFAULT_PROJECT_TEAM_ROSTER,
   hasAnyRosterMember,
-  hasNonDefaultConventions,
   isProjectBranchPolicy,
   isProjectReviewPolicy,
   isTaskCategory,
@@ -28,7 +26,6 @@ import {
   type ProjectConventions,
   type ProjectIdentity,
   type ProjectTaskSpace,
-  type ProjectTaskSpaceSummary,
   type ProjectTeamRoster,
   type ReadSharedTurnsResult,
   type ResolvedProjectRoster,
@@ -57,10 +54,20 @@ import { redactSharedConversationSecrets } from './redact.js';
 import type { TaskConversationRetriever } from './retriever.js';
 import type { TaskSpaceStore } from './store.js';
 import {
+  countPendingWorkstreamGates,
+  DEFAULT_AUTONOMY_MODE,
+  DEFAULT_PROJECT_CONVENTIONS_WITH_AUTONOMY,
   DEFAULT_PROJECT_OVERVIEW,
+  hasNonDefaultConventions,
   hasProjectOverviewContent,
+  isAutonomyMode,
   isProjectMilestoneStatus,
+  isWorkstreamGateAction,
+  isWorkstreamGateState,
   PROJECT_OVERVIEW_LIMITS,
+  resolveWorkstreamKey,
+  type AutonomyMode,
+  type ProjectConventionsWithAutonomy,
   type ProjectMemoNote,
   type ProjectMilestone,
   type ProjectOverview,
@@ -68,8 +75,13 @@ import {
   type ProjectPanorama,
   type ProjectPanoramaBranch,
   type ProjectTaskBoardViewWithHome,
+  type ProjectTaskSpaceSummaryWithGates,
   type ProjectTaskSpaceWithOverview,
-  type UpdateProjectBoardWithOverviewInput
+  type ProjectWorkstreamRecord,
+  type UpdateProjectBoardWithOverviewInput,
+  type WorkstreamGateInput,
+  type WorkstreamGateResult,
+  type WorkstreamGateState
 } from './types.js';
 
 export interface TaskSpaceMutationEvent {
@@ -147,7 +159,7 @@ function defaultProjectSpace(
     managerRoleId: null,
     managerChatId: null,
     blackboardMarkdown: '',
-    conventions: DEFAULT_PROJECT_CONVENTIONS,
+    conventions: DEFAULT_PROJECT_CONVENTIONS_WITH_AUTONOMY,
     roster: DEFAULT_PROJECT_TEAM_ROSTER,
     projectOverview: DEFAULT_PROJECT_OVERVIEW,
     revision: 0,
@@ -230,9 +242,9 @@ function validateCleanStringArray(
 }
 
 function validateConventionsPatch(
-  existing: ProjectConventions,
-  patch: Partial<ProjectConventions>
-): ProjectConventions {
+  existing: ProjectConventionsWithAutonomy,
+  patch: Partial<ProjectConventionsWithAutonomy>
+): ProjectConventionsWithAutonomy {
   let branchPolicy = existing.branchPolicy;
   if (patch.branchPolicy !== undefined) {
     if (!isProjectBranchPolicy(patch.branchPolicy)) {
@@ -373,6 +385,18 @@ function validateConventionsPatch(
           }
         );
 
+  let autonomyMode = existing.autonomyMode;
+  if (patch.autonomyMode !== undefined) {
+    if (!isAutonomyMode(patch.autonomyMode)) {
+      throw new TaskSpaceError(
+        400,
+        'invalid_request',
+        `Invalid autonomyMode '${String(patch.autonomyMode)}'.`
+      );
+    }
+    autonomyMode = patch.autonomyMode;
+  }
+
   return {
     branchPolicy,
     baseBranch,
@@ -380,7 +404,8 @@ function validateConventionsPatch(
     docPaths,
     protectedPaths,
     verificationCommands,
-    reviewPolicy
+    reviewPolicy,
+    autonomyMode
   };
 }
 
@@ -447,8 +472,20 @@ function deriveSafeWorktreeSlug(seed: string, taskId: string): string {
   return /^[a-z0-9][a-z0-9._-]{0,63}$/i.test(candidate) ? candidate : `task-${suffix}`;
 }
 
-export function formatProjectConventionsBlock(conventions: ProjectConventions): string | null {
-  if (!hasNonDefaultConventions(conventions)) {
+export function formatProjectConventionsBlock(
+  conventions: ProjectConventions & { readonly autonomyMode?: AutonomyMode },
+  options?: {
+    readonly isolatedWorkstreams?: readonly ProjectWorkstreamRecord[];
+    readonly currentBranch?: string | null;
+    readonly includeDefaultAutonomy?: boolean;
+  }
+): string | null {
+  const isolatedWorkstreams = options?.isolatedWorkstreams ?? [];
+  if (
+    options?.includeDefaultAutonomy !== true &&
+    !hasNonDefaultConventions(conventions) &&
+    isolatedWorkstreams.length === 0
+  ) {
     return null;
   }
   const lines: string[] = [];
@@ -463,6 +500,33 @@ export function formatProjectConventionsBlock(conventions: ProjectConventions): 
   } else {
     lines.push(
       `- Branch Policy: direct_branch${conventions.baseBranch ? ` (base branch: ${conventions.baseBranch})` : ''}`
+    );
+  }
+
+  const autonomyMode = conventions.autonomyMode ?? DEFAULT_AUTONOMY_MODE;
+  if (autonomyMode === 'full_local_auto') {
+    lines.push(
+      '- Autonomy Mode: full_local_auto — After all required gates and reviews pass, you may merge into the local base branch and archive/release clean managed worktrees. NEVER `git push` to remote unless explicitly requested; pause only on major scope/architecture blockers.'
+    );
+  } else if (autonomyMode === 'auto_until_merge_gate') {
+    lines.push(
+      '- Autonomy Mode: auto_until_merge_gate — Post a brief plan and proceed autonomously through execution, reviews, and repairs without interrupting the user, then stop at `request_merge` (`awaiting_merge_approval`) and wait for human approval before merging or archiving.'
+    );
+  } else {
+    lines.push(
+      '- Autonomy Mode: plan_then_merge_gate — Submit a brief plan via `request_plan` (`awaiting_plan_approval`) and wait for human approval; once approved, execute, review, and repair autonomously until stopping at `request_merge` (`awaiting_merge_approval`) for human approval before merging or archiving.'
+    );
+  }
+  lines.push(
+    '- Subtopic & Peer Session Rule: 1 Subtopic = 1 Git Branch — Keep all subtasks, reviews, and repairs for a subtopic on one shared feature branch/worktree. All agent sessions on that branch are equal peers keyed by (project, branch, role, chatId); reuse existing peer sessions idempotently for follow-ups/rework and pass `--fresh` only for independent read-only review rounds.'
+  );
+  if (isolatedWorkstreams.length > 0) {
+    const labels = isolatedWorkstreams.map((w) => w.branch ?? w.subtopic ?? w.key);
+    const currentIsolated =
+      options?.currentBranch != null &&
+      isolatedWorkstreams.some((w) => w.branch === options.currentBranch);
+    lines.push(
+      `- Isolated Experiment Branches (isolatedExperiment — NEVER auto-merge or auto-archive): ${labels.join(', ')}${currentIsolated ? ` [CURRENT BRANCH '${options.currentBranch}' IS ISOLATED — keep all changes strictly on this branch]` : ''}`
     );
   }
 
@@ -715,10 +779,234 @@ function validateProjectOverviewPatch(
     notes = next;
   }
 
-  return { summary, milestones, notes };
+  let workstreams = existing.workstreams;
+  if (patch.workstreams !== undefined) {
+    if (!Array.isArray(patch.workstreams)) {
+      throw new TaskSpaceError(400, 'invalid_request', "'projectOverview.workstreams' must be an array.");
+    }
+    if (patch.workstreams.length > PROJECT_OVERVIEW_LIMITS.maxWorkstreams) {
+      throw new TaskSpaceError(
+        400,
+        'invalid_request',
+        `'projectOverview.workstreams' exceeds maximum limit of ${PROJECT_OVERVIEW_LIMITS.maxWorkstreams} entries.`
+      );
+    }
+    const existingByKey = new Map(existing.workstreams.map((w) => [w.key, w]));
+    const seen = new Set<string>();
+    const next: ProjectWorkstreamRecord[] = [];
+    for (const entry of patch.workstreams) {
+      const branch =
+        normalizeOptionalOverviewBranch(entry.branch, 'projectOverview.workstreams[].branch') ??
+        null;
+      const subtopic = normalizeOptionalSubtopic(entry.subtopic) ?? null;
+      let key: string;
+      if (entry.key !== undefined) {
+        if (/[\x00-\x1f\x7f]/.test(entry.key)) {
+          throw new TaskSpaceError(
+            400,
+            'invalid_request',
+            "'projectOverview.workstreams[].key' cannot contain control characters."
+          );
+        }
+        const trimmedKey = entry.key.trim();
+        if (trimmedKey === '') {
+          throw new TaskSpaceError(
+            400,
+            'invalid_request',
+            "'projectOverview.workstreams[].key' must be a non-empty string."
+          );
+        }
+        if (Array.from(trimmedKey).length > PROJECT_OVERVIEW_LIMITS.maxWorkstreamKeyChars) {
+          throw new TaskSpaceError(
+            400,
+            'invalid_request',
+            `'projectOverview.workstreams[].key' exceeds maximum length of ${PROJECT_OVERVIEW_LIMITS.maxWorkstreamKeyChars} characters.`
+          );
+        }
+        key = trimmedKey;
+      } else {
+        const derived = resolveWorkstreamKey(branch, subtopic);
+        if (derived === null) {
+          throw new TaskSpaceError(
+            400,
+            'invalid_request',
+            "'projectOverview.workstreams[]' requires 'branch', 'subtopic', or 'key'."
+          );
+        }
+        key = derived;
+      }
+      if (seen.has(key)) {
+        throw new TaskSpaceError(
+          400,
+          'invalid_request',
+          `Duplicate projectOverview.workstreams[].key '${key}'.`
+        );
+      }
+      seen.add(key);
+
+      const prev = existingByKey.get(key);
+      let title: string;
+      if (entry.title !== undefined) {
+        if (/[\r\n]/.test(entry.title)) {
+          throw new TaskSpaceError(
+            400,
+            'invalid_request',
+            "'projectOverview.workstreams[].title' must be a single line."
+          );
+        }
+        title = assertCleanBoundedText(
+          entry.title,
+          'projectOverview.workstreams[].title',
+          PROJECT_OVERVIEW_LIMITS.maxWorkstreamTitleChars * 4,
+          { maxChars: PROJECT_OVERVIEW_LIMITS.maxWorkstreamTitleChars }
+        ).trim();
+      } else {
+        title = prev?.title ?? subtopic ?? branch ?? key;
+      }
+
+      const gateState = entry.gateState ?? prev?.gateState ?? 'active';
+      if (!isWorkstreamGateState(gateState)) {
+        throw new TaskSpaceError(
+          400,
+          'invalid_request',
+          `Invalid workstream gateState '${String(gateState)}'.`
+        );
+      }
+      const isolatedExperiment = entry.isolatedExperiment ?? prev?.isolatedExperiment ?? false;
+      const planSummary =
+        entry.planSummary === undefined
+          ? (prev?.planSummary ?? '')
+          : assertCleanBoundedText(
+              entry.planSummary,
+              'projectOverview.workstreams[].planSummary',
+              PROJECT_OVERVIEW_LIMITS.maxWorkstreamSummaryBytes,
+              { allowEmpty: true }
+            );
+      const mergeSummary =
+        entry.mergeSummary === undefined
+          ? (prev?.mergeSummary ?? '')
+          : assertCleanBoundedText(
+              entry.mergeSummary,
+              'projectOverview.workstreams[].mergeSummary',
+              PROJECT_OVERVIEW_LIMITS.maxWorkstreamSummaryBytes,
+              { allowEmpty: true }
+            );
+      const explicitArchivedAt =
+        entry.archivedAt === undefined || entry.archivedAt === null
+          ? undefined
+          : normalizeOverviewTimestamp(entry.archivedAt, 'projectOverview.workstreams[].archivedAt');
+      const archivedAt =
+        gateState === 'merged_archived' ? (explicitArchivedAt ?? prev?.archivedAt ?? nowIso) : null;
+      const explicitUpdatedAt = normalizeOverviewTimestamp(
+        entry.updatedAt,
+        'projectOverview.workstreams[].updatedAt'
+      );
+      const unchanged =
+        prev !== undefined &&
+        prev.branch === branch &&
+        prev.subtopic === subtopic &&
+        prev.title === title &&
+        prev.gateState === gateState &&
+        prev.isolatedExperiment === isolatedExperiment &&
+        prev.planSummary === planSummary &&
+        prev.mergeSummary === mergeSummary &&
+        prev.archivedAt === archivedAt;
+      next.push({
+        key,
+        branch,
+        subtopic,
+        title,
+        gateState,
+        isolatedExperiment,
+        planSummary,
+        mergeSummary,
+        updatedAt: explicitUpdatedAt ?? (unchanged ? prev.updatedAt : nowIso),
+        archivedAt
+      });
+    }
+    workstreams = next;
+  }
+
+  return { summary, milestones, notes, workstreams };
 }
 
-function computeStats(views: readonly TaskItemView[]): TaskSpaceStats {
+function isPendingApprovalGate(state: WorkstreamGateState): boolean {
+  return state === 'awaiting_plan_approval' || state === 'awaiting_merge_approval';
+}
+
+function assertAgentWorkstreamPatchAllowed(
+  existing: readonly ProjectWorkstreamRecord[],
+  next: readonly ProjectWorkstreamRecord[],
+  autonomyMode: AutonomyMode
+): void {
+  const existingByKey = new Map(existing.map((w) => [w.key, w]));
+  const nextByKey = new Map(next.map((w) => [w.key, w]));
+
+  for (const prev of existing) {
+    const after = nextByKey.get(prev.key);
+    if (after === undefined) {
+      if (prev.isolatedExperiment) {
+        throw new TaskSpaceError(
+          403,
+          'branch_isolated_experiment',
+          '该子话题分支标记为仅实验隔离，禁止自动合入归档或移除保护。'
+        );
+      }
+      if (isPendingApprovalGate(prev.gateState)) {
+        throw new TaskSpaceError(
+          403,
+          'human_approval_required',
+          'Pending human approval gates cannot be removed by an agent session.'
+        );
+      }
+      continue;
+    }
+    if (prev.isolatedExperiment && !after.isolatedExperiment) {
+      throw new TaskSpaceError(
+        403,
+        'branch_isolated_experiment',
+        'Only the local owner may lift isolatedExperiment protection on a branch.'
+      );
+    }
+    if (isPendingApprovalGate(prev.gateState) && after.gateState !== prev.gateState) {
+      throw new TaskSpaceError(
+        403,
+        'human_approval_required',
+        `Pending human approval gate '${prev.gateState}' requires human (local_owner) confirmation.`
+      );
+    }
+  }
+
+  for (const after of next) {
+    const prev = existingByKey.get(after.key);
+    if (after.gateState === 'merged_archived' && prev?.gateState !== 'merged_archived') {
+      if (prev?.isolatedExperiment === true || after.isolatedExperiment) {
+        throw new TaskSpaceError(
+          403,
+          'branch_isolated_experiment',
+          '该子话题分支标记为仅实验隔离，禁止自动合入归档。'
+        );
+      }
+      if (autonomyMode !== 'full_local_auto') {
+        throw new TaskSpaceError(
+          403,
+          'merge_approval_required',
+          '当前放权模式要求合入前人工确认，请先调用 request_merge 等待批准。'
+        );
+      }
+    }
+  }
+}
+
+function appendWorkstreamNote(existing: string, prefix: string, note: string): string {
+  const clean = note.trim();
+  if (clean === '') return existing;
+  const line = `[${prefix}] ${clean}`;
+  const combined = existing.trim() === '' ? line : `${existing.replace(/\s+$/, '')}\n${line}`;
+  return truncateUtf8Bytes(combined, PROJECT_OVERVIEW_LIMITS.maxWorkstreamSummaryBytes);
+}
+
+function computeStats(views: readonly TaskItemView[], pendingGatesCount = 0): TaskSpaceStats {
   let backlog = 0;
   let inProgress = 0;
   let needsMe = 0;
@@ -733,7 +1021,7 @@ function computeStats(views: readonly TaskItemView[]): TaskSpaceStats {
     total: views.length,
     backlog,
     inProgress,
-    needsMe,
+    needsMe: needsMe + pendingGatesCount,
     done
   };
 }
@@ -927,7 +1215,7 @@ function computeProjectPanorama(
 
 function buildHandoffPromptCapsule(input: {
   readonly task: TaskItem;
-  readonly space: ProjectTaskSpace;
+  readonly space: ProjectTaskSpace | ProjectTaskSpaceWithOverview;
   readonly kind: string;
   readonly fromActor: string;
   readonly worktreePath: string;
@@ -948,7 +1236,14 @@ function buildHandoffPromptCapsule(input: {
     ''
   ];
 
-  const conventionsBlock = formatProjectConventionsBlock(input.space.conventions);
+  const isolatedWorkstreams =
+    'projectOverview' in input.space
+      ? input.space.projectOverview.workstreams.filter((w) => w.isolatedExperiment)
+      : [];
+  const conventionsBlock = formatProjectConventionsBlock(input.space.conventions, {
+    isolatedWorkstreams,
+    currentBranch: input.branch
+  });
   if (conventionsBlock !== null) {
     sections.push('## Project Collaboration Conventions', conventionsBlock, '');
   }
@@ -1082,7 +1377,9 @@ export class TaskSpaceCoordinator {
     this.#onMutated = options.onMutated;
   }
 
-  async listProjectSummaries(caller: TaskSpaceCaller): Promise<readonly ProjectTaskSpaceSummary[]> {
+  async listProjectSummaries(
+    caller: TaskSpaceCaller
+  ): Promise<readonly ProjectTaskSpaceSummaryWithGates[]> {
     const spaces = this.#store.listSpaces();
     const allTasks = this.#store.listAllActiveTasks();
     const blackboardShareCounts = this.#store.countBlackboardSharesByProject();
@@ -1124,11 +1421,12 @@ export class TaskSpaceCoordinator {
       ...tasksByProject.keys()
     ]);
 
-    const summaries: ProjectTaskSpaceSummary[] = [];
+    const summaries: ProjectTaskSpaceSummaryWithGates[] = [];
     for (const projectKey of projectKeys) {
       const space = spaceByProject.get(projectKey);
       const views = tasksByProject.get(projectKey) ?? [];
-      const stats = computeStats(views);
+      const pendingGatesCount = countPendingWorkstreamGates(space?.projectOverview.workstreams);
+      const stats = computeStats(views, pendingGatesCount);
       const hasBlackboard =
         (space?.blackboardMarkdown.trim().length ?? 0) > 0 ||
         (blackboardShareCounts.get(projectKey) ?? 0) > 0;
@@ -1158,6 +1456,7 @@ export class TaskSpaceCoordinator {
         inProgress: stats.inProgress,
         needsMe: stats.needsMe,
         done: stats.done,
+        pendingGatesCount,
         hasBlackboard,
         managerRoleId
       });
@@ -1189,7 +1488,7 @@ export class TaskSpaceCoordinator {
     ]);
 
     const tasks = projectedResult.views;
-    const stats = computeStats(tasks);
+    const stats = computeStats(tasks, countPendingWorkstreamGates(space.projectOverview.workstreams));
     const blackboardShares = this.#store.listBlackboardSharesByProject(identity.projectKey);
 
     let managerChatPulse: TaskExecutionPulse | null = null;
@@ -1313,12 +1612,20 @@ export class TaskSpaceCoordinator {
 
     const existingSpace = this.#store.getSpace(identity.projectKey);
 
-    let conventions: ProjectConventions | undefined;
+    let conventions: ProjectConventionsWithAutonomy | undefined;
     if (input.conventions !== undefined) {
-      conventions = validateConventionsPatch(
-        existingSpace?.conventions ?? DEFAULT_PROJECT_CONVENTIONS,
-        input.conventions
-      );
+      const baseConventions = existingSpace?.conventions ?? DEFAULT_PROJECT_CONVENTIONS_WITH_AUTONOMY;
+      conventions = validateConventionsPatch(baseConventions, input.conventions);
+      if (
+        caller.mode === 'agent_session' &&
+        conventions.autonomyMode !== baseConventions.autonomyMode
+      ) {
+        throw new TaskSpaceError(
+          403,
+          'human_approval_required',
+          'Only the local owner may change project autonomyMode.'
+        );
+      }
     }
 
     let roster: ProjectTeamRoster | undefined;
@@ -1343,11 +1650,19 @@ export class TaskSpaceCoordinator {
     const nowIso = this.#now();
     let projectOverview: ProjectOverview | undefined;
     if (input.projectOverview !== undefined) {
-      projectOverview = validateProjectOverviewPatch(
-        existingSpace?.projectOverview ?? DEFAULT_PROJECT_OVERVIEW,
-        input.projectOverview,
-        nowIso
-      );
+      const baseOverview = existingSpace?.projectOverview ?? DEFAULT_PROJECT_OVERVIEW;
+      projectOverview = validateProjectOverviewPatch(baseOverview, input.projectOverview, nowIso);
+      if (caller.mode === 'agent_session' && input.projectOverview.workstreams !== undefined) {
+        const effectiveAutonomyMode =
+          conventions?.autonomyMode ??
+          existingSpace?.conventions.autonomyMode ??
+          DEFAULT_AUTONOMY_MODE;
+        assertAgentWorkstreamPatchAllowed(
+          baseOverview.workstreams,
+          projectOverview.workstreams,
+          effectiveAutonomyMode
+        );
+      }
     }
 
     if (
@@ -1378,6 +1693,250 @@ export class TaskSpaceCoordinator {
 
     this.#emitMutated({ projectKey: updated.projectKey, revision: updated.revision });
     return updated;
+  }
+
+  async applyWorkstreamGate(
+    input: WorkstreamGateInput,
+    caller: TaskSpaceCaller
+  ): Promise<WorkstreamGateResult> {
+    this.#assertCanMutate(caller);
+    if (!isWorkstreamGateAction(input.action)) {
+      throw new TaskSpaceError(
+        400,
+        'invalid_request',
+        `Invalid workstream gate action '${String(input.action)}'.`
+      );
+    }
+    const identity = await this.#resolveProjectForRequest(input.project, caller);
+
+    const branch = normalizeOptionalOverviewBranch(input.branch, 'branch') ?? null;
+    const subtopic = normalizeOptionalSubtopic(input.subtopic) ?? null;
+    const key = resolveWorkstreamKey(branch, subtopic);
+    if (key === null) {
+      throw new TaskSpaceError(
+        400,
+        'invalid_request',
+        "Provide at least one of 'branch' or 'subtopic'."
+      );
+    }
+
+    if (
+      input.expectedRevision !== undefined &&
+      (!Number.isInteger(input.expectedRevision) || input.expectedRevision < 0)
+    ) {
+      throw new TaskSpaceError(
+        400,
+        'invalid_request',
+        "'expectedRevision' must be a non-negative integer."
+      );
+    }
+
+    let normalizedTitle: string | undefined;
+    if (input.title !== undefined) {
+      if (/[\r\n]/.test(input.title)) {
+        throw new TaskSpaceError(400, 'invalid_request', "'title' must be a single line.");
+      }
+      normalizedTitle = assertCleanBoundedText(
+        input.title,
+        'title',
+        PROJECT_OVERVIEW_LIMITS.maxWorkstreamTitleChars * 4,
+        { maxChars: PROJECT_OVERVIEW_LIMITS.maxWorkstreamTitleChars }
+      ).trim();
+    }
+
+    let normalizedSummary: string | undefined;
+    if (input.summary !== undefined) {
+      normalizedSummary = assertCleanBoundedText(
+        input.summary,
+        'summary',
+        PROJECT_OVERVIEW_LIMITS.maxWorkstreamSummaryBytes,
+        { allowEmpty: true }
+      );
+    }
+
+    if (input.action === 'set_isolated' && typeof input.isolatedExperiment !== 'boolean') {
+      throw new TaskSpaceError(
+        400,
+        'invalid_request',
+        "'isolatedExperiment' boolean is required for action 'set_isolated'."
+      );
+    }
+
+    if (
+      (input.action === 'approve_plan' || input.action === 'approve_merge') &&
+      caller.mode !== 'local_owner'
+    ) {
+      throw new TaskSpaceError(
+        403,
+        'human_approval_required',
+        `Action '${input.action}' requires human (local_owner) approval.`
+      );
+    }
+
+    const nowIso = this.#now();
+    const existingSpace = this.#store.getSpace(identity.projectKey);
+    const baseSpace =
+      existingSpace ?? defaultProjectSpace(identity.projectKey, identity.displayName, nowIso);
+    if (input.expectedRevision !== undefined && baseSpace.revision !== input.expectedRevision) {
+      throw new TaskSpaceError(
+        409,
+        'revision_conflict',
+        `Expected task space revision ${input.expectedRevision}, but current revision is ${baseSpace.revision}.`
+      );
+    }
+
+    const existingList = baseSpace.projectOverview.workstreams;
+    const existingIdx = existingList.findIndex((w) => w.key === key);
+    if (existingIdx === -1 && existingList.length >= PROJECT_OVERVIEW_LIMITS.maxWorkstreams) {
+      throw new TaskSpaceError(
+        400,
+        'invalid_request',
+        `'projectOverview.workstreams' exceeds maximum limit of ${PROJECT_OVERVIEW_LIMITS.maxWorkstreams} entries.`
+      );
+    }
+
+    const prev: ProjectWorkstreamRecord =
+      existingIdx >= 0
+        ? existingList[existingIdx]!
+        : {
+            key,
+            branch,
+            subtopic,
+            title: normalizedTitle ?? subtopic ?? branch ?? key,
+            gateState: 'active',
+            isolatedExperiment: false,
+            planSummary: '',
+            mergeSummary: '',
+            updatedAt: nowIso,
+            archivedAt: null
+          };
+
+    let gateState = prev.gateState;
+    let isolatedExperiment = prev.isolatedExperiment;
+    let planSummary = prev.planSummary;
+    let mergeSummary = prev.mergeSummary;
+    let archivedAt = prev.archivedAt;
+
+    switch (input.action) {
+      case 'request_plan':
+        gateState = 'awaiting_plan_approval';
+        archivedAt = null;
+        if (normalizedSummary !== undefined) planSummary = normalizedSummary.trim();
+        break;
+      case 'approve_plan':
+        gateState = 'active';
+        archivedAt = null;
+        if (normalizedSummary !== undefined) planSummary = normalizedSummary.trim();
+        break;
+      case 'request_merge':
+        gateState = 'awaiting_merge_approval';
+        archivedAt = null;
+        if (normalizedSummary !== undefined) mergeSummary = normalizedSummary.trim();
+        break;
+      case 'approve_merge':
+        gateState = 'merged_archived';
+        archivedAt = prev.archivedAt ?? nowIso;
+        if (normalizedSummary !== undefined) mergeSummary = normalizedSummary.trim();
+        break;
+      case 'rework':
+        gateState = 'active';
+        archivedAt = null;
+        if (normalizedSummary !== undefined && normalizedSummary.trim() !== '') {
+          if (prev.gateState === 'awaiting_plan_approval') {
+            planSummary = appendWorkstreamNote(planSummary, '返工', normalizedSummary);
+          } else {
+            mergeSummary = appendWorkstreamNote(mergeSummary, '返工', normalizedSummary);
+          }
+        }
+        break;
+      case 'set_isolated': {
+        const target = input.isolatedExperiment!;
+        if (caller.mode === 'agent_session' && prev.isolatedExperiment && !target) {
+          throw new TaskSpaceError(
+            403,
+            'branch_isolated_experiment',
+            'Only the local owner may lift isolatedExperiment protection on a branch.'
+          );
+        }
+        isolatedExperiment = target;
+        break;
+      }
+      case 'archive':
+        if (caller.mode === 'agent_session') {
+          if (prev.isolatedExperiment) {
+            throw new TaskSpaceError(
+              403,
+              'branch_isolated_experiment',
+              '该子话题分支标记为仅实验隔离，禁止自动合入归档。'
+            );
+          }
+          if (
+            baseSpace.conventions.autonomyMode !== 'full_local_auto' &&
+            prev.gateState !== 'merged_archived'
+          ) {
+            throw new TaskSpaceError(
+              403,
+              'merge_approval_required',
+              '当前放权模式要求合入前人工确认，请先调用 request_merge 等待批准。'
+            );
+          }
+        }
+        gateState = 'merged_archived';
+        archivedAt = prev.archivedAt ?? nowIso;
+        if (normalizedSummary !== undefined) mergeSummary = normalizedSummary.trim();
+        break;
+      case 'unarchive':
+        gateState = 'active';
+        archivedAt = null;
+        if (normalizedSummary !== undefined && normalizedSummary.trim() !== '') {
+          mergeSummary = appendWorkstreamNote(mergeSummary, '重新打开', normalizedSummary);
+        }
+        break;
+    }
+
+    if (
+      caller.mode === 'agent_session' &&
+      isPendingApprovalGate(prev.gateState) &&
+      gateState !== prev.gateState
+    ) {
+      throw new TaskSpaceError(
+        403,
+        'human_approval_required',
+        `Pending human approval gate '${prev.gateState}' requires human (local_owner) confirmation.`
+      );
+    }
+
+    const nextRecord: ProjectWorkstreamRecord = {
+      key,
+      branch: branch ?? prev.branch,
+      subtopic: subtopic ?? prev.subtopic,
+      title: normalizedTitle ?? prev.title,
+      gateState,
+      isolatedExperiment,
+      planSummary,
+      mergeSummary,
+      updatedAt: nowIso,
+      archivedAt
+    };
+
+    const nextWorkstreams =
+      existingIdx >= 0
+        ? existingList.map((w, i) => (i === existingIdx ? nextRecord : w))
+        : [...existingList, nextRecord];
+
+    const updated = this.#store.updateSpace({
+      projectKey: identity.projectKey,
+      defaultDisplayName: identity.displayName,
+      projectOverview: {
+        ...baseSpace.projectOverview,
+        workstreams: nextWorkstreams
+      },
+      expectedRevision: baseSpace.revision,
+      nowIso
+    });
+
+    this.#emitMutated({ projectKey: updated.projectKey, revision: updated.revision });
+    return { space: updated, workstream: nextRecord };
   }
 
   async createTask(input: CreateTaskInput, caller: TaskSpaceCaller): Promise<TaskItemView> {
@@ -2917,11 +3476,19 @@ export class TaskSpaceCoordinator {
   }
 
   async renderProjectConventionsBlock(workspaceDir: string): Promise<string | null> {
-    const projectKey = await this.resolveProjectKeyForDirectory(workspaceDir);
-    if (projectKey === null) return null;
-    const space = this.#store.getSpace(projectKey);
+    let identity: ProjectIdentity;
+    try {
+      identity = await this.#bridge.resolveProjectIdentity(workspaceDir);
+    } catch {
+      return null;
+    }
+    const space = this.#store.getSpace(identity.projectKey);
     if (space === undefined) return null;
-    return formatProjectConventionsBlock(space.conventions);
+    return formatProjectConventionsBlock(space.conventions, {
+      isolatedWorkstreams: space.projectOverview.workstreams.filter((w) => w.isolatedExperiment),
+      currentBranch: identity.branch,
+      includeDefaultAutonomy: true
+    });
   }
 
   async prepareTaskForDispatch(input: {
@@ -2938,6 +3505,7 @@ export class TaskSpaceCoordinator {
     if (task.archivedAt !== null) {
       throw new TaskSpaceError(409, 'task_archived', `Task '${task.taskId}' is archived.`);
     }
+    let candidateBranch: string | null = null;
     if (input.candidateWorkspaceDir !== undefined) {
       const wtId = await this.#bridge.resolveProjectIdentity(input.candidateWorkspaceDir);
       if (wtId.projectKey !== task.projectKey) {
@@ -2947,6 +3515,7 @@ export class TaskSpaceCoordinator {
           'Dispatch workspace directory must belong to the same project repository as the task.'
         );
       }
+      candidateBranch = wtId.branch;
     }
     const space =
       this.#store.getSpace(task.projectKey) ??
@@ -2958,7 +3527,10 @@ export class TaskSpaceCoordinator {
     return {
       task,
       space,
-      conventionsBlock: formatProjectConventionsBlock(space.conventions)
+      conventionsBlock: formatProjectConventionsBlock(space.conventions, {
+        isolatedWorkstreams: space.projectOverview.workstreams.filter((w) => w.isolatedExperiment),
+        currentBranch: candidateBranch ?? task.branch
+      })
     };
   }
 

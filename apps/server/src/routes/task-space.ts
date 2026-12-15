@@ -18,7 +18,9 @@ import type {
   ProjectMemoNoteInput,
   ProjectMilestoneInput,
   ProjectOverviewPatch,
-  UpdateProjectBoardWithOverviewInput
+  ProjectWorkstreamInput,
+  UpdateProjectBoardWithOverviewInput,
+  WorkstreamGateInput
 } from '../task-space/types.js';
 import { assertLoopbackRequest } from './ui-events.js';
 
@@ -281,7 +283,8 @@ export function registerTaskSpaceRoutes(
           'docPaths',
           'protectedPaths',
           'verificationCommands',
-          'reviewPolicy'
+          'reviewPolicy',
+          'autonomyMode'
         ],
         'conventions'
       );
@@ -298,6 +301,7 @@ export function registerTaskSpaceRoutes(
         'conventions.verificationCommands'
       );
       const reviewPolicy = optionalString(convObj.reviewPolicy, 'conventions.reviewPolicy');
+      const autonomyMode = optionalString(convObj.autonomyMode, 'conventions.autonomyMode');
       conventions = {
         ...(branchPolicy === undefined ? {} : { branchPolicy: branchPolicy as never }),
         ...(baseBranch === undefined ? {} : { baseBranch }),
@@ -305,7 +309,8 @@ export function registerTaskSpaceRoutes(
         ...(docPaths === undefined ? {} : { docPaths }),
         ...(protectedPaths === undefined ? {} : { protectedPaths }),
         ...(verificationCommands === undefined ? {} : { verificationCommands }),
-        ...(reviewPolicy === undefined ? {} : { reviewPolicy: reviewPolicy as never })
+        ...(reviewPolicy === undefined ? {} : { reviewPolicy: reviewPolicy as never }),
+        ...(autonomyMode === undefined ? {} : { autonomyMode: autonomyMode as never })
       };
     }
 
@@ -344,7 +349,7 @@ export function registerTaskSpaceRoutes(
     let projectOverview: ProjectOverviewPatch | undefined;
     if (body.projectOverview !== undefined) {
       const ovObj = asObject(body.projectOverview, 'projectOverview');
-      assertAllowedKeys(ovObj, ['summary', 'milestones', 'notes'], 'projectOverview');
+      assertAllowedKeys(ovObj, ['summary', 'milestones', 'notes', 'workstreams'], 'projectOverview');
       const summary = optionalString(ovObj.summary, 'projectOverview.summary');
 
       let milestones: ProjectMilestoneInput[] | undefined;
@@ -447,10 +452,67 @@ export function registerTaskSpaceRoutes(
         });
       }
 
+      let workstreams: ProjectWorkstreamInput[] | undefined;
+      if (ovObj.workstreams !== undefined) {
+        if (!Array.isArray(ovObj.workstreams)) {
+          throw new TaskSpaceError(
+            400,
+            'invalid_request',
+            "'projectOverview.workstreams' must be an array."
+          );
+        }
+        workstreams = ovObj.workstreams.map((rawItem, idx) => {
+          const prefix = `projectOverview.workstreams[${idx}]`;
+          const item = asObject(rawItem, prefix);
+          assertAllowedKeys(
+            item,
+            [
+              'key',
+              'branch',
+              'subtopic',
+              'title',
+              'gateState',
+              'isolatedExperiment',
+              'planSummary',
+              'mergeSummary',
+              'updatedAt',
+              'archivedAt'
+            ],
+            prefix
+          );
+          const key = optionalString(item.key, `${prefix}.key`);
+          const branch = optionalNullableString(item.branch, `${prefix}.branch`);
+          const subtopic = optionalNullableString(item.subtopic, `${prefix}.subtopic`);
+          const title = optionalString(item.title, `${prefix}.title`);
+          const gateState = optionalString(item.gateState, `${prefix}.gateState`);
+          const isolatedExperiment = optionalBoolean(
+            item.isolatedExperiment,
+            `${prefix}.isolatedExperiment`
+          );
+          const planSummary = optionalString(item.planSummary, `${prefix}.planSummary`);
+          const mergeSummary = optionalString(item.mergeSummary, `${prefix}.mergeSummary`);
+          const updatedAt = optionalString(item.updatedAt, `${prefix}.updatedAt`);
+          const archivedAt = optionalNullableString(item.archivedAt, `${prefix}.archivedAt`);
+          return {
+            ...(key === undefined ? {} : { key }),
+            ...(branch === undefined ? {} : { branch }),
+            ...(subtopic === undefined ? {} : { subtopic }),
+            ...(title === undefined ? {} : { title }),
+            ...(gateState === undefined ? {} : { gateState: gateState as never }),
+            ...(isolatedExperiment === undefined ? {} : { isolatedExperiment }),
+            ...(planSummary === undefined ? {} : { planSummary }),
+            ...(mergeSummary === undefined ? {} : { mergeSummary }),
+            ...(updatedAt === undefined ? {} : { updatedAt }),
+            ...(archivedAt === undefined ? {} : { archivedAt })
+          };
+        });
+      }
+
       projectOverview = {
         ...(summary === undefined ? {} : { summary }),
         ...(milestones === undefined ? {} : { milestones }),
-        ...(notes === undefined ? {} : { notes })
+        ...(notes === undefined ? {} : { notes }),
+        ...(workstreams === undefined ? {} : { workstreams })
       };
     }
 
@@ -468,6 +530,47 @@ export function registerTaskSpaceRoutes(
     };
     const updated = await coordinator.updateProjectBoard(input, caller);
     return { ok: true, data: updated };
+  });
+
+  app.post('/api/task-space/workstreams/gate', async (request, reply) => {
+    setNoStore(reply);
+    const { caller } = await resolveRequestContext(request);
+    assertNotPlanMode(caller);
+    const body = asObject(request.body);
+    assertAllowedKeys(body, [
+      'project',
+      'branch',
+      'subtopic',
+      'title',
+      'action',
+      'summary',
+      'isolatedExperiment',
+      'expectedRevision'
+    ]);
+    const action = optionalString(body.action, 'action');
+    if (action === undefined) {
+      throw new TaskSpaceError(400, 'invalid_request', "'action' is required.");
+    }
+    const project = optionalString(body.project, 'project');
+    const branch = optionalNullableString(body.branch, 'branch');
+    const subtopic = optionalNullableString(body.subtopic, 'subtopic');
+    const title = optionalString(body.title, 'title');
+    const summary = optionalString(body.summary, 'summary');
+    const isolatedExperiment = optionalBoolean(body.isolatedExperiment, 'isolatedExperiment');
+    const expectedRevision = optionalInteger(body.expectedRevision, 'expectedRevision');
+
+    const input: WorkstreamGateInput = {
+      action: action as never,
+      ...(project === undefined ? {} : { project }),
+      ...(branch === undefined ? {} : { branch }),
+      ...(subtopic === undefined ? {} : { subtopic }),
+      ...(title === undefined ? {} : { title }),
+      ...(summary === undefined ? {} : { summary }),
+      ...(isolatedExperiment === undefined ? {} : { isolatedExperiment }),
+      ...(expectedRevision === undefined ? {} : { expectedRevision })
+    };
+    const result = await coordinator.applyWorkstreamGate(input, caller);
+    return { ok: true, data: result };
   });
 
   app.get('/api/task-space/tasks', async (request, reply) => {

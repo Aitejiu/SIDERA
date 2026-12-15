@@ -3,14 +3,12 @@ import { randomBytes } from 'node:crypto';
 import type Database from 'better-sqlite3';
 
 import {
-  DEFAULT_PROJECT_CONVENTIONS,
   DEFAULT_PROJECT_TEAM_ROSTER,
   isProjectBranchPolicy,
   isProjectReviewPolicy,
   isTaskVerificationStatus,
   TASK_SPACE_LIMITS,
   TaskSpaceError,
-  type ProjectConventions,
   type ProjectTaskSpace,
   type ProjectTeamRoster,
   type TaskCategory,
@@ -29,13 +27,19 @@ import {
 import { redactSharedConversationSecrets } from './redact.js';
 import type { TaskConversationRetriever } from './retriever.js';
 import {
+  DEFAULT_AUTONOMY_MODE,
+  DEFAULT_PROJECT_CONVENTIONS_WITH_AUTONOMY,
   DEFAULT_PROJECT_OVERVIEW,
   hasProjectOverviewContent,
+  isAutonomyMode,
   isProjectMilestoneStatus,
+  isWorkstreamGateState,
+  type ProjectConventionsWithAutonomy,
   type ProjectMemoNote,
   type ProjectMilestone,
   type ProjectOverview,
-  type ProjectTaskSpaceWithOverview
+  type ProjectTaskSpaceWithOverview,
+  type ProjectWorkstreamRecord
 } from './types.js';
 
 interface SqliteSpaceRow {
@@ -117,34 +121,37 @@ function parseStringList(raw: unknown): readonly string[] {
   return raw.filter((item): item is string => typeof item === 'string');
 }
 
-function parseConventionsJson(raw: string | undefined): ProjectConventions {
-  if (!raw) return DEFAULT_PROJECT_CONVENTIONS;
+function parseConventionsJson(raw: string | undefined): ProjectConventionsWithAutonomy {
+  if (!raw) return DEFAULT_PROJECT_CONVENTIONS_WITH_AUTONOMY;
   try {
     const parsed = JSON.parse(raw) as Record<string, unknown>;
     if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
-      return DEFAULT_PROJECT_CONVENTIONS;
+      return DEFAULT_PROJECT_CONVENTIONS_WITH_AUTONOMY;
     }
     return {
       branchPolicy: isProjectBranchPolicy(parsed.branchPolicy)
         ? parsed.branchPolicy
-        : DEFAULT_PROJECT_CONVENTIONS.branchPolicy,
+        : DEFAULT_PROJECT_CONVENTIONS_WITH_AUTONOMY.branchPolicy,
       baseBranch:
         typeof parsed.baseBranch === 'string'
           ? parsed.baseBranch
-          : DEFAULT_PROJECT_CONVENTIONS.baseBranch,
+          : DEFAULT_PROJECT_CONVENTIONS_WITH_AUTONOMY.baseBranch,
       branchPrefix:
         typeof parsed.branchPrefix === 'string'
           ? parsed.branchPrefix
-          : DEFAULT_PROJECT_CONVENTIONS.branchPrefix,
+          : DEFAULT_PROJECT_CONVENTIONS_WITH_AUTONOMY.branchPrefix,
       docPaths: parseStringList(parsed.docPaths),
       protectedPaths: parseStringList(parsed.protectedPaths),
       verificationCommands: parseStringList(parsed.verificationCommands),
       reviewPolicy: isProjectReviewPolicy(parsed.reviewPolicy)
         ? parsed.reviewPolicy
-        : DEFAULT_PROJECT_CONVENTIONS.reviewPolicy
+        : DEFAULT_PROJECT_CONVENTIONS_WITH_AUTONOMY.reviewPolicy,
+      autonomyMode: isAutonomyMode(parsed.autonomyMode)
+        ? parsed.autonomyMode
+        : DEFAULT_AUTONOMY_MODE
     };
   } catch {
-    return DEFAULT_PROJECT_CONVENTIONS;
+    return DEFAULT_PROJECT_CONVENTIONS_WITH_AUTONOMY;
   }
 }
 
@@ -240,20 +247,63 @@ function parseProjectOverviewJson(raw: string | undefined): ProjectOverview {
       }
     }
 
-    return { summary, milestones, notes };
+    const workstreams: ProjectWorkstreamRecord[] = [];
+    if (Array.isArray(record.workstreams)) {
+      for (const entry of record.workstreams) {
+        if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) continue;
+        const w = entry as Record<string, unknown>;
+        if (
+          typeof w.key !== 'string' ||
+          w.key === '' ||
+          (w.branch !== null && typeof w.branch !== 'string') ||
+          (w.subtopic !== null && typeof w.subtopic !== 'string') ||
+          typeof w.title !== 'string' ||
+          !isWorkstreamGateState(w.gateState) ||
+          typeof w.isolatedExperiment !== 'boolean' ||
+          typeof w.planSummary !== 'string' ||
+          typeof w.mergeSummary !== 'string' ||
+          typeof w.updatedAt !== 'string' ||
+          (w.archivedAt !== null && typeof w.archivedAt !== 'string')
+        ) {
+          continue;
+        }
+        workstreams.push({
+          key: w.key,
+          branch: w.branch,
+          subtopic: w.subtopic,
+          title: w.title,
+          gateState: w.gateState,
+          isolatedExperiment: w.isolatedExperiment,
+          planSummary: w.planSummary,
+          mergeSummary: w.mergeSummary,
+          updatedAt: w.updatedAt,
+          archivedAt: w.archivedAt
+        });
+      }
+    }
+
+    return { summary, milestones, notes, workstreams };
   } catch {
     return DEFAULT_PROJECT_OVERVIEW;
   }
 }
 
 function serializeConventionsJson(
-  conventions: ProjectConventions,
+  conventions: ProjectConventionsWithAutonomy,
   projectOverview: ProjectOverview
 ): string {
   if (!hasProjectOverviewContent(projectOverview)) {
     return JSON.stringify(conventions);
   }
-  return JSON.stringify({ ...conventions, projectOverview });
+  const overviewPayload =
+    projectOverview.workstreams.length > 0
+      ? projectOverview
+      : {
+          summary: projectOverview.summary,
+          milestones: projectOverview.milestones,
+          notes: projectOverview.notes
+        };
+  return JSON.stringify({ ...conventions, projectOverview: overviewPayload });
 }
 
 function mapSpaceRow(row: SqliteSpaceRow): ProjectTaskSpaceWithOverview {
@@ -365,7 +415,7 @@ export interface UpdateSpaceStoreInput {
   readonly managerChatId?: string | null;
   readonly blackboardMarkdown?: string;
   readonly appendBlackboardMarkdown?: string;
-  readonly conventions?: ProjectConventions;
+  readonly conventions?: ProjectConventionsWithAutonomy;
   readonly roster?: ProjectTeamRoster;
   readonly projectOverview?: ProjectOverview;
   readonly expectedRevision?: number;
@@ -559,7 +609,7 @@ export class TaskSpaceStore {
         }
         const displayName = input.displayName ?? input.defaultDisplayName;
         const conventionsJson = serializeConventionsJson(
-          input.conventions ?? DEFAULT_PROJECT_CONVENTIONS,
+          input.conventions ?? DEFAULT_PROJECT_CONVENTIONS_WITH_AUTONOMY,
           input.projectOverview ?? DEFAULT_PROJECT_OVERVIEW
         );
         const rosterJson = JSON.stringify(input.roster ?? DEFAULT_PROJECT_TEAM_ROSTER);
