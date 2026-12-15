@@ -441,15 +441,25 @@ describe('PROJECT-HOME-V3 TaskSpace Project Home UI', () => {
     });
     await tick();
 
-    // Focus band has 4 items AND done lane has all 4 cards (NOT empty!)
+    // First fold defaults to `并行推进` (no giant overviewCard wall blocking top fold)
+    expect(container.querySelector('.overviewCard')).toBeNull();
+    // Focus band has 4 items AND switching to 看板 keeps all 4 verified sign-off cards in done lane (NOT empty!)
     expect(container.querySelectorAll('.focusTask')).toHaveLength(4);
+    const kanbanBtn = [...container.querySelectorAll<HTMLButtonElement>('.homeTabsBar .seg button')].find((b) =>
+      b.textContent?.includes('看板')
+    )!;
+    click(kanbanBtn);
     const doneLane = container.querySelector('.lane.done')!;
     expect(doneLane.querySelectorAll('.taskRow')).toHaveLength(4);
     expect(doneLane.querySelectorAll('.attnBadge')).toHaveLength(4);
     expect(doneLane.textContent).toContain('待你确认');
     expect(doneLane.textContent).not.toContain('暂无已完成任务');
 
-    // Overview card shows blackboard fallback + progress bar
+    // Switch to relocated `项目宪章与演进账` tab -> Overview card shows blackboard fallback + progress bar
+    const charterTab = [...container.querySelectorAll<HTMLButtonElement>('.homeTabsBar .tabs button')].find((b) =>
+      b.textContent?.includes('项目宪章与演进账')
+    )!;
+    click(charterTab);
     const overview = container.querySelector('.overviewCard')!;
     expect(overview.textContent).toContain('摘自共享黑板');
     expect(overview.textContent).toContain('这是来自黑板的全局定位摘要。');
@@ -583,9 +593,9 @@ describe('PROJECT-HOME-V3 TaskSpace Project Home UI', () => {
     });
     await tick();
 
-    // Switch to Milestones tab
+    // Switch to `项目宪章与演进账` tab (houses relocated overview + milestones ledger)
     const msTab = [...container.querySelectorAll<HTMLButtonElement>('.homeTabsBar .tabs button')].find((b) =>
-      b.textContent?.includes('里程碑与验收账本')
+      b.textContent?.includes('项目宪章与演进账')
     )!;
     click(msTab);
     expect(container.textContent).toContain('M1 封板');

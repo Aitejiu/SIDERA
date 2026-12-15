@@ -346,6 +346,10 @@ describe('COLLAB-V2 TaskSpace board, conventions/roster panel, and worktree hand
     expect(container.querySelectorAll('select')).toHaveLength(0);
     const isolationCut = container.querySelector('.isolationBadge > span.cut');
     expect(isolationCut?.textContent).toBe('严格分支隔离 · 禁合入 main');
+    expect(container.querySelector('.isolationLiftBtn')?.textContent).toContain('解除全局隔离');
+    expect(container.querySelector('.overviewCard')).toBeNull();
+    expect(container.querySelectorAll('.workstreamCard').length).toBeGreaterThanOrEqual(2);
+    expect(container.querySelector('.wsIsoBtn')?.textContent).toContain('仅实验');
     expect(container.textContent).toContain('打开 Manager 对话');
     expect(container.textContent).toContain('运行中');
     expect(container.textContent).toContain('移动端壳层');

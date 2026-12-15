@@ -3,7 +3,7 @@ import {Activity,AlertCircle,Archive,ArrowRight,CheckCircle2,Circle,CircleDashed
 import {askConfirm,Avatar,api,base,by,clock,date,Empty,Field,Icon,id,Modal,ModalFoot,notice,Pick,run,Tabs,useApp,useGet} from '../core'
 import {contextMenu,copyText} from '../ContextMenu'
 import {Rich} from '../Stream'
-import {Action,categories,chatOptions,options,pulseLabel,reasons,roleOptions,rootOf,states,verificationStatuses} from './shared'
+import {Action,categories,chatOptions,findWorkstreamForTask,options,pulseLabel,reasons,roleOptions,rootOf,states,verificationStatuses} from './shared'
 import {Packets} from './Sharing'
 
 export const tasksPath='task-space/tasks'
@@ -113,6 +113,7 @@ function Relay({t,space,close}){
  const [share,S]=useState(false),[source]=useState(t)
  const chats=chatOptions(app.chats.filter(c=>c.roleId===role&&rootOf(app,c)===space.projectKey))
  const branchPrefix=space.conventions?.branchPrefix||'feat/'
+ const ws=findWorkstreamForTask(space,t)
  async function send(){
   const extra:Record<string,any>={
    toRoleId:role,
@@ -141,7 +142,7 @@ function Relay({t,space,close}){
     <Field label="目标分支名（可选）" placeholder={branchPrefix+'...'} value={branch} on={setBranch}/>
     <Field label="基准分支（可选）" placeholder={space.conventions?.baseBranch||'当前 HEAD'} value={baseBranch} on={setBaseBranch}/>
    </div>
-   {space.conventions?.branchPolicy==='isolated_no_merge'&&<small className="isolationHint">严格分支隔离模式：将在受管目录创建独立特性分支，绝不改动 main。</small>}
+   {(space.conventions?.branchPolicy==='isolated_no_merge'||ws?.isolatedExperiment)&&<small className="isolationHint">严格分支隔离模式：将在受管目录创建独立特性分支，绝不改动 main。</small>}
   </>:<Field label="Worktree 路径（可选）" placeholder={t.worktreePath||space.projectKey} value={work} on={W}/>}
   <Field label="子话题泳道名（可选）" placeholder={t.subtopic||t.title.slice(0,32)} value={subtopic} on={setSubtopic} maxLength={120}/>
  </div>}
@@ -157,7 +158,7 @@ function VerificationBadge({status}:{status:string}){
  return <span className="chip mutedChip">未核验</span>
 }
 
-function TaskInspect({t,tasks,openDep}:any){
+function TaskInspect({t,tasks,space,openDep}:any){
  const app=useApp()
  const role=t.ownerRoleId?by(app.roles||[],'roleId',t.ownerRoleId):null
  const pulse=t.pulse
@@ -165,6 +166,7 @@ function TaskInspect({t,tasks,openDep}:any){
  const depIds:readonly string[]=t.dependsOnTaskIds||[]
  const verifyIcon=t.verificationStatus==='passed'?<ShieldCheck/>:t.verificationStatus==='failed'?<ShieldAlert/>:<Shield/>
  const worktreeBase=t.worktreePath?base(t.worktreePath):''
+ const ws=findWorkstreamForTask(space,t)
 
  return <div className="inspectSheet stack">
   {t.effectiveStatus==='needs_me'&&<div className="inspectAlert stack">
@@ -200,6 +202,7 @@ function TaskInspect({t,tasks,openDep}:any){
     <dt className="factLabel">隔离分支 / Commit</dt>
     <dd className="factValue line wrap">
      {(t.branch||worktreeBase)&&<span className="branchPill cut" title={t.worktreePath||t.branch}><GitBranch/><span className="cut">{t.branch||worktreeBase}</span>{t.branch&&worktreeBase&&worktreeBase!==t.branch&&<small className="cut">({worktreeBase})</small>}</span>}
+     {ws?.isolatedExperiment&&<span className="chip isolationChip"><ShieldAlert/>仅实验不合入</span>}
      {t.commitSha&&<button type="button" className="commitCopyBtn" title={'复制完整 SHA：'+t.commitSha} onClick={()=>run(()=>copyText(t.commitSha))}><GitCommitHorizontal/><span>{t.commitSha.slice(0,8)}</span><Copy/></button>}
      {!t.branch&&!worktreeBase&&!t.commitSha&&<span className="factMuted">未绑定分支或提交</span>}
     </dd>
@@ -285,7 +288,7 @@ export function Details({task,tasks=[],close,onSelectTask}:any){
   {tab===0&&(editing
    ?<TaskEditor key={t.taskId} space={data.space} t={t} tasks={tasks} close={()=>setEditing(false)} onArchived={close}/>
    :<>
-    <TaskInspect t={t} tasks={tasks} openDep={openDep}/>
+    <TaskInspect t={t} tasks={tasks} space={data.space} openDep={openDep}/>
     <div className="modalFoot inspectFoot">
      <div className="footLeft"><Action className="subtleDanger" submit={handleArchive}><Archive/>归档</Action></div>
      <button type="button" className="border" onClick={()=>setEditing(true)}><Pencil/>编辑详情</button>
