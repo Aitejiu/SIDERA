@@ -62,6 +62,12 @@ import {
   WorkspaceInspectorError,
   type WorkspaceAuthorizedRoots
 } from '../workspace-inspector.js';
+import {
+  CLI_ENDPOINT_LOCAL_ONLY_MESSAGE,
+  getRequestAccessContext,
+  hasForwardedProxyHeaders,
+  isAllowedRemoteCliRoute
+} from '../remote-access/index.js';
 import { assertLoopbackRequest } from './ui-events.js';
 
 const UUID_PATTERN =
@@ -777,6 +783,10 @@ export function registerCliRoutes(
     request: import('fastify').FastifyRequest,
     planAllowed: boolean
   ): Promise<{ readonly caller: AuthenticatedCliCaller; readonly permissionMode: string | undefined }> => {
+    const access = getRequestAccessContext(request);
+    if (access?.authMode === 'paired_device' || hasForwardedProxyHeaders(request.headers)) {
+      throw new CliHttpError(403, 'cli_endpoint_local_only', CLI_ENDPOINT_LOCAL_ONLY_MESSAGE);
+    }
     assertLoopbackRequest(request);
     const caller = auth.authenticateHeaderToken(request.headers['x-sidera-cli-token']);
     const permissionMode = await auth.assertCallerActiveAndPlanGate(caller, planAllowed);
@@ -3280,6 +3290,21 @@ export function registerCliRoutes(
   }> => {
     reply.header('cache-control', 'no-store');
     reply.header('pragma', 'no-cache');
+    const access = getRequestAccessContext(request);
+    if (access?.authMode === 'paired_device') {
+      assertLoopbackRequest(request);
+      if (
+        !isAllowedRemoteCliRoute(request.method, request.url) ||
+        request.headers['x-sidera-cli-token'] !== undefined ||
+        request.headers.authorization !== undefined
+      ) {
+        throw new CliHttpError(403, 'cli_endpoint_local_only', CLI_ENDPOINT_LOCAL_ONLY_MESSAGE);
+      }
+      return { caller: { mode: 'local_owner', orchestrationDepth: 0 } };
+    }
+    if (hasForwardedProxyHeaders(request.headers)) {
+      throw new CliHttpError(403, 'cli_endpoint_local_only', CLI_ENDPOINT_LOCAL_ONLY_MESSAGE);
+    }
     assertLoopbackRequest(request);
 
     const cliHeader = request.headers['x-sidera-cli-token'];

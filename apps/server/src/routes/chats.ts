@@ -23,7 +23,13 @@ import {
 } from '@sidera/runtime';
 
 import type { UiEventBus } from '../cli/ui-events.js';
-import { localRequestBoundaryError } from '../config.js';
+import {
+  REMOTE_AUTH_REQUIRED_ERROR,
+  getRequestAccessContext,
+  isRequestDeviceAuthorized,
+  remoteOrLocalBoundaryError,
+  trackRemoteDeviceStream
+} from '../remote-access/index.js';
 
 function bodyObject(body: unknown): Record<string, unknown> {
   if (typeof body !== 'object' || body === null || Array.isArray(body)) {
@@ -718,13 +724,9 @@ export function registerChatRoutes(
   }));
 
   app.get('/api/chats/:chatId/directory-suggestions', async (request, reply) => {
-    const boundary = localRequestBoundaryError({
-      hostname: request.hostname,
-      origin: request.headers.origin,
-      remoteAddress: request.raw.socket.remoteAddress
-    });
+    const boundary = remoteOrLocalBoundaryError(request);
     if (boundary !== null) {
-      return reply.code(403).send({ error: boundary.code, message: boundary.message });
+      return reply.code(boundary.statusCode).send({ error: boundary.code, message: boundary.message });
     }
     reply.header('cache-control', 'no-store');
     reply.header('pragma', 'no-cache');
@@ -911,13 +913,9 @@ export function registerChatRoutes(
     '/api/chats/:chatId/executions/:executionId/turn-snapshot',
     { exposeHeadRoute: false },
     async (request, reply) => {
-      const boundary = localRequestBoundaryError({
-        hostname: request.hostname,
-        origin: request.headers.origin,
-        remoteAddress: request.raw.socket.remoteAddress
-      });
+      const boundary = remoteOrLocalBoundaryError(request);
       if (boundary !== null) {
-        return reply.code(403).send({ error: boundary.code, message: boundary.message });
+        return reply.code(boundary.statusCode).send({ error: boundary.code, message: boundary.message });
       }
       reply.header('cache-control', 'no-store');
       reply.header('pragma', 'no-cache');
@@ -972,6 +970,12 @@ export function registerChatRoutes(
     );
     // Read once before hijacking so a missing chat still maps to normal HTTP 404.
     await service.read(chatId);
+    if (
+      getRequestAccessContext(request)?.authMode === 'paired_device' &&
+      !isRequestDeviceAuthorized(request)
+    ) {
+      return reply.code(401).send(REMOTE_AUTH_REQUIRED_ERROR);
+    }
     reply.hijack();
     const raw = reply.raw;
     raw.writeHead(200, {
@@ -979,11 +983,13 @@ export function registerChatRoutes(
       'cache-control': 'no-cache, no-transform',
       connection: 'keep-alive'
     });
+    raw.flushHeaders?.();
     let last = after;
     let closed = false;
     let replaying = true;
     const pending: ChatRecord[] = [];
     let unsubscribe: () => void = () => undefined;
+    let untrackRemoteStream: () => void = () => undefined;
     let heartbeat: ReturnType<typeof setInterval> | undefined;
     let resolveDone: () => void = () => undefined;
     const done = new Promise<void>((resolve) => {
@@ -1003,6 +1009,7 @@ export function registerChatRoutes(
       closed = true;
       if (heartbeat !== undefined) clearInterval(heartbeat);
       unsubscribe();
+      untrackRemoteStream();
       try {
         raw.end();
       } catch {
@@ -1016,6 +1023,13 @@ export function registerChatRoutes(
       if (!closed) raw.write(': keep-alive\n\n');
     }, 15_000);
     heartbeat.unref?.();
+    if (!closed) {
+      untrackRemoteStream = trackRemoteDeviceStream(request, finish);
+    }
+    if (closed) {
+      await done;
+      return;
+    }
     try {
       let cursor = after;
       for (;;) {

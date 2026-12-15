@@ -1,4 +1,5 @@
 import { realpathSync, statSync } from 'node:fs';
+import { isIP } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -23,6 +24,15 @@ function isIpv4Loopback(value: string): boolean {
 export function isLoopbackHost(value: string): boolean {
   const host = stripBrackets(value.trim().toLowerCase());
   return host === 'localhost' || host === '::1' || isIpv4Loopback(host);
+}
+
+/**
+ * Allowed bind hosts when remote access is explicitly enabled: loopback hosts,
+ * wildcards ('0.0.0.0', '::'), and valid IPv4/IPv6 literals (no DNS names).
+ */
+export function isAllowedRemoteBindHost(value: string): boolean {
+  const host = stripBrackets(value.trim().toLowerCase());
+  return isLoopbackHost(host) || isIP(host) !== 0;
 }
 
 export function normalizePeerAddress(value: string | undefined): string {
@@ -120,6 +130,8 @@ export interface ServerConfig {
   readonly showProjectRootsInComposer: boolean;
   /** Optional explicit path to the isolated Herdr Core CLI (`hc`). */
   readonly herdrCorePath?: string;
+  /** Whether remote device-pairing access and non-loopback binds were explicitly enabled. */
+  readonly remoteAccessEnabled: boolean;
 }
 
 function projectRoot(value: string): string {
@@ -156,6 +168,7 @@ export interface ResolveServerConfigOverrides {
   readonly host?: string;
   readonly port?: number;
   readonly dataDir?: string;
+  readonly allowRemoteHost?: boolean;
 }
 
 export function resolveServerConfig(
@@ -163,11 +176,18 @@ export function resolveServerConfig(
   options: ResolveDataDirOptions = {},
   overrides: ResolveServerConfigOverrides = {}
 ): ServerConfig {
+  const remoteAccessEnabled =
+    overrides.allowRemoteHost === true || env.SIDERA_REMOTE_ACCESS === '1';
   const rawHost = overrides.host?.trim() || env.SIDERA_HOST?.trim() || DEFAULT_HOST;
   const host = stripBrackets(rawHost);
-  if (!isLoopbackHost(host)) {
+  if (!remoteAccessEnabled && !isLoopbackHost(host)) {
     throw new SideraConfigError(
       "SIDERA_HOST must be 'localhost', a 127/8 loopback IPv4 address, or '::1'; wildcard, DNS and non-loopback addresses are not supported."
+    );
+  }
+  if (remoteAccessEnabled && !isAllowedRemoteBindHost(host)) {
+    throw new SideraConfigError(
+      "SIDERA_HOST must be a loopback host, wildcard ('0.0.0.0' or '::'), or a valid IPv4/IPv6 literal when remote access is enabled; DNS hostnames are not supported."
     );
   }
   const rawPort = env.SIDERA_PORT?.trim();
@@ -210,6 +230,7 @@ export function resolveServerConfig(
     webDistDir,
     projectRoots: rawProjectRoot ? [projectRoot(rawProjectRoot)] : [],
     showProjectRootsInComposer,
+    remoteAccessEnabled,
     ...(rawHerdrCorePath ? { herdrCorePath: path.resolve(rawHerdrCorePath) } : {})
   };
 }

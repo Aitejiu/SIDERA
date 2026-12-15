@@ -24,6 +24,7 @@ import {
 } from './app.js';
 import { ForegroundTerminalLoginHost, type LoginHostLauncher } from './login-host.js';
 import {
+  isAllowedRemoteBindHost,
   isLoopbackHost,
   resolveServerConfig,
   type ResolveServerConfigOverrides
@@ -41,6 +42,7 @@ export interface LaunchSideraOptions {
   readonly strictProjectRoots?: boolean;
   readonly systemPathPicker?: SystemPathPicker;
   readonly showProjectRootsInComposer?: boolean;
+  readonly remoteAccessEnabled?: boolean;
   readonly logger?: FastifyServerOptions['logger'];
   readonly loginHost?: LoginHostLauncher;
   /** Defaults to true in launchSidera (started non-blocking once listening). */
@@ -76,6 +78,9 @@ export async function launchSidera(options: LaunchSideraOptions): Promise<Sidera
     ...(options.showProjectRootsInComposer === undefined
       ? {}
       : { showProjectRootsInComposer: options.showProjectRootsInComposer }),
+    ...(options.remoteAccessEnabled === undefined
+      ? {}
+      : { remoteAccessEnabled: options.remoteAccessEnabled }),
     ...(options.loginHost === undefined ? {} : { runtimeLoginHost: options.loginHost }),
     ...(options.runtimeDiscovery === undefined
       ? {}
@@ -128,6 +133,7 @@ async function runCli(overrides: ResolveServerConfigOverrides = {}): Promise<voi
     persistUserWorkspaceRoots: !explicitProjectRoot,
     strictProjectRoots: explicitProjectRoot,
     showProjectRootsInComposer: config.showProjectRootsInComposer,
+    remoteAccessEnabled: config.remoteAccessEnabled,
     loginHost,
     logger: { level: process.env.SIDERA_LOG_LEVEL ?? 'info' }
   });
@@ -238,14 +244,23 @@ function runServeCli(argv: readonly string[]): void {
     port = n;
   }
 
+  const remoteFlag = parsed.flags['--remote'] === true;
+  const allowRemoteHost = remoteFlag || process.env.SIDERA_REMOTE_ACCESS === '1';
+
   let host: string | undefined;
   const rawHost = parsed.flags['--host'];
   if (typeof rawHost === 'string') {
     const normalizedHost = rawHost.trim();
     if (!isLoopbackHost(normalizedHost)) {
-      console.error(`Error (cli_usage_error): '--host' must be a loopback address.`);
-      process.exitCode = 2;
-      return;
+      if (!allowRemoteHost || !isAllowedRemoteBindHost(normalizedHost)) {
+        console.error(
+          allowRemoteHost
+            ? `Error (cli_usage_error): '--host' must be a loopback host, wildcard ('0.0.0.0' or '::'), or valid IPv4/IPv6 literal.`
+            : `Error (cli_usage_error): '--host' must be a loopback address.`
+        );
+        process.exitCode = 2;
+        return;
+      }
     }
     host = normalizedHost;
   }
@@ -253,6 +268,7 @@ function runServeCli(argv: readonly string[]): void {
   runCli({
     ...(host === undefined ? {} : { host }),
     ...(port === undefined ? {} : { port }),
+    ...(remoteFlag ? { allowRemoteHost: true } : {}),
     ...(parsed.global.dataDir === undefined ? {} : { dataDir: parsed.global.dataDir })
   }).catch((error: unknown) => {
     console.error(error instanceof Error ? error.message : String(error));

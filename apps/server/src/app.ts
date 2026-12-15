@@ -41,7 +41,14 @@ import {
 } from '@sidera/runtime';
 
 import { createSideraModules, type SideraModules } from './composition.js';
-import { localRequestBoundaryError } from './config.js';
+import {
+  RemoteAccessManager,
+  SERVER_REMOTE_ACCESS_MIGRATIONS,
+  normalizeWildcardToLoopback,
+  registerRemoteAccessRoutes,
+  registerRequestAccessGuard,
+  type KeepAwakeSpawner
+} from './remote-access/index.js';
 import { WorkspaceRootRegistry } from './workspace-root-registry.js';
 import type { SystemPathPicker } from './system-path-picker.js';
 import { catalogErrorStatus, registerCatalogRoutes, sendCatalogError } from './routes/catalog.js';
@@ -91,7 +98,11 @@ import {
   inspectPrimaryMainBranchWorktree,
   SERVER_CLI_MIGRATIONS
 } from './cli/dispatch-coordinator.js';
-import { safeRemoveRuntimeEndpoint, writeRuntimeEndpointArtifacts } from './cli/endpoint.js';
+import {
+  isLoopbackHttpUrl,
+  safeRemoveRuntimeEndpoint,
+  writeRuntimeEndpointArtifacts
+} from './cli/endpoint.js';
 import { UiEventBus } from './cli/ui-events.js';
 import { WorktreeManager } from './cli/worktree-manager.js';
 import { registerCliRoutes } from './routes/cli.js';
@@ -165,6 +176,10 @@ export interface CreateSideraAppOptions {
   readonly chatTitleSummarizer?: ChatTitleSummarizer | 'runtime' | null;
   /** Optional PTY spawner seam for isolated workspace terminal tests. */
   readonly workspaceTerminalSpawner?: PtySpawner;
+  /** Explicitly enable remote device-pairing access on startup (persists `remote_enabled = 1`). */
+  readonly remoteAccessEnabled?: boolean;
+  /** Optional `caffeinate` spawner seam for isolated keep-awake controller tests. */
+  readonly keepAwakeSpawner?: KeepAwakeSpawner;
 }
 
 export interface HealthModuleState {
@@ -179,6 +194,7 @@ export interface SideraApp {
   readonly database: DatabaseHandle;
   readonly cliAuth: CliAuthManager;
   readonly uiEvents: UiEventBus;
+  readonly remoteAccess: RemoteAccessManager;
   readonly startedAt: string;
   close(): Promise<void>;
 }
@@ -212,39 +228,6 @@ function databaseHealthy(database: DatabaseHandle): boolean {
   }
 }
 
-const MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
-
-function registerLocalWriteGuard(app: FastifyInstance): void {
-  app.addHook('onRequest', async (request, reply) => {
-    if (!MUTATING_METHODS.has(request.method.toUpperCase())) return;
-    const boundary = localRequestBoundaryError({
-      hostname: request.hostname,
-      origin: request.headers.origin,
-      remoteAddress: request.raw.socket.remoteAddress
-    });
-    if (boundary !== null) {
-      return reply.code(403).send({ error: boundary.code, message: boundary.message });
-    }
-    if (request.method.toUpperCase() !== 'DELETE') {
-      const contentType = String(request.headers['content-type'] ?? '')
-        .toLowerCase()
-        .split(';', 1)[0]!
-        .trim();
-      const pathname = new URL(request.url, 'http://127.0.0.1').pathname;
-      const attachmentUpload =
-        request.method.toUpperCase() === 'POST' &&
-        contentType === 'application/octet-stream' &&
-        /^\/api\/chats\/[0-9a-f-]{36}\/attachments$/i.test(pathname);
-      if (!attachmentUpload && !contentType.includes('application/json')) {
-        return reply.code(415).send({
-          error: 'json_required',
-          message: 'Writes must use application/json.'
-        });
-      }
-    }
-  });
-}
-
 async function closeResources(
   app: FastifyInstance | undefined,
   modules: SideraModules | undefined,
@@ -265,7 +248,8 @@ async function closeResources(
     readonly streams?: WorkspaceTerminalStreamController;
     readonly manager?: WorkspaceTerminalManager;
   },
-  runtimeUsageAnalytics: RuntimeUsageAnalytics | undefined = undefined
+  runtimeUsageAnalytics: RuntimeUsageAnalytics | undefined = undefined,
+  remoteAccess: RemoteAccessManager | undefined = undefined
 ): Promise<void> {
   let primaryError: unknown;
 
@@ -302,6 +286,14 @@ async function closeResources(
   if (loginHost) {
     try {
       await loginHost.close();
+    } catch (error) {
+      primaryError ??= error;
+    }
+  }
+
+  if (remoteAccess) {
+    try {
+      remoteAccess.close();
     } catch (error) {
       primaryError ??= error;
     }
@@ -621,9 +613,14 @@ export async function createSideraApp(
   let titleSummarizer: ChatTitleSummarizer | undefined;
   let runtimeUpdater: RuntimeUpdater | undefined = options.runtimeUpdater;
   let runtimeUsageAnalytics: RuntimeUsageAnalytics | undefined;
+  let remoteAccess: RemoteAccessManager | undefined;
 
   try {
-    const serverMigrations = [...SERVER_CLI_MIGRATIONS, ...SERVER_TASK_SPACE_MIGRATIONS];
+    const serverMigrations = [
+      ...SERVER_CLI_MIGRATIONS,
+      ...SERVER_TASK_SPACE_MIGRATIONS,
+      ...SERVER_REMOTE_ACCESS_MIGRATIONS
+    ];
     const migrations = options.modules
       ? [
           { module: 'runtime', migrations: options.modules.runtime.migrations },
@@ -643,6 +640,17 @@ export async function createSideraApp(
       migrations
     });
     const openedDatabase = database;
+    const forceRemoteEnabled =
+      options.remoteAccessEnabled === true ||
+      (options.remoteAccessEnabled === undefined && process.env.SIDERA_REMOTE_ACCESS === '1');
+    remoteAccess = new RemoteAccessManager({
+      db: openedDatabase.db,
+      forceRemoteEnabled,
+      ...(options.keepAwakeSpawner === undefined
+        ? {}
+        : { keepAwakeSpawner: options.keepAwakeSpawner })
+    });
+    const activeRemoteAccess = remoteAccess;
 
     mkdirSync(path.join(options.dataDir, 'chat-workspace'), {
       recursive: true,
@@ -929,7 +937,8 @@ export async function createSideraApp(
     };
 
     app = Fastify({ logger: options.logger ?? false });
-    registerLocalWriteGuard(app);
+    registerRequestAccessGuard(app, activeRemoteAccess);
+    registerRemoteAccessRoutes(app, activeRemoteAccess);
     registerChatAttachmentUploadParser(app);
     const builderWorkspaceRoot = path.join(path.resolve(options.dataDir), 'agent-builder');
     registerCatalogRoutes(app, openedModules.catalog);
@@ -1127,11 +1136,20 @@ export async function createSideraApp(
       const preferred =
         addresses.find((a) => a.family === 'IPv4' || a.address === '127.0.0.1') ?? addresses[0];
       if (preferred === undefined) return;
+      activeRemoteAccess.setListenEndpoint(preferred.address, preferred.port);
+      const cliAddress = normalizeWildcardToLoopback(preferred.address);
       const host =
-        preferred.family === 'IPv6' && !preferred.address.startsWith('[')
-          ? `[${preferred.address}]`
-          : preferred.address;
+        cliAddress.includes(':') && !cliAddress.startsWith('[')
+          ? `[${cliAddress}]`
+          : cliAddress;
       const baseUrl = `http://${host}:${preferred.port}`;
+      if (!isLoopbackHttpUrl(baseUrl)) {
+        app?.log.warn(
+          { host: preferred.address, port: preferred.port },
+          'skipping loopback runtime endpoint artifacts for non-loopback non-wildcard bind address'
+        );
+        return;
+      }
       cliAuth.setBaseUrl(baseUrl);
       writeRuntimeEndpointArtifacts({
         service: SERVICE_NAME,
@@ -1276,6 +1294,7 @@ export async function createSideraApp(
     };
     app.addHook('preClose', async () => {
       closing = true;
+      activeRemoteAccess.close();
     });
     app.addHook('onClose', async () => {
       closing = true;
@@ -1299,6 +1318,7 @@ export async function createSideraApp(
       database: openedDatabase,
       cliAuth,
       uiEvents,
+      remoteAccess: activeRemoteAccess,
       startedAt,
       close(): Promise<void> {
         closing = true;
@@ -1322,7 +1342,8 @@ export async function createSideraApp(
             ...(workspaceTerminalStreams === undefined ? {} : { streams: workspaceTerminalStreams }),
             ...(workspaceTerminals === undefined ? {} : { manager: workspaceTerminals })
           },
-          runtimeUsageAnalytics
+          runtimeUsageAnalytics,
+          activeRemoteAccess
         );
         return closePromise;
       }
@@ -1351,7 +1372,8 @@ export async function createSideraApp(
           ...(workspaceTerminalStreams === undefined ? {} : { streams: workspaceTerminalStreams }),
           ...(workspaceTerminals === undefined ? {} : { manager: workspaceTerminals })
         },
-        runtimeUsageAnalytics
+        runtimeUsageAnalytics,
+        remoteAccess
       );
     } catch (cleanupError) {
       if (typeof error === 'object' && error !== null) {

@@ -5,7 +5,11 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 
 import type { ChatModule } from '@sidera/chat';
 
-import { isLoopbackPeer, localRequestBoundaryError } from '../config.js';
+import {
+  HOST_GUI_LOCAL_ONLY_ERROR,
+  getRequestAccessContext,
+  remoteOrLocalBoundaryError
+} from '../remote-access/index.js';
 import {
   LocalAppError,
   defaultLocalAppExecutor,
@@ -45,20 +49,9 @@ export interface RegisterChatWorkspaceRoutesOptions {
 }
 
 function assertLoopbackBoundary(request: FastifyRequest, reply: FastifyReply): boolean {
-  const boundary = localRequestBoundaryError({
-    hostname: request.hostname,
-    origin: request.headers.origin,
-    remoteAddress: request.raw.socket.remoteAddress
-  });
+  const boundary = remoteOrLocalBoundaryError(request);
   if (boundary !== null) {
-    reply.code(403).send({ error: boundary.code, message: boundary.message });
-    return false;
-  }
-  if (!isLoopbackPeer(request.ip)) {
-    reply.code(403).send({
-      error: 'forbidden_peer',
-      message: 'Requests are limited to a loopback client address.'
-    });
+    reply.code(boundary.statusCode).send({ error: boundary.code, message: boundary.message });
     return false;
   }
   reply.header('cache-control', 'no-store');
@@ -140,6 +133,9 @@ export function registerChatWorkspaceRoutes(
     { exposeHeadRoute: false },
     async (request, reply) => {
       if (!assertLoopbackBoundary(request, reply)) return;
+      if (getRequestAccessContext(request)?.authMode === 'paired_device') {
+        return reply.code(403).send(HOST_GUI_LOCAL_ONLY_ERROR);
+      }
       const body = request.body;
       if (typeof body !== 'object' || body === null || Array.isArray(body)) {
         return reply.code(400).send({
@@ -249,6 +245,9 @@ export function registerChatWorkspaceRoutes(
           error: 'invalid_request',
           message: 'Local apps discovery does not accept query parameters.'
         });
+      }
+      if (getRequestAccessContext(request)?.authMode === 'paired_device') {
+        return { data: { apps: [] } };
       }
       return {
         data: {
@@ -369,6 +368,10 @@ export function registerChatWorkspaceRoutes(
   app.post(
     '/api/chats/:chatId/workspace/open-local',
     async (request, reply) => {
+      if (!assertLoopbackBoundary(request, reply)) return;
+      if (getRequestAccessContext(request)?.authMode === 'paired_device') {
+        return reply.code(403).send(HOST_GUI_LOCAL_ONLY_ERROR);
+      }
       const chatId = beginWorkspaceRequest(request, reply);
       if (chatId === null) return;
 

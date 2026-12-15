@@ -14,13 +14,13 @@ import {
   type ValidatedMcpDefinition
 } from '@sidera/runtime';
 
-import { localRequestBoundaryError } from '../config.js';
 import {
   discoverHostMcpServers,
   toDiscoveredHostMcpDto,
   type DiscoveredHostMcpEntry,
   type HostMcpDiscoveryOptions
 } from '../host-mcp-discovery.js';
+import { remoteOrLocalBoundaryError } from '../remote-access/index.js';
 
 function bodyObject(body: unknown): Record<string, unknown> {
   if (typeof body !== 'object' || body === null || Array.isArray(body)) {
@@ -101,13 +101,9 @@ export function registerMcpProbeRoutes(
   options?: RegisterMcpProbeRoutesOptions
 ): void {
   app.get('/api/mcp/host-discovered', async (request, reply) => {
-    const boundary = localRequestBoundaryError({
-      hostname: request.hostname,
-      origin: request.headers.origin,
-      remoteAddress: request.raw.socket.remoteAddress
-    });
+    const boundary = remoteOrLocalBoundaryError(request);
     if (boundary !== null) {
-      return reply.code(403).send({ error: boundary.code, message: boundary.message });
+      return reply.code(boundary.statusCode).send({ error: boundary.code, message: boundary.message });
     }
     reply.header('cache-control', 'no-store');
     const discovered = discoverHostMcpServers(options?.hostMcpDiscovery);

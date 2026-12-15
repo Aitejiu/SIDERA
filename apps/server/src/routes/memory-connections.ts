@@ -2,25 +2,14 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 
 import type { ManagedMemoryDraft } from '@sidera/catalog';
 
-import { isLoopbackPeer, localRequestBoundaryError } from '../config.js';
 import { MemoryConnectionError } from '../memory/errors.js';
 import type { MemoryConnectionService } from '../memory/connections.js';
+import { remoteOrLocalBoundaryError } from '../remote-access/index.js';
 
 function assertLocalBoundary(request: FastifyRequest, reply: FastifyReply): boolean {
-  const boundary = localRequestBoundaryError({
-    hostname: request.hostname,
-    origin: request.headers.origin,
-    remoteAddress: request.raw.socket.remoteAddress
-  });
+  const boundary = remoteOrLocalBoundaryError(request);
   if (boundary !== null) {
-    reply.code(403).send({ error: boundary.code, message: boundary.message });
-    return false;
-  }
-  if (!isLoopbackPeer(request.ip)) {
-    reply.code(403).send({
-      error: 'forbidden_peer',
-      message: 'Requests are limited to a loopback client address.'
-    });
+    reply.code(boundary.statusCode).send({ error: boundary.code, message: boundary.message });
     return false;
   }
   reply.header('cache-control', 'no-store');

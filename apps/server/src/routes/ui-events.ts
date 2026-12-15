@@ -2,27 +2,15 @@ import type { FastifyInstance, FastifyRequest } from 'fastify';
 
 import { CliHttpError } from '../cli/auth.js';
 import type { UiEventBus } from '../cli/ui-events.js';
-import { isLoopbackPeer, localRequestBoundaryError } from '../config.js';
+import {
+  remoteOrLocalBoundaryError,
+  trackRemoteDeviceStream
+} from '../remote-access/index.js';
 
 export function assertLoopbackRequest(request: FastifyRequest): void {
-  const rawHost = request.headers.host;
-  if (typeof rawHost !== 'string' || rawHost.trim() === '') {
-    throw new CliHttpError(403, 'forbidden_host', 'Requests require a valid Host header.');
-  }
-  const boundary = localRequestBoundaryError({
-    hostname: request.hostname,
-    origin: request.headers.origin,
-    remoteAddress: request.raw.socket.remoteAddress
-  });
+  const boundary = remoteOrLocalBoundaryError(request, { requireHostHeader: true });
   if (boundary !== null) {
-    throw new CliHttpError(403, boundary.code, boundary.message);
-  }
-  if (!isLoopbackPeer(request.ip)) {
-    throw new CliHttpError(
-      403,
-      'forbidden_peer',
-      'Requests are limited to a loopback client address.'
-    );
+    throw new CliHttpError(boundary.statusCode, boundary.code, boundary.message);
   }
 }
 
@@ -40,6 +28,7 @@ export function registerUiEventRoutes(app: FastifyInstance, uiEvents: UiEventBus
 
     let closed = false;
     let unsubscribe: () => void = () => undefined;
+    let untrackRemoteStream: () => void = () => undefined;
     let heartbeat: ReturnType<typeof setInterval> | undefined;
     let resolveDone: () => void = () => undefined;
     const done = new Promise<void>((resolve) => {
@@ -54,6 +43,7 @@ export function registerUiEventRoutes(app: FastifyInstance, uiEvents: UiEventBus
         heartbeat = undefined;
       }
       unsubscribe();
+      untrackRemoteStream();
       if (!raw.writableEnded) {
         raw.end();
       }
@@ -77,6 +67,9 @@ export function registerUiEventRoutes(app: FastifyInstance, uiEvents: UiEventBus
 
     request.raw.on('close', cleanup);
     request.raw.on('aborted', cleanup);
+    if (!closed) {
+      untrackRemoteStream = trackRemoteDeviceStream(request, cleanup);
+    }
     await done;
   });
 }

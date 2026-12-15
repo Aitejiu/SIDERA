@@ -9,7 +9,13 @@ import {
   type RuntimeModule
 } from '@sidera/runtime';
 
-import { localRequestBoundaryError } from '../config.js';
+import {
+  REMOTE_AUTH_REQUIRED_ERROR,
+  getRequestAccessContext,
+  isRequestDeviceAuthorized,
+  remoteOrLocalBoundaryError,
+  trackRemoteDeviceStream
+} from '../remote-access/index.js';
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -102,13 +108,9 @@ function optionalNonNegativeInt(value: unknown, field: string): number | undefin
 }
 
 function checkLocalRead(request: FastifyRequest, reply: FastifyReply): boolean {
-  const boundary = localRequestBoundaryError({
-    hostname: request.hostname,
-    origin: request.headers.origin,
-    remoteAddress: request.raw.socket.remoteAddress
-  });
+  const boundary = remoteOrLocalBoundaryError(request);
   if (boundary !== null) {
-    reply.code(403).send({ error: boundary.code, message: boundary.message });
+    reply.code(boundary.statusCode).send({ error: boundary.code, message: boundary.message });
     return false;
   }
   reply.header('cache-control', 'no-store');
@@ -235,13 +237,9 @@ export function registerInteractiveTerminalRoutes(
     '/api/interactive-terminals/:terminalId/events',
     { exposeHeadRoute: false },
     async (request, reply) => {
-      const boundary = localRequestBoundaryError({
-        hostname: request.hostname,
-        origin: request.headers.origin,
-        remoteAddress: request.raw.socket.remoteAddress
-      });
+      const boundary = remoteOrLocalBoundaryError(request);
       if (boundary !== null) {
-        return reply.code(403).send({ error: boundary.code, message: boundary.message });
+        return reply.code(boundary.statusCode).send({ error: boundary.code, message: boundary.message });
       }
       assertStreamsOpen(reply);
       const service = requireService(runtime);
@@ -266,6 +264,12 @@ export function registerInteractiveTerminalRoutes(
       // Verify existence before hijacking so missing terminals return normal HTTP 404.
       await service.get(terminalId);
       assertStreamsOpen(reply);
+      if (
+        getRequestAccessContext(request)?.authMode === 'paired_device' &&
+        !isRequestDeviceAuthorized(request)
+      ) {
+        return reply.code(401).send(REMOTE_AUTH_REQUIRED_ERROR);
+      }
 
       reply.hijack();
       const raw = reply.raw;
@@ -278,6 +282,7 @@ export function registerInteractiveTerminalRoutes(
 
       let closed = false;
       let unsubscribe: () => void = () => undefined;
+      let untrackRemoteStream: () => void = () => undefined;
       let heartbeat: ReturnType<typeof setInterval> | undefined;
       let resolveDone: () => void = () => undefined;
       const done = new Promise<void>((resolve) => {
@@ -290,6 +295,7 @@ export function registerInteractiveTerminalRoutes(
         activeClosers.delete(finish);
         if (heartbeat !== undefined) clearInterval(heartbeat);
         unsubscribe();
+        untrackRemoteStream();
         try {
           raw.end();
         } catch {
@@ -304,6 +310,9 @@ export function registerInteractiveTerminalRoutes(
         if (!closed) raw.write(': keep-alive\n\n');
       }, 15_000);
       heartbeat.unref?.();
+      if (!closed) {
+        untrackRemoteStream = trackRemoteDeviceStream(request, finish);
+      }
 
       try {
         const unsub = await service.subscribe(terminalId, {

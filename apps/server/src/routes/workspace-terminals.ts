@@ -2,7 +2,10 @@ import type { ServerResponse } from 'node:http';
 
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 
-import { isLoopbackPeer, localRequestBoundaryError } from '../config.js';
+import {
+  remoteOrLocalBoundaryError,
+  trackRemoteDeviceStream
+} from '../remote-access/index.js';
 import {
   WORKSPACE_TERMINAL_MAX_COLS,
   WORKSPACE_TERMINAL_MAX_ROWS,
@@ -27,20 +30,9 @@ function hasNonEmptyHeader(value: string | string[] | undefined): boolean {
 }
 
 function assertTerminalOwnerRequest(request: FastifyRequest, reply: FastifyReply): boolean {
-  const boundary = localRequestBoundaryError({
-    hostname: request.hostname,
-    origin: request.headers.origin,
-    remoteAddress: request.raw.socket.remoteAddress
-  });
+  const boundary = remoteOrLocalBoundaryError(request);
   if (boundary !== null) {
-    reply.code(403).send({ error: boundary.code, message: boundary.message });
-    return false;
-  }
-  if (!isLoopbackPeer(request.ip)) {
-    reply.code(403).send({
-      error: 'forbidden_peer',
-      message: 'Requests are limited to a loopback client address.'
-    });
+    reply.code(boundary.statusCode).send({ error: boundary.code, message: boundary.message });
     return false;
   }
   if (
@@ -283,6 +275,7 @@ export function registerWorkspaceTerminalRoutes(
 
       let closed = false;
       let unsubscribe: () => void = () => undefined;
+      let untrackRemoteStream: () => void = () => undefined;
       let heartbeat: ReturnType<typeof setInterval> | undefined;
       let resolveDone: () => void = () => undefined;
       const done = new Promise<void>((resolve) => {
@@ -298,6 +291,7 @@ export function registerWorkspaceTerminalRoutes(
           heartbeat = undefined;
         }
         unsubscribe();
+        untrackRemoteStream();
         try {
           if (!raw.writableEnded) {
             raw.end();
@@ -337,6 +331,9 @@ export function registerWorkspaceTerminalRoutes(
         }
       } catch {
         finish();
+      }
+      if (!closed) {
+        untrackRemoteStream = trackRemoteDeviceStream(request, finish);
       }
 
       await done;
