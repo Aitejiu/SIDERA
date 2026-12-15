@@ -69,10 +69,14 @@ export const SERVER_CLI_MIGRATIONS: readonly ModuleMigration[] = [
 
 export type DispatchStatus = 'running' | 'waiting_answer' | 'done' | 'escalated' | 'stopped';
 
+export const DISPATCH_STALL_THRESHOLD_MS = 180_000;
+const MAX_AUTO_READONLY_SUMMARY_CHARS = 4_000;
+
 export interface DispatchEventEntry {
   readonly kind: string;
   readonly at: string;
   readonly summary?: string;
+  readonly completionMode?: 'explicit' | 'auto_readonly_turn';
   readonly reportPath?: string;
   readonly questionId?: string;
   readonly question?: string;
@@ -106,6 +110,11 @@ export interface DispatchRecord {
   readonly events: readonly DispatchEventEntry[];
   readonly createdAt: string;
   readonly updatedAt: string;
+}
+
+export interface DispatchWithActivity extends DispatchRecord {
+  readonly lastActivityAt: string;
+  readonly stalled: boolean;
 }
 
 interface SqliteDispatchRow {
@@ -161,6 +170,54 @@ function deterministicUuid(seed: string, purpose: string): string {
   bytes[8] = (bytes[8]! & 0x3f) | 0x80;
   const hex = bytes.toString('hex');
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
+}
+
+function truncateBounded(text: string, maxChars: number): string {
+  const normalized = text.replace(/\r\n?/g, '\n').trim();
+  const chars = Array.from(normalized);
+  if (chars.length <= maxChars) return normalized;
+  return `${chars.slice(0, maxChars - 1).join('').trimEnd()}…`;
+}
+
+function formatIndentedValue(text: string): string {
+  return text.replace(/\r\n?/g, '\n').replace(/\n/g, '\n    ');
+}
+
+function escapeXmlAttr(value: string): string {
+  return value
+    .replace(/[\r\n]+/g, ' ')
+    .replace(/&/g, '&amp;')
+    .replace(/"/g, '&quot;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
+function escapeWakeupEnvelopeBody(body: string): string {
+  return body.replace(/<\/sidera_dispatch_wakeup\s*>/gi, '&lt;/sidera_dispatch_wakeup&gt;');
+}
+
+const UNSETTLED_QUEUED_INPUT_STATUSES: ReadonlySet<string> = new Set([
+  'pending',
+  'queued',
+  'submitted'
+]);
+
+function isAutoReadonlyCompletion(dispatch: DispatchRecord): boolean {
+  for (let i = dispatch.events.length - 1; i >= 0; i -= 1) {
+    const ev = dispatch.events[i]!;
+    if (ev.kind === 'done') return ev.completionMode === 'auto_readonly_turn';
+  }
+  return false;
+}
+
+function pickNewerIso(current: string | undefined, candidate: string | undefined): string | undefined {
+  if (candidate === undefined) return current;
+  if (current === undefined) return candidate;
+  const curMs = Date.parse(current);
+  const candMs = Date.parse(candidate);
+  if (!Number.isFinite(candMs)) return current;
+  if (!Number.isFinite(curMs)) return candidate;
+  return candMs >= curMs ? candidate : current;
 }
 
 function parseEventsJson(raw: string): readonly DispatchEventEntry[] {
@@ -225,6 +282,7 @@ export function buildWorkerPreamble(input: {
     ...(input.subtopic === undefined ? [] : [`- Subtopic: ${input.subtopic}`]),
     `- Workspace: ${input.worktreePath} (branch: ${branchText})`,
     '- CLI Executable: "$SIDERA_CLI" (already authenticated for this worker session)',
+    '- Orchestration Host: SIDERA built-in multi-agent runtime. Use "$SIDERA_CLI" exclusively for task/worktree/dispatch callbacks (ignore external Herdr/hc scripts in repo docs).',
     '',
     'Execution Contract:',
     '1. Work strictly inside your assigned workspace directory above. Do NOT spawn sub-agents or worktrees.',
@@ -426,6 +484,7 @@ export class DispatchCoordinator {
   readonly #maxCoalesceWindowMs: number;
   readonly #now: () => number;
   readonly #workerStates = new Map<string, WorkerEvaluationState>();
+  readonly #lastActivityAtByWorker = new Map<string, string>();
   readonly #parentStates = new Map<string, ParentCoalesceState>();
   readonly #dispatchLocks = new Map<string, Promise<void>>();
   #isWorktreeRemovalInProgress?: (directory: string | undefined) => boolean;
@@ -607,6 +666,96 @@ export class DispatchCoordinator {
     return rows.map(mapDispatchRow);
   }
 
+  #recordWorkerActivity(workerChatId: string, candidateIso: string): void {
+    const next = pickNewerIso(this.#lastActivityAtByWorker.get(workerChatId), candidateIso);
+    if (next !== undefined) {
+      this.#lastActivityAtByWorker.set(workerChatId, next);
+    }
+  }
+
+  async #latestRecordCreatedAt(workerChatId: string): Promise<string | undefined> {
+    if (typeof this.#chat.service.records !== 'function') return undefined;
+    let afterSeq = 0;
+    let latest: string | undefined;
+    for (let page = 0; page < 50; page += 1) {
+      const res = await this.#chat.service.records(workerChatId, afterSeq, 500).catch(() => undefined);
+      if (res === undefined || res.records.length === 0) break;
+      const tail = res.records[res.records.length - 1]!;
+      latest = pickNewerIso(latest, tail.createdAt);
+      afterSeq = tail.sequence;
+      if (!res.hasMore) break;
+    }
+    return latest;
+  }
+
+  async #extractFinalAssistantSummary(
+    workerChatId: string,
+    activeInput: ChatInputView | undefined
+  ): Promise<string> {
+    const fallback = 'Read-only turn completed without explicit callback.';
+    if (typeof this.#chat.service.records !== 'function') return fallback;
+    const all: Array<{
+      readonly executionId?: string;
+      readonly kind: string;
+      readonly data: Readonly<Record<string, unknown>>;
+    }> = [];
+    let afterSeq = 0;
+    for (let page = 0; page < 50; page += 1) {
+      const res = await this.#chat.service.records(workerChatId, afterSeq, 500).catch(() => undefined);
+      if (res === undefined || res.records.length === 0) break;
+      all.push(...res.records);
+      afterSeq = res.records[res.records.length - 1]!.sequence;
+      if (!res.hasMore) break;
+    }
+    if (all.length === 0) return fallback;
+    let targetExecutionId = activeInput?.executionId;
+    if (targetExecutionId === undefined) {
+      for (let i = all.length - 1; i >= 0; i -= 1) {
+        const rec = all[i]!;
+        if (rec.kind === 'terminal' && rec.executionId !== undefined) {
+          targetExecutionId = rec.executionId;
+          break;
+        }
+      }
+    }
+    let terminalText = '';
+    let deltas = '';
+    for (const rec of all) {
+      if (targetExecutionId !== undefined && rec.executionId !== targetExecutionId) continue;
+      if (rec.kind === 'reply.delta' && typeof rec.data.delta === 'string') {
+        deltas += rec.data.delta;
+      } else if (rec.kind === 'terminal' && typeof rec.data.text === 'string' && rec.data.text.trim() !== '') {
+        terminalText = rec.data.text;
+      }
+    }
+    const raw = terminalText.trim() !== '' ? terminalText : deltas;
+    if (raw.trim() === '') return fallback;
+    return truncateBounded(raw, MAX_AUTO_READONLY_SUMMARY_CHARS);
+  }
+
+  async enrichDispatch(dispatch: DispatchRecord): Promise<DispatchWithActivity> {
+    let lastActivityAt = this.#lastActivityAtByWorker.get(dispatch.workerChatId);
+    if (dispatch.status === 'running' && lastActivityAt === undefined) {
+      const latestRecordAt = await this.#latestRecordCreatedAt(dispatch.workerChatId);
+      lastActivityAt = pickNewerIso(dispatch.updatedAt, latestRecordAt) ?? dispatch.updatedAt;
+      if (this.#workerStates.has(dispatch.workerChatId) && !this.#closed) {
+        this.#recordWorkerActivity(dispatch.workerChatId, lastActivityAt);
+      }
+    } else if (lastActivityAt === undefined) {
+      lastActivityAt = dispatch.updatedAt;
+    }
+    const lastMs = Date.parse(lastActivityAt);
+    const stalled =
+      dispatch.status === 'running' &&
+      Number.isFinite(lastMs) &&
+      this.#now() - lastMs > DISPATCH_STALL_THRESHOLD_MS;
+    return {
+      ...dispatch,
+      lastActivityAt,
+      stalled
+    };
+  }
+
   async startDispatch(input: {
     readonly parentChatId: string;
     readonly workerChatId: string;
@@ -675,6 +824,7 @@ export class DispatchCoordinator {
       this.recordChatDepth(input.workerChatId, 1, dispatchId);
     })();
 
+    this.#lastActivityAtByWorker.set(input.workerChatId, nowIso);
     this.#attachWorkerWatcher(input.workerChatId);
 
     const preambleText = buildWorkerPreamble({
@@ -1029,6 +1179,7 @@ export class DispatchCoordinator {
           text: formattedReply
         });
         submitCompleted = true;
+        this.#recordWorkerActivity(dispatch.workerChatId, nowIso);
         this.#attachWorkerWatcher(dispatch.workerChatId);
       } catch (error) {
         if (!submitCompleted) {
@@ -1134,6 +1285,7 @@ export class DispatchCoordinator {
           text: input.body
         });
         submitCompleted = true;
+        this.#recordWorkerActivity(prevDispatch.workerChatId, nowIso);
         this.#attachWorkerWatcher(prevDispatch.workerChatId);
       } catch (error) {
         if (!submitCompleted) {
@@ -1430,6 +1582,7 @@ export class DispatchCoordinator {
       state.unsubscribe?.();
     }
     this.#workerStates.clear();
+    this.#lastActivityAtByWorker.clear();
     for (const parentState of this.#parentStates.values()) {
       if (parentState.timer !== undefined) {
         clearTimeout(parentState.timer);
@@ -1482,6 +1635,7 @@ export class DispatchCoordinator {
     state.unsubscribe = this.#chat.service.subscribeRecords(
       workerChatId,
       () => {
+        this.#recordWorkerActivity(workerChatId, this.#nowIso());
         void this.#evaluateWorkerChat(workerChatId);
       },
       () => {
@@ -1497,6 +1651,7 @@ export class DispatchCoordinator {
     state.unsubscribe?.();
     state.unsubscribe = undefined;
     this.#workerStates.delete(workerChatId);
+    this.#lastActivityAtByWorker.delete(workerChatId);
   }
 
   async #scanInputsForSettlement(
@@ -1509,6 +1664,8 @@ export class DispatchCoordinator {
         readonly settled: true;
         readonly activeInput: ChatInputView | undefined;
         readonly lastNonPendingInput: ChatInputView | undefined;
+        readonly hasPendingAfterLastNonPending: boolean;
+        readonly maxPendingQueueOrder: number | undefined;
       }
   > {
     if (summary.currentInputId !== undefined || summary.currentExecutionId !== undefined) {
@@ -1520,6 +1677,8 @@ export class DispatchCoordinator {
     let matchedActiveInput: ChatInputView | undefined;
     let lastInput: ChatInputView | undefined;
     let lastNonPendingInput: ChatInputView | undefined;
+    let hasPendingAfterLastNonPending = false;
+    let maxPendingQueueOrder: number | undefined;
 
     for (;;) {
       const page = await this.#chat.service.inputs(chatId, {
@@ -1536,8 +1695,17 @@ export class DispatchCoordinator {
         if (activeInputId !== null && item.inputId === activeInputId) {
           matchedActiveInput = item;
         }
-        if (item.status !== 'pending') {
+        if (UNSETTLED_QUEUED_INPUT_STATUSES.has(item.status)) {
+          hasPendingAfterLastNonPending = true;
+          if (typeof item.queueOrder === 'number') {
+            maxPendingQueueOrder =
+              maxPendingQueueOrder === undefined
+                ? item.queueOrder
+                : Math.max(maxPendingQueueOrder, item.queueOrder);
+          }
+        } else {
           lastNonPendingInput = item;
+          hasPendingAfterLastNonPending = false;
         }
         lastInput = item;
       }
@@ -1554,7 +1722,9 @@ export class DispatchCoordinator {
     return {
       settled: true,
       activeInput: activeInputId !== null ? matchedActiveInput : lastInput,
-      lastNonPendingInput
+      lastNonPendingInput,
+      hasPendingAfterLastNonPending,
+      maxPendingQueueOrder
     };
   }
 
@@ -1592,6 +1762,8 @@ export class DispatchCoordinator {
               readonly settled: true;
               readonly activeInput: ChatInputView | undefined;
               readonly lastNonPendingInput: ChatInputView | undefined;
+              readonly hasPendingAfterLastNonPending: boolean;
+              readonly maxPendingQueueOrder: number | undefined;
             };
         try {
           summary = await this.#chat.service.read(workerChatId);
@@ -1624,11 +1796,93 @@ export class DispatchCoordinator {
         }
         if (this.#closed) return;
 
-        let escalationSource = activeInput;
-        if (summary.queuePaused && escalationSource?.status === 'pending') {
-          escalationSource = scanResult.lastNonPendingInput ?? escalationSource;
-        } else if (escalationSource === undefined || !TERMINAL_INPUT_STATUSES.has(escalationSource.status)) {
+        if (activeInput === undefined) {
           continue;
+        }
+        const activeIsPending = UNSETTLED_QUEUED_INPUT_STATUSES.has(activeInput.status);
+        let escalationSource: ChatInputView = activeInput;
+        if (summary.queuePaused && activeIsPending) {
+          escalationSource = scanResult.lastNonPendingInput ?? activeInput;
+        } else if (!TERMINAL_INPUT_STATUSES.has(escalationSource.status)) {
+          continue;
+        }
+
+        const pausedWithPendingFollowUp =
+          summary.queuePaused &&
+          (activeIsPending ||
+            scanResult.hasPendingAfterLastNonPending ||
+            (scanResult.maxPendingQueueOrder !== undefined &&
+              (escalationSource.queueOrder === undefined ||
+                scanResult.maxPendingQueueOrder > escalationSource.queueOrder)));
+
+        if (!pausedWithPendingFollowUp && escalationSource.status === 'succeeded') {
+          const effectivePermissionMode =
+            summary.settings?.permissionMode ??
+            (await this.#cliAuth.resolveEffectivePermissionMode({
+              mode: 'agent_session',
+              chatId: workerChatId,
+              roleId: summary.roleId,
+              orchestrationDepth: 1,
+              issuedAt: 0
+            }));
+          if (this.#closed) return;
+          if (effectivePermissionMode === 'plan') {
+            const autoSummary = await this.#extractFinalAssistantSummary(workerChatId, escalationSource);
+            if (this.#closed) return;
+            if (this.#dispatchLocks.has(latest.dispatchId)) {
+              state.rerun = true;
+              continue;
+            }
+            const nowIso = this.#nowIso();
+            const latestAgain = this.findByWorkerChatId(workerChatId);
+            if (latestAgain === undefined || latestAgain.status !== 'running') {
+              this.#detachWorkerWatcher(workerChatId);
+              return;
+            }
+            const events: readonly DispatchEventEntry[] = [
+              ...latestAgain.events,
+              {
+                kind: 'done',
+                at: nowIso,
+                summary: autoSummary,
+                completionMode: 'auto_readonly_turn',
+                ...(escalationSource.inputId === undefined ? {} : { inputId: escalationSource.inputId })
+              }
+            ];
+            const completedUpdate = this.#db
+              .prepare(
+                `UPDATE server_cli_dispatches
+                 SET status = 'done',
+                     summary = ?,
+                     pending_question_id = NULL,
+                     pending_question = NULL,
+                     escalation_reason = NULL,
+                     pending_wakeup = 1,
+                     last_event_kind = 'done',
+                     wakeup_seq = wakeup_seq + 1,
+                     wakeup_input_id = NULL,
+                     wakeup_batch_seq = NULL,
+                     events_json = ?,
+                     updated_at = ?
+                 WHERE dispatch_id = ? AND status = 'running'`
+              )
+              .run(autoSummary, JSON.stringify(events), nowIso, latestAgain.dispatchId);
+
+            this.#detachWorkerWatcher(workerChatId);
+            if (completedUpdate.changes > 0) {
+              this.#scheduleParentWakeup(latestAgain.parentChatId);
+              this.#uiEvents.publish({
+                type: 'chats.changed',
+                chatId: workerChatId,
+                reason: 'dispatch_done'
+              });
+              const completed = this.getDispatch(latestAgain.dispatchId);
+              if (completed !== undefined) {
+                await this.#emitDispatchEvent('done', completed);
+              }
+            }
+            return;
+          }
         }
 
         const escalationReason =
@@ -1638,9 +1892,11 @@ export class DispatchCoordinator {
               ? 'worker_turn_rejected'
               : escalationSource.status === 'interrupted' || escalationSource.status === 'withdrawn'
                 ? 'worker_turn_interrupted'
-                : summary.queuePaused && escalationSource.status === 'pending'
+                : summary.queuePaused && UNSETTLED_QUEUED_INPUT_STATUSES.has(escalationSource.status)
                   ? 'worker_turn_failed'
-                  : 'worker_exited_without_callback';
+                  : pausedWithPendingFollowUp
+                    ? 'worker_paused_with_pending_input'
+                    : 'worker_exited_without_callback';
 
         if (this.#dispatchLocks.has(latest.dispatchId)) {
           state.rerun = true;
@@ -1949,29 +2205,29 @@ export class DispatchCoordinator {
     items: readonly DispatchRecord[],
     runningCount: number
   ): string {
-    const blocks: string[] = [
-      `<sidera_dispatch_wakeup parent_chat_id="${parentChatId}" event_count="${items.length}" still_running="${runningCount}">`
-    ];
+    const openTag = `<sidera_dispatch_wakeup parent_chat_id="${escapeXmlAttr(parentChatId)}" event_count="${items.length}" still_running="${runningCount}">`;
+    const bodyBlocks: string[] = [];
     items.forEach((item, index) => {
       const idx = index + 1;
       const branchText = item.branch ?? 'detached';
       if (item.status === 'done') {
-        blocks.push(
-          `[${idx}] DONE · ${item.dispatchId} — ${item.title} (branch: ${branchText})`,
-          `    Summary: ${item.summary ?? '(no summary)'}`,
+        const tag = isAutoReadonlyCompletion(item) ? '[DONE · auto_readonly_turn]' : 'DONE';
+        bodyBlocks.push(
+          `[${idx}] ${tag} · ${item.dispatchId} — ${item.title} (branch: ${branchText})`,
+          `    Summary: ${formatIndentedValue(item.summary ?? '(no summary)')}`,
           ...(item.reportPath ? [`    Report: ${item.reportPath}`] : []),
           `    Worktree: ${item.worktreePath}`,
           `    Inspect: "$SIDERA_CLI" dispatch read ${item.dispatchId} --json`
         );
       } else if (item.status === 'waiting_answer') {
         const qId = item.pendingQuestionId ?? 'q_unknown';
-        blocks.push(
+        bodyBlocks.push(
           `[${idx}] WAITING_ANSWER · ${item.dispatchId} (questionId: ${qId}) — ${item.title} (branch: ${branchText})`,
-          `    Question: ${item.pendingQuestion ?? ''}`,
+          `    Question: ${formatIndentedValue(item.pendingQuestion ?? '')}`,
           `    Reply: "$SIDERA_CLI" dispatch reply --id ${qId} --body "<your answer>" --json`
         );
       } else {
-        blocks.push(
+        bodyBlocks.push(
           `[${idx}] ESCALATED · ${item.dispatchId} — ${item.title} (branch: ${branchText})`,
           `    Escalation: ${item.escalationReason ?? 'worker_exited_without_callback'}`,
           `    Worktree: ${item.worktreePath}`,
@@ -1979,9 +2235,11 @@ export class DispatchCoordinator {
           `    Resume: "$SIDERA_CLI" dispatch send ${item.dispatchId} --body "<next instruction>" --json`
         );
       }
-      if (index < items.length - 1) blocks.push('');
+      if (index < items.length - 1) bodyBlocks.push('');
     });
-    blocks.push('</sidera_dispatch_wakeup>');
-    return blocks.join('\n');
+    const body = escapeWakeupEnvelopeBody(bodyBlocks.join('\n'));
+    return body === ''
+      ? `${openTag}\n</sidera_dispatch_wakeup>`
+      : `${openTag}\n${body}\n</sidera_dispatch_wakeup>`;
   }
 }

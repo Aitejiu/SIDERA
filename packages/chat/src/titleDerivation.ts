@@ -12,6 +12,10 @@ const LEADING_SKILL = /^\s*\[Skill:\s*[^\]]+\]\s*/i;
 const LEADING_MENTION = /^@[^\s]+\s*/;
 const LEADING_SHARE_BLOCK =
   /^\s*<sidera_conversation_share\b([^>]*)>[\s\S]*?<\/sidera_conversation_share>(?:\s*\n?([\s\S]*))?$/i;
+const LEADING_WAKEUP_BLOCK =
+  /^\s*<sidera_dispatch_wakeup\b[^>]*>([\s\S]*?)<\/sidera_dispatch_wakeup\s*>(?:\s*\n?([\s\S]*))?$/i;
+const WAKEUP_ITEM_TITLE_PATTERN =
+  /^\s*\[\d+\]\s+(?:\[DONE\s*·\s*auto_readonly_turn\]|DONE(?:\s*·\s*auto_readonly_turn)?|WAITING_ANSWER|ASK|ESCALATED)\s*·\s*dsp_\S+(?:\s*\([^)]*\))?\s*(?:—|--|-)\s*(.+?)(?:\s*\(branch:\s*[^)]*\))?\s*$/i;
 const LEADING_LEGACY_SHARE_HEADER = /^\[SIDERA Shared Conversation:\s*([^\]]+)\]\s*$/;
 const LEGACY_SHARE_SOURCE_LINE = /^-\s*Source:\s*(.+?)\s*\([^)]+\)\s*$/i;
 const LEGACY_SHARE_ID_LINE = /^-\s*Share ID:\s*\S+/i;
@@ -79,6 +83,31 @@ function parseLegacyShareBlock(
     break;
   }
   return { sourceTitle, restLines: lines.slice(idx) };
+}
+
+function extractFirstWakeupTitle(body: string): string {
+  for (const rawLine of body.split(/\r?\n/)) {
+    const match = WAKEUP_ITEM_TITLE_PATTERN.exec(rawLine);
+    const title = match?.[1]?.trim();
+    if (title !== undefined && title !== '') return title;
+  }
+  return '';
+}
+
+function parseLeadingWakeupEnvelope(
+  rawText: string
+): { readonly firstTitle: string; readonly trailingNote: string } | null {
+  let withoutSkill = rawText;
+  while (LEADING_SKILL.test(withoutSkill)) {
+    withoutSkill = withoutSkill.replace(LEADING_SKILL, '');
+  }
+  if (!withoutSkill.trimStart().startsWith('<')) return null;
+  const match = LEADING_WAKEUP_BLOCK.exec(withoutSkill);
+  if (match === null) return null;
+  return {
+    firstTitle: extractFirstWakeupTitle(match[1] ?? ''),
+    trailingNote: (match[2] ?? '').trim()
+  };
 }
 
 function parseLeadingShareEnvelope(
@@ -252,8 +281,14 @@ export function deriveAutoChatTitle(
   projectRefs: readonly { readonly relativePath: string }[] = [],
   attachments: readonly { readonly filename: string }[] = []
 ): string {
-  const leadingShare = parseLeadingShareEnvelope(rawText);
-  const textToDerive = leadingShare !== null ? leadingShare.trailingNote : rawText;
+  const leadingWakeup = parseLeadingWakeupEnvelope(rawText);
+  const leadingShare = leadingWakeup !== null ? null : parseLeadingShareEnvelope(rawText);
+  const textToDerive =
+    leadingWakeup !== null
+      ? leadingWakeup.trailingNote
+      : leadingShare !== null
+        ? leadingShare.trailingNote
+        : rawText;
   const bodyLines: string[] = [];
   const quoteLines: string[] = [];
   let started = false;
@@ -276,6 +311,10 @@ export function deriveAutoChatTitle(
   const backticked = extractBacktickedSubjects(normalizedBody);
   const body = stripSpokenPrefixes(stripTodoInlineMarkdown(normalizedBody));
   if (body !== '') return truncateTitle(body, backticked, 36);
+  if (leadingWakeup !== null) {
+    const cleanTitle = leadingWakeup.firstTitle.replace(/\s+/g, ' ').trim();
+    return cleanTitle !== '' ? truncateTitle(`子任务回调：${cleanTitle}`, [], 36) : '子任务回调';
+  }
   if (leadingShare !== null) {
     const cleanSource = leadingShare.sourceTitle.replace(/\s+/g, ' ').trim();
     return cleanSource !== '' ? truncateTitle(`分享：${cleanSource}`, [], 36) : '对话分享';
@@ -307,6 +346,8 @@ const HANDOFF_BLOCK_PATTERN =
   /<sidera_conversation_handoff>[\s\S]*?<\/sidera_conversation_handoff>/gi;
 const SHARE_BLOCK_PATTERN =
   /<sidera_conversation_share\b([^>]*)>[\s\S]*?<\/sidera_conversation_share>/gi;
+const WAKEUP_BLOCK_PATTERN =
+  /<sidera_dispatch_wakeup\b[^>]*>[\s\S]*?<\/sidera_dispatch_wakeup\s*>/gi;
 const DISPATCH_PREAMBLE_SPLIT = /\n---\n## Task Specification\s*\n+/i;
 const FENCED_CODE_BLOCK = /```[^\n]*\n[\s\S]*?```/g;
 const TITLE_LABEL_PREFIX =
@@ -380,7 +421,7 @@ function limitSectionText(text: string, budget: number): string {
 }
 
 function stripSyntheticContextNoise(raw: string): string {
-  let cleaned = raw.replace(HANDOFF_BLOCK_PATTERN, '');
+  let cleaned = raw.replace(HANDOFF_BLOCK_PATTERN, '').replace(WAKEUP_BLOCK_PATTERN, '');
   cleaned = cleaned.replace(SHARE_BLOCK_PATTERN, (_full, attrsRaw: string) => {
     const title = extractShareTitleFromAttrs(attrsRaw);
     return title !== '' ? `[分享对话：${title}]` : '[分享对话]';

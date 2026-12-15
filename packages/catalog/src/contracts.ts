@@ -73,6 +73,7 @@ export interface RoleSummary {
   readonly thinking?: ThinkingSelection;
   readonly permissionMode?: ExecutionPermissionMode;
   readonly avatar?: string;
+  readonly studioAuthority?: boolean;
   readonly resources: readonly ResourceRef[];
   readonly missing: readonly string[];
   readonly runnable: boolean;
@@ -89,6 +90,7 @@ export interface RoleDraft {
   readonly permissionMode?: ExecutionPermissionMode | null;
   /** Emoji, palette token or short label; null clears it. */
   readonly avatar?: string | null;
+  readonly studioAuthority?: boolean;
   readonly resources?: readonly ResourceRef[];
 }
 
@@ -308,6 +310,7 @@ export interface CatalogService {
   createRole(draft: RoleDraft): Promise<RoleSummary>;
   updateRole(roleId: Uuid, expectedRevision: number, draft: RoleDraft): Promise<RoleSummary>;
   archiveRole(roleId: Uuid, expectedRevision: number): Promise<RoleSummary>;
+  unarchiveRole?(roleId: Uuid, expectedRevision: number): Promise<RoleSummary>;
 
   listRuntimeConfigs(options?: {
     readonly includeArchived?: boolean;

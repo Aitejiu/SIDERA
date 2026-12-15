@@ -29,6 +29,7 @@ export interface CliCommandSpec {
   readonly mutating: boolean;
   readonly planAllowed: boolean;
   readonly ownerOnly?: boolean;
+  readonly studioAuthorityRequired?: boolean;
   readonly flags: readonly CliFlagSpec[];
 }
 
@@ -58,6 +59,7 @@ export const GLOBAL_FLAGS: readonly CliFlagSpec[] = [
 ];
 
 const PERMISSION_MODES = ['full-access', 'auto', 'accept-edits', 'plan', 'inherit'] as const;
+const ROLE_PRESET_IDS = ['manager', 'coder', 'designer', 'reviewer', 'qa', 'assistant'] as const;
 
 export const CLI_COMMAND_SPECS: readonly CliCommandSpec[] = [
   {
@@ -782,18 +784,28 @@ export const CLI_COMMAND_SPECS: readonly CliCommandSpec[] = [
     command: 'studio role create',
     aliases: ['studio roles create'],
     summary: 'Create a role (auto-matching or provisioning a RuntimeConfig when --runtime specifies a brand name).',
-    usage: 'sidera studio role create --name <name> [--runtime <kindOrRuntimeConfigId>] [--model <provider/model>] [--thinking <level>] [--permission <mode>] [--description <text>] [--prompt <text> | --prompt-file <path>] [--json]',
+    usage: 'sidera studio role create [--name <name>] [--preset <manager|coder|designer|reviewer|qa|assistant>] [--runtime <kindOrRuntimeConfigId>] [--model <provider/model>] [--thinking <level>] [--permission <mode>] [--avatar <pixel:key|emoji:...>] [--studio-authority <true|false>] [--description <text>] [--prompt <text> | --prompt-file <path>] [--json]',
     positionals: [],
-    examples: ['sidera studio role create --name Reviewer --runtime codex --model openai/gpt-5 --permission plan --json'],
-    safetyNotes: ['Denied in plan mode.'],
+    examples: [
+      'sidera studio role create --name Reviewer --runtime codex --model openai/gpt-5 --permission plan --json',
+      'sidera studio role create --preset manager --runtime codex --studio-authority true --json'
+    ],
+    safetyNotes: [
+      'Denied in plan mode.',
+      'In agent_session, requires orchestrationDepth < 1 and an unarchived caller role with studioAuthority.'
+    ],
     mutating: true,
     planAllowed: false,
+    studioAuthorityRequired: true,
     flags: [
-      { name: '--name', type: 'string', valueHint: '<name>', required: true, description: 'Role display name.' },
+      { name: '--name', type: 'string', valueHint: '<name>', description: 'Role display name (required unless --preset is passed).' },
+      { name: '--preset', type: 'string', valueHint: '<preset>', enumValues: ROLE_PRESET_IDS, description: 'Built-in role preset to prefill defaults (manager|coder|designer|reviewer|qa|assistant).' },
       { name: '--runtime', type: 'string', valueHint: '<kind|runtimeConfigId>', description: 'Runtime kind (e.g. codex) or RuntimeConfig UUID.' },
       { name: '--model', type: 'string', valueHint: '<provider/model>', description: 'Default model.' },
       { name: '--thinking', type: 'string', valueHint: '<level>', description: 'Default thinking variant.' },
       { name: '--permission', aliases: ['--permission-mode'], type: 'string', valueHint: '<mode>', enumValues: PERMISSION_MODES, description: 'Default permission mode.' },
+      { name: '--avatar', type: 'string', valueHint: '<pixel:key|emoji:...>', description: 'Role avatar identifier (e.g. pixel:coder or emoji:⚡:blue).' },
+      { name: '--studio-authority', type: 'boolean', valueHint: '<true|false>', description: 'Allow this role to manage Studio roles, skills, and MCP resources in top-level agent sessions.' },
       { name: '--description', type: 'string', valueHint: '<text>', description: 'Role description.' },
       { name: '--prompt', aliases: ['--instructions'], type: 'string', valueHint: '<text>', description: 'System instructions.' },
       { name: '--prompt-file', type: 'string', valueHint: '<path>', description: 'Read instructions from UTF-8 file.' }
@@ -803,21 +815,64 @@ export const CLI_COMMAND_SPECS: readonly CliCommandSpec[] = [
     command: 'studio role update',
     aliases: ['studio roles update'],
     summary: 'Update a role by UUID, unique name, or "current".',
-    usage: 'sidera studio role update <id|name|current> [--name <name>] [--description <text>] [--prompt <text> | --prompt-file <path>] [--model <provider/model>] [--thinking <level>] [--permission <mode>] [--runtime-config-id <uuid|null>] [--expected-revision <n>] [--json]',
+    usage: 'sidera studio role update <id|name|current> [--name <name>] [--preset <manager|coder|designer|reviewer|qa|assistant>] [--description <text>] [--prompt <text> | --prompt-file <path>] [--model <provider/model>] [--thinking <level>] [--permission <mode>] [--avatar <pixel:key|emoji:...|null>] [--studio-authority <true|false>] [--runtime-config-id <uuid|null>] [--expected-revision <n>] [--json]',
     positionals: [{ name: 'role', required: true, description: 'Role UUID, unique name, or "current".' }],
     examples: ['sidera studio role update Reviewer --description "Strict auditor" --json'],
-    safetyNotes: ['Auto-reads current revision unless --expected-revision is supplied.'],
+    safetyNotes: [
+      'Auto-reads current revision unless --expected-revision is supplied.',
+      'In agent_session, requires orchestrationDepth < 1 and an unarchived caller role with studioAuthority.'
+    ],
     mutating: true,
     planAllowed: false,
+    studioAuthorityRequired: true,
     flags: [
       { name: '--name', type: 'string', valueHint: '<name>', description: 'Updated role name.' },
+      { name: '--preset', type: 'string', valueHint: '<preset>', enumValues: ROLE_PRESET_IDS, description: 'Apply built-in role preset defaults to unspecified fields.' },
       { name: '--description', type: 'string', valueHint: '<text>', description: 'Updated description.' },
       { name: '--prompt', aliases: ['--instructions'], type: 'string', valueHint: '<text>', description: 'Updated instructions.' },
       { name: '--prompt-file', type: 'string', valueHint: '<path>', description: 'Read instructions from UTF-8 file.' },
       { name: '--model', type: 'string', valueHint: '<provider/model>', description: 'Updated model or "null".' },
       { name: '--thinking', type: 'string', valueHint: '<level>', description: 'Updated thinking variant or "null".' },
       { name: '--permission', aliases: ['--permission-mode'], type: 'string', valueHint: '<mode>', description: 'Updated permissionMode or "null".' },
+      { name: '--avatar', type: 'string', valueHint: '<pixel:key|emoji:...|null>', description: 'Updated avatar identifier or "null" to clear.' },
+      { name: '--studio-authority', type: 'boolean', valueHint: '<true|false>', description: 'Enable or disable Manager full Studio authority.' },
       { name: '--runtime-config-id', type: 'string', valueHint: '<uuid|null>', description: 'RuntimeConfig UUID or "null".' },
+      { name: '--expected-revision', type: 'number', valueHint: '<n>', description: 'Optional CAS revision.' }
+    ]
+  },
+  {
+    command: 'studio role archive',
+    aliases: ['studio roles archive'],
+    summary: 'Archive a role by UUID, unique name, or "current".',
+    usage: 'sidera studio role archive <id|name|current> [--expected-revision <n>] [--json]',
+    positionals: [{ name: 'role', required: true, description: 'Role UUID, unique name, or "current".' }],
+    examples: ['sidera studio role archive LegacyReviewer --json'],
+    safetyNotes: [
+      'Denied in plan mode.',
+      'In agent_session, requires orchestrationDepth < 1 and an unarchived caller role with studioAuthority.'
+    ],
+    mutating: true,
+    planAllowed: false,
+    studioAuthorityRequired: true,
+    flags: [
+      { name: '--expected-revision', type: 'number', valueHint: '<n>', description: 'Optional CAS revision.' }
+    ]
+  },
+  {
+    command: 'studio role unarchive',
+    aliases: ['studio roles unarchive'],
+    summary: 'Restore an archived role by UUID, unique name, or "current".',
+    usage: 'sidera studio role unarchive <id|name|current> [--expected-revision <n>] [--json]',
+    positionals: [{ name: 'role', required: true, description: 'Role UUID, unique name, or "current".' }],
+    examples: ['sidera studio role unarchive LegacyReviewer --json'],
+    safetyNotes: [
+      'Denied in plan mode.',
+      'In agent_session, requires orchestrationDepth < 1 and an unarchived caller role with studioAuthority.'
+    ],
+    mutating: true,
+    planAllowed: false,
+    studioAuthorityRequired: true,
+    flags: [
       { name: '--expected-revision', type: 'number', valueHint: '<n>', description: 'Optional CAS revision.' }
     ]
   },
@@ -828,9 +883,13 @@ export const CLI_COMMAND_SPECS: readonly CliCommandSpec[] = [
     usage: 'sidera studio role set-runtime-config <id|name|current> --runtime-config-id <uuid|null> --expected-revision <n> [--json]',
     positionals: [{ name: 'role', required: true, description: 'Role UUID, unique name, or "current".' }],
     examples: ['sidera studio role set-runtime-config current --runtime-config-id <uuid> --expected-revision 1'],
-    safetyNotes: ['Denied in plan mode.'],
+    safetyNotes: [
+      'Denied in plan mode.',
+      'In agent_session, requires orchestrationDepth < 1 and an unarchived caller role with studioAuthority.'
+    ],
     mutating: true,
     planAllowed: false,
+    studioAuthorityRequired: true,
     flags: [
       { name: '--runtime-config-id', type: 'string', valueHint: '<uuid|null>', required: true, description: 'RuntimeConfig UUID or "null".' },
       { name: '--expected-revision', type: 'number', valueHint: '<n>', required: true, description: 'Expected role revision.' }
@@ -854,9 +913,13 @@ export const CLI_COMMAND_SPECS: readonly CliCommandSpec[] = [
     usage: 'sidera studio skill create --name <displayName> [--slug <kebab-slug>] [--description <desc>] (--body <markdown> | --body-file <path>) [--mount <roleId|name|current>] [--json]',
     positionals: [],
     examples: ['sidera studio skill create --name "Code Checks" --slug code-checks --body "Always check types." --mount current --json'],
-    safetyNotes: ['Denied in plan mode.'],
+    safetyNotes: [
+      'Denied in plan mode.',
+      'In agent_session, requires orchestrationDepth < 1 and an unarchived caller role with studioAuthority.'
+    ],
     mutating: true,
     planAllowed: false,
+    studioAuthorityRequired: true,
     flags: [
       { name: '--name', type: 'string', valueHint: '<displayName>', required: true, description: 'Skill display name.' },
       { name: '--slug', type: 'string', valueHint: '<kebab-slug>', description: 'Kebab-case SKILL.md slug.' },
@@ -873,12 +936,48 @@ export const CLI_COMMAND_SPECS: readonly CliCommandSpec[] = [
     usage: 'sidera studio skill import-dir <absDir> [--mount <roleId|name|current>] [--json]',
     positionals: [{ name: 'absDir', required: false, description: 'Absolute directory path containing SKILL.md.' }],
     examples: ['sidera studio skill import-dir /path/to/skill-dir --mount current --json'],
-    safetyNotes: ['Validates safe non-escaping directory tree before packaging.'],
+    safetyNotes: [
+      'Validates safe non-escaping directory tree before packaging.',
+      'In agent_session, requires orchestrationDepth < 1 and an unarchived caller role with studioAuthority.'
+    ],
     mutating: true,
     planAllowed: false,
+    studioAuthorityRequired: true,
     flags: [
       { name: '--dir', type: 'string', valueHint: '<absDir>', description: 'Directory compatibility flag.' },
       { name: '--mount', aliases: ['--role'], type: 'string', valueHint: '<role>', description: 'Role UUID, name, or "current".' }
+    ]
+  },
+  {
+    command: 'studio skill discover-host',
+    aliases: ['studio skills discover-host'],
+    summary: 'Discover importable skills from configured host CLI skill directories (read-only, no host paths exposed).',
+    usage: 'sidera studio skill discover-host [--json]',
+    positionals: [],
+    examples: ['sidera studio skill discover-host --json'],
+    safetyNotes: ['Read-only; returns server-issued keys without absolute host paths.'],
+    mutating: false,
+    planAllowed: true,
+    flags: []
+  },
+  {
+    command: 'studio skill import-host',
+    aliases: ['studio skills import-host'],
+    summary: 'Import host-discovered skills by server-issued keys into catalog and optionally mount onto a role.',
+    usage: 'sidera studio skill import-host --keys <k1,k2> [--mount <roleId|name|current>] [--sync-mounted-roles <true|false>] [--json]',
+    positionals: [],
+    examples: ['sidera studio skill import-host --keys key_a,key_b --mount Coder --json'],
+    safetyNotes: [
+      'Accepts only keys returned by studio skill discover-host.',
+      'In agent_session, requires orchestrationDepth < 1 and an unarchived caller role with studioAuthority.'
+    ],
+    mutating: true,
+    planAllowed: false,
+    studioAuthorityRequired: true,
+    flags: [
+      { name: '--keys', type: 'string', valueHint: '<k1,k2>', required: true, description: 'Comma-separated host skill keys from discover-host.' },
+      { name: '--mount', aliases: ['--role'], type: 'string', valueHint: '<role>', description: 'Optional role UUID, name, or "current" to mount imported skills onto.' },
+      { name: '--sync-mounted-roles', type: 'boolean', valueHint: '<true|false>', description: 'Sync updated skill revisions to already-mounted roles (default true).' }
     ]
   },
   {
@@ -887,9 +986,29 @@ export const CLI_COMMAND_SPECS: readonly CliCommandSpec[] = [
     usage: 'sidera studio skill mount <skillId|slug|name> --role <roleId|name|current> [--json]',
     positionals: [{ name: 'skill', required: true, description: 'Skill UUID, slug, or unique name.' }],
     examples: ['sidera studio skill mount code-checks --role current --json'],
-    safetyNotes: ['Returns 409 candidates on ambiguous resource or role names.'],
+    safetyNotes: [
+      'Returns 409 candidates on ambiguous resource or role names.',
+      'In agent_session, requires orchestrationDepth < 1 and an unarchived caller role with studioAuthority.'
+    ],
     mutating: true,
     planAllowed: false,
+    studioAuthorityRequired: true,
+    flags: [{ name: '--role', type: 'string', valueHint: '<roleId|name|current>', required: true, description: 'Target role.' }]
+  },
+  {
+    command: 'studio skill unmount',
+    aliases: ['studio skills unmount'],
+    summary: 'Unmount a skill resource from a role.',
+    usage: 'sidera studio skill unmount <skillId|slug|name> --role <roleId|name|current> [--json]',
+    positionals: [{ name: 'skill', required: true, description: 'Skill UUID, slug, or unique name.' }],
+    examples: ['sidera studio skill unmount code-checks --role Coder --json'],
+    safetyNotes: [
+      'Idempotent when the skill is not currently mounted on the role.',
+      'In agent_session, requires orchestrationDepth < 1 and an unarchived caller role with studioAuthority.'
+    ],
+    mutating: true,
+    planAllowed: false,
+    studioAuthorityRequired: true,
     flags: [{ name: '--role', type: 'string', valueHint: '<roleId|name|current>', required: true, description: 'Target role.' }]
   },
   {
@@ -947,9 +1066,13 @@ export const CLI_COMMAND_SPECS: readonly CliCommandSpec[] = [
     usage: 'sidera studio memory mount <memoryId|name> --role <roleId|name|current> [--json]',
     positionals: [{ name: 'memory', required: true, description: 'Memory resource UUID or unique name.' }],
     examples: ['sidera studio memory mount ProjectFacts --role current --json'],
-    safetyNotes: ['Denied in plan mode.'],
+    safetyNotes: [
+      'Denied in plan mode.',
+      'In agent_session, requires orchestrationDepth < 1 and an unarchived caller role with studioAuthority.'
+    ],
     mutating: true,
     planAllowed: false,
+    studioAuthorityRequired: true,
     flags: [{ name: '--role', type: 'string', valueHint: '<roleId|name|current>', required: true, description: 'Target role.' }]
   },
   {
@@ -969,9 +1092,13 @@ export const CLI_COMMAND_SPECS: readonly CliCommandSpec[] = [
     usage: 'sidera studio mcp probe <mcpId|name> [--timeout <ms>] [--json]',
     positionals: [{ name: 'mcp', required: false, description: 'MCP UUID or unique name.' }],
     examples: ['sidera studio mcp probe github-mcp --json'],
-    safetyNotes: ['Denied in plan mode.'],
+    safetyNotes: [
+      'Denied in plan mode.',
+      'In agent_session, requires orchestrationDepth < 1 and an unarchived caller role with studioAuthority.'
+    ],
     mutating: true,
     planAllowed: false,
+    studioAuthorityRequired: true,
     flags: [
       { name: '--mcp-id', type: 'string', valueHint: '<uuid>', description: 'MCP resource UUID compatibility flag.' },
       { name: '--timeout', type: 'number', valueHint: '<ms>', description: 'Probe timeout in ms (500..30000).' }
@@ -983,9 +1110,28 @@ export const CLI_COMMAND_SPECS: readonly CliCommandSpec[] = [
     usage: 'sidera studio mcp mount <mcpId|name> --role <roleId|name|current> [--json]',
     positionals: [{ name: 'mcp', required: true, description: 'MCP UUID or unique name.' }],
     examples: ['sidera studio mcp mount github-mcp --role current --json'],
-    safetyNotes: ['Denied in plan mode.'],
+    safetyNotes: [
+      'Denied in plan mode.',
+      'In agent_session, requires orchestrationDepth < 1 and an unarchived caller role with studioAuthority.'
+    ],
     mutating: true,
     planAllowed: false,
+    studioAuthorityRequired: true,
+    flags: [{ name: '--role', type: 'string', valueHint: '<roleId|name|current>', required: true, description: 'Target role.' }]
+  },
+  {
+    command: 'studio mcp unmount',
+    summary: 'Unmount an MCP resource from a role.',
+    usage: 'sidera studio mcp unmount <mcpId|name> --role <roleId|name|current> [--json]',
+    positionals: [{ name: 'mcp', required: true, description: 'MCP UUID or unique name.' }],
+    examples: ['sidera studio mcp unmount github-mcp --role Coder --json'],
+    safetyNotes: [
+      'Denied in plan mode. Idempotent when not currently mounted.',
+      'In agent_session, requires orchestrationDepth < 1 and an unarchived caller role with studioAuthority.'
+    ],
+    mutating: true,
+    planAllowed: false,
+    studioAuthorityRequired: true,
     flags: [{ name: '--role', type: 'string', valueHint: '<roleId|name|current>', required: true, description: 'Target role.' }]
   },
   {
@@ -1742,6 +1888,7 @@ export function buildAgentContextPayload(input: {
     readonly permissionMode?: string;
     readonly dispatchId?: string | null;
     readonly orchestrationDepth: number;
+    readonly studioAuthority?: boolean;
   };
   readonly baseUrl: string;
 }): Record<string, unknown> {
@@ -1761,7 +1908,17 @@ export function buildAgentContextPayload(input: {
     },
     commands: CLI_COMMAND_SPECS.filter((spec) => spec.command !== 'serve').map((spec) => {
       const ownerOnly = spec.ownerOnly === true;
-      const allowed = ownerOnly && !isLocalOwner ? false : isPlan ? spec.planAllowed : true;
+      const studioAuthorityRequired = spec.studioAuthorityRequired === true;
+      const hasStudioAuthority =
+        isLocalOwner || (input.caller.studioAuthority === true && input.caller.orchestrationDepth < 1);
+      const allowed =
+        ownerOnly && !isLocalOwner
+          ? false
+          : isPlan
+            ? spec.planAllowed
+            : studioAuthorityRequired
+              ? hasStudioAuthority
+              : true;
       return {
         path: spec.command,
         command: spec.command,
@@ -1781,6 +1938,7 @@ export function buildAgentContextPayload(input: {
         mutating: spec.mutating,
         planAllowed: spec.planAllowed,
         ownerOnly,
+        ...(studioAuthorityRequired ? { studioAuthorityRequired: true } : {}),
         allowed
       };
     }),

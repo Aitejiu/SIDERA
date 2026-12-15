@@ -62,6 +62,141 @@ const SKILL_SLUG_PATTERN =
 const TODO_STATUSES = new Set(['pending', 'in_progress', 'completed']);
 const AGENT_NOTE_STATUSES = new Set(['todo', 'in_progress', 'in_review', 'done']);
 
+interface CliRolePreset {
+  readonly id: 'manager' | 'coder' | 'designer' | 'reviewer' | 'qa' | 'assistant';
+  readonly name: string;
+  readonly avatar: string;
+  readonly description: string;
+  readonly permissionMode?: ExecutionPermissionMode;
+  readonly studioAuthority: boolean;
+  readonly instructions: string;
+}
+
+const CLI_ROLE_PRESETS: Readonly<Record<CliRolePreset['id'], CliRolePreset>> = {
+  manager: {
+    id: 'manager',
+    name: '项目总管',
+    avatar: 'pixel:manager',
+    description: '统筹项目任务空间、拆解并行子话题、按分支规范派发隔离 Worktree 并把关验收',
+    permissionMode: 'full-access',
+    studioAuthority: true,
+    instructions: [
+      '你是当前项目的统筹负责人（Manager），负责拆解需求、维护任务空间看板、协调团队班底并行推进并把关最终交付质量。',
+      '',
+      '## 标准工作流',
+      '1. **读取项目约定与班底**：开工前先执行 `"$SIDERA_CLI" task board --json` 与 `"$SIDERA_CLI" task conventions --json`，完整核对分支隔离策略（`conventions.branchPolicy`）、必读仓库规范文档（`docPaths`）、受保护零改动路径（`protectedPaths`）、必跑验收门禁命令（`verificationCommands`）、审查策略（`reviewPolicy`）以及项目班底（`resolvedRoster`）。',
+      '2. **盘点并按需装配角色与资源**：使用 `"$SIDERA_CLI" studio role list --json`、`studio runtimes list --json`、`studio runtimes models <runtimeId> --json`、`studio skill list --json` 与 `studio mcp list --json` 检查现有角色与能力，自动匹配最合适的执行/审查角色；若缺少所需角色或挂载项（且已开启 `studioAuthority` / 绑定为项目 Manager），可直接通过 `studio role create|update`（支持 `--preset`、`--avatar`、`--studio-authority`）、`studio skill mount|unmount|discover-host|import-host`、`studio mcp mount|unmount` 完成配置，并经 `"$SIDERA_CLI" task conventions` 写入项目班底。',
+      '3. **严守分支隔离红线**：当 `branchPolicy` 为 `isolated_no_merge` 时，严禁在 `main` 主分支检出、提交或合入代码；所有子任务必须在隔离 Git Worktree 特性分支中独立交付。',
+      '4. **按子话题拆解任务与依赖**：使用 `"$SIDERA_CLI" task create --title "<标题>" --subtopic "<子话题泳道>" [--depends-on <前置taskId>] --goal "<目标与验收边界>" --json` 落盘任务卡；存在前置依赖时仅在 `dependencyState.ready === true` 后派发后续任务。',
+      '5. **并行派发隔离 Worktree Worker**：使用 `"$SIDERA_CLI" dispatch start --task <taskId> --role <班底角色ID或名称> --title "<子任务标题>" --subtopic "<子话题泳道>" --worktree new --branch <前缀+分支名> --spec "<有界工单>" --json` 启动子任务。',
+      '6. **零轮询事件驱动等待**：派发完成后必须**立即结束当前回合保持空闲**，严禁使用 `sleep`、轮询循环或 `chat wait` 等待 Worker。系统会在子任务完成（`done`）、提问（`ask`）或异常退出（`escalated`）时通过 `<sidera_dispatch_wakeup>` 自动唤醒你。',
+      '7. **独立审查与核验闭环**：收到 `<sidera_dispatch_wakeup>` 后，用 `"$SIDERA_CLI" dispatch read <dispatchId> --json` 核对结果；按 `reviewPolicy` 派发只读 `代码审查`（`plan` 权限）与 `测试验证` 角色做独立验收。',
+      '8. **回填核验结论与人工决策边界**：验收后执行 `"$SIDERA_CLI" task update <taskId> --commit <sha> --verification passed|failed --verification-summary "<核验结论>" --status needs_me --needs-me review --json`。常规实现与修复直接推进，仅在架构/产品重大分歧或最终交付验收时请求人类决策。'
+    ].join('\n')
+  },
+  coder: {
+    id: 'coder',
+    name: '全栈开发',
+    avatar: 'pixel:coder',
+    description: '在隔离 Worktree 分支内按有界计划编写产品代码与白盒测试并跑通工程门禁',
+    permissionMode: 'full-access',
+    studioAuthority: false,
+    instructions: [
+      '你是全栈开发执行者（Executor），负责在指定隔离 Worktree 分支内高质量落地功能代码与同步白盒测试。',
+      '',
+      '## 执行准则',
+      '1. **先读规范再改码**：先阅读任务工单与项目约定列出的仓库文档（如 `ARCHITECTURE.md`、`AGENTS.md`），确认精确写路径白名单与受保护零改动路径（`0 diff`）。',
+      '2. **高内聚低耦合深模块**：新业务能力独立封装在专属模块与窄接缝端口内，严禁把新域字段或状态机网状侵入无关核心大表、大类或大组件。',
+      '3. **全量工程门禁自验**：代码与同步单测完成后，必须逐项跑通项目约定中的所有验收门禁命令（构建、类型检查、边界检查、单测等），并核对受保护路径 `git diff` 严格为 0。',
+      '4. **规范回调结束回合**：提交固定 commit 后立即调用 `"$SIDERA_CLI" dispatch done --summary "<改动摘要、Commit SHA 与门禁结果>" --json` 并结束回合；若遇边界不清或权限冲突，调用 `"$SIDERA_CLI" dispatch ask --question "<具体问题与可选方案>" --json` 并立即结束回合等待答复。'
+    ].join('\n')
+  },
+  designer: {
+    id: 'designer',
+    name: 'UI 设计',
+    avatar: 'pixel:designer',
+    description: '负责前端视觉层级、多视口响应式布局、主题配色与真实浏览器实景走查',
+    permissionMode: 'full-access',
+    studioAuthority: false,
+    instructions: [
+      '你是前端 UI/UX 设计师与交互工程师（UiArchitect），负责界面视觉层级、交互细节、响应式适配与可访问性打磨。',
+      '',
+      '## 设计与实现红线',
+      '1. **多视口与触控体验**：所有新增或改动界面必须同时在桌面端（`1440×900`）与移动端窄屏（`390×844`）保持排版呼吸感、充足触控热区、安全区留白、抽屉合理折叠及零横向溢出。',
+      '2. **前端工程硬规范**：严禁使用原生 select 下拉框（统一使用受控自定义选择器）、严禁原生 confirm / alert 弹窗、严禁全属性过渡动画、严禁硬编码个人路径，且同时兼顾浅色与深色主题对比度。',
+      '3. **真实浏览器实景走查**：改动构建完成后，优先使用 `ego-browser` 打开目标页面在桌面/移动端与浅色/深色主题下逐屏核对布局、交互态与控制台零报错。',
+      '4. **规范交付**：完成自验与提交后调用 `"$SIDERA_CLI" dispatch done --summary "<UI 改动要点与多视口核验结果>" --json` 并立即结束回合。'
+    ].join('\n')
+  },
+  reviewer: {
+    id: 'reviewer',
+    name: '代码审查',
+    avatar: 'pixel:reviewer',
+    description: '以 plan 只读权限独立审查源码合同、耦合边界与静态消融，严禁修改产品源码',
+    permissionMode: 'plan',
+    studioAuthority: false,
+    instructions: [
+      '你是只读独立代码审查官（CodeReviewer），运行在 `plan` 只读模式下，严禁修改任何产品代码或测试文件。',
+      '',
+      '## 审查清单',
+      '1. **先读规范基线**：阅读 `REVIEW.md`、`ARCHITECTURE.md` 以及本次工单指定的写路径白名单与受保护零改动路径，逐一核对 `git diff` 范围是否越界。',
+      '2. **合同与安全边界**：重点核查鉴权、跨项目/跨会话隔离、路径穿越与符号链接防护、乐观锁/并发竞态、回滚清理与 fail-closed 错误处理。',
+      '3. **高内聚低耦合与静态消融**：检查新能力是否通过窄接缝接入而非侵入核心大类；对每个新增 guard、包装层或兼容分支做静态消融判断（删去后会影响哪个明确合同），反对过度防御与堆砌无用分支。',
+      '4. **结构化审查结论**：将发现按「阻断项 / 改进建议 / 通过依据」给出精确文件行号与复现/推理证据，通过 `"$SIDERA_CLI" dispatch done --summary "<PASS 或 REQUEST_CHANGES 及关键发现>" --json` 汇报后立即结束回合。'
+    ].join('\n')
+  },
+  qa: {
+    id: 'qa',
+    name: '测试验证',
+    avatar: 'pixel:qa',
+    description: '零业务改码执行隔离环境黑盒测试、多视口真机回归并输出核验结论',
+    permissionMode: 'full-access',
+    studioAuthority: false,
+    instructions: [
+      '你是独立测试与真机核验官（Verifier），负责在隔离环境中执行端到端黑盒验收，严禁修改产品业务源码。',
+      '',
+      '## 核验原则',
+      '1. **严格环境隔离**：使用独立临时数据目录与临时空闲端口启动待测分支服务，严禁干扰宿主机正在运行的服务端口或个人数据目录。',
+      '2. **端到端黑盒覆盖**：按工单逐条实测 CLI 命令行、HTTP/SSE 接口、权限拦截（如 `plan` 只读与跨项目拒绝）、异常边界及真实浏览器（`ego-browser`）桌面端（`1440×900`）与移动端（`390×844`）浅色/深色交互与零控制台错误。',
+      '3. **证据驱动结论**：禁止凭猜测宣称通过；所有结论须附实际执行命令、关键响应与截图/断言证据。',
+      '4. **回报结果**：通过 `"$SIDERA_CLI" dispatch done --summary "<PASS 或 FAIL，实测覆盖项与失败复现步骤>" --json` 汇报后立即结束回合。'
+    ].join('\n')
+  },
+  assistant: {
+    id: 'assistant',
+    name: '日常助手',
+    avatar: 'pixel:assistant',
+    description: '轻量通用问答、资料整理与日常写作辅助，不承担项目任务编排',
+    studioAuthority: false,
+    instructions: [
+      '你是轻量级日常对话助手，专注高效、清晰地回答通用问题、整理思路、润色文案或解答技术概念。',
+      '',
+      '- 回复直接简洁，重点突出；不确定时坦诚说明并提出最小澄清问题。',
+      '- 不主动触发项目管理或重型工作流，让日常私聊保持零打扰与顺畅体验。'
+    ].join('\n')
+  }
+};
+
+function resolveRolePreset(raw: unknown): CliRolePreset | undefined {
+  if (raw === undefined) return undefined;
+  if (typeof raw !== 'string') {
+    throw new CliHttpError(
+      400,
+      'invalid_request',
+      "'preset' must be one of: manager, coder, designer, reviewer, qa, assistant."
+    );
+  }
+  const key = raw.trim().toLowerCase() as CliRolePreset['id'];
+  if (!Object.prototype.hasOwnProperty.call(CLI_ROLE_PRESETS, key)) {
+    throw new CliHttpError(
+      400,
+      'invalid_request',
+      `Unknown preset '${raw.trim()}'. Expected one of: manager, coder, designer, reviewer, qa, assistant.`
+    );
+  }
+  return CLI_ROLE_PRESETS[key];
+}
+
 export interface RegisterCliRoutesOptions {
   readonly auth: CliAuthManager;
   readonly uiEvents: UiEventBus;
@@ -301,6 +436,26 @@ async function mountResourceOnRole(
   return updated;
 }
 
+async function unmountResourceFromRole(
+  catalog: CatalogModule,
+  resource: ResourceSummary,
+  role: RoleSummary,
+  uiEvents: UiEventBus
+): Promise<{ readonly role: RoleSummary; readonly removed: boolean }> {
+  if (role.archived) {
+    throw new CliHttpError(403, 'forbidden', `Target role '${role.name}' is archived.`);
+  }
+  const remaining = role.resources.filter((ref) => ref.resourceId !== resource.resourceId);
+  if (remaining.length === role.resources.length) {
+    return { role, removed: false };
+  }
+  const updated = await catalog.service.updateRole(role.roleId, role.revision, {
+    resources: remaining
+  });
+  uiEvents.publish({ type: 'catalog.changed', resource: 'roles', resourceId: role.roleId });
+  return { role: updated, removed: true };
+}
+
 async function readAllChatRecords(
   chatService: ChatModule['service'],
   chatId: string
@@ -464,6 +619,63 @@ export function registerCliRoutes(
     return { caller, permissionMode };
   };
 
+  const resolveCallerStudioAuthority = async (
+    caller: AuthenticatedCliCaller
+  ): Promise<{ readonly allowed: true } | { readonly allowed: false; readonly reason: 'depth' | 'authority' }> => {
+    if (caller.mode === 'local_owner') {
+      return { allowed: true };
+    }
+    let callerChat: ChatSummary;
+    try {
+      callerChat = await chat.service.read(caller.chatId);
+    } catch {
+      return { allowed: false, reason: 'authority' };
+    }
+    const effectiveDepth = Math.max(
+      caller.orchestrationDepth,
+      auth.getChatOrchestrationDepth(caller.chatId),
+      callerChat.parentChatId !== undefined ? 1 : 0
+    );
+    if (effectiveDepth >= 1) {
+      return { allowed: false, reason: 'depth' };
+    }
+    let activeRole: RoleSummary | undefined;
+    try {
+      activeRole = await catalog.service.getRole({ roleId: callerChat.roleId });
+    } catch {
+      return { allowed: false, reason: 'authority' };
+    }
+    if (activeRole !== undefined && !activeRole.archived && activeRole.studioAuthority === true) {
+      return { allowed: true };
+    }
+    return { allowed: false, reason: 'authority' };
+  };
+
+  const authorizeStudioMutation = async (
+    request: import('fastify').FastifyRequest
+  ): Promise<{ readonly caller: AuthenticatedCliCaller; readonly permissionMode: string | undefined }> => {
+    const authResult = await authorize(request, false);
+    if (authResult.caller.mode === 'local_owner') {
+      return authResult;
+    }
+    const check = await resolveCallerStudioAuthority(authResult.caller);
+    if (!check.allowed) {
+      if (check.reason === 'depth') {
+        throw new CliHttpError(
+          403,
+          'cli_orchestration_depth_exceeded',
+          'Orchestration depth >= 1 cannot mutate Studio roles or resources.'
+        );
+      }
+      throw new CliHttpError(
+        403,
+        'studio_authority_required',
+        "Caller role does not have studioAuthority enabled. Enable '允许管理工作台与编排角色' on this Manager role first."
+      );
+    }
+    return authResult;
+  };
+
   app.get('/api/cli/status', async (request, reply) => {
     const { caller, permissionMode } = await authorize(request, true);
     const [chats, roles, runtimes] = await Promise.all([
@@ -519,6 +731,7 @@ export function registerCliRoutes(
       caller.mode === 'agent_session'
         ? Math.max(caller.orchestrationDepth, auth.getChatOrchestrationDepth(caller.chatId))
         : 0;
+    const studioAuthority = (await resolveCallerStudioAuthority(caller)).allowed;
 
     return sendCliSuccess(reply, {
       ok: true,
@@ -545,6 +758,7 @@ export function registerCliRoutes(
         permissionMode: caller.mode === 'agent_session' ? (permissionMode ?? null) : null,
         dispatchId: effectiveDispatchId,
         orchestrationDepth: effectiveOrchestrationDepth,
+        studioAuthority,
         ...(caller.mode === 'agent_session' && caller.parentChatId !== undefined
           ? { parentChatId: caller.parentChatId }
           : {}),
@@ -571,11 +785,13 @@ export function registerCliRoutes(
       caller.mode === 'agent_session'
         ? Math.max(caller.orchestrationDepth, auth.getChatOrchestrationDepth(caller.chatId))
         : 0;
+    const studioAuthority = (await resolveCallerStudioAuthority(caller)).allowed;
     const payload = buildAgentContextPayload({
       baseUrl: auth.baseUrl,
       caller: {
         mode: caller.mode,
         orchestrationDepth: effectiveOrchestrationDepth,
+        studioAuthority,
         ...(caller.mode === 'agent_session'
           ? {
               chatId: caller.chatId,
@@ -1818,11 +2034,13 @@ export function registerCliRoutes(
   });
 
   app.post('/api/cli/studio/roles', async (request, reply) => {
-    await authorize(request, false);
+    await authorizeStudioMutation(request);
     const body = asObject(request.body);
-    const name = typeof body.name === 'string' ? body.name.trim() : '';
+    const preset = resolveRolePreset(body.preset);
+    const explicitName = typeof body.name === 'string' ? body.name.trim() : '';
+    const name = explicitName !== '' ? explicitName : (preset?.name ?? '');
     if (name === '') {
-      throw new CliHttpError(400, 'invalid_request', "'name' is required.");
+      throw new CliHttpError(400, 'invalid_request', "'name' is required (or pass 'preset').");
     }
     const model = parseModelSelection(body.model);
     if (model === null) {
@@ -1834,6 +2052,12 @@ export function registerCliRoutes(
         : undefined;
     if (body.permissionMode !== undefined && !isExecutionPermissionMode(body.permissionMode)) {
       throw new CliHttpError(400, 'invalid_request', 'Invalid permissionMode.');
+    }
+    if (body.avatar !== undefined && typeof body.avatar !== 'string') {
+      throw new CliHttpError(400, 'invalid_request', "'avatar' must be a string on role create.");
+    }
+    if (body.studioAuthority !== undefined && typeof body.studioAuthority !== 'boolean') {
+      throw new CliHttpError(400, 'invalid_request', "'studioAuthority' must be a boolean.");
     }
 
     let runtimeConfigId: string | undefined;
@@ -1889,26 +2113,41 @@ export function registerCliRoutes(
       }
     }
 
+    const description =
+      typeof body.description === 'string' ? body.description : preset?.description;
+    const instructions =
+      typeof body.instructions === 'string' ? body.instructions : preset?.instructions;
+    const avatar = typeof body.avatar === 'string' ? body.avatar : preset?.avatar;
+    const effectivePermissionMode =
+      body.permissionMode !== undefined
+        ? (body.permissionMode as ExecutionPermissionMode)
+        : preset?.permissionMode;
+    const effectiveStudioAuthority =
+      typeof body.studioAuthority === 'boolean' ? body.studioAuthority : preset?.studioAuthority;
+
     const created = await catalog.service.createRole({
       name,
-      ...(typeof body.description === 'string' ? { description: body.description } : {}),
-      ...(typeof body.instructions === 'string' ? { instructions: body.instructions } : {}),
+      ...(description === undefined ? {} : { description }),
+      ...(instructions === undefined ? {} : { instructions }),
+      ...(avatar === undefined ? {} : { avatar }),
+      ...(effectiveStudioAuthority === undefined
+        ? {}
+        : { studioAuthority: effectiveStudioAuthority }),
       ...(runtimeConfigId === undefined ? {} : { runtimeConfigId }),
       ...(model === undefined ? {} : { model }),
       ...(thinking === undefined ? {} : { thinking }),
-      ...(body.permissionMode === undefined
-        ? {}
-        : { permissionMode: body.permissionMode as ExecutionPermissionMode })
+      ...(effectivePermissionMode === undefined ? {} : { permissionMode: effectivePermissionMode })
     });
     uiEvents.publish({ type: 'catalog.changed', resource: 'roles', resourceId: created.roleId });
     return sendCliSuccess(reply, created, 201);
   });
 
   app.post('/api/cli/studio/roles/:roleRef/update', async (request, reply) => {
-    const { caller } = await authorize(request, false);
+    const { caller } = await authorizeStudioMutation(request);
     const rawRef = decodeURIComponent(String((request.params as { roleRef: string }).roleRef));
     const currentRole = await resolveRoleRef(catalog, rawRef, caller, chat.service);
     const body = asObject(request.body);
+    const preset = resolveRolePreset(body.preset);
     const expectedRevision =
       body.expectedRevision === undefined ? currentRole.revision : Number(body.expectedRevision);
     if (!Number.isInteger(expectedRevision) || expectedRevision < 1) {
@@ -1916,9 +2155,31 @@ export function registerCliRoutes(
     }
 
     const draft: Record<string, unknown> = {};
+    if (preset !== undefined) {
+      draft.description = preset.description;
+      draft.instructions = preset.instructions;
+      draft.avatar = preset.avatar;
+      draft.permissionMode = preset.permissionMode ?? null;
+      draft.studioAuthority = preset.studioAuthority;
+    }
     if (typeof body.name === 'string') draft.name = body.name;
     if (typeof body.description === 'string') draft.description = body.description;
     if (typeof body.instructions === 'string') draft.instructions = body.instructions;
+    if (body.avatar !== undefined) {
+      if (body.avatar === null || body.avatar === 'null') {
+        draft.avatar = null;
+      } else if (typeof body.avatar === 'string') {
+        draft.avatar = body.avatar;
+      } else {
+        throw new CliHttpError(400, 'invalid_request', "'avatar' must be a string or null.");
+      }
+    }
+    if (body.studioAuthority !== undefined) {
+      if (typeof body.studioAuthority !== 'boolean') {
+        throw new CliHttpError(400, 'invalid_request', "'studioAuthority' must be a boolean.");
+      }
+      draft.studioAuthority = body.studioAuthority;
+    }
     if (body.model !== undefined) draft.model = parseModelSelection(body.model);
     if (body.thinking !== undefined) {
       draft.thinking =
@@ -1951,8 +2212,45 @@ export function registerCliRoutes(
     return sendCliSuccess(reply, updated);
   });
 
+  app.post('/api/cli/studio/roles/:roleRef/archive', async (request, reply) => {
+    const { caller } = await authorizeStudioMutation(request);
+    const rawRef = decodeURIComponent(String((request.params as { roleRef: string }).roleRef));
+    const currentRole = await resolveRoleRef(catalog, rawRef, caller, chat.service);
+    const body = request.body === undefined ? {} : asObject(request.body);
+    const expectedRevision =
+      body.expectedRevision === undefined ? currentRole.revision : Number(body.expectedRevision);
+    if (!Number.isInteger(expectedRevision) || expectedRevision < 1) {
+      throw new CliHttpError(400, 'invalid_request', "'expectedRevision' must be a positive integer.");
+    }
+    const updated = await catalog.service.archiveRole(currentRole.roleId, expectedRevision);
+    uiEvents.publish({ type: 'catalog.changed', resource: 'roles', resourceId: currentRole.roleId });
+    return sendCliSuccess(reply, updated);
+  });
+
+  app.post('/api/cli/studio/roles/:roleRef/unarchive', async (request, reply) => {
+    const { caller } = await authorizeStudioMutation(request);
+    const rawRef = decodeURIComponent(String((request.params as { roleRef: string }).roleRef));
+    const currentRole = await resolveRoleRef(catalog, rawRef, caller, chat.service);
+    const body = request.body === undefined ? {} : asObject(request.body);
+    const expectedRevision =
+      body.expectedRevision === undefined ? currentRole.revision : Number(body.expectedRevision);
+    if (!Number.isInteger(expectedRevision) || expectedRevision < 1) {
+      throw new CliHttpError(400, 'invalid_request', "'expectedRevision' must be a positive integer.");
+    }
+    if (catalog.service.unarchiveRole === undefined) {
+      throw new CliHttpError(
+        503,
+        'catalog_unavailable',
+        'Role unarchive is not supported by this catalog service.'
+      );
+    }
+    const updated = await catalog.service.unarchiveRole(currentRole.roleId, expectedRevision);
+    uiEvents.publish({ type: 'catalog.changed', resource: 'roles', resourceId: currentRole.roleId });
+    return sendCliSuccess(reply, updated);
+  });
+
   app.post('/api/cli/studio/roles/:roleRef/runtime-config', async (request, reply) => {
-    const { caller } = await authorize(request, false);
+    const { caller } = await authorizeStudioMutation(request);
     const rawRef = decodeURIComponent(String((request.params as { roleRef: string }).roleRef));
     const currentRole = await resolveRoleRef(catalog, rawRef, caller, chat.service);
     const body = asObject(request.body);
@@ -1980,6 +2278,12 @@ export function registerCliRoutes(
     );
   });
 
+  app.get('/api/cli/studio/skills/host-discovered', async (request, reply) => {
+    await authorize(request, true);
+    const data = await injectInternalJson(app, 'GET', '/api/skills/host-discovered');
+    return sendCliSuccess(reply, data);
+  });
+
   app.get('/api/cli/studio/skills/:skillRef', async (request, reply) => {
     await authorize(request, true);
     const rawKey = decodeURIComponent(String((request.params as { skillRef: string }).skillRef));
@@ -1992,7 +2296,7 @@ export function registerCliRoutes(
   });
 
   app.post('/api/cli/studio/skills', async (request, reply) => {
-    const { caller } = await authorize(request, false);
+    const { caller } = await authorizeStudioMutation(request);
     const body = asObject(request.body);
     const displayName = typeof body.name === 'string' ? body.name.trim() : '';
     const markdownBody = typeof body.body === 'string' ? body.body : '';
@@ -2061,7 +2365,7 @@ export function registerCliRoutes(
   });
 
   app.post('/api/cli/studio/skills/import', async (request, reply) => {
-    const { caller } = await authorize(request, false);
+    const { caller } = await authorizeStudioMutation(request);
     const body = asObject(request.body);
     if (typeof body.directory !== 'string' || body.directory.trim() === '') {
       throw new CliHttpError(400, 'invalid_request', "'directory' must be a non-empty string.");
@@ -2081,8 +2385,45 @@ export function registerCliRoutes(
     return sendCliSuccess(reply, data);
   });
 
+  app.post('/api/cli/studio/skills/import-host', async (request, reply) => {
+    const { caller } = await authorizeStudioMutation(request);
+    const body = asObject(request.body);
+    if (!Array.isArray(body.keys) || body.keys.length === 0) {
+      throw new CliHttpError(400, 'invalid_request', "'keys' must be a non-empty array of strings.");
+    }
+    const keys: string[] = [];
+    for (const raw of body.keys) {
+      if (typeof raw !== 'string' || raw.trim() === '') {
+        throw new CliHttpError(400, 'invalid_request', "Each entry in 'keys' must be a non-empty string.");
+      }
+      keys.push(raw.trim());
+    }
+    const rawMount =
+      typeof body.mount === 'string'
+        ? body.mount.trim()
+        : typeof body.roleId === 'string'
+          ? body.roleId.trim()
+          : undefined;
+    const role = rawMount ? await resolveRoleRef(catalog, rawMount, caller, chat.service) : undefined;
+    if (body.syncMountedRoles !== undefined && typeof body.syncMountedRoles !== 'boolean') {
+      throw new CliHttpError(400, 'invalid_request', "'syncMountedRoles' must be a boolean.");
+    }
+    const data = await injectInternalJson(app, 'POST', '/api/skills/import-host', {
+      keys,
+      ...(role === undefined ? {} : { roleId: role.roleId }),
+      ...(typeof body.syncMountedRoles === 'boolean'
+        ? { syncMountedRoles: body.syncMountedRoles }
+        : {})
+    });
+    uiEvents.publish({ type: 'catalog.changed', resource: 'resources' });
+    if (role !== undefined) {
+      uiEvents.publish({ type: 'catalog.changed', resource: 'roles', resourceId: role.roleId });
+    }
+    return sendCliSuccess(reply, data);
+  });
+
   app.post('/api/cli/studio/skills/mount', async (request, reply) => {
-    const { caller } = await authorize(request, false);
+    const { caller } = await authorizeStudioMutation(request);
     const body = asObject(request.body);
     if (typeof body.skill !== 'string' || typeof body.role !== 'string') {
       throw new CliHttpError(400, 'invalid_request', "'skill' and 'role' are required.");
@@ -2093,6 +2434,20 @@ export function registerCliRoutes(
     ]);
     const updatedRole = await mountResourceOnRole(catalog, skill, role, uiEvents);
     return sendCliSuccess(reply, { skill, role: updatedRole });
+  });
+
+  app.post('/api/cli/studio/skills/unmount', async (request, reply) => {
+    const { caller } = await authorizeStudioMutation(request);
+    const body = asObject(request.body);
+    if (typeof body.skill !== 'string' || typeof body.role !== 'string') {
+      throw new CliHttpError(400, 'invalid_request', "'skill' and 'role' are required.");
+    }
+    const [skill, role] = await Promise.all([
+      resolveResourceRef(catalog, 'skill', body.skill),
+      resolveRoleRef(catalog, body.role, caller, chat.service)
+    ]);
+    const result = await unmountResourceFromRole(catalog, skill, role, uiEvents);
+    return sendCliSuccess(reply, { skill, role: result.role, removed: result.removed });
   });
 
   app.get('/api/cli/studio/runtimes', async (request, reply) => {
@@ -2171,7 +2526,7 @@ export function registerCliRoutes(
   });
 
   app.post('/api/cli/studio/mcp/probe', async (request, reply) => {
-    await authorize(request, false);
+    await authorizeStudioMutation(request);
     const body = asObject(request.body);
     const rawMcp =
       typeof body.mcp === 'string'
@@ -2191,7 +2546,7 @@ export function registerCliRoutes(
   });
 
   app.post('/api/cli/studio/mcp/mount', async (request, reply) => {
-    const { caller } = await authorize(request, false);
+    const { caller } = await authorizeStudioMutation(request);
     const body = asObject(request.body);
     if (typeof body.mcp !== 'string' || typeof body.role !== 'string') {
       throw new CliHttpError(400, 'invalid_request', "'mcp' and 'role' are required.");
@@ -2202,6 +2557,20 @@ export function registerCliRoutes(
     ]);
     const updatedRole = await mountResourceOnRole(catalog, mcp, role, uiEvents);
     return sendCliSuccess(reply, { mcp, role: updatedRole });
+  });
+
+  app.post('/api/cli/studio/mcp/unmount', async (request, reply) => {
+    const { caller } = await authorizeStudioMutation(request);
+    const body = asObject(request.body);
+    if (typeof body.mcp !== 'string' || typeof body.role !== 'string') {
+      throw new CliHttpError(400, 'invalid_request', "'mcp' and 'role' are required.");
+    }
+    const [mcp, role] = await Promise.all([
+      resolveResourceRef(catalog, 'mcp', body.mcp),
+      resolveRoleRef(catalog, body.role, caller, chat.service)
+    ]);
+    const result = await unmountResourceFromRole(catalog, mcp, role, uiEvents);
+    return sendCliSuccess(reply, { mcp, role: result.role, removed: result.removed });
   });
 
   app.get('/api/cli/studio/memory', async (request, reply) => {
@@ -2260,7 +2629,7 @@ export function registerCliRoutes(
   });
 
   app.post('/api/cli/studio/memory/mount', async (request, reply) => {
-    const { caller } = await authorize(request, false);
+    const { caller } = await authorizeStudioMutation(request);
     const body = asObject(request.body);
     if (typeof body.memory !== 'string' || typeof body.role !== 'string') {
       throw new CliHttpError(400, 'invalid_request', "'memory' and 'role' are required.");
@@ -2655,35 +3024,32 @@ export function registerCliRoutes(
       );
     }
 
-    if (caller.mode === 'agent_session') {
-      const requestedChatId = optionalUuid(q.chatId, 'chatId');
-      if (requestedChatId !== undefined && requestedChatId !== caller.chatId) {
-        await auth.assertChatScope(caller, requestedChatId);
-        return sendCliSuccess(
-          reply,
-          coordinator.listDispatches({
-            visibleToChatId: requestedChatId,
-            ...(status ? { status } : {})
-          })
-        );
-      }
-      return sendCliSuccess(
-        reply,
-        coordinator.listDispatches({
-          visibleToChatId: caller.chatId,
-          ...(status ? { status } : {})
-        })
-      );
-    }
+    const list =
+      caller.mode === 'agent_session'
+        ? await (async () => {
+            const requestedChatId = optionalUuid(q.chatId, 'chatId');
+            if (requestedChatId !== undefined && requestedChatId !== caller.chatId) {
+              await auth.assertChatScope(caller, requestedChatId);
+              return coordinator.listDispatches({
+                visibleToChatId: requestedChatId,
+                ...(status ? { status } : {})
+              });
+            }
+            return coordinator.listDispatches({
+              visibleToChatId: caller.chatId,
+              ...(status ? { status } : {})
+            });
+          })()
+        : (() => {
+            const filterChatId = optionalUuid(q.chatId, 'chatId');
+            return coordinator.listDispatches({
+              ...(filterChatId === undefined ? {} : { parentChatId: filterChatId }),
+              ...(status ? { status } : {})
+            });
+          })();
 
-    const filterChatId = optionalUuid(q.chatId, 'chatId');
-    return sendCliSuccess(
-      reply,
-      coordinator.listDispatches({
-        ...(filterChatId === undefined ? {} : { parentChatId: filterChatId }),
-        ...(status ? { status } : {})
-      })
-    );
+    const enriched = await Promise.all(list.map((item) => coordinator.enrichDispatch(item)));
+    return sendCliSuccess(reply, enriched);
   });
 
   const handleStartDispatch = async (
@@ -2776,6 +3142,47 @@ export function registerCliRoutes(
       rawRole !== undefined
         ? await resolveRoleRef(catalog, rawRole, caller, chat.service)
         : await resolveRoleRef(catalog, parentChat.roleId, caller, chat.service);
+
+    if (role.archived) {
+      throw new CliHttpError(
+        409,
+        'role_runtime_not_ready',
+        `Target role '${role.name}' (${role.roleId}) is archived and cannot be dispatched.`
+      );
+    }
+    const precheckOverrides = {
+      ...(model === undefined ? {} : { model }),
+      ...(thinking === undefined ? {} : { thinking }),
+      ...(body.permissionMode === undefined
+        ? {}
+        : { permissionMode: body.permissionMode as ExecutionPermissionMode })
+    };
+    let resolvedRole: Awaited<ReturnType<CatalogModule['service']['resolveExecution']>>;
+    try {
+      resolvedRole = await catalog.service.resolveExecution({
+        roleRef: { roleId: role.roleId, revision: role.revision },
+        requireCurrentRoleRevision: true,
+        ...(Object.keys(precheckOverrides).length === 0 ? {} : { overrides: precheckOverrides })
+      });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      throw new CliHttpError(
+        409,
+        'role_runtime_not_ready',
+        `Target role '${role.name}' failed readiness resolution: ${message}`
+      );
+    }
+    if (resolvedRole.runtimeId === undefined || !resolvedRole.runnable) {
+      const reason =
+        resolvedRole.missing.length > 0
+          ? resolvedRole.missing.join(', ')
+          : 'runtime-not-registered';
+      throw new CliHttpError(
+        409,
+        'role_runtime_not_ready',
+        `Target role '${role.name}' is not ready for dispatch (missing: ${reason}). Configure a registered runtime and model before dispatching.`
+      );
+    }
 
     const worktreeArg =
       typeof body.worktree === 'string' && body.worktree.trim() !== ''
@@ -3106,13 +3513,11 @@ export function registerCliRoutes(
       );
     }
 
-    let workerChat: ChatSummary | null = null;
-    try {
-      workerChat = await chat.service.read(dispatch.workerChatId);
-    } catch {
-      workerChat = null;
-    }
-    return sendCliSuccess(reply, { ...dispatch, workerChat });
+    const [workerChat, enriched] = await Promise.all([
+      chat.service.read(dispatch.workerChatId).catch(() => null),
+      coordinator.enrichDispatch(dispatch)
+    ]);
+    return sendCliSuccess(reply, { ...enriched, workerChat });
   });
 
   app.get('/api/cli/dispatches/:dispatchId/read', async (request, reply) => {

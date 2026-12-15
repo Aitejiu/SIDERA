@@ -91,6 +91,7 @@ const ROLE_DRAFT_KEYS = [
   'thinking',
   'permissionMode',
   'avatar',
+  'studioAuthority',
   'resources'
 ] as const;
 const RUNTIME_CONFIG_DRAFT_KEYS = [
@@ -277,6 +278,13 @@ export class SqliteCatalogService implements CatalogService {
     return this.#updatedRole(result, id, expected);
   }
 
+  async unarchiveRole(roleId: string, expectedRevision: number): Promise<RoleSummary> {
+    const id = readUuid(roleId, 'roleId');
+    const expected = readPositiveInt(expectedRevision, 'expectedRevision');
+    const result = this.#store.unarchiveRole(id, expected);
+    return this.#updatedRole(result, id, expected);
+  }
+
   #updatedRole(result: UpdateResult<RoleRecord>, id: string, expected: number): RoleSummary {
     if (result.status === 'not_found') throw notFoundWithCode('role_not_found', 'Role', id);
     if (result.status === 'conflict') throw conflict('Role', id, expected, result.currentRevision);
@@ -292,6 +300,7 @@ export class SqliteCatalogService implements CatalogService {
     thinking?: ThinkingSelection;
     permissionMode?: ExecutionPermissionMode;
     avatar?: string;
+    studioAuthority: boolean;
     resources: readonly ResourceRef[];
   } {
     const record = readObject(draft, 'role', ROLE_DRAFT_KEYS);
@@ -346,6 +355,10 @@ export class SqliteCatalogService implements CatalogService {
         ? undefined
         : readAvatar(record.avatar)
       : current?.avatar;
+    const studioAuthority =
+      optionalBoolean(record.studioAuthority, 'studioAuthority') ??
+      current?.studioAuthority ??
+      false;
 
     let resources = current?.resources ?? [];
     if (has(record, 'resources')) {
@@ -383,6 +396,7 @@ export class SqliteCatalogService implements CatalogService {
       ...(thinking === undefined ? {} : { thinking }),
       ...(permissionMode === undefined ? {} : { permissionMode }),
       ...(avatar === undefined ? {} : { avatar }),
+      studioAuthority,
       resources
     };
   }
@@ -403,6 +417,7 @@ export class SqliteCatalogService implements CatalogService {
       ...(role.thinking === undefined ? {} : { thinking: role.thinking }),
       ...(role.permissionMode === undefined ? {} : { permissionMode: role.permissionMode }),
       ...(role.avatar === undefined ? {} : { avatar: role.avatar }),
+      studioAuthority: role.studioAuthority,
       resources: role.resources,
       missing: effective.missing,
       runnable: effective.missing.length === 0
