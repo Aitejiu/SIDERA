@@ -80,7 +80,8 @@ import {
   type ProjectWorkstreamRecord,
   type UpdateProjectBoardWithOverviewInput,
   type WorkstreamGateInput,
-  type WorkstreamGateResult
+  type WorkstreamGateResult,
+  type WorkstreamGateState
 } from './types.js';
 
 export interface TaskSpaceMutationEvent {
@@ -929,6 +930,10 @@ function validateProjectOverviewPatch(
   return { summary, milestones, notes, workstreams };
 }
 
+function isPendingApprovalGate(state: WorkstreamGateState): boolean {
+  return state === 'awaiting_plan_approval' || state === 'awaiting_merge_approval';
+}
+
 function assertAgentWorkstreamPatchAllowed(
   existing: readonly ProjectWorkstreamRecord[],
   next: readonly ProjectWorkstreamRecord[],
@@ -947,10 +952,7 @@ function assertAgentWorkstreamPatchAllowed(
           '该子话题分支标记为仅实验隔离，禁止自动合入归档或移除保护。'
         );
       }
-      if (
-        prev.gateState === 'awaiting_plan_approval' ||
-        prev.gateState === 'awaiting_merge_approval'
-      ) {
+      if (isPendingApprovalGate(prev.gateState)) {
         throw new TaskSpaceError(
           403,
           'human_approval_required',
@@ -966,14 +968,11 @@ function assertAgentWorkstreamPatchAllowed(
         'Only the local owner may lift isolatedExperiment protection on a branch.'
       );
     }
-    if (
-      prev.gateState === 'awaiting_plan_approval' &&
-      after.gateState !== 'awaiting_plan_approval'
-    ) {
+    if (isPendingApprovalGate(prev.gateState) && after.gateState !== prev.gateState) {
       throw new TaskSpaceError(
         403,
         'human_approval_required',
-        'Pending plan approval requires human (local_owner) confirmation.'
+        `Pending human approval gate '${prev.gateState}' requires human (local_owner) confirmation.`
       );
     }
   }
@@ -1893,6 +1892,18 @@ export class TaskSpaceCoordinator {
           mergeSummary = appendWorkstreamNote(mergeSummary, '重新打开', normalizedSummary);
         }
         break;
+    }
+
+    if (
+      caller.mode === 'agent_session' &&
+      isPendingApprovalGate(prev.gateState) &&
+      gateState !== prev.gateState
+    ) {
+      throw new TaskSpaceError(
+        403,
+        'human_approval_required',
+        `Pending human approval gate '${prev.gateState}' requires human (local_owner) confirmation.`
+      );
     }
 
     const nextRecord: ProjectWorkstreamRecord = {

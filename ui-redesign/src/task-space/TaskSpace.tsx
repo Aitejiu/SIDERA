@@ -667,7 +667,7 @@ function WorkstreamCard({track,space,openTask,onOpenRecall}:any){
    {track.openTasks.map((t:any)=><Card key={t.taskId} t={t} open={(tab=0)=>openTask({...t,tab})}/>)}
   </div>}
   <DoneCompactGroup tasks={track.doneTasks} openTask={(t:any)=>openTask({...t,tab:0})}/>
-  {track.openTasks.length===0&&track.doneTasks.length===0&&<small className="wsQuietHint">该分支暂无子任务，点击上方角色头像即可进入对话。</small>}
+  {track.openTasks.length===0&&track.doneTasks.length===0&&<small className="wsQuietHint">{track.peers.length>0?'该分支暂无子任务，点击上方角色头像即可进入对话。':track.gateState==='awaiting_plan_approval'?'该分支暂无子任务与角色会话，批准安排后将自动派发。':'该分支暂无子任务与角色会话。'}</small>}
  </article>
 }
 

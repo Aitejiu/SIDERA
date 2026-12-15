@@ -150,18 +150,32 @@ describe('PROJECT-HOME-AUTONOMY-V4 static redlines', () => {
     const cssText = readFileSync(join(import.meta.dirname, 'space.css'), 'utf8');
     const ast = parse(cssText);
     let doneHeight = '';
+    let hasSpaceHeadAnchorAuto = false;
+    let hasAutonomyPickAuto = false;
     ast.walkDecls('transition', (d) => {
       expect(/\ball\b/i.test(d.value)).toBe(false);
     });
-    ast.walkRules('.doneCompactRow', (rule) => {
+    ast.walkRules((rule) => {
       const parent = rule.parent?.type === 'atrule' ? rule.parent.name : '';
-      if (parent === '') {
+      if (parent === '' && rule.selectors.includes('.doneCompactRow')) {
         rule.walkDecls('height', (d) => {
           doneHeight = d.value.trim();
         });
       }
+      if (parent === '' && rule.selectors.includes('.spaceHead .anchor:has(.pick)')) {
+        rule.walkDecls('width', (d) => {
+          if (d.value.trim() === 'auto') hasSpaceHeadAnchorAuto = true;
+        });
+      }
+      if (parent === '' && rule.selectors.includes('.spaceHead .autonomyPickBtn')) {
+        rule.walkDecls('width', (d) => {
+          if (d.value.trim() === 'auto') hasAutonomyPickAuto = true;
+        });
+      }
     });
     expect(doneHeight).toBe('32px');
+    expect(hasSpaceHeadAnchorAuto).toBe(true);
+    expect(hasAutonomyPickAuto).toBe(true);
     expect(cssText.lastIndexOf('prefers-reduced-motion:reduce')).toBeGreaterThan(
       cssText.indexOf('.peerDot.running{animation:')
     );
@@ -540,5 +554,74 @@ describe('PROJECT-HOME-AUTONOMY-V4 first-fold UX, gates, collapse & peer recall'
     expect(doneLane.querySelectorAll('.doneCompactRow')).toHaveLength(5);
     click(doneLane.querySelector<HTMLButtonElement>('.doneExpandBtn')!);
     expect(doneLane.querySelectorAll('.doneCompactRow')).toHaveLength(7);
+  });
+
+  it('adapts empty-track wsQuietHint copy when track has no peer sessions (UX-C3-P3-01)', async () => {
+    const board = makeBoard({
+      projectOverview: {
+        summary: '',
+        milestones: [],
+        notes: [],
+        workstreams: [
+          {
+            key: 'branch:feat/planned-empty',
+            branch: 'feat/planned-empty',
+            subtopic: '待批准空战线',
+            title: '待批准空战线',
+            gateState: 'awaiting_plan_approval',
+            isolatedExperiment: false,
+            planSummary: '等待确认',
+            mergeSummary: '',
+            updatedAt: '2026-12-15T12:00:00.000Z',
+            archivedAt: null
+          },
+          {
+            key: 'branch:feat/active-with-peer',
+            branch: 'feat/active-with-peer',
+            subtopic: '有角色空战线',
+            title: '有角色空战线',
+            gateState: 'active',
+            isolatedExperiment: false,
+            planSummary: '',
+            mergeSummary: '',
+            updatedAt: '2026-12-15T11:00:00.000Z',
+            archivedAt: null
+          }
+        ]
+      }
+    });
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: true, json: async () => ({ ok: true, data: board }) }));
+    const app = {
+      sidebar: true,
+      side: vi.fn(),
+      openProject: vi.fn(),
+      go: vi.fn(),
+      invalidate: vi.fn(),
+      pulse: 1,
+      roles,
+      chats: [
+        { chatId: 'chat-peer-1', roleId: 'role-dev', title: 'Dev', directory: '/wt/peer', status: 'active', updatedAt: '2026-12-15T11:05:00.000Z' }
+      ],
+      work: {
+        'chat-peer-1': { git: { repoRoot: '/repo/sidera', branch: 'feat/active-with-peer', isWorktree: true } }
+      },
+      summaries: []
+    };
+
+    flushSync(() => {
+      root.render(
+        <ctx.Provider value={app}>
+          <TaskSpace project="/repo/sidera" />
+        </ctx.Provider>
+      );
+    });
+    await tick();
+
+    const cards = [...container.querySelectorAll('.workstreamCard')];
+    const plannedCard = cards.find((c) => c.textContent?.includes('待批准空战线'))!;
+    const peerCard = cards.find((c) => c.textContent?.includes('有角色空战线'))!;
+    expect(plannedCard.querySelector('.wsQuietHint')?.textContent).not.toContain('点击上方角色头像');
+    expect(plannedCard.querySelector('.wsQuietHint')?.textContent).toContain('批准安排后将自动派发');
+    expect(peerCard.querySelector('.wsQuietHint')?.textContent).toContain('点击上方角色头像');
   });
 });

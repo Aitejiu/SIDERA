@@ -541,6 +541,31 @@ describe('PROJECT-HOME-AUTONOMY-V4 HTTP route & hard server merge-stop gate', ()
     expect(agentBypassPlan.statusCode).toBe(403);
     expect(errCode(agentBypassPlan)).toBe('human_approval_required');
 
+    // R2-01 (C3-QA-01): agent CANNOT rework, skip to request_merge, unarchive, or cross-overwrite awaiting_plan_approval
+    for (const action of ['rework', 'request_merge', 'unarchive'] as const) {
+      const blocked = await sidera.app.inject({
+        method: 'POST',
+        url: '/api/task-space/workstreams/gate',
+        headers: agentHeaders,
+        payload: { project: repoDir, branch: 'feat/pay', action }
+      });
+      expect(blocked.statusCode, `agent ${action} on awaiting_plan_approval`).toBe(403);
+      expect(errCode(blocked)).toBe('human_approval_required');
+    }
+    const agentCrossPlan = await sidera.app.inject({
+      method: 'PATCH',
+      url: '/api/task-space/board',
+      headers: agentHeaders,
+      payload: {
+        project: repoDir,
+        projectOverview: {
+          workstreams: [{ branch: 'feat/pay', gateState: 'awaiting_merge_approval' }]
+        }
+      }
+    });
+    expect(agentCrossPlan.statusCode).toBe(403);
+    expect(errCode(agentCrossPlan)).toBe('human_approval_required');
+
     // Agent CANNOT escalate autonomyMode via PATCH /board
     const agentEscalate = await sidera.app.inject({
       method: 'PATCH',
@@ -623,6 +648,41 @@ describe('PROJECT-HOME-AUTONOMY-V4 HTTP route & hard server merge-stop gate', ()
     });
     expect(agentApproveMerge.statusCode).toBe(403);
     expect(errCode(agentApproveMerge)).toBe('human_approval_required');
+
+    // R2-01 (C3-QA-01): agent CANNOT clear or cross-overwrite awaiting_merge_approval via PATCH /board or gate actions
+    for (const nextState of ['active', 'awaiting_plan_approval', 'merged_archived'] as const) {
+      const patchMerge = await sidera.app.inject({
+        method: 'PATCH',
+        url: '/api/task-space/board',
+        headers: agentHeaders,
+        payload: {
+          project: repoDir,
+          projectOverview: { workstreams: [{ branch: 'feat/pay', gateState: nextState }] }
+        }
+      });
+      expect(patchMerge.statusCode, `agent PATCH awaiting_merge_approval -> ${nextState}`).toBe(403);
+      expect(errCode(patchMerge)).toBe('human_approval_required');
+    }
+    for (const action of ['rework', 'request_plan', 'unarchive'] as const) {
+      const blocked = await sidera.app.inject({
+        method: 'POST',
+        url: '/api/task-space/workstreams/gate',
+        headers: agentHeaders,
+        payload: { project: repoDir, branch: 'feat/pay', action }
+      });
+      expect(blocked.statusCode, `agent ${action} on awaiting_merge_approval`).toBe(403);
+      expect(errCode(blocked)).toBe('human_approval_required');
+    }
+    const agentArchivePendingMerge = await sidera.app.inject({
+      method: 'POST',
+      url: '/api/task-space/workstreams/gate',
+      headers: agentHeaders,
+      payload: { project: repoDir, branch: 'feat/pay', action: 'archive' }
+    });
+    expect(agentArchivePendingMerge.statusCode).toBe(403);
+    expect(['merge_approval_required', 'human_approval_required']).toContain(
+      errCode(agentArchivePendingMerge)
+    );
 
     const reworkRes = await sidera.app.inject({
       method: 'POST',
@@ -742,5 +802,41 @@ describe('PROJECT-HOME-AUTONOMY-V4 HTTP route & hard server merge-stop gate', ()
     });
     expect(ownerLiftIso.statusCode).toBe(200);
     expect(ownerLiftIso.json().data.workstream.isolatedExperiment).toBe(false);
+
+    // R2-01: even under full_local_auto, agent cannot archive a pending human approval gate; agent rework still allowed from active/merged_archived; owner rework allowed on pending plan gate
+    const reqSpikePlan = await sidera.app.inject({
+      method: 'POST',
+      url: '/api/task-space/workstreams/gate',
+      headers: agentHeaders,
+      payload: { project: repoDir, branch: 'feat/spike', action: 'request_plan', summary: 'draft' }
+    });
+    expect(reqSpikePlan.statusCode).toBe(200);
+
+    const autoArchivePending = await sidera.app.inject({
+      method: 'POST',
+      url: '/api/task-space/workstreams/gate',
+      headers: agentHeaders,
+      payload: { project: repoDir, branch: 'feat/spike', action: 'archive' }
+    });
+    expect(autoArchivePending.statusCode).toBe(403);
+    expect(errCode(autoArchivePending)).toBe('human_approval_required');
+
+    const ownerReworkPlan = await sidera.app.inject({
+      method: 'POST',
+      url: '/api/task-space/workstreams/gate',
+      headers: ownerHeaders,
+      payload: { project: repoDir, branch: 'feat/spike', action: 'rework', summary: 'adjust scope' }
+    });
+    expect(ownerReworkPlan.statusCode).toBe(200);
+    expect(ownerReworkPlan.json().data.workstream.gateState).toBe('active');
+
+    const agentReworkArchived = await sidera.app.inject({
+      method: 'POST',
+      url: '/api/task-space/workstreams/gate',
+      headers: agentHeaders,
+      payload: { project: repoDir, branch: 'feat/pay', action: 'rework', summary: 'follow-up' }
+    });
+    expect(agentReworkArchived.statusCode).toBe(200);
+    expect(agentReworkArchived.json().data.workstream.gateState).toBe('active');
   });
 });
