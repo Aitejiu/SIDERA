@@ -178,6 +178,24 @@
 .workspace .toolbar .autonomyPick{font-size:12px;color:var(--sub);border:1px solid var(--edge);border-radius:999px;padding:3px 9px;min-height:28px;background:var(--soft);max-width:100%;transition:background .13s,color .13s,border-color .13s}
 .workspace .toolbar .autonomyPick:hover:not(:disabled){background:var(--hover);color:var(--text)}
 .workspace .toolbar .autonomyPick svg:first-child{width:14px;height:14px}
+.inboxHoldBar{margin:0 0 6px;padding:7px 10px;border-radius:11px;font-size:12px;line-height:1.45;gap:8px;border:1px solid color-mix(in srgb,var(--accent) 26%,var(--edge));background:color-mix(in srgb,var(--accent) 7%,var(--panel));color:var(--text);font-variant-numeric:tabular-nums}
+.dark .inboxHoldBar{background:color-mix(in srgb,var(--accent) 11%,var(--panel));border-color:color-mix(in srgb,var(--accent) 32%,var(--edge))}
+.workspace .dock+.inboxHoldBar{margin-top:6px}
+.inboxHoldIcon{width:15px;height:15px;color:var(--accent);flex:none}
+.inboxHoldCopy{display:flex;flex-wrap:wrap;align-items:baseline;gap:2px 8px;min-width:0;flex:1 1 200px}
+.inboxHoldCopy b{font-weight:600;font-size:12px;color:var(--text)}
+.inboxHoldCopy small{font-size:12px;color:var(--sub);display:inline}
+.inboxFlushBtn{margin-left:auto;transition:background .13s,border-color .13s,filter .13s}
+.inboxFlushBtn:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.modelOverrideDot{width:6px;height:6px;border-radius:50%;background:var(--accent);flex:none}
+.modelScopeHead{display:flex;align-items:center;gap:8px;margin-bottom:4px;border-bottom:1px solid var(--edge);font-size:12px}
+.popup>.modelScopeHead{padding:4px 7px 8px}
+.modelScopeHead small{font-size:11px;line-height:1.4;color:var(--sub)}
+.modelResetBtn{flex:none;white-space:nowrap;font-size:11px;font-weight:500;min-height:24px;padding:2px 8px;border:1px solid var(--edge);border-radius:6px;background:var(--panel);color:var(--text);transition:background .13s,border-color .13s,color .13s}
+.modelResetBtn:hover:not(:disabled){background:var(--hover);border-color:color-mix(in srgb,var(--accent) 36%,var(--edge));color:var(--text)}
+.modelResetBtn:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.modelEffortLabel{display:inline-flex;align-items:center;gap:4px;font-size:12px;color:var(--sub);white-space:nowrap;margin-right:2px}
+.modelEffortLabel svg{width:14px;height:14px}
 @media(hover:none){.groupHead>.icon{opacity:1}}
 @media(min-width:1101px){.app.workspace:has(.drawer) .drawer{max-width:calc(100vw - 764px)}}
 @media(max-width:800px){
@@ -231,6 +249,8 @@
  .workspace .reader{padding-top:10px}
  .workspace .runBanner.stalled>.cut{white-space:normal;overflow:visible}
  .workspace .bannerBtn{min-height:32px;padding:4px 10px}
+ .workspace .inboxHoldBar{gap:6px 8px}
+ .workspace .inboxFlushBtn{margin-left:auto;min-height:36px;padding:4px 12px}
  .ideas{padding:0 12px}
 }
 @container(max-width:360px){
@@ -248,6 +268,8 @@
  .peerRecallRow .peerPick{flex:1 1 100%;min-width:0}
  .peerRecallRow .peerDate{margin-left:auto}
  .peerOneBtn{min-height:36px;padding:4px 10px}
+ .modelScopeHead{flex-wrap:wrap;row-gap:6px}
+ .modelResetBtn{min-height:36px;padding:4px 10px}
 }
 @media(prefers-reduced-motion:reduce){.workspace *{animation:none!important;transition:none!important}}
 
@@ -380,4 +402,4 @@ button.conversationShare{display:grid;grid-template-columns:minmax(0,1fr);width:
 .bannerBtn.primaryAction:hover:not(:disabled){filter:brightness(.94)}
 .bannerBtn.stopNow,.bannerBtn.stopNow:hover:not(:disabled){border-color:color-mix(in srgb,var(--bad) 36%,var(--edge));color:var(--bad)}
 .bannerBtn:disabled{opacity:.55;cursor:not-allowed}
-@media(prefers-reduced-motion:reduce){.phase i,.stepSpin,.runBanner .pulse{animation:none}}
+@media(prefers-reduced-motion:reduce){.phase i,.stepSpin,.runBanner .pulse{animation:none}.inboxFlushBtn,.modelResetBtn{transition:none}}
