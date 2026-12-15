@@ -60,10 +60,21 @@ export function extractSkillFrontmatterMetadata(
   return { name: fallbackName, description: '' };
 }
 
+const HOST_SKILL_ROOTS_NOTE =
+  '`~/.agents/skills`, `~/.codex/skills`, `~/.claude/skills`, or `~/.gemini/`';
+
+export const NO_MOUNTED_SKILLS_SYSTEM_BOUNDARY = `Skill isolation policy: No skills are mounted for this agent. You MUST NOT load, read, or invoke host-global SKILL.md files from ${HOST_SKILL_ROOTS_NOTE}.`;
+
+function mountedSkillsAllowlistBoundary(skills: readonly PreparedRoleSkill[]): string {
+  const names = skills.map((skill) => `\`${skill.name}\``).join(', ');
+  return `Skill isolation policy: The complete allowlist of skills authorized for this agent is: ${names}. You MUST NOT load, read, or invoke any other skills or host-global SKILL.md files from ${HOST_SKILL_ROOTS_NOTE}.`;
+}
+
 /**
  * Combines explicit role instructions with a compact catalog index of mounted
- * skills (`name` + `description` only). Full `SKILL.md` contents and bundled
- * files are fetched on demand through the local `sidera-skills` MCP tools.
+ * skills (`name` + `description` only) and an explicit skill-isolation boundary.
+ * Full `SKILL.md` contents and bundled files are fetched on demand through the
+ * local `sidera-skills` MCP tools.
  */
 export function buildRoleSkillSystemPrompt(
   instructions: readonly string[],
@@ -74,7 +85,9 @@ export function buildRoleSkillSystemPrompt(
   if (instructionText !== '') {
     sections.push(instructionText);
   }
-  if (skills.length > 0) {
+  if (skills.length === 0) {
+    sections.push(NO_MOUNTED_SKILLS_SYSTEM_BOUNDARY);
+  } else {
     const catalogLines = skills.map((skill) =>
       skill.description !== ''
         ? `- ${skill.name}: ${skill.description}`
@@ -84,11 +97,12 @@ export function buildRoleSkillSystemPrompt(
       [
         'Mounted role skills (on-demand via MCP server `sidera-skills`):',
         ...catalogLines,
+        mountedSkillsAllowlistBoundary(skills),
         'When a task needs a mounted skill specification or bundled asset, call `read_role_skill` with `{ "skillName": "<name>" }` to read its `SKILL.md` and file list, or `read_role_skill_file` with `{ "skillName": "<name>", "relativePath": "<path>" }` to read a listed file.'
       ].join('\n')
     );
   }
-  return sections.length === 0 ? undefined : sections.join('\n\n');
+  return sections.join('\n\n');
 }
 
 function instructionTextOf(instructions: readonly string[]): string {
@@ -142,11 +156,14 @@ export function buildInlineRoleSkillSystemPrompt(
       'skills_unsupported'
     );
   }
+  const boundary =
+    skills.length === 0 ? NO_MOUNTED_SKILLS_SYSTEM_BOUNDARY : mountedSkillsAllowlistBoundary(skills);
   const sections = [
     instructionTextOf(instructions),
+    boundary,
     ...skills.map(inlineSkillBlock)
   ].filter((section) => section !== '');
-  return sections.length === 0 ? undefined : sections.join('\n\n');
+  return sections.join('\n\n');
 }
 
 function safeRelativeSkillPath(raw: unknown): string | undefined {

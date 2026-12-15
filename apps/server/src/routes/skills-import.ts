@@ -85,10 +85,48 @@ function expandDirectory(value: string): string {
   return path.resolve(value);
 }
 
+export function defaultHostSkillDirectories(
+  home: string = os.homedir()
+): readonly HostSkillDirectory[] {
+  return [
+    { source: 'agents', path: path.join(home, '.agents', 'skills') },
+    { source: 'claude', path: path.join(home, '.claude', 'skills') },
+    { source: 'codex', path: path.join(home, '.codex', 'skills') },
+    { source: 'antigravity', path: path.join(home, '.gemini', 'antigravity-cli', 'skills') },
+    { source: 'gemini', path: path.join(home, '.gemini', 'config', 'skills') }
+  ];
+}
+
+function isLegacyDefaultHostSkillDirectories(
+  input: readonly HostSkillDirectoryInput[],
+  home: string
+): boolean {
+  const legacy: readonly HostSkillDirectory[] = [
+    { source: 'agents', path: path.join(home, '.agents', 'skills') },
+    { source: 'claude', path: path.join(home, '.claude', 'skills') },
+    { source: 'codex', path: path.join(home, '.codex', 'skills') },
+    { source: 'gemini', path: path.join(home, '.gemini', 'config', 'skills') }
+  ];
+  if (input.length !== legacy.length) return false;
+  return legacy.every((expected, index) => {
+    const actual = input[index];
+    return (
+      actual !== undefined &&
+      typeof actual !== 'string' &&
+      actual.source === expected.source &&
+      path.resolve(actual.path) === path.resolve(expected.path)
+    );
+  });
+}
+
 function normalizeHostDirectories(
   input: readonly HostSkillDirectoryInput[] | undefined
 ): readonly HostSkillDirectory[] {
-  return (input ?? []).map((entry, index) => {
+  const home = os.homedir();
+  if (input === undefined || isLegacyDefaultHostSkillDirectories(input, home)) {
+    return defaultHostSkillDirectories(home);
+  }
+  return input.map((entry, index) => {
     if (typeof entry === 'string') {
       return { source: `source-${index + 1}`, path: expandDirectory(entry) };
     }
@@ -203,7 +241,21 @@ async function discoverHostSkills(
   catalog: CatalogModule,
   directories: readonly HostSkillDirectory[]
 ): Promise<readonly DiscoveredHostSkill[]> {
+  const allowedRealRoots: string[] = [];
+  for (const directory of directories) {
+    if (!existsSync(directory.path)) continue;
+    try {
+      const realRoot = realpathSync(directory.path);
+      if (statSync(realRoot).isDirectory() && !allowedRealRoots.includes(realRoot)) {
+        allowedRealRoots.push(realRoot);
+      }
+    } catch {
+      continue;
+    }
+  }
+
   const byRealDirectory = new Map<string, Set<string>>();
+  const escapedByCandidate = new Map<string, { readonly name: string; readonly source: string }>();
   for (const directory of directories) {
     if (!existsSync(directory.path)) continue;
     let entries: Dirent[];
@@ -216,17 +268,23 @@ async function discoverHostSkills(
       if (entry.name.startsWith('.')) continue;
       const candidate = path.join(directory.path, entry.name);
       let realSkillDir: string;
+      let isSymlink = false;
       try {
         const stat = lstatSync(candidate);
-        if (stat.isSymbolicLink()) {
-          realSkillDir = realpathSync(candidate);
-        } else if (stat.isDirectory()) {
+        isSymlink = stat.isSymbolicLink();
+        if (isSymlink || stat.isDirectory()) {
           realSkillDir = realpathSync(candidate);
         } else {
           continue;
         }
         if (!statSync(realSkillDir).isDirectory()) continue;
       } catch {
+        continue;
+      }
+      if (isSymlink && !allowedRealRoots.some((root) => insideRoot(root, realSkillDir))) {
+        if (!escapedByCandidate.has(candidate)) {
+          escapedByCandidate.set(candidate, { name: entry.name, source: directory.source });
+        }
         continue;
       }
       const sources = byRealDirectory.get(realSkillDir) ?? new Set<string>();
@@ -237,6 +295,24 @@ async function discoverHostSkills(
 
   const resources = await catalog.service.listResources({ includeArchived: false });
   const discovered: DiscoveredHostSkill[] = [];
+  for (const [candidate, escaped] of [...escapedByCandidate.entries()].sort(([left], [right]) =>
+    left.localeCompare(right, 'en')
+  )) {
+    const key = createHash('sha256').update(`escaped:\0${candidate}`).digest('hex').slice(0, 16);
+    discovered.push({
+      key,
+      name: escaped.name,
+      skillSlug: slugify(escaped.name) || `skill-${key.slice(0, 6)}`,
+      description: '',
+      sources: [escaped.source],
+      fileCount: 0,
+      totalBytes: 0,
+      packageHash: '',
+      importable: false,
+      skipReason: 'symlink_escapes_allowed_roots',
+      status: 'new'
+    });
+  }
   for (const [realSkillDir, sourceSet] of [...byRealDirectory.entries()].sort(([left], [right]) =>
     left.localeCompare(right, 'en')
   )) {
@@ -476,9 +552,12 @@ export function registerSkillImportRoutes(
 ): void {
   const directories = normalizeHostDirectories(hostSkillDirectories);
 
-  app.get('/api/skills/host-discovered', async () => ({
-    data: (await discoverHostSkills(catalog, directories)).map(publicDto)
-  }));
+  app.get('/api/skills/host-discovered', async (_request, reply) => {
+    reply.header('cache-control', 'no-store');
+    return {
+      data: (await discoverHostSkills(catalog, directories)).map(publicDto)
+    };
+  });
 
   app.post('/api/skills/import-host', async (request) => {
     const body = bodyObject(request.body);

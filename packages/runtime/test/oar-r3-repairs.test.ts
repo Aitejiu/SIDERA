@@ -155,6 +155,7 @@ rl.on('line', (line) => {
     }) + '\\n');
     return;
   }
+  if (msg.method === 'config/read') { process.stdout.write(JSON.stringify({ id: msg.id, result: { config: {} } }) + '\\n'); return; }
   process.stdout.write(JSON.stringify({ id: msg.id, result: {} }) + '\\n');
 });
 rl.on('close', () => process.exit(0));

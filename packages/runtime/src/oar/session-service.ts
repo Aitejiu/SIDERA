@@ -67,11 +67,13 @@ import type {
   RuntimeStore
 } from '../store.js';
 import {
+  DefaultOarRuntimeAdapter,
   classifyOarError,
   createDefaultOarRuntimeAdapter,
   formatOarModelSelection,
   type OarRuntimeAdapter
 } from './adapter.js';
+import { prepareIsolatedAgentHome } from './isolated-agent-home.js';
 import {
   optionsHasMcpCredentials,
   probeStrictFifoAvailable
@@ -582,6 +584,12 @@ export interface OarNativeSessionServiceOptions extends OarRuntimeEnvironmentOpt
   readonly resourceReader?: RuntimeResourceReader;
   readonly authorizer: RuntimeAuthorizer;
   readonly oarAdapter?: OarRuntimeAdapter;
+  /**
+   * Isolate per-agent runtime home directories under `<dataRoot>/isolated-homes/`.
+   * Defaults to `true` for the real `DefaultOarRuntimeAdapter` and `false` for
+   * injected fake/in-memory adapters in unit tests.
+   */
+  readonly isolateAgentHomes?: boolean;
   readonly probeFifoAvailable?: () => Promise<boolean>;
   readonly terminationTimeoutMs?: number;
   readonly now?: () => string;
@@ -802,6 +810,7 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
   readonly #resourceReader: RuntimeResourceReader | undefined;
   readonly #authorizer: RuntimeAuthorizer;
   readonly #oarAdapter: OarRuntimeAdapter;
+  readonly #isolateAgentHomes: boolean;
   readonly #envOptions: OarRuntimeEnvironmentOptions;
   readonly #probeFifoAvailable: () => Promise<boolean>;
   readonly #terminationTimeoutMs: number;
@@ -828,6 +837,8 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
     this.#resourceReader = options.resourceReader;
     this.#authorizer = options.authorizer;
     this.#oarAdapter = options.oarAdapter ?? createDefaultOarRuntimeAdapter();
+    this.#isolateAgentHomes =
+      options.isolateAgentHomes ?? this.#oarAdapter instanceof DefaultOarRuntimeAdapter;
     this.#envOptions = options;
     this.#probeFifoAvailable = options.probeFifoAvailable ?? defaultProbeFifoAvailable;
     this.#terminationTimeoutMs = Math.max(50, options.terminationTimeoutMs ?? DEFAULT_DISPOSE_TIMEOUT_MS);
@@ -909,6 +920,41 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
       this.#observedResourcesByHandle.set(handleId, map);
     }
     map.set(nativeName, state);
+  }
+
+  #applyAgentHomeIsolation(
+    sessionEnv: Record<string, string | null>,
+    kind: OarRuntimeKind,
+    scopeId: string,
+    authSource: RuntimeAuthSource,
+    resolvedEnv: ResolvedOarRuntimeEnvironment,
+    permissionProfile: ExecutionPermissionProfile,
+    modelSecretEntry?: readonly [string, string]
+  ): Record<string, string | null> {
+    if (!this.#isolateAgentHomes || this.#dataRoot.trim() === '') {
+      return sessionEnv;
+    }
+    // `builder_readonly` Codex uses DefaultOarRuntimeAdapter's dedicated
+    // `prepareIsolatedCodexBuilderHome`, which inspects the real host CODEX_HOME.
+    if (permissionProfile === 'builder_readonly' && kind === 'codex') {
+      return sessionEnv;
+    }
+    const isolated = prepareIsolatedAgentHome({
+      dataRoot: this.#dataRoot,
+      kind,
+      scopeId,
+      resolvedEnv,
+      copyNativeAuth: authSource === 'native_current',
+      ...(this.#envOptions.hostEnv === undefined ? {} : { hostEnv: this.#envOptions.hostEnv }),
+      ...(this.#envOptions.homeDirectory === undefined
+        ? {}
+        : { homeDirectory: this.#envOptions.homeDirectory })
+    });
+    const next: Record<string, string | null> = { ...sessionEnv, ...isolated.envOverrides };
+    if (modelSecretEntry !== undefined) {
+      next[modelSecretEntry[0]] = modelSecretEntry[1];
+    }
+    return next;
   }
 
   async prepare(request: RuntimePreparationRequest): Promise<RuntimePreparation> {
@@ -1512,14 +1558,27 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
       ...(effectiveVariant === undefined ? {} : { variant: effectiveVariant })
     };
     const agentId = agentIdFor(request.scopeId);
-    const sessionEnv = buildControlledSessionEnv(resolvedEnv.env, modelSecretEntry);
+    const sessionEnv = this.#applyAgentHomeIsolation(
+      buildControlledSessionEnv(resolvedEnv.env, modelSecretEntry),
+      kind,
+      request.scopeId,
+      authSource,
+      resolvedEnv,
+      permissionProfile,
+      modelSecretEntry
+    );
+    const hasExplicitInstructions = request.settings.instructions.some((line) => line.trim() !== '');
     const appendSystemPrompt =
-      preparedSkills.length > 0 && !onDemandMcpSkills
-        ? buildInlineRoleSkillSystemPrompt(
-            request.settings.instructions,
-            preparedSkills
-          )
-        : buildRoleSkillSystemPrompt(request.settings.instructions, preparedSkills);
+      refused.appendSystemPrompt !== undefined &&
+      preparedSkills.length === 0 &&
+      !hasExplicitInstructions
+        ? undefined
+        : preparedSkills.length > 0 && !onDemandMcpSkills
+          ? buildInlineRoleSkillSystemPrompt(
+              request.settings.instructions,
+              preparedSkills
+            )
+          : buildRoleSkillSystemPrompt(request.settings.instructions, preparedSkills);
 
     const preparationId = this.#idFactory();
     const createdAt = this.#now();
@@ -1768,6 +1827,14 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
       );
     }
     const appendSystemPrompt = buildRoleSkillSystemPrompt(persistedInstructions, []);
+    const reconstructedEnv = this.#applyAgentHomeIsolation(
+      buildControlledSessionEnv(resolvedEnv.env),
+      kind,
+      preparation.scopeId,
+      'native_current',
+      resolvedEnv,
+      permissionProfile
+    );
     return {
       preparationId: preparation.preparationId,
       runtimeId: preparation.runtimeId,
@@ -1787,7 +1854,7 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
       snapshotHash: preparation.snapshotHash,
       instructions: persistedInstructions,
       ...(appendSystemPrompt === undefined ? {} : { appendSystemPrompt }),
-      env: buildControlledSessionEnv(resolvedEnv.env),
+      env: reconstructedEnv,
       mcpServers: [],
       skills: [],
       refusedSessionOptions: {}
@@ -1883,7 +1950,13 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
         ctx.refusedSessionOptions.mcpServerCredentials !== undefined ||
         liveRefused.mcpServers !== undefined ||
         liveRefused.mcpServerCredentials !== undefined;
-      let effectiveAppendSystemPrompt = ctx.appendSystemPrompt;
+      let effectiveAppendSystemPrompt =
+        (ctx.refusedSessionOptions.appendSystemPrompt !== undefined ||
+          liveRefused.appendSystemPrompt !== undefined) &&
+        ctx.skills.length === 0 &&
+        !ctx.instructions.some((line) => line.trim() !== '')
+          ? undefined
+          : ctx.appendSystemPrompt;
       if (ctx.skills.length > 0) {
         if (supportsHttpMcp && !localMcpRefused) {
           skillServer = await startRoleSkillMcpServer(ctx.skills, {
@@ -2215,7 +2288,12 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
   async #openVerificationSession(
     installation: RuntimeInstallation,
     nativeSessionId: string,
-    directory: string
+    directory: string,
+    isolationContext?: {
+      readonly scopeId: string;
+      readonly authSource: RuntimeAuthSource;
+      readonly permissionProfile: ExecutionPermissionProfile;
+    }
   ): Promise<{ readonly matched: boolean; readonly confirmedId: string }> {
     if (this.#oarAdapter.openSession === undefined) {
       throw new RuntimeModuleError(
@@ -2232,7 +2310,18 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
         ? await this.#oarAdapter.refusedSessionOptions(kind, available)
         : (caps.refusedSessionOptions ?? {});
     const resolvedEnv = resolveOarRuntimeEnvironment(kind, this.#envOptions);
-    const baseEnv = buildControlledSessionEnv(resolvedEnv.env);
+    const controlledBaseEnv = buildControlledSessionEnv(resolvedEnv.env);
+    const baseEnv =
+      isolationContext === undefined
+        ? controlledBaseEnv
+        : this.#applyAgentHomeIsolation(
+            controlledBaseEnv,
+            kind,
+            isolationContext.scopeId,
+            isolationContext.authSource,
+            resolvedEnv,
+            isolationContext.permissionProfile
+          );
     const includeEnv = refused.env === undefined;
     const restricted = verificationOpenRestrictions(kind, baseEnv, includeEnv);
 
@@ -2274,11 +2363,22 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
       return 'unresolved';
     }
 
+    const rowPreparation = this.#store.getPreparation(row.preparationId);
+    const verifyIsolation = {
+      scopeId: row.scopeId,
+      authSource: (row.authSource === 'native_current'
+        ? 'native_current'
+        : 'workbench_credential') as RuntimeAuthSource,
+      permissionProfile: (rowPreparation?.resourceSnapshot?.permissionProfile ??
+        'standard') as ExecutionPermissionProfile
+    };
+
     try {
       const targetCheck = await this.#openVerificationSession(
         installation,
         row.nativeSessionId,
-        pending.targetDirectory
+        pending.targetDirectory,
+        verifyIsolation
       );
       if (targetCheck.matched) {
         const completed = this.#store.completeMove(
@@ -2317,7 +2417,8 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
       const sourceCheck = await this.#openVerificationSession(
         installation,
         row.nativeSessionId,
-        pending.fromDirectory
+        pending.fromDirectory,
+        verifyIsolation
       );
       if (sourceCheck.matched) {
         const cleared = this.#store.clearPendingMove(row.nativeSessionId, pending.reservationId);
@@ -2677,7 +2778,13 @@ export class OarNativeSessionService implements RuntimeNativeSessionService {
         const verified = await this.#openVerificationSession(
           installation,
           nativeSessionId,
-          targetDirectory
+          targetDirectory,
+          {
+            scopeId: row.scopeId,
+            authSource:
+              row.authSource === 'native_current' ? 'native_current' : 'workbench_credential',
+            permissionProfile: preparation?.resourceSnapshot?.permissionProfile ?? 'standard'
+          }
         );
         if (!verified.matched) {
           this.#store.clearPendingMove(nativeSessionId, reservationId);
