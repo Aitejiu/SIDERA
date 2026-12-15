@@ -192,6 +192,7 @@ export interface ProjectTaskSpaceSummary {
 export interface TaskItem {
   readonly taskId: string;
   readonly projectKey: string;
+  readonly demandId: string | null;
   readonly title: string;
   readonly category: TaskCategory;
   readonly status: TaskStatus;
@@ -341,6 +342,7 @@ export interface UpdateProjectBoardInput {
 
 export interface CreateTaskInput {
   readonly project?: string;
+  readonly demandId?: string | null;
   readonly title: string;
   readonly category?: TaskCategory;
   readonly status?: TaskStatus;
@@ -365,10 +367,12 @@ export interface CreateTaskInput {
 
 export interface ListTasksFilter {
   readonly status?: TaskStatus;
+  readonly demandId?: string;
   readonly includeArchived?: boolean;
 }
 
 export interface UpdateTaskInput {
+  readonly demandId?: string | null;
   readonly title?: string;
   readonly category?: TaskCategory;
   readonly status?: TaskStatus;
@@ -484,6 +488,38 @@ export interface TaskResolvedRole {
   readonly name: string;
   readonly archived: boolean;
   readonly permissionMode?: string | null;
+  readonly avatar?: string | null;
+  readonly studioAuthority?: boolean;
+}
+
+export interface TaskBridgeChatActivity {
+  readonly chatId: string;
+  readonly roleId: string;
+  readonly title: string;
+  readonly directory: string | null;
+  readonly branch: string | null;
+  readonly archived: boolean;
+  readonly runState: 'idle' | 'running' | 'queued' | 'waiting_answer' | 'paused_error';
+  readonly updatedAt: string;
+  readonly source: 'task' | 'dispatch' | 'peer_binding';
+  readonly dispatchId?: string;
+  readonly dispatchStatus?: 'running' | 'waiting_answer' | 'done' | 'escalated' | 'stopped';
+  readonly dispatchTitle?: string;
+  readonly hasPendingQuestion?: boolean;
+  readonly isReviewDispatch?: boolean;
+}
+
+export interface TaskProposedRoleDraft {
+  readonly draftId: string;
+  readonly name: string;
+  readonly preset?: 'manager' | 'coder' | 'designer' | 'reviewer' | 'qa' | 'assistant';
+  readonly runtimeKind?: string;
+  readonly model?: string;
+  readonly thinking?: string;
+  readonly permissionMode?: string;
+  readonly avatar?: string;
+  readonly description?: string;
+  readonly instructions?: string;
 }
 
 export interface TaskDispatchLifecycleEvent {
@@ -546,6 +582,18 @@ export interface TaskExecutionBridge {
     readonly operationId?: string;
   }): Promise<void>;
   resolveRole?(roleRef: string): Promise<TaskResolvedRole | null>;
+  listAllRoles?(): Promise<readonly TaskResolvedRole[]>;
+  listProjectActivity?(
+    projectKey: string,
+    extraChatIds?: readonly string[]
+  ): Promise<readonly TaskBridgeChatActivity[]>;
+  archiveEphemeralRoles?(roleIds: readonly string[]): Promise<void>;
+  unarchiveRole?(roleId: string): Promise<boolean>;
+  createProposedRole?(spec: TaskProposedRoleDraft): Promise<TaskResolvedRole>;
+  releaseCleanBranchWorktree?(
+    repoRoot: string,
+    branch: string
+  ): Promise<{ readonly released: boolean; readonly reason?: string }>;
   detectProjectDocs?(projectKey: string): Promise<readonly string[]>;
   provisionWorktree?(input: {
     readonly repoDir: string;

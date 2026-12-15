@@ -335,7 +335,8 @@ describe('TASK-SPACE-M1 redaction & FTS5 hybrid retriever', () => {
     try {
       expect(SERVER_TASK_SPACE_MIGRATIONS.map((m) => m.id)).toEqual([
         '0002-task-space',
-        '0003-task-space-collaboration'
+        '0003-task-space-collaboration',
+        '0004-task-space-demands'
       ]);
       applyTaskSpaceMigrations(db);
       const retriever = new TaskConversationRetriever(db);

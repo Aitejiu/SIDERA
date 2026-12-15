@@ -28,18 +28,33 @@ import { redactSharedConversationSecrets } from './redact.js';
 import type { TaskConversationRetriever } from './retriever.js';
 import {
   DEFAULT_AUTONOMY_MODE,
+  DEFAULT_PROJECT_AGENT_POOL,
   DEFAULT_PROJECT_CONVENTIONS_WITH_AUTONOMY,
   DEFAULT_PROJECT_OVERVIEW,
+  DEMAND_LIMITS,
+  hasNonDefaultAgentPool,
   hasProjectOverviewContent,
+  isAgentPoolMode,
+  isAgentRecruitingPolicy,
   isAutonomyMode,
+  isDemandNextStepOwner,
+  isDemandStatus,
   isProjectMilestoneStatus,
+  isProposedRolePreset,
   isWorkstreamGateState,
+  type AutonomyMode,
+  type DemandNextStepOwner,
+  type DemandRecord,
+  type DemandStatus,
+  type ProjectAgentPool,
   type ProjectConventionsWithAutonomy,
   type ProjectMemoNote,
   type ProjectMilestone,
   type ProjectOverview,
   type ProjectTaskSpaceWithOverview,
-  type ProjectWorkstreamRecord
+  type ProjectWorkstreamRecord,
+  type ProposedRoleSpec,
+  type WorkstreamGateState
 } from './types.js';
 
 interface SqliteSpaceRow {
@@ -50,6 +65,7 @@ interface SqliteSpaceRow {
   readonly blackboard_markdown: string;
   readonly conventions_json?: string;
   readonly roster_json?: string;
+  readonly agent_pool_json?: string;
   readonly revision: number;
   readonly created_at: string;
   readonly updated_at: string;
@@ -58,6 +74,7 @@ interface SqliteSpaceRow {
 interface SqliteTaskRow {
   readonly task_id: string;
   readonly project_key: string;
+  readonly demand_id?: string | null;
   readonly title: string;
   readonly category: string;
   readonly status: string;
@@ -114,6 +131,33 @@ interface SqliteShareRow {
   readonly revoked_at: string | null;
   readonly created_by: string;
   readonly created_at: string;
+}
+
+interface SqliteDemandRow {
+  readonly demand_id: string;
+  readonly project_key: string;
+  readonly title: string;
+  readonly status: string;
+  readonly next_step_text: string;
+  readonly next_step_owner: string;
+  readonly next_step_updated_at: string;
+  readonly brief_markdown: string;
+  readonly plan_summary: string;
+  readonly merge_summary: string;
+  readonly lead_role_id: string | null;
+  readonly branches_json: string;
+  readonly allow_paths_json: string;
+  readonly isolated_experiment: number;
+  readonly autonomy_mode_override: string | null;
+  readonly proposed_roles_json: string;
+  readonly ephemeral_role_ids_json: string;
+  readonly merge_commit_sha: string | null;
+  readonly legacy_migrated_key: string | null;
+  readonly sort_order: number;
+  readonly revision: number;
+  readonly archived_at: string | null;
+  readonly created_at: string;
+  readonly updated_at: string;
 }
 
 function parseStringList(raw: unknown): readonly string[] {
@@ -306,6 +350,131 @@ function serializeConventionsJson(
   return JSON.stringify({ ...conventions, projectOverview: overviewPayload });
 }
 
+function parseAgentPoolJson(raw: string | undefined): ProjectAgentPool {
+  if (!raw) return DEFAULT_PROJECT_AGENT_POOL;
+  try {
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+      return DEFAULT_PROJECT_AGENT_POOL;
+    }
+    const readSlot = (val: unknown): string | null =>
+      typeof val === 'string' && val.trim() !== '' ? val.trim() : null;
+    return {
+      mode: isAgentPoolMode(parsed.mode) ? parsed.mode : DEFAULT_PROJECT_AGENT_POOL.mode,
+      allowedRoleIds: [...new Set(parseStringList(parsed.allowedRoleIds).map((s) => s.trim()).filter(Boolean))],
+      recruitingPolicy: isAgentRecruitingPolicy(parsed.recruitingPolicy)
+        ? parsed.recruitingPolicy
+        : DEFAULT_PROJECT_AGENT_POOL.recruitingPolicy,
+      defaultReviewerRoleId: readSlot(parsed.defaultReviewerRoleId),
+      defaultVerifierRoleId: readSlot(parsed.defaultVerifierRoleId)
+    };
+  } catch {
+    return DEFAULT_PROJECT_AGENT_POOL;
+  }
+}
+
+function serializeAgentPoolJson(pool: ProjectAgentPool): string {
+  return hasNonDefaultAgentPool(pool) ? JSON.stringify(pool) : '{}';
+}
+
+function parseProposedRolesJson(raw: string | undefined): readonly ProposedRoleSpec[] {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    const out: ProposedRoleSpec[] = [];
+    for (const entry of parsed) {
+      if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) continue;
+      const r = entry as Record<string, unknown>;
+      if (typeof r.draftId !== 'string' || r.draftId === '' || typeof r.name !== 'string' || r.name === '') {
+        continue;
+      }
+      out.push({
+        draftId: r.draftId,
+        name: r.name,
+        ...(isProposedRolePreset(r.preset) ? { preset: r.preset } : {}),
+        ...(typeof r.runtimeKind === 'string' && r.runtimeKind !== '' ? { runtimeKind: r.runtimeKind } : {}),
+        ...(typeof r.model === 'string' && r.model !== '' ? { model: r.model } : {}),
+        ...(typeof r.thinking === 'string' && r.thinking !== '' ? { thinking: r.thinking } : {}),
+        ...(typeof r.permissionMode === 'string' && r.permissionMode !== '' ? { permissionMode: r.permissionMode } : {}),
+        ...(typeof r.avatar === 'string' && r.avatar !== '' ? { avatar: r.avatar } : {}),
+        ...(typeof r.description === 'string' ? { description: r.description } : {}),
+        ...(typeof r.instructions === 'string' ? { instructions: r.instructions } : {})
+      });
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+function mapDemandRow(row: SqliteDemandRow): DemandRecord {
+  return {
+    demandId: row.demand_id,
+    projectKey: row.project_key,
+    title: row.title,
+    status: isDemandStatus(row.status) ? row.status : 'active',
+    nextStepText: row.next_step_text,
+    nextStepOwner: isDemandNextStepOwner(row.next_step_owner) ? row.next_step_owner : 'none',
+    nextStepUpdatedAt: row.next_step_updated_at,
+    briefMarkdown: row.brief_markdown,
+    planSummary: row.plan_summary,
+    mergeSummary: row.merge_summary,
+    leadRoleId: row.lead_role_id,
+    branches: parseDependsOnJson(row.branches_json),
+    allowPaths: parseDependsOnJson(row.allow_paths_json),
+    isolatedExperiment: row.isolated_experiment === 1,
+    autonomyModeOverride: isAutonomyMode(row.autonomy_mode_override) ? row.autonomy_mode_override : null,
+    proposedRoles: parseProposedRolesJson(row.proposed_roles_json),
+    ephemeralRoleIds: parseDependsOnJson(row.ephemeral_role_ids_json),
+    mergeCommitSha: row.merge_commit_sha,
+    legacyMigratedKey: row.legacy_migrated_key,
+    sortOrder: row.sort_order,
+    revision: row.revision,
+    archivedAt: row.archived_at,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at
+  };
+}
+
+function mapWorkstreamGateToDemandStatus(gateState: WorkstreamGateState): DemandStatus {
+  switch (gateState) {
+    case 'merged_archived':
+      return 'archived';
+    case 'awaiting_plan_approval':
+      return 'awaiting_plan';
+    case 'awaiting_merge_approval':
+      return 'awaiting_merge';
+    case 'active':
+      return 'active';
+  }
+}
+
+function extractWorkstreamBranchPrefix(branch: string | null): string | null {
+  if (branch === null) return null;
+  const trimmed = branch.trim();
+  if (trimmed === '') return null;
+  const slash = trimmed.indexOf('/');
+  const head = slash >= 0 ? trimmed.slice(0, slash + 1) : '';
+  const tail = slash >= 0 ? trimmed.slice(slash + 1) : trimmed;
+  const dash = tail.indexOf('-');
+  if (dash > 0) return `${head}${tail.slice(0, dash + 1)}`;
+  return `${head}${tail}-`;
+}
+
+function truncateUtf8Bytes(value: string, maxBytes: number): string {
+  if (Buffer.byteLength(value, 'utf8') <= maxBytes) return value;
+  let out = '';
+  let used = 0;
+  for (const ch of Array.from(value)) {
+    const size = Buffer.byteLength(ch, 'utf8');
+    if (used + size + 3 > maxBytes) break;
+    out += ch;
+    used += size;
+  }
+  return `${out}…`;
+}
+
 function mapSpaceRow(row: SqliteSpaceRow): ProjectTaskSpaceWithOverview {
   return {
     projectKey: row.project_key,
@@ -316,6 +485,7 @@ function mapSpaceRow(row: SqliteSpaceRow): ProjectTaskSpaceWithOverview {
     conventions: parseConventionsJson(row.conventions_json),
     roster: parseRosterJson(row.roster_json),
     projectOverview: parseProjectOverviewJson(row.conventions_json),
+    agentPool: parseAgentPoolJson(row.agent_pool_json),
     revision: row.revision,
     createdAt: row.created_at,
     updatedAt: row.updated_at
@@ -331,6 +501,7 @@ function mapTaskRow(row: SqliteTaskRow): TaskItem {
   return {
     taskId: row.task_id,
     projectKey: row.project_key,
+    demandId: row.demand_id ?? null,
     title: row.title,
     category: row.category as TaskCategory,
     status: row.status as TaskStatus,
@@ -403,7 +574,7 @@ function mapShareRow(row: SqliteShareRow): TaskShare {
   };
 }
 
-function generateId(prefix: 'tsk' | 'hof' | 'shr'): string {
+function generateId(prefix: 'dmd' | 'tsk' | 'hof' | 'shr'): string {
   return `${prefix}_${randomBytes(8).toString('hex')}`;
 }
 
@@ -418,13 +589,57 @@ export interface UpdateSpaceStoreInput {
   readonly conventions?: ProjectConventionsWithAutonomy;
   readonly roster?: ProjectTeamRoster;
   readonly projectOverview?: ProjectOverview;
+  readonly agentPool?: ProjectAgentPool;
   readonly expectedRevision?: number;
   readonly nowIso: string;
+}
+
+export interface CreateDemandStoreInput {
+  readonly projectKey: string;
+  readonly defaultDisplayName: string;
+  readonly title: string;
+  readonly status: DemandStatus;
+  readonly nextStepText: string;
+  readonly nextStepOwner: DemandNextStepOwner;
+  readonly briefMarkdown: string;
+  readonly planSummary?: string;
+  readonly mergeSummary?: string;
+  readonly leadRoleId: string | null;
+  readonly branches: readonly string[];
+  readonly allowPaths: readonly string[];
+  readonly isolatedExperiment: boolean;
+  readonly autonomyModeOverride: AutonomyMode | null;
+  readonly proposedRoles: readonly ProposedRoleSpec[];
+  readonly ephemeralRoleIds?: readonly string[];
+  readonly mergeCommitSha?: string | null;
+  readonly legacyMigratedKey?: string | null;
+  readonly nowIso: string;
+}
+
+export interface UpdateDemandStorePatch {
+  readonly title?: string;
+  readonly status?: DemandStatus;
+  readonly nextStepText?: string;
+  readonly nextStepOwner?: DemandNextStepOwner;
+  readonly briefMarkdown?: string;
+  readonly appendBriefMarkdown?: string;
+  readonly planSummary?: string;
+  readonly mergeSummary?: string;
+  readonly leadRoleId?: string | null;
+  readonly branches?: readonly string[];
+  readonly allowPaths?: readonly string[];
+  readonly isolatedExperiment?: boolean;
+  readonly autonomyModeOverride?: AutonomyMode | null;
+  readonly proposedRoles?: readonly ProposedRoleSpec[];
+  readonly ephemeralRoleIds?: readonly string[];
+  readonly mergeCommitSha?: string | null;
+  readonly archivedAt?: string | null;
 }
 
 export interface CreateTaskStoreInput {
   readonly projectKey: string;
   readonly defaultDisplayName: string;
+  readonly demandId?: string | null;
   readonly title: string;
   readonly category: TaskCategory;
   readonly status: TaskStatus;
@@ -445,6 +660,7 @@ export interface CreateTaskStoreInput {
 }
 
 export interface UpdateTaskStorePatch {
+  readonly demandId?: string | null;
   readonly title?: string;
   readonly category?: TaskCategory;
   readonly status?: TaskStatus;
@@ -613,13 +829,14 @@ export class TaskSpaceStore {
           input.projectOverview ?? DEFAULT_PROJECT_OVERVIEW
         );
         const rosterJson = JSON.stringify(input.roster ?? DEFAULT_PROJECT_TEAM_ROSTER);
+        const agentPoolJson = serializeAgentPoolJson(input.agentPool ?? DEFAULT_PROJECT_AGENT_POOL);
         this.#db
           .prepare(
             `INSERT INTO task_spaces (
               project_key, display_name, manager_role_id, manager_chat_id,
-              blackboard_markdown, conventions_json, roster_json,
+              blackboard_markdown, conventions_json, roster_json, agent_pool_json,
               revision, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`
           )
           .run(
             input.projectKey,
@@ -629,6 +846,7 @@ export class TaskSpaceStore {
             blackboard,
             conventionsJson,
             rosterJson,
+            agentPoolJson,
             input.nowIso,
             input.nowIso
           );
@@ -669,6 +887,7 @@ export class TaskSpaceStore {
       const nextConventions = input.conventions ?? existing.conventions;
       const nextRoster = input.roster ?? existing.roster;
       const nextProjectOverview = input.projectOverview ?? existing.projectOverview;
+      const nextAgentPool = input.agentPool ?? existing.agentPool;
 
       const res = this.#db
         .prepare(
@@ -679,6 +898,7 @@ export class TaskSpaceStore {
                blackboard_markdown = ?,
                conventions_json = ?,
                roster_json = ?,
+               agent_pool_json = ?,
                revision = revision + 1,
                updated_at = ?
            WHERE project_key = ? AND revision = ?`
@@ -690,6 +910,7 @@ export class TaskSpaceStore {
           nextBlackboard,
           serializeConventionsJson(nextConventions, nextProjectOverview),
           JSON.stringify(nextRoster),
+          serializeAgentPoolJson(nextAgentPool),
           input.nowIso,
           input.projectKey,
           existing.revision
@@ -716,16 +937,17 @@ export class TaskSpaceStore {
       this.#db
         .prepare(
           `INSERT INTO task_items (
-            task_id, project_key, title, category, status, needs_me_reason,
+            task_id, project_key, demand_id, title, category, status, needs_me_reason,
             goal_summary, progress_summary, owner_role_id, active_chat_id,
             active_dispatch_id, worktree_path, branch,
             subtopic, depends_on_json, commit_sha, verification_status, verification_summary,
             sort_order, revision, archived_at, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, NULL, ?, ?)`
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, NULL, ?, ?)`
         )
         .run(
           taskId,
           input.projectKey,
+          input.demandId ?? null,
           input.title,
           input.category,
           input.status,
@@ -795,7 +1017,8 @@ export class TaskSpaceStore {
       const res = this.#db
         .prepare(
           `UPDATE task_items
-           SET title = ?,
+           SET demand_id = ?,
+               title = ?,
                category = ?,
                status = ?,
                needs_me_reason = ?,
@@ -818,6 +1041,7 @@ export class TaskSpaceStore {
            WHERE task_id = ? AND revision = ?`
         )
         .run(
+          patch.demandId === undefined ? existing.demandId : patch.demandId,
           patch.title ?? existing.title,
           patch.category ?? existing.category,
           nextStatus,
@@ -1059,6 +1283,601 @@ export class TaskSpaceStore {
     return rows.map(mapShareRow);
   }
 
+  listSharesByTaskIds(taskIds: readonly string[]): readonly TaskShare[] {
+    if (taskIds.length === 0) return [];
+    const placeholders = taskIds.map(() => '?').join(', ');
+    const rows = this.#db
+      .prepare(
+        `SELECT * FROM task_shares
+         WHERE task_id IN (${placeholders})
+         ORDER BY created_at DESC, share_id DESC`
+      )
+      .all(...taskIds) as SqliteShareRow[];
+    return rows.map(mapShareRow);
+  }
+
+  getDemand(demandId: string): DemandRecord | undefined {
+    const row = this.#db
+      .prepare('SELECT * FROM task_demands WHERE demand_id = ?')
+      .get(demandId) as SqliteDemandRow | undefined;
+    return row ? mapDemandRow(row) : undefined;
+  }
+
+  listDemandsByProject(
+    projectKey: string,
+    options: { readonly includeArchived?: boolean } = {}
+  ): readonly DemandRecord[] {
+    const whereArchive = options.includeArchived === false ? "AND status != 'archived'" : '';
+    const rows = this.#db
+      .prepare(
+        `SELECT * FROM task_demands
+         WHERE project_key = ? ${whereArchive}
+         ORDER BY sort_order ASC, updated_at DESC, demand_id ASC`
+      )
+      .all(projectKey) as SqliteDemandRow[];
+    return rows.map(mapDemandRow);
+  }
+
+  listAllDemands(): readonly DemandRecord[] {
+    const rows = this.#db
+      .prepare(
+        `SELECT * FROM task_demands
+         ORDER BY project_key ASC, sort_order ASC, updated_at DESC, demand_id ASC`
+      )
+      .all() as SqliteDemandRow[];
+    return rows.map(mapDemandRow);
+  }
+
+  listDemandsWithEphemeralRoles(): readonly DemandRecord[] {
+    const rows = this.#db
+      .prepare(
+        `SELECT * FROM task_demands
+         WHERE ephemeral_role_ids_json != '[]'
+         ORDER BY project_key ASC, updated_at DESC, demand_id ASC`
+      )
+      .all() as SqliteDemandRow[];
+    return rows.map(mapDemandRow);
+  }
+
+  #insertDemandRow(input: CreateDemandStoreInput): DemandRecord {
+    const maxOrderRow = this.#db
+      .prepare('SELECT MAX(sort_order) AS max_order FROM task_demands WHERE project_key = ?')
+      .get(input.projectKey) as { readonly max_order: number | null } | undefined;
+    const sortOrder = (maxOrderRow?.max_order ?? 0) + 1000;
+    const demandId = generateId('dmd');
+    const cleanBrief = redactSharedConversationSecrets(input.briefMarkdown);
+    if (Buffer.byteLength(cleanBrief, 'utf8') > DEMAND_LIMITS.maxBriefBytes) {
+      throw new TaskSpaceError(
+        400,
+        'invalid_request',
+        `'briefMarkdown' exceeds maximum size of ${DEMAND_LIMITS.maxBriefBytes} bytes.`
+      );
+    }
+    const archivedAt = input.status === 'archived' ? input.nowIso : null;
+    this.#db
+      .prepare(
+        `INSERT INTO task_demands (
+          demand_id, project_key, title, status,
+          next_step_text, next_step_owner, next_step_updated_at,
+          brief_markdown, plan_summary, merge_summary,
+          lead_role_id, branches_json, allow_paths_json,
+          isolated_experiment, autonomy_mode_override,
+          proposed_roles_json, ephemeral_role_ids_json,
+          merge_commit_sha, legacy_migrated_key,
+          sort_order, revision, archived_at, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)`
+      )
+      .run(
+        demandId,
+        input.projectKey,
+        input.title,
+        input.status,
+        input.nextStepText,
+        input.nextStepOwner,
+        input.nowIso,
+        cleanBrief,
+        input.planSummary ?? '',
+        input.mergeSummary ?? '',
+        input.leadRoleId,
+        JSON.stringify(input.branches),
+        JSON.stringify(input.allowPaths),
+        input.isolatedExperiment ? 1 : 0,
+        input.autonomyModeOverride,
+        JSON.stringify(input.proposedRoles),
+        JSON.stringify(input.ephemeralRoleIds ?? []),
+        input.mergeCommitSha ?? null,
+        input.legacyMigratedKey ?? null,
+        sortOrder,
+        archivedAt,
+        input.nowIso,
+        input.nowIso
+      );
+    return this.getDemand(demandId)!;
+  }
+
+  createDemand(
+    input: CreateDemandStoreInput
+  ): { readonly space: ProjectTaskSpaceWithOverview; readonly demand: DemandRecord } {
+    const run = this.#db.transaction(() => {
+      const space = this.#ensureSpaceRow(input.projectKey, input.defaultDisplayName, input.nowIso);
+      const demand = this.#insertDemandRow(input);
+      return { space, demand };
+    });
+    return run();
+  }
+
+  createDemandAndTask(
+    demandInput: CreateDemandStoreInput,
+    taskInput: Omit<CreateTaskStoreInput, 'demandId'>
+  ): {
+    readonly space: ProjectTaskSpaceWithOverview;
+    readonly demand: DemandRecord;
+    readonly task: TaskItem;
+  } {
+    const run = this.#db.transaction(() => {
+      const space = this.#ensureSpaceRow(
+        demandInput.projectKey,
+        demandInput.defaultDisplayName,
+        demandInput.nowIso
+      );
+      const demand = this.#insertDemandRow(demandInput);
+      const maxOrderRow = this.#db
+        .prepare(
+          'SELECT MAX(sort_order) AS max_order FROM task_items WHERE project_key = ? AND status = ?'
+        )
+        .get(taskInput.projectKey, taskInput.status) as
+        | { readonly max_order: number | null }
+        | undefined;
+      const sortOrder = (maxOrderRow?.max_order ?? 0) + 1000;
+      const taskId = generateId('tsk');
+      this.#db
+        .prepare(
+          `INSERT INTO task_items (
+            task_id, project_key, demand_id, title, category, status, needs_me_reason,
+            goal_summary, progress_summary, owner_role_id, active_chat_id,
+            active_dispatch_id, worktree_path, branch,
+            subtopic, depends_on_json, commit_sha, verification_status, verification_summary,
+            sort_order, revision, archived_at, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, NULL, ?, ?)`
+        )
+        .run(
+          taskId,
+          taskInput.projectKey,
+          demand.demandId,
+          taskInput.title,
+          taskInput.category,
+          taskInput.status,
+          taskInput.needsMeReason,
+          taskInput.goalSummary,
+          taskInput.progressSummary,
+          taskInput.ownerRoleId,
+          taskInput.activeChatId,
+          taskInput.activeDispatchId,
+          taskInput.worktreePath,
+          taskInput.branch,
+          taskInput.subtopic,
+          JSON.stringify(taskInput.dependsOnTaskIds),
+          taskInput.commitSha,
+          taskInput.verificationStatus,
+          taskInput.verificationSummary,
+          sortOrder,
+          taskInput.nowIso,
+          taskInput.nowIso
+        );
+      return { space, demand, task: this.getTask(taskId)! };
+    });
+    return run();
+  }
+
+  deleteDemand(demandId: string): void {
+    this.#db.prepare('DELETE FROM task_demands WHERE demand_id = ?').run(demandId);
+  }
+
+  updateDemand(
+    demandId: string,
+    patch: UpdateDemandStorePatch,
+    expectedRevision: number | undefined,
+    nowIso: string
+  ): DemandRecord {
+    const run = this.#db.transaction((): DemandRecord => {
+      const existing = this.getDemand(demandId);
+      if (existing === undefined) {
+        throw new TaskSpaceError(404, 'demand_not_found', `Demand '${demandId}' was not found.`);
+      }
+      if (expectedRevision !== undefined && existing.revision !== expectedRevision) {
+        throw new TaskSpaceError(
+          409,
+          'revision_conflict',
+          `Expected demand revision ${expectedRevision}, but current revision is ${existing.revision}.`
+        );
+      }
+      let nextBrief = existing.briefMarkdown;
+      if (patch.briefMarkdown !== undefined) {
+        nextBrief = redactSharedConversationSecrets(patch.briefMarkdown);
+      } else if (patch.appendBriefMarkdown !== undefined) {
+        const chunk = redactSharedConversationSecrets(patch.appendBriefMarkdown);
+        nextBrief =
+          existing.briefMarkdown.trim() === ''
+            ? chunk
+            : `${existing.briefMarkdown.replace(/\s+$/, '')}\n\n${chunk}`;
+      }
+      if (Buffer.byteLength(nextBrief, 'utf8') > DEMAND_LIMITS.maxBriefBytes) {
+        throw new TaskSpaceError(
+          400,
+          'invalid_request',
+          `'briefMarkdown' exceeds maximum size of ${DEMAND_LIMITS.maxBriefBytes} bytes.`
+        );
+      }
+      const nextStatus = patch.status ?? existing.status;
+      const nextStepText = patch.nextStepText ?? existing.nextStepText;
+      const nextStepOwner = patch.nextStepOwner ?? existing.nextStepOwner;
+      const nextStepUpdatedAt =
+        nextStepText !== existing.nextStepText || nextStepOwner !== existing.nextStepOwner
+          ? nowIso
+          : existing.nextStepUpdatedAt;
+      let nextArchivedAt = existing.archivedAt;
+      if (patch.archivedAt !== undefined) {
+        nextArchivedAt = patch.archivedAt;
+      } else if (nextStatus === 'archived' && existing.status !== 'archived') {
+        nextArchivedAt = nowIso;
+      } else if (nextStatus !== 'archived' && existing.status === 'archived') {
+        nextArchivedAt = null;
+      }
+      const res = this.#db
+        .prepare(
+          `UPDATE task_demands
+           SET title = ?,
+               status = ?,
+               next_step_text = ?,
+               next_step_owner = ?,
+               next_step_updated_at = ?,
+               brief_markdown = ?,
+               plan_summary = ?,
+               merge_summary = ?,
+               lead_role_id = ?,
+               branches_json = ?,
+               allow_paths_json = ?,
+               isolated_experiment = ?,
+               autonomy_mode_override = ?,
+               proposed_roles_json = ?,
+               ephemeral_role_ids_json = ?,
+               merge_commit_sha = ?,
+               archived_at = ?,
+               revision = revision + 1,
+               updated_at = ?
+           WHERE demand_id = ? AND revision = ?`
+        )
+        .run(
+          patch.title ?? existing.title,
+          nextStatus,
+          nextStepText,
+          nextStepOwner,
+          nextStepUpdatedAt,
+          nextBrief,
+          patch.planSummary ?? existing.planSummary,
+          patch.mergeSummary ?? existing.mergeSummary,
+          patch.leadRoleId === undefined ? existing.leadRoleId : patch.leadRoleId,
+          JSON.stringify(patch.branches ?? existing.branches),
+          JSON.stringify(patch.allowPaths ?? existing.allowPaths),
+          (patch.isolatedExperiment ?? existing.isolatedExperiment) ? 1 : 0,
+          patch.autonomyModeOverride === undefined
+            ? existing.autonomyModeOverride
+            : patch.autonomyModeOverride,
+          JSON.stringify(patch.proposedRoles ?? existing.proposedRoles),
+          JSON.stringify(patch.ephemeralRoleIds ?? existing.ephemeralRoleIds),
+          patch.mergeCommitSha === undefined ? existing.mergeCommitSha : patch.mergeCommitSha,
+          nextArchivedAt,
+          nowIso,
+          demandId,
+          existing.revision
+        );
+      if (res.changes !== 1) {
+        throw new TaskSpaceError(409, 'revision_conflict', 'Demand was modified concurrently.');
+      }
+      return this.getDemand(demandId)!;
+    });
+    return run();
+  }
+
+  appendBranchToDemand(demandId: string, branch: string, nowIso: string): DemandRecord | undefined {
+    const clean = branch.trim();
+    if (clean === '') return undefined;
+    const run = this.#db.transaction((): DemandRecord | undefined => {
+      const existing = this.getDemand(demandId);
+      if (existing === undefined) return undefined;
+      if (existing.branches.includes(clean)) return existing;
+      if (existing.branches.length >= DEMAND_LIMITS.maxBranches) return existing;
+      const nextBranches = [...existing.branches, clean];
+      this.#db
+        .prepare(
+          `UPDATE task_demands
+           SET branches_json = ?, revision = revision + 1, updated_at = ?
+           WHERE demand_id = ? AND revision = ?`
+        )
+        .run(JSON.stringify(nextBranches), nowIso, demandId, existing.revision);
+      return this.getDemand(demandId);
+    });
+    return run();
+  }
+
+  registerEphemeralRoleOnDemand(
+    demandId: string,
+    roleId: string,
+    archivedRoleIds: ReadonlySet<string>,
+    maxQuota: number,
+    nowIso: string
+  ): DemandRecord {
+    const run = this.#db.transaction((): DemandRecord => {
+      const existing = this.getDemand(demandId);
+      if (existing === undefined) {
+        throw new TaskSpaceError(404, 'demand_not_found', `Demand '${demandId}' was not found.`);
+      }
+      if (existing.status === 'archived') {
+        throw new TaskSpaceError(
+          409,
+          'demand_archived',
+          `Demand '${demandId}' is archived and cannot accept new ephemeral roles.`
+        );
+      }
+      if (existing.ephemeralRoleIds.includes(roleId)) {
+        return existing;
+      }
+      const activeCount = existing.ephemeralRoleIds.filter((id) => !archivedRoleIds.has(id)).length;
+      if (activeCount >= maxQuota) {
+        throw new TaskSpaceError(
+          409,
+          'ephemeral_role_quota_exceeded',
+          `Demand '${demandId}' already has ${activeCount} active ephemeral role(s) (max ${maxQuota}).`
+        );
+      }
+      const nextIds = [...existing.ephemeralRoleIds, roleId];
+      const res = this.#db
+        .prepare(
+          `UPDATE task_demands
+           SET ephemeral_role_ids_json = ?, revision = revision + 1, updated_at = ?
+           WHERE demand_id = ? AND revision = ?`
+        )
+        .run(JSON.stringify(nextIds), nowIso, demandId, existing.revision);
+      if (res.changes !== 1) {
+        throw new TaskSpaceError(409, 'revision_conflict', 'Demand was modified concurrently.');
+      }
+      return this.getDemand(demandId)!;
+    });
+    return run();
+  }
+
+  removeEphemeralRoleFromDemand(
+    demandId: string,
+    roleId: string,
+    nowIso: string
+  ): DemandRecord | undefined {
+    const run = this.#db.transaction((): DemandRecord | undefined => {
+      const existing = this.getDemand(demandId);
+      if (existing === undefined || !existing.ephemeralRoleIds.includes(roleId)) return existing;
+      const nextIds = existing.ephemeralRoleIds.filter((id) => id !== roleId);
+      this.#db
+        .prepare(
+          `UPDATE task_demands
+           SET ephemeral_role_ids_json = ?, revision = revision + 1, updated_at = ?
+           WHERE demand_id = ? AND revision = ?`
+        )
+        .run(JSON.stringify(nextIds), nowIso, demandId, existing.revision);
+      return this.getDemand(demandId);
+    });
+    return run();
+  }
+
+  syncLegacyMigratedDemandFromWorkstream(
+    projectKey: string,
+    ws: ProjectWorkstreamRecord,
+    nowIso: string
+  ): void {
+    const run = this.#db.transaction(() => {
+      const row = this.#db
+        .prepare(
+          `SELECT * FROM task_demands
+           WHERE project_key = ? AND legacy_migrated_key = ?
+           LIMIT 1`
+        )
+        .get(projectKey, ws.key) as SqliteDemandRow | undefined;
+      if (row === undefined) return;
+      const nextStatus = mapWorkstreamGateToDemandStatus(ws.gateState);
+      const nextArchivedAt =
+        nextStatus === 'archived' ? (ws.archivedAt ?? row.archived_at ?? nowIso) : null;
+      const nextOwner: DemandNextStepOwner =
+        nextStatus === 'awaiting_plan' || nextStatus === 'awaiting_merge'
+          ? 'human'
+          : nextStatus === 'archived'
+            ? 'none'
+            : 'manager';
+      this.#db
+        .prepare(
+          `UPDATE task_demands
+           SET title = ?,
+               status = ?,
+               next_step_owner = ?,
+               isolated_experiment = ?,
+               plan_summary = ?,
+               merge_summary = ?,
+               archived_at = ?,
+               revision = revision + 1,
+               updated_at = ?
+           WHERE demand_id = ?`
+        )
+        .run(
+          ws.title,
+          nextStatus,
+          nextOwner,
+          ws.isolatedExperiment ? 1 : 0,
+          ws.planSummary,
+          ws.mergeSummary,
+          nextArchivedAt,
+          nowIso,
+          row.demand_id
+        );
+    });
+    run();
+  }
+
+  migrateLegacyWorkstreamsToDemandsIfNeeded(
+    projectKey: string,
+    nowIso: string
+  ): { readonly migrated: boolean; readonly blackboardCleared: boolean } {
+    const run = this.#db.transaction(() => {
+      const space = this.getSpace(projectKey);
+      if (space === undefined || space.projectOverview.workstreams.length === 0) {
+        return { migrated: false, blackboardCleared: false };
+      }
+      const existingMigrated = this.#db
+        .prepare(
+          `SELECT COUNT(*) AS cnt FROM task_demands
+           WHERE project_key = ? AND legacy_migrated_key IS NOT NULL`
+        )
+        .get(projectKey) as { readonly cnt: number };
+      if (existingMigrated.cnt > 0) {
+        return { migrated: false, blackboardCleared: false };
+      }
+
+      const workstreams = space.projectOverview.workstreams;
+      const orphanTasks = (
+        this.#db
+          .prepare(
+            `SELECT * FROM task_items
+             WHERE project_key = ? AND demand_id IS NULL
+             ORDER BY sort_order ASC, created_at ASC, task_id ASC`
+          )
+          .all(projectKey) as SqliteTaskRow[]
+      ).map(mapTaskRow);
+      const activeOrphans = orphanTasks.filter((t) => t.archivedAt === null);
+      const allOrphansDone =
+        activeOrphans.length > 0 && activeOrphans.every((t) => t.status === 'done');
+      const isSingleArchived =
+        workstreams.length === 1 && workstreams[0]!.gateState === 'merged_archived';
+      const shouldFoldBlackboard = isSingleArchived && space.blackboardMarkdown.trim() !== '';
+
+      const claimedTaskIds = new Set<string>();
+      const maxOrderRow = this.#db
+        .prepare('SELECT MAX(sort_order) AS max_order FROM task_demands WHERE project_key = ?')
+        .get(projectKey) as { readonly max_order: number | null } | undefined;
+      let sortOrder = maxOrderRow?.max_order ?? 0;
+
+      const insertStmt = this.#db.prepare(
+        `INSERT INTO task_demands (
+          demand_id, project_key, title, status,
+          next_step_text, next_step_owner, next_step_updated_at,
+          brief_markdown, plan_summary, merge_summary,
+          lead_role_id, branches_json, allow_paths_json,
+          isolated_experiment, autonomy_mode_override,
+          proposed_roles_json, ephemeral_role_ids_json,
+          merge_commit_sha, legacy_migrated_key,
+          sort_order, revision, archived_at, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, '', ?, ?, ?, ?, ?, NULL, ?, '[]', ?, NULL, '[]', '[]', ?, ?, ?, 1, ?, ?, ?)`
+      );
+      const bindTaskStmt = this.#db.prepare(
+        'UPDATE task_items SET demand_id = ? WHERE task_id = ? AND demand_id IS NULL'
+      );
+
+      for (const ws of workstreams) {
+        const directMatches = orphanTasks.filter((t) => {
+          if (claimedTaskIds.has(t.taskId)) return false;
+          if (ws.branch !== null && t.branch !== null && t.branch === ws.branch) return true;
+          if (ws.subtopic !== null && t.subtopic !== null && t.subtopic === ws.subtopic) return true;
+          return false;
+        });
+        const matchedMap = new Map<string, TaskItem>(directMatches.map((t) => [t.taskId, t]));
+
+        if (isSingleArchived && allOrphansDone) {
+          const seedBranch = ws.branch ?? directMatches.find((t) => t.branch !== null)?.branch ?? null;
+          const prefix = extractWorkstreamBranchPrefix(seedBranch);
+          if (prefix !== null) {
+            for (const t of orphanTasks) {
+              if (claimedTaskIds.has(t.taskId) || matchedMap.has(t.taskId)) continue;
+              if (t.status === 'done' && t.branch !== null && t.branch.startsWith(prefix)) {
+                matchedMap.set(t.taskId, t);
+              }
+            }
+          }
+        }
+
+        const matchedTasks = [...matchedMap.values()];
+        for (const t of matchedTasks) claimedTaskIds.add(t.taskId);
+
+        const branchSet = new Set<string>();
+        if (ws.branch !== null && ws.branch.trim() !== '') branchSet.add(ws.branch.trim());
+        for (const t of matchedTasks) {
+          if (t.branch !== null && t.branch.trim() !== '') branchSet.add(t.branch.trim());
+        }
+        const branches = [...branchSet].slice(0, DEMAND_LIMITS.maxBranches);
+
+        let mergeCommitSha: string | null = null;
+        if (ws.gateState === 'merged_archived') {
+          let latestAt = '';
+          for (const t of matchedTasks) {
+            if (t.commitSha !== null && t.commitSha.trim() !== '' && t.updatedAt >= latestAt) {
+              mergeCommitSha = t.commitSha.trim();
+              latestAt = t.updatedAt;
+            }
+          }
+        }
+
+        const status = mapWorkstreamGateToDemandStatus(ws.gateState);
+        const owner: DemandNextStepOwner =
+          status === 'awaiting_plan' || status === 'awaiting_merge'
+            ? 'human'
+            : status === 'archived'
+              ? 'none'
+              : 'manager';
+        const archivedAt = status === 'archived' ? (ws.archivedAt ?? ws.updatedAt ?? nowIso) : null;
+        const briefMarkdown = shouldFoldBlackboard
+          ? truncateUtf8Bytes(
+              redactSharedConversationSecrets(space.blackboardMarkdown),
+              DEMAND_LIMITS.maxBriefBytes
+            )
+          : '';
+        sortOrder += 1000;
+        const demandId = generateId('dmd');
+        const createdAt = ws.updatedAt || nowIso;
+
+        insertStmt.run(
+          demandId,
+          projectKey,
+          ws.title.slice(0, DEMAND_LIMITS.maxTitleChars) || ws.key,
+          status,
+          owner,
+          createdAt,
+          briefMarkdown,
+          ws.planSummary,
+          ws.mergeSummary,
+          JSON.stringify(branches),
+          ws.isolatedExperiment ? 1 : 0,
+          mergeCommitSha,
+          ws.key,
+          sortOrder,
+          archivedAt,
+          createdAt,
+          ws.updatedAt || nowIso
+        );
+
+        for (const t of matchedTasks) {
+          bindTaskStmt.run(demandId, t.taskId);
+        }
+      }
+
+      if (shouldFoldBlackboard) {
+        this.#db
+          .prepare(
+            `UPDATE task_spaces
+             SET blackboard_markdown = '', revision = revision + 1, updated_at = ?
+             WHERE project_key = ?`
+          )
+          .run(nowIso, projectKey);
+      }
+
+      return { migrated: true, blackboardCleared: shouldFoldBlackboard };
+    });
+    return run();
+  }
+
   listBlackboardSharesByProject(projectKey: string): readonly TaskShare[] {
     const rows = this.#db
       .prepare(
@@ -1086,16 +1905,20 @@ export class TaskSpaceStore {
     return counts;
   }
 
-  #ensureSpaceRow(projectKey: string, defaultDisplayName: string, nowIso: string): ProjectTaskSpace {
+  #ensureSpaceRow(
+    projectKey: string,
+    defaultDisplayName: string,
+    nowIso: string
+  ): ProjectTaskSpaceWithOverview {
     const existing = this.getSpace(projectKey);
     if (existing !== undefined) return existing;
     this.#db
       .prepare(
         `INSERT INTO task_spaces (
           project_key, display_name, manager_role_id, manager_chat_id,
-          blackboard_markdown, conventions_json, roster_json,
+          blackboard_markdown, conventions_json, roster_json, agent_pool_json,
           revision, created_at, updated_at
-        ) VALUES (?, ?, NULL, NULL, '', '{}', '{}', 1, ?, ?)`
+        ) VALUES (?, ?, NULL, NULL, '', '{}', '{}', '{}', 1, ?, ?)`
       )
       .run(projectKey, defaultDisplayName, nowIso, nowIso);
     return this.getSpace(projectKey)!;

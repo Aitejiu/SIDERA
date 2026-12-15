@@ -13,6 +13,12 @@ import {
   type ChatSummary
 } from '@sidera/chat';
 
+import {
+  isExecutionPermissionMode,
+  type ExecutionPermissionMode,
+  type ModelSelection
+} from '@sidera/runtime';
+
 import { CliHttpError } from '../cli/auth.js';
 import type { DispatchCoordinator, DispatchRecord } from '../cli/dispatch-coordinator.js';
 import type { UiEventBus } from '../cli/ui-events.js';
@@ -24,10 +30,12 @@ import {
   PROJECT_DOC_CANDIDATES,
   TaskSpaceError,
   type ProjectIdentity,
+  type TaskBridgeChatActivity,
   type TaskCompletedTurnsRead,
   type TaskConversationTurn,
   type TaskExecutionBridge,
   type TaskExecutionPulse,
+  type TaskProposedRoleDraft,
   type TaskResolvedRole
 } from './contracts.js';
 
@@ -771,7 +779,9 @@ export function createServerTaskExecutionBridge(
             roleId: role.roleId,
             name: role.name,
             archived: role.archived,
-            permissionMode: role.permissionMode ?? null
+            permissionMode: role.permissionMode ?? null,
+            avatar: role.avatar ?? null,
+            studioAuthority: role.studioAuthority === true
           };
         } catch {
           return null;
@@ -802,8 +812,301 @@ export function createServerTaskExecutionBridge(
         roleId: picked.roleId,
         name: picked.name,
         archived: picked.archived,
-        permissionMode: picked.permissionMode ?? null
+        permissionMode: picked.permissionMode ?? null,
+        avatar: picked.avatar ?? null,
+        studioAuthority: picked.studioAuthority === true
       };
+    },
+
+    async listAllRoles(): Promise<readonly TaskResolvedRole[]> {
+      const roles = await catalog.service.listRoles({ includeArchived: true });
+      return roles.map((role) => ({
+        roleId: role.roleId,
+        name: role.name,
+        archived: role.archived,
+        permissionMode: role.permissionMode ?? null,
+        avatar: role.avatar ?? null,
+        studioAuthority: role.studioAuthority === true
+      }));
+    },
+
+    async listProjectActivity(
+      projectKey: string,
+      extraChatIds: readonly string[] = []
+    ): Promise<readonly TaskBridgeChatActivity[]> {
+      const [allChats, allDispatches, bindings] = await Promise.all([
+        chat.service.list({ includeArchived: true }),
+        Promise.resolve(dispatchCoordinator.listDispatches()),
+        Promise.resolve(dispatchCoordinator.listPeerBranchBindings({ repoRoot: projectKey }))
+      ]);
+      const chatById = new Map<string, ChatSummary>();
+      for (const summary of allChats) {
+        chatById.set(summary.chatId, summary);
+      }
+
+      const computeRunState = (
+        summary: ChatSummary | undefined,
+        dispatch: DispatchRecord | undefined
+      ): TaskBridgeChatActivity['runState'] => {
+        if (summary === undefined || summary.status === 'archived') {
+          return 'idle';
+        }
+        if (
+          dispatch?.status === 'waiting_answer' &&
+          dispatch.pendingQuestionId !== null &&
+          dispatch.pendingQuestion !== null
+        ) {
+          return 'waiting_answer';
+        }
+        if (summary.currentExecutionId !== undefined) return 'running';
+        if (dispatch?.status === 'escalated' || summary.queuePaused === true) {
+          return 'paused_error';
+        }
+        if (dispatch?.status === 'running') return 'running';
+        if (summary.currentInputId !== undefined) return 'queued';
+        return 'idle';
+      };
+
+      const activities: TaskBridgeChatActivity[] = [];
+      const seenExtra = new Set<string>();
+      const repoPrefix = `${projectKey}${path.sep}`;
+
+      for (const dispatch of allDispatches) {
+        const matchesRepo =
+          dispatch.repoRoot === projectKey ||
+          dispatch.worktreePath === projectKey ||
+          dispatch.worktreePath.startsWith(repoPrefix);
+        if (!matchesRepo) continue;
+        const summary = chatById.get(dispatch.workerChatId);
+        if (summary === undefined) continue;
+        seenExtra.add(summary.chatId);
+        const isArchived = summary.status === 'archived';
+        const isReviewDispatch =
+          dispatch.title.startsWith('[CodeReview]') ||
+          dispatch.title.startsWith('[QA Verify]') ||
+          summary.settings.permissionMode === 'plan';
+        activities.push({
+          chatId: summary.chatId,
+          roleId: summary.roleId,
+          title: summary.title,
+          directory: dispatch.worktreePath || summary.directory || null,
+          branch: dispatch.branch ?? null,
+          archived: isArchived,
+          runState: computeRunState(summary, dispatch),
+          updatedAt: summary.updatedAt > dispatch.updatedAt ? summary.updatedAt : dispatch.updatedAt,
+          source: 'dispatch',
+          dispatchId: dispatch.dispatchId,
+          dispatchStatus: dispatch.status,
+          dispatchTitle: dispatch.title,
+          hasPendingQuestion:
+            !isArchived &&
+            dispatch.status === 'waiting_answer' &&
+            dispatch.pendingQuestionId !== null &&
+            dispatch.pendingQuestion !== null,
+          isReviewDispatch
+        });
+      }
+
+      for (const binding of bindings) {
+        const summary = chatById.get(binding.chatId);
+        if (summary === undefined) continue;
+        seenExtra.add(summary.chatId);
+        activities.push({
+          chatId: summary.chatId,
+          roleId: summary.roleId,
+          title: summary.title,
+          directory: binding.worktreePath ?? summary.directory ?? null,
+          branch: binding.branch,
+          archived: summary.status === 'archived',
+          runState: computeRunState(summary, undefined),
+          updatedAt: summary.updatedAt > binding.updatedAt ? summary.updatedAt : binding.updatedAt,
+          source: 'peer_binding'
+        });
+      }
+
+      for (const chatId of extraChatIds) {
+        if (seenExtra.has(chatId)) continue;
+        const summary = chatById.get(chatId);
+        if (summary === undefined) continue;
+        seenExtra.add(chatId);
+        activities.push({
+          chatId: summary.chatId,
+          roleId: summary.roleId,
+          title: summary.title,
+          directory: summary.directory ?? null,
+          branch: null,
+          archived: summary.status === 'archived',
+          runState: computeRunState(summary, undefined),
+          updatedAt: summary.updatedAt,
+          source: 'task'
+        });
+      }
+
+      return activities;
+    },
+
+    async archiveEphemeralRoles(roleIds: readonly string[]): Promise<void> {
+      const unique = [...new Set(roleIds.filter((id) => id.trim() !== ''))];
+      for (const roleId of unique) {
+        try {
+          const role = await catalog.service.getRole({ roleId });
+          if (role.archived) continue;
+          await catalog.service.archiveRole(role.roleId, role.revision);
+          uiEvents.publish({ type: 'catalog.changed', resource: 'roles', resourceId: role.roleId });
+        } catch {
+          // Best-effort idempotent archival when role is missing or already archived.
+        }
+      }
+    },
+
+    async unarchiveRole(roleId: string): Promise<boolean> {
+      let role;
+      try {
+        role = await catalog.service.getRole({ roleId });
+      } catch (error) {
+        if (error instanceof CatalogModuleError && error.code === 'role_not_found') {
+          return false;
+        }
+        throw mapExternalError(error);
+      }
+      if (!role.archived) return true;
+      if (catalog.service.unarchiveRole === undefined) {
+        throw new TaskSpaceError(
+          503,
+          'catalog_unavailable',
+          'Role unarchive is not supported by this catalog service.'
+        );
+      }
+      try {
+        await catalog.service.unarchiveRole(role.roleId, role.revision);
+        uiEvents.publish({ type: 'catalog.changed', resource: 'roles', resourceId: role.roleId });
+        return true;
+      } catch (error) {
+        throw mapExternalError(error);
+      }
+    },
+
+    async createProposedRole(spec: TaskProposedRoleDraft): Promise<TaskResolvedRole> {
+      try {
+        const presetDefaults: Readonly<
+          Record<
+            NonNullable<TaskProposedRoleDraft['preset']>,
+            {
+              readonly avatar: string;
+              readonly permissionMode?: ExecutionPermissionMode;
+              readonly studioAuthority: boolean;
+              readonly description: string;
+            }
+          >
+        > = {
+          manager: { avatar: 'pixel:manager', permissionMode: 'full-access', studioAuthority: true, description: '统筹项目需求与团队协作' },
+          coder: { avatar: 'pixel:coder', permissionMode: 'full-access', studioAuthority: false, description: '按有界计划编写代码与测试' },
+          designer: { avatar: 'pixel:designer', permissionMode: 'full-access', studioAuthority: false, description: '负责界面视觉层级与交互设计' },
+          reviewer: { avatar: 'pixel:reviewer', permissionMode: 'plan', studioAuthority: false, description: '只读独立代码审查' },
+          qa: { avatar: 'pixel:qa', permissionMode: 'full-access', studioAuthority: false, description: '独立测试与黑盒核验' },
+          assistant: { avatar: 'pixel:assistant', studioAuthority: false, description: '轻量通用问答与整理助手' }
+        };
+        const preset = spec.preset !== undefined ? presetDefaults[spec.preset] : undefined;
+
+        let model: ModelSelection | undefined;
+        if (spec.model !== undefined && spec.model.trim() !== '') {
+          const trimmed = spec.model.trim();
+          const slash = trimmed.indexOf('/');
+          if (slash <= 0 || slash === trimmed.length - 1) {
+            throw new TaskSpaceError(
+              400,
+              'invalid_request',
+              `Proposed role '${spec.name}' model must be '<providerId>/<modelId>'.`
+            );
+          }
+          model = { providerId: trimmed.slice(0, slash), modelId: trimmed.slice(slash + 1) };
+        }
+        const thinking =
+          spec.thinking !== undefined && spec.thinking.trim() !== ''
+            ? { variant: spec.thinking.trim() }
+            : undefined;
+        let permissionMode: ExecutionPermissionMode | undefined = preset?.permissionMode;
+        if (spec.permissionMode !== undefined) {
+          if (!isExecutionPermissionMode(spec.permissionMode)) {
+            throw new TaskSpaceError(
+              400,
+              'invalid_request',
+              `Proposed role '${spec.name}' has invalid permissionMode '${spec.permissionMode}'.`
+            );
+          }
+          permissionMode = spec.permissionMode;
+        }
+
+        let runtimeConfigId: string | undefined;
+        if (spec.runtimeKind !== undefined && spec.runtimeKind.trim() !== '') {
+          const rawKind = spec.runtimeKind.trim();
+          const configs = await catalog.service.listRuntimeConfigs({ includeArchived: false });
+          if (UUID_PATTERN.test(rawKind)) {
+            const matched = configs.find(
+              (c) => c.runtimeConfigId === rawKind || c.runtimeId === rawKind
+            );
+            runtimeConfigId = matched?.runtimeConfigId;
+          } else {
+            const lower = rawKind.toLowerCase();
+            const matched = configs.find(
+              (c) =>
+                c.model?.providerId.toLowerCase() === lower ||
+                c.name.toLowerCase().includes(lower)
+            );
+            runtimeConfigId = matched?.runtimeConfigId;
+          }
+        }
+
+        const created = await catalog.service.createRole({
+          name: spec.name,
+          ...(spec.description !== undefined
+            ? { description: spec.description }
+            : preset !== undefined
+              ? { description: preset.description }
+              : {}),
+          ...(spec.instructions !== undefined ? { instructions: spec.instructions } : {}),
+          ...(spec.avatar !== undefined
+            ? { avatar: spec.avatar }
+            : preset !== undefined
+              ? { avatar: preset.avatar }
+              : {}),
+          ...(preset !== undefined ? { studioAuthority: preset.studioAuthority } : {}),
+          ...(runtimeConfigId !== undefined ? { runtimeConfigId } : {}),
+          ...(model !== undefined ? { model } : {}),
+          ...(thinking !== undefined ? { thinking } : {}),
+          ...(permissionMode !== undefined ? { permissionMode } : {})
+        });
+        uiEvents.publish({ type: 'catalog.changed', resource: 'roles', resourceId: created.roleId });
+        return {
+          roleId: created.roleId,
+          name: created.name,
+          archived: created.archived,
+          permissionMode: created.permissionMode ?? null,
+          avatar: created.avatar ?? null,
+          studioAuthority: created.studioAuthority === true
+        };
+      } catch (error) {
+        throw mapExternalError(error);
+      }
+    },
+
+    async releaseCleanBranchWorktree(
+      repoRoot: string,
+      branch: string
+    ): Promise<{ readonly released: boolean; readonly reason?: string }> {
+      if (deps.worktreeManager === undefined) {
+        return { released: false, reason: 'unavailable' };
+      }
+      try {
+        const res = await deps.worktreeManager.releaseCleanBranchWorktree({
+          caller: { mode: 'local_owner', orchestrationDepth: 0 },
+          repoRoot,
+          branch
+        });
+        return res.released ? { released: true } : { released: false, reason: res.reason };
+      } catch {
+        return { released: false, reason: 'release_failed' };
+      }
     },
 
     async detectProjectDocs(projectKey: string): Promise<readonly string[]> {

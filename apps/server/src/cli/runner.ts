@@ -1136,6 +1136,10 @@ export async function runSideraCli(
             : {}),
           ...(typeof flags['--avatar'] === 'string' ? { avatar: flags['--avatar'].trim() } : {}),
           ...(studioAuthority === undefined ? {} : { studioAuthority }),
+          ...(typeof flags['--ephemeral-demand'] === 'string' &&
+          flags['--ephemeral-demand'].trim() !== ''
+            ? { ephemeralDemandId: flags['--ephemeral-demand'].trim() }
+            : {}),
           ...(typeof flags['--description'] === 'string' ? { description: flags['--description'] } : {}),
           ...(instructions === undefined ? {} : { instructions })
         });
@@ -1659,6 +1663,9 @@ export async function runSideraCli(
           ...(typeof flags['--task'] === 'string' && flags['--task'].trim() !== ''
             ? { taskId: flags['--task'].trim() }
             : {}),
+          ...(typeof flags['--demand'] === 'string' && flags['--demand'].trim() !== ''
+            ? { demandId: flags['--demand'].trim() }
+            : {}),
           ...(typeof flags['--topic'] === 'string' && flags['--topic'].trim() !== ''
             ? { topic: flags['--topic'].trim() }
             : {}),
@@ -1900,6 +1907,9 @@ export async function runSideraCli(
         const project = resolveTaskProjectParam(flags, connection.mode, cwd);
         const params = new URLSearchParams();
         if (project !== undefined) params.set('project', project);
+        if (typeof flags['--demand'] === 'string' && flags['--demand'].trim() !== '') {
+          params.set('demandId', flags['--demand'].trim());
+        }
         if (typeof flags['--status'] === 'string') params.set('status', flags['--status'].trim());
         if (flags['--include-archived'] === true) params.set('includeArchived', 'true');
         const qs = params.toString() === '' ? '' : `?${params.toString()}`;
@@ -1981,11 +1991,75 @@ export async function runSideraCli(
           typeof flags['--depends-on'] === 'string'
             ? parseCommaSeparatedList(flags['--depends-on'])
             : undefined;
+        const rawDemand =
+          typeof flags['--demand'] === 'string' ? flags['--demand'].trim() : undefined;
+        const demandOnly = flags['--demand-only'] === true;
+        if (demandOnly && rawDemand !== undefined && rawDemand !== 'new') {
+          throw new CliClientError(
+            'cli_usage_error',
+            "Flag '--demand-only' can only be used with '--demand new' or without '--demand'.",
+            2
+          );
+        }
+        const rawStatus =
+          typeof flags['--status'] === 'string' ? flags['--status'].trim() : undefined;
+        if (demandOnly) {
+          if (
+            rawStatus !== undefined &&
+            rawStatus !== 'inbox' &&
+            rawStatus !== 'active' &&
+            rawStatus !== 'awaiting_plan'
+          ) {
+            throw new CliClientError(
+              'cli_usage_error',
+              "With '--demand-only', '--status' must be one of: inbox, active, awaiting_plan.",
+              2
+            );
+          }
+          const branch =
+            typeof flags['--branch'] === 'string' && flags['--branch'].trim() !== ''
+              ? flags['--branch'].trim()
+              : undefined;
+          const createdDemand = await client.request<Record<string, unknown>>(
+            'POST',
+            '/api/task-space/demands',
+            {
+              title,
+              ...(project === undefined ? {} : { project }),
+              ...(rawStatus === undefined ? {} : { status: rawStatus }),
+              ...(goalSummary === undefined ? {} : { briefMarkdown: goalSummary }),
+              ...(typeof flags['--owner-role'] === 'string'
+                ? { leadRoleId: flags['--owner-role'].trim() }
+                : {}),
+              ...(branch === undefined ? {} : { branches: [branch] }),
+              ...(dispatchToManager === undefined ? {} : { dispatchToManager }),
+              ...(operationId === undefined ? {} : { operationId })
+            }
+          );
+          data = { demandId: createdDemand.demandId, demand: createdDemand, task: null };
+          humanOutput = () =>
+            `Created demand ${String(createdDemand.demandId ?? '')} (${String(createdDemand.status ?? 'active')}): ${String(createdDemand.title ?? title)}`;
+          break;
+        }
+        if (
+          rawStatus !== undefined &&
+          rawStatus !== 'backlog' &&
+          rawStatus !== 'in_progress' &&
+          rawStatus !== 'needs_me' &&
+          rawStatus !== 'done'
+        ) {
+          throw new CliClientError(
+            'cli_usage_error',
+            "Flag '--status' must be one of: backlog, in_progress, needs_me, done.",
+            2
+          );
+        }
         const created = await client.request<Record<string, unknown>>('POST', '/api/task-space/tasks', {
           title,
           ...(project === undefined ? {} : { project }),
+          ...(rawDemand === undefined ? {} : { demandId: rawDemand === 'null' ? null : rawDemand }),
           ...(typeof flags['--category'] === 'string' ? { category: flags['--category'].trim() } : {}),
-          ...(typeof flags['--status'] === 'string' ? { status: flags['--status'].trim() } : {}),
+          ...(rawStatus === undefined ? {} : { status: rawStatus }),
           ...(typeof flags['--needs-me'] === 'string'
             ? { needsMeReason: flags['--needs-me'].trim() }
             : {}),
@@ -2035,6 +2109,10 @@ export async function runSideraCli(
           ...(expectedRevision === undefined ? {} : { expectedRevision })
         };
         if (typeof flags['--title'] === 'string') payload.title = flags['--title'];
+        if (typeof flags['--demand'] === 'string') {
+          const val = flags['--demand'].trim();
+          payload.demandId = val === 'null' ? null : val;
+        }
         if (typeof flags['--category'] === 'string') payload.category = flags['--category'].trim();
         if (typeof flags['--status'] === 'string') payload.status = flags['--status'].trim();
         if (typeof flags['--needs-me'] === 'string') {
@@ -2115,9 +2193,15 @@ export async function runSideraCli(
           flags['--designer-role'] !== undefined ||
           flags['--reviewer-role'] !== undefined ||
           flags['--verifier-role'] !== undefined;
+        const hasPoolWrites =
+          flags['--pool-mode'] !== undefined ||
+          flags['--pool-roles'] !== undefined ||
+          flags['--recruiting-policy'] !== undefined ||
+          flags['--default-reviewer'] !== undefined ||
+          flags['--default-verifier'] !== undefined;
         const hasManagerWrite = flags['--manager-role'] !== undefined;
 
-        if (!hasConventionWrites && !hasRosterWrites && !hasManagerWrite) {
+        if (!hasConventionWrites && !hasRosterWrites && !hasPoolWrites && !hasManagerWrite) {
           const qs = project === undefined ? '' : `?project=${encodeURIComponent(project)}`;
           const board = await client.request<Record<string, unknown>>(
             'GET',
@@ -2130,6 +2214,7 @@ export async function runSideraCli(
             conventions: space.conventions,
             roster: space.roster,
             resolvedRoster: board.resolvedRoster,
+            agentPool: space.agentPool,
             detectedDocPaths: board.detectedDocPaths ?? [],
             managerRoleId: space.managerRoleId ?? null,
             managerChatId: space.managerChatId ?? null,
@@ -2230,6 +2315,28 @@ export async function runSideraCli(
           payload.roster = roster;
         }
 
+        if (hasPoolWrites) {
+          const agentPool: Record<string, unknown> = {};
+          if (typeof flags['--pool-mode'] === 'string') {
+            agentPool.mode = flags['--pool-mode'].trim();
+          }
+          if (typeof flags['--pool-roles'] === 'string') {
+            agentPool.allowedRoleIds = parseCommaSeparatedList(flags['--pool-roles']);
+          }
+          if (typeof flags['--recruiting-policy'] === 'string') {
+            agentPool.recruitingPolicy = flags['--recruiting-policy'].trim();
+          }
+          if (typeof flags['--default-reviewer'] === 'string') {
+            const val = flags['--default-reviewer'].trim();
+            agentPool.defaultReviewerRoleId = val === 'null' || val === '' ? null : val;
+          }
+          if (typeof flags['--default-verifier'] === 'string') {
+            const val = flags['--default-verifier'].trim();
+            agentPool.defaultVerifierRoleId = val === 'null' || val === '' ? null : val;
+          }
+          payload.agentPool = agentPool;
+        }
+
         const updatedSpace = await requestTaskSpacePatch<Record<string, unknown>>(
           connection,
           io.fetch ?? fetch,
@@ -2256,12 +2363,206 @@ export async function runSideraCli(
           );
         }
         const project = resolveTaskProjectParam(flags, connection.mode, cwd);
-        if (writeSources.length === 0) {
+        const explicitDemandId =
+          typeof flags['--demand'] === 'string' && flags['--demand'].trim() !== ''
+            ? flags['--demand'].trim()
+            : undefined;
+        const nextStepText =
+          typeof flags['--next-step'] === 'string' ? flags['--next-step'] : undefined;
+        const nextStepOwner =
+          typeof flags['--next-owner'] === 'string' ? flags['--next-owner'].trim() : undefined;
+        const gateAction =
+          typeof flags['--gate'] === 'string' ? flags['--gate'].trim() : undefined;
+        let proposedRoles: Record<string, unknown>[] | undefined;
+        if (typeof flags['--propose-role'] === 'string') {
+          let parsed: unknown;
+          try {
+            parsed = JSON.parse(flags['--propose-role']);
+          } catch {
+            throw new CliClientError(
+              'cli_usage_error',
+              "Flag '--propose-role' must be valid JSON (object or array of role specs).",
+              2
+            );
+          }
+          const items = Array.isArray(parsed) ? parsed : [parsed];
+          if (
+            items.length === 0 ||
+            items.some((item) => typeof item !== 'object' || item === null || Array.isArray(item))
+          ) {
+            throw new CliClientError(
+              'cli_usage_error',
+              "Flag '--propose-role' must be a JSON object or non-empty array of role spec objects.",
+              2
+            );
+          }
+          proposedRoles = items as Record<string, unknown>[];
+        }
+
+        const hasDemandMetaWrites =
+          nextStepText !== undefined ||
+          nextStepOwner !== undefined ||
+          gateAction !== undefined ||
+          proposedRoles !== undefined;
+
+        let targetDemandId = explicitDemandId;
+        let prefetchedBoard: Record<string, unknown> | undefined;
+        if (targetDemandId === undefined && connection.mode === 'agent_session') {
           const qs = project === undefined ? '' : `?project=${encodeURIComponent(project)}`;
-          const board = await client.request<Record<string, unknown>>(
+          prefetchedBoard = await client.request<Record<string, unknown>>(
             'GET',
             `/api/task-space/board${qs}`
           );
+          const demands = Array.isArray(prefetchedBoard.demands)
+            ? (prefetchedBoard.demands as Record<string, unknown>[])
+            : [];
+          const tasks = Array.isArray(prefetchedBoard.tasks)
+            ? (prefetchedBoard.tasks as Record<string, unknown>[])
+            : [];
+          const currentBranch =
+            typeof prefetchedBoard.currentBranch === 'string' &&
+            prefetchedBoard.currentBranch.trim() !== ''
+              ? prefetchedBoard.currentBranch.trim()
+              : null;
+          const callerChatId = connection.defaultChatId;
+          const taskDemandIdsForChat = new Set<string>();
+          if (callerChatId !== undefined) {
+            for (const t of tasks) {
+              if (t.activeChatId === callerChatId && typeof t.demandId === 'string') {
+                taskDemandIdsForChat.add(t.demandId);
+              }
+            }
+          }
+          const matchedIds: string[] = [];
+          for (const d of demands) {
+            if (d.status === 'archived' || typeof d.demandId !== 'string') continue;
+            const branches = Array.isArray(d.branches) ? (d.branches as string[]) : [];
+            const participants = Array.isArray(d.participants)
+              ? (d.participants as Record<string, unknown>[])
+              : [];
+            const matchesChat =
+              callerChatId !== undefined &&
+              (taskDemandIdsForChat.has(d.demandId) ||
+                participants.some(
+                  (p) =>
+                    Array.isArray(p.sessions) &&
+                    (p.sessions as Record<string, unknown>[]).some((s) => s.chatId === callerChatId)
+                ));
+            const matchesBranch = currentBranch !== null && branches.includes(currentBranch);
+            if (matchesChat || matchesBranch) {
+              matchedIds.push(d.demandId);
+            }
+          }
+          if (matchedIds.length === 1) {
+            targetDemandId = matchedIds[0]!;
+          }
+        }
+
+        if (targetDemandId === undefined && hasDemandMetaWrites) {
+          throw new CliClientError(
+            'cli_usage_error',
+            'Flags --next-step, --next-owner, --gate, and --propose-role require --demand <demandId> (or a unique active demand bound to the current chat/branch).',
+            2
+          );
+        }
+
+        if (targetDemandId !== undefined) {
+          if (writeSources.length === 0 && !hasDemandMetaWrites) {
+            const detail = await client.request<Record<string, unknown>>(
+              'GET',
+              `/api/task-space/demands/${encodeURIComponent(targetDemandId)}`
+            );
+            const demand = (detail.demand ?? {}) as Record<string, unknown>;
+            const brief = typeof demand.briefMarkdown === 'string' ? demand.briefMarkdown : '';
+            data = {
+              demandId: demand.demandId ?? targetDemandId,
+              projectKey: demand.projectKey,
+              title: demand.title,
+              status: demand.status,
+              briefMarkdown: brief,
+              blackboardMarkdown: brief,
+              nextStepText: demand.nextStepText ?? '',
+              nextStepOwner: demand.nextStepOwner ?? 'none',
+              revision: demand.revision ?? 1,
+              demand
+            };
+            humanOutput = () =>
+              brief.trim() !== '' ? brief : '(demand brief is empty)';
+            break;
+          }
+
+          let expectedRevision = parseOptionalInt(flags['--expected-revision'], '--expected-revision');
+          const setMarkdown =
+            typeof flags['--set-file'] === 'string'
+              ? readUtf8OptionFile(flags['--set-file'], cwd, '--set-file')
+              : typeof flags['--set'] === 'string'
+                ? flags['--set']
+                : undefined;
+          const appendMarkdown =
+            typeof flags['--append-file'] === 'string'
+              ? readUtf8OptionFile(flags['--append-file'], cwd, '--append-file')
+              : typeof flags['--append'] === 'string'
+                ? flags['--append']
+                : undefined;
+
+          const needPatch =
+            setMarkdown !== undefined ||
+            appendMarkdown !== undefined ||
+            nextStepText !== undefined ||
+            nextStepOwner !== undefined ||
+            (proposedRoles !== undefined && gateAction === undefined);
+
+          let latestDemand: Record<string, unknown> | undefined;
+          if (needPatch) {
+            latestDemand = await requestTaskSpacePatch<Record<string, unknown>>(
+              connection,
+              io.fetch ?? fetch,
+              `/api/task-space/demands/${encodeURIComponent(targetDemandId)}`,
+              {
+                ...(setMarkdown === undefined ? {} : { briefMarkdown: setMarkdown }),
+                ...(appendMarkdown === undefined ? {} : { appendBriefMarkdown: appendMarkdown }),
+                ...(nextStepText === undefined ? {} : { nextStepText }),
+                ...(nextStepOwner === undefined ? {} : { nextStepOwner }),
+                ...(proposedRoles !== undefined && gateAction === undefined ? { proposedRoles } : {}),
+                ...(expectedRevision === undefined ? {} : { expectedRevision })
+              }
+            );
+            if (typeof latestDemand.revision === 'number') {
+              expectedRevision = latestDemand.revision;
+            }
+          }
+
+          if (gateAction !== undefined) {
+            const gateSummary = setMarkdown ?? appendMarkdown;
+            const gateRes = await client.request<Record<string, unknown>>(
+              'POST',
+              `/api/task-space/demands/${encodeURIComponent(targetDemandId)}/gate`,
+              {
+                action: gateAction,
+                ...(gateSummary === undefined ? {} : { summary: gateSummary }),
+                ...(nextStepText === undefined ? {} : { nextStepText }),
+                ...(proposedRoles === undefined ? {} : { proposedRoles }),
+                ...(expectedRevision === undefined ? {} : { expectedRevision })
+              }
+            );
+            const gatedDemand = (gateRes.demand ?? latestDemand ?? {}) as Record<string, unknown>;
+            data = gatedDemand;
+            humanOutput = () =>
+              `Updated demand '${String(gatedDemand.title ?? targetDemandId)}' via gate '${gateAction}' (revision ${String(gatedDemand.revision ?? '')}).`;
+            break;
+          }
+
+          data = latestDemand!;
+          humanOutput = () =>
+            `Updated brief for demand '${String(latestDemand?.title ?? targetDemandId)}' (revision ${String(latestDemand?.revision ?? '')}).`;
+          break;
+        }
+
+        if (writeSources.length === 0) {
+          const qs = project === undefined ? '' : `?project=${encodeURIComponent(project)}`;
+          const board =
+            prefetchedBoard ??
+            (await client.request<Record<string, unknown>>('GET', `/api/task-space/board${qs}`));
           const space = (board.space ?? {}) as Record<string, unknown>;
           data = {
             projectKey: space.projectKey,

@@ -784,7 +784,7 @@ export const CLI_COMMAND_SPECS: readonly CliCommandSpec[] = [
     command: 'studio role create',
     aliases: ['studio roles create'],
     summary: 'Create a role (auto-matching or provisioning a RuntimeConfig when --runtime specifies a brand name).',
-    usage: 'sidera studio role create [--name <name>] [--preset <manager|coder|designer|reviewer|qa|assistant>] [--runtime <kindOrRuntimeConfigId>] [--model <provider/model>] [--thinking <level>] [--permission <mode>] [--avatar <pixel:key|emoji:...>] [--studio-authority <true|false>] [--description <text>] [--prompt <text> | --prompt-file <path>] [--json]',
+    usage: 'sidera studio role create [--name <name>] [--preset <manager|coder|designer|reviewer|qa|assistant>] [--runtime <kindOrRuntimeConfigId>] [--model <provider/model>] [--thinking <level>] [--permission <mode>] [--avatar <pixel:key|emoji:...>] [--studio-authority <true|false>] [--ephemeral-demand <demandId>] [--description <text>] [--prompt <text> | --prompt-file <path>] [--json]',
     positionals: [],
     examples: [
       'sidera studio role create --name Reviewer --runtime codex --model openai/gpt-5 --permission plan --json',
@@ -806,6 +806,7 @@ export const CLI_COMMAND_SPECS: readonly CliCommandSpec[] = [
       { name: '--permission', aliases: ['--permission-mode'], type: 'string', valueHint: '<mode>', enumValues: PERMISSION_MODES, description: 'Default permission mode.' },
       { name: '--avatar', type: 'string', valueHint: '<pixel:key|emoji:...>', description: 'Role avatar identifier (e.g. pixel:coder or emoji:⚡:blue).' },
       { name: '--studio-authority', type: 'boolean', valueHint: '<true|false>', description: 'Allow this role to manage Studio roles, skills, and MCP resources in top-level agent sessions.' },
+      { name: '--ephemeral-demand', type: 'string', valueHint: '<demandId>', description: 'Bind this newly created role as a temporary demand-scoped role (max 3 active per demand; auto-archived with the demand).' },
       { name: '--description', type: 'string', valueHint: '<text>', description: 'Role description.' },
       { name: '--prompt', aliases: ['--instructions'], type: 'string', valueHint: '<text>', description: 'System instructions.' },
       { name: '--prompt-file', type: 'string', valueHint: '<path>', description: 'Read instructions from UTF-8 file.' }
@@ -1364,7 +1365,7 @@ export const CLI_COMMAND_SPECS: readonly CliCommandSpec[] = [
   {
     command: 'dispatch start',
     summary: 'Launch a supervised worker subtask in a new or existing worktree with Worker Preamble, project conventions, optional task binding, and zero-polling wakeup.',
-    usage: 'sidera dispatch start --title <title> [--task <taskId>] [--topic <label>] [--subtopic <label>] [--worktree new|<absPath>] [--name <slug>] [--branch <branch>] [--base <baseRef>] [--repo <absPath>] [--role <id|name|current>] [--parent <chatId|current>] (--spec <text> | --spec-file <path>) [--model <provider/model>] [--thinking <level>] [--permission <mode>] [--allow-paths <csv>] [--auto-review none|code|code+qa] [--fresh] [--retry-operation <uuid>] [--json]',
+    usage: 'sidera dispatch start --title <title> [--task <taskId>] [--demand <demandId>] [--topic <label>] [--subtopic <label>] [--worktree new|<absPath>] [--name <slug>] [--branch <branch>] [--base <baseRef>] [--repo <absPath>] [--role <id|name|current>] [--parent <chatId|current>] (--spec <text> | --spec-file <path>) [--model <provider/model>] [--thinking <level>] [--permission <mode>] [--allow-paths <csv>] [--auto-review none|code|code+qa] [--fresh] [--retry-operation <uuid>] [--json]',
     positionals: [],
     examples: [
       'sidera dispatch start --title "Markdown Report" --task tsk_0123456789abcdef --subtopic "导出报表" --worktree new --branch feat/md-report --spec-file /tmp/spec.md --json'
@@ -1378,6 +1379,7 @@ export const CLI_COMMAND_SPECS: readonly CliCommandSpec[] = [
     flags: [
       { name: '--title', type: 'string', valueHint: '<title>', required: true, description: 'Supervised subtask title.' },
       { name: '--task', type: 'string', valueHint: '<taskId>', description: 'Optional Task Space card ID (tsk_...) to auto-bind and sync.' },
+      { name: '--demand', type: 'string', valueHint: '<demandId>', description: 'Optional Demand ID (dmd_...) to scope conventions/brief and auto-register the branch.' },
       { name: '--topic', type: 'string', valueHint: '<label>', description: 'Optional primary topic label for the worker chat.' },
       { name: '--subtopic', type: 'string', valueHint: '<label>', description: 'Optional subtopic display label for the worker chat.' },
       { name: '--worktree', type: 'string', valueHint: '<new|absPath>', description: '"new" (default) to provision an isolated worktree, or existing directory path.' },
@@ -1555,7 +1557,7 @@ export const CLI_COMMAND_SPECS: readonly CliCommandSpec[] = [
   {
     command: 'task list',
     summary: 'List task cards in a project Task Space with live effectiveStatus filtering.',
-    usage: 'sidera task list [--project <dir>] [--status backlog|in_progress|needs_me|done] [--include-archived] [--json]',
+    usage: 'sidera task list [--project <dir>] [--demand <demandId>] [--status backlog|in_progress|needs_me|done] [--include-archived] [--json]',
     positionals: [],
     examples: ['sidera task list --status needs_me --json'],
     safetyNotes: ['Read-only; permitted in plan mode. Filters by synthesized effectiveStatus.'],
@@ -1563,6 +1565,7 @@ export const CLI_COMMAND_SPECS: readonly CliCommandSpec[] = [
     planAllowed: true,
     flags: [
       { name: '--project', aliases: ['--dir', '--repo'], type: 'string', valueHint: '<dir>', description: 'Project or worktree directory path.' },
+      { name: '--demand', type: 'string', valueHint: '<demandId>', description: 'Filter tasks belonging to a specific Demand ID (dmd_...).' },
       {
         name: '--status',
         type: 'string',
@@ -1587,7 +1590,7 @@ export const CLI_COMMAND_SPECS: readonly CliCommandSpec[] = [
   {
     command: 'task create',
     summary: 'Create a persistent task card in the project Task Space (optionally dispatching to Manager or a role).',
-    usage: 'sidera task create --title <title> [--category feature|bugfix|maintenance|research] [--status backlog|in_progress|needs_me|done] [--needs-me question|review|blocked|manual] [--subtopic <label>] [--depends-on <id1,id2>] [--commit <sha>] [--verification unverified|passed|failed] [--verification-summary <text>] [--goal <md> | --goal-file <path>] [--progress <summary>] [--owner-role <role>] [--chat <chatId>] [--branch <b>] [--worktree <path>] [--project <dir>] [--dispatch-to-manager] [--assign-role <role>] [--retry-operation <uuid>] [--json]',
+    usage: 'sidera task create --title <title> [--demand <demandId|new>] [--demand-only] [--category feature|bugfix|maintenance|research] [--status backlog|in_progress|needs_me|done|inbox|active|awaiting_plan] [--needs-me question|review|blocked|manual] [--subtopic <label>] [--depends-on <id1,id2>] [--commit <sha>] [--verification unverified|passed|failed] [--verification-summary <text>] [--goal <md> | --goal-file <path>] [--progress <summary>] [--owner-role <role>] [--chat <chatId>] [--branch <b>] [--worktree <path>] [--project <dir>] [--dispatch-to-manager] [--assign-role <role>] [--retry-operation <uuid>] [--json]',
     positionals: [],
     examples: [
       'sidera task create --title "Export billing CSV" --category feature --subtopic "导出" --goal "Support tax_rate_bps column" --json'
@@ -1597,6 +1600,8 @@ export const CLI_COMMAND_SPECS: readonly CliCommandSpec[] = [
     planAllowed: false,
     flags: [
       { name: '--title', type: 'string', valueHint: '<title>', required: true, description: 'Task card title (1..160 chars).' },
+      { name: '--demand', type: 'string', valueHint: '<demandId|new>', description: 'Attach to an existing Demand ID (dmd_...) or "new" to atomically create a parent Demand.' },
+      { name: '--demand-only', type: 'boolean', description: 'Create only a Demand record (no subtask card) and return { demandId, demand, task: null }.' },
       {
         name: '--category',
         type: 'string',
@@ -1608,8 +1613,8 @@ export const CLI_COMMAND_SPECS: readonly CliCommandSpec[] = [
         name: '--status',
         type: 'string',
         valueHint: '<status>',
-        enumValues: ['backlog', 'in_progress', 'needs_me', 'done'],
-        description: 'Initial status (default backlog).'
+        enumValues: ['backlog', 'in_progress', 'needs_me', 'done', 'inbox', 'active', 'awaiting_plan'],
+        description: 'Initial status (task: backlog|in_progress|needs_me|done; with --demand-only: inbox|active|awaiting_plan).'
       },
       {
         name: '--needs-me',
@@ -1644,7 +1649,7 @@ export const CLI_COMMAND_SPECS: readonly CliCommandSpec[] = [
   {
     command: 'task update',
     summary: 'Update a task card status, progress brief, goal, dependencies, verification state, linked chat/branch, or archive state with optional CAS revision.',
-    usage: 'sidera task update <taskId> [--title <t>] [--category feature|bugfix|maintenance|research] [--status backlog|in_progress|needs_me|done] [--needs-me question|review|blocked|manual|null] [--subtopic <label|null>] [--depends-on <id1,id2|null>] [--commit <sha|null>] [--verification unverified|passed|failed] [--verification-summary <text>] [--progress <summary>] [--goal <md> | --goal-file <path>] [--owner-role <role|null>] [--chat <chatId>] [--branch <b|null>] [--worktree <path|null>] [--archive | --unarchive] [--expected-revision <n>] [--json]',
+    usage: 'sidera task update <taskId> [--demand <demandId|null>] [--title <t>] [--category feature|bugfix|maintenance|research] [--status backlog|in_progress|needs_me|done] [--needs-me question|review|blocked|manual|null] [--subtopic <label|null>] [--depends-on <id1,id2|null>] [--commit <sha|null>] [--verification unverified|passed|failed] [--verification-summary <text>] [--progress <summary>] [--goal <md> | --goal-file <path>] [--owner-role <role|null>] [--chat <chatId>] [--branch <b|null>] [--worktree <path|null>] [--archive | --unarchive] [--expected-revision <n>] [--json]',
     positionals: [{ name: 'taskId', required: true, description: 'Task ID (tsk_...).' }],
     examples: [
       'sidera task update tsk_0123456789abcdef --status in_progress --commit 3d51e03 --verification passed --progress "Implemented FTS5 retriever" --expected-revision 1 --json'
@@ -1654,6 +1659,7 @@ export const CLI_COMMAND_SPECS: readonly CliCommandSpec[] = [
     planAllowed: false,
     flags: [
       { name: '--title', type: 'string', valueHint: '<title>', description: 'Updated task title.' },
+      { name: '--demand', type: 'string', valueHint: '<demandId|null>', description: 'Rebind task to a Demand ID (dmd_...) or "null" to detach.' },
       {
         name: '--category',
         type: 'string',
@@ -1700,7 +1706,7 @@ export const CLI_COMMAND_SPECS: readonly CliCommandSpec[] = [
   {
     command: 'task conventions',
     summary: 'Inspect or update project collaboration conventions (autonomy mode, branch policy, repo docs, protected paths, verification gates, review policy) and team roster.',
-    usage: 'sidera task conventions [--project <dir>] [--autonomy plan_then_merge_gate|auto_until_merge_gate|full_local_auto] [--branch-policy isolated_no_merge|verify_then_merge|direct_branch] [--base-branch <name>] [--branch-prefix <prefix>] [--docs <p1,p2|null>] [--protected <g1,g2|null>] [--verify-cmd <cmd1;;cmd2|null>] [--review-policy none|code_review|code_and_ux_review] [--manager-role <role|null>] [--executor-role <role|null>] [--designer-role <role|null>] [--reviewer-role <role|null>] [--verifier-role <role|null>] [--expected-revision <n>] [--json]',
+    usage: 'sidera task conventions [--project <dir>] [--autonomy plan_then_merge_gate|auto_until_merge_gate|full_local_auto] [--branch-policy isolated_no_merge|verify_then_merge|direct_branch] [--base-branch <name>] [--branch-prefix <prefix>] [--docs <p1,p2|null>] [--protected <g1,g2|null>] [--verify-cmd <cmd1;;cmd2|null>] [--review-policy none|code_review|code_and_ux_review] [--pool-mode all_active|selected] [--pool-roles <r1,r2|null>] [--recruiting-policy confirm_permanent_allow_ephemeral|pool_only|allow_permanent] [--default-reviewer <role|null>] [--default-verifier <role|null>] [--manager-role <role|null>] [--executor-role <role|null>] [--designer-role <role|null>] [--reviewer-role <role|null>] [--verifier-role <role|null>] [--expected-revision <n>] [--json]',
     positionals: [],
     examples: [
       'sidera task conventions --json',
@@ -1745,13 +1751,30 @@ export const CLI_COMMAND_SPECS: readonly CliCommandSpec[] = [
       { name: '--designer-role', type: 'string', valueHint: '<role|null>', description: 'Roster Designer role UUID/name or "null".' },
       { name: '--reviewer-role', type: 'string', valueHint: '<role|null>', description: 'Roster Reviewer role UUID/name or "null".' },
       { name: '--verifier-role', type: 'string', valueHint: '<role|null>', description: 'Roster Verifier role UUID/name or "null".' },
+      {
+        name: '--pool-mode',
+        type: 'string',
+        valueHint: '<all_active|selected>',
+        enumValues: ['all_active', 'selected'],
+        description: 'Project Agent Pool scope (all_active | selected).'
+      },
+      { name: '--pool-roles', type: 'string', valueHint: '<r1,r2|null>', description: 'Comma-separated allowed permanent role UUIDs/names or "null" to clear.' },
+      {
+        name: '--recruiting-policy',
+        type: 'string',
+        valueHint: '<policy>',
+        enumValues: ['confirm_permanent_allow_ephemeral', 'pool_only', 'allow_permanent'],
+        description: 'Strategy A recruiting policy for agent sessions.'
+      },
+      { name: '--default-reviewer', type: 'string', valueHint: '<role|null>', description: 'Default Agent Pool reviewer role UUID/name or "null".' },
+      { name: '--default-verifier', type: 'string', valueHint: '<role|null>', description: 'Default Agent Pool verifier role UUID/name or "null".' },
       { name: '--expected-revision', type: 'number', valueHint: '<n>', description: 'Optimistic lock expected space revision.' }
     ]
   },
   {
     command: 'task blackboard',
     summary: 'Read, set, or append conventions on the project shared blackboard Markdown.',
-    usage: 'sidera task blackboard [--project <dir>] [--set <md> | --append <md> | --set-file <path> | --append-file <path>] [--expected-revision <n>] [--json]',
+    usage: 'sidera task blackboard [--project <dir>] [--demand <demandId>] [--set <md> | --append <md> | --set-file <path> | --append-file <path>] [--next-step <text>] [--next-owner human|manager|agent|none] [--gate request_plan|request_merge] [--propose-role <json>] [--expected-revision <n>] [--json]',
     positionals: [],
     examples: [
       'sidera task blackboard --append "All CSV exports use UTF-8 with tax_rate_bps column." --json'
@@ -1761,11 +1784,28 @@ export const CLI_COMMAND_SPECS: readonly CliCommandSpec[] = [
     planAllowed: false,
     flags: [
       { name: '--project', aliases: ['--dir', '--repo'], type: 'string', valueHint: '<dir>', description: 'Project directory path.' },
-      { name: '--set', type: 'string', valueHint: '<md>', description: 'Replace blackboard Markdown content.' },
-      { name: '--append', type: 'string', valueHint: '<md>', description: 'Append a Markdown block to the blackboard.' },
-      { name: '--set-file', type: 'string', valueHint: '<path>', description: 'Replace blackboard from UTF-8 file.' },
-      { name: '--append-file', type: 'string', valueHint: '<path>', description: 'Append blackboard from UTF-8 file.' },
-      { name: '--expected-revision', type: 'number', valueHint: '<n>', description: 'Optimistic lock expected space revision.' }
+      { name: '--demand', type: 'string', valueHint: '<demandId>', description: 'Target Demand ID (dmd_...) to read/write its isolated briefMarkdown.' },
+      { name: '--set', type: 'string', valueHint: '<md>', description: 'Replace blackboard or demand brief Markdown content.' },
+      { name: '--append', type: 'string', valueHint: '<md>', description: 'Append a Markdown block to the blackboard or demand brief.' },
+      { name: '--set-file', type: 'string', valueHint: '<path>', description: 'Replace blackboard or demand brief from UTF-8 file.' },
+      { name: '--append-file', type: 'string', valueHint: '<path>', description: 'Append blackboard or demand brief from UTF-8 file.' },
+      { name: '--next-step', type: 'string', valueHint: '<text>', description: 'Update the demand nextStepText (<=280 chars).' },
+      {
+        name: '--next-owner',
+        type: 'string',
+        valueHint: '<owner>',
+        enumValues: ['human', 'manager', 'agent', 'none'],
+        description: 'Update the demand nextStepOwner.'
+      },
+      {
+        name: '--gate',
+        type: 'string',
+        valueHint: '<action>',
+        enumValues: ['request_plan', 'request_merge'],
+        description: 'Submit a demand gate request (request_plan | request_merge).'
+      },
+      { name: '--propose-role', type: 'string', valueHint: '<json>', description: 'JSON object or array of ProposedRoleSpec entries attached to the demand.' },
+      { name: '--expected-revision', type: 'number', valueHint: '<n>', description: 'Optimistic lock expected space or demand revision.' }
     ]
   },
   {

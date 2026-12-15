@@ -105,6 +105,43 @@ export const SERVER_TASK_SPACE_MIGRATIONS: readonly ModuleMigration[] = [
       `ALTER TABLE task_items ADD COLUMN verification_status TEXT NOT NULL DEFAULT 'unverified';`,
       `ALTER TABLE task_items ADD COLUMN verification_summary TEXT NOT NULL DEFAULT '';`
     ]
+  },
+  {
+    id: '0004-task-space-demands',
+    statements: [
+      `ALTER TABLE task_spaces ADD COLUMN agent_pool_json TEXT NOT NULL DEFAULT '{}';`,
+      `ALTER TABLE task_items ADD COLUMN demand_id TEXT;`,
+      `CREATE INDEX IF NOT EXISTS idx_task_items_demand
+        ON task_items (project_key, demand_id, sort_order);`,
+      `CREATE TABLE IF NOT EXISTS task_demands (
+        demand_id TEXT PRIMARY KEY,
+        project_key TEXT NOT NULL,
+        title TEXT NOT NULL,
+        status TEXT NOT NULL,
+        next_step_text TEXT NOT NULL DEFAULT '',
+        next_step_owner TEXT NOT NULL DEFAULT 'none',
+        next_step_updated_at TEXT NOT NULL,
+        brief_markdown TEXT NOT NULL DEFAULT '',
+        plan_summary TEXT NOT NULL DEFAULT '',
+        merge_summary TEXT NOT NULL DEFAULT '',
+        lead_role_id TEXT,
+        branches_json TEXT NOT NULL DEFAULT '[]',
+        allow_paths_json TEXT NOT NULL DEFAULT '[]',
+        isolated_experiment INTEGER NOT NULL DEFAULT 0,
+        autonomy_mode_override TEXT,
+        proposed_roles_json TEXT NOT NULL DEFAULT '[]',
+        ephemeral_role_ids_json TEXT NOT NULL DEFAULT '[]',
+        merge_commit_sha TEXT,
+        legacy_migrated_key TEXT,
+        sort_order REAL NOT NULL,
+        revision INTEGER NOT NULL DEFAULT 1,
+        archived_at TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );`,
+      `CREATE INDEX IF NOT EXISTS idx_task_demands_project_status
+        ON task_demands (project_key, status, sort_order, updated_at DESC);`
+    ]
   }
 ];
 

@@ -147,7 +147,8 @@ describe('PROJECT-HOME-AUTONOMY-V4 boundaries, persistence & conventions renderi
   it('adds zero SQLite migrations and keeps core task-space files isolated', () => {
     expect(SERVER_TASK_SPACE_MIGRATIONS.map((m) => m.id)).toEqual([
       '0002-task-space',
-      '0003-task-space-collaboration'
+      '0003-task-space-collaboration',
+      '0004-task-space-demands'
     ]);
     for (const file of ['types.ts', 'store.ts', 'coordinator.ts']) {
       const text = readFileSync(path.resolve('apps/server/src/task-space', file), 'utf8');

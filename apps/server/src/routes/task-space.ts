@@ -10,15 +10,22 @@ import {
   type CreateTaskInput,
   type HandoffTaskInput,
   type TaskExecutionBridge,
+  type TaskResolvedRole,
   type TaskSpaceCaller,
   type TaskSpaceCoordinator,
   type UpdateTaskInput
 } from '../task-space/index.js';
 import type {
+  CreateDemandInput,
+  DemandGateInput,
+  ProjectAgentPool,
   ProjectMemoNoteInput,
   ProjectMilestoneInput,
   ProjectOverviewPatch,
   ProjectWorkstreamInput,
+  ProposedRoleSpec,
+  ProposedRoleSpecInput,
+  UpdateDemandInput,
   UpdateProjectBoardWithOverviewInput,
   WorkstreamGateInput
 } from '../task-space/types.js';
@@ -104,6 +111,61 @@ function optionalStringArray(raw: unknown, field: string): readonly string[] | u
     throw new TaskSpaceError(400, 'invalid_request', `'${field}' must be an array of strings.`);
   }
   return raw as string[];
+}
+
+function optionalProposedRoles(
+  raw: unknown,
+  field = 'proposedRoles'
+): readonly ProposedRoleSpecInput[] | undefined {
+  if (raw === undefined) return undefined;
+  if (!Array.isArray(raw)) {
+    throw new TaskSpaceError(400, 'invalid_request', `'${field}' must be an array.`);
+  }
+  return raw.map((entry, idx) => {
+    const prefix = `${field}[${idx}]`;
+    const obj = asObject(entry, prefix);
+    assertAllowedKeys(
+      obj,
+      [
+        'draftId',
+        'name',
+        'preset',
+        'runtimeKind',
+        'model',
+        'thinking',
+        'permissionMode',
+        'avatar',
+        'description',
+        'instructions'
+      ],
+      prefix
+    );
+    const name = optionalString(obj.name, `${prefix}.name`);
+    if (name === undefined) {
+      throw new TaskSpaceError(400, 'invalid_request', `'${prefix}.name' is required.`);
+    }
+    const draftId = optionalString(obj.draftId, `${prefix}.draftId`);
+    const preset = optionalString(obj.preset, `${prefix}.preset`);
+    const runtimeKind = optionalString(obj.runtimeKind, `${prefix}.runtimeKind`);
+    const model = optionalString(obj.model, `${prefix}.model`);
+    const thinking = optionalString(obj.thinking, `${prefix}.thinking`);
+    const permissionMode = optionalString(obj.permissionMode, `${prefix}.permissionMode`);
+    const avatar = optionalString(obj.avatar, `${prefix}.avatar`);
+    const description = optionalString(obj.description, `${prefix}.description`);
+    const instructions = optionalString(obj.instructions, `${prefix}.instructions`);
+    return {
+      name,
+      ...(draftId === undefined ? {} : { draftId }),
+      ...(preset === undefined ? {} : { preset: preset as never }),
+      ...(runtimeKind === undefined ? {} : { runtimeKind }),
+      ...(model === undefined ? {} : { model }),
+      ...(thinking === undefined ? {} : { thinking }),
+      ...(permissionMode === undefined ? {} : { permissionMode }),
+      ...(avatar === undefined ? {} : { avatar }),
+      ...(description === undefined ? {} : { description }),
+      ...(instructions === undefined ? {} : { instructions })
+    };
+  });
 }
 
 function optionalOperationId(raw: unknown): string | undefined {
@@ -257,6 +319,7 @@ export function registerTaskSpaceRoutes(
       'conventions',
       'roster',
       'projectOverview',
+      'agentPool',
       'expectedRevision'
     ]);
 
@@ -516,6 +579,37 @@ export function registerTaskSpaceRoutes(
       };
     }
 
+    let agentPool: Partial<ProjectAgentPool> | undefined;
+    if (body.agentPool !== undefined) {
+      const poolObj = asObject(body.agentPool, 'agentPool');
+      assertAllowedKeys(
+        poolObj,
+        ['mode', 'allowedRoleIds', 'recruitingPolicy', 'defaultReviewerRoleId', 'defaultVerifierRoleId'],
+        'agentPool'
+      );
+      const mode = optionalString(poolObj.mode, 'agentPool.mode');
+      const allowedRoleIds = optionalStringArray(poolObj.allowedRoleIds, 'agentPool.allowedRoleIds');
+      const recruitingPolicy = optionalString(
+        poolObj.recruitingPolicy,
+        'agentPool.recruitingPolicy'
+      );
+      const defaultReviewerRoleId = optionalNullableString(
+        poolObj.defaultReviewerRoleId,
+        'agentPool.defaultReviewerRoleId'
+      );
+      const defaultVerifierRoleId = optionalNullableString(
+        poolObj.defaultVerifierRoleId,
+        'agentPool.defaultVerifierRoleId'
+      );
+      agentPool = {
+        ...(mode === undefined ? {} : { mode: mode as never }),
+        ...(allowedRoleIds === undefined ? {} : { allowedRoleIds }),
+        ...(recruitingPolicy === undefined ? {} : { recruitingPolicy: recruitingPolicy as never }),
+        ...(defaultReviewerRoleId === undefined ? {} : { defaultReviewerRoleId }),
+        ...(defaultVerifierRoleId === undefined ? {} : { defaultVerifierRoleId })
+      };
+    }
+
     const input: UpdateProjectBoardWithOverviewInput = {
       ...(project === undefined ? {} : { project }),
       ...(displayName === undefined ? {} : { displayName }),
@@ -526,6 +620,7 @@ export function registerTaskSpaceRoutes(
       ...(conventions === undefined ? {} : { conventions }),
       ...(roster === undefined ? {} : { roster }),
       ...(projectOverview === undefined ? {} : { projectOverview }),
+      ...(agentPool === undefined ? {} : { agentPool }),
       ...(expectedRevision === undefined ? {} : { expectedRevision })
     };
     const updated = await coordinator.updateProjectBoard(input, caller);
@@ -577,9 +672,10 @@ export function registerTaskSpaceRoutes(
     setNoStore(reply);
     const { caller } = await resolveRequestContext(request);
     const query = asObject(request.query ?? {}, 'Query');
-    assertAllowedKeys(query, ['project', 'status', 'includeArchived'], 'Query');
+    assertAllowedKeys(query, ['project', 'status', 'demandId', 'includeArchived'], 'Query');
     const project = optionalString(query.project, 'project');
     const status = optionalString(query.status, 'status');
+    const demandId = optionalString(query.demandId, 'demandId');
     if (
       query.includeArchived !== undefined &&
       query.includeArchived !== 'true' &&
@@ -596,6 +692,7 @@ export function registerTaskSpaceRoutes(
       project,
       {
         ...(status === undefined ? {} : { status: status as never }),
+        ...(demandId === undefined ? {} : { demandId }),
         includeArchived
       },
       caller
@@ -609,6 +706,7 @@ export function registerTaskSpaceRoutes(
     const body = asObject(request.body);
     assertAllowedKeys(body, [
       'project',
+      'demandId',
       'title',
       'category',
       'status',
@@ -645,6 +743,7 @@ export function registerTaskSpaceRoutes(
       throw new TaskSpaceError(400, 'invalid_request', "'title' is required.");
     }
     const project = optionalString(body.project, 'project');
+    const demandId = optionalNullableString(body.demandId, 'demandId');
     const category = optionalString(body.category, 'category');
     const status = optionalString(body.status, 'status');
     const needsMeReason = optionalNullableString(body.needsMeReason, 'needsMeReason');
@@ -667,6 +766,7 @@ export function registerTaskSpaceRoutes(
     const input: CreateTaskInput = {
       title,
       ...(project === undefined ? {} : { project }),
+      ...(demandId === undefined ? {} : { demandId }),
       ...(category === undefined ? {} : { category: category as never }),
       ...(status === undefined ? {} : { status: status as never }),
       ...(needsMeReason === undefined ? {} : { needsMeReason: needsMeReason as never }),
@@ -711,6 +811,7 @@ export function registerTaskSpaceRoutes(
     const params = request.params as { readonly taskId: string };
     const body = asObject(request.body);
     assertAllowedKeys(body, [
+      'demandId',
       'title',
       'category',
       'status',
@@ -732,6 +833,7 @@ export function registerTaskSpaceRoutes(
       'expectedRevision'
     ]);
 
+    const demandId = optionalNullableString(body.demandId, 'demandId');
     const title = optionalString(body.title, 'title');
     const category = optionalString(body.category, 'category');
     const status = optionalString(body.status, 'status');
@@ -753,6 +855,7 @@ export function registerTaskSpaceRoutes(
     const expectedRevision = optionalInteger(body.expectedRevision, 'expectedRevision');
 
     const input: UpdateTaskInput = {
+      ...(demandId === undefined ? {} : { demandId }),
       ...(title === undefined ? {} : { title }),
       ...(category === undefined ? {} : { category: category as never }),
       ...(status === undefined ? {} : { status: status as never }),
@@ -1046,6 +1149,323 @@ export function registerTaskSpaceRoutes(
     }
     const limit = parseQueryInt(query.limit, 'limit');
     const result = await coordinator.searchSharedConversation(params.shareId, q, limit, caller);
+    return { ok: true, data: result };
+  });
+
+  app.post('/api/task-space/demands', async (request, reply) => {
+    setNoStore(reply);
+    const { authCaller, caller } = await resolveRequestContext(request);
+    const body = asObject(request.body);
+    assertAllowedKeys(body, [
+      'project',
+      'title',
+      'status',
+      'briefMarkdown',
+      'nextStepText',
+      'nextStepOwner',
+      'leadRoleId',
+      'branches',
+      'allowPaths',
+      'isolatedExperiment',
+      'autonomyModeOverride',
+      'proposedRoles',
+      'dispatchToManager',
+      'operationId'
+    ]);
+    assertNotPlanMode(caller);
+
+    const operationId = optionalOperationId(body.operationId);
+    const cached = auth.lookupIdempotency(authCaller, 'task_space:create_demand', operationId, body);
+    if (cached !== undefined) {
+      reply.code(cached.statusCode);
+      return cached.body;
+    }
+
+    const title = optionalString(body.title, 'title');
+    if (title === undefined) {
+      throw new TaskSpaceError(400, 'invalid_request', "'title' is required.");
+    }
+    const project = optionalString(body.project, 'project');
+    const status = optionalString(body.status, 'status');
+    const briefMarkdown = optionalString(body.briefMarkdown, 'briefMarkdown');
+    const nextStepText = optionalString(body.nextStepText, 'nextStepText');
+    const nextStepOwner = optionalString(body.nextStepOwner, 'nextStepOwner');
+    const leadRoleId = optionalNullableString(body.leadRoleId, 'leadRoleId');
+    const branches = optionalStringArray(body.branches, 'branches');
+    const allowPaths = optionalStringArray(body.allowPaths, 'allowPaths');
+    const isolatedExperiment = optionalBoolean(body.isolatedExperiment, 'isolatedExperiment');
+    const autonomyModeOverride = optionalNullableString(
+      body.autonomyModeOverride,
+      'autonomyModeOverride'
+    );
+    const proposedRoles = optionalProposedRoles(body.proposedRoles);
+    const dispatchToManager = optionalBoolean(body.dispatchToManager, 'dispatchToManager');
+
+    const input: CreateDemandInput = {
+      title,
+      ...(project === undefined ? {} : { project }),
+      ...(status === undefined ? {} : { status: status as never }),
+      ...(briefMarkdown === undefined ? {} : { briefMarkdown }),
+      ...(nextStepText === undefined ? {} : { nextStepText }),
+      ...(nextStepOwner === undefined ? {} : { nextStepOwner: nextStepOwner as never }),
+      ...(leadRoleId === undefined ? {} : { leadRoleId }),
+      ...(branches === undefined ? {} : { branches }),
+      ...(allowPaths === undefined ? {} : { allowPaths }),
+      ...(isolatedExperiment === undefined ? {} : { isolatedExperiment }),
+      ...(autonomyModeOverride === undefined
+        ? {}
+        : { autonomyModeOverride: autonomyModeOverride as never }),
+      ...(proposedRoles === undefined ? {} : { proposedRoles }),
+      ...(dispatchToManager === undefined ? {} : { dispatchToManager }),
+      ...(operationId === undefined ? {} : { operationId })
+    };
+
+    const created = await coordinator.createDemand(input, caller);
+    const responseBody = { ok: true, data: created };
+    auth.saveIdempotency(authCaller, 'task_space:create_demand', operationId, body, 201, responseBody);
+    reply.code(201);
+    return responseBody;
+  });
+
+  app.get('/api/task-space/demands/:demandId', async (request, reply) => {
+    setNoStore(reply);
+    const { caller } = await resolveRequestContext(request);
+    const query = asObject(request.query ?? {}, 'Query');
+    assertAllowedKeys(query, [], 'Query');
+    const params = request.params as { readonly demandId: string };
+    const detail = await coordinator.getDemandDetail(params.demandId, caller);
+    return { ok: true, data: detail };
+  });
+
+  app.patch('/api/task-space/demands/:demandId', async (request, reply) => {
+    setNoStore(reply);
+    const { caller } = await resolveRequestContext(request);
+    assertNotPlanMode(caller);
+    const params = request.params as { readonly demandId: string };
+    const body = asObject(request.body);
+    assertAllowedKeys(body, [
+      'title',
+      'status',
+      'briefMarkdown',
+      'appendBriefMarkdown',
+      'planSummary',
+      'mergeSummary',
+      'nextStepText',
+      'nextStepOwner',
+      'leadRoleId',
+      'branches',
+      'allowPaths',
+      'isolatedExperiment',
+      'autonomyModeOverride',
+      'proposedRoles',
+      'mergeCommitSha',
+      'expectedRevision'
+    ]);
+
+    const title = optionalString(body.title, 'title');
+    const status = optionalString(body.status, 'status');
+    const briefMarkdown = optionalString(body.briefMarkdown, 'briefMarkdown');
+    const appendBriefMarkdown = optionalString(body.appendBriefMarkdown, 'appendBriefMarkdown');
+    const planSummary = optionalString(body.planSummary, 'planSummary');
+    const mergeSummary = optionalString(body.mergeSummary, 'mergeSummary');
+    const nextStepText = optionalString(body.nextStepText, 'nextStepText');
+    const nextStepOwner = optionalString(body.nextStepOwner, 'nextStepOwner');
+    const leadRoleId = optionalNullableString(body.leadRoleId, 'leadRoleId');
+    const branches = optionalStringArray(body.branches, 'branches');
+    const allowPaths = optionalStringArray(body.allowPaths, 'allowPaths');
+    const isolatedExperiment = optionalBoolean(body.isolatedExperiment, 'isolatedExperiment');
+    const autonomyModeOverride = optionalNullableString(
+      body.autonomyModeOverride,
+      'autonomyModeOverride'
+    );
+    const proposedRoles = optionalProposedRoles(body.proposedRoles);
+    const mergeCommitSha = optionalNullableString(body.mergeCommitSha, 'mergeCommitSha');
+    const expectedRevision = optionalInteger(body.expectedRevision, 'expectedRevision');
+
+    const input: UpdateDemandInput = {
+      ...(title === undefined ? {} : { title }),
+      ...(status === undefined ? {} : { status: status as never }),
+      ...(briefMarkdown === undefined ? {} : { briefMarkdown }),
+      ...(appendBriefMarkdown === undefined ? {} : { appendBriefMarkdown }),
+      ...(planSummary === undefined ? {} : { planSummary }),
+      ...(mergeSummary === undefined ? {} : { mergeSummary }),
+      ...(nextStepText === undefined ? {} : { nextStepText }),
+      ...(nextStepOwner === undefined ? {} : { nextStepOwner: nextStepOwner as never }),
+      ...(leadRoleId === undefined ? {} : { leadRoleId }),
+      ...(branches === undefined ? {} : { branches }),
+      ...(allowPaths === undefined ? {} : { allowPaths }),
+      ...(isolatedExperiment === undefined ? {} : { isolatedExperiment }),
+      ...(autonomyModeOverride === undefined
+        ? {}
+        : { autonomyModeOverride: autonomyModeOverride as never }),
+      ...(proposedRoles === undefined ? {} : { proposedRoles }),
+      ...(mergeCommitSha === undefined ? {} : { mergeCommitSha }),
+      ...(expectedRevision === undefined ? {} : { expectedRevision })
+    };
+
+    const updated = await coordinator.updateDemand(params.demandId, input, caller);
+    return { ok: true, data: updated };
+  });
+
+  app.post('/api/task-space/demands/:demandId/gate', async (request, reply) => {
+    setNoStore(reply);
+    const { authCaller, caller } = await resolveRequestContext(request);
+    assertNotPlanMode(caller);
+    const params = request.params as { readonly demandId: string };
+    const body = asObject(request.body);
+    assertAllowedKeys(body, [
+      'action',
+      'summary',
+      'note',
+      'planSummary',
+      'mergeSummary',
+      'mergeCommitSha',
+      'nextStepText',
+      'proposedRoles',
+      'approvedRoleDraftIds',
+      'isolatedExperiment',
+      'expectedRevision',
+      'operationId'
+    ]);
+
+    const operationId = optionalOperationId(body.operationId);
+    const routeKey = `task_space:demand_gate:${params.demandId}`;
+    const cached = auth.lookupIdempotency(authCaller, routeKey, operationId, body);
+    if (cached !== undefined) {
+      reply.code(cached.statusCode);
+      return cached.body;
+    }
+
+    const action = optionalString(body.action, 'action');
+    if (action === undefined) {
+      throw new TaskSpaceError(400, 'invalid_request', "'action' is required.");
+    }
+    const summary = optionalString(body.summary, 'summary');
+    const note = optionalString(body.note, 'note');
+    const planSummary = optionalString(body.planSummary, 'planSummary');
+    const mergeSummary = optionalString(body.mergeSummary, 'mergeSummary');
+    const mergeCommitSha = optionalNullableString(body.mergeCommitSha, 'mergeCommitSha');
+    const nextStepText = optionalString(body.nextStepText, 'nextStepText');
+    const proposedRoles = optionalProposedRoles(body.proposedRoles);
+    const approvedRoleDraftIds = optionalStringArray(
+      body.approvedRoleDraftIds,
+      'approvedRoleDraftIds'
+    );
+    const isolatedExperiment = optionalBoolean(body.isolatedExperiment, 'isolatedExperiment');
+    const expectedRevision = optionalInteger(body.expectedRevision, 'expectedRevision');
+
+    const input: DemandGateInput = {
+      action: action as never,
+      ...(summary === undefined ? {} : { summary }),
+      ...(note === undefined ? {} : { note }),
+      ...(planSummary === undefined ? {} : { planSummary }),
+      ...(mergeSummary === undefined ? {} : { mergeSummary }),
+      ...(mergeCommitSha === undefined ? {} : { mergeCommitSha }),
+      ...(nextStepText === undefined ? {} : { nextStepText }),
+      ...(proposedRoles === undefined ? {} : { proposedRoles }),
+      ...(approvedRoleDraftIds === undefined ? {} : { approvedRoleDraftIds }),
+      ...(isolatedExperiment === undefined ? {} : { isolatedExperiment }),
+      ...(expectedRevision === undefined ? {} : { expectedRevision }),
+      ...(operationId === undefined ? {} : { operationId })
+    };
+
+    const createProposedRole = async (spec: ProposedRoleSpec): Promise<TaskResolvedRole> => {
+      if (spec.runtimeKind !== undefined && spec.runtimeKind.trim() !== '') {
+        const res = await app.inject({
+          method: 'POST',
+          url: '/api/cli/studio/roles',
+          remoteAddress: '127.0.0.1',
+          headers: {
+            host: '127.0.0.1',
+            'content-type': 'application/json',
+            'x-sidera-cli-token': auth.localCliToken
+          },
+          payload: JSON.stringify({
+            name: spec.name,
+            runtime: spec.runtimeKind.trim(),
+            ...(spec.preset === undefined ? {} : { preset: spec.preset }),
+            ...(spec.model === undefined ? {} : { model: spec.model }),
+            ...(spec.thinking === undefined ? {} : { thinking: spec.thinking }),
+            ...(spec.permissionMode === undefined ? {} : { permissionMode: spec.permissionMode }),
+            ...(spec.avatar === undefined ? {} : { avatar: spec.avatar }),
+            ...(spec.description === undefined ? {} : { description: spec.description }),
+            ...(spec.instructions === undefined ? {} : { instructions: spec.instructions })
+          })
+        });
+        let parsed: Record<string, unknown> = {};
+        try {
+          parsed = res.json() as Record<string, unknown>;
+        } catch {
+          parsed = {};
+        }
+        if (res.statusCode >= 200 && res.statusCode < 300) {
+          const data = (parsed.data ?? parsed) as Record<string, unknown>;
+          return {
+            roleId: String(data.roleId),
+            name: String(data.name),
+            archived: data.archived === true,
+            permissionMode: typeof data.permissionMode === 'string' ? data.permissionMode : null,
+            avatar: typeof data.avatar === 'string' ? data.avatar : null,
+            studioAuthority: data.studioAuthority === true
+          };
+        }
+        const errObj =
+          typeof parsed.error === 'object' && parsed.error !== null
+            ? (parsed.error as Record<string, unknown>)
+            : undefined;
+        const errCode = typeof errObj?.code === 'string' ? errObj.code : undefined;
+        if (errCode !== undefined) {
+          throw new TaskSpaceError(
+            res.statusCode,
+            errCode,
+            typeof errObj?.message === 'string'
+              ? errObj.message
+              : `Failed to create proposed role '${spec.name}'.`
+          );
+        }
+      }
+      if (bridge.createProposedRole === undefined) {
+        throw new TaskSpaceError(
+          501,
+          'not_supported',
+          'Bridge does not support creating approved permanent roles.'
+        );
+      }
+      return bridge.createProposedRole(spec);
+    };
+
+    const result = await coordinator.applyDemandGate(params.demandId, input, caller, {
+      createProposedRole
+    });
+    const responseBody = { ok: true, data: result };
+    auth.saveIdempotency(authCaller, routeKey, operationId, body, 200, responseBody);
+    return responseBody;
+  });
+
+  app.get('/api/task-space/ephemeral-roles', async (request, reply) => {
+    setNoStore(reply);
+    const { caller } = await resolveRequestContext(request);
+    const query = asObject(request.query ?? {}, 'Query');
+    assertAllowedKeys(query, [], 'Query');
+    const result = await coordinator.listGlobalEphemeralRoles(caller);
+    return { ok: true, data: result };
+  });
+
+  app.post('/api/task-space/agent-pool/promote-role', async (request, reply) => {
+    setNoStore(reply);
+    const { caller } = await resolveRequestContext(request);
+    assertNotPlanMode(caller);
+    const body = asObject(request.body);
+    assertAllowedKeys(body, ['roleId', 'project']);
+    const roleId = optionalString(body.roleId, 'roleId');
+    if (roleId === undefined || roleId.trim() === '') {
+      throw new TaskSpaceError(400, 'invalid_request', "'roleId' is required.");
+    }
+    const project = optionalString(body.project, 'project');
+    const result = await coordinator.promoteEphemeralRole(
+      { roleId, ...(project === undefined ? {} : { project }) },
+      caller
+    );
     return { ok: true, data: result };
   });
 

@@ -142,7 +142,8 @@ describe('PROJECT-HOME-V3 boundary & migration invariants', () => {
   it('preserves exact migration IDs and keeps task-space/types.ts free of cross-module imports', () => {
     expect(SERVER_TASK_SPACE_MIGRATIONS.map((m) => m.id)).toEqual([
       '0002-task-space',
-      '0003-task-space-collaboration'
+      '0003-task-space-collaboration',
+      '0004-task-space-demands'
     ]);
 
     const typesText = readFileSync(path.resolve('apps/server/src/task-space/types.ts'), 'utf8');

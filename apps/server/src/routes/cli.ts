@@ -603,8 +603,42 @@ export function registerCliRoutes(
       const board = await taskSpaceCoordinator
         .getProjectBoard(dispatch.worktreePath, { mode: 'local_owner', actorLabel: 'system' })
         .catch(() => undefined);
-      const reviewerRoleId = board?.space.roster.reviewerRoleId ?? null;
-      const verifierRoleId = board?.space.roster.verifierRoleId ?? null;
+      let reviewerRoleId =
+        board?.space.agentPool.defaultReviewerRoleId ?? board?.space.roster.reviewerRoleId ?? null;
+      let verifierRoleId =
+        board?.space.agentPool.defaultVerifierRoleId ?? board?.space.roster.verifierRoleId ?? null;
+      if (board !== undefined && board.space.revision > 0 && (reviewerRoleId === null || (policy === 'code+qa' && verifierRoleId === null))) {
+        const workerSummary = await chat.service.read(dispatch.workerChatId).catch(() => undefined);
+        const workerRoleId = workerSummary?.roleId;
+        const poolCfg = board.agentPool.config;
+        const allowedSet = new Set(poolCfg.allowedRoleIds);
+        const activePoolMembers = board.agentPool.members.filter(
+          (m) =>
+            !m.archived &&
+            m.roleId !== workerRoleId &&
+            (poolCfg.mode === 'selected' ? allowedSet.has(m.roleId) : !m.isEphemeral)
+        );
+        if (reviewerRoleId === null) {
+          const planMembers = activePoolMembers.filter((m) => m.permissionMode === 'plan');
+          const preferredReviewer =
+            planMembers.find(
+              (m) => m.avatar === 'pixel:reviewer' || /review|审查|审计/i.test(m.name)
+            ) ?? planMembers[0];
+          if (preferredReviewer !== undefined) {
+            reviewerRoleId = preferredReviewer.roleId;
+          }
+        }
+        if (policy === 'code+qa' && verifierRoleId === null) {
+          const preferredVerifier = activePoolMembers.find(
+            (m) =>
+              m.roleId !== reviewerRoleId &&
+              (m.avatar === 'pixel:qa' || /qa|verif|测试|验证/i.test(m.name))
+          );
+          if (preferredVerifier !== undefined) {
+            verifierRoleId = preferredVerifier.roleId;
+          }
+        }
+      }
       const requestedSlots: Array<{ readonly slot: string; readonly roleId: string }> = [];
       if (reviewerRoleId !== null) {
         requestedSlots.push({ slot: 'CodeReview', roleId: reviewerRoleId });
@@ -2164,8 +2198,26 @@ export function registerCliRoutes(
   });
 
   app.post('/api/cli/studio/roles', async (request, reply) => {
-    await authorizeStudioMutation(request);
+    const { caller } = await authorizeStudioMutation(request);
     const body = asObject(request.body);
+    let ephemeralDemandId: string | undefined;
+    if (body.ephemeralDemandId !== undefined) {
+      if (typeof body.ephemeralDemandId !== 'string' || body.ephemeralDemandId.trim() === '') {
+        throw new CliHttpError(
+          400,
+          'invalid_request',
+          "'ephemeralDemandId' must be a non-empty string."
+        );
+      }
+      ephemeralDemandId = body.ephemeralDemandId.trim();
+      if (taskSpaceCoordinator === undefined) {
+        throw new CliHttpError(
+          503,
+          'task_space_unavailable',
+          'TaskSpaceCoordinator is not available.'
+        );
+      }
+    }
     const preset = resolveRolePreset(body.preset);
     const explicitName = typeof body.name === 'string' ? body.name.trim() : '';
     const name = explicitName !== '' ? explicitName : (preset?.name ?? '');
@@ -2188,6 +2240,50 @@ export function registerCliRoutes(
     }
     if (body.studioAuthority !== undefined && typeof body.studioAuthority !== 'boolean') {
       throw new CliHttpError(400, 'invalid_request', "'studioAuthority' must be a boolean.");
+    }
+
+    // Strategy A recruiting guard: enforced inside initialized Project Task Spaces BEFORE any RuntimeConfig/Role write.
+    if (caller.mode === 'agent_session' && taskSpaceCoordinator !== undefined) {
+      const callerChat = await chat.service.read(caller.chatId).catch(() => undefined);
+      const projectKey =
+        callerChat?.directory !== undefined
+          ? await taskSpaceCoordinator.resolveProjectKeyForDirectory(callerChat.directory)
+          : null;
+      if (projectKey !== null) {
+        const space = taskSpaceCoordinator.getPersistedSpace(projectKey);
+        if (space !== undefined) {
+          const policy = space.agentPool.recruitingPolicy;
+          if (policy === 'pool_only') {
+            throw new CliHttpError(
+              403,
+              'role_creation_disabled_by_project_policy',
+              'Role creation is disabled by project agent pool policy (pool_only).'
+            );
+          }
+          if (policy === 'confirm_permanent_allow_ephemeral') {
+            if (ephemeralDemandId === undefined) {
+              throw new CliHttpError(
+                403,
+                'permanent_role_requires_human_approval',
+                'Under Strategy A, permanent role creation requires human approval on the demand plan gate (`proposedRoles`), or pass `--ephemeral-demand <demandId>` to create a temporary demand-scoped role.'
+              );
+            }
+            await taskSpaceCoordinator.validateEphemeralRoleTarget(projectKey, ephemeralDemandId);
+          } else if (ephemeralDemandId !== undefined) {
+            await taskSpaceCoordinator.validateEphemeralRoleTarget(projectKey, ephemeralDemandId);
+          }
+        } else if (ephemeralDemandId !== undefined) {
+          await taskSpaceCoordinator.validateEphemeralRoleTarget(projectKey, ephemeralDemandId);
+        }
+      } else if (ephemeralDemandId !== undefined) {
+        throw new CliHttpError(
+          403,
+          'task_project_forbidden',
+          'Agent session without a project directory cannot attach an ephemeral role to a demand.'
+        );
+      }
+    } else if (caller.mode === 'local_owner' && ephemeralDemandId !== undefined && taskSpaceCoordinator !== undefined) {
+      await taskSpaceCoordinator.validateEphemeralRoleTarget(null, ephemeralDemandId);
     }
 
     let runtimeConfigId: string | undefined;
@@ -2268,8 +2364,20 @@ export function registerCliRoutes(
       ...(thinking === undefined ? {} : { thinking }),
       ...(effectivePermissionMode === undefined ? {} : { permissionMode: effectivePermissionMode })
     });
+    if (ephemeralDemandId !== undefined && taskSpaceCoordinator !== undefined) {
+      try {
+        await taskSpaceCoordinator.registerEphemeralRole(ephemeralDemandId, created.roleId);
+      } catch (error) {
+        await catalog.service.archiveRole(created.roleId, created.revision).catch(() => undefined);
+        throw error;
+      }
+    }
     uiEvents.publish({ type: 'catalog.changed', resource: 'roles', resourceId: created.roleId });
-    return sendCliSuccess(reply, created, 201);
+    return sendCliSuccess(
+      reply,
+      ephemeralDemandId === undefined ? created : { ...created, ephemeralDemandId },
+      201
+    );
   });
 
   app.post('/api/cli/studio/roles/:roleRef/update', async (request, reply) => {
@@ -4097,12 +4205,30 @@ export function registerCliRoutes(
       }
     }
 
+    let demandId: string | undefined;
+    if (body.demandId !== undefined) {
+      if (typeof body.demandId !== 'string' || body.demandId.trim() === '') {
+        throw new CliHttpError(400, 'invalid_request', "'demandId' must be a non-empty string.");
+      }
+      demandId = body.demandId.trim();
+      if (taskSpaceCoordinator === undefined) {
+        throw new CliHttpError(
+          503,
+          'task_space_unavailable',
+          'TaskSpaceCoordinator is not available.'
+        );
+      }
+    }
+
     let taskSpaceCaller: TaskSpaceCaller | undefined;
     let preparedTask:
       | Awaited<ReturnType<TaskSpaceCoordinator['prepareTaskForDispatch']>>
       | undefined;
+    let validatedDemand:
+      | ReturnType<TaskSpaceCoordinator['requireDemandInScopeForCaller']>
+      | undefined;
 
-    if (taskId !== undefined && taskSpaceCoordinator !== undefined) {
+    if ((taskId !== undefined || demandId !== undefined) && taskSpaceCoordinator !== undefined) {
       if (caller.mode === 'agent_session') {
         let actorLabel = caller.roleId ?? caller.chatId;
         try {
@@ -4128,19 +4254,54 @@ export function registerCliRoutes(
         taskSpaceCaller = { mode: 'local_owner', actorLabel: 'human' };
       }
 
-      const preCheckDir =
-        worktreeArg !== 'new'
-          ? worktreeArg
-          : typeof body.repo === 'string' && body.repo.trim() !== ''
-            ? body.repo.trim()
-            : parentChat.directory ??
-              (typeof body.cwd === 'string' && body.cwd.trim() !== '' ? body.cwd.trim() : undefined);
+      if (demandId !== undefined) {
+        validatedDemand = taskSpaceCoordinator.requireDemandInScopeForCaller(
+          demandId,
+          taskSpaceCaller
+        );
+      }
+    }
 
+    const preCheckDir =
+      worktreeArg !== 'new'
+        ? worktreeArg
+        : typeof body.repo === 'string' && body.repo.trim() !== ''
+          ? body.repo.trim()
+          : parentChat.directory ??
+            (typeof body.cwd === 'string' && body.cwd.trim() !== '' ? body.cwd.trim() : undefined);
+
+    if (taskId !== undefined && taskSpaceCoordinator !== undefined && taskSpaceCaller !== undefined) {
       preparedTask = await taskSpaceCoordinator.prepareTaskForDispatch({
         taskId,
+        ...(demandId === undefined ? {} : { demandId }),
         caller: taskSpaceCaller,
         ...(preCheckDir === undefined ? {} : { candidateWorkspaceDir: preCheckDir })
       });
+      if (validatedDemand !== undefined && preparedTask.task.projectKey !== validatedDemand.projectKey) {
+        throw new CliHttpError(
+          403,
+          'task_project_forbidden',
+          'Dispatch demand and task must belong to the same project.'
+        );
+      }
+    }
+
+    const effectiveDemandId = demandId ?? preparedTask?.task.demandId ?? undefined;
+    let preCheckedPoolProjectKey: string | null = null;
+    if (taskSpaceCoordinator !== undefined) {
+      preCheckedPoolProjectKey =
+        preparedTask?.task.projectKey ??
+        validatedDemand?.projectKey ??
+        (preCheckDir !== undefined
+          ? await taskSpaceCoordinator.resolveProjectKeyForDirectory(preCheckDir)
+          : null);
+      if (preCheckedPoolProjectKey !== null) {
+        taskSpaceCoordinator.assertRoleAllowedForDispatch({
+          projectKey: preCheckedPoolProjectKey,
+          roleId: role.roleId,
+          demandId: effectiveDemandId ?? null
+        });
+      }
     }
 
     let worktreePath: string;
@@ -4294,6 +4455,28 @@ export function registerCliRoutes(
           worktreePath,
           taskSpaceCaller
         );
+      } catch (error) {
+        await rollbackDispatchWorktree();
+        throw error;
+      }
+    }
+    if (taskSpaceCoordinator !== undefined) {
+      try {
+        const postProjectKey = await taskSpaceCoordinator.resolveProjectKeyForDirectory(worktreePath);
+        if (validatedDemand !== undefined && postProjectKey !== validatedDemand.projectKey) {
+          throw new CliHttpError(
+            403,
+            'task_project_forbidden',
+            'Dispatch worktree directory must belong to the same project repository as the demand.'
+          );
+        }
+        if (postProjectKey !== null && postProjectKey !== preCheckedPoolProjectKey) {
+          taskSpaceCoordinator.assertRoleAllowedForDispatch({
+            projectKey: postProjectKey,
+            roleId: role.roleId,
+            demandId: effectiveDemandId ?? null
+          });
+        }
       } catch (error) {
         await rollbackDispatchWorktree();
         throw error;
@@ -4454,6 +4637,15 @@ export function registerCliRoutes(
         }
       }
 
+      const demandConventionsBlock =
+        preparedTask === undefined &&
+        effectiveDemandId !== undefined &&
+        taskSpaceCoordinator !== undefined
+          ? await taskSpaceCoordinator
+              .renderProjectConventionsBlock(worktreePath, { demandId: effectiveDemandId })
+              .catch(() => null)
+          : undefined;
+
       const dispatch = await coordinator.startDispatch({
         parentChatId,
         workerChatId: workerChat.chatId,
@@ -4471,7 +4663,9 @@ export function registerCliRoutes(
           planRevision
         },
         ...(preparedTask === undefined
-          ? {}
+          ? demandConventionsBlock !== undefined && demandConventionsBlock !== null
+            ? { projectConventionsMarkdown: demandConventionsBlock }
+            : {}
           : {
               task: {
                 taskId: preparedTask.task.taskId,
@@ -4482,6 +4676,10 @@ export function registerCliRoutes(
             }),
         ...(operationId === undefined ? {} : { operationId })
       });
+
+      if (effectiveDemandId !== undefined && branch !== null && taskSpaceCoordinator !== undefined) {
+        taskSpaceCoordinator.attachBranchToDemand(effectiveDemandId, branch);
+      }
 
       if (
         preparedTask !== undefined &&
@@ -4507,6 +4705,7 @@ export function registerCliRoutes(
         roleId: role.roleId,
         reusedPeer: reusedExistingChat,
         rehydratedWorktree,
+        ...(effectiveDemandId === undefined ? {} : { demandId: effectiveDemandId }),
         ...(preparedTask === undefined ? {} : { taskId: preparedTask.task.taskId }),
         ...(workerChat.topic === undefined ? {} : { topic: workerChat.topic }),
         ...(workerChat.subtopic === undefined ? {} : { subtopic: workerChat.subtopic })

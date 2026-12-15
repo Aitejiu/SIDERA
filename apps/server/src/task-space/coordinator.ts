@@ -31,6 +31,7 @@ import {
   type ResolvedProjectRoster,
   type ResolvedRosterSlot,
   type SearchSharedConversationResult,
+  type TaskBridgeChatActivity,
   type TaskCategory,
   type TaskConversationTurn,
   type TaskDependencyState,
@@ -41,6 +42,7 @@ import {
   type TaskItem,
   type TaskItemView,
   type TaskNeedsMeReason,
+  type TaskResolvedRole,
   type TaskSelectedTurn,
   type TaskShare,
   type TaskShareDeliveryMode,
@@ -54,19 +56,42 @@ import { redactSharedConversationSecrets } from './redact.js';
 import type { TaskConversationRetriever } from './retriever.js';
 import type { TaskSpaceStore } from './store.js';
 import {
-  countPendingWorkstreamGates,
   DEFAULT_AUTONOMY_MODE,
+  DEFAULT_PROJECT_AGENT_POOL,
   DEFAULT_PROJECT_CONVENTIONS_WITH_AUTONOMY,
   DEFAULT_PROJECT_OVERVIEW,
+  DEMAND_LIMITS,
+  hasNonDefaultAgentPool,
   hasNonDefaultConventions,
   hasProjectOverviewContent,
+  isAgentPoolMode,
+  isAgentRecruitingPolicy,
   isAutonomyMode,
+  isDemandGateAction,
+  isDemandNextStepOwner,
+  isDemandStatus,
   isProjectMilestoneStatus,
+  isProposedRolePreset,
   isWorkstreamGateAction,
   isWorkstreamGateState,
   PROJECT_OVERVIEW_LIMITS,
   resolveWorkstreamKey,
+  type AgentPoolEphemeralRoleView,
+  type AgentPoolMemberView,
   type AutonomyMode,
+  type CreateDemandInput,
+  type DemandCountsView,
+  type DemandDetailView,
+  type DemandGateInput,
+  type DemandGateResult,
+  type DemandNextStepOwner,
+  type DemandParticipantSessionView,
+  type DemandParticipantView,
+  type DemandRecord,
+  type DemandStatus,
+  type DemandView,
+  type GlobalEphemeralRoleItem,
+  type ProjectAgentPool,
   type ProjectConventionsWithAutonomy,
   type ProjectMemoNote,
   type ProjectMilestone,
@@ -78,6 +103,11 @@ import {
   type ProjectTaskSpaceSummaryWithGates,
   type ProjectTaskSpaceWithOverview,
   type ProjectWorkstreamRecord,
+  type PromoteEphemeralRoleResult,
+  type ProposedRoleSpec,
+  type ProposedRoleSpecInput,
+  type ResolvedAgentPoolView,
+  type UpdateDemandInput,
   type UpdateProjectBoardWithOverviewInput,
   type WorkstreamGateInput,
   type WorkstreamGateResult,
@@ -87,6 +117,7 @@ import {
 export interface TaskSpaceMutationEvent {
   readonly projectKey?: string | null;
   readonly taskId?: string;
+  readonly demandId?: string;
   readonly revision?: number;
 }
 
@@ -162,6 +193,7 @@ function defaultProjectSpace(
     conventions: DEFAULT_PROJECT_CONVENTIONS_WITH_AUTONOMY,
     roster: DEFAULT_PROJECT_TEAM_ROSTER,
     projectOverview: DEFAULT_PROJECT_OVERVIEW,
+    agentPool: DEFAULT_PROJECT_AGENT_POOL,
     revision: 0,
     createdAt: timestamp,
     updatedAt: timestamp
@@ -1213,9 +1245,255 @@ function computeProjectPanorama(
   };
 }
 
+const ALLOWED_PERMISSION_MODES = new Set([
+  'full-access',
+  'auto',
+  'accept-edits',
+  'plan',
+  'inherit'
+]);
+
+const CREATE_DEMAND_STATUSES = new Set<DemandStatus>(['inbox', 'active', 'awaiting_plan']);
+
+function isPendingDemandGate(status: DemandStatus): boolean {
+  return status === 'awaiting_plan' || status === 'awaiting_merge';
+}
+
+function sameStringSet(a: readonly string[], b: readonly string[]): boolean {
+  if (a.length !== b.length) return false;
+  const setA = new Set(a);
+  if (setA.size !== new Set(b).size) return false;
+  return b.every((item) => setA.has(item));
+}
+
+function validateDemandBranches(raw: readonly string[], field: string): readonly string[] {
+  return validateCleanStringArray(raw, field, DEMAND_LIMITS.maxBranches, (entry) => {
+    const normalized = normalizeOptionalOverviewBranch(entry, field);
+    if (normalized === undefined) {
+      throw new TaskSpaceError(400, 'invalid_request', `'${field}' entries cannot be empty.`);
+    }
+    return normalized;
+  });
+}
+
+function validateDemandAllowPaths(raw: readonly string[], field: string): readonly string[] {
+  return validateCleanStringArray(raw, field, DEMAND_LIMITS.maxAllowPaths, (entry) =>
+    validateRelativeRepoPath(entry, field, DEMAND_LIMITS.maxAllowPathChars)
+  );
+}
+
+function validateProposedRoles(
+  raw: readonly ProposedRoleSpecInput[],
+  field: string
+): readonly ProposedRoleSpec[] {
+  if (!Array.isArray(raw)) {
+    throw new TaskSpaceError(400, 'invalid_request', `'${field}' must be an array.`);
+  }
+  if (raw.length > DEMAND_LIMITS.maxProposedRoles) {
+    throw new TaskSpaceError(
+      400,
+      'invalid_request',
+      `'${field}' exceeds maximum limit of ${DEMAND_LIMITS.maxProposedRoles} entries.`
+    );
+  }
+  const seen = new Set<string>();
+  const out: ProposedRoleSpec[] = [];
+  for (let i = 0; i < raw.length; i += 1) {
+    const item = raw[i]!;
+    const prefix = `${field}[${i}]`;
+    let draftId: string;
+    if (item.draftId === undefined || item.draftId.trim() === '') {
+      do {
+        draftId = `drf_${randomBytes(6).toString('hex')}`;
+      } while (seen.has(draftId));
+    } else {
+      if (/[\x00-\x1f\x7f]/.test(item.draftId)) {
+        throw new TaskSpaceError(
+          400,
+          'invalid_request',
+          `'${prefix}.draftId' cannot contain control characters.`
+        );
+      }
+      draftId = item.draftId.trim();
+      if (Array.from(draftId).length > DEMAND_LIMITS.maxDraftIdChars) {
+        throw new TaskSpaceError(
+          400,
+          'invalid_request',
+          `'${prefix}.draftId' exceeds maximum length of ${DEMAND_LIMITS.maxDraftIdChars} characters.`
+        );
+      }
+      if (seen.has(draftId)) {
+        throw new TaskSpaceError(400, 'invalid_request', `Duplicate proposed role draftId '${draftId}'.`);
+      }
+    }
+    seen.add(draftId);
+
+    if (/[\r\n]/.test(item.name)) {
+      throw new TaskSpaceError(400, 'invalid_request', `'${prefix}.name' must be a single line.`);
+    }
+    const name = assertCleanBoundedText(
+      item.name,
+      `${prefix}.name`,
+      DEMAND_LIMITS.maxRoleNameChars * 4,
+      { maxChars: DEMAND_LIMITS.maxRoleNameChars }
+    ).trim();
+
+    if (item.preset !== undefined && !isProposedRolePreset(item.preset)) {
+      throw new TaskSpaceError(
+        400,
+        'invalid_request',
+        `Invalid preset '${String(item.preset)}' in '${prefix}.preset'.`
+      );
+    }
+    if (
+      item.permissionMode !== undefined &&
+      !ALLOWED_PERMISSION_MODES.has(item.permissionMode)
+    ) {
+      throw new TaskSpaceError(
+        400,
+        'invalid_request',
+        `Invalid permissionMode '${String(item.permissionMode)}' in '${prefix}.permissionMode'.`
+      );
+    }
+
+    const cleanOptional = (
+      val: string | undefined,
+      sub: string,
+      maxBytes: number,
+      singleLine: boolean
+    ): string | undefined => {
+      if (val === undefined) return undefined;
+      if (singleLine && /[\x00-\x1f\x7f]/.test(val)) {
+        throw new TaskSpaceError(
+          400,
+          'invalid_request',
+          `'${prefix}.${sub}' cannot contain control characters.`
+        );
+      }
+      const checked = assertCleanBoundedText(val, `${prefix}.${sub}`, maxBytes, { allowEmpty: true });
+      return singleLine ? checked.trim() || undefined : checked;
+    };
+
+    const runtimeKind = cleanOptional(item.runtimeKind, 'runtimeKind', 120, true);
+    const model = cleanOptional(item.model, 'model', 200, true);
+    if (model !== undefined) {
+      const slash = model.indexOf('/');
+      if (slash <= 0 || slash === model.length - 1) {
+        throw new TaskSpaceError(
+          400,
+          'invalid_request',
+          `'${prefix}.model' must be '<providerId>/<modelId>'.`
+        );
+      }
+    }
+    const thinking = cleanOptional(item.thinking, 'thinking', 120, true);
+    const avatar = cleanOptional(item.avatar, 'avatar', 120, true);
+    const description = cleanOptional(item.description, 'description', DEMAND_LIMITS.maxRoleFieldBytes, false);
+    const instructions = cleanOptional(item.instructions, 'instructions', DEMAND_LIMITS.maxRoleFieldBytes, false);
+
+    out.push({
+      draftId,
+      name,
+      ...(item.preset === undefined ? {} : { preset: item.preset }),
+      ...(runtimeKind === undefined ? {} : { runtimeKind }),
+      ...(model === undefined ? {} : { model }),
+      ...(thinking === undefined ? {} : { thinking }),
+      ...(item.permissionMode === undefined ? {} : { permissionMode: item.permissionMode }),
+      ...(avatar === undefined ? {} : { avatar }),
+      ...(description === undefined ? {} : { description }),
+      ...(instructions === undefined ? {} : { instructions })
+    });
+  }
+  return out;
+}
+
+function countCombinedPendingGates(
+  workstreams: readonly ProjectWorkstreamRecord[] | undefined,
+  demands: readonly DemandRecord[]
+): number {
+  const migratedKeys = new Set<string>();
+  let count = 0;
+  for (const d of demands) {
+    if (d.legacyMigratedKey !== null) migratedKeys.add(d.legacyMigratedKey);
+    if (isPendingDemandGate(d.status)) count += 1;
+  }
+  if (workstreams !== undefined) {
+    for (const ws of workstreams) {
+      if (migratedKeys.has(ws.key)) continue;
+      if (
+        ws.archivedAt === null &&
+        (ws.gateState === 'awaiting_plan_approval' || ws.gateState === 'awaiting_merge_approval')
+      ) {
+        count += 1;
+      }
+    }
+  }
+  return count;
+}
+
+function runStatePriority(state: DemandParticipantSessionView['runState']): number {
+  switch (state) {
+    case 'waiting_answer':
+      return 4;
+    case 'running':
+      return 3;
+    case 'queued':
+      return 2;
+    case 'paused_error':
+      return 1;
+    case 'idle':
+      return 0;
+  }
+}
+
+function participantStatePriority(state: DemandParticipantView['activeState']): number {
+  switch (state) {
+    case 'waiting_answer':
+      return 0;
+    case 'running':
+      return 1;
+    case 'idle':
+      return 2;
+    case 'completed':
+      return 3;
+    case 'archived':
+      return 4;
+  }
+}
+
+function isBaseLikeBranch(branch: string, configuredBaseBranch: string): boolean {
+  const base = configuredBaseBranch.trim() || 'main';
+  return branch === 'main' || branch === 'master' || branch === base;
+}
+
+function buildNewDemandManagerPrompt(
+  demand: DemandRecord,
+  space: ProjectTaskSpaceWithOverview
+): string {
+  const lines: string[] = [
+    `[NEW DEMAND · ${demand.demandId}] ${demand.title}`,
+    `- Project: ${space.displayName} (${space.projectKey})`,
+    `- Demand ID: ${demand.demandId}`,
+    `- Status: ${demand.status}`,
+    ...(demand.branches.length > 0 ? [`- Branches: ${demand.branches.join(', ')}`] : []),
+    ...(demand.allowPaths.length > 0 ? [`- Allowed Paths: ${demand.allowPaths.join(', ')}`] : []),
+    ...(demand.isolatedExperiment ? ['- Isolated Experiment: true (do not auto-merge or auto-archive)'] : []),
+    ...(demand.nextStepText.trim() !== '' ? [`- Next Step: ${demand.nextStepText.trim()}`] : []),
+    ''
+  ];
+  if (demand.briefMarkdown.trim() !== '') {
+    lines.push('## Demand Brief', truncateText(demand.briefMarkdown.trim(), 4000), '');
+  }
+  lines.push(
+    `Keep all plans, notes, and subtasks strictly scoped to \`--demand ${demand.demandId}\` (e.g. \`sidera task blackboard --demand ${demand.demandId} --set "..." --json\`, \`sidera task create --demand ${demand.demandId} --title "..." --json\`, \`sidera dispatch start --demand ${demand.demandId} ...\`). Do NOT write single-demand rules into project-level blackboard or global conventions.`
+  );
+  return lines.join('\n').trim();
+}
+
 function buildHandoffPromptCapsule(input: {
   readonly task: TaskItem;
   readonly space: ProjectTaskSpace | ProjectTaskSpaceWithOverview;
+  readonly demand?: DemandRecord;
   readonly kind: string;
   readonly fromActor: string;
   readonly worktreePath: string;
@@ -1256,7 +1534,24 @@ function buildHandoffPromptCapsule(input: {
   if (input.note.trim() !== '') {
     sections.push('## Handoff Note', input.note.trim(), '');
   }
-  if (input.space.blackboardMarkdown.trim() !== '') {
+  if (input.task.demandId !== null) {
+    if (input.demand !== undefined && input.demand.status !== 'archived') {
+      const dLines: string[] = [`## Current Demand (${input.demand.demandId}: ${input.demand.title})`];
+      if (input.demand.isolatedExperiment) {
+        dLines.push('- Isolated Experiment: true — NEVER auto-merge or auto-archive this demand.');
+      }
+      if (input.demand.allowPaths.length > 0) {
+        dLines.push(`- Allowed Paths: ${input.demand.allowPaths.join(', ')}`);
+      }
+      if (input.demand.briefMarkdown.trim() !== '') {
+        dLines.push(
+          '',
+          truncateText(input.demand.briefMarkdown.trim(), DEMAND_LIMITS.preambleBriefMaxChars)
+        );
+      }
+      sections.push(...dLines, '');
+    }
+  } else if (input.space.blackboardMarkdown.trim() !== '') {
     sections.push(
       '## Project Blackboard Excerpt',
       truncateText(input.space.blackboardMarkdown.trim(), 2000),
@@ -1382,6 +1677,7 @@ export class TaskSpaceCoordinator {
   ): Promise<readonly ProjectTaskSpaceSummaryWithGates[]> {
     const spaces = this.#store.listSpaces();
     const allTasks = this.#store.listAllActiveTasks();
+    const allDemands = this.#store.listAllDemands();
     const blackboardShareCounts = this.#store.countBlackboardSharesByProject();
 
     const allowedProjectKey =
@@ -1398,6 +1694,20 @@ export class TaskSpaceCoordinator {
       allowedProjectKey === undefined
         ? allTasks
         : allTasks.filter((task) => task.projectKey === allowedProjectKey);
+    const filteredDemands =
+      allowedProjectKey === undefined
+        ? allDemands
+        : allDemands.filter((demand) => demand.projectKey === allowedProjectKey);
+
+    const demandsByProject = new Map<string, DemandRecord[]>();
+    for (const demand of filteredDemands) {
+      let bucket = demandsByProject.get(demand.projectKey);
+      if (bucket === undefined) {
+        bucket = [];
+        demandsByProject.set(demand.projectKey, bucket);
+      }
+      bucket.push(demand);
+    }
 
     // Single $O(1)$ batch pulse lookup across all active tasks.
     const projectedTasks = await this.#projectTaskViews(filteredTasks);
@@ -1418,14 +1728,19 @@ export class TaskSpaceCoordinator {
 
     const projectKeys = new Set<string>([
       ...spaceByProject.keys(),
-      ...tasksByProject.keys()
+      ...tasksByProject.keys(),
+      ...demandsByProject.keys()
     ]);
 
     const summaries: ProjectTaskSpaceSummaryWithGates[] = [];
     for (const projectKey of projectKeys) {
       const space = spaceByProject.get(projectKey);
       const views = tasksByProject.get(projectKey) ?? [];
-      const pendingGatesCount = countPendingWorkstreamGates(space?.projectOverview.workstreams);
+      const projectDemands = demandsByProject.get(projectKey) ?? [];
+      const pendingGatesCount = countCombinedPendingGates(
+        space?.projectOverview.workstreams,
+        projectDemands
+      );
       const stats = computeStats(views, pendingGatesCount);
       const hasBlackboard =
         (space?.blackboardMarkdown.trim().length ?? 0) > 0 ||
@@ -1435,15 +1750,19 @@ export class TaskSpaceCoordinator {
         space !== undefined && hasNonDefaultConventions(space.conventions);
       const hasRoster = space !== undefined && hasAnyRosterMember(space.roster);
       const hasOverview = space !== undefined && hasProjectOverviewContent(space.projectOverview);
+      const hasAgentPool = space !== undefined && hasNonDefaultAgentPool(space.agentPool);
+      const hasDemands = projectDemands.length > 0;
 
-      // Silent empty-state invariant: omit projects with 0 tasks, empty blackboard/overview, no bound manager/roster, and default conventions.
+      // Silent empty-state invariant: omit projects with 0 tasks/demands, empty blackboard/overview, no bound manager/roster, and default conventions/pool.
       if (
         stats.total === 0 &&
+        !hasDemands &&
         !hasBlackboard &&
         managerRoleId === null &&
         !hasConventions &&
         !hasRoster &&
-        !hasOverview
+        !hasOverview &&
+        !hasAgentPool
       ) {
         continue;
       }
@@ -1470,25 +1789,59 @@ export class TaskSpaceCoordinator {
     caller: TaskSpaceCaller
   ): Promise<ProjectTaskBoardViewWithHome> {
     const identity = await this.#resolveProjectForRequest(projectInput, caller);
-    const persistedSpace = this.#store.getSpace(identity.projectKey);
     const nowIso = this.#now();
+    let persistedSpace = this.#store.getSpace(identity.projectKey);
+    if (persistedSpace !== undefined) {
+      const migration = this.#store.migrateLegacyWorkstreamsToDemandsIfNeeded(
+        identity.projectKey,
+        nowIso
+      );
+      if (migration.blackboardCleared) {
+        persistedSpace = this.#store.getSpace(identity.projectKey);
+      }
+    }
     const space: ProjectTaskSpaceWithOverview =
       persistedSpace ?? defaultProjectSpace(identity.projectKey, identity.displayName, nowIso);
 
-    const rawTasks = this.#store.listTasksByProject(identity.projectKey, { includeArchived: false });
-    const [projectedResult, detectedDocPaths, resolvedRoster] = await Promise.all([
-      this.#projectTaskViewsWithExtraChats(
-        rawTasks,
-        space.managerChatId !== null ? [space.managerChatId] : []
-      ),
-      this.#bridge.detectProjectDocs !== undefined
-        ? this.#bridge.detectProjectDocs(identity.projectKey).catch(() => [] as readonly string[])
-        : Promise.resolve([] as readonly string[]),
-      this.#resolveProjectRoster(space)
-    ]);
+    const allRawTasks = this.#store.listTasksByProject(identity.projectKey, { includeArchived: true });
+    const rawDemands = this.#store.listDemandsByProject(identity.projectKey, { includeArchived: true });
+    const extraTaskChatIds = [
+      ...new Set(
+        allRawTasks.map((t) => t.activeChatId).filter((id): id is string => id !== null)
+      )
+    ];
 
-    const tasks = projectedResult.views;
-    const stats = computeStats(tasks, countPendingWorkstreamGates(space.projectOverview.workstreams));
+    const [projectedResult, detectedDocPaths, resolvedRoster, allRoles, activities] =
+      await Promise.all([
+        this.#projectTaskViewsWithExtraChats(
+          allRawTasks,
+          space.managerChatId !== null ? [space.managerChatId] : []
+        ),
+        this.#bridge.detectProjectDocs !== undefined
+          ? this.#bridge.detectProjectDocs(identity.projectKey).catch(() => [] as readonly string[])
+          : Promise.resolve([] as readonly string[]),
+        this.#resolveProjectRoster(space),
+        this.#loadAllRolesMap(rawDemands, allRawTasks, space),
+        this.#bridge.listProjectActivity !== undefined
+          ? this.#bridge
+              .listProjectActivity(identity.projectKey, extraTaskChatIds)
+              .catch(() => [] as readonly TaskBridgeChatActivity[])
+          : Promise.resolve([] as readonly TaskBridgeChatActivity[])
+      ]);
+
+    const allProjectedTasks = projectedResult.views;
+    const tasks = allProjectedTasks.filter((t) => t.archivedAt === null);
+    const { demands, agentPool, demandCounts } = this.#projectDemandsAndPool(
+      space,
+      rawDemands,
+      allProjectedTasks,
+      allRoles,
+      activities
+    );
+    const stats = computeStats(
+      tasks,
+      countCombinedPendingGates(space.projectOverview.workstreams, rawDemands)
+    );
     const blackboardShares = this.#store.listBlackboardSharesByProject(identity.projectKey);
 
     let managerChatPulse: TaskExecutionPulse | null = null;
@@ -1517,6 +1870,9 @@ export class TaskSpaceCoordinator {
       isWorktree: identity.isWorktree,
       stats,
       tasks,
+      demands,
+      agentPool,
+      demandCounts,
       blackboardShares,
       detectedDocPaths,
       managerChatPulse,
@@ -1543,10 +1899,14 @@ export class TaskSpaceCoordinator {
       includeArchived: filter.includeArchived === true
     });
     const projected = await this.#projectTaskViews(rawTasks);
-    const filtered =
+    let filtered =
       filter.status === undefined
         ? projected
         : projected.filter((item) => item.effectiveStatus === filter.status);
+    if (filter.demandId !== undefined) {
+      const targetDemandId = filter.demandId.trim();
+      filtered = filtered.filter((item) => item.demandId === targetDemandId);
+    }
 
     return {
       projectKey: identity.projectKey,
@@ -1665,6 +2025,108 @@ export class TaskSpaceCoordinator {
       }
     }
 
+    let agentPool: ProjectAgentPool | undefined;
+    if (input.agentPool !== undefined) {
+      const basePool = existingSpace?.agentPool ?? DEFAULT_PROJECT_AGENT_POOL;
+      let mode = basePool.mode;
+      if (input.agentPool.mode !== undefined) {
+        if (!isAgentPoolMode(input.agentPool.mode)) {
+          throw new TaskSpaceError(
+            400,
+            'invalid_request',
+            `Invalid agentPool.mode '${String(input.agentPool.mode)}'.`
+          );
+        }
+        mode = input.agentPool.mode;
+      }
+      let recruitingPolicy = basePool.recruitingPolicy;
+      if (input.agentPool.recruitingPolicy !== undefined) {
+        if (!isAgentRecruitingPolicy(input.agentPool.recruitingPolicy)) {
+          throw new TaskSpaceError(
+            400,
+            'invalid_request',
+            `Invalid agentPool.recruitingPolicy '${String(input.agentPool.recruitingPolicy)}'.`
+          );
+        }
+        recruitingPolicy = input.agentPool.recruitingPolicy;
+      }
+      let allowedRoleIds = basePool.allowedRoleIds;
+      if (input.agentPool.allowedRoleIds !== undefined) {
+        if (!Array.isArray(input.agentPool.allowedRoleIds)) {
+          throw new TaskSpaceError(
+            400,
+            'invalid_request',
+            "'agentPool.allowedRoleIds' must be an array of role IDs."
+          );
+        }
+        const resolvedList: string[] = [];
+        const seen = new Set<string>();
+        for (const rawRef of input.agentPool.allowedRoleIds) {
+          const resolvedId = await this.#resolveActiveRoleId(rawRef);
+          if (!seen.has(resolvedId)) {
+            seen.add(resolvedId);
+            resolvedList.push(resolvedId);
+          }
+        }
+        if (resolvedList.length > DEMAND_LIMITS.maxPoolAllowedRoles) {
+          throw new TaskSpaceError(
+            400,
+            'invalid_request',
+            `'agentPool.allowedRoleIds' exceeds maximum limit of ${DEMAND_LIMITS.maxPoolAllowedRoles} entries.`
+          );
+        }
+        allowedRoleIds = resolvedList;
+      }
+      const resolvePoolHint = async (
+        val: string | null | undefined,
+        fallback: string | null
+      ): Promise<string | null> => {
+        if (val === undefined) return fallback;
+        if (val === null) return null;
+        return this.#resolveActiveRoleId(val);
+      };
+      const defaultReviewerRoleId = await resolvePoolHint(
+        input.agentPool.defaultReviewerRoleId,
+        basePool.defaultReviewerRoleId
+      );
+      const defaultVerifierRoleId = await resolvePoolHint(
+        input.agentPool.defaultVerifierRoleId,
+        basePool.defaultVerifierRoleId
+      );
+      if (caller.mode === 'agent_session') {
+        if (
+          mode !== basePool.mode ||
+          recruitingPolicy !== basePool.recruitingPolicy ||
+          !sameStringSet(allowedRoleIds, basePool.allowedRoleIds)
+        ) {
+          throw new TaskSpaceError(
+            403,
+            'human_approval_required',
+            'Only the local owner may change project agentPool mode, recruitingPolicy, or allowedRoleIds.'
+          );
+        }
+        if (mode === 'selected') {
+          const effMgr = managerRoleId !== undefined ? managerRoleId : (existingSpace?.managerRoleId ?? null);
+          for (const hint of [defaultReviewerRoleId, defaultVerifierRoleId]) {
+            if (hint !== null && hint !== effMgr && !allowedRoleIds.includes(hint)) {
+              throw new TaskSpaceError(
+                403,
+                'role_not_in_project_pool',
+                `Role '${hint}' is not in the selected Project Agent Pool.`
+              );
+            }
+          }
+        }
+      }
+      agentPool = {
+        mode,
+        allowedRoleIds,
+        recruitingPolicy,
+        defaultReviewerRoleId,
+        defaultVerifierRoleId
+      };
+    }
+
     if (
       input.expectedRevision !== undefined &&
       (!Number.isInteger(input.expectedRevision) || input.expectedRevision < 0)
@@ -1687,9 +2149,16 @@ export class TaskSpaceCoordinator {
       ...(conventions === undefined ? {} : { conventions }),
       ...(roster === undefined ? {} : { roster }),
       ...(projectOverview === undefined ? {} : { projectOverview }),
+      ...(agentPool === undefined ? {} : { agentPool }),
       ...(input.expectedRevision === undefined ? {} : { expectedRevision: input.expectedRevision }),
       nowIso
     });
+
+    if (input.projectOverview?.workstreams !== undefined) {
+      for (const ws of updated.projectOverview.workstreams) {
+        this.#store.syncLegacyMigratedDemandFromWorkstream(identity.projectKey, ws, nowIso);
+      }
+    }
 
     this.#emitMutated({ projectKey: updated.projectKey, revision: updated.revision });
     return updated;
@@ -1935,6 +2404,7 @@ export class TaskSpaceCoordinator {
       nowIso
     });
 
+    this.#store.syncLegacyMigratedDemandFromWorkstream(identity.projectKey, nextRecord, nowIso);
     this.#emitMutated({ projectKey: updated.projectKey, revision: updated.revision });
     return { space: updated, workstream: nextRecord };
   }
@@ -2064,27 +2534,92 @@ export class TaskSpaceCoordinator {
         ? []
         : this.#validateTaskDependencies(identity.projectKey, undefined, input.dependsOnTaskIds);
 
-    const { task } = this.#store.createTask({
-      projectKey: identity.projectKey,
-      defaultDisplayName: identity.displayName,
-      title,
-      category,
-      status,
-      needsMeReason,
-      goalSummary,
-      progressSummary,
-      ownerRoleId,
-      activeChatId: input.activeChatId ?? null,
-      activeDispatchId: input.activeDispatchId ?? null,
-      worktreePath: resolvedWorktreePath,
-      branch: resolvedBranch,
-      subtopic,
-      dependsOnTaskIds,
-      commitSha,
-      verificationStatus,
-      verificationSummary,
-      nowIso: this.#now()
-    });
+    const rawDemandId =
+      input.demandId === undefined || input.demandId === null ? null : input.demandId.trim();
+    const createNewDemand = rawDemandId === 'new';
+    let resolvedDemandId: string | null = null;
+    if (rawDemandId !== null && !createNewDemand) {
+      if (rawDemandId === '') {
+        throw new TaskSpaceError(400, 'invalid_request', "'demandId' cannot be empty.");
+      }
+      const existingDemand = this.#requireDemandInProject(rawDemandId, identity.projectKey);
+      resolvedDemandId = existingDemand.demandId;
+    }
+
+    const nowIso = this.#now();
+    let task: TaskItem;
+    let createdDemandRecord: DemandRecord | undefined;
+    if (createNewDemand) {
+      const demandTitle = title.replace(/[\r\n]+/g, ' ').trim();
+      const createdPair = this.#store.createDemandAndTask(
+        {
+          projectKey: identity.projectKey,
+          defaultDisplayName: identity.displayName,
+          title: demandTitle,
+          status: 'active',
+          nextStepText: '',
+          nextStepOwner: input.dispatchToManager === true ? 'manager' : 'none',
+          briefMarkdown: truncateUtf8Bytes(goalSummary, DEMAND_LIMITS.maxBriefBytes),
+          leadRoleId: ownerRoleId,
+          branches: resolvedBranch !== null ? [resolvedBranch] : [],
+          allowPaths: [],
+          isolatedExperiment: false,
+          autonomyModeOverride: null,
+          proposedRoles: [],
+          nowIso
+        },
+        {
+          projectKey: identity.projectKey,
+          defaultDisplayName: identity.displayName,
+          title,
+          category,
+          status,
+          needsMeReason,
+          goalSummary,
+          progressSummary,
+          ownerRoleId,
+          activeChatId: input.activeChatId ?? null,
+          activeDispatchId: input.activeDispatchId ?? null,
+          worktreePath: resolvedWorktreePath,
+          branch: resolvedBranch,
+          subtopic,
+          dependsOnTaskIds,
+          commitSha,
+          verificationStatus,
+          verificationSummary,
+          nowIso
+        }
+      );
+      task = createdPair.task;
+      createdDemandRecord = createdPair.demand;
+    } else {
+      const created = this.#store.createTask({
+        projectKey: identity.projectKey,
+        defaultDisplayName: identity.displayName,
+        demandId: resolvedDemandId,
+        title,
+        category,
+        status,
+        needsMeReason,
+        goalSummary,
+        progressSummary,
+        ownerRoleId,
+        activeChatId: input.activeChatId ?? null,
+        activeDispatchId: input.activeDispatchId ?? null,
+        worktreePath: resolvedWorktreePath,
+        branch: resolvedBranch,
+        subtopic,
+        dependsOnTaskIds,
+        commitSha,
+        verificationStatus,
+        verificationSummary,
+        nowIso
+      });
+      task = created.task;
+      if (resolvedDemandId !== null && resolvedBranch !== null) {
+        this.#store.appendBranchToDemand(resolvedDemandId, resolvedBranch, nowIso);
+      }
+    }
 
     if (input.dispatchToManager === true || validatedAssignRoleId !== undefined) {
       try {
@@ -2104,6 +2639,10 @@ export class TaskSpaceCoordinator {
               },
           caller
         );
+        if (createdDemandRecord !== undefined) {
+          const demandView = await this.#projectSingleDemand(createdDemandRecord.demandId);
+          return Object.assign({}, handoffResult.task, { demand: demandView });
+        }
         return handoffResult.task;
       } catch (error) {
         try {
@@ -2111,12 +2650,28 @@ export class TaskSpaceCoordinator {
         } catch {
           // Best-effort rollback of freshly created task on failed one-step dispatch.
         }
+        if (createdDemandRecord !== undefined) {
+          try {
+            this.#store.deleteDemand(createdDemandRecord.demandId);
+          } catch {
+            // Best-effort rollback of freshly created demand on failed one-step dispatch.
+          }
+        }
         throw error;
       }
     }
 
-    this.#emitMutated({ projectKey: task.projectKey, taskId: task.taskId, revision: task.revision });
+    this.#emitMutated({
+      projectKey: task.projectKey,
+      taskId: task.taskId,
+      ...(createdDemandRecord === undefined ? {} : { demandId: createdDemandRecord.demandId }),
+      revision: task.revision
+    });
     const [projected] = await this.#projectTaskViews([task]);
+    if (createdDemandRecord !== undefined) {
+      const demandView = await this.#projectSingleDemand(createdDemandRecord.demandId);
+      return Object.assign({}, projected!, { demand: demandView });
+    }
     return projected!;
   }
 
@@ -2262,9 +2817,25 @@ export class TaskSpaceCoordinator {
             input.dependsOnTaskIds
           );
 
+    let demandId: string | null | undefined;
+    if (input.demandId !== undefined) {
+      if (input.demandId === null) {
+        demandId = null;
+      } else {
+        const trimmedDemandId = input.demandId.trim();
+        if (trimmedDemandId === '') {
+          throw new TaskSpaceError(400, 'invalid_request', "'demandId' cannot be empty.");
+        }
+        this.#requireDemandInProject(trimmedDemandId, existing.projectKey);
+        demandId = trimmedDemandId;
+      }
+    }
+
+    const nowIso = this.#now();
     const updated = this.#store.updateTask(
       existing.taskId,
       {
+        ...(demandId === undefined ? {} : { demandId }),
         ...(title === undefined ? {} : { title }),
         ...(input.category === undefined ? {} : { category: input.category }),
         ...(input.status === undefined ? {} : { status: input.status }),
@@ -2289,8 +2860,12 @@ export class TaskSpaceCoordinator {
         ...(input.archived === undefined ? {} : { archived: input.archived })
       },
       input.expectedRevision,
-      this.#now()
+      nowIso
     );
+
+    if (updated.demandId !== null && updated.branch !== null) {
+      this.#store.appendBranchToDemand(updated.demandId, updated.branch, nowIso);
+    }
 
     this.#emitMutated({
       projectKey: updated.projectKey,
@@ -2510,15 +3085,20 @@ export class TaskSpaceCoordinator {
           'Agent session is already at orchestrationDepth >= 1 and cannot spawn child role chats.'
         );
       }
+      if (targetRoleId !== null) {
+        this.#assertRoleAllowedInProjectPool(space, targetRoleId, task.demandId);
+      }
       const nextWorktree = await this.#resolveHandoffWorktree(
         task,
         input.worktreePath,
         input.branch
       );
       const worktreeDir = nextWorktree.worktreePath ?? task.projectKey;
+      const reworkDemand = task.demandId !== null ? this.#store.getDemand(task.demandId) : undefined;
       const reworkPrompt = buildHandoffPromptCapsule({
         task,
         space,
+        ...(reworkDemand === undefined ? {} : { demand: reworkDemand }),
         kind: 'review_verdict (rework)',
         fromActor,
         worktreePath: worktreeDir,
@@ -2570,6 +3150,10 @@ export class TaskSpaceCoordinator {
         nowIso: this.#now()
       });
 
+      if (committed.task.demandId !== null && nextWorktree.branch !== null) {
+        this.#store.appendBranchToDemand(committed.task.demandId, nextWorktree.branch, this.#now());
+      }
+
       this.#emitMutated({
         projectKey: committed.task.projectKey,
         taskId: committed.task.taskId,
@@ -2599,8 +3183,9 @@ export class TaskSpaceCoordinator {
       );
     }
 
-    // Step 1: Validate target role existence and orchestrationDepth fence BEFORE any side effect or Git/disk touch.
+    // Step 1: Validate target role existence, pool membership, and orchestrationDepth fence BEFORE any side effect or Git/disk touch.
     const resolvedRoleId = await this.#resolveActiveRoleId(rawTargetRole);
+    this.#assertRoleAllowedInProjectPool(space, resolvedRoleId, task.demandId);
     const normalizedSubtopic = normalizeOptionalSubtopic(input.subtopic);
     const effectiveSubtopic =
       normalizedSubtopic !== undefined ? normalizedSubtopic : task.subtopic;
@@ -2758,9 +3343,11 @@ export class TaskSpaceCoordinator {
     }
 
     // Step 4: Assemble clean handoff prompt and deliver FIRST before committing task_items/task_handoffs.
+    const handoffDemand = task.demandId !== null ? this.#store.getDemand(task.demandId) : undefined;
     const handoffPrompt = buildHandoffPromptCapsule({
       task,
       space,
+      ...(handoffDemand === undefined ? {} : { demand: handoffDemand }),
       kind: input.kind,
       fromActor,
       worktreePath: effectiveWorkDir,
@@ -2834,6 +3421,10 @@ export class TaskSpaceCoordinator {
       },
       nowIso: this.#now()
     });
+
+    if (committed.task.demandId !== null && nextBranch !== null) {
+      this.#store.appendBranchToDemand(committed.task.demandId, nextBranch, this.#now());
+    }
 
     this.#emitMutated({
       projectKey: committed.task.projectKey,
@@ -3475,7 +4066,10 @@ export class TaskSpaceCoordinator {
     }
   }
 
-  async renderProjectConventionsBlock(workspaceDir: string): Promise<string | null> {
+  async renderProjectConventionsBlock(
+    workspaceDir: string,
+    options?: { readonly demandId?: string; readonly includeDefaultAutonomy?: boolean }
+  ): Promise<string | null> {
     let identity: ProjectIdentity;
     try {
       identity = await this.#bridge.resolveProjectIdentity(workspaceDir);
@@ -3484,15 +4078,122 @@ export class TaskSpaceCoordinator {
     }
     const space = this.#store.getSpace(identity.projectKey);
     if (space === undefined) return null;
-    return formatProjectConventionsBlock(space.conventions, {
-      isolatedWorkstreams: space.projectOverview.workstreams.filter((w) => w.isolatedExperiment),
-      currentBranch: identity.branch,
-      includeDefaultAutonomy: true
+    return this.#renderConventionsWithDemand(space, identity.branch, workspaceDir, {
+      ...(options?.demandId === undefined ? {} : { demandId: options.demandId }),
+      includeDefaultAutonomy: options?.includeDefaultAutonomy ?? true
     });
+  }
+
+  #renderConventionsWithDemand(
+    space: ProjectTaskSpaceWithOverview,
+    currentBranch: string | null,
+    workspaceDir: string | undefined,
+    options: { readonly demandId?: string; readonly includeDefaultAutonomy: boolean }
+  ): string | null {
+    const activeDemands = this.#store.listDemandsByProject(space.projectKey, {
+      includeArchived: false
+    });
+    let matchedDemand: DemandRecord | undefined;
+    if (options.demandId !== undefined) {
+      const explicit = activeDemands.find((d) => d.demandId === options.demandId);
+      if (explicit !== undefined) matchedDemand = explicit;
+    } else if (
+      currentBranch !== null &&
+      !isBaseLikeBranch(currentBranch, space.conventions.baseBranch)
+    ) {
+      matchedDemand = activeDemands.find((d) => d.branches.includes(currentBranch));
+      if (matchedDemand === undefined) {
+        const activeTasks = this.#store.listTasksByProject(space.projectKey, {
+          includeArchived: false
+        });
+        const boundTask = activeTasks.find(
+          (t) =>
+            t.demandId !== null &&
+            (t.branch === currentBranch ||
+              (workspaceDir !== undefined && t.worktreePath === workspaceDir))
+        );
+        if (boundTask?.demandId !== null && boundTask?.demandId !== undefined) {
+          matchedDemand = activeDemands.find((d) => d.demandId === boundTask.demandId);
+        }
+      }
+    }
+
+    const isolatedList: ProjectWorkstreamRecord[] = space.projectOverview.workstreams.filter(
+      (w) => w.isolatedExperiment
+    );
+    const seenIsolatedKeys = new Set(isolatedList.map((w) => w.key));
+    for (const d of activeDemands) {
+      if (!d.isolatedExperiment) continue;
+      for (const br of d.branches) {
+        const key = `branch:${br}`;
+        if (seenIsolatedKeys.has(key)) continue;
+        seenIsolatedKeys.add(key);
+        isolatedList.push({
+          key,
+          branch: br,
+          subtopic: null,
+          title: d.title,
+          gateState: 'active',
+          isolatedExperiment: true,
+          planSummary: '',
+          mergeSummary: '',
+          updatedAt: d.updatedAt,
+          archivedAt: null
+        });
+      }
+    }
+
+    const effectiveConventions: ProjectConventionsWithAutonomy =
+      matchedDemand?.autonomyModeOverride != null
+        ? { ...space.conventions, autonomyMode: matchedDemand.autonomyModeOverride }
+        : space.conventions;
+
+    const baseBlock = formatProjectConventionsBlock(effectiveConventions, {
+      isolatedWorkstreams: isolatedList,
+      currentBranch,
+      includeDefaultAutonomy: options.includeDefaultAutonomy
+    });
+    const summary = space.projectOverview.summary.trim();
+    if (baseBlock === null && summary === '' && matchedDemand === undefined) {
+      return null;
+    }
+
+    // NEVER inject space.blackboardMarkdown here: strictly isolated by Demand!
+    const sections: string[] = [];
+    if (baseBlock !== null) {
+      sections.push(baseBlock);
+    }
+    if (summary !== '') {
+      sections.push(
+        `## Project Overview\n${truncateText(summary, DEMAND_LIMITS.preambleSummaryMaxChars)}`
+      );
+    }
+    if (matchedDemand !== undefined) {
+      const demandLines: string[] = [
+        `## Current Demand (${matchedDemand.demandId}: ${matchedDemand.title})`
+      ];
+      if (matchedDemand.isolatedExperiment) {
+        demandLines.push(
+          '- Isolated Experiment: true — NEVER auto-merge or auto-archive this demand.'
+        );
+      }
+      if (matchedDemand.allowPaths.length > 0) {
+        demandLines.push(`- Allowed Paths: ${matchedDemand.allowPaths.join(', ')}`);
+      }
+      if (matchedDemand.briefMarkdown.trim() !== '') {
+        demandLines.push(
+          '',
+          truncateText(matchedDemand.briefMarkdown.trim(), DEMAND_LIMITS.preambleBriefMaxChars)
+        );
+      }
+      sections.push(demandLines.join('\n'));
+    }
+    return sections.join('\n\n');
   }
 
   async prepareTaskForDispatch(input: {
     readonly taskId: string;
+    readonly demandId?: string;
     readonly candidateWorkspaceDir?: string;
     readonly caller: TaskSpaceCaller;
   }): Promise<{
@@ -3524,13 +4225,19 @@ export class TaskSpaceCoordinator {
         path.basename(task.projectKey) || task.projectKey,
         task.createdAt
       );
+    const effectiveDemandId = input.demandId ?? task.demandId ?? undefined;
     return {
       task,
       space,
-      conventionsBlock: formatProjectConventionsBlock(space.conventions, {
-        isolatedWorkstreams: space.projectOverview.workstreams.filter((w) => w.isolatedExperiment),
-        currentBranch: candidateBranch ?? task.branch
-      })
+      conventionsBlock: this.#renderConventionsWithDemand(
+        space,
+        candidateBranch ?? task.branch,
+        input.candidateWorkspaceDir,
+        {
+          ...(effectiveDemandId === undefined ? {} : { demandId: effectiveDemandId }),
+          includeDefaultAutonomy: false
+        }
+      )
     };
   }
 
@@ -3588,6 +4295,9 @@ export class TaskSpaceCoordinator {
       },
       nowIso: this.#now()
     });
+    if (committed.task.demandId !== null && input.branch !== null) {
+      this.#store.appendBranchToDemand(committed.task.demandId, input.branch, this.#now());
+    }
     this.#emitMutated({
       projectKey: committed.task.projectKey,
       taskId: committed.task.taskId,
@@ -3641,6 +4351,1627 @@ export class TaskSpaceCoordinator {
       taskId: task.taskId,
       revision: task.revision
     });
+  }
+
+  getPersistedSpace(projectKey: string): ProjectTaskSpaceWithOverview | undefined {
+    return this.#store.getSpace(projectKey);
+  }
+
+  assertRoleAllowedForDispatch(input: {
+    readonly projectKey: string;
+    readonly roleId: string;
+    readonly demandId?: string | null;
+  }): void {
+    const space = this.#store.getSpace(input.projectKey);
+    if (space === undefined) return;
+    this.#assertRoleAllowedInProjectPool(space, input.roleId, input.demandId ?? null);
+  }
+
+  requireDemandInScopeForCaller(demandId: string, caller: TaskSpaceCaller): DemandRecord {
+    return this.#requireDemandInScope(demandId, caller);
+  }
+
+  attachBranchToDemand(demandId: string, branch: string): void {
+    const updated = this.#store.appendBranchToDemand(demandId, branch, this.#now());
+    if (updated !== undefined) {
+      this.#emitMutated({
+        projectKey: updated.projectKey,
+        demandId: updated.demandId,
+        revision: updated.revision
+      });
+    }
+  }
+
+  async validateEphemeralRoleTarget(
+    projectKey: string | null,
+    demandId: string
+  ): Promise<DemandRecord> {
+    const trimmed = demandId.trim();
+    if (trimmed === '') {
+      throw new TaskSpaceError(400, 'invalid_request', "'ephemeralDemandId' cannot be empty.");
+    }
+    const demand = this.#store.getDemand(trimmed);
+    if (demand === undefined) {
+      throw new TaskSpaceError(404, 'demand_not_found', `Demand '${trimmed}' was not found.`);
+    }
+    if (projectKey !== null && demand.projectKey !== projectKey) {
+      throw new TaskSpaceError(
+        403,
+        'task_project_forbidden',
+        `Demand '${trimmed}' belongs to a different project.`
+      );
+    }
+    if (demand.status === 'archived') {
+      throw new TaskSpaceError(
+        409,
+        'demand_archived',
+        `Demand '${trimmed}' is archived and cannot accept new ephemeral roles.`
+      );
+    }
+    const archivedIds = await this.#resolveArchivedRoleIdSet(demand.ephemeralRoleIds);
+    const activeCount = demand.ephemeralRoleIds.filter((id) => !archivedIds.has(id)).length;
+    if (activeCount >= DEMAND_LIMITS.maxEphemeralRolesPerDemand) {
+      throw new TaskSpaceError(
+        409,
+        'ephemeral_role_quota_exceeded',
+        `Demand '${trimmed}' already has ${activeCount} active ephemeral role(s) (max ${DEMAND_LIMITS.maxEphemeralRolesPerDemand}).`
+      );
+    }
+    return demand;
+  }
+
+  async registerEphemeralRole(demandId: string, roleId: string): Promise<DemandRecord> {
+    const existing = this.#store.getDemand(demandId);
+    if (existing === undefined) {
+      throw new TaskSpaceError(404, 'demand_not_found', `Demand '${demandId}' was not found.`);
+    }
+    const archivedIds = await this.#resolveArchivedRoleIdSet(existing.ephemeralRoleIds);
+    const updated = this.#store.registerEphemeralRoleOnDemand(
+      demandId,
+      roleId,
+      archivedIds,
+      DEMAND_LIMITS.maxEphemeralRolesPerDemand,
+      this.#now()
+    );
+    this.#emitMutated({
+      projectKey: updated.projectKey,
+      demandId: updated.demandId,
+      revision: updated.revision
+    });
+    return updated;
+  }
+
+  async listDemands(
+    projectInput: string | undefined,
+    caller: TaskSpaceCaller
+  ): Promise<readonly DemandView[]> {
+    const identity = await this.#resolveProjectForRequest(projectInput, caller);
+    const nowIso = this.#now();
+    let persistedSpace = this.#store.getSpace(identity.projectKey);
+    if (persistedSpace !== undefined) {
+      const migration = this.#store.migrateLegacyWorkstreamsToDemandsIfNeeded(
+        identity.projectKey,
+        nowIso
+      );
+      if (migration.blackboardCleared) {
+        persistedSpace = this.#store.getSpace(identity.projectKey);
+      }
+    }
+    const space =
+      persistedSpace ?? defaultProjectSpace(identity.projectKey, identity.displayName, nowIso);
+    const rawDemands = this.#store.listDemandsByProject(identity.projectKey, {
+      includeArchived: true
+    });
+    if (rawDemands.length === 0) return [];
+    const allRawTasks = this.#store.listTasksByProject(identity.projectKey, {
+      includeArchived: true
+    });
+    const extraTaskChatIds = [
+      ...new Set(
+        allRawTasks.map((t) => t.activeChatId).filter((id): id is string => id !== null)
+      )
+    ];
+    const [projectedTasks, allRoles, activities] = await Promise.all([
+      this.#projectTaskViews(allRawTasks),
+      this.#loadAllRolesMap(rawDemands, allRawTasks, space),
+      this.#bridge.listProjectActivity !== undefined
+        ? this.#bridge
+            .listProjectActivity(identity.projectKey, extraTaskChatIds)
+            .catch(() => [] as readonly TaskBridgeChatActivity[])
+        : Promise.resolve([] as readonly TaskBridgeChatActivity[])
+    ]);
+    return this.#projectDemandsAndPool(space, rawDemands, projectedTasks, allRoles, activities)
+      .demands;
+  }
+
+  async getDemandDetail(demandId: string, caller: TaskSpaceCaller): Promise<DemandDetailView> {
+    const demand = this.#requireDemandInScope(demandId, caller);
+    const space =
+      this.#store.getSpace(demand.projectKey) ??
+      defaultProjectSpace(
+        demand.projectKey,
+        path.basename(demand.projectKey) || demand.projectKey,
+        demand.createdAt
+      );
+    const allRawTasks = this.#store.listTasksByProject(demand.projectKey, {
+      includeArchived: true
+    });
+    const boundRawTasks = allRawTasks.filter(
+      (t) => t.demandId === demand.demandId && (demand.status === 'archived' || t.archivedAt === null)
+    );
+    const extraTaskChatIds = [
+      ...new Set(
+        boundRawTasks.map((t) => t.activeChatId).filter((id): id is string => id !== null)
+      )
+    ];
+    const [projectedTasks, allRoles, activities] = await Promise.all([
+      this.#projectTaskViews(boundRawTasks),
+      this.#loadAllRolesMap([demand], boundRawTasks, space),
+      this.#bridge.listProjectActivity !== undefined
+        ? this.#bridge
+            .listProjectActivity(demand.projectKey, extraTaskChatIds)
+            .catch(() => [] as readonly TaskBridgeChatActivity[])
+        : Promise.resolve([] as readonly TaskBridgeChatActivity[])
+    ]);
+    const { demands } = this.#projectDemandsAndPool(
+      space,
+      [demand],
+      projectedTasks,
+      allRoles,
+      activities
+    );
+    const shares = this.#store.listSharesByTaskIds(projectedTasks.map((t) => t.taskId));
+    return {
+      demand: demands[0]!,
+      tasks: projectedTasks,
+      shares
+    };
+  }
+
+  async createDemand(input: CreateDemandInput, caller: TaskSpaceCaller): Promise<DemandView> {
+    this.#assertCanMutate(caller);
+    const identity = await this.#resolveProjectForRequest(input.project, caller);
+
+    if (/[\r\n]/.test(input.title)) {
+      throw new TaskSpaceError(400, 'invalid_request', "'title' must be a single line.");
+    }
+    const title = assertCleanBoundedText(
+      input.title,
+      'title',
+      DEMAND_LIMITS.maxTitleChars * 4,
+      { maxChars: DEMAND_LIMITS.maxTitleChars }
+    ).trim();
+
+    const status: DemandStatus = input.status ?? 'active';
+    if (!CREATE_DEMAND_STATUSES.has(status)) {
+      throw new TaskSpaceError(
+        400,
+        'invalid_request',
+        `Invalid initial demand status '${String(status)}'. Expected one of: inbox, active, awaiting_plan.`
+      );
+    }
+
+    const briefMarkdown =
+      input.briefMarkdown === undefined
+        ? ''
+        : assertCleanBoundedText(input.briefMarkdown, 'briefMarkdown', DEMAND_LIMITS.maxBriefBytes, {
+            allowEmpty: true
+          });
+
+    const nextStepText =
+      input.nextStepText === undefined
+        ? ''
+        : assertCleanBoundedText(
+            input.nextStepText,
+            'nextStepText',
+            DEMAND_LIMITS.maxNextStepChars * 4,
+            { allowEmpty: true, maxChars: DEMAND_LIMITS.maxNextStepChars }
+          ).trim();
+
+    let nextStepOwner: DemandNextStepOwner;
+    if (input.nextStepOwner !== undefined) {
+      if (!isDemandNextStepOwner(input.nextStepOwner)) {
+        throw new TaskSpaceError(
+          400,
+          'invalid_request',
+          `Invalid nextStepOwner '${String(input.nextStepOwner)}'.`
+        );
+      }
+      nextStepOwner = input.nextStepOwner;
+    } else if (status === 'awaiting_plan') {
+      nextStepOwner = 'human';
+    } else if (status === 'active' && input.dispatchToManager === true) {
+      nextStepOwner = 'manager';
+    } else {
+      nextStepOwner = 'none';
+    }
+
+    const leadRoleId =
+      input.leadRoleId !== undefined && input.leadRoleId !== null
+        ? await this.#resolveActiveRoleId(input.leadRoleId)
+        : null;
+    const branches =
+      input.branches === undefined ? [] : validateDemandBranches(input.branches, 'branches');
+    const allowPaths =
+      input.allowPaths === undefined
+        ? []
+        : validateDemandAllowPaths(input.allowPaths, 'allowPaths');
+    const isolatedExperiment = input.isolatedExperiment === true;
+
+    let autonomyModeOverride: AutonomyMode | null = null;
+    if (input.autonomyModeOverride !== undefined && input.autonomyModeOverride !== null) {
+      if (!isAutonomyMode(input.autonomyModeOverride)) {
+        throw new TaskSpaceError(
+          400,
+          'invalid_request',
+          `Invalid autonomyModeOverride '${String(input.autonomyModeOverride)}'.`
+        );
+      }
+      if (caller.mode === 'agent_session') {
+        throw new TaskSpaceError(
+          403,
+          'human_approval_required',
+          'Only the local owner may set demand autonomyModeOverride.'
+        );
+      }
+      autonomyModeOverride = input.autonomyModeOverride;
+    }
+
+    const proposedRoles =
+      input.proposedRoles === undefined
+        ? []
+        : validateProposedRoles(input.proposedRoles, 'proposedRoles');
+
+    const existingSpace = this.#store.getSpace(identity.projectKey);
+    if (
+      input.dispatchToManager === true &&
+      !existingSpace?.managerRoleId &&
+      !existingSpace?.managerChatId
+    ) {
+      throw new TaskSpaceError(
+        400,
+        'manager_not_configured',
+        `Project '${identity.displayName}' does not have a default Manager role configured.`
+      );
+    }
+
+    const nowIso = this.#now();
+    const { space, demand } = this.#store.createDemand({
+      projectKey: identity.projectKey,
+      defaultDisplayName: identity.displayName,
+      title,
+      status,
+      nextStepText,
+      nextStepOwner,
+      briefMarkdown,
+      leadRoleId,
+      branches,
+      allowPaths,
+      isolatedExperiment,
+      autonomyModeOverride,
+      proposedRoles,
+      nowIso
+    });
+
+    if (input.dispatchToManager === true) {
+      const prompt = buildNewDemandManagerPrompt(demand, space);
+      try {
+        await this.#bridge.deliverHandoffPrompt({
+          ...(space.managerChatId !== null ? { targetChatId: space.managerChatId } : {}),
+          ...(space.managerRoleId !== null
+            ? {
+                createIfMissing: {
+                  roleId: space.managerRoleId,
+                  directory: identity.projectKey,
+                  title: `[Manager] ${space.displayName}`,
+                  topic: space.displayName
+                }
+              }
+            : {}),
+          prompt,
+          ...(input.operationId === undefined ? {} : { operationId: `dmd-wake:${input.operationId}` })
+        });
+      } catch (error) {
+        try {
+          this.#store.deleteDemand(demand.demandId);
+        } catch {
+          // Best-effort rollback on failed initial Manager dispatch.
+        }
+        throw error;
+      }
+    }
+
+    this.#emitMutated({
+      projectKey: demand.projectKey,
+      demandId: demand.demandId,
+      revision: demand.revision
+    });
+    return this.#projectSingleDemand(demand.demandId);
+  }
+
+  async updateDemand(
+    demandId: string,
+    input: UpdateDemandInput,
+    caller: TaskSpaceCaller
+  ): Promise<DemandView> {
+    this.#assertCanMutate(caller);
+    const existing = this.#requireDemandInScope(demandId, caller);
+
+    if (input.briefMarkdown !== undefined && input.appendBriefMarkdown !== undefined) {
+      throw new TaskSpaceError(
+        400,
+        'invalid_request',
+        "Provide either 'briefMarkdown' or 'appendBriefMarkdown', not both."
+      );
+    }
+
+    let title: string | undefined;
+    if (input.title !== undefined) {
+      if (/[\r\n]/.test(input.title)) {
+        throw new TaskSpaceError(400, 'invalid_request', "'title' must be a single line.");
+      }
+      title = assertCleanBoundedText(
+        input.title,
+        'title',
+        DEMAND_LIMITS.maxTitleChars * 4,
+        { maxChars: DEMAND_LIMITS.maxTitleChars }
+      ).trim();
+    }
+
+    if (input.status !== undefined && !isDemandStatus(input.status)) {
+      throw new TaskSpaceError(
+        400,
+        'invalid_request',
+        `Invalid demand status '${String(input.status)}'.`
+      );
+    }
+
+    let briefMarkdown: string | undefined;
+    if (input.briefMarkdown !== undefined) {
+      briefMarkdown = assertCleanBoundedText(
+        input.briefMarkdown,
+        'briefMarkdown',
+        DEMAND_LIMITS.maxBriefBytes,
+        { allowEmpty: true }
+      );
+    }
+    let appendBriefMarkdown: string | undefined;
+    if (input.appendBriefMarkdown !== undefined) {
+      appendBriefMarkdown = assertCleanBoundedText(
+        input.appendBriefMarkdown,
+        'appendBriefMarkdown',
+        DEMAND_LIMITS.maxBriefBytes
+      );
+    }
+
+    const planSummary =
+      input.planSummary === undefined
+        ? undefined
+        : assertCleanBoundedText(input.planSummary, 'planSummary', DEMAND_LIMITS.maxSummaryBytes, {
+            allowEmpty: true
+          });
+    const mergeSummary =
+      input.mergeSummary === undefined
+        ? undefined
+        : assertCleanBoundedText(
+            input.mergeSummary,
+            'mergeSummary',
+            DEMAND_LIMITS.maxSummaryBytes,
+            { allowEmpty: true }
+          );
+
+    const nextStepText =
+      input.nextStepText === undefined
+        ? undefined
+        : assertCleanBoundedText(
+            input.nextStepText,
+            'nextStepText',
+            DEMAND_LIMITS.maxNextStepChars * 4,
+            { allowEmpty: true, maxChars: DEMAND_LIMITS.maxNextStepChars }
+          ).trim();
+    if (input.nextStepOwner !== undefined && !isDemandNextStepOwner(input.nextStepOwner)) {
+      throw new TaskSpaceError(
+        400,
+        'invalid_request',
+        `Invalid nextStepOwner '${String(input.nextStepOwner)}'.`
+      );
+    }
+
+    let leadRoleId: string | null | undefined;
+    if (input.leadRoleId !== undefined) {
+      leadRoleId =
+        input.leadRoleId === null ? null : await this.#resolveActiveRoleId(input.leadRoleId);
+    }
+
+    const branches =
+      input.branches === undefined ? undefined : validateDemandBranches(input.branches, 'branches');
+    const allowPaths =
+      input.allowPaths === undefined
+        ? undefined
+        : validateDemandAllowPaths(input.allowPaths, 'allowPaths');
+
+    if (
+      input.autonomyModeOverride !== undefined &&
+      input.autonomyModeOverride !== null &&
+      !isAutonomyMode(input.autonomyModeOverride)
+    ) {
+      throw new TaskSpaceError(
+        400,
+        'invalid_request',
+        `Invalid autonomyModeOverride '${String(input.autonomyModeOverride)}'.`
+      );
+    }
+
+    const proposedRoles =
+      input.proposedRoles === undefined
+        ? undefined
+        : validateProposedRoles(input.proposedRoles, 'proposedRoles');
+    const mergeCommitSha = normalizeOptionalCommitSha(input.mergeCommitSha);
+
+    if (
+      input.expectedRevision !== undefined &&
+      (!Number.isInteger(input.expectedRevision) || input.expectedRevision < 1)
+    ) {
+      throw new TaskSpaceError(
+        400,
+        'invalid_request',
+        "'expectedRevision' must be a positive integer."
+      );
+    }
+
+    const space = this.#store.getSpace(existing.projectKey);
+    if (caller.mode === 'agent_session') {
+      if (
+        isPendingDemandGate(existing.status) &&
+        input.status !== undefined &&
+        input.status !== existing.status
+      ) {
+        throw new TaskSpaceError(
+          403,
+          'human_approval_required',
+          `Pending human approval gate '${existing.status}' requires human (local_owner) confirmation.`
+        );
+      }
+      if (existing.isolatedExperiment && input.isolatedExperiment === false) {
+        throw new TaskSpaceError(
+          403,
+          'branch_isolated_experiment',
+          'Only the local owner may lift isolatedExperiment protection on a demand.'
+        );
+      }
+      if (
+        input.autonomyModeOverride !== undefined &&
+        input.autonomyModeOverride !== existing.autonomyModeOverride
+      ) {
+        throw new TaskSpaceError(
+          403,
+          'human_approval_required',
+          'Only the local owner may change demand autonomyModeOverride.'
+        );
+      }
+      if (input.status === 'archived' && existing.status !== 'archived') {
+        if (existing.isolatedExperiment || input.isolatedExperiment === true) {
+          throw new TaskSpaceError(
+            403,
+            'branch_isolated_experiment',
+            'Demand is marked isolatedExperiment and cannot be archived by an agent session.'
+          );
+        }
+        const effectiveAutonomy =
+          existing.autonomyModeOverride ??
+          space?.conventions.autonomyMode ??
+          DEFAULT_AUTONOMY_MODE;
+        if (effectiveAutonomy !== 'full_local_auto') {
+          throw new TaskSpaceError(
+            403,
+            'merge_approval_required',
+            'Current autonomy mode requires human approval before archiving; call request_merge first.'
+          );
+        }
+      }
+    }
+
+    const updated = this.#store.updateDemand(
+      existing.demandId,
+      {
+        ...(title === undefined ? {} : { title }),
+        ...(input.status === undefined ? {} : { status: input.status }),
+        ...(briefMarkdown === undefined ? {} : { briefMarkdown }),
+        ...(appendBriefMarkdown === undefined ? {} : { appendBriefMarkdown }),
+        ...(planSummary === undefined ? {} : { planSummary }),
+        ...(mergeSummary === undefined ? {} : { mergeSummary }),
+        ...(nextStepText === undefined ? {} : { nextStepText }),
+        ...(input.nextStepOwner === undefined ? {} : { nextStepOwner: input.nextStepOwner }),
+        ...(leadRoleId === undefined ? {} : { leadRoleId }),
+        ...(branches === undefined ? {} : { branches }),
+        ...(allowPaths === undefined ? {} : { allowPaths }),
+        ...(input.isolatedExperiment === undefined
+          ? {}
+          : { isolatedExperiment: input.isolatedExperiment }),
+        ...(input.autonomyModeOverride === undefined
+          ? {}
+          : { autonomyModeOverride: input.autonomyModeOverride }),
+        ...(proposedRoles === undefined ? {} : { proposedRoles }),
+        ...(mergeCommitSha === undefined ? {} : { mergeCommitSha })
+      },
+      input.expectedRevision,
+      this.#now()
+    );
+
+    if (
+      updated.status === 'archived' &&
+      existing.status !== 'archived' &&
+      updated.ephemeralRoleIds.length > 0
+    ) {
+      await this.#bridge.archiveEphemeralRoles?.(updated.ephemeralRoleIds);
+    }
+
+    this.#emitMutated({
+      projectKey: updated.projectKey,
+      demandId: updated.demandId,
+      revision: updated.revision
+    });
+    return this.#projectSingleDemand(updated.demandId);
+  }
+
+  async applyDemandGate(
+    demandId: string,
+    input: DemandGateInput,
+    caller: TaskSpaceCaller,
+    hooks?: {
+      readonly createProposedRole?: (spec: ProposedRoleSpec) => Promise<TaskResolvedRole>;
+    }
+  ): Promise<DemandGateResult> {
+    this.#assertCanMutate(caller);
+    if (!isDemandGateAction(input.action)) {
+      throw new TaskSpaceError(
+        400,
+        'invalid_request',
+        `Invalid demand gate action '${String(input.action)}'.`
+      );
+    }
+    const existing = this.#requireDemandInScope(demandId, caller);
+
+    if (
+      input.expectedRevision !== undefined &&
+      (!Number.isInteger(input.expectedRevision) || input.expectedRevision < 1)
+    ) {
+      throw new TaskSpaceError(
+        400,
+        'invalid_request',
+        "'expectedRevision' must be a positive integer."
+      );
+    }
+    if (input.expectedRevision !== undefined && existing.revision !== input.expectedRevision) {
+      throw new TaskSpaceError(
+        409,
+        'revision_conflict',
+        `Expected demand revision ${input.expectedRevision}, but current revision is ${existing.revision}.`
+      );
+    }
+
+    const readOptionalSummary = (raw: string | undefined, field: string): string | undefined =>
+      raw === undefined
+        ? undefined
+        : assertCleanBoundedText(raw, field, DEMAND_LIMITS.maxSummaryBytes, { allowEmpty: true });
+
+    const summary = readOptionalSummary(input.summary, 'summary');
+    const note = readOptionalSummary(input.note, 'note');
+    const planSummaryArg = readOptionalSummary(input.planSummary, 'planSummary') ?? summary;
+    const mergeSummaryArg = readOptionalSummary(input.mergeSummary, 'mergeSummary') ?? summary;
+    const mergeCommitSha = normalizeOptionalCommitSha(input.mergeCommitSha);
+    const nextStepText =
+      input.nextStepText === undefined
+        ? undefined
+        : assertCleanBoundedText(
+            input.nextStepText,
+            'nextStepText',
+            DEMAND_LIMITS.maxNextStepChars * 4,
+            { allowEmpty: true, maxChars: DEMAND_LIMITS.maxNextStepChars }
+          ).trim();
+    const incomingProposedRoles =
+      input.proposedRoles === undefined
+        ? undefined
+        : validateProposedRoles(input.proposedRoles, 'proposedRoles');
+
+    if (input.action === 'set_isolated' && typeof input.isolatedExperiment !== 'boolean') {
+      throw new TaskSpaceError(
+        400,
+        'invalid_request',
+        "'isolatedExperiment' boolean is required for action 'set_isolated'."
+      );
+    }
+
+    if (
+      (input.action === 'approve_plan' || input.action === 'approve_merge') &&
+      caller.mode !== 'local_owner'
+    ) {
+      throw new TaskSpaceError(
+        403,
+        'human_approval_required',
+        `Action '${input.action}' requires human (local_owner) approval.`
+      );
+    }
+
+    const nowIso = this.#now();
+    let space =
+      this.#store.getSpace(existing.projectKey) ??
+      defaultProjectSpace(
+        existing.projectKey,
+        path.basename(existing.projectKey) || existing.projectKey,
+        nowIso
+      );
+
+    let nextStatus = existing.status;
+    let nextOwner = existing.nextStepOwner;
+    let nextPlanSummary = existing.planSummary;
+    let nextMergeSummary = existing.mergeSummary;
+    let nextIsolated = existing.isolatedExperiment;
+    let nextProposedRoles = existing.proposedRoles;
+    let nextArchivedAt = existing.archivedAt;
+    let nextMergeCommitSha = existing.mergeCommitSha;
+    let approvedSpecs: ProposedRoleSpec[] = [];
+
+    switch (input.action) {
+      case 'request_plan':
+        nextStatus = 'awaiting_plan';
+        nextOwner = 'human';
+        nextArchivedAt = null;
+        if (planSummaryArg !== undefined) nextPlanSummary = planSummaryArg.trim();
+        if (incomingProposedRoles !== undefined) nextProposedRoles = incomingProposedRoles;
+        break;
+      case 'approve_plan': {
+        if (input.approvedRoleDraftIds !== undefined && input.approvedRoleDraftIds.length > 0) {
+          const byId = new Map(existing.proposedRoles.map((r) => [r.draftId, r]));
+          const uniqueIds = [...new Set(input.approvedRoleDraftIds.map((id) => id.trim()))];
+          for (const draftId of uniqueIds) {
+            const found = byId.get(draftId);
+            if (found === undefined) {
+              throw new TaskSpaceError(
+                400,
+                'invalid_request',
+                `Proposed role draftId '${draftId}' was not found on demand '${existing.demandId}'.`
+              );
+            }
+            approvedSpecs.push(found);
+          }
+        }
+        nextStatus = 'active';
+        nextOwner = 'manager';
+        nextArchivedAt = null;
+        nextProposedRoles = [];
+        if (planSummaryArg !== undefined) nextPlanSummary = planSummaryArg.trim();
+        break;
+      }
+      case 'request_merge':
+        nextStatus = 'awaiting_merge';
+        nextOwner = 'human';
+        nextArchivedAt = null;
+        if (mergeSummaryArg !== undefined) nextMergeSummary = mergeSummaryArg.trim();
+        if (mergeCommitSha !== undefined) nextMergeCommitSha = mergeCommitSha;
+        break;
+      case 'approve_merge':
+        nextStatus = 'archived';
+        nextOwner = 'none';
+        nextArchivedAt = existing.archivedAt ?? nowIso;
+        if (mergeSummaryArg !== undefined) nextMergeSummary = mergeSummaryArg.trim();
+        if (mergeCommitSha !== undefined) nextMergeCommitSha = mergeCommitSha;
+        break;
+      case 'rework': {
+        if (isPendingDemandGate(existing.status) && caller.mode !== 'local_owner') {
+          throw new TaskSpaceError(
+            403,
+            'human_approval_required',
+            `Pending human approval gate '${existing.status}' requires human (local_owner) confirmation.`
+          );
+        }
+        nextStatus = 'active';
+        nextOwner = 'manager';
+        nextArchivedAt = null;
+        const feedback = note ?? summary;
+        if (feedback !== undefined && feedback.trim() !== '') {
+          if (existing.status === 'awaiting_plan') {
+            nextPlanSummary = appendWorkstreamNote(nextPlanSummary, '返工', feedback);
+          } else {
+            nextMergeSummary = appendWorkstreamNote(nextMergeSummary, '返工', feedback);
+          }
+        }
+        break;
+      }
+      case 'set_isolated': {
+        const target = input.isolatedExperiment!;
+        if (caller.mode === 'agent_session' && existing.isolatedExperiment && !target) {
+          throw new TaskSpaceError(
+            403,
+            'branch_isolated_experiment',
+            'Only the local owner may lift isolatedExperiment protection on a demand.'
+          );
+        }
+        nextIsolated = target;
+        break;
+      }
+      case 'archive': {
+        if (caller.mode === 'agent_session') {
+          if (isPendingDemandGate(existing.status)) {
+            throw new TaskSpaceError(
+              403,
+              'human_approval_required',
+              `Pending human approval gate '${existing.status}' requires human (local_owner) confirmation.`
+            );
+          }
+          if (existing.isolatedExperiment) {
+            throw new TaskSpaceError(
+              403,
+              'branch_isolated_experiment',
+              'Demand is marked isolatedExperiment and cannot be archived by an agent session.'
+            );
+          }
+          const effectiveAutonomy =
+            existing.autonomyModeOverride ?? space.conventions.autonomyMode;
+          if (effectiveAutonomy !== 'full_local_auto' && existing.status !== 'archived') {
+            throw new TaskSpaceError(
+              403,
+              'merge_approval_required',
+              'Current autonomy mode requires human approval before archiving; call request_merge first.'
+            );
+          }
+        }
+        nextStatus = 'archived';
+        nextOwner = 'none';
+        nextArchivedAt = existing.archivedAt ?? nowIso;
+        if (mergeSummaryArg !== undefined) nextMergeSummary = mergeSummaryArg.trim();
+        break;
+      }
+      case 'reopen':
+        nextStatus = 'active';
+        nextOwner = 'manager';
+        nextArchivedAt = null;
+        if (summary !== undefined && summary.trim() !== '') {
+          nextMergeSummary = appendWorkstreamNote(nextMergeSummary, '重新打开', summary);
+        }
+        break;
+    }
+
+    if (
+      caller.mode === 'agent_session' &&
+      isPendingDemandGate(existing.status) &&
+      nextStatus !== existing.status
+    ) {
+      throw new TaskSpaceError(
+        403,
+        'human_approval_required',
+        `Pending human approval gate '${existing.status}' requires human (local_owner) confirmation.`
+      );
+    }
+
+    const createdRoles: TaskResolvedRole[] = [];
+    if (input.action === 'approve_plan' && approvedSpecs.length > 0) {
+      const creator = hooks?.createProposedRole ?? this.#bridge.createProposedRole;
+      if (creator === undefined) {
+        throw new TaskSpaceError(
+          501,
+          'not_supported',
+          'Bridge does not support creating approved permanent roles.'
+        );
+      }
+      try {
+        for (const spec of approvedSpecs) {
+          const created = await creator(spec);
+          createdRoles.push(created);
+        }
+      } catch (error) {
+        if (createdRoles.length > 0) {
+          await this.#bridge
+            .archiveEphemeralRoles?.(createdRoles.map((r) => r.roleId))
+            .catch(() => undefined);
+        }
+        throw error;
+      }
+    }
+
+    let updated: DemandRecord;
+    try {
+      updated = this.#store.updateDemand(
+        existing.demandId,
+        {
+          status: nextStatus,
+          nextStepOwner: nextOwner,
+          ...(nextStepText === undefined ? {} : { nextStepText }),
+          planSummary: nextPlanSummary,
+          mergeSummary: nextMergeSummary,
+          isolatedExperiment: nextIsolated,
+          proposedRoles: nextProposedRoles,
+          mergeCommitSha: nextMergeCommitSha,
+          archivedAt: nextArchivedAt
+        },
+        existing.revision,
+        nowIso
+      );
+    } catch (error) {
+      if (createdRoles.length > 0) {
+        await this.#bridge
+          .archiveEphemeralRoles?.(createdRoles.map((r) => r.roleId))
+          .catch(() => undefined);
+      }
+      throw error;
+    }
+
+    if (createdRoles.length > 0) {
+      const latestSpace = this.#store.getSpace(space.projectKey) ?? space;
+      const mergedAllowed = [
+        ...new Set([...latestSpace.agentPool.allowedRoleIds, ...createdRoles.map((r) => r.roleId)])
+      ];
+      space = this.#store.updateSpace({
+        projectKey: latestSpace.projectKey,
+        defaultDisplayName: latestSpace.displayName,
+        agentPool: { ...latestSpace.agentPool, allowedRoleIds: mergedAllowed },
+        nowIso
+      });
+    }
+
+    if (
+      (input.action === 'approve_merge' || input.action === 'archive') &&
+      existing.ephemeralRoleIds.length > 0
+    ) {
+      await this.#bridge.archiveEphemeralRoles?.(existing.ephemeralRoleIds);
+    }
+
+    if (input.action === 'approve_merge' && existing.branches.length > 0) {
+      const otherActiveBranches = new Set<string>();
+      for (const other of this.#store.listDemandsByProject(existing.projectKey, {
+        includeArchived: false
+      })) {
+        if (other.demandId === existing.demandId) continue;
+        for (const br of other.branches) otherActiveBranches.add(br);
+      }
+      for (const branch of existing.branches) {
+        if (
+          isBaseLikeBranch(branch, space.conventions.baseBranch) ||
+          otherActiveBranches.has(branch)
+        ) {
+          continue;
+        }
+        await this.#bridge
+          .releaseCleanBranchWorktree?.(existing.projectKey, branch)
+          .catch(() => undefined);
+      }
+    }
+
+    if (input.action === 'approve_plan' && space.managerChatId !== null) {
+      const roleNote =
+        createdRoles.length > 0
+          ? `\n- Approved & created permanent roles: ${createdRoles.map((r) => `${r.name} (${r.roleId})`).join(', ')}`
+          : '';
+      const wakePrompt = `[DEMAND PLAN APPROVED · ${updated.demandId}] ${updated.title}${roleNote}\n\nProceed with execution scoped strictly to \`--demand ${updated.demandId}\`.`;
+      await this.#bridge
+        .deliverHandoffPrompt({
+          targetChatId: space.managerChatId,
+          prompt: wakePrompt,
+          ...(input.operationId === undefined
+            ? {}
+            : { operationId: `dmd-approve:${input.operationId}` })
+        })
+        .catch(() => undefined);
+    } else if (input.action === 'rework' && space.managerChatId !== null) {
+      const feedback = (note ?? summary ?? '').trim();
+      if (feedback !== '') {
+        const wakePrompt = `[DEMAND REWORK · ${updated.demandId}] ${updated.title}\n\nFeedback:\n${feedback}\n\nKeep all updates scoped to \`--demand ${updated.demandId}\`.`;
+        await this.#bridge
+          .deliverHandoffPrompt({
+            targetChatId: space.managerChatId,
+            prompt: wakePrompt,
+            ...(input.operationId === undefined
+              ? {}
+              : { operationId: `dmd-rework:${input.operationId}` })
+          })
+          .catch(() => undefined);
+      }
+    }
+
+    this.#emitMutated({
+      projectKey: updated.projectKey,
+      demandId: updated.demandId,
+      revision: updated.revision
+    });
+    const demandView = await this.#projectSingleDemand(updated.demandId);
+    return {
+      demand: demandView,
+      space,
+      ...(createdRoles.length > 0 ? { createdRoles } : {})
+    };
+  }
+
+  async listGlobalEphemeralRoles(
+    caller: TaskSpaceCaller
+  ): Promise<{ readonly items: readonly GlobalEphemeralRoleItem[] }> {
+    const allowedProjectKey =
+      caller.mode === 'agent_session' ? (caller.projectKey ?? null) : undefined;
+    if (caller.mode === 'agent_session' && allowedProjectKey === null) {
+      return { items: [] };
+    }
+    const demands = this.#store
+      .listDemandsWithEphemeralRoles()
+      .filter((d) => allowedProjectKey === undefined || d.projectKey === allowedProjectKey);
+    const allRoleIds = [...new Set(demands.flatMap((d) => d.ephemeralRoleIds))];
+    const archivedIds = await this.#resolveArchivedRoleIdSet(allRoleIds);
+    const items: GlobalEphemeralRoleItem[] = [];
+    for (const d of demands) {
+      for (const roleId of d.ephemeralRoleIds) {
+        items.push({
+          roleId,
+          projectKey: d.projectKey,
+          demandId: d.demandId,
+          demandTitle: d.title,
+          demandStatus: d.status,
+          archived: archivedIds.has(roleId)
+        });
+      }
+    }
+    return { items };
+  }
+
+  async promoteEphemeralRole(
+    input: { readonly roleId: string; readonly project?: string },
+    caller: TaskSpaceCaller
+  ): Promise<PromoteEphemeralRoleResult> {
+    this.#assertCanMutate(caller);
+    if (caller.mode !== 'local_owner') {
+      throw new TaskSpaceError(
+        403,
+        'human_approval_required',
+        'Only the local owner may promote an ephemeral demand role to permanent.'
+      );
+    }
+    const roleId = input.roleId.trim();
+    if (roleId === '') {
+      throw new TaskSpaceError(400, 'invalid_request', "'roleId' is required.");
+    }
+    let filterProjectKey: string | undefined;
+    if (input.project !== undefined && input.project.trim() !== '') {
+      const identity = await this.#bridge.resolveProjectIdentity(input.project.trim());
+      filterProjectKey = identity.projectKey;
+    }
+
+    const matchedDemands = this.#store
+      .listDemandsWithEphemeralRoles()
+      .filter(
+        (d) =>
+          (filterProjectKey === undefined || d.projectKey === filterProjectKey) &&
+          d.ephemeralRoleIds.includes(roleId)
+      );
+    if (matchedDemands.length === 0) {
+      throw new TaskSpaceError(
+        404,
+        'ephemeral_role_not_found',
+        `Role '${roleId}' is not registered as an ephemeral demand role.`
+      );
+    }
+
+    if (this.#bridge.unarchiveRole !== undefined) {
+      const exists = await this.#bridge.unarchiveRole(roleId);
+      if (!exists) {
+        throw new TaskSpaceError(404, 'role_not_found', `Role '${roleId}' was not found.`);
+      }
+    }
+
+    const nowIso = this.#now();
+    const demandIds: string[] = [];
+    const projectKeySet = new Set<string>();
+    for (const d of matchedDemands) {
+      this.#store.removeEphemeralRoleFromDemand(d.demandId, roleId, nowIso);
+      demandIds.push(d.demandId);
+      projectKeySet.add(d.projectKey);
+    }
+
+    for (const projectKey of projectKeySet) {
+      const space = this.#store.getSpace(projectKey);
+      if (
+        space !== undefined &&
+        space.agentPool.mode === 'selected' &&
+        !space.agentPool.allowedRoleIds.includes(roleId)
+      ) {
+        this.#store.updateSpace({
+          projectKey,
+          defaultDisplayName: space.displayName,
+          agentPool: {
+            ...space.agentPool,
+            allowedRoleIds: [...space.agentPool.allowedRoleIds, roleId]
+          },
+          nowIso
+        });
+      }
+      this.#emitMutated({ projectKey });
+    }
+
+    return {
+      roleId,
+      promoted: true,
+      demandIds,
+      projectKeys: [...projectKeySet]
+    };
+  }
+
+  #assertRoleAllowedInProjectPool(
+    space: ProjectTaskSpaceWithOverview,
+    roleId: string,
+    demandId: string | null | undefined
+  ): void {
+    if (space.agentPool.mode !== 'selected') return;
+    if (roleId === space.managerRoleId) return;
+    if (space.agentPool.allowedRoleIds.includes(roleId)) return;
+    if (demandId) {
+      const demand = this.#store.getDemand(demandId);
+      if (
+        demand !== undefined &&
+        demand.projectKey === space.projectKey &&
+        demand.ephemeralRoleIds.includes(roleId)
+      ) {
+        return;
+      }
+    }
+    throw new TaskSpaceError(
+      403,
+      'role_not_in_project_pool',
+      `Role '${roleId}' is not in the selected Project Agent Pool for '${space.displayName}'.`
+    );
+  }
+
+  #requireDemandInScope(demandId: string, caller: TaskSpaceCaller): DemandRecord {
+    const demand = this.#store.getDemand(demandId);
+    if (demand === undefined) {
+      throw new TaskSpaceError(404, 'demand_not_found', `Demand '${demandId}' was not found.`);
+    }
+    this.#assertProjectScope(caller, demand.projectKey);
+    return demand;
+  }
+
+  #requireDemandInProject(demandId: string, projectKey: string): DemandRecord {
+    const demand = this.#store.getDemand(demandId);
+    if (demand === undefined) {
+      throw new TaskSpaceError(404, 'demand_not_found', `Demand '${demandId}' was not found.`);
+    }
+    if (demand.projectKey !== projectKey) {
+      throw new TaskSpaceError(
+        403,
+        'task_project_forbidden',
+        `Demand '${demandId}' belongs to a different project.`
+      );
+    }
+    return demand;
+  }
+
+  async #resolveArchivedRoleIdSet(roleIds: readonly string[]): Promise<ReadonlySet<string>> {
+    const unique = [...new Set(roleIds.filter((id) => id.trim() !== ''))];
+    const archived = new Set<string>();
+    if (unique.length === 0) return archived;
+    if (this.#bridge.listAllRoles !== undefined) {
+      const all = await this.#bridge.listAllRoles().catch(() => undefined);
+      if (all !== undefined) {
+        const byId = new Map(all.map((r) => [r.roleId, r]));
+        for (const id of unique) {
+          const found = byId.get(id);
+          if (found === undefined || found.archived) archived.add(id);
+        }
+        return archived;
+      }
+    }
+    if (this.#bridge.resolveRole !== undefined) {
+      await Promise.all(
+        unique.map(async (id) => {
+          const found = await this.#bridge.resolveRole!(id).catch(() => null);
+          if (found === null || found.archived) archived.add(id);
+        })
+      );
+    }
+    return archived;
+  }
+
+  async #loadAllRolesMap(
+    demands: readonly DemandRecord[],
+    tasks: readonly TaskItem[],
+    space: ProjectTaskSpaceWithOverview
+  ): Promise<ReadonlyMap<string, TaskResolvedRole>> {
+    if (this.#bridge.listAllRoles !== undefined) {
+      const all = await this.#bridge.listAllRoles().catch(() => undefined);
+      if (all !== undefined) {
+        return new Map(all.map((r) => [r.roleId, r]));
+      }
+    }
+    const referenced = new Set<string>();
+    if (space.managerRoleId) referenced.add(space.managerRoleId);
+    for (const id of space.agentPool.allowedRoleIds) referenced.add(id);
+    if (space.agentPool.defaultReviewerRoleId) referenced.add(space.agentPool.defaultReviewerRoleId);
+    if (space.agentPool.defaultVerifierRoleId) referenced.add(space.agentPool.defaultVerifierRoleId);
+    for (const d of demands) {
+      if (d.leadRoleId) referenced.add(d.leadRoleId);
+      for (const id of d.ephemeralRoleIds) referenced.add(id);
+    }
+    for (const t of tasks) {
+      if (t.ownerRoleId) referenced.add(t.ownerRoleId);
+    }
+    const map = new Map<string, TaskResolvedRole>();
+    if (this.#bridge.resolveRole !== undefined) {
+      await Promise.all(
+        [...referenced].map(async (id) => {
+          const found = await this.#bridge.resolveRole!(id).catch(() => null);
+          if (found !== null) map.set(found.roleId, found);
+        })
+      );
+    }
+    return map;
+  }
+
+  async #projectSingleDemand(demandId: string): Promise<DemandView> {
+    const demand = this.#store.getDemand(demandId)!;
+    const space =
+      this.#store.getSpace(demand.projectKey) ??
+      defaultProjectSpace(
+        demand.projectKey,
+        path.basename(demand.projectKey) || demand.projectKey,
+        demand.createdAt
+      );
+    const boundRawTasks = this.#store
+      .listTasksByProject(demand.projectKey, { includeArchived: true })
+      .filter(
+        (t) =>
+          t.demandId === demand.demandId && (demand.status === 'archived' || t.archivedAt === null)
+      );
+    const extraTaskChatIds = [
+      ...new Set(
+        boundRawTasks.map((t) => t.activeChatId).filter((id): id is string => id !== null)
+      )
+    ];
+    const [projectedTasks, allRoles, activities] = await Promise.all([
+      this.#projectTaskViews(boundRawTasks),
+      this.#loadAllRolesMap([demand], boundRawTasks, space),
+      this.#bridge.listProjectActivity !== undefined
+        ? this.#bridge
+            .listProjectActivity(demand.projectKey, extraTaskChatIds)
+            .catch(() => [] as readonly TaskBridgeChatActivity[])
+        : Promise.resolve([] as readonly TaskBridgeChatActivity[])
+    ]);
+    return this.#projectDemandsAndPool(space, [demand], projectedTasks, allRoles, activities)
+      .demands[0]!;
+  }
+
+  #projectDemandsAndPool(
+    space: ProjectTaskSpaceWithOverview,
+    rawDemands: readonly DemandRecord[],
+    allProjectedTasks: readonly TaskItemView[],
+    rolesById: ReadonlyMap<string, TaskResolvedRole>,
+    activities: readonly TaskBridgeChatActivity[]
+  ): {
+    readonly demands: readonly DemandView[];
+    readonly agentPool: ResolvedAgentPoolView;
+    readonly demandCounts: DemandCountsView;
+  } {
+    const tasksByDemand = new Map<string, TaskItemView[]>();
+    for (const task of allProjectedTasks) {
+      if (task.demandId === null) continue;
+      let bucket = tasksByDemand.get(task.demandId);
+      if (bucket === undefined) {
+        bucket = [];
+        tasksByDemand.set(task.demandId, bucket);
+      }
+      bucket.push(task);
+    }
+
+    const activityByChatId = new Map<string, TaskBridgeChatActivity>();
+    for (const act of activities) {
+      const prev = activityByChatId.get(act.chatId);
+      if (prev === undefined || (prev.source === 'task' && act.source !== 'task')) {
+        activityByChatId.set(act.chatId, act);
+      }
+    }
+
+    const views: Array<{ readonly record: DemandRecord; readonly view: DemandView }> = [];
+    for (const demand of rawDemands) {
+      const boundTasks = (tasksByDemand.get(demand.demandId) ?? []).filter(
+        (t) => demand.status === 'archived' || t.archivedAt === null
+      );
+      const branchSet = new Set<string>(demand.branches);
+      const taskDispatchIds = new Set<string>();
+      const taskChatIds = new Set<string>();
+      const worktreeSet = new Set<string>();
+      for (const t of boundTasks) {
+        if (t.branch !== null && t.branch.trim() !== '') branchSet.add(t.branch.trim());
+        if (t.activeDispatchId !== null) taskDispatchIds.add(t.activeDispatchId);
+        if (t.activeChatId !== null) taskChatIds.add(t.activeChatId);
+        if (t.worktreePath !== null && t.worktreePath.trim() !== '') {
+          worktreeSet.add(t.worktreePath.trim());
+        }
+      }
+
+      const matchedActivities = activities.filter((act) => {
+        if (act.source === 'task') return taskChatIds.has(act.chatId);
+        if (
+          act.branch !== null &&
+          branchSet.has(act.branch) &&
+          (!isBaseLikeBranch(act.branch, space.conventions.baseBranch) ||
+            demand.branches.includes(act.branch))
+        ) {
+          return true;
+        }
+        if (act.dispatchId !== undefined && taskDispatchIds.has(act.dispatchId)) return true;
+        if (taskChatIds.has(act.chatId)) return true;
+        return false;
+      });
+      for (const act of matchedActivities) {
+        if (
+          (act.source === 'dispatch' || act.source === 'peer_binding') &&
+          act.directory !== null &&
+          act.directory.trim() !== ''
+        ) {
+          worktreeSet.add(act.directory.trim());
+        }
+      }
+
+      const ephemeralSet = new Set(demand.ephemeralRoleIds);
+      interface MutableParticipant {
+        readonly roleId: string;
+        isLead: boolean;
+        isEphemeral: boolean;
+        assignedTaskCount: number;
+        completedTaskCount: number;
+        hasQuestionTask: boolean;
+        readonly extraDuties: Set<string>;
+        readonly sessions: Map<string, DemandParticipantSessionView>;
+      }
+      const byRole = new Map<string, MutableParticipant>();
+      const ensureRole = (roleId: string): MutableParticipant => {
+        let entry = byRole.get(roleId);
+        if (entry === undefined) {
+          entry = {
+            roleId,
+            isLead: demand.leadRoleId === roleId,
+            isEphemeral: ephemeralSet.has(roleId),
+            assignedTaskCount: 0,
+            completedTaskCount: 0,
+            hasQuestionTask: false,
+            extraDuties: new Set<string>(),
+            sessions: new Map<string, DemandParticipantSessionView>()
+          };
+          byRole.set(roleId, entry);
+        }
+        return entry;
+      };
+      const upsertSession = (
+        entry: MutableParticipant,
+        session: DemandParticipantSessionView
+      ): void => {
+        // Historical/detached/archived sessions must never surface paused_error.
+        const sanitized: DemandParticipantSessionView = session.archived
+          ? { ...session, runState: 'idle' }
+          : session;
+        const prev = entry.sessions.get(sanitized.chatId);
+        if (prev === undefined) {
+          entry.sessions.set(sanitized.chatId, sanitized);
+          return;
+        }
+        const archived = prev.archived && sanitized.archived;
+        const runState = archived
+          ? 'idle'
+          : runStatePriority(sanitized.runState) >= runStatePriority(prev.runState)
+            ? sanitized.runState
+            : prev.runState;
+        entry.sessions.set(sanitized.chatId, {
+          chatId: sanitized.chatId,
+          title: sanitized.title || prev.title,
+          branch: sanitized.branch ?? prev.branch,
+          archived,
+          runState,
+          updatedAt: sanitized.updatedAt > prev.updatedAt ? sanitized.updatedAt : prev.updatedAt
+        });
+      };
+
+      if (demand.leadRoleId !== null) {
+        ensureRole(demand.leadRoleId);
+      }
+      for (const ephRoleId of demand.ephemeralRoleIds) {
+        const entry = ensureRole(ephRoleId);
+        entry.isEphemeral = true;
+      }
+
+      for (const t of boundTasks) {
+        if (t.ownerRoleId !== null) {
+          const entry = ensureRole(t.ownerRoleId);
+          entry.assignedTaskCount += 1;
+          if (t.effectiveStatus === 'done') entry.completedTaskCount += 1;
+          if (
+            !t.sessionDetached &&
+            t.archivedAt === null &&
+            t.status !== 'done' &&
+            t.effectiveStatus === 'needs_me' &&
+            t.effectiveNeedsMeReason === 'question'
+          ) {
+            entry.hasQuestionTask = true;
+          }
+        }
+        if (t.activeChatId !== null) {
+          const act = activityByChatId.get(t.activeChatId);
+          const sessionRoleId = act?.roleId ?? t.ownerRoleId;
+          if (sessionRoleId !== null) {
+            const entry = ensureRole(sessionRoleId);
+            const detached = t.sessionDetached || act?.archived === true;
+            const rawState = act?.runState ?? t.pulse?.runState ?? 'idle';
+            upsertSession(entry, {
+              chatId: t.activeChatId,
+              title: act?.title || t.pulse?.title || t.title,
+              branch: t.branch ?? act?.branch ?? null,
+              archived: detached,
+              runState: detached ? 'idle' : rawState,
+              updatedAt: act?.updatedAt ?? t.updatedAt
+            });
+          }
+        }
+      }
+
+      for (const act of matchedActivities) {
+        if (act.roleId === '') continue;
+        const entry = ensureRole(act.roleId);
+        upsertSession(entry, {
+          chatId: act.chatId,
+          title: act.title,
+          branch: act.branch,
+          archived: act.archived,
+          runState: act.archived ? 'idle' : act.runState,
+          updatedAt: act.updatedAt
+        });
+        const role = rolesById.get(act.roleId);
+        const label = `${act.dispatchTitle ?? ''} ${role?.name ?? ''}`;
+        if (act.isReviewDispatch || role?.permissionMode === 'plan') {
+          if (/qa|verif|测试|验证/i.test(label)) entry.extraDuties.add('测试验证');
+          else entry.extraDuties.add('代码审查');
+        } else if (act.source === 'dispatch') {
+          entry.extraDuties.add('执行派发');
+        } else if (act.source === 'peer_binding') {
+          entry.extraDuties.add('分支协作');
+        }
+      }
+
+      const participants: DemandParticipantView[] = [...byRole.values()]
+        .map((entry): DemandParticipantView => {
+          const role = rolesById.get(entry.roleId);
+          const sessions = [...entry.sessions.values()].sort((a, b) => {
+            if (a.archived !== b.archived) return a.archived ? 1 : -1;
+            const cmp = b.updatedAt.localeCompare(a.updatedAt);
+            return cmp !== 0 ? cmp : a.chatId.localeCompare(b.chatId);
+          });
+          const liveSessions = sessions.filter((s) => !s.archived);
+          const hasWaiting =
+            entry.hasQuestionTask || liveSessions.some((s) => s.runState === 'waiting_answer');
+          const hasRunning = liveSessions.some(
+            (s) => s.runState === 'running' || s.runState === 'queued'
+          );
+
+          let activeState: DemandParticipantView['activeState'];
+          if (hasWaiting) activeState = 'waiting_answer';
+          else if (hasRunning) activeState = 'running';
+          else if (demand.status === 'archived') activeState = 'archived';
+          else if (role?.archived === true && liveSessions.length === 0) activeState = 'archived';
+          else if (
+            entry.assignedTaskCount > 0 &&
+            entry.completedTaskCount === entry.assignedTaskCount
+          ) {
+            activeState = 'completed';
+          } else {
+            activeState = 'idle';
+          }
+
+          const duties: string[] = [];
+          if (entry.isLead) duties.push('负责人');
+          if (entry.assignedTaskCount > 0) duties.push(`执行子任务 (${entry.assignedTaskCount})`);
+          if (entry.extraDuties.has('代码审查')) duties.push('代码审查');
+          if (entry.extraDuties.has('测试验证')) duties.push('测试验证');
+          if (entry.assignedTaskCount === 0 && entry.extraDuties.has('执行派发')) {
+            duties.push('执行派发');
+          }
+          if (duties.length === 0 && entry.extraDuties.has('分支协作')) {
+            duties.push('分支协作');
+          }
+          if (entry.isEphemeral && duties.length === 0) {
+            duties.push('临时补位');
+          }
+
+          return {
+            roleId: entry.roleId,
+            roleName: role?.name ?? (entry.roleId === demand.leadRoleId ? '(已删除角色)' : entry.roleId),
+            roleAvatar: role?.avatar ?? null,
+            permissionMode: role?.permissionMode ?? null,
+            isLead: entry.isLead,
+            isEphemeral: entry.isEphemeral,
+            duties,
+            activeState,
+            assignedTaskCount: entry.assignedTaskCount,
+            completedTaskCount: entry.completedTaskCount,
+            sessions
+          };
+        })
+        .sort((a, b) => {
+          if (a.isLead !== b.isLead) return a.isLead ? -1 : 1;
+          const sp = participantStatePriority(a.activeState) - participantStatePriority(b.activeState);
+          if (sp !== 0) return sp;
+          const nc = a.roleName.localeCompare(b.roleName);
+          return nc !== 0 ? nc : a.roleId.localeCompare(b.roleId);
+        });
+
+      let completed = 0;
+      let inProgress = 0;
+      let needsMe = 0;
+      let verified = 0;
+      let hasLiveBlocker = false;
+      let latestCommitSha = demand.mergeCommitSha;
+      let latestCommitAt = '';
+      for (const t of boundTasks) {
+        if (t.effectiveStatus === 'done') completed += 1;
+        else if (t.effectiveStatus === 'in_progress') inProgress += 1;
+        else if (t.effectiveStatus === 'needs_me') needsMe += 1;
+        if (t.verificationStatus === 'passed') verified += 1;
+        if (
+          t.archivedAt === null &&
+          !t.sessionDetached &&
+          t.status !== 'done' &&
+          t.effectiveStatus === 'needs_me' &&
+          (t.effectiveNeedsMeReason === 'question' || t.effectiveNeedsMeReason === 'blocked')
+        ) {
+          hasLiveBlocker = true;
+        }
+        if (
+          demand.mergeCommitSha === null &&
+          t.commitSha !== null &&
+          t.commitSha.trim() !== '' &&
+          t.updatedAt >= latestCommitAt
+        ) {
+          latestCommitSha = t.commitSha.trim();
+          latestCommitAt = t.updatedAt;
+        }
+      }
+      if (!hasLiveBlocker) {
+        for (const act of matchedActivities) {
+          if (
+            act.source === 'dispatch' &&
+            !act.archived &&
+            (act.hasPendingQuestion === true || act.dispatchStatus === 'escalated')
+          ) {
+            hasLiveBlocker = true;
+            break;
+          }
+        }
+      }
+
+      const effectiveStatus: DemandStatus =
+        demand.status === 'active' && hasLiveBlocker ? 'blocked' : demand.status;
+      const leadRole = demand.leadRoleId !== null ? rolesById.get(demand.leadRoleId) : undefined;
+
+      views.push({
+        record: demand,
+        view: {
+          demandId: demand.demandId,
+          projectKey: demand.projectKey,
+          title: demand.title,
+          status: demand.status,
+          effectiveStatus,
+          nextStepText: demand.nextStepText,
+          nextStepOwner: demand.nextStepOwner,
+          nextStepUpdatedAt: demand.nextStepUpdatedAt,
+          briefMarkdown: demand.briefMarkdown,
+          planSummary: demand.planSummary,
+          mergeSummary: demand.mergeSummary,
+          leadRoleId: demand.leadRoleId,
+          leadRoleName: leadRole?.name ?? null,
+          branches: demand.branches,
+          worktreePaths: [...worktreeSet],
+          allowPaths: demand.allowPaths,
+          isolatedExperiment: demand.isolatedExperiment,
+          autonomyModeOverride: demand.autonomyModeOverride,
+          proposedRoles: demand.proposedRoles,
+          ephemeralRoleIds: demand.ephemeralRoleIds,
+          mergeCommitSha: demand.mergeCommitSha,
+          latestCommitSha,
+          participants,
+          taskStats: {
+            total: boundTasks.length,
+            completed,
+            inProgress,
+            needsMe,
+            verified
+          },
+          taskIds: boundTasks.map((t) => t.taskId),
+          revision: demand.revision,
+          archivedAt: demand.archivedAt,
+          createdAt: demand.createdAt,
+          updatedAt: demand.updatedAt
+        }
+      });
+    }
+
+    views.sort((a, b) => {
+      const aArch = a.record.status === 'archived';
+      const bArch = b.record.status === 'archived';
+      if (aArch !== bArch) return aArch ? 1 : -1;
+      if (aArch) {
+        const aTime = a.record.archivedAt ?? a.record.updatedAt;
+        const bTime = b.record.archivedAt ?? b.record.updatedAt;
+        const cmp = bTime.localeCompare(aTime);
+        return cmp !== 0 ? cmp : a.record.demandId.localeCompare(b.record.demandId);
+      }
+      if (a.record.sortOrder !== b.record.sortOrder) return a.record.sortOrder - b.record.sortOrder;
+      const cmp = b.record.updatedAt.localeCompare(a.record.updatedAt);
+      return cmp !== 0 ? cmp : a.record.demandId.localeCompare(b.record.demandId);
+    });
+
+    const demands = views.map((v) => v.view);
+    const ephemeralDemandByRole = new Map<string, string>();
+    const ephemeralRoles: AgentPoolEphemeralRoleView[] = [];
+    const activeDemandCountByRole = new Map<string, number>();
+
+    let active = 0;
+    let inbox = 0;
+    let archived = 0;
+    let needsHuman = 0;
+    for (const d of demands) {
+      if (d.status === 'archived') archived += 1;
+      else if (d.status === 'inbox') inbox += 1;
+      else active += 1;
+      if (
+        d.status !== 'archived' &&
+        (isPendingDemandGate(d.effectiveStatus) ||
+          d.effectiveStatus === 'blocked' ||
+          d.taskStats.needsMe > 0)
+      ) {
+        needsHuman += 1;
+      }
+      if (d.status !== 'archived' && d.status !== 'inbox') {
+        for (const p of d.participants) {
+          activeDemandCountByRole.set(p.roleId, (activeDemandCountByRole.get(p.roleId) ?? 0) + 1);
+        }
+      }
+      for (const roleId of d.ephemeralRoleIds) {
+        if (!ephemeralDemandByRole.has(roleId) || d.status !== 'archived') {
+          ephemeralDemandByRole.set(roleId, d.demandId);
+        }
+        const role = rolesById.get(roleId);
+        ephemeralRoles.push({
+          roleId,
+          name: role?.name ?? '(已删除角色)',
+          avatar: role?.avatar ?? null,
+          demandId: d.demandId,
+          demandTitle: d.title,
+          archived: role?.archived ?? true
+        });
+      }
+    }
+
+    const members: AgentPoolMemberView[] = [...rolesById.values()]
+      .map((role): AgentPoolMemberView => {
+        const ephemeralDemandId = ephemeralDemandByRole.get(role.roleId) ?? null;
+        return {
+          roleId: role.roleId,
+          name: role.name,
+          avatar: role.avatar ?? null,
+          permissionMode: role.permissionMode ?? null,
+          studioAuthority: role.studioAuthority === true,
+          archived: role.archived,
+          isEphemeral: ephemeralDemandId !== null,
+          ephemeralDemandId,
+          activeDemandCount: activeDemandCountByRole.get(role.roleId) ?? 0
+        };
+      })
+      .sort((a, b) => {
+        if (a.archived !== b.archived) return a.archived ? 1 : -1;
+        const nc = a.name.localeCompare(b.name);
+        return nc !== 0 ? nc : a.roleId.localeCompare(b.roleId);
+      });
+
+    return {
+      demands,
+      agentPool: {
+        config: space.agentPool,
+        members,
+        ephemeralRoles
+      },
+      demandCounts: { active, inbox, archived, needsHuman }
+    };
   }
 
   #assertCanMutate(caller: TaskSpaceCaller): void {
