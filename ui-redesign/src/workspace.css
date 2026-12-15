@@ -321,4 +321,29 @@ button.conversationShare{display:grid;grid-template-columns:minmax(0,1fr);width:
 .timeline .stepFile:hover{background:var(--hover)}
 .stepTodo{margin:4px 0 4px 23px;font-size:13px}
 .timeline .output pre{max-height:250px;font-size:12px}
-@media(prefers-reduced-motion:reduce){.phase i,.stepSpin{animation:none}}
+.runBanner,.recoveryBar{margin:0 0 6px;padding:7px 10px;border-radius:11px;font-size:12px;line-height:1.45;border:1px solid var(--edge);background:color-mix(in srgb,var(--sub) 6%,var(--panel));color:var(--sub)}
+.workspace .dock+.runBanner,.workspace .dock+.recoveryBar{margin-top:6px}
+.runBanner{gap:7px}
+.runBanner .pulse,.runBanner .paused{flex:none;margin-right:0}
+.runBanner .elapsed{font:11px/1 Menlo,monospace;color:var(--quiet);font-variant-numeric:tabular-nums;flex:none}
+.runBanner.stalled{background:color-mix(in srgb,#c88427 11%,var(--panel));border-color:color-mix(in srgb,#c88427 36%,var(--edge));color:var(--text)}
+.runBanner.stalled .elapsed{color:#9a6113}
+.dark .runBanner.stalled .elapsed{color:#e6a94e}
+.recoveryBar{background:color-mix(in srgb,#c88427 10%,var(--panel));border-color:color-mix(in srgb,#c88427 34%,var(--edge));color:var(--text)}
+.recoveryHead{align-items:flex-start;gap:8px;flex-wrap:wrap}
+.recoveryHead>svg{width:15px;height:15px;margin-top:2px;flex:none;color:#b87314}
+.dark .recoveryHead>svg{color:#e6a94e}
+.recoveryCopy{min-width:160px}
+.recoveryCopy>.line{gap:6px}
+.recoveryCopy b{font-weight:600;font-size:12px}
+.recoveryCopy code{font:10px/1.4 Menlo,monospace;padding:1px 5px;border-radius:5px;border:1px solid color-mix(in srgb,#c88427 30%,var(--edge));background:var(--panel);color:var(--sub)}
+.recoveryCopy p{margin:2px 0 0;font-size:12px;color:var(--sub);overflow-wrap:anywhere;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}
+.recoveryActions{gap:6px;flex:none;margin-left:auto;align-items:center}
+.bannerBtn{display:inline-flex;align-items:center;gap:5px;min-height:26px;padding:3px 9px;border-radius:7px;font-size:12px;font-weight:500;border:1px solid var(--edge);background:var(--panel);color:var(--text);white-space:nowrap;flex:none}
+.bannerBtn:hover:not(:disabled){background:var(--hover)}
+.bannerBtn svg{width:12px;height:12px;flex:none}
+.bannerBtn.primaryAction{background:var(--accent);border-color:var(--accent);color:#fff}
+.bannerBtn.primaryAction:hover:not(:disabled){filter:brightness(.94)}
+.bannerBtn.stopNow{border-color:color-mix(in srgb,var(--bad) 36%,var(--edge));color:var(--bad)}
+.bannerBtn:disabled{opacity:.55;cursor:not-allowed}
+@media(prefers-reduced-motion:reduce){.phase i,.stepSpin,.runBanner .pulse{animation:none}}

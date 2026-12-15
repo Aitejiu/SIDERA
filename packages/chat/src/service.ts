@@ -389,6 +389,9 @@ function runtimeInstallationMissing(assignment: {
 }): boolean {
   return assignment.missing.some((entry) => entry.startsWith('runtime-'));
 }
+const MAX_CHAT_ERROR_MESSAGE_CHARS = 1_000;
+const PRE_START_STOP_WAIT_MS = 25;
+
 function errorReason(error: unknown, fallback: string): string {
   if (error instanceof ChatModuleError) return error.reasonCode ?? error.code;
   if (typeof error === 'object' && error !== null && 'reasonCode' in error) {
@@ -396,6 +399,25 @@ function errorReason(error: unknown, fallback: string): string {
     if (typeof value === 'string') return value;
   }
   return fallback;
+}
+
+function sanitizeErrorMessage(raw: unknown): string | undefined {
+  const text = raw instanceof Error ? raw.message : typeof raw === 'string' ? raw : undefined;
+  if (text === undefined) return undefined;
+  const redacted = text
+    .replace(/\b(Bearer\s+)[A-Za-z0-9._~+/=-]+/gi, '$1[REDACTED]')
+    .replace(/\b(sk-[A-Za-z0-9_-]{8,})\b/g, '[REDACTED]')
+    .replace(/([a-z][a-z0-9+.-]*:\/\/[^/\s:@]+:)([^/\s@]+)(@)/gi, '$1[REDACTED]$3')
+    .replace(
+      /\b([A-Za-z0-9_-]*(?:api[_-]?key|token|secret|password|passwd|authorization))\s*[:=]\s*(['"]?)[^\s,'";}]+\2/gi,
+      '$1=[REDACTED]'
+    )
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (redacted === '') return undefined;
+  return redacted.length <= MAX_CHAT_ERROR_MESSAGE_CHARS
+    ? redacted
+    : `${redacted.slice(0, MAX_CHAT_ERROR_MESSAGE_CHARS - 1)}…`;
 }
 function mergeSettings(
   current: ChatSettingsOverrides,
@@ -563,6 +585,8 @@ export class ChatServiceImpl implements ChatService {
   readonly #shellChildren = new Set<ChildProcess>();
   readonly #advancing = new Set<string>();
   readonly #interrupting = new Set<string>();
+  readonly #inFlightStarts = new Map<string, Promise<void>>();
+  readonly #preStartInterrupting = new Set<string>();
   readonly #compactingChats = new Set<string>();
   /** Original turns present at service construction; consumed at most once. */
   readonly #startupReconcile = new Map<
@@ -3990,6 +4014,31 @@ export class ChatServiceImpl implements ChatService {
         };
         this.#store.updateControlUnlessTerminal(control.operationId, receipt.status, { ...receipt });
         await this.#settlePriority(control.chatId);
+        return;
+      }
+      if (chat.currentInputId !== undefined && chat.currentExecutionId === undefined) {
+        const targetInput = this.#store.getInputInChat(chat.chatId, chat.currentInputId);
+        if (
+          targetInput !== undefined &&
+          targetInput.kind === 'message' &&
+          targetInput.status === 'preparing' &&
+          targetInput.operationId !== undefined &&
+          this.#inFlightStarts.has(targetInput.operationId) &&
+          !this.#preStartInterrupting.has(targetInput.operationId)
+        ) {
+          const abortTask = this.#abortInFlightStart(control.operationId, targetInput.operationId);
+          this.#track(abortTask, chat.chatId);
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          const boundedWait = new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, PRE_START_STOP_WAIT_MS);
+            timer.unref?.();
+          });
+          try {
+            await Promise.race([this.#closedFirst(abortTask), boundedWait]);
+          } finally {
+            if (timer !== undefined) clearTimeout(timer);
+          }
+        }
       }
       return;
     }
@@ -5966,6 +6015,89 @@ export class ChatServiceImpl implements ChatService {
     return true;
   }
 
+  #trackStart(operationId: string, fn: () => Promise<void>): Promise<void> {
+    const task = fn().finally(() => {
+      if (this.#inFlightStarts.get(operationId) === task) {
+        this.#inFlightStarts.delete(operationId);
+      }
+    });
+    this.#inFlightStarts.set(operationId, task);
+    return task;
+  }
+
+  #hasAcceptedStopForInput(chatId: string, inputId: string): boolean {
+    return this.#store
+      .acceptedStopControls(chatId)
+      .some(
+        (control) => control.targetInputId === undefined || control.targetInputId === inputId
+      );
+  }
+
+  async #abortInFlightStart(stopOperationId: string, startOperationId: string): Promise<void> {
+    if (this.#closed || this.#preStartInterrupting.has(startOperationId)) return;
+    this.#preStartInterrupting.add(startOperationId);
+    try {
+      const lookup = this.#runtime.getOperation(startOperationId);
+      lookup.catch(() => undefined);
+      let op: import('@sidera/runtime').ExecutionStartReceipt | undefined;
+      try {
+        op = await Promise.race([lookup, this.#closeSignal.then(() => undefined)]);
+      } catch {
+        return;
+      }
+      if (
+        this.#closed ||
+        op === undefined ||
+        op.status !== 'unknown' ||
+        op.reasonCode !== 'operation_in_progress' ||
+        op.executionId === undefined
+      ) {
+        return;
+      }
+      const interruptCall = this.#runtime.interrupt(op.executionId, stopOperationId);
+      interruptCall.catch(() => undefined);
+      let stopReceipt: import('@sidera/runtime').StopReceipt | undefined;
+      try {
+        stopReceipt = await Promise.race([interruptCall, this.#closeSignal.then(() => undefined)]);
+      } catch {
+        return;
+      }
+      if (this.#closed || stopReceipt?.status !== 'stopped') return;
+      const inFlight = this.#inFlightStarts.get(startOperationId);
+      if (inFlight !== undefined) {
+        await this.#closedFirst(inFlight);
+      }
+    } finally {
+      this.#preStartInterrupting.delete(startOperationId);
+    }
+  }
+
+  async #resolveRejectedErrorMessage(
+    receipt: import('@sidera/runtime').ExecutionStartReceipt,
+    reasonCode: string
+  ): Promise<string | undefined> {
+    if (reasonCode === 'interrupted_before_dispatch') {
+      return '已在运行环境启动前停止。';
+    }
+    const direct = sanitizeErrorMessage(
+      (receipt as { readonly errorMessage?: unknown }).errorMessage
+    );
+    if (direct !== undefined) return direct;
+    if (receipt.executionId === undefined || this.#closed) return undefined;
+    try {
+      const page = await this.#runtime.events(receipt.executionId, 0, 20);
+      for (let i = page.events.length - 1; i >= 0; i -= 1) {
+        const event = page.events[i]!;
+        if (event.kind !== 'terminal') continue;
+        const candidate = sanitizeErrorMessage(event.data.errorMessage ?? event.data.message);
+        if (candidate !== undefined) return candidate;
+      }
+    } catch {
+      // Best-effort diagnostic lookup; never block recording input.rejected.
+    }
+    return undefined;
+  }
+
   async #applyStartFailureAndRecord(
     chat: ChatRow,
     input: ChatInputRow,
@@ -5983,10 +6115,13 @@ export class ChatServiceImpl implements ChatService {
         reasonCode: fact.reasonCode
       });
     } else if (fact.kind === 'rejected') {
+      const errorMessage = await this.#resolveRejectedErrorMessage(receipt, fact.reasonCode);
+      if (this.#closed) return fact;
       await this.#appendRecord(chat.chatId, 'input.rejected', {
         inputId: input.inputId,
         operationId,
-        reasonCode: fact.reasonCode
+        reasonCode: fact.reasonCode,
+        ...(errorMessage === undefined ? {} : { errorMessage })
       });
     } else {
       await this.#appendRecord(chat.chatId, 'input.unknown', {
@@ -6075,7 +6210,6 @@ export class ChatServiceImpl implements ChatService {
     }
     const handoff: PreparedDispatchHandoff = { ledger, ...selection };
 
-    let receipt: import('@sidera/runtime').ExecutionStartReceipt;
     try {
       const callerInjection = await this.#resolveCallerTurnInjection({
         chat: input.chat,
@@ -6087,62 +6221,111 @@ export class ChatServiceImpl implements ChatService {
         inputId: input.input.inputId
       });
       if (this.#closed) return true;
-      receipt = await this.#runtime.start({
-        operationId: handoffOperationId,
-        runtimeId: input.assignment.runtimeId!,
-        workspaceDirectory: input.workspaceDirectory,
-        input: {
-          text: handoff.promptText,
-          ...(input.images.length === 0 ? {} : { images: input.images })
-        },
-        settings: input.assignment.settings,
-        ...(handoff.omittedTurnCount > 0
-          ? { handoffHistory: capHandoffHistoryForRuntime(handoff.allTurns) }
-          : {}),
-        ...(callerInjection?.sessionEnvironment === undefined
-          ? {}
-          : { sessionEnvironment: callerInjection.sessionEnvironment }),
-        ...(callerInjection?.prependPath === undefined
-          ? {}
-          : { prependPath: callerInjection.prependPath })
+      if (this.#hasAcceptedStopForInput(input.chat.chatId, input.input.inputId)) {
+        const applied = this.#store.markStartFailure(
+          input.chat.chatId,
+          input.input.inputId,
+          handoffOperationId,
+          'rejected',
+          'interrupted_before_dispatch',
+          undefined,
+          { convergeStopReason: 'target_not_started' }
+        );
+        if (applied) {
+          await this.#appendRecord(input.chat.chatId, 'input.rejected', {
+            inputId: input.input.inputId,
+            operationId: handoffOperationId,
+            reasonCode: 'interrupted_before_dispatch',
+            errorMessage: '已在运行环境启动前停止。'
+          });
+          if (!this.#closed) await this.#settlePriority(input.chat.chatId);
+        }
+        return true;
+      }
+      await this.#trackStart(handoffOperationId, async () => {
+        let handoffReceipt: import('@sidera/runtime').ExecutionStartReceipt;
+        try {
+          handoffReceipt = await this.#runtime.start({
+            operationId: handoffOperationId,
+            runtimeId: input.assignment.runtimeId!,
+            workspaceDirectory: input.workspaceDirectory,
+            input: {
+              text: handoff.promptText,
+              ...(input.images.length === 0 ? {} : { images: input.images })
+            },
+            settings: input.assignment.settings,
+            ...(handoff.omittedTurnCount > 0
+              ? { handoffHistory: capHandoffHistoryForRuntime(handoff.allTurns) }
+              : {}),
+            ...(callerInjection?.sessionEnvironment === undefined
+              ? {}
+              : { sessionEnvironment: callerInjection.sessionEnvironment }),
+            ...(callerInjection?.prependPath === undefined
+              ? {}
+              : { prependPath: callerInjection.prependPath })
+          });
+        } catch (error) {
+          if (this.#closed) return;
+          const reasonCode = errorReason(error, 'start_unknown');
+          const errorMessage = sanitizeErrorMessage(error);
+          const applied = this.#store.markStartFailure(
+            input.chat.chatId,
+            input.input.inputId,
+            handoffOperationId,
+            'unknown',
+            reasonCode
+          );
+          if (applied) {
+            await this.#appendRecord(input.chat.chatId, 'input.unknown', {
+              inputId: input.input.inputId,
+              operationId: handoffOperationId,
+              reasonCode,
+              ...(errorMessage === undefined ? {} : { errorMessage })
+            });
+          }
+          return;
+        }
+        if (this.#closed) return;
+        if (handoffReceipt.status === 'accepted' && handoffReceipt.executionId !== undefined) {
+          await this.#completeAcceptedStart({
+            chatId: input.chat.chatId,
+            inputId: input.input.inputId,
+            operationId: handoffOperationId,
+            receipt: handoffReceipt,
+            handoff
+          });
+          return;
+        }
+        await this.#applyStartFailureAndRecord(
+          armed,
+          input.input,
+          handoffReceipt,
+          { rejected: 'start_rejected', unknown: 'start_unknown' },
+          handoffOperationId
+        );
       });
+      return true;
     } catch (error) {
       if (this.#closed) return true;
+      const reasonCode = errorReason(error, 'start_unknown');
+      const errorMessage = sanitizeErrorMessage(error);
       const applied = this.#store.markStartFailure(
         input.chat.chatId,
         input.input.inputId,
         handoffOperationId,
         'unknown',
-        errorReason(error, 'start_unknown')
+        reasonCode
       );
       if (applied) {
         await this.#appendRecord(input.chat.chatId, 'input.unknown', {
           inputId: input.input.inputId,
           operationId: handoffOperationId,
-          reasonCode: errorReason(error, 'start_unknown')
+          reasonCode,
+          ...(errorMessage === undefined ? {} : { errorMessage })
         });
       }
       return true;
     }
-    if (this.#closed) return true;
-    if (receipt.status === 'accepted' && receipt.executionId !== undefined) {
-      await this.#completeAcceptedStart({
-        chatId: input.chat.chatId,
-        inputId: input.input.inputId,
-        operationId: handoffOperationId,
-        receipt,
-        handoff
-      });
-      return true;
-    }
-    await this.#applyStartFailureAndRecord(
-      armed,
-      input.input,
-      receipt,
-      { rejected: 'start_rejected', unknown: 'start_unknown' },
-      handoffOperationId
-    );
-    return true;
   }
 
   async #dispatch(chat: ChatRow): Promise<void> {
@@ -6187,15 +6370,14 @@ export class ChatServiceImpl implements ChatService {
       assignment = resolved;
     } catch (error) {
       if (this.#closed) return;
-      this.#store.markPreDispatchFailure(
-        chat.chatId,
-        input.inputId,
-        errorReason(error, 'chat_not_runnable')
-      );
+      const reasonCode = errorReason(error, 'chat_not_runnable');
+      const errorMessage = sanitizeErrorMessage(error);
+      this.#store.markPreDispatchFailure(chat.chatId, input.inputId, reasonCode);
       await this.#appendRecord(chat.chatId, 'input.rejected', {
         inputId: input.inputId,
         operationId,
-        reasonCode: errorReason(error, 'chat_not_runnable')
+        reasonCode,
+        ...(errorMessage === undefined ? {} : { errorMessage })
       });
       return;
     }
@@ -6246,7 +6428,8 @@ export class ChatServiceImpl implements ChatService {
         inputId: input.inputId,
         operationId,
         reasonCode: 'chat_not_runnable',
-        missing: assignment.missing
+        missing: assignment.missing,
+        ...(assignment.missing.length > 0 ? { errorMessage: reason } : {})
       });
       return;
     }
@@ -6281,6 +6464,48 @@ export class ChatServiceImpl implements ChatService {
       currentChat.nativeSessionRef !== undefined &&
       currentChat.nativeSessionRef.runtimeId !== assignment.runtimeId;
     if (crossingRuntime) {
+      if (
+        !clearedModelOverrides &&
+        (settings.model !== undefined || settings.thinking !== undefined)
+      ) {
+        const { model: _model, thinking: _thinking, ...rest } = settings;
+        settings = rest;
+        clearedModelOverrides = true;
+        try {
+          const resolved = await resolveAssignment();
+          if (resolved === undefined) return;
+          assignment = resolved;
+        } catch (error) {
+          if (this.#closed) return;
+          const reasonCode = errorReason(error, 'chat_not_runnable');
+          const errorMessage = sanitizeErrorMessage(error);
+          this.#store.markPreDispatchFailure(chat.chatId, input.inputId, reasonCode);
+          await this.#appendRecord(chat.chatId, 'input.rejected', {
+            inputId: input.inputId,
+            operationId,
+            reasonCode,
+            ...(errorMessage === undefined ? {} : { errorMessage })
+          });
+          return;
+        }
+        if (
+          !assignment.runnable ||
+          assignment.runtimeId === undefined ||
+          assignment.settings.model === undefined
+        ) {
+          const reason =
+            assignment.missing.length > 0 ? assignment.missing.join(', ') : 'chat_not_runnable';
+          this.#store.markPreDispatchFailure(chat.chatId, input.inputId, reason);
+          await this.#appendRecord(chat.chatId, 'input.rejected', {
+            inputId: input.inputId,
+            operationId,
+            reasonCode: 'chat_not_runnable',
+            missing: assignment.missing,
+            ...(assignment.missing.length > 0 ? { errorMessage: reason } : {})
+          });
+          return;
+        }
+      }
       const coveredThroughInputId = this.#store.latestCompletedMessageInputId(
         chat.chatId,
         input.queueOrder
@@ -6352,15 +6577,14 @@ export class ChatServiceImpl implements ChatService {
           }
         } catch (error) {
           if (this.#closed) return;
-          this.#store.markPreDispatchFailure(
-            chat.chatId,
-            input.inputId,
-            errorReason(error, 'attachment_unavailable')
-          );
+          const reasonCode = errorReason(error, 'attachment_unavailable');
+          const errorMessage = sanitizeErrorMessage(error);
+          this.#store.markPreDispatchFailure(chat.chatId, input.inputId, reasonCode);
           await this.#appendRecord(chat.chatId, 'input.rejected', {
             inputId: input.inputId,
             operationId,
-            reasonCode: errorReason(error, 'attachment_unavailable')
+            reasonCode,
+            ...(errorMessage === undefined ? {} : { errorMessage })
           });
           return;
         }
@@ -6408,82 +6632,124 @@ export class ChatServiceImpl implements ChatService {
         inputId: input.inputId
       });
       if (this.#closed) return;
-      const receipt = await this.#runtime.start({
-        operationId,
-        runtimeId: assignment.runtimeId!,
-        workspaceDirectory,
-        input: {
-          text: handoff?.promptText ?? currentComposedPrompt,
-          ...(images.length === 0 ? {} : { images })
-        },
-        settings: assignment.settings,
-        ...(currentChat.nativeSessionRef === undefined
-          ? {}
-          : { nativeSessionRef: currentChat.nativeSessionRef }),
-        ...(handoff !== undefined && handoff.omittedTurnCount > 0
-          ? { handoffHistory: capHandoffHistoryForRuntime(handoff.allTurns) }
-          : {}),
-        ...(callerInjection?.sessionEnvironment === undefined
-          ? {}
-          : { sessionEnvironment: callerInjection.sessionEnvironment }),
-        ...(callerInjection?.prependPath === undefined
-          ? {}
-          : { prependPath: callerInjection.prependPath })
-      });
-      if (this.#closed) return;
-      if (receipt.status === 'accepted' && receipt.executionId !== undefined) {
-        await this.#completeAcceptedStart({
-          chatId: chat.chatId,
+      if (this.#hasAcceptedStopForInput(chat.chatId, input.inputId)) {
+        this.#store.markPreDispatchFailure(
+          chat.chatId,
+          input.inputId,
+          'interrupted_before_dispatch'
+        );
+        await this.#appendRecord(chat.chatId, 'input.rejected', {
           inputId: input.inputId,
           operationId,
-          receipt,
-          ...(handoff === undefined ? {} : { handoff })
+          reasonCode: 'interrupted_before_dispatch',
+          errorMessage: '已在运行环境启动前停止。'
         });
-      } else {
-        if (
-          handoff === undefined &&
-          receipt.status === 'rejected' &&
-          currentChat.nativeSessionRef !== undefined &&
-          receipt.reasonCode !== undefined &&
-          SESSION_LOST_REASONS.has(receipt.reasonCode)
-        ) {
-          const recovered = await this.#trySessionLostHandoff({
-            chat: currentChat,
-            input,
-            assignment,
+        if (!this.#closed) await this.#settlePriority(chat.chatId);
+        return;
+      }
+      await this.#trackStart(operationId, async () => {
+        let receipt: import('@sidera/runtime').ExecutionStartReceipt;
+        try {
+          receipt = await this.#runtime.start({
+            operationId,
+            runtimeId: assignment.runtimeId!,
             workspaceDirectory,
+            input: {
+              text: handoff?.promptText ?? currentComposedPrompt,
+              ...(images.length === 0 ? {} : { images })
+            },
+            settings: assignment.settings,
+            ...(currentChat.nativeSessionRef === undefined
+              ? {}
+              : { nativeSessionRef: currentChat.nativeSessionRef }),
+            ...(handoff !== undefined && handoff.omittedTurnCount > 0
+              ? { handoffHistory: capHandoffHistoryForRuntime(handoff.allTurns) }
+              : {}),
+            ...(callerInjection?.sessionEnvironment === undefined
+              ? {}
+              : { sessionEnvironment: callerInjection.sessionEnvironment }),
+            ...(callerInjection?.prependPath === undefined
+              ? {}
+              : { prependPath: callerInjection.prependPath })
+          });
+        } catch (error) {
+          if (this.#closed) return;
+          const reasonCode = errorReason(error, 'start_unknown');
+          const errorMessage = sanitizeErrorMessage(error);
+          const applied = this.#store.markStartFailure(
+            chat.chatId,
+            input.inputId,
+            operationId,
+            'unknown',
+            reasonCode
+          );
+          if (!applied) return;
+          await this.#appendRecord(chat.chatId, 'input.unknown', {
+            inputId: input.inputId,
+            operationId,
+            reasonCode,
+            ...(errorMessage === undefined ? {} : { errorMessage })
+          });
+          return;
+        }
+        if (this.#closed) return;
+        if (receipt.status === 'accepted' && receipt.executionId !== undefined) {
+          await this.#completeAcceptedStart({
+            chatId: chat.chatId,
+            inputId: input.inputId,
             operationId,
             receipt,
-            currentComposedPrompt,
-            basePromptBytes,
-            textAttachmentBytes,
-            imageCount: imageAttachments.length,
-            images
+            ...(handoff === undefined ? {} : { handoff })
           });
-          if (recovered) return;
+        } else {
+          if (
+            handoff === undefined &&
+            receipt.status === 'rejected' &&
+            currentChat.nativeSessionRef !== undefined &&
+            receipt.reasonCode !== undefined &&
+            SESSION_LOST_REASONS.has(receipt.reasonCode)
+          ) {
+            const recovered = await this.#trySessionLostHandoff({
+              chat: currentChat,
+              input,
+              assignment,
+              workspaceDirectory,
+              operationId,
+              receipt,
+              currentComposedPrompt,
+              basePromptBytes,
+              textAttachmentBytes,
+              imageCount: imageAttachments.length,
+              images
+            });
+            if (recovered) return;
+          }
+          await this.#applyStartFailureAndRecord(
+            chat,
+            input,
+            receipt,
+            { rejected: 'start_rejected', unknown: 'start_unknown' },
+            operationId
+          );
         }
-        await this.#applyStartFailureAndRecord(
-          chat,
-          input,
-          receipt,
-          { rejected: 'start_rejected', unknown: 'start_unknown' },
-          operationId
-        );
-      }
+      });
     } catch (error) {
       if (this.#closed) return;
+      const reasonCode = errorReason(error, 'start_unknown');
+      const errorMessage = sanitizeErrorMessage(error);
       const applied = this.#store.markStartFailure(
         chat.chatId,
         input.inputId,
         operationId,
         'unknown',
-        errorReason(error, 'start_unknown')
+        reasonCode
       );
       if (!applied) return;
       await this.#appendRecord(chat.chatId, 'input.unknown', {
         inputId: input.inputId,
         operationId,
-        reasonCode: errorReason(error, 'start_unknown')
+        reasonCode,
+        ...(errorMessage === undefined ? {} : { errorMessage })
       });
     }
   }

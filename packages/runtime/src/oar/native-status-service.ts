@@ -1,3 +1,4 @@
+import { createHash, randomBytes } from 'node:crypto';
 import { constants as fsConstants, promises as fs } from 'node:fs';
 import path from 'node:path';
 
@@ -25,6 +26,7 @@ import { RuntimeModuleError } from '../errors.js';
 import { authorizeNativeLogin } from '../login-authorization.js';
 import type { RuntimeStore } from '../store.js';
 import {
+  DefaultOarRuntimeAdapter,
   createDefaultOarRuntimeAdapter,
   normalizeModelInputModalities,
   type OarListModelsResult,
@@ -49,8 +51,12 @@ import { verifyNoSymlinkPathChain } from './native-usage-sqlite-worker.js';
 const UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const DEFAULT_STATUS_TIMEOUT_MS = 15_000;
+const DEFAULT_ANTIGRAVITY_STATUS_TIMEOUT_MS = 30_000;
 const DEFAULT_STATUS_CACHE_TTL_MS = 300_000;
 const MAX_OPENCODE_CONFIG_BYTES = 256 * 1024;
+const NATIVE_STATUS_CACHE_VERSION = 1;
+const NATIVE_STATUS_CACHE_FILENAME = 'native-status-cache.json';
+const MAX_NATIVE_STATUS_CACHE_BYTES = 4 * 1024 * 1024;
 
 export interface OarNativeStatusServiceOptions extends OarRuntimeEnvironmentOptions {
   readonly store: RuntimeStore;
@@ -59,7 +65,34 @@ export interface OarNativeStatusServiceOptions extends OarRuntimeEnvironmentOpti
   readonly oarAdapter?: OarRuntimeAdapter;
   readonly timeoutMs?: number;
   readonly cacheTtlMs?: number;
+  /**
+   * Whether to persist healthy `present` snapshots under `<dataRoot>/native-status-cache.json`.
+   * Defaults to `true` for the canonical `DefaultOarRuntimeAdapter` and `false` for
+   * caller-injected custom adapters (whose backend identity is not part of the fingerprint).
+   */
+  readonly persistCache?: boolean;
   readonly now?: () => string;
+}
+
+interface AuthStatusSummary {
+  readonly kind: AuthStatus['kind'];
+  readonly code?: string;
+  readonly configuredCount?: number;
+}
+
+interface ProviderAuthSummary {
+  readonly providerId: string;
+  readonly configured: boolean;
+}
+
+interface ListModelsSummary {
+  readonly kind: OarListModelsResult['kind'];
+  readonly code?: string;
+}
+
+interface AccountUsageKindSummary {
+  readonly kind: AccountUsageSnapshot['kind'];
+  readonly reason?: string;
 }
 
 interface CachedStatusSnapshot {
@@ -70,17 +103,85 @@ interface CachedStatusSnapshot {
   readonly executableVersion: string;
   readonly checkedAt: string;
   readonly cachedAtMs: number;
-  readonly fingerprint: string;
+  readonly fingerprintHash: string;
   readonly generation: number;
   readonly envPrefix?: Readonly<Record<string, string>>;
   readonly nativeStore: RuntimeNativeStoreState;
   readonly models: readonly RuntimeNativeModel[];
-  readonly authStatus?: AuthStatus;
-  readonly providers?: readonly ProviderAuthStatus[];
+  readonly authStatus?: AuthStatusSummary;
+  readonly providers?: readonly ProviderAuthSummary[];
   readonly providersFailed: boolean;
-  readonly listModels?: OarListModelsResult;
-  readonly rawAccountUsage?: AccountUsageSnapshot;
+  readonly listModels?: ListModelsSummary;
+  readonly rawAccountUsage?: AccountUsageKindSummary;
   readonly accountUsage?: RuntimeAccountUsageSummary;
+}
+
+interface PersistedStatusSnapshot {
+  readonly runtimeId: string;
+  readonly kind: OarRuntimeKind;
+  readonly executablePath: string;
+  readonly executableVersion: string;
+  readonly checkedAt: string;
+  readonly cachedAtMs: number;
+  readonly fingerprintHash: string;
+  readonly envPrefix?: Readonly<Record<string, string>>;
+  readonly nativeStore: RuntimeNativeStoreState;
+  readonly models: readonly RuntimeNativeModel[];
+  readonly authStatus?: AuthStatusSummary;
+  readonly providers?: readonly ProviderAuthSummary[];
+  readonly listModels?: ListModelsSummary;
+  readonly rawAccountUsage?: AccountUsageKindSummary;
+  readonly accountUsage?: RuntimeAccountUsageSummary;
+}
+
+function summarizeAuthStatus(status: AuthStatus | undefined): AuthStatusSummary | undefined {
+  if (status === undefined) return undefined;
+  if (status.kind === 'unknown') {
+    return {
+      kind: 'unknown',
+      ...(status.code === undefined ? {} : { code: status.code }),
+      ...(status.configured !== undefined && status.configured.length > 0
+        ? { configuredCount: status.configured.length }
+        : {})
+    };
+  }
+  return { kind: status.kind };
+}
+
+function summarizeProviders(
+  providers: readonly ProviderAuthStatus[] | undefined
+): readonly ProviderAuthSummary[] | undefined {
+  if (providers === undefined) return undefined;
+  return providers.map((entry) => ({
+    providerId: entry.providerId,
+    configured: entry.configured
+  }));
+}
+
+function summarizeListModels(
+  result: OarListModelsResult | undefined
+): ListModelsSummary | undefined {
+  if (result === undefined) return undefined;
+  if (result.kind === 'unsupported') {
+    return {
+      kind: 'unsupported',
+      ...(result.code === undefined ? {} : { code: result.code })
+    };
+  }
+  return { kind: result.kind };
+}
+
+function summarizeRawAccountUsage(
+  usage: AccountUsageSnapshot | undefined
+): AccountUsageKindSummary | undefined {
+  if (usage === undefined) return undefined;
+  if (usage.kind === 'reauth_required') {
+    return {
+      kind: 'reauth_required',
+      ...(usage.reason === undefined ? {} : { reason: usage.reason })
+    };
+  }
+  return { kind: usage.kind };
 }
 
 interface EarlyReturnStatusData {
@@ -131,6 +232,163 @@ function buildStatusFingerprint(
     env: sortedEnvPairs(envInfo.env),
     accountUsageEnv: sortedEnvPairs(envInfo.accountUsageEnv)
   });
+}
+
+function hashStatusFingerprint(rawFingerprint: string): string {
+  return createHash('sha256').update(rawFingerprint).digest('hex');
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function isValidPersistedEnvPrefix(value: unknown): value is Readonly<Record<string, string>> {
+  if (!isPlainRecord(value)) return false;
+  return Object.values(value).every((entry) => typeof entry === 'string');
+}
+
+function toPersistedSnapshot(snapshot: CachedStatusSnapshot): PersistedStatusSnapshot {
+  return {
+    runtimeId: snapshot.runtimeId,
+    kind: snapshot.kind,
+    executablePath: snapshot.executablePath,
+    executableVersion: snapshot.executableVersion,
+    checkedAt: snapshot.checkedAt,
+    cachedAtMs: snapshot.cachedAtMs,
+    fingerprintHash: snapshot.fingerprintHash,
+    ...(snapshot.envPrefix === undefined ? {} : { envPrefix: snapshot.envPrefix }),
+    nativeStore: snapshot.nativeStore,
+    models: snapshot.models,
+    ...(snapshot.authStatus === undefined ? {} : { authStatus: snapshot.authStatus }),
+    ...(snapshot.providers === undefined ? {} : { providers: snapshot.providers }),
+    ...(snapshot.listModels === undefined ? {} : { listModels: snapshot.listModels }),
+    ...(snapshot.rawAccountUsage === undefined ? {} : { rawAccountUsage: snapshot.rawAccountUsage }),
+    ...(snapshot.accountUsage === undefined ? {} : { accountUsage: snapshot.accountUsage })
+  };
+}
+
+function parsePersistedSnapshot(value: unknown, generation: number): CachedStatusSnapshot | undefined {
+  if (!isPlainRecord(value)) return undefined;
+  if (
+    typeof value.runtimeId !== 'string' ||
+    typeof value.kind !== 'string' ||
+    !isOarRuntimeKind(value.kind) ||
+    typeof value.executablePath !== 'string' ||
+    typeof value.executableVersion !== 'string' ||
+    typeof value.checkedAt !== 'string' ||
+    typeof value.cachedAtMs !== 'number' ||
+    !Number.isFinite(value.cachedAtMs) ||
+    typeof value.fingerprintHash !== 'string' ||
+    !isPlainRecord(value.nativeStore) ||
+    typeof value.nativeStore.status !== 'string' ||
+    !Array.isArray(value.models)
+  ) {
+    return undefined;
+  }
+  const catalog = getOarRuntimeCatalogEntry(value.kind);
+  if (catalog === undefined) return undefined;
+  if (value.envPrefix !== undefined && !isValidPersistedEnvPrefix(value.envPrefix)) {
+    return undefined;
+  }
+  let authStatus: AuthStatusSummary | undefined;
+  if (value.authStatus !== undefined) {
+    if (!isPlainRecord(value.authStatus) || typeof value.authStatus.kind !== 'string') return undefined;
+    if (
+      value.authStatus.kind !== 'logged_in' &&
+      value.authStatus.kind !== 'logged_out' &&
+      value.authStatus.kind !== 'unknown'
+    ) {
+      return undefined;
+    }
+    authStatus = {
+      kind: value.authStatus.kind,
+      ...(typeof value.authStatus.code === 'string' ? { code: value.authStatus.code } : {}),
+      ...(typeof value.authStatus.configuredCount === 'number' &&
+      Number.isInteger(value.authStatus.configuredCount) &&
+      value.authStatus.configuredCount > 0
+        ? { configuredCount: value.authStatus.configuredCount }
+        : {})
+    };
+  }
+  let providers: ProviderAuthSummary[] | undefined;
+  if (value.providers !== undefined) {
+    if (!Array.isArray(value.providers)) return undefined;
+    providers = [];
+    for (const item of value.providers) {
+      if (!isPlainRecord(item) || typeof item.providerId !== 'string' || typeof item.configured !== 'boolean') {
+        return undefined;
+      }
+      providers.push({ providerId: item.providerId, configured: item.configured });
+    }
+  }
+  let listModels: ListModelsSummary | undefined;
+  if (value.listModels !== undefined) {
+    if (!isPlainRecord(value.listModels) || typeof value.listModels.kind !== 'string') return undefined;
+    if (
+      value.listModels.kind !== 'ok' &&
+      value.listModels.kind !== 'unauthenticated' &&
+      value.listModels.kind !== 'unsupported'
+    ) {
+      return undefined;
+    }
+    listModels = {
+      kind: value.listModels.kind,
+      ...(typeof value.listModels.code === 'string' ? { code: value.listModels.code } : {})
+    };
+  }
+  let rawAccountUsage: AccountUsageKindSummary | undefined;
+  if (value.rawAccountUsage !== undefined) {
+    if (!isPlainRecord(value.rawAccountUsage) || typeof value.rawAccountUsage.kind !== 'string') {
+      return undefined;
+    }
+    if (
+      value.rawAccountUsage.kind !== 'available' &&
+      value.rawAccountUsage.kind !== 'reauth_required' &&
+      value.rawAccountUsage.kind !== 'unavailable' &&
+      value.rawAccountUsage.kind !== 'unsupported'
+    ) {
+      return undefined;
+    }
+    rawAccountUsage = {
+      kind: value.rawAccountUsage.kind,
+      ...(typeof value.rawAccountUsage.reason === 'string'
+        ? { reason: value.rawAccountUsage.reason }
+        : {})
+    };
+  }
+  const snapshot: CachedStatusSnapshot = {
+    runtimeId: value.runtimeId,
+    kind: value.kind,
+    catalog,
+    executablePath: value.executablePath,
+    executableVersion: value.executableVersion,
+    checkedAt: value.checkedAt,
+    cachedAtMs: value.cachedAtMs,
+    fingerprintHash: value.fingerprintHash,
+    generation,
+    ...(value.envPrefix === undefined ? {} : { envPrefix: value.envPrefix }),
+    nativeStore: value.nativeStore as unknown as RuntimeNativeStoreState,
+    models: value.models as readonly RuntimeNativeModel[],
+    ...(authStatus === undefined ? {} : { authStatus }),
+    ...(providers === undefined ? {} : { providers }),
+    providersFailed: false,
+    ...(listModels === undefined ? {} : { listModels }),
+    ...(rawAccountUsage === undefined ? {} : { rawAccountUsage }),
+    ...(isPlainRecord(value.accountUsage)
+      ? { accountUsage: value.accountUsage as unknown as RuntimeAccountUsageSummary }
+      : {})
+  };
+  return projectStatusFromSnapshot(snapshot, undefined).auth?.status === 'present'
+    ? snapshot
+    : undefined;
+}
+
+async function isSymlinkFile(filePath: string): Promise<boolean> {
+  try {
+    return (await fs.lstat(filePath)).isSymbolicLink();
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code !== 'ENOENT';
+  }
 }
 
 function projectEarlyReturnStatus(
@@ -617,12 +875,12 @@ function mapNativeAuth(options: {
   readonly kind: OarRuntimeKind;
   readonly catalog: OarRuntimeCatalogEntry;
   readonly requestedProvider?: string;
-  readonly authStatus?: AuthStatus;
-  readonly providers?: readonly ProviderAuthStatus[];
+  readonly authStatus?: AuthStatusSummary;
+  readonly providers?: readonly ProviderAuthSummary[];
   readonly providersFailed?: boolean;
-  readonly listModels?: OarListModelsResult;
+  readonly listModels?: ListModelsSummary;
   readonly models: readonly RuntimeNativeModel[];
-  readonly accountUsage?: AccountUsageSnapshot;
+  readonly accountUsage?: AccountUsageKindSummary;
 }): RuntimeNativeAuthState {
   const {
     kind,
@@ -752,7 +1010,7 @@ function mapNativeAuth(options: {
       providerId: authProvider,
       status: 'unknown',
       reasonCode:
-        authStatus.configured !== undefined && authStatus.configured.length > 0
+        authStatus.configuredCount !== undefined && authStatus.configuredCount > 0
           ? 'native_auth_unconfirmed'
           : 'native_auth_unknown'
     };
@@ -909,6 +1167,10 @@ export class OarNativeStatusService implements RuntimeNativeStatusService {
   readonly #snapshots = new Map<string, CachedStatusSnapshot>();
   readonly #generations = new Map<string, number>();
   readonly #inFlight = new Map<string, Promise<ProbeOutcome>>();
+  readonly #cacheFilePath: string;
+  readonly #persistCache: boolean;
+  #diskLoadPromise: Promise<void> | undefined;
+  #persistChain: Promise<void> = Promise.resolve();
 
   constructor(options: OarNativeStatusServiceOptions) {
     this.#options = options;
@@ -917,6 +1179,97 @@ export class OarNativeStatusService implements RuntimeNativeStatusService {
     this.#timeoutMs = options.timeoutMs ?? DEFAULT_STATUS_TIMEOUT_MS;
     this.#cacheTtlMs = options.cacheTtlMs ?? DEFAULT_STATUS_CACHE_TTL_MS;
     this.#now = options.now ?? (() => new Date().toISOString());
+    this.#cacheFilePath = path.join(path.resolve(options.dataRoot), NATIVE_STATUS_CACHE_FILENAME);
+    this.#persistCache =
+      options.persistCache ?? this.#adapter instanceof DefaultOarRuntimeAdapter;
+  }
+
+  get dataRoot(): string {
+    return this.#options.dataRoot;
+  }
+
+  #timeoutForKind(kind: OarRuntimeKind): number {
+    if (this.#options.timeoutMs === undefined && kind === 'antigravity') {
+      return Math.max(this.#timeoutMs, DEFAULT_ANTIGRAVITY_STATUS_TIMEOUT_MS);
+    }
+    return this.#timeoutMs;
+  }
+
+  #ensureDiskCacheLoaded(): Promise<void> {
+    if (!this.#persistCache) return Promise.resolve();
+    if (this.#diskLoadPromise !== undefined) return this.#diskLoadPromise;
+    this.#diskLoadPromise = (async () => {
+      const raw = await readBoundedUtf8FileNoSymlink(
+        this.#cacheFilePath,
+        MAX_NATIVE_STATUS_CACHE_BYTES
+      );
+      if (raw === undefined) return;
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(raw);
+      } catch {
+        return;
+      }
+      if (
+        !isPlainRecord(parsed) ||
+        parsed.version !== NATIVE_STATUS_CACHE_VERSION ||
+        !Array.isArray(parsed.entries)
+      ) {
+        return;
+      }
+      for (const entry of parsed.entries) {
+        if (!isPlainRecord(entry) || typeof entry.runtimeId !== 'string') continue;
+        // Never overwrite a snapshot refreshed or invalidated while disk load was running.
+        if (this.#snapshots.has(entry.runtimeId) || (this.#generations.get(entry.runtimeId) ?? 0) > 0) {
+          continue;
+        }
+        const snapshot = parsePersistedSnapshot(entry, 0);
+        if (snapshot !== undefined) {
+          this.#snapshots.set(snapshot.runtimeId, snapshot);
+        }
+      }
+    })();
+    return this.#diskLoadPromise;
+  }
+
+  #persistDiskCache(): Promise<void> {
+    if (!this.#persistCache) return Promise.resolve();
+    const run = async (): Promise<void> => {
+      const dir = path.dirname(this.#cacheFilePath);
+      const payload = JSON.stringify({
+        version: NATIVE_STATUS_CACHE_VERSION,
+        entries: [...this.#snapshots.values()].map(toPersistedSnapshot)
+      });
+      let tmpPath: string | undefined;
+      try {
+        if (!verifyNoSymlinkPathChain(dir, 'directory').ok) {
+          if (await isSymlinkFile(dir)) return;
+          await fs.mkdir(dir, { recursive: true, mode: 0o700 });
+          if (!verifyNoSymlinkPathChain(dir, 'directory').ok) return;
+        }
+        if (await isSymlinkFile(this.#cacheFilePath)) return;
+        tmpPath = path.join(
+          dir,
+          `.${NATIVE_STATUS_CACHE_FILENAME}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`
+        );
+        await fs.writeFile(tmpPath, payload, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+        await fs.chmod(tmpPath, 0o600);
+        if (await isSymlinkFile(this.#cacheFilePath)) {
+          await fs.rm(tmpPath, { force: true }).catch(() => undefined);
+          tmpPath = undefined;
+          return;
+        }
+        await fs.rename(tmpPath, this.#cacheFilePath);
+        tmpPath = undefined;
+        await fs.chmod(this.#cacheFilePath, 0o600).catch(() => undefined);
+      } catch {
+        if (tmpPath !== undefined) {
+          await fs.rm(tmpPath, { force: true }).catch(() => undefined);
+        }
+      }
+    };
+    this.#persistChain = this.#persistChain.then(run, run);
+    return this.#persistChain;
   }
 
   async planLogin(request: RuntimeNativeStatusRequest): Promise<RuntimeNativeLoginPlan> {
@@ -1080,19 +1433,23 @@ export class OarNativeStatusService implements RuntimeNativeStatusService {
       };
     }
 
+    await this.#ensureDiskCacheLoaded();
+
     const envInfo = resolveOarRuntimeEnvironment(kind, this.#options);
-    const fingerprint = buildStatusFingerprint(installation, envInfo);
+    const fingerprintHash = hashStatusFingerprint(buildStatusFingerprint(installation, envInfo));
 
     let probeGeneration = this.#generations.get(installation.runtimeId) ?? 0;
     if (request.refresh === true) {
       probeGeneration += 1;
       this.#generations.set(installation.runtimeId, probeGeneration);
-      this.#snapshots.delete(installation.runtimeId);
+      if (this.#snapshots.delete(installation.runtimeId)) {
+        await this.#persistDiskCache();
+      }
     } else {
       const cached = this.#snapshots.get(installation.runtimeId);
       if (
         cached !== undefined &&
-        cached.fingerprint === fingerprint &&
+        cached.fingerprintHash === fingerprintHash &&
         cached.generation === probeGeneration
       ) {
         const nowMs = parseIsoTimestampMs(this.#now());
@@ -1101,13 +1458,13 @@ export class OarNativeStatusService implements RuntimeNativeStatusService {
           if (projected.auth?.status === 'present') {
             return projected;
           }
-        } else {
-          this.#snapshots.delete(installation.runtimeId);
+        } else if (this.#snapshots.delete(installation.runtimeId)) {
+          await this.#persistDiskCache();
         }
       }
     }
 
-    const inFlightKey = `${installation.runtimeId}\0${fingerprint}\0${probeGeneration}`;
+    const inFlightKey = `${installation.runtimeId}\0${fingerprintHash}\0${probeGeneration}`;
     let probePromise = this.#inFlight.get(inFlightKey);
     if (probePromise === undefined) {
       const trackedPromise = this.#runStatusProbe({
@@ -1115,7 +1472,7 @@ export class OarNativeStatusService implements RuntimeNativeStatusService {
         kind,
         catalog,
         envInfo,
-        fingerprint,
+        fingerprintHash,
         probeGeneration
       }).finally(() => {
         if (this.#inFlight.get(inFlightKey) === trackedPromise) {
@@ -1138,13 +1495,19 @@ export class OarNativeStatusService implements RuntimeNativeStatusService {
     readonly kind: OarRuntimeKind;
     readonly catalog: OarRuntimeCatalogEntry;
     readonly envInfo: ResolvedOarRuntimeEnvironment;
-    readonly fingerprint: string;
+    readonly fingerprintHash: string;
     readonly probeGeneration: number;
   }): Promise<ProbeOutcome> {
-    const { installation, kind, catalog, envInfo, fingerprint, probeGeneration } = input;
+    const { installation, kind, catalog, envInfo, fingerprintHash, probeGeneration } = input;
     const envPrefix = storePrefixFor(envInfo);
     const preflight = await preflightStore(kind, envInfo);
     if (preflight.earlyReturn) {
+      if (
+        (this.#generations.get(installation.runtimeId) ?? 0) === probeGeneration &&
+        this.#snapshots.delete(installation.runtimeId)
+      ) {
+        await this.#persistDiskCache();
+      }
       return {
         kind: 'early_return',
         earlyResult: {
@@ -1180,16 +1543,17 @@ export class OarNativeStatusService implements RuntimeNativeStatusService {
         version: stripLeadingV(installation.version)
       };
 
+      const probeTimeoutMs = this.#timeoutForKind(kind);
       const [authResult, providersResult, modelsResult, usageResult] = await Promise.allSettled([
         this.#adapter.authStatus(kind, oarInstallation, {
           env: queryEnv,
-          timeoutMs: this.#timeoutMs
+          timeoutMs: probeTimeoutMs
         }),
         catalog.credentialScope === 'per_provider'
           ? this.#adapter.providers(kind, oarInstallation, {
               env: queryEnv,
               resolve: false,
-              timeoutMs: this.#timeoutMs,
+              timeoutMs: probeTimeoutMs,
               ...(kind === 'pi' && envInfo.storeDirectory !== undefined
                 ? { piAgentDirectory: envInfo.storeDirectory }
                 : {})
@@ -1198,11 +1562,11 @@ export class OarNativeStatusService implements RuntimeNativeStatusService {
         this.#adapter.listModels(kind, oarInstallation, {
           cwd: scratchCwd,
           env: queryEnv,
-          timeoutMs: this.#timeoutMs
+          timeoutMs: probeTimeoutMs
         }),
         this.#adapter.accountUsage(kind, oarInstallation, {
           env: envInfo.accountUsageEnv ?? queryEnv,
-          timeoutMs: this.#timeoutMs
+          timeoutMs: probeTimeoutMs
         })
       ]);
 
@@ -1239,6 +1603,10 @@ export class OarNativeStatusService implements RuntimeNativeStatusService {
       }
 
       const checkedAt = this.#now();
+      const authSummary = summarizeAuthStatus(authStatus);
+      const providerSummaries = summarizeProviders(providers);
+      const listModelsSummary = summarizeListModels(listModels);
+      const rawAccountUsageSummary = summarizeRawAccountUsage(rawAccountUsage);
       const snapshot: CachedStatusSnapshot = {
         runtimeId: installation.runtimeId,
         kind,
@@ -1247,16 +1615,16 @@ export class OarNativeStatusService implements RuntimeNativeStatusService {
         executableVersion: installation.version,
         checkedAt,
         cachedAtMs: parseIsoTimestampMs(checkedAt),
-        fingerprint,
+        fingerprintHash,
         generation: probeGeneration,
         ...(envPrefix === undefined ? {} : { envPrefix }),
         nativeStore: preflight.state,
         models,
-        ...(authStatus === undefined ? {} : { authStatus }),
-        ...(providers === undefined ? {} : { providers }),
+        ...(authSummary === undefined ? {} : { authStatus: authSummary }),
+        ...(providerSummaries === undefined ? {} : { providers: providerSummaries }),
         providersFailed: providersResult.status === 'rejected',
-        ...(listModels === undefined ? {} : { listModels }),
-        ...(rawAccountUsage === undefined ? {} : { rawAccountUsage }),
+        ...(listModelsSummary === undefined ? {} : { listModels: listModelsSummary }),
+        ...(rawAccountUsageSummary === undefined ? {} : { rawAccountUsage: rawAccountUsageSummary }),
         ...(accountUsage === undefined ? {} : { accountUsage })
       };
 
@@ -1268,8 +1636,13 @@ export class OarNativeStatusService implements RuntimeNativeStatusService {
         (catalog.credentialScope !== 'per_provider' || providersResult.status === 'fulfilled') &&
         defaultProjection.auth?.status === 'present';
       const currentGen = this.#generations.get(installation.runtimeId) ?? 0;
-      if (healthyForCache && currentGen === probeGeneration) {
-        this.#snapshots.set(installation.runtimeId, snapshot);
+      if (currentGen === probeGeneration) {
+        if (healthyForCache) {
+          this.#snapshots.set(installation.runtimeId, snapshot);
+          await this.#persistDiskCache();
+        } else if (this.#snapshots.delete(installation.runtimeId)) {
+          await this.#persistDiskCache();
+        }
       }
 
       return { kind: 'snapshot', snapshot };

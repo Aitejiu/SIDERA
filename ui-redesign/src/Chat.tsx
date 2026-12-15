@@ -20,6 +20,32 @@ export function Todo({
   return <div className="todos">{t.items.map((x, i) => <div className={'line ' + (x.status === 'completed' ? 'done' : '')} key={i}>{x.status === 'completed' ? <CheckCircle2 /> : <Circle />}{x.content}</div>)}</div>;
 }
 
+const DIR_GIT_PREFIX='astra:dir-git:'
+const ACTIVE_RUN_STATUSES=['preparing','running','accepted','dispatching','waiting','waiting_approval']
+function readDirGit(directory?:string){
+ if(!directory)return undefined
+ try{
+  const raw=sessionStorage.getItem(DIR_GIT_PREFIX+directory)
+  if(!raw)return undefined
+  const parsed=JSON.parse(raw)
+  if(!parsed||typeof parsed!=='object')return undefined
+  if(!parsed.branch&&!parsed.repoRoot)return undefined
+  return {branch:parsed.branch,repoRoot:parsed.repoRoot,isWorktree:Boolean(parsed.isWorktree)}
+ }catch{return undefined}
+}
+export function syncDirGit(directory?:string,workEntry?:any){
+ if(!directory||workEntry===undefined)return
+ const key=DIR_GIT_PREFIX+directory
+ try{
+  const git=workEntry?.git
+  if(git&&(git.repoRoot||git.branch)){
+   const payload=JSON.stringify({branch:git.branch,repoRoot:git.repoRoot,isWorktree:Boolean(git.isWorktree)})
+   if(sessionStorage.getItem(key)!==payload)sessionStorage.setItem(key,payload)
+  }else if(workEntry&&!git){
+   if(sessionStorage.getItem(key)!==null)sessionStorage.removeItem(key)
+  }
+ }catch{}
+}
 // The checkout may change or disappear before the user opens the archive.
 function branchKey(c){return 'astra:archived-branch:'+c.chatId}
 function rememberBranch(app,c,archived){
@@ -30,9 +56,17 @@ function rememberBranch(app,c,archived){
  }))
 }
 // A label never changes the physical directory used for execution.
-function topics(app,c){
- const saved=c?.status==='archived'&&localStorage.getItem(branchKey(c))
- const git=saved?JSON.parse(saved):app.work[c?.chatId]?.git, path=git?.repoRoot||c?.directory||''
+export function topics(app,c){
+ let savedGit:any
+ if(c?.status==='archived'){
+  try{
+   const saved=localStorage.getItem(branchKey(c))
+   if(saved)savedGit=JSON.parse(saved)
+  }catch{}
+ }
+ const liveWork=c?.chatId?app?.work?.[c.chatId]:undefined
+ const git=savedGit??liveWork?.git??(liveWork===undefined?readDirGit(c?.directory):undefined)
+ const path=git?.repoRoot||c?.directory||''
  return {main:c?.topic||base(path)||'日常对话',sub:c?.subtopic||git?.branch||'',branch:git?.branch,path,linked:git?.isWorktree}
 }
 function Edit({value,save,cancel}:any){
@@ -50,7 +84,7 @@ function AssignTopic({c}:any){
 async function rename(app,c,title){
  if(title!==c.title){await api('chats/'+c.chatId,{expectedRevision:c.revision,title},'PATCH');await app.refresh()}
 }
-function actions(app,c,start,extra:any[]=[]){
+export function actions(app,c,start,extra:any[]=[]){
  const path='chats/'+c.chatId,arch=c.status==='archived'
  const move=async suffix=>{if(!await askConfirm(!suffix?{
    title:'永久删除「'+c.title+'」？',description:'此操作将彻底清除该对话记录且无法恢复（不会删除磁盘上的本地项目文件）。',action:'永久删除',tone:'danger'
@@ -69,7 +103,7 @@ function actions(app,c,start,extra:any[]=[]){
  c.directory&&[ExternalLink,'在外部应用打开',()=>app.pop(<ExternalApps chat={c}/>)],
  [Copy,'复制会话 ID',()=>copyText(c.chatId)],
  ...extra,
- (app.running===c.chatId||c.runState==='running')&&[Square,'停止运行',()=>api(path+'/stop',{operationId:crypto.randomUUID()})],
+ (app.running===c.chatId||ACTIVE_RUN_STATUSES.includes(c.runState))&&[Square,'停止运行',async()=>{await api(path+'/stop',{operationId:crypto.randomUUID()});await app.refresh()}],
  [Archive,'归档',()=>move('/archive'),'divider']]
 }
 async function moveBranch(app,rows,restore){
@@ -195,6 +229,9 @@ function Side(){
 export function Chat(){
  const app=useApp(),{current:c,sidebar,mobile,seed}=app,[running,R]=useState('')
  const {data:summaries=[]}=useGet('task-space/summaries',app.pulse)
+ useEffect(()=>{
+  for(const chat of app.chats||[])syncDirGit(chat.directory,app.work?.[chat.chatId])
+ },[app.chats,app.work])
  async function tag([chat],patch){
    await api('chats/'+chat.chatId,{expectedRevision:chat.revision,topic:patch.main||null,subtopic:patch.sub||null},'PATCH')
    await app.refresh()
@@ -296,8 +333,8 @@ function Conversation() {
         cursor=record.sequence
         pending.push(record)
         schedule()
-        if(record.kind.startsWith('input.')||record.kind==='terminal')run(sync)
-        if(record.kind==='terminal')run(refresh)
+        if(record.kind.startsWith('input.')||record.kind==='terminal'||record.kind==='queue.paused'||record.kind==='queue.resumed')run(sync)
+        if(record.kind==='terminal'||record.kind==='input.rejected'||record.kind==='input.unknown'||record.kind==='queue.paused'||record.kind==='queue.resumed')run(refresh)
       }
     })
     return ()=>{
@@ -327,7 +364,7 @@ function Conversation() {
       initial.current=false
     }else if(!bottom)jump()
   },[data])
-  useEffect(()=>{app.R(data.inputs.some(x=>['running','accepted','dispatching'].includes(x.status))?k:'')},[data.inputs])
+  useEffect(()=>{app.R(data.inputs.some(x=>ACTIVE_RUN_STATUSES.includes(x.status))?k:'')},[data.inputs])
   const [scope,setScope]=useState<string|null>(null)
   const trace=useCallback((id='')=>setScope(id),[])
   const download = () => {

@@ -771,10 +771,11 @@ export function registerChatRoutes(
   app.post('/api/chats/:chatId/stop', async (request, reply) => {
     const body = bodyObject(request.body);
     assertKeys(body, ['operationId']);
-    const receipt = await service.stop(
-      string((request.params as { chatId?: string }).chatId, 'chatId'),
-      { operationId: string(body.operationId, 'operationId') }
-    );
+    const chatId = string((request.params as { chatId?: string }).chatId, 'chatId');
+    const receipt = await service.stop(chatId, {
+      operationId: string(body.operationId, 'operationId')
+    });
+    uiEvents?.publish({ type: 'chats.changed', chatId, reason: 'interrupted' });
     reply.code(202);
     return { data: receipt };
   });
@@ -835,12 +836,14 @@ export function registerChatRoutes(
 
   app.post('/api/chats/:chatId/resume', async (request) => {
     const body = bodyObject(request.body);
-    assertKeys(body, []);
-    return {
-      data: await service.resumeQueue(
-        string((request.params as { chatId?: string }).chatId, 'chatId')
-      )
-    };
+    assertKeys(body, ['operationId']);
+    if (body.operationId !== undefined) {
+      uuid(body.operationId, 'operationId');
+    }
+    const chatId = string((request.params as { chatId?: string }).chatId, 'chatId');
+    const summary = await service.resumeQueue(chatId);
+    uiEvents?.publish({ type: 'chats.changed', chatId, reason: 'resumed' });
+    return { data: summary };
   });
 
   app.get('/api/chats/:chatId/settings', async (request) => {

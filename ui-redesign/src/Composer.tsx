@@ -3,10 +3,29 @@ import {ShareCard} from './task-space/Sharing'
 import {useShareDraft,compose,parseShare,stage,visibleText} from './task-space/shareText'
 import {useTerminal} from './workspace-terminal/WorkspaceTerminal'
 import { useState, useEffect, useRef } from 'react';
-import { ArrowUp, ArrowDown, AtSign, Terminal, Plus, Command, WandSparkles, SquarePen, Shrink, Paperclip, FolderOpen, ShieldCheck, ChevronDown, ListChecks, Square, X, Brain, FilePlus, Check, Pencil, CornerUpLeft, FileCode, Orbit, GitBranch, Layers, Bug, GitCompare, ListTodo } from 'lucide-react';
+import { ArrowUp, ArrowDown, AtSign, Terminal, Plus, Command, WandSparkles, SquarePen, Shrink, Paperclip, FolderOpen, ShieldCheck, ChevronDown, ListChecks, Square, X, Brain, FilePlus, Check, Pencil, CornerUpLeft, FileCode, Orbit, GitBranch, Layers, Bug, GitCompare, ListTodo, TriangleAlert, RotateCcw, Play } from 'lucide-react';
 import { SearchBox,api, id, run, by, active, base, matches, Icon, Pop, Options, Pick, Avatar, Field, useApp, useGet, modes, permissions } from './core';
 import { Todo } from './Chat';
 import { useTree } from './Drawer';
+const ACTIVE_STATUSES = ['preparing', 'running', 'accepted', 'dispatching', 'waiting', 'waiting_approval'];
+const STALL_THRESHOLD_MS = 20_000;
+
+function formatElapsed(ms: number): string {
+  const sec = Math.max(0, Math.floor(ms / 1000));
+  if (sec < 60) return sec + 's';
+  return Math.floor(sec / 60) + 'm ' + String(sec % 60).padStart(2, '0') + 's';
+}
+
+function parseTimestamp(value: unknown): number | undefined {
+  if (typeof value !== 'string' || !value) return undefined;
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) ? parsed : undefined;
+}
+
+function recordOrder(record: any, index: number): number {
+  return typeof record?.sequence === 'number' && Number.isFinite(record.sequence) ? record.sequence : index;
+}
+
 export function Composer({
   data,
   draft,
@@ -46,6 +65,8 @@ export function Composer({
     [expanded, E] = useState(false),
     [file, F] = useState<File>(),
     [busy, wait] = useState(false),
+    [recovering, setRecovering] = useState(false),
+    [now, setNow] = useState(() => Date.now()),
     field = useRef<HTMLTextAreaElement>(null),
     upload = useRef<HTMLInputElement>(null);
   const k = c?.chatId,
@@ -55,7 +76,139 @@ export function Composer({
   const card=useShareDraft(k)
   useEffect(()=>{if(card)field.current?.focus()},[card])
   const queue = data.inputs.filter(x => ['queued', 'pending', 'submitted'].includes(x.status)),
-    running = data.inputs.some(x => ['running', 'accepted', 'dispatching', 'waiting_approval'].includes(x.status));
+    activeInput = data.inputs.findLast(x => ACTIVE_STATUSES.includes(x.status)),
+    running = !!activeInput;
+  useEffect(() => {
+    if (!running) return;
+    setNow(Date.now());
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [running, activeInput?.inputId]);
+  const startedAtMs = running
+    ? (parseTimestamp(activeInput?.updatedAt) ?? parseTimestamp(activeInput?.createdAt) ?? now)
+    : now;
+  const lastRecord = running
+    ? data.records.findLast((rec) => {
+        if (!rec) return false;
+        if (activeInput?.executionId) return rec.executionId === activeInput.executionId;
+        return rec.data?.inputId === activeInput?.inputId && rec.kind !== 'input.submitted';
+      })
+    : undefined;
+  const lastRecordMs = parseTimestamp(lastRecord?.createdAt);
+  const lastActivityMs =
+    running && lastRecordMs !== undefined && lastRecordMs > startedAtMs ? lastRecordMs : startedAtMs;
+  const elapsedMs = running ? Math.max(0, now - startedAtMs) : 0;
+  const idleMs = running ? Math.max(0, now - lastActivityMs) : 0;
+  const idleSec = Math.floor(idleMs / 1000);
+  const stalled = running && idleMs >= STALL_THRESHOLD_MS;
+  const phaseLabel =
+    activeInput?.status === 'preparing'
+      ? '正在启动运行环境…'
+      : activeInput?.status === 'waiting' || activeInput?.status === 'waiting_approval'
+        ? '等待响应…'
+        : '正在执行…';
+
+  const latestInput = data.inputs.length
+    ? [...data.inputs].sort((a, b) => (a.queueOrder ?? 0) - (b.queueOrder ?? 0)).at(-1)
+    : undefined;
+  const isPaused = !!c?.queuePaused;
+  const latestRejected = latestInput?.status === 'rejected';
+  let lastPausedIdx = -1;
+  let lastResumedIdx = -1;
+  let lastRejectedIdx = -1;
+  let lastRejectedRecord: any;
+  let matchingRejectedRecord: any;
+  data.records.forEach((rec, idx) => {
+    const order = recordOrder(rec, idx);
+    if (rec?.kind === 'queue.paused') lastPausedIdx = order;
+    else if (rec?.kind === 'queue.resumed') lastResumedIdx = order;
+    else if (rec?.kind === 'input.rejected') {
+      lastRejectedIdx = order;
+      lastRejectedRecord = rec;
+      if (latestInput && rec.data?.inputId === latestInput.inputId) matchingRejectedRecord = rec;
+    }
+  });
+  const recentRejection =
+    lastRejectedRecord !== undefined &&
+    lastRejectedIdx > lastPausedIdx &&
+    lastRejectedIdx > lastResumedIdx
+      ? lastRejectedRecord
+      : undefined;
+  const showRecovery = !!k && (isPaused || latestRejected);
+  const rejectionSource = latestRejected ? (matchingRejectedRecord ?? lastRejectedRecord) : recentRejection;
+  const rejectionReason = latestRejected
+    ? (rejectionSource?.data?.reasonCode || latestInput?.reasonCode || 'start_rejected')
+    : rejectionSource?.data?.reasonCode;
+  const rejectionDetail = latestRejected
+    ? (rejectionSource?.data?.errorMessage || latestInput?.errorMessage || '')
+    : (rejectionSource?.data?.errorMessage || '');
+  const wasStoppedBeforeDispatch = rejectionReason === 'interrupted_before_dispatch';
+  const recoveryTitle = latestRejected || recentRejection
+    ? wasStoppedBeforeDispatch
+      ? '执行已停止'
+      : '上一条消息未能启动'
+    : '对话已停止，排队消息已暂停';
+  const recoveryDetail =
+    latestRejected || recentRejection
+      ? rejectionDetail ||
+        (wasStoppedBeforeDispatch
+          ? (queue.length ? '队列已暂停，可随时恢复继续。' : '已在运行环境启动前停止。')
+          : '')
+      : queue.length > 0
+        ? `当前有 ${queue.length} 条排队消息等待继续。`
+        : '队列已暂停，恢复后将继续处理后续消息。';
+  const canResume = isPaused;
+  const canRetry =
+    queue.length === 0 &&
+    latestInput?.kind === 'message' &&
+    (latestInput.status === 'rejected' || latestInput.status === 'failed') &&
+    typeof latestInput.text === 'string' &&
+    latestInput.text.trim() !== '';
+
+  const stopRun = () =>
+    run(async () => {
+      if (!k || recovering) return;
+      setRecovering(true);
+      try {
+        await api(p + '/stop', { operationId: id() });
+        await refresh();
+        reload();
+      } finally {
+        setRecovering(false);
+      }
+    });
+  const resumeQueue = () =>
+    run(async () => {
+      if (!k || recovering) return;
+      setRecovering(true);
+      try {
+        await api(p + '/resume', { operationId: id() });
+        await refresh();
+        reload();
+      } finally {
+        setRecovering(false);
+      }
+    });
+  const retryLast = () =>
+    run(async () => {
+      if (!k || recovering || !canRetry || !latestInput) return;
+      setRecovering(true);
+      try {
+        if (c?.queuePaused) {
+          await api(p + '/resume', { operationId: id() });
+        }
+        await api(p + '/inputs', {
+          inputId: id(),
+          kind: 'message',
+          text: latestInput.text
+        });
+        await refresh();
+        reload();
+        jump();
+      } finally {
+        setRecovering(false);
+      }
+    });
   const skills = res.filter(x => x.kind === 'skill' && by(role?.resources || [], 'resourceId', x.resourceId));
   const props = name => ({
     open: panel === name,
@@ -190,6 +343,8 @@ export function Composer({
  {k&&<div className="jumpSpace">{bottom&&!panel&&<button onClick={jump}><ArrowDown/>最新消息</button>}</div>}
  <div className={'compose '+(shell?'shellMode':'')}>
  {t&&<div className="dock"><button aria-expanded={expanded} onClick={()=>E(!expanded)}><ListChecks/><b>{t.completed}/{t.total}</b><progress value={t.completed} max={t.total}/><span className="cut grow">{t.activeText||'待办事项'}</span><ChevronDown/></button>{expanded&&<Todo todo={t}/>}</div>}
+ {k&&running&&<div className={'runBanner line wrap'+(stalled?' stalled':'')} role="status" aria-live="polite"><span className={stalled?'paused':'pulse'} aria-hidden="true"/><span className="grow cut">{stalled?`已等待 ${idleSec}s 无新响应，可能连接缓慢或卡住`:phaseLabel}</span><small className="elapsed">{formatElapsed(elapsedMs)}</small>{stalled&&<button type="button" className="bannerBtn stopNow" disabled={recovering} onClick={stopRun}><Square/>立即停止</button>}</div>}
+ {showRecovery&&<div className="recoveryBar" role="alert"><div className="recoveryHead line"><TriangleAlert aria-hidden="true"/><div className="grow recoveryCopy"><div className="line wrap"><b>{recoveryTitle}</b>{rejectionReason&&!wasStoppedBeforeDispatch&&<code>{rejectionReason}</code>}</div>{recoveryDetail&&<p>{recoveryDetail}</p>}</div><div className="recoveryActions line">{canResume&&<button type="button" className="bannerBtn primaryAction" disabled={recovering} onClick={resumeQueue}><Play/>恢复队列继续</button>}{canRetry&&<button type="button" className="bannerBtn" disabled={recovering} onClick={retryLast}><RotateCcw/>重试上一条</button>}</div></div></div>}
  {queue.length>0&&<div className="queue scroll">{queue.map(x=><Queue key={x.inputId} {...{x,p,reload}} current={data.inputs.find(v=>['running','accepted','dispatching'].includes(v.status))}/>)}</div>}
 
  {panel==='ref'&&<div className="suggest scroll fileSuggest">
@@ -279,12 +434,7 @@ export function Composer({
  <progress value={usage.contextTokens} max={usage.contextWindow}/>
  <small>{usage.contextTokens.toLocaleString('en-US')} / {usage.contextWindow.toLocaleString('en-US')} tokens</small>
  <button onClick={() => {close();insert('/compact ')}}><Shrink/>压缩上下文 <kbd>/compact</kbd></button></div>}</Pop>}
- {running && <Icon label="停止执行" i={Square} doIt={() => run(async () => {
-          await api(p + '/stop', {
-            operationId: id()
-          });
-          reload();
-        })} />}
+ {running && <Icon label="停止执行" i={Square} disabled={recovering} doIt={stopRun} />}
  <Icon i={ArrowUp} className="primary send" label={running ? '排队发送' : '发送'} disabled={busy || (!draft.trim()&&!quotes.length&&!card) || !rid || (shell&&(attach.length>0||quotes.length>0))} doIt={() => run(send)} /></div></div>
  </div>
  {!k&&<div className="ideas">{[[Layers,'梳理项目架构'],[GitCompare,'审查近期改动'],[Bug,'定位测试失败'],[ListTodo,'制定实施计划']].map(([I,s]:any)=><button key={s} onClick={()=>insert(s)}><I/>{s}</button>)}</div>}

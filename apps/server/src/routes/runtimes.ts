@@ -1,8 +1,11 @@
+import path from 'node:path';
+
 import type { FastifyInstance } from 'fastify';
 
 import type { CatalogModule } from '@sidera/catalog';
 
 import type { LoginHostLauncher } from '../login-host.js';
+import { RuntimeStatusCache } from '../runtime-status-cache.js';
 import { createHostRuntimeUpdater, type RuntimeUpdater } from '../runtime-updater.js';
 import type {
   RuntimeAnalyticsDays,
@@ -11,6 +14,7 @@ import type {
 } from '../runtime-usage-analytics/index.js';
 
 import {
+  OarNativeStatusService,
   RuntimeModuleError,
   isOarRuntimeKind,
   listRuntimeBrandIcons,
@@ -321,6 +325,29 @@ export interface RegisterRuntimeRoutesOptions {
   readonly onRuntimesMutated?: (targets: readonly RuntimeInstallation[]) => void;
   readonly runtimeUpdater?: RuntimeUpdater;
   readonly runtimeUsageAnalytics?: RuntimeUsageAnalytics;
+  readonly dataDir?: string;
+  readonly cacheFilePath?: string;
+  readonly statusStaleAfterMs?: number;
+  readonly statusRefreshIntervalMs?: number;
+  readonly statusWarmupDelayMs?: number;
+  readonly enableBackgroundRefresh?: boolean;
+  readonly onStatusUpdated?: (status: RuntimeNativeStatus) => void;
+  readonly now?: () => number;
+}
+
+function resolveStatusCacheFilePath(
+  runtime: RuntimeModule,
+  options?: RegisterRuntimeRoutesOptions
+): string | undefined {
+  if (options?.cacheFilePath !== undefined) return options.cacheFilePath;
+  if (options?.dataDir !== undefined) {
+    return path.join(options.dataDir, 'runtime-auth-status-cache.json');
+  }
+  const nativeStatus = runtime.nativeStatus;
+  if (!(nativeStatus instanceof OarNativeStatusService)) return undefined;
+  const dataRoot = nativeStatus.dataRoot;
+  const baseDir = path.basename(dataRoot) === 'runtime' ? path.dirname(dataRoot) : dataRoot;
+  return path.join(baseDir, 'runtime-auth-status-cache.json');
 }
 
 export function registerRuntimeRoutes(
@@ -330,6 +357,44 @@ export function registerRuntimeRoutes(
   catalog?: CatalogModule,
   options?: RegisterRuntimeRoutesOptions
 ): void {
+  const statusCacheFilePath = resolveStatusCacheFilePath(runtime, options);
+  const statusCache = new RuntimeStatusCache({
+    ...(statusCacheFilePath === undefined ? {} : { filePath: statusCacheFilePath }),
+    ...(options?.statusStaleAfterMs === undefined ? {} : { staleAfterMs: options.statusStaleAfterMs }),
+    ...(options?.now === undefined ? {} : { now: options.now }),
+    ...(options?.onStatusUpdated === undefined ? {} : { onUpdated: options.onStatusUpdated })
+  });
+  app.addHook('preClose', async () => {
+    statusCache.beginClose();
+  });
+  app.addHook('onClose', async () => {
+    await statusCache.close();
+  });
+  const enableBackgroundRefresh =
+    options?.enableBackgroundRefresh ??
+    (process.env.VITEST !== 'true' && process.env.NODE_ENV !== 'test');
+  if (
+    enableBackgroundRefresh &&
+    runtime.availability?.installations === 'available' &&
+    runtime.availability?.nativeStatus === 'available' &&
+    typeof runtime.nativeStatus?.inspect === 'function'
+  ) {
+    statusCache.startBackgroundRefresh({
+      ...(options?.statusWarmupDelayMs === undefined
+        ? {}
+        : { warmupDelayMs: options.statusWarmupDelayMs }),
+      ...(options?.statusRefreshIntervalMs === undefined
+        ? {}
+        : { intervalMs: options.statusRefreshIntervalMs }),
+      listTargets: () => runtime.installations.list(),
+      fetcher: (runtimeId, refresh) =>
+        runtime.nativeStatus.inspect({
+          runtimeId,
+          ...(refresh ? { refresh: true } : {})
+        })
+    });
+  }
+
   const runtimeUpdater =
     options?.runtimeUpdater ??
     createHostRuntimeUpdater({
@@ -368,6 +433,9 @@ export function registerRuntimeRoutes(
       );
     }
     const result = await runtime.installations.syncDiscovered();
+    for (const item of result.installations) {
+      statusCache.invalidate(item.runtimeId);
+    }
     const preferences = await runtime.installations.getPreferences();
     options?.onRuntimesMutated?.(result.installations);
     return {
@@ -484,6 +552,7 @@ export function registerRuntimeRoutes(
     }
     const body = parseUpdateApplyBody(request.body);
     const result = await runtimeUpdater.applyUpdate(runtimeId, body);
+    statusCache.invalidate(runtimeId);
     let allInstallations: readonly RuntimeInstallation[];
     try {
       allInstallations = await runtime.installations.list();
@@ -601,12 +670,13 @@ export function registerRuntimeRoutes(
       executablePath: body.executablePath,
       ...(body.kind === undefined ? {} : { kind: String(body.kind) })
     });
+    statusCache.invalidate(installation.runtimeId);
     options?.onRuntimesMutated?.([installation]);
     reply.code(201);
     return { data: installation };
   });
 
-  app.get('/api/runtimes/:runtimeId/auth-status', async (request) => {
+  app.get('/api/runtimes/:runtimeId/auth-status', async (request, reply) => {
     const runtimeId = (request.params as { runtimeId?: string }).runtimeId;
     if (typeof runtimeId !== 'string' || runtimeId === '') {
       throw new RuntimeModuleError('runtime_unavailable', 'A runtime id is required.', 'invalid_request');
@@ -621,16 +691,34 @@ export function registerRuntimeRoutes(
       throw new RuntimeModuleError('runtime_unavailable', "'providerId' must be a string.", 'invalid_request');
     }
     const refresh = parseRefreshQuery(queryRecord.refresh);
-    const status = await runtime.nativeStatus.inspect({
-      runtimeId,
-      ...(typeof rawProvider === 'string' && rawProvider.trim() !== ''
-        ? { providerId: rawProvider.trim() }
-        : {}),
-      ...(refresh ? { refresh: true } : {})
-    });
     const providerId = typeof rawProvider === 'string' && rawProvider.trim() !== ''
       ? rawProvider.trim()
       : undefined;
+    let installation: RuntimeInstallation | undefined;
+    if (runtime.availability?.installations === 'available') {
+      try {
+        installation = await runtime.installations.describe(runtimeId);
+      } catch {
+        installation = undefined;
+      }
+    }
+    const { status, cacheState } = await statusCache.get(
+      {
+        runtimeId,
+        ...(installation === undefined
+          ? {}
+          : { executablePath: installation.executablePath, version: installation.version }),
+        ...(providerId === undefined ? {} : { providerId }),
+        ...(refresh ? { refresh: true } : {})
+      },
+      (forceRefresh) =>
+        runtime.nativeStatus.inspect({
+          runtimeId,
+          ...(providerId === undefined ? {} : { providerId }),
+          ...(forceRefresh ? { refresh: true } : {})
+        })
+    );
+    reply.header('x-sidera-status-cache', cacheState);
     let planAvailable = false;
     let planReason: string | undefined;
     if (loginEligible(status)) {
@@ -767,6 +855,9 @@ export function registerRuntimeRoutes(
       };
     }
     const opened = await loginHost.open(plan);
+    if (opened.status === 'opened') {
+      statusCache.invalidate(runtimeId);
+    }
     return {
       data: {
         ...opened,

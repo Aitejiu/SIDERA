@@ -47,6 +47,7 @@ import { normalizeOarModelIdentity } from './native-status-service.js';
 const UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const DEFAULT_INSPECTION_TIMEOUT_MS = 15_000;
+const DEFAULT_ANTIGRAVITY_INSPECTION_TIMEOUT_MS = 30_000;
 
 const PROVIDER_ENV_ALIASES: Readonly<Record<string, readonly string[]>> = {
   google: ['google', 'gemini'],
@@ -464,10 +465,14 @@ export class OarModelInspectionService implements RuntimeModelInspectionService 
         };
       }
 
+      const timeoutMs =
+        this.#options.timeoutMs === undefined && kind === 'antigravity'
+          ? Math.max(this.#timeoutMs, DEFAULT_ANTIGRAVITY_INSPECTION_TIMEOUT_MS)
+          : this.#timeoutMs;
       result = await this.#adapter.listModels(kind, oarInstallation, {
         cwd: listCwd,
         env: queryEnv,
-        timeoutMs: this.#timeoutMs
+        timeoutMs
       });
     } catch {
       return {

@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { execFile, spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import {
@@ -9,9 +10,11 @@ import {
   unlinkSync,
   writeFileSync
 } from 'node:fs';
+import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 
 import type {
@@ -95,6 +98,94 @@ export type CodexBuilderRoutingReader = (
   query: CodexBuilderRoutingQuery
 ) => Promise<Readonly<Record<string, unknown>>>;
 
+export const DEFAULT_ANTIGRAVITY_OPEN_TIMEOUT_MS = 60_000;
+
+const sessionOpenSignalStorage = new AsyncLocalStorage<AbortSignal>();
+
+/**
+ * Runs `fn` with an ambient abort signal observed by `DefaultOarRuntimeAdapter.openSession`
+ * so pre-dispatch interrupts propagate through layers without a `signal` parameter.
+ */
+export function runWithSessionOpenSignal<T>(signal: AbortSignal, fn: () => T): T {
+  return sessionOpenSignalStorage.run(signal, fn);
+}
+
+function combineOptionalSignals(
+  first: AbortSignal | undefined,
+  second: AbortSignal | undefined
+): AbortSignal | undefined {
+  if (first === undefined) return second;
+  if (second === undefined || first === second) return first;
+  return AbortSignal.any([first, second]);
+}
+
+function openAbortedError(signal: AbortSignal): RuntimeModuleError {
+  if (signal.reason === 'interrupted_before_dispatch') {
+    return new RuntimeModuleError(
+      'runtime_unavailable',
+      'Native session open was interrupted before dispatch.',
+      'interrupted_before_dispatch'
+    );
+  }
+  return new RuntimeModuleError(
+    'runtime_unavailable',
+    'Runtime closed while opening native session.',
+    'runtime_closed'
+  );
+}
+
+export function isAcpTimeoutError(error: unknown): boolean {
+  if (!(error instanceof Error) || error.name !== 'AcpError') return false;
+  return (error as Error & { readonly kind?: unknown }).kind === 'timeout';
+}
+
+function resolveAntigravitySessionModuleUrl(): string | undefined {
+  if (typeof import.meta.resolve === 'function') {
+    const entryUrl = import.meta.resolve('@botiverse/oar/runtimes/antigravity');
+    return pathToFileURL(path.join(path.dirname(fileURLToPath(entryUrl)), 'session.js')).href;
+  }
+  const req = createRequire(import.meta.url);
+  const assetPath = req.resolve('@botiverse/oar/assets/suggested-versions.json');
+  const pkgRoot = path.dirname(path.dirname(assetPath));
+  return pathToFileURL(path.join(pkgRoot, 'dist', 'runtimes', 'antigravity', 'session.js')).href;
+}
+
+/**
+ * Raises `@botiverse/oar`'s Antigravity ACP profile timeouts (`requestTimeoutMs`
+ * and `sessionStartTimeoutMs`, which default to 30s and frequently expire during
+ * cold `agy acp` `session/new` or `session/set_config_option`) to at least
+ * `minTimeoutMs`. Returns `true` when the profile was reached and ensured.
+ */
+export async function ensureAntigravityOpenTimeout(
+  minTimeoutMs: number = DEFAULT_ANTIGRAVITY_OPEN_TIMEOUT_MS
+): Promise<boolean> {
+  if (!Number.isFinite(minTimeoutMs) || minTimeoutMs <= 0) return false;
+  try {
+    const sessionUrl = resolveAntigravitySessionModuleUrl();
+    if (sessionUrl === undefined) return false;
+    const mod = (await import(/* @vite-ignore */ sessionUrl)) as {
+      readonly antigravityAcpProfile?: {
+        requestTimeoutMs?: number;
+        sessionStartTimeoutMs?: number;
+      };
+    };
+    const profile = mod.antigravityAcpProfile;
+    if (typeof profile !== 'object' || profile === null) return false;
+    const currentReq = typeof profile.requestTimeoutMs === 'number' ? profile.requestTimeoutMs : 0;
+    const currentStart =
+      typeof profile.sessionStartTimeoutMs === 'number' ? profile.sessionStartTimeoutMs : currentReq;
+    if (currentReq < minTimeoutMs) {
+      profile.requestTimeoutMs = minTimeoutMs;
+    }
+    if (currentStart < minTimeoutMs) {
+      profile.sessionStartTimeoutMs = minTimeoutMs;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export interface DefaultOarRuntimeAdapterOptions {
   readonly makeFifo?: MakeFifoFn;
   /** Optional test seam for observing/injecting Pi RPC subprocess spawning. */
@@ -103,6 +194,8 @@ export interface DefaultOarRuntimeAdapterOptions {
   readonly builderCodexHomeRoot?: string;
   /** Optional test seam for returning raw `config/read.result.config` objects before materializing controlled `CODEX_HOME`. */
   readonly readCodexBuilderConfig?: CodexBuilderRoutingReader;
+  /** Minimum cold-start timeout in ms for Antigravity ACP session open/configuration (default 60_000). */
+  readonly antigravityOpenTimeoutMs?: number;
 }
 
 export type OarModelInputModality = 'text' | 'image';
@@ -481,6 +574,8 @@ export class DefaultOarRuntimeAdapter implements OarRuntimeAdapter {
   readonly #spawnPiRpc: typeof spawn | undefined;
   readonly #builderCodexHomeRoot: string | undefined;
   readonly #readCodexBuilderConfig: CodexBuilderRoutingReader | undefined;
+  readonly #antigravityOpenTimeoutMs: number;
+  #antigravityTimeoutTuned: Promise<boolean> | undefined;
   readonly #pendingReleases = new Set<Promise<void>>();
   #releaseFailure: unknown = undefined;
 
@@ -489,6 +584,15 @@ export class DefaultOarRuntimeAdapter implements OarRuntimeAdapter {
     this.#spawnPiRpc = options.spawnPiRpc;
     this.#builderCodexHomeRoot = options.builderCodexHomeRoot;
     this.#readCodexBuilderConfig = options.readCodexBuilderConfig;
+    this.#antigravityOpenTimeoutMs =
+      options.antigravityOpenTimeoutMs ?? DEFAULT_ANTIGRAVITY_OPEN_TIMEOUT_MS;
+  }
+
+  #ensureAntigravityTimeout(): Promise<boolean> {
+    if (this.#antigravityTimeoutTuned === undefined) {
+      this.#antigravityTimeoutTuned = ensureAntigravityOpenTimeout(this.#antigravityOpenTimeoutMs);
+    }
+    return this.#antigravityTimeoutTuned;
   }
 
   #trackLateRelease(
@@ -550,8 +654,10 @@ export class DefaultOarRuntimeAdapter implements OarRuntimeAdapter {
         return (await import('@botiverse/oar/runtimes/codex')).codexRuntime;
       case 'claude':
         return (await import('@botiverse/oar/runtimes/claude')).claudeRuntime;
-      case 'antigravity':
+      case 'antigravity': {
+        await this.#ensureAntigravityTimeout();
         return (await import('@botiverse/oar/runtimes/antigravity')).antigravityRuntime;
+      }
       case 'kimi':
         return (await import('@botiverse/oar/runtimes/kimi')).kimiRuntime;
       case 'grok':
@@ -621,22 +727,16 @@ export class DefaultOarRuntimeAdapter implements OarRuntimeAdapter {
     options: SessionOptions,
     context?: OarSessionOpenContext
   ): Promise<Session> {
-    const signal = context?.signal;
+    const signal = combineOptionalSignals(context?.signal, sessionOpenSignalStorage.getStore());
     if (signal?.aborted) {
-      throw new RuntimeModuleError(
-        'runtime_unavailable',
-        'Runtime closed while opening native session.',
-        'runtime_closed'
-      );
+      throw openAbortedError(signal);
     }
     const command = installation.via === 'executable' ? installation.command : undefined;
     const runtime = await this.#loadRuntime(kind, command);
+    const antigravityTimeoutTuned =
+      kind === 'antigravity' ? await this.#ensureAntigravityTimeout() : true;
     if (signal?.aborted) {
-      throw new RuntimeModuleError(
-        'runtime_unavailable',
-        'Runtime closed while opening native session.',
-        'runtime_closed'
-      );
+      throw openAbortedError(signal);
     }
 
     // R2-02: For Claude/Qoder credential-bearing MCP configs, take over `--mcp-config`
@@ -695,11 +795,7 @@ export class DefaultOarRuntimeAdapter implements OarRuntimeAdapter {
       });
       if (signal?.aborted) {
         handoff.end();
-        throw new RuntimeModuleError(
-          'runtime_unavailable',
-          'Runtime closed while opening native session.',
-          'runtime_closed'
-        );
+        throw openAbortedError(signal);
       }
       const copy: Record<string, unknown> = { ...effectiveOptions };
       delete copy.mcpServers;
@@ -720,89 +816,94 @@ export class DefaultOarRuntimeAdapter implements OarRuntimeAdapter {
           : context?.codexSandboxMode
         : undefined;
 
-    // R2-01 / R3-02: OAR's Codex session adapter synchronously reads `process.env.OAR_CODEX_SANDBOX`
-    // before its first `await` to compute both CLI overrides and `thread/resume` RPC `sandbox`.
-    // Bracket only the synchronous invocation so host env is restored in the exact same tick.
-    let openPromise: Promise<Session>;
-    try {
-      if (effectiveCodexSandbox !== undefined) {
-        const hadSandbox = Object.prototype.hasOwnProperty.call(process.env, 'OAR_CODEX_SANDBOX');
-        const prevSandbox = process.env.OAR_CODEX_SANDBOX;
-        process.env.OAR_CODEX_SANDBOX = effectiveCodexSandbox;
-        try {
-          openPromise = runtime.session(installation, effectiveOptions, nativeContext);
-        } finally {
-          if (!hadSandbox || prevSandbox === undefined) {
-            delete process.env.OAR_CODEX_SANDBOX;
-          } else {
-            process.env.OAR_CODEX_SANDBOX = prevSandbox;
-          }
-        }
-      } else {
-        openPromise = runtime.session(installation, effectiveOptions, nativeContext);
-      }
-    } catch (error) {
-      handoff?.end();
-      throw redactErrorWithSecrets(error, sensitiveValues);
-    }
-
-    if (!signal) {
+    const openOnce = async (): Promise<Session> => {
+      // R2-01 / R3-02: OAR's Codex session adapter synchronously reads `process.env.OAR_CODEX_SANDBOX`
+      // before its first `await` to compute both CLI overrides and `thread/resume` RPC `sandbox`.
+      // Bracket only the synchronous invocation so host env is restored in the exact same tick.
+      let openPromise: Promise<Session>;
       try {
-        const session = await openPromise;
-        return wrapSessionWithFifoAndRedaction(session, handoff, sensitiveValues);
+        if (effectiveCodexSandbox !== undefined) {
+          const hadSandbox = Object.prototype.hasOwnProperty.call(process.env, 'OAR_CODEX_SANDBOX');
+          const prevSandbox = process.env.OAR_CODEX_SANDBOX;
+          process.env.OAR_CODEX_SANDBOX = effectiveCodexSandbox;
+          try {
+            openPromise = runtime.session(installation, effectiveOptions, nativeContext);
+          } finally {
+            if (!hadSandbox || prevSandbox === undefined) {
+              delete process.env.OAR_CODEX_SANDBOX;
+            } else {
+              process.env.OAR_CODEX_SANDBOX = prevSandbox;
+            }
+          }
+        } else {
+          openPromise = runtime.session(installation, effectiveOptions, nativeContext);
+        }
       } catch (error) {
         handoff?.end();
         throw redactErrorWithSecrets(error, sensitiveValues);
       }
-    }
 
-    return new Promise<Session>((resolve, reject) => {
-      let settled = false;
-      const onAbort = () => {
-        if (settled) return;
-        settled = true;
-        this.#trackLateRelease(openPromise, handoff);
-        reject(
-          new RuntimeModuleError(
-            'runtime_unavailable',
-            'Runtime closed while opening native session.',
-            'runtime_closed'
-          )
-        );
-      };
-      if (signal.aborted) {
-        onAbort();
-        return;
-      }
-      signal.addEventListener('abort', onAbort, { once: true });
-      openPromise.then(
-        (session) => {
-          signal.removeEventListener('abort', onAbort);
-          if (settled) return;
-          if (signal.aborted) {
-            settled = true;
-            this.#trackLateRelease(Promise.resolve(session), handoff);
-            reject(
-              new RuntimeModuleError(
-                'runtime_unavailable',
-                'Runtime closed while opening native session.',
-                'runtime_closed'
-              )
-            );
-            return;
-          }
-          settled = true;
-          resolve(wrapSessionWithFifoAndRedaction(session, handoff, sensitiveValues));
-        },
-        (error: unknown) => {
-          signal.removeEventListener('abort', onAbort);
-          if (settled) return;
-          settled = true;
+      if (!signal) {
+        try {
+          const session = await openPromise;
+          return wrapSessionWithFifoAndRedaction(session, handoff, sensitiveValues);
+        } catch (error) {
           handoff?.end();
-          reject(redactErrorWithSecrets(error, sensitiveValues));
+          throw redactErrorWithSecrets(error, sensitiveValues);
         }
-      );
-    });
+      }
+
+      return new Promise<Session>((resolve, reject) => {
+        let settled = false;
+        const onAbort = () => {
+          if (settled) return;
+          settled = true;
+          this.#trackLateRelease(openPromise, handoff);
+          reject(openAbortedError(signal));
+        };
+        if (signal.aborted) {
+          onAbort();
+          return;
+        }
+        signal.addEventListener('abort', onAbort, { once: true });
+        openPromise.then(
+          (session) => {
+            signal.removeEventListener('abort', onAbort);
+            if (settled) return;
+            if (signal.aborted) {
+              settled = true;
+              this.#trackLateRelease(Promise.resolve(session), handoff);
+              reject(openAbortedError(signal));
+              return;
+            }
+            settled = true;
+            resolve(wrapSessionWithFifoAndRedaction(session, handoff, sensitiveValues));
+          },
+          (error: unknown) => {
+            signal.removeEventListener('abort', onAbort);
+            if (settled) return;
+            settled = true;
+            handoff?.end();
+            reject(redactErrorWithSecrets(error, sensitiveValues));
+          }
+        );
+      });
+    };
+
+    try {
+      return await openOnce();
+    } catch (error) {
+      if (
+        kind === 'antigravity' &&
+        !antigravityTimeoutTuned &&
+        handoff === undefined &&
+        isAcpTimeoutError(error) &&
+        !signal?.aborted
+      ) {
+        return await openOnce();
+      }
+      throw error;
+    }
   }
 
   async dispose(timeoutMs?: number): Promise<void> {
@@ -1089,6 +1190,9 @@ export function classifyOarError(error: unknown): ClassifiedOarError {
       readonly reason?: unknown;
       readonly code?: unknown;
       readonly sessionId?: unknown;
+      readonly kind?: unknown;
+      readonly method?: unknown;
+      readonly timeoutMs?: unknown;
     };
     if (error.name === 'SessionNotFoundError') {
       const sessionId =
@@ -1160,6 +1264,25 @@ export function classifyOarError(error: unknown): ClassifiedOarError {
         code: 'runtime_unavailable',
         reasonCode: failureCode,
         message: error.message
+      };
+    }
+    if (error.name === 'AcpError' && record.kind === 'timeout') {
+      const method =
+        typeof record.method === 'string' && record.method !== '' ? record.method : 'session';
+      const timeoutMs =
+        typeof record.timeoutMs === 'number' && Number.isFinite(record.timeoutMs)
+          ? record.timeoutMs
+          : undefined;
+      const seconds = timeoutMs === undefined ? undefined : Math.round(timeoutMs / 100) / 10;
+      const message =
+        seconds === undefined
+          ? `ACP ${method} timed out while opening the native session (${error.message}).`
+          : `ACP ${method} timed out after ${seconds}s while opening the native session (${error.message}).`;
+      return {
+        kind: 'runtime_failure',
+        code: 'runtime_unavailable',
+        reasonCode: 'oar_session_open_failed',
+        message
       };
     }
     return {

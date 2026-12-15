@@ -70,6 +70,7 @@ import {
   type TurnSnapshotSession
 } from './turn-snapshot-git.js';
 import { getOarRuntimeCatalogEntry, isOarRuntimeKind } from './oar/catalog.js';
+import { runWithSessionOpenSignal } from './oar/adapter.js';
 import {
   DEFAULT_NATIVE_USAGE_CACHE_WINDOW_DAYS,
   NativeHistoricalUsageCache,
@@ -431,6 +432,81 @@ class DispatchOutcomeUnknownSettled extends Error {
   }
 }
 
+const MAX_DISPATCH_ERROR_MESSAGE_CHARS = 1_000;
+
+function extractSanitizedErrorMessage(
+  error: unknown,
+  callerSecrets: readonly string[]
+): string | undefined {
+  const raw =
+    error instanceof Error ? error.message : typeof error === 'string' ? error : undefined;
+  if (raw === undefined) return undefined;
+  const normalized = redactText(raw, callerSecrets).replace(/\s+/g, ' ').trim();
+  if (normalized === '') return undefined;
+  return normalized.length <= MAX_DISPATCH_ERROR_MESSAGE_CHARS
+    ? normalized
+    : `${normalized.slice(0, MAX_DISPATCH_ERROR_MESSAGE_CHARS - 1)}…`;
+}
+
+function combineAbortSignals(first: AbortSignal, second: AbortSignal): AbortSignal {
+  return first === second ? first : AbortSignal.any([first, second]);
+}
+
+function raceWithAbort<T>(
+  promise: Promise<T>,
+  signal: AbortSignal,
+  onLateResolve?: (value: T) => void | Promise<void>
+): Promise<T> {
+  const makeAbortError = (): RuntimeModuleError =>
+    new RuntimeModuleError(
+      'runtime_unavailable',
+      'Execution was interrupted before dispatch.',
+      'interrupted_before_dispatch'
+    );
+  const attachLateCleanup = (): void => {
+    promise.then(
+      (value) => {
+        if (onLateResolve !== undefined) {
+          Promise.resolve(onLateResolve(value)).catch(() => undefined);
+        }
+      },
+      () => undefined
+    );
+  };
+  if (signal.aborted) {
+    attachLateCleanup();
+    return Promise.reject(makeAbortError());
+  }
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    const onAbort = (): void => {
+      if (settled) return;
+      settled = true;
+      reject(makeAbortError());
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort);
+        if (settled) {
+          if (onLateResolve !== undefined) {
+            Promise.resolve(onLateResolve(value)).catch(() => undefined);
+          }
+          return;
+        }
+        settled = true;
+        resolve(value);
+      },
+      (error: unknown) => {
+        signal.removeEventListener('abort', onAbort);
+        if (settled) return;
+        settled = true;
+        reject(error);
+      }
+    );
+  });
+}
+
 class DefiniteDispatchRejected extends Error {
   readonly reasonCode: string;
   readonly busy: boolean;
@@ -720,6 +796,7 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
   readonly #activeRuns = new Map<string, ActiveExecutionRun>();
   readonly #executionHandles = new Map<string, ExecutionHandleBinding>();
   readonly #pendingPreDispatchInterrupts = new Set<string>();
+  readonly #inFlightDispatchAborts = new Map<string, AbortController>();
   readonly #ownedExecutions = new Set<string>();
   readonly #inFlightDispatches = new Set<InFlightDispatchEntry>();
   readonly #inFlightSettlements = new Set<Promise<void>>();
@@ -1049,8 +1126,18 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
     request: RuntimeExecutionRequest,
     inFlightEntry: InFlightDispatchEntry
   ): Promise<ExecutionStartReceipt> {
+    const dispatchAbort = new AbortController();
+    this.#inFlightDispatchAborts.set(executionId, dispatchAbort);
+    if (this.#pendingPreDispatchInterrupts.has(executionId)) {
+      dispatchAbort.abort('interrupted_before_dispatch');
+    }
+    const callerSecrets = extractProxySensitiveValues(
+      request.settings.permissionProfile === 'builder_readonly'
+        ? undefined
+        : request.sessionEnvironment
+    );
     try {
-      return await this.#dispatch(executionId, request, inFlightEntry);
+      return await this.#dispatch(executionId, request, inFlightEntry, dispatchAbort);
     } catch (error) {
       if (this.#disposed) {
         this.#ownedExecutions.delete(executionId);
@@ -1091,6 +1178,27 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
         this.#ownedExecutions.delete(executionId);
         return error.receipt;
       }
+      if (
+        !this.#closing &&
+        !this.#disposed &&
+        this.#pendingPreDispatchInterrupts.has(executionId)
+      ) {
+        try {
+          await this.#assertNotInterruptedBeforeDispatch(
+            executionId,
+            request,
+            async () => undefined
+          );
+        } catch (settledError) {
+          if (settledError instanceof PreDispatchInterruptedSettled) {
+            this.#ownedExecutions.delete(executionId);
+            this.#executionHandles.delete(executionId);
+            this.#pendingPreDispatchInterrupts.delete(executionId);
+            return settledError.receipt;
+          }
+          throw settledError;
+        }
+      }
       if (error instanceof DefiniteDispatchRejected) {
         const execution = this.#store.getExecution(executionId);
         const ref =
@@ -1106,6 +1214,7 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
             ...(ref === undefined ? {} : { nativeSessionRef: ref })
           }
         );
+        const now = this.#now();
         const settled = this.#store.commitDispatchFailure({
           executionId,
           operationId: request.operationId,
@@ -1115,8 +1224,27 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
           releaseClaim: true,
           clearInputIntent: true,
           receipt: receipt as unknown as Readonly<Record<string, unknown>>,
-          now: this.#now()
+          now
         });
+        if (
+          !error.busy &&
+          settled.status === 'written' &&
+          execution !== undefined &&
+          !isTerminal(execution.state)
+        ) {
+          const errorMessage = extractSanitizedErrorMessage(error, callerSecrets);
+          this.#store.appendExecutionEvent({
+            executionId,
+            kind: 'terminal',
+            data: {
+              outcome: 'failed',
+              reasonCode: error.reasonCode,
+              ...(errorMessage === undefined ? {} : { message: errorMessage, errorMessage })
+            },
+            occurredAt: now,
+            nativeEventId: `local:dispatch-failed:${executionId}`
+          });
+        }
         this.#ownedExecutions.delete(executionId);
         this.#executionHandles.delete(executionId);
         if (settled.status === 'winner') {
@@ -1146,6 +1274,7 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
         ...(execution === undefined ? {} : { executionId }),
         ...(ref === undefined ? {} : { nativeSessionRef: ref })
       });
+      const now = this.#now();
       const settled = this.#store.commitDispatchFailure({
         executionId,
         operationId: request.operationId,
@@ -1154,8 +1283,27 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
         reasonCode,
         releaseClaim: !closed,
         receipt: receipt as unknown as Readonly<Record<string, unknown>>,
-        now: this.#now()
+        now
       });
+      if (
+        status === 'rejected' &&
+        settled.status === 'written' &&
+        execution !== undefined &&
+        !isTerminal(execution.state)
+      ) {
+        const errorMessage = extractSanitizedErrorMessage(error, callerSecrets);
+        this.#store.appendExecutionEvent({
+          executionId,
+          kind: 'terminal',
+          data: {
+            outcome: 'failed',
+            reasonCode,
+            ...(errorMessage === undefined ? {} : { message: errorMessage, errorMessage })
+          },
+          occurredAt: now,
+          nativeEventId: `local:dispatch-failed:${executionId}`
+        });
+      }
       this.#ownedExecutions.delete(executionId);
       if (!closed) {
         this.#executionHandles.delete(executionId);
@@ -1164,6 +1312,10 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
         return this.#storedReceipt(settled.operation);
       }
       return receipt;
+    } finally {
+      if (this.#inFlightDispatchAborts.get(executionId) === dispatchAbort) {
+        this.#inFlightDispatchAborts.delete(executionId);
+      }
     }
   }
 
@@ -1245,7 +1397,8 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
   async #dispatch(
     executionId: string,
     request: RuntimeExecutionRequest,
-    inFlightEntry: InFlightDispatchEntry
+    inFlightEntry: InFlightDispatchEntry,
+    dispatchAbort: AbortController
   ): Promise<ExecutionStartReceipt> {
     const scopeId = request.settings.scopeId!;
     const resumeRef = request.nativeSessionRef;
@@ -1285,12 +1438,17 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
 
     await this.#assertNotInterruptedBeforeDispatch(executionId, request, async () => undefined);
 
-    const preparation = await this.#nativeSessions.prepare({
-      runtimeId: request.runtimeId,
-      scopeId,
-      workspaceDirectory: request.workspaceDirectory,
-      settings: request.settings
-    });
+    const preparation = await raceWithAbort(
+      runWithSessionOpenSignal(dispatchAbort.signal, () =>
+        this.#nativeSessions.prepare({
+          runtimeId: request.runtimeId,
+          scopeId,
+          workspaceDirectory: request.workspaceDirectory,
+          settings: request.settings
+        })
+      ),
+      dispatchAbort.signal
+    );
     await this.#assertNotInterruptedBeforeDispatch(executionId, request, async () => undefined);
 
     const isBuilderReadOnly = request.settings.permissionProfile === 'builder_readonly';
@@ -1301,14 +1459,25 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
     let live: OarLiveSessionHandle;
     let createdNewSessionHandle = false;
     if (resumeRef === undefined) {
-      const created = await this.#nativeSessions.createSession({
-        preparationId: preparation.preparationId,
-        ...(request.handoffHistory === undefined
-          ? {}
-          : { handoffHistory: request.handoffHistory }),
-        ...(sessionEnvironment === undefined ? {} : { sessionEnvironment }),
-        ...(prependPath === undefined ? {} : { prependPath })
-      });
+      const created = await raceWithAbort(
+        runWithSessionOpenSignal(dispatchAbort.signal, () =>
+          this.#nativeSessions.createSession({
+            preparationId: preparation.preparationId,
+            ...(request.handoffHistory === undefined
+              ? {}
+              : { handoffHistory: request.handoffHistory }),
+            ...(sessionEnvironment === undefined ? {} : { sessionEnvironment }),
+            ...(prependPath === undefined ? {} : { prependPath })
+          })
+        ),
+        dispatchAbort.signal,
+        async (lateCreated) => {
+          const lateHandle = this.#ports.getExistingLiveSession(lateCreated.nativeSessionId);
+          if (lateHandle !== undefined) {
+            await lateHandle.dispose().catch(() => undefined);
+          }
+        }
+      );
       const existing = this.#ports.getExistingLiveSession(created.nativeSessionId);
       if (existing === undefined) {
         throw new RuntimeModuleError(
@@ -1352,11 +1521,15 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
         originalPrep.configPath === currentPrep.configPath;
 
       try {
-        live = await this.#ports.openLiveSession(resumeRef.sessionId, preparation.preparationId, {
-          signal: this.#closeController.signal,
-          ...(sessionEnvironment === undefined ? {} : { sessionEnvironment }),
-          ...(prependPath === undefined ? {} : { prependPath })
-        });
+        const openSignal = combineAbortSignals(this.#closeController.signal, dispatchAbort.signal);
+        live = await raceWithAbort(
+          this.#ports.openLiveSession(resumeRef.sessionId, preparation.preparationId, {
+            signal: openSignal,
+            ...(sessionEnvironment === undefined ? {} : { sessionEnvironment }),
+            ...(prependPath === undefined ? {} : { prependPath })
+          }),
+          dispatchAbort.signal
+        );
       } catch (error) {
         // R1-08: Only settle W13-C1 permanent missing when runtime, scope, cwd,
         // authSource, native store location fingerprint, AND sessionId ALL match.
@@ -1495,10 +1668,16 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
       );
     }
 
-    const snapshotSession = await prepareTurnSnapshot({
-      workspaceDirectory: request.workspaceDirectory,
-      signal: this.#closeController.signal
-    });
+    const snapshotSession = await raceWithAbort(
+      prepareTurnSnapshot({
+        workspaceDirectory: request.workspaceDirectory,
+        signal: combineAbortSignals(this.#closeController.signal, dispatchAbort.signal)
+      }),
+      dispatchAbort.signal,
+      (lateSnapshot) => {
+        lateSnapshot.cleanup();
+      }
+    );
     const cleanupPrePromptWithSnapshot = async (): Promise<void> => {
       snapshotSession.cleanup();
       await cleanupPrePrompt();
@@ -2440,6 +2619,7 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
 
     if (execution.nativeInputId === undefined) {
       this.#pendingPreDispatchInterrupts.add(executionId);
+      this.#inFlightDispatchAborts.get(executionId)?.abort('interrupted_before_dispatch');
       const won = this.#store.finishExecution(
         executionId,
         'interrupted',
@@ -3450,6 +3630,7 @@ export class RuntimeExecutionService implements RuntimeExecutionGateway {
     this.#executionHandles.clear();
     this.#ownedExecutions.clear();
     this.#pendingPreDispatchInterrupts.clear();
+    this.#inFlightDispatchAborts.clear();
 
     if (unsettledDispatches) {
       throw new RuntimeModuleError(
