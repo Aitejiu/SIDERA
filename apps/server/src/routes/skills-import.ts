@@ -552,9 +552,12 @@ export function registerSkillImportRoutes(
 ): void {
   const directories = normalizeHostDirectories(hostSkillDirectories);
 
-  app.get('/api/skills/host-discovered', async () => ({
-    data: (await discoverHostSkills(catalog, directories)).map(publicDto)
-  }));
+  app.get('/api/skills/host-discovered', async (_request, reply) => {
+    reply.header('cache-control', 'no-store');
+    return {
+      data: (await discoverHostSkills(catalog, directories)).map(publicDto)
+    };
+  });
 
   app.post('/api/skills/import-host', async (request) => {
     const body = bodyObject(request.body);

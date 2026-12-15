@@ -737,8 +737,28 @@ export function prepareIsolatedAgentHome(
       bridgedFiles,
       strippedSections
     );
+    // Standard Claude Code stores `.claude.json` at `$HOME/.claude.json` rather
+    // than inside `~/.claude/`, while redirecting `CLAUDE_CONFIG_DIR` makes the
+    // CLI look inside the config dir itself. Only fall back to the sibling
+    // `.claude.json` when using a standard `.claude` directory (or default
+    // `<home>/.claude`) so custom `CLAUDE_CONFIG_DIR` profiles stay isolated
+    // from unrelated `$HOME/.claude.json`.
+    const claudeGlobalCandidates = [path.join(sourceClaudeDir, '.claude.json')];
+    if (path.basename(sourceClaudeDir) === '.claude') {
+      const siblingCandidate = path.join(path.dirname(sourceClaudeDir), '.claude.json');
+      if (!claudeGlobalCandidates.includes(siblingCandidate)) {
+        claudeGlobalCandidates.push(siblingCandidate);
+      }
+    }
+    const homeCandidate = path.resolve(home, '.claude.json');
+    if (
+      sourceClaudeDir === path.resolve(home, '.claude') &&
+      !claudeGlobalCandidates.includes(homeCandidate)
+    ) {
+      claudeGlobalCandidates.push(homeCandidate);
+    }
     bridgeSanitizedJsonFile(
-      [path.join(sourceClaudeDir, '.claude.json')],
+      claudeGlobalCandidates,
       path.join(isolatedRoot, '.claude.json'),
       '.claude.json',
       copyNativeAuth,

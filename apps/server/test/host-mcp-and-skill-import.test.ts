@@ -96,6 +96,7 @@ describe('expanded host skill discovery', () => {
         headers: { host: '127.0.0.1:4519' }
       });
       expect(res.statusCode).toBe(200);
+      expect(res.headers['cache-control']).toBe('no-store');
       const list = res.json().data as Array<Record<string, unknown>>;
       expect(list.find((item) => item.name === 'agy-only')).toMatchObject({
         importable: true,
@@ -278,20 +279,32 @@ enabled = false
       'cursor:remote',
       'gemini:stitch'
     ]);
-    // Summaries and DTOs must never contain plaintext secrets or host paths
-    const summaryDump = JSON.stringify(entries.map(({ definition: _def, ...rest }) => rest));
+    // Entire entries (including sanitized definitions) and summaries must never contain plaintext secrets
+    const fullDump = JSON.stringify(entries);
     for (const secret of secrets) {
-      expect(summaryDump).not.toContain(secret);
+      expect(fullDump).not.toContain(secret);
     }
-    expect(summaryDump).not.toContain(root);
+    expect(fullDump).not.toContain(root);
     expect(entries.find((e) => e.name === 'filesystem')?.summary).toContain('API_TOKEN=[REDACTED]');
     expect(entries.find((e) => e.name === 'filesystem')?.hasInlineEnv).toBe(true);
     expect(entries.find((e) => e.name === 'memory')?.hasInlineEnv).toBe(false);
     expect(entries.find((e) => e.name === 'remote')?.summary).toContain('api_key=[REDACTED]');
     expect(entries.find((e) => e.name === 'remote')?.summary).toContain('Authorization=[REDACTED]');
     expect(entries.find((e) => e.name === 'bad_userinfo')).toMatchObject({
-      importable: false,
-      skipReason: 'invalid_mcp_definition'
+      importable: true,
+      hasInlineEnv: true,
+      definition: {
+        transport: 'http',
+        url: 'https://mcp.example.test/v1'
+      }
+    });
+    expect(entries.find((e) => e.name === 'stitch')).toMatchObject({
+      importable: true,
+      hasInlineEnv: true,
+      definition: {
+        transport: 'stdio',
+        command: ['stitch-mcp']
+      }
     });
     expect(entries.find((e) => e.name === 'stitch')?.summary).toContain('--token [REDACTED]');
     // External files 100% untouched
@@ -466,6 +479,163 @@ describe('GET /api/mcp/host-discovered and POST /api/mcp/import-host', () => {
       });
       expect(reimport.statusCode).toBe(200);
       expect(reimport.json().data.counts).toEqual({ created: 0, alreadyImported: 1 });
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('strips inline CLI/URL secrets on import without persisting plaintext in packages or SQLite files', async () => {
+    const root = makeTempDir();
+    const dataDir = makeTempDir('sidera-mcp-canary-');
+    const claudeDesktop = path.join(root, 'claude_desktop.json');
+    const canaries = [
+      'CANARY_CLI_1',
+      'CANARY_CLI_2',
+      'CANARY_CLI_3',
+      'CANARY_CLI_4',
+      'CANARY_CLI_GH_5',
+      'CANARY_CLI_HDR_6',
+      'CANARY_HTTP_USERINFO',
+      'CANARY_HTTP_QUERY',
+      'CANARY_EXEC_SECRET'
+    ];
+
+    writeFileSync(
+      claudeDesktop,
+      JSON.stringify({
+        mcpServers: {
+          'stdio-with-secrets': {
+            command: 'npx',
+            args: [
+              '-y',
+              '@modelcontextprotocol/server-github',
+              '--path',
+              '/tmp/keep-me',
+              '--token=CANARY_CLI_1',
+              '--api-key',
+              'CANARY_CLI_2',
+              '--github-personal-access-token=CANARY_CLI_GH_5',
+              '--header',
+              'Authorization: Bearer CANARY_CLI_HDR_6',
+              '--header',
+              'Accept: application/json',
+              'https://u:CANARY_CLI_3@example.com/mcp?api_key=CANARY_CLI_4'
+            ]
+          },
+          'http-with-secrets': {
+            type: 'http',
+            url: 'https://admin:CANARY_HTTP_USERINFO@mcp.example.com/v1/mcp?api_key=CANARY_HTTP_QUERY&mode=sse'
+          },
+          'exec-with-secret': {
+            command: 'https://u:CANARY_EXEC_SECRET@example.com/bin'
+          }
+        }
+      })
+    );
+
+    const workbench = await createSideraApp({ dataDir, hostSkillDirectories: [] });
+    openApps.push(workbench);
+
+    const server = Fastify();
+    server.setErrorHandler((error, _req, reply) => {
+      if (error instanceof CatalogModuleError) return sendCatalogError(reply, error);
+      throw error;
+    });
+    registerMcpProbeRoutes(server, workbench.modules.catalog, {
+      hostMcpDiscovery: {
+        sources: [{ source: 'claude-desktop', format: 'json', path: claudeDesktop }]
+      }
+    });
+    await server.ready();
+
+    try {
+      const listRes = await server.inject({
+        method: 'GET',
+        url: '/api/mcp/host-discovered',
+        headers: { host: '127.0.0.1:4519' }
+      });
+      expect(listRes.statusCode).toBe(200);
+      for (const canary of canaries) {
+        expect(listRes.body).not.toContain(canary);
+      }
+
+      const items = listRes.json().data as Array<Record<string, unknown>>;
+      const stdioItem = items.find((i) => i.name === 'stdio-with-secrets')!;
+      const httpItem = items.find((i) => i.name === 'http-with-secrets')!;
+      const execItem = items.find((i) => i.name === 'exec-with-secret')!;
+      expect(stdioItem).toMatchObject({ importable: true, hasInlineEnv: true });
+      expect(stdioItem.summary).toContain('--github-personal-access-token=[REDACTED]');
+      expect(stdioItem.summary).toContain('https://[REDACTED]@example.com/mcp?api_key=[REDACTED]');
+      expect(httpItem).toMatchObject({ importable: true, hasInlineEnv: true });
+      expect(httpItem.summary).toContain('https://[REDACTED]@mcp.example.com/v1/mcp?api_key=[REDACTED]');
+      expect(execItem).toMatchObject({
+        importable: false,
+        skipReason: 'inline_command_secret_not_importable'
+      });
+
+      const importRes = await server.inject({
+        method: 'POST',
+        url: '/api/mcp/import-host',
+        headers: { host: '127.0.0.1:4519', 'content-type': 'application/json' },
+        payload: JSON.stringify({ keys: [stdioItem.key, httpItem.key] })
+      });
+      expect(importRes.statusCode).toBe(200);
+      for (const canary of canaries) {
+        expect(importRes.body).not.toContain(canary);
+      }
+      const imported = importRes.json().data.imported as Array<{
+        resourceId: string;
+        revision: number;
+        name: string;
+      }>;
+      const stdioRes = imported.find((r) => r.name === 'stdio-with-secrets')!;
+      const httpRes = imported.find((r) => r.name === 'http-with-secrets')!;
+
+      const stdioPkgRes = await workbench.app.inject({
+        method: 'GET',
+        url: `/api/resources/${stdioRes.resourceId}/package?revision=${stdioRes.revision}`,
+        headers: { host: '127.0.0.1:4519' }
+      });
+      expect(stdioPkgRes.statusCode).toBe(200);
+      expect(stdioPkgRes.json().data.definition).toMatchObject({
+        transport: 'stdio',
+        command: [
+          'npx',
+          '-y',
+          '@modelcontextprotocol/server-github',
+          '--path',
+          '/tmp/keep-me',
+          '--header',
+          'Accept: application/json',
+          'https://example.com/mcp'
+        ]
+      });
+
+      const httpPkgRes = await workbench.app.inject({
+        method: 'GET',
+        url: `/api/resources/${httpRes.resourceId}/package?revision=${httpRes.revision}`,
+        headers: { host: '127.0.0.1:4519' }
+      });
+      expect(httpPkgRes.statusCode).toBe(200);
+      expect(httpPkgRes.json().data.definition).toMatchObject({
+        transport: 'http',
+        url: 'https://mcp.example.com/v1/mcp?mode=sse'
+      });
+
+      for (const canary of canaries) {
+        expect(stdioPkgRes.body).not.toContain(canary);
+        expect(httpPkgRes.body).not.toContain(canary);
+      }
+
+      // Scan every file in dataDir (including sidera.sqlite3 and -wal) for raw canary bytes
+      const diskFiles = walkFiles(dataDir);
+      expect(diskFiles.some((file) => path.basename(file).includes('sqlite'))).toBe(true);
+      for (const file of diskFiles) {
+        const bytes = readFileSync(file);
+        for (const canary of canaries) {
+          expect(bytes.includes(Buffer.from(canary, 'utf8'))).toBe(false);
+        }
+      }
     } finally {
       await server.close();
     }

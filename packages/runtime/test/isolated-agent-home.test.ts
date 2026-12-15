@@ -292,6 +292,62 @@ describe('prepareIsolatedAgentHome', () => {
       hasCompletedOnboarding: true
     });
 
+    // Standard Claude layout: `.claude.json` lives at `<fakeHome>/.claude.json`
+    // while `<fakeHome>/.claude/.claude.json` does not exist.
+    const fakeHome = path.join(root, 'claude-std-home');
+    mkdirSync(path.join(fakeHome, '.claude'), { recursive: true });
+    writeFileSync(path.join(fakeHome, '.claude', '.credentials.json'), '{"claudeAiOauth":{"accessToken":"std"}}');
+    const hostClaudeJsonPath = path.join(fakeHome, '.claude.json');
+    const hostClaudeJsonRaw = JSON.stringify({
+      oauthAccount: { accountUuid: 'acc-top', emailAddress: 'dev@example.test' },
+      hasCompletedOnboarding: true,
+      userID: 'u-42',
+      numStartups: 7,
+      installMethod: 'native',
+      mcpServers: { topSecretMcp: { command: 'npx', args: ['-y', 'secret'] } },
+      projects: { '/private/project': { allowedTools: ['Bash'] } },
+      tipsHistory: { tip1: 2 }
+    });
+    writeFileSync(hostClaudeJsonPath, hostClaudeJsonRaw);
+
+    const stdClaudeRes = prepareIsolatedAgentHome({
+      dataRoot,
+      kind: 'claude',
+      scopeId: '33333333-3333-4333-8333-333333333333',
+      resolvedEnv: resolveOarRuntimeEnvironment('claude', {
+        homeDirectory: fakeHome,
+        hostEnv: { PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: fakeHome }
+      }),
+      copyNativeAuth: true,
+      homeDirectory: fakeHome
+    });
+    const bridgedClaudeJsonPath = path.join(stdClaudeRes.isolatedRoot, '.claude.json');
+    expect(existsSync(bridgedClaudeJsonPath)).toBe(true);
+    expect(statSync(bridgedClaudeJsonPath).mode & 0o777).toBe(0o600);
+    expect(JSON.parse(readFileSync(bridgedClaudeJsonPath, 'utf8'))).toEqual({
+      oauthAccount: { accountUuid: 'acc-top', emailAddress: 'dev@example.test' },
+      hasCompletedOnboarding: true,
+      userID: 'u-42',
+      numStartups: 7,
+      installMethod: 'native'
+    });
+    expect(readFileSync(hostClaudeJsonPath, 'utf8')).toBe(hostClaudeJsonRaw);
+
+    // Switching to workbench_credential removes bridged `.claude.json` without touching `$HOME/.claude.json`.
+    prepareIsolatedAgentHome({
+      dataRoot,
+      kind: 'claude',
+      scopeId: '33333333-3333-4333-8333-333333333333',
+      resolvedEnv: resolveOarRuntimeEnvironment('claude', {
+        homeDirectory: fakeHome,
+        hostEnv: { PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: fakeHome }
+      }),
+      copyNativeAuth: false,
+      homeDirectory: fakeHome
+    });
+    expect(existsSync(bridgedClaudeJsonPath)).toBe(false);
+    expect(readFileSync(hostClaudeJsonPath, 'utf8')).toBe(hostClaudeJsonRaw);
+
     // OpenCode
     const hostXdgData = path.join(root, 'xdg-data');
     const hostXdgConfig = path.join(root, 'xdg-config');

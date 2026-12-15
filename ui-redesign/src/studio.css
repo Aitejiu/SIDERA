@@ -247,9 +247,28 @@ button.dayBar{position:relative;flex:1;height:100%;padding:0;justify-content:cen
 .shelfBatch button.primary{width:100%;margin-bottom:10px;background:var(--soft);color:var(--ink)}
 .shelfBatch button.primary:hover{background:var(--hover)}
 .noTrend{position:absolute;inset:45% 0 auto;text-align:center;font-size:13px}
-.mcpImportRow b{display:block;font-size:13px}
-.mcpImportRow small{display:block}
+.choiceList{grid-template-columns:minmax(0,1fr)}
+.choiceList label.choiceRow{flex-direction:row;align-items:flex-start;min-width:0;max-width:100%}
+.choiceList label.choiceRow input{margin-top:3px;flex:none}
+.choiceList label.choiceRow:has(:disabled){cursor:not-allowed}
+.choiceList .mcpImportRow>.grow{min-width:0;flex:1 1 0%}
+.mcpImportRow b{display:block;font-size:13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.mcpImportRow small.cut{display:block}
+.mcpImportMeta{flex:none;gap:6px;flex-wrap:nowrap}
 .mcpSourceTag,.mcpTransportTag{flex:none;padding:2px 7px;border-radius:999px;font-size:11px;line-height:1.5;white-space:nowrap}
 .mcpSourceTag{background:var(--soft);color:var(--ink);border:1px solid var(--edge)}
 .mcpTransportTag{color:var(--sub);font-family:Menlo,monospace}
-.mcpEnvHint{color:var(--accent,#465bb3);margin-top:2px}
+.mcpStatus{flex:none;padding:3px 6px;border-radius:6px;font-size:12px;white-space:nowrap}
+.mcpStatusImported{background:var(--soft);color:var(--sub)}
+.mcpStatusDisabled{background:color-mix(in srgb,var(--bad) 8%,var(--panel));color:var(--bad);border:1px solid color-mix(in srgb,var(--bad) 22%,var(--edge))}
+.mcpImportRow small.mcpEnvHint{color:var(--accent,#465bb3);margin-top:2px;white-space:normal;display:block;overflow-wrap:anywhere}
+@media(max-width:600px){
+ .choiceList label.mcpImportRow{flex-wrap:wrap}
+ .choiceList .mcpImportRow>.grow{flex:1 1 calc(100% - 28px);max-width:100%}
+ .choiceList .mcpImportMeta{width:100%;padding-left:24px;flex-wrap:wrap}
+ .studio .connectionRow{gap:10px 8px}
+ .studio .connectionRow>svg:first-child{flex:none}
+ .studio .connectionRow>.grow{flex:1 1 calc(100% - 36px);min-width:0}
+ .studio .connectionRow>button{min-height:36px}
+ .studio .connectionRow>.grow+button{margin-left:24px}
+}

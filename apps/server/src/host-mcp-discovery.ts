@@ -10,9 +10,15 @@ import {
 
 const MAX_CONFIG_FILE_BYTES = 2 * 1024 * 1024;
 const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
-const SECRET_FLAG_NAME = /^--?(?:token|api[-_]?key|access[-_]?token|secret|password|passwd|auth|bearer|key|pat)$/i;
-const SECRET_FLAG_EQUALS = /^(--?(?:token|api[-_]?key|access[-_]?token|secret|password|passwd|auth|bearer|key|pat)=)(.+)$/i;
+const SECRET_PARAM_SUBSTRING =
+  /(?:token|api[-_]?key|apikey|access[-_]?token|secret|password|passwd|pwd|authorization|bearer|credential|private[-_]?key|client[-_]?secret|access[-_]?key|signing[-_]?key|signature)/i;
+const SECRET_PARAM_SEGMENT = /^(?:auth|oauth|cred|creds|pat|sig|key|pass|cookie|jwt|sid)$/i;
+const CLI_FLAG_NAME = /^--?([A-Za-z][A-Za-z0-9_-]*)$/;
+const CLI_FLAG_EQUALS = /^(--?([A-Za-z][A-Za-z0-9_-]*)=)(.*)$/s;
+const HEADER_FLAG_NAME = /^(?:-H|--header)$/i;
+const HEADER_PAIR = /^([A-Za-z0-9_-]+)\s*:\s*(.*)$/s;
 const BEARER_PREFIX = /^(bearer\s+)(.+)$/i;
+const HTTP_URL_PREFIX = /^https?:\/\//i;
 const URL_WITH_USERINFO = /^([a-z][a-z0-9+.-]*:\/\/)([^/\s@]+)@(.+)$/i;
 
 export interface HostMcpCandidateSource {
@@ -102,16 +108,83 @@ export function defaultHostMcpSources(
   ];
 }
 
+function isSecretParamName(raw: string): boolean {
+  if (SECRET_PARAM_SUBSTRING.test(raw)) return true;
+  const normalized = raw.replace(/([a-z0-9])([A-Z])/g, '$1-$2').toLowerCase();
+  return normalized.split(/[-_.]+/).some((segment) => SECRET_PARAM_SEGMENT.test(segment));
+}
+
+function isSecretFlagName(token: string): boolean {
+  const match = CLI_FLAG_NAME.exec(token);
+  return match !== null && isSecretParamName(match[1]!);
+}
+
+function isSecretHeaderValue(value: string): boolean {
+  if (BEARER_PREFIX.test(value.trim())) return true;
+  const pair = HEADER_PAIR.exec(value);
+  return pair !== null && (isSecretParamName(pair[1]!) || BEARER_PREFIX.test(pair[2]!.trim()));
+}
+
+function redactGenericUrlForSummary(rawUrl: string): string {
+  try {
+    const parsed = new URL(rawUrl);
+    const auth = parsed.username !== '' || parsed.password !== '' ? '[REDACTED]@' : '';
+    const queryKeys = [...new Set(parsed.searchParams.keys())];
+    const query =
+      queryKeys.length === 0 ? '' : `?${queryKeys.map((key) => `${key}=[REDACTED]`).join('&')}`;
+    const hash =
+      parsed.hash === ''
+        ? ''
+        : parsed.hash.includes('=') || isSecretParamName(parsed.hash.slice(1))
+          ? '#[REDACTED]'
+          : parsed.hash;
+    return `${parsed.protocol}//${auth}${parsed.host}${parsed.pathname}${query}${hash}`;
+  } catch {
+    const match = URL_WITH_USERINFO.exec(rawUrl);
+    if (!match) return '[invalid url]';
+    const tail = match[3]!.split(/[?#]/, 1)[0]!;
+    return `${match[1]}[REDACTED]@${tail}`;
+  }
+}
+
 function redactArgToken(token: string, previous: string | undefined): string {
-  if (previous !== undefined && SECRET_FLAG_NAME.test(previous)) {
+  if (previous !== undefined && isSecretFlagName(previous)) {
     return '[REDACTED]';
   }
-  const eqMatch = SECRET_FLAG_EQUALS.exec(token);
-  if (eqMatch) return `${eqMatch[1]}[REDACTED]`;
+  if (previous !== undefined && HEADER_FLAG_NAME.test(previous) && isSecretHeaderValue(token)) {
+    const pair = HEADER_PAIR.exec(token);
+    return pair !== null ? `${pair[1]}: [REDACTED]` : '[REDACTED]';
+  }
+  const eqMatch = CLI_FLAG_EQUALS.exec(token);
+  if (eqMatch) {
+    const prefix = eqMatch[1]!;
+    const flagName = eqMatch[2]!;
+    const value = eqMatch[3]!;
+    const flagOnly = prefix.slice(0, -1);
+    if (isSecretParamName(flagName)) {
+      return value === '' ? prefix : `${prefix}[REDACTED]`;
+    }
+    if (HEADER_FLAG_NAME.test(flagOnly) && isSecretHeaderValue(value)) {
+      return `${prefix}[REDACTED]`;
+    }
+    if (HTTP_URL_PREFIX.test(value)) {
+      return `${prefix}${redactUrlForSummary(value)}`;
+    }
+    if (URL_WITH_USERINFO.test(value)) {
+      return `${prefix}${redactGenericUrlForSummary(value)}`;
+    }
+    const eqBearer = BEARER_PREFIX.exec(value);
+    if (eqBearer) return `${prefix}${eqBearer[1]}[REDACTED]`;
+    return token;
+  }
   const bearerMatch = BEARER_PREFIX.exec(token);
   if (bearerMatch) return `${bearerMatch[1]}[REDACTED]`;
-  const urlMatch = URL_WITH_USERINFO.exec(token);
-  if (urlMatch) return `${urlMatch[1]}[REDACTED]@${urlMatch[3]}`;
+  if (HTTP_URL_PREFIX.test(token)) {
+    return redactUrlForSummary(token);
+  }
+  if (URL_WITH_USERINFO.test(token)) {
+    return redactGenericUrlForSummary(token);
+  }
   return token;
 }
 
@@ -125,10 +198,168 @@ function redactUrlForSummary(rawUrl: string): string {
     const queryKeys = [...new Set([...parsed.searchParams.keys()])];
     const query =
       queryKeys.length === 0 ? '' : `?${queryKeys.map((key) => `${key}=[REDACTED]`).join('&')}`;
-    return `${parsed.protocol}//${auth}${parsed.host}${parsed.pathname}${query}`;
+    const hash =
+      parsed.hash === ''
+        ? ''
+        : parsed.hash.includes('=') || isSecretParamName(parsed.hash.slice(1))
+          ? '#[REDACTED]'
+          : parsed.hash;
+    return `${parsed.protocol}//${auth}${parsed.host}${parsed.pathname}${query}${hash}`;
   } catch {
     return '[invalid url]';
   }
+}
+
+function hasSecretFragment(hash: string): boolean {
+  if (hash === '' || hash === '#') return false;
+  const fragment = hash.slice(1);
+  if (isSecretParamName(fragment)) return true;
+  const params = new URLSearchParams(fragment);
+  for (const key of params.keys()) {
+    if (isSecretParamName(key)) return true;
+  }
+  return false;
+}
+
+function sanitizeParsedUrl(
+  rawUrl: string,
+  parsed: URL
+): { readonly url: string; readonly hadSecret: boolean } {
+  let hadSecret = parsed.username !== '' || parsed.password !== '';
+  parsed.username = '';
+  parsed.password = '';
+  for (const key of new Set(parsed.searchParams.keys())) {
+    if (isSecretParamName(key)) {
+      parsed.searchParams.delete(key);
+      hadSecret = true;
+    }
+  }
+  if (hasSecretFragment(parsed.hash)) {
+    parsed.hash = '';
+    hadSecret = true;
+  }
+  return { url: hadSecret ? parsed.toString() : rawUrl, hadSecret };
+}
+
+function sanitizeHttpUrlForImport(
+  rawUrl: string
+): { readonly url: string; readonly hadSecret: boolean } | undefined {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return undefined;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return undefined;
+  }
+  return sanitizeParsedUrl(rawUrl, parsed);
+}
+
+function sanitizeEmbeddedUrlArg(
+  value: string
+): { readonly ok: true; readonly url: string; readonly hadSecret: boolean } | { readonly ok: false } {
+  if (HTTP_URL_PREFIX.test(value)) {
+    const sanitized = sanitizeHttpUrlForImport(value);
+    if (sanitized !== undefined) {
+      return { ok: true, url: sanitized.url, hadSecret: sanitized.hadSecret };
+    }
+    return URL_WITH_USERINFO.test(value) || value.includes('?') || value.includes('#')
+      ? { ok: false }
+      : { ok: true, url: value, hadSecret: false };
+  }
+  if (URL_WITH_USERINFO.test(value)) {
+    try {
+      const parsed = new URL(value);
+      const sanitized = sanitizeParsedUrl(value, parsed);
+      return { ok: true, url: sanitized.url, hadSecret: true };
+    } catch {
+      return { ok: false };
+    }
+  }
+  return { ok: true, url: value, hadSecret: false };
+}
+
+type SanitizedStdioCommand =
+  | { readonly ok: true; readonly command: string[]; readonly hadInlineArgSecret: boolean }
+  | { readonly ok: false; readonly skipReason: 'inline_command_secret_not_importable' };
+
+function sanitizeStdioCommandForImport(command: readonly string[]): SanitizedStdioCommand {
+  const executable = command[0]!;
+  const execEq = CLI_FLAG_EQUALS.exec(executable);
+  if (
+    URL_WITH_USERINFO.test(executable) ||
+    BEARER_PREFIX.test(executable) ||
+    (execEq !== null && isSecretParamName(execEq[2]!)) ||
+    (HTTP_URL_PREFIX.test(executable) && (sanitizeHttpUrlForImport(executable)?.hadSecret ?? false))
+  ) {
+    return { ok: false, skipReason: 'inline_command_secret_not_importable' };
+  }
+
+  const sanitized: string[] = [executable];
+  let hadInlineArgSecret = false;
+  const args = command.slice(1);
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i]!;
+    if (isSecretFlagName(arg)) {
+      if (i + 1 < args.length) i += 1;
+      hadInlineArgSecret = true;
+      continue;
+    }
+    if (HEADER_FLAG_NAME.test(arg)) {
+      const next = args[i + 1];
+      if (next !== undefined && isSecretHeaderValue(next)) {
+        i += 1;
+        hadInlineArgSecret = true;
+        continue;
+      }
+    }
+    const eqMatch = CLI_FLAG_EQUALS.exec(arg);
+    if (eqMatch !== null) {
+      const prefix = eqMatch[1]!;
+      const flagName = eqMatch[2]!;
+      const value = eqMatch[3]!;
+      const flagOnly = prefix.slice(0, -1);
+      if (isSecretParamName(flagName)) {
+        hadInlineArgSecret = true;
+        continue;
+      }
+      if (HEADER_FLAG_NAME.test(flagOnly) && isSecretHeaderValue(value)) {
+        hadInlineArgSecret = true;
+        continue;
+      }
+      if (BEARER_PREFIX.test(value)) {
+        hadInlineArgSecret = true;
+        continue;
+      }
+      const embedded = sanitizeEmbeddedUrlArg(value);
+      if (!embedded.ok) {
+        return { ok: false, skipReason: 'inline_command_secret_not_importable' };
+      }
+      if (embedded.hadSecret) {
+        sanitized.push(`${prefix}${embedded.url}`);
+        hadInlineArgSecret = true;
+        continue;
+      }
+      sanitized.push(arg);
+      continue;
+    }
+    if (BEARER_PREFIX.test(arg)) {
+      hadInlineArgSecret = true;
+      continue;
+    }
+    const embedded = sanitizeEmbeddedUrlArg(arg);
+    if (!embedded.ok) {
+      return { ok: false, skipReason: 'inline_command_secret_not_importable' };
+    }
+    if (embedded.hadSecret) {
+      sanitized.push(embedded.url);
+      hadInlineArgSecret = true;
+      continue;
+    }
+    sanitized.push(arg);
+  }
+  return { ok: true, command: sanitized, hadInlineArgSecret };
 }
 
 function collectMapKeys(raw: unknown): string[] {
@@ -220,7 +451,7 @@ function normalizeServerEntry(
         : '[invalid stdio command]';
     const summary = `${summaryBase}${suffix}`.slice(0, 500);
 
-    if (command === undefined || (cwd !== undefined && typeof cwd !== 'string')) {
+    if (command === undefined || command.length === 0 || (cwd !== undefined && typeof cwd !== 'string')) {
       return {
         key,
         name: trimmedName,
@@ -235,14 +466,32 @@ function normalizeServerEntry(
       };
     }
 
-    // Strip inline env/header values on import so plaintext host secrets are
-    // never copied into catalog storage or returned by resource package APIs.
+    const sanitizedCommand = sanitizeStdioCommandForImport(command);
+    if (!sanitizedCommand.ok) {
+      return {
+        key,
+        name: trimmedName,
+        source,
+        transport: 'stdio',
+        summary,
+        importable: false,
+        hasInlineEnv: true,
+        envKeys,
+        headerKeys,
+        skipReason: sanitizedCommand.skipReason
+      };
+    }
+    const effectiveHasInlineEnv = hasInlineEnv || sanitizedCommand.hadInlineArgSecret;
+
+    // Strip inline env/header values and inline CLI/URL secrets on import so
+    // plaintext host secrets are never persisted into catalog storage or
+    // returned by resource package APIs.
     try {
       const validated = validateMcpDefinition({
         format: 'sidera-mcp-v1',
         transport: 'stdio',
         enabled,
-        command,
+        command: sanitizedCommand.command,
         ...(cwd === undefined ? {} : { cwd })
       });
       return {
@@ -252,7 +501,7 @@ function normalizeServerEntry(
         transport: 'stdio',
         summary,
         importable: true,
-        hasInlineEnv,
+        hasInlineEnv: effectiveHasInlineEnv,
         envKeys,
         headerKeys,
         definition: validated.definition,
@@ -266,7 +515,7 @@ function normalizeServerEntry(
         transport: 'stdio',
         summary,
         importable: false,
-        hasInlineEnv,
+        hasInlineEnv: effectiveHasInlineEnv,
         envKeys,
         headerKeys,
         skipReason: 'invalid_mcp_definition'
@@ -280,12 +529,28 @@ function normalizeServerEntry(
       0,
       500
     );
+    const sanitizedUrl = sanitizeHttpUrlForImport(rawUrl);
+    if (sanitizedUrl === undefined) {
+      return {
+        key,
+        name: trimmedName,
+        source,
+        transport: 'http',
+        summary,
+        importable: false,
+        hasInlineEnv,
+        envKeys,
+        headerKeys,
+        skipReason: 'invalid_mcp_definition'
+      };
+    }
+    const effectiveHasInlineEnv = hasInlineEnv || sanitizedUrl.hadSecret;
     try {
       const validated = validateMcpDefinition({
         format: 'sidera-mcp-v1',
         transport: 'http',
         enabled,
-        url: rawUrl
+        url: sanitizedUrl.url
       });
       return {
         key,
@@ -294,7 +559,7 @@ function normalizeServerEntry(
         transport: 'http',
         summary,
         importable: true,
-        hasInlineEnv,
+        hasInlineEnv: effectiveHasInlineEnv,
         envKeys,
         headerKeys,
         definition: validated.definition,
@@ -308,7 +573,7 @@ function normalizeServerEntry(
         transport: 'http',
         summary,
         importable: false,
-        hasInlineEnv,
+        hasInlineEnv: effectiveHasInlineEnv,
         envKeys,
         headerKeys,
         skipReason: 'invalid_mcp_definition'
