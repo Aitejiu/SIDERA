@@ -8,7 +8,7 @@ import { flushSync } from 'react-dom';
 import { ConfirmHost, ctx } from '../core';
 import { TaskSpace } from './TaskSpace';
 import { Details } from './Details';
-import { extractBlackboardSummary, lifecycleLaneOf, mergeBranchPanorama, needsMeLaneBadge } from './shared';
+import { lifecycleLaneOf, needsMeLaneBadge, normalizeBoardDemands } from './shared';
 
 class MockIntersectionObserver {
   observe() {}
@@ -125,11 +125,22 @@ describe('PROJECT-HOME-V3 helpers & static guardrails', () => {
     expect(needsMeLaneBadge(manualUnassigned)).toBe('待处理');
   });
 
-  it('extracts bounded blackboard summary and closes truncated code fences', () => {
-    const md = '# 标题\n\n第一段说明\n\n```ts\nconst a = 1;\nconst b = 2;\nconst c = 3;\n```';
-    const out = extractBlackboardSummary(md, 600, 6);
-    expect(out).toContain('# 标题');
-    expect(out).toContain('第一段说明');
+  it('never leaks blackboardMarkdown when synthesizing fallback demands', () => {
+    const { demands, counts } = normalizeBoardDemands(
+      { roles, chats: [], work: {} },
+      {
+        space: {
+          projectKey: '/repo/sidera',
+          blackboardMarkdown: '# 旧专项\n\n禁合入 main',
+          conventions: { baseBranch: 'main' },
+          projectOverview: { summary: '', milestones: [], notes: [], workstreams: [] },
+          revision: 1
+        },
+        tasks: [makeTask({ taskId: 'tsk_1', title: '唯一任务', status: 'in_progress', effectiveStatus: 'in_progress' })]
+      }
+    );
+    expect(counts.active).toBe(1);
+    expect(demands[0]!.briefMarkdown).toBe('');
   });
 
   it('keeps zero transition:all, zero native select, zero window.confirm, and responsive layout rules', () => {
@@ -137,9 +148,9 @@ describe('PROJECT-HOME-V3 helpers & static guardrails', () => {
     const ast = parse(cssText);
     const transitions: string[] = [];
     let hasFactGridSingleCol = false;
-    let hasKpiTwoCol = false;
-    let hasBranchMinMax = false;
-    let hasReducedMotionProgress = false;
+    let hasDemandRowCollapse = false;
+    let hasDemandLanesFourCol = false;
+    let hasReducedMotion = false;
     let projectNavWarnInk: string | undefined;
     let darkProjectNavWarnInk: string | undefined;
 
@@ -163,26 +174,26 @@ describe('PROJECT-HOME-V3 helpers & static guardrails', () => {
           if (d.value.replace(/\s/g, '') === 'minmax(0,1fr)') hasFactGridSingleCol = true;
         });
       }
-      if (rule.selectors.includes('.homeKpis') && parent === 'container(max-width:615px)') {
+      if (rule.selectors.includes('.demandRow') && parent === 'container(max-width:680px)') {
         rule.walkDecls('grid-template-columns', (d) => {
-          if (d.value.replace(/\s/g, '') === 'repeat(2,minmax(0,1fr))') hasKpiTwoCol = true;
+          if (d.value.replace(/\s/g, '') === 'minmax(0,1fr)auto') hasDemandRowCollapse = true;
         });
       }
-      if (rule.selectors.includes('.branchGrid')) {
+      if (rule.selectors.includes('.demandLanes') && parent === '') {
         rule.walkDecls('grid-template-columns', (d) => {
-          if (d.value.includes('min(230px,100%)')) hasBranchMinMax = true;
+          if (d.value.replace(/\s/g, '') === 'repeat(4,minmax(0,1fr))') hasDemandLanesFourCol = true;
         });
       }
-      if (rule.selectors.includes('.progressDone') && parent === 'media(prefers-reduced-motion:reduce)') {
-        hasReducedMotionProgress = true;
+      if (rule.selectors.includes('.peerDot.running') && parent === 'media(prefers-reduced-motion:reduce)') {
+        hasReducedMotion = true;
       }
     });
 
     expect(transitions.some((v) => /\ball\b/i.test(v))).toBe(false);
     expect(hasFactGridSingleCol).toBe(true);
-    expect(hasKpiTwoCol).toBe(true);
-    expect(hasBranchMinMax).toBe(true);
-    expect(hasReducedMotionProgress).toBe(true);
+    expect(hasDemandRowCollapse).toBe(true);
+    expect(hasDemandLanesFourCol).toBe(true);
+    expect(hasReducedMotion).toBe(true);
     expect(projectNavWarnInk).toBe('#7d4908');
     expect(darkProjectNavWarnInk).toBe('#f3c873');
 
@@ -192,110 +203,10 @@ describe('PROJECT-HOME-V3 helpers & static guardrails', () => {
       expect(src, `${file} must not use window.confirm`).not.toContain('window.confirm');
     }
   });
-
-  it('avoids cross-branch activeChatId double-counting and prefers exact-branch primaryChatId in mergeBranchPanorama (B4-QA-02)', () => {
-    const app = {
-      chats: [
-        { chatId: 'chat-main', directory: '/repo/sidera', status: 'active', updatedAt: '2026-12-15T12:00:00.000Z' },
-        { chatId: 'chat-feat', directory: '/wt/project-home', status: 'active', updatedAt: '2026-12-15T10:00:00.000Z' },
-        { chatId: 'chat-mobile', directory: '/wt/mobile-shell', status: 'active', updatedAt: '2026-12-15T11:00:00.000Z' }
-      ],
-      work: {
-        'chat-main': { git: { repoRoot: '/repo/sidera', branch: 'main', isWorktree: false } },
-        'chat-feat': { git: { repoRoot: '/repo/sidera', branch: 'feat/project-home', isWorktree: true } },
-        'chat-mobile': { git: { repoRoot: '/repo/sidera', branch: 'feat/mobile-shell', isWorktree: true } }
-      }
-    };
-    const taskCross = makeTask({
-      taskId: 'tsk_3',
-      branch: 'feat/project-home',
-      activeChatId: 'chat-main'
-    });
-    const data = {
-      space: { projectKey: '/repo/sidera', conventions: { baseBranch: 'main' } },
-      currentBranch: 'main',
-      tasks: [taskCross],
-      panorama: {
-        baseBranch: 'main',
-        branches: [
-          {
-            key: 'branch:main',
-            branch: 'main',
-            subtopic: null,
-            isBase: true,
-            isCurrent: true,
-            worktreePaths: [],
-            latestCommitSha: null,
-            latestUpdatedAt: '',
-            taskIds: [],
-            chatIds: [],
-            taskCount: 0,
-            doneCount: 0,
-            verifiedCount: 0,
-            failedCount: 0,
-            needsMeCount: 0,
-            runningCount: 0
-          },
-          {
-            key: 'branch:feat/project-home',
-            branch: 'feat/project-home',
-            subtopic: null,
-            isBase: false,
-            isCurrent: false,
-            worktreePaths: ['/wt/project-home'],
-            latestCommitSha: null,
-            latestUpdatedAt: '2026-12-15T10:00:00.000Z',
-            taskIds: ['tsk_3'],
-            chatIds: ['chat-main'],
-            taskCount: 1,
-            doneCount: 0,
-            verifiedCount: 0,
-            failedCount: 0,
-            needsMeCount: 0,
-            runningCount: 0
-          }
-        ]
-      }
-    };
-
-    const items = mergeBranchPanorama(app, data);
-    const byBranch = new Map(items.map((item) => [item.branch, item]));
-    expect(byBranch.get('main')?.chatCount).toBe(1);
-    expect(byBranch.get('feat/project-home')?.chatCount).toBe(1);
-    expect(byBranch.get('feat/mobile-shell')?.chatCount).toBe(1);
-    expect(items.reduce((sum, item) => sum + item.chatCount, 0)).toBe(3);
-    expect(byBranch.get('feat/project-home')?.primaryChatId).toBe('chat-feat');
-
-    // Unloaded git metadata (app.work[cid] missing): keep task-linked activeChatId counted & reachable,
-    // while preferring an exact-branch chat when both exist even if the unloaded chat is newer.
-    const appWithUnloaded = {
-      chats: [
-        { chatId: 'chat-unloaded', directory: '/repo/sidera', status: 'active', updatedAt: '2026-12-15T13:00:00.000Z' },
-        { chatId: 'chat-feat', directory: '/wt/project-home', status: 'active', updatedAt: '2026-12-15T10:00:00.000Z' }
-      ],
-      work: {
-        'chat-feat': { git: { repoRoot: '/repo/sidera', branch: 'feat/project-home', isWorktree: true } }
-      }
-    };
-    const dataUnloaded = {
-      space: { projectKey: '/repo/sidera', conventions: { baseBranch: 'main' } },
-      currentBranch: 'main',
-      tasks: [
-        makeTask({ taskId: 'tsk_u', branch: 'feat/unloaded-only', activeChatId: 'chat-unloaded' }),
-        makeTask({ taskId: 'tsk_f', branch: 'feat/project-home', activeChatId: 'chat-unloaded' })
-      ]
-    };
-    const unloadedItems = mergeBranchPanorama(appWithUnloaded, dataUnloaded);
-    const unloadedByBranch = new Map(unloadedItems.map((item) => [item.branch, item]));
-    expect(unloadedByBranch.get('feat/unloaded-only')?.chatCount).toBe(1);
-    expect(unloadedByBranch.get('feat/unloaded-only')?.primaryChatId).toBe('chat-unloaded');
-    expect(unloadedByBranch.get('feat/project-home')?.chatCount).toBe(2);
-    expect(unloadedByBranch.get('feat/project-home')?.primaryChatId).toBe('chat-feat');
-  });
 });
 
-describe('PROJECT-HOME-V3 TaskSpace Project Home UI', () => {
-  it('keeps 4 verified needs_me tasks visible in the completed lane with 待你确认 badges, falls back to blackboard summary, and merges branch panorama with app.chats', async () => {
+describe('PROJECT-HOME-V3 TaskSpace Demand List & Project Charter Modal', () => {
+  it('collapses >3 verified needs_me tasks in DecisionBand, displays Demand List without blackboard fallback, and saves project positioning via modal', async () => {
     const fourTasks = [1, 2, 3, 4].map((n) =>
       makeTask({
         taskId: `tsk_${n}`,
@@ -318,7 +229,7 @@ describe('PROJECT-HOME-V3 TaskSpace Project Home UI', () => {
         displayName: 'sidera',
         managerRoleId: null,
         managerChatId: null,
-        blackboardMarkdown: '## 项目定位\n\n这是来自黑板的全局定位摘要。',
+        blackboardMarkdown: '## 旧黑板\n\n这是来自黑板的旧专项摘录。',
         conventions: {
           branchPolicy: 'isolated_no_merge',
           baseBranch: 'main',
@@ -335,69 +246,13 @@ describe('PROJECT-HOME-V3 TaskSpace Project Home UI', () => {
         updatedAt: '2026-12-15T00:00:00.000Z'
       },
       projectOverview: { summary: '', milestones: [], notes: [] },
-      panorama: {
-        baseBranch: 'main',
-        progress: {
-          totalTasks: 4,
-          completedTasks: 0,
-          verifiedTasks: 4,
-          failedTasks: 0,
-          awaitingSignoffTasks: 4,
-          completionRate: 0,
-          verificationRate: 100,
-          milestonesTotal: 0,
-          milestonesCompleted: 0,
-          milestonesLocked: 0,
-          openNotes: 0,
-          resolvedNotes: 0
-        },
-        branches: [
-          {
-            key: 'branch:main',
-            branch: 'main',
-            subtopic: null,
-            isBase: true,
-            isCurrent: true,
-            worktreePaths: [],
-            latestCommitSha: null,
-            latestUpdatedAt: '',
-            taskIds: [],
-            chatIds: [],
-            taskCount: 0,
-            doneCount: 0,
-            verifiedCount: 0,
-            failedCount: 0,
-            needsMeCount: 0,
-            runningCount: 0
-          },
-          {
-            key: 'branch:feat/mobile-adaptation',
-            branch: 'feat/mobile-adaptation',
-            subtopic: '移动端',
-            isBase: false,
-            isCurrent: false,
-            worktreePaths: ['/wt/mobile'],
-            latestCommitSha: 'abc00002',
-            latestUpdatedAt: '2026-12-15T10:00:00.000Z',
-            taskIds: ['tsk_1', 'tsk_2'],
-            chatIds: ['chat-m1'],
-            taskCount: 2,
-            doneCount: 0,
-            verifiedCount: 2,
-            failedCount: 0,
-            needsMeCount: 2,
-            runningCount: 0
-          }
-        ]
-      },
       currentBranch: 'main',
       isWorktree: false,
       stats: { total: 4, backlog: 0, inProgress: 0, needsMe: 4, done: 0 },
       tasks: fourTasks,
       blackboardShares: [],
       detectedDocPaths: [],
-      managerChatPulse: null,
-      resolvedRoster: { manager: null, executor: null, designer: null, reviewer: null, verifier: null }
+      managerChatPulse: null
     };
 
     const fetchMock = vi.fn().mockImplementation(async (url: string, init?: RequestInit) => {
@@ -411,22 +266,19 @@ describe('PROJECT-HOME-V3 TaskSpace Project Home UI', () => {
     });
     vi.stubGlobal('fetch', fetchMock);
 
-    const go = vi.fn();
     const app = {
       sidebar: true,
       side: vi.fn(),
       openProject: vi.fn(),
-      go,
+      go: vi.fn(),
       invalidate: vi.fn(),
       pulse: 1,
       roles,
       chats: [
-        { chatId: 'chat-m1', roleId: 'role-dev', title: 'Mobile Chat', directory: '/wt/mobile', status: 'active', updatedAt: '2026-12-15T10:05:00.000Z' },
-        { chatId: 'chat-unlinked', roleId: 'role-rev', title: 'Extra Branch Chat', directory: '/wt/extra', status: 'active', updatedAt: '2026-12-15T10:06:00.000Z' }
+        { chatId: 'chat-m1', roleId: 'role-dev', title: 'Mobile Chat', directory: '/wt/mobile', status: 'active', updatedAt: '2026-12-15T10:05:00.000Z' }
       ],
       work: {
-        'chat-m1': { git: { repoRoot: '/repo/sidera', branch: 'feat/mobile-adaptation', isWorktree: true } },
-        'chat-unlinked': { git: { repoRoot: '/repo/sidera', branch: 'feat/extra-audit', isWorktree: true } }
+        'chat-m1': { git: { repoRoot: '/repo/sidera', branch: 'feat/mobile-adaptation', isWorktree: true } }
       },
       summaries: []
     };
@@ -441,46 +293,41 @@ describe('PROJECT-HOME-V3 TaskSpace Project Home UI', () => {
     });
     await tick();
 
-    // First fold defaults to `并行推进` (no giant overviewCard wall blocking top fold)
-    expect(container.querySelector('.overviewCard')).toBeNull();
-    // Focus band has 4 items AND switching to 看板 keeps all 4 verified sign-off cards in done lane (NOT empty!)
+    // First fold collapses 4 decision items to 3 + expand toggle; expands to 4 on click
+    expect(container.querySelectorAll('.focusTask')).toHaveLength(3);
+    const expandBtn = [...container.querySelectorAll<HTMLButtonElement>('.focusBand button')].find((b) =>
+      b.textContent?.includes('展开其余 1 项待决定')
+    )!;
+    click(expandBtn);
     expect(container.querySelectorAll('.focusTask')).toHaveLength(4);
-    const kanbanBtn = [...container.querySelectorAll<HTMLButtonElement>('.homeTabsBar .seg button')].find((b) =>
-      b.textContent?.includes('看板')
-    )!;
-    click(kanbanBtn);
-    const doneLane = container.querySelector('.lane.done')!;
-    expect(doneLane.querySelectorAll('.taskRow')).toHaveLength(4);
-    expect(doneLane.querySelectorAll('.attnBadge')).toHaveLength(4);
-    expect(doneLane.textContent).toContain('待你确认');
-    expect(doneLane.textContent).not.toContain('暂无已完成任务');
 
-    // Switch to relocated `项目宪章与演进账` tab -> Overview card shows blackboard fallback + progress bar
-    const charterTab = [...container.querySelectorAll<HTMLButtonElement>('.homeTabsBar .tabs button')].find((b) =>
-      b.textContent?.includes('项目宪章与演进账')
-    )!;
-    click(charterTab);
-    const overview = container.querySelector('.overviewCard')!;
-    expect(overview.textContent).toContain('摘自共享黑板');
-    expect(overview.textContent).toContain('这是来自黑板的全局定位摘要。');
-    expect(overview.textContent).toContain('已完成 0/4');
-    expect(overview.textContent).toContain('已核验 4 项');
-    expect(overview.textContent).toContain('待你确认 4 项');
-    expect(overview.querySelector<HTMLElement>('.progressVerified')?.style.width).toBe('100%');
+    // Demand List displays 2 synthesized branch demands (never 100% progress bar, never blackboard)
+    expect(container.querySelector('[role="progressbar"]')).toBeNull();
+    expect(container.querySelectorAll('.demandRow')).toHaveLength(2);
+    expect(container.textContent).not.toContain('旧专项摘录');
 
-    // Edit and save project summary
-    const editBtn = [...overview.querySelectorAll<HTMLButtonElement>('button')].find((b) =>
-      b.textContent?.includes('编辑项目总览')
+    // Open `项目资料与红线` modal -> zero blackboard fallback; edit & save durable project summary
+    const charterBtn = [...container.querySelectorAll<HTMLButtonElement>('.headActionBtn')].find((b) =>
+      b.textContent?.includes('项目资料与红线')
+    )!;
+    click(charterBtn);
+    const modal = document.body.querySelector('.modal[aria-label="项目资料与红线"]')!;
+    expect(modal.textContent).not.toContain('摘自共享黑板');
+    expect(modal.textContent).not.toContain('旧专项摘录');
+
+    const editBtn = [...modal.querySelectorAll<HTMLButtonElement>('button')].find((b) =>
+      b.textContent?.includes('编辑项目定位')
     )!;
     click(editBtn);
-    const textarea = overview.querySelector<HTMLTextAreaElement>('textarea')!;
+    const textarea = modal.querySelector<HTMLTextAreaElement>('textarea')!;
+    expect(textarea.value).toBe('');
     flushSync(() => {
       const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!;
       setter.call(textarea, '新的项目全局定位');
       textarea.dispatchEvent(new Event('input', { bubbles: true }));
     });
-    const saveBtn = [...overview.querySelectorAll<HTMLButtonElement>('button.primary')].find((b) =>
-      b.textContent?.includes('保存总览')
+    const saveBtn = [...modal.querySelectorAll<HTMLButtonElement>('button.primary')].find((b) =>
+      b.textContent?.includes('保存定位')
     )!;
     click(saveBtn);
     await tick();
@@ -492,21 +339,9 @@ describe('PROJECT-HOME-V3 TaskSpace Project Home UI', () => {
       expectedRevision: 4,
       projectOverview: { summary: '新的项目全局定位' }
     });
-
-    // Branch panorama merges app.chats (`feat/extra-audit`) and deduplicates `chat-m1`
-    const branchCards = [...container.querySelectorAll('.branchCard')];
-    expect(branchCards.some((c) => c.textContent?.includes('feat/extra-audit'))).toBe(true);
-    const mobileCard = branchCards.find((c) => c.textContent?.includes('feat/mobile-adaptation'))!;
-    expect(mobileCard.textContent).toContain('2 任务 · 1 对话');
-    expect(mobileCard.textContent).toContain('abc00002');
-    const jumpChatBtn = [...mobileCard.querySelectorAll<HTMLButtonElement>('button')].find((b) =>
-      b.textContent?.includes('对话')
-    )!;
-    click(jumpChatBtn);
-    expect(go).toHaveBeenCalledWith('chats/chat-m1');
   });
 
-  it('supports milestones ledger creation/promotion/deletion and memo pool quick-add/toggle', async () => {
+  it('supports milestones ledger creation/deletion inside ProjectCharterModal without single-task auto-promote spam, and lists inbox demands', async () => {
     const verifiedTask = makeTask({
       taskId: 'tsk_done',
       title: '完成项目主页',
@@ -554,8 +389,7 @@ describe('PROJECT-HOME-V3 TaskSpace Project Home UI', () => {
       tasks: [verifiedTask],
       blackboardShares: [],
       detectedDocPaths: [],
-      managerChatPulse: null,
-      resolvedRoster: { manager: null, executor: null, designer: null, reviewer: null, verifier: null }
+      managerChatPulse: null
     };
 
     const patches: any[] = [];
@@ -593,59 +427,48 @@ describe('PROJECT-HOME-V3 TaskSpace Project Home UI', () => {
     });
     await tick();
 
-    // Switch to `项目宪章与演进账` tab (houses relocated overview + milestones ledger)
-    const msTab = [...container.querySelectorAll<HTMLButtonElement>('.homeTabsBar .tabs button')].find((b) =>
-      b.textContent?.includes('项目宪章与演进账')
+    // Open `项目资料与红线` modal -> MilestoneLedger renders without single-task promote spam
+    const charterBtn = [...container.querySelectorAll<HTMLButtonElement>('.headActionBtn')].find((b) =>
+      b.textContent?.includes('项目资料与红线')
     )!;
-    click(msTab);
-    expect(container.textContent).toContain('M1 封板');
-    expect(container.textContent).toContain('LOCKED_PASS');
+    click(charterBtn);
+    const modal = document.body.querySelector('.modal[aria-label="项目资料与红线"]')!;
+    expect(modal.textContent).toContain('M1 封板');
+    expect(modal.textContent).toContain('LOCKED_PASS');
+    expect(modal.textContent).not.toContain('收入账本');
 
-    // Promote verified task
-    const promoteBtn = [...container.querySelectorAll<HTMLButtonElement>('button')].find((b) =>
-      b.textContent?.includes('收入账本')
+    // Add a major milestone
+    const addMsBtn = [...modal.querySelectorAll<HTMLButtonElement>('button')].find((b) =>
+      b.textContent?.includes('新增里程碑')
     )!;
-    click(promoteBtn);
-    await tick();
-    expect(patches.at(-1).projectOverview.milestones[0]).toMatchObject({
-      title: '完成项目主页',
-      status: 'locked_pass',
-      commitSha: '99887766'
+    click(addMsBtn);
+    const titleInput = modal.querySelector<HTMLInputElement>('input[placeholder*="M3"]')!;
+    flushSync(() => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+      setter.call(titleInput, 'M2 封板');
+      titleInput.dispatchEvent(new Event('input', { bubbles: true }));
     });
+    const submitMsBtn = [...modal.querySelectorAll<HTMLButtonElement>('.inlineEditorCard button.primary')][0]!;
+    click(submitMsBtn);
+    await tick();
+    expect(patches.at(-1).projectOverview.milestones[0]).toMatchObject({ title: 'M2 封板', status: 'planned' });
 
     // Delete milestone via ConfirmHost
-    const delBtn = container.querySelector<HTMLButtonElement>('button[aria-label="删除里程碑：M1 封板"]')!;
+    const delBtn = modal.querySelector<HTMLButtonElement>('button[aria-label="删除里程碑：M1 封板"]')!;
     click(delBtn);
     await tick();
     const confirmBtn = document.body.querySelector<HTMLButtonElement>('.confirmBox button.primary')!;
     click(confirmBtn);
     await tick();
     expect(patches.at(-1).projectOverview.milestones).toEqual([]);
+    click(modal.querySelector<HTMLButtonElement>('button[aria-label="关闭弹窗"]')!);
 
-    // Switch to Memo Pool tab
-    const memoTab = [...container.querySelectorAll<HTMLButtonElement>('.homeTabsBar .tabs button')].find((b) =>
-      b.textContent?.includes('问题与备忘池')
+    // Switch to `待整理备忘` tab -> displays synthesized unresolved legacy note
+    const inboxTab = [...container.querySelectorAll<HTMLButtonElement>('.homeTabsBar .tabs button')].find((b) =>
+      b.textContent?.includes('待整理备忘')
     )!;
-    click(memoTab);
+    click(inboxTab);
     expect(container.textContent).toContain('旧备忘');
-
-    // Toggle existing note
-    const toggleBtn = container.querySelector<HTMLButtonElement>('button[aria-label="标记为已解决"]')!;
-    click(toggleBtn);
-    await tick();
-    expect(patches.at(-1).projectOverview.notes[0]).toMatchObject({ id: 'nt_1', resolved: true });
-
-    // Quick-add a note
-    const input = container.querySelector<HTMLInputElement>('input[aria-label="新增问题或备忘"]')!;
-    flushSync(() => {
-      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
-      setter.call(input, '检查移动端安全区');
-      input.dispatchEvent(new Event('input', { bubbles: true }));
-    });
-    const addBtn = container.querySelector<HTMLButtonElement>('.memoComposer button.primary')!;
-    click(addBtn);
-    await tick();
-    expect(patches.at(-1).projectOverview.notes[0]).toMatchObject({ text: '检查移动端安全区', resolved: false });
   });
 });
 
