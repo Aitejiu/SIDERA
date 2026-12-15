@@ -30,6 +30,7 @@ export async function api(path: string, body?: any, method = body === undefined 
   const file = body instanceof File;
   const r = await fetch('/api/' + path, {
     method,
+    credentials: 'same-origin',
     headers: file ? {
       'Content-Type': 'application/octet-stream',
       'X-Filename': encodeURIComponent(body.name),
@@ -40,9 +41,16 @@ export async function api(path: string, body?: any, method = body === undefined 
     body: file ? body : JSON.stringify(body)
   });
   const v = await r.json();
-  if (!r.ok) throw Object.assign(Error(v.message || v.error?.message || v.error || r.statusText), {
-    status: r.status
-  });
+  if (!r.ok) {
+    const code = typeof v?.error === 'string' ? v.error : v?.error?.code;
+    if (r.status === 401 && code === 'remote_auth_required') {
+      window.dispatchEvent(new CustomEvent('sidera:remote-auth-required'));
+    }
+    throw Object.assign(Error(v.message || v.error?.message || v.error || r.statusText), {
+      status: r.status,
+      code
+    });
+  }
   return raw ? v : v.data;
 }
 export function useGet(path?: string, version = 0) {

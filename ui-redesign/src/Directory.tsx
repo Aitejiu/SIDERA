@@ -3,7 +3,7 @@ import {ArrowUp, Check, ChevronRight, Folder, FolderOpen, GitBranch, HardDrive, 
 import {api,base,Icon,matches,Modal,ModalFoot,Alert,SearchBox,Tabs,useApp,useGet,Empty} from './core'
 
 export function Directory({value, change}:any){
- const {chats,work,close}=useApp()
+ const {chats,work,close,remote}=useApp()
  const [q,Q]=useState(''),[path,P]=useState(value),[busy,B]=useState(false),[error,E]=useState('')
  const recent=[...new Set<string>(chats.map(c=>c.directory).filter(Boolean))]
  const [picked,select]=useState(value)
@@ -31,7 +31,7 @@ export function Directory({value, change}:any){
  const absolute=q.startsWith('/')||q.startsWith('~/')
  const direct=q.replace(/^~\//,(home||'')+'/')
  return <Modal title="选择工作区" close={close}>
- <div className="line wrap"><Tabs items={[<><History/>最近使用</>,<><HardDrive/>浏览目录</>]} value={tab} on={v=>{Q('');T(v);E('')}}/><div className="grow"/><button className="border" disabled={busy} onClick={()=>choose()}><FolderOpen/>从访达选择</button></div>
+ <div className="line wrap"><Tabs items={[<><History/>最近使用</>,<><HardDrive/>浏览目录</>]} value={tab} on={v=>{Q('');T(v);E('')}}/><div className="grow"/>{remote?.authMode!=='paired_device'&&<button className="border" disabled={busy} onClick={()=>choose()}><FolderOpen/>从访达选择</button>}</div>
  <div onKeyDown={e=>{
   if(e.key==='Enter'&&e.target instanceof HTMLInputElement&&!e.nativeEvent.isComposing){
    if(absolute)browse(direct)

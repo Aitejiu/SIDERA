@@ -2,7 +2,7 @@ import {ContextHost} from './ContextMenu'
 import {visibleTitle} from './task-space/shareText'
 import { useState, useEffect,useRef } from 'react';
 import { createRoot } from 'react-dom/client';
-import { MessagesSquare, Sun, PanelLeft, Menu as Bars, Plus, X, Search, CornerDownLeft } from 'lucide-react';
+import { MessagesSquare, Sun, PanelLeft, Menu as Bars, Plus, X, Search, CornerDownLeft, Smartphone } from 'lucide-react';
 import { api, ctx, saved, Modal, Icon, ConfirmHost, Empty, matches, by } from './core';
 import { Chat } from './Chat';
 import { Studio } from './Studio';
@@ -11,7 +11,9 @@ import './workspace.css';
 import './studio.css';
 import './task-space/space.css';
 import './dialogs.css';
+import './remote-access/remote.css';
 import {nav,Switcher} from './Navigation'
+import {RemotePairingGate,registerServiceWorker,useNeedsMeNotifications,useRemoteAccess,useResumeRefresh} from './remote-access/RemoteAccess'
 function App() {
   const [path, route] = useState(location.pathname.startsWith('/runtime-configs')?'runtimes':location.pathname.slice(1) || 'chats'),
     [section, key] = path.split('/'),
@@ -31,7 +33,7 @@ function App() {
   const visit=useRef<Record<string,string>>({})
   visit.current[section]=path
   const [project,openProject]=useState('')
-  const [pulse,bump]=useState(0),[chatPulse,signal]=useState(0)
+  const [pulse,bump]=useState(0),[chatPulse,signal]=useState(0),[taskSignal,bumpTask]=useState<{n:number,project?:string}>({n:0})
   const [unread,setUnread]=useState<string[]>([])
   const invalidate=()=>bump(n=>n+1)
   const loadId=useRef(0)
@@ -62,8 +64,26 @@ function App() {
     });
     err('');
   }
+  const openProjectFromNotice = (target: string) => {
+    pop(null); mob(false);
+    if (location.pathname !== '/chats') history.pushState({}, '', '/chats');
+    route('chats');
+    openProject(target);
+  };
+  const remote = useRemoteAccess({
+    pop,
+    onUnauthenticated: () => { pop(null); update(undefined); err(''); },
+    onOpenProject: openProjectFromNotice
+  });
+  useNeedsMeNotifications({
+    enabled: remote.notifyEnabled && remote.authenticated,
+    taskPulse: taskSignal.n,
+    lastProjectKey: taskSignal.project,
+    onOpenProject: openProjectFromNotice
+  });
+  useResumeRefresh(remote.authenticated, () => { refresh().catch(() => undefined); invalidate(); });
   useEffect(() => {
-    refresh().catch(e => err(e.message));
+    registerServiceWorker();
     const media = matchMedia('(prefers-color-scheme:dark)');
     media.onchange = e => sys(e.matches);
     window.onpopstate = () => {
@@ -84,7 +104,14 @@ function App() {
   const active=useRef(activeId)
   active.current=activeId
   useEffect(()=>{if(activeId)setUnread(xs=>xs.filter(x=>x!==activeId))},[activeId])
+  useEffect(() => {
+    if (remote.authenticated) {
+      err('');
+      refresh().catch(e => { if (e?.code !== 'remote_auth_required') err(e.message); });
+    }
+  }, [remote.authenticated]);
   useEffect(()=>{
+    if(!remote.authenticated)return
     const stream=new EventSource('/api/ui-events')
     let timer:number, taskTimer:number
     function schedule(){
@@ -94,7 +121,7 @@ function App() {
     function onEvent(message:MessageEvent){
       const e=JSON.parse(message.data)
       if(e.type==='task_space.updated'){
-        clearTimeout(taskTimer);taskTimer=window.setTimeout(invalidate,90)
+        clearTimeout(taskTimer);taskTimer=window.setTimeout(()=>{invalidate();bumpTask(s=>({n:s.n+1,project:typeof e.projectKey==='string'?e.projectKey:undefined}))},90)
         return
       }
       if(e.type==='ui.open_chat'&&e.focus===true)go('chats/'+e.chatId)
@@ -110,8 +137,9 @@ function App() {
       stream.addEventListener(type,onEvent)
     let connected=false
     stream.onopen=()=>{if(connected){schedule();invalidate()}connected=true}
+    stream.onerror=()=>remote.onStreamError()
     return()=>{stream.close();clearTimeout(timer);clearTimeout(taskTimer)}
-  },[])
+  },[remote.authenticated,remote.onStreamError])
   useEffect(() => {
     const k = current?.chatId;
     if (k && !tabs.includes(k)) setTabs([...tabs, k]);
@@ -147,9 +175,12 @@ function App() {
   useEffect(() => {
     document.documentElement.classList.toggle('dark', dark);
   }, [dark]);
+  if (remote.claiming || (remote.ready && remote.status && !remote.status.authenticated)) {
+    return <><RemotePairingGate status={remote.status} claiming={remote.claiming} initialError={remote.claimError} onClaim={remote.claimWithCode}/>{toast && <div role="status" className="toast">{toast}</div>}</>;
+  }
   if (!db) return <div className="empty">{error || '正在连接本地工作台…'}</div>;
   const groups=[
-    ['快捷操作', [['新建对话',Plus,()=>go('chats/new')],['切换外观',Sun,()=>setTheme(+!dark)],['切换会话侧栏',PanelLeft,()=>side(!sidebar)]]],
+    ['快捷操作', [['新建对话',Plus,()=>go('chats/new')],['切换外观',Sun,()=>setTheme(+!dark)],['切换会话侧栏',PanelLeft,()=>side(!sidebar)],['手机远程与设备配对',Smartphone,remote.openModal]]],
     ['工作台导航',nav.map(([s,n,I])=>[n,I,()=>go(s)])],
     ['最近对话',db.chats.filter(c=>c.status!=='archived').map(c=>[c.title,MessagesSquare,()=>go('chats/'+c.chatId)])]
   ]
@@ -180,7 +211,9 @@ function App() {
     pop,
     close,
     mob,
-    mobile
+    mobile,
+    remote: remote.status,
+    remoteAccess: remote
   }}>
  <div className={'app workspace '+(mobile?'mobile ':'')+(section==='chats'?'':'management')} style={{
       '--read': ['760px', '924px', '100%'][width]

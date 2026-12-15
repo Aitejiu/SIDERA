@@ -2,6 +2,7 @@ import {askConfirm} from './core'
 import {ShareCard} from './task-space/Sharing'
 import {useShareDraft,compose,parseShare,stage,visibleText} from './task-space/shareText'
 import {useTerminal} from './workspace-terminal/WorkspaceTerminal'
+import {usePageVisible} from './remote-access/RemoteAccess'
 import { useState, useEffect, useRef } from 'react';
 import { ArrowUp, ArrowDown, AtSign, Terminal, Plus, Command, WandSparkles, SquarePen, Shrink, Paperclip, FolderOpen, ShieldCheck, Gauge, ChevronDown, ListChecks, Square, X, Brain, FilePlus, Check, Pencil, CornerUpLeft, FileCode, Orbit, GitBranch, Layers, Bug, GitCompare, ListTodo, TriangleAlert, RotateCcw, Play, Inbox } from 'lucide-react';
 import { SearchBox,api, id, run, notice, by, active, base, matches, Icon, Pop, Options, Pick, Avatar, Field, useApp, useGet, modes, permissions } from './core';
@@ -134,10 +135,11 @@ export function Composer({
   }, [k, c?.revision, settingsKey]);
   const isManagerChat = Boolean(k && !c?.parentChatId && role?.studioAuthority);
   const hasDraft = draft.trim().length > 0;
+  const pageVisible = usePageVisible();
   const presenceActiveChat = useRef<string | undefined>(undefined);
   const sentDraftRef = useRef(false);
   useEffect(() => {
-    if (isManagerChat && k && hasDraft) {
+    if (isManagerChat && k && hasDraft && pageVisible) {
       sentDraftRef.current = false;
       presenceActiveChat.current = k;
       reportPresence(k, true, 'typing');
@@ -148,7 +150,7 @@ export function Composer({
     presenceActiveChat.current = undefined;
     sentDraftRef.current = false;
     if (shouldRelease && k) reportPresence(k, false, 'idle');
-  }, [isManagerChat, k, hasDraft]);
+  }, [isManagerChat, k, hasDraft, pageVisible]);
   const [inboxState, setInboxState] = useState<{ chatId: string; data: OrchestrationInbox } | null>(null);
   const [inboxFlushing, setInboxFlushing] = useState(false);
   const inboxSeq = useRef(0);
@@ -178,14 +180,15 @@ export function Composer({
       setInboxState(null);
       return;
     }
+    if (!pageVisible) return;
     let live = true;
     void loadInbox(k, () => live);
     return () => {
       live = false;
     };
-  }, [isManagerChat, k, pulse]);
+  }, [isManagerChat, k, pulse, pageVisible]);
   useEffect(() => {
-    if (!shouldPollInbox || !k) return;
+    if (!shouldPollInbox || !k || !pageVisible) return;
     let live = true;
     const timer = setInterval(() => {
       void loadInbox(k, () => live);
@@ -194,7 +197,7 @@ export function Composer({
       live = false;
       clearInterval(timer);
     };
-  }, [shouldPollInbox, k]);
+  }, [shouldPollInbox, k, pageVisible]);
   const flushInbox = () => {
     if (!k || inboxFlushing) return;
     const targetChatId = k;
