@@ -121,7 +121,7 @@ export function useUpdates(rt:Row[]){
    detail:x.displayCommand&&<pre>{x.displayCommand}</pre>}))void submit([x.runtimeId],true,refresh,go)
  }
  return {item,count,failed,update,errors,busy,jobs,
-  button:<button disabled={checking} onClick={()=>readUpdates(true)}><RefreshCw/>{checking?'检查中…':'检查更新'}</button>,
+  button:<button disabled={checking} onClick={()=>readUpdates(true)}><RefreshCw className={checking?'spin':''}/>{checking?'检查中…':'检查更新'}</button>,
   batch:<button className="primary" disabled={!count||failed} onClick={batch}><ArrowUp/>全部更新 ({count})</button>}
 }
 const strip=s=>s.replace(/\x1b\[[\d;?]*[ -/]*[@-~]/g,'').replace(/\x1b\][^\x07]*\x07/g,'')
@@ -172,7 +172,7 @@ function Receipt({job:j,name}:{job:Job,name:string}){
  const migrated=j.migratedRuntimeConfigIds.length
  return <div className="updateReceipt">
   <details className={j.status} ref={details} onToggle={e=>expand(e.currentTarget.open)}>
-   <summary><Icon/><b>{name}</b>{' '}
+   <summary><Icon className={j.status==='running'?'spin':''}/><b>{name}</b>{' '}
     <span className="receiptVersion">{j.previousVersion}{end&&end!==j.previousVersion?' → '+end:''}</span>
     <span>{j.strategyLabel} · {labels[j.status]}</span>
     {j.preferenceMigrated&&<span>首选版本已迁移</span>}

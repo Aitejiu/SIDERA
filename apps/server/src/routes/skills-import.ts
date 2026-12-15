@@ -3,7 +3,6 @@ import {
   existsSync,
   lstatSync,
   readdirSync,
-  readFileSync,
   realpathSync,
   statSync,
   type Dirent
@@ -11,7 +10,7 @@ import {
 import os from 'node:os';
 import path from 'node:path';
 
-import type { FastifyInstance } from 'fastify';
+import type { FastifyInstance, FastifyReply } from 'fastify';
 
 import {
   CatalogModuleError,
@@ -21,25 +20,30 @@ import {
   type RoleSummary
 } from '@sidera/catalog';
 import {
-  SKILL_LIMITS,
   extractSkillFrontmatterMetadata,
   rewriteSkillFrontmatterName,
   validateSkillPackage,
-  type ResourceSourceFile,
   type SkillPackageInput
 } from '@sidera/runtime';
 
+import {
+  BadSkillError,
+  SKILL_NAME_PATTERN,
+  SkillUpdaterError,
+  advanceMountedRoles,
+  collectSkillFiles,
+  createSkillUpdater,
+  insideRoot,
+  normalizeSkillSlug,
+  resourceManageContext,
+  type CollectedSkillFile,
+  type CreateSkillUpdaterOptions,
+  type SkillUpdater
+} from '../skill-updater.js';
+
 const UUID =
-  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
-const SKILL_NAME =
-  /^[a-z0-9]+(?:-[a-z0-9]+)*(?:::[a-z0-9]+(?:-[a-z0-9]+)*)*$/;
-const SKIPPED_NAMES = new Set([
-  '.git',
-  'node_modules',
-  '__pycache__',
-  '.venv',
-  '.DS_Store'
-]);
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const SKILL_NAME = SKILL_NAME_PATTERN;
 
 export interface HostSkillDirectory {
   readonly source: string;
@@ -67,17 +71,8 @@ interface DiscoveredHostSkill extends DiscoveredHostSkillDto {
   readonly packageInput?: SkillPackageInput;
 }
 
-interface CollectedFile extends ResourceSourceFile {
-  readonly bytes: number;
-}
-
-class BadSkill extends Error {
-  readonly reason: string;
-  constructor(reason: string) {
-    super(reason);
-    this.reason = reason;
-  }
-}
+type CollectedFile = CollectedSkillFile;
+const BadSkill = BadSkillError;
 
 function expandDirectory(value: string): string {
   if (value === '~') return os.homedir();
@@ -134,78 +129,12 @@ function normalizeHostDirectories(
   });
 }
 
-function skipName(name: string): boolean {
-  return SKIPPED_NAMES.has(name);
-}
-
-function slugify(value: string): string {
-  return value
-    .normalize('NFKD')
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, '-')
-    .replace(/^-+|-+$/g, '')
-    .slice(0, 64)
-    .replace(/-+$/g, '');
-}
+const slugify = normalizeSkillSlug;
 
 const MISSING_FRONTMATTER_NAME = '__sidera_missing_skill_frontmatter_name__';
 
 function rewriteFrontmatterName(content: string, name: string): string {
   return rewriteSkillFrontmatterName(content, name);
-}
-
-function insideRoot(root: string, candidate: string): boolean {
-  const relative = path.relative(root, candidate);
-  return relative === '' || (!relative.startsWith('..') && !path.isAbsolute(relative));
-}
-
-function collectSkillFiles(realSkillDir: string): CollectedFile[] {
-  const files: CollectedFile[] = [];
-  let totalBytes = 0;
-  const visit = (directory: string): void => {
-    const entries = readdirSync(directory, { withFileTypes: true }).sort((left, right) =>
-      left.name.localeCompare(right.name, 'en')
-    );
-    for (const entry of entries) {
-      if (skipName(entry.name)) continue;
-      const fullPath = path.join(directory, entry.name);
-      if (!insideRoot(realSkillDir, fullPath)) {
-        throw new BadSkill('symlink_inside_skill_not_allowed');
-      }
-      const stat = lstatSync(fullPath);
-      if (stat.isSymbolicLink()) {
-        throw new BadSkill('symlink_inside_skill_not_allowed');
-      }
-      if (stat.isDirectory()) {
-        visit(fullPath);
-        continue;
-      }
-      if (!stat.isFile()) continue;
-      if (files.length + 1 > SKILL_LIMITS.maxFiles || stat.size > SKILL_LIMITS.maxFileBytes) {
-        throw new BadSkill('skill_package_too_large');
-      }
-      totalBytes += stat.size;
-      if (totalBytes > SKILL_LIMITS.maxTotalBytes) {
-        throw new BadSkill('skill_package_too_large');
-      }
-      const relativePath = path.relative(realSkillDir, fullPath).split(path.sep).join('/');
-      const bytes = readFileSync(fullPath);
-      const text = bytes.toString('utf8');
-      const utf8 = Buffer.from(text, 'utf8').equals(bytes) && !text.includes('\u0000');
-      files.push(
-        utf8
-          ? { path: relativePath, encoding: 'utf8', content: text, bytes: bytes.length }
-          : {
-              path: relativePath,
-              encoding: 'base64',
-              content: bytes.toString('base64'),
-              bytes: bytes.length
-            }
-      );
-    }
-  };
-  visit(realSkillDir);
-  return files;
 }
 
 function findExistingSkill(
@@ -533,24 +462,118 @@ function optionalBoolean(value: unknown, field: string): boolean {
   return value;
 }
 
-function manageContext(resource: ResourceSummary): {
-  readonly actor: 'local-owner';
-  readonly action: 'manage';
-  readonly roleId?: string;
-} {
-  return {
-    actor: 'local-owner',
-    action: 'manage',
-    ...(resource.ownership?.kind === 'role' ? { roleId: resource.ownership.roleId } : {})
-  };
+const manageContext = resourceManageContext;
+
+export interface SkillImportRoutesOptions {
+  readonly skillUpdater?: SkillUpdater;
+  readonly skillUpdaterOptions?: Omit<
+    CreateSkillUpdaterOptions,
+    'catalog' | 'hostSkillDirectories'
+  >;
+}
+
+function parseUpdatesRefreshQuery(query: unknown): boolean {
+  if (query === undefined || query === null) return false;
+  if (typeof query !== 'object' || Array.isArray(query)) {
+    throw new CatalogModuleError('invalid_request', 'Invalid query parameters.');
+  }
+  const record = query as Record<string, unknown>;
+  for (const key of Object.keys(record)) {
+    if (key !== 'refresh') {
+      throw new CatalogModuleError('invalid_request', `Query contains unknown parameter '${key}'.`);
+    }
+  }
+  const value = record.refresh;
+  if (value === undefined || value === '0' || value === 'false' || value === false) return false;
+  if (value === '1' || value === 'true' || value === true) return true;
+  throw new CatalogModuleError('invalid_request', "'refresh' must be 1, 0, true, or false.");
+}
+
+async function withSkillUpdaterError<T>(
+  reply: FastifyReply,
+  fn: () => Promise<T>
+): Promise<T | FastifyReply> {
+  try {
+    return await fn();
+  } catch (error) {
+    if (error instanceof SkillUpdaterError) {
+      return reply.code(error.statusCode).send({
+        error: error.code,
+        message: error.message,
+        ...(error.job === undefined ? {} : { data: error.job })
+      });
+    }
+    throw error;
+  }
 }
 
 export function registerSkillImportRoutes(
   app: FastifyInstance,
   catalog: CatalogModule,
-  hostSkillDirectories?: readonly HostSkillDirectoryInput[]
+  hostSkillDirectories?: readonly HostSkillDirectoryInput[],
+  options?: SkillImportRoutesOptions
 ): void {
   const directories = normalizeHostDirectories(hostSkillDirectories);
+  const ownedUpdater = options?.skillUpdater === undefined;
+  const skillUpdater =
+    options?.skillUpdater ??
+    createSkillUpdater({
+      catalog,
+      hostSkillDirectories: directories,
+      ...options?.skillUpdaterOptions
+    });
+  if (ownedUpdater) {
+    app.addHook('onClose', async () => {
+      await skillUpdater.close();
+    });
+  }
+
+  app.get('/api/skills/updates', async (request, reply) => {
+    reply.header('cache-control', 'no-store');
+    const refresh = parseUpdatesRefreshQuery(request.query);
+    return withSkillUpdaterError(reply, async () => ({
+      data: await skillUpdater.listUpdates({ refresh })
+    }));
+  });
+
+  app.post('/api/skills/updates/batch', async (request, reply) => {
+    const body = request.body === undefined ? {} : bodyObject(request.body);
+    assertKeys(body, ['resourceIds']);
+    let resourceIds: string[] | undefined;
+    if (body.resourceIds !== undefined) {
+      if (!Array.isArray(body.resourceIds) || body.resourceIds.length > 500) {
+        throw new CatalogModuleError(
+          'invalid_request',
+          "'resourceIds' must be an array of at most 500 skill UUIDs."
+        );
+      }
+      resourceIds = [];
+      for (const raw of body.resourceIds) {
+        const id = stringValue(raw, 'resourceIds[]');
+        if (!UUID.test(id)) {
+          throw new CatalogModuleError('invalid_request', "Each entry in 'resourceIds' must be a UUID.");
+        }
+        if (!resourceIds.includes(id)) resourceIds.push(id);
+      }
+    }
+    return withSkillUpdaterError(reply, async () => ({
+      data: await skillUpdater.updateBatch(
+        resourceIds === undefined ? undefined : { resourceIds }
+      )
+    }));
+  });
+
+  app.post('/api/skills/:resourceId/update', async (request, reply) => {
+    const resourceId = (request.params as { resourceId?: string }).resourceId ?? '';
+    if (!UUID.test(resourceId)) {
+      throw new CatalogModuleError('invalid_request', "'resourceId' must be a UUID.");
+    }
+    const body = request.body === undefined ? {} : bodyObject(request.body);
+    assertKeys(body, []);
+    return withSkillUpdaterError(reply, async () => ({
+      data: await skillUpdater.updateSkill(resourceId)
+    }));
+  });
 
   app.get('/api/skills/host-discovered', async (_request, reply) => {
     reply.header('cache-control', 'no-store');
@@ -691,29 +714,11 @@ export function registerSkillImportRoutes(
       const latestRevisions = new Map(
         advanced.map((resource) => [resource.resourceId, resource.revision] as const)
       );
-      const roles = await catalog.service.listRoles({ includeArchived: false });
-      for (const role of roles) {
-        // The explicitly targeted role was updated above in one revision.
-        if (role.roleId === roleId) continue;
-        const upgraded = upgradedResourceRefs(role.resources, latestRevisions);
-        if (upgraded === undefined) continue;
-        try {
-          await catalog.service.updateRole(role.roleId, role.revision, {
-            resources: upgraded
-          });
-        } catch (error) {
-          if (!(error instanceof CatalogModuleError) || error.code !== 'revision_conflict') {
-            throw error;
-          }
-          const latestRole = await catalog.service.getRole({ roleId: role.roleId });
-          if (latestRole.archived) continue;
-          const retried = upgradedResourceRefs(latestRole.resources, latestRevisions);
-          if (retried === undefined) continue;
-          await catalog.service.updateRole(latestRole.roleId, latestRole.revision, {
-            resources: retried
-          });
-        }
-      }
+      await advanceMountedRoles(
+        catalog,
+        latestRevisions,
+        roleId === undefined ? undefined : { excludeRoleId: roleId }
+      );
     }
 
     return {
@@ -851,6 +856,14 @@ export function registerSkillImportRoutes(
       });
     }
 
+    if (counts.updated > 0) {
+      await advanceMountedRoles(
+        catalog,
+        new Map([[imported.resourceId, imported.revision]]),
+        roleId === undefined ? undefined : { excludeRoleId: roleId }
+      );
+    }
+
     return {
       data: {
         imported: [imported],
@@ -859,20 +872,4 @@ export function registerSkillImportRoutes(
       }
     };
   });
-}
-
-function upgradedResourceRefs(
-  refs: RoleSummary['resources'],
-  latestRevisions: ReadonlyMap<string, number>
-): Array<{ readonly resourceId: string; readonly revision: number }> | undefined {
-  let changed = false;
-  const next = refs.map((ref) => {
-    const latest = latestRevisions.get(ref.resourceId);
-    if (latest !== undefined && ref.revision < latest) {
-      changed = true;
-      return { resourceId: ref.resourceId, revision: latest };
-    }
-    return { resourceId: ref.resourceId, revision: ref.revision };
-  });
-  return changed ? next : undefined;
 }

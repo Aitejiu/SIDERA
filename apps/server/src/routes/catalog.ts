@@ -11,6 +11,8 @@ import {
   type RuntimeConfigDraft
 } from '@sidera/catalog';
 
+import { advanceMountedRoles } from '../skill-updater.js';
+
 function bodyObject(body: unknown): Record<string, unknown> {
   if (typeof body !== 'object' || body === null || Array.isArray(body)) {
     throw new CatalogModuleError('invalid_request', 'Request body must be a JSON object.');
@@ -118,13 +120,39 @@ export function registerCatalogRoutes(app: FastifyInstance, catalog: CatalogModu
   app.patch('/api/roles/:roleId', async (request) => {
     const body = bodyObject(request.body);
     const revision = expectedRevision(body);
-    return {
-      data: await service.updateRole(
-        params(request).roleId ?? '',
-        revision,
-        draftWithout(body, 'expectedRevision') as RoleDraft
-      )
-    };
+    const roleId = params(request).roleId ?? '';
+    const draft = draftWithout(body, 'expectedRevision') as RoleDraft;
+    let previousRuntimeConfigId: string | undefined;
+    if ('runtimeConfigId' in draft && draft.runtimeConfigId !== undefined) {
+      try {
+        previousRuntimeConfigId = (await service.getRole({ roleId, revision })).runtimeConfigId;
+      } catch {
+        // Defer validation/not-found/conflict reporting to updateRole below.
+      }
+    }
+    const updated = await service.updateRole(roleId, revision, draft);
+    if (
+      previousRuntimeConfigId !== undefined &&
+      updated.runtimeConfigId !== previousRuntimeConfigId
+    ) {
+      try {
+        const allRoles = await service.listRoles({ includeArchived: true });
+        if (!allRoles.some((role) => role.runtimeConfigId === previousRuntimeConfigId)) {
+          const previousConfig = await service.getRuntimeConfig({
+            runtimeConfigId: previousRuntimeConfigId
+          });
+          if (!previousConfig.archived) {
+            await service.archiveRuntimeConfig(
+              previousConfig.runtimeConfigId,
+              previousConfig.revision
+            );
+          }
+        }
+      } catch {
+        // Best-effort cleanup so the primary role update never fails on concurrent config state.
+      }
+    }
+    return { data: updated };
   });
   app.post('/api/roles/:roleId/archive', async (request) => {
     const body = bodyObject(request.body);
@@ -262,14 +290,14 @@ export function registerCatalogRoutes(app: FastifyInstance, catalog: CatalogModu
         action: 'manage',
         ...(roleId === undefined ? {} : { roleId })
       };
-      return {
-        data: await service.saveResourcePackage(
-          params(request).resourceId ?? '',
-          expectedRevision(body),
-          context,
-          body.package as ResourcePackageInput
-        )
-      };
+      const updated = await service.saveResourcePackage(
+        params(request).resourceId ?? '',
+        expectedRevision(body),
+        context,
+        body.package as ResourcePackageInput
+      );
+      await advanceMountedRoles(catalog, new Map([[updated.resourceId, updated.revision]]));
+      return { data: updated };
     }
   );
 

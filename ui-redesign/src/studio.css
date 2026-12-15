@@ -272,3 +272,30 @@ button.dayBar{position:relative;flex:1;height:100%;padding:0;justify-content:cen
  .studio .connectionRow>button{min-height:36px}
  .studio .connectionRow>.grow+button{margin-left:24px}
 }
+
+.spin{animation:studioSpin 1.1s linear infinite}
+@keyframes studioSpin{to{transform:rotate(360deg)}}
+@media(prefers-reduced-motion:reduce){.spin{animation:none}}
+
+.studio .heading button.border{padding:6px 12px}
+.skillUpdatesBand{margin-bottom:18px}
+.skillUpdatesBand.failed .line>svg{color:var(--bad)}
+.skillUpdatesTitle{gap:8px;margin-bottom:2px}
+.skillChannelChip{display:inline-flex;align-items:center;padding:1px 8px;min-height:22px;border-radius:999px;font-size:11px;color:var(--ink);background:var(--panel);border:1px solid var(--edge)}
+.skillBatchError{margin:0 0 12px;font-size:12px}
+.skillEmpty{display:flex;flex-direction:column;align-items:center;gap:14px}
+.skillEmpty p{color:var(--sub);max-width:420px}
+.skillEmptyActions{justify-content:center;gap:10px}
+.skillEmptyActions button svg{width:16px;height:16px;margin-bottom:0}
+.skillQuickSelect{gap:6px}
+.skillQuickSelect button{padding:4px 10px;font-size:12px;min-height:28px}
+.choiceList .skillImportRow>.grow{min-width:0;flex:1 1 0%}
+.skillImportRow b{display:block;font-size:13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.skillImportRow small.cut{display:block}
+.skillImportMeta{flex:none;gap:6px;flex-wrap:nowrap}
+@media(max-width:600px){
+ .choiceList label.skillImportRow{flex-wrap:wrap}
+ .choiceList .skillImportRow>.grow{flex:1 1 calc(100% - 28px);max-width:100%}
+ .choiceList .skillImportMeta{width:100%;padding-left:24px;flex-wrap:wrap}
+ .skillQuickSelect button{min-height:36px}
+}
