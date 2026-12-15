@@ -543,6 +543,18 @@ function parseShellCommandReceipt(
   return parsed as unknown as ChatShellCommandReceipt;
 }
 
+function withAppendedInstructions<T extends { readonly instructions: readonly string[] }>(
+  settings: T,
+  appendInstructions: string | undefined
+): T {
+  const trimmed = appendInstructions?.trim();
+  if (trimmed === undefined || trimmed === '') return settings;
+  return {
+    ...settings,
+    instructions: [...settings.instructions, trimmed]
+  };
+}
+
 export class ChatServiceImpl implements ChatService {
   readonly #store: ChatStore;
   readonly #catalog: ChatCatalogPort;
@@ -6253,7 +6265,10 @@ export class ChatServiceImpl implements ChatService {
               text: handoff.promptText,
               ...(input.images.length === 0 ? {} : { images: input.images })
             },
-            settings: input.assignment.settings,
+            settings: withAppendedInstructions(
+              input.assignment.settings,
+              callerInjection?.appendInstructions
+            ),
             ...(handoff.omittedTurnCount > 0
               ? { handoffHistory: capHandoffHistoryForRuntime(handoff.allTurns) }
               : {}),
@@ -6658,7 +6673,10 @@ export class ChatServiceImpl implements ChatService {
               text: handoff?.promptText ?? currentComposedPrompt,
               ...(images.length === 0 ? {} : { images })
             },
-            settings: assignment.settings,
+            settings: withAppendedInstructions(
+              assignment.settings,
+              callerInjection?.appendInstructions
+            ),
             ...(currentChat.nativeSessionRef === undefined
               ? {}
               : { nativeSessionRef: currentChat.nativeSessionRef }),

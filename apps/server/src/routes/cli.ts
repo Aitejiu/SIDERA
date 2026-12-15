@@ -34,7 +34,16 @@ import {
   type AuthenticatedCliCaller,
   type CliAuthManager
 } from '../cli/auth.js';
-import type { DispatchCoordinator, PeerBranchBinding } from '../cli/dispatch-coordinator.js';
+import {
+  inspectPrimaryMainBranchWorktree,
+  isAutoReviewPolicy,
+  isDispatchAskReason,
+  parseAllowPathsInput,
+  type AutoReviewPolicy,
+  type DispatchAskReason,
+  type DispatchCoordinator,
+  type PeerBranchBinding
+} from '../cli/dispatch-coordinator.js';
 import { getBuiltinSkillGuide, listBuiltinSkillGuides } from '../cli/skills-guides.js';
 import { buildAgentContextPayload } from '../cli/specs.js';
 import type { UiEventBus } from '../cli/ui-events.js';
@@ -579,6 +588,123 @@ export function registerCliRoutes(
     dispatchCoordinator.setWorktreeRemovalGuard((directory) =>
       worktreeManager.isWorktreeRemovalInProgress(directory)
     );
+  }
+
+  if (dispatchCoordinator !== undefined) {
+    const activeCoordinator = dispatchCoordinator;
+    activeCoordinator.setAutoReviewRelay(async ({ dispatch, baseCommitSha, headCommitSha }) => {
+      const policy = dispatch.mandate?.autoReview ?? 'none';
+      if (policy !== 'code' && policy !== 'code+qa') {
+        return { launchedDispatchIds: [] };
+      }
+      if (taskSpaceCoordinator === undefined) {
+        return { launchedDispatchIds: [], skippedReason: 'no_reviewer_role_configured' };
+      }
+      const board = await taskSpaceCoordinator
+        .getProjectBoard(dispatch.worktreePath, { mode: 'local_owner', actorLabel: 'system' })
+        .catch(() => undefined);
+      const reviewerRoleId = board?.space.roster.reviewerRoleId ?? null;
+      const verifierRoleId = board?.space.roster.verifierRoleId ?? null;
+      const requestedSlots: Array<{ readonly slot: string; readonly roleId: string }> = [];
+      if (reviewerRoleId !== null) {
+        requestedSlots.push({ slot: 'CodeReview', roleId: reviewerRoleId });
+      }
+      if (policy === 'code+qa' && verifierRoleId !== null && verifierRoleId !== reviewerRoleId) {
+        requestedSlots.push({ slot: 'QA Verify', roleId: verifierRoleId });
+      }
+      if (requestedSlots.length === 0) {
+        return { launchedDispatchIds: [], skippedReason: 'no_reviewer_role_configured' };
+      }
+
+      const runnableTargets: Array<{ readonly slot: string; readonly role: RoleSummary }> = [];
+      for (const item of requestedSlots) {
+        try {
+          const targetRole = await catalog.service.getRole({ roleId: item.roleId });
+          if (targetRole.archived) continue;
+          const resolved = await catalog.service.resolveExecution({
+            roleRef: { roleId: targetRole.roleId, revision: targetRole.revision },
+            requireCurrentRoleRevision: true,
+            overrides: { permissionMode: 'plan' }
+          });
+          if (resolved.runtimeId !== undefined && resolved.runnable) {
+            runnableTargets.push({ slot: item.slot, role: targetRole });
+          }
+        } catch {
+          // Skip unresolvable roster entries; report no_reviewer_role_configured if none remain.
+        }
+      }
+      if (runnableTargets.length === 0) {
+        return { launchedDispatchIds: [], skippedReason: 'no_reviewer_role_configured' };
+      }
+
+      const parentSummary = await chat.service.read(dispatch.parentChatId).catch(() => undefined);
+      if (parentSummary === undefined || parentSummary.status === 'archived') {
+        return { launchedDispatchIds: [], skippedReason: 'parent_chat_unavailable' };
+      }
+
+      const commitRange =
+        baseCommitSha !== null ? `${baseCommitSha}..${headCommitSha}` : headCommitSha;
+      const allowPathsText =
+        dispatch.mandate !== null && dispatch.mandate.allowPaths.length > 0
+          ? dispatch.mandate.allowPaths.join(', ')
+          : '(unrestricted)';
+      const reviewPrompt = [
+        `Read-only automatic review for completed dispatch \`${dispatch.dispatchId}\`.`,
+        `- Title: ${dispatch.title}`,
+        `- Commit Range: \`${commitRange}\``,
+        `- Branch: ${dispatch.branch ?? 'detached'}`,
+        `- Allowed Paths: ${allowPathsText}`,
+        `- Mode: strictly read-only (\`permissionMode: plan\`). Do NOT modify any files.`,
+        '',
+        '## Original Task Specification',
+        dispatch.spec,
+        '',
+        '## Required Output',
+        'Inspect the diff for the commit range above and respond with a concise `ACCEPT` or `REPAIR` verdict plus concrete file:line evidence (keep the summary brief and focused).'
+      ].join('\n');
+
+      const launchedDispatchIds: string[] = [];
+      for (const target of runnableTargets) {
+        const reviewTitle = `[${target.slot}] ${dispatch.title}`;
+        let reviewChat: ChatSummary | undefined;
+        try {
+          reviewChat = await chat.service.create({
+            roleId: target.role.roleId,
+            title: reviewTitle,
+            directory: dispatch.worktreePath,
+            parentChatId: dispatch.parentChatId,
+            permissionMode: 'plan'
+          });
+          const reviewDispatch = await activeCoordinator.startDispatch({
+            parentChatId: dispatch.parentChatId,
+            workerChatId: reviewChat.chatId,
+            title: reviewTitle,
+            spec: reviewPrompt,
+            ...(dispatch.repoRoot === null ? {} : { repoRoot: dispatch.repoRoot }),
+            worktreePath: dispatch.worktreePath,
+            branch: dispatch.branch,
+            managedWorktree: dispatch.managedWorktree,
+            mandate: {
+              baseCommitSha,
+              allowPaths: [],
+              planRevision: dispatch.mandate?.planRevision ?? null,
+              autoReview: 'none'
+            },
+            reviewForDispatchId: dispatch.dispatchId
+          });
+          launchedDispatchIds.push(reviewDispatch.dispatchId);
+        } catch {
+          if (reviewChat !== undefined) {
+            await rollbackCreatedChat(reviewChat.chatId);
+          }
+        }
+      }
+
+      if (launchedDispatchIds.length === 0) {
+        return { launchedDispatchIds: [], skippedReason: 'auto_review_launch_failed' };
+      }
+      return { launchedDispatchIds };
+    });
   }
 
   const assertChatWorktreeNotRemoving = (directory: string | undefined): void => {
@@ -3928,6 +4054,33 @@ export function registerCliRoutes(
       throw new CliHttpError(400, 'invalid_request', "'fresh' must be a boolean.");
     }
     const fresh = body.fresh === true;
+    const allowPaths = parseAllowPathsInput(body.allowPaths, 'allowPaths') ?? [];
+    let autoReview: AutoReviewPolicy = 'none';
+    if (body.autoReview !== undefined) {
+      const rawPolicy = typeof body.autoReview === 'string' ? body.autoReview.trim() : body.autoReview;
+      if (!isAutoReviewPolicy(rawPolicy)) {
+        throw new CliHttpError(
+          400,
+          'invalid_request',
+          "'autoReview' must be one of: none, code, code+qa."
+        );
+      }
+      autoReview = rawPolicy;
+    }
+    const targetPermissionMode =
+      (body.permissionMode as ExecutionPermissionMode | undefined) ??
+      resolvedRole.settings.permissionMode;
+    let cachedParentIsManager: boolean | undefined;
+    const isParentManagerCoordinator = async (): Promise<boolean> => {
+      if (caller.mode !== 'agent_session') return false;
+      if (cachedParentIsManager !== undefined) return cachedParentIsManager;
+      const parentRole = await catalog.service
+        .getRole({ roleId: parentChat.roleId })
+        .catch(() => undefined);
+      cachedParentIsManager =
+        parentRole !== undefined && !parentRole.archived && parentRole.studioAuthority === true;
+      return cachedParentIsManager;
+    };
 
     let taskId: string | undefined;
     if (body.taskId !== undefined) {
@@ -4010,24 +4163,45 @@ export function registerCliRoutes(
 
       if (rawBranch !== '') {
         let preferredSlug: string | undefined;
-        if (explicitName === '') {
-          const probeRepoRoot = await mgr
-            .resolveRepoRoot({
-              caller,
-              ...(repoSource !== undefined ? { repo: repoSource } : {}),
-              ...(typeof body.cwd === 'string' ? { fallbackCwd: body.cwd } : {})
-            })
-            .catch(() => undefined);
-          if (probeRepoRoot !== undefined) {
-            const bindings = coordinator.listPeerBranchBindings({
-              repoRoot: probeRepoRoot,
-              branch: rawBranch
-            });
-            for (const b of bindings) {
-              if (b.worktreePath) {
-                preferredSlug = mgr.resolveManagedSlugInRepoBucket(probeRepoRoot, b.worktreePath);
-                if (preferredSlug !== undefined) break;
-              }
+        const needProbe =
+          explicitName === '' ||
+          ((rawBranch === 'main' || rawBranch === 'master') &&
+            caller.mode === 'agent_session' &&
+            targetPermissionMode !== 'plan');
+        const probeRepoRoot = needProbe
+          ? await mgr
+              .resolveRepoRoot({
+                caller,
+                ...(repoSource !== undefined ? { repo: repoSource } : {}),
+                ...(typeof body.cwd === 'string' ? { fallbackCwd: body.cwd } : {})
+              })
+              .catch(() => undefined)
+          : undefined;
+        if (
+          (rawBranch === 'main' || rawBranch === 'master') &&
+          caller.mode === 'agent_session' &&
+          targetPermissionMode !== 'plan' &&
+          probeRepoRoot !== undefined &&
+          (await isParentManagerCoordinator())
+        ) {
+          const mainInfo = await inspectPrimaryMainBranchWorktree(probeRepoRoot);
+          if (mainInfo.isMain && mainInfo.branch === rawBranch) {
+            throw new CliHttpError(
+              409,
+              'coordinator_main_branch_write_protected',
+              'Main worktree is write-protected in Manager Coordinator mode; pass `--worktree new --branch feat/<subtopic>` for coding tasks, or `--permission plan` for read-only inspection.'
+            );
+          }
+        }
+        if (explicitName === '' && probeRepoRoot !== undefined) {
+          const bindings = coordinator.listPeerBranchBindings({
+            repoRoot: probeRepoRoot,
+            branch: rawBranch
+          });
+          for (const b of bindings) {
+            if (b.worktreePath) {
+              preferredSlug = mgr.resolveManagedSlugInRepoBucket(probeRepoRoot, b.worktreePath);
+              if (preferredSlug !== undefined) break;
             }
           }
         }
@@ -4097,6 +4271,22 @@ export function registerCliRoutes(
       await mgr.rollbackCreatedWorktree(repoRoot, worktreePath);
     };
 
+    if (
+      caller.mode === 'agent_session' &&
+      targetPermissionMode !== 'plan' &&
+      (await isParentManagerCoordinator())
+    ) {
+      const wtInfo = await inspectPrimaryMainBranchWorktree(worktreePath);
+      if (wtInfo.isMain && (wtInfo.branch === 'main' || wtInfo.branch === 'master')) {
+        await rollbackDispatchWorktree();
+        throw new CliHttpError(
+          409,
+          'coordinator_main_branch_write_protected',
+          'Main worktree is write-protected in Manager Coordinator mode; pass `--worktree new --branch feat/<subtopic>` for coding tasks, or `--permission plan` for read-only inspection.'
+        );
+      }
+    }
+
     if (preparedTask !== undefined && taskSpaceCoordinator !== undefined && taskSpaceCaller !== undefined) {
       try {
         await taskSpaceCoordinator.assertWorkspaceMatchesTask(
@@ -4124,9 +4314,6 @@ export function registerCliRoutes(
     try {
       // Idempotently reuse an idle/archived peer child chat matching (parentChatId, roleId, branch/worktree)
       // unless `--fresh` is requested or the target effective permissionMode is read-only `plan`.
-      const targetPermissionMode =
-        (body.permissionMode as ExecutionPermissionMode | undefined) ??
-        resolvedRole.settings.permissionMode;
       const shouldTryReuse =
         !fresh && targetPermissionMode !== 'plan' && (branch !== null || worktreeArg !== 'new');
 
@@ -4257,6 +4444,16 @@ export function registerCliRoutes(
         });
       }
 
+      let planRevision: number | null = preparedTask?.space.revision ?? null;
+      if (planRevision === null && taskSpaceCoordinator !== undefined) {
+        const board = await taskSpaceCoordinator
+          .getProjectBoard(worktreePath, { mode: 'local_owner', actorLabel: 'system' })
+          .catch(() => undefined);
+        if (board !== undefined && board.space.revision > 0) {
+          planRevision = board.space.revision;
+        }
+      }
+
       const dispatch = await coordinator.startDispatch({
         parentChatId,
         workerChatId: workerChat.chatId,
@@ -4268,6 +4465,11 @@ export function registerCliRoutes(
         worktreePath,
         branch,
         managedWorktree,
+        mandate: {
+          allowPaths,
+          autoReview,
+          planRevision
+        },
         ...(preparedTask === undefined
           ? {}
           : {
@@ -4356,6 +4558,18 @@ export function registerCliRoutes(
     if (question === '') {
       throw new CliHttpError(400, 'invalid_request', "'question' must be a non-empty string.");
     }
+    let reason: DispatchAskReason | undefined;
+    if (body.reason !== undefined) {
+      const rawReason = typeof body.reason === 'string' ? body.reason.trim() : body.reason;
+      if (!isDispatchAskReason(rawReason)) {
+        throw new CliHttpError(
+          400,
+          'invalid_request',
+          "'reason' must be one of: blocker, scope_exceeded, design_conflict."
+        );
+      }
+      reason = rawReason;
+    }
     const callerDispatchId =
       caller.mode === 'agent_session'
         ? (caller.dispatchId ?? auth.getChatDispatchId(caller.chatId))
@@ -4365,12 +4579,14 @@ export function registerCliRoutes(
       ...(caller.mode === 'agent_session' ? { callerChatId: caller.chatId } : {}),
       ...(callerDispatchId === undefined ? {} : { callerDispatchId }),
       ...(typeof body.dispatchId === 'string' ? { dispatchId: body.dispatchId } : {}),
-      question
+      question,
+      ...(reason === undefined ? {} : { reason })
     });
     return sendCliSuccess(reply, {
       ...result.dispatch,
       questionId: result.questionId,
-      question
+      question,
+      reason: result.dispatch.pendingQuestionReason ?? 'blocker'
     });
   });
 
@@ -4398,12 +4614,14 @@ export function registerCliRoutes(
     if (answerText.trim() === '') {
       throw new CliHttpError(400, 'invalid_request', "'body' must be a non-empty string.");
     }
+    const addAllowPaths = parseAllowPathsInput(body.addAllowPaths, 'addAllowPaths');
 
     const result = await coordinator.replyToQuestion({
       callerMode: caller.mode,
       ...(caller.mode === 'agent_session' ? { callerChatId: caller.chatId } : {}),
       questionId,
       body: answerText,
+      ...(addAllowPaths === undefined ? {} : { addAllowPaths }),
       ...(operationId === undefined ? {} : { operationId })
     });
     const responseBody = { ok: true as const, data: result };
@@ -4536,5 +4754,68 @@ export function registerCliRoutes(
     const responseBody = { ok: true as const, data: result };
     auth.saveIdempotency(caller, `dispatch.stop:${dispatchId}`, operationId, body, 200, responseBody);
     return responseBody;
+  });
+
+  app.get('/api/cli/orchestration/inbox', async (request, reply) => {
+    const { caller } = await authorizeWorktreePeerCaller(request, reply, true);
+    const coordinator = requireDispatchCoordinator();
+    const chatId = requiredUuid((request.query as { chatId?: unknown }).chatId, 'chatId');
+    if (caller.mode === 'agent_session' && chatId !== caller.chatId) {
+      throw new CliHttpError(
+        403,
+        'cli_caller_scope_denied',
+        'agent_session may only inspect its own orchestration inbox.'
+      );
+    }
+    return sendCliSuccess(reply, coordinator.getInboxStatus(chatId));
+  });
+
+  app.post('/api/cli/orchestration/presence', async (request, reply) => {
+    const { caller } = await authorizeWorktreePeerCaller(request, reply, false);
+    const coordinator = requireDispatchCoordinator();
+    const body = asObject(request.body);
+    const chatId = requiredUuid(body.chatId, 'chatId');
+    if (caller.mode === 'agent_session' && chatId !== caller.chatId) {
+      throw new CliHttpError(
+        403,
+        'cli_caller_scope_denied',
+        'agent_session may only report presence for its own chat.'
+      );
+    }
+    if (typeof body.active !== 'boolean') {
+      throw new CliHttpError(400, 'invalid_request', "'active' must be a boolean.");
+    }
+    let reason: 'typing' | 'message_sent' | 'idle' | undefined;
+    if (body.reason !== undefined) {
+      if (body.reason !== 'typing' && body.reason !== 'message_sent' && body.reason !== 'idle') {
+        throw new CliHttpError(
+          400,
+          'invalid_request',
+          "'reason' must be one of: typing, message_sent, idle."
+        );
+      }
+      reason = body.reason;
+    }
+    const status = coordinator.reportHumanPresence(chatId, {
+      active: body.active,
+      ...(reason === undefined ? {} : { reason })
+    });
+    return sendCliSuccess(reply, status);
+  });
+
+  app.post('/api/cli/orchestration/inbox/flush', async (request, reply) => {
+    const { caller } = await authorizeWorktreePeerCaller(request, reply, false);
+    const coordinator = requireDispatchCoordinator();
+    const body = asObject(request.body);
+    const chatId = requiredUuid(body.chatId, 'chatId');
+    if (caller.mode === 'agent_session' && chatId !== caller.chatId) {
+      throw new CliHttpError(
+        403,
+        'cli_caller_scope_denied',
+        'agent_session may only flush its own orchestration inbox.'
+      );
+    }
+    const status = await coordinator.flushInboxNow(chatId);
+    return sendCliSuccess(reply, status);
   });
 }

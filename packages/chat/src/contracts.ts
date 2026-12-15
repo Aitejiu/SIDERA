@@ -174,6 +174,7 @@ export interface ChatCallerEnvironmentContext {
 export interface ChatCallerEnvironmentInjection {
   readonly sessionEnvironment?: Readonly<Record<string, string>>;
   readonly prependPath?: readonly string[];
+  readonly appendInstructions?: string;
 }
 
 export interface ChatCallerEnvironmentProvider {

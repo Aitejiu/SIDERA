@@ -227,6 +227,11 @@ export interface RegisterChatRoutesOptions {
   readonly uiEvents?: UiEventBus;
   readonly resolveRepoWorktreeDirectories?: (directory: string) => Promise<readonly string[]>;
   readonly resolveDirectoryGitBranch?: (directory: string) => Promise<string | null>;
+  readonly onHumanMessageSubmitted?: (input: {
+    readonly chatId: string;
+    readonly inputId: string;
+    readonly text: string;
+  }) => void | Promise<void>;
 }
 
 export function registerChatRoutes(
@@ -571,19 +576,31 @@ export function registerChatRoutes(
   app.post('/api/chats/:chatId/inputs', async (request, reply) => {
     const body = bodyObject(request.body);
     assertKeys(body, ['inputId', 'kind', 'text', 'projectRefs', 'attachmentIds']);
+    const chatId = string((request.params as { chatId?: string }).chatId, 'chatId');
+    const inputId = string(body.inputId, 'inputId');
     const kind = string(body.kind, 'kind') as ChatInputKind;
-    const receipt = await service.submit(
-      string((request.params as { chatId?: string }).chatId, 'chatId'),
-      {
-        inputId: string(body.inputId, 'inputId'),
-        kind,
-        text: textValue(body.text),
-        ...(body.projectRefs === undefined ? {} : { projectRefs: body.projectRefs as readonly ChatProjectRefRequest[] }),
-        ...(body.attachmentIds === undefined
-          ? {}
-          : { attachmentIds: body.attachmentIds as readonly string[] })
+    const text = textValue(body.text);
+    const receipt = await service.submit(chatId, {
+      inputId,
+      kind,
+      text,
+      ...(body.projectRefs === undefined ? {} : { projectRefs: body.projectRefs as readonly ChatProjectRefRequest[] }),
+      ...(body.attachmentIds === undefined
+        ? {}
+        : { attachmentIds: body.attachmentIds as readonly string[] })
+    });
+    if (
+      receipt.status === 'accepted' &&
+      kind === 'message' &&
+      !text.trimStart().startsWith('<sidera_dispatch_wakeup') &&
+      options.onHumanMessageSubmitted !== undefined
+    ) {
+      try {
+        await options.onHumanMessageSubmitted({ chatId, inputId, text });
+      } catch {
+        // Presence and pass-through audit hooks must never fail an accepted chat input.
       }
-    );
+    }
     reply.code(202);
     return { data: receipt };
   });

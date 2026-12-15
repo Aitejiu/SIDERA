@@ -69,6 +69,22 @@ export type CliChatOrchestrationResolver = (
   chatId: string
 ) => CliChatOrchestrationMeta | undefined;
 
+export interface CliTurnInstructionsResult {
+  readonly appendInstructions?: string;
+  readonly sessionEnvironment?: Readonly<Record<string, string>>;
+}
+
+export type CliTurnInstructionsResolver = (
+  context: ChatCallerEnvironmentContext & {
+    readonly dispatchId?: string;
+    readonly orchestrationDepth: number;
+  }
+) =>
+  | string
+  | CliTurnInstructionsResult
+  | undefined
+  | Promise<string | CliTurnInstructionsResult | undefined>;
+
 export interface SharedCallerLeaseDocument {
   readonly v: 1;
   readonly baseUrl: string;
@@ -172,6 +188,7 @@ export class CliAuthManager {
   readonly #idempotency = new Map<string, StoredIdempotencyEntry>();
   readonly #callerEnvironmentProvider: ChatCallerEnvironmentProvider;
   #orchestrationResolver: CliChatOrchestrationResolver | undefined;
+  #turnInstructionsResolver: CliTurnInstructionsResolver | undefined;
   #runtime: RuntimeModule | undefined;
   #chat: ChatModule | undefined;
   #catalog: CatalogModule | undefined;
@@ -228,6 +245,10 @@ export class CliAuthManager {
 
   attachOrchestrationResolver(resolver: CliChatOrchestrationResolver): void {
     this.#orchestrationResolver = resolver;
+  }
+
+  attachTurnInstructionsResolver(resolver: CliTurnInstructionsResolver): void {
+    this.#turnInstructionsResolver = resolver;
   }
 
   setChatOrchestrationDepth(chatId: string, depth: number, dispatchId?: string): void {
@@ -566,6 +587,30 @@ export class CliAuthManager {
       orchestrationDepth
     });
 
+    let extraAppendInstructions: string | undefined;
+    let extraSessionEnv: Readonly<Record<string, string>> | undefined;
+    if (this.#turnInstructionsResolver !== undefined) {
+      try {
+        const resolved = await this.#turnInstructionsResolver({
+          ...ctx,
+          ...(dispatchId === undefined ? {} : { dispatchId }),
+          orchestrationDepth
+        });
+        if (typeof resolved === 'string') {
+          const trimmed = resolved.trim();
+          if (trimmed !== '') extraAppendInstructions = trimmed;
+        } else if (resolved !== undefined) {
+          const trimmed = resolved.appendInstructions?.trim();
+          if (trimmed !== undefined && trimmed !== '') extraAppendInstructions = trimmed;
+          if (resolved.sessionEnvironment !== undefined) {
+            extraSessionEnv = resolved.sessionEnvironment;
+          }
+        }
+      } catch {
+        // Turn instruction resolver failures must never disrupt chat turn execution.
+      }
+    }
+
     const prependPath = [cliBinDirPath(this.#dataDir)];
     const sideraCli = cliWrapperPath(this.#dataDir);
     if (isShared) {
@@ -593,12 +638,16 @@ export class CliAuthManager {
       return {
         prependPath,
         sessionEnvironment: {
+          ...(extraSessionEnv ?? {}),
           SIDERA_AGENT_MANAGED: '1',
           SIDERA_CLI: sideraCli,
           SIDERA_URL: this.#baseUrl,
           SIDERA_BASE_URL: this.#baseUrl,
           SIDERA_SHARED_CALLER_DIR: leasesDir
-        }
+        },
+        ...(extraAppendInstructions === undefined
+          ? {}
+          : { appendInstructions: extraAppendInstructions })
       };
     }
 
@@ -641,6 +690,7 @@ export class CliAuthManager {
     return {
       prependPath,
       sessionEnvironment: {
+        ...(extraSessionEnv ?? {}),
         SIDERA_AGENT_MANAGED: '1',
         SIDERA_CLI: sideraCli,
         SIDERA_URL: this.#baseUrl,
@@ -652,7 +702,10 @@ export class CliAuthManager {
         ...(dispatchId === undefined ? {} : { SIDERA_DISPATCH_ID: dispatchId }),
         SIDERA_ORCHESTRATION_DEPTH: String(orchestrationDepth),
         SIDERA_CALLER_TOKEN: token
-      }
+      },
+      ...(extraAppendInstructions === undefined
+        ? {}
+        : { appendInstructions: extraAppendInstructions })
     };
   }
 

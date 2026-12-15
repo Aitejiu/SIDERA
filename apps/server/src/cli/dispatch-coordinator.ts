@@ -1,5 +1,7 @@
+import { execFile } from 'node:child_process';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import { closeSync, lstatSync, openSync, realpathSync } from 'node:fs';
+import { closeSync, existsSync, lstatSync, openSync, realpathSync } from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 
 import type Database from 'better-sqlite3';
@@ -132,13 +134,83 @@ export const SERVER_CLI_MIGRATIONS: readonly ModuleMigration[] = [
       `CREATE INDEX IF NOT EXISTS idx_server_cli_peer_branch_lookup
         ON server_cli_peer_branch_bindings (repo_root, branch);`
     ]
+  },
+  {
+    id: '0004-cli-dispatch-mandate-and-outbox',
+    statements: [
+      `ALTER TABLE server_cli_dispatches ADD COLUMN mandate_json TEXT;`,
+      `ALTER TABLE server_cli_dispatches ADD COLUMN pending_question_reason TEXT;`,
+      `CREATE TABLE IF NOT EXISTS server_cli_wakeup_outbox (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        parent_chat_id TEXT NOT NULL,
+        dispatch_id TEXT NOT NULL,
+        wakeup_seq INTEGER NOT NULL,
+        priority INTEGER NOT NULL DEFAULT 2,
+        event_kind TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        delivered_at TEXT,
+        wakeup_input_id TEXT,
+        UNIQUE(dispatch_id, wakeup_seq)
+      );`,
+      `CREATE INDEX IF NOT EXISTS idx_server_cli_wakeup_outbox_pending
+        ON server_cli_wakeup_outbox (parent_chat_id, delivered_at, priority ASC, seq ASC);`
+    ]
   }
 ];
 
 export type DispatchStatus = 'running' | 'waiting_answer' | 'done' | 'escalated' | 'stopped';
 
+export const AUTO_REVIEW_POLICIES = ['none', 'code', 'code+qa'] as const;
+export type AutoReviewPolicy = (typeof AUTO_REVIEW_POLICIES)[number];
+
+export const DISPATCH_ASK_REASONS = ['blocker', 'scope_exceeded', 'design_conflict'] as const;
+export type DispatchAskReason = (typeof DISPATCH_ASK_REASONS)[number];
+
+export interface DispatchMandate {
+  readonly baseCommitSha: string | null;
+  readonly allowPaths: readonly string[];
+  readonly planRevision: number | null;
+  readonly autoReview: AutoReviewPolicy;
+}
+
+export interface DispatchInboxPendingItem {
+  readonly seq: number;
+  readonly dispatchId: string;
+  readonly title: string;
+  readonly branch: string | null;
+  readonly status: DispatchStatus;
+  readonly priority: number;
+  readonly eventKind: string;
+  readonly updatedAt: string;
+}
+
+export interface DispatchInboxStatus {
+  readonly chatId: string;
+  readonly parkedCount: number;
+  readonly pendingItems: readonly DispatchInboxPendingItem[];
+  readonly humanHoldActive: boolean;
+  readonly holdExpiresAt: string | null;
+  readonly runningDispatchesCount: number;
+}
+
+export interface DispatchAutoReviewRelayInput {
+  readonly dispatch: DispatchRecord;
+  readonly baseCommitSha: string | null;
+  readonly headCommitSha: string;
+}
+
+export interface DispatchAutoReviewRelayResult {
+  readonly launchedDispatchIds: readonly string[];
+  readonly skippedReason?: string;
+}
+
 export const DISPATCH_STALL_THRESHOLD_MS = 180_000;
+export const DEFAULT_HUMAN_PRESENCE_TTL_MS = 15_000;
+const MAX_HUMAN_PRESENCE_TTL_MS = 300_000;
 const MAX_AUTO_READONLY_SUMMARY_CHARS = 4_000;
+const GIT_TIMEOUT_MS = 5_000;
+const GIT_MAX_BUFFER = 4 * 1024 * 1024;
 
 export interface DispatchEventEntry {
   readonly kind: string;
@@ -148,8 +220,13 @@ export interface DispatchEventEntry {
   readonly reportPath?: string;
   readonly questionId?: string;
   readonly question?: string;
+  readonly reason?: string;
   readonly reply?: string;
   readonly body?: string;
+  readonly addedAllowPaths?: readonly string[];
+  readonly reviewDispatchIds?: readonly string[];
+  readonly reviewForDispatchId?: string;
+  readonly skippedReason?: string;
   readonly escalationReason?: string;
   readonly inputId?: string;
 }
@@ -170,11 +247,13 @@ export interface DispatchRecord {
   readonly reportPath: string | null;
   readonly pendingQuestionId: string | null;
   readonly pendingQuestion: string | null;
+  readonly pendingQuestionReason: DispatchAskReason | null;
   readonly escalationReason: string | null;
   readonly activeInputId: string | null;
   readonly pendingWakeup: boolean;
   readonly lastEventKind: string | null;
   readonly wakeupSeq: number;
+  readonly mandate: DispatchMandate | null;
   readonly events: readonly DispatchEventEntry[];
   readonly createdAt: string;
   readonly updatedAt: string;
@@ -218,6 +297,7 @@ interface SqliteDispatchRow {
   readonly report_path: string | null;
   readonly pending_question_id: string | null;
   readonly pending_question: string | null;
+  readonly pending_question_reason: string | null;
   readonly escalation_reason: string | null;
   readonly active_input_id: string | null;
   readonly pending_wakeup: number;
@@ -225,8 +305,33 @@ interface SqliteDispatchRow {
   readonly wakeup_seq: number;
   readonly wakeup_input_id: string | null;
   readonly wakeup_batch_seq: number | null;
+  readonly mandate_json: string | null;
   readonly events_json: string;
   readonly created_at: string;
+  readonly updated_at: string;
+}
+
+interface SqliteOutboxRow {
+  readonly seq: number;
+  readonly parent_chat_id: string;
+  readonly dispatch_id: string;
+  readonly wakeup_seq: number;
+  readonly priority: number;
+  readonly event_kind: string;
+  readonly payload_json: string;
+  readonly created_at: string;
+  readonly delivered_at: string | null;
+  readonly wakeup_input_id: string | null;
+}
+
+interface SqliteInboxJoinRow {
+  readonly seq: number;
+  readonly dispatch_id: string;
+  readonly title: string;
+  readonly branch: string | null;
+  readonly status: string;
+  readonly priority: number;
+  readonly event_kind: string;
   readonly updated_at: string;
 }
 
@@ -306,6 +411,337 @@ function pickNewerIso(current: string | undefined, candidate: string | undefined
   return candMs >= curMs ? candidate : current;
 }
 
+export function isAutoReviewPolicy(value: unknown): value is AutoReviewPolicy {
+  return (
+    typeof value === 'string' && (AUTO_REVIEW_POLICIES as readonly string[]).includes(value)
+  );
+}
+
+export function isDispatchAskReason(value: unknown): value is DispatchAskReason {
+  return (
+    typeof value === 'string' && (DISPATCH_ASK_REASONS as readonly string[]).includes(value)
+  );
+}
+
+export function normalizeAllowPaths(
+  raw: readonly string[],
+  fieldName = 'allowPaths'
+): readonly string[] {
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const entry of raw) {
+    if (typeof entry !== 'string' || /[\0\r\n]/.test(entry)) {
+      throw new CliHttpError(
+        400,
+        'invalid_request',
+        `'${fieldName}' entries must be clean relative path strings.`
+      );
+    }
+    const trimmed = entry.trim();
+    if (trimmed === '') continue;
+    let normalized = trimmed.replace(/\\/g, '/').replace(/\/{2,}/g, '/');
+    while (normalized.startsWith('./')) {
+      normalized = normalized.slice(2);
+    }
+    if (
+      normalized === '' ||
+      normalized.startsWith('/') ||
+      /^[a-zA-Z]:\//.test(normalized) ||
+      normalized === '.' ||
+      normalized === '..'
+    ) {
+      throw new CliHttpError(
+        400,
+        'invalid_request',
+        `'${fieldName}' entry '${trimmed}' must be a relative path without leading '/' or '..'.`
+      );
+    }
+    const checkSegments = normalized.endsWith('/')
+      ? normalized.slice(0, -1).split('/')
+      : normalized.split('/');
+    if (checkSegments.some((seg) => seg === '' || seg === '.' || seg === '..')) {
+      throw new CliHttpError(
+        400,
+        'invalid_request',
+        `'${fieldName}' entry '${trimmed}' cannot contain '.' or '..' path segments.`
+      );
+    }
+    if (!seen.has(normalized)) {
+      seen.add(normalized);
+      result.push(normalized);
+    }
+  }
+  return result;
+}
+
+export function parseAllowPathsInput(
+  raw: unknown,
+  fieldName = 'allowPaths'
+): readonly string[] | undefined {
+  if (raw === undefined) return undefined;
+  if (typeof raw === 'string') {
+    if (/[\0\r\n]/.test(raw)) {
+      throw new CliHttpError(
+        400,
+        'invalid_request',
+        `'${fieldName}' cannot contain control characters.`
+      );
+    }
+    return normalizeAllowPaths(raw.split(','), fieldName);
+  }
+  if (Array.isArray(raw)) {
+    return normalizeAllowPaths(raw as readonly string[], fieldName);
+  }
+  throw new CliHttpError(
+    400,
+    'invalid_request',
+    `'${fieldName}' must be a comma-separated string or array of relative path strings.`
+  );
+}
+
+function matchSingleSegment(segment: string, pattern: string): boolean {
+  let si = 0;
+  let pi = 0;
+  let starPi = -1;
+  let starSi = 0;
+  while (si < segment.length) {
+    if (pi < pattern.length && pattern[pi] === segment[si]) {
+      si += 1;
+      pi += 1;
+    } else if (pi < pattern.length && pattern[pi] === '*') {
+      starPi = pi;
+      pi += 1;
+      starSi = si;
+    } else if (starPi !== -1) {
+      pi = starPi + 1;
+      starSi += 1;
+      si = starSi;
+    } else {
+      return false;
+    }
+  }
+  while (pi < pattern.length && pattern[pi] === '*') {
+    pi += 1;
+  }
+  return pi === pattern.length;
+}
+
+export function matchesAllowPath(relativePosixPath: string, pattern: string): boolean {
+  const normalizedPath = relativePosixPath.replace(/\\/g, '/').replace(/^\/+/, '');
+  if (normalizedPath === '') return false;
+  if (pattern.endsWith('/')) {
+    return normalizedPath.startsWith(pattern) && normalizedPath.length > pattern.length;
+  }
+  const pathSegs = normalizedPath.split('/');
+  const patSegs = pattern.split('/');
+  let dp = new Array<boolean>(pathSegs.length + 1).fill(false);
+  dp[0] = true;
+  for (let pi = 0; pi < patSegs.length; pi += 1) {
+    const patSeg = patSegs[pi]!;
+    const next = new Array<boolean>(pathSegs.length + 1).fill(false);
+    if (patSeg === '**') {
+      const requireAtLeastOne = pi === patSegs.length - 1 && patSegs.length > 1;
+      if (requireAtLeastOne) {
+        for (let si = 1; si <= pathSegs.length; si += 1) {
+          next[si] = dp[si - 1]! || next[si - 1]!;
+        }
+      } else {
+        for (let si = 0; si <= pathSegs.length; si += 1) {
+          next[si] = dp[si]! || (si > 0 && next[si - 1]!);
+        }
+      }
+    } else {
+      for (let si = 1; si <= pathSegs.length; si += 1) {
+        next[si] = dp[si - 1]! && matchSingleSegment(pathSegs[si - 1]!, patSeg);
+      }
+    }
+    dp = next;
+  }
+  return dp[pathSegs.length] === true;
+}
+
+export function findDisallowedPaths(
+  changedPaths: readonly string[],
+  allowPaths: readonly string[]
+): readonly string[] {
+  if (allowPaths.length === 0) return [];
+  const disallowed: string[] = [];
+  for (const filePath of changedPaths) {
+    if (!allowPaths.some((pattern) => matchesAllowPath(filePath, pattern))) {
+      disallowed.push(filePath);
+    }
+  }
+  return disallowed;
+}
+
+export function hasActiveMandate(mandate: DispatchMandate | null | undefined): boolean {
+  return mandate !== null && mandate !== undefined && (mandate.allowPaths.length > 0 || mandate.autoReview !== 'none');
+}
+
+function cleanGitEnv(): NodeJS.ProcessEnv {
+  return {
+    ...(process.env.PATH !== undefined ? { PATH: process.env.PATH } : {}),
+    HOME: process.env.HOME ?? os.homedir(),
+    ...(process.env.TMPDIR !== undefined ? { TMPDIR: process.env.TMPDIR } : {}),
+    ...(process.env.SYSTEMROOT !== undefined ? { SYSTEMROOT: process.env.SYSTEMROOT } : {}),
+    LC_ALL: 'C',
+    LANG: 'C',
+    GIT_TERMINAL_PROMPT: '0',
+    GIT_CONFIG_NOSYSTEM: '1',
+    GIT_CONFIG_GLOBAL: '/dev/null',
+    GIT_ATTR_NOSYSTEM: '1',
+    GIT_NO_LAZY_FETCH: '1'
+  };
+}
+
+function runSafeGit(
+  cwd: string,
+  args: readonly string[],
+  timeoutMs = GIT_TIMEOUT_MS
+): Promise<{ readonly code: number; readonly stdout: string; readonly stderr: string }> {
+  return new Promise((resolve) => {
+    execFile(
+      'git',
+      [
+        '-C',
+        cwd,
+        '-c',
+        'protocol.allow=never',
+        '-c',
+        'core.hooksPath=/dev/null',
+        '-c',
+        'core.fsmonitor=false',
+        '-c',
+        'core.quotePath=false',
+        ...args
+      ],
+      {
+        cwd,
+        shell: false,
+        timeout: timeoutMs,
+        maxBuffer: GIT_MAX_BUFFER,
+        encoding: 'utf8',
+        env: cleanGitEnv()
+      },
+      (error, stdout, stderr) => {
+        if (error === null) {
+          resolve({ code: 0, stdout, stderr });
+          return;
+        }
+        const errCode = (error as { code?: unknown }).code;
+        if (typeof errCode === 'number') {
+          resolve({ code: errCode, stdout, stderr });
+          return;
+        }
+        if ((error as { killed?: boolean }).killed) {
+          resolve({ code: 124, stdout, stderr: stderr || 'Git command timed out.' });
+          return;
+        }
+        resolve({ code: 1, stdout: stdout ?? '', stderr: error.message });
+      }
+    );
+  });
+}
+
+export async function inspectGitWorktreeHead(worktreePath: string): Promise<string | null> {
+  if (!existsSync(worktreePath)) return null;
+  const res = await runSafeGit(worktreePath, ['rev-parse', '--verify', 'HEAD']);
+  if (res.code !== 0) return null;
+  const sha = res.stdout.trim();
+  return sha === '' ? null : sha;
+}
+
+function canonicalOrResolved(targetPath: string): string {
+  const resolved = path.resolve(targetPath);
+  try {
+    return realpathSync(resolved);
+  } catch {
+    return resolved;
+  }
+}
+
+export async function inspectPrimaryMainBranchWorktree(
+  directory: string
+): Promise<{ readonly isMain: boolean; readonly branch: string | null }> {
+  if (!existsSync(directory)) return { isMain: false, branch: null };
+  const [revRes, branchRes] = await Promise.all([
+    runSafeGit(directory, ['rev-parse', '--is-bare-repository', '--git-dir', '--git-common-dir']),
+    runSafeGit(directory, ['symbolic-ref', '--quiet', '--short', 'HEAD'])
+  ]);
+  if (revRes.code !== 0) return { isMain: false, branch: null };
+  const parts = revRes.stdout.trim().split('\n');
+  if (parts.length < 3) return { isMain: false, branch: null };
+  const isBare = parts[0]!.trim();
+  const gitDir = canonicalOrResolved(path.resolve(directory, parts[1]!.trim()));
+  const gitCommonDir = canonicalOrResolved(path.resolve(directory, parts[2]!.trim()));
+  const branch = branchRes.code === 0 ? branchRes.stdout.trim() || null : null;
+  return {
+    isMain: isBare === 'false' && gitDir === gitCommonDir,
+    branch
+  };
+}
+
+function parseMandateJson(raw: string | null): DispatchMandate | null {
+  if (raw === null || raw.trim() === '') return null;
+  try {
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return null;
+    const baseCommitSha =
+      typeof parsed.baseCommitSha === 'string' && parsed.baseCommitSha.trim() !== ''
+        ? parsed.baseCommitSha.trim()
+        : null;
+    const allowPaths = Array.isArray(parsed.allowPaths)
+      ? parsed.allowPaths.filter((item): item is string => typeof item === 'string')
+      : [];
+    const planRevision =
+      typeof parsed.planRevision === 'number' && Number.isInteger(parsed.planRevision)
+        ? parsed.planRevision
+        : null;
+    const autoReview: AutoReviewPolicy = isAutoReviewPolicy(parsed.autoReview)
+      ? parsed.autoReview
+      : 'none';
+    return { baseCommitSha, allowPaths, planRevision, autoReview };
+  } catch {
+    return null;
+  }
+}
+
+function parseAskReason(raw: string | null): DispatchAskReason | null {
+  return isDispatchAskReason(raw) ? raw : null;
+}
+
+function getReviewForDispatchId(events: readonly DispatchEventEntry[]): string | undefined {
+  for (const ev of events) {
+    if (ev.kind === 'started' && typeof ev.reviewForDispatchId === 'string' && ev.reviewForDispatchId !== '') {
+      return ev.reviewForDispatchId;
+    }
+  }
+  return undefined;
+}
+
+function getLatestAutoReviewLaunch(
+  events: readonly DispatchEventEntry[]
+): readonly string[] | undefined {
+  for (let i = events.length - 1; i >= 0; i -= 1) {
+    const ev = events[i]!;
+    if (ev.kind === 'sent' || ev.kind === 'replied') {
+      return undefined;
+    }
+    if (
+      ev.kind === 'auto_review_launched' &&
+      Array.isArray(ev.reviewDispatchIds) &&
+      ev.reviewDispatchIds.length > 0
+    ) {
+      return ev.reviewDispatchIds;
+    }
+  }
+  return undefined;
+}
+
+function outboxPriorityForStatus(status: string): number {
+  return status === 'waiting_answer' || status === 'escalated' ? 1 : 2;
+}
+
 function parseEventsJson(raw: string): readonly DispatchEventEntry[] {
   try {
     const parsed = JSON.parse(raw) as unknown;
@@ -332,11 +768,13 @@ function mapDispatchRow(row: SqliteDispatchRow): DispatchRecord {
     reportPath: row.report_path,
     pendingQuestionId: row.pending_question_id,
     pendingQuestion: row.pending_question,
+    pendingQuestionReason: parseAskReason(row.pending_question_reason),
     escalationReason: row.escalation_reason,
     activeInputId: row.active_input_id,
     pendingWakeup: row.pending_wakeup === 1,
     lastEventKind: row.last_event_kind,
     wakeupSeq: row.wakeup_seq,
+    mandate: parseMandateJson(row.mandate_json),
     events: parseEventsJson(row.events_json),
     createdAt: row.created_at,
     updatedAt: row.updated_at
@@ -357,6 +795,7 @@ export function buildWorkerPreamble(input: {
     readonly goalSummary?: string;
   };
   readonly projectConventionsMarkdown?: string | null;
+  readonly mandate?: DispatchMandate | null;
 }): string {
   const branchText = input.branch ?? 'detached';
   const lines: string[] = [
@@ -379,6 +818,25 @@ export function buildWorkerPreamble(input: {
     '   "$SIDERA_CLI" dispatch ask --question "<specific question & options>" --json',
     '   and then end your turn immediately (do NOT poll or sleep; the coordinator\'s reply will wake your session automatically).'
   ];
+
+  if (hasActiveMandate(input.mandate)) {
+    const mandate = input.mandate!;
+    const allowedText =
+      mandate.allowPaths.length > 0
+        ? mandate.allowPaths.map((p) => `\`${p}\``).join(', ')
+        : '(unrestricted)';
+    lines.push(
+      '',
+      '## Immutable Mandate',
+      `- Base Commit SHA: ${mandate.baseCommitSha ?? '(none)'}`,
+      ...(mandate.planRevision === null ? [] : [`- Plan Revision: ${mandate.planRevision}`]),
+      `- Auto-Review Policy: ${mandate.autoReview}`,
+      `- Allowed Paths: ${allowedText}`,
+      '- If any change requires editing files outside the allowed paths above, stop and request expansion via:',
+      '  "$SIDERA_CLI" dispatch ask --reason scope_exceeded --question "<why these paths are needed and exact paths>" --json',
+      '- Before calling `dispatch done`, ensure `git status` is clean, at least one new commit is created beyond the base commit, and all changed files stay within the allowed paths.'
+    );
+  }
 
   if (
     typeof input.projectConventionsMarkdown === 'string' &&
@@ -540,6 +998,10 @@ export interface DispatchCoordinatorOptions {
   readonly isWorktreeRemovalInProgress?: (directory: string | undefined) => boolean;
   readonly resolveProjectConventions?: (worktreePath: string) => Promise<string | null>;
   readonly onDispatchEvent?: (event: DispatchLifecycleEvent) => void | Promise<void>;
+  readonly isDispatchPlanSuperseded?: (dispatch: DispatchRecord) => Promise<boolean> | boolean;
+  readonly onAutoReviewRelay?: (
+    input: DispatchAutoReviewRelayInput
+  ) => Promise<DispatchAutoReviewRelayResult>;
 }
 
 interface WorkerEvaluationState {
@@ -552,8 +1014,15 @@ interface ParentCoalesceState {
   timer?: ReturnType<typeof setTimeout>;
   firstEventAtMs?: number;
   flushing: boolean;
+  flushPromise?: Promise<void>;
   flushRequestedAfter: boolean;
+  bypassHoldRequestedAfter: boolean;
   consecutiveFailures: number;
+}
+
+interface HumanPresenceState {
+  readonly humanActiveUntilMs: number;
+  readonly draftActive: boolean;
 }
 
 /**
@@ -572,10 +1041,15 @@ export class DispatchCoordinator {
   readonly #workerStates = new Map<string, WorkerEvaluationState>();
   readonly #lastActivityAtByWorker = new Map<string, string>();
   readonly #parentStates = new Map<string, ParentCoalesceState>();
+  readonly #presenceByParent = new Map<string, HumanPresenceState>();
   readonly #dispatchLocks = new Map<string, Promise<void>>();
   #isWorktreeRemovalInProgress?: (directory: string | undefined) => boolean;
   #resolveProjectConventions?: (worktreePath: string) => Promise<string | null>;
   #onDispatchEvent?: (event: DispatchLifecycleEvent) => void | Promise<void>;
+  #isDispatchPlanSuperseded?: (dispatch: DispatchRecord) => Promise<boolean> | boolean;
+  #onAutoReviewRelay?: (
+    input: DispatchAutoReviewRelayInput
+  ) => Promise<DispatchAutoReviewRelayResult>;
   #closed = false;
 
   constructor(options: DispatchCoordinatorOptions) {
@@ -592,6 +1066,8 @@ export class DispatchCoordinator {
     this.#isWorktreeRemovalInProgress = options.isWorktreeRemovalInProgress;
     this.#resolveProjectConventions = options.resolveProjectConventions;
     this.#onDispatchEvent = options.onDispatchEvent;
+    this.#isDispatchPlanSuperseded = options.isDispatchPlanSuperseded;
+    this.#onAutoReviewRelay = options.onAutoReviewRelay;
   }
 
   setWorktreeRemovalGuard(guard: (directory: string | undefined) => boolean): void {
@@ -601,9 +1077,19 @@ export class DispatchCoordinator {
   setTaskSpaceHooks(hooks: {
     readonly resolveProjectConventions?: (worktreePath: string) => Promise<string | null>;
     readonly onDispatchEvent?: (event: DispatchLifecycleEvent) => void | Promise<void>;
+    readonly isDispatchPlanSuperseded?: (dispatch: DispatchRecord) => Promise<boolean> | boolean;
   }): void {
     this.#resolveProjectConventions = hooks.resolveProjectConventions;
     this.#onDispatchEvent = hooks.onDispatchEvent;
+    if (hooks.isDispatchPlanSuperseded !== undefined) {
+      this.#isDispatchPlanSuperseded = hooks.isDispatchPlanSuperseded;
+    }
+  }
+
+  setAutoReviewRelay(
+    relay: (input: DispatchAutoReviewRelayInput) => Promise<DispatchAutoReviewRelayResult>
+  ): void {
+    this.#onAutoReviewRelay = relay;
   }
 
   async #emitDispatchEvent(
@@ -963,8 +1449,35 @@ export class DispatchCoordinator {
       readonly goalSummary?: string;
     };
     readonly projectConventionsMarkdown?: string | null;
+    readonly mandate?: {
+      readonly baseCommitSha?: string | null;
+      readonly allowPaths?: readonly string[];
+      readonly planRevision?: number | null;
+      readonly autoReview?: AutoReviewPolicy;
+    };
+    readonly reviewForDispatchId?: string;
     readonly operationId?: string;
   }): Promise<DispatchRecord> {
+    const allowPaths = normalizeAllowPaths(input.mandate?.allowPaths ?? [], 'allowPaths');
+    const rawAutoReview = input.mandate?.autoReview ?? 'none';
+    if (!isAutoReviewPolicy(rawAutoReview)) {
+      throw new CliHttpError(
+        400,
+        'invalid_request',
+        "'autoReview' must be one of: none, code, code+qa."
+      );
+    }
+    const baseCommitSha =
+      input.mandate?.baseCommitSha !== undefined
+        ? input.mandate.baseCommitSha
+        : await inspectGitWorktreeHead(input.worktreePath);
+    const frozenMandate: DispatchMandate = {
+      baseCommitSha,
+      allowPaths,
+      planRevision: input.mandate?.planRevision ?? null,
+      autoReview: rawAutoReview
+    };
+
     const dispatchId =
       input.operationId !== undefined
         ? `dsp_${createHash('sha256').update(`dispatch:${input.operationId}`).digest('hex').slice(0, 16)}`
@@ -975,7 +1488,14 @@ export class DispatchCoordinator {
         : randomUUID();
     const nowIso = this.#nowIso();
     const initialEvents: readonly DispatchEventEntry[] = [
-      { kind: 'started', at: nowIso, inputId: activeInputId }
+      {
+        kind: 'started',
+        at: nowIso,
+        inputId: activeInputId,
+        ...(input.reviewForDispatchId === undefined
+          ? {}
+          : { reviewForDispatchId: input.reviewForDispatchId })
+      }
     ];
 
     let conventionsMarkdown = input.projectConventionsMarkdown;
@@ -997,8 +1517,8 @@ export class DispatchCoordinator {
               dispatch_id, parent_chat_id, worker_chat_id, title, spec,
               repo_root, worktree_path, branch, managed_worktree,
               status, active_input_id, pending_wakeup, last_event_kind,
-              wakeup_seq, events_json, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', ?, 0, 'started', 0, ?, ?, ?)`
+              wakeup_seq, mandate_json, events_json, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', ?, 0, 'started', 0, ?, ?, ?, ?)`
           )
           .run(
             dispatchId,
@@ -1011,6 +1531,7 @@ export class DispatchCoordinator {
             input.branch,
             input.managedWorktree ? 1 : 0,
             activeInputId,
+            JSON.stringify(frozenMandate),
             JSON.stringify(initialEvents),
             nowIso,
             nowIso
@@ -1042,6 +1563,7 @@ export class DispatchCoordinator {
       worktreePath: input.worktreePath,
       branch: input.branch,
       spec: input.spec,
+      mandate: frozenMandate,
       ...(input.task === undefined ? {} : { task: input.task }),
       ...(conventionsMarkdown === undefined
         ? {}
@@ -1131,8 +1653,107 @@ export class DispatchCoordinator {
         reportPath = resolveSafeReportFile(dispatch.worktreePath, input.reportFile);
       }
 
+      let headCommitSha: string | undefined;
+      if (hasActiveMandate(dispatch.mandate)) {
+        const mandate = dispatch.mandate!;
+        // Gate 1: Clean worktree check
+        const statusRes = await runSafeGit(dispatch.worktreePath, [
+          'status',
+          '--porcelain',
+          '--untracked-files=normal'
+        ]);
+        if (statusRes.code !== 0) {
+          throw new CliHttpError(
+            409,
+            'dirty_worktree',
+            `Unable to verify clean git worktree (${statusRes.stderr.trim() || 'not a git worktree'}); commit or clean changes before calling dispatch done.`
+          );
+        }
+        const dirtyLines = statusRes.stdout
+          .split('\n')
+          .map((line) => line.replace(/\r$/, ''))
+          .filter((line) => line.length > 0);
+        if (dirtyLines.length > 0) {
+          const sample = dirtyLines
+            .slice(0, 10)
+            .map((line) => (line.length > 3 ? line.slice(3) : line.trim()));
+          const overflow = dirtyLines.length > 10 ? ` (and ${dirtyLines.length - 10} more)` : '';
+          throw new CliHttpError(
+            409,
+            'dirty_worktree',
+            `Worktree has uncommitted or untracked changes: ${sample.join(', ')}${overflow}. Commit or clean them before calling dispatch done.`
+          );
+        }
+
+        // Gate 2: New commit check
+        const headRes = await runSafeGit(dispatch.worktreePath, ['rev-parse', '--verify', 'HEAD']);
+        if (headRes.code !== 0 || headRes.stdout.trim() === '') {
+          throw new CliHttpError(
+            409,
+            'no_commits_produced',
+            'Worktree has no HEAD commit yet. Commit your changes before calling dispatch done.'
+          );
+        }
+        headCommitSha = headRes.stdout.trim();
+        if (mandate.baseCommitSha !== null && headCommitSha === mandate.baseCommitSha) {
+          throw new CliHttpError(
+            409,
+            'no_commits_produced',
+            `HEAD (${headCommitSha.slice(0, 12)}) matches mandate baseCommitSha; produce at least one new commit before calling dispatch done.`
+          );
+        }
+
+        // Gate 3: Allowlist scope check
+        if (mandate.allowPaths.length > 0 && mandate.baseCommitSha !== null) {
+          const diffRes = await runSafeGit(dispatch.worktreePath, [
+            'diff',
+            '--name-only',
+            `${mandate.baseCommitSha}..${headCommitSha}`
+          ]);
+          if (diffRes.code !== 0) {
+            throw new CliHttpError(
+              409,
+              'mandate_scope_exceeded',
+              `Unable to compute git diff for ${mandate.baseCommitSha.slice(0, 12)}..${headCommitSha.slice(0, 12)}.`
+            );
+          }
+          const changedPaths = diffRes.stdout
+            .split('\n')
+            .map((line) => line.replace(/\r$/, '').trim())
+            .filter(Boolean);
+          const violations = findDisallowedPaths(changedPaths, mandate.allowPaths);
+          if (violations.length > 0) {
+            throw new CliHttpError(
+              409,
+              'mandate_scope_exceeded',
+              `Changed files exceed mandate allowPaths: ${violations.join(', ')}. Revert out-of-scope changes or run "sidera dispatch ask --reason scope_exceeded --question \\"...\\"" to request expansion.`
+            );
+          }
+        }
+
+        // Gate 4: Plan superseded fence
+        if (this.#isDispatchPlanSuperseded !== undefined) {
+          const superseded = await this.#isDispatchPlanSuperseded(dispatch);
+          if (superseded) {
+            throw new CliHttpError(
+              409,
+              'mandate_plan_superseded',
+              `Dispatch '${dispatch.dispatchId}' belongs to a superseded or cancelled task plan.`
+            );
+          }
+        }
+      }
+
+      const isAutoReviewChild = getReviewForDispatchId(dispatch.events) !== undefined;
+      const shouldTriggerAutoReview =
+        !isAutoReviewChild &&
+        dispatch.mandate !== null &&
+        (dispatch.mandate.autoReview === 'code' || dispatch.mandate.autoReview === 'code+qa') &&
+        headCommitSha !== undefined &&
+        this.#onAutoReviewRelay !== undefined;
+
       const nowIso = this.#nowIso();
-      const events = [
+      const events: readonly DispatchEventEntry[] = [
         ...dispatch.events,
         {
           kind: 'done',
@@ -1142,28 +1763,133 @@ export class DispatchCoordinator {
         }
       ];
 
-      this.#db
-        .prepare(
-          `UPDATE server_cli_dispatches
-           SET status = 'done',
-               summary = ?,
-               report_path = ?,
-               pending_question_id = NULL,
-               pending_question = NULL,
-               escalation_reason = NULL,
-               pending_wakeup = 1,
-               last_event_kind = 'done',
-               wakeup_seq = wakeup_seq + 1,
-               wakeup_input_id = NULL,
-               wakeup_batch_seq = NULL,
-               events_json = ?,
-               updated_at = ?
-           WHERE dispatch_id = ?`
-        )
-        .run(finalSummary, reportPath, JSON.stringify(events), nowIso, dispatch.dispatchId);
+      let shouldScheduleParent = false;
+      this.#db.transaction(() => {
+        this.#db
+          .prepare(
+            `UPDATE server_cli_dispatches
+             SET status = 'done',
+                 summary = ?,
+                 report_path = ?,
+                 pending_question_id = NULL,
+                 pending_question = NULL,
+                 pending_question_reason = NULL,
+                 escalation_reason = NULL,
+                 pending_wakeup = 1,
+                 last_event_kind = 'done',
+                 wakeup_seq = wakeup_seq + 1,
+                 wakeup_input_id = NULL,
+                 wakeup_batch_seq = NULL,
+                 events_json = ?,
+                 updated_at = ?
+             WHERE dispatch_id = ?`
+          )
+          .run(finalSummary, reportPath, JSON.stringify(events), nowIso, dispatch.dispatchId);
+
+        if (!shouldTriggerAutoReview) {
+          const updatedRow = this.#db
+            .prepare('SELECT * FROM server_cli_dispatches WHERE dispatch_id = ?')
+            .get(dispatch.dispatchId) as SqliteDispatchRow | undefined;
+          if (updatedRow !== undefined) {
+            shouldScheduleParent = this.#enqueueOrReleaseReviewGroupInTx(updatedRow, nowIso);
+          }
+        }
+      })();
 
       this.#detachWorkerWatcher(dispatch.workerChatId);
-      this.#scheduleParentWakeup(dispatch.parentChatId);
+
+      if (shouldTriggerAutoReview && this.#onAutoReviewRelay !== undefined && !this.#closed) {
+        const committed = this.getDispatch(dispatch.dispatchId)!;
+        let relayResult: DispatchAutoReviewRelayResult;
+        try {
+          relayResult = await this.#onAutoReviewRelay({
+            dispatch: committed,
+            baseCommitSha: committed.mandate?.baseCommitSha ?? null,
+            headCommitSha: headCommitSha!
+          });
+        } catch {
+          relayResult = { launchedDispatchIds: [], skippedReason: 'auto_review_launch_failed' };
+        }
+        if (!this.#closed) {
+          const relayNowIso = this.#nowIso();
+          const launchedIds = relayResult.launchedDispatchIds.filter((id) => id.trim() !== '');
+          this.#db.transaction(() => {
+            const currentRow = this.#db
+              .prepare('SELECT * FROM server_cli_dispatches WHERE dispatch_id = ?')
+              .get(dispatch.dispatchId) as SqliteDispatchRow | undefined;
+            if (currentRow === undefined || currentRow.status !== 'done' || currentRow.pending_wakeup !== 1) {
+              return;
+            }
+            const currentEvents = parseEventsJson(currentRow.events_json);
+            if (launchedIds.length > 0) {
+              const nextEvents: readonly DispatchEventEntry[] = [
+                ...currentEvents,
+                { kind: 'auto_review_launched', at: relayNowIso, reviewDispatchIds: launchedIds }
+              ];
+              this.#db
+                .prepare(
+                  `UPDATE server_cli_dispatches
+                   SET events_json = ?, updated_at = ?
+                   WHERE dispatch_id = ?`
+                )
+                .run(JSON.stringify(nextEvents), relayNowIso, dispatch.dispatchId);
+
+              const allSettled = launchedIds.every((rid) => {
+                const child = this.#db
+                  .prepare('SELECT status FROM server_cli_dispatches WHERE dispatch_id = ?')
+                  .get(rid) as { readonly status: string } | undefined;
+                return (
+                  child === undefined ||
+                  (child.status !== 'running' && child.status !== 'waiting_answer')
+                );
+              });
+              if (allSettled) {
+                const refreshedParent = this.#db
+                  .prepare('SELECT * FROM server_cli_dispatches WHERE dispatch_id = ?')
+                  .get(dispatch.dispatchId) as SqliteDispatchRow | undefined;
+                if (refreshedParent !== undefined) {
+                  this.#replaceOutboxRowForDispatchInTx(refreshedParent, relayNowIso);
+                }
+                for (const rid of launchedIds) {
+                  const childRow = this.#db
+                    .prepare('SELECT * FROM server_cli_dispatches WHERE dispatch_id = ?')
+                    .get(rid) as SqliteDispatchRow | undefined;
+                  if (childRow !== undefined && childRow.pending_wakeup === 1 && childRow.status !== 'stopped') {
+                    this.#replaceOutboxRowForDispatchInTx(childRow, relayNowIso);
+                  }
+                }
+                shouldScheduleParent = true;
+              }
+            } else {
+              const skippedReason = relayResult.skippedReason ?? 'no_reviewer_role_configured';
+              const note = `[auto_review_skipped: ${skippedReason}]`;
+              const nextSummary = currentRow.summary ? `${currentRow.summary}\n${note}` : note;
+              const nextEvents: readonly DispatchEventEntry[] = [
+                ...currentEvents,
+                { kind: 'auto_review_skipped', at: relayNowIso, skippedReason, summary: note }
+              ];
+              this.#db
+                .prepare(
+                  `UPDATE server_cli_dispatches
+                   SET summary = ?, events_json = ?, updated_at = ?
+                   WHERE dispatch_id = ?`
+                )
+                .run(nextSummary, JSON.stringify(nextEvents), relayNowIso, dispatch.dispatchId);
+              const refreshedParent = this.#db
+                .prepare('SELECT * FROM server_cli_dispatches WHERE dispatch_id = ?')
+                .get(dispatch.dispatchId) as SqliteDispatchRow | undefined;
+              if (refreshedParent !== undefined) {
+                this.#replaceOutboxRowForDispatchInTx(refreshedParent, relayNowIso);
+                shouldScheduleParent = true;
+              }
+            }
+          })();
+        }
+      }
+
+      if (shouldScheduleParent) {
+        this.#scheduleParentWakeup(dispatch.parentChatId);
+      }
       this.#uiEvents.publish({ type: 'chats.changed', chatId: dispatch.workerChatId, reason: 'dispatch_done' });
       const updated = this.getDispatch(dispatch.dispatchId)!;
       await this.#emitDispatchEvent('done', updated);
@@ -1177,10 +1903,19 @@ export class DispatchCoordinator {
     readonly callerDispatchId?: string;
     readonly dispatchId?: string;
     readonly question: string;
+    readonly reason?: DispatchAskReason;
   }): Promise<{ readonly dispatch: DispatchRecord; readonly questionId: string }> {
     const question = input.question.trim();
     if (question === '') {
       throw new CliHttpError(400, 'invalid_request', "'question' must be a non-empty string.");
+    }
+    const reason: DispatchAskReason = input.reason ?? 'blocker';
+    if (!isDispatchAskReason(reason)) {
+      throw new CliHttpError(
+        400,
+        'invalid_request',
+        "'reason' must be one of: blocker, scope_exceeded, design_conflict."
+      );
     }
     const initial = this.#resolveWorkerTargetDispatch(input);
 
@@ -1203,28 +1938,38 @@ export class DispatchCoordinator {
 
       const questionId = `q_${randomBytes(8).toString('hex')}`;
       const nowIso = this.#nowIso();
-      const events = [
+      const events: readonly DispatchEventEntry[] = [
         ...dispatch.events,
-        { kind: 'waiting_answer', at: nowIso, questionId, question }
+        { kind: 'waiting_answer', at: nowIso, reason, questionId, question }
       ];
 
-      this.#db
-        .prepare(
-          `UPDATE server_cli_dispatches
-           SET status = 'waiting_answer',
-               pending_question_id = ?,
-               pending_question = ?,
-               escalation_reason = NULL,
-               pending_wakeup = 1,
-               last_event_kind = 'waiting_answer',
-               wakeup_seq = wakeup_seq + 1,
-               wakeup_input_id = NULL,
-               wakeup_batch_seq = NULL,
-               events_json = ?,
-               updated_at = ?
-           WHERE dispatch_id = ?`
-        )
-        .run(questionId, question, JSON.stringify(events), nowIso, dispatch.dispatchId);
+      this.#db.transaction(() => {
+        this.#db
+          .prepare(
+            `UPDATE server_cli_dispatches
+             SET status = 'waiting_answer',
+                 pending_question_id = ?,
+                 pending_question = ?,
+                 pending_question_reason = ?,
+                 escalation_reason = NULL,
+                 pending_wakeup = 1,
+                 last_event_kind = 'waiting_answer',
+                 wakeup_seq = wakeup_seq + 1,
+                 wakeup_input_id = NULL,
+                 wakeup_batch_seq = NULL,
+                 events_json = ?,
+                 updated_at = ?
+             WHERE dispatch_id = ?`
+          )
+          .run(questionId, question, reason, JSON.stringify(events), nowIso, dispatch.dispatchId);
+
+        const updatedRow = this.#db
+          .prepare('SELECT * FROM server_cli_dispatches WHERE dispatch_id = ?')
+          .get(dispatch.dispatchId) as SqliteDispatchRow | undefined;
+        if (updatedRow !== undefined) {
+          this.#replaceOutboxRowForDispatchInTx(updatedRow, nowIso);
+        }
+      })();
 
       this.#detachWorkerWatcher(dispatch.workerChatId);
       this.#scheduleParentWakeup(dispatch.parentChatId);
@@ -1243,6 +1988,7 @@ export class DispatchCoordinator {
     readonly callerChatId?: string;
     readonly questionId: string;
     readonly body: string;
+    readonly addAllowPaths?: readonly string[];
     readonly operationId?: string;
   }): Promise<{ readonly dispatch: DispatchRecord; readonly questionId: string; readonly inputId: string }> {
     const questionId = input.questionId.trim();
@@ -1253,6 +1999,10 @@ export class DispatchCoordinator {
     if (bodyText.trim() === '') {
       throw new CliHttpError(400, 'invalid_request', "'body' must be a non-empty string.");
     }
+    const requestedAddPaths =
+      input.addAllowPaths !== undefined
+        ? normalizeAllowPaths(input.addAllowPaths, 'addAllowPaths')
+        : [];
 
     const initialRow = this.#db
       .prepare('SELECT * FROM server_cli_dispatches WHERE pending_question_id = ?')
@@ -1347,41 +2097,74 @@ export class DispatchCoordinator {
       }
       this.#assertWorktreeNotRemoving(dispatch.worktreePath, workerSummary.directory);
 
+      let nextMandate = dispatch.mandate;
+      let addedAllowPaths: string[] = [];
+      if (requestedAddPaths.length > 0) {
+        const baseMandate: DispatchMandate = dispatch.mandate ?? {
+          baseCommitSha: null,
+          allowPaths: [],
+          planRevision: null,
+          autoReview: 'none'
+        };
+        const existingSet = new Set(baseMandate.allowPaths);
+        addedAllowPaths = requestedAddPaths.filter((entry) => !existingSet.has(entry));
+        nextMandate = {
+          ...baseMandate,
+          allowPaths: [...baseMandate.allowPaths, ...addedAllowPaths]
+        };
+      }
+
       const replyInputId =
         input.operationId !== undefined
           ? deterministicUuid(input.operationId, `dispatch-reply:${questionId}`)
           : randomUUID();
       const nowIso = this.#nowIso();
-      const events = [
+      const events: readonly DispatchEventEntry[] = [
         ...dispatch.events,
         {
           kind: 'replied',
           at: nowIso,
           questionId,
           reply: bodyText,
+          ...(addedAllowPaths.length > 0 ? { addedAllowPaths } : {}),
           inputId: replyInputId
         }
       ];
 
-      const updateRes = this.#db
-        .prepare(
-          `UPDATE server_cli_dispatches
-           SET status = 'running',
-               pending_question_id = NULL,
-               pending_question = NULL,
-               escalation_reason = NULL,
-               active_input_id = ?,
-               pending_wakeup = 0,
-               wakeup_input_id = NULL,
-               wakeup_batch_seq = NULL,
-               last_event_kind = 'replied',
-               events_json = ?,
-               updated_at = ?
-           WHERE dispatch_id = ?
-             AND pending_question_id = ?
-             AND status != 'stopped'`
-        )
-        .run(replyInputId, JSON.stringify(events), nowIso, dispatch.dispatchId, questionId);
+      const updateRes = this.#db.transaction(() => {
+        const res = this.#db
+          .prepare(
+            `UPDATE server_cli_dispatches
+             SET status = 'running',
+                 pending_question_id = NULL,
+                 pending_question = NULL,
+                 pending_question_reason = NULL,
+                 escalation_reason = NULL,
+                 active_input_id = ?,
+                 pending_wakeup = 0,
+                 wakeup_input_id = NULL,
+                 wakeup_batch_seq = NULL,
+                 last_event_kind = 'replied',
+                 mandate_json = ?,
+                 events_json = ?,
+                 updated_at = ?
+             WHERE dispatch_id = ?
+               AND pending_question_id = ?
+               AND status != 'stopped'`
+          )
+          .run(
+            replyInputId,
+            nextMandate === null ? null : JSON.stringify(nextMandate),
+            JSON.stringify(events),
+            nowIso,
+            dispatch.dispatchId,
+            questionId
+          );
+        if (res.changes === 1) {
+          this.#clearUndeliveredOutboxForDispatchInTx(dispatch.dispatchId);
+        }
+        return res;
+      })();
 
       if (updateRes.changes !== 1) {
         const latest = this.getDispatch(dispatch.dispatchId);
@@ -1401,7 +2184,11 @@ export class DispatchCoordinator {
 
       let submitCompleted = false;
       try {
-        const formattedReply = `[Coordinator Reply to ${questionId}]\n\n${bodyText}`;
+        const mandateNotice =
+          addedAllowPaths.length > 0
+            ? `\n\n[Mandate Updated] Newly authorized allowPaths: ${addedAllowPaths.join(', ')}\nEffective allowPaths: ${nextMandate!.allowPaths.join(', ')}`
+            : '';
+        const formattedReply = `[Coordinator Reply to ${questionId}]\n\n${bodyText}${mandateNotice}`;
         if (workerSummary.queuePaused) {
           await this.#chat.service.resumeQueue(dispatch.workerChatId);
         }
@@ -1489,23 +2276,27 @@ export class DispatchCoordinator {
       ];
 
       try {
-        this.#db
-          .prepare(
-            `UPDATE server_cli_dispatches
-             SET status = 'running',
-                 pending_question_id = NULL,
-                 pending_question = NULL,
-                 escalation_reason = NULL,
-                 active_input_id = ?,
-                 pending_wakeup = 0,
-                 wakeup_input_id = NULL,
-                 wakeup_batch_seq = NULL,
-                 last_event_kind = 'sent',
-                 events_json = ?,
-                 updated_at = ?
-             WHERE dispatch_id = ?`
-          )
-          .run(sendInputId, JSON.stringify(events), nowIso, prevDispatch.dispatchId);
+        this.#db.transaction(() => {
+          this.#db
+            .prepare(
+              `UPDATE server_cli_dispatches
+               SET status = 'running',
+                   pending_question_id = NULL,
+                   pending_question = NULL,
+                   pending_question_reason = NULL,
+                   escalation_reason = NULL,
+                   active_input_id = ?,
+                   pending_wakeup = 0,
+                   wakeup_input_id = NULL,
+                   wakeup_batch_seq = NULL,
+                   last_event_kind = 'sent',
+                   events_json = ?,
+                   updated_at = ?
+               WHERE dispatch_id = ?`
+            )
+            .run(sendInputId, JSON.stringify(events), nowIso, prevDispatch.dispatchId);
+          this.#clearUndeliveredOutboxForDispatchInTx(prevDispatch.dispatchId);
+        })();
       } catch (error) {
         const code = (error as { readonly code?: unknown })?.code;
         const message = error instanceof Error ? error.message : String(error);
@@ -1635,22 +2426,37 @@ export class DispatchCoordinator {
 
       // Mark stopped and suppress wakeup BEFORE stopping the chat so stop interruption never escalates.
       this.#detachWorkerWatcher(dispatch.workerChatId);
-      this.#db
-        .prepare(
-          `UPDATE server_cli_dispatches
-           SET status = 'stopped',
-               pending_question_id = NULL,
-               pending_question = NULL,
-               escalation_reason = NULL,
-               pending_wakeup = 0,
-               wakeup_input_id = NULL,
-               wakeup_batch_seq = NULL,
-               last_event_kind = 'stopped',
-               events_json = ?,
-               updated_at = ?
-           WHERE dispatch_id = ?`
-        )
-        .run(JSON.stringify(events), nowIso, dispatch.dispatchId);
+      let shouldScheduleParent = false;
+      this.#db.transaction(() => {
+        this.#db
+          .prepare(
+            `UPDATE server_cli_dispatches
+             SET status = 'stopped',
+                 pending_question_id = NULL,
+                 pending_question = NULL,
+                 pending_question_reason = NULL,
+                 escalation_reason = NULL,
+                 pending_wakeup = 0,
+                 wakeup_input_id = NULL,
+                 wakeup_batch_seq = NULL,
+                 last_event_kind = 'stopped',
+                 events_json = ?,
+                 updated_at = ?
+             WHERE dispatch_id = ?`
+          )
+          .run(JSON.stringify(events), nowIso, dispatch.dispatchId);
+        const stoppedRow = this.#db
+          .prepare('SELECT * FROM server_cli_dispatches WHERE dispatch_id = ?')
+          .get(dispatch.dispatchId) as SqliteDispatchRow | undefined;
+        if (stoppedRow !== undefined) {
+          shouldScheduleParent = this.#enqueueOrReleaseReviewGroupInTx(stoppedRow, nowIso);
+        } else {
+          this.#clearUndeliveredOutboxForDispatchInTx(dispatch.dispatchId);
+        }
+      })();
+      if (shouldScheduleParent) {
+        this.#scheduleParentWakeup(dispatch.parentChatId);
+      }
 
       const stopOpId =
         input.operationId !== undefined
@@ -1689,59 +2495,86 @@ export class DispatchCoordinator {
         ...prevDispatch.events,
         { kind: 'stopped', at: nowIso, reason: 'worktree_force_removed' }
       ];
-      this.#db
-        .prepare(
-          `UPDATE server_cli_dispatches
-           SET status = 'stopped',
-               pending_question_id = NULL,
-               pending_question = NULL,
-               escalation_reason = NULL,
-               pending_wakeup = 0,
-               wakeup_input_id = NULL,
-               wakeup_batch_seq = NULL,
-               last_event_kind = 'stopped',
-               events_json = ?,
-               updated_at = ?
-           WHERE dispatch_id = ? AND status IN ('running', 'waiting_answer')`
-        )
-        .run(JSON.stringify(events), nowIso, prevDispatch.dispatchId);
+      let releaseParentAfterForceStop = false;
+      this.#db.transaction(() => {
+        const res = this.#db
+          .prepare(
+            `UPDATE server_cli_dispatches
+             SET status = 'stopped',
+                 pending_question_id = NULL,
+                 pending_question = NULL,
+                 pending_question_reason = NULL,
+                 escalation_reason = NULL,
+                 pending_wakeup = 0,
+                 wakeup_input_id = NULL,
+                 wakeup_batch_seq = NULL,
+                 last_event_kind = 'stopped',
+                 events_json = ?,
+                 updated_at = ?
+             WHERE dispatch_id = ? AND status IN ('running', 'waiting_answer')`
+          )
+          .run(JSON.stringify(events), nowIso, prevDispatch.dispatchId);
+        if (res.changes === 1) {
+          const stoppedRow = this.#db
+            .prepare('SELECT * FROM server_cli_dispatches WHERE dispatch_id = ?')
+            .get(prevDispatch.dispatchId) as SqliteDispatchRow | undefined;
+          if (stoppedRow !== undefined) {
+            releaseParentAfterForceStop = this.#enqueueOrReleaseReviewGroupInTx(stoppedRow, nowIso);
+          } else {
+            this.#clearUndeliveredOutboxForDispatchInTx(prevDispatch.dispatchId);
+          }
+        }
+      })();
       this.#detachWorkerWatcher(workerChatId);
+      if (releaseParentAfterForceStop) {
+        this.#scheduleParentWakeup(prevDispatch.parentChatId);
+      }
 
       return async () => {
         if (this.#closed) return;
         await this.#withDispatchLock(prevRow.dispatch_id, async () => {
           if (this.#closed) return;
-          const res = this.#db
-            .prepare(
-              `UPDATE server_cli_dispatches
-               SET status = ?,
-                   pending_question_id = ?,
-                   pending_question = ?,
-                   escalation_reason = ?,
-                   active_input_id = ?,
-                   pending_wakeup = ?,
-                   last_event_kind = ?,
-                   wakeup_input_id = ?,
-                   wakeup_batch_seq = ?,
-                   events_json = ?,
-                   updated_at = ?
-               WHERE dispatch_id = ? AND status = 'stopped' AND updated_at = ?`
-            )
-            .run(
-              prevRow.status,
-              prevRow.pending_question_id,
-              prevRow.pending_question,
-              prevRow.escalation_reason,
-              prevRow.active_input_id,
-              prevRow.pending_wakeup,
-              prevRow.last_event_kind,
-              prevRow.wakeup_input_id,
-              prevRow.wakeup_batch_seq,
-              prevRow.events_json,
-              prevRow.updated_at,
-              prevRow.dispatch_id,
-              nowIso
-            );
+          const res = this.#db.transaction(() => {
+            const restored = this.#db
+              .prepare(
+                `UPDATE server_cli_dispatches
+                 SET status = ?,
+                     pending_question_id = ?,
+                     pending_question = ?,
+                     pending_question_reason = ?,
+                     escalation_reason = ?,
+                     active_input_id = ?,
+                     pending_wakeup = ?,
+                     last_event_kind = ?,
+                     wakeup_input_id = ?,
+                     wakeup_batch_seq = ?,
+                     mandate_json = ?,
+                     events_json = ?,
+                     updated_at = ?
+                 WHERE dispatch_id = ? AND status = 'stopped' AND updated_at = ?`
+              )
+              .run(
+                prevRow.status,
+                prevRow.pending_question_id,
+                prevRow.pending_question,
+                prevRow.pending_question_reason,
+                prevRow.escalation_reason,
+                prevRow.active_input_id,
+                prevRow.pending_wakeup,
+                prevRow.last_event_kind,
+                prevRow.wakeup_input_id,
+                prevRow.wakeup_batch_seq,
+                prevRow.mandate_json,
+                prevRow.events_json,
+                prevRow.updated_at,
+                prevRow.dispatch_id,
+                nowIso
+              );
+            if (restored.changes === 1 && prevRow.pending_wakeup === 1) {
+              this.#enqueueOrReleaseReviewGroupInTx(prevRow, this.#nowIso());
+            }
+            return restored;
+          })();
           if (res.changes === 1) {
             if (prevRow.status === 'running') {
               this.#attachWorkerWatcher(prevRow.worker_chat_id);
@@ -1757,37 +2590,47 @@ export class DispatchCoordinator {
   }
 
   #rollbackDispatchTransition(prevRow: SqliteDispatchRow, expectedActiveInputId: string): void {
-    const res = this.#db
-      .prepare(
-        `UPDATE server_cli_dispatches
-         SET status = ?,
-             pending_question_id = ?,
-             pending_question = ?,
-             escalation_reason = ?,
-             active_input_id = ?,
-             pending_wakeup = ?,
-             last_event_kind = ?,
-             wakeup_input_id = ?,
-             wakeup_batch_seq = ?,
-             events_json = ?,
-             updated_at = ?
-         WHERE dispatch_id = ? AND status = 'running' AND active_input_id = ?`
-      )
-      .run(
-        prevRow.status,
-        prevRow.pending_question_id,
-        prevRow.pending_question,
-        prevRow.escalation_reason,
-        prevRow.active_input_id,
-        prevRow.pending_wakeup,
-        prevRow.last_event_kind,
-        prevRow.wakeup_input_id,
-        prevRow.wakeup_batch_seq,
-        prevRow.events_json,
-        prevRow.updated_at,
-        prevRow.dispatch_id,
-        expectedActiveInputId
-      );
+    const res = this.#db.transaction(() => {
+      const restored = this.#db
+        .prepare(
+          `UPDATE server_cli_dispatches
+           SET status = ?,
+               pending_question_id = ?,
+               pending_question = ?,
+               pending_question_reason = ?,
+               escalation_reason = ?,
+               active_input_id = ?,
+               pending_wakeup = ?,
+               last_event_kind = ?,
+               wakeup_input_id = ?,
+               wakeup_batch_seq = ?,
+               mandate_json = ?,
+               events_json = ?,
+               updated_at = ?
+           WHERE dispatch_id = ? AND status = 'running' AND active_input_id = ?`
+        )
+        .run(
+          prevRow.status,
+          prevRow.pending_question_id,
+          prevRow.pending_question,
+          prevRow.pending_question_reason,
+          prevRow.escalation_reason,
+          prevRow.active_input_id,
+          prevRow.pending_wakeup,
+          prevRow.last_event_kind,
+          prevRow.wakeup_input_id,
+          prevRow.wakeup_batch_seq,
+          prevRow.mandate_json,
+          prevRow.events_json,
+          prevRow.updated_at,
+          prevRow.dispatch_id,
+          expectedActiveInputId
+        );
+      if (restored.changes === 1 && prevRow.pending_wakeup === 1) {
+        this.#enqueueOrReleaseReviewGroupInTx(prevRow, this.#nowIso());
+      }
+      return restored;
+    })();
     if (res.changes === 1) {
       if (prevRow.status === 'running') {
         this.#attachWorkerWatcher(prevRow.worker_chat_id);
@@ -1800,6 +2643,179 @@ export class DispatchCoordinator {
     }
   }
 
+  reportHumanPresence(
+    chatId: string,
+    input: {
+      readonly active: boolean;
+      readonly reason?: 'typing' | 'message_sent' | 'idle';
+      readonly ttlMs?: number;
+    }
+  ): DispatchInboxStatus {
+    if (this.#closed) {
+      return {
+        chatId,
+        parkedCount: 0,
+        pendingItems: [],
+        humanHoldActive: false,
+        holdExpiresAt: null,
+        runningDispatchesCount: 0
+      };
+    }
+    const now = this.#now();
+    if (input.active) {
+      const ttlMs =
+        input.ttlMs !== undefined && Number.isFinite(input.ttlMs) && input.ttlMs > 0
+          ? Math.min(MAX_HUMAN_PRESENCE_TTL_MS, Math.floor(input.ttlMs))
+          : DEFAULT_HUMAN_PRESENCE_TTL_MS;
+      const prev = this.#presenceByParent.get(chatId);
+      const nextUntil = Math.max(prev?.humanActiveUntilMs ?? 0, now + ttlMs);
+      const draftActive =
+        input.reason === 'typing'
+          ? true
+          : input.reason === 'message_sent'
+            ? false
+            : (prev?.draftActive ?? false);
+      this.#presenceByParent.set(chatId, {
+        humanActiveUntilMs: nextUntil,
+        draftActive
+      });
+    } else {
+      this.#presenceByParent.delete(chatId);
+      const hasPending = this.#db
+        .prepare(
+          'SELECT 1 AS present FROM server_cli_wakeup_outbox WHERE parent_chat_id = ? AND delivered_at IS NULL LIMIT 1'
+        )
+        .get(chatId) as { readonly present: number } | undefined;
+      if (hasPending !== undefined) {
+        this.#scheduleParentWakeup(chatId);
+      }
+    }
+    return this.getInboxStatus(chatId);
+  }
+
+  getInboxStatus(chatId: string): DispatchInboxStatus {
+    if (this.#closed) {
+      return {
+        chatId,
+        parkedCount: 0,
+        pendingItems: [],
+        humanHoldActive: false,
+        holdExpiresAt: null,
+        runningDispatchesCount: 0
+      };
+    }
+    const rows = this.#db
+      .prepare(
+        `SELECT o.seq, o.dispatch_id, d.title, d.branch, d.status, o.priority, o.event_kind, d.updated_at
+         FROM server_cli_wakeup_outbox o
+         INNER JOIN server_cli_dispatches d
+           ON d.dispatch_id = o.dispatch_id
+          AND d.wakeup_seq = o.wakeup_seq
+          AND d.pending_wakeup = 1
+         WHERE o.parent_chat_id = ? AND o.delivered_at IS NULL
+         ORDER BY o.priority ASC, o.seq ASC`
+      )
+      .all(chatId) as SqliteInboxJoinRow[];
+    const pendingItems: DispatchInboxPendingItem[] = rows.map((row) => ({
+      seq: row.seq,
+      dispatchId: row.dispatch_id,
+      title: row.title,
+      branch: row.branch,
+      status: row.status as DispatchStatus,
+      priority: row.priority,
+      eventKind: row.event_kind,
+      updatedAt: row.updated_at
+    }));
+    const runningRow = this.#db
+      .prepare(
+        "SELECT COUNT(*) AS count FROM server_cli_dispatches WHERE parent_chat_id = ? AND status = 'running'"
+      )
+      .get(chatId) as { readonly count: number };
+    const holdUntil = this.#humanHoldUntilMs(chatId);
+    const humanHoldActive = holdUntil !== null;
+    return {
+      chatId,
+      parkedCount: pendingItems.length,
+      pendingItems,
+      humanHoldActive,
+      holdExpiresAt: humanHoldActive ? new Date(holdUntil).toISOString() : null,
+      runningDispatchesCount: runningRow.count
+    };
+  }
+
+  async flushInboxNow(chatId: string): Promise<DispatchInboxStatus> {
+    if (this.#closed) {
+      return this.getInboxStatus(chatId);
+    }
+    this.#presenceByParent.delete(chatId);
+    const state = this.#ensureParentState(chatId);
+    if (state.timer !== undefined) {
+      clearTimeout(state.timer);
+      state.timer = undefined;
+    }
+    state.consecutiveFailures = 0;
+    if (state.flushing) {
+      state.flushRequestedAfter = true;
+      state.bypassHoldRequestedAfter = true;
+      if (state.flushPromise !== undefined) {
+        await state.flushPromise.catch(() => undefined);
+      }
+      if (!this.#closed && !state.flushing) {
+        const hasMore = this.#db
+          .prepare(
+            'SELECT 1 AS present FROM server_cli_wakeup_outbox WHERE parent_chat_id = ? AND delivered_at IS NULL LIMIT 1'
+          )
+          .get(chatId) as { readonly present: number } | undefined;
+        if (hasMore !== undefined) {
+          await this.#flushParentWakeups(chatId, { bypassHold: true });
+        }
+      }
+    } else {
+      await this.#flushParentWakeups(chatId, { bypassHold: true });
+    }
+    return this.getInboxStatus(chatId);
+  }
+
+  async recordHumanDirectMessage(input: {
+    readonly chatId: string;
+    readonly inputId: string;
+    readonly text: string;
+  }): Promise<DispatchRecord | undefined> {
+    if (this.#closed) return undefined;
+    const found = this.findByWorkerChatId(input.chatId);
+    if (found === undefined) return undefined;
+    return this.#withDispatchLock(found.dispatchId, async () => {
+      if (this.#closed) return undefined;
+      const dispatch = this.getDispatch(found.dispatchId);
+      if (dispatch === undefined) return undefined;
+      if (
+        dispatch.events.some(
+          (ev) => ev.kind === 'human_direct_message' && ev.inputId === input.inputId
+        )
+      ) {
+        return dispatch;
+      }
+      const nowIso = this.#nowIso();
+      const events: readonly DispatchEventEntry[] = [
+        ...dispatch.events,
+        {
+          kind: 'human_direct_message',
+          at: nowIso,
+          inputId: input.inputId,
+          summary: truncateBounded(input.text, 240)
+        }
+      ];
+      this.#db
+        .prepare(
+          `UPDATE server_cli_dispatches
+           SET events_json = ?, updated_at = ?
+           WHERE dispatch_id = ?`
+        )
+        .run(JSON.stringify(events), nowIso, dispatch.dispatchId);
+      return this.getDispatch(dispatch.dispatchId);
+    });
+  }
+
   start(): void {
     if (this.#closed) return;
     const runningRows = this.#db
@@ -1810,9 +2826,62 @@ export class DispatchCoordinator {
       void this.#evaluateWorkerChat(row.worker_chat_id);
     }
 
+    // Backfill any pre-existing pending_wakeup = 1 dispatches into server_cli_wakeup_outbox.
+    this.#db.transaction(() => {
+      const pendingRows = this.#db
+        .prepare(
+          `SELECT * FROM server_cli_dispatches
+           WHERE pending_wakeup = 1
+           ORDER BY updated_at ASC, dispatch_id ASC`
+        )
+        .all() as SqliteDispatchRow[];
+      const heldIds = new Set<string>();
+      for (const row of pendingRows) {
+        const launchIds = getLatestAutoReviewLaunch(parseEventsJson(row.events_json));
+        if (launchIds === undefined) continue;
+        const statuses = launchIds.map((rid) => {
+          const child = this.#db
+            .prepare('SELECT status FROM server_cli_dispatches WHERE dispatch_id = ?')
+            .get(rid) as { readonly status: string } | undefined;
+          return { rid, status: child?.status };
+        });
+        if (statuses.some((s) => s.status === 'running' || s.status === 'waiting_answer')) {
+          heldIds.add(row.dispatch_id);
+          for (const s of statuses) {
+            if (s.status === 'done' || s.status === 'escalated') {
+              heldIds.add(s.rid);
+            }
+          }
+        }
+      }
+      const insertStmt = this.#db.prepare(
+        `INSERT OR IGNORE INTO server_cli_wakeup_outbox (
+           parent_chat_id, dispatch_id, wakeup_seq, priority, event_kind,
+           payload_json, created_at, wakeup_input_id
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+      );
+      for (const row of pendingRows) {
+        if (heldIds.has(row.dispatch_id)) continue;
+        const frozenInputId =
+          row.wakeup_input_id !== null && row.wakeup_batch_seq === row.wakeup_seq
+            ? row.wakeup_input_id
+            : null;
+        insertStmt.run(
+          row.parent_chat_id,
+          row.dispatch_id,
+          row.wakeup_seq,
+          outboxPriorityForStatus(row.status),
+          row.last_event_kind ?? row.status,
+          JSON.stringify(this.#buildOutboxPayload(row)),
+          row.updated_at,
+          frozenInputId
+        );
+      }
+    })();
+
     const pendingParents = this.#db
       .prepare(
-        'SELECT DISTINCT parent_chat_id FROM server_cli_dispatches WHERE pending_wakeup = 1'
+        'SELECT DISTINCT parent_chat_id FROM server_cli_wakeup_outbox WHERE delivered_at IS NULL'
       )
       .all() as Array<{ readonly parent_chat_id: string }>;
     for (const row of pendingParents) {
@@ -1834,6 +2903,7 @@ export class DispatchCoordinator {
       }
     }
     this.#parentStates.clear();
+    this.#presenceByParent.clear();
   }
 
   #resolveWorkerTargetDispatch(input: {
@@ -2094,28 +3164,43 @@ export class DispatchCoordinator {
                 ...(escalationSource.inputId === undefined ? {} : { inputId: escalationSource.inputId })
               }
             ];
-            const completedUpdate = this.#db
-              .prepare(
-                `UPDATE server_cli_dispatches
-                 SET status = 'done',
-                     summary = ?,
-                     pending_question_id = NULL,
-                     pending_question = NULL,
-                     escalation_reason = NULL,
-                     pending_wakeup = 1,
-                     last_event_kind = 'done',
-                     wakeup_seq = wakeup_seq + 1,
-                     wakeup_input_id = NULL,
-                     wakeup_batch_seq = NULL,
-                     events_json = ?,
-                     updated_at = ?
-                 WHERE dispatch_id = ? AND status = 'running'`
-              )
-              .run(autoSummary, JSON.stringify(events), nowIso, latestAgain.dispatchId);
+            let shouldScheduleParent = false;
+            const completedUpdate = this.#db.transaction(() => {
+              const res = this.#db
+                .prepare(
+                  `UPDATE server_cli_dispatches
+                   SET status = 'done',
+                       summary = ?,
+                       pending_question_id = NULL,
+                       pending_question = NULL,
+                       pending_question_reason = NULL,
+                       escalation_reason = NULL,
+                       pending_wakeup = 1,
+                       last_event_kind = 'done',
+                       wakeup_seq = wakeup_seq + 1,
+                       wakeup_input_id = NULL,
+                       wakeup_batch_seq = NULL,
+                       events_json = ?,
+                       updated_at = ?
+                   WHERE dispatch_id = ? AND status = 'running'`
+                )
+                .run(autoSummary, JSON.stringify(events), nowIso, latestAgain.dispatchId);
+              if (res.changes > 0) {
+                const updatedRow = this.#db
+                  .prepare('SELECT * FROM server_cli_dispatches WHERE dispatch_id = ?')
+                  .get(latestAgain.dispatchId) as SqliteDispatchRow | undefined;
+                if (updatedRow !== undefined) {
+                  shouldScheduleParent = this.#enqueueOrReleaseReviewGroupInTx(updatedRow, nowIso);
+                }
+              }
+              return res;
+            })();
 
             this.#detachWorkerWatcher(workerChatId);
             if (completedUpdate.changes > 0) {
-              this.#scheduleParentWakeup(latestAgain.parentChatId);
+              if (shouldScheduleParent) {
+                this.#scheduleParentWakeup(latestAgain.parentChatId);
+              }
               this.#uiEvents.publish({
                 type: 'chats.changed',
                 chatId: workerChatId,
@@ -2160,27 +3245,42 @@ export class DispatchCoordinator {
           { kind: 'escalated', at: nowIso, escalationReason }
         ];
 
-        const updated = this.#db
-          .prepare(
-            `UPDATE server_cli_dispatches
-             SET status = 'escalated',
-                 escalation_reason = ?,
-                 pending_question_id = NULL,
-                 pending_question = NULL,
-                 pending_wakeup = 1,
-                 last_event_kind = 'escalated',
-                 wakeup_seq = wakeup_seq + 1,
-                 wakeup_input_id = NULL,
-                 wakeup_batch_seq = NULL,
-                 events_json = ?,
-                 updated_at = ?
-             WHERE dispatch_id = ? AND status = 'running'`
-          )
-          .run(escalationReason, JSON.stringify(events), nowIso, latestAgain.dispatchId);
+        let shouldScheduleParent = false;
+        const updated = this.#db.transaction(() => {
+          const res = this.#db
+            .prepare(
+              `UPDATE server_cli_dispatches
+               SET status = 'escalated',
+                   escalation_reason = ?,
+                   pending_question_id = NULL,
+                   pending_question = NULL,
+                   pending_question_reason = NULL,
+                   pending_wakeup = 1,
+                   last_event_kind = 'escalated',
+                   wakeup_seq = wakeup_seq + 1,
+                   wakeup_input_id = NULL,
+                   wakeup_batch_seq = NULL,
+                   events_json = ?,
+                   updated_at = ?
+               WHERE dispatch_id = ? AND status = 'running'`
+            )
+            .run(escalationReason, JSON.stringify(events), nowIso, latestAgain.dispatchId);
+          if (res.changes > 0) {
+            const updatedRow = this.#db
+              .prepare('SELECT * FROM server_cli_dispatches WHERE dispatch_id = ?')
+              .get(latestAgain.dispatchId) as SqliteDispatchRow | undefined;
+            if (updatedRow !== undefined) {
+              shouldScheduleParent = this.#enqueueOrReleaseReviewGroupInTx(updatedRow, nowIso);
+            }
+          }
+          return res;
+        })();
 
         this.#detachWorkerWatcher(workerChatId);
         if (updated.changes > 0) {
-          this.#scheduleParentWakeup(latestAgain.parentChatId);
+          if (shouldScheduleParent) {
+            this.#scheduleParentWakeup(latestAgain.parentChatId);
+          }
           this.#uiEvents.publish({
             type: 'chats.changed',
             chatId: workerChatId,
@@ -2198,15 +3298,141 @@ export class DispatchCoordinator {
     }
   }
 
-  #scheduleParentWakeup(parentChatId: string): void {
-    if (this.#closed) return;
+  #ensureParentState(parentChatId: string): ParentCoalesceState {
     let state = this.#parentStates.get(parentChatId);
     if (state === undefined) {
-      state = { flushing: false, flushRequestedAfter: false, consecutiveFailures: 0 };
+      state = {
+        flushing: false,
+        flushRequestedAfter: false,
+        bypassHoldRequestedAfter: false,
+        consecutiveFailures: 0
+      };
       this.#parentStates.set(parentChatId, state);
-    } else {
-      state.consecutiveFailures = 0;
     }
+    return state;
+  }
+
+  #humanHoldUntilMs(parentChatId: string): number | null {
+    const entry = this.#presenceByParent.get(parentChatId);
+    if (entry === undefined) return null;
+    if (this.#now() >= entry.humanActiveUntilMs) {
+      this.#presenceByParent.delete(parentChatId);
+      return null;
+    }
+    return entry.humanActiveUntilMs;
+  }
+
+  #buildOutboxPayload(row: SqliteDispatchRow): Record<string, unknown> {
+    return {
+      status: row.status,
+      ...(row.pending_question_id === null ? {} : { questionId: row.pending_question_id }),
+      ...(row.pending_question_reason === null ? {} : { reason: row.pending_question_reason }),
+      ...(row.escalation_reason === null ? {} : { escalationReason: row.escalation_reason })
+    };
+  }
+
+  #clearUndeliveredOutboxForDispatchInTx(dispatchId: string): void {
+    this.#db
+      .prepare('DELETE FROM server_cli_wakeup_outbox WHERE dispatch_id = ? AND delivered_at IS NULL')
+      .run(dispatchId);
+  }
+
+  #replaceOutboxRowForDispatchInTx(row: SqliteDispatchRow, createdAt: string): void {
+    this.#clearUndeliveredOutboxForDispatchInTx(row.dispatch_id);
+    const frozenInputId =
+      row.wakeup_input_id !== null && row.wakeup_batch_seq === row.wakeup_seq
+        ? row.wakeup_input_id
+        : null;
+    this.#db
+      .prepare(
+        `INSERT OR IGNORE INTO server_cli_wakeup_outbox (
+           parent_chat_id, dispatch_id, wakeup_seq, priority, event_kind,
+           payload_json, created_at, wakeup_input_id
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        row.parent_chat_id,
+        row.dispatch_id,
+        row.wakeup_seq,
+        outboxPriorityForStatus(row.status),
+        row.last_event_kind ?? row.status,
+        JSON.stringify(this.#buildOutboxPayload(row)),
+        createdAt,
+        frozenInputId
+      );
+  }
+
+  #hasUnfinishedAutoReviewChildrenInTx(row: SqliteDispatchRow): boolean {
+    const launchIds = getLatestAutoReviewLaunch(parseEventsJson(row.events_json));
+    if (launchIds === undefined) return false;
+    return launchIds.some((rid) => {
+      const child = this.#db
+        .prepare('SELECT status FROM server_cli_dispatches WHERE dispatch_id = ?')
+        .get(rid) as { readonly status: string } | undefined;
+      return child !== undefined && (child.status === 'running' || child.status === 'waiting_answer');
+    });
+  }
+
+  #enqueueOrReleaseReviewGroupInTx(row: SqliteDispatchRow, nowIso: string): boolean {
+    const reviewForDispatchId = getReviewForDispatchId(parseEventsJson(row.events_json));
+    if (reviewForDispatchId === undefined) {
+      if (row.status === 'stopped') {
+        this.#clearUndeliveredOutboxForDispatchInTx(row.dispatch_id);
+        return false;
+      }
+      if (row.status === 'done' && this.#hasUnfinishedAutoReviewChildrenInTx(row)) {
+        return false;
+      }
+      this.#replaceOutboxRowForDispatchInTx(row, nowIso);
+      return true;
+    }
+
+    if (row.status === 'stopped') {
+      this.#clearUndeliveredOutboxForDispatchInTx(row.dispatch_id);
+    }
+    const parentRow = this.#db
+      .prepare('SELECT * FROM server_cli_dispatches WHERE dispatch_id = ?')
+      .get(reviewForDispatchId) as SqliteDispatchRow | undefined;
+    if (parentRow === undefined || parentRow.pending_wakeup !== 1) {
+      if (row.status !== 'stopped' && row.pending_wakeup === 1) {
+        this.#replaceOutboxRowForDispatchInTx(row, nowIso);
+        return true;
+      }
+      return false;
+    }
+    const launchIds = getLatestAutoReviewLaunch(parseEventsJson(parentRow.events_json));
+    if (launchIds === undefined) {
+      // Parent markDone is still inside onAutoReviewRelay; its post-relay commit releases the group.
+      return false;
+    }
+    const allSettled = launchIds.every((rid) => {
+      const child = this.#db
+        .prepare('SELECT status FROM server_cli_dispatches WHERE dispatch_id = ?')
+        .get(rid) as { readonly status: string } | undefined;
+      return (
+        child === undefined || (child.status !== 'running' && child.status !== 'waiting_answer')
+      );
+    });
+    if (!allSettled) {
+      return false;
+    }
+
+    this.#replaceOutboxRowForDispatchInTx(parentRow, nowIso);
+    for (const rid of launchIds) {
+      const childRow = this.#db
+        .prepare('SELECT * FROM server_cli_dispatches WHERE dispatch_id = ?')
+        .get(rid) as SqliteDispatchRow | undefined;
+      if (childRow !== undefined && childRow.pending_wakeup === 1 && childRow.status !== 'stopped') {
+        this.#replaceOutboxRowForDispatchInTx(childRow, nowIso);
+      }
+    }
+    return true;
+  }
+
+  #scheduleParentWakeup(parentChatId: string): void {
+    if (this.#closed) return;
+    const state = this.#ensureParentState(parentChatId);
+    state.consecutiveFailures = 0;
     if (state.flushing) {
       state.flushRequestedAfter = true;
       return;
@@ -2228,41 +3454,52 @@ export class DispatchCoordinator {
     state.timer.unref?.();
   }
 
-  #freezeWakeupBatch(
-    batchRows: readonly SqliteDispatchRow[],
+  #freezeOutboxBatch(
+    entries: readonly { readonly outbox: SqliteOutboxRow; readonly dispatch: SqliteDispatchRow }[],
     parentChatId: string
-  ): {
-    readonly wakeupInputId: string;
-    readonly snapshots: readonly { readonly dispatchId: string; readonly wakeupSeq: number }[];
-  } {
-    const snapshots = batchRows.map((row) => ({
-      dispatchId: row.dispatch_id,
-      wakeupSeq: row.wakeup_seq
-    }));
+  ): string {
     const wakeupInputId = deterministicUuid(
-      `${parentChatId}:${snapshots.map((s) => `${s.dispatchId}@${s.wakeupSeq}`).join(',')}`,
+      `${parentChatId}:${entries.map((e) => `${e.dispatch.dispatch_id}@${e.dispatch.wakeup_seq}`).join(',')}`,
       'dispatch-wakeup'
     );
-    const freezeStmt = this.#db.prepare(
+    const freezeDispatchStmt = this.#db.prepare(
       `UPDATE server_cli_dispatches
        SET wakeup_input_id = ?, wakeup_batch_seq = ?
        WHERE dispatch_id = ? AND wakeup_seq = ? AND pending_wakeup = 1 AND wakeup_input_id IS NULL`
     );
+    const freezeOutboxStmt = this.#db.prepare(
+      `UPDATE server_cli_wakeup_outbox
+       SET wakeup_input_id = ?
+       WHERE seq = ? AND delivered_at IS NULL AND wakeup_input_id IS NULL`
+    );
     this.#db.transaction(() => {
-      for (const snap of snapshots) {
-        freezeStmt.run(wakeupInputId, snap.wakeupSeq, snap.dispatchId, snap.wakeupSeq);
+      for (const entry of entries) {
+        freezeDispatchStmt.run(
+          wakeupInputId,
+          entry.dispatch.wakeup_seq,
+          entry.dispatch.dispatch_id,
+          entry.dispatch.wakeup_seq
+        );
+        freezeOutboxStmt.run(wakeupInputId, entry.outbox.seq);
       }
     })();
-    return { wakeupInputId, snapshots };
+    return wakeupInputId;
   }
 
-  async #flushParentWakeups(parentChatId: string): Promise<void> {
+  async #flushParentWakeups(
+    parentChatId: string,
+    options: { readonly bypassHold?: boolean } = {}
+  ): Promise<void> {
     if (this.#closed) return;
-    const state = this.#parentStates.get(parentChatId);
+    const state =
+      options.bypassHold === true
+        ? this.#ensureParentState(parentChatId)
+        : this.#parentStates.get(parentChatId);
     if (state === undefined || state.flushing) return;
 
     state.flushing = true;
     state.flushRequestedAfter = false;
+    state.bypassHoldRequestedAfter = false;
     if (state.timer !== undefined) {
       clearTimeout(state.timer);
       state.timer = undefined;
@@ -2270,178 +3507,238 @@ export class DispatchCoordinator {
 
     let flushSucceeded = false;
     let scheduleBackoffMs: number | undefined;
+    let scheduleHoldMs: number | undefined;
 
-    try {
-      const allPendingRows = this.#db
-        .prepare(
-          `SELECT * FROM server_cli_dispatches
-           WHERE parent_chat_id = ? AND pending_wakeup = 1
-           ORDER BY updated_at ASC, dispatch_id ASC`
-        )
-        .all(parentChatId) as SqliteDispatchRow[];
+    const runPromise = (async () => {
+      try {
+        const outboxRows = this.#db
+          .prepare(
+            `SELECT * FROM server_cli_wakeup_outbox
+             WHERE parent_chat_id = ? AND delivered_at IS NULL
+             ORDER BY priority ASC, seq ASC`
+          )
+          .all(parentChatId) as SqliteOutboxRow[];
 
-      if (allPendingRows.length === 0) {
-        flushSucceeded = true;
-        state.consecutiveFailures = 0;
-        return;
-      }
-
-      const frozenRow = allPendingRows.find((r) => r.wakeup_input_id !== null);
-      let batchRows: SqliteDispatchRow[];
-      let snapshots: readonly { readonly dispatchId: string; readonly wakeupSeq: number }[];
-      let wakeupInputId: string;
-
-      if (frozenRow !== undefined) {
-        const frozenInputId = frozenRow.wakeup_input_id!;
-        batchRows = allPendingRows.filter(
-          (r) =>
-            r.wakeup_input_id === frozenInputId &&
-            r.wakeup_batch_seq !== null &&
-            r.wakeup_batch_seq === r.wakeup_seq
+        const validEntries: Array<{
+          readonly outbox: SqliteOutboxRow;
+          readonly dispatch: SqliteDispatchRow;
+        }> = [];
+        const staleSeqs: number[] = [];
+        const selectDispatchStmt = this.#db.prepare(
+          'SELECT * FROM server_cli_dispatches WHERE dispatch_id = ?'
         );
-        if (batchRows.length === 0) {
+        for (const outbox of outboxRows) {
+          const dispatchRow = selectDispatchStmt.get(outbox.dispatch_id) as
+            | SqliteDispatchRow
+            | undefined;
+          if (
+            dispatchRow === undefined ||
+            dispatchRow.pending_wakeup !== 1 ||
+            dispatchRow.wakeup_seq !== outbox.wakeup_seq
+          ) {
+            staleSeqs.push(outbox.seq);
+            continue;
+          }
+          validEntries.push({ outbox, dispatch: dispatchRow });
+        }
+        if (staleSeqs.length > 0) {
+          const nowIso = this.#nowIso();
+          const placeholders = staleSeqs.map(() => '?').join(', ');
           this.#db
             .prepare(
-              `UPDATE server_cli_dispatches
-               SET wakeup_input_id = NULL, wakeup_batch_seq = NULL
-               WHERE parent_chat_id = ? AND wakeup_input_id = ?`
+              `UPDATE server_cli_wakeup_outbox
+               SET delivered_at = ?
+               WHERE parent_chat_id = ? AND delivered_at IS NULL AND seq IN (${placeholders})`
             )
-            .run(parentChatId, frozenInputId);
-          batchRows = allPendingRows.filter((r) => r.wakeup_input_id === null);
-          const frozen = this.#freezeWakeupBatch(batchRows, parentChatId);
-          wakeupInputId = frozen.wakeupInputId;
-          snapshots = frozen.snapshots;
-        } else {
-          wakeupInputId = frozenInputId;
-          snapshots = batchRows.map((r) => ({
-            dispatchId: r.dispatch_id,
-            wakeupSeq: r.wakeup_seq
-          }));
+            .run(nowIso, parentChatId, ...staleSeqs);
         }
-      } else {
-        batchRows = allPendingRows;
-        const frozen = this.#freezeWakeupBatch(batchRows, parentChatId);
-        wakeupInputId = frozen.wakeupInputId;
-        snapshots = frozen.snapshots;
-      }
 
-      const runningCountRow = this.#db
-        .prepare(
-          "SELECT COUNT(*) AS count FROM server_cli_dispatches WHERE parent_chat_id = ? AND status = 'running'"
-        )
-        .get(parentChatId) as { readonly count: number };
-      const runningCount = runningCountRow.count;
-
-      let parentChat: ChatSummary | undefined;
-      let parentNotFound = false;
-      try {
-        parentChat = await this.#chat.service.read(parentChatId);
-      } catch (readError) {
-        const code = (readError as { readonly code?: unknown })?.code;
-        if (readError instanceof ChatModuleError && code === 'chat_not_found') {
-          parentNotFound = true;
-        } else {
-          throw readError;
-        }
-      }
-      if (this.#closed) return;
-
-      if (parentNotFound || parentChat?.status === 'archived') {
-        this.#clearWakeupSnapshots(snapshots);
-        flushSucceeded = true;
-        state.consecutiveFailures = 0;
-        return;
-      }
-
-      const wakeupText = this.#formatWakeupMessage(
-        parentChatId,
-        batchRows.map(mapDispatchRow),
-        runningCount
-      );
-
-      try {
-        await this.#chat.service.submit(parentChatId, {
-          inputId: wakeupInputId,
-          kind: 'message',
-          text: wakeupText
-        });
-      } catch (submitError) {
-        const code = (submitError as { readonly code?: unknown })?.code;
-        if (
-          submitError instanceof ChatModuleError &&
-          (code === 'chat_archived' || code === 'chat_not_found')
-        ) {
-          this.#clearWakeupSnapshots(snapshots);
+        if (validEntries.length === 0) {
           flushSucceeded = true;
           state.consecutiveFailures = 0;
           return;
         }
-        const existing = await this.#chat.service
-          .readInput(parentChatId, wakeupInputId)
-          .catch(() => undefined);
-        if (existing === undefined || existing.chatId !== parentChatId) {
-          throw submitError;
-        }
-      }
 
-      this.#clearWakeupSnapshots(snapshots);
-      flushSucceeded = true;
-      state.consecutiveFailures = 0;
-      if (!this.#closed) {
-        this.#uiEvents.publish({
-          type: 'chats.changed',
-          chatId: parentChatId,
-          reason: 'dispatch_wakeup'
-        });
-      }
-    } catch {
-      state.consecutiveFailures += 1;
-      if (state.consecutiveFailures <= 3) {
-        scheduleBackoffMs = Math.min(
-          this.#maxCoalesceWindowMs,
-          Math.max(2_000, this.#quietWindowMs) * 2 ** state.consecutiveFailures
-        );
-      }
-    } finally {
-      state.flushing = false;
-      state.firstEventAtMs = undefined;
-      if (!this.#closed) {
-        if (flushSucceeded) {
-          const remaining = this.#db
-            .prepare(
-              'SELECT 1 AS present FROM server_cli_dispatches WHERE parent_chat_id = ? AND pending_wakeup = 1 LIMIT 1'
-            )
-            .get(parentChatId) as { readonly present: number } | undefined;
-          if (state.flushRequestedAfter || remaining !== undefined) {
-            this.#scheduleParentWakeup(parentChatId);
+        if (options.bypassHold !== true) {
+          const holdUntil = this.#humanHoldUntilMs(parentChatId);
+          if (holdUntil !== null) {
+            const remainingHoldMs = Math.max(0, holdUntil - this.#now());
+            scheduleHoldMs = remainingHoldMs + 50;
+            this.#uiEvents.publish({
+              type: 'chats.changed',
+              chatId: parentChatId,
+              reason: 'inbox_parked'
+            });
+            return;
           }
-        } else if (state.flushRequestedAfter) {
+        }
+
+        const frozenEntry = validEntries.find((e) => e.outbox.wakeup_input_id !== null);
+        let batchEntries: readonly {
+          readonly outbox: SqliteOutboxRow;
+          readonly dispatch: SqliteDispatchRow;
+        }[];
+        let wakeupInputId: string;
+
+        if (frozenEntry !== undefined) {
+          const frozenInputId = frozenEntry.outbox.wakeup_input_id!;
+          batchEntries = validEntries.filter((e) => e.outbox.wakeup_input_id === frozenInputId);
+          wakeupInputId = frozenInputId;
+        } else {
+          batchEntries = validEntries;
+          wakeupInputId = this.#freezeOutboxBatch(batchEntries, parentChatId);
+        }
+
+        const deliveredThroughSeq = Math.max(...batchEntries.map((e) => e.outbox.seq));
+        const runningCountRow = this.#db
+          .prepare(
+            "SELECT COUNT(*) AS count FROM server_cli_dispatches WHERE parent_chat_id = ? AND status = 'running'"
+          )
+          .get(parentChatId) as { readonly count: number };
+        const runningCount = runningCountRow.count;
+
+        let parentChat: ChatSummary | undefined;
+        let parentNotFound = false;
+        try {
+          parentChat = await this.#chat.service.read(parentChatId);
+        } catch (readError) {
+          const code = (readError as { readonly code?: unknown })?.code;
+          if (readError instanceof ChatModuleError && code === 'chat_not_found') {
+            parentNotFound = true;
+          } else {
+            throw readError;
+          }
+        }
+        if (this.#closed) return;
+
+        if (parentNotFound || parentChat?.status === 'archived') {
+          this.#settleWakeupBatch(parentChatId, batchEntries, deliveredThroughSeq);
+          flushSucceeded = true;
           state.consecutiveFailures = 0;
-          this.#scheduleParentWakeup(parentChatId);
-        } else if (scheduleBackoffMs !== undefined) {
-          state.timer = setTimeout(() => {
-            void this.#flushParentWakeups(parentChatId);
-          }, scheduleBackoffMs);
-          state.timer.unref?.();
+          return;
+        }
+
+        const wakeupText = this.#formatWakeupMessage(
+          parentChatId,
+          batchEntries.map((e) => mapDispatchRow(e.dispatch)),
+          runningCount
+        );
+
+        try {
+          await this.#chat.service.submit(parentChatId, {
+            inputId: wakeupInputId,
+            kind: 'message',
+            text: wakeupText
+          });
+        } catch (submitError) {
+          const code = (submitError as { readonly code?: unknown })?.code;
+          if (
+            submitError instanceof ChatModuleError &&
+            (code === 'chat_archived' || code === 'chat_not_found')
+          ) {
+            this.#settleWakeupBatch(parentChatId, batchEntries, deliveredThroughSeq);
+            flushSucceeded = true;
+            state.consecutiveFailures = 0;
+            return;
+          }
+          const existing = await this.#chat.service
+            .readInput(parentChatId, wakeupInputId)
+            .catch(() => undefined);
+          if (existing === undefined || existing.chatId !== parentChatId) {
+            throw submitError;
+          }
+        }
+
+        this.#settleWakeupBatch(parentChatId, batchEntries, deliveredThroughSeq);
+        flushSucceeded = true;
+        state.consecutiveFailures = 0;
+        if (!this.#closed) {
+          this.#uiEvents.publish({
+            type: 'chats.changed',
+            chatId: parentChatId,
+            reason: 'dispatch_wakeup'
+          });
+        }
+      } catch {
+        state.consecutiveFailures += 1;
+        if (state.consecutiveFailures <= 3) {
+          scheduleBackoffMs = Math.min(
+            this.#maxCoalesceWindowMs,
+            Math.max(2_000, this.#quietWindowMs) * 2 ** state.consecutiveFailures
+          );
+        }
+      } finally {
+        state.flushing = false;
+        state.flushPromise = undefined;
+        state.firstEventAtMs = undefined;
+        if (!this.#closed) {
+          if (state.bypassHoldRequestedAfter) {
+            state.bypassHoldRequestedAfter = false;
+            state.flushRequestedAfter = false;
+            state.timer = setTimeout(() => {
+              void this.#flushParentWakeups(parentChatId, { bypassHold: true });
+            }, 0);
+            state.timer.unref?.();
+          } else if (scheduleHoldMs !== undefined) {
+            state.timer = setTimeout(() => {
+              void this.#flushParentWakeups(parentChatId);
+            }, scheduleHoldMs);
+            state.timer.unref?.();
+          } else if (flushSucceeded) {
+            const remaining = this.#db
+              .prepare(
+                'SELECT 1 AS present FROM server_cli_wakeup_outbox WHERE parent_chat_id = ? AND delivered_at IS NULL LIMIT 1'
+              )
+              .get(parentChatId) as { readonly present: number } | undefined;
+            if (state.flushRequestedAfter || remaining !== undefined) {
+              this.#scheduleParentWakeup(parentChatId);
+            }
+          } else if (state.flushRequestedAfter) {
+            state.consecutiveFailures = 0;
+            this.#scheduleParentWakeup(parentChatId);
+          } else if (scheduleBackoffMs !== undefined) {
+            state.timer = setTimeout(() => {
+              void this.#flushParentWakeups(parentChatId);
+            }, scheduleBackoffMs);
+            state.timer.unref?.();
+          }
         }
       }
-    }
+    })();
+
+    state.flushPromise = runPromise;
+    await runPromise;
   }
 
-  #clearWakeupSnapshots(
-    snapshots: readonly { readonly dispatchId: string; readonly wakeupSeq: number }[]
+  #settleWakeupBatch(
+    parentChatId: string,
+    entries: readonly { readonly outbox: SqliteOutboxRow; readonly dispatch: SqliteDispatchRow }[],
+    deliveredThroughSeq: number
   ): void {
-    const stmt = this.#db.prepare(
+    if (entries.length === 0) return;
+    const nowIso = this.#nowIso();
+    const clearDispatchStmt = this.#db.prepare(
       `UPDATE server_cli_dispatches
        SET pending_wakeup = 0,
            wakeup_input_id = NULL,
            wakeup_batch_seq = NULL
        WHERE dispatch_id = ? AND wakeup_seq = ?`
     );
+    const seqs = entries.map((e) => e.outbox.seq);
+    const placeholders = seqs.map(() => '?').join(', ');
+    const settleOutboxStmt = this.#db.prepare(
+      `UPDATE server_cli_wakeup_outbox
+       SET delivered_at = ?
+       WHERE parent_chat_id = ?
+         AND delivered_at IS NULL
+         AND seq <= ?
+         AND seq IN (${placeholders})`
+    );
     this.#db.transaction(() => {
-      for (const snap of snapshots) {
-        stmt.run(snap.dispatchId, snap.wakeupSeq);
+      for (const entry of entries) {
+        clearDispatchStmt.run(entry.dispatch.dispatch_id, entry.dispatch.wakeup_seq);
       }
+      settleOutboxStmt.run(nowIso, parentChatId, deliveredThroughSeq, ...seqs);
     })();
   }
 
@@ -2466,10 +3763,13 @@ export class DispatchCoordinator {
         );
       } else if (item.status === 'waiting_answer') {
         const qId = item.pendingQuestionId ?? 'q_unknown';
+        const reason = item.pendingQuestionReason ?? 'blocker';
+        const handBackTag = reason !== 'blocker' ? ` [HAND-BACK · ${reason}]` : '';
+        const addPathsHint = reason === 'scope_exceeded' ? ' [--add-allow-paths "<paths>"]' : '';
         bodyBlocks.push(
-          `[${idx}] WAITING_ANSWER · ${item.dispatchId} (questionId: ${qId}) — ${item.title} (branch: ${branchText})`,
+          `[${idx}] WAITING_ANSWER${handBackTag} · ${item.dispatchId} (questionId: ${qId}) — ${item.title} (branch: ${branchText})`,
           `    Question: ${formatIndentedValue(item.pendingQuestion ?? '')}`,
-          `    Reply: "$SIDERA_CLI" dispatch reply --id ${qId} --body "<your answer>" --json`
+          `    Reply: "$SIDERA_CLI" dispatch reply --id ${qId} --body "<your answer>"${addPathsHint} --json`
         );
       } else {
         bodyBlocks.push(

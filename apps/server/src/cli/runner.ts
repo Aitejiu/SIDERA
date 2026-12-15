@@ -1644,6 +1644,15 @@ export async function runSideraCli(
               ? connection.defaultChatId
               : global.chatId;
         const fresh = parseOptionalBoolean(flags['--fresh'], '--fresh');
+        const allowPaths =
+          typeof flags['--allow-paths'] === 'string'
+            ? flags['--allow-paths']
+                .split(',')
+                .map((item) => item.trim())
+                .filter(Boolean)
+            : undefined;
+        const autoReview =
+          typeof flags['--auto-review'] === 'string' ? flags['--auto-review'].trim() : undefined;
         const operationId = resolveOptionalUuidFlag(flags['--retry-operation'], '--retry-operation');
         data = await client.request('POST', '/api/cli/dispatches', {
           title,
@@ -1677,6 +1686,8 @@ export async function runSideraCli(
           ...(typeof flags['--permission'] === 'string'
             ? { permissionMode: flags['--permission'].trim() }
             : {}),
+          ...(allowPaths === undefined ? {} : { allowPaths }),
+          ...(autoReview === undefined ? {} : { autoReview }),
           ...(fresh === undefined ? {} : { fresh }),
           ...(operationId === undefined ? {} : { operationId })
         });
@@ -1725,6 +1736,7 @@ export async function runSideraCli(
         }
         data = await client.request('POST', '/api/cli/dispatches/ask', {
           question,
+          ...(typeof flags['--reason'] === 'string' ? { reason: flags['--reason'].trim() } : {}),
           ...(typeof flags['--dispatch'] === 'string'
             ? { dispatchId: flags['--dispatch'].trim() }
             : {})
@@ -1763,10 +1775,18 @@ export async function runSideraCli(
             2
           );
         }
+        const addAllowPaths =
+          typeof flags['--add-allow-paths'] === 'string'
+            ? flags['--add-allow-paths']
+                .split(',')
+                .map((item) => item.trim())
+                .filter(Boolean)
+            : undefined;
         const operationId = resolveOptionalUuidFlag(flags['--retry-operation'], '--retry-operation');
         data = await client.request('POST', '/api/cli/dispatches/reply', {
           id: questionId,
           body: bodyText,
+          ...(addAllowPaths === undefined ? {} : { addAllowPaths }),
           ...(operationId === undefined ? {} : { operationId })
         });
         break;

@@ -1364,7 +1364,7 @@ export const CLI_COMMAND_SPECS: readonly CliCommandSpec[] = [
   {
     command: 'dispatch start',
     summary: 'Launch a supervised worker subtask in a new or existing worktree with Worker Preamble, project conventions, optional task binding, and zero-polling wakeup.',
-    usage: 'sidera dispatch start --title <title> [--task <taskId>] [--topic <label>] [--subtopic <label>] [--worktree new|<absPath>] [--name <slug>] [--branch <branch>] [--base <baseRef>] [--repo <absPath>] [--role <id|name|current>] [--parent <chatId|current>] (--spec <text> | --spec-file <path>) [--model <provider/model>] [--thinking <level>] [--permission <mode>] [--fresh] [--retry-operation <uuid>] [--json]',
+    usage: 'sidera dispatch start --title <title> [--task <taskId>] [--topic <label>] [--subtopic <label>] [--worktree new|<absPath>] [--name <slug>] [--branch <branch>] [--base <baseRef>] [--repo <absPath>] [--role <id|name|current>] [--parent <chatId|current>] (--spec <text> | --spec-file <path>) [--model <provider/model>] [--thinking <level>] [--permission <mode>] [--allow-paths <csv>] [--auto-review none|code|code+qa] [--fresh] [--retry-operation <uuid>] [--json]',
     positionals: [],
     examples: [
       'sidera dispatch start --title "Markdown Report" --task tsk_0123456789abcdef --subtopic "导出报表" --worktree new --branch feat/md-report --spec-file /tmp/spec.md --json'
@@ -1399,6 +1399,14 @@ export const CLI_COMMAND_SPECS: readonly CliCommandSpec[] = [
         enumValues: PERMISSION_MODES,
         description: 'full-access | auto | accept-edits | plan | inherit.'
       },
+      { name: '--allow-paths', type: 'string', valueHint: '<csv>', description: 'Comma-separated relative path prefixes or globs allowed to change in this dispatch mandate.' },
+      {
+        name: '--auto-review',
+        type: 'string',
+        valueHint: '<none|code|code+qa>',
+        enumValues: ['none', 'code', 'code+qa'],
+        description: 'Read-only auto-review relay policy after dispatch done gates pass (default none).'
+      },
       { name: '--fresh', type: 'boolean', description: 'Create a fresh independent worker chat instead of reusing an idle/archived peer session on the same branch (default false).' },
       { name: '--retry-operation', type: 'string', valueHint: '<uuid>', description: 'Idempotency operation UUID.' }
     ]
@@ -1421,21 +1429,31 @@ export const CLI_COMMAND_SPECS: readonly CliCommandSpec[] = [
   {
     command: 'dispatch ask',
     summary: 'Worker escalation/question callback pausing for coordinator reply without polling.',
-    usage: 'sidera dispatch ask --question <text> [--dispatch <dispatchId>] [--json]',
+    usage: 'sidera dispatch ask --question <text> [--reason blocker|scope_exceeded|design_conflict] [--dispatch <dispatchId>] [--json]',
     positionals: [],
-    examples: ['sidera dispatch ask --question "Should empty exports preserve table headers?" --json'],
+    examples: [
+      'sidera dispatch ask --question "Should empty exports preserve table headers?" --json',
+      'sidera dispatch ask --reason scope_exceeded --question "Need edit access to apps/server/src/app.ts" --json'
+    ],
     safetyNotes: ['End your turn immediately after calling ask; coordinator reply wakes this session.'],
     mutating: true,
     planAllowed: false,
     flags: [
       { name: '--question', type: 'string', valueHint: '<text>', required: true, description: 'Specific blocker or decision question.' },
+      {
+        name: '--reason',
+        type: 'string',
+        valueHint: '<blocker|scope_exceeded|design_conflict>',
+        enumValues: ['blocker', 'scope_exceeded', 'design_conflict'],
+        description: 'Hand-back reason classification (default blocker).'
+      },
       { name: '--dispatch', type: 'string', valueHint: '<dispatchId>', description: 'Explicit dispatchId (defaults to caller dispatch).' }
     ]
   },
   {
     command: 'dispatch reply',
     summary: 'Coordinator reply to a pending worker questionId, waking the waiting worker automatically.',
-    usage: 'sidera dispatch reply --id <questionId> (--body <text> | --body-file <path>) [--retry-operation <uuid>] [--json]',
+    usage: 'sidera dispatch reply --id <questionId> (--body <text> | --body-file <path>) [--add-allow-paths <csv>] [--retry-operation <uuid>] [--json]',
     positionals: [],
     examples: ['sidera dispatch reply --id q_0123456789abcdef --body "Keep headers and emit 0 rows." --json'],
     safetyNotes: ['Only parent coordinator or local_owner may reply.'],
@@ -1445,6 +1463,7 @@ export const CLI_COMMAND_SPECS: readonly CliCommandSpec[] = [
       { name: '--id', aliases: ['--question-id'], type: 'string', valueHint: '<questionId>', required: true, description: 'Pending questionId (q_...).' },
       { name: '--body', type: 'string', valueHint: '<text>', description: 'Reply message text.' },
       { name: '--body-file', type: 'string', valueHint: '<path>', description: 'Read reply text from UTF-8 file.' },
+      { name: '--add-allow-paths', type: 'string', valueHint: '<csv>', description: 'Comma-separated relative path prefixes or globs to append to the dispatch mandate allowPaths.' },
       { name: '--retry-operation', type: 'string', valueHint: '<uuid>', description: 'Idempotency operation UUID.' }
     ]
   },

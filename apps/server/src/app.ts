@@ -86,7 +86,11 @@ import {
   type HostSkillDirectoryInput
 } from './routes/skills-import.js';
 import { CliAuthManager, CliHttpError } from './cli/auth.js';
-import { DispatchCoordinator, SERVER_CLI_MIGRATIONS } from './cli/dispatch-coordinator.js';
+import {
+  DispatchCoordinator,
+  inspectPrimaryMainBranchWorktree,
+  SERVER_CLI_MIGRATIONS
+} from './cli/dispatch-coordinator.js';
 import { safeRemoveRuntimeEndpoint, writeRuntimeEndpointArtifacts } from './cli/endpoint.js';
 import { UiEventBus } from './cli/ui-events.js';
 import { WorktreeManager } from './cli/worktree-manager.js';
@@ -815,7 +819,92 @@ export async function createSideraApp(
           worktreePath: event.dispatch.worktreePath,
           branch: event.dispatch.branch,
           summary: event.dispatch.summary
-        })
+        }),
+      isDispatchPlanSuperseded: async (dispatch) => {
+        const projectKey = await taskSpaceCoordinator.resolveProjectKeyForDirectory(
+          dispatch.worktreePath
+        );
+        if (projectKey === null) return false;
+        const tasks = taskSpaceStore.listTasksByProject(projectKey, { includeArchived: true });
+        const bound = tasks.find((task) => task.activeDispatchId === dispatch.dispatchId);
+        return bound !== undefined && bound.archivedAt !== null && bound.status !== 'done';
+      }
+    });
+    const hasGitAncestor = (startDir: string): boolean => {
+      let cursor = path.resolve(startDir);
+      for (;;) {
+        if (existsSync(path.join(cursor, '.git'))) return true;
+        const parent = path.dirname(cursor);
+        if (parent === cursor) return false;
+        cursor = parent;
+      }
+    };
+    cliAuth.attachTurnInstructionsResolver(async (ctx) => {
+      // Case 1: Worker with an active DispatchMandate allowPaths restriction.
+      if (ctx.dispatchId !== undefined || ctx.orchestrationDepth > 0 || ctx.parentChatId !== undefined) {
+        const dispatch =
+          ctx.dispatchId !== undefined
+            ? activeDispatchCoordinator.getDispatch(ctx.dispatchId)
+            : activeDispatchCoordinator.findByWorkerChatId(ctx.chatId);
+        if (
+          dispatch !== undefined &&
+          (dispatch.status === 'running' || dispatch.status === 'waiting_answer') &&
+          dispatch.mandate !== null &&
+          dispatch.mandate.allowPaths.length > 0
+        ) {
+          return {
+            appendInstructions: [
+              '<sidera_mandate_guard>',
+              `Active dispatch ${dispatch.dispatchId} restricts editable paths to: ${dispatch.mandate.allowPaths.join(', ')}.`,
+              'If any request (including direct user follow-ups in this subtopic) requires modifying files outside these allowed paths, do NOT edit them; call "$SIDERA_CLI" dispatch ask --reason scope_exceeded --question "<reason & paths>" --json instead.',
+              '</sidera_mandate_guard>'
+            ].join('\n')
+          };
+        }
+      }
+
+      // Case 2: Option A main-branch Manager Coordinator guard.
+      if (
+        ctx.parentChatId === undefined &&
+        ctx.orchestrationDepth === 0 &&
+        hasGitAncestor(ctx.workspaceDirectory)
+      ) {
+        const role = await openedModules.catalog.service
+          .getRole({ roleId: ctx.roleId })
+          .catch(() => undefined);
+        let isManager = role !== undefined && !role.archived && role.studioAuthority === true;
+        if (
+          !isManager &&
+          taskSpaceStore.listSpaces().some((space) => space.managerRoleId === ctx.roleId)
+        ) {
+          const projectKey = await taskSpaceCoordinator
+            .resolveProjectKeyForDirectory(ctx.workspaceDirectory)
+            .catch(() => null);
+          if (projectKey !== null) {
+            const space = taskSpaceStore.getSpace(projectKey);
+            if (space?.managerRoleId === ctx.roleId) {
+              isManager = true;
+            }
+          }
+        }
+        if (isManager) {
+          const wtInfo = await inspectPrimaryMainBranchWorktree(ctx.workspaceDirectory);
+          if (wtInfo.isMain && (wtInfo.branch === 'main' || wtInfo.branch === 'master')) {
+            return {
+              sessionEnvironment: { SIDERA_COORDINATOR_MAIN_GUARD: '1' },
+              appendInstructions: [
+                '<sidera_coordinator_main_guard>',
+                `You are operating in Manager Coordinator mode on the primary '${wtInfo.branch}' worktree.`,
+                'Allowed: read any repository file, run read-only diagnostics/checks, edit docs/** planning and architecture docs, run all "$SIDERA_CLI" commands, and merge approved branches (git merge).',
+                'Forbidden: do NOT directly edit business source files (apps/**, packages/**, ui-redesign/**, src/**) on this primary main/master worktree. Dispatch a subtopic branch worker via "$SIDERA_CLI" dispatch start --worktree new --branch feat/<subtopic> --title "..." --spec "..." --json instead.',
+                '</sidera_coordinator_main_guard>'
+              ].join('\n')
+            };
+          }
+        }
+      }
+
+      return undefined;
     });
 
     let closing = false;
@@ -930,7 +1019,18 @@ export async function createSideraApp(
       resolveRepoWorktreeDirectories: (directory) =>
         worktreeManager.resolveRepoWorktreeDirectories(directory),
       resolveDirectoryGitBranch: (directory) =>
-        worktreeManager.resolveDirectoryGitBranch(directory)
+        worktreeManager.resolveDirectoryGitBranch(directory),
+      onHumanMessageSubmitted: async ({ chatId, inputId, text }) => {
+        const summary = await openedModules.chat.service.read(chatId).catch(() => undefined);
+        if (summary !== undefined && summary.parentChatId === undefined) {
+          activeDispatchCoordinator.reportHumanPresence(chatId, {
+            active: true,
+            reason: 'message_sent',
+            ttlMs: 15_000
+          });
+        }
+        await activeDispatchCoordinator.recordHumanDirectMessage({ chatId, inputId, text });
+      }
     });
     registerChatWorkspaceRoutes(app, openedModules.chat, {
       projectRoots: workspaceRoots.getStaticProjectRoots(),

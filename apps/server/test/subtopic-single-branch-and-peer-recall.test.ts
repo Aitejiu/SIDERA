@@ -949,7 +949,9 @@ describe('C2 Subtopic Single-Branch & Uniform Peer Session Recall', () => {
 
   it('migrates server_cli_dispatches v2 -> v3 preserving data and enforcing single inflight dispatch per worker_chat_id', async () => {
     const dbDir = tempDir('sidera-c2-mig-');
-    const preMigrations = SERVER_CLI_MIGRATIONS.filter((m) => m.id !== '0003-cli-peer-sessions');
+    const preMigrations = SERVER_CLI_MIGRATIONS.filter(
+      (m) => m.id === '0001-cli-dispatches' || m.id === '0002-cli-dispatch-wakeup-batch'
+    );
     const first = openDatabase({
       dataDir: dbDir,
       migrations: [{ module: 'server', migrations: preMigrations }]
