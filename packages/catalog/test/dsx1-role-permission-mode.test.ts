@@ -32,8 +32,8 @@ afterEach(() => {
 });
 
 describe('DSX-1 catalog role permissionMode & 0005 migration', () => {
-  it('migrates v4 databases to v6 cleanly and persists, updates, clears, and resolves role permissionMode', async () => {
-    expect(CATALOG_SCHEMA_VERSION).toBe(6);
+  it('migrates v4 databases to v7 cleanly and persists, updates, clears, and resolves role permissionMode', async () => {
+    expect(CATALOG_SCHEMA_VERSION).toBe(7);
     const db = new Database(':memory:');
     dbs.push(db);
     // Apply 0001..0004 first
@@ -63,9 +63,10 @@ describe('DSX-1 catalog role permissionMode & 0005 migration', () => {
        VALUES (?, 1, 'Legacy Role', '', 'be helpful', ?, NULL, NULL, '[]', ?)`
     ).run(roleIdV4, rcId, now);
 
-    // Apply 0005 and 0006 migrations
-    for (const stmt of catalogMigrations[4]!.statements) db.exec(stmt);
-    for (const stmt of catalogMigrations[5]!.statements) db.exec(stmt);
+    // Apply 0005+ migrations
+    for (const migration of catalogMigrations.slice(4)) {
+      for (const stmt of migration.statements) db.exec(stmt);
+    }
 
     let seq = 10;
     const mod = createCatalogModule({

@@ -1106,20 +1106,36 @@ export async function runSideraCli(
         break;
       }
       case 'studio role create': {
+        const rawName = typeof flags['--name'] === 'string' ? flags['--name'].trim() : '';
+        const preset = typeof flags['--preset'] === 'string' ? flags['--preset'].trim() : undefined;
+        if (rawName === '' && !preset) {
+          throw new CliClientError(
+            'cli_usage_error',
+            "Command 'studio role create' requires --name <name> or --preset <preset>.",
+            2
+          );
+        }
         const instructions =
           typeof flags['--prompt'] === 'string'
             ? flags['--prompt']
             : typeof flags['--prompt-file'] === 'string'
               ? readUtf8OptionFile(flags['--prompt-file'], cwd, '--prompt-file')
               : undefined;
+        const studioAuthority = parseOptionalBoolean(
+          flags['--studio-authority'],
+          '--studio-authority'
+        );
         data = await client.request('POST', '/api/cli/studio/roles', {
-          name: String(flags['--name']),
+          ...(rawName !== '' ? { name: rawName } : {}),
+          ...(preset ? { preset } : {}),
           ...(typeof flags['--runtime'] === 'string' ? { runtime: flags['--runtime'].trim() } : {}),
           ...(typeof flags['--model'] === 'string' ? { model: flags['--model'].trim() } : {}),
           ...(typeof flags['--thinking'] === 'string' ? { thinking: flags['--thinking'].trim() } : {}),
           ...(typeof flags['--permission'] === 'string'
             ? { permissionMode: flags['--permission'].trim() }
             : {}),
+          ...(typeof flags['--avatar'] === 'string' ? { avatar: flags['--avatar'].trim() } : {}),
+          ...(studioAuthority === undefined ? {} : { studioAuthority }),
           ...(typeof flags['--description'] === 'string' ? { description: flags['--description'] } : {}),
           ...(instructions === undefined ? {} : { instructions })
         });
@@ -1134,15 +1150,25 @@ export async function runSideraCli(
             : typeof flags['--prompt-file'] === 'string'
               ? readUtf8OptionFile(flags['--prompt-file'], cwd, '--prompt-file')
               : undefined;
+        const studioAuthority = parseOptionalBoolean(
+          flags['--studio-authority'],
+          '--studio-authority'
+        );
         const payload: Record<string, unknown> = {
           ...(expectedRevision === undefined ? {} : { expectedRevision })
         };
         if (typeof flags['--name'] === 'string') payload.name = flags['--name'];
+        if (typeof flags['--preset'] === 'string') payload.preset = flags['--preset'].trim();
         if (typeof flags['--description'] === 'string') payload.description = flags['--description'];
         if (instructions !== undefined) payload.instructions = instructions;
         if (typeof flags['--model'] === 'string') payload.model = flags['--model'].trim();
         if (typeof flags['--thinking'] === 'string') payload.thinking = flags['--thinking'].trim();
         if (typeof flags['--permission'] === 'string') payload.permissionMode = flags['--permission'].trim();
+        if (typeof flags['--avatar'] === 'string') {
+          const av = flags['--avatar'].trim();
+          payload.avatar = av === 'null' ? null : av;
+        }
+        if (studioAuthority !== undefined) payload.studioAuthority = studioAuthority;
         if (typeof flags['--runtime-config-id'] === 'string') {
           const rc = flags['--runtime-config-id'].trim();
           payload.runtimeConfigId = rc === 'null' ? null : rc;
@@ -1151,6 +1177,26 @@ export async function runSideraCli(
           'POST',
           `/api/cli/studio/roles/${encodeURIComponent(roleRef)}/update`,
           payload
+        );
+        break;
+      }
+      case 'studio role archive': {
+        const roleRef = resolveRequiredPositional(positionals, 0, 'id|name|current', command);
+        const expectedRevision = parseOptionalInt(flags['--expected-revision'], '--expected-revision');
+        data = await client.request(
+          'POST',
+          `/api/cli/studio/roles/${encodeURIComponent(roleRef)}/archive`,
+          expectedRevision === undefined ? {} : { expectedRevision }
+        );
+        break;
+      }
+      case 'studio role unarchive': {
+        const roleRef = resolveRequiredPositional(positionals, 0, 'id|name|current', command);
+        const expectedRevision = parseOptionalInt(flags['--expected-revision'], '--expected-revision');
+        data = await client.request(
+          'POST',
+          `/api/cli/studio/roles/${encodeURIComponent(roleRef)}/unarchive`,
+          expectedRevision === undefined ? {} : { expectedRevision }
         );
         break;
       }
@@ -1212,9 +1258,44 @@ export async function runSideraCli(
         });
         break;
       }
+      case 'studio skill discover-host': {
+        data = await client.request('GET', '/api/cli/studio/skills/host-discovered');
+        break;
+      }
+      case 'studio skill import-host': {
+        const keys = String(flags['--keys'] ?? '')
+          .split(',')
+          .map((item) => item.trim())
+          .filter(Boolean);
+        if (keys.length === 0) {
+          throw new CliClientError(
+            'cli_usage_error',
+            "Command 'studio skill import-host' requires non-empty --keys <k1,k2>.",
+            2
+          );
+        }
+        const syncMountedRoles = parseOptionalBoolean(
+          flags['--sync-mounted-roles'],
+          '--sync-mounted-roles'
+        );
+        data = await client.request('POST', '/api/cli/studio/skills/import-host', {
+          keys,
+          ...(typeof flags['--mount'] === 'string' ? { mount: flags['--mount'].trim() } : {}),
+          ...(syncMountedRoles === undefined ? {} : { syncMountedRoles })
+        });
+        break;
+      }
       case 'studio skill mount': {
         const skill = resolveRequiredPositional(positionals, 0, 'skillId|slug|name', command);
         data = await client.request('POST', '/api/cli/studio/skills/mount', {
+          skill,
+          role: String(flags['--role']).trim()
+        });
+        break;
+      }
+      case 'studio skill unmount': {
+        const skill = resolveRequiredPositional(positionals, 0, 'skillId|slug|name', command);
+        data = await client.request('POST', '/api/cli/studio/skills/unmount', {
           skill,
           role: String(flags['--role']).trim()
         });
@@ -1269,6 +1350,14 @@ export async function runSideraCli(
       case 'studio mcp mount': {
         const mcp = resolveRequiredPositional(positionals, 0, 'mcpId|name', command);
         data = await client.request('POST', '/api/cli/studio/mcp/mount', {
+          mcp,
+          role: String(flags['--role']).trim()
+        });
+        break;
+      }
+      case 'studio mcp unmount': {
+        const mcp = resolveRequiredPositional(positionals, 0, 'mcpId|name', command);
+        data = await client.request('POST', '/api/cli/studio/mcp/unmount', {
           mcp,
           role: String(flags['--role']).trim()
         });

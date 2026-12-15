@@ -133,6 +133,19 @@ export function registerCatalogRoutes(app: FastifyInstance, catalog: CatalogModu
       data: await service.archiveRole(params(request).roleId ?? '', expectedRevision(body))
     };
   });
+  app.post('/api/roles/:roleId/unarchive', async (request) => {
+    const body = bodyObject(request.body);
+    checkKeys(body, ['expectedRevision']);
+    if (service.unarchiveRole === undefined) {
+      throw new CatalogModuleError(
+        'catalog_unavailable',
+        'Role unarchive is not supported by this catalog service.'
+      );
+    }
+    return {
+      data: await service.unarchiveRole(params(request).roleId ?? '', expectedRevision(body))
+    };
+  });
   app.post('/api/roles/:roleId/resolve', async (request) => {
     const body = bodyObject(request.body);
     checkKeys(body, ['revision', 'control', 'overrides']);

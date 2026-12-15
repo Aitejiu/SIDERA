@@ -2,6 +2,7 @@ import {askConfirm,Alert} from './core'
 import {contextMenu,copyText} from './ContextMenu'
 import {ShareCard,openShare} from './task-space/Sharing'
 import {parseShare,visibleText,stage} from './task-space/shareText'
+import {DispatchWakeupCard,parseDispatchWakeup} from './DispatchWakeupCard'
 import {Share2,ListChecks,Quote,Copy,Check,Circle,LoaderCircle,Brain,AlertCircle} from 'lucide-react'
 import {actions,duration} from './trajectory'
 import {memo,useState} from 'react'
@@ -30,6 +31,7 @@ function Command({d}:any){
  return <details className="command"><summary><Terminal/><code className="grow cut" title={d.command}>{d.command}</code><small>{d.durationMs} ms</small><span className={d.exitCode===0?'plus':'minus'}>exit {d.exitCode??'–'}</span><ChevronRight/></summary><Output text={[d.stdout,d.stderr].filter(Boolean).join('\n').trim()||'无输出'}/></details>
 }
 function failure(reason=''){
+ if(/oar_session_open_failed/i.test(reason))return '运行环境会话启动超时或失败，请检查该运行环境状态或点击下方恢复重试。'
  if(/auth|credential|login|api_key/i.test(reason))return '认证未通过，请检查账号与凭据。'
  if(/timeout|timed_out/i.test(reason))return '响应超时，请稍后重试。'
  if(/quota|rate_limit/i.test(reason))return '请求受限，请检查可用额度或稍后重试。'
@@ -85,10 +87,11 @@ function Turn({x,records,trace,diff,preview,write,reload,turnIndex}:any){
  const model=c.settings?.model||by(configs,'runtimeConfigId',role?.runtimeConfigId)?.model
  const term=records.findLast(r=>r.kind==='terminal')?.data,change=term?.turnChangesSummary
  const reply=visibleText(term?.text||records.filter(r=>r.kind==='reply.delta').map(r=>r.data.delta).join('')).trim()
- const failed=x.status==='failed'||term?.outcome==='failed'
+ const failed=x.status==='failed'||x.status==='rejected'||term?.outcome==='failed'
  const settled=!!term||failed||['succeeded','interrupted','withdrawn','cancelled'].includes(x.status)
- const card=parseShare(x.text),question=card?.note??visibleText(x.text)
- const plain=card?.plain||question
+ const wakeup=parseDispatchWakeup(x.text)
+ const card=wakeup?null:parseShare(x.text),question=wakeup?wakeup.note:card?.note??visibleText(x.text)
+ const plain=wakeup?wakeup.plain:card?.plain||question
  const focus=()=>document.querySelector<HTMLTextAreaElement>('.compose textarea')?.focus()
  const menu=text=>contextMenu([
   turnIndex&&[Share2,'分享此轮到其他对话…',()=>openShare(app,c,turnIndex)],
@@ -98,7 +101,8 @@ function Turn({x,records,trace,diff,preview,write,reload,turnIndex}:any){
  ])
  const long=question.length>180||question.split('\n').length>4
  return <article>
- <div className="bubble" tabIndex={0} {...menu(plain)}>
+ <div className="bubble" tabIndex={0} {...menu(plain)} style={wakeup?{background:'none',padding:0,width:'min(480px, 92%)'}:undefined}>
+ {wakeup&&<DispatchWakeupCard wakeup={wakeup}/>}
  {card&&<ShareCard card={card}/>}
  {question&&<div className={'ask '+(full||!long?'unfold':'')}><Rich text={question.replace(/(^|\s)@([\w./-]+\.\w+(?::\d+(?:-\d+)?)?)/g,'$1\x60@$2\x60')} preview={preview}/></div>}
  {long&&<button className="readMore" onClick={()=>F(!full)}>{full?'收起提问':'展开全文'}<ChevronDown/></button>}
@@ -129,7 +133,7 @@ export function Stream(props: any) {
     records,
     inputs
   } = props;
-  const turns=inputs.filter(x=>x.kind==='message'&&['succeeded','failed','interrupted'].includes(x.status))
+  const turns=inputs.filter(x=>x.kind==='message'&&['succeeded','failed','rejected','interrupted'].includes(x.status))
    .sort((a,b)=>a.queueOrder-b.queueOrder||a.createdAt.localeCompare(b.createdAt))
   const indices=new Map(turns.map((x,i)=>[x.inputId,i+1]))
   const grouped=new Map<string,any[]>()
@@ -138,7 +142,7 @@ export function Stream(props: any) {
     if(!grouped.has(record.executionId))grouped.set(record.executionId,[])
     grouped.get(record.executionId)!.push(record)
   }
-  const started=inputs.filter(x=>x.executionId||!['queued','pending','submitted'].includes(x.status))
+  const started=inputs.filter(x=>x.executionId||x.status==='rejected'||!['queued','pending','submitted'].includes(x.status))
   const events = [...started, ...records.filter(x => x.kind === 'chat.shell_command')].sort((a, b) => a.createdAt.localeCompare(b.createdAt));
   return <div className="reader">{events.map(x => x.inputId ? <RecordedTurn turnIndex={indices.get(x.inputId)} key={x.inputId} {...props} x={x} records={grouped.get(x.executionId)||[]} /> : <Command key={x.sequence} d={x.data} />)}{!events.length && <Empty>暂无消息</Empty>}</div>;
 }

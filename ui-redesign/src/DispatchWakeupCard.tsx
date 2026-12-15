@@ -1,0 +1,417 @@
+import { useState } from 'react';
+import {
+  AlertTriangle,
+  ArrowUpRight,
+  Bell,
+  CheckCircle2,
+  ChevronDown,
+  GitBranch,
+  HelpCircle
+} from 'lucide-react';
+import { useApp } from './core';
+
+export type DispatchWakeupItemStatus = 'done' | 'ask' | 'escalated';
+
+export interface ParsedDispatchWakeupItem {
+  readonly index: number;
+  readonly status: DispatchWakeupItemStatus;
+  readonly autoReadonly: boolean;
+  readonly dispatchId: string;
+  readonly questionId?: string;
+  readonly title: string;
+  readonly branch?: string;
+  readonly summary?: string;
+  readonly question?: string;
+  readonly escalation?: string;
+  readonly worktree?: string;
+  readonly report?: string;
+}
+
+export interface ParsedDispatchWakeup {
+  readonly parentChatId?: string;
+  readonly eventCount: number;
+  readonly stillRunning: number;
+  readonly items: readonly ParsedDispatchWakeupItem[];
+  readonly envelope: string;
+  readonly note: string;
+  readonly plain: string;
+}
+
+const OUTER_TAG =
+  /^<sidera_dispatch_wakeup\b([^>]*)>([\s\S]*?)<\/sidera_dispatch_wakeup\s*>/i;
+const ATTR_RE = /([a-zA-Z_][\w-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
+const ITEM_HEADER =
+  /^\[(\d+)\]\s+(\[DONE\s*·\s*auto_readonly_turn\]|DONE(?:\s*·\s*auto_readonly_turn)?|WAITING_ANSWER|ASK|ESCALATED)\s*·\s*(dsp_\S+)(?:\s*\(questionId:\s*([^)]*)\))?\s*(?:—|--|-)\s*(.+?)(?:\s*\(branch:\s*([^)]*)\))?\s*$/i;
+const FIELD_LINE =
+  /^\s*(Summary|Question|Escalation|Worktree|Report|Inspect|Reply|Resume):\s*(.*)$/i;
+const UUID_RE = /[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}/gi;
+
+const ESCALATION_LABELS: Readonly<Record<string, string>> = {
+  worker_exited_without_callback: '子任务未主动回调即结束，请检查其对话输出',
+  worker_turn_failed: '子任务执行失败，请检查错误详情或继续跟进',
+  worker_turn_rejected: '子任务启动被拒绝，请检查运行环境或配置状态',
+  worker_turn_interrupted: '子任务执行已中断'
+};
+
+function decodeXmlEntities(value: string): string {
+  return value.replace(/&(quot|apos|#39|lt|gt|amp);/g, (full, entity: string) => {
+    switch (entity) {
+      case 'quot':
+        return '"';
+      case 'apos':
+      case '#39':
+        return "'";
+      case 'lt':
+        return '<';
+      case 'gt':
+        return '>';
+      case 'amp':
+        return '&';
+      default:
+        return full;
+    }
+  });
+}
+
+function parseAttributes(raw: string): Record<string, string> {
+  const attrs: Record<string, string> = {};
+  ATTR_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = ATTR_RE.exec(raw)) !== null) {
+    attrs[match[1]!.toLowerCase()] = decodeXmlEntities(match[2] ?? match[3] ?? '');
+  }
+  return attrs;
+}
+
+function parseNonNegativeInt(raw: string | undefined, fallback: number): number {
+  if (raw === undefined || raw.trim() === '') return fallback;
+  const n = Number(raw);
+  return Number.isInteger(n) && n >= 0 ? n : fallback;
+}
+
+function stripUuidNoise(value: string): string {
+  return value.replace(UUID_RE, '').replace(/\s{2,}/g, ' ').trim();
+}
+
+function statusLabel(status: DispatchWakeupItemStatus): string {
+  if (status === 'done') return '已完成';
+  if (status === 'ask') return '待答复';
+  return '需关注';
+}
+
+function formatEscalation(raw?: string): string {
+  const key = raw?.trim() ?? '';
+  if (key === '') return ESCALATION_LABELS.worker_exited_without_callback!;
+  return ESCALATION_LABELS[key] ?? (stripUuidNoise(key) || '子任务需要关注');
+}
+
+export function parseDispatchWakeup(raw = ''): ParsedDispatchWakeup | null {
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith('<')) return null;
+  const match = OUTER_TAG.exec(trimmed);
+  if (match === null) return null;
+
+  const attrs = parseAttributes(match[1] ?? '');
+  const body = match[2] ?? '';
+  const envelope = match[0];
+  const note = trimmed.slice(envelope.length).trim();
+
+  const items: ParsedDispatchWakeupItem[] = [];
+  let current: {
+    index: number;
+    status: DispatchWakeupItemStatus;
+    autoReadonly: boolean;
+    dispatchId: string;
+    questionId?: string;
+    title: string;
+    branch?: string;
+    summary?: string;
+    question?: string;
+    escalation?: string;
+    worktree?: string;
+    report?: string;
+  } | null = null;
+  let activeField: 'summary' | 'question' | null = null;
+
+  const flush = () => {
+    if (current !== null) {
+      items.push({ ...current });
+      current = null;
+    }
+    activeField = null;
+  };
+
+  for (const rawLine of body.split(/\r?\n/)) {
+    const lineTrimmed = rawLine.trim();
+    if (lineTrimmed === '') {
+      activeField = null;
+      continue;
+    }
+    const headerMatch = ITEM_HEADER.exec(lineTrimmed);
+    if (headerMatch !== null) {
+      flush();
+      const rawTag = headerMatch[2]!.toUpperCase();
+      const status: DispatchWakeupItemStatus = rawTag.includes('DONE')
+        ? 'done'
+        : rawTag === 'WAITING_ANSWER' || rawTag === 'ASK'
+          ? 'ask'
+          : 'escalated';
+      const autoReadonly = rawTag.includes('AUTO_READONLY_TURN');
+      const branch = headerMatch[6]?.trim();
+      const questionId = headerMatch[4]?.trim();
+      current = {
+        index: Number(headerMatch[1]) || items.length + 1,
+        status,
+        autoReadonly,
+        dispatchId: headerMatch[3]!.trim(),
+        ...(questionId ? { questionId } : {}),
+        title: headerMatch[5]!.trim(),
+        ...(branch ? { branch } : {})
+      };
+      continue;
+    }
+    if (current === null) continue;
+
+    const fieldMatch = FIELD_LINE.exec(rawLine);
+    if (fieldMatch !== null) {
+      const key = fieldMatch[1]!.toLowerCase();
+      const value = fieldMatch[2]!.trim();
+      if (key === 'summary') {
+        current.summary = value;
+        activeField = 'summary';
+      } else if (key === 'question') {
+        current.question = value;
+        activeField = 'question';
+      } else if (key === 'escalation') {
+        current.escalation = value;
+        activeField = null;
+      } else if (key === 'worktree') {
+        current.worktree = value;
+        activeField = null;
+      } else if (key === 'report') {
+        current.report = value;
+        activeField = null;
+      } else {
+        // Ignore CLI helper boilerplate (Inspect / Reply / Resume) in UI cards.
+        activeField = null;
+      }
+      continue;
+    }
+
+    if (activeField !== null && /^\s+/.test(rawLine)) {
+      const cont = rawLine.replace(/^\s{1,4}/, '');
+      const prev = current[activeField] ?? '';
+      current[activeField] = prev !== '' ? `${prev}\n${cont}` : cont;
+    }
+  }
+  flush();
+
+  const eventCount = parseNonNegativeInt(attrs.event_count, items.length);
+  const stillRunning = parseNonNegativeInt(attrs.still_running, 0);
+  const parentChatId = attrs.parent_chat_id?.trim() || undefined;
+
+  const plainLines = [
+    `子任务回调 · ${eventCount} 项更新${stillRunning > 0 ? `（仍在并行运行 ${stillRunning} 项）` : ''}`,
+    ...items.map((item) => {
+      const detail =
+        item.status === 'done'
+          ? item.summary
+          : item.status === 'ask'
+            ? item.question
+            : formatEscalation(item.escalation);
+      const cleanTitle = stripUuidNoise(item.title) || item.title;
+      const cleanDetail = detail ? stripUuidNoise(detail) : '';
+      return `- [${statusLabel(item.status)}] ${cleanTitle}${item.branch ? ` (${item.branch})` : ''}${cleanDetail ? `：${cleanDetail}` : ''}`;
+    })
+  ];
+  if (note !== '') plainLines.push('', note);
+
+  return {
+    ...(parentChatId ? { parentChatId } : {}),
+    eventCount,
+    stillRunning,
+    items,
+    envelope,
+    note,
+    plain: plainLines.join('\n')
+  };
+}
+
+function findMatchingChildChat(
+  chats: readonly any[],
+  work: Record<string, any> | undefined,
+  parentChatId: string | undefined,
+  item: ParsedDispatchWakeupItem
+): any | undefined {
+  const isChild = (chat: any) => !parentChatId || chat.parentChatId === parentChatId;
+  if (item.worktree) {
+    const exactChild = chats.find((c) => isChild(c) && c.directory === item.worktree);
+    if (exactChild) return exactChild;
+    const exactAny = chats.find((c) => c.directory === item.worktree);
+    if (exactAny) return exactAny;
+  }
+  if (item.title) {
+    const byTitle = chats.find((c) => isChild(c) && c.title === item.title);
+    if (byTitle) return byTitle;
+  }
+  if (item.branch && item.branch !== 'detached' && work) {
+    return chats.find((c) => isChild(c) && work[c.chatId]?.git?.branch === item.branch);
+  }
+  return undefined;
+}
+
+function WakeupItemRow({
+  item,
+  matchedChat,
+  onOpen
+}: {
+  readonly item: ParsedDispatchWakeupItem;
+  readonly matchedChat?: any;
+  readonly onOpen?: () => void;
+}) {
+  const [expanded, setExpanded] = useState(false);
+  const rawDetail =
+    item.status === 'done'
+      ? (item.summary ?? '')
+      : item.status === 'ask'
+        ? (item.question ?? '')
+        : formatEscalation(item.escalation);
+  const detail = stripUuidNoise(rawDetail);
+  const isLong = detail.length > 160 || detail.split('\n').length > 2;
+  const shownDetail = expanded || !isLong ? detail : `${detail.split('\n').slice(0, 2).join('\n').slice(0, 160).trimEnd()}…`;
+
+  const badgeClass =
+    item.status === 'done'
+      ? 'chip verifyPassed'
+      : item.status === 'ask'
+        ? 'chip depBlocked'
+        : 'chip verifyFailed';
+  const StatusIcon =
+    item.status === 'done'
+      ? CheckCircle2
+      : item.status === 'ask'
+        ? HelpCircle
+        : AlertTriangle;
+
+  return (
+    <div
+      style={{
+        display: 'grid',
+        gap: 6,
+        paddingTop: 9,
+        borderTop: '1px solid var(--edge)',
+        minWidth: 0
+      }}
+    >
+      <div className="line wrap" style={{ gap: 6, alignItems: 'center' }}>
+        <small className={badgeClass}>
+          <StatusIcon />
+          {statusLabel(item.status)}
+        </small>
+        {item.autoReadonly && <small className="chip">只读自动收口</small>}
+        <b className="grow cut" style={{ fontSize: 13, fontWeight: 600, color: 'var(--ink)' }}>
+          {stripUuidNoise(item.title) || '子任务'}
+        </b>
+        {item.branch && (
+          <small className="chip cut" title={item.branch} style={{ maxWidth: 180 }}>
+            <GitBranch />
+            <span className="cut">{item.branch}</span>
+          </small>
+        )}
+      </div>
+      {detail && (
+        <div
+          style={{
+            fontSize: 12,
+            lineHeight: 1.55,
+            color: item.status === 'escalated' ? 'var(--bad)' : 'var(--sub)',
+            whiteSpace: 'pre-wrap',
+            overflowWrap: 'anywhere'
+          }}
+        >
+          {item.status === 'ask' ? `待答复：${shownDetail}` : shownDetail}
+        </div>
+      )}
+      {(isLong || (matchedChat && onOpen)) && (
+        <div className="line wrap" style={{ gap: 8 }}>
+          {isLong && (
+            <button
+              type="button"
+              onClick={() => setExpanded((v) => !v)}
+              style={{ fontSize: 11, padding: '2px 6px', color: 'var(--sub)' }}
+            >
+              {expanded ? '收起摘要' : '展开摘要'}
+              <ChevronDown
+                style={{
+                  width: 12,
+                  height: 12,
+                  transform: expanded ? 'rotate(180deg)' : 'none',
+                  transition: 'transform .14s'
+                }}
+              />
+            </button>
+          )}
+          <div className="grow" />
+          {matchedChat && onOpen && (
+            <button
+              type="button"
+              onClick={onOpen}
+              style={{ fontSize: 12, padding: '3px 8px', color: 'var(--accent)' }}
+            >
+              查看子对话
+              <ArrowUpRight style={{ width: 13, height: 13 }} />
+            </button>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+export function DispatchWakeupCard({ wakeup }: { readonly wakeup: ParsedDispatchWakeup }) {
+  const app = useApp();
+  const chats: readonly any[] = app?.chats || [];
+  const work: Record<string, any> | undefined = app?.work;
+  const go: ((path: string) => void) | undefined = app?.go;
+
+  return (
+    <section
+      className="dispatchWakeupCard"
+      aria-label="子任务回调通知"
+      style={{
+        display: 'grid',
+        gridTemplateColumns: 'minmax(0, 1fr)',
+        gap: 8,
+        width: '100%',
+        maxWidth: '100%',
+        border: '1px solid var(--edge)',
+        borderRadius: 8,
+        background: 'var(--panel)',
+        padding: '12px 14px',
+        textAlign: 'left',
+        color: 'var(--ink)'
+      }}
+    >
+      <div className="line wrap" style={{ gap: 8, alignItems: 'center' }}>
+        <Bell style={{ width: 15, height: 15, color: 'var(--accent)', flex: 'none' }} />
+        <b className="grow" style={{ fontSize: 13, fontWeight: 600 }}>
+          子任务回调 · {wakeup.eventCount} 项更新
+        </b>
+        {wakeup.stillRunning > 0 && (
+          <small className="chip subtopicChip">仍在并行运行 {wakeup.stillRunning} 项</small>
+        )}
+      </div>
+      {wakeup.items.map((item) => {
+        const matchedChat = findMatchingChildChat(chats, work, wakeup.parentChatId, item);
+        return (
+          <WakeupItemRow
+            key={`${item.index}-${item.dispatchId}`}
+            item={item}
+            matchedChat={matchedChat}
+            onOpen={matchedChat && go ? () => go(`chats/${matchedChat.chatId}`) : undefined}
+          />
+        );
+      })}
+    </section>
+  );
+}

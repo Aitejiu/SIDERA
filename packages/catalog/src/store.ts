@@ -37,6 +37,7 @@ export interface RoleFields {
   readonly thinking?: ThinkingSelection;
   readonly permissionMode?: ExecutionPermissionMode;
   readonly avatar?: string;
+  readonly studioAuthority: boolean;
   readonly resources: readonly ResourceRef[];
 }
 
@@ -160,6 +161,7 @@ function roleFromRow(row: JoinedRow): RoleRecord {
     ...(optionalString(row.avatar) === undefined
       ? {}
       : { avatar: optionalString(row.avatar) }),
+    studioAuthority: booleanValue(row.studio_authority ?? 0),
     resources: parseJson<ResourceRef[]>(row.resources_json, []),
     createdAt: String(row.head_created_at),
     updatedAt: String(row.head_updated_at),
@@ -323,8 +325,8 @@ export class CatalogStore {
         .prepare(
           `INSERT INTO catalog_role_revisions
            (role_id, revision, name, description, instructions, runtime_config_id,
-            model_json, thinking_json, permission_mode, avatar, resources_json, created_at)
-           VALUES (?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+            model_json, thinking_json, permission_mode, avatar, studio_authority, resources_json, created_at)
+           VALUES (?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         )
         .run(
           roleId,
@@ -336,6 +338,7 @@ export class CatalogStore {
           fields.thinking === undefined ? null : JSON.stringify(fields.thinking),
           fields.permissionMode ?? null,
           fields.avatar ?? null,
+          fields.studioAuthority ? 1 : 0,
           JSON.stringify(fields.resources),
           now
         );
@@ -359,8 +362,8 @@ export class CatalogStore {
         .prepare(
           `INSERT INTO catalog_role_revisions
            (role_id, revision, name, description, instructions, runtime_config_id,
-            model_json, thinking_json, permission_mode, avatar, resources_json, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+            model_json, thinking_json, permission_mode, avatar, studio_authority, resources_json, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         )
         .run(
           roleId,
@@ -373,6 +376,7 @@ export class CatalogStore {
           fields.thinking === undefined ? null : JSON.stringify(fields.thinking),
           fields.permissionMode ?? null,
           fields.avatar ?? null,
+          fields.studioAuthority ? 1 : 0,
           JSON.stringify(fields.resources),
           now
         );
@@ -385,6 +389,18 @@ export class CatalogStore {
   }
 
   archiveRole(roleId: string, expectedRevision: number): UpdateResult<RoleRecord> {
+    return this.#setRoleArchived(roleId, expectedRevision, true);
+  }
+
+  unarchiveRole(roleId: string, expectedRevision: number): UpdateResult<RoleRecord> {
+    return this.#setRoleArchived(roleId, expectedRevision, false);
+  }
+
+  #setRoleArchived(
+    roleId: string,
+    expectedRevision: number,
+    archived: boolean
+  ): UpdateResult<RoleRecord> {
     const now = this.#now();
     return this.#db.transaction((): UpdateResult<RoleRecord> => {
       const head = this.#db
@@ -394,8 +410,8 @@ export class CatalogStore {
       const current = numberValue(head.current_revision);
       if (current !== expectedRevision) return { status: 'conflict', currentRevision: current };
       this.#db
-        .prepare('UPDATE catalog_roles SET archived = 1, updated_at = ? WHERE role_id = ?')
-        .run(now, roleId);
+        .prepare('UPDATE catalog_roles SET archived = ?, updated_at = ? WHERE role_id = ?')
+        .run(archived ? 1 : 0, now, roleId);
       return { status: 'updated', value: this.getRole(roleId)! };
     })();
   }
