@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import path from 'node:path';
 
 import {
@@ -26,7 +27,6 @@ import {
   type ListTasksFilter,
   type ProjectConventions,
   type ProjectIdentity,
-  type ProjectTaskBoardView,
   type ProjectTaskSpace,
   type ProjectTaskSpaceSummary,
   type ProjectTeamRoster,
@@ -51,12 +51,26 @@ import {
   type TaskSpaceStats,
   type TaskStatus,
   type TaskVerificationStatus,
-  type UpdateProjectBoardInput,
   type UpdateTaskInput
 } from './contracts.js';
 import { redactSharedConversationSecrets } from './redact.js';
 import type { TaskConversationRetriever } from './retriever.js';
 import type { TaskSpaceStore } from './store.js';
+import {
+  DEFAULT_PROJECT_OVERVIEW,
+  hasProjectOverviewContent,
+  isProjectMilestoneStatus,
+  PROJECT_OVERVIEW_LIMITS,
+  type ProjectMemoNote,
+  type ProjectMilestone,
+  type ProjectOverview,
+  type ProjectOverviewPatch,
+  type ProjectPanorama,
+  type ProjectPanoramaBranch,
+  type ProjectTaskBoardViewWithHome,
+  type ProjectTaskSpaceWithOverview,
+  type UpdateProjectBoardWithOverviewInput
+} from './types.js';
 
 export interface TaskSpaceMutationEvent {
   readonly projectKey?: string | null;
@@ -126,7 +140,7 @@ function defaultProjectSpace(
   projectKey: string,
   displayName: string,
   timestamp: string
-): ProjectTaskSpace {
+): ProjectTaskSpaceWithOverview {
   return {
     projectKey,
     displayName,
@@ -135,6 +149,7 @@ function defaultProjectSpace(
     blackboardMarkdown: '',
     conventions: DEFAULT_PROJECT_CONVENTIONS,
     roster: DEFAULT_PROJECT_TEAM_ROSTER,
+    projectOverview: DEFAULT_PROJECT_OVERVIEW,
     revision: 0,
     createdAt: timestamp,
     updatedAt: timestamp
@@ -494,6 +509,215 @@ function buildDeterministicSummary(title: string, turns: readonly TaskConversati
   return lines.join('\n');
 }
 
+function normalizeOverviewItemId(
+  raw: string | undefined,
+  prefix: 'ms' | 'nt',
+  field: string,
+  seen: Set<string>
+): string {
+  let id: string;
+  if (raw === undefined) {
+    do {
+      id = `${prefix}_${randomBytes(6).toString('hex')}`;
+    } while (seen.has(id));
+  } else {
+    if (/[\x00-\x1f\x7f]/.test(raw)) {
+      throw new TaskSpaceError(400, 'invalid_request', `'${field}' cannot contain control characters.`);
+    }
+    const trimmed = raw.trim();
+    if (trimmed === '') {
+      throw new TaskSpaceError(400, 'invalid_request', `'${field}' must be a non-empty string.`);
+    }
+    if (Array.from(trimmed).length > PROJECT_OVERVIEW_LIMITS.maxItemIdChars) {
+      throw new TaskSpaceError(
+        400,
+        'invalid_request',
+        `'${field}' exceeds maximum length of ${PROJECT_OVERVIEW_LIMITS.maxItemIdChars} characters.`
+      );
+    }
+    if (seen.has(trimmed)) {
+      throw new TaskSpaceError(400, 'invalid_request', `Duplicate ${field} '${trimmed}'.`);
+    }
+    id = trimmed;
+  }
+  seen.add(id);
+  return id;
+}
+
+function normalizeOverviewTimestamp(raw: string | undefined, field: string): string | undefined {
+  if (raw === undefined) return undefined;
+  if (/[\x00-\x1f\x7f]/.test(raw)) {
+    throw new TaskSpaceError(400, 'invalid_request', `'${field}' cannot contain control characters.`);
+  }
+  const trimmed = raw.trim();
+  if (
+    trimmed === '' ||
+    trimmed.length > PROJECT_OVERVIEW_LIMITS.maxTimestampChars ||
+    !Number.isFinite(Date.parse(trimmed))
+  ) {
+    throw new TaskSpaceError(400, 'invalid_request', `'${field}' must be a valid ISO timestamp.`);
+  }
+  return trimmed;
+}
+
+function normalizeOptionalOverviewBranch(raw: string | null | undefined, field: string): string | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (/[\x00-\x1f\x7f]/.test(raw)) {
+    throw new TaskSpaceError(400, 'invalid_request', `'${field}' must be a clean string.`);
+  }
+  const trimmed = raw.trim();
+  if (trimmed === '') return undefined;
+  if (Array.from(trimmed).length > TASK_SPACE_LIMITS.maxBaseBranchChars) {
+    throw new TaskSpaceError(
+      400,
+      'invalid_request',
+      `'${field}' exceeds maximum length of ${TASK_SPACE_LIMITS.maxBaseBranchChars} characters.`
+    );
+  }
+  if (/[\s\\]/.test(trimmed) || trimmed.startsWith('-') || trimmed.includes('..')) {
+    throw new TaskSpaceError(
+      400,
+      'invalid_request',
+      `'${field}' value '${trimmed}' is not a valid Git branch name.`
+    );
+  }
+  return trimmed;
+}
+
+function validateProjectOverviewPatch(
+  existing: ProjectOverview,
+  patch: ProjectOverviewPatch,
+  nowIso: string
+): ProjectOverview {
+  const summary =
+    patch.summary === undefined
+      ? existing.summary
+      : assertCleanBoundedText(
+          patch.summary,
+          'projectOverview.summary',
+          PROJECT_OVERVIEW_LIMITS.maxSummaryBytes,
+          { allowEmpty: true }
+        );
+
+  let milestones = existing.milestones;
+  if (patch.milestones !== undefined) {
+    if (!Array.isArray(patch.milestones)) {
+      throw new TaskSpaceError(400, 'invalid_request', "'projectOverview.milestones' must be an array.");
+    }
+    if (patch.milestones.length > PROJECT_OVERVIEW_LIMITS.maxMilestones) {
+      throw new TaskSpaceError(
+        400,
+        'invalid_request',
+        `'projectOverview.milestones' exceeds maximum limit of ${PROJECT_OVERVIEW_LIMITS.maxMilestones} entries.`
+      );
+    }
+    const existingById = new Map(existing.milestones.map((m) => [m.id, m]));
+    const seen = new Set<string>();
+    const next: ProjectMilestone[] = [];
+    for (const entry of patch.milestones) {
+      const id = normalizeOverviewItemId(entry.id, 'ms', 'projectOverview.milestones[].id', seen);
+      if (/[\r\n]/.test(entry.title)) {
+        throw new TaskSpaceError(
+          400,
+          'invalid_request',
+          "'projectOverview.milestones[].title' must be a single line."
+        );
+      }
+      const title = assertCleanBoundedText(
+        entry.title,
+        'projectOverview.milestones[].title',
+        PROJECT_OVERVIEW_LIMITS.maxMilestoneTitleChars * 4,
+        { maxChars: PROJECT_OVERVIEW_LIMITS.maxMilestoneTitleChars }
+      ).trim();
+      if (!isProjectMilestoneStatus(entry.status)) {
+        throw new TaskSpaceError(
+          400,
+          'invalid_request',
+          `Invalid milestone status '${String(entry.status)}'.`
+        );
+      }
+      const branch = normalizeOptionalOverviewBranch(
+        entry.branch,
+        'projectOverview.milestones[].branch'
+      );
+      const commitSha = normalizeOptionalCommitSha(entry.commitSha) ?? undefined;
+      const rawSummary =
+        entry.summary === undefined || entry.summary === null
+          ? undefined
+          : assertCleanBoundedText(
+              entry.summary,
+              'projectOverview.milestones[].summary',
+              PROJECT_OVERVIEW_LIMITS.maxMilestoneSummaryBytes,
+              { allowEmpty: true }
+            ).trim() || undefined;
+      const explicitUpdatedAt = normalizeOverviewTimestamp(
+        entry.updatedAt,
+        'projectOverview.milestones[].updatedAt'
+      );
+      const prev = existingById.get(id);
+      const unchanged =
+        prev !== undefined &&
+        prev.title === title &&
+        prev.status === entry.status &&
+        prev.branch === branch &&
+        prev.commitSha === commitSha &&
+        prev.summary === rawSummary;
+      const updatedAt = explicitUpdatedAt ?? (unchanged ? prev.updatedAt : nowIso);
+      next.push({
+        id,
+        title,
+        status: entry.status,
+        ...(branch === undefined ? {} : { branch }),
+        ...(commitSha === undefined ? {} : { commitSha }),
+        ...(rawSummary === undefined ? {} : { summary: rawSummary }),
+        updatedAt
+      });
+    }
+    milestones = next;
+  }
+
+  let notes = existing.notes;
+  if (patch.notes !== undefined) {
+    if (!Array.isArray(patch.notes)) {
+      throw new TaskSpaceError(400, 'invalid_request', "'projectOverview.notes' must be an array.");
+    }
+    if (patch.notes.length > PROJECT_OVERVIEW_LIMITS.maxNotes) {
+      throw new TaskSpaceError(
+        400,
+        'invalid_request',
+        `'projectOverview.notes' exceeds maximum limit of ${PROJECT_OVERVIEW_LIMITS.maxNotes} entries.`
+      );
+    }
+    const existingById = new Map(existing.notes.map((n) => [n.id, n]));
+    const seen = new Set<string>();
+    const next: ProjectMemoNote[] = [];
+    for (const entry of patch.notes) {
+      const id = normalizeOverviewItemId(entry.id, 'nt', 'projectOverview.notes[].id', seen);
+      const text = assertCleanBoundedText(
+        entry.text,
+        'projectOverview.notes[].text',
+        PROJECT_OVERVIEW_LIMITS.maxNoteTextBytes,
+        { maxChars: PROJECT_OVERVIEW_LIMITS.maxNoteTextChars }
+      ).trim();
+      const resolved = entry.resolved ?? false;
+      const explicitCreatedAt = normalizeOverviewTimestamp(
+        entry.createdAt,
+        'projectOverview.notes[].createdAt'
+      );
+      const prev = existingById.get(id);
+      next.push({
+        id,
+        text,
+        resolved,
+        createdAt: explicitCreatedAt ?? prev?.createdAt ?? nowIso
+      });
+    }
+    notes = next;
+  }
+
+  return { summary, milestones, notes };
+}
+
 function computeStats(views: readonly TaskItemView[]): TaskSpaceStats {
   let backlog = 0;
   let inProgress = 0;
@@ -511,6 +735,193 @@ function computeStats(views: readonly TaskItemView[]): TaskSpaceStats {
     inProgress,
     needsMe,
     done
+  };
+}
+
+function computeProjectPanorama(
+  space: ProjectTaskSpaceWithOverview,
+  currentBranch: string | null,
+  tasks: readonly TaskItemView[]
+): ProjectPanorama {
+  const baseBranch = space.conventions.baseBranch.trim() || 'main';
+  let completedTasks = 0;
+  let verifiedTasks = 0;
+  let failedTasks = 0;
+  let awaitingSignoffTasks = 0;
+
+  interface BranchBucket {
+    readonly key: string;
+    branch: string | null;
+    subtopic: string | null;
+    readonly isBase: boolean;
+    readonly isCurrent: boolean;
+    readonly worktreePaths: Set<string>;
+    latestCommitSha: string | null;
+    latestCommitAt: string;
+    latestUpdatedAt: string;
+    readonly taskIds: string[];
+    readonly chatIds: Set<string>;
+    taskCount: number;
+    doneCount: number;
+    verifiedCount: number;
+    failedCount: number;
+    needsMeCount: number;
+    runningCount: number;
+  }
+
+  const buckets = new Map<string, BranchBucket>();
+  const ensureBucket = (
+    key: string,
+    branch: string | null,
+    subtopic: string | null
+  ): BranchBucket => {
+    let bucket = buckets.get(key);
+    if (bucket === undefined) {
+      bucket = {
+        key,
+        branch,
+        subtopic,
+        isBase: branch !== null && branch === baseBranch,
+        isCurrent: branch !== null && currentBranch !== null && branch === currentBranch,
+        worktreePaths: new Set<string>(),
+        latestCommitSha: null,
+        latestCommitAt: '',
+        latestUpdatedAt: '',
+        taskIds: [],
+        chatIds: new Set<string>(),
+        taskCount: 0,
+        doneCount: 0,
+        verifiedCount: 0,
+        failedCount: 0,
+        needsMeCount: 0,
+        runningCount: 0
+      };
+      buckets.set(key, bucket);
+    } else if (bucket.subtopic === null && subtopic !== null) {
+      bucket.subtopic = subtopic;
+    }
+    return bucket;
+  };
+
+  if (currentBranch !== null) {
+    ensureBucket(`branch:${currentBranch}`, currentBranch, null);
+  }
+
+  for (const task of tasks) {
+    if (task.effectiveStatus === 'done') completedTasks += 1;
+    if (task.verificationStatus === 'passed') verifiedTasks += 1;
+    else if (task.verificationStatus === 'failed') failedTasks += 1;
+    if (
+      task.effectiveStatus === 'needs_me' &&
+      task.verificationStatus === 'passed' &&
+      task.effectiveNeedsMeReason === 'review'
+    ) {
+      awaitingSignoffTasks += 1;
+    }
+
+    const branch = task.branch?.trim() || null;
+    const subtopic = task.subtopic?.trim() || null;
+    let key: string | null = null;
+    if (branch !== null) key = `branch:${branch}`;
+    else if (subtopic !== null) key = `subtopic:${subtopic}`;
+    else if (task.worktreePath !== null) key = `worktree:${path.basename(task.worktreePath)}`;
+    if (key === null) continue;
+
+    const bucket = ensureBucket(key, branch, subtopic);
+    bucket.taskIds.push(task.taskId);
+    bucket.taskCount += 1;
+    if (task.effectiveStatus === 'done') bucket.doneCount += 1;
+    if (task.verificationStatus === 'passed') bucket.verifiedCount += 1;
+    else if (task.verificationStatus === 'failed') bucket.failedCount += 1;
+    if (task.effectiveStatus === 'needs_me') bucket.needsMeCount += 1;
+    if (
+      !task.sessionDetached &&
+      (task.pulse?.runState === 'running' || task.pulse?.runState === 'queued')
+    ) {
+      bucket.runningCount += 1;
+    }
+    if (task.activeChatId !== null && !task.sessionDetached) {
+      bucket.chatIds.add(task.activeChatId);
+    }
+    if (task.worktreePath !== null) {
+      bucket.worktreePaths.add(task.worktreePath);
+    }
+    if (task.updatedAt > bucket.latestUpdatedAt) {
+      bucket.latestUpdatedAt = task.updatedAt;
+    }
+    if (task.commitSha !== null && task.updatedAt >= bucket.latestCommitAt) {
+      bucket.latestCommitSha = task.commitSha;
+      bucket.latestCommitAt = task.updatedAt;
+    }
+  }
+
+  const branches: ProjectPanoramaBranch[] = [...buckets.values()]
+    .sort((a, b) => {
+      if (a.isBase !== b.isBase) return a.isBase ? -1 : 1;
+      if (a.isCurrent !== b.isCurrent) return a.isCurrent ? -1 : 1;
+      if ((a.runningCount > 0) !== (b.runningCount > 0)) return a.runningCount > 0 ? -1 : 1;
+      if ((a.needsMeCount > 0) !== (b.needsMeCount > 0)) return a.needsMeCount > 0 ? -1 : 1;
+      if (a.latestUpdatedAt !== b.latestUpdatedAt) {
+        return b.latestUpdatedAt.localeCompare(a.latestUpdatedAt);
+      }
+      return a.key.localeCompare(b.key);
+    })
+    .map((b) => ({
+      key: b.key,
+      branch: b.branch,
+      subtopic: b.subtopic,
+      isBase: b.isBase,
+      isCurrent: b.isCurrent,
+      worktreePaths: [...b.worktreePaths],
+      latestCommitSha: b.latestCommitSha,
+      latestUpdatedAt: b.latestUpdatedAt,
+      taskIds: b.taskIds,
+      chatIds: [...b.chatIds],
+      taskCount: b.taskCount,
+      doneCount: b.doneCount,
+      verifiedCount: b.verifiedCount,
+      failedCount: b.failedCount,
+      needsMeCount: b.needsMeCount,
+      runningCount: b.runningCount
+    }));
+
+  const milestones = space.projectOverview.milestones;
+  const notes = space.projectOverview.notes;
+  let milestonesCompleted = 0;
+  let milestonesLocked = 0;
+  for (const m of milestones) {
+    if (m.status === 'locked_pass') {
+      milestonesCompleted += 1;
+      milestonesLocked += 1;
+    } else if (m.status === 'verified') {
+      milestonesCompleted += 1;
+    }
+  }
+  let openNotes = 0;
+  let resolvedNotes = 0;
+  for (const n of notes) {
+    if (n.resolved) resolvedNotes += 1;
+    else openNotes += 1;
+  }
+
+  const totalTasks = tasks.length;
+  return {
+    baseBranch,
+    progress: {
+      totalTasks,
+      completedTasks,
+      verifiedTasks,
+      failedTasks,
+      awaitingSignoffTasks,
+      completionRate: totalTasks > 0 ? Math.round((completedTasks / totalTasks) * 100) : 0,
+      verificationRate: totalTasks > 0 ? Math.round((verifiedTasks / totalTasks) * 100) : 0,
+      milestonesTotal: milestones.length,
+      milestonesCompleted,
+      milestonesLocked,
+      openNotes,
+      resolvedNotes
+    },
+    branches
   };
 }
 
@@ -703,7 +1114,7 @@ export class TaskSpaceCoordinator {
       bucket.push(view);
     }
 
-    const spaceByProject = new Map<string, ProjectTaskSpace>();
+    const spaceByProject = new Map<string, ProjectTaskSpaceWithOverview>();
     for (const space of filteredSpaces) {
       spaceByProject.set(space.projectKey, space);
     }
@@ -725,9 +1136,17 @@ export class TaskSpaceCoordinator {
       const hasConventions =
         space !== undefined && hasNonDefaultConventions(space.conventions);
       const hasRoster = space !== undefined && hasAnyRosterMember(space.roster);
+      const hasOverview = space !== undefined && hasProjectOverviewContent(space.projectOverview);
 
-      // Silent empty-state invariant: omit projects with 0 tasks, empty blackboard, no bound manager/roster, and default conventions.
-      if (stats.total === 0 && !hasBlackboard && managerRoleId === null && !hasConventions && !hasRoster) {
+      // Silent empty-state invariant: omit projects with 0 tasks, empty blackboard/overview, no bound manager/roster, and default conventions.
+      if (
+        stats.total === 0 &&
+        !hasBlackboard &&
+        managerRoleId === null &&
+        !hasConventions &&
+        !hasRoster &&
+        !hasOverview
+      ) {
         continue;
       }
 
@@ -750,11 +1169,11 @@ export class TaskSpaceCoordinator {
   async getProjectBoard(
     projectInput: string | undefined,
     caller: TaskSpaceCaller
-  ): Promise<ProjectTaskBoardView> {
+  ): Promise<ProjectTaskBoardViewWithHome> {
     const identity = await this.#resolveProjectForRequest(projectInput, caller);
     const persistedSpace = this.#store.getSpace(identity.projectKey);
     const nowIso = this.#now();
-    const space: ProjectTaskSpace =
+    const space: ProjectTaskSpaceWithOverview =
       persistedSpace ?? defaultProjectSpace(identity.projectKey, identity.displayName, nowIso);
 
     const rawTasks = this.#store.listTasksByProject(identity.projectKey, { includeArchived: false });
@@ -793,6 +1212,8 @@ export class TaskSpaceCoordinator {
 
     return {
       space,
+      projectOverview: space.projectOverview,
+      panorama: computeProjectPanorama(space, identity.branch, tasks),
       currentBranch: identity.branch,
       isWorktree: identity.isWorktree,
       stats,
@@ -837,9 +1258,9 @@ export class TaskSpaceCoordinator {
   }
 
   async updateProjectBoard(
-    input: UpdateProjectBoardInput,
+    input: UpdateProjectBoardWithOverviewInput,
     caller: TaskSpaceCaller
-  ): Promise<ProjectTaskSpace> {
+  ): Promise<ProjectTaskSpaceWithOverview> {
     this.#assertCanMutate(caller);
     const identity = await this.#resolveProjectForRequest(input.project, caller);
 
@@ -919,6 +1340,16 @@ export class TaskSpaceCoordinator {
       };
     }
 
+    const nowIso = this.#now();
+    let projectOverview: ProjectOverview | undefined;
+    if (input.projectOverview !== undefined) {
+      projectOverview = validateProjectOverviewPatch(
+        existingSpace?.projectOverview ?? DEFAULT_PROJECT_OVERVIEW,
+        input.projectOverview,
+        nowIso
+      );
+    }
+
     if (
       input.expectedRevision !== undefined &&
       (!Number.isInteger(input.expectedRevision) || input.expectedRevision < 0)
@@ -940,8 +1371,9 @@ export class TaskSpaceCoordinator {
       ...(appendBlackboardMarkdown === undefined ? {} : { appendBlackboardMarkdown }),
       ...(conventions === undefined ? {} : { conventions }),
       ...(roster === undefined ? {} : { roster }),
+      ...(projectOverview === undefined ? {} : { projectOverview }),
       ...(input.expectedRevision === undefined ? {} : { expectedRevision: input.expectedRevision }),
-      nowIso: this.#now()
+      nowIso
     });
 
     this.#emitMutated({ projectKey: updated.projectKey, revision: updated.revision });
