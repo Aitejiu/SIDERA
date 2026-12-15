@@ -203,6 +203,8 @@
  .workspace .history>summary span:nth-child(4){display:none}
  .workspace .foot:not(.new){padding-bottom:max(10px,env(safe-area-inset-bottom))}
  .workspace .reader{padding-top:10px}
+ .workspace .runBanner.stalled>.cut{white-space:normal;overflow:visible}
+ .workspace .bannerBtn{min-height:32px;padding:4px 10px}
  .ideas{padding:0 12px}
 }
 @container(max-width:360px){
@@ -323,9 +325,9 @@ button.conversationShare{display:grid;grid-template-columns:minmax(0,1fr);width:
 .timeline .output pre{max-height:250px;font-size:12px}
 .runBanner,.recoveryBar{margin:0 0 6px;padding:7px 10px;border-radius:11px;font-size:12px;line-height:1.45;border:1px solid var(--edge);background:color-mix(in srgb,var(--sub) 6%,var(--panel));color:var(--sub)}
 .workspace .dock+.runBanner,.workspace .dock+.recoveryBar{margin-top:6px}
-.runBanner{gap:7px}
+.runBanner{gap:7px;font-variant-numeric:tabular-nums}
 .runBanner .pulse,.runBanner .paused{flex:none;margin-right:0}
-.runBanner .elapsed{font:11px/1 Menlo,monospace;color:var(--quiet);font-variant-numeric:tabular-nums;flex:none}
+.runBanner .elapsed{font:11px/1 Menlo,monospace;color:var(--sub);font-variant-numeric:tabular-nums;flex:none}
 .runBanner.stalled{background:color-mix(in srgb,#c88427 11%,var(--panel));border-color:color-mix(in srgb,#c88427 36%,var(--edge));color:var(--text)}
 .runBanner.stalled .elapsed{color:#9a6113}
 .dark .runBanner.stalled .elapsed{color:#e6a94e}
@@ -343,6 +345,8 @@ button.conversationShare{display:grid;grid-template-columns:minmax(0,1fr);width:
 .bannerBtn:hover:not(:disabled){background:var(--hover)}
 .bannerBtn svg{width:12px;height:12px;flex:none}
 .bannerBtn.primaryAction{background:var(--accent);border-color:var(--accent);color:#fff}
+.dark .bannerBtn.primaryAction{color:var(--paper)}
+.bannerBtn.primaryAction:focus-visible{outline-offset:2px}
 .bannerBtn.primaryAction:hover:not(:disabled){filter:brightness(.94)}
 .bannerBtn.stopNow{border-color:color-mix(in srgb,var(--bad) 36%,var(--edge));color:var(--bad)}
 .bannerBtn:disabled{opacity:.55;cursor:not-allowed}

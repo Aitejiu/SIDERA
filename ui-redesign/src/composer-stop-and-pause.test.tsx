@@ -1,4 +1,6 @@
 // @vitest-environment jsdom
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createRoot, type Root } from 'react-dom/client';
 import { flushSync } from 'react-dom';
@@ -190,6 +192,7 @@ describe('Composer preparing stop, stall banner & recovery bar', () => {
       b.textContent?.includes('立即停止')
     );
     expect(inlineStop).toBeDefined();
+    expect(inlineStop!.querySelector('svg')?.getAttribute('aria-hidden')).toBe('true');
   });
 
   it('shows recovery alert bar with reasonCode, errorMessage, resume and conditional retry buttons', async () => {
@@ -228,6 +231,8 @@ describe('Composer preparing stop, stall banner & recovery bar', () => {
     const retryBtn = buttons.find((b) => b.textContent?.includes('重试上一条'));
     expect(resumeBtn).toBeDefined();
     expect(retryBtn).toBeDefined();
+    expect(resumeBtn!.querySelector('svg')?.getAttribute('aria-hidden')).toBe('true');
+    expect(retryBtn!.querySelector('svg')?.getAttribute('aria-hidden')).toBe('true');
 
     flushSync(() => resumeBtn!.click());
     await vi.waitFor(() => {
@@ -265,6 +270,17 @@ describe('Composer preparing stop, stall banner & recovery bar', () => {
     });
     const menuItems = actions(appValue, appValue.current, vi.fn()).filter(Boolean) as any[];
     expect(menuItems.some((item) => item[1] === '停止运行')).toBe(true);
+  });
+
+  it('enforces dark primary contrast, outer focus ring, tabular-nums, AA elapsed color, and mobile wrap/touch styles', () => {
+    const css = readFileSync(join(import.meta.dirname, 'workspace.css'), 'utf8');
+    expect(css).toMatch(/\.dark\s+\.bannerBtn\.primaryAction\s*\{[^}]*color\s*:\s*var\(--paper\)/);
+    expect(css).toMatch(/\.bannerBtn\.primaryAction:focus-visible\s*\{[^}]*outline-offset\s*:\s*2px/);
+    expect(css).toMatch(/\.runBanner\s*\{[^}]*font-variant-numeric\s*:\s*tabular-nums/);
+    expect(css).toMatch(/\.runBanner\s+\.elapsed\s*\{[^}]*color\s*:\s*var\(--sub\)/);
+    const mobileBlock = css.match(/@container\s*\(max-width\s*:\s*600px\)\s*\{[\s\S]*?\n\}/)?.[0] ?? '';
+    expect(mobileBlock).toMatch(/\.workspace\s+\.runBanner\.stalled\s*>\s*\.cut\s*\{[^}]*white-space\s*:\s*normal/);
+    expect(mobileBlock).toMatch(/\.workspace\s+\.bannerBtn\s*\{[^}]*min-height\s*:\s*32px[^}]*padding\s*:\s*4px\s+10px/);
   });
 });
 
