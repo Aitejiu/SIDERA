@@ -16,7 +16,7 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { CredentialRef, SecretStore } from '@sidera/catalog';
 
@@ -4220,4 +4220,471 @@ describe('Wave H fleet panorama, identity sync, single-hop proxy, and conditiona
     expect(patch.statusCode).toBe(503);
     expect(patch.json().error).toBe('machine_offline_readonly');
   }, 20_000);
+
+  it('H1-CR-06: Spoke distribute forward timeout scales with target count and returns all per-target results across >130s of serial work', async () => {
+    const hubDir = temporaryDirectory('sidera-waveh-r3-to-hub-');
+    const hubNode = await setupFleetNode(hubDir);
+    const hub = hubNode.app;
+    const hubId = hub.remoteAccess.getSettings().machineId;
+    const spokeA = await connectSpoke(hubNode, 'SpokeA');
+    await waitFleetOnline(hub, [spokeA.id]);
+    const sourceRole = await hub.modules.catalog.service.createRole({
+      name: 'Slow Fanout Role',
+      description: 'Slow fanout timeout test',
+      instructions: 'Slow fanout instructions'
+    });
+
+    const rawClients: RawTunnelClient[] = [];
+    const createDelayedTarget = async (
+      machineId: string,
+      label: string,
+      delayMs: number | null
+    ): Promise<{ readonly machineId: string }> => {
+      const raw = await createRawTunnelMachine(
+        hubNode,
+        machineId,
+        label,
+        (frame, _payload, send) => {
+          if (frame.type !== 'asset_apply') return;
+          if (delayMs === null) return;
+          globalThis.setTimeout(() => {
+            send({
+              type: 'asset_apply_res',
+              rpcId: frame.rpcId,
+              ok: true,
+              result: {
+                status: 'installed',
+                targetObjectId: `obj-${machineId}`,
+                warnings: []
+              }
+            });
+          }, delayMs);
+        }
+      );
+      rawClients.push(raw.client);
+      return { machineId: raw.machineId };
+    };
+
+    // 55s + 60s (timeout target) + 55s + 30s = 200s of serial Hub-side work:
+    // > 130s fixed outer timeout, < 320s dynamic outer timeout for 4 targets.
+    const targetSlowA = await createDelayedTarget('mch_slow_a', 'SlowA', 55_000);
+    const targetTimeout = await createDelayedTarget('mch_timeout_t', 'TimeoutT', null);
+    const targetSlowB = await createDelayedTarget('mch_slow_b', 'SlowB', 55_000);
+    const targetFast = await createDelayedTarget('mch_fast_c', 'FastC', 30_000);
+
+    const originalSetTimeout = globalThis.setTimeout;
+    const scaleDelay = (delay: number | undefined): number => {
+      if (typeof delay !== 'number' || !Number.isFinite(delay)) return 0;
+      return delay >= 1_000 ? Math.max(1, Math.round(delay / 50)) : delay;
+    };
+    const setTimeoutSpy = vi.spyOn(globalThis, 'setTimeout').mockImplementation(((
+      handler: (...args: unknown[]) => void,
+      timeout?: number,
+      ...args: unknown[]
+    ) => originalSetTimeout(handler, scaleDelay(timeout), ...args)) as unknown as typeof setTimeout);
+
+    try {
+      const startedAt = Date.now();
+      const res = await spokeA.app.app.inject({
+        method: 'POST',
+        url: '/api/federation/catalog/distribute',
+        payload: {
+          fromMachineId: hubId,
+          toMachineIds: [
+            targetSlowA.machineId,
+            targetTimeout.machineId,
+            targetSlowB.machineId,
+            targetFast.machineId
+          ],
+          kind: 'role',
+          sourceId: sourceRole.roleId,
+          mode: 'create_only'
+        }
+      });
+      const elapsedMs = Date.now() - startedAt;
+      expect(res.statusCode).toBe(200);
+      const results = res.json().data.results as Array<Record<string, unknown>>;
+      expect(results).toHaveLength(4);
+      expect(results[0]).toMatchObject({
+        machineId: targetSlowA.machineId,
+        status: 'installed',
+        targetObjectId: `obj-${targetSlowA.machineId}`
+      });
+      expect(results[1]).toMatchObject({
+        machineId: targetTimeout.machineId,
+        status: 'error'
+      });
+      expect(String(results[1].message)).toContain('federation_rpc_timeout');
+      expect(results[2]).toMatchObject({
+        machineId: targetSlowB.machineId,
+        status: 'installed',
+        targetObjectId: `obj-${targetSlowB.machineId}`
+      });
+      expect(results[3]).toMatchObject({
+        machineId: targetFast.machineId,
+        status: 'installed',
+        targetObjectId: `obj-${targetFast.machineId}`
+      });
+      // Old 130s outer timeout scaled to 2.6s would have returned 504 mid-target; passing >3s proves >130s virtual work.
+      expect(elapsedMs).toBeGreaterThan(3_000);
+    } finally {
+      setTimeoutSpy.mockRestore();
+      for (const client of rawClients) client.close();
+    }
+  }, 25_000);
+
+  it('H1-CR-06: accidental Spoke disconnect never treats self as a remote offline machine (before and after first panorama_sync)', async () => {
+    // Pre-first-frame state: configured uplink that has never received panorama_sync, cache is null.
+    const preDir = temporaryDirectory('sidera-waveh-r3-pre-');
+    writeFileSync(
+      path.join(preDir, 'federation-uplink.json'),
+      JSON.stringify({
+        hubUrl: 'http://127.0.0.1:1',
+        machineToken: 'tok_r3_pre',
+        hubMachineId: 'mch_r3_fake_hub',
+        hubMachineLabel: 'FakeHub',
+        enabled: true,
+        enrolledAt: new Date().toISOString()
+      }),
+      { mode: 0o600 }
+    );
+    const pre = await createSideraApp({
+      dataDir: preDir,
+      runtimeProbeVersion: async () => 'v0.50.0',
+      federationAllowLoopbackPeers: true
+    });
+    openApps.push(pre);
+    const preSelfId = pre.remoteAccess.getSettings().machineId;
+    const preRole = await pre.modules.catalog.service.createRole({
+      name: 'Pre Frame Role',
+      description: 'Pre frame',
+      instructions: 'Pre frame instructions'
+    });
+    const preStatus = (
+      await pre.app.inject({ method: 'GET', url: '/api/federation/status' })
+    ).json().data;
+    expect(preStatus.uplink).toMatchObject({
+      configured: true,
+      connected: false,
+      hubMachineId: 'mch_r3_fake_hub'
+    });
+    const preSelfDistribute = await pre.app.inject({
+      method: 'POST',
+      url: '/api/federation/catalog/distribute',
+      payload: {
+        fromMachineId: preSelfId,
+        toMachineIds: ['mch_r3_fake_hub', 'mch_r3_fake_sibling'],
+        kind: 'role',
+        sourceId: preRole.roleId,
+        mode: 'create_only'
+      }
+    });
+    expect(preSelfDistribute.statusCode).toBe(200);
+    expect(preSelfDistribute.json().data.results).toEqual([
+      {
+        machineId: 'mch_r3_fake_hub',
+        status: 'skipped_offline',
+        message: 'Machine is offline or unreachable.'
+      },
+      {
+        machineId: 'mch_r3_fake_sibling',
+        status: 'skipped_offline',
+        message: 'Machine is offline or unreachable.'
+      }
+    ]);
+    const preRemoteDistribute = await pre.app.inject({
+      method: 'POST',
+      url: '/api/federation/catalog/distribute',
+      payload: {
+        fromMachineId: 'mch_r3_fake_hub',
+        toMachineIds: [preSelfId],
+        kind: 'role',
+        sourceId: preRole.roleId,
+        mode: 'create_only'
+      }
+    });
+    expect(preRemoteDistribute.statusCode).toBe(503);
+    expect(preRemoteDistribute.json().error).toBe('machine_offline');
+    const prePatchSelf = await pre.app.inject({
+      method: 'PATCH',
+      url: `/api/federation/machines/${preSelfId}`,
+      payload: { label: 'Pre Local Renamed', alias: '预本机' }
+    });
+    expect(prePatchSelf.statusCode).toBe(200);
+    expect(prePatchSelf.json().data.machine).toMatchObject({
+      machineId: preSelfId,
+      label: 'Pre Local Renamed',
+      alias: '预本机',
+      isSelf: true
+    });
+    const prePatchRemote = await pre.app.inject({
+      method: 'PATCH',
+      url: '/api/federation/machines/mch_r3_fake_hub',
+      payload: { alias: '预远端' }
+    });
+    expect(prePatchRemote.statusCode).toBe(503);
+    expect(prePatchRemote.json().error).toBe('machine_offline_readonly');
+
+    // Post-first-frame state: Spoke A has cached Hub panorama_sync (which includes A itself),
+    // then suffers an unexpected disconnect while uplink stays configured.
+    const hubDir = temporaryDirectory('sidera-waveh-r3-post-hub-');
+    const hubNode = await setupFleetNode(hubDir);
+    const hub = hubNode.app;
+    const hubId = hub.remoteAccess.getSettings().machineId;
+    const spokeA = await connectSpoke(hubNode, 'SpokeA');
+    await waitFleetOnline(hub, [spokeA.id]);
+    await waitFor(
+      async () => getPanorama(spokeA.app),
+      (p: { machines: Array<{ machineId: string }> }) =>
+        p.machines.some((machine) => machine.machineId === hubId),
+      6_000,
+      'Spoke A caches first Hub panorama_sync'
+    );
+    const localRole = await spokeA.app.modules.catalog.service.createRole({
+      name: 'Post Disconnect Role',
+      description: 'Post disconnect',
+      instructions: 'Post disconnect instructions'
+    });
+
+    await hub.close();
+    openApps.splice(openApps.indexOf(hub), 1);
+    await waitFor(
+      async () =>
+        (await spokeA.app.app.inject({ method: 'GET', url: '/api/federation/status' })).json().data,
+      (d: { uplink: { configured: boolean; connected: boolean } }) =>
+        d.uplink.configured === true && d.uplink.connected === false,
+      5_000,
+      'Spoke A accidentally disconnected while uplink remains configured'
+    );
+
+    const selfDistribute = await spokeA.app.app.inject({
+      method: 'POST',
+      url: '/api/federation/catalog/distribute',
+      payload: {
+        fromMachineId: spokeA.id,
+        toMachineIds: [hubId],
+        kind: 'role',
+        sourceId: localRole.roleId,
+        mode: 'create_only'
+      }
+    });
+    expect(selfDistribute.statusCode).toBe(200);
+    expect(selfDistribute.json().data.results[0]).toMatchObject({
+      machineId: hubId,
+      status: 'skipped_offline'
+    });
+    const remoteDistribute = await spokeA.app.app.inject({
+      method: 'POST',
+      url: '/api/federation/catalog/distribute',
+      payload: {
+        fromMachineId: hubId,
+        toMachineIds: [spokeA.id],
+        kind: 'role',
+        sourceId: localRole.roleId,
+        mode: 'create_only'
+      }
+    });
+    expect(remoteDistribute.statusCode).toBe(503);
+    expect(remoteDistribute.json().error).toBe('machine_offline');
+
+    const patchSelf = await spokeA.app.app.inject({
+      method: 'PATCH',
+      url: `/api/federation/machines/${spokeA.id}`,
+      payload: { label: 'Post Local Renamed', alias: '后本机' }
+    });
+    expect(patchSelf.statusCode).toBe(200);
+    expect(patchSelf.json().data.machine).toMatchObject({
+      machineId: spokeA.id,
+      label: 'Post Local Renamed',
+      alias: '后本机',
+      isSelf: true
+    });
+    const patchRemote = await spokeA.app.app.inject({
+      method: 'PATCH',
+      url: `/api/federation/machines/${encodeURIComponent(hubId)}`,
+      payload: { alias: '后远端' }
+    });
+    expect(patchRemote.statusCode).toBe(503);
+    expect(patchRemote.json().error).toBe('machine_offline_readonly');
+  }, 25_000);
+
+  it('H2-CR-02: three-node Spoke A offline rebuild marks cached Hub and Spoke B role/skill instances isSnapshot true and restores false when uplink returns', async () => {
+    const hubDir = temporaryDirectory('sidera-waveh-r3-h2-hub-');
+    const hubNode = await setupFleetNode(hubDir);
+    const hub = hubNode.app;
+    const hubId = hub.remoteAccess.getSettings().machineId;
+    const spokeA = await connectSpoke(hubNode, 'SpokeA');
+    const spokeB = await connectSpoke(hubNode, 'SpokeB');
+    await waitFleetOnline(hub, [spokeA.id, spokeB.id]);
+
+    await hub.modules.catalog.service.createRole({
+      name: 'Hub Snapshot Role',
+      description: 'Hub snapshot role',
+      instructions: 'Hub snapshot role instructions'
+    });
+    await createSkillWithPackage(hub, {
+      name: 'hub-snapshot-skill',
+      slug: 'hub-snapshot-skill',
+      content: '---\nname: hub-snapshot-skill\ndescription: Hub snapshot skill\n---\n# Hub\n'
+    });
+    await spokeA.app.modules.catalog.service.createRole({
+      name: 'SpokeA Local Role',
+      description: 'Spoke A local role',
+      instructions: 'Spoke A local role instructions'
+    });
+    await createSkillWithPackage(spokeA.app, {
+      name: 'spokea-local-skill',
+      slug: 'spokea-local-skill',
+      content: '---\nname: spokea-local-skill\ndescription: Spoke A local skill\n---\n# A\n'
+    });
+    await spokeB.app.modules.catalog.service.createRole({
+      name: 'SpokeB Snapshot Role',
+      description: 'Spoke B snapshot role',
+      instructions: 'Spoke B snapshot role instructions'
+    });
+    await createSkillWithPackage(spokeB.app, {
+      name: 'spokeb-snapshot-skill',
+      slug: 'spokeb-snapshot-skill',
+      content: '---\nname: spokeb-snapshot-skill\ndescription: Spoke B snapshot skill\n---\n# B\n'
+    });
+    hub.federation.notifyLocalStateMutated();
+    spokeB.app.federation.notifyLocalStateMutated();
+
+    const findRoleInstance = (
+      p: Record<string, any>,
+      assetName: string,
+      machineId: string
+    ): { isSnapshot: boolean } => {
+      const asset = (p.roleAssets as Array<Record<string, any>>).find(
+        (entry) => entry.name === assetName
+      );
+      const instance = (asset?.instances as Array<Record<string, any>> | undefined)?.find(
+        (entry) => entry.machineId === machineId && entry.archived !== true
+      );
+      expect(instance, `role instance ${assetName}@${machineId}`).toBeDefined();
+      return instance as { isSnapshot: boolean };
+    };
+    const findSkillInstance = (
+      p: Record<string, any>,
+      skillSlug: string,
+      machineId: string
+    ): { isSnapshot: boolean } => {
+      const asset = (p.skillAssets as Array<Record<string, any>>).find(
+        (entry) => entry.skillSlug === skillSlug
+      );
+      const instance = (asset?.instances as Array<Record<string, any>> | undefined)?.find(
+        (entry) => entry.machineId === machineId && entry.archived !== true
+      );
+      expect(instance, `skill instance ${skillSlug}@${machineId}`).toBeDefined();
+      return instance as { isSnapshot: boolean };
+    };
+
+    const panoramaOnline = await waitFor(
+      async () => getPanorama(spokeA.app),
+      (p: Record<string, any>) => {
+        const machines = p.machines as Array<{ machineId: string; online: boolean }>;
+        const hubOnline = machines.find((machine) => machine.machineId === hubId)?.online === true;
+        const bOnline = machines.find((machine) => machine.machineId === spokeB.id)?.online === true;
+        if (!hubOnline || !bOnline) return false;
+        try {
+          return (
+            findRoleInstance(p, 'Hub Snapshot Role', hubId).isSnapshot === false &&
+            findRoleInstance(p, 'SpokeB Snapshot Role', spokeB.id).isSnapshot === false &&
+            findRoleInstance(p, 'SpokeA Local Role', spokeA.id).isSnapshot === false &&
+            findSkillInstance(p, 'hub-snapshot-skill', hubId).isSnapshot === false &&
+            findSkillInstance(p, 'spokeb-snapshot-skill', spokeB.id).isSnapshot === false &&
+            findSkillInstance(p, 'spokea-local-skill', spokeA.id).isSnapshot === false
+          );
+        } catch {
+          return false;
+        }
+      },
+      12_000,
+      'Spoke A sees online Hub/Spoke B role and skill instances with isSnapshot false'
+    );
+    void panoramaOnline;
+
+    await hub.close();
+    openApps.splice(openApps.indexOf(hub), 1);
+    const panoramaOffline = await waitFor(
+      async () => getPanorama(spokeA.app),
+      (p: Record<string, any>) => {
+        const machines = p.machines as Array<{
+          machineId: string;
+          online: boolean;
+          reachability: string;
+        }>;
+        const hubMachine = machines.find((machine) => machine.machineId === hubId);
+        const bMachine = machines.find((machine) => machine.machineId === spokeB.id);
+        if (
+          hubMachine?.online !== false ||
+          bMachine?.online !== false ||
+          hubMachine.reachability !== 'offline_snapshot' ||
+          bMachine.reachability !== 'offline_snapshot'
+        ) {
+          return false;
+        }
+        try {
+          return (
+            findRoleInstance(p, 'Hub Snapshot Role', hubId).isSnapshot === true &&
+            findRoleInstance(p, 'SpokeB Snapshot Role', spokeB.id).isSnapshot === true &&
+            findRoleInstance(p, 'SpokeA Local Role', spokeA.id).isSnapshot === false &&
+            findSkillInstance(p, 'hub-snapshot-skill', hubId).isSnapshot === true &&
+            findSkillInstance(p, 'spokeb-snapshot-skill', spokeB.id).isSnapshot === true &&
+            findSkillInstance(p, 'spokea-local-skill', spokeA.id).isSnapshot === false
+          );
+        } catch {
+          return false;
+        }
+      },
+      8_000,
+      'Spoke A offline rebuild flips cached remote role/skill instances to isSnapshot true while keeping self live instances false'
+    );
+    void panoramaOffline;
+
+    // Restart Hub on the same dataDir/port so Spoke A reconnects and receives fresh online panorama_sync.
+    const restartedHub = await createSideraApp({
+      dataDir: hubDir,
+      runtimeProbeVersion: async () => 'v0.50.0',
+      federationAllowLoopbackPeers: true
+    });
+    openApps.push(restartedHub);
+    await new Promise<void>((resolve) => setTimeout(resolve, 50));
+    await restartedHub.app.listen({ host: '127.0.0.1', port: hubNode.port });
+
+    await waitFor(
+      async () => getPanorama(spokeA.app),
+      (p: Record<string, any>) => {
+        const machines = p.machines as Array<{
+          machineId: string;
+          online: boolean;
+          reachability: string;
+        }>;
+        const hubMachine = machines.find((machine) => machine.machineId === hubId);
+        const bMachine = machines.find((machine) => machine.machineId === spokeB.id);
+        if (
+          hubMachine?.online !== true ||
+          bMachine?.online !== true ||
+          hubMachine.reachability !== 'online' ||
+          bMachine.reachability !== 'online'
+        ) {
+          return false;
+        }
+        try {
+          return (
+            findRoleInstance(p, 'Hub Snapshot Role', hubId).isSnapshot === false &&
+            findRoleInstance(p, 'SpokeB Snapshot Role', spokeB.id).isSnapshot === false &&
+            findRoleInstance(p, 'SpokeA Local Role', spokeA.id).isSnapshot === false &&
+            findSkillInstance(p, 'hub-snapshot-skill', hubId).isSnapshot === false &&
+            findSkillInstance(p, 'spokeb-snapshot-skill', spokeB.id).isSnapshot === false &&
+            findSkillInstance(p, 'spokea-local-skill', spokeA.id).isSnapshot === false
+          );
+        } catch {
+          return false;
+        }
+      },
+      12_000,
+      'Spoke A restores online remote role/skill instances isSnapshot false after uplink returns'
+    );
+  }, 35_000);
 });

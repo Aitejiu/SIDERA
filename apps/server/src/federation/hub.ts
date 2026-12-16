@@ -836,6 +836,9 @@ function rebuildPanoramaWithSelf(input: {
     machines.unshift(input.selfProjection.machine);
   }
 
+  const onlineByMachineId = new Map(
+    machines.map((machine) => [machine.machineId, machine.online] as const)
+  );
   const sources = new Map<
     string,
     { roles: RoleInstanceWithMeta[]; skills: SkillInstanceWithMeta[] }
@@ -855,25 +858,27 @@ function rebuildPanoramaWithSelf(input: {
   for (const asset of input.cache.roleAssets) {
     for (const instance of asset.instances) {
       if (instance.machineId === input.selfMachineId) continue;
+      const machineOnline = onlineByMachineId.get(instance.machineId) === true;
       ensureSource(instance.machineId).roles.push({
         assetKey: asset.assetKey,
         assetName: asset.name,
         assetDescription: asset.description,
         assetAvatar: asset.avatar,
         ephemeral: asset.ephemeral,
-        instance
+        instance: { ...instance, isSnapshot: !machineOnline }
       });
     }
   }
   for (const asset of input.cache.skillAssets) {
     for (const instance of asset.instances) {
       if (instance.machineId === input.selfMachineId) continue;
+      const machineOnline = onlineByMachineId.get(instance.machineId) === true;
       ensureSource(instance.machineId).skills.push({
         assetKey: asset.assetKey,
         assetSlug: asset.skillSlug,
         assetName: asset.name,
         assetDescription: asset.description,
-        instance
+        instance: { ...instance, isSnapshot: !machineOnline }
       });
     }
   }
@@ -1116,6 +1121,7 @@ export class FederationCoordinator {
   #cachedPanoramaMachine(
     machineId: string
   ): PanoramaMachine | undefined {
+    if (machineId === this.#selfMachineId()) return undefined;
     return this.#panoramaCache?.machines.find((machine) => machine.machineId === machineId);
   }
 
@@ -1899,6 +1905,7 @@ export class FederationCoordinator {
   }
 
   #isKnownRemoteMachine(machineId: string): boolean {
+    if (machineId === this.#selfMachineId()) return false;
     if (!this.#isActiveSpoke()) return false;
     const uplinkStatus = this.#uplink.getStatus();
     if (machineId === uplinkStatus.hubMachineId) return true;
@@ -2185,7 +2192,7 @@ export class FederationCoordinator {
           },
           {
             allowUpstreamForward: input.allowUpstreamForward ?? true,
-            timeoutMs: 130_000
+            timeoutMs: Math.max(130_000, (1 + toMachineIds.length) * 62_000 + 10_000)
           }
         );
         const parsed = this.#parseFederationJsonResponse(response, 'distribution_failed');
