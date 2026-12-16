@@ -980,10 +980,14 @@ export function registerChatRoutes(
     const raw = reply.raw;
     raw.writeHead(200, {
       'content-type': 'text/event-stream; charset=utf-8',
-      'cache-control': 'no-cache, no-transform',
+      'cache-control': 'no-cache, no-store, no-transform',
+      pragma: 'no-cache',
       connection: 'keep-alive'
     });
     raw.flushHeaders?.();
+    if (!raw.writableEnded) {
+      raw.write('retry: 2500\n\n: connected\n\n');
+    }
     let last = after;
     let closed = false;
     let replaying = true;
@@ -996,7 +1000,7 @@ export function registerChatRoutes(
       resolveDone = resolve;
     });
     const send = (record: ChatRecord): void => {
-      if (closed || record.sequence <= last) return;
+      if (closed || raw.writableEnded || record.sequence <= last) return;
       last = record.sequence;
       sendEvent(raw, record);
     };
@@ -1007,11 +1011,14 @@ export function registerChatRoutes(
     const finish = (): void => {
       if (closed) return;
       closed = true;
-      if (heartbeat !== undefined) clearInterval(heartbeat);
+      if (heartbeat !== undefined) {
+        clearInterval(heartbeat);
+        heartbeat = undefined;
+      }
       unsubscribe();
       untrackRemoteStream();
       try {
-        raw.end();
+        if (!raw.writableEnded) raw.end();
       } catch {
         // already closed
       }
@@ -1019,11 +1026,19 @@ export function registerChatRoutes(
     };
     unsubscribe = service.subscribeRecords(chatId, emit, finish);
     request.raw.on('close', finish);
-    heartbeat = setInterval(() => {
-      if (!closed) raw.write(': keep-alive\n\n');
-    }, 15_000);
-    heartbeat.unref?.();
+    request.raw.on('aborted', finish);
+    if (request.raw.destroyed) {
+      finish();
+    }
     if (!closed) {
+      heartbeat = setInterval(() => {
+        if (closed || raw.writableEnded) {
+          finish();
+          return;
+        }
+        raw.write(': keep-alive\n\n');
+      }, 15_000);
+      heartbeat.unref?.();
       untrackRemoteStream = trackRemoteDeviceStream(request, finish);
     }
     if (closed) {
@@ -1032,8 +1047,9 @@ export function registerChatRoutes(
     }
     try {
       let cursor = after;
-      for (;;) {
+      while (!closed) {
         const page = await service.records(chatId, cursor, 200);
+        if (closed) break;
         for (const record of page.records) emit(record);
         cursor = page.nextSequence;
         if (!page.hasMore) break;
@@ -1042,8 +1058,10 @@ export function registerChatRoutes(
       finish();
     }
     replaying = false;
-    for (const record of pending.sort((left, right) => left.sequence - right.sequence)) {
-      send(record);
+    if (!closed) {
+      for (const record of pending.sort((left, right) => left.sequence - right.sequence)) {
+        send(record);
+      }
     }
     await done;
   });

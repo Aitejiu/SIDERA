@@ -84,6 +84,7 @@ export function Composer({
     configs,
     seed,
     refresh,
+    refreshChats,
     go,
     fresh,
     pulse,
@@ -493,10 +494,13 @@ export function Composer({
       if (presenceActiveChat.current === k && text) sentDraftRef.current = true;
       write('');
       F(undefined);setAttach([]);
-      await refresh();
-      if (!k) go(url);else {
+      if (!k) {
+        await (refreshChats ?? refresh)();
+        go(url);
+      } else {
         reload();
         jump();
+        void (refreshChats ?? refresh)().catch(() => undefined);
       }
     } finally {
       wait(false);
