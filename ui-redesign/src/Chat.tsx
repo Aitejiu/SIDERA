@@ -16,6 +16,253 @@ import {Activity} from 'lucide-react'
 import { Stream } from './Stream';
 import { MachineScopePill } from './federation/MachineModal';
 import { usePageVisible } from './remote-access/RemoteAccess';
+const TERMINAL_INPUT_STATUSES = new Set([
+  'succeeded',
+  'failed',
+  'interrupted',
+  'rejected',
+  'withdrawn',
+  'cancelled'
+]);
+const EXECUTION_TERMINAL_STATUSES = new Set(['succeeded', 'failed', 'interrupted']);
+const INPUTS_RETRY_DELAYS_MS = [1_200, 2_400, 4_800];
+
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === 'string' && value.length > 0;
+}
+
+function terminalStatusFromRecord(record: any): { status: string; reasonCode?: string } {
+  const outcome = record?.data?.outcome;
+  const status = typeof outcome === 'string' && EXECUTION_TERMINAL_STATUSES.has(outcome) ? outcome : 'succeeded';
+  return isNonEmptyString(record?.data?.reasonCode)
+    ? { status, reasonCode: record.data.reasonCode }
+    : { status };
+}
+
+export function reconcileInputsWithRecords(inputs: any[], records: any[]): any[] {
+  if (!Array.isArray(records) || records.length === 0) return inputs;
+  const byInputId = new Map<
+    string,
+    {
+      inputId: string;
+      submitted?: any;
+      accepted?: any;
+      finished?: any;
+      rejected?: any;
+      executionId?: string;
+      latestAt?: string;
+    }
+  >();
+  const byExecId = new Map<
+    string,
+    { terminal?: any; firstAt?: string; latestAt?: string; hasRenderableRecord: boolean }
+  >();
+
+  for (const rec of records) {
+    if (!rec) continue;
+    const recAt = isNonEmptyString(rec.createdAt) ? rec.createdAt : undefined;
+    const execId = isNonEmptyString(rec.executionId) ? rec.executionId : undefined;
+    if (execId) {
+      let execEntry = byExecId.get(execId);
+      if (!execEntry) {
+        execEntry = { hasRenderableRecord: false };
+        byExecId.set(execId, execEntry);
+      }
+      if (recAt) {
+        if (!execEntry.firstAt) execEntry.firstAt = recAt;
+        execEntry.latestAt = recAt;
+      }
+      if (rec.kind === 'terminal') execEntry.terminal = rec;
+      if (rec.kind === 'reply.delta' || rec.kind === 'terminal' || rec.kind === 'status') {
+        execEntry.hasRenderableRecord = true;
+      }
+    }
+    const inputId = isNonEmptyString(rec.data?.inputId) ? rec.data.inputId : undefined;
+    if (!inputId) continue;
+    let meta = byInputId.get(inputId);
+    if (!meta) {
+      meta = { inputId };
+      byInputId.set(inputId, meta);
+    }
+    if (recAt) meta.latestAt = recAt;
+    if (rec.kind === 'input.submitted') {
+      meta.submitted = rec;
+    } else if (rec.kind === 'input.accepted') {
+      meta.accepted = rec;
+      if (isNonEmptyString(rec.data?.executionId)) meta.executionId = rec.data.executionId;
+    } else if (rec.kind === 'input.finished') {
+      meta.finished = rec;
+    } else if (rec.kind === 'input.rejected') {
+      meta.rejected = rec;
+    }
+    if (execId && !meta.executionId) {
+      meta.executionId = execId;
+    }
+  }
+
+  const claimedExecIds = new Set<string>();
+  const seenInputIds = new Set<string>();
+  for (const item of inputs) {
+    if (!item || typeof item !== 'object') continue;
+    if (isNonEmptyString(item.inputId) && !item.inputId.startsWith('synthetic-exec:')) {
+      seenInputIds.add(item.inputId);
+      if (isNonEmptyString(item.executionId)) claimedExecIds.add(item.executionId);
+    }
+  }
+  for (const meta of byInputId.values()) {
+    if (meta.executionId) claimedExecIds.add(meta.executionId);
+  }
+
+  let changed = false;
+  let maxQueueOrder = 0;
+  for (const item of inputs) {
+    if (typeof item?.queueOrder === 'number' && Number.isFinite(item.queueOrder) && item.queueOrder > maxQueueOrder) {
+      maxQueueOrder = item.queueOrder;
+    }
+  }
+
+  const nextInputs: any[] = [];
+  for (const item of inputs) {
+    if (!item || typeof item !== 'object') continue;
+    if (
+      isNonEmptyString(item.inputId) &&
+      item.inputId.startsWith('synthetic-exec:') &&
+      isNonEmptyString(item.executionId) &&
+      claimedExecIds.has(item.executionId)
+    ) {
+      changed = true;
+      continue;
+    }
+    if (isNonEmptyString(item.inputId)) seenInputIds.add(item.inputId);
+    const meta = isNonEmptyString(item.inputId) ? byInputId.get(item.inputId) : undefined;
+    const knownExecId = isNonEmptyString(item.executionId) ? item.executionId : meta?.executionId;
+    const execEntry = knownExecId ? byExecId.get(knownExecId) : undefined;
+
+    let patch: Record<string, any> | undefined;
+    if (!isNonEmptyString(item.executionId) && knownExecId) {
+      patch = { ...(patch ?? {}), executionId: knownExecId };
+    }
+    if (!TERMINAL_INPUT_STATUSES.has(item.status)) {
+      if (meta?.finished && isNonEmptyString(meta.finished.data?.state)) {
+        patch = {
+          ...(patch ?? {}),
+          status: meta.finished.data.state,
+          ...(isNonEmptyString(meta.finished.data?.reasonCode) ? { reasonCode: meta.finished.data.reasonCode } : {}),
+          ...(isNonEmptyString(meta.finished.createdAt) ? { updatedAt: meta.finished.createdAt } : {})
+        };
+      } else if (meta?.rejected) {
+        patch = {
+          ...(patch ?? {}),
+          status: 'rejected',
+          ...(isNonEmptyString(meta.rejected.data?.reasonCode) ? { reasonCode: meta.rejected.data.reasonCode } : {}),
+          ...(isNonEmptyString(meta.rejected.data?.errorMessage) ? { errorMessage: meta.rejected.data.errorMessage } : {}),
+          ...(isNonEmptyString(meta.rejected.createdAt) ? { updatedAt: meta.rejected.createdAt } : {})
+        };
+      } else if (execEntry?.terminal) {
+        const termInfo = terminalStatusFromRecord(execEntry.terminal);
+        patch = {
+          ...(patch ?? {}),
+          ...termInfo,
+          ...(isNonEmptyString(execEntry.terminal.createdAt) ? { updatedAt: execEntry.terminal.createdAt } : {})
+        };
+      } else if (knownExecId && ['queued', 'pending', 'submitted'].includes(item.status)) {
+        patch = {
+          ...(patch ?? {}),
+          status: 'running',
+          ...(isNonEmptyString(meta?.accepted?.createdAt) ? { updatedAt: meta.accepted.createdAt } : {})
+        };
+      }
+    }
+    if (patch) {
+      changed = true;
+      nextInputs.push({ ...item, ...patch });
+    } else {
+      nextInputs.push(item);
+    }
+  }
+
+  for (const meta of byInputId.values()) {
+    if (seenInputIds.has(meta.inputId)) continue;
+    seenInputIds.add(meta.inputId);
+    const submittedData = meta.submitted?.data;
+    const rejectedData = meta.rejected?.data;
+    const finishedData = meta.finished?.data;
+    const execEntry = meta.executionId ? byExecId.get(meta.executionId) : undefined;
+    const termInfo = execEntry?.terminal ? terminalStatusFromRecord(execEntry.terminal) : undefined;
+    const status = isNonEmptyString(finishedData?.state)
+      ? finishedData.state
+      : meta.rejected
+        ? 'rejected'
+        : termInfo
+          ? termInfo.status
+          : meta.executionId
+            ? 'running'
+            : 'submitted';
+    const reasonCode = finishedData?.reasonCode ?? rejectedData?.reasonCode ?? termInfo?.reasonCode;
+    const errorMessage = rejectedData?.errorMessage;
+    const createdAt =
+      (isNonEmptyString(meta.submitted?.createdAt) ? meta.submitted.createdAt : undefined) ??
+      (isNonEmptyString(meta.accepted?.createdAt) ? meta.accepted.createdAt : undefined) ??
+      (isNonEmptyString(meta.rejected?.createdAt) ? meta.rejected.createdAt : undefined) ??
+      (isNonEmptyString(meta.finished?.createdAt) ? meta.finished.createdAt : undefined) ??
+      execEntry?.firstAt ??
+      meta.latestAt ??
+      new Date().toISOString();
+    const updatedAt =
+      (isNonEmptyString(meta.finished?.createdAt) ? meta.finished.createdAt : undefined) ??
+      (isNonEmptyString(meta.rejected?.createdAt) ? meta.rejected.createdAt : undefined) ??
+      (isNonEmptyString(execEntry?.terminal?.createdAt) ? execEntry.terminal.createdAt : undefined) ??
+      execEntry?.latestAt ??
+      (isNonEmptyString(meta.accepted?.createdAt) ? meta.accepted.createdAt : undefined) ??
+      meta.latestAt ??
+      createdAt;
+    const queueOrder =
+      typeof submittedData?.queueOrder === 'number' && Number.isFinite(submittedData.queueOrder)
+        ? submittedData.queueOrder
+        : ++maxQueueOrder;
+    maxQueueOrder = Math.max(maxQueueOrder, queueOrder);
+    changed = true;
+    nextInputs.push({
+      inputId: meta.inputId,
+      kind: isNonEmptyString(submittedData?.kind) ? submittedData.kind : 'message',
+      text: typeof submittedData?.text === 'string' ? submittedData.text : '',
+      queueOrder,
+      ...(meta.executionId ? { executionId: meta.executionId } : {}),
+      status,
+      ...(isNonEmptyString(reasonCode) ? { reasonCode } : {}),
+      ...(isNonEmptyString(errorMessage) ? { errorMessage } : {}),
+      createdAt,
+      updatedAt
+    });
+  }
+
+  for (const [execId, execEntry] of byExecId.entries()) {
+    if (claimedExecIds.has(execId) || !execEntry.hasRenderableRecord) continue;
+    const syntheticId = 'synthetic-exec:' + execId;
+    if (seenInputIds.has(syntheticId)) continue;
+    seenInputIds.add(syntheticId);
+    const termInfo = execEntry.terminal ? terminalStatusFromRecord(execEntry.terminal) : undefined;
+    const createdAt = execEntry.firstAt ?? execEntry.latestAt ?? new Date().toISOString();
+    const updatedAt =
+      (isNonEmptyString(execEntry.terminal?.createdAt) ? execEntry.terminal.createdAt : undefined) ??
+      execEntry.latestAt ??
+      createdAt;
+    changed = true;
+    nextInputs.push({
+      inputId: syntheticId,
+      kind: 'message',
+      text: '',
+      queueOrder: ++maxQueueOrder,
+      executionId: execId,
+      status: termInfo ? termInfo.status : 'running',
+      ...(isNonEmptyString(termInfo?.reasonCode) ? { reasonCode: termInfo.reasonCode } : {}),
+      createdAt,
+      updatedAt
+    });
+  }
+
+  return changed ? nextInputs : inputs;
+}
 function mergeRecords(existing: any[], incoming: any[]): any[] {
   if (!incoming.length) return existing;
   const seen = new Set<number>();
@@ -491,7 +738,7 @@ function Conversation() {
   useEffect(() => {
     sessionStorage.setItem('draft' + (k || 'new'), draft);
   }, [draft]);
-  const catchUpRef=useRef<(includeRecords?:boolean,silent?:boolean)=>Promise<void>>(async()=>undefined)
+  const catchUpRef=useRef<(includeRecords?:boolean,silent?:boolean,resetRetry?:boolean)=>Promise<void>>(async()=>undefined)
   const cursorRef=useRef(0)
   const skippedInputsRef=useRef(false)
   const lastSseAtRef=useRef(Date.now())
@@ -514,7 +761,29 @@ function Conversation() {
     skippedInputsRef.current=false
     let live=true,frame=0,cursor=0
     let catchingUp=false,dirty=false,dirtyRecords=false,ready=false
+    let inputsRetryCount=0,inputsRetryTimer:number|undefined
     let pending:any[]=[],nextInputs:any[]|undefined
+    function clearInputsRetry(){
+      if(inputsRetryTimer!==undefined){
+        clearTimeout(inputsRetryTimer)
+        inputsRetryTimer=undefined
+      }
+    }
+    function scheduleInputsRetry(){
+      if(!live||offlineRef.current)return
+      if(inputsRetryCount>=INPUTS_RETRY_DELAYS_MS.length)return
+      clearInputsRetry()
+      if(typeof document!=='undefined'&&(document.visibilityState==='hidden'||document.hidden))return
+      const delay=INPUTS_RETRY_DELAYS_MS[inputsRetryCount]!
+      inputsRetryCount+=1
+      const retryRecords=dirtyRecords
+      inputsRetryTimer=window.setTimeout(()=>{
+        inputsRetryTimer=undefined
+        if(!live||offlineRef.current)return
+        if(typeof document!=='undefined'&&(document.visibilityState==='hidden'||document.hidden))return
+        void triggerCatchUp(retryRecords,true,false)
+      },delay)
+    }
     async function inputs(){
       if(offlineRef.current){skippedInputsRef.current=true;return []}
       const rows:any[]=[]
@@ -547,7 +816,12 @@ function Conversation() {
         frame=0
         const batch=pending,rows=nextInputs
         pending=[];nextInputs=undefined
-        set(prev=>({records:mergeRecords(prev.records,batch),inputs:rows||prev.inputs}))
+        set(prev=>{
+          const nextRecords=mergeRecords(prev.records,batch)
+          const nextReconciled=reconcileInputsWithRecords(rows??prev.inputs,nextRecords)
+          if(nextRecords===prev.records&&nextReconciled===prev.inputs)return prev
+          return {records:nextRecords,inputs:nextReconciled}
+        })
       })
     }
     async function runCatchUp(includeRecords=true){
@@ -582,8 +856,15 @@ function Conversation() {
               if(!page.hasMore||typeof page.nextSequence!=='number'||page.nextSequence<=afterSeq)break
             }while(live)
           }
-          nextInputs=await inputs()
+          try{
+            nextInputs=await inputs()
+          }catch(err){
+            if(live&&!offlineRef.current)scheduleInputsRetry()
+            throw err
+          }
           if(!live)return
+          inputsRetryCount=0
+          clearInputsRetry()
           schedule()
         }
       }finally{
@@ -591,7 +872,11 @@ function Conversation() {
         if(live&&pending.length)schedule()
       }
     }
-    const triggerCatchUp=(includeRecords=true,silent=true)=>{
+    const triggerCatchUp=(includeRecords=true,silent=true,resetRetry=false)=>{
+      if(resetRetry){
+        inputsRetryCount=0
+        clearInputsRetry()
+      }
       const task=runCatchUp(includeRecords)
       return silent?task.catch(()=>undefined):run(()=>task)
     }
@@ -610,11 +895,12 @@ function Conversation() {
       lastSseAtRef.current=Date.now()
       ready=true
       schedule()
-      if(dirty)void triggerCatchUp(dirtyRecords,true)
+      if(dirty)void triggerCatchUp(dirtyRecords,true,false)
       setStreamReady(true)
     })
     return ()=>{
       live=false
+      clearInputsRetry()
       cancelAnimationFrame(frame)
       catchUpRef.current=async()=>undefined
     }
@@ -632,7 +918,12 @@ function Conversation() {
         frame=0
         const batch=pending
         pending=[]
-        if(batch.length)set(prev=>({...prev,records:mergeRecords(prev.records,batch)}))
+        if(batch.length)set(prev=>{
+          const nextRecords=mergeRecords(prev.records,batch)
+          const nextInputs=reconcileInputsWithRecords(prev.inputs,nextRecords)
+          if(nextRecords===prev.records&&nextInputs===prev.inputs)return prev
+          return {...prev,records:nextRecords,inputs:nextInputs}
+        })
       })
     }
     // The server replays the gap and honors Last-Event-ID on reconnect.
@@ -670,7 +961,12 @@ function Conversation() {
       if(pending.length&&activeChatRef.current===k){
         const leftover=pending
         pending=[]
-        set(prev=>({...prev,records:mergeRecords(prev.records,leftover)}))
+        set(prev=>{
+          const nextRecords=mergeRecords(prev.records,leftover)
+          const nextInputs=reconcileInputsWithRecords(prev.inputs,nextRecords)
+          if(nextRecords===prev.records&&nextInputs===prev.inputs)return prev
+          return {...prev,records:nextRecords,inputs:nextInputs}
+        })
       }
     }
   },[k,streamReady,isOfflineSnapshot,activeScopeKey,streamEpoch])
@@ -681,7 +977,7 @@ function Conversation() {
       if(offlineRef.current)return
       const wasHiddenMs=hiddenAtRef.current?Date.now()-hiddenAtRef.current:0
       if(!isOnlineEvent)hiddenAtRef.current=0
-      void catchUpRef.current(true,true)
+      void catchUpRef.current(true,true,true)
       const closedState=typeof EventSource!=='undefined'&&typeof EventSource.CLOSED==='number'?EventSource.CLOSED:2
       const isClosed=sourceRef.current?.readyState===closedState
       if(isOnlineEvent||wasHiddenMs>=4_000||isClosed)setStreamEpoch(n=>n+1)

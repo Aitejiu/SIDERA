@@ -5,6 +5,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const capturedStreams: Array<{ records: any[]; inputs: any[] }> = [];
+let useRealStream = false;
 
 vi.mock('./workspace-terminal/WorkspaceTerminal', () => ({
   useTerminal: () => ({ quotes: [], setQuotes: vi.fn() }),
@@ -18,16 +19,23 @@ vi.mock('./Drawer', () => ({
   Drawer: () => null
 }));
 
-vi.mock('./Stream', () => ({
-  Stream: ({ records, inputs }: any) => {
-    capturedStreams.push({ records, inputs });
-    return (
-      <div data-testid="mock-stream" data-record-count={records.length}>
-        {records.map((r: any) => `${r.sequence}:${r.kind}:${r.data?.text ?? ''}`).join('|')}
-      </div>
-    );
-  }
-}));
+vi.mock('./Stream', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('./Stream')>();
+  return {
+    ...actual,
+    Stream: (props: any) => {
+      capturedStreams.push({ records: props.records, inputs: props.inputs });
+      if (useRealStream) {
+        return <actual.Stream {...props} />;
+      }
+      return (
+        <div data-testid="mock-stream" data-record-count={props.records.length}>
+          {props.records.map((r: any) => `${r.sequence}:${r.kind}:${r.data?.text ?? ''}`).join('|')}
+        </div>
+      );
+    }
+  };
+});
 
 vi.mock('./Trace', () => ({
   Trace: () => null
@@ -44,7 +52,7 @@ vi.mock('./task-space/Sharing', () => ({
   openShare: vi.fn()
 }));
 
-import { Chat } from './Chat';
+import { Chat, reconcileInputsWithRecords } from './Chat';
 import { Composer } from './Composer';
 import { ctx } from './core';
 import { App } from './main';
@@ -213,6 +221,7 @@ beforeEach(() => {
   localStorage.clear();
   calls = [];
   capturedStreams.length = 0;
+  useRealStream = false;
   MockEventSource.instances = [];
   visibilityStateValue = 'visible';
   hiddenValue = false;
@@ -245,6 +254,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  useRealStream = false;
   vi.useRealTimers();
   vi.unstubAllGlobals();
   act(() => {
@@ -933,5 +943,288 @@ describe('F5 mobile realtime chat & anti-storm hotfix', () => {
 
     expect(refreshChats).toHaveBeenCalledTimes(1);
     expect(refresh).not.toHaveBeenCalled();
+  });
+
+  it('F5-QA-R2-01: renders new background turn immediately in real <Stream /> when GET /records succeeds and GET /inputs returns 502, then converges via bounded retry with zero duplicates', async () => {
+    useRealStream = true;
+    const t0 = '2026-12-16T07:00:00.000Z';
+    const t1 = '2026-12-16T07:01:00.000Z';
+    const serverRecords: Array<{ sequence: number; kind: string; executionId?: string; createdAt: string; data: Record<string, any> }> = [
+      {
+        sequence: 1,
+        kind: 'input.submitted',
+        createdAt: t0,
+        data: { inputId: 'seed-1', kind: 'message', text: '旧问题', queueOrder: 1 }
+      },
+      {
+        sequence: 2,
+        kind: 'input.accepted',
+        executionId: 'exec-1',
+        createdAt: t0,
+        data: { inputId: 'seed-1', operationId: 'op-1', executionId: 'exec-1' }
+      },
+      {
+        sequence: 3,
+        kind: 'terminal',
+        executionId: 'exec-1',
+        createdAt: t0,
+        data: { outcome: 'succeeded', text: '旧回答' }
+      }
+    ];
+    const seedInput = {
+      inputId: 'seed-1',
+      kind: 'message',
+      text: '旧问题',
+      queueOrder: 1,
+      executionId: 'exec-1',
+      status: 'succeeded',
+      createdAt: t0,
+      updatedAt: t0
+    };
+    const turn2Input = {
+      inputId: 'turn-2',
+      kind: 'message',
+      text: '新问题：弱网实测',
+      queueOrder: 2,
+      executionId: 'exec-2',
+      status: 'succeeded',
+      createdAt: t1,
+      updatedAt: t1
+    };
+    let serverInputs: any[] = [seedInput];
+    let inputs502Remaining = 0;
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        calls.push({ url, method: init?.method ?? 'GET', body: undefined });
+        if (url.startsWith('/api/chats/c1/records?')) {
+          const afterMatch = /[?&]after=(\d+)/.exec(url);
+          const after = afterMatch ? Number(afterMatch[1]) : 0;
+          const delta = serverRecords.filter((r) => r.sequence > after);
+          const nextSequence = delta.length ? delta.at(-1)!.sequence : after;
+          return jsonResponse({ ok: true, data: { records: delta, nextSequence, hasMore: false } });
+        }
+        if (url.startsWith('/api/chats/c1/inputs?')) {
+          if (inputs502Remaining > 0) {
+            inputs502Remaining -= 1;
+            return jsonResponse({ error: 'bad_gateway', message: 'inputs 502' }, 502);
+          }
+          return jsonResponse({ ok: true, data: serverInputs });
+        }
+        return jsonResponse({ ok: true, data: [] });
+      })
+    );
+
+    renderNode(
+      <ctx.Provider value={makeChatApp()}>
+        <Chat />
+      </ctx.Provider>
+    );
+    await flushAsync();
+
+    // Real <Stream /> initially shows only seed-1
+    expect(container.querySelectorAll('.reader article')).toHaveLength(1);
+    expect(container.querySelector('.reader')?.textContent).toContain('旧问题');
+    expect(container.querySelector('.reader')?.textContent).toContain('旧回答');
+
+    // Go hidden for 5_000ms while background turn-2 completes on server
+    setVisibility('hidden');
+    serverRecords.push(
+      {
+        sequence: 4,
+        kind: 'input.submitted',
+        createdAt: t1,
+        data: { inputId: 'turn-2', kind: 'message', text: '新问题：弱网实测', queueOrder: 2 }
+      },
+      {
+        sequence: 5,
+        kind: 'input.accepted',
+        executionId: 'exec-2',
+        createdAt: t1,
+        data: { inputId: 'turn-2', operationId: 'op-2', executionId: 'exec-2' }
+      },
+      {
+        sequence: 6,
+        kind: 'reply.delta',
+        executionId: 'exec-2',
+        createdAt: t1,
+        data: { delta: '最终已收敛回复' }
+      },
+      {
+        sequence: 7,
+        kind: 'terminal',
+        executionId: 'exec-2',
+        createdAt: t1,
+        data: { outcome: 'succeeded', text: '最终已收敛回复' }
+      },
+      {
+        sequence: 8,
+        kind: 'input.finished',
+        executionId: 'exec-2',
+        createdAt: t1,
+        data: { inputId: 'turn-2', state: 'succeeded' }
+      }
+    );
+    serverInputs = [seedInput, turn2Input];
+    inputs502Remaining = 1; // 1st GET /inputs after resume returns 502!
+
+    await act(async () => {
+      vi.advanceTimersByTime(5_000);
+    });
+
+    // Return to foreground: /records returns 200 (seq 4..8), while 1st /inputs fails with 502
+    calls = [];
+    setVisibility('visible');
+    await flushAsync();
+
+    const inputsRequestsBeforeRetry = calls.filter((c) => c.url.startsWith('/api/chats/c1/inputs?'));
+    expect(inputsRequestsBeforeRetry).toHaveLength(1);
+
+    // IMMEDIATELY upon 1st 502 (without waiting for retry), real <Stream /> already renders turn-2 question + reply!
+    const articlesImmediate = container.querySelectorAll('.reader article');
+    expect(articlesImmediate).toHaveLength(2);
+    expect(articlesImmediate[1]?.textContent).toContain('新问题：弱网实测');
+    expect(articlesImmediate[1]?.textContent).toContain('最终已收敛回复');
+
+    // Advance 1_200ms -> bounded retry triggers 2nd GET /inputs (200 OK) and keeps exactly 2 articles (zero duplicates)
+    await act(async () => {
+      vi.advanceTimersByTime(1_250);
+    });
+    await flushAsync();
+
+    const inputsRequestsAfterRetry = calls.filter((c) => c.url.startsWith('/api/chats/c1/inputs?'));
+    expect(inputsRequestsAfterRetry).toHaveLength(2);
+    const articlesAfterRetry = container.querySelectorAll('.reader article');
+    expect(articlesAfterRetry).toHaveLength(2);
+    expect(articlesAfterRetry[1]?.textContent).toContain('新问题：弱网实测');
+    expect(articlesAfterRetry[1]?.textContent).toContain('最终已收敛回复');
+  });
+
+  it('bounds GET /inputs backoff retries to 1200ms -> 2400ms -> 4800ms (max 3) and clears timers on unmount', async () => {
+    let totalInputsCalls = 0;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        calls.push({ url, method: init?.method ?? 'GET', body: undefined });
+        if (url.startsWith('/api/chats/c1/records?')) {
+          return jsonResponse({ ok: true, data: { records: [], nextSequence: 0, hasMore: false } });
+        }
+        if (url.startsWith('/api/chats/c1/inputs?')) {
+          totalInputsCalls += 1;
+          if (totalInputsCalls === 1) return jsonResponse({ ok: true, data: [] });
+          return jsonResponse({ error: 'bad_gateway', message: 'still failing' }, 502);
+        }
+        return jsonResponse({ ok: true, data: [] });
+      })
+    );
+
+    renderNode(
+      <ctx.Provider value={makeChatApp()}>
+        <Chat />
+      </ctx.Provider>
+    );
+    await flushAsync();
+
+    const sse = MockEventSource.instances[0]!;
+    sse.emitOpen();
+
+    // Trigger catchUp via reconnect open -> initial retryable 502 failure
+    calls = [];
+    sse.emitOpen();
+    await flushAsync();
+    const inputCount = () => calls.filter((c) => c.url.startsWith('/api/chats/c1/inputs?')).length;
+    expect(inputCount()).toBe(1);
+
+    // Retry 1 at 1200ms (flushAsync already advanced 25ms)
+    await act(async () => {
+      vi.advanceTimersByTime(1_174);
+    });
+    expect(inputCount()).toBe(1);
+    await act(async () => {
+      vi.advanceTimersByTime(1);
+    });
+    await flushAsync(4, 10);
+    expect(inputCount()).toBe(2);
+
+    // Retry 2 at +2400ms (flushAsync already advanced 10ms)
+    await act(async () => {
+      vi.advanceTimersByTime(2_389);
+    });
+    expect(inputCount()).toBe(2);
+    await act(async () => {
+      vi.advanceTimersByTime(1);
+    });
+    await flushAsync(4, 10);
+    expect(inputCount()).toBe(3);
+
+    // Retry 3 at +4800ms (flushAsync already advanced 10ms)
+    await act(async () => {
+      vi.advanceTimersByTime(4_789);
+    });
+    expect(inputCount()).toBe(3);
+    await act(async () => {
+      vi.advanceTimersByTime(1);
+    });
+    await flushAsync(4, 10);
+    expect(inputCount()).toBe(4);
+
+    // No 4th retry even after another 20_000ms
+    await act(async () => {
+      vi.advanceTimersByTime(20_000);
+    });
+    await flushAsync(4, 10);
+    expect(inputCount()).toBe(4);
+
+    // Reconnect triggers fresh failure -> unmount cancels pending 1200ms timer cleanly
+    sse.emitOpen();
+    await flushAsync(4, 10);
+    expect(inputCount()).toBe(5);
+    act(() => {
+      flushSync(() => root.render(null));
+    });
+    await act(async () => {
+      vi.advanceTimersByTime(10_000);
+    });
+    expect(inputCount()).toBe(5);
+  });
+
+  it('reconcileInputsWithRecords upgrades queued/running inputs, deduplicates synthetic execution fallback, and preserves reference identity when unchanged', () => {
+    const t0 = '2026-12-16T07:00:00.000Z';
+    const baseInput = {
+      inputId: 'in-1',
+      kind: 'message',
+      text: 'hello',
+      queueOrder: 1,
+      status: 'queued',
+      createdAt: t0,
+      updatedAt: t0
+    };
+    const recordsWithAccepted = [
+      { sequence: 1, kind: 'input.accepted', executionId: 'exec-1', createdAt: t0, data: { inputId: 'in-1', executionId: 'exec-1' } }
+    ];
+    const upgraded = reconcileInputsWithRecords([baseInput], recordsWithAccepted);
+    expect(upgraded).toHaveLength(1);
+    expect(upgraded[0]).toMatchObject({ inputId: 'in-1', executionId: 'exec-1', status: 'running' });
+
+    // Unchanged on repeated call with identical terminal state
+    const settled = [{ ...upgraded[0], status: 'succeeded' }];
+    expect(reconcileInputsWithRecords(settled, recordsWithAccepted)).toBe(settled);
+
+    // Orphaned executionId synthesizes synthetic-exec item, then disappears once authoritative input arrives
+    const orphanRecords = [
+      { sequence: 2, kind: 'reply.delta', executionId: 'exec-orphan', createdAt: t0, data: { delta: 'hi' } }
+    ];
+    const withOrphan = reconcileInputsWithRecords(settled, orphanRecords);
+    expect(withOrphan.some((x) => x.inputId === 'synthetic-exec:exec-orphan' && x.executionId === 'exec-orphan')).toBe(true);
+
+    const reconciledWithReal = reconcileInputsWithRecords(
+      [...withOrphan, { inputId: 'real-2', kind: 'message', text: 'q', queueOrder: 2, executionId: 'exec-orphan', status: 'running', createdAt: t0, updatedAt: t0 }],
+      orphanRecords
+    );
+    expect(reconciledWithReal.some((x) => x.inputId === 'synthetic-exec:exec-orphan')).toBe(false);
+    expect(reconciledWithReal.filter((x) => x.executionId === 'exec-orphan')).toHaveLength(1);
   });
 });
