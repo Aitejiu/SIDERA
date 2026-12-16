@@ -43,6 +43,8 @@ export interface LaunchSideraOptions {
   readonly systemPathPicker?: SystemPathPicker;
   readonly showProjectRootsInComposer?: boolean;
   readonly remoteAccessEnabled?: boolean;
+  readonly hubUrl?: string;
+  readonly hubEnrollToken?: string;
   readonly logger?: FastifyServerOptions['logger'];
   readonly loginHost?: LoginHostLauncher;
   /** Defaults to true in launchSidera (started non-blocking once listening). */
@@ -81,6 +83,8 @@ export async function launchSidera(options: LaunchSideraOptions): Promise<Sidera
     ...(options.remoteAccessEnabled === undefined
       ? {}
       : { remoteAccessEnabled: options.remoteAccessEnabled }),
+    ...(options.hubUrl === undefined ? {} : { hubUrl: options.hubUrl }),
+    ...(options.hubEnrollToken === undefined ? {} : { hubEnrollToken: options.hubEnrollToken }),
     ...(options.loginHost === undefined ? {} : { runtimeLoginHost: options.loginHost }),
     ...(options.runtimeDiscovery === undefined
       ? {}
@@ -134,6 +138,8 @@ async function runCli(overrides: ResolveServerConfigOverrides = {}): Promise<voi
     strictProjectRoots: explicitProjectRoot,
     showProjectRootsInComposer: config.showProjectRootsInComposer,
     remoteAccessEnabled: config.remoteAccessEnabled,
+    ...(config.hubUrl === undefined ? {} : { hubUrl: config.hubUrl }),
+    ...(config.hubEnrollToken === undefined ? {} : { hubEnrollToken: config.hubEnrollToken }),
     loginHost,
     logger: { level: process.env.SIDERA_LOG_LEVEL ?? 'info' }
   });
@@ -265,11 +271,37 @@ function runServeCli(argv: readonly string[]): void {
     host = normalizedHost;
   }
 
+  const rawHubUrl = parsed.flags['--hub-url'];
+  let hubUrl: string | undefined;
+  if (typeof rawHubUrl === 'string') {
+    const trimmedHubUrl = rawHubUrl.trim();
+    if (trimmedHubUrl === '') {
+      console.error(`Error (cli_usage_error): '--hub-url' must not be empty.`);
+      process.exitCode = 2;
+      return;
+    }
+    hubUrl = trimmedHubUrl;
+  }
+
+  const rawEnrollToken = parsed.flags['--enroll-token'];
+  let hubEnrollToken: string | undefined;
+  if (typeof rawEnrollToken === 'string') {
+    const trimmedToken = rawEnrollToken.trim();
+    if (trimmedToken === '') {
+      console.error(`Error (cli_usage_error): '--enroll-token' must not be empty.`);
+      process.exitCode = 2;
+      return;
+    }
+    hubEnrollToken = trimmedToken;
+  }
+
   runCli({
     ...(host === undefined ? {} : { host }),
     ...(port === undefined ? {} : { port }),
     ...(remoteFlag ? { allowRemoteHost: true } : {}),
-    ...(parsed.global.dataDir === undefined ? {} : { dataDir: parsed.global.dataDir })
+    ...(parsed.global.dataDir === undefined ? {} : { dataDir: parsed.global.dataDir }),
+    ...(hubUrl === undefined ? {} : { hubUrl }),
+    ...(hubEnrollToken === undefined ? {} : { hubEnrollToken })
   }).catch((error: unknown) => {
     console.error(error instanceof Error ? error.message : String(error));
     process.exitCode = 1;

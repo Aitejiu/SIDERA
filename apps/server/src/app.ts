@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
 import { homedir } from 'node:os';
@@ -54,6 +55,16 @@ import {
   registerRequestAccessGuard,
   type KeepAwakeSpawner
 } from './remote-access/index.js';
+import {
+  FederationCoordinator,
+  HttpPeerTransportAdapter,
+  PeerTransportSelector,
+  SERVER_FEDERATION_MIGRATIONS,
+  registerFederationRoutes,
+  type FederationFrame,
+  type PeerEndpointCandidate,
+  type PeerTransportPort
+} from './federation/index.js';
 import { WorkspaceRootRegistry } from './workspace-root-registry.js';
 import type { SystemPathPicker } from './system-path-picker.js';
 import { catalogErrorStatus, registerCatalogRoutes, sendCatalogError } from './routes/catalog.js';
@@ -185,6 +196,18 @@ export interface CreateSideraAppOptions {
   readonly remoteAccessEnabled?: boolean;
   /** Optional `caffeinate` spawner seam for isolated keep-awake controller tests. */
   readonly keepAwakeSpawner?: KeepAwakeSpawner;
+  /** Optional Hub URL for auto-connecting federation uplink on listen. */
+  readonly hubUrl?: string;
+  /** Optional one-time Hub enrollment token for first uplink startup. */
+  readonly hubEnrollToken?: string;
+  /** Optional test seam overriding advertised local peer endpoints. */
+  readonly federationEndpointProvider?: (listenPort: number) => readonly PeerEndpointCandidate[];
+  /** Optional test seam permitting loopback IP peer endpoint probes/transfers. */
+  readonly federationAllowLoopbackPeers?: boolean;
+  /** Optional pluggable PeerTransportPort adapters (e.g. WebRTC DataChannel in V2). */
+  readonly federationTransportAdapters?: readonly PeerTransportPort[];
+  /** Optional hook receiving forwarded WebRTC/peer signaling frames. */
+  readonly federationOnSignal?: (frame: Extract<FederationFrame, { type: 'signal' }>) => void;
 }
 
 export interface HealthModuleState {
@@ -200,6 +223,7 @@ export interface SideraApp {
   readonly cliAuth: CliAuthManager;
   readonly uiEvents: UiEventBus;
   readonly remoteAccess: RemoteAccessManager;
+  readonly federation: FederationCoordinator;
   readonly startedAt: string;
   close(): Promise<void>;
 }
@@ -254,7 +278,8 @@ async function closeResources(
     readonly manager?: WorkspaceTerminalManager;
   },
   runtimeUsageAnalytics: RuntimeUsageAnalytics | undefined = undefined,
-  remoteAccess: RemoteAccessManager | undefined = undefined
+  remoteAccess: RemoteAccessManager | undefined = undefined,
+  federation: FederationCoordinator | undefined = undefined
 ): Promise<void> {
   let primaryError: unknown;
 
@@ -291,6 +316,14 @@ async function closeResources(
   if (loginHost) {
     try {
       await loginHost.close();
+    } catch (error) {
+      primaryError ??= error;
+    }
+  }
+
+  if (federation) {
+    try {
+      federation.close();
     } catch (error) {
       primaryError ??= error;
     }
@@ -619,12 +652,15 @@ export async function createSideraApp(
   let runtimeUpdater: RuntimeUpdater | undefined = options.runtimeUpdater;
   let runtimeUsageAnalytics: RuntimeUsageAnalytics | undefined;
   let remoteAccess: RemoteAccessManager | undefined;
+  let federation: FederationCoordinator | undefined;
+  const federatedInternalSecret = randomBytes(32).toString('base64url');
 
   try {
     const serverMigrations = [
       ...SERVER_CLI_MIGRATIONS,
       ...SERVER_TASK_SPACE_MIGRATIONS,
-      ...SERVER_REMOTE_ACCESS_MIGRATIONS
+      ...SERVER_REMOTE_ACCESS_MIGRATIONS,
+      ...SERVER_FEDERATION_MIGRATIONS
     ];
     const migrations = options.modules
       ? [
@@ -651,6 +687,7 @@ export async function createSideraApp(
     remoteAccess = new RemoteAccessManager({
       db: openedDatabase.db,
       forceRemoteEnabled,
+      federatedInternalSecret,
       ...(options.keepAwakeSpawner === undefined
         ? {}
         : { keepAwakeSpawner: options.keepAwakeSpawner })
@@ -1135,6 +1172,37 @@ export async function createSideraApp(
       catalog: openedModules.catalog,
       bridge: taskExecutionBridge
     });
+    const memoryConnections = openedModules.memoryConnections;
+    const transportSelector = new PeerTransportSelector({
+      adapters: options.federationTransportAdapters ?? [new HttpPeerTransportAdapter()],
+      allowLoopbackPeers: options.federationAllowLoopbackPeers === true
+    });
+    federation = new FederationCoordinator({
+      db: openedDatabase.db,
+      allowLoopbackPeers: options.federationAllowLoopbackPeers === true,
+      ...(options.federationOnSignal === undefined ? {} : { onSignal: options.federationOnSignal }),
+      localDeps: {
+        app,
+        dataDir: options.dataDir,
+        chat: openedModules.chat,
+        catalog: openedModules.catalog,
+        runtime: openedModules.runtime,
+        uiEvents,
+        workspaceRoots,
+        taskSpaceCoordinator,
+        dispatchCoordinator: activeDispatchCoordinator,
+        ...(memoryConnections === undefined ? {} : { memoryConnections }),
+        remoteAccess: activeRemoteAccess,
+        federatedInternalSecret,
+        transportSelector,
+        ...(options.federationEndpointProvider === undefined
+          ? {}
+          : { endpointProvider: options.federationEndpointProvider })
+      }
+    });
+    const activeFederation = federation;
+    activeFederation.registerUpgradeListener();
+    registerFederationRoutes(app, activeFederation);
     app.addHook('onListen', async () => {
       const addresses = (app?.addresses() ?? []).filter(
         (entry): entry is Exclude<typeof entry, string> => typeof entry !== 'string'
@@ -1143,6 +1211,17 @@ export async function createSideraApp(
         addresses.find((a) => a.family === 'IPv4' || a.address === '127.0.0.1') ?? addresses[0];
       if (preferred === undefined) return;
       activeRemoteAccess.setListenEndpoint(preferred.address, preferred.port);
+      activeFederation.setListenPort(preferred.port);
+      const autoHubUrl = options.hubUrl ?? process.env.SIDERA_HUB_URL;
+      const autoEnrollToken = options.hubEnrollToken ?? process.env.SIDERA_HUB_ENROLL_TOKEN;
+      activeFederation.startUplinkIfConfigured(
+        autoHubUrl !== undefined
+          ? {
+              hubUrl: autoHubUrl,
+              ...(autoEnrollToken === undefined ? {} : { enrollToken: autoEnrollToken })
+            }
+          : undefined
+      );
       const cliAddress = normalizeWildcardToLoopback(preferred.address);
       const host =
         cliAddress.includes(':') && !cliAddress.startsWith('[')
@@ -1306,6 +1385,7 @@ export async function createSideraApp(
     };
     app.addHook('preClose', async () => {
       closing = true;
+      activeFederation.close();
       activeRemoteAccess.close();
     });
     app.addHook('onClose', async () => {
@@ -1331,6 +1411,7 @@ export async function createSideraApp(
       cliAuth,
       uiEvents,
       remoteAccess: activeRemoteAccess,
+      federation: activeFederation,
       startedAt,
       close(): Promise<void> {
         closing = true;
@@ -1355,7 +1436,8 @@ export async function createSideraApp(
             ...(workspaceTerminals === undefined ? {} : { manager: workspaceTerminals })
           },
           runtimeUsageAnalytics,
-          activeRemoteAccess
+          activeRemoteAccess,
+          activeFederation
         );
         return closePromise;
       }
@@ -1385,7 +1467,8 @@ export async function createSideraApp(
           ...(workspaceTerminals === undefined ? {} : { manager: workspaceTerminals })
         },
         runtimeUsageAnalytics,
-        remoteAccess
+        remoteAccess,
+        federation
       );
     } catch (cleanupError) {
       if (typeof error === 'object' && error !== null) {
