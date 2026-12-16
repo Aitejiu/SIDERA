@@ -491,11 +491,25 @@ export function isTransferCancelledError(err: any): boolean {
   );
 }
 
+interface PendingCancelEntry {
+  readonly taskId: string;
+  readonly scopePrefix: string;
+  readonly targetMachineId?: string;
+  readonly sourceName: string;
+  readonly sourcePath?: string | null;
+  readonly sourceChatId?: string | null;
+  readonly timer: ReturnType<typeof setTimeout>;
+}
+
+export const PENDING_CANCEL_TTL_MS = 30_000;
+
 let tasks: TransferTask[] = [];
 let snapshot: readonly TransferTask[] = tasks;
 const listeners = new Set<() => void>();
 const speedMeta = new Map<string, { lastAt: number; lastLoaded: number; bps: number }>();
 const claimedServerJobIds = new Set<string>();
+const seenHistoricalJobIds = new Map<string, Set<string>>();
+const pendingCancelTasks = new Map<string, PendingCancelEntry>();
 const cancelReconcileTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
 function publish(next: TransferTask[]): void {
@@ -528,6 +542,9 @@ export function useTransferTasks(): readonly TransferTask[] {
 export function clearTransfers(): void {
   speedMeta.clear();
   claimedServerJobIds.clear();
+  seenHistoricalJobIds.clear();
+  for (const entry of pendingCancelTasks.values()) clearTimeout(entry.timer);
+  pendingCancelTasks.clear();
   for (const timer of cancelReconcileTimers.values()) clearTimeout(timer);
   cancelReconcileTimers.clear();
   publish([]);
@@ -566,6 +583,7 @@ export function beginTransfer(input: {
         ? currentApiPrefix()
         : undefined;
   speedMeta.delete(taskId);
+  removePendingCancel(taskId);
   if (input.serverJobId) claimedServerJobIds.add(input.serverJobId);
   const existing = tasks.find((t) => t.id === taskId);
   if (existing) {
@@ -785,6 +803,40 @@ function clearCancelReconcileTimer(taskId: string): void {
   }
 }
 
+function removePendingCancel(taskId: string): void {
+  const entry = pendingCancelTasks.get(taskId);
+  if (!entry) return;
+  clearTimeout(entry.timer);
+  pendingCancelTasks.delete(taskId);
+}
+
+function registerPendingCancel(task: TransferTask): void {
+  removePendingCancel(task.id);
+  const scopePrefix = normalizePrefix(task.scopePrefix);
+  const timer = setTimeout(() => {
+    const entry = pendingCancelTasks.get(task.id);
+    if (!entry || entry.timer !== timer) return;
+    pendingCancelTasks.delete(task.id);
+    // Publish a fresh snapshot so TransferDock recomputes its SSE prefixes and closes.
+    publish([...tasks]);
+  }, PENDING_CANCEL_TTL_MS);
+  pendingCancelTasks.set(task.id, {
+    taskId: task.id,
+    scopePrefix,
+    targetMachineId: task.targetMachineId,
+    sourceName: task.sourceName ?? task.name,
+    sourcePath: task.sourcePath,
+    sourceChatId: task.sourceChatId,
+    timer
+  });
+}
+
+function pendingCancelPrefixes(): string[] {
+  const prefixes = new Set<string>();
+  for (const entry of pendingCancelTasks.values()) prefixes.add(entry.scopePrefix);
+  return [...prefixes];
+}
+
 export function dismissTransfer(taskId: string): void {
   clearCancelReconcileTimer(taskId);
   speedMeta.delete(taskId);
@@ -866,24 +918,12 @@ async function cancelServerJobTask(taskId: string): Promise<void> {
   }
 }
 
-interface CancelReconcileState {
-  readonly allGetSucceeded: boolean;
-  readonly ambiguous: boolean;
-}
-
 function startCancelReconcile(taskId: string): void {
   clearCancelReconcileTimer(taskId);
-  void runCancelReconcileAttempt(taskId, 0, {
-    allGetSucceeded: true,
-    ambiguous: false
-  });
+  void runCancelReconcileAttempt(taskId, 0);
 }
 
-async function runCancelReconcileAttempt(
-  taskId: string,
-  attempt: number,
-  state: CancelReconcileState
-): Promise<void> {
+async function runCancelReconcileAttempt(taskId: string, attempt: number): Promise<void> {
   const current = tasks.find((t) => t.id === taskId);
   if (!current || current.status !== 'active' || current.cancelRequested !== true) return;
   if (current.serverJobId) {
@@ -904,24 +944,17 @@ async function runCancelReconcileAttempt(
     if (!afterFetch.serverCancelDispatched) void cancelServerJobTask(taskId);
     return;
   }
-  let nextState: CancelReconcileState = {
-    allGetSucceeded: state.allGetSucceeded && jobs !== null,
-    ambiguous: state.ambiguous
-  };
   if (jobs !== null) {
     const match = findMatchingServerJobForTask(afterFetch, jobs);
     if (match.kind === 'found') {
       applyServerJobToTask(taskId, match.job);
       return;
     }
-    if (match.kind === 'ambiguous') {
-      nextState = { ...nextState, ambiguous: true };
-    }
   }
   if (attempt === 0) {
     const timer = setTimeout(() => {
       cancelReconcileTimers.delete(taskId);
-      void runCancelReconcileAttempt(taskId, 1, nextState);
+      void runCancelReconcileAttempt(taskId, 1);
     }, 150);
     cancelReconcileTimers.set(taskId, timer);
     return;
@@ -930,35 +963,23 @@ async function runCancelReconcileAttempt(
   if (!latest || latest.status !== 'active' || latest.cancelRequested !== true || latest.serverJobId) {
     return;
   }
-  if (nextState.allGetSucceeded && !nextState.ambiguous) {
-    updateTransfer(taskId, {
-      status: 'cancelled',
-      cancelling: false,
-      cancelRequested: false,
-      serverCancelDispatched: false,
-      cancel: undefined,
-      onConfirmRelay: undefined,
-      relayConfirm: undefined,
-      bytesPerSecond: 0,
-      error: undefined,
-      message: undefined
-    });
-  } else {
-    const message = '取消请求已发出，但未能确认服务端任务状态，请检查目标机器。';
-    updateTransfer(taskId, {
-      status: 'error',
-      error: message,
-      cancelling: false,
-      cancelRequested: false,
-      serverCancelDispatched: false,
-      cancel: undefined,
-      onConfirmRelay: undefined,
-      relayConfirm: undefined,
-      bytesPerSecond: 0,
-      message: undefined
-    });
-    notice(message);
-  }
+  // Two empty/unconfirmed GETs cannot prove the server did not create a job later.
+  // Never fake `cancelled`: surface an honest warning and keep a bounded late-cancel hook.
+  const message = '取消请求已发出，但未能确认服务端任务状态，请检查目标机器。';
+  registerPendingCancel(latest);
+  updateTransfer(taskId, {
+    status: 'error',
+    error: message,
+    cancelling: false,
+    cancelRequested: false,
+    serverCancelDispatched: false,
+    cancel: undefined,
+    onConfirmRelay: undefined,
+    relayConfirm: undefined,
+    bytesPerSecond: 0,
+    message: undefined
+  });
+  notice(message);
 }
 
 export function cancelTransfer(taskId: string): void {
@@ -1168,35 +1189,176 @@ function bothJobFieldsPresent(a: unknown, b: unknown): boolean {
   return a !== undefined && a !== null && b !== undefined && b !== null;
 }
 
-function taskCanClaimServerJob(
-  task: TransferTask,
+interface UnboundLocalCandidate {
+  readonly taskId: string;
+  readonly pendingCancel: boolean;
+  readonly scopePrefix?: string;
+  readonly targetMachineId?: string;
+  readonly sourceName: string;
+  readonly sourcePath?: string | null;
+  readonly sourceChatId?: string | null;
+}
+
+interface NormalizedJobEntry {
+  readonly raw: any;
+  readonly normalized: NormalizedServerJob;
+}
+
+function isTerminalStatus(status?: TransferStatus): boolean {
+  return status === 'done' || status === 'error' || status === 'cancelled';
+}
+
+function seenHistoricalForScope(scopePrefix: string): Set<string> {
+  const key = normalizePrefix(scopePrefix);
+  let set = seenHistoricalJobIds.get(key);
+  if (!set) {
+    set = new Set();
+    seenHistoricalJobIds.set(key, set);
+  }
+  return set;
+}
+
+function markSeenHistorical(jobId: string, scopePrefix: string): void {
+  seenHistoricalForScope(scopePrefix).add(jobId);
+}
+
+function isSeenHistorical(jobId: string, scopePrefix: string): boolean {
+  return seenHistoricalForScope(scopePrefix).has(jobId);
+}
+
+function candidateFromTask(task: TransferTask): UnboundLocalCandidate {
+  return {
+    taskId: task.id,
+    pendingCancel: false,
+    scopePrefix: task.scopePrefix,
+    targetMachineId: task.targetMachineId,
+    sourceName: task.sourceName ?? task.name,
+    sourcePath: task.sourcePath,
+    sourceChatId: task.sourceChatId
+  };
+}
+
+function candidateFromPendingCancel(entry: PendingCancelEntry): UnboundLocalCandidate {
+  return {
+    taskId: entry.taskId,
+    pendingCancel: true,
+    scopePrefix: entry.scopePrefix,
+    targetMachineId: entry.targetMachineId,
+    sourceName: entry.sourceName,
+    sourcePath: entry.sourcePath,
+    sourceChatId: entry.sourceChatId
+  };
+}
+
+function localUnboundCandidates(scopePrefix: string): UnboundLocalCandidate[] {
+  const scope = normalizePrefix(scopePrefix);
+  const out: UnboundLocalCandidate[] = [];
+  for (const task of tasks) {
+    if (task.kind !== 'send' || task.direction !== 'send') continue;
+    if (task.serverJobId || task.status !== 'active') continue;
+    if (normalizePrefix(task.scopePrefix) !== scope) continue;
+    out.push(candidateFromTask(task));
+  }
+  for (const entry of pendingCancelTasks.values()) {
+    if (normalizePrefix(entry.scopePrefix) !== scope) continue;
+    out.push(candidateFromPendingCancel(entry));
+  }
+  return out;
+}
+
+function candidateMatchesServerJob(
+  candidate: UnboundLocalCandidate,
   job: NormalizedServerJob,
   scopePrefix: string
 ): boolean {
-  if (normalizePrefix(task.scopePrefix) !== scopePrefix) return false;
-  if (task.kind !== 'send' || task.direction !== 'send') return false;
-  if (task.serverJobId) return false;
-  if (task.status !== 'active') return false;
-  if (!job.jobId || claimedServerJobIds.has(job.jobId)) return false;
-  if (job.direction !== 'send') return false;
+  if (normalizePrefix(candidate.scopePrefix) !== scopePrefix) return false;
+  if (!job.jobId || job.direction !== 'send') return false;
   if (!job.targetMachineId || !job.filename) return false;
-  if (task.targetMachineId !== job.targetMachineId) return false;
-  if ((task.sourceName ?? task.name) !== job.filename) return false;
+  if (candidate.targetMachineId !== job.targetMachineId) return false;
+  if (candidate.sourceName !== job.filename) return false;
   if (
-    bothJobFieldsPresent(task.sourcePath, job.sourcePath) &&
-    task.sourcePath !== job.sourcePath
+    bothJobFieldsPresent(candidate.sourcePath, job.sourcePath) &&
+    candidate.sourcePath !== job.sourcePath
   ) {
     return false;
   }
   if (
-    bothJobFieldsPresent(task.sourceChatId, job.sourceChatId) &&
-    task.sourceChatId !== job.sourceChatId
+    bothJobFieldsPresent(candidate.sourceChatId, job.sourceChatId) &&
+    candidate.sourceChatId !== job.sourceChatId
   ) {
     return false;
   }
-  if (!task.startedAtMs || job.createdAtMs === undefined) return false;
-  if (job.createdAtMs < task.startedAtMs - 2000) return false;
   return true;
+}
+
+function isBindableInFlightJob(job: NormalizedServerJob, scopePrefix: string): boolean {
+  return Boolean(
+    job.jobId &&
+      job.direction === 'send' &&
+      job.status === 'active' &&
+      !claimedServerJobIds.has(job.jobId) &&
+      !isSeenHistorical(job.jobId, scopePrefix)
+  );
+}
+
+function normalizeJobEntries(jobsList: readonly any[]): NormalizedJobEntry[] {
+  const entries: NormalizedJobEntry[] = [];
+  for (const raw of jobsList) {
+    const normalized = normalizeServerJobPatch(raw);
+    if (normalized.jobId) entries.push({ raw, normalized });
+  }
+  return entries;
+}
+
+function recordHistoricalServerJobs(
+  entries: readonly NormalizedJobEntry[],
+  scopePrefix: string
+): void {
+  const candidates = localUnboundCandidates(scopePrefix);
+  for (const entry of entries) {
+    const jobId = entry.normalized.jobId!;
+    if (claimedServerJobIds.has(jobId)) continue;
+    if (entry.normalized.status !== 'active') {
+      markSeenHistorical(jobId, scopePrefix);
+      continue;
+    }
+    if (!isBindableInFlightJob(entry.normalized, scopePrefix)) continue;
+    const hasCandidate = candidates.some((candidate) =>
+      candidateMatchesServerJob(candidate, entry.normalized, scopePrefix)
+    );
+    if (!hasCandidate) markSeenHistorical(jobId, scopePrefix);
+  }
+}
+
+function bindPendingCancelJob(
+  taskId: string,
+  rawJob: any,
+  scopePrefix: string
+): TransferStatus | undefined {
+  const entry = pendingCancelTasks.get(taskId);
+  const normalized = normalizeServerJobPatch(rawJob);
+  const jobId = normalized.jobId;
+  if (!entry || !jobId) return undefined;
+  removePendingCancel(taskId);
+  claimedServerJobIds.add(jobId);
+  const existing = tasks.find((t) => t.id === taskId);
+  if (!existing) {
+    void cancelPeerJob(jobId, scopePrefix).catch((err: any) => {
+      notice(`取消传输失败：${err?.message || '请稍后重试'}`);
+    });
+    publish([...tasks]);
+    return undefined;
+  }
+  updateTransfer(taskId, {
+    status: 'active',
+    serverJobId: jobId,
+    cancelRequested: true,
+    cancelling: true,
+    serverCancelDispatched: false,
+    error: undefined,
+    message: '正在取消…'
+  });
+  return applyServerJobToTask(taskId, rawJob);
 }
 
 function findMatchingServerJobForTask(
@@ -1207,17 +1369,25 @@ function findMatchingServerJobForTask(
   | { readonly kind: 'none' }
   | { readonly kind: 'ambiguous' } {
   const scopePrefix = normalizePrefix(task.scopePrefix);
-  const matches: any[] = [];
-  for (const job of jobsList) {
-    const normalized = normalizeServerJobPatch(job);
-    if (!normalized.jobId) continue;
-    if (taskCanClaimServerJob(task, normalized, scopePrefix)) {
-      matches.push({ job, normalized });
-    }
+  const entries = normalizeJobEntries(jobsList);
+  recordHistoricalServerJobs(entries, scopePrefix);
+  const candidate = candidateFromTask(task);
+  const matchingForTask = entries.filter(
+    (entry) =>
+      isBindableInFlightJob(entry.normalized, scopePrefix) &&
+      candidateMatchesServerJob(candidate, entry.normalized, scopePrefix)
+  );
+  if (matchingForTask.length === 0) return { kind: 'none' };
+  if (matchingForTask.length > 1) return { kind: 'ambiguous' };
+  const match = matchingForTask[0]!;
+  const candidates = localUnboundCandidates(scopePrefix);
+  const matchingCandidates = candidates.filter((local) =>
+    candidateMatchesServerJob(local, match.normalized, scopePrefix)
+  );
+  if (matchingCandidates.length !== 1 || matchingCandidates[0]!.taskId !== task.id) {
+    return { kind: 'ambiguous' };
   }
-  if (matches.length === 0) return { kind: 'none' };
-  if (matches.length === 1) return { kind: 'found', job: matches[0]!.job };
-  return { kind: 'ambiguous' };
+  return { kind: 'found', job: match.raw };
 }
 
 export function applyServerJobToTask(taskId: string, job: any): TransferStatus | undefined {
@@ -1269,21 +1439,78 @@ export function applyServerJobToTask(taskId: string, job: any): TransferStatus |
   return status;
 }
 
+export function reconcileServerJobs(
+  jobsList: readonly any[],
+  prefix?: string
+): TransferStatus | undefined {
+  if (!Array.isArray(jobsList) || jobsList.length === 0) return undefined;
+  const scopePrefix = normalizePrefix(prefix ?? apiUrl(''));
+  const entries = normalizeJobEntries(jobsList);
+  if (entries.length === 0) return undefined;
+  let lastStatus: TransferStatus | undefined;
+  const boundJobIds = new Set<string>();
+  for (const entry of entries) {
+    const jobId = entry.normalized.jobId!;
+    const bound = tasks.find(
+      (task) => task.serverJobId === jobId && normalizePrefix(task.scopePrefix) === scopePrefix
+    );
+    if (!bound) continue;
+    boundJobIds.add(jobId);
+    if (isTerminalStatus(entry.normalized.status)) {
+      markSeenHistorical(jobId, scopePrefix);
+    }
+    const status = applyServerJobToTask(bound.id, entry.raw);
+    if (status) lastStatus = status;
+  }
+  const candidates = localUnboundCandidates(scopePrefix);
+  const bindableEntries: NormalizedJobEntry[] = [];
+  for (const entry of entries) {
+    const jobId = entry.normalized.jobId!;
+    if (boundJobIds.has(jobId)) continue;
+    if (claimedServerJobIds.has(jobId)) continue;
+    if (entry.normalized.status !== 'active') {
+      markSeenHistorical(jobId, scopePrefix);
+      continue;
+    }
+    if (!isBindableInFlightJob(entry.normalized, scopePrefix)) continue;
+    const hasCandidate = candidates.some((candidate) =>
+      candidateMatchesServerJob(candidate, entry.normalized, scopePrefix)
+    );
+    if (!hasCandidate) {
+      markSeenHistorical(jobId, scopePrefix);
+      continue;
+    }
+    bindableEntries.push(entry);
+  }
+  if (bindableEntries.length === 0) return lastStatus;
+  const jobsByCandidate = new Map<string, NormalizedJobEntry[]>();
+  for (const candidate of candidates) {
+    const matchingJobs = bindableEntries.filter((entry) =>
+      candidateMatchesServerJob(candidate, entry.normalized, scopePrefix)
+    );
+    if (matchingJobs.length > 0) jobsByCandidate.set(candidate.taskId, matchingJobs);
+  }
+  for (const entry of bindableEntries) {
+    const jobId = entry.normalized.jobId!;
+    if (claimedServerJobIds.has(jobId) || isSeenHistorical(jobId, scopePrefix)) continue;
+    const matchingCandidates = candidates.filter((candidate) =>
+      candidateMatchesServerJob(candidate, entry.normalized, scopePrefix)
+    );
+    if (matchingCandidates.length !== 1) continue;
+    const candidate = matchingCandidates[0]!;
+    const candidateJobs = jobsByCandidate.get(candidate.taskId) ?? [];
+    if (candidateJobs.length !== 1) continue;
+    const status = candidate.pendingCancel
+      ? bindPendingCancelJob(candidate.taskId, entry.raw, scopePrefix)
+      : applyServerJobToTask(candidate.taskId, entry.raw);
+    if (status) lastStatus = status;
+  }
+  return lastStatus;
+}
+
 export function applyServerJobUpdate(job: any, prefix?: string): TransferStatus | undefined {
   if (!job || typeof job !== 'object') return undefined;
-  const normalized = normalizeServerJobPatch(job);
-  const jobId = normalized.jobId;
-  if (!jobId) return undefined;
-  const scopePrefix = normalizePrefix(prefix ?? apiUrl(''));
-  const bound = tasks.find(
-    (t) => t.serverJobId === jobId && normalizePrefix(t.scopePrefix) === scopePrefix
-  );
-  if (bound) return applyServerJobToTask(bound.id, job);
-  if (claimedServerJobIds.has(jobId)) return undefined;
-  if (normalized.direction !== 'send') return undefined;
-  const candidates = tasks.filter((t) => taskCanClaimServerJob(t, normalized, scopePrefix));
-  if (candidates.length !== 1) return undefined;
-  return applyServerJobToTask(candidates[0]!.id, job);
+  return reconcileServerJobs([job], prefix);
 }
 
 /* -------------------------------------------------------------------------- */
@@ -1778,6 +2005,7 @@ export function activeServerTransferPrefixes(tasksList: readonly TransferTask[])
       prefixes.add(normalizePrefix(task.scopePrefix ?? apiUrl('')));
     }
   }
+  for (const scopePrefix of pendingCancelPrefixes()) prefixes.add(scopePrefix);
   return [...prefixes].sort();
 }
 

@@ -475,6 +475,11 @@ export function WorkspaceShareModal({
             currentAfterAwait.status === 'error' ||
             currentAfterAwait.status === 'cancelled'
           ) {
+            // Task may already be terminal from an earlier SSE event; still finish the modal.
+            if (aliveRef.current && !handedOffRef.current) {
+              setBusy(false);
+              close();
+            }
             return;
           }
           const job = result.job;

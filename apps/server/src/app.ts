@@ -67,6 +67,11 @@ import {
 } from './federation/index.js';
 import { WorkspaceRootRegistry } from './workspace-root-registry.js';
 import type { SystemPathPicker } from './system-path-picker.js';
+import {
+  PeerTransferService,
+  registerPeerTransferRoutes,
+  type SshRunner
+} from './peer-transfer/index.js';
 import { catalogErrorStatus, registerCatalogRoutes, sendCatalogError } from './routes/catalog.js';
 import { registerAgentBuilderRoutes } from './routes/agent-builder.js';
 import { registerRuntimeRoutes, runtimeErrorStatus } from './routes/runtimes.js';
@@ -208,6 +213,10 @@ export interface CreateSideraAppOptions {
   readonly federationTransportAdapters?: readonly PeerTransportPort[];
   /** Optional hook receiving forwarded WebRTC/peer signaling frames. */
   readonly federationOnSignal?: (frame: Extract<FederationFrame, { type: 'signal' }>) => void;
+  /** Optional test seam for one-click SSH peer pairing. */
+  readonly peerTransferSshRunner?: SshRunner;
+  /** Optional upload chunk idle watchdog override (defaults to 15_000ms). */
+  readonly peerTransferUploadIdleTimeoutMs?: number;
 }
 
 export interface HealthModuleState {
@@ -1203,6 +1212,22 @@ export async function createSideraApp(
     const activeFederation = federation;
     activeFederation.registerUpgradeListener();
     registerFederationRoutes(app, activeFederation);
+    const peerTransferService = new PeerTransferService({
+      app,
+      dataDir: options.dataDir,
+      chat: openedModules.chat,
+      workspaceRoots,
+      remoteAccess: activeRemoteAccess,
+      federation: activeFederation,
+      allowLoopbackPeers: options.federationAllowLoopbackPeers === true,
+      ...(options.peerTransferSshRunner === undefined
+        ? {}
+        : { sshRunner: options.peerTransferSshRunner }),
+      ...(options.peerTransferUploadIdleTimeoutMs === undefined
+        ? {}
+        : { uploadIdleTimeoutMs: options.peerTransferUploadIdleTimeoutMs })
+    });
+    registerPeerTransferRoutes(app, peerTransferService);
     app.addHook('onListen', async () => {
       const addresses = (app?.addresses() ?? []).filter(
         (entry): entry is Exclude<typeof entry, string> => typeof entry !== 'string'

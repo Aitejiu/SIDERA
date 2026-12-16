@@ -2152,7 +2152,7 @@ describe('I2 R2 regression — share modal non-blocking, legacy honesty, SSE & c
     expect(MockEventSource.instances.length).toBeGreaterThanOrEqual(1);
   });
 
-  it('aborts the in-flight send before jobId on cancel, reconciles twice before cancelling, and never overwrites cancelled with late completion', async () => {
+  it('aborts the in-flight send before jobId on cancel, lands honest unconfirmed warning after two empty GETs, and never lets late completion claim the task', async () => {
     let capturedSignal: AbortSignal | undefined;
     let jobsGets = 0;
     const calls = stubFetch((url, method, _body, init) => {
@@ -2202,10 +2202,16 @@ describe('I2 R2 regression — share modal non-blocking, legacy honesty, SSE & c
     });
     await flush(6);
     expect(jobsGets).toBe(2);
-    expect(getTransferTask(task.id)?.status).toBe('cancelled');
+    const warned = getTransferTask(task.id)!;
+    expect(warned.status).toBe('error');
+    expect(warned.error).toBe('取消请求已发出，但未能确认服务端任务状态，请检查目标机器。');
+    expect(warned.status).not.toBe('cancelled');
     expect(
       calls.filter((call) => call.url === '/api/peer-transfer/jobs' && call.method === 'GET')
     ).toHaveLength(2);
+    expect(
+      notices.some((note) => note.includes('取消请求已发出，但未能确认服务端任务状态'))
+    ).toBe(true);
     act(() => {
       applyServerJobUpdate({
         jobId: 'late-job',
@@ -2221,7 +2227,8 @@ describe('I2 R2 regression — share modal non-blocking, legacy honesty, SSE & c
         routeUsed: 'overlay_p2p'
       });
     });
-    expect(getTransferTask(task.id)?.status).toBe('cancelled');
+    expect(getTransferTask(task.id)?.status).toBe('error');
+    expect(getTransferTask(task.id)?.error).toBe(warned.error);
     expect(notices.some((note) => note.includes('发送失败'))).toBe(false);
   });
 
@@ -3235,9 +3242,11 @@ describe('I2 R3 regression — config retry, upload handoff, cancel reconcile & 
                 sourceChatId: 'c1',
                 sourcePath: 'report.pdf',
                 createdAt: recent,
-                status: 'completed',
+                status: 'running',
                 sizeBytes: 100,
-                transferredBytes: 100
+                transferredBytes: 40,
+                bytesPerSecond: 1024,
+                routeUsed: 'lan_p2p'
               }
             ]
           }
@@ -3257,9 +3266,11 @@ describe('I2 R3 regression — config retry, upload handoff, cancel reconcile & 
                 sourceChatId: 'c1',
                 sourcePath: 'report.pdf',
                 createdAt: recent,
-                status: 'completed',
+                status: 'running',
                 sizeBytes: 200,
-                transferredBytes: 200
+                transferredBytes: 80,
+                bytesPerSecond: 1024,
+                routeUsed: 'overlay_p2p'
               }
             ]
           }
@@ -3356,11 +3367,480 @@ describe('I2 R3 regression — config retry, upload handoff, cancel reconcile & 
     expect(apiJobs).toBe(1);
     expect(remoteJobs).toBe(1);
     expect(getTransferTask(idA)?.serverJobId).toBe('job-a');
-    expect(getTransferTask(idA)?.status).toBe('done');
+    expect(getTransferTask(idA)?.status).toBe('active');
+    expect(getTransferTask(idA)?.percent).toBe(40);
     expect(getTransferTask(idB)?.serverJobId).toBe('job-b');
-    expect(getTransferTask(idB)?.status).toBe('done');
+    expect(getTransferTask(idB)?.status).toBe('active');
+    expect(getTransferTask(idB)?.percent).toBe(40);
     expect(getTransferTask(idC)?.serverJobId).toBe('job-c');
     expect(getTransferTask(idC)?.status).toBe('active');
+  });
+
+  it('CR05: cancelling preflight B never binds or cancels running A when same-source same-path A and B are ambiguous', async () => {
+    const recent = new Date().toISOString();
+    let jobsGets = 0;
+    const calls = stubFetch((url, method) => {
+      if (url === '/api/peer-transfer/jobs' && method === 'GET') {
+        jobsGets += 1;
+        return jsonResponse({
+          ok: true,
+          data: {
+            jobs: [
+              {
+                jobId: 'job-A',
+                direction: 'send',
+                targetMachineId: 'mch_x',
+                filename: 'report.pdf',
+                sourceChatId: 'c1',
+                sourcePath: 'report.pdf',
+                createdAt: recent,
+                status: 'running',
+                sizeBytes: 100,
+                transferredBytes: 40,
+                bytesPerSecond: 1024,
+                routeUsed: 'lan_p2p'
+              }
+            ]
+          }
+        });
+      }
+      return undefined;
+    });
+    renderNode(<TransferDock />);
+    let idA = '';
+    let idB = '';
+    act(() => {
+      idA = beginTransfer({
+        id: 'task-cr05-A',
+        kind: 'send',
+        name: 'report.pdf',
+        sourceName: 'report.pdf',
+        direction: 'send',
+        targetMachineId: 'mch_x',
+        targetLabel: '目标',
+        scopePrefix: '/api/',
+        sourceChatId: 'c1',
+        sourcePath: 'report.pdf',
+        startedAtMs: Date.now(),
+        streamingStarted: true,
+        channel: 'auto'
+      });
+      idB = beginTransfer({
+        id: 'task-cr05-B',
+        kind: 'send',
+        name: 'report.pdf',
+        sourceName: 'report.pdf',
+        direction: 'send',
+        targetMachineId: 'mch_x',
+        targetLabel: '目标',
+        scopePrefix: '/api/',
+        sourceChatId: 'c1',
+        sourcePath: 'report.pdf',
+        startedAtMs: Date.now(),
+        streamingStarted: true,
+        channel: 'auto'
+      });
+    });
+    act(() => {
+      cancelTransfer(idB);
+    });
+    expect(getTransferTask(idB)?.status).toBe('active');
+    expect(getTransferTask(idB)?.cancelling).toBe(true);
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 200));
+    });
+    await flush(8);
+    expect(jobsGets).toBe(2);
+    expect(calls.some((call) => call.url.includes('/jobs/job-A/cancel'))).toBe(false);
+    expect(getTransferTask(idA)?.status).toBe('active');
+    expect(getTransferTask(idA)?.serverJobId).toBeUndefined();
+    expect(getTransferTask(idA)?.cancelling).not.toBe(true);
+    const taskB = getTransferTask(idB)!;
+    expect(taskB.status).toBe('error');
+    expect(taskB.error).toBe('取消请求已发出，但未能确认服务端任务状态，请检查目标机器。');
+    expect(taskB.serverJobId).toBeUndefined();
+  });
+
+  it('CR05: a just-finished same-name completed record 1s earlier never claims a new preflight task on first hidden->visible reconcile', async () => {
+    const now = Date.now();
+    const oneSecondAgo = new Date(now - 1000).toISOString();
+    let jobsGets = 0;
+    stubFetch((url, method) => {
+      if (url === '/api/peer-transfer/jobs' && method === 'GET') {
+        jobsGets += 1;
+        return jsonResponse({
+          ok: true,
+          data: {
+            jobs: [
+              {
+                jobId: 'job-old-1s',
+                direction: 'send',
+                targetMachineId: 'mch_x',
+                filename: 'report.pdf',
+                sourceChatId: 'c1',
+                sourcePath: 'report.pdf',
+                createdAt: oneSecondAgo,
+                status: 'completed',
+                sizeBytes: 100,
+                transferredBytes: 100
+              }
+            ]
+          }
+        });
+      }
+      return undefined;
+    });
+    renderNode(<TransferDock />);
+    let taskId = '';
+    act(() => {
+      taskId = beginTransfer({
+        id: 'task-new-preflight',
+        kind: 'send',
+        name: 'report.pdf',
+        sourceName: 'report.pdf',
+        direction: 'send',
+        targetMachineId: 'mch_x',
+        targetLabel: '目标',
+        scopePrefix: '/api/',
+        sourceChatId: 'c1',
+        sourcePath: 'report.pdf',
+        startedAtMs: now,
+        streamingStarted: true,
+        channel: 'auto'
+      });
+    });
+    visibilityValue = 'hidden';
+    act(() => {
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    visibilityValue = 'visible';
+    act(() => {
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    await flush(20);
+    expect(jobsGets).toBe(1);
+    expect(getTransferTask(taskId)?.status).toBe('active');
+    expect(getTransferTask(taskId)?.serverJobId).toBeUndefined();
+    expect(getTransferTask(taskId)?.percent).toBe(0);
+    expect(container.querySelector('.transferDock')?.textContent).not.toContain('已完成');
+    const liveSource = MockEventSource.instances.find(
+      (source) => !source.closed && source.url === '/api/peer-transfer/events'
+    )!;
+    expect(liveSource).toBeTruthy();
+    act(() => {
+      liveSource.emit('job.updated', {
+        jobId: 'job-fresh',
+        direction: 'send',
+        targetMachineId: 'mch_x',
+        filename: 'report.pdf',
+        sourceChatId: 'c1',
+        sourcePath: 'report.pdf',
+        createdAt: new Date().toISOString(),
+        status: 'running',
+        sizeBytes: 100,
+        transferredBytes: 20,
+        routeUsed: 'overlay_p2p'
+      });
+    });
+    expect(getTransferTask(taskId)?.serverJobId).toBe('job-fresh');
+    expect(getTransferTask(taskId)?.status).toBe('active');
+  });
+
+  it('CR04: mobile clock 5s fast still binds and cancels a unique running job from GET /jobs', async () => {
+    const realBase = Date.now();
+    const serverCreatedAt = new Date(realBase).toISOString();
+    const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(realBase + 5000);
+    let jobsGets = 0;
+    const calls = stubFetch((url, method, _body, init) => {
+      if (url === '/api/peer-transfer/send' && method === 'POST') {
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => {
+            reject(new DOMException('Aborted', 'AbortError'));
+          });
+        });
+      }
+      if (url === '/api/peer-transfer/jobs' && method === 'GET') {
+        jobsGets += 1;
+        return jsonResponse({
+          ok: true,
+          data: {
+            jobs: [
+              {
+                jobId: 'job-skew',
+                direction: 'send',
+                targetMachineId: 'mch_remote',
+                filename: 'report.pdf',
+                sourceChatId: 'c1',
+                sourcePath: 'report.pdf',
+                createdAt: serverCreatedAt,
+                status: 'running',
+                sizeBytes: 100,
+                transferredBytes: 10,
+                bytesPerSecond: 1024,
+                routeUsed: 'overlay_p2p'
+              }
+            ]
+          }
+        });
+      }
+      if (url === '/api/peer-transfer/jobs/job-skew/cancel' && method === 'POST') {
+        return jsonResponse({
+          ok: true,
+          data: {
+            job: {
+              jobId: 'job-skew',
+              direction: 'send',
+              targetMachineId: 'mch_remote',
+              filename: 'report.pdf',
+              sourceChatId: 'c1',
+              sourcePath: 'report.pdf',
+              createdAt: serverCreatedAt,
+              status: 'cancelled',
+              sizeBytes: 100,
+              transferredBytes: 10,
+              bytesPerSecond: 0,
+              routeUsed: 'overlay_p2p'
+            }
+          }
+        });
+      }
+      return undefined;
+    });
+    renderNode(
+      <ctx.Provider value={makeTestApp({ federation: makeFed() })}>
+        <WorkspaceShareModal
+          sourcePath="report.pdf"
+          sourceChatId="c1"
+          directory="/repo/project"
+          close={vi.fn()}
+        />
+        <TransferDock />
+      </ctx.Provider>
+    );
+    click(buttonExact(document.querySelector('.peerShareModal')!, '发送'));
+    await flush(6);
+    const task = getTransferSnapshot().find((entry) => entry.kind === 'send')!;
+    expect(task.startedAtMs).toBe(realBase + 5000);
+    click(container.querySelector('button[aria-label="取消传输 report.pdf"]'));
+    await flush(30);
+    expect(jobsGets).toBe(1);
+    expect(
+      calls.some(
+        (call) => call.url === '/api/peer-transfer/jobs/job-skew/cancel' && call.method === 'POST'
+      )
+    ).toBe(true);
+    expect(getTransferTask(task.id)?.serverJobId).toBe('job-skew');
+    expect(getTransferTask(task.id)?.status).toBe('cancelled');
+    nowSpy.mockRestore();
+  });
+
+  it('CR04: two empty GETs land honest unconfirmed warning and a late unique SSE job still auto-cancels within TTL', async () => {
+    let jobsGets = 0;
+    let cancelPosts = 0;
+    const calls = stubFetch((url, method, _body, init) => {
+      if (url === '/api/peer-transfer/send' && method === 'POST') {
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => {
+            reject(new DOMException('Aborted', 'AbortError'));
+          });
+        });
+      }
+      if (url === '/api/peer-transfer/jobs' && method === 'GET') {
+        jobsGets += 1;
+        return jsonResponse({ ok: true, data: { jobs: [] } });
+      }
+      if (url === '/api/peer-transfer/jobs/job-late/cancel' && method === 'POST') {
+        cancelPosts += 1;
+        return jsonResponse({
+          ok: true,
+          data: {
+            job: {
+              jobId: 'job-late',
+              direction: 'send',
+              targetMachineId: 'mch_remote',
+              filename: 'report.pdf',
+              sourceChatId: 'c1',
+              sourcePath: 'report.pdf',
+              createdAt: new Date().toISOString(),
+              status: 'cancelled',
+              sizeBytes: 100,
+              transferredBytes: 0,
+              bytesPerSecond: 0,
+              routeUsed: 'overlay_p2p'
+            }
+          }
+        });
+      }
+      return undefined;
+    });
+    renderNode(
+      <ctx.Provider value={makeTestApp({ federation: makeFed() })}>
+        <WorkspaceShareModal
+          sourcePath="report.pdf"
+          sourceChatId="c1"
+          directory="/repo/project"
+          close={vi.fn()}
+        />
+        <TransferDock />
+      </ctx.Provider>
+    );
+    click(buttonExact(document.querySelector('.peerShareModal')!, '发送'));
+    await flush(6);
+    const task = getTransferSnapshot().find((entry) => entry.kind === 'send')!;
+    click(container.querySelector('button[aria-label="取消传输 report.pdf"]'));
+    expect(getTransferTask(task.id)?.status).toBe('active');
+    expect(getTransferTask(task.id)?.cancelling).toBe(true);
+    await flush(10);
+    expect(jobsGets).toBe(1);
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 200));
+    });
+    await flush(8);
+    expect(jobsGets).toBe(2);
+    const warned = getTransferTask(task.id)!;
+    expect(warned.status).toBe('error');
+    expect(warned.error).toBe('取消请求已发出，但未能确认服务端任务状态，请检查目标机器。');
+    expect(warned.status).not.toBe('cancelled');
+    expect(
+      notices.some((note) => note.includes('取消请求已发出，但未能确认服务端任务状态'))
+    ).toBe(true);
+    expect(cancelPosts).toBe(0);
+    const liveSource = MockEventSource.instances.filter(
+      (source) => !source.closed && source.url === '/api/peer-transfer/events'
+    ).at(-1)!;
+    expect(liveSource).toBeTruthy();
+    act(() => {
+      liveSource.emit('job.updated', {
+        jobId: 'job-late',
+        direction: 'send',
+        targetMachineId: 'mch_remote',
+        filename: 'report.pdf',
+        sourceChatId: 'c1',
+        sourcePath: 'report.pdf',
+        createdAt: new Date().toISOString(),
+        status: 'running',
+        sizeBytes: 100,
+        transferredBytes: 10,
+        bytesPerSecond: 1024,
+        routeUsed: 'overlay_p2p'
+      });
+    });
+    await flush(30);
+    expect(cancelPosts).toBe(1);
+    expect(
+      calls.some(
+        (call) => call.url === '/api/peer-transfer/jobs/job-late/cancel' && call.method === 'POST'
+      )
+    ).toBe(true);
+    const after = getTransferTask(task.id)!;
+    expect(after.serverJobId).toBe('job-late');
+    expect(after.status).toBe('cancelled');
+  });
+
+  it('CR09: a terminal SSE state before POST /send returns still closes the share modal once', async () => {
+    vi.useFakeTimers();
+    const createdAt = new Date().toISOString();
+    let sendSignal: AbortSignal | undefined;
+    stubFetch((url, method, _body, init) => {
+      if (url === '/api/peer-transfer/send' && method === 'POST') {
+        sendSignal = init?.signal || undefined;
+        return new Promise<Response>((resolve) => {
+          window.setTimeout(() => {
+            resolve(
+              jsonResponse(
+                {
+                  ok: true,
+                  data: {
+                    job: {
+                      jobId: 'job-quick',
+                      direction: 'send',
+                      targetMachineId: 'mch_remote',
+                      filename: 'report.pdf',
+                      sourceChatId: 'c1',
+                      sourcePath: 'report.pdf',
+                      createdAt,
+                      status: 'completed',
+                      sizeBytes: 100,
+                      transferredBytes: 100,
+                      bytesPerSecond: 0,
+                      routeUsed: 'overlay_p2p'
+                    }
+                  }
+                },
+                201
+              )
+            );
+          }, 230);
+        });
+      }
+      return undefined;
+    });
+    const close = vi.fn();
+    renderNode(
+      <ctx.Provider value={makeTestApp({ federation: makeFed() })}>
+        <WorkspaceShareModal
+          sourcePath="report.pdf"
+          sourceChatId="c1"
+          directory="/repo/project"
+          close={close}
+        />
+        <TransferDock />
+      </ctx.Provider>
+    );
+    click(buttonExact(document.querySelector('.peerShareModal')!, '发送'));
+    await flush(6);
+    expect(sendSignal).toBeDefined();
+    const task = getTransferSnapshot().find((entry) => entry.kind === 'send')!;
+    const liveSource = MockEventSource.instances.filter(
+      (source) => !source.closed && source.url === '/api/peer-transfer/events'
+    ).at(-1)!;
+    expect(liveSource).toBeTruthy();
+    act(() => {
+      liveSource.emit('job.updated', {
+        jobId: 'job-quick',
+        direction: 'send',
+        targetMachineId: 'mch_remote',
+        filename: 'report.pdf',
+        sourceChatId: 'c1',
+        sourcePath: 'report.pdf',
+        createdAt,
+        status: 'preparing',
+        sizeBytes: 100,
+        transferredBytes: 0,
+        bytesPerSecond: 0,
+        routeUsed: 'overlay_p2p'
+      });
+    });
+    expect(getTransferTask(task.id)?.serverJobId).toBe('job-quick');
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(210);
+    });
+    act(() => {
+      liveSource.emit('job.updated', {
+        jobId: 'job-quick',
+        direction: 'send',
+        targetMachineId: 'mch_remote',
+        filename: 'report.pdf',
+        sourceChatId: 'c1',
+        sourcePath: 'report.pdf',
+        createdAt,
+        status: 'completed',
+        sizeBytes: 100,
+        transferredBytes: 100,
+        bytesPerSecond: 0,
+        routeUsed: 'overlay_p2p'
+      });
+    });
+    expect(getTransferTask(task.id)?.status).toBe('done');
+    expect(close).not.toHaveBeenCalled();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(20);
+    });
+    await flush(10);
+    expect(close).toHaveBeenCalledTimes(1);
+    expect(getTransferTask(task.id)?.status).toBe('done');
+    expect(document.querySelector('.peerShareModal')?.textContent).not.toContain('发送中…');
+    vi.useRealTimers();
   });
 
   it('keeps mobile dock below the drawer header and modal placeholders at AA contrast in both themes', () => {

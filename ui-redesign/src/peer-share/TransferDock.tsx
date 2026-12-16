@@ -9,6 +9,7 @@ import {
   fetchServerJobs,
   formatBytes,
   formatSpeed,
+  reconcileServerJobs,
   transferEventsUrl,
   useTransferTasks,
   type TransferTask
@@ -176,7 +177,7 @@ export function TransferDock() {
     for (const prefix of activePrefixes) {
       void fetchServerJobs(prefix)
         .then((jobs) => {
-          for (const job of jobs) applyServerJobUpdate(job, prefix);
+          reconcileServerJobs(jobs, prefix);
         })
         .catch(() => undefined);
     }

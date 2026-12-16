@@ -1,7 +1,6 @@
 import {MessagesSquare,Bot,Cpu,Cable,Blocks,Orbit,Sun,Moon,Monitor,Command} from 'lucide-react'
 import {Icon,Pop,Tabs,useApp} from './core'
 import {RemoteRailButton} from './remote-access/RemoteAccess'
-import {MachineScopePill} from './federation/MachineModal'
 import {PeerRailButton} from './peer-share/PeerMachineModal'
 
 export const nav:any[]=[['chats','对话',MessagesSquare],['roles','智能体',Bot],['runtimes','运行时',Cpu],['connections','连接与凭据',Cable],['skills','技能库',Blocks]]
@@ -24,7 +23,7 @@ export function Switcher(){
 export function Shelf({children,title,action}:any){
  const app=useApp()
  return <aside className="side shelf">
- <header className="line"><strong className="grow">SIDERA</strong><MachineScopePill/>
+ <header className="line"><strong className="grow">SIDERA</strong>
  <Icon label="命令面板" i={Command} doIt={app.command}/></header>
  <div className="line shelfTitle"><b className="grow">{title}</b>{action}</div>
  {children}

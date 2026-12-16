@@ -1,3 +1,5 @@
+import { timingSafeEqual } from 'node:crypto';
+
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 
 import {
@@ -5,8 +7,69 @@ import {
   remoteOrLocalBoundaryError
 } from '../remote-access/index.js';
 import { FederationError, type FederationCoordinator } from './hub.js';
+import {
+  FEDERATION_HOP_TOKEN_HEADER,
+  sanitizeFederationAlias,
+  sanitizeFederationLabel
+} from './protocol.js';
 
 const MAX_FEDERATION_TRANSFER_BYTES = 1024 * 1024 * 1024; // 1 GiB
+
+const STATE_MUTATION_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
+const LOCAL_STATE_MUTATION_PREFIXES = [
+  '/api/roles',
+  '/api/resources',
+  '/api/runtime-configs',
+  '/api/skills',
+  '/api/agent-builder',
+  '/api/memory-connections',
+  '/api/credentials',
+  '/api/runtimes',
+  '/api/chats',
+  '/api/task-space',
+  '/api/cli'
+] as const;
+
+function normalizedPathname(rawUrl: string): string | null {
+  try {
+    return new URL(rawUrl, 'http://127.0.0.1').pathname.replace(/\/+/g, '/');
+  } catch {
+    return null;
+  }
+}
+
+function isLocalStateMutation(request: FastifyRequest): boolean {
+  if (!STATE_MUTATION_METHODS.has(request.method.toUpperCase())) return false;
+  const pathname = normalizedPathname(request.url);
+  if (pathname === null) return false;
+  if (pathname === '/api/m' || pathname.startsWith('/api/m/')) return false;
+  const matched = LOCAL_STATE_MUTATION_PREFIXES.some(
+    (prefix) => pathname === prefix || pathname.startsWith(`${prefix}/`)
+  );
+  if (!matched) return false;
+  if (
+    pathname.startsWith('/api/cli/') &&
+    (pathname.endsWith('/presence') || pathname.endsWith('/heartbeat'))
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function consumeFederatedHopToken(
+  request: FastifyRequest,
+  coordinator: FederationCoordinator
+): boolean {
+  const raw = request.headers[FEDERATION_HOP_TOKEN_HEADER];
+  delete request.headers[FEDERATION_HOP_TOKEN_HEADER];
+  const value = Array.isArray(raw) ? raw[0] ?? '' : raw ?? '';
+  if (value === '') return false;
+  const expected = coordinator.getInternalHopToken();
+  const providedBuf = Buffer.from(value, 'utf8');
+  const expectedBuf = Buffer.from(expected, 'utf8');
+  if (providedBuf.byteLength !== expectedBuf.byteLength) return false;
+  return timingSafeEqual(providedBuf, expectedBuf);
+}
 
 function setNoStore(reply: FastifyReply): void {
   reply.header('cache-control', 'no-store');
@@ -129,9 +192,21 @@ export function registerFederationRoutes(
   app: FastifyInstance,
   coordinator: FederationCoordinator
 ): void {
+  app.addHook('onResponse', async (request, reply) => {
+    if (reply.statusCode < 200 || reply.statusCode >= 400) return;
+    if (!isLocalStateMutation(request)) return;
+    coordinator.notifyLocalStateMutated();
+  });
+
   app.get('/api/federation/status', { exposeHeadRoute: false }, async (request, reply) => {
     if (!assertFederationBoundary(request, reply)) return;
     return { ok: true, data: coordinator.getStatus() };
+  });
+
+  app.get('/api/federation/panorama', { exposeHeadRoute: false }, async (request, reply) => {
+    if (!assertFederationBoundary(request, reply)) return;
+    const panorama = await coordinator.getPanorama();
+    return { ok: true, data: panorama };
   });
 
   app.post('/api/federation/enrollments', async (request, reply) => {
@@ -270,6 +345,87 @@ export function registerFederationRoutes(
     }
   });
 
+  app.patch('/api/federation/machines/:machineId', async (request, reply) => {
+    if (!assertFederationBoundary(request, reply)) return;
+    const fromFederatedHop = consumeFederatedHopToken(request, coordinator);
+    const machineId = requireNonEmptyString(
+      (request.params as { machineId?: string }).machineId,
+      'machineId',
+      reply
+    );
+    if (machineId === undefined) return;
+    const body = asPlainObject(request.body ?? {}, reply);
+    if (body === undefined) return;
+    if (!checkAllowedKeys(body, ['label', 'alias'], reply)) return;
+    if (body.label === undefined && body.alias === undefined) {
+      return reply.code(400).send({
+        error: 'invalid_request',
+        message: "Provide 'label' and/or 'alias'."
+      });
+    }
+
+    let label: string | undefined;
+    if (body.label !== undefined) {
+      if (typeof body.label !== 'string') {
+        return reply.code(400).send({
+          error: 'invalid_request',
+          message: "'label' must be a string of 1..64 characters."
+        });
+      }
+      const collapsed = body.label
+        .replace(/[\u0000-\u001f\u007f]+/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+      const sanitized = sanitizeFederationLabel(body.label);
+      if (collapsed === '' || collapsed.length > 64 || sanitized === null) {
+        return reply.code(400).send({
+          error: 'invalid_request',
+          message: "'label' must be a string of 1..64 characters."
+        });
+      }
+      label = sanitized;
+    }
+
+    let alias: string | null | undefined;
+    if (body.alias !== undefined) {
+      if (body.alias !== null && typeof body.alias !== 'string') {
+        return reply.code(400).send({
+          error: 'invalid_request',
+          message: "'alias' must be a string or null."
+        });
+      }
+      if (body.alias === null) {
+        alias = null;
+      } else {
+        const collapsed = body.alias
+          .replace(/[\u0000-\u001f\u007f]+/g, ' ')
+          .replace(/\s+/g, ' ')
+          .trim();
+        if (collapsed.length > 16) {
+          return reply.code(400).send({
+            error: 'invalid_request',
+            message: "'alias' must be at most 16 characters."
+          });
+        }
+        alias = collapsed === '' ? null : sanitizeFederationAlias(body.alias);
+      }
+    }
+
+    try {
+      const machine = await coordinator.updateMachineIdentity(
+        machineId,
+        {
+          ...(label === undefined ? {} : { label }),
+          ...(alias === undefined ? {} : { alias })
+        },
+        { allowUpstreamForward: !fromFederatedHop }
+      );
+      return { ok: true, data: { machine } };
+    } catch (error) {
+      return sendFederationError(reply, error);
+    }
+  });
+
   app.patch('/api/federation/traffic-limits', async (request, reply) => {
     if (!assertFederationBoundary(request, reply)) return;
     const body = asPlainObject(request.body, reply);
@@ -326,6 +482,7 @@ export function registerFederationRoutes(
 
   app.post('/api/federation/outbox', async (request, reply) => {
     if (!assertFederationBoundary(request, reply)) return;
+    const fromFederatedHop = consumeFederatedHopToken(request, coordinator);
     const body = asPlainObject(request.body, reply);
     if (body === undefined) return;
 
@@ -344,12 +501,15 @@ export function registerFederationRoutes(
         });
       }
       try {
-        const item = coordinator.enqueueOutbox({
-          machineId,
-          kind: 'chat_message',
-          chatId,
-          text: body.text
-        });
+        const item = await coordinator.enqueueOutbox(
+          {
+            machineId,
+            kind: 'chat_message',
+            chatId,
+            text: body.text
+          },
+          { allowUpstreamForward: !fromFederatedHop }
+        );
         reply.code(201);
         return { ok: true, data: { item } };
       } catch (error) {
@@ -375,13 +535,16 @@ export function registerFederationRoutes(
       if (!summary.ok) return;
 
       try {
-        const item = coordinator.enqueueOutbox({
-          machineId,
-          kind: 'demand_create',
-          projectKey,
-          title,
-          summary: summary.value ?? ''
-        });
+        const item = await coordinator.enqueueOutbox(
+          {
+            machineId,
+            kind: 'demand_create',
+            projectKey,
+            title,
+            summary: summary.value ?? ''
+          },
+          { allowUpstreamForward: !fromFederatedHop }
+        );
         reply.code(201);
         return { ok: true, data: { item } };
       } catch (error) {
@@ -397,25 +560,35 @@ export function registerFederationRoutes(
 
   app.get('/api/federation/outbox', { exposeHeadRoute: false }, async (request, reply) => {
     if (!assertFederationBoundary(request, reply)) return;
+    const fromFederatedHop = consumeFederatedHopToken(request, coordinator);
     const query = (request.query ?? {}) as Record<string, unknown>;
     if (!checkAllowedKeys(query, ['machineId'], reply, 'Query')) return;
     const machineId = optionalString(query.machineId, 'machineId', reply);
     if (!machineId.ok) return;
 
-    return {
-      ok: true,
-      data: {
-        items: coordinator.listOutbox(
-          machineId.value !== undefined && machineId.value.trim() !== ''
-            ? machineId.value.trim()
-            : undefined
-        )
-      }
-    };
+    try {
+      return {
+        ok: true,
+        data: {
+          items: await coordinator.listOutbox(
+            machineId.value !== undefined && machineId.value.trim() !== ''
+              ? machineId.value.trim()
+              : undefined,
+            { allowUpstreamForward: !fromFederatedHop }
+          )
+        }
+      };
+    } catch (error) {
+      return sendFederationError(reply, error);
+    }
   });
 
-  app.post('/api/federation/catalog-sync', async (request, reply) => {
+  const handleCatalogSync = async (
+    request: FastifyRequest,
+    reply: FastifyReply
+  ): Promise<unknown> => {
     if (!assertFederationBoundary(request, reply)) return;
+    const fromFederatedHop = consumeFederatedHopToken(request, coordinator);
     const body = asPlainObject(request.body, reply);
     if (body === undefined) return;
     if (!checkAllowedKeys(body, ['fromMachineId', 'toMachineId', 'skillIds', 'roleIds'], reply)) {
@@ -436,7 +609,113 @@ export function registerFederationRoutes(
         fromMachineId,
         toMachineId,
         ...(skillIds.value === undefined ? {} : { skillIds: skillIds.value }),
-        ...(roleIds.value === undefined ? {} : { roleIds: roleIds.value })
+        ...(roleIds.value === undefined ? {} : { roleIds: roleIds.value }),
+        allowUpstreamForward: !fromFederatedHop
+      });
+      return { ok: true, data: result };
+    } catch (error) {
+      return sendFederationError(reply, error);
+    }
+  };
+
+  app.post('/api/federation/catalog-sync', handleCatalogSync);
+  app.post('/api/federation/catalog/sync', handleCatalogSync);
+
+  app.post('/api/federation/catalog/distribute', async (request, reply) => {
+    if (!assertFederationBoundary(request, reply)) return;
+    const fromFederatedHop = consumeFederatedHopToken(request, coordinator);
+    const body = asPlainObject(request.body, reply);
+    if (body === undefined) return;
+    if (
+      !checkAllowedKeys(
+        body,
+        [
+          'fromMachineId',
+          'toMachineIds',
+          'kind',
+          'sourceId',
+          'expectedFingerprint',
+          'mode',
+          'includeBoundSkills'
+        ],
+        reply
+      )
+    ) {
+      return;
+    }
+
+    const fromMachineId = requireNonEmptyString(body.fromMachineId, 'fromMachineId', reply);
+    if (fromMachineId === undefined) return;
+    if (!Array.isArray(body.toMachineIds)) {
+      return reply.code(400).send({
+        error: 'invalid_request',
+        message: "'toMachineIds' must be an array of 1..50 unique machine IDs."
+      });
+    }
+    if (body.toMachineIds.length < 1 || body.toMachineIds.length > 50) {
+      return reply.code(400).send({
+        error: 'invalid_request',
+        message: "'toMachineIds' must be an array of 1..50 unique machine IDs."
+      });
+    }
+    const toMachineIds: string[] = [];
+    for (const raw of body.toMachineIds as unknown[]) {
+      if (typeof raw !== 'string' || raw.trim() === '') {
+        return reply.code(400).send({
+          error: 'invalid_request',
+          message: "'toMachineIds' entries must be non-empty strings."
+        });
+      }
+      toMachineIds.push(raw.trim());
+    }
+    if (body.kind !== 'role' && body.kind !== 'skill') {
+      return reply.code(400).send({
+        error: 'invalid_request',
+        message: "'kind' must be 'role' or 'skill'."
+      });
+    }
+    const sourceId = requireNonEmptyString(body.sourceId, 'sourceId', reply);
+    if (sourceId === undefined) return;
+    let expectedFingerprint: string | undefined;
+    if (body.expectedFingerprint !== undefined) {
+      if (
+        typeof body.expectedFingerprint !== 'string' ||
+        body.expectedFingerprint.trim() === ''
+      ) {
+        return reply.code(400).send({
+          error: 'invalid_request',
+          message: "'expectedFingerprint' must be a non-empty string."
+        });
+      }
+      expectedFingerprint = body.expectedFingerprint.trim();
+    }
+    if (body.mode !== 'create_only' && body.mode !== 'overwrite_confirmed') {
+      return reply.code(400).send({
+        error: 'invalid_request',
+        message: "'mode' must be 'create_only' or 'overwrite_confirmed'."
+      });
+    }
+    let includeBoundSkills: boolean | undefined;
+    if (body.includeBoundSkills !== undefined) {
+      if (typeof body.includeBoundSkills !== 'boolean') {
+        return reply.code(400).send({
+          error: 'invalid_request',
+          message: "'includeBoundSkills' must be a boolean."
+        });
+      }
+      includeBoundSkills = body.includeBoundSkills;
+    }
+
+    try {
+      const result = await coordinator.distributeCatalog({
+        fromMachineId,
+        toMachineIds,
+        kind: body.kind,
+        sourceId,
+        ...(expectedFingerprint === undefined ? {} : { expectedFingerprint }),
+        mode: body.mode,
+        ...(includeBoundSkills === undefined ? {} : { includeBoundSkills }),
+        allowUpstreamForward: !fromFederatedHop
       });
       return { ok: true, data: result };
     } catch (error) {
@@ -481,6 +760,7 @@ export function registerFederationRoutes(
     { bodyLimit: MAX_FEDERATION_TRANSFER_BYTES },
     async (request, reply) => {
       if (!assertFederationBoundary(request, reply)) return;
+      const fromFederatedHop = consumeFederatedHopToken(request, coordinator);
       const contentType = headerSingle(request.headers['content-type'])
         .toLowerCase()
         .split(';', 1)[0]!
@@ -587,7 +867,8 @@ export function registerFederationRoutes(
             ? { sourceChatId: sourceChatId.value.trim() }
             : {}),
           sourcePath,
-          confirmRelay
+          confirmRelay,
+          allowUpstreamForward: !fromFederatedHop
         });
         reply.code(201);
         return { ok: true, data: { transfer } };

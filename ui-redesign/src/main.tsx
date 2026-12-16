@@ -15,7 +15,7 @@ import './remote-access/remote.css';
 import './federation/federation.css';
 import {nav,Switcher} from './Navigation'
 import {RemotePairingGate,registerServiceWorker,useNeedsMeNotifications,useRemoteAccess,useResumeRefresh} from './remote-access/RemoteAccess'
-import {useFederation} from './federation/FederationContext'
+import {useFederation,type OpenScopedTargetExtra} from './federation/FederationContext'
 import {OfflineSnapshotBanner} from './federation/MachineModal'
 import {PeerMachineModal} from './peer-share/PeerMachineModal'
 import {TransferDock} from './peer-share/TransferDock'
@@ -152,16 +152,27 @@ export function App() {
     onUnauthenticated: () => { pop(null); invalidateScopes(); },
     onOpenProject: openProjectFromNotice
   });
+  const navigateScopedTarget = (nextPath: string, extra?: OpenScopedTargetExtra) => {
+    pop(null);
+    mob(false);
+    const clean = String(nextPath || 'chats').replace(/^\/+/, '');
+    openProject(extra?.projectKey || '');
+    seedSet(extra?.seed || {});
+    if (location.pathname !== '/' + clean) history.pushState({}, '', '/' + clean);
+    route(clean);
+  };
   const federation = useFederation({
     authenticated: remote.authenticated,
     pop,
+    fallbackDb: db,
+    onNavigate: navigateScopedTarget,
     onScopeChange: () => {
+      // 解耦范围筛选与实例作用域：切换当前查看/编辑实例归属机时保留当前 section 与列表筛选，
+      // 绝不强制重置路由回 /chats，仅清理当前机器作用域下的旧数据与已打开浮层。
       invalidateScopes();
       openProject('');
       pop(null);
       mob(false);
-      if (location.pathname !== '/chats') history.pushState({}, '', '/chats');
-      route('chats');
     },
     renderModal: (initialTab) => <PeerMachineModal initialTab={initialTab} />
   });
@@ -216,9 +227,11 @@ export function App() {
     function onEvent(message:MessageEvent){
       const e=JSON.parse(message.data)
       if(e.type==='task_space.updated'){
+        federation.schedulePanoramaRefresh()
         clearTimeout(taskTimer);taskTimer=window.setTimeout(()=>{invalidate();bumpTask(s=>({n:s.n+1,project:typeof e.projectKey==='string'?e.projectKey:undefined}))},90)
         return
       }
+      if(e.type==='catalog.changed'||e.type==='chats.changed')federation.schedulePanoramaRefresh()
       if(e.type==='ui.open_chat'&&e.focus===true)go('chats/'+e.chatId)
       if(e.type==='chat.unread'&&e.chatId!==active.current)
         setUnread(xs=>xs.includes(e.chatId)?xs:[...xs,e.chatId])
