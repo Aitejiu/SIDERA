@@ -56,6 +56,9 @@ export const REMOTE_ALLOWED_CLI_ROUTES: ReadonlySet<string> = new Set([
 const MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 const CHAT_ATTACHMENT_PATH = /^\/api\/chats\/[0-9a-f-]{36}\/attachments$/i;
 const FEDERATED_CHAT_ATTACHMENT_PATH = /^\/api\/m\/[^/]+\/chats\/[0-9a-f-]{36}\/attachments$/i;
+const WORKSPACE_UPLOAD_PATH = /^\/api\/chats\/[^/]+\/workspace-uploads$/i;
+const FEDERATED_WORKSPACE_UPLOAD_PATH = /^\/api\/m\/[^/]+\/chats\/[^/]+\/workspace-uploads$/i;
+const FEDERATED_RELAY_STREAM_PATH = /^\/api\/m\/[^/]+\/peer-transfer\/relay-stream$/i;
 const FEDERATED_INTERNAL_PAIR_DEVICE_ID = '__federated_paired_device__';
 
 export const REMOTE_AUTH_REQUIRED_ERROR = {
@@ -491,6 +494,11 @@ export function detectAccessAddresses(
 const requestContextMap = new WeakMap<FastifyRequest, RequestAccessContext>();
 const requestManagerMap = new WeakMap<FastifyRequest, RemoteAccessManager>();
 const federatedAuthorizedRequests = new WeakSet<FastifyRequest>();
+const federatedForwardedRequests = new WeakSet<FastifyRequest>();
+
+export function isFederatedInternalForwardRequest(request: FastifyRequest): boolean {
+  return federatedForwardedRequests.has(request);
+}
 
 function timingSafeStringEqual(left: string, right: string): boolean {
   const a = Buffer.from(left, 'utf8');
@@ -676,16 +684,21 @@ export class RemoteAccessManager {
     const rawHost = request.headers.host;
     const hasHost = typeof rawHost === 'string' && rawHost.trim() !== '';
 
+    const hasValidFederatedSecret =
+      rawFedSecret !== undefined &&
+      timingSafeStringEqual(rawFedSecret, this.#federatedInternalSecret);
     const isTrustedFederatedPairedDevice =
       !this.#closed &&
       !isProxied &&
       hasHost &&
-      rawFedSecret !== undefined &&
-      timingSafeStringEqual(rawFedSecret, this.#federatedInternalSecret) &&
+      hasValidFederatedSecret &&
       rawFedAuthMode === 'paired_device' &&
       isLoopbackPeer(request.raw.socket.remoteAddress) &&
       isLoopbackPeer(request.ip) &&
       isLoopbackHost(request.hostname);
+    if (hasValidFederatedSecret) {
+      federatedForwardedRequests.add(request);
+    }
 
     let ctx: RequestAccessContext;
     if (isTrustedFederatedPairedDevice) {
@@ -1071,7 +1084,17 @@ function enforceJsonContentType(
         FEDERATED_CHAT_ATTACHMENT_PATH.test(pathname) ||
         pathname === '/api/federation/transfers')) ||
       (method === 'PUT' && pathname === '/api/federation/p2p-receive'));
-  if (!octetUpload && !contentType.includes('application/json')) {
+  const streamUpload =
+    contentType === 'application/x-sidera-stream' &&
+    ((method === 'POST' &&
+      (WORKSPACE_UPLOAD_PATH.test(pathname) ||
+        FEDERATED_WORKSPACE_UPLOAD_PATH.test(pathname) ||
+        pathname === '/api/peer-transfer/upload-to-machine')) ||
+      (method === 'PUT' &&
+        (pathname === '/api/peer-transfer/p2p-stream' ||
+          pathname === '/api/peer-transfer/relay-stream' ||
+          FEDERATED_RELAY_STREAM_PATH.test(pathname))));
+  if (!octetUpload && !streamUpload && !contentType.includes('application/json')) {
     return reply.code(415).send({
       error: 'json_required',
       message: 'Writes must use application/json.'
@@ -1120,6 +1143,14 @@ export function registerRequestAccessGuard(
       return;
     }
     if (method === 'PUT' && normPath === '/api/federation/p2p-receive') {
+      return;
+    }
+    if (method === 'PUT' && normPath === '/api/peer-transfer/p2p-stream') {
+      if (request.headers.origin !== undefined && !isSameOriginForRemote(request)) {
+        return reply
+          .code(403)
+          .send({ error: 'forbidden_origin', message: 'Cross-site requests are rejected.' });
+      }
       return;
     }
 
