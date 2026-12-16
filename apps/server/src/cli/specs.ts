@@ -65,7 +65,7 @@ export const CLI_COMMAND_SPECS: readonly CliCommandSpec[] = [
   {
     command: 'serve',
     summary: 'Start the SIDERA server daemon (default when invoked with no subcommand).',
-    usage: 'sidera serve [--port <n>] [--host <loopback|ip>] [--remote] [--data-dir <path>]',
+    usage: 'sidera serve [--port <n>] [--host <loopback|ip>] [--remote] [--hub-url <url>] [--enroll-token <token>] [--data-dir <path>]',
     positionals: [],
     examples: ['sidera serve --port 4519 --host 127.0.0.1', 'sidera serve --port 0 --data-dir /tmp/sidera'],
     safetyNotes: ['Host must be loopback (localhost, 127/8, or ::1) unless --remote or SIDERA_REMOTE_ACCESS=1 is set.'],
@@ -74,7 +74,9 @@ export const CLI_COMMAND_SPECS: readonly CliCommandSpec[] = [
     flags: [
       { name: '--port', type: 'number', valueHint: '<n>', description: 'TCP port to listen on (0..65535).' },
       { name: '--host', type: 'string', valueHint: '<loopback|ip>', description: 'Bind host override (loopback by default; IPv4/IPv6 literal with --remote).' },
-      { name: '--remote', type: 'boolean', description: 'Enable remote device pairing access and allow wildcard or IPv4/IPv6 literal binds.' }
+      { name: '--remote', type: 'boolean', description: 'Enable remote device pairing access and allow wildcard or IPv4/IPv6 literal binds.' },
+      { name: '--hub-url', type: 'string', valueHint: '<url>', description: 'Optional federation Hub HTTP(S) base URL for automatic uplink connection.' },
+      { name: '--enroll-token', type: 'string', valueHint: '<token>', description: 'Optional one-time enrollment token used with --hub-url on initial registration.' }
     ]
   },
   {

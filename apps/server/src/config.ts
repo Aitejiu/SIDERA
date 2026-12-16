@@ -132,6 +132,10 @@ export interface ServerConfig {
   readonly herdrCorePath?: string;
   /** Whether remote device-pairing access and non-loopback binds were explicitly enabled. */
   readonly remoteAccessEnabled: boolean;
+  /** Optional federation Hub URL to automatically connect this node's uplink to. */
+  readonly hubUrl?: string;
+  /** Optional one-time federation enrollment token paired with hubUrl. */
+  readonly hubEnrollToken?: string;
 }
 
 function projectRoot(value: string): string {
@@ -169,6 +173,25 @@ export interface ResolveServerConfigOverrides {
   readonly port?: number;
   readonly dataDir?: string;
   readonly allowRemoteHost?: boolean;
+  readonly hubUrl?: string;
+  readonly hubEnrollToken?: string;
+}
+
+function validateHubUrl(raw: string): string {
+  let parsed: URL;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    throw new SideraConfigError(`SIDERA_HUB_URL must be a valid HTTP/HTTPS URL, received '${raw}'.`);
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new SideraConfigError(`SIDERA_HUB_URL must use http or https, received '${raw}'.`);
+  }
+  if (parsed.username !== '' || parsed.password !== '') {
+    throw new SideraConfigError('SIDERA_HUB_URL must not contain embedded credentials.');
+  }
+  const normalized = parsed.toString();
+  return normalized.endsWith('/') ? normalized.slice(0, -1) : normalized;
 }
 
 export function resolveServerConfig(
@@ -223,6 +246,12 @@ export function resolveServerConfig(
       ? path.resolve(overrides.dataDir.trim())
       : resolveDataDir(env, options);
 
+  const rawHubUrl = overrides.hubUrl?.trim() || env.SIDERA_HUB_URL?.trim();
+  const hubUrl = rawHubUrl ? validateHubUrl(rawHubUrl) : undefined;
+  const rawHubEnrollToken =
+    overrides.hubEnrollToken?.trim() || env.SIDERA_HUB_ENROLL_TOKEN?.trim();
+  const hubEnrollToken = rawHubEnrollToken ? rawHubEnrollToken : undefined;
+
   return {
     dataDir,
     host,
@@ -231,6 +260,8 @@ export function resolveServerConfig(
     projectRoots: rawProjectRoot ? [projectRoot(rawProjectRoot)] : [],
     showProjectRootsInComposer,
     remoteAccessEnabled,
-    ...(rawHerdrCorePath ? { herdrCorePath: path.resolve(rawHerdrCorePath) } : {})
+    ...(rawHerdrCorePath ? { herdrCorePath: path.resolve(rawHerdrCorePath) } : {}),
+    ...(hubUrl === undefined ? {} : { hubUrl }),
+    ...(hubEnrollToken === undefined ? {} : { hubEnrollToken })
   };
 }

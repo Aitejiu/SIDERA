@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { createHash, randomBytes, randomInt } from 'node:crypto';
+import { createHash, randomBytes, randomInt, timingSafeEqual } from 'node:crypto';
 import type { IncomingHttpHeaders } from 'node:http';
 import os from 'node:os';
 
@@ -55,6 +55,8 @@ export const REMOTE_ALLOWED_CLI_ROUTES: ReadonlySet<string> = new Set([
 
 const MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 const CHAT_ATTACHMENT_PATH = /^\/api\/chats\/[0-9a-f-]{36}\/attachments$/i;
+const FEDERATED_CHAT_ATTACHMENT_PATH = /^\/api\/m\/[^/]+\/chats\/[0-9a-f-]{36}\/attachments$/i;
+const FEDERATED_INTERNAL_PAIR_DEVICE_ID = '__federated_paired_device__';
 
 export const REMOTE_AUTH_REQUIRED_ERROR = {
   error: 'remote_auth_required',
@@ -488,6 +490,14 @@ export function detectAccessAddresses(
 
 const requestContextMap = new WeakMap<FastifyRequest, RequestAccessContext>();
 const requestManagerMap = new WeakMap<FastifyRequest, RemoteAccessManager>();
+const federatedAuthorizedRequests = new WeakSet<FastifyRequest>();
+
+function timingSafeStringEqual(left: string, right: string): boolean {
+  const a = Buffer.from(left, 'utf8');
+  const b = Buffer.from(right, 'utf8');
+  if (a.length !== b.length || a.length === 0) return false;
+  return timingSafeEqual(a, b);
+}
 
 export function getRequestAccessContext(
   request: FastifyRequest
@@ -496,6 +506,7 @@ export function getRequestAccessContext(
 }
 
 export function isRequestDeviceAuthorized(request: FastifyRequest): boolean {
+  if (federatedAuthorizedRequests.has(request)) return true;
   const ctx = requestContextMap.get(request);
   if (ctx?.authMode !== 'paired_device' || ctx.deviceId === null) return false;
   const manager = requestManagerMap.get(request);
@@ -506,6 +517,9 @@ export function trackRemoteDeviceStream(
   request: FastifyRequest,
   close: () => void
 ): () => void {
+  if (federatedAuthorizedRequests.has(request)) {
+    return () => undefined;
+  }
   const ctx = requestContextMap.get(request);
   const manager = requestManagerMap.get(request);
   if (ctx?.authMode === 'paired_device' && ctx.deviceId !== null && manager !== undefined) {
@@ -592,6 +606,7 @@ export interface RemoteAccessManagerOptions {
   readonly defaultMachineLabel?: string;
   readonly now?: () => Date;
   readonly networkInterfaces?: () => NodeJS.Dict<os.NetworkInterfaceInfo[]>;
+  readonly federatedInternalSecret?: string;
 }
 
 export class RemoteAccessManager {
@@ -599,6 +614,7 @@ export class RemoteAccessManager {
   readonly #keepAwake: KeepAwakeController;
   readonly #now: () => Date;
   readonly #networkInterfaces: () => NodeJS.Dict<os.NetworkInterfaceInfo[]>;
+  readonly #federatedInternalSecret: string;
   readonly #deviceStreams = new Map<string, Set<() => void>>();
   readonly #lastSeenUpdatedMs = new Map<string, number>();
   readonly #clientFailures = new Map<string, number[]>();
@@ -616,6 +632,8 @@ export class RemoteAccessManager {
     });
     this.#now = options.now ?? (() => new Date());
     this.#networkInterfaces = options.networkInterfaces ?? (() => os.networkInterfaces());
+    this.#federatedInternalSecret =
+      options.federatedInternalSecret ?? randomBytes(32).toString('base64url');
     this.#listenHost = options.listenHost ?? DEFAULT_HOST;
     this.#listenPort = options.listenPort ?? DEFAULT_PORT;
 
@@ -648,13 +666,38 @@ export class RemoteAccessManager {
     const cached = requestContextMap.get(request);
     if (cached !== undefined) return cached;
 
+    const rawFedSecret = firstHeaderValue(request.headers['x-sidera-federated-internal']);
+    const rawFedAuthMode = firstHeaderValue(request.headers['x-sidera-federated-auth-mode']);
+    delete request.headers['x-sidera-federated-internal'];
+    delete request.headers['x-sidera-federated-auth-mode'];
+
     const isProxied = hasForwardedProxyHeaders(request.headers);
     const remoteEnabled = this.#settings.remoteEnabled;
     const rawHost = request.headers.host;
     const hasHost = typeof rawHost === 'string' && rawHost.trim() !== '';
 
+    const isTrustedFederatedPairedDevice =
+      !this.#closed &&
+      !isProxied &&
+      hasHost &&
+      rawFedSecret !== undefined &&
+      timingSafeStringEqual(rawFedSecret, this.#federatedInternalSecret) &&
+      rawFedAuthMode === 'paired_device' &&
+      isLoopbackPeer(request.raw.socket.remoteAddress) &&
+      isLoopbackPeer(request.ip) &&
+      isLoopbackHost(request.hostname);
+
     let ctx: RequestAccessContext;
-    if (
+    if (isTrustedFederatedPairedDevice) {
+      federatedAuthorizedRequests.add(request);
+      ctx = {
+        authMode: 'paired_device',
+        isProxied: false,
+        remoteEnabled: true,
+        deviceId: FEDERATED_INTERNAL_PAIR_DEVICE_ID,
+        deviceLabel: 'Federated Remote Device'
+      };
+    } else if (
       !isProxied &&
       hasHost &&
       isLoopbackPeer(request.raw.socket.remoteAddress) &&
@@ -1021,17 +1064,28 @@ function enforceJsonContentType(
     .split(';', 1)[0]!
     .trim();
   const pathname = new URL(request.url, 'http://127.0.0.1').pathname;
-  const attachmentUpload =
-    method === 'POST' &&
+  const octetUpload =
     contentType === 'application/octet-stream' &&
-    CHAT_ATTACHMENT_PATH.test(pathname);
-  if (!attachmentUpload && !contentType.includes('application/json')) {
+    ((method === 'POST' &&
+      (CHAT_ATTACHMENT_PATH.test(pathname) ||
+        FEDERATED_CHAT_ATTACHMENT_PATH.test(pathname) ||
+        pathname === '/api/federation/transfers')) ||
+      (method === 'PUT' && pathname === '/api/federation/p2p-receive'));
+  if (!octetUpload && !contentType.includes('application/json')) {
     return reply.code(415).send({
       error: 'json_required',
       message: 'Writes must use application/json.'
     });
   }
   return undefined;
+}
+
+function normalizedPathname(rawUrl: string): string {
+  try {
+    return new URL(rawUrl, 'http://127.0.0.1').pathname.replace(/\/+/g, '/');
+  } catch {
+    return extractRawPathname(rawUrl).replace(/\/+/g, '/');
+  }
 }
 
 export function registerRequestAccessGuard(
@@ -1043,8 +1097,31 @@ export function registerRequestAccessGuard(
     const method = request.method.toUpperCase();
     const isMutating = MUTATING_METHODS.has(method);
     const rawPath = extractRawPathname(request.url);
+    const normPath = normalizedPathname(request.url);
     const apiRequest = matchesPrefixPath(request.url, '/api');
     const cliRequest = apiRequest && matchesPrefixPath(request.url, '/api/cli');
+
+    // Self-authenticated federation endpoints:
+    // 1. Enrollment claim uses one-time enrollmentToken in body.
+    // 2. Tunnel endpoint uses Bearer machineToken on HTTP Upgrade.
+    // 3. P2P ping/receive use Hub-signed short-lived X-Sidera-P2P-Ticket.
+    if (method === 'POST' && normPath === '/api/federation/enrollments/claim') {
+      if (request.headers.origin !== undefined && !isSameOriginForRemote(request)) {
+        return reply
+          .code(403)
+          .send({ error: 'forbidden_origin', message: 'Cross-site requests are rejected.' });
+      }
+      return enforceJsonContentType(request, reply, method);
+    }
+    if (method === 'GET' && normPath === '/api/federation/tunnel') {
+      return;
+    }
+    if (method === 'GET' && normPath === '/api/federation/p2p-ping') {
+      return;
+    }
+    if (method === 'PUT' && normPath === '/api/federation/p2p-receive') {
+      return;
+    }
 
     if (ctx.authMode === 'local_loopback') {
       if (isMutating) {

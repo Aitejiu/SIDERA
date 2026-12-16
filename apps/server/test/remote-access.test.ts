@@ -242,11 +242,17 @@ afterEach(async () => {
 });
 
 describe('remote access configuration and CLI surface', () => {
-  it('keeps CLI_COMMAND_SPECS at 99 commands and adds only optional --remote on serve', () => {
+  it('keeps CLI_COMMAND_SPECS at 99 commands and adds optional serve flags', () => {
     expect(CLI_COMMAND_SPECS).toHaveLength(99);
     const serveSpec = CLI_COMMAND_SPECS.find((spec) => spec.command === 'serve');
     expect(serveSpec).toBeDefined();
-    expect(serveSpec!.flags.map((flag) => flag.name)).toEqual(['--port', '--host', '--remote']);
+    expect(serveSpec!.flags.map((flag) => flag.name)).toEqual([
+      '--port',
+      '--host',
+      '--remote',
+      '--hub-url',
+      '--enroll-token'
+    ]);
     const remoteFlag = serveSpec!.flags.find((flag) => flag.name === '--remote');
     expect(remoteFlag?.type).toBe('boolean');
 
