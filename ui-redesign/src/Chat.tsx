@@ -8,7 +8,7 @@ import { Folder, GitBranch, Plus, PanelLeft, PanelRight, Pin, Archive, ArchiveRe
 import {ProjectNav,TaskSpace} from './task-space/TaskSpace'
 import {ShareTrigger,openShare} from './task-space/Sharing'
 import { Directory } from './Directory';
-import { ctx,api,useGet,notice, useApp, by, base, date, run, saved, Modal, SearchBox, Icon, Pop, Menu, Avatar, matches, Field, Empty } from './core';
+import { ctx,id,api,useGet,notice, useApp, by, base, date, run, saved, Modal, SearchBox, Icon, Pop, Menu, Avatar, matches, Field, Empty } from './core';
 import { Composer } from './Composer';
 import { Drawer } from './Drawer';
 import {Trace} from './Trace'
@@ -149,7 +149,7 @@ export function actions(app,c,start,extra:any[]=[]){
  c.directory&&[ExternalLink,'在外部应用打开',()=>app.pop(<ExternalApps chat={c}/>)],
  [Copy,'复制会话 ID',()=>copyText(c.chatId)],
  ...extra,
- (app.running===c.chatId||ACTIVE_RUN_STATUSES.includes(c.runState))&&[Square,'停止运行',async()=>{await api(path+'/stop',{operationId:crypto.randomUUID()});await app.refresh()}],
+ (app.running===c.chatId||ACTIVE_RUN_STATUSES.includes(c.runState))&&[Square,'停止运行',async()=>{await api(path+'/stop',{operationId:id()});await app.refresh()}],
  [Archive,'归档',()=>move('/archive'),'divider']]
 }
 async function archiveBranchAction(app:any,project:string,branch:string,rows:any[],subtopic?:string){
@@ -584,7 +584,7 @@ function Conversation() {
   const editDir = () => pop(<Directory value={dir} change={async d => {
     if (k) {
       await api(p + '/directory', {
-        operationId: crypto.randomUUID(),
+        operationId: id(),
         directory: d
       });
       await refresh();

@@ -12,7 +12,7 @@ import {
   Smartphone,
   Trash2
 } from 'lucide-react';
-import { Alert, Icon, Modal, Pick, api, notice, run, useApp } from '../core';
+import { Alert, Icon, Modal, Pick, api, copyText, notice, run, useApp } from '../core';
 import { encodeQr, qrToPath } from './qr';
 
 export type RemoteAuthMode = 'local_loopback' | 'paired_device' | 'unauthenticated';
@@ -1277,7 +1277,7 @@ export function RemoteAccessModal({ close: closeProp }: { readonly close?: () =>
                             disabled={!pairUrl}
                             onClick={() =>
                               run(async () => {
-                                await navigator.clipboard.writeText(pairUrl);
+                                await copyText(pairUrl);
                                 notice('已复制配对链接');
                               })
                             }
@@ -1369,6 +1369,12 @@ export function RemoteAccessModal({ close: closeProp }: { readonly close?: () =>
                   </button>
                   <small>安装后可全屏运行，静态资源本地缓存，日常仅同步少量状态。</small>
                 </>
+              ) : typeof window !== 'undefined' && window.isSecureContext === false ? (
+                <div className="remoteHint" role="note">
+                  当前通过纯 <code>http://</code> 内网/IP 连接，安卓 Chrome 仅在 <code>https://</code> 下开放无地址栏独立 App 安装；当前可直接点浏览器右上角菜单{' '}
+                  <b>「⋮ → 添加到主屏幕 → 创建快捷方式」</b> 生成桌面图标，或后续通过 HTTPS 域名 / Tailscale HTTPS（以及本机{' '}
+                  <code>chrome://flags/#unsafely-treat-insecure-origin-as-secure</code>）获得完整独立全屏 PWA。
+                </div>
               ) : (
                 <small>在浏览器菜单点击「添加到主屏幕 / 安装应用」即可全屏使用。</small>
               )}
