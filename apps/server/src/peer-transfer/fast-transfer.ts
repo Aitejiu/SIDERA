@@ -206,11 +206,13 @@ class TransferCancelledError extends Error {
 
 class TransferNetworkError extends Error {
   readonly outcomeUnknown: boolean;
+  readonly sourceConsumed: boolean;
 
-  constructor(message: string, outcomeUnknown = false) {
+  constructor(message: string, outcomeUnknown = false, sourceConsumed = false) {
     super(message);
     this.name = 'TransferNetworkError';
     this.outcomeUnknown = outcomeUnknown;
+    this.sourceConsumed = sourceConsumed;
   }
 }
 
@@ -1593,6 +1595,7 @@ export class PeerTransferService {
         stream: input.stream,
         ...(input.contentLength === undefined ? {} : { contentLength: input.contentLength }),
         signal: input.signal,
+        waitForConnectBeforeRead: true,
         onChunk: () => undefined
       });
       const parsed = parseHttpJsonBody(response.body);
@@ -1684,6 +1687,14 @@ export class PeerTransferService {
         }
         if (!(error instanceof TransferNetworkError)) throw mapFailure(error);
         if (error.outcomeUnknown) throw transferOutcomeUnknownError();
+        if (error.sourceConsumed) {
+          this.invalidateRouteCache(input.targetMachineId);
+          throw new PeerTransferError(
+            502,
+            'upload_stream_interrupted',
+            'Direct upload connection dropped after streaming started; retry the upload.'
+          );
+        }
         this.invalidateRouteCache(input.targetMachineId);
         // Safe fallback only when no payload bytes were written or connection failed.
         needsFreshRelayTicket = true;
@@ -2139,6 +2150,7 @@ export class PeerTransferService {
     readonly contentLength?: number;
     readonly signal: AbortSignal;
     readonly onChunk: (chunk: Buffer) => void;
+    readonly waitForConnectBeforeRead?: boolean;
   }): Promise<{ readonly statusCode: number; readonly body: Buffer }> {
     if (input.signal.aborted) throw new TransferCancelledError();
     return new Promise((resolve, reject) => {
@@ -2148,17 +2160,22 @@ export class PeerTransferService {
       let payloadAttempted = false;
       let payloadWritten = false;
       let bodyFullySent = false;
+      let sourceConsumed = false;
       const operationAbort = new AbortController();
       let req: http.ClientRequest | undefined;
+      let signalConnectWait: () => void = () => undefined;
+      const connectReady = new Promise<void>((resolveWait) => {
+        signalConnectWait = resolveWait;
+      });
       const abortOperation = (): void => {
         if (!operationAbort.signal.aborted) operationAbort.abort();
+        signalConnectWait();
       };
       const cleanup = (): void => {
         input.signal.removeEventListener('abort', onAbort);
-        input.signal.removeEventListener('abort', onInputAbort);
       };
       const makeNetworkError = (message: string): TransferNetworkError =>
-        new TransferNetworkError(message, payloadWritten || bodyFullySent);
+        new TransferNetworkError(message, payloadWritten || bodyFullySent, sourceConsumed);
       const fail = (error: Error): void => {
         if (settled) return;
         settled = true;
@@ -2176,15 +2193,17 @@ export class PeerTransferService {
         }
         resolve(result);
       };
+      const markConnected = (): void => {
+        socketConnected = true;
+        if (payloadAttempted) payloadWritten = true;
+        signalConnectWait();
+      };
       const onAbort = (): void => {
         if (req !== undefined && !req.destroyed) req.destroy();
         fail(new TransferCancelledError());
       };
-      const onInputAbort = (): void => {
-        abortOperation();
-      };
       input.signal.addEventListener('abort', onAbort, { once: true });
-      input.signal.addEventListener('abort', onInputAbort, { once: true });
+      operationAbort.signal.addEventListener('abort', signalConnectWait, { once: true });
 
       req = transport.request(
         input.url,
@@ -2198,6 +2217,7 @@ export class PeerTransferService {
           }
         },
         (res) => {
+          signalConnectWait();
           let responseEnded = false;
           const chunks: Buffer[] = [];
           res.on('data', (chunk: Buffer | string) => {
@@ -2237,30 +2257,59 @@ export class PeerTransferService {
           });
         }
       );
-      req.once('socket', (socket) => {
+      let observedSocket: http.ClientRequest['socket'];
+      const attachSocket = (socket: http.ClientRequest['socket']): void => {
+        if (socket === null || socket === undefined || socket === observedSocket) return;
+        observedSocket = socket;
         if (socket.connecting) {
-          socket.once('connect', () => {
-            socketConnected = true;
-            if (payloadAttempted) payloadWritten = true;
-          });
+          socket.once('connect', markConnected);
         } else if (!socket.destroyed) {
-          socketConnected = true;
+          markConnected();
         }
-      });
+      };
+      req.once('socket', (socket) => attachSocket(socket));
+      if (req.socket !== null && req.socket !== undefined) attachSocket(req.socket);
       req.once('error', (error) => {
+        signalConnectWait();
         fail(
           input.signal.aborted
             ? new TransferCancelledError()
             : makeNetworkError(error.message)
         );
       });
+      req.once('close', () => {
+        signalConnectWait();
+        if (
+          input.waitForConnectBeforeRead === true &&
+          !settled &&
+          !socketConnected
+        ) {
+          fail(makeNetworkError('Request closed before connection completed.'));
+        }
+      });
       req.setTimeout(120_000, () => {
         req?.destroy(new Error('Transfer timed out.'));
       });
 
       void (async () => {
-        const iterator = (input.stream as AsyncIterable<Uint8Array>)[Symbol.asyncIterator]();
         try {
+          if (input.waitForConnectBeforeRead === true) {
+            if (req !== undefined && !req.destroyed) req.flushHeaders();
+            if (req?.socket && !req.socket.connecting && !req.socket.destroyed) {
+              markConnected();
+            }
+            await connectReady;
+            if (
+              settled ||
+              input.signal.aborted ||
+              operationAbort.signal.aborted ||
+              !socketConnected
+            ) {
+              return;
+            }
+          }
+          sourceConsumed = true;
+          const iterator = (input.stream as AsyncIterable<Uint8Array>)[Symbol.asyncIterator]();
           for (;;) {
             if (input.signal.aborted) throw new TransferCancelledError();
             if (operationAbort.signal.aborted) return;
@@ -2431,6 +2480,7 @@ export class PeerTransferService {
           ? { contentLength: source.sizeBytes }
           : {}),
         signal: job.abort.signal,
+        waitForConnectBeforeRead: source.ownsStream === false,
         onChunk: (chunk) => {
           hash.update(chunk);
           transferred += chunk.byteLength;

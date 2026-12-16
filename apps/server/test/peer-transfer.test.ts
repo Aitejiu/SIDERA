@@ -2101,4 +2101,229 @@ describe('I1 R2 repair regressions', () => {
       idleReq.destroy();
     }
   });
+
+  it('I1-R2-01: chunked upload without declared length falls back losslessly to relay when direct connect fails before read', async () => {
+    const hubData = temporaryDirectory('sidera-r3-fallback-hub-');
+    const projectDir = temporaryDirectory('sidera-r3-fallback-proj-');
+    const hub = await createSideraApp({
+      dataDir: hubData,
+      federationAllowLoopbackPeers: true
+    });
+    openApps.push(hub);
+    const hubEp = await listenApp(hub);
+
+    let healthHit = false;
+    let putRequests = 0;
+    const fakeDirect = http.createServer((req, res) => {
+      if (req.method === 'GET' && (req.url ?? '').startsWith('/api/health')) {
+        healthHit = true;
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end('{"status":"ok"}');
+        // Stop accepting new connections immediately after the health probe so
+        // the subsequent direct PUT hits ECONNREFUSED before any stream read.
+        try {
+          fakeDirect.close(() => undefined);
+          fakeDirect.closeAllConnections?.();
+        } catch {
+          // Ignore close races.
+        }
+        return;
+      }
+      putRequests += 1;
+      req.socket.destroy();
+    });
+    await new Promise<void>((resolve) => fakeDirect.listen(0, '127.0.0.1', resolve));
+    const fakeAddr = fakeDirect.address();
+    if (fakeAddr === null || typeof fakeAddr === 'string') throw new Error('no fake direct port');
+    const fakeDirectUrl = `http://127.0.0.1:${fakeAddr.port}`;
+    const worker = await createEnrolledWorker(hub, hubEp.baseUrl, {
+      label: 'R3 Fallback Worker',
+      projectRoots: [projectDir],
+      allowLoopbackPeers: true,
+      endpointProvider: loopbackEndpointProvider(() => fakeDirectUrl)
+    });
+    await waitFor(
+      async () => (await hub.app.inject({ method: 'GET', url: '/api/federation/status' })).json().data,
+      (status) =>
+        status.machines.some(
+          (m: { machineId: string; endpoints: Array<{ url: string }> }) =>
+            m.machineId === worker.machineId &&
+            m.endpoints.some((e) => e.url === fakeDirectUrl)
+        ),
+      4_000,
+      'hub sees fake direct endpoint'
+    );
+    const role = await worker.app.modules.catalog.service.createRole({ name: 'R3 Coder' });
+    const chat = await worker.app.modules.chat.service.create({
+      roleId: role.roleId,
+      directory: projectDir
+    });
+    const fullBody = Buffer.concat([
+      Buffer.alloc(64 * 1024, 0x11),
+      Buffer.alloc(48 * 1024, 0x22),
+      Buffer.alloc(32 * 1024, 0x33)
+    ]);
+
+    try {
+      const clientReq = http.request(
+        `${hubEp.baseUrl}/api/m/${worker.machineId}/chats/${chat.chatId}/workspace-uploads`,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/x-sidera-stream',
+            'x-filename': encodeURIComponent('chunked-fallback.bin')
+          }
+        }
+      );
+      clientReq.on('error', () => undefined);
+      const responsePromise = new Promise<{ statusCode: number; body: Buffer }>((resolve) => {
+        clientReq.once('response', (res) => {
+          const chunks: Buffer[] = [];
+          res.on('data', (chunk: Buffer | string) => {
+            chunks.push(typeof chunk === 'string' ? Buffer.from(chunk) : chunk);
+          });
+          res.once('end', () => {
+            resolve({ statusCode: res.statusCode ?? 0, body: Buffer.concat(chunks) });
+          });
+        });
+      });
+      clientReq.write(fullBody.subarray(0, 64 * 1024));
+      await new Promise((r) => setTimeout(r, 20));
+      clientReq.write(fullBody.subarray(64 * 1024, 112 * 1024));
+      await new Promise((r) => setTimeout(r, 20));
+      clientReq.end(fullBody.subarray(112 * 1024));
+      const response = await Promise.race([
+        responsePromise,
+        new Promise<never>((_resolve, reject) =>
+          setTimeout(() => reject(new Error('chunked fallback upload timed out')), 5_000)
+        )
+      ]);
+      expect(response.statusCode).toBe(201);
+      const data = JSON.parse(response.body.toString('utf8')).data as Record<string, any>;
+      expect(data.sizeBytes).toBe(fullBody.byteLength);
+      expect(data.sha256).toBe(sha256(fullBody));
+      expect(readFileSync(data.savedPath).equals(fullBody)).toBe(true);
+      expect(healthHit).toBe(true);
+      expect(putRequests).toBe(0);
+    } finally {
+      try {
+        fakeDirect.close(() => undefined);
+        fakeDirect.closeAllConnections?.();
+      } catch {
+        // Ignore server close races.
+      }
+    }
+  });
+
+  it('I1-R2-01: chunked upload aborts with 502 and publishes no suffix when direct connection drops after first chunk', async () => {
+    const hubData = temporaryDirectory('sidera-r3-interrupt-hub-');
+    const projectDir = temporaryDirectory('sidera-r3-interrupt-proj-');
+    const hub = await createSideraApp({
+      dataDir: hubData,
+      federationAllowLoopbackPeers: true
+    });
+    openApps.push(hub);
+    const hubEp = await listenApp(hub);
+
+    let sawFirstChunk = false;
+    const fakeDirect = http.createServer((req, res) => {
+      if (req.method === 'GET' && (req.url ?? '').startsWith('/api/health')) {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end('{"status":"ok"}');
+        return;
+      }
+      req.on('error', () => undefined);
+      res.on('error', () => undefined);
+      req.once('data', () => {
+        sawFirstChunk = true;
+        req.socket.destroy();
+      });
+    });
+    await new Promise<void>((resolve) => fakeDirect.listen(0, '127.0.0.1', resolve));
+    const fakeAddr = fakeDirect.address();
+    if (fakeAddr === null || typeof fakeAddr === 'string') throw new Error('no fake direct port');
+    const fakeDirectUrl = `http://127.0.0.1:${fakeAddr.port}`;
+    const worker = await createEnrolledWorker(hub, hubEp.baseUrl, {
+      label: 'R3 Interrupt Worker',
+      projectRoots: [projectDir],
+      allowLoopbackPeers: true,
+      endpointProvider: loopbackEndpointProvider(() => fakeDirectUrl)
+    });
+    await waitFor(
+      async () => (await hub.app.inject({ method: 'GET', url: '/api/federation/status' })).json().data,
+      (status) =>
+        status.machines.some(
+          (m: { machineId: string; endpoints: Array<{ url: string }> }) =>
+            m.machineId === worker.machineId &&
+            m.endpoints.some((e) => e.url === fakeDirectUrl)
+        ),
+      4_000,
+      'hub sees interrupting direct endpoint'
+    );
+    const role = await worker.app.modules.catalog.service.createRole({ name: 'R3 Interrupt Coder' });
+    const chat = await worker.app.modules.chat.service.create({
+      roleId: role.roleId,
+      directory: projectDir
+    });
+
+    let clientReq: http.ClientRequest | undefined;
+    try {
+      clientReq = http.request(
+        `${hubEp.baseUrl}/api/m/${worker.machineId}/chats/${chat.chatId}/workspace-uploads`,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/x-sidera-stream',
+            'x-filename': encodeURIComponent('chunked-interrupted.bin')
+          }
+        }
+      );
+      clientReq.on('error', () => undefined);
+      const responsePromise = new Promise<{ statusCode: number; body: Buffer }>((resolve) => {
+        clientReq.once('response', (res) => {
+          const chunks: Buffer[] = [];
+          res.on('data', (chunk: Buffer | string) => {
+            chunks.push(typeof chunk === 'string' ? Buffer.from(chunk) : chunk);
+          });
+          res.once('end', () => {
+            resolve({ statusCode: res.statusCode ?? 0, body: Buffer.concat(chunks) });
+          });
+        });
+      });
+      clientReq.write(Buffer.alloc(32 * 1024, 0x41));
+      await waitFor(
+        () => sawFirstChunk,
+        (value) => value,
+        3_000,
+        'direct fake received first chunk'
+      );
+      try {
+        clientReq.write(Buffer.alloc(24 * 1024, 0x42));
+        clientReq.end();
+      } catch {
+        // Residual stream may already be closed by the route.
+      }
+      const response = await Promise.race([
+        responsePromise,
+        new Promise<never>((_resolve, reject) =>
+          setTimeout(() => reject(new Error('interrupted chunked upload timed out')), 4_000)
+        )
+      ]);
+      expect(response.statusCode).toBe(502);
+      const parsed = JSON.parse(response.body.toString('utf8')) as Record<string, unknown>;
+      expect(['upload_stream_interrupted', 'transfer_outcome_unknown']).toContain(parsed.error);
+      await new Promise((r) => setTimeout(r, 100));
+      expect(walkFiles(projectDir)).toHaveLength(0);
+      expect(countPartFiles(projectDir)).toBe(0);
+      expect(sawFirstChunk).toBe(true);
+    } finally {
+      clientReq?.destroy();
+      try {
+        fakeDirect.close(() => undefined);
+        fakeDirect.closeAllConnections?.();
+      } catch {
+        // Ignore server close races.
+      }
+    }
+  });
 });
