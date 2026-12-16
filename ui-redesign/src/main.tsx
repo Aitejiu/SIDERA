@@ -18,7 +18,12 @@ import {RemotePairingGate,registerServiceWorker,useNeedsMeNotifications,useRemot
 import {useFederation} from './federation/FederationContext'
 import {MachineFederationModal,OfflineSnapshotBanner} from './federation/MachineModal'
 import {useWorkspaceSummaries} from './workspace-loader'
-function App() {
+function normalizeChats(chats: any[]) {
+  chats.forEach(c => { c.title = visibleTitle(c.title); });
+  chats.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  return chats;
+}
+export function App() {
   const [path, route] = useState(location.pathname.startsWith('/runtime-configs')?'runtimes':location.pathname.slice(1) || 'chats'),
     [section, key] = path.split('/'),
     [db, update] = useState<any>(),
@@ -39,7 +44,22 @@ function App() {
   const [pulse,bump]=useState(0),[chatPulse,signal]=useState(0),[resumePulse,bumpResume]=useState(0),[taskSignal,bumpTask]=useState<{n:number,project?:string}>({n:0})
   const [unread,setUnread]=useState<string[]>([])
   const invalidate=()=>bump(n=>n+1)
+  const dbRef = useRef<any>(undefined);
+  dbRef.current = db;
   const loadId=useRef(0)
+  const chatsLoadId=useRef(0)
+  const scopeEpochRef=useRef(0)
+  const chatsInFlightRef=useRef<{scopeEpoch:number;promise:Promise<void>}|null>(null)
+  const chatsDirtyRef=useRef(false)
+  const invalidateScopes = () => {
+    scopeEpochRef.current += 1;
+    loadId.current += 1;
+    chatsLoadId.current += 1;
+    chatsInFlightRef.current = null;
+    chatsDirtyRef.current = false;
+    update(undefined);
+    err('');
+  };
   const dark = theme === 1 || theme === 2 && system;
   function go(s: string, data: any = {}) {
     openProject('');pop(null);
@@ -49,11 +69,11 @@ function App() {
     route(s);
   }
   async function refresh() {
+    const startEpoch=scopeEpochRef.current
     const request=++loadId.current
     const [chats, roles, configs, r, res, keys, mem, apps] = await Promise.all(['chats?includeArchived=1', 'roles?includeArchived=true', 'runtime-configs?includeArchived=true', 'runtimes', 'resources?includeArchived=true', 'credentials?includeRevoked=true', 'memory-connections?includeArchived=true', 'local-apps'].map(s => api(s, undefined, 'GET', s === 'runtimes')));
-    if(request!==loadId.current)return
-    chats.forEach(c=>{c.title=visibleTitle(c.title)})
-    chats.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+    if(startEpoch!==scopeEpochRef.current||request!==loadId.current)return
+    normalizeChats(chats);
     update({
       chats,
       roles,
@@ -67,6 +87,49 @@ function App() {
     });
     err('');
   }
+  function refreshChats(): Promise<void> {
+    if (!dbRef.current) return refresh();
+    const activeEpoch = scopeEpochRef.current;
+    if (chatsInFlightRef.current && chatsInFlightRef.current.scopeEpoch === activeEpoch) {
+      chatsDirtyRef.current = true;
+      return chatsInFlightRef.current.promise;
+    }
+    chatsDirtyRef.current = false;
+    let promise!: Promise<void>;
+    promise = (async () => {
+      try {
+        for (;;) {
+          if (!dbRef.current) {
+            await refresh();
+            return;
+          }
+          const startEpoch = scopeEpochRef.current;
+          if (startEpoch !== activeEpoch) return;
+          const startFullId = loadId.current;
+          const request = ++chatsLoadId.current;
+          chatsDirtyRef.current = false;
+          const chats = await api('chats?includeArchived=1');
+          if (
+            startEpoch !== scopeEpochRef.current ||
+            startFullId !== loadId.current ||
+            request !== chatsLoadId.current
+          ) {
+            return;
+          }
+          normalizeChats(chats);
+          update((prev: any) => (prev ? { ...prev, chats } : prev));
+          err('');
+          if (!chatsDirtyRef.current) return;
+        }
+      } finally {
+        if (chatsInFlightRef.current?.promise === promise) {
+          chatsInFlightRef.current = null;
+        }
+      }
+    })();
+    chatsInFlightRef.current = { scopeEpoch: activeEpoch, promise };
+    return promise;
+  }
   const openProjectFromNotice = (target: string) => {
     pop(null); mob(false);
     if (location.pathname !== '/chats') history.pushState({}, '', '/chats');
@@ -75,15 +138,14 @@ function App() {
   };
   const remote = useRemoteAccess({
     pop,
-    onUnauthenticated: () => { pop(null); update(undefined); err(''); },
+    onUnauthenticated: () => { pop(null); invalidateScopes(); },
     onOpenProject: openProjectFromNotice
   });
   const federation = useFederation({
     authenticated: remote.authenticated,
     pop,
     onScopeChange: () => {
-      update(undefined);
-      err('');
+      invalidateScopes();
       openProject('');
       pop(null);
       mob(false);
@@ -130,10 +192,15 @@ function App() {
   useEffect(()=>{
     if(!remote.authenticated||federation.isOfflineSnapshot)return
     const stream=new EventSource(apiUrl('ui-events'))
-    let timer:number, taskTimer:number
-    function schedule(){
-      clearTimeout(timer)
-      timer=window.setTimeout(()=>refresh().catch(e=>tell(e.message)),140)
+    let chatsTimer:number, fullTimer:number, taskTimer:number
+    function scheduleChats(){
+      clearTimeout(chatsTimer)
+      chatsTimer=window.setTimeout(()=>refreshChats().catch(e=>tell(e.message)),140)
+    }
+    function scheduleFull(){
+      clearTimeout(chatsTimer)
+      clearTimeout(fullTimer)
+      fullTimer=window.setTimeout(()=>refresh().catch(e=>tell(e.message)),140)
     }
     function onEvent(message:MessageEvent){
       const e=JSON.parse(message.data)
@@ -148,14 +215,15 @@ function App() {
         if(e.chatId&&e.chatId===active.current)signal(n=>n+1)
         clearTimeout(taskTimer);taskTimer=window.setTimeout(invalidate,180)
       }
-      schedule()
+      if(e.type==='catalog.changed')scheduleFull()
+      else if(e.type==='chats.changed'||e.type==='chat.metadata_updated'||e.type==='chat.unread'||e.type==='ui.open_chat')scheduleChats()
     }
     for(const type of ['chats.changed','chat.metadata_updated','catalog.changed','chat.unread','ui.open_chat','task_space.updated'])
       stream.addEventListener(type,onEvent)
     let connected=false
-    stream.onopen=()=>{if(connected){schedule();invalidate()}connected=true}
+    stream.onopen=()=>{if(connected){scheduleFull();invalidate()}connected=true}
     stream.onerror=()=>remote.onStreamError()
-    return()=>{stream.close();clearTimeout(timer);clearTimeout(taskTimer)}
+    return()=>{stream.close();clearTimeout(chatsTimer);clearTimeout(fullTimer);clearTimeout(taskTimer)}
   },[remote.authenticated,remote.onStreamError,federation.activeScopeKey,federation.isOfflineSnapshot])
   useEffect(() => {
     const k = current?.chatId;
@@ -198,6 +266,7 @@ function App() {
   return <ctx.Provider value={{
     ...db,visit:visit.current,project,openProject,pulse,invalidate,chatPulse,unread,setUnread,theme,setTheme,width,setWidth,command:()=>{pop('cmd')},
     refresh,
+    refreshChats,
     seed,
     path,
     section,
@@ -274,4 +343,5 @@ function Commands({groups,close}){
  {!results.length&&<Empty>没有匹配的命令或对话</Empty>}</div>
  </Modal>
 }
-createRoot(document.getElementById('root')!).render(<App />);
+const rootEl = typeof document !== 'undefined' ? document.getElementById('root') : null;
+if (rootEl) createRoot(rootEl).render(<App />);

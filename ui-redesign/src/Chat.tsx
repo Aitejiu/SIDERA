@@ -15,6 +15,28 @@ import {Trace} from './Trace'
 import {Activity} from 'lucide-react'
 import { Stream } from './Stream';
 import { MachineScopePill } from './federation/MachineModal';
+import { usePageVisible } from './remote-access/RemoteAccess';
+function mergeRecords(existing: any[], incoming: any[]): any[] {
+  if (!incoming.length) return existing;
+  const seen = new Set<number>();
+  let maxSeq = -1;
+  for (const r of existing) {
+    if (typeof r?.sequence === 'number') {
+      seen.add(r.sequence);
+      if (r.sequence > maxSeq) maxSeq = r.sequence;
+    }
+  }
+  const fresh = incoming.filter((r: any) => {
+    if (typeof r?.sequence !== 'number') return true;
+    if (seen.has(r.sequence)) return false;
+    seen.add(r.sequence);
+    return true;
+  });
+  if (!fresh.length) return existing;
+  const merged = existing.concat(fresh);
+  const needsSort = fresh.some((r: any) => typeof r?.sequence === 'number' && r.sequence < maxSeq);
+  return needsSort ? merged.sort((a: any, b: any) => (a.sequence ?? 0) - (b.sequence ?? 0)) : merged;
+}
 export function Todo({
   todo: t
 }: any) {
@@ -470,9 +492,17 @@ function Conversation() {
     sessionStorage.setItem('draft' + (k || 'new'), draft);
   }, [draft]);
   const syncInputs=useRef<()=>void>(()=>{})
+  const catchUpRef=useRef<(includeRecords?:boolean,silent?:boolean)=>Promise<void>>(async()=>undefined)
   const cursorRef=useRef(0)
   const skippedInputsRef=useRef(false)
+  const lastSseAtRef=useRef(Date.now())
+  const hiddenAtRef=useRef(typeof document!=='undefined'&&document.visibilityState==='hidden'?Date.now():0)
+  const sourceRef=useRef<EventSource|null>(null)
+  const activeChatRef=useRef<string|undefined>(k)
+  activeChatRef.current=k
   const [streamReady,setStreamReady]=useState(false)
+  const [streamEpoch,setStreamEpoch]=useState(0)
+  const pageVisible=usePageVisible()
   const isOfflineSnapshot=Boolean(app.federation?.isOfflineSnapshot)
   const activeScopeKey=app.federation?.activeScopeKey??'self'
   const offlineRef=useRef(isOfflineSnapshot)
@@ -481,9 +511,10 @@ function Conversation() {
     if(!k)return
     setStreamReady(false)
     cursorRef.current=0
+    lastSseAtRef.current=Date.now()
     skippedInputsRef.current=false
     let live=true,frame=0,cursor=0
-    let fetching=false,dirty=false,ready=false
+    let catchingUp=false,dirty=false,dirtyRecords=false,ready=false
     let pending:any[]=[],nextInputs:any[]|undefined
     async function inputs(){
       if(offlineRef.current){skippedInputsRef.current=true;return []}
@@ -501,6 +532,15 @@ function Conversation() {
       }
       return rows
     }
+    async function recordsPage(afterSeq:number){
+      if(offlineRef.current){skippedInputsRef.current=true;return undefined}
+      try{
+        return await api(p+'/records?after='+afterSeq+'&limit=200')
+      }catch(err:any){
+        if(err?.status===503&&err?.code==='machine_offline_readonly'){skippedInputsRef.current=true;return undefined}
+        throw err
+      }
+    }
     // Keep the buffer local to this subscription. A late frame cannot cross chats.
     function schedule(){
       if(!live||frame)return
@@ -508,22 +548,52 @@ function Conversation() {
         frame=0
         const batch=pending,rows=nextInputs
         pending=[];nextInputs=undefined
-        set(prev=>({records:batch.length?prev.records.concat(batch):prev.records,inputs:rows||prev.inputs}))
+        set(prev=>({records:mergeRecords(prev.records,batch),inputs:rows||prev.inputs}))
       })
     }
-    async function sync(){
+    async function runCatchUp(includeRecords=true){
+      if(!live||offlineRef.current)return
       dirty=true
-      if(fetching||!ready)return
-      fetching=true
+      dirtyRecords=dirtyRecords||includeRecords
+      if(catchingUp||!ready)return
+      catchingUp=true
       try{
         while(live&&dirty){
+          const wantRecords=dirtyRecords
           dirty=false
+          dirtyRecords=false
+          if(offlineRef.current)return
+          if(wantRecords){
+            let page:any
+            do{
+              const afterSeq=cursorRef.current
+              page=await recordsPage(afterSeq)
+              if(!live||!page)return
+              const freshRecords=Array.isArray(page.records)?page.records.filter((r:any)=>typeof r?.sequence==='number'&&r.sequence>cursorRef.current):[]
+              if(freshRecords.length){
+                const maxFresh=freshRecords.reduce((max:number,r:any)=>Math.max(max,r.sequence),cursorRef.current)
+                cursorRef.current=Math.max(cursorRef.current,maxFresh)
+                pending.push(...freshRecords)
+                lastSseAtRef.current=Date.now()
+              }
+              if(typeof page.nextSequence==='number'&&page.nextSequence>cursorRef.current){
+                cursorRef.current=page.nextSequence
+              }
+              if(!page.hasMore||typeof page.nextSequence!=='number'||page.nextSequence<=afterSeq)break
+            }while(live)
+          }
           nextInputs=await inputs()
+          if(!live)return
           schedule()
         }
-      }finally{fetching=false}
+      }finally{catchingUp=false}
     }
-    syncInputs.current=()=>run(sync)
+    const triggerCatchUp=(includeRecords=true,silent=true)=>{
+      const task=runCatchUp(includeRecords)
+      return silent?task.catch(()=>undefined):run(()=>task)
+    }
+    catchUpRef.current=triggerCatchUp
+    syncInputs.current=()=>{void triggerCatchUp(true,false)}
     run(async()=>{
       let page:any
       do{
@@ -535,54 +605,124 @@ function Conversation() {
       nextInputs=await inputs()
       if(!live)return
       cursorRef.current=cursor
+      lastSseAtRef.current=Date.now()
       ready=true
       schedule()
-      if(dirty)run(sync)
+      if(dirty)void triggerCatchUp(dirtyRecords,true)
       setStreamReady(true)
     })
     return ()=>{
       live=false
       cancelAnimationFrame(frame)
       syncInputs.current=()=>{}
+      catchUpRef.current=async()=>undefined
     }
   },[k])
   useEffect(()=>{
-    if(!k||!streamReady||isOfflineSnapshot)return
+    if(!k||!streamReady||isOfflineSnapshot){
+      sourceRef.current=null
+      return
+    }
     let live=true,frame=0,pending:any[]=[]
+    let openedOnce=false,needsCatchUpOnOpen=false
     function flush(){
       if(!live||frame)return
       frame=requestAnimationFrame(()=>{
         frame=0
         const batch=pending
         pending=[]
-        if(batch.length)set(prev=>({...prev,records:prev.records.concat(batch)}))
+        if(batch.length)set(prev=>({...prev,records:mergeRecords(prev.records,batch)}))
       })
     }
     // The server replays the gap and honors Last-Event-ID on reconnect.
     const source=new EventSource(apiUrl(p+'/events?after='+cursorRef.current))
-    if(skippedInputsRef.current){skippedInputsRef.current=false;syncInputs.current()}
+    sourceRef.current=source
+    lastSseAtRef.current=Date.now()
+    if(skippedInputsRef.current){skippedInputsRef.current=false;void catchUpRef.current(false,true)}
+    source.onopen=()=>{
+      if(!live)return
+      lastSseAtRef.current=Date.now()
+      if(openedOnce||needsCatchUpOnOpen)void catchUpRef.current(true,true)
+      openedOnce=true
+      needsCatchUpOnOpen=false
+    }
+    source.onerror=()=>{
+      if(!live)return
+      needsCatchUpOnOpen=true
+    }
     source.onmessage=e=>{
       if(!live)return
+      lastSseAtRef.current=Date.now()
       const record=JSON.parse(e.data)
       if(record.sequence<=cursorRef.current)return
       cursorRef.current=record.sequence
       pending.push(record)
       flush()
-      if(record.kind.startsWith('input.')||record.kind==='terminal'||record.kind==='queue.paused'||record.kind==='queue.resumed')run(syncInputs.current)
-      if(record.kind==='terminal'||record.kind==='input.rejected'||record.kind==='input.unknown'||record.kind==='queue.paused'||record.kind==='queue.resumed')run(refresh)
+      if(record.kind.startsWith('input.')||record.kind==='terminal'||record.kind==='queue.paused'||record.kind==='queue.resumed')void catchUpRef.current(false,true)
+      if(record.kind==='terminal'||record.kind==='input.rejected'||record.kind==='input.unknown'||record.kind==='queue.paused'||record.kind==='queue.resumed')run(app.refreshChats??refresh)
     }
     return ()=>{
       live=false
+      if(sourceRef.current===source)sourceRef.current=null
       source.close()
       cancelAnimationFrame(frame)
+      if(pending.length&&activeChatRef.current===k){
+        const leftover=pending
+        pending=[]
+        set(prev=>({...prev,records:mergeRecords(prev.records,leftover)}))
+      }
     }
-  },[k,streamReady,isOfflineSnapshot,activeScopeKey])
-  const syncKey=tick+':'+app.chatPulse
-  const previousKey=useRef(syncKey)
+  },[k,streamReady,isOfflineSnapshot,activeScopeKey,streamEpoch])
   useEffect(()=>{
-    if(previousKey.current!==syncKey)syncInputs.current()
-    previousKey.current=syncKey
-  },[syncKey])
+    if(!k)return
+    hiddenAtRef.current=typeof document!=='undefined'&&document.visibilityState==='hidden'?Date.now():0
+    const handleResume=(isOnlineEvent:boolean)=>{
+      if(offlineRef.current)return
+      const wasHiddenMs=hiddenAtRef.current?Date.now()-hiddenAtRef.current:0
+      if(!isOnlineEvent)hiddenAtRef.current=0
+      void catchUpRef.current(true,true)
+      const closedState=typeof EventSource!=='undefined'&&typeof EventSource.CLOSED==='number'?EventSource.CLOSED:2
+      const isClosed=sourceRef.current?.readyState===closedState
+      if(isOnlineEvent||wasHiddenMs>=4_000||isClosed)setStreamEpoch(n=>n+1)
+    }
+    const onVisibilityChange=()=>{
+      if(document.visibilityState==='hidden'){
+        hiddenAtRef.current=Date.now()
+        return
+      }
+      handleResume(false)
+    }
+    const onOnline=()=>{
+      if(typeof document!=='undefined'&&document.visibilityState==='hidden')return
+      handleResume(true)
+    }
+    document.addEventListener('visibilitychange',onVisibilityChange)
+    window.addEventListener('online',onOnline)
+    return()=>{
+      document.removeEventListener('visibilitychange',onVisibilityChange)
+      window.removeEventListener('online',onOnline)
+    }
+  },[k])
+  const hasActiveInput=Boolean(k&&data.inputs.some((x:any)=>ACTIVE_RUN_STATUSES.includes(x.status)))
+  useEffect(()=>{
+    if(!k||!streamReady||!hasActiveInput||!pageVisible||isOfflineSnapshot)return
+    const timer=window.setInterval(()=>{
+      if(offlineRef.current)return
+      if(typeof document!=='undefined'&&(document.visibilityState==='hidden'||document.hidden))return
+      if(Date.now()-lastSseAtRef.current>=2_200)void catchUpRef.current(true,true)
+    },2_500)
+    return()=>clearInterval(timer)
+  },[k,streamReady,hasActiveInput,pageVisible,isOfflineSnapshot])
+  const prevTickRef=useRef(tick)
+  const prevChatPulseRef=useRef(app.chatPulse)
+  useEffect(()=>{
+    const tickChanged=prevTickRef.current!==tick
+    const pulseChanged=prevChatPulseRef.current!==app.chatPulse
+    prevTickRef.current=tick
+    prevChatPulseRef.current=app.chatPulse
+    if(tickChanged)void catchUpRef.current(true,true)
+    else if(pulseChanged)void catchUpRef.current(Date.now()-lastSseAtRef.current>=1_000,true)
+  },[tick,app.chatPulse])
   const jump=()=>{
     const el=scroll.current
     if(el)el.scrollTop=el.scrollHeight
