@@ -79,6 +79,7 @@ import type {
 } from './FederationContext';
 import { Studio } from '../Studio';
 import { Runtime, Connections } from '../Systems';
+import { useUpdates } from '../Updates';
 import { Composer } from '../Composer';
 
 const UI_ROOT = join(process.cwd(), 'ui-redesign');
@@ -5872,5 +5873,578 @@ describe('H2 R3 REGRESSION — updates submit scope, partial distribution receip
     expect(css).not.toMatch(/\.fedMachineChatRow\s*>\s*button/);
     expect(css).not.toMatch(/\.fedPinnedRow\s*>\s*button/);
     expect(css).toMatch(/\.fedChatRowButton:focus-visible/);
+  });
+});
+
+describe('H2 RESIDUAL — real <App /> cross-page update POST scope isolation', () => {
+  const usagePayload = {
+    totals: {
+      sessions: 0,
+      requests: 0,
+      succeeded: 0,
+      failed: 0,
+      totalTokens: 0,
+      inputTokens: 0,
+      outputTokens: 0,
+      cacheReadTokens: 0,
+      cacheHitRate: null,
+      costUsd: 0,
+      cacheSavingsUsd: 0,
+      unpricedRequests: 0
+    },
+    availableProviders: [],
+    byModel: [],
+    byProvider: [],
+    byRuntimeKind: [],
+    byRole: [],
+    series: []
+  };
+  const runtimeRow = {
+    runtimeId: 'rt_a',
+    kind: 'codex',
+    brand: { name: 'Codex', icons: {} },
+    version: '1.0.0',
+    executablePath: '/bin/codex',
+    capabilities: { permissionModes: { constraints: {} } }
+  };
+  const updateItem = (latestVersion: string) => ({
+    status: 'update_available',
+    updateAvailable: true,
+    canOneClickUpdate: true,
+    latestVersion,
+    installedVersion: '1.0.0',
+    strategyLabel: 'npm',
+    checkedAt: '2026-12-16T06:00:00.000Z'
+  });
+
+  async function settle(rounds = 100) {
+    for (let i = 0; i < rounds; i += 1) {
+      await act(async () => {
+        await Promise.resolve();
+      });
+    }
+  }
+
+  function setupRealAppGlobals() {
+    const createdEventSources: string[] = [];
+    class MockEventSource extends EventTarget {
+      static readonly CONNECTING = 0;
+      static readonly OPEN = 1;
+      static readonly CLOSED = 2;
+      readonly url: string;
+      readyState = 1;
+      onopen: ((ev: Event) => void) | null = null;
+      onerror: ((ev: Event) => void) | null = null;
+      onmessage: ((ev: MessageEvent) => void) | null = null;
+      constructor(url: string) {
+        super();
+        this.url = url;
+        createdEventSources.push(url);
+      }
+      close() {
+        this.readyState = 2;
+      }
+    }
+    vi.stubGlobal('EventSource', MockEventSource);
+    vi.stubGlobal(
+      'matchMedia',
+      vi.fn(() => ({
+        matches: false,
+        media: '',
+        onchange: null,
+        addListener: vi.fn(),
+        removeListener: vi.fn(),
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+        dispatchEvent: vi.fn()
+      }))
+    );
+    Element.prototype.scrollIntoView = vi.fn();
+    return { createdEventSources };
+  }
+
+  function buildFederationFixture() {
+    const base = makeSampleStatus();
+    const self = {
+      ...base.self,
+      machineId: 'mch_0',
+      label: '主工作站 A',
+      hostname: 'a.local',
+      isSelf: true,
+      online: true,
+      hasSnapshot: false,
+      endpoints: []
+    };
+    const offline = {
+      ...base.machines[2]!,
+      machineId: 'mch_off',
+      label: '离线快照 B',
+      hostname: 'b-off.local',
+      platform: 'linux',
+      isSelf: false,
+      online: false,
+      hasSnapshot: true,
+      snapshotUpdatedAt: '2026-12-16T04:30:00.000Z',
+      lastSeenAt: '2026-12-16T04:30:00.000Z',
+      queuedOutboxCount: 0,
+      endpoints: []
+    };
+    const online = {
+      ...base.machines[1]!,
+      machineId: 'mch_on',
+      label: '在线机 B',
+      hostname: 'b-on.local',
+      platform: 'darwin',
+      isSelf: false,
+      online: true,
+      hasSnapshot: false,
+      snapshotUpdatedAt: null,
+      lastSeenAt: '2026-12-16T06:00:00.000Z',
+      queuedOutboxCount: 0,
+      endpoints: []
+    };
+    const fedStatus: FederationStatus = { ...base, self, machines: [self, offline, online] };
+    const panorama = makePanorama(
+      [
+        makePanoramaMachine('mch_0', {
+          label: '主工作站 A',
+          hostname: 'a.local',
+          isSelf: true,
+          online: true,
+          reachability: 'local'
+        }),
+        makePanoramaMachine('mch_off', {
+          label: '离线快照 B',
+          hostname: 'b-off.local',
+          online: false,
+          reachability: 'offline_snapshot',
+          snapshotUpdatedAt: '2026-12-16T04:30:00.000Z'
+        }),
+        makePanoramaMachine('mch_on', {
+          label: '在线机 B',
+          hostname: 'b-on.local',
+          online: true
+        })
+      ],
+      { isFederated: true }
+    );
+    return { fedStatus, panorama };
+  }
+
+  function installRealAppFetch(opts: {
+    fedStatus: FederationStatus;
+    panorama: FederationPanorama;
+    updatesFor: (scope: string) => { items: Record<string, any>; jobs: any[] };
+  }) {
+    const calls: string[] = [];
+    const pendingPosts: Array<{
+      resolve: (r: Response) => void;
+      reject: (e: any) => void;
+      body: any;
+      url: string;
+    }> = [];
+    const fetchMock = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const rawUrl = String(input);
+      const method = init?.method ?? 'GET';
+      calls.push(`${method} ${rawUrl}`);
+      const parsedUrl = new URL(rawUrl, 'http://localhost');
+      const scoped = /^\/api\/m\/([^/]+)(\/.*)?$/.exec(parsedUrl.pathname);
+      const scope = scoped ? decodeURIComponent(scoped[1]!) : 'self';
+      const path = scoped ? scoped[2] || '/' : parsedUrl.pathname.replace(/^\/api/, '') || '/';
+      if (parsedUrl.pathname === '/api/remote/status') {
+        return Promise.resolve(
+          jsonResponse({
+            ok: true,
+            data: {
+              authenticated: true,
+              authMode: 'local_loopback',
+              remoteEnabled: false,
+              machineId: 'mch_0',
+              machineLabel: '主工作站 A'
+            }
+          })
+        );
+      }
+      if (parsedUrl.pathname === '/api/federation/status') {
+        return Promise.resolve(jsonResponse({ ok: true, data: opts.fedStatus }));
+      }
+      if (parsedUrl.pathname === '/api/federation/panorama') {
+        return Promise.resolve(jsonResponse({ ok: true, data: opts.panorama }));
+      }
+      if (path === '/runtimes/updates' && method === 'GET') {
+        return Promise.resolve(jsonResponse({ ok: true, data: opts.updatesFor(scope) }));
+      }
+      if (path === '/runtimes/updates/batch' && method === 'POST') {
+        return new Promise<Response>((resolve, reject) => {
+          pendingPosts.push({
+            resolve,
+            reject,
+            body: JSON.parse(String(init?.body || '{}')),
+            url: rawUrl
+          });
+        });
+      }
+      if (path === '/runtimes/usage' && method === 'GET') {
+        return Promise.resolve(jsonResponse({ ok: true, data: usagePayload }));
+      }
+      if (path === '/runtimes' && method === 'GET') {
+        return Promise.resolve(
+          jsonResponse({ ok: true, data: [runtimeRow], preferences: {} })
+        );
+      }
+      if (path === '/local-apps' && method === 'GET') {
+        return Promise.resolve(jsonResponse({ ok: true, data: { apps: [] } }));
+      }
+      return Promise.resolve(jsonResponse({ ok: true, data: [] }));
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    return { calls, pendingPosts, fetchMock };
+  }
+
+  async function startDelayedBatch(
+    pendingPosts: Array<{ resolve: (r: Response) => void; reject: (e: any) => void; body: any; url: string }>
+  ) {
+    const findButton = (text: string) =>
+      [...container.querySelectorAll('button')].find((b) => b.textContent?.includes(text)) as
+        | HTMLButtonElement
+        | undefined;
+    const batchBtn = findButton('全部更新 (1)');
+    expect(batchBtn).not.toBeUndefined();
+    expect(batchBtn?.disabled).toBe(false);
+    click(batchBtn);
+    await settle(4);
+    const confirmBtn = [...document.querySelectorAll('.confirmBox button')].find((b) =>
+      b.textContent?.includes('开始更新')
+    ) as HTMLButtonElement | undefined;
+    expect(confirmBtn).not.toBeUndefined();
+    click(confirmBtn);
+    await settle(6);
+    expect(pendingPosts).toHaveLength(1);
+  }
+
+  async function runCrossPageScenario(params: {
+    targetMachineId: 'mch_off' | 'mch_on';
+    offline: boolean;
+    outcome: 'reject' | 'resolve';
+  }) {
+    const { targetMachineId, offline, outcome } = params;
+    const { createdEventSources } = setupRealAppGlobals();
+    const { fedStatus, panorama } = buildFederationFixture();
+    const env = installRealAppFetch({
+      fedStatus,
+      panorama,
+      updatesFor: (scope) => ({
+        items: scope === 'mch_on' ? { rt_a: updateItem('3.0.0') } : scope === 'self' ? { rt_a: updateItem('2.0.0') } : {},
+        jobs: []
+      })
+    });
+    history.replaceState({}, '', '/runtimes');
+    render(<App />);
+    await settle();
+    expect(location.pathname).toBe('/runtimes');
+    expect([...container.querySelectorAll('button')].some((b) => b.textContent?.includes('全部更新 (1)'))).toBe(true);
+
+    // 1) Start a delayed batch POST on machine A (/api/runtimes/updates/batch).
+    await startDelayedBatch(env.pendingPosts);
+    expect(env.pendingPosts[0]!.url).toBe('/api/runtimes/updates/batch');
+    expect(env.pendingPosts[0]!.body).toEqual({ runtimeIds: ['rt_a'] });
+
+    // 2) Navigate to /connections, unmounting <Runtime /> / useUpdates().
+    const navConnections = container.querySelector('.switcher button[title="连接与凭据"]') as HTMLButtonElement;
+    expect(navConnections).not.toBeNull();
+    click(navConnections);
+    await settle();
+    expect(location.pathname).toBe('/connections');
+    expect(container.querySelector('.runtimePage')).toBeNull();
+    expect(container.querySelector('.updateReceipt')).toBeNull();
+
+    // 3) On /connections switch to machine B (offline snapshot or online).
+    const bRow = container.querySelector(
+      `.fedSysMachineRow[data-machine-id="${targetMachineId}"]`
+    ) as HTMLButtonElement;
+    expect(bRow).not.toBeNull();
+    click(bRow);
+    await settle(120);
+    expect(location.pathname).toBe('/connections');
+    expect(
+      container.querySelector(`.fedSysMachineRow[data-machine-id="${targetMachineId}"]`)?.getAttribute('aria-selected')
+    ).toBe('true');
+    // B's own page refresh loaded (sanity), but never the updates endpoint.
+    expect(env.calls.some((c) => c === `GET /api/m/${targetMachineId}/runtimes`)).toBe(true);
+    expect(env.calls.filter((c) => c.includes(`/api/m/${targetMachineId}/runtimes/updates`))).toEqual([]);
+    if (offline) {
+      // Offline snapshot B: shell and Updates must not open any SSE stream.
+      expect(createdEventSources.filter((u) => u.includes(`/api/m/${targetMachineId}/`))).toEqual([]);
+    } else {
+      // Online B: exactly one shell SSE for B from App; no Updates/runtimeEvents stream while unmounted.
+      expect(createdEventSources.filter((u) => u === `/api/m/${targetMachineId}/ui-events`)).toHaveLength(1);
+    }
+
+    const callsBeforeOutcome = env.calls.length;
+    const sseBeforeOutcome = createdEventSources.length;
+    notices.length = 0;
+    // 4) Settle the delayed A POST while the user stays on /connections with B selected.
+    await act(async () => {
+      if (outcome === 'reject') {
+        env.pendingPosts[0]!.reject(Object.assign(new Error('旧机 A 更新请求失败'), { status: 500 }));
+      } else {
+        env.pendingPosts[0]!.resolve(
+          jsonResponse({
+            ok: true,
+            data: {
+              jobs: [
+                {
+                  jobId: 'job_old_a',
+                  runtimeId: 'rt_a',
+                  kind: 'codex',
+                  status: 'succeeded',
+                  previousVersion: '1.0.0',
+                  currentVersion: '2.0.0',
+                  targetVersion: '2.0.0',
+                  migratedRuntimeConfigIds: [],
+                  queuedAt: '2026-12-16T00:00:00.000Z',
+                  strategyLabel: 'npm'
+                }
+              ]
+            }
+          })
+        );
+      }
+      await Promise.resolve();
+    });
+    await settle();
+
+    // No stale A notice/toast/alert, no B updates GET/refetch, no new SSE.
+    expect(notices).toEqual([]);
+    expect(container.querySelector('.toast')?.textContent ?? '').not.toContain('更新未完成');
+    expect(container.querySelector('.toast')?.textContent ?? '').not.toContain('已更新至');
+    expect(env.calls.slice(callsBeforeOutcome).filter((c) => c.includes('runtimes/updates'))).toEqual([]);
+    expect(env.calls.slice(callsBeforeOutcome).filter((c) => c.includes('ui-events'))).toEqual([]);
+    expect(createdEventSources.length).toBe(sseBeforeOutcome);
+    expect(container.querySelector('[role="alert"]')?.textContent ?? '').not.toContain('更新未完成');
+    if (!offline) {
+      expect(createdEventSources.filter((u) => u === `/api/m/${targetMachineId}/ui-events`)).toHaveLength(1);
+    }
+
+    // 5) Switch back to /runtimes and verify B shows no A jobs/errors/pending residues.
+    const callsBeforeReenter = env.calls.length;
+    const navRuntimes = container.querySelector('.switcher button[title="运行时"]') as HTMLButtonElement;
+    expect(navRuntimes).not.toBeNull();
+    click(navRuntimes);
+    await settle(120);
+    expect(location.pathname).toBe('/runtimes');
+    const findButton = (text: string) =>
+      [...container.querySelectorAll('button')].find((b) => b.textContent?.includes(text)) as
+        | HTMLButtonElement
+        | undefined;
+    expect(
+      container.querySelector('.fedSysMachineRow[aria-selected="true"]')?.getAttribute('data-machine-id')
+    ).toBe(targetMachineId);
+    const bUpdatesCalls = env.calls
+      .slice(callsBeforeReenter)
+      .filter((c) => c.includes(`/api/m/${targetMachineId}/runtimes/updates`));
+    if (offline) {
+      expect(bUpdatesCalls).toEqual([]);
+      expect(findButton('离线快照只读')?.disabled).toBe(true);
+      expect(container.querySelector('.updateReceipt')).toBeNull();
+    } else {
+      expect(bUpdatesCalls).toHaveLength(1);
+      expect(findButton('全部更新 (1)')?.disabled).toBe(false);
+      expect(container.querySelector('.updateReceipt')).toBeNull();
+    }
+    const runtimeText = container.querySelector('.runtimePage')?.textContent || '';
+    expect(runtimeText).not.toContain('更新未完成');
+    expect(runtimeText).not.toContain('旧机 A 更新请求失败');
+    expect(runtimeText).not.toContain('job_old_a');
+    expect(container.querySelector('.runtimePage [role="alert"]')).toBeNull();
+  }
+
+  it('residual-CR-01 offline B + reject: stale A POST rejection after cross-page switch emits no A notice, B updates GET or SSE', async () => {
+    await runCrossPageScenario({ targetMachineId: 'mch_off', offline: true, outcome: 'reject' });
+  });
+
+  it('residual-CR-01 offline B + resolve: stale A POST success after cross-page switch emits no A notice, B updates GET or SSE', async () => {
+    await runCrossPageScenario({ targetMachineId: 'mch_off', offline: true, outcome: 'resolve' });
+  });
+
+  it('residual-CR-01 online B + reject: stale A POST rejection after cross-page switch emits no A notice, B updates GET or extra SSE', async () => {
+    await runCrossPageScenario({ targetMachineId: 'mch_on', offline: false, outcome: 'reject' });
+  });
+
+  it('residual-CR-01 online B + resolve: stale A POST success after cross-page switch emits no A notice, B updates GET or extra SSE', async () => {
+    await runCrossPageScenario({ targetMachineId: 'mch_on', offline: false, outcome: 'resolve' });
+  });
+
+  it('residual-CR-01 positive: same-machine /runtimes -> /connections -> /runtimes preserves real jobs/pending and refreshes without reset', async () => {
+    const { createdEventSources } = setupRealAppGlobals();
+    const { fedStatus, panorama } = buildFederationFixture();
+    const oldJob = {
+      jobId: 'job_old_fail',
+      runtimeId: 'rt_a',
+      kind: 'codex',
+      status: 'failed',
+      previousVersion: '1.0.0',
+      migratedRuntimeConfigIds: [],
+      queuedAt: '2026-12-16T00:00:00.000Z',
+      strategyLabel: 'npm',
+      displayCommand: 'npm i -g codex',
+      errorMessage: '旧任务失败'
+    };
+    const newJob = {
+      jobId: 'job_new_fail',
+      runtimeId: 'rt_a',
+      kind: 'codex',
+      status: 'failed',
+      previousVersion: '1.0.0',
+      migratedRuntimeConfigIds: [],
+      queuedAt: '2026-12-16T00:01:00.000Z',
+      strategyLabel: 'npm',
+      displayCommand: 'npm i -g codex',
+      errorMessage: '新任务失败'
+    };
+    let currentJobs: any[] = [oldJob];
+    let updatesGetCount = 0;
+    const calls: string[] = [];
+    const pendingPosts: Array<{
+      resolve: (r: Response) => void;
+      reject: (e: any) => void;
+      body: any;
+      url: string;
+    }> = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+        const rawUrl = String(input);
+        const method = init?.method ?? 'GET';
+        calls.push(`${method} ${rawUrl}`);
+        const parsedUrl = new URL(rawUrl, 'http://localhost');
+        const scoped = /^\/api\/m\/([^/]+)(\/.*)?$/.exec(parsedUrl.pathname);
+        const path = scoped ? scoped[2] || '/' : parsedUrl.pathname.replace(/^\/api/, '') || '/';
+        if (parsedUrl.pathname === '/api/remote/status') {
+          return Promise.resolve(
+            jsonResponse({
+              ok: true,
+              data: {
+                authenticated: true,
+                authMode: 'local_loopback',
+                remoteEnabled: false,
+                machineId: 'mch_0',
+                machineLabel: '主工作站 A'
+              }
+            })
+          );
+        }
+        if (parsedUrl.pathname === '/api/federation/status') {
+          return Promise.resolve(jsonResponse({ ok: true, data: fedStatus }));
+        }
+        if (parsedUrl.pathname === '/api/federation/panorama') {
+          return Promise.resolve(jsonResponse({ ok: true, data: panorama }));
+        }
+        if (path === '/runtimes/updates' && method === 'GET') {
+          updatesGetCount += 1;
+          return Promise.resolve(
+            jsonResponse({ ok: true, data: { items: { rt_a: updateItem('2.0.0') }, jobs: currentJobs } })
+          );
+        }
+        if (path === '/runtimes/updates/batch' && method === 'POST') {
+          return new Promise<Response>((resolve, reject) => {
+            pendingPosts.push({
+              resolve,
+              reject,
+              body: JSON.parse(String(init?.body || '{}')),
+              url: rawUrl
+            });
+          });
+        }
+        if (path === '/runtimes/usage' && method === 'GET') {
+          return Promise.resolve(jsonResponse({ ok: true, data: usagePayload }));
+        }
+        if (path === '/runtimes' && method === 'GET') {
+          return Promise.resolve(jsonResponse({ ok: true, data: [runtimeRow], preferences: {} }));
+        }
+        if (path === '/local-apps' && method === 'GET') {
+          return Promise.resolve(jsonResponse({ ok: true, data: { apps: [] } }));
+        }
+        return Promise.resolve(jsonResponse({ ok: true, data: [] }));
+      })
+    );
+
+    history.replaceState({}, '', '/runtimes');
+    render(<App />);
+    await settle();
+    expect(location.pathname).toBe('/runtimes');
+    const findButton = (text: string) =>
+      [...container.querySelectorAll('button')].find((b) => b.textContent?.includes(text)) as
+        | HTMLButtonElement
+        | undefined;
+    expect(updatesGetCount).toBe(1);
+    expect(container.querySelector('.updateReceipt')?.textContent || '').toContain('旧任务失败');
+    expect(findButton('全部更新 (1)')?.disabled).toBe(false);
+    expect(createdEventSources.filter((u) => u === '/api/ui-events')).toHaveLength(2);
+
+    // Start delayed batch -> pending rt_a in singleton state.
+    await startDelayedBatch(pendingPosts);
+    expect(findButton('全部更新 (0)')?.disabled).toBe(true);
+
+    // Leave /runtimes for /connections without changing machine, then return.
+    click(container.querySelector('.switcher button[title="连接与凭据"]') as HTMLButtonElement);
+    await settle();
+    expect(location.pathname).toBe('/connections');
+    expect(container.querySelector('.runtimePage')).toBeNull();
+    expect(updatesGetCount).toBe(1);
+
+    click(container.querySelector('.switcher button[title="运行时"]') as HTMLButtonElement);
+    await settle(120);
+    expect(location.pathname).toBe('/runtimes');
+    // Same-machine re-entry refreshes updates but preserves pending state (no reset / still busy).
+    expect(updatesGetCount).toBe(2);
+    expect(findButton('全部更新 (0)')?.disabled).toBe(true);
+    expect(container.querySelector('.updateReceipt')?.textContent || '').toContain('旧任务失败');
+    expect(createdEventSources.filter((u) => u === '/api/ui-events')).toHaveLength(2);
+
+    // The original scope A POST still belongs to this same scope and is accepted.
+    currentJobs = [newJob];
+    await act(async () => {
+      pendingPosts[0]!.resolve(jsonResponse({ ok: true, data: { jobs: [newJob] } }));
+      await Promise.resolve();
+    });
+    await settle();
+    expect(updatesGetCount).toBe(3);
+    expect(notices).toEqual([]);
+    const finalReceipt = container.querySelector('.updateReceipt')?.textContent || '';
+    expect(finalReceipt).toContain('新任务失败');
+    expect(finalReceipt).not.toContain('旧任务失败');
+    // Pending cleared after failure resolution; update target is selectable again.
+    expect(findButton('全部更新 (1)')?.disabled).toBe(false);
+    expect(container.querySelector('.runtimePage [role="alert"]')?.textContent || '').toContain('新任务失败');
+
+    // Clear the module submit timer deterministically via an offline observe reset.
+    render(null);
+    act(() => setActiveMachineScope('mch_cleanup', undefined, true));
+    const cleanupFed = makeMockFederation(
+      makePanorama([
+        makePanoramaMachine('mch_cleanup', {
+          isSelf: true,
+          online: false,
+          reachability: 'offline_snapshot',
+          snapshotUpdatedAt: '2026-12-16T06:00:00.000Z'
+        })
+      ]),
+      {
+        activeScopeKey: 'mch_cleanup',
+        activeScopeMachineId: 'mch_cleanup',
+        isOfflineSnapshot: true
+      }
+    );
+    function UpdatesCleanupProbe() {
+      useUpdates([]);
+      return null;
+    }
+    render(
+      <ctx.Provider value={makeBaseApp(cleanupFed, { refresh: vi.fn(async () => undefined) })}>
+        <UpdatesCleanupProbe />
+      </ctx.Provider>
+    );
+    await settle(4);
   });
 });

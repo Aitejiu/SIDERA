@@ -1,7 +1,7 @@
 import {askConfirm} from './core'
 import {useEffect,useRef,useState,useSyncExternalStore} from 'react'
 import {ArrowUp,ArrowUpCircle,CheckCircle2,RefreshCw,Copy,Clock3,LoaderCircle,CircleAlert,X} from 'lucide-react'
-import {api,clock,copyText,run,notice,useApp,runtimeEvents,Row} from './core'
+import {api,apiUrl,clock,copyText,run,notice,useApp,runtimeEvents,Row} from './core'
 
 type Job=Row & {jobId:string,runtimeId:string,status:'queued'|'running'|'succeeded'|'failed'}
 type State={
@@ -41,6 +41,8 @@ let updatesEpoch=0
 let currentScopeKey='self'
 let observedScope=''
 let observedOffline=false
+let observedPrefix=''
+const liveScopePrefix=()=>apiUrl('')
 let boundEvents:any
 let boundChanged:any
 let boundOpen:any
@@ -57,32 +59,39 @@ function detachUpdateEvents(){
 async function readUpdates(force=false){
  clearTimeout(timer)
  if(currentOffline)return
+ const reqPrefix=liveScopePrefix()
+ if(reqPrefix!==observedPrefix)return
  if(state.checking){again=true;return}
  const epoch=updatesEpoch
  publish({checking:true})
  try{
   const {items,jobs}=await api('runtimes/updates?refresh='+(force?1:0))
-  if(epoch!==updatesEpoch)return
+  if(epoch!==updatesEpoch||reqPrefix!==liveScopePrefix())return
   const next=unique(Object.values<Job>(jobs))
   const changed=next.some(j=>j.status==='succeeded'&&!state.jobs.some(old=>old.jobId===j.jobId&&old.status==='succeeded'))
   const initialized=Object.keys(state.items).length>0
   publish({items,jobs:next,failed:false})
   if(changed&&initialized)void run(refreshCatalog)
  }catch{
-  if(epoch===updatesEpoch)publish({failed:true})
+  if(epoch===updatesEpoch&&reqPrefix===liveScopePrefix())publish({failed:true})
  }finally{
-  if(epoch!==updatesEpoch)return
+  if(epoch!==updatesEpoch||reqPrefix!==liveScopePrefix())return
   publish({checking:false})
   if(again){again=false;void readUpdates()}
-  else if(state.pending.length||state.jobs.some(active))timer=window.setTimeout(readUpdates,1800)
+  else if(state.pending.length||state.jobs.some(active))timer=window.setTimeout(()=>{
+   if(liveScopePrefix()!==reqPrefix)return
+   void readUpdates()
+  },1800)
  }
 }
 function observe(refresh,scopeKey='self',offline=false){
  refreshCatalog=refresh
- if(observedScope!==scopeKey||observedOffline!==offline){
+ const prefix=liveScopePrefix()
+ if(observedScope!==scopeKey||observedOffline!==offline||observedPrefix!==prefix){
   observedScope=scopeKey
   currentScopeKey=scopeKey
   observedOffline=offline
+  observedPrefix=prefix
   currentOffline=offline
   updatesEpoch+=1
   clearTimeout(timer)
@@ -114,12 +123,17 @@ async function submit(ids:string[],single:boolean,refresh,go){
  if(currentOffline||!ids.length||ids.some(busy))return
  const submitEpoch=updatesEpoch
  const submitScopeKey=currentScopeKey
- const isCurrentSubmit=()=>submitEpoch===updatesEpoch&&submitScopeKey===currentScopeKey&&!currentOffline
+ const submitPrefix=liveScopePrefix()
+ const isCurrentSubmit=()=>submitEpoch===updatesEpoch&&submitScopeKey===currentScopeKey&&submitPrefix===liveScopePrefix()&&!currentOffline
  const errors={...state.errors}
  ids.forEach(id=>delete errors[id])
  publish({pending:[...state.pending,...ids],errors})
  clearTimeout(timer)
- timer=window.setTimeout(readUpdates,1800)
+ timer=window.setTimeout(()=>{
+  const livePrefix=liveScopePrefix()
+  if(livePrefix!==submitPrefix||(!listeners.size&&livePrefix!==observedPrefix))return
+  void readUpdates()
+ },1800)
  const id=ids[0]
  try{
   if(single){
