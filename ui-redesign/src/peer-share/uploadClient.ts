@@ -460,6 +460,7 @@ export interface TransferTask {
   readonly sourceChatId?: string | null;
   readonly sourcePath?: string | null;
   readonly scopePrefix?: string;
+  readonly postDispatched?: boolean;
   readonly streamingStarted?: boolean;
   readonly cancelling?: boolean;
   readonly cancelRequested?: boolean;
@@ -513,7 +514,8 @@ const claimedServerJobIds = new Set<string>();
 const seenHistoricalJobIds = new Map<string, Set<string>>();
 const knownInFlightJobsByScope = new Map<string, Map<string, NormalizedJobEntry>>();
 const ambiguousJobIdsByScope = new Map<string, Set<string>>();
-const scopeBaselineInitialized = new Set<string>();
+const scopeBaselineVerified = new Set<string>();
+const scopeLegacyNoJobsEndpoint = new Set<string>();
 const scopeBaselinePromises = new Map<string, Promise<void>>();
 const pendingCancelTasks = new Map<string, PendingCancelEntry>();
 const cancelReconcileTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -551,7 +553,8 @@ export function clearTransfers(): void {
   seenHistoricalJobIds.clear();
   knownInFlightJobsByScope.clear();
   ambiguousJobIdsByScope.clear();
-  scopeBaselineInitialized.clear();
+  scopeBaselineVerified.clear();
+  scopeLegacyNoJobsEndpoint.clear();
   scopeBaselinePromises.clear();
   for (const entry of pendingCancelTasks.values()) clearTimeout(entry.timer);
   pendingCancelTasks.clear();
@@ -594,6 +597,7 @@ export function beginTransfer(input: {
         : undefined;
   speedMeta.delete(taskId);
   removePendingCancel(taskId);
+  const isSendTask = input.kind === 'send';
   if (input.serverJobId) claimedServerJobIds.add(input.serverJobId);
   const existing = tasks.find((t) => t.id === taskId);
   if (existing) {
@@ -613,8 +617,10 @@ export function beginTransfer(input: {
               sourcePath: input.sourcePath !== undefined ? input.sourcePath : t.sourcePath,
               scopePrefix: normalizedScope ?? t.scopePrefix,
               startedAtMs: input.startedAtMs ?? now,
-              streamingStarted:
-                input.streamingStarted === undefined
+              postDispatched: isSendTask ? false : t.postDispatched,
+              streamingStarted: isSendTask
+                ? false
+                : input.streamingStarted === undefined
                   ? t.streamingStarted
                   : input.streamingStarted,
               total: input.total ?? t.total,
@@ -652,7 +658,11 @@ export function beginTransfer(input: {
     sourcePath: input.sourcePath ?? null,
     scopePrefix: normalizedScope,
     startedAtMs: input.startedAtMs ?? now,
-    ...(input.streamingStarted === undefined ? {} : { streamingStarted: input.streamingStarted }),
+    ...(isSendTask
+      ? { postDispatched: false, streamingStarted: false }
+      : input.streamingStarted === undefined
+        ? {}
+        : { streamingStarted: input.streamingStarted }),
     loaded: 0,
     total: input.total ?? 0,
     percent: 0,
@@ -666,6 +676,13 @@ export function beginTransfer(input: {
   };
   publish([...tasks, task]);
   return taskId;
+}
+
+export function markSendDispatched(taskId: string): void {
+  const task = tasks.find((t) => t.id === taskId);
+  if (!task || task.kind !== 'send') return;
+  if (task.status === 'done' || task.status === 'error' || task.status === 'cancelled') return;
+  updateTransfer(taskId, { postDispatched: true, streamingStarted: true });
 }
 
 export function updateTransfer(taskId: string, patch: Partial<TransferTask>): void {
@@ -943,6 +960,25 @@ async function runCancelReconcileAttempt(taskId: string, attempt: number): Promi
     if (!current.serverCancelDispatched) void cancelServerJobTask(taskId);
     return;
   }
+  if (!scopeBaselineVerified.has(normalizePrefix(current.scopePrefix))) {
+    // Without a verified pre-send baseline, field matching is forbidden. Do not query
+    // or register a late-cancel hook that could later kill a pre-existing remote job.
+    const message = '取消请求已发出，但未能确认服务端任务状态，请检查目标机器。';
+    updateTransfer(taskId, {
+      status: 'error',
+      error: message,
+      cancelling: false,
+      cancelRequested: false,
+      serverCancelDispatched: false,
+      cancel: undefined,
+      onConfirmRelay: undefined,
+      relayConfirm: undefined,
+      bytesPerSecond: 0,
+      message: undefined
+    });
+    notice(message);
+    return;
+  }
   let jobs: any[] | null = null;
   try {
     jobs = await fetchServerJobs(current.scopePrefix);
@@ -1005,6 +1041,32 @@ export function cancelTransfer(taskId: string): void {
   if (task.kind === 'send') {
     if (task.serverJobId) {
       void cancelServerJobTask(taskId);
+      return;
+    }
+    if (task.postDispatched !== true) {
+      // POST /send was never dispatched (e.g. still awaiting the pre-send baseline).
+      // No remote task can exist: cancel purely locally with zero remote side effects.
+      clearCancelReconcileTimer(taskId);
+      const cancelFn = task.cancel;
+      updateTransfer(taskId, {
+        status: 'cancelled',
+        percent: 0,
+        cancelling: false,
+        cancelRequested: false,
+        serverCancelDispatched: false,
+        streamingStarted: false,
+        cancel: undefined,
+        onConfirmRelay: undefined,
+        relayConfirm: undefined,
+        bytesPerSecond: 0,
+        error: undefined,
+        message: undefined
+      });
+      try {
+        cancelFn?.();
+      } catch {
+        /* ignore abort errors */
+      }
       return;
     }
     if (task.status === 'confirm_relay') {
@@ -1272,6 +1334,7 @@ function scopeHasOtherLocalUnboundSendCandidate(
   for (const task of tasks) {
     if (task.id === excludeTaskId) continue;
     if (task.kind !== 'send' || task.direction !== 'send') continue;
+    if (task.postDispatched !== true) continue;
     if (task.serverJobId || task.status !== 'active') continue;
     if (normalizePrefix(task.scopePrefix) === scope) return true;
   }
@@ -1292,7 +1355,9 @@ export function ensureScopeBaselineBeforeSend(
   excludeTaskId?: string
 ): Promise<void> {
   const scope = normalizePrefix(scopePrefix);
-  if (scopeBaselineInitialized.has(scope)) return Promise.resolve();
+  if (scopeBaselineVerified.has(scope) || scopeLegacyNoJobsEndpoint.has(scope)) {
+    return Promise.resolve();
+  }
   const existing = scopeBaselinePromises.get(scope);
   if (existing) return existing;
   if (scopeHasOtherLocalUnboundSendCandidate(scope, excludeTaskId)) return Promise.resolve();
@@ -1302,10 +1367,10 @@ export function ensureScopeBaselineBeforeSend(
       const jobs = await fetchServerJobs(scope);
       const entries = normalizeJobEntries(jobs);
       refreshKnownInFlightSnapshot(entries, scope, true);
-      scopeBaselineInitialized.add(scope);
+      scopeBaselineVerified.add(scope);
     } catch (err: any) {
       if (err?.status === 404 || err?.status === 415) {
-        scopeBaselineInitialized.add(scope);
+        scopeLegacyNoJobsEndpoint.add(scope);
       }
     } finally {
       if (scopeBaselinePromises.get(scope) === promise) scopeBaselinePromises.delete(scope);
@@ -1346,6 +1411,7 @@ function localUnboundCandidates(scopePrefix: string): UnboundLocalCandidate[] {
   const out: UnboundLocalCandidate[] = [];
   for (const task of tasks) {
     if (task.kind !== 'send' || task.direction !== 'send') continue;
+    if (task.postDispatched !== true) continue;
     if (task.serverJobId || task.status !== 'active') continue;
     if (normalizePrefix(task.scopePrefix) !== scope) continue;
     out.push(candidateFromTask(task));
@@ -1383,7 +1449,9 @@ function candidateMatchesServerJob(
 }
 
 function isBindableInFlightJob(job: NormalizedServerJob, scopePrefix: string): boolean {
-  if (scopeBaselinePromises.has(scopePrefix)) return false;
+  if (!scopeBaselineVerified.has(scopePrefix) || scopeBaselinePromises.has(scopePrefix)) {
+    return false;
+  }
   return Boolean(
     job.jobId &&
       job.direction === 'send' &&
@@ -1453,6 +1521,20 @@ function refreshKnownInFlightSnapshot(
   knownInFlightJobsByScope.set(scope, nextActive);
 }
 
+function markAmbiguousWhenMultiple(
+  candidate: UnboundLocalCandidate,
+  matchingEntries: readonly NormalizedJobEntry[],
+  scopePrefix: string
+): boolean {
+  if (matchingEntries.length < 2) return false;
+  markCandidateAmbiguous(
+    candidate,
+    matchingEntries.map((entry) => entry.normalized.jobId!),
+    scopePrefix
+  );
+  return true;
+}
+
 function evaluateAmbiguityForScope(scopePrefix: string): void {
   const scope = normalizePrefix(scopePrefix);
   const candidates = localUnboundCandidates(scope);
@@ -1471,13 +1553,7 @@ function evaluateAmbiguityForScope(scopePrefix: string): void {
     const matching = entries.filter((entry) =>
       candidateMatchesServerJob(candidate, entry.normalized, scope)
     );
-    if (matching.length >= 2) {
-      markCandidateAmbiguous(
-        candidate,
-        matching.map((entry) => entry.normalized.jobId!),
-        scope
-      );
-    }
+    markAmbiguousWhenMultiple(candidate, matching, scope);
   }
 }
 
@@ -1499,14 +1575,7 @@ function bindKnownInFlightJobs(
     const matchingJobs = bindableEntries.filter((entry) =>
       candidateMatchesServerJob(candidate, entry.normalized, scope)
     );
-    if (matchingJobs.length >= 2) {
-      markCandidateAmbiguous(
-        candidate,
-        matchingJobs.map((entry) => entry.normalized.jobId!),
-        scope
-      );
-      continue;
-    }
+    if (markAmbiguousWhenMultiple(candidate, matchingJobs, scope)) continue;
     if (matchingJobs.length === 1) jobsByCandidate.set(candidate.taskId, matchingJobs);
   }
   const eligibleCandidates = localUnboundCandidates(scope).filter(
@@ -1588,12 +1657,7 @@ function findMatchingServerJobForTask(
       candidateMatchesServerJob(candidate, entry.normalized, scopePrefix)
   );
   if (matchingForTask.length === 0) return { kind: 'none' };
-  if (matchingForTask.length > 1) {
-    markCandidateAmbiguous(
-      candidate,
-      matchingForTask.map((entry) => entry.normalized.jobId!),
-      scopePrefix
-    );
+  if (markAmbiguousWhenMultiple(candidate, matchingForTask, scopePrefix)) {
     return { kind: 'ambiguous' };
   }
   const match = matchingForTask[0]!;

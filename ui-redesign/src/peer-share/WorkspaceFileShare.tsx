@@ -20,6 +20,7 @@ import {
   getTransferTask,
   isLegacyRouteMissingError,
   isTransferCancelledError,
+  markSendDispatched,
   requestRelayConfirm,
   scopedApi,
   sendPeerTransfer,
@@ -454,9 +455,10 @@ export function WorkspaceShareModal({
     const modalOpen = aliveRef.current && !handedOffRef.current;
     updateTransfer(taskId, {
       status: 'active',
-      streamingStarted: !useLegacy,
+      ...(useLegacy ? { streamingStarted: false } : {}),
       message: undefined
     });
+    if (!useLegacy) markSendDispatched(taskId);
     if (modalOpen) beginHandoffTimer();
     await attempt(allowRelay, useLegacy, taskId, req, basePrefix, controller);
   }
@@ -772,7 +774,7 @@ export function WorkspaceShareModal({
       targetMachineId: targetMachine.machineId,
       scopePrefix: basePrefix,
       startedAtMs: Date.now(),
-      streamingStarted: true,
+      streamingStarted: false,
       channel: 'auto'
     });
     setBusy(true);

@@ -38,9 +38,11 @@ import {
   confirmRelayTransfer,
   decodeJoinCode,
   encodeJoinCode,
+  ensureScopeBaselineBeforeSend,
   fetchServerJobs,
   getTransferSnapshot,
   getTransferTask,
+  markSendDispatched,
   progressTransfer,
   requestRelayConfirm,
   setTransferCancel,
@@ -1509,6 +1511,9 @@ describe('TransferDock', () => {
     renderNode(<TransferDock />);
     expect(container.querySelector('.transferDock')).toBeNull();
     expect(MockEventSource.instances).toHaveLength(0);
+    fetchMock.mockResolvedValueOnce(jsonResponse({ ok: true, data: { jobs: [] } }));
+    await ensureScopeBaselineBeforeSend('/api/');
+    fetchMock.mockClear();
 
     let taskId = '';
     let cancelled = false;
@@ -1538,7 +1543,7 @@ describe('TransferDock', () => {
     expect(fetchMock).not.toHaveBeenCalled();
 
     act(() => {
-      beginTransfer({
+      const sendId = beginTransfer({
         kind: 'send',
         name: 'report.pdf',
         sourceName: 'report.pdf',
@@ -1548,6 +1553,7 @@ describe('TransferDock', () => {
         scopePrefix: '/api/',
         channel: 'auto'
       });
+      markSendDispatched(sendId);
     });
     expect(MockEventSource.instances).toHaveLength(1);
     expect(MockEventSource.instances[0].url).toBe('/api/peer-transfer/events');
@@ -2424,7 +2430,14 @@ describe('I2 R2 regression — share modal non-blocking, legacy honesty, SSE & c
   });
 
   it('binds concurrent send events only by exact unique (direction, targetMachineId, filename) and keeps native SSE reconnect on error', async () => {
+    stubFetch((url, method) => {
+      if (url === '/api/peer-transfer/jobs' && method === 'GET') {
+        return jsonResponse({ ok: true, data: { jobs: [] } });
+      }
+      return undefined;
+    });
     renderNode(<TransferDock />);
+    await ensureScopeBaselineBeforeSend('/api/');
     let idA = '';
     let idB = '';
     act(() => {
@@ -2448,6 +2461,8 @@ describe('I2 R2 regression — share modal non-blocking, legacy honesty, SSE & c
         scopePrefix: '/api/',
         channel: 'auto'
       });
+      markSendDispatched(idA);
+      markSendDispatched(idB);
     });
     expect(MockEventSource.instances).toHaveLength(1);
     const source = MockEventSource.instances[0] as any;
@@ -2546,7 +2561,7 @@ describe('I2 R2 regression — share modal non-blocking, legacy honesty, SSE & c
     });
     renderNode(<TransferDock />);
     act(() => {
-      beginTransfer({
+      const hideId = beginTransfer({
         id: 'task-hide',
         kind: 'send',
         name: 'report.pdf',
@@ -2558,6 +2573,7 @@ describe('I2 R2 regression — share modal non-blocking, legacy honesty, SSE & c
         scopePrefix: '/api/',
         channel: 'auto'
       });
+      markSendDispatched(hideId);
     });
     expect(MockEventSource.instances).toHaveLength(1);
     visibilityValue = 'hidden';
@@ -2591,7 +2607,7 @@ describe('I2 R2 regression — share modal non-blocking, legacy honesty, SSE & c
     });
     renderNode(<TransferDock />);
     act(() => {
-      beginTransfer({
+      const failId = beginTransfer({
         id: 'task-cancel-fail',
         kind: 'send',
         name: 'report.pdf',
@@ -2603,6 +2619,7 @@ describe('I2 R2 regression — share modal non-blocking, legacy honesty, SSE & c
         scopePrefix: '/api/',
         channel: 'auto'
       });
+      markSendDispatched(failId);
     });
     click(container.querySelector('button[aria-label="取消传输 report.pdf"]'));
     await flush(10);
@@ -3101,6 +3118,7 @@ describe('I2 R3 regression — config retry, upload handoff, cancel reconcile & 
       }
       if (url === '/api/peer-transfer/jobs' && method === 'GET') {
         jobsGets += 1;
+        if (jobsGets === 1) return jsonResponse({ ok: true, data: { jobs: [] } });
         return jsonResponse({ error: 'internal_error', message: 'unreachable' }, 503);
       }
       return undefined;
@@ -3145,8 +3163,13 @@ describe('I2 R3 regression — config retry, upload handoff, cancel reconcile & 
     const now = Date.now();
     const oldCreatedAt = new Date(now - 5 * 60_000).toISOString();
     let jobsGets = 0;
+    let baselineServed = false;
     stubFetch((url, method) => {
       if (url === '/api/peer-transfer/jobs' && method === 'GET') {
+        if (!baselineServed) {
+          baselineServed = true;
+          return jsonResponse({ ok: true, data: { jobs: [] } });
+        }
         jobsGets += 1;
         return jsonResponse({
           ok: true,
@@ -3171,6 +3194,7 @@ describe('I2 R3 regression — config retry, upload handoff, cancel reconcile & 
       return undefined;
     });
     renderNode(<TransferDock />);
+    await ensureScopeBaselineBeforeSend('/api/');
     let taskId = '';
     act(() => {
       taskId = beginTransfer({
@@ -3185,9 +3209,9 @@ describe('I2 R3 regression — config retry, upload handoff, cancel reconcile & 
         sourceChatId: 'c1',
         sourcePath: 'report.pdf',
         startedAtMs: now,
-        streamingStarted: true,
         channel: 'auto'
       });
+      markSendDispatched(taskId);
     });
     expect(MockEventSource.instances.filter((source) => !source.closed)).toHaveLength(1);
     visibilityValue = 'hidden';
@@ -3233,8 +3257,10 @@ describe('I2 R3 regression — config retry, upload handoff, cancel reconcile & 
     const recent = new Date().toISOString();
     let apiJobs = 0;
     let remoteJobs = 0;
+    let baselinePhase = true;
     stubFetch((url, method) => {
       if (url === '/api/peer-transfer/jobs' && method === 'GET') {
+        if (baselinePhase) return jsonResponse({ ok: true, data: { jobs: [] } });
         apiJobs += 1;
         return jsonResponse({
           ok: true,
@@ -3259,6 +3285,7 @@ describe('I2 R3 regression — config retry, upload handoff, cancel reconcile & 
         });
       }
       if (url === '/api/m/mch_b/peer-transfer/jobs' && method === 'GET') {
+        if (baselinePhase) return jsonResponse({ ok: true, data: { jobs: [] } });
         remoteJobs += 1;
         return jsonResponse({
           ok: true,
@@ -3285,6 +3312,9 @@ describe('I2 R3 regression — config retry, upload handoff, cancel reconcile & 
       return undefined;
     });
     renderNode(<TransferDock />);
+    await ensureScopeBaselineBeforeSend('/api/');
+    await ensureScopeBaselineBeforeSend('/api/m/mch_b/');
+    baselinePhase = false;
     let idA = '';
     let idB = '';
     let idC = '';
@@ -3301,7 +3331,6 @@ describe('I2 R3 regression — config retry, upload handoff, cancel reconcile & 
         sourceChatId: 'c1',
         sourcePath: 'report.pdf',
         startedAtMs: now,
-        streamingStarted: true,
         channel: 'auto'
       });
       idB = beginTransfer({
@@ -3316,7 +3345,6 @@ describe('I2 R3 regression — config retry, upload handoff, cancel reconcile & 
         sourceChatId: 'c1',
         sourcePath: 'report.pdf',
         startedAtMs: now,
-        streamingStarted: true,
         channel: 'auto'
       });
       idC = beginTransfer({
@@ -3331,9 +3359,11 @@ describe('I2 R3 regression — config retry, upload handoff, cancel reconcile & 
         sourceChatId: 'c1',
         sourcePath: 'other/report.pdf',
         startedAtMs: now,
-        streamingStarted: true,
         channel: 'auto'
       });
+      markSendDispatched(idA);
+      markSendDispatched(idB);
+      markSendDispatched(idC);
     });
     const apiSource = MockEventSource.instances.find(
       (source) => source.url === '/api/peer-transfer/events'
@@ -3385,8 +3415,13 @@ describe('I2 R3 regression — config retry, upload handoff, cancel reconcile & 
   it('CR05: cancelling preflight B never binds or cancels running A when same-source same-path A and B are ambiguous', async () => {
     const recent = new Date().toISOString();
     let jobsGets = 0;
+    let baselineServed = false;
     const calls = stubFetch((url, method) => {
       if (url === '/api/peer-transfer/jobs' && method === 'GET') {
+        if (!baselineServed) {
+          baselineServed = true;
+          return jsonResponse({ ok: true, data: { jobs: [] } });
+        }
         jobsGets += 1;
         return jsonResponse({
           ok: true,
@@ -3413,6 +3448,7 @@ describe('I2 R3 regression — config retry, upload handoff, cancel reconcile & 
       return undefined;
     });
     renderNode(<TransferDock />);
+    await ensureScopeBaselineBeforeSend('/api/');
     let idA = '';
     let idB = '';
     act(() => {
@@ -3428,7 +3464,6 @@ describe('I2 R3 regression — config retry, upload handoff, cancel reconcile & 
         sourceChatId: 'c1',
         sourcePath: 'report.pdf',
         startedAtMs: Date.now(),
-        streamingStarted: true,
         channel: 'auto'
       });
       idB = beginTransfer({
@@ -3443,9 +3478,10 @@ describe('I2 R3 regression — config retry, upload handoff, cancel reconcile & 
         sourceChatId: 'c1',
         sourcePath: 'report.pdf',
         startedAtMs: Date.now(),
-        streamingStarted: true,
         channel: 'auto'
       });
+      markSendDispatched(idA);
+      markSendDispatched(idB);
     });
     act(() => {
       cancelTransfer(idB);
@@ -3471,8 +3507,13 @@ describe('I2 R3 regression — config retry, upload handoff, cancel reconcile & 
     const now = Date.now();
     const oneSecondAgo = new Date(now - 1000).toISOString();
     let jobsGets = 0;
+    let baselineServed = false;
     stubFetch((url, method) => {
       if (url === '/api/peer-transfer/jobs' && method === 'GET') {
+        if (!baselineServed) {
+          baselineServed = true;
+          return jsonResponse({ ok: true, data: { jobs: [] } });
+        }
         jobsGets += 1;
         return jsonResponse({
           ok: true,
@@ -3497,6 +3538,7 @@ describe('I2 R3 regression — config retry, upload handoff, cancel reconcile & 
       return undefined;
     });
     renderNode(<TransferDock />);
+    await ensureScopeBaselineBeforeSend('/api/');
     let taskId = '';
     act(() => {
       taskId = beginTransfer({
@@ -3511,9 +3553,9 @@ describe('I2 R3 regression — config retry, upload handoff, cancel reconcile & 
         sourceChatId: 'c1',
         sourcePath: 'report.pdf',
         startedAtMs: now,
-        streamingStarted: true,
         channel: 'auto'
       });
+      markSendDispatched(taskId);
     });
     visibilityValue = 'hidden';
     act(() => {
@@ -4196,6 +4238,228 @@ describe('I2 MAINLINE R2 regression — sticky ambiguity & pre-send baseline', (
     const final = getTransferTask(task.id)!;
     expect(final.serverJobId).toBe('job-new-B');
     expect(final.status).toBe('cancelled');
+  });
+});
+
+describe('I2 MAINLINE R3 regression — postDispatched & scopeBaselineVerified', () => {
+  it('CR05: cancelling while awaiting the pre-send baseline is purely local with zero POST/GET/cancel side effects', async () => {
+    let resolveBaseline!: (response: Response) => void;
+    const baselinePromise = new Promise<Response>((resolve) => {
+      resolveBaseline = resolve;
+    });
+    let jobsGets = 0;
+    let sendPosts = 0;
+    let cancelPosts = 0;
+    const calls = stubFetch((url, method) => {
+      if (url === '/api/peer-transfer/jobs' && method === 'GET') {
+        jobsGets += 1;
+        return baselinePromise;
+      }
+      if (url === '/api/peer-transfer/send' && method === 'POST') {
+        sendPosts += 1;
+        return new Promise<Response>(() => undefined);
+      }
+      if (url.includes('/api/peer-transfer/jobs/') && url.endsWith('/cancel') && method === 'POST') {
+        cancelPosts += 1;
+        return jsonResponse({ ok: true, data: { job: { jobId: 'never', status: 'cancelled' } } });
+      }
+      return undefined;
+    });
+    const close = vi.fn();
+    renderNode(
+      <ctx.Provider value={makeTestApp({ federation: makeFed() })}>
+        <WorkspaceShareModal
+          sourcePath="report.pdf"
+          sourceChatId="c1"
+          directory="/repo/project"
+          close={close}
+        />
+        <TransferDock />
+      </ctx.Provider>
+    );
+    await flush(4);
+    expect(jobsGets).toBe(1);
+    click(buttonExact(document.querySelector('.peerShareModal')!, '发送'));
+    await flush(6);
+    const task = getTransferSnapshot().find((entry) => entry.kind === 'send')!;
+    expect(task.status).toBe('active');
+    expect(task.postDispatched).toBe(false);
+    expect(task.streamingStarted).toBe(false);
+    expect(sendPosts).toBe(0);
+    expect(MockEventSource.instances).toHaveLength(0);
+    click(container.querySelector('button[aria-label="取消传输 report.pdf"]'));
+    const localCancelled = getTransferTask(task.id)!;
+    expect(localCancelled.status).toBe('cancelled');
+    expect(localCancelled.percent).toBe(0);
+    expect(localCancelled.cancelling).toBe(false);
+    expect(localCancelled.streamingStarted).toBe(false);
+    expect(localCancelled.postDispatched).toBe(false);
+    expect(jobsGets).toBe(1);
+    expect(sendPosts).toBe(0);
+    expect(cancelPosts).toBe(0);
+    await act(async () => {
+      resolveBaseline(jsonResponse({ ok: true, data: { jobs: [] } }));
+    });
+    await flush(10);
+    expect(sendPosts).toBe(0);
+    expect(jobsGets).toBe(1);
+    expect(cancelPosts).toBe(0);
+    act(() => {
+      applyServerJobUpdate(
+        {
+          jobId: 'job-cross-after',
+          direction: 'send',
+          targetMachineId: 'mch_remote',
+          filename: 'report.pdf',
+          sourceChatId: 'c1',
+          sourcePath: 'report.pdf',
+          createdAt: new Date().toISOString(),
+          status: 'running',
+          sizeBytes: 100,
+          transferredBytes: 30,
+          bytesPerSecond: 1024,
+          routeUsed: 'overlay_p2p'
+        },
+        '/api/'
+      );
+    });
+    await flush(20);
+    expect(cancelPosts).toBe(0);
+    expect(
+      calls.some((call) => call.url === '/api/peer-transfer/send' && call.method === 'POST')
+    ).toBe(false);
+    expect(
+      calls.some((call) => call.url === '/api/peer-transfer/jobs' && call.method === 'GET')
+    ).toBe(true);
+    expect(getTransferTask(task.id)?.status).toBe('cancelled');
+    expect(getTransferTask(task.id)?.serverJobId).toBeUndefined();
+  });
+
+  it('CR05: after shared preheat baseline network failure, B never guesses old A or registers a dangerous cancel hook', async () => {
+    let rejectBaseline!: (error: unknown) => void;
+    const baselinePromise = new Promise<Response>((_resolve, reject) => {
+      rejectBaseline = reject;
+    });
+    let baselineRequested = false;
+    let reconcileGets = 0;
+    let sendPosts = 0;
+    let cancelPosts = 0;
+    let sendSignal: AbortSignal | undefined;
+    const recent = new Date().toISOString();
+    const oldAJob = {
+      jobId: 'job-old-A-r3',
+      direction: 'send',
+      targetMachineId: 'mch_remote',
+      filename: 'report.pdf',
+      sourceChatId: 'c1',
+      sourcePath: 'report.pdf',
+      createdAt: recent,
+      status: 'running',
+      sizeBytes: 100,
+      transferredBytes: 25,
+      bytesPerSecond: 1024,
+      routeUsed: 'overlay_p2p'
+    };
+    const calls = stubFetch((url, method, _body, init) => {
+      if (url === '/api/peer-transfer/jobs' && method === 'GET') {
+        if (!baselineRequested) {
+          baselineRequested = true;
+          return baselinePromise;
+        }
+        reconcileGets += 1;
+        return jsonResponse({ ok: true, data: { jobs: [oldAJob] } });
+      }
+      if (url === '/api/peer-transfer/send' && method === 'POST') {
+        sendPosts += 1;
+        sendSignal = init?.signal || undefined;
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => {
+            reject(new DOMException('Aborted', 'AbortError'));
+          });
+        });
+      }
+      if (
+        url.includes('/api/peer-transfer/jobs/') &&
+        url.endsWith('/cancel') &&
+        method === 'POST'
+      ) {
+        cancelPosts += 1;
+        return jsonResponse({
+          ok: true,
+          data: { job: { ...oldAJob, status: 'cancelled', transferredBytes: 0 } }
+        });
+      }
+      return undefined;
+    });
+    const close = vi.fn();
+    renderNode(
+      <ctx.Provider value={makeTestApp({ federation: makeFed() })}>
+        <WorkspaceShareModal
+          sourcePath="report.pdf"
+          sourceChatId="c1"
+          directory="/repo/project"
+          close={close}
+        />
+        <TransferDock />
+      </ctx.Provider>
+    );
+    await flush(4);
+    expect(baselineRequested).toBe(true);
+    click(buttonExact(document.querySelector('.peerShareModal')!, '发送'));
+    await flush(4);
+    await act(async () => {
+      rejectBaseline(new TypeError('Failed to fetch'));
+    });
+    await flush(12);
+    const task = getTransferSnapshot().find((entry) => entry.kind === 'send')!;
+    expect(sendPosts).toBe(1);
+    expect(task.status).toBe('active');
+    expect(task.postDispatched).toBe(true);
+    expect(task.streamingStarted).toBe(true);
+    visibilityValue = 'hidden';
+    act(() => {
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    visibilityValue = 'visible';
+    act(() => {
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    await flush(12);
+    expect(reconcileGets).toBe(1);
+    expect(getTransferTask(task.id)?.status).toBe('active');
+    expect(getTransferTask(task.id)?.serverJobId).toBeUndefined();
+    const liveSource = MockEventSource.instances.filter(
+      (source) => !source.closed && source.url === '/api/peer-transfer/events'
+    ).at(-1)!;
+    expect(liveSource).toBeTruthy();
+    act(() => {
+      liveSource.emit('job.updated', oldAJob);
+    });
+    await flush(10);
+    expect(getTransferTask(task.id)?.status).toBe('active');
+    expect(getTransferTask(task.id)?.serverJobId).toBeUndefined();
+    expect(cancelPosts).toBe(0);
+    click(container.querySelector('button[aria-label="取消传输 report.pdf"]'));
+    await flush(12);
+    expect(sendSignal?.aborted).toBe(true);
+    expect(reconcileGets).toBe(1);
+    expect(cancelPosts).toBe(0);
+    const warned = getTransferTask(task.id)!;
+    expect(warned.status).toBe('error');
+    expect(warned.error).toBe('取消请求已发出，但未能确认服务端任务状态，请检查目标机器。');
+    expect(warned.serverJobId).toBeUndefined();
+    expect(
+      notices.some((note) => note.includes('取消请求已发出，但未能确认服务端任务状态'))
+    ).toBe(true);
+    expect(
+      calls.filter((call) => call.url === '/api/peer-transfer/jobs' && call.method === 'GET')
+    ).toHaveLength(2);
+    act(() => {
+      applyServerJobUpdate(oldAJob, '/api/');
+    });
+    await flush(20);
+    expect(cancelPosts).toBe(0);
+    expect(getTransferTask(task.id)?.status).toBe('error');
   });
 });
 
