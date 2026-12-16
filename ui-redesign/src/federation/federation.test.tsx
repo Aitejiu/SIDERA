@@ -5253,3 +5253,624 @@ describe('H2 R2 REGRESSION — real <App /> TargetMachinePicker remount end-to-e
     }
   });
 });
+
+describe('H2 R3 REGRESSION — updates submit scope, partial distribution receipts & full-row chat buttons', () => {
+  const usageEmpty = {
+    totals: {
+      sessions: 0,
+      requests: 0,
+      succeeded: 0,
+      failed: 0,
+      totalTokens: 0,
+      inputTokens: 0,
+      outputTokens: 0,
+      cacheReadTokens: 0,
+      cacheHitRate: null,
+      costUsd: 0,
+      cacheSavingsUsd: 0,
+      unpricedRequests: 0
+    },
+    availableProviders: [],
+    byModel: [],
+    byProvider: [],
+    byRuntimeKind: [],
+    byRole: [],
+    series: []
+  };
+
+  it('R3-CR-01: delayed batch POST from scope A silently discards resolved/rejected results after switching to offline machine B', async () => {
+    const createdEventSources: string[] = [];
+    class CountingEventSource extends EventTarget {
+      static readonly CONNECTING = 0;
+      static readonly OPEN = 1;
+      static readonly CLOSED = 2;
+      readonly url: string;
+      readyState = 1;
+      constructor(url: string) {
+        super();
+        this.url = url;
+        createdEventSources.push(url);
+      }
+      close() {
+        this.readyState = 2;
+      }
+    }
+    vi.stubGlobal('EventSource', CountingEventSource);
+    const panorama = makePanorama([
+      makePanoramaMachine('mch_0', { label: '在线机 A', isSelf: true, online: true, reachability: 'local' }),
+      makePanoramaMachine('mch_1', {
+        label: '离线机 B',
+        online: false,
+        reachability: 'offline_snapshot',
+        snapshotUpdatedAt: '2026-12-16T04:30:00.000Z'
+      })
+    ]);
+    const updateItem = {
+      status: 'update_available',
+      updateAvailable: true,
+      canOneClickUpdate: true,
+      latestVersion: '2.0.0',
+      installedVersion: '1.0.0'
+    };
+    const pendingPosts: Array<{ resolve: (r: Response) => void; reject: (e: any) => void; body: any }> = [];
+    const calls: string[] = [];
+    let serverJobs: any[] = [];
+    const fetchMock = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? 'GET';
+      calls.push(`${method} ${url}`);
+      if (url.includes('/runtimes/updates') && method === 'GET') {
+        return Promise.resolve(jsonResponse({ ok: true, data: { items: { rt_a: updateItem }, jobs: serverJobs } }));
+      }
+      if (url.includes('/runtimes/updates/batch') && method === 'POST') {
+        return new Promise<Response>((resolve, reject) => {
+          pendingPosts.push({
+            resolve,
+            reject,
+            body: JSON.parse(String(init?.body || '{}'))
+          });
+        });
+      }
+      if (url.includes('usage?')) return Promise.resolve(jsonResponse({ ok: true, data: usageEmpty }));
+      return Promise.resolve(jsonResponse({ ok: true, data: { items: [], jobs: [] } }));
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const rt = [
+      {
+        runtimeId: 'rt_a',
+        kind: 'codex',
+        brand: { name: 'Codex', icons: {} },
+        version: '1.0.0',
+        executablePath: '/bin/codex',
+        capabilities: { permissionModes: { constraints: {} } }
+      }
+    ];
+    const makeApp = (scopeKey: string, machineId: string, offline: boolean) => {
+      const activeMachine = panorama.machines.find((m) => m.machineId === machineId) || panorama.machines[0];
+      const fed = makeMockFederation(panorama, {
+        activeScopeMachineId: machineId,
+        activeScopeKey: scopeKey,
+        activeMachineId: machineId === 'mch_0' ? null : machineId,
+        activeMachine,
+        isRemoteMachine: machineId !== 'mch_0',
+        isOfflineSnapshot: offline
+      });
+      return makeBaseApp(fed, {
+        section: 'runtimes',
+        key: 'runtimes',
+        mobile: false,
+        mob: vi.fn(),
+        rt,
+        roles: [],
+        configs: [],
+        prefs: {},
+        dark: false,
+        keys: [],
+        res: [],
+        apps: [],
+        seed: {},
+        pulse: 0,
+        visit: {},
+        go: vi.fn(),
+        pop: vi.fn(),
+        refresh: vi.fn(async () => undefined),
+        fresh: vi.fn(),
+        close: vi.fn(),
+        command: vi.fn()
+      });
+    };
+    function Harness({ appValue }: { appValue: any }) {
+      return (
+        <ctx.Provider value={appValue}>
+          <Runtime />
+          <ConfirmHost />
+        </ctx.Provider>
+      );
+    }
+    const findButton = (text: string) =>
+      [...container.querySelectorAll('button')].find((b) => b.textContent?.includes(text)) as HTMLButtonElement | undefined;
+    const confirmBatch = async () => {
+      click(findButton('全部更新 (1)'));
+      await flushMicrotasks();
+      const confirmBtn = [...document.querySelectorAll('.confirmBox button')].find((b) =>
+        b.textContent?.includes('开始更新')
+      ) as HTMLButtonElement;
+      expect(confirmBtn).not.toBeUndefined();
+      click(confirmBtn);
+      await flushMicrotasks();
+    };
+
+    // 1) A delayed batch resolves after switching to offline B -> zero A jobs/errors/SSE.
+    act(() => setActiveMachineScope(null, undefined, false));
+    render(<Harness appValue={makeApp('r3-cr01-A-resolve', 'mch_0', false)} />);
+    await flushMicrotasks();
+    await confirmBatch();
+    expect(pendingPosts).toHaveLength(1);
+    expect(pendingPosts[0].body).toEqual({ runtimeIds: ['rt_a'] });
+
+    act(() => setActiveMachineScope('mch_1', undefined, true));
+    render(<Harness appValue={makeApp('r3-cr01-B-off-resolve', 'mch_1', true)} />);
+    await flushMicrotasks();
+    expect(container.querySelectorAll('.updateReceipt')).toHaveLength(0);
+    const eventsBeforeResolve = createdEventSources.length;
+    const callsBeforeResolve = calls.length;
+    notices.length = 0;
+    await act(async () => {
+      pendingPosts[0].resolve(
+        jsonResponse({
+          ok: true,
+          data: {
+            jobs: [
+              {
+                jobId: 'jobOldA',
+                runtimeId: 'rt_a',
+                kind: 'codex',
+                status: 'running',
+                previousVersion: '1.0.0',
+                migratedRuntimeConfigIds: [],
+                queuedAt: '2026-12-16T00:00:00.000Z',
+                strategyLabel: 'npm'
+              }
+            ]
+          }
+        })
+      );
+      await Promise.resolve();
+    });
+    await flushMicrotasks();
+    expect(container.querySelectorAll('.updateReceipt')).toHaveLength(0);
+    expect(container.querySelector('[role="alert"]')).toBeNull();
+    expect(notices).toEqual([]);
+    expect(createdEventSources.length).toBe(eventsBeforeResolve);
+    expect(calls.slice(callsBeforeResolve).some((c) => c.includes('ui-events'))).toBe(false);
+    expect(calls.slice(callsBeforeResolve).some((c) => c.includes('runtimes/updates'))).toBe(false);
+
+    // 2) A delayed batch rejects after switching to offline B -> zero A error notice/alert.
+    act(() => setActiveMachineScope(null, undefined, false));
+    render(<Harness appValue={makeApp('r3-cr01-A-reject', 'mch_0', false)} />);
+    await flushMicrotasks();
+    await confirmBatch();
+    expect(pendingPosts).toHaveLength(2);
+
+    act(() => setActiveMachineScope('mch_1', undefined, true));
+    render(<Harness appValue={makeApp('r3-cr01-B-off-reject', 'mch_1', true)} />);
+    await flushMicrotasks();
+    const eventsBeforeReject = createdEventSources.length;
+    notices.length = 0;
+    await act(async () => {
+      pendingPosts[1].reject(Object.assign(new Error('A reject'), { status: 500 }));
+      await Promise.resolve();
+    });
+    await flushMicrotasks();
+    expect(notices).toEqual([]);
+    expect(container.querySelector('[role="alert"]')).toBeNull();
+    expect(container.querySelectorAll('.updateReceipt')).toHaveLength(0);
+    expect(createdEventSources.length).toBe(eventsBeforeReject);
+    expect(serverJobs).toEqual([]);
+  });
+
+  it('R3-CR-01: old scope A POST finally does not clear same-runtimeId pending submitted by online scope B', async () => {
+    class CountingEventSource extends EventTarget {
+      static readonly CONNECTING = 0;
+      static readonly OPEN = 1;
+      static readonly CLOSED = 2;
+      readonly url: string;
+      readyState = 1;
+      constructor(url: string) {
+        super();
+        this.url = url;
+      }
+      close() {
+        this.readyState = 2;
+      }
+    }
+    vi.stubGlobal('EventSource', CountingEventSource);
+    const panorama = makePanorama([
+      makePanoramaMachine('mch_0', { label: '在线机 A', isSelf: true, online: true, reachability: 'local' }),
+      makePanoramaMachine('mch_1', { label: '在线机 B', online: true })
+    ]);
+    const updateItem = {
+      status: 'update_available',
+      updateAvailable: true,
+      canOneClickUpdate: true,
+      latestVersion: '2.0.0',
+      installedVersion: '1.0.0'
+    };
+    const pendingPosts: Array<{ resolve: (r: Response) => void; reject: (e: any) => void; body: any }> = [];
+    let serverJobs: any[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? 'GET';
+        if (url.includes('/runtimes/updates') && method === 'GET') {
+          return Promise.resolve(jsonResponse({ ok: true, data: { items: { rt_a: updateItem }, jobs: serverJobs } }));
+        }
+        if (url.includes('/runtimes/updates/batch') && method === 'POST') {
+          return new Promise<Response>((resolve, reject) => {
+            pendingPosts.push({ resolve, reject, body: JSON.parse(String(init?.body || '{}')) });
+          });
+        }
+        if (url.includes('usage?')) return Promise.resolve(jsonResponse({ ok: true, data: usageEmpty }));
+        return Promise.resolve(jsonResponse({ ok: true, data: { items: [], jobs: [] } }));
+      })
+    );
+    const rt = [
+      {
+        runtimeId: 'rt_a',
+        kind: 'codex',
+        brand: { name: 'Codex', icons: {} },
+        version: '1.0.0',
+        executablePath: '/bin/codex',
+        capabilities: { permissionModes: { constraints: {} } }
+      }
+    ];
+    const makeApp = (scopeKey: string, machineId: string) => {
+      const activeMachine = panorama.machines.find((m) => m.machineId === machineId) || panorama.machines[0];
+      const fed = makeMockFederation(panorama, {
+        activeScopeMachineId: machineId,
+        activeScopeKey: scopeKey,
+        activeMachineId: machineId === 'mch_0' ? null : machineId,
+        activeMachine,
+        isRemoteMachine: machineId !== 'mch_0',
+        isOfflineSnapshot: false
+      });
+      return makeBaseApp(fed, {
+        section: 'runtimes',
+        key: 'runtimes',
+        mobile: false,
+        mob: vi.fn(),
+        rt,
+        roles: [],
+        configs: [],
+        prefs: {},
+        dark: false,
+        keys: [],
+        res: [],
+        apps: [],
+        seed: {},
+        pulse: 0,
+        visit: {},
+        go: vi.fn(),
+        pop: vi.fn(),
+        refresh: vi.fn(async () => undefined),
+        fresh: vi.fn(),
+        close: vi.fn(),
+        command: vi.fn()
+      });
+    };
+    function Harness({ appValue }: { appValue: any }) {
+      return (
+        <ctx.Provider value={appValue}>
+          <Runtime />
+          <ConfirmHost />
+        </ctx.Provider>
+      );
+    }
+    const findButton = (text: string) =>
+      [...container.querySelectorAll('button')].find((b) => b.textContent?.includes(text)) as HTMLButtonElement | undefined;
+    const confirmBatch = async () => {
+      click(findButton('全部更新 (1)'));
+      await flushMicrotasks();
+      const confirmBtn = [...document.querySelectorAll('.confirmBox button')].find((b) =>
+        b.textContent?.includes('开始更新')
+      ) as HTMLButtonElement;
+      click(confirmBtn);
+      await flushMicrotasks();
+    };
+
+    act(() => setActiveMachineScope(null, undefined, false));
+    render(<Harness appValue={makeApp('r3-cr01b-A', 'mch_0')} />);
+    await flushMicrotasks();
+    await confirmBatch();
+    expect(pendingPosts).toHaveLength(1);
+
+    act(() => setActiveMachineScope('mch_1', undefined, false));
+    render(<Harness appValue={makeApp('r3-cr01b-B', 'mch_1')} />);
+    await flushMicrotasks();
+    expect(findButton('全部更新 (1)')).not.toBeUndefined();
+    await confirmBatch();
+    expect(pendingPosts).toHaveLength(2);
+    expect(pendingPosts[1].body).toEqual({ runtimeIds: ['rt_a'] });
+    expect(findButton('全部更新 (0)')?.disabled).toBe(true);
+
+    notices.length = 0;
+    await act(async () => {
+      pendingPosts[0].reject(Object.assign(new Error('old A failed'), { status: 500 }));
+      await Promise.resolve();
+    });
+    await flushMicrotasks();
+    // B's same-runtimeId pending must still be active (count remains 0), with no stale A error.
+    expect(findButton('全部更新 (0)')?.disabled).toBe(true);
+    expect(findButton('全部更新 (1)')).toBeUndefined();
+    expect(notices).toEqual([]);
+    expect(container.querySelector('[role="alert"]')).toBeNull();
+
+    const jobB = {
+      jobId: 'jobB',
+      runtimeId: 'rt_a',
+      kind: 'codex',
+      status: 'running',
+      previousVersion: '1.0.0',
+      migratedRuntimeConfigIds: [],
+      queuedAt: '2026-12-16T00:00:00.000Z',
+      strategyLabel: 'npm'
+    };
+    serverJobs = [jobB];
+    await act(async () => {
+      pendingPosts[1].resolve(jsonResponse({ ok: true, data: { jobs: [jobB] } }));
+      await Promise.resolve();
+    });
+    await flushMicrotasks();
+    expect(container.querySelectorAll('.updateReceipt').length).toBeGreaterThanOrEqual(1);
+    expect(container.querySelector('.updateQueue')?.textContent).toContain('正在更新');
+  });
+
+  it('R3-CR-02: multi-batch distribution failure keeps completed batch receipts, clears previous result, reports unsent targets and removes landed targets from selection', async () => {
+    const machines = [
+      makePanoramaMachine('mch_0', { label: '源机器', isSelf: true, online: true, reachability: 'local' }),
+      makePanoramaMachine('mch_1', { label: '目标一', online: true }),
+      makePanoramaMachine('mch_2', { label: '目标二', online: true })
+    ];
+    const panorama = makePanorama(machines);
+    const inst = (machineId: string, roleId: string, fp: string) => ({
+      machineId,
+      roleId,
+      name: 'ego-browser',
+      definitionFingerprint: fp,
+      runtimeLabel: 'Codex',
+      missingSkillCount: 0,
+      activeSessionCount: 0,
+      archived: false,
+      isSnapshot: false,
+      updatedAt: '2026-12-16T05:00:00.000Z'
+    });
+    const asset: PanoramaRoleAsset = {
+      assetKey: 'role:ego-browser',
+      name: 'ego-browser',
+      description: '',
+      avatar: null,
+      ephemeral: false,
+      installedCount: 2,
+      applicableCount: 3,
+      unknownMachineIds: [],
+      hasVariantDiff: true,
+      activeSessionCount: 0,
+      instances: [inst('mch_0', 'role_src', 'fp1'), inst('mch_2', 'role_diff', 'fp2')]
+    };
+    const calls: any[] = [];
+    const distributeSpy = vi.fn(async (input: any) => {
+      calls.push(input);
+      if (calls.length === 1) {
+        // First complete submission creates the pre-existing old result.
+        return {
+          sourceFingerprint: 'fp1',
+          results: [{ machineId: 'mch_1', status: 'installed', targetObjectId: 'old_t', message: '旧批次回执' }]
+        };
+      }
+      if (calls.length === 2) {
+        // Second submission: first batch (create_only missing) succeeds.
+        return {
+          sourceFingerprint: 'fp1',
+          results: [
+            {
+              machineId: 'mch_1',
+              status: 'installed',
+              targetObjectId: 'new_t1',
+              message: '第一批成功回执',
+              warnings: ['第一批绑定技能已补齐']
+            }
+          ]
+        };
+      }
+      if (calls.length === 3) {
+        // Second submission: second batch (overwrite_confirmed diff) fails.
+        throw Object.assign(new Error('源指纹已变化，请刷新后重试'), {
+          status: 409,
+          code: 'source_fingerprint_changed'
+        });
+      }
+      return {
+        sourceFingerprint: 'fp1',
+        results: [{ machineId: 'mch_2', status: 'updated', targetObjectId: 'retry_t2', message: '重试成功回执' }]
+      };
+    });
+    const appValue = makeBaseApp(
+      makeMockFederation(panorama, { activeScopeMachineId: 'mch_0', distributeCatalog: distributeSpy }),
+      { section: 'roles', key: 'role_src', roles: [], res: [], configs: [], rt: [], seed: {}, pulse: 0, refresh: vi.fn(), fresh: vi.fn(), pop: vi.fn(), close: vi.fn(), go: vi.fn() }
+    );
+    render(
+      <ctx.Provider value={appValue}>
+        <AssetDistributePopover
+          kind="role"
+          asset={asset}
+          sourceInstance={asset.instances[0]}
+          sourceMachineId="mch_0"
+        />
+      </ctx.Provider>
+    );
+    await flushMicrotasks();
+    let pop = document.querySelector('.fedDistPop') as HTMLElement;
+    // First submission (missing mch_1 only) establishes old result.
+    click([...pop.querySelectorAll('button')].find((b) => b.textContent?.includes('选择全部在线未装 (1)')) as HTMLButtonElement);
+    click([...pop.querySelectorAll('button')].find((b) => b.textContent?.includes('分发给已选 (1) 台')) as HTMLButtonElement);
+    await flushMicrotasks();
+    expect(pop.querySelector('.fedDistReceipts')?.textContent).toContain('旧批次回执');
+
+    // Second submission: select missing mch_1 (still checked) + confirmed diff mch_2.
+    const m2Row = pop.querySelector('.fedDistTargetRow[data-machine-id="mch_2"]') as HTMLElement;
+    const m2Checkbox = m2Row.querySelector('input[type="checkbox"]') as HTMLInputElement;
+    click(m2Checkbox);
+    const overwriteCheckbox = [...m2Row.querySelectorAll('input[type="checkbox"]')][1] as HTMLInputElement;
+    click(overwriteCheckbox);
+    const m1Checkbox = pop.querySelector('.fedDistTargetRow[data-machine-id="mch_1"] input[type="checkbox"]') as HTMLInputElement;
+    expect(m1Checkbox.checked).toBe(true);
+    expect(pop.textContent).toContain('分发给已选 (2) 台');
+    click([...pop.querySelectorAll('button')].find((b) => b.textContent?.includes('分发给已选 (2) 台')) as HTMLButtonElement);
+    await flushMicrotasks();
+    expect(distributeSpy).toHaveBeenCalledTimes(3);
+    pop = document.querySelector('.fedDistPop') as HTMLElement;
+
+    // Old result cleared; first completed batch receipts retained; second batch error + unsent target clear.
+    const receipts = pop.querySelector('.fedDistReceipts')?.textContent || '';
+    expect(receipts).not.toContain('旧批次回执');
+    expect(receipts).toContain('第一批成功回执');
+    expect(receipts).toContain('第一批绑定技能已补齐');
+    const alertText = pop.querySelector('[role="alert"]')?.textContent || '';
+    expect(alertText).toContain('第 2/2 批失败');
+    expect(alertText).toContain('源指纹已变化');
+    expect(alertText).toContain('source_fingerprint_changed');
+    expect(alertText).toContain('未完成目标');
+    expect(alertText).toContain('mch_2');
+    // Completed mch_1 removed from selection; remaining uncompleted mch_2 stays checked.
+    const m1After = pop.querySelector('.fedDistTargetRow[data-machine-id="mch_1"] input[type="checkbox"]') as HTMLInputElement;
+    expect(m1After.checked).toBe(false);
+    const m2After = pop.querySelector('.fedDistTargetRow[data-machine-id="mch_2"] input[type="checkbox"]') as HTMLInputElement;
+    expect(m2After.checked).toBe(true);
+    expect(pop.textContent).toContain('分发给已选 (1) 台');
+
+    // Retry only sends the remaining mch_2 overwrite batch; completed mch_1 is never re-submitted.
+    click([...pop.querySelectorAll('button')].find((b) => b.textContent?.includes('分发给已选 (1) 台')) as HTMLButtonElement);
+    await flushMicrotasks();
+    expect(distributeSpy).toHaveBeenCalledTimes(4);
+    expect(distributeSpy.mock.calls[3][0].toMachineIds).toEqual(['mch_2']);
+    expect(distributeSpy.mock.calls[3][0].mode).toBe('overwrite_confirmed');
+    expect(document.querySelector('.fedDistPop .fedDistReceipts')?.textContent).toContain('重试成功回执');
+  });
+
+  it('R3-UX-P1-04: chat rows and pinned rows use one full-size native button containing status dots, title and trailing badge', async () => {
+    const mkChat = (chatId: string, title: string, extra: Record<string, any> = {}) => ({
+      chatId,
+      title,
+      roleId: null,
+      directory: null,
+      topic: null,
+      subtopic: null,
+      branch: null,
+      repoRoot: null,
+      isWorktree: false,
+      pinnedAt: null,
+      status: 'active',
+      runState: null,
+      isRunning: false,
+      needsAttention: false,
+      updatedAt: '2026-12-16T05:00:00.000Z',
+      ...extra
+    });
+    const panorama = makePanorama([
+      makePanoramaMachine('mch_0', {
+        label: '在线机',
+        isSelf: true,
+        online: true,
+        reachability: 'local',
+        chats: [mkChat('c_run', '运行中待处理对话', { isRunning: true, needsAttention: true })]
+      }),
+      makePanoramaMachine('mch_1', {
+        label: '置顶机',
+        online: true,
+        chats: [mkChat('c_pin', '跨机置顶对话', { pinnedAt: '2026-12-16T05:00:00.000Z', isRunning: true, needsAttention: true })]
+      })
+    ]);
+    const openSpy = vi.fn();
+    function Harness() {
+      const fed = useMockFederation(panorama, {
+        activeScopeMachineId: 'mch_0',
+        onOpenScopedTarget: openSpy,
+        onNavigate: vi.fn()
+      });
+      return (
+        <ctx.Provider
+          value={makeBaseApp(fed, {
+            section: 'chats',
+            mobile: false,
+            current: undefined,
+            chats: [],
+            roles: [],
+            res: [],
+            configs: [],
+            rt: [],
+            seed: {},
+            work: {},
+            unread: [],
+            pulse: 0,
+            refresh: vi.fn(),
+            fresh: vi.fn(),
+            pop: vi.fn(),
+            close: vi.fn(),
+            go: vi.fn()
+          })}
+        >
+          <MachineChatGroups />
+        </ctx.Provider>
+      );
+    }
+    localStorage.clear();
+    render(<Harness />);
+    await flushMicrotasks();
+
+    // Machine chat row: one native button wraps status dots + title; outer row has no extra controls.
+    const chatRow = container.querySelector('.fedMachineChatRow') as HTMLElement;
+    expect(chatRow).not.toBeNull();
+    const chatButtons = [...chatRow.querySelectorAll('button')];
+    expect(chatButtons).toHaveLength(1);
+    expect(chatRow.children).toHaveLength(1);
+    expect(chatRow.children[0]).toBe(chatButtons[0]);
+    expect(chatButtons[0].classList.contains('fedChatRowButton')).toBe(true);
+    const chatPulse = chatButtons[0].querySelector('.pulse');
+    const chatNeed = chatButtons[0].querySelector('.fedNeedDot');
+    expect(chatPulse).not.toBeNull();
+    expect(chatNeed).not.toBeNull();
+    expect(chatButtons[0].textContent).toContain('运行中待处理对话');
+    click(chatPulse as Element);
+    expect(openSpy).toHaveBeenLastCalledWith('mch_0', 'chats/c_run', undefined);
+    click(chatNeed as Element);
+    expect(openSpy).toHaveBeenLastCalledWith('mch_0', 'chats/c_run', undefined);
+    click(chatButtons[0]);
+    expect(openSpy).toHaveBeenLastCalledWith('mch_0', 'chats/c_run', undefined);
+
+    // Pinned row: single button wraps status dots + title + trailing short badge.
+    const pinnedRow = container.querySelector('.fedPinnedRow') as HTMLElement;
+    expect(pinnedRow).not.toBeNull();
+    const pinnedButtons = [...pinnedRow.querySelectorAll('button')];
+    expect(pinnedButtons).toHaveLength(1);
+    expect(pinnedRow.children).toHaveLength(1);
+    expect(pinnedRow.children[0]).toBe(pinnedButtons[0]);
+    expect(pinnedButtons[0].classList.contains('fedChatRowButton')).toBe(true);
+    const badge = pinnedButtons[0].querySelector('.fedMachineShortBadge');
+    expect(badge).not.toBeNull();
+    expect(pinnedButtons[0].querySelector('.pulse')).not.toBeNull();
+    expect(pinnedButtons[0].querySelector('.fedNeedDot')).not.toBeNull();
+    expect(pinnedButtons[0].textContent).toContain('跨机置顶对话');
+    click(badge as Element);
+    expect(openSpy).toHaveBeenLastCalledWith('mch_1', 'chats/c_pin', undefined);
+
+    // Static layout contract: outer rows have padding 0 and the sole button fills width/height.
+    const css = readFileSync(join(FED_ROOT, 'federation.css'), 'utf8');
+    expect(css).toMatch(/\.fedMachineChatRow\s*\{[^}]*padding:\s*0;/);
+    expect(css).toMatch(/\.fedPinnedRow\s*\{[^}]*padding:\s*0;/);
+    expect(css).toMatch(/\.fedChatRowButton\s*\{[^}]*width:\s*100%;[^}]*height:\s*100%;/);
+    expect(css).not.toMatch(/\.fedMachineChatRow\s*>\s*button/);
+    expect(css).not.toMatch(/\.fedPinnedRow\s*>\s*button/);
+    expect(css).toMatch(/\.fedChatRowButton:focus-visible/);
+  });
+});

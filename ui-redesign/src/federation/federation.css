@@ -1066,18 +1066,26 @@
 .fedPinnedRow {
   display: flex;
   align-items: center;
-  padding-left: 4px;
+  padding: 0;
   min-width: 0;
+  height: 34px;
 }
 
-.fedPinnedRow > button {
+.fedChatRowButton {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 0;
   min-width: 0;
   width: 100%;
+  height: 100%;
   flex: 1 1 auto;
   text-align: left;
+  padding: 0 6px;
+}
+
+.fedPinnedRow .fedChatRowButton {
+  gap: 6px;
+  padding: 0 6px 0 4px;
 }
 
 .fedPinnedRow .fedMachineShortBadge {
@@ -1287,18 +1295,12 @@
   align-items: center;
   height: 32px;
   min-height: 32px;
-  padding-left: 6px;
+  padding: 0;
   min-width: 0;
 }
 
-.fedMachineChatRow > button {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex: 1 1 auto;
-  width: 100%;
-  min-width: 0;
-  text-align: left;
+.fedMachineChatRow .fedChatRowButton {
+  padding: 0 6px;
 }
 
 .fedMachineChatRow .pulse,
@@ -2379,7 +2381,7 @@
 .fedProjectAddBtn:focus-visible,
 .fedAssetRowBtn:focus-visible,
 .fedSysMachineRow:focus-visible,
-.fedMachineChatRow > button:focus-visible,
+.fedChatRowButton:focus-visible,
 .fedExpandMachineAll:focus-visible,
 .fedOtherMachinesBtn:focus-visible {
   outline-offset: -2px;
@@ -2514,17 +2516,23 @@
     min-height: 44px;
   }
 
-  .fedMachineChatRow,
-  .fedMachineChatRow > button {
+  .fedMachineChatRow {
+    height: 44px;
+    min-height: 44px;
+  }
+
+  .fedMachineChatRow .fedChatRowButton {
     height: 44px;
     min-height: 44px;
   }
 
   .fedPinnedRow {
     min-height: 44px;
+    height: auto;
   }
 
-  .fedPinnedRow > button {
+  .fedPinnedRow .fedChatRowButton {
+    height: 44px;
     min-height: 44px;
   }
 

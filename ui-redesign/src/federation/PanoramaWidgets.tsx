@@ -1084,16 +1084,16 @@ export function MachineChatGroups({
           key={chat.chatId}
           data-active={active}
         >
-          {chat.needsAttention && <i className="unread fedNeedDot" title="待处理" aria-label="待处理" />}
-          {!offline && (chat.isRunning || chat.runState === 'running') && (
-            <span className="pulse" aria-hidden="true" />
-          )}
           <button
             type="button"
-            className="grow"
+            className="fedChatRowButton"
             title={`${info.fullLabel} · ${chat.title}`}
             onClick={() => openChat(machine, chat)}
           >
+            {chat.needsAttention && <i className="unread fedNeedDot" title="待处理" aria-label="待处理" />}
+            {!offline && (chat.isRunning || chat.runState === 'running') && (
+              <span className="pulse" aria-hidden="true" />
+            )}
             <span className="grow cut">{chat.title}</span>
           </button>
         </div>
@@ -1254,10 +1254,14 @@ export function MachineChatGroups({
               <div className="thread line fedPinnedRow" key={`${machine.machineId}:${chat.chatId}`}>
                 <button
                   type="button"
-                  className="grow"
+                  className="fedChatRowButton"
                   title={`${info.fullLabel} · ${chat.title}`}
                   onClick={() => openChat(machine, chat)}
                 >
+                  {chat.needsAttention && <i className="unread fedNeedDot" title="待处理" aria-label="待处理" />}
+                  {machine.online && (chat.isRunning || chat.runState === 'running') && (
+                    <span className="pulse" aria-hidden="true" />
+                  )}
                   <span className="grow cut">{chat.title}</span>
                   <MachineShortBadge info={info} />
                 </button>
@@ -1972,6 +1976,8 @@ interface DistTarget {
   readonly existingFingerprint: string | null;
 }
 
+type PopoverDistributeResult = DistributeCatalogResult & { readonly warnings?: readonly string[] };
+
 const DIST_STATUS_LABEL: Record<string, string> = {
   installed: '已安装',
   updated: '已更新',
@@ -2006,7 +2012,7 @@ export function AssetDistributePopover({
   const [overwriteConfirmed, setOverwriteConfirmed] = useState<string[]>([]);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
-  const [result, setResult] = useState<DistributeCatalogResult | null>(null);
+  const [result, setResult] = useState<PopoverDistributeResult | null>(null);
 
   const closeFn = useCallback(() => onClose?.(), [onClose]);
 
@@ -2174,7 +2180,13 @@ export function AssetDistributePopover({
   const submit = async () => {
     if (!fed || busy || blocked || !selectedTargets.length) return;
     setBusy(true);
+    // Every new submission starts from a clean slate: old receipts/errors must never leak into it.
+    setResult(null);
     setError('');
+    const labelFor = (machineId: string) => {
+      const info = displayMap.get(machineId) || getDisplayInfo(fed, machineId, machineId);
+      return info.fullLabel && info.fullLabel !== machineId ? `${info.fullLabel}(${machineId})` : machineId;
+    };
     try {
       const batches: Array<{ mode: 'create_only' | 'overwrite_confirmed'; ids: string[] }> = [];
       const pushChunks = (ids: string[], mode: 'create_only' | 'overwrite_confirmed') => {
@@ -2183,24 +2195,67 @@ export function AssetDistributePopover({
       pushChunks(createOnlyTargets.map((t) => t.machine.machineId), 'create_only');
       pushChunks(overwriteTargets.map((t) => t.machine.machineId), 'overwrite_confirmed');
       if (!batches.length) return;
-      const mergedResults: Array<DistributeCatalogResult['results'][number]> = [];
+      const completedResults: Array<DistributeCatalogResult['results'][number]> = [];
+      const mergedWarnings: string[] = [];
       let mergedFingerprint = sourceFingerprint;
-      for (const batch of batches) {
-        const response = await fed.distributeCatalog({
-          fromMachineId: resolvedSourceMachineId,
-          toMachineIds: batch.ids,
-          kind,
-          sourceId: sourceObjectId,
-          ...(sourceFingerprint ? { expectedFingerprint: sourceFingerprint } : {}),
-          mode: batch.mode,
-          ...(kind === 'role' ? { includeBoundSkills: true } : {})
-        });
+      for (let batchIndex = 0; batchIndex < batches.length; batchIndex += 1) {
+        const batch = batches[batchIndex]!;
+        let response: DistributeCatalogResult;
+        try {
+          response = await fed.distributeCatalog({
+            fromMachineId: resolvedSourceMachineId,
+            toMachineIds: batch.ids,
+            kind,
+            sourceId: sourceObjectId,
+            ...(sourceFingerprint ? { expectedFingerprint: sourceFingerprint } : {}),
+            mode: batch.mode,
+            ...(kind === 'role' ? { includeBoundSkills: true } : {})
+          });
+        } catch (err: any) {
+          const remainingIds = batches.slice(batchIndex).flatMap((b) => b.ids);
+          const completedSuccessIds = new Set(
+            completedResults
+              .filter((r) => r.status === 'installed' || r.status === 'updated' || r.status === 'already_identical')
+              .map((r) => r.machineId)
+          );
+          if (completedResults.length > 0) {
+            setResult({
+              sourceFingerprint: mergedFingerprint,
+              results: [...completedResults],
+              ...(mergedWarnings.length > 0 ? { warnings: [...mergedWarnings] } : {})
+            });
+            setSelected((prev) => prev.filter((id) => !completedSuccessIds.has(id)));
+            setOverwriteConfirmed((prev) => prev.filter((id) => !completedSuccessIds.has(id)));
+          }
+          const reason = `${err?.message || '分发失败'}${err?.code ? `（${err.code}）` : ''}`;
+          setError(
+            `第 ${batchIndex + 1}/${batches.length} 批失败：${reason}；未完成目标：${remainingIds
+              .map(labelFor)
+              .join('、')}`
+          );
+          return;
+        }
         if (response?.sourceFingerprint) mergedFingerprint = response.sourceFingerprint;
-        if (Array.isArray(response?.results)) mergedResults.push(...response.results);
+        const batchResults = Array.isArray(response?.results) ? response.results : [];
+        completedResults.push(...batchResults);
+        const responseWarnings = Array.isArray((response as any)?.warnings)
+          ? ((response as any).warnings as unknown[]).filter((w: unknown): w is string => typeof w === 'string')
+          : [];
+        const receiptWarnings = batchResults.flatMap((r) =>
+          Array.isArray(r.warnings) ? r.warnings.filter((w): w is string => typeof w === 'string') : []
+        );
+        mergedWarnings.push(...responseWarnings, ...receiptWarnings);
+        // Show each completed batch immediately so partial progress is never hidden.
+        setResult({
+          sourceFingerprint: mergedFingerprint,
+          results: [...completedResults],
+          ...(mergedWarnings.length > 0 ? { warnings: [...mergedWarnings] } : {})
+        });
       }
-      const merged: DistributeCatalogResult = {
+      const merged: PopoverDistributeResult = {
         sourceFingerprint: mergedFingerprint,
-        results: mergedResults
+        results: completedResults,
+        ...(mergedWarnings.length > 0 ? { warnings: mergedWarnings } : {})
       };
       setResult(merged);
       onDone?.(merged);

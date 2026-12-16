@@ -38,6 +38,7 @@ let timer:number,again=false,started=false
 let refreshCatalog:()=>Promise<void>
 let currentOffline=false
 let updatesEpoch=0
+let currentScopeKey='self'
 let observedScope=''
 let observedOffline=false
 let boundEvents:any
@@ -80,6 +81,7 @@ function observe(refresh,scopeKey='self',offline=false){
  refreshCatalog=refresh
  if(observedScope!==scopeKey||observedOffline!==offline){
   observedScope=scopeKey
+  currentScopeKey=scopeKey
   observedOffline=offline
   currentOffline=offline
   updatesEpoch+=1
@@ -110,6 +112,9 @@ function observe(refresh,scopeKey='self',offline=false){
 const occupied='有活跃对话正在使用此运行时，请等待执行结束后重试。'
 async function submit(ids:string[],single:boolean,refresh,go){
  if(currentOffline||!ids.length||ids.some(busy))return
+ const submitEpoch=updatesEpoch
+ const submitScopeKey=currentScopeKey
+ const isCurrentSubmit=()=>submitEpoch===updatesEpoch&&submitScopeKey===currentScopeKey&&!currentOffline
  const errors={...state.errors}
  ids.forEach(id=>delete errors[id])
  publish({pending:[...state.pending,...ids],errors})
@@ -119,20 +124,25 @@ async function submit(ids:string[],single:boolean,refresh,go){
  try{
   if(single){
    const result=await api('runtimes/'+id+'/update',{})
+   if(!isCurrentSubmit())return
    if(result.updatedRuntimeId&&result.updatedRuntimeId!==id&&location.pathname==='/runtimes/'+id){
     await refresh()
+    if(!isCurrentSubmit())return
     if(location.pathname==='/runtimes/'+id)go('runtimes/'+result.updatedRuntimeId)
    }
   }else{
    const {jobs}=await api('runtimes/updates/batch',{runtimeIds:ids})
+   if(!isCurrentSubmit())return
    publish({jobs:unique([...state.jobs.filter(j=>!ids.includes(j.runtimeId)),...jobs])})
    if(!jobs.length)notice('没有可更新的运行时')
   }
  }catch(e:any){
+  if(!isCurrentSubmit())return
   const message=e.status===409?occupied:'更新未完成，请稍后重试或在终端执行升级。'
   publish({errors:{...state.errors,[single?id:'batch']:message}})
   notice(message)
  }finally{
+  if(!isCurrentSubmit())return
   publish({pending:state.pending.filter(i=>!ids.includes(i))})
   void readUpdates()
  }
@@ -144,6 +154,8 @@ export function useUpdates(rt:Row[]){
  const ids=rt.map(x=>x.runtimeId+':'+x.version).join()
  const scopeKey=federation?.activeScopeKey??'self'
  const offline=Boolean(federation?.isOfflineSnapshot)
+ currentScopeKey=scopeKey
+ currentOffline=offline
  useEffect(()=>{
   for(const r of rt)brands.set(r.kind,r.brand.name)
   observe(refresh,scopeKey,offline)
