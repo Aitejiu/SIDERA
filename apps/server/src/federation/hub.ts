@@ -4,6 +4,7 @@ import {
   constants as fsConstants,
   createReadStream,
   createWriteStream,
+  type WriteStream,
   existsSync,
   mkdirSync,
   openSync,
@@ -58,6 +59,7 @@ import {
   FederationUplink,
   collectMachineSnapshot,
   exportPortableCatalogBundle,
+  finishWriteStream,
   importPortableCatalogBundle,
   injectLocalForward,
   isTraversalFilename,
@@ -65,6 +67,7 @@ import {
   prepareAuthorizedSourceFile,
   receiveInboxFileStream,
   sanitizeInboxSegment,
+  writeStreamChunk,
   type FederationLocalDeps,
   type UplinkPublicStatus
 } from './uplink.js';
@@ -197,6 +200,14 @@ function sanitizeTunnelHeaders(
   return out;
 }
 
+function safeDecodeUriComponent(raw: string): string | null {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return null;
+  }
+}
+
 export interface FederationCoordinatorOptions {
   readonly db: Database.Database;
   readonly store?: FederationStore;
@@ -215,6 +226,7 @@ export class FederationCoordinator {
   readonly #sessions = new Map<string, ActiveTunnelSession>();
   readonly #outboxFlushing = new Set<string>();
   readonly #consumedTicketIds = new Map<string, number>();
+  readonly #inFlightTicketIds = new Set<string>();
   readonly #onSignal?: (frame: Extract<FederationFrame, { type: 'signal' }>) => void;
   #closing = false;
 
@@ -661,7 +673,7 @@ export class FederationCoordinator {
     readonly label?: string;
     readonly hostname?: string;
     readonly platform?: string;
-    readonly endpoints?: readonly PeerEndpointCandidate[];
+    readonly endpoints?: readonly unknown[];
   }): {
     readonly machineId: string;
     readonly label: string;
@@ -689,7 +701,7 @@ export class FederationCoordinator {
     const record = this.#store.claimEnrollment({
       enrollmentToken: input.enrollmentToken,
       machineId,
-      label: cleanLabel || hostname || machineId,
+      label: cleanLabel,
       hostname,
       platform,
       endpoints: safeEndpoints,
@@ -1003,13 +1015,21 @@ export class FederationCoordinator {
     }
 
     if (verified === undefined) return lastFailure;
-    if (consume && this.#consumedTicketIds.has(verified.payload.transferId)) {
-      return {
-        ok: false,
-        statusCode: 403,
-        error: 'p2p_ticket_replayed',
-        message: 'P2P ticket has already been consumed.'
-      };
+    if (consume) {
+      if (
+        this.#inFlightTicketIds.has(verified.payload.transferId) ||
+        this.#consumedTicketIds.has(verified.payload.transferId)
+      ) {
+        return {
+          ok: false,
+          statusCode: 403,
+          error: 'p2p_ticket_replayed',
+          message: 'P2P ticket has already been consumed.'
+        };
+      }
+      // Atomically claim the ticket before any async inbox write so concurrent PUTs
+      // or failed payload-mismatch attempts cannot replay it within TTL.
+      this.#consumedTicketIds.set(verified.payload.transferId, verified.payload.exp);
     }
     return verified;
   }
@@ -1019,17 +1039,18 @@ export class FederationCoordinator {
     readonly fromLabel?: string;
     readonly stream: AsyncIterable<Uint8Array>;
   }) {
-    const outcome = await receiveInboxFileStream(this.#localDeps, {
-      fromLabel: input.fromLabel?.trim() || input.ticket.fromMachineId,
-      fileName: input.ticket.fileName,
-      expectedSizeBytes: input.ticket.sizeBytes,
-      expectedSha256: input.ticket.sha256,
-      stream: input.stream
-    });
-    if (outcome.ok) {
-      this.#consumedTicketIds.set(input.ticket.transferId, input.ticket.exp);
+    this.#inFlightTicketIds.add(input.ticket.transferId);
+    try {
+      return await receiveInboxFileStream(this.#localDeps, {
+        fromLabel: input.fromLabel?.trim() || input.ticket.fromMachineId,
+        fileName: input.ticket.fileName,
+        expectedSizeBytes: input.ticket.sizeBytes,
+        expectedSha256: input.ticket.sha256,
+        stream: input.stream
+      });
+    } finally {
+      this.#inFlightTicketIds.delete(input.ticket.transferId);
     }
-    return outcome;
   }
 
   #mintP2PTicket(input: {
@@ -1202,6 +1223,7 @@ export class FederationCoordinator {
             fileName,
             sizeBytes,
             sha256,
+            fromLabel: fromMachine.label,
             openStream: () => opened.stream
           });
           if (sendRes.ok) {
@@ -1259,21 +1281,41 @@ export class FederationCoordinator {
     // Step 2: Fallback to hub_relay (strictly enforce 20GB & single soft limit BEFORE transferring bytes).
     this.#assertRelayQuotaAllows(sizeBytes, input.confirmRelay === true);
 
-    const sourceStream = await this.#openRelaySourceStream(fromMachine, {
+    // Mint a dedicated internal ticket for relay delivery so a partially attempted P2P probe/push
+    // that consumed the P2P ticket cannot block legitimate relay fallback.
+    const relayTicket = this.#mintP2PTicket({
+      transferId: `${transferId}_relay`,
+      fromMachineId: fromMachine.machineId,
+      toMachineId: toMachine.machineId,
+      fileName,
+      sizeBytes,
+      sha256
+    });
+
+    const source = await this.#openRelaySourceStream(fromMachine, {
       ...(input.sourceChatId === undefined ? {} : { sourceChatId: input.sourceChatId }),
       sourcePath: input.sourcePath,
       expectedSizeBytes: sizeBytes,
       expectedSha256: sha256
     });
 
-    const savedPath = await this.#deliverRelayStreamToTarget(toMachine, {
-      ticket,
-      fromLabel: fromMachine.label,
-      fileName,
-      sizeBytes,
-      sha256,
-      stream: sourceStream
-    });
+    let savedPath: string | null;
+    let relayCompleted = false;
+    try {
+      savedPath = await this.#deliverRelayStreamToTarget(toMachine, {
+        ticket: relayTicket,
+        fromLabel: fromMachine.label,
+        fileName,
+        sizeBytes,
+        sha256,
+        stream: source.stream
+      });
+      relayCompleted = true;
+    } finally {
+      if (!relayCompleted) {
+        source.abort();
+      }
+    }
 
     this.#recordTrafficBytes({ relayTransferBytes: sizeBytes });
     return this.#store.recordTransfer({
@@ -1300,7 +1342,7 @@ export class FederationCoordinator {
       readonly expectedSizeBytes: number;
       readonly expectedSha256: string;
     }
-  ): Promise<Readable> {
+  ): Promise<{ readonly stream: Readable; readonly abort: () => void }> {
     if (fromMachine.isSelf) {
       const opened = await openAuthorizedSourceStream(this.#localDeps, {
         ...(input.sourceChatId === undefined ? {} : { sourceChatId: input.sourceChatId }),
@@ -1309,7 +1351,12 @@ export class FederationCoordinator {
       if (!opened.ok) {
         throw new FederationError(opened.statusCode, opened.error, opened.message);
       }
-      return opened.stream;
+      return {
+        stream: opened.stream,
+        abort: () => {
+          opened.stream.destroy();
+        }
+      };
     }
 
     const session = this.#sessions.get(fromMachine.machineId);
@@ -1343,11 +1390,21 @@ export class FederationCoordinator {
     });
     if (!sent) {
       session.pendingStreams.delete(streamId);
-      pass.destroy(
-        new FederationError(503, 'machine_offline_readonly', MACHINE_OFFLINE_READONLY_MESSAGE)
-      );
+      pass.destroy();
+      throw new FederationError(503, 'machine_offline_readonly', MACHINE_OFFLINE_READONLY_MESSAGE);
     }
-    return pass;
+    return {
+      stream: pass,
+      abort: () => {
+        session.pendingStreams.delete(streamId);
+        if (!session.socket.destroyed) {
+          writeFederationFrame(session.socket, { type: 'http_abort', streamId });
+        }
+        if (!pass.destroyed) {
+          pass.destroy();
+        }
+      }
+    };
   }
 
   async #deliverRelayStreamToTarget(
@@ -1383,15 +1440,24 @@ export class FederationCoordinator {
     }
 
     const streamId = randomUUID();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let settled = false;
+    const cleanupPending = (): void => {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+      session.pendingStreams.delete(streamId);
+    };
+
     const resPromise = new Promise<{ readonly statusCode: number; readonly body: Buffer }>(
       (resolve, reject) => {
         let statusCode = 500;
         const chunks: Buffer[] = [];
-        let settled = false;
-        const timer = setTimeout(() => {
+        timer = setTimeout(() => {
           if (settled) return;
           settled = true;
-          session.pendingStreams.delete(streamId);
+          cleanupPending();
           writeFederationFrame(session.socket, { type: 'http_abort', streamId });
           reject(new FederationError(504, 'relay_target_timeout', 'Relay target timed out.'));
         }, 120_000);
@@ -1407,8 +1473,8 @@ export class FederationCoordinator {
           onEnd: (errorMsg) => {
             if (settled) return;
             settled = true;
-            clearTimeout(timer);
-            if (errorMsg !== undefined && chunks.length === 0 && statusCode === 500) {
+            cleanupPending();
+            if (errorMsg !== undefined && chunks.length === 0) {
               reject(new FederationError(502, 'relay_target_failed', errorMsg));
               return;
             }
@@ -1417,6 +1483,8 @@ export class FederationCoordinator {
         });
       }
     );
+    // Attach silent handler so early exit throws never trigger UnhandledPromiseRejection.
+    resPromise.catch(() => undefined);
 
     const started = writeFederationFrame(session.socket, {
       type: 'http_req',
@@ -1434,7 +1502,8 @@ export class FederationCoordinator {
       end: false
     });
     if (!started) {
-      session.pendingStreams.delete(streamId);
+      settled = true;
+      cleanupPending();
       throw new FederationError(503, 'machine_offline_readonly', MACHINE_OFFLINE_READONLY_MESSAGE);
     }
 
@@ -1458,11 +1527,15 @@ export class FederationCoordinator {
       }
       writeFederationFrame(session.socket, { type: 'http_req_end', streamId });
     } catch (error) {
-      writeFederationFrame(session.socket, {
-        type: 'http_req_end',
-        streamId,
-        error: error instanceof Error ? error.message : String(error)
-      });
+      settled = true;
+      cleanupPending();
+      if (!session.socket.destroyed) {
+        writeFederationFrame(session.socket, {
+          type: 'http_req_end',
+          streamId,
+          error: error instanceof Error ? error.message : String(error)
+        });
+      }
       throw error;
     }
 
@@ -1517,16 +1590,21 @@ export class FederationCoordinator {
     const stagingDir = path.join(path.resolve(this.#localDeps.dataDir), 'inbox', '.staging');
     mkdirSync(stagingDir, { recursive: true, mode: 0o700 });
     const tempPath = path.join(stagingDir, `${randomUUID()}.tmp`);
+    let tempFd: number | undefined;
+    let ws: WriteStream | undefined;
+    let streamFinished = false;
+    let readStream: Readable | undefined;
     let sizeBytes = 0;
     const hash = createHash('sha256');
 
     try {
-      const fd = openSync(
+      tempFd = openSync(
         tempPath,
         fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_NOFOLLOW,
         0o600
       );
-      const ws = createWriteStream('', { fd, autoClose: true });
+      ws = createWriteStream('', { fd: tempFd, autoClose: true });
+      tempFd = undefined;
       const traffic = this.getTraffic();
       const maxAllowedBytes = countsAgainstRelay
         ? input.confirmRelay
@@ -1541,22 +1619,13 @@ export class FederationCoordinator {
         const buf = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk);
         sizeBytes += buf.byteLength;
         if (countsAgainstRelay && sizeBytes > maxAllowedBytes) {
-          ws.destroy();
           this.#assertRelayQuotaAllows(sizeBytes, input.confirmRelay);
         }
         hash.update(buf);
-        if (!ws.write(buf)) {
-          await new Promise<void>((resolve, reject) => {
-            ws.once('drain', resolve);
-            ws.once('error', reject);
-          });
-        }
+        await writeStreamChunk(ws, buf);
       }
-      await new Promise<void>((resolve, reject) => {
-        ws.once('finish', resolve);
-        ws.once('error', reject);
-        ws.end();
-      });
+      await finishWriteStream(ws);
+      streamFinished = true;
 
       const sha256 = hash.digest('hex');
       if (countsAgainstRelay) {
@@ -1573,7 +1642,7 @@ export class FederationCoordinator {
         sha256
       });
 
-      const readStream = createReadStream(tempPath, { highWaterMark: 64 * 1024 });
+      readStream = createReadStream(tempPath, { highWaterMark: 64 * 1024 });
       const savedPath = await this.#deliverRelayStreamToTarget(toMachine, {
         ticket,
         fromLabel: input.senderLabel,
@@ -1602,6 +1671,19 @@ export class FederationCoordinator {
         createdAt: this.#now().toISOString()
       });
     } finally {
+      if (readStream !== undefined && !readStream.destroyed) {
+        readStream.destroy();
+      }
+      if (ws !== undefined && !streamFinished && !ws.destroyed) {
+        ws.destroy();
+      }
+      if (tempFd !== undefined) {
+        try {
+          closeSync(tempFd);
+        } catch {
+          // Ignore close failure.
+        }
+      }
       try {
         if (existsSync(tempPath)) unlinkSync(tempPath);
       } catch {
@@ -1706,7 +1788,20 @@ export class FederationCoordinator {
     machineId: string,
     wildcardPath: string
   ): Promise<unknown> {
-    const cleanStar = wildcardPath.replace(/^\/+/, '');
+    const rawRequestPath = request.url.split('?', 1)[0] ?? '';
+    const rawPathOnly = wildcardPath.split('?', 1)[0] ?? '';
+    const cleanStar = rawPathOnly.replace(/^\/+/, '');
+    const decodedSegments = [
+      ...rawRequestPath.split('/').filter((s) => s !== ''),
+      ...cleanStar.split('/').filter((s) => s !== '')
+    ].map((seg) => safeDecodeUriComponent(seg));
+    if (decodedSegments.some((seg) => seg === null || seg === '..' || seg === '.')) {
+      return reply.code(400).send({
+        error: 'invalid_request',
+        message: 'Nested or invalid federation proxy path is disallowed.'
+      });
+    }
+
     const queryIdx = request.url.indexOf('?');
     const queryStr = queryIdx >= 0 ? request.url.slice(queryIdx) : '';
     const targetPath = `/api/${cleanStar}${queryStr}`;
@@ -1717,17 +1812,13 @@ export class FederationCoordinator {
     } catch {
       return reply.code(400).send({ error: 'invalid_request', message: 'Invalid proxied path.' });
     }
-    if (
-      !parsedTarget.pathname.startsWith('/api/') ||
-      parsedTarget.pathname.startsWith('/api/m/') ||
-      parsedTarget.pathname.includes('/../') ||
-      parsedTarget.pathname.endsWith('/..')
-    ) {
+    if (!parsedTarget.pathname.startsWith('/api/') || parsedTarget.pathname.startsWith('/api/m/')) {
       return reply.code(400).send({
         error: 'invalid_request',
         message: 'Nested or invalid federation proxy path is disallowed.'
       });
     }
+    const canonicalTargetPath = `${parsedTarget.pathname}${parsedTarget.search}`;
 
     const selfSettings = this.#localDeps.remoteAccess.getSettings();
     const authCtx = getRequestAccessContext(request);
@@ -1735,7 +1826,7 @@ export class FederationCoordinator {
       authCtx?.authMode === 'paired_device' ? 'paired_device' : 'local_loopback';
 
     if (machineId === selfSettings.machineId) {
-      return this.#forwardToSelf(request, reply, targetPath, authMode);
+      return this.#forwardToSelf(request, reply, canonicalTargetPath, authMode);
     }
 
     const machine = this.#store.getMachine(machineId);
@@ -1760,7 +1851,7 @@ export class FederationCoordinator {
       });
     }
 
-    return this.#forwardToTunnelSession(request, reply, session, targetPath, authMode);
+    return this.#forwardToTunnelSession(request, reply, session, canonicalTargetPath, authMode);
   }
 
   async #forwardToSelf(
@@ -2095,6 +2186,12 @@ export class FederationCoordinator {
         message: MACHINE_OFFLINE_READONLY_MESSAGE
       });
     }
+    if ('badRequest' in payload) {
+      return reply.code(400).send({
+        error: payload.error,
+        message: payload.message
+      });
+    }
     if ('notFound' in payload) {
       return reply.code(404).send({
         error: payload.error,
@@ -2108,10 +2205,38 @@ export class FederationCoordinator {
     return payload.body;
   }
 
+  #resolveSnapshotChat(
+    snapshot: FederationMachineSnapshot,
+    rawEncodedChatId: string
+  ):
+    | { readonly chat: { readonly chatId: string; readonly directory?: string } }
+    | { readonly badRequest: true; readonly error: string; readonly message: string }
+    | { readonly notFound: true; readonly error: string; readonly message: string } {
+    const chatId = safeDecodeUriComponent(rawEncodedChatId);
+    if (chatId === null) {
+      return {
+        badRequest: true,
+        error: 'invalid_request',
+        message: 'Invalid percent-encoded chatId in path.'
+      };
+    }
+    const found = snapshot.chats.find((c) => (c as { chatId?: string }).chatId === chatId) as
+      | { readonly chatId: string; readonly directory?: string }
+      | undefined;
+    if (found === undefined) {
+      return { notFound: true, error: 'chat_not_found', message: 'Chat not found in snapshot.' };
+    }
+    return { chat: found };
+  }
+
   #projectSnapshotRoute(
     snapshot: FederationMachineSnapshot,
     url: URL
-  ): { readonly body: unknown } | { readonly notFound: true; readonly error: string; readonly message: string } | null {
+  ):
+    | { readonly body: unknown }
+    | { readonly badRequest: true; readonly error: string; readonly message: string }
+    | { readonly notFound: true; readonly error: string; readonly message: string }
+    | null {
     const pathname = url.pathname;
     const includeArchived =
       url.searchParams.get('includeArchived') === '1' ||
@@ -2126,21 +2251,16 @@ export class FederationCoordinator {
 
     const chatSingleMatch = /^\/api\/chats\/([^/]+)$/.exec(pathname);
     if (chatSingleMatch !== null) {
-      const chatId = decodeURIComponent(chatSingleMatch[1]!);
-      const found = snapshot.chats.find((c) => (c as { chatId?: string }).chatId === chatId);
-      if (found === undefined) {
-        return { notFound: true, error: 'chat_not_found', message: 'Chat not found in snapshot.' };
-      }
-      return { body: { data: found } };
+      const resolved = this.#resolveSnapshotChat(snapshot, chatSingleMatch[1]!);
+      if (!('chat' in resolved)) return resolved;
+      return { body: { data: resolved.chat } };
     }
 
     const chatRecordsMatch = /^\/api\/chats\/([^/]+)\/records$/.exec(pathname);
     if (chatRecordsMatch !== null) {
-      const chatId = decodeURIComponent(chatRecordsMatch[1]!);
-      const found = snapshot.chats.find((c) => (c as { chatId?: string }).chatId === chatId);
-      if (found === undefined) {
-        return { notFound: true, error: 'chat_not_found', message: 'Chat not found in snapshot.' };
-      }
+      const resolved = this.#resolveSnapshotChat(snapshot, chatRecordsMatch[1]!);
+      if (!('chat' in resolved)) return resolved;
+      const chatId = resolved.chat.chatId;
       const after = Number(url.searchParams.get('after') ?? '0') || 0;
       const limit = Math.min(Math.max(Number(url.searchParams.get('limit') ?? '200') || 200, 1), 500);
       const allRecords = (snapshot.recordsByChatId[chatId] ?? []) as Array<{ sequence: number }>;
@@ -2160,24 +2280,17 @@ export class FederationCoordinator {
 
     const chatEmptyListMatch = /^\/api\/chats\/([^/]+)\/(inputs|attachments)$/.exec(pathname);
     if (chatEmptyListMatch !== null) {
-      const chatId = decodeURIComponent(chatEmptyListMatch[1]!);
-      const found = snapshot.chats.find((c) => (c as { chatId?: string }).chatId === chatId);
-      if (found === undefined) {
-        return { notFound: true, error: 'chat_not_found', message: 'Chat not found in snapshot.' };
-      }
+      const resolved = this.#resolveSnapshotChat(snapshot, chatEmptyListMatch[1]!);
+      if (!('chat' in resolved)) return resolved;
       return { body: { data: [] } };
     }
 
     const chatWorkspaceMatch = /^\/api\/chats\/([^/]+)\/workspace$/.exec(pathname);
     if (chatWorkspaceMatch !== null) {
-      const chatId = decodeURIComponent(chatWorkspaceMatch[1]!);
-      const found = snapshot.chats.find(
-        (c) => (c as { chatId?: string }).chatId === chatId
-      ) as { readonly chatId: string; readonly directory?: string } | undefined;
-      if (found === undefined) {
-        return { notFound: true, error: 'chat_not_found', message: 'Chat not found in snapshot.' };
-      }
-      const cached = snapshot.workspacesByChatId?.[chatId];
+      const resolved = this.#resolveSnapshotChat(snapshot, chatWorkspaceMatch[1]!);
+      if (!('chat' in resolved)) return resolved;
+      const found = resolved.chat;
+      const cached = snapshot.workspacesByChatId?.[found.chatId];
       return {
         body: {
           data: cached ?? {
@@ -2195,13 +2308,9 @@ export class FederationCoordinator {
 
     const chatContextMatch = /^\/api\/chats\/([^/]+)\/project-context$/.exec(pathname);
     if (chatContextMatch !== null) {
-      const chatId = decodeURIComponent(chatContextMatch[1]!);
-      const found = snapshot.chats.find(
-        (c) => (c as { chatId?: string }).chatId === chatId
-      ) as { readonly chatId: string; readonly directory?: string } | undefined;
-      if (found === undefined) {
-        return { notFound: true, error: 'chat_not_found', message: 'Chat not found in snapshot.' };
-      }
+      const resolved = this.#resolveSnapshotChat(snapshot, chatContextMatch[1]!);
+      if (!('chat' in resolved)) return resolved;
+      const found = resolved.chat;
       return {
         body: {
           data: {
@@ -2305,5 +2414,6 @@ export class FederationCoordinator {
       this.#closeSession(session, 'Server shutting down.');
     }
     this.#consumedTicketIds.clear();
+    this.#inFlightTicketIds.clear();
   }
 }

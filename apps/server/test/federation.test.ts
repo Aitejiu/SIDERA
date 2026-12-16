@@ -4,6 +4,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   statSync,
@@ -11,6 +12,7 @@ import {
   writeFileSync
 } from 'node:fs';
 import http from 'node:http';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -214,8 +216,7 @@ describe('multi-machine federation Hub + Workers E2E', () => {
     const dirA = temporaryDirectory('sidera-mac-a-');
     const dirB = temporaryDirectory('sidera-mac-b-');
     const dirC = temporaryDirectory('sidera-relay-c-');
-    const projectDirA = path.join(dirA, 'repo-a');
-    mkdirSync(projectDirA, { recursive: true, mode: 0o700 });
+    const projectDirA = temporaryDirectory('sidera-proj-a-');
 
     const binA = createFakeCliBinary(dirA);
     const binB = createFakeCliBinary(dirB);
@@ -407,6 +408,38 @@ describe('multi-machine federation Hub + Workers E2E', () => {
     );
     expect(hubStatus.self.machineId).toBe(hubMachineId);
     expect(hubStatus.machines).toHaveLength(4);
+    expect(
+      hubStatus.machines.find((m: { machineId: string; label: string }) => m.machineId === machineAId)?.label
+    ).toBe('MacA');
+    expect(
+      hubStatus.machines.find((m: { machineId: string; label: string }) => m.machineId === machineBId)?.label
+    ).toBe('MacB');
+    expect(
+      hubStatus.machines.find((m: { machineId: string; label: string }) => m.machineId === machineCId)?.label
+    ).toBe('NodeC');
+
+    // G1-CR-05: Traversal dot-segments & encoded dot-segments on proxy wire path -> 400
+    const rawHttpGet = (rawPath: string): Promise<{ statusCode: number; body: Record<string, unknown> }> =>
+      new Promise((resolve, reject) => {
+        http
+          .get({ host: '127.0.0.1', port: hubEp.port, path: rawPath }, (res) => {
+            let text = '';
+            res.setEncoding('utf8');
+            res.on('data', (c) => (text += c));
+            res.once('end', () => {
+              resolve({ statusCode: res.statusCode ?? 0, body: JSON.parse(text) as Record<string, unknown> });
+            });
+          })
+          .once('error', reject);
+      });
+
+    const badProxyDot = await rawHttpGet(`/api/m/${machineAId}/chats/../roles`);
+    expect(badProxyDot.statusCode).toBe(400);
+    expect(badProxyDot.body.error).toBe('invalid_request');
+
+    const badProxyPct = await rawHttpGet(`/api/m/${machineAId}/chats/%2e%2e/roles`);
+    expect(badProxyPct.statusCode).toBe(400);
+    expect(badProxyPct.body.error).toBe('invalid_request');
 
     // 3. Seed runtime, config, role, skill, chat, and task-space on MachineA.
     const rtA = await machineAApp.modules.runtime.installations.register({
@@ -604,6 +637,17 @@ describe('multi-machine federation Hub + Workers E2E', () => {
     ).json();
     expect(offlineAttachments).toEqual({ data: [] });
 
+    // G1-CR-05: Malformed percent encoding on offline route must return 400 (never 500).
+    const badOfflinePct = await hub.app.inject({
+      method: 'GET',
+      url: `/api/m/${machineAId}/chats/%zz`
+    });
+    expect(badOfflinePct.statusCode).toBe(400);
+
+    const badOfflineDoublePct = await rawHttpGet(`/api/m/${machineAId}/chats/%25zz`);
+    expect(badOfflineDoublePct.statusCode).toBe(400);
+    expect(badOfflineDoublePct.body.error).toBe('invalid_request');
+
     const offlineRuntimes = (
       await hub.app.inject({ method: 'GET', url: `/api/m/${machineAId}/runtimes` })
     ).json();
@@ -686,6 +730,14 @@ describe('multi-machine federation Hub + Workers E2E', () => {
     expect(flushedItems[1]!.errorMessage).toBeTruthy();
     expect(flushedItems[2]!.status).toBe('delivered');
 
+    // G1-QA-01: Restart reconnect hello preserves custom machineLabel ('MacA') rather than os.hostname().
+    const statusAfterReconnect = (
+      await hub.app.inject({ method: 'GET', url: '/api/federation/status' })
+    ).json().data;
+    expect(
+      statusAfterReconnect.machines.find((m: { machineId: string }) => m.machineId === machineAId)?.label
+    ).toBe('MacA');
+
     const recordsAfterFlush = await machineAApp.modules.chat.service.records(chatAId, 0, 100);
     expect(
       recordsAfterFlush.records.some(
@@ -754,6 +806,7 @@ describe('multi-machine federation Hub + Workers E2E', () => {
     expect(p2pTransfer.routeUsed).toBe('overlay_p2p');
     expect(p2pTransfer.sizeBytes).toBe(artifactContent.byteLength);
     expect(p2pTransfer.sha256).toBe(artifactSha256);
+    expect(p2pTransfer.savedPath).toContain(`${path.sep}inbox${path.sep}MacA${path.sep}`);
     expect(readFileSync(p2pTransfer.savedPath).equals(artifactContent)).toBe(true);
     expect(statSync(p2pTransfer.savedPath).mode & 0o777).toBe(0o600);
 
@@ -803,6 +856,18 @@ describe('multi-machine federation Hub + Workers E2E', () => {
     });
     expect(mismatchRes.statusCode).toBe(400);
     expect(mismatchRes.json().error).toBe('p2p_payload_mismatch');
+
+    // G1-CR-02: Even after 400 p2p_payload_mismatch, the ticket is consumed and cannot be replayed.
+    const replayAfterMismatch = await fetch(`${bEp.baseUrl}/api/federation/p2p-receive`, {
+      method: 'PUT',
+      headers: {
+        'content-type': 'application/octet-stream',
+        'x-sidera-p2p-ticket': lastP2PTicket!
+      },
+      body: artifactContent
+    });
+    expect(replayAfterMismatch.status).toBe(403);
+    expect((await replayAfterMismatch.json()).error).toBe('p2p_ticket_replayed');
 
     // WebRTC signaling frame relay: MachineA -> Hub -> MachineB
     expect(
@@ -1048,12 +1113,483 @@ describe('multi-machine federation Hub + Workers E2E', () => {
       async () => (await hub.app.inject({ method: 'GET', url: '/api/federation/status' })).json().data,
       (d) =>
         d.machines.some(
-          (m: { isSelf: boolean; online: boolean }) => !m.isSelf && m.online === true
+          (m: { isSelf: boolean; label: string; online: boolean }) =>
+            !m.isSelf && m.label === 'AutoEnrolledWorker' && m.online === true
         ),
       5_000,
-      'Worker auto-enrolled via launchSidera'
+      'Worker auto-enrolled via launchSidera with preserved labelHint'
     );
     expect(worker.federation.getStatus().uplink.connected).toBe(true);
     expect(existsSync(path.join(workerDir, 'federation-uplink.json'))).toBe(true);
+  }, 15_000);
+});
+
+describe('federation R2 security, lifecycle, and concurrency regressions', () => {
+  it('G1-CR-01 & G1-CR-04: isolates sensitive home paths, .git, and dataDir under defaultHomeProjectRoot: true and maps ENOENT cleanly', async () => {
+    const fakeHome = temporaryDirectory('sidera-fake-home-');
+    const hubDir = temporaryDirectory('sidera-r2-hub-');
+    const workerDataDir = path.join(fakeHome, '.sidera-data');
+    mkdirSync(path.join(fakeHome, '.ssh'), { recursive: true, mode: 0o700 });
+    mkdirSync(path.join(fakeHome, 'repo', '.git'), { recursive: true, mode: 0o755 });
+    mkdirSync(path.join(fakeHome, 'workspace'), { recursive: true, mode: 0o755 });
+    mkdirSync(workerDataDir, { recursive: true, mode: 0o700 });
+
+    const sshKeyPath = path.join(fakeHome, '.ssh', 'id_ed25519');
+    const gitCfgPath = path.join(fakeHome, 'repo', '.git', 'config');
+    const demoFilePath = path.join(fakeHome, 'workspace', 'demo.txt');
+    writeFileSync(sshKeyPath, 'PRIVATE KEY STUB', { mode: 0o600 });
+    writeFileSync(gitCfgPath, '[core]\n\trepositoryformatversion = 0\n');
+    writeFileSync(demoFilePath, 'safe workspace content');
+
+    const prevHome = process.env.HOME;
+    let hub: SideraApp;
+    let worker: SideraApp;
+    try {
+      process.env.HOME = fakeHome;
+      hub = await createSideraApp({
+        dataDir: hubDir,
+        federationAllowLoopbackPeers: true
+      });
+      openApps.push(hub);
+      const hubEp = await listenApp(hub);
+
+      worker = await createSideraApp({
+        dataDir: workerDataDir,
+        defaultHomeProjectRoot: true,
+        runtimeProbeVersion: async () => 'v0.50.0',
+        federationAllowLoopbackPeers: true
+      });
+      openApps.push(worker);
+      await listenApp(worker);
+
+      const enr = await hub.app.inject({
+        method: 'POST',
+        url: '/api/federation/enrollments',
+        payload: { labelHint: 'DefaultHomeWorker' }
+      });
+      expect(enr.statusCode).toBe(201);
+      const connectRes = await worker.app.inject({
+        method: 'POST',
+        url: '/api/federation/uplink/connect',
+        payload: { hubUrl: hubEp.baseUrl, enrollmentToken: enr.json().data.enrollmentToken }
+      });
+      expect(connectRes.statusCode).toBe(200);
+
+      const hubId = hub.remoteAccess.getSettings().machineId;
+      const workerId = worker.remoteAccess.getSettings().machineId;
+      await waitFor(
+        async () => (await hub.app.inject({ method: 'GET', url: '/api/federation/status' })).json().data,
+        (d) =>
+          d.machines.some(
+            (m: { machineId: string; online: boolean }) => m.machineId === workerId && m.online
+          ),
+        4_000,
+        'DefaultHomeWorker online'
+      );
+
+      for (const forbiddenSource of [
+        sshKeyPath,
+        gitCfgPath,
+        path.join(workerDataDir, 'federation-uplink.json'),
+        path.join(workerDataDir, 'sidera.sqlite3')
+      ]) {
+        const res = await hub.app.inject({
+          method: 'POST',
+          url: '/api/federation/transfers',
+          payload: {
+            fromMachineId: workerId,
+            toMachineId: hubId,
+            sourcePath: forbiddenSource
+          }
+        });
+        expect(res.statusCode, `Expected 403 for ${forbiddenSource}`).toBe(403);
+        expect(res.json().error).toBe('project_not_authorized');
+      }
+
+      // Allowed path inside <fakeHome>/workspace succeeds!
+      const okRes = await hub.app.inject({
+        method: 'POST',
+        url: '/api/federation/transfers',
+        payload: {
+          fromMachineId: workerId,
+          toMachineId: hubId,
+          sourcePath: demoFilePath
+        }
+      });
+      expect(okRes.statusCode).toBe(201);
+      expect(readFileSync(okRes.json().data.transfer.savedPath, 'utf8')).toBe('safe workspace content');
+
+      // Missing file returns structured 404 instead of throwing raw ENOENT 500.
+      const missingViaApi = await hub.app.inject({
+        method: 'POST',
+        url: '/api/federation/transfers',
+        payload: {
+          fromMachineId: workerId,
+          toMachineId: hubId,
+          sourcePath: path.join(fakeHome, 'workspace', 'deleted.txt')
+        }
+      });
+      expect(missingViaApi.statusCode).toBe(404);
+      expect(missingViaApi.json().error).toBe('workspace_path_not_found');
+    } finally {
+      if (prevHome === undefined) delete process.env.HOME;
+      else process.env.HOME = prevHome;
+    }
+  }, 20_000);
+
+  it('G1-CR-02: blocks concurrent duplicate P2P ticket PUTs atomically and isolates relay fallback tickets', async () => {
+    const hubDir = temporaryDirectory('sidera-p2p-conc-hub-');
+    const receiverDir = temporaryDirectory('sidera-p2p-conc-rx-');
+    const srcDir = temporaryDirectory('sidera-p2p-conc-src-');
+    const srcFile = path.join(srcDir, 'sample.bin');
+    const content = Buffer.from('concurrent-replay-test-payload', 'utf8');
+    writeFileSync(srcFile, content);
+
+    let capturedTicket = '';
+    const realHttp = new HttpPeerTransportAdapter();
+    let failP2pWith502 = false;
+    const racingAdapter: PeerTransportPort = {
+      supportedKinds: realHttp.supportedKinds,
+      probe: (c, t, ms, sig) => realHttp.probe(c, t, ms, sig),
+      sendFile: async (req) => {
+        capturedTicket = req.ticket;
+        if (failP2pWith502) {
+          const rxUrl = new URL('/api/federation/p2p-receive', req.candidate.url).toString();
+          await fetch(rxUrl, {
+            method: 'PUT',
+            headers: {
+              'content-type': 'application/octet-stream',
+              'x-sidera-p2p-ticket': req.ticket
+            },
+            body: Buffer.from('corrupt')
+          });
+          return {
+            ok: false,
+            routeUsed: 'overlay_p2p',
+            savedPath: null,
+            sizeBytes: req.sizeBytes,
+            sha256: req.sha256,
+            statusCode: 502,
+            error: 'p2p_midflight_drop',
+            message: 'Simulated 502 after ticket reached receiver'
+          };
+        }
+        return realHttp.sendFile(req);
+      }
+    };
+
+    const hub = await createSideraApp({
+      dataDir: hubDir,
+      projectRoots: [srcDir],
+      federationAllowLoopbackPeers: true,
+      federationTransportAdapters: [racingAdapter]
+    });
+    openApps.push(hub);
+    const hubEp = await listenApp(hub);
+
+    let rxPort = 0;
+    const receiver = await createSideraApp({
+      dataDir: receiverDir,
+      federationAllowLoopbackPeers: true,
+      federationEndpointProvider: (port) => [
+        { kind: 'overlay_ip', address: '127.0.0.1', url: `http://127.0.0.1:${port || rxPort}` }
+      ]
+    });
+    openApps.push(receiver);
+    const rxEp = await listenApp(receiver);
+    rxPort = rxEp.port;
+    receiver.federation.setListenPort(rxEp.port);
+
+    const enr = await hub.app.inject({
+      method: 'POST',
+      url: '/api/federation/enrollments',
+      payload: { labelHint: 'ConcurrentRx' }
+    });
+    const rxConnect = await receiver.app.inject({
+      method: 'POST',
+      url: '/api/federation/uplink/connect',
+      payload: {
+        hubUrl: hubEp.baseUrl,
+        enrollmentToken: enr.json().data.enrollmentToken
+      }
+    });
+    expect(rxConnect.statusCode).toBe(200);
+
+    const rxId = receiver.remoteAccess.getSettings().machineId;
+    const hubId = hub.remoteAccess.getSettings().machineId;
+    await waitFor(
+      async () => (await hub.app.inject({ method: 'GET', url: '/api/federation/status' })).json().data,
+      (d) =>
+        d.machines.some((m: { machineId: string; online: boolean }) => m.machineId === rxId && m.online),
+      4_000,
+      'ConcurrentRx online'
+    );
+
+    let concurrentOutcomes: Array<{ status: number; error?: string }> = [];
+    const raceAdapterHub = await createSideraApp({
+      dataDir: temporaryDirectory('sidera-race-hub-'),
+      projectRoots: [srcDir],
+      federationAllowLoopbackPeers: true,
+      federationTransportAdapters: [
+        {
+          supportedKinds: ['overlay_ip', 'lan'],
+          probe: (c, t, ms, sig) => realHttp.probe(c, t, ms, sig),
+          sendFile: async (req) => {
+            const slowBodyA = new ReadableStream<Uint8Array>({
+              async start(ctrl) {
+                ctrl.enqueue(content.subarray(0, 8));
+                await new Promise((r) => setTimeout(r, 80));
+                ctrl.enqueue(content.subarray(8));
+                ctrl.close();
+              }
+            });
+            const rxUrl = new URL('/api/federation/p2p-receive', req.candidate.url).toString();
+            const [resA, resB] = await Promise.all([
+              fetch(rxUrl, {
+                method: 'PUT',
+                // @ts-expect-error duplex required in undici for ReadableStream bodies
+                duplex: 'half',
+                headers: {
+                  'content-type': 'application/octet-stream',
+                  'content-length': String(content.byteLength),
+                  'x-sidera-p2p-ticket': req.ticket,
+                  'x-filename': encodeURIComponent(req.fileName)
+                },
+                body: slowBodyA
+              }),
+              fetch(rxUrl, {
+                method: 'PUT',
+                headers: {
+                  'content-type': 'application/octet-stream',
+                  'x-sidera-p2p-ticket': req.ticket,
+                  'x-filename': encodeURIComponent(req.fileName)
+                },
+                body: content
+              })
+            ]);
+            const bodyA = (await resA.json()) as {
+              ok?: boolean;
+              error?: string;
+              data?: { savedPath?: string; sizeBytes?: number; sha256?: string };
+            };
+            const bodyB = (await resB.json()) as {
+              ok?: boolean;
+              error?: string;
+              data?: { savedPath?: string; sizeBytes?: number; sha256?: string };
+            };
+            concurrentOutcomes = [
+              { status: resA.status, ...(bodyA.error ? { error: bodyA.error } : {}) },
+              { status: resB.status, ...(bodyB.error ? { error: bodyB.error } : {}) }
+            ];
+            const winner = resA.status === 200 ? bodyA : bodyB;
+            return {
+              ok: true,
+              routeUsed: 'overlay_p2p',
+              savedPath: winner.data?.savedPath ?? null,
+              sizeBytes: winner.data?.sizeBytes ?? req.sizeBytes,
+              sha256: winner.data?.sha256 ?? req.sha256,
+              statusCode: 200
+            };
+          }
+        }
+      ]
+    });
+    openApps.push(raceAdapterHub);
+    const raceEp = await listenApp(raceAdapterHub);
+
+    const rxDir2 = temporaryDirectory('sidera-p2p-conc-rx2-');
+    let rx2Port = 0;
+    const rx2 = await createSideraApp({
+      dataDir: rxDir2,
+      federationAllowLoopbackPeers: true,
+      federationEndpointProvider: (port) => [
+        { kind: 'overlay_ip', address: '127.0.0.1', url: `http://127.0.0.1:${port || rx2Port}` }
+      ]
+    });
+    openApps.push(rx2);
+    const rx2Ep = await listenApp(rx2);
+    rx2Port = rx2Ep.port;
+    rx2.federation.setListenPort(rx2Ep.port);
+
+    const enr2 = await raceAdapterHub.app.inject({
+      method: 'POST',
+      url: '/api/federation/enrollments',
+      payload: { labelHint: 'RaceRx' }
+    });
+    await rx2.app.inject({
+      method: 'POST',
+      url: '/api/federation/uplink/connect',
+      payload: {
+        hubUrl: raceEp.baseUrl,
+        enrollmentToken: enr2.json().data.enrollmentToken
+      }
+    });
+    const rx2Id = rx2.remoteAccess.getSettings().machineId;
+    const raceHubId = raceAdapterHub.remoteAccess.getSettings().machineId;
+    await waitFor(
+      async () =>
+        (await raceAdapterHub.app.inject({ method: 'GET', url: '/api/federation/status' })).json().data,
+      (d) =>
+        d.machines.some((m: { machineId: string; online: boolean }) => m.machineId === rx2Id && m.online),
+      4_000,
+      'RaceRx online'
+    );
+
+    const raceTransfer = await raceAdapterHub.app.inject({
+      method: 'POST',
+      url: '/api/federation/transfers',
+      payload: { fromMachineId: raceHubId, toMachineId: rx2Id, sourcePath: srcFile }
+    });
+    expect(raceTransfer.statusCode).toBe(201);
+    expect(concurrentOutcomes.map((o) => o.status).sort((a, b) => a - b)).toEqual([200, 403]);
+    expect(concurrentOutcomes.find((o) => o.status === 403)?.error).toBe('p2p_ticket_replayed');
+    const savedRaceDir = path.dirname(raceTransfer.json().data.transfer.savedPath as string);
+    expect(readdirSync(savedRaceDir)).toHaveLength(1);
+
+    failP2pWith502 = true;
+    const fallbackRes = await hub.app.inject({
+      method: 'POST',
+      url: '/api/federation/transfers',
+      payload: { fromMachineId: hubId, toMachineId: rxId, sourcePath: srcFile }
+    });
+    expect(fallbackRes.statusCode).toBe(201);
+    expect(fallbackRes.json().data.transfer.routeUsed).toBe('hub_relay');
+    expect(capturedTicket).not.toBe('');
+  }, 20_000);
+
+  it('G1-CR-03: handles mid-relay target disconnect with zero UnhandledPromiseRejection and aborts source', async () => {
+    const hubDir = temporaryDirectory('sidera-r2-cr03-hub-');
+    const srcDir = temporaryDirectory('sidera-r2-cr03-src-');
+    const tgtDir = temporaryDirectory('sidera-r2-cr03-tgt-');
+    const workDir = temporaryDirectory('sidera-r2-cr03-proj-');
+    writeFileSync(path.join(workDir, 'large.bin'), Buffer.alloc(4 * 1024 * 1024, 0x41));
+
+    const hub = await createSideraApp({
+      dataDir: hubDir,
+      federationAllowLoopbackPeers: true
+    });
+    openApps.push(hub);
+    const hubEp = await listenApp(hub);
+
+    const src = await createSideraApp({
+      dataDir: srcDir,
+      projectRoots: [workDir],
+      runtimeProbeVersion: async () => 'v0.50.0',
+      federationEndpointProvider: () => []
+    });
+    openApps.push(src);
+    await listenApp(src);
+
+    const tgt = await createSideraApp({
+      dataDir: tgtDir,
+      runtimeProbeVersion: async () => 'v0.50.0',
+      federationEndpointProvider: () => []
+    });
+    openApps.push(tgt);
+    await listenApp(tgt);
+
+    const enroll = async (app: SideraApp, label: string): Promise<string> => {
+      const enr = await hub.app.inject({
+        method: 'POST',
+        url: '/api/federation/enrollments',
+        payload: { labelHint: label }
+      });
+      await app.app.inject({
+        method: 'POST',
+        url: '/api/federation/uplink/connect',
+        payload: { hubUrl: hubEp.baseUrl, enrollmentToken: enr.json().data.enrollmentToken }
+      });
+      return app.remoteAccess.getSettings().machineId;
+    };
+    const srcId = await enroll(src, 'RelaySrc');
+    const tgtId = await enroll(tgt, 'RelayTgt');
+    await waitFor(
+      async () => (await hub.app.inject({ method: 'GET', url: '/api/federation/status' })).json().data,
+      (d) =>
+        [srcId, tgtId].every((id) =>
+          d.machines.some((m: { machineId: string; online: boolean }) => m.machineId === id && m.online)
+        ),
+      4_000,
+      'RelaySrc and RelayTgt online'
+    );
+
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown): void => {
+      unhandled.push(reason);
+    };
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      const transferPromise = hub.app.inject({
+        method: 'POST',
+        url: '/api/federation/transfers',
+        payload: {
+          fromMachineId: srcId,
+          toMachineId: tgtId,
+          sourcePath: path.join(workDir, 'large.bin'),
+          confirmRelay: true
+        }
+      });
+      await new Promise((r) => setTimeout(r, 15));
+      await tgt.close();
+      openApps.splice(openApps.indexOf(tgt), 1);
+
+      const res = await transferPromise;
+      expect([502, 503]).toContain(res.statusCode);
+      await new Promise((r) => setTimeout(r, 80));
+      expect(unhandled).toHaveLength(0);
+
+      const pingSrc = await hub.app.inject({
+        method: 'GET',
+        url: `/api/m/${srcId}/chats`
+      });
+      expect(pingSrc.statusCode).toBe(200);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
+  }, 20_000);
+
+  it('G1-CR-04: aborts hanging outbound tunnel upgrade handshake cleanly on app.close()', async () => {
+    const heldSockets: net.Socket[] = [];
+    const hangingServer = net.createServer((sock) => {
+      heldSockets.push(sock);
+      sock.resume();
+    });
+    await new Promise<void>((resolve) => hangingServer.listen(0, '127.0.0.1', resolve));
+    const addr = hangingServer.address() as net.AddressInfo;
+
+    const workerDir = temporaryDirectory('sidera-r2-cr04-worker-');
+    writeFileSync(
+      path.join(workerDir, 'federation-uplink.json'),
+      JSON.stringify({
+        hubUrl: `http://127.0.0.1:${addr.port}`,
+        machineToken: 'tok_pending_handshake',
+        hubMachineId: 'mch_hub_stub',
+        hubMachineLabel: 'HangingHub',
+        enabled: true,
+        enrolledAt: new Date().toISOString()
+      }),
+      { mode: 0o600 }
+    );
+
+    const worker = await createSideraApp({
+      dataDir: workerDir,
+      runtimeProbeVersion: async () => 'v0.50.0'
+    });
+    try {
+      await listenApp(worker);
+      await waitFor(
+        () => heldSockets.length,
+        (n) => n >= 1,
+        3_000,
+        'Hanging upgrade socket connected'
+      );
+
+      const startMs = Date.now();
+      await worker.close();
+      expect(Date.now() - startMs).toBeLessThan(2_000);
+    } finally {
+      for (const s of heldSockets) s.destroy();
+      await new Promise<void>((resolve) => hangingServer.close(() => resolve()));
+    }
   }, 15_000);
 });

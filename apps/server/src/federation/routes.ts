@@ -5,7 +5,6 @@ import {
   remoteOrLocalBoundaryError
 } from '../remote-access/index.js';
 import { FederationError, type FederationCoordinator } from './hub.js';
-import { sanitizePeerEndpointCandidates } from './transport.js';
 
 const MAX_FEDERATION_TRANSFER_BYTES = 1024 * 1024 * 1024; // 1 GiB
 
@@ -206,9 +205,7 @@ export function registerFederationRoutes(
         ...(label.value === undefined ? {} : { label: label.value }),
         ...(hostname.value === undefined ? {} : { hostname: hostname.value }),
         ...(platform.value === undefined ? {} : { platform: platform.value }),
-        ...(body.endpoints === undefined
-          ? {}
-          : { endpoints: sanitizePeerEndpointCandidates(body.endpoints, { allowLoopbackPeers: true }) })
+        ...(body.endpoints === undefined ? {} : { endpoints: body.endpoints })
       });
       return { ok: true, data: claimed };
     } catch (error) {

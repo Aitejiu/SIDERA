@@ -60,6 +60,7 @@ export interface PeerTransportSendRequest {
   readonly fileName: string;
   readonly sizeBytes: number;
   readonly sha256: string;
+  readonly fromLabel?: string;
   readonly openStream: () => AsyncIterable<Uint8Array>;
   readonly timeoutMs?: number;
   readonly signal?: AbortSignal;
@@ -543,7 +544,10 @@ export class HttpPeerTransportAdapter implements PeerTransportPort {
             'content-type': 'application/octet-stream',
             'content-length': String(request.sizeBytes),
             'x-sidera-p2p-ticket': request.ticket,
-            'x-filename': encodeURIComponent(request.fileName)
+            'x-filename': encodeURIComponent(request.fileName),
+            ...(request.fromLabel !== undefined && request.fromLabel.trim() !== ''
+              ? { 'x-from-label': encodeURIComponent(request.fromLabel.trim()) }
+              : {})
           }
         },
         (res) => {

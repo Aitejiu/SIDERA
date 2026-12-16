@@ -5,6 +5,7 @@ import {
   constants as fsConstants,
   createReadStream,
   createWriteStream,
+  type WriteStream,
   existsSync,
   fstatSync,
   linkSync,
@@ -78,6 +79,22 @@ const RECONNECT_BACKOFF_MS = [1_000, 2_000, 5_000, 10_000] as const;
 const HEARTBEAT_INTERVAL_MS = 20_000;
 const HEARTBEAT_TIMEOUT_MS = 15_000;
 const SNAPSHOT_THROTTLE_MS = 3_000;
+const TUNNEL_HANDSHAKE_TIMEOUT_MS = 15_000;
+
+const SENSITIVE_HOME_RELATIVE_PATHS = [
+  '.ssh',
+  '.gnupg',
+  '.aws',
+  '.kube',
+  '.docker',
+  '.aliyun',
+  '.config/gcloud',
+  '.netrc',
+  '.npmrc',
+  '.pypirc',
+  'Library/Keychains',
+  'Library/Application Support/SIDERA'
+] as const;
 
 export interface PersistedUplinkConfig {
   readonly hubUrl: string;
@@ -167,6 +184,126 @@ function isWithinPinnedRoot(rootCanonical: string, candidate: string): boolean {
   return candidate === rootCanonical || candidate.startsWith(normalizedRoot);
 }
 
+function realpathIfExists(targetPath: string): string | undefined {
+  try {
+    return realpathSync(targetPath);
+  } catch {
+    return undefined;
+  }
+}
+
+function collectCandidatePaths(rawOrResolved: string): string[] {
+  const out = new Set<string>();
+  const resolved = path.resolve(rawOrResolved);
+  out.add(resolved);
+  const realLeaf = realpathIfExists(resolved);
+  if (realLeaf !== undefined) {
+    out.add(realLeaf);
+  } else {
+    const parentReal = realpathIfExists(path.dirname(resolved));
+    if (parentReal !== undefined) {
+      out.add(path.join(parentReal, path.basename(resolved)));
+    }
+  }
+  return [...out];
+}
+
+function hasForbiddenDotGitSegment(rawPath: string): boolean {
+  return rawPath.split(/[\\/]+/).some((seg) => seg === '.git');
+}
+
+function assertSafeTransferSourcePath(deps: FederationLocalDeps, rawOrResolvedPath: string): void {
+  if (hasForbiddenDotGitSegment(rawOrResolvedPath)) {
+    throw new WorkspaceInspectorError(
+      403,
+      'project_not_authorized',
+      'Source path inside .git directory is not permitted.'
+    );
+  }
+
+  const candidatePaths = path.isAbsolute(rawOrResolvedPath)
+    ? collectCandidatePaths(rawOrResolvedPath)
+    : [];
+  if (candidatePaths.length === 0) return;
+
+  for (const candidate of candidatePaths) {
+    if (hasForbiddenDotGitSegment(candidate)) {
+      throw new WorkspaceInspectorError(
+        403,
+        'project_not_authorized',
+        'Source path inside .git directory is not permitted.'
+      );
+    }
+  }
+
+  const forbiddenRoots = new Set<string>(collectCandidatePaths(deps.dataDir));
+  const homeRoots = collectCandidatePaths(os.homedir());
+  for (const homeRoot of homeRoots) {
+    for (const rel of SENSITIVE_HOME_RELATIVE_PATHS) {
+      forbiddenRoots.add(path.resolve(homeRoot, rel));
+    }
+  }
+
+  for (const candidate of candidatePaths) {
+    for (const forbidden of forbiddenRoots) {
+      if (isWithinPinnedRoot(forbidden, candidate)) {
+        throw new WorkspaceInspectorError(
+          403,
+          'project_not_authorized',
+          'Source path inside sensitive directory or server dataDir is not permitted.'
+        );
+      }
+    }
+  }
+}
+
+function mapSourceFsError(error: unknown): {
+  readonly ok: false;
+  readonly statusCode: number;
+  readonly error: string;
+  readonly message: string;
+} {
+  if (error instanceof WorkspaceInspectorError) {
+    return {
+      ok: false,
+      statusCode: error.status,
+      error: error.code,
+      message: error.message
+    };
+  }
+  const code = (error as { code?: string }).code;
+  if (code === 'chat_not_found') {
+    return {
+      ok: false,
+      statusCode: 404,
+      error: 'chat_not_found',
+      message: error instanceof Error ? error.message : 'Chat not found.'
+    };
+  }
+  if (code === 'ENOENT') {
+    return {
+      ok: false,
+      statusCode: 404,
+      error: 'workspace_path_not_found',
+      message: 'Source file does not exist.'
+    };
+  }
+  if (code === 'ELOOP') {
+    return {
+      ok: false,
+      statusCode: 403,
+      error: 'workspace_symlink_refused',
+      message: 'Symbolic links are not permitted.'
+    };
+  }
+  return {
+    ok: false,
+    statusCode: 403,
+    error: 'source_file_unavailable',
+    message: error instanceof Error ? error.message : 'Failed to access source file.'
+  };
+}
+
 function validateAndOpenNonSymlinkInsidePinnedRoots(
   rawPath: string,
   pinnedRoots: readonly PinnedAuthorizedRoot[]
@@ -192,9 +329,20 @@ function validateAndOpenNonSymlinkInsidePinnedRoots(
     );
   }
   const normalizedPath = path.posix.normalize(rawPath);
-  const matchingRoot = pinnedRoots
-    .filter((root) => isWithinPinnedRoot(root.canonicalPath, normalizedPath))
-    .sort((a, b) => b.canonicalPath.length - a.canonicalPath.length)[0];
+  let matchingRoot: PinnedAuthorizedRoot | undefined;
+  let matchedPrefix = '';
+  for (const root of pinnedRoots) {
+    const prefixes =
+      root.resolvedPath === undefined
+        ? [root.canonicalPath]
+        : [root.canonicalPath, root.resolvedPath];
+    for (const prefix of prefixes) {
+      if (isWithinPinnedRoot(prefix, normalizedPath) && prefix.length > matchedPrefix.length) {
+        matchingRoot = root;
+        matchedPrefix = prefix;
+      }
+    }
+  }
 
   if (matchingRoot === undefined) {
     throw new WorkspaceInspectorError(
@@ -219,7 +367,7 @@ function validateAndOpenNonSymlinkInsidePinnedRoots(
     );
   }
 
-  const relative = path.posix.relative(matchingRoot.canonicalPath, normalizedPath);
+  const relative = path.posix.relative(matchedPrefix, normalizedPath);
   if (relative === '' || relative.startsWith('..')) {
     throw new WorkspaceInspectorError(
       400,
@@ -300,6 +448,7 @@ export async function prepareAuthorizedSourceFile(
 ): Promise<SourceFilePrepared> {
   let fd: number | undefined;
   try {
+    assertSafeTransferSourcePath(deps, input.sourcePath);
     let resolvedPath: string;
     let sizeBytes: number;
     if (input.sourceChatId !== undefined) {
@@ -319,6 +468,7 @@ export async function prepareAuthorizedSourceFile(
           message: 'sourcePath must reference a regular file.'
         };
       }
+      assertSafeTransferSourcePath(deps, target.targetPath);
       fd = openSync(target.targetPath, noFollowReadFlags());
       const st = fstatSync(fd);
       if (!st.isFile()) {
@@ -339,6 +489,7 @@ export async function prepareAuthorizedSourceFile(
       fd = opened.fd;
       resolvedPath = opened.resolvedPath;
       sizeBytes = opened.sizeBytes;
+      assertSafeTransferSourcePath(deps, resolvedPath);
     }
     const sha256 = await computeFileDigestFromFd(fd);
     return {
@@ -349,45 +500,7 @@ export async function prepareAuthorizedSourceFile(
       sha256
     };
   } catch (error) {
-    if (error instanceof WorkspaceInspectorError) {
-      return {
-        ok: false,
-        statusCode: error.status,
-        error: error.code,
-        message: error.message
-      };
-    }
-    const code = (error as { code?: string; statusCode?: number }).code;
-    if (code === 'chat_not_found') {
-      return {
-        ok: false,
-        statusCode: 404,
-        error: 'chat_not_found',
-        message: error instanceof Error ? error.message : 'Chat not found.'
-      };
-    }
-    if (code === 'ENOENT') {
-      return {
-        ok: false,
-        statusCode: 404,
-        error: 'workspace_path_not_found',
-        message: 'Source file does not exist.'
-      };
-    }
-    if (code === 'ELOOP') {
-      return {
-        ok: false,
-        statusCode: 403,
-        error: 'workspace_symlink_refused',
-        message: 'Symbolic links are not permitted.'
-      };
-    }
-    return {
-      ok: false,
-      statusCode: 403,
-      error: 'source_file_unavailable',
-      message: error instanceof Error ? error.message : 'Failed to access source file.'
-    };
+    return mapSourceFsError(error);
   } finally {
     if (fd !== undefined) {
       try {
@@ -408,15 +521,87 @@ export async function openAuthorizedSourceStream(
 > {
   const prepared = await prepareAuthorizedSourceFile(deps, input);
   if (!prepared.ok) return prepared;
-  const fd = openSync(prepared.resolvedPath, noFollowReadFlags());
-  const stream = createReadStream('', { fd, autoClose: true, highWaterMark: 64 * 1024 });
-  return {
-    ok: true,
-    stream,
-    sizeBytes: prepared.sizeBytes,
-    sha256: prepared.sha256,
-    fileName: prepared.fileName
-  };
+  let fd: number | undefined;
+  try {
+    assertSafeTransferSourcePath(deps, prepared.resolvedPath);
+    fd = openSync(prepared.resolvedPath, noFollowReadFlags());
+    const st = fstatSync(fd);
+    if (!st.isFile()) {
+      closeSync(fd);
+      fd = undefined;
+      return {
+        ok: false,
+        statusCode: 400,
+        error: 'workspace_path_invalid',
+        message: 'sourcePath must reference a regular file.'
+      };
+    }
+    const ownedFd = fd;
+    fd = undefined;
+    const stream = createReadStream('', { fd: ownedFd, autoClose: true, highWaterMark: 64 * 1024 });
+    return {
+      ok: true,
+      stream,
+      sizeBytes: prepared.sizeBytes,
+      sha256: prepared.sha256,
+      fileName: prepared.fileName
+    };
+  } catch (error) {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        // Ignore close failure.
+      }
+    }
+    return mapSourceFsError(error);
+  }
+}
+
+export function writeStreamChunk(ws: WriteStream, buf: Buffer): Promise<void> {
+  if (ws.write(buf)) return Promise.resolve();
+  return new Promise<void>((resolve, reject) => {
+    const cleanup = (): void => {
+      ws.off('drain', onDrain);
+      ws.off('error', onError);
+      ws.off('close', onClose);
+    };
+    const onDrain = (): void => {
+      cleanup();
+      resolve();
+    };
+    const onError = (err: Error): void => {
+      cleanup();
+      reject(err);
+    };
+    const onClose = (): void => {
+      cleanup();
+      reject(new Error('Destination stream closed before drain.'));
+    };
+    ws.once('drain', onDrain);
+    ws.once('error', onError);
+    ws.once('close', onClose);
+  });
+}
+
+export function finishWriteStream(ws: WriteStream): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    const cleanup = (): void => {
+      ws.off('finish', onFinish);
+      ws.off('error', onError);
+    };
+    const onFinish = (): void => {
+      cleanup();
+      resolve();
+    };
+    const onError = (err: Error): void => {
+      cleanup();
+      reject(err);
+    };
+    ws.once('finish', onFinish);
+    ws.once('error', onError);
+    ws.end();
+  });
 }
 
 export function sanitizeInboxSegment(raw: string, fallback: string): string {
@@ -494,6 +679,8 @@ export async function receiveInboxFileStream(
 
   const tempPath = path.join(stagingRoot, `${randomUUID()}.tmp`);
   let tempFd: number | undefined;
+  let ws: WriteStream | undefined;
+  let streamFinished = false;
   let totalBytes = 0;
   const hash = createHash('sha256');
 
@@ -503,14 +690,13 @@ export async function receiveInboxFileStream(
       fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_NOFOLLOW,
       0o600
     );
-    const ws = createWriteStream('', { fd: tempFd, autoClose: true });
+    ws = createWriteStream('', { fd: tempFd, autoClose: true });
     tempFd = undefined;
 
     for await (const rawChunk of input.stream) {
       const buf = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk);
       totalBytes += buf.byteLength;
       if (input.maxBytes !== undefined && totalBytes > input.maxBytes) {
-        ws.destroy();
         return {
           ok: false,
           statusCode: 413,
@@ -519,7 +705,6 @@ export async function receiveInboxFileStream(
         };
       }
       if (input.expectedSizeBytes !== undefined && totalBytes > input.expectedSizeBytes) {
-        ws.destroy();
         return {
           ok: false,
           statusCode: 400,
@@ -528,19 +713,11 @@ export async function receiveInboxFileStream(
         };
       }
       hash.update(buf);
-      if (!ws.write(buf)) {
-        await new Promise<void>((resolve, reject) => {
-          ws.once('drain', resolve);
-          ws.once('error', reject);
-        });
-      }
+      await writeStreamChunk(ws, buf);
     }
 
-    await new Promise<void>((resolve, reject) => {
-      ws.once('finish', resolve);
-      ws.once('error', reject);
-      ws.end();
-    });
+    await finishWriteStream(ws);
+    streamFinished = true;
 
     const actualSha = hash.digest('hex');
     if (input.expectedSizeBytes !== undefined && totalBytes !== input.expectedSizeBytes) {
@@ -615,6 +792,9 @@ export async function receiveInboxFileStream(
       message: error instanceof Error ? error.message : 'Failed to store transferred file.'
     };
   } finally {
+    if (ws !== undefined && !streamFinished && !ws.destroyed) {
+      ws.destroy();
+    }
     if (tempFd !== undefined) {
       try {
         closeSync(tempFd);
@@ -1305,6 +1485,7 @@ export class FederationUplink {
   #config: PersistedUplinkConfig | null = null;
   #listenPort = 0;
   #socket: Socket | undefined;
+  #pendingUpgradeReq: http.ClientRequest | undefined;
   #connected = false;
   #lastConnectedAt: string | null = null;
   #lastError: string | null = null;
@@ -1385,14 +1566,18 @@ export class FederationUplink {
   }): Promise<void> {
     const normalizedHubUrl = normalizeHubUrl(input.hubUrl);
     const settings = this.#deps.remoteAccess.getSettings();
-    const label = input.machineLabel?.trim() || settings.machineLabel;
+    const explicitLabel = input.machineLabel?.trim() ?? '';
+    const defaultHostLabel = os.hostname();
+    const localLabel = settings.machineLabel.trim();
+    const hasCustomLocalLabel = localLabel !== '' && localLabel !== defaultHostLabel;
+    const requestedClaimLabel = explicitLabel || (hasCustomLocalLabel ? localLabel : '');
     const claimUrl = new URL('/api/federation/enrollments/claim', normalizedHubUrl);
 
     const claimPayload = JSON.stringify({
       enrollmentToken: input.enrollmentToken.trim(),
       machineId: settings.machineId,
-      label,
-      hostname: os.hostname(),
+      ...(requestedClaimLabel === '' ? {} : { label: requestedClaimLabel }),
+      hostname: defaultHostLabel,
       platform: process.platform,
       endpoints: this.collectLocalEndpoints()
     });
@@ -1417,6 +1602,14 @@ export class FederationUplink {
       typeof data.hubMachineLabel !== 'string'
     ) {
       throw new Error('Hub returned malformed enrollment claim response.');
+    }
+
+    const claimedLabel = typeof data.label === 'string' ? data.label.trim() : '';
+    const persistedLabel =
+      explicitLabel ||
+      (localLabel === '' || localLabel === defaultHostLabel ? claimedLabel : '');
+    if (persistedLabel !== '' && persistedLabel !== settings.machineLabel) {
+      this.#deps.remoteAccess.updateSettings({ machineLabel: persistedLabel });
     }
 
     const nextConfig: PersistedUplinkConfig = {
@@ -1568,6 +1761,11 @@ export class FederationUplink {
       entry.abort?.();
       this.#incomingStreams.delete(id);
     }
+    const pendingReq = this.#pendingUpgradeReq;
+    this.#pendingUpgradeReq = undefined;
+    if (pendingReq !== undefined && !pendingReq.destroyed) {
+      pendingReq.destroy();
+    }
     const sock = this.#socket;
     this.#socket = undefined;
     if (sock !== undefined && !sock.destroyed) {
@@ -1593,7 +1791,7 @@ export class FederationUplink {
 
   #connectTunnel(): void {
     if (this.#closing || this.#config === null || !this.#config.enabled) return;
-    if (this.#socket !== undefined) return;
+    if (this.#socket !== undefined || this.#pendingUpgradeReq !== undefined) return;
 
     const config = this.#config;
     let tunnelUrl: URL;
@@ -1613,8 +1811,32 @@ export class FederationUplink {
         authorization: `Bearer ${config.machineToken}`
       }
     });
+    this.#pendingUpgradeReq = req;
+
+    let handshakeTimer: ReturnType<typeof setTimeout> | undefined = setTimeout(() => {
+      handshakeTimer = undefined;
+      if (this.#pendingUpgradeReq === req) {
+        this.#pendingUpgradeReq = undefined;
+        this.#lastError = 'Federation tunnel handshake timed out.';
+        if (!req.destroyed) {
+          req.destroy(new Error('Federation tunnel handshake timed out.'));
+        }
+      }
+    }, TUNNEL_HANDSHAKE_TIMEOUT_MS);
+    handshakeTimer.unref?.();
+
+    const clearHandshake = (): void => {
+      if (handshakeTimer !== undefined) {
+        clearTimeout(handshakeTimer);
+        handshakeTimer = undefined;
+      }
+      if (this.#pendingUpgradeReq === req) {
+        this.#pendingUpgradeReq = undefined;
+      }
+    };
 
     req.once('upgrade', (res, socket, head) => {
+      clearHandshake();
       if (this.#closing || this.#config !== config) {
         socket.destroy();
         return;
@@ -1671,6 +1893,7 @@ export class FederationUplink {
     });
 
     req.once('response', (res) => {
+      clearHandshake();
       res.resume();
       this.#lastError = `Tunnel upgrade rejected with HTTP ${res.statusCode ?? 0}`;
       if (res.statusCode === 401 || res.statusCode === 403) {
@@ -1684,8 +1907,9 @@ export class FederationUplink {
     });
 
     req.once('error', (err) => {
+      clearHandshake();
       this.#lastError = err.message;
-      if (this.#socket === undefined) {
+      if (!this.#closing && this.#socket === undefined) {
         this.#scheduleReconnect();
       }
     });
@@ -2023,6 +2247,7 @@ export class FederationUplink {
       fileName: prepared.fileName,
       sizeBytes: prepared.sizeBytes,
       sha256: prepared.sha256,
+      fromLabel: this.#deps.remoteAccess.getSettings().machineLabel,
       openStream: () => {
         const fd = openSync(prepared.resolvedPath, noFollowReadFlags());
         return createReadStream('', { fd, autoClose: true, highWaterMark: 64 * 1024 });
