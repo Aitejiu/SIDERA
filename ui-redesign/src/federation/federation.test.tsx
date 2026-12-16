@@ -7,6 +7,38 @@ import { flushSync } from 'react-dom';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+vi.mock('../workspace-terminal/WorkspaceTerminal', () => ({
+  useTerminal: () => ({ quotes: [], setQuotes: vi.fn() }),
+  TerminalProvider: ({ children }: any) => children,
+  TerminalTrigger: () => null,
+  TerminalDrawer: () => null
+}));
+
+vi.mock('../Drawer', () => ({
+  useTree: () => [],
+  Drawer: () => null
+}));
+
+vi.mock('../Stream', () => ({
+  Stream: () => null
+}));
+
+vi.mock('../Trace', () => ({
+  Trace: () => null
+}));
+
+vi.mock('../task-space/TaskSpace', () => ({
+  ProjectNav: () => null,
+  TaskSpace: () => null
+}));
+
+vi.mock('../task-space/Sharing', () => ({
+  ShareTrigger: () => null,
+  ShareCard: () => null,
+  openShare: vi.fn()
+}));
+
+import { Chat } from '../Chat';
 import {
   ConfirmHost,
   api,
@@ -1149,17 +1181,74 @@ describe('G2 FEDERATION-MULTI-MACHINE-UI-V1', () => {
     });
     expect(hasTabularNums).toBe(true);
 
+    let hasBrandLock = false;
+    ast.walkRules('.side > header > strong', (rule) => {
+      let noWrap = false;
+      let noShrink = false;
+      rule.walkDecls((decl) => {
+        if (decl.prop === 'white-space' && decl.value.trim() === 'nowrap') noWrap = true;
+        if (decl.prop === 'flex' && decl.value.trim() === '0 0 auto') noShrink = true;
+      });
+      if (noWrap && noShrink) hasBrandLock = true;
+    });
+    expect(hasBrandLock).toBe(true);
+
+    let selectedPopUsesAccentTokens = false;
+    ast.walkRules('.fedPopItem[aria-selected="true"]', (rule) => {
+      let bg = '';
+      let color = '';
+      rule.walkDecls((decl) => {
+        if (decl.prop === 'background') bg = decl.value.trim();
+        if (decl.prop === 'color') color = decl.value.trim();
+      });
+      if (bg === 'var(--fed-accent-bg)' && color === 'var(--fed-accent-ink)') {
+        selectedPopUsesAccentTokens = true;
+      }
+    });
+    expect(selectedPopUsesAccentTokens).toBe(true);
+
     let hasMobileTrafficGrid = false;
+    let hasMobileTwoColTabs = false;
+    let hasMobileMeterColumn = false;
+    let hasMobileIcon40 = false;
+    let hasOfflineTopOffset = false;
     ast.walkAtRules('media', (rule) => {
-      if (rule.params.replace(/\s+/g, '') === '(max-width:600px)') {
+      const params = rule.params.replace(/\s+/g, '');
+      if (params === '(max-width:800px)') {
+        rule.walkRules('.fedOfflineTop', (inner) => {
+          inner.walkDecls('padding-left', (decl) => {
+            if (decl.value.trim() === '42px') hasOfflineTopOffset = true;
+          });
+        });
+      }
+      if (params === '(max-width:600px)') {
         rule.walkRules('.fedTrafficGrid', (inner) => {
           inner.walkDecls('grid-template-columns', (decl) => {
             if (decl.value.replace(/\s+/g, '') === 'minmax(0,1fr)') hasMobileTrafficGrid = true;
           });
         });
+        rule.walkRules('.fedModal .tabs', (inner) => {
+          inner.walkDecls('grid-template-columns', (decl) => {
+            if (decl.value.replace(/\s+/g, '') === 'repeat(2,minmax(0,1fr))') hasMobileTwoColTabs = true;
+          });
+        });
+        rule.walkRules('.fedMeterWrap .line', (inner) => {
+          inner.walkDecls('flex-direction', (decl) => {
+            if (decl.value.trim() === 'column') hasMobileMeterColumn = true;
+          });
+        });
+        rule.walkRules('.fedModal .icon', (inner) => {
+          inner.walkDecls('min-height', (decl) => {
+            if (decl.value.trim() === '40px') hasMobileIcon40 = true;
+          });
+        });
       }
     });
+    expect(hasOfflineTopOffset).toBe(true);
     expect(hasMobileTrafficGrid).toBe(true);
+    expect(hasMobileTwoColTabs).toBe(true);
+    expect(hasMobileMeterColumn).toBe(true);
+    expect(hasMobileIcon40).toBe(true);
 
     const personalPath = new RegExp(`/${'Users'}/${'aitejiu'}`, 'i');
     for (const rel of [
@@ -1192,5 +1281,334 @@ describe('G2 FEDERATION-MULTI-MACHINE-UI-V1', () => {
         expect(content).not.toMatch(/['"]\/api\//);
       }
     }
+  });
+
+  it('G2-CR-01: prevents late in-flight responses from previous machine scope from polluting current machine offline state', async () => {
+    const status = makeSampleStatus();
+    let resolveSlowOffline!: (res: Response) => void;
+    let resolveSlowOnline!: (res: Response) => void;
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((url: string) => {
+        if (url === '/api/federation/status') return Promise.resolve(jsonResponse({ ok: true, data: status }));
+        if (url === '/api/m/mch_csu/chats') {
+          return new Promise<Response>((resolve) => {
+            resolveSlowOffline = resolve;
+          });
+        }
+        if (url === '/api/m/mch_mac/chats') {
+          return new Promise<Response>((resolve) => {
+            resolveSlowOnline = resolve;
+          });
+        }
+        return Promise.resolve(jsonResponse({ ok: true, data: {} }));
+      })
+    );
+
+    let latestFed!: FederationController;
+    function Harness() {
+      const fed = useFederation({ authenticated: true, pop: vi.fn() });
+      latestFed = fed;
+      return (
+        <ctx.Provider value={makeBaseApp(fed)}>
+          <OfflineSnapshotBanner />
+        </ctx.Provider>
+      );
+    }
+
+    render(<Harness />);
+    await flushMicrotasks();
+
+    // Case A: start request on offline mch_csu, switch to online mch_mac before response arrives
+    act(() => {
+      latestFed.selectMachine('mch_csu');
+    });
+    const staleCsuReq = api('chats');
+    act(() => {
+      latestFed.selectMachine('mch_mac');
+    });
+    await flushMicrotasks();
+    expect(latestFed.isOfflineSnapshot).toBe(false);
+
+    await act(async () => {
+      resolveSlowOffline(
+        jsonResponse(
+          { ok: true, data: [] },
+          200,
+          { 'X-Sidera-Machine-Offline': 'snapshot', 'X-Sidera-Snapshot-At': '2026-12-16T05:00:00.000Z' }
+        )
+      );
+      await staleCsuReq;
+    });
+    await flushMicrotasks();
+
+    expect(latestFed.activeMachineId).toBe('mch_mac');
+    expect(latestFed.isOfflineSnapshot).toBe(false);
+    expect(container.querySelector('.fedOfflineBanner')).toBeNull();
+
+    // Case B: start request on online mch_mac, switch to offline mch_csu, late 200 OK must not clear mch_csu offline state
+    const staleMacReq = api('chats');
+    act(() => {
+      latestFed.selectMachine('mch_csu');
+    });
+    await flushMicrotasks();
+    expect(latestFed.isOfflineSnapshot).toBe(true);
+
+    await act(async () => {
+      resolveSlowOnline(jsonResponse({ ok: true, data: [] }, 200));
+      await staleMacReq;
+    });
+    await flushMicrotasks();
+
+    expect(latestFed.activeMachineId).toBe('mch_csu');
+    expect(latestFed.isOfflineSnapshot).toBe(true);
+    expect(container.querySelector('.fedOfflineBanner')).not.toBeNull();
+  });
+
+  it('G2-CR-02: automatically exits offline snapshot mode when activeMachine.online recovers from false to true', async () => {
+    let csuOnline = false;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        if (url === '/api/federation/status') {
+          const s = makeSampleStatus();
+          return jsonResponse({
+            ok: true,
+            data: {
+              ...s,
+              machines: s.machines.map((m) => (m.machineId === 'mch_csu' ? { ...m, online: csuOnline } : m))
+            }
+          });
+        }
+        if (url === '/api/m/mch_csu/chats') {
+          return jsonResponse(
+            { ok: true, data: [] },
+            200,
+            csuOnline
+              ? {}
+              : { 'X-Sidera-Machine-Offline': 'snapshot', 'X-Sidera-Snapshot-At': '2026-12-16T04:30:00.000Z' }
+          );
+        }
+        return jsonResponse({ ok: true, data: [] });
+      })
+    );
+
+    let latestFed!: FederationController;
+    function Harness() {
+      const fed = useFederation({ authenticated: true, pop: vi.fn() });
+      latestFed = fed;
+      return (
+        <ctx.Provider value={makeBaseApp(fed)}>
+          <OfflineSnapshotBanner />
+        </ctx.Provider>
+      );
+    }
+
+    render(<Harness />);
+    await flushMicrotasks();
+
+    act(() => {
+      latestFed.selectMachine('mch_csu');
+    });
+    await act(async () => {
+      await api('chats');
+    });
+    await flushMicrotasks();
+    expect(latestFed.isOfflineSnapshot).toBe(true);
+    expect(container.querySelector('.fedOfflineBanner')).not.toBeNull();
+
+    // Now CSU comes back online on next federation status poll
+    csuOnline = true;
+    await act(async () => {
+      await latestFed.reloadStatus();
+    });
+    await flushMicrotasks();
+
+    expect(latestFed.isOfflineSnapshot).toBe(false);
+    expect(container.querySelector('.fedOfflineBanner')).toBeNull();
+  });
+
+  it('G2-CR-03 / G2-CR-05 / G2-QA-BLK-01 & 02: renders MachineScopePill in /chats <Side /> and suppresses offline /events SSE without duplicating records on recovery', async () => {
+    let csuOnline = false;
+    const recordsCalls: string[] = [];
+    const openedEventSources: string[] = [];
+    const closedEventSources: string[] = [];
+
+    class MockEventSource extends EventTarget {
+      readonly url: string;
+      constructor(url: string) {
+        super();
+        this.url = url;
+        openedEventSources.push(url);
+      }
+      close() {
+        closedEventSources.push(this.url);
+      }
+    }
+    vi.stubGlobal('EventSource', MockEventSource);
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        if (url === '/api/federation/status') {
+          const s = makeSampleStatus();
+          return jsonResponse({
+            ok: true,
+            data: {
+              ...s,
+              machines: s.machines.map((m) => (m.machineId === 'mch_csu' ? { ...m, online: csuOnline } : m))
+            }
+          });
+        }
+        if (url === '/api/m/mch_csu/chats/chat_csu_1/records?after=0&limit=200') {
+          recordsCalls.push(url);
+          return jsonResponse(
+            { ok: true, data: { records: [], nextSequence: 5, hasMore: false } },
+            200,
+            csuOnline
+              ? {}
+              : { 'X-Sidera-Machine-Offline': 'snapshot', 'X-Sidera-Snapshot-At': '2026-12-16T04:30:00.000Z' }
+          );
+        }
+        if (url === '/api/m/mch_csu/chats/chat_csu_1/inputs?limit=200&afterOrder=0') {
+          return jsonResponse({ ok: true, data: [] });
+        }
+        if (url === '/api/task-space/summaries') return jsonResponse({ ok: true, data: [] });
+        if (url === '/api/cli/worktrees/peer-bindings') return jsonResponse({ ok: true, data: { bindings: {} } });
+        return jsonResponse({ ok: true, data: {} });
+      })
+    );
+
+    let latestFed!: FederationController;
+    function Harness() {
+      const fed = useFederation({ authenticated: true, pop: vi.fn() });
+      latestFed = fed;
+      const appVal = makeBaseApp(fed, {
+        chats: [{ chatId: 'chat_csu_1', title: 'CSU 离线快照对话', directory: '/srv/csu', status: 'active' }],
+        current: { chatId: 'chat_csu_1', title: 'CSU 离线快照对话', directory: '/srv/csu', status: 'active' },
+        sidebar: true,
+        mobile: false,
+        view: 0,
+        setView: vi.fn(),
+        side: vi.fn(),
+        fresh: vi.fn(),
+        pulse: 0,
+        chatPulse: 0,
+        unread: [],
+        work: {},
+        seed: {},
+        configs: [],
+        rt: [],
+        apps: [],
+        refresh: vi.fn(async () => undefined),
+        pop: vi.fn()
+      });
+      return (
+        <ctx.Provider value={appVal}>
+          {fed.activeMachineId === 'mch_csu' && <Chat />}
+        </ctx.Provider>
+      );
+    }
+
+    render(<Harness />);
+    await flushMicrotasks();
+
+    act(() => {
+      latestFed.selectMachine('mch_csu');
+    });
+    await vi.waitFor(() => expect(recordsCalls).toHaveLength(1));
+    await flushMicrotasks();
+
+    // /chats <Side /> must display MachineScopePill beside SIDERA
+    const sideHeader = container.querySelector('aside.side header');
+    expect(sideHeader?.querySelector('strong')?.textContent).toBe('SIDERA');
+    const pill = sideHeader?.querySelector('.fedScopePill');
+    expect(pill).not.toBeNull();
+    expect(pill?.textContent).toContain('CSU');
+
+    // Must load snapshot records once and suppress /events EventSource while offline
+    expect(recordsCalls).toHaveLength(1);
+    expect(openedEventSources).toEqual([]);
+    expect(notices).toEqual([]);
+
+    // When CSU recovers online, /events SSE connects from cursor without re-fetching records?after=0
+    csuOnline = true;
+    await act(async () => {
+      await latestFed.reloadStatus();
+    });
+    await flushMicrotasks();
+
+    expect(recordsCalls).toHaveLength(1);
+    expect(openedEventSources).toEqual(['/api/m/mch_csu/chats/chat_csu_1/events?after=5']);
+  });
+
+  it('G2-CR-04: preserves user manual Catalog Sync checkboxes across background app refresh and clears selection on remote fetch error', async () => {
+    const status = makeSampleStatus();
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        if (url === '/api/federation/status') return jsonResponse({ ok: true, data: status });
+        if (url.startsWith('/api/m/mch_mac/')) {
+          return jsonResponse({ error: 'machine_offline_readonly', message: '拉取目录失败' }, 503);
+        }
+        return jsonResponse({ ok: true, data: [] });
+      })
+    );
+
+    const resList1 = [
+      { resourceId: 'sk_1', kind: 'skill', name: 'skill-a', description: 'A', archived: false },
+      { resourceId: 'sk_2', kind: 'skill', name: 'skill-b', description: 'B', archived: false }
+    ];
+    const roleList1 = [{ roleId: 'rl_1', name: '角色甲', description: 'R1', archived: false }];
+
+    let latestFed!: FederationController;
+    function Harness({ tick }: { tick: number }) {
+      const fed = useFederation({ authenticated: true, pop: vi.fn() });
+      latestFed = fed;
+      const appVal = makeBaseApp(fed, {
+        res: tick === 0 ? resList1 : [...resList1],
+        roles: tick === 0 ? roleList1 : [...roleList1]
+      });
+      return (
+        <ctx.Provider value={appVal}>
+          <MachineFederationModal initialTab={2} />
+        </ctx.Provider>
+      );
+    }
+
+    render(<Harness tick={0} />);
+    await flushMicrotasks();
+
+    // Uncheck skill-b manually
+    const checkboxes = [...document.querySelectorAll('.fedModal input[type="checkbox"]')] as HTMLInputElement[];
+    expect(checkboxes).toHaveLength(3);
+    expect(checkboxes.every((c) => c.checked)).toBe(true);
+    click(checkboxes[1]);
+    expect((document.querySelectorAll('.fedModal input[type="checkbox"]')[1] as HTMLInputElement).checked).toBe(false);
+    expect(document.querySelector('.fedModal')?.textContent).toContain('技能包（1 / 2）');
+
+    // Background refresh delivers new array references -> manual selection must stay 1 / 2
+    render(<Harness tick={1} />);
+    await flushMicrotasks();
+    expect(document.querySelector('.fedModal')?.textContent).toContain('技能包（1 / 2）');
+    expect((document.querySelectorAll('.fedModal input[type="checkbox"]')[1] as HTMLInputElement).checked).toBe(false);
+
+    // Switch sync source machine to mch_mac whose fetch fails -> must clear stale selectedSkills & selectedRoles
+    const fromPick = document.querySelector('button[aria-label="同步源机器"]') as HTMLButtonElement;
+    click(fromPick);
+    const macOption = [...document.querySelectorAll('.popup [role="option"]')].find((el) =>
+      el.textContent?.includes('MacBook Air')
+    ) as HTMLButtonElement;
+    click(macOption);
+    await flushMicrotasks();
+
+    expect(latestFed.supported).toBe(true);
+    expect(document.querySelector('.fedModal')?.textContent).toContain('技能包（0 / 0）');
+    expect(document.querySelector('.fedModal')?.textContent).toContain('智能体角色（0 / 0）');
+    expect(document.querySelector('.fedModal [role="alert"]')?.textContent).toContain('无法读取源机器的技能与智能体目录');
+    const syncBtn = [...document.querySelectorAll('.fedModal button')].find((b) =>
+      b.textContent?.includes('同步所选配置到目标机器')
+    ) as HTMLButtonElement;
+    expect(syncBtn.disabled).toBe(true);
   });
 });

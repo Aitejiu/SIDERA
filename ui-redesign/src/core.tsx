@@ -27,6 +27,7 @@ export async function run(f: () => any) {
   }
 }
 let activeMachineScope: string | null = null;
+let activeScopeGeneration = 0;
 let offlineHeaderHandler: ((offline: boolean, snapshotAt: string | null) => void) | undefined;
 
 export function setActiveMachineScope(
@@ -36,6 +37,7 @@ export function setActiveMachineScope(
   const next = machineId?.trim() || null;
   if (next !== activeMachineScope) {
     activeMachineScope = next;
+    activeScopeGeneration += 1;
     if (runtimeStream) {
       runtimeStream.close();
       runtimeStream = undefined;
@@ -73,6 +75,9 @@ export function apiUrl(path: string): string {
 
 export async function api(path: string, body?: any, method = body === undefined ? 'GET' : 'POST', raw = false) {
   const file = body instanceof File;
+  const cleanPath = cleanApiPath(path);
+  const requestScope = activeMachineScope;
+  const requestGeneration = activeScopeGeneration;
   const r = await fetch(apiUrl(path), {
     method,
     credentials: 'same-origin',
@@ -87,7 +92,13 @@ export async function api(path: string, body?: any, method = body === undefined 
   });
   const offlineHeader = r.headers?.get?.('X-Sidera-Machine-Offline');
   const snapshotAt = r.headers?.get?.('X-Sidera-Snapshot-At') ?? null;
-  if (offlineHeaderHandler && activeMachineScope && !isUnscopedApiPath(cleanApiPath(path))) {
+  if (
+    offlineHeaderHandler &&
+    requestScope !== null &&
+    requestScope === activeMachineScope &&
+    requestGeneration === activeScopeGeneration &&
+    !isUnscopedApiPath(cleanPath)
+  ) {
     if (offlineHeader === 'snapshot') {
       offlineHeaderHandler(true, snapshotAt);
     } else if (r.ok && r.headers) {

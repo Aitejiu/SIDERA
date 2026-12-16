@@ -303,6 +303,10 @@ export function useFederation(options: {
   const activeScopeRef = useRef<string | null>(null);
   const statusSeqRef = useRef(0);
   const lastOfflineResyncRef = useRef(0);
+  const prevActiveOnlineRef = useRef<{ machineId: string | null; online: boolean | undefined }>({
+    machineId: null,
+    online: undefined
+  });
 
   const reloadStatus = useCallback(async (): Promise<FederationStatus | null> => {
     const seq = ++statusSeqRef.current;
@@ -364,6 +368,17 @@ export function useFederation(options: {
   );
   const snapshotAt = offlineHeader.snapshotAt ?? activeMachine?.snapshotUpdatedAt ?? activeMachine?.lastSeenAt ?? null;
 
+  // Clear stale offline snapshot state when the selected remote machine recovers online (false -> true).
+  useEffect(() => {
+    const nextId = effectiveRemoteId;
+    const nextOnline = isRemoteMachine ? activeMachine?.online : undefined;
+    const prev = prevActiveOnlineRef.current;
+    prevActiveOnlineRef.current = { machineId: nextId, online: nextOnline };
+    if (nextId && prev.machineId === nextId && prev.online === false && nextOnline === true) {
+      setOfflineHeader({ offline: false, snapshotAt: null });
+    }
+  }, [effectiveRemoteId, isRemoteMachine, activeMachine?.online]);
+
   // Synchronize core.tsx URL scoping and reset on unmount.
   useLayoutEffect(() => {
     setActiveMachineScope(effectiveRemoteId, handleOfflineHeader);
@@ -423,7 +438,9 @@ export function useFederation(options: {
     if (!machineId) return [];
     const data = await api('federation/outbox?machineId=' + encodeURIComponent(machineId));
     const items = extractList<FederationOutboxItem>(data, 'outbox');
-    setOutbox(items);
+    if (activeScopeRef.current === machineId) {
+      setOutbox(items);
+    }
     return items;
   }, []);
 

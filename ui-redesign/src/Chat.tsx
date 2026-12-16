@@ -14,6 +14,7 @@ import { Drawer } from './Drawer';
 import {Trace} from './Trace'
 import {Activity} from 'lucide-react'
 import { Stream } from './Stream';
+import { MachineScopePill } from './federation/MachineModal';
 export function Todo({
   todo: t
 }: any) {
@@ -369,7 +370,7 @@ function Side(){
  const group=(cs,fn,render)=>[...new Set<string>(cs.map(fn))].map(k=>render(k,cs.filter(c=>fn(c)===k)))
  function create(cs){const first=cs[0],tag={main:first.topic,sub:first.subtopic,branch:topics(app,first).branch};fresh(first.roleId,first.directory,{tag})}
  return <aside className="side" style={{width:size}}>
- <header className="line"><strong className="grow">SIDERA</strong>
+ <header className="line"><strong className="grow">SIDERA</strong><MachineScopePill/>
  <Pop width={218} button={<button className="icon mode" aria-label="显示方式" title="显示方式"><ListFilter/></button>}>{close=><div className="viewMenu">
  <small>显示方式</small>
  {[{key:1,text:'最近活跃的 Agent',I:Clock3},{key:0,text:'按工作区',I:Folders}].map(({key,text,I})=>
@@ -469,18 +470,35 @@ function Conversation() {
     sessionStorage.setItem('draft' + (k || 'new'), draft);
   }, [draft]);
   const syncInputs=useRef<()=>void>(()=>{})
+  const cursorRef=useRef(0)
+  const skippedInputsRef=useRef(false)
+  const [streamReady,setStreamReady]=useState(false)
+  const isOfflineSnapshot=Boolean(app.federation?.isOfflineSnapshot)
+  const activeScopeKey=app.federation?.activeScopeKey??'self'
+  const offlineRef=useRef(isOfflineSnapshot)
+  offlineRef.current=isOfflineSnapshot
   useEffect(()=>{
     if(!k)return
-    let live=true,source:EventSource|undefined,frame=0,cursor=0
+    setStreamReady(false)
+    cursorRef.current=0
+    skippedInputsRef.current=false
+    let live=true,frame=0,cursor=0
     let fetching=false,dirty=false,ready=false
     let pending:any[]=[],nextInputs:any[]|undefined
     async function inputs(){
+      if(offlineRef.current){skippedInputsRef.current=true;return []}
       const rows:any[]=[]
       let page:any[]
-      do{
-        page=await api(p+'/inputs?limit=200&afterOrder='+(rows.at(-1)?.queueOrder||0))
-        rows.push(...page)
-      }while(live&&page.length===200)
+      try{
+        do{
+          page=await api(p+'/inputs?limit=200&afterOrder='+(rows.at(-1)?.queueOrder||0))
+          rows.push(...page)
+        }while(live&&page.length===200)
+        skippedInputsRef.current=false
+      }catch(err:any){
+        if(err?.status===503&&err?.code==='machine_offline_readonly'){skippedInputsRef.current=true;return []}
+        throw err
+      }
       return rows
     }
     // Keep the buffer local to this subscription. A late frame cannot cross chats.
@@ -516,29 +534,49 @@ function Conversation() {
       }while(page.hasMore)
       nextInputs=await inputs()
       if(!live)return
+      cursorRef.current=cursor
       ready=true
       schedule()
       if(dirty)run(sync)
-      // The server replays the gap and honors Last-Event-ID on reconnect.
-      source=new EventSource(apiUrl(p+'/events?after='+cursor))
-      source.onmessage=e=>{
-        if(!live)return
-        const record=JSON.parse(e.data)
-        if(record.sequence<=cursor)return
-        cursor=record.sequence
-        pending.push(record)
-        schedule()
-        if(record.kind.startsWith('input.')||record.kind==='terminal'||record.kind==='queue.paused'||record.kind==='queue.resumed')run(sync)
-        if(record.kind==='terminal'||record.kind==='input.rejected'||record.kind==='input.unknown'||record.kind==='queue.paused'||record.kind==='queue.resumed')run(refresh)
-      }
+      setStreamReady(true)
     })
     return ()=>{
       live=false
-      source?.close()
       cancelAnimationFrame(frame)
       syncInputs.current=()=>{}
     }
   },[k])
+  useEffect(()=>{
+    if(!k||!streamReady||isOfflineSnapshot)return
+    let live=true,frame=0,pending:any[]=[]
+    function flush(){
+      if(!live||frame)return
+      frame=requestAnimationFrame(()=>{
+        frame=0
+        const batch=pending
+        pending=[]
+        if(batch.length)set(prev=>({...prev,records:prev.records.concat(batch)}))
+      })
+    }
+    // The server replays the gap and honors Last-Event-ID on reconnect.
+    const source=new EventSource(apiUrl(p+'/events?after='+cursorRef.current))
+    if(skippedInputsRef.current){skippedInputsRef.current=false;syncInputs.current()}
+    source.onmessage=e=>{
+      if(!live)return
+      const record=JSON.parse(e.data)
+      if(record.sequence<=cursorRef.current)return
+      cursorRef.current=record.sequence
+      pending.push(record)
+      flush()
+      if(record.kind.startsWith('input.')||record.kind==='terminal'||record.kind==='queue.paused'||record.kind==='queue.resumed')run(syncInputs.current)
+      if(record.kind==='terminal'||record.kind==='input.rejected'||record.kind==='input.unknown'||record.kind==='queue.paused'||record.kind==='queue.resumed')run(refresh)
+    }
+    return ()=>{
+      live=false
+      source.close()
+      cancelAnimationFrame(frame)
+    }
+  },[k,streamReady,isOfflineSnapshot,activeScopeKey])
   const syncKey=tick+':'+app.chatPulse
   const previousKey=useRef(syncKey)
   useEffect(()=>{

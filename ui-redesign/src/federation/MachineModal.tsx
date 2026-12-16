@@ -492,6 +492,7 @@ export function MachineFederationModal({
   const [catalogRoles, setCatalogRoles] = useState<any[]>([]);
   const [syncing, setSyncing] = useState(false);
   const [syncSummary, setSyncSummary] = useState('');
+  const initializedSyncFromRef = useRef<string | null>(null);
 
   // Tab 3 state: traffic limits
   const [softMb, setSoftMb] = useState('20');
@@ -507,7 +508,9 @@ export function MachineFederationModal({
     const otherOnline = machines.find((m) => !m.isSelf && m.online)?.machineId;
     const anyOther = machines.find((m) => !m.isSelf)?.machineId;
     const defaultFrom = fed?.activeMachineId || selfId || machines[0].machineId;
-    const defaultTo = otherOnline || anyOther || machines[0].machineId;
+    const otherDistinct = machines.find((m) => m.machineId !== defaultFrom)?.machineId;
+    const defaultTo =
+      (otherOnline && otherOnline !== defaultFrom ? otherOnline : otherDistinct) || defaultFrom;
 
     if (!uploadTargetId || !machines.some((m) => m.machineId === uploadTargetId)) {
       setUploadTargetId(defaultTo);
@@ -516,13 +519,13 @@ export function MachineFederationModal({
       setWsFromId(defaultFrom);
     }
     if (!wsToId || !machines.some((m) => m.machineId === wsToId)) {
-      setWsToId(defaultTo === defaultFrom ? anyOther || defaultFrom : defaultTo);
+      setWsToId(defaultTo);
     }
     if (!syncFromId || !machines.some((m) => m.machineId === syncFromId)) {
       setSyncFromId(defaultFrom);
     }
     if (!syncToId || !machines.some((m) => m.machineId === syncToId)) {
-      setSyncToId(defaultTo === defaultFrom ? anyOther || defaultFrom : defaultTo);
+      setSyncToId(defaultTo);
     }
   }, [machines, selfId, fed?.activeMachineId, uploadTargetId, wsFromId, wsToId, syncFromId, syncToId]);
 
@@ -541,35 +544,54 @@ export function MachineFederationModal({
 
   useEffect(() => {
     let live = true;
+    const applyCatalog = (nextSkills: any[], nextRoles: any[], resetSelection: boolean) => {
+      setCatalogSkills(nextSkills);
+      setCatalogRoles(nextRoles);
+      const validSkillIds = new Set(nextSkills.map((s: any) => s.resourceId));
+      const validRoleIds = new Set(nextRoles.map((r: any) => r.roleId));
+      if (resetSelection) {
+        setSelectedSkills(nextSkills.map((s: any) => s.resourceId));
+        setSelectedRoles(nextRoles.map((r: any) => r.roleId));
+      } else {
+        setSelectedSkills((prev) => prev.filter((id) => validSkillIds.has(id)));
+        setSelectedRoles((prev) => prev.filter((id) => validRoleIds.has(id)));
+      }
+    };
     const loadCatalog = async () => {
-      if (!syncFromId || syncFromId === loadedScopeId) {
+      if (!syncFromId) return;
+      const isNewSource = initializedSyncFromRef.current !== syncFromId;
+      if (syncFromId === loadedScopeId) {
         const localSkills = (app?.res ?? []).filter((x: any) => x.kind === 'skill' && !x.archived);
         const localRoles = (app?.roles ?? []).filter((x: any) => !x.archived);
-        setCatalogSkills(localSkills);
-        setCatalogRoles(localRoles);
-        setSelectedSkills(localSkills.map((s: any) => s.resourceId));
-        setSelectedRoles(localRoles.map((r: any) => r.roleId));
+        initializedSyncFromRef.current = syncFromId;
+        applyCatalog(localSkills, localRoles, isNewSource);
         return;
       }
       const prefix = syncFromId === selfId ? '/api/' : `/api/m/${encodeURIComponent(syncFromId)}/`;
       try {
-        const [resJson, rolesJson] = await Promise.all([
-          fetch(prefix + 'resources?includeArchived=true', { credentials: 'same-origin' }).then((r) => r.json()),
-          fetch(prefix + 'roles?includeArchived=true', { credentials: 'same-origin' }).then((r) => r.json())
+        const [resRes, rolesRes] = await Promise.all([
+          fetch(prefix + 'resources?includeArchived=true', { credentials: 'same-origin' }),
+          fetch(prefix + 'roles?includeArchived=true', { credentials: 'same-origin' })
         ]);
+        if (!resRes.ok || !rolesRes.ok) {
+          throw new Error('无法读取源机器的技能与智能体目录');
+        }
+        const [resJson, rolesJson] = await Promise.all([resRes.json(), rolesRes.json()]);
         if (!live) return;
         const nextSkills = (Array.isArray(resJson?.data) ? resJson.data : []).filter(
           (x: any) => x.kind === 'skill' && !x.archived
         );
         const nextRoles = (Array.isArray(rolesJson?.data) ? rolesJson.data : []).filter((x: any) => !x.archived);
-        setCatalogSkills(nextSkills);
-        setCatalogRoles(nextRoles);
-        setSelectedSkills(nextSkills.map((s: any) => s.resourceId));
-        setSelectedRoles(nextRoles.map((r: any) => r.roleId));
-      } catch {
+        initializedSyncFromRef.current = syncFromId;
+        applyCatalog(nextSkills, nextRoles, isNewSource);
+      } catch (err: any) {
         if (!live) return;
+        initializedSyncFromRef.current = null;
         setCatalogSkills([]);
         setCatalogRoles([]);
+        setSelectedSkills([]);
+        setSelectedRoles([]);
+        setError(err?.message || '无法读取源机器的技能与智能体目录');
       }
     };
     if (tab === 2 && fed?.supported) {
@@ -664,8 +686,10 @@ export function MachineFederationModal({
     setPendingConfirm(null);
     const route = routeDisplay(outcome.transfer.routeUsed);
     notice(`传输完成：${outcome.transfer.fileName}（${route.label}）`);
-    if (pending.mode === 'upload') setSelectedFile(null);
-    else setWsPath('');
+    if (pending.mode === 'upload') {
+      setSelectedFile(null);
+      if (fileInputRef.current) fileInputRef.current.value = '';
+    } else setWsPath('');
   };
 
   const submitUpload = async (confirmRelay = false) => {

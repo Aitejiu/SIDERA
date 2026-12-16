@@ -124,6 +124,8 @@
   gap: 4px;
   max-height: 45dvh;
   overflow: auto;
+  padding: 3px;
+  margin: -3px;
 }
 
 .fedPopItem,
@@ -140,8 +142,8 @@
 }
 
 .fedPopItem[aria-selected="true"] {
-  background: var(--wash);
-  color: var(--accent);
+  background: var(--fed-accent-bg);
+  color: var(--fed-accent-ink);
 }
 
 .fedPopMeta {
@@ -166,11 +168,19 @@
   font-weight: 550;
 }
 
-/* Header pill in Shelf */
+/* Header pill in Side & Shelf */
+.side > header > strong {
+  white-space: nowrap;
+  flex: 0 0 auto;
+  margin-right: auto;
+}
+
 .fedScopePill {
-  max-width: 136px;
-  min-height: 38px;
-  padding: 4px 10px;
+  max-width: 112px;
+  min-width: 0;
+  flex: 0 1 auto;
+  min-height: 28px;
+  padding: 3px 8px;
   border-radius: 999px;
   font-size: 12px;
   font-weight: 600;
@@ -641,13 +651,64 @@
 
 @media (max-width: 800px) {
   .fedOfflineBanner {
-    padding: calc(10px + env(safe-area-inset-top)) 12px 10px 54px;
+    padding: calc(10px + env(safe-area-inset-top)) 12px 10px 12px;
+  }
+
+  .fedOfflineTop {
+    padding-left: 42px;
+    min-height: 40px;
   }
 }
 
 @media (max-width: 600px) {
+  .fedScopePill {
+    min-height: 38px;
+    max-width: 148px;
+    padding: 4px 10px;
+  }
+
+  .fedOfflineActions {
+    margin-left: -42px;
+    width: calc(100% + 42px);
+  }
+
   .fedCard {
     padding: 12px;
+  }
+
+  .fedModal .tabs {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 4px;
+    overflow: visible;
+  }
+
+  .fedModal .tabs button {
+    min-height: 40px;
+    justify-content: center;
+    text-align: center;
+    white-space: nowrap;
+    padding: 6px 4px;
+  }
+
+  .fedModal .seg button,
+  .fedOutboxPanel .seg button,
+  .fedModal button.border,
+  .fedModal .pick,
+  .fedOutboxPanel .pick {
+    min-height: 40px;
+  }
+
+  .fedModal .icon {
+    width: 40px;
+    height: 40px;
+    min-height: 40px;
+  }
+
+  .fedMeterWrap .line {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 4px;
   }
 
   .fedTrafficGrid {
@@ -655,7 +716,6 @@
   }
 
   .fedMachineActions,
-  .fedOfflineActions,
   .fedActionBtn,
   .fedBannerBtn {
     width: 100%;
