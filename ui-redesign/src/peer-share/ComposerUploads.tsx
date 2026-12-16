@@ -39,7 +39,10 @@ export interface ComposerUploadsController {
   readonly addFiles: (files: FileList | readonly File[] | null | undefined) => void;
   readonly remove: (uploadId: string) => void;
   readonly clear: () => void;
-  readonly clearSubmitted: (uploadIds: readonly string[]) => void;
+  readonly clearSubmitted: (
+    uploadIds: readonly string[],
+    handoff?: { readonly scopePrefix: string; readonly chatId: string }
+  ) => void;
   readonly update: (uploadId: string, patch: Partial<PendingUpload>) => void;
   readonly openImagePicker: () => void;
   readonly openDocumentPicker: () => void;
@@ -61,15 +64,121 @@ function hasFilePayload(event: ReactDragEvent<HTMLElement>): boolean {
   return Boolean(dataTransfer.files && dataTransfer.files.length > 0);
 }
 
-export function useComposerUploads(): ComposerUploadsController {
-  const [pending, setPending] = useState<PendingUpload[]>([]);
+export const PENDING_UPLOAD_STASH_TTL_MS = 30_000;
+
+interface PendingUploadStashEntry {
+  readonly items: PendingUpload[];
+  readonly timer: ReturnType<typeof setTimeout>;
+}
+
+const pendingUploadStash = new Map<string, PendingUploadStashEntry>();
+
+function pendingStashKey(scopePrefix: string, chatId: string): string {
+  return `${scopePrefix}::${chatId}`;
+}
+
+function revokePreviewItems(items: readonly PendingUpload[]): void {
+  if (typeof URL === 'undefined' || typeof URL.revokeObjectURL !== 'function') return;
+  for (const item of items) {
+    if (!item.previewUrl) continue;
+    try {
+      URL.revokeObjectURL(item.previewUrl);
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
+/** Moves unsubmitted uploads (and preview URL ownership) across a new-chat navigation. */
+export function stashPendingUploadsForChat(
+  scopePrefix: string,
+  chatId: string,
+  items: readonly PendingUpload[]
+): void {
+  if (!scopePrefix || !chatId || items.length === 0) return;
+  const key = pendingStashKey(scopePrefix, chatId);
+  const existing = pendingUploadStash.get(key);
+  if (existing) {
+    clearTimeout(existing.timer);
+    pendingUploadStash.delete(key);
+    revokePreviewItems(existing.items);
+  }
+  const copy = [...items];
+  const timer = setTimeout(() => {
+    const entry = pendingUploadStash.get(key);
+    if (!entry) return;
+    pendingUploadStash.delete(key);
+    revokePreviewItems(entry.items);
+  }, PENDING_UPLOAD_STASH_TTL_MS);
+  pendingUploadStash.set(key, { items: copy, timer });
+}
+
+export function takePendingUploadsForChat(scopePrefix: string, chatId: string): PendingUpload[] {
+  if (!scopePrefix || !chatId) return [];
+  const key = pendingStashKey(scopePrefix, chatId);
+  const entry = pendingUploadStash.get(key);
+  if (!entry) return [];
+  clearTimeout(entry.timer);
+  pendingUploadStash.delete(key);
+  return [...entry.items];
+}
+
+export function clearPendingUploadsStash(): void {
+  for (const entry of pendingUploadStash.values()) {
+    clearTimeout(entry.timer);
+    revokePreviewItems(entry.items);
+  }
+  pendingUploadStash.clear();
+}
+
+export function useComposerUploads(options?: {
+  readonly chatId?: string;
+  readonly scopePrefix?: string;
+}): ComposerUploadsController {
+  const handoffChatId = options?.chatId || '';
+  const handoffPrefix = options?.scopePrefix || '';
+  const [pending, setPending] = useState<PendingUpload[]>(() =>
+    handoffChatId && handoffPrefix
+      ? takePendingUploadsForChat(handoffPrefix, handoffChatId)
+      : []
+  );
   const pendingRef = useRef<PendingUpload[]>(pending);
   pendingRef.current = pending;
   const [dragging, setDragging] = useState(false);
   const previewUrls = useRef(new Map<string, string>());
+  const initialPreviewDone = useRef(false);
+  if (!initialPreviewDone.current) {
+    initialPreviewDone.current = true;
+    for (const item of pending) {
+      if (item.previewUrl) previewUrls.current.set(item.id, item.previewUrl);
+    }
+  }
+  const lastHandoffKey = useRef(
+    handoffChatId && handoffPrefix ? pendingStashKey(handoffPrefix, handoffChatId) : ''
+  );
   const dragDepth = useRef(0);
   const imageInputRef = useRef<HTMLInputElement | null>(null);
   const documentInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    const key =
+      handoffChatId && handoffPrefix ? pendingStashKey(handoffPrefix, handoffChatId) : '';
+    if (!key || key === lastHandoffKey.current) return;
+    lastHandoffKey.current = key;
+    const taken = takePendingUploadsForChat(handoffPrefix, handoffChatId);
+    if (taken.length === 0) return;
+    for (const item of taken) {
+      if (item.previewUrl) previewUrls.current.set(item.id, item.previewUrl);
+    }
+    setPending((previous) => {
+      const existing = new Set(previous.map((item) => item.id));
+      const additions = taken.filter((item) => !existing.has(item.id));
+      if (additions.length === 0) return previous;
+      const next = [...previous, ...additions];
+      pendingRef.current = next;
+      return next;
+    });
+  }, [handoffChatId, handoffPrefix]);
 
   const revokeUrl = useCallback((uploadId: string, explicitUrl?: string) => {
     const url = explicitUrl ?? previewUrls.current.get(uploadId);
@@ -138,10 +247,28 @@ export function useComposerUploads(): ComposerUploadsController {
   }, [revokeUrl]);
 
   const clearSubmitted = useCallback(
-    (uploadIds: readonly string[]) => {
+    (
+      uploadIds: readonly string[],
+      handoff?: { readonly scopePrefix: string; readonly chatId: string }
+    ) => {
       const submitted = new Set(uploadIds);
+      const snapshot = pendingRef.current;
+      const remaining = snapshot.filter((item) => !submitted.has(item.id));
+      if (handoff && handoff.scopePrefix && handoff.chatId && remaining.length > 0) {
+        for (const item of remaining) {
+          // Transfer preview URL ownership to the handoff slot without revoking it.
+          previewUrls.current.delete(item.id);
+        }
+        stashPendingUploadsForChat(handoff.scopePrefix, handoff.chatId, remaining);
+        for (const item of snapshot) {
+          if (submitted.has(item.id)) revokeUrl(item.id);
+        }
+        pendingRef.current = [];
+        setPending([]);
+        return;
+      }
       if (submitted.size === 0) return;
-      for (const item of pendingRef.current) {
+      for (const item of snapshot) {
         if (submitted.has(item.id)) {
           revokeUrl(item.id);
           pendingRef.current = pendingRef.current.filter((entry) => entry.id !== item.id);

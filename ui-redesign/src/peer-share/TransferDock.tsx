@@ -119,30 +119,34 @@ export function TransferDock() {
 
   useEffect(() => {
     if (!visible || prefixes.length === 0 || typeof EventSource === 'undefined') return;
-    const sources: EventSource[] = [];
-    const handleData = (event: MessageEvent) => {
-      try {
-        const payload = JSON.parse(String(event.data));
-        const job = payload?.job ?? payload?.data?.job ?? payload?.data ?? payload;
-        if (job && typeof job === 'object') applyServerJobUpdate(job);
-      } catch {
-        /* ignore malformed event payloads */
-      }
-    };
-    const listener = (event: Event) => handleData(event as MessageEvent);
+    const sources: Array<{
+      source: EventSource;
+      listener: (event: Event) => void;
+    }> = [];
     for (const prefix of prefixes) {
       const source = new EventSource(transferEventsUrl(prefix));
-      source.onmessage = (event: MessageEvent) => handleData(event);
+      const handleData = (event: MessageEvent) => {
+        try {
+          const payload = JSON.parse(String(event.data));
+          const job = payload?.job ?? payload?.data?.job ?? payload?.data ?? payload;
+          if (job && typeof job === 'object') applyServerJobUpdate(job, prefix);
+        } catch {
+          /* ignore malformed event payloads */
+        }
+      };
+      const handleMessage = (event: MessageEvent) => handleData(event);
+      const listener = (event: Event) => handleMessage(event as MessageEvent);
+      source.onmessage = handleMessage;
       try {
         source.addEventListener('job.updated', listener);
       } catch {
         /* ignore */
       }
-      sources.push(source);
+      sources.push({ source, listener });
     }
     // Keep native EventSource auto-reconnect: never close manually on error.
     return () => {
-      for (const source of sources) {
+      for (const { source, listener } of sources) {
         try {
           source.removeEventListener('job.updated', listener);
         } catch {
@@ -172,7 +176,7 @@ export function TransferDock() {
     for (const prefix of activePrefixes) {
       void fetchServerJobs(prefix)
         .then((jobs) => {
-          for (const job of jobs) applyServerJobUpdate(job);
+          for (const job of jobs) applyServerJobUpdate(job, prefix);
         })
         .catch(() => undefined);
     }

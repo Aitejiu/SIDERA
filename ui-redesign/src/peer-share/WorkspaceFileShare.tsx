@@ -17,6 +17,7 @@ import {
   failTransfer,
   finishTransfer,
   getTransferTask,
+  isLegacyRouteMissingError,
   isTransferCancelledError,
   requestRelayConfirm,
   scopedApi,
@@ -293,20 +294,6 @@ function isRelayConfirmError(err: any): boolean {
   return Boolean(err && err.status === 409 && err.code === 'relay_confirmation_required');
 }
 
-function isLegacyTransferRouteMissingError(err: any): boolean {
-  if (!err) return false;
-  if (err.status === 415 && err.code === 'json_required') return true;
-  if (
-    err.status === 404 &&
-    err.code !== 'chat_not_found' &&
-    err.code !== 'workspace_path_not_found' &&
-    err.code !== 'machine_not_found'
-  ) {
-    return true;
-  }
-  return false;
-}
-
 function relayDetailOf(err: any): RelayDetail {
   const detail = err?.detail || {};
   return {
@@ -414,14 +401,10 @@ export function WorkspaceShareModal({
     );
   }
 
-  function beginHandoffTimer(taskId: string): void {
+  function beginHandoffTimer(): void {
     clearHandoffTimer();
     timerRef.current = window.setTimeout(() => {
       timerRef.current = null;
-      const task = getTransferTask(taskId);
-      if (task && task.status === 'active') {
-        updateTransfer(taskId, { streamingStarted: true });
-      }
       if (aliveRef.current && !handedOffRef.current) {
         handedOffRef.current = true;
         setBusy(false);
@@ -450,10 +433,10 @@ export function WorkspaceShareModal({
     const modalOpen = aliveRef.current && !handedOffRef.current;
     updateTransfer(taskId, {
       status: 'active',
-      streamingStarted: modalOpen ? false : true,
+      streamingStarted: !useLegacy,
       message: undefined
     });
-    if (modalOpen) beginHandoffTimer(taskId);
+    if (modalOpen) beginHandoffTimer();
     await attempt(allowRelay, useLegacy, taskId, req, basePrefix, controller);
   }
 
@@ -485,13 +468,31 @@ export function WorkspaceShareModal({
             { basePrefix, signal: controller.signal }
           );
           clearHandoffTimer();
+          const currentAfterAwait = getTransferTask(taskId);
           if (
-            controller.signal.aborted ||
-            getTransferTask(taskId)?.status === 'cancelled'
+            !currentAfterAwait ||
+            currentAfterAwait.status === 'done' ||
+            currentAfterAwait.status === 'error' ||
+            currentAfterAwait.status === 'cancelled'
           ) {
             return;
           }
           const job = result.job;
+          if (currentAfterAwait.cancelRequested) {
+            if (job && typeof job === 'object') {
+              applyServerJobToTask(taskId, job);
+              const afterCancelBind = getTransferTask(taskId);
+              if (afterCancelBind?.status === 'done') {
+                notice(`已发送 ${req.sourceName} 到「${req.targetLabel}」`);
+              }
+            }
+            if (aliveRef.current && !handedOffRef.current) {
+              setBusy(false);
+              close();
+            }
+            return;
+          }
+          if (controller.signal.aborted) return;
           if (job && typeof job === 'object') {
             applyServerJobToTask(taskId, job);
             const after = getTransferTask(taskId);
@@ -541,6 +542,7 @@ export function WorkspaceShareModal({
           }
           if (isRelayConfirmError(sendErr)) {
             if (!allowRelay) {
+              updateTransfer(taskId, { streamingStarted: false });
               const detail = relayDetailOf(sendErr);
               requestRelayConfirm(taskId, detail, () => {
                 void launchAttempt(true, false, taskId, req, basePrefix);
@@ -554,7 +556,7 @@ export function WorkspaceShareModal({
             }
             throw sendErr;
           }
-          if (isLegacyTransferRouteMissingError(sendErr)) {
+          if (isLegacyRouteMissingError(sendErr?.status, sendErr?.code)) {
             if (!canUseLegacyFallback(req, basePrefix)) {
               throw legacyUpgradeMessage(req);
             }
@@ -596,6 +598,13 @@ export function WorkspaceShareModal({
         }
         return;
       }
+      if (getTransferTask(taskId)?.cancelRequested) {
+        if (aliveRef.current && !handedOffRef.current) {
+          setBusy(false);
+          close();
+        }
+        return;
+      }
       const message = err?.message || '发送失败';
       failTransfer(taskId, message);
       if (aliveRef.current && !handedOffRef.current) {
@@ -614,6 +623,7 @@ export function WorkspaceShareModal({
     basePrefix: string,
     controller: AbortController
   ): Promise<void> {
+    updateTransfer(taskId, { streamingStarted: false });
     const fromMachineId =
       fed?.selfMachine?.machineId ||
       fed?.machines.find((machine) => machine.isSelf)?.machineId ||
@@ -671,6 +681,7 @@ export function WorkspaceShareModal({
         softSingleLimitBytes: outcome.detail?.softSingleLimitBytes,
         message: outcome.detail?.message
       };
+      updateTransfer(taskId, { streamingStarted: false });
       requestRelayConfirm(taskId, detail, () => {
         void launchAttempt(true, true, taskId, req, basePrefix);
       });
@@ -729,10 +740,13 @@ export function WorkspaceShareModal({
       name: sourceName,
       sourceName,
       direction: 'send',
+      sourceChatId: req.sourceChatId ?? null,
+      sourcePath: req.sourcePath,
       targetLabel: targetMachine.label,
       targetMachineId: targetMachine.machineId,
       scopePrefix: basePrefix,
-      streamingStarted: false,
+      startedAtMs: Date.now(),
+      streamingStarted: true,
       channel: 'auto'
     });
     setBusy(true);

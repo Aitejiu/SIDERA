@@ -457,9 +457,14 @@ export interface TransferTask {
   readonly targetMachineId?: string;
   readonly direction?: 'send' | 'upload_to_machine';
   readonly sourceName?: string;
+  readonly sourceChatId?: string | null;
+  readonly sourcePath?: string | null;
   readonly scopePrefix?: string;
   readonly streamingStarted?: boolean;
   readonly cancelling?: boolean;
+  readonly cancelRequested?: boolean;
+  readonly serverCancelDispatched?: boolean;
+  readonly startedAtMs?: number;
   readonly loaded: number;
   readonly total: number;
   readonly percent: number;
@@ -490,6 +495,8 @@ let tasks: TransferTask[] = [];
 let snapshot: readonly TransferTask[] = tasks;
 const listeners = new Set<() => void>();
 const speedMeta = new Map<string, { lastAt: number; lastLoaded: number; bps: number }>();
+const claimedServerJobIds = new Set<string>();
+const cancelReconcileTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
 function publish(next: TransferTask[]): void {
   tasks = next;
@@ -520,6 +527,9 @@ export function useTransferTasks(): readonly TransferTask[] {
 
 export function clearTransfers(): void {
   speedMeta.clear();
+  claimedServerJobIds.clear();
+  for (const timer of cancelReconcileTimers.values()) clearTimeout(timer);
+  cancelReconcileTimers.clear();
   publish([]);
 }
 
@@ -531,8 +541,11 @@ export function beginTransfer(input: {
   readonly targetMachineId?: string;
   readonly direction?: 'send' | 'upload_to_machine';
   readonly sourceName?: string;
+  readonly sourceChatId?: string | null;
+  readonly sourcePath?: string | null;
   readonly scopePrefix?: string;
   readonly streamingStarted?: boolean;
+  readonly startedAtMs?: number;
   readonly total?: number;
   readonly channel?: TransferChannel;
   readonly serverJobId?: string;
@@ -546,7 +559,14 @@ export function beginTransfer(input: {
       : input.kind === 'airdrop'
         ? 'upload_to_machine'
         : undefined);
+  const normalizedScope =
+    input.scopePrefix !== undefined
+      ? normalizePrefix(input.scopePrefix)
+      : input.kind === 'send'
+        ? currentApiPrefix()
+        : undefined;
   speedMeta.delete(taskId);
+  if (input.serverJobId) claimedServerJobIds.add(input.serverJobId);
   const existing = tasks.find((t) => t.id === taskId);
   if (existing) {
     publish(
@@ -560,7 +580,11 @@ export function beginTransfer(input: {
               targetMachineId: input.targetMachineId ?? t.targetMachineId,
               direction: direction ?? t.direction,
               sourceName: input.sourceName ?? t.sourceName,
-              scopePrefix: input.scopePrefix ?? t.scopePrefix,
+              sourceChatId:
+                input.sourceChatId !== undefined ? input.sourceChatId : t.sourceChatId,
+              sourcePath: input.sourcePath !== undefined ? input.sourcePath : t.sourcePath,
+              scopePrefix: normalizedScope ?? t.scopePrefix,
+              startedAtMs: input.startedAtMs ?? now,
               streamingStarted:
                 input.streamingStarted === undefined
                   ? t.streamingStarted
@@ -573,6 +597,8 @@ export function beginTransfer(input: {
               bytesPerSecond: 0,
               status: 'active',
               cancelling: false,
+              cancelRequested: false,
+              serverCancelDispatched: false,
               error: undefined,
               message: undefined,
               relayConfirm: undefined,
@@ -593,7 +619,10 @@ export function beginTransfer(input: {
     targetMachineId: input.targetMachineId,
     direction,
     sourceName: input.sourceName,
-    scopePrefix: input.scopePrefix,
+    sourceChatId: input.sourceChatId ?? null,
+    sourcePath: input.sourcePath ?? null,
+    scopePrefix: normalizedScope,
+    startedAtMs: input.startedAtMs ?? now,
     ...(input.streamingStarted === undefined ? {} : { streamingStarted: input.streamingStarted }),
     loaded: 0,
     total: input.total ?? 0,
@@ -748,60 +777,187 @@ export function confirmRelayTransfer(taskId: string): void {
   }
 }
 
+function clearCancelReconcileTimer(taskId: string): void {
+  const timer = cancelReconcileTimers.get(taskId);
+  if (timer !== undefined) {
+    clearTimeout(timer);
+    cancelReconcileTimers.delete(taskId);
+  }
+}
+
 export function dismissTransfer(taskId: string): void {
+  clearCancelReconcileTimer(taskId);
   speedMeta.delete(taskId);
   publish(tasks.filter((t) => t.id !== taskId));
 }
 
-async function cancelServerJobTask(task: TransferTask): Promise<void> {
-  const jobId = task.serverJobId;
-  if (!jobId) return;
-  const currentBefore = tasks.find((t) => t.id === task.id);
-  if (
-    !currentBefore ||
-    currentBefore.status === 'done' ||
-    currentBefore.status === 'error' ||
-    currentBefore.status === 'cancelled'
-  ) {
+async function cancelServerJobTask(taskId: string): Promise<void> {
+  const task = tasks.find((t) => t.id === taskId);
+  if (!task || !task.serverJobId) return;
+  if (task.status === 'done' || task.status === 'error' || task.status === 'cancelled') {
+    updateTransfer(taskId, {
+      cancelling: false,
+      cancelRequested: false,
+      serverCancelDispatched: false
+    });
     return;
   }
-  updateTransfer(task.id, { cancelling: true, message: '正在取消…' });
+  if (task.serverCancelDispatched && task.cancelling) return;
+  clearCancelReconcileTimer(taskId);
+  updateTransfer(taskId, {
+    cancelling: true,
+    cancelRequested: true,
+    serverCancelDispatched: true,
+    message: '正在取消…'
+  });
   try {
-    const data = await cancelPeerJob(jobId, task.scopePrefix);
-    const current = tasks.find((t) => t.id === task.id);
+    const data = await cancelPeerJob(task.serverJobId, task.scopePrefix);
+    const current = tasks.find((t) => t.id === taskId);
     if (!current) return;
     const job = data?.job ?? data;
     if (job && typeof job === 'object') {
-      applyServerJobToTask(task.id, job);
-      const after = tasks.find((t) => t.id === task.id);
+      applyServerJobToTask(taskId, job);
+      const after = tasks.find((t) => t.id === taskId);
       if (after && after.status === 'active') {
-        updateTransfer(task.id, { cancelling: false, message: undefined });
-      } else {
-        updateTransfer(task.id, { cancelling: false });
+        updateTransfer(taskId, {
+          cancelling: false,
+          cancelRequested: false,
+          serverCancelDispatched: false,
+          message: '取消失败，传输仍在进行'
+        });
+      } else if (after) {
+        updateTransfer(taskId, {
+          cancelling: false,
+          cancelRequested: false,
+          serverCancelDispatched: false
+        });
       }
     } else {
-      updateTransfer(task.id, {
+      updateTransfer(taskId, {
         status: 'cancelled',
         cancelling: false,
+        cancelRequested: false,
+        serverCancelDispatched: false,
+        cancel: undefined,
+        onConfirmRelay: undefined,
+        relayConfirm: undefined,
         message: undefined,
         error: undefined,
         bytesPerSecond: 0
       });
     }
   } catch (err: any) {
-    const current = tasks.find((t) => t.id === task.id);
+    clearCancelReconcileTimer(taskId);
+    const current = tasks.find((t) => t.id === taskId);
     if (
       current &&
       current.status !== 'done' &&
       current.status !== 'error' &&
       current.status !== 'cancelled'
     ) {
-      updateTransfer(task.id, {
+      updateTransfer(taskId, {
         cancelling: false,
+        cancelRequested: false,
+        serverCancelDispatched: false,
         message: '取消失败，传输仍在进行'
       });
     }
     notice(`取消传输失败：${err?.message || '请稍后重试'}`);
+  }
+}
+
+interface CancelReconcileState {
+  readonly allGetSucceeded: boolean;
+  readonly ambiguous: boolean;
+}
+
+function startCancelReconcile(taskId: string): void {
+  clearCancelReconcileTimer(taskId);
+  void runCancelReconcileAttempt(taskId, 0, {
+    allGetSucceeded: true,
+    ambiguous: false
+  });
+}
+
+async function runCancelReconcileAttempt(
+  taskId: string,
+  attempt: number,
+  state: CancelReconcileState
+): Promise<void> {
+  const current = tasks.find((t) => t.id === taskId);
+  if (!current || current.status !== 'active' || current.cancelRequested !== true) return;
+  if (current.serverJobId) {
+    if (!current.serverCancelDispatched) void cancelServerJobTask(taskId);
+    return;
+  }
+  let jobs: any[] | null = null;
+  try {
+    jobs = await fetchServerJobs(current.scopePrefix);
+  } catch {
+    jobs = null;
+  }
+  const afterFetch = tasks.find((t) => t.id === taskId);
+  if (!afterFetch || afterFetch.status !== 'active' || afterFetch.cancelRequested !== true) {
+    return;
+  }
+  if (afterFetch.serverJobId) {
+    if (!afterFetch.serverCancelDispatched) void cancelServerJobTask(taskId);
+    return;
+  }
+  let nextState: CancelReconcileState = {
+    allGetSucceeded: state.allGetSucceeded && jobs !== null,
+    ambiguous: state.ambiguous
+  };
+  if (jobs !== null) {
+    const match = findMatchingServerJobForTask(afterFetch, jobs);
+    if (match.kind === 'found') {
+      applyServerJobToTask(taskId, match.job);
+      return;
+    }
+    if (match.kind === 'ambiguous') {
+      nextState = { ...nextState, ambiguous: true };
+    }
+  }
+  if (attempt === 0) {
+    const timer = setTimeout(() => {
+      cancelReconcileTimers.delete(taskId);
+      void runCancelReconcileAttempt(taskId, 1, nextState);
+    }, 150);
+    cancelReconcileTimers.set(taskId, timer);
+    return;
+  }
+  const latest = tasks.find((t) => t.id === taskId);
+  if (!latest || latest.status !== 'active' || latest.cancelRequested !== true || latest.serverJobId) {
+    return;
+  }
+  if (nextState.allGetSucceeded && !nextState.ambiguous) {
+    updateTransfer(taskId, {
+      status: 'cancelled',
+      cancelling: false,
+      cancelRequested: false,
+      serverCancelDispatched: false,
+      cancel: undefined,
+      onConfirmRelay: undefined,
+      relayConfirm: undefined,
+      bytesPerSecond: 0,
+      error: undefined,
+      message: undefined
+    });
+  } else {
+    const message = '取消请求已发出，但未能确认服务端任务状态，请检查目标机器。';
+    updateTransfer(taskId, {
+      status: 'error',
+      error: message,
+      cancelling: false,
+      cancelRequested: false,
+      serverCancelDispatched: false,
+      cancel: undefined,
+      onConfirmRelay: undefined,
+      relayConfirm: undefined,
+      bytesPerSecond: 0,
+      message: undefined
+    });
+    notice(message);
   }
 }
 
@@ -814,26 +970,40 @@ export function cancelTransfer(taskId: string): void {
   }
   if (task.kind === 'send') {
     if (task.serverJobId) {
-      void cancelServerJobTask(task);
+      void cancelServerJobTask(taskId);
       return;
     }
-    // Pending send before jobId: abort the in-flight POST (AbortController).
+    if (task.status === 'confirm_relay') {
+      updateTransfer(taskId, {
+        status: 'cancelled',
+        cancel: undefined,
+        onConfirmRelay: undefined,
+        relayConfirm: undefined,
+        cancelling: false,
+        cancelRequested: false,
+        serverCancelDispatched: false,
+        bytesPerSecond: 0,
+        error: undefined,
+        message: undefined
+      });
+      return;
+    }
+    if (task.cancelRequested && task.cancelling) return;
+    // No jobId yet: never claim cancelled before verifying the server task.
     const cancelFn = task.cancel;
     updateTransfer(taskId, {
-      status: 'cancelled',
-      cancel: undefined,
-      onConfirmRelay: undefined,
-      relayConfirm: undefined,
-      cancelling: false,
-      bytesPerSecond: 0,
-      error: undefined,
-      message: undefined
+      cancelling: true,
+      cancelRequested: true,
+      serverCancelDispatched: false,
+      message: '正在取消…',
+      error: undefined
     });
     try {
       cancelFn?.();
     } catch {
       /* ignore abort errors */
     }
+    startCancelReconcile(taskId);
     return;
   }
   const cancelFn = task.cancel;
@@ -843,6 +1013,8 @@ export function cancelTransfer(taskId: string): void {
     onConfirmRelay: undefined,
     relayConfirm: undefined,
     cancelling: false,
+    cancelRequested: false,
+    serverCancelDispatched: false,
     bytesPerSecond: 0,
     error: undefined,
     message: undefined
@@ -900,8 +1072,20 @@ export function formatSpeed(bytesPerSecond?: number | null): string {
   return `${(value / (1024 * 1024)).toFixed(2)} MB/s`;
 }
 
-function normalizeServerJobPatch(job: any): Partial<TransferTask> & { readonly serverJobId?: string } {
-  if (!job || typeof job !== 'object') return {};
+interface NormalizedServerJob {
+  readonly patch: Partial<TransferTask> & { readonly serverJobId?: string };
+  readonly jobId?: string;
+  readonly direction?: 'send' | 'upload_to_machine';
+  readonly targetMachineId?: string;
+  readonly filename?: string;
+  readonly sourceChatId?: string | null;
+  readonly sourcePath?: string | null;
+  readonly createdAtMs?: number;
+  readonly status?: TransferStatus;
+}
+
+function normalizeServerJobPatch(job: any): NormalizedServerJob {
+  if (!job || typeof job !== 'object') return { patch: {} };
   const jobId = typeof job.jobId === 'string' && job.jobId.trim() ? job.jobId : undefined;
   const loaded =
     typeof job.transferredBytes === 'number' && Number.isFinite(job.transferredBytes)
@@ -924,6 +1108,14 @@ function normalizeServerJobPatch(job: any): Partial<TransferTask> & { readonly s
       : undefined;
   const direction =
     job.direction === 'send' || job.direction === 'upload_to_machine' ? job.direction : undefined;
+  const sourceChatId =
+    typeof job.sourceChatId === 'string' ? job.sourceChatId : job.sourceChatId === null ? null : undefined;
+  const sourcePath =
+    typeof job.sourcePath === 'string' ? job.sourcePath : job.sourcePath === null ? null : undefined;
+  const createdAtMs =
+    typeof job.createdAt === 'string' && Number.isFinite(Date.parse(job.createdAt))
+      ? Date.parse(job.createdAt)
+      : undefined;
   const channel = channelFromRoute(typeof job.routeUsed === 'string' ? job.routeUsed : undefined);
   const statusRaw = typeof job.status === 'string' ? job.status.toLowerCase() : '';
   let status: TransferStatus | undefined;
@@ -945,7 +1137,7 @@ function normalizeServerJobPatch(job: any): Partial<TransferTask> & { readonly s
       : total !== undefined && total > 0 && loaded !== undefined
         ? Math.max(0, Math.min(100, (loaded / total) * 100))
         : undefined;
-  return {
+  const patch: Partial<TransferTask> & { readonly serverJobId?: string } = {
     ...(jobId ? { serverJobId: jobId } : {}),
     ...(direction ? { direction } : {}),
     ...(filename ? { name: filename } : {}),
@@ -959,17 +1151,90 @@ function normalizeServerJobPatch(job: any): Partial<TransferTask> & { readonly s
     ...(status ? { status } : {}),
     ...(errorMessage ? { error: errorMessage } : {})
   };
+  return {
+    patch,
+    jobId,
+    direction,
+    targetMachineId,
+    filename,
+    sourceChatId,
+    sourcePath,
+    createdAtMs,
+    status
+  };
+}
+
+function bothJobFieldsPresent(a: unknown, b: unknown): boolean {
+  return a !== undefined && a !== null && b !== undefined && b !== null;
+}
+
+function taskCanClaimServerJob(
+  task: TransferTask,
+  job: NormalizedServerJob,
+  scopePrefix: string
+): boolean {
+  if (normalizePrefix(task.scopePrefix) !== scopePrefix) return false;
+  if (task.kind !== 'send' || task.direction !== 'send') return false;
+  if (task.serverJobId) return false;
+  if (task.status !== 'active') return false;
+  if (!job.jobId || claimedServerJobIds.has(job.jobId)) return false;
+  if (job.direction !== 'send') return false;
+  if (!job.targetMachineId || !job.filename) return false;
+  if (task.targetMachineId !== job.targetMachineId) return false;
+  if ((task.sourceName ?? task.name) !== job.filename) return false;
+  if (
+    bothJobFieldsPresent(task.sourcePath, job.sourcePath) &&
+    task.sourcePath !== job.sourcePath
+  ) {
+    return false;
+  }
+  if (
+    bothJobFieldsPresent(task.sourceChatId, job.sourceChatId) &&
+    task.sourceChatId !== job.sourceChatId
+  ) {
+    return false;
+  }
+  if (!task.startedAtMs || job.createdAtMs === undefined) return false;
+  if (job.createdAtMs < task.startedAtMs - 2000) return false;
+  return true;
+}
+
+function findMatchingServerJobForTask(
+  task: TransferTask,
+  jobsList: readonly any[]
+):
+  | { readonly kind: 'found'; readonly job: any }
+  | { readonly kind: 'none' }
+  | { readonly kind: 'ambiguous' } {
+  const scopePrefix = normalizePrefix(task.scopePrefix);
+  const matches: any[] = [];
+  for (const job of jobsList) {
+    const normalized = normalizeServerJobPatch(job);
+    if (!normalized.jobId) continue;
+    if (taskCanClaimServerJob(task, normalized, scopePrefix)) {
+      matches.push({ job, normalized });
+    }
+  }
+  if (matches.length === 0) return { kind: 'none' };
+  if (matches.length === 1) return { kind: 'found', job: matches[0]!.job };
+  return { kind: 'ambiguous' };
 }
 
 export function applyServerJobToTask(taskId: string, job: any): TransferStatus | undefined {
-  const patch = normalizeServerJobPatch(job);
+  const normalized = normalizeServerJobPatch(job);
+  const patch = normalized.patch;
   const jobId = patch.serverJobId;
   const current = tasks.find((t) => t.id === taskId);
   if (!current) return undefined;
+  if (jobId) claimedServerJobIds.add(jobId);
   if (current.status === 'done' || current.status === 'error' || current.status === 'cancelled') {
     return current.status;
   }
   const status = patch.status ?? current.status;
+  const pendingCancel = current.cancelRequested === true;
+  if (status === 'done' || status === 'cancelled' || status === 'error') {
+    clearCancelReconcileTimer(taskId);
+  }
   const next: TransferTask = {
     ...current,
     ...patch,
@@ -977,46 +1242,46 @@ export function applyServerJobToTask(taskId: string, job: any): TransferStatus |
     status,
     percent: status === 'done' ? 100 : (patch.percent ?? current.percent),
     bytesPerSecond: status === 'active' ? (patch.bytesPerSecond ?? current.bytesPerSecond) : 0,
-    ...(status === 'active' ? { message: undefined, cancelling: false } : {}),
+    ...(status === 'active'
+      ? pendingCancel
+        ? { cancelling: true, message: current.message || '正在取消…' }
+        : { message: undefined, cancelling: false }
+      : {}),
     ...(status === 'done' || status === 'cancelled' || status === 'error'
       ? {
           cancel: undefined,
           onConfirmRelay: undefined,
           relayConfirm: undefined,
           cancelling: false,
-          ...(status === 'done' || status === 'cancelled' ? { error: undefined } : {})
+          cancelRequested: false,
+          serverCancelDispatched: false,
+          ...(status === 'done' || status === 'cancelled'
+            ? { error: undefined, message: undefined }
+            : {})
         }
       : {}),
     updatedAt: Date.now()
   };
   publish(tasks.map((t) => (t.id === taskId ? next : t)));
+  if (status === 'active' && pendingCancel && jobId && !current.serverCancelDispatched) {
+    void cancelServerJobTask(taskId);
+  }
   return status;
 }
 
-export function applyServerJobUpdate(job: any): TransferStatus | undefined {
+export function applyServerJobUpdate(job: any, prefix?: string): TransferStatus | undefined {
   if (!job || typeof job !== 'object') return undefined;
-  const jobId = typeof job.jobId === 'string' && job.jobId.trim() ? job.jobId : undefined;
+  const normalized = normalizeServerJobPatch(job);
+  const jobId = normalized.jobId;
   if (!jobId) return undefined;
-  const existing = tasks.find((t) => t.serverJobId === jobId);
-  if (existing) return applyServerJobToTask(existing.id, job);
-  // Each server event binds to a local pending send task only by exact
-  // (direction='send', targetMachineId, sourceName/filename) and only if unique.
-  if (job.direction !== 'send') return undefined;
-  const targetMachineId =
-    typeof job.targetMachineId === 'string' && job.targetMachineId.trim()
-      ? job.targetMachineId
-      : '';
-  const filename = typeof job.filename === 'string' && job.filename.trim() ? job.filename : '';
-  if (!targetMachineId || !filename) return undefined;
-  const candidates = tasks.filter(
-    (t) =>
-      t.kind === 'send' &&
-      t.direction === 'send' &&
-      !t.serverJobId &&
-      t.status === 'active' &&
-      t.targetMachineId === targetMachineId &&
-      (t.sourceName ?? t.name) === filename
+  const scopePrefix = normalizePrefix(prefix ?? apiUrl(''));
+  const bound = tasks.find(
+    (t) => t.serverJobId === jobId && normalizePrefix(t.scopePrefix) === scopePrefix
   );
+  if (bound) return applyServerJobToTask(bound.id, job);
+  if (claimedServerJobIds.has(jobId)) return undefined;
+  if (normalized.direction !== 'send') return undefined;
+  const candidates = tasks.filter((t) => taskCanClaimServerJob(t, normalized, scopePrefix));
   if (candidates.length !== 1) return undefined;
   return applyServerJobToTask(candidates[0]!.id, job);
 }
@@ -1068,18 +1333,24 @@ export interface ChatUploadOptions {
   readonly onProgress?: (progress: UploadProgress) => void;
 }
 
-export function isLegacyStreamUploadUnsupportedError(err: any): boolean {
-  if (!err) return false;
-  if (err.status === 415 && err.code === 'json_required') return true;
+export function isLegacyRouteMissingError(
+  status?: number,
+  code?: string
+): boolean {
+  if (status === 415 && code === 'json_required') return true;
   if (
-    err.status === 404 &&
-    err.code !== 'chat_not_found' &&
-    err.code !== 'workspace_path_not_found' &&
-    err.code !== 'machine_not_found'
+    status === 404 &&
+    code !== 'chat_not_found' &&
+    code !== 'workspace_path_not_found' &&
+    code !== 'machine_not_found'
   ) {
     return true;
   }
   return false;
+}
+
+export function isLegacyStreamUploadUnsupportedError(err: any): boolean {
+  return Boolean(err && isLegacyRouteMissingError(err.status, err.code));
 }
 
 export function xhrStreamUpload(input: {

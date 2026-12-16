@@ -116,11 +116,12 @@ export function Composer({
     [recovering, setRecovering] = useState(false),
     [now, setNow] = useState(() => Date.now()),
     field = useRef<HTMLTextAreaElement>(null);
-  const uploads = useComposerUploads();
   const k = c?.chatId,
     p = 'chats/' + k,
     t = c?.todoSummary,
     usage = data.records.findLast(x => x.data?.contextWindow)?.data;
+  const scopePrefixNow = currentApiPrefix();
+  const uploads = useComposerUploads({ chatId: k, scopePrefix: scopePrefixNow });
   const settingsKey = JSON.stringify(c?.settings ?? null);
   const prevChatIdRef = useRef<string | undefined>(k);
   const chatRef = useRef<string | undefined>(k);
@@ -134,8 +135,13 @@ export function Composer({
       mountedRef.current = false;
     };
   }, []);
-  const createdChatRef = useRef<{ chatId: string; scopePrefix: string } | null>(null);
-  const scopePrefixNow = currentApiPrefix();
+  const createdChatRef = useRef<{
+    chatId: string;
+    scopePrefix: string;
+    revision: number;
+    appliedRoleId?: string;
+    appliedSettingsSig: string | null;
+  } | null>(null);
   const prevScopePrefixRef = useRef(scopePrefixNow);
   useEffect(() => {
     if (prevScopePrefixRef.current !== scopePrefixNow) {
@@ -484,6 +490,13 @@ export function Composer({
     P('');
     let chat = c;
     try {
+      let newChatBinding: {
+        chatId: string;
+        scopePrefix: string;
+        revision: number;
+        appliedRoleId?: string;
+        appliedSettingsSig: string | null;
+      } | null = null;
       if (!chat) {
         const binding = createdChatRef.current;
         if (
@@ -492,6 +505,7 @@ export function Composer({
           currentApiPrefix() === batchPrefix
         ) {
           chat = { chatId: binding.chatId };
+          newChatBinding = binding;
         } else {
           chat = await scopedApi(
             batchPrefix,
@@ -506,22 +520,79 @@ export function Composer({
             },
             'POST'
           );
-          createdChatRef.current = { chatId: chat.chatId, scopePrefix: batchPrefix };
-          if (settings.model || settings.thinking) {
-            await scopedApi(
-              batchPrefix,
-              'chats/' + chat.chatId + '/settings',
-              {
-                ...settings,
-                expectedRevision: chat.revision
-              },
-              'PUT'
-            );
-          }
+          newChatBinding = {
+            chatId: chat.chatId,
+            scopePrefix: batchPrefix,
+            revision: typeof chat.revision === 'number' ? chat.revision : 0,
+            appliedRoleId: rid,
+            appliedSettingsSig: null
+          };
+          createdChatRef.current = newChatBinding;
         }
       }
       const chatId = chat.chatId;
       const url = 'chats/' + chatId;
+      if (!k && newChatBinding) {
+        const desiredRoleId = rid;
+        if (desiredRoleId && desiredRoleId !== newChatBinding.appliedRoleId) {
+          let expectedRevision = newChatBinding.revision;
+          try {
+            const latest = await scopedApi(batchPrefix, url);
+            if (latest && typeof latest.revision === 'number') {
+              expectedRevision = latest.revision;
+            }
+          } catch {
+            /* Fall back to the last known revision; the switch endpoint reports conflicts. */
+          }
+          const switched = await scopedApi(
+            batchPrefix,
+            url + '/role',
+            {
+              operationId: id(),
+              roleId: desiredRoleId,
+              expectedRevision
+            },
+            'POST'
+          );
+          newChatBinding.revision =
+            typeof switched?.revision === 'number'
+              ? switched.revision
+              : typeof switched?.chat?.revision === 'number'
+                ? switched.chat.revision
+                : expectedRevision + 1;
+          newChatBinding.appliedRoleId = desiredRoleId;
+          newChatBinding.appliedSettingsSig = null;
+        }
+        const desiredSettings: Record<string, any> = {};
+        for (const key of ['model', 'thinking', 'permissionMode'] as const) {
+          const value = settings?.[key];
+          if (value !== undefined && value !== null) desiredSettings[key] = value;
+        }
+        const desiredSettingsSig = JSON.stringify(desiredSettings);
+        const needsSettingsWrite =
+          Object.keys(desiredSettings).length > 0 || newChatBinding.appliedSettingsSig !== null;
+        if (needsSettingsWrite && newChatBinding.appliedSettingsSig !== desiredSettingsSig) {
+          const settingsBody: Record<string, any> = { ...desiredSettings };
+          if (newChatBinding.appliedSettingsSig !== null) {
+            if (!('model' in settingsBody)) settingsBody.model = null;
+            if (!('thinking' in settingsBody)) settingsBody.thinking = null;
+          }
+          const updated = await scopedApi(
+            batchPrefix,
+            url + '/settings',
+            {
+              ...settingsBody,
+              expectedRevision: newChatBinding.revision
+            },
+            'PUT'
+          );
+          newChatBinding.appliedSettingsSig = desiredSettingsSig;
+          newChatBinding.revision =
+            typeof updated?.revision === 'number'
+              ? updated.revision
+              : newChatBinding.revision + 1;
+        }
+      }
       if (shell) {
         await scopedApi(
           batchPrefix,
@@ -793,7 +864,10 @@ export function Composer({
       if (!canCommit) return;
       if (presenceActiveChat.current === k && text) sentDraftRef.current = true;
       write('');
-      uploadsRef.current.clearSubmitted(submittedIds);
+      uploadsRef.current.clearSubmitted(
+        submittedIds,
+        !k ? { scopePrefix: batchPrefix, chatId } : undefined
+      );
       setAttach([]);
       if (!k) {
         await (refreshChats ?? refresh)();

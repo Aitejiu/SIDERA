@@ -241,6 +241,14 @@
   max-width: 100%;
 }
 
+.peerModal input::placeholder,
+.peerModal textarea::placeholder,
+.peerShareModal input::placeholder,
+.peerShareModal textarea::placeholder {
+  color: var(--sub);
+  opacity: 1;
+}
+
 .peerModalHead {
   gap: 8px;
   align-items: center;
@@ -910,13 +918,13 @@
   }
 
   .peerTransferDock {
-    top: 8px;
-    left: 46px;
+    top: 60px;
+    left: 8px;
     right: 8px;
     bottom: auto;
     width: auto;
     max-width: none;
-    max-height: 34vh;
+    max-height: 248px;
     padding: 0 8px;
     border-radius: 10px;
   }
@@ -953,7 +961,7 @@
   }
 
   .peerTransferDock .transferList {
-    max-height: calc(34vh - 60px);
+    max-height: calc(248px - 60px);
     overflow: auto;
   }
 

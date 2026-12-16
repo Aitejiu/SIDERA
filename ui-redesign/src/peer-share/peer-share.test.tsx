@@ -28,6 +28,7 @@ import { Composer } from '../Composer';
 import { Drawer } from '../Drawer';
 import { PeerMachineModal, PeerRailButton } from './PeerMachineModal';
 import { TransferDock } from './TransferDock';
+import { clearPendingUploadsStash } from './ComposerUploads';
 import { WorkspaceShareModal } from './WorkspaceFileShare';
 import {
   applyServerJobUpdate,
@@ -466,7 +467,12 @@ function makeComposerApp(
 
 function renderComposer(
   app: any,
-  options: { readonly draft?: string; readonly dir?: string; readonly withDock?: boolean } = {}
+  options: {
+    readonly draft?: string;
+    readonly dir?: string;
+    readonly withDock?: boolean;
+    readonly key?: string;
+  } = {}
 ) {
   const write = vi.fn();
   const reload = vi.fn();
@@ -474,6 +480,7 @@ function renderComposer(
   renderNode(
     <ctx.Provider value={app}>
       <Composer
+        key={options.key}
         data={{ inputs: [], records: [] }}
         draft={options.draft ?? ''}
         write={write}
@@ -586,6 +593,7 @@ beforeEach(() => {
     (Element.prototype as any).scrollIntoView = vi.fn();
   }
   clearTransfers();
+  clearPendingUploadsStash();
   FakeXHR.reset();
   MockEventSource.instances = [];
   visibilityValue = 'visible';
@@ -627,6 +635,7 @@ afterEach(() => {
   container.remove();
   setActiveMachineScope(null);
   clearTransfers();
+  clearPendingUploadsStash();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
   vi.useRealTimers();
@@ -1549,6 +1558,7 @@ describe('TransferDock', () => {
         targetMachineId: 'mch_remote',
         targetLabel: '书房电脑',
         filename: 'report.pdf',
+        createdAt: new Date().toISOString(),
         status: 'running',
         sizeBytes: 100,
         transferredBytes: 60,
@@ -2142,9 +2152,10 @@ describe('I2 R2 regression — share modal non-blocking, legacy honesty, SSE & c
     expect(MockEventSource.instances.length).toBeGreaterThanOrEqual(1);
   });
 
-  it('aborts the in-flight send before jobId on cancel and never overwrites cancelled with late completion', async () => {
+  it('aborts the in-flight send before jobId on cancel, reconciles twice before cancelling, and never overwrites cancelled with late completion', async () => {
     let capturedSignal: AbortSignal | undefined;
-    stubFetch((url, method, _body, init) => {
+    let jobsGets = 0;
+    const calls = stubFetch((url, method, _body, init) => {
       if (url === '/api/peer-transfer/send' && method === 'POST') {
         capturedSignal = init?.signal || undefined;
         return new Promise<Response>((_resolve, reject) => {
@@ -2152,6 +2163,10 @@ describe('I2 R2 regression — share modal non-blocking, legacy honesty, SSE & c
             reject(new DOMException('Aborted', 'AbortError'));
           });
         });
+      }
+      if (url === '/api/peer-transfer/jobs' && method === 'GET') {
+        jobsGets += 1;
+        return jsonResponse({ ok: true, data: { jobs: [] } });
       }
       return undefined;
     });
@@ -2172,18 +2187,34 @@ describe('I2 R2 regression — share modal non-blocking, legacy honesty, SSE & c
     expect(task.targetMachineId).toBe('mch_remote');
     expect(task.sourceName).toBe('report.pdf');
     expect(task.direction).toBe('send');
-    expect(task.streamingStarted).toBe(false);
-    expect(MockEventSource.instances).toHaveLength(0);
+    expect(task.streamingStarted).toBe(true);
+    expect(MockEventSource.instances.filter((source) => !source.closed).length).toBeGreaterThanOrEqual(1);
     click(container.querySelector('button[aria-label="取消传输 report.pdf"]'));
+    expect(getTransferTask(task.id)?.status).toBe('active');
+    expect(getTransferTask(task.id)?.cancelling).toBe(true);
+    expect(getTransferTask(task.id)?.cancelRequested).toBe(true);
     await flush(10);
     expect(capturedSignal?.aborted).toBe(true);
+    expect(jobsGets).toBe(1);
+    expect(getTransferTask(task.id)?.status).toBe('active');
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 200));
+    });
+    await flush(6);
+    expect(jobsGets).toBe(2);
     expect(getTransferTask(task.id)?.status).toBe('cancelled');
+    expect(
+      calls.filter((call) => call.url === '/api/peer-transfer/jobs' && call.method === 'GET')
+    ).toHaveLength(2);
     act(() => {
       applyServerJobUpdate({
         jobId: 'late-job',
         direction: 'send',
         targetMachineId: 'mch_remote',
         filename: 'report.pdf',
+        sourcePath: 'report.pdf',
+        sourceChatId: 'c1',
+        createdAt: new Date().toISOString(),
         status: 'completed',
         sizeBytes: 100,
         transferredBytes: 100,
@@ -2336,7 +2367,8 @@ describe('I2 R2 regression — share modal non-blocking, legacy honesty, SSE & c
     );
     click(buttonExact(document.querySelector('.peerShareModal')!, '发送'));
     await flush(14);
-    expect(MockEventSource.instances).toHaveLength(0);
+    expect(MockEventSource.instances.filter((source) => !source.closed)).toHaveLength(0);
+    expect(getTransferSnapshot().find((entry) => entry.kind === 'send')?.streamingStarted).toBe(false);
     const modal = document.querySelector('.peerShareModal')!;
     expect(modal.textContent).toContain('超过直传/免确认阈值，确认走中转继续发送');
     click(buttonByText(modal, '确认走中转继续发送'));
@@ -2421,6 +2453,7 @@ describe('I2 R2 regression — share modal non-blocking, legacy honesty, SSE & c
         targetMachineId: 'mch_x',
         filename: 'b.txt',
         targetLabel: '目标',
+        createdAt: new Date().toISOString(),
         status: 'running',
         sizeBytes: 100,
         transferredBytes: 40,
@@ -2465,6 +2498,7 @@ describe('I2 R2 regression — share modal non-blocking, legacy honesty, SSE & c
         targetMachineId: 'mch_x',
         filename: 'a.txt',
         targetLabel: '目标',
+        createdAt: new Date().toISOString(),
         status: 'running',
         sizeBytes: 100,
         transferredBytes: 20,
@@ -2605,6 +2639,798 @@ describe('I2 R2 regression — share modal non-blocking, legacy honesty, SSE & c
   });
 });
 
+describe('I2 R3 regression — config retry, upload handoff, cancel reconcile & attribution isolation', () => {
+  it('re-executes /chats/new settings PUT on retry and never posts inputs until settings succeed once', async () => {
+    let chatCreates = 0;
+    let settingsPuts = 0;
+    let inputPosts = 0;
+    const calls = stubFetch((url, method) => {
+      if (url.includes('/auth-status')) {
+        return jsonResponse({
+          ok: true,
+          data: {
+            models: [
+              { providerId: 'p', modelId: 'm1', displayName: 'M1', efforts: [] },
+              { providerId: 'p', modelId: 'm2', displayName: 'M2', efforts: [] }
+            ]
+          }
+        });
+      }
+      if (url === '/api/chats' && method === 'POST') {
+        chatCreates += 1;
+        return jsonResponse({ ok: true, data: { chatId: 'c-new', revision: 1 } }, 201);
+      }
+      if (url === '/api/chats/c-new/settings' && method === 'PUT') {
+        settingsPuts += 1;
+        if (settingsPuts <= 2) {
+          return jsonResponse({ error: 'internal_error', message: 'settings write failed' }, 500);
+        }
+        return jsonResponse({ ok: true, data: { chatId: 'c-new', revision: 2 } });
+      }
+      if (url === '/api/chats/c-new/inputs' && method === 'POST') {
+        inputPosts += 1;
+        return jsonResponse({ ok: true, data: { inputId: 'in-new', status: 'queued' } }, 202);
+      }
+      return undefined;
+    });
+    const app = makeTestApp({ current: undefined });
+    renderComposer(app, { draft: '请用新模型', dir: '/repo/project' });
+    await flush(10);
+    click(container.querySelector('button[aria-label="选择模型"]'));
+    const popup = document.body.querySelector('.popup')!;
+    const m2 = [...popup.querySelectorAll<HTMLButtonElement>('button')].find((button) =>
+      (button.textContent || '').includes('M2')
+    )!;
+    expect(m2).toBeTruthy();
+    click(m2);
+    await flush(6);
+
+    click(container.querySelector('button[aria-label="发送"]'));
+    await flush(20);
+    expect(chatCreates).toBe(1);
+    expect(settingsPuts).toBe(1);
+    expect(inputPosts).toBe(0);
+
+    click(container.querySelector('button[aria-label="发送"]'));
+    await flush(20);
+    expect(chatCreates).toBe(1);
+    expect(settingsPuts).toBe(2);
+    expect(inputPosts).toBe(0);
+
+    click(container.querySelector('button[aria-label="发送"]'));
+    await flush(30);
+    expect(chatCreates).toBe(1);
+    expect(settingsPuts).toBe(3);
+    expect(inputPosts).toBe(1);
+    const puts = calls.filter(
+      (call) => call.url === '/api/chats/c-new/settings' && call.method === 'PUT'
+    );
+    expect(puts.every((call) => call.body.expectedRevision === 1)).toBe(true);
+    expect(puts.every((call) => call.body.model?.modelId === 'm2')).toBe(true);
+    const inputs = calls.filter(
+      (call) => call.url === '/api/chats/c-new/inputs' && call.method === 'POST'
+    );
+    expect(inputs).toHaveLength(1);
+    expect(inputs[0].body.text).toBe('请用新模型');
+    expect(app.go).toHaveBeenCalledWith('chats/c-new');
+  });
+
+  it('applies switched role and model to the reused /chats/new chat before retrying uploads and inputs', async () => {
+    let xhrIndex = 0;
+    FakeXHR.responder = (xhr) => {
+      xhrIndex += 1;
+      if (xhrIndex === 1) {
+        xhr.respond(201, { data: uploadResponseFor('first.txt', { filename: 'first.txt', sizeBytes: 16 }) });
+        return;
+      }
+      if (xhrIndex === 2) {
+        xhr.respond(500, { error: 'upload_failed', message: 'upload broke' });
+        return;
+      }
+      xhr.respond(201, { data: uploadResponseFor('second.txt', { filename: 'second.txt', sizeBytes: 18 }) });
+    };
+    let chatCreates = 0;
+    const calls = stubFetch((url, method) => {
+      if (url.includes('/auth-status')) {
+        return jsonResponse({
+          ok: true,
+          data: {
+            models: [
+              { providerId: 'p', modelId: 'm1', displayName: 'M1', efforts: [] },
+              { providerId: 'p', modelId: 'm2', displayName: 'M2', efforts: [] }
+            ]
+          }
+        });
+      }
+      if (url === '/api/chats' && method === 'POST') {
+        chatCreates += 1;
+        return jsonResponse({ ok: true, data: { chatId: 'c-new', revision: 1 } }, 201);
+      }
+      if (url === '/api/chats/c-new' && method === 'GET') {
+        return jsonResponse({
+          ok: true,
+          data: { chatId: 'c-new', revision: 5, roleId: 'r1', settings: {} }
+        });
+      }
+      if (url === '/api/chats/c-new/role' && method === 'POST') {
+        return jsonResponse({
+          ok: true,
+          data: { chatId: 'c-new', revision: 6, roleId: 'r2', settings: {} }
+        });
+      }
+      if (url === '/api/chats/c-new/settings' && method === 'PUT') {
+        return jsonResponse({ ok: true, data: { chatId: 'c-new', revision: 7 } });
+      }
+      if (url === '/api/chats/c-new/inputs' && method === 'POST') {
+        return jsonResponse({ ok: true, data: { inputId: 'in-new', status: 'queued' } }, 202);
+      }
+      return undefined;
+    });
+    const app = makeTestApp({
+      current: undefined,
+      roles: [
+        { roleId: 'r1', name: '助手甲', runtimeConfigId: 'rc1', resources: [] },
+        { roleId: 'r2', name: '助手乙', runtimeConfigId: 'rc2', resources: [] }
+      ],
+      configs: [
+        { runtimeConfigId: 'rc1', runtimeId: 'rt1', model: { providerId: 'p', modelId: 'm1' } },
+        { runtimeConfigId: 'rc2', runtimeId: 'rt1', model: { providerId: 'p', modelId: 'm2' } }
+      ],
+      seed: { roleId: 'r1' }
+    });
+    renderComposer(app, { draft: '重试发送', dir: '/repo/project' });
+    await flush(10);
+    selectFiles(container.querySelector('input[aria-label="选择文档或大文件"]'), [
+      makeFile('first.txt', 'text/plain', 16),
+      makeFile('second.txt', 'text/plain', 18)
+    ]);
+    click(container.querySelector('button[aria-label="发送"]'));
+    await flush(60);
+    expect(chatCreates).toBe(1);
+    expect(calls.some((call) => call.url === '/api/chats/c-new/inputs')).toBe(false);
+
+    click(container.querySelector('button[aria-label="切换智能体"]'));
+    const roleOption = [...document.querySelectorAll<HTMLButtonElement>('.popup button[role="option"]')].find(
+      (button) => (button.textContent || '').includes('助手乙')
+    )!;
+    expect(roleOption).toBeTruthy();
+    click(roleOption);
+    await flush(6);
+    click(container.querySelector('button[aria-label="选择模型"]'));
+    const m2 = [...document.querySelectorAll<HTMLButtonElement>('.popup button')].find((button) =>
+      (button.textContent || '').includes('M2')
+    )!;
+    expect(m2).toBeTruthy();
+    click(m2);
+    await flush(6);
+
+    click(container.querySelector('button[aria-label="发送"]'));
+    await flush(80);
+    expect(chatCreates).toBe(1);
+    const roleCalls = calls.filter(
+      (call) => call.url === '/api/chats/c-new/role' && call.method === 'POST'
+    );
+    expect(roleCalls).toHaveLength(1);
+    expect(roleCalls[0].body).toMatchObject({ roleId: 'r2', expectedRevision: 5 });
+    const settingsCalls = calls.filter(
+      (call) => call.url === '/api/chats/c-new/settings' && call.method === 'PUT'
+    );
+    expect(settingsCalls).toHaveLength(1);
+    expect(settingsCalls[0].body).toMatchObject({
+      expectedRevision: 6,
+      model: { providerId: 'p', modelId: 'm2' }
+    });
+    const inputs = calls.filter(
+      (call) => call.url === '/api/chats/c-new/inputs' && call.method === 'POST'
+    );
+    expect(inputs).toHaveLength(1);
+    expect(inputs[0].body.text).toContain('first.txt');
+    expect(inputs[0].body.text).toContain('second.txt');
+    expect(FakeXHR.instances).toHaveLength(3);
+    expect(app.go).toHaveBeenCalledWith('chats/c-new');
+  });
+
+  it('preserves files added mid-send across /chats/new -> /chats/:chatId remount without revoking their preview URL', async () => {
+    const held: FakeXHR[] = [];
+    FakeXHR.plans.push((xhr) => held.push(xhr));
+    FakeXHR.responder = (xhr) => {
+      const filename = decodeURIComponent(xhr.headers['X-Filename'] || 'file.bin');
+      xhr.respond(201, {
+        data: uploadResponseFor(filename, {
+          filename,
+          kind: 'image',
+          mimeType: 'image/png',
+          sizeBytes: 16
+        })
+      });
+    };
+    const calls = stubFetch((url, method) => {
+      if (url === '/api/chats' && method === 'POST') {
+        return jsonResponse({ ok: true, data: { chatId: 'c-new', revision: 1 } }, 201);
+      }
+      if (url === '/api/chats/c-new/inputs' && method === 'POST') {
+        return jsonResponse({ ok: true, data: { inputId: 'in-new', status: 'queued' } }, 202);
+      }
+      return undefined;
+    });
+    const firstApp = makeTestApp({ current: undefined });
+    renderComposer(firstApp, { draft: '先发第一张', dir: '/repo/project' });
+    await flush(6);
+    selectFiles(container.querySelector('input[aria-label="拍照或选择图片"]'), [
+      makeFile('first.png', 'image/png', 16)
+    ]);
+    click(container.querySelector('button[aria-label="发送"]'));
+    await flush(8);
+    expect(held).toHaveLength(1);
+    selectFiles(container.querySelector('input[aria-label="拍照或选择图片"]'), [
+      makeFile('second.png', 'image/png', 16)
+    ]);
+    expect(container.querySelectorAll('.peerUploadCard')).toHaveLength(2);
+    act(() => {
+      held[0].respond(201, {
+        data: uploadResponseFor('first.png', {
+          filename: 'first.png',
+          kind: 'image',
+          mimeType: 'image/png',
+          sizeBytes: 16
+        })
+      });
+    });
+    await flush(60);
+    expect(firstApp.go).toHaveBeenCalledWith('chats/c-new');
+    const inputs = calls.filter(
+      (call) => call.url === '/api/chats/c-new/inputs' && call.method === 'POST'
+    );
+    expect(inputs).toHaveLength(1);
+    expect((URL as any).revokeObjectURL).toHaveBeenCalledWith('blob:preview-first.png');
+    expect((URL as any).revokeObjectURL).not.toHaveBeenCalledWith('blob:preview-second.png');
+
+    const nextApp = makeTestApp({
+      current: {
+        chatId: 'c-new',
+        title: '新会话',
+        roleId: 'r1',
+        revision: 1,
+        status: 'active',
+        queuePaused: false,
+        settings: {},
+        directory: '/repo/project'
+      }
+    });
+    renderComposer(nextApp, { key: 'c-new', draft: '', dir: '/repo/project' });
+    await flush(8);
+    const cards = container.querySelectorAll('.peerUploadCard');
+    expect(cards).toHaveLength(1);
+    expect(cards[0].textContent).toContain('second.png');
+    const thumb = cards[0].querySelector<HTMLImageElement>('img.peerUploadThumb');
+    expect(thumb).not.toBeNull();
+    expect(thumb!.getAttribute('src')).toBe('blob:preview-second.png');
+    expect((URL as any).revokeObjectURL).not.toHaveBeenCalledWith('blob:preview-second.png');
+  });
+
+  it('cancel before jobId reconciles GET /jobs, binds the server job and applies the real cancelled state', async () => {
+    const createdAt = new Date().toISOString();
+    const calls = stubFetch((url, method, _body, init) => {
+      if (url === '/api/peer-transfer/send' && method === 'POST') {
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => {
+            reject(new DOMException('Aborted', 'AbortError'));
+          });
+        });
+      }
+      if (url === '/api/peer-transfer/jobs' && method === 'GET') {
+        return jsonResponse({
+          ok: true,
+          data: {
+            jobs: [
+              {
+                jobId: 'job-reconcile-1',
+                direction: 'send',
+                targetMachineId: 'mch_remote',
+                filename: 'report.pdf',
+                sourceChatId: 'c1',
+                sourcePath: 'report.pdf',
+                createdAt,
+                status: 'running',
+                sizeBytes: 100,
+                transferredBytes: 10,
+                bytesPerSecond: 1024,
+                routeUsed: 'overlay_p2p'
+              }
+            ]
+          }
+        });
+      }
+      if (url === '/api/peer-transfer/jobs/job-reconcile-1/cancel' && method === 'POST') {
+        return jsonResponse({
+          ok: true,
+          data: {
+            job: {
+              jobId: 'job-reconcile-1',
+              direction: 'send',
+              targetMachineId: 'mch_remote',
+              filename: 'report.pdf',
+              sourceChatId: 'c1',
+              sourcePath: 'report.pdf',
+              createdAt,
+              status: 'cancelled',
+              sizeBytes: 100,
+              transferredBytes: 10,
+              bytesPerSecond: 0,
+              routeUsed: 'overlay_p2p'
+            }
+          }
+        });
+      }
+      return undefined;
+    });
+    renderNode(
+      <ctx.Provider value={makeTestApp({ federation: makeFed() })}>
+        <WorkspaceShareModal
+          sourcePath="report.pdf"
+          sourceChatId="c1"
+          directory="/repo/project"
+          close={vi.fn()}
+        />
+        <TransferDock />
+      </ctx.Provider>
+    );
+    click(buttonExact(document.querySelector('.peerShareModal')!, '发送'));
+    await flush(6);
+    const task = getTransferSnapshot().find((entry) => entry.kind === 'send')!;
+    expect(task.streamingStarted).toBe(true);
+    click(container.querySelector('button[aria-label="取消传输 report.pdf"]'));
+    expect(getTransferTask(task.id)?.status).toBe('active');
+    expect(getTransferTask(task.id)?.cancelling).toBe(true);
+    expect(getTransferTask(task.id)?.cancelRequested).toBe(true);
+    await flush(30);
+    expect(
+      calls.some((call) => call.url === '/api/peer-transfer/jobs' && call.method === 'GET')
+    ).toBe(true);
+    expect(
+      calls.some(
+        (call) =>
+          call.url === '/api/peer-transfer/jobs/job-reconcile-1/cancel' &&
+          call.method === 'POST'
+      )
+    ).toBe(true);
+    expect(getTransferTask(task.id)?.serverJobId).toBe('job-reconcile-1');
+    expect(getTransferTask(task.id)?.status).toBe('cancelled');
+    expect(getTransferTask(task.id)?.cancelling).toBe(false);
+  });
+
+  it('cancel before jobId lands the real server completed state instead of faking cancelled', async () => {
+    const createdAt = new Date().toISOString();
+    stubFetch((url, method, _body, init) => {
+      if (url === '/api/peer-transfer/send' && method === 'POST') {
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => {
+            reject(new DOMException('Aborted', 'AbortError'));
+          });
+        });
+      }
+      if (url === '/api/peer-transfer/jobs' && method === 'GET') {
+        return jsonResponse({
+          ok: true,
+          data: {
+            jobs: [
+              {
+                jobId: 'job-reconcile-done',
+                direction: 'send',
+                targetMachineId: 'mch_remote',
+                filename: 'report.pdf',
+                sourceChatId: 'c1',
+                sourcePath: 'report.pdf',
+                createdAt,
+                status: 'running',
+                sizeBytes: 100,
+                transferredBytes: 90,
+                bytesPerSecond: 1024,
+                routeUsed: 'overlay_p2p'
+              }
+            ]
+          }
+        });
+      }
+      if (url === '/api/peer-transfer/jobs/job-reconcile-done/cancel' && method === 'POST') {
+        return jsonResponse({
+          ok: true,
+          data: {
+            job: {
+              jobId: 'job-reconcile-done',
+              direction: 'send',
+              targetMachineId: 'mch_remote',
+              filename: 'report.pdf',
+              sourceChatId: 'c1',
+              sourcePath: 'report.pdf',
+              createdAt,
+              status: 'completed',
+              sizeBytes: 100,
+              transferredBytes: 100,
+              bytesPerSecond: 0,
+              routeUsed: 'overlay_p2p'
+            }
+          }
+        });
+      }
+      return undefined;
+    });
+    renderNode(
+      <ctx.Provider value={makeTestApp({ federation: makeFed() })}>
+        <WorkspaceShareModal
+          sourcePath="report.pdf"
+          sourceChatId="c1"
+          directory="/repo/project"
+          close={vi.fn()}
+        />
+        <TransferDock />
+      </ctx.Provider>
+    );
+    click(buttonExact(document.querySelector('.peerShareModal')!, '发送'));
+    await flush(6);
+    const task = getTransferSnapshot().find((entry) => entry.kind === 'send')!;
+    click(container.querySelector('button[aria-label="取消传输 report.pdf"]'));
+    await flush(30);
+    expect(getTransferTask(task.id)?.serverJobId).toBe('job-reconcile-done');
+    expect(getTransferTask(task.id)?.status).toBe('done');
+    expect(getTransferTask(task.id)?.percent).toBe(100);
+  });
+
+  it('reports an honest unknown status when GET /jobs is unreachable during cancel reconciliation', async () => {
+    let jobsGets = 0;
+    const calls = stubFetch((url, method, _body, init) => {
+      if (url === '/api/peer-transfer/send' && method === 'POST') {
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => {
+            reject(new DOMException('Aborted', 'AbortError'));
+          });
+        });
+      }
+      if (url === '/api/peer-transfer/jobs' && method === 'GET') {
+        jobsGets += 1;
+        return jsonResponse({ error: 'internal_error', message: 'unreachable' }, 503);
+      }
+      return undefined;
+    });
+    renderNode(
+      <ctx.Provider value={makeTestApp({ federation: makeFed() })}>
+        <WorkspaceShareModal
+          sourcePath="report.pdf"
+          sourceChatId="c1"
+          directory="/repo/project"
+          close={vi.fn()}
+        />
+        <TransferDock />
+      </ctx.Provider>
+    );
+    click(buttonExact(document.querySelector('.peerShareModal')!, '发送'));
+    await flush(6);
+    const task = getTransferSnapshot().find((entry) => entry.kind === 'send')!;
+    click(container.querySelector('button[aria-label="取消传输 report.pdf"]'));
+    expect(getTransferTask(task.id)?.status).toBe('active');
+    expect(getTransferTask(task.id)?.cancelling).toBe(true);
+    await flush(10);
+    expect(jobsGets).toBe(1);
+    expect(getTransferTask(task.id)?.status).not.toBe('cancelled');
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 200));
+    });
+    await flush(10);
+    expect(jobsGets).toBe(2);
+    const final = getTransferTask(task.id)!;
+    expect(final.status).toBe('error');
+    expect(final.error).toBe('取消请求已发出，但未能确认服务端任务状态，请检查目标机器。');
+    expect(
+      notices.some((note) => note.includes('取消请求已发出，但未能确认服务端任务状态'))
+    ).toBe(true);
+    expect(
+      calls.filter((call) => call.url === '/api/peer-transfer/jobs' && call.method === 'GET')
+    ).toHaveLength(2);
+  });
+
+  it('never claims a historical same-name completed job for a new in-flight send on hidden->visible reconcile', async () => {
+    const now = Date.now();
+    const oldCreatedAt = new Date(now - 5 * 60_000).toISOString();
+    let jobsGets = 0;
+    stubFetch((url, method) => {
+      if (url === '/api/peer-transfer/jobs' && method === 'GET') {
+        jobsGets += 1;
+        return jsonResponse({
+          ok: true,
+          data: {
+            jobs: [
+              {
+                jobId: 'job-old-done',
+                direction: 'send',
+                targetMachineId: 'mch_x',
+                filename: 'report.pdf',
+                sourceChatId: 'c1',
+                sourcePath: 'report.pdf',
+                createdAt: oldCreatedAt,
+                status: 'completed',
+                sizeBytes: 100,
+                transferredBytes: 100
+              }
+            ]
+          }
+        });
+      }
+      return undefined;
+    });
+    renderNode(<TransferDock />);
+    let taskId = '';
+    act(() => {
+      taskId = beginTransfer({
+        id: 'task-r3-new',
+        kind: 'send',
+        name: 'report.pdf',
+        sourceName: 'report.pdf',
+        direction: 'send',
+        targetMachineId: 'mch_x',
+        targetLabel: '目标',
+        scopePrefix: '/api/',
+        sourceChatId: 'c1',
+        sourcePath: 'report.pdf',
+        startedAtMs: now,
+        streamingStarted: true,
+        channel: 'auto'
+      });
+    });
+    expect(MockEventSource.instances.filter((source) => !source.closed)).toHaveLength(1);
+    visibilityValue = 'hidden';
+    act(() => {
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    visibilityValue = 'visible';
+    act(() => {
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    await flush(16);
+    expect(jobsGets).toBe(1);
+    expect(getTransferTask(taskId)?.status).toBe('active');
+    expect(getTransferTask(taskId)?.serverJobId).toBeUndefined();
+    expect(getTransferTask(taskId)?.percent).toBe(0);
+    expect(container.querySelector('.transferDock')?.textContent).not.toContain('已完成');
+    const liveSource = MockEventSource.instances.find(
+      (source) => !source.closed && source.url === '/api/peer-transfer/events'
+    )!;
+    expect(liveSource).toBeTruthy();
+    act(() => {
+      liveSource.emit('job.updated', {
+        jobId: 'job-new',
+        direction: 'send',
+        targetMachineId: 'mch_x',
+        filename: 'report.pdf',
+        sourceChatId: 'c1',
+        sourcePath: 'report.pdf',
+        createdAt: new Date().toISOString(),
+        status: 'running',
+        sizeBytes: 100,
+        transferredBytes: 25,
+        routeUsed: 'overlay_p2p'
+      });
+    });
+    expect(getTransferTask(taskId)?.serverJobId).toBe('job-new');
+    expect(getTransferTask(taskId)?.status).toBe('active');
+    expect(getTransferTask(taskId)?.percent).toBe(25);
+  });
+
+  it('isolates same-name send attribution across scopePrefix and sourcePath for SSE and GET /jobs reconcile', async () => {
+    const now = Date.now();
+    const recent = new Date().toISOString();
+    let apiJobs = 0;
+    let remoteJobs = 0;
+    stubFetch((url, method) => {
+      if (url === '/api/peer-transfer/jobs' && method === 'GET') {
+        apiJobs += 1;
+        return jsonResponse({
+          ok: true,
+          data: {
+            jobs: [
+              {
+                jobId: 'job-a',
+                direction: 'send',
+                targetMachineId: 'mch_x',
+                filename: 'report.pdf',
+                sourceChatId: 'c1',
+                sourcePath: 'report.pdf',
+                createdAt: recent,
+                status: 'completed',
+                sizeBytes: 100,
+                transferredBytes: 100
+              }
+            ]
+          }
+        });
+      }
+      if (url === '/api/m/mch_b/peer-transfer/jobs' && method === 'GET') {
+        remoteJobs += 1;
+        return jsonResponse({
+          ok: true,
+          data: {
+            jobs: [
+              {
+                jobId: 'job-b',
+                direction: 'send',
+                targetMachineId: 'mch_x',
+                filename: 'report.pdf',
+                sourceChatId: 'c1',
+                sourcePath: 'report.pdf',
+                createdAt: recent,
+                status: 'completed',
+                sizeBytes: 200,
+                transferredBytes: 200
+              }
+            ]
+          }
+        });
+      }
+      return undefined;
+    });
+    renderNode(<TransferDock />);
+    let idA = '';
+    let idB = '';
+    let idC = '';
+    act(() => {
+      idA = beginTransfer({
+        id: 'task-A',
+        kind: 'send',
+        name: 'report.pdf',
+        sourceName: 'report.pdf',
+        direction: 'send',
+        targetMachineId: 'mch_x',
+        targetLabel: '目标',
+        scopePrefix: '/api/',
+        sourceChatId: 'c1',
+        sourcePath: 'report.pdf',
+        startedAtMs: now,
+        streamingStarted: true,
+        channel: 'auto'
+      });
+      idB = beginTransfer({
+        id: 'task-B',
+        kind: 'send',
+        name: 'report.pdf',
+        sourceName: 'report.pdf',
+        direction: 'send',
+        targetMachineId: 'mch_x',
+        targetLabel: '目标',
+        scopePrefix: '/api/m/mch_b/',
+        sourceChatId: 'c1',
+        sourcePath: 'report.pdf',
+        startedAtMs: now,
+        streamingStarted: true,
+        channel: 'auto'
+      });
+      idC = beginTransfer({
+        id: 'task-C',
+        kind: 'send',
+        name: 'report.pdf',
+        sourceName: 'report.pdf',
+        direction: 'send',
+        targetMachineId: 'mch_x',
+        targetLabel: '目标',
+        scopePrefix: '/api/',
+        sourceChatId: 'c1',
+        sourcePath: 'other/report.pdf',
+        startedAtMs: now,
+        streamingStarted: true,
+        channel: 'auto'
+      });
+    });
+    const apiSource = MockEventSource.instances.find(
+      (source) => source.url === '/api/peer-transfer/events'
+    )!;
+    const remoteSource = MockEventSource.instances.find(
+      (source) => source.url === '/api/m/mch_b/peer-transfer/events'
+    )!;
+    expect(apiSource).toBeTruthy();
+    expect(remoteSource).toBeTruthy();
+    act(() => {
+      apiSource.emit('job.updated', {
+        jobId: 'job-c',
+        direction: 'send',
+        targetMachineId: 'mch_x',
+        filename: 'report.pdf',
+        sourceChatId: 'c1',
+        sourcePath: 'other/report.pdf',
+        createdAt: recent,
+        status: 'running',
+        sizeBytes: 300,
+        transferredBytes: 30,
+        routeUsed: 'lan_p2p'
+      });
+    });
+    expect(getTransferTask(idC)?.serverJobId).toBe('job-c');
+    expect(getTransferTask(idA)?.serverJobId).toBeUndefined();
+    expect(getTransferTask(idB)?.serverJobId).toBeUndefined();
+    visibilityValue = 'hidden';
+    act(() => {
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    visibilityValue = 'visible';
+    act(() => {
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    await flush(20);
+    expect(apiJobs).toBe(1);
+    expect(remoteJobs).toBe(1);
+    expect(getTransferTask(idA)?.serverJobId).toBe('job-a');
+    expect(getTransferTask(idA)?.status).toBe('done');
+    expect(getTransferTask(idB)?.serverJobId).toBe('job-b');
+    expect(getTransferTask(idB)?.status).toBe('done');
+    expect(getTransferTask(idC)?.serverJobId).toBe('job-c');
+    expect(getTransferTask(idC)?.status).toBe('active');
+  });
+
+  it('keeps mobile dock below the drawer header and modal placeholders at AA contrast in both themes', () => {
+    const peerCss = parse(readFileSync(join(import.meta.dirname, 'peer-share.css'), 'utf8'));
+    let dockValues: Record<string, string> = {};
+    peerCss.walkAtRules('media', (rule) => {
+      if (rule.params.replace(/\s+/g, '') !== '(max-width:800px)') return;
+      rule.walkRules((inner) => {
+        if (!inner.selectors.some((selector) => selector.trim() === '.peerTransferDock')) return;
+        inner.walkDecls((decl) => {
+          dockValues[decl.prop] = decl.value.replace(/\s+/g, ' ').trim();
+        });
+      });
+    });
+    expect(dockValues).toMatchObject({
+      top: '60px',
+      left: '8px',
+      right: '8px',
+      bottom: 'auto',
+      'max-height': '248px'
+    });
+    expect(parseInt(dockValues.top!, 10)).toBeGreaterThanOrEqual(57);
+
+    let placeholderColor = '';
+    let placeholderOpacity = '';
+    let hasPeerModalPlaceholder = false;
+    let hasPeerSharePlaceholder = false;
+    peerCss.walkRules((rule) => {
+      const selectors = rule.selectors.map((selector) => selector.replace(/\s+/g, ' ').trim());
+      if (selectors.includes('.peerModal input::placeholder')) hasPeerModalPlaceholder = true;
+      if (selectors.includes('.peerShareModal input::placeholder')) hasPeerSharePlaceholder = true;
+      if (!selectors.includes('.peerModal input::placeholder')) return;
+      rule.walkDecls((decl) => {
+        if (decl.prop === 'color') placeholderColor = decl.value.trim();
+        if (decl.prop === 'opacity') placeholderOpacity = decl.value.trim();
+      });
+    });
+    expect(hasPeerModalPlaceholder).toBe(true);
+    expect(hasPeerSharePlaceholder).toBe(true);
+    expect(placeholderColor).toBe('var(--sub)');
+    expect(placeholderOpacity).toBe('1');
+
+    const styleCss = parse(readFileSync(join(import.meta.dirname, '..', 'style.css'), 'utf8'));
+    const tokens: Record<'light' | 'dark', Record<string, string>> = { light: {}, dark: {} };
+    styleCss.walkRules((rule) => {
+      const selectors = rule.selectors.map((selector) => selector.trim());
+      if (selectors.includes(':root')) {
+        rule.walkDecls((decl) => {
+          if (decl.prop === '--sub' || decl.prop === '--panel') {
+            tokens.light[decl.prop] = decl.value.trim();
+          }
+        });
+      }
+      if (selectors.includes('.dark')) {
+        rule.walkDecls((decl) => {
+          if (decl.prop === '--sub' || decl.prop === '--panel') {
+            tokens.dark[decl.prop] = decl.value.trim();
+          }
+        });
+      }
+    });
+    const expandHex = (hex: string) => {
+      const clean = hex.replace('#', '');
+      return '#' + (clean.length === 3 ? [...clean].map((c) => c + c).join('') : clean);
+    };
+    expect(contrastRatio(expandHex(tokens.light['--sub']!), expandHex(tokens.light['--panel']!))).toBeGreaterThanOrEqual(4.5);
+    expect(contrastRatio(expandHex(tokens.dark['--sub']!), expandHex(tokens.dark['--panel']!))).toBeGreaterThanOrEqual(4.5);
+  });
+});
+
 describe('peer-share CSS & static redlines', () => {
   it('meets WCAG AA contrast, mobile >= 40px touch targets, reduced-motion last, inset focus rings and redline scans', () => {
     const cssText = readFileSync(join(import.meta.dirname, 'peer-share.css'), 'utf8');
@@ -2687,11 +3513,11 @@ describe('peer-share CSS & static redlines', () => {
             values[decl.prop] = decl.value.replace(/\s+/g, ' ').trim();
           });
           mobileDockTopBar =
-            values.top === '8px' &&
-            values.left === '46px' &&
+            values.top === '60px' &&
+            values.left === '8px' &&
             values.right === '8px' &&
             values.bottom === 'auto' &&
-            values['max-height'] === '34vh';
+            values['max-height'] === '248px';
         }
         if (
           selectors.includes('.peerTransferDock:not(.expanded) .transferList') &&
