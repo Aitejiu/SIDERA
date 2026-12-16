@@ -2195,20 +2195,20 @@ describe('I2 R2 regression — share modal non-blocking, legacy honesty, SSE & c
     expect(getTransferTask(task.id)?.cancelRequested).toBe(true);
     await flush(10);
     expect(capturedSignal?.aborted).toBe(true);
-    expect(jobsGets).toBe(1);
+    expect(jobsGets).toBe(2);
     expect(getTransferTask(task.id)?.status).toBe('active');
     await act(async () => {
       await new Promise((resolve) => setTimeout(resolve, 200));
     });
     await flush(6);
-    expect(jobsGets).toBe(2);
+    expect(jobsGets).toBe(3);
     const warned = getTransferTask(task.id)!;
     expect(warned.status).toBe('error');
     expect(warned.error).toBe('取消请求已发出，但未能确认服务端任务状态，请检查目标机器。');
     expect(warned.status).not.toBe('cancelled');
     expect(
       calls.filter((call) => call.url === '/api/peer-transfer/jobs' && call.method === 'GET')
-    ).toHaveLength(2);
+    ).toHaveLength(3);
     expect(
       notices.some((note) => note.includes('取消请求已发出，但未能确认服务端任务状态'))
     ).toBe(true);
@@ -2917,6 +2917,7 @@ describe('I2 R3 regression — config retry, upload handoff, cancel reconcile & 
 
   it('cancel before jobId reconciles GET /jobs, binds the server job and applies the real cancelled state', async () => {
     const createdAt = new Date().toISOString();
+    let jobsGets = 0;
     const calls = stubFetch((url, method, _body, init) => {
       if (url === '/api/peer-transfer/send' && method === 'POST') {
         return new Promise<Response>((_resolve, reject) => {
@@ -2926,6 +2927,8 @@ describe('I2 R3 regression — config retry, upload handoff, cancel reconcile & 
         });
       }
       if (url === '/api/peer-transfer/jobs' && method === 'GET') {
+        jobsGets += 1;
+        if (jobsGets === 1) return jsonResponse({ ok: true, data: { jobs: [] } });
         return jsonResponse({
           ok: true,
           data: {
@@ -3008,6 +3011,7 @@ describe('I2 R3 regression — config retry, upload handoff, cancel reconcile & 
 
   it('cancel before jobId lands the real server completed state instead of faking cancelled', async () => {
     const createdAt = new Date().toISOString();
+    let jobsGets = 0;
     stubFetch((url, method, _body, init) => {
       if (url === '/api/peer-transfer/send' && method === 'POST') {
         return new Promise<Response>((_resolve, reject) => {
@@ -3017,6 +3021,8 @@ describe('I2 R3 regression — config retry, upload handoff, cancel reconcile & 
         });
       }
       if (url === '/api/peer-transfer/jobs' && method === 'GET') {
+        jobsGets += 1;
+        if (jobsGets === 1) return jsonResponse({ ok: true, data: { jobs: [] } });
         return jsonResponse({
           ok: true,
           data: {
@@ -3117,13 +3123,13 @@ describe('I2 R3 regression — config retry, upload handoff, cancel reconcile & 
     expect(getTransferTask(task.id)?.status).toBe('active');
     expect(getTransferTask(task.id)?.cancelling).toBe(true);
     await flush(10);
-    expect(jobsGets).toBe(1);
+    expect(jobsGets).toBe(2);
     expect(getTransferTask(task.id)?.status).not.toBe('cancelled');
     await act(async () => {
       await new Promise((resolve) => setTimeout(resolve, 200));
     });
     await flush(10);
-    expect(jobsGets).toBe(2);
+    expect(jobsGets).toBe(3);
     const final = getTransferTask(task.id)!;
     expect(final.status).toBe('error');
     expect(final.error).toBe('取消请求已发出，但未能确认服务端任务状态，请检查目标机器。');
@@ -3132,7 +3138,7 @@ describe('I2 R3 regression — config retry, upload handoff, cancel reconcile & 
     ).toBe(true);
     expect(
       calls.filter((call) => call.url === '/api/peer-transfer/jobs' && call.method === 'GET')
-    ).toHaveLength(2);
+    ).toHaveLength(3);
   });
 
   it('never claims a historical same-name completed job for a new in-flight send on hidden->visible reconcile', async () => {
@@ -3561,6 +3567,7 @@ describe('I2 R3 regression — config retry, upload handoff, cancel reconcile & 
       }
       if (url === '/api/peer-transfer/jobs' && method === 'GET') {
         jobsGets += 1;
+        if (jobsGets === 1) return jsonResponse({ ok: true, data: { jobs: [] } });
         return jsonResponse({
           ok: true,
           data: {
@@ -3623,7 +3630,7 @@ describe('I2 R3 regression — config retry, upload handoff, cancel reconcile & 
     expect(task.startedAtMs).toBe(realBase + 5000);
     click(container.querySelector('button[aria-label="取消传输 report.pdf"]'));
     await flush(30);
-    expect(jobsGets).toBe(1);
+    expect(jobsGets).toBe(2);
     expect(
       calls.some(
         (call) => call.url === '/api/peer-transfer/jobs/job-skew/cancel' && call.method === 'POST'
@@ -3691,12 +3698,12 @@ describe('I2 R3 regression — config retry, upload handoff, cancel reconcile & 
     expect(getTransferTask(task.id)?.status).toBe('active');
     expect(getTransferTask(task.id)?.cancelling).toBe(true);
     await flush(10);
-    expect(jobsGets).toBe(1);
+    expect(jobsGets).toBe(2);
     await act(async () => {
       await new Promise((resolve) => setTimeout(resolve, 200));
     });
     await flush(8);
-    expect(jobsGets).toBe(2);
+    expect(jobsGets).toBe(3);
     const warned = getTransferTask(task.id)!;
     expect(warned.status).toBe('error');
     expect(warned.error).toBe('取消请求已发出，但未能确认服务端任务状态，请检查目标机器。');
@@ -3908,6 +3915,287 @@ describe('I2 R3 regression — config retry, upload handoff, cancel reconcile & 
     };
     expect(contrastRatio(expandHex(tokens.light['--sub']!), expandHex(tokens.light['--panel']!))).toBeGreaterThanOrEqual(4.5);
     expect(contrastRatio(expandHex(tokens.dark['--sub']!), expandHex(tokens.dark['--panel']!))).toBeGreaterThanOrEqual(4.5);
+  });
+});
+
+describe('I2 MAINLINE R2 regression — sticky ambiguity & pre-send baseline', () => {
+  it('CR05: after two GET snapshots [A, B] mark ambiguity, a single A SSE progress frame never binds or cancels A and B stays honest warning', async () => {
+    const recent = new Date().toISOString();
+    let jobsGets = 0;
+    const cancelPosts: string[] = [];
+    stubFetch((url, method, _body, init) => {
+      if (url === '/api/peer-transfer/send' && method === 'POST') {
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => {
+            reject(new DOMException('Aborted', 'AbortError'));
+          });
+        });
+      }
+      if (url === '/api/peer-transfer/jobs' && method === 'GET') {
+        jobsGets += 1;
+        if (jobsGets === 1) return jsonResponse({ ok: true, data: { jobs: [] } });
+        return jsonResponse({
+          ok: true,
+          data: {
+            jobs: [
+              {
+                jobId: 'job-cross-A',
+                direction: 'send',
+                targetMachineId: 'mch_remote',
+                filename: 'report.pdf',
+                sourceChatId: 'c1',
+                sourcePath: 'report.pdf',
+                createdAt: recent,
+                status: 'running',
+                sizeBytes: 100,
+                transferredBytes: 10,
+                bytesPerSecond: 1024,
+                routeUsed: 'overlay_p2p'
+              },
+              {
+                jobId: 'job-local-B',
+                direction: 'send',
+                targetMachineId: 'mch_remote',
+                filename: 'report.pdf',
+                sourceChatId: 'c1',
+                sourcePath: 'report.pdf',
+                createdAt: recent,
+                status: 'running',
+                sizeBytes: 100,
+                transferredBytes: 20,
+                bytesPerSecond: 1024,
+                routeUsed: 'overlay_p2p'
+              }
+            ]
+          }
+        });
+      }
+      if (url.includes('/api/peer-transfer/jobs/') && url.endsWith('/cancel') && method === 'POST') {
+        cancelPosts.push(url);
+        return jsonResponse({
+          ok: true,
+          data: {
+            job: {
+              jobId: url.includes('job-cross-A') ? 'job-cross-A' : 'job-local-B',
+              direction: 'send',
+              targetMachineId: 'mch_remote',
+              filename: 'report.pdf',
+              sourceChatId: 'c1',
+              sourcePath: 'report.pdf',
+              createdAt: recent,
+              status: 'cancelled',
+              sizeBytes: 100,
+              transferredBytes: 20,
+              bytesPerSecond: 0,
+              routeUsed: 'overlay_p2p'
+            }
+          }
+        });
+      }
+      return undefined;
+    });
+    renderNode(
+      <ctx.Provider value={makeTestApp({ federation: makeFed() })}>
+        <WorkspaceShareModal
+          sourcePath="report.pdf"
+          sourceChatId="c1"
+          directory="/repo/project"
+          close={vi.fn()}
+        />
+        <TransferDock />
+      </ctx.Provider>
+    );
+    click(buttonExact(document.querySelector('.peerShareModal')!, '发送'));
+    await flush(6);
+    const task = getTransferSnapshot().find((entry) => entry.kind === 'send')!;
+    expect(task.targetMachineId).toBe('mch_remote');
+    expect(task.status).toBe('active');
+    click(container.querySelector('button[aria-label="取消传输 report.pdf"]'));
+    expect(getTransferTask(task.id)?.status).toBe('active');
+    expect(getTransferTask(task.id)?.cancelling).toBe(true);
+    await flush(10);
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 200));
+    });
+    await flush(10);
+    expect(jobsGets).toBe(3);
+    const warned = getTransferTask(task.id)!;
+    expect(warned.status).toBe('error');
+    expect(warned.error).toBe('取消请求已发出，但未能确认服务端任务状态，请检查目标机器。');
+    expect(warned.serverJobId).toBeUndefined();
+    expect(cancelPosts).toHaveLength(0);
+    const liveSource = MockEventSource.instances.filter(
+      (source) => !source.closed && source.url === '/api/peer-transfer/events'
+    ).at(-1)!;
+    expect(liveSource).toBeTruthy();
+    act(() => {
+      liveSource.emit('job.updated', {
+        jobId: 'job-cross-A',
+        direction: 'send',
+        targetMachineId: 'mch_remote',
+        filename: 'report.pdf',
+        sourceChatId: 'c1',
+        sourcePath: 'report.pdf',
+        createdAt: recent,
+        status: 'running',
+        sizeBytes: 100,
+        transferredBytes: 60,
+        bytesPerSecond: 1024 * 1024,
+        routeUsed: 'overlay_p2p'
+      });
+      liveSource.emit('job.updated', {
+        jobId: 'job-local-B',
+        direction: 'send',
+        targetMachineId: 'mch_remote',
+        filename: 'report.pdf',
+        sourceChatId: 'c1',
+        sourcePath: 'report.pdf',
+        createdAt: recent,
+        status: 'running',
+        sizeBytes: 100,
+        transferredBytes: 70,
+        bytesPerSecond: 1024 * 1024,
+        routeUsed: 'overlay_p2p'
+      });
+    });
+    await flush(30);
+    expect(cancelPosts).toHaveLength(0);
+    const after = getTransferTask(task.id)!;
+    expect(after.status).toBe('error');
+    expect(after.error).toBe('取消请求已发出，但未能确认服务端任务状态，请检查目标机器。');
+    expect(after.serverJobId).toBeUndefined();
+  });
+
+  it('CR05: pre-send baseline excludes post-refresh old running A; late job_B binds uniquely and cancels only job_B', async () => {
+    const recent = new Date().toISOString();
+    let jobBExists = false;
+    let jobsGets = 0;
+    const cancelPosts: string[] = [];
+    stubFetch((url, method, _body, init) => {
+      if (url === '/api/peer-transfer/send' && method === 'POST') {
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => {
+            reject(new DOMException('Aborted', 'AbortError'));
+          });
+        });
+      }
+      if (url === '/api/peer-transfer/jobs' && method === 'GET') {
+        jobsGets += 1;
+        const jobs: any[] = [
+          {
+            jobId: 'job-old-A',
+            direction: 'send',
+            targetMachineId: 'mch_remote',
+            filename: 'report.pdf',
+            sourceChatId: 'c1',
+            sourcePath: 'report.pdf',
+            createdAt: recent,
+            status: 'running',
+            sizeBytes: 100,
+            transferredBytes: 25,
+            bytesPerSecond: 1024,
+            routeUsed: 'overlay_p2p'
+          }
+        ];
+        if (jobBExists) {
+          jobs.push({
+            jobId: 'job-new-B',
+            direction: 'send',
+            targetMachineId: 'mch_remote',
+            filename: 'report.pdf',
+            sourceChatId: 'c1',
+            sourcePath: 'report.pdf',
+            createdAt: recent,
+            status: 'running',
+            sizeBytes: 100,
+            transferredBytes: 10,
+            bytesPerSecond: 1024,
+            routeUsed: 'overlay_p2p'
+          });
+        }
+        return jsonResponse({ ok: true, data: { jobs } });
+      }
+      if (url.includes('/api/peer-transfer/jobs/') && url.endsWith('/cancel') && method === 'POST') {
+        cancelPosts.push(url);
+        const jobId = url.includes('job-new-B') ? 'job-new-B' : 'job-old-A';
+        return jsonResponse({
+          ok: true,
+          data: {
+            job: {
+              jobId,
+              direction: 'send',
+              targetMachineId: 'mch_remote',
+              filename: 'report.pdf',
+              sourceChatId: 'c1',
+              sourcePath: 'report.pdf',
+              createdAt: recent,
+              status: 'cancelled',
+              sizeBytes: 100,
+              transferredBytes: 0,
+              bytesPerSecond: 0,
+              routeUsed: 'overlay_p2p'
+            }
+          }
+        });
+      }
+      return undefined;
+    });
+    clearTransfers();
+    renderNode(
+      <ctx.Provider value={makeTestApp({ federation: makeFed() })}>
+        <WorkspaceShareModal
+          sourcePath="report.pdf"
+          sourceChatId="c1"
+          directory="/repo/project"
+          close={vi.fn()}
+        />
+        <TransferDock />
+      </ctx.Provider>
+    );
+    await flush(8);
+    expect(jobsGets).toBeGreaterThanOrEqual(1);
+    click(buttonExact(document.querySelector('.peerShareModal')!, '发送'));
+    await flush(8);
+    const task = getTransferSnapshot().find((entry) => entry.kind === 'send')!;
+    expect(task.status).toBe('active');
+    expect(task.serverJobId).toBeUndefined();
+    visibilityValue = 'hidden';
+    act(() => {
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    visibilityValue = 'visible';
+    act(() => {
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    await flush(12);
+    expect(getTransferTask(task.id)?.status).toBe('active');
+    expect(getTransferTask(task.id)?.serverJobId).toBeUndefined();
+    click(container.querySelector('button[aria-label="取消传输 report.pdf"]'));
+    await flush(10);
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 200));
+    });
+    await flush(10);
+    const warned = getTransferTask(task.id)!;
+    expect(warned.status).toBe('error');
+    expect(warned.error).toBe('取消请求已发出，但未能确认服务端任务状态，请检查目标机器。');
+    expect(warned.serverJobId).toBeUndefined();
+    expect(cancelPosts).toHaveLength(0);
+    jobBExists = true;
+    visibilityValue = 'hidden';
+    act(() => {
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    visibilityValue = 'visible';
+    act(() => {
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    await flush(30);
+    expect(cancelPosts.some((url) => url.includes('job-old-A'))).toBe(false);
+    expect(cancelPosts.filter((url) => url.includes('job-new-B'))).toHaveLength(1);
+    const final = getTransferTask(task.id)!;
+    expect(final.serverJobId).toBe('job-new-B');
+    expect(final.status).toBe('cancelled');
   });
 });
 

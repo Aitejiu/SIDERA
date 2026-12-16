@@ -464,6 +464,7 @@ export interface TransferTask {
   readonly cancelling?: boolean;
   readonly cancelRequested?: boolean;
   readonly serverCancelDispatched?: boolean;
+  readonly ambiguousSeen?: boolean;
   readonly startedAtMs?: number;
   readonly loaded: number;
   readonly total: number;
@@ -499,6 +500,7 @@ interface PendingCancelEntry {
   readonly sourcePath?: string | null;
   readonly sourceChatId?: string | null;
   readonly timer: ReturnType<typeof setTimeout>;
+  ambiguousSeen?: boolean;
 }
 
 export const PENDING_CANCEL_TTL_MS = 30_000;
@@ -509,6 +511,10 @@ const listeners = new Set<() => void>();
 const speedMeta = new Map<string, { lastAt: number; lastLoaded: number; bps: number }>();
 const claimedServerJobIds = new Set<string>();
 const seenHistoricalJobIds = new Map<string, Set<string>>();
+const knownInFlightJobsByScope = new Map<string, Map<string, NormalizedJobEntry>>();
+const ambiguousJobIdsByScope = new Map<string, Set<string>>();
+const scopeBaselineInitialized = new Set<string>();
+const scopeBaselinePromises = new Map<string, Promise<void>>();
 const pendingCancelTasks = new Map<string, PendingCancelEntry>();
 const cancelReconcileTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
@@ -543,6 +549,10 @@ export function clearTransfers(): void {
   speedMeta.clear();
   claimedServerJobIds.clear();
   seenHistoricalJobIds.clear();
+  knownInFlightJobsByScope.clear();
+  ambiguousJobIdsByScope.clear();
+  scopeBaselineInitialized.clear();
+  scopeBaselinePromises.clear();
   for (const entry of pendingCancelTasks.values()) clearTimeout(entry.timer);
   pendingCancelTasks.clear();
   for (const timer of cancelReconcileTimers.values()) clearTimeout(timer);
@@ -617,6 +627,7 @@ export function beginTransfer(input: {
               cancelling: false,
               cancelRequested: false,
               serverCancelDispatched: false,
+              ambiguousSeen: false,
               error: undefined,
               message: undefined,
               relayConfirm: undefined,
@@ -649,6 +660,7 @@ export function beginTransfer(input: {
     status: 'active',
     channel: input.channel,
     serverJobId: input.serverJobId,
+    ambiguousSeen: false,
     createdAt: now,
     updatedAt: now
   };
@@ -827,6 +839,7 @@ function registerPendingCancel(task: TransferTask): void {
     sourceName: task.sourceName ?? task.name,
     sourcePath: task.sourcePath,
     sourceChatId: task.sourceChatId,
+    ambiguousSeen: task.ambiguousSeen === true,
     timer
   });
 }
@@ -1197,6 +1210,7 @@ interface UnboundLocalCandidate {
   readonly sourceName: string;
   readonly sourcePath?: string | null;
   readonly sourceChatId?: string | null;
+  readonly ambiguousSeen: boolean;
 }
 
 interface NormalizedJobEntry {
@@ -1226,6 +1240,81 @@ function isSeenHistorical(jobId: string, scopePrefix: string): boolean {
   return seenHistoricalForScope(scopePrefix).has(jobId);
 }
 
+function knownInFlightMap(scopePrefix: string): Map<string, NormalizedJobEntry> {
+  const key = normalizePrefix(scopePrefix);
+  let map = knownInFlightJobsByScope.get(key);
+  if (!map) {
+    map = new Map();
+    knownInFlightJobsByScope.set(key, map);
+  }
+  return map;
+}
+
+function ambiguousJobIdsForScope(scopePrefix: string): Set<string> {
+  const key = normalizePrefix(scopePrefix);
+  let set = ambiguousJobIdsByScope.get(key);
+  if (!set) {
+    set = new Set();
+    ambiguousJobIdsByScope.set(key, set);
+  }
+  return set;
+}
+
+function isAmbiguousJob(jobId: string, scopePrefix: string): boolean {
+  return ambiguousJobIdsForScope(scopePrefix).has(jobId);
+}
+
+function scopeHasOtherLocalUnboundSendCandidate(
+  scopePrefix: string,
+  excludeTaskId?: string
+): boolean {
+  const scope = normalizePrefix(scopePrefix);
+  for (const task of tasks) {
+    if (task.id === excludeTaskId) continue;
+    if (task.kind !== 'send' || task.direction !== 'send') continue;
+    if (task.serverJobId || task.status !== 'active') continue;
+    if (normalizePrefix(task.scopePrefix) === scope) return true;
+  }
+  for (const entry of pendingCancelTasks.values()) {
+    if (entry.taskId === excludeTaskId) continue;
+    if (normalizePrefix(entry.scopePrefix) === scope) return true;
+  }
+  return false;
+}
+
+/**
+ * Snapshots pre-existing server jobs once per scope before the first POST /send.
+ * Every jobId already present on the server (including post-refresh in-flight jobs)
+ * is marked historical so the upcoming preflight send can never claim it.
+ */
+export function ensureScopeBaselineBeforeSend(
+  scopePrefix?: string,
+  excludeTaskId?: string
+): Promise<void> {
+  const scope = normalizePrefix(scopePrefix);
+  if (scopeBaselineInitialized.has(scope)) return Promise.resolve();
+  const existing = scopeBaselinePromises.get(scope);
+  if (existing) return existing;
+  if (scopeHasOtherLocalUnboundSendCandidate(scope, excludeTaskId)) return Promise.resolve();
+  let promise!: Promise<void>;
+  promise = (async () => {
+    try {
+      const jobs = await fetchServerJobs(scope);
+      const entries = normalizeJobEntries(jobs);
+      refreshKnownInFlightSnapshot(entries, scope, true);
+      scopeBaselineInitialized.add(scope);
+    } catch (err: any) {
+      if (err?.status === 404 || err?.status === 415) {
+        scopeBaselineInitialized.add(scope);
+      }
+    } finally {
+      if (scopeBaselinePromises.get(scope) === promise) scopeBaselinePromises.delete(scope);
+    }
+  })();
+  scopeBaselinePromises.set(scope, promise);
+  return promise;
+}
+
 function candidateFromTask(task: TransferTask): UnboundLocalCandidate {
   return {
     taskId: task.id,
@@ -1234,7 +1323,8 @@ function candidateFromTask(task: TransferTask): UnboundLocalCandidate {
     targetMachineId: task.targetMachineId,
     sourceName: task.sourceName ?? task.name,
     sourcePath: task.sourcePath,
-    sourceChatId: task.sourceChatId
+    sourceChatId: task.sourceChatId,
+    ambiguousSeen: task.ambiguousSeen === true
   };
 }
 
@@ -1246,7 +1336,8 @@ function candidateFromPendingCancel(entry: PendingCancelEntry): UnboundLocalCand
     targetMachineId: entry.targetMachineId,
     sourceName: entry.sourceName,
     sourcePath: entry.sourcePath,
-    sourceChatId: entry.sourceChatId
+    sourceChatId: entry.sourceChatId,
+    ambiguousSeen: entry.ambiguousSeen === true
   };
 }
 
@@ -1292,12 +1383,14 @@ function candidateMatchesServerJob(
 }
 
 function isBindableInFlightJob(job: NormalizedServerJob, scopePrefix: string): boolean {
+  if (scopeBaselinePromises.has(scopePrefix)) return false;
   return Boolean(
     job.jobId &&
       job.direction === 'send' &&
       job.status === 'active' &&
       !claimedServerJobIds.has(job.jobId) &&
-      !isSeenHistorical(job.jobId, scopePrefix)
+      !isSeenHistorical(job.jobId, scopePrefix) &&
+      !isAmbiguousJob(job.jobId, scopePrefix)
   );
 }
 
@@ -1310,24 +1403,136 @@ function normalizeJobEntries(jobsList: readonly any[]): NormalizedJobEntry[] {
   return entries;
 }
 
-function recordHistoricalServerJobs(
-  entries: readonly NormalizedJobEntry[],
+function markCandidateAmbiguous(
+  candidate: UnboundLocalCandidate,
+  jobIds: readonly string[],
   scopePrefix: string
 ): void {
-  const candidates = localUnboundCandidates(scopePrefix);
+  const ambiguous = ambiguousJobIdsForScope(scopePrefix);
+  for (const jobId of jobIds) ambiguous.add(jobId);
+  if (candidate.pendingCancel) {
+    const entry = pendingCancelTasks.get(candidate.taskId);
+    if (entry) entry.ambiguousSeen = true;
+    return;
+  }
+  const task = tasks.find((item) => item.id === candidate.taskId);
+  if (task && !task.ambiguousSeen) {
+    updateTransfer(candidate.taskId, { ambiguousSeen: true });
+  }
+}
+
+function refreshKnownInFlightSnapshot(
+  entries: readonly NormalizedJobEntry[],
+  scopePrefix: string,
+  markAllSeen = false
+): void {
+  const scope = normalizePrefix(scopePrefix);
+  const previous = knownInFlightMap(scope);
+  const nextActive = new Map<string, NormalizedJobEntry>();
+  const candidates = localUnboundCandidates(scope);
   for (const entry of entries) {
     const jobId = entry.normalized.jobId!;
-    if (claimedServerJobIds.has(jobId)) continue;
-    if (entry.normalized.status !== 'active') {
-      markSeenHistorical(jobId, scopePrefix);
+    if (entry.normalized.status === 'active') {
+      nextActive.set(jobId, entry);
+      if (markAllSeen) {
+        markSeenHistorical(jobId, scope);
+      } else if (
+        !candidates.some((candidate) =>
+          candidateMatchesServerJob(candidate, entry.normalized, scope)
+        )
+      ) {
+        markSeenHistorical(jobId, scope);
+      }
+    } else {
+      markSeenHistorical(jobId, scope);
+    }
+  }
+  for (const oldId of previous.keys()) {
+    if (!nextActive.has(oldId)) markSeenHistorical(oldId, scope);
+  }
+  knownInFlightJobsByScope.set(scope, nextActive);
+}
+
+function evaluateAmbiguityForScope(scopePrefix: string): void {
+  const scope = normalizePrefix(scopePrefix);
+  const candidates = localUnboundCandidates(scope);
+  if (candidates.length === 0) return;
+  const entries = [...knownInFlightMap(scope).values()].filter(
+    (entry) =>
+      entry.normalized.status === 'active' &&
+      Boolean(entry.normalized.jobId) &&
+      entry.normalized.direction === 'send' &&
+      !isSeenHistorical(entry.normalized.jobId!, scope) &&
+      !claimedServerJobIds.has(entry.normalized.jobId!)
+  );
+  if (entries.length < 2) return;
+  for (const candidate of candidates) {
+    if (candidate.ambiguousSeen) continue;
+    const matching = entries.filter((entry) =>
+      candidateMatchesServerJob(candidate, entry.normalized, scope)
+    );
+    if (matching.length >= 2) {
+      markCandidateAmbiguous(
+        candidate,
+        matching.map((entry) => entry.normalized.jobId!),
+        scope
+      );
+    }
+  }
+}
+
+function bindKnownInFlightJobs(
+  scopePrefix: string,
+  seedStatus?: TransferStatus
+): TransferStatus | undefined {
+  const scope = normalizePrefix(scopePrefix);
+  let lastStatus = seedStatus;
+  evaluateAmbiguityForScope(scope);
+  const candidates = localUnboundCandidates(scope).filter((candidate) => !candidate.ambiguousSeen);
+  if (candidates.length === 0) return lastStatus;
+  const bindableEntries = [...knownInFlightMap(scope).values()].filter((entry) =>
+    isBindableInFlightJob(entry.normalized, scope)
+  );
+  if (bindableEntries.length === 0) return lastStatus;
+  const jobsByCandidate = new Map<string, NormalizedJobEntry[]>();
+  for (const candidate of candidates) {
+    const matchingJobs = bindableEntries.filter((entry) =>
+      candidateMatchesServerJob(candidate, entry.normalized, scope)
+    );
+    if (matchingJobs.length >= 2) {
+      markCandidateAmbiguous(
+        candidate,
+        matchingJobs.map((entry) => entry.normalized.jobId!),
+        scope
+      );
       continue;
     }
-    if (!isBindableInFlightJob(entry.normalized, scopePrefix)) continue;
-    const hasCandidate = candidates.some((candidate) =>
-      candidateMatchesServerJob(candidate, entry.normalized, scopePrefix)
-    );
-    if (!hasCandidate) markSeenHistorical(jobId, scopePrefix);
+    if (matchingJobs.length === 1) jobsByCandidate.set(candidate.taskId, matchingJobs);
   }
+  const eligibleCandidates = localUnboundCandidates(scope).filter(
+    (candidate) => !candidate.ambiguousSeen
+  );
+  for (const entry of bindableEntries) {
+    const jobId = entry.normalized.jobId!;
+    if (!isBindableInFlightJob(entry.normalized, scope)) continue;
+    const matchingCandidates = eligibleCandidates.filter((candidate) =>
+      candidateMatchesServerJob(candidate, entry.normalized, scope)
+    );
+    if (matchingCandidates.length !== 1) continue;
+    const candidate = matchingCandidates[0]!;
+    const candidateJobs = jobsByCandidate.get(candidate.taskId) ?? [];
+    if (
+      candidateJobs.length !== 1 ||
+      candidateJobs[0]!.normalized.jobId !== jobId
+    ) {
+      continue;
+    }
+    const status = candidate.pendingCancel
+      ? bindPendingCancelJob(candidate.taskId, entry.raw, scope)
+      : applyServerJobToTask(candidate.taskId, entry.raw);
+    if (status) lastStatus = status;
+  }
+  return lastStatus;
 }
 
 function bindPendingCancelJob(
@@ -1370,19 +1575,32 @@ function findMatchingServerJobForTask(
   | { readonly kind: 'ambiguous' } {
   const scopePrefix = normalizePrefix(task.scopePrefix);
   const entries = normalizeJobEntries(jobsList);
-  recordHistoricalServerJobs(entries, scopePrefix);
-  const candidate = candidateFromTask(task);
-  const matchingForTask = entries.filter(
+  refreshKnownInFlightSnapshot(entries, scopePrefix);
+  evaluateAmbiguityForScope(scopePrefix);
+  const candidates = localUnboundCandidates(scopePrefix);
+  const candidate = candidates.find(
+    (local) => local.taskId === task.id && !local.pendingCancel
+  );
+  if (!candidate || candidate.ambiguousSeen) return { kind: 'ambiguous' };
+  const matchingForTask = [...knownInFlightMap(scopePrefix).values()].filter(
     (entry) =>
       isBindableInFlightJob(entry.normalized, scopePrefix) &&
       candidateMatchesServerJob(candidate, entry.normalized, scopePrefix)
   );
   if (matchingForTask.length === 0) return { kind: 'none' };
-  if (matchingForTask.length > 1) return { kind: 'ambiguous' };
+  if (matchingForTask.length > 1) {
+    markCandidateAmbiguous(
+      candidate,
+      matchingForTask.map((entry) => entry.normalized.jobId!),
+      scopePrefix
+    );
+    return { kind: 'ambiguous' };
+  }
   const match = matchingForTask[0]!;
-  const candidates = localUnboundCandidates(scopePrefix);
-  const matchingCandidates = candidates.filter((local) =>
-    candidateMatchesServerJob(local, match.normalized, scopePrefix)
+  const matchingCandidates = candidates.filter(
+    (local) =>
+      !local.ambiguousSeen &&
+      candidateMatchesServerJob(local, match.normalized, scopePrefix)
   );
   if (matchingCandidates.length !== 1 || matchingCandidates[0]!.taskId !== task.id) {
     return { kind: 'ambiguous' };
@@ -1401,6 +1619,11 @@ export function applyServerJobToTask(taskId: string, job: any): TransferStatus |
     return current.status;
   }
   const status = patch.status ?? current.status;
+  if (jobId && isTerminalStatus(status)) {
+    const scope = normalizePrefix(current.scopePrefix ?? apiUrl(''));
+    knownInFlightMap(scope).delete(jobId);
+    markSeenHistorical(jobId, scope);
+  }
   const pendingCancel = current.cancelRequested === true;
   if (status === 'done' || status === 'cancelled' || status === 'error') {
     clearCancelReconcileTimer(taskId);
@@ -1443,74 +1666,50 @@ export function reconcileServerJobs(
   jobsList: readonly any[],
   prefix?: string
 ): TransferStatus | undefined {
-  if (!Array.isArray(jobsList) || jobsList.length === 0) return undefined;
+  if (!Array.isArray(jobsList)) return undefined;
   const scopePrefix = normalizePrefix(prefix ?? apiUrl(''));
   const entries = normalizeJobEntries(jobsList);
-  if (entries.length === 0) return undefined;
   let lastStatus: TransferStatus | undefined;
-  const boundJobIds = new Set<string>();
   for (const entry of entries) {
     const jobId = entry.normalized.jobId!;
     const bound = tasks.find(
       (task) => task.serverJobId === jobId && normalizePrefix(task.scopePrefix) === scopePrefix
     );
     if (!bound) continue;
-    boundJobIds.add(jobId);
     if (isTerminalStatus(entry.normalized.status)) {
       markSeenHistorical(jobId, scopePrefix);
     }
     const status = applyServerJobToTask(bound.id, entry.raw);
     if (status) lastStatus = status;
   }
-  const candidates = localUnboundCandidates(scopePrefix);
-  const bindableEntries: NormalizedJobEntry[] = [];
-  for (const entry of entries) {
-    const jobId = entry.normalized.jobId!;
-    if (boundJobIds.has(jobId)) continue;
-    if (claimedServerJobIds.has(jobId)) continue;
-    if (entry.normalized.status !== 'active') {
-      markSeenHistorical(jobId, scopePrefix);
-      continue;
-    }
-    if (!isBindableInFlightJob(entry.normalized, scopePrefix)) continue;
-    const hasCandidate = candidates.some((candidate) =>
-      candidateMatchesServerJob(candidate, entry.normalized, scopePrefix)
-    );
-    if (!hasCandidate) {
-      markSeenHistorical(jobId, scopePrefix);
-      continue;
-    }
-    bindableEntries.push(entry);
-  }
-  if (bindableEntries.length === 0) return lastStatus;
-  const jobsByCandidate = new Map<string, NormalizedJobEntry[]>();
-  for (const candidate of candidates) {
-    const matchingJobs = bindableEntries.filter((entry) =>
-      candidateMatchesServerJob(candidate, entry.normalized, scopePrefix)
-    );
-    if (matchingJobs.length > 0) jobsByCandidate.set(candidate.taskId, matchingJobs);
-  }
-  for (const entry of bindableEntries) {
-    const jobId = entry.normalized.jobId!;
-    if (claimedServerJobIds.has(jobId) || isSeenHistorical(jobId, scopePrefix)) continue;
-    const matchingCandidates = candidates.filter((candidate) =>
-      candidateMatchesServerJob(candidate, entry.normalized, scopePrefix)
-    );
-    if (matchingCandidates.length !== 1) continue;
-    const candidate = matchingCandidates[0]!;
-    const candidateJobs = jobsByCandidate.get(candidate.taskId) ?? [];
-    if (candidateJobs.length !== 1) continue;
-    const status = candidate.pendingCancel
-      ? bindPendingCancelJob(candidate.taskId, entry.raw, scopePrefix)
-      : applyServerJobToTask(candidate.taskId, entry.raw);
-    if (status) lastStatus = status;
-  }
-  return lastStatus;
+  refreshKnownInFlightSnapshot(entries, scopePrefix);
+  return bindKnownInFlightJobs(scopePrefix, lastStatus);
 }
 
 export function applyServerJobUpdate(job: any, prefix?: string): TransferStatus | undefined {
   if (!job || typeof job !== 'object') return undefined;
-  return reconcileServerJobs([job], prefix);
+  const scopePrefix = normalizePrefix(prefix ?? apiUrl(''));
+  const entries = normalizeJobEntries([job]);
+  if (entries.length === 0) return undefined;
+  const entry = entries[0]!;
+  const jobId = entry.normalized.jobId!;
+  const bound = tasks.find(
+    (task) => task.serverJobId === jobId && normalizePrefix(task.scopePrefix) === scopePrefix
+  );
+  if (entry.normalized.status === 'active') {
+    knownInFlightMap(scopePrefix).set(jobId, entry);
+  } else {
+    knownInFlightMap(scopePrefix).delete(jobId);
+    if (isTerminalStatus(entry.normalized.status)) markSeenHistorical(jobId, scopePrefix);
+  }
+  if (bound) return applyServerJobToTask(bound.id, entry.raw);
+  if (claimedServerJobIds.has(jobId) || isAmbiguousJob(jobId, scopePrefix)) return undefined;
+  if (entry.normalized.status !== 'active') return undefined;
+  if (localUnboundCandidates(scopePrefix).length === 0) {
+    markSeenHistorical(jobId, scopePrefix);
+    return undefined;
+  }
+  return bindKnownInFlightJobs(scopePrefix);
 }
 
 /* -------------------------------------------------------------------------- */

@@ -14,6 +14,7 @@ import {
   channelFromRoute,
   confirmRelayTransfer,
   currentApiPrefix,
+  ensureScopeBaselineBeforeSend,
   failTransfer,
   finishTransfer,
   getTransferTask,
@@ -362,6 +363,11 @@ export function WorkspaceShareModal({
   }, []);
 
   useEffect(() => {
+    // Warm the pre-send baseline snapshot for this scope while the modal is open.
+    void ensureScopeBaselineBeforeSend(currentApiPrefix());
+  }, []);
+
+  useEffect(() => {
     if (!onlineTargets.some((machine) => machine.machineId === targetId)) {
       setTargetId(onlineTargets[0]?.machineId || '');
     }
@@ -422,6 +428,21 @@ export function WorkspaceShareModal({
   ): Promise<void> {
     const existing = getTransferTask(taskId);
     if (!existing || existing.status === 'cancelled') return;
+    await ensureScopeBaselineBeforeSend(basePrefix, taskId);
+    const afterBaseline = getTransferTask(taskId);
+    if (
+      !afterBaseline ||
+      afterBaseline.status === 'done' ||
+      afterBaseline.status === 'error' ||
+      afterBaseline.status === 'cancelled' ||
+      afterBaseline.cancelRequested
+    ) {
+      if (aliveRef.current && !handedOffRef.current) {
+        setBusy(false);
+        close();
+      }
+      return;
+    }
     const controller = new AbortController();
     setTransferCancel(taskId, () => {
       try {
