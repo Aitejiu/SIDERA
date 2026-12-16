@@ -1,7 +1,7 @@
 import {askConfirm} from './core'
 import {useEffect,useRef,useState,useSyncExternalStore} from 'react'
 import {ArrowUp,ArrowUpCircle,CheckCircle2,RefreshCw,Copy,Clock3,LoaderCircle,CircleAlert,X} from 'lucide-react'
-import {api,clock,run,notice,useApp,runtimeEvents,Row} from './core'
+import {api,clock,copyText,run,notice,useApp,runtimeEvents,Row} from './core'
 
 type Job=Row & {jobId:string,runtimeId:string,status:'queued'|'running'|'succeeded'|'failed'}
 type State={
@@ -127,7 +127,7 @@ export function useUpdates(rt:Row[]){
 const strip=s=>s.replace(/\x1b\[[\d;?]*[ -/]*[@-~]/g,'').replace(/\x1b\][^\x07]*\x07/g,'')
 function CopyUpgrade({command}){
  return <button className="copyUpgrade" title={command} onClick={()=>run(async()=>{
-  await navigator.clipboard.writeText(command)
+  await copyText(command)
   notice('升级命令已复制')
  })}><Copy/>复制终端升级命令</button>
 }

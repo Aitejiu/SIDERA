@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
-import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { readdirSync, readFileSync } from 'node:fs';
+import { join, relative } from 'node:path';
 import vm from 'node:vm';
 import { parse, type AtRule, type Declaration, type Rule } from 'postcss';
 import { act, useState, type ReactNode } from 'react';
@@ -26,7 +26,8 @@ vi.mock('../task-space/TaskSpace', () => ({
 }));
 
 import { Composer } from '../Composer';
-import { api, ctx } from '../core';
+import { api, Clip, copyText, ctx, id } from '../core';
+import { copyText as copyMenuText } from '../ContextMenu';
 import { Directory } from '../Directory';
 import { Studio } from '../Studio';
 import { Connections } from '../Systems';
@@ -1279,6 +1280,182 @@ describe('F2 PWA assets, SW cache safety, WCAG AA contrast, and static redlines'
       expect(content).not.toMatch(/(?<![.\w$])(?:window\.|globalThis\.|self\.)?(?:confirm|alert|prompt)\s*\(/);
       expect(content).not.toMatch(/transition\s*:\s*all\b/i);
       expect(content).not.toMatch(personalPath);
+    }
+  });
+});
+
+function collectProdSourceFiles(dir: string): string[] {
+  const out: string[] = [];
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const full = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      out.push(...collectProdSourceFiles(full));
+    } else if (/\.tsx?$/.test(entry.name) && !/\.test\.tsx?$/.test(entry.name)) {
+      out.push(full);
+    }
+  }
+  return out;
+}
+
+describe('F4 plain-HTTP non-secure-context fallbacks (UUID, clipboard, desktop install guidance)', () => {
+  it('generates RFC 4122 v4 UUIDs via getRandomValues (and Math.random fallback) when crypto.randomUUID is unavailable', () => {
+    const v4Re = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+    const backendRe = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+    const realCrypto = globalThis.crypto;
+
+    // 1. Plain HTTP Chrome: crypto.randomUUID is undefined, crypto.getRandomValues is present
+    vi.stubGlobal('crypto', {
+      getRandomValues: realCrypto.getRandomValues.bind(realCrypto)
+    });
+    const seen = new Set<string>();
+    for (let i = 0; i < 50; i++) {
+      const next = id();
+      expect(next).toMatch(v4Re);
+      expect(next).toMatch(backendRe);
+      seen.add(next);
+    }
+    expect(seen.size).toBe(50);
+
+    // 2. Minimal environment without getRandomValues -> Math.random fallback
+    vi.stubGlobal('crypto', {});
+    const fallbackSeen = new Set<string>();
+    for (let i = 0; i < 10; i++) {
+      const next = id();
+      expect(next).toMatch(v4Re);
+      expect(next).toMatch(backendRe);
+      fallbackSeen.add(next);
+    }
+    expect(fallbackSeen.size).toBe(10);
+  });
+
+  it('falls back to off-screen textarea + execCommand when navigator.clipboard is unavailable or rejects, and cleans up DOM', async () => {
+    const clipboardDesc = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
+    const execDesc = Object.getOwnPropertyDescriptor(document, 'execCommand');
+    let observedTextarea: {
+      value: string;
+      readOnly: boolean;
+      position: string;
+      opacity: string;
+    } | null = null;
+
+    try {
+      Object.defineProperty(navigator, 'clipboard', { configurable: true, value: undefined });
+      const execSpy = vi.fn(() => {
+        const ta = document.body.querySelector('textarea');
+        if (ta) {
+          observedTextarea = {
+            value: ta.value,
+            readOnly: ta.readOnly,
+            position: ta.style.position,
+            opacity: ta.style.opacity
+          };
+        }
+        return true;
+      });
+      Object.defineProperty(document, 'execCommand', { configurable: true, value: execSpy });
+
+      await expect(copyText('hello')).resolves.toBeUndefined();
+      expect(execSpy).toHaveBeenCalledWith('copy');
+      expect(observedTextarea).toEqual({
+        value: 'hello',
+        readOnly: true,
+        position: 'fixed',
+        opacity: '0'
+      });
+      expect(document.body.querySelectorAll('textarea')).toHaveLength(0);
+
+      // ContextMenu.copyText and <Clip /> also work on plain HTTP without navigator.clipboard
+      await expect(copyMenuText('menu-copy')).resolves.toBeUndefined();
+      expect(notices.at(-1)).toBe('已复制');
+
+      render(<Clip text="clip-copy" />);
+      click(container.querySelector('button'));
+      await flushMicrotasks();
+      expect(notices.at(-1)).toBe('已复制');
+      expect(document.body.querySelectorAll('textarea')).toHaveLength(0);
+
+      // Missing clipboard + execCommand returning false -> explicit Chinese error + DOM cleaned up
+      const failExec = vi.fn(() => false);
+      Object.defineProperty(document, 'execCommand', { configurable: true, value: failExec });
+      await expect(copyText('hello')).rejects.toThrow('当前浏览器环境不支持自动复制，请长按手动复制');
+      expect(document.body.querySelectorAll('textarea')).toHaveLength(0);
+
+      // Clipboard rejection also falls back to execCommand
+      Object.defineProperty(navigator, 'clipboard', {
+        configurable: true,
+        value: { writeText: vi.fn(async () => { throw new Error('denied'); }) }
+      });
+      Object.defineProperty(document, 'execCommand', { configurable: true, value: vi.fn(() => true) });
+      await expect(copyText('fallback-after-reject')).resolves.toBeUndefined();
+      expect(document.body.querySelectorAll('textarea')).toHaveLength(0);
+    } finally {
+      if (clipboardDesc) Object.defineProperty(navigator, 'clipboard', clipboardDesc);
+      else delete (navigator as any).clipboard;
+      if (execDesc) Object.defineProperty(document, 'execCommand', execDesc);
+      else delete (document as any).execCommand;
+    }
+  });
+
+  it('renders plain-HTTP shortcut install guidance on paired mobile view when window.isSecureContext is false', () => {
+    const secureDesc = Object.getOwnPropertyDescriptor(window, 'isSecureContext');
+    const pairedStatus: RemoteStatus = {
+      authenticated: true,
+      authMode: 'paired_device',
+      remoteEnabled: true,
+      machineId: 'mch_http',
+      machineLabel: 'Studio Mac',
+      currentDeviceId: 'dev_http'
+    };
+
+    try {
+      Object.defineProperty(window, 'isSecureContext', { configurable: true, value: false });
+      const ctrl = makeController({ status: pairedStatus, canInstall: false, installed: false });
+      render(
+        <ctx.Provider value={makeBaseApp({ remote: pairedStatus, remoteAccess: ctrl })}>
+          <RemoteAccessModal />
+        </ctx.Provider>
+      );
+
+      const modalText = document.querySelector('.remoteModal')!.textContent!;
+      expect(modalText).toContain('http://');
+      expect(modalText).toContain('https://');
+      expect(modalText).toContain('添加到主屏幕');
+      expect(modalText).toContain('创建快捷方式');
+      expect(modalText).toContain('Tailscale HTTPS');
+      expect(modalText).toContain('chrome://flags/#unsafely-treat-insecure-origin-as-secure');
+
+      Object.defineProperty(window, 'isSecureContext', { configurable: true, value: true });
+      render(
+        <ctx.Provider value={makeBaseApp({ remote: pairedStatus, remoteAccess: ctrl })}>
+          <RemoteAccessModal />
+        </ctx.Provider>
+      );
+      const secureText = document.querySelector('.remoteModal')!.textContent!;
+      expect(secureText).toContain('在浏览器菜单点击「添加到主屏幕 / 安装应用」即可全屏使用。');
+      expect(secureText).not.toContain('unsafely-treat-insecure-origin-as-secure');
+    } finally {
+      if (secureDesc) Object.defineProperty(window, 'isSecureContext', secureDesc);
+      else delete (window as any).isSecureContext;
+    }
+  });
+
+  it('keeps zero bare crypto.randomUUID() or navigator.clipboard.writeText() calls across ui-redesign production code', () => {
+    const srcRoot = join(UI_ROOT, 'src');
+    const prodFiles = collectProdSourceFiles(srcRoot);
+    expect(prodFiles.length).toBeGreaterThan(10);
+
+    for (const filePath of prodFiles) {
+      const rel = relative(srcRoot, filePath).replace(/\\/g, '/');
+      const content = readFileSync(filePath, 'utf8');
+      if (rel === 'core.tsx') {
+        expect(content.match(/randomUUID\s*\(/g) ?? []).toHaveLength(1);
+        expect(content.match(/clipboard\??\.writeText\s*\(/g) ?? []).toHaveLength(1);
+        continue;
+      }
+      expect(content, `${rel} must not call randomUUID directly`).not.toMatch(/randomUUID\s*\(/);
+      expect(content, `${rel} must not call navigator.clipboard.writeText directly`).not.toMatch(
+        /navigator\.clipboard(?:\?\.|\.)writeText\s*\(/
+      );
     }
   });
 });

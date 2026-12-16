@@ -2,8 +2,26 @@ import React, { useState, useEffect, useRef, useContext, createContext, useLayou
 import { createPortal } from 'react-dom';
 import { Check, ChevronDown, Search, X, Copy, Bot, CircleAlert, Archive, TriangleAlert, Folder, ArrowUpCircle, Send } from 'lucide-react';
 export type Row = Record<string, any>;
-export const id = () => crypto.randomUUID(),
-  base = (s = '') => s.split('/').pop() || s,
+/** Generate an RFC 4122 v4 UUID even in non-secure HTTP browser contexts. */
+export function id(): string {
+  const c = globalThis.crypto;
+  if (typeof c?.randomUUID === 'function') {
+    return c.randomUUID();
+  }
+  const bytes = new Uint8Array(16);
+  if (typeof c?.getRandomValues === 'function') {
+    c.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < 16; i++) {
+      bytes[i] = Math.floor(Math.random() * 256);
+    }
+  }
+  bytes[6] = (bytes[6]! & 0x0f) | 0x40;
+  bytes[8] = (bytes[8]! & 0x3f) | 0x80;
+  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0'));
+  return `${hex.slice(0, 4).join('')}-${hex.slice(4, 6).join('')}-${hex.slice(6, 8).join('')}-${hex.slice(8, 10).join('')}-${hex.slice(10, 16).join('')}`;
+}
+export const base = (s = '') => s.split('/').pop() || s,
   clock = (d: string) => new Date(d).toTimeString().slice(0, 5),
   date = (s: string) => new Date(s).toLocaleDateString('zh-CN', {
     month: 'numeric',
@@ -84,11 +102,55 @@ export function Icon({
 }: any) {
   return <button type="button" title={label} aria-label={label} className={'icon ' + className} onClick={doIt} {...rest}><I /></button>;
 }
+/** Copy text via Clipboard API with off-screen textarea fallback for plain HTTP contexts. */
+export async function copyText(text: string): Promise<void> {
+  let clipboardError: unknown;
+  if (typeof navigator !== 'undefined' && typeof navigator.clipboard?.writeText === 'function') {
+    try {
+      await navigator.clipboard.writeText(text);
+      return;
+    } catch (error) {
+      clipboardError = error;
+    }
+  }
+  if (typeof document === 'undefined' || !document.body) {
+    throw clipboardError instanceof Error && clipboardError.message
+      ? clipboardError
+      : new Error('当前浏览器环境不支持自动复制，请长按手动复制');
+  }
+  const prevActive = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  const textarea = document.createElement('textarea');
+  textarea.value = text;
+  textarea.readOnly = true;
+  textarea.setAttribute('aria-hidden', 'true');
+  textarea.style.position = 'fixed';
+  textarea.style.top = '-9999px';
+  textarea.style.left = '-9999px';
+  textarea.style.opacity = '0';
+  document.body.appendChild(textarea);
+  try {
+    textarea.focus({ preventScroll: true });
+    textarea.select();
+    textarea.setSelectionRange(0, text.length);
+    const copied = typeof document.execCommand === 'function' && document.execCommand('copy');
+    if (!copied) {
+      throw clipboardError instanceof Error && clipboardError.message
+        ? clipboardError
+        : new Error('当前浏览器环境不支持自动复制，请长按手动复制');
+    }
+  } finally {
+    textarea.remove();
+    if (prevActive && prevActive !== document.body && prevActive.isConnected) {
+      prevActive.focus({ preventScroll: true });
+    }
+  }
+}
+
 export function Clip({
   text
 }: any) {
   return <Icon i={Copy} label="复制" doIt={() => run(async () => {
-    await navigator.clipboard.writeText(text);
+    await copyText(text);
     notice('已复制');
   })} />;
 }

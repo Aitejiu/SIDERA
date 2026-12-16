@@ -10,7 +10,7 @@ import {
   RefreshCw,
   X
 } from 'lucide-react';
-import { api, askConfirm, clock, notice, run, runtimeEvents, useApp, type Row } from './core';
+import { api, askConfirm, clock, copyText, notice, run, runtimeEvents, useApp, type Row } from './core';
 
 export type SkillUpdateJob = Row & {
   jobId: string;
@@ -289,7 +289,7 @@ function CopyUpgrade({ command }: { command: string }) {
       title={command}
       onClick={() =>
         run(async () => {
-          await navigator.clipboard.writeText(command);
+          await copyText(command);
           notice('升级命令已复制');
         })
       }

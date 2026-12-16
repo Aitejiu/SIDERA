@@ -2,7 +2,7 @@ import {Terminal,Folder,Code2,ArrowUpRight,Ellipsis} from 'lucide-react'
 import {PathTag,Empty} from './core'
 import {useEffect,useLayoutEffect,useRef,useState} from 'react'
 import {createPortal} from 'react-dom'
-import {api,Modal,notice,run,useApp} from './core'
+import {api,copyText as copyToClipboard,Modal,notice,run,useApp} from './core'
 
 type Menu={items:any[][],trigger:HTMLElement,x:number,y:number}
 let press:number,held:HTMLElement|undefined
@@ -97,7 +97,7 @@ export function ContextHost(){
  </div>,document.body)
 }
 export async function copyText(text:string){
- await navigator.clipboard.writeText(text)
+ await copyToClipboard(text)
  notice('已复制')
 }
 export function ExternalApps({chat,path}:any){
