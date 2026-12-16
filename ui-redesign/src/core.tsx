@@ -44,9 +44,59 @@ export async function run(f: () => any) {
     notice(e.message);
   }
 }
+let activeMachineScope: string | null = null;
+let activeScopeGeneration = 0;
+let offlineHeaderHandler: ((offline: boolean, snapshotAt: string | null) => void) | undefined;
+
+export function setActiveMachineScope(
+  machineId: string | null,
+  onOfflineHeader?: (offline: boolean, snapshotAt: string | null) => void
+): void {
+  const next = machineId?.trim() || null;
+  if (next !== activeMachineScope) {
+    activeMachineScope = next;
+    activeScopeGeneration += 1;
+    if (runtimeStream) {
+      runtimeStream.close();
+      runtimeStream = undefined;
+    }
+  }
+  if (onOfflineHeader !== undefined) {
+    offlineHeaderHandler = onOfflineHeader;
+  } else if (next === null) {
+    offlineHeaderHandler = undefined;
+  }
+}
+
+function cleanApiPath(path: string): string {
+  return path.replace(/^\/+/, '').replace(/^api\/+/, '');
+}
+
+function isUnscopedApiPath(cleanPath: string): boolean {
+  return (
+    cleanPath === 'remote' ||
+    cleanPath.startsWith('remote/') ||
+    cleanPath.startsWith('remote?') ||
+    cleanPath === 'federation' ||
+    cleanPath.startsWith('federation/') ||
+    cleanPath.startsWith('federation?')
+  );
+}
+
+export function apiUrl(path: string): string {
+  const cleanPath = cleanApiPath(path);
+  if (isUnscopedApiPath(cleanPath) || !activeMachineScope) {
+    return '/api/' + cleanPath;
+  }
+  return '/api/m/' + encodeURIComponent(activeMachineScope) + '/' + cleanPath;
+}
+
 export async function api(path: string, body?: any, method = body === undefined ? 'GET' : 'POST', raw = false) {
   const file = body instanceof File;
-  const r = await fetch('/api/' + path, {
+  const cleanPath = cleanApiPath(path);
+  const requestScope = activeMachineScope;
+  const requestGeneration = activeScopeGeneration;
+  const r = await fetch(apiUrl(path), {
     method,
     credentials: 'same-origin',
     headers: file ? {
@@ -58,6 +108,21 @@ export async function api(path: string, body?: any, method = body === undefined 
     } : {},
     body: file ? body : JSON.stringify(body)
   });
+  const offlineHeader = r.headers?.get?.('X-Sidera-Machine-Offline');
+  const snapshotAt = r.headers?.get?.('X-Sidera-Snapshot-At') ?? null;
+  if (
+    offlineHeaderHandler &&
+    requestScope !== null &&
+    requestScope === activeMachineScope &&
+    requestGeneration === activeScopeGeneration &&
+    !isUnscopedApiPath(cleanPath)
+  ) {
+    if (offlineHeader === 'snapshot') {
+      offlineHeaderHandler(true, snapshotAt);
+    } else if (r.ok && r.headers) {
+      offlineHeaderHandler(false, null);
+    }
+  }
   const v = await r.json();
   if (!r.ok) {
     const code = typeof v?.error === 'string' ? v.error : v?.error?.code;
@@ -66,7 +131,8 @@ export async function api(path: string, body?: any, method = body === undefined 
     }
     throw Object.assign(Error(v.message || v.error?.message || v.error || r.statusText), {
       status: r.status,
-      code
+      code,
+      ...(v && typeof v === 'object' ? { detail: v } : {})
     });
   }
   return raw ? v : v.data;
@@ -448,5 +514,5 @@ export const modes = (rt: any) => Object.entries(permissions).map(([id, label]) 
 
 let runtimeStream:EventSource|undefined
 export function runtimeEvents(){
-  return runtimeStream??=new EventSource('/api/ui-events')
+  return runtimeStream??=new EventSource(apiUrl('ui-events'))
 }

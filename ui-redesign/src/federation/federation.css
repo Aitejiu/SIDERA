@@ -1,0 +1,750 @@
+/* Multi-machine federation UI — Light & Dark WCAG AA >= 4.5:1 tokens */
+.fedStage,
+.fedRailBtn,
+.fedPop,
+.fedScopePill,
+.fedOfflineBanner,
+.fedModal {
+  --fed-ok-bg: #e6f4ec;
+  --fed-ok-ink: #1b5a36;
+  --fed-ok-edge: #b4dfc6;
+  --fed-warn-bg: #fbf2e3;
+  --fed-warn-ink: #754306;
+  --fed-warn-edge: #ebd0a3;
+  --fed-bad-bg: #fcebec;
+  --fed-bad-ink: #99252e;
+  --fed-bad-edge: #f0bfc3;
+  --fed-muted-bg: #ededf0;
+  --fed-muted-ink: #4e4e57;
+  --fed-muted-edge: #d5d5dc;
+  --fed-accent-bg: #e9edfa;
+  --fed-accent-ink: #344799;
+  --fed-accent-edge: #c3cdf2;
+}
+
+.dark .fedStage,
+.dark .fedRailBtn,
+.dark .fedPop,
+.dark .fedScopePill,
+.dark .fedOfflineBanner,
+.dark .fedModal {
+  --fed-ok-bg: #1c3127;
+  --fed-ok-ink: #92e4b0;
+  --fed-ok-edge: #2f5c46;
+  --fed-warn-bg: #31291b;
+  --fed-warn-ink: #f6ce7f;
+  --fed-warn-edge: #5d4b29;
+  --fed-bad-bg: #341e22;
+  --fed-bad-ink: #ffadb0;
+  --fed-bad-edge: #65333a;
+  --fed-muted-bg: #292b32;
+  --fed-muted-ink: #c6c6ce;
+  --fed-muted-edge: #3e404a;
+  --fed-accent-bg: #252c44;
+  --fed-accent-ink: #b8c5ff;
+  --fed-accent-edge: #3e4c78;
+}
+
+/* Main workspace shell wrapper */
+.fedStage {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  height: 100%;
+  overflow: hidden;
+}
+
+.fedWorkspaceRow {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.fedTabular {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Left rail button & quick-switch pop */
+.switcher .fedRailBtn {
+  height: 38px;
+  min-height: 38px;
+  position: relative;
+}
+
+.fedRailDot {
+  position: absolute;
+  top: 7px;
+  right: 11px;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  box-shadow: 0 0 0 2px var(--paper);
+}
+
+.fedRailDot.ok {
+  background: var(--fed-ok-ink);
+}
+
+.fedRailDot.warn {
+  background: var(--fed-warn-ink);
+}
+
+.fedRailBtn:focus-visible,
+.fedPopItem:focus-visible,
+.fedPopAction:focus-visible,
+.fedPopManage:focus-visible,
+.fedScopePill:focus-visible,
+.fedBannerBtn:focus-visible,
+.fedModal button:focus-visible,
+.fedModal input:focus-visible,
+.fedModal textarea:focus-visible,
+.fedOfflineBanner input:focus-visible,
+.fedOfflineBanner textarea:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.fedPop {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.fedPopHead {
+  padding: 4px 6px 2px;
+}
+
+.fedPopList {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 45dvh;
+  overflow: auto;
+  padding: 3px;
+  margin: -3px;
+}
+
+.fedPopItem,
+.fedPopAction,
+.fedPopManage {
+  width: 100%;
+  min-height: 38px;
+  padding: 7px 9px;
+  border-radius: 8px;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  transition: background-color 0.14s ease, color 0.14s ease;
+}
+
+.fedPopItem[aria-selected="true"] {
+  background: var(--fed-accent-bg);
+  color: var(--fed-accent-ink);
+}
+
+.fedPopMeta {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.fedPopTitle,
+.fedPopSub {
+  gap: 5px;
+}
+
+.fedPopManage {
+  margin-top: 2px;
+  border-top: 1px solid var(--edge);
+  border-top-left-radius: 0;
+  border-top-right-radius: 0;
+  padding-top: 10px;
+  color: var(--accent);
+  font-weight: 550;
+}
+
+/* Header pill in Side & Shelf */
+.side > header > strong {
+  white-space: nowrap;
+  flex: 0 0 auto;
+  margin-right: auto;
+}
+
+.fedScopePill {
+  max-width: 112px;
+  min-width: 0;
+  flex: 0 1 auto;
+  min-height: 28px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  transition: background-color 0.14s ease, border-color 0.14s ease;
+}
+
+.fedScopePill.ok {
+  background: var(--fed-ok-bg);
+  color: var(--fed-ok-ink);
+  border: 1px solid var(--fed-ok-edge);
+}
+
+.fedScopePill.warn {
+  background: var(--fed-warn-bg);
+  color: var(--fed-warn-ink);
+  border: 1px solid var(--fed-warn-edge);
+}
+
+.fedScopeDot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex: none;
+}
+
+.fedScopeDot.ok {
+  background: var(--fed-ok-ink);
+}
+
+.fedScopeDot.warn {
+  background: var(--fed-warn-ink);
+}
+
+/* Badges */
+.fedBadge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+  max-width: 100%;
+}
+
+.fedBadge.ok {
+  background: var(--fed-ok-bg);
+  color: var(--fed-ok-ink);
+  border: 1px solid var(--fed-ok-edge);
+}
+
+.fedBadge.warn {
+  background: var(--fed-warn-bg);
+  color: var(--fed-warn-ink);
+  border: 1px solid var(--fed-warn-edge);
+}
+
+.fedBadge.bad {
+  background: var(--fed-bad-bg);
+  color: var(--fed-bad-ink);
+  border: 1px solid var(--fed-bad-edge);
+}
+
+.fedBadge.muted {
+  background: var(--fed-muted-bg);
+  color: var(--fed-muted-ink);
+  border: 1px solid var(--fed-muted-edge);
+}
+
+.fedBadge.accent {
+  background: var(--fed-accent-bg);
+  color: var(--fed-accent-ink);
+  border: 1px solid var(--fed-accent-edge);
+}
+
+/* Offline snapshot banner & outbox panel */
+.fedOfflineBanner {
+  flex: none;
+  background: var(--fed-warn-bg);
+  color: var(--fed-warn-ink);
+  border-bottom: 1px solid var(--fed-warn-edge);
+  padding: 9px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.fedOfflineTop {
+  gap: 10px;
+}
+
+.fedOfflineIcon {
+  flex: none;
+  color: var(--fed-warn-ink);
+}
+
+.fedOfflineCopy {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  min-width: 0;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+.fedOfflineActions {
+  gap: 8px;
+  flex: none;
+}
+
+.fedBannerBtn {
+  min-height: 38px;
+  padding: 5px 12px;
+  border-radius: 8px;
+  background: var(--panel);
+  color: var(--text);
+  border: 1px solid var(--fed-warn-edge);
+  font-size: 12px;
+  font-weight: 550;
+  transition: background-color 0.14s ease, border-color 0.14s ease;
+}
+
+.fedBannerBtn:hover:not(:disabled) {
+  background: var(--hover);
+}
+
+.fedOutboxPanel {
+  background: var(--panel);
+  color: var(--text);
+  border: 1px solid var(--fed-warn-edge);
+  border-radius: 10px;
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.fedOutboxFields {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.fedOutboxList {
+  list-style: none;
+  margin: 4px 0 0;
+  padding: 8px 0 0;
+  border-top: 1px solid var(--edge);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.fedOutboxItem {
+  font-size: 12px;
+  gap: 8px;
+}
+
+/* Modal layout */
+.fedModal {
+  gap: 14px;
+  min-width: 0;
+}
+
+.fedTabBody {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
+}
+
+.fedCard {
+  background: var(--soft);
+  border: 1px solid var(--edge);
+  border-radius: 12px;
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
+.fedCardHead {
+  gap: 8px;
+}
+
+.fedCardHead > svg {
+  color: var(--sub);
+}
+
+.fedFormGrid {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.fedActionBtn {
+  min-height: 38px;
+  padding: 7px 14px;
+  justify-content: center;
+}
+
+.fedDangerBtn {
+  min-height: 38px;
+  padding: 6px 12px;
+  background: var(--fed-bad-bg);
+  color: var(--fed-bad-ink);
+  border: 1px solid var(--fed-bad-edge);
+  flex: none;
+  transition: background-color 0.14s ease, opacity 0.14s ease;
+}
+
+.fedDangerBtn:hover:not(:disabled) {
+  background: var(--fed-bad-bg);
+  color: var(--fed-bad-ink);
+  opacity: 0.88;
+}
+
+.fedMachineList,
+.fedTransferList {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.fedMachineRow,
+.fedTransferRow {
+  background: var(--panel);
+  border: 1px solid var(--edge);
+  border-radius: 10px;
+  padding: 11px 13px;
+  display: flex;
+  gap: 10px;
+  min-width: 0;
+}
+
+.fedMachineRow {
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+}
+
+.fedMachineRow.active {
+  border-color: var(--accent);
+}
+
+.fedMachineMain {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 200px;
+}
+
+.fedMachineMeta {
+  overflow-wrap: anywhere;
+}
+
+.fedChannelRow {
+  gap: 6px;
+}
+
+.fedMachineActions {
+  gap: 8px;
+  flex: none;
+}
+
+.fedMachineActions button {
+  min-height: 38px;
+}
+
+.fedConfirmInline {
+  margin-top: 6px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--fed-bad-bg);
+  color: var(--fed-bad-ink);
+  border: 1px solid var(--fed-bad-edge);
+  gap: 8px;
+  font-size: 12px;
+}
+
+.fedEnrollBox,
+.fedUplinkBox {
+  background: var(--panel);
+  border: 1px solid var(--edge);
+  border-radius: 9px;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.fedUplinkBox {
+  flex-direction: row;
+  align-items: center;
+}
+
+.fedEnrollBox code,
+.fedSavedPath code {
+  background: var(--soft);
+  border: 1px solid var(--edge);
+  border-radius: 6px;
+  padding: 4px 8px;
+  overflow-wrap: anywhere;
+}
+
+.fedCmdCode {
+  word-break: break-all;
+}
+
+/* Dropzone & transfer confirmation */
+.fedDropzone {
+  position: relative;
+  border: 1.5px dashed var(--edge);
+  border-radius: 10px;
+  background: var(--panel);
+  padding: 18px 14px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 8px;
+  transition: border-color 0.14s ease, background-color 0.14s ease;
+}
+
+.fedDropzone.drag {
+  border-color: var(--accent);
+  background: var(--wash);
+}
+
+.fedDropInfo {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
+.fedFileInput {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  opacity: 0;
+  pointer-events: none;
+}
+
+.fedRelayConfirm {
+  background: var(--fed-warn-bg);
+  color: var(--fed-warn-ink);
+  border: 1px solid var(--fed-warn-edge);
+  border-radius: 10px;
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.fedRelayConfirm p {
+  font-size: 13px;
+  line-height: 1.55;
+}
+
+.fedTransferRow {
+  flex-direction: column;
+  gap: 6px;
+}
+
+.fedSavedPath {
+  gap: 6px;
+}
+
+/* Catalog sync */
+.fedSyncSection {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 6px;
+  border-top: 1px solid var(--edge);
+}
+
+.fedHint {
+  padding: 9px 12px;
+  border-radius: 8px;
+  font-size: 13px;
+}
+
+.fedHint.ok {
+  background: var(--fed-ok-bg);
+  color: var(--fed-ok-ink);
+  border: 1px solid var(--fed-ok-edge);
+}
+
+/* Traffic meter */
+.fedMeterWrap {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.fedMeterTrack {
+  width: 100%;
+  height: 12px;
+  border-radius: 999px;
+  background: var(--panel);
+  border: 1px solid var(--edge);
+  overflow: hidden;
+}
+
+.fedMeterFill {
+  height: 100%;
+  border-radius: 999px;
+  transition: width 0.2s ease, background-color 0.2s ease;
+}
+
+.fedMeterFill.ok {
+  background: var(--fed-ok-ink);
+}
+
+.fedMeterFill.warn {
+  background: var(--fed-warn-ink);
+}
+
+.fedMeterFill.bad {
+  background: var(--fed-bad-ink);
+}
+
+.fedTrafficGrid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.fedStatCard {
+  background: var(--panel);
+  border: 1px solid var(--edge);
+  border-radius: 10px;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.fedStatCard strong {
+  font-size: 16px;
+  line-height: 1.3;
+  overflow-wrap: anywhere;
+}
+
+.fedStatCard.ok {
+  background: var(--fed-ok-bg);
+  color: var(--fed-ok-ink);
+  border-color: var(--fed-ok-edge);
+}
+
+.fedStatCard.ok small {
+  color: var(--fed-ok-ink);
+}
+
+@media (max-width: 800px) {
+  .fedOfflineBanner {
+    padding: calc(10px + env(safe-area-inset-top)) 12px 10px 12px;
+  }
+
+  .fedOfflineTop {
+    padding-left: 42px;
+    min-height: 40px;
+  }
+}
+
+@media (max-width: 600px) {
+  .fedScopePill {
+    min-height: 38px;
+    max-width: 148px;
+    padding: 4px 10px;
+  }
+
+  .fedOfflineActions {
+    margin-left: -42px;
+    width: calc(100% + 42px);
+  }
+
+  .fedCard {
+    padding: 12px;
+  }
+
+  .fedModal .tabs {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 4px;
+    overflow: visible;
+  }
+
+  .fedModal .tabs button {
+    min-height: 40px;
+    justify-content: center;
+    text-align: center;
+    white-space: nowrap;
+    padding: 6px 4px;
+  }
+
+  .fedModal .seg button,
+  .fedOutboxPanel .seg button,
+  .fedModal button.border,
+  .fedModal .pick,
+  .fedOutboxPanel .pick {
+    min-height: 40px;
+  }
+
+  .fedModal .icon {
+    width: 40px;
+    height: 40px;
+    min-height: 40px;
+  }
+
+  .fedMeterWrap .line {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 4px;
+  }
+
+  .fedTrafficGrid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .fedMachineActions,
+  .fedActionBtn,
+  .fedBannerBtn {
+    width: 100%;
+  }
+
+  .fedMachineActions button,
+  .fedOfflineActions button,
+  .fedActionBtn,
+  .fedBannerBtn {
+    min-height: 42px;
+    flex: 1 1 auto;
+    justify-content: center;
+  }
+
+  .fedUplinkBox {
+    flex-direction: column;
+    align-items: stretch;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .fedPopItem,
+  .fedPopAction,
+  .fedPopManage,
+  .fedScopePill,
+  .fedBannerBtn,
+  .fedDangerBtn,
+  .fedDropzone,
+  .fedMeterFill {
+    transition: none;
+  }
+}
