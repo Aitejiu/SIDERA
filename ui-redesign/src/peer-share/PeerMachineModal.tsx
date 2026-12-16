@@ -23,16 +23,20 @@ import {
 } from '../federation/FederationContext';
 import {
   acceptJoinCode,
+  applyServerJobToTask,
   beginTransfer,
   canDisconnectCurrentLink,
   channelFromRoute,
+  currentApiPrefix,
   disconnectCurrentLink,
   failTransfer,
   finishTransfer,
+  getTransferTask,
+  isLegacyStreamUploadUnsupportedError,
+  isTransferCancelledError,
   mintJoinCode,
   requestRelayConfirm,
   requestSshJoin,
-  updateTransfer,
   uploadToMachineStream,
   type JoinCodeInfo
 } from './uploadClient';
@@ -252,7 +256,8 @@ export function PeerMachineModal({
   }, [traffic?.softSingleLimitBytes, traffic?.hardMonthlyLimitBytes]);
 
   const authMode = app?.remoteAccess?.status?.authMode ?? app?.remote?.authMode;
-  const showSsh = authMode !== 'paired_device';
+  const isLocalSelfScope = !fed?.isRemoteMachine && !fed?.activeMachineId;
+  const showSsh = authMode !== 'paired_device' && isLocalSelfScope;
   const mode: 'code' | 'ssh' = showSsh ? addMode : 'code';
 
   const displayLabel = (machine: FederationMachine): string =>
@@ -459,42 +464,24 @@ export function PeerMachineModal({
     }
   }
 
-  function settleAirdrop(taskId: string, data: any): void {
-    const job = data?.job ?? data;
-    const serverJobId = typeof job?.jobId === 'string' ? job.jobId : undefined;
-    const channel = channelFromRoute(job?.routeUsed ?? job?.route ?? data?.routeUsed);
-    const statusRaw = String(job?.status || '').toLowerCase();
-    if (
-      serverJobId &&
-      ['queued', 'pending', 'running', 'active', 'transferring', 'in_progress'].includes(statusRaw)
-    ) {
-      updateTransfer(taskId, {
-        serverJobId,
-        status: 'active',
-        ...(channel ? { channel } : {})
-      });
-      return;
-    }
-    finishTransfer(taskId, {
-      ...(channel ? { channel } : {}),
-      ...(serverJobId ? { serverJobId } : {})
-    });
-  }
-
   async function airdropFiles(machine: FederationMachine, files: readonly File[]): Promise<void> {
     if (!machine.online) {
       setError('这台机器当前离线，无法直接发送');
       return;
     }
     const label = displayLabel(machine);
+    const batchPrefix = currentApiPrefix();
     for (const file of files) {
       const taskId = 'airdrop:' + machine.machineId + ':' + Date.now() + ':' + Math.random().toString(36).slice(2, 8);
       beginTransfer({
         id: taskId,
         kind: 'airdrop',
+        direction: 'upload_to_machine',
         name: file.name,
+        sourceName: file.name,
         targetLabel: label,
         targetMachineId: machine.machineId,
+        scopePrefix: batchPrefix,
         total: file.size,
         channel: 'auto'
       });
@@ -507,6 +494,7 @@ export function PeerMachineModal({
           file,
           confirmRelay: allowRelay
         });
+        if (getTransferTask(taskId)?.status === 'cancelled') return;
         if (outcome.kind === 'confirm_relay') {
           if (allowRelay) {
             throw Object.assign(new Error(outcome.detail.message || '中转发送被拒绝'), {
@@ -540,16 +528,41 @@ export function PeerMachineModal({
       };
       const attempt = async (allowRelay: boolean, useLegacy: boolean): Promise<void> => {
         try {
+          if (getTransferTask(taskId)?.status === 'cancelled') return;
           if (!useLegacy) {
             try {
               const data = await uploadToMachineStream({
                 targetMachineId: machine.machineId,
                 file,
                 confirmRelay: allowRelay,
+                basePrefix: batchPrefix,
                 taskId
               });
-              settleAirdrop(taskId, data);
-              notice(`已发送 ${file.name} 到「${label}」`);
+              if (
+                isTransferCancelledError(data) ||
+                getTransferTask(taskId)?.status === 'cancelled'
+              ) {
+                return;
+              }
+              const job = data?.job ?? data;
+              if (job && typeof job === 'object') {
+                applyServerJobToTask(taskId, job);
+              } else {
+                finishTransfer(taskId);
+              }
+              const afterJob = getTransferTask(taskId);
+              if (
+                !afterJob ||
+                afterJob.status === 'error' ||
+                afterJob.status === 'cancelled'
+              ) {
+                return;
+              }
+              notice(
+                afterJob.status === 'active'
+                  ? `已开始发送 ${file.name} 到「${label}」`
+                  : `已发送 ${file.name} 到「${label}」`
+              );
               try {
                 await fed?.reloadStatus?.();
               } catch {
@@ -557,6 +570,12 @@ export function PeerMachineModal({
               }
               return;
             } catch (uploadErr: any) {
+              if (
+                isTransferCancelledError(uploadErr) ||
+                getTransferTask(taskId)?.status === 'cancelled'
+              ) {
+                return;
+              }
               if (uploadErr?.status === 409 && uploadErr?.code === 'relay_confirmation_required') {
                 if (!allowRelay) {
                   requestRelayConfirm(
@@ -574,7 +593,7 @@ export function PeerMachineModal({
                 }
                 throw uploadErr;
               }
-              if (uploadErr?.status === 404) {
+              if (isLegacyStreamUploadUnsupportedError(uploadErr)) {
                 await legacyAttempt(allowRelay);
                 return;
               }
@@ -583,6 +602,12 @@ export function PeerMachineModal({
           }
           await legacyAttempt(allowRelay);
         } catch (err: any) {
+          if (
+            isTransferCancelledError(err) ||
+            getTransferTask(taskId)?.status === 'cancelled'
+          ) {
+            return;
+          }
           failTransfer(taskId, err?.message || '发送文件失败');
           setError(err?.message || '发送文件失败');
         }

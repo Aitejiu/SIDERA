@@ -5,7 +5,7 @@ import {Rich} from './Stream'
 import { useEffect, useState } from 'react';
 import { GitBranch, Folder, FileCode, ArrowLeft, X, Maximize2, Minimize2, ChevronDown, AtSign, RefreshCw, ExternalLink, Download, Send } from 'lucide-react';
 import { useApp, useGet, api, apiUrl, run, base, by, matches, saved, SearchBox, Tabs, Icon, Pick, Clip, Empty } from './core';
-import { WorkspaceDirectoryUpload, WorkspacePreviewActions, WorkspaceShareModal, downloadWorkspaceEntry } from './peer-share/WorkspaceFileShare';
+import { WorkspaceDirectoryUpload, WorkspacePreviewActions, WorkspaceShareModal, downloadWorkspaceEntry, hasOnlineShareTargets } from './peer-share/WorkspaceFileShare';
 export function useTree(dir, k, deep, opened: string[] = [], tick = 0) {
   const [tree, T] = useState<any[]>([]);
   useEffect(() => {
@@ -58,7 +58,7 @@ export function Drawer({
   const [full,setFull]=useState(false)
   const [source,showSource]=useState(false)
   const [shareTarget,setShareTarget]=useState<{path:string;isFolder:boolean}|null>(null)
-  const hasOtherOnline=((federation?.machines||[]) as any[]).some((machine:any)=>!machine.isSelf&&machine.online)
+  const hasOtherOnline=hasOnlineShareTargets(federation)
   useEffect(()=>showSource(Boolean(line)),[file,line])
   useEffect(()=>{
     if(!full)return
@@ -131,7 +131,7 @@ export function Drawer({
 
  {tab === 0 && !file && <><div className="peerTreeTools"><SearchBox q={q} set={Q} hint="搜索工作区文件" /><WorkspaceDirectoryUpload chatId={k} targetSubdir={folders.length ? folders[folders.length - 1] : ''} onUploaded={() => { T(tick + 1); run(refresh); }} /></div><div className="scroll tree">{tree.filter(x => matches(q, x.path)).map(x => <button key={x.path} {...fileMenu(x.path,x.kind==='directory')} style={{
           paddingLeft: q ? 12 : 14 * x.path.split('/').length
-        }} onClick={() => x.kind === 'directory' ? D(folders.includes(x.path) ? folders.filter(v => v !== x.path) : [...folders, x.path]) : preview(x.path)}>{x.kind === 'directory' ? <Folder /> : <FileCode />}<span className="grow cut">{q ? x.path : x.name}</span><small>{x.sizeBytes != null ? x.sizeBytes + ' B' : ''}</small></button>)}</div></>}
+        }} onClick={() => x.kind === 'directory' ? D(folders.includes(x.path) ? folders.filter(v => v !== x.path && !v.startsWith(x.path + '/')) : [...folders, x.path]) : preview(x.path)}>{x.kind === 'directory' ? <Folder /> : <FileCode />}<span className="grow cut">{q ? x.path : x.name}</span><small>{x.sizeBytes != null ? x.sizeBytes + ' B' : ''}</small></button>)}</div></>}
  {tab === 0 && file && <><div className="line strip"><Icon i={ArrowLeft} label="返回文件树" doIt={() => open({
           tab: 0
         })} /><b className="grow cut" title={file}>{file}</b>{markdown&&<Tabs value={Number(source)} on={v=>showSource(Boolean(v))} items={['预览','源码']}/>} <Icon i={AtSign} label="引用文件" doIt={() => {

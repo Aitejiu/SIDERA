@@ -9,7 +9,7 @@ import { SearchBox,api, apiUrl, id, run, notice, by, active, base, matches, Icon
 import { Todo } from './Chat';
 import { useTree } from './Drawer';
 import { ComposerUploads, useComposerUploads, type PendingUpload } from './peer-share/ComposerUploads';
-import { beginTransfer, cancelTransfer, convertImageToVisionPng, failTransfer, finishTransfer, formatBytes, isRasterImageFile, uploadChatFile, type ChatUploadOutcome } from './peer-share/uploadClient';
+import { beginTransfer, cancelTransfer, convertImageToVisionPng, currentApiPrefix, failTransfer, finishTransfer, formatBytes, isRasterImageFile, isTransferCancelledError, scopedApi, uploadChatFile, type ChatUploadOutcome } from './peer-share/uploadClient';
 const ACTIVE_STATUSES = ['preparing', 'running', 'accepted', 'dispatching', 'waiting', 'waiting_approval'];
 const STALL_THRESHOLD_MS = 20_000;
 const PRESENCE_HEARTBEAT_MS = 8_000;
@@ -125,6 +125,30 @@ export function Composer({
   const prevChatIdRef = useRef<string | undefined>(k);
   const chatRef = useRef<string | undefined>(k);
   chatRef.current = k;
+  const uploadsRef = useRef(uploads);
+  uploadsRef.current = uploads;
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+  const createdChatRef = useRef<{ chatId: string; scopePrefix: string } | null>(null);
+  const scopePrefixNow = currentApiPrefix();
+  const prevScopePrefixRef = useRef(scopePrefixNow);
+  useEffect(() => {
+    if (prevScopePrefixRef.current !== scopePrefixNow) {
+      createdChatRef.current = null;
+      prevScopePrefixRef.current = scopePrefixNow;
+    }
+  }, [scopePrefixNow]);
+  useEffect(() => {
+    if (k) createdChatRef.current = null;
+  }, [k]);
+  const routeToken = k ?? 'new';
+  const routeTokenRef = useRef(routeToken);
+  routeTokenRef.current = routeToken;
   useEffect(() => {
     const switchedFromSaved = Boolean(prevChatIdRef.current && !k);
     prevChatIdRef.current = k;
@@ -442,69 +466,117 @@ export function Composer({
     });
   }
   async function send() {
-    if (busy || (!draft.trim() && !quotes.length && !card && !uploads.pending.length) || (shell && (attach.length || quotes.length || uploads.pending.length))) return;
+    const batchItems = [...uploadsRef.current.pending];
+    if (
+      busy ||
+      (!draft.trim() && !quotes.length && !card && batchItems.length === 0) ||
+      (shell && (attach.length || quotes.length || batchItems.length))
+    ) return;
     const text = draft.trim();
-    if (!card && !uploads.pending.length && ['/new', '/model', '/permission'].includes(text)) {
+    if (!card && batchItems.length === 0 && ['/new', '/model', '/permission'].includes(text)) {
       choose(text);
       return;
     }
+    const batchPrefix = currentApiPrefix();
+    const startRouteToken = routeTokenRef.current;
+    const submittedIds = batchItems.map((item) => item.id);
     wait(true);
     P('');
     let chat = c;
     try {
       if (!chat) {
-        chat = await api('chats', {
-          roleId: rid,
-          directory: dir || undefined,
-          topic: seed.tag?.main || undefined,
-          subtopic: seed.tag?.sub || undefined,
-          permissionMode: settings.permissionMode,
-          parentChatId: seed.parentChatId
-        });
-        if (settings.model || settings.thinking) await api('chats/' + chat.chatId + '/settings', {
-          ...settings,
-          expectedRevision: chat.revision
-        }, 'PUT');
+        const binding = createdChatRef.current;
+        if (
+          binding &&
+          binding.scopePrefix === batchPrefix &&
+          currentApiPrefix() === batchPrefix
+        ) {
+          chat = { chatId: binding.chatId };
+        } else {
+          chat = await scopedApi(
+            batchPrefix,
+            'chats',
+            {
+              roleId: rid,
+              directory: dir || undefined,
+              topic: seed.tag?.main || undefined,
+              subtopic: seed.tag?.sub || undefined,
+              permissionMode: settings.permissionMode,
+              parentChatId: seed.parentChatId
+            },
+            'POST'
+          );
+          createdChatRef.current = { chatId: chat.chatId, scopePrefix: batchPrefix };
+          if (settings.model || settings.thinking) {
+            await scopedApi(
+              batchPrefix,
+              'chats/' + chat.chatId + '/settings',
+              {
+                ...settings,
+                expectedRevision: chat.revision
+              },
+              'PUT'
+            );
+          }
+        }
       }
-      const url = 'chats/' + chat.chatId;
-      if (shell) await api(url + '/shell-commands', {
-        commandId: id(),
-        command: text.slice(1).trim()
-      }); else if (!card && !uploads.pending.length && text === '/compact') await api(url + '/compact', {
-        operationId: id()
-      }); else {
+      const chatId = chat.chatId;
+      const url = 'chats/' + chatId;
+      if (shell) {
+        await scopedApi(
+          batchPrefix,
+          url + '/shell-commands',
+          {
+            commandId: id(),
+            command: text.slice(1).trim()
+          },
+          'POST'
+        );
+      } else if (!card && batchItems.length === 0 && text === '/compact') {
+        await scopedApi(batchPrefix, url + '/compact', { operationId: id() }, 'POST');
+      } else {
         const uploaded: Array<{ item: PendingUpload; outcome: ChatUploadOutcome }> = [];
-        for (const pendingItem of uploads.pending) {
-          if (pendingItem.outcome) {
-            uploaded.push({ item: pendingItem, outcome: pendingItem.outcome });
+        for (const uploadId of submittedIds) {
+          const liveItem = uploadsRef.current.pending.find((item) => item.id === uploadId);
+          if (!liveItem) continue; // removed from UI while still queued
+          const reusable =
+            liveItem.outcome &&
+            liveItem.uploadedChatId === chatId &&
+            liveItem.uploadedScopePrefix === batchPrefix;
+          if (reusable && liveItem.outcome) {
+            uploaded.push({ item: liveItem, outcome: liveItem.outcome });
             continue;
           }
-          const taskId = 'upload:' + chat.chatId + ':' + pendingItem.id;
+          const taskId = 'upload:' + chatId + ':' + liveItem.id;
           beginTransfer({
             id: taskId,
             kind: 'upload',
-            name: pendingItem.file.name,
+            name: liveItem.file.name,
             targetLabel: dir ? '当前对话工作区' : '当前对话',
-            total: pendingItem.file.size,
-            channel: 'direct'
+            total: liveItem.file.size,
+            channel: 'direct',
+            scopePrefix: batchPrefix
           });
-          uploads.update(pendingItem.id, {
+          uploadsRef.current.update(liveItem.id, {
             status: 'uploading',
             progress: 0,
             loaded: 0,
-            total: pendingItem.file.size,
+            total: liveItem.file.size,
             bytesPerSecond: 0,
             error: undefined,
-            taskId
+            taskId,
+            uploadedChatId: undefined,
+            uploadedScopePrefix: undefined
           });
           let outcome: ChatUploadOutcome;
           try {
             outcome = await uploadChatFile({
-              chatId: chat.chatId,
-              file: pendingItem.file,
+              chatId,
+              file: liveItem.file,
               taskId,
+              basePrefix: batchPrefix,
               onProgress: (progress) => {
-                uploads.update(pendingItem.id, {
+                uploadsRef.current.update(liveItem.id, {
                   progress: progress.percent,
                   loaded: progress.loaded,
                   total: progress.total,
@@ -513,10 +585,14 @@ export function Composer({
               }
             });
           } catch (uploadErr: any) {
-            if (uploadErr?.code === 'aborted') {
-              uploads.update(pendingItem.id, { status: 'cancelled', error: '已取消', bytesPerSecond: 0 });
+            if (isTransferCancelledError(uploadErr)) {
+              uploadsRef.current.update(liveItem.id, {
+                status: 'cancelled',
+                error: '已取消',
+                bytesPerSecond: 0
+              });
             } else {
-              uploads.update(pendingItem.id, {
+              uploadsRef.current.update(liveItem.id, {
                 status: 'error',
                 error: uploadErr?.message || '上传失败',
                 bytesPerSecond: 0
@@ -526,21 +602,79 @@ export function Composer({
             throw uploadErr;
           }
           finishTransfer(taskId);
-          uploads.update(pendingItem.id, { status: 'done', progress: 100, outcome, bytesPerSecond: 0 });
-          uploaded.push({ item: { ...pendingItem, outcome }, outcome });
+          uploadsRef.current.update(liveItem.id, {
+            status: 'done',
+            progress: 100,
+            outcome,
+            bytesPerSecond: 0,
+            uploadedChatId: chatId,
+            uploadedScopePrefix: batchPrefix
+          });
+          uploaded.push({
+            item: { ...liveItem, outcome, uploadedChatId: chatId, uploadedScopePrefix: batchPrefix },
+            outcome
+          });
         }
 
-        const attachmentIds: string[] = [];
+        const livePending = uploadsRef.current.pending;
+        const currentUploaded = uploaded.filter((entry) =>
+          livePending.some((item) => item.id === entry.item.id)
+        );
+        const userRefs: Array<{ relativePath: string; lineStart?: number; lineEnd?: number }> = [];
+        for (const match of text.matchAll(/(?:^|\s)@([\w./-]+)(?::(\d+)(?:-(\d+))?)?/g)) {
+          const relativePath = match[1];
+          if (match[2]) {
+            const lineStart = Number(match[2]);
+            const lineEnd = match[3] ? Number(match[3]) : lineStart;
+            userRefs.push({ relativePath, lineStart, lineEnd });
+          } else {
+            userRefs.push({ relativePath });
+          }
+        }
+        for (const path of attach) {
+          const match = path.match(/^(.*):(\d+)$/);
+          if (match) {
+            const line = Number(match[2]);
+            userRefs.push({ relativePath: match[1], lineStart: line, lineEnd: line });
+          } else {
+            userRefs.push({ relativePath: path });
+          }
+        }
+        const attachmentEntries: Array<{
+          attachmentId: string;
+          filename: string;
+          hasDiskFallback: boolean;
+          legacyOnly: boolean;
+        }> = [];
+        const uploadProjectRefs: Array<{ relativePath: string }> = [];
         const uploadedRefs: string[] = [];
         const uploadedPathNotes: string[] = [];
-        for (const { item, outcome } of uploaded) {
+        let uploadRefBytes = 0;
+        for (const { item, outcome } of currentUploaded) {
           if (outcome.source === 'legacy') {
-            if (outcome.attachmentId) attachmentIds.push(outcome.attachmentId);
+            if (outcome.attachmentId) {
+              attachmentEntries.push({
+                attachmentId: outcome.attachmentId,
+                filename: outcome.filename,
+                hasDiskFallback: outcome.hasDiskFallback === true,
+                legacyOnly: outcome.legacyOnly !== false
+              });
+            }
             continue;
           }
           const upload = outcome.upload;
+          const hasDiskFallback = Boolean(upload?.savedPath);
           if (upload?.inWorkspace && upload.relativePath) {
             uploadedRefs.push(upload.relativePath);
+            const isSmallText =
+              upload.kind === 'text' &&
+              typeof upload.sizeBytes === 'number' &&
+              upload.sizeBytes > 0 &&
+              upload.sizeBytes <= 64 * 1024;
+            if (isSmallText && uploadRefBytes + upload.sizeBytes <= 192 * 1024) {
+              uploadProjectRefs.push({ relativePath: upload.relativePath });
+              uploadRefBytes += upload.sizeBytes;
+            }
           } else if (upload && upload.inWorkspace === false) {
             uploadedPathNotes.push(
               `[已上传文件: ${outcome.filename} (${formatBytes(outcome.sizeBytes)}, ${outcome.mimeType}) 路径: ${upload.savedPath}]`
@@ -550,62 +684,129 @@ export function Composer({
             try {
               const visionPng = await convertImageToVisionPng(item.file);
               if (visionPng) {
-                const staged = await api(url + '/attachments', visionPng);
-                if (staged?.attachmentId) attachmentIds.push(staged.attachmentId);
+                const staged = await scopedApi(
+                  batchPrefix,
+                  url + '/attachments',
+                  visionPng,
+                  'POST'
+                );
+                if (staged?.attachmentId) {
+                  attachmentEntries.push({
+                    attachmentId: staged.attachmentId,
+                    filename: outcome.filename,
+                    hasDiskFallback,
+                    legacyOnly: false
+                  });
+                }
               }
             } catch {
               /* Non-visual fallback: keep disk path delivery. */
             }
           }
         }
-
-        const refs = [...text.matchAll(/(?:^|\s)@([\w./-]+)(?::(\d+)(?:-(\d+))?)?/g)].map(m => ({
-          path: m[1],
-          startLine: m[2] ? Number(m[2]) : undefined,
-          endLine: m[3] ? Number(m[3]) : undefined
-        }));
-        for (const path of attach) {
-          const match = path.match(/^(.*):(\d+)$/);
-          refs.push({ path: match ? match[1] : path, startLine: match ? +match[2] : undefined, endLine: match ? +match[2] : undefined });
-        }
-        for (const relativePath of uploadedRefs) {
-          refs.push({ path: relativePath, startLine: undefined, endLine: undefined });
-        }
         const textParts = [
           text,
-          ...attach.map(s => '@' + s),
+          ...attach.map((s) => '@' + s),
           ...quotes,
-          ...uploadedRefs.map(relativePath => '@' + relativePath),
+          ...uploadedRefs.map((relativePath) => '@' + relativePath),
           ...uploadedPathNotes
         ].filter(Boolean);
-        const payload: any = {
+        const allRefs = [...userRefs, ...uploadProjectRefs];
+        let payload: any = {
           inputId: id(),
           kind: 'message',
           text: compose(card?.envelope, textParts.join('\n')),
-          attachmentIds: attachmentIds.length ? attachmentIds : undefined,
-          projectRefs: refs.length && (dir || uploadedRefs.length) ? refs : undefined
+          attachmentIds: attachmentEntries.length
+            ? attachmentEntries.map((entry) => entry.attachmentId)
+            : undefined,
+          projectRefs: allRefs.length ? allRefs : undefined
         };
-        try {
-          await api(url + '/inputs', payload);
-        } catch (inputErr: any) {
-          if (attachmentIds.length && [400, 409, 422].includes(inputErr?.status)) {
-            // Non-visual runtimes reject attachmentIds: retry once with disk path refs preserved.
-            await api(url + '/inputs', { ...payload, attachmentIds: undefined });
-          } else {
+        let strippedUploadRefs = false;
+        let strippedAttachments = false;
+        const visualAttachmentCodes = new Set([
+          'attachment_image_unsupported',
+          'attachment_unsupported',
+          'attachment_image_too_large',
+          'attachment_total_too_large',
+          'attachment_too_many'
+        ]);
+        let sent = false;
+        let lastInputError: any;
+        for (let attempt = 0; attempt < 3; attempt++) {
+          try {
+            await scopedApi(batchPrefix, url + '/inputs', payload, 'POST');
+            sent = true;
+            break;
+          } catch (inputErr: any) {
+            lastInputError = inputErr;
+            const code = inputErr?.code;
+            if (
+              !strippedUploadRefs &&
+              uploadProjectRefs.length > 0 &&
+              (code === 'prompt_too_large' ||
+                (typeof code === 'string' && code.startsWith('project_ref_')))
+            ) {
+              strippedUploadRefs = true;
+              payload = {
+                ...payload,
+                projectRefs: userRefs.length ? userRefs : undefined
+              };
+              continue;
+            }
+            if (
+              !strippedAttachments &&
+              attachmentEntries.length > 0 &&
+              visualAttachmentCodes.has(code)
+            ) {
+              if (attachmentEntries.every((entry) => entry.hasDiskFallback)) {
+                strippedAttachments = true;
+                payload = { ...payload, attachmentIds: undefined };
+                continue;
+              }
+              const message =
+                '当前角色/模型不支持直接读取图片附件，且旧版服务未启用工作区文件落盘，请切换支持视觉的模型或升级服务端。';
+              for (const entry of currentUploaded) {
+                if (entry.outcome.legacyOnly && entry.outcome.attachmentId) {
+                  uploadsRef.current.update(entry.item.id, {
+                    status: 'error',
+                    error: message,
+                    bytesPerSecond: 0
+                  });
+                }
+              }
+              throw Object.assign(new Error(message), {
+                status: inputErr?.status,
+                code
+              });
+            }
             throw inputErr;
           }
         }
+        if (!sent) throw lastInputError;
         if (card) stage(k);
         setQuotes([]);
       }
+      const canCommit =
+        mountedRef.current &&
+        routeTokenRef.current === startRouteToken &&
+        currentApiPrefix() === batchPrefix;
+      if (!canCommit) return;
       if (presenceActiveChat.current === k && text) sentDraftRef.current = true;
       write('');
-      uploads.clear();
+      uploadsRef.current.clearSubmitted(submittedIds);
       setAttach([]);
       if (!k) {
         await (refreshChats ?? refresh)();
-        go(url);
+        if (
+          mountedRef.current &&
+          routeTokenRef.current === startRouteToken &&
+          currentApiPrefix() === batchPrefix
+        ) {
+          createdChatRef.current = null;
+          go(url);
+        }
       } else {
+        createdChatRef.current = null;
         reload();
         jump();
         void (refreshChats ?? refresh)().catch(() => undefined);

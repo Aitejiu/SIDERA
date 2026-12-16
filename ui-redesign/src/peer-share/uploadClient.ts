@@ -1,8 +1,98 @@
 import { useSyncExternalStore } from 'react';
-import { api, apiUrl, id } from '../core';
+import { api, apiUrl, id, notice } from '../core';
 import { formatBytes } from '../federation/FederationContext';
 
 export { formatBytes };
+
+/** Normalize a captured API scope prefix (e.g. `/api/` or `/api/m/<id>/`). */
+function normalizePrefix(prefix: string | undefined): string {
+  const resolved = prefix || apiUrl('') || '/api/';
+  return resolved.endsWith('/') ? resolved : resolved + '/';
+}
+
+export function currentApiPrefix(): string {
+  return normalizePrefix(apiUrl(''));
+}
+
+export function prefixedUrl(prefix: string | undefined, path: string): string {
+  const clean = String(path).replace(/^\/+/, '').replace(/^api\/+/, '');
+  return normalizePrefix(prefix) + clean;
+}
+
+/** Host-local owner prefix (never proxied through `/api/m/:machineId/`). */
+function localOwnerPrefix(): string {
+  const current = normalizePrefix(apiUrl(''));
+  const marker = current.indexOf('/m/');
+  return marker >= 0 ? current.slice(0, marker + 1) : current;
+}
+
+export interface ScopedApiOptions {
+  readonly signal?: AbortSignal;
+}
+
+/**
+ * Fetch JSON against a captured machine-scope prefix. Never reads the global
+ * active machine scope after entry, so batches stay bound to their origin.
+ */
+export async function scopedApi<T = any>(
+  prefix: string | undefined,
+  path: string,
+  body?: any,
+  method?: string,
+  options?: ScopedApiOptions
+): Promise<T> {
+  const resolvedMethod = method ?? (body === undefined ? 'GET' : 'POST');
+  const isFile = typeof File !== 'undefined' && body instanceof File;
+  const headers: Record<string, string> = isFile
+    ? {
+        'Content-Type': 'application/octet-stream',
+        'X-Filename': encodeURIComponent(body.name),
+        'X-Client-Upload-Id': id()
+      }
+    : body !== undefined
+      ? { 'Content-Type': 'application/json' }
+      : {};
+  let response: Response;
+  try {
+    response = await fetch(prefixedUrl(prefix, path), {
+      method: resolvedMethod,
+      credentials: 'same-origin',
+      headers,
+      body: isFile ? body : body === undefined ? undefined : JSON.stringify(body),
+      ...(options?.signal ? { signal: options.signal } : {})
+    });
+  } catch (error: any) {
+    if (error?.name === 'AbortError') throw error;
+    throw Object.assign(Error(error?.message || '网络连接失败'), {
+      status: 0,
+      code: 'network_error'
+    });
+  }
+  let payload: any = null;
+  try {
+    payload = await response.json();
+  } catch {
+    payload = null;
+  }
+  if (!response.ok) {
+    const code = typeof payload?.error === 'string' ? payload.error : payload?.error?.code;
+    const message =
+      payload?.message ||
+      payload?.error?.message ||
+      (typeof payload?.error === 'string' ? payload.error : undefined) ||
+      response.statusText ||
+      '请求失败';
+    if (response.status === 401 && code === 'remote_auth_required') {
+      window.dispatchEvent(new CustomEvent('sidera:remote-auth-required'));
+    }
+    throw Object.assign(Error(message), {
+      status: response.status,
+      code,
+      detail: payload && typeof payload === 'object' ? payload : undefined
+    });
+  }
+  return (payload && typeof payload === 'object' && 'data' in payload ? payload.data : payload) as T;
+}
 
 /* -------------------------------------------------------------------------- */
 /* Join code (client fallback codec for single-line connection codes)          */
@@ -326,7 +416,9 @@ export async function requestSshJoin(input: {
   const sshHost = validateSshHost(input.sshHost);
   const remotePort = validateRemotePort(input.remotePort);
   try {
-    const data = await api(
+    // SSH one-click join is always initiated by the local owner host, never proxied.
+    const data = await scopedApi(
+      localOwnerPrefix(),
       'peer-transfer/join/ssh',
       {
         sshHost,
@@ -363,6 +455,11 @@ export interface TransferTask {
   readonly name: string;
   readonly targetLabel?: string;
   readonly targetMachineId?: string;
+  readonly direction?: 'send' | 'upload_to_machine';
+  readonly sourceName?: string;
+  readonly scopePrefix?: string;
+  readonly streamingStarted?: boolean;
+  readonly cancelling?: boolean;
   readonly loaded: number;
   readonly total: number;
   readonly percent: number;
@@ -377,6 +474,16 @@ export interface TransferTask {
   readonly updatedAt: number;
   readonly cancel?: () => void;
   readonly onConfirmRelay?: () => void;
+}
+
+export function isTransferCancelledError(err: any): boolean {
+  return Boolean(
+    err &&
+      (err.code === 'aborted' ||
+        err.code === 'transfer_cancelled' ||
+        err.name === 'TransferCancelledError' ||
+        err.name === 'AbortError')
+  );
 }
 
 let tasks: TransferTask[] = [];
@@ -422,12 +529,23 @@ export function beginTransfer(input: {
   readonly name: string;
   readonly targetLabel?: string;
   readonly targetMachineId?: string;
+  readonly direction?: 'send' | 'upload_to_machine';
+  readonly sourceName?: string;
+  readonly scopePrefix?: string;
+  readonly streamingStarted?: boolean;
   readonly total?: number;
   readonly channel?: TransferChannel;
   readonly serverJobId?: string;
 }): string {
   const taskId = input.id || id();
   const now = Date.now();
+  const direction =
+    input.direction ??
+    (input.kind === 'send'
+      ? 'send'
+      : input.kind === 'airdrop'
+        ? 'upload_to_machine'
+        : undefined);
   speedMeta.delete(taskId);
   const existing = tasks.find((t) => t.id === taskId);
   if (existing) {
@@ -440,6 +558,13 @@ export function beginTransfer(input: {
               name: input.name,
               targetLabel: input.targetLabel ?? t.targetLabel,
               targetMachineId: input.targetMachineId ?? t.targetMachineId,
+              direction: direction ?? t.direction,
+              sourceName: input.sourceName ?? t.sourceName,
+              scopePrefix: input.scopePrefix ?? t.scopePrefix,
+              streamingStarted:
+                input.streamingStarted === undefined
+                  ? t.streamingStarted
+                  : input.streamingStarted,
               total: input.total ?? t.total,
               channel: input.channel ?? t.channel,
               serverJobId: input.serverJobId ?? t.serverJobId,
@@ -447,6 +572,7 @@ export function beginTransfer(input: {
               percent: 0,
               bytesPerSecond: 0,
               status: 'active',
+              cancelling: false,
               error: undefined,
               message: undefined,
               relayConfirm: undefined,
@@ -465,6 +591,10 @@ export function beginTransfer(input: {
     name: input.name,
     targetLabel: input.targetLabel,
     targetMachineId: input.targetMachineId,
+    direction,
+    sourceName: input.sourceName,
+    scopePrefix: input.scopePrefix,
+    ...(input.streamingStarted === undefined ? {} : { streamingStarted: input.streamingStarted }),
     loaded: 0,
     total: input.total ?? 0,
     percent: 0,
@@ -494,6 +624,9 @@ export function progressTransfer(
 ): { percent: number; bytesPerSecond: number } | null {
   const task = tasks.find((t) => t.id === taskId);
   if (!task) return null;
+  if (task.status === 'done' || task.status === 'error' || task.status === 'cancelled') {
+    return null;
+  }
   const totalBytes = typeof total === 'number' && total > 0 ? total : task.total;
   const loadedBytes = Math.max(0, Number.isFinite(loaded) ? loaded : 0);
   let bps = bytesPerSecond;
@@ -523,7 +656,7 @@ export function progressTransfer(
             total: totalBytes,
             percent,
             bytesPerSecond: Math.max(0, bps || 0),
-            status: t.status === 'confirm_relay' ? t.status : 'active',
+            status: t.status === 'confirm_relay' ? 'confirm_relay' : 'active',
             updatedAt: now
           }
         : t
@@ -539,6 +672,7 @@ export function setTransferCancel(taskId: string, cancel?: () => void): void {
 export function finishTransfer(taskId: string, patch: Partial<TransferTask> = {}): void {
   const task = tasks.find((t) => t.id === taskId);
   if (!task) return;
+  if (task.status === 'cancelled' || task.status === 'error') return;
   const total = patch.total ?? task.total;
   const loaded = patch.loaded ?? (total > 0 ? total : task.loaded);
   publish(
@@ -564,13 +698,17 @@ export function finishTransfer(taskId: string, patch: Partial<TransferTask> = {}
 }
 
 export function failTransfer(taskId: string, message: string): void {
+  const task = tasks.find((t) => t.id === taskId);
+  if (!task) return;
+  if (task.status === 'cancelled' || task.status === 'done') return;
   updateTransfer(taskId, {
     status: 'error',
     error: message || '传输失败',
     bytesPerSecond: 0,
     cancel: undefined,
     onConfirmRelay: undefined,
-    relayConfirm: undefined
+    relayConfirm: undefined,
+    cancelling: false
   });
 }
 
@@ -579,18 +717,22 @@ export function requestRelayConfirm(
   detail: RelayConfirmInfo,
   onConfirm: () => void
 ): void {
+  const task = tasks.find((t) => t.id === taskId);
+  if (!task) return;
+  if (task.status === 'done' || task.status === 'error' || task.status === 'cancelled') return;
   updateTransfer(taskId, {
     status: 'confirm_relay',
     relayConfirm: detail,
     onConfirmRelay: onConfirm,
     cancel: undefined,
-    bytesPerSecond: 0
+    bytesPerSecond: 0,
+    cancelling: false
   });
 }
 
 export function confirmRelayTransfer(taskId: string): void {
   const task = tasks.find((t) => t.id === taskId);
-  if (!task || !task.onConfirmRelay) return;
+  if (!task || task.status !== 'confirm_relay' || !task.onConfirmRelay) return;
   const retry = task.onConfirmRelay;
   updateTransfer(taskId, {
     status: 'active',
@@ -611,11 +753,87 @@ export function dismissTransfer(taskId: string): void {
   publish(tasks.filter((t) => t.id !== taskId));
 }
 
+async function cancelServerJobTask(task: TransferTask): Promise<void> {
+  const jobId = task.serverJobId;
+  if (!jobId) return;
+  const currentBefore = tasks.find((t) => t.id === task.id);
+  if (
+    !currentBefore ||
+    currentBefore.status === 'done' ||
+    currentBefore.status === 'error' ||
+    currentBefore.status === 'cancelled'
+  ) {
+    return;
+  }
+  updateTransfer(task.id, { cancelling: true, message: '正在取消…' });
+  try {
+    const data = await cancelPeerJob(jobId, task.scopePrefix);
+    const current = tasks.find((t) => t.id === task.id);
+    if (!current) return;
+    const job = data?.job ?? data;
+    if (job && typeof job === 'object') {
+      applyServerJobToTask(task.id, job);
+      const after = tasks.find((t) => t.id === task.id);
+      if (after && after.status === 'active') {
+        updateTransfer(task.id, { cancelling: false, message: undefined });
+      } else {
+        updateTransfer(task.id, { cancelling: false });
+      }
+    } else {
+      updateTransfer(task.id, {
+        status: 'cancelled',
+        cancelling: false,
+        message: undefined,
+        error: undefined,
+        bytesPerSecond: 0
+      });
+    }
+  } catch (err: any) {
+    const current = tasks.find((t) => t.id === task.id);
+    if (
+      current &&
+      current.status !== 'done' &&
+      current.status !== 'error' &&
+      current.status !== 'cancelled'
+    ) {
+      updateTransfer(task.id, {
+        cancelling: false,
+        message: '取消失败，传输仍在进行'
+      });
+    }
+    notice(`取消传输失败：${err?.message || '请稍后重试'}`);
+  }
+}
+
 export function cancelTransfer(taskId: string): void {
   const task = tasks.find((t) => t.id === taskId);
   if (!task) return;
   if (task.status === 'done' || task.status === 'error' || task.status === 'cancelled') {
     dismissTransfer(taskId);
+    return;
+  }
+  if (task.kind === 'send') {
+    if (task.serverJobId) {
+      void cancelServerJobTask(task);
+      return;
+    }
+    // Pending send before jobId: abort the in-flight POST (AbortController).
+    const cancelFn = task.cancel;
+    updateTransfer(taskId, {
+      status: 'cancelled',
+      cancel: undefined,
+      onConfirmRelay: undefined,
+      relayConfirm: undefined,
+      cancelling: false,
+      bytesPerSecond: 0,
+      error: undefined,
+      message: undefined
+    });
+    try {
+      cancelFn?.();
+    } catch {
+      /* ignore abort errors */
+    }
     return;
   }
   const cancelFn = task.cancel;
@@ -624,8 +842,10 @@ export function cancelTransfer(taskId: string): void {
     cancel: undefined,
     onConfirmRelay: undefined,
     relayConfirm: undefined,
+    cancelling: false,
     bytesPerSecond: 0,
-    error: undefined
+    error: undefined,
+    message: undefined
   });
   try {
     cancelFn?.();
@@ -633,7 +853,7 @@ export function cancelTransfer(taskId: string): void {
     /* ignore abort errors */
   }
   if (task.serverJobId) {
-    void cancelPeerJob(task.serverJobId).catch(() => undefined);
+    void cancelPeerJob(task.serverJobId, task.scopePrefix).catch(() => undefined);
   }
 }
 
@@ -680,84 +900,64 @@ export function formatSpeed(bytesPerSecond?: number | null): string {
   return `${(value / (1024 * 1024)).toFixed(2)} MB/s`;
 }
 
-function firstNumber(...values: unknown[]): number | undefined {
-  for (const value of values) {
-    if (typeof value === 'number' && Number.isFinite(value)) return value;
-    if (typeof value === 'string' && value.trim() !== '' && Number.isFinite(Number(value))) return Number(value);
-  }
-  return undefined;
-}
-
-function firstString(...values: unknown[]): string | undefined {
-  for (const value of values) {
-    if (typeof value === 'string' && value.trim() !== '') return value;
-  }
-  return undefined;
-}
-
 function normalizeServerJobPatch(job: any): Partial<TransferTask> & { readonly serverJobId?: string } {
   if (!job || typeof job !== 'object') return {};
-  const jobId = firstString(job.jobId, job.id);
-  const loaded = firstNumber(
-    job.transferredBytes,
-    job.bytesTransferred,
-    job.loadedBytes,
-    job.loaded,
-    job.doneBytes
-  );
-  const total = firstNumber(job.totalBytes, job.sizeBytes, job.total, job.bytesTotal);
-  const rawPercent = firstNumber(job.percent, job.progressPercent, job.progress);
-  const percent =
-    rawPercent !== undefined
-      ? rawPercent <= 1 && rawPercent > 0 && total !== undefined && total > 0
-        ? rawPercent * 100
-        : rawPercent
-      : total !== undefined && total > 0 && loaded !== undefined
-        ? (loaded / total) * 100
-        : undefined;
-  const speed = firstNumber(job.bytesPerSecond, job.speedBytesPerSec, job.rateBytesPerSec, job.speed);
-  const filename = firstString(job.filename, job.fileName, job.name);
-  const targetLabel = firstString(
-    job.targetMachineLabel,
-    job.toMachineLabel,
-    job.targetLabel,
-    job.destinationLabel
-  );
-  const route = firstString(job.routeUsed, job.channel, job.route, job.endpointKind);
-  const channel = channelFromRoute(route);
-  const statusRaw = String(job.status ?? job.state ?? '').toLowerCase();
+  const jobId = typeof job.jobId === 'string' && job.jobId.trim() ? job.jobId : undefined;
+  const loaded =
+    typeof job.transferredBytes === 'number' && Number.isFinite(job.transferredBytes)
+      ? Math.max(0, job.transferredBytes)
+      : undefined;
+  const total =
+    typeof job.sizeBytes === 'number' && Number.isFinite(job.sizeBytes)
+      ? Math.max(0, job.sizeBytes)
+      : undefined;
+  const speed =
+    typeof job.bytesPerSecond === 'number' && Number.isFinite(job.bytesPerSecond)
+      ? Math.max(0, job.bytesPerSecond)
+      : undefined;
+  const filename = typeof job.filename === 'string' && job.filename.trim() ? job.filename : undefined;
+  const targetLabel =
+    typeof job.targetLabel === 'string' && job.targetLabel.trim() ? job.targetLabel : undefined;
+  const targetMachineId =
+    typeof job.targetMachineId === 'string' && job.targetMachineId.trim()
+      ? job.targetMachineId
+      : undefined;
+  const direction =
+    job.direction === 'send' || job.direction === 'upload_to_machine' ? job.direction : undefined;
+  const channel = channelFromRoute(typeof job.routeUsed === 'string' ? job.routeUsed : undefined);
+  const statusRaw = typeof job.status === 'string' ? job.status.toLowerCase() : '';
   let status: TransferStatus | undefined;
-  if (['completed', 'complete', 'done', 'succeeded', 'success', 'finished'].includes(statusRaw)) {
-    status = 'done';
-  } else if (['failed', 'error', 'errored'].includes(statusRaw)) {
-    status = 'error';
-  } else if (['cancelled', 'canceled', 'aborted'].includes(statusRaw)) {
-    status = 'cancelled';
-  } else if (
-    ['confirm_relay', 'relay_confirmation_required', 'awaiting_confirmation', 'pending_confirmation'].includes(
-      statusRaw
-    )
-  ) {
-    status = 'confirm_relay';
-  } else if (
-    ['queued', 'pending', 'running', 'active', 'transferring', 'in_progress', 'streaming', 'negotiating'].includes(
-      statusRaw
-    )
-  ) {
-    status = 'active';
-  }
-  const errorMessage = firstString(job.errorMessage, job.error, job.message);
+  if (statusRaw === 'completed') status = 'done';
+  else if (statusRaw === 'failed') status = 'error';
+  else if (statusRaw === 'cancelled') status = 'cancelled';
+  else if (statusRaw === 'preparing' || statusRaw === 'running') status = 'active';
+  const errorMessage =
+    status === 'error'
+      ? typeof job.error === 'string' && job.error.trim()
+        ? job.error
+        : typeof job.errorCode === 'string' && job.errorCode.trim()
+          ? job.errorCode
+          : '传输失败'
+      : undefined;
+  const percent =
+    status === 'done'
+      ? 100
+      : total !== undefined && total > 0 && loaded !== undefined
+        ? Math.max(0, Math.min(100, (loaded / total) * 100))
+        : undefined;
   return {
     ...(jobId ? { serverJobId: jobId } : {}),
+    ...(direction ? { direction } : {}),
     ...(filename ? { name: filename } : {}),
     ...(targetLabel ? { targetLabel } : {}),
+    ...(targetMachineId ? { targetMachineId } : {}),
     ...(loaded !== undefined ? { loaded } : {}),
     ...(total !== undefined ? { total } : {}),
-    ...(percent !== undefined ? { percent: Math.max(0, Math.min(100, percent)) } : {}),
-    ...(speed !== undefined ? { bytesPerSecond: Math.max(0, speed) } : {}),
+    ...(percent !== undefined ? { percent } : {}),
+    ...(speed !== undefined ? { bytesPerSecond: speed } : {}),
     ...(channel ? { channel } : {}),
     ...(status ? { status } : {}),
-    ...(status === 'error' && errorMessage ? { error: errorMessage } : {})
+    ...(errorMessage ? { error: errorMessage } : {})
   };
 }
 
@@ -765,30 +965,9 @@ export function applyServerJobToTask(taskId: string, job: any): TransferStatus |
   const patch = normalizeServerJobPatch(job);
   const jobId = patch.serverJobId;
   const current = tasks.find((t) => t.id === taskId);
-  if (!current) {
-    if (!jobId) return undefined;
-    const existingByJob = tasks.find((t) => t.serverJobId === jobId);
-    if (existingByJob) return applyServerJobToTask(existingByJob.id, job);
-    const now = Date.now();
-    const status = patch.status ?? 'active';
-    const task: TransferTask = {
-      id: 'job:' + jobId,
-      kind: 'send',
-      name: patch.name || jobId,
-      targetLabel: patch.targetLabel,
-      loaded: patch.loaded ?? 0,
-      total: patch.total ?? 0,
-      percent: patch.percent ?? (status === 'done' ? 100 : 0),
-      bytesPerSecond: patch.bytesPerSecond ?? 0,
-      status,
-      channel: patch.channel,
-      error: patch.error,
-      serverJobId: jobId,
-      createdAt: now,
-      updatedAt: now
-    };
-    publish([...tasks, task]);
-    return status;
+  if (!current) return undefined;
+  if (current.status === 'done' || current.status === 'error' || current.status === 'cancelled') {
+    return current.status;
   }
   const status = patch.status ?? current.status;
   const next: TransferTask = {
@@ -797,8 +976,17 @@ export function applyServerJobToTask(taskId: string, job: any): TransferStatus |
     ...(jobId ? { serverJobId: jobId } : {}),
     status,
     percent: status === 'done' ? 100 : (patch.percent ?? current.percent),
-    bytesPerSecond: status === 'done' || status === 'error' || status === 'cancelled' ? 0 : (patch.bytesPerSecond ?? current.bytesPerSecond),
-    ...(status === 'done' ? { error: undefined, cancel: undefined, onConfirmRelay: undefined, relayConfirm: undefined } : {}),
+    bytesPerSecond: status === 'active' ? (patch.bytesPerSecond ?? current.bytesPerSecond) : 0,
+    ...(status === 'active' ? { message: undefined, cancelling: false } : {}),
+    ...(status === 'done' || status === 'cancelled' || status === 'error'
+      ? {
+          cancel: undefined,
+          onConfirmRelay: undefined,
+          relayConfirm: undefined,
+          cancelling: false,
+          ...(status === 'done' || status === 'cancelled' ? { error: undefined } : {})
+        }
+      : {}),
     updatedAt: Date.now()
   };
   publish(tasks.map((t) => (t.id === taskId ? next : t)));
@@ -807,35 +995,30 @@ export function applyServerJobToTask(taskId: string, job: any): TransferStatus |
 
 export function applyServerJobUpdate(job: any): TransferStatus | undefined {
   if (!job || typeof job !== 'object') return undefined;
-  const jobId = firstString(job.jobId, job.id);
+  const jobId = typeof job.jobId === 'string' && job.jobId.trim() ? job.jobId : undefined;
   if (!jobId) return undefined;
   const existing = tasks.find((t) => t.serverJobId === jobId);
   if (existing) return applyServerJobToTask(existing.id, job);
-  const pendingSend = tasks.find(
-    (t) => t.kind === 'send' && !t.serverJobId && t.status === 'active'
+  // Each server event binds to a local pending send task only by exact
+  // (direction='send', targetMachineId, sourceName/filename) and only if unique.
+  if (job.direction !== 'send') return undefined;
+  const targetMachineId =
+    typeof job.targetMachineId === 'string' && job.targetMachineId.trim()
+      ? job.targetMachineId
+      : '';
+  const filename = typeof job.filename === 'string' && job.filename.trim() ? job.filename : '';
+  if (!targetMachineId || !filename) return undefined;
+  const candidates = tasks.filter(
+    (t) =>
+      t.kind === 'send' &&
+      t.direction === 'send' &&
+      !t.serverJobId &&
+      t.status === 'active' &&
+      t.targetMachineId === targetMachineId &&
+      (t.sourceName ?? t.name) === filename
   );
-  if (pendingSend) return applyServerJobToTask(pendingSend.id, job);
-  const patch = normalizeServerJobPatch(job);
-  const now = Date.now();
-  const status = patch.status ?? 'active';
-  const task: TransferTask = {
-    id: 'job:' + jobId,
-    kind: 'send',
-    name: patch.name || jobId,
-    targetLabel: patch.targetLabel,
-    loaded: patch.loaded ?? 0,
-    total: patch.total ?? 0,
-    percent: patch.percent ?? (status === 'done' ? 100 : 0),
-    bytesPerSecond: patch.bytesPerSecond ?? 0,
-    status,
-    channel: patch.channel,
-    error: patch.error,
-    serverJobId: jobId,
-    createdAt: now,
-    updatedAt: now
-  };
-  publish([...tasks, task]);
-  return status;
+  if (candidates.length !== 1) return undefined;
+  return applyServerJobToTask(candidates[0]!.id, job);
 }
 
 /* -------------------------------------------------------------------------- */
@@ -865,6 +1048,8 @@ export interface WorkspaceUploadResponse {
 
 export interface ChatUploadOutcome {
   readonly source: 'workspace' | 'legacy';
+  readonly legacyOnly?: boolean;
+  readonly hasDiskFallback?: boolean;
   readonly filename: string;
   readonly sizeBytes: number;
   readonly mimeType: string;
@@ -878,8 +1063,23 @@ export interface ChatUploadOptions {
   readonly targetSubdir?: string;
   readonly overwrite?: boolean;
   readonly legacyFallback?: boolean;
+  readonly basePrefix?: string;
   readonly taskId?: string;
   readonly onProgress?: (progress: UploadProgress) => void;
+}
+
+export function isLegacyStreamUploadUnsupportedError(err: any): boolean {
+  if (!err) return false;
+  if (err.status === 415 && err.code === 'json_required') return true;
+  if (
+    err.status === 404 &&
+    err.code !== 'chat_not_found' &&
+    err.code !== 'workspace_path_not_found' &&
+    err.code !== 'machine_not_found'
+  ) {
+    return true;
+  }
+  return false;
 }
 
 export function xhrStreamUpload(input: {
@@ -964,7 +1164,14 @@ export function xhrStreamUpload(input: {
       reject(Object.assign(new Error(message), { status, code, detail: payload }));
     };
     xhr.onerror = () => fail(Object.assign(new Error('网络连接中断，上传失败'), { status: 0, code: 'network_error' }));
-    xhr.onabort = () => fail(Object.assign(new Error('已取消上传'), { status: 0, code: 'aborted' }));
+    xhr.onabort = () =>
+      fail(
+        Object.assign(new Error('已取消上传'), {
+          status: 0,
+          code: 'aborted',
+          name: 'TransferCancelledError'
+        })
+      );
     xhr.ontimeout = () => fail(Object.assign(new Error('上传超时，请重试'), { status: 0, code: 'timeout' }));
     if (input.taskId) {
       setTransferCancel(input.taskId, () => {
@@ -987,10 +1194,11 @@ export function xhrStreamUpload(input: {
 
 export async function uploadChatFile(options: ChatUploadOptions): Promise<ChatUploadOutcome> {
   const { chatId, file } = options;
+  const prefix = normalizePrefix(options.basePrefix);
   const query: string[] = [];
   if (options.targetSubdir !== undefined) query.push('targetSubdir=' + encodeURIComponent(options.targetSubdir));
   if (options.overwrite) query.push('overwrite=1');
-  const baseUrl = apiUrl('chats/' + encodeURIComponent(chatId) + '/workspace-uploads');
+  const baseUrl = prefixedUrl(prefix, 'chats/' + encodeURIComponent(chatId) + '/workspace-uploads');
   const url = baseUrl + (query.length ? (baseUrl.includes('?') ? '&' : '?') + query.join('&') : '');
   try {
     const { data } = await xhrStreamUpload({
@@ -1003,22 +1211,65 @@ export async function uploadChatFile(options: ChatUploadOptions): Promise<ChatUp
     const upload = data as WorkspaceUploadResponse;
     return {
       source: 'workspace',
+      legacyOnly: false,
+      hasDiskFallback: true,
       filename: upload?.filename || file.name,
       sizeBytes: typeof upload?.sizeBytes === 'number' ? upload.sizeBytes : file.size,
       mimeType: upload?.mimeType || file.type || 'application/octet-stream',
       upload
     };
   } catch (err: any) {
-    if (err?.status === 404 && options.legacyFallback !== false) {
+    if (isLegacyStreamUploadUnsupportedError(err)) {
+      if (options.legacyFallback === false) {
+        throw Object.assign(new Error('当前服务端暂不支持工作区直传，请升级服务端后重试'), {
+          status: err.status,
+          code: err.code
+        });
+      }
+      const imageLike =
+        (file.type || '').toLowerCase().startsWith('image/') || isImageUploadFile(file);
+      if (!imageLike) {
+        throw Object.assign(
+          new Error(
+            '当前目标机器服务尚未升级流式上传接口，暂仅支持上传图片；请升级服务后再上传文档或大文件。'
+          ),
+          { status: err.status, code: err.code }
+        );
+      }
+      let legacyFile = file;
+      const type = (file.type || '').toLowerCase();
+      const isPng = type === 'image/png' || (type === '' && /\.png$/i.test(file.name));
+      if (!isPng) {
+        const converted = await convertImageToVisionPng(file);
+        if (!converted) {
+          throw Object.assign(
+            new Error(
+              '当前目标机器服务尚未升级流式上传接口，且该图片格式无法转换为 PNG；请升级服务后再上传。'
+            ),
+            { status: err.status, code: 'legacy_image_convert_failed' }
+          );
+        }
+        legacyFile = converted;
+      } else if (!/\.png$/i.test(file.name)) {
+        const stem = file.name.replace(/\.[^.]+$/, '') || 'image';
+        legacyFile = new File([file], `${stem}.png`, { type: 'image/png' });
+      }
       try {
-        const attachment = await api('chats/' + encodeURIComponent(chatId) + '/attachments', file);
+        const attachment = await scopedApi(
+          prefix,
+          'chats/' + encodeURIComponent(chatId) + '/attachments',
+          legacyFile,
+          'POST'
+        );
         const sizeBytes =
-          typeof attachment?.sizeBytes === 'number' ? attachment.sizeBytes : file.size;
+          typeof attachment?.sizeBytes === 'number' ? attachment.sizeBytes : legacyFile.size;
         const outcome: ChatUploadOutcome = {
           source: 'legacy',
-          filename: attachment?.filename || file.name,
+          legacyOnly: true,
+          hasDiskFallback: false,
+          filename: attachment?.filename || legacyFile.name,
           sizeBytes,
-          mimeType: attachment?.contentType || file.type || 'application/octet-stream',
+          mimeType: attachment?.contentType || legacyFile.type || 'image/png',
           attachmentId: attachment?.attachmentId
         };
         if (options.taskId) progressTransfer(options.taskId, sizeBytes, sizeBytes);
@@ -1035,12 +1286,6 @@ export async function uploadChatFile(options: ChatUploadOptions): Promise<ChatUp
           { status: legacyErr?.status, code: legacyErr?.code }
         );
       }
-    }
-    if (err?.status === 404) {
-      throw Object.assign(new Error('当前服务端暂不支持工作区直传，请升级服务端后重试'), {
-        status: 404,
-        code: 'workspace_upload_unsupported'
-      });
     }
     throw err;
   }
@@ -1147,9 +1392,24 @@ export interface PeerSendInput {
   readonly confirmRelay?: boolean;
 }
 
-export async function sendPeerTransfer(input: PeerSendInput): Promise<{ job?: any; raw?: any }> {
+export interface PeerSendOptions {
+  readonly basePrefix?: string;
+  readonly signal?: AbortSignal;
+}
+
+export async function sendPeerTransfer(
+  input: PeerSendInput,
+  options?: PeerSendOptions
+): Promise<{ job?: any; raw?: any }> {
+  const prefix = normalizePrefix(options?.basePrefix);
   try {
-    const data = await api('peer-transfer/send', input, 'POST');
+    const data = await scopedApi(
+      prefix,
+      'peer-transfer/send',
+      input,
+      'POST',
+      options?.signal ? { signal: options.signal } : undefined
+    );
     const job = data?.job ?? data;
     return { job, raw: data };
   } catch (err: any) {
@@ -1171,10 +1431,12 @@ export async function uploadToMachineStream(options: {
   readonly targetMachineId: string;
   readonly file: File;
   readonly confirmRelay?: boolean;
+  readonly basePrefix?: string;
   readonly taskId?: string;
   readonly onProgress?: (progress: UploadProgress) => void;
 }): Promise<any> {
-  const baseUrl = apiUrl('peer-transfer/upload-to-machine');
+  const prefix = normalizePrefix(options.basePrefix);
+  const baseUrl = prefixedUrl(prefix, 'peer-transfer/upload-to-machine');
   const separator = baseUrl.includes('?') ? '&' : '?';
   const url =
     baseUrl +
@@ -1207,17 +1469,27 @@ export async function uploadToMachineStream(options: {
   }
 }
 
-export async function cancelPeerJob(jobId: string): Promise<void> {
-  try {
-    await api('peer-transfer/jobs/' + encodeURIComponent(jobId) + '/cancel', {}, 'POST');
-  } catch (err: any) {
-    if (err?.status === 404) return;
-    throw err;
-  }
+export async function cancelPeerJob(jobId: string, basePrefix?: string): Promise<any> {
+  return await scopedApi(
+    normalizePrefix(basePrefix),
+    'peer-transfer/jobs/' + encodeURIComponent(jobId) + '/cancel',
+    {},
+    'POST'
+  );
 }
 
-export function transferEventsUrl(): string {
-  return apiUrl('peer-transfer/events');
+export async function fetchServerJobs(basePrefix?: string): Promise<any[]> {
+  const data = await scopedApi(
+    normalizePrefix(basePrefix),
+    'peer-transfer/jobs',
+    undefined,
+    'GET'
+  );
+  return Array.isArray(data?.jobs) ? data.jobs : Array.isArray(data) ? data : [];
+}
+
+export function transferEventsUrl(prefix?: string): string {
+  return prefixedUrl(prefix, 'peer-transfer/events');
 }
 
 export async function disconnectCurrentLink(): Promise<void> {
@@ -1228,10 +1500,16 @@ export function canDisconnectCurrentLink(status: unknown): boolean {
   return Boolean((status as any)?.uplink?.configured);
 }
 
+export function activeServerTransferPrefixes(tasksList: readonly TransferTask[]): string[] {
+  const prefixes = new Set<string>();
+  for (const task of tasksList) {
+    if (task.kind === 'send' && task.status === 'active' && task.streamingStarted !== false) {
+      prefixes.add(normalizePrefix(task.scopePrefix ?? apiUrl('')));
+    }
+  }
+  return [...prefixes].sort();
+}
+
 export function hasActiveServerTransfer(tasksList: readonly TransferTask[]): boolean {
-  return tasksList.some(
-    (task) =>
-      (task.kind === 'send' && (task.status === 'active' || task.status === 'confirm_relay')) ||
-      (Boolean(task.serverJobId) && task.status === 'active')
-  );
+  return activeServerTransferPrefixes(tasksList).length > 0;
 }

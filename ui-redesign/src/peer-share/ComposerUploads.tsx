@@ -29,6 +29,8 @@ export interface PendingUpload {
   readonly error?: string;
   readonly taskId?: string;
   readonly outcome?: ChatUploadOutcome;
+  readonly uploadedChatId?: string;
+  readonly uploadedScopePrefix?: string;
 }
 
 export interface ComposerUploadsController {
@@ -37,6 +39,7 @@ export interface ComposerUploadsController {
   readonly addFiles: (files: FileList | readonly File[] | null | undefined) => void;
   readonly remove: (uploadId: string) => void;
   readonly clear: () => void;
+  readonly clearSubmitted: (uploadIds: readonly string[]) => void;
   readonly update: (uploadId: string, patch: Partial<PendingUpload>) => void;
   readonly openImagePicker: () => void;
   readonly openDocumentPicker: () => void;
@@ -60,6 +63,8 @@ function hasFilePayload(event: ReactDragEvent<HTMLElement>): boolean {
 
 export function useComposerUploads(): ComposerUploadsController {
   const [pending, setPending] = useState<PendingUpload[]>([]);
+  const pendingRef = useRef<PendingUpload[]>(pending);
+  pendingRef.current = pending;
   const [dragging, setDragging] = useState(false);
   const previewUrls = useRef(new Map<string, string>());
   const dragDepth = useRef(0);
@@ -132,6 +137,21 @@ export function useComposerUploads(): ComposerUploadsController {
     setPending([]);
   }, [revokeUrl]);
 
+  const clearSubmitted = useCallback(
+    (uploadIds: readonly string[]) => {
+      const submitted = new Set(uploadIds);
+      if (submitted.size === 0) return;
+      for (const item of pendingRef.current) {
+        if (submitted.has(item.id)) {
+          revokeUrl(item.id);
+          pendingRef.current = pendingRef.current.filter((entry) => entry.id !== item.id);
+        }
+      }
+      setPending((previous) => previous.filter((item) => !submitted.has(item.id)));
+    },
+    [revokeUrl]
+  );
+
   const update = useCallback((uploadId: string, patch: Partial<PendingUpload>) => {
     setPending((previous) =>
       previous.map((item) => (item.id === uploadId ? { ...item, ...patch, id: uploadId, file: item.file } : item))
@@ -200,6 +220,7 @@ export function useComposerUploads(): ComposerUploadsController {
     addFiles,
     remove,
     clear,
+    clearSubmitted,
     update,
     openImagePicker,
     openDocumentPicker,
@@ -250,9 +271,9 @@ export function ComposerUploads({
         aria-label="拍照或选择图片"
         onChange={(event) => {
           const input = event.currentTarget;
-          const files = input.files;
+          const picked = Array.from(input.files ?? []);
           input.value = '';
-          addFiles(files);
+          if (picked.length > 0) addFiles(picked);
         }}
       />
       <input
@@ -263,9 +284,9 @@ export function ComposerUploads({
         aria-label="选择文档或大文件"
         onChange={(event) => {
           const input = event.currentTarget;
-          const files = input.files;
+          const picked = Array.from(input.files ?? []);
           input.value = '';
-          addFiles(files);
+          if (picked.length > 0) addFiles(picked);
         }}
       />
       {dragging && (

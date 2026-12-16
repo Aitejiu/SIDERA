@@ -22,20 +22,28 @@ vi.mock('../Stream', () => ({
   Rich: () => null
 }));
 
-import { ctx } from '../core';
+import { ctx, setActiveMachineScope } from '../core';
 import { ContextHost } from '../ContextMenu';
 import { Composer } from '../Composer';
 import { Drawer } from '../Drawer';
 import { PeerMachineModal, PeerRailButton } from './PeerMachineModal';
 import { TransferDock } from './TransferDock';
+import { WorkspaceShareModal } from './WorkspaceFileShare';
 import {
+  applyServerJobUpdate,
   beginTransfer,
+  cancelTransfer,
   clearTransfers,
+  confirmRelayTransfer,
   decodeJoinCode,
   encodeJoinCode,
+  fetchServerJobs,
   getTransferSnapshot,
+  getTransferTask,
   progressTransfer,
-  setTransferCancel
+  requestRelayConfirm,
+  setTransferCancel,
+  updateTransfer
 } from './uploadClient';
 import type { FederationController, FederationMachine, FederationStatus } from '../federation/FederationContext';
 
@@ -117,8 +125,43 @@ function selectFiles(input: any, files: File[]) {
   });
 }
 
+/** Simulates Chromium's live FileList that becomes empty when input.value = ''. */
+function selectFilesWithLiveList(input: any, files: File[]) {
+  expect(input).not.toBeNull();
+  let valueState = '';
+  let liveFiles: File[] = files;
+  Object.defineProperty(input, 'value', {
+    configurable: true,
+    get: () => valueState,
+    set: (next: string) => {
+      valueState = next;
+      if (next === '') liveFiles = [];
+    }
+  });
+  Object.defineProperty(input, 'files', {
+    configurable: true,
+    get: () => liveFiles
+  });
+  act(() => {
+    flushSync(() => {
+      input.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+  });
+}
+
 function makeFile(name: string, type = '', bytes = 16) {
   return new File([new Uint8Array(bytes)], name, { type });
+}
+
+function stubImageDecode() {
+  vi.stubGlobal(
+    'createImageBitmap',
+    vi.fn(async () => ({ width: 40, height: 20, close: vi.fn() }))
+  );
+  (HTMLCanvasElement.prototype as any).getContext = vi.fn(() => ({ drawImage: vi.fn() }));
+  (HTMLCanvasElement.prototype as any).toBlob = vi.fn(function (callback: any) {
+    callback(new Blob([new Uint8Array(16)], { type: 'image/png' }));
+  });
 }
 
 class FakeXHR {
@@ -513,9 +556,32 @@ function contrastRatio(hexA: string, hexB: string): number {
   return (bright + 0.05) / (dark + 0.05);
 }
 
+/** Equivalent validation to @sidera/chat normalizeProjectRefs (DTO shape). */
+function assertRealProjectRefs(refs: any): void {
+  expect(Array.isArray(refs)).toBe(true);
+  expect(refs.length).toBeLessThanOrEqual(20);
+  for (const ref of refs) {
+    expect(ref && typeof ref === 'object' && !Array.isArray(ref)).toBe(true);
+    const keys = Object.keys(ref);
+    expect(keys.every((key) => ['relativePath', 'lineStart', 'lineEnd'].includes(key))).toBe(true);
+    expect(typeof ref.relativePath).toBe('string');
+    expect(ref.relativePath.length).toBeGreaterThan(0);
+    expect(ref.relativePath.includes('\\')).toBe(false);
+    expect(ref.relativePath.startsWith('/')).toBe(false);
+    const hasStart = ref.lineStart !== undefined;
+    const hasEnd = ref.lineEnd !== undefined;
+    expect(hasStart).toBe(hasEnd);
+    if (hasStart) {
+      expect(Number.isInteger(ref.lineStart) && ref.lineStart >= 1).toBe(true);
+      expect(Number.isInteger(ref.lineEnd) && ref.lineEnd >= ref.lineStart).toBe(true);
+    }
+  }
+}
+
 beforeEach(() => {
   localStorage.clear();
   sessionStorage.clear();
+  setActiveMachineScope(null);
   if (typeof Element !== 'undefined' && typeof (Element.prototype as any).scrollIntoView !== 'function') {
     (Element.prototype as any).scrollIntoView = vi.fn();
   }
@@ -559,9 +625,11 @@ afterEach(() => {
     flushSync(() => root.render(null));
   });
   container.remove();
+  setActiveMachineScope(null);
   clearTransfers();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
+  vi.useRealTimers();
   document.body.querySelectorAll('.modal,.shade,.popup,.desktopMenu').forEach((el) => el.remove());
   if (originalCreateObjectURL === undefined) delete (URL as any).createObjectURL;
   else (URL as any).createObjectURL = originalCreateObjectURL;
@@ -666,7 +734,17 @@ describe('Composer mobile/full-format uploads', () => {
     expect(dateSpy).toHaveBeenCalled();
   });
 
-  it('streams workspace uploads with progress and appends @relativePath refs to text + projectRefs', async () => {
+  it('streams workspace uploads and aligns projectRefs with the real @sidera/chat DTO (small text only; @refs for all)', async () => {
+    FakeXHR.responder = (xhr) => {
+      const filename = decodeURIComponent(xhr.headers['X-Filename'] || 'file');
+      if (filename === 'photo.png') {
+        xhr.respond(201, { data: uploadResponseFor(filename, { kind: 'image', mimeType: 'image/png', sizeBytes: 30 }) });
+      } else if (filename === 'report.pdf') {
+        xhr.respond(201, { data: uploadResponseFor(filename, { kind: 'document', mimeType: 'application/pdf', sizeBytes: 50 }) });
+      } else {
+        xhr.respond(201, { data: uploadResponseFor(filename, { kind: 'text', mimeType: 'text/plain', sizeBytes: 40 }) });
+      }
+    };
     const calls = stubFetch((url, method) => {
       if (url === '/api/chats/c1/inputs' && method === 'POST') {
         return jsonResponse({ ok: true, data: { inputId: 'in-1', status: 'queued' } }, 202);
@@ -674,29 +752,39 @@ describe('Composer mobile/full-format uploads', () => {
       return undefined;
     });
     const { write, reload, jump } = renderComposer(makeComposerApp(), {
-      draft: '请查看附件',
+      draft: '请查看 @src/a.ts 和 @src/b.ts:3-5',
       dir: '/repo/project'
     });
     selectFiles(container.querySelector('input[aria-label="拍照或选择图片"]'), [
       makeFile('photo.png', 'image/png', 30)
     ]);
     selectFiles(container.querySelector('input[aria-label="选择文档或大文件"]'), [
-      makeFile('report.pdf', 'application/pdf', 50)
+      makeFile('report.pdf', 'application/pdf', 50),
+      makeFile('notes.txt', 'text/plain', 40)
     ]);
     click(container.querySelector('button[aria-label="发送"]'));
-    await flush(40);
-    expect(FakeXHR.instances).toHaveLength(2);
+    await flush(60);
+    expect(FakeXHR.instances).toHaveLength(3);
     expect(FakeXHR.instances[0].headers['X-Filename']).toBe('photo.png');
     expect(FakeXHR.instances[1].headers['X-Filename']).toBe('report.pdf');
+    expect(FakeXHR.instances[2].headers['X-Filename']).toBe('notes.txt');
     const inputs = calls.filter((call) => call.url === '/api/chats/c1/inputs' && call.method === 'POST');
     expect(inputs).toHaveLength(1);
     const body = inputs[0].body;
-    expect(body.text).toContain('请查看附件');
+    expect(body.text).toContain('请查看 @src/a.ts 和 @src/b.ts:3-5');
     expect(body.text).toContain('@.sidera-uploads/2026-12-16/photo.png');
     expect(body.text).toContain('@.sidera-uploads/2026-12-16/report.pdf');
-    expect(body.projectRefs.map((ref: any) => ref.path)).toEqual(
-      expect.arrayContaining(['.sidera-uploads/2026-12-16/photo.png', '.sidera-uploads/2026-12-16/report.pdf'])
+    expect(body.text).toContain('@.sidera-uploads/2026-12-16/notes.txt');
+    assertRealProjectRefs(body.projectRefs);
+    expect(body.projectRefs).toEqual(
+      expect.arrayContaining([
+        { relativePath: 'src/a.ts' },
+        { relativePath: 'src/b.ts', lineStart: 3, lineEnd: 5 },
+        { relativePath: '.sidera-uploads/2026-12-16/notes.txt' }
+      ])
     );
+    expect(body.projectRefs).toHaveLength(3);
+    expect(body.projectRefs.some((ref: any) => /\.(png|pdf)$/i.test(ref.relativePath))).toBe(false);
     expect(body.attachmentIds).toBeUndefined();
     expect(container.querySelectorAll('.peerUploadCard')).toHaveLength(0);
     expect(write).toHaveBeenCalledWith('');
@@ -750,7 +838,7 @@ describe('Composer mobile/full-format uploads', () => {
         return jsonResponse(
           {
             ok: true,
-            data: { attachmentId: 'att-legacy', filename: 'photo.jpg', contentType: 'image/jpeg', sizeBytes: 16 }
+            data: { attachmentId: 'att-legacy', filename: 'photo.png', contentType: 'image/png', sizeBytes: 16 }
           },
           201
         );
@@ -762,7 +850,7 @@ describe('Composer mobile/full-format uploads', () => {
     });
     const { write } = renderComposer(makeComposerApp(), { draft: '看图' });
     selectFiles(container.querySelector('input[aria-label="拍照或选择图片"]'), [
-      makeFile('photo.jpg', 'image/jpeg', 16)
+      makeFile('photo.png', 'image/png', 16)
     ]);
     click(container.querySelector('button[aria-label="发送"]'));
     await flush(40);
@@ -805,8 +893,8 @@ describe('Composer mobile/full-format uploads', () => {
         inputAttempts += 1;
         if (inputAttempts === 1) {
           return jsonResponse(
-            { error: 'runtime_incompatible', message: '当前智能体使用非视觉模型，不支持图片附件' },
-            422
+            { error: 'attachment_image_unsupported', message: '当前智能体使用非视觉模型，不支持图片附件' },
+            400
           );
         }
         return jsonResponse({ ok: true, data: { inputId: 'in-retry', status: 'queued' } }, 202);
@@ -823,6 +911,7 @@ describe('Composer mobile/full-format uploads', () => {
     const inputs = calls.filter((call) => call.url === '/api/chats/c1/inputs' && call.method === 'POST');
     expect(inputs).toHaveLength(2);
     expect(inputs[0].body.attachmentIds).toEqual(['att-vision']);
+    expect(inputs[0].body.inputId).toBe(inputs[1].body.inputId);
     expect('attachmentIds' in inputs[1].body).toBe(false);
     expect(inputs[1].body.text).toContain('@.sidera-uploads/2026-12-16/photo.png');
     expect(calls.some((call) => call.url === '/api/chats/c1/attachments' && call.method === 'POST')).toBe(true);
@@ -1440,23 +1529,35 @@ describe('TransferDock', () => {
     expect(fetchMock).not.toHaveBeenCalled();
 
     act(() => {
-      beginTransfer({ kind: 'send', name: 'report.pdf', targetLabel: '书房电脑', channel: 'auto' });
+      beginTransfer({
+        kind: 'send',
+        name: 'report.pdf',
+        sourceName: 'report.pdf',
+        direction: 'send',
+        targetMachineId: 'mch_remote',
+        targetLabel: '书房电脑',
+        scopePrefix: '/api/',
+        channel: 'auto'
+      });
     });
     expect(MockEventSource.instances).toHaveLength(1);
     expect(MockEventSource.instances[0].url).toBe('/api/peer-transfer/events');
     act(() => {
       MockEventSource.instances[0].emit('job.updated', {
-        type: 'job.updated',
-        job: {
-          jobId: 'job-sse-1',
-          filename: 'report.pdf',
-          targetLabel: '书房电脑',
-          status: 'running',
-          transferredBytes: 60,
-          totalBytes: 100,
-          bytesPerSecond: 1024 * 1024,
-          routeUsed: 'lan_p2p'
-        }
+        jobId: 'job-sse-1',
+        direction: 'send',
+        targetMachineId: 'mch_remote',
+        targetLabel: '书房电脑',
+        filename: 'report.pdf',
+        status: 'running',
+        sizeBytes: 100,
+        transferredBytes: 60,
+        bytesPerSecond: 1024 * 1024,
+        routeUsed: 'lan_p2p',
+        error: null,
+        errorCode: null,
+        savedPath: null,
+        kind: 'file'
       });
     });
     await flush(2);
@@ -1472,27 +1573,1035 @@ describe('TransferDock', () => {
       document.dispatchEvent(new Event('visibilitychange'));
     });
     expect(MockEventSource.instances[0].closed).toBe(true);
+    expect(fetchMock).not.toHaveBeenCalled();
+    fetchMock.mockImplementation(async (input: any, init?: any) => {
+      if (String(input) === '/api/peer-transfer/jobs' && (init?.method ?? 'GET') === 'GET') {
+        return jsonResponse({ ok: true, data: { jobs: [] } });
+      }
+      return jsonResponse({ ok: true, data: {} });
+    });
     visibilityValue = 'visible';
     act(() => {
       document.dispatchEvent(new Event('visibilitychange'));
     });
+    await flush(2);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock.mock.calls[0]?.[0]).toBe('/api/peer-transfer/jobs');
     expect(MockEventSource.instances).toHaveLength(2);
     expect(MockEventSource.instances[1].url).toBe('/api/peer-transfer/events');
     act(() => {
       MockEventSource.instances[1].emit('job.updated', {
-        type: 'job.updated',
-        job: {
-          jobId: 'job-sse-1',
-          status: 'completed',
-          transferredBytes: 100,
-          totalBytes: 100,
-          routeUsed: 'lan_p2p'
-        }
+        jobId: 'job-sse-1',
+        direction: 'send',
+        targetMachineId: 'mch_remote',
+        targetLabel: '书房电脑',
+        filename: 'report.pdf',
+        status: 'completed',
+        sizeBytes: 100,
+        transferredBytes: 100,
+        bytesPerSecond: 0,
+        routeUsed: 'lan_p2p',
+        error: null,
+        errorCode: null,
+        savedPath: null,
+        kind: 'file'
       });
     });
     await flush(2);
     expect(container.querySelector('.transferDock')?.textContent).toContain('已完成');
     expect(MockEventSource.instances[1].closed).toBe(true);
+  });
+});
+
+describe('I2 R2 regression — picker, contracts, scope & batches', () => {
+  it('snapshots live FileList before clearing input value for image/document/mixed and re-selected files', async () => {
+    const calls = stubFetch((url, method) => {
+      if (url === '/api/chats/c1/inputs' && method === 'POST') {
+        return jsonResponse({ ok: true, data: { inputId: 'in-live', status: 'queued' } }, 202);
+      }
+      return undefined;
+    });
+    const { write } = renderComposer(makeComposerApp(), { draft: '', dir: '/repo/project' });
+    const imageInput = container.querySelector<HTMLInputElement>('input[aria-label="拍照或选择图片"]')!;
+    const docInput = container.querySelector<HTMLInputElement>('input[aria-label="选择文档或大文件"]')!;
+    const jpg = makeFile('live.jpg', 'image/jpeg', 18);
+    selectFilesWithLiveList(imageInput, [jpg]);
+    expect(container.querySelectorAll('.peerUploadCard')).toHaveLength(1);
+    click(container.querySelector('button[aria-label="移除 live.jpg"]'));
+    expect(container.querySelectorAll('.peerUploadCard')).toHaveLength(0);
+    selectFilesWithLiveList(imageInput, [jpg, makeFile('live2.jpg', 'image/jpeg', 20)]);
+    expect(container.querySelectorAll('.peerUploadCard')).toHaveLength(2);
+    selectFilesWithLiveList(docInput, [
+      makeFile('mix.pdf', 'application/pdf', 22),
+      makeFile('notes.md', 'text/markdown', 24)
+    ]);
+    expect(container.querySelectorAll('.peerUploadCard')).toHaveLength(4);
+    expect(container.querySelector<HTMLButtonElement>('button[aria-label="发送"]')!.disabled).toBe(false);
+    click(container.querySelector('button[aria-label="发送"]'));
+    await flush(60);
+    expect(FakeXHR.instances).toHaveLength(4);
+    expect(calls.filter((call) => call.url === '/api/chats/c1/inputs' && call.method === 'POST')).toHaveLength(1);
+    expect(write).toHaveBeenCalledWith('');
+    expect(container.querySelectorAll('.peerUploadCard')).toHaveLength(0);
+  });
+
+  it('keeps binary/PDF and >64KiB text out of projectRefs while keeping @relativePath refs, and caps small text snapshots at 192KiB', async () => {
+    const kinds: Record<string, string> = {
+      'big.txt': 'text',
+      'bin.pdf': 'document',
+      'a.txt': 'text',
+      'b.txt': 'text',
+      'c.txt': 'text',
+      'd.txt': 'text'
+    };
+    const sizes: Record<string, number> = {
+      'big.txt': 64 * 1024 + 1,
+      'bin.pdf': 50,
+      'a.txt': 60 * 1024,
+      'b.txt': 60 * 1024,
+      'c.txt': 60 * 1024,
+      'd.txt': 60 * 1024
+    };
+    FakeXHR.responder = (xhr) => {
+      const filename = decodeURIComponent(xhr.headers['X-Filename'] || 'file');
+      xhr.respond(201, {
+        data: uploadResponseFor(filename, {
+          kind: kinds[filename] || 'document',
+          sizeBytes: sizes[filename] || 16,
+          mimeType: filename.endsWith('.pdf') ? 'application/pdf' : 'text/plain'
+        })
+      });
+    };
+    const calls = stubFetch((url, method) => {
+      if (url === '/api/chats/c1/inputs' && method === 'POST') {
+        return jsonResponse({ ok: true, data: { inputId: 'in-budget', status: 'queued' } }, 202);
+      }
+      return undefined;
+    });
+    const { write } = renderComposer(makeComposerApp(), { draft: '', dir: '/repo/project' });
+    selectFiles(container.querySelector('input[aria-label="选择文档或大文件"]'), [
+      makeFile('big.txt', 'text/plain', 16),
+      makeFile('bin.pdf', 'application/pdf', 16),
+      makeFile('a.txt', 'text/plain', 16),
+      makeFile('b.txt', 'text/plain', 16),
+      makeFile('c.txt', 'text/plain', 16),
+      makeFile('d.txt', 'text/plain', 16)
+    ]);
+    click(container.querySelector('button[aria-label="发送"]'));
+    await flush(120);
+    expect(FakeXHR.instances).toHaveLength(6);
+    const inputs = calls.filter((call) => call.url === '/api/chats/c1/inputs' && call.method === 'POST');
+    expect(inputs).toHaveLength(1);
+    const body = inputs[0].body;
+    for (const filename of ['big.txt', 'bin.pdf', 'a.txt', 'b.txt', 'c.txt', 'd.txt']) {
+      expect(body.text).toContain(`@.sidera-uploads/2026-12-16/${filename}`);
+    }
+    assertRealProjectRefs(body.projectRefs);
+    expect(body.projectRefs.map((ref: any) => ref.relativePath)).toEqual([
+      '.sidera-uploads/2026-12-16/a.txt',
+      '.sidera-uploads/2026-12-16/b.txt',
+      '.sidera-uploads/2026-12-16/c.txt'
+    ]);
+    expect(write).toHaveBeenCalledWith('');
+  });
+
+  it('strips only auto upload projectRefs and reuses the same inputId when project_ref budget is rejected', async () => {
+    FakeXHR.responder = (xhr) => {
+      const filename = decodeURIComponent(xhr.headers['X-Filename'] || 'notes.txt');
+      xhr.respond(201, {
+        data: uploadResponseFor(filename, { kind: 'text', mimeType: 'text/plain', sizeBytes: 4096 })
+      });
+    };
+    let attempts = 0;
+    const inputIds: string[] = [];
+    const calls = stubFetch((url, method, body) => {
+      if (url === '/api/chats/c1/inputs' && method === 'POST') {
+        attempts += 1;
+        inputIds.push(body.inputId);
+        if (attempts === 1) {
+          return jsonResponse(
+            { error: 'project_ref_total_too_large', message: 'Selected project text budget exceeded' },
+            400
+          );
+        }
+        return jsonResponse({ ok: true, data: { inputId: body.inputId, status: 'queued' } }, 202);
+      }
+      return undefined;
+    });
+    const { write } = renderComposer(makeComposerApp(), {
+      draft: '请看 @docs/spec.md:2-4',
+      dir: '/repo/project'
+    });
+    selectFiles(container.querySelector('input[aria-label="选择文档或大文件"]'), [
+      makeFile('notes.txt', 'text/plain', 16)
+    ]);
+    click(container.querySelector('button[aria-label="发送"]'));
+    await flush(60);
+    const inputs = calls.filter((call) => call.url === '/api/chats/c1/inputs' && call.method === 'POST');
+    expect(inputs).toHaveLength(2);
+    expect(inputIds).toHaveLength(2);
+    expect(inputIds[0]).toBe(inputIds[1]);
+    expect(inputs[0].body.projectRefs).toEqual([
+      { relativePath: 'docs/spec.md', lineStart: 2, lineEnd: 4 },
+      { relativePath: '.sidera-uploads/2026-12-16/notes.txt' }
+    ]);
+    expect(inputs[1].body.projectRefs).toEqual([
+      { relativePath: 'docs/spec.md', lineStart: 2, lineEnd: 4 }
+    ]);
+    expect(inputs[1].body.text).toContain('@.sidera-uploads/2026-12-16/notes.txt');
+    expect(write).toHaveBeenCalledWith('');
+    expect(container.querySelectorAll('.peerUploadCard')).toHaveLength(0);
+  });
+
+  it('falls back to legacy /attachments for PNG on old server 415 json_required and rejects PDF with clear Chinese upgrade guidance', async () => {
+    FakeXHR.responder = (xhr) => {
+      xhr.respond(415, { error: 'json_required', message: 'Writes must use application/json.' });
+    };
+    const calls = stubFetch((url, method) => {
+      if (url === '/api/chats/c1/attachments' && method === 'POST') {
+        return jsonResponse(
+          {
+            ok: true,
+            data: { attachmentId: 'att-old', filename: 'photo.png', contentType: 'image/png', sizeBytes: 16 }
+          },
+          201
+        );
+      }
+      if (url === '/api/chats/c1/inputs' && method === 'POST') {
+        return jsonResponse({ ok: true, data: { inputId: 'in-old', status: 'queued' } }, 202);
+      }
+      return undefined;
+    });
+    const { write } = renderComposer(makeComposerApp(), { draft: '看图', dir: '/repo/project' });
+    selectFiles(container.querySelector('input[aria-label="拍照或选择图片"]'), [
+      makeFile('photo.png', 'image/png', 16)
+    ]);
+    click(container.querySelector('button[aria-label="发送"]'));
+    await flush(50);
+    expect(calls.some((call) => call.url === '/api/chats/c1/attachments' && call.method === 'POST')).toBe(
+      true
+    );
+    const inputs = calls.filter((call) => call.url === '/api/chats/c1/inputs' && call.method === 'POST');
+    expect(inputs).toHaveLength(1);
+    expect(inputs[0].body.attachmentIds).toEqual(['att-old']);
+    expect(write).toHaveBeenCalledWith('');
+    expect(notices.every((note) => !note.includes('Writes must use application/json'))).toBe(true);
+
+    renderNode(null as any);
+    await flush(2);
+    const pdfCalls = stubFetch(() => undefined);
+    renderComposer(makeComposerApp(), { draft: '', dir: '/repo/project' });
+    selectFiles(container.querySelector('input[aria-label="选择文档或大文件"]'), [
+      makeFile('report.pdf', 'application/pdf', 16)
+    ]);
+    click(container.querySelector('button[aria-label="发送"]'));
+    await flush(40);
+    expect(pdfCalls.some((call) => call.url.includes('/attachments'))).toBe(false);
+    expect(pdfCalls.some((call) => call.url.includes('/inputs'))).toBe(false);
+    expect(
+      notices.some((note) =>
+        note.includes(
+          '当前目标机器服务尚未升级流式上传接口，暂仅支持上传图片；请升级服务后再上传文档或大文件。'
+        )
+      )
+    ).toBe(true);
+    expect(notices.every((note) => !note.includes('Writes must use application/json'))).toBe(true);
+  });
+
+  it('does not silently strip a legacy-only image attachment on non-visual rejection; keeps draft/cards and shows Chinese reason', async () => {
+    FakeXHR.responder = (xhr) => {
+      xhr.respond(415, { error: 'json_required', message: 'Writes must use application/json.' });
+    };
+    const calls = stubFetch((url, method) => {
+      if (url === '/api/chats/c1/attachments' && method === 'POST') {
+        return jsonResponse(
+          {
+            ok: true,
+            data: { attachmentId: 'att-old', filename: 'photo.png', contentType: 'image/png', sizeBytes: 16 }
+          },
+          201
+        );
+      }
+      if (url === '/api/chats/c1/inputs' && method === 'POST') {
+        return jsonResponse(
+          { error: 'attachment_image_unsupported', message: 'The selected runtime/model does not support image input.' },
+          400
+        );
+      }
+      return undefined;
+    });
+    const { write } = renderComposer(makeComposerApp(), { draft: '看这张图', dir: '/repo/project' });
+    selectFiles(container.querySelector('input[aria-label="拍照或选择图片"]'), [
+      makeFile('photo.png', 'image/png', 16)
+    ]);
+    click(container.querySelector('button[aria-label="发送"]'));
+    await flush(50);
+    const inputs = calls.filter((call) => call.url === '/api/chats/c1/inputs' && call.method === 'POST');
+    expect(inputs).toHaveLength(1);
+    expect(inputs[0].body.attachmentIds).toEqual(['att-old']);
+    expect(write).not.toHaveBeenCalled();
+    expect(container.querySelectorAll('.peerUploadCard')).toHaveLength(1);
+    expect(container.querySelector('.peerUploadCard')?.textContent).toContain(
+      '当前角色/模型不支持直接读取图片附件'
+    );
+    expect(
+      notices.some((note) =>
+        note.includes(
+          '当前角色/模型不支持直接读取图片附件，且旧版服务未启用工作区文件落盘，请切换支持视觉的模型或升级服务端。'
+        )
+      )
+    ).toBe(true);
+  });
+
+  it('does not strip attachments or retry on unrelated 400 invalid_request', async () => {
+    stubImageDecode();
+    FakeXHR.responder = (xhr) => {
+      const filename = decodeURIComponent(xhr.headers['X-Filename'] || 'photo.png');
+      xhr.respond(201, {
+        data: uploadResponseFor(filename, { filename: 'photo.png', kind: 'image', mimeType: 'image/png', sizeBytes: 16 })
+      });
+    };
+    const calls = stubFetch((url, method) => {
+      if (url === '/api/chats/c1/attachments' && method === 'POST') {
+        return jsonResponse(
+          {
+            ok: true,
+            data: { attachmentId: 'att-v', filename: 'photo.png', contentType: 'image/png', sizeBytes: 16 }
+          },
+          201
+        );
+      }
+      if (url === '/api/chats/c1/inputs' && method === 'POST') {
+        return jsonResponse({ error: 'invalid_request', message: 'bad request' }, 400);
+      }
+      return undefined;
+    });
+    const { write } = renderComposer(makeComposerApp(), { draft: '图', dir: '/repo/project' });
+    selectFiles(container.querySelector('input[aria-label="拍照或选择图片"]'), [
+      makeFile('photo.png', 'image/png', 16)
+    ]);
+    click(container.querySelector('button[aria-label="发送"]'));
+    await flush(50);
+    const inputs = calls.filter((call) => call.url === '/api/chats/c1/inputs' && call.method === 'POST');
+    expect(inputs).toHaveLength(1);
+    expect(inputs[0].body.attachmentIds).toEqual(['att-v']);
+    expect(write).not.toHaveBeenCalled();
+    expect(container.querySelectorAll('.peerUploadCard')).toHaveLength(1);
+  });
+
+  it('reuses the created /chats/new chat and uploaded outcomes after the second file fails, without creating a second chat', async () => {
+    let xhrIndex = 0;
+    FakeXHR.responder = (xhr) => {
+      xhrIndex += 1;
+      if (xhrIndex === 1) {
+        xhr.respond(201, { data: uploadResponseFor('first.txt', { filename: 'first.txt', sizeBytes: 16 }) });
+        return;
+      }
+      if (xhrIndex === 2) {
+        xhr.respond(500, { error: 'upload_failed', message: 'upload broke' });
+        return;
+      }
+      xhr.respond(201, { data: uploadResponseFor('second.txt', { filename: 'second.txt', sizeBytes: 18 }) });
+    };
+    let chatCreates = 0;
+    const calls = stubFetch((url, method) => {
+      if (url === '/api/chats' && method === 'POST') {
+        chatCreates += 1;
+        return jsonResponse({ ok: true, data: { chatId: 'c-new', revision: 1 } }, 201);
+      }
+      if (url === '/api/chats/c-new/inputs' && method === 'POST') {
+        return jsonResponse({ ok: true, data: { inputId: 'in-new', status: 'queued' } }, 202);
+      }
+      return undefined;
+    });
+    const app = makeTestApp({ current: undefined });
+    const { write } = renderComposer(app, { draft: '请发两个文件', dir: '/repo/project' });
+    selectFiles(container.querySelector('input[aria-label="选择文档或大文件"]'), [
+      makeFile('first.txt', 'text/plain', 16),
+      makeFile('second.txt', 'text/plain', 18)
+    ]);
+    click(container.querySelector('button[aria-label="发送"]'));
+    await flush(60);
+    expect(chatCreates).toBe(1);
+    expect(FakeXHR.instances).toHaveLength(2);
+    expect(write).not.toHaveBeenCalled();
+    expect(calls.some((call) => call.url === '/api/chats/c-new/inputs')).toBe(false);
+    click(container.querySelector('button[aria-label="发送"]'));
+    await flush(60);
+    expect(chatCreates).toBe(1);
+    expect(FakeXHR.instances).toHaveLength(3);
+    expect(FakeXHR.instances[2].url).toContain('/api/chats/c-new/workspace-uploads');
+    expect(FakeXHR.instances[2].headers['X-Filename']).toBe('second.txt');
+    const inputs = calls.filter((call) => call.url === '/api/chats/c-new/inputs' && call.method === 'POST');
+    expect(inputs).toHaveLength(1);
+    expect(inputs[0].body.text).toContain('@.sidera-uploads/2026-12-16/first.txt');
+    expect(inputs[0].body.text).toContain('@.sidera-uploads/2026-12-16/second.txt');
+    expect(write).toHaveBeenCalledWith('');
+    expect(app.go).toHaveBeenCalledWith('chats/c-new');
+  });
+
+  it('isolates queue snapshots: removed queued items are skipped and items added mid-send survive clearSubmitted', async () => {
+    const held: FakeXHR[] = [];
+    FakeXHR.plans.push((xhr) => held.push(xhr));
+    FakeXHR.responder = (xhr) => {
+      const filename = decodeURIComponent(xhr.headers['X-Filename'] || 'a.txt');
+      xhr.respond(201, { data: uploadResponseFor(filename, { filename, sizeBytes: 16 }) });
+    };
+    const calls = stubFetch((url, method) => {
+      if (url === '/api/chats/c1/inputs' && method === 'POST') {
+        return jsonResponse({ ok: true, data: { inputId: 'in-queue', status: 'queued' } }, 202);
+      }
+      return undefined;
+    });
+    const { write } = renderComposer(makeComposerApp(), { draft: '', dir: '/repo/project' });
+    selectFiles(container.querySelector('input[aria-label="选择文档或大文件"]'), [
+      makeFile('a.txt', 'text/plain', 16),
+      makeFile('b.txt', 'text/plain', 16)
+    ]);
+    click(container.querySelector('button[aria-label="发送"]'));
+    await flush(6);
+    expect(held).toHaveLength(1);
+    click(container.querySelector('button[aria-label="移除 b.txt"]'));
+    selectFiles(container.querySelector('input[aria-label="选择文档或大文件"]'), [
+      makeFile('c.txt', 'text/plain', 16)
+    ]);
+    act(() => {
+      held[0].respond(201, {
+        data: uploadResponseFor('a.txt', { filename: 'a.txt', kind: 'text', sizeBytes: 16 })
+      });
+    });
+    await flush(60);
+    expect(FakeXHR.instances).toHaveLength(1);
+    const inputs = calls.filter((call) => call.url === '/api/chats/c1/inputs' && call.method === 'POST');
+    expect(inputs).toHaveLength(1);
+    expect(inputs[0].body.text).toContain('@.sidera-uploads/2026-12-16/a.txt');
+    expect(inputs[0].body.text).not.toContain('b.txt');
+    expect(inputs[0].body.text).not.toContain('c.txt');
+    expect(write).toHaveBeenCalledWith('');
+    const remaining = container.querySelectorAll('.peerUploadCard');
+    expect(remaining).toHaveLength(1);
+    expect(remaining[0].textContent).toContain('c.txt');
+  });
+
+  it('locks the captured scope prefix across await for uploads, attachments and inputs after switching machine scope', async () => {
+    stubImageDecode();
+    const held: FakeXHR[] = [];
+    FakeXHR.plans.push((xhr) => held.push(xhr));
+    FakeXHR.responder = (xhr) => {
+      const filename = decodeURIComponent(xhr.headers['X-Filename'] || 'photo.png');
+      xhr.respond(201, {
+        data: uploadResponseFor(filename, { filename, kind: 'image', mimeType: 'image/png', sizeBytes: 16 })
+      });
+    };
+    const calls = stubFetch((url, method) => {
+      if (url.endsWith('/attachments') && method === 'POST') {
+        return jsonResponse(
+          {
+            ok: true,
+            data: { attachmentId: 'att-scope', filename: 'photo.png', contentType: 'image/png', sizeBytes: 16 }
+          },
+          201
+        );
+      }
+      if (url.endsWith('/inputs') && method === 'POST') {
+        return jsonResponse({ ok: true, data: { inputId: 'in-scope', status: 'queued' } }, 202);
+      }
+      return undefined;
+    });
+    const { write } = renderComposer(makeComposerApp(), { draft: '看图', dir: '/repo/project' });
+    selectFiles(container.querySelector('input[aria-label="拍照或选择图片"]'), [
+      makeFile('photo.png', 'image/png', 16),
+      makeFile('photo2.png', 'image/png', 16)
+    ]);
+    click(container.querySelector('button[aria-label="发送"]'));
+    await flush(6);
+    expect(held).toHaveLength(1);
+    act(() => {
+      setActiveMachineScope('mch_remote_mid');
+    });
+    act(() => {
+      held[0].respond(201, {
+        data: uploadResponseFor('photo.png', {
+          filename: 'photo.png',
+          kind: 'image',
+          mimeType: 'image/png',
+          sizeBytes: 16
+        })
+      });
+    });
+    await flush(90);
+    expect(FakeXHR.instances).toHaveLength(2);
+    expect(FakeXHR.instances[0].url.startsWith('/api/chats/c1/workspace-uploads')).toBe(true);
+    expect(FakeXHR.instances[1].url).toBe('/api/chats/c1/workspace-uploads');
+    expect(calls.some((call) => call.url === '/api/chats/c1/attachments' && call.method === 'POST')).toBe(
+      true
+    );
+    expect(calls.some((call) => call.url === '/api/chats/c1/inputs' && call.method === 'POST')).toBe(
+      true
+    );
+    expect(calls.every((call) => !call.url.includes('/api/m/mch_remote_mid'))).toBe(true);
+    expect(write).not.toHaveBeenCalled();
+  });
+
+  it('excludes the currently viewed remote source machine from Drawer/Share targets while keeping host self selectable', async () => {
+    setActiveMachineScope('mch_remote');
+    const baseFed = makeFed();
+    const remoteMachine = baseFed.machines.find((machine) => machine.machineId === 'mch_remote')!;
+    const remoteFed = {
+      ...baseFed,
+      activeMachineId: 'mch_remote',
+      activeMachine: remoteMachine,
+      isRemoteMachine: true
+    } as FederationController;
+    stubFetch((url) => {
+      if (url.includes('/workspace/tree?')) {
+        return jsonResponse({
+          ok: true,
+          data: {
+            entries: [{ path: 'report.pdf', name: 'report.pdf', kind: 'file', sizeBytes: 123 }]
+          }
+        });
+      }
+      if (url.includes('/workspace/file-preview?')) {
+        return jsonResponse({ ok: true, data: { content: 'print(1)' } });
+      }
+      return undefined;
+    });
+    renderDrawerNode(makeDrawerApp({ federation: remoteFed }), { tab: 0, file: 'report.pdf' });
+    await flush(12);
+    const shareButton = document.querySelector<HTMLButtonElement>('button[aria-label="发送到其他机器"]');
+    expect(shareButton).not.toBeNull();
+    click(shareButton);
+    await flush(6);
+    const pick = document.querySelector<HTMLButtonElement>('button[aria-label="目标机器"]');
+    expect(pick).not.toBeNull();
+    expect(pick!.textContent).toContain('主机甲');
+    expect(pick!.textContent).not.toContain('书房电脑');
+  });
+
+  it('hides SSH one-click join tab when viewing a remote machine scope', async () => {
+    const baseFed = makeFed();
+    const remoteMachine = baseFed.machines.find((machine) => machine.machineId === 'mch_remote')!;
+    const remoteFed = {
+      ...baseFed,
+      activeMachineId: 'mch_remote',
+      activeMachine: remoteMachine,
+      isRemoteMachine: true
+    } as FederationController;
+    renderNode(
+      <ctx.Provider
+        value={makeTestApp({
+          federation: remoteFed,
+          remoteAccess: { status: { authMode: 'local_loopback' } }
+        })}
+      >
+        <PeerMachineModal />
+      </ctx.Provider>
+    );
+    await flush(4);
+    click(document.querySelector('button[aria-label="添加机器"]'));
+    const panel = document.querySelector('.peerAddPanel')!;
+    expect(panel.textContent).toContain('单行互联口令');
+    expect(panel.textContent).not.toContain('SSH 主机直连');
+  });
+});
+
+describe('I2 R2 regression — share modal non-blocking, legacy honesty, SSE & cancellation', () => {
+  it('closes the share modal non-blockingly after 250ms while streaming continues in TransferDock', async () => {
+    let sendSignal: AbortSignal | undefined;
+    stubFetch((url, method, _body, init) => {
+      if (url === '/api/peer-transfer/send' && method === 'POST') {
+        sendSignal = init?.signal || undefined;
+        return new Promise<Response>(() => undefined);
+      }
+      return undefined;
+    });
+    const close = vi.fn();
+    renderNode(
+      <ctx.Provider value={makeTestApp({ federation: makeFed() })}>
+        <WorkspaceShareModal
+          sourcePath="report.pdf"
+          sourceChatId="c1"
+          directory="/repo/project"
+          close={close}
+        />
+        <TransferDock />
+      </ctx.Provider>
+    );
+    click(buttonExact(document.querySelector('.peerShareModal')!, '发送'));
+    await flush(6);
+    expect(close).not.toHaveBeenCalled();
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 290));
+    });
+    expect(close).toHaveBeenCalledTimes(1);
+    const task = getTransferSnapshot().find((entry) => entry.kind === 'send')!;
+    expect(task.streamingStarted).toBe(true);
+    expect(task.status).toBe('active');
+    expect(sendSignal).toBeDefined();
+    expect(MockEventSource.instances.length).toBeGreaterThanOrEqual(1);
+  });
+
+  it('aborts the in-flight send before jobId on cancel and never overwrites cancelled with late completion', async () => {
+    let capturedSignal: AbortSignal | undefined;
+    stubFetch((url, method, _body, init) => {
+      if (url === '/api/peer-transfer/send' && method === 'POST') {
+        capturedSignal = init?.signal || undefined;
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => {
+            reject(new DOMException('Aborted', 'AbortError'));
+          });
+        });
+      }
+      return undefined;
+    });
+    renderNode(
+      <ctx.Provider value={makeTestApp({ federation: makeFed() })}>
+        <WorkspaceShareModal
+          sourcePath="report.pdf"
+          sourceChatId="c1"
+          directory="/repo/project"
+          close={vi.fn()}
+        />
+        <TransferDock />
+      </ctx.Provider>
+    );
+    click(buttonExact(document.querySelector('.peerShareModal')!, '发送'));
+    await flush(6);
+    const task = getTransferSnapshot().find((entry) => entry.kind === 'send')!;
+    expect(task.targetMachineId).toBe('mch_remote');
+    expect(task.sourceName).toBe('report.pdf');
+    expect(task.direction).toBe('send');
+    expect(task.streamingStarted).toBe(false);
+    expect(MockEventSource.instances).toHaveLength(0);
+    click(container.querySelector('button[aria-label="取消传输 report.pdf"]'));
+    await flush(10);
+    expect(capturedSignal?.aborted).toBe(true);
+    expect(getTransferTask(task.id)?.status).toBe('cancelled');
+    act(() => {
+      applyServerJobUpdate({
+        jobId: 'late-job',
+        direction: 'send',
+        targetMachineId: 'mch_remote',
+        filename: 'report.pdf',
+        status: 'completed',
+        sizeBytes: 100,
+        transferredBytes: 100,
+        routeUsed: 'overlay_p2p'
+      });
+    });
+    expect(getTransferTask(task.id)?.status).toBe('cancelled');
+    expect(notices.some((note) => note.includes('发送失败'))).toBe(false);
+  });
+
+  it('does not silently fall back to legacy inbox for workspace_relative route-missing 404', async () => {
+    const calls = stubFetch((url, method) => {
+      if (url === '/api/peer-transfer/send' && method === 'POST') {
+        return jsonResponse({ error: 'not_found', message: 'Route not found' }, 404);
+      }
+      return undefined;
+    });
+    renderNode(
+      <ctx.Provider value={makeTestApp({ federation: makeFed() })}>
+        <WorkspaceShareModal
+          sourcePath="report.pdf"
+          sourceChatId="c1"
+          directory="/repo/project"
+          close={vi.fn()}
+        />
+      </ctx.Provider>
+    );
+    click(buttonExact(document.querySelector('.peerShareModal')!, '发送'));
+    await flush(30);
+    expect(calls.some((call) => call.url.includes('federation/transfers'))).toBe(false);
+    expect(document.querySelector('.peerShareModal .peerError')?.textContent).toContain(
+      '无法同步到对方同名项目路径'
+    );
+    expect(document.querySelector('.peerShareModal .peerError')?.textContent).toContain('升级');
+  });
+
+  it('falls back to legacy federation/transfers only for local-host inbox file sends and reports business 404 directly', async () => {
+    const calls = stubFetch((url, method) => {
+      if (url === '/api/peer-transfer/send' && method === 'POST') {
+        return jsonResponse({ error: 'not_found', message: 'Route not found' }, 404);
+      }
+      if (url === '/api/federation/transfers' && method === 'POST') {
+        return jsonResponse(
+          { ok: true, data: { transfer: { transferId: 't-legacy', routeUsed: 'lan_p2p' } } },
+          201
+        );
+      }
+      return undefined;
+    });
+    renderNode(
+      <ctx.Provider value={makeTestApp({ federation: makeFed() })}>
+        <WorkspaceShareModal
+          sourcePath="report.pdf"
+          sourceChatId="c1"
+          directory="/repo/project"
+          close={vi.fn()}
+        />
+      </ctx.Provider>
+    );
+    click(buttonByText(document.querySelector('.peerShareModal')!, '放入对方收件箱'));
+    click(buttonExact(document.querySelector('.peerShareModal')!, '发送'));
+    await flush(40);
+    const legacyCall = calls.find(
+      (call) => call.url === '/api/federation/transfers' && call.method === 'POST'
+    );
+    expect(legacyCall).toBeTruthy();
+    expect(legacyCall?.body).toMatchObject({
+      toMachineId: 'mch_remote',
+      sourcePath: 'report.pdf',
+      confirmRelay: false
+    });
+    const task = getTransferSnapshot().find((entry) => entry.kind === 'send')!;
+    expect(task.status).toBe('done');
+    expect(task.channel).toBe('lan');
+    expect(notices.some((note) => note.includes('已发送 report.pdf'))).toBe(true);
+
+    renderNode(null as any);
+    await flush(2);
+    const businessCalls = stubFetch((url, method) => {
+      if (url === '/api/peer-transfer/send' && method === 'POST') {
+        return jsonResponse({ error: 'chat_not_found', message: 'Chat not found.' }, 404);
+      }
+      return undefined;
+    });
+    renderNode(
+      <ctx.Provider value={makeTestApp({ federation: makeFed() })}>
+        <WorkspaceShareModal
+          sourcePath="report.pdf"
+          sourceChatId="missing-chat"
+          directory="/repo/project"
+          close={vi.fn()}
+        />
+      </ctx.Provider>
+    );
+    click(buttonExact(document.querySelector('.peerShareModal')!, '发送'));
+    await flush(30);
+    expect(businessCalls.some((call) => call.url.includes('federation/transfers'))).toBe(false);
+    expect(document.querySelector('.peerShareModal .peerError')?.textContent).toContain(
+      'Chat not found.'
+    );
+  });
+
+  it('shows early 409 inline confirmation inside the modal with zero SSE, then retries with confirmRelay=true', async () => {
+    let attempts = 0;
+    const calls = stubFetch((url, method) => {
+      if (url === '/api/peer-transfer/send' && method === 'POST') {
+        attempts += 1;
+        if (attempts === 1) {
+          return jsonResponse(
+            {
+              error: 'relay_confirmation_required',
+              message: '需要确认中转',
+              sizeBytes: 52_428_800,
+              softSingleLimitBytes: 20_971_520
+            },
+            409
+          );
+        }
+        return jsonResponse(
+          {
+            ok: true,
+            data: {
+              job: {
+                jobId: 'job-confirmed',
+                direction: 'send',
+                targetMachineId: 'mch_remote',
+                filename: 'report.pdf',
+                status: 'completed',
+                sizeBytes: 123,
+                transferredBytes: 123,
+                routeUsed: 'overlay_p2p'
+              }
+            }
+          },
+          201
+        );
+      }
+      return undefined;
+    });
+    renderNode(
+      <ctx.Provider value={makeTestApp({ federation: makeFed() })}>
+        <WorkspaceShareModal
+          sourcePath="report.pdf"
+          sourceChatId="c1"
+          directory="/repo/project"
+          close={vi.fn()}
+        />
+        <TransferDock />
+      </ctx.Provider>
+    );
+    click(buttonExact(document.querySelector('.peerShareModal')!, '发送'));
+    await flush(14);
+    expect(MockEventSource.instances).toHaveLength(0);
+    const modal = document.querySelector('.peerShareModal')!;
+    expect(modal.textContent).toContain('超过直传/免确认阈值，确认走中转继续发送');
+    click(buttonByText(modal, '确认走中转继续发送'));
+    await flush(30);
+    expect(attempts).toBe(2);
+    const sendBodies = calls
+      .filter((call) => call.url === '/api/peer-transfer/send' && call.method === 'POST')
+      .map((call) => call.body);
+    expect(sendBodies[0].confirmRelay).toBe(false);
+    expect(sendBodies[1].confirmRelay).toBe(true);
+    const task = getTransferSnapshot().find((entry) => entry.kind === 'send')!;
+    expect(task.status).toBe('done');
+    expect(task.channel).toBe('tailscale');
+  });
+
+  it('does not open SSE while confirm_relay waits for confirmation; opens only after confirm', async () => {
+    renderNode(<TransferDock />);
+    let confirmed = false;
+    act(() => {
+      const taskId = beginTransfer({
+        kind: 'send',
+        name: 'big.iso',
+        sourceName: 'big.iso',
+        direction: 'send',
+        targetMachineId: 'mch_remote',
+        targetLabel: '书房电脑',
+        scopePrefix: '/api/',
+        streamingStarted: false,
+        channel: 'auto'
+      });
+      requestRelayConfirm(
+        taskId,
+        { sizeBytes: 50 * 1024 * 1024, softSingleLimitBytes: 20 * 1024 * 1024, message: '需要确认' },
+        () => {
+          confirmed = true;
+          updateTransfer(taskId, { streamingStarted: true });
+        }
+      );
+    });
+    expect(MockEventSource.instances).toHaveLength(0);
+    const dock = container.querySelector('.transferDock')!;
+    expect(dock.textContent).toContain('超过直传/免确认阈值，确认走中转继续发送');
+    click(buttonByText(dock, '确认走中转继续发送'));
+    expect(confirmed).toBe(true);
+    expect(MockEventSource.instances).toHaveLength(1);
+  });
+
+  it('binds concurrent send events only by exact unique (direction, targetMachineId, filename) and keeps native SSE reconnect on error', async () => {
+    renderNode(<TransferDock />);
+    let idA = '';
+    let idB = '';
+    act(() => {
+      idA = beginTransfer({
+        kind: 'send',
+        name: 'a.txt',
+        sourceName: 'a.txt',
+        direction: 'send',
+        targetMachineId: 'mch_x',
+        targetLabel: '目标',
+        scopePrefix: '/api/',
+        channel: 'auto'
+      });
+      idB = beginTransfer({
+        kind: 'send',
+        name: 'b.txt',
+        sourceName: 'b.txt',
+        direction: 'send',
+        targetMachineId: 'mch_x',
+        targetLabel: '目标',
+        scopePrefix: '/api/',
+        channel: 'auto'
+      });
+    });
+    expect(MockEventSource.instances).toHaveLength(1);
+    const source = MockEventSource.instances[0] as any;
+    source.onerror?.(new Event('error'));
+    expect(source.closed).toBe(false);
+    act(() => {
+      MockEventSource.instances[0].emit('job.updated', {
+        jobId: 'job-b',
+        direction: 'send',
+        targetMachineId: 'mch_x',
+        filename: 'b.txt',
+        targetLabel: '目标',
+        status: 'running',
+        sizeBytes: 100,
+        transferredBytes: 40,
+        bytesPerSecond: 1024 * 1024,
+        routeUsed: 'overlay_p2p'
+      });
+    });
+    expect(getTransferTask(idB)?.serverJobId).toBe('job-b');
+    expect(getTransferTask(idA)?.serverJobId).toBeUndefined();
+    expect(getTransferSnapshot()).toHaveLength(2);
+    act(() => {
+      applyServerJobUpdate({
+        jobId: 'job-other',
+        direction: 'send',
+        targetMachineId: 'mch_x',
+        filename: 'c.txt',
+        status: 'completed',
+        sizeBytes: 10,
+        transferredBytes: 10
+      });
+      applyServerJobUpdate({
+        jobId: 'job-air',
+        direction: 'upload_to_machine',
+        targetMachineId: 'mch_x',
+        filename: 'a.txt',
+        status: 'completed',
+        sizeBytes: 10,
+        transferredBytes: 10
+      });
+    });
+    expect(getTransferTask(idA)?.serverJobId).toBeUndefined();
+    expect(getTransferSnapshot()).toHaveLength(2);
+    expect(
+      getTransferSnapshot().some(
+        (task) => task.serverJobId === 'job-other' || task.serverJobId === 'job-air'
+      )
+    ).toBe(false);
+    act(() => {
+      MockEventSource.instances[0].emit('job.updated', {
+        jobId: 'job-a',
+        direction: 'send',
+        targetMachineId: 'mch_x',
+        filename: 'a.txt',
+        targetLabel: '目标',
+        status: 'running',
+        sizeBytes: 100,
+        transferredBytes: 20,
+        bytesPerSecond: 1024 * 1024,
+        routeUsed: 'lan_p2p'
+      });
+    });
+    expect(getTransferTask(idA)?.serverJobId).toBe('job-a');
+    expect(getTransferTask(idB)?.serverJobId).toBe('job-b');
+  });
+
+  it('on hidden->visible reconciles GET /peer-transfer/jobs once, applies completed jobs and closes SSE', async () => {
+    let jobsCalls = 0;
+    const jobs = [
+      {
+        jobId: 'job-hide',
+        direction: 'send',
+        targetMachineId: 'mch_x',
+        filename: 'report.pdf',
+        targetLabel: '目标',
+        status: 'completed',
+        sizeBytes: 100,
+        transferredBytes: 100,
+        bytesPerSecond: 0,
+        routeUsed: 'overlay_p2p',
+        error: null,
+        errorCode: null,
+        savedPath: null,
+        kind: 'file'
+      }
+    ];
+    const calls = stubFetch((url, method) => {
+      if (url === '/api/peer-transfer/jobs' && method === 'GET') {
+        jobsCalls += 1;
+        return jsonResponse({ ok: true, data: { jobs } });
+      }
+      return undefined;
+    });
+    renderNode(<TransferDock />);
+    act(() => {
+      beginTransfer({
+        id: 'task-hide',
+        kind: 'send',
+        name: 'report.pdf',
+        sourceName: 'report.pdf',
+        direction: 'send',
+        targetMachineId: 'mch_x',
+        targetLabel: '目标',
+        serverJobId: 'job-hide',
+        scopePrefix: '/api/',
+        channel: 'auto'
+      });
+    });
+    expect(MockEventSource.instances).toHaveLength(1);
+    visibilityValue = 'hidden';
+    act(() => {
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    expect(MockEventSource.instances[0]?.closed).toBe(true);
+    expect(jobsCalls).toBe(0);
+    visibilityValue = 'visible';
+    act(() => {
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    await flush(12);
+    expect(jobsCalls).toBe(1);
+    expect(
+      calls.filter((call) => call.url === '/api/peer-transfer/jobs' && call.method === 'GET')
+    ).toHaveLength(1);
+    expect(getTransferTask('task-hide')?.status).toBe('done');
+    expect(getTransferTask('task-hide')?.percent).toBe(100);
+    expect(MockEventSource.instances).toHaveLength(2);
+    expect(MockEventSource.instances[1]?.closed).toBe(true);
+    expect(container.querySelector('.transferDock')?.textContent).toContain('已完成');
+  });
+
+  it('keeps truthful active state and reports failure when server cancel POST fails', async () => {
+    const calls = stubFetch((url, method) => {
+      if (url === '/api/peer-transfer/jobs/job-fail/cancel' && method === 'POST') {
+        return jsonResponse({ error: 'internal_error', message: 'cancel failed' }, 500);
+      }
+      return undefined;
+    });
+    renderNode(<TransferDock />);
+    act(() => {
+      beginTransfer({
+        id: 'task-cancel-fail',
+        kind: 'send',
+        name: 'report.pdf',
+        sourceName: 'report.pdf',
+        direction: 'send',
+        targetMachineId: 'mch_x',
+        targetLabel: '目标',
+        serverJobId: 'job-fail',
+        scopePrefix: '/api/',
+        channel: 'auto'
+      });
+    });
+    click(container.querySelector('button[aria-label="取消传输 report.pdf"]'));
+    await flush(10);
+    expect(
+      calls.some(
+        (call) => call.url === '/api/peer-transfer/jobs/job-fail/cancel' && call.method === 'POST'
+      )
+    ).toBe(true);
+    expect(getTransferTask('task-cancel-fail')?.status).toBe('active');
+    expect(getTransferTask('task-cancel-fail')?.cancelling).toBe(false);
+    expect(notices.some((note) => note.includes('取消传输失败'))).toBe(true);
+    expect(MockEventSource.instances[0]?.closed).toBe(false);
+  });
+
+  it('keeps air-drop cancelled terminal after xhr.abort (never flips to error)', async () => {
+    const held: FakeXHR[] = [];
+    FakeXHR.responder = (xhr) => {
+      held.push(xhr);
+    };
+    renderNode(
+      <ctx.Provider value={makeTestApp({ federation: makeFed() })}>
+        <PeerMachineModal />
+        <TransferDock />
+      </ctx.Provider>
+    );
+    await flush(4);
+    const card = document.querySelector('[data-machine-id="mch_remote"]')!;
+    act(() => {
+      flushSync(() => card.dispatchEvent(dragEvent('drop', [makeFile('abort.pdf', 'application/pdf', 5)])));
+    });
+    await flush(10);
+    expect(held).toHaveLength(1);
+    const task = getTransferSnapshot().find((entry) => entry.kind === 'airdrop')!;
+    expect(task.status).toBe('active');
+    click(container.querySelector('button[aria-label="取消传输 abort.pdf"]'));
+    await flush(12);
+    expect(held[0].aborted).toBe(true);
+    expect(getTransferTask(task.id)?.status).toBe('cancelled');
+    expect(container.querySelector('.transferDock')?.textContent).toContain('已取消');
+    expect(container.querySelector('.transferDock')?.textContent).not.toContain('传输失败');
   });
 });
 
@@ -1545,6 +2654,19 @@ describe('peer-share CSS & static redlines', () => {
 
     let mobile40 = false;
     let mobileOneCol = false;
+    let mobileDockTopBar = false;
+    let mobileDockCollapsed = false;
+    let cardBtn40 = false;
+    rootAst.walkRules((rule) => {
+      if (!rule.selectors.includes('.peerCardBtn')) return;
+      let width = false;
+      let height = false;
+      rule.walkDecls((decl) => {
+        if (decl.prop === 'min-width' && decl.value.trim() === '40px') width = true;
+        if (decl.prop === 'min-height' && decl.value.trim() === '40px') height = true;
+      });
+      if (width && height) cardBtn40 = true;
+    });
     rootAst.walkAtRules('media', (rule) => {
       if (rule.params.replace(/\s+/g, '') !== '(max-width:800px)') return;
       rule.walkRules((inner) => {
@@ -1559,10 +2681,33 @@ describe('peer-share CSS & static redlines', () => {
             if (decl.value.replace(/\s+/g, '') === 'minmax(0,1fr)') mobileOneCol = true;
           });
         }
+        if (inner.selectors.some((selector) => selector.trim() === '.peerTransferDock')) {
+          const values: Record<string, string> = {};
+          inner.walkDecls((decl) => {
+            values[decl.prop] = decl.value.replace(/\s+/g, ' ').trim();
+          });
+          mobileDockTopBar =
+            values.top === '8px' &&
+            values.left === '46px' &&
+            values.right === '8px' &&
+            values.bottom === 'auto' &&
+            values['max-height'] === '34vh';
+        }
+        if (
+          selectors.includes('.peerTransferDock:not(.expanded) .transferList') &&
+          selectors.includes('.peerTransferDock:not(.expanded) .peerDockFooter')
+        ) {
+          inner.walkDecls('display', (decl) => {
+            if (decl.value.trim() === 'none') mobileDockCollapsed = true;
+          });
+        }
       });
     });
     expect(mobile40).toBe(true);
     expect(mobileOneCol).toBe(true);
+    expect(mobileDockTopBar).toBe(true);
+    expect(mobileDockCollapsed).toBe(true);
+    expect(cardBtn40).toBe(true);
 
     let hasInsetFocus = false;
     rootAst.walkRules((rule) => {

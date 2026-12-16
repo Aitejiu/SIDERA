@@ -217,6 +217,9 @@
 }
 
 .peerCardBtn {
+  min-width: 40px;
+  min-height: 40px;
+  padding: 4px 8px;
   border: 1px solid var(--edge);
   background: var(--panel);
   font-size: 11px;
@@ -515,6 +518,11 @@
   background: var(--soft);
 }
 
+/* Keep the share modal above the non-blocking transfer dock while open */
+.shade:has(.peerShareModal) {
+  z-index: 70;
+}
+
 /* Workspace file share modal + preview actions + directory upload */
 .peerShareModal {
   display: flex;
@@ -655,6 +663,55 @@
 
 .transferDockHead strong {
   color: var(--text);
+}
+
+.peerTransferSummary {
+  font-weight: 600;
+  color: var(--text);
+}
+
+.peerTransferToggle,
+.peerDockInlineCancel {
+  display: none;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  min-width: 40px;
+  min-height: 40px;
+  padding: 4px 10px;
+  border-radius: 7px;
+  font-size: 12px;
+}
+
+.peerTransferToggle {
+  border: 1px solid var(--edge);
+  background: var(--panel);
+  color: var(--text);
+}
+
+.peerDockInlineCancel {
+  border: 1px solid var(--peer-bad-edge);
+  background: var(--peer-bad-bg);
+  color: var(--peer-bad-ink);
+  font-weight: 600;
+}
+
+.peerDockFooter {
+  justify-content: flex-end;
+}
+
+.peerDockDismiss {
+  min-height: 28px;
+  padding: 4px 10px;
+  border: 1px solid var(--edge);
+  background: var(--panel);
+  color: var(--text);
+  font-size: 12px;
+}
+
+.peerTransferNote {
+  color: var(--sub);
+  font-size: 11px;
 }
 
 .transferList {
@@ -852,12 +909,56 @@
     flex-basis: auto;
   }
 
-  .transferDock {
+  .peerTransferDock {
+    top: 8px;
+    left: 46px;
     right: 8px;
-    bottom: 8px;
-    width: calc(100vw - 16px);
-    max-width: calc(100vw - 16px);
-    padding: 10px;
+    bottom: auto;
+    width: auto;
+    max-width: none;
+    max-height: 34vh;
+    padding: 0 8px;
+    border-radius: 10px;
+  }
+
+  .peerTransferDock .transferDockHead {
+    height: 42px;
+    min-height: 42px;
+    flex-wrap: nowrap;
+    padding: 0;
+    gap: 6px;
+  }
+
+  .peerTransferDock .peerTransferToggle,
+  .peerTransferDock .peerDockInlineCancel {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 40px;
+    min-height: 40px;
+    flex: none;
+  }
+
+  .peerTransferDock:not(.expanded) .transferList,
+  .peerTransferDock:not(.expanded) .peerDockFooter {
+    display: none;
+  }
+
+  .peerTransferDock.expanded .peerDockInlineCancel {
+    display: none;
+  }
+
+  .peerTransferDock.expanded {
+    padding-bottom: 8px;
+  }
+
+  .peerTransferDock .transferList {
+    max-height: calc(34vh - 60px);
+    overflow: auto;
+  }
+
+  .peerTransferDock .peerDockFooter {
+    justify-content: flex-end;
   }
 
   .peerTransferTop {

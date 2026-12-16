@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { Download, Folder, Send, Upload } from 'lucide-react';
 import { Modal, Pick, apiUrl, base, id, notice, useApp } from '../core';
 import {
+  formatBytes,
   platformLabel,
   type FederationController,
   type FederationMachine
@@ -9,11 +10,18 @@ import {
 import {
   applyServerJobToTask,
   beginTransfer,
+  cancelTransfer,
   channelFromRoute,
+  confirmRelayTransfer,
+  currentApiPrefix,
   failTransfer,
   finishTransfer,
+  getTransferTask,
+  isTransferCancelledError,
   requestRelayConfirm,
+  scopedApi,
   sendPeerTransfer,
+  setTransferCancel,
   updateTransfer,
   uploadChatFile,
   type PeerPlacement
@@ -67,6 +75,40 @@ export function downloadWorkspaceEntry(
 }
 
 /* -------------------------------------------------------------------------- */
+/* Machine scope helpers (exclude the actual source machine, keep host self)   */
+/* -------------------------------------------------------------------------- */
+
+export function activeSourceMachineId(fed: FederationController | undefined): string {
+  if (!fed) return '';
+  return (
+    fed.activeMachineId ||
+    (fed.isRemoteMachine ? fed.activeMachine?.machineId : undefined) ||
+    fed.selfMachine?.machineId ||
+    fed.machines.find((machine) => machine.isSelf)?.machineId ||
+    ''
+  );
+}
+
+export function onlineShareTargets(
+  fed: FederationController | undefined
+): readonly FederationMachine[] {
+  const sourceId = activeSourceMachineId(fed);
+  const selfId =
+    fed?.selfMachine?.machineId ||
+    fed?.machines.find((machine) => machine.isSelf)?.machineId ||
+    '';
+  return (fed?.machines ?? []).filter(
+    (machine) =>
+      machine.machineId !== sourceId &&
+      (machine.online || machine.isSelf || machine.machineId === selfId)
+  );
+}
+
+export function hasOnlineShareTargets(fed: FederationController | undefined): boolean {
+  return onlineShareTargets(fed).length > 0;
+}
+
+/* -------------------------------------------------------------------------- */
 /* Drawer preview bar actions                                                  */
 /* -------------------------------------------------------------------------- */
 
@@ -83,7 +125,7 @@ export function WorkspacePreviewActions({
 }) {
   const app = useApp();
   const fed: FederationController | undefined = app?.federation;
-  const hasOtherOnline = (fed?.machines ?? []).some((machine) => !machine.isSelf && machine.online);
+  const hasOtherOnline = hasOnlineShareTargets(fed);
   if (!chatId || !filePath) return null;
   return (
     <span className="peerPreviewActions line">
@@ -131,6 +173,7 @@ export function WorkspaceDirectoryUpload({
 
   async function handleFiles(files: readonly File[]): Promise<void> {
     if (!chatId || busy || files.length === 0) return;
+    const batchPrefix = currentApiPrefix();
     setBusy(true);
     setError('');
     let uploadedAny = false;
@@ -143,20 +186,22 @@ export function WorkspaceDirectoryUpload({
           name: file.name,
           targetLabel: subdir ? `工作区 ${subdir}` : '工作区根目录',
           total: file.size,
-          channel: 'direct'
+          channel: 'direct',
+          scopePrefix: batchPrefix
         });
         try {
           await uploadChatFile({
             chatId,
             file,
             targetSubdir: subdir,
+            basePrefix: batchPrefix,
             taskId,
             legacyFallback: false
           });
           finishTransfer(taskId);
           uploadedAny = true;
         } catch (uploadErr: any) {
-          if (uploadErr?.code === 'aborted') {
+          if (isTransferCancelledError(uploadErr)) {
             /* cancellation is already reflected in the transfer dock */
           } else {
             failTransfer(taskId, uploadErr?.message || '上传失败');
@@ -166,7 +211,7 @@ export function WorkspaceDirectoryUpload({
       }
     } finally {
       setBusy(false);
-      if (uploadedAny) {
+      if (uploadedAny && currentApiPrefix() === batchPrefix) {
         onUploaded?.();
         notice('文件已上传到工作区');
       }
@@ -220,6 +265,65 @@ export interface WorkspaceShareModalProps {
   readonly close: () => void;
 }
 
+interface ShareRequest {
+  readonly sourceChatId?: string;
+  readonly sourcePath: string;
+  readonly targetMachineId: string;
+  readonly targetLabel: string;
+  readonly sourceName: string;
+  readonly placement: PeerPlacement;
+  readonly targetDirectory?: string;
+  readonly targetRelativePath?: string;
+  readonly isFolder: boolean;
+}
+
+interface RelayDetail {
+  readonly sizeBytes?: number;
+  readonly softSingleLimitBytes?: number;
+  readonly message?: string;
+}
+
+function sourceNameForPath(sourcePath: string): string {
+  const clean = sourcePath.replace(/\/+$/, '');
+  const parts = clean.split('/');
+  return parts[parts.length - 1] || clean || 'file';
+}
+
+function isRelayConfirmError(err: any): boolean {
+  return Boolean(err && err.status === 409 && err.code === 'relay_confirmation_required');
+}
+
+function isLegacyTransferRouteMissingError(err: any): boolean {
+  if (!err) return false;
+  if (err.status === 415 && err.code === 'json_required') return true;
+  if (
+    err.status === 404 &&
+    err.code !== 'chat_not_found' &&
+    err.code !== 'workspace_path_not_found' &&
+    err.code !== 'machine_not_found'
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function relayDetailOf(err: any): RelayDetail {
+  const detail = err?.detail || {};
+  return {
+    ...(typeof err?.sizeBytes === 'number'
+      ? { sizeBytes: err.sizeBytes }
+      : typeof detail.sizeBytes === 'number'
+        ? { sizeBytes: detail.sizeBytes }
+        : {}),
+    ...(typeof err?.softSingleLimitBytes === 'number'
+      ? { softSingleLimitBytes: err.softSingleLimitBytes }
+      : typeof detail.softSingleLimitBytes === 'number'
+        ? { softSingleLimitBytes: detail.softSingleLimitBytes }
+        : {}),
+    message: typeof err?.message === 'string' ? err.message : undefined
+  };
+}
+
 export function WorkspaceShareModal({
   sourcePath,
   isFolder = false,
@@ -230,8 +334,14 @@ export function WorkspaceShareModal({
   const app = useApp();
   const fed: FederationController | undefined = app?.federation;
   const onlineTargets = useMemo(
-    () => (fed?.machines ?? []).filter((machine) => !machine.isSelf && machine.online),
-    [fed?.machines]
+    () => onlineShareTargets(fed),
+    [
+      fed?.machines,
+      fed?.activeMachineId,
+      fed?.isRemoteMachine,
+      fed?.activeMachine?.machineId,
+      fed?.selfMachine?.machineId
+    ]
   );
   const targetKey = onlineTargets.map((machine) => machine.machineId).join('|');
   const [targetId, setTargetId] = useState(() => onlineTargets[0]?.machineId || '');
@@ -239,6 +349,30 @@ export function WorkspaceShareModal({
   const [targetDirectory, setTargetDirectory] = useState(directory || '');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const [relayConfirm, setRelayConfirm] = useState<{
+    readonly taskId: string;
+    readonly detail: RelayDetail;
+  } | null>(null);
+
+  const aliveRef = useRef(true);
+  const handedOffRef = useRef(false);
+  const timerRef = useRef<number | null>(null);
+  const lastTaskIdRef = useRef<string>('');
+
+  function clearHandoffTimer(): void {
+    if (timerRef.current !== null) {
+      clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
+  }
+
+  useEffect(() => {
+    aliveRef.current = true;
+    return () => {
+      aliveRef.current = false;
+      clearHandoffTimer();
+    };
+  }, []);
 
   useEffect(() => {
     if (!onlineTargets.some((machine) => machine.machineId === targetId)) {
@@ -254,137 +388,311 @@ export function WorkspaceShareModal({
     hint: `${platformLabel(machine.platform)} · 在线`
   }));
 
+  function canUseLegacyFallback(req: ShareRequest, basePrefix: string): boolean {
+    return (
+      req.placement === 'inbox' &&
+      !req.isFolder &&
+      basePrefix === '/api/' &&
+      !fed?.isRemoteMachine &&
+      !fed?.activeMachineId
+    );
+  }
+
+  function legacyUpgradeMessage(req: ShareRequest): Error {
+    if (req.isFolder) {
+      return new Error(
+        '当前目标机器服务尚未升级对等文件传输接口，暂不支持跨机发送文件夹；请先升级目标机器服务端。'
+      );
+    }
+    if (req.placement === 'workspace_relative') {
+      return new Error(
+        '当前目标机器服务尚未升级对等文件传输接口，无法同步到对方同名项目路径；请先升级目标机器服务端。'
+      );
+    }
+    return new Error(
+      '当前目标机器服务尚未升级对等文件传输接口，且当前来源为远端机器，无法回退旧版接口；请先升级目标机器服务端。'
+    );
+  }
+
+  function beginHandoffTimer(taskId: string): void {
+    clearHandoffTimer();
+    timerRef.current = window.setTimeout(() => {
+      timerRef.current = null;
+      const task = getTransferTask(taskId);
+      if (task && task.status === 'active') {
+        updateTransfer(taskId, { streamingStarted: true });
+      }
+      if (aliveRef.current && !handedOffRef.current) {
+        handedOffRef.current = true;
+        setBusy(false);
+        close();
+      }
+    }, 250);
+  }
+
+  async function launchAttempt(
+    allowRelay: boolean,
+    useLegacy: boolean,
+    taskId: string,
+    req: ShareRequest,
+    basePrefix: string
+  ): Promise<void> {
+    const existing = getTransferTask(taskId);
+    if (!existing || existing.status === 'cancelled') return;
+    const controller = new AbortController();
+    setTransferCancel(taskId, () => {
+      try {
+        controller.abort();
+      } catch {
+        /* ignore abort failures */
+      }
+    });
+    const modalOpen = aliveRef.current && !handedOffRef.current;
+    updateTransfer(taskId, {
+      status: 'active',
+      streamingStarted: modalOpen ? false : true,
+      message: undefined
+    });
+    if (modalOpen) beginHandoffTimer(taskId);
+    await attempt(allowRelay, useLegacy, taskId, req, basePrefix, controller);
+  }
+
   async function attempt(
     allowRelay: boolean,
     useLegacy: boolean,
     taskId: string,
-    machine: FederationMachine
+    req: ShareRequest,
+    basePrefix: string,
+    controller: AbortController
   ): Promise<void> {
-    const machineLabel = machine.label;
-    const currentPlacement = placement;
-    const currentDirectory = targetDirectory.trim();
-    const currentSourcePath = sourcePath;
     try {
       if (!useLegacy) {
         try {
-          const result = await sendPeerTransfer({
-            ...(sourceChatId ? { sourceChatId } : {}),
-            sourcePath: currentSourcePath,
-            targetMachineId: machine.machineId,
-            placement: currentPlacement,
-            ...(currentPlacement === 'workspace_relative'
-              ? { targetDirectory: currentDirectory, targetRelativePath: currentSourcePath }
-              : {}),
-            confirmRelay: allowRelay
-          });
+          const result = await sendPeerTransfer(
+            {
+              ...(req.sourceChatId ? { sourceChatId: req.sourceChatId } : {}),
+              sourcePath: req.sourcePath,
+              targetMachineId: req.targetMachineId,
+              placement: req.placement,
+              ...(req.placement === 'workspace_relative'
+                ? {
+                    targetDirectory: req.targetDirectory,
+                    targetRelativePath: req.targetRelativePath
+                  }
+                : {}),
+              confirmRelay: allowRelay
+            },
+            { basePrefix, signal: controller.signal }
+          );
+          clearHandoffTimer();
+          if (
+            controller.signal.aborted ||
+            getTransferTask(taskId)?.status === 'cancelled'
+          ) {
+            return;
+          }
           const job = result.job;
           if (job && typeof job === 'object') {
-            const jobId =
-              typeof job.jobId === 'string'
-                ? job.jobId
-                : typeof job.id === 'string'
-                  ? job.id
-                  : undefined;
-            const status = applyServerJobToTask(taskId, job);
-            if (status === undefined || status === 'active') {
-              updateTransfer(taskId, {
-                status: 'active',
-                ...(jobId ? { serverJobId: jobId } : {})
-              });
+            applyServerJobToTask(taskId, job);
+            const after = getTransferTask(taskId);
+            if (after && after.status === 'active') {
+              updateTransfer(taskId, { streamingStarted: true, cancel: undefined });
+              notice(`已开始发送到「${req.targetLabel}」`);
+            } else if (after && after.status === 'done') {
+              notice(`已发送 ${req.sourceName} 到「${req.targetLabel}」`);
             }
-            notice(`已开始发送到「${machineLabel}」`);
           } else {
             finishTransfer(taskId);
-            notice(`已发送 ${base(currentSourcePath)} 到「${machineLabel}」`);
+            notice(`已发送 ${req.sourceName} 到「${req.targetLabel}」`);
           }
-          setBusy(false);
-          close();
+          if (aliveRef.current && !handedOffRef.current) {
+            setBusy(false);
+            close();
+          }
           return;
         } catch (sendErr: any) {
-          if (sendErr?.status === 409 && sendErr?.code === 'relay_confirmation_required') {
-            if (!allowRelay) {
-              requestRelayConfirm(
-                taskId,
-                {
-                  sizeBytes: sendErr.sizeBytes,
-                  softSingleLimitBytes: sendErr.softSingleLimitBytes,
-                  message: sendErr.message
-                },
-                () => {
-                  void attempt(true, false, taskId, machine);
-                }
-              );
+          if (
+            isTransferCancelledError(sendErr) ||
+            controller.signal.aborted ||
+            getTransferTask(taskId)?.status === 'cancelled'
+          ) {
+            if (sendErr?.code === 'transfer_cancelled') {
+              const cancelledJob = sendErr?.detail?.job;
+              if (cancelledJob && typeof cancelledJob === 'object') {
+                applyServerJobToTask(taskId, cancelledJob);
+              } else if (getTransferTask(taskId)?.status !== 'cancelled') {
+                updateTransfer(taskId, {
+                  status: 'cancelled',
+                  cancel: undefined,
+                  onConfirmRelay: undefined,
+                  relayConfirm: undefined,
+                  bytesPerSecond: 0,
+                  error: undefined,
+                  message: undefined
+                });
+              }
+            }
+            clearHandoffTimer();
+            if (aliveRef.current && !handedOffRef.current) {
               setBusy(false);
               close();
+            }
+            return;
+          }
+          if (isRelayConfirmError(sendErr)) {
+            if (!allowRelay) {
+              const detail = relayDetailOf(sendErr);
+              requestRelayConfirm(taskId, detail, () => {
+                void launchAttempt(true, false, taskId, req, basePrefix);
+              });
+              clearHandoffTimer();
+              if (aliveRef.current && !handedOffRef.current) {
+                setBusy(false);
+                setRelayConfirm({ taskId, detail });
+              }
               return;
             }
             throw sendErr;
           }
-          if (sendErr?.status === 404) {
-            await legacyAttempt(allowRelay, taskId, machine);
+          if (isLegacyTransferRouteMissingError(sendErr)) {
+            if (!canUseLegacyFallback(req, basePrefix)) {
+              throw legacyUpgradeMessage(req);
+            }
+            clearHandoffTimer();
+            await legacyAttempt(allowRelay, taskId, req, basePrefix, controller);
             return;
           }
           throw sendErr;
         }
       }
-      await legacyAttempt(allowRelay, taskId, machine);
+      clearHandoffTimer();
+      await legacyAttempt(allowRelay, taskId, req, basePrefix, controller);
     } catch (err: any) {
-      failTransfer(taskId, err?.message || '发送失败');
-      setError(err?.message || '发送失败');
-      setBusy(false);
+      clearHandoffTimer();
+      if (
+        isTransferCancelledError(err) ||
+        controller.signal.aborted ||
+        getTransferTask(taskId)?.status === 'cancelled'
+      ) {
+        if (err?.code === 'transfer_cancelled' && getTransferTask(taskId)?.status !== 'cancelled') {
+          const cancelledJob = err?.detail?.job;
+          if (cancelledJob && typeof cancelledJob === 'object') {
+            applyServerJobToTask(taskId, cancelledJob);
+          } else {
+            updateTransfer(taskId, {
+              status: 'cancelled',
+              cancel: undefined,
+              onConfirmRelay: undefined,
+              relayConfirm: undefined,
+              bytesPerSecond: 0,
+              error: undefined,
+              message: undefined
+            });
+          }
+        }
+        if (aliveRef.current && !handedOffRef.current) {
+          setBusy(false);
+          close();
+        }
+        return;
+      }
+      const message = err?.message || '发送失败';
+      failTransfer(taskId, message);
+      if (aliveRef.current && !handedOffRef.current) {
+        setError(message);
+        setBusy(false);
+      } else {
+        notice(message);
+      }
     }
   }
 
   async function legacyAttempt(
     allowRelay: boolean,
     taskId: string,
-    machine: FederationMachine
+    req: ShareRequest,
+    basePrefix: string,
+    controller: AbortController
   ): Promise<void> {
-    const machineLabel = machine.label;
-    if (!fed?.sendWorkspaceFile) {
-      throw Object.assign(new Error('当前服务端不支持跨机发送'), {
-        status: 404,
-        code: 'send_unsupported'
-      });
-    }
     const fromMachineId =
-      fed.selfMachine?.machineId || fed.machines.find((item) => item.isSelf)?.machineId || '';
-    const outcome = await fed.sendWorkspaceFile({
+      fed?.selfMachine?.machineId ||
+      fed?.machines.find((machine) => machine.isSelf)?.machineId ||
+      '';
+    const legacyPayload = {
       fromMachineId,
-      toMachineId: machine.machineId,
-      ...(sourceChatId ? { sourceChatId } : {}),
-      sourcePath,
+      toMachineId: req.targetMachineId,
+      ...(req.sourceChatId ? { sourceChatId: req.sourceChatId } : {}),
+      sourcePath: req.sourcePath,
       confirmRelay: allowRelay
-    });
+    };
+    let outcome: any = null;
+    if (fed?.sendWorkspaceFile) {
+      try {
+        outcome = await fed.sendWorkspaceFile(legacyPayload);
+      } catch (legacyErr: any) {
+        if (isRelayConfirmError(legacyErr)) {
+          outcome = { kind: 'confirm_relay', detail: relayDetailOf(legacyErr) };
+        } else {
+          throw legacyErr;
+        }
+      }
+    }
+    if (
+      !outcome ||
+      typeof outcome !== 'object' ||
+      (outcome.kind !== 'sent' && outcome.kind !== 'confirm_relay')
+    ) {
+      try {
+        const data = await scopedApi(
+          basePrefix,
+          'federation/transfers',
+          legacyPayload,
+          'POST',
+          { signal: controller.signal }
+        );
+        outcome = { kind: 'sent', transfer: data?.transfer ?? data };
+      } catch (legacyErr: any) {
+        if (isRelayConfirmError(legacyErr)) {
+          outcome = { kind: 'confirm_relay', detail: relayDetailOf(legacyErr) };
+        } else {
+          throw legacyErr;
+        }
+      }
+    }
     if (outcome.kind === 'confirm_relay') {
       if (allowRelay) {
-        throw Object.assign(new Error(outcome.detail.message || '中转发送被拒绝'), {
+        throw Object.assign(new Error(outcome.detail?.message || '中转发送被拒绝'), {
           status: 409,
           code: 'relay_confirmation_required'
         });
       }
-      requestRelayConfirm(
-        taskId,
-        {
-          sizeBytes: outcome.detail.sizeBytes,
-          softSingleLimitBytes: outcome.detail.softSingleLimitBytes,
-          hardMonthlyLimitBytes: outcome.detail.hardMonthlyLimitBytes,
-          relayTotalBytes: outcome.detail.relayTotalBytes,
-          message: outcome.detail.message
-        },
-        () => {
-          void attempt(true, true, taskId, machine);
-        }
-      );
-      setBusy(false);
-      close();
+      const detail: RelayDetail = {
+        sizeBytes: outcome.detail?.sizeBytes,
+        softSingleLimitBytes: outcome.detail?.softSingleLimitBytes,
+        message: outcome.detail?.message
+      };
+      requestRelayConfirm(taskId, detail, () => {
+        void launchAttempt(true, true, taskId, req, basePrefix);
+      });
+      clearHandoffTimer();
+      if (aliveRef.current && !handedOffRef.current) {
+        setBusy(false);
+        setRelayConfirm({ taskId, detail });
+      }
       return;
     }
-    const channel = channelFromRoute(outcome.transfer.routeUsed);
+    if (controller.signal.aborted || getTransferTask(taskId)?.status === 'cancelled') {
+      return;
+    }
+    clearHandoffTimer();
+    const transfer = outcome.transfer || {};
+    const channel = channelFromRoute(transfer.routeUsed);
     finishTransfer(taskId, { ...(channel ? { channel } : {}) });
-    notice(`已发送 ${base(sourcePath)} 到「${machineLabel}」`);
-    setBusy(false);
-    close();
+    notice(`已发送 ${req.sourceName} 到「${req.targetLabel}」`);
+    if (aliveRef.current && !handedOffRef.current) {
+      setBusy(false);
+      close();
+    }
   }
 
   async function startSend(event?: FormEvent): Promise<void> {
@@ -398,18 +706,59 @@ export function WorkspaceShareModal({
       setError('请填写对方机器上的工作区路径');
       return;
     }
+    const basePrefix = currentApiPrefix();
+    const sourceName = sourceNameForPath(sourcePath);
+    const req: ShareRequest = {
+      ...(sourceChatId ? { sourceChatId } : {}),
+      sourcePath,
+      targetMachineId: targetMachine.machineId,
+      targetLabel: targetMachine.label,
+      sourceName,
+      placement,
+      ...(placement === 'workspace_relative'
+        ? { targetDirectory: targetDirectory.trim(), targetRelativePath: sourcePath }
+        : {}),
+      isFolder
+    };
     const taskId = 'send:' + targetMachine.machineId + ':' + id();
+    lastTaskIdRef.current = taskId;
+    handedOffRef.current = false;
     beginTransfer({
       id: taskId,
       kind: 'send',
-      name: base(sourcePath),
+      name: sourceName,
+      sourceName,
+      direction: 'send',
       targetLabel: targetMachine.label,
       targetMachineId: targetMachine.machineId,
+      scopePrefix: basePrefix,
+      streamingStarted: false,
       channel: 'auto'
     });
     setBusy(true);
     setError('');
-    await attempt(false, false, taskId, targetMachine);
+    setRelayConfirm(null);
+    await launchAttempt(false, false, taskId, req, basePrefix);
+  }
+
+  function handleFooterCancel(): void {
+    const pendingInline = relayConfirm;
+    if (pendingInline) {
+      cancelTransfer(pendingInline.taskId);
+      setRelayConfirm(null);
+      setBusy(false);
+      close();
+      return;
+    }
+    const taskId = lastTaskIdRef.current;
+    if (busy && taskId) {
+      const task = getTransferTask(taskId);
+      if (task && task.status !== 'done' && task.status !== 'error' && task.status !== 'cancelled') {
+        cancelTransfer(taskId);
+      }
+      setBusy(false);
+    }
+    close();
   }
 
   const targetDirHint = targetDirectory.trim()
@@ -422,6 +771,52 @@ export function WorkspaceShareModal({
         {error && (
           <div className="peerError" role="alert">
             {error}
+          </div>
+        )}
+        {relayConfirm && (
+          <div className="peerRelayConfirm" role="alertdialog" aria-label="中转确认">
+            <span>超过直传/免确认阈值，确认走中转继续发送</span>
+            {(typeof relayConfirm.detail.sizeBytes === 'number' ||
+              typeof relayConfirm.detail.softSingleLimitBytes === 'number') && (
+              <small>
+                {typeof relayConfirm.detail.sizeBytes === 'number'
+                  ? `文件 ${formatBytes(relayConfirm.detail.sizeBytes)}`
+                  : ''}
+                {typeof relayConfirm.detail.sizeBytes === 'number' &&
+                typeof relayConfirm.detail.softSingleLimitBytes === 'number'
+                  ? ' · '
+                  : ''}
+                {typeof relayConfirm.detail.softSingleLimitBytes === 'number'
+                  ? `免确认阈值 ${formatBytes(relayConfirm.detail.softSingleLimitBytes)}`
+                  : ''}
+              </small>
+            )}
+            <div className="line wrap">
+              <button
+                type="button"
+                className="primary peerConfirmRelayBtn"
+                onClick={() => {
+                  const pending = relayConfirm;
+                  setRelayConfirm(null);
+                  setBusy(true);
+                  confirmRelayTransfer(pending.taskId);
+                }}
+              >
+                确认走中转继续发送
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const pending = relayConfirm;
+                  setRelayConfirm(null);
+                  cancelTransfer(pending.taskId);
+                  setBusy(false);
+                  close();
+                }}
+              >
+                取消
+              </button>
+            </div>
           </div>
         )}
         <div className="peerShareSource">
@@ -483,13 +878,13 @@ export function WorkspaceShareModal({
         )}
 
         <div className="modalFoot">
-          <button type="button" onClick={close}>
+          <button type="button" onClick={handleFooterCancel}>
             取消
           </button>
           <button
             type="button"
             className="primary"
-            disabled={busy || !targetMachine}
+            disabled={busy || !targetMachine || Boolean(relayConfirm)}
             onClick={() => void startSend()}
           >
             {busy ? '发送中…' : '发送'}
