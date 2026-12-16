@@ -4,7 +4,7 @@ import {visibleText} from './task-space/shareText'
 import {Share2,Copy,Mail,Square,ExternalLink,Columns3,Settings2} from 'lucide-react'
 import {TerminalProvider,TerminalTrigger,TerminalDrawer} from './workspace-terminal/WorkspaceTerminal'
 import { useState, useEffect, useLayoutEffect, useRef, useCallback } from 'react';
-import { Folder, GitBranch, Plus, PanelLeft, PanelRight, Pin, Archive, ArchiveRestore, Trash2, Pencil, ChevronDown, ChevronRight, ChevronsDownUp, ShieldCheck, ListChecks, SquarePen, MessagesSquare, Download, FileClock, X, GitCompare, Files, GitPullRequest, CheckCircle2, Circle, FolderOpen,Search,RotateCcw,Sparkles,Check,ChevronDown as Down,PanelRightOpen,ListFilter,Clock3,Folders,Waypoints } from 'lucide-react';
+import { Folder, GitBranch, Plus, PanelLeft, PanelRight, Pin, Archive, ArchiveRestore, Trash2, Pencil, ChevronDown, ChevronRight, ChevronsDownUp, ShieldCheck, ListChecks, SquarePen, MessagesSquare, Download, FileClock, X, GitCompare, Files, GitPullRequest, CheckCircle2, Circle, FolderOpen,Search,RotateCcw,Sparkles,Check,ChevronDown as Down,PanelRightOpen,ListFilter,Clock3,Folders,Waypoints,Server } from 'lucide-react';
 import {ProjectNav,TaskSpace} from './task-space/TaskSpace'
 import {ShareTrigger,openShare} from './task-space/Sharing'
 import { Directory } from './Directory';
@@ -14,7 +14,7 @@ import { Drawer } from './Drawer';
 import {Trace} from './Trace'
 import {Activity} from 'lucide-react'
 import { Stream } from './Stream';
-import { MachineScopePill } from './federation/MachineModal';
+import { MachineRangeFilter, MachineChatGroups, useFederatedChatView, isMachineInRange } from './federation/PanoramaWidgets';
 import { usePageVisible } from './remote-access/RemoteAccess';
 const TERMINAL_INPUT_STATUSES = new Set([
   'succeeded',
@@ -608,6 +608,10 @@ function ChatRow({c}:any){
 }
 function Side(){
  const app=useApp(),{chats,roles,view,setView,fresh,side,go,command,mob}=app
+ const fed=app.federation,federated=Boolean(fed?.isFederated)
+ const [effectiveView,setEffectiveView]=useFederatedChatView(federated,view,setView)
+ const activeScopeMachineId=fed?.activeScopeMachineId||fed?.selfMachine?.machineId||''
+ const outOfRange=Boolean(federated&&activeScopeMachineId&&!isMachineInRange(fed,'chats',activeScopeMachineId))
  const [arch,A]=useState(false),[size,W]=saved('tree-width',292)
  const [folded,setFolded]=useState<Record<string,boolean>>(readFoldedGroups)
  const toggleFold=useCallback((fk:string)=>{
@@ -638,19 +642,25 @@ function Side(){
  const pins=arch?[]:all.filter(c=>c.pinnedAt),rest=all.filter(c=>!c.pinnedAt)
  const group=(cs,fn,render)=>[...new Set<string>(cs.map(fn))].map(k=>render(k,cs.filter(c=>fn(c)===k)))
  function create(cs){const first=cs[0],tag={main:first.topic,sub:first.subtopic,branch:topics(app,first).branch};fresh(first.roleId,first.directory,{tag})}
+ const viewOptions=federated
+  ?[{key:2,text:'按机器',I:Server},{key:0,text:'按工作区',I:Folders},{key:1,text:'最近活跃的 Agent',I:Clock3}]
+  :[{key:1,text:'最近活跃的 Agent',I:Clock3},{key:0,text:'按工作区',I:Folders}]
  return <aside className="side" style={{width:size}}>
- <header className="line"><strong className="grow">SIDERA</strong><MachineScopePill/>
+ <header className="line"><strong className="grow">SIDERA</strong>
  <Pop width={218} button={<button className="icon mode" aria-label="显示方式" title="显示方式"><ListFilter/></button>}>{close=><div className="viewMenu">
  <small>显示方式</small>
- {[{key:1,text:'最近活跃的 Agent',I:Clock3},{key:0,text:'按工作区',I:Folders}].map(({key,text,I})=>
-  <button key={key} aria-pressed={view===key} onClick={()=>{setView(key);close()}}><I/><span className="grow">{text}</span>{view===key&&<Check/>}</button>)}
+ {viewOptions.map(({key,text,I})=>
+  <button key={key} aria-pressed={effectiveView===key} onClick={()=>{setEffectiveView(key);close()}}><I/><span className="grow">{text}</span>{effectiveView===key&&<Check/>}</button>)}
  </div>}</Pop>
  <Icon i={PanelLeft} label="收起侧栏" doIt={()=>{side(false);mob(false)}}/></header>
+ <MachineRangeFilter section="chats"/>
  <div className="line launch"><button className="grow" onClick={command}><Search/><span className="grow">搜索对话</span><kbd>⌘ K</kbd></button><Icon i={SquarePen} label="新建对话" doIt={()=>fresh()}/></div>
 
  <div className="scroll grow outline">
+ {outOfRange&&<div className="fedOutOfRange line" role="status"><span className="grow">当前实例不在筛选内</span><button type="button" className="border" onClick={()=>fed?.locateMachineInFilter('chats',activeScopeMachineId)}>定位</button></div>}
+ {federated&&effectiveView===2?<MachineChatGroups archived={arch}/>:<>
  {pins.length>0&&<Group rows={pins} level="fixed" name="置顶" icon={<Pin/>} foldKey="fixed:pins" fold={Boolean(folded['fixed:pins'])} onToggleFold={toggleFold}>{rows(pins)}</Group>}
- {view===1&&!arch?<><small className="recentLabel">最近活跃</small>{rows(rest)}</>:group(all,c=>JSON.stringify([topics(app,c).path,topics(app,c).main]),(key,cs)=>{
+ {effectiveView===1&&!arch?<><small className="recentLabel">最近活跃</small>{rows(rest)}</>:group(all,c=>JSON.stringify([topics(app,c).path,topics(app,c).main]),(key,cs)=>{
  const {main:name,path}=topics(app,cs[0])
  const visible=cs.filter(c=>arch||!c.pinnedAt).sort((a,b)=>Number(topics(app,b).branch==='main')-Number(topics(app,a).branch==='main'))
  if(!visible.length&&(!path||arch))return null
@@ -673,7 +683,8 @@ function Side(){
     icon={xs.some(x=>topics(app,x).linked)?<Waypoints/>:<GitBranch/>} add={()=>create(xs)}>{renderSubRows(xs)}</Group>
  })}
  </Group>)})}
- {!all.length&&<Empty>暂无{arch?'归档':''}对话</Empty>}
+ </>}
+ {!(federated&&effectiveView===2)&&!all.length&&<Empty>暂无{arch?'归档':''}对话</Empty>}
  </div>
  <footer className="line"><button className="grow" onClick={()=>A(!arch)}><Archive/>{arch?'返回对话':'已归档'}</button>
 
@@ -1100,6 +1111,7 @@ function Conversation() {
         draft,
         write,
         dir,
+        setDir: dirSet,
         editDir,attach,setAttach,
         reload: () => reload(t => t + 1),
         bottom,

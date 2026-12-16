@@ -2,7 +2,7 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { parse, type AtRule, type Declaration, type Rule } from 'postcss';
-import { act, type ReactNode } from 'react';
+import { act, useRef, useState, type ReactNode } from 'react';
 import { flushSync } from 'react-dom';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -20,7 +20,8 @@ vi.mock('../Drawer', () => ({
 }));
 
 vi.mock('../Stream', () => ({
-  Stream: () => null
+  Stream: () => null,
+  Rich: ({ text }: any) => <pre>{text}</pre>
 }));
 
 vi.mock('../Trace', () => ({
@@ -58,6 +59,25 @@ import {
   MachineRailButton,
   OfflineSnapshotBanner
 } from './MachineModal';
+import {
+  computeMachineDisplayMap,
+  MachineRangeFilter,
+  MachineChatGroups,
+  TargetMachinePicker,
+  AssetDistributionBadge,
+  AssetInstanceBar,
+  AssetDistributePopover,
+  SystemsMachineList
+} from './PanoramaWidgets';
+import type {
+  FederationPanorama,
+  PanoramaMachine,
+  PanoramaRoleAsset,
+  PanoramaSkillAsset
+} from './FederationContext';
+import { Studio } from '../Studio';
+import { Runtime, Connections } from '../Systems';
+import { Composer } from '../Composer';
 
 const UI_ROOT = join(process.cwd(), 'ui-redesign');
 const FED_ROOT = join(UI_ROOT, 'src', 'federation');
@@ -244,6 +264,228 @@ function contrastRatio(hexA: string, hexB: string): number {
   return (bright + 0.05) / (dark + 0.05);
 }
 
+function makePanoramaMachine(
+  machineId: string,
+  overrides: Partial<Omit<PanoramaMachine, 'counts'>> & {
+    counts?: Partial<PanoramaMachine['counts']>;
+  } & Record<string, any> = {}
+): PanoramaMachine {
+  const online = overrides.online ?? true;
+  const isSelf = overrides.isSelf ?? false;
+  const snapshotUpdatedAt = overrides.snapshotUpdatedAt ?? null;
+  const reachability =
+    overrides.reachability ??
+    (isSelf ? 'local' : online ? 'online' : snapshotUpdatedAt ? 'offline_snapshot' : 'unreachable_unknown');
+  const label = overrides.label ?? machineId;
+  const chats = overrides.chats ?? [];
+  const projects = overrides.projects ?? [];
+  const needsFromChats = chats.filter((c: any) => c.needsAttention && c.status !== 'archived').length;
+  const needsFromProjects = projects.reduce((sum: number, p: any) => sum + Number(p.needsMeCount || 0), 0);
+  return {
+    machineId,
+    label,
+    alias: overrides.alias ?? null,
+    hostname: overrides.hostname ?? `${machineId}.local`,
+    platform: overrides.platform ?? 'linux',
+    isSelf,
+    online,
+    reachability,
+    snapshotUpdatedAt,
+    lastSeenAt: overrides.lastSeenAt ?? '2026-12-16T06:00:00.000Z',
+    queuedOutboxCount: overrides.queuedOutboxCount ?? 0,
+    counts: {
+      needsMeCount: overrides.counts?.needsMeCount ?? Math.max(needsFromChats, needsFromProjects),
+      runningChatCount:
+        overrides.counts?.runningChatCount ??
+        chats.filter((c: any) => c.isRunning && c.status !== 'archived').length,
+      projectCount: overrides.counts?.projectCount ?? projects.length,
+      chatCount: overrides.counts?.chatCount ?? chats.filter((c: any) => c.status !== 'archived').length,
+      runtimeUpdateCount: overrides.counts?.runtimeUpdateCount ?? null,
+      runtimeIssueCount: overrides.counts?.runtimeIssueCount ?? 0,
+      connectionIssueCount: overrides.counts?.connectionIssueCount ?? null,
+      ...overrides.counts
+    },
+    projects,
+    chats,
+    runtimesSummary: overrides.runtimesSummary ?? {
+      totalCount: 0,
+      availableCount: 0,
+      issueCount: overrides.counts?.runtimeIssueCount ?? 0,
+      updatableCount: overrides.counts?.runtimeUpdateCount ?? null
+    },
+    connectionsSummary: overrides.connectionsSummary ?? {
+      mcpCount: 0,
+      mcpIssueCount: 0,
+      credentialCount: null,
+      memoryCount: null,
+      hasFullVisibility: true
+    }
+  };
+}
+
+function makePanorama(
+  machines: PanoramaMachine[],
+  overrides: Partial<FederationPanorama> & Record<string, any> = {}
+): FederationPanorama {
+  const self = machines.find((m) => m.isSelf) || machines[0];
+  return {
+    generatedAt: '2026-12-16T06:00:00.000Z',
+    selfMachineId: self?.machineId || '',
+    isFederated: overrides.isFederated ?? machines.length > 1,
+    machines,
+    roleAssets: overrides.roleAssets ?? [],
+    skillAssets: overrides.skillAssets ?? []
+  };
+}
+
+function makeMockFederation(panorama: FederationPanorama, overrides: Record<string, any> = {}): FederationController {
+  const machines = panorama.machines;
+  const self = machines.find((m) => m.isSelf) || machines[0];
+  const displayMap = computeMachineDisplayMap(
+    machines.map((m) => ({ machineId: m.machineId, label: m.label, alias: m.alias, hostname: m.hostname }))
+  );
+  const base: any = {
+    supported: true,
+    ready: true,
+    isFederated: panorama.isFederated,
+    status: makeSampleStatus(),
+    panorama,
+    panoramaSupported: true,
+    panoramaSource: 'server',
+    machines,
+    selfMachine: self,
+    activeMachineId: null,
+    activeMachine: self,
+    activeScopeKey: 'self',
+    activeScopeMachineId: self?.machineId || '',
+    isRemoteMachine: false,
+    isOfflineSnapshot: false,
+    snapshotAt: null,
+    displayMap,
+    localDisplayPrefs: {},
+    rangeFilters: {
+      chats: { selectedMachineIds: null, quickActive: false },
+      roles: { selectedMachineIds: null, quickActive: false },
+      skills: { selectedMachineIds: null, quickActive: false }
+    },
+    systemsFilters: {
+      runtimes: { query: '', onlyIssues: false, onlyUpdatable: false },
+      connections: { query: '', onlyIssues: false, onlyUpdatable: false }
+    },
+    outbox: [],
+    transfers: [],
+    openModal: vi.fn(),
+    reloadStatus: vi.fn(async () => base.status),
+    reloadPanorama: vi.fn(async () => panorama),
+    schedulePanoramaRefresh: vi.fn(),
+    selectMachine: vi.fn(),
+    openScopedTarget: vi.fn(),
+    setRangeFilter: vi.fn(),
+    locateMachineInFilter: vi.fn(),
+    setSystemsFilter: vi.fn(),
+    updateMachineDisplay: vi.fn(async () => ({ persisted: 'server' as const })),
+    clearMachineDisplayPref: vi.fn(async () => undefined),
+    distributeCatalog: vi.fn(async () => ({ sourceFingerprint: 'fp', results: [] })),
+    loadOutbox: vi.fn(async () => []),
+    queueOutbox: vi.fn(async () => null),
+    createEnrollment: vi.fn(),
+    connectUplink: vi.fn(),
+    disconnectUplink: vi.fn(),
+    removeMachine: vi.fn(),
+    loadTransfers: vi.fn(async () => []),
+    sendWorkspaceFile: vi.fn(),
+    uploadFileToMachine: vi.fn(),
+    syncCatalog: vi.fn(),
+    updateTrafficLimits: vi.fn(),
+    ...overrides
+  };
+  return base as FederationController;
+}
+
+function useMockFederation(
+  panorama: FederationPanorama,
+  opts: Record<string, any> = {}
+): FederationController {
+  const self = panorama.machines.find((m: any) => m.isSelf) || panorama.machines[0];
+  const [rangeFilters, setRangeFilters] = useState<any>(() => ({
+    chats: { selectedMachineIds: null, quickActive: false },
+    roles: { selectedMachineIds: null, quickActive: false },
+    skills: { selectedMachineIds: null, quickActive: false },
+    ...(opts.rangeFilters || {})
+  }));
+  const [systemsFilters, setSystemsFilters] = useState<any>({
+    runtimes: { query: '', onlyIssues: false, onlyUpdatable: false },
+    connections: { query: '', onlyIssues: false, onlyUpdatable: false },
+    ...(opts.systemsFilters || {})
+  });
+  const [activeScopeMachineId, setActiveScopeMachineId] = useState<string>(
+    opts.activeScopeMachineId || self?.machineId || ''
+  );
+  const liveRef = useRef({ rangeFilters, systemsFilters, activeScopeMachineId });
+  liveRef.current = { rangeFilters, systemsFilters, activeScopeMachineId };
+  const selectMachine = (id: string | null) => {
+    const next = id || self?.machineId || '';
+    opts.onSelectMachine?.(id);
+    setActiveScopeMachineId(next);
+  };
+  const openScopedTarget = (id: string | null, path: string, extra?: any) => {
+    opts.onOpenScopedTarget?.(id, path, extra);
+    const next = id || self?.machineId || '';
+    setActiveScopeMachineId(next);
+    opts.onNavigate?.(path, extra);
+  };
+  const setRangeFilter = (section: any, patch: any) => {
+    opts.onSetRangeFilter?.(section, patch);
+    setRangeFilters((prev: any) => ({ ...prev, [section]: { ...prev[section], ...patch } }));
+  };
+  const locateMachineInFilter = (section: any, machineId: string) => {
+    opts.onLocate?.(section, machineId);
+    setRangeFilters((prev: any) => {
+      const cur = prev[section];
+      const selected = cur.selectedMachineIds
+        ? cur.selectedMachineIds.includes(machineId)
+          ? cur.selectedMachineIds
+          : [...cur.selectedMachineIds, machineId]
+        : null;
+      return { ...prev, [section]: { selectedMachineIds: selected, quickActive: false } };
+    });
+  };
+  const setSystemsFilter = (section: any, patch: any) => {
+    opts.onSetSystemsFilter?.(section, patch);
+    setSystemsFilters((prev: any) => ({ ...prev, [section]: { ...prev[section], ...patch } }));
+  };
+  const activeId = activeScopeMachineId || self?.machineId || '';
+  const displayMap = computeMachineDisplayMap(
+    panorama.machines.map((m: any) => ({
+      machineId: m.machineId,
+      label: m.label,
+      alias: m.alias,
+      hostname: m.hostname
+    }))
+  );
+  return makeMockFederation(panorama, {
+    ...opts,
+    activeScopeMachineId: activeId,
+    activeMachineId: activeId === self?.machineId ? null : activeId,
+    activeMachine: panorama.machines.find((m: any) => m.machineId === activeId) || self,
+    activeScopeKey: activeId === self?.machineId ? 'self' : activeId,
+    isRemoteMachine: activeId !== self?.machineId,
+    displayMap,
+    rangeFilters,
+    systemsFilters,
+    selectMachine,
+    openScopedTarget,
+    setRangeFilter,
+    locateMachineInFilter,
+    setSystemsFilter,
+    distributeCatalog:
+      opts.onDistribute ??
+      vi.fn(async () => ({ sourceFingerprint: 'fp', results: [] })),
+    updateMachineDisplay: opts.onUpdateMachineDisplay ?? vi.fn(async () => ({ persisted: 'server' as const })),
+    clearMachineDisplayPref: opts.onClearMachineDisplayPref ?? vi.fn(async () => undefined)
+  });
+}
+
 beforeEach(() => {
   container = document.createElement('div');
   document.body.appendChild(container);
@@ -253,6 +495,8 @@ beforeEach(() => {
     notices.push((e as CustomEvent<string>).detail);
   };
   window.addEventListener('notice', noticeListener);
+  localStorage.clear();
+  sessionStorage.clear();
   visibilityStateValue = 'visible';
   Object.defineProperty(document, 'visibilityState', {
     configurable: true,
@@ -316,7 +560,7 @@ describe('G2 FEDERATION-MULTI-MACHINE-UI-V1', () => {
     expect(document.body.textContent).toContain('尚未启用多机联邦接口');
   });
 
-  it('switches among 3 machines via MachineRailButton, updates apiUrl scoping, resets runtimeStream, and shows Shelf pill', async () => {
+  it('switches among 3 machines via MachineRailButton, updates apiUrl scoping, resets runtimeStream, and never renders topbar MachineScopePill', async () => {
     const status = makeSampleStatus();
     const openedEventSources: string[] = [];
     const closedEventSources: string[] = [];
@@ -383,6 +627,7 @@ describe('G2 FEDERATION-MULTI-MACHINE-UI-V1', () => {
     await flushMicrotasks();
 
     expect(onScopeChange).toHaveBeenCalledTimes(1);
+    expect(onScopeChange).toHaveBeenCalledWith({ machineId: 'mch_mac', preserveRoute: true });
     expect(latestFed.activeMachineId).toBe('mch_mac');
     expect(apiUrl('chats')).toBe('/api/m/mch_mac/chats');
     expect(apiUrl('cli/orchestration/inbox?chatId=c1')).toBe('/api/m/mch_mac/cli/orchestration/inbox?chatId=c1');
@@ -396,15 +641,14 @@ describe('G2 FEDERATION-MULTI-MACHINE-UI-V1', () => {
     runtimeEvents();
     expect(openedEventSources).toEqual(['/api/ui-events', '/api/m/mch_mac/ui-events']);
 
-    // Shelf pill appears beside SIDERA
-    const pill = container.querySelector('.fedScopePill') as HTMLButtonElement;
-    expect(pill).not.toBeNull();
-    expect(pill.textContent).toContain('MacBook Air');
+    // Topbar global restart-style MachineScopePill is completely removed; rail management remains.
+    expect(container.querySelector('.fedScopePill')).toBeNull();
+    expect(container.querySelector('aside.side header strong')?.textContent).toBe('SIDERA');
 
-    // Clicking pill lets user switch back to self in one click
-    click(pill);
-    const backBtn = [...document.querySelectorAll('.fedPopAction')].find((b) =>
-      b.textContent?.includes('切回本机')
+    // Switching back through the rail pop still restores the unscoped self API URL.
+    click(container.querySelector('.fedRailBtn') as HTMLButtonElement);
+    const backBtn = [...document.querySelectorAll('.fedPopItem')].find((b) =>
+      b.textContent?.includes('杭州 VPS')
     ) as HTMLButtonElement;
     click(backBtn);
     expect(apiUrl('chats')).toBe('/api/chats');
@@ -1429,7 +1673,7 @@ describe('G2 FEDERATION-MULTI-MACHINE-UI-V1', () => {
     expect(container.querySelector('.fedOfflineBanner')).toBeNull();
   });
 
-  it('G2-CR-03 / G2-CR-05 / G2-QA-BLK-01 & 02: renders MachineScopePill in /chats <Side /> and suppresses offline /events SSE without duplicating records on recovery', async () => {
+  it('G2-CR-03 / G2-CR-05 / G2-QA-BLK-01 & 02: removes topbar MachineScopePill in /chats <Side />, renders range filter, and suppresses offline /events SSE without duplicating records on recovery', async () => {
     let csuOnline = false;
     const recordsCalls: string[] = [];
     const openedEventSources: string[] = [];
@@ -1519,12 +1763,11 @@ describe('G2 FEDERATION-MULTI-MACHINE-UI-V1', () => {
     await vi.waitFor(() => expect(recordsCalls).toHaveLength(1));
     await flushMicrotasks();
 
-    // /chats <Side /> must display MachineScopePill beside SIDERA
+    // /chats <Side /> must not display the removed topbar MachineScopePill; range filter takes its place.
     const sideHeader = container.querySelector('aside.side header');
     expect(sideHeader?.querySelector('strong')?.textContent).toBe('SIDERA');
-    const pill = sideHeader?.querySelector('.fedScopePill');
-    expect(pill).not.toBeNull();
-    expect(pill?.textContent).toContain('CSU');
+    expect(container.querySelector('.fedScopePill')).toBeNull();
+    expect(container.querySelector('.side .fedRangeBar')).not.toBeNull();
 
     // Must load snapshot records once and suppress /events EventSource while offline
     expect(recordsCalls).toHaveLength(1);
@@ -1610,5 +1853,1547 @@ describe('G2 FEDERATION-MULTI-MACHINE-UI-V1', () => {
       b.textContent?.includes('同步所选配置到目标机器')
     ) as HTMLButtonElement;
     expect(syncBtn.disabled).toBe(true);
+  });
+});
+
+describe('H2 UNIFIED-MULTI-MACHINE-WORKBENCH-UI-V2', () => {
+  it('H2-REG-01: single-machine non-federated keeps zero range filter bar, zero asset ratio badges and zero instance bar', async () => {
+    const self = makePanoramaMachine('mch_self', {
+      label: '单机工作台',
+      hostname: 'solo.local',
+      isSelf: true,
+      online: true
+    });
+    const panorama = makePanorama([self], {
+      isFederated: false,
+      roleAssets: [
+        {
+          assetKey: 'role:architect',
+          name: '架构师',
+          description: '负责架构设计',
+          avatar: null,
+          ephemeral: false,
+          installedCount: 1,
+          applicableCount: 1,
+          unknownMachineIds: [],
+          hasVariantDiff: false,
+          activeSessionCount: 0,
+          instances: [
+            {
+              machineId: 'mch_self',
+              roleId: 'role_arch',
+              name: '架构师',
+              definitionFingerprint: 'fp_arch',
+              runtimeLabel: null,
+              missingSkillCount: 0,
+              activeSessionCount: 0,
+              archived: false,
+              isSnapshot: false,
+              updatedAt: '2026-12-16T05:00:00.000Z'
+            }
+          ]
+        }
+      ]
+    });
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => jsonResponse({ ok: true, data: [] }))
+    );
+
+    function Harness() {
+      const fed = useMockFederation(panorama, { activeScopeMachineId: 'mch_self' });
+      const appValue = makeBaseApp(fed, {
+        section: 'roles',
+        key: 'role_arch',
+        visit: {},
+        roles: [
+          {
+            roleId: 'role_arch',
+            name: '架构师',
+            description: '负责架构设计',
+            instructions: 'x',
+            runtimeConfigId: 'rc1',
+            revision: 1,
+            archived: false,
+            runnable: true,
+            resources: []
+          }
+        ],
+        res: [],
+        configs: [{ runtimeConfigId: 'rc1', runtimeId: 'rt1', model: { modelId: 'm1' } }],
+        rt: [{ runtimeId: 'rt1', kind: 'codex', brand: { name: 'Codex' } }],
+        seed: {},
+        pulse: 0,
+        prefs: {},
+        keys: [],
+        apps: [],
+        refresh: vi.fn(async () => undefined),
+        fresh: vi.fn(),
+        pop: vi.fn(),
+        close: vi.fn(),
+        command: vi.fn(),
+        mode: 0
+      });
+      return (
+        <ctx.Provider value={appValue}>
+          <MachineRangeFilter section="roles" />
+          <AssetDistributionBadge asset={panorama.roleAssets[0]} kind="role" />
+          <AssetInstanceBar />
+          <SystemsMachineList section="runtimes" />
+          <Studio />
+        </ctx.Provider>
+      );
+    }
+
+    render(<Harness />);
+    await flushMicrotasks();
+
+    expect(container.querySelector('.fedRangeBar')).toBeNull();
+    expect(container.querySelector('.fedAssetSlot')).toBeNull();
+    expect(container.querySelector('.fedAssetBadge')).toBeNull();
+    expect(container.querySelector('.fedAssetInstanceBar')).toBeNull();
+    expect(container.querySelector('.fedSysMachinePanel')).toBeNull();
+    expect(container.textContent).toContain('架构师');
+    expect(container.querySelectorAll('.fedAssetInstanceBar')).toHaveLength(0);
+  });
+
+  it('H2-DYN-01: computeMachineDisplayMap derives dynamic short labels, alias priority and stable collision codes without hardcoded names', () => {
+    const inputs = [
+      { machineId: 'mch_gpu', label: 'gpu-node-07.internal', hostname: 'gpu-node-07.internal' },
+      { machineId: 'mch_iz', label: 'iZbp156lz8r9ztnptknh0uZ', hostname: 'iZbp156lz8r9ztnptknh0uZ' },
+      { machineId: 'mch_alias', label: '杭州阿里云 VPS 枢纽', alias: '杭云', hostname: 'hz-vps-01' },
+      { machineId: 'mch_dup_a', label: '研发工作站', hostname: 'dup-a' },
+      { machineId: 'mch_dup_b', label: '研发工作站', hostname: 'dup-b' },
+      { machineId: 'mch_alias_dup', label: '另一个长名字', alias: '研发', hostname: 'alias-a' }
+    ];
+    const map = computeMachineDisplayMap(inputs);
+    expect(map.get('mch_gpu')!.shortLabel).toBe('gpu…07');
+    expect(map.get('mch_iz')!.shortLabel).toBe('iZ…0uZ');
+    expect(map.get('mch_alias')!.shortLabel).toBe('杭云');
+    expect(map.get('mch_alias')!.fullLabel).toBe('杭州阿里云 VPS 枢纽');
+
+    const dupA = map.get('mch_dup_a')!;
+    const dupB = map.get('mch_dup_b')!;
+    expect(dupA.hasCollision).toBe(true);
+    expect(dupB.hasCollision).toBe(true);
+    expect(dupA.shortLabel).not.toBe(dupB.shortLabel);
+    expect(dupA.shortLabel).toMatch(/#[0-9a-f]{2,}$/);
+    expect(dupB.shortLabel).toMatch(/#[0-9a-f]{2,}$/);
+    expect(dupA.headerLabel).toContain(dupA.collisionCode);
+    expect(dupB.headerLabel).toContain(dupB.collisionCode);
+
+    const reversed = computeMachineDisplayMap([...inputs].reverse());
+    expect(reversed.get('mch_dup_a')!.shortLabel).toBe(dupA.shortLabel);
+    expect(reversed.get('mch_dup_b')!.shortLabel).toBe(dupB.shortLabel);
+    expect(reversed.get('mch_gpu')!.shortLabel).toBe('gpu…07');
+    expect(reversed.get('mch_iz')!.shortLabel).toBe('iZ…0uZ');
+
+    const source = readFileSync(join(FED_ROOT, 'PanoramaWidgets.tsx'), 'utf8');
+    expect(source).not.toMatch(/MacBook|杭州 VPS|CSU/);
+  });
+
+  it('H2-DYN-02: 1 -> 3 -> 15 machines keep one-line MachineRangeFilter with search, multi-select and zero scope mutation', async () => {
+    const makeMachineSet = (count: number) =>
+      Array.from({ length: count }, (_, i) =>
+        makePanoramaMachine(`mch_${i}`, {
+          isSelf: i === 0,
+          label:
+            i === 2
+              ? 'gpu-node-07.internal'
+              : i === 5
+                ? 'iZbp156lz8r9ztnptknh0uZ'
+                : `工作节点 ${String(i).padStart(2, '0')}`,
+          alias: i === 3 ? '杭云' : null,
+          hostname: i === 2 ? 'gpu-node-07.internal' : `host-${String(i).padStart(2, '0')}.local`,
+          online: i < 12,
+          reachability: i < 12 ? 'online' : i < 14 ? 'offline_snapshot' : 'unreachable_unknown',
+          snapshotUpdatedAt: i >= 12 && i < 14 ? '2026-12-16T04:30:00.000Z' : null,
+          counts: { needsMeCount: i === 1 ? 2 : 0, runningChatCount: i === 4 ? 1 : 0 }
+        })
+      );
+
+    const selectSpy = vi.fn();
+    const openScopedSpy = vi.fn();
+    const setFilterSpy = vi.fn();
+
+    function RangeHarness({
+      panorama,
+      activeScopeMachineId
+    }: {
+      panorama: FederationPanorama;
+      activeScopeMachineId: string;
+    }) {
+      const fed = useMockFederation(panorama, {
+        activeScopeMachineId,
+        onSelectMachine: selectSpy,
+        onOpenScopedTarget: openScopedSpy,
+        onSetRangeFilter: setFilterSpy
+      });
+      const appValue = makeBaseApp(fed, {
+        section: 'roles',
+        key: 'role_arch',
+        roles: [],
+        res: [],
+        configs: [],
+        rt: [],
+        seed: {},
+        pulse: 0,
+        refresh: vi.fn(),
+        fresh: vi.fn(),
+        pop: vi.fn(),
+        close: vi.fn(),
+        go: vi.fn()
+      });
+      return (
+        <ctx.Provider value={appValue}>
+          <span data-testid="active-scope">{fed.activeScopeMachineId}</span>
+          <MachineRangeFilter section="chats" />
+        </ctx.Provider>
+      );
+    }
+
+    const pano1 = makePanorama(makeMachineSet(1), { isFederated: true });
+    render(<RangeHarness panorama={pano1} activeScopeMachineId="mch_0" />);
+    await flushMicrotasks();
+    expect(container.querySelector('.fedRangeTrigger')?.textContent).toContain('机器: 全部 (1)');
+    expect(container.querySelector('.fedRangeQuick')?.textContent).toBe('待处理');
+
+    const pano3 = makePanorama(makeMachineSet(3));
+    render(<RangeHarness panorama={pano3} activeScopeMachineId="mch_0" />);
+    await flushMicrotasks();
+    expect(container.querySelector('.fedRangeTrigger')?.textContent).toContain('机器: 全部 (3)');
+
+    const pano15 = makePanorama(makeMachineSet(15));
+    render(<RangeHarness panorama={pano15} activeScopeMachineId="mch_0" />);
+    await flushMicrotasks();
+    expect(container.querySelector('.fedRangeTrigger')?.textContent).toContain('机器: 全部 (15)');
+    expect(container.querySelector('[data-testid="active-scope"]')?.textContent).toBe('mch_0');
+
+    click(container.querySelector('.fedRangeTrigger'));
+    const search = document.querySelector('.fedRangePop input') as HTMLInputElement;
+    expect(search).not.toBeNull();
+    setInputValue(search, 'gpu');
+    await flushMicrotasks();
+    const searchedRows = [...document.querySelectorAll('.fedRangeOptionRow')];
+    expect(searchedRows).toHaveLength(1);
+    expect(searchedRows[0].textContent).toContain('gpu-node-07.internal');
+
+    setInputValue(search, '');
+    await flushMicrotasks();
+    expect(document.querySelectorAll('.fedRangeOptionRow')).toHaveLength(15);
+    click(document.querySelector('.fedRangeAllBtn'));
+    expect(document.querySelector('.fedRangeAllBtn')?.getAttribute('aria-checked')).toBe('false');
+    click(document.querySelector('.fedRangeOptionRow[data-machine-id="mch_2"] .fedRangeOption'));
+    click(document.querySelector('.fedRangeOptionRow[data-machine-id="mch_3"] .fedRangeOption'));
+    const applyBtn = [...document.querySelectorAll('.fedRangePop button')].find((b) =>
+      b.textContent?.includes('应用')
+    ) as HTMLButtonElement;
+    expect(applyBtn.textContent).toContain('应用 (2)');
+    click(applyBtn);
+    await flushMicrotasks();
+
+    expect(setFilterSpy).toHaveBeenCalledWith('chats', { selectedMachineIds: ['mch_2', 'mch_3'] });
+    expect(container.querySelector('.fedRangeTrigger')?.textContent).toContain('已选 2 台');
+    expect(container.querySelector('.fedRangeTrigger')?.textContent).not.toContain('gpu…07');
+    expect(selectSpy).not.toHaveBeenCalled();
+    expect(openScopedSpy).not.toHaveBeenCalled();
+    expect(container.querySelector('[data-testid="active-scope"]')?.textContent).toBe('mch_0');
+
+    // Clearing then selecting a single machine shows its short alias, never a chip wall.
+    click(container.querySelector('.fedRangeTrigger'));
+    const clearBtn = [...document.querySelectorAll('.fedRangePop button')].find((b) =>
+      b.textContent?.includes('清除筛选')
+    ) as HTMLButtonElement;
+    click(clearBtn);
+    await flushMicrotasks();
+    expect(container.querySelector('.fedRangeTrigger')?.textContent).toContain('机器: 全部 (15)');
+
+    click(container.querySelector('.fedRangeTrigger'));
+    click(document.querySelector('.fedRangeAllBtn'));
+    click(document.querySelector('.fedRangeOptionRow[data-machine-id="mch_3"] .fedRangeOption'));
+    click(
+      [...document.querySelectorAll('.fedRangePop button')].find((b) =>
+        b.textContent?.includes('应用')
+      ) as HTMLButtonElement
+    );
+    await flushMicrotasks();
+    expect(container.querySelector('.fedRangeTrigger')?.textContent).toContain('杭云');
+
+    click(container.querySelector('.fedRangeQuick'));
+    expect(setFilterSpy).toHaveBeenLastCalledWith('chats', { quickActive: true });
+    expect(container.querySelector('.fedRangeQuick')?.getAttribute('aria-pressed')).toBe('true');
+
+    // Keyboard Escape closes the popover and restores focus without applying.
+    click(container.querySelector('.fedRangeTrigger'));
+    expect(document.querySelector('.fedRangePop')).not.toBeNull();
+    act(() => {
+      flushSync(() =>
+        document
+          .querySelector('.fedRangePop')!
+          .dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+      );
+    });
+    expect(document.querySelector('.fedRangePop')).toBeNull();
+  });
+
+  it('H2-CHAT-01: desktop /chats groups by machine with <=2 auto-expanded groups, >8 overflow row, cross-machine navigation and pinned badges', async () => {
+    const machines = Array.from({ length: 12 }, (_, i) => {
+      const online = i < 11;
+      const projects =
+        i === 0
+          ? [{ projectKey: '/srv/a', directory: '/srv/a', displayName: 'sidera', activeDemandCount: 1, needsMeCount: 0, updatedAt: null }]
+          : i === 1
+            ? [{ projectKey: '/srv/b', directory: '/srv/b', displayName: 'billing', activeDemandCount: 1, needsMeCount: 2, updatedAt: null }]
+            : i === 2
+              ? [{ projectKey: '/srv/c', directory: '/srv/c', displayName: 'render', activeDemandCount: 0, needsMeCount: 0, updatedAt: null }]
+              : [];
+      const mkChat = (chatId: string, title: string, extra: Record<string, any> = {}) => ({
+        chatId,
+        title,
+        roleId: null,
+        directory: extra.directory ?? null,
+        topic: null,
+        subtopic: null,
+        branch: null,
+        repoRoot: extra.repoRoot ?? null,
+        isWorktree: false,
+        pinnedAt: extra.pinnedAt ?? null,
+        status: 'active',
+        runState: null,
+        isRunning: Boolean(extra.isRunning),
+        needsAttention: Boolean(extra.needsAttention),
+        updatedAt: extra.updatedAt ?? '2026-12-16T05:00:00.000Z'
+      });
+      const chats: any[] = [];
+      if (i === 0) {
+        chats.push(
+          mkChat('chat_m0_pin', '本机置顶对话', {
+            directory: '/srv/a',
+            repoRoot: '/srv/a',
+            pinnedAt: '2026-12-16T05:50:00.000Z'
+          }),
+          mkChat('chat_m0', '本机普通对话', { directory: '/srv/a', repoRoot: '/srv/a' })
+        );
+      }
+      if (i === 1) {
+        chats.push(
+          mkChat('chat_m1_need', '等待处理对话', {
+            directory: '/srv/b',
+            repoRoot: '/srv/b',
+            needsAttention: true,
+            updatedAt: '2026-12-16T05:59:00.000Z'
+          }),
+          mkChat('chat_m1_other', '第二对话', { directory: '/srv/b', repoRoot: '/srv/b' })
+        );
+      }
+      if (i === 2) chats.push(mkChat('chat_m2', '渲染对话', { directory: '/srv/c', repoRoot: '/srv/c' }));
+      if (i >= 3 && i <= 9) chats.push(mkChat(`chat_m${i}`, `节点 ${i} 对话`));
+      if (i === 10) chats.push(mkChat('chat_hidden_need', '隐藏待办对话', { needsAttention: true }));
+      if (i === 11) chats.push(mkChat('chat_offline', '离线快照对话', { needsAttention: true }));
+      return makePanoramaMachine(`mch_${i}`, {
+        label:
+          i === 0
+            ? '杭州 VPS'
+            : i === 2
+              ? '研发工作站'
+              : i === 7
+                ? 'gpu-node-07.internal'
+                : `构建节点 ${String(i).padStart(2, '0')}`,
+        hostname: i === 2 ? 'render-box.local' : `box-${i}.local`,
+        isSelf: i === 0,
+        online,
+        reachability: i === 0 ? 'local' : online ? 'online' : 'offline_snapshot',
+        snapshotUpdatedAt: online ? null : '2026-12-16T04:30:00.000Z',
+        projects,
+        chats
+      });
+    });
+    const panorama = makePanorama(machines);
+    const openSpy = vi.fn();
+
+    function TreeHarness({ pano, mobile = false }: { pano: FederationPanorama; mobile?: boolean }) {
+      const fed = useMockFederation(pano, {
+        activeScopeMachineId: 'mch_0',
+        onOpenScopedTarget: openSpy,
+        onNavigate: vi.fn()
+      });
+      const appValue = makeBaseApp(fed, {
+        section: 'chats',
+        mobile,
+        current: { chatId: 'chat_m0', title: '本机普通对话' },
+        chats: [],
+        pulse: 0,
+        refresh: vi.fn(),
+        fresh: vi.fn(),
+        pop: vi.fn(),
+        close: vi.fn(),
+        go: vi.fn(),
+        work: {},
+        unread: [],
+        seed: {}
+      });
+      return (
+        <ctx.Provider value={appValue}>
+          <MachineChatGroups />
+        </ctx.Provider>
+      );
+    }
+
+    render(<TreeHarness pano={panorama} />);
+    await flushMicrotasks();
+
+    const expanded = container.querySelectorAll('.fedMachineGroup.expanded');
+    expect(expanded.length).toBeGreaterThan(0);
+    expect(expanded.length).toBeLessThanOrEqual(2);
+    expect(container.querySelector('.fedMachineGroup[data-machine-id="mch_0"].expanded')).not.toBeNull();
+    expect(container.querySelector('.fedMachineGroup[data-machine-id="mch_1"].expanded')).not.toBeNull();
+
+    const overflowBtn = container.querySelector('.fedOtherMachinesBtn') as HTMLButtonElement;
+    expect(overflowBtn).not.toBeNull();
+    expect(overflowBtn.textContent).toContain('其余 4 台');
+    expect(overflowBtn.textContent).toMatch(/待处理/);
+
+    // Cross-machine pinned row carries a short machine badge.
+    const pinnedBlock = container.querySelector('.fedPinnedBlock')!;
+    expect(pinnedBlock.textContent).toContain('本机置顶对话');
+    expect(pinnedBlock.querySelector('.fedMachineShortBadge')?.textContent).toBe('杭州 VPS');
+    click(pinnedBlock.querySelector('.thread button'));
+    expect(openSpy).toHaveBeenLastCalledWith('mch_0', 'chats/chat_m0_pin', undefined);
+
+    // Overflow click reveals hidden machines; expand and click a hidden pending chat.
+    click(overflowBtn);
+    expect(container.querySelectorAll('.fedMachineGroup')).toHaveLength(12);
+    click(container.querySelector('.fedMachineGroup[data-machine-id="mch_10"] .fedMachineGroupHead'));
+    click(container.querySelector('.fedMachineGroup[data-machine-id="mch_10"] .fedMachineChatRow button'));
+    expect(openSpy).toHaveBeenLastCalledWith('mch_10', 'chats/chat_hidden_need', undefined);
+
+    // Expand project machine, click 需求空间 and project + (inherits machine).
+    click(container.querySelector('.fedMachineGroup[data-machine-id="mch_2"] .fedMachineGroupHead'));
+    const m2 = container.querySelector('.fedMachineGroup[data-machine-id="mch_2"]') as HTMLElement;
+    const spaceBtn = [...m2.querySelectorAll('button')].find((b) =>
+      b.textContent?.includes('需求空间')
+    ) as HTMLButtonElement;
+    click(spaceBtn);
+    expect(openSpy).toHaveBeenLastCalledWith('mch_2', 'chats', { projectKey: '/srv/c' });
+    click(m2.querySelector('button[aria-label="在 render 新建对话"]'));
+    expect(openSpy).toHaveBeenLastCalledWith('mch_2', 'chats/new', {
+      seed: { machineId: 'mch_2', directory: '/srv/c' }
+    });
+
+    // Manual collapse persists across heartbeat re-render (counts update never re-opens it).
+    click(container.querySelector('.fedMachineGroup[data-machine-id="mch_0"] .fedMachineGroupHead'));
+    expect(container.querySelector('.fedMachineGroup[data-machine-id="mch_0"].expanded')).toBeNull();
+    const heartbeat = makePanorama(
+      machines.map((m) =>
+        m.machineId === 'mch_0'
+          ? { ...m, counts: { ...m.counts, runningChatCount: 3, needsMeCount: 1 } }
+          : m
+      )
+    );
+    render(<TreeHarness pano={heartbeat} />);
+    await flushMicrotasks();
+    expect(container.querySelector('.fedMachineGroup[data-machine-id="mch_0"].expanded')).toBeNull();
+    expect(container.querySelector('.fedMachineGroup[data-machine-id="mch_0"] .fedGroupStatus')?.textContent).toContain('!1');
+
+    // Mobile first open (fresh storage): <=1 auto-expanded, >5 machines collapse tail into 其余 M 台.
+    localStorage.clear();
+    render(<TreeHarness key="mobile-fresh" pano={panorama} mobile />);
+    await flushMicrotasks();
+    expect(container.querySelectorAll('.fedMachineGroup.expanded').length).toBeLessThanOrEqual(1);
+    expect(container.querySelectorAll('.fedMachineGroup.expanded').length).toBeGreaterThan(0);
+    expect(container.querySelector('.fedOtherMachinesBtn')?.textContent).toContain('其余 7 台');
+  });
+
+  it('H2-CHAT-02: /chats defaults to 按机器 view menu and preserves switching to 按工作区; /chats/new TargetMachinePicker switches target while keeping draft', async () => {
+    vi.stubGlobal(
+      'EventSource',
+      class MockEventSource extends EventTarget {
+        close() {}
+      }
+    );
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        if (url.includes('task-space/summaries')) return jsonResponse({ ok: true, data: [] });
+        if (url.includes('peer-bindings')) return jsonResponse({ ok: true, data: { bindings: {} } });
+        if (url.includes('auth-status')) return jsonResponse({ ok: true, data: { models: [] } });
+        return jsonResponse({ ok: true, data: [] });
+      })
+    );
+    const panorama = makePanorama([
+      makePanoramaMachine('mch_0', { isSelf: true, label: '杭州 VPS', hostname: 'hz-vps-01' }),
+      makePanoramaMachine('mch_1', { label: '研发工作站', hostname: 'research-01.local' }),
+      makePanoramaMachine('mch_2', { label: '备用节点', hostname: 'backup-01.local' })
+    ]);
+    const selectSpy = vi.fn();
+
+    function ChatPageHarness() {
+      const fed = useMockFederation(panorama, {
+        activeScopeMachineId: 'mch_0',
+        onSelectMachine: selectSpy,
+        onOpenScopedTarget: vi.fn(),
+        onNavigate: vi.fn()
+      });
+      const appValue = makeBaseApp(fed, {
+        section: 'chats',
+        sidebar: true,
+        mobile: false,
+        chats: [],
+        current: undefined,
+        roles: [{ roleId: 'role_0', name: '架构师', archived: false, resources: [] }],
+        res: [],
+        configs: [],
+        rt: [],
+        seed: {},
+        visit: {},
+        setView: vi.fn(),
+        side: vi.fn(),
+        fresh: vi.fn(),
+        pulse: 0,
+        chatPulse: 0,
+        unread: [],
+        work: {},
+        command: vi.fn(),
+        refresh: vi.fn(async () => undefined),
+        refreshChats: vi.fn(async () => undefined),
+        invalidate: vi.fn(),
+        pop: vi.fn()
+      });
+      return (
+        <ctx.Provider value={appValue}>
+          <Chat />
+        </ctx.Provider>
+      );
+    }
+
+    render(<ChatPageHarness />);
+    await flushMicrotasks();
+    expect(container.querySelector('.fedChatTree')).not.toBeNull();
+    const modeBtn = container.querySelector('.side header .mode') as HTMLButtonElement;
+    expect(modeBtn).not.toBeNull();
+    expect(container.querySelector('.fedRangeBar')).not.toBeNull();
+    click(modeBtn);
+    const viewMenuButtons = [...document.querySelectorAll('.viewMenu button')] as HTMLButtonElement[];
+    expect(viewMenuButtons.map((b) => b.textContent)).toEqual(
+      expect.arrayContaining([expect.stringContaining('按机器'), expect.stringContaining('按工作区'), expect.stringContaining('最近活跃的 Agent')])
+    );
+    expect(viewMenuButtons.find((b) => b.textContent?.includes('按机器'))?.getAttribute('aria-pressed')).toBe('true');
+    click(viewMenuButtons.find((b) => b.textContent?.includes('按工作区')));
+    await flushMicrotasks();
+    expect(container.querySelector('.fedChatTree')).toBeNull();
+
+    // Composer /chats/new target machine picker keeps plain-text draft and refreshes target machine.
+    const refreshSpy = vi.fn(async () => undefined);
+    function NewChatHarness() {
+      const fed = useMockFederation(panorama, {
+        activeScopeMachineId: 'mch_0',
+        onSelectMachine: selectSpy,
+        onNavigate: vi.fn()
+      });
+      const [draft, setDraft] = useState('这是一段需要保留的纯文本草稿');
+      const [dir, setDir] = useState('/old/workdir');
+      const appValue = makeBaseApp(fed, {
+        section: 'chats',
+        sidebar: true,
+        mobile: false,
+        chats: [],
+        current: undefined,
+        roles: [{ roleId: 'role_0', name: '架构师', description: '', runtimeConfigId: 'rc1', archived: false, resources: [] }],
+        res: [],
+        configs: [{ runtimeConfigId: 'rc1', runtimeId: 'rt1', model: { providerId: 'p', modelId: 'm1' } }],
+        rt: [{ runtimeId: 'rt1', kind: 'codex', brand: { name: 'Codex' }, capabilities: { permissionModes: { constraints: {} } } }],
+        seed: { machineId: 'mch_0' },
+        visit: {},
+        work: {},
+        unread: [],
+        running: '',
+        pulse: 0,
+        refresh: refreshSpy,
+        refreshChats: vi.fn(async () => undefined),
+        invalidate: vi.fn(),
+        pop: vi.fn()
+      });
+      return (
+        <ctx.Provider value={appValue}>
+          <Composer
+            data={{ records: [], inputs: [] }}
+            draft={draft}
+            write={setDraft}
+            editDir={vi.fn()}
+            attach={[]}
+            setAttach={vi.fn()}
+            dir={dir}
+            setDir={setDir}
+            reload={vi.fn()}
+            bottom={false}
+            jump={vi.fn()}
+          />
+        </ctx.Provider>
+      );
+    }
+
+    render(<NewChatHarness />);
+    await flushMicrotasks();
+    const pickerBtn = container.querySelector('.fedTargetPickerBtn') as HTMLButtonElement;
+    expect(pickerBtn).not.toBeNull();
+    expect(pickerBtn.textContent).toContain('在 杭州 VPS');
+    const textarea = container.querySelector('textarea') as HTMLTextAreaElement;
+    expect(textarea.value).toBe('这是一段需要保留的纯文本草稿');
+    click(pickerBtn);
+    const options = [...document.querySelectorAll('.fedTargetPop .fedTargetOption')] as HTMLButtonElement[];
+    expect(options.length).toBe(3);
+    const researchOption = options.find((b) => b.textContent?.includes('研发工作站')) as HTMLButtonElement;
+    expect(researchOption).not.toBeNull();
+    click(researchOption);
+    await flushMicrotasks();
+    expect(selectSpy).toHaveBeenCalledWith('mch_1');
+    expect(refreshSpy).toHaveBeenCalled();
+    expect((container.querySelector('textarea') as HTMLTextAreaElement).value).toBe(
+      '这是一段需要保留的纯文本草稿'
+    );
+    expect(container.querySelector('.fedTargetPickerBtn')?.textContent).toContain('在 研发工作站');
+    expect(container.textContent).toContain('选择工作目录');
+  });
+});
+
+describe('H2 UNIFIED-MULTI-MACHINE ASSETS & SYSTEMS', () => {
+  function makeAssetPanorama() {
+    const machines = [
+      makePanoramaMachine('mch_0', {
+        label: '设计工位',
+        hostname: 'design-box.local',
+        isSelf: true,
+        online: true,
+        reachability: 'local',
+        runtimesSummary: { totalCount: 2, availableCount: 2, issueCount: 0, updatableCount: 2 },
+        counts: { runtimeUpdateCount: 2, runtimeIssueCount: 0, connectionIssueCount: 0 } as any,
+        connectionsSummary: { mcpCount: 2, mcpIssueCount: 0, credentialCount: 2, memoryCount: 1, hasFullVisibility: true }
+      }),
+      makePanoramaMachine('mch_1', {
+        label: '构建节点 07',
+        hostname: 'gpu-node-07.internal',
+        online: true,
+        runtimesSummary: { totalCount: 2, availableCount: 1, issueCount: 1, updatableCount: 0 },
+        counts: { runtimeUpdateCount: 0, runtimeIssueCount: 1, connectionIssueCount: 1 } as any,
+        connectionsSummary: { mcpCount: 1, mcpIssueCount: 1, credentialCount: 1, memoryCount: 0, hasFullVisibility: true }
+      }),
+      makePanoramaMachine('mch_2', {
+        label: '归档主机',
+        hostname: 'archive-box.local',
+        online: false,
+        reachability: 'offline_snapshot',
+        snapshotUpdatedAt: '2026-12-16T04:30:00.000Z',
+        counts: { runtimeUpdateCount: null, runtimeIssueCount: 0, connectionIssueCount: null } as any
+      }),
+      makePanoramaMachine('mch_3', {
+        label: '备用节点 03',
+        hostname: 'spare-03.local',
+        online: true
+      }),
+      makePanoramaMachine('mch_4', {
+        label: '新接入节点 04',
+        hostname: 'new-04.local',
+        online: true
+      }),
+      makePanoramaMachine('mch_5', {
+        label: '未知旧主机',
+        hostname: 'legacy-05.local',
+        online: false,
+        reachability: 'unreachable_unknown'
+      })
+    ];
+    const roleAssets: PanoramaRoleAsset[] = [
+      {
+        assetKey: 'role:ego-browser',
+        name: 'ego-browser',
+        description: '浏览器自动化',
+        avatar: null,
+        ephemeral: false,
+        installedCount: 3,
+        applicableCount: 6,
+        unknownMachineIds: [],
+        hasVariantDiff: true,
+        activeSessionCount: 0,
+        instances: [
+          {
+            machineId: 'mch_0',
+            roleId: 'role_ego',
+            name: 'ego-browser',
+            definitionFingerprint: 'fp_ego_a',
+            runtimeLabel: 'Codex',
+            missingSkillCount: 0,
+            activeSessionCount: 0,
+            archived: false,
+            isSnapshot: false,
+            updatedAt: '2026-12-16T05:00:00.000Z'
+          },
+          {
+            machineId: 'mch_1',
+            roleId: 'role_ego_m1',
+            name: 'ego-browser',
+            definitionFingerprint: 'fp_ego_a',
+            runtimeLabel: 'Codex',
+            missingSkillCount: 0,
+            activeSessionCount: 0,
+            archived: false,
+            isSnapshot: false,
+            updatedAt: '2026-12-16T05:00:00.000Z'
+          },
+          {
+            machineId: 'mch_3',
+            roleId: 'role_ego_m3',
+            name: 'ego-browser',
+            definitionFingerprint: 'fp_ego_b',
+            runtimeLabel: 'Codex',
+            missingSkillCount: 1,
+            activeSessionCount: 0,
+            archived: false,
+            isSnapshot: false,
+            updatedAt: '2026-12-16T05:00:00.000Z'
+          }
+        ]
+      },
+      {
+        assetKey: 'role:solo-role',
+        name: 'solo-role',
+        description: '单机角色',
+        avatar: null,
+        ephemeral: false,
+        installedCount: 1,
+        applicableCount: 6,
+        unknownMachineIds: [],
+        hasVariantDiff: false,
+        activeSessionCount: 0,
+        instances: [
+          {
+            machineId: 'mch_0',
+            roleId: 'role_solo',
+            name: 'solo-role',
+            definitionFingerprint: 'fp_solo',
+            runtimeLabel: null,
+            missingSkillCount: 0,
+            activeSessionCount: 0,
+            archived: false,
+            isSnapshot: false,
+            updatedAt: '2026-12-16T05:00:00.000Z'
+          }
+        ]
+      },
+      {
+        assetKey: 'role:unknown-role',
+        name: 'unknown-role',
+        description: '未知机器角色',
+        avatar: null,
+        ephemeral: false,
+        installedCount: 2,
+        applicableCount: 6,
+        unknownMachineIds: ['mch_5'],
+        hasVariantDiff: false,
+        activeSessionCount: 0,
+        instances: [
+          {
+            machineId: 'mch_0',
+            roleId: 'role_unknown',
+            name: 'unknown-role',
+            definitionFingerprint: 'fp_unknown',
+            runtimeLabel: null,
+            missingSkillCount: 0,
+            activeSessionCount: 0,
+            archived: false,
+            isSnapshot: false,
+            updatedAt: '2026-12-16T05:00:00.000Z'
+          },
+          {
+            machineId: 'mch_1',
+            roleId: 'role_unknown_m1',
+            name: 'unknown-role',
+            definitionFingerprint: 'fp_unknown',
+            runtimeLabel: null,
+            missingSkillCount: 0,
+            activeSessionCount: 0,
+            archived: false,
+            isSnapshot: false,
+            updatedAt: '2026-12-16T05:00:00.000Z'
+          }
+        ]
+      }
+    ];
+    const skillAssets: PanoramaSkillAsset[] = [
+      {
+        assetKey: 'skill:tdd',
+        skillSlug: 'tdd',
+        name: 'tdd',
+        description: '测试驱动',
+        installedCount: 2,
+        applicableCount: 6,
+        unknownMachineIds: [],
+        hasVariantDiff: false,
+        instances: [
+          {
+            machineId: 'mch_0',
+            resourceId: 'res_tdd_m0',
+            name: 'tdd',
+            skillSlug: 'tdd',
+            packageHash: 'hash_tdd',
+            sourceKind: 'local',
+            enabled: true,
+            distributable: true,
+            archived: false,
+            isSnapshot: false,
+            updatedAt: '2026-12-16T05:00:00.000Z'
+          },
+          {
+            machineId: 'mch_1',
+            resourceId: 'res_tdd_m1',
+            name: 'tdd',
+            skillSlug: 'tdd',
+            packageHash: 'hash_tdd',
+            sourceKind: 'local',
+            enabled: false,
+            distributable: true,
+            archived: false,
+            isSnapshot: false,
+            updatedAt: '2026-12-16T05:00:00.000Z'
+          }
+        ]
+      },
+      {
+        assetKey: 'skill:diff-skill',
+        skillSlug: 'diff-skill',
+        name: 'diff-skill',
+        description: '有差异技能',
+        installedCount: 3,
+        applicableCount: 6,
+        unknownMachineIds: [],
+        hasVariantDiff: true,
+        instances: [
+          {
+            machineId: 'mch_0',
+            resourceId: 'res_diff_m0',
+            name: 'diff-skill',
+            skillSlug: 'diff-skill',
+            packageHash: 'h1',
+            sourceKind: 'local',
+            enabled: true,
+            distributable: true,
+            archived: false,
+            isSnapshot: false,
+            updatedAt: '2026-12-16T05:00:00.000Z'
+          },
+          {
+            machineId: 'mch_1',
+            resourceId: 'res_diff_m1',
+            name: 'diff-skill',
+            skillSlug: 'diff-skill',
+            packageHash: 'h2',
+            sourceKind: 'local',
+            enabled: true,
+            distributable: true,
+            archived: false,
+            isSnapshot: false,
+            updatedAt: '2026-12-16T05:00:00.000Z'
+          },
+          {
+            machineId: 'mch_3',
+            resourceId: 'res_diff_m3',
+            name: 'diff-skill',
+            skillSlug: 'diff-skill',
+            packageHash: 'h1',
+            sourceKind: 'local',
+            enabled: true,
+            distributable: true,
+            archived: false,
+            isSnapshot: false,
+            updatedAt: '2026-12-16T05:00:00.000Z'
+          }
+        ]
+      },
+      {
+        assetKey: 'skill:snap-skill',
+        skillSlug: 'snap-skill',
+        name: 'snap-skill',
+        description: '仅快照技能',
+        installedCount: 1,
+        applicableCount: 6,
+        unknownMachineIds: ['mch_5'],
+        hasVariantDiff: true,
+        instances: [
+          {
+            machineId: 'mch_0',
+            resourceId: 'res_snap_m0',
+            name: 'snap-skill',
+            skillSlug: 'snap-skill',
+            packageHash: 'h_snap',
+            sourceKind: 'local',
+            enabled: true,
+            distributable: true,
+            archived: false,
+            isSnapshot: false,
+            updatedAt: '2026-12-16T05:00:00.000Z'
+          }
+        ]
+      }
+    ];
+    return makePanorama(machines, { roleAssets, skillAssets });
+  }
+
+  it('H2-ASSET-01: /roles logical asset shelf uses one row per asset + 64px K/D badges, AssetInstanceBar dirty guard and create_only/overwrite_confirmed distribution receipts', async () => {
+    const panorama = makeAssetPanorama();
+    const openSpy = vi.fn();
+    const distributeSpy = vi.fn(async (input: any) => ({
+      sourceFingerprint: 'fp_ego_a',
+      results: input.toMachineIds.map((id: string) =>
+        id === 'mch_3'
+          ? {
+              machineId: id,
+              status: 'updated',
+              targetObjectId: 'role_ego_m3',
+              warnings: ['已补齐缺失绑定技能 1 项']
+            }
+          : { machineId: id, status: 'installed', targetObjectId: 'role_new' }
+      )
+    }));
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        if (url.includes('auth-status')) return jsonResponse({ ok: true, data: { models: [] } });
+        return jsonResponse({ ok: true, data: [] });
+      })
+    );
+
+    function RolesHarness() {
+      const fed = useMockFederation(panorama, {
+        activeScopeMachineId: 'mch_0',
+        onOpenScopedTarget: openSpy,
+        onNavigate: vi.fn(),
+        onDistribute: distributeSpy
+      });
+      const appValue = makeBaseApp(fed, {
+        section: 'roles',
+        key: 'role_ego',
+        roles: [
+          {
+            roleId: 'role_ego',
+            name: 'ego-browser',
+            description: '浏览器自动化',
+            instructions: '测试指令',
+            runtimeConfigId: 'rc1',
+            revision: 1,
+            archived: false,
+            runnable: true,
+            model: { providerId: 'p', modelId: 'm1' },
+            resources: []
+          },
+          {
+            roleId: 'role_solo',
+            name: 'solo-role',
+            description: '单机角色',
+            instructions: 'x',
+            runtimeConfigId: 'rc1',
+            revision: 1,
+            archived: false,
+            resources: []
+          }
+        ],
+        res: [],
+        configs: [{ runtimeConfigId: 'rc1', runtimeId: 'rt1', model: { providerId: 'p', modelId: 'm1' } }],
+        rt: [
+          {
+            runtimeId: 'rt1',
+            kind: 'codex',
+            brand: { name: 'Codex' },
+            capabilities: { permissionModes: { constraints: {} } }
+          }
+        ],
+        prefs: {},
+        keys: [],
+        apps: [],
+        seed: {},
+        pulse: 0,
+        visit: {},
+        refresh: vi.fn(async () => undefined),
+        fresh: vi.fn(),
+        pop: vi.fn(),
+        close: vi.fn(),
+        command: vi.fn()
+      });
+      return (
+        <ctx.Provider value={appValue}>
+          <Studio />
+        </ctx.Provider>
+      );
+    }
+
+    render(<RolesHarness />);
+    await flushMicrotasks();
+
+    const rows = [...container.querySelectorAll('.shelfList .fedAssetRow')];
+    expect(rows).toHaveLength(3);
+    expect(rows.map((r) => r.querySelector('.fedAssetBadge')?.textContent)).toEqual([
+      '3/6 !',
+      '单机',
+      '2台 ?'
+    ]);
+    for (const row of rows) {
+      expect(row.querySelector('.fedAssetSlot')).not.toBeNull();
+    }
+    expect(container.querySelector('.shelfList .fedMachineGroup')).toBeNull();
+    expect(container.querySelector('.shelfList .fedAssetRow .branchGroup')).toBeNull();
+    expect(container.querySelector('.fedRangeBar .fedRangeQuick')?.textContent).toBe('多机共有');
+
+    // Right detail top bar: current instance dropdown + installed ratio + distribute button.
+    const bar = container.querySelector('.fedAssetInstanceBar')!;
+    expect(bar).not.toBeNull();
+    expect(bar.querySelector('.fedAssetInstanceBtn')?.textContent).toContain('设计工位');
+    expect(bar.textContent).toContain('已装');
+    expect(bar.textContent).toContain('3/6');
+    expect(bar.querySelector('.fedAssetDistributeBtn')?.textContent).toContain('分发');
+
+    // Unsaved draft protection before switching instance machine.
+    const nameInput = container.querySelector('input[placeholder="智能体名称"]') as HTMLInputElement;
+    expect(nameInput).not.toBeNull();
+    setInputValue(nameInput, 'ego-browser 未保存修改');
+    await flushMicrotasks();
+    click(container.querySelector('.fedAssetInstanceBtn'));
+    const options = [...document.querySelectorAll('.fedMachinePopup .fedInstanceOption')] as HTMLButtonElement[];
+    expect(options.length).toBe(3);
+    const targetOption = options.find((b) => b.textContent?.includes('构建节点 07')) as HTMLButtonElement;
+    click(targetOption);
+    const prompt = container.querySelector('.fedInstanceDirtyPrompt');
+    expect(prompt).not.toBeNull();
+    expect(prompt?.textContent).toContain('未保存修改');
+    expect(openSpy).not.toHaveBeenCalled();
+    click([...prompt!.querySelectorAll('button')].find((b) => b.textContent?.includes('取消')));
+    expect(container.querySelector('.fedInstanceDirtyPrompt')).toBeNull();
+    expect(openSpy).not.toHaveBeenCalled();
+
+    click(container.querySelector('.fedAssetInstanceBtn'));
+    const optionsAgain = [...document.querySelectorAll('.fedMachinePopup .fedInstanceOption')] as HTMLButtonElement[];
+    click(optionsAgain.find((b) => b.textContent?.includes('构建节点 07')));
+    const promptAgain = container.querySelector('.fedInstanceDirtyPrompt')!;
+    click(
+      [...promptAgain.querySelectorAll('button')].find((b) =>
+        b.textContent?.includes('放弃修改并切换')
+      )
+    );
+    expect(openSpy).toHaveBeenCalledWith('mch_1', 'roles/role_ego_m1', undefined);
+
+    // Distribution popover: sections, select all missing, create_only, then explicit overwrite_confirmed.
+    click(container.querySelector('.fedAssetDistributeBtn'));
+    await flushMicrotasks();
+    const pop = document.querySelector('.fedDistPop') as HTMLElement;
+    expect(pop).not.toBeNull();
+    expect(pop.textContent).toContain('在线未装 (1)');
+    expect(pop.textContent).toContain('内容有差异 (1)');
+    expect(pop.textContent).toContain('已一致 (1)');
+    expect(pop.textContent).toContain('离线或不可写 (2)');
+    expect(pop.textContent).toContain('设计工位');
+
+    const selectAllMissing = [...pop.querySelectorAll('button')].find((b) =>
+      b.textContent?.includes('选择全部在线未装 (1)')
+    ) as HTMLButtonElement;
+    expect(selectAllMissing).not.toBeNull();
+    // Default mode is create_only: missing target only.
+    const diffCheckboxBefore = pop.querySelector(
+      '.fedDistTargetRow[data-machine-id="mch_3"] input[type="checkbox"]'
+    ) as HTMLInputElement;
+    expect(diffCheckboxBefore.checked).toBe(false);
+    click(selectAllMissing);
+    expect(pop.textContent).toContain('仅补缺失（不覆盖）');
+    click(
+      [...pop.querySelectorAll('button')].find((b) =>
+        b.textContent?.includes('分发给已选 (1) 台')
+      ) as HTMLButtonElement
+    );
+    await flushMicrotasks();
+    expect(distributeSpy).toHaveBeenCalledTimes(1);
+    // The current instance was explicitly switched to mch_1 above, so it is the distribution source.
+    expect(distributeSpy.mock.calls[0][0]).toEqual({
+      fromMachineId: 'mch_1',
+      toMachineIds: ['mch_4'],
+      kind: 'role',
+      sourceId: 'role_ego_m1',
+      expectedFingerprint: 'fp_ego_a',
+      mode: 'create_only',
+      includeBoundSkills: true
+    });
+    expect(pop.querySelector('.fedDistReceipts')?.textContent).toContain('已安装');
+
+    // Select differing target and explicitly confirm overwrite -> overwrite_confirmed.
+    const diffRow = pop.querySelector('.fedDistTargetRow[data-machine-id="mch_3"]') as HTMLElement;
+    const diffCheckbox = diffRow.querySelector('input[type="checkbox"]') as HTMLInputElement;
+    click(diffCheckbox);
+    const overwriteCheckbox = [...diffRow.querySelectorAll('input[type="checkbox"]')][1] as HTMLInputElement;
+    expect(overwriteCheckbox).not.toBeUndefined();
+    expect(pop.textContent).toContain('仅补缺失（不覆盖）');
+    click(overwriteCheckbox);
+    expect(pop.textContent).toContain('确认覆盖差异');
+    click(
+      [...pop.querySelectorAll('button')].find((b) =>
+        b.textContent?.includes('分发给已选 (2) 台')
+      ) as HTMLButtonElement
+    );
+    await flushMicrotasks();
+    expect(distributeSpy).toHaveBeenCalledTimes(2);
+    expect(distributeSpy.mock.calls[1][0].mode).toBe('overwrite_confirmed');
+    expect(distributeSpy.mock.calls[1][0].toMachineIds).toEqual(['mch_3', 'mch_4']);
+    expect(pop.querySelector('.fedDistReceipts')?.textContent).toContain('已更新');
+    expect(pop.querySelector('.fedDistReceipts')?.textContent).toContain('已补齐缺失绑定技能 1 项');
+  });
+
+  it('H2-ASSET-02: /skills logical shelf renders K/D, K/D ! and unknown badges without machine subtrees', async () => {
+    const panorama = makeAssetPanorama();
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        if (url.includes('/package')) {
+          return jsonResponse({
+            ok: true,
+            data: { files: [{ path: 'SKILL.md', encoding: 'utf8', content: '# tdd' }] }
+          });
+        }
+        return jsonResponse({ ok: true, data: [] });
+      })
+    );
+    function SkillsHarness() {
+      const fed = useMockFederation(panorama, {
+        activeScopeMachineId: 'mch_0',
+        onOpenScopedTarget: vi.fn(),
+        onDistribute: vi.fn(async () => ({ sourceFingerprint: 'hash_tdd', results: [] }))
+      });
+      const appValue = makeBaseApp(fed, {
+        section: 'skills',
+        key: 'res_tdd_m0',
+        roles: [],
+        res: [
+          {
+            resourceId: 'res_tdd_m0',
+            kind: 'skill',
+            name: 'tdd',
+            description: '测试驱动',
+            revision: 1,
+            archived: false,
+            configuration: { slug: 'tdd', sources: ['local'] },
+            package: { sha256: 'hash_tdd', files: [{ path: 'SKILL.md' }], totalBytes: 16 },
+            ownership: { kind: 'shared' },
+            updatedAt: '2026-12-16T05:00:00.000Z'
+          }
+        ],
+        configs: [],
+        rt: [],
+        prefs: {},
+        keys: [],
+        apps: [],
+        seed: {},
+        pulse: 0,
+        visit: {},
+        refresh: vi.fn(async () => undefined),
+        fresh: vi.fn(),
+        pop: vi.fn(),
+        close: vi.fn(),
+        command: vi.fn()
+      });
+      return (
+        <ctx.Provider value={appValue}>
+          <Studio />
+        </ctx.Provider>
+      );
+    }
+    render(<SkillsHarness />);
+    await flushMicrotasks();
+    const rows = [...container.querySelectorAll('.shelfList .fedAssetRow')];
+    expect(rows).toHaveLength(3);
+    expect(rows.map((r) => r.querySelector('.fedAssetBadge')?.textContent)).toEqual([
+      '2/6',
+      '3/6 !',
+      '1台 !'
+    ]);
+    expect(container.querySelector('.shelfList .fedMachineGroup')).toBeNull();
+    expect(container.querySelector('.fedRangeBar .fedRangeQuick')?.textContent).toBe('多机共有');
+    expect(container.querySelector('.fedAssetInstanceBar .fedAssetInstanceBtn')?.textContent).toContain('设计工位');
+    expect(container.querySelector('.fedAssetInstanceBar')?.textContent).toContain('已装');
+
+    click(container.querySelector('.fedAssetInstanceBar .fedAssetDistributeBtn'));
+    await flushMicrotasks();
+    const skillPop = document.querySelector('.fedDistPop') as HTMLElement;
+    expect(skillPop).not.toBeNull();
+    expect(skillPop.textContent).toContain('分发 技能');
+    expect(skillPop.textContent).toContain('tdd');
+    expect(skillPop.textContent).toContain('设计工位');
+    click([...skillPop.querySelectorAll('button')].find((b) => b.textContent?.includes('关闭')));
+    expect(document.querySelector('.fedDistPop')).toBeNull();
+  });
+
+  it('H2-ASSET-03: MachineFederationModal inline display name/alias editing persists to local browser fallback with explicit label', async () => {
+    const status = makeSampleStatus();
+    const panorama = makePanorama(
+      status.machines.map((m) =>
+        makePanoramaMachine(m.machineId, {
+          label: m.label,
+          hostname: m.hostname,
+          alias: null,
+          isSelf: m.isSelf,
+          online: m.online,
+          snapshotUpdatedAt: m.snapshotUpdatedAt ?? null,
+          reachability: m.isSelf ? 'local' : m.online ? 'online' : 'offline_snapshot'
+        })
+      )
+    );
+    const updateSpy = vi.fn(async () => ({ persisted: 'local_browser' as const }));
+    function ModalHarness() {
+      const fed = useMockFederation(panorama, {
+        activeScopeMachineId: 'mch_vps',
+        onUpdateMachineDisplay: updateSpy,
+        status
+      });
+      const appValue = makeBaseApp(fed, {
+        section: 'chats',
+        mobile: false,
+        refresh: vi.fn(),
+        close: vi.fn(),
+        pop: vi.fn()
+      });
+      return (
+        <ctx.Provider value={appValue}>
+          <MachineFederationModal initialTab={0} />
+        </ctx.Provider>
+      );
+    }
+    vi.stubGlobal('fetch', vi.fn(async () => jsonResponse({ ok: true, data: {} })));
+    render(<ModalHarness />);
+    await flushMicrotasks();
+    const macRow = [...document.querySelectorAll('.fedMachineRow')].find((el) =>
+      el.textContent?.includes('MacBook Air')
+    ) as HTMLElement;
+    expect(macRow).not.toBeNull();
+    const editBtn = [...macRow.querySelectorAll('button')].find((b) =>
+      b.textContent?.includes('编辑名称')
+    ) as HTMLButtonElement;
+    click(editBtn);
+    const labelInput = macRow.querySelector('input') as HTMLInputElement;
+    const aliasInput = macRow.querySelectorAll('input')[1] as HTMLInputElement;
+    setInputValue(labelInput, '移动办公本');
+    setInputValue(aliasInput, '办公');
+    const saveBtn = [...macRow.querySelectorAll('button')].find((b) =>
+      b.textContent?.includes('保存显示名称')
+    ) as HTMLButtonElement;
+    click(saveBtn);
+    await flushMicrotasks();
+    expect(updateSpy).toHaveBeenCalledWith('mch_mac', { label: '移动办公本', alias: '办公' });
+    expect(macRow.textContent).toContain('仅当前浏览器');
+  });
+
+  it('H2-SYS-01: /runtimes and /connections use searchable vertical machine lists with filters and single-machine detail', async () => {
+    const panorama = makeAssetPanorama();
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        if (String(url).includes('usage?')) {
+          return jsonResponse({
+            ok: true,
+            data: {
+              totals: {
+                sessions: 0,
+                requests: 0,
+                succeeded: 0,
+                failed: 0,
+                totalTokens: 0,
+                inputTokens: 0,
+                outputTokens: 0,
+                cacheReadTokens: 0,
+                cacheHitRate: null,
+                costUsd: 0,
+                cacheSavingsUsd: 0,
+                unpricedRequests: 0
+              },
+              availableProviders: [],
+              byModel: [],
+              byProvider: [],
+              byRuntimeKind: [],
+              byRole: [],
+              series: []
+            }
+          });
+        }
+        return jsonResponse({ ok: true, data: { items: [], jobs: [] } });
+      })
+    );
+    vi.stubGlobal('EventSource', class extends EventTarget { close() {} });
+    const selectSpy = vi.fn();
+    const mobSpy = vi.fn();
+
+    function RuntimeHarness({ mobile = false }: { mobile?: boolean }) {
+      const fed = useMockFederation(panorama, {
+        activeScopeMachineId: 'mch_0',
+        onSelectMachine: selectSpy
+      });
+      const appValue = makeBaseApp(fed, {
+        section: 'runtimes',
+        key: 'runtimes',
+        mobile,
+        mob: mobSpy,
+        rt: [
+          {
+            runtimeId: 'rt_a',
+            kind: 'codex',
+            brand: { name: 'Codex', icons: {} },
+            version: '1.0.0',
+            executablePath: '/bin/codex',
+            capabilities: { permissionModes: { constraints: {} } }
+          }
+        ],
+        roles: [],
+        configs: [],
+        rtPrefs: {},
+        prefs: {},
+        dark: false,
+        keys: [],
+        res: [],
+        apps: [],
+        seed: {},
+        pulse: 0,
+        visit: {},
+        go: vi.fn(),
+        pop: vi.fn(),
+        refresh: vi.fn(async () => undefined),
+        fresh: vi.fn(),
+        close: vi.fn(),
+        command: vi.fn()
+      });
+      return (
+        <ctx.Provider value={appValue}>
+          <Runtime />
+        </ctx.Provider>
+      );
+    }
+
+    render(<RuntimeHarness />);
+    await flushMicrotasks();
+    expect(container.querySelector('.fedSysMachinePanel')).not.toBeNull();
+    expect(container.querySelectorAll('.fedSysMachineRow')).toHaveLength(6);
+    expect(container.querySelector('.fedSysMachinePanel')?.textContent).toContain('异常 1 台 · 可更新 1 台');
+    const rowsText = [...container.querySelectorAll('.fedSysMachineRow')].map((r) => r.textContent || '');
+    expect(rowsText[0]).toContain('更新 2');
+    expect(rowsText[1]).toContain('异常 1');
+    expect(rowsText[2]).toContain('快照');
+
+    const searchInput = container.querySelector('.fedSysSearch input') as HTMLInputElement;
+    setInputValue(searchInput, '归档');
+    await flushMicrotasks();
+    expect(container.querySelectorAll('.fedSysMachineRow')).toHaveLength(1);
+    expect(container.querySelector('.fedSysMachineRow')?.textContent).toContain('归档主机');
+    setInputValue(searchInput, '');
+    await flushMicrotasks();
+    expect(container.querySelectorAll('.fedSysMachineRow')).toHaveLength(6);
+
+    const filterBtn = (text: string) =>
+      [...container.querySelectorAll('.fedSysFilterBtn')].find((b) =>
+        b.textContent?.includes(text)
+      ) as HTMLButtonElement;
+    click(filterBtn('仅异常'));
+    expect(container.querySelectorAll('.fedSysMachineRow')).toHaveLength(1);
+    expect(container.querySelector('.fedSysMachineRow')?.textContent).toContain('构建节点 07');
+    click(filterBtn('仅异常'));
+    click(filterBtn('可更新'));
+    expect(container.querySelectorAll('.fedSysMachineRow')).toHaveLength(1);
+    expect(container.querySelector('.fedSysMachineRow')?.textContent).toContain('设计工位');
+    click(filterBtn('可更新'));
+
+    click(container.querySelector('.fedSysMachineRow[data-machine-id="mch_1"]'));
+    await flushMicrotasks();
+    expect(selectSpy).toHaveBeenCalledWith('mch_1');
+    expect(container.querySelector('.fedSystemsDetailHead')?.textContent).toContain('构建节点 07');
+    expect(container.querySelector('.runtimeTitle')?.textContent).toContain('构建节点 07');
+    expect(container.querySelector('.fedRuntimeBrandRow')?.textContent).toContain('Codex');
+
+    click(container.querySelector('.fedSysMachineRow[data-machine-id="mch_0"]'));
+    await flushMicrotasks();
+    expect(selectSpy).toHaveBeenLastCalledWith(null);
+
+    // Mobile back button reopens the machine list drawer.
+    render(<RuntimeHarness key="runtime-mobile" mobile />);
+    await flushMicrotasks();
+    const backBtn = container.querySelector('.fedMobileBackBtn') as HTMLButtonElement;
+    expect(backBtn).not.toBeNull();
+    expect(backBtn.textContent).toContain('返回机器列表');
+    click(backBtn);
+    expect(mobSpy).toHaveBeenCalledWith(true);
+
+    // /connections vertical machine selector + single-machine connection detail.
+    function ConnectionsHarness() {
+      const fed = useMockFederation(panorama, {
+        activeScopeMachineId: 'mch_0',
+        onSelectMachine: selectSpy
+      });
+      const appValue = makeBaseApp(fed, {
+        section: 'connections',
+        key: 'connections',
+        mobile: false,
+        mob: vi.fn(),
+        keys: [],
+        mem: [],
+        res: [
+          {
+            resourceId: 'mcp_1',
+            kind: 'mcp',
+            name: 'github',
+            description: '代码托管',
+            revision: 1,
+            archived: false,
+            package: { transport: 'stdio' }
+          }
+        ],
+        roles: [],
+        configs: [],
+        rt: [],
+        prefs: {},
+        dark: false,
+        apps: [],
+        seed: {},
+        pulse: 0,
+        visit: {},
+        go: vi.fn(),
+        pop: vi.fn(),
+        refresh: vi.fn(async () => undefined),
+        fresh: vi.fn(),
+        close: vi.fn(),
+        command: vi.fn()
+      });
+      return (
+        <ctx.Provider value={appValue}>
+          <Connections />
+        </ctx.Provider>
+      );
+    }
+    render(<ConnectionsHarness />);
+    await flushMicrotasks();
+    expect(container.querySelector('.fedSysMachinePanel')).not.toBeNull();
+    expect(container.querySelectorAll('.fedSysMachineRow')).toHaveLength(6);
+    expect(container.querySelector('.fedSystemsDetailHead')?.textContent).toContain('设计工位');
+    expect(container.querySelector('.fedConnCompactTypes')).not.toBeNull();
+    click(container.querySelector('.fedSysMachineRow[data-machine-id="mch_1"]'));
+    await flushMicrotasks();
+    expect(selectSpy).toHaveBeenLastCalledWith('mch_1');
+    expect(container.querySelector('.fedSystemsDetailHead')?.textContent).toContain('构建节点 07');
+    click(
+      [...container.querySelectorAll('.fedSysFilterBtn')].find((b) => b.textContent?.includes('仅异常'))
+    );
+    expect(container.querySelectorAll('.fedSysMachineRow')).toHaveLength(1);
+    expect(container.querySelector('.fedSysMachineRow')?.textContent).toContain('构建节点 07');
+  });
+
+  it('H2-PAN-404: GET /api/federation/panorama 404 silently degrades to status+db fallback with zero console.error/Toast and no repeat probing', async () => {
+    const consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const status = makeSampleStatus();
+    const fetchMock = vi.fn(async (url: string) => {
+      if (url === '/api/federation/status') return jsonResponse({ ok: true, data: status });
+      if (url === '/api/federation/panorama') return jsonResponse({ error: 'not_found' }, 404);
+      return jsonResponse({ ok: true, data: [] });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    let latestFed!: FederationController;
+    function FallbackHarness() {
+      const fed = useFederation({
+        authenticated: true,
+        pop: vi.fn(),
+        fallbackDb: {
+          chats: [
+            {
+              chatId: 'chat_local',
+              title: '本机对话',
+              directory: '/srv/sidera',
+              status: 'active',
+              updatedAt: '2026-12-16T05:00:00.000Z'
+            }
+          ],
+          roles: [
+            {
+              roleId: 'role_local',
+              name: '本地架构师',
+              description: 'desc',
+              archived: false,
+              revision: 1,
+              runtimeConfigId: 'rc_local'
+            }
+          ],
+          res: [
+            {
+              resourceId: 'res_local',
+              kind: 'skill',
+              name: 'local-skill',
+              description: 'skill',
+              archived: false,
+              revision: 1,
+              configuration: { slug: 'local-skill' }
+            }
+          ],
+          rt: [],
+          configs: [],
+          keys: [],
+          mem: [],
+          summaries: []
+        }
+      });
+      latestFed = fed;
+      const appValue = makeBaseApp(fed, {
+        section: 'chats',
+        roles: [],
+        res: [],
+        configs: [],
+        rt: [],
+        seed: {},
+        pulse: 0,
+        refresh: vi.fn(),
+        fresh: vi.fn(),
+        pop: vi.fn(),
+        close: vi.fn(),
+        go: vi.fn()
+      });
+      return (
+        <ctx.Provider value={appValue}>
+          <span data-testid="pano-source">{fed.panoramaSource}</span>
+          <MachineRangeFilter section="chats" />
+          {fed.panorama?.roleAssets[0] && (
+            <AssetDistributionBadge asset={fed.panorama.roleAssets[0]} kind="role" />
+          )}
+        </ctx.Provider>
+      );
+    }
+
+    render(<FallbackHarness />);
+    await flushMicrotasks();
+    await flushMicrotasks();
+
+    expect(latestFed.supported).toBe(true);
+    expect(latestFed.panoramaSource).toBe('fallback');
+    expect(latestFed.panoramaSupported).toBe(false);
+    expect(latestFed.panorama?.isFederated).toBe(true);
+    expect(latestFed.panorama?.machines).toHaveLength(3);
+    expect(latestFed.panorama?.roleAssets[0]?.name).toBe('本地架构师');
+    expect(latestFed.panorama?.roleAssets[0]?.unknownMachineIds).toHaveLength(2);
+    expect(latestFed.panorama?.skillAssets[0]?.name).toBe('local-skill');
+    expect(consoleErrorSpy).not.toHaveBeenCalled();
+    expect(notices).toEqual([]);
+    expect(container.querySelector('[data-testid="pano-source"]')?.textContent).toBe('fallback');
+    expect(container.querySelector('.fedRangeTrigger')?.textContent).toContain('机器: 全部 (3)');
+    expect(container.querySelector('.fedAssetBadge')?.textContent).toBe('1台 ?');
+    expect(fetchMock.mock.calls.filter(([url]) => url === '/api/federation/panorama')).toHaveLength(1);
+  });
+
+  it('H2-STATIC: new PanoramaWidgets and CSS respect zero native select / window dialogs / transition-all / external assets', () => {
+    const widgets = readFileSync(join(FED_ROOT, 'PanoramaWidgets.tsx'), 'utf8');
+    const css = readFileSync(join(FED_ROOT, 'federation.css'), 'utf8');
+    const sources = [widgets];
+    for (const content of sources) {
+      expect(content).not.toMatch(/<select[\s>]/i);
+      expect(content).not.toMatch(/(?<![.\w$])(?:window\.|globalThis\.|self\.)?(?:confirm|alert|prompt)\s*\(/);
+      expect(content).not.toMatch(/transition\s*:\s*all\b/i);
+      expect(content).not.toMatch(/\/Users\/aitejiu/i);
+      expect(content).not.toMatch(/<(?:script|img)\b[^>]*src\s*=\s*["']https?:\/\//i);
+    }
+    expect(css).not.toMatch(/https?:\/\//);
+    expect(css).toMatch(/\.fedRangeBar\s*\{/);
+    expect(css).toMatch(/max-width:\s*820px/);
   });
 });

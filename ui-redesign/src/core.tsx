@@ -83,12 +83,17 @@ function isUnscopedApiPath(cleanPath: string): boolean {
   );
 }
 
-export function apiUrl(path: string): string {
+export function machineApiUrl(machineId: string | null | undefined, path: string): string {
   const cleanPath = cleanApiPath(path);
-  if (isUnscopedApiPath(cleanPath) || !activeMachineScope) {
+  const scope = machineId?.trim() || null;
+  if (isUnscopedApiPath(cleanPath) || !scope) {
     return '/api/' + cleanPath;
   }
-  return '/api/m/' + encodeURIComponent(activeMachineScope) + '/' + cleanPath;
+  return '/api/m/' + encodeURIComponent(scope) + '/' + cleanPath;
+}
+
+export function apiUrl(path: string): string {
+  return machineApiUrl(activeMachineScope, path);
 }
 
 export async function api(path: string, body?: any, method = body === undefined ? 'GET' : 'POST', raw = false) {

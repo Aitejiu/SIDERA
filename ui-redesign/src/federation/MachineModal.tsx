@@ -18,6 +18,7 @@ import {
 } from 'lucide-react';
 import { Alert, Clip, Empty, Field, Icon, Modal, Pick, Pop, Tabs, notice, useApp } from '../core';
 import {
+  abbreviateMachineLabel,
   endpointChannelBadges,
   formatBytes,
   formatRelativeTime,
@@ -121,64 +122,6 @@ export function MachineRailButton() {
           >
             <ArrowRightLeft aria-hidden="true" />
             <span>管理多机、传文件与同步配置…</span>
-          </button>
-        </div>
-      )}
-    </Pop>
-  );
-}
-
-export function MachineScopePill() {
-  const app = useApp();
-  const fed: FederationController | undefined = app?.federation;
-  if (!fed?.supported || !fed.isRemoteMachine || !fed.activeMachine) return null;
-
-  const tone = fed.isOfflineSnapshot ? 'warn' : 'ok';
-  const activeLabel = fed.activeMachine.label;
-  const selfLabel = fed.selfMachine?.label || '本机';
-
-  return (
-    <Pop
-      width={252}
-      button={
-        <button
-          type="button"
-          className={`fedScopePill ${tone}`}
-          aria-label={`当前操控机器：${activeLabel}`}
-          title={`正在操控远端机器：${activeLabel}（点击切回或管理）`}
-        >
-          <span className={`fedScopeDot ${tone}`} aria-hidden="true" />
-          <span className="cut">{activeLabel}</span>
-        </button>
-      }
-    >
-      {(close: () => void) => (
-        <div className="fedPop">
-          <div className="fedPopHead">
-            <small>当前正在操控远端机器</small>
-            <strong>{activeLabel}</strong>
-          </div>
-          <button
-            type="button"
-            className="fedPopAction"
-            onClick={() => {
-              close();
-              fed.selectMachine(null);
-            }}
-          >
-            <Laptop aria-hidden="true" />
-            <span className="cut">切回本机（{selfLabel}）</span>
-          </button>
-          <button
-            type="button"
-            className="fedPopAction"
-            onClick={() => {
-              close();
-              fed.openModal(0);
-            }}
-          >
-            <Server aria-hidden="true" />
-            <span>打开多机互联面板…</span>
           </button>
         </div>
       )}
@@ -469,6 +412,11 @@ export function MachineFederationModal({
   const [machineLabel, setMachineLabel] = useState(() => fed?.selfMachine?.label || '');
   const [connecting, setConnecting] = useState(false);
   const [disconnecting, setDisconnecting] = useState(false);
+  const [editingDisplayId, setEditingDisplayId] = useState('');
+  const [displayLabel, setDisplayLabel] = useState('');
+  const [displayAlias, setDisplayAlias] = useState('');
+  const [savingDisplay, setSavingDisplay] = useState(false);
+  const [localOnlyIds, setLocalOnlyIds] = useState<Record<string, boolean>>({});
 
   // Tab 1 state: transfers
   const [transferMode, setTransferMode] = useState(0);
@@ -664,6 +612,59 @@ export function MachineFederationModal({
     }
   };
 
+  const startEditDisplay = (machine: FederationMachine) => {
+    const info = fed?.displayMap?.get(machine.machineId);
+    setEditingDisplayId(machine.machineId);
+    setDisplayLabel(info?.fullLabel || machine.label || info?.rawLabel || '');
+    setDisplayAlias(info?.alias ?? machine.alias ?? '');
+    setError('');
+  };
+
+  const saveDisplay = async (machine: FederationMachine) => {
+    if (!fed || savingDisplay) return;
+    const label = displayLabel.trim();
+    const alias = displayAlias.trim();
+    if (!label) {
+      setError('显示名称不能为空');
+      return;
+    }
+    setSavingDisplay(true);
+    setError('');
+    try {
+      const outcome = await fed.updateMachineDisplay(machine.machineId, {
+        label,
+        alias: alias ? alias : null
+      });
+      setLocalOnlyIds((prev) => {
+        const next = { ...prev };
+        if (outcome.persisted === 'local_browser') next[machine.machineId] = true;
+        else delete next[machine.machineId];
+        return next;
+      });
+      setEditingDisplayId('');
+    } catch (err: any) {
+      setError(err?.message || '保存机器显示名称失败');
+    } finally {
+      setSavingDisplay(false);
+    }
+  };
+
+  const resetDisplay = async (machine: FederationMachine) => {
+    if (!fed) return;
+    setError('');
+    try {
+      await fed.clearMachineDisplayPref(machine.machineId);
+      setLocalOnlyIds((prev) => {
+        const next = { ...prev };
+        delete next[machine.machineId];
+        return next;
+      });
+      setEditingDisplayId('');
+    } catch (err: any) {
+      setError(err?.message || '恢复默认显示名称失败');
+    }
+  };
+
   const handleRemoveMachine = async (targetId: string) => {
     if (!fed || removingId) return;
     setRemovingId(targetId);
@@ -843,7 +844,7 @@ export function MachineFederationModal({
             <p>
               当前连接的后端尚未启用多机联邦接口（<code>/api/federation/status</code> 返回 404），工作台正以单机模式正常运行。
             </p>
-            <small>升级并启动支持多机联邦的服务端后，即可接入 Mac / WSL / CSU 与杭州 VPS 枢纽。</small>
+            <small>升级并启动支持多机联邦的服务端后，即可接入其他工作节点与多机枢纽。</small>
           </section>
         ) : (
           <>
@@ -876,16 +877,70 @@ export function MachineFederationModal({
                         const status = machineStatusInfo(m);
                         const channels = machineChannelSummary(m);
                         const isSelected = (!fed.activeMachineId && m.isSelf) || fed.activeMachineId === m.machineId;
+                        const info = fed.displayMap?.get(m.machineId);
+                        const showLabel = info?.fullLabel || m.label;
+                        const localOnly = Boolean(info?.isLocalOverride || localOnlyIds[m.machineId]);
+                        const aliasValue = displayAlias.trim();
+                        const previewLabel =
+                          abbreviateMachineLabel(aliasValue || displayLabel.trim(), 8, Boolean(aliasValue)) || '—';
                         return (
                           <li key={m.machineId} className={`fedMachineRow ${isSelected ? 'active' : ''}`}>
                             <div className="fedMachineMain grow">
-                              <div className="line wrap">
-                                <b>{m.label}</b>
-                                {m.isSelf && <span className="fedBadge muted">本机</span>}
-                                <span className="fedBadge muted">{platformLabel(m.platform)}</span>
-                                <span className={`fedBadge ${status.tone}`}>{status.text}</span>
-                                {isSelected && <span className="fedBadge accent">当前查看</span>}
-                              </div>
+                              {editingDisplayId === m.machineId ? (
+                                <div className="fedDisplayEditBox" role="group" aria-label={`编辑机器显示名称：${showLabel}`}>
+                                  <div className="line wrap">
+                                    <b className="grow">编辑显示名称</b>
+                                    <span className="fedMachineShortBadge" title="窄标签预览">{previewLabel}</span>
+                                  </div>
+                                  <Field
+                                    label="显示名称"
+                                    value={displayLabel}
+                                    on={setDisplayLabel}
+                                    placeholder="例如：研发工作站"
+                                  />
+                                  <Field
+                                    label="短别名（可选）"
+                                    value={displayAlias}
+                                    on={setDisplayAlias}
+                                    placeholder="留空则自动裁剪显示名称"
+                                  />
+                                  <small className="fedDisplayHint">仅修改工作台显示名称与短别名，不改系统主机名、SSH 地址，也不会重连。</small>
+                                  <div className="line wrap fedDisplayEditActions">
+                                    <button
+                                      type="button"
+                                      className="primary fedActionBtn"
+                                      disabled={savingDisplay || !displayLabel.trim()}
+                                      onClick={() => void saveDisplay(m)}
+                                    >
+                                      {savingDisplay ? '保存中…' : '保存显示名称'}
+                                    </button>
+                                    <button type="button" className="border" onClick={() => setEditingDisplayId('')}>
+                                      取消
+                                    </button>
+                                    {localOnly && (
+                                      <button type="button" className="border" onClick={() => void resetDisplay(m)}>
+                                        恢复默认
+                                      </button>
+                                    )}
+                                  </div>
+                                  {localOnly && <small className="fedLocalOnlyHint">仅当前浏览器生效（后端未启用全局显示名称）</small>}
+                                </div>
+                              ) : (
+                                <div className="line wrap">
+                                  <b>{showLabel}</b>
+                                  {info?.shortLabel && (
+                                    <span className="fedMachineShortBadge" title={showLabel}>{info.shortLabel}</span>
+                                  )}
+                                  {info?.hasCollision && (
+                                    <span className="fedBadge muted fedTabular">{info.collisionCode}</span>
+                                  )}
+                                  {m.isSelf && <span className="fedBadge muted">本机</span>}
+                                  <span className="fedBadge muted">{platformLabel(m.platform)}</span>
+                                  <span className={`fedBadge ${status.tone}`}>{status.text}</span>
+                                  {isSelected && <span className="fedBadge accent">当前查看</span>}
+                                  {localOnly && <span className="fedBadge warn">仅当前浏览器</span>}
+                                </div>
+                              )}
                               <small className="fedMachineMeta">
                                 {m.hostname} · 最近活跃 {formatRelativeTime(m.lastSeenAt)}
                                 {m.hasSnapshot ? ` · 快照 ${formatSnapshotTime(m.snapshotUpdatedAt)}` : ''}
@@ -918,6 +973,13 @@ export function MachineFederationModal({
                               )}
                             </div>
                             <div className="fedMachineActions line wrap">
+                              <button
+                                type="button"
+                                className="border fedMachineEditBtn"
+                                onClick={() => startEditDisplay(m)}
+                              >
+                                编辑名称
+                              </button>
                               <button
                                 type="button"
                                 className={isSelected ? 'border' : 'primary'}
@@ -957,7 +1019,7 @@ export function MachineFederationModal({
                       label="新机器备注名（可选）"
                       value={labelHint}
                       on={setLabelHint}
-                      placeholder="例如：MacBook Air 或 CSU"
+                      placeholder="例如：研发工作站"
                     />
                     <div className="line wrap">
                       <button
@@ -1043,7 +1105,7 @@ export function MachineFederationModal({
                       label="本机显示名称（可选）"
                       value={machineLabel}
                       on={setMachineLabel}
-                      placeholder="例如：MacBook Air"
+                      placeholder="例如：研发工作站"
                     />
                     <div className="line wrap">
                       <button
@@ -1410,7 +1472,7 @@ export function MachineFederationModal({
                       <small className="grow">
                         已用枢纽中转：{formatBytes(traffic.relayTotalBytes)} / 熔断线 {formatBytes(traffic.hardMonthlyLimitBytes)}
                       </small>
-                      <small>阿里云 VPS 月度总额度参考：20.00 GB</small>
+                      <small>月度公网中转总额度参考：20.00 GB</small>
                     </div>
                   </div>
 

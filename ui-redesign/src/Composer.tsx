@@ -8,6 +8,7 @@ import { ArrowUp, ArrowDown, AtSign, Terminal, Plus, Command, WandSparkles, Squa
 import { SearchBox,api, apiUrl, id, run, notice, by, active, base, matches, Icon, Pop, Options, Pick, Avatar, Field, useApp, useGet, modes, permissions } from './core';
 import { Todo } from './Chat';
 import { useTree } from './Drawer';
+import { TargetMachinePicker, resolveDefaultTargetMachineId, getPanoramaMachines } from './federation/PanoramaWidgets';
 const ACTIVE_STATUSES = ['preparing', 'running', 'accepted', 'dispatching', 'waiting', 'waiting_approval'];
 const STALL_THRESHOLD_MS = 20_000;
 const PRESENCE_HEARTBEAT_MS = 8_000;
@@ -71,7 +72,7 @@ export function Composer({
   draft,
   write,
   editDir,attach,setAttach,
-  dir,
+  dir,setDir,
   reload,
   bottom,
   jump
@@ -88,7 +89,8 @@ export function Composer({
     go,
     fresh,
     pulse,
-    invalidate
+    invalidate,
+    federation
   } = useApp();
   const {quotes,setQuotes}=useTerminal()
   const [rid, R] = useState(c?.roleId || seed.roleId || roles.find(active)?.roleId),
@@ -120,6 +122,52 @@ export function Composer({
     p = 'chats/' + k,
     t = c?.todoSummary,
     usage = data.records.findLast(x => x.data?.contextWindow)?.data;
+  const federated = Boolean(federation?.isFederated);
+  const fedMachines = federated ? getPanoramaMachines(federation) : [];
+  const [targetMachineId, setTargetMachineId] = useState<string>(() =>
+    resolveDefaultTargetMachineId(federation, seed?.machineId)
+  );
+  const attemptedTargetRef = useRef('');
+  const targetMachine = fedMachines.find(m => m.machineId === targetMachineId);
+  const targetIsSelf = Boolean(
+    targetMachine?.isSelf ||
+      (federation?.selfMachine?.machineId && targetMachineId === federation.selfMachine.machineId)
+  );
+  useEffect(() => {
+    if (!federated || k) return;
+    if (targetMachineId && fedMachines.some(m => m.machineId === targetMachineId)) return;
+    const next = resolveDefaultTargetMachineId(federation, seed?.machineId);
+    if (next && next !== targetMachineId) setTargetMachineId(next);
+  }, [seed?.machineId, federated, k, targetMachineId, fedMachines, federation]);
+  useEffect(() => {
+    if (!federated || k || !targetMachineId) return;
+    const activeId = federation?.activeScopeMachineId || federation?.selfMachine?.machineId || '';
+    if (targetMachineId === activeId) return;
+    if (attemptedTargetRef.current === targetMachineId) return;
+    attemptedTargetRef.current = targetMachineId;
+    federation?.selectMachine?.(targetIsSelf ? null : targetMachineId);
+  }, [federated, k, targetMachineId, federation?.activeScopeMachineId, federation?.selfMachine?.machineId, targetIsSelf]);
+  useEffect(() => {
+    if (!federated || k) return;
+    const list = roles || [];
+    if (list.length && !list.some(r => r.roleId === rid && !r.archived)) {
+      const first = list.find(active);
+      if (first) R(first.roleId);
+    }
+  }, [federated, roles, rid, k]);
+  function changeTargetMachine(nextId: string) {
+    if (!nextId || nextId === targetMachineId) return;
+    setTargetMachineId(nextId);
+    attemptedTargetRef.current = nextId;
+    const nextMachine = fedMachines.find(m => m.machineId === nextId);
+    const selfId = federation?.selfMachine?.machineId || fedMachines.find(m => m.isSelf)?.machineId;
+    const nextIsSelf = Boolean(nextMachine?.isSelf || nextId === selfId);
+    federation?.selectMachine?.(nextIsSelf ? null : nextId);
+    setAttach([]);
+    F(undefined);
+    setDir?.('');
+    Promise.resolve((refresh as any)?.()).catch(() => undefined);
+  }
   const settingsKey = JSON.stringify(c?.settings ?? null);
   const prevChatIdRef = useRef<string | undefined>(k);
   const chatRef = useRef<string | undefined>(k);
@@ -452,6 +500,13 @@ export function Composer({
     let chat = c;
     try {
       if (!chat) {
+        if (federated && targetMachineId) {
+          const activeId = federation?.activeScopeMachineId || federation?.selfMachine?.machineId || '';
+          if (targetMachineId !== activeId) {
+            const selfId = federation?.selfMachine?.machineId || fedMachines.find(m => m.isSelf)?.machineId;
+            federation?.selectMachine?.(targetMachineId === selfId ? null : targetMachineId);
+          }
+        }
         chat = await api('chats', {
           roleId: rid,
           directory: dir || undefined,
@@ -514,10 +569,14 @@ export function Composer({
     return () => document.removeEventListener('pointerdown', hide);
   }, []);
   useEffect(()=>{document.querySelector<HTMLElement>('.suggest [aria-selected=true]')?.scrollIntoView({block:'nearest'})},[index])
+  const directoryButton = <button onClick={editDir}><FolderOpen/>{base(dir)||'选择工作目录'}{currentBranch&&<><GitBranch/>{currentBranch}</>}<ChevronDown/></button>;
   return <div className={'foot ' + (k ? '' : 'new scroll')}>
 
  {!k&&<div className="welcome"><Orbit/><h1>从哪里开始？</h1>
- <button onClick={editDir}><FolderOpen/>{base(dir)||'选择工作目录'}{currentBranch&&<><GitBranch/>{currentBranch}</>}<ChevronDown/></button>
+ {federated?<div className="line wrap welcomePickers">
+ <TargetMachinePicker value={targetMachineId} onChange={changeTargetMachine} disabled={busy}/>
+ {directoryButton}
+ </div>:directoryButton}
  {(seed.tag?.main||seed.tag?.sub||seed.tag?.branch)&&<small>{[seed.tag.main||base(dir),seed.tag.sub||seed.tag.branch].filter(Boolean).join(' / ')}</small>}</div>}
  {k&&<div className="jumpSpace">{bottom&&!panel&&<button onClick={jump}><ArrowDown/>最新消息</button>}</div>}
  <div className={'compose '+(shell?'shellMode':'')}>
