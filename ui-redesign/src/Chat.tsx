@@ -491,7 +491,6 @@ function Conversation() {
   useEffect(() => {
     sessionStorage.setItem('draft' + (k || 'new'), draft);
   }, [draft]);
-  const syncInputs=useRef<()=>void>(()=>{})
   const catchUpRef=useRef<(includeRecords?:boolean,silent?:boolean)=>Promise<void>>(async()=>undefined)
   const cursorRef=useRef(0)
   const skippedInputsRef=useRef(false)
@@ -575,6 +574,7 @@ function Conversation() {
                 cursorRef.current=Math.max(cursorRef.current,maxFresh)
                 pending.push(...freshRecords)
                 lastSseAtRef.current=Date.now()
+                schedule()
               }
               if(typeof page.nextSequence==='number'&&page.nextSequence>cursorRef.current){
                 cursorRef.current=page.nextSequence
@@ -586,14 +586,16 @@ function Conversation() {
           if(!live)return
           schedule()
         }
-      }finally{catchingUp=false}
+      }finally{
+        catchingUp=false
+        if(live&&pending.length)schedule()
+      }
     }
     const triggerCatchUp=(includeRecords=true,silent=true)=>{
       const task=runCatchUp(includeRecords)
       return silent?task.catch(()=>undefined):run(()=>task)
     }
     catchUpRef.current=triggerCatchUp
-    syncInputs.current=()=>{void triggerCatchUp(true,false)}
     run(async()=>{
       let page:any
       do{
@@ -614,7 +616,6 @@ function Conversation() {
     return ()=>{
       live=false
       cancelAnimationFrame(frame)
-      syncInputs.current=()=>{}
       catchUpRef.current=async()=>undefined
     }
   },[k])
@@ -796,7 +797,7 @@ function Conversation() {
           diff,
           write,
           trace,
-          reload: syncInputs.current
+          reload: () => { void catchUpRef.current(true, false); }
         }} /></div>}
  {c?.status !== 'archived' && <Composer {...{
         data,

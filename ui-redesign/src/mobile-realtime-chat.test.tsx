@@ -555,6 +555,224 @@ describe('F5 mobile realtime chat & anti-storm hotfix', () => {
     expect(container.querySelector('.crumb .title')?.textContent).toBe('较新全量标题');
   });
 
+  it('F5-CR-01 Path A: slow full refresh() resolving after newer refreshChats() never rolls back db.chats', async () => {
+    let phase: 'boot' | 'slow-full' | 'fast-chats' = 'boot';
+    let resolveSlowRuntimes: ((res: Response) => void) | undefined;
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url === '/api/remote/status') {
+          return jsonResponse({
+            ok: true,
+            data: { authenticated: true, authMode: 'local_loopback', remoteEnabled: false, machineId: 'm1', machineLabel: 'Mac' }
+          });
+        }
+        if (url === '/api/federation/status') return jsonResponse({ error: 'not_found' }, 404);
+        if (url === '/api/chats?includeArchived=1') {
+          const title =
+            phase === 'boot' ? '初始标题' : phase === 'slow-full' ? '慢全量旧标题' : '快单接口新对话标题';
+          const list = [
+            { chatId: 'c1', title, roleId: 'r1', status: 'active', updatedAt: '2026-12-16T07:00:00.000Z', settings: {} }
+          ];
+          if (phase === 'fast-chats') {
+            list.push({
+              chatId: 'c-new',
+              title: '刚新建的对话',
+              roleId: 'r1',
+              status: 'active',
+              updatedAt: '2026-12-16T07:05:00.000Z',
+              settings: {}
+            });
+          }
+          return jsonResponse({ ok: true, data: list });
+        }
+        if (url === '/api/runtimes') {
+          if (phase === 'slow-full') {
+            return new Promise<Response>((resolve) => {
+              resolveSlowRuntimes = resolve;
+            });
+          }
+          return jsonResponse({ ok: true, data: [], preferences: {} });
+        }
+        if (url === '/api/local-apps') return jsonResponse({ ok: true, data: { apps: [] } });
+        if (url === '/api/chats/c1/records?after=0&limit=200') {
+          return jsonResponse({ ok: true, data: { records: [], nextSequence: 0, hasMore: false } });
+        }
+        return jsonResponse({ ok: true, data: [] });
+      })
+    );
+
+    renderNode(<App />);
+    await flushAsync();
+    expect(container.querySelector('.crumb .title')?.textContent).toBe('初始标题');
+
+    const uiStream = MockEventSource.instances.find((s) => s.url === '/api/ui-events')!;
+    uiStream.emitOpen();
+
+    // t=0: start slow 8-endpoint refresh() (chats arrives with old snapshot, /runtimes stays pending)
+    phase = 'slow-full';
+    uiStream.emitMessage({ id: '1', type: 'catalog.changed' }, 'catalog.changed');
+    await flushAsync(4, 160);
+    expect(resolveSlowRuntimes).toBeDefined();
+
+    // t=1: faster 1-endpoint refreshChats() completes with newer chats (including c-new sorted to top) before slow refresh() finishes
+    phase = 'fast-chats';
+    uiStream.emitMessage({ id: '2', type: 'chats.changed', chatId: 'c1' }, 'chats.changed');
+    await flushAsync(8, 160);
+    expect(container.querySelector('.crumb .title')?.textContent).toBe('刚新建的对话');
+
+    // t=2: slow refresh() finally resolves -> must NOT overwrite newer db.chats or erase c-new
+    await act(async () => {
+      resolveSlowRuntimes!(jsonResponse({ ok: true, data: [], preferences: {} }));
+    });
+    await flushAsync();
+    expect(container.querySelector('.crumb .title')?.textContent).toBe('刚新建的对话');
+  });
+
+  it('F5-CR-01 Path B: singleflight refreshChats() honors chatsDirtyRef even when superseded by concurrent full refresh()', async () => {
+    let chatsCallIndex = 0;
+    let resolveFlight1: ((res: Response) => void) | undefined;
+    let fullRefreshTitle = '全量已落库标题';
+    let dirtyFollowUpTitle = '脏标记续拉最新标题';
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        calls.push({ url, method: 'GET', body: undefined });
+        if (url === '/api/remote/status') {
+          return jsonResponse({
+            ok: true,
+            data: { authenticated: true, authMode: 'local_loopback', remoteEnabled: false, machineId: 'm1', machineLabel: 'Mac' }
+          });
+        }
+        if (url === '/api/federation/status') return jsonResponse({ error: 'not_found' }, 404);
+        if (url === '/api/chats?includeArchived=1') {
+          chatsCallIndex += 1;
+          if (chatsCallIndex === 1) {
+            return jsonResponse({
+              ok: true,
+              data: [{ chatId: 'c1', title: '初始标题', roleId: 'r1', status: 'active', updatedAt: '2026-12-16T07:00:00.000Z', settings: {} }]
+            });
+          }
+          if (chatsCallIndex === 2) {
+            return new Promise<Response>((resolve) => {
+              resolveFlight1 = resolve;
+            });
+          }
+          if (chatsCallIndex === 3) {
+            return jsonResponse({
+              ok: true,
+              data: [{ chatId: 'c1', title: fullRefreshTitle, roleId: 'r1', status: 'active', updatedAt: '2026-12-16T07:01:00.000Z', settings: {} }]
+            });
+          }
+          return jsonResponse({
+            ok: true,
+            data: [{ chatId: 'c1', title: dirtyFollowUpTitle, roleId: 'r1', status: 'active', updatedAt: '2026-12-16T07:02:00.000Z', settings: {} }]
+          });
+        }
+        if (url === '/api/runtimes') return jsonResponse({ ok: true, data: [], preferences: {} });
+        if (url === '/api/local-apps') return jsonResponse({ ok: true, data: { apps: [] } });
+        if (url === '/api/chats/c1/records?after=0&limit=200') {
+          return jsonResponse({ ok: true, data: { records: [], nextSequence: 0, hasMore: false } });
+        }
+        return jsonResponse({ ok: true, data: [] });
+      })
+    );
+
+    renderNode(<App />);
+    await flushAsync();
+
+    const uiStream = MockEventSource.instances.find((s) => s.url === '/api/ui-events')!;
+    uiStream.emitOpen();
+
+    // t=0: start refreshChats() #1 (remains pending)
+    uiStream.emitMessage({ id: '1', type: 'chats.changed', chatId: 'c1' }, 'chats.changed');
+    await flushAsync(4, 160);
+    expect(resolveFlight1).toBeDefined();
+    expect(chatsCallIndex).toBe(2);
+
+    // t=1: concurrent full refresh() runs and finishes with '全量已落库标题'
+    uiStream.emitMessage({ id: '2', type: 'catalog.changed' }, 'catalog.changed');
+    await flushAsync(8, 160);
+    expect(chatsCallIndex).toBe(3);
+    expect(container.querySelector('.crumb .title')?.textContent).toBe(fullRefreshTitle);
+
+    // t=2: another chats.changed merges into in-flight #1 -> sets chatsDirtyRef = true
+    uiStream.emitMessage({ id: '3', type: 'chats.changed', chatId: 'c1' }, 'chats.changed');
+    await flushAsync(4, 160);
+    expect(chatsCallIndex).toBe(3);
+
+    // t=3: flight #1 resolves with stale title -> must discard stale #1 AND re-fetch dirty follow-up (call #4)
+    await act(async () => {
+      resolveFlight1!(
+        jsonResponse({
+          ok: true,
+          data: [{ chatId: 'c1', title: '过期#1标题', roleId: 'r1', status: 'active', updatedAt: '2026-12-16T06:00:00.000Z', settings: {} }]
+        })
+      );
+    });
+    await flushAsync();
+    expect(chatsCallIndex).toBe(4);
+    expect(container.querySelector('.crumb .title')?.textContent).toBe(dirtyFollowUpTitle);
+  });
+
+  it('F5-CR-02: paints newly fetched records immediately even when the subsequent /inputs request fails', async () => {
+    let failInputsAfterInit = false;
+    const serverRecords = [
+      { sequence: 1, kind: 'input.submitted', data: { inputId: 'in-1', text: 'q1' } }
+    ];
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        calls.push({ url, method: init?.method ?? 'GET', body: undefined });
+        if (url.startsWith('/api/chats/c1/records?')) {
+          const afterMatch = /[?&]after=(\d+)/.exec(url);
+          const after = afterMatch ? Number(afterMatch[1]) : 0;
+          const delta = serverRecords.filter((r) => r.sequence > after);
+          const nextSequence = delta.length ? delta.at(-1)!.sequence : after;
+          return jsonResponse({ ok: true, data: { records: delta, nextSequence, hasMore: false } });
+        }
+        if (url.startsWith('/api/chats/c1/inputs?')) {
+          if (failInputsAfterInit) {
+            return jsonResponse({ error: 'gateway_timeout', message: 'weaknet timeout' }, 502);
+          }
+          return jsonResponse({
+            ok: true,
+            data: [{ inputId: 'in-1', kind: 'message', status: 'running', queueOrder: 1 }]
+          });
+        }
+        return jsonResponse({ ok: true, data: [] });
+      })
+    );
+
+    renderNode(
+      <ctx.Provider value={makeChatApp()}>
+        <Chat />
+      </ctx.Provider>
+    );
+    await flushAsync();
+
+    const sse = MockEventSource.instances[0]!;
+    sse.emitOpen();
+
+    // Server produces seq 2 while subsequent /inputs request fails on weak network
+    serverRecords.push({ sequence: 2, kind: 'terminal', data: { inputId: 'in-1', text: 'instant-reply-despite-inputs-error' } });
+    failInputsAfterInit = true;
+
+    // Trigger catchUp(true) via reconnect open (silent background catchUp)
+    sse.emitOpen();
+    await flushAsync();
+
+    const streamEl = container.querySelector('[data-testid="mock-stream"]')!;
+    expect(streamEl.getAttribute('data-record-count')).toBe('2');
+    expect(streamEl.textContent).toContain('2:terminal:instant-reply-despite-inputs-error');
+  });
+
   it('catches up records + inputs on foreground resume (>=4s), online event, and reconnect without duplicates, and runs active-turn watchdog only when SSE stalls', async () => {
     const serverRecords: Array<{ sequence: number; kind: string; data: Record<string, any> }> = [
       { sequence: 1, kind: 'input.submitted', data: { inputId: 'in-1', text: 'question' } }

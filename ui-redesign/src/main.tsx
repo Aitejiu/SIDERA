@@ -48,6 +48,7 @@ export function App() {
   dbRef.current = db;
   const loadId=useRef(0)
   const chatsLoadId=useRef(0)
+  const chatsAppliedId=useRef(0)
   const scopeEpochRef=useRef(0)
   const chatsInFlightRef=useRef<{scopeEpoch:number;promise:Promise<void>}|null>(null)
   const chatsDirtyRef=useRef(false)
@@ -55,6 +56,7 @@ export function App() {
     scopeEpochRef.current += 1;
     loadId.current += 1;
     chatsLoadId.current += 1;
+    chatsAppliedId.current = chatsLoadId.current;
     chatsInFlightRef.current = null;
     chatsDirtyRef.current = false;
     update(undefined);
@@ -71,19 +73,25 @@ export function App() {
   async function refresh() {
     const startEpoch=scopeEpochRef.current
     const request=++loadId.current
+    const chatsRequest=++chatsLoadId.current
     const [chats, roles, configs, r, res, keys, mem, apps] = await Promise.all(['chats?includeArchived=1', 'roles?includeArchived=true', 'runtime-configs?includeArchived=true', 'runtimes', 'resources?includeArchived=true', 'credentials?includeRevoked=true', 'memory-connections?includeArchived=true', 'local-apps'].map(s => api(s, undefined, 'GET', s === 'runtimes')));
     if(startEpoch!==scopeEpochRef.current||request!==loadId.current)return
     normalizeChats(chats);
-    update({
-      chats,
-      roles,
-      configs,
-      rt: r.data,
-      prefs: r.preferences,
-      res,
-      keys,
-      mem,
-      apps: apps.apps
+    update((prev: any) => {
+      if (startEpoch !== scopeEpochRef.current || request !== loadId.current) return prev;
+      const keepNewerChats = Boolean(prev) && chatsRequest < chatsAppliedId.current;
+      if (!keepNewerChats) chatsAppliedId.current = chatsRequest;
+      return {
+        chats: keepNewerChats ? prev.chats : chats,
+        roles,
+        configs,
+        rt: r.data,
+        prefs: r.preferences,
+        res,
+        keys,
+        mem,
+        apps: apps.apps
+      };
     });
     err('');
   }
@@ -105,20 +113,21 @@ export function App() {
           }
           const startEpoch = scopeEpochRef.current;
           if (startEpoch !== activeEpoch) return;
-          const startFullId = loadId.current;
           const request = ++chatsLoadId.current;
           chatsDirtyRef.current = false;
           const chats = await api('chats?includeArchived=1');
-          if (
-            startEpoch !== scopeEpochRef.current ||
-            startFullId !== loadId.current ||
-            request !== chatsLoadId.current
-          ) {
-            return;
+          if (startEpoch !== scopeEpochRef.current) return;
+          if (request >= chatsAppliedId.current) {
+            normalizeChats(chats);
+            update((prev: any) => {
+              if (startEpoch !== scopeEpochRef.current) return prev;
+              if (!prev) return prev;
+              if (request < chatsAppliedId.current) return prev;
+              chatsAppliedId.current = request;
+              return { ...prev, chats };
+            });
+            err('');
           }
-          normalizeChats(chats);
-          update((prev: any) => (prev ? { ...prev, chats } : prev));
-          err('');
           if (!chatsDirtyRef.current) return;
         }
       } finally {
