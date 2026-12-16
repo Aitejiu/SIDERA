@@ -16,7 +16,9 @@ import './federation/federation.css';
 import {nav,Switcher} from './Navigation'
 import {RemotePairingGate,registerServiceWorker,useNeedsMeNotifications,useRemoteAccess,useResumeRefresh} from './remote-access/RemoteAccess'
 import {useFederation} from './federation/FederationContext'
-import {MachineFederationModal,OfflineSnapshotBanner} from './federation/MachineModal'
+import {OfflineSnapshotBanner} from './federation/MachineModal'
+import {PeerMachineModal} from './peer-share/PeerMachineModal'
+import {TransferDock} from './peer-share/TransferDock'
 import {useWorkspaceSummaries} from './workspace-loader'
 function normalizeChats(chats: any[]) {
   chats.forEach(c => { c.title = visibleTitle(c.title); });
@@ -161,7 +163,7 @@ export function App() {
       if (location.pathname !== '/chats') history.pushState({}, '', '/chats');
       route('chats');
     },
-    renderModal: (initialTab) => <MachineFederationModal initialTab={initialTab} />
+    renderModal: (initialTab) => <PeerMachineModal initialTab={initialTab} />
   });
   useNeedsMeNotifications({
     enabled: remote.notifyEnabled && remote.authenticated,
@@ -317,6 +319,7 @@ export function App() {
  </div>
  <ContextHost/><ConfirmHost/>
  {popup==='cmd'?<Commands groups={groups} close={close}/>:popup}
+ <TransferDock/>
  {toast && <div role="status" className="toast">{toast}</div>}
  </div></ctx.Provider>;
 }

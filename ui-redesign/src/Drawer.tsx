@@ -3,8 +3,9 @@ import {Copy,GitCompare as Compare} from 'lucide-react'
 import {useTerminal} from './workspace-terminal/WorkspaceTerminal'
 import {Rich} from './Stream'
 import { useEffect, useState } from 'react';
-import { GitBranch, Folder, FileCode, ArrowLeft, X, Maximize2, Minimize2, ChevronDown, AtSign, RefreshCw, ExternalLink } from 'lucide-react';
+import { GitBranch, Folder, FileCode, ArrowLeft, X, Maximize2, Minimize2, ChevronDown, AtSign, RefreshCw, ExternalLink, Download, Send } from 'lucide-react';
 import { useApp, useGet, api, apiUrl, run, base, by, matches, saved, SearchBox, Tabs, Icon, Pick, Clip, Empty } from './core';
+import { WorkspaceDirectoryUpload, WorkspacePreviewActions, WorkspaceShareModal, downloadWorkspaceEntry } from './peer-share/WorkspaceFileShare';
 export function useTree(dir, k, deep, opened: string[] = [], tick = 0) {
   const [tree, T] = useState<any[]>([]);
   useEffect(() => {
@@ -40,7 +41,8 @@ export function Drawer({
       current,
       apps,pop,
       work,
-      refresh
+      refresh,
+      federation
     } = useApp(),
     k = current.chatId,
     p = 'chats/' + k,
@@ -55,6 +57,8 @@ export function Drawer({
   const {rememberNative}=useTerminal()
   const [full,setFull]=useState(false)
   const [source,showSource]=useState(false)
+  const [shareTarget,setShareTarget]=useState<{path:string;isFolder:boolean}|null>(null)
+  const hasOtherOnline=((federation?.machines||[]) as any[]).some((machine:any)=>!machine.isSelf&&machine.online)
   useEffect(()=>showSource(Boolean(line)),[file,line])
   useEffect(()=>{
     if(!full)return
@@ -99,6 +103,8 @@ export function Drawer({
     [AtSign,'引用到对话 (@file)',()=>{setAttach(xs=>[...new Set([...xs,file])]);open(null);document.querySelector<HTMLTextAreaElement>('.compose textarea')?.focus()}],
     !isFolder&&[FileCode,'查看文件',()=>preview(file)],
     (changed||git?.changedFiles?.some(f=>path(f)===file))&&[Compare,'查看 Diff',()=>open({tab:2,file})],
+    [Download,'下载到当前设备',()=>downloadWorkspaceEntry({chatId:k,filePath:file,isFolder})],
+    hasOtherOnline&&[Send,'发送到其他机器…',()=>setShareTarget({path:file,isFolder})],
     [Copy,'复制相对路径',()=>copyText(file),'divider'],
     [ExternalLink,'在外部编辑器 / 终端打开',()=>pop(<ExternalApps chat={current} path={file}/>)]
    ])
@@ -123,7 +129,7 @@ export function Drawer({
         run(refresh);
       }} /><Icon label={full?'退出全屏':'全屏'} i={full?Minimize2:Maximize2} doIt={()=>setFull(!full)}/><Icon label="收起工作区" i={X} doIt={() => open(null)} /></header>
 
- {tab === 0 && !file && <><SearchBox q={q} set={Q} hint="搜索工作区文件" /><div className="scroll tree">{tree.filter(x => matches(q, x.path)).map(x => <button key={x.path} {...fileMenu(x.path,x.kind==='directory')} style={{
+ {tab === 0 && !file && <><div className="peerTreeTools"><SearchBox q={q} set={Q} hint="搜索工作区文件" /><WorkspaceDirectoryUpload chatId={k} targetSubdir={folders.length ? folders[folders.length - 1] : ''} onUploaded={() => { T(tick + 1); run(refresh); }} /></div><div className="scroll tree">{tree.filter(x => matches(q, x.path)).map(x => <button key={x.path} {...fileMenu(x.path,x.kind==='directory')} style={{
           paddingLeft: q ? 12 : 14 * x.path.split('/').length
         }} onClick={() => x.kind === 'directory' ? D(folders.includes(x.path) ? folders.filter(v => v !== x.path) : [...folders, x.path]) : preview(x.path)}>{x.kind === 'directory' ? <Folder /> : <FileCode />}<span className="grow cut">{q ? x.path : x.name}</span><small>{x.sizeBytes != null ? x.sizeBytes + ' B' : ''}</small></button>)}</div></>}
  {tab === 0 && file && <><div className="line strip"><Icon i={ArrowLeft} label="返回文件树" doIt={() => open({
@@ -131,7 +137,7 @@ export function Drawer({
         })} /><b className="grow cut" title={file}>{file}</b>{markdown&&<Tabs value={Number(source)} on={v=>showSource(Boolean(v))} items={['预览','源码']}/>} <Icon i={AtSign} label="引用文件" doIt={() => {
           setAttach(old=>[...new Set([...old,file+(line&&(!markdown||source)?':'+line:'')])]);
           open(null);
-        }} /><Clip text={code || file} /></div>
+        }} /><WorkspacePreviewActions chatId={k} filePath={file} onShare={() => setShareTarget({path:file,isFolder:false})} /><Clip text={code || file} /></div>
  {error ? <div className="form">路径不可用 · 同名文件{tree.filter(x => x.name === base(file)).map(x => <button key={x.path} onClick={() => preview(x.path)}>{x.path}</button>)}</div> : image ? <img src={apiUrl(url)} /> : markdown&&!source?<div className="scroll document"><Rich text={code} preview={(path,n)=>{
  const relative=file.split('/').slice(0,-1)
  for(const part of path.split('/')){if(part==='..')relative.pop();else if(part&&part!=='.')relative.push(part)}
@@ -160,6 +166,7 @@ export function Drawer({
             id: path(f)
           }))} /><Clip text={choice.patch || path(choice)} /></div>
  {choice.patch ? <Patch text={choice.patch} split={split} /> : <button onClick={() => preview(path(choice))}>未提供差异 · 查看当前文件</button>}</> : <Empty>{err?.message || '暂无变更'}</Empty>}</>}
+ {shareTarget && <WorkspaceShareModal sourcePath={shareTarget.path} isFolder={shareTarget.isFolder} sourceChatId={k} directory={dir || current?.directory || ''} close={() => setShareTarget(null)} />}
  </aside>;
 }
 function Patch({

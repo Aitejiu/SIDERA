@@ -4,10 +4,12 @@ import {useShareDraft,compose,parseShare,stage,visibleText} from './task-space/s
 import {useTerminal} from './workspace-terminal/WorkspaceTerminal'
 import {usePageVisible} from './remote-access/RemoteAccess'
 import { useState, useEffect, useRef } from 'react';
-import { ArrowUp, ArrowDown, AtSign, Terminal, Plus, Command, WandSparkles, SquarePen, Shrink, Paperclip, FolderOpen, ShieldCheck, Gauge, ChevronDown, ListChecks, Square, X, Brain, FilePlus, Check, Pencil, CornerUpLeft, FileCode, Orbit, GitBranch, Layers, Bug, GitCompare, ListTodo, TriangleAlert, RotateCcw, Play, Inbox } from 'lucide-react';
+import { ArrowUp, ArrowDown, AtSign, Terminal, Plus, Command, WandSparkles, SquarePen, Shrink, ImagePlus, FileUp, FolderOpen, ShieldCheck, Gauge, ChevronDown, ListChecks, Square, X, Brain, FilePlus, Check, Pencil, CornerUpLeft, FileCode, Orbit, GitBranch, Layers, Bug, GitCompare, ListTodo, TriangleAlert, RotateCcw, Play, Inbox } from 'lucide-react';
 import { SearchBox,api, apiUrl, id, run, notice, by, active, base, matches, Icon, Pop, Options, Pick, Avatar, Field, useApp, useGet, modes, permissions } from './core';
 import { Todo } from './Chat';
 import { useTree } from './Drawer';
+import { ComposerUploads, useComposerUploads, type PendingUpload } from './peer-share/ComposerUploads';
+import { beginTransfer, cancelTransfer, convertImageToVisionPng, failTransfer, finishTransfer, formatBytes, isRasterImageFile, uploadChatFile, type ChatUploadOutcome } from './peer-share/uploadClient';
 const ACTIVE_STATUSES = ['preparing', 'running', 'accepted', 'dispatching', 'waiting', 'waiting_approval'];
 const STALL_THRESHOLD_MS = 20_000;
 const PRESENCE_HEARTBEAT_MS = 8_000;
@@ -110,12 +112,11 @@ export function Composer({
     hasChatModelOverride = Boolean(settings?.model || settings?.thinking?.variant);
   const [panel, P] = useState(''),
     [expanded, E] = useState(false),
-    [file, F] = useState<File>(),
     [busy, wait] = useState(false),
     [recovering, setRecovering] = useState(false),
     [now, setNow] = useState(() => Date.now()),
-    field = useRef<HTMLTextAreaElement>(null),
-    upload = useRef<HTMLInputElement>(null);
+    field = useRef<HTMLTextAreaElement>(null);
+  const uploads = useComposerUploads();
   const k = c?.chatId,
     p = 'chats/' + k,
     t = c?.todoSummary,
@@ -441,9 +442,9 @@ export function Composer({
     });
   }
   async function send() {
-    if (busy || (!draft.trim()&&!quotes.length&&!card) || (shell && (attach.length||quotes.length))) return;
+    if (busy || (!draft.trim() && !quotes.length && !card && !uploads.pending.length) || (shell && (attach.length || quotes.length || uploads.pending.length))) return;
     const text = draft.trim();
-    if (!card&&['/new', '/model', '/permission'].includes(text)) {
+    if (!card && !uploads.pending.length && ['/new', '/model', '/permission'].includes(text)) {
       choose(text);
       return;
     }
@@ -455,7 +456,8 @@ export function Composer({
         chat = await api('chats', {
           roleId: rid,
           directory: dir || undefined,
-          topic:seed.tag?.main||undefined,subtopic:seed.tag?.sub||undefined,
+          topic: seed.tag?.main || undefined,
+          subtopic: seed.tag?.sub || undefined,
           permissionMode: settings.permissionMode,
           parentChatId: seed.parentChatId
         });
@@ -468,32 +470,138 @@ export function Composer({
       if (shell) await api(url + '/shell-commands', {
         commandId: id(),
         command: text.slice(1).trim()
-      });else if (!card&&text === '/compact') await api(url + '/compact', {
+      }); else if (!card && !uploads.pending.length && text === '/compact') await api(url + '/compact', {
         operationId: id()
-      });else {
-        const attachmentIds = file ? [(await api(url + '/attachments', file)).attachmentId] : undefined;
+      }); else {
+        const uploaded: Array<{ item: PendingUpload; outcome: ChatUploadOutcome }> = [];
+        for (const pendingItem of uploads.pending) {
+          if (pendingItem.outcome) {
+            uploaded.push({ item: pendingItem, outcome: pendingItem.outcome });
+            continue;
+          }
+          const taskId = 'upload:' + chat.chatId + ':' + pendingItem.id;
+          beginTransfer({
+            id: taskId,
+            kind: 'upload',
+            name: pendingItem.file.name,
+            targetLabel: dir ? '当前对话工作区' : '当前对话',
+            total: pendingItem.file.size,
+            channel: 'direct'
+          });
+          uploads.update(pendingItem.id, {
+            status: 'uploading',
+            progress: 0,
+            loaded: 0,
+            total: pendingItem.file.size,
+            bytesPerSecond: 0,
+            error: undefined,
+            taskId
+          });
+          let outcome: ChatUploadOutcome;
+          try {
+            outcome = await uploadChatFile({
+              chatId: chat.chatId,
+              file: pendingItem.file,
+              taskId,
+              onProgress: (progress) => {
+                uploads.update(pendingItem.id, {
+                  progress: progress.percent,
+                  loaded: progress.loaded,
+                  total: progress.total,
+                  bytesPerSecond: progress.bytesPerSecond
+                });
+              }
+            });
+          } catch (uploadErr: any) {
+            if (uploadErr?.code === 'aborted') {
+              uploads.update(pendingItem.id, { status: 'cancelled', error: '已取消', bytesPerSecond: 0 });
+            } else {
+              uploads.update(pendingItem.id, {
+                status: 'error',
+                error: uploadErr?.message || '上传失败',
+                bytesPerSecond: 0
+              });
+              failTransfer(taskId, uploadErr?.message || '上传失败');
+            }
+            throw uploadErr;
+          }
+          finishTransfer(taskId);
+          uploads.update(pendingItem.id, { status: 'done', progress: 100, outcome, bytesPerSecond: 0 });
+          uploaded.push({ item: { ...pendingItem, outcome }, outcome });
+        }
+
+        const attachmentIds: string[] = [];
+        const uploadedRefs: string[] = [];
+        const uploadedPathNotes: string[] = [];
+        for (const { item, outcome } of uploaded) {
+          if (outcome.source === 'legacy') {
+            if (outcome.attachmentId) attachmentIds.push(outcome.attachmentId);
+            continue;
+          }
+          const upload = outcome.upload;
+          if (upload?.inWorkspace && upload.relativePath) {
+            uploadedRefs.push(upload.relativePath);
+          } else if (upload && upload.inWorkspace === false) {
+            uploadedPathNotes.push(
+              `[已上传文件: ${outcome.filename} (${formatBytes(outcome.sizeBytes)}, ${outcome.mimeType}) 路径: ${upload.savedPath}]`
+            );
+          }
+          if (isRasterImageFile(item.file) && item.file.size <= 15 * 1024 * 1024) {
+            try {
+              const visionPng = await convertImageToVisionPng(item.file);
+              if (visionPng) {
+                const staged = await api(url + '/attachments', visionPng);
+                if (staged?.attachmentId) attachmentIds.push(staged.attachmentId);
+              }
+            } catch {
+              /* Non-visual fallback: keep disk path delivery. */
+            }
+          }
+        }
+
         const refs = [...text.matchAll(/(?:^|\s)@([\w./-]+)(?::(\d+)(?:-(\d+))?)?/g)].map(m => ({
           path: m[1],
           startLine: m[2] ? Number(m[2]) : undefined,
           endLine: m[3] ? Number(m[3]) : undefined
         }));
-        for(const path of attach){
-          const match=path.match(/^(.*):(\d+)$/)
-          refs.push({path:match?match[1]:path,startLine:match?+match[2]:undefined,endLine:match?+match[2]:undefined})
+        for (const path of attach) {
+          const match = path.match(/^(.*):(\d+)$/);
+          refs.push({ path: match ? match[1] : path, startLine: match ? +match[2] : undefined, endLine: match ? +match[2] : undefined });
         }
-        await api(url + '/inputs', {
+        for (const relativePath of uploadedRefs) {
+          refs.push({ path: relativePath, startLine: undefined, endLine: undefined });
+        }
+        const textParts = [
+          text,
+          ...attach.map(s => '@' + s),
+          ...quotes,
+          ...uploadedRefs.map(relativePath => '@' + relativePath),
+          ...uploadedPathNotes
+        ].filter(Boolean);
+        const payload: any = {
           inputId: id(),
           kind: 'message',
-          text: compose(card?.envelope,[text,...attach.map(s=>'@'+s),...quotes].filter(Boolean).join('\n')),
-          attachmentIds,
-          projectRefs: refs.length && dir ? refs : undefined
-        });
-        if(card)stage(k)
+          text: compose(card?.envelope, textParts.join('\n')),
+          attachmentIds: attachmentIds.length ? attachmentIds : undefined,
+          projectRefs: refs.length && (dir || uploadedRefs.length) ? refs : undefined
+        };
+        try {
+          await api(url + '/inputs', payload);
+        } catch (inputErr: any) {
+          if (attachmentIds.length && [400, 409, 422].includes(inputErr?.status)) {
+            // Non-visual runtimes reject attachmentIds: retry once with disk path refs preserved.
+            await api(url + '/inputs', { ...payload, attachmentIds: undefined });
+          } else {
+            throw inputErr;
+          }
+        }
+        if (card) stage(k);
         setQuotes([]);
       }
       if (presenceActiveChat.current === k && text) sentDraftRef.current = true;
       write('');
-      F(undefined);setAttach([]);
+      uploads.clear();
+      setAttach([]);
       if (!k) {
         await (refreshChats ?? refresh)();
         go(url);
@@ -520,7 +628,7 @@ export function Composer({
  <button onClick={editDir}><FolderOpen/>{base(dir)||'选择工作目录'}{currentBranch&&<><GitBranch/>{currentBranch}</>}<ChevronDown/></button>
  {(seed.tag?.main||seed.tag?.sub||seed.tag?.branch)&&<small>{[seed.tag.main||base(dir),seed.tag.sub||seed.tag.branch].filter(Boolean).join(' / ')}</small>}</div>}
  {k&&<div className="jumpSpace">{bottom&&!panel&&<button onClick={jump}><ArrowDown/>最新消息</button>}</div>}
- <div className={'compose '+(shell?'shellMode':'')}>
+ <div className={'compose '+(shell?'shellMode':'')} {...uploads.dropProps}>
  {t&&<div className="dock"><button aria-expanded={expanded} onClick={()=>E(!expanded)}><ListChecks/><b>{t.completed}/{t.total}</b><progress value={t.completed} max={t.total}/><span className="cut grow">{t.activeText||'待办事项'}</span><ChevronDown/></button>{expanded&&<Todo todo={t}/>}</div>}
  {k&&running&&<div className={'runBanner line wrap'+(stalled?' stalled':'')} role="status" aria-live="polite"><span className={stalled?'paused':'pulse'} aria-hidden="true"/><span className="grow cut">{stalled?`已等待 ${idleSec}s 无新响应，可能连接缓慢或卡住`:phaseLabel}</span><small className="elapsed">{formatElapsed(elapsedMs)}</small>{stalled&&<button type="button" className="bannerBtn stopNow" disabled={recovering} onClick={stopRun}><Square aria-hidden="true"/>立即停止</button>}</div>}
  {showRecovery&&<div className="recoveryBar" role="alert"><div className="recoveryHead line"><TriangleAlert aria-hidden="true"/><div className="grow recoveryCopy"><div className="line wrap"><b>{recoveryTitle}</b>{rejectionReason&&!wasStoppedBeforeDispatch&&<code>{rejectionReason}</code>}</div>{recoveryDetail&&<p>{recoveryDetail}</p>}</div><div className="recoveryActions line">{canResume&&<button type="button" className="bannerBtn primaryAction" disabled={recovering} onClick={resumeQueue}><Play aria-hidden="true"/>恢复队列继续</button>}{canRetry&&<button type="button" className="bannerBtn" disabled={recovering} onClick={retryLast}><RotateCcw aria-hidden="true"/>重试上一条</button>}</div></div></div>}
@@ -547,7 +655,7 @@ export function Composer({
   </div>
  }):!dir&&panel==='@'?<button onClick={()=>{P('');editDir()}}><FolderOpen/>选择工作区</button>:<small>没有匹配项</small>}</div>}
  {card&&<ShareCard card={card} remove={()=>stage(k)}/>}
- <div className="refs line wrap">{quotes.map((text,i)=><button key={i} className="chip terminalRef" title={text} aria-label="移除终端引用" onClick={()=>setQuotes(old=>old.filter((_,j)=>j!==i))}><Terminal/><span className="cut">{text.split('\n').slice(1).join(' ').trim()}</span><X/></button>)}{attach.map((v,i)=><button className="chip" key={i} aria-label={'移除 '+v} title={v} onClick={()=>setAttach(attach.filter(x=>x!==v))}><FileCode/>{base(v)}<X/></button>)}{file&&<button onClick={()=>F(undefined)}>{file.name}<X/></button>}</div>
+ <div className="refs line wrap">{quotes.map((text,i)=><button key={i} className="chip terminalRef" title={text} aria-label="移除终端引用" onClick={()=>setQuotes(old=>old.filter((_,j)=>j!==i))}><Terminal/><span className="cut">{text.split('\n').slice(1).join(' ').trim()}</span><X/></button>)}{attach.map((v,i)=><button className="chip" key={i} aria-label={'移除 '+v} title={v} onClick={()=>setAttach(attach.filter(x=>x!==v))}><FileCode/>{base(v)}<X/></button>)}<ComposerUploads uploads={uploads} onCancelUpload={(item)=>{ if (item.taskId) cancelTransfer(item.taskId); }} /></div>
  {shell&&<small><Terminal/> {attach.length||quotes.length?'请先移除引用 · ':''}Shell · {base(dir)||'未绑定工作目录'}</small>}
   <textarea ref={field} onFocus={() => {
         if (!['@', '/'].includes(panel)) P('');
@@ -570,11 +678,11 @@ export function Composer({
           if (suggestions.length) choose(suggestions[index]||suggestions[0]);else run(send);
         }
       }} />
- <input hidden type="file" ref={upload} accept="image/png" onChange={e => F(e.target.files?.[0])} />
  <div className="toolbar line">
  <div className="composeTools">
  <Pop {...props('+')} button={<button aria-label="添加附件或引用" title="添加内容"><Plus/></button>}>{close=><>
- <button onClick={()=>{close();upload.current?.click()}}><Paperclip/>上传附件</button>
+ <button type="button" className="peerPlusItem" onClick={()=>{close();uploads.openImagePicker()}}><ImagePlus/>拍照 / 选图片</button>
+ <button type="button" className="peerPlusItem" onClick={()=>{close();uploads.openDocumentPicker()}}><FileUp/>上传文档或文件</button>
  <button onClick={()=>{query('');P('ref')}}><FilePlus/>添加工作区文件</button>
  <button onClick={()=>{close();editDir()}}><FolderOpen/>{dir?'切换工作区':'选择工作区'}</button>
  </>}</Pop>
@@ -617,7 +725,7 @@ export function Composer({
  <small>{usage.contextTokens.toLocaleString('en-US')} / {usage.contextWindow.toLocaleString('en-US')} tokens</small>
  <button onClick={() => {close();insert('/compact ')}}><Shrink/>压缩上下文 <kbd>/compact</kbd></button></div>}</Pop>}
  {running && <Icon label="停止执行" i={Square} disabled={recovering} doIt={stopRun} />}
- <Icon i={ArrowUp} className="primary send" label={running ? '排队发送' : '发送'} disabled={busy || (!draft.trim()&&!quotes.length&&!card) || !rid || (shell&&(attach.length>0||quotes.length>0))} doIt={() => run(send)} /></div></div>
+ <Icon i={ArrowUp} className="primary send" label={running ? '排队发送' : '发送'} disabled={busy || (!draft.trim()&&!quotes.length&&!card&&!uploads.pending.length) || !rid || (shell&&(attach.length>0||quotes.length>0||uploads.pending.length>0))} doIt={() => run(send)} /></div></div>
  </div>
  {!k&&<div className="ideas">{[[Layers,'梳理项目架构'],[GitCompare,'审查近期改动'],[Bug,'定位测试失败'],[ListTodo,'制定实施计划']].map(([I,s]:any)=><button key={s} onClick={()=>insert(s)}><I/>{s}</button>)}</div>}
  </div>;
