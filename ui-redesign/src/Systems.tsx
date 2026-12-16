@@ -7,7 +7,7 @@ import { ChartNoAxesCombined, Plus, ChevronRight, RefreshCw, KeyRound, Server, D
 import { Head, Save, Editor, Assign, useForm, toggle } from './Studio';
 import { api, run, notice, by, matches, Avatar, Icon, Pick, Clip, Tabs, SearchBox, Modal, Empty, useApp, useGet } from './core';
 import {UsageTrend} from './UsageTrend'
-import { SystemsMachineList, SystemsMobileBackButton, getPanoramaMachines, getDisplayInfo } from './federation/PanoramaWidgets'
+import { SystemsMachineList, SystemsMobileBackButton, getPanoramaMachines, getDisplayInfo, machineReachabilityLabel } from './federation/PanoramaWidgets'
 import semver from 'semver'
 
 function selectVisibleBrandInstallations(installs,pref,bound,selected){
@@ -78,13 +78,13 @@ export function Runtime() {
    {status&&<span className="brandUpdate">{status}</span>}</button></div>
   })}</div></>}</Shelf>
   <main className="studio scroll runtimePage">
-  {federated&&<div className="fedSystemsDetailHead line wrap"><SystemsMobileBackButton/><span className="grow cut">当前机器：<b>{activeMachineInfo.fullLabel}</b> · {activePanoMachine?.online?'在线':activePanoMachine?'离线快照':'未连接'}</span>{cur&&<button type="button" className="fedBackOverviewBtn" onClick={()=>go('runtimes')}>此机运行时总览</button>}</div>}
+  {federated&&<div className="fedSystemsDetailHead line wrap"><SystemsMobileBackButton/><span className="grow cut">当前机器：<b>{activeMachineInfo.fullLabel}</b> · {machineReachabilityLabel(activePanoMachine)}</span>{cur&&<button type="button" className="fedBackOverviewBtn" onClick={()=>go('runtimes')}>此机运行时总览</button>}</div>}
   {!cur?(federated?<>
    <header className="runtimeTitle line wrap">
     <div className="grow">
      <div className="line wrap">
       <h1>{activeMachineInfo.fullLabel}</h1>
-      <span className={`fedBadge ${activePanoMachine?.online?'ok':'warn'}`}>{activePanoMachine?.online?'在线':'离线快照'}</span>
+      <span className={`fedBadge ${activePanoMachine?.online?'ok':'warn'}`}>{machineReachabilityLabel(activePanoMachine)}</span>
      </div>
      <small>{activePanoMachine?`${rt.length} 个运行时安装 · ${updates.count?updates.count+' 项可更新':'已同步此机器运行时'}`:'此机器尚未返回运行时数据'}</small>
     </div>
@@ -207,12 +207,13 @@ export function Connections() {
     await refresh();
   }
   const counts=[res.filter(x=>x.kind==='mcp'&&!x.archived).length,keys.filter(k=>k.status==='active').length,mem.filter(x=>!x.archived).length]
+  const credentialsUnknown=Boolean(activePanoMachine&&(activePanoMachine.connectionsSummary?.hasFullVisibility===false||activePanoMachine.connectionsSummary?.credentialCount===null))
   return <><Shelf title="连接与凭据" action={<>{tab===0&&<Icon i={Scan} label="从本机导入 MCP" doIt={scanMcp}/>}<Icon i={Plus} label={joinName('添加',names[tab])} doIt={create}/></>}>
   {federated?<SystemsMachineList section="connections"/>:<div className="shelfList grow scroll">{names.map((name,i)=>{
     const Icon=[Server,KeyRound,Database][i]
     return <div key={i} className="line shelfItem"><button className="grow" aria-pressed={tab===i} onClick={()=>select(i)}><Icon/><span className="grow">{name}</span><small>{counts[i]}</small></button></div>
   })}</div>}</Shelf>
-  <main className="studio scroll">{federated&&<div className="fedSystemsDetailHead line wrap"><SystemsMobileBackButton/><span className="grow cut">当前机器：<b>{activeMachineInfo.fullLabel}</b> · {activePanoMachine?.online?'在线':activePanoMachine?'离线快照':'未连接'} · MCP {counts[0]} · 凭据 {counts[1]} · 记忆 {counts[2]}</span></div>}<Head title={names[tab]} sub={federated?`${activeMachineInfo.fullLabel} · 本机工具、访问凭据与长期记忆`:"本机工具、访问凭据与长期记忆"}>{tab===0&&<button type="button" className="border" onClick={scanMcp}><Scan />从本机导入 MCP</button>}<button type="button" className="primary" onClick={create}><Plus />{joinName('新建',names[tab])}</button></Head><div className={federated?'compactTypes fedConnCompactTypes':'compactTypes'}><Tabs bar items={names} value={tab} on={select}/></div><div className="filters line wrap"><SearchBox q={q} set={Q} hint={joinName('搜索',names[tab])} /><div className="grow" /><Tabs value={arch} on={A} items={['当前', tab === 1 ? '已吊销' : '已归档']} /></div>
+  <main className="studio scroll">{federated&&<div className="fedSystemsDetailHead line wrap"><SystemsMobileBackButton/><span className="grow cut">当前机器：<b>{activeMachineInfo.fullLabel}</b> · {machineReachabilityLabel(activePanoMachine)} · MCP {counts[0]} · 凭据 {credentialsUnknown?'未知':counts[1]} · 记忆 {counts[2]}</span></div>}<Head title={names[tab]} sub={federated?`${activeMachineInfo.fullLabel} · 本机工具、访问凭据与长期记忆`:"本机工具、访问凭据与长期记忆"}>{tab===0&&<button type="button" className="border" onClick={scanMcp}><Scan />从本机导入 MCP</button>}<button type="button" className="primary" onClick={create}><Plus />{joinName('新建',names[tab])}</button></Head><div className={federated?'compactTypes fedConnCompactTypes':'compactTypes'}><Tabs bar items={names} value={tab} on={select}/></div><div className="filters line wrap"><SearchBox q={q} set={Q} hint={joinName('搜索',names[tab])} /><div className="grow" /><Tabs value={arch} on={A} items={['当前', tab === 1 ? '已吊销' : '已归档']} /></div>
  {!tab&&!arch&&items.length>0&&<button onClick={()=>run(async()=>{for(const x of items)await probe({resourceId:x.resourceId,revision:x.revision})})}><Activity/>全部测试连接</button>}
  {items.map((x, i) => {
   const mountedCount = roles.filter(r=>!r.archived&&by(r.resources,'resourceId',x.connectionId||x.resourceId)).length;

@@ -15,8 +15,8 @@ import {
   AssetInstanceBar,
   AssetDistributionBadge,
   assetMatchesRange,
+  buildSyntheticAssetForLocalItem,
   findAssetForObject,
-  getPanoramaMachines,
   isMachineInRange
 } from './federation/PanoramaWidgets';
 export function Head({
@@ -96,12 +96,14 @@ function Library({skill}){
  const title=skill?'技能':'智能体',pk=skill?'resourceId':'roleId'
  const items=skill?res.filter(x=>x.kind==='skill'):roles
  const currentFetch=globalThis.fetch
- const stamp=skill?'':`${pulse ?? ''}:${roles.map((r:any)=>`${r.roleId}:${r.revision ?? ''}`).join(',')}`
+ const stamp=skill?'':`${activeScopeId}:${pulse ?? ''}:${roles.map((r:any)=>`${r.roleId}:${r.revision ?? ''}`).join(',')}`
  const sameFetch=Boolean(ephemeralCache&&ephemeralCache.fetchRef===currentFetch)
  const cacheHit=Boolean(!skill&&sameFetch&&ephemeralCache&&ephemeralCache.stamp===stamp)
  const [ephemeralItems,setEphemeralItems]=useState<readonly EphemeralRoleRecord[]>(()=>cacheHit&&ephemeralCache?ephemeralCache.items:[])
  const [showEphemeral,setShowEphemeral]=useState(()=>Boolean(!skill&&sameFetch&&ephemeralCache?.showEphemeral))
  const [toggleOverride,setToggleOverride]=useState<boolean|null>(null)
+ const scopeRef=useRef(activeScopeId)
+ scopeRef.current=activeScopeId
  useEffect(()=>{
   setToggleOverride(null)
  },[key,skill])
@@ -110,14 +112,15 @@ function Library({skill}){
   if(!sameFetch){setShowEphemeral(false);setToggleOverride(null)}
   if(cacheHit&&ephemeralCache){setEphemeralItems(ephemeralCache.items);return}
   let live=true
+  const fetchScope=activeScopeId
   fetchEphemeralRoles().then(list=>{
-   if(!live||globalThis.fetch!==currentFetch)return
+   if(!live||globalThis.fetch!==currentFetch||scopeRef.current!==fetchScope)return
    const prevShow=ephemeralCache?.fetchRef===currentFetch?ephemeralCache.showEphemeral:false
    ephemeralCache={fetchRef:currentFetch,stamp,items:list,showEphemeral:prevShow}
    setEphemeralItems(list)
   })
   return()=>{live=false}
- },[skill,stamp,currentFetch,sameFetch,cacheHit])
+ },[skill,stamp,currentFetch,sameFetch,cacheHit,activeScopeId])
  const ephemeralMap=new Map(ephemeralItems.map(e=>[e.roleId,e]))
  const isEphemeral=(x:any)=>!skill&&ephemeralMap.has(x.roleId)
  const ephemeralCount=skill?0:federated?panoAssets.filter((a:any)=>a.ephemeral).length:roles.filter(r=>ephemeralMap.has(r.roleId)).length
@@ -129,10 +132,14 @@ function Library({skill}){
   setToggleOverride(next)
   if(ephemeralCache&&ephemeralCache.fetchRef===currentFetch){
    ephemeralCache={...ephemeralCache,showEphemeral:next}
+  }else{
+   // Persist the toggle even before the first fetch resolves (stamp sentinel avoids cacheHit trap).
+   ephemeralCache={fetchRef:currentFetch,stamp:'',items:ephemeralItems,showEphemeral:next}
   }
  }
  const visiblePool=skill||effectiveShowEphemeral?items:items.filter(x=>!isEphemeral(x))
- const item=by(items,pk,key)||visiblePool.find(active)
+ const keyMissing=Boolean(federated&&key&&!by(items,pk,key))
+ const item=keyMissing?null:(by(items,pk,key)||visiblePool.find(active))
  const itemEphemeral=item&&isEphemeral(item)?ephemeralMap.get(item.roleId):undefined
  const [tab,T]=useState(+!!item?.archived),[q,Q]=useState(''),[selected,S]=useState<any[]>([])
  const visible=visiblePool.filter(x=>+x.archived===tab&&matches(q,x.name,x.description,x.configuration?.sources))
@@ -144,36 +151,44 @@ function Library({skill}){
   return panoAssets.find((a:any)=>skill?(a.skillSlug===item.configuration?.slug||a.name===item.name):a.name===item.name)??null
  }
  const currentAsset:any=resolveCurrentAsset()
- const syntheticAsset:any=federated&&!currentAsset&&item?{
-  assetKey:`${assetKind}:local:${item[pk]}`,
-  ...(skill?{skillSlug:item.configuration?.slug||item.name}:{}),
-  name:item.name||item[pk],
-  description:item.description||'',
-  avatar:item.avatar??null,
-  ephemeral:false,
-  installedCount:1,
-  applicableCount:Math.max(1,getPanoramaMachines(fed).length),
-  unknownMachineIds:getPanoramaMachines(fed).filter(m=>m.machineId!==activeScopeId).map(m=>m.machineId),
-  hasVariantDiff:false,
-  activeSessionCount:0,
-  instances:[skill?{machineId:activeScopeId,resourceId:item.resourceId,name:item.name||item.resourceId,skillSlug:item.configuration?.slug||item.name||item.resourceId,packageHash:item.package?.sha256??null,sourceKind:item.configuration?.sources?.[0]??null,enabled:true,distributable:Boolean(item.package||item.ownership?.kind==='shared'),archived:Boolean(item.archived),isSnapshot:false,updatedAt:item.updatedAt||new Date().toISOString()}:{machineId:activeScopeId,roleId:item.roleId,name:item.name||item.roleId,definitionFingerprint:String(item.revision??item.roleId),runtimeLabel:null,missingSkillCount:0,activeSessionCount:0,archived:Boolean(item.archived),isSnapshot:false,updatedAt:item.updatedAt||new Date().toISOString()}]
- }:null
+ const syntheticAsset:any=federated&&!currentAsset&&item
+  ?buildSyntheticAssetForLocalItem(fed,assetKind,activeScopeId,item)
+  :null
  const effectiveAsset=currentAsset||syntheticAsset
  const quickAssetFilter=Boolean(fed?.rangeFilters?.[assetSection]?.quickActive)
- const panoVisible=federated?panoAssets.filter((asset:any)=>{
-  const archivedMatch=Array.isArray(asset.instances)&&asset.instances.some((inst:any)=>Boolean(inst.archived)===Boolean(tab))
-  if(!archivedMatch)return false
+ const matchesAssetTab=(asset:any,archivedTab:boolean)=>
+  Array.isArray(asset.instances)&&asset.instances.some((inst:any)=>Boolean(inst.archived)===archivedTab)
+ const assetMatchesShelfTab=(asset:any,archivedTab:boolean)=>{
+  if(!matchesAssetTab(asset,archivedTab))return false
   if(!effectiveShowEphemeral&&asset.ephemeral)return false
+  return true
+ }
+ const panoVisible=federated?panoAssets.filter((asset:any)=>{
+  if(!assetMatchesShelfTab(asset,Boolean(tab)))return false
   if(!matches(q,asset.name,asset.description,asset.skillSlug,asset.instances?.map((i:any)=>i.name).join(' ')))return false
   return assetMatchesRange(fed,assetSection,asset,quickAssetFilter)
  }):[]
+ const panoActiveTabCount=federated?panoAssets.filter((asset:any)=>assetMatchesShelfTab(asset,false)).length:0
+ const panoArchivedTabCount=federated?panoAssets.filter((asset:any)=>assetMatchesShelfTab(asset,true)).length:0
  const outOfRangeAsset=Boolean(federated&&activeScopeId&&!isMachineInRange(fed,assetSection,activeScopeId))
  const openLogicalAsset=(asset:any)=>{
-  const instances:any[]=Array.isArray(asset.instances)?asset.instances:[]
-  if(!instances.length)return
-  const activeInstance=instances.find(inst=>inst.machineId===activeScopeId)
+  const allInstances:any[]=Array.isArray(asset.instances)?asset.instances:[]
+  if(!allInstances.length)return
+  // Prefer a tab-matching instance on an online machine; snapshots remain a fallback only.
+  const tabInstances=allInstances.filter(inst=>Boolean(inst.archived)===Boolean(tab))
+  const instances=tabInstances.length?tabInstances:allInstances
+  const machineList=((fed?.panorama?.machines?.length?fed.panorama.machines:fed?.machines??[]) as any[])
+  const machineMap=new Map<string,any>(
+   machineList.map((m:any)=>[String(m.machineId),m] as [string,any])
+  )
+  const isOnlineInst=(inst:any)=>{
+   const machine=machineMap.get(inst.machineId)
+   return machine?Boolean(machine.online):!inst.isSnapshot
+  }
+  const activeInstance=instances.find(inst=>inst.machineId===activeScopeId&&isOnlineInst(inst))
+  const onlineInstance=instances.find(isOnlineInst)
   const fallbackInstance=instances.find(inst=>!inst.isSnapshot)||instances[0]
-  const target=activeInstance||fallbackInstance
+  const target=activeInstance||onlineInstance||fallbackInstance
   const targetId=skill?target.resourceId:target.roleId
   if(!targetId)return
   if(target.machineId===activeScopeId){
@@ -216,7 +231,7 @@ function Library({skill}){
  {skill&&skillUpdates.batch&&<div className="shelfBatch">{skillUpdates.batch}</div>}
  <MachineRangeFilter section={assetSection}/>
  <SearchBox q={q} set={Q} hint={'搜索'+title}/>
- <Tabs items={[(skill?'当前':'使用中')+' '+(federated?panoAssets.filter((a:any)=>a.instances?.some((i:any)=>!i.archived)).length:visiblePool.filter(active).length),'已归档 '+(federated?panoAssets.filter((a:any)=>a.instances?.length&&a.instances.every((i:any)=>i.archived)).length:visiblePool.filter(x=>x.archived).length)]} value={tab} on={v=>{T(v);S([])}}/>
+ <Tabs items={[(skill?'当前':'使用中')+' '+(federated?panoActiveTabCount:visiblePool.filter(active).length),'已归档 '+(federated?panoArchivedTabCount:visiblePool.filter(x=>x.archived).length)]} value={tab} on={v=>{T(v);S([])}}/>
  {!skill&&ephemeralCount>0&&<button type="button" className="ephemeralToggleBtn" aria-pressed={effectiveShowEphemeral} onClick={toggleShowEphemeral}>显示临时补位角色 ({ephemeralCount})</button>}
  <div className="scroll grow shelfList">
  {federated?panoVisible.map((asset:any)=>{
@@ -226,8 +241,8 @@ function Library({skill}){
    <button type="button" className="grow fedAssetRowBtn" aria-pressed={selectedAsset} aria-label={`${asset.name}，${asset.installedCount||0}/${asset.applicableCount||0} 台已安装`} onClick={()=>openLogicalAsset(asset)}>
     {skill?<Blocks/>:<Avatar role={{name:asset.name,avatar:asset.avatar}}/>}
     <span className="grow cut"><b className="cut">{asset.name}</b><small className="cut">{subtitle}</small></span>
+    <AssetDistributionBadge asset={asset} kind={assetKind}/>
    </button>
-   <AssetDistributionBadge asset={asset} kind={assetKind}/>
   </div>
  }):visible.map(x=>{
   const cfg=by(configs,'runtimeConfigId',x.runtimeConfigId),r=by(rt,'runtimeId',cfg?.runtimeId)
@@ -264,8 +279,8 @@ function Library({skill}){
  </Shelf>
  <main className="studio scroll">
  {federated&&outOfRangeAsset&&<div className="fedOutOfRange line" role="status"><span className="grow">当前实例不在筛选内</span><button type="button" className="border" onClick={()=>fed?.locateMachineInFilter(assetSection,activeScopeId)}>定位</button></div>}
- {federated&&effectiveAsset&&<AssetInstanceBar kind={assetKind} asset={effectiveAsset} currentObjectId={item?.[pk]} dirty={formDirty}/>}
- {item?<><Head title={<span className="line wrap">{skill?<Blocks/>:<Avatar role={item}/>} {item.name}{!skill&&item.studioAuthority&&<small className="chip subtopicChip"><ShieldCheck style={{width:13,height:13}}/>总管权限</small>}{itemEphemeral&&<small className="chip ephemeralChip">临时补位</small>}</span>} sub={itemEphemeral?`临时补位 · 所属需求：${itemEphemeral.demandTitle||itemEphemeral.demandId}${item.archived?'（已归档）':''}`:item.archived?'已归档':skill?(item.configuration?.sources?.join(' · ')||'本地创建')+' · '+next.length+' 个智能体使用':item.runnable?'就绪':'待配置'}>
+ {federated&&effectiveAsset&&!keyMissing&&<AssetInstanceBar kind={assetKind} asset={effectiveAsset} currentObjectId={item?.[pk]} dirty={formDirty}/>}
+ {federated&&keyMissing?<Empty>该机器暂无此实例</Empty>:item?<><Head title={<span className="line wrap">{skill?<Blocks/>:<Avatar role={item}/>} {item.name}{!skill&&item.studioAuthority&&<small className="chip subtopicChip"><ShieldCheck style={{width:13,height:13}}/>总管权限</small>}{itemEphemeral&&<small className="chip ephemeralChip">临时补位</small>}</span>} sub={itemEphemeral?`临时补位 · 所属需求：${itemEphemeral.demandTitle||itemEphemeral.demandId}${item.archived?'（已归档）':''}`:item.archived?'已归档':skill?(item.configuration?.sources?.join(' · ')||'本地创建')+' · '+next.length+' 个智能体使用':item.runnable?'就绪':'待配置'}>
  {itemEphemeral&&<button type="button" className="border promoteRoleBtn" onClick={()=>run(()=>promoteEphemeral(item))}>转为常驻智能体</button>}
  {skill&&<button type="button" className="border" onClick={openScanSkills}><Scan/>从本机导入</button>}
  {skill&&skillUpdates.button}
@@ -633,7 +648,7 @@ function SkillDetail({item,users,onDirtyChange}:any){
  },[data,edit])
  const file=files[i],binary=file?.encoding!=='utf8'
  const dirty=JSON.stringify(files)!==JSON.stringify(data?.files)
- useEffect(()=>{onDirtyChange?.(dirty)},[dirty,onDirtyChange])
+ useEffect(()=>{onDirtyChange?.(Boolean(data && edit && dirty))},[data,edit,dirty,onDirtyChange])
  const choose=j=>{I(j)}
  return <div className="roleGrid"><div className="form skillDocument">
  <p>{item.description}</p>

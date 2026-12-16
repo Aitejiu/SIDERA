@@ -150,23 +150,36 @@ export function Composer({
   useEffect(() => {
     if (!federated || k) return;
     const list = roles || [];
-    if (list.length && !list.some(r => r.roleId === rid && !r.archived)) {
-      const first = list.find(active);
-      if (first) R(first.roleId);
+    if (list.some(r => r.roleId === rid && !r.archived)) return;
+    const first = list.find(active);
+    if (first) {
+      R(first.roleId);
+    } else {
+      R(undefined);
+      S({});
     }
   }, [federated, roles, rid, k]);
   function changeTargetMachine(nextId: string) {
     if (!nextId || nextId === targetMachineId) return;
+    // Persist the plain-text draft before the scope change remounts <App />, then replace
+    // the whole seed so no old directory/role/text/tag/parentChatId can resurrect.
+    try {
+      sessionStorage.setItem('draftnew', String(draft ?? ''));
+    } catch {}
     setTargetMachineId(nextId);
     attemptedTargetRef.current = nextId;
     const nextMachine = fedMachines.find(m => m.machineId === nextId);
     const selfId = federation?.selfMachine?.machineId || fedMachines.find(m => m.isSelf)?.machineId;
     const nextIsSelf = Boolean(nextMachine?.isSelf || nextId === selfId);
-    federation?.selectMachine?.(nextIsSelf ? null : nextId);
+    const scopeId = nextIsSelf ? null : nextId;
+    if (federation?.openScopedTarget) {
+      federation.openScopedTarget(scopeId, 'chats/new', { seed: { machineId: nextId } });
+    } else {
+      federation?.selectMachine?.(scopeId);
+    }
     setAttach([]);
     F(undefined);
     setDir?.('');
-    Promise.resolve((refresh as any)?.()).catch(() => undefined);
   }
   const settingsKey = JSON.stringify(c?.settings ?? null);
   const prevChatIdRef = useRef<string | undefined>(k);
@@ -495,18 +508,25 @@ export function Composer({
       choose(text);
       return;
     }
+    if (!c && federated) {
+      const activeId = federation?.activeScopeMachineId || federation?.selfMachine?.machineId || '';
+      if (targetMachineId && targetMachineId !== activeId) {
+        const selfId = federation?.selfMachine?.machineId || fedMachines.find(m => m.isSelf)?.machineId;
+        federation?.selectMachine?.(targetMachineId === selfId ? null : targetMachineId);
+        notice('已切换目标机器，请确认后重新发送');
+        return;
+      }
+      const list = roles || [];
+      if (!rid || !list.some(r => r.roleId === rid && !r.archived)) {
+        notice('请先选择当前机器的智能体');
+        return;
+      }
+    }
     wait(true);
     P('');
     let chat = c;
     try {
       if (!chat) {
-        if (federated && targetMachineId) {
-          const activeId = federation?.activeScopeMachineId || federation?.selfMachine?.machineId || '';
-          if (targetMachineId !== activeId) {
-            const selfId = federation?.selfMachine?.machineId || fedMachines.find(m => m.isSelf)?.machineId;
-            federation?.selectMachine?.(targetMachineId === selfId ? null : targetMachineId);
-          }
-        }
         chat = await api('chats', {
           roleId: rid,
           directory: dir || undefined,

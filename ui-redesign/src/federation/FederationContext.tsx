@@ -280,6 +280,8 @@ export interface MachineDisplayInfo {
   readonly machineId: string;
   readonly fullLabel: string;
   readonly headerLabel: string;
+  readonly headLabel: string;
+  readonly tailLabel: string;
   readonly shortLabel: string;
   readonly alias: string | null;
   readonly rawLabel: string;
@@ -355,6 +357,7 @@ export interface FederationController {
     patch: { readonly label?: string; readonly alias?: string | null }
   ) => Promise<{ readonly persisted: 'server' | 'local_browser'; readonly machine?: FederationMachine }>;
   readonly clearMachineDisplayPref: (machineId: string) => Promise<void>;
+  readonly resetMachineDisplayName: (machineId: string) => Promise<void>;
   readonly distributeCatalog: (input: DistributeCatalogInput) => Promise<DistributeCatalogResult>;
   readonly loadOutbox: (machineId: string) => Promise<FederationOutboxItem[]>;
   readonly queueOutbox: (input: QueueOutboxInput) => Promise<FederationOutboxItem | null>;
@@ -565,6 +568,42 @@ export interface MachineDisplayInput {
   readonly hostname?: string | null;
 }
 
+/**
+ * Split a full machine label into a CSS-truncatable head and a non-shrinking
+ * distinguishing tail. `head + tail === fullLabel` always holds, so the DOM
+ * text keeps the complete label while narrow columns keep the tail visible.
+ */
+export function splitMachineLabelTail(fullLabel: string): { readonly head: string; readonly tail: string } {
+  const clean = fullLabel.trim();
+  if (!clean) return { head: '', tail: '' };
+  if (textWidthUnits(clean) <= 12) return { head: clean, tail: '' };
+  const genericTail = /\.(?:local|internal|arpa|lan)$/i.exec(clean);
+  if (genericTail) {
+    const before = clean.slice(0, genericTail.index);
+    const prevSep = before.search(/[-_\s][^-_\s]*$/);
+    if (prevSep > 0) {
+      const tail = clean.slice(prevSep);
+      if (textWidthUnits(tail) <= 16) return { head: clean.slice(0, prevSep), tail };
+    }
+  }
+  const sepTail = /[-_.\s][^-_.\s]{1,14}$/.exec(clean);
+  if (sepTail && textWidthUnits(sepTail[0]) <= 12) {
+    const idx = clean.length - sepTail[0].length;
+    if (idx > 0) return { head: clean.slice(0, idx), tail: sepTail[0] };
+  }
+  const alnumTail = /[0-9][A-Za-z0-9]{1,2}$/.exec(clean);
+  if (alnumTail) {
+    const idx = clean.length - alnumTail[0].length;
+    if (idx > 0) return { head: clean.slice(0, idx), tail: alnumTail[0] };
+  }
+  const gs = splitGraphemes(clean);
+  const tail = takeTailUnits(gs, Math.min(4, Math.max(2, Math.floor(textWidthUnits(clean) * 0.25))));
+  if (tail && tail.length < clean.length) {
+    return { head: clean.slice(0, clean.length - tail.length), tail };
+  }
+  return { head: clean, tail: '' };
+}
+
 export function computeMachineDisplayMap(
   machines: readonly MachineDisplayInput[],
   localPrefs: Readonly<Record<string, MachineDisplayPref>> = {}
@@ -658,6 +697,7 @@ export function computeMachineDisplayMap(
 
     const headerBase = middleTruncateLabel(item.fullLabel, hasCollision ? 20 : 24);
     const headerLabel = hasCollision ? `${headerBase} ${code}` : headerBase;
+    const labelSplit = splitMachineLabelTail(item.fullLabel);
 
     let shortLabel = item.baseShort;
     if (hasCollision) {
@@ -681,6 +721,8 @@ export function computeMachineDisplayMap(
       machineId: item.machineId,
       fullLabel: item.fullLabel,
       headerLabel,
+      headLabel: labelSplit.head,
+      tailLabel: labelSplit.tail,
       shortLabel,
       alias: item.alias,
       rawLabel: item.rawLabel,
@@ -846,7 +888,7 @@ export async function fetchFederationPanorama(): Promise<
     credentials: 'same-origin',
     cache: 'no-store'
   });
-  if (response.status === 404) {
+  if (response.status === 404 || response.status === 405) {
     return { supported: false };
   }
   const payload = await response.json().catch(() => null);
@@ -856,13 +898,32 @@ export async function fetchFederationPanorama(): Promise<
     throw Object.assign(Error(payload?.message || '需要设备配对'), { status: 401, code });
   }
   if (!response.ok || !payload || typeof payload !== 'object') {
-    return { supported: false };
+    throw Object.assign(
+      Error(payload?.message || payload?.error?.message || response.statusText || '无法读取多机全景'),
+      { status: response.status, code }
+    );
   }
   const data = (payload as { data?: unknown }).data ?? payload;
   if (!isValidFederationPanorama(data)) {
-    return { supported: false };
+    throw Object.assign(Error('多机全景响应格式无效'), { status: response.status, code: 'invalid_panorama' });
   }
   return { supported: true, panorama: data };
+}
+
+function panoramaMachineToFederation(m: PanoramaMachine): FederationMachine {
+  return {
+    machineId: m.machineId,
+    label: m.label || m.hostname || m.machineId,
+    alias: m.alias ?? null,
+    hostname: m.hostname || '',
+    platform: m.platform || '',
+    isSelf: Boolean(m.isSelf),
+    online: Boolean(m.online),
+    hasSnapshot: m.reachability === 'offline_snapshot' || Boolean(m.snapshotUpdatedAt),
+    snapshotUpdatedAt: m.snapshotUpdatedAt ?? null,
+    lastSeenAt: m.lastSeenAt ?? null,
+    queuedOutboxCount: m.queuedOutboxCount ?? 0
+  };
 }
 
 function applyPrefsToMachines(
@@ -1087,7 +1148,8 @@ export function synthesizeFallbackPanorama(
           machineId: loadedScopeMachineId,
           roleId: r.roleId,
           name: r.name || r.roleId,
-          definitionFingerprint: String(r.revision ?? r.roleId),
+          // Local fallback has no server-computed SHA-256 spec fingerprint; never send a fake one.
+          definitionFingerprint: '',
           runtimeLabel: rt?.brand?.name ?? null,
           missingSkillCount,
           activeSessionCount: activeSessions,
@@ -1122,7 +1184,10 @@ export function synthesizeFallbackPanorama(
             resourceId: r.resourceId,
             name: r.name || r.resourceId,
             skillSlug: slug,
-            packageHash: r.package?.sha256 ?? (r.revision ? String(r.revision) : null),
+            packageHash:
+              r.package?.format === 'sidera-skill-v1' && typeof r.package?.packageHash === 'string'
+                ? r.package.packageHash
+                : null,
             sourceKind: r.configuration?.sources?.[0] ?? null,
             enabled,
             distributable: Boolean(r.package || r.ownership?.kind === 'shared'),
@@ -1163,8 +1228,6 @@ export function useFederation(options: {
   navigateRef.current = onNavigate;
   const renderModalRef = useRef(renderModal);
   renderModalRef.current = renderModal;
-  const fallbackDbRef = useRef(fallbackDb);
-  fallbackDbRef.current = fallbackDb;
 
   const [supportState, setSupportState] = useState<'unknown' | 'supported' | 'unsupported'>('unknown');
   const [status, setStatus] = useState<FederationStatus | null>(null);
@@ -1202,6 +1265,8 @@ export function useFederation(options: {
   const panoramaSeqRef = useRef(0);
   const panoramaTimerRef = useRef<number | undefined>(undefined);
   const lastOfflineResyncRef = useRef(0);
+  const lastMissingStatusKeyRef = useRef('');
+  const machinesRef = useRef<readonly FederationMachine[]>([]);
   const prevActiveOnlineRef = useRef<{ machineId: string | null; online: boolean | undefined }>({
     machineId: null,
     online: undefined
@@ -1222,11 +1287,24 @@ export function useFederation(options: {
       panoramaSupportedRef.current = true;
       setPanoramaSupported(true);
       setServerPanorama(result.panorama);
+      const statusIds = new Set((statusRef.current?.machines ?? []).map((m) => m.machineId));
+      const missing = result.panorama.machines
+        .map((m) => m.machineId)
+        .filter((id) => !statusIds.has(id));
+      const missingKey = missing.slice().sort().join(',');
+      if (missing.length > 0 && missingKey !== lastMissingStatusKeyRef.current) {
+        lastMissingStatusKeyRef.current = missingKey;
+        void reloadStatusRef.current?.();
+      } else if (missing.length === 0) {
+        lastMissingStatusKeyRef.current = '';
+      }
       return result.panorama;
     } catch {
       return null;
     }
   }, []);
+
+  const reloadStatusRef = useRef<(() => Promise<FederationStatus | null>) | null>(null);
 
   const reloadStatus = useCallback(async (): Promise<FederationStatus | null> => {
     const seq = ++statusSeqRef.current;
@@ -1241,8 +1319,10 @@ export function useFederation(options: {
       }
       setSupportState('supported');
       setStatus(result.status);
+      statusRef.current = result.status;
       const selfId = result.status.self?.machineId || 'default';
-      setLocalDisplayPrefs(readLocalDisplayPrefs(selfId));
+      const nextPrefs = readLocalDisplayPrefs(selfId);
+      setLocalDisplayPrefs((prev) => (JSON.stringify(prev) === JSON.stringify(nextPrefs) ? prev : nextPrefs));
       if (panoramaSupportedRef.current) {
         void reloadPanorama();
       }
@@ -1251,6 +1331,7 @@ export function useFederation(options: {
       return statusRef.current;
     }
   }, [reloadPanorama]);
+  reloadStatusRef.current = reloadStatus;
 
   const schedulePanoramaRefresh = useCallback(() => {
     if (supportStateRef.current !== 'supported' || !panoramaSupportedRef.current) return;
@@ -1285,9 +1366,16 @@ export function useFederation(options: {
   }, [status, localDisplayPrefs]);
 
   const machines = useMemo(() => {
-    const base = status?.machines?.length ? status.machines : selfMachine ? [selfMachine] : [];
+    const base = status?.machines?.length ? [...status.machines] : selfMachine ? [selfMachine] : [];
+    const known = new Set(base.map((m) => m.machineId));
+    for (const pm of serverPanorama?.machines ?? []) {
+      if (!pm?.machineId || known.has(pm.machineId)) continue;
+      known.add(pm.machineId);
+      base.push(panoramaMachineToFederation(pm));
+    }
     return applyPrefsToMachines(base, localDisplayPrefs);
-  }, [status, selfMachine, localDisplayPrefs]);
+  }, [status, selfMachine, serverPanorama?.machines, localDisplayPrefs]);
+  machinesRef.current = machines;
 
   const effectiveRemoteId = useMemo(() => {
     if (!selectedMachineId) return null;
@@ -1362,8 +1450,8 @@ export function useFederation(options: {
 
   // Synchronize core.tsx URL scoping and reset on unmount.
   useLayoutEffect(() => {
-    setActiveMachineScope(effectiveRemoteId, handleOfflineHeader);
-  }, [effectiveRemoteId, handleOfflineHeader]);
+    setActiveMachineScope(effectiveRemoteId, handleOfflineHeader, isOfflineSnapshot);
+  }, [effectiveRemoteId, handleOfflineHeader, isOfflineSnapshot]);
 
   useEffect(() => {
     return () => {
@@ -1393,8 +1481,13 @@ export function useFederation(options: {
 
   // Prune removed machines from range filters and active machine selection.
   useEffect(() => {
-    if (!status?.machines?.length) return;
-    const knownIds = new Set(status.machines.map((m) => m.machineId));
+    if (!status?.machines?.length && !serverPanorama?.machines?.length) return;
+    // Union of status registry and latest panorama registry: a machine present in
+    // either source is still known; only machines absent from both are removed.
+    const knownIds = new Set<string>([
+      ...(status?.machines ?? []).map((m) => m.machineId),
+      ...(serverPanorama?.machines ?? []).map((m) => m.machineId)
+    ]);
     setRangeFilters((prev) => {
       let changed = false;
       const next = { ...prev };
@@ -1422,7 +1515,7 @@ export function useFederation(options: {
       scopeChangeRef.current?.({ machineId: null, preserveRoute: true });
       window.dispatchEvent(new CustomEvent('notice', { detail: '所选机器已移除，已切回本机' }));
     }
-  }, [effectiveRemoteId, status, handleOfflineHeader]);
+  }, [effectiveRemoteId, status, serverPanorama?.machines, handleOfflineHeader]);
 
   // Initial load and visibility-resumed refresh (zero requests while hidden, never re-probes 404).
   useEffect(() => {
@@ -1467,7 +1560,8 @@ export function useFederation(options: {
       });
 
       const nextMachine = nextRemoteId
-        ? statusRef.current?.machines?.find((m) => m.machineId === nextRemoteId)
+        ? machinesRef.current.find((m) => m.machineId === nextRemoteId) ??
+          statusRef.current?.machines?.find((m) => m.machineId === nextRemoteId)
         : statusRef.current?.self;
       if (nextRemoteId && nextMachine && !nextMachine.online) {
         void loadOutbox(nextRemoteId).catch(() => undefined);
@@ -1532,8 +1626,10 @@ export function useFederation(options: {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body)
       });
+      const payload = await response.json().catch(() => null);
+      const code = extractErrorCode(payload);
 
-      if (response.status === 404 || response.status === 405) {
+      if (response.status === 405 || (response.status === 404 && code !== 'machine_not_found')) {
         const nextPrefs = {
           ...readLocalDisplayPrefs(selfId),
           [machineId]: {
@@ -1549,9 +1645,7 @@ export function useFederation(options: {
         return { persisted: 'local_browser' };
       }
 
-      const payload = await response.json().catch(() => null);
       if (!response.ok) {
-        const code = extractErrorCode(payload);
         if (response.status === 401 && code === 'remote_auth_required') {
           window.dispatchEvent(new CustomEvent(REMOTE_AUTH_REQUIRED_EVENT));
         }
@@ -1576,8 +1670,44 @@ export function useFederation(options: {
     [reloadStatus, reloadPanorama]
   );
 
-  const clearMachineDisplayPref = useCallback(
+  const clearMachineDisplayPref = useCallback(async (machineId: string) => {
+    const selfId = statusRef.current?.self?.machineId || 'default';
+    const curPrefs = readLocalDisplayPrefs(selfId);
+    if (curPrefs[machineId]) {
+      const nextPrefs = { ...curPrefs };
+      delete nextPrefs[machineId];
+      writeLocalDisplayPrefs(selfId, nextPrefs);
+      setLocalDisplayPrefs(nextPrefs);
+    }
+    window.dispatchEvent(new CustomEvent('notice', { detail: '已清除当前浏览器的显示覆盖' }));
+  }, []);
+
+  const resetMachineDisplayName = useCallback(
     async (machineId: string) => {
+      const target =
+        machinesRef.current.find((m) => m.machineId === machineId) ??
+        statusRef.current?.machines?.find((m) => m.machineId === machineId);
+      if (!target) {
+        throw Object.assign(Error('未找到该机器'), { status: 404, code: 'machine_not_found' });
+      }
+      const defaultLabel = (target.hostname || target.label || target.machineId).trim().slice(0, 64);
+      const response = await fetch(`/api/federation/machines/${encodeURIComponent(machineId)}`, {
+        method: 'PATCH',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ label: defaultLabel, alias: null })
+      });
+      const payload = await response.json().catch(() => null);
+      const code = extractErrorCode(payload);
+      if (!response.ok) {
+        if (response.status === 401 && code === 'remote_auth_required') {
+          window.dispatchEvent(new CustomEvent(REMOTE_AUTH_REQUIRED_EVENT));
+        }
+        throw Object.assign(
+          Error(payload?.message || payload?.error?.message || response.statusText || '恢复机器默认名称失败'),
+          { status: response.status, code }
+        );
+      }
       const selfId = statusRef.current?.self?.machineId || 'default';
       const curPrefs = readLocalDisplayPrefs(selfId);
       if (curPrefs[machineId]) {
@@ -1586,18 +1716,7 @@ export function useFederation(options: {
         writeLocalDisplayPrefs(selfId, nextPrefs);
         setLocalDisplayPrefs(nextPrefs);
       }
-      const target = statusRef.current?.machines?.find((m) => m.machineId === machineId);
-      if (target) {
-        const response = await fetch(`/api/federation/machines/${encodeURIComponent(machineId)}`, {
-          method: 'PATCH',
-          credentials: 'same-origin',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ label: target.hostname || target.label, alias: null })
-        }).catch(() => null);
-        if (response?.ok) {
-          await Promise.all([reloadStatus(), reloadPanorama()]);
-        }
-      }
+      await Promise.all([reloadStatus(), reloadPanorama()]);
       window.dispatchEvent(new CustomEvent('notice', { detail: '已恢复机器默认名称' }));
     },
     [reloadStatus, reloadPanorama]
@@ -1610,7 +1729,10 @@ export function useFederation(options: {
         await Promise.all([reloadStatus(), reloadPanorama()]);
         return data as DistributeCatalogResult;
       } catch (err: any) {
-        if (err?.status === 404) {
+        if (
+          err?.status === 405 ||
+          (err?.status === 404 && err?.code !== 'asset_not_found' && err?.code !== 'machine_not_found')
+        ) {
           throw Object.assign(
             Error('当前服务端尚未启用批量预检分发接口（/api/federation/catalog/distribute），请使用多机互联面板中的单目标同步。'),
             { status: 404, code: 'distribute_not_supported' }
@@ -1841,6 +1963,7 @@ export function useFederation(options: {
     setSystemsFilter,
     updateMachineDisplay,
     clearMachineDisplayPref,
+    resetMachineDisplayName,
     distributeCatalog,
     loadOutbox,
     queueOutbox,

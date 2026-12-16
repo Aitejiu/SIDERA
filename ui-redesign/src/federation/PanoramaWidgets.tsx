@@ -11,8 +11,6 @@ import {
 import { createPortal } from 'react-dom';
 import {
   ArrowLeft,
-  Blocks,
-  Bot,
   Check,
   ChevronDown,
   ChevronRight,
@@ -23,12 +21,12 @@ import {
   Plus,
   Search,
   Send,
-  Server,
   X
 } from 'lucide-react';
 import { Empty, useApp } from '../core';
 import {
   computeMachineDisplayMap,
+  splitMachineLabelTail,
   type DistributeCatalogResult,
   type FederationController,
   type MachineDisplayInfo,
@@ -45,7 +43,8 @@ import {
 export {
   abbreviateMachineLabel,
   computeMachineDisplayMap,
-  middleTruncateLabel
+  middleTruncateLabel,
+  splitMachineLabelTail
 } from './FederationContext';
 
 export type {
@@ -95,7 +94,7 @@ export function isMobileViewport(app?: any): boolean {
   if (typeof window === 'undefined') return false;
   try {
     if (typeof window.matchMedia === 'function') {
-      return window.matchMedia('(max-width: 820px)').matches;
+      return window.matchMedia('(max-width: 800px)').matches;
     }
   } catch {
     // matchMedia can be unavailable in test environments.
@@ -166,10 +165,13 @@ export function getDisplayInfo(
   const existing = fed?.displayMap?.get(machineId);
   if (existing) return existing;
   const raw = fallbackLabel || machineId;
+  const split = splitMachineLabelTail(raw);
   return {
     machineId,
     fullLabel: raw,
     headerLabel: raw,
+    headLabel: split.head,
+    tailLabel: split.tail,
     shortLabel: raw,
     alias: null,
     rawLabel: raw,
@@ -178,6 +180,81 @@ export function getDisplayInfo(
     hasCollision: false,
     isLocalOverride: false
   };
+}
+
+/**
+ * Uniform instance read-only decision: when the machine summary is known it is
+ * the single source of truth (an online machine's panorama projection may
+ * carry isSnapshot=true); only fall back to inst.isSnapshot when machine is missing.
+ */
+export function isInstanceReadOnly(
+  fed: FederationController | null | undefined,
+  machine: PanoramaMachine | null | undefined,
+  instance: any,
+  isCurrentScope = false
+): boolean {
+  if (machine) {
+    return Boolean(
+      !machine.online ||
+        machine.reachability === 'offline_snapshot' ||
+        machine.reachability === 'unreachable_unknown' ||
+        (isCurrentScope && fed?.isOfflineSnapshot)
+    );
+  }
+  return Boolean(instance?.isSnapshot);
+}
+
+export function machineReachabilityLabel(machine: PanoramaMachine | null | undefined): string {
+  if (!machine) return '未连接';
+  if (machine.online) return '在线';
+  if (machine.reachability === 'offline_snapshot' || machine.snapshotUpdatedAt) return '离线快照';
+  if (machine.reachability === 'unreachable_unknown') return '未知（未同步）';
+  return '离线';
+}
+
+export function MachineCollisionCode({ info }: { readonly info?: MachineDisplayInfo | null }) {
+  if (!info?.hasCollision || !info.collisionCode) return null;
+  return (
+    <span className="fedCollisionCode fedTabular" title={`唯一识别码 ${info.collisionCode}`}>
+      {info.collisionCode}
+    </span>
+  );
+}
+
+export function MachineName({
+  info,
+  full = false
+}: {
+  readonly info: MachineDisplayInfo;
+  readonly full?: boolean;
+}) {
+  if (full || !info.tailLabel || !info.headLabel) {
+    return <span className="cut">{info.fullLabel}</span>;
+  }
+  return (
+    <span className="fedNamePair">
+      <span className="fedNameHead cut">{info.headLabel}</span>
+      <span className="fedNameTail">{info.tailLabel}</span>
+    </span>
+  );
+}
+
+export function MachineShortBadge({
+  info,
+  className = ''
+}: {
+  readonly info: MachineDisplayInfo;
+  readonly className?: string;
+}) {
+  const code = info.hasCollision ? info.collisionCode : '';
+  let base = info.shortLabel || '';
+  if (code && base.endsWith(code)) base = base.slice(0, -code.length);
+  return (
+    <span className={`fedMachineShortBadge ${className}`.trim()} title={info.fullLabel}>
+      {base && <span className="fedShortText">{base}</span>}
+      {code && <span className="fedShortCode fedTabular">{code}</span>}
+    </span>
+  );
 }
 
 export function getDisplayMapFor(
@@ -261,7 +338,7 @@ function searchMachineScore(
   query: string,
   fields: readonly (string | null | undefined)[]
 ): number | null {
-  const q = query.trim().toLowerCase();
+  const q = query.normalize('NFKC').trim().toLowerCase();
   if (!q) return 0;
   const normalized = fields
     .filter((f): f is string => typeof f === 'string' && f.trim().length > 0)
@@ -289,7 +366,8 @@ function sortMachinesForQuery(
       machine.alias,
       info?.alias,
       machine.hostname,
-      machine.machineId
+      machine.machineId,
+      info?.collisionCode
     ]);
     if (score !== null) scored.push({ machine, score, index });
   });
@@ -385,6 +463,18 @@ export function MachineRangeFilter({ section, className = '' }: MachineRangeFilt
     }, 0);
   }, [open]);
 
+  useEffect(() => {
+    if (!open) return;
+    const onEscape = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      e.preventDefault();
+      e.stopPropagation();
+      closePopover();
+    };
+    document.addEventListener('keydown', onEscape, true);
+    return () => document.removeEventListener('keydown', onEscape, true);
+  }, [open, closePopover]);
+
   if (!fed?.isFederated) return null;
 
   const selected = filter.selectedMachineIds;
@@ -451,10 +541,23 @@ export function MachineRangeFilter({ section, className = '' }: MachineRangeFilt
     const info = displayMap.get(m.machineId) || getDisplayInfo(fed, m.machineId, m.label);
     const checked = checkedSet.has(m.machineId);
     const statusText = machineRangeStatusText(m);
+    const statusTone = !m.online
+      ? 'offline'
+      : Number(m.counts?.needsMeCount || 0) > 0
+        ? 'need'
+        : Number(m.counts?.runningChatCount || 0) > 0
+          ? 'run'
+          : '';
+    const secondLine =
+      info.alias && info.alias !== info.fullLabel
+        ? `${info.alias}${info.hasCollision && info.hostname ? ` · ${info.hostname}` : ''}`
+        : info.hasCollision
+          ? info.hostname || m.machineId
+          : '';
     return (
       <div
         key={m.machineId}
-        className={`fedRangeOptionRow${checked ? ' selected' : ''}`}
+        className={`fedRangeOptionRow${checked ? ' selected' : ''}${draft === null ? ' bulk' : ''}`}
         data-machine-id={m.machineId}
       >
         <button
@@ -468,13 +571,16 @@ export function MachineRangeFilter({ section, className = '' }: MachineRangeFilt
             {checked && <Check />}
           </span>
           <span className="grow fedRangeOptionMeta">
-            <b className="cut" title={info.fullLabel}>{info.fullLabel}</b>
-            {info.alias && info.alias !== info.fullLabel && (
-              <small className="cut">{info.alias} · {info.hostname || m.machineId}</small>
-            )}
+            <span className="line fedRangeOptionName">
+              <b className="grow cut" title={info.fullLabel}>
+                <MachineName info={info} />
+              </b>
+              <MachineCollisionCode info={info} />
+            </span>
+            {secondLine && <small className="cut">{secondLine}</small>}
           </span>
           {statusText && (
-            <span className={`fedRangeStatus${m.online ? ' online' : ' offline'}`}>{statusText}</span>
+            <span className={`fedRangeStatus ${statusTone}`}>{statusText}</span>
           )}
         </button>
       </div>
@@ -784,6 +890,8 @@ export function MachineChatGroups({
   const [showAllGroups, setShowAllGroups] = useState(false);
   const [expandedAll, setExpandedAll] = useState<Record<string, boolean>>({});
   const autoInitRef = useRef<string>('');
+  const orderRef = useRef<string[]>([]);
+  const orderKeyRef = useRef('');
 
   useEffect(() => {
     const stored = readJsonRecord(storageKey);
@@ -820,11 +928,26 @@ export function MachineChatGroups({
     if (machineNeedsCount(m) > 0) return true;
     return (m.chats ?? []).some((c) => c.needsAttention && c.status !== 'archived');
   });
-  const orderedMachines = [...filteredMachines].sort((a, b) => {
+  const computedOrdered = [...filteredMachines].sort((a, b) => {
     const rankDiff = machinePriorityRank(a, activeScopeMachineId) - machinePriorityRank(b, activeScopeMachineId);
     if (rankDiff !== 0) return rankDiff;
     return machines.findIndex((m) => m.machineId === a.machineId) - machines.findIndex((m) => m.machineId === b.machineId);
   });
+  const orderKey = `${quickActive ? 'q' : 'a'}:${selectedSet ? [...selectedSet].sort().join(',') : 'all'}:${filteredMachines
+    .map((m) => m.machineId)
+    .sort()
+    .join(',')}`;
+  if (orderKeyRef.current !== orderKey) {
+    orderKeyRef.current = orderKey;
+    orderRef.current = computedOrdered.map((m) => m.machineId);
+  }
+  const machineById = new Map(filteredMachines.map((m) => [m.machineId, m]));
+  const orderedMachines = orderRef.current
+    .map((id) => machineById.get(id))
+    .filter((m): m is PanoramaMachine => Boolean(m));
+  for (const m of computedOrdered) {
+    if (!orderedMachines.includes(m)) orderedMachines.push(m);
+  }
 
   const isExpanded = (machineId: string): boolean => {
     if (Object.prototype.hasOwnProperty.call(manual, machineId)) return Boolean(manual[machineId]);
@@ -956,9 +1079,15 @@ export function MachineChatGroups({
     const renderChatRow = (chat: PanoramaChat) => {
       const active = isActiveMachine && activeChatId === chat.chatId;
       return (
-        <div className={`thread fedMachineChatRow${active ? ' active' : ''}`} key={chat.chatId} data-active={active}>
-          {chat.needsAttention && <i className="unread" title="待处理" />}
-          {(chat.isRunning || chat.runState === 'running') && <span className="pulse" aria-hidden="true" />}
+        <div
+          className={`thread line fedMachineChatRow${active ? ' active' : ''}`}
+          key={chat.chatId}
+          data-active={active}
+        >
+          {chat.needsAttention && <i className="unread fedNeedDot" title="待处理" aria-label="待处理" />}
+          {!offline && (chat.isRunning || chat.runState === 'running') && (
+            <span className="pulse" aria-hidden="true" />
+          )}
           <button
             type="button"
             className="grow"
@@ -993,7 +1122,10 @@ export function MachineChatGroups({
             ) : (
               <CloudOff className="fedGroupOfflineIcon" aria-hidden="true" />
             )}
-            <span className="fedGroupName cut">{info.headerLabel}</span>
+            <span className="fedGroupName">
+              <MachineName info={info} />
+            </span>
+            <MachineCollisionCode info={info} />
             {statusText && (
               <span className={`fedGroupStatus${offline ? ' offline' : needs > 0 ? ' need' : ' run'}`}>
                 {statusText}
@@ -1004,10 +1136,11 @@ export function MachineChatGroups({
             type="button"
             className="fedMachineAddBtn"
             aria-label={`在 ${info.fullLabel} 新建对话`}
-            title={`在 ${info.fullLabel} 新建对话`}
+            title={offline ? '机器离线，无法新建对话' : `在 ${info.fullLabel} 新建对话`}
+            disabled={offline}
             onClick={(e) => {
               e.stopPropagation();
-              startNewChat(machine);
+              if (!offline) startNewChat(machine);
             }}
           >
             <Plus aria-hidden="true" />
@@ -1044,8 +1177,11 @@ export function MachineChatGroups({
                       type="button"
                       className="fedProjectAddBtn"
                       aria-label={`在 ${project.displayName} 新建对话`}
-                      title={`在 ${project.displayName} 新建对话`}
-                      onClick={() => startNewChat(machine, project.directory || project.projectKey)}
+                      title={offline ? '机器离线，无法新建对话' : `在 ${project.displayName} 新建对话`}
+                      disabled={offline}
+                      onClick={() => {
+                        if (!offline) startNewChat(machine, project.directory || project.projectKey);
+                      }}
                     >
                       <Plus aria-hidden="true" />
                     </button>
@@ -1053,12 +1189,16 @@ export function MachineChatGroups({
                   {visible.length > 0 && (
                     <div className="fedProjectChats">{visible.map(renderChatRow)}</div>
                   )}
-                  {projectChats.length === 0 && chatListEmptyLabel(project, quickActive)}
                 </div>
               );
             })}
             {visibleUngrouped.length > 0 && (
               <div className="fedMachineUngrouped">{visibleUngrouped.map(renderChatRow)}</div>
+            )}
+            {offline && needs > 0 && (
+              <small className="fedGroupOfflineHistory">
+                离线快照 {machineOfflineStatusText(machine)} · 上次待处理 !{displayCount(needs)}
+              </small>
             )}
             {chats.length === 0 && projectEntities.length === 0 && (
               <small className="fedGroupEmpty">暂无对话</small>
@@ -1111,17 +1251,15 @@ export function MachineChatGroups({
           {pinnedEntries.map(({ machine, chat }) => {
             const info = displayMap.get(machine.machineId) || getDisplayInfo(fed, machine.machineId, machine.label);
             return (
-              <div className="thread fedPinnedRow" key={`${machine.machineId}:${chat.chatId}`}>
+              <div className="thread line fedPinnedRow" key={`${machine.machineId}:${chat.chatId}`}>
                 <button
                   type="button"
                   className="grow"
                   title={`${info.fullLabel} · ${chat.title}`}
                   onClick={() => openChat(machine, chat)}
                 >
-                  <span className="fedMachineShortBadge" title={info.fullLabel}>
-                    {info.shortLabel}
-                  </span>
                   <span className="grow cut">{chat.title}</span>
+                  <MachineShortBadge info={info} />
                 </button>
               </div>
             );
@@ -1140,9 +1278,9 @@ export function MachineChatGroups({
           <ChevronDown aria-hidden="true" />
         </button>
       )}
-      {showAllGroups && orderedMachines.length > maxGroups && (
+      {showAllGroups && orderedMachines.length - alwaysVisible.length > 0 && (
         <button type="button" className="fedOtherMachinesBtn" onClick={() => setShowAllGroups(false)}>
-          <span className="grow">收起其余 {orderedMachines.length - maxGroups} 台</span>
+          <span className="grow">收起其余 {orderedMachines.length - alwaysVisible.length} 台</span>
         </button>
       )}
     </div>
@@ -1166,10 +1304,6 @@ function chatMatchesProject(chat: PanoramaChat, project: PanoramaProject): boole
     chat.directory === dir ||
     (chat.directory ? chat.directory.startsWith(dir.replace(/\/+$/, '') + '/') : false)
   );
-}
-
-function chatListEmptyLabel(_project: PanoramaProject, _quickActive: boolean): ReactNode {
-  return null;
 }
 
 function EmptyMachineTree({
@@ -1200,10 +1334,22 @@ export function resolveDefaultTargetMachineId(
   seedMachineId?: string | null
 ): string {
   const machines = getPanoramaMachines(fed);
+  const online = (id?: string | null) => Boolean(id && machines.some((m) => m.machineId === id && m.online));
   const exists = (id?: string | null) => Boolean(id && machines.some((m) => m.machineId === id));
-  if (exists(seedMachineId)) return seedMachineId as string;
+  if (online(seedMachineId)) return seedMachineId as string;
+  if (online(fed?.activeScopeMachineId)) return fed!.activeScopeMachineId;
   const selected = fed?.rangeFilters?.chats?.selectedMachineIds;
-  if (Array.isArray(selected) && selected.length === 1 && exists(selected[0])) return selected[0];
+  if (
+    !seedMachineId &&
+    !fed?.activeScopeMachineId &&
+    Array.isArray(selected) &&
+    selected.length === 1 &&
+    online(selected[0])
+  ) {
+    return selected[0];
+  }
+  if (online(fed?.selfMachine?.machineId)) return fed!.selfMachine!.machineId;
+  if (exists(seedMachineId)) return seedMachineId as string;
   if (exists(fed?.activeScopeMachineId)) return fed!.activeScopeMachineId;
   if (exists(fed?.selfMachine?.machineId)) return fed!.selfMachine!.machineId;
   return machines[0]?.machineId || '';
@@ -1262,7 +1408,11 @@ export function TargetMachinePicker({ value, onChange, disabled = false }: Targe
             }}
           >
             <Laptop aria-hidden="true" />
-            <span className="cut">在 {currentInfo.headerLabel}</span>
+            <span className="fedTargetBtnName">
+              <span className="fedTargetBtnPrefix">在 </span>
+              <MachineName info={currentInfo} />
+            </span>
+            <MachineCollisionCode info={currentInfo} />
             <ChevronDown aria-hidden="true" />
           </button>
         )}
@@ -1310,11 +1460,17 @@ export function TargetMachinePicker({ value, onChange, disabled = false }: Targe
                     }}
                   >
                     <Laptop aria-hidden="true" />
-                    <span className="grow cut">
-                      <b className="cut">{info.fullLabel}</b>
+                    <span className="grow fedTargetOptionMeta">
+                      <span className="line fedOptionNameLine">
+                        <b className="grow cut" title={info.fullLabel}>
+                          <MachineName info={info} />
+                        </b>
+                        <MachineCollisionCode info={info} />
+                      </span>
                       <small className="cut">
-                        {machine.online ? (machine.isSelf ? '本机在线' : '在线') : machineOfflineStatusText(machine)}
+                        {machine.online ? (machine.isSelf ? '本机在线' : '在线') : machineReachabilityLabel(machine)}
                         {info.alias ? ` · ${info.alias}` : ''}
+                        {info.hasCollision && info.hostname ? ` · ${info.hostname}` : ''}
                       </small>
                     </span>
                     {selected && <Check aria-hidden="true" />}
@@ -1370,11 +1526,16 @@ function MachinePopupButton({
       const above = rect.top - 12;
       const up = below < 240 && above > below;
       const maxHeight = Math.max(200, Math.min(380, up ? above : below));
-      setPos({ left, top: up ? rect.top - maxHeight : rect.bottom + 6, maxHeight });
+      const top = up ? Math.max(8, rect.top - maxHeight - 6) : rect.bottom + 6;
+      setPos({ left, top, maxHeight });
     };
     place();
     window.addEventListener('resize', place);
-    return () => window.removeEventListener('resize', place);
+    window.addEventListener('scroll', place, true);
+    return () => {
+      window.removeEventListener('resize', place);
+      window.removeEventListener('scroll', place, true);
+    };
   }, [open, width]);
 
   useEffect(() => {
@@ -1433,6 +1594,66 @@ function instanceFingerprint(kind: 'role' | 'skill', instance: any): string {
   return instance.packageHash == null ? '' : String(instance.packageHash);
 }
 
+export function buildSyntheticAssetForLocalItem(
+  fed: FederationController | null | undefined,
+  kind: 'role' | 'skill',
+  activeScopeId: string,
+  item: any
+): PanoramaRoleAsset | PanoramaSkillAsset | null {
+  if (!item) return null;
+  const objectId = kind === 'role' ? item.roleId : item.resourceId;
+  if (!objectId) return null;
+  const realSkillHash =
+    kind === 'skill' &&
+    item.package?.format === 'sidera-skill-v1' &&
+    typeof item.package?.packageHash === 'string'
+      ? item.package.packageHash
+      : null;
+  const instances: any[] = [
+    kind === 'skill'
+      ? {
+          machineId: activeScopeId,
+          resourceId: item.resourceId,
+          name: item.name || item.resourceId,
+          skillSlug: item.configuration?.slug || item.name || item.resourceId,
+          packageHash: realSkillHash,
+          sourceKind: item.configuration?.sources?.[0] ?? null,
+          enabled: true,
+          distributable: Boolean(item.package || item.ownership?.kind === 'shared'),
+          archived: Boolean(item.archived),
+          isSnapshot: false,
+          updatedAt: item.updatedAt || new Date().toISOString()
+        }
+      : {
+          machineId: activeScopeId,
+          roleId: item.roleId,
+          name: item.name || item.roleId,
+          // No server-computed SHA-256 fingerprint is available locally: omit it instead of faking one.
+          definitionFingerprint: '',
+          runtimeLabel: null,
+          missingSkillCount: 0,
+          activeSessionCount: 0,
+          archived: Boolean(item.archived),
+          isSnapshot: false,
+          updatedAt: item.updatedAt || new Date().toISOString()
+        }
+  ];
+  return {
+    assetKey: `${kind}:local:${objectId}`,
+    ...(kind === 'skill' ? { skillSlug: item.configuration?.slug || item.name || objectId } : {}),
+    name: item.name || objectId,
+    description: item.description || '',
+    avatar: item.avatar ?? null,
+    ephemeral: false,
+    installedCount: 1,
+    applicableCount: Math.max(1, getPanoramaMachines(fed).length),
+    unknownMachineIds: [],
+    hasVariantDiff: false,
+    activeSessionCount: 0,
+    instances
+  } as any;
+}
+
 export function findAssetForObject(
   fed: FederationController | null | undefined,
   kind: 'role' | 'skill',
@@ -1474,8 +1695,8 @@ export function AssetInstanceBar(props: AssetInstanceBarProps = {}) {
   const currentObjectId =
     props.currentObjectId ??
     (typeof app?.key === 'string' ? app.key : '');
-  const fallbackAsset = props.asset ?? findAssetForObject(fed, resolvedKind, activeMachineId, currentObjectId);
-  const asset = props.asset ?? fallbackAsset;
+  const asset =
+    props.asset ?? findAssetForObject(fed, resolvedKind, activeMachineId, currentObjectId);
   const machines = useMemo(() => getPanoramaMachines(fed), [fed]);
   const displayMap = useMemo(() => getDisplayMapFor(fed, machines), [fed, machines]);
 
@@ -1503,14 +1724,8 @@ export function AssetInstanceBar(props: AssetInstanceBarProps = {}) {
     ) ||
     null;
 
-  // Dedupe by machine for the single-select dropdown.
-  const machineInstances: any[] = [];
-  const seenMachineIds = new Set<string>();
-  for (const inst of instances) {
-    if (seenMachineIds.has(inst.machineId)) continue;
-    seenMachineIds.add(inst.machineId);
-    machineInstances.push(inst);
-  }
+  // Keep every installed instance reachable, including multiple same-name roles on one machine.
+  const machineInstances = instances.slice();
   const sortedInstances = sortMachineItems(
     machineInstances,
     (inst: any) => inst.machineId,
@@ -1521,9 +1736,11 @@ export function AssetInstanceBar(props: AssetInstanceBarProps = {}) {
   const currentMachine = machines.find((m) => m.machineId === currentInstance?.machineId);
   const currentInfo = displayMap.get(currentInstance?.machineId || '') ||
     getDisplayInfo(fed, currentInstance?.machineId || '', currentMachine?.label);
-  const currentReadOnly = Boolean(
-    currentInstance?.isSnapshot ||
-      (currentMachine && (!currentMachine.online || currentMachine.reachability === 'offline_snapshot'))
+  const currentReadOnly = isInstanceReadOnly(
+    fed,
+    currentMachine,
+    currentInstance,
+    currentInstance?.machineId === activeMachineId
   );
 
   const dirty = Boolean(props.dirty);
@@ -1554,7 +1771,7 @@ export function AssetInstanceBar(props: AssetInstanceBarProps = {}) {
   };
 
   const pendingLabel = pendingSwitch
-    ? (displayMap.get(pendingSwitch.machineId)?.headerLabel || pendingSwitch.machineId)
+    ? (displayMap.get(pendingSwitch.machineId)?.fullLabel || pendingSwitch.machineId)
     : '';
 
   const installedCount = Number((asset as any).installedCount ?? 0);
@@ -1584,7 +1801,8 @@ export function AssetInstanceBar(props: AssetInstanceBarProps = {}) {
                   className={`fedInstanceDot ${currentReadOnly ? 'warn' : 'ok'}`}
                   aria-hidden="true"
                 />
-                <span className="cut">{currentInfo.headerLabel}</span>
+                <MachineName info={currentInfo} />
+                <MachineCollisionCode info={currentInfo} />
                 <ChevronDown aria-hidden="true" />
               </button>
             )}
@@ -1606,14 +1824,22 @@ export function AssetInstanceBar(props: AssetInstanceBarProps = {}) {
                   const selected = inst === currentInstance ||
                     (inst.machineId === activeMachineId &&
                       objectIdOfInstance(resolvedKind, inst) === currentObjectId);
-                  const readOnly = Boolean(
-                    inst.isSnapshot ||
-                      (machine && (!machine.online || machine.reachability === 'offline_snapshot'))
+                  const readOnly = isInstanceReadOnly(
+                    fed,
+                    machine,
+                    inst,
+                    inst.machineId === activeMachineId
                   );
                   const diffs =
                     currentInstance &&
                     instanceFingerprint(resolvedKind, inst) !== instanceFingerprint(resolvedKind, currentInstance);
                   const hints: string[] = [];
+                  if (machineInstances.filter((x: any) => x.machineId === inst.machineId).length > 1) {
+                    const instanceId = objectIdOfInstance(resolvedKind, inst);
+                    hints.push(
+                      `实例 ${instanceId.length <= 12 ? instanceId : `${instanceId.slice(0, 4)}…${instanceId.slice(-6)}`}`
+                    );
+                  }
                   if (diffs) hints.push('内容有差异');
                   if (resolvedKind === 'role' && Number(inst.missingSkillCount || 0) > 0) {
                     hints.push(`缺 ${inst.missingSkillCount} 项依赖`);
@@ -1634,8 +1860,13 @@ export function AssetInstanceBar(props: AssetInstanceBarProps = {}) {
                       }}
                     >
                       <span className={`fedInstanceDot ${readOnly ? 'warn' : 'ok'}`} aria-hidden="true" />
-                      <span className="grow cut">
-                        <b className="cut">{info.fullLabel}</b>
+                      <span className="grow fedInstanceOptionMeta">
+                        <span className="line fedOptionNameLine">
+                          <b className="grow cut" title={info.fullLabel}>
+                            <MachineName info={info} />
+                          </b>
+                          <MachineCollisionCode info={info} />
+                        </span>
                         {hints.length > 0 && <small className="cut">{hints.join(' · ')}</small>}
                       </span>
                       {readOnly && <span className="fedBadge warn">只读</span>}
@@ -1696,6 +1927,7 @@ export function AssetInstanceBar(props: AssetInstanceBarProps = {}) {
           asset={asset}
           sourceInstance={currentInstance}
           sourceMachineId={currentInstance.machineId}
+          dirty={dirty}
           onClose={() => setDistOpen(false)}
         />
       )}
@@ -1715,7 +1947,14 @@ function sortMachineItems<T>(
   items.forEach((item, index) => {
     const id = machineIdOf(item);
     const info = displayMap.get(id);
-    const score = searchMachineScore(q, [info?.fullLabel, info?.rawLabel, info?.alias, info?.hostname, id]);
+    const score = searchMachineScore(q, [
+      info?.fullLabel,
+      info?.rawLabel,
+      info?.alias,
+      info?.hostname,
+      info?.collisionCode,
+      id
+    ]);
     if (score !== null) scored.push({ item, score, index });
   });
   scored.sort((a, b) => a.score - b.score || a.index - b.index);
@@ -1747,6 +1986,7 @@ export function AssetDistributePopover({
   asset,
   sourceInstance,
   sourceMachineId,
+  dirty = false,
   onClose,
   onDone
 }: {
@@ -1754,6 +1994,7 @@ export function AssetDistributePopover({
   readonly asset: PanoramaRoleAsset | PanoramaSkillAsset;
   readonly sourceInstance: any;
   readonly sourceMachineId?: string;
+  readonly dirty?: boolean;
   readonly onClose?: () => void;
   readonly onDone?: (result: DistributeCatalogResult) => void;
 }) {
@@ -1796,13 +2037,31 @@ export function AssetDistributePopover({
   const sourceFingerprint = lockedSourceRef.current.fingerprint;
   const sourceDistributable =
     kind === 'role' ? true : sourceInstance?.distributable !== false;
+  const sourceMachine = machines.find((m) => m.machineId === resolvedSourceMachineId) ?? null;
+  const activeScopeId = fed?.activeScopeMachineId || fed?.selfMachine?.machineId || '';
+  const sourceReadOnly = isInstanceReadOnly(
+    fed,
+    sourceMachine,
+    sourceInstance,
+    resolvedSourceMachineId === activeScopeId
+  );
+  const blocked = !sourceDistributable || sourceReadOnly || Boolean(dirty);
+  const unknownIds = new Set(asset.unknownMachineIds ?? []);
 
   const targets: DistTarget[] = machines
     .filter((m) => m.machineId !== resolvedSourceMachineId)
     .map((machine) => {
       const onMachine = ((asset.instances ?? []) as any[]).filter(
-        (inst) => inst.machineId === machine.machineId
+        (inst) => inst.machineId === machine.machineId && !inst.archived
       );
+      if (unknownIds.has(machine.machineId)) {
+        return {
+          machine,
+          category: 'unavailable' as const,
+          unavailableReason: '实例未同步（未知）',
+          existingFingerprint: null
+        };
+      }
       const online = Boolean(machine.online) && machine.reachability !== 'offline_snapshot' &&
         machine.reachability !== 'unreachable_unknown';
       if (!online) {
@@ -1854,8 +2113,27 @@ export function AssetDistributePopover({
   const diffTargets = targets.filter((t) => t.category === 'diff');
   const identicalTargets = targets.filter((t) => t.category === 'identical');
   const unavailableTargets = targets.filter((t) => t.category === 'unavailable');
+  const targetSignature = targets.map((t) => `${t.machine.machineId}:${t.category}`).join('|');
+
+  useEffect(() => {
+    const selectable = new Set(
+      targets
+        .filter((t) => t.category === 'missing' || t.category === 'diff')
+        .map((t) => t.machine.machineId)
+    );
+    const diffIds = new Set(diffTargets.map((t) => t.machine.machineId));
+    setSelected((prev) => {
+      const next = prev.filter((id) => selectable.has(id));
+      return next.length === prev.length ? prev : next;
+    });
+    setOverwriteConfirmed((prev) => {
+      const next = prev.filter((id) => selectable.has(id) && diffIds.has(id));
+      return next.length === prev.length ? prev : next;
+    });
+  }, [targetSignature]);
 
   const toggleSelected = (machineId: string, checked?: boolean) => {
+    if (blocked) return;
     setSelected((prev) => {
       const has = prev.includes(machineId);
       const next = checked === undefined ? !has : checked;
@@ -1864,6 +2142,7 @@ export function AssetDistributePopover({
     });
   };
   const toggleOverwrite = (machineId: string, checked: boolean) => {
+    if (blocked) return;
     setOverwriteConfirmed((prev) => {
       if (checked) return prev.includes(machineId) ? prev : [...prev, machineId];
       return prev.filter((id) => id !== machineId);
@@ -1871,34 +2150,60 @@ export function AssetDistributePopover({
     if (checked) toggleSelected(machineId, true);
   };
   const selectAllMissing = () => {
+    if (blocked) return;
     setSelected((prev) => [...new Set([...prev, ...missingTargets.map((t) => t.machine.machineId)])]);
   };
 
-  const selectedTargets = targets.filter((t) => selected.includes(t.machine.machineId));
-  const selectedDiff = selectedTargets.filter((t) => t.category === 'diff');
-  const allSelectedDiffConfirmed =
-    selectedDiff.length > 0 &&
-    selectedDiff.every((t) => overwriteConfirmed.includes(t.machine.machineId));
-  const mode: 'create_only' | 'overwrite_confirmed' = allSelectedDiffConfirmed
-    ? 'overwrite_confirmed'
-    : 'create_only';
+  const selectedTargets = targets.filter(
+    (t) =>
+      selected.includes(t.machine.machineId) &&
+      (t.category === 'missing' || t.category === 'diff')
+  );
+  const confirmedDiffTargets = selectedTargets.filter(
+    (t) => t.category === 'diff' && overwriteConfirmed.includes(t.machine.machineId)
+  );
+  const unconfirmedDiffTargets = selectedTargets.filter(
+    (t) => t.category === 'diff' && !overwriteConfirmed.includes(t.machine.machineId)
+  );
+  const createOnlyTargets = selectedTargets.filter(
+    (t) => t.category === 'missing' || (t.category === 'diff' && !overwriteConfirmed.includes(t.machine.machineId))
+  );
+  const overwriteTargets = confirmedDiffTargets;
+  const hasOverwrite = overwriteTargets.length > 0;
 
   const submit = async () => {
-    if (!fed || busy || !selectedTargets.length) return;
+    if (!fed || busy || blocked || !selectedTargets.length) return;
     setBusy(true);
     setError('');
     try {
-      const response = await fed.distributeCatalog({
-        fromMachineId: resolvedSourceMachineId,
-        toMachineIds: selectedTargets.map((t) => t.machine.machineId),
-        kind,
-        sourceId: sourceObjectId,
-        ...(sourceFingerprint ? { expectedFingerprint: sourceFingerprint } : {}),
-        mode,
-        ...(kind === 'role' ? { includeBoundSkills: true } : {})
-      });
-      setResult(response);
-      onDone?.(response);
+      const batches: Array<{ mode: 'create_only' | 'overwrite_confirmed'; ids: string[] }> = [];
+      const pushChunks = (ids: string[], mode: 'create_only' | 'overwrite_confirmed') => {
+        for (let i = 0; i < ids.length; i += 50) batches.push({ mode, ids: ids.slice(i, i + 50) });
+      };
+      pushChunks(createOnlyTargets.map((t) => t.machine.machineId), 'create_only');
+      pushChunks(overwriteTargets.map((t) => t.machine.machineId), 'overwrite_confirmed');
+      if (!batches.length) return;
+      const mergedResults: Array<DistributeCatalogResult['results'][number]> = [];
+      let mergedFingerprint = sourceFingerprint;
+      for (const batch of batches) {
+        const response = await fed.distributeCatalog({
+          fromMachineId: resolvedSourceMachineId,
+          toMachineIds: batch.ids,
+          kind,
+          sourceId: sourceObjectId,
+          ...(sourceFingerprint ? { expectedFingerprint: sourceFingerprint } : {}),
+          mode: batch.mode,
+          ...(kind === 'role' ? { includeBoundSkills: true } : {})
+        });
+        if (response?.sourceFingerprint) mergedFingerprint = response.sourceFingerprint;
+        if (Array.isArray(response?.results)) mergedResults.push(...response.results);
+      }
+      const merged: DistributeCatalogResult = {
+        sourceFingerprint: mergedFingerprint,
+        results: mergedResults
+      };
+      setResult(merged);
+      onDone?.(merged);
     } catch (err: any) {
       setError(err?.message || '分发失败');
     } finally {
@@ -1911,8 +2216,9 @@ export function AssetDistributePopover({
   const renderTargetRow = (target: DistTarget) => {
     const id = target.machine.machineId;
     const info = displayMap.get(id) || getDisplayInfo(fed, id, target.machine.label);
-    const canSelect = target.category === 'missing' || target.category === 'diff';
-    const checked = selected.includes(id);
+    const selectable = target.category === 'missing' || target.category === 'diff';
+    const canSelect = selectable && !blocked;
+    const checked = selectable && selected.includes(id);
     const overrideChecked = overwriteConfirmed.includes(id);
     const receipt = result?.results?.find((r) => r.machineId === id);
     return (
@@ -1929,8 +2235,13 @@ export function AssetDistributePopover({
             disabled={!canSelect}
             onChange={(e) => toggleSelected(id, e.target.checked)}
           />
-          <span className="grow cut">
-            <b className="cut">{info.headerLabel}</b>
+          <span className="grow fedDistTargetMeta">
+            <span className="line fedDistTargetName">
+              <b className="grow">
+                <MachineName info={info} full />
+              </b>
+              <MachineCollisionCode info={info} />
+            </span>
             <small className="cut">
               {target.category === 'missing'
                 ? '在线未装'
@@ -1950,6 +2261,7 @@ export function AssetDistributePopover({
               type="checkbox"
               aria-label={`确认覆盖差异实例 ${info.fullLabel}`}
               checked={overrideChecked}
+              disabled={!canSelect}
               onChange={(e) => toggleOverwrite(id, e.target.checked)}
             />
             <span>确认覆盖差异实例</span>
@@ -1988,9 +2300,11 @@ export function AssetDistributePopover({
         <header className="line fedDistHead">
           <div className="grow">
             <b>分发 {kind === 'role' ? '智能体' : '技能'} · {(asset as any).name}</b>
-            <small className="cut">
-              来源：{sourceInfo.fullLabel}
-              {sourceFingerprint ? ` · 指纹 ${sourceFingerprint.slice(0, 12)}` : ''}
+            <small className="fedDistSourceLine">
+              <span>来源：</span>
+              <MachineName info={sourceInfo} full />
+              <MachineCollisionCode info={sourceInfo} />
+              {sourceFingerprint ? <span> · 指纹 {sourceFingerprint.slice(0, 12)}</span> : null}
             </small>
           </div>
           <button type="button" className="icon" aria-label="关闭分发面板" onClick={closeFn}>
@@ -2001,6 +2315,16 @@ export function AssetDistributePopover({
         {!sourceDistributable && (
           <div className="fedDistAlert" role="alert">
             此技能为不可分发实例（仅宿主路径或未打包），无法跨机推送。请改用本机打包后的共享技能。
+          </div>
+        )}
+        {sourceReadOnly && (
+          <div className="fedDistAlert" role="alert">
+            来源机器当前离线快照（只读），无法分发；请切换到在线实例后再试。
+          </div>
+        )}
+        {dirty && (
+          <div className="fedDistAlert" role="alert">
+            当前表单有未保存修改，请先保存后再分发。
           </div>
         )}
         {error && (
@@ -2016,7 +2340,7 @@ export function AssetDistributePopover({
               <button
                 type="button"
                 className="border fedDistSelectAllMissing"
-                disabled={missingTargets.length === 0}
+                disabled={missingTargets.length === 0 || blocked}
                 onClick={selectAllMissing}
               >
                 选择全部在线未装 ({missingTargets.length})
@@ -2076,7 +2400,12 @@ export function AssetDistributePopover({
                     className={`fedDistReceiptRow ${receipt.status}`}
                     data-machine-id={receipt.machineId}
                   >
-                    <b className="cut">{info.fullLabel}</b>
+                    <span className="line fedDistReceiptName">
+                      <b className="grow">
+                        <MachineName info={info} full />
+                      </b>
+                      <MachineCollisionCode info={info} />
+                    </span>
                     <span className="fedDistReceiptText">
                       {DIST_STATUS_LABEL[receipt.status] || receipt.status}
                     </span>
@@ -2097,15 +2426,23 @@ export function AssetDistributePopover({
 
         <footer className="line wrap fedDistFoot">
           <small className="grow">
-            已选 {selectedTargets.length} 台 · 模式：{mode === 'overwrite_confirmed' ? '确认覆盖差异' : '仅补缺失（不覆盖）'}
+            {hasOverwrite
+              ? `已选 ${selectedTargets.length} 台 · 仅补缺失 ${createOnlyTargets.length} 台 · 确认覆盖差异 ${overwriteTargets.length} 台${
+                  unconfirmedDiffTargets.length > 0
+                    ? ` · ${unconfirmedDiffTargets.length} 台差异未确认覆盖将按冲突跳过`
+                    : ''
+                }`
+              : unconfirmedDiffTargets.length > 0
+                ? `已选 ${selectedTargets.length} 台 · 模式：仅补缺失（不覆盖） · ${unconfirmedDiffTargets.length} 台差异未确认覆盖将按冲突跳过`
+                : `已选 ${selectedTargets.length} 台 · 模式：仅补缺失（不覆盖）`}
           </small>
           <button type="button" onClick={closeFn}>
             关闭
           </button>
           <button
             type="button"
-            className={mode === 'overwrite_confirmed' ? 'primary danger' : 'primary'}
-            disabled={busy || selectedTargets.length === 0 || !sourceDistributable}
+            className={hasOverwrite ? 'primary danger' : 'primary'}
+            disabled={busy || blocked || selectedTargets.length === 0}
             onClick={() => void submit()}
           >
             {busy ? '正在分发…' : `分发给已选 (${selectedTargets.length}) 台`}
@@ -2134,11 +2471,10 @@ function systemsIssueCount(m: PanoramaMachine, section: 'runtimes' | 'connection
 }
 
 function systemsUpdatableCount(m: PanoramaMachine, section: 'runtimes' | 'connections'): number | null {
-  if (section === 'runtimes') {
-    const summary = m.runtimesSummary?.updatableCount;
-    if (typeof summary === 'number') return summary;
-    return m.counts?.runtimeUpdateCount ?? null;
-  }
+  // Connections/credentials have no update capability; never leak CLI runtime updates into them.
+  if (section !== 'runtimes') return null;
+  const summary = m.runtimesSummary?.updatableCount;
+  if (typeof summary === 'number') return summary;
   return m.counts?.runtimeUpdateCount ?? null;
 }
 
@@ -2157,15 +2493,18 @@ export function SystemsMachineList({ section }: { section: 'runtimes' | 'connect
 
   const selectedMachineId = fed.activeScopeMachineId || fed.selfMachine?.machineId || '';
   const issueMachineCount = machines.filter((m) => systemsIssueCount(m, section) > 0).length;
-  const updateMachineCount = machines.filter((m) => {
-    const n = systemsUpdatableCount(m, section);
-    return typeof n === 'number' && n > 0;
-  }).length;
+  const updateMachineCount =
+    section === 'runtimes'
+      ? machines.filter((m) => {
+          const n = systemsUpdatableCount(m, section);
+          return typeof n === 'number' && n > 0;
+        }).length
+      : 0;
 
   const sorted = sortMachinesForQuery(machines, displayMap, filter.query);
   const filtered = sorted.filter((m) => {
     if (filter.onlyIssues && systemsIssueCount(m, section) <= 0) return false;
-    if (filter.onlyUpdatable) {
+    if (section === 'runtimes' && filter.onlyUpdatable) {
       const n = systemsUpdatableCount(m, section);
       if (typeof n !== 'number' || n <= 0) return false;
     }
@@ -2207,16 +2546,18 @@ export function SystemsMachineList({ section }: { section: 'runtimes' | 'connect
         >
           仅异常
         </button>
-        <button
-          type="button"
-          className="border fedSysFilterBtn"
-          aria-pressed={filter.onlyUpdatable}
-          onClick={() => fed.setSystemsFilter(section, { onlyUpdatable: !filter.onlyUpdatable })}
-        >
-          可更新
-        </button>
+        {section === 'runtimes' && (
+          <button
+            type="button"
+            className="border fedSysFilterBtn"
+            aria-pressed={filter.onlyUpdatable}
+            onClick={() => fed.setSystemsFilter(section, { onlyUpdatable: !filter.onlyUpdatable })}
+          >
+            可更新
+          </button>
+        )}
         <small className="fedSysCounts grow">
-          异常 {issueMachineCount} 台 · 可更新 {updateMachineCount} 台
+          异常 {issueMachineCount} 台{section === 'runtimes' ? ` · 可更新 ${updateMachineCount} 台` : ''}
         </small>
       </div>
       <div className="fedSysMachineList scroll" role="listbox" aria-label={section === 'runtimes' ? '按机器查看运行时' : '按机器查看连接与凭据'}>
@@ -2228,6 +2569,7 @@ export function SystemsMachineList({ section }: { section: 'runtimes' | 'connect
           const updatable = systemsUpdatableCount(machine, section);
           const offline = !machine.online;
           const isSnapshot = offline && (machine.reachability === 'offline_snapshot' || Boolean(machine.snapshotUpdatedAt));
+          const reachabilityText = machineReachabilityLabel(machine);
           return (
             <button
               key={machine.machineId}
@@ -2241,20 +2583,26 @@ export function SystemsMachineList({ section }: { section: 'runtimes' | 'connect
             >
               <span className={`fedInstanceDot ${offline ? 'warn' : 'ok'}`} aria-hidden="true" />
               <span className="grow fedSysMachineMeta">
-                <b className="cut">{info.headerLabel}</b>
+                <span className="line fedSysMachineName">
+                  <b className="grow cut">
+                    <MachineName info={info} />
+                  </b>
+                  <MachineCollisionCode info={info} />
+                </span>
                 <small className="cut">{machine.hostname || machine.machineId}</small>
               </span>
               <span className="fedSysBadges line wrap">
-                {updatable !== null && updatable > 0 && (
+                {section === 'runtimes' && updatable !== null && updatable > 0 && (
                   <span className="fedBadge accent fedTabular">更新 {displayCount(updatable)}</span>
                 )}
                 {issues > 0 && (
                   <span className="fedBadge bad fedTabular">异常 {displayCount(issues)}</span>
                 )}
-                {isSnapshot && (
-                  <span className="fedBadge warn fedTabular">{machineOfflineStatusText(machine)}</span>
+                {offline && (
+                  <span className={`fedBadge ${isSnapshot ? 'warn' : 'muted'} fedTabular`}>
+                    {isSnapshot ? machineOfflineStatusText(machine) : reachabilityText}
+                  </span>
                 )}
-                {!isSnapshot && offline && <span className="fedBadge muted">离线</span>}
                 {!offline && section === 'runtimes' && updatable === null && (
                   <span className="fedBadge muted">待检查</span>
                 )}
@@ -2314,15 +2662,8 @@ export function useFederatedChatView(
   const effective = federated ? fedView : appView;
   const setEffective = (next: number) => {
     if (federated) setFedView(next);
-    appSetView?.(next);
+    // Never leak the federated-only value 2 into the single-machine saved app view.
+    if (next === 0 || next === 1) appSetView?.(next);
   };
   return [effective, setEffective];
-}
-
-export function assetKindIcon(kind: 'role' | 'skill'): ReactNode {
-  return kind === 'role' ? <Bot aria-hidden="true" /> : <Blocks aria-hidden="true" />;
-}
-
-export function machineDisplayIcon(): ReactNode {
-  return <Server aria-hidden="true" />;
 }

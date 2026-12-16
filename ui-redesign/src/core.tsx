@@ -46,15 +46,25 @@ export async function run(f: () => any) {
 }
 let activeMachineScope: string | null = null;
 let activeScopeGeneration = 0;
+let activeScopeOffline = false;
 let offlineHeaderHandler: ((offline: boolean, snapshotAt: string | null) => void) | undefined;
 
 export function setActiveMachineScope(
   machineId: string | null,
-  onOfflineHeader?: (offline: boolean, snapshotAt: string | null) => void
+  onOfflineHeader?: (offline: boolean, snapshotAt: string | null) => void,
+  offline?: boolean
 ): void {
   const next = machineId?.trim() || null;
-  if (next !== activeMachineScope) {
+  const scopeChanged = next !== activeMachineScope;
+  const nextOffline =
+    offline !== undefined
+      ? next !== null && Boolean(offline)
+      : scopeChanged
+        ? false
+        : activeScopeOffline;
+  if (scopeChanged || nextOffline !== activeScopeOffline) {
     activeMachineScope = next;
+    activeScopeOffline = nextOffline;
     activeScopeGeneration += 1;
     if (runtimeStream) {
       runtimeStream.close();
@@ -518,6 +528,16 @@ export const modes = (rt: any) => Object.entries(permissions).map(([id, label]) 
 }));
 
 let runtimeStream:EventSource|undefined
+let offlineRuntimeEvents:(EventTarget & { close: () => void }) | undefined
 export function runtimeEvents(){
+  if (activeScopeOffline) {
+    if (!offlineRuntimeEvents) {
+      offlineRuntimeEvents = Object.assign(new EventTarget(), {
+        close: () => undefined,
+        readyState: 2
+      });
+    }
+    return offlineRuntimeEvents as unknown as EventSource;
+  }
   return runtimeStream??=new EventSource(apiUrl('ui-events'))
 }

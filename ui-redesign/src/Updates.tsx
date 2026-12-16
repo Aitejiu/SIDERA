@@ -36,39 +36,80 @@ const unique=(jobs:Job[])=>Array.from(new Map(jobs.map(j=>[j.jobId,j])).values()
 // Serialize snapshot reads. A change during a slow version check needs one trailing read.
 let timer:number,again=false,started=false
 let refreshCatalog:()=>Promise<void>
+let currentOffline=false
+let updatesEpoch=0
+let observedScope=''
+let observedOffline=false
+let boundEvents:any
+let boundChanged:any
+let boundOpen:any
+function detachUpdateEvents(){
+ if(!boundEvents)return
+ try{
+  boundEvents.removeEventListener('runtimes.updates_changed',boundChanged)
+  boundEvents.removeEventListener('open',boundOpen)
+ }catch{}
+ boundEvents=undefined
+ boundChanged=undefined
+ boundOpen=undefined
+}
 async function readUpdates(force=false){
  clearTimeout(timer)
+ if(currentOffline)return
  if(state.checking){again=true;return}
+ const epoch=updatesEpoch
  publish({checking:true})
  try{
   const {items,jobs}=await api('runtimes/updates?refresh='+(force?1:0))
+  if(epoch!==updatesEpoch)return
   const next=unique(Object.values<Job>(jobs))
   const changed=next.some(j=>j.status==='succeeded'&&!state.jobs.some(old=>old.jobId===j.jobId&&old.status==='succeeded'))
   const initialized=Object.keys(state.items).length>0
   publish({items,jobs:next,failed:false})
   if(changed&&initialized)void run(refreshCatalog)
- }catch{publish({failed:true})}
- finally{
+ }catch{
+  if(epoch===updatesEpoch)publish({failed:true})
+ }finally{
+  if(epoch!==updatesEpoch)return
   publish({checking:false})
   if(again){again=false;void readUpdates()}
   else if(state.pending.length||state.jobs.some(active))timer=window.setTimeout(readUpdates,1800)
  }
 }
-function observe(refresh){
+function observe(refresh,scopeKey='self',offline=false){
  refreshCatalog=refresh
+ if(observedScope!==scopeKey||observedOffline!==offline){
+  observedScope=scopeKey
+  observedOffline=offline
+  currentOffline=offline
+  updatesEpoch+=1
+  clearTimeout(timer)
+  again=false
+  started=false
+  detachUpdateEvents()
+  completed.clear()
+  publish({items:{},jobs:[],pending:[],errors:{},checking:false,failed:false})
+  if(offline)return
+ }else{
+  currentOffline=offline
+ }
+ if(offline)return
  if(!started){
   started=true
   const events=runtimeEvents()
-  events.addEventListener('runtimes.updates_changed',()=>readUpdates())
+  boundEvents=events
+  boundChanged=()=>{void readUpdates()}
   let connected=false
-  events.addEventListener('open',()=>{if(connected)void readUpdates();connected=true})
+  boundOpen=()=>{if(connected)void readUpdates();connected=true}
+  events.addEventListener('runtimes.updates_changed',boundChanged)
+  events.addEventListener('open',boundOpen)
  }
  void readUpdates()
 }
 
 const occupied='有活跃对话正在使用此运行时，请等待执行结束后重试。'
 async function submit(ids:string[],single:boolean,refresh,go){
- if(!ids.length||ids.some(busy))return
+ if(currentOffline||!ids.length||ids.some(busy))return
  const errors={...state.errors}
  ids.forEach(id=>delete errors[id])
  publish({pending:[...state.pending,...ids],errors})
@@ -98,31 +139,35 @@ async function submit(ids:string[],single:boolean,refresh,go){
 }
 
 export function useUpdates(rt:Row[]){
- const {refresh,go}=useApp()
+ const {refresh,go,federation}=useApp()
  const {items,checking,failed,jobs,errors}=useSyncExternalStore(subscribe,snapshot)
  const ids=rt.map(x=>x.runtimeId+':'+x.version).join()
+ const scopeKey=federation?.activeScopeKey??'self'
+ const offline=Boolean(federation?.isOfflineSnapshot)
  useEffect(()=>{
   for(const r of rt)brands.set(r.kind,r.brand.name)
-  observe(refresh)
- },[ids])
+  observe(refresh,scopeKey,offline)
+ },[ids,scopeKey,offline])
  const item=id=>items[id]
  const targets=rt.filter(({runtimeId:id})=>item(id)?.updateAvailable&&item(id).canOneClickUpdate&&!busy(id))
  const count=targets.length
  const batch=async()=>{
+  if(offline||currentOffline)return
   if(!await askConfirm({title:'批量更新 '+count+' 个本机运行时？',description:'同一包管理器的更新将依次执行。',action:'开始更新',
    detail:<div className="versionList">{targets.map(x=><div key={x.runtimeId} className="line"><b className="grow">{x.brand.name}</b><code>{x.version} → {item(x.runtimeId).latestVersion}</code></div>)}</div>}))return
   publish({errors:{...state.errors,batch:''}})
   void submit(targets.map(x=>x.runtimeId),false,refresh,go)
  }
  const update=async x=>{
+  if(offline||currentOffline)return
   const brand=rt.find(r=>r.runtimeId===x.runtimeId)?.brand.name||x.kind
   if(await askConfirm({title:'更新 '+brand+' 运行时？',action:'立即更新',
    description:x.latestVersion?x.installedVersion+' → '+x.latestVersion:'当前版本 '+x.installedVersion+'，将通过内置更新通道升级。',
    detail:x.displayCommand&&<pre>{x.displayCommand}</pre>}))void submit([x.runtimeId],true,refresh,go)
  }
- return {item,count,failed,update,errors,busy,jobs,
-  button:<button disabled={checking} onClick={()=>readUpdates(true)}><RefreshCw className={checking?'spin':''}/>{checking?'检查中…':'检查更新'}</button>,
-  batch:<button className="primary" disabled={!count||failed} onClick={batch}><ArrowUp/>全部更新 ({count})</button>}
+ return {item,count,failed,update,errors,busy,jobs,offline,
+  button:<button disabled={checking||offline} onClick={()=>{if(!offline)void readUpdates(true)}}><RefreshCw className={checking?'spin':''}/>{checking?'检查中…':offline?'离线快照只读':'检查更新'}</button>,
+  batch:<button className="primary" disabled={!count||failed||offline} onClick={batch}><ArrowUp/>全部更新 ({count})</button>}
 }
 const strip=s=>s.replace(/\x1b\[[\d;?]*[ -/]*[@-~]/g,'').replace(/\x1b\][^\x07]*\x07/g,'')
 function CopyUpgrade({command}){

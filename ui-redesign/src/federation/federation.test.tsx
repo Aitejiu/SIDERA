@@ -61,6 +61,7 @@ import {
 } from './MachineModal';
 import {
   computeMachineDisplayMap,
+  buildSyntheticAssetForLocalItem,
   MachineRangeFilter,
   MachineChatGroups,
   TargetMachinePicker,
@@ -69,6 +70,7 @@ import {
   AssetDistributePopover,
   SystemsMachineList
 } from './PanoramaWidgets';
+import { App } from '../main';
 import type {
   FederationPanorama,
   PanoramaMachine,
@@ -385,6 +387,7 @@ function makeMockFederation(panorama: FederationPanorama, overrides: Record<stri
     setSystemsFilter: vi.fn(),
     updateMachineDisplay: vi.fn(async () => ({ persisted: 'server' as const })),
     clearMachineDisplayPref: vi.fn(async () => undefined),
+    resetMachineDisplayName: vi.fn(async () => undefined),
     distributeCatalog: vi.fn(async () => ({ sourceFingerprint: 'fp', results: [] })),
     loadOutbox: vi.fn(async () => []),
     queueOutbox: vi.fn(async () => null),
@@ -470,7 +473,8 @@ function useMockFederation(
     activeMachine: panorama.machines.find((m: any) => m.machineId === activeId) || self,
     activeScopeKey: activeId === self?.machineId ? 'self' : activeId,
     isRemoteMachine: activeId !== self?.machineId,
-    displayMap,
+    displayMap: opts.displayMap ?? displayMap,
+    localDisplayPrefs: opts.localDisplayPrefs ?? {},
     rangeFilters,
     systemsFilters,
     selectMachine,
@@ -482,7 +486,8 @@ function useMockFederation(
       opts.onDistribute ??
       vi.fn(async () => ({ sourceFingerprint: 'fp', results: [] })),
     updateMachineDisplay: opts.onUpdateMachineDisplay ?? vi.fn(async () => ({ persisted: 'server' as const })),
-    clearMachineDisplayPref: opts.onClearMachineDisplayPref ?? vi.fn(async () => undefined)
+    clearMachineDisplayPref: opts.onClearMachineDisplayPref ?? vi.fn(async () => undefined),
+    resetMachineDisplayName: opts.onResetMachineDisplayName ?? vi.fn(async () => undefined)
   });
 }
 
@@ -2384,10 +2389,12 @@ describe('H2 UNIFIED-MULTI-MACHINE-WORKBENCH-UI-V2', () => {
 
     // Composer /chats/new target machine picker keeps plain-text draft and refreshes target machine.
     const refreshSpy = vi.fn(async () => undefined);
+    const openScopedSpy = vi.fn();
     function NewChatHarness() {
       const fed = useMockFederation(panorama, {
         activeScopeMachineId: 'mch_0',
         onSelectMachine: selectSpy,
+        onOpenScopedTarget: openScopedSpy,
         onNavigate: vi.fn()
       });
       const [draft, setDraft] = useState('这是一段需要保留的纯文本草稿');
@@ -2446,8 +2453,9 @@ describe('H2 UNIFIED-MULTI-MACHINE-WORKBENCH-UI-V2', () => {
     expect(researchOption).not.toBeNull();
     click(researchOption);
     await flushMicrotasks();
-    expect(selectSpy).toHaveBeenCalledWith('mch_1');
-    expect(refreshSpy).toHaveBeenCalled();
+    expect(openScopedSpy).toHaveBeenCalledWith('mch_1', 'chats/new', { seed: { machineId: 'mch_1' } });
+    expect(refreshSpy).not.toHaveBeenCalled();
+    expect(sessionStorage.getItem('draftnew')).toBe('这是一段需要保留的纯文本草稿');
     expect((container.querySelector('textarea') as HTMLTextAreaElement).value).toBe(
       '这是一段需要保留的纯文本草稿'
     );
@@ -2878,6 +2886,10 @@ describe('H2 UNIFIED-MULTI-MACHINE ASSETS & SYSTEMS', () => {
     );
     expect(openSpy).toHaveBeenCalledWith('mch_1', 'roles/role_ego_m1', undefined);
 
+    // Clear the simulated dirty form (real remount would reset it) before distributing.
+    setInputValue(nameInput, 'ego-browser');
+    await flushMicrotasks();
+
     // Distribution popover: sections, select all missing, create_only, then explicit overwrite_confirmed.
     click(container.querySelector('.fedAssetDistributeBtn'));
     await flushMicrotasks();
@@ -2934,9 +2946,12 @@ describe('H2 UNIFIED-MULTI-MACHINE ASSETS & SYSTEMS', () => {
       ) as HTMLButtonElement
     );
     await flushMicrotasks();
-    expect(distributeSpy).toHaveBeenCalledTimes(2);
-    expect(distributeSpy.mock.calls[1][0].mode).toBe('overwrite_confirmed');
-    expect(distributeSpy.mock.calls[1][0].toMachineIds).toEqual(['mch_3', 'mch_4']);
+    // R2: split batches strictly by mode — missing stays create_only, only confirmed diff uses overwrite_confirmed.
+    expect(distributeSpy).toHaveBeenCalledTimes(3);
+    expect(distributeSpy.mock.calls[1][0].mode).toBe('create_only');
+    expect(distributeSpy.mock.calls[1][0].toMachineIds).toEqual(['mch_4']);
+    expect(distributeSpy.mock.calls[2][0].mode).toBe('overwrite_confirmed');
+    expect(distributeSpy.mock.calls[2][0].toMachineIds).toEqual(['mch_3']);
     expect(pop.querySelector('.fedDistReceipts')?.textContent).toContain('已更新');
     expect(pop.querySelector('.fedDistReceipts')?.textContent).toContain('已补齐缺失绑定技能 1 项');
   });
@@ -3394,6 +3409,1847 @@ describe('H2 UNIFIED-MULTI-MACHINE ASSETS & SYSTEMS', () => {
     }
     expect(css).not.toMatch(/https?:\/\//);
     expect(css).toMatch(/\.fedRangeBar\s*\{/);
-    expect(css).toMatch(/max-width:\s*820px/);
+    expect(css).toMatch(/max-width:\s*800px/);
+    expect(css).toMatch(/@container\s*\(max-width:\s*600px\)/);
+  });
+});
+
+describe('H2 R2 REGRESSION — review blockers & UX closures', () => {
+  it('R2-CR-02: online remote assets projected with isSnapshot:true stay editable (not read-only); offline snapshots remain read-only', async () => {
+    const machines = [
+      makePanoramaMachine('mch_0', { label: '本机节点', isSelf: true, online: true, reachability: 'local' }),
+      makePanoramaMachine('mch_1', { label: '在线远端', online: true, reachability: 'online' }),
+      makePanoramaMachine('mch_2', {
+        label: '归档远端',
+        online: false,
+        reachability: 'offline_snapshot',
+        snapshotUpdatedAt: '2026-12-16T04:30:00.000Z'
+      })
+    ];
+    const asset: PanoramaRoleAsset = {
+      assetKey: 'role:online-test',
+      name: 'online-test',
+      description: '',
+      avatar: null,
+      ephemeral: false,
+      installedCount: 3,
+      applicableCount: 3,
+      unknownMachineIds: [],
+      hasVariantDiff: false,
+      activeSessionCount: 0,
+      instances: [
+        {
+          machineId: 'mch_0',
+          roleId: 'role_a',
+          name: 'online-test',
+          definitionFingerprint: 'fp_a',
+          runtimeLabel: null,
+          missingSkillCount: 0,
+          activeSessionCount: 0,
+          archived: false,
+          isSnapshot: false,
+          updatedAt: '2026-12-16T05:00:00.000Z'
+        },
+        {
+          machineId: 'mch_1',
+          roleId: 'role_b',
+          name: 'online-test',
+          definitionFingerprint: 'fp_a',
+          runtimeLabel: null,
+          missingSkillCount: 0,
+          activeSessionCount: 0,
+          archived: false,
+          // H1 hub projects all remote instances with isSnapshot:true even when the machine is online.
+          isSnapshot: true,
+          updatedAt: '2026-12-16T05:00:00.000Z'
+        },
+        {
+          machineId: 'mch_2',
+          roleId: 'role_c',
+          name: 'online-test',
+          definitionFingerprint: 'fp_a',
+          runtimeLabel: null,
+          missingSkillCount: 0,
+          activeSessionCount: 0,
+          archived: false,
+          isSnapshot: true,
+          updatedAt: '2026-12-16T05:00:00.000Z'
+        }
+      ]
+    };
+    const panorama = makePanorama(machines, { roleAssets: [asset] });
+    const openSpy = vi.fn();
+    function Harness() {
+      const fed = useMockFederation(panorama, {
+        activeScopeMachineId: 'mch_1',
+        onOpenScopedTarget: openSpy,
+        activeMachine: machines[1],
+        isRemoteMachine: true
+      });
+      const appValue = makeBaseApp(fed, {
+        section: 'roles',
+        key: 'role_b',
+        roles: [],
+        res: [],
+        configs: [],
+        rt: [],
+        seed: {},
+        pulse: 0,
+        refresh: vi.fn(),
+        fresh: vi.fn(),
+        pop: vi.fn(),
+        close: vi.fn(),
+        go: vi.fn()
+      });
+      return (
+        <ctx.Provider value={appValue}>
+          <AssetInstanceBar kind="role" asset={asset} currentObjectId="role_b" dirty={false} />
+        </ctx.Provider>
+      );
+    }
+    render(<Harness />);
+    await flushMicrotasks();
+    const bar = container.querySelector('.fedAssetInstanceBar')!;
+    expect(bar).not.toBeNull();
+    expect(bar.textContent).not.toContain('只读');
+    expect(bar.querySelector('.fedInstanceDot.ok')).not.toBeNull();
+    click(bar.querySelector('.fedAssetInstanceBtn'));
+    const options = [...document.querySelectorAll('.fedMachinePopup .fedInstanceOption')] as HTMLButtonElement[];
+    expect(options).toHaveLength(3);
+    const onlineRemote = options.find((b) => b.textContent?.includes('在线远端'))!;
+    expect(onlineRemote.textContent).not.toContain('只读');
+    const offlineRemote = options.find((b) => b.textContent?.includes('归档远端'))!;
+    expect(offlineRemote.textContent).toContain('只读快照');
+    expect(offlineRemote.textContent).toContain('只读');
+    click(offlineRemote);
+    expect(openSpy).toHaveBeenCalledWith('mch_2', 'roles/role_c', undefined);
+  });
+
+  it('R2-CR-03: panorama 5xx keeps last server panorama and retries; PATCH/distribute business 404s are not misclassified', async () => {
+    const consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const status = makeSampleStatus();
+    const pano = makePanorama(
+      status.machines.map((m) =>
+        makePanoramaMachine(m.machineId, {
+          label: m.label,
+          hostname: m.hostname,
+          alias: null,
+          isSelf: m.isSelf,
+          online: m.online,
+          snapshotUpdatedAt: m.snapshotUpdatedAt ?? null,
+          reachability: m.isSelf ? 'local' : m.online ? 'online' : 'offline_snapshot'
+        })
+      )
+    );
+    let panoramaCalls = 0;
+    let panoramaFail = true;
+    let patchMode: 'machine_not_found' | 'legacy' = 'machine_not_found';
+    const patchBodies: any[] = [];
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      const method = init?.method ?? 'GET';
+      if (url === '/api/federation/status') return jsonResponse({ ok: true, data: status });
+      if (url === '/api/federation/panorama') {
+        panoramaCalls += 1;
+        if (panoramaFail) return jsonResponse({ error: 'temporarily_unavailable' }, 503);
+        return jsonResponse({ ok: true, data: pano });
+      }
+      if (url.startsWith('/api/federation/machines/') && method === 'PATCH') {
+        const body = JSON.parse(String(init?.body || '{}'));
+        patchBodies.push({ url, body });
+        if (patchMode === 'machine_not_found') {
+          return jsonResponse({ error: 'machine_not_found', message: '机器不存在' }, 404);
+        }
+        return jsonResponse({ error: 'not_found' }, 404);
+      }
+      if (url === '/api/federation/catalog/distribute' && method === 'POST') {
+        return jsonResponse({ error: 'asset_not_found', message: '资产不存在' }, 404);
+      }
+      return jsonResponse({ ok: true, data: {} });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    let latestFed!: FederationController;
+    function Harness() {
+      const fed = useFederation({ authenticated: true, pop: vi.fn() });
+      latestFed = fed;
+      return null;
+    }
+    render(<Harness />);
+    await flushMicrotasks();
+
+    // Initial 5xx must NOT permanently degrade to fallback.
+    expect(latestFed.supported).toBe(true);
+    expect(latestFed.panoramaSupported).toBe(true);
+    expect(latestFed.panoramaSource).toBe('loading');
+    expect(panoramaCalls).toBe(1);
+
+    panoramaFail = false;
+    await act(async () => {
+      await latestFed.reloadPanorama();
+    });
+    await flushMicrotasks();
+    expect(latestFed.panoramaSource).toBe('server');
+    expect(latestFed.panorama?.machines).toHaveLength(3);
+
+    // Later 5xx keeps the previous successful panorama.
+    panoramaFail = true;
+    await act(async () => {
+      const result = await latestFed.reloadPanorama();
+      expect(result).toBeNull();
+    });
+    await flushMicrotasks();
+    expect(latestFed.panoramaSource).toBe('server');
+    expect(latestFed.panorama?.machines).toHaveLength(3);
+    expect(latestFed.isFederated).toBe(true);
+
+    // PATCH machine_not_found surfaces real error instead of fake local-browser success.
+    let patchErr: any;
+    await act(async () => {
+      try {
+        await latestFed.updateMachineDisplay('mch_ghost', { label: '幽灵机' });
+      } catch (e) {
+        patchErr = e;
+      }
+    });
+    expect(patchErr?.code).toBe('machine_not_found');
+    expect(latestFed.localDisplayPrefs).toEqual({});
+    expect(notices).not.toContainEqual(expect.stringContaining('仅当前浏览器生效'));
+
+    // Legacy backend route 404 still falls back to local browser prefs.
+    patchMode = 'legacy';
+    let legacyResult: any;
+    await act(async () => {
+      legacyResult = await latestFed.updateMachineDisplay('mch_mac', { label: '本地改名', alias: '本地' });
+    });
+    expect(legacyResult).toEqual({ persisted: 'local_browser' });
+    expect(latestFed.localDisplayPrefs.mch_mac).toEqual({ label: '本地改名', alias: '本地' });
+    expect(patchBodies.length).toBe(2);
+
+    // distribute business 404 must remain asset_not_found (not distribute_not_supported).
+    let distErr: any;
+    await act(async () => {
+      try {
+        await latestFed.distributeCatalog({
+          fromMachineId: 'mch_vps',
+          toMachineIds: ['mch_mac'],
+          kind: 'role',
+          sourceId: 'role_missing',
+          mode: 'create_only'
+        });
+      } catch (e) {
+        distErr = e;
+      }
+    });
+    expect(distErr?.code).toBe('asset_not_found');
+    expect(distErr?.code).not.toBe('distribute_not_supported');
+    expect(consoleErrorSpy).not.toHaveBeenCalled();
+  });
+
+  it('R2-CR-04: SkillDetail loading/failure is never dirty; ephemeral toggle before first fetch persists across instance switch and ignores stale scope', async () => {
+    const machines = [
+      makePanoramaMachine('mch_0', { label: '工位甲', isSelf: true, online: true, reachability: 'local' }),
+      makePanoramaMachine('mch_1', { label: '工位乙', online: true })
+    ];
+    const skillAsset: PanoramaSkillAsset = {
+      assetKey: 'skill:tdd',
+      skillSlug: 'tdd',
+      name: 'tdd',
+      description: '测试驱动',
+      installedCount: 2,
+      applicableCount: 2,
+      unknownMachineIds: [],
+      hasVariantDiff: false,
+      instances: [
+        {
+          machineId: 'mch_0',
+          resourceId: 'res_tdd_m0',
+          name: 'tdd',
+          skillSlug: 'tdd',
+          packageHash: 'hash_tdd',
+          sourceKind: 'local',
+          enabled: true,
+          distributable: true,
+          archived: false,
+          isSnapshot: false,
+          updatedAt: '2026-12-16T05:00:00.000Z'
+        },
+        {
+          machineId: 'mch_1',
+          resourceId: 'res_tdd_m1',
+          name: 'tdd',
+          skillSlug: 'tdd',
+          packageHash: 'hash_tdd',
+          sourceKind: 'local',
+          enabled: true,
+          distributable: true,
+          archived: false,
+          isSnapshot: true,
+          updatedAt: '2026-12-16T05:00:00.000Z'
+        }
+      ]
+    };
+    const panorama = makePanorama(machines, { skillAssets: [skillAsset] });
+    const openSpy = vi.fn();
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        if (url.includes('/package')) {
+          return jsonResponse({ error: 'machine_offline_readonly', message: '离线无法读取包' }, 503);
+        }
+        return jsonResponse({ ok: true, data: [] });
+      })
+    );
+    function SkillHarness() {
+      const fed = useMockFederation(panorama, {
+        activeScopeMachineId: 'mch_0',
+        onOpenScopedTarget: openSpy,
+        onNavigate: vi.fn()
+      });
+      const appValue = makeBaseApp(fed, {
+        section: 'skills',
+        key: 'res_tdd_m0',
+        roles: [],
+        res: [
+          {
+            resourceId: 'res_tdd_m0',
+            kind: 'skill',
+            name: 'tdd',
+            description: '测试驱动',
+            revision: 1,
+            archived: false,
+            configuration: { slug: 'tdd', sources: ['local'] },
+            package: { format: 'sidera-skill-v1', packageHash: 'hash_tdd', files: [{ path: 'SKILL.md' }] },
+            ownership: { kind: 'shared' },
+            updatedAt: '2026-12-16T05:00:00.000Z'
+          }
+        ],
+        configs: [],
+        rt: [],
+        prefs: {},
+        keys: [],
+        apps: [],
+        seed: {},
+        pulse: 0,
+        visit: {},
+        refresh: vi.fn(async () => undefined),
+        fresh: vi.fn(),
+        pop: vi.fn(),
+        close: vi.fn(),
+        command: vi.fn()
+      });
+      return (
+        <ctx.Provider value={appValue}>
+          <Studio />
+        </ctx.Provider>
+      );
+    }
+    render(<SkillHarness />);
+    await flushMicrotasks();
+    expect(container.textContent).toContain('离线无法读取包');
+    click(container.querySelector('.fedAssetInstanceBtn'));
+    const options = [...document.querySelectorAll('.fedMachinePopup .fedInstanceOption')] as HTMLButtonElement[];
+    click(options.find((b) => b.textContent?.includes('工位乙')));
+    expect(container.querySelector('.fedInstanceDirtyPrompt')).toBeNull();
+    expect(openSpy).toHaveBeenCalledWith('mch_1', 'skills/res_tdd_m1', undefined);
+
+    // Ephemeral toggle before first fetch resolves, then remount on same scope keeps it on.
+    let resolveEphemeral!: (r: Response) => void;
+    const ephemeralPromise = new Promise<Response>((resolve) => {
+      resolveEphemeral = resolve;
+    });
+    const ephAsset = {
+      assetKey: 'role:ephemeral-role',
+      name: '临时补位角色',
+      description: '',
+      avatar: null,
+      ephemeral: true,
+      installedCount: 1,
+      applicableCount: 2,
+      unknownMachineIds: [],
+      hasVariantDiff: false,
+      activeSessionCount: 0,
+      instances: [
+        {
+          machineId: 'mch_0',
+          roleId: 'role_eph',
+          name: '临时补位角色',
+          definitionFingerprint: '',
+          runtimeLabel: null,
+          missingSkillCount: 0,
+          activeSessionCount: 0,
+          archived: false,
+          isSnapshot: false,
+          updatedAt: '2026-12-16T05:00:00.000Z'
+        }
+      ]
+    };
+    const regularAsset = {
+      assetKey: 'role:regular-role',
+      name: '常驻角色',
+      description: '',
+      avatar: null,
+      ephemeral: false,
+      installedCount: 1,
+      applicableCount: 2,
+      unknownMachineIds: [],
+      hasVariantDiff: false,
+      activeSessionCount: 0,
+      instances: [
+        {
+          machineId: 'mch_0',
+          roleId: 'role_regular',
+          name: '常驻角色',
+          definitionFingerprint: '',
+          runtimeLabel: null,
+          missingSkillCount: 0,
+          activeSessionCount: 0,
+          archived: false,
+          isSnapshot: false,
+          updatedAt: '2026-12-16T05:00:00.000Z'
+        }
+      ]
+    };
+    const rolePanorama = makePanorama(machines, { roleAssets: [regularAsset, ephAsset] });
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        if (url.includes('task-space/ephemeral-roles')) return ephemeralPromise;
+        return jsonResponse({ ok: true, data: [] });
+      })
+    );
+    function RoleHarness({ routeKey = 'role_regular' }: { routeKey?: string }) {
+      const fed = useMockFederation(rolePanorama, {
+        activeScopeMachineId: 'mch_0',
+        onOpenScopedTarget: vi.fn(),
+        onNavigate: vi.fn()
+      });
+      const appValue = makeBaseApp(fed, {
+        section: 'roles',
+        key: routeKey,
+        roles: [
+          {
+            roleId: 'role_regular',
+            name: '常驻角色',
+            description: '',
+            instructions: 'x',
+            runtimeConfigId: 'rc1',
+            revision: 1,
+            archived: false,
+            runnable: true,
+            resources: []
+          }
+        ],
+        res: [],
+        configs: [{ runtimeConfigId: 'rc1', runtimeId: 'rt1', model: { providerId: 'p', modelId: 'm1' } }],
+        rt: [{ runtimeId: 'rt1', kind: 'codex', brand: { name: 'Codex' }, capabilities: { permissionModes: { constraints: {} } } }],
+        prefs: {},
+        keys: [],
+        apps: [],
+        seed: {},
+        pulse: 0,
+        visit: {},
+        refresh: vi.fn(async () => undefined),
+        fresh: vi.fn(),
+        pop: vi.fn(),
+        close: vi.fn(),
+        command: vi.fn()
+      });
+      return (
+        <ctx.Provider value={appValue}>
+          <Studio />
+        </ctx.Provider>
+      );
+    }
+    render(<RoleHarness />);
+    await flushMicrotasks();
+    expect(container.textContent).toContain('使用中 1');
+    const toggle = container.querySelector('.ephemeralToggleBtn') as HTMLButtonElement;
+    expect(toggle).not.toBeNull();
+    click(toggle);
+    expect(container.querySelector('.ephemeralToggleBtn')?.getAttribute('aria-pressed')).toBe('true');
+    expect(container.textContent).toContain('使用中 2');
+    await act(async () => {
+      resolveEphemeral(jsonResponse({ ok: true, data: { items: [{ roleId: 'role_eph', name: '临时补位角色', demandId: 'd1' }] } }));
+    });
+    await flushMicrotasks();
+    render(<RoleHarness key="remounted-after-fetch" routeKey="role_regular" />);
+    await flushMicrotasks();
+    expect(container.querySelector('.ephemeralToggleBtn')?.getAttribute('aria-pressed')).toBe('true');
+    expect(container.textContent).toContain('使用中 2');
+  });
+
+  it('R2-CR-05: machines present only in latest serverPanorama are selectable and never kicked back as removed', async () => {
+    const status = makeSampleStatus();
+    // Lagging status registry only has self; panorama already knows a newly joined machine.
+    const laggingStatus: FederationStatus = { ...status, machines: [status.self] };
+    const panorama = makePanorama([
+      makePanoramaMachine('mch_vps', { label: '杭州 VPS', isSelf: true, online: true, reachability: 'local' }),
+      makePanoramaMachine('mch_mac', { label: 'MacBook Air', online: true }),
+      makePanoramaMachine('mch_new', { label: '新接入节点', hostname: 'new-node.local', online: true })
+    ]);
+    const fetchMock = vi.fn(async (url: string) => {
+      if (url === '/api/federation/status') return jsonResponse({ ok: true, data: laggingStatus });
+      if (url === '/api/federation/panorama') return jsonResponse({ ok: true, data: panorama });
+      return jsonResponse({ ok: true, data: [] });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    let latestFed!: FederationController;
+    function Harness() {
+      const fed = useFederation({ authenticated: true, pop: vi.fn() });
+      latestFed = fed;
+      return null;
+    }
+    render(<Harness />);
+    await flushMicrotasks();
+    await flushMicrotasks();
+
+    expect(latestFed.machines.map((m) => m.machineId)).toEqual(expect.arrayContaining(['mch_new']));
+    act(() => {
+      latestFed.selectMachine('mch_new');
+    });
+    await flushMicrotasks();
+    expect(latestFed.activeMachineId).toBe('mch_new');
+    expect(latestFed.activeMachine?.label).toBe('新接入节点');
+    expect(notices).not.toContain('所选机器已移除，已切回本机');
+    expect(fetchMock.mock.calls.filter(([u]) => u === '/api/federation/status').length).toBeGreaterThanOrEqual(2);
+  });
+});
+
+describe('H2 R2 REGRESSION — distribution, asset consistency & display reset', () => {
+  function roleInstance(machineId: string, roleId: string, fp: string, extra: Record<string, any> = {}) {
+    return {
+      machineId,
+      roleId,
+      name: 'ego-browser',
+      definitionFingerprint: fp,
+      runtimeLabel: 'Codex',
+      missingSkillCount: 0,
+      activeSessionCount: 0,
+      archived: false,
+      isSnapshot: false,
+      updatedAt: '2026-12-16T05:00:00.000Z',
+      ...extra
+    };
+  }
+
+  it('R2-CR-06 / QA S2d-03: stale selected targets auto-clear after category refresh; archived ignored; offline/dirty/non-distributable/unknown gate all actions', async () => {
+    const machines = [
+      makePanoramaMachine('mch_0', { label: '源机器', isSelf: true, online: true, reachability: 'local' }),
+      makePanoramaMachine('mch_1', { label: '目标一', online: true }),
+      makePanoramaMachine('mch_2', { label: '目标二', online: true }),
+      makePanoramaMachine('mch_3', {
+        label: '离线快照机',
+        online: false,
+        reachability: 'offline_snapshot',
+        snapshotUpdatedAt: '2026-12-16T04:30:00.000Z'
+      })
+    ];
+    const panorama = makePanorama(machines);
+    const assetA: PanoramaRoleAsset = {
+      assetKey: 'role:ego-browser',
+      name: 'ego-browser',
+      description: '',
+      avatar: null,
+      ephemeral: false,
+      installedCount: 2,
+      applicableCount: 4,
+      unknownMachineIds: [],
+      hasVariantDiff: true,
+      activeSessionCount: 0,
+      instances: [
+        roleInstance('mch_0', 'role_src', 'fp1'),
+        roleInstance('mch_1', 'role_archived', 'fp1', { archived: true }),
+        roleInstance('mch_2', 'role_diff', 'fp2')
+      ]
+    };
+    const distributeSpy = vi.fn(async (input: any) => ({
+      sourceFingerprint: 'fp1',
+      results: input.toMachineIds.map((id: string) => ({
+        machineId: id,
+        status: 'installed',
+        targetObjectId: 'new_' + id
+      }))
+    }));
+    const baseApp = (overrides: Record<string, any>) => makeBaseApp(overrides.fed, {
+      section: 'roles',
+      key: 'role_src',
+      roles: [],
+      res: [],
+      configs: [],
+      rt: [],
+      seed: {},
+      pulse: 0,
+      refresh: vi.fn(),
+      fresh: vi.fn(),
+      pop: vi.fn(),
+      close: vi.fn(),
+      go: vi.fn()
+    });
+    const renderPopover = (asset: any, options: Record<string, any> = {}) => {
+      const fed = makeMockFederation(options.panorama ?? panorama, {
+        activeScopeMachineId: 'mch_0',
+        distributeCatalog: distributeSpy,
+        ...options.fedOverrides
+      });
+      const sourceInstance = options.sourceInstance ?? asset.instances[0];
+      render(
+        <ctx.Provider value={baseApp({ fed })}>
+          <AssetDistributePopover
+            kind={options.kind ?? 'role'}
+            asset={asset}
+            sourceInstance={sourceInstance}
+            sourceMachineId={options.sourceMachineId ?? sourceInstance.machineId}
+            dirty={Boolean(options.dirty)}
+          />
+        </ctx.Provider>
+      );
+    };
+
+    renderPopover(assetA);
+    await flushMicrotasks();
+    let pop = document.querySelector('.fedDistPop') as HTMLElement;
+    expect(pop).not.toBeNull();
+    // Archived instance on mch_1 must be ignored, so mch_1 is still 在线未装.
+    expect(pop.textContent).toContain('在线未装 (1)');
+    expect(pop.textContent).toContain('内容有差异 (1)');
+    const selectAllMissing = [...pop.querySelectorAll('button')].find((b) =>
+      b.textContent?.includes('选择全部在线未装 (1)')
+    ) as HTMLButtonElement;
+    click(selectAllMissing);
+    expect(pop.textContent).toContain('已选 1 台');
+    click(
+      [...pop.querySelectorAll('button')].find((b) => b.textContent?.includes('分发给已选 (1) 台')) as HTMLButtonElement
+    );
+    await flushMicrotasks();
+    expect(distributeSpy).toHaveBeenCalledTimes(1);
+    expect(distributeSpy.mock.calls[0][0]).toMatchObject({
+      fromMachineId: 'mch_0',
+      toMachineIds: ['mch_1'],
+      mode: 'create_only'
+    });
+
+    // Panorama refresh: mch_1 now has an identical active instance -> stale selection must clear.
+    const assetB: PanoramaRoleAsset = {
+      ...assetA,
+      instances: [...assetA.instances, roleInstance('mch_1', 'role_m1', 'fp1')]
+    };
+    renderPopover(assetB);
+    await flushMicrotasks();
+    pop = document.querySelector('.fedDistPop') as HTMLElement;
+    expect(pop.textContent).toContain('已选 0 台');
+    const m1Row = pop.querySelector('.fedDistTargetRow[data-machine-id="mch_1"]') as HTMLElement;
+    expect(m1Row.querySelector('input[type="checkbox"]')).toHaveProperty('checked', false);
+    expect(m1Row.querySelector('input[type="checkbox"]')).toHaveProperty('disabled', true);
+    const submitAfterRefresh = [...pop.querySelectorAll('button')].find((b) =>
+      b.textContent?.includes('分发给已选')
+    ) as HTMLButtonElement;
+    expect(submitAfterRefresh.disabled).toBe(true);
+
+    // Dirty form gates select-all, checkboxes and submit.
+    renderPopover(assetA, { dirty: true });
+    await flushMicrotasks();
+    pop = document.querySelector('.fedDistPop') as HTMLElement;
+    expect(pop.textContent).toContain('当前表单有未保存修改');
+    expect(([...pop.querySelectorAll('button')].find((b) => b.textContent?.includes('选择全部在线未装')) as HTMLButtonElement).disabled).toBe(true);
+    expect((pop.querySelector('.fedDistTargetRow[data-machine-id="mch_1"] input[type="checkbox"]') as HTMLInputElement).disabled).toBe(true);
+    expect(([...pop.querySelectorAll('button')].find((b) => b.textContent?.includes('分发给已选')) as HTMLButtonElement).disabled).toBe(true);
+
+    // Offline snapshot source gates everything and explains why.
+    const offlineAsset: PanoramaRoleAsset = {
+      ...assetA,
+      instances: [roleInstance('mch_3', 'role_off', 'fp1', { isSnapshot: true })]
+    };
+    renderPopover(offlineAsset, { sourceMachineId: 'mch_3' });
+    await flushMicrotasks();
+    pop = document.querySelector('.fedDistPop') as HTMLElement;
+    expect(pop.textContent).toContain('来源机器当前离线快照（只读）');
+    expect(([...pop.querySelectorAll('button')].find((b) => b.textContent?.includes('选择全部在线未装')) as HTMLButtonElement).disabled).toBe(true);
+    expect((pop.querySelector('.fedDistTargetRow[data-machine-id="mch_1"] input[type="checkbox"]') as HTMLInputElement).disabled).toBe(true);
+    expect(([...pop.querySelectorAll('button')].find((b) => b.textContent?.includes('分发给已选')) as HTMLButtonElement).disabled).toBe(true);
+
+    // Non-distributable skill source gates everything too.
+    const skillAsset: PanoramaSkillAsset = {
+      assetKey: 'skill:host-only',
+      skillSlug: 'host-only',
+      name: 'host-only',
+      description: '',
+      installedCount: 1,
+      applicableCount: 4,
+      unknownMachineIds: [],
+      hasVariantDiff: false,
+      instances: [
+        {
+          machineId: 'mch_0',
+          resourceId: 'res_host',
+          name: 'host-only',
+          skillSlug: 'host-only',
+          packageHash: null,
+          sourceKind: 'host_directory',
+          enabled: true,
+          distributable: false,
+          archived: false,
+          isSnapshot: false,
+          updatedAt: '2026-12-16T05:00:00.000Z'
+        }
+      ]
+    };
+    renderPopover(skillAsset, { kind: 'skill' });
+    await flushMicrotasks();
+    pop = document.querySelector('.fedDistPop') as HTMLElement;
+    expect(pop.textContent).toContain('不可分发实例');
+    expect(([...pop.querySelectorAll('button')].find((b) => b.textContent?.includes('选择全部在线未装')) as HTMLButtonElement).disabled).toBe(true);
+    expect((pop.querySelector('.fedDistTargetRow[data-machine-id="mch_1"] input[type="checkbox"]') as HTMLInputElement).disabled).toBe(true);
+    expect(([...pop.querySelectorAll('button')].find((b) => b.textContent?.includes('分发给已选')) as HTMLButtonElement).disabled).toBe(true);
+
+    // unknownMachineIds machines are unavailable and not selectable.
+    const unknownAsset: PanoramaRoleAsset = { ...assetA, unknownMachineIds: ['mch_2'] };
+    renderPopover(unknownAsset);
+    await flushMicrotasks();
+    pop = document.querySelector('.fedDistPop') as HTMLElement;
+    expect(pop.textContent).toContain('实例未同步（未知）');
+    expect((pop.querySelector('.fedDistTargetRow[data-machine-id="mch_2"] input[type="checkbox"]') as HTMLInputElement).disabled).toBe(true);
+  });
+
+  it('R2-CR-08/09/12: synthetic assets use real packageHash / no fake role fingerprint; shelf tabs & missing instance are consistent; same-machine duplicate instances reachable; local clear vs server reset split', async () => {
+    const machines = [
+      makePanoramaMachine('mch_0', { label: '工位甲', isSelf: true, online: true, reachability: 'local' }),
+      makePanoramaMachine('mch_1', { label: '工位乙', online: true })
+    ];
+    const panorama = makePanorama(machines);
+    const fed = makeMockFederation(panorama, { activeScopeMachineId: 'mch_0' });
+    const roleAsset = buildSyntheticAssetForLocalItem(fed, 'role', 'mch_0', {
+      roleId: 'role_local',
+      name: '本地新角色',
+      revision: 7,
+      archived: false
+    }) as PanoramaRoleAsset;
+    expect(roleAsset.instances[0].definitionFingerprint).toBe('');
+    expect(roleAsset.unknownMachineIds).toEqual([]);
+    const skillAsset = buildSyntheticAssetForLocalItem(fed, 'skill', 'mch_0', {
+      resourceId: 'res_local',
+      name: 'local-skill',
+      configuration: { slug: 'local-skill', sources: ['local'] },
+      package: { format: 'sidera-skill-v1', packageHash: 'real_pkg_hash' },
+      ownership: { kind: 'shared' },
+      archived: false
+    }) as PanoramaSkillAsset;
+    expect(skillAsset.instances[0].packageHash).toBe('real_pkg_hash');
+    const fakeSkillAsset = buildSyntheticAssetForLocalItem(fed, 'skill', 'mch_0', {
+      resourceId: 'res_fake',
+      name: 'fake-skill',
+      package: { format: 'other', sha256: 'not-real' },
+      archived: false
+    }) as PanoramaSkillAsset;
+    expect(fakeSkillAsset.instances[0].packageHash).toBeNull();
+
+    // Synthetic role distribution must omit expectedFingerprint entirely.
+    const distributeSpy = vi.fn(async (_input: any) => ({ sourceFingerprint: '', results: [{ machineId: 'mch_1', status: 'installed', targetObjectId: 'new' }] }));
+    const appForSynthetic = makeBaseApp(
+      makeMockFederation(panorama, { activeScopeMachineId: 'mch_0', distributeCatalog: distributeSpy }),
+      { section: 'roles', key: 'role_local', roles: [], res: [], configs: [], rt: [], seed: {}, pulse: 0, refresh: vi.fn(), fresh: vi.fn(), pop: vi.fn(), close: vi.fn(), go: vi.fn() }
+    );
+    render(
+      <ctx.Provider value={appForSynthetic}>
+        <AssetDistributePopover kind="role" asset={roleAsset} sourceInstance={roleAsset.instances[0]} sourceMachineId="mch_0" />
+      </ctx.Provider>
+    );
+    await flushMicrotasks();
+    click([...document.querySelectorAll('.fedDistPop button')].find((b) => b.textContent?.includes('选择全部在线未装 (1)')));
+    click([...document.querySelectorAll('.fedDistPop button')].find((b) => b.textContent?.includes('分发给已选 (1) 台')));
+    await flushMicrotasks();
+    expect(distributeSpy).toHaveBeenCalledTimes(1);
+    expect('expectedFingerprint' in distributeSpy.mock.calls[0][0]).toBe(false);
+
+    // Tab counts match filtered shelf (hidden ephemeral excluded) and missing key shows explicit message.
+    const roleAssets: PanoramaRoleAsset[] = [
+      {
+        assetKey: 'role:regular',
+        name: '常驻角色',
+        description: '',
+        avatar: null,
+        ephemeral: false,
+        installedCount: 1,
+        applicableCount: 2,
+        unknownMachineIds: [],
+        hasVariantDiff: false,
+        activeSessionCount: 0,
+        instances: [roleInstance('mch_0', 'role_regular', 'fp')]
+      },
+      {
+        assetKey: 'role:ephemeral',
+        name: '临时角色',
+        description: '',
+        avatar: null,
+        ephemeral: true,
+        installedCount: 1,
+        applicableCount: 2,
+        unknownMachineIds: [],
+        hasVariantDiff: false,
+        activeSessionCount: 0,
+        instances: [roleInstance('mch_0', 'role_eph2', 'fp', { archived: false })]
+      },
+      {
+        assetKey: 'role:archived-only',
+        name: '归档角色',
+        description: '',
+        avatar: null,
+        ephemeral: false,
+        installedCount: 0,
+        applicableCount: 2,
+        unknownMachineIds: [],
+        hasVariantDiff: false,
+        activeSessionCount: 0,
+        instances: [roleInstance('mch_0', 'role_archived', 'fp', { archived: true })]
+      }
+    ];
+    const uiPanorama = makePanorama(machines, { roleAssets });
+    const roleBaseApp = (fedObj: FederationController, keyPath: string) =>
+      makeBaseApp(fedObj, {
+        section: 'roles',
+        key: keyPath,
+        roles: [
+          {
+            roleId: 'role_regular',
+            name: '常驻角色',
+            description: '',
+            instructions: 'x',
+            runtimeConfigId: 'rc1',
+            revision: 1,
+            archived: false,
+            runnable: true,
+            resources: []
+          }
+        ],
+        res: [],
+        configs: [{ runtimeConfigId: 'rc1', runtimeId: 'rt1', model: { providerId: 'p', modelId: 'm1' } }],
+        rt: [{ runtimeId: 'rt1', kind: 'codex', brand: { name: 'Codex' }, capabilities: { permissionModes: { constraints: {} } } }],
+        prefs: {},
+        keys: [],
+        apps: [],
+        seed: {},
+        pulse: 0,
+        visit: {},
+        refresh: vi.fn(async () => undefined),
+        fresh: vi.fn(),
+        pop: vi.fn(),
+        close: vi.fn(),
+        command: vi.fn()
+      });
+    vi.stubGlobal('fetch', vi.fn(async () => jsonResponse({ ok: true, data: [] })));
+    function RoleTabsHarness() {
+      const fedObj = useMockFederation(uiPanorama, { activeScopeMachineId: 'mch_0' });
+      return (
+        <ctx.Provider value={roleBaseApp(fedObj, 'role_regular')}>
+          <Studio />
+        </ctx.Provider>
+      );
+    }
+    render(<RoleTabsHarness />);
+    await flushMicrotasks();
+    expect(container.textContent).toContain('使用中 1');
+    expect(container.textContent).toContain('已归档 1');
+    click(container.querySelector('.ephemeralToggleBtn'));
+    expect(container.textContent).toContain('使用中 2');
+
+    // Missing key on current machine shows explicit unavailable message (no mismatched fallback editor).
+    function MissingKeyHarness() {
+      const fedObj = useMockFederation(uiPanorama, { activeScopeMachineId: 'mch_0' });
+      return (
+        <ctx.Provider value={roleBaseApp(fedObj, 'role_missing_on_this_machine')}>
+          <Studio />
+        </ctx.Provider>
+      );
+    }
+    render(<MissingKeyHarness />);
+    await flushMicrotasks();
+    expect(container.textContent).toContain('该机器暂无此实例');
+    expect(container.querySelector('.fedAssetInstanceBar')).toBeNull();
+
+    // Same-machine duplicate same-name instances stay reachable in the instance dropdown.
+    const duplicateAsset: PanoramaRoleAsset = {
+      assetKey: 'role:dup',
+      name: 'dup-role',
+      description: '',
+      avatar: null,
+      ephemeral: false,
+      installedCount: 3,
+      applicableCount: 3,
+      unknownMachineIds: [],
+      hasVariantDiff: false,
+      activeSessionCount: 0,
+      instances: [
+        roleInstance('mch_0', 'role_dup_a', 'fp'),
+        roleInstance('mch_0', 'role_dup_b', 'fp'),
+        roleInstance('mch_1', 'role_dup_c', 'fp')
+      ]
+    };
+    const dupOpenSpy = vi.fn();
+    function DupHarness() {
+      const fedObj = useMockFederation(makePanorama(machines, { roleAssets: [duplicateAsset] }), {
+        activeScopeMachineId: 'mch_0',
+        onOpenScopedTarget: dupOpenSpy,
+        onNavigate: vi.fn()
+      });
+      return (
+        <ctx.Provider
+          value={makeBaseApp(fedObj, {
+            section: 'roles',
+            key: 'role_dup_a',
+            roles: [],
+            res: [],
+            configs: [],
+            rt: [],
+            seed: {},
+            pulse: 0,
+            refresh: vi.fn(),
+            fresh: vi.fn(),
+            pop: vi.fn(),
+            close: vi.fn(),
+            go: vi.fn()
+          })}
+        >
+          <AssetInstanceBar kind="role" asset={duplicateAsset} currentObjectId="role_dup_a" />
+        </ctx.Provider>
+      );
+    }
+    render(<DupHarness />);
+    await flushMicrotasks();
+    click(container.querySelector('.fedAssetInstanceBtn'));
+    const dupOptions = [...document.querySelectorAll('.fedMachinePopup .fedInstanceOption')] as HTMLButtonElement[];
+    expect(dupOptions).toHaveLength(3);
+    expect(dupOptions[0].textContent).toContain('实例 role_dup_a');
+    expect(dupOptions[1].textContent).toContain('实例 role_dup_b');
+    click(dupOptions[1]);
+    expect(dupOpenSpy).toHaveBeenCalledWith('mch_0', 'roles/role_dup_b', undefined);
+  });
+
+  it('R2-CR-12: MachineModal distinguishes clearing local browser override from resetting server default name', async () => {
+    const status = makeSampleStatus();
+    const basePanel = makePanorama(
+      status.machines.map((m) =>
+        makePanoramaMachine(m.machineId, {
+          label: m.label,
+          hostname: m.hostname,
+          alias: null,
+          isSelf: m.isSelf,
+          online: m.online,
+          snapshotUpdatedAt: m.snapshotUpdatedAt ?? null,
+          reachability: m.isSelf ? 'local' : m.online ? 'online' : 'offline_snapshot'
+        })
+      )
+    );
+    const localPrefs = { mch_mac: { label: '本地覆盖名', alias: '本地' } };
+    const displayMap = computeMachineDisplayMap(
+      basePanel.machines.map((m) => ({ machineId: m.machineId, label: m.label, alias: m.alias, hostname: m.hostname })),
+      localPrefs
+    );
+    const clearSpy = vi.fn(async () => undefined);
+    const resetSpy = vi.fn(async () => undefined);
+    function ModalHarness() {
+      const fed = useMockFederation(basePanel, {
+        activeScopeMachineId: 'mch_vps',
+        status,
+        displayMap,
+        localDisplayPrefs: localPrefs,
+        onClearMachineDisplayPref: clearSpy,
+        onResetMachineDisplayName: resetSpy
+      });
+      return (
+        <ctx.Provider value={makeBaseApp(fed, { section: 'chats', mobile: false, refresh: vi.fn(), close: vi.fn(), pop: vi.fn() })}>
+          <MachineFederationModal initialTab={0} />
+        </ctx.Provider>
+      );
+    }
+    vi.stubGlobal('fetch', vi.fn(async () => jsonResponse({ ok: true, data: {} })));
+    render(<ModalHarness />);
+    await flushMicrotasks();
+    const macRow = [...document.querySelectorAll('.fedMachineRow')].find((el) =>
+      el.textContent?.includes('本地覆盖名')
+    ) as HTMLElement;
+    expect(macRow).not.toBeNull();
+    click([...macRow.querySelectorAll('button')].find((b) => b.textContent?.includes('编辑名称')));
+    const clearBtn = [...macRow.querySelectorAll('button')].find((b) =>
+      b.textContent?.includes('清除本地覆盖')
+    ) as HTMLButtonElement;
+    const resetBtn = [...macRow.querySelectorAll('button')].find((b) =>
+      b.textContent?.includes('恢复默认名称')
+    ) as HTMLButtonElement;
+    expect(clearBtn).not.toBeNull();
+    expect(resetBtn).not.toBeNull();
+    click(clearBtn);
+    await flushMicrotasks();
+    expect(clearSpy).toHaveBeenCalledWith('mch_mac');
+    expect(resetSpy).not.toHaveBeenCalled();
+
+    const csuRow = [...document.querySelectorAll('.fedMachineRow')].find((el) =>
+      el.textContent?.includes('CSU')
+    ) as HTMLElement;
+    click([...csuRow.querySelectorAll('button')].find((b) => b.textContent?.includes('编辑名称')));
+    const csuReset = [...csuRow.querySelectorAll('button')].find((b) =>
+      b.textContent?.includes('恢复默认名称')
+    ) as HTMLButtonElement;
+    expect(csuReset).not.toBeNull();
+    click(csuReset);
+    await flushMicrotasks();
+    expect(resetSpy).toHaveBeenCalledWith('mch_csu');
+  });
+});
+
+describe('H2 R2 REGRESSION — connections, chat grid, updates scope & UX static closures', () => {
+  it('R2-CR-10 / UX-P2-01: /connections hides runtime update filter/badges; unreachable_unknown and credential visibility text are distinct', async () => {
+    const machines = [
+      makePanoramaMachine('mch_0', {
+        label: '主工作台',
+        isSelf: true,
+        online: true,
+        reachability: 'local',
+        connectionsSummary: { mcpCount: 2, mcpIssueCount: 0, credentialCount: 2, memoryCount: 1, hasFullVisibility: true }
+      }),
+      makePanoramaMachine('mch_1', {
+        label: '未知旧节点',
+        online: false,
+        reachability: 'unreachable_unknown',
+        counts: { runtimeUpdateCount: 4, connectionIssueCount: null } as any,
+        connectionsSummary: { mcpCount: 0, mcpIssueCount: 0, credentialCount: null, memoryCount: null, hasFullVisibility: false }
+      })
+    ];
+    const panorama = makePanorama(machines);
+    const selectSpy = vi.fn();
+    vi.stubGlobal('fetch', vi.fn(async () => jsonResponse({ ok: true, data: [] })));
+    function Harness() {
+      const fed = useMockFederation(panorama, { activeScopeMachineId: 'mch_0', onSelectMachine: selectSpy });
+      return (
+        <ctx.Provider
+          value={makeBaseApp(fed, {
+            section: 'connections',
+            key: 'connections',
+            mobile: false,
+            mob: vi.fn(),
+            keys: [],
+            mem: [],
+            res: [],
+            roles: [],
+            configs: [],
+            rt: [],
+            prefs: {},
+            dark: false,
+            apps: [],
+            seed: {},
+            pulse: 0,
+            visit: {},
+            go: vi.fn(),
+            pop: vi.fn(),
+            refresh: vi.fn(async () => undefined),
+            fresh: vi.fn(),
+            close: vi.fn(),
+            command: vi.fn()
+          })}
+        >
+          <Connections />
+        </ctx.Provider>
+      );
+    }
+    render(<Harness />);
+    await flushMicrotasks();
+    const filterTexts = [...container.querySelectorAll('.fedSysFilterBtn')].map((b) => b.textContent || '');
+    expect(filterTexts.join(' ')).not.toContain('可更新');
+    const panelText = container.querySelector('.fedSysMachinePanel')?.textContent || '';
+    expect(panelText).not.toContain('可更新');
+    expect(panelText).not.toContain('更新 4');
+    expect(panelText).toContain('异常 0 台');
+
+    const unknownRow = container.querySelector('.fedSysMachineRow[data-machine-id="mch_1"]') as HTMLElement;
+    expect(unknownRow.textContent).toContain('未知（未同步）');
+    click(unknownRow);
+    await flushMicrotasks();
+    expect(selectSpy).toHaveBeenCalledWith('mch_1');
+    const head = container.querySelector('.fedSystemsDetailHead')?.textContent || '';
+    expect(head).toContain('未知（未同步）');
+    expect(head).toContain('凭据 未知');
+  });
+
+  it('R2-CR-10: Fed chat view never leaks value 2 into app view; non-machine view honors 待处理 quick filter and out-of-range exclusion', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        if (url.includes('task-space/summaries')) return jsonResponse({ ok: true, data: [] });
+        if (url.includes('peer-bindings')) return jsonResponse({ ok: true, data: { bindings: {} } });
+        return jsonResponse({ ok: true, data: [] });
+      })
+    );
+    const panorama = makePanorama([
+      makePanoramaMachine('mch_0', { label: '本机节点', isSelf: true, online: true, reachability: 'local' }),
+      makePanoramaMachine('mch_1', { label: '远端节点', online: true })
+    ]);
+    const setViewSpy = vi.fn();
+    const chats = [
+      { chatId: 'chat_normal', title: '普通对话', directory: '/srv/a', status: 'active', updatedAt: '2026-12-16T05:00:00.000Z', needsAttention: false },
+      { chatId: 'chat_need', title: '待处理对话', directory: '/srv/a', status: 'active', updatedAt: '2026-12-16T05:01:00.000Z', needsAttention: true }
+    ];
+    function Harness() {
+      const fed = useMockFederation(panorama, { activeScopeMachineId: 'mch_0', onSelectMachine: vi.fn(), onOpenScopedTarget: vi.fn() });
+      return (
+        <ctx.Provider
+          value={makeBaseApp(fed, {
+            section: 'chats',
+            sidebar: true,
+            mobile: false,
+            chats,
+            current: undefined,
+            roles: [],
+            res: [],
+            configs: [],
+            rt: [],
+            seed: {},
+            visit: {},
+            setView: setViewSpy,
+            view: 0,
+            side: vi.fn(),
+            fresh: vi.fn(),
+            pulse: 0,
+            chatPulse: 0,
+            unread: [],
+            work: {},
+            command: vi.fn(),
+            refresh: vi.fn(async () => undefined),
+            refreshChats: vi.fn(async () => undefined),
+            invalidate: vi.fn(),
+            pop: vi.fn()
+          })}
+        >
+          <Chat />
+        </ctx.Provider>
+      );
+    }
+    render(<Harness />);
+    await flushMicrotasks();
+    expect(container.querySelector('.fedChatTree')).not.toBeNull();
+    // Clicking the already-selected 按机器 option must never write 2 into single-machine app view.
+    click(container.querySelector('.side header .mode'));
+    click([...document.querySelectorAll('.viewMenu button')].find((b) => b.textContent?.includes('按机器')));
+    await flushMicrotasks();
+    expect(setViewSpy).not.toHaveBeenCalledWith(2);
+    // Switch to workspace view and use quick 待处理 filter.
+    click(container.querySelector('.side header .mode'));
+    click([...document.querySelectorAll('.viewMenu button')].find((b) => b.textContent?.includes('按工作区')));
+    await flushMicrotasks();
+    expect(setViewSpy).toHaveBeenCalledWith(0);
+    expect(container.querySelector('.fedChatTree')).toBeNull();
+    expect(container.textContent).toContain('普通对话');
+    expect(container.textContent).toContain('待处理对话');
+    click(container.querySelector('.fedRangeQuick'));
+    await flushMicrotasks();
+    expect(container.textContent).not.toContain('普通对话');
+    expect(container.textContent).toContain('待处理对话');
+
+    // Selecting only the other machine marks current active machine out-of-range and hides its local chats.
+    click(container.querySelector('.fedRangeTrigger'));
+    click(document.querySelector('.fedRangeAllBtn'));
+    click(document.querySelector('.fedRangeOptionRow[data-machine-id="mch_1"] .fedRangeOption'));
+    click([...document.querySelectorAll('.fedRangePop button')].find((b) => b.textContent?.includes('应用')));
+    await flushMicrotasks();
+    expect(container.querySelector('.fedOutOfRange')?.textContent).toContain('当前实例不在筛选内');
+    expect(container.textContent).not.toContain('待处理对话');
+  });
+
+  it('R2-CR-11 / QA S2c-02 / UX-H2-P1-04/05: heartbeat freezes group order; offline rows have no pulse, adds disabled; collision codes are separate split spans', async () => {
+    const machines = [
+      makePanoramaMachine('mch_0', { label: '同名节点', hostname: 'same-a.local', isSelf: true, online: true, reachability: 'local' }),
+      makePanoramaMachine('mch_1', {
+        label: '同名节点',
+        hostname: 'same-b.local',
+        online: true,
+        // force mch_1 visible via needs? keep none; pin chat
+        chats: [
+          {
+            chatId: 'chat_pin',
+            title: '跨机置顶',
+            roleId: null,
+            directory: null,
+            topic: null,
+            subtopic: null,
+            branch: null,
+            repoRoot: null,
+            isWorktree: false,
+            pinnedAt: '2026-12-16T05:00:00.000Z',
+            status: 'active',
+            runState: null,
+            isRunning: false,
+            needsAttention: false,
+            updatedAt: '2026-12-16T05:00:00.000Z'
+          }
+        ]
+      }),
+      makePanoramaMachine('mch_2', {
+        label: '离线快照机',
+        hostname: 'offline.local',
+        online: false,
+        reachability: 'offline_snapshot',
+        snapshotUpdatedAt: '2026-12-16T04:30:00.000Z',
+        projects: [
+          {
+            projectKey: '/srv/off',
+            directory: '/srv/off',
+            displayName: '离线项目',
+            activeDemandCount: 0,
+            needsMeCount: 0,
+            updatedAt: null
+          }
+        ],
+        chats: [
+          {
+            chatId: 'chat_off_running',
+            title: '离线快照旧运行',
+            roleId: null,
+            directory: '/srv/off',
+            topic: null,
+            subtopic: null,
+            branch: null,
+            repoRoot: '/srv/off',
+            isWorktree: false,
+            pinnedAt: null,
+            status: 'active',
+            runState: 'running',
+            isRunning: true,
+            needsAttention: true,
+            updatedAt: '2026-12-16T04:00:00.000Z'
+          }
+        ]
+      }),
+      makePanoramaMachine('mch_3', { label: '普通节点甲', hostname: 'plain-a.local', online: true }),
+      makePanoramaMachine('mch_4', { label: '普通节点乙', hostname: 'plain-b.local', online: true })
+    ];
+    const openSpy = vi.fn();
+    function TreeHarness({ pano }: { pano: FederationPanorama }) {
+      const fed = useMockFederation(pano, {
+        activeScopeMachineId: 'mch_0',
+        onOpenScopedTarget: openSpy,
+        onNavigate: vi.fn()
+      });
+      return (
+        <ctx.Provider
+          value={makeBaseApp(fed, {
+            section: 'chats',
+            mobile: false,
+            current: undefined,
+            chats: [],
+            roles: [],
+            res: [],
+            configs: [],
+            rt: [],
+            seed: {},
+            work: {},
+            unread: [],
+            pulse: 0,
+            refresh: vi.fn(),
+            fresh: vi.fn(),
+            pop: vi.fn(),
+            close: vi.fn(),
+            go: vi.fn()
+          })}
+        >
+          <MachineChatGroups />
+        </ctx.Provider>
+      );
+    }
+    const panorama = makePanorama(machines);
+    localStorage.clear();
+    render(<TreeHarness pano={panorama} />);
+    await flushMicrotasks();
+    const groupOrder = () =>
+      [...container.querySelectorAll('.fedMachineGroup')].map((g) => g.getAttribute('data-machine-id'));
+    const before = groupOrder();
+    expect(before).toEqual(['mch_0', 'mch_1', 'mch_3', 'mch_4', 'mch_2']);
+    expect(container.querySelectorAll('.fedMachineGroup .fedCollisionCode').length).toBeGreaterThanOrEqual(2);
+    const pinnedBadge = container.querySelector('.fedPinnedRow .fedMachineShortBadge') as HTMLElement;
+    expect(pinnedBadge).not.toBeNull();
+    expect(pinnedBadge.querySelector('.fedShortCode')?.textContent).toMatch(/^#[0-9a-f]{2,}$/);
+    expect(container.querySelector('.fedPinnedRow')?.classList.contains('line')).toBe(true);
+
+    // Heartbeat: mch_3 suddenly needs attention; computed priority would move it earlier, frozen order must not jump.
+    const heartbeat = makePanorama(
+      machines.map((m) =>
+        m.machineId === 'mch_3'
+          ? { ...m, counts: { ...m.counts, needsMeCount: 5 } }
+          : m
+      )
+    );
+    render(<TreeHarness pano={heartbeat} />);
+    await flushMicrotasks();
+    expect(groupOrder()).toEqual(before);
+
+    // Offline group: expand, no live pulse, needs dot visible, both add buttons disabled.
+    click(container.querySelector('.fedMachineGroup[data-machine-id="mch_2"] .fedMachineGroupHead'));
+    const offlineGroup = container.querySelector('.fedMachineGroup[data-machine-id="mch_2"]') as HTMLElement;
+    expect(offlineGroup.querySelector('.fedMachineChatRow')?.classList.contains('line')).toBe(true);
+    expect(offlineGroup.querySelector('.fedMachineChatRow .pulse')).toBeNull();
+    expect(offlineGroup.querySelector('.fedMachineChatRow .fedNeedDot')).not.toBeNull();
+    expect((offlineGroup.querySelector('.fedMachineAddBtn') as HTMLButtonElement).disabled).toBe(true);
+    expect((offlineGroup.querySelector('.fedProjectAddBtn') as HTMLButtonElement).disabled).toBe(true);
+    expect(offlineGroup.textContent).toContain('上次待处理');
+  });
+
+  it('R2-CR-11 / UX-H2-P1-05: MachineRangeFilter renders separate non-shrinking collision codes and hostname second line', async () => {
+    const machines = [
+      makePanoramaMachine('mch_0', { label: '同名节点', hostname: 'same-a.local', isSelf: true, online: true, reachability: 'local' }),
+      makePanoramaMachine('mch_1', { label: '同名节点', hostname: 'same-b.local', online: true })
+    ];
+    const panorama = makePanorama(machines);
+    function Harness() {
+      const fed = useMockFederation(panorama, { activeScopeMachineId: 'mch_0' });
+      return (
+        <ctx.Provider value={makeBaseApp(fed, { section: 'chats', mobile: false, seed: {}, pulse: 0, refresh: vi.fn(), fresh: vi.fn(), pop: vi.fn(), close: vi.fn(), go: vi.fn() })}>
+          <MachineRangeFilter section="chats" />
+        </ctx.Provider>
+      );
+    }
+    render(<Harness />);
+    await flushMicrotasks();
+    click(container.querySelector('.fedRangeTrigger'));
+    const rows = [...document.querySelectorAll('.fedRangeOptionRow')];
+    expect(rows).toHaveLength(2);
+    const codes = rows.map((r) => r.querySelector('.fedCollisionCode')?.textContent || '');
+    expect(codes[0]).toMatch(/^#[0-9a-f]{2,}$/);
+    expect(codes[1]).toMatch(/^#[0-9a-f]{2,}$/);
+    expect(codes[0]).not.toBe(codes[1]);
+    expect(rows[0].textContent).toContain('same-a.local');
+    expect(rows[1].textContent).toContain('same-b.local');
+  });
+
+  it('R2 Updates: offline snapshot suppresses /ui-events SSE and update writes; scope switch resets singleton items/jobs and resubscribes', async () => {
+    const createdEventSources: string[] = [];
+    class CountingEventSource extends EventTarget {
+      static readonly CONNECTING = 0;
+      static readonly OPEN = 1;
+      static readonly CLOSED = 2;
+      readonly url: string;
+      readyState = 1;
+      constructor(url: string) {
+        super();
+        this.url = url;
+        createdEventSources.push(url);
+      }
+      close() {
+        this.readyState = 2;
+      }
+    }
+    vi.stubGlobal('EventSource', CountingEventSource);
+    const panorama = makePanorama([
+      makePanoramaMachine('mch_0', { label: '在线机', isSelf: true, online: true, reachability: 'local' }),
+      makePanoramaMachine('mch_1', {
+        label: '离线机',
+        online: false,
+        reachability: 'offline_snapshot',
+        snapshotUpdatedAt: '2026-12-16T04:30:00.000Z'
+      })
+    ]);
+    const fetchCalls: string[] = [];
+    const fetchMock = vi.fn(async (url: string) => {
+      fetchCalls.push(url);
+      if (String(url).includes('/runtimes/updates')) {
+        return jsonResponse({
+          ok: true,
+          data: {
+            items: {},
+            jobs: [
+              {
+                jobId: 'jobA',
+                runtimeId: 'rt_a',
+                kind: 'codex',
+                status: 'failed',
+                previousVersion: '1.0.0',
+                migratedRuntimeConfigIds: [],
+                queuedAt: '2026-12-16T00:00:00.000Z',
+                strategyLabel: 'npm',
+                displayCommand: 'npm i -g codex',
+                errorMessage: '旧机失败'
+              }
+            ]
+          }
+        });
+      }
+      if (String(url).includes('usage?')) {
+        return jsonResponse({
+          ok: true,
+          data: {
+            totals: {
+              sessions: 0,
+              requests: 0,
+              succeeded: 0,
+              failed: 0,
+              totalTokens: 0,
+              inputTokens: 0,
+              outputTokens: 0,
+              cacheReadTokens: 0,
+              cacheHitRate: null,
+              costUsd: 0,
+              cacheSavingsUsd: 0,
+              unpricedRequests: 0
+            },
+            availableProviders: [],
+            byModel: [],
+            byProvider: [],
+            byRuntimeKind: [],
+            byRole: [],
+            series: []
+          }
+        });
+      }
+      return jsonResponse({ ok: true, data: { items: [], jobs: [] } });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const rt = [
+      {
+        runtimeId: 'rt_a',
+        kind: 'codex',
+        brand: { name: 'Codex', icons: {} },
+        version: '1.0.0',
+        executablePath: '/bin/codex',
+        capabilities: { permissionModes: { constraints: {} } }
+      }
+    ];
+    const makeRuntimeApp = (scopeKey: string, machineId: string, offline: boolean) => {
+      const activeMachine = panorama.machines.find((m) => m.machineId === machineId) || panorama.machines[0];
+      const fed = makeMockFederation(panorama, {
+        activeScopeMachineId: machineId,
+        activeScopeKey: scopeKey,
+        activeMachineId: machineId === 'mch_0' ? null : machineId,
+        activeMachine,
+        isRemoteMachine: machineId !== 'mch_0',
+        isOfflineSnapshot: offline
+      });
+      return makeBaseApp(fed, {
+        section: 'runtimes',
+        key: 'runtimes',
+        mobile: false,
+        mob: vi.fn(),
+        rt,
+        roles: [],
+        configs: [],
+        prefs: {},
+        dark: false,
+        keys: [],
+        res: [],
+        apps: [],
+        seed: {},
+        pulse: 0,
+        visit: {},
+        go: vi.fn(),
+        pop: vi.fn(),
+        refresh: vi.fn(async () => undefined),
+        fresh: vi.fn(),
+        close: vi.fn(),
+        command: vi.fn()
+      });
+    };
+    function UpdatesHarness({ appValue }: { appValue: any }) {
+      return (
+        <ctx.Provider value={appValue}>
+          <Runtime />
+        </ctx.Provider>
+      );
+    }
+    // 1) Offline snapshot: no /ui-events SSE, no updates fetch, write controls disabled.
+    act(() => setActiveMachineScope('mch_1', undefined, true));
+    render(<UpdatesHarness appValue={makeRuntimeApp('mch_off', 'mch_1', true)} />);
+    await flushMicrotasks();
+    expect(createdEventSources).toEqual([]);
+    expect(fetchCalls.some((u) => u.includes('ui-events'))).toBe(false);
+    expect(fetchCalls.some((u) => u.includes('runtimes/updates'))).toBe(false);
+    const checkBtn = [...container.querySelectorAll('button')].find((b) =>
+      b.textContent?.includes('离线快照只读')
+    ) as HTMLButtonElement;
+    expect(checkBtn).not.toBeUndefined();
+    expect(checkBtn.disabled).toBe(true);
+
+    // 2) Online scope A loads a failed job; switching to scope B resets singleton items/jobs immediately.
+    let resolveScopeB!: (r: Response) => void;
+    const scopeBPromise = new Promise<Response>((resolve) => {
+      resolveScopeB = resolve;
+    });
+    let updatesCalls = 0;
+    fetchMock.mockImplementation(async (url: string) => {
+      fetchCalls.push(url);
+      if (String(url).includes('/runtimes/updates')) {
+        updatesCalls += 1;
+        if (updatesCalls === 1) return jsonResponse({
+          ok: true,
+          data: {
+            items: {},
+            jobs: [
+              {
+                jobId: 'jobA',
+                runtimeId: 'rt_a',
+                kind: 'codex',
+                status: 'failed',
+                previousVersion: '1.0.0',
+                migratedRuntimeConfigIds: [],
+                queuedAt: '2026-12-16T00:00:00.000Z',
+                strategyLabel: 'npm',
+                displayCommand: 'npm i -g codex',
+                errorMessage: '旧机失败'
+              }
+            ]
+          }
+        });
+        return scopeBPromise;
+      }
+      if (String(url).includes('usage?')) {
+        return jsonResponse({
+          ok: true,
+          data: {
+            totals: { sessions: 0, requests: 0, succeeded: 0, failed: 0, totalTokens: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheHitRate: null, costUsd: 0, cacheSavingsUsd: 0, unpricedRequests: 0 },
+            availableProviders: [], byModel: [], byProvider: [], byRuntimeKind: [], byRole: [], series: []
+          }
+        });
+      }
+      return jsonResponse({ ok: true, data: { items: [], jobs: [] } });
+    });
+    act(() => setActiveMachineScope(null, undefined, false));
+    createdEventSources.length = 0;
+    render(<UpdatesHarness appValue={makeRuntimeApp('scopeA', 'mch_0', false)} />);
+    await flushMicrotasks();
+    expect(container.textContent).toContain('旧机失败');
+    expect(createdEventSources.some((u) => u === '/api/ui-events')).toBe(true);
+
+    act(() => setActiveMachineScope('mch_1', undefined, false));
+    render(<UpdatesHarness appValue={makeRuntimeApp('scopeB', 'mch_1', false)} />);
+    await flushMicrotasks();
+    expect(container.textContent).not.toContain('旧机失败');
+    expect(updatesCalls).toBeGreaterThanOrEqual(2);
+    expect(createdEventSources.some((u) => u === '/api/m/mch_1/ui-events')).toBe(true);
+    await act(async () => {
+      resolveScopeB(jsonResponse({ ok: true, data: { items: {}, jobs: [] } }));
+    });
+    await flushMicrotasks();
+    expect(container.textContent).not.toContain('旧机失败');
+  });
+
+  it('R2-UX static: 800px breakpoint, hamb safe gutter, touch sizes, focus offsets, reduced motion and split short code rules exist', () => {
+    const css = readFileSync(join(FED_ROOT, 'federation.css'), 'utf8');
+    expect(css).not.toMatch(/max-width:\s*820px/);
+    expect(css).toMatch(/\.fedStage:not\(:has\(\.fedOfflineBanner\)\)[\s\S]*margin-left:\s*32px/);
+    expect(css).toMatch(/\.fedRangePopFixedFoot\s*>\s*button\.border[\s\S]*min-height:\s*44px/);
+    expect(css).toMatch(/\.fedDistHead\s+\.icon\s*\{[\s\S]*?min-height:\s*40px/);
+    expect(css).toMatch(/\.fedDistSelectAllMissing\s*\{[\s\S]*?min-height:\s*40px/);
+    expect(css).toMatch(/\.fedDistTargetLabel\s*\{[\s\S]*?min-height:\s*42px/);
+    expect(css).toMatch(/\.fedDistOverwrite\s*\{[\s\S]*?min-height:\s*40px/);
+    expect(css).toMatch(/\.fedConnCompactTypes button\s*\{[\s\S]*?min-height:\s*40px/);
+    expect(css).toMatch(/\.fedDisplayEditBox input\s*\{[\s\S]*?min-height:\s*40px/);
+    expect(css).toMatch(/outline-offset:\s*-2px/);
+    expect(css).toMatch(/outline-offset:\s*-1px/);
+    expect(css).toMatch(/\.fedShortCode\s*\{[\s\S]*?flex:\s*none/);
+    expect(css).toMatch(/\.fedRangeQuick\s*\{[\s\S]*?justify-content:\s*center/);
+    expect(css).toMatch(/@container\s*\(max-width:\s*600px\)/);
+    expect(css).toMatch(/\.fedMachineRow\.editing\s+\.fedMachineMain\s*\{[\s\S]*?flex:\s*1 1 100%/);
+    const lastMedia = css.lastIndexOf('@media (prefers-reduced-motion: reduce)');
+    expect(lastMedia).toBeGreaterThan(0);
+    const rmBlock = css.slice(lastMedia);
+    for (const sel of ['.fedRangeTrigger', '.fedRangeQuick', '.fedMachineGroupHead', '.fedAssetInstanceBtn', '.fedRuntimeBrandRow']) {
+      expect(rmBlock).toContain(sel);
+    }
+    expect(css.trim().endsWith('}')).toBe(true);
+  });
+});
+
+describe('H2 R2 REGRESSION — real <App /> TargetMachinePicker remount end-to-end', () => {
+  async function settle(rounds = 60) {
+    for (let i = 0; i < rounds; i++) {
+      await act(async () => {
+        await Promise.resolve();
+      });
+    }
+  }
+
+  it('R2-CR-01 / QA S2c-06 B & C: switching target after project + or single-machine filter stays on target, clears old seed dir/role and keeps draft', async () => {
+    const prevMatchMedia = window.matchMedia;
+    vi.stubGlobal(
+      'matchMedia',
+      vi.fn(() => ({
+        matches: false,
+        media: '',
+        onchange: null,
+        addListener: vi.fn(),
+        removeListener: vi.fn(),
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+        dispatchEvent: vi.fn()
+      }))
+    );
+    Element.prototype.scrollIntoView = vi.fn();
+    class MockEventSource extends EventTarget {
+      static readonly CONNECTING = 0;
+      static readonly OPEN = 1;
+      static readonly CLOSED = 2;
+      readonly url: string;
+      readyState = 1;
+      onopen: ((ev: Event) => void) | null = null;
+      onerror: ((ev: Event) => void) | null = null;
+      onmessage: ((ev: MessageEvent) => void) | null = null;
+      constructor(url: string) {
+        super();
+        this.url = url;
+      }
+      close() {
+        this.readyState = 2;
+      }
+    }
+    vi.stubGlobal('EventSource', MockEventSource);
+    const baseStatus = makeSampleStatus();
+    const selfMachine = {
+      ...baseStatus.self,
+      machineId: 'mch_0',
+      label: '研发主工作站',
+      hostname: 'main-ws.local',
+      platform: 'linux',
+      isSelf: true,
+      online: true
+    };
+    const fedMachine07 = {
+      ...baseStatus.machines[1],
+      machineId: 'mch_1',
+      label: 'gpu-node-07.internal',
+      hostname: 'gpu-node-07.internal',
+      platform: 'linux',
+      isSelf: false,
+      online: true,
+      hasSnapshot: true,
+      snapshotUpdatedAt: null
+    };
+    const fedMachine08 = {
+      ...baseStatus.machines[1],
+      machineId: 'mch_2',
+      label: 'gpu-node-08.internal',
+      hostname: 'gpu-node-08.internal',
+      platform: 'linux',
+      isSelf: false,
+      online: true,
+      hasSnapshot: true,
+      snapshotUpdatedAt: null
+    };
+    const fedStatus: FederationStatus = {
+      ...baseStatus,
+      self: selfMachine,
+      machines: [selfMachine, fedMachine07, fedMachine08]
+    };
+    const panorama = makePanorama(
+      [
+        makePanoramaMachine('mch_0', {
+          label: '研发主工作站',
+          hostname: 'main-ws.local',
+          isSelf: true,
+          online: true,
+          reachability: 'local',
+          projects: [
+            {
+              projectKey: '/srv/home',
+              directory: '/srv/home',
+              displayName: '主工作站项目',
+              activeDemandCount: 0,
+              needsMeCount: 0,
+              updatedAt: null
+            }
+          ]
+        }),
+        makePanoramaMachine('mch_1', {
+          label: 'gpu-node-07.internal',
+          hostname: 'gpu-node-07.internal',
+          online: true,
+          projects: [
+            {
+              projectKey: '/srv/gpu07/train',
+              directory: '/srv/gpu07/train',
+              displayName: 'gpu-train',
+              activeDemandCount: 0,
+              needsMeCount: 0,
+              updatedAt: null
+            }
+          ],
+          chats: [
+            {
+              chatId: 'chat_gpu07',
+              title: 'GPU 07 待处理对话',
+              roleId: 'role_gpu07',
+              directory: '/srv/gpu07/train',
+              topic: null,
+              subtopic: null,
+              branch: null,
+              repoRoot: '/srv/gpu07/train',
+              isWorktree: false,
+              pinnedAt: null,
+              status: 'active',
+              runState: null,
+              isRunning: false,
+              needsAttention: true,
+              updatedAt: '2026-12-16T05:00:00.000Z'
+            }
+          ]
+        }),
+        makePanoramaMachine('mch_2', {
+          label: 'gpu-node-08.internal',
+          hostname: 'gpu-node-08.internal',
+          online: true
+        })
+      ],
+      { isFederated: true }
+    );
+    const rolesByMachine: Record<string, any[]> = {
+      mch_0: [{ roleId: 'role_home', name: 'home-agent', description: '', instructions: 'x', runtimeConfigId: 'rc1', revision: 1, archived: false, runnable: true, resources: [] }],
+      mch_1: [{ roleId: 'role_gpu07', name: 'beta-99', description: '', instructions: 'x', runtimeConfigId: 'rc1', revision: 1, archived: false, runnable: true, resources: [] }],
+      mch_2: [{ roleId: 'role_gpu08', name: 'gamma-08', description: '', instructions: 'x', runtimeConfigId: 'rc1', revision: 1, archived: false, runnable: true, resources: [] }]
+    };
+    const scopeOf = (url: string): string => {
+      const m = /^\/api\/m\/([^/]+)\//.exec(url);
+      return m ? decodeURIComponent(m[1]) : 'mch_0';
+    };
+    const pathOf = (url: string): string => {
+      const m = /^\/api\/m\/[^/]+(\/.*)$/.exec(url);
+      return m ? m[1] : url.replace(/^\/api/, '');
+    };
+    const calls: string[] = [];
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? 'GET';
+      const path = pathOf(url);
+      const scope = scopeOf(url);
+      calls.push(`${method} ${url}`);
+      if (url === '/api/remote/status') {
+        return jsonResponse({
+          ok: true,
+          data: {
+            authenticated: true,
+            authMode: 'local_loopback',
+            remoteEnabled: false,
+            machineId: 'mch_0',
+            machineLabel: '研发主工作站'
+          }
+        });
+      }
+      if (url === '/api/federation/status') return jsonResponse({ ok: true, data: fedStatus });
+      if (url === '/api/federation/panorama') return jsonResponse({ ok: true, data: panorama });
+      if (path.startsWith('/roles')) return jsonResponse({ ok: true, data: rolesByMachine[scope] ?? [] });
+      if (path.startsWith('/runtime-configs')) {
+        return jsonResponse({
+          ok: true,
+          data: [{ runtimeConfigId: 'rc1', runtimeId: 'rt1', model: { providerId: 'p', modelId: 'm1' } }]
+        });
+      }
+      if (path === '/runtimes') {
+        return jsonResponse({
+          ok: true,
+          data: [
+            {
+              runtimeId: 'rt1',
+              kind: 'codex',
+              brand: { name: 'Codex', icons: {} },
+              version: '1.0.0',
+              executablePath: '/bin/codex',
+              capabilities: { permissionModes: { constraints: {} } }
+            }
+          ],
+          preferences: {}
+        });
+      }
+      if (path === '/local-apps') return jsonResponse({ ok: true, data: { apps: [] } });
+      if (path.startsWith('/chats') && method === 'POST') {
+        return jsonResponse({ ok: true, data: { chatId: 'chat_created', revision: 1 } }, 201);
+      }
+      if (path.startsWith('/chats')) return jsonResponse({ ok: true, data: [] });
+      if (path.startsWith('/task-space/summaries')) return jsonResponse({ ok: true, data: [] });
+      if (path.startsWith('/cli/worktrees/peer-bindings')) return jsonResponse({ ok: true, data: { bindings: {} } });
+      if (path.includes('auth-status')) return jsonResponse({ ok: true, data: { models: [] } });
+      return jsonResponse({ ok: true, data: [] });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    history.replaceState({}, '', '/chats');
+    sessionStorage.clear();
+    localStorage.clear();
+    render(<App />);
+    await settle();
+    expect(document.body.textContent).not.toContain('正在连接本地工作台');
+    expect(container.querySelector('.fedChatTree')).not.toBeNull();
+
+    // Scenario B: enter via gpu-train project + (seed.machineId=mch_1 + seed.directory=/srv/gpu07/train).
+    const projectAddBtn = [
+      ...container.querySelectorAll<HTMLButtonElement>('button')
+    ].find((b) => b.getAttribute('aria-label') === '在 gpu-train 新建对话') as HTMLButtonElement;
+    expect(projectAddBtn).not.toBeUndefined();
+    click(projectAddBtn);
+    await settle();
+    expect(location.pathname).toBe('/chats/new');
+    let pickerBtn = container.querySelector('.fedTargetPickerBtn') as HTMLButtonElement;
+    expect(pickerBtn).not.toBeNull();
+    expect(pickerBtn.textContent).toContain('在 gpu-node-07.internal');
+    expect(container.querySelector('.roleName')?.textContent).toContain('beta-99');
+    expect(container.textContent).toContain('train');
+    const textarea = container.querySelector('textarea') as HTMLTextAreaElement;
+    setInputValue(textarea, 'beta-99 草稿保留');
+    await settle();
+    expect(sessionStorage.getItem('draftnew')).toBe('beta-99 草稿保留');
+
+    click(pickerBtn);
+    const optionsB = [...document.querySelectorAll('.fedTargetPop .fedTargetOption')] as HTMLButtonElement[];
+    const option08 = optionsB.find((b) => b.textContent?.includes('gpu-node-08.internal')) as HTMLButtonElement;
+    expect(option08).not.toBeUndefined();
+    click(option08);
+    await settle();
+    expect(location.pathname).toBe('/chats/new');
+    pickerBtn = container.querySelector('.fedTargetPickerBtn') as HTMLButtonElement;
+    expect(pickerBtn.textContent).toContain('在 gpu-node-08.internal');
+    expect((container.querySelector('textarea') as HTMLTextAreaElement).value).toBe('beta-99 草稿保留');
+    expect(sessionStorage.getItem('draftnew')).toBe('beta-99 草稿保留');
+    expect(container.querySelector('.roleName')?.textContent).toContain('gamma-08');
+    expect(container.querySelector('.welcome')?.textContent).toContain('选择工作目录');
+    expect(container.querySelector('.welcome')?.textContent).not.toContain('train');
+    expect(calls.some((c) => c.startsWith('GET /api/m/mch_2/roles'))).toBe(true);
+
+    // Scenario C: single-machine range filter -> global + -> switch target to gpu07, filter preserved, no bounce.
+    render(null);
+    await settle(10);
+    calls.length = 0;
+    history.replaceState({}, '', '/chats');
+    sessionStorage.clear();
+    localStorage.clear();
+    render(<App />);
+    await settle();
+    // Select only mch_0 in range filter.
+    click(container.querySelector('.fedRangeTrigger'));
+    click(document.querySelector('.fedRangeAllBtn'));
+    click(document.querySelector('.fedRangeOptionRow[data-machine-id="mch_0"] .fedRangeOption'));
+    click([...document.querySelectorAll('.fedRangePop button')].find((b) => b.textContent?.includes('应用')));
+    await settle();
+    const triggerAfterFilter = container.querySelector('.fedRangeTrigger')?.textContent || '';
+    expect(triggerAfterFilter).not.toContain('全部 (3)');
+    const globalNewBtn = [...container.querySelectorAll<HTMLButtonElement>('button')].find(
+      (b) => b.getAttribute('aria-label') === '新建对话'
+    ) as HTMLButtonElement;
+    expect(globalNewBtn).not.toBeUndefined();
+    click(globalNewBtn);
+    await settle();
+    expect(location.pathname).toBe('/chats/new');
+    pickerBtn = container.querySelector('.fedTargetPickerBtn') as HTMLButtonElement;
+    expect(pickerBtn.textContent).toContain('在 研发主工作站');
+    const textareaC = container.querySelector('textarea') as HTMLTextAreaElement;
+    setInputValue(textareaC, '本地草稿保留');
+    await settle();
+    click(pickerBtn);
+    const optionsC = [...document.querySelectorAll('.fedTargetPop .fedTargetOption')] as HTMLButtonElement[];
+    const option07 = optionsC.find((b) => b.textContent?.includes('gpu-node-07.internal')) as HTMLButtonElement;
+    expect(option07).not.toBeUndefined();
+    click(option07);
+    await settle();
+    expect(location.pathname).toBe('/chats/new');
+    pickerBtn = container.querySelector('.fedTargetPickerBtn') as HTMLButtonElement;
+    expect(pickerBtn.textContent).toContain('在 gpu-node-07.internal');
+    expect(pickerBtn.textContent).not.toContain('研发主工作站');
+    expect((container.querySelector('textarea') as HTMLTextAreaElement).value).toBe('本地草稿保留');
+    // Range filter state persists independently from the active editing scope.
+    const triggerAfterSwitch = container.querySelector('.fedRangeTrigger')?.textContent || '';
+    expect(triggerAfterSwitch).not.toContain('全部 (3)');
+    expect(triggerAfterSwitch).toBe(triggerAfterFilter);
+    expect(container.querySelector('.roleName')?.textContent).toContain('beta-99');
+    expect(calls.some((c) => c.startsWith('GET /api/m/mch_1/roles'))).toBe(true);
+    if (prevMatchMedia) {
+      Object.defineProperty(window, 'matchMedia', { configurable: true, writable: true, value: prevMatchMedia });
+    }
   });
 });

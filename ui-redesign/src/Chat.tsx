@@ -638,7 +638,13 @@ function Side(){
   const reviewIds=new Set(settledReviews.map(c=>c.chatId))
   return <>{rows(xs.filter(c=>!reviewIds.has(c.chatId)))}<ReviewCollapse rows={settledReviews} render={rows}/></>
  }
- const all=chats.filter(c=>(c.status==='archived')===arch)
+ const quickChatFilter=Boolean(fed?.rangeFilters?.chats?.quickActive)
+ const baseAll=chats.filter(c=>(c.status==='archived')===arch)
+ const all=outOfRange
+  ?[]
+  :federated&&quickChatFilter
+   ?baseAll.filter(c=>Boolean(c.queuePaused||c.needsAttention||c.unread))
+   :baseAll
  const pins=arch?[]:all.filter(c=>c.pinnedAt),rest=all.filter(c=>!c.pinnedAt)
  const group=(cs,fn,render)=>[...new Set<string>(cs.map(fn))].map(k=>render(k,cs.filter(c=>fn(c)===k)))
  function create(cs){const first=cs[0],tag={main:first.topic,sub:first.subtopic,branch:topics(app,first).branch};fresh(first.roleId,first.directory,{tag})}

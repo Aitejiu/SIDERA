@@ -31,6 +31,7 @@ import {
   type RelayConfirmationDetail,
   type TransferOutcome
 } from './FederationContext';
+import { MachineShortBadge } from './PanoramaWidgets';
 
 function machineStatusInfo(machine: FederationMachine): { readonly text: string; readonly tone: 'ok' | 'warn' | 'muted' } {
   if (machine.online) return { text: '在线', tone: 'ok' };
@@ -649,11 +650,27 @@ export function MachineFederationModal({
     }
   };
 
-  const resetDisplay = async (machine: FederationMachine) => {
+  const clearLocalDisplay = async (machine: FederationMachine) => {
     if (!fed) return;
     setError('');
     try {
       await fed.clearMachineDisplayPref(machine.machineId);
+      setLocalOnlyIds((prev) => {
+        const next = { ...prev };
+        delete next[machine.machineId];
+        return next;
+      });
+      setEditingDisplayId('');
+    } catch (err: any) {
+      setError(err?.message || '清除本地显示覆盖失败');
+    }
+  };
+
+  const resetServerDisplay = async (machine: FederationMachine) => {
+    if (!fed) return;
+    setError('');
+    try {
+      await fed.resetMachineDisplayName(machine.machineId);
       setLocalOnlyIds((prev) => {
         const next = { ...prev };
         delete next[machine.machineId];
@@ -880,17 +897,21 @@ export function MachineFederationModal({
                         const info = fed.displayMap?.get(m.machineId);
                         const showLabel = info?.fullLabel || m.label;
                         const localOnly = Boolean(info?.isLocalOverride || localOnlyIds[m.machineId]);
+                        const serverCustom = Boolean(info && m.hostname && (info.rawLabel !== m.hostname || info.alias));
                         const aliasValue = displayAlias.trim();
                         const previewLabel =
                           abbreviateMachineLabel(aliasValue || displayLabel.trim(), 8, Boolean(aliasValue)) || '—';
+                        const editing = editingDisplayId === m.machineId;
                         return (
-                          <li key={m.machineId} className={`fedMachineRow ${isSelected ? 'active' : ''}`}>
+                          <li key={m.machineId} className={`fedMachineRow ${isSelected ? 'active' : ''}${editing ? ' editing' : ''}`}>
                             <div className="fedMachineMain grow">
-                              {editingDisplayId === m.machineId ? (
+                              {editing ? (
                                 <div className="fedDisplayEditBox" role="group" aria-label={`编辑机器显示名称：${showLabel}`}>
                                   <div className="line wrap">
                                     <b className="grow">编辑显示名称</b>
-                                    <span className="fedMachineShortBadge" title="窄标签预览">{previewLabel}</span>
+                                    <span className="fedMachineShortBadge" title="窄标签预览">
+                                      <span className="fedShortText">{previewLabel}</span>
+                                    </span>
                                   </div>
                                   <Field
                                     label="显示名称"
@@ -918,8 +939,13 @@ export function MachineFederationModal({
                                       取消
                                     </button>
                                     {localOnly && (
-                                      <button type="button" className="border" onClick={() => void resetDisplay(m)}>
-                                        恢复默认
+                                      <button type="button" className="border" onClick={() => void clearLocalDisplay(m)}>
+                                        清除本地覆盖
+                                      </button>
+                                    )}
+                                    {serverCustom && (
+                                      <button type="button" className="border" onClick={() => void resetServerDisplay(m)}>
+                                        恢复默认名称
                                       </button>
                                     )}
                                   </div>
@@ -928,12 +954,7 @@ export function MachineFederationModal({
                               ) : (
                                 <div className="line wrap">
                                   <b>{showLabel}</b>
-                                  {info?.shortLabel && (
-                                    <span className="fedMachineShortBadge" title={showLabel}>{info.shortLabel}</span>
-                                  )}
-                                  {info?.hasCollision && (
-                                    <span className="fedBadge muted fedTabular">{info.collisionCode}</span>
-                                  )}
+                                  {info && <MachineShortBadge info={info} />}
                                   {m.isSelf && <span className="fedBadge muted">本机</span>}
                                   <span className="fedBadge muted">{platformLabel(m.platform)}</span>
                                   <span className={`fedBadge ${status.tone}`}>{status.text}</span>
@@ -973,13 +994,15 @@ export function MachineFederationModal({
                               )}
                             </div>
                             <div className="fedMachineActions line wrap">
-                              <button
-                                type="button"
-                                className="border fedMachineEditBtn"
-                                onClick={() => startEditDisplay(m)}
-                              >
-                                编辑名称
-                              </button>
+                              {!editing && (
+                                <button
+                                  type="button"
+                                  className="border fedMachineEditBtn"
+                                  onClick={() => startEditDisplay(m)}
+                                >
+                                  编辑名称
+                                </button>
+                              )}
                               <button
                                 type="button"
                                 className={isSelected ? 'border' : 'primary'}
