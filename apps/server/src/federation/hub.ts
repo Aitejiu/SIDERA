@@ -30,8 +30,11 @@ import {
   FEDERATION_UPGRADE_PROTOCOL,
   FederationFrameDecoder,
   computeRoleDefinitionFingerprint,
+  encodeFederationFrame,
   normalizeRoleNameForAsset,
   normalizeSkillSlugForAsset,
+  sanitizeFederationAlias,
+  sanitizeFederationLabel,
   writeFederationFrame,
   type AssetApplyOutcome,
   type AssetApplyRequest,
@@ -75,6 +78,7 @@ import {
   FederationUplink,
   applyDistributedAsset,
   collectMachineSnapshot,
+  ensureFederationHopToken,
   exportDistributableAsset,
   exportPortableCatalogBundle,
   finishWriteStream,
@@ -245,14 +249,6 @@ function currentMonthKey(now: Date): string {
   return `${year}-${month}`;
 }
 
-function sanitizeLabel(raw: string): string {
-  return raw
-    .replace(/[\u0000-\u001f\u007f]+/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim()
-    .slice(0, 80);
-}
-
 function sanitizeTunnelHeaders(
   headers: IncomingMessage['headers']
 ): Record<string, string | string[]> {
@@ -312,10 +308,7 @@ function skillSlugOfPanoramaResource(resource: ResourceSummary): string {
 }
 
 function isPanoramaSkillResource(resource: ResourceSummary): boolean {
-  return (
-    resource.kind === 'skill' ||
-    (resource.package !== undefined && resource.package.format === 'sidera-skill-v1')
-  );
+  return resource.kind === 'skill';
 }
 
 function collectEphemeralRoleIds(snapshot: FederationMachineSnapshot | null): Set<string> {
@@ -570,15 +563,11 @@ function projectMachineData(input: {
         : null;
     const configuration = resource.configuration ?? {};
     const sourceKind =
-      typeof configuration.sourceKind === 'string'
-        ? configuration.sourceKind
-        : configuration.importedFromHost === true
-          ? 'host'
-          : configuration.importedFromFederation === true
-            ? 'federation'
-            : typeof configuration.source === 'string'
-              ? configuration.source
-              : null;
+      configuration.importedFromHost === true
+        ? 'host'
+        : configuration.importedFromFederation === true
+          ? 'federation'
+          : null;
     const archived = resource.archived === true;
     const enabled = !archived && configuration.enabled !== false;
     const distributable =
@@ -632,7 +621,7 @@ function projectMachineData(input: {
     mcpIssueCount,
     credentialCount: null,
     memoryCount: hasSnapshot ? memoryConnections.length : null,
-    hasFullVisibility: hasSnapshot
+    hasFullVisibility: false
   };
 
   const machine: PanoramaMachine = {
@@ -654,7 +643,7 @@ function projectMachineData(input: {
       chatCount: chats.length,
       runtimeUpdateCount: null,
       runtimeIssueCount: runtimesSummary.issueCount,
-      connectionIssueCount: mcpIssueCount
+      connectionIssueCount: hasSnapshot ? mcpIssueCount : null
     },
     projects,
     chats,
@@ -709,10 +698,12 @@ function aggregatePanoramaAssets(
       sorted.find((item) => item.instance.machineId === selfMachineId && !item.instance.archived) ??
       sorted.find((item) => !item.instance.archived) ??
       sorted[0]!;
-    const fingerprints = new Set(sorted.map((item) => item.instance.definitionFingerprint));
+    const active = sorted.filter((item) => !item.instance.archived);
+    const pool = active.length > 0 ? active : sorted;
+    const fingerprints = new Set(pool.map((item) => item.instance.definitionFingerprint));
     const installedMachines = new Set(
-      sorted
-        .filter((item) => !item.instance.archived && machineIdSet.has(item.instance.machineId))
+      active
+        .filter((item) => machineIdSet.has(item.instance.machineId))
         .map((item) => item.instance.machineId)
     );
     roleAssets.push({
@@ -720,7 +711,7 @@ function aggregatePanoramaAssets(
       name: representative.assetName,
       description: representative.assetDescription,
       avatar: representative.assetAvatar,
-      ephemeral: sorted.some((item) => item.ephemeral),
+      ephemeral: pool.some((item) => item.ephemeral),
       installedCount: installedMachines.size,
       applicableCount,
       unknownMachineIds,
@@ -747,10 +738,12 @@ function aggregatePanoramaAssets(
       sorted.find((item) => item.instance.machineId === selfMachineId && !item.instance.archived) ??
       sorted.find((item) => !item.instance.archived) ??
       sorted[0]!;
-    const hashes = new Set(sorted.map((item) => item.instance.packageHash));
+    const active = sorted.filter((item) => !item.instance.archived);
+    const pool = active.length > 0 ? active : sorted;
+    const hashes = new Set(pool.map((item) => item.instance.packageHash));
     const installedMachines = new Set(
-      sorted
-        .filter((item) => !item.instance.archived && machineIdSet.has(item.instance.machineId))
+      active
+        .filter((item) => machineIdSet.has(item.instance.machineId))
         .map((item) => item.instance.machineId)
     );
     skillAssets.push({
@@ -958,10 +951,6 @@ function shrinkPanoramaForSync(panorama: FederationPanorama): FederationPanorama
   return current;
 }
 
-function rebuiltIsFederated(cache: FederationPanorama, uplinkConfigured: boolean): boolean {
-  return cache.machines.length > 1 || uplinkConfigured;
-}
-
 function outcomeToTargetResult(
   machineId: string,
   outcome: AssetApplyOutcome
@@ -1004,15 +993,18 @@ export class FederationCoordinator {
   readonly #p2pKeys: EphemeralP2PSigningKeyPair;
   readonly #allowLoopbackPeers: boolean;
   readonly #now: () => Date;
+  readonly #internalHopToken: string;
   readonly #sessions = new Map<string, ActiveTunnelSession>();
   readonly #outboxFlushing = new Set<string>();
   readonly #consumedTicketIds = new Map<string, number>();
   readonly #inFlightTicketIds = new Set<string>();
   readonly #onSignal?: (frame: Extract<FederationFrame, { type: 'signal' }>) => void;
+  #unsubscribeUiEvents: (() => void) | undefined;
   #panoramaCache: FederationPanorama | null = null;
   #panoramaBroadcastTimer: ReturnType<typeof setTimeout> | undefined;
   #lastPanoramaBroadcastMs = 0;
   #panoramaBroadcastRunning = false;
+  #panoramaBroadcastDirty = false;
   #closing = false;
 
   constructor(options: FederationCoordinatorOptions) {
@@ -1020,6 +1012,7 @@ export class FederationCoordinator {
     this.#localDeps = options.localDeps;
     this.#allowLoopbackPeers = options.allowLoopbackPeers === true;
     this.#now = options.localDeps.now ?? (() => new Date());
+    this.#internalHopToken = ensureFederationHopToken(this.#localDeps);
     this.#p2pKeys = createEphemeralP2PKeyPair();
     this.#onSignal = options.onSignal;
     this.#uplink = new FederationUplink(options.localDeps, {
@@ -1037,6 +1030,26 @@ export class FederationCoordinator {
         return this.#store.getMachineIdentityOverlay(selfId)?.alias ?? null;
       }
     });
+    this.#unsubscribeUiEvents = options.localDeps.uiEvents.subscribe((event) => {
+      if (
+        event.type === 'chats.changed' ||
+        event.type === 'catalog.changed' ||
+        event.type === 'task_space.updated' ||
+        event.type === 'runtimes.updates_changed'
+      ) {
+        this.#schedulePanoramaBroadcast();
+      }
+    });
+  }
+
+  getInternalHopToken(): string {
+    return this.#internalHopToken;
+  }
+
+  notifyLocalStateMutated(): void {
+    if (this.#closing) return;
+    this.#uplink.notifyLocalStateMutated();
+    this.#schedulePanoramaBroadcast();
   }
 
   #selfMachineId(): string {
@@ -1050,6 +1063,10 @@ export class FederationCoordinator {
   }
 
   #handleSpokePanoramaSync(panorama: FederationPanorama): void {
+    const hubMachineId = this.#uplink.getStatus().hubMachineId;
+    if (hubMachineId === null || panorama.selfMachineId !== hubMachineId) {
+      return;
+    }
     this.#panoramaCache = panorama;
     const hubSelf = panorama.machines.find(
       (machine) => machine.machineId === panorama.selfMachineId
@@ -1062,41 +1079,38 @@ export class FederationCoordinator {
   #handleSpokeIdentityUpdate(
     frame: Extract<FederationFrame, { type: 'identity_update' }>
   ): void {
+    if (typeof frame.machineId !== 'string') return;
     const selfId = this.#selfMachineId();
+    const hubMachineId = this.#uplink.getStatus().hubMachineId;
     const nowIso = this.#now().toISOString();
+    const cleanLabel =
+      typeof frame.label === 'string' ? sanitizeFederationLabel(frame.label) : null;
+    let cleanAlias: string | null | undefined;
+    if (frame.alias === null) {
+      cleanAlias = null;
+    } else if (typeof frame.alias === 'string') {
+      cleanAlias = sanitizeFederationAlias(frame.alias);
+    } else {
+      cleanAlias = undefined;
+    }
     if (frame.machineId === selfId) {
-      if (frame.label !== undefined) {
-        const clean = sanitizeLabel(frame.label);
-        if (clean !== '') {
-          this.#localDeps.remoteAccess.updateSettings({ machineLabel: clean.slice(0, 64) });
-        }
+      if (cleanLabel !== null) {
+        this.#localDeps.remoteAccess.updateSettings({ machineLabel: cleanLabel });
       }
-      if (frame.alias !== undefined) {
+      if (cleanAlias !== undefined) {
         this.#store.upsertMachineIdentityOverlay({
           machineId: selfId,
-          alias: frame.alias,
+          alias: cleanAlias,
           updatedAt: nowIso
         });
       }
-    } else if (frame.machineId === this.#uplink.getStatus().hubMachineId) {
-      if (frame.label !== undefined) {
-        this.#uplink.updateHubIdentity(frame.label);
-      }
+    } else if (frame.machineId === hubMachineId && cleanLabel !== null) {
+      this.#uplink.updateHubIdentity(cleanLabel);
     }
-    if (this.#panoramaCache !== null) {
-      const targetId = frame.machineId;
-      this.#panoramaCache = {
-        ...this.#panoramaCache,
-        machines: this.#panoramaCache.machines.map((machine) => {
-          if (machine.machineId !== targetId) return machine;
-          return {
-            ...machine,
-            ...(frame.label === undefined ? {} : { label: frame.label }),
-            ...(frame.alias === undefined ? {} : { alias: frame.alias })
-          };
-        })
-      };
-    }
+    this.#updateCachedPanoramaMachineIdentity(frame.machineId, {
+      ...(cleanLabel === null ? {} : { label: cleanLabel }),
+      ...(cleanAlias === undefined ? {} : { alias: cleanAlias })
+    });
   }
 
   #cachedPanoramaMachine(
@@ -1222,7 +1236,9 @@ export class FederationCoordinator {
 
     const decoder = new FederationFrameDecoder(
       (frame, payload) => {
-        void this.#onHubFrame(session, frame, payload);
+        void this.#onHubFrame(session, frame, payload).catch(() => {
+          this.#closeSession(session, 'Federation frame handling error.');
+        });
       },
       () => {
         this.#closeSession(session, 'Federation frame decode error.');
@@ -1243,13 +1259,8 @@ export class FederationCoordinator {
     if (head.byteLength > 0) {
       decoder.push(head);
     }
-    const sessionClosed = (): void => {
-      if (this.#sessions.get(machine.machineId) !== session) return;
-      this.#schedulePanoramaBroadcast();
-    };
-    // Schedule a fleet panorama broadcast when this machine connects/disconnects.
+    // Schedule a fleet panorama broadcast when this machine connects.
     this.#schedulePanoramaBroadcast();
-    socket.once('close', sessionClosed);
   }
 
   #closeSession(session: ActiveTunnelSession, reason: string): void {
@@ -1291,31 +1302,34 @@ export class FederationCoordinator {
 
     switch (frame.type) {
       case 'hello': {
-        if (frame.machineId !== session.machineId) {
+        if (typeof frame.machineId !== 'string' || frame.machineId !== session.machineId) {
           this.#closeSession(session, 'Machine ID mismatch in hello frame.');
           return;
         }
-        const safeEndpoints = sanitizePeerEndpointCandidates(frame.endpoints, {
-          allowLoopbackPeers: this.#allowLoopbackPeers
-        });
-        const cleanLabel = sanitizeLabel(frame.label);
+        const safeEndpoints = Array.isArray(frame.endpoints)
+          ? sanitizePeerEndpointCandidates(frame.endpoints, {
+              allowLoopbackPeers: this.#allowLoopbackPeers
+            })
+          : [];
+        const cleanLabel = sanitizeFederationLabel(frame.label);
+        const existingOverlay = this.#store.getMachineIdentityOverlay(session.machineId);
+        const effectiveLabel = existingOverlay?.customLabel ?? cleanLabel;
+        const hostname = typeof frame.hostname === 'string' ? frame.hostname.slice(0, 255) : undefined;
+        const platform = typeof frame.platform === 'string' ? frame.platform.slice(0, 64) : undefined;
         this.#store.updateMachinePresence({
           machineId: session.machineId,
-          ...(cleanLabel !== '' ? { label: cleanLabel } : {}),
-          hostname: frame.hostname.slice(0, 255),
-          platform: frame.platform.slice(0, 64),
+          ...(effectiveLabel !== null ? { label: effectiveLabel } : {}),
+          ...(hostname === undefined ? {} : { hostname }),
+          ...(platform === undefined ? {} : { platform }),
           endpoints: safeEndpoints,
           lastSeenAt: now.toISOString()
         });
-        if (frame.alias !== undefined) {
-          const existingOverlay = this.#store.getMachineIdentityOverlay(session.machineId);
-          if (existingOverlay === null) {
-            this.#store.upsertMachineIdentityOverlay({
-              machineId: session.machineId,
-              alias: frame.alias,
-              updatedAt: now.toISOString()
-            });
-          }
+        if (existingOverlay === null && (frame.alias === null || typeof frame.alias === 'string')) {
+          this.#store.upsertMachineIdentityOverlay({
+            machineId: session.machineId,
+            alias: frame.alias === null ? null : sanitizeFederationAlias(frame.alias),
+            updatedAt: now.toISOString()
+          });
         }
         const selfSettings = this.#localDeps.remoteAccess.getSettings();
         writeFederationFrame(session.socket, {
@@ -1323,38 +1337,55 @@ export class FederationCoordinator {
           protocolVersion: FEDERATION_PROTOCOL_VERSION,
           hubMachineId: selfSettings.machineId,
           hubMachineLabel: selfSettings.machineLabel,
-          p2pVerifyPublicKey: this.#p2pKeys.publicKeySpkiBase64Url,
-          hubMachineAlias:
-            this.#store.getMachineIdentityOverlay(selfSettings.machineId)?.alias ?? null
+          p2pVerifyPublicKey: this.#p2pKeys.publicKeySpkiBase64Url
         });
+        if (existingOverlay !== null) {
+          writeFederationFrame(session.socket, {
+            type: 'identity_update',
+            machineId: session.machineId,
+            ...(existingOverlay.customLabel === null
+              ? {}
+              : { label: existingOverlay.customLabel }),
+            alias: existingOverlay.alias
+          });
+        }
         void this.flushOutboxForMachine(session.machineId);
         this.#schedulePanoramaBroadcast();
         break;
       }
       case 'identity_update': {
-        if (frame.machineId !== session.machineId) break;
+        if (typeof frame.machineId !== 'string' || frame.machineId !== session.machineId) break;
         const nowIso = now.toISOString();
-        if (frame.label !== undefined) {
-          const cleanLabel = sanitizeLabel(frame.label).slice(0, 64);
-          if (cleanLabel !== '') {
-            this.#store.updateMachinePresence({
-              machineId: session.machineId,
-              label: cleanLabel,
-              lastSeenAt: nowIso
-            });
-          }
+        const cleanLabel =
+          typeof frame.label === 'string' ? sanitizeFederationLabel(frame.label) : null;
+        let cleanAlias: string | null | undefined;
+        if (frame.alias === null) {
+          cleanAlias = null;
+        } else if (typeof frame.alias === 'string') {
+          cleanAlias = sanitizeFederationAlias(frame.alias);
+        } else {
+          cleanAlias = undefined;
         }
-        if (frame.alias !== undefined) {
-          this.#store.upsertMachineIdentityOverlay({
+        if (cleanLabel === null && cleanAlias === undefined) break;
+        const existingRecord = this.#store.getMachine(session.machineId);
+        if (cleanLabel !== null) {
+          this.#store.updateMachinePresence({
             machineId: session.machineId,
-            alias: frame.alias,
-            updatedAt: nowIso
+            label: cleanLabel,
+            lastSeenAt: existingRecord?.lastSeenAt ?? nowIso
           });
         }
+        this.#store.upsertMachineIdentityOverlay({
+          machineId: session.machineId,
+          ...(cleanLabel === null ? {} : { customLabel: cleanLabel }),
+          ...(cleanAlias === undefined ? {} : { alias: cleanAlias }),
+          updatedAt: nowIso
+        });
         this.#schedulePanoramaBroadcast();
         break;
       }
       case 'endpoints_update': {
+        if (!Array.isArray(frame.endpoints)) break;
         const safeEndpoints = sanitizePeerEndpointCandidates(frame.endpoints, {
           allowLoopbackPeers: this.#allowLoopbackPeers
         });
@@ -1370,6 +1401,7 @@ export class FederationCoordinator {
         break;
       }
       case 'snapshot_push': {
+        if (asRecord(frame.snapshot) === null) break;
         const rawJson = JSON.stringify(frame.snapshot);
         const byteSize = Buffer.byteLength(rawJson, 'utf8');
         if (byteSize <= 2 * 1024 * 1024) {
@@ -1384,7 +1416,10 @@ export class FederationCoordinator {
         break;
       }
       case 'http_req': {
-        void this.#handleSpokeHttpReq(session, frame, payload);
+        if (typeof frame.streamId !== 'string') break;
+        void this.#handleSpokeHttpReq(session, frame, payload).catch(() => {
+          this.#closeSession(session, 'Federation frame handling error.');
+        });
         break;
       }
       case 'http_req_chunk': {
@@ -1402,9 +1437,11 @@ export class FederationCoordinator {
         const incoming = session.incomingRequests.get(frame.streamId);
         if (incoming !== undefined) {
           if (incoming.forwardEnd !== undefined) {
-            incoming.forwardEnd(frame.error);
+            incoming.forwardEnd(
+              typeof frame.error === 'string' ? frame.error : undefined
+            );
           } else if (incoming.bodyStream !== undefined) {
-            if (frame.error !== undefined) {
+            if (typeof frame.error === 'string') {
               incoming.bodyStream.destroy(new Error(frame.error));
             } else {
               incoming.bodyStream.end();
@@ -1495,14 +1532,30 @@ export class FederationCoordinator {
       }, timeoutMs);
       timer.unref?.();
       session.pendingRpcs.set(rpcId, { resolve, reject, timer });
-      const ok = writeFederationFrame(session.socket, buildFrame(rpcId));
-      if (!ok) {
+      let encoded: Buffer;
+      try {
+        encoded = encodeFederationFrame(buildFrame(rpcId));
+      } catch {
+        clearTimeout(timer);
+        session.pendingRpcs.delete(rpcId);
+        reject(
+          new FederationError(
+            413,
+            'asset_too_large',
+            'Federated RPC frame exceeds the frame size limit.'
+          )
+        );
+        return;
+      }
+      if (session.socket.destroyed || !session.socket.writable) {
         clearTimeout(timer);
         session.pendingRpcs.delete(rpcId);
         reject(
           new FederationError(503, 'machine_offline_readonly', MACHINE_OFFLINE_READONLY_MESSAGE)
         );
+        return;
       }
+      session.socket.write(encoded);
     });
   }
 
@@ -1653,7 +1706,8 @@ export class FederationCoordinator {
     const pruneExpiredBefore = new Date(now.getTime() - ENROLLMENT_PRUNE_AGE_MS).toISOString();
     const enrollmentId = `enr_${randomBytes(12).toString('hex')}`;
     const enrollmentToken = randomBytes(32).toString('base64url');
-    const cleanHint = input.labelHint !== undefined ? sanitizeLabel(input.labelHint) : '';
+    const cleanHint =
+      input.labelHint !== undefined ? sanitizeFederationLabel(input.labelHint) ?? '' : '';
 
     this.#store.createEnrollment({
       enrollmentId,
@@ -1699,7 +1753,8 @@ export class FederationCoordinator {
     const safeEndpoints = sanitizePeerEndpointCandidates(input.endpoints ?? [], {
       allowLoopbackPeers: this.#allowLoopbackPeers
     });
-    const cleanLabel = input.label !== undefined ? sanitizeLabel(input.label) : '';
+    const cleanLabel =
+      input.label !== undefined ? sanitizeFederationLabel(input.label) ?? '' : '';
     const hostname = (input.hostname ?? machineId).slice(0, 255);
     const platform = (input.platform ?? 'unknown').slice(0, 64);
 
@@ -1720,6 +1775,7 @@ export class FederationCoordinator {
         '机器接入码无效、已使用或已过期，请在枢纽重新生成。'
       );
     }
+    this.#schedulePanoramaBroadcast();
 
     return {
       machineId: record.machineId,
@@ -1735,11 +1791,16 @@ export class FederationCoordinator {
     readonly enrollmentToken: string;
     readonly machineLabel?: string;
   }): Promise<FederationStatusDto> {
+    const previousHubMachineId = this.#uplink.getStatus().hubMachineId;
     await this.#uplink.enrollAndConnect(input);
+    if (this.#uplink.getStatus().hubMachineId !== previousHubMachineId) {
+      this.#panoramaCache = null;
+    }
     return this.getStatus();
   }
 
   disconnectUplink(): FederationStatusDto {
+    this.#panoramaCache = null;
     this.#uplink.disconnect();
     return this.getStatus();
   }
@@ -1782,7 +1843,7 @@ export class FederationCoordinator {
           cache,
           selfMachineId: selfId,
           generatedAt,
-          isFederated: rebuiltIsFederated(cache, uplinkStatus.configured),
+          isFederated: true,
           connected: uplinkStatus.connected,
           selfProjection
         });
@@ -1825,7 +1886,7 @@ export class FederationCoordinator {
           lastSeenAt: machine.lastSeenAt,
           queuedOutboxCount: outboxCounts.get(machine.machineId) ?? 0,
           snapshot: snapshotRecord?.snapshot ?? null,
-          isSnapshot: true
+          isSnapshot: !online
         })
       );
     }
@@ -1837,9 +1898,17 @@ export class FederationCoordinator {
     });
   }
 
+  #isKnownRemoteMachine(machineId: string): boolean {
+    if (!this.#isActiveSpoke()) return false;
+    const uplinkStatus = this.#uplink.getStatus();
+    if (machineId === uplinkStatus.hubMachineId) return true;
+    return this.#cachedPanoramaMachine(machineId) !== undefined;
+  }
+
   async updateMachineIdentity(
     machineId: string,
-    patch: { readonly label?: string; readonly alias?: string | null }
+    patch: { readonly label?: string; readonly alias?: string | null },
+    options: { readonly allowUpstreamForward?: boolean } = {}
   ): Promise<FederationMachine> {
     const selfId = this.#selfMachineId();
     const nowIso = this.#now().toISOString();
@@ -1870,13 +1939,14 @@ export class FederationCoordinator {
         this.#store.updateMachinePresence({
           machineId,
           label: patch.label,
-          lastSeenAt: nowIso
+          lastSeenAt: record.lastSeenAt
         });
       }
-      if (patch.alias !== undefined) {
+      if (patch.label !== undefined || patch.alias !== undefined) {
         this.#store.upsertMachineIdentityOverlay({
           machineId,
-          alias: patch.alias,
+          ...(patch.label === undefined ? {} : { customLabel: patch.label }),
+          ...(patch.alias === undefined ? {} : { alias: patch.alias }),
           updatedAt: nowIso
         });
       }
@@ -1895,53 +1965,44 @@ export class FederationCoordinator {
       throw new FederationError(404, 'machine_not_found', `Machine '${machineId}' was not found.`);
     }
 
-    if (this.#isActiveSpoke()) {
+    if (this.#isActiveSpoke() && this.#isKnownRemoteMachine(machineId)) {
       const uplinkStatus = this.#uplink.getStatus();
-      const isHubOrSibling =
-        machineId === uplinkStatus.hubMachineId ||
-        this.#cachedPanoramaMachine(machineId) !== undefined;
-      if (isHubOrSibling) {
-        if (!uplinkStatus.connected) {
-          throw new FederationError(503, 'machine_offline_readonly', MACHINE_OFFLINE_READONLY_MESSAGE);
-        }
-        const response = await this.#requestHubJson(
-          'PATCH',
-          `/api/federation/machines/${encodeURIComponent(machineId)}`,
-          {
-            ...(patch.label === undefined ? {} : { label: patch.label }),
-            ...(patch.alias === undefined ? {} : { alias: patch.alias })
-          }
+      if (options.allowUpstreamForward === false) {
+        throw new FederationError(
+          400,
+          'federation_hop_limit_exceeded',
+          'Federated single-hop limit exceeded; upstream re-forwarding is forbidden.'
         );
-        this.#parseFederationJsonResponse(response, 'machine_update_failed');
-        this.#updateCachedPanoramaMachineIdentity(machineId, {
+      }
+      if (!uplinkStatus.connected) {
+        throw new FederationError(503, 'machine_offline_readonly', MACHINE_OFFLINE_READONLY_MESSAGE);
+      }
+      const response = await this.#requestHubJson(
+        'PATCH',
+        `/api/federation/machines/${encodeURIComponent(machineId)}`,
+        {
           ...(patch.label === undefined ? {} : { label: patch.label }),
           ...(patch.alias === undefined ? {} : { alias: patch.alias })
-        });
-        if (machineId === uplinkStatus.hubMachineId && patch.label !== undefined) {
-          this.#uplink.updateHubIdentity(patch.label);
-        }
-        const machine = this.getStatus().machines.find((entry) => entry.machineId === machineId);
-        if (machine !== undefined) {
-          return machine;
-        }
-        const cached = this.#cachedPanoramaMachine(machineId);
-        if (cached !== undefined) {
-          return {
-            machineId: cached.machineId,
-            label: cached.label,
-            alias: cached.alias,
-            hostname: cached.hostname,
-            platform: cached.platform,
-            isSelf: false,
-            online: cached.online,
-            hasSnapshot: cached.snapshotUpdatedAt !== null,
-            snapshotUpdatedAt: cached.snapshotUpdatedAt,
-            lastSeenAt: cached.lastSeenAt ?? '',
-            queuedOutboxCount: cached.queuedOutboxCount,
-            endpoints: []
-          };
-        }
+        },
+        { allowUpstreamForward: options.allowUpstreamForward ?? true }
+      );
+      const parsed = this.#parseFederationJsonResponse(response, 'machine_update_failed');
+      const payload = asRecord(parsed.data);
+      const returned = asRecord(payload?.machine);
+      if (returned === null) {
+        throw new FederationError(502, 'invalid_response', 'Hub returned a malformed machine response.');
       }
+      this.#updateCachedPanoramaMachineIdentity(machineId, {
+        ...(patch.label === undefined ? {} : { label: patch.label }),
+        ...(patch.alias === undefined ? {} : { alias: patch.alias })
+      });
+      if (machineId === uplinkStatus.hubMachineId && patch.label !== undefined) {
+        this.#uplink.updateHubIdentity(patch.label);
+      }
+      return {
+        ...(returned as unknown as FederationMachine),
+        isSelf: false
+      };
     }
 
     throw new FederationError(404, 'machine_not_found', `Machine '${machineId}' was not found.`);
@@ -1950,8 +2011,16 @@ export class FederationCoordinator {
   async #requestHubJson(
     method: string,
     path: string,
-    payload?: unknown
+    payload?: unknown,
+    options: { readonly timeoutMs?: number; readonly allowUpstreamForward?: boolean } = {}
   ): Promise<{ readonly statusCode: number; readonly body: Buffer }> {
+    if (options.allowUpstreamForward === false) {
+      throw new FederationError(
+        400,
+        'federation_hop_limit_exceeded',
+        'Federated single-hop limit exceeded; upstream re-forwarding is forbidden.'
+      );
+    }
     const uplinkStatus = this.#uplink.getStatus();
     if (!uplinkStatus.connected || uplinkStatus.hubMachineId === null) {
       throw new FederationError(503, 'machine_offline_readonly', MACHINE_OFFLINE_READONLY_MESSAGE);
@@ -1967,7 +2036,7 @@ export class FederationCoordinator {
         settled = true;
         handle?.abort();
         reject(new FederationError(504, 'federation_gateway_timeout', 'Hub request timed out.'));
-      }, 30_000);
+      }, options.timeoutMs ?? 30_000);
       timer.unref?.();
       const handle = this.#uplink.requestHttp(
         {
@@ -2029,7 +2098,19 @@ export class FederationCoordinator {
       typeof parsed?.error === 'string' ? parsed.error : fallbackError;
     const message =
       typeof parsed?.message === 'string' ? parsed.message : `Request failed with HTTP ${response.statusCode}.`;
-    throw new FederationError(response.statusCode >= 400 ? response.statusCode : 502, errorCode, message);
+    const details: Record<string, unknown> = {};
+    if (parsed !== undefined) {
+      for (const [key, value] of Object.entries(parsed)) {
+        if (key === 'ok' || key === 'error' || key === 'message') continue;
+        details[key] = value;
+      }
+    }
+    throw new FederationError(
+      response.statusCode >= 400 ? response.statusCode : 502,
+      errorCode,
+      message,
+      Object.keys(details).length > 0 ? details : undefined
+    );
   }
 
   async distributeCatalog(input: {
@@ -2040,6 +2121,7 @@ export class FederationCoordinator {
     readonly expectedFingerprint?: string;
     readonly mode: DistributionMode;
     readonly includeBoundSkills?: boolean;
+    readonly allowUpstreamForward?: boolean;
   }): Promise<CatalogDistributeResult> {
     const fromMachineId = input.fromMachineId.trim();
     const sourceId = input.sourceId.trim();
@@ -2076,19 +2158,47 @@ export class FederationCoordinator {
       throw new FederationError(400, 'invalid_request', "'mode' must be 'create_only' or 'overwrite_confirmed'.");
     }
     const selfId = this.#selfMachineId();
-    if (this.#isActiveSpoke() && this.#uplink.getStatus().connected) {
-      const response = await this.#requestHubJson('POST', '/api/federation/catalog/distribute', {
-        fromMachineId,
-        toMachineIds,
-        kind: input.kind,
-        sourceId,
-        ...(input.expectedFingerprint === undefined ? {} : { expectedFingerprint: input.expectedFingerprint }),
-        mode: input.mode,
-        ...(input.includeBoundSkills === undefined ? {} : { includeBoundSkills: input.includeBoundSkills })
-      });
-      const parsed = this.#parseFederationJsonResponse(response, 'distribution_failed');
-      const data = asRecord(parsed.data);
-      return data as unknown as CatalogDistributeResult;
+    if (this.#isActiveSpoke()) {
+      if (input.allowUpstreamForward === false) {
+        throw new FederationError(
+          400,
+          'federation_hop_limit_exceeded',
+          'Federated single-hop limit exceeded; upstream re-forwarding is forbidden.'
+        );
+      }
+      if (this.#uplink.getStatus().connected) {
+        const response = await this.#requestHubJson(
+          'POST',
+          '/api/federation/catalog/distribute',
+          {
+            fromMachineId,
+            toMachineIds,
+            kind: input.kind,
+            sourceId,
+            ...(input.expectedFingerprint === undefined
+              ? {}
+              : { expectedFingerprint: input.expectedFingerprint }),
+            mode: input.mode,
+            ...(input.includeBoundSkills === undefined
+              ? {}
+              : { includeBoundSkills: input.includeBoundSkills })
+          },
+          {
+            allowUpstreamForward: input.allowUpstreamForward ?? true,
+            timeoutMs: 130_000
+          }
+        );
+        const parsed = this.#parseFederationJsonResponse(response, 'distribution_failed');
+        const data = asRecord(parsed.data);
+        return data as unknown as CatalogDistributeResult;
+      }
+      if (this.#isKnownRemoteMachine(fromMachineId)) {
+        throw new FederationError(
+          503,
+          'machine_offline',
+          `Machine '${fromMachineId}' is offline.`
+        );
+      }
     }
 
     const fromMachine = await this.#resolveMachineInfo(fromMachineId);
@@ -2145,7 +2255,7 @@ export class FederationCoordinator {
         if (!applied.ok) {
           results.push({
             machineId: targetId,
-            status: 'skipped_offline',
+            status: 'error',
             message: `${applied.error}: ${applied.message}`
           });
           continue;
@@ -2177,7 +2287,7 @@ export class FederationCoordinator {
         if (rpcRes.type !== 'asset_apply_res') {
           results.push({
             machineId: targetId,
-            status: 'skipped_offline',
+            status: 'error',
             message: 'Unexpected asset_apply response.'
           });
           continue;
@@ -2185,18 +2295,20 @@ export class FederationCoordinator {
         if (!rpcRes.ok) {
           results.push({
             machineId: targetId,
-            status: 'skipped_offline',
+            status: 'error',
             message: `${rpcRes.error}: ${rpcRes.message}`
           });
           continue;
         }
         results.push(outcomeToTargetResult(targetId, rpcRes.result));
       } catch (error) {
-        results.push({
-          machineId: targetId,
-          status: 'skipped_offline',
-          message: error instanceof Error ? error.message : 'Target apply failed.'
-        });
+        const message =
+          error instanceof FederationError
+            ? `${error.code}: ${error.message}`
+            : error instanceof Error
+              ? error.message
+              : 'Target apply failed.';
+        results.push({ machineId: targetId, status: 'error', message });
       }
     }
     this.#schedulePanoramaBroadcast();
@@ -2206,12 +2318,19 @@ export class FederationCoordinator {
   #schedulePanoramaBroadcast(): void {
     if (this.#closing) return;
     if (this.#sessions.size === 0) return;
-    if (this.#isActiveSpoke()) return;
+    if (this.#panoramaBroadcastRunning) {
+      this.#panoramaBroadcastDirty = true;
+      return;
+    }
     if (this.#panoramaBroadcastTimer !== undefined) return;
     const elapsed = this.#now().getTime() - this.#lastPanoramaBroadcastMs;
     const delay = Math.max(0, 1500 - elapsed);
     this.#panoramaBroadcastTimer = setTimeout(() => {
       this.#panoramaBroadcastTimer = undefined;
+      if (this.#panoramaBroadcastRunning) {
+        this.#panoramaBroadcastDirty = true;
+        return;
+      }
       void this.#broadcastPanorama();
     }, delay);
     this.#panoramaBroadcastTimer.unref?.();
@@ -2219,11 +2338,16 @@ export class FederationCoordinator {
 
   async #broadcastPanorama(): Promise<void> {
     if (this.#closing || this.#panoramaBroadcastRunning) return;
-    if (this.#sessions.size === 0) return;
+    if (this.#sessions.size === 0) {
+      this.#panoramaBroadcastDirty = false;
+      return;
+    }
     this.#panoramaBroadcastRunning = true;
+    this.#panoramaBroadcastDirty = false;
     this.#lastPanoramaBroadcastMs = this.#now().getTime();
     try {
       const panorama = await this.getPanorama();
+      if (this.#closing) return;
       const frame = shrinkPanoramaForSync(panorama);
       for (const session of this.#sessions.values()) {
         if (session.socket.destroyed) continue;
@@ -2233,6 +2357,10 @@ export class FederationCoordinator {
       // Best-effort fleet panorama broadcast.
     } finally {
       this.#panoramaBroadcastRunning = false;
+      if (this.#panoramaBroadcastDirty && !this.#closing) {
+        this.#panoramaBroadcastDirty = false;
+        this.#schedulePanoramaBroadcast();
+      }
     }
   }
 
@@ -2248,6 +2376,9 @@ export class FederationCoordinator {
     }
     for (const queued of this.#store.listQueuedOutbox(machineId)) {
       this.#store.markOutboxFailed(queued.itemId, 'machine_revoked');
+    }
+    if (revoked) {
+      this.#schedulePanoramaBroadcast();
     }
     return revoked;
   }
@@ -2265,22 +2396,36 @@ export class FederationCoordinator {
         readonly projectKey: string;
         readonly title: string;
         readonly summary: string;
-      }
+      },
+    options: { readonly allowUpstreamForward?: boolean } = {}
   ): Promise<FederationOutboxItem> {
     const selfId = this.#localDeps.remoteAccess.getSettings().machineId;
-    if (
-      input.machineId !== selfId &&
-      this.#isActiveSpoke() &&
-      this.#uplink.getStatus().connected
-    ) {
-      const response = await this.#requestHubJson('POST', '/api/federation/outbox', input);
-      const parsed = this.#parseFederationJsonResponse(response, 'outbox_enqueue_failed');
-      const data = asRecord(parsed.data);
-      const item = asRecord(data?.item);
-      if (item !== null) {
-        return item as unknown as FederationOutboxItem;
+    if (input.machineId !== selfId && this.#isActiveSpoke()) {
+      if (this.#uplink.getStatus().connected) {
+        const response = await this.#requestHubJson(
+          'POST',
+          '/api/federation/outbox',
+          input,
+          { allowUpstreamForward: options.allowUpstreamForward ?? true }
+        );
+        const parsed = this.#parseFederationJsonResponse(response, 'outbox_enqueue_failed');
+        const data = asRecord(parsed.data);
+        const item = asRecord(data?.item);
+        if (item !== null) {
+          return item as unknown as FederationOutboxItem;
+        }
+        throw new FederationError(502, 'invalid_response', 'Hub returned a malformed outbox response.');
       }
-      throw new FederationError(502, 'invalid_response', 'Hub returned a malformed outbox response.');
+      if (this.#isKnownRemoteMachine(input.machineId)) {
+        if (options.allowUpstreamForward === false) {
+          throw new FederationError(
+            400,
+            'federation_hop_limit_exceeded',
+            'Federated single-hop limit exceeded; upstream re-forwarding is forbidden.'
+          );
+        }
+        throw new FederationError(503, 'machine_offline_readonly', MACHINE_OFFLINE_READONLY_MESSAGE);
+      }
     }
     if (input.machineId !== selfId) {
       const m = this.#store.getMachine(input.machineId);
@@ -2311,25 +2456,38 @@ export class FederationCoordinator {
     if (input.machineId === selfId || this.#sessions.has(input.machineId)) {
       void this.flushOutboxForMachine(input.machineId);
     }
+    this.#schedulePanoramaBroadcast();
     return item;
   }
 
-  async listOutbox(machineId?: string): Promise<readonly FederationOutboxItem[]> {
+  async listOutbox(
+    machineId?: string,
+    options: { readonly allowUpstreamForward?: boolean } = {}
+  ): Promise<readonly FederationOutboxItem[]> {
     const selfId = this.#selfMachineId();
-    if (
-      machineId !== undefined &&
-      machineId !== selfId &&
-      this.#isActiveSpoke() &&
-      this.#uplink.getStatus().connected
-    ) {
-      const response = await this.#requestHubJson(
-        'GET',
-        `/api/federation/outbox?machineId=${encodeURIComponent(machineId)}`
-      );
-      const parsed = this.#parseFederationJsonResponse(response, 'outbox_list_failed');
-      const data = asRecord(parsed.data);
-      const items = Array.isArray(data?.items) ? (data?.items as unknown[]) : [];
-      return items as unknown as readonly FederationOutboxItem[];
+    if (machineId !== undefined && machineId !== selfId && this.#isActiveSpoke()) {
+      if (this.#uplink.getStatus().connected) {
+        const response = await this.#requestHubJson(
+          'GET',
+          `/api/federation/outbox?machineId=${encodeURIComponent(machineId)}`,
+          undefined,
+          { allowUpstreamForward: options.allowUpstreamForward ?? true }
+        );
+        const parsed = this.#parseFederationJsonResponse(response, 'outbox_list_failed');
+        const data = asRecord(parsed.data);
+        const items = Array.isArray(data?.items) ? (data?.items as unknown[]) : [];
+        return items as unknown as readonly FederationOutboxItem[];
+      }
+      if (this.#isKnownRemoteMachine(machineId)) {
+        if (options.allowUpstreamForward === false) {
+          throw new FederationError(
+            400,
+            'federation_hop_limit_exceeded',
+            'Federated single-hop limit exceeded; upstream re-forwarding is forbidden.'
+          );
+        }
+        throw new FederationError(503, 'machine_offline_readonly', MACHINE_OFFLINE_READONLY_MESSAGE);
+      }
     }
     return this.#store.listOutbox(machineId);
   }
@@ -2668,6 +2826,7 @@ export class FederationCoordinator {
     readonly sourceChatId?: string;
     readonly sourcePath: string;
     readonly confirmRelay?: boolean;
+    readonly allowUpstreamForward?: boolean;
   }): Promise<FederationTransferRecord> {
     if (input.fromMachineId === input.toMachineId) {
       throw new FederationError(
@@ -2677,21 +2836,51 @@ export class FederationCoordinator {
       );
     }
 
-    if (this.#isActiveSpoke() && this.#uplink.getStatus().connected) {
-      const response = await this.#requestHubJson('POST', '/api/federation/transfers', {
-        fromMachineId: input.fromMachineId,
-        toMachineId: input.toMachineId,
-        ...(input.sourceChatId === undefined ? {} : { sourceChatId: input.sourceChatId }),
-        sourcePath: input.sourcePath,
-        ...(input.confirmRelay === undefined ? {} : { confirmRelay: input.confirmRelay })
-      });
-      const parsed = this.#parseFederationJsonResponse(response, 'transfer_failed');
-      const data = asRecord(parsed.data);
-      const transfer = asRecord(data?.transfer);
-      if (transfer !== null) {
-        return transfer as unknown as FederationTransferRecord;
+    if (this.#isActiveSpoke()) {
+      const uplinkStatus = this.#uplink.getStatus();
+      if (uplinkStatus.connected) {
+        const response = await this.#requestHubJson(
+          'POST',
+          '/api/federation/transfers',
+          {
+            fromMachineId: input.fromMachineId,
+            toMachineId: input.toMachineId,
+            ...(input.sourceChatId === undefined ? {} : { sourceChatId: input.sourceChatId }),
+            sourcePath: input.sourcePath,
+            ...(input.confirmRelay === undefined ? {} : { confirmRelay: input.confirmRelay })
+          },
+          {
+            allowUpstreamForward: input.allowUpstreamForward ?? true,
+            timeoutMs: 130_000
+          }
+        );
+        const parsed = this.#parseFederationJsonResponse(response, 'transfer_failed');
+        const data = asRecord(parsed.data);
+        const transfer = asRecord(data?.transfer);
+        if (transfer !== null) {
+          return transfer as unknown as FederationTransferRecord;
+        }
+        throw new FederationError(502, 'invalid_response', 'Hub returned a malformed transfer response.');
       }
-      throw new FederationError(502, 'invalid_response', 'Hub returned a malformed transfer response.');
+      if (
+        (this.#isKnownRemoteMachine(input.fromMachineId) ||
+          this.#isKnownRemoteMachine(input.toMachineId)) &&
+        input.allowUpstreamForward !== false
+      ) {
+        throw new FederationError(503, 'machine_offline_readonly', MACHINE_OFFLINE_READONLY_MESSAGE);
+      }
+      if (input.allowUpstreamForward === false) {
+        if (
+          this.#isKnownRemoteMachine(input.fromMachineId) ||
+          this.#isKnownRemoteMachine(input.toMachineId)
+        ) {
+          throw new FederationError(
+            400,
+            'federation_hop_limit_exceeded',
+            'Federated single-hop limit exceeded; upstream re-forwarding is forbidden.'
+          );
+        }
+      }
     }
 
     const fromMachine = await this.#resolveMachineInfo(input.fromMachineId);
@@ -3245,6 +3434,7 @@ export class FederationCoordinator {
     readonly toMachineId: string;
     readonly skillIds?: readonly string[];
     readonly roleIds?: readonly string[];
+    readonly allowUpstreamForward?: boolean;
   }): Promise<{
     readonly syncedSkills: number;
     readonly syncedRoles: number;
@@ -3267,22 +3457,46 @@ export class FederationCoordinator {
       );
     }
 
-    if (this.#isActiveSpoke() && this.#uplink.getStatus().connected) {
-      const response = await this.#requestHubJson('POST', '/api/federation/catalog-sync', {
-        fromMachineId: input.fromMachineId,
-        toMachineId: input.toMachineId,
-        ...(input.skillIds === undefined ? {} : { skillIds: input.skillIds }),
-        ...(input.roleIds === undefined ? {} : { roleIds: input.roleIds })
-      });
-      const parsed = this.#parseFederationJsonResponse(response, 'catalog_sync_failed');
-      const data = asRecord(parsed.data);
-      return {
-        syncedSkills: typeof data?.syncedSkills === 'number' ? data.syncedSkills : 0,
-        syncedRoles: typeof data?.syncedRoles === 'number' ? data.syncedRoles : 0,
-        warnings: Array.isArray(data?.warnings)
-          ? (data?.warnings as unknown[]).filter((entry): entry is string => typeof entry === 'string')
-          : []
-      };
+    if (this.#isActiveSpoke()) {
+      const uplinkStatus = this.#uplink.getStatus();
+      if (uplinkStatus.connected) {
+        const response = await this.#requestHubJson(
+          'POST',
+          '/api/federation/catalog-sync',
+          {
+            fromMachineId: input.fromMachineId,
+            toMachineId: input.toMachineId,
+            ...(input.skillIds === undefined ? {} : { skillIds: input.skillIds }),
+            ...(input.roleIds === undefined ? {} : { roleIds: input.roleIds })
+          },
+          {
+            allowUpstreamForward: input.allowUpstreamForward ?? true,
+            timeoutMs: 130_000
+          }
+        );
+        const parsed = this.#parseFederationJsonResponse(response, 'catalog_sync_failed');
+        const data = asRecord(parsed.data);
+        return {
+          syncedSkills: typeof data?.syncedSkills === 'number' ? data.syncedSkills : 0,
+          syncedRoles: typeof data?.syncedRoles === 'number' ? data.syncedRoles : 0,
+          warnings: Array.isArray(data?.warnings)
+            ? (data?.warnings as unknown[]).filter((entry): entry is string => typeof entry === 'string')
+            : []
+        };
+      }
+      if (
+        this.#isKnownRemoteMachine(input.fromMachineId) ||
+        this.#isKnownRemoteMachine(input.toMachineId)
+      ) {
+        if (input.allowUpstreamForward === false) {
+          throw new FederationError(
+            400,
+            'federation_hop_limit_exceeded',
+            'Federated single-hop limit exceeded; upstream re-forwarding is forbidden.'
+          );
+        }
+        throw new FederationError(503, 'machine_offline_readonly', MACHINE_OFFLINE_READONLY_MESSAGE);
+      }
     }
 
     const fromMachine = await this.#resolveMachineInfo(input.fromMachineId);
@@ -3422,6 +3636,7 @@ export class FederationCoordinator {
       );
     });
     forwarded.stream.once('end', () => done());
+    forwarded.stream.once('close', () => done());
     forwarded.stream.once('error', (error: Error) => done(error.message));
   }
 
@@ -3430,12 +3645,22 @@ export class FederationCoordinator {
     frame: Extract<FederationFrame, { type: 'http_req' }>,
     payload?: Buffer
   ): Promise<void> {
+    if (
+      typeof frame.streamId !== 'string' ||
+      typeof frame.method !== 'string' ||
+      typeof frame.path !== 'string'
+    ) {
+      return;
+    }
     const streamId = frame.streamId;
     const fail = (statusCode: number, error: string, message: string): void => {
       if (!session.socket.destroyed) {
         this.#writeFrameJsonError(session.socket, streamId, statusCode, error, message);
       }
     };
+    if (session.incomingRequests.has(streamId)) {
+      return fail(409, 'duplicate_stream_id', 'Duplicate active federated streamId.');
+    }
     if (frame.hopCount === undefined || frame.hopCount < 1) {
       return fail(400, 'invalid_request', 'Federated hop request requires hopCount >= 1.');
     }
@@ -3488,7 +3713,8 @@ export class FederationCoordinator {
     }
     const canonicalPath = `${parsedTarget.pathname}${parsedTarget.search}`;
     const selfId = this.#selfMachineId();
-    const headers = frame.headers ?? {};
+    const headers =
+      typeof frame.headers === 'object' && frame.headers !== null ? frame.headers : {};
 
     if (targetMachineId === selfId) {
       const bodyStream = frame.end ? undefined : new PassThrough();
@@ -3511,6 +3737,7 @@ export class FederationCoordinator {
           path: canonicalPath,
           headers,
           authMode: 'paired_device',
+          markFederatedHop: true,
           ...(bodyStream !== undefined
             ? { payload: bodyStream }
             : payload !== undefined
@@ -3533,9 +3760,11 @@ export class FederationCoordinator {
         });
         this.#relayForwardedToSocket(session.socket, streamId, forwarded, () => {
           session.incomingRequests.delete(streamId);
+          bodyStream?.destroy();
         });
       } catch (error) {
         session.incomingRequests.delete(streamId);
+        bodyStream?.destroy();
         if (!aborted) {
           fail(
             500,
@@ -3598,11 +3827,21 @@ export class FederationCoordinator {
 
     const targetStreamId = randomUUID();
     let requesterAborted = false;
+    let headReceived = false;
+    let headTimer: ReturnType<typeof setTimeout> | undefined;
+    const cleanupBridge = (): void => {
+      if (headTimer !== undefined) {
+        clearTimeout(headTimer);
+        headTimer = undefined;
+      }
+    };
     const cleanupRequester = (): void => {
       session.incomingRequests.delete(streamId);
     };
     targetSession.pendingStreams.set(targetStreamId, {
       onHead: (head) => {
+        headReceived = true;
+        cleanupBridge();
         if (requesterAborted || session.socket.destroyed) return;
         writeFederationFrame(session.socket, {
           type: 'http_res_head',
@@ -3621,16 +3860,48 @@ export class FederationCoordinator {
         );
       },
       onEnd: (error) => {
+        cleanupBridge();
         cleanupRequester();
-        if (!session.socket.destroyed) {
-          writeFederationFrame(session.socket, {
-            type: 'http_res_end',
-            streamId,
-            ...(error === undefined ? {} : { error })
-          });
-        }
+        if (requesterAborted || session.socket.destroyed) return;
+        writeFederationFrame(session.socket, {
+          type: 'http_res_end',
+          streamId,
+          ...(error === undefined ? {} : { error })
+        });
       }
     });
+    headTimer = setTimeout(() => {
+      headTimer = undefined;
+      if (headReceived || requesterAborted) return;
+      targetSession.pendingStreams.delete(targetStreamId);
+      if (!targetSession.socket.destroyed) {
+        writeFederationFrame(targetSession.socket, { type: 'http_abort', streamId: targetStreamId });
+      }
+      cleanupRequester();
+      if (!session.socket.destroyed) {
+        const body = Buffer.from(
+          JSON.stringify({
+            error: 'federation_gateway_timeout',
+            message: 'Remote machine response timed out.'
+          }),
+          'utf8'
+        );
+        writeFederationFrame(session.socket, {
+          type: 'http_res_head',
+          streamId,
+          statusCode: 504,
+          headers: { 'content-type': 'application/json' },
+          isSse: false
+        });
+        writeFederationFrame(
+          session.socket,
+          { type: 'http_res_chunk', streamId, payloadLength: body.byteLength },
+          body
+        );
+        writeFederationFrame(session.socket, { type: 'http_res_end', streamId });
+      }
+    }, TUNNEL_HTTP_HEAD_TIMEOUT_MS);
+    headTimer.unref?.();
     session.incomingRequests.set(streamId, {
       forwardChunk: (chunk) => {
         if (targetSession.socket.destroyed) return;
@@ -3650,6 +3921,7 @@ export class FederationCoordinator {
       },
       abort: () => {
         requesterAborted = true;
+        cleanupBridge();
         targetSession.pendingStreams.delete(targetStreamId);
         if (!targetSession.socket.destroyed) {
           writeFederationFrame(targetSession.socket, { type: 'http_abort', streamId: targetStreamId });
@@ -3665,35 +3937,53 @@ export class FederationCoordinator {
         path: canonicalPath,
         headers,
         authMode: 'paired_device',
-        end: frame.end,
+        end: frame.end === true,
         hopCount: 1,
         targetMachineId
       },
       payload
     );
     if (!sent) {
+      cleanupBridge();
       session.incomingRequests.delete(streamId);
       targetSession.pendingStreams.delete(targetStreamId);
       fail(503, 'machine_offline_readonly', MACHINE_OFFLINE_READONLY_MESSAGE);
     }
   }
 
-  async #forwardViaUplinkHub(
+  async #forwardStreamingHttp(
     request: FastifyRequest,
     reply: FastifyReply,
-    targetMachineId: string,
-    targetPath: string,
-    _authMode: FederatedAuthMode
+    input: {
+      readonly targetPath: string;
+      readonly authMode: FederatedAuthMode;
+      readonly open: (params: {
+        readonly streamId: string;
+        readonly method: string;
+        readonly path: string;
+        readonly headers: Readonly<Record<string, string | string[]>>;
+        readonly end: boolean;
+        readonly payload?: Buffer;
+        readonly authMode: FederatedAuthMode;
+        readonly handlers: PendingTunnelHttpStream;
+      }) => {
+        readonly writeChunk: (chunk: Buffer) => boolean;
+        readonly endRequest: (error?: string) => void;
+        readonly abort: () => void;
+      } | null;
+    }
   ): Promise<unknown> {
     const headers = sanitizeTunnelHeaders(request.headers);
     const payloadOrStream = this.#serializeRequestPayload(request);
     const isStreamPayload =
       payloadOrStream !== undefined && !Buffer.isBuffer(payloadOrStream);
     const initialBuffer = Buffer.isBuffer(payloadOrStream) ? payloadOrStream : undefined;
+    const payloadStream = isStreamPayload ? (payloadOrStream as PassThrough) : undefined;
     if (initialBuffer !== undefined) {
       this.#recordTrafficBytes({ relayApiBytes: initialBuffer.byteLength });
     }
-    let handle: UplinkHttpStreamHandle | null = null;
+    const streamId = randomUUID();
+
     return new Promise<unknown>((resolve) => {
       let hijacked = false;
       let resolved = false;
@@ -3702,30 +3992,26 @@ export class FederationCoordinator {
       let abortedByClient = false;
       const responseChunks: Buffer[] = [];
       let headMeta: Extract<FederationFrame, { type: 'http_res_head' }> | undefined;
+      let handle: {
+        readonly writeChunk: (chunk: Buffer) => boolean;
+        readonly endRequest: (error?: string) => void;
+        readonly abort: () => void;
+      } | null = null;
 
-      const finishNonSse = (
-        status: number,
-        responseHeaders: Record<string, string | string[]>,
-        buf: Buffer
-      ): void => {
-        if (resolved) return;
-        resolved = true;
-        clearTimeout(headTimer);
-        reply.raw.off('close', onReplyClose);
-        request.raw.off('aborted', cleanupStream);
-        reply.code(status);
-        for (const [key, value] of Object.entries(responseHeaders)) {
-          reply.header(key, value);
+      const destroyPayloadStream = (): void => {
+        if (payloadStream !== undefined && !payloadStream.destroyed) {
+          payloadStream.destroy();
         }
-        resolve(reply.send(buf));
       };
 
       const cleanupStream = (): void => {
         if (abortedByClient) return;
         abortedByClient = true;
+        clearTimeout(headTimer);
         untrackRemote();
         reply.raw.off('close', onReplyClose);
         request.raw.off('aborted', cleanupStream);
+        destroyPayloadStream();
         handle?.abort();
         if (hijacked && !reply.raw.writableEnded) {
           reply.raw.end();
@@ -3741,6 +4027,24 @@ export class FederationCoordinator {
         if (!reply.raw.writableFinished && (headMeta?.isSse || !resolved)) {
           cleanupStream();
         }
+      };
+
+      const finishNonSse = (
+        status: number,
+        responseHeaders: Record<string, string | string[]>,
+        buf: Buffer
+      ): void => {
+        if (resolved) return;
+        resolved = true;
+        clearTimeout(headTimer);
+        reply.raw.off('close', onReplyClose);
+        request.raw.off('aborted', cleanupStream);
+        destroyPayloadStream();
+        reply.code(status);
+        for (const [key, value] of Object.entries(responseHeaders)) {
+          reply.header(key, value);
+        }
+        resolve(reply.send(buf));
       };
 
       const headTimer = setTimeout(() => {
@@ -3764,86 +4068,108 @@ export class FederationCoordinator {
       reply.raw.on('close', onReplyClose);
       request.raw.on('aborted', cleanupStream);
 
-      handle = this.#uplink.requestHttp(
-        {
-          method: request.method,
-          path: targetPath,
-          headers,
-          authMode: 'paired_device',
-          end: !isStreamPayload,
-          ...(initialBuffer === undefined ? {} : { payload: initialBuffer }),
-          targetMachineId,
-          hopCount: 1
-        },
-        {
-          onHead: (head) => {
-            clearTimeout(headTimer);
-            headMeta = head;
-            if (abortedByClient) {
-              handle?.abort();
-              return;
-            }
-            if (head.isSse) {
-              hijacked = true;
-              reply.hijack();
-              const raw = reply.raw;
-              raw.writeHead(head.statusCode, {
-                ...head.headers,
-                'cache-control': 'no-cache, no-store, no-transform',
-                connection: 'keep-alive'
-              });
-              raw.flushHeaders?.();
-              untrackRemote = trackRemoteDeviceStream(request, cleanupStream);
-              const sseDone = new Promise<void>((resSse) => {
-                sseDoneResolve = resSse;
-              });
-              if (!resolved) {
-                resolved = true;
-                resolve(sseDone);
-              }
-            }
-          },
-          onChunk: (chunk) => {
-            if (abortedByClient) return;
-            this.#recordTrafficBytes({ relayApiBytes: chunk.byteLength });
-            if (hijacked) {
-              if (!reply.raw.writableEnded) {
-                reply.raw.write(chunk);
-              }
-              return;
-            }
-            responseChunks.push(chunk);
-          },
-          onEnd: (errorMsg) => {
-            clearTimeout(headTimer);
-            if (hijacked) {
-              untrackRemote();
-              if (!reply.raw.writableEnded) {
-                reply.raw.end();
-              }
-              sseDoneResolve?.();
-              return;
-            }
-            if (headMeta === undefined) {
-              finishNonSse(
-                503,
-                { 'content-type': 'application/json' },
-                Buffer.from(
-                  JSON.stringify({
-                    error: 'machine_offline_readonly',
-                    message: errorMsg ?? MACHINE_OFFLINE_READONLY_MESSAGE
-                  }),
-                  'utf8'
-                )
-              );
-              return;
-            }
-            finishNonSse(headMeta.statusCode, headMeta.headers, Buffer.concat(responseChunks));
+      const handlers: PendingTunnelHttpStream = {
+        onHead: (head) => {
+          clearTimeout(headTimer);
+          headMeta = head;
+          if (abortedByClient) {
+            handle?.abort();
+            return;
           }
+          if (head.isSse) {
+            hijacked = true;
+            reply.hijack();
+            const raw = reply.raw;
+            raw.writeHead(head.statusCode, {
+              ...head.headers,
+              'cache-control': 'no-cache, no-store, no-transform',
+              connection: 'keep-alive'
+            });
+            raw.flushHeaders?.();
+            untrackRemote = trackRemoteDeviceStream(request, cleanupStream);
+            const sseDone = new Promise<void>((resSse) => {
+              sseDoneResolve = resSse;
+            });
+            if (!resolved) {
+              resolved = true;
+              resolve(sseDone);
+            }
+          }
+        },
+        onChunk: (chunk) => {
+          if (abortedByClient) return;
+          this.#recordTrafficBytes({ relayApiBytes: chunk.byteLength });
+          if (hijacked) {
+            if (!reply.raw.writableEnded) {
+              reply.raw.write(chunk);
+            }
+            return;
+          }
+          responseChunks.push(chunk);
+        },
+        onEnd: (errorMsg) => {
+          clearTimeout(headTimer);
+          if (hijacked) {
+            untrackRemote();
+            reply.raw.off('close', onReplyClose);
+            request.raw.off('aborted', cleanupStream);
+            destroyPayloadStream();
+            if (!reply.raw.writableEnded) {
+              reply.raw.end();
+            }
+            sseDoneResolve?.();
+            return;
+          }
+          if (errorMsg !== undefined) {
+            finishNonSse(
+              headMeta === undefined ? 503 : 502,
+              { 'content-type': 'application/json' },
+              Buffer.from(
+                JSON.stringify(
+                  headMeta === undefined
+                    ? {
+                        error: 'machine_offline_readonly',
+                        message: errorMsg === '' ? MACHINE_OFFLINE_READONLY_MESSAGE : errorMsg
+                      }
+                    : {
+                        error: 'federation_proxy_interrupted',
+                        message: errorMsg === '' ? 'Remote machine stream interrupted.' : errorMsg
+                      }
+                ),
+                'utf8'
+              )
+            );
+            return;
+          }
+          if (headMeta === undefined) {
+            finishNonSse(
+              503,
+              { 'content-type': 'application/json' },
+              Buffer.from(
+                JSON.stringify({
+                  error: 'machine_offline_readonly',
+                  message: MACHINE_OFFLINE_READONLY_MESSAGE
+                }),
+                'utf8'
+              )
+            );
+            return;
+          }
+          finishNonSse(headMeta.statusCode, headMeta.headers, Buffer.concat(responseChunks));
         }
-      );
+      };
+
+      handle = input.open({
+        streamId,
+        method: request.method,
+        path: input.targetPath,
+        headers,
+        end: !isStreamPayload,
+        ...(initialBuffer === undefined ? {} : { payload: initialBuffer }),
+        authMode: input.authMode,
+        handlers
+      });
       if (handle === null) {
-        clearTimeout(headTimer);
         finishNonSse(
           503,
           { 'content-type': 'application/json' },
@@ -3867,11 +4193,48 @@ export class FederationCoordinator {
               this.#recordTrafficBytes({ relayApiBytes: buf.byteLength });
               if (!handle!.writeChunk(buf)) break;
             }
-            handle!.endRequest();
+            if (!abortedByClient) {
+              handle!.endRequest();
+            }
           } catch (error) {
-            handle!.endRequest(error instanceof Error ? error.message : String(error));
+            if (!abortedByClient) {
+              handle!.endRequest(error instanceof Error ? error.message : String(error));
+            }
           }
         })();
+      }
+    });
+  }
+
+  async #forwardViaUplinkHub(
+    request: FastifyRequest,
+    reply: FastifyReply,
+    targetMachineId: string,
+    targetPath: string
+  ): Promise<unknown> {
+    return this.#forwardStreamingHttp(request, reply, {
+      targetPath,
+      authMode: 'paired_device',
+      open: (params) => {
+        const streamHandle = this.#uplink.requestHttp(
+          {
+            method: params.method,
+            path: params.path,
+            headers: params.headers,
+            authMode: params.authMode,
+            end: params.end,
+            ...(params.payload === undefined ? {} : { payload: params.payload }),
+            targetMachineId,
+            hopCount: 1
+          },
+          params.handlers
+        );
+        if (streamHandle === null) return null;
+        return {
+          writeChunk: (chunk) => streamHandle.writeChunk(chunk),
+          endRequest: (error) => streamHandle.endRequest(error),
+          abort: () => streamHandle.abort()
+        };
       }
     });
   }
@@ -3950,8 +4313,7 @@ export class FederationCoordinator {
             request,
             reply,
             machineId,
-            canonicalTargetPath,
-            authMode
+            canonicalTargetPath
           );
         }
       }
@@ -4070,214 +4432,57 @@ export class FederationCoordinator {
     targetPath: string,
     authMode: FederatedAuthMode
   ): Promise<unknown> {
-    const headers = sanitizeTunnelHeaders(request.headers);
-    const payloadOrStream = this.#serializeRequestPayload(request);
-    const isStreamPayload =
-      payloadOrStream !== undefined && !Buffer.isBuffer(payloadOrStream);
-    const initialBuffer = Buffer.isBuffer(payloadOrStream) ? payloadOrStream : undefined;
-    if (initialBuffer !== undefined) {
-      this.#recordTrafficBytes({ relayApiBytes: initialBuffer.byteLength });
-    }
-
-    const streamId = randomUUID();
-
-    return new Promise<unknown>((resolve) => {
-      let hijacked = false;
-      let resolved = false;
-      let sseDoneResolve: (() => void) | undefined;
-      let untrackRemote: () => void = () => undefined;
-      const responseChunks: Buffer[] = [];
-      let headMeta: Extract<FederationFrame, { type: 'http_res_head' }> | undefined;
-      let abortedByClient = false;
-
-      const onReplyClose = (): void => {
-        if (!reply.raw.writableFinished && (headMeta?.isSse || !resolved)) {
-          cleanupSse();
-        }
-      };
-
-      const finishNonSse = (status: number, hdrs: Record<string, string | string[]>, buf: Buffer): void => {
-        if (resolved) return;
-        resolved = true;
-        clearTimeout(headTimer);
-        reply.raw.off('close', onReplyClose);
-        request.raw.off('aborted', cleanupSse);
-        reply.code(status);
-        for (const [k, v] of Object.entries(hdrs)) {
-          reply.header(k, v);
-        }
-        resolve(reply.send(buf));
-      };
-
-      const cleanupSse = (): void => {
-        if (abortedByClient) return;
-        abortedByClient = true;
-        untrackRemote();
-        reply.raw.off('close', onReplyClose);
-        request.raw.off('aborted', cleanupSse);
-        session.pendingStreams.delete(streamId);
-        writeFederationFrame(session.socket, { type: 'http_abort', streamId });
-        if (hijacked && !reply.raw.writableEnded) {
-          reply.raw.end();
-        }
-        sseDoneResolve?.();
-        if (!resolved) {
-          resolved = true;
-          resolve(undefined);
-        }
-      };
-
-      const headTimer = setTimeout(() => {
-        if (headMeta === undefined && !abortedByClient) {
-          session.pendingStreams.delete(streamId);
-          writeFederationFrame(session.socket, { type: 'http_abort', streamId });
-          finishNonSse(
-            504,
-            { 'content-type': 'application/json' },
-            Buffer.from(
-              JSON.stringify({
-                error: 'federation_gateway_timeout',
-                message: 'Remote machine response timed out.'
-              }),
-              'utf8'
-            )
-          );
-        }
-      }, TUNNEL_HTTP_HEAD_TIMEOUT_MS);
-      headTimer.unref?.();
-
-      reply.raw.on('close', onReplyClose);
-      request.raw.on('aborted', cleanupSse);
-
-      session.pendingStreams.set(streamId, {
-        onHead: (head) => {
-          clearTimeout(headTimer);
-          headMeta = head;
-          if (abortedByClient) {
-            writeFederationFrame(session.socket, { type: 'http_abort', streamId });
-            session.pendingStreams.delete(streamId);
-            return;
-          }
-          if (head.isSse) {
-            hijacked = true;
-            reply.hijack();
-            const raw = reply.raw;
-            raw.writeHead(head.statusCode, {
-              ...head.headers,
-              'cache-control': 'no-cache, no-store, no-transform',
-              connection: 'keep-alive'
-            });
-            raw.flushHeaders?.();
-            untrackRemote = trackRemoteDeviceStream(request, cleanupSse);
-            const sseDone = new Promise<void>((resSse) => {
-              sseDoneResolve = resSse;
-            });
-            if (!resolved) {
-              resolved = true;
-              resolve(sseDone);
-            }
-          }
-        },
-        onChunk: (chunk) => {
-          if (abortedByClient) return;
-          this.#recordTrafficBytes({ relayApiBytes: chunk.byteLength });
-          if (hijacked) {
-            if (!reply.raw.writableEnded) {
-              reply.raw.write(chunk);
-            }
-            return;
-          }
-          responseChunks.push(chunk);
-        },
-        onEnd: (errorMsg) => {
-          clearTimeout(headTimer);
-          if (hijacked) {
-            untrackRemote();
-            if (!reply.raw.writableEnded) {
-              reply.raw.end();
-            }
-            sseDoneResolve?.();
-            return;
-          }
-          if (headMeta === undefined) {
-            finishNonSse(
-              503,
-              { 'content-type': 'application/json' },
-              Buffer.from(
-                JSON.stringify({
-                  error: 'machine_offline_readonly',
-                  message: errorMsg ?? MACHINE_OFFLINE_READONLY_MESSAGE
-                }),
-                'utf8'
-              )
-            );
-            return;
-          }
-          finishNonSse(headMeta.statusCode, headMeta.headers, Buffer.concat(responseChunks));
-        }
-      });
-
-      const sent = writeFederationFrame(
-        session.socket,
-        {
-          type: 'http_req',
-          streamId,
-          method: request.method,
-          path: targetPath,
-          headers,
-          authMode,
-          end: !isStreamPayload
-        },
-        initialBuffer
-      );
-      if (!sent) {
-        clearTimeout(headTimer);
-        session.pendingStreams.delete(streamId);
-        finishNonSse(
-          503,
-          { 'content-type': 'application/json' },
-          Buffer.from(
-            JSON.stringify({
-              error: 'machine_offline_readonly',
-              message: MACHINE_OFFLINE_READONLY_MESSAGE
-            }),
-            'utf8'
-          )
+    return this.#forwardStreamingHttp(request, reply, {
+      targetPath,
+      authMode,
+      open: (params) => {
+        session.pendingStreams.set(params.streamId, params.handlers);
+        const sent = writeFederationFrame(
+          session.socket,
+          {
+            type: 'http_req',
+            streamId: params.streamId,
+            method: params.method,
+            path: params.path,
+            headers: params.headers,
+            authMode: params.authMode,
+            end: params.end
+          },
+          params.payload
         );
-        return;
-      }
-
-      if (isStreamPayload && payloadOrStream !== undefined) {
-        void (async () => {
-          try {
-            for await (const chunk of payloadOrStream as AsyncIterable<Uint8Array>) {
-              if (abortedByClient) break;
-              const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-              if (buf.byteLength === 0) continue;
-              this.#recordTrafficBytes({ relayApiBytes: buf.byteLength });
-              if (
-                !writeFederationFrame(
-                  session.socket,
-                  {
-                    type: 'http_req_chunk',
-                    streamId,
-                    payloadLength: buf.byteLength
-                  },
-                  buf
-                )
-              ) {
-                break;
-              }
-            }
-            writeFederationFrame(session.socket, { type: 'http_req_end', streamId });
-          } catch (error) {
+        if (!sent) {
+          session.pendingStreams.delete(params.streamId);
+          return null;
+        }
+        let aborted = false;
+        return {
+          writeChunk: (chunk) =>
+            writeFederationFrame(
+              session.socket,
+              {
+                type: 'http_req_chunk',
+                streamId: params.streamId,
+                payloadLength: chunk.byteLength
+              },
+              chunk
+            ),
+          endRequest: (error) => {
             writeFederationFrame(session.socket, {
               type: 'http_req_end',
-              streamId,
-              error: error instanceof Error ? error.message : String(error)
+              streamId: params.streamId,
+              ...(error === undefined ? {} : { error })
+            });
+          },
+          abort: () => {
+            if (aborted) return;
+            aborted = true;
+            session.pendingStreams.delete(params.streamId);
+            writeFederationFrame(session.socket, {
+              type: 'http_abort',
+              streamId: params.streamId
             });
           }
-        })();
+        };
       }
     });
   }
@@ -4534,6 +4739,16 @@ export class FederationCoordinator {
 
   close(): void {
     this.#closing = true;
+    this.#panoramaCache = null;
+    this.#panoramaBroadcastDirty = false;
+    if (this.#panoramaBroadcastTimer !== undefined) {
+      clearTimeout(this.#panoramaBroadcastTimer);
+      this.#panoramaBroadcastTimer = undefined;
+    }
+    if (this.#unsubscribeUiEvents !== undefined) {
+      this.#unsubscribeUiEvents();
+      this.#unsubscribeUiEvents = undefined;
+    }
     this.#uplink.close();
     for (const session of [...this.#sessions.values()]) {
       this.#closeSession(session, 'Server shutting down.');

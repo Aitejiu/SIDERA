@@ -611,16 +611,12 @@ export class SqliteFederationStore implements FederationStore {
           updated_at = excluded.updated_at`
       )
       .run(input.machineId, nextCustomLabel, nextAlias, input.updatedAt);
-    const saved = this.getMachineIdentityOverlay(input.machineId);
-    if (saved === null) {
-      return {
-        machineId: input.machineId,
-        customLabel: nextCustomLabel,
-        alias: nextAlias,
-        updatedAt: input.updatedAt
-      };
-    }
-    return saved;
+    return {
+      machineId: input.machineId,
+      customLabel: nextCustomLabel,
+      alias: nextAlias,
+      updatedAt: input.updatedAt
+    };
   }
 
   saveSnapshot(input: {

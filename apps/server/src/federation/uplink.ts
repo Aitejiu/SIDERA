@@ -1,4 +1,4 @@
-import { createHash, randomUUID, type KeyObject } from 'node:crypto';
+import { createHash, randomBytes, randomUUID, type KeyObject } from 'node:crypto';
 import {
   chmodSync,
   closeSync,
@@ -54,6 +54,7 @@ import {
 } from '../workspace-inspector.js';
 import type { WorkspaceRootRegistry } from '../workspace-root-registry.js';
 import {
+  FEDERATION_HOP_TOKEN_HEADER,
   FEDERATION_PROTOCOL_VERSION,
   FEDERATION_UPGRADE_PROTOCOL,
   FederationFrameDecoder,
@@ -1157,11 +1158,20 @@ export type AssetOperationFailure = {
 };
 
 function isSkillResourceSummary(resource: ResourceSummary): boolean {
-  return (
-    resource.kind === 'skill' ||
-    (resource.package !== undefined && resource.package.format === 'sidera-skill-v1')
-  );
+  return resource.kind === 'skill';
 }
+
+const federationHopTokens = new WeakMap<object, string>();
+
+export function ensureFederationHopToken(deps: object): string {
+  const existing = federationHopTokens.get(deps);
+  if (existing !== undefined) return existing;
+  const token = randomBytes(32).toString('base64url');
+  federationHopTokens.set(deps, token);
+  return token;
+}
+
+
 
 function skillSlugForResource(resource: ResourceSummary): string {
   const configured = resource.configuration.skillSlug;
@@ -1180,21 +1190,15 @@ function packageHashForResource(resource: ResourceSummary): string | null {
 
 function findDistributableSkillResource(
   resources: readonly ResourceSummary[],
-  slugRaw: string,
-  name: string
+  slugRaw: string
 ): ResourceSummary | undefined {
   const slugKey = normalizeSkillSlugForAsset(slugRaw) || slugRaw.toLowerCase();
-  const nameKey = normalizeSkillSlugForAsset(name);
   return resources
     .filter((resource) => isSkillResourceSummary(resource) && !resource.archived)
     .find((resource) => {
       const rawSlug = skillSlugForResource(resource);
       const resourceSlugKey = normalizeSkillSlugForAsset(rawSlug) || rawSlug.toLowerCase();
-      return (
-        resourceSlugKey === slugKey ||
-        resource.name === name ||
-        (nameKey !== '' && normalizeSkillSlugForAsset(resource.name) === nameKey)
-      );
+      return resourceSlugKey === slugKey;
     });
 }
 
@@ -1440,7 +1444,7 @@ export async function applyDistributedAsset(
       }
       validateSkillPackage(skill.packageInput);
       let allResources = await deps.catalog.service.listResources({ includeArchived: false });
-      const existing = findDistributableSkillResource(allResources, skill.skillSlug, skill.name);
+      const existing = findDistributableSkillResource(allResources, skill.skillSlug);
       if (existing !== undefined) {
         const currentHash = packageHashForResource(existing);
         if (currentHash === skill.packageHash) {
@@ -1484,15 +1488,13 @@ export async function applyDistributedAsset(
             }
           );
         }
-        if (currentHash !== skill.packageHash) {
-          const saved = await deps.catalog.service.saveResourcePackage(
-            current.resourceId,
-            current.revision,
-            resourceManageContext(current),
-            skill.packageInput
-          );
-          await advanceMountedRoles(deps.catalog, new Map([[saved.resourceId, saved.revision]]));
-        }
+        const saved = await deps.catalog.service.saveResourcePackage(
+          current.resourceId,
+          current.revision,
+          resourceManageContext(current),
+          skill.packageInput
+        );
+        await advanceMountedRoles(deps.catalog, new Map([[saved.resourceId, saved.revision]]));
         deps.uiEvents.publish({ type: 'catalog.changed', resource: 'resources' });
         return {
           ok: true,
@@ -1510,13 +1512,12 @@ export async function applyDistributedAsset(
           importedFromFederation: true
         }
       });
-      const saved = await deps.catalog.service.saveResourcePackage(
+      await deps.catalog.service.saveResourcePackage(
         created.resourceId,
         created.revision,
         resourceManageContext(created),
         skill.packageInput
       );
-      await advanceMountedRoles(deps.catalog, new Map([[saved.resourceId, saved.revision]]));
       deps.uiEvents.publish({ type: 'catalog.changed', resource: 'resources' });
       return {
         ok: true,
@@ -1564,13 +1565,8 @@ export async function applyDistributedAsset(
     const warnings: string[] = [];
     let skillsChanged = false;
     if (request.includeBoundSkills) {
-      const advancedRevisions = new Map<string, number>();
       for (const bound of request.boundSkills) {
-        const existingSkill = findDistributableSkillResource(
-          allResources,
-          bound.skillSlug,
-          bound.name
-        );
+        const existingSkill = findDistributableSkillResource(allResources, bound.skillSlug);
         if (existingSkill !== undefined) {
           const currentHash = packageHashForResource(existingSkill);
           if (bound.distributable && bound.package !== undefined) {
@@ -1603,17 +1599,13 @@ export async function applyDistributedAsset(
             importedFromFederation: true
           }
         });
-        const savedSkill = await deps.catalog.service.saveResourcePackage(
+        await deps.catalog.service.saveResourcePackage(
           createdSkill.resourceId,
           createdSkill.revision,
           resourceManageContext(createdSkill),
           bound.package.packageInput
         );
-        advancedRevisions.set(savedSkill.resourceId, savedSkill.revision);
         skillsChanged = true;
-      }
-      if (advancedRevisions.size > 0) {
-        await advanceMountedRoles(deps.catalog, advancedRevisions);
       }
       if (skillsChanged) {
         allResources = await deps.catalog.service.listResources({ includeArchived: false });
@@ -1622,7 +1614,7 @@ export async function applyDistributedAsset(
 
     const resolvedRefs: ResourceRef[] = [];
     for (const slug of roleSpec.boundSkillSlugs) {
-      const resource = findDistributableSkillResource(allResources, slug, slug);
+      const resource = findDistributableSkillResource(allResources, slug);
       if (resource !== undefined) {
         resolvedRefs.push({ resourceId: resource.resourceId, revision: resource.revision });
       } else {
@@ -1652,9 +1644,7 @@ export async function applyDistributedAsset(
           description: roleSpec.description,
           instructions: roleSpec.instructions,
           avatar: roleSpec.avatar ?? null,
-          ...(roleSpec.permissionMode === undefined
-            ? {}
-            : { permissionMode: roleSpec.permissionMode as ExecutionPermissionMode }),
+          permissionMode: (roleSpec.permissionMode ?? null) as ExecutionPermissionMode | null,
           resources: [...mergedRefs.values()]
         }
       );
@@ -1888,7 +1878,8 @@ function sanitizeForwardResponseHeaders(
 function buildLocalInjectHeaders(
   incomingHeaders: Readonly<Record<string, string | string[]>>,
   authMode: FederatedAuthMode,
-  federatedInternalSecret: string
+  federatedInternalSecret: string,
+  hopToken?: string
 ): Record<string, string | string[]> {
   const out: Record<string, string | string[]> = {};
   for (const [k, v] of Object.entries(incomingHeaders)) {
@@ -1914,6 +1905,9 @@ function buildLocalInjectHeaders(
     out['x-sidera-federated-internal'] = federatedInternalSecret;
     out['x-sidera-federated-auth-mode'] = 'paired_device';
   }
+  if (hopToken !== undefined) {
+    out[FEDERATION_HOP_TOKEN_HEADER] = hopToken;
+  }
   return out;
 }
 
@@ -1925,6 +1919,7 @@ export async function injectLocalForward(
     readonly headers: Readonly<Record<string, string | string[]>>;
     readonly authMode: FederatedAuthMode;
     readonly payload?: Buffer | PassThrough;
+    readonly markFederatedHop?: boolean;
   }
 ): Promise<{
   readonly statusCode: number;
@@ -1936,7 +1931,8 @@ export async function injectLocalForward(
   const injectHeaders = buildLocalInjectHeaders(
     input.headers,
     input.authMode,
-    deps.federatedInternalSecret
+    deps.federatedInternalSecret,
+    input.markFederatedHop === true ? ensureFederationHopToken(deps) : undefined
   );
   const res = await deps.app.inject({
     method: input.method as 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE' | 'HEAD' | 'OPTIONS',
@@ -2062,7 +2058,6 @@ export class FederationUplink {
   readonly #onIdentityUpdate?: (
     frame: Extract<FederationFrame, { type: 'identity_update' }>
   ) => void;
-  readonly #onConnectionChange?: (connected: boolean) => void;
   readonly #getSelfAlias?: () => string | null;
   readonly #outgoingStreams = new Map<string, UplinkHttpStreamHandlers>();
   #config: PersistedUplinkConfig | null = null;
@@ -2100,7 +2095,6 @@ export class FederationUplink {
       readonly onIdentityUpdate?: (
         frame: Extract<FederationFrame, { type: 'identity_update' }>
       ) => void;
-      readonly onConnectionChange?: (connected: boolean) => void;
       readonly getSelfAlias?: () => string | null;
     } = {}
   ) {
@@ -2108,12 +2102,11 @@ export class FederationUplink {
     this.#onSignal = options.onSignal;
     this.#onPanoramaSync = options.onPanoramaSync;
     this.#onIdentityUpdate = options.onIdentityUpdate;
-    this.#onConnectionChange = options.onConnectionChange;
     this.#getSelfAlias = options.getSelfAlias;
     this.#config = readPersistedUplinkConfig(deps.dataDir);
   }
 
-  updateHubIdentity(label: string | undefined, alias?: string | null): void {
+  updateHubIdentity(label: string | undefined): void {
     if (this.#config === null) return;
     const nextLabel =
       typeof label === 'string' && label.trim() !== '' ? label.trim() : this.#config.hubMachineLabel;
@@ -2124,7 +2117,11 @@ export class FederationUplink {
     } catch {
       // Best-effort persistence; in-memory status still reflects the updated Hub label.
     }
-    void alias;
+  }
+
+  notifyLocalStateMutated(): void {
+    if (this.#closing) return;
+    this.#scheduleSnapshotPush();
   }
 
   sendIdentityUpdate(patch: {
@@ -2445,11 +2442,7 @@ export class FederationUplink {
       clearTimeout(this.#snapshotTimer);
       this.#snapshotTimer = undefined;
     }
-    const wasConnected = this.#connected;
     this.#connected = false;
-    if (wasConnected) {
-      this.#onConnectionChange?.(false);
-    }
     for (const [id, handlers] of this.#outgoingStreams) {
       this.#outgoingStreams.delete(id);
       handlers.onEnd('Federation uplink disconnected.');
@@ -2551,7 +2544,12 @@ export class FederationUplink {
 
       const decoder = new FederationFrameDecoder(
         (frame, payload) => {
-          void this.#handleFrame(socket, frame, payload);
+          void this.#handleFrame(socket, frame, payload).catch((error: unknown) => {
+            this.#lastError = error instanceof Error ? error.message : String(error);
+            if (this.#socket === socket && !socket.destroyed) {
+              socket.destroy();
+            }
+          });
         },
         (err) => {
           this.#lastError = err.message;
@@ -2638,12 +2636,15 @@ export class FederationUplink {
 
     switch (frame.type) {
       case 'hello_ack': {
-        const wasConnected = this.#connected;
         this.#connected = true;
         this.#reconnectAttempt = 0;
         this.#lastError = null;
         this.#lastConnectedAt = (this.#deps.now?.() ?? new Date()).toISOString();
-        if (this.#config !== null && frame.hubMachineLabel.trim() !== '') {
+        if (
+          this.#config !== null &&
+          typeof frame.hubMachineLabel === 'string' &&
+          frame.hubMachineLabel.trim() !== ''
+        ) {
           if (frame.hubMachineLabel !== this.#config.hubMachineLabel) {
             this.updateHubIdentity(frame.hubMachineLabel);
           }
@@ -2656,18 +2657,23 @@ export class FederationUplink {
         for (const waiter of this.#connectWaiters.splice(0)) {
           waiter.resolve();
         }
-        if (!wasConnected) {
-          this.#onConnectionChange?.(true);
-        }
         void this.pushSnapshotNow();
         break;
       }
       case 'panorama_sync': {
-        this.#onPanoramaSync?.(frame.panorama);
+        if (
+          typeof frame.panorama === 'object' &&
+          frame.panorama !== null &&
+          Array.isArray(frame.panorama.machines)
+        ) {
+          this.#onPanoramaSync?.(frame.panorama);
+        }
         break;
       }
       case 'identity_update': {
-        this.#onIdentityUpdate?.(frame);
+        if (typeof frame.machineId === 'string') {
+          this.#onIdentityUpdate?.(frame);
+        }
         break;
       }
       case 'http_res_head': {
@@ -2689,14 +2695,39 @@ export class FederationUplink {
         break;
       }
       case 'asset_export': {
+        if (
+          typeof frame.rpcId !== 'string' ||
+          (frame.kind !== 'role' && frame.kind !== 'skill') ||
+          typeof frame.sourceId !== 'string'
+        ) {
+          writeFederationFrame(socket, {
+            type: 'asset_export_res',
+            rpcId: typeof frame.rpcId === 'string' ? frame.rpcId : '',
+            ok: false,
+            statusCode: 400,
+            error: 'invalid_request',
+            message: 'Malformed asset_export frame.'
+          });
+          break;
+        }
         const exported = await exportDistributableAsset(this.#deps, frame.kind, frame.sourceId);
         if (exported.ok) {
-          writeFederationFrame(socket, {
+          const sent = writeFederationFrame(socket, {
             type: 'asset_export_res',
             rpcId: frame.rpcId,
             ok: true,
             asset: exported.asset
           });
+          if (!sent) {
+            writeFederationFrame(socket, {
+              type: 'asset_export_res',
+              rpcId: frame.rpcId,
+              ok: false,
+              statusCode: 413,
+              error: 'asset_too_large',
+              message: 'Exported asset exceeds federation frame size limit.'
+            });
+          }
         } else {
           writeFederationFrame(socket, {
             type: 'asset_export_res',
@@ -2710,17 +2741,30 @@ export class FederationUplink {
         break;
       }
       case 'asset_apply': {
+        if (typeof frame.rpcId !== 'string') break;
         const applied = await applyDistributedAsset(this.#deps, frame.request);
         if (applied.ok) {
           if (applied.result.status === 'installed' || applied.result.status === 'updated') {
             await this.pushSnapshotNow();
+          } else if (applied.result.status === 'already_identical') {
+            this.#scheduleSnapshotPush();
           }
-          writeFederationFrame(socket, {
+          const sent = writeFederationFrame(socket, {
             type: 'asset_apply_res',
             rpcId: frame.rpcId,
             ok: true,
             result: applied.result
           });
+          if (!sent) {
+            writeFederationFrame(socket, {
+              type: 'asset_apply_res',
+              rpcId: frame.rpcId,
+              ok: false,
+              statusCode: 413,
+              error: 'asset_too_large',
+              message: 'Asset apply response exceeds federation frame size limit.'
+            });
+          }
         } else {
           writeFederationFrame(socket, {
             type: 'asset_apply_res',
@@ -2870,10 +2914,20 @@ export class FederationUplink {
     frame: Extract<FederationFrame, { type: 'http_req' }>,
     payload?: Buffer
   ): Promise<void> {
+    if (
+      typeof frame.streamId !== 'string' ||
+      typeof frame.method !== 'string' ||
+      typeof frame.path !== 'string'
+    ) {
+      return;
+    }
     const selfId = this.#deps.remoteAccess.getSettings().machineId;
     if (frame.hopCount !== undefined && frame.hopCount >= 1) {
       const pathname = frame.path.split('?', 1)[0] ?? '';
       if (
+        typeof frame.streamId !== 'string' ||
+        typeof frame.method !== 'string' ||
+        typeof frame.path !== 'string' ||
         frame.hopCount > 1 ||
         frame.targetMachineId !== selfId ||
         pathname === '/api/m' ||
@@ -2925,11 +2979,20 @@ export class FederationUplink {
     });
 
     try {
+      const forcedAuthMode: FederatedAuthMode =
+        frame.hopCount !== undefined && frame.hopCount >= 1
+          ? 'paired_device'
+          : frame.authMode;
+      const incomingHeaders =
+        typeof frame.headers === 'object' && frame.headers !== null
+          ? frame.headers
+          : {};
       const forwarded = await injectLocalForward(this.#deps, {
         method: frame.method,
         path: frame.path,
-        headers: frame.headers,
-        authMode: frame.authMode,
+        headers: incomingHeaders,
+        authMode: forcedAuthMode,
+        markFederatedHop: true,
         ...(bodyStream !== undefined ? { payload: bodyStream } : payload !== undefined ? { payload } : {})
       });
       if (aborted || this.#socket !== socket) {

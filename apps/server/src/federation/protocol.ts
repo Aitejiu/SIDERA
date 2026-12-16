@@ -11,6 +11,7 @@ export const FEDERATION_UPGRADE_PROTOCOL = 'sidera-federation/1';
 export const MAX_FRAME_HEADER_BYTES = 2 * 1024 * 1024;
 export const MAX_FRAME_PAYLOAD_BYTES = 16 * 1024 * 1024;
 export const MAX_SNAPSHOT_BYTES = 1024 * 1024;
+export const FEDERATION_HOP_TOKEN_HEADER = 'x-sidera-federated-hop-token';
 
 export type FederatedAuthMode = 'local_loopback' | 'paired_device';
 
@@ -111,7 +112,8 @@ export interface DistributionTargetResult {
     | 'updated'
     | 'already_identical'
     | 'conflict_exists'
-    | 'skipped_offline';
+    | 'skipped_offline'
+    | 'error';
   readonly targetObjectId?: string;
   readonly existingObjectId?: string;
   readonly existingFingerprint?: string;
@@ -243,6 +245,26 @@ export interface PanoramaSkillAsset {
   }[];
 }
 
+export function sanitizeFederationLabel(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const cleaned = value
+    .replace(/[\u0000-\u001f\u007f]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 64);
+  return cleaned === '' ? null : cleaned;
+}
+
+export function sanitizeFederationAlias(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const cleaned = value
+    .replace(/[\u0000-\u001f\u007f]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 16);
+  return cleaned === '' ? null : cleaned;
+}
+
 export function normalizeRoleNameForAsset(name: string): string {
   return name.normalize('NFKC').trim().toLowerCase().replace(/\s+/g, ' ');
 }
@@ -293,7 +315,6 @@ export type FederationFrame =
       readonly hubMachineId: string;
       readonly hubMachineLabel: string;
       readonly p2pVerifyPublicKey: string;
-      readonly hubMachineAlias?: string | null;
     }
   | {
       readonly type: 'identity_update';

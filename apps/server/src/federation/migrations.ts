@@ -81,9 +81,7 @@ export const SERVER_FEDERATION_MIGRATIONS: readonly ModuleMigration[] = [
         custom_label TEXT,
         alias TEXT,
         updated_at TEXT NOT NULL
-      );`,
-      `CREATE INDEX IF NOT EXISTS idx_server_federation_machine_aliases_updated
-        ON server_federation_machine_aliases (updated_at);`
+      );`
     ]
   }
 ];

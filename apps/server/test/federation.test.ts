@@ -18,11 +18,14 @@ import path from 'node:path';
 
 import { afterEach, describe, expect, it } from 'vitest';
 
+import type { CredentialRef, SecretStore } from '@sidera/catalog';
+
 import { createSideraApp, type SideraApp } from '../src/app.js';
 import { parseCliArgs } from '../src/cli/parser.js';
 import { resolveServerConfig, SideraConfigError } from '../src/config.js';
 import { launchSidera } from '../src/main.js';
 import {
+  FEDERATION_PROTOCOL_VERSION,
   FederationFrameDecoder,
   HttpPeerTransportAdapter,
   PeerTransportSelector,
@@ -2850,4 +2853,1371 @@ describe('Wave H fleet panorama, identity sync, single-hop proxy, and conditiona
       expect(res.json().error).toBe('invalid_request');
     }
   }, 35_000);
+
+  class MemorySecretStore implements SecretStore {
+    readonly values = new Map<string, string>();
+
+    async putNew(ref: CredentialRef, secret: string): Promise<void> {
+      this.values.set(ref.credentialId, secret);
+    }
+
+    async replaceOwned(ref: CredentialRef, secret: string): Promise<void> {
+      this.values.set(ref.credentialId, secret);
+    }
+
+    async read(ref: CredentialRef): Promise<string> {
+      const value = this.values.get(ref.credentialId);
+      if (value === undefined) throw new Error('missing secret');
+      return value;
+    }
+
+    async deleteOwned(ref: CredentialRef): Promise<void> {
+      this.values.delete(ref.credentialId);
+    }
+  }
+
+  interface RawTunnelClient {
+    readonly socket: net.Socket;
+    readonly frames: FederationFrame[];
+    readonly send: (frame: FederationFrame, payload?: Buffer) => void;
+    readonly waitFor: (
+      predicate: (frame: FederationFrame) => boolean,
+      timeoutMs?: number
+    ) => Promise<FederationFrame>;
+    readonly close: () => void;
+  }
+
+  async function openRawTunnelClient(
+    port: number,
+    machineToken: string,
+    onFrame?: (frame: FederationFrame, payload: Buffer | undefined) => void
+  ): Promise<RawTunnelClient> {
+    const socket = net.connect(port, '127.0.0.1');
+    await new Promise<void>((resolve, reject) => {
+      socket.once('connect', () => resolve());
+      socket.once('error', reject);
+    });
+    const frames: FederationFrame[] = [];
+    const waiters: Array<{
+      readonly predicate: (frame: FederationFrame) => boolean;
+      readonly resolve: (frame: FederationFrame) => void;
+      readonly reject: (error: Error) => void;
+      readonly timer: ReturnType<typeof setTimeout>;
+    }> = [];
+    const writer = (frame: FederationFrame, payload?: Buffer): void => {
+      socket.write(payload !== undefined ? encodeFederationFrame(frame, payload) : encodeFederationFrame(frame));
+    };
+    const decoder = new FederationFrameDecoder(
+      (frame, payload) => {
+        frames.push(frame);
+        if (onFrame !== undefined) onFrame(frame, payload);
+        for (const waiter of [...waiters]) {
+          if (waiter.predicate(frame)) {
+            clearTimeout(waiter.timer);
+            waiters.splice(waiters.indexOf(waiter), 1);
+            waiter.resolve(frame);
+          }
+        }
+      },
+      () => undefined
+    );
+    let upgradeBuffer = Buffer.alloc(0);
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('raw tunnel upgrade timeout')), 3_000);
+      const onData = (chunk: Buffer): void => {
+        upgradeBuffer = Buffer.concat([upgradeBuffer, chunk]);
+        const idx = upgradeBuffer.indexOf('\r\n\r\n');
+        if (idx < 0) return;
+        const headText = upgradeBuffer.subarray(0, idx).toString('utf8');
+        if (!headText.includes(' 101 ')) {
+          clearTimeout(timer);
+          reject(new Error(`raw tunnel upgrade rejected: ${headText}`));
+          return;
+        }
+        clearTimeout(timer);
+        socket.off('data', onData);
+        socket.on('data', (next: Buffer) => decoder.push(next));
+        const rest = upgradeBuffer.subarray(idx + 4);
+        if (rest.byteLength > 0) decoder.push(rest);
+        resolve();
+      };
+      socket.on('data', onData);
+      socket.once('error', (error) => {
+        clearTimeout(timer);
+        reject(error);
+      });
+      socket.write(
+        `GET /api/federation/tunnel HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: Upgrade\r\nUpgrade: sidera-federation/1\r\nAuthorization: Bearer ${machineToken}\r\n\r\n`
+      );
+    });
+    const waitFor = (
+      predicate: (frame: FederationFrame) => boolean,
+      timeoutMs = 4_000
+    ): Promise<FederationFrame> => {
+      const existing = frames.find(predicate);
+      if (existing !== undefined) return Promise.resolve(existing);
+      return new Promise<FederationFrame>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          const idx = waiters.findIndex((entry) => entry.resolve === resolve);
+          if (idx >= 0) waiters.splice(idx, 1);
+          reject(new Error('Timed out waiting for raw tunnel frame.'));
+        }, timeoutMs);
+        waiters.push({
+          predicate,
+          resolve,
+          reject,
+          timer
+        });
+      });
+    };
+    return { socket, frames, send: writer, waitFor, close: () => socket.destroy() };
+  }
+
+  async function createRawTunnelMachine(
+    hubNode: { readonly app: SideraApp; readonly baseUrl: string; readonly port: number },
+    machineId: string,
+    label: string,
+    onFrame?: (frame: FederationFrame, payload: Buffer | undefined, send: (frame: FederationFrame, payload?: Buffer) => void) => void
+  ): Promise<{
+    readonly machineId: string;
+    readonly machineToken: string;
+    readonly client: RawTunnelClient;
+  }> {
+    const enr = await hubNode.app.app.inject({
+      method: 'POST',
+      url: '/api/federation/enrollments',
+      payload: { labelHint: label }
+    });
+    expect(enr.statusCode).toBe(201);
+    const claimRes = await fetch(`${hubNode.baseUrl}/api/federation/enrollments/claim`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        enrollmentToken: enr.json().data.enrollmentToken,
+        machineId,
+        label,
+        hostname: 'raw.local',
+        platform: 'darwin',
+        endpoints: []
+      })
+    });
+    expect(claimRes.status).toBe(200);
+    const machineToken = (await claimRes.json()).data.machineToken as string;
+    let client: RawTunnelClient | undefined;
+    client = await openRawTunnelClient(hubNode.port, machineToken, (frame, payload) => {
+      onFrame?.(frame, payload, (responseFrame, responsePayload) => {
+        if (client !== undefined && !client.socket.destroyed) {
+          client.send(responseFrame, responsePayload);
+        }
+      });
+    });
+    client.send({
+      type: 'hello',
+      protocolVersion: FEDERATION_PROTOCOL_VERSION,
+      machineId,
+      label,
+      hostname: 'raw.local',
+      platform: 'darwin',
+      endpoints: []
+    });
+    await client.waitFor((frame) => frame.type === 'hello_ack');
+    return { machineId, machineToken, client };
+  }
+
+  async function createCredentialWithRotatedSecret(
+    app: SideraApp,
+    alias: string,
+    secret: string
+  ): Promise<void> {
+    const created = await app.app.inject({
+      method: 'POST',
+      url: '/api/credentials',
+      payload: { alias, source: 'macos_keychain' }
+    });
+    expect(created.statusCode).toBe(201);
+    const credential = created.json().data as { credentialId: string; version: number };
+    const rotated = await app.app.inject({
+      method: 'PUT',
+      url: `/api/credentials/${credential.credentialId}/secret`,
+      payload: { expectedVersion: credential.version, secret }
+    });
+    expect(rotated.statusCode).toBe(200);
+    expect(rotated.json().data.status).toBe('active');
+  }
+
+  it('H1-QA-01/02: REST writes auto-converge snapshot and panorama sync without pushSnapshotNow, and activated credential secrets never appear in panorama', async () => {
+    const hubDir = temporaryDirectory('sidera-waveh-qa01-hub-');
+    const hubSecretStore = new MemorySecretStore();
+    const spokeASecretStore = new MemorySecretStore();
+    const hubNode = await setupFleetNode(hubDir, { catalogSecretStore: hubSecretStore });
+    const hub = hubNode.app;
+    const hubId = hub.remoteAccess.getSettings().machineId;
+    const spokeA = await connectSpoke(hubNode, 'SpokeA', {
+      catalogSecretStore: spokeASecretStore
+    });
+    const spokeB = await connectSpoke(hubNode, 'SpokeB');
+    await waitFleetOnline(hub, [spokeA.id, spokeB.id]);
+
+    // REST writes on Spoke A: role, skill resource, skill package, credential secret.
+    const roleOnA = await spokeA.app.app.inject({
+      method: 'POST',
+      url: '/api/roles',
+      payload: {
+        name: 'REST Auto Role',
+        description: 'Created via REST on Spoke A',
+        instructions: 'REST instructions on Spoke A'
+      }
+    });
+    expect(roleOnA.statusCode).toBe(201);
+    const resourceOnA = await spokeA.app.app.inject({
+      method: 'POST',
+      url: '/api/resources',
+      payload: {
+        kind: 'skill',
+        name: 'rest-auto-skill',
+        description: 'REST auto skill',
+        ownership: { kind: 'shared' },
+        configuration: { skillSlug: 'rest-auto-skill' }
+      }
+    });
+    expect(resourceOnA.statusCode).toBe(201);
+    const createdResource = resourceOnA.json().data as { resourceId: string; revision: number };
+    const packageOnA = await spokeA.app.app.inject({
+      method: 'PUT',
+      url: `/api/resources/${createdResource.resourceId}/package`,
+      payload: {
+        expectedRevision: createdResource.revision,
+        package: {
+          format: 'sidera-skill-v1',
+          files: [
+            {
+              path: 'SKILL.md',
+              encoding: 'utf8',
+              content: '---\nname: rest-auto-skill\ndescription: REST auto skill\n---\n# REST Auto\n'
+            }
+          ]
+        }
+      }
+    });
+    expect(packageOnA.statusCode).toBe(200);
+    await createCredentialWithRotatedSecret(
+      spokeA.app,
+      'Spoke A Canary Credential',
+      'CANARY_QA02_SPOKE_A_SECRET'
+    );
+
+    // REST write on Hub: role + credential secret.
+    const roleOnHub = await hub.app.inject({
+      method: 'POST',
+      url: '/api/roles',
+      payload: {
+        name: 'Hub Auto Role',
+        description: 'Created via REST on Hub',
+        instructions: 'REST instructions on Hub'
+      }
+    });
+    expect(roleOnHub.statusCode).toBe(201);
+    await createCredentialWithRotatedSecret(
+      hub,
+      'Hub Canary Credential',
+      'CANARY_QA02_HUB_SECRET'
+    );
+
+    // NO pushSnapshotNow() calls: wait for throttled snapshot_push -> Hub panorama_sync convergence.
+    const hubPanorama = await waitFor(
+      async () => getPanorama(hub),
+      (p: {
+        machines: Array<{ machineId: string }>;
+        roleAssets: Array<{ name: string; instances: Array<{ machineId: string }> }>;
+        skillAssets: Array<{ skillSlug: string; instances: Array<{ machineId: string; packageHash: string | null }> }>;
+      }) => {
+        const restRole = p.roleAssets.find((asset) => asset.name === 'REST Auto Role');
+        const hubRole = p.roleAssets.find((asset) => asset.name === 'Hub Auto Role');
+        const restSkill = p.skillAssets.find((asset) => asset.skillSlug === 'rest-auto-skill');
+        return (
+          p.machines.length === 3 &&
+          restRole?.instances.some((instance) => instance.machineId === spokeA.id) === true &&
+          hubRole !== undefined &&
+          restSkill?.instances.some(
+            (instance) => instance.machineId === spokeA.id && instance.packageHash !== null
+          ) === true
+        );
+      },
+      10_000,
+      'Hub panorama auto-converges from REST writes without pushSnapshotNow'
+    );
+
+    const spokeBPanorama = await waitFor(
+      async () => getPanorama(spokeB.app),
+      (p: {
+        roleAssets: Array<{ name: string; instances: Array<{ machineId: string }> }>;
+        skillAssets: Array<{ skillSlug: string; instances: Array<{ machineId: string }> }>;
+      }) =>
+        p.roleAssets.some(
+          (asset) =>
+            asset.name === 'REST Auto Role' &&
+            asset.instances.some((instance) => instance.machineId === spokeA.id)
+        ) &&
+        p.roleAssets.some((asset) => asset.name === 'Hub Auto Role') &&
+        p.skillAssets.some(
+          (asset) =>
+            asset.skillSlug === 'rest-auto-skill' &&
+            asset.instances.some((instance) => instance.machineId === spokeA.id)
+        ),
+      8_000,
+      'Sibling Spoke panorama receives Hub broadcast of Spoke A REST writes'
+    );
+
+    const spokeAPanorama = await waitFor(
+      async () => getPanorama(spokeA.app),
+      (p: { roleAssets: Array<{ name: string }> }) =>
+        p.roleAssets.some((asset) => asset.name === 'Hub Auto Role') &&
+        p.roleAssets.some((asset) => asset.name === 'REST Auto Role'),
+      8_000,
+      'Spoke A panorama includes both Hub and local REST writes'
+    );
+
+    for (const panorama of [hubPanorama, spokeBPanorama, spokeAPanorama]) {
+      const serialized = JSON.stringify(panorama);
+      for (const canary of [
+        'CANARY_QA02_SPOKE_A_SECRET',
+        'CANARY_QA02_HUB_SECRET'
+      ]) {
+        expect(serialized.includes(canary), `panorama leaked ${canary}`).toBe(false);
+      }
+    }
+    expect(hubSecretStore.values.size).toBe(1);
+    expect(spokeASecretStore.values.size).toBe(1);
+  }, 25_000);
+
+  it('H1-CR-01: tunnel-injected federation mutations carry the hop token and cannot re-forward upstream', async () => {
+    const hubDir = temporaryDirectory('sidera-waveh-cr01-hub-');
+    const hubNode = await setupFleetNode(hubDir);
+    const hub = hubNode.app;
+    const hubId = hub.remoteAccess.getSettings().machineId;
+    const spokeA = await connectSpoke(hubNode, 'SpokeA');
+    await waitFleetOnline(hub, [spokeA.id]);
+
+    const viaTunnel = async (
+      method: 'GET' | 'POST' | 'PATCH',
+      path: string,
+      payload?: unknown
+    ): Promise<{ statusCode: number; error?: string }> => {
+      const res = await hub.app.inject({
+        method,
+        url: `/api/m/${spokeA.id}${path.replace(/^\/api/, '')}`,
+        ...(payload === undefined ? {} : { payload })
+      });
+      const body = res.json() as { error?: string; message?: string };
+      return { statusCode: res.statusCode, ...(body.error === undefined ? {} : { error: body.error }) };
+    };
+
+    const distributeViaTunnel = await viaTunnel('POST', '/api/federation/catalog/distribute', {
+      fromMachineId: spokeA.id,
+      toMachineIds: [hubId],
+      kind: 'role',
+      sourceId: '00000000-0000-4000-8000-000000000000',
+      mode: 'create_only'
+    });
+    expect(distributeViaTunnel.statusCode).toBe(400);
+    expect(distributeViaTunnel.error).toBe('federation_hop_limit_exceeded');
+
+    const syncViaTunnel = await viaTunnel('POST', '/api/federation/catalog-sync', {
+      fromMachineId: spokeA.id,
+      toMachineId: hubId,
+      roleIds: ['00000000-0000-4000-8000-000000000000']
+    });
+    expect(syncViaTunnel.statusCode).toBe(400);
+    expect(syncViaTunnel.error).toBe('federation_hop_limit_exceeded');
+
+    const outboxPostViaTunnel = await viaTunnel('POST', '/api/federation/outbox', {
+      machineId: hubId,
+      kind: 'chat_message',
+      chatId: randomUUID(),
+      text: 'through tunnel'
+    });
+    expect(outboxPostViaTunnel.statusCode).toBe(400);
+    expect(outboxPostViaTunnel.error).toBe('federation_hop_limit_exceeded');
+
+    const outboxGetViaTunnel = await viaTunnel(
+      'GET',
+      `/api/federation/outbox?machineId=${encodeURIComponent(hubId)}`
+    );
+    expect(outboxGetViaTunnel.statusCode).toBe(400);
+    expect(outboxGetViaTunnel.error).toBe('federation_hop_limit_exceeded');
+
+    const transferViaTunnel = await viaTunnel('POST', '/api/federation/transfers', {
+      fromMachineId: spokeA.id,
+      toMachineId: hubId,
+      sourcePath: '/tmp/not-used'
+    });
+    expect(transferViaTunnel.statusCode).toBe(400);
+    expect(transferViaTunnel.error).toBe('federation_hop_limit_exceeded');
+
+    const patchViaTunnel = await viaTunnel(
+      'PATCH',
+      `/api/federation/machines/${encodeURIComponent(hubId)}`,
+      { alias: 'blocked' }
+    );
+    expect(patchViaTunnel.statusCode).toBe(400);
+    expect(patchViaTunnel.error).toBe('federation_hop_limit_exceeded');
+
+    // Sanity: direct local Spoke API (no hop token) still forwards to Hub normally.
+    const localSync = await spokeA.app.app.inject({
+      method: 'POST',
+      url: '/api/federation/catalog-sync',
+      payload: {
+        fromMachineId: hubId,
+        toMachineId: spokeA.id,
+        roleIds: []
+      }
+    });
+    expect(localSync.statusCode).toBe(400);
+    expect(localSync.json().error).toBe('invalid_request');
+  }, 20_000);
+
+  it('H1-CR-02: sanitizes tunnel/PATCH labels, preserves offline renames, aligns hello identity, and patches Hub before first panorama sync', async () => {
+    const hubDir = temporaryDirectory('sidera-waveh-cr02-hub-');
+    const hubNode = await setupFleetNode(hubDir);
+    const hub = hubNode.app;
+    const hubId = hub.remoteAccess.getSettings().machineId;
+    const spokeA = await connectSpoke(hubNode, 'SpokeA');
+    await waitFleetOnline(hub, [spokeA.id]);
+
+    const patchA = await hub.app.inject({
+      method: 'PATCH',
+      url: `/api/federation/machines/${spokeA.id}`,
+      payload: { label: 'Line\nOne\tNode', alias: ' A\tB ' }
+    });
+    expect(patchA.statusCode).toBe(200);
+    expect(patchA.json().data.machine).toMatchObject({ label: 'Line One Node', alias: 'A B' });
+    await waitFor(
+      async () =>
+        (await spokeA.app.app.inject({ method: 'GET', url: '/api/federation/status' })).json().data,
+      (d: { self: { label: string; alias: string | null } }) =>
+        d.self.label === 'Line One Node' && d.self.alias === 'A B',
+      5_000,
+      'Spoke sanitized identity sync'
+    );
+
+    const patchHubSelf = await hub.app.inject({
+      method: 'PATCH',
+      url: `/api/federation/machines/${hubId}`,
+      payload: { label: 'Hub\nName', alias: 'H\tQ' }
+    });
+    expect(patchHubSelf.statusCode).toBe(200);
+    expect(patchHubSelf.json().data.machine).toMatchObject({ label: 'Hub Name', alias: 'H Q' });
+    await waitFor(
+      async () => getPanorama(spokeA.app),
+      (p: { machines: Array<{ machineId: string; label: string; alias: string | null }> }) =>
+        p.machines.some(
+          (machine) =>
+            machine.machineId === hubId && machine.label === 'Hub Name' && machine.alias === 'H Q'
+        ),
+      6_000,
+      'Spoke sees sanitized Hub rename'
+    );
+
+    // Offline rename persists with customLabel/alias and preserves lastSeenAt.
+    const beforeOffline = (
+      await hub.app.inject({ method: 'GET', url: '/api/federation/status' })
+    ).json().data;
+    const lastSeenBefore = beforeOffline.machines.find(
+      (machine: { machineId: string }) => machine.machineId === spokeA.id
+    ).lastSeenAt as string;
+    await spokeA.app.close();
+    openApps.splice(openApps.indexOf(spokeA.app), 1);
+    await waitFor(
+      async () => (await hub.app.inject({ method: 'GET', url: '/api/federation/status' })).json().data,
+      (d: { machines: Array<{ machineId: string; online: boolean }> }) =>
+        d.machines.find((machine) => machine.machineId === spokeA.id)?.online === false,
+      5_000,
+      'Spoke A offline before offline rename'
+    );
+    const offlineRename = await hub.app.inject({
+      method: 'PATCH',
+      url: `/api/federation/machines/${spokeA.id}`,
+      payload: { label: '离线改名', alias: '离线别' }
+    });
+    expect(offlineRename.statusCode).toBe(200);
+    const afterOfflineRename = (
+      await hub.app.inject({ method: 'GET', url: '/api/federation/status' })
+    ).json().data;
+    const offlineEntry = afterOfflineRename.machines.find(
+      (machine: { machineId: string }) => machine.machineId === spokeA.id
+    );
+    expect(offlineEntry).toMatchObject({ label: '离线改名', alias: '离线别' });
+    expect(offlineEntry.lastSeenAt).toBe(lastSeenBefore);
+
+    // Reconnect Spoke A using same dataDir; hello alignment pushes identity_update without losing offline rename.
+    const reconnectedDir = spokeA.dir;
+    const reconnected = await createSideraApp({
+      dataDir: reconnectedDir,
+      runtimeProbeVersion: async () => 'v0.50.0',
+      federationAllowLoopbackPeers: true
+    });
+    openApps.push(reconnected);
+    await listenApp(reconnected);
+    await waitFor(
+      async () =>
+        (await reconnected.app.inject({ method: 'GET', url: '/api/federation/status' })).json().data,
+      (d: { self: { label: string; alias: string | null }; uplink: { connected: boolean } }) =>
+        d.uplink.connected === true &&
+        d.self.label === '离线改名' &&
+        d.self.alias === '离线别',
+      7_000,
+      'Reconnected Spoke A receives Hub authoritative offline rename'
+    );
+
+    // PATCH Hub from a fresh Spoke before its first panorama_sync arrives must return 200, not 404.
+    hub.federation.notifyLocalStateMutated();
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    const spokeB = await connectSpoke(hubNode, 'SpokeB');
+    const patchHubBeforeSync = await spokeB.app.app.inject({
+      method: 'PATCH',
+      url: `/api/federation/machines/${hubId}`,
+      payload: { label: 'Hub Before Sync', alias: '前同步' }
+    });
+    expect(patchHubBeforeSync.statusCode).toBe(200);
+    expect(patchHubBeforeSync.json().data.machine).toMatchObject({
+      machineId: hubId,
+      label: 'Hub Before Sync',
+      alias: '前同步',
+      isSelf: false
+    });
+
+    // Malformed raw tunnel frames must be sanitized/ignored without crashing or unhandled rejections.
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown): void => {
+      unhandled.push(reason);
+    };
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      const raw = await createRawTunnelMachine(
+        hubNode,
+        'mch_raw_sanitize',
+        'RawSanitize'
+      );
+      raw.client.send({
+        type: 'hello',
+        protocolVersion: FEDERATION_PROTOCOL_VERSION,
+        machineId: 'mch_raw_sanitize',
+        label: 123 as unknown as string,
+        hostname: 999 as unknown as string,
+        platform: {} as unknown as string,
+        endpoints: 'oops' as unknown as readonly []
+      });
+      raw.client.send({
+        type: 'identity_update',
+        machineId: 'mch_raw_sanitize',
+        label: { bad: true } as unknown as string,
+        alias: [1, 2] as unknown as string
+      });
+      raw.client.send({
+        type: 'identity_update',
+        machineId: 'mch_raw_sanitize',
+        label: 'Raw\nRenamed',
+        alias: 'R\tX'
+      });
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      const statusAfterMalformed = await hub.app.inject({
+        method: 'GET',
+        url: '/api/federation/status'
+      });
+      expect(statusAfterMalformed.statusCode).toBe(200);
+      await waitFor(
+        async () => (await hub.app.inject({ method: 'GET', url: '/api/federation/status' })).json().data,
+        (d: { machines: Array<{ machineId: string; label: string; alias: string | null }> }) => {
+          const entry = d.machines.find((machine) => machine.machineId === 'mch_raw_sanitize');
+          return entry?.label === 'Raw Renamed' && entry?.alias === 'R X';
+        },
+        4_000,
+        'Raw identity_update sanitized'
+      );
+      raw.client.close();
+      await new Promise((resolve) => setTimeout(resolve, 80));
+      expect(unhandled).toHaveLength(0);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
+  }, 30_000);
+
+  it('H1-CR-03: streaming proxy reports mid-stream tunnel interruption as 502 and rejects duplicate active streamIds', async () => {
+    const hubDir = temporaryDirectory('sidera-waveh-cr03-hub-');
+    const hubNode = await setupFleetNode(hubDir);
+    const hub = hubNode.app;
+    const spokeA = await connectSpoke(hubNode, 'SpokeA');
+    await waitFleetOnline(hub, [spokeA.id]);
+
+    const raw = await createRawTunnelMachine(
+      hubNode,
+      'mch_raw_stream',
+      'RawStream',
+      (frame, _payload, send) => {
+        if (frame.type !== 'http_req') return;
+        send({
+          type: 'http_res_head',
+          streamId: frame.streamId,
+          statusCode: 200,
+          headers: { 'content-type': 'application/json' },
+          isSse: false
+        });
+        const partial = Buffer.from('{"data":[', 'utf8');
+        send(
+          {
+            type: 'http_res_chunk',
+            streamId: frame.streamId,
+            payloadLength: partial.byteLength
+          },
+          partial
+        );
+        send({
+          type: 'http_res_end',
+          streamId: frame.streamId,
+          error: 'upstream_reset_midstream'
+        });
+      }
+    );
+
+    await waitFor(
+      async () => getPanorama(spokeA.app),
+      (p: { machines: Array<{ machineId: string; online: boolean }> }) =>
+        p.machines.some(
+          (machine) => machine.machineId === 'mch_raw_stream' && machine.online === true
+        ),
+      6_000,
+      'Spoke A panorama includes raw tunnel machine'
+    );
+
+    const hubProxy = await hub.app.inject({
+      method: 'GET',
+      url: '/api/m/mch_raw_stream/chats'
+    });
+    expect(hubProxy.statusCode).toBe(502);
+    expect(hubProxy.json().error).toBe('federation_proxy_interrupted');
+    expect(String(hubProxy.json().message)).toContain('upstream_reset_midstream');
+
+    const spokeProxy = await spokeA.app.app.inject({
+      method: 'GET',
+      url: '/api/m/mch_raw_stream/chats'
+    });
+    expect(spokeProxy.statusCode).toBe(502);
+    expect(spokeProxy.json().error).toBe('federation_proxy_interrupted');
+    expect(String(spokeProxy.json().message)).toContain('upstream_reset_midstream');
+
+    // Duplicate active streamId on the same tunnel must be rejected before overwriting state.
+    raw.client.send({
+      type: 'http_req',
+      streamId: 'dup-stream',
+      method: 'GET',
+      path: '/api/ui-events',
+      headers: {},
+      authMode: 'paired_device',
+      end: true,
+      hopCount: 1,
+      targetMachineId: hub.remoteAccess.getSettings().machineId
+    });
+    raw.client.send({
+      type: 'http_req',
+      streamId: 'dup-stream',
+      method: 'GET',
+      path: '/api/chats',
+      headers: {},
+      authMode: 'paired_device',
+      end: true,
+      hopCount: 1,
+      targetMachineId: hub.remoteAccess.getSettings().machineId
+    });
+    await raw.client.waitFor(
+      (frame) =>
+        frame.type === 'http_res_head' &&
+        frame.streamId === 'dup-stream' &&
+        frame.statusCode === 409
+    );
+    raw.client.close();
+  }, 20_000);
+
+  it('H1-CR-04: claim/revoke broadcasts update Spokes and hub switches/disconnect clear cached fleet panorama', async () => {
+    const hubDir = temporaryDirectory('sidera-waveh-cr04-hub1-');
+    const hubNode = await setupFleetNode(hubDir);
+    const hub = hubNode.app;
+    const hubId = hub.remoteAccess.getSettings().machineId;
+    await hub.modules.catalog.service.createRole({
+      name: 'Hub One Role',
+      description: 'Hub one',
+      instructions: 'Hub one instructions'
+    });
+    const spokeA = await connectSpoke(hubNode, 'SpokeA');
+    await waitFleetOnline(hub, [spokeA.id]);
+
+    // Offline claim broadcast makes ghost visible on Spokes without snapshot push.
+    const enrGhost = await hub.app.inject({
+      method: 'POST',
+      url: '/api/federation/enrollments',
+      payload: { labelHint: 'GhostCr04' }
+    });
+    const ghostClaim = await fetch(`${hubNode.baseUrl}/api/federation/enrollments/claim`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        enrollmentToken: enrGhost.json().data.enrollmentToken,
+        machineId: 'mch_ghost_cr04',
+        label: 'GhostCr04',
+        hostname: 'ghost-cr04.local',
+        platform: 'linux',
+        endpoints: []
+      })
+    });
+    expect(ghostClaim.status).toBe(200);
+    await waitFor(
+      async () => getPanorama(spokeA.app),
+      (p: { machines: Array<{ machineId: string; online: boolean; reachability: string }> }) => {
+        const ghost = p.machines.find((machine) => machine.machineId === 'mch_ghost_cr04');
+        return ghost?.online === false && ghost?.reachability === 'unreachable_unknown';
+      },
+      5_000,
+      'Claim broadcast surfaces offline ghost on Spoke'
+    );
+
+    const revoke = await hub.app.inject({
+      method: 'DELETE',
+      url: '/api/federation/machines/mch_ghost_cr04'
+    });
+    expect(revoke.statusCode).toBe(200);
+    await waitFor(
+      async () => getPanorama(spokeA.app),
+      (p: { machines: Array<{ machineId: string }> }) =>
+        !p.machines.some((machine) => machine.machineId === 'mch_ghost_cr04'),
+      5_000,
+      'Offline revoke broadcast removes ghost from Spoke panorama'
+    );
+
+    // Switching uplink to a second Hub clears the old fleet cache immediately.
+    const hub2Dir = temporaryDirectory('sidera-waveh-cr04-hub2-');
+    const hub2Node = await setupFleetNode(hub2Dir);
+    const hub2 = hub2Node.app;
+    const hub2Id = hub2.remoteAccess.getSettings().machineId;
+    await hub2.modules.catalog.service.createRole({
+      name: 'Hub Two Role',
+      description: 'Hub two',
+      instructions: 'Hub two instructions'
+    });
+    const enrA2 = await hub2.app.inject({
+      method: 'POST',
+      url: '/api/federation/enrollments',
+      payload: { labelHint: 'SpokeA' }
+    });
+    const switchRes = await spokeA.app.app.inject({
+      method: 'POST',
+      url: '/api/federation/uplink/connect',
+      payload: {
+        hubUrl: hub2Node.baseUrl,
+        enrollmentToken: enrA2.json().data.enrollmentToken,
+        machineLabel: 'SpokeA'
+      }
+    });
+    expect(switchRes.statusCode).toBe(200);
+    expect(switchRes.json().data.uplink.hubMachineId).toBe(hub2Id);
+    const statusAfterSwitch = (
+      await spokeA.app.app.inject({ method: 'GET', url: '/api/federation/status' })
+    ).json().data;
+    expect(
+      statusAfterSwitch.machines.some(
+        (machine: { machineId: string }) => machine.machineId === hubId
+      )
+    ).toBe(false);
+    const panoramaAfterSwitch = await getPanorama(spokeA.app);
+    expect(
+      panoramaAfterSwitch.machines.some(
+        (machine: { machineId: string }) => machine.machineId === hubId
+      )
+    ).toBe(false);
+    expect(
+      panoramaAfterSwitch.roleAssets.some(
+        (asset: { name: string }) => asset.name === 'Hub One Role'
+      )
+    ).toBe(false);
+    await waitFor(
+      async () => getPanorama(spokeA.app),
+      (p: { machines: Array<{ machineId: string }>; roleAssets: Array<{ name: string }> }) =>
+        p.machines.some((machine) => machine.machineId === hub2Id) &&
+        p.roleAssets.some((asset) => asset.name === 'Hub Two Role'),
+      6_000,
+      'Spoke A converges to Hub 2 fleet only'
+    );
+
+    // Disconnecting uplink clears cache and returns to pure standalone mode.
+    const delUplink = await spokeA.app.app.inject({
+      method: 'DELETE',
+      url: '/api/federation/uplink'
+    });
+    expect(delUplink.statusCode).toBe(200);
+    const panoramaStandalone = await getPanorama(spokeA.app);
+    expect(panoramaStandalone.selfMachineId).toBe(spokeA.id);
+    expect(panoramaStandalone.isFederated).toBe(false);
+    expect(panoramaStandalone.machines).toHaveLength(1);
+    expect(panoramaStandalone.machines[0]!.machineId).toBe(spokeA.id);
+    const statusStandalone = (
+      await spokeA.app.app.inject({ method: 'GET', url: '/api/federation/status' })
+    ).json().data;
+    expect(statusStandalone.machines).toHaveLength(1);
+  }, 25_000);
+
+  it('H1-CR-05: overwrite clears permissionMode, skill matching is strictly by skillSlug, online failures are error status, and oversized packages fail fast', async () => {
+    const hubDir = temporaryDirectory('sidera-waveh-cr05-hub-');
+    const hubNode = await setupFleetNode(hubDir);
+    const hub = hubNode.app;
+    const hubId = hub.remoteAccess.getSettings().machineId;
+    const spokeA = await connectSpoke(hubNode, 'SpokeA');
+    await waitFleetOnline(hub, [spokeA.id]);
+
+    // permissionMode clearing + fingerprint convergence.
+    const sourceModeRole = await hub.modules.catalog.service.createRole({
+      name: 'Mode Clear Role',
+      description: 'Mode test',
+      instructions: 'Same mode instructions'
+    });
+    const targetModeRole = await spokeA.app.modules.catalog.service.createRole({
+      name: 'Mode Clear Role',
+      description: 'Mode test',
+      instructions: 'Same mode instructions',
+      permissionMode: 'full-access'
+    });
+    const modeCreateOnly = await hub.app.inject({
+      method: 'POST',
+      url: '/api/federation/catalog/distribute',
+      payload: {
+        fromMachineId: hubId,
+        toMachineIds: [spokeA.id],
+        kind: 'role',
+        sourceId: sourceModeRole.roleId,
+        mode: 'create_only'
+      }
+    });
+    expect(modeCreateOnly.statusCode).toBe(200);
+    expect(modeCreateOnly.json().data.results[0]).toMatchObject({
+      machineId: spokeA.id,
+      status: 'conflict_exists',
+      existingObjectId: targetModeRole.roleId
+    });
+    const modeOverwrite = await hub.app.inject({
+      method: 'POST',
+      url: '/api/federation/catalog/distribute',
+      payload: {
+        fromMachineId: hubId,
+        toMachineIds: [spokeA.id],
+        kind: 'role',
+        sourceId: sourceModeRole.roleId,
+        mode: 'overwrite_confirmed'
+      }
+    });
+    expect(modeOverwrite.statusCode).toBe(200);
+    expect(modeOverwrite.json().data.results[0]).toMatchObject({
+      machineId: spokeA.id,
+      status: 'updated',
+      targetObjectId: targetModeRole.roleId
+    });
+    const targetRoleAfter = await spokeA.app.modules.catalog.service.getRole({
+      roleId: targetModeRole.roleId
+    });
+    expect(targetRoleAfter.permissionMode).toBeUndefined();
+    const modeAgain = await hub.app.inject({
+      method: 'POST',
+      url: '/api/federation/catalog/distribute',
+      payload: {
+        fromMachineId: hubId,
+        toMachineIds: [spokeA.id],
+        kind: 'role',
+        sourceId: sourceModeRole.roleId,
+        mode: 'create_only'
+      }
+    });
+    expect(modeAgain.statusCode).toBe(200);
+    expect(modeAgain.json().data.results[0]).toMatchObject({
+      machineId: spokeA.id,
+      status: 'already_identical',
+      targetObjectId: targetModeRole.roleId
+    });
+
+    // Strict skillSlug matching: same name, different slug must not collide or overwrite.
+    const alphaSkill = await createSkillWithPackage(spokeA.app, {
+      name: 'Collision Name',
+      slug: 'alpha',
+      content: '---\nname: alpha\ndescription: Alpha skill\n---\nALPHA ORIGINAL CONTENT\n'
+    });
+    const betaSkill = await createSkillWithPackage(hub, {
+      name: 'Collision Name',
+      slug: 'beta',
+      content: '---\nname: beta\ndescription: Beta skill\n---\nBETA CONTENT\n'
+    });
+    const slugDistribute = await hub.app.inject({
+      method: 'POST',
+      url: '/api/federation/catalog/distribute',
+      payload: {
+        fromMachineId: hubId,
+        toMachineIds: [spokeA.id],
+        kind: 'skill',
+        sourceId: betaSkill.resourceId,
+        mode: 'create_only'
+      }
+    });
+    expect(slugDistribute.statusCode).toBe(200);
+    expect(slugDistribute.json().data.results[0]).toMatchObject({
+      machineId: spokeA.id,
+      status: 'installed'
+    });
+    const alphaAfter = await spokeA.app.modules.catalog.service.getResource({
+      resourceId: alphaSkill.resourceId
+    });
+    expect(alphaAfter.configuration.skillSlug).toBe('alpha');
+    const alphaPackage = await spokeA.app.modules.catalog.service.readResourcePackage(
+      { resourceId: alphaSkill.resourceId, revision: alphaAfter.revision },
+      { actor: 'local-owner', action: 'manage' }
+    );
+    expect(
+      'files' in alphaPackage && alphaPackage.files[0]!.content.includes('ALPHA ORIGINAL CONTENT')
+    ).toBe(true);
+    const activeSkillsAfter = await spokeA.app.modules.catalog.service.listResources({
+      includeArchived: false
+    });
+    expect(
+      activeSkillsAfter.some(
+        (resource) =>
+          resource.kind === 'skill' &&
+          resource.configuration.skillSlug === 'beta' &&
+          resource.resourceId !== alphaSkill.resourceId
+      )
+    ).toBe(true);
+    const slugAgain = await hub.app.inject({
+      method: 'POST',
+      url: '/api/federation/catalog/distribute',
+      payload: {
+        fromMachineId: hubId,
+        toMachineIds: [spokeA.id],
+        kind: 'skill',
+        sourceId: betaSkill.resourceId,
+        mode: 'create_only'
+      }
+    });
+    expect(slugAgain.statusCode).toBe(200);
+    expect(slugAgain.json().data.results[0].status).toBe('already_identical');
+
+    // Online target apply failure is reported as status 'error', never skipped_offline.
+    const rawReject = await createRawTunnelMachine(
+      hubNode,
+      'mch_raw_apply_error',
+      'RawReject',
+      (frame, _payload, send) => {
+        if (frame.type !== 'asset_apply') return;
+        send({
+          type: 'asset_apply_res',
+          rpcId: frame.rpcId,
+          ok: false,
+          statusCode: 409,
+          error: 'target_error',
+          message: 'target rejected apply'
+        });
+      }
+    );
+    const rawRole = await hub.modules.catalog.service.createRole({
+      name: 'Raw Target Role',
+      description: 'Raw target',
+      instructions: 'Raw target instructions'
+    });
+    const onlineFailure = await hub.app.inject({
+      method: 'POST',
+      url: '/api/federation/catalog/distribute',
+      payload: {
+        fromMachineId: hubId,
+        toMachineIds: ['mch_raw_apply_error'],
+        kind: 'role',
+        sourceId: rawRole.roleId,
+        mode: 'create_only'
+      }
+    });
+    expect(onlineFailure.statusCode).toBe(200);
+    const onlineFailureResult = onlineFailure.json().data.results[0] as Record<string, unknown>;
+    expect(onlineFailureResult).toMatchObject({
+      machineId: 'mch_raw_apply_error',
+      status: 'error'
+    });
+    expect(String(onlineFailureResult.message)).toContain('target_error');
+    rawReject.client.close();
+
+    // Oversized package from local source fails fast per target instead of hanging 60s.
+    const bigContent = 'A'.repeat(1_500_000);
+    const hugeHub = await hub.modules.catalog.service.createResource({
+      kind: 'skill',
+      name: 'huge-skill',
+      description: 'Huge skill',
+      ownership: { kind: 'shared' },
+      configuration: { skillSlug: 'huge-skill' }
+    });
+    await hub.modules.catalog.service.saveResourcePackage(
+      hugeHub.resourceId,
+      hugeHub.revision,
+      { actor: 'local-owner', action: 'manage' },
+      {
+        format: 'sidera-skill-v1',
+        files: [
+          {
+            path: 'SKILL.md',
+            encoding: 'utf8',
+            content: '---\nname: huge-skill\ndescription: Huge skill\n---\n# Huge\n'
+          },
+          { path: 'big-1.txt', encoding: 'utf8', content: bigContent },
+          { path: 'big-2.txt', encoding: 'utf8', content: bigContent }
+        ]
+      }
+    );
+    const startedLocal = Date.now();
+    const oversizedLocal = await hub.app.inject({
+      method: 'POST',
+      url: '/api/federation/catalog/distribute',
+      payload: {
+        fromMachineId: hubId,
+        toMachineIds: [spokeA.id],
+        kind: 'skill',
+        sourceId: hugeHub.resourceId,
+        mode: 'create_only'
+      }
+    });
+    expect(oversizedLocal.statusCode).toBe(200);
+    const oversizedLocalResult = oversizedLocal.json().data.results[0] as Record<string, unknown>;
+    expect(oversizedLocalResult).toMatchObject({ machineId: spokeA.id, status: 'error' });
+    expect(String(oversizedLocalResult.message)).toContain('asset_too_large');
+    expect(Date.now() - startedLocal).toBeLessThan(5_000);
+
+    // Oversized package exported from remote source fails fast with 413 asset_too_large.
+    const hugeSpokeResource = await spokeA.app.modules.catalog.service.createResource({
+      kind: 'skill',
+      name: 'huge-remote-skill',
+      description: 'Huge remote skill',
+      ownership: { kind: 'shared' },
+      configuration: { skillSlug: 'huge-remote-skill' }
+    });
+    await spokeA.app.modules.catalog.service.saveResourcePackage(
+      hugeSpokeResource.resourceId,
+      hugeSpokeResource.revision,
+      { actor: 'local-owner', action: 'manage' },
+      {
+        format: 'sidera-skill-v1',
+        files: [
+          {
+            path: 'SKILL.md',
+            encoding: 'utf8',
+            content: '---\nname: huge-remote-skill\ndescription: Huge remote skill\n---\n# Huge Remote\n'
+          },
+          { path: 'big-1.txt', encoding: 'utf8', content: bigContent },
+          { path: 'big-2.txt', encoding: 'utf8', content: bigContent }
+        ]
+      }
+    );
+    const startedRemote = Date.now();
+    const oversizedRemote = await hub.app.inject({
+      method: 'POST',
+      url: '/api/federation/catalog/distribute',
+      payload: {
+        fromMachineId: spokeA.id,
+        toMachineIds: [hubId],
+        kind: 'skill',
+        sourceId: hugeSpokeResource.resourceId,
+        mode: 'create_only'
+      }
+    });
+    expect(oversizedRemote.statusCode).toBe(413);
+    expect(oversizedRemote.json().error).toBe('asset_too_large');
+    expect(Date.now() - startedRemote).toBeLessThan(5_000);
+  }, 40_000);
+
+  it('H1-CR-06/07 + H2-CR-02: preserves forwarded error details, excludes archived instances from variant diffs, reports null connection issues for unknown machines, and aligns online isSnapshot', async () => {
+    const hubDir = temporaryDirectory('sidera-waveh-cr06-hub-');
+    const hubNode = await setupFleetNode(hubDir);
+    const hub = hubNode.app;
+    const hubId = hub.remoteAccess.getSettings().machineId;
+    const spokeA = await connectSpoke(hubNode, 'SpokeA');
+    await waitFleetOnline(hub, [spokeA.id]);
+
+    // Archived old versions must not poison hasVariantDiff of active assets.
+    const oldRole = await hub.modules.catalog.service.createRole({
+      name: 'Active Role',
+      description: 'old',
+      instructions: 'OLD ARCHIVED ROLE INSTRUCTIONS'
+    });
+    await hub.modules.catalog.service.archiveRole(oldRole.roleId, oldRole.revision);
+    const activeHubRole = await hub.modules.catalog.service.createRole({
+      name: 'Active Role',
+      description: 'active',
+      instructions: 'ACTIVE ROLE INSTRUCTIONS',
+      avatar: 'pixel:coder'
+    });
+    await spokeA.app.modules.catalog.service.createRole({
+      name: 'Active Role',
+      description: 'active',
+      instructions: 'ACTIVE ROLE INSTRUCTIONS',
+      avatar: 'pixel:coder'
+    });
+
+    const oldSkill = await createSkillWithPackage(hub, {
+      name: 'active-skill',
+      slug: 'active-skill',
+      content: '---\nname: active-skill\ndescription: Active skill\n---\nOLD ARCHIVED SKILL CONTENT\n'
+    });
+    const oldSkillResource = await hub.modules.catalog.service.getResource({
+      resourceId: oldSkill.resourceId
+    });
+    await hub.modules.catalog.service.archiveResource(
+      oldSkillResource.resourceId,
+      oldSkillResource.revision
+    );
+    await createSkillWithPackage(hub, {
+      name: 'active-skill',
+      slug: 'active-skill',
+      content: '---\nname: active-skill\ndescription: Active skill\n---\nACTIVE SKILL CONTENT\n'
+    });
+    await createSkillWithPackage(spokeA.app, {
+      name: 'active-skill',
+      slug: 'active-skill',
+      content: '---\nname: active-skill\ndescription: Active skill\n---\nACTIVE SKILL CONTENT\n'
+    });
+
+    // Offline unknown machine for counts assertions.
+    const enrGhost = await hub.app.inject({
+      method: 'POST',
+      url: '/api/federation/enrollments',
+      payload: { labelHint: 'GhostCr07' }
+    });
+    const ghostClaim = await fetch(`${hubNode.baseUrl}/api/federation/enrollments/claim`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        enrollmentToken: enrGhost.json().data.enrollmentToken,
+        machineId: 'mch_ghost_cr07',
+        label: 'GhostCr07',
+        hostname: 'ghost-cr07.local',
+        platform: 'linux',
+        endpoints: []
+      })
+    });
+    expect(ghostClaim.status).toBe(200);
+
+    // REST write triggers throttled snapshot push for Spoke A.
+    const trigger = await spokeA.app.app.inject({
+      method: 'POST',
+      url: '/api/roles',
+      payload: {
+        name: 'Sync Trigger Role',
+        description: 'Trigger snapshot',
+        instructions: 'Trigger'
+      }
+    });
+    expect(trigger.statusCode).toBe(201);
+
+    const panoramaOnline = await waitFor(
+      async () => getPanorama(hub),
+      (p: {
+        machines: Array<{ machineId: string; online: boolean }>;
+        roleAssets: Array<{ name: string; instances: Array<{ machineId: string; isSnapshot: boolean; archived: boolean }>; installedCount: number; hasVariantDiff: boolean; unknownMachineIds: string[] }>;
+        skillAssets: Array<{ skillSlug: string; instances: Array<{ machineId: string; isSnapshot: boolean; archived: boolean }>; installedCount: number; hasVariantDiff: boolean; unknownMachineIds: string[] }>;
+      }) => {
+        const role = p.roleAssets.find((asset) => asset.name === 'Active Role');
+        const skill = p.skillAssets.find((asset) => asset.skillSlug === 'active-skill');
+        return (
+          role?.instances.length === 3 &&
+          role.installedCount === 2 &&
+          skill?.instances.length === 3 &&
+          skill.installedCount === 2
+        );
+      },
+      8_000,
+      'Panorama includes active + archived Hub instances and Spoke A snapshot'
+    );
+
+    const activeRoleAsset = panoramaOnline.roleAssets.find(
+      (asset: { name: string }) => asset.name === 'Active Role'
+    ) as Record<string, any>;
+    expect(activeRoleAsset.hasVariantDiff).toBe(false);
+    expect(activeRoleAsset.installedCount).toBe(2);
+    expect(activeRoleAsset.applicableCount).toBe(3);
+    expect(activeRoleAsset.unknownMachineIds).toContain('mch_ghost_cr07');
+    expect(
+      activeRoleAsset.instances.filter(
+        (instance: { machineId: string; archived: boolean }) =>
+          instance.machineId === hubId && instance.archived === true
+      )
+    ).toHaveLength(1);
+    const onlineRoleInstance = activeRoleAsset.instances.find(
+      (instance: { machineId: string; archived: boolean }) =>
+        instance.machineId === spokeA.id && !instance.archived
+    );
+    expect(onlineRoleInstance.isSnapshot).toBe(false);
+
+    const activeSkillAsset = panoramaOnline.skillAssets.find(
+      (asset: { skillSlug: string }) => asset.skillSlug === 'active-skill'
+    ) as Record<string, any>;
+    expect(activeSkillAsset.hasVariantDiff).toBe(false);
+    expect(activeSkillAsset.installedCount).toBe(2);
+    expect(activeSkillAsset.applicableCount).toBe(3);
+    expect(activeSkillAsset.unknownMachineIds).toContain('mch_ghost_cr07');
+    const onlineSkillInstance = activeSkillAsset.instances.find(
+      (instance: { machineId: string; archived: boolean }) =>
+        instance.machineId === spokeA.id && !instance.archived
+    );
+    expect(onlineSkillInstance.isSnapshot).toBe(false);
+
+    const ghostMachine = panoramaOnline.machines.find(
+      (machine: { machineId: string }) => machine.machineId === 'mch_ghost_cr07'
+    ) as Record<string, any>;
+    expect(ghostMachine.reachability).toBe('unreachable_unknown');
+    expect(ghostMachine.counts.connectionIssueCount).toBeNull();
+    expect(ghostMachine.connectionsSummary).toMatchObject({
+      credentialCount: null,
+      hasFullVisibility: false
+    });
+
+    // Spoke-forwarded error details (409 source_fingerprint_changed) are preserved.
+    const staleForwarded = await spokeA.app.app.inject({
+      method: 'POST',
+      url: '/api/federation/catalog/distribute',
+      payload: {
+        fromMachineId: hubId,
+        toMachineIds: [spokeA.id],
+        kind: 'role',
+        sourceId: activeHubRole.roleId,
+        expectedFingerprint: '0'.repeat(64),
+        mode: 'create_only'
+      }
+    });
+    expect(staleForwarded.statusCode).toBe(409);
+    const staleBody = staleForwarded.json() as Record<string, unknown>;
+    expect(staleBody.error).toBe('source_fingerprint_changed');
+    expect(staleBody.expectedFingerprint).toBe('0'.repeat(64));
+    expect(String(staleBody.sourceFingerprint)).toMatch(/^[0-9a-f]{64}$/);
+
+    // Offline snapshot instances on Hub now report isSnapshot: true.
+    await spokeA.app.close();
+    openApps.splice(openApps.indexOf(spokeA.app), 1);
+    const panoramaOffline = await waitFor(
+      async () => getPanorama(hub),
+      (p: {
+        machines: Array<{ machineId: string; online: boolean; reachability: string }>;
+        roleAssets: Array<{ name: string; instances: Array<{ machineId: string; archived: boolean; isSnapshot: boolean }> }>;
+      }) => {
+        const machine = p.machines.find((entry) => entry.machineId === spokeA.id);
+        const role = p.roleAssets.find((asset) => asset.name === 'Active Role');
+        const instance = role?.instances.find(
+          (entry) => entry.machineId === spokeA.id && !entry.archived
+        );
+        return (
+          machine?.online === false &&
+          machine?.reachability === 'offline_snapshot' &&
+          instance?.isSnapshot === true
+        );
+      },
+      6_000,
+      'Offline Spoke A snapshot instance marked isSnapshot true'
+    );
+    const offlineRoleAsset = panoramaOffline.roleAssets.find(
+      (asset: { name: string }) => asset.name === 'Active Role'
+    ) as Record<string, any>;
+    expect(
+      offlineRoleAsset.instances.find(
+        (instance: { machineId: string; archived: boolean }) =>
+          instance.machineId === spokeA.id && !instance.archived
+      ).isSnapshot
+    ).toBe(true);
+  }, 35_000);
+
+  it('H1-CR-06: known remote mutations return 503 (not 404) when the Spoke uplink is disconnected', async () => {
+    const hubDir = temporaryDirectory('sidera-waveh-cr06off-hub-');
+    const hubNode = await setupFleetNode(hubDir);
+    const hub = hubNode.app;
+    const hubId = hub.remoteAccess.getSettings().machineId;
+    const spokeA = await connectSpoke(hubNode, 'SpokeA');
+    await waitFleetOnline(hub, [spokeA.id]);
+    await waitFor(
+      async () => getPanorama(spokeA.app),
+      (p: { machines: Array<{ machineId: string }> }) =>
+        p.machines.some((machine) => machine.machineId === hubId),
+      6_000,
+      'Spoke A caches Hub machine before disconnect'
+    );
+
+    await hub.close();
+    openApps.splice(openApps.indexOf(hub), 1);
+    await waitFor(
+      async () =>
+        (await spokeA.app.app.inject({ method: 'GET', url: '/api/federation/status' })).json().data,
+      (d: { uplink: { configured: boolean; connected: boolean } }) =>
+        d.uplink.configured === true && d.uplink.connected === false,
+      5_000,
+      'Spoke A observes disconnected uplink'
+    );
+
+    const distribute = await spokeA.app.app.inject({
+      method: 'POST',
+      url: '/api/federation/catalog/distribute',
+      payload: {
+        fromMachineId: hubId,
+        toMachineIds: [spokeA.id],
+        kind: 'role',
+        sourceId: '00000000-0000-4000-8000-000000000000',
+        mode: 'create_only'
+      }
+    });
+    expect(distribute.statusCode).toBe(503);
+    expect(distribute.json().error).toBe('machine_offline');
+
+    const sync = await spokeA.app.app.inject({
+      method: 'POST',
+      url: '/api/federation/catalog-sync',
+      payload: {
+        fromMachineId: hubId,
+        toMachineId: spokeA.id,
+        roleIds: ['00000000-0000-4000-8000-000000000000']
+      }
+    });
+    expect(sync.statusCode).toBe(503);
+    expect(sync.json().error).toBe('machine_offline_readonly');
+
+    const transfer = await spokeA.app.app.inject({
+      method: 'POST',
+      url: '/api/federation/transfers',
+      payload: {
+        fromMachineId: hubId,
+        toMachineId: spokeA.id,
+        sourcePath: '/tmp/not-used'
+      }
+    });
+    expect(transfer.statusCode).toBe(503);
+    expect(transfer.json().error).toBe('machine_offline_readonly');
+
+    const outboxPost = await spokeA.app.app.inject({
+      method: 'POST',
+      url: '/api/federation/outbox',
+      payload: {
+        machineId: hubId,
+        kind: 'chat_message',
+        chatId: randomUUID(),
+        text: 'queued?'
+      }
+    });
+    expect(outboxPost.statusCode).toBe(503);
+    expect(outboxPost.json().error).toBe('machine_offline_readonly');
+
+    const outboxGet = await spokeA.app.app.inject({
+      method: 'GET',
+      url: `/api/federation/outbox?machineId=${encodeURIComponent(hubId)}`
+    });
+    expect(outboxGet.statusCode).toBe(503);
+    expect(outboxGet.json().error).toBe('machine_offline_readonly');
+
+    const patch = await spokeA.app.app.inject({
+      method: 'PATCH',
+      url: `/api/federation/machines/${encodeURIComponent(hubId)}`,
+      payload: { alias: 'offline' }
+    });
+    expect(patch.statusCode).toBe(503);
+    expect(patch.json().error).toBe('machine_offline_readonly');
+  }, 20_000);
 });
