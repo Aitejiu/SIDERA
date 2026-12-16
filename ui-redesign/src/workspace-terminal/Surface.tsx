@@ -2,7 +2,7 @@ import {useEffect, useLayoutEffect, useRef, useState} from 'react'
 import {Terminal} from '@xterm/xterm'
 import {FitAddon} from '@xterm/addon-fit'
 import {Quote} from 'lucide-react'
-import {api, notice, useApp} from '../core'
+import {api, apiUrl, notice, useApp} from '../core'
 import '@xterm/xterm/css/xterm.css'
 import './terminal.css'
 import {terminalFont,type Session} from './WorkspaceTerminal'
@@ -106,7 +106,7 @@ export default function Surface({session,quote,onExit,visible}:Props) {
     }
     const observer=new ResizeObserver(requestFit)
     observer.observe(el)
-    const stream=new EventSource('/api/'+path+'/events?afterSeq='+Math.max(0,cursor.current))
+    const stream=new EventSource(apiUrl(path+'/events?afterSeq='+Math.max(0,cursor.current)))
     function finish(message:string){
       ended=true
       stream.close()

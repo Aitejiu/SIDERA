@@ -4,7 +4,7 @@ import {useTerminal} from './workspace-terminal/WorkspaceTerminal'
 import {Rich} from './Stream'
 import { useEffect, useState } from 'react';
 import { GitBranch, Folder, FileCode, ArrowLeft, X, Maximize2, Minimize2, ChevronDown, AtSign, RefreshCw, ExternalLink } from 'lucide-react';
-import { useApp, useGet, api, run, base, by, matches, saved, SearchBox, Tabs, Icon, Pick, Clip, Empty } from './core';
+import { useApp, useGet, api, apiUrl, run, base, by, matches, saved, SearchBox, Tabs, Icon, Pick, Clip, Empty } from './core';
 export function useTree(dir, k, deep, opened: string[] = [], tick = 0) {
   const [tree, T] = useState<any[]>([]);
   useEffect(() => {
@@ -132,7 +132,7 @@ export function Drawer({
           setAttach(old=>[...new Set([...old,file+(line&&(!markdown||source)?':'+line:'')])]);
           open(null);
         }} /><Clip text={code || file} /></div>
- {error ? <div className="form">路径不可用 · 同名文件{tree.filter(x => x.name === base(file)).map(x => <button key={x.path} onClick={() => preview(x.path)}>{x.path}</button>)}</div> : image ? <img src={'/api/' + url} /> : markdown&&!source?<div className="scroll document"><Rich text={code} preview={(path,n)=>{
+ {error ? <div className="form">路径不可用 · 同名文件{tree.filter(x => x.name === base(file)).map(x => <button key={x.path} onClick={() => preview(x.path)}>{x.path}</button>)}</div> : image ? <img src={apiUrl(url)} /> : markdown&&!source?<div className="scroll document"><Rich text={code} preview={(path,n)=>{
  const relative=file.split('/').slice(0,-1)
  for(const part of path.split('/')){if(part==='..')relative.pop();else if(part&&part!=='.')relative.push(part)}
  preview(relative.join('/'),n)

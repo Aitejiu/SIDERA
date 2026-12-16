@@ -8,7 +8,7 @@ import { Folder, GitBranch, Plus, PanelLeft, PanelRight, Pin, Archive, ArchiveRe
 import {ProjectNav,TaskSpace} from './task-space/TaskSpace'
 import {ShareTrigger,openShare} from './task-space/Sharing'
 import { Directory } from './Directory';
-import { ctx,api,useGet,notice, useApp, by, base, date, run, saved, Modal, SearchBox, Icon, Pop, Menu, Avatar, matches, Field, Empty } from './core';
+import { ctx,api,apiUrl,useGet,notice, useApp, by, base, date, run, saved, Modal, SearchBox, Icon, Pop, Menu, Avatar, matches, Field, Empty } from './core';
 import { Composer } from './Composer';
 import { Drawer } from './Drawer';
 import {Trace} from './Trace'
@@ -520,7 +520,7 @@ function Conversation() {
       schedule()
       if(dirty)run(sync)
       // The server replays the gap and honors Last-Event-ID on reconnect.
-      source=new EventSource('/api/'+p+'/events?after='+cursor)
+      source=new EventSource(apiUrl(p+'/events?after='+cursor))
       source.onmessage=e=>{
         if(!live)return
         const record=JSON.parse(e.data)

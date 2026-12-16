@@ -5,7 +5,7 @@ import {useTerminal} from './workspace-terminal/WorkspaceTerminal'
 import {usePageVisible} from './remote-access/RemoteAccess'
 import { useState, useEffect, useRef } from 'react';
 import { ArrowUp, ArrowDown, AtSign, Terminal, Plus, Command, WandSparkles, SquarePen, Shrink, Paperclip, FolderOpen, ShieldCheck, Gauge, ChevronDown, ListChecks, Square, X, Brain, FilePlus, Check, Pencil, CornerUpLeft, FileCode, Orbit, GitBranch, Layers, Bug, GitCompare, ListTodo, TriangleAlert, RotateCcw, Play, Inbox } from 'lucide-react';
-import { SearchBox,api, id, run, notice, by, active, base, matches, Icon, Pop, Options, Pick, Avatar, Field, useApp, useGet, modes, permissions } from './core';
+import { SearchBox,api, apiUrl, id, run, notice, by, active, base, matches, Icon, Pop, Options, Pick, Avatar, Field, useApp, useGet, modes, permissions } from './core';
 import { Todo } from './Chat';
 import { useTree } from './Drawer';
 const ACTIVE_STATUSES = ['preparing', 'running', 'accepted', 'dispatching', 'waiting', 'waiting_approval'];
@@ -30,7 +30,7 @@ function parseOrchestrationInbox(raw: unknown): OrchestrationInbox | null {
   };
 }
 function reportPresence(chatId: string, isActive: boolean, reason: 'typing' | 'message_sent' | 'idle') {
-  void fetch('/api/cli/orchestration/presence', {
+  void fetch(apiUrl('cli/orchestration/presence'), {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ chatId, active: isActive, reason })
@@ -160,7 +160,7 @@ export function Composer({
   );
   async function loadInbox(chatId: string, isLive: () => boolean = () => true) {
     const seq = ++inboxSeq.current;
-    const res = await fetch('/api/cli/orchestration/inbox?chatId=' + encodeURIComponent(chatId)).catch(() => undefined);
+    const res = await fetch(apiUrl('cli/orchestration/inbox?chatId=' + encodeURIComponent(chatId))).catch(() => undefined);
     if (!isLive() || seq !== inboxSeq.current || !res) return;
     if (!res.ok) {
       if (res.status === 404) setInboxState(null);

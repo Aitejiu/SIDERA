@@ -2,8 +2,8 @@ import {ContextHost} from './ContextMenu'
 import {visibleTitle} from './task-space/shareText'
 import { useState, useEffect,useRef } from 'react';
 import { createRoot } from 'react-dom/client';
-import { MessagesSquare, Sun, PanelLeft, Menu as Bars, Plus, X, Search, CornerDownLeft, Smartphone } from 'lucide-react';
-import { api, ctx, saved, Modal, Icon, ConfirmHost, Empty, matches, by } from './core';
+import { MessagesSquare, Sun, PanelLeft, Menu as Bars, Plus, X, Search, CornerDownLeft, Smartphone, Server } from 'lucide-react';
+import { api, apiUrl, ctx, saved, Modal, Icon, ConfirmHost, Empty, matches, by } from './core';
 import { Chat } from './Chat';
 import { Studio } from './Studio';
 import './style.css';
@@ -12,8 +12,11 @@ import './studio.css';
 import './task-space/space.css';
 import './dialogs.css';
 import './remote-access/remote.css';
+import './federation/federation.css';
 import {nav,Switcher} from './Navigation'
 import {RemotePairingGate,registerServiceWorker,useNeedsMeNotifications,useRemoteAccess,useResumeRefresh} from './remote-access/RemoteAccess'
+import {useFederation} from './federation/FederationContext'
+import {MachineFederationModal,OfflineSnapshotBanner} from './federation/MachineModal'
 import {useWorkspaceSummaries} from './workspace-loader'
 function App() {
   const [path, route] = useState(location.pathname.startsWith('/runtime-configs')?'runtimes':location.pathname.slice(1) || 'chats'),
@@ -75,6 +78,20 @@ function App() {
     onUnauthenticated: () => { pop(null); update(undefined); err(''); },
     onOpenProject: openProjectFromNotice
   });
+  const federation = useFederation({
+    authenticated: remote.authenticated,
+    pop,
+    onScopeChange: () => {
+      update(undefined);
+      err('');
+      openProject('');
+      pop(null);
+      mob(false);
+      if (location.pathname !== '/chats') history.pushState({}, '', '/chats');
+      route('chats');
+    },
+    renderModal: (initialTab) => <MachineFederationModal initialTab={initialTab} />
+  });
   useNeedsMeNotifications({
     enabled: remote.notifyEnabled && remote.authenticated,
     taskPulse: taskSignal.n,
@@ -109,10 +126,10 @@ function App() {
       err('');
       refresh().catch(e => { if (e?.code !== 'remote_auth_required') err(e.message); });
     }
-  }, [remote.authenticated]);
+  }, [remote.authenticated, federation.activeScopeKey]);
   useEffect(()=>{
-    if(!remote.authenticated)return
-    const stream=new EventSource('/api/ui-events')
+    if(!remote.authenticated||federation.isOfflineSnapshot)return
+    const stream=new EventSource(apiUrl('ui-events'))
     let timer:number, taskTimer:number
     function schedule(){
       clearTimeout(timer)
@@ -139,7 +156,7 @@ function App() {
     stream.onopen=()=>{if(connected){schedule();invalidate()}connected=true}
     stream.onerror=()=>remote.onStreamError()
     return()=>{stream.close();clearTimeout(timer);clearTimeout(taskTimer)}
-  },[remote.authenticated,remote.onStreamError])
+  },[remote.authenticated,remote.onStreamError,federation.activeScopeKey,federation.isOfflineSnapshot])
   useEffect(() => {
     const k = current?.chatId;
     if (k && !tabs.includes(k)) setTabs([...tabs, k]);
@@ -166,9 +183,9 @@ function App() {
   if (remote.claiming || (remote.ready && remote.status && !remote.status.authenticated)) {
     return <><RemotePairingGate status={remote.status} claiming={remote.claiming} initialError={remote.claimError} onClaim={remote.claimWithCode}/>{toast && <div role="status" className="toast">{toast}</div>}</>;
   }
-  if (!db) return <div className="empty">{error || '正在连接本地工作台…'}</div>;
+  if (!db) return <div className="empty"><p>{error || (federation.isRemoteMachine ? `正在连接「${federation.activeMachine?.label || '远程机器'}」…` : '正在连接本地工作台…')}</p>{error && federation.isRemoteMachine && <button type="button" className="border" style={{ marginTop: 12 }} onClick={() => federation.selectMachine(null)}>切回本机</button>}</div>;
   const groups=[
-    ['快捷操作', [['新建对话',Plus,()=>go('chats/new')],['切换外观',Sun,()=>setTheme(+!dark)],['切换会话侧栏',PanelLeft,()=>side(!sidebar)],['手机远程与设备配对',Smartphone,remote.openModal]]],
+    ['快捷操作', [['新建对话',Plus,()=>go('chats/new')],['切换外观',Sun,()=>setTheme(+!dark)],['切换会话侧栏',PanelLeft,()=>side(!sidebar)],['手机远程与设备配对',Smartphone,remote.openModal],...(federation.supported?[['多机互联与跨机传输',Server,federation.openModal]]:[])]],
     ['工作台导航',nav.map(([s,n,I])=>[n,I,()=>go(s)])],
     ['最近对话',db.chats.filter(c=>c.status!=='archived').map(c=>[c.title,MessagesSquare,()=>go('chats/'+c.chatId)])]
   ]
@@ -201,7 +218,8 @@ function App() {
     mob,
     mobile,
     remote: remote.status,
-    remoteAccess: remote
+    remoteAccess: remote,
+    federation
   }}>
  <div className={'app workspace '+(mobile?'mobile ':'')+(section==='chats'?'':'management')} style={{
       '--read': ['760px', '924px', '100%'][width]
@@ -213,7 +231,12 @@ function App() {
         mob(!mobile);
         side(true);
       }} />
+ <div className="fedStage">
+ <OfflineSnapshotBanner />
+ <div className="fedWorkspaceRow">
  {section === 'chats' ? <Chat /> : <Studio key={path} />}
+ </div>
+ </div>
  <ContextHost/><ConfirmHost/>
  {popup==='cmd'?<Commands groups={groups} close={close}/>:popup}
  {toast && <div role="status" className="toast">{toast}</div>}
