@@ -3,6 +3,7 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import {
   LOCAL_OWNER_REQUIRED_ERROR,
   getRequestAccessContext,
+  remoteOrLocalBoundaryError,
   trackRemoteDeviceStream
 } from '../remote-access/index.js';
 import { isFederatedInternalForwardRequest } from '../remote-access/manager.js';
@@ -11,7 +12,9 @@ import type { PeerTransferJobDto, PeerTransferService } from './fast-transfer.js
 import { PeerTransferError } from './join-codec.js';
 import {
   buildAttachmentDisposition,
+  decodeFilenameHeader,
   isSafeInlineImageMime,
+  parseSafeRelativePath,
   resolveChatUploadDownloadTarget,
   resolveWorkspaceDownloadTarget,
   openRegularFileStreamNoFollow,
@@ -51,6 +54,91 @@ function parseContentLength(request: FastifyRequest): number | undefined {
   if (!/^\d+$/.test(raw)) return undefined;
   const value = Number(raw);
   return Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+}
+
+function parseExpectedBytesHeader(request: FastifyRequest): number | undefined {
+  const raw = headerSingle(request.headers['x-expected-bytes']).trim();
+  if (raw === '') return undefined;
+  if (!/^\d+$/.test(raw)) {
+    throw new PeerTransferError(
+      400,
+      'invalid_request',
+      "'X-Expected-Bytes' must be a non-negative integer."
+    );
+  }
+  const value = Number(raw);
+  if (!Number.isSafeInteger(value) || value < 0) {
+    throw new PeerTransferError(
+      400,
+      'invalid_request',
+      "'X-Expected-Bytes' must be a non-negative integer."
+    );
+  }
+  return value;
+}
+
+function trackRequestAbort(
+  request: FastifyRequest,
+  extraSignals: readonly AbortSignal[] = []
+): { readonly signal: AbortSignal; readonly cleanup: () => void } {
+  const controller = new AbortController();
+  const abort = (): void => {
+    if (!controller.signal.aborted) controller.abort();
+  };
+  const onAborted = (): void => abort();
+  const onClose = (): void => {
+    if (request.raw.complete !== true) abort();
+  };
+  const extraListeners: Array<{ readonly signal: AbortSignal; readonly listener: () => void }> = [];
+  request.raw.once('aborted', onAborted);
+  request.raw.once('close', onClose);
+  for (const signal of extraSignals) {
+    if (signal.aborted) {
+      abort();
+      continue;
+    }
+    const listener = (): void => abort();
+    signal.addEventListener('abort', listener, { once: true });
+    extraListeners.push({ signal, listener });
+  }
+  return {
+    signal: controller.signal,
+    cleanup(): void {
+      request.raw.off('aborted', onAborted);
+      request.raw.off('close', onClose);
+      for (const entry of extraListeners) {
+        entry.signal.removeEventListener('abort', entry.listener);
+      }
+    }
+  };
+}
+
+function sendStreamRouteError(
+  request: FastifyRequest,
+  reply: FastifyReply,
+  error: unknown
+): FastifyReply {
+  const incomplete = request.raw.complete !== true;
+  if (incomplete) {
+    reply.header('connection', 'close');
+  }
+  const response = sendPeerTransferError(reply, error);
+  if (incomplete) {
+    const cleanupResidual = (): void => {
+      setImmediate(() => {
+        if (!request.raw.destroyed) {
+          try {
+            request.raw.destroy();
+          } catch {
+            // Ignore residual stream destroy failures.
+          }
+        }
+      }).unref?.();
+    };
+    if (reply.raw.writableFinished) cleanupResidual();
+    else reply.raw.once('finish', cleanupResidual);
+  }
+  return response;
 }
 
 function asPlainObject(value: unknown, message = 'Request body must be a JSON object.'): Record<string, unknown> {
@@ -275,6 +363,7 @@ export function registerPeerTransferRoutes(
   // ---------------------------------------------------------------------------
   const handleWorkspaceUpload = async (request: FastifyRequest, reply: FastifyReply) => {
     setNoStore(reply);
+    let abortTracking: { readonly signal: AbortSignal; readonly cleanup: () => void } | undefined;
     try {
       requireStreamContentType(request);
       if (!isAsyncIterableBody(request.body)) {
@@ -295,6 +384,7 @@ export function registerPeerTransferRoutes(
         }
       }
       const chatId = (request.params as { chatId?: string }).chatId;
+      abortTracking = trackRequestAbort(request);
       const result = await receiveWorkspaceUpload(
         {
           dataDir: deps.dataDir,
@@ -314,13 +404,18 @@ export function registerPeerTransferRoutes(
           rawTargetSubdir: query.targetSubdir,
           overwrite: parseOverwriteQuery(query.overwrite),
           stream: request.body,
-          contentLength: parseContentLength(request)
+          contentLength: parseContentLength(request),
+          expectedBytes: parseExpectedBytesHeader(request),
+          signal: abortTracking.signal,
+          chunkIdleTimeoutMs: service.uploadIdleTimeoutMs
         }
       );
       reply.code(201);
       return { data: result };
     } catch (error) {
-      return sendPeerTransferError(reply, error);
+      return sendStreamRouteError(request, reply, error);
+    } finally {
+      abortTracking?.cleanup();
     }
   };
 
@@ -328,6 +423,124 @@ export function registerPeerTransferRoutes(
     '/api/chats/:chatId/workspace-uploads',
     { bodyLimit: STREAM_BODY_LIMIT },
     handleWorkspaceUpload
+  );
+
+  // Exact, higher-priority route for federation-proxied streaming workspace
+  // uploads. Unlike the generic tunnel proxy, this owns request abort
+  // propagation and remote ticket cleanup.
+  const handleProxiedWorkspaceUpload = async (
+    request: FastifyRequest,
+    reply: FastifyReply
+  ) => {
+    setNoStore(reply);
+    let abortTracking: { readonly signal: AbortSignal; readonly cleanup: () => void } | undefined;
+    try {
+      const boundary = remoteOrLocalBoundaryError(request);
+      if (boundary !== null) {
+        return reply
+          .code(boundary.statusCode)
+          .send({ error: boundary.code, message: boundary.message });
+      }
+      requireStreamContentType(request);
+      if (!isAsyncIterableBody(request.body)) {
+        throw new PeerTransferError(
+          400,
+          'invalid_request',
+          'Streaming upload body must be an application/x-sidera-stream payload.'
+        );
+      }
+      const query = parseQueryRecord(request);
+      for (const key of Object.keys(query)) {
+        if (key !== 'targetSubdir' && key !== 'overwrite') {
+          throw new PeerTransferError(
+            400,
+            'invalid_request',
+            `Query contains unknown parameter '${key}'.`
+          );
+        }
+      }
+      const params = request.params as { machineId?: string; chatId?: string };
+      const machineId = (params.machineId ?? '').trim();
+      const chatId = params.chatId ?? '';
+      if (machineId === '' || chatId === '') {
+        throw new PeerTransferError(400, 'invalid_request', "'machineId' and 'chatId' are required.");
+      }
+      let targetSubdir: string | undefined;
+      if (query.targetSubdir !== undefined) {
+        if (typeof query.targetSubdir !== 'string') {
+          throw new PeerTransferError(
+            400,
+            'invalid_upload_path',
+            "'targetSubdir' must be a string."
+          );
+        }
+        if (query.targetSubdir !== '') {
+          parseSafeRelativePath(query.targetSubdir, { code: 'invalid_upload_path' });
+        }
+        targetSubdir = query.targetSubdir;
+      }
+      const rawFilenameHeader =
+        typeof request.headers['x-filename'] === 'string'
+          ? request.headers['x-filename']
+          : undefined;
+      const filename = decodeFilenameHeader(rawFilenameHeader);
+      const overwrite = parseOverwriteQuery(query.overwrite);
+      const contentLength = parseContentLength(request);
+      const expectedHeader = parseExpectedBytesHeader(request);
+      const clientMime =
+        typeof request.headers['x-client-mime'] === 'string'
+          ? request.headers['x-client-mime']
+          : undefined;
+      abortTracking = trackRequestAbort(request);
+      const selfId = deps.federation.getStatus().self.machineId;
+      if (machineId === selfId) {
+        const result = await receiveWorkspaceUpload(
+          {
+            dataDir: deps.dataDir,
+            chat: deps.chat,
+            workspaceRoots: deps.workspaceRoots
+          },
+          {
+            chatId,
+            rawFilenameHeader,
+            ...(clientMime === undefined ? {} : { clientMime }),
+            rawTargetSubdir: targetSubdir,
+            overwrite,
+            stream: request.body,
+            contentLength,
+            expectedBytes: expectedHeader,
+            signal: abortTracking.signal,
+            chunkIdleTimeoutMs: service.uploadIdleTimeoutMs
+          }
+        );
+        reply.code(201);
+        return { data: result };
+      }
+      const result = await service.forwardWorkspaceUpload({
+        targetMachineId: machineId,
+        chatId,
+        targetSubdir,
+        overwrite,
+        filename,
+        ...(clientMime === undefined ? {} : { clientMime }),
+        contentLength,
+        expectedBytes: expectedHeader ?? contentLength,
+        stream: request.body,
+        signal: abortTracking.signal
+      });
+      reply.code(201);
+      return { data: result };
+    } catch (error) {
+      return sendStreamRouteError(request, reply, error);
+    } finally {
+      abortTracking?.cleanup();
+    }
+  };
+
+  app.post(
+    '/api/m/:machineId/chats/:chatId/workspace-uploads',
+    { bodyLimit: STREAM_BODY_LIMIT },
+    handleProxiedWorkspaceUpload
   );
 
   app.get('/api/chats/:chatId/workspace-download', async (request, reply) => {
@@ -445,6 +658,103 @@ export function registerPeerTransferRoutes(
     }
   });
 
+  app.post('/api/peer-transfer/mint-workspace-upload-ticket', async (request, reply) => {
+    setNoStore(reply);
+    try {
+      const body = asPlainObject(request.body);
+      assertAllowedKeys(body, [
+        'chatId',
+        'targetSubdir',
+        'overwrite',
+        'filename',
+        'expectedBytes'
+      ]);
+      const ticket = await service.mintWorkspaceUploadTicket({
+        chatId: body.chatId,
+        ...(body.targetSubdir === undefined ? {} : { targetSubdir: body.targetSubdir }),
+        ...(body.overwrite === undefined ? {} : { overwrite: body.overwrite }),
+        filename: body.filename,
+        ...(body.expectedBytes === undefined ? {} : { expectedBytes: body.expectedBytes })
+      });
+      return {
+        ticketId: ticket.ticketId,
+        ticketSecret: ticket.ticketSecret,
+        endpoints: ticket.endpoints
+      };
+    } catch (error) {
+      return sendPeerTransferError(reply, error);
+    }
+  });
+
+  app.post('/api/peer-transfer/abort-workspace-upload-ticket', async (request, reply) => {
+    setNoStore(reply);
+    try {
+      const body = asPlainObject(request.body);
+      assertAllowedKeys(body, ['ticketId', 'ticketSecret']);
+      const result = service.abortWorkspaceUploadTicket({
+        ticketId: body.ticketId,
+        ticketSecret: body.ticketSecret
+      });
+      return { data: { ticketId: result.ticketId, aborted: true } };
+    } catch (error) {
+      return sendPeerTransferError(reply, error);
+    }
+  });
+
+  app.put(
+    '/api/peer-transfer/p2p-workspace-upload',
+    { bodyLimit: STREAM_BODY_LIMIT },
+    async (request, reply) => {
+      setNoStore(reply);
+      let abortTracking: { readonly signal: AbortSignal; readonly cleanup: () => void } | undefined;
+      try {
+        requireStreamContentType(request);
+        if (!isAsyncIterableBody(request.body)) {
+          throw new PeerTransferError(
+            400,
+            'invalid_request',
+            'Streaming upload body must be an application/x-sidera-stream payload.'
+          );
+        }
+        const expectedHeader = parseExpectedBytesHeader(request);
+        const ticket = service.consumeWorkspaceUploadTicket(
+          headerSingle(request.headers.authorization)
+        );
+        abortTracking = trackRequestAbort(request, [ticket.abort.signal]);
+        const clientMime =
+          typeof request.headers['x-client-mime'] === 'string'
+            ? request.headers['x-client-mime']
+            : undefined;
+        const result = await receiveWorkspaceUpload(
+          {
+            dataDir: deps.dataDir,
+            chat: deps.chat,
+            workspaceRoots: deps.workspaceRoots
+          },
+          {
+            chatId: ticket.chatId,
+            rawFilenameHeader: encodeURIComponent(ticket.filename),
+            ...(clientMime === undefined ? {} : { clientMime }),
+            rawTargetSubdir: ticket.targetSubdir,
+            overwrite: ticket.overwrite,
+            stream: request.body,
+            contentLength: parseContentLength(request),
+            expectedBytes: expectedHeader ?? ticket.expectedBytes,
+            signal: abortTracking.signal,
+            chunkIdleTimeoutMs: service.uploadIdleTimeoutMs
+          }
+        );
+        service.completeWorkspaceUploadTicket(ticket.ticketId);
+        reply.code(201);
+        return { data: result };
+      } catch (error) {
+        return sendStreamRouteError(request, reply, error);
+      } finally {
+        abortTracking?.cleanup();
+      }
+    }
+  );
+
   const handleReceiveStream = async (request: FastifyRequest, reply: FastifyReply) => {
     setNoStore(reply);
     try {
@@ -539,7 +849,7 @@ export function registerPeerTransferRoutes(
         reply.code(201);
         return { data: { job } };
       } catch (error) {
-        return sendPeerTransferError(reply, error);
+        return sendStreamRouteError(request, reply, error);
       }
     }
   );

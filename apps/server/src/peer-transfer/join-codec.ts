@@ -240,7 +240,8 @@ export interface HealthProbeResult {
 
 export function probeHttpHealth(
   rawUrl: string,
-  timeoutMs: number = HEALTH_PROBE_TIMEOUT_MS
+  timeoutMs: number = HEALTH_PROBE_TIMEOUT_MS,
+  signal?: AbortSignal
 ): Promise<HealthProbeResult> {
   const startMs = Date.now();
   let target: URL;
@@ -249,24 +250,36 @@ export function probeHttpHealth(
   } catch {
     return Promise.resolve({ ok: false, url: rawUrl, rttMs: 0, error: 'invalid_url' });
   }
+  if (signal?.aborted) {
+    return Promise.resolve({ ok: false, url: rawUrl, rttMs: 0, error: 'aborted' });
+  }
   return new Promise<HealthProbeResult>((resolve) => {
     let settled = false;
+    let req: http.ClientRequest | undefined;
     const finish = (result: HealthProbeResult): void => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
       resolve(result);
     };
+    const onAbort = (): void => {
+      req?.destroy();
+      finish({ ok: false, url: rawUrl, rttMs: Date.now() - startMs, error: 'aborted' });
+    };
     const transport = target.protocol === 'https:' ? https : http;
-    const req = transport.request(
+    req = transport.request(
       target,
       {
         method: 'GET',
         headers: { connection: 'close' }
       },
       (res) => {
-        res.resume();
+        // Health checks only need the status line; destroy immediately so a
+        // peer that never terminates its response body cannot pin sockets.
         const code = res.statusCode ?? 0;
+        res.destroy();
+        req?.destroy();
         finish({
           ok: code >= 200 && code < 300,
           url: rawUrl,
@@ -275,8 +288,9 @@ export function probeHttpHealth(
         });
       }
     );
+    signal?.addEventListener('abort', onAbort, { once: true });
     const timer = setTimeout(() => {
-      req.destroy(new Error('timeout'));
+      req?.destroy();
       finish({ ok: false, url: rawUrl, rttMs: Date.now() - startMs, error: 'timeout' });
     }, timeoutMs);
     timer.unref?.();
@@ -294,7 +308,8 @@ export function probeHttpHealth(
 
 /**
  * Probe all candidate URLs in parallel within `timeoutMs`; the first healthy
- * candidate wins. Returns `null` when none respond in time.
+ * candidate wins and immediately aborts every remaining in-flight probe.
+ * Returns `null` when none respond in time.
  */
 export async function raceProbeHealthUrls(
   urls: readonly string[],
@@ -304,16 +319,23 @@ export async function raceProbeHealthUrls(
   return new Promise((resolve) => {
     let settled = false;
     let remaining = urls.length;
+    const controllers = urls.map(() => new AbortController());
+    const abortAll = (): void => {
+      for (const controller of controllers) {
+        if (!controller.signal.aborted) controller.abort();
+      }
+    };
     const finish = (result: { readonly url: string; readonly rttMs: number } | null): void => {
       if (settled) return;
       settled = true;
       clearTimeout(overallTimer);
+      abortAll();
       resolve(result);
     };
     const overallTimer = setTimeout(() => finish(null), timeoutMs + 10);
     overallTimer.unref?.();
-    for (const url of urls) {
-      void probeHttpHealth(url, timeoutMs).then((result) => {
+    urls.forEach((url, index) => {
+      void probeHttpHealth(url, timeoutMs, controllers[index]!.signal).then((result) => {
         remaining -= 1;
         if (result.ok) {
           finish({ url, rttMs: result.rttMs });
@@ -321,7 +343,7 @@ export async function raceProbeHealthUrls(
         }
         if (remaining === 0) finish(null);
       });
-    }
+    });
   });
 }
 

@@ -26,6 +26,8 @@ import {
   encodeJoinCode,
   extractTarGzToDirectory,
   getPeerTransferService,
+  probeHttpHealth,
+  raceProbeHealthUrls,
   type SshRunner
 } from '../src/peer-transfer/index.js';
 
@@ -212,6 +214,83 @@ async function uploadWithPhone(
       body
     }
   );
+}
+
+async function createEnrolledWorker(
+  hub: SideraApp,
+  hubBaseUrl: string,
+  options: {
+    readonly label: string;
+    readonly dataDir?: string;
+    readonly projectRoots?: readonly string[];
+    readonly allowLoopbackPeers?: boolean;
+    readonly endpointProvider?: (
+      port: number
+    ) => ReadonlyArray<{ readonly kind: 'overlay_ip' | 'lan'; readonly address: string; readonly url: string }>;
+    readonly uploadIdleTimeoutMs?: number;
+  }
+): Promise<{
+  readonly app: SideraApp;
+  readonly baseUrl: string;
+  readonly port: number;
+  readonly machineId: string;
+  readonly dataDir: string;
+}> {
+  const dataDir = options.dataDir ?? temporaryDirectory('sidera-r2-worker-data-');
+  const app = await createSideraApp({
+    dataDir,
+    ...(options.projectRoots === undefined ? {} : { projectRoots: options.projectRoots }),
+    federationAllowLoopbackPeers: options.allowLoopbackPeers === true,
+    ...(options.endpointProvider === undefined ? {} : { federationEndpointProvider: options.endpointProvider }),
+    ...(options.uploadIdleTimeoutMs === undefined
+      ? {}
+      : { peerTransferUploadIdleTimeoutMs: options.uploadIdleTimeoutMs })
+  });
+  openApps.push(app);
+  app.remoteAccess.updateSettings({ machineLabel: options.label });
+  const { baseUrl, port } = await listenApp(app);
+  const machineId = app.remoteAccess.getSettings().machineId;
+  const enrollment = await hub.app.inject({
+    method: 'POST',
+    url: '/api/federation/enrollments',
+    payload: { labelHint: options.label }
+  });
+  expect(enrollment.statusCode).toBe(201);
+  const connect = await app.app.inject({
+    method: 'POST',
+    url: '/api/federation/uplink/connect',
+    payload: {
+      hubUrl: hubBaseUrl,
+      enrollmentToken: enrollment.json().data.enrollmentToken,
+      machineLabel: options.label
+    }
+  });
+  expect(connect.statusCode).toBe(200);
+  await waitFor(
+    async () => (await hub.app.inject({ method: 'GET', url: '/api/federation/status' })).json().data,
+    (status) =>
+      status.machines.some(
+        (m: { machineId: string; online: boolean }) => m.machineId === machineId && m.online
+      ),
+    5_000,
+    `${options.label} online at hub`
+  );
+  return { app, baseUrl, port, machineId, dataDir };
+}
+
+function loopbackEndpointProvider(
+  urlOverride?: () => string | null
+): (port: number) => ReadonlyArray<{
+  readonly kind: 'overlay_ip' | 'lan';
+  readonly address: string;
+  readonly url: string;
+}> {
+  return (port) => {
+    const p = port;
+    if (p <= 0) return [];
+    const url = urlOverride?.() ?? `http://127.0.0.1:${p}`;
+    return [{ kind: 'overlay_ip', address: '127.0.0.1', url }];
+  };
 }
 
 function buildOctal(value: number, length: number): string {
@@ -1356,5 +1435,670 @@ describe('single-pass fast peer transfer', () => {
     expect(fallbackJob.routeUsed).toBe('hub_relay');
     expect(service.getRouteCacheEntry(workerId)).toBeUndefined();
     expect(service.getRouteProbeCount(workerId)).toBe(probeCached + 1);
+  });
+});
+
+describe('I1 R2 repair regressions', () => {
+  it('probeHttpHealth closes hanging response sockets and parallel races abort losing probes', async () => {
+    let hangSocketClosed = 0;
+    const hangServer = http.createServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.write('{"status":"ok"');
+    });
+    hangServer.on('connection', (socket) => {
+      socket.once('close', () => {
+        hangSocketClosed += 1;
+      });
+    });
+    await new Promise<void>((resolve) => hangServer.listen(0, '127.0.0.1', resolve));
+    const hangAddr = hangServer.address();
+    if (hangAddr === null || typeof hangAddr === 'string') throw new Error('no hang port');
+    const hangUrl = `http://127.0.0.1:${hangAddr.port}`;
+
+    const liveServer = http.createServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end('{"status":"ok"}');
+    });
+    await new Promise<void>((resolve) => liveServer.listen(0, '127.0.0.1', resolve));
+    const liveAddr = liveServer.address();
+    if (liveAddr === null || typeof liveAddr === 'string') throw new Error('no live port');
+    const liveUrl = `http://127.0.0.1:${liveAddr.port}`;
+
+    try {
+      const started = Date.now();
+      const single = await probeHttpHealth(hangUrl, 500);
+      const returnedAt = Date.now();
+      expect(single.ok).toBe(true);
+      expect(returnedAt - started).toBeLessThan(200);
+      await waitFor(
+        () => hangSocketClosed,
+        (count) => count >= 1,
+        300,
+        'hanging probe socket closed'
+      );
+      expect(Date.now() - returnedAt).toBeLessThan(100);
+
+      let silentSocketClosed = 0;
+      const silentServer = http.createServer(() => {
+        // Accepts the connection but never sends response headers.
+      });
+      silentServer.on('connection', (socket) => {
+        socket.once('close', () => {
+          silentSocketClosed += 1;
+        });
+      });
+      await new Promise<void>((resolve) => silentServer.listen(0, '127.0.0.1', resolve));
+      const silentAddr = silentServer.address();
+      if (silentAddr === null || typeof silentAddr === 'string') throw new Error('no silent port');
+      const silentUrl = `http://127.0.0.1:${silentAddr.port}`;
+      try {
+        const raceStarted = Date.now();
+        const winner = await raceProbeHealthUrls([silentUrl, liveUrl], 500);
+        const raceReturnedAt = Date.now();
+        expect(winner?.url).toBe(liveUrl);
+        expect(raceReturnedAt - raceStarted).toBeLessThan(200);
+        await waitFor(
+          () => silentSocketClosed,
+          (count) => count >= 1,
+          300,
+          'losing silent probe socket closed'
+        );
+        expect(Date.now() - raceReturnedAt).toBeLessThan(100);
+      } finally {
+        await new Promise<void>((resolve) => silentServer.close(() => resolve()));
+      }
+    } finally {
+      await new Promise<void>((resolve) => hangServer.close(() => resolve()));
+      await new Promise<void>((resolve) => liveServer.close(() => resolve()));
+    }
+  });
+
+  it('QA S2.3: cleans remote .part within 200ms after client abort on proxied paired_device uploads (direct + relay) and then accepts normal 201 upload', async () => {
+    const hubData = temporaryDirectory('sidera-r2-hub-');
+    const hub = await createSideraApp({
+      dataDir: hubData,
+      remoteAccessEnabled: true,
+      federationAllowLoopbackPeers: true
+    });
+    openApps.push(hub);
+    const hubEp = await listenApp(hub);
+    const cookie = await pairPhone(hub, hubEp.baseUrl);
+
+    const directProject = temporaryDirectory('sidera-r2-direct-proj-');
+    const directWorker = await createEnrolledWorker(hub, hubEp.baseUrl, {
+      label: 'R2 Direct Worker',
+      projectRoots: [directProject],
+      allowLoopbackPeers: true,
+      endpointProvider: loopbackEndpointProvider()
+    });
+    const relayProject = temporaryDirectory('sidera-r2-relay-proj-');
+    const relayWorker = await createEnrolledWorker(hub, hubEp.baseUrl, {
+      label: 'R2 Relay Worker',
+      projectRoots: [relayProject],
+      allowLoopbackPeers: false,
+      endpointProvider: () => []
+    });
+
+    const makeChat = async (
+      worker: SideraApp,
+      directory: string
+    ): Promise<string> => {
+      const role = await worker.modules.catalog.service.createRole({ name: 'R2 Coder' });
+      const chat = await worker.modules.chat.service.create({
+        roleId: role.roleId,
+        directory
+      });
+      return chat.chatId;
+    };
+    const directChatId = await makeChat(directWorker.app, directProject);
+    const relayChatId = await makeChat(relayWorker.app, relayProject);
+
+    const proxyUpload = (
+      machineId: string,
+      chatId: string,
+      filename: string,
+      body: Buffer
+    ): Promise<HttpBufferResponse> =>
+      httpRequestBuffer(
+        `${hubEp.baseUrl}/api/m/${machineId}/chats/${chatId}/workspace-uploads`,
+        {
+          method: 'POST',
+          headers: {
+            cookie,
+            'x-forwarded-for': '203.0.113.10',
+            'content-type': 'application/x-sidera-stream',
+            'x-filename': encodeURIComponent(filename),
+            'content-length': String(body.byteLength)
+          },
+          body
+        }
+      );
+
+    const cases = [
+      {
+        worker: directWorker,
+        chatId: directChatId,
+        projectDir: directProject,
+        label: 'direct'
+      },
+      {
+        worker: relayWorker,
+        chatId: relayChatId,
+        projectDir: relayProject,
+        label: 'relay'
+      }
+    ];
+
+    for (const entry of cases) {
+      const abortUrl = `${hubEp.baseUrl}/api/m/${entry.worker.machineId}/chats/${entry.chatId}/workspace-uploads`;
+      const abortReq = http.request(abortUrl, {
+        method: 'POST',
+        headers: {
+          cookie,
+          'x-forwarded-for': '203.0.113.10',
+          'content-type': 'application/x-sidera-stream',
+          'x-filename': encodeURIComponent('abort-proxy.bin')
+        }
+      });
+      abortReq.on('error', () => undefined);
+      abortReq.write(Buffer.alloc(256 * 1024, 0x41));
+      await waitFor(
+        () => countPartFiles(entry.projectDir),
+        (count) => count > 0,
+        4_000,
+        `${entry.label} remote .part created`
+      );
+      const destroyAt = Date.now();
+      abortReq.destroy();
+      await waitFor(
+        () => countPartFiles(entry.projectDir),
+        (count) => count === 0,
+        2_000,
+        `${entry.label} remote .part cleaned`
+      );
+      const cleanupMs = Date.now() - destroyAt;
+      expect(cleanupMs, `${entry.label} abort cleanup latency`).toBeLessThan(200);
+      const produced = walkFiles(entry.projectDir);
+      expect(produced, `${entry.label} abort leaves zero finished files`).toHaveLength(0);
+
+      const normalBody = Buffer.alloc(384 * 1024, 0x5a + (entry.label === 'relay' ? 1 : 0));
+      const normalRes = await proxyUpload(
+        entry.worker.machineId,
+        entry.chatId,
+        `normal-${entry.label}.bin`,
+        normalBody
+      );
+      expect(normalRes.statusCode).toBe(201);
+      const normalData = jsonBody(normalRes).data;
+      expect(normalData.inWorkspace).toBe(true);
+      expect(normalData.sha256).toBe(sha256(normalBody));
+      expect(normalData.sizeBytes).toBe(normalBody.byteLength);
+      expect(readFileSync(normalData.savedPath).equals(normalBody)).toBe(true);
+      expect(countPartFiles(entry.projectDir)).toBe(0);
+    }
+
+    // Unauthenticated remote proxy attempt keeps 401 remote_auth_required.
+    const unauth = await requestJson(
+      `${hubEp.baseUrl}/api/m/${directWorker.machineId}/chats/${directChatId}/workspace-uploads`,
+      'POST',
+      undefined,
+      { 'x-forwarded-for': '203.0.113.10' }
+    );
+    expect(unauth.statusCode).toBe(401);
+    expect(jsonBody(unauth).error).toBe('remote_auth_required');
+
+    // Offline target keeps 503 machine_offline_readonly.
+    const disconnect = await directWorker.app.app.inject({
+      method: 'DELETE',
+      url: '/api/federation/uplink'
+    });
+    expect(disconnect.statusCode).toBe(200);
+    await waitFor(
+      async () => (await hub.app.inject({ method: 'GET', url: '/api/federation/status' })).json().data,
+      (status) =>
+        status.machines.some(
+          (m: { machineId: string; online: boolean }) =>
+            m.machineId === directWorker.machineId && m.online === false
+        ),
+      4_000,
+      'direct worker offline'
+    );
+    const offline = await proxyUpload(
+      directWorker.machineId,
+      directChatId,
+      'offline.bin',
+      Buffer.from('offline')
+    );
+    expect(offline.statusCode).toBe(503);
+    expect(jsonBody(offline).error).toBe('machine_offline_readonly');
+  });
+
+  it('I1-R1-01: reports transfer_outcome_unknown when receipt is lost after publish and never retries a second copy', async () => {
+    const hubData = temporaryDirectory('sidera-r1-01-hub-');
+    const hubProject = temporaryDirectory('sidera-r1-01-proj-');
+    const dupContent = Buffer.from('exactly-once-content '.repeat(128), 'utf8');
+    writeFileSync(path.join(hubProject, 'dup.txt'), dupContent);
+
+    const hub = await createSideraApp({
+      dataDir: hubData,
+      projectRoots: [hubProject],
+      federationAllowLoopbackPeers: true
+    });
+    openApps.push(hub);
+    const hubEp = await listenApp(hub);
+
+    let proxyPutCount = 0;
+    const proxy = http.createServer((req, res) => {
+      if (req.method === 'GET' && (req.url ?? '').startsWith('/api/health')) {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end('{"status":"ok"}');
+        return;
+      }
+      if (req.method === 'PUT' && req.url === '/api/peer-transfer/p2p-stream') {
+        proxyPutCount += 1;
+        const upstream = http.request(
+          new URL('/api/peer-transfer/p2p-stream', proxyWorker.baseUrl),
+          {
+            method: 'PUT',
+            headers: {
+              ...req.headers,
+              host: new URL(proxyWorker.baseUrl).host
+            }
+          },
+          (upRes) => {
+            upRes.resume();
+            // Target has published; drop the receipt before the sender sees response end.
+            res.destroy();
+          }
+        );
+        upstream.on('error', () => {
+          if (!res.destroyed) res.destroy();
+        });
+        req.on('error', () => upstream.destroy());
+        req.pipe(upstream);
+        return;
+      }
+      res.writeHead(404, { 'content-type': 'application/json' });
+      res.end('{"error":"not_found"}');
+    });
+    await new Promise<void>((resolve) => proxy.listen(0, '127.0.0.1', resolve));
+    const proxyAddr = proxy.address();
+    if (proxyAddr === null || typeof proxyAddr === 'string') throw new Error('no proxy');
+    const proxyUrl = `http://127.0.0.1:${proxyAddr.port}`;
+    let activeProxyUrl: string | null = proxyUrl;
+    const proxyWorker = await createEnrolledWorker(hub, hubEp.baseUrl, {
+      label: 'R1-01 Proxy Worker',
+      allowLoopbackPeers: true,
+      endpointProvider: loopbackEndpointProvider(() => activeProxyUrl)
+    });
+    await waitFor(
+      async () => (await hub.app.inject({ method: 'GET', url: '/api/federation/status' })).json().data,
+      (status) =>
+        status.machines.some(
+          (m: { machineId: string; endpoints: Array<{ url: string }> }) =>
+            m.machineId === proxyWorker.machineId &&
+            m.endpoints.some((e) => e.url === proxyUrl)
+        ),
+      4_000,
+      'hub sees receipt-dropping proxy endpoint'
+    );
+
+    try {
+      const send = await requestJson(`${hubEp.baseUrl}/api/peer-transfer/send`, 'POST', {
+        sourcePath: path.join(hubProject, 'dup.txt'),
+        targetMachineId: proxyWorker.machineId,
+        placement: 'inbox'
+      });
+      expect(send.statusCode).toBe(502);
+      const sendBody = jsonBody(send);
+      expect(sendBody.error).toBe('transfer_outcome_unknown');
+      expect(proxyPutCount).toBe(1);
+      await new Promise((r) => setTimeout(r, 120));
+      expect(proxyPutCount).toBe(1);
+      const jobsRes = await requestJson(`${hubEp.baseUrl}/api/peer-transfer/jobs`, 'GET');
+      const job = (jsonBody(jobsRes).data.jobs as Array<Record<string, any>>).find(
+        (entry) => entry.filename === 'dup.txt'
+      );
+      expect(job?.status).toBe('failed');
+      expect(job?.errorCode).toBe('transfer_outcome_unknown');
+      const published = walkFiles(proxyWorker.dataDir).filter((file) =>
+        path.basename(file).startsWith('dup')
+      );
+      expect(published).toHaveLength(1);
+      expect(readFileSync(published[0]!).equals(dupContent)).toBe(true);
+    } finally {
+      activeProxyUrl = null;
+      await new Promise<void>((resolve) => proxy.close(() => resolve()));
+    }
+  });
+
+  it('I1-R1-02: stops reading a slow upload-to-machine stream when target fails early and locks terminal progress', async () => {
+    const hubData = temporaryDirectory('sidera-r1-02-hub-');
+    const hub = await createSideraApp({
+      dataDir: hubData,
+      federationAllowLoopbackPeers: true
+    });
+    openApps.push(hub);
+    const hubEp = await listenApp(hub);
+
+    let sawChunk = false;
+    let targetRequestClosed = false;
+    let putCount = 0;
+    const earlyFailureServer = http.createServer((req, res) => {
+      if (req.method === 'GET') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end('{"status":"ok"}');
+        return;
+      }
+      if (req.method === 'PUT' && req.url === '/api/peer-transfer/p2p-stream') {
+        putCount += 1;
+        req.on('error', () => undefined);
+        req.once('data', () => {
+          if (sawChunk) return;
+          sawChunk = true;
+          res.writeHead(403, {
+            'content-type': 'application/json',
+            connection: 'close'
+          });
+          res.end(
+            JSON.stringify({
+              error: 'forced_target_failure',
+              message: 'Forced early target failure'
+            })
+          );
+          res.once('finish', () => {
+            try {
+              req.resume();
+            } catch {
+              // Ignore resume after socket close.
+            }
+          });
+        });
+        req.once('close', () => {
+          targetRequestClosed = true;
+        });
+        return;
+      }
+      res.writeHead(404, { 'content-type': 'application/json' });
+      res.end('{"error":"not_found"}');
+    });
+    earlyFailureServer.on('connection', (socket) => {
+      socket.once('close', () => {
+        if (sawChunk) targetRequestClosed = true;
+      });
+    });
+    await new Promise<void>((resolve) => earlyFailureServer.listen(0, '127.0.0.1', resolve));
+    const earlyAddr = earlyFailureServer.address();
+    if (earlyAddr === null || typeof earlyAddr === 'string') throw new Error('no early port');
+    const earlyUrl = `http://127.0.0.1:${earlyAddr.port}`;
+    let activeEarlyUrl: string | null = earlyUrl;
+    const worker = await createEnrolledWorker(hub, hubEp.baseUrl, {
+      label: 'R1-02 Worker',
+      allowLoopbackPeers: true,
+      endpointProvider: loopbackEndpointProvider(() => activeEarlyUrl)
+    });
+    await waitFor(
+      async () => (await hub.app.inject({ method: 'GET', url: '/api/federation/status' })).json().data,
+      (status) =>
+        status.machines.some(
+          (m: { machineId: string; endpoints: Array<{ url: string }> }) =>
+            m.machineId === worker.machineId &&
+            m.endpoints.some((e) => e.url === earlyUrl)
+        ),
+      4_000,
+      'hub sees early-failure endpoint'
+    );
+
+    const clientReq = http.request(
+      `${hubEp.baseUrl}/api/peer-transfer/upload-to-machine?targetMachineId=${worker.machineId}`,
+      {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/x-sidera-stream',
+          'x-filename': encodeURIComponent('slow-fail.bin'),
+          'content-length': String(5 * 1024 * 1024)
+        }
+      }
+    );
+    clientReq.on('error', () => undefined);
+    const responsePromise = new Promise<{ statusCode: number; body: Buffer }>((resolve) => {
+      clientReq.once('response', (res) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (chunk: Buffer | string) => {
+          chunks.push(typeof chunk === 'string' ? Buffer.from(chunk) : chunk);
+        });
+        res.once('end', () => {
+          resolve({ statusCode: res.statusCode ?? 0, body: Buffer.concat(chunks) });
+        });
+      });
+    });
+    try {
+      const requestStarted = Date.now();
+      clientReq.write(Buffer.alloc(8 * 1024, 0x61));
+      const response = await Promise.race([
+        responsePromise,
+        new Promise<never>((_resolve, reject) =>
+          setTimeout(() => reject(new Error('upload-to-machine hung after early target failure')), 3000)
+        )
+      ]);
+      expect(Date.now() - requestStarted).toBeLessThan(2_000);
+      expect(response.statusCode).toBe(403);
+      expect(JSON.parse(response.body.toString('utf8')).error).toBe('forced_target_failure');
+      expect(putCount).toBe(1);
+      expect(sawChunk).toBe(true);
+      await waitFor(
+        () => targetRequestClosed,
+        (closed) => closed,
+        1_500,
+        'outbound request closed after early target failure'
+      );
+      const jobsRes = await requestJson(`${hubEp.baseUrl}/api/peer-transfer/jobs`, 'GET');
+      const failedJob = (jsonBody(jobsRes).data.jobs as Array<Record<string, any>>).find(
+        (entry) => entry.filename === 'slow-fail.bin'
+      );
+      expect(failedJob?.status).toBe('failed');
+      expect(failedJob?.errorCode).toBe('forced_target_failure');
+      const transferredAtFailure = failedJob?.transferredBytes as number;
+      expect(transferredAtFailure).toBeGreaterThan(0);
+      try {
+        clientReq.write(Buffer.alloc(16 * 1024, 0x62));
+      } catch {
+        // Residual stream may already be closed by the route.
+      }
+      await new Promise((r) => setTimeout(r, 120));
+      const jobsAfter = await requestJson(`${hubEp.baseUrl}/api/peer-transfer/jobs`, 'GET');
+      const failedAfter = (jsonBody(jobsAfter).data.jobs as Array<Record<string, any>>).find(
+        (entry) => entry.filename === 'slow-fail.bin'
+      );
+      expect(failedAfter?.status).toBe('failed');
+      expect(failedAfter?.transferredBytes).toBe(transferredAtFailure);
+    } finally {
+      clientReq.destroy();
+      activeEarlyUrl = null;
+      await new Promise<void>((resolve) => earlyFailureServer.close(() => resolve()));
+    }
+  });
+
+  it('I1-R1-04: publishes live routeUsed on jobs and SSE for running direct and relay transfers; idle watchdog cleans stalled uploads', async () => {
+    const hubData = temporaryDirectory('sidera-r1-04-hub-');
+    const hub = await createSideraApp({
+      dataDir: hubData,
+      federationAllowLoopbackPeers: true
+    });
+    openApps.push(hub);
+    const hubEp = await listenApp(hub);
+    const service = getPeerTransferService(hub.app)!;
+
+    const directWorker = await createEnrolledWorker(hub, hubEp.baseUrl, {
+      label: 'R1-04 Direct',
+      allowLoopbackPeers: true,
+      endpointProvider: loopbackEndpointProvider()
+    });
+    const relayWorker = await createEnrolledWorker(hub, hubEp.baseUrl, {
+      label: 'R1-04 Relay',
+      allowLoopbackPeers: false,
+      endpointProvider: () => []
+    });
+
+    const sseChunks: string[] = [];
+    const sseReq = http.get(`${hubEp.baseUrl}/api/peer-transfer/events`, (res) => {
+      res.setEncoding('utf8');
+      res.on('data', (chunk: string) => sseChunks.push(chunk));
+    });
+    sseReq.on('error', () => undefined);
+    await waitFor(() => sseChunks.join(''), (text) => text.includes(': connected'), 3_000, 'SSE connected');
+    expect(service.subscriberCount).toBe(1);
+
+    const parseJobEvents = (text: string): Array<Record<string, any>> => {
+      const out: Array<Record<string, any>> = [];
+      for (const block of text.split('\n\n')) {
+        if (!block.includes('event: job.updated')) continue;
+        const dataLine = block.split('\n').find((line) => line.startsWith('data: '));
+        if (dataLine === undefined) continue;
+        try {
+          const parsed = JSON.parse(dataLine.slice('data: '.length)) as Record<string, any>;
+          if (typeof parsed.jobId === 'string') out.push(parsed);
+        } catch {
+          // Ignore malformed test chunk boundary.
+        }
+      }
+      return out;
+    };
+
+    const fetchJobs = async (): Promise<Array<Record<string, any>>> => {
+      const res = await requestJson(`${hubEp.baseUrl}/api/peer-transfer/jobs`, 'GET');
+      return jsonBody(res).data.jobs as Array<Record<string, any>>;
+    };
+
+    try {
+      for (const entry of [
+        { worker: directWorker, filename: 'slow-direct.bin', route: 'overlay_p2p' },
+        { worker: relayWorker, filename: 'slow-relay.bin', route: 'hub_relay' }
+      ] as const) {
+        const clientReq = http.request(
+          `${hubEp.baseUrl}/api/peer-transfer/upload-to-machine?targetMachineId=${entry.worker.machineId}`,
+          {
+            method: 'POST',
+            headers: {
+              'content-type': 'application/x-sidera-stream',
+              'x-filename': encodeURIComponent(entry.filename),
+              'content-length': String(2 * 1024 * 1024)
+            }
+          }
+        );
+        clientReq.on('error', () => undefined);
+        clientReq.on('response', (res) => res.resume());
+        clientReq.write(Buffer.alloc(16 * 1024, 0x63));
+        const jobs = await waitFor(
+          fetchJobs,
+          (list) =>
+            list.some(
+              (job) =>
+                job.filename === entry.filename &&
+                job.status === 'running' &&
+                job.transferredBytes > 0
+            ),
+          4_000,
+          `${entry.filename} running`
+        );
+        const runningJob = jobs.find((job) => job.filename === entry.filename)!;
+        expect(runningJob.status).toBe('running');
+        expect(runningJob.routeUsed).toBe(entry.route);
+        const sseMatch = await waitFor(
+          () => parseJobEvents(sseChunks.join('')),
+          (events) =>
+            events.some(
+              (event) =>
+                event.jobId === runningJob.jobId &&
+                event.routeUsed === entry.route &&
+                event.status === 'running'
+            ),
+          3_000,
+          `SSE running routeUsed ${entry.route}`
+        );
+        expect(
+          sseMatch.some(
+            (event) =>
+              event.jobId === runningJob.jobId &&
+              event.routeUsed === entry.route &&
+              event.status === 'running'
+          )
+        ).toBe(true);
+        const cancelRes = await requestJson(
+          `${hubEp.baseUrl}/api/peer-transfer/jobs/${runningJob.jobId}/cancel`,
+          'POST',
+          {}
+        );
+        expect(cancelRes.statusCode).toBe(200);
+        expect(jsonBody(cancelRes).data.job.status).toBe('cancelled');
+        clientReq.destroy();
+        await waitFor(
+          fetchJobs,
+          (list) =>
+            list.some(
+              (job) => job.jobId === runningJob.jobId && job.status === 'cancelled'
+            ),
+          3_000,
+          `${entry.filename} cancelled`
+        );
+      }
+    } finally {
+      sseReq.destroy();
+      await waitFor(() => service.subscriberCount, (count) => count === 0, 3_000, 'SSE cleanup');
+    }
+
+    // Idle watchdog cleans a stalled local upload stream and responds 408.
+    const idleData = temporaryDirectory('sidera-idle-data-');
+    const idleProject = temporaryDirectory('sidera-idle-proj-');
+    const idleApp = await createSideraApp({
+      dataDir: idleData,
+      projectRoots: [idleProject],
+      peerTransferUploadIdleTimeoutMs: 150
+    });
+    openApps.push(idleApp);
+    const idleEp = await listenApp(idleApp);
+    const idleRole = await idleApp.modules.catalog.service.createRole({ name: 'Idle Coder' });
+    const idleChat = await idleApp.modules.chat.service.create({
+      roleId: idleRole.roleId,
+      directory: idleProject
+    });
+    const idleReq = http.request(
+      `${idleEp.baseUrl}/api/chats/${idleChat.chatId}/workspace-uploads`,
+      {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/x-sidera-stream',
+          'x-filename': encodeURIComponent('stalled.bin'),
+          'content-length': String(1024 * 1024)
+        }
+      }
+    );
+    idleReq.on('error', () => undefined);
+    const idleResponsePromise = new Promise<{ statusCode: number; body: Buffer }>((resolve) => {
+      idleReq.once('response', (res) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (chunk: Buffer | string) => {
+          chunks.push(typeof chunk === 'string' ? Buffer.from(chunk) : chunk);
+        });
+        res.once('end', () => {
+          resolve({ statusCode: res.statusCode ?? 0, body: Buffer.concat(chunks) });
+        });
+      });
+    });
+    try {
+      idleReq.write(Buffer.alloc(4 * 1024, 0x64));
+      const idleResponse = await Promise.race([
+        idleResponsePromise,
+        new Promise<never>((_resolve, reject) =>
+          setTimeout(() => reject(new Error('idle watchdog did not fire')), 3000)
+        )
+      ]);
+      expect(idleResponse.statusCode).toBe(408);
+      expect(JSON.parse(idleResponse.body.toString('utf8')).error).toBe('upload_idle_timeout');
+      expect(countPartFiles(idleProject)).toBe(0);
+      expect(walkFiles(idleProject)).toHaveLength(0);
+    } finally {
+      idleReq.destroy();
+    }
   });
 });

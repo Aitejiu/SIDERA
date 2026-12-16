@@ -32,6 +32,7 @@ export const UUID_PATTERN =
 export const UPLOAD_DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
 export const MAX_FILENAME_LENGTH = 255;
 export const DEFAULT_UPLOAD_FOLDER = '.sidera-uploads';
+export const DEFAULT_UPLOAD_IDLE_TIMEOUT_MS = 15_000;
 
 export type UploadKind = 'image' | 'document' | 'text' | 'archive' | 'binary';
 
@@ -63,6 +64,9 @@ export interface ReceiveWorkspaceUploadInput {
   readonly overwrite: boolean;
   readonly stream: AsyncIterable<Uint8Array>;
   readonly contentLength?: number | undefined;
+  readonly expectedBytes?: number | undefined;
+  readonly signal?: AbortSignal | undefined;
+  readonly chunkIdleTimeoutMs?: number | undefined;
 }
 
 export interface ResolvedDownloadFile {
@@ -619,25 +623,108 @@ export async function receiveWorkspaceUpload(
       fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_NOFOLLOW,
       0o600
     );
-    for await (const raw of input.stream) {
-      const chunk = Buffer.isBuffer(raw) ? raw : Buffer.from(raw);
-      if (chunk.byteLength === 0) continue;
-      sizeBytes += chunk.byteLength;
-      if (input.contentLength !== undefined && sizeBytes > input.contentLength) {
-        throw new PeerTransferError(
-          400,
-          'upload_incomplete',
-          'Upload exceeded its declared Content-Length.'
-        );
+    const expectedBytes = input.expectedBytes ?? input.contentLength;
+    const idleTimeoutMs = input.chunkIdleTimeoutMs ?? DEFAULT_UPLOAD_IDLE_TIMEOUT_MS;
+    const abortError = (): PeerTransferError =>
+      new PeerTransferError(400, 'upload_aborted', 'Upload stream was aborted.');
+    const iterator = input.stream[Symbol.asyncIterator]();
+    try {
+      for (;;) {
+        if (input.signal?.aborted) throw abortError();
+        const next = await new Promise<IteratorResult<Uint8Array>>((resolve, reject) => {
+          let done = false;
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          const cleanup = (): void => {
+            if (timer !== undefined) {
+              clearTimeout(timer);
+              timer = undefined;
+            }
+            input.signal?.removeEventListener('abort', onAbort);
+          };
+          const onAbort = (): void => {
+            if (done) return;
+            done = true;
+            cleanup();
+            reject(abortError());
+          };
+          input.signal?.addEventListener('abort', onAbort, { once: true });
+          if (idleTimeoutMs > 0) {
+            timer = setTimeout(() => {
+              if (done) return;
+              done = true;
+              cleanup();
+              reject(
+                new PeerTransferError(
+                  408,
+                  'upload_idle_timeout',
+                  'Upload stalled before the next chunk arrived.'
+                )
+              );
+            }, idleTimeoutMs);
+            timer.unref?.();
+          }
+          iterator.next().then(
+            (result) => {
+              if (done) return;
+              done = true;
+              cleanup();
+              resolve(result);
+            },
+            (error) => {
+              if (done) return;
+              done = true;
+              cleanup();
+              reject(error instanceof Error ? error : new Error(String(error)));
+            }
+          );
+        });
+        if (next.done) break;
+        if (input.signal?.aborted) throw abortError();
+        const raw = next.value;
+        const chunk = Buffer.isBuffer(raw) ? raw : Buffer.from(raw);
+        if (chunk.byteLength === 0) continue;
+        sizeBytes += chunk.byteLength;
+        if (input.contentLength !== undefined && sizeBytes > input.contentLength) {
+          throw new PeerTransferError(
+            400,
+            'upload_incomplete',
+            'Upload exceeded its declared Content-Length.'
+          );
+        }
+        if (expectedBytes !== undefined && sizeBytes > expectedBytes) {
+          throw new PeerTransferError(
+            400,
+            'upload_incomplete',
+            'Upload exceeded its declared expected size.'
+          );
+        }
+        hash.update(chunk);
+        await writeAll(handle, chunk);
       }
-      hash.update(chunk);
-      await writeAll(handle, chunk);
+      if (input.signal?.aborted) throw abortError();
+    } catch (error) {
+      if (input.signal?.aborted) {
+        try {
+          const destroy = (input.stream as { destroy?: () => void }).destroy;
+          if (typeof destroy === 'function') destroy.call(input.stream);
+        } catch {
+          // Ignore stream destroy failures during abort cleanup.
+        }
+      }
+      throw error;
     }
     if (input.contentLength !== undefined && sizeBytes !== input.contentLength) {
       throw new PeerTransferError(
         400,
         'upload_incomplete',
         'Upload ended before Content-Length bytes were received.'
+      );
+    }
+    if (expectedBytes !== undefined && sizeBytes !== expectedBytes) {
+      throw new PeerTransferError(
+        400,
+        'upload_incomplete',
+        'Upload ended before the expected number of bytes were received.'
       );
     }
     await handle.sync();

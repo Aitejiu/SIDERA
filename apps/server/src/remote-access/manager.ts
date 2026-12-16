@@ -59,6 +59,8 @@ const FEDERATED_CHAT_ATTACHMENT_PATH = /^\/api\/m\/[^/]+\/chats\/[0-9a-f-]{36}\/
 const WORKSPACE_UPLOAD_PATH = /^\/api\/chats\/[^/]+\/workspace-uploads$/i;
 const FEDERATED_WORKSPACE_UPLOAD_PATH = /^\/api\/m\/[^/]+\/chats\/[^/]+\/workspace-uploads$/i;
 const FEDERATED_RELAY_STREAM_PATH = /^\/api\/m\/[^/]+\/peer-transfer\/relay-stream$/i;
+const FEDERATED_P2P_WORKSPACE_UPLOAD_PATH =
+  /^\/api\/m\/[^/]+\/peer-transfer\/p2p-workspace-upload$/i;
 const FEDERATED_INTERNAL_PAIR_DEVICE_ID = '__federated_paired_device__';
 
 export const REMOTE_AUTH_REQUIRED_ERROR = {
@@ -1092,8 +1094,10 @@ function enforceJsonContentType(
         pathname === '/api/peer-transfer/upload-to-machine')) ||
       (method === 'PUT' &&
         (pathname === '/api/peer-transfer/p2p-stream' ||
+          pathname === '/api/peer-transfer/p2p-workspace-upload' ||
           pathname === '/api/peer-transfer/relay-stream' ||
-          FEDERATED_RELAY_STREAM_PATH.test(pathname))));
+          FEDERATED_RELAY_STREAM_PATH.test(pathname) ||
+          FEDERATED_P2P_WORKSPACE_UPLOAD_PATH.test(pathname))));
   if (!octetUpload && !streamUpload && !contentType.includes('application/json')) {
     return reply.code(415).send({
       error: 'json_required',
@@ -1145,7 +1149,11 @@ export function registerRequestAccessGuard(
     if (method === 'PUT' && normPath === '/api/federation/p2p-receive') {
       return;
     }
-    if (method === 'PUT' && normPath === '/api/peer-transfer/p2p-stream') {
+    if (
+      method === 'PUT' &&
+      (normPath === '/api/peer-transfer/p2p-stream' ||
+        normPath === '/api/peer-transfer/p2p-workspace-upload')
+    ) {
       if (request.headers.origin !== undefined && !isSameOriginForRemote(request)) {
         return reply
           .code(403)

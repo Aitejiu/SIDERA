@@ -62,15 +62,19 @@ import {
   isWithinDirectoryRoot,
   parseSafeRelativePath,
   resolveAuthorizedAbsoluteTarget,
+  resolveChatWorkspaceRootForWrite,
   validateAuthorizedDirectoryTarget,
-  validatePlainFilename
+  validatePlainFilename,
+  type WorkspaceUploadDto
 } from './streaming-upload.js';
 import { createTarGzStream, extractTarGzToDirectory } from './tar-stream.js';
 
 export const RECEIVE_TICKET_TTL_MS = 120_000;
+export const WORKSPACE_UPLOAD_TICKET_TTL_MS = 120_000;
 export const ROUTE_CACHE_TTL_MS = 5 * 60 * 1000;
 export const ROUTE_PROBE_TIMEOUT_MS = HEALTH_PROBE_TIMEOUT_MS;
 export const MAX_STREAM_BYTES = 10 * 1024 * 1024 * 1024;
+export const DEFAULT_UPLOAD_IDLE_TIMEOUT_MS = 15_000;
 
 export type PeerTransferRouteUsed = 'overlay_p2p' | 'lan_p2p' | 'p2p' | 'hub_relay';
 export type PeerTransferJobStatus =
@@ -117,6 +121,7 @@ export interface PeerTransferServiceDeps {
   readonly federation: FederationCoordinator;
   readonly allowLoopbackPeers: boolean;
   readonly sshRunner?: SshRunner;
+  readonly uploadIdleTimeoutMs?: number;
 }
 
 interface ReceiveTicketRecord {
@@ -130,6 +135,21 @@ interface ReceiveTicketRecord {
   readonly filename: string;
   consumed: boolean;
   consumedAtMs: number | null;
+}
+
+export interface WorkspaceUploadTicketRecord {
+  readonly ticketId: string;
+  readonly secret: string;
+  readonly expiresAtMs: number;
+  readonly chatId: string;
+  readonly targetSubdir: string | undefined;
+  readonly overwrite: boolean;
+  readonly filename: string;
+  readonly expectedBytes: number | undefined;
+  consumed: boolean;
+  aborted: boolean;
+  completed: boolean;
+  readonly abort: AbortController;
 }
 
 interface MutableJob {
@@ -154,7 +174,6 @@ interface MutableJob {
   updatedAt: string;
   readonly startedAtMs: number;
   readonly abort: AbortController;
-  cancelledByUser: boolean;
 }
 
 interface RouteCacheEntry {
@@ -186,10 +205,22 @@ class TransferCancelledError extends Error {
 }
 
 class TransferNetworkError extends Error {
-  constructor(message: string) {
+  readonly outcomeUnknown: boolean;
+
+  constructor(message: string, outcomeUnknown = false) {
     super(message);
     this.name = 'TransferNetworkError';
+    this.outcomeUnknown = outcomeUnknown;
   }
+}
+
+function transferOutcomeUnknownError(): PeerTransferError {
+  return new PeerTransferError(
+    502,
+    'transfer_outcome_unknown',
+    'Target response was lost after payload delivery started; to avoid duplicate files the transfer was not retried automatically.',
+    { outcomeUnknown: true }
+  );
 }
 
 function sha256Hex(value: string): string {
@@ -378,6 +409,8 @@ export class PeerTransferService {
   readonly #deps: PeerTransferServiceDeps;
   readonly #sshRunner: SshRunner;
   readonly #ticketsByHash = new Map<string, ReceiveTicketRecord>();
+  readonly #workspaceUploadTicketsById = new Map<string, WorkspaceUploadTicketRecord>();
+  readonly #workspaceUploadTicketsByHash = new Map<string, string>();
   readonly #routeCache = new Map<string, RouteCacheEntry>();
   readonly #probeCounts = new Map<string, number>();
   readonly #jobs = new Map<string, MutableJob>();
@@ -395,6 +428,13 @@ export class PeerTransferService {
 
   get subscriberCount(): number {
     return this.#listeners.size;
+  }
+
+  get uploadIdleTimeoutMs(): number {
+    const value = this.#deps.uploadIdleTimeoutMs;
+    return typeof value === 'number' && Number.isFinite(value) && value > 0
+      ? value
+      : DEFAULT_UPLOAD_IDLE_TIMEOUT_MS;
   }
 
   getLocalPort(): number | null {
@@ -456,10 +496,24 @@ export class PeerTransferService {
     );
   }
 
+  #localEndpointCandidatesAsPeerEndpoints(): PeerEndpointCandidate[] {
+    return this.#localEndpointCandidates().map(
+      (endpoint): PeerEndpointCandidate => ({
+        kind:
+          endpoint.kind === 'overlay_ip' || endpoint.kind === 'lan'
+            ? endpoint.kind
+            : 'overlay_ip',
+        address: endpoint.address,
+        url: endpoint.url
+      })
+    );
+  }
+
   async #localJsonRequest(
     method: 'GET' | 'POST',
     requestPath: string,
-    body?: unknown
+    body?: unknown,
+    timeoutMs = 20_000
   ): Promise<{ readonly statusCode: number; readonly json: Record<string, unknown> | undefined }> {
     const origin = this.#localOrigin();
     const payloadBuf =
@@ -505,7 +559,7 @@ export class PeerTransferService {
       );
       const timer = setTimeout(() => {
         req.destroy(new Error('Local control request timed out.'));
-      }, 20_000);
+      }, timeoutMs);
       timer.unref?.();
       req.once('close', () => clearTimeout(timer));
       req.once('error', reject);
@@ -626,24 +680,33 @@ export class PeerTransferService {
     return new Promise((resolve) => {
       let settled = false;
       let remaining = endpoints.length;
+      const controllers = endpoints.map(() => new AbortController());
+      const abortAll = (): void => {
+        for (const controller of controllers) {
+          if (!controller.signal.aborted) controller.abort();
+        }
+      };
       const finish = (endpoint: DirectEndpointCandidate | null): void => {
         if (settled) return;
         settled = true;
         clearTimeout(overallTimer);
+        abortAll();
         resolve(endpoint);
       };
       const overallTimer = setTimeout(() => finish(null), timeoutMs + 10);
       overallTimer.unref?.();
-      for (const endpoint of endpoints) {
-        void probeHttpHealth(endpoint.url, timeoutMs).then((result) => {
-          remaining -= 1;
-          if (result.ok) {
-            finish(endpoint);
-            return;
+      endpoints.forEach((endpoint, index) => {
+        void probeHttpHealth(endpoint.url, timeoutMs, controllers[index]!.signal).then(
+          (result) => {
+            remaining -= 1;
+            if (result.ok) {
+              finish(endpoint);
+              return;
+            }
+            if (remaining === 0) finish(null);
           }
-          if (remaining === 0) finish(null);
-        });
-      }
+        );
+      });
     });
   }
 
@@ -1227,6 +1290,423 @@ export class PeerTransferService {
     return record;
   }
 
+  #pruneWorkspaceUploadTickets(): void {
+    const now = Date.now();
+    for (const [ticketId, ticket] of this.#workspaceUploadTicketsById) {
+      if (ticket.expiresAtMs + WORKSPACE_UPLOAD_TICKET_TTL_MS < now) {
+        if (!ticket.abort.signal.aborted) {
+          try {
+            ticket.abort.abort(new Error('ticket_expired'));
+          } catch {
+            // Ignore abort failure during prune.
+          }
+        }
+        this.#workspaceUploadTicketsById.delete(ticketId);
+        this.#workspaceUploadTicketsByHash.delete(sha256Hex(ticket.secret));
+      }
+    }
+  }
+
+  async mintWorkspaceUploadTicket(input: {
+    readonly chatId?: unknown;
+    readonly targetSubdir?: unknown;
+    readonly overwrite?: unknown;
+    readonly filename?: unknown;
+    readonly expectedBytes?: unknown;
+  }): Promise<{
+    readonly ticketId: string;
+    readonly ticketSecret: string;
+    readonly endpoints: readonly PeerEndpointCandidate[];
+  }> {
+    this.#pruneWorkspaceUploadTickets();
+    const chatId = assertValidChatId(input.chatId);
+    const filename = validatePlainFilename(input.filename);
+    if (input.overwrite !== undefined && typeof input.overwrite !== 'boolean') {
+      throw new PeerTransferError(400, 'invalid_request', "'overwrite' must be a boolean.");
+    }
+    const overwrite = input.overwrite === true;
+    let targetSubdir: string | undefined;
+    if (input.targetSubdir !== undefined) {
+      if (typeof input.targetSubdir !== 'string') {
+        throw new PeerTransferError(400, 'invalid_upload_path', "'targetSubdir' must be a string.");
+      }
+      if (input.targetSubdir !== '') {
+        parseSafeRelativePath(input.targetSubdir, { code: 'invalid_upload_path' });
+      }
+      targetSubdir = input.targetSubdir;
+    }
+    let expectedBytes: number | undefined;
+    if (input.expectedBytes !== undefined) {
+      if (
+        typeof input.expectedBytes !== 'number' ||
+        !Number.isSafeInteger(input.expectedBytes) ||
+        input.expectedBytes < 0
+      ) {
+        throw new PeerTransferError(
+          400,
+          'invalid_request',
+          "'expectedBytes' must be a non-negative integer."
+        );
+      }
+      expectedBytes = input.expectedBytes;
+    }
+    await resolveChatWorkspaceRootForWrite(
+      {
+        dataDir: this.#deps.dataDir,
+        chat: this.#deps.chat,
+        workspaceRoots: this.#deps.workspaceRoots
+      },
+      chatId
+    );
+    const ticketId = `pwt_${randomBytes(12).toString('hex')}`;
+    const secret = randomBytes(32).toString('base64url');
+    const hash = sha256Hex(secret);
+    const record: WorkspaceUploadTicketRecord = {
+      ticketId,
+      secret,
+      expiresAtMs: Date.now() + WORKSPACE_UPLOAD_TICKET_TTL_MS,
+      chatId,
+      targetSubdir,
+      overwrite,
+      filename,
+      expectedBytes,
+      consumed: false,
+      aborted: false,
+      completed: false,
+      abort: new AbortController()
+    };
+    this.#workspaceUploadTicketsById.set(ticketId, record);
+    this.#workspaceUploadTicketsByHash.set(hash, ticketId);
+    return {
+      ticketId,
+      ticketSecret: secret,
+      endpoints: this.#localEndpointCandidatesAsPeerEndpoints()
+    };
+  }
+
+  consumeWorkspaceUploadTicket(
+    authorizationHeader: string | undefined
+  ): WorkspaceUploadTicketRecord {
+    const raw = typeof authorizationHeader === 'string' ? authorizationHeader.trim() : '';
+    const match = /^Bearer\s+(.+)$/i.exec(raw);
+    const presented = match?.[1]?.trim() ?? '';
+    if (presented === '') {
+      throw new PeerTransferError(
+        401,
+        'missing_p2p_ticket',
+        'Authorization: Bearer <ticketSecret> is required.'
+      );
+    }
+    const hash = sha256Hex(presented);
+    const ticketId = this.#workspaceUploadTicketsByHash.get(hash);
+    const record = ticketId === undefined ? undefined : this.#workspaceUploadTicketsById.get(ticketId);
+    if (record === undefined) {
+      throw new PeerTransferError(403, 'invalid_p2p_ticket', 'Upload ticket is invalid.');
+    }
+    const presentedBuf = Buffer.from(presented, 'utf8');
+    const expectedBuf = Buffer.from(record.secret, 'utf8');
+    if (
+      presentedBuf.byteLength !== expectedBuf.byteLength ||
+      !timingSafeEqual(presentedBuf, expectedBuf)
+    ) {
+      throw new PeerTransferError(403, 'invalid_p2p_ticket', 'Upload ticket is invalid.');
+    }
+    const now = Date.now();
+    if (now > record.expiresAtMs) {
+      this.#workspaceUploadTicketsById.delete(record.ticketId);
+      this.#workspaceUploadTicketsByHash.delete(hash);
+      throw new PeerTransferError(401, 'p2p_ticket_expired', 'Upload ticket has expired.');
+    }
+    if (record.aborted) {
+      throw new PeerTransferError(400, 'upload_aborted', 'Upload ticket was aborted.');
+    }
+    if (record.consumed) {
+      throw new PeerTransferError(
+        403,
+        'p2p_ticket_replayed',
+        'Upload ticket has already been consumed.'
+      );
+    }
+    record.consumed = true;
+    return record;
+  }
+
+  abortWorkspaceUploadTicket(input: {
+    readonly ticketId?: unknown;
+    readonly ticketSecret?: unknown;
+  }): { readonly ticketId: string; readonly aborted: true } {
+    if (typeof input.ticketId !== 'string' || input.ticketId.trim() === '') {
+      throw new PeerTransferError(400, 'invalid_request', "'ticketId' is required.");
+    }
+    if (typeof input.ticketSecret !== 'string' || input.ticketSecret === '') {
+      throw new PeerTransferError(400, 'invalid_request', "'ticketSecret' is required.");
+    }
+    const record = this.#workspaceUploadTicketsById.get(input.ticketId.trim());
+    if (record === undefined) {
+      throw new PeerTransferError(403, 'invalid_p2p_ticket', 'Upload ticket is invalid.');
+    }
+    const presentedBuf = Buffer.from(input.ticketSecret, 'utf8');
+    const expectedBuf = Buffer.from(record.secret, 'utf8');
+    if (
+      presentedBuf.byteLength !== expectedBuf.byteLength ||
+      !timingSafeEqual(presentedBuf, expectedBuf)
+    ) {
+      throw new PeerTransferError(403, 'invalid_p2p_ticket', 'Upload ticket is invalid.');
+    }
+    record.aborted = true;
+    if (!record.abort.signal.aborted) {
+      try {
+        record.abort.abort(new Error('workspace_upload_aborted'));
+      } catch {
+        // Ignore abort failure.
+      }
+    }
+    return { ticketId: record.ticketId, aborted: true };
+  }
+
+  completeWorkspaceUploadTicket(ticketId: string): void {
+    const record = this.#workspaceUploadTicketsById.get(ticketId);
+    if (record !== undefined) {
+      record.completed = true;
+    }
+  }
+
+  async #mintWorkspaceUploadTicketViaControl(
+    targetMachineId: string,
+    payload: Record<string, unknown>
+  ): Promise<{ readonly ticketId: string; readonly ticketSecret: string }> {
+    let response: { statusCode: number; json: Record<string, unknown> | undefined };
+    try {
+      response = await this.#localJsonRequest(
+        'POST',
+        `/api/m/${encodeURIComponent(targetMachineId)}/peer-transfer/mint-workspace-upload-ticket`,
+        payload
+      );
+    } catch (error) {
+      throw new PeerTransferError(
+        502,
+        'target_control_unavailable',
+        error instanceof Error ? error.message : 'Failed to reach target control plane.'
+      );
+    }
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      this.#throwControlError(response);
+    }
+    const wrapper =
+      response.json !== undefined &&
+      typeof response.json.data === 'object' &&
+      response.json.data !== null
+        ? (response.json.data as Record<string, unknown>)
+        : response.json;
+    const ticketId = wrapper?.ticketId;
+    const ticketSecret = wrapper?.ticketSecret;
+    if (typeof ticketId !== 'string' || typeof ticketSecret !== 'string') {
+      throw new PeerTransferError(
+        502,
+        'invalid_ticket_response',
+        'Target machine returned an invalid workspace upload ticket.'
+      );
+    }
+    return { ticketId, ticketSecret };
+  }
+
+  async #abortWorkspaceUploadTicketViaControl(
+    targetMachineId: string,
+    ticket: { readonly ticketId: string; readonly ticketSecret: string }
+  ): Promise<void> {
+    try {
+      await this.#localJsonRequest(
+        'POST',
+        `/api/m/${encodeURIComponent(targetMachineId)}/peer-transfer/abort-workspace-upload-ticket`,
+        { ticketId: ticket.ticketId, ticketSecret: ticket.ticketSecret },
+        2_000
+      );
+    } catch {
+      // Best-effort remote abort; the receiver watchdog bounds any straggler.
+    }
+  }
+
+  async forwardWorkspaceUpload(input: {
+    readonly targetMachineId: string;
+    readonly chatId: string;
+    readonly targetSubdir: string | undefined;
+    readonly overwrite: boolean;
+    readonly filename: string;
+    readonly clientMime?: string | undefined;
+    readonly contentLength?: number | undefined;
+    readonly expectedBytes?: number | undefined;
+    readonly stream: AsyncIterable<Uint8Array>;
+    readonly signal: AbortSignal;
+  }): Promise<WorkspaceUploadDto> {
+    if (input.signal.aborted) {
+      throw new PeerTransferError(400, 'upload_aborted', 'Upload was aborted.');
+    }
+    const target = this.#resolveTarget(input.targetMachineId);
+    const directEndpoint = await this.#resolveDirectRoute(
+      input.targetMachineId,
+      target.endpoints
+    );
+    const expectedBytes = input.expectedBytes ?? input.contentLength;
+    const mintPayload = (): Record<string, unknown> => ({
+      chatId: input.chatId,
+      ...(input.targetSubdir === undefined ? {} : { targetSubdir: input.targetSubdir }),
+      overwrite: input.overwrite,
+      filename: input.filename,
+      ...(expectedBytes === undefined ? {} : { expectedBytes })
+    });
+
+    const attempt = async (
+      ticket: { readonly ticketId: string; readonly ticketSecret: string },
+      mode: 'direct' | 'relay',
+      endpoint?: DirectEndpointCandidate
+    ): Promise<WorkspaceUploadDto> => {
+      let url: URL;
+      if (mode === 'direct') {
+        if (endpoint === undefined) {
+          throw new PeerTransferError(502, 'missing_direct_endpoint', 'Direct endpoint is unavailable.');
+        }
+        url = new URL('/api/peer-transfer/p2p-workspace-upload', endpoint.url);
+      } else {
+        const origin = this.#localOrigin();
+        if (origin === null) {
+          throw new PeerTransferError(
+            503,
+            'server_not_listening',
+            'Relay upload requires the local server to be listening.'
+          );
+        }
+        url = new URL(
+          `/api/m/${encodeURIComponent(input.targetMachineId)}/peer-transfer/p2p-workspace-upload`,
+          origin
+        );
+      }
+      const response = await this.#performStreamingPut({
+        url,
+        headers: {
+          authorization: `Bearer ${ticket.ticketSecret}`,
+          'content-type': 'application/x-sidera-stream',
+          ...(expectedBytes === undefined
+            ? {}
+            : { 'x-expected-bytes': String(expectedBytes) }),
+          ...(input.clientMime === undefined ? {} : { 'x-client-mime': input.clientMime })
+        },
+        stream: input.stream,
+        ...(input.contentLength === undefined ? {} : { contentLength: input.contentLength }),
+        signal: input.signal,
+        onChunk: () => undefined
+      });
+      const parsed = parseHttpJsonBody(response.body);
+      if (response.statusCode < 200 || response.statusCode >= 300) {
+        const errorCode =
+          typeof parsed?.error === 'string' ? parsed.error : 'remote_upload_failed';
+        const message =
+          typeof parsed?.message === 'string'
+            ? parsed.message
+            : `Target machine rejected upload (HTTP ${response.statusCode}).`;
+        const details: Record<string, unknown> = {};
+        if (parsed !== undefined) {
+          for (const [key, value] of Object.entries(parsed)) {
+            if (key !== 'error' && key !== 'message') details[key] = value;
+          }
+        }
+        throw new PeerTransferError(
+          response.statusCode >= 400 && response.statusCode < 600
+            ? response.statusCode
+            : 502,
+          errorCode,
+          message,
+          Object.keys(details).length > 0 ? details : undefined
+        );
+      }
+      const data =
+        parsed !== undefined &&
+        typeof parsed.data === 'object' &&
+        parsed.data !== null &&
+        !Array.isArray(parsed.data)
+          ? (parsed.data as Record<string, unknown>)
+          : parsed;
+      if (data === undefined || typeof data.savedPath !== 'string') {
+        throw new PeerTransferError(
+          502,
+          'invalid_upload_response',
+          'Target machine returned an invalid upload response.'
+        );
+      }
+      return data as unknown as WorkspaceUploadDto;
+    };
+
+    const runWithTicket = async (
+      ticket: { readonly ticketId: string; readonly ticketSecret: string },
+      mode: 'direct' | 'relay',
+      endpoint?: DirectEndpointCandidate
+    ): Promise<WorkspaceUploadDto> => {
+      try {
+        return await attempt(ticket, mode, endpoint);
+      } catch (error) {
+        await this.#abortWorkspaceUploadTicketViaControl(input.targetMachineId, ticket);
+        throw error;
+      }
+    };
+
+    const mapFailure = (error: unknown): never => {
+      if (error instanceof TransferCancelledError || input.signal.aborted) {
+        throw new PeerTransferError(400, 'upload_aborted', 'Upload was aborted.');
+      }
+      if (error instanceof PeerTransferError) throw error;
+      if (error instanceof TransferNetworkError) {
+        if (error.outcomeUnknown) throw transferOutcomeUnknownError();
+        throw new PeerTransferError(502, 'upload_failed', error.message);
+      }
+      throw new PeerTransferError(
+        500,
+        'upload_failed',
+        error instanceof Error ? error.message : 'Upload failed.'
+      );
+    };
+
+    let ticket = await this.#mintWorkspaceUploadTicketViaControl(
+      input.targetMachineId,
+      mintPayload()
+    );
+    if (input.signal.aborted) {
+      await this.#abortWorkspaceUploadTicketViaControl(input.targetMachineId, ticket);
+      throw new PeerTransferError(400, 'upload_aborted', 'Upload was aborted.');
+    }
+
+    let needsFreshRelayTicket = false;
+    if (directEndpoint !== null) {
+      try {
+        return await runWithTicket(ticket, 'direct', directEndpoint);
+      } catch (error) {
+        if (error instanceof PeerTransferError) throw error;
+        if (error instanceof TransferCancelledError || input.signal.aborted) {
+          throw new PeerTransferError(400, 'upload_aborted', 'Upload was aborted.');
+        }
+        if (!(error instanceof TransferNetworkError)) throw mapFailure(error);
+        if (error.outcomeUnknown) throw transferOutcomeUnknownError();
+        this.invalidateRouteCache(input.targetMachineId);
+        // Safe fallback only when no payload bytes were written or connection failed.
+        needsFreshRelayTicket = true;
+      }
+    }
+
+    try {
+      if (needsFreshRelayTicket) {
+        ticket = await this.#mintWorkspaceUploadTicketViaControl(
+          input.targetMachineId,
+          mintPayload()
+        );
+        if (input.signal.aborted) {
+          await this.#abortWorkspaceUploadTicketViaControl(input.targetMachineId, ticket);
+          throw new PeerTransferError(400, 'upload_aborted', 'Upload was aborted.');
+        }
+      }
+      return await runWithTicket(ticket, 'relay');
+    } catch (error) {
+      return mapFailure(error);
+    }
+  }
+
   #resolveInboxDayDirectory(): string {
     const dataRoot = realpathSync(this.#deps.dataDir);
     return ensureSafeDirectoryChain(dataRoot, ['inbox', formatUtcDate()], {
@@ -1569,8 +2049,7 @@ export class PeerTransferService {
       createdAt: nowIso,
       updatedAt: nowIso,
       startedAtMs: Date.now(),
-      abort: new AbortController(),
-      cancelledByUser: false
+      abort: new AbortController()
     };
     this.#jobs.set(job.jobId, job);
     if (this.#jobs.size > 200) {
@@ -1637,6 +2116,14 @@ export class PeerTransferService {
   }
 
   #updateProgress(job: MutableJob, transferredBytes: number, hash?: ReturnType<typeof createHash>): void {
+    if (
+      job.status === 'completed' ||
+      job.status === 'failed' ||
+      job.status === 'cancelled' ||
+      job.abort.signal.aborted
+    ) {
+      return;
+    }
     job.transferredBytes = transferredBytes;
     if (hash !== undefined) job.sha256 = null;
     const elapsed = Math.max(0.001, (Date.now() - job.startedAtMs) / 1000);
@@ -1657,19 +2144,49 @@ export class PeerTransferService {
     return new Promise((resolve, reject) => {
       const transport = input.url.protocol === 'https:' ? https : http;
       let settled = false;
+      let socketConnected = false;
+      let payloadAttempted = false;
+      let payloadWritten = false;
+      let bodyFullySent = false;
+      const operationAbort = new AbortController();
+      let req: http.ClientRequest | undefined;
+      const abortOperation = (): void => {
+        if (!operationAbort.signal.aborted) operationAbort.abort();
+      };
+      const cleanup = (): void => {
+        input.signal.removeEventListener('abort', onAbort);
+        input.signal.removeEventListener('abort', onInputAbort);
+      };
+      const makeNetworkError = (message: string): TransferNetworkError =>
+        new TransferNetworkError(message, payloadWritten || bodyFullySent);
       const fail = (error: Error): void => {
         if (settled) return;
         settled = true;
-        input.signal.removeEventListener('abort', onAbort);
+        cleanup();
+        abortOperation();
         reject(error);
       };
       const succeed = (result: { statusCode: number; body: Buffer }): void => {
         if (settled) return;
         settled = true;
-        input.signal.removeEventListener('abort', onAbort);
+        cleanup();
+        abortOperation();
+        if (req !== undefined && !req.destroyed && !bodyFullySent) {
+          req.destroy();
+        }
         resolve(result);
       };
-      const req = transport.request(
+      const onAbort = (): void => {
+        if (req !== undefined && !req.destroyed) req.destroy();
+        fail(new TransferCancelledError());
+      };
+      const onInputAbort = (): void => {
+        abortOperation();
+      };
+      input.signal.addEventListener('abort', onAbort, { once: true });
+      input.signal.addEventListener('abort', onInputAbort, { once: true });
+
+      req = transport.request(
         input.url,
         {
           method: 'PUT',
@@ -1681,32 +2198,64 @@ export class PeerTransferService {
           }
         },
         (res) => {
+          let responseEnded = false;
           const chunks: Buffer[] = [];
           res.on('data', (chunk: Buffer | string) => {
             chunks.push(typeof chunk === 'string' ? Buffer.from(chunk) : chunk);
           });
           res.once('end', () => {
+            responseEnded = true;
             if (input.signal.aborted) {
               fail(new TransferCancelledError());
               return;
             }
             succeed({ statusCode: res.statusCode ?? 0, body: Buffer.concat(chunks) });
           });
+          res.once('aborted', () => {
+            if (responseEnded) return;
+            fail(
+              input.signal.aborted
+                ? new TransferCancelledError()
+                : makeNetworkError('Target response was aborted before completion.')
+            );
+          });
           res.once('error', (error) => {
-            fail(input.signal.aborted ? new TransferCancelledError() : new TransferNetworkError(error.message));
+            if (responseEnded) return;
+            fail(
+              input.signal.aborted
+                ? new TransferCancelledError()
+                : makeNetworkError(error.message)
+            );
+          });
+          res.once('close', () => {
+            if (responseEnded || settled) return;
+            fail(
+              input.signal.aborted
+                ? new TransferCancelledError()
+                : makeNetworkError('Target connection closed before the response completed.')
+            );
           });
         }
       );
-      const onAbort = (): void => {
-        req.destroy();
-        fail(new TransferCancelledError());
-      };
-      input.signal.addEventListener('abort', onAbort, { once: true });
+      req.once('socket', (socket) => {
+        if (socket.connecting) {
+          socket.once('connect', () => {
+            socketConnected = true;
+            if (payloadAttempted) payloadWritten = true;
+          });
+        } else if (!socket.destroyed) {
+          socketConnected = true;
+        }
+      });
       req.once('error', (error) => {
-        fail(input.signal.aborted ? new TransferCancelledError() : new TransferNetworkError(error.message));
+        fail(
+          input.signal.aborted
+            ? new TransferCancelledError()
+            : makeNetworkError(error.message)
+        );
       });
       req.setTimeout(120_000, () => {
-        req.destroy(new Error('Transfer timed out.'));
+        req?.destroy(new Error('Transfer timed out.'));
       });
 
       void (async () => {
@@ -1714,95 +2263,112 @@ export class PeerTransferService {
         try {
           for (;;) {
             if (input.signal.aborted) throw new TransferCancelledError();
-            const next = await new Promise<IteratorResult<Uint8Array>>((resolve, rejectNext) => {
+            if (operationAbort.signal.aborted) return;
+            const next = await new Promise<IteratorResult<Uint8Array>>((resolveNext, rejectNext) => {
               let done = false;
               const onAbortNext = (): void => {
                 if (done) return;
                 done = true;
-                input.signal.removeEventListener('abort', onAbortNext);
+                operationAbort.signal.removeEventListener('abort', onAbortNext);
                 rejectNext(new TransferCancelledError());
               };
-              input.signal.addEventListener('abort', onAbortNext, { once: true });
+              operationAbort.signal.addEventListener('abort', onAbortNext, { once: true });
               iterator.next().then(
                 (result) => {
                   if (done) return;
                   done = true;
-                  input.signal.removeEventListener('abort', onAbortNext);
-                  resolve(result);
+                  operationAbort.signal.removeEventListener('abort', onAbortNext);
+                  resolveNext(result);
                 },
                 (error) => {
                   if (done) return;
                   done = true;
-                  input.signal.removeEventListener('abort', onAbortNext);
+                  operationAbort.signal.removeEventListener('abort', onAbortNext);
                   rejectNext(error instanceof Error ? error : new Error(String(error)));
                 }
               );
             });
             if (next.done) break;
+            if (input.signal.aborted) throw new TransferCancelledError();
+            if (operationAbort.signal.aborted) return;
             const raw = next.value as Buffer | Uint8Array;
             const chunk = Buffer.isBuffer(raw) ? raw : Buffer.from(raw);
             if (chunk.byteLength === 0) continue;
-            if (input.signal.aborted) throw new TransferCancelledError();
-            const canContinue = req.write(chunk);
+            const activeReq = req;
+            const canContinue = activeReq.write(chunk);
+            payloadAttempted = true;
+            if (socketConnected) payloadWritten = true;
             if (!canContinue) {
               await new Promise<void>((resolveDrain, rejectDrain) => {
                 let drainDone = false;
-                const cleanup = (): void => {
-                  req.off('drain', onDrain);
-                  req.off('error', onError);
-                  req.off('close', onClose);
-                  input.signal.removeEventListener('abort', onAbortDrain);
+                const cleanupDrain = (): void => {
+                  activeReq.off('drain', onDrain);
+                  activeReq.off('error', onError);
+                  activeReq.off('close', onClose);
+                  operationAbort.signal.removeEventListener('abort', onAbortDrain);
                 };
                 const onDrain = (): void => {
                   if (drainDone) return;
                   drainDone = true;
-                  cleanup();
+                  cleanupDrain();
                   resolveDrain();
                 };
                 const onError = (error: Error): void => {
                   if (drainDone) return;
                   drainDone = true;
-                  cleanup();
+                  cleanupDrain();
                   rejectDrain(
                     input.signal.aborted
                       ? new TransferCancelledError()
-                      : new TransferNetworkError(error.message)
+                      : makeNetworkError(error.message)
                   );
                 };
                 const onClose = (): void => {
                   if (drainDone) return;
                   drainDone = true;
-                  cleanup();
-                  if (input.signal.aborted) rejectDrain(new TransferCancelledError());
-                  else resolveDrain();
+                  cleanupDrain();
+                  if (input.signal.aborted || operationAbort.signal.aborted) {
+                    rejectDrain(new TransferCancelledError());
+                  } else {
+                    rejectDrain(makeNetworkError('Request closed before backpressure drained.'));
+                  }
                 };
                 const onAbortDrain = (): void => {
                   if (drainDone) return;
                   drainDone = true;
-                  cleanup();
+                  cleanupDrain();
                   rejectDrain(new TransferCancelledError());
                 };
-                req.once('drain', onDrain);
-                req.once('error', onError);
-                req.once('close', onClose);
-                input.signal.addEventListener('abort', onAbortDrain, { once: true });
+                activeReq.once('drain', onDrain);
+                activeReq.once('error', onError);
+                activeReq.once('close', onClose);
+                operationAbort.signal.addEventListener('abort', onAbortDrain, { once: true });
               });
             }
             if (input.signal.aborted) throw new TransferCancelledError();
+            if (operationAbort.signal.aborted) return;
             input.onChunk(chunk);
           }
-          if (!req.destroyed) req.end();
+          if (input.signal.aborted) throw new TransferCancelledError();
+          if (operationAbort.signal.aborted) return;
+          bodyFullySent = true;
+          if (req !== undefined && !req.destroyed) req.end();
         } catch (error) {
-          if (!req.destroyed) req.destroy();
           if (input.signal.aborted) {
+            if (req !== undefined && !req.destroyed) req.destroy();
             fail(new TransferCancelledError());
-          } else {
-            fail(error instanceof Error ? error : new Error(String(error)));
+            return;
           }
-          try {
-            await iterator.return?.();
-          } catch {
-            // Ignore iterator cleanup failure.
+          if (operationAbort.signal.aborted) return;
+          if (req !== undefined && !req.destroyed) req.destroy();
+          if (!settled) {
+            fail(
+              error instanceof TransferNetworkError
+                ? error
+                : error instanceof Error
+                  ? error
+                  : new Error(String(error))
+            );
           }
         }
       })();
@@ -1843,6 +2409,13 @@ export class PeerTransferService {
         origin
       );
     }
+    const routeUsed: PeerTransferRouteUsed =
+      input.mode === 'relay'
+        ? 'hub_relay'
+        : routeUsedForEndpoint(input.directEndpoint!);
+    job.routeUsed = routeUsed;
+    job.updatedAt = new Date().toISOString();
+    this.#emit(job);
     const sourceStream = source.openStream();
     const hash = createHash('sha256');
     let transferred = 0;
@@ -1894,10 +2467,6 @@ export class PeerTransferService {
           ? (parsed.data as Record<string, unknown>)
           : parsed;
       const savedPath = typeof data?.savedPath === 'string' ? data.savedPath : null;
-      const routeUsed: PeerTransferRouteUsed =
-        input.mode === 'relay'
-          ? 'hub_relay'
-          : routeUsedForEndpoint(input.directEndpoint!);
       return {
         sha256: hash.digest('hex'),
         sizeBytes: transferred,
@@ -2199,11 +2768,11 @@ export class PeerTransferService {
           if (error instanceof TransferCancelledError || job.abort.signal.aborted) {
             throw this.#markCancelled(job);
           }
-          if (error instanceof PeerTransferError) {
-            if (error.code === 'transfer_cancelled') throw error;
-            throw error;
-          }
+          if (error instanceof PeerTransferError) throw error;
           if (!(error instanceof TransferNetworkError)) throw error;
+          if (error.outcomeUnknown) {
+            throw transferOutcomeUnknownError();
+          }
           this.invalidateRouteCache(targetMachineId);
           this.#updateProgress(job, 0, createHash('sha256'));
           const reprobed = await this.#resolveDirectRoute(targetMachineId, target.endpoints, {
@@ -2227,6 +2796,9 @@ export class PeerTransferService {
               }
               if (retryError instanceof PeerTransferError) throw retryError;
               if (!(retryError instanceof TransferNetworkError)) throw retryError;
+              if (retryError.outcomeUnknown) {
+                throw transferOutcomeUnknownError();
+              }
               this.invalidateRouteCache(targetMachineId);
               this.#updateProgress(job, 0, createHash('sha256'));
               if (
@@ -2284,6 +2856,11 @@ export class PeerTransferService {
       if (error instanceof PeerTransferError) {
         this.#markFailed(job, error.code, error.message);
         throw error;
+      }
+      if (error instanceof TransferNetworkError && error.outcomeUnknown) {
+        const outcomeError = transferOutcomeUnknownError();
+        this.#markFailed(job, outcomeError.code, outcomeError.message);
+        throw outcomeError;
       }
       this.#markFailed(
         job,
@@ -2429,6 +3006,11 @@ export class PeerTransferService {
       }
       if (error instanceof TransferNetworkError) {
         this.invalidateRouteCache(targetMachineId);
+        if (error.outcomeUnknown) {
+          const outcomeError = transferOutcomeUnknownError();
+          this.#markFailed(job, outcomeError.code, outcomeError.message);
+          throw outcomeError;
+        }
         this.#markFailed(job, 'transfer_failed', error.message);
         throw new PeerTransferError(502, 'transfer_failed', error.message);
       }
@@ -2468,7 +3050,6 @@ export class PeerTransferService {
     ) {
       return this.#toPublicJob(job);
     }
-    job.cancelledByUser = true;
     job.status = 'cancelled';
     job.error = 'Transfer was cancelled.';
     job.errorCode = 'transfer_cancelled';
@@ -2500,8 +3081,19 @@ export class PeerTransferService {
         }
       }
     }
+    for (const ticket of this.#workspaceUploadTicketsById.values()) {
+      if (!ticket.abort.signal.aborted) {
+        try {
+          ticket.abort.abort(new Error('server_closing'));
+        } catch {
+          // Ignore abort failure.
+        }
+      }
+    }
     this.#listeners.clear();
     this.#ticketsByHash.clear();
+    this.#workspaceUploadTicketsById.clear();
+    this.#workspaceUploadTicketsByHash.clear();
     this.#routeCache.clear();
   }
 }

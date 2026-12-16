@@ -35,6 +35,7 @@ export {
 
 export {
   DEFAULT_UPLOAD_FOLDER,
+  DEFAULT_UPLOAD_IDLE_TIMEOUT_MS,
   MAX_FILENAME_LENGTH,
   UPLOAD_DATE_PATTERN,
   UUID_PATTERN,
@@ -75,11 +76,13 @@ export {
   RECEIVE_TICKET_TTL_MS,
   ROUTE_CACHE_TTL_MS,
   ROUTE_PROBE_TIMEOUT_MS,
+  WORKSPACE_UPLOAD_TICKET_TTL_MS,
   type DirectEndpointCandidate,
   type PeerTransferJobDto,
   type PeerTransferJobStatus,
   type PeerTransferRouteUsed,
-  type PeerTransferServiceDeps
+  type PeerTransferServiceDeps,
+  type WorkspaceUploadTicketRecord
 } from './fast-transfer.js';
 
 export {

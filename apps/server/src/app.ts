@@ -215,6 +215,8 @@ export interface CreateSideraAppOptions {
   readonly federationOnSignal?: (frame: Extract<FederationFrame, { type: 'signal' }>) => void;
   /** Optional test seam for one-click SSH peer pairing. */
   readonly peerTransferSshRunner?: SshRunner;
+  /** Optional upload chunk idle watchdog override (defaults to 15_000ms). */
+  readonly peerTransferUploadIdleTimeoutMs?: number;
 }
 
 export interface HealthModuleState {
@@ -1220,7 +1222,10 @@ export async function createSideraApp(
       allowLoopbackPeers: options.federationAllowLoopbackPeers === true,
       ...(options.peerTransferSshRunner === undefined
         ? {}
-        : { sshRunner: options.peerTransferSshRunner })
+        : { sshRunner: options.peerTransferSshRunner }),
+      ...(options.peerTransferUploadIdleTimeoutMs === undefined
+        ? {}
+        : { uploadIdleTimeoutMs: options.peerTransferUploadIdleTimeoutMs })
     });
     registerPeerTransferRoutes(app, peerTransferService);
     app.addHook('onListen', async () => {
