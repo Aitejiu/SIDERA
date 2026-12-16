@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import type { Socket } from 'node:net';
 
 import type {
@@ -63,6 +64,218 @@ export interface PortableCatalogBundle {
   readonly roles: readonly PortableRoleBundle[];
 }
 
+export type DistributionMode = 'create_only' | 'overwrite_confirmed';
+export type DistributionAssetKind = 'role' | 'skill';
+
+export interface DistributableBoundSkill {
+  readonly skillSlug: string;
+  readonly name: string;
+  readonly description: string;
+  readonly packageHash: string | null;
+  readonly distributable: boolean;
+  readonly package?: PortableSkillPackageBundle;
+}
+
+export interface DistributableAssetExport {
+  readonly kind: DistributionAssetKind;
+  readonly sourceId: string;
+  readonly fingerprint: string;
+  readonly role?: PortableRoleBundle;
+  readonly skill?: PortableSkillPackageBundle;
+  readonly boundSkills: readonly DistributableBoundSkill[];
+}
+
+export interface AssetApplyRequest {
+  readonly kind: DistributionAssetKind;
+  readonly sourceFingerprint: string;
+  readonly mode: DistributionMode;
+  readonly includeBoundSkills: boolean;
+  readonly role?: PortableRoleBundle;
+  readonly skill?: PortableSkillPackageBundle;
+  readonly boundSkills: readonly DistributableBoundSkill[];
+}
+
+export interface AssetApplyOutcome {
+  readonly status: 'installed' | 'updated' | 'already_identical' | 'conflict_exists';
+  readonly targetObjectId: string | null;
+  readonly existingObjectId?: string;
+  readonly existingFingerprint?: string;
+  readonly warnings: readonly string[];
+  readonly message?: string;
+}
+
+export interface DistributionTargetResult {
+  readonly machineId: string;
+  readonly status:
+    | 'installed'
+    | 'updated'
+    | 'already_identical'
+    | 'conflict_exists'
+    | 'skipped_offline';
+  readonly targetObjectId?: string;
+  readonly existingObjectId?: string;
+  readonly existingFingerprint?: string;
+  readonly warnings?: readonly string[];
+  readonly message?: string;
+}
+
+export interface CatalogDistributeResult {
+  readonly sourceFingerprint: string;
+  readonly results: readonly DistributionTargetResult[];
+}
+
+export interface FederationPanorama {
+  readonly generatedAt: string;
+  readonly selfMachineId: string;
+  readonly isFederated: boolean;
+  readonly machines: readonly PanoramaMachine[];
+  readonly roleAssets: readonly PanoramaRoleAsset[];
+  readonly skillAssets: readonly PanoramaSkillAsset[];
+}
+
+export interface PanoramaMachine {
+  readonly machineId: string;
+  readonly label: string;
+  readonly alias: string | null;
+  readonly hostname: string;
+  readonly platform: string;
+  readonly isSelf: boolean;
+  readonly online: boolean;
+  readonly reachability: 'local' | 'online' | 'offline_snapshot' | 'unreachable_unknown';
+  readonly snapshotUpdatedAt: string | null;
+  readonly lastSeenAt: string | null;
+  readonly queuedOutboxCount: number;
+  readonly counts: {
+    readonly needsMeCount: number;
+    readonly runningChatCount: number;
+    readonly projectCount: number;
+    readonly chatCount: number;
+    readonly runtimeUpdateCount: number | null;
+    readonly runtimeIssueCount: number;
+    readonly connectionIssueCount: number | null;
+  };
+  readonly projects: readonly {
+    readonly projectKey: string;
+    readonly directory: string;
+    readonly displayName: string;
+    readonly activeDemandCount: number;
+    readonly needsMeCount: number;
+    readonly updatedAt: string | null;
+  }[];
+  readonly chats: readonly {
+    readonly chatId: string;
+    readonly title: string;
+    readonly roleId: string | null;
+    readonly directory: string | null;
+    readonly topic: string | null;
+    readonly subtopic: string | null;
+    readonly branch: string | null;
+    readonly repoRoot: string | null;
+    readonly isWorktree: boolean;
+    readonly pinnedAt: string | null;
+    readonly status: string;
+    readonly runState: string | null;
+    readonly isRunning: boolean;
+    readonly needsAttention: boolean;
+    readonly updatedAt: string;
+  }[];
+  readonly runtimesSummary: {
+    readonly totalCount: number;
+    readonly availableCount: number;
+    readonly issueCount: number;
+    readonly updatableCount: number | null;
+  };
+  readonly connectionsSummary: {
+    readonly mcpCount: number;
+    readonly mcpIssueCount: number;
+    readonly credentialCount: number | null;
+    readonly memoryCount: number | null;
+    readonly hasFullVisibility: boolean;
+  };
+}
+
+export interface PanoramaRoleAsset {
+  readonly assetKey: string;
+  readonly name: string;
+  readonly description: string;
+  readonly avatar: string | null;
+  readonly ephemeral: boolean;
+  readonly installedCount: number;
+  readonly applicableCount: number;
+  readonly unknownMachineIds: readonly string[];
+  readonly hasVariantDiff: boolean;
+  readonly activeSessionCount: number;
+  readonly instances: readonly {
+    readonly machineId: string;
+    readonly roleId: string;
+    readonly name: string;
+    readonly definitionFingerprint: string;
+    readonly runtimeLabel: string | null;
+    readonly missingSkillCount: number;
+    readonly activeSessionCount: number;
+    readonly archived: boolean;
+    readonly isSnapshot: boolean;
+    readonly updatedAt: string;
+  }[];
+}
+
+export interface PanoramaSkillAsset {
+  readonly assetKey: string;
+  readonly skillSlug: string;
+  readonly name: string;
+  readonly description: string;
+  readonly installedCount: number;
+  readonly applicableCount: number;
+  readonly unknownMachineIds: readonly string[];
+  readonly hasVariantDiff: boolean;
+  readonly instances: readonly {
+    readonly machineId: string;
+    readonly resourceId: string;
+    readonly name: string;
+    readonly skillSlug: string;
+    readonly packageHash: string | null;
+    readonly sourceKind: string | null;
+    readonly enabled: boolean;
+    readonly distributable: boolean;
+    readonly archived: boolean;
+    readonly isSnapshot: boolean;
+    readonly updatedAt: string;
+  }[];
+}
+
+export function normalizeRoleNameForAsset(name: string): string {
+  return name.normalize('NFKC').trim().toLowerCase().replace(/\s+/g, ' ');
+}
+
+export function normalizeSkillSlugForAsset(value: string): string {
+  return value
+    .normalize('NFKD')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 64)
+    .replace(/-+$/g, '');
+}
+
+export function computeRoleDefinitionFingerprint(input: {
+  readonly name: string;
+  readonly description: string;
+  readonly instructions: string;
+  readonly avatar?: string | null | undefined;
+  readonly permissionMode?: string | null | undefined;
+  readonly boundSkillSlugs: readonly string[];
+}): string {
+  const canonical = {
+    name: normalizeRoleNameForAsset(input.name),
+    description: input.description.trim(),
+    instructions: input.instructions.trim(),
+    avatar: input.avatar ?? null,
+    permissionMode: input.permissionMode ?? null,
+    boundSkillSlugs: [...new Set(input.boundSkillSlugs)].sort()
+  };
+  return createHash('sha256').update(JSON.stringify(canonical), 'utf8').digest('hex');
+}
+
 export type FederationFrame =
   | {
       readonly type: 'hello';
@@ -72,6 +285,7 @@ export type FederationFrame =
       readonly hostname: string;
       readonly platform: string;
       readonly endpoints: readonly PeerEndpointCandidate[];
+      readonly alias?: string | null;
     }
   | {
       readonly type: 'hello_ack';
@@ -79,6 +293,17 @@ export type FederationFrame =
       readonly hubMachineId: string;
       readonly hubMachineLabel: string;
       readonly p2pVerifyPublicKey: string;
+      readonly hubMachineAlias?: string | null;
+    }
+  | {
+      readonly type: 'identity_update';
+      readonly machineId: string;
+      readonly label?: string;
+      readonly alias?: string | null;
+    }
+  | {
+      readonly type: 'panorama_sync';
+      readonly panorama: FederationPanorama;
     }
   | {
       readonly type: 'endpoints_update';
@@ -105,6 +330,8 @@ export type FederationFrame =
       readonly authMode: FederatedAuthMode;
       readonly end: boolean;
       readonly payloadLength?: number;
+      readonly hopCount?: number;
+      readonly targetMachineId?: string;
     }
   | {
       readonly type: 'http_req_chunk';
@@ -232,6 +459,45 @@ export type FederationFrame =
     }
   | {
       readonly type: 'catalog_import_res';
+      readonly rpcId: string;
+      readonly ok: false;
+      readonly statusCode: number;
+      readonly error: string;
+      readonly message: string;
+    }
+  | {
+      readonly type: 'asset_export';
+      readonly rpcId: string;
+      readonly kind: DistributionAssetKind;
+      readonly sourceId: string;
+    }
+  | {
+      readonly type: 'asset_export_res';
+      readonly rpcId: string;
+      readonly ok: true;
+      readonly asset: DistributableAssetExport;
+    }
+  | {
+      readonly type: 'asset_export_res';
+      readonly rpcId: string;
+      readonly ok: false;
+      readonly statusCode: number;
+      readonly error: string;
+      readonly message: string;
+    }
+  | {
+      readonly type: 'asset_apply';
+      readonly rpcId: string;
+      readonly request: AssetApplyRequest;
+    }
+  | {
+      readonly type: 'asset_apply_res';
+      readonly rpcId: string;
+      readonly ok: true;
+      readonly result: AssetApplyOutcome;
+    }
+  | {
+      readonly type: 'asset_apply_res';
       readonly rpcId: string;
       readonly ok: false;
       readonly statusCode: number;

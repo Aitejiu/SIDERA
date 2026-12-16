@@ -72,5 +72,18 @@ export const SERVER_FEDERATION_MIGRATIONS: readonly ModuleMigration[] = [
       `CREATE INDEX IF NOT EXISTS idx_server_federation_transfers_created
         ON server_federation_transfers (created_at DESC);`
     ]
+  },
+  {
+    id: '0007-federation-panorama-v2',
+    statements: [
+      `CREATE TABLE IF NOT EXISTS server_federation_machine_aliases (
+        machine_id TEXT PRIMARY KEY,
+        custom_label TEXT,
+        alias TEXT,
+        updated_at TEXT NOT NULL
+      );`,
+      `CREATE INDEX IF NOT EXISTS idx_server_federation_machine_aliases_updated
+        ON server_federation_machine_aliases (updated_at);`
+    ]
   }
 ];

@@ -58,10 +58,18 @@ import {
   FEDERATION_UPGRADE_PROTOCOL,
   FederationFrameDecoder,
   MAX_SNAPSHOT_BYTES,
+  computeRoleDefinitionFingerprint,
+  normalizeRoleNameForAsset,
+  normalizeSkillSlugForAsset,
   writeFederationFrame,
+  type AssetApplyOutcome,
+  type AssetApplyRequest,
+  type DistributableAssetExport,
+  type DistributableBoundSkill,
   type FederatedAuthMode,
   type FederationFrame,
   type FederationMachineSnapshot,
+  type FederationPanorama,
   type PortableCatalogBundle,
   type PortableRoleBundle,
   type PortableSkillPackageBundle
@@ -1141,6 +1149,561 @@ export async function importPortableCatalogBundle(
   }
 }
 
+export type AssetOperationFailure = {
+  readonly ok: false;
+  readonly statusCode: number;
+  readonly error: string;
+  readonly message: string;
+};
+
+function isSkillResourceSummary(resource: ResourceSummary): boolean {
+  return (
+    resource.kind === 'skill' ||
+    (resource.package !== undefined && resource.package.format === 'sidera-skill-v1')
+  );
+}
+
+function skillSlugForResource(resource: ResourceSummary): string {
+  const configured = resource.configuration.skillSlug;
+  if (typeof configured === 'string' && configured.trim() !== '') {
+    return configured.trim();
+  }
+  return normalizeSkillSlug(resource.name) || resource.name;
+}
+
+function packageHashForResource(resource: ResourceSummary): string | null {
+  if (resource.package !== undefined && 'packageHash' in resource.package) {
+    return typeof resource.package.packageHash === 'string' ? resource.package.packageHash : null;
+  }
+  return null;
+}
+
+function findDistributableSkillResource(
+  resources: readonly ResourceSummary[],
+  slugRaw: string,
+  name: string
+): ResourceSummary | undefined {
+  const slugKey = normalizeSkillSlugForAsset(slugRaw) || slugRaw.toLowerCase();
+  const nameKey = normalizeSkillSlugForAsset(name);
+  return resources
+    .filter((resource) => isSkillResourceSummary(resource) && !resource.archived)
+    .find((resource) => {
+      const rawSlug = skillSlugForResource(resource);
+      const resourceSlugKey = normalizeSkillSlugForAsset(rawSlug) || rawSlug.toLowerCase();
+      return (
+        resourceSlugKey === slugKey ||
+        resource.name === name ||
+        (nameKey !== '' && normalizeSkillSlugForAsset(resource.name) === nameKey)
+      );
+    });
+}
+
+function boundSkillSlugsForRole(
+  role: RoleSummary,
+  allResources: readonly ResourceSummary[]
+): readonly string[] {
+  const resourceById = new Map(allResources.map((resource) => [resource.resourceId, resource]));
+  const slugs: string[] = [];
+  for (const ref of role.resources) {
+    const resource = resourceById.get(ref.resourceId);
+    if (resource === undefined || resource.archived || !isSkillResourceSummary(resource)) continue;
+    const slug = skillSlugForResource(resource);
+    if (!slugs.includes(slug)) slugs.push(slug);
+  }
+  return slugs;
+}
+
+function roleFingerprintFromSummary(
+  role: RoleSummary,
+  allResources: readonly ResourceSummary[]
+): string {
+  return computeRoleDefinitionFingerprint({
+    name: role.name,
+    description: role.description,
+    instructions: role.instructions,
+    ...(role.avatar === undefined ? {} : { avatar: role.avatar }),
+    ...(role.permissionMode === undefined ? {} : { permissionMode: role.permissionMode }),
+    boundSkillSlugs: boundSkillSlugsForRole(role, allResources)
+  });
+}
+
+export async function exportDistributableAsset(
+  deps: FederationLocalDeps,
+  kind: 'role' | 'skill',
+  sourceId: string
+): Promise<{ readonly ok: true; readonly asset: DistributableAssetExport } | AssetOperationFailure> {
+  try {
+    if (kind === 'role') {
+      let role: RoleSummary;
+      try {
+        role = await deps.catalog.service.getRole({ roleId: sourceId });
+      } catch (error) {
+        const code = (error as { code?: string }).code;
+        if (code === 'role_not_found') {
+          return {
+            ok: false,
+            statusCode: 404,
+            error: 'asset_not_found',
+            message: `Role '${sourceId}' was not found.`
+          };
+        }
+        throw error;
+      }
+      if (role.archived) {
+        return {
+          ok: false,
+          statusCode: 404,
+          error: 'asset_not_found',
+          message: `Role '${role.name}' is archived.`
+        };
+      }
+
+      const resources = await deps.catalog.service.listResources({ includeArchived: false });
+      const bySlug = new Map<string, { readonly slug: string; readonly resource: ResourceSummary }>();
+      for (const ref of role.resources) {
+        const resource = resources.find((item) => item.resourceId === ref.resourceId);
+        if (resource === undefined || resource.archived || !isSkillResourceSummary(resource)) {
+          continue;
+        }
+        const slug = skillSlugForResource(resource);
+        const key = normalizeSkillSlugForAsset(slug) || slug;
+        if (!bySlug.has(key)) bySlug.set(key, { slug, resource });
+      }
+
+      const boundSkills: DistributableBoundSkill[] = [];
+      for (const { slug, resource } of bySlug.values()) {
+        const declaredHash = packageHashForResource(resource);
+        let bundle: PortableSkillPackageBundle | undefined;
+        if (declaredHash !== null && resource.package?.format === 'sidera-skill-v1') {
+          try {
+            const pkg = await deps.catalog.service.readResourcePackage(
+              { resourceId: resource.resourceId, revision: resource.revision },
+              resourceManageContext(resource)
+            );
+            if ('manifest' in pkg && pkg.manifest.format === 'sidera-skill-v1') {
+              bundle = {
+                sourceResourceId: resource.resourceId,
+                name: resource.name,
+                skillSlug: slug,
+                description: resource.description,
+                packageHash: pkg.manifest.packageHash,
+                packageInput: {
+                  format: 'sidera-skill-v1',
+                  files: pkg.files.map((file) => ({
+                    path: file.path,
+                    encoding: file.encoding,
+                    content: file.content
+                  }))
+                }
+              };
+            }
+          } catch {
+            bundle = undefined;
+          }
+        }
+        boundSkills.push({
+          skillSlug: slug,
+          name: resource.name,
+          description: resource.description,
+          packageHash: bundle?.packageHash ?? declaredHash,
+          distributable: bundle !== undefined,
+          ...(bundle === undefined ? {} : { package: bundle })
+        });
+      }
+
+      const roleBundle: PortableRoleBundle = {
+        sourceRoleId: role.roleId,
+        name: role.name,
+        description: role.description,
+        instructions: role.instructions,
+        ...(role.avatar === undefined ? {} : { avatar: role.avatar }),
+        ...(role.permissionMode === undefined ? {} : { permissionMode: role.permissionMode }),
+        boundSkillSlugs: boundSkills.map((item) => item.skillSlug)
+      };
+      const fingerprint = roleFingerprintFromSummary(role, resources);
+      return {
+        ok: true,
+        asset: {
+          kind: 'role',
+          sourceId: role.roleId,
+          fingerprint,
+          role: roleBundle,
+          boundSkills
+        }
+      };
+    }
+
+    let resource: ResourceSummary;
+    try {
+      resource = await deps.catalog.service.getResource({ resourceId: sourceId });
+    } catch (error) {
+      const code = (error as { code?: string }).code;
+      if (code === 'resource_not_found') {
+        return {
+          ok: false,
+          statusCode: 404,
+          error: 'asset_not_found',
+          message: `Resource '${sourceId}' was not found.`
+        };
+      }
+      throw error;
+    }
+    if (resource.archived || resource.kind !== 'skill') {
+      return {
+        ok: false,
+        statusCode: 404,
+        error: 'asset_not_found',
+        message: `Skill '${sourceId}' was not found.`
+      };
+    }
+    if (
+      resource.package === undefined ||
+      resource.package.format !== 'sidera-skill-v1' ||
+      !('packageHash' in resource.package)
+    ) {
+      return {
+        ok: false,
+        statusCode: 409,
+        error: 'skill_not_distributable',
+        message: `Skill '${resource.name}' has no portable sidera-skill-v1 package.`
+      };
+    }
+
+    let pkg;
+    try {
+      pkg = await deps.catalog.service.readResourcePackage(
+        { resourceId: resource.resourceId, revision: resource.revision },
+        resourceManageContext(resource)
+      );
+    } catch {
+      return {
+        ok: false,
+        statusCode: 409,
+        error: 'skill_not_distributable',
+        message: `Skill '${resource.name}' package body is unavailable.`
+      };
+    }
+    if (!('manifest' in pkg) || pkg.manifest.format !== 'sidera-skill-v1') {
+      return {
+        ok: false,
+        statusCode: 409,
+        error: 'skill_not_distributable',
+        message: `Skill '${resource.name}' is not in sidera-skill-v1 format.`
+      };
+    }
+
+    const slug = skillSlugForResource(resource);
+    const skillBundle: PortableSkillPackageBundle = {
+      sourceResourceId: resource.resourceId,
+      name: resource.name,
+      skillSlug: slug,
+      description: resource.description,
+      packageHash: pkg.manifest.packageHash,
+      packageInput: {
+        format: 'sidera-skill-v1',
+        files: pkg.files.map((file) => ({
+          path: file.path,
+          encoding: file.encoding,
+          content: file.content
+        }))
+      }
+    };
+    return {
+      ok: true,
+      asset: {
+        kind: 'skill',
+        sourceId: resource.resourceId,
+        fingerprint: pkg.manifest.packageHash,
+        skill: skillBundle,
+        boundSkills: []
+      }
+    };
+  } catch (error) {
+    return {
+      ok: false,
+      statusCode: 400,
+      error: (error as { code?: string }).code ?? 'asset_export_failed',
+      message: error instanceof Error ? error.message : 'Failed to export asset.'
+    };
+  }
+}
+
+export async function applyDistributedAsset(
+  deps: FederationLocalDeps,
+  request: AssetApplyRequest
+): Promise<{ readonly ok: true; readonly result: AssetApplyOutcome } | AssetOperationFailure> {
+  try {
+    if (request.kind === 'skill') {
+      const skill = request.skill;
+      if (skill === undefined) {
+        return { ok: false, statusCode: 400, error: 'invalid_request', message: 'Missing skill payload.' };
+      }
+      validateSkillPackage(skill.packageInput);
+      let allResources = await deps.catalog.service.listResources({ includeArchived: false });
+      const existing = findDistributableSkillResource(allResources, skill.skillSlug, skill.name);
+      if (existing !== undefined) {
+        const currentHash = packageHashForResource(existing);
+        if (currentHash === skill.packageHash) {
+          return {
+            ok: true,
+            result: {
+              status: 'already_identical',
+              targetObjectId: existing.resourceId,
+              warnings: []
+            }
+          };
+        }
+        if (request.mode === 'create_only') {
+          return {
+            ok: true,
+            result: {
+              status: 'conflict_exists',
+              targetObjectId: null,
+              existingObjectId: existing.resourceId,
+              existingFingerprint: currentHash ?? '',
+              warnings: [],
+              message: `Skill '${skill.name}' already exists with a different package on target.`
+            }
+          };
+        }
+        let current = existing;
+        const needsConfigUpdate =
+          current.description !== skill.description ||
+          current.configuration.skillSlug !== skill.skillSlug;
+        if (needsConfigUpdate) {
+          current = await deps.catalog.service.updateResource(
+            current.resourceId,
+            current.revision,
+            {
+              ...(current.description === skill.description ? {} : { description: skill.description }),
+              configuration: {
+                ...current.configuration,
+                skillSlug: skill.skillSlug,
+                importedFromFederation: true
+              }
+            }
+          );
+        }
+        if (currentHash !== skill.packageHash) {
+          const saved = await deps.catalog.service.saveResourcePackage(
+            current.resourceId,
+            current.revision,
+            resourceManageContext(current),
+            skill.packageInput
+          );
+          await advanceMountedRoles(deps.catalog, new Map([[saved.resourceId, saved.revision]]));
+        }
+        deps.uiEvents.publish({ type: 'catalog.changed', resource: 'resources' });
+        return {
+          ok: true,
+          result: { status: 'updated', targetObjectId: current.resourceId, warnings: [] }
+        };
+      }
+
+      const created = await deps.catalog.service.createResource({
+        kind: 'skill',
+        name: skill.name,
+        description: skill.description,
+        ownership: { kind: 'shared' },
+        configuration: {
+          skillSlug: skill.skillSlug,
+          importedFromFederation: true
+        }
+      });
+      const saved = await deps.catalog.service.saveResourcePackage(
+        created.resourceId,
+        created.revision,
+        resourceManageContext(created),
+        skill.packageInput
+      );
+      await advanceMountedRoles(deps.catalog, new Map([[saved.resourceId, saved.revision]]));
+      deps.uiEvents.publish({ type: 'catalog.changed', resource: 'resources' });
+      return {
+        ok: true,
+        result: { status: 'installed', targetObjectId: created.resourceId, warnings: [] }
+      };
+    }
+
+    const roleSpec = request.role;
+    if (roleSpec === undefined) {
+      return { ok: false, statusCode: 400, error: 'invalid_request', message: 'Missing role payload.' };
+    }
+    let allResources = await deps.catalog.service.listResources({ includeArchived: false });
+    const allRoles = await deps.catalog.service.listRoles({ includeArchived: false });
+    const normalizedName = normalizeRoleNameForAsset(roleSpec.name);
+    const existingRole = allRoles.find(
+      (role) => normalizeRoleNameForAsset(role.name) === normalizedName
+    );
+    if (existingRole !== undefined) {
+      const existingFingerprint = roleFingerprintFromSummary(existingRole, allResources);
+      if (existingFingerprint === request.sourceFingerprint) {
+        return {
+          ok: true,
+          result: {
+            status: 'already_identical',
+            targetObjectId: existingRole.roleId,
+            warnings: []
+          }
+        };
+      }
+      if (request.mode === 'create_only') {
+        return {
+          ok: true,
+          result: {
+            status: 'conflict_exists',
+            targetObjectId: null,
+            existingObjectId: existingRole.roleId,
+            existingFingerprint,
+            warnings: [],
+            message: `Role '${roleSpec.name}' already exists with a different definition on target.`
+          }
+        };
+      }
+    }
+
+    const warnings: string[] = [];
+    let skillsChanged = false;
+    if (request.includeBoundSkills) {
+      const advancedRevisions = new Map<string, number>();
+      for (const bound of request.boundSkills) {
+        const existingSkill = findDistributableSkillResource(
+          allResources,
+          bound.skillSlug,
+          bound.name
+        );
+        if (existingSkill !== undefined) {
+          const currentHash = packageHashForResource(existingSkill);
+          if (bound.distributable && bound.package !== undefined) {
+            if (currentHash !== bound.package.packageHash) {
+              warnings.push(
+                `Bound skill '${bound.skillSlug}' already exists with a different version on target; existing version was kept.`
+              );
+            }
+          } else {
+            warnings.push(
+              `Bound skill '${bound.skillSlug}' is not distributable; existing target skill was kept.`
+            );
+          }
+          continue;
+        }
+        if (!bound.distributable || bound.package === undefined) {
+          warnings.push(
+            `Bound skill '${bound.skillSlug}' is not distributable and was not installed on target.`
+          );
+          continue;
+        }
+        validateSkillPackage(bound.package.packageInput);
+        const createdSkill = await deps.catalog.service.createResource({
+          kind: 'skill',
+          name: bound.package.name,
+          description: bound.package.description,
+          ownership: { kind: 'shared' },
+          configuration: {
+            skillSlug: bound.skillSlug,
+            importedFromFederation: true
+          }
+        });
+        const savedSkill = await deps.catalog.service.saveResourcePackage(
+          createdSkill.resourceId,
+          createdSkill.revision,
+          resourceManageContext(createdSkill),
+          bound.package.packageInput
+        );
+        advancedRevisions.set(savedSkill.resourceId, savedSkill.revision);
+        skillsChanged = true;
+      }
+      if (advancedRevisions.size > 0) {
+        await advanceMountedRoles(deps.catalog, advancedRevisions);
+      }
+      if (skillsChanged) {
+        allResources = await deps.catalog.service.listResources({ includeArchived: false });
+      }
+    }
+
+    const resolvedRefs: ResourceRef[] = [];
+    for (const slug of roleSpec.boundSkillSlugs) {
+      const resource = findDistributableSkillResource(allResources, slug, slug);
+      if (resource !== undefined) {
+        resolvedRefs.push({ resourceId: resource.resourceId, revision: resource.revision });
+      } else {
+        warnings.push(
+          `Role '${roleSpec.name}' references bound skill '${slug}' which is not present on target machine.`
+        );
+      }
+    }
+
+    let targetRole: RoleSummary;
+    let outcomeStatus: 'installed' | 'updated';
+    if (existingRole !== undefined) {
+      const mergedRefs = new Map<string, ResourceRef>();
+      for (const ref of existingRole.resources) {
+        const resource = allResources.find((item) => item.resourceId === ref.resourceId);
+        if (resource !== undefined && !isSkillResourceSummary(resource)) {
+          mergedRefs.set(ref.resourceId, ref);
+        }
+      }
+      for (const ref of resolvedRefs) {
+        mergedRefs.set(ref.resourceId, ref);
+      }
+      targetRole = await deps.catalog.service.updateRole(
+        existingRole.roleId,
+        existingRole.revision,
+        {
+          description: roleSpec.description,
+          instructions: roleSpec.instructions,
+          avatar: roleSpec.avatar ?? null,
+          ...(roleSpec.permissionMode === undefined
+            ? {}
+            : { permissionMode: roleSpec.permissionMode as ExecutionPermissionMode }),
+          resources: [...mergedRefs.values()]
+        }
+      );
+      outcomeStatus = 'updated';
+    } else {
+      const defaultRuntimeConfigId = await resolveTargetDefaultRuntimeConfigId(deps);
+      if (defaultRuntimeConfigId === undefined) {
+        warnings.push(
+          `Target machine has no installed runtime; role '${roleSpec.name}' installed without a bound RuntimeConfig.`
+        );
+      }
+      targetRole = await deps.catalog.service.createRole({
+        name: roleSpec.name,
+        description: roleSpec.description,
+        instructions: roleSpec.instructions,
+        ...(defaultRuntimeConfigId === undefined
+          ? {}
+          : { runtimeConfigId: defaultRuntimeConfigId }),
+        ...(roleSpec.avatar === undefined ? {} : { avatar: roleSpec.avatar }),
+        ...(roleSpec.permissionMode === undefined
+          ? {}
+          : { permissionMode: roleSpec.permissionMode as ExecutionPermissionMode }),
+        resources: resolvedRefs
+      });
+      outcomeStatus = 'installed';
+    }
+
+    if (skillsChanged) {
+      deps.uiEvents.publish({ type: 'catalog.changed', resource: 'resources' });
+    }
+    deps.uiEvents.publish({
+      type: 'catalog.changed',
+      resource: 'roles',
+      resourceId: targetRole.roleId
+    });
+    return {
+      ok: true,
+      result: { status: outcomeStatus, targetObjectId: targetRole.roleId, warnings }
+    };
+  } catch (error) {
+    return {
+      ok: false,
+      statusCode: 400,
+      error: (error as { code?: string }).code ?? 'asset_apply_failed',
+      message: error instanceof Error ? error.message : 'Failed to apply asset.'
+    };
+  }
+}
+
 export async function collectMachineSnapshot(
   deps: FederationLocalDeps
 ): Promise<FederationMachineSnapshot> {
@@ -1479,9 +2042,29 @@ export function removePersistedUplinkConfig(dataDir: string): void {
   }
 }
 
+export interface UplinkHttpStreamHandlers {
+  readonly onHead: (head: Extract<FederationFrame, { type: 'http_res_head' }>) => void;
+  readonly onChunk: (chunk: Buffer) => void;
+  readonly onEnd: (error?: string) => void;
+}
+
+export interface UplinkHttpStreamHandle {
+  readonly streamId: string;
+  writeChunk(chunk: Buffer): boolean;
+  endRequest(error?: string): void;
+  abort(): void;
+}
+
 export class FederationUplink {
   readonly #deps: FederationLocalDeps;
   readonly #onSignal?: (frame: Extract<FederationFrame, { type: 'signal' }>) => void;
+  readonly #onPanoramaSync?: (panorama: FederationPanorama) => void;
+  readonly #onIdentityUpdate?: (
+    frame: Extract<FederationFrame, { type: 'identity_update' }>
+  ) => void;
+  readonly #onConnectionChange?: (connected: boolean) => void;
+  readonly #getSelfAlias?: () => string | null;
+  readonly #outgoingStreams = new Map<string, UplinkHttpStreamHandlers>();
   #config: PersistedUplinkConfig | null = null;
   #listenPort = 0;
   #socket: Socket | undefined;
@@ -1511,11 +2094,118 @@ export class FederationUplink {
 
   constructor(
     deps: FederationLocalDeps,
-    options: { readonly onSignal?: (frame: Extract<FederationFrame, { type: 'signal' }>) => void } = {}
+    options: {
+      readonly onSignal?: (frame: Extract<FederationFrame, { type: 'signal' }>) => void;
+      readonly onPanoramaSync?: (panorama: FederationPanorama) => void;
+      readonly onIdentityUpdate?: (
+        frame: Extract<FederationFrame, { type: 'identity_update' }>
+      ) => void;
+      readonly onConnectionChange?: (connected: boolean) => void;
+      readonly getSelfAlias?: () => string | null;
+    } = {}
   ) {
     this.#deps = deps;
     this.#onSignal = options.onSignal;
+    this.#onPanoramaSync = options.onPanoramaSync;
+    this.#onIdentityUpdate = options.onIdentityUpdate;
+    this.#onConnectionChange = options.onConnectionChange;
+    this.#getSelfAlias = options.getSelfAlias;
     this.#config = readPersistedUplinkConfig(deps.dataDir);
+  }
+
+  updateHubIdentity(label: string | undefined, alias?: string | null): void {
+    if (this.#config === null) return;
+    const nextLabel =
+      typeof label === 'string' && label.trim() !== '' ? label.trim() : this.#config.hubMachineLabel;
+    if (nextLabel === this.#config.hubMachineLabel) return;
+    this.#config = { ...this.#config, hubMachineLabel: nextLabel };
+    try {
+      writePersistedUplinkConfig(this.#deps.dataDir, this.#config);
+    } catch {
+      // Best-effort persistence; in-memory status still reflects the updated Hub label.
+    }
+    void alias;
+  }
+
+  sendIdentityUpdate(patch: {
+    readonly label?: string;
+    readonly alias?: string | null;
+  }): boolean {
+    if (!this.#connected || this.#socket === undefined || this.#closing) return false;
+    const settings = this.#deps.remoteAccess.getSettings();
+    return writeFederationFrame(this.#socket, {
+      type: 'identity_update',
+      machineId: settings.machineId,
+      ...(patch.label === undefined ? {} : { label: patch.label }),
+      ...(patch.alias === undefined ? {} : { alias: patch.alias })
+    });
+  }
+
+  requestHttp(
+    input: {
+      readonly method: string;
+      readonly path: string;
+      readonly headers: Readonly<Record<string, string | string[]>>;
+      readonly authMode: FederatedAuthMode;
+      readonly end: boolean;
+      readonly payload?: Buffer;
+      readonly targetMachineId?: string;
+      readonly hopCount?: number;
+    },
+    handlers: UplinkHttpStreamHandlers
+  ): UplinkHttpStreamHandle | null {
+    if (!this.#connected || this.#socket === undefined || this.#closing) return null;
+    const socket = this.#socket;
+    if (socket.destroyed || !socket.writable) return null;
+    const streamId = randomUUID();
+    this.#outgoingStreams.set(streamId, handlers);
+    const sent = writeFederationFrame(
+      socket,
+      {
+        type: 'http_req',
+        streamId,
+        method: input.method,
+        path: input.path,
+        headers: input.headers,
+        authMode: input.authMode,
+        end: input.end,
+        ...(input.targetMachineId === undefined ? {} : { targetMachineId: input.targetMachineId }),
+        ...(input.hopCount === undefined ? {} : { hopCount: input.hopCount })
+      },
+      input.payload
+    );
+    if (!sent) {
+      this.#outgoingStreams.delete(streamId);
+      return null;
+    }
+    let closed = false;
+    return {
+      streamId,
+      writeChunk: (chunk: Buffer): boolean => {
+        if (closed || this.#socket !== socket || socket.destroyed) return false;
+        return writeFederationFrame(
+          socket,
+          { type: 'http_req_chunk', streamId, payloadLength: chunk.byteLength },
+          chunk
+        );
+      },
+      endRequest: (error?: string): void => {
+        if (closed || this.#socket !== socket || socket.destroyed) return;
+        writeFederationFrame(socket, {
+          type: 'http_req_end',
+          streamId,
+          ...(error === undefined ? {} : { error })
+        });
+      },
+      abort: (): void => {
+        if (closed) return;
+        closed = true;
+        this.#outgoingStreams.delete(streamId);
+        if (this.#socket === socket && !socket.destroyed) {
+          writeFederationFrame(socket, { type: 'http_abort', streamId });
+        }
+      }
+    };
   }
 
   setListenPort(port: number): void {
@@ -1755,7 +2445,15 @@ export class FederationUplink {
       clearTimeout(this.#snapshotTimer);
       this.#snapshotTimer = undefined;
     }
+    const wasConnected = this.#connected;
     this.#connected = false;
+    if (wasConnected) {
+      this.#onConnectionChange?.(false);
+    }
+    for (const [id, handlers] of this.#outgoingStreams) {
+      this.#outgoingStreams.delete(id);
+      handlers.onEnd('Federation uplink disconnected.');
+    }
     for (const [id, entry] of this.#incomingStreams) {
       entry.bodyStream?.destroy();
       entry.abort?.();
@@ -1886,7 +2584,8 @@ export class FederationUplink {
         label: settings.machineLabel,
         hostname: os.hostname(),
         platform: process.platform,
-        endpoints: this.collectLocalEndpoints()
+        endpoints: this.collectLocalEndpoints(),
+        alias: this.#getSelfAlias?.() ?? null
       });
 
       this.#startHeartbeat(socket);
@@ -1939,10 +2638,16 @@ export class FederationUplink {
 
     switch (frame.type) {
       case 'hello_ack': {
+        const wasConnected = this.#connected;
         this.#connected = true;
         this.#reconnectAttempt = 0;
         this.#lastError = null;
         this.#lastConnectedAt = (this.#deps.now?.() ?? new Date()).toISOString();
+        if (this.#config !== null && frame.hubMachineLabel.trim() !== '') {
+          if (frame.hubMachineLabel !== this.#config.hubMachineLabel) {
+            this.updateHubIdentity(frame.hubMachineLabel);
+          }
+        }
         try {
           this.#p2pVerifyPublicKey = importP2PPublicKey(frame.p2pVerifyPublicKey);
         } catch {
@@ -1951,7 +2656,81 @@ export class FederationUplink {
         for (const waiter of this.#connectWaiters.splice(0)) {
           waiter.resolve();
         }
+        if (!wasConnected) {
+          this.#onConnectionChange?.(true);
+        }
         void this.pushSnapshotNow();
+        break;
+      }
+      case 'panorama_sync': {
+        this.#onPanoramaSync?.(frame.panorama);
+        break;
+      }
+      case 'identity_update': {
+        this.#onIdentityUpdate?.(frame);
+        break;
+      }
+      case 'http_res_head': {
+        this.#outgoingStreams.get(frame.streamId)?.onHead(frame);
+        break;
+      }
+      case 'http_res_chunk': {
+        if (payload !== undefined) {
+          this.#outgoingStreams.get(frame.streamId)?.onChunk(payload);
+        }
+        break;
+      }
+      case 'http_res_end': {
+        const handlers = this.#outgoingStreams.get(frame.streamId);
+        if (handlers !== undefined) {
+          this.#outgoingStreams.delete(frame.streamId);
+          handlers.onEnd(frame.error);
+        }
+        break;
+      }
+      case 'asset_export': {
+        const exported = await exportDistributableAsset(this.#deps, frame.kind, frame.sourceId);
+        if (exported.ok) {
+          writeFederationFrame(socket, {
+            type: 'asset_export_res',
+            rpcId: frame.rpcId,
+            ok: true,
+            asset: exported.asset
+          });
+        } else {
+          writeFederationFrame(socket, {
+            type: 'asset_export_res',
+            rpcId: frame.rpcId,
+            ok: false,
+            statusCode: exported.statusCode,
+            error: exported.error,
+            message: exported.message
+          });
+        }
+        break;
+      }
+      case 'asset_apply': {
+        const applied = await applyDistributedAsset(this.#deps, frame.request);
+        if (applied.ok) {
+          if (applied.result.status === 'installed' || applied.result.status === 'updated') {
+            await this.pushSnapshotNow();
+          }
+          writeFederationFrame(socket, {
+            type: 'asset_apply_res',
+            rpcId: frame.rpcId,
+            ok: true,
+            result: applied.result
+          });
+        } else {
+          writeFederationFrame(socket, {
+            type: 'asset_apply_res',
+            rpcId: frame.rpcId,
+            ok: false,
+            statusCode: applied.statusCode,
+            error: applied.error,
+            message: applied.message
+          });
+        }
         break;
       }
       case 'ping': {
@@ -2091,6 +2870,45 @@ export class FederationUplink {
     frame: Extract<FederationFrame, { type: 'http_req' }>,
     payload?: Buffer
   ): Promise<void> {
+    const selfId = this.#deps.remoteAccess.getSettings().machineId;
+    if (frame.hopCount !== undefined && frame.hopCount >= 1) {
+      const pathname = frame.path.split('?', 1)[0] ?? '';
+      if (
+        frame.hopCount > 1 ||
+        frame.targetMachineId !== selfId ||
+        pathname === '/api/m' ||
+        pathname.startsWith('/api/m/')
+      ) {
+        const errPayload = Buffer.from(
+          JSON.stringify({
+            error: 'federation_hop_limit_exceeded',
+            message: 'Federation single-hop limit exceeded; upstream re-forwarding is forbidden.'
+          }),
+          'utf8'
+        );
+        writeFederationFrame(socket, {
+          type: 'http_res_head',
+          streamId: frame.streamId,
+          statusCode: 400,
+          headers: { 'content-type': 'application/json' },
+          isSse: false
+        });
+        writeFederationFrame(
+          socket,
+          {
+            type: 'http_res_chunk',
+            streamId: frame.streamId,
+            payloadLength: errPayload.byteLength
+          },
+          errPayload
+        );
+        writeFederationFrame(socket, {
+          type: 'http_res_end',
+          streamId: frame.streamId
+        });
+        return;
+      }
+    }
     const bodyStream = frame.end ? undefined : new PassThrough();
     if (bodyStream !== undefined && payload !== undefined && payload.byteLength > 0) {
       bodyStream.write(payload);

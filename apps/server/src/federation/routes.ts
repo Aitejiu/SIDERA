@@ -134,6 +134,13 @@ export function registerFederationRoutes(
     return { ok: true, data: coordinator.getStatus() };
   });
 
+  app.get('/api/federation/panorama', { exposeHeadRoute: false }, async (request, reply) => {
+    if (!assertFederationBoundary(request, reply)) return;
+    const panorama = await coordinator.getPanorama();
+    setNoStore(reply);
+    return { ok: true, data: panorama };
+  });
+
   app.post('/api/federation/enrollments', async (request, reply) => {
     if (!assertFederationBoundary(request, reply)) return;
     const body = asPlainObject(request.body ?? {}, reply);
@@ -270,6 +277,75 @@ export function registerFederationRoutes(
     }
   });
 
+  app.patch('/api/federation/machines/:machineId', async (request, reply) => {
+    if (!assertFederationBoundary(request, reply)) return;
+    const machineId = requireNonEmptyString(
+      (request.params as { machineId?: string }).machineId,
+      'machineId',
+      reply
+    );
+    if (machineId === undefined) return;
+    const body = asPlainObject(request.body ?? {}, reply);
+    if (body === undefined) return;
+    if (!checkAllowedKeys(body, ['label', 'alias'], reply)) return;
+    if (body.label === undefined && body.alias === undefined) {
+      return reply.code(400).send({
+        error: 'invalid_request',
+        message: "Provide 'label' and/or 'alias'."
+      });
+    }
+
+    let label: string | undefined;
+    if (body.label !== undefined) {
+      if (typeof body.label !== 'string') {
+        return reply.code(400).send({
+          error: 'invalid_request',
+          message: "'label' must be a string of 1..64 characters."
+        });
+      }
+      const trimmed = body.label.trim();
+      if (trimmed === '' || trimmed.length > 64) {
+        return reply.code(400).send({
+          error: 'invalid_request',
+          message: "'label' must be a string of 1..64 characters."
+        });
+      }
+      label = trimmed;
+    }
+
+    let alias: string | null | undefined;
+    if (body.alias !== undefined) {
+      if (body.alias !== null && typeof body.alias !== 'string') {
+        return reply.code(400).send({
+          error: 'invalid_request',
+          message: "'alias' must be a string or null."
+        });
+      }
+      if (body.alias === null || (typeof body.alias === 'string' && body.alias.trim() === '')) {
+        alias = null;
+      } else {
+        const trimmed = (body.alias as string).trim();
+        if (trimmed.length > 16) {
+          return reply.code(400).send({
+            error: 'invalid_request',
+            message: "'alias' must be at most 16 characters."
+          });
+        }
+        alias = trimmed;
+      }
+    }
+
+    try {
+      const machine = await coordinator.updateMachineIdentity(machineId, {
+        ...(label === undefined ? {} : { label }),
+        ...(alias === undefined ? {} : { alias })
+      });
+      return { ok: true, data: { machine } };
+    } catch (error) {
+      return sendFederationError(reply, error);
+    }
+  });
+
   app.patch('/api/federation/traffic-limits', async (request, reply) => {
     if (!assertFederationBoundary(request, reply)) return;
     const body = asPlainObject(request.body, reply);
@@ -344,7 +420,7 @@ export function registerFederationRoutes(
         });
       }
       try {
-        const item = coordinator.enqueueOutbox({
+        const item = await coordinator.enqueueOutbox({
           machineId,
           kind: 'chat_message',
           chatId,
@@ -375,7 +451,7 @@ export function registerFederationRoutes(
       if (!summary.ok) return;
 
       try {
-        const item = coordinator.enqueueOutbox({
+        const item = await coordinator.enqueueOutbox({
           machineId,
           kind: 'demand_create',
           projectKey,
@@ -402,19 +478,26 @@ export function registerFederationRoutes(
     const machineId = optionalString(query.machineId, 'machineId', reply);
     if (!machineId.ok) return;
 
-    return {
-      ok: true,
-      data: {
-        items: coordinator.listOutbox(
-          machineId.value !== undefined && machineId.value.trim() !== ''
-            ? machineId.value.trim()
-            : undefined
-        )
-      }
-    };
+    try {
+      return {
+        ok: true,
+        data: {
+          items: await coordinator.listOutbox(
+            machineId.value !== undefined && machineId.value.trim() !== ''
+              ? machineId.value.trim()
+              : undefined
+          )
+        }
+      };
+    } catch (error) {
+      return sendFederationError(reply, error);
+    }
   });
 
-  app.post('/api/federation/catalog-sync', async (request, reply) => {
+  const handleCatalogSync = async (
+    request: FastifyRequest,
+    reply: FastifyReply
+  ): Promise<unknown> => {
     if (!assertFederationBoundary(request, reply)) return;
     const body = asPlainObject(request.body, reply);
     if (body === undefined) return;
@@ -437,6 +520,109 @@ export function registerFederationRoutes(
         toMachineId,
         ...(skillIds.value === undefined ? {} : { skillIds: skillIds.value }),
         ...(roleIds.value === undefined ? {} : { roleIds: roleIds.value })
+      });
+      return { ok: true, data: result };
+    } catch (error) {
+      return sendFederationError(reply, error);
+    }
+  };
+
+  app.post('/api/federation/catalog-sync', handleCatalogSync);
+  app.post('/api/federation/catalog/sync', handleCatalogSync);
+
+  app.post('/api/federation/catalog/distribute', async (request, reply) => {
+    if (!assertFederationBoundary(request, reply)) return;
+    const body = asPlainObject(request.body, reply);
+    if (body === undefined) return;
+    if (
+      !checkAllowedKeys(
+        body,
+        [
+          'fromMachineId',
+          'toMachineIds',
+          'kind',
+          'sourceId',
+          'expectedFingerprint',
+          'mode',
+          'includeBoundSkills'
+        ],
+        reply
+      )
+    ) {
+      return;
+    }
+
+    const fromMachineId = requireNonEmptyString(body.fromMachineId, 'fromMachineId', reply);
+    if (fromMachineId === undefined) return;
+    if (!Array.isArray(body.toMachineIds)) {
+      return reply.code(400).send({
+        error: 'invalid_request',
+        message: "'toMachineIds' must be an array of 1..50 unique machine IDs."
+      });
+    }
+    if (body.toMachineIds.length < 1 || body.toMachineIds.length > 50) {
+      return reply.code(400).send({
+        error: 'invalid_request',
+        message: "'toMachineIds' must be an array of 1..50 unique machine IDs."
+      });
+    }
+    const toMachineIds: string[] = [];
+    for (const raw of body.toMachineIds as unknown[]) {
+      if (typeof raw !== 'string' || raw.trim() === '') {
+        return reply.code(400).send({
+          error: 'invalid_request',
+          message: "'toMachineIds' entries must be non-empty strings."
+        });
+      }
+      toMachineIds.push(raw.trim());
+    }
+    if (body.kind !== 'role' && body.kind !== 'skill') {
+      return reply.code(400).send({
+        error: 'invalid_request',
+        message: "'kind' must be 'role' or 'skill'."
+      });
+    }
+    const sourceId = requireNonEmptyString(body.sourceId, 'sourceId', reply);
+    if (sourceId === undefined) return;
+    let expectedFingerprint: string | undefined;
+    if (body.expectedFingerprint !== undefined) {
+      if (
+        typeof body.expectedFingerprint !== 'string' ||
+        body.expectedFingerprint.trim() === ''
+      ) {
+        return reply.code(400).send({
+          error: 'invalid_request',
+          message: "'expectedFingerprint' must be a non-empty string."
+        });
+      }
+      expectedFingerprint = body.expectedFingerprint.trim();
+    }
+    if (body.mode !== 'create_only' && body.mode !== 'overwrite_confirmed') {
+      return reply.code(400).send({
+        error: 'invalid_request',
+        message: "'mode' must be 'create_only' or 'overwrite_confirmed'."
+      });
+    }
+    let includeBoundSkills: boolean | undefined;
+    if (body.includeBoundSkills !== undefined) {
+      if (typeof body.includeBoundSkills !== 'boolean') {
+        return reply.code(400).send({
+          error: 'invalid_request',
+          message: "'includeBoundSkills' must be a boolean."
+        });
+      }
+      includeBoundSkills = body.includeBoundSkills;
+    }
+
+    try {
+      const result = await coordinator.distributeCatalog({
+        fromMachineId,
+        toMachineIds,
+        kind: body.kind,
+        sourceId,
+        ...(expectedFingerprint === undefined ? {} : { expectedFingerprint }),
+        mode: body.mode,
+        ...(includeBoundSkills === undefined ? {} : { includeBoundSkills })
       });
       return { ok: true, data: result };
     } catch (error) {

@@ -42,6 +42,13 @@ export interface FederationSnapshotMeta {
   readonly updatedAt: string;
 }
 
+export interface FederationMachineIdentityOverlay {
+  readonly machineId: string;
+  readonly customLabel: string | null;
+  readonly alias: string | null;
+  readonly updatedAt: string;
+}
+
 export type FederationOutboxKind = 'chat_message' | 'demand_create';
 export type FederationOutboxStatus = 'queued' | 'delivered' | 'failed';
 
@@ -135,6 +142,15 @@ export interface FederationStore {
   touchMachineLastSeen(machineId: string, lastSeenAt: string): void;
   revokeMachine(machineId: string, nowIso: string): boolean;
 
+  getMachineIdentityOverlay(machineId: string): FederationMachineIdentityOverlay | null;
+  listMachineIdentityOverlays(): ReadonlyMap<string, FederationMachineIdentityOverlay>;
+  upsertMachineIdentityOverlay(input: {
+    readonly machineId: string;
+    readonly customLabel?: string | null;
+    readonly alias?: string | null;
+    readonly updatedAt: string;
+  }): FederationMachineIdentityOverlay;
+
   saveSnapshot(input: {
     readonly machineId: string;
     readonly snapshotJson: string;
@@ -226,6 +242,13 @@ interface TrafficRow {
   readonly updated_at: string;
 }
 
+interface MachineIdentityOverlayRow {
+  readonly machine_id: string;
+  readonly custom_label: string | null;
+  readonly alias: string | null;
+  readonly updated_at: string;
+}
+
 interface TransferRow {
   readonly transfer_id: string;
   readonly from_machine_id: string;
@@ -273,6 +296,17 @@ function mapMachine(row: MachineRow): FederationMachineRecord {
     createdAt: row.created_at,
     lastSeenAt: row.last_seen_at,
     revokedAt: row.revoked_at
+  };
+}
+
+function mapMachineIdentityOverlay(
+  row: MachineIdentityOverlayRow
+): FederationMachineIdentityOverlay {
+  return {
+    machineId: row.machine_id,
+    customLabel: row.custom_label,
+    alias: row.alias,
+    updatedAt: row.updated_at
   };
 }
 
@@ -529,6 +563,64 @@ export class SqliteFederationStore implements FederationStore {
       )
       .run(nowIso, machineId);
     return result.changes > 0;
+  }
+
+  getMachineIdentityOverlay(machineId: string): FederationMachineIdentityOverlay | null {
+    const row = this.#db
+      .prepare(
+        `SELECT machine_id, custom_label, alias, updated_at
+         FROM server_federation_machine_aliases
+         WHERE machine_id = ?`
+      )
+      .get(machineId) as MachineIdentityOverlayRow | undefined;
+    return row === undefined ? null : mapMachineIdentityOverlay(row);
+  }
+
+  listMachineIdentityOverlays(): ReadonlyMap<string, FederationMachineIdentityOverlay> {
+    const rows = this.#db
+      .prepare(
+        `SELECT machine_id, custom_label, alias, updated_at
+         FROM server_federation_machine_aliases`
+      )
+      .all() as MachineIdentityOverlayRow[];
+    const map = new Map<string, FederationMachineIdentityOverlay>();
+    for (const row of rows) {
+      map.set(row.machine_id, mapMachineIdentityOverlay(row));
+    }
+    return map;
+  }
+
+  upsertMachineIdentityOverlay(input: {
+    readonly machineId: string;
+    readonly customLabel?: string | null;
+    readonly alias?: string | null;
+    readonly updatedAt: string;
+  }): FederationMachineIdentityOverlay {
+    const existing = this.getMachineIdentityOverlay(input.machineId);
+    const nextCustomLabel =
+      input.customLabel === undefined ? existing?.customLabel ?? null : input.customLabel;
+    const nextAlias = input.alias === undefined ? existing?.alias ?? null : input.alias;
+    this.#db
+      .prepare(
+        `INSERT INTO server_federation_machine_aliases (
+          machine_id, custom_label, alias, updated_at
+        ) VALUES (?, ?, ?, ?)
+        ON CONFLICT(machine_id) DO UPDATE SET
+          custom_label = excluded.custom_label,
+          alias = excluded.alias,
+          updated_at = excluded.updated_at`
+      )
+      .run(input.machineId, nextCustomLabel, nextAlias, input.updatedAt);
+    const saved = this.getMachineIdentityOverlay(input.machineId);
+    if (saved === null) {
+      return {
+        machineId: input.machineId,
+        customLabel: nextCustomLabel,
+        alias: nextAlias,
+        updatedAt: input.updatedAt
+      };
+    }
+    return saved;
   }
 
   saveSnapshot(input: {
