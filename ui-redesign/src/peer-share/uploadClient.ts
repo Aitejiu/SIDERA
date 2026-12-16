@@ -1364,7 +1364,7 @@ export function ensureScopeBaselineBeforeSend(
   let promise!: Promise<void>;
   promise = (async () => {
     try {
-      const jobs = await fetchServerJobs(scope);
+      const jobs = await fetchServerJobsStrict(scope);
       const entries = normalizeJobEntries(jobs);
       refreshKnownInFlightSnapshot(entries, scope, true);
       scopeBaselineVerified.add(scope);
@@ -2239,14 +2239,86 @@ export async function cancelPeerJob(jobId: string, basePrefix?: string): Promise
   );
 }
 
+function extractServerJobsList(body: unknown): any[] | null {
+  if (Array.isArray(body)) return body;
+  if (!body || typeof body !== 'object') return null;
+  const record = body as Record<string, unknown>;
+  if (Array.isArray(record.data)) return record.data;
+  if (Array.isArray(record.jobs)) return record.jobs;
+  const data = record.data;
+  if (
+    data &&
+    typeof data === 'object' &&
+    Array.isArray((data as Record<string, unknown>).jobs)
+  ) {
+    return (data as Record<string, unknown>).jobs as any[];
+  }
+  return null;
+}
+
+/**
+ * Strictly reads the peer-transfer job list. Only HTTP 200 with a successfully
+ * parsed supported array shape yields a list; truncated bodies, parse errors,
+ * non-200 statuses and payloads without a real array all throw instead of
+ * degrading to an untrustworthy empty list.
+ */
+export async function fetchServerJobsStrict(basePrefix?: string): Promise<any[]> {
+  const url = prefixedUrl(normalizePrefix(basePrefix), 'peer-transfer/jobs');
+  let response: Response;
+  try {
+    response = await fetch(url, {
+      method: 'GET',
+      credentials: 'same-origin',
+      headers: {}
+    });
+  } catch (error: any) {
+    if (error?.name === 'AbortError') throw error;
+    throw Object.assign(Error(error?.message || '网络连接失败'), {
+      status: 0,
+      code: 'network_error'
+    });
+  }
+  let body: any = null;
+  let parseError: any = null;
+  try {
+    body = await response.json();
+  } catch (error: any) {
+    parseError = error;
+  }
+  if (response.status !== 200) {
+    const code = typeof body?.error === 'string' ? body.error : body?.error?.code;
+    const message =
+      body?.message ||
+      body?.error?.message ||
+      (typeof body?.error === 'string' ? body.error : undefined) ||
+      response.statusText ||
+      `请求失败（${response.status}）`;
+    if (response.status === 401 && code === 'remote_auth_required') {
+      window.dispatchEvent(new CustomEvent('sidera:remote-auth-required'));
+    }
+    throw Object.assign(Error(message), {
+      status: response.status,
+      code
+    });
+  }
+  if (parseError) {
+    throw Object.assign(
+      Error(parseError?.message || '任务列表响应解析失败'),
+      { status: 200, code: 'invalid_jobs_payload' }
+    );
+  }
+  const jobs = extractServerJobsList(body);
+  if (!jobs) {
+    throw Object.assign(Error('任务列表响应格式无效'), {
+      status: 200,
+      code: 'invalid_jobs_payload'
+    });
+  }
+  return jobs;
+}
+
 export async function fetchServerJobs(basePrefix?: string): Promise<any[]> {
-  const data = await scopedApi(
-    normalizePrefix(basePrefix),
-    'peer-transfer/jobs',
-    undefined,
-    'GET'
-  );
-  return Array.isArray(data?.jobs) ? data.jobs : Array.isArray(data) ? data : [];
+  return await fetchServerJobsStrict(basePrefix);
 }
 
 export function transferEventsUrl(prefix?: string): string {

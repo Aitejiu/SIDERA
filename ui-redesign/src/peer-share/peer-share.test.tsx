@@ -3791,6 +3791,9 @@ describe('I2 R3 regression — config retry, upload handoff, cancel reconcile & 
     const createdAt = new Date().toISOString();
     let sendSignal: AbortSignal | undefined;
     stubFetch((url, method, _body, init) => {
+      if (url === '/api/peer-transfer/jobs' && method === 'GET') {
+        return jsonResponse({ ok: true, data: { jobs: [] } });
+      }
       if (url === '/api/peer-transfer/send' && method === 'POST') {
         sendSignal = init?.signal || undefined;
         return new Promise<Response>((resolve) => {
@@ -4460,6 +4463,153 @@ describe('I2 MAINLINE R3 regression — postDispatched & scopeBaselineVerified',
     await flush(20);
     expect(cancelPosts).toBe(0);
     expect(getTransferTask(task.id)?.status).toBe('error');
+  });
+});
+
+describe('I2 MAINLINE FINAL regression — strict baseline response parsing', () => {
+  async function expectUntrustedBaselineNeverGuessesOldA(
+    makeBaselineResponse: () => Response
+  ): Promise<void> {
+    let resolveBaseline!: (response: Response) => void;
+    const baselinePromise = new Promise<Response>((resolve) => {
+      resolveBaseline = resolve;
+    });
+    let baselineRequested = false;
+    let reconcileGets = 0;
+    let sendPosts = 0;
+    let cancelPosts = 0;
+    let sendSignal: AbortSignal | undefined;
+    const recent = new Date().toISOString();
+    const oldAJob = {
+      jobId: 'job-old-A-final',
+      direction: 'send',
+      targetMachineId: 'mch_remote',
+      filename: 'report.pdf',
+      sourceChatId: 'c1',
+      sourcePath: 'report.pdf',
+      createdAt: recent,
+      status: 'running',
+      sizeBytes: 100,
+      transferredBytes: 25,
+      bytesPerSecond: 1024,
+      routeUsed: 'overlay_p2p'
+    };
+    const calls = stubFetch((url, method, _body, init) => {
+      if (url === '/api/peer-transfer/jobs' && method === 'GET') {
+        if (!baselineRequested) {
+          baselineRequested = true;
+          return baselinePromise;
+        }
+        reconcileGets += 1;
+        return jsonResponse({ ok: true, data: { jobs: [oldAJob] } });
+      }
+      if (url === '/api/peer-transfer/send' && method === 'POST') {
+        sendPosts += 1;
+        sendSignal = init?.signal || undefined;
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => {
+            reject(new DOMException('Aborted', 'AbortError'));
+          });
+        });
+      }
+      if (
+        url.includes('/api/peer-transfer/jobs/') &&
+        url.endsWith('/cancel') &&
+        method === 'POST'
+      ) {
+        cancelPosts += 1;
+        return jsonResponse({
+          ok: true,
+          data: { job: { ...oldAJob, status: 'cancelled', transferredBytes: 0 } }
+        });
+      }
+      return undefined;
+    });
+    const close = vi.fn();
+    renderNode(
+      <ctx.Provider value={makeTestApp({ federation: makeFed() })}>
+        <WorkspaceShareModal
+          sourcePath="report.pdf"
+          sourceChatId="c1"
+          directory="/repo/project"
+          close={close}
+        />
+        <TransferDock />
+      </ctx.Provider>
+    );
+    await flush(4);
+    expect(baselineRequested).toBe(true);
+    click(buttonExact(document.querySelector('.peerShareModal')!, '发送'));
+    await flush(4);
+    await act(async () => {
+      resolveBaseline(makeBaselineResponse());
+    });
+    await flush(12);
+    const task = getTransferSnapshot().find((entry) => entry.kind === 'send')!;
+    expect(sendPosts).toBe(1);
+    expect(task.status).toBe('active');
+    expect(task.postDispatched).toBe(true);
+    expect(task.streamingStarted).toBe(true);
+    visibilityValue = 'hidden';
+    act(() => {
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    visibilityValue = 'visible';
+    act(() => {
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    await flush(12);
+    expect(reconcileGets).toBe(1);
+    expect(getTransferTask(task.id)?.status).toBe('active');
+    expect(getTransferTask(task.id)?.serverJobId).toBeUndefined();
+    const liveSource = MockEventSource.instances.filter(
+      (source) => !source.closed && source.url === '/api/peer-transfer/events'
+    ).at(-1)!;
+    expect(liveSource).toBeTruthy();
+    act(() => {
+      liveSource.emit('job.updated', oldAJob);
+    });
+    await flush(10);
+    expect(getTransferTask(task.id)?.status).toBe('active');
+    expect(getTransferTask(task.id)?.serverJobId).toBeUndefined();
+    expect(cancelPosts).toBe(0);
+    click(container.querySelector('button[aria-label="取消传输 report.pdf"]'));
+    await flush(12);
+    expect(sendSignal?.aborted).toBe(true);
+    expect(reconcileGets).toBe(1);
+    expect(cancelPosts).toBe(0);
+    const warned = getTransferTask(task.id)!;
+    expect(warned.status).toBe('error');
+    expect(warned.error).toBe('取消请求已发出，但未能确认服务端任务状态，请检查目标机器。');
+    expect(warned.serverJobId).toBeUndefined();
+    expect(
+      notices.some((note) => note.includes('取消请求已发出，但未能确认服务端任务状态'))
+    ).toBe(true);
+    expect(
+      calls.filter((call) => call.url === '/api/peer-transfer/jobs' && call.method === 'GET')
+    ).toHaveLength(2);
+    act(() => {
+      applyServerJobUpdate(oldAJob, '/api/');
+    });
+    await flush(20);
+    expect(cancelPosts).toBe(0);
+    expect(getTransferTask(task.id)?.status).toBe('error');
+  }
+
+  it('CR05: an HTTP 200 baseline whose json() rejects stays unverified and never guesses old A', async () => {
+    await expectUntrustedBaselineNeverGuessesOldA(
+      () =>
+        new Response('{"data":{"jobs":[', {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' }
+        })
+    );
+  });
+
+  it('CR05: an HTTP 200 baseline with a non-array payload stays unverified and never guesses old A', async () => {
+    await expectUntrustedBaselineNeverGuessesOldA(() =>
+      jsonResponse({ ok: true, data: { jobs: 'not-an-array' } })
+    );
   });
 });
 
