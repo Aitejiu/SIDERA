@@ -1,7 +1,7 @@
 import {askConfirm} from './core'
 import {useEffect,useRef,useState,useSyncExternalStore} from 'react'
 import {ArrowUp,ArrowUpCircle,CheckCircle2,RefreshCw,Copy,Clock3,LoaderCircle,CircleAlert,X} from 'lucide-react'
-import {api,apiUrl,clock,copyText,run,notice,useApp,runtimeEvents,Row} from './core'
+import {api,apiUrl,getActiveScopeGeneration,isActiveScopeOffline,clock,copyText,run,notice,useApp,runtimeEvents,Row} from './core'
 
 type Job=Row & {jobId:string,runtimeId:string,status:'queued'|'running'|'succeeded'|'failed'}
 type State={
@@ -42,7 +42,9 @@ let currentScopeKey='self'
 let observedScope=''
 let observedOffline=false
 let observedPrefix=''
+let observedGeneration=-1
 const liveScopePrefix=()=>apiUrl('')
+const isCurrentScope=(gen:number,prefix:string)=>gen===getActiveScopeGeneration()&&prefix===apiUrl('')&&!isActiveScopeOffline()
 let boundEvents:any
 let boundChanged:any
 let boundOpen:any
@@ -60,26 +62,31 @@ async function readUpdates(force=false){
  clearTimeout(timer)
  if(currentOffline)return
  const reqPrefix=liveScopePrefix()
- if(reqPrefix!==observedPrefix)return
+ const reqGen=getActiveScopeGeneration()
+ if(observedGeneration!==reqGen||observedPrefix!==reqPrefix||!isCurrentScope(reqGen,reqPrefix))return
  if(state.checking){again=true;return}
  const epoch=updatesEpoch
+ const releaseStaleChecking=()=>{
+  if(epoch===updatesEpoch&&!isCurrentScope(reqGen,reqPrefix)&&state.checking)publish({checking:false})
+ }
  publish({checking:true})
  try{
   const {items,jobs}=await api('runtimes/updates?refresh='+(force?1:0))
-  if(epoch!==updatesEpoch||reqPrefix!==liveScopePrefix())return
+  if(epoch!==updatesEpoch||!isCurrentScope(reqGen,reqPrefix)){releaseStaleChecking();return}
   const next=unique(Object.values<Job>(jobs))
   const changed=next.some(j=>j.status==='succeeded'&&!state.jobs.some(old=>old.jobId===j.jobId&&old.status==='succeeded'))
   const initialized=Object.keys(state.items).length>0
   publish({items,jobs:next,failed:false})
   if(changed&&initialized)void run(refreshCatalog)
  }catch{
-  if(epoch===updatesEpoch&&reqPrefix===liveScopePrefix())publish({failed:true})
+  if(epoch===updatesEpoch&&isCurrentScope(reqGen,reqPrefix))publish({failed:true})
+  else releaseStaleChecking()
  }finally{
-  if(epoch!==updatesEpoch||reqPrefix!==liveScopePrefix())return
+  if(epoch!==updatesEpoch||!isCurrentScope(reqGen,reqPrefix)){releaseStaleChecking();return}
   publish({checking:false})
   if(again){again=false;void readUpdates()}
   else if(state.pending.length||state.jobs.some(active))timer=window.setTimeout(()=>{
-   if(liveScopePrefix()!==reqPrefix)return
+   if(!isCurrentScope(reqGen,reqPrefix)||getActiveScopeGeneration()!==reqGen||liveScopePrefix()!==reqPrefix)return
    void readUpdates()
   },1800)
  }
@@ -87,11 +94,13 @@ async function readUpdates(force=false){
 function observe(refresh,scopeKey='self',offline=false){
  refreshCatalog=refresh
  const prefix=liveScopePrefix()
- if(observedScope!==scopeKey||observedOffline!==offline||observedPrefix!==prefix){
+ const generation=getActiveScopeGeneration()
+ if(observedScope!==scopeKey||observedOffline!==offline||observedPrefix!==prefix||observedGeneration!==generation){
   observedScope=scopeKey
   currentScopeKey=scopeKey
   observedOffline=offline
   observedPrefix=prefix
+  observedGeneration=generation
   currentOffline=offline
   updatesEpoch+=1
   clearTimeout(timer)
@@ -102,12 +111,14 @@ function observe(refresh,scopeKey='self',offline=false){
   publish({items:{},jobs:[],pending:[],errors:{},checking:false,failed:false})
   if(offline)return
  }else{
+  currentScopeKey=scopeKey
   currentOffline=offline
  }
  if(offline)return
- if(!started){
+ const events=runtimeEvents()
+ if(!started||boundEvents!==events){
+  detachUpdateEvents()
   started=true
-  const events=runtimeEvents()
   boundEvents=events
   boundChanged=()=>{void readUpdates()}
   let connected=false
@@ -123,13 +134,15 @@ async function submit(ids:string[],single:boolean,refresh,go){
  if(currentOffline||!ids.length||ids.some(busy))return
  const submitEpoch=updatesEpoch
  const submitScopeKey=currentScopeKey
+ const submitGen=getActiveScopeGeneration()
  const submitPrefix=liveScopePrefix()
- const isCurrentSubmit=()=>submitEpoch===updatesEpoch&&submitScopeKey===currentScopeKey&&submitPrefix===liveScopePrefix()&&!currentOffline
+ const isCurrentSubmit=()=>submitEpoch===updatesEpoch&&submitScopeKey===currentScopeKey&&isCurrentScope(submitGen,submitPrefix)&&!currentOffline
  const errors={...state.errors}
  ids.forEach(id=>delete errors[id])
  publish({pending:[...state.pending,...ids],errors})
  clearTimeout(timer)
  timer=window.setTimeout(()=>{
+  if(!isCurrentScope(submitGen,submitPrefix))return
   const livePrefix=liveScopePrefix()
   if(livePrefix!==submitPrefix||(!listeners.size&&livePrefix!==observedPrefix))return
   void readUpdates()
@@ -156,7 +169,12 @@ async function submit(ids:string[],single:boolean,refresh,go){
   publish({errors:{...state.errors,[single?id:'batch']:message}})
   notice(message)
  }finally{
-  if(!isCurrentSubmit())return
+  if(submitEpoch!==updatesEpoch)return
+  if(!isCurrentSubmit()){
+   // Transitional stale owner before observe resets on re-entry: only release this request's pending placeholder.
+   if(!isCurrentScope(submitGen,submitPrefix))publish({pending:state.pending.filter(i=>!ids.includes(i))})
+   return
+  }
   publish({pending:state.pending.filter(i=>!ids.includes(i))})
   void readUpdates()
  }

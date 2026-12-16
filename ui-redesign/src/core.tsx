@@ -78,6 +78,14 @@ export function setActiveMachineScope(
   }
 }
 
+export function getActiveScopeGeneration(): number {
+  return activeScopeGeneration;
+}
+
+export function isActiveScopeOffline(): boolean {
+  return activeScopeOffline;
+}
+
 function cleanApiPath(path: string): string {
   return path.replace(/^\/+/, '').replace(/^api\/+/, '');
 }

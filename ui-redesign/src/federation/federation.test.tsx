@@ -5927,6 +5927,7 @@ describe('H2 RESIDUAL — real <App /> cross-page update POST scope isolation', 
 
   function setupRealAppGlobals() {
     const createdEventSources: string[] = [];
+    const eventSources: Array<EventTarget & { readonly url: string; readyState: number }> = [];
     class MockEventSource extends EventTarget {
       static readonly CONNECTING = 0;
       static readonly OPEN = 1;
@@ -5940,6 +5941,7 @@ describe('H2 RESIDUAL — real <App /> cross-page update POST scope isolation', 
         super();
         this.url = url;
         createdEventSources.push(url);
+        eventSources.push(this);
       }
       close() {
         this.readyState = 2;
@@ -5960,7 +5962,7 @@ describe('H2 RESIDUAL — real <App /> cross-page update POST scope isolation', 
       }))
     );
     Element.prototype.scrollIntoView = vi.fn();
-    return { createdEventSources };
+    return { createdEventSources, eventSources };
   }
 
   function buildFederationFixture() {
@@ -6035,6 +6037,7 @@ describe('H2 RESIDUAL — real <App /> cross-page update POST scope isolation', 
     fedStatus: FederationStatus;
     panorama: FederationPanorama;
     updatesFor: (scope: string) => { items: Record<string, any>; jobs: any[] };
+    interceptUpdatesGet?: (scope: string, rawUrl: string) => Promise<Response> | undefined;
   }) {
     const calls: string[] = [];
     const pendingPosts: Array<{
@@ -6072,6 +6075,8 @@ describe('H2 RESIDUAL — real <App /> cross-page update POST scope isolation', 
         return Promise.resolve(jsonResponse({ ok: true, data: opts.panorama }));
       }
       if (path === '/runtimes/updates' && method === 'GET') {
+        const intercepted = opts.interceptUpdatesGet?.(scope, rawUrl);
+        if (intercepted) return intercepted;
         return Promise.resolve(jsonResponse({ ok: true, data: opts.updatesFor(scope) }));
       }
       if (path === '/runtimes/updates/batch' && method === 'POST') {
@@ -6102,7 +6107,8 @@ describe('H2 RESIDUAL — real <App /> cross-page update POST scope isolation', 
   }
 
   async function startDelayedBatch(
-    pendingPosts: Array<{ resolve: (r: Response) => void; reject: (e: any) => void; body: any; url: string }>
+    pendingPosts: Array<{ resolve: (r: Response) => void; reject: (e: any) => void; body: any; url: string }>,
+    expectedCount = 1
   ) {
     const findButton = (text: string) =>
       [...container.querySelectorAll('button')].find((b) => b.textContent?.includes(text)) as
@@ -6119,7 +6125,7 @@ describe('H2 RESIDUAL — real <App /> cross-page update POST scope isolation', 
     expect(confirmBtn).not.toBeUndefined();
     click(confirmBtn);
     await settle(6);
-    expect(pendingPosts).toHaveLength(1);
+    expect(pendingPosts).toHaveLength(expectedCount);
   }
 
   async function runCrossPageScenario(params: {
@@ -6446,5 +6452,262 @@ describe('H2 RESIDUAL — real <App /> cross-page update POST scope isolation', 
       </ctx.Provider>
     );
     await settle(4);
+  });
+
+  it('residual-r2-CR-01: A -> B -> settle rejected POST -> A re-enter unlocks pending, stops 1800ms polling and allows retry', async () => {
+    vi.useFakeTimers();
+    const { createdEventSources } = setupRealAppGlobals();
+    const { fedStatus, panorama } = buildFederationFixture();
+    let currentJobs: any[] = [];
+    const env = installRealAppFetch({
+      fedStatus,
+      panorama,
+      updatesFor: (scope) => ({
+        items: scope === 'self' ? { rt_a: updateItem('2.0.0') } : {},
+        jobs: scope === 'self' ? currentJobs : []
+      })
+    });
+    const findButton = (text: string) =>
+      [...container.querySelectorAll('button')].find((b) => b.textContent?.includes(text)) as
+        | HTMLButtonElement
+        | undefined;
+    const updatesGets = () => env.calls.filter((c) => c.includes('GET /api/runtimes/updates')).length;
+
+    history.replaceState({}, '', '/runtimes');
+    render(<App />);
+    await settle();
+    expect(location.pathname).toBe('/runtimes');
+    expect(updatesGets()).toBe(1);
+    expect(findButton('全部更新 (1)')?.disabled).toBe(false);
+
+    // A delayed batch POST leaves pending ['rt_a'] and disables batch.
+    await startDelayedBatch(env.pendingPosts);
+    expect(env.pendingPosts[0]!.url).toBe('/api/runtimes/updates/batch');
+    expect(env.pendingPosts[0]!.body).toEqual({ runtimeIds: ['rt_a'] });
+    expect(findButton('全部更新 (0)')?.disabled).toBe(true);
+
+    // Leave /runtimes (unmount useUpdates) and switch to offline snapshot B.
+    click(container.querySelector('.switcher button[title="连接与凭据"]') as HTMLButtonElement);
+    await settle();
+    expect(location.pathname).toBe('/connections');
+    click(container.querySelector('.fedSysMachineRow[data-machine-id="mch_off"]') as HTMLButtonElement);
+    await settle(120);
+    expect(
+      container.querySelector('.fedSysMachineRow[data-machine-id="mch_off"]')?.getAttribute('aria-selected')
+    ).toBe('true');
+    expect(env.calls.filter((c) => c.includes('/api/m/mch_off/runtimes/updates'))).toEqual([]);
+    expect(createdEventSources.filter((u) => u.includes('/api/m/mch_off/'))).toEqual([]);
+
+    // Old A POST rejects while user stays on B: zero notice, zero B updates GET.
+    notices.length = 0;
+    const callsBeforeReject = env.calls.length;
+    await act(async () => {
+      env.pendingPosts[0]!.reject(Object.assign(new Error('旧机 A 更新请求失败'), { status: 500 }));
+      await Promise.resolve();
+    });
+    await settle();
+    expect(notices).toEqual([]);
+    expect(env.calls.slice(callsBeforeReject).filter((c) => c.includes('runtimes/updates'))).toEqual([]);
+    expect(container.querySelector('.toast')?.textContent ?? '').not.toContain('更新未完成');
+    expect(
+      container.querySelector('.fedSysMachineRow[data-machine-id="mch_off"]')?.getAttribute('aria-selected')
+    ).toBe('true');
+
+    // On /connections switch back to A: same prefix as initial A (ABA), only generation distinguishes.
+    click(container.querySelector('.fedSysMachineRow[data-machine-id="mch_0"]') as HTMLButtonElement);
+    await settle(120);
+    expect(
+      container.querySelector('.fedSysMachineRow[data-machine-id="mch_0"]')?.getAttribute('aria-selected')
+    ).toBe('true');
+    expect(updatesGets()).toBe(1);
+
+    // Re-enter /runtimes on A: generation reset clears pending; refresh GET runs once; button unlocks.
+    const callsBeforeReenter = env.calls.length;
+    click(container.querySelector('.switcher button[title="运行时"]') as HTMLButtonElement);
+    await settle(120);
+    expect(location.pathname).toBe('/runtimes');
+    expect(container.querySelector('.fedSysMachineRow[aria-selected="true"]')?.getAttribute('data-machine-id')).toBe(
+      'mch_0'
+    );
+    expect(
+      env.calls.slice(callsBeforeReenter).filter((c) => c.includes('GET /api/runtimes/updates'))
+    ).toHaveLength(1);
+    expect(updatesGets()).toBe(2);
+    const unlocked = findButton('全部更新 (1)');
+    expect(unlocked).not.toBeUndefined();
+    expect(unlocked?.disabled).toBe(false);
+
+    // Advance >2x the 1800ms poll interval: stale pending must not cause an idle polling storm.
+    const callsBeforeIdle = env.calls.length;
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5000);
+    });
+    await settle();
+    expect(env.calls.slice(callsBeforeIdle).filter((c) => c.includes('runtimes/updates'))).toEqual([]);
+    expect(updatesGets()).toBe(2);
+
+    // Clicking again starts a new update normally and the receipt appears on completion.
+    await startDelayedBatch(env.pendingPosts, 2);
+    expect(env.pendingPosts[1]!.url).toBe('/api/runtimes/updates/batch');
+    expect(env.pendingPosts[1]!.body).toEqual({ runtimeIds: ['rt_a'] });
+    expect(findButton('全部更新 (0)')?.disabled).toBe(true);
+    const retryJob = {
+      jobId: 'job_retry_fail',
+      runtimeId: 'rt_a',
+      kind: 'codex',
+      status: 'failed',
+      previousVersion: '1.0.0',
+      migratedRuntimeConfigIds: [],
+      queuedAt: '2026-12-16T00:02:00.000Z',
+      strategyLabel: 'npm',
+      displayCommand: 'npm i -g codex',
+      errorMessage: '重试仍失败'
+    };
+    currentJobs = [retryJob];
+    await act(async () => {
+      env.pendingPosts[1]!.resolve(jsonResponse({ ok: true, data: { jobs: [retryJob] } }));
+      await Promise.resolve();
+    });
+    await settle();
+    expect(notices).toEqual([]);
+    expect(container.querySelector('.updateReceipt')?.textContent || '').toContain('重试仍失败');
+    expect(findButton('全部更新 (1)')?.disabled).toBe(false);
+    expect(updatesGets()).toBe(3);
+  });
+
+  it('residual-r2-CR-01: A -> B -> settle delayed snapshot GET -> A re-enter refreshes, unlocks checking and rebinds latest A EventSource', async () => {
+    const { createdEventSources, eventSources } = setupRealAppGlobals();
+    const { fedStatus, panorama } = buildFederationFixture();
+    const pendingSelfGets: Array<{ resolve: (r: Response) => void; reject: (e: any) => void; url: string }> = [];
+    let selfUpdatesGets = 0;
+    const env = installRealAppFetch({
+      fedStatus,
+      panorama,
+      updatesFor: (scope) => ({
+        items: scope === 'self' ? { rt_a: updateItem('2.0.0') } : {},
+        jobs: []
+      }),
+      interceptUpdatesGet: (scope, rawUrl) => {
+        if (scope !== 'self') return undefined;
+        selfUpdatesGets += 1;
+        if (selfUpdatesGets === 1) {
+          return new Promise<Response>((resolve, reject) => {
+            pendingSelfGets.push({ resolve, reject, url: rawUrl });
+          });
+        }
+        return undefined;
+      }
+    });
+    const updatesGetCalls = () => env.calls.filter((c) => c.includes('GET /api/runtimes/updates'));
+    const findButton = (text: string) =>
+      [...container.querySelectorAll('button')].find((b) => b.textContent?.includes(text)) as
+        | HTMLButtonElement
+        | undefined;
+    const updatesStatusButton = () =>
+      [...container.querySelectorAll('button')].find(
+        (b) => b.textContent?.includes('检查更新') || b.textContent?.includes('检查中…')
+      ) as HTMLButtonElement | undefined;
+
+    history.replaceState({}, '', '/runtimes');
+    render(<App />);
+    await settle();
+    expect(location.pathname).toBe('/runtimes');
+    expect(pendingSelfGets).toHaveLength(1);
+    expect(pendingSelfGets[0]!.url).toBe('/api/runtimes/updates?refresh=0');
+    expect(updatesGetCalls()).toHaveLength(1);
+    const checkingBtn = updatesStatusButton();
+    expect(checkingBtn).not.toBeUndefined();
+    expect(checkingBtn?.textContent || '').toContain('检查中…');
+    expect(checkingBtn?.disabled).toBe(true);
+
+    // Leave /runtimes (unmount useUpdates) and switch to online B.
+    click(container.querySelector('.switcher button[title="连接与凭据"]') as HTMLButtonElement);
+    await settle();
+    expect(location.pathname).toBe('/connections');
+    click(container.querySelector('.fedSysMachineRow[data-machine-id="mch_on"]') as HTMLButtonElement);
+    await settle(120);
+    expect(
+      container.querySelector('.fedSysMachineRow[data-machine-id="mch_on"]')?.getAttribute('aria-selected')
+    ).toBe('true');
+    expect(env.calls.filter((c) => c.includes('/api/m/mch_on/runtimes/updates'))).toEqual([]);
+
+    // Old A delayed snapshot GET resolves while on B: zero notice, zero B updates GET, zero extra SSE.
+    notices.length = 0;
+    const callsBeforeResolve = env.calls.length;
+    const sseBeforeResolve = createdEventSources.length;
+    await act(async () => {
+      pendingSelfGets[0]!.resolve(
+        jsonResponse({
+          ok: true,
+          data: {
+            items: { rt_a: updateItem('2.0.0') },
+            jobs: [
+              {
+                jobId: 'job_old_snapshot',
+                runtimeId: 'rt_a',
+                kind: 'codex',
+                status: 'failed',
+                previousVersion: '1.0.0',
+                migratedRuntimeConfigIds: [],
+                queuedAt: '2026-12-16T00:00:00.000Z',
+                strategyLabel: 'npm',
+                displayCommand: 'npm i -g codex',
+                errorMessage: '旧快照失败'
+              }
+            ]
+          }
+        })
+      );
+      await Promise.resolve();
+    });
+    await settle();
+    expect(notices).toEqual([]);
+    expect(env.calls.slice(callsBeforeResolve).filter((c) => c.includes('runtimes/updates'))).toEqual([]);
+    expect(createdEventSources.length).toBe(sseBeforeResolve);
+    expect(container.querySelector('.toast')?.textContent ?? '').not.toContain('更新未完成');
+
+    // Switch back to A on /connections: still unmounted, must not issue updates GET yet.
+    click(container.querySelector('.fedSysMachineRow[data-machine-id="mch_0"]') as HTMLButtonElement);
+    await settle(120);
+    expect(
+      container.querySelector('.fedSysMachineRow[data-machine-id="mch_0"]')?.getAttribute('aria-selected')
+    ).toBe('true');
+    expect(updatesGetCalls()).toHaveLength(1);
+
+    // Re-enter /runtimes on A: generation mismatch resets checking, issues a new GET and unlocks buttons.
+    const callsBeforeReenter = env.calls.length;
+    const sseBeforeReenter = createdEventSources.length;
+    click(container.querySelector('.switcher button[title="运行时"]') as HTMLButtonElement);
+    await settle(120);
+    expect(location.pathname).toBe('/runtimes');
+    expect(container.querySelector('.fedSysMachineRow[aria-selected="true"]')?.getAttribute('data-machine-id')).toBe(
+      'mch_0'
+    );
+    const newGets = env.calls.slice(callsBeforeReenter).filter((c) => c.includes('GET /api/runtimes/updates'));
+    expect(newGets).toHaveLength(1);
+    expect(newGets[0]).toBe('GET /api/runtimes/updates?refresh=0');
+    expect(updatesGetCalls()).toHaveLength(2);
+    const readyBtn = updatesStatusButton();
+    expect(readyBtn).not.toBeUndefined();
+    expect(readyBtn?.textContent || '').toContain('检查更新');
+    expect(readyBtn?.textContent || '').not.toContain('检查中');
+    expect(readyBtn?.disabled).toBe(false);
+    expect(findButton('全部更新 (1)')?.disabled).toBe(false);
+
+    // A fresh /api/ui-events stream was created and bound for A on re-entry.
+    expect(createdEventSources.slice(sseBeforeReenter).filter((u) => u === '/api/ui-events').length).toBeGreaterThanOrEqual(1);
+    const latestAEvents = [...eventSources].reverse().find((es) => es.url === '/api/ui-events');
+    expect(latestAEvents).not.toBeUndefined();
+    expect(latestAEvents!.readyState).toBe(1);
+
+    // Pushing runtimes.updates_changed on the latest A EventSource triggers another updates GET.
+    const callsBeforeEvent = env.calls.length;
+    await act(async () => {
+      latestAEvents!.dispatchEvent(new Event('runtimes.updates_changed'));
+      await Promise.resolve();
+    });
+    await settle();
+    expect(env.calls.slice(callsBeforeEvent).filter((c) => c.includes('GET /api/runtimes/updates'))).toHaveLength(1);
+    expect(updatesGetCalls()).toHaveLength(3);
   });
 });
