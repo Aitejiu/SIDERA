@@ -42,6 +42,11 @@ import {
 
 import { createSideraModules, type SideraModules } from './composition.js';
 import {
+  NO_CACHE_CONTROL,
+  registerHttpCompression,
+  resolveStaticCacheControl
+} from './http-compression.js';
+import {
   RemoteAccessManager,
   SERVER_REMOTE_ACCESS_MIGRATIONS,
   normalizeWildcardToLoopback,
@@ -937,6 +942,7 @@ export async function createSideraApp(
     };
 
     app = Fastify({ logger: options.logger ?? false });
+    registerHttpCompression(app);
     registerRequestAccessGuard(app, activeRemoteAccess);
     registerRemoteAccessRoutes(app, activeRemoteAccess);
     registerChatAttachmentUploadParser(app);
@@ -1255,9 +1261,14 @@ export async function createSideraApp(
         ? path.join(webDistDir, 'index.html')
         : undefined;
     if (webIndexPath) {
+      const resolvedWebDistDir = path.resolve(webDistDir!);
       await app.register(fastifyStatic, {
-        root: webDistDir!,
-        prefix: '/'
+        root: resolvedWebDistDir,
+        prefix: '/',
+        cacheControl: false,
+        setHeaders(res, filePath) {
+          res.setHeader('Cache-Control', resolveStaticCacheControl(resolvedWebDistDir, filePath));
+        }
       });
     } else {
       app.get('/', async () => ({
@@ -1275,6 +1286,7 @@ export async function createSideraApp(
       if (request.method === 'GET' && webIndexPath) {
         const pathname = new URL(request.url, 'http://localhost').pathname;
         if (isWebPagePath(pathname)) {
+          reply.header('cache-control', NO_CACHE_CONTROL);
           reply.type('text/html; charset=utf-8');
           return readFileSync(webIndexPath);
         }

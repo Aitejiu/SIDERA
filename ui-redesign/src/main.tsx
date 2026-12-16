@@ -14,6 +14,7 @@ import './dialogs.css';
 import './remote-access/remote.css';
 import {nav,Switcher} from './Navigation'
 import {RemotePairingGate,registerServiceWorker,useNeedsMeNotifications,useRemoteAccess,useResumeRefresh} from './remote-access/RemoteAccess'
+import {useWorkspaceSummaries} from './workspace-loader'
 function App() {
   const [path, route] = useState(location.pathname.startsWith('/runtime-configs')?'runtimes':location.pathname.slice(1) || 'chats'),
     [section, key] = path.split('/'),
@@ -28,12 +29,11 @@ function App() {
     [mobile, mob] = useState(false),
     [seed, seedSet] = useState<any>({}),
     [tabs, setTabs] = saved<string[]>('tabs', []),
-    [work, workSet] = useState<any>({}),
     [system, sys] = useState(matchMedia('(prefers-color-scheme:dark)').matches);
   const visit=useRef<Record<string,string>>({})
   visit.current[section]=path
   const [project,openProject]=useState('')
-  const [pulse,bump]=useState(0),[chatPulse,signal]=useState(0),[taskSignal,bumpTask]=useState<{n:number,project?:string}>({n:0})
+  const [pulse,bump]=useState(0),[chatPulse,signal]=useState(0),[resumePulse,bumpResume]=useState(0),[taskSignal,bumpTask]=useState<{n:number,project?:string}>({n:0})
   const [unread,setUnread]=useState<string[]>([])
   const invalidate=()=>bump(n=>n+1)
   const loadId=useRef(0)
@@ -81,7 +81,7 @@ function App() {
     lastProjectKey: taskSignal.project,
     onOpenProject: openProjectFromNotice
   });
-  useResumeRefresh(remote.authenticated, () => { refresh().catch(() => undefined); invalidate(); });
+  useResumeRefresh(remote.authenticated, () => { refresh().catch(() => undefined); invalidate(); bumpResume(n => n + 1); });
   useEffect(() => {
     registerServiceWorker();
     const media = matchMedia('(prefers-color-scheme:dark)');
@@ -144,19 +144,7 @@ function App() {
     const k = current?.chatId;
     if (k && !tabs.includes(k)) setTabs([...tabs, k]);
   }, [current?.chatId]);
-  useEffect(() => {
-    let live = true;
-    db?.chats.filter(c => c.directory).forEach(async c => {
-      const w = await api('chats/' + c.chatId + '/workspace').catch(() => null);
-      if (live && w) workSet(o => ({
-        ...o,
-        [c.chatId]: w
-      }));
-    });
-    return () => {
-      live = false;
-    };
-  }, [db]);
+  const work = useWorkspaceSummaries({ chats: db?.chats, current, chatPulse, resumePulse });
   useEffect(() => {
     window.onkeydown = e => {
       if ((e.target as Element)?.closest?.('.ptySurface')&&!e.metaKey)return
