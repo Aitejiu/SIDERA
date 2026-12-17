@@ -68,6 +68,14 @@ export type {
 const CHAT_GROUP_STORAGE_PREFIX = 'astra:fed-chat-groups:';
 const FOLDED_PROJECTS_STORAGE_PREFIX = 'astra:fed-folded-projects:';
 const FOLDED_SUBGROUPS_STORAGE_PREFIX = 'astra:fed-folded-subgroups:';
+const FED_ACTIVE_RUN_STATES: readonly string[] = [
+  'preparing',
+  'running',
+  'accepted',
+  'dispatching',
+  'waiting',
+  'waiting_approval'
+];
 
 function readJsonRecord(key: string): Record<string, boolean> {
   if (typeof localStorage === 'undefined') return {};
@@ -1054,11 +1062,58 @@ export function MachineChatGroups({
   };
 
   // Cross-machine pinned chats (deduped by machineId + chatId).
+  const liveActiveNeedsAttention = (c: any) =>
+    Boolean(
+      c?.queuePaused ||
+        c?.needsAttention ||
+        c?.unread ||
+        (Array.isArray(app?.unread) && app.unread.includes(c?.chatId)) ||
+        c?.currentExecutionState === 'waiting' ||
+        c?.currentExecutionState === 'failed'
+    );
   const pinnedEntries: Array<{ machine: PanoramaMachine; chat: PanoramaChat }> = [];
   if (!archived) {
     const seen = new Set<string>();
     for (const machine of orderedMachines) {
-      for (const chat of machine.chats ?? []) {
+      const useLiveActiveChats = Boolean(
+        renderActiveMachineBody &&
+          machine.machineId === activeScopeMachineId &&
+          machine.online &&
+          Array.isArray(app?.chats)
+      );
+      let loopChats: readonly PanoramaChat[];
+      if (useLiveActiveChats) {
+        loopChats = ((app?.chats ?? []) as any[]).map((c: any): PanoramaChat => {
+          const runState = c?.runState ?? null;
+          const currentExecutionState = c?.currentExecutionState;
+          return {
+            chatId: String(c?.chatId ?? ''),
+            title: String(c?.title ?? ''),
+            roleId: c?.roleId ?? null,
+            directory: c?.directory ?? null,
+            topic: c?.topic ?? null,
+            subtopic: c?.subtopic ?? null,
+            branch: c?.branch ?? null,
+            repoRoot: c?.repoRoot ?? c?.directory ?? null,
+            isWorktree: Boolean(c?.isWorktree),
+            pinnedAt: c?.pinnedAt ?? null,
+            status: String(c?.status ?? 'active'),
+            runState,
+            isRunning: Boolean(
+              app?.running === c?.chatId ||
+                FED_ACTIVE_RUN_STATES.includes(runState) ||
+                FED_ACTIVE_RUN_STATES.includes(currentExecutionState) ||
+                c?.currentInputId ||
+                c?.currentExecutionId
+            ),
+            needsAttention: liveActiveNeedsAttention(c),
+            updatedAt: String(c?.updatedAt ?? '')
+          };
+        });
+      } else {
+        loopChats = machine.chats ?? [];
+      }
+      for (const chat of loopChats) {
         if (chat.status === 'archived' || !chat.pinnedAt) continue;
         if (quickActive && !chat.needsAttention) continue;
         const key = `${machine.machineId}:${chat.chatId}`;
@@ -1120,7 +1175,11 @@ export function MachineChatGroups({
         });
         return { project, chats: projectChats };
       })
-      .filter((entry) => (archived ? entry.chats.length > 0 : entry.chats.length > 0 || !quickActive));
+      .filter((entry) =>
+        archived
+          ? entry.chats.length > 0
+          : entry.chats.length > 0 || !quickActive || Number(entry.project.needsMeCount || 0) > 0
+      );
     const ungroupedChats = chats.filter((chat) => !usedChatIds.has(chat.chatId));
 
     const renderChatRow = (chat: PanoramaChat) => {
@@ -1148,9 +1207,9 @@ export function MachineChatGroups({
       );
     };
 
-    const hasActiveMachineBody = Boolean(renderActiveMachineBody && isActiveMachine && !offline);
-    const activeMachineBody = hasActiveMachineBody ? renderActiveMachineBody!(machine) : null;
-    const shouldRenderEmpty = chats.length === 0 && projectEntities.length === 0;
+    const useActiveTree = Boolean(renderActiveMachineBody && isActiveMachine && !offline);
+    const activeTreeNode = useActiveTree ? renderActiveMachineBody!(machine) : null;
+    const isGroupEmpty = useActiveTree ? activeTreeNode === null : chats.length === 0 && projectEntities.length === 0;
     return (
       <section
         key={machine.machineId}
@@ -1198,10 +1257,10 @@ export function MachineChatGroups({
         </div>
         {expanded && (
           <div className="fedMachineGroupBody">
-            {hasActiveMachineBody ? (
+            {useActiveTree ? (
               <>
-                {activeMachineBody}
-                {!activeMachineBody && shouldRenderEmpty && <small className="fedGroupEmpty">暂无对话</small>}
+                {activeTreeNode}
+                {isGroupEmpty && <small className="fedGroupEmpty">暂无对话</small>}
               </>
             ) : (
               <>
@@ -1362,10 +1421,10 @@ export function MachineChatGroups({
                 {ungroupedChats.length > 0 && (
                   <div className="fedMachineUngrouped">{ungroupedChats.map(renderChatRow)}</div>
                 )}
-                {shouldRenderEmpty && <small className="fedGroupEmpty">暂无对话</small>}
+                {isGroupEmpty && <small className="fedGroupEmpty">暂无对话</small>}
               </>
             )}
-            {quickActive && projectEntities.length === 0 && chats.length === 0 && (
+            {quickActive && isGroupEmpty && (
               <div className="line fedGroupQuickActions">
                 <small className="grow">该机器当前没有待处理项</small>
               </div>

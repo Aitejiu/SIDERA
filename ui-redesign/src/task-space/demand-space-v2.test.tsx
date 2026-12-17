@@ -620,7 +620,7 @@ describe('DEMAND-SPACE-V2 Home, Decision Band, Kanban, Workspace & Modals', () =
     let baseSearchInputWidth = '';
     let baseSegFlex = '';
     let tabletSearchWidth = '';
-    let mobileSearchWidth = '';
+    let mobile600ToolsSelectors: string[] = [];
     let container720ToolsFlex = '';
     let container720SearchFlex = '';
     let container330Wrap = false;
@@ -657,10 +657,11 @@ describe('DEMAND-SPACE-V2 Home, Decision Band, Kanban, Workspace & Modals', () =
           tabletSearchWidth = d.value.trim();
         });
       }
-      if (parent === 'media(max-width:600px)' && rule.selectors.includes('.demandFilterTools .search')) {
-        rule.walkDecls('width', (d) => {
-          mobileSearchWidth = d.value.trim();
-        });
+      if (
+        parent === 'media(max-width:600px)' &&
+        rule.selectors.some((s) => s.includes('.demandFilterTools') || s.includes('.branchFilterBtn'))
+      ) {
+        mobile600ToolsSelectors = [...mobile600ToolsSelectors, ...rule.selectors];
       }
       if (parent === 'container(max-width:720px)' && rule.selectors.includes('.demandFilterTools')) {
         rule.walkDecls('flex', (d) => {
@@ -687,11 +688,41 @@ describe('DEMAND-SPACE-V2 Home, Decision Band, Kanban, Workspace & Modals', () =
     expect(baseSearchInputWidth).toBe('0');
     expect(baseSegFlex).toBe('0 0 auto');
     expect(tabletSearchWidth).toBe('auto');
-    expect(mobileSearchWidth).toBe('auto');
-    expect(mobileSearchWidth).not.toBe('100%');
+    expect(mobile600ToolsSelectors).toEqual([]);
     expect(container720ToolsFlex).toBe('1 1 100%');
     expect(container720SearchFlex).toBe('1 1 120px');
     expect(container330Wrap).toBe(true);
+  });
+
+  it('R2 CSS contracts: explicit placeholder contrast and inset 2px keyboard focus ring on demand toolbar search', () => {
+    const cssText = readFileSync(join(import.meta.dirname, 'space.css'), 'utf8');
+    const ast = parse(cssText);
+    let placeholderColor = '';
+    let placeholderOpacity = '';
+    let searchFocusOutline = '';
+    let searchFocusOutlineOffset = '';
+    ast.walkRules((rule) => {
+      if (rule.selectors.includes('.demandFilterTools .search input::placeholder')) {
+        rule.walkDecls('color', (d) => {
+          placeholderColor = d.value.trim();
+        });
+        rule.walkDecls('opacity', (d) => {
+          placeholderOpacity = d.value.trim();
+        });
+      }
+      if (rule.selectors.includes('.demandFilterTools .search:has(input:focus-visible)')) {
+        rule.walkDecls('outline', (d) => {
+          searchFocusOutline = d.value.trim();
+        });
+        rule.walkDecls('outline-offset', (d) => {
+          searchFocusOutlineOffset = d.value.trim();
+        });
+      }
+    });
+    expect(placeholderColor).toBe('var(--sub)');
+    expect(placeholderOpacity).toBe('1');
+    expect(searchFocusOutline).toBe('2px solid var(--accent)');
+    expect(searchFocusOutlineOffset).toBe('-2px');
   });
 
   it('preserves filter/scroll on DemandWorkspace breadcrumb back, supports next-step/brief/promote, and separates read-only archived inspection from reopen', async () => {

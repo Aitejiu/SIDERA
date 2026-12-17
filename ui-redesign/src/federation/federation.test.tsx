@@ -44,6 +44,7 @@ vi.mock('../task-space/Sharing', () => ({
 }));
 
 import { Chat } from '../Chat';
+import { ContextHost } from '../ContextMenu';
 import {
   ConfirmHost,
   api,
@@ -6490,6 +6491,614 @@ describe('H2 R3 REGRESSION — updates submit scope, partial distribution receip
     expect(css).not.toMatch(/\.fedMachineChatRow\s*>\s*button/);
     expect(css).not.toMatch(/\.fedPinnedRow\s*>\s*button/);
     expect(css).toMatch(/\.fedChatRowButton:focus-visible/);
+  });
+});
+
+describe('J1 R2 REGRESSION — quick filter semantics, live active pins, zero-chat projects & CSS contrast', () => {
+  const ACTIVE_RUN_STATES = ['preparing', 'running', 'accepted', 'dispatching', 'waiting', 'waiting_approval'];
+
+  async function settle(rounds = 120) {
+    for (let i = 0; i < rounds; i += 1) {
+      await act(async () => {
+        await Promise.resolve();
+      });
+    }
+  }
+
+  function setupRealAppGlobals() {
+    const prevMatchMedia = window.matchMedia;
+    vi.stubGlobal(
+      'matchMedia',
+      vi.fn(() => ({
+        matches: false,
+        media: '',
+        onchange: null,
+        addListener: vi.fn(),
+        removeListener: vi.fn(),
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+        dispatchEvent: vi.fn()
+      }))
+    );
+    Element.prototype.scrollIntoView = vi.fn();
+    const eventSources: Array<EventTarget & { readonly url: string; readyState: number }> = [];
+    class MockEventSource extends EventTarget {
+      static readonly CONNECTING = 0;
+      static readonly OPEN = 1;
+      static readonly CLOSED = 2;
+      readonly url: string;
+      readyState = 1;
+      onopen: ((ev: Event) => void) | null = null;
+      onerror: ((ev: Event) => void) | null = null;
+      onmessage: ((ev: MessageEvent) => void) | null = null;
+      constructor(url: string) {
+        super();
+        this.url = url;
+        eventSources.push(this);
+      }
+      close() {
+        this.readyState = 2;
+      }
+    }
+    vi.stubGlobal('EventSource', MockEventSource);
+    return { eventSources, prevMatchMedia };
+  }
+
+  function buildFedStatus(selfLabel = '杭州 VPS', selfHost = 'hz-vps-01') {
+    const baseStatus = makeSampleStatus();
+    const selfStatus = {
+      ...baseStatus.self,
+      machineId: 'mch_0',
+      label: selfLabel,
+      hostname: selfHost,
+      isSelf: true,
+      online: true,
+      hasSnapshot: false,
+      endpoints: []
+    };
+    const remoteStatus = {
+      ...baseStatus.machines[1]!,
+      machineId: 'mch_1',
+      label: '研发工作站',
+      hostname: 'research-01.local',
+      platform: 'darwin',
+      isSelf: false,
+      online: true,
+      hasSnapshot: false,
+      snapshotUpdatedAt: null,
+      endpoints: []
+    };
+    const fedStatus: FederationStatus = { ...baseStatus, self: selfStatus, machines: [selfStatus, remoteStatus] };
+    return { fedStatus };
+  }
+
+  function installChatAppFetch(opts: {
+    fedStatus: FederationStatus;
+    panorama: FederationPanorama;
+    getChats: () => any[];
+    roles?: any[];
+    extra?: (path: string, method: string, rawUrl: string) => Response | undefined;
+  }) {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const rawUrl = String(input);
+      const parsed = new URL(rawUrl, 'http://localhost');
+      const path = parsed.pathname.replace(/^\/api/, '') || '/';
+      const method = init?.method ?? 'GET';
+      if (parsed.pathname === '/api/remote/status') {
+        return jsonResponse({
+          ok: true,
+          data: {
+            authenticated: true,
+            authMode: 'local_loopback',
+            remoteEnabled: false,
+            machineId: 'mch_0',
+            machineLabel: opts.fedStatus.self.label
+          }
+        });
+      }
+      if (parsed.pathname === '/api/federation/status') return jsonResponse({ ok: true, data: opts.fedStatus });
+      if (parsed.pathname === '/api/federation/panorama') return jsonResponse({ ok: true, data: opts.panorama });
+      const custom = opts.extra?.(path, method, rawUrl);
+      if (custom) return custom;
+      if (path === '/chats' && method === 'GET') return jsonResponse({ ok: true, data: opts.getChats() });
+      if (/^\/chats\/[^/]+\/workspace$/.test(path)) return jsonResponse({ ok: true, data: { git: null } });
+      if (/^\/chats\/[^/]+\/records$/.test(path)) {
+        return jsonResponse({ ok: true, data: { records: [], nextSequence: null, hasMore: false } });
+      }
+      if (/^\/chats\/[^/]+\/inputs$/.test(path)) {
+        return jsonResponse({ ok: true, data: { records: [], inputs: [], hasMore: false } });
+      }
+      if (path.startsWith('/roles')) {
+        return jsonResponse({
+          ok: true,
+          data: opts.roles ?? [
+            { roleId: 'role_dev', name: '全栈开发', archived: false, permissionMode: 'full-access', resources: [] }
+          ]
+        });
+      }
+      if (path.startsWith('/runtime-configs')) {
+        return jsonResponse({
+          ok: true,
+          data: [{ runtimeConfigId: 'rc1', runtimeId: 'rt1', model: { providerId: 'p', modelId: 'm1' } }]
+        });
+      }
+      if (path === '/runtimes') return jsonResponse({ ok: true, data: [], preferences: {} });
+      if (path === '/local-apps') return jsonResponse({ ok: true, data: { apps: [] } });
+      if (path === '/task-space/summaries') return jsonResponse({ ok: true, data: [] });
+      if (path.endsWith('/peer-bindings')) return jsonResponse({ ok: true, data: { bindings: {} } });
+      return jsonResponse({ ok: true, data: [] });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    return fetchMock;
+  }
+
+  function makeLiveChat(chatId: string, title: string, directory: string, extra: Record<string, any> = {}) {
+    return {
+      chatId,
+      title,
+      roleId: 'role_dev',
+      directory,
+      topic: 'SIDERA 项目',
+      subtopic: null,
+      status: 'active',
+      revision: 1,
+      updatedAt: '2026-12-16T06:00:00.000Z',
+      ...extra
+    };
+  }
+
+  it('J1-C1: real <App /> quick 待处理 filter keeps waiting/failed/queuePaused active chats (matching non-active panorama rendering after scope switch) and drops idle/archived', async () => {
+    const { eventSources } = setupRealAppGlobals();
+    const { fedStatus } = buildFedStatus();
+    const makePanoramaChat = (
+      chatId: string,
+      title: string,
+      needsAttention: boolean,
+      status = 'active'
+    ) => ({
+      chatId,
+      title,
+      roleId: 'role_dev',
+      directory: '/srv/proj',
+      topic: 'SIDERA 项目',
+      subtopic: null,
+      branch: null,
+      repoRoot: '/srv/proj',
+      isWorktree: false,
+      pinnedAt: null,
+      status,
+      runState: null,
+      isRunning: false,
+      needsAttention,
+      updatedAt: '2026-12-16T06:00:00.000Z'
+    });
+    const panorama = makePanorama(
+      [
+        makePanoramaMachine('mch_0', {
+          label: '杭州 VPS',
+          hostname: 'hz-vps-01',
+          isSelf: true,
+          online: true,
+          reachability: 'local',
+          projects: [
+            {
+              projectKey: '/srv/proj',
+              directory: '/srv/proj',
+              displayName: 'SIDERA',
+              activeDemandCount: 0,
+              needsMeCount: 3,
+              updatedAt: null
+            }
+          ],
+          chats: [
+            makePanoramaChat('chat_waiting', '等待处理对话', true),
+            makePanoramaChat('chat_failed', '失败处理对话', true),
+            makePanoramaChat('chat_paused', '暂停处理对话', true),
+            makePanoramaChat('chat_idle', '普通空闲对话', false),
+            makePanoramaChat('chat_arch', '归档处理对话', true, 'archived')
+          ]
+        }),
+        makePanoramaMachine('mch_1', { label: '研发工作站', hostname: 'research-01.local', online: true })
+      ],
+      { isFederated: true }
+    );
+    const chats = [
+      makeLiveChat('chat_waiting', '等待处理对话', '/srv/proj', {
+        currentExecutionState: 'waiting',
+        needsAttention: false,
+        queuePaused: false
+      }),
+      makeLiveChat('chat_failed', '失败处理对话', '/srv/proj', {
+        currentExecutionState: 'failed',
+        needsAttention: false,
+        queuePaused: false
+      }),
+      makeLiveChat('chat_paused', '暂停处理对话', '/srv/proj', { queuePaused: true }),
+      makeLiveChat('chat_idle', '普通空闲对话', '/srv/proj', { currentExecutionState: 'idle' }),
+      makeLiveChat('chat_arch', '归档处理对话', '/srv/proj', {
+        status: 'archived',
+        currentExecutionState: 'waiting'
+      })
+    ];
+    installChatAppFetch({ fedStatus, panorama, getChats: () => chats });
+    localStorage.clear();
+    sessionStorage.clear();
+    history.replaceState({}, '', '/chats');
+    render(<App />);
+    await settle();
+    expect(container.querySelector('.fedChatTree')).not.toBeNull();
+
+    // Turn on 仅看需处理 for active online machine mch_0.
+    click(container.querySelector('.fedRangeQuick'));
+    await settle();
+    let group0 = container.querySelector('.fedMachineGroup[data-machine-id="mch_0"]') as HTMLElement;
+    if (!group0.classList.contains('expanded')) click(group0.querySelector('.fedMachineGroupHead'));
+    group0 = container.querySelector('.fedMachineGroup[data-machine-id="mch_0"]') as HTMLElement;
+    const activeBodyText = group0.querySelector('.fedMachineGroupBody')?.textContent || '';
+    expect(activeBodyText).toContain('等待处理对话');
+    expect(activeBodyText).toContain('失败处理对话');
+    expect(activeBodyText).toContain('暂停处理对话');
+    expect(activeBodyText).not.toContain('普通空闲对话');
+    expect(activeBodyText).not.toContain('归档处理对话');
+
+    // Switch active scope to remote machine mch_1 via /chats/new TargetMachinePicker -> mch_0 is now non-active panorama tree.
+    click(container.querySelector('.side .launch .icon'));
+    await settle();
+    expect(location.pathname).toBe('/chats/new');
+    const picker = container.querySelector('.fedTargetPickerBtn') as HTMLButtonElement;
+    expect(picker).not.toBeNull();
+    click(picker);
+    const remoteOption = [...document.querySelectorAll<HTMLButtonElement>('.fedTargetPop .fedTargetOption')].find((b) =>
+      b.textContent?.includes('研发工作站')
+    );
+    expect(remoteOption).not.toBeUndefined();
+    click(remoteOption);
+    await settle();
+    // Return to sidebar tree: ensure mch_0 remote group is rendered/expanded.
+    let remoteGroup0 = container.querySelector('.fedMachineGroup[data-machine-id="mch_0"]') as HTMLElement;
+    expect(remoteGroup0).not.toBeNull();
+    if (!remoteGroup0.classList.contains('expanded')) click(remoteGroup0.querySelector('.fedMachineGroupHead'));
+    remoteGroup0 = container.querySelector('.fedMachineGroup[data-machine-id="mch_0"]') as HTMLElement;
+    const remoteText = remoteGroup0.querySelector('.fedMachineGroupBody')?.textContent || '';
+    expect(remoteText).toContain('等待处理对话');
+    expect(remoteText).toContain('失败处理对话');
+    expect(remoteText).toContain('暂停处理对话');
+    expect(remoteText).not.toContain('普通空闲对话');
+    expect(remoteText).not.toContain('归档处理对话');
+  });
+
+  it('J1-C2: real <App /> active machine pinned/unpinned app.chats updates stay exactly one entry in pinned+tree while stale serverPanorama lags, and same chatId on another machine is unaffected', async () => {
+    const { eventSources } = setupRealAppGlobals();
+    const { fedStatus } = buildFedStatus();
+    const PIN_TS = '2026-12-16T06:10:00.000Z';
+
+    const makePanChat = (chatId: string, title: string, directory: string, pinnedAt: string | null) => ({
+      chatId,
+      title,
+      roleId: 'role_dev',
+      directory,
+      topic: 'SIDERA 项目',
+      subtopic: null,
+      branch: null,
+      repoRoot: directory,
+      isWorktree: false,
+      pinnedAt,
+      status: 'active',
+      runState: null,
+      isRunning: false,
+      needsAttention: false,
+      updatedAt: '2026-12-16T06:00:00.000Z'
+    });
+    const buildPanorama = (m0PinnedAt: string | null) =>
+      makePanorama(
+        [
+          makePanoramaMachine('mch_0', {
+            label: '杭州 VPS',
+            hostname: 'hz-vps-01',
+            isSelf: true,
+            online: true,
+            reachability: 'local',
+            projects: [
+              {
+                projectKey: '/srv/proj',
+                directory: '/srv/proj',
+                displayName: 'SIDERA',
+                activeDemandCount: 0,
+                needsMeCount: 0,
+                updatedAt: null
+              }
+            ],
+            chats: [makePanChat('chat_shared', '本机共享对话', '/srv/proj', m0PinnedAt)]
+          }),
+          makePanoramaMachine('mch_1', {
+            label: '研发工作站',
+            hostname: 'research-01.local',
+            online: true,
+            chats: [makePanChat('chat_shared', '异机共享对话', '/srv/remote', '2026-12-16T05:00:00.000Z')]
+          })
+        ],
+        { isFederated: true }
+      );
+
+    const mount = async (panorama: FederationPanorama, initialChats: any[]) => {
+      const chatsRef = { current: initialChats };
+      installChatAppFetch({ fedStatus, panorama, getChats: () => chatsRef.current });
+      localStorage.clear();
+      sessionStorage.clear();
+      history.replaceState({}, '', '/chats');
+      render(<App />);
+      await settle();
+      let g0 = container.querySelector('.fedMachineGroup[data-machine-id="mch_0"]') as HTMLElement;
+      expect(g0).not.toBeNull();
+      if (!g0.classList.contains('expanded')) click(g0.querySelector('.fedMachineGroupHead'));
+      return {
+        chatsRef,
+        getGroup0: () => container.querySelector('.fedMachineGroup[data-machine-id="mch_0"]') as HTMLElement
+      };
+    };
+    const refreshChatsViaEvent = async () => {
+      const es = [...eventSources].reverse().find((s) => s.url === '/api/ui-events' && s.readyState === 1);
+      expect(es).not.toBeUndefined();
+      await act(async () => {
+        es!.dispatchEvent(new MessageEvent('chats.changed', { data: JSON.stringify({ type: 'chats.changed' }) }));
+      });
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 220));
+      });
+      await settle(30);
+    };
+    const entryCounts = (getGroup0: () => HTMLElement, text: string) => {
+      const pinned = [...container.querySelectorAll('.fedPinnedRow')].filter((r) => r.textContent?.includes(text)).length;
+      const tree = [...getGroup0().querySelectorAll('.thread')].filter((r) => r.textContent?.includes(text)).length;
+      return { pinned, tree, total: pinned + tree };
+    };
+
+    // Direction 1: local app.chats pin (null -> non-null) while serverPanorama mch_0 still reports unpinned.
+    const pinRun = await mount(buildPanorama(null), [
+      makeLiveChat('chat_shared', '本机共享对话', '/srv/proj', { pinnedAt: null })
+    ]);
+    expect(entryCounts(pinRun.getGroup0, '本机共享对话')).toEqual({ pinned: 0, tree: 1, total: 1 });
+    expect(container.querySelector('.fedPinnedBlock')?.textContent).toContain('异机共享对话');
+    pinRun.chatsRef.current = [
+      makeLiveChat('chat_shared', '本机共享对话', '/srv/proj', { pinnedAt: PIN_TS })
+    ];
+    await refreshChatsViaEvent();
+    expect(entryCounts(pinRun.getGroup0, '本机共享对话')).toEqual({ pinned: 1, tree: 0, total: 1 });
+    const pinnedBlockAfterPin = container.querySelector('.fedPinnedBlock')?.textContent || '';
+    expect(pinnedBlockAfterPin).toContain('本机共享对话');
+    expect(pinnedBlockAfterPin).toContain('异机共享对话');
+    expect(
+      [...container.querySelectorAll('.fedPinnedRow')].filter((r) => r.textContent?.includes('异机共享对话'))
+    ).toHaveLength(1);
+
+    render(null);
+    await settle(10);
+
+    // Direction 2: local app.chats unpin (non-null -> null) while stale serverPanorama still reports pinned.
+    const unpinRun = await mount(buildPanorama(PIN_TS), [
+      makeLiveChat('chat_shared', '本机共享对话', '/srv/proj', { pinnedAt: PIN_TS })
+    ]);
+    expect(entryCounts(unpinRun.getGroup0, '本机共享对话')).toEqual({ pinned: 1, tree: 0, total: 1 });
+    expect(container.querySelector('.fedPinnedBlock')?.textContent).toContain('异机共享对话');
+    unpinRun.chatsRef.current = [
+      makeLiveChat('chat_shared', '本机共享对话', '/srv/proj', { pinnedAt: null })
+    ];
+    await refreshChatsViaEvent();
+    expect(entryCounts(unpinRun.getGroup0, '本机共享对话')).toEqual({ pinned: 0, tree: 1, total: 1 });
+    expect(container.querySelector('.fedPinnedBlock')?.textContent).not.toContain('本机共享对话');
+    expect(container.querySelector('.fedPinnedBlock')?.textContent).toContain('异机共享对话');
+    expect(
+      [...container.querySelectorAll('.fedPinnedRow')].filter((r) => r.textContent?.includes('异机共享对话'))
+    ).toHaveLength(1);
+  });
+
+  it('J1-C3 / J1-QA1: zero-chat projects hide placeholder count, omit rename menus, survive quick 待处理 filter without contradiction, and active empty states show honest copy', async () => {
+    Element.prototype.scrollIntoView = vi.fn();
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        if (String(url).includes('task-space/summaries')) return jsonResponse({ ok: true, data: [] });
+        if (String(url).includes('peer-bindings')) return jsonResponse({ ok: true, data: { bindings: {} } });
+        return jsonResponse({ ok: true, data: [] });
+      })
+    );
+    const mkProject = (projectKey: string, displayName: string) => ({
+      projectKey,
+      directory: projectKey,
+      displayName,
+      activeDemandCount: 0,
+      needsMeCount: 1,
+      updatedAt: null
+    });
+    const stalePanoramaChat = {
+      chatId: 'stale_residual',
+      title: '残留旧对话',
+      roleId: 'role_dev',
+      directory: '/srv/old',
+      topic: '旧项目',
+      subtopic: null,
+      branch: null,
+      repoRoot: '/srv/old',
+      isWorktree: false,
+      pinnedAt: null,
+      status: 'active',
+      runState: null,
+      isRunning: false,
+      needsAttention: true,
+      updatedAt: '2026-12-16T05:00:00.000Z'
+    };
+    function Harness(opts: {
+      quickActive?: boolean;
+      projects0?: any[];
+      projects1?: any[];
+      chats0?: any[];
+      chats1?: any[];
+    }) {
+      const fed = useMockFederation(
+        makePanorama(
+          [
+            makePanoramaMachine('mch_0', {
+              label: '本机节点',
+              hostname: 'local.local',
+              isSelf: true,
+              online: true,
+              reachability: 'local',
+              projects: opts.projects0 ?? [],
+              chats: opts.chats0 ?? []
+            }),
+            makePanoramaMachine('mch_1', {
+              label: '远端节点',
+              hostname: 'remote.local',
+              online: true,
+              projects: opts.projects1 ?? [],
+              chats: opts.chats1 ?? []
+            })
+          ],
+          { isFederated: true }
+        ),
+        {
+          activeScopeMachineId: 'mch_0',
+          rangeFilters: {
+            chats: { selectedMachineIds: null, quickActive: Boolean(opts.quickActive) },
+            roles: { selectedMachineIds: null, quickActive: false },
+            skills: { selectedMachineIds: null, quickActive: false }
+          },
+          onSelectMachine: vi.fn(),
+          onOpenScopedTarget: vi.fn()
+        }
+      );
+      return (
+        <ctx.Provider
+          value={makeBaseApp(fed, {
+            section: 'chats',
+            sidebar: true,
+            mobile: false,
+            chats: [],
+            current: undefined,
+            roles: [],
+            res: [],
+            configs: [],
+            rt: [],
+            seed: {},
+            visit: {},
+            view: 0,
+            setView: vi.fn(),
+            side: vi.fn(),
+            fresh: vi.fn(),
+            pulse: 0,
+            chatPulse: 0,
+            unread: [],
+            work: {},
+            command: vi.fn(),
+            refresh: vi.fn(async () => undefined),
+            refreshChats: vi.fn(async () => undefined),
+            invalidate: vi.fn(),
+            pop: vi.fn()
+          })}
+        >
+          <Chat />
+          <ContextHost />
+        </ctx.Provider>
+      );
+    }
+    const ensureGroup = (id: string) => {
+      let group = container.querySelector(`.fedMachineGroup[data-machine-id="${id}"]`) as HTMLElement;
+      expect(group).not.toBeNull();
+      if (!group.classList.contains('expanded')) click(group.querySelector('.fedMachineGroupHead'));
+      group = container.querySelector(`.fedMachineGroup[data-machine-id="${id}"]`) as HTMLElement;
+      return group;
+    };
+
+    // Normal view: zero-chat projects render on active + remote machines without placeholder count "1" or rename/restore menu entries.
+    localStorage.clear();
+    render(
+      <Harness
+        key="zero-normal"
+        projects0={[mkProject('/srv/empty', '待处理空项目')]}
+        projects1={[mkProject('/srv/remote-empty', '远端正处理项目')]}
+      />
+    );
+    await flushMicrotasks();
+    const activeGroup = ensureGroup('mch_0');
+    const activeMain = activeGroup.querySelector('.branchGroup.main') as HTMLElement;
+    expect(activeMain).not.toBeNull();
+    const activeHead = activeMain.querySelector('.groupHead') as HTMLElement;
+    expect(activeHead.textContent).toContain('待处理空项目');
+    expect(activeMain.querySelector('.groupHead button small')).toBeNull();
+    expect(activeMain.querySelector('.projectNav')?.textContent).toContain('任务空间');
+    const remoteGroup = ensureGroup('mch_1');
+    const remoteProject = remoteGroup.querySelector('.fedMachineProject') as HTMLElement;
+    expect(remoteProject).not.toBeNull();
+    expect(remoteProject.querySelector('.fedProjectNameBtn')?.textContent).toContain('远端正处理项目');
+    expect(remoteProject.querySelectorAll('.fedMachineProjectRow small')).toHaveLength(0);
+
+    // Right-click active zero-chat project header: new/open space remain, rename/restore-default are absent.
+    act(() => {
+      activeHead.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+    });
+    const activeMenu = document.body.querySelector('[role="menu"]') as HTMLElement;
+    expect(activeMenu).not.toBeNull();
+    expect(activeMenu.textContent).toContain('在此新建对话');
+    expect(activeMenu.textContent).toContain('打开项目任务空间');
+    expect(activeMenu.textContent).not.toContain('重命名主话题');
+    expect(activeMenu.textContent).not.toContain('重命名子话题');
+    expect(activeMenu.textContent).not.toContain('恢复默认名称');
+    act(() => {
+      document.body.dispatchEvent(new Event('pointerdown', { bubbles: true }));
+    });
+    expect(document.body.querySelector('[role="menu"]')).toBeNull();
+    // Right-click remote project title also exposes no rename/restore menu.
+    act(() => {
+      remoteProject
+        .querySelector('.fedMachineProjectRow')!
+        .dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+    });
+    expect(document.body.querySelector('[role="menu"]')).toBeNull();
+
+    // Quick 待处理 filter keeps zero-chat needsMeCount>0 projects on both active and remote machines with no contradictory empty copy.
+    localStorage.clear();
+    render(
+      <Harness
+        key="zero-quick"
+        quickActive
+        projects0={[mkProject('/srv/empty', '待处理空项目')]}
+        projects1={[mkProject('/srv/remote-empty', '远端正处理项目')]}
+      />
+    );
+    await flushMicrotasks();
+    const quickActiveGroup = ensureGroup('mch_0');
+    const quickActiveMain = quickActiveGroup.querySelector('.branchGroup.main') as HTMLElement;
+    expect(quickActiveMain).not.toBeNull();
+    expect(quickActiveMain.textContent).toContain('待处理空项目');
+    expect(quickActiveGroup.textContent).not.toContain('该机器当前没有待处理项');
+    const quickRemoteGroup = ensureGroup('mch_1');
+    expect(quickRemoteGroup.querySelector('.fedMachineProject')?.textContent).toContain('远端正处理项目');
+    expect(quickRemoteGroup.textContent).not.toContain('该机器当前没有待处理项');
+
+    // Active machine with no matching chats/projects still shows honest empty state even when stale panorama retains chats.
+    localStorage.clear();
+    render(<Harness key="active-empty-quick" quickActive chats0={[stalePanoramaChat]} />);
+    await flushMicrotasks();
+    const emptyActiveGroup = ensureGroup('mch_0');
+    const emptyBody = emptyActiveGroup.querySelector('.fedMachineGroupBody') as HTMLElement;
+    expect(emptyBody).not.toBeNull();
+    expect(emptyBody.textContent).not.toContain('残留旧对话');
+    expect(emptyBody.querySelector('.fedGroupEmpty')?.textContent).toBe('暂无对话');
+    expect(emptyBody.textContent).toContain('该机器当前没有待处理项');
+
+    localStorage.clear();
+    render(<Harness key="active-empty-normal" chats0={[stalePanoramaChat]} />);
+    await flushMicrotasks();
+    const emptyActiveNormal = ensureGroup('mch_0');
+    expect(emptyActiveNormal.querySelector('.fedGroupEmpty')?.textContent).toBe('暂无对话');
+    expect(emptyActiveNormal.textContent).not.toContain('残留旧对话');
+  });
+
+  it('R2 CSS: .fedMachineChatRow small.fedChatTime uses higher-specificity muted ink with opacity 1', () => {
+    const css = readFileSync(join(FED_ROOT, 'federation.css'), 'utf8');
+    expect(css).toMatch(
+      /\.fedMachineChatRow\s+small\.fedChatTime\s*\{[^}]*color:\s*var\(--fed-muted-ink\);[^}]*opacity:\s*1;/
+    );
   });
 });
 

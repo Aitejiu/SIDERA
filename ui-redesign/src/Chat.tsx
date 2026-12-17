@@ -558,7 +558,7 @@ function Group({rows,name,add,level,icon,children,branchRows,foldKey,fold,onTogg
  const singleBranch=branches.length===1?branches[0]:''
  const scope=level==='main'?'topic':'subtopic'
  const custom=level!=='fixed'&&rows.some(x=>x[scope])
- const editable=!emptyProject&&rows.some(x=>Boolean(x.chatId))
+ const canRename=level!=='fixed'&&!emptyProject&&rows.some(x=>Boolean(x?.chatId))
  async function update(v){
    const from=rows[0][scope]??null
    await api('chats/topics/rename',{scope,includeArchived:rows[0].status==='archived',projectDirectory:topics(app,rows[0]).path||null,chatIds:rows.map(x=>x.chatId),fromValue:rows.every(c=>(c[scope]??null)===from)?from:undefined,toValue:v||null})
@@ -572,8 +572,8 @@ function Group({rows,name,add,level,icon,children,branchRows,foldKey,fold,onTogg
  const hasArchivedOnBranch=canMove&&!archived&&(app.chats||[]).some(x=>x.status==='archived'&&topics(app,x).branch===singleBranch&&topics(app,x).path===project)
  const restore=()=>app.pop(<RestoreBranch branch={singleBranch} project={project} subtopic={customSub} rows={branchRows}/>)
  const menu=contextMenu([
-  level!=='fixed'&&editable&&[Pencil,level==='main'?'重命名主话题':'重命名子话题',()=>E(true)],
-  editable&&custom&&[RotateCcw,'恢复默认名称',()=>update('')],
+  canRename&&[Pencil,level==='main'?'重命名主话题':'重命名子话题',()=>E(true)],
+  canRename&&custom&&[RotateCcw,'恢复默认名称',()=>update('')],
   add&&!archived&&[Plus,'在此新建对话',add],
   level==='main'&&!archived&&onFoldInactive&&[ChevronsDownUp,'折叠全部非活跃分支',onFoldInactive],
   level!=='fixed'&&project&&[Columns3,'打开项目任务空间',()=>{app.openProject(project);app.mob(false)}],
@@ -585,7 +585,7 @@ function Group({rows,name,add,level,icon,children,branchRows,foldKey,fold,onTogg
  ])
  return <section className={'branchGroup '+level}><div className="groupHead line" {...(!edit&&menu)}>
  {edit?<Edit value={name} cancel={()=>E(false)} save={update}/>:<>
- <button type="button" className="grow" aria-expanded={!fold} onClick={()=>onToggleFold(foldKey)}>{fold?<ChevronRight/>:<ChevronDown/>}{icon}<span className="branchLabel grow"><span className="cut" title={name}>{name}</span>{branch&&branch!==name&&<code title={branch} className="cut actual">{branch}</code>}</span>{level!=='sub'&&<small>{rows.length}</small>}</button>
+ <button type="button" className="grow" aria-expanded={!fold} onClick={()=>onToggleFold(foldKey)}>{fold?<ChevronRight/>:<ChevronDown/>}{icon}<span className="branchLabel grow"><span className="cut" title={name}>{name}</span>{branch&&branch!==name&&<code title={branch} className="cut actual">{branch}</code>}</span>{!emptyProject&&level!=='sub'&&<small>{rows.length}</small>}</button>
  {archived&&canMove?<Icon i={ArchiveRestore} label="捞回分支与智能体" doIt={restore}/>:!archived&&add&&<Icon i={Plus} label={'在 '+name+' 新建'} doIt={add}/>}</>}
  </div>
  {!fold&&children}</section>
@@ -640,11 +640,13 @@ function Side(){
   return <>{rows(xs.filter(c=>!reviewIds.has(c.chatId)))}<ReviewCollapse rows={settledReviews} render={rows}/></>
  }
  const quickChatFilter=Boolean(fed?.rangeFilters?.chats?.quickActive)
+ const unreadList=Array.isArray(app.unread)?app.unread:[]
+ const chatNeedsAction=(c:any)=>c?.status!=='archived'&&Boolean(c?.queuePaused||c?.needsAttention||c?.unread||unreadList.includes(c?.chatId)||c?.currentExecutionState==='waiting'||c?.currentExecutionState==='failed')
  const baseAll=chats.filter(c=>(c.status==='archived')===arch)
  const all=outOfRange
   ?[]
   :federated&&quickChatFilter
-   ?baseAll.filter(c=>Boolean(c.queuePaused||c.needsAttention||c.unread))
+   ?baseAll.filter(chatNeedsAction)
    :baseAll
  const pins=arch?[]:all.filter(c=>c.pinnedAt),rest=all.filter(c=>!c.pinnedAt)
  const group=(cs,fn,render)=>[...new Set<string>(cs.map(fn))].map(k=>render(k,cs.filter(c=>fn(c)===k)))
@@ -662,9 +664,8 @@ function Side(){
     return {subKey,xs,sub,branch,subFoldKey}
    })
    const inactiveSubKeys=arch?[]:subEntries.filter(e=>e.sub&&e.branch&&e.branch!=='main'&&!e.xs.some(c=>isChatRunning(app,c))).map(e=>e.subFoldKey)
-   const hasRealChat=cs.some(c=>Boolean(c.chatId))
    return (
-   <Group key={key} rows={cs} level="main" name={name} foldKey={mainFoldKey} fold={Boolean(folded[mainFoldKey])} onToggleFold={toggleFold} onFoldInactive={inactiveSubKeys.length?()=>foldMany(inactiveSubKeys):undefined} icon={cs[0].directory?<Folder/>:<MessagesSquare/>} add={()=>fresh(undefined,cs[0].directory,{tag:{main:cs[0].topic}})} emptyProject={!hasRealChat}>
+   <Group key={key} rows={cs} level="main" name={name} foldKey={mainFoldKey} fold={Boolean(folded[mainFoldKey])} onToggleFold={toggleFold} onFoldInactive={inactiveSubKeys.length?()=>foldMany(inactiveSubKeys):undefined} icon={cs[0].directory?<Folder/>:<MessagesSquare/>} add={()=>fresh(undefined,cs[0].directory,{tag:{main:cs[0].topic}})}>
    {path&&!arch&&<ProjectNav path={path}/>}
    {subEntries.map(({subKey,xs,sub,branch,subFoldKey})=>{
     if(!sub)return rows(xs)
@@ -683,9 +684,8 @@ function Side(){
     const mainFoldKey='main:'+JSON.stringify([projectPath,p.displayName])
     return <Group key={'extra:'+p.projectKey} rows={[{directory:projectPath,topic:p.displayName,status:'active'}]} level="main" name={p.displayName} foldKey={mainFoldKey} fold={Boolean(folded[mainFoldKey])} onToggleFold={toggleFold} icon={<Folder/>} add={()=>fresh(undefined,projectPath,{tag:{main:p.displayName}})} emptyProject><ProjectNav path={p.projectKey}/></Group>
    }):[]
-  const hasEntries=entries.some(entry=>Boolean(entry))
-  if(!hasEntries&&!extraEntries.length)return null
-  return <>{entries}{extraEntries}</>
+  const rendered=[...entries,...extraEntries].filter(Boolean)
+  return rendered.length>0?<>{rendered}</>:null
  }
  const viewOptions=federated
   ?[{key:2,text:'按机器',I:Server},{key:0,text:'按工作区',I:Folders},{key:1,text:'最近活跃的 Agent',I:Clock3}]

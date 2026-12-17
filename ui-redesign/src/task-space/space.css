@@ -100,6 +100,8 @@ main.space{flex:1;gap:0;background:var(--paper)}
 .demandFilterTools{display:flex;flex-direction:row;flex-wrap:nowrap;flex:0 1 auto;margin-left:auto;gap:8px;align-items:center;min-width:0;max-width:100%}
 .demandFilterTools .search{width:200px;flex:1 1 140px;max-width:220px;min-width:104px;height:32px}
 .demandFilterTools .search input:not([type=checkbox]){width:0;flex:1 1 auto;min-width:0}
+.demandFilterTools .search input::placeholder{color:var(--sub);opacity:1}
+.demandFilterTools .search:has(input:focus-visible){outline:2px solid var(--accent);outline-offset:-2px}
 .demandFilterTools .anchor:has(.pick){width:auto;flex:0 1 auto;min-width:0}
 .branchFilterBtn{width:auto;max-width:168px;min-height:32px;padding:4px 9px;font-size:12px;gap:5px;color:var(--ink);white-space:nowrap}
 .branchFilterBtn svg{width:13px;height:13px;color:var(--sub);flex:none}
@@ -478,11 +480,6 @@ main.space{flex:1;gap:0;background:var(--paper)}
  .spaceHead .isolationLiftBtn{white-space:normal}
  .spaceHead .managerJump{padding-inline:9px;gap:4px}
  .spaceHead .headActionBtn,.spaceHead .headPrimaryBtn{flex:1 1 auto;justify-content:center}
- .demandFilterTools{width:100%;gap:6px}
- .demandFilterTools .search{flex:1 1 96px;min-width:88px;max-width:none;width:auto;height:40px}
- .branchFilterBtn{max-width:112px;min-height:40px;padding:4px 7px}
- .demandFilterTools .seg button,.homeTabsBar .tabs button{min-height:40px}
- .demandFilterTools .seg button{padding:4px 8px}
  .focusBand{padding:12px}
  .focusTask>.line:first-child small{flex:none}
  .focusTitleBtn,.focusTask>.line:first-child>b.grow{flex:1 1 100%;white-space:normal}

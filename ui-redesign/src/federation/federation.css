@@ -1349,6 +1349,11 @@
   white-space: nowrap;
 }
 
+.fedMachineChatRow small.fedChatTime {
+  color: var(--fed-muted-ink);
+  opacity: 1;
+}
+
 .fedSubGroup {
   min-width: 0;
 }
