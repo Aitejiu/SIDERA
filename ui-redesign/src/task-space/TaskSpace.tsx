@@ -1475,8 +1475,7 @@ export function TaskSpace({project}:{project:string}){
          <>待整理备忘<small className="tabCount">{counts.inbox}</small></>,
          <>已完结历史<small className="tabCount">{counts.archived}</small></>
         ]}/>
-        <span className="grow"/>
-        <div className="line wrap demandFilterTools">
+        <div className="line demandFilterTools">
          <SearchBox q={searchQuery} set={setSearchQuery} hint="筛选需求或分支"/>
          {allBranches.length>0&&<Pick label="按分支筛选" width={240} options={[{id:'',label:'全部分支'},...allBranches.map(b=>({id:b,label:b}))]} value={branchFilter} on={setBranchFilter} button={<button type="button" className="pick branchFilterBtn" aria-label="按分支筛选"><GitBranch/><span className="cut">{branchFilter||'全部分支'}</span><ChevronDown/></button>}/>}
          <Tabs value={activeView} on={setViewMode} items={[<><List/>列表</>,<><Columns3/>看板</>]}/>

@@ -2273,12 +2273,12 @@ describe('H2 UNIFIED-MULTI-MACHINE-WORKBENCH-UI-V2', () => {
     click(container.querySelector('.fedMachineGroup[data-machine-id="mch_10"] .fedMachineChatRow button'));
     expect(openSpy).toHaveBeenLastCalledWith('mch_10', 'chats/chat_hidden_need', undefined);
 
-    // Expand project machine, click 需求空间 and project + (inherits machine).
+    // Expand project machine, click 任务空间 nav row and project + (inherits machine).
     click(container.querySelector('.fedMachineGroup[data-machine-id="mch_2"] .fedMachineGroupHead'));
     const m2 = container.querySelector('.fedMachineGroup[data-machine-id="mch_2"]') as HTMLElement;
-    const spaceBtn = [...m2.querySelectorAll('button')].find((b) =>
-      b.textContent?.includes('需求空间')
-    ) as HTMLButtonElement;
+    const spaceBtn = m2.querySelector('.fedProjectNav') as HTMLButtonElement;
+    expect(spaceBtn).not.toBeNull();
+    expect(spaceBtn.textContent).toContain('任务空间');
     click(spaceBtn);
     expect(openSpy).toHaveBeenLastCalledWith('mch_2', 'chats', { projectKey: '/srv/c' });
     click(m2.querySelector('button[aria-label="在 render 新建对话"]'));
@@ -2308,6 +2308,187 @@ describe('H2 UNIFIED-MULTI-MACHINE-WORKBENCH-UI-V2', () => {
     expect(container.querySelectorAll('.fedMachineGroup.expanded').length).toBeLessThanOrEqual(1);
     expect(container.querySelectorAll('.fedMachineGroup.expanded').length).toBeGreaterThan(0);
     expect(container.querySelector('.fedOtherMachinesBtn')?.textContent).toContain('其余 7 台');
+  });
+
+  it('H2-CHAT-01b: project headers fold independently, 任务空间 nav sits in .fedProjectBody below the row, summaries/fallback badges, localStorage fold, preview budget and archived filtering', async () => {
+    const mkChat = (chatId: string, title: string, directory: string, extra: Record<string, any> = {}) => ({
+      chatId,
+      title,
+      roleId: null,
+      directory,
+      topic: null,
+      subtopic: null,
+      branch: null,
+      repoRoot: directory,
+      isWorktree: false,
+      pinnedAt: null,
+      status: extra.status ?? 'active',
+      runState: null,
+      isRunning: false,
+      needsAttention: false,
+      updatedAt: extra.updatedAt ?? '2026-12-16T05:00:00.000Z'
+    });
+    const machines = [
+      makePanoramaMachine('mch_0', {
+        label: '本机',
+        isSelf: true,
+        online: true,
+        reachability: 'local',
+        projects: [
+          { projectKey: '/srv/alpha', directory: '/srv/alpha', displayName: 'alpha', activeDemandCount: 1, needsMeCount: 2, updatedAt: null },
+          { projectKey: '/srv/beta', directory: '/srv/beta', displayName: 'beta', activeDemandCount: 4, needsMeCount: 1, updatedAt: null }
+        ],
+        chats: [
+          mkChat('a1', 'A 一', '/srv/alpha'),
+          mkChat('a2', 'A 二', '/srv/alpha'),
+          mkChat('a_arch', 'A 归档', '/srv/alpha', { status: 'archived' }),
+          mkChat('b1', 'B 一', '/srv/beta'),
+          mkChat('b2', 'B 二', '/srv/beta'),
+          mkChat('b3', 'B 三', '/srv/beta')
+        ]
+      }),
+      makePanoramaMachine('mch_1', {
+        label: '远端',
+        online: true,
+        projects: [
+          { projectKey: '/srv/gamma', directory: '/srv/gamma', displayName: 'gamma', activeDemandCount: 3, needsMeCount: 1, updatedAt: null }
+        ],
+        chats: [mkChat('g1', 'G 一', '/srv/gamma')]
+      })
+    ];
+    const panorama = makePanorama(machines);
+    const openSpy = vi.fn();
+    const mobSpy = vi.fn();
+
+    function ProjectHarness({ pano, archived = false }: { pano: FederationPanorama; archived?: boolean }) {
+      const fed = useMockFederation(pano, {
+        activeScopeMachineId: 'mch_0',
+        onOpenScopedTarget: openSpy,
+        onNavigate: vi.fn()
+      });
+      const appValue = makeBaseApp(fed, {
+        section: 'chats',
+        mobile: false,
+        project: '/srv/alpha',
+        summaries: [
+          { projectKey: '/srv/alpha', needsMe: 7, inProgress: 2, total: 9 },
+          { projectKey: '/srv/gamma', needsMe: 99, inProgress: 88, total: 77 }
+        ],
+        chats: [],
+        roles: [],
+        res: [],
+        configs: [],
+        rt: [],
+        seed: {},
+        work: {},
+        unread: [],
+        pulse: 0,
+        refresh: vi.fn(),
+        fresh: vi.fn(),
+        pop: vi.fn(),
+        close: vi.fn(),
+        go: vi.fn(),
+        mob: mobSpy
+      });
+      return (
+        <ctx.Provider value={appValue}>
+          <MachineChatGroups archived={archived} />
+        </ctx.Provider>
+      );
+    }
+
+    localStorage.clear();
+    render(<ProjectHarness pano={panorama} />);
+    await flushMicrotasks();
+
+    const group0 = container.querySelector('.fedMachineGroup[data-machine-id="mch_0"]') as HTMLElement;
+    expect(group0).not.toBeNull();
+    const projectEls = [...group0.querySelectorAll('.fedMachineProject')] as HTMLElement[];
+    expect(projectEls).toHaveLength(2);
+    const alphaRow = projectEls[0]!.querySelector('.fedMachineProjectRow') as HTMLElement;
+    const betaRow = projectEls[1]!.querySelector('.fedMachineProjectRow') as HTMLElement;
+
+    // Project title row: fold toggle + add button only, no inline 需求空间/任务空间 text button.
+    expect([...alphaRow.querySelectorAll('button')].map((b) => b.className)).toEqual([
+      'fedProjectNameBtn grow',
+      'fedProjectAddBtn'
+    ]);
+    expect(alphaRow.textContent).not.toContain('需求空间');
+    expect(alphaRow.textContent).not.toContain('任务空间');
+    expect(alphaRow.querySelector('.fedProjectCount')?.textContent).toBe('2');
+    expect(alphaRow.querySelector('.fedProjectNeed')).toBeNull();
+    const alphaNameBtn = () => projectEls[0]!.querySelector('.fedProjectNameBtn') as HTMLButtonElement;
+    expect(alphaNameBtn().getAttribute('aria-expanded')).toBe('true');
+    expect(alphaNameBtn().querySelector('svg')).not.toBeNull();
+    expect(alphaNameBtn().textContent).toContain('alpha');
+
+    // Independent full-width 任务空间 row below the title row (sibling body, not child of row).
+    const alphaBody = projectEls[0]!.querySelector('.fedProjectBody') as HTMLElement;
+    expect(alphaBody).not.toBeNull();
+    expect(alphaBody.contains(alphaRow)).toBe(false);
+    const alphaNav = alphaBody.querySelector(':scope > .projectNav.fedProjectNav') as HTMLButtonElement;
+    expect(alphaNav).not.toBeNull();
+    expect(alphaRow.contains(alphaNav)).toBe(false);
+    expect(Boolean(alphaRow.compareDocumentPosition(alphaNav) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
+    expect(alphaNav.getAttribute('aria-pressed')).toBe('true');
+    expect(alphaNav.getAttribute('aria-label')).toBe('打开 alpha 任务空间');
+    expect(alphaNav.textContent).toContain('任务空间');
+    expect(alphaNav.querySelector('small.attn')?.textContent).toBe('7 待处理');
+    expect(alphaNav.querySelector('small[title="推进中"]')?.textContent).toContain('2');
+    expect(alphaNav.querySelector('small[title="总任务"]')?.textContent).toBe('9');
+    click(alphaNav);
+    expect(openSpy).toHaveBeenLastCalledWith('mch_0', 'chats', { projectKey: '/srv/alpha' });
+    expect(mobSpy).toHaveBeenCalledWith(false);
+
+    // Non-summary project falls back to PanoramaProject counts (no inProgress).
+    const betaNav = betaRow.parentElement!.querySelector('.fedProjectNav') as HTMLButtonElement;
+    expect(betaNav.getAttribute('aria-pressed')).toBe('false');
+    expect(betaNav.querySelector('small.attn')?.textContent).toBe('1 待处理');
+    expect(betaNav.querySelector('small[title="推进中"]')).toBeNull();
+    expect(betaNav.querySelector('small[title="总任务"]')?.textContent).toBe('4');
+
+    // Non-active machine never consumes app.summaries; falls back to project counts.
+    const group1 = container.querySelector('.fedMachineGroup[data-machine-id="mch_1"]') as HTMLElement;
+    if (!group1.classList.contains('expanded')) click(group1.querySelector('.fedMachineGroupHead'));
+    const gammaNav = group1.querySelector('.fedProjectNav') as HTMLButtonElement;
+    expect(gammaNav.getAttribute('aria-pressed')).toBe('false');
+    expect(gammaNav.querySelector('small.attn')?.textContent).toBe('1 待处理');
+    expect(gammaNav.querySelector('small[title="推进中"]')).toBeNull();
+    expect(gammaNav.querySelector('small[title="总任务"]')?.textContent).toBe('3');
+
+    // Desktop previewLimit=4 across alpha(2)+beta(3): one hidden chat triggers expand-all (5).
+    expect(group0.querySelector('.fedExpandMachineAll')?.textContent).toContain('展开此机全部 (5)');
+
+    // Fold alpha: body hidden, !2 need badge surfaces, state persists, budget is freed and no phantom hidden count.
+    click(alphaNameBtn());
+    expect(alphaNameBtn().getAttribute('aria-expanded')).toBe('false');
+    expect(projectEls[0]!.querySelector('.fedProjectBody')).toBeNull();
+    expect(projectEls[0]!.querySelector('.fedProjectNeed')?.textContent).toBe('!2');
+    expect(JSON.parse(localStorage.getItem('astra:fed-folded-projects:mch_0') || '{}')).toMatchObject({
+      'mch_0:/srv/alpha': true
+    });
+    expect(group0.querySelector('.fedExpandMachineAll')).toBeNull();
+    expect(group0.querySelectorAll('.fedMachineChatRow')).toHaveLength(3);
+    expect(group0.querySelector('.fedGroupCountHint')).toBeNull();
+
+    // Unfold restores body and budget consumption; storage clears the folded flag.
+    click(alphaNameBtn());
+    expect(alphaNameBtn().getAttribute('aria-expanded')).toBe('true');
+    expect(projectEls[0]!.querySelector('.fedProjectBody')).not.toBeNull();
+    expect(projectEls[0]!.querySelector('.fedProjectNeed')).toBeNull();
+    expect(JSON.parse(localStorage.getItem('astra:fed-folded-projects:mch_0') || '{}')['mch_0:/srv/alpha']).toBeUndefined();
+    expect(group0.querySelector('.fedExpandMachineAll')?.textContent).toContain('展开此机全部 (5)');
+
+    // Archived view drops empty project shells, hides add buttons and the 任务空间 nav.
+    render(<ProjectHarness pano={panorama} archived />);
+    await flushMicrotasks();
+    const archivedGroup0 = container.querySelector('.fedMachineGroup[data-machine-id="mch_0"]') as HTMLElement;
+    const archivedProjects = [...archivedGroup0.querySelectorAll('.fedMachineProject')] as HTMLElement[];
+    expect(archivedProjects).toHaveLength(1);
+    expect(archivedProjects[0]!.textContent).toContain('alpha');
+    expect(archivedGroup0.querySelector('.fedProjectAddBtn')).toBeNull();
+    expect(archivedGroup0.querySelector('.fedProjectNav')).toBeNull();
+    expect(archivedProjects[0]!.querySelector('.fedMachineChatRow')?.textContent).toContain('A 归档');
   });
 
   it('H2-CHAT-02: /chats defaults to 按机器 view menu and preserves switching to 按工作区; /chats/new TargetMachinePicker switches target while keeping draft', async () => {

@@ -10,11 +10,13 @@ import {
 } from 'react';
 import { createPortal } from 'react-dom';
 import {
+  Activity,
   ArrowLeft,
   Check,
   ChevronDown,
   ChevronRight,
   CloudOff,
+  Columns3,
   Folder,
   Laptop,
   Pin,
@@ -61,6 +63,7 @@ export type {
 } from './FederationContext';
 
 const CHAT_GROUP_STORAGE_PREFIX = 'astra:fed-chat-groups:';
+const FOLDED_PROJECTS_STORAGE_PREFIX = 'astra:fed-folded-projects:';
 
 function readJsonRecord(key: string): Record<string, boolean> {
   if (typeof localStorage === 'undefined') return {};
@@ -881,11 +884,15 @@ export function MachineChatGroups({
   const isMobile = isMobileViewport(app);
   const selfId = fed?.selfMachine?.machineId || fed?.panorama?.selfMachineId || machines.find((m) => m.isSelf)?.machineId || 'default';
   const storageKey = CHAT_GROUP_STORAGE_PREFIX + selfId;
+  const foldedProjectsStorageKey = FOLDED_PROJECTS_STORAGE_PREFIX + selfId;
   const activeScopeMachineId = fed?.activeScopeMachineId || selfId;
   const selected = fed?.rangeFilters?.chats?.selectedMachineIds ?? null;
   const quickActive = Boolean(fed?.rangeFilters?.chats?.quickActive);
 
   const [manual, setManual] = useState<Record<string, boolean>>(() => readJsonRecord(storageKey));
+  const [foldedProjects, setFoldedProjects] = useState<Record<string, boolean>>(() =>
+    readJsonRecord(foldedProjectsStorageKey)
+  );
   const [autoExpanded, setAutoExpanded] = useState<Set<string> | null>(null);
   const [showAllGroups, setShowAllGroups] = useState(false);
   const [expandedAll, setExpandedAll] = useState<Record<string, boolean>>({});
@@ -897,6 +904,10 @@ export function MachineChatGroups({
     const stored = readJsonRecord(storageKey);
     setManual(stored);
   }, [storageKey]);
+
+  useEffect(() => {
+    setFoldedProjects(readJsonRecord(foldedProjectsStorageKey));
+  }, [foldedProjectsStorageKey]);
 
   // Freeze the first-open expansion budget once so heartbeats never open groups.
   const source = fed?.panoramaSource;
@@ -958,6 +969,20 @@ export function MachineChatGroups({
     setManual((prev) => {
       const next = { ...prev, [machineId]: nextExpanded };
       writeJsonRecord(storageKey, next);
+      return next;
+    });
+  };
+  const projectFoldKey = (machineId: string, projectKey: string): string =>
+    `${archived ? 'arch:' : ''}${machineId}:${projectKey}`;
+  const isProjectFolded = (machineId: string, projectKey: string): boolean =>
+    Boolean(foldedProjects[projectFoldKey(machineId, projectKey)]);
+  const toggleProject = (machineId: string, projectKey: string) => {
+    const key = projectFoldKey(machineId, projectKey);
+    setFoldedProjects((prev) => {
+      const next = { ...prev };
+      if (next[key]) delete next[key];
+      else next[key] = true;
+      writeJsonRecord(foldedProjectsStorageKey, next);
       return next;
     });
   };
@@ -1057,7 +1082,7 @@ export function MachineChatGroups({
         });
         return { project, chats: projectChats };
       })
-      .filter((entry) => entry.chats.length > 0 || !quickActive);
+      .filter((entry) => (archived ? entry.chats.length > 0 : entry.chats.length > 0 || !quickActive));
     const ungroupedChats = chats.filter((chat) => !usedChatIds.has(chat.chatId));
 
     const allExpanded = Boolean(expandedAll[machine.machineId]);
@@ -1070,11 +1095,15 @@ export function MachineChatGroups({
     };
 
     const visibleProjectChats = new Map<string, PanoramaChat[]>();
+    let hiddenChatCount = 0;
     for (const entry of projectEntities) {
-      visibleProjectChats.set(entry.project.projectKey, takeChat(entry.chats));
+      if (isProjectFolded(machine.machineId, entry.project.projectKey)) continue;
+      const visibleChats = takeChat(entry.chats);
+      visibleProjectChats.set(entry.project.projectKey, visibleChats);
+      hiddenChatCount += entry.chats.length - visibleChats.length;
     }
     const visibleUngrouped = takeChat(ungroupedChats);
-    const hiddenChatCount = chats.length - budgetsUsed(visibleProjectChats, visibleUngrouped);
+    hiddenChatCount += ungroupedChats.length - visibleUngrouped.length;
 
     const renderChatRow = (chat: PanoramaChat) => {
       const active = isActiveMachine && activeChatId === chat.chatId;
@@ -1150,44 +1179,76 @@ export function MachineChatGroups({
           <div className="fedMachineGroupBody">
             {projectEntities.map(({ project, chats: projectChats }) => {
               const visible = visibleProjectChats.get(project.projectKey) ?? [];
+              const projectFolded = isProjectFolded(machine.machineId, project.projectKey);
+              const projectNeeds = Number(project.needsMeCount || 0);
+              const summary =
+                isActiveMachine && Array.isArray(app?.summaries)
+                  ? app.summaries.find((s: any) => s?.projectKey === project.projectKey)
+                  : undefined;
+              const needsCount = summary ? Number(summary.needsMe || 0) : projectNeeds;
+              const inProgressCount = summary ? Number(summary.inProgress || 0) : 0;
+              const totalCount = summary ? Number(summary.total || 0) : Number(project.activeDemandCount || 0);
               return (
                 <div className="fedMachineProject" key={project.projectKey}>
                   <div className="fedMachineProjectRow">
                     <button
                       type="button"
                       className="fedProjectNameBtn grow"
+                      aria-expanded={!projectFolded}
                       title={project.directory || project.projectKey}
-                      onClick={() => openProject(machine, project)}
+                      onClick={() => toggleProject(machine.machineId, project.projectKey)}
                     >
+                      {projectFolded ? <ChevronRight aria-hidden="true" /> : <ChevronDown aria-hidden="true" />}
                       <Folder aria-hidden="true" />
-                      <span className="cut">{project.displayName}</span>
-                      {Number(project.needsMeCount || 0) > 0 && (
-                        <small className="fedProjectNeed">!{displayCount(Number(project.needsMeCount || 0))}</small>
+                      <span className="cut grow">{project.displayName}</span>
+                      {projectFolded && !archived && projectNeeds > 0 && (
+                        <small className="fedProjectNeed">!{displayCount(projectNeeds)}</small>
                       )}
+                      {projectChats.length > 0 && <small className="fedProjectCount">{projectChats.length}</small>}
                     </button>
-                    <button
-                      type="button"
-                      className="fedProjectSpaceBtn"
-                      aria-label={`打开 ${project.displayName} 需求空间`}
-                      onClick={() => openProject(machine, project)}
-                    >
-                      需求空间
-                    </button>
-                    <button
-                      type="button"
-                      className="fedProjectAddBtn"
-                      aria-label={`在 ${project.displayName} 新建对话`}
-                      title={offline ? '机器离线，无法新建对话' : `在 ${project.displayName} 新建对话`}
-                      disabled={offline}
-                      onClick={() => {
-                        if (!offline) startNewChat(machine, project.directory || project.projectKey);
-                      }}
-                    >
-                      <Plus aria-hidden="true" />
-                    </button>
+                    {!archived && (
+                      <button
+                        type="button"
+                        className="fedProjectAddBtn"
+                        aria-label={`在 ${project.displayName} 新建对话`}
+                        title={offline ? '机器离线，无法新建对话' : `在 ${project.displayName} 新建对话`}
+                        disabled={offline}
+                        onClick={() => {
+                          if (!offline) startNewChat(machine, project.directory || project.projectKey);
+                        }}
+                      >
+                        <Plus aria-hidden="true" />
+                      </button>
+                    )}
                   </div>
-                  {visible.length > 0 && (
-                    <div className="fedProjectChats">{visible.map(renderChatRow)}</div>
+                  {!projectFolded && (
+                    <div className="fedProjectBody">
+                      {!archived && (
+                        <button
+                          type="button"
+                          className="projectNav fedProjectNav"
+                          aria-pressed={Boolean(isActiveMachine && app?.project === project.projectKey)}
+                          aria-label={`打开 ${project.displayName} 任务空间`}
+                          title={project.directory || project.projectKey}
+                          onClick={() => {
+                            openProject(machine, project);
+                            app?.mob?.(false);
+                          }}
+                        >
+                          <Columns3 aria-hidden="true" />
+                          <span className="grow">任务空间</span>
+                          {needsCount > 0 && <small className="attn">{displayCount(needsCount)} 待处理</small>}
+                          {inProgressCount > 0 && (
+                            <small title="推进中">
+                              <Activity aria-hidden="true" />
+                              {displayCount(inProgressCount)}
+                            </small>
+                          )}
+                          {totalCount > 0 && <small title="总任务">{displayCount(totalCount)}</small>}
+                        </button>
+                      )}
+                      {visible.length > 0 && <div className="fedProjectChats">{visible.map(renderChatRow)}</div>}
+                    </div>
                   )}
                 </div>
               );
@@ -1289,15 +1350,6 @@ export function MachineChatGroups({
       )}
     </div>
   );
-}
-
-function budgetsUsed(
-  projectChats: Map<string, PanoramaChat[]>,
-  ungrouped: PanoramaChat[]
-): number {
-  let count = ungrouped.length;
-  for (const list of projectChats.values()) count += list.length;
-  return count;
 }
 
 function chatMatchesProject(chat: PanoramaChat, project: PanoramaProject): boolean {

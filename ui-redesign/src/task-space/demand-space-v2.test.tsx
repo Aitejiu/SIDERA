@@ -578,6 +578,122 @@ describe('DEMAND-SPACE-V2 Home, Decision Band, Kanban, Workspace & Modals', () =
     expect(calls.at(-1)?.body).toMatchObject({ title: '补充子任务', demandId: 'dmd_b' });
   });
 
+  it('keeps homeTabsBar toolbar horizontal: removes grow spacer/wrap class, orders search/branch/seg, and eliminates cyclic percentage CSS', async () => {
+    const board = makeBoard({
+      demands: [
+        makeDemand({ demandId: 'dmd_f1', title: '筛选需求 A', branches: ['feat/a', 'feat/b'] }),
+        makeDemand({ demandId: 'dmd_f2', title: '筛选需求 B', branches: [] })
+      ]
+    });
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: true, json: async () => ({ ok: true, data: board }) }));
+    flushSync(() => {
+      root.render(
+        <ctx.Provider value={makeApp()}>
+          <ConfirmHost />
+          <TaskSpace project="/repo/sidera" />
+        </ctx.Provider>
+      );
+    });
+    await tick();
+
+    const bar = container.querySelector('.homeTabsBar') as HTMLElement;
+    expect(bar).not.toBeNull();
+    expect(bar.querySelector('span.grow')).toBeNull();
+    expect([...bar.children].some((el) => el.tagName === 'SPAN' && el.classList.contains('grow'))).toBe(false);
+    const tools = container.querySelector('.demandFilterTools') as HTMLElement;
+    expect(tools).not.toBeNull();
+    expect(tools.classList.contains('wrap')).toBe(false);
+    const ordered = [...tools.children].map((el) =>
+      el.classList.contains('search') ? 'search' : el.classList.contains('anchor') ? 'branch' : el.classList.contains('seg') ? 'seg' : el.tagName
+    );
+    expect(ordered).toEqual(['search', 'branch', 'seg']);
+    expect(tools.querySelector('.search input[aria-label="筛选需求或分支"]')).not.toBeNull();
+    expect(tools.querySelector('.anchor .pick.branchFilterBtn')).not.toBeNull();
+    expect([...tools.querySelectorAll('.seg button')].map((b) => b.textContent)).toEqual(['列表', '看板']);
+
+    const cssText = readFileSync(join(import.meta.dirname, 'space.css'), 'utf8');
+    const ast = parse(cssText);
+    let baseToolsDisplay = '';
+    let baseToolsDirection = '';
+    let baseToolsWrap = '';
+    let baseSearchWidth = '';
+    let baseSearchInputWidth = '';
+    let baseSegFlex = '';
+    let tabletSearchWidth = '';
+    let mobileSearchWidth = '';
+    let container720ToolsFlex = '';
+    let container720SearchFlex = '';
+    let container330Wrap = false;
+    ast.walkRules((rule) => {
+      const parent = rule.parent?.type === 'atrule' ? `${rule.parent.name}${rule.parent.params}`.replace(/\s/g, '') : '';
+      if (parent === '' && rule.selectors.includes('.demandFilterTools')) {
+        rule.walkDecls('display', (d) => {
+          baseToolsDisplay = d.value.trim();
+        });
+        rule.walkDecls('flex-direction', (d) => {
+          baseToolsDirection = d.value.trim();
+        });
+        rule.walkDecls('flex-wrap', (d) => {
+          baseToolsWrap = d.value.trim();
+        });
+      }
+      if (parent === '' && rule.selectors.includes('.demandFilterTools .search')) {
+        rule.walkDecls('width', (d) => {
+          baseSearchWidth = d.value.trim();
+        });
+      }
+      if (parent === '' && rule.selectors.includes('.demandFilterTools .search input:not([type=checkbox])')) {
+        rule.walkDecls('width', (d) => {
+          baseSearchInputWidth = d.value.trim();
+        });
+      }
+      if (parent === '' && rule.selectors.includes('.demandFilterTools .seg')) {
+        rule.walkDecls('flex', (d) => {
+          baseSegFlex = d.value.trim();
+        });
+      }
+      if (parent === 'media(max-width:800px)' && rule.selectors.includes('.demandFilterTools .search')) {
+        rule.walkDecls('width', (d) => {
+          tabletSearchWidth = d.value.trim();
+        });
+      }
+      if (parent === 'media(max-width:600px)' && rule.selectors.includes('.demandFilterTools .search')) {
+        rule.walkDecls('width', (d) => {
+          mobileSearchWidth = d.value.trim();
+        });
+      }
+      if (parent === 'container(max-width:720px)' && rule.selectors.includes('.demandFilterTools')) {
+        rule.walkDecls('flex', (d) => {
+          container720ToolsFlex = d.value.trim();
+        });
+      }
+      if (parent === 'container(max-width:720px)' && rule.selectors.includes('.demandFilterTools .search')) {
+        rule.walkDecls('flex', (d) => {
+          container720SearchFlex = d.value.trim();
+        });
+      }
+      if (parent === 'container(max-width:330px)' && rule.selectors.includes('.demandFilterTools')) {
+        rule.walkDecls('flex-wrap', (d) => {
+          if (d.value.trim() === 'wrap') container330Wrap = true;
+        });
+      }
+    });
+    expect(baseToolsDisplay).toBe('flex');
+    expect(baseToolsDirection).toBe('row');
+    expect(baseToolsWrap).toBe('nowrap');
+    expect(baseSearchWidth).toBe('200px');
+    expect(baseSearchWidth).not.toContain('min(');
+    expect(baseSearchWidth).not.toContain('%');
+    expect(baseSearchInputWidth).toBe('0');
+    expect(baseSegFlex).toBe('0 0 auto');
+    expect(tabletSearchWidth).toBe('auto');
+    expect(mobileSearchWidth).toBe('auto');
+    expect(mobileSearchWidth).not.toBe('100%');
+    expect(container720ToolsFlex).toBe('1 1 100%');
+    expect(container720SearchFlex).toBe('1 1 120px');
+    expect(container330Wrap).toBe(true);
+  });
+
   it('preserves filter/scroll on DemandWorkspace breadcrumb back, supports next-step/brief/promote, and separates read-only archived inspection from reopen', async () => {
     const dActive = makeDemand({
       demandId: 'dmd_work',
