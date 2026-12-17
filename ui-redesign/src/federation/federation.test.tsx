@@ -29,7 +29,11 @@ vi.mock('../Trace', () => ({
 }));
 
 vi.mock('../task-space/TaskSpace', () => ({
-  ProjectNav: () => null,
+  ProjectNav: ({ path }: { path?: string }) => (
+    <button type="button" className="projectNav" title={path}>
+      任务空间
+    </button>
+  ),
   TaskSpace: () => null
 }));
 
@@ -2310,7 +2314,7 @@ describe('H2 UNIFIED-MULTI-MACHINE-WORKBENCH-UI-V2', () => {
     expect(container.querySelector('.fedOtherMachinesBtn')?.textContent).toContain('其余 7 台');
   });
 
-  it('H2-CHAT-01b: project headers fold independently, 任务空间 nav sits in .fedProjectBody below the row, summaries/fallback badges, localStorage fold, preview budget and archived filtering', async () => {
+  it('H2-CHAT-01b: project headers fold independently, 任务空间 nav sits in .fedProjectBody below the row, summaries/fallback badges, localStorage fold, no 4-chat truncation and archived filtering', async () => {
     const mkChat = (chatId: string, title: string, directory: string, extra: Record<string, any> = {}) => ({
       chatId,
       title,
@@ -2456,10 +2460,12 @@ describe('H2 UNIFIED-MULTI-MACHINE-WORKBENCH-UI-V2', () => {
     expect(gammaNav.querySelector('small[title="推进中"]')).toBeNull();
     expect(gammaNav.querySelector('small[title="总任务"]')?.textContent).toBe('3');
 
-    // Desktop previewLimit=4 across alpha(2)+beta(3): one hidden chat triggers expand-all (5).
-    expect(group0.querySelector('.fedExpandMachineAll')?.textContent).toContain('展开此机全部 (5)');
+    // No previewLimit=4 truncation: all 5 active chats across alpha(2)+beta(3) render, with no expand-all/hint UI.
+    expect(group0.querySelectorAll('.fedMachineChatRow')).toHaveLength(5);
+    expect(group0.querySelector('.fedExpandMachineAll')).toBeNull();
+    expect(group0.querySelector('.fedGroupCountHint')).toBeNull();
 
-    // Fold alpha: body hidden, !2 need badge surfaces, state persists, budget is freed and no phantom hidden count.
+    // Fold alpha: body hidden, !2 need badge surfaces, state persists; beta chats remain fully visible.
     click(alphaNameBtn());
     expect(alphaNameBtn().getAttribute('aria-expanded')).toBe('false');
     expect(projectEls[0]!.querySelector('.fedProjectBody')).toBeNull();
@@ -2471,13 +2477,14 @@ describe('H2 UNIFIED-MULTI-MACHINE-WORKBENCH-UI-V2', () => {
     expect(group0.querySelectorAll('.fedMachineChatRow')).toHaveLength(3);
     expect(group0.querySelector('.fedGroupCountHint')).toBeNull();
 
-    // Unfold restores body and budget consumption; storage clears the folded flag.
+    // Unfold restores body and all 5 rows; storage clears the folded flag.
     click(alphaNameBtn());
     expect(alphaNameBtn().getAttribute('aria-expanded')).toBe('true');
     expect(projectEls[0]!.querySelector('.fedProjectBody')).not.toBeNull();
     expect(projectEls[0]!.querySelector('.fedProjectNeed')).toBeNull();
     expect(JSON.parse(localStorage.getItem('astra:fed-folded-projects:mch_0') || '{}')['mch_0:/srv/alpha']).toBeUndefined();
-    expect(group0.querySelector('.fedExpandMachineAll')?.textContent).toContain('展开此机全部 (5)');
+    expect(group0.querySelectorAll('.fedMachineChatRow')).toHaveLength(5);
+    expect(group0.querySelector('.fedExpandMachineAll')).toBeNull();
 
     // Archived view drops empty project shells, hides add buttons and the 任务空间 nav.
     render(<ProjectHarness pano={panorama} archived />);
@@ -2643,6 +2650,435 @@ describe('H2 UNIFIED-MULTI-MACHINE-WORKBENCH-UI-V2', () => {
     );
     expect(container.querySelector('.fedTargetPickerBtn')?.textContent).toContain('在 研发工作站');
     expect(container.textContent).toContain('选择工作目录');
+  });
+
+  it('J1b-B: non-active machine renders full three-level project/branch tree without 4-chat truncation, persists sub-group fold and carries tag on branch add', async () => {
+    const mk = (
+      chatId: string,
+      title: string,
+      branch: string,
+      subtopic: string | null,
+      isWorktree: boolean,
+      updatedAt: string
+    ) => ({
+      chatId,
+      title,
+      roleId: null,
+      directory: '/srv/remote',
+      topic: '远端主话题',
+      subtopic,
+      branch,
+      repoRoot: '/srv/remote',
+      isWorktree,
+      pinnedAt: null,
+      status: 'active',
+      runState: null,
+      isRunning: false,
+      needsAttention: false,
+      updatedAt
+    });
+    const panorama = makePanorama([
+      makePanoramaMachine('mch_0', { label: '本机', isSelf: true, online: true, reachability: 'local' }),
+      makePanoramaMachine('mch_1', {
+        label: '远端',
+        online: true,
+        projects: [
+          {
+            projectKey: '/srv/remote',
+            directory: '/srv/remote',
+            displayName: 'remote-proj',
+            activeDemandCount: 3,
+            needsMeCount: 0,
+            updatedAt: null
+          }
+        ],
+        chats: [
+          mk('rm_m1', 'Main 1', 'main', null, false, '2026-12-16T05:59:00.000Z'),
+          mk('rm_m2', 'Main 2', 'main', null, false, '2026-12-16T05:58:00.000Z'),
+          mk('rm_m3', 'Main 3', 'main', null, false, '2026-12-16T05:57:00.000Z'),
+          mk('rm_r1', 'Remote 1', 'feat/remote-branch', '远端子话题', true, '2026-12-16T05:56:00.000Z'),
+          mk('rm_r2', 'Remote 2', 'feat/remote-branch', '远端子话题', true, '2026-12-16T05:55:00.000Z'),
+          mk('rm_r3', 'Remote 3', 'feat/remote-branch', '远端子话题', true, '2026-12-16T05:54:00.000Z')
+        ]
+      })
+    ]);
+    const openSpy = vi.fn();
+    function RemoteHarness() {
+      const fed = useMockFederation(panorama, {
+        activeScopeMachineId: 'mch_0',
+        onOpenScopedTarget: openSpy,
+        onNavigate: vi.fn()
+      });
+      const appValue = makeBaseApp(fed, {
+        section: 'chats',
+        mobile: false,
+        chats: [],
+        roles: [],
+        res: [],
+        configs: [],
+        rt: [],
+        seed: {},
+        work: {},
+        unread: [],
+        pulse: 0,
+        refresh: vi.fn(),
+        fresh: vi.fn(),
+        pop: vi.fn(),
+        close: vi.fn(),
+        go: vi.fn()
+      });
+      return (
+        <ctx.Provider value={appValue}>
+          <MachineChatGroups />
+        </ctx.Provider>
+      );
+    }
+
+    localStorage.clear();
+    render(<RemoteHarness />);
+    await flushMicrotasks();
+    let group1 = container.querySelector('.fedMachineGroup[data-machine-id="mch_1"]') as HTMLElement;
+    expect(group1).not.toBeNull();
+    if (!group1.classList.contains('expanded')) click(group1.querySelector('.fedMachineGroupHead'));
+    group1 = container.querySelector('.fedMachineGroup[data-machine-id="mch_1"]') as HTMLElement;
+    expect(group1.classList.contains('expanded')).toBe(true);
+
+    // Project -> ProjectNav -> branch groups (main first, Worktree subtopic with branch code).
+    const project = group1.querySelector('.fedMachineProject') as HTMLElement;
+    expect(project).not.toBeNull();
+    expect(project.querySelector('.projectNav.fedProjectNav')).not.toBeNull();
+    expect(project.querySelector('.fedProjectNameBtn')?.getAttribute('aria-expanded')).toBe('true');
+    const subGroups = [...project.querySelectorAll<HTMLElement>('.branchGroup.sub.fedSubGroup')];
+    expect(subGroups).toHaveLength(2);
+    expect(subGroups[0]!.querySelector('.branchLabel > span.cut')?.textContent).toBe('main');
+    expect(subGroups[0]!.querySelector('svg.lucide-git-branch')).not.toBeNull();
+    expect(subGroups[0]!.querySelector('svg.lucide-waypoints')).toBeNull();
+    expect(subGroups[1]!.querySelector('.branchLabel > span.cut')?.textContent).toBe('远端子话题');
+    expect(subGroups[1]!.querySelector('.branchLabel code.actual')?.textContent).toBe('feat/remote-branch');
+    expect(subGroups[1]!.querySelector('svg.lucide-waypoints')).not.toBeNull();
+    expect(subGroups[1]!.querySelector('svg.lucide-git-branch')).toBeNull();
+
+    // All 6 rows render (3 + 3), no 展开此机全部 truncation / hint.
+    expect(subGroups[0]!.querySelectorAll('.fedMachineChatRow')).toHaveLength(3);
+    expect(subGroups[1]!.querySelectorAll('.fedMachineChatRow')).toHaveLength(3);
+    expect(group1.querySelectorAll('.fedMachineChatRow')).toHaveLength(6);
+    expect(group1.querySelector('.fedExpandMachineAll')).toBeNull();
+    expect(group1.querySelector('.fedGroupCountHint')).toBeNull();
+    expect(group1.textContent).not.toContain('展开此机全部');
+
+    // Chat row remains one full-width button with trailing relative time.
+    const firstRow = subGroups[0]!.querySelector('.fedMachineChatRow') as HTMLElement;
+    const rowButtons = [...firstRow.querySelectorAll('button')];
+    expect(rowButtons).toHaveLength(1);
+    expect(rowButtons[0]!.classList.contains('fedChatRowButton')).toBe(true);
+    expect(rowButtons[0]!.querySelector('.fedChatTime')?.textContent).toBeTruthy();
+
+    // Second-level branch folds independently and persists in astra:fed-folded-subgroups:<selfId>.
+    const subFoldBtn = () => subGroups[1]!.querySelector('.fedSubGroupBtn') as HTMLButtonElement;
+    expect(subFoldBtn().getAttribute('aria-expanded')).toBe('true');
+    click(subFoldBtn());
+    expect(subFoldBtn().getAttribute('aria-expanded')).toBe('false');
+    expect(subGroups[1]!.querySelector('.fedSubChats')).toBeNull();
+    expect(JSON.parse(localStorage.getItem('astra:fed-folded-subgroups:mch_0') || '{}')).toMatchObject({
+      'mch_1:/srv/remote:feat/remote-branch:远端子话题': true
+    });
+    // Main branch group stays expanded independently.
+    expect(subGroups[0]!.querySelectorAll('.fedSubChats .fedMachineChatRow')).toHaveLength(3);
+    click(subFoldBtn());
+    expect(subFoldBtn().getAttribute('aria-expanded')).toBe('true');
+    expect(subGroups[1]!.querySelectorAll('.fedSubChats .fedMachineChatRow')).toHaveLength(3);
+    expect(JSON.parse(localStorage.getItem('astra:fed-folded-subgroups:mch_0') || '{}')['mch_1:/srv/remote:feat/remote-branch:远端子话题']).toBeUndefined();
+
+    // Branch-level + carries seed.machineId, directory and tag { main, sub, branch }.
+    const branchAdd = subGroups[1]!.querySelector('.fedProjectAddBtn') as HTMLButtonElement;
+    expect(branchAdd.getAttribute('aria-label')).toBe('在 远端子话题 新建对话');
+    click(branchAdd);
+    expect(openSpy).toHaveBeenLastCalledWith('mch_1', 'chats/new', {
+      seed: {
+        machineId: 'mch_1',
+        directory: '/srv/remote',
+        tag: { main: '远端主话题', sub: '远端子话题', branch: 'feat/remote-branch' }
+      }
+    });
+  });
+
+  it('J1b-A: real <App /> active online machine reuses full original workspace tree (Group main -> ProjectNav -> Group sub GitBranch/Waypoints -> ChatRow todo/RowMenu + ReviewCollapse)', async () => {
+    const prevMatchMedia = window.matchMedia;
+    vi.stubGlobal(
+      'matchMedia',
+      vi.fn(() => ({
+        matches: false,
+        media: '',
+        onchange: null,
+        addListener: vi.fn(),
+        removeListener: vi.fn(),
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+        dispatchEvent: vi.fn()
+      }))
+    );
+    Element.prototype.scrollIntoView = vi.fn();
+    class MockEventSource extends EventTarget {
+      static readonly CONNECTING = 0;
+      static readonly OPEN = 1;
+      static readonly CLOSED = 2;
+      readonly url: string;
+      readyState = 1;
+      onopen: ((ev: Event) => void) | null = null;
+      onerror: ((ev: Event) => void) | null = null;
+      onmessage: ((ev: MessageEvent) => void) | null = null;
+      constructor(url: string) {
+        super();
+        this.url = url;
+      }
+      close() {
+        this.readyState = 2;
+      }
+    }
+    vi.stubGlobal('EventSource', MockEventSource);
+    const baseStatus = makeSampleStatus();
+    const selfStatus = {
+      ...baseStatus.self,
+      machineId: 'mch_0',
+      label: '杭州 VPS',
+      hostname: 'hz-vps-01',
+      isSelf: true,
+      online: true,
+      hasSnapshot: false,
+      endpoints: []
+    };
+    const remoteStatus = {
+      ...baseStatus.machines[1]!,
+      machineId: 'mch_1',
+      label: '研发工作站',
+      hostname: 'research-01.local',
+      platform: 'darwin',
+      isSelf: false,
+      online: true,
+      hasSnapshot: false,
+      snapshotUpdatedAt: null,
+      endpoints: []
+    };
+    const fedStatus: FederationStatus = { ...baseStatus, self: selfStatus, machines: [selfStatus, remoteStatus] };
+    const panorama = makePanorama(
+      [
+        makePanoramaMachine('mch_0', {
+          label: '杭州 VPS',
+          hostname: 'hz-vps-01',
+          isSelf: true,
+          online: true,
+          reachability: 'local',
+          projects: [
+            {
+              projectKey: '/srv/proj',
+              directory: '/srv/proj',
+              displayName: 'SIDERA',
+              activeDemandCount: 1,
+              needsMeCount: 1,
+              updatedAt: null
+            }
+          ]
+        }),
+        makePanoramaMachine('mch_1', { label: '研发工作站', hostname: 'research-01.local', online: true })
+      ],
+      { isFederated: true }
+    );
+    const now = '2026-12-16T06:00:00.000Z';
+    const chats = [
+      {
+        chatId: 'chat_main_todo',
+        title: '主分支待办对话',
+        roleId: 'role_dev',
+        directory: '/srv/proj',
+        topic: 'SIDERA 项目',
+        subtopic: null,
+        status: 'active',
+        revision: 1,
+        updatedAt: now,
+        todoSummary: {
+          completed: 2,
+          total: 5,
+          items: [
+            { content: '步骤一', status: 'completed' },
+            { content: '步骤二', status: 'pending' }
+          ]
+        }
+      },
+      {
+        chatId: 'chat_rev_1',
+        title: '审查完成 1',
+        roleId: 'role_plan',
+        directory: '/srv/proj',
+        topic: 'SIDERA 项目',
+        subtopic: null,
+        status: 'active',
+        revision: 1,
+        updatedAt: '2026-12-16T05:50:00.000Z'
+      },
+      {
+        chatId: 'chat_rev_2',
+        title: '审查完成 2',
+        roleId: 'role_plan',
+        directory: '/srv/proj',
+        topic: 'SIDERA 项目',
+        subtopic: null,
+        status: 'active',
+        revision: 1,
+        updatedAt: '2026-12-16T05:40:00.000Z'
+      },
+      {
+        chatId: 'chat_worktree',
+        title: 'Worktree 对话',
+        roleId: 'role_dev',
+        directory: '/srv/proj-wt',
+        topic: 'SIDERA 项目',
+        subtopic: 'Worktree 子话题',
+        status: 'active',
+        revision: 1,
+        updatedAt: '2026-12-16T05:30:00.000Z'
+      }
+    ];
+    const roles = [
+      {
+        roleId: 'role_dev',
+        name: '全栈开发',
+        description: '',
+        instructions: '',
+        runtimeConfigId: 'rc1',
+        revision: 1,
+        archived: false,
+        permissionMode: 'full-access',
+        runnable: true,
+        resources: []
+      },
+      {
+        roleId: 'role_plan',
+        name: '代码审查',
+        description: '',
+        instructions: '',
+        runtimeConfigId: 'rc1',
+        revision: 1,
+        archived: false,
+        permissionMode: 'plan',
+        runnable: true,
+        resources: []
+      }
+    ];
+    const gitFor = (chatId: string) =>
+      chatId === 'chat_worktree'
+        ? { branch: 'feat/worktree-x', repoRoot: '/srv/proj', isWorktree: true }
+        : { branch: 'main', repoRoot: '/srv/proj', isWorktree: false };
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const parsed = new URL(url, 'http://localhost');
+        const path = parsed.pathname.replace(/^\/api/, '') || '/';
+        const method = init?.method ?? 'GET';
+        if (parsed.pathname === '/api/remote/status') {
+          return jsonResponse({
+            ok: true,
+            data: {
+              authenticated: true,
+              authMode: 'local_loopback',
+              remoteEnabled: false,
+              machineId: 'mch_0',
+              machineLabel: '杭州 VPS'
+            }
+          });
+        }
+        if (parsed.pathname === '/api/federation/status') return jsonResponse({ ok: true, data: fedStatus });
+        if (parsed.pathname === '/api/federation/panorama') return jsonResponse({ ok: true, data: panorama });
+        if (path === '/chats' && method === 'GET') return jsonResponse({ ok: true, data: chats });
+        const workspaceMatch = /^\/chats\/([^/]+)\/workspace$/.exec(path);
+        if (workspaceMatch) {
+          return jsonResponse({ ok: true, data: { git: gitFor(decodeURIComponent(workspaceMatch[1]!)) } });
+        }
+        if (/^\/chats\/[^/]+\/records$/.test(path)) {
+          return jsonResponse({ ok: true, data: { records: [], nextSequence: null, hasMore: false } });
+        }
+        if (/^\/chats\/[^/]+\/inputs$/.test(path)) {
+          return jsonResponse({ ok: true, data: { records: [], inputs: [], hasMore: false } });
+        }
+        if (path.startsWith('/roles')) return jsonResponse({ ok: true, data: roles });
+        if (path.startsWith('/runtime-configs')) {
+          return jsonResponse({
+            ok: true,
+            data: [{ runtimeConfigId: 'rc1', runtimeId: 'rt1', model: { providerId: 'p', modelId: 'm1' } }]
+          });
+        }
+        if (path === '/runtimes') return jsonResponse({ ok: true, data: [], preferences: {} });
+        if (path === '/local-apps') return jsonResponse({ ok: true, data: { apps: [] } });
+        if (path === '/task-space/summaries') {
+          return jsonResponse({ ok: true, data: [{ projectKey: '/srv/proj', needsMe: 1, inProgress: 2, total: 3 }] });
+        }
+        if (path.endsWith('/peer-bindings')) return jsonResponse({ ok: true, data: { bindings: {} } });
+        return jsonResponse({ ok: true, data: [] });
+      })
+    );
+    localStorage.clear();
+    sessionStorage.clear();
+    sessionStorage.setItem(
+      'astra:dir-git:/srv/proj',
+      JSON.stringify({ branch: 'main', repoRoot: '/srv/proj', isWorktree: false })
+    );
+    sessionStorage.setItem(
+      'astra:dir-git:/srv/proj-wt',
+      JSON.stringify({ branch: 'feat/worktree-x', repoRoot: '/srv/proj', isWorktree: true })
+    );
+    history.replaceState({}, '', '/chats');
+    render(<App />);
+    await flushMicrotasks(120);
+
+    expect(container.querySelector('.fedChatTree')).not.toBeNull();
+    let group0 = container.querySelector('.fedMachineGroup[data-machine-id="mch_0"]') as HTMLElement;
+    expect(group0).not.toBeNull();
+    if (!group0.classList.contains('expanded')) click(group0.querySelector('.fedMachineGroupHead'));
+    group0 = container.querySelector('.fedMachineGroup[data-machine-id="mch_0"]') as HTMLElement;
+    const body0 = group0.querySelector('.fedMachineGroupBody') as HTMLElement;
+    expect(body0).not.toBeNull();
+
+    // Original three-level workspace tree is reused via thin seam; no flat fedProjectNav fallback.
+    expect(body0.querySelector('.fedProjectNav')).toBeNull();
+    const mainGroup = body0.querySelector('.branchGroup.main') as HTMLElement;
+    expect(mainGroup).not.toBeNull();
+    expect(mainGroup.querySelector('.groupHead')?.textContent).toContain('SIDERA 项目');
+    const projectNav = mainGroup.querySelector(':scope > .projectNav') as HTMLElement;
+    expect(projectNav).not.toBeNull();
+    expect(projectNav.textContent).toContain('任务空间');
+    const subGroups = [...mainGroup.querySelectorAll<HTMLElement>(':scope > .branchGroup.sub')];
+    expect(subGroups).toHaveLength(2);
+    const mainSub = subGroups[0]!;
+    const wtSub = subGroups[1]!;
+    expect(mainSub.querySelector('.branchLabel > span.cut')?.textContent).toBe('main');
+    expect(mainSub.querySelector('svg.lucide-git-branch')).not.toBeNull();
+    expect(wtSub.querySelector('.branchLabel > span.cut')?.textContent).toBe('Worktree 子话题');
+    expect(wtSub.querySelector('.branchLabel code.actual')?.textContent).toBe('feat/worktree-x');
+    expect(wtSub.querySelector('svg.lucide-waypoints')).not.toBeNull();
+
+    // ChatRow: todoSummary ListChecks progress + RowMenu + relative time.
+    const todoRow = [...body0.querySelectorAll<HTMLElement>('.thread')].find((row) =>
+      row.textContent?.includes('主分支待办对话')
+    )!;
+    expect(todoRow).not.toBeUndefined();
+    expect(todoRow.querySelector('.progress')?.textContent).toContain('2/5');
+    expect(todoRow.querySelector('.progress svg')).not.toBeNull();
+    expect(todoRow.querySelector('button[aria-label="更多对话操作：主分支待办对话"]')).not.toBeNull();
+
+    // ReviewCollapse: 2 settled plan reviews are collapsed under one toggle.
+    expect(mainSub.querySelector('.reviewToggle')?.textContent).toContain('已归档/已完成审查记录 (2)');
+    expect(mainSub.textContent).not.toContain('审查完成 1');
+    expect(mainSub.textContent).not.toContain('审查完成 2');
+    click(mainSub.querySelector('.reviewToggle'));
+    expect(mainSub.textContent).toContain('审查完成 1');
+    expect(mainSub.textContent).toContain('审查完成 2');
+
+    // Worktree row rendered under feat/worktree-x sub group.
+    expect(wtSub.querySelectorAll('.thread').length).toBe(1);
+    expect(wtSub.textContent).toContain('Worktree 对话');
+    if (prevMatchMedia) {
+      Object.defineProperty(window, 'matchMedia', { configurable: true, writable: true, value: prevMatchMedia });
+    }
   });
 });
 

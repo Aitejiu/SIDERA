@@ -14,7 +14,7 @@ import { Drawer } from './Drawer';
 import {Trace} from './Trace'
 import {Activity} from 'lucide-react'
 import { Stream } from './Stream';
-import { MachineRangeFilter, MachineChatGroups, useFederatedChatView, isMachineInRange } from './federation/PanoramaWidgets';
+import { MachineRangeFilter, MachineChatGroups, useFederatedChatView, isMachineInRange, type PanoramaProject } from './federation/PanoramaWidgets';
 import { usePageVisible } from './remote-access/RemoteAccess';
 const TERMINAL_INPUT_STATUSES = new Set([
   'succeeded',
@@ -551,13 +551,14 @@ function ReviewCollapse({rows:items,render}:any){
   {open&&<div className="reviewList">{render(items)}</div>}
  </div>
 }
-function Group({rows,name,add,level,icon,children,branchRows,foldKey,fold,onToggleFold,onFoldInactive}:any){
+function Group({rows,name,add,level,icon,children,branchRows,foldKey,fold,onToggleFold,onFoldInactive,emptyProject}:any){
  const app=useApp(),[edit,E]=useState(false)
  const branches=level==='sub'?[...new Set<string>(rows.map(x=>topics(app,x).branch).filter(Boolean))]:[]
  const branch=branches.join(' · ')
  const singleBranch=branches.length===1?branches[0]:''
  const scope=level==='main'?'topic':'subtopic'
  const custom=level!=='fixed'&&rows.some(x=>x[scope])
+ const editable=!emptyProject&&rows.some(x=>Boolean(x.chatId))
  async function update(v){
    const from=rows[0][scope]??null
    await api('chats/topics/rename',{scope,includeArchived:rows[0].status==='archived',projectDirectory:topics(app,rows[0]).path||null,chatIds:rows.map(x=>x.chatId),fromValue:rows.every(c=>(c[scope]??null)===from)?from:undefined,toValue:v||null})
@@ -571,8 +572,8 @@ function Group({rows,name,add,level,icon,children,branchRows,foldKey,fold,onTogg
  const hasArchivedOnBranch=canMove&&!archived&&(app.chats||[]).some(x=>x.status==='archived'&&topics(app,x).branch===singleBranch&&topics(app,x).path===project)
  const restore=()=>app.pop(<RestoreBranch branch={singleBranch} project={project} subtopic={customSub} rows={branchRows}/>)
  const menu=contextMenu([
-  level!=='fixed'&&[Pencil,level==='main'?'重命名主话题':'重命名子话题',()=>E(true)],
-  custom&&[RotateCcw,'恢复默认名称',()=>update('')],
+  level!=='fixed'&&editable&&[Pencil,level==='main'?'重命名主话题':'重命名子话题',()=>E(true)],
+  editable&&custom&&[RotateCcw,'恢复默认名称',()=>update('')],
   add&&!archived&&[Plus,'在此新建对话',add],
   level==='main'&&!archived&&onFoldInactive&&[ChevronsDownUp,'折叠全部非活跃分支',onFoldInactive],
   level!=='fixed'&&project&&[Columns3,'打开项目任务空间',()=>{app.openProject(project);app.mob(false)}],
@@ -648,6 +649,44 @@ function Side(){
  const pins=arch?[]:all.filter(c=>c.pinnedAt),rest=all.filter(c=>!c.pinnedAt)
  const group=(cs,fn,render)=>[...new Set<string>(cs.map(fn))].map(k=>render(k,cs.filter(c=>fn(c)===k)))
  function create(cs){const first=cs[0],tag={main:first.topic,sub:first.subtopic,branch:topics(app,first).branch};fresh(first.roleId,first.directory,{tag})}
+ const renderWorkspaceGroups=(extraProjects:readonly PanoramaProject[]=[])=>{
+  const entries=group(all,c=>JSON.stringify([topics(app,c).path,topics(app,c).main]),(key,cs)=>{
+   const {main:name,path}=topics(app,cs[0])
+   const visible=cs.filter(c=>arch||!c.pinnedAt).sort((a,b)=>Number(topics(app,b).branch==='main')-Number(topics(app,a).branch==='main'))
+   if(!visible.length&&(!path||arch))return null
+   const scopePrefix=arch?'arch:':''
+   const mainFoldKey=scopePrefix+'main:'+key
+   const subEntries=group(visible,c=>JSON.stringify([topics(app,c).branch,topics(app,c).sub]),(subKey,xs)=>{
+    const {sub,branch}=topics(app,xs[0])
+    const subFoldKey=scopePrefix+'sub:'+JSON.stringify([path,branch||'',sub])
+    return {subKey,xs,sub,branch,subFoldKey}
+   })
+   const inactiveSubKeys=arch?[]:subEntries.filter(e=>e.sub&&e.branch&&e.branch!=='main'&&!e.xs.some(c=>isChatRunning(app,c))).map(e=>e.subFoldKey)
+   const hasRealChat=cs.some(c=>Boolean(c.chatId))
+   return (
+   <Group key={key} rows={cs} level="main" name={name} foldKey={mainFoldKey} fold={Boolean(folded[mainFoldKey])} onToggleFold={toggleFold} onFoldInactive={inactiveSubKeys.length?()=>foldMany(inactiveSubKeys):undefined} icon={cs[0].directory?<Folder/>:<MessagesSquare/>} add={()=>fresh(undefined,cs[0].directory,{tag:{main:cs[0].topic}})} emptyProject={!hasRealChat}>
+   {path&&!arch&&<ProjectNav path={path}/>}
+   {subEntries.map(({subKey,xs,sub,branch,subFoldKey})=>{
+    if(!sub)return rows(xs)
+    return <Group level="sub" key={subKey} rows={xs} name={sub}
+     foldKey={subFoldKey} fold={Boolean(folded[subFoldKey])} onToggleFold={toggleFold}
+     branchRows={cs.filter(x=>topics(app,x).branch===branch)}
+     icon={xs.some(x=>topics(app,x).linked)?<Waypoints/>:<GitBranch/>} add={()=>create(xs)}>{renderSubRows(xs)}</Group>
+   })}
+   </Group>)})
+  const coveredPaths=new Set<string>()
+  for(const c of all)coveredPaths.add(topics(app,c).path)
+  const extraEntries=!arch?extraProjects
+   .filter(p=>!coveredPaths.has(p.projectKey)&&(!quickChatFilter||Number(p.needsMeCount||0)>0))
+   .map(p=>{
+    const projectPath=p.directory||p.projectKey
+    const mainFoldKey='main:'+JSON.stringify([projectPath,p.displayName])
+    return <Group key={'extra:'+p.projectKey} rows={[{directory:projectPath,topic:p.displayName,status:'active'}]} level="main" name={p.displayName} foldKey={mainFoldKey} fold={Boolean(folded[mainFoldKey])} onToggleFold={toggleFold} icon={<Folder/>} add={()=>fresh(undefined,projectPath,{tag:{main:p.displayName}})} emptyProject><ProjectNav path={p.projectKey}/></Group>
+   }):[]
+  const hasEntries=entries.some(entry=>Boolean(entry))
+  if(!hasEntries&&!extraEntries.length)return null
+  return <>{entries}{extraEntries}</>
+ }
  const viewOptions=federated
   ?[{key:2,text:'按机器',I:Server},{key:0,text:'按工作区',I:Folders},{key:1,text:'最近活跃的 Agent',I:Clock3}]
   :[{key:1,text:'最近活跃的 Agent',I:Clock3},{key:0,text:'按工作区',I:Folders}]
@@ -664,31 +703,9 @@ function Side(){
 
  <div className="scroll grow outline">
  {outOfRange&&<div className="fedOutOfRange line" role="status"><span className="grow">当前实例不在筛选内</span><button type="button" className="border" onClick={()=>fed?.locateMachineInFilter('chats',activeScopeMachineId)}>定位</button></div>}
- {federated&&effectiveView===2?<MachineChatGroups archived={arch}/>:<>
+ {federated&&effectiveView===2?<MachineChatGroups archived={arch} renderActiveMachineBody={m=>renderWorkspaceGroups(m.projects)}/>:<>
  {pins.length>0&&<Group rows={pins} level="fixed" name="置顶" icon={<Pin/>} foldKey="fixed:pins" fold={Boolean(folded['fixed:pins'])} onToggleFold={toggleFold}>{rows(pins)}</Group>}
- {effectiveView===1&&!arch?<><small className="recentLabel">最近活跃</small>{rows(rest)}</>:group(all,c=>JSON.stringify([topics(app,c).path,topics(app,c).main]),(key,cs)=>{
- const {main:name,path}=topics(app,cs[0])
- const visible=cs.filter(c=>arch||!c.pinnedAt).sort((a,b)=>Number(topics(app,b).branch==='main')-Number(topics(app,a).branch==='main'))
- if(!visible.length&&(!path||arch))return null
- const scopePrefix=arch?'arch:':''
- const mainFoldKey=scopePrefix+'main:'+key
- const subEntries=group(visible,c=>JSON.stringify([topics(app,c).branch,topics(app,c).sub]),(subKey,xs)=>{
-  const {sub,branch}=topics(app,xs[0])
-  const subFoldKey=scopePrefix+'sub:'+JSON.stringify([path,branch||'',sub])
-  return {subKey,xs,sub,branch,subFoldKey}
- })
- const inactiveSubKeys=arch?[]:subEntries.filter(e=>e.sub&&e.branch&&e.branch!=='main'&&!e.xs.some(c=>isChatRunning(app,c))).map(e=>e.subFoldKey)
- return (
- <Group key={key} rows={cs} level="main" name={name} foldKey={mainFoldKey} fold={Boolean(folded[mainFoldKey])} onToggleFold={toggleFold} onFoldInactive={inactiveSubKeys.length?()=>foldMany(inactiveSubKeys):undefined} icon={cs[0].directory?<Folder/>:<MessagesSquare/>} add={()=>fresh(undefined,cs[0].directory,{tag:{main:cs[0].topic}})}>
- {path&&!arch&&<ProjectNav path={path}/>}
- {subEntries.map(({subKey,xs,sub,branch,subFoldKey})=>{
-  if(!sub)return rows(xs)
-  return <Group level="sub" key={subKey} rows={xs} name={sub}
-    foldKey={subFoldKey} fold={Boolean(folded[subFoldKey])} onToggleFold={toggleFold}
-    branchRows={cs.filter(x=>topics(app,x).branch===branch)}
-    icon={xs.some(x=>topics(app,x).linked)?<Waypoints/>:<GitBranch/>} add={()=>create(xs)}>{renderSubRows(xs)}</Group>
- })}
- </Group>)})}
+ {effectiveView===1&&!arch?<><small className="recentLabel">最近活跃</small>{rows(rest)}</>:renderWorkspaceGroups()}
  </>}
  {!(federated&&effectiveView===2)&&!all.length&&<Empty>暂无{arch?'归档':''}对话</Empty>}
  </div>

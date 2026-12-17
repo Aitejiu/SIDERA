@@ -1,4 +1,5 @@
 import {
+  Fragment,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -18,14 +19,16 @@ import {
   CloudOff,
   Columns3,
   Folder,
+  GitBranch,
   Laptop,
   Pin,
   Plus,
   Search,
   Send,
+  Waypoints,
   X
 } from 'lucide-react';
-import { Empty, useApp } from '../core';
+import { date, Empty, useApp } from '../core';
 import {
   computeMachineDisplayMap,
   splitMachineLabelTail,
@@ -64,6 +67,7 @@ export type {
 
 const CHAT_GROUP_STORAGE_PREFIX = 'astra:fed-chat-groups:';
 const FOLDED_PROJECTS_STORAGE_PREFIX = 'astra:fed-folded-projects:';
+const FOLDED_SUBGROUPS_STORAGE_PREFIX = 'astra:fed-folded-subgroups:';
 
 function readJsonRecord(key: string): Record<string, boolean> {
   if (typeof localStorage === 'undefined') return {};
@@ -842,7 +846,12 @@ export interface MachineChatGroupsProps {
   readonly archived?: boolean;
   readonly onOpenChat?: (machine: PanoramaMachine, chat: PanoramaChat) => void;
   readonly onOpenProject?: (machine: PanoramaMachine, project: PanoramaProject) => void;
-  readonly onNewChat?: (machine: PanoramaMachine, directory?: string) => void;
+  readonly onNewChat?: (
+    machine: PanoramaMachine,
+    directory?: string,
+    tag?: { main?: string; sub?: string; branch?: string }
+  ) => void;
+  readonly renderActiveMachineBody?: (machine: PanoramaMachine) => ReactNode;
 }
 
 function machineNeedsCount(m: PanoramaMachine): number {
@@ -875,7 +884,8 @@ export function MachineChatGroups({
   archived = false,
   onOpenChat,
   onOpenProject,
-  onNewChat
+  onNewChat,
+  renderActiveMachineBody
 }: MachineChatGroupsProps = {}) {
   const app = useApp();
   const fed: FederationController | undefined = app?.federation;
@@ -885,6 +895,7 @@ export function MachineChatGroups({
   const selfId = fed?.selfMachine?.machineId || fed?.panorama?.selfMachineId || machines.find((m) => m.isSelf)?.machineId || 'default';
   const storageKey = CHAT_GROUP_STORAGE_PREFIX + selfId;
   const foldedProjectsStorageKey = FOLDED_PROJECTS_STORAGE_PREFIX + selfId;
+  const foldedSubgroupsStorageKey = FOLDED_SUBGROUPS_STORAGE_PREFIX + selfId;
   const activeScopeMachineId = fed?.activeScopeMachineId || selfId;
   const selected = fed?.rangeFilters?.chats?.selectedMachineIds ?? null;
   const quickActive = Boolean(fed?.rangeFilters?.chats?.quickActive);
@@ -893,9 +904,11 @@ export function MachineChatGroups({
   const [foldedProjects, setFoldedProjects] = useState<Record<string, boolean>>(() =>
     readJsonRecord(foldedProjectsStorageKey)
   );
+  const [foldedSubgroups, setFoldedSubgroups] = useState<Record<string, boolean>>(() =>
+    readJsonRecord(foldedSubgroupsStorageKey)
+  );
   const [autoExpanded, setAutoExpanded] = useState<Set<string> | null>(null);
   const [showAllGroups, setShowAllGroups] = useState(false);
-  const [expandedAll, setExpandedAll] = useState<Record<string, boolean>>({});
   const autoInitRef = useRef<string>('');
   const orderRef = useRef<string[]>([]);
   const orderKeyRef = useRef('');
@@ -908,6 +921,10 @@ export function MachineChatGroups({
   useEffect(() => {
     setFoldedProjects(readJsonRecord(foldedProjectsStorageKey));
   }, [foldedProjectsStorageKey]);
+
+  useEffect(() => {
+    setFoldedSubgroups(readJsonRecord(foldedSubgroupsStorageKey));
+  }, [foldedSubgroupsStorageKey]);
 
   // Freeze the first-open expansion budget once so heartbeats never open groups.
   const source = fed?.panoramaSource;
@@ -986,6 +1003,18 @@ export function MachineChatGroups({
       return next;
     });
   };
+  const subGroupFoldKey = (machineId: string, projectKey: string, branch: string, sub: string): string =>
+    `${archived ? 'arch:' : ''}${machineId}:${projectKey}:${branch || ''}:${sub}`;
+  const isSubGroupFolded = (key: string): boolean => Boolean(foldedSubgroups[key]);
+  const toggleSubGroup = (key: string) => {
+    setFoldedSubgroups((prev) => {
+      const next = { ...prev };
+      if (next[key]) delete next[key];
+      else next[key] = true;
+      writeJsonRecord(foldedSubgroupsStorageKey, next);
+      return next;
+    });
+  };
 
   const openChat = (machine: PanoramaMachine, chat: PanoramaChat) => {
     if (onOpenChat) {
@@ -1001,15 +1030,25 @@ export function MachineChatGroups({
     }
     fed.openScopedTarget(machine.machineId, 'chats', { projectKey: project.projectKey });
   };
-  const startNewChat = (machine: PanoramaMachine, directory?: string) => {
+  const startNewChat = (
+    machine: PanoramaMachine,
+    directory?: string,
+    tag?: { main?: string; sub?: string; branch?: string }
+  ) => {
+    const nextTag: { main?: string; sub?: string; branch?: string } = {};
+    if (tag?.main) nextTag.main = tag.main;
+    if (tag?.sub) nextTag.sub = tag.sub;
+    if (tag?.branch) nextTag.branch = tag.branch;
+    const hasTag = Object.keys(nextTag).length > 0;
     if (onNewChat) {
-      onNewChat(machine, directory);
+      onNewChat(machine, directory, hasTag ? nextTag : undefined);
       return;
     }
     fed.openScopedTarget(machine.machineId, 'chats/new', {
       seed: {
         machineId: machine.machineId,
-        ...(directory ? { directory } : {})
+        ...(directory ? { directory } : {}),
+        ...(hasTag ? { tag: nextTag } : {})
       }
     });
   };
@@ -1040,7 +1079,6 @@ export function MachineChatGroups({
   const hiddenTail = showAllGroups ? [] : orderedMachines.filter((m) => !baseVisibleIds.has(m.machineId));
   const renderMachines = showAllGroups ? orderedMachines : alwaysVisible;
   const hiddenNeeds = hiddenTail.filter((m) => machineNeedsCount(m) > 0).length;
-  const previewLimit = isMobile ? 3 : 4;
 
   const renderGroup = (machine: PanoramaMachine) => {
     const info = displayMap.get(machine.machineId) || getDisplayInfo(fed, machine.machineId, machine.label);
@@ -1085,26 +1123,6 @@ export function MachineChatGroups({
       .filter((entry) => (archived ? entry.chats.length > 0 : entry.chats.length > 0 || !quickActive));
     const ungroupedChats = chats.filter((chat) => !usedChatIds.has(chat.chatId));
 
-    const allExpanded = Boolean(expandedAll[machine.machineId]);
-    let budget = allExpanded ? Number.MAX_SAFE_INTEGER : previewLimit;
-    const takeChat = (list: PanoramaChat[]): PanoramaChat[] => {
-      if (budget <= 0) return [];
-      const out = list.slice(0, budget);
-      budget -= out.length;
-      return out;
-    };
-
-    const visibleProjectChats = new Map<string, PanoramaChat[]>();
-    let hiddenChatCount = 0;
-    for (const entry of projectEntities) {
-      if (isProjectFolded(machine.machineId, entry.project.projectKey)) continue;
-      const visibleChats = takeChat(entry.chats);
-      visibleProjectChats.set(entry.project.projectKey, visibleChats);
-      hiddenChatCount += entry.chats.length - visibleChats.length;
-    }
-    const visibleUngrouped = takeChat(ungroupedChats);
-    hiddenChatCount += ungroupedChats.length - visibleUngrouped.length;
-
     const renderChatRow = (chat: PanoramaChat) => {
       const active = isActiveMachine && activeChatId === chat.chatId;
       return (
@@ -1124,12 +1142,15 @@ export function MachineChatGroups({
               <span className="pulse" aria-hidden="true" />
             )}
             <span className="grow cut">{chat.title}</span>
+            <small className="fedChatTime">{date(chat.updatedAt)}</small>
           </button>
         </div>
       );
     };
 
-    const visibleChatCount = chats.length - hiddenChatCount;
+    const hasActiveMachineBody = Boolean(renderActiveMachineBody && isActiveMachine && !offline);
+    const activeMachineBody = hasActiveMachineBody ? renderActiveMachineBody!(machine) : null;
+    const shouldRenderEmpty = chats.length === 0 && projectEntities.length === 0;
     return (
       <section
         key={machine.machineId}
@@ -1177,122 +1198,182 @@ export function MachineChatGroups({
         </div>
         {expanded && (
           <div className="fedMachineGroupBody">
-            {projectEntities.map(({ project, chats: projectChats }) => {
-              const visible = visibleProjectChats.get(project.projectKey) ?? [];
-              const projectFolded = isProjectFolded(machine.machineId, project.projectKey);
-              const projectNeeds = Number(project.needsMeCount || 0);
-              const summary =
-                isActiveMachine && Array.isArray(app?.summaries)
-                  ? app.summaries.find((s: any) => s?.projectKey === project.projectKey)
-                  : undefined;
-              const needsCount = summary ? Number(summary.needsMe || 0) : projectNeeds;
-              const inProgressCount = summary ? Number(summary.inProgress || 0) : 0;
-              const totalCount = summary ? Number(summary.total || 0) : Number(project.activeDemandCount || 0);
-              return (
-                <div className="fedMachineProject" key={project.projectKey}>
-                  <div className="fedMachineProjectRow">
-                    <button
-                      type="button"
-                      className="fedProjectNameBtn grow"
-                      aria-expanded={!projectFolded}
-                      title={project.directory || project.projectKey}
-                      onClick={() => toggleProject(machine.machineId, project.projectKey)}
-                    >
-                      {projectFolded ? <ChevronRight aria-hidden="true" /> : <ChevronDown aria-hidden="true" />}
-                      <Folder aria-hidden="true" />
-                      <span className="cut grow">{project.displayName}</span>
-                      {projectFolded && !archived && projectNeeds > 0 && (
-                        <small className="fedProjectNeed">!{displayCount(projectNeeds)}</small>
-                      )}
-                      {projectChats.length > 0 && <small className="fedProjectCount">{projectChats.length}</small>}
-                    </button>
-                    {!archived && (
-                      <button
-                        type="button"
-                        className="fedProjectAddBtn"
-                        aria-label={`在 ${project.displayName} 新建对话`}
-                        title={offline ? '机器离线，无法新建对话' : `在 ${project.displayName} 新建对话`}
-                        disabled={offline}
-                        onClick={() => {
-                          if (!offline) startNewChat(machine, project.directory || project.projectKey);
-                        }}
-                      >
-                        <Plus aria-hidden="true" />
-                      </button>
-                    )}
-                  </div>
-                  {!projectFolded && (
-                    <div className="fedProjectBody">
-                      {!archived && (
+            {hasActiveMachineBody ? (
+              <>
+                {activeMachineBody}
+                {!activeMachineBody && shouldRenderEmpty && <small className="fedGroupEmpty">暂无对话</small>}
+              </>
+            ) : (
+              <>
+                {projectEntities.map(({ project, chats: projectChats }) => {
+                  const projectFolded = isProjectFolded(machine.machineId, project.projectKey);
+                  const projectNeeds = Number(project.needsMeCount || 0);
+                  const summary =
+                    isActiveMachine && Array.isArray(app?.summaries)
+                      ? app.summaries.find((s: any) => s?.projectKey === project.projectKey)
+                      : undefined;
+                  const needsCount = summary ? Number(summary.needsMe || 0) : projectNeeds;
+                  const inProgressCount = summary ? Number(summary.inProgress || 0) : 0;
+                  const totalCount = summary ? Number(summary.total || 0) : Number(project.activeDemandCount || 0);
+                  const orderedProjectChats = [...projectChats].sort(
+                    (a, b) => Number(b.branch === 'main') - Number(a.branch === 'main')
+                  );
+                  const subGroups: Array<{ key: string; branch: string; sub: string; xs: PanoramaChat[] }> = [];
+                  const subGroupIndex = new Map<string, number>();
+                  for (const chat of orderedProjectChats) {
+                    const branchRaw = chat.branch || '';
+                    const subRaw = chat.subtopic || chat.branch || '';
+                    const subKey = JSON.stringify([branchRaw, subRaw]);
+                    let index = subGroupIndex.get(subKey);
+                    if (index === undefined) {
+                      index = subGroups.length;
+                      subGroupIndex.set(subKey, index);
+                      subGroups.push({ key: subKey, branch: branchRaw.trim(), sub: subRaw.trim(), xs: [] });
+                    }
+                    subGroups[index]!.xs.push(chat);
+                  }
+                  return (
+                    <div className="fedMachineProject" key={project.projectKey}>
+                      <div className="fedMachineProjectRow">
                         <button
                           type="button"
-                          className="projectNav fedProjectNav"
-                          aria-pressed={Boolean(isActiveMachine && app?.project === project.projectKey)}
-                          aria-label={`打开 ${project.displayName} 任务空间`}
+                          className="fedProjectNameBtn grow"
+                          aria-expanded={!projectFolded}
                           title={project.directory || project.projectKey}
-                          onClick={() => {
-                            openProject(machine, project);
-                            app?.mob?.(false);
-                          }}
+                          onClick={() => toggleProject(machine.machineId, project.projectKey)}
                         >
-                          <Columns3 aria-hidden="true" />
-                          <span className="grow">任务空间</span>
-                          {needsCount > 0 && <small className="attn">{displayCount(needsCount)} 待处理</small>}
-                          {inProgressCount > 0 && (
-                            <small title="推进中">
-                              <Activity aria-hidden="true" />
-                              {displayCount(inProgressCount)}
-                            </small>
+                          {projectFolded ? <ChevronRight aria-hidden="true" /> : <ChevronDown aria-hidden="true" />}
+                          <Folder aria-hidden="true" />
+                          <span className="cut grow">{project.displayName}</span>
+                          {projectFolded && !archived && projectNeeds > 0 && (
+                            <small className="fedProjectNeed">!{displayCount(projectNeeds)}</small>
                           )}
-                          {totalCount > 0 && <small title="总任务">{displayCount(totalCount)}</small>}
+                          {projectChats.length > 0 && <small className="fedProjectCount">{projectChats.length}</small>}
                         </button>
+                        {!archived && (
+                          <button
+                            type="button"
+                            className="fedProjectAddBtn"
+                            aria-label={`在 ${project.displayName} 新建对话`}
+                            title={offline ? '机器离线，无法新建对话' : `在 ${project.displayName} 新建对话`}
+                            disabled={offline}
+                            onClick={() => {
+                              if (!offline) startNewChat(machine, project.directory || project.projectKey);
+                            }}
+                          >
+                            <Plus aria-hidden="true" />
+                          </button>
+                        )}
+                      </div>
+                      {!projectFolded && (
+                        <div className="fedProjectBody">
+                          {!archived && (
+                            <button
+                              type="button"
+                              className="projectNav fedProjectNav"
+                              aria-pressed={Boolean(isActiveMachine && app?.project === project.projectKey)}
+                              aria-label={`打开 ${project.displayName} 任务空间`}
+                              title={project.directory || project.projectKey}
+                              onClick={() => {
+                                openProject(machine, project);
+                                app?.mob?.(false);
+                              }}
+                            >
+                              <Columns3 aria-hidden="true" />
+                              <span className="grow">任务空间</span>
+                              {needsCount > 0 && <small className="attn">{displayCount(needsCount)} 待处理</small>}
+                              {inProgressCount > 0 && (
+                                <small title="推进中">
+                                  <Activity aria-hidden="true" />
+                                  {displayCount(inProgressCount)}
+                                </small>
+                              )}
+                              {totalCount > 0 && <small title="总任务">{displayCount(totalCount)}</small>}
+                            </button>
+                          )}
+                          {subGroups.length > 0 && (
+                            <div className="fedProjectChats">
+                              {subGroups.map(({ key: subKey, branch, sub, xs }) => {
+                                if (!sub) return <Fragment key={subKey}>{xs.map(renderChatRow)}</Fragment>;
+                                const subFoldKey = subGroupFoldKey(machine.machineId, project.projectKey, branch, sub);
+                                const subFolded = isSubGroupFolded(subFoldKey);
+                                return (
+                                  <section className="branchGroup sub fedSubGroup" key={subKey}>
+                                    <div className="groupHead line">
+                                      <button
+                                        type="button"
+                                        className="grow fedSubGroupBtn"
+                                        aria-expanded={!subFolded}
+                                        onClick={() => toggleSubGroup(subFoldKey)}
+                                      >
+                                        {subFolded ? <ChevronRight aria-hidden="true" /> : <ChevronDown aria-hidden="true" />}
+                                        {xs.some((x) => x.isWorktree) ? (
+                                          <Waypoints aria-hidden="true" />
+                                        ) : (
+                                          <GitBranch aria-hidden="true" />
+                                        )}
+                                        <span className="branchLabel grow">
+                                          <span className="cut" title={sub}>
+                                            {sub}
+                                          </span>
+                                          {branch && branch !== sub && (
+                                            <code title={branch} className="cut actual">
+                                              {branch}
+                                            </code>
+                                          )}
+                                        </span>
+                                      </button>
+                                      {!archived && (
+                                        <button
+                                          type="button"
+                                          className="fedProjectAddBtn"
+                                          aria-label={`在 ${sub} 新建对话`}
+                                          title={offline ? '机器离线，无法新建对话' : `在 ${sub} 新建对话`}
+                                          disabled={offline}
+                                          onClick={() => {
+                                            if (!offline) {
+                                              startNewChat(
+                                                machine,
+                                                xs[0]?.directory || project.directory || project.projectKey,
+                                                {
+                                                  main: xs[0]?.topic || undefined,
+                                                  sub: xs[0]?.subtopic || undefined,
+                                                  branch: branch || undefined
+                                                }
+                                              );
+                                            }
+                                          }}
+                                        >
+                                          <Plus aria-hidden="true" />
+                                        </button>
+                                      )}
+                                    </div>
+                                    {!subFolded && <div className="fedSubChats">{xs.map(renderChatRow)}</div>}
+                                  </section>
+                                );
+                              })}
+                            </div>
+                          )}
+                        </div>
                       )}
-                      {visible.length > 0 && <div className="fedProjectChats">{visible.map(renderChatRow)}</div>}
                     </div>
-                  )}
-                </div>
-              );
-            })}
-            {visibleUngrouped.length > 0 && (
-              <div className="fedMachineUngrouped">{visibleUngrouped.map(renderChatRow)}</div>
-            )}
-            {offline && needs > 0 && (
-              <small className="fedGroupOfflineHistory">
-                离线快照 {machineOfflineStatusText(machine)} · 上次待处理 !{displayCount(needs)}
-              </small>
-            )}
-            {chats.length === 0 && projectEntities.length === 0 && (
-              <small className="fedGroupEmpty">暂无对话</small>
-            )}
-            {hiddenChatCount > 0 && (
-              <button
-                type="button"
-                className="fedExpandMachineAll"
-                onClick={() =>
-                  setExpandedAll((prev) => ({ ...prev, [machine.machineId]: true }))
-                }
-              >
-                展开此机全部 ({chats.length})
-              </button>
-            )}
-            {allExpanded && hiddenChatCount === 0 && chats.length > previewLimit && (
-              <button
-                type="button"
-                className="fedExpandMachineAll"
-                onClick={() =>
-                  setExpandedAll((prev) => ({ ...prev, [machine.machineId]: false }))
-                }
-              >
-                收起此机对话
-              </button>
-            )}
-            {visibleChatCount > 0 && visibleChatCount <= previewLimit && chats.length > previewLimit && (
-              <small className="fedGroupCountHint">已显示 {visibleChatCount} / {chats.length}</small>
+                  );
+                })}
+                {ungroupedChats.length > 0 && (
+                  <div className="fedMachineUngrouped">{ungroupedChats.map(renderChatRow)}</div>
+                )}
+                {shouldRenderEmpty && <small className="fedGroupEmpty">暂无对话</small>}
+              </>
             )}
             {quickActive && projectEntities.length === 0 && chats.length === 0 && (
               <div className="line fedGroupQuickActions">
                 <small className="grow">该机器当前没有待处理项</small>
               </div>
+            )}
+            {offline && needs > 0 && (
+              <small className="fedGroupOfflineHistory">
+                离线快照 {machineOfflineStatusText(machine)} · 上次待处理 !{displayCount(needs)}
+              </small>
             )}
           </div>
         )}
