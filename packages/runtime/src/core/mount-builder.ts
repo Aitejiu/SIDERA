@@ -170,6 +170,7 @@ interface PendingSymlink {
   readonly targetAbsPath: string;
   readonly linkRelPath: string;
   readonly kind?: 'file' | 'dir';
+  readonly copyFileInOsSandbox?: boolean;
 }
 
 interface ConfigBuffer {
@@ -242,13 +243,23 @@ export class MountBuilder implements MountCanvas {
     return absPath;
   }
 
-  ensureSymlink(targetAbsPath: string, linkRelPath: string, kind?: 'file' | 'dir'): void {
+  ensureSymlink(
+    targetAbsPath: string,
+    linkRelPath: string,
+    kind?: 'file' | 'dir',
+    options?: { readonly copyFileInOsSandbox?: boolean }
+  ): void {
     if (!targetAbsPath || targetAbsPath.includes('\0') || !path.isAbsolute(targetAbsPath)) {
       throw new RuntimeMountError(`Symlink target must be an absolute path: "${targetAbsPath}"`);
     }
     // Validate containment upfront
     resolveInside(this.profileDir, linkRelPath);
-    this.symlinks.set(linkRelPath, { targetAbsPath, linkRelPath, kind });
+    this.symlinks.set(linkRelPath, {
+      targetAbsPath,
+      linkRelPath,
+      kind,
+      ...(options?.copyFileInOsSandbox === true ? { copyFileInOsSandbox: true } : {})
+    });
   }
 
   seedSanitizedConfig(spec: ConfigSanitizationRule): boolean {
@@ -407,6 +418,34 @@ export class MountBuilder implements MountCanvas {
       fs.mkdirSync(path.dirname(linkAbsPath), { recursive: true, mode: 0o700 });
 
       const existingStat = lstatSafe(linkAbsPath);
+      const targetStat = statSafe(entry.targetAbsPath);
+      const materializeIsolatedCopy =
+        this.effectivePermissions.mechanism === 'os-sandbox' &&
+        entry.copyFileInOsSandbox === true &&
+        targetStat?.isFile() === true;
+
+      if (materializeIsolatedCopy) {
+        if (existingStat?.isDirectory()) {
+          throw new RuntimeMountError(
+            `Refusing to replace real directory with isolated credential file at "${linkAbsPath}"`
+          );
+        }
+        const tmpPath = `${linkAbsPath}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
+        try {
+          fs.copyFileSync(entry.targetAbsPath, tmpPath);
+          fs.chmodSync(tmpPath, 0o600);
+          fs.renameSync(tmpPath, linkAbsPath);
+        } catch (err) {
+          try {
+            fs.unlinkSync(tmpPath);
+          } catch {
+            // Ignore temp cleanup failure when the copy never created the file.
+          }
+          throw err;
+        }
+        continue;
+      }
+
       if (existingStat !== null) {
         if (existingStat.isSymbolicLink()) {
           if (fs.readlinkSync(linkAbsPath) === entry.targetAbsPath) {
@@ -422,7 +461,6 @@ export class MountBuilder implements MountCanvas {
         }
       }
 
-      const targetStat = statSafe(entry.targetAbsPath);
       const linkType: 'dir' | 'file' = entry.kind ?? (targetStat?.isDirectory() ? 'dir' : 'file');
       fs.symlinkSync(entry.targetAbsPath, linkAbsPath, linkType);
     }

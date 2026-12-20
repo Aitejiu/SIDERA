@@ -46,7 +46,9 @@ export const authMountModule: MountModule = {
         }
         continue;
       }
-      builder.ensureSymlink(sourceAbs, link.targetRelPath);
+      builder.ensureSymlink(sourceAbs, link.targetRelPath, link.kind, {
+        copyFileInOsSandbox: true
+      });
     }
 
     for (const rule of ctx.harness.configSanitization ?? []) {

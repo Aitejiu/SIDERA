@@ -505,7 +505,12 @@ export interface MountCanvas {
   readonly hostEnv: NodeJS.ProcessEnv;
   resolveProfilePath(relPath: string): string;
   ensureDir(relPath: string, mode?: number): string;
-  ensureSymlink(targetAbsPath: string, linkRelPath: string): void;
+  ensureSymlink(
+    targetAbsPath: string,
+    linkRelPath: string,
+    kind?: 'file' | 'dir',
+    options?: { readonly copyFileInOsSandbox?: boolean }
+  ): void;
   seedSanitizedConfig(spec: ConfigSanitizationRule): boolean;
   mergeJson(relPath: string, patch: Readonly<Record<string, unknown>>): void;
   mergeToml(relPath: string, patch: Readonly<Record<string, unknown>>): void;

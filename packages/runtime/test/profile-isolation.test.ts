@@ -141,4 +141,75 @@ fast_mode = true
     expect(raw).not.toContain('CLAUDE_CODE_DISABLE_AUTO_MEMORY');
     expect(fs.statSync(settingsPath).mode & 0o777).toBe(0o600);
   });
+
+  it('materializes isolated 0600 credential file copies under os-sandbox and restores symlinks in full-access', async () => {
+    const fakeHome = makeTempDir('sdr-credcopy-home-');
+    const profileRoot = makeTempDir('sdr-credcopy-prof-');
+    const hostAuthPath = path.join(fakeHome, '.pi', 'agent', 'auth.json');
+    const hostAuthContent = JSON.stringify({
+      'opencode-go': { type: 'api_key', key: 'host-secret' }
+    });
+    writeFile(hostAuthPath, hostAuthContent);
+
+    const driver = createScriptedDriver();
+    const runtime = createRuntime({
+      driver,
+      hostHome: fakeHome,
+      hostEnv: { PATH: process.env.PATH ?? '' }
+    });
+
+    // Session 1: full-access keeps a symlink to the host credential file.
+    const s1 = await runtime.openSession({
+      runtimeId: 'pi',
+      cwd: profileRoot,
+      profileRoot
+    });
+    expect(s1.effectivePermissions.mechanism).toBe('bypass');
+    const profileDir1 = driver.getLastOpenInput('pi')!.profileDir;
+    const authPath1 = path.join(profileDir1, 'auth.json');
+    expect(fs.lstatSync(authPath1).isSymbolicLink()).toBe(true);
+    expect(fs.readlinkSync(authPath1)).toBe(path.resolve(hostAuthPath));
+    await s1.dispose();
+
+    // Session 2: os-sandbox atomically replaces the symlink with a real 0600 file copy.
+    const s2 = await runtime.openSession({
+      runtimeId: 'pi',
+      cwd: profileRoot,
+      profileRoot,
+      permissions: { mode: 'read-only' }
+    });
+    expect(s2.effectivePermissions).toEqual({
+      requestedMode: 'read-only',
+      mechanism: 'os-sandbox'
+    });
+    const profileDir2 = driver.getLastOpenInput('pi')!.profileDir;
+    expect(profileDir2).toBe(profileDir1);
+    const authPath2 = path.join(profileDir2, 'auth.json');
+    const copyStat = fs.lstatSync(authPath2);
+    expect(copyStat.isSymbolicLink()).toBe(false);
+    expect(copyStat.isFile()).toBe(true);
+    expect(copyStat.mode & 0o777).toBe(0o600);
+    expect(fs.realpathSync(authPath2).startsWith(`${fs.realpathSync(profileDir2)}${path.sep}`)).toBe(
+      true
+    );
+    expect(fs.readFileSync(authPath2, 'utf8')).toBe(hostAuthContent);
+
+    fs.writeFileSync(authPath2, '{"mutated":"profile-copy-only"}', 'utf8');
+    expect(fs.readFileSync(hostAuthPath, 'utf8')).toBe(hostAuthContent);
+    await s2.dispose();
+
+    // Session 3: full-access restores the symlink to the untouched host credential file.
+    const s3 = await runtime.openSession({
+      runtimeId: 'pi',
+      cwd: profileRoot,
+      profileRoot
+    });
+    expect(s3.effectivePermissions.mechanism).toBe('bypass');
+    const profileDir3 = driver.getLastOpenInput('pi')!.profileDir;
+    const authPath3 = path.join(profileDir3, 'auth.json');
+    expect(fs.lstatSync(authPath3).isSymbolicLink()).toBe(true);
+    expect(fs.readlinkSync(authPath3)).toBe(path.resolve(hostAuthPath));
+    expect(fs.readFileSync(authPath3, 'utf8')).toBe(hostAuthContent);
+    await s3.dispose();
+  });
 });
