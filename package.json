@@ -1,0 +1,28 @@
+{
+  "name": "sidera-cleanroom",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "description": "SIDERA Cleanroom Four-Layer Composable AI Agent Platform",
+  "engines": {
+    "node": ">=24.16.0"
+  },
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "build": "tsc -b",
+    "typecheck": "tsc -b",
+    "check:boundaries": "node scripts/check-boundaries.mjs",
+    "test": "vitest run",
+    "verify:pack": "node scripts/verify-packed-runtime.mjs",
+    "check": "npm run build && npm run check:boundaries && npm run test"
+  },
+  "devDependencies": {
+    "@types/node": "24.19.2",
+    "tsx": "4.23.15",
+    "typescript": "5.9.3",
+    "vitest": "3.2.7"
+  }
+}

@@ -1,0 +1,14 @@
+node_modules/
+dist/
+.vite/
+coverage/
+docs/private/
+.env
+.env.*
+!.env.example
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+*.tgz
+.DS_Store
