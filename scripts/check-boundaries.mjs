@@ -24,6 +24,7 @@ import { fileURLToPath } from 'node:url';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '..');
 const LOCKED_L1_COMMIT = '5d559193dc4f8ebe5fadde42cb494f36d727b06e';
+const LOCKED_L2_COMMIT = '4bfd0cf182e75bd9ceae3ea7f274d061b92d8f3e';
 
 const LAYER_RANK = new Map([
   ['packages/runtime', 1],
@@ -372,6 +373,77 @@ for (const ws of workspaces) {
         }
       }
 
+      // 7c. L3 (@sidera/orchestration) specific rules
+      if (ws.wsRel === 'packages/orchestration') {
+        if (FORBIDDEN_L2_PACKAGES.has(spec)) {
+          violations.push(
+            `${relRepo}: package "${spec}" is forbidden in L3 @sidera/orchestration (headless 0-DB / 0-HTTP / 0-UI rule).`
+          );
+        }
+        if (spec === '@sidera/runtime' || spec.startsWith('@sidera/runtime/')) {
+          violations.push(
+            `${relRepo}: L3 @sidera/orchestration must not import L1 "${spec}" directly; go through L2 via ActorPort ("src/adapters/l2-actor.ts").`
+          );
+        }
+        if (isSrcFile) {
+          if (
+            (spec === '@sidera/agent' || spec.startsWith('@sidera/agent/')) &&
+            relRepo !== 'packages/orchestration/src/adapters/l2-actor.ts'
+          ) {
+            violations.push(
+              `${relRepo}: "@sidera/agent" inside L3 src is strictly isolated to single-file seam "packages/orchestration/src/adapters/l2-actor.ts" (use ActorPort elsewhere).`
+            );
+          }
+
+          const orchSrcDir = path.join(ws.absDir, 'src');
+          const relOrchSrc = toPosix(path.relative(orchSrcDir, file));
+          if (spec.startsWith('.')) {
+            const resolved = resolveImportTarget(file, spec);
+            if (resolved && resolved.startsWith(`${orchSrcDir}${path.sep}`)) {
+              const targetRelSrc = toPosix(path.relative(orchSrcDir, resolved));
+
+              if (
+                relOrchSrc.startsWith('contracts/') &&
+                !targetRelSrc.startsWith('contracts/')
+              ) {
+                violations.push(
+                  `${relRepo}: L3 contracts file cannot import implementation file "src/${targetRelSrc}".`
+                );
+              }
+
+              if (
+                relOrchSrc.startsWith('primitives/') &&
+                relOrchSrc !== 'primitives/index.ts'
+              ) {
+                const fromPrim = relOrchSrc
+                  .slice('primitives/'.length)
+                  .split('/')[0]
+                  ?.replace(/\.(?:ts|tsx|js|mjs)$/, '');
+                if (
+                  targetRelSrc.startsWith('primitives/') &&
+                  targetRelSrc !== 'primitives/index.ts'
+                ) {
+                  const toPrim = targetRelSrc
+                    .slice('primitives/'.length)
+                    .split('/')[0]
+                    ?.replace(/\.(?:ts|tsx|js|mjs)$/, '');
+                  if (fromPrim && toPrim && fromPrim !== toPrim) {
+                    violations.push(
+                      `${relRepo}: L3 orthogonal primitive "${fromPrim}" cannot import sibling primitive "${toPrim}" ("src/${targetRelSrc}").`
+                    );
+                  }
+                }
+                if (targetRelSrc.startsWith('adapters/') || targetRelSrc.startsWith('core/')) {
+                  violations.push(
+                    `${relRepo}: L3 primitive "${fromPrim}" cannot import "${targetRelSrc}" (primitives depend only on contracts and Node built-ins).`
+                  );
+                }
+              }
+            }
+          }
+        }
+      }
+
       // 8. L4 sibling panel isolation
       if (ws.rank === 4 && isSrcFile && spec.startsWith('.')) {
         const panelsDir = path.join(ws.absDir, 'src', 'panels');
@@ -407,7 +479,7 @@ for (const ws of workspaces) {
   }
 }
 
-// 10. Locked L1 Freeze Guard (packages/runtime must remain 0-diff relative to LOCKED_L1_COMMIT unless explicitly bumped after approved L1 RFC)
+// 10. Locked L1 & L2 Freeze Guards (lower layers must remain 0-diff unless explicitly bumped after approved RFC)
 try {
   const l1CommittedDiff = execFileSync(
     'git',
@@ -426,6 +498,26 @@ try {
   }
 } catch (err) {
   violations.push(`packages/runtime: failed to verify L1 freeze diff (${err.message})`);
+}
+
+try {
+  const l2CommittedDiff = execFileSync(
+    'git',
+    ['diff', LOCKED_L2_COMMIT, '--', 'packages/agent'],
+    { cwd: repoRoot, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }
+  ).trim();
+  const l2WorkingStatus = execFileSync(
+    'git',
+    ['status', '--porcelain', '--', 'packages/agent'],
+    { cwd: repoRoot, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }
+  ).trim();
+  if (l2CommittedDiff.length > 0 || l2WorkingStatus.length > 0) {
+    violations.push(
+      `packages/agent: unauthorized modification detected relative to locked L2 commit ${LOCKED_L2_COMMIT}. Revert packages/agent changes and submit an explicit L2 change request first.`
+    );
+  }
+} catch (err) {
+  violations.push(`packages/agent: failed to verify L2 freeze diff (${err.message})`);
 }
 
 if (violations.length > 0) {

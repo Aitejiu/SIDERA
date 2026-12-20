@@ -137,27 +137,34 @@
 
 ### 2.3 L3：`@sidera/orchestration`（`packages/orchestration`）—— Stage 3 目标
 
-- **核心能力清单**：
-  1. **通讯与唤醒积木 (`messaging/`)**：1 对 1 私信收件箱与多对多频道；内置发言仲裁器（`@mention` 点名或主持人路由）、最大无人值守接力跳数熔断（`maxAutonomousHops`，防无限互聊烧穿额度）、静默窗口消息合并。
-  2. **代码工位隔离积木 (`workspaces/`)**：讨论空间与写权限解耦；提供独立 Git Worktree 创建/回收、目录排他写锁租约（`WorkspaceLease`）及基于隐藏 Git Ref 的回合文件快照与 `+additions/-deletions` Diff 统计。
-  3. **公共任务白板积木 (`task-board/`)**：带乐观锁版本号（`revision`）与前置依赖 DAG 的需求/子任务状态板及方案黑板（`blackboard`）。
-  4. **组织权限裁剪积木 (`authority/`)**：按会话动态注入编排工具权限（如允许总管派单/建临时角色、锁死审查官只读与零派单）。
-  5. **可插拔协作配方 (`recipes/`)**：调用上述 4 块积木拼出不同协作流——如 `supervisor-workers`（Orca 式主控 + 隔离分支执行 + 独立审查闭环）、`roundtable`（Raft 式多专家圆桌讨论）、`pair-review`（开发 × 审查双人乒乓收敛）。
+- **核心定位**：**只提供多 Agent 协同的 5 个正交通用底层零件，零绑定固定业务工作流**（无论是 Orca 父子拆任务、Raft 多人圆桌群聊，还是开发 × 独立只读审查闭环，均由调用方自由选用这 5 个零件组合完成，后续新增任何协作玩法无需改动 L3 核心代码）。
+- **核心能力清单（5 大彼此隔离的正交原语）**：
+  1. **席位与权限上限 (`primitives/seats/`)**：逻辑席位注册（角色身份、目标 Runtime/Profile/Model、并发上限、挂起开关 `onHold`）+ **委派权限单调收窄**（`narrowPermissions`：只读席位派生或触发的任何子动作仍强制只读，绝不越权）。
+  2. **消息与频道总线 (`primitives/bus/`)**：点对点类型化信箱（`MessageAct`: `request | query | propose | inform | agree | refuse | done | note`、`sendKey` 同轮幂等去重、`maxAutonomousHops` 防无限乒乓死循环、截止时间戳 `settleInbox` 防收尾交错吞信并自动退回 `unanswered[]`）+ 公共讨论频道（内置 `mention_only` 点名、`moderator` 主持人路由、`round_robin` 轮流发言 3 种防全员抢话爆炸阀门）。
+  3. **任务图与归属租约锁 (`primitives/tasks/`)**：任务 DAG 就绪推导与环检测、乐观锁版本号（`revision` CAS）、单次执行租约（`DispatchLease` + `leaseEpoch` 过期围栏）、区分自报待审（`in_review`）与验收完成（`completed`）、同链路连续 3 次失败自动熔断（`circuit_broken`）以及共享键值黑板（`Blackboard`）。
+  4. **工作目录隔离 (`primitives/worktrees/`)**：同目录排他写锁（允许多只读共享、拒绝双写冲突）+ Git Worktree 自动分配/Diff 统计/清理（要求 `worktree` 隔离但建不出时**显式报错拒绝 Fail-Closed**，绝不静默混写主目录）。
+  5. **事件唤醒与人工卡点 (`primitives/wake-and-gates/`)**：空闲零轮询、突发来信合并单轮唤醒调度器 + 一等公民人工/协调者卡点（`DecisionGate`：挂起关联任务防下游抢跑，拍板解决后按事件精准唤醒）。
+- **不做什么**：不写死任何单一团队套路、不直接引 `@sidera/runtime` 或 OAR、不管单 Agent 内部技能/压缩/跨 CLI 历史（归 L2）、0 数据库 / 0 Web HTTP 框架 / 0 UI。
 - **标准包目录结构**：
   ```text
   packages/orchestration/
   ├── package.json
   ├── src/
-  │   ├── index.ts
-  │   ├── contracts/                        # ActorPort, Channel, Lease, TaskCard, AuthorityPolicy
+  │   ├── index.ts                          # 唯一公开入口（导出 contracts + createOrchestrationHub + 5 大原语）
+  │   ├── contracts/                        # 纯 TS 接口：ActorPort, OrchestrationStorePort, Seat, Mail, Channel, Task, Gate 等
   │   ├── adapters/
   │   │   ├── l2-actor.ts                   # 【全包唯一允许 import '@sidera/agent' 处】
-  │   │   └── fake-actor.ts                 # 纯内存假 Actor（毫秒级压测百轮并发调度）
-  │   ├── messaging/                        # 收件箱、共享频道、发言仲裁与跳数熔断器
-  │   ├── workspaces/                       # Git Worktree 工位管理、排他写租约与回合 Git Diff 快照
-  │   ├── task-board/                       # 乐观锁任务 DAG 与需求黑板
-  │   ├── authority/                        # 组织级权限裁剪与审批门禁（plan_gate / merge_gate）
-  │   └── recipes/                          # 薄组合配方（supervisor-workers, roundtable, pair-review）
+  │   │   ├── fake-actor.ts                 # 零 L2 依赖纯内存确定性多 Actor 假宿主（毫秒级并发单测）
+  │   │   └── fs-orchestration-store.ts     # 默认纯文件原子存储（state.json + events.jsonl + mailboxes/ + channels/）
+  │   ├── primitives/                       # 【5 大正交通用零件 —— 兄弟原语目录间严禁互相 import！】
+  │   │   ├── seats/                        #   1. 席位登记与权限单调收窄
+  │   │   ├── bus/                          #   2. 点对点信箱 (settleInbox/hops) 与防惊群公共频道
+  │   │   ├── tasks/                        #   3. 乐观锁任务 DAG、leaseEpoch 归属锁、3 次熔断与共享黑板
+  │   │   ├── worktrees/                    #   4. 排他写目录租约、Fail-Closed Git Worktree 与回合 Diff 统计
+  │   │   └── wake-and-gates/               #   5. 零轮询事件合并唤醒队列与人工/协调者 DecisionGate
+  │   └── core/                             # 薄协调微内核
+  │       ├── hub.ts                        #   组装 5 大原语与事件驱动唤醒闭环
+  │       └── coordination-mcp-server.ts    #   按席位/租约独立 Bearer 鉴权的本地协同 MCP 工具集
   └── test/
   ```
 
@@ -207,8 +214,8 @@
 | **8. 给所有 CLI 增加一种新的通用内置增强能力**（如统一待办检查器、统一浏览器截图工具） | **L2** | 新建 `packages/agent/src/plugins/<new-plugin>/`（通过 `onBeforeMount` 注入本地 MCP + 提示词） | `L1`、`L2 core/`、`L3`、`L4` |
 | **9. 修改 `SKILL.md` 校验规则，或增加新的本机技能/MCP 导入来源路径** | **L2** | `packages/agent/src/assets/skill-registry.ts` 或 `mcp-registry.ts` | `L1`、`L2 core/handoff/plugins`、`L3`、`L4` |
 | **10. 把会话账本默认存储从本地 `.jsonl` 换成远端对象存储或 SQLite** | **L2 / L4** | 新增 1 个实现 `SessionStorePort` 的 Adapter 文件并在装配处注入 | `L1`、`L2 core/handoff/plugins`、`L3` |
-| **11. 新增一种多智能体协作模式**（如从“总管派单制”增加“三方辩论评审团”或“DAG 流水线”） | **L3** | 新建 `packages/orchestration/src/recipes/<new-recipe>.ts`（组合既有 4 积木） | `L1`、`L2`、`L3` 四大基础积木内部 |
-| **12. 调整多 Agent 群聊的防死循环跳数上限或 `@mention` 抢答仲裁规则** | **L3** | `packages/orchestration/src/messaging/` | `L1`、`L2`、`L3 workspaces/task-board` |
-| **13. 调整多 Agent 并行改代码时的 Git Worktree 分支命名或写锁租约超时机制** | **L3** | `packages/orchestration/src/workspaces/` | `L1`、`L2`、`L3 messaging/task-board` |
+| **11. 组合一种新的多智能体协作玩法**（如父子拆任务、多人圆桌群聊、开发×审查双人闭环） | **L4（或外部消费方）** | 直接在应用侧/脚本中按需组合调用 `@sidera/orchestration` 的 5 大公开原语 API | `L1`、`L2`、`L3` 全部核心代码 |
+| **12. 调整多 Agent 群聊的防死循环跳数上限或 `@mention`/主持人发言阀门** | **L3** | `packages/orchestration/src/primitives/bus/` | `L1`、`L2`、`L3` 其余 4 个原语目录 |
+| **13. 调整多 Agent 并行改代码时的 Git Worktree 分配或排他写目录锁机制** | **L3** | `packages/orchestration/src/primitives/worktrees/` | `L1`、`L2`、`L3` 其余 4 个原语目录 |
 | **14. 在界面上新增一个功能面板**（如“Prompt 实验室”面板或“检查 OAR/CLI 版本更新”设置卡片） | **L4** | `apps/web/src/panels/<new-panel>/`（+ `shell` 注册 1 行插槽） | `L1`、`L2`、`L3`、其余所有兄弟 UI 面板 |
 | **15. 修改跨机文件空投（Peer Share）、Web PTY 终端或手机扫码配对逻辑** | **L4** | `apps/server/src/sidecars/<sidecar>/` + `apps/web/src/panels/<panel>/` | `L1`、`L2`、`L3` 及 `chat/task-space` 面板 |

@@ -18,6 +18,7 @@
     "test": "vitest run",
     "verify:pack": "node scripts/verify-packed-runtime.mjs",
     "verify:pack:agent": "node scripts/verify-packed-agent.mjs",
+    "verify:pack:orchestration": "node scripts/verify-packed-orchestration.mjs",
     "check": "npm run build && npm run check:boundaries && npm run test"
   },
   "devDependencies": {
