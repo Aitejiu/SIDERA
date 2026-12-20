@@ -71,6 +71,7 @@ export function createEnvAndFileSecretStore(
   const storePath = path.join(dataDir, STORE_FILENAME);
   const keyPath = path.join(dataDir, MASTER_KEY_FILENAME);
   let cachedMasterKey: Buffer | null = null;
+  const resolvedEnvSecrets = new Set<string>();
 
   const getMasterKey = (): Buffer => {
     if (cachedMasterKey) return cachedMasterKey;
@@ -173,6 +174,7 @@ export function createEnvAndFileSecretStore(
       assertSecretKey(secretKey);
       const envValue = env[secretKey];
       if (typeof envValue === 'string' && envValue.length > 0) {
+        resolvedEnvSecrets.add(envValue);
         return envValue;
       }
       const map = readManagedMap();
@@ -211,11 +213,8 @@ export function createEnvAndFileSecretStore(
 
     redactSecrets(text: string, secrets?: readonly string[]): string {
       if (secrets) return redactSecrets(text, secrets);
-      const envSecrets = Object.entries(env)
-        .map(([, value]) => value)
-        .filter((value): value is string => typeof value === 'string' && value.length > 0);
       const managed = Object.values(readManagedMap());
-      return redactSecrets(text, [...envSecrets, ...managed]);
+      return redactSecrets(text, [...resolvedEnvSecrets, ...managed]);
     }
   };
 }

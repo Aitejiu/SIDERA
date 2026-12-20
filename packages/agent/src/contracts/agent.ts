@@ -117,6 +117,7 @@ export interface AgentSession {
     newRuntimeId: RuntimeId,
     options?: { readonly model?: string; readonly effort?: string }
   ): Promise<void>;
+  setProfile(profileId: string): Promise<void>;
   compact(options?: {
     readonly customPrompt?: string;
     readonly timeoutMs?: number;

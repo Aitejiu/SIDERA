@@ -3,7 +3,12 @@ import type {
   AgentCompactionResult,
   TurnExecutionResult
 } from './agent.js';
-import type { LedgerEntry, SessionState, SessionStorePort } from './session-store.js';
+import type {
+  AgentAttachment,
+  LedgerEntry,
+  SessionState,
+  SessionStorePort
+} from './session-store.js';
 import type { SecretStorePort } from './secret-store.js';
 import type {
   RuntimeCompactionMountConfig,
@@ -54,6 +59,8 @@ export interface BeforePromptPluginContext {
   readonly cleanUserText: string;
   readonly outgoingText: string;
   readonly images: readonly RuntimePromptImage[];
+  readonly attachments?: readonly AgentAttachment[];
+  readonly runtimeSession: RuntimeSessionPort;
   readonly state: SessionState;
   readonly profile: AgentProfile;
   readonly ledger: readonly LedgerEntry[];

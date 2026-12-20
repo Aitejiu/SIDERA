@@ -25,6 +25,8 @@ const MAX_STDIO_STDOUT_BYTES = 2 * 1024 * 1024;
 const MAX_STDIO_STDERR_BYTES = 4 * 1024;
 const DEFAULT_TIMEOUT_MS = 15_000;
 const MAX_TOOL_PAGES = 100;
+const SENSITIVE_KEY_REGEX =
+  /token|api[_-]?key|secret|authorization|password|passwd|credential|cookie|bearer|private[_-]?key/i;
 
 function asRecord(value: unknown): Record<string, unknown> | null {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -32,16 +34,27 @@ function asRecord(value: unknown): Record<string, unknown> | null {
     : null;
 }
 
+function addSecretValue(secrets: Set<string>, value: string): void {
+  if (value.length === 0) return;
+  secrets.add(value);
+  const bearerMatch = /^bearer\s+(.+)$/i.exec(value);
+  if (bearerMatch?.[1]) {
+    const token = bearerMatch[1].trim();
+    if (token.length > 0) secrets.add(token);
+  }
+}
+
 function collectSecrets(options: ProbeMcpServerOptions): string[] {
   const secrets = new Set<string>();
-  for (const value of Object.values(options.env ?? {})) {
-    if (typeof value === 'string' && value.length > 0) secrets.add(value);
-  }
-  for (const value of Object.values(options.headers ?? {})) {
-    if (typeof value === 'string' && value.length > 0) secrets.add(value);
-  }
   for (const value of options.secrets ?? []) {
-    if (typeof value === 'string' && value.length > 0) secrets.add(value);
+    if (typeof value === 'string') addSecretValue(secrets, value);
+  }
+  for (const source of [options.env, options.headers]) {
+    if (!source) continue;
+    for (const [key, value] of Object.entries(source)) {
+      if (typeof value !== 'string' || !SENSITIVE_KEY_REGEX.test(key)) continue;
+      addSecretValue(secrets, value);
+    }
   }
   return [...secrets];
 }

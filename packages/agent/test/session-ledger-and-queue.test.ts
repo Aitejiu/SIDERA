@@ -3,12 +3,14 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
+  AgentNotFoundError,
   AgentValidationError,
   createAgentWorkspace,
   createFakeRuntime,
   createFsSessionStore,
   type AgentPlugin,
-  type AgentSessionEvent
+  type AgentSessionEvent,
+  type RuntimePort
 } from '../src/index.js';
 
 const tempDirs: string[] = [];
@@ -69,15 +71,15 @@ describe('L2-A session microkernel, ledger, queue, plugins, and crash recovery',
       callId: 'big-call',
       toolName: 'read_file',
       status: 'completed',
-      blobId: 'big-call'
+      blobId: 'turn-1-big-call'
     });
     expect(first.toolSummaries[0]!.preview.length).toBeLessThanOrEqual(512);
     expect(first.fileChanges).toEqual([{ path: 'src/a.ts', kind: 'modify' }]);
     expect(first.usage?.total).toEqual({ inputTokens: 10, outputTokens: 5 });
     expect(first.contextUsage).toEqual({ tokens: 15, contextWindow: 1000 });
-    expect(await session.readBlob('big-call')).toBe(bigOutput);
+    expect(await session.readBlob('turn-1-big-call')).toBe(bigOutput);
 
-    const blobPath = path.join(dataDir, 'sessions', session.id, 'blobs', 'big-call.txt');
+    const blobPath = path.join(dataDir, 'sessions', session.id, 'blobs', 'turn-1-big-call.txt');
     expect(fs.existsSync(blobPath)).toBe(true);
     expect(fs.statSync(blobPath).mode & 0o777).toBe(0o600);
 
@@ -368,6 +370,234 @@ describe('L2-A session microkernel, ledger, queue, plugins, and crash recovery',
     await session.dispose();
     expect(hookLog).toContain('dispose');
     expect(fake.getActiveSessionCount()).toBe(0);
+    await workspace.dispose();
+  });
+
+  it('resumes previous native cursor on A -> B -> A return switch and retries without resume when a stale cursor fails', async () => {
+    const dataDir = makeTempDir('sdr-l2-delta-');
+    const cwd = makeTempDir('sdr-l2-delta-cwd-');
+    const fake = createFakeRuntime({
+      turns: [
+        { matchText: 'turn one', replyText: 'reply one' },
+        { matchText: 'turn two', replyText: 'reply two' },
+        { matchText: 'turn three', replyText: 'reply three' }
+      ]
+    });
+    const workspace = createAgentWorkspace({ dataDir, runtime: fake });
+    const session = await workspace.openSession({ cwd, runtimeId: 'claude' });
+    await session.send('turn one');
+    const nativeClaude = fake.getLastOpenedSession('claude')!.sessionId;
+    await session.switchRuntime('codex');
+    await session.send('turn two');
+    const nativeCodex = fake.getLastOpenedSession('codex')!.sessionId;
+    expect(nativeCodex).not.toBe(nativeClaude);
+    expect(session.state.turnCount).toBe(2);
+    expect(session.state.nativeCursors.claude?.syncedThroughTurn).toBe(1);
+
+    await session.switchRuntime('claude');
+    const third = await session.send('turn three');
+    expect(third.turnNumber).toBe(3);
+    const claudeOpens = fake.getOpenedSessions().filter((opened) => opened.runtimeId === 'claude');
+    expect(claudeOpens).toHaveLength(2);
+    expect(claudeOpens[1]?.options.resume).toBe(nativeClaude);
+    expect(session.state.nativeCursors.claude?.syncedThroughTurn).toBe(3);
+    expect(session.state.nativeCursors.codex?.syncedThroughTurn).toBe(2);
+    await session.dispose();
+    await workspace.dispose();
+
+    const staleDataDir = makeTempDir('sdr-l2-stale-');
+    const staleCwd = makeTempDir('sdr-l2-stale-cwd-');
+    const fake1 = createFakeRuntime({ turns: [{ matchText: 'one', replyText: 'r1' }] });
+    const ws1 = createAgentWorkspace({ dataDir: staleDataDir, runtime: fake1 });
+    const s1 = await ws1.openSession({ cwd: staleCwd, runtimeId: 'claude' });
+    await s1.send('one');
+    const sessionId = s1.id;
+    await s1.dispose();
+    await ws1.dispose();
+    const statePath = path.join(staleDataDir, 'sessions', sessionId, 'state.json');
+    const staleState = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+    staleState.nativeCursors.claude.nativeSessionId = 'stale-native-999';
+    fs.writeFileSync(statePath, `${JSON.stringify(staleState, null, 2)}\n`);
+
+    const fake2 = createFakeRuntime({ turns: [{ matchText: 'two', replyText: 'r2' }] });
+    const attempts: Array<string | undefined> = [];
+    const runtime: RuntimePort = {
+      listDescriptors: () => fake2.listDescriptors(),
+      getDescriptor: (id) => fake2.getDescriptor(id),
+      probe: (id) => fake2.probe(id),
+      probeAll: () => fake2.probeAll(),
+      authStatus: (id) => fake2.authStatus(id),
+      listModels: (id) => fake2.listModels(id),
+      accountUsage: (id) => fake2.accountUsage(id),
+      checkUpdate: (id) => fake2.checkUpdate(id),
+      async openSession(options) {
+        attempts.push(options.resume);
+        if (options.resume === 'stale-native-999') {
+          throw new Error('native session missing');
+        }
+        return fake2.openSession(options);
+      }
+    };
+    const ws2 = createAgentWorkspace({ dataDir: staleDataDir, runtime });
+    const s2 = await ws2.openSession({ sessionId });
+    const second = await s2.send('two');
+    expect(attempts).toEqual(['stale-native-999', undefined]);
+    expect(second.turnNumber).toBe(2);
+    expect(s2.state.nativeCursors.claude?.nativeSessionId).not.toBe('stale-native-999');
+    expect(s2.state.nativeCursors.claude?.nativeSessionId).toBe(
+      fake2.getLastOpenedSession('claude')!.sessionId
+    );
+    await s2.dispose();
+    await ws2.dispose();
+  });
+
+  it('sanitizes unsafe callIds into turn-scoped blob ids and caps retained events at 2000', async () => {
+    const dataDir = makeTempDir('sdr-l2-blob-');
+    const cwd = makeTempDir('sdr-l2-blob-cwd-');
+    const bigOutput = 'B'.repeat(5000);
+    const fake = createFakeRuntime({
+      turns: [
+        {
+          matchText: 'one',
+          replyText: 'r1',
+          toolCalls: [
+            { callId: 'subagent/call:1', toolName: 'read_file', outputText: bigOutput }
+          ]
+        },
+        {
+          matchText: 'two',
+          replyText: 'r2',
+          toolCalls: [{ callId: 'call-1', toolName: 'read_file', outputText: bigOutput }]
+        },
+        {
+          matchText: 'three',
+          replyText: 'r3',
+          deltas: Array.from({ length: 2100 }, (_, index) => `d${index}`)
+        }
+      ]
+    });
+    const workspace = createAgentWorkspace({ dataDir, runtime: fake });
+    const session = await workspace.openSession({ cwd, runtimeId: 'claude' });
+    const live: AgentSessionEvent[] = [];
+    session.events((event) => live.push(event));
+
+    const first = await session.send('one');
+    expect(first.toolSummaries[0]?.blobId).toBe('turn-1-subagent_call_1');
+    expect(await session.readBlob('turn-1-subagent_call_1')).toBe(bigOutput);
+    expect(
+      fs.existsSync(
+        path.join(dataDir, 'sessions', session.id, 'blobs', 'turn-1-subagent_call_1.txt')
+      )
+    ).toBe(true);
+
+    const second = await session.send('two');
+    expect(second.toolSummaries[0]?.blobId).toBe('turn-2-call-1');
+    expect(await session.readBlob('turn-2-call-1')).toBe(bigOutput);
+
+    await session.send('three');
+    expect(live.length).toBeGreaterThan(2000);
+    const replayed: AgentSessionEvent[] = [];
+    session.events((event) => replayed.push(event), { afterSeq: -1 })();
+    expect(replayed).toHaveLength(2000);
+    expect(replayed.at(-1)?.seq).toBe(live.at(-1)?.seq);
+    expect(replayed[0]!.seq).toBeGreaterThan(0);
+
+    await session.dispose();
+    await workspace.dispose();
+  });
+
+  it('passes attachments and runtimeSession to onBeforePrompt, and setProfile remounts profile skills/permissions when idle', async () => {
+    const dataDir = makeTempDir('sdr-l2-profile-');
+    const cwd = makeTempDir('sdr-l2-profile-cwd-');
+    const seenPrompts: Array<{
+      readonly attachments?: readonly { readonly path: string }[];
+      readonly hasRuntimeSession: boolean;
+    }> = [];
+    const plugin: AgentPlugin = {
+      id: 'attachment-observer',
+      onBeforePrompt(ctx) {
+        seenPrompts.push({
+          ...(ctx.attachments ? { attachments: ctx.attachments } : {}),
+          hasRuntimeSession: typeof ctx.runtimeSession.injectHistory === 'function'
+        });
+      }
+    };
+    const fake = createFakeRuntime({
+      turns: [
+        { matchText: 'one', replyText: 'r1' },
+        { matchText: 'two', replyText: 'r2' },
+        { matchText: 'three', barrierId: 'gate-profile', replyText: 'r3' }
+      ]
+    });
+    const workspace = createAgentWorkspace({ dataDir, runtime: fake, plugins: [plugin] });
+    const skillA = workspace.skills.upsertSkill({
+      slug: 'skill-a',
+      files: { 'SKILL.md': '---\nname: skill-a\ndescription: Skill A\n---\n' }
+    });
+    const skillB = workspace.skills.upsertSkill({
+      slug: 'skill-b',
+      files: { 'SKILL.md': '---\nname: skill-b\ndescription: Skill B\n---\n' }
+    });
+    workspace.profiles.upsertProfile({
+      id: 'profile-a',
+      name: 'Profile A',
+      description: 'Profile A',
+      appendSystemPrompt: 'profile A prompt',
+      skillSlugs: ['skill-a'],
+      mcpServerNames: [],
+      permissions: { mode: 'read-only' }
+    });
+    workspace.profiles.upsertProfile({
+      id: 'profile-b',
+      name: 'Profile B',
+      description: 'Profile B',
+      appendSystemPrompt: 'profile B prompt',
+      skillSlugs: ['skill-b'],
+      mcpServerNames: [],
+      permissions: { mode: 'full-access' }
+    });
+    const session = await workspace.openSession({
+      cwd,
+      runtimeId: 'claude',
+      profileId: 'profile-a'
+    });
+    const attachment = { path: '/tmp/example.txt', kind: 'text' as const };
+    await session.send('one', { attachments: [attachment] });
+    expect(seenPrompts[0]?.attachments).toEqual([attachment]);
+    expect(seenPrompts[0]?.hasRuntimeSession).toBe(true);
+    const firstOpen = fake.getLastOpenedSession('claude')!;
+    expect(firstOpen.options.instructions?.appendSystemPrompt).toContain('profile A prompt');
+    expect(firstOpen.options.permissions?.mode).toBe('read-only');
+    expect(firstOpen.options.skills?.entries).toEqual([
+      { slug: 'skill-a', sourceDir: skillA.sourceDir }
+    ]);
+    const nativeId = firstOpen.sessionId;
+
+    await expect(session.setProfile('missing-profile')).rejects.toThrow(AgentNotFoundError);
+    await session.setProfile('profile-b');
+    expect(session.profileId).toBe('profile-b');
+    expect(session.state.profileId).toBe('profile-b');
+    expect(session.state.nativeCursors.claude?.syncedThroughTurn).toBe(1);
+
+    await session.send('two');
+    const claudeOpens = fake.getOpenedSessions().filter((opened) => opened.runtimeId === 'claude');
+    expect(claudeOpens).toHaveLength(2);
+    const secondOpen = claudeOpens[1]!;
+    expect(secondOpen.options.resume).toBe(nativeId);
+    expect(secondOpen.options.instructions?.appendSystemPrompt).toContain('profile B prompt');
+    expect(secondOpen.options.instructions?.appendSystemPrompt).not.toContain('profile A prompt');
+    expect(secondOpen.options.permissions?.mode).toBe('full-access');
+    expect(secondOpen.options.skills?.entries).toEqual([
+      { slug: 'skill-b', sourceDir: skillB.sourceDir }
+    ]);
+
+    const thirdPromise = session.send('three');
+    await fake.waitForBarrier('gate-profile');
+    await expect(session.setProfile('profile-a')).rejects.toThrow(/turn is active/i);
+    fake.releaseBarrier('gate-profile');
+    await thirdPromise;
+
+    await session.dispose();
     await workspace.dispose();
   });
 });

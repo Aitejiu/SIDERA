@@ -56,6 +56,8 @@ type AgentEventPayload = AgentSessionEvent extends infer E
     : never
   : never;
 
+const MAX_RETAINED_EVENTS = 2000;
+
 interface ToolCallAccumulator {
   readonly callId: string;
   toolName: string;
@@ -180,6 +182,9 @@ class AgentSessionImpl implements AgentSession {
     const event = { ...payload, seq: this.eventSeq } as AgentSessionEvent;
     this.eventSeq += 1;
     this.retainedEvents.push(event);
+    if (this.retainedEvents.length > MAX_RETAINED_EVENTS) {
+      this.retainedEvents.splice(0, this.retainedEvents.length - MAX_RETAINED_EVENTS);
+    }
     for (const subscriber of [...this.subscribers]) {
       subscriber(event);
     }
@@ -336,10 +341,13 @@ class AgentSessionImpl implements AgentSession {
     }
 
     const cursor = this.stateValue.nativeCursors[runtimeId];
+    const supportsCrossCwdResume =
+      this.runtime.getDescriptor(runtimeId)?.supportsCrossCwdResume === true;
     const canResume =
       cursor !== undefined &&
-      cursor.syncedThroughTurn === this.stateValue.turnCount &&
-      path.resolve(cursor.cwd) === path.resolve(cwd);
+      cursor.syncedThroughTurn > 0 &&
+      cursor.syncedThroughTurn <= this.stateValue.turnCount &&
+      (path.resolve(cursor.cwd) === path.resolve(cwd) || supportsCrossCwdResume);
 
     const profileRoot = path.join(this.dataDir, 'sessions', this.id, 'runtime-profiles');
     const mountOptions: RuntimeOpenSessionOptions = {
@@ -355,7 +363,20 @@ class AgentSessionImpl implements AgentSession {
       ...(Object.keys(permissionInput).length > 0 ? { permissions: permissionInput } : {})
     };
 
-    const runtimeSession = await this.runtime.openSession(mountOptions);
+    let runtimeSession: RuntimeSessionPort;
+    try {
+      runtimeSession = await this.runtime.openSession(mountOptions);
+    } catch (err) {
+      if (mountOptions.resume === undefined) throw err;
+      const { [runtimeId]: _staleCursor, ...remainingCursors } = this.stateValue.nativeCursors;
+      await this.persistState({
+        ...this.stateValue,
+        nativeCursors: remainingCursors,
+        updatedAt: new Date().toISOString()
+      });
+      const { resume: _staleResume, ...retryOptions } = mountOptions;
+      runtimeSession = await this.runtime.openSession(retryOptions);
+    }
     this.runtimeSession = runtimeSession;
     this.activePlugins = activePlugins;
     this.unsubscribeRuntime = runtimeSession.events((event) => {
@@ -455,6 +476,8 @@ class AgentSessionImpl implements AgentSession {
         cleanUserText: text,
         outgoingText,
         images,
+        ...(attachments && attachments.length > 0 ? { attachments: [...attachments] } : {}),
+        runtimeSession,
         state: this.snapshotState(),
         profile,
         ledger: ledgerBefore
@@ -517,7 +540,11 @@ class AgentSessionImpl implements AgentSession {
       let preview = '';
       let blobId: string | undefined;
       if (shouldOffloadToolOutput(call.outputText)) {
-        blobId = callId;
+        const sanitizedCallId = call.callId
+          .replace(/[^A-Za-z0-9._-]+/g, '_')
+          .replace(/\.{2,}/g, '_')
+          .slice(0, 120);
+        blobId = `turn-${turnNumber}-${sanitizedCallId}`;
         await this.sessionStore.writeBlob(this.id, blobId, call.outputText ?? '');
         preview = createToolPreview(call.outputText);
       } else {
@@ -812,6 +839,28 @@ class AgentSessionImpl implements AgentSession {
       fromRuntimeId,
       toRuntimeId: newRuntimeId,
       atTurnNumber: this.stateValue.turnCount
+    });
+  }
+
+  async setProfile(profileId: string): Promise<void> {
+    this.assertAlive();
+    if (this.busy || this.currentTurnActive) {
+      throw new AgentError('turn_active', 'Cannot change profile while a turn is active');
+    }
+    const profile = this.profiles.getProfile(profileId);
+    if (!profile) throw new AgentNotFoundError('profile', profileId);
+    if (this.runtimeSession) {
+      this.unsubscribeRuntime?.();
+      this.unsubscribeRuntime = null;
+      const oldSession = this.runtimeSession;
+      this.runtimeSession = null;
+      await oldSession.dispose();
+    }
+    this.activePlugins = [];
+    await this.persistState({
+      ...this.stateValue,
+      profileId,
+      updatedAt: new Date().toISOString()
     });
   }
 

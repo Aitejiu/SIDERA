@@ -257,13 +257,21 @@ describe('L2-A secret store, skill registry, MCP registry/probe, profile registr
     const dataDir = makeTempDir('sdr-l2-secrets-');
     const store = createEnvAndFileSecretStore({
       dataDir,
-      env: { ENV_ONLY_SECRET: 'env-secret-value' }
+      env: {
+        ENV_ONLY_SECRET: 'env-secret-value',
+        SHLVL: '1',
+        LC_ALL: 'C',
+        DEBUG: '1'
+      }
     });
     store.setSecret('managed-api-key', 'super-secret-managed-value-123');
     expect(store.getSecret('managed-api-key')).toBe('super-secret-managed-value-123');
     expect(store.getSecret('ENV_ONLY_SECRET')).toBe('env-secret-value');
     expect(store.getSecret('missing-secret')).toBeNull();
     expect(store.listSecretKeys()).toEqual(['managed-api-key']);
+    expect(
+      store.redactSecrets('version=1.0.0 locale=C env=env-secret-value managed=super-secret-managed-value-123')
+    ).toBe('version=1.0.0 locale=C env=[REDACTED] managed=[REDACTED]');
 
     const encPath = path.join(dataDir, 'secrets.enc.json');
     const raw = fs.readFileSync(encPath, 'utf8');
@@ -459,9 +467,27 @@ describe('L2-A secret store, skill registry, MCP registry/probe, profile registr
 
     const ndjsonProbe = await registry.probeServer('local-ndjson', { secretStore: secrets });
     expect(ndjsonProbe.ok).toBe(true);
+    expect(ndjsonProbe.protocolVersion).toBe('2024-11-05');
+    expect(ndjsonProbe.serverInfo).toEqual({ name: 'fixture-server', version: '1.0.0' });
     expect(ndjsonProbe.tools.map((tool) => tool.name)).toEqual(['secret_tool', 'second_tool']);
     expect(ndjsonProbe.tools[0]?.description).toContain('[REDACTED]');
     expect(JSON.stringify(ndjsonProbe)).not.toContain(secretToken);
+
+    const nonSecretEnvProbe = await probeMcpServer({
+      transport: 'stdio',
+      command: process.execPath,
+      args: [clFixture.scriptPath],
+      env: {
+        API_TOKEN: secretToken,
+        DEBUG: '1',
+        MODE: 'ndjson'
+      }
+    });
+    expect(nonSecretEnvProbe.ok).toBe(true);
+    expect(nonSecretEnvProbe.protocolVersion).toBe('2024-11-05');
+    expect(nonSecretEnvProbe.serverInfo).toEqual({ name: 'fixture-server', version: '1.0.0' });
+    expect(nonSecretEnvProbe.tools[0]?.description).toContain('[REDACTED]');
+    expect(JSON.stringify(nonSecretEnvProbe)).not.toContain(secretToken);
 
     const clProbe = await registry.probeServer('local-cl', { secretStore: secrets });
     expect(clProbe.ok).toBe(true);
