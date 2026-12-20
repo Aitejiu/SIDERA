@@ -1,6 +1,7 @@
 import type { AgentProfile } from './assets.js';
 import type {
   AgentCompactionResult,
+  HandoffAppliedDetails,
   TurnExecutionResult
 } from './agent.js';
 import type {
@@ -28,6 +29,7 @@ export interface BeforeMountPluginContext {
   readonly profile: AgentProfile;
   readonly state: SessionState;
   readonly secretStore: SecretStorePort;
+  readonly sessionStore: SessionStorePort;
   readonly runtimeCapabilities?: RuntimeStaticCapabilities;
   readonly appendSystemPrompts: string[];
   readonly mcpServers: RuntimeMcpServerConfig[];
@@ -61,9 +63,11 @@ export interface BeforePromptPluginContext {
   readonly images: readonly RuntimePromptImage[];
   readonly attachments?: readonly AgentAttachment[];
   readonly runtimeSession: RuntimeSessionPort;
+  readonly runtimeCapabilities?: RuntimeStaticCapabilities;
   readonly state: SessionState;
   readonly profile: AgentProfile;
   readonly ledger: readonly LedgerEntry[];
+  readonly emitHandoffApplied?: (details: HandoffAppliedDetails) => void;
 }
 
 export interface AfterTurnPluginContext {

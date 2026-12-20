@@ -14,6 +14,7 @@ import {
   type AgentSession,
   type AgentSessionEvent,
   type BeforeMountPluginContext,
+  type HandoffAppliedDetails,
   type LedgerCompactionCheckpointEntry,
   type LedgerEntry,
   type LedgerFileChange,
@@ -38,6 +39,7 @@ import {
   type RuntimeSessionEvent,
   type RuntimeSessionPort,
   type RuntimeSkillMountEntry,
+  type RuntimeStaticCapabilities,
   type SecretStorePort,
   type SessionState,
   type SessionStorePort,
@@ -124,6 +126,11 @@ class AgentSessionImpl implements AgentSession {
   private runtimeSession: RuntimeSessionPort | null = null;
   private unsubscribeRuntime: (() => void) | null = null;
   private activePlugins: AgentPlugin[] = [];
+  private activeRuntimeCapabilities: RuntimeStaticCapabilities | undefined;
+  private readonly runtimeCapabilitiesCache = new Map<
+    string,
+    RuntimeStaticCapabilities | undefined
+  >();
   private activeTurn: ActiveTurnState | null = null;
   private currentTurnActive = false;
   private busy = false;
@@ -226,9 +233,41 @@ class AgentSessionImpl implements AgentSession {
   private selectPlugins(profile: AgentProfile): AgentPlugin[] {
     if (profile.pluginIds && profile.pluginIds.length > 0) {
       const wanted = new Set(profile.pluginIds);
-      return this.workspacePlugins.filter((plugin) => wanted.has(plugin.id));
+      return this.workspacePlugins.filter(
+        (plugin) => wanted.has(plugin.id) || plugin.id === 'sidera-handoff'
+      );
     }
     return [...this.workspacePlugins];
+  }
+
+  private async resolveRuntimeCapabilities(
+    runtimeId: string
+  ): Promise<RuntimeStaticCapabilities | undefined> {
+    if (this.runtimeCapabilitiesCache.has(runtimeId)) {
+      return this.runtimeCapabilitiesCache.get(runtimeId);
+    }
+    let capabilities: RuntimeStaticCapabilities | undefined;
+    try {
+      const probe = await this.runtime.probe(runtimeId);
+      capabilities = probe.capabilities;
+    } catch {
+      capabilities = undefined;
+    }
+    this.runtimeCapabilitiesCache.set(runtimeId, capabilities);
+    return capabilities;
+  }
+
+  private async disposeActivePlugins(): Promise<void> {
+    const plugins = this.activePlugins;
+    this.activePlugins = [];
+    for (const plugin of plugins) {
+      if (!plugin.onDispose) continue;
+      try {
+        await plugin.onDispose();
+      } catch {
+        // Continue disposing remaining plugins and runtime resources.
+      }
+    }
   }
 
   private async ensureRuntimeSession(): Promise<RuntimeSessionPort> {
@@ -237,6 +276,9 @@ class AgentSessionImpl implements AgentSession {
     const runtimeId = this.stateValue.runtimeId;
     const cwd = this.stateValue.cwd;
     const activePlugins = this.selectPlugins(profile);
+    const runtimeCapabilities = await this.resolveRuntimeCapabilities(runtimeId);
+    this.activeRuntimeCapabilities = runtimeCapabilities;
+    this.activePlugins = [];
     const appendSystemPrompts: string[] = [];
     const pluginMcpServers: RuntimeMcpServerConfig[] = [];
     const pluginSkills: RuntimeSkillMountEntry[] = [];
@@ -261,6 +303,8 @@ class AgentSessionImpl implements AgentSession {
       profile,
       state: this.snapshotState(),
       secretStore: this.secretStore,
+      sessionStore: this.sessionStore,
+      ...(runtimeCapabilities !== undefined ? { runtimeCapabilities } : {}),
       appendSystemPrompts,
       mcpServers: pluginMcpServers,
       skills: pluginSkills,
@@ -286,99 +330,110 @@ class AgentSessionImpl implements AgentSession {
       }
     };
 
-    for (const plugin of activePlugins) {
-      if (plugin.onBeforeMount) {
-        await plugin.onBeforeMount(pluginContext);
+    try {
+      for (const plugin of activePlugins) {
+        if (plugin.onBeforeMount) {
+          await plugin.onBeforeMount(pluginContext);
+        }
+        this.activePlugins.push(plugin);
       }
+    } catch (err) {
+      await this.disposeActivePlugins();
+      throw err;
     }
-
-    const combinedAppends = [
-      ...(profile.appendSystemPrompt !== undefined ? [profile.appendSystemPrompt] : []),
-      ...appendSystemPrompts
-    ].filter((part) => part.length > 0);
-    const appendSystemPrompt =
-      combinedAppends.length > 0 ? combinedAppends.join('\n\n') : undefined;
-
-    const skillEntriesBySlug = new Map<string, RuntimeSkillMountEntry>();
-    if (profile.skillSlugs.length > 0) {
-      for (const entry of this.skills.resolveMountEntries(profile.skillSlugs)) {
-        skillEntriesBySlug.set(entry.slug, entry);
-      }
-    }
-    for (const entry of pluginSkills) {
-      skillEntriesBySlug.set(entry.slug, entry);
-    }
-    const skillEntries = [...skillEntriesBySlug.values()];
-
-    const mcpServersByName = new Map<string, RuntimeMcpServerConfig>();
-    if (profile.mcpServerNames.length > 0) {
-      const resolvedServers = await this.mcps.resolveForMount(
-        profile.mcpServerNames,
-        this.secretStore
-      );
-      for (const server of resolvedServers) mcpServersByName.set(server.name, server);
-    }
-    for (const server of pluginMcpServers) mcpServersByName.set(server.name, server);
-    const mcpServers = [...mcpServersByName.values()];
-
-    const instructions: {
-      -readonly [K in keyof RuntimeInstructionMountInput]: RuntimeInstructionMountInput[K];
-    } = {};
-    if (profile.systemPrompt !== undefined) instructions.systemPrompt = profile.systemPrompt;
-    if (appendSystemPrompt !== undefined) instructions.appendSystemPrompt = appendSystemPrompt;
-    if (nativeAutoMemory !== undefined) instructions.nativeAutoMemory = nativeAutoMemory;
-    if (compaction !== undefined) instructions.compaction = compaction;
-
-    const permissionInput: {
-      -readonly [K in keyof RuntimePermissionMountInput]: RuntimePermissionMountInput[K];
-    } = {};
-    if (permissions.mode !== undefined) permissionInput.mode = permissions.mode;
-    if (permissions.disallowedTools.length > 0) {
-      permissionInput.disallowedTools = [...permissions.disallowedTools];
-    }
-    if (permissions.writablePaths.length > 0) {
-      permissionInput.writablePaths = [...permissions.writablePaths];
-    }
-
-    const cursor = this.stateValue.nativeCursors[runtimeId];
-    const supportsCrossCwdResume =
-      this.runtime.getDescriptor(runtimeId)?.supportsCrossCwdResume === true;
-    const canResume =
-      cursor !== undefined &&
-      cursor.syncedThroughTurn > 0 &&
-      cursor.syncedThroughTurn <= this.stateValue.turnCount &&
-      (path.resolve(cursor.cwd) === path.resolve(cwd) || supportsCrossCwdResume);
-
-    const profileRoot = path.join(this.dataDir, 'sessions', this.id, 'runtime-profiles');
-    const mountOptions: RuntimeOpenSessionOptions = {
-      runtimeId,
-      cwd,
-      profileRoot,
-      ...(this.stateValue.model ? { model: this.stateValue.model } : {}),
-      ...(this.stateValue.effort ? { effort: this.stateValue.effort } : {}),
-      ...(canResume && cursor ? { resume: cursor.nativeSessionId } : {}),
-      ...(Object.keys(instructions).length > 0 ? { instructions } : {}),
-      ...(skillEntries.length > 0 ? { skills: { entries: skillEntries } } : {}),
-      ...(mcpServers.length > 0 ? { mcp: { servers: mcpServers } } : {}),
-      ...(Object.keys(permissionInput).length > 0 ? { permissions: permissionInput } : {})
-    };
 
     let runtimeSession: RuntimeSessionPort;
     try {
-      runtimeSession = await this.runtime.openSession(mountOptions);
+      const combinedAppends = [
+        ...(profile.appendSystemPrompt !== undefined ? [profile.appendSystemPrompt] : []),
+        ...appendSystemPrompts
+      ].filter((part) => part.length > 0);
+      const appendSystemPrompt =
+        combinedAppends.length > 0 ? combinedAppends.join('\n\n') : undefined;
+
+      const skillEntriesBySlug = new Map<string, RuntimeSkillMountEntry>();
+      if (profile.skillSlugs.length > 0) {
+        for (const entry of this.skills.resolveMountEntries(profile.skillSlugs)) {
+          skillEntriesBySlug.set(entry.slug, entry);
+        }
+      }
+      for (const entry of pluginSkills) {
+        skillEntriesBySlug.set(entry.slug, entry);
+      }
+      const skillEntries = [...skillEntriesBySlug.values()];
+
+      const mcpServersByName = new Map<string, RuntimeMcpServerConfig>();
+      if (profile.mcpServerNames.length > 0) {
+        const resolvedServers = await this.mcps.resolveForMount(
+          profile.mcpServerNames,
+          this.secretStore
+        );
+        for (const server of resolvedServers) mcpServersByName.set(server.name, server);
+      }
+      for (const server of pluginMcpServers) mcpServersByName.set(server.name, server);
+      const mcpServers = [...mcpServersByName.values()];
+
+      const instructions: {
+        -readonly [K in keyof RuntimeInstructionMountInput]: RuntimeInstructionMountInput[K];
+      } = {};
+      if (profile.systemPrompt !== undefined) instructions.systemPrompt = profile.systemPrompt;
+      if (appendSystemPrompt !== undefined) instructions.appendSystemPrompt = appendSystemPrompt;
+      if (nativeAutoMemory !== undefined) instructions.nativeAutoMemory = nativeAutoMemory;
+      if (compaction !== undefined) instructions.compaction = compaction;
+
+      const permissionInput: {
+        -readonly [K in keyof RuntimePermissionMountInput]: RuntimePermissionMountInput[K];
+      } = {};
+      if (permissions.mode !== undefined) permissionInput.mode = permissions.mode;
+      if (permissions.disallowedTools.length > 0) {
+        permissionInput.disallowedTools = [...permissions.disallowedTools];
+      }
+      if (permissions.writablePaths.length > 0) {
+        permissionInput.writablePaths = [...permissions.writablePaths];
+      }
+
+      const cursor = this.stateValue.nativeCursors[runtimeId];
+      const supportsCrossCwdResume =
+        this.runtime.getDescriptor(runtimeId)?.supportsCrossCwdResume === true;
+      const canResume =
+        cursor !== undefined &&
+        cursor.syncedThroughTurn > 0 &&
+        cursor.syncedThroughTurn <= this.stateValue.turnCount &&
+        (path.resolve(cursor.cwd) === path.resolve(cwd) || supportsCrossCwdResume);
+
+      const profileRoot = path.join(this.dataDir, 'sessions', this.id, 'runtime-profiles');
+      const mountOptions: RuntimeOpenSessionOptions = {
+        runtimeId,
+        cwd,
+        profileRoot,
+        ...(this.stateValue.model ? { model: this.stateValue.model } : {}),
+        ...(this.stateValue.effort ? { effort: this.stateValue.effort } : {}),
+        ...(canResume && cursor ? { resume: cursor.nativeSessionId } : {}),
+        ...(Object.keys(instructions).length > 0 ? { instructions } : {}),
+        ...(skillEntries.length > 0 ? { skills: { entries: skillEntries } } : {}),
+        ...(mcpServers.length > 0 ? { mcp: { servers: mcpServers } } : {}),
+        ...(Object.keys(permissionInput).length > 0 ? { permissions: permissionInput } : {})
+      };
+
+      try {
+        runtimeSession = await this.runtime.openSession(mountOptions);
+      } catch (err) {
+        if (mountOptions.resume === undefined) throw err;
+        const { [runtimeId]: _staleCursor, ...remainingCursors } = this.stateValue.nativeCursors;
+        await this.persistState({
+          ...this.stateValue,
+          nativeCursors: remainingCursors,
+          updatedAt: new Date().toISOString()
+        });
+        const { resume: _staleResume, ...retryOptions } = mountOptions;
+        runtimeSession = await this.runtime.openSession(retryOptions);
+      }
     } catch (err) {
-      if (mountOptions.resume === undefined) throw err;
-      const { [runtimeId]: _staleCursor, ...remainingCursors } = this.stateValue.nativeCursors;
-      await this.persistState({
-        ...this.stateValue,
-        nativeCursors: remainingCursors,
-        updatedAt: new Date().toISOString()
-      });
-      const { resume: _staleResume, ...retryOptions } = mountOptions;
-      runtimeSession = await this.runtime.openSession(retryOptions);
+      await this.disposeActivePlugins();
+      this.activeRuntimeCapabilities = undefined;
+      throw err;
     }
     this.runtimeSession = runtimeSession;
-    this.activePlugins = activePlugins;
     this.unsubscribeRuntime = runtimeSession.events((event) => {
       this.handleRuntimeEvent(event);
     });
@@ -478,9 +533,18 @@ class AgentSessionImpl implements AgentSession {
         images,
         ...(attachments && attachments.length > 0 ? { attachments: [...attachments] } : {}),
         runtimeSession,
+        ...(this.activeRuntimeCapabilities !== undefined
+          ? { runtimeCapabilities: this.activeRuntimeCapabilities }
+          : {}),
         state: this.snapshotState(),
         profile,
-        ledger: ledgerBefore
+        ledger: ledgerBefore,
+        emitHandoffApplied: (details: HandoffAppliedDetails) => {
+          this.emitAgentEvent({
+            kind: 'handoff_applied',
+            ...details
+          } as AgentEventPayload);
+        }
       });
       if (envelope) {
         const resolvedEnvelope: PromptEnvelope = envelope;
@@ -809,12 +873,17 @@ class AgentSessionImpl implements AgentSession {
       });
       return;
     }
-    if (this.runtimeSession) {
-      this.unsubscribeRuntime?.();
-      this.unsubscribeRuntime = null;
-      const oldSession = this.runtimeSession;
-      this.runtimeSession = null;
-      await oldSession.dispose();
+    try {
+      if (this.runtimeSession) {
+        this.unsubscribeRuntime?.();
+        this.unsubscribeRuntime = null;
+        const oldSession = this.runtimeSession;
+        this.runtimeSession = null;
+        await oldSession.dispose();
+      }
+    } finally {
+      await this.disposeActivePlugins();
+      this.activeRuntimeCapabilities = undefined;
     }
     const seq = await this.nextLedgerSeq();
     const entry: LedgerEntry = {
@@ -849,14 +918,18 @@ class AgentSessionImpl implements AgentSession {
     }
     const profile = this.profiles.getProfile(profileId);
     if (!profile) throw new AgentNotFoundError('profile', profileId);
-    if (this.runtimeSession) {
-      this.unsubscribeRuntime?.();
-      this.unsubscribeRuntime = null;
-      const oldSession = this.runtimeSession;
-      this.runtimeSession = null;
-      await oldSession.dispose();
+    try {
+      if (this.runtimeSession) {
+        this.unsubscribeRuntime?.();
+        this.unsubscribeRuntime = null;
+        const oldSession = this.runtimeSession;
+        this.runtimeSession = null;
+        await oldSession.dispose();
+      }
+    } finally {
+      await this.disposeActivePlugins();
+      this.activeRuntimeCapabilities = undefined;
     }
-    this.activePlugins = [];
     await this.persistState({
       ...this.stateValue,
       profileId,
@@ -949,28 +1022,23 @@ class AgentSessionImpl implements AgentSession {
         clearTimeout(this.queueTimer);
         this.queueTimer = null;
       }
-      if (this.runtimeSession) {
-        this.unsubscribeRuntime?.();
-        this.unsubscribeRuntime = null;
-        const session = this.runtimeSession;
-        this.runtimeSession = null;
-        try {
-          await session.dispose();
-        } finally {
-          this.activeTurn = null;
-          this.currentTurnActive = false;
-        }
-      }
-      for (const plugin of this.activePlugins) {
-        if (plugin.onDispose) {
+      try {
+        if (this.runtimeSession) {
+          this.unsubscribeRuntime?.();
+          this.unsubscribeRuntime = null;
+          const session = this.runtimeSession;
+          this.runtimeSession = null;
           try {
-            await plugin.onDispose();
-          } catch {
-            // Continue disposing remaining plugins and runtime resources.
+            await session.dispose();
+          } finally {
+            this.activeTurn = null;
+            this.currentTurnActive = false;
           }
         }
+      } finally {
+        await this.disposeActivePlugins();
+        this.activeRuntimeCapabilities = undefined;
       }
-      this.activePlugins = [];
       this.emitAgentEvent({ kind: 'session_disposed' });
       this.subscribers.clear();
       this.onDispose?.(this.id);

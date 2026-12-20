@@ -7,6 +7,7 @@ import { createSideraRuntimeAdapter } from '../adapters/sidera-runtime.js';
 import { createMcpRegistry } from '../assets/mcp-registry.js';
 import { createProfileRegistry } from '../assets/profile-registry.js';
 import { createSkillRegistry } from '../assets/skill-registry.js';
+import { createHandoffPlugin } from '../handoff/index.js';
 import {
   AgentNotFoundError,
   AgentValidationError,
@@ -40,6 +41,7 @@ export function createAgentWorkspace(options: AgentWorkspaceOptions): AgentWorks
   const mcps = createMcpRegistry(dataDir);
   const profiles = createProfileRegistry(dataDir);
   const plugins = options.plugins ?? [];
+  const handoffEnabled = options.handoff !== false;
 
   const activeSessions = new Map<string, AgentSession>();
   let disposed = false;
@@ -61,7 +63,7 @@ export function createAgentWorkspace(options: AgentWorkspaceOptions): AgentWorks
       skills,
       mcps,
       profiles,
-      plugins,
+      plugins: handoffEnabled ? [...plugins, createHandoffPlugin()] : plugins,
       onDispose: (sessionId) => {
         activeSessions.delete(sessionId);
       }

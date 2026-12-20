@@ -59,3 +59,44 @@ export {
   type AgentSessionDeps
 } from './core/agent-session.js';
 export { createAgentWorkspace } from './core/workspace.js';
+
+export {
+  buildDeltaPromptEnvelope,
+  buildHandoffInjectionItems,
+  buildHandoffPromptEnvelope,
+  computeHandoffByteBudget,
+  createHandoffPlugin,
+  DEFAULT_HANDOFF_MAX_BYTES,
+  planConversationHandoff,
+  renderHandoffTurn,
+  renderHandoffTurns,
+  selectHandoffTurns,
+  startLedgerMcpServer,
+  type ConversationHandoffInput,
+  type CreateHandoffPluginOptions,
+  type HandoffBudgetInput,
+  type HandoffPlan,
+  type HandoffTurnSelection,
+  type HandoffTurnSource,
+  type StartLedgerMcpServerOptions
+} from './handoff/index.js';
+export {
+  startLocalHttpMcpServer,
+  type LocalHttpMcpServer,
+  type LocalHttpMcpServerOptions,
+  type LocalMcpToolDefinition,
+  type LocalMcpToolResult
+} from './mcp/local-http-mcp-server.js';
+export {
+  createAskUserPlugin,
+  createAttachmentsPlugin,
+  createBasicMemoryPlugin,
+  createCompactionPlugin,
+  type AskUserPluginOptions,
+  type AskUserQuestion,
+  type AskUserRequest,
+  type AskUserResponse,
+  type AttachmentsPluginOptions,
+  type BasicMemoryPluginOptions,
+  type CompactionPluginOptions
+} from './plugins/index.js';

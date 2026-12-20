@@ -34,8 +34,21 @@ export type RuntimeSessionEventPayload = RuntimeSessionEvent extends infer E
     : never
   : never;
 
+export interface HandoffAppliedDetails {
+  readonly mode: 'native_inject' | 'prompt_envelope' | 'delta_resume';
+  readonly fromRuntimeId?: RuntimeId;
+  readonly toRuntimeId: RuntimeId;
+  readonly selectedTurnCount: number;
+  readonly omittedTurnCount: number;
+  readonly syncedThroughTurn?: number;
+}
+
 export type AgentSessionEvent =
   | (RuntimeSessionEventPayload & { readonly seq: number })
+  | ({
+      readonly seq: number;
+      readonly kind: 'handoff_applied';
+    } & HandoffAppliedDetails)
   | {
       readonly seq: number;
       readonly kind: 'queue_updated';
@@ -139,6 +152,8 @@ export interface AgentWorkspaceOptions {
   readonly sessionStore?: SessionStorePort;
   readonly secretStore?: SecretStorePort;
   readonly plugins?: readonly AgentPlugin[];
+  /** Built-in cross-CLI handoff orchestration is enabled by default; set false to disable. */
+  readonly handoff?: boolean;
 }
 
 export interface AgentWorkspace {
