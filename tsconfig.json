@@ -2,6 +2,7 @@
   "files": [],
   "references": [
     { "path": "./packages/runtime" },
-    { "path": "./packages/agent" }
+    { "path": "./packages/agent" },
+    { "path": "./packages/orchestration" }
   ]
 }
