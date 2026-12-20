@@ -2,7 +2,6 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
-  createAgentWorkspace,
   createAskUserPlugin,
   createAttachmentsPlugin,
   createCompactionPlugin,
@@ -131,9 +130,10 @@ export async function createSideraComposition(
   allowedRoots.registerRoot(dirs.worktrees);
 
   const askUserBroker = createAskUserBroker();
-  const workspace = createAgentWorkspace({
+  const l2ActorHost = createL2ActorHost({
     dataDir: dirs.agent,
     runtime: runtimePort,
+    handoff: true,
     plugins: [
       createCompactionPlugin(),
       createAskUserPlugin({
@@ -142,8 +142,8 @@ export async function createSideraComposition(
       createAttachmentsPlugin()
     ]
   });
-
-  const actorHost = options.actorHost ?? createL2ActorHost({ workspace });
+  const workspace = l2ActorHost.workspace;
+  const actorHost = options.actorHost ?? l2ActorHost;
   const hub = createOrchestrationHub({
     dataDir: dirs.orchestration,
     worktreesRoot: dirs.worktrees,

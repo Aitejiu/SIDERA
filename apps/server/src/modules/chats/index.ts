@@ -424,6 +424,7 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
         let indexChanged = false;
         const chats: ChatSummary[] = [];
         for (const state of states) {
+          if (state.sessionId.startsWith('l2-') && !index[state.sessionId]) continue;
           allowedRoots.registerRoot(state.cwd);
           if (!index[state.sessionId]) {
             ensureIndexEntry(state);

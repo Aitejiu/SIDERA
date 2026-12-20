@@ -38,10 +38,13 @@ const PIXEL_AVATAR_OPTIONS = [
   { key: 'pixel:assistant', label: '日常助手' }
 ] as const;
 
-const PERMISSION_OPTIONS: readonly PickOption<'inherit' | 'read-only' | 'full-access'>[] = [
-  { value: 'inherit', label: '继承 (inherit)' },
+type PermissionModeDraft = '' | 'inherit' | 'read-only' | 'full-access';
+
+const PERMISSION_OPTIONS: readonly PickOption<PermissionModeDraft>[] = [
+  { value: '', label: '默认（不显式覆盖）' },
+  { value: 'full-access', label: '完全访问 (full-access)' },
   { value: 'read-only', label: '只读 (read-only)' },
-  { value: 'full-access', label: '完全访问 (full-access)' }
+  { value: 'inherit', label: '继承 (inherit)' }
 ];
 
 interface ProfileDraft {
@@ -53,7 +56,7 @@ interface ProfileDraft {
   appendSystemPrompt: string;
   skillSlugs: string[];
   mcpServerNames: string[];
-  permissionMode: 'inherit' | 'read-only' | 'full-access';
+  permissionMode: PermissionModeDraft;
   preferredRuntimeId: string;
   preferredModel: string;
   nativeAutoMemory: 'inherit' | 'off';
@@ -69,7 +72,7 @@ function profileToDraft(profile?: AgentProfile): ProfileDraft {
     appendSystemPrompt: profile?.appendSystemPrompt ?? '',
     skillSlugs: [...(profile?.skillSlugs ?? [])],
     mcpServerNames: [...(profile?.mcpServerNames ?? [])],
-    permissionMode: profile?.permissions?.mode ?? 'inherit',
+    permissionMode: profile?.permissions?.mode ?? '',
     preferredRuntimeId: profile?.preferredRuntimeId ?? '',
     preferredModel: profile?.preferredModel ?? '',
     nativeAutoMemory: profile?.nativeAutoMemory ?? 'inherit'

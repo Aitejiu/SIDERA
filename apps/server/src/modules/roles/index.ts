@@ -31,7 +31,8 @@ export const CLEANROOM_ROLE_SEEDS: readonly AgentProfile[] = [
     appendSystemPrompt:
       'You are the project manager. Decompose objectives into executable tasks, coordinate seats, and guard integration gates.',
     skillSlugs: [],
-    mcpServerNames: []
+    mcpServerNames: [],
+    permissions: { mode: 'full-access' }
   },
   {
     id: 'coder',
@@ -41,7 +42,8 @@ export const CLEANROOM_ROLE_SEEDS: readonly AgentProfile[] = [
     appendSystemPrompt:
       'You are a careful full-stack engineer. Implement isolated, minimal changes and keep whitebox tests in sync.',
     skillSlugs: [],
-    mcpServerNames: []
+    mcpServerNames: [],
+    permissions: { mode: 'full-access' }
   },
   {
     id: 'reviewer',
@@ -62,7 +64,8 @@ export const CLEANROOM_ROLE_SEEDS: readonly AgentProfile[] = [
     appendSystemPrompt:
       'You are a QA verifier. Execute deterministic blackbox checks in isolated directories and report evidence-based results.',
     skillSlugs: [],
-    mcpServerNames: []
+    mcpServerNames: [],
+    permissions: { mode: 'full-access' }
   },
   {
     id: 'designer',
@@ -72,7 +75,8 @@ export const CLEANROOM_ROLE_SEEDS: readonly AgentProfile[] = [
     appendSystemPrompt:
       'You are a UI/UX designer. Balance hierarchy, accessibility, responsive layout, and restrained motion across both themes.',
     skillSlugs: [],
-    mcpServerNames: []
+    mcpServerNames: [],
+    permissions: { mode: 'full-access' }
   },
   {
     id: 'assistant',

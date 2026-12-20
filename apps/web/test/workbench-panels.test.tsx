@@ -803,4 +803,39 @@ describe('L4-B WorkbenchShell and panels', () => {
     expect(window.location.search).toContain('foo=bar');
     expect(await screen.findByRole('navigation', { name: '主导航' })).toBeTruthy();
   });
+
+  it('preserves undefined permissions when editing and saving a role in RolesPanel', async () => {
+    const updatedBodies: unknown[] = [];
+    installFetch(
+      baseRoutes({
+        'GET /api/roles': () => ({ roles: [SAMPLE_ROLES[0]], avatars: [] }),
+        'PUT /api/roles/assistant': (call) => {
+          updatedBodies.push(call.body);
+          return {
+            role: { ...(call.body as Record<string, unknown>), id: 'assistant' },
+            compatibility: null
+          };
+        }
+      })
+    );
+
+    render(<WorkbenchShell />);
+    const nav = await screen.findByRole('navigation', { name: '主导航' });
+    fireEvent.click(within(nav).getByRole('button', { name: '智能体' }));
+    expect(await screen.findByRole('heading', { name: '智能体角色' })).toBeTruthy();
+
+    const nameInput = (await screen.findByLabelText('名称')) as HTMLInputElement;
+    await waitFor(() => expect(nameInput.value).toBe('日常助手'));
+    const permissionPick = screen.getByRole('combobox', { name: '权限模式' });
+    expect(permissionPick.textContent).toContain('默认（不显式覆盖）');
+
+    fireEvent.change(nameInput, { target: { value: '日常助手（已编辑）' } });
+    fireEvent.click(screen.getByRole('button', { name: '保存角色' }));
+
+    await waitFor(() => expect(updatedBodies).toHaveLength(1));
+    const body = updatedBodies[0] as Record<string, unknown>;
+    expect(body).toMatchObject({ id: 'assistant', name: '日常助手（已编辑）' });
+    expect('permissions' in body).toBe(false);
+    expect(body.permissions).toBeUndefined();
+  });
 });
