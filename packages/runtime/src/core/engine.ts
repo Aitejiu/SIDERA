@@ -246,9 +246,6 @@ export function createRuntimeEngine(options: CreateRuntimeEngineOptions): Runtim
           committed.disallowedTools.length > 0
             ? committed.disallowedTools
             : (sessionOptions.permissions?.disallowedTools ?? []);
-        const nativeMemoryDefault =
-          committed.nativeMemoryDefault ??
-          (sessionOptions.instructions?.nativeAutoMemory === 'off' ? 'off' : undefined);
 
         const driverSession = await driver.openSession({
           options: sessionOptions,
@@ -258,7 +255,10 @@ export function createRuntimeEngine(options: CreateRuntimeEngineOptions): Runtim
           mcpServers,
           disallowedTools,
           effectivePermissions: committed.effectivePermissions,
-          nativeMemoryDefault,
+          ...(committed.nativeMemoryDefault !== undefined
+            ? { nativeMemoryDefault: committed.nativeMemoryDefault }
+            : {}),
+          resolvedInstructions: committed.resolvedInstructions,
           redact: redactor.redact
         });
 

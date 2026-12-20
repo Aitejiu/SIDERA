@@ -35,13 +35,36 @@ export const opencodeHarness: HarnessDialect = {
   instructions: {
     supportsSystemPromptReplace: true,
     supportsAppendSystemPrompt: true,
-    reSupplyAppendOnResume: true
+    reSupplyAppendOnResume: true,
+    applyCompaction(compaction, builder) {
+      if (compaction.customPrompt !== undefined) {
+        builder.mergeJson('xdg-config/opencode/opencode.json', {
+          agent: { compaction: { prompt: compaction.customPrompt } },
+          agents: { compaction: { system: compaction.customPrompt } }
+        });
+      }
+    }
+  },
+  skills: {
+    targetRelDir: 'xdg-config/opencode/skills',
+    isolateAmbient(ctx, builder) {
+      const allowEntries: Array<[string, string]> = ctx.selectedSlugs.map((slug) => [
+        slug,
+        'allow'
+      ]);
+      builder.mergeJson('xdg-config/opencode/opencode.json', {
+        permission: {
+          skill: Object.fromEntries([['*', 'deny'], ...allowEntries])
+        }
+      });
+    }
   },
   mcp: {
     requiresCredentialFreeBridge: false
   },
   permissions: {
     supportsNativeReadOnly: false,
-    supportsSandboxReadOnlyFallback: true
+    supportsSandboxReadOnlyFallback: true,
+    supportsDisallowedTools: false
   }
 };

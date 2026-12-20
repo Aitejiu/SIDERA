@@ -6,6 +6,10 @@ export interface PassthroughHarnessSpec {
   readonly binaryOverrideEnv?: string;
   readonly minVersion?: string;
   readonly profileEnv: Readonly<Record<string, string | null>>;
+  readonly supportsSystemPromptReplace?: boolean;
+  readonly supportsAppendSystemPrompt?: boolean;
+  readonly reSupplyAppendOnResume?: boolean;
+  readonly supportsDisallowedTools?: boolean;
 }
 
 export function createPassthroughHarness(spec: PassthroughHarnessSpec): HarnessDialect {
@@ -16,6 +20,16 @@ export function createPassthroughHarness(spec: PassthroughHarnessSpec): HarnessD
     ...(spec.minVersion ? { minVersion: spec.minVersion } : {}),
     supportsCrossCwdResume: false,
     supportsHistoryInjection: false,
-    profileEnv: spec.profileEnv
+    profileEnv: spec.profileEnv,
+    instructions: {
+      supportsSystemPromptReplace: spec.supportsSystemPromptReplace ?? true,
+      supportsAppendSystemPrompt: spec.supportsAppendSystemPrompt ?? true,
+      reSupplyAppendOnResume: spec.reSupplyAppendOnResume ?? true
+    },
+    permissions: {
+      supportsNativeReadOnly: false,
+      supportsSandboxReadOnlyFallback: true,
+      supportsDisallowedTools: spec.supportsDisallowedTools ?? true
+    }
   };
 }

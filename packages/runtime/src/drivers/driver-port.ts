@@ -15,6 +15,7 @@ import type {
   RuntimeTokenTotals,
   RuntimeUpdateInfo,
   RuntimeUsageSummary,
+  ResolvedInstructions,
   SessionCompactionOutcome,
   SessionControlOutcome,
   SessionDeliverOptions,
@@ -51,6 +52,7 @@ export interface DriverOpenSessionInput {
   readonly disallowedTools: readonly string[];
   readonly effectivePermissions: SessionEffectivePermissions;
   readonly nativeMemoryDefault?: 'off';
+  readonly resolvedInstructions: ResolvedInstructions;
   readonly redact: (text: string) => string;
 }
 

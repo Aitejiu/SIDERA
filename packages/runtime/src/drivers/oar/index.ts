@@ -727,6 +727,10 @@ export function createOarDriver(options: OarDriverOptions = {}): RuntimeDriverPo
         );
       }
 
+      const installedDeclaration = installedSessionCapabilities(runtime, installation);
+      const nativeMemoryRefused =
+        installedDeclaration.refusedSessionOptions?.nativeMemoryDefault !== undefined;
+
       const baseOarOptions: Omit<OarSessionOptions, 'resume' | 'fork'> = {
         cwd: mountOpts.cwd,
         env: input.env,
@@ -740,16 +744,16 @@ export function createOarDriver(options: OarDriverOptions = {}): RuntimeDriverPo
           : {}),
         ...(mountOpts.serviceTier !== undefined ? { serviceTier: mountOpts.serviceTier } : {}),
         ...(mountOpts.name !== undefined ? { name: mountOpts.name } : {}),
-        ...(mountOpts.instructions?.systemPrompt !== undefined
-          ? { systemPrompt: mountOpts.instructions.systemPrompt }
+        ...(input.resolvedInstructions.systemPrompt !== undefined
+          ? { systemPrompt: input.resolvedInstructions.systemPrompt }
           : {}),
-        ...(mountOpts.instructions?.appendSystemPrompt !== undefined
-          ? { appendSystemPrompt: mountOpts.instructions.appendSystemPrompt }
+        ...(input.resolvedInstructions.appendSystemPrompt !== undefined
+          ? { appendSystemPrompt: input.resolvedInstructions.appendSystemPrompt }
           : {}),
         ...(input.mcpServers.length > 0 ? { mcpServers: input.mcpServers.map(mapMcpServer) } : {}),
         ...(input.disallowedTools.length > 0 ? { disallowedTools: input.disallowedTools } : {}),
         ...(input.launchArgs.length > 0 ? { launchArgs: input.launchArgs } : {}),
-        ...(input.nativeMemoryDefault !== undefined
+        ...(input.nativeMemoryDefault !== undefined && !nativeMemoryRefused
           ? { nativeMemoryDefault: input.nativeMemoryDefault }
           : {}),
         ...(mountOpts.permissions?.mode === 'inherit'

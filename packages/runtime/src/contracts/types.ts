@@ -419,6 +419,57 @@ export interface CredentialLinkSpec {
   readonly kind?: 'file' | 'dir';
 }
 
+export interface ResolvedInstructions {
+  readonly systemPrompt?: string;
+  readonly appendSystemPrompt?: string;
+}
+
+export interface AmbientSkillIsolationContext {
+  readonly selectedSlugs: readonly string[];
+  readonly hostHome: string;
+  readonly profileDir: string;
+  readonly isResume: boolean;
+  readonly isFork: boolean;
+}
+
+export interface HarnessSkillDialect {
+  /** Relative directory under profileDir where selected skill symlinks are mounted. */
+  readonly targetRelDir: string;
+  /**
+   * Optional native hook invoked when `isolateAmbientSkills !== false`.
+   * Implementations merge CLI-native config to block unselected host-global skills.
+   */
+  readonly isolateAmbient?: (
+    ctx: AmbientSkillIsolationContext,
+    builder: MountCanvas
+  ) => void;
+}
+
+export interface HarnessInstructionsDialect {
+  readonly supportsSystemPromptReplace: boolean;
+  readonly supportsAppendSystemPrompt: boolean;
+  readonly reSupplyAppendOnResume: boolean;
+  /** Applies native auto-memory disable for this CLI (config/env/builder options). */
+  readonly applyAutoMemoryOff?: (builder: MountCanvas) => void;
+  /** Applies native compaction tuning for this CLI. */
+  readonly applyCompaction?: (
+    compaction: CompactionMountConfig,
+    builder: MountCanvas
+  ) => void;
+}
+
+export interface HarnessPermissionsDialect {
+  readonly supportsNativeReadOnly: boolean;
+  readonly supportsSandboxReadOnlyFallback: boolean;
+  /** Whether the CLI accepts a tool denylist; false throws RuntimeUnsupportedOptionError early. */
+  readonly supportsDisallowedTools?: boolean;
+  /**
+   * Applies the CLI's native read-only switch. Returns false when a conflicting
+   * option (for example host user questions) forces OS-sandbox fallback instead.
+   */
+  readonly applyNativeReadOnly?: (ctx: MountContext, builder: MountCanvas) => boolean;
+}
+
 export interface HarnessDialect {
   readonly id: RuntimeId;
   readonly brand?: RuntimeBrandInfo;
@@ -434,18 +485,12 @@ export interface HarnessDialect {
   readonly persistentDirs?: readonly string[];
   readonly credentialLinks?: readonly CredentialLinkSpec[];
   readonly configSanitization?: readonly ConfigSanitizationRule[];
-  readonly instructions?: {
-    readonly supportsSystemPromptReplace: boolean;
-    readonly supportsAppendSystemPrompt: boolean;
-    readonly reSupplyAppendOnResume: boolean;
-  };
+  readonly instructions?: HarnessInstructionsDialect;
+  readonly skills?: HarnessSkillDialect;
   readonly mcp?: {
     readonly requiresCredentialFreeBridge: boolean;
   };
-  readonly permissions?: {
-    readonly supportsNativeReadOnly: boolean;
-    readonly supportsSandboxReadOnlyFallback: boolean;
-  };
+  readonly permissions?: HarnessPermissionsDialect;
 }
 
 export interface MountCanvas {
@@ -472,6 +517,7 @@ export interface MountCanvas {
     mechanism: SessionEffectivePermissions['mechanism']
   ): void;
   setNativeMemoryDefault(value: 'off'): void;
+  setResolvedInstructions(instructions: ResolvedInstructions): void;
 }
 
 export interface MountContext {

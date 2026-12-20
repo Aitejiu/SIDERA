@@ -21,51 +21,66 @@ export const passthroughHarnesses: readonly HarnessDialect[] = [
     id: 'kimi',
     binaryNames: ['kimi'],
     binaryOverrideEnv: 'OAR_KIMI_BIN',
-    profileEnv: { KIMI_CODE_HOME: '.' }
+    profileEnv: { KIMI_CODE_HOME: '.' },
+    supportsSystemPromptReplace: false,
+    supportsAppendSystemPrompt: false,
+    supportsDisallowedTools: false
   }),
   createPassthroughHarness({
     id: 'grok',
     binaryNames: ['grok'],
     binaryOverrideEnv: 'OAR_GROK_BIN',
-    profileEnv: { GROK_HOME: '.' }
+    profileEnv: { GROK_HOME: '.' },
+    reSupplyAppendOnResume: false,
+    supportsDisallowedTools: false
   }),
   createPassthroughHarness({
     id: 'qwen',
     binaryNames: ['qwen'],
     binaryOverrideEnv: 'OAR_QWEN_BIN',
-    profileEnv: { QWEN_HOME: '.' }
+    profileEnv: { QWEN_HOME: '.' },
+    supportsDisallowedTools: true
   }),
   createPassthroughHarness({
     id: 'factory',
     binaryNames: ['droid'],
     binaryOverrideEnv: 'OAR_FACTORY_BIN',
-    profileEnv: { FACTORY_HOME_OVERRIDE: '.' }
+    profileEnv: { FACTORY_HOME_OVERRIDE: '.' },
+    supportsDisallowedTools: false
   }),
   createPassthroughHarness({
     id: 'qoder',
     binaryNames: ['qodercli'],
     binaryOverrideEnv: 'OAR_QODER_BIN',
     minVersion: '1.1.78',
-    profileEnv: { QODER_HOME: '.' }
+    profileEnv: { QODER_HOME: '.' },
+    supportsDisallowedTools: true
   }),
   createPassthroughHarness({
     id: 'codebuddy',
     binaryNames: ['codebuddy'],
     binaryOverrideEnv: 'OAR_CODEBUDDY_BIN',
-    profileEnv: { CODEBUDDY_CONFIG_DIR: '.' }
+    profileEnv: { CODEBUDDY_CONFIG_DIR: '.' },
+    supportsAppendSystemPrompt: false,
+    supportsDisallowedTools: true
   }),
   createPassthroughHarness({
     id: 'devin',
     binaryNames: ['devin'],
     binaryOverrideEnv: 'OAR_DEVIN_BIN',
-    profileEnv: { XDG_DATA_HOME: 'xdg-data' }
+    profileEnv: { XDG_DATA_HOME: 'xdg-data' },
+    supportsSystemPromptReplace: false,
+    supportsAppendSystemPrompt: false,
+    supportsDisallowedTools: false
   }),
   createPassthroughHarness({
     id: 'bottega',
     binaryNames: ['bottega'],
     binaryOverrideEnv: 'OAR_BOTTEGA_BIN',
     minVersion: '0.3.0',
-    profileEnv: { BOTTEGA_HOME: '.' }
+    profileEnv: { BOTTEGA_HOME: '.' },
+    supportsSystemPromptReplace: false,
+    supportsDisallowedTools: false
   })
 ];
 

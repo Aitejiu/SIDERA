@@ -50,11 +50,15 @@ export const dshHarness: HarnessDialect = {
     supportsAppendSystemPrompt: true,
     reSupplyAppendOnResume: true
   },
+  skills: {
+    targetRelDir: 'skills'
+  },
   mcp: {
     requiresCredentialFreeBridge: false
   },
   permissions: {
     supportsNativeReadOnly: false,
-    supportsSandboxReadOnlyFallback: true
+    supportsSandboxReadOnlyFallback: true,
+    supportsDisallowedTools: true
   }
 };

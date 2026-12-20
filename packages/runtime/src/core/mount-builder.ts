@@ -7,6 +7,7 @@ import {
   type ConfigSanitizationRule,
   type MountCanvas,
   type PermissionMode,
+  type ResolvedInstructions,
   type RuntimeMcpServerConfig,
   type SessionEffectivePermissions
 } from '../contracts/index.js';
@@ -162,6 +163,7 @@ export interface CommittedMount {
   readonly disallowedTools: readonly string[];
   readonly effectivePermissions: SessionEffectivePermissions;
   readonly nativeMemoryDefault?: 'off';
+  readonly resolvedInstructions: ResolvedInstructions;
 }
 
 interface PendingSymlink {
@@ -196,6 +198,7 @@ export class MountBuilder implements MountCanvas {
     mechanism: 'bypass'
   };
   private nativeMemoryDefault?: 'off';
+  private resolvedInstructions: ResolvedInstructions = {};
   private disposed = false;
 
   constructor(params: {
@@ -367,6 +370,15 @@ export class MountBuilder implements MountCanvas {
     this.nativeMemoryDefault = value;
   }
 
+  setResolvedInstructions(instructions: ResolvedInstructions): void {
+    this.resolvedInstructions = {
+      ...(instructions.systemPrompt !== undefined ? { systemPrompt: instructions.systemPrompt } : {}),
+      ...(instructions.appendSystemPrompt !== undefined
+        ? { appendSystemPrompt: instructions.appendSystemPrompt }
+        : {})
+    };
+  }
+
   commit(): CommittedMount {
     // 1. Create profile root and persistent directories
     fs.mkdirSync(this.profileDir, { recursive: true, mode: 0o700 });
@@ -427,7 +439,8 @@ export class MountBuilder implements MountCanvas {
       mcpServers: [...this.mcpServersList],
       disallowedTools: [...this.disallowedToolsSet],
       effectivePermissions: this.effectivePermissions,
-      nativeMemoryDefault: this.nativeMemoryDefault
+      nativeMemoryDefault: this.nativeMemoryDefault,
+      resolvedInstructions: { ...this.resolvedInstructions }
     };
   }
 

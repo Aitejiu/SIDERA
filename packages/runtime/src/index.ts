@@ -19,7 +19,15 @@ export {
 } from './drivers/scripted/index.js';
 export { createOarDriver, type OarDriverOptions } from './drivers/oar/index.js';
 
-export { createBuiltinModules, authMountModule, envMountModule } from './modules/index.js';
+export {
+  createBuiltinModules,
+  authMountModule,
+  envMountModule,
+  skillMountModule,
+  mcpMountModule,
+  instructionMountModule,
+  permissionMountModule
+} from './modules/index.js';
 export {
   createBuiltinHarnesses,
   claudeHarness,

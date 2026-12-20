@@ -63,11 +63,15 @@ export const antigravityHarness: HarnessDialect = {
     supportsAppendSystemPrompt: true,
     reSupplyAppendOnResume: true
   },
+  skills: {
+    targetRelDir: 'home/.gemini/config/skills'
+  },
   mcp: {
     requiresCredentialFreeBridge: true
   },
   permissions: {
     supportsNativeReadOnly: false,
-    supportsSandboxReadOnlyFallback: true
+    supportsSandboxReadOnlyFallback: true,
+    supportsDisallowedTools: false
   }
 };
