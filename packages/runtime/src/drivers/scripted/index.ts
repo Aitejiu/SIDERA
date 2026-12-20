@@ -546,15 +546,17 @@ export function createScriptedDriver(config: ScriptedDriverConfig = {}): Scripte
 
       if (caps.compact === true) {
         session.compact = async (options?: {
-          readonly customPrompt?: string;
+          readonly timeoutMs?: number;
+          readonly signal?: AbortSignal;
         }): Promise<SessionCompactionOutcome> => {
           if (disposed) {
             return { accepted: false, reason: 'Session is disposed' };
           }
+          if (options?.signal?.aborted) {
+            return { accepted: false, reason: 'Compaction aborted' };
+          }
           const checkpoint: CompactionCheckpoint = {
-            summaryText: options?.customPrompt
-              ? `Summary (prompt: ${options.customPrompt})`
-              : 'Summary: scripted compaction checkpoint',
+            summaryText: 'Summary: scripted compaction checkpoint',
             visibility: 'plaintext'
           };
           emit({ kind: 'compaction', phase: 'started', agentPath: [] });
@@ -571,6 +573,7 @@ export function createScriptedDriver(config: ScriptedDriverConfig = {}): Scripte
           return {
             supported: true,
             injectedCount: items.length,
+            threadId: sessionId,
             nativeSessionFile: caps.nativeSessionFile ?? null
           };
         };

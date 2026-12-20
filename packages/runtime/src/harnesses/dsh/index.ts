@@ -12,6 +12,18 @@ export const dshHarness: HarnessDialect = {
   },
   credentialLinks: [
     {
+      sourceRelPath: '.dsh/.credentials.yaml',
+      targetRelPath: '.credentials.yaml',
+      optional: true,
+      kind: 'file'
+    },
+    {
+      sourceRelPath: '.dsh/.env',
+      targetRelPath: '.env',
+      optional: true,
+      kind: 'file'
+    },
+    {
       sourceRelPath: '.dsh/auth.json',
       targetRelPath: 'auth.json',
       optional: true,

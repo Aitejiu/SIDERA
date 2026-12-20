@@ -202,12 +202,22 @@ describe('engine + session-handle (scripted driver)', () => {
       { role: 'user', text: 'earlier q' },
       { role: 'assistant', text: 'earlier a' }
     ]);
-    expect(injectRes).toEqual({ supported: true, injectedCount: 2, nativeSessionFile: '/tmp/fake.jsonl' });
+    expect(injectRes).toEqual({
+      supported: true,
+      injectedCount: 2,
+      threadId: 's-full',
+      nativeSessionFile: '/tmp/fake.jsonl'
+    });
     expect(driver.getInjectedHistory('s-full')).toHaveLength(2);
 
-    const compactRes = await full.compact?.({ customPrompt: 'preserve IDs' });
+    const compactRes = await full.compact?.({ timeoutMs: 5_000 });
     expect(compactRes?.accepted).toBe(true);
-    expect(compactRes?.checkpoint?.summaryText).toContain('preserve IDs');
+    expect(compactRes?.checkpoint?.summaryText).toContain('scripted compaction checkpoint');
+
+    const abortController = new AbortController();
+    abortController.abort();
+    const abortedCompact = await full.compact?.({ signal: abortController.signal });
+    expect(abortedCompact?.accepted).toBe(false);
 
     // coalesceText with maxHoldMs flushes held text_delta after quiet window
     const timed: RuntimeSessionEvent[] = [];
@@ -254,5 +264,99 @@ describe('engine + session-handle (scripted driver)', () => {
       runtime.openSession({ runtimeId: 'claude', cwd: profileRoot, profileRoot, model: 'boom' })
     ).rejects.toThrow('[REDACTED]');
     expect(disposedOrder).toEqual(['b', 'a']);
+  });
+
+  it('assigns strictly monotonic unique seq per event and keeps id getter dynamic across driver rebinds', async () => {
+    const profileRoot = makeTempDir('sdr-seq-prof-');
+    const hostHome = makeTempDir('sdr-seq-home-');
+    let currentId = 'initial-id';
+    let emitToHandle: ((ev: RuntimeSessionEvent) => void) | null = null;
+    let probeEnvSeen: Readonly<Record<string, string | null>> | undefined;
+
+    const baseDriver = createScriptedDriver();
+    const driver = {
+      ...baseDriver,
+      async probe(id: string, opts?: { readonly env?: Readonly<Record<string, string | null>> }) {
+        probeEnvSeen = opts?.env;
+        return baseDriver.probe(id, opts);
+      },
+      async openSession() {
+        return {
+          get id() {
+            return currentId;
+          },
+          runtimeId: 'codex',
+          capabilities: { durableQueue: false, attribution: 'attributed' as const, images: false },
+          prompt: async () => ({ accepted: true }),
+          queue: async () => ({ accepted: true }),
+          deliver: async () => ({ accepted: true, landed: 'prompted' as const }),
+          abort: async () => ({ accepted: true }),
+          dispose: async () => {},
+          events(observer: (ev: RuntimeSessionEvent) => void) {
+            emitToHandle = observer;
+            return () => {
+              emitToHandle = null;
+            };
+          },
+          status: () => ({ value: 'idle' as const, seq: 999 }),
+          model: () => ({ value: 'm1', seq: 999 }),
+          effort: () => ({ value: null, seq: -1 }),
+          usage: () => ({ value: { total: null }, seq: 999 }),
+          contextUsage: () => ({ value: null, seq: 999 })
+        };
+      }
+    };
+
+    const runtime = createRuntime({
+      driver,
+      hostHome,
+      hostEnv: { CUSTOM_PROBE_VAR: 'visible', CLAUDECODE: '1' }
+    });
+    await runtime.probe('codex');
+    expect(probeEnvSeen?.CUSTOM_PROBE_VAR).toBe('visible');
+    expect(probeEnvSeen?.HOME).toBe(hostHome);
+    expect(probeEnvSeen?.CLAUDECODE).toBeNull();
+
+    const session = await runtime.openSession({ runtimeId: 'codex', cwd: profileRoot, profileRoot });
+    expect(session.id).toBe('initial-id');
+    currentId = 'rebound-id';
+    expect(session.id).toBe('rebound-id');
+
+    // Simulate one raw driver frame emitting 3 events all sharing driver seq = 42
+    emitToHandle?.({ seq: 42, kind: 'turn_started', turnId: 't1', agentPath: [] });
+    emitToHandle?.({ seq: 42, kind: 'text_delta', text: 'first', agentPath: [] });
+    emitToHandle?.({ seq: 42, kind: 'text_delta', text: 'second', agentPath: [] });
+    emitToHandle?.({
+      seq: 43,
+      kind: 'usage',
+      usage: { total: { inputTokens: 7, outputTokens: 3 } },
+      contextUsage: { tokens: 10, contextWindow: 100 },
+      agentPath: []
+    });
+    emitToHandle?.({ seq: 44, kind: 'turn_ended', outcome: 'completed', agentPath: [] });
+
+    const all: RuntimeSessionEvent[] = [];
+    session.events((ev) => all.push(ev), { afterSeq: -1 })();
+    expect(all.map((ev) => ev.seq)).toEqual([0, 1, 2, 3, 4]);
+
+    // Resuming strictly after seq 1 must NOT drop the sibling delta at seq 2
+    const afterOne: RuntimeSessionEvent[] = [];
+    session.events((ev) => afterOne.push(ev), { afterSeq: 1 })();
+    expect(afterOne.map((ev) => ev.seq)).toEqual([2, 3, 4]);
+    expect(afterOne[0]).toMatchObject({ kind: 'text_delta', text: 'second' });
+
+    // Query folds must report unified monotonic seq (never OAR's raw 999)
+    expect(session.status()).toEqual({ value: 'idle', seq: 4 });
+    expect(session.usage()).toEqual({
+      value: { total: { inputTokens: 7, outputTokens: 3 } },
+      seq: 3
+    });
+    expect(session.contextUsage()).toEqual({
+      value: { tokens: 10, contextWindow: 100 },
+      seq: 3
+    });
+    expect(session.model().seq).toBe(-1);
+
+    await session.dispose();
   });
 });

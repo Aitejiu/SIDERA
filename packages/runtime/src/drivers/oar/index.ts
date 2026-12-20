@@ -1,3 +1,6 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import {
   UnsupportedOptionError,
   checkSuggestedVersion,
@@ -14,6 +17,7 @@ import {
   type FileChange as OarFileChange,
   type RawEvent as OarRawEvent,
   type Runtime as OarRuntime,
+  type Session as OarSession,
   type SessionOptions as OarSessionOptions,
   type SessionUsage as OarSessionUsage,
   type TokenTotals as OarTokenTotals,
@@ -148,6 +152,211 @@ export function extractClaudeCompactionCheckpoint(
   };
 }
 
+function opaqueCheckpointFromBoundary(boundary: PendingCompactBoundary): CompactionCheckpoint {
+  return {
+    summaryText: null,
+    visibility: 'encrypted_or_opaque',
+    ...(boundary.preTokens !== undefined ? { preTokens: boundary.preTokens } : {}),
+    ...(boundary.postTokens !== undefined ? { postTokens: boundary.postTokens } : {}),
+    ...(boundary.nativeAnchor !== undefined ? { nativeAnchor: boundary.nativeAnchor } : {})
+  };
+}
+
+/**
+ * Coordinates Claude's two-frame compaction sequence so each compaction emits
+ * strictly one `compaction` (`phase: 'ended'`) event: plaintext when Frame N+1
+ * carries the synthetic Summary message, otherwise `encrypted_or_opaque`.
+ */
+export function createClaudeCompactionProjector() {
+  let pending: PendingCompactBoundary | null = null;
+  let lastCheckpoint: CompactionCheckpoint | null = null;
+
+  const flushPending = (seq: number): RuntimeSessionEvent[] => {
+    if (!pending) return [];
+    const boundary = pending;
+    pending = null;
+    const checkpoint = opaqueCheckpointFromBoundary(boundary);
+    lastCheckpoint = checkpoint;
+    return [
+      {
+        seq,
+        kind: 'compaction',
+        phase: 'ended',
+        checkpoint,
+        agentPath: boundary.agentPath
+      }
+    ];
+  };
+
+  return {
+    processFrame(
+      frameType: string,
+      native: unknown,
+      agentPath: readonly string[],
+      seq: number
+    ): { readonly suppressOpaqueCompactionEnded: boolean; readonly emit: readonly RuntimeSessionEvent[] } {
+      const boundary = extractCompactBoundary(frameType, native, agentPath);
+      if (boundary) {
+        const emit = flushPending(seq);
+        pending = boundary;
+        return { suppressOpaqueCompactionEnded: true, emit };
+      }
+
+      if (pending) {
+        const checkpoint = extractClaudeCompactionCheckpoint(pending, native);
+        if (checkpoint) {
+          const targetPath = pending.agentPath;
+          pending = null;
+          lastCheckpoint = checkpoint;
+          return {
+            suppressOpaqueCompactionEnded: false,
+            emit: [
+              {
+                seq,
+                kind: 'compaction',
+                phase: 'ended',
+                checkpoint,
+                agentPath: targetPath
+              }
+            ]
+          };
+        }
+        return {
+          suppressOpaqueCompactionEnded: false,
+          emit: flushPending(seq)
+        };
+      }
+
+      return { suppressOpaqueCompactionEnded: false, emit: [] };
+    },
+    flushPending,
+    getLastCheckpoint: (): CompactionCheckpoint | null => lastCheckpoint,
+    clearLastCheckpoint: (): void => {
+      lastCheckpoint = null;
+    },
+    reset: (): void => {
+      pending = null;
+      lastCheckpoint = null;
+    }
+  };
+}
+
+function buildEffectiveEnv(
+  overlay: Readonly<Record<string, string | null>> | undefined
+): Record<string, string | undefined> {
+  const env: Record<string, string | undefined> = { ...process.env };
+  if (overlay) {
+    for (const [k, v] of Object.entries(overlay)) {
+      if (v === null) {
+        delete env[k];
+      } else {
+        env[k] = v;
+      }
+    }
+  }
+  return env;
+}
+
+function isCredentialStoreFile(storePath: string, overridesEnv: boolean | undefined): boolean {
+  if (overridesEnv === true) return true;
+  return /(?:auth|credential|token|secret|^\.env$)/i.test(path.basename(storePath));
+}
+
+function isNonEmptyCredentialFile(filePath: string): boolean {
+  let content: string;
+  try {
+    content = fs.readFileSync(filePath, 'utf8');
+  } catch {
+    return false;
+  }
+  const trimmed = content.trim();
+  if (trimmed.length === 0) return false;
+
+  if (filePath.endsWith('.json')) {
+    try {
+      const parsed: unknown = JSON.parse(trimmed);
+      if (Array.isArray(parsed)) return parsed.length > 0;
+      if (typeof parsed === 'object' && parsed !== null) {
+        return Object.keys(parsed).length > 0;
+      }
+      return false;
+    } catch {
+      return false;
+    }
+  }
+
+  return trimmed.split(/\r?\n/).some((line) => {
+    const t = line.trim();
+    return t.length > 0 && !t.startsWith('#');
+  });
+}
+
+function checkCredentialsAuthStatus(
+  runtime: OarRuntime,
+  queryOptions?: DriverQueryOptions
+): RuntimeAuthStatus | null {
+  const creds = runtime.credentials;
+  if (!creds) return null;
+
+  const effectiveEnv = buildEffectiveEnv(queryOptions?.env);
+  const effectiveHome = effectiveEnv.HOME || os.homedir();
+
+  for (const envSpec of creds.env ?? []) {
+    if (!envSpec.secret) continue;
+    const value = effectiveEnv[envSpec.name];
+    if (typeof value === 'string' && value.trim().length > 0) {
+      return {
+        runtimeId: runtime.id,
+        authenticated: true,
+        method: 'env',
+        accountLabel: envSpec.name,
+        detail: 'credential_env'
+      };
+    }
+  }
+
+  for (const store of creds.stores ?? []) {
+    if (store.kind !== 'file' || store.relativeTo === 'cwd' || typeof store.path !== 'string') {
+      continue;
+    }
+    if (!isCredentialStoreFile(store.path, store.overridesEnv)) {
+      continue;
+    }
+
+    let baseDir: string | undefined;
+    const dirEnvKeys = [
+      ...(store.directoryEnv ? [store.directoryEnv] : []),
+      ...(store.fallbackDirectoryEnvs ?? [])
+    ];
+    for (const key of dirEnvKeys) {
+      const envVal = effectiveEnv[key];
+      if (typeof envVal === 'string' && envVal.trim().length > 0) {
+        baseDir = envVal;
+        break;
+      }
+    }
+    if (!baseDir && store.defaultDirectory) {
+      baseDir = path.join(effectiveHome, store.defaultDirectory);
+    }
+    if (!baseDir) continue;
+
+    if (isNonEmptyCredentialFile(path.join(baseDir, store.path))) {
+      return {
+        runtimeId: runtime.id,
+        authenticated: true,
+        method: 'store',
+        detail: store.path
+      };
+    }
+  }
+
+  return {
+    runtimeId: runtime.id,
+    authenticated: false,
+    detail: 'no_credentials_detected'
+  };
+}
+
 function mapTokenTotals(tokens: OarTokenTotals): RuntimeTokenTotals {
   return {
     inputTokens: tokens.input,
@@ -186,7 +395,9 @@ function mapFileChanges(
   return mapped.length > 0 ? mapped : undefined;
 }
 
-function mapMcpServer(server: RuntimeMcpServerConfig): NonNullable<OarSessionOptions['mcpServers']>[number] {
+function mapMcpServer(
+  server: RuntimeMcpServerConfig
+): NonNullable<OarSessionOptions['mcpServers']>[number] {
   if (server.transport === 'stdio') {
     return {
       name: server.name,
@@ -294,7 +505,10 @@ export function createOarDriver(options: OarDriverOptions = {}): RuntimeDriverPo
       };
     },
 
-    async probe(runtimeId: RuntimeId, probeOptions?: DriverProbeOptions): Promise<RuntimeProbeResult> {
+    async probe(
+      runtimeId: RuntimeId,
+      probeOptions?: DriverProbeOptions
+    ): Promise<RuntimeProbeResult> {
       const runtime = getRuntime(runtimeId);
       if (!runtime) {
         return { runtimeId, installed: false, meetsMinVersion: false };
@@ -345,35 +559,75 @@ export function createOarDriver(options: OarDriverOptions = {}): RuntimeDriverPo
       return { runtimeId, installed: false, meetsMinVersion: false };
     },
 
-    async authStatus(runtimeId: RuntimeId, queryOptions?: DriverQueryOptions): Promise<RuntimeAuthStatus> {
+    async authStatus(
+      runtimeId: RuntimeId,
+      queryOptions?: DriverQueryOptions
+    ): Promise<RuntimeAuthStatus> {
       const runtime = getRuntime(runtimeId);
-      if (!runtime || !runtime.authStatus) {
+      if (!runtime) {
         return { runtimeId, authenticated: false, detail: 'auth_status_unavailable' };
       }
-      const snapshot = await probeInstallation(runtime, queryOptions?.env);
-      if (snapshot.kind !== 'available') {
-        return { runtimeId, authenticated: false, detail: snapshot.kind };
-      }
-      const status = await runtime.authStatus(snapshot, {
-        ...(queryOptions?.env ? { env: queryOptions.env } : {}),
-        ...(queryOptions?.timeoutMs !== undefined ? { timeoutMs: queryOptions.timeoutMs } : {})
-      });
-      if (status.kind === 'logged_in') {
+
+      if (runtime.authStatus) {
+        const snapshot = await probeInstallation(runtime, queryOptions?.env);
+        if (snapshot.kind !== 'available') {
+          return { runtimeId, authenticated: false, detail: snapshot.kind };
+        }
+        const status = await runtime.authStatus(snapshot, {
+          ...(queryOptions?.env ? { env: queryOptions.env } : {}),
+          ...(queryOptions?.timeoutMs !== undefined ? { timeoutMs: queryOptions.timeoutMs } : {})
+        });
+        if (status.kind === 'logged_in') {
+          return {
+            runtimeId,
+            authenticated: true,
+            ...(status.account?.method ? { method: status.account.method } : {}),
+            ...(status.account?.email ?? status.account?.plan
+              ? { accountLabel: status.account?.email ?? status.account?.plan }
+              : {}),
+            detail: status.source
+          };
+        }
         return {
           runtimeId,
-          authenticated: true,
-          ...(status.account?.method ? { method: status.account.method } : {}),
-          ...(status.account?.email ?? status.account?.plan
-            ? { accountLabel: status.account?.email ?? status.account?.plan }
-            : {}),
-          detail: status.source
+          authenticated: false,
+          detail: status.detail ?? status.source
         };
       }
-      return {
-        runtimeId,
-        authenticated: false,
-        detail: status.detail ?? status.source
-      };
+
+      if (runtime.providers) {
+        const snapshot = await probeInstallation(runtime, queryOptions?.env);
+        if (snapshot.kind !== 'available') {
+          return { runtimeId, authenticated: false, detail: snapshot.kind };
+        }
+        const providers = await runtime.providers(snapshot, {
+          ...(queryOptions?.env ? { env: queryOptions.env } : {}),
+          resolve: false,
+          ...(queryOptions?.timeoutMs !== undefined ? { timeoutMs: queryOptions.timeoutMs } : {})
+        });
+        const configured = providers.filter((p) => p.configured);
+        if (configured.length > 0) {
+          return {
+            runtimeId,
+            authenticated: true,
+            method: configured[0]?.method ?? 'provider',
+            accountLabel: configured.map((p) => p.providerId).join(','),
+            detail: 'providers_configured'
+          };
+        }
+        return {
+          runtimeId,
+          authenticated: false,
+          detail: 'no_provider_configured'
+        };
+      }
+
+      const credentialFallback = checkCredentialsAuthStatus(runtime, queryOptions);
+      if (credentialFallback) {
+        return credentialFallback;
+      }
+
+      return { runtimeId, authenticated: false, detail: 'auth_status_unavailable' };
     },
 
     async listModels(
@@ -440,7 +694,10 @@ export function createOarDriver(options: OarDriverOptions = {}): RuntimeDriverPo
       const runtime = getRuntime(runtimeId);
       if (!runtime || !runtime.checkUpdate) return null;
       const snapshot = await probeInstallation(runtime, queryOptions?.env);
-      if (snapshot.kind !== 'available' && !(snapshot.kind === 'unsupported' && snapshot.code === 'version_unsupported')) {
+      if (
+        snapshot.kind !== 'available' &&
+        !(snapshot.kind === 'unsupported' && snapshot.code === 'version_unsupported')
+      ) {
         return null;
       }
       const check = await runtime.checkUpdate(snapshot, {
@@ -470,7 +727,7 @@ export function createOarDriver(options: OarDriverOptions = {}): RuntimeDriverPo
         );
       }
 
-      const oarOptions: OarSessionOptions = {
+      const baseOarOptions: Omit<OarSessionOptions, 'resume' | 'fork'> = {
         cwd: mountOpts.cwd,
         env: input.env,
         ...(mountOpts.additionalDirectories?.length
@@ -482,8 +739,6 @@ export function createOarDriver(options: OarDriverOptions = {}): RuntimeDriverPo
           ? { effortFallback: mountOpts.effortFallback }
           : {}),
         ...(mountOpts.serviceTier !== undefined ? { serviceTier: mountOpts.serviceTier } : {}),
-        ...(mountOpts.resume !== undefined ? { resume: mountOpts.resume } : {}),
-        ...(mountOpts.fork !== undefined ? { fork: mountOpts.fork } : {}),
         ...(mountOpts.name !== undefined ? { name: mountOpts.name } : {}),
         ...(mountOpts.instructions?.systemPrompt !== undefined
           ? { systemPrompt: mountOpts.instructions.systemPrompt }
@@ -497,7 +752,9 @@ export function createOarDriver(options: OarDriverOptions = {}): RuntimeDriverPo
         ...(input.nativeMemoryDefault !== undefined
           ? { nativeMemoryDefault: input.nativeMemoryDefault }
           : {}),
-        ...(mountOpts.permissions?.mode === 'inherit' ? { nativePermissions: 'inherit' as const } : {}),
+        ...(mountOpts.permissions?.mode === 'inherit'
+          ? { nativePermissions: 'inherit' as const }
+          : {}),
         ...(mountOpts.userQuestions !== undefined ? { userQuestions: mountOpts.userQuestions } : {}),
         ...(mountOpts.outputSchema !== undefined ? { outputSchema: mountOpts.outputSchema } : {}),
         ...(mountOpts.retainedBytes !== undefined ? { retainedBytes: mountOpts.retainedBytes } : {}),
@@ -506,9 +763,15 @@ export function createOarDriver(options: OarDriverOptions = {}): RuntimeDriverPo
           : {})
       };
 
-      let oarSession;
+      const initialOarOptions: OarSessionOptions = {
+        ...baseOarOptions,
+        ...(mountOpts.resume !== undefined ? { resume: mountOpts.resume } : {}),
+        ...(mountOpts.fork !== undefined ? { fork: mountOpts.fork } : {})
+      };
+
+      let currentOarSession: OarSession;
       try {
-        oarSession = await runtime.session(installation, oarOptions);
+        currentOarSession = await runtime.session(installation, initialOarOptions);
       } catch (err) {
         if (err instanceof UnsupportedOptionError) {
           throw new RuntimeUnsupportedOptionError(
@@ -526,12 +789,28 @@ export function createOarDriver(options: OarDriverOptions = {}): RuntimeDriverPo
 
       const toolCache = new Map<string, { toolName: string; input?: unknown }>();
       const questionPrompts = new Map<string, UserQuestionPrompt>();
-      let pendingBoundary: PendingCompactBoundary | null = null;
-      let lastCheckpoint: CompactionCheckpoint | null = null;
+      const compactionProjector = createClaudeCompactionProjector();
+      let rebinding = false;
+
+      interface ListenerEntry {
+        readonly observer: (event: RuntimeSessionEvent) => void;
+        actions: Map<string, ControlAction | { readonly kind: 'withdraw'; readonly inputId: string }>;
+        unsub: () => void;
+      }
+      const listeners = new Set<ListenerEntry>();
+
+      const emitToListeners = (events: readonly RuntimeSessionEvent[]): void => {
+        for (const event of events) {
+          for (const entry of [...listeners]) {
+            entry.observer(event);
+          }
+        }
+      };
 
       const projectOarEvent = (
         oarEvent: OarEvent,
-        rawRecord: OarRawEvent
+        rawRecord: OarRawEvent,
+        suppressOpaqueCompactionEnded: boolean
       ): RuntimeSessionEvent[] => {
         const out: RuntimeSessionEvent[] = [];
         const { seq, agentPath } = oarEvent;
@@ -656,23 +935,19 @@ export function createOarDriver(options: OarDriverOptions = {}): RuntimeDriverPo
             }
             break;
           case 'compaction_started':
-            lastCheckpoint = null;
+            out.push(...compactionProjector.flushPending(seq));
+            compactionProjector.clearLastCheckpoint();
             out.push({ seq, kind: 'compaction', phase: 'started', agentPath });
             break;
           case 'compaction_ended':
+            if (suppressOpaqueCompactionEnded && oarEvent.outcome === 'completed') {
+              // Deferred to Claude compaction projector so plaintext Summary emits once.
+              break;
+            }
             if (oarEvent.outcome === 'completed') {
-              const checkpoint: CompactionCheckpoint = lastCheckpoint ?? {
+              const checkpoint: CompactionCheckpoint = compactionProjector.getLastCheckpoint() ?? {
                 summaryText: null,
-                visibility: 'encrypted_or_opaque',
-                ...(pendingBoundary?.preTokens !== undefined
-                  ? { preTokens: pendingBoundary.preTokens }
-                  : {}),
-                ...(pendingBoundary?.postTokens !== undefined
-                  ? { postTokens: pendingBoundary.postTokens }
-                  : {}),
-                ...(pendingBoundary?.nativeAnchor !== undefined
-                  ? { nativeAnchor: pendingBoundary.nativeAnchor }
-                  : {})
+                visibility: 'encrypted_or_opaque'
               };
               out.push({ seq, kind: 'compaction', phase: 'ended', checkpoint, agentPath });
             } else {
@@ -680,7 +955,7 @@ export function createOarDriver(options: OarDriverOptions = {}): RuntimeDriverPo
             }
             break;
           case 'usage': {
-            const currentUsage = oarSession.usage();
+            const currentUsage = currentOarSession.usage();
             const ctx = oarEvent.usage.context;
             const contextUsage =
               ctx !== undefined
@@ -745,34 +1020,22 @@ export function createOarDriver(options: OarDriverOptions = {}): RuntimeDriverPo
       ): RuntimeSessionEvent[] => {
         rememberToRuntimeAction(actions, record);
         const projected: RuntimeSessionEvent[] = [];
+        let suppressOpaqueCompactionEnded = false;
 
         if (record.kind === 'frame') {
-          const boundary = extractCompactBoundary(
+          const result = compactionProjector.processFrame(
             record.body.type,
             record.body.native,
-            record.agentPath
+            record.agentPath,
+            record.seq
           );
-          if (boundary) {
-            pendingBoundary = boundary;
-          } else {
-            const checkpoint = extractClaudeCompactionCheckpoint(pendingBoundary, record.body.native);
-            if (checkpoint) {
-              lastCheckpoint = checkpoint;
-              projected.push({
-                seq: record.seq,
-                kind: 'compaction',
-                phase: 'ended',
-                checkpoint,
-                agentPath: record.agentPath
-              });
-              pendingBoundary = null;
-            }
-          }
+          suppressOpaqueCompactionEnded = result.suppressOpaqueCompactionEnded;
+          projected.push(...result.emit);
         }
 
         const oarEvents = eventsOf(record, actions);
         for (const oarEvent of oarEvents) {
-          projected.push(...projectOarEvent(oarEvent, record));
+          projected.push(...projectOarEvent(oarEvent, record, suppressOpaqueCompactionEnded));
         }
 
         if (record.kind === 'response') {
@@ -781,29 +1044,72 @@ export function createOarDriver(options: OarDriverOptions = {}): RuntimeDriverPo
         return projected;
       };
 
+      const attachListener = (entry: ListenerEntry, target: OarSession, afterSeq: number): void => {
+        entry.actions = new Map();
+        entry.unsub = target.rawEvents(
+          (record) => {
+            if (rebinding) return;
+            const projected = projectRawRecord(record, entry.actions);
+            if (record.seq <= afterSeq) return;
+            for (const event of projected) {
+              entry.observer(event);
+            }
+          },
+          { sessionId: target.id, afterSeq }
+        );
+      };
+
+      const detachAllListeners = (): void => {
+        for (const entry of listeners) {
+          entry.unsub();
+          entry.unsub = () => {};
+        }
+      };
+
+      const rebindSession = (nextSession: OarSession): void => {
+        detachAllListeners();
+        toolCache.clear();
+        questionPrompts.clear();
+        compactionProjector.reset();
+        currentOarSession = nextSession;
+        for (const entry of listeners) {
+          attachListener(entry, currentOarSession, -1);
+        }
+      };
+
+      const reopenOarSession = async (resumeId?: string): Promise<OarSession> => {
+        const reopenOptions: OarSessionOptions = {
+          ...baseOarOptions,
+          ...(resumeId !== undefined ? { resume: resumeId } : {})
+        };
+        return runtime.session(installation, reopenOptions);
+      };
+
       const driverSession: {
         -readonly [K in keyof DriverSession]: DriverSession[K];
       } = {
-        id: oarSession.id,
+        get id(): string {
+          return currentOarSession.id;
+        },
         runtimeId: mountOpts.runtimeId,
         capabilities: {
-          durableQueue: oarSession.capabilities.queue.durable,
-          attribution: oarSession.capabilities.attribution,
-          images: oarSession.capabilities.images,
-          ...(oarSession.capabilities.nativeMemory !== undefined
-            ? { nativeMemory: oarSession.capabilities.nativeMemory }
+          durableQueue: currentOarSession.capabilities.queue.durable,
+          attribution: currentOarSession.capabilities.attribution,
+          images: currentOarSession.capabilities.images,
+          ...(currentOarSession.capabilities.nativeMemory !== undefined
+            ? { nativeMemory: currentOarSession.capabilities.nativeMemory }
             : {})
         },
 
         async prompt(text: string, promptOpts?: SessionInputOptions): Promise<SessionControlOutcome> {
-          const res = await oarSession.prompt(text, buildInputOptions(promptOpts));
+          const res = await currentOarSession.prompt(text, buildInputOptions(promptOpts));
           return res.kind === 'accepted'
             ? { accepted: true }
             : { accepted: false, code: res.code, reason: input.redact(res.reason) };
         },
 
         async queue(text: string, queueOpts?: SessionInputOptions): Promise<SessionControlOutcome> {
-          const res = await oarSession.queue(text, buildInputOptions(queueOpts));
+          const res = await currentOarSession.queue(text, buildInputOptions(queueOpts));
           return res.kind === 'accepted'
             ? { accepted: true }
             : { accepted: false, code: res.code, reason: input.redact(res.reason) };
@@ -817,8 +1123,8 @@ export function createOarDriver(options: OarDriverOptions = {}): RuntimeDriverPo
           const when = deliverOpts?.when ?? 'now';
           const res =
             when === 'interrupt'
-              ? await oarSession.deliver(text, { ...base, when: 'interrupt', maxWaitMs: 5_000 })
-              : await oarSession.deliver(text, {
+              ? await currentOarSession.deliver(text, { ...base, when: 'interrupt', maxWaitMs: 5_000 })
+              : await currentOarSession.deliver(text, {
                   ...base,
                   when: when === 'next_turn' ? 'after_turn' : 'now'
                 });
@@ -834,54 +1140,53 @@ export function createOarDriver(options: OarDriverOptions = {}): RuntimeDriverPo
         },
 
         async abort(): Promise<SessionControlOutcome> {
-          const res = await oarSession.abort();
+          const res = await currentOarSession.abort();
           return res.kind === 'accepted'
             ? { accepted: true }
             : { accepted: false, code: res.code, reason: input.redact(res.reason) };
         },
 
         async dispose(): Promise<void> {
-          await oarSession.dispose();
+          emitToListeners(compactionProjector.flushPending(-1));
+          detachAllListeners();
+          listeners.clear();
+          await currentOarSession.dispose();
         },
 
         events(observer: (event: RuntimeSessionEvent) => void, evOptions?: DriverEventsOptions) {
-          const actions = new Map<
-            string,
-            ControlAction | { readonly kind: 'withdraw'; readonly inputId: string }
-          >();
-          const afterSeq = evOptions?.afterSeq ?? -1;
-          return oarSession.rawEvents(
-            (record) => {
-              const projected = projectRawRecord(record, actions);
-              if (record.seq <= afterSeq) return;
-              for (const event of projected) {
-                observer(event);
-              }
-            },
-            { sessionId: oarSession.id, afterSeq }
-          );
+          const entry: ListenerEntry = {
+            observer,
+            actions: new Map(),
+            unsub: () => {}
+          };
+          listeners.add(entry);
+          attachListener(entry, currentOarSession, evOptions?.afterSeq ?? -1);
+          return () => {
+            entry.unsub();
+            listeners.delete(entry);
+          };
         },
 
         status(): QueryFold<'idle' | 'running'> {
-          const fold = oarSession.status();
+          const fold = currentOarSession.status();
           return { value: fold.value.kind, seq: fold.seq };
         },
 
         model(): QueryFold<string | null> {
-          return oarSession.model();
+          return currentOarSession.model();
         },
 
         effort(): QueryFold<string | null> {
-          return oarSession.effort();
+          return currentOarSession.effort();
         },
 
         usage(): QueryFold<RuntimeUsageSummary> {
-          const fold = oarSession.usage();
+          const fold = currentOarSession.usage();
           return { value: mapUsageSummary(fold.value), seq: fold.seq };
         },
 
         contextUsage(): QueryFold<{ readonly tokens: number; readonly contextWindow: number } | null> {
-          const fold = oarSession.contextUsage();
+          const fold = currentOarSession.contextUsage();
           const ctx = fold.value;
           if (!ctx || ctx.tokens === null || ctx.contextWindow === null) {
             return { value: null, seq: fold.seq };
@@ -893,46 +1198,62 @@ export function createOarDriver(options: OarDriverOptions = {}): RuntimeDriverPo
         }
       };
 
-      // Presence-as-Capability bindings
-      if (typeof oarSession.steer === 'function') {
-        const steerFn = oarSession.steer.bind(oarSession);
+      // Presence-as-Capability bindings (always dispatch through live `currentOarSession`!)
+      if (typeof currentOarSession.steer === 'function') {
         driverSession.steer = async (text: string, steerOpts?: SessionInputOptions) => {
-          const res = await steerFn(text, buildInputOptions(steerOpts));
+          const fn = currentOarSession.steer;
+          if (!fn) {
+            return { accepted: false, code: 'unsupported', reason: 'steer unavailable' };
+          }
+          const res = await fn.call(currentOarSession, text, buildInputOptions(steerOpts));
           return res.kind === 'accepted'
             ? { accepted: true }
             : { accepted: false, code: res.code, reason: input.redact(res.reason) };
         };
       }
 
-      if (typeof oarSession.withdraw === 'function') {
-        const withdrawFn = oarSession.withdraw.bind(oarSession);
+      if (typeof currentOarSession.withdraw === 'function') {
         driverSession.withdraw = async (inputId: string) => {
-          const res = await withdrawFn(inputId);
+          const fn = currentOarSession.withdraw;
+          if (!fn) {
+            return { accepted: false, code: 'unsupported', reason: 'withdraw unavailable' };
+          }
+          const res = await fn.call(currentOarSession, inputId);
           return res.kind === 'accepted'
             ? { accepted: true }
             : { accepted: false, code: res.code, reason: input.redact(res.reason) };
         };
       }
 
-      if (typeof oarSession.stopTask === 'function') {
-        const stopTaskFn = oarSession.stopTask.bind(oarSession);
+      if (typeof currentOarSession.stopTask === 'function') {
         driverSession.stopTask = async (taskId: string) => {
-          const res = await stopTaskFn(taskId);
+          const fn = currentOarSession.stopTask;
+          if (!fn) {
+            return { accepted: false, code: 'unsupported', reason: 'stopTask unavailable' };
+          }
+          const res = await fn.call(currentOarSession, taskId);
           return res.kind === 'accepted'
             ? { accepted: true }
             : { accepted: false, code: res.code, reason: input.redact(res.reason) };
         };
       }
 
-      if (typeof oarSession.compact === 'function') {
-        const compactFn = oarSession.compact.bind(oarSession);
-        driverSession.compact = async (): Promise<SessionCompactionOutcome> => {
-          lastCheckpoint = null;
-          const res = await compactFn();
+      if (typeof currentOarSession.compact === 'function') {
+        driverSession.compact = async (compactOptions?: {
+          readonly timeoutMs?: number;
+          readonly signal?: AbortSignal;
+        }): Promise<SessionCompactionOutcome> => {
+          const fn = currentOarSession.compact;
+          if (!fn) {
+            return { accepted: false, reason: 'compact unavailable' };
+          }
+          compactionProjector.clearLastCheckpoint();
+          const res = await fn.call(currentOarSession, compactOptions);
+          emitToListeners(compactionProjector.flushPending(-1));
           if (res.kind === 'completed') {
             return {
               accepted: true,
-              checkpoint: lastCheckpoint ?? {
+              checkpoint: compactionProjector.getLastCheckpoint() ?? {
                 summaryText: null,
                 visibility: 'encrypted_or_opaque'
               }
@@ -950,34 +1271,101 @@ export function createOarDriver(options: OarDriverOptions = {}): RuntimeDriverPo
 
       if (mountOpts.runtimeId === 'codex' && installation.via === 'executable') {
         const codexCommand = installation.command;
-        const nativeSessionFileFn = oarSession.nativeSessionFile?.bind(oarSession);
         driverSession.injectHistory = async (
           items: readonly HistoryInjectionItem[]
         ): Promise<HistoryInjectionResult> => {
-          const nativeFile = nativeSessionFileFn
-            ? await nativeSessionFileFn().catch(() => null)
-            : null;
-          return injectCodexHistory({
-            codexCommand,
-            cwd: mountOpts.cwd,
-            env: input.env,
-            threadId: oarSession.id,
-            items,
-            nativeSessionFile: nativeFile,
-            timeoutMs: options.codexInjectHistoryTimeoutMs,
-            redact: input.redact
-          });
+          if (currentOarSession.status().value.kind === 'running') {
+            throw new RuntimeError('session_busy', 'Cannot inject history while a turn is running');
+          }
+
+          const existingFile =
+            (await currentOarSession.nativeSessionFile?.().catch(() => null)) ?? null;
+          if (items.length === 0) {
+            return {
+              supported: true,
+              injectedCount: 0,
+              threadId: currentOarSession.id,
+              nativeSessionFile: existingFile
+            };
+          }
+
+          const hasRollout = Boolean(existingFile && fs.existsSync(existingFile));
+          const previousId = currentOarSession.id;
+
+          rebinding = true;
+          detachAllListeners();
+          try {
+            await currentOarSession.dispose();
+          } catch (err) {
+            rebinding = false;
+            throw err;
+          }
+
+          let injected: HistoryInjectionResult;
+          try {
+            injected = await injectCodexHistory({
+              codexCommand,
+              cwd: mountOpts.cwd,
+              env: input.env,
+              threadId: hasRollout ? previousId : undefined,
+              items,
+              nativeSessionFile: hasRollout ? existingFile : null,
+              timeoutMs: options.codexInjectHistoryTimeoutMs,
+              redact: input.redact
+            });
+          } catch (err) {
+            try {
+              const recovered = await reopenOarSession(hasRollout ? previousId : undefined);
+              rebindSession(recovered);
+            } catch {
+              // Preserve the primary injection error.
+            } finally {
+              rebinding = false;
+            }
+            throw err;
+          }
+
+          const targetResumeId =
+            injected.supported && injected.threadId
+              ? injected.threadId
+              : hasRollout
+                ? previousId
+                : undefined;
+
+          try {
+            const nextSession = await reopenOarSession(targetResumeId);
+            rebindSession(nextSession);
+          } finally {
+            rebinding = false;
+          }
+
+          const resolvedFile =
+            injected.nativeSessionFile ??
+            (await currentOarSession.nativeSessionFile?.().catch(() => null)) ??
+            null;
+
+          return {
+            ...injected,
+            threadId: injected.threadId ?? currentOarSession.id,
+            nativeSessionFile: resolvedFile
+          };
         };
       }
 
-      if (typeof oarSession.answerQuestion === 'function') {
-        const answerFn = oarSession.answerQuestion.bind(oarSession);
+      if (typeof currentOarSession.answerQuestion === 'function') {
         driverSession.answerQuestion = async (
           requestId: string,
           answers: Readonly<Record<string, string | readonly string[]>>
         ) => {
+          const fn = currentOarSession.answerQuestion;
+          if (!fn) {
+            throw new RuntimeError('unsupported', 'answerQuestion unavailable');
+          }
           const prompt = questionPrompts.get(requestId);
-          const mapped: Record<string, { readonly selected?: readonly string[]; readonly text?: string }> = {};
+          const mapped: Record<
+            string,
+            { readonly selected?: readonly string[]; readonly text?: string }
+          > = {};
           for (const [qId, value] of Object.entries(answers)) {
             if (Array.isArray(value)) {
               mapped[qId] = { selected: value };
@@ -987,7 +1375,10 @@ export function createOarDriver(options: OarDriverOptions = {}): RuntimeDriverPo
               mapped[qId] = matchesOption ? { selected: [value] } : { text: value };
             }
           }
-          const outcome = await answerFn(requestId, { kind: 'answered', answers: mapped });
+          const outcome = await fn.call(currentOarSession, requestId, {
+            kind: 'answered',
+            answers: mapped
+          });
           if (outcome.kind === 'rejected') {
             throw new RuntimeError(outcome.code, input.redact(outcome.reason));
           }
@@ -995,14 +1386,16 @@ export function createOarDriver(options: OarDriverOptions = {}): RuntimeDriverPo
         };
       }
 
-      if (typeof oarSession.nativeSessionFile === 'function') {
-        const nativeFileFn = oarSession.nativeSessionFile.bind(oarSession);
-        driverSession.nativeSessionFile = () => nativeFileFn();
+      if (
+        typeof currentOarSession.nativeSessionFile === 'function' ||
+        (mountOpts.runtimeId === 'codex' && installation.via === 'executable')
+      ) {
+        driverSession.nativeSessionFile = async () =>
+          (await currentOarSession.nativeSessionFile?.()) ?? null;
       }
 
-      if (typeof oarSession.resources === 'function') {
-        const resourcesFn = oarSession.resources.bind(oarSession);
-        driverSession.resources = () => resourcesFn();
+      if (typeof currentOarSession.resources === 'function') {
+        driverSession.resources = async () => (await currentOarSession.resources?.()) ?? null;
       }
 
       return driverSession;

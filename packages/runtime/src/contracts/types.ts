@@ -228,6 +228,7 @@ export interface HistoryInjectionItem {
 export interface HistoryInjectionResult {
   readonly supported: boolean;
   readonly injectedCount: number;
+  readonly threadId?: string;
   readonly nativeSessionFile?: string | null;
   readonly reason?: string;
 }
@@ -367,7 +368,10 @@ export interface RuntimeSession {
   readonly steer?: (text: string, options?: SessionInputOptions) => Promise<SessionControlOutcome>;
   readonly withdraw?: (inputId: string) => Promise<SessionControlOutcome>;
   readonly stopTask?: (taskId: string) => Promise<SessionControlOutcome>;
-  readonly compact?: (options?: { readonly customPrompt?: string }) => Promise<SessionCompactionOutcome>;
+  readonly compact?: (options?: {
+    readonly timeoutMs?: number;
+    readonly signal?: AbortSignal;
+  }) => Promise<SessionCompactionOutcome>;
   readonly injectHistory?: (items: readonly HistoryInjectionItem[]) => Promise<HistoryInjectionResult>;
   readonly answerQuestion?: (
     requestId: string,

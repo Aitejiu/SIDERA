@@ -33,8 +33,25 @@ export interface CreateRuntimeEngineOptions {
   readonly hostEnv?: NodeJS.ProcessEnv;
 }
 
-function buildProbeEnvOverlay(hostEnv: NodeJS.ProcessEnv): Record<string, string | null> {
-  const overlay = buildSanitizedHostEnvOverlay(hostEnv);
+function buildProbeEnvOverlay(
+  hostEnv: NodeJS.ProcessEnv,
+  hostHome: string,
+  hasCustomHostHome: boolean,
+  hasCustomHostEnv: boolean
+): Record<string, string | null> {
+  const overlay: Record<string, string | null> = {};
+  if (hasCustomHostEnv) {
+    for (const [key, value] of Object.entries(hostEnv)) {
+      if (value !== undefined) {
+        overlay[key] = value;
+      }
+    }
+  }
+  const sanitized = buildSanitizedHostEnvOverlay(hostEnv);
+  Object.assign(overlay, sanitized);
+  if (hasCustomHostHome) {
+    overlay.HOME = hostHome;
+  }
   overlay.PATH = buildEffectivePath(hostEnv.PATH, [], process.execPath);
   return overlay;
 }
@@ -95,8 +112,15 @@ function sortModules(modules: MountModule[]): MountModule[] {
 
 export function createRuntimeEngine(options: CreateRuntimeEngineOptions): RuntimeEngine {
   const { driver } = options;
+  const hasCustomHostHome = options.hostHome !== undefined;
+  const hasCustomHostEnv = options.hostEnv !== undefined;
   const hostHome = options.hostHome ?? os.homedir();
-  const hostEnv = options.hostEnv ?? process.env;
+  const hostEnv: NodeJS.ProcessEnv = hasCustomHostHome
+    ? { ...(options.hostEnv ?? process.env), HOME: hostHome }
+    : (options.hostEnv ?? process.env);
+
+  const probeEnv = (): Record<string, string | null> =>
+    buildProbeEnvOverlay(hostEnv, hostHome, hasCustomHostHome, hasCustomHostEnv);
 
   const harnesses = new Map<RuntimeId, HarnessDialect>();
   for (const harness of options.harnesses) {
@@ -125,7 +149,7 @@ export function createRuntimeEngine(options: CreateRuntimeEngineOptions): Runtim
 
     async probe(runtimeId: RuntimeId): Promise<RuntimeProbeResult> {
       const harness = requireHarness(runtimeId);
-      const result = await driver.probe(runtimeId, { env: buildProbeEnvOverlay(hostEnv) });
+      const result = await driver.probe(runtimeId, { env: probeEnv() });
       if (result.installed && result.capabilities) {
         return {
           ...result,
@@ -142,22 +166,22 @@ export function createRuntimeEngine(options: CreateRuntimeEngineOptions): Runtim
 
     async authStatus(runtimeId: RuntimeId): Promise<RuntimeAuthStatus> {
       requireHarness(runtimeId);
-      return driver.authStatus(runtimeId, { env: buildProbeEnvOverlay(hostEnv) });
+      return driver.authStatus(runtimeId, { env: probeEnv() });
     },
 
     async listModels(runtimeId: RuntimeId): Promise<readonly RuntimeModelEntry[]> {
       requireHarness(runtimeId);
-      return driver.listModels(runtimeId, { env: buildProbeEnvOverlay(hostEnv) });
+      return driver.listModels(runtimeId, { env: probeEnv() });
     },
 
     async accountUsage(runtimeId: RuntimeId): Promise<RuntimeAccountUsage | null> {
       requireHarness(runtimeId);
-      return driver.accountUsage(runtimeId, { env: buildProbeEnvOverlay(hostEnv) });
+      return driver.accountUsage(runtimeId, { env: probeEnv() });
     },
 
     async checkUpdate(runtimeId: RuntimeId): Promise<RuntimeUpdateInfo | null> {
       requireHarness(runtimeId);
-      return driver.checkUpdate(runtimeId, { env: buildProbeEnvOverlay(hostEnv) });
+      return driver.checkUpdate(runtimeId, { env: probeEnv() });
     },
 
     async openSession(sessionOptions: SessionMountOptions): Promise<RuntimeSession> {

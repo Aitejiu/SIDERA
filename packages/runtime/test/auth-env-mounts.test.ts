@@ -106,6 +106,8 @@ describe('auth-mount & env-mount across 6 primary CLI dialects', () => {
     );
 
     // 6. dsh
+    writeFile(path.join(fakeHome, '.dsh', '.credentials.yaml'), 'openai: key\n');
+    writeFile(path.join(fakeHome, '.dsh', '.env'), 'DSH_KEY=demo\n');
     writeFile(path.join(fakeHome, '.dsh', 'auth.json'), '{"token":"dsh-oauth"}');
     writeFile(path.join(fakeHome, '.dsh', 'providers.json'), '{"providers":{}}');
     writeFile(
@@ -119,6 +121,7 @@ describe('auth-mount & env-mount across 6 primary CLI dialects', () => {
       hostHome: fakeHome,
       hostEnv: {
         PATH: '/usr/local/bin',
+        CUSTOM_FORWARDED_KEY: 'hello-r2',
         CLAUDECODE: '1',
         TMUX: '/tmp/tmux',
         HTTP_PROXY: 'http://127.0.0.1:7897',
@@ -136,6 +139,8 @@ describe('auth-mount & env-mount across 6 primary CLI dialects', () => {
     // 1. claude assertions
     const claudeIn = driver.getLastOpenInput('claude')!;
     expect(claudeIn.env.CLAUDE_CONFIG_DIR).toBe(claudeIn.profileDir);
+    expect(claudeIn.env.CUSTOM_FORWARDED_KEY).toBe('hello-r2');
+    expect(claudeIn.env.HOME).toBe(fakeHome);
     expect(claudeIn.env.CLAUDECODE).toBeNull();
     expect(claudeIn.env.TMUX).toBeNull();
     expect(claudeIn.env.NO_PROXY).toContain('localhost');
@@ -169,7 +174,6 @@ describe('auth-mount & env-mount across 6 primary CLI dialects', () => {
     expect(agyIn.env.GEMINI_HOME).toBe(path.join(agyIn.profileDir, 'home', '.gemini'));
     for (const rel of [
       'home/.gemini/antigravity-cli/antigravity-oauth-token',
-      'home/.gemini/antigravity-cli/conversations',
       'home/.gemini/oauth_creds.json',
       'home/.gemini/google_accounts.json',
       'home/.gemini/installation_id',
@@ -177,6 +181,16 @@ describe('auth-mount & env-mount across 6 primary CLI dialects', () => {
     ]) {
       expect(fs.lstatSync(path.join(agyIn.profileDir, rel)).isSymbolicLink()).toBe(true);
     }
+    const agyConvStat = fs.lstatSync(
+      path.join(agyIn.profileDir, 'home', '.gemini', 'antigravity-cli', 'conversations')
+    );
+    expect(agyConvStat.isDirectory()).toBe(true);
+    expect(agyConvStat.isSymbolicLink()).toBe(false);
+    expect(
+      fs.existsSync(
+        path.join(agyIn.profileDir, 'home', '.gemini', 'antigravity-cli', 'conversations', 'c1.db')
+      )
+    ).toBe(false);
     expect(
       JSON.parse(fs.readFileSync(path.join(agyIn.profileDir, 'home', '.gemini', 'settings.json'), 'utf8'))
     ).toEqual({ theme: 'dark' });
@@ -212,6 +226,8 @@ describe('auth-mount & env-mount across 6 primary CLI dialects', () => {
     // 6. dsh assertions
     const dshIn = driver.getLastOpenInput('dsh')!;
     expect(dshIn.env.DSH_HOME).toBe(dshIn.profileDir);
+    expect(fs.lstatSync(path.join(dshIn.profileDir, '.credentials.yaml')).isSymbolicLink()).toBe(true);
+    expect(fs.lstatSync(path.join(dshIn.profileDir, '.env')).isSymbolicLink()).toBe(true);
     expect(fs.lstatSync(path.join(dshIn.profileDir, 'auth.json')).isSymbolicLink()).toBe(true);
     expect(fs.lstatSync(path.join(dshIn.profileDir, 'providers.json')).isSymbolicLink()).toBe(true);
     expect(JSON.parse(fs.readFileSync(path.join(dshIn.profileDir, 'config.json'), 'utf8'))).toEqual({

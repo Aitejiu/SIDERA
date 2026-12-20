@@ -13,6 +13,7 @@ export const antigravityHarness: HarnessDialect = {
   },
   persistentDirs: [
     'home/.gemini/antigravity-cli',
+    'home/.gemini/antigravity-cli/conversations',
     'home/.agents/skills',
     'home/.gemini/config/skills'
   ],
@@ -22,12 +23,6 @@ export const antigravityHarness: HarnessDialect = {
       targetRelPath: 'home/.gemini/antigravity-cli/antigravity-oauth-token',
       optional: true,
       kind: 'file'
-    },
-    {
-      sourceRelPath: '.gemini/antigravity-cli/conversations',
-      targetRelPath: 'home/.gemini/antigravity-cli/conversations',
-      optional: true,
-      kind: 'dir'
     },
     {
       sourceRelPath: '.gemini/oauth_creds.json',

@@ -174,10 +174,16 @@ export function createSessionHandle(params: SessionHandleParams): RuntimeSession
   let elideCursor = 0;
   const subscribers = new Set<Subscriber>();
 
-  let statusFold: QueryFold<'idle' | 'running'> = driverSession.status();
-  let usageFold: QueryFold<RuntimeUsageSummary> = driverSession.usage();
+  let nextSeq = 0;
+  let statusFold: QueryFold<'idle' | 'running'> = { value: driverSession.status().value, seq: -1 };
+  let usageFold: QueryFold<RuntimeUsageSummary> = { value: driverSession.usage().value, seq: -1 };
   let contextUsageFold: QueryFold<{ readonly tokens: number; readonly contextWindow: number } | null> =
-    driverSession.contextUsage();
+    { value: driverSession.contextUsage().value, seq: -1 };
+  let modelFold: QueryFold<string | null> = (() => {
+    const raw = driverSession.model().value;
+    return { value: raw === null ? null : redactor.redact(raw), seq: -1 };
+  })();
+  let effortFold: QueryFold<string | null> = { value: driverSession.effort().value, seq: -1 };
 
   let disposed = false;
   let disposePromise: Promise<void> | null = null;
@@ -240,19 +246,32 @@ export function createSessionHandle(params: SessionHandleParams): RuntimeSession
   };
 
   const ingestEvent = (rawEvent: RuntimeSessionEvent): void => {
-    const event = redactEvent(rawEvent, redactor);
+    const seq = nextSeq;
+    nextSeq += 1;
+    const event = { ...redactEvent(rawEvent, redactor), seq } as RuntimeSessionEvent;
 
     if (event.kind === 'status') {
-      statusFold = { value: event.status, seq: event.seq };
+      statusFold = { value: event.status, seq };
     } else if (event.kind === 'turn_started') {
-      statusFold = { value: 'running', seq: event.seq };
+      statusFold = { value: 'running', seq };
     } else if (event.kind === 'turn_ended') {
-      statusFold = { value: 'idle', seq: event.seq };
+      statusFold = { value: 'idle', seq };
     } else if (event.kind === 'usage') {
-      usageFold = { value: event.usage, seq: event.seq };
+      usageFold = { value: event.usage, seq };
       if (event.contextUsage !== undefined) {
-        contextUsageFold = { value: event.contextUsage, seq: event.seq };
+        contextUsageFold = { value: event.contextUsage, seq };
       }
+    }
+
+    const rawModel = driverSession.model().value;
+    const redactedModel = rawModel === null ? null : redactor.redact(rawModel);
+    if (redactedModel !== modelFold.value) {
+      modelFold = { value: redactedModel, seq };
+    }
+
+    const rawEffort = driverSession.effort().value;
+    if (rawEffort !== effortFold.value) {
+      effortFold = { value: rawEffort, seq };
     }
 
     retained.push(event);
@@ -271,7 +290,9 @@ export function createSessionHandle(params: SessionHandleParams): RuntimeSession
   const session: {
     -readonly [K in keyof RuntimeSession]: RuntimeSession[K];
   } = {
-    id: driverSession.id,
+    get id(): string {
+      return driverSession.id;
+    },
     runtimeId: driverSession.runtimeId,
     profileDir,
     effectivePermissions,
@@ -367,27 +388,32 @@ export function createSessionHandle(params: SessionHandleParams): RuntimeSession
     },
 
     status(): QueryFold<'idle' | 'running'> {
-      const driverFold = driverSession.status();
-      return driverFold.seq > statusFold.seq ? driverFold : statusFold;
+      return statusFold;
     },
 
     model(): QueryFold<string | null> {
-      const fold = driverSession.model();
-      return fold.value === null ? fold : { value: redactor.redact(fold.value), seq: fold.seq };
+      const rawModel = driverSession.model().value;
+      const redactedModel = rawModel === null ? null : redactor.redact(rawModel);
+      if (redactedModel !== modelFold.value) {
+        modelFold = { value: redactedModel, seq: nextSeq > 0 ? nextSeq - 1 : -1 };
+      }
+      return modelFold;
     },
 
     effort(): QueryFold<string | null> {
-      return driverSession.effort();
+      const rawEffort = driverSession.effort().value;
+      if (rawEffort !== effortFold.value) {
+        effortFold = { value: rawEffort, seq: nextSeq > 0 ? nextSeq - 1 : -1 };
+      }
+      return effortFold;
     },
 
     usage(): QueryFold<RuntimeUsageSummary> {
-      const driverFold = driverSession.usage();
-      return driverFold.seq > usageFold.seq ? driverFold : usageFold;
+      return usageFold;
     },
 
     contextUsage(): QueryFold<{ readonly tokens: number; readonly contextWindow: number } | null> {
-      const driverFold = driverSession.contextUsage();
-      return driverFold.seq > contextUsageFold.seq ? driverFold : contextUsageFold;
+      return contextUsageFold;
     }
   };
 
@@ -418,7 +444,10 @@ export function createSessionHandle(params: SessionHandleParams): RuntimeSession
 
   if (typeof driverSession.compact === 'function') {
     const compactFn = driverSession.compact;
-    session.compact = async (options?: { readonly customPrompt?: string }) => {
+    session.compact = async (options?: {
+      readonly timeoutMs?: number;
+      readonly signal?: AbortSignal;
+    }) => {
       assertAlive();
       return redactCompactionOutcome(await compactFn(options));
     };

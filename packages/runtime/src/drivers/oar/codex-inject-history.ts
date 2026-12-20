@@ -51,6 +51,7 @@ export async function injectCodexHistory(
     return {
       supported: true,
       injectedCount: 0,
+      ...(params.threadId ? { threadId: params.threadId } : {}),
       nativeSessionFile: params.nativeSessionFile ?? null
     };
   }
@@ -178,33 +179,54 @@ export async function injectCodexHistory(
   const terminateChild = async (): Promise<void> => {
     if (closed) return;
     await new Promise<void>((resolve) => {
+      let sigtermTimer: ReturnType<typeof setTimeout> | null = null;
+      let killTimer: ReturnType<typeof setTimeout> | null = null;
+
+      const clearTimers = (): void => {
+        if (sigtermTimer !== null) {
+          clearTimeout(sigtermTimer);
+          sigtermTimer = null;
+        }
+        if (killTimer !== null) {
+          clearTimeout(killTimer);
+          killTimer = null;
+        }
+      };
+
       const onExit = (): void => {
-        clearTimeout(killTimer);
+        clearTimers();
         resolve();
       };
       child.once('exit', onExit);
+
+      // End stdin first so codex app-server flushes its rollout JSONL and releases CODEX_HOME locks gracefully.
       try {
         child.stdin.end();
       } catch {
         // ignore if already ended
       }
-      try {
-        child.kill('SIGTERM');
-      } catch {
-        // process may have exited right before kill
-      }
-      const killTimer = setTimeout(() => {
-        if (!closed) {
-          try {
-            child.kill('SIGKILL');
-          } catch {
-            // ignore
-          }
+
+      sigtermTimer = setTimeout(() => {
+        if (closed) return;
+        try {
+          child.kill('SIGTERM');
+        } catch {
+          // process may have exited right before signal
         }
-        child.removeListener('exit', onExit);
-        resolve();
-      }, 500);
-      killTimer.unref();
+        killTimer = setTimeout(() => {
+          if (!closed) {
+            try {
+              child.kill('SIGKILL');
+            } catch {
+              // ignore
+            }
+          }
+          child.removeListener('exit', onExit);
+          resolve();
+        }, 500);
+        killTimer.unref();
+      }, 250);
+      sigtermTimer.unref();
     });
   };
 
@@ -225,6 +247,10 @@ export async function injectCodexHistory(
       (typeof threadObj?.id === 'string' ? threadObj.id : undefined) ??
       (typeof opened?.threadId === 'string' ? opened.threadId : undefined) ??
       params.threadId;
+    const threadPath =
+      typeof threadObj?.path === 'string' && threadObj.path.length > 0
+        ? threadObj.path
+        : undefined;
 
     if (!resolvedThreadId) {
       throw new RuntimeError(
@@ -255,7 +281,8 @@ export async function injectCodexHistory(
         return {
           supported: false,
           injectedCount: 0,
-          nativeSessionFile: params.nativeSessionFile ?? null,
+          threadId: resolvedThreadId,
+          nativeSessionFile: threadPath ?? params.nativeSessionFile ?? null,
           reason: 'method_not_found'
         };
       }
@@ -269,7 +296,8 @@ export async function injectCodexHistory(
     return {
       supported: true,
       injectedCount: params.items.length,
-      nativeSessionFile: params.nativeSessionFile ?? null
+      threadId: resolvedThreadId,
+      nativeSessionFile: threadPath ?? params.nativeSessionFile ?? null
     };
   } finally {
     await terminateChild();
