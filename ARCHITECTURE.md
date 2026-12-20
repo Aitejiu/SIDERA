@@ -39,7 +39,7 @@
 | **L1 `@sidera/runtime`**<br>`packages/runtime` | **“给我现成物理原料，我按目标 CLI 的原生规矩无冲突挂上去，并驱动进程跑通单轮/多轮对话流。”** | `RuntimeDriverPort`（封入 `@botiverse/oar`）、`SandboxPort`、`McpBridgePort` | ❌ **0 数据库**（不引 SQLite/ORM）<br>❌ **0 策略大脑**（不监控水位自动触发压缩、不自动重开会话）<br>❌ **0 资产管理**（不扫本机野生技能导入、不管技能库、不做外部 MCP 探针测试、不存多账号凭据库）<br>❌ **0 上层业务概念**（无跨 CLI 公共账本、无起标题、无 PTY 终端、无用量报表） |
 | **L2 `@sidera/agent`**<br>`packages/agent` | **“管理单智能体的共享装备库与三阶段策略插件，维护权威单会话公共账本，实现跨 CLI 丝滑无损切换。”** | `RuntimePort`（仅 `adapters/sidera-runtime.ts` 接 L1）<br>`SessionStorePort`（默认纯本地 `.jsonl`/JSON，0 SQLite）<br>`SecretStorePort` | ❌ **不直接 `import @botiverse/oar`** 或感知各 CLI 私有配置文件路径<br>❌ **0 数据库强依赖**（默认纯文件系统 `.jsonl` + `blobs/`）<br>❌ **不含多 Agent 派单、群聊房间或 Git Worktree 调度**（归 L3）<br>❌ **不含 HTTP 服务路由或前端界面逻辑**（归 L4） |
 | **L3 `@sidera/orchestration`**<br>`packages/orchestration` | **“只提供 2 个以上 Agent 协同干活通用的 5 块正交底层零件（席位权限、消息与频道、任务与租约锁、Git Worktree 隔离、事件唤醒与人工卡点），零绑定固定业务流。”** | `ActorPort`（唤醒/执行单轮/中断；全包仅 `adapters/l2-actor.ts` 单文件桥接 L2 `@sidera/agent`）<br>`OrchestrationStorePort`（默认纯文件 JSON + `events.jsonl`） | ❌ **绝不在 L3 内核写死固定协作业务流**（父子拆任务、多人圆桌讨论、开发×独立审查互审均是上层或调用方对 5 个零件的自由拼装）<br>❌ **不直接 `import '@sidera/runtime'` 或 `@botiverse/oar`**<br>❌ **不关心单个 Agent 内部如何挂技能、压缩或跨 CLI 切换**（归 L2）<br>❌ **0 数据库 / 0 Web HTTP 框架 / 0 UI 依赖** |
-| **L4 `SIDERA` (Host & UI)**<br>`apps/server` & `apps/web` | **“提供 `herdr-app / orca` 式模块化分栏工作台外壳，以及与智能体推理无关的周边工程辅助服务。”** | 消费 L2 / L3 公开契约与事件流 | ❌ **各 UI 面板模块（`panels/*`）之间严禁互相网状 `import`**<br>❌ **附属工具（终端、文件空投、多机联邦、远程配对）严禁反向污染 L1~L3** |
+| **L4 `SIDERA` (Host & UI)**<br>`apps/server` & `apps/web` | **“作为唯一装配根（Composition Root）与分栏工作台，将 L1/L2/L3 按业务归属域精准组装，并承载非智能体周边工具。”** | `composition.ts` 统一装配共享 `L1 -> L2 -> L3`；`modules/runtimes` 直连 `L1` 运维面（禁 `openSession`）；`chats/roles/skills/connections` 直连 `L2`；`task-space` 直连 `L3`；`remote-access/workspace-drawer` 0 下层依赖 | ❌ **各服务端模块（`modules/*`）与前端面板（`panels/*`）之间严禁兄弟网状 `import`**<br>❌ **严禁绕过 `L2` 直接调 `L1.openSession` 跑对话**<br>❌ **附属工具（手机扫码配对、工作区文件/Git 抽屉等）严禁反向污染 L1~L3** |
 
 ---
 
@@ -48,4 +48,5 @@
 1. **全栈四层能力清单、完整包目录结构与「改功能 / 加能力」精准路由手册**：[docs/layers-capability-and-structure.md](docs/layers-capability-and-structure.md)
 2. **Stage 1 / L1 `@sidera/runtime` 详细规格与资产表（已验收封版）**：[docs/l1-runtime-cleanroom-spec-and-assets.md](docs/l1-runtime-cleanroom-spec-and-assets.md)
 3. **Stage 2 / L2 `@sidera/agent` 详细规格、复用资产与独立验证 GUI 方案（已验收封版）**：[docs/l2-agent-cleanroom-spec-and-assets.md](docs/l2-agent-cleanroom-spec-and-assets.md)
-4. **Stage 3 / L3 `@sidera/orchestration` 五大通用正交原语规格与独立 GUI 验收方案**：[docs/l3-orchestration-cleanroom-spec-and-assets.md](docs/l3-orchestration-cleanroom-spec-and-assets.md)
+4. **Stage 3 / L3 `@sidera/orchestration` 五大通用正交原语规格与独立 GUI 验收方案（已验收封版）**：[docs/l3-orchestration-cleanroom-spec-and-assets.md](docs/l3-orchestration-cleanroom-spec-and-assets.md)
+5. **Stage 4 / L4 `@sidera/server` & `@sidera/web` 按域装配根、模块化面板与手机远程配对规格**：[docs/l4-app-cleanroom-spec-and-assets.md](docs/l4-app-cleanroom-spec-and-assets.md)

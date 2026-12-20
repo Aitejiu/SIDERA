@@ -172,28 +172,53 @@
 
 ### 2.4 L4：`SIDERA`（`apps/server` & `apps/web`）—— Stage 4 目标
 
+- **核心架构模式（装配根 + 按业务域直连归属层，杜绝中间层浅透传）**：
+  - `L1`、`L2`、`L3` 是三个严格单向依赖的无头 SDK 包（`L3` 严禁跨层碰 `L1`）；
+  - `L4`（`apps/server/src/composition.ts`）作为**唯一应用装配根（Composition Root）**，实例化共享的 `L1 RuntimeEngine`，依次注入 `createSideraRuntimeAdapter(runtimeEngine)`（`L2 AgentWorkspace`）与 `createL2ActorHost({ workspace })`（`L3 OrchestrationHub`），再让 `L4` 内部每个隔离业务模块**只连接自己所属业务域的那一层**（由 `scripts/check-boundaries.mjs` 强制死卡口）：
+    1. `modules/runtimes/**` -> **直连 `L1 (@sidera/runtime)`**（CLI 探测、自定义二进制路径、**手动检查 OAR 驱动与各家 CLI 版本更新按钮**、登录态/模型/配额诊断、静态能力矩阵；**静态门禁严禁调用 `.openSession(`**）；
+    2. `modules/{chats,roles,skills,connections}/**` -> **仅连 `L2 (@sidera/agent)`**（严禁 import `L1` 或 `L3`，100% 强制走 L2 权威账本、跨 CLI 差集接力与密钥脱敏）；
+    3. `modules/task-space/**` -> **连 `L3 (@sidera/orchestration)`**（+ `L2` 只读角色目录；严禁 import `L1`）；
+    4. `modules/{remote-access,workspace-drawer}/**` -> **纯 `L4` 外围宿主模块（0 下层 `@sidera/*` 依赖）**。
 - **核心能力清单**：
-  1. **模块化工作台外壳 (`apps/web/src/shell/`)**：`herdr-app / orca` 式分栏布局容器、命令面板、主题令牌与面板插件注册总线。
-  2. **互不耦合的功能面板 (`apps/web/src/panels/*`)**：`chat`（单聊与流式轨迹）、`studio`（角色/技能/MCP/CLI 配额管理）、`task-space`（需求看板与多 Agent 协同视图）、`terminal`（交互式 Web PTY 面板）、`peer-share`（跨机/手机文件空投面板）、`federation`（多机联邦切换）、`remote-access`（手机扫码远程配对）、`analytics`（30 天 Token/费用趋势）。**任意两个 `panels/*` 严禁互相 `import`**。
-  3. **薄宿主网关与非智能体周边服务 (`apps/server/src/`)**：将 L2/L3 能力暴露为 HTTP/SSE/WebSocket 接口，并托管与智能体推理无关的周边 Sidecar（`pty-terminal`、`peer-transfer`、`federation`、`remote-access`、OAR/CLI 版本检查按钮）。
+  1. **模块化工作台外壳 (`apps/web/src/shell/` & `apps/web/src/shared/`)**：双主题（浅色/深色/跟随系统）设计令牌、阅读宽度切换、`Cmd/Ctrl+K` 命令面板、12 枚像素角色头像与响应式导航（桌面 `1440×900` + 移动窄屏 `390×844`）。
+  2. **7 个兄弟隔离功能面板 (`apps/web/src/panels/*`)**：
+     - `chats`：单聊流式工作台、中途无刷新切换 CLI（跨 CLI 接力徽标）、运行中排队/撤回/中断/手动压缩、`ask_user` 交互卡片、`@file` 引用与工作区文件树/Git Diff 抽屉；
+     - `task-space`：需求与任务 DAG 看板（**不含圆桌频道插槽**）、并发席位派发、Git Worktree 隔离变更预览、一键只读代码审查派发与人工 `DecisionGate` 决策卡片；
+     - `roles`：智能体角色编辑器（12 枚像素头像、系统提示词、挂载技能/MCP、权限模式与 L1 兼容性预检）；
+     - `runtimes`：本机 CLI 运行时总览、自定义二进制路径配置、登录态/模型/配额查看、**手动检查 `@botiverse/oar` 驱动与各家 CLI 更新按钮**；
+     - `connections`：MCP 服务登记、本机野生 MCP 一键扫描导入、实时握手与工具列表探针、只写脱敏 Secret 保险箱；
+     - `skills`：统一单源 `SKILL.md` 技能库管理、在线预览/创建、本机野生技能一键扫描导入；
+     - `remote-access`：手机扫码与 6 位短码远程配对弹窗、局域网/Tailscale 地址识别、已授权设备吊销与远端设备登录门禁页。
+     **任意两个 `panels/*` 之间及任意两个 `apps/server/src/modules/*` 之间严禁互相 `import`**。
 - **标准包目录结构**：
   ```text
   apps/
   ├── server/src/
-  │   ├── index.ts                          # 装配根（组装 L1 + L2 + L3 + Sidecars）
-  │   ├── routes/                           # 薄 HTTP/SSE 路由（无重业务状态机）
-  │   └── sidecars/                         # 独立周边服务：pty-terminal/, peer-transfer/, federation/, remote-access/, usage-analytics/
+  │   ├── index.ts                          # 公开导出 createSideraServer
+  │   ├── main.ts                           # CLI 启动入口
+  │   ├── composition.ts                    # 【唯一装配根：共享 L1 -> L2 -> L3 + L4 存储注入】
+  │   ├── app.ts                            # Fastify 实例、远程访问鉴权守卫与静态 SPA 托管
+  │   └── modules/                          # 【按域隔离业务模块 —— 兄弟模块间严禁互相 import！】
+  │       ├── runtimes/                     #   直连 L1（禁 openSession）：CLI 探测/自定义路径/OAR+CLI 更新检查
+  │       ├── roles/                        #   直连 L2 profiles + 兼容性校验
+  │       ├── skills/                       #   直连 L2 skills + 本机技能扫描导入
+  │       ├── connections/                  #   直连 L2 mcps + secretStore + MCP 探针
+  │       ├── chats/                        #   直连 L2 sessions + SSE 流 + 跨 CLI 接力 + ask_user
+  │       ├── task-space/                   #   直连 L3 OrchestrationHub + Worktree Diff + DecisionGate
+  │       ├── workspace-drawer/             #   纯 L4：安全文件树、代码预览与 Git 状态/Diff
+  │       └── remote-access/                #   纯 L4：手机扫码/短码配对、HttpOnly 会话鉴权与设备管理
   └── web/src/
-      ├── shell/                            # 分栏工作台骨架、面板插槽注册表与全局设计令牌
-      └── panels/                           # 【独立可插拔 UI 面板 —— 兄弟面板间严禁互相 import！】
-          ├── chat/
-          ├── studio/
+      ├── main.tsx                          # 应用入口
+      ├── shared/                           # 纯前端基础设施（HTTP/SSE 客户端、通用弹窗/选择器/头像/QR 编码器）
+      ├── shell/                            # 侧栏导航、二级列表框、主题/宽度切换、命令面板与面板路由装配
+      └── panels/                           # 【兄弟隔离 UI 面板 —— 严禁互相 import，0 Node SDK 导入！】
+          ├── chats/
           ├── task-space/
-          ├── terminal/
-          ├── peer-share/
-          ├── federation/
-          ├── remote-access/
-          └── analytics/
+          ├── roles/
+          ├── runtimes/
+          ├── connections/
+          ├── skills/
+          └── remote-access/
   ```
 
 ---
@@ -218,4 +243,4 @@
 | **12. 调整多 Agent 群聊的防死循环跳数上限或 `@mention`/主持人发言阀门** | **L3** | `packages/orchestration/src/primitives/bus/` | `L1`、`L2`、`L3` 其余 4 个原语目录 |
 | **13. 调整多 Agent 并行改代码时的 Git Worktree 分配或排他写目录锁机制** | **L3** | `packages/orchestration/src/primitives/worktrees/` | `L1`、`L2`、`L3` 其余 4 个原语目录 |
 | **14. 在界面上新增一个功能面板**（如“Prompt 实验室”面板或“检查 OAR/CLI 版本更新”设置卡片） | **L4** | `apps/web/src/panels/<new-panel>/`（+ `shell` 注册 1 行插槽） | `L1`、`L2`、`L3`、其余所有兄弟 UI 面板 |
-| **15. 修改跨机文件空投（Peer Share）、Web PTY 终端或手机扫码配对逻辑** | **L4** | `apps/server/src/sidecars/<sidecar>/` + `apps/web/src/panels/<panel>/` | `L1`、`L2`、`L3` 及 `chat/task-space` 面板 |
+| **15. 修改工作区文件/Git 抽屉、手机扫码远程配对或后续新增外围工具** | **L4** | `apps/server/src/modules/<module>/` + `apps/web/src/panels/<panel>/` | `L1`、`L2`、`L3` 及 `chats/task-space` 面板 |

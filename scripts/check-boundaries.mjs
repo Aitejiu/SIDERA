@@ -15,7 +15,15 @@
 //    - `src/modules/<mA>` never imports sibling `src/modules/<mB>`, `src/harnesses/**`, or `src/drivers/**`
 //    - `src/modules/**` never contains hardcoded vendor CLI names or vendor home env names
 //    - `src/harnesses/<hA>` never imports sibling `src/harnesses/<hB>`
-// 7. L4 UI panel isolation (when `apps/<app>/src/panels/<panel>` exists): sibling panels never import each other.
+// 7. L4 Composition Root & Domain-Scoped Layer Access (`apps/server` & `apps/web`):
+//    - `apps/web/**` never imports `@sidera/runtime`, `@sidera/agent`, or `@sidera/orchestration`
+//    - `apps/web/src/panels/<panel>` sibling panels never import each other
+//    - `apps/server/src/modules/<mod>` sibling modules never import each other
+//    - `@sidera/runtime` inside `apps/server/src/**` is ONLY allowed in `composition.ts` and `modules/runtimes/**`,
+//      and `modules/runtimes/**` is strictly forbidden from calling `.openSession(`
+//    - `modules/{chats,roles,skills,connections}/**` only touch `@sidera/agent` (never `@sidera/runtime` or `@sidera/orchestration`)
+//    - `modules/task-space/**` only touches `@sidera/orchestration` / `@sidera/agent` (never `@sidera/runtime`)
+//    - `modules/{remote-access,workspace-drawer}/**` are pure L4 peripheral modules (0 `@sidera/*` lower-layer imports)
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -25,6 +33,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '..');
 const LOCKED_L1_COMMIT = '5d559193dc4f8ebe5fadde42cb494f36d727b06e';
 const LOCKED_L2_COMMIT = '4bfd0cf182e75bd9ceae3ea7f274d061b92d8f3e';
+const LOCKED_L3_COMMIT = '91c36a8aec72f79e9b2074f3291952f0c4869dd8';
 
 const LAYER_RANK = new Map([
   ['packages/runtime', 1],
@@ -444,7 +453,91 @@ for (const ws of workspaces) {
         }
       }
 
-      // 8. L4 sibling panel isolation
+      // 8. L4 Domain-Scoped Layer Access & Sibling Isolation (`apps/server` & `apps/web`)
+      if (ws.wsRel === 'apps/web') {
+        if (
+          spec === '@sidera/runtime' ||
+          spec.startsWith('@sidera/runtime/') ||
+          spec === '@sidera/agent' ||
+          spec.startsWith('@sidera/agent/') ||
+          spec === '@sidera/orchestration' ||
+          spec.startsWith('@sidera/orchestration/')
+        ) {
+          violations.push(
+            `${relRepo}: browser workspace "apps/web" must not import Node SDK "${spec}"; consume typed HTTP/SSE DTOs instead.`
+          );
+        }
+      }
+
+      if (ws.wsRel === 'apps/server' && isSrcFile) {
+        const serverSrcDir = path.join(ws.absDir, 'src');
+        const relServerSrc = toPosix(path.relative(serverSrcDir, file));
+
+        // 8a. Domain-scoped `@sidera/*` lower-layer access inside `apps/server/src/**`
+        if (spec === '@sidera/runtime' || spec.startsWith('@sidera/runtime/')) {
+          const allowedL1 =
+            relServerSrc === 'composition.ts' || relServerSrc.startsWith('modules/runtimes/');
+          if (!allowedL1) {
+            violations.push(
+              `${relRepo}: "@sidera/runtime" inside apps/server/src is strictly limited to "src/composition.ts" and "src/modules/runtimes/**".`
+            );
+          }
+        }
+
+        if (
+          relServerSrc.startsWith('modules/runtimes/') &&
+          (spec === '@sidera/agent' ||
+            spec.startsWith('@sidera/agent/') ||
+            spec === '@sidera/orchestration' ||
+            spec.startsWith('@sidera/orchestration/'))
+        ) {
+          violations.push(
+            `${relRepo}: L4 runtimes module owns L1 runtime maintenance only and must not import "${spec}".`
+          );
+        }
+
+        if (
+          /^modules\/(?:chats|roles|skills|connections)\//.test(relServerSrc) &&
+          (spec === '@sidera/orchestration' || spec.startsWith('@sidera/orchestration/'))
+        ) {
+          violations.push(
+            `${relRepo}: L4 single-agent/studio module "${relServerSrc}" must not import L3 "${spec}".`
+          );
+        }
+
+        if (
+          /^modules\/(?:remote-access|workspace-drawer)\//.test(relServerSrc) &&
+          (spec === '@sidera/runtime' ||
+            spec.startsWith('@sidera/runtime/') ||
+            spec === '@sidera/agent' ||
+            spec.startsWith('@sidera/agent/') ||
+            spec === '@sidera/orchestration' ||
+            spec.startsWith('@sidera/orchestration/'))
+        ) {
+          violations.push(
+            `${relRepo}: pure L4 peripheral module "${relServerSrc}" must have 0 lower-layer SDK dependencies (found "${spec}").`
+          );
+        }
+
+        // 8b. Sibling server module isolation (`apps/server/src/modules/<mod>`)
+        if (spec.startsWith('.') && relServerSrc.startsWith('modules/')) {
+          const fromMod = relServerSrc
+            .slice('modules/'.length)
+            .split('/')[0]
+            ?.replace(/\.(?:ts|tsx|js|mjs)$/, '');
+          const resolved = resolveImportTarget(file, spec);
+          if (resolved && resolved.startsWith(`${path.join(serverSrcDir, 'modules')}${path.sep}`)) {
+            const toRel = toPosix(path.relative(path.join(serverSrcDir, 'modules'), resolved));
+            const toMod = toRel.split('/')[0]?.replace(/\.(?:ts|tsx|js|mjs)$/, '');
+            if (fromMod && toMod && fromMod !== toMod && relServerSrc !== 'modules/index.ts') {
+              violations.push(
+                `${relRepo}: L4 server module "${fromMod}" cannot import sibling server module "${toMod}". Wire cross-domain adapters in "src/composition.ts".`
+              );
+            }
+          }
+        }
+      }
+
       if (ws.rank === 4 && isSrcFile && spec.startsWith('.')) {
         const panelsDir = path.join(ws.absDir, 'src', 'panels');
         if (file.startsWith(`${panelsDir}${path.sep}`)) {
@@ -460,6 +553,13 @@ for (const ws of workspaces) {
           }
         }
       }
+    }
+
+    // 8c. Ban `.openSession(` inside `apps/server/src/modules/runtimes/**` so runtime maintenance never bypasses L2
+    if (relRepo.startsWith('apps/server/src/modules/runtimes/') && /\.\s*openSession\s*\(/.test(clean)) {
+      violations.push(
+        `${relRepo}: L4 runtimes maintenance module is forbidden from calling ".openSession(" on L1; all conversation sessions must run through L2 (@sidera/agent).`
+      );
     }
 
     // 9. Vendor literal ban inside `packages/runtime/src/modules/**`
@@ -518,6 +618,26 @@ try {
   }
 } catch (err) {
   violations.push(`packages/agent: failed to verify L2 freeze diff (${err.message})`);
+}
+
+try {
+  const l3CommittedDiff = execFileSync(
+    'git',
+    ['diff', LOCKED_L3_COMMIT, '--', 'packages/orchestration'],
+    { cwd: repoRoot, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }
+  ).trim();
+  const l3WorkingStatus = execFileSync(
+    'git',
+    ['status', '--porcelain', '--', 'packages/orchestration'],
+    { cwd: repoRoot, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }
+  ).trim();
+  if (l3CommittedDiff.length > 0 || l3WorkingStatus.length > 0) {
+    violations.push(
+      `packages/orchestration: unauthorized modification detected relative to locked L3 commit ${LOCKED_L3_COMMIT}. Revert packages/orchestration changes and submit an explicit L3 change request first.`
+    );
+  }
+} catch (err) {
+  violations.push(`packages/orchestration: failed to verify L3 freeze diff (${err.message})`);
 }
 
 if (violations.length > 0) {

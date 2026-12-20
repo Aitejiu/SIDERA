@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <radialGradient id="sidera-bg" cx="50%" cy="44%" r="62%">
+      <stop offset="0%" stop-color="#272e47"/>
+      <stop offset="60%" stop-color="#1a1d26"/>
+      <stop offset="100%" stop-color="#16171b"/>
+    </radialGradient>
+    <linearGradient id="sidera-ring" x1="15%" y1="80%" x2="85%" y2="20%">
+      <stop offset="0%" stop-color="#6c80d6"/>
+      <stop offset="55%" stop-color="#a7b7ff"/>
+      <stop offset="100%" stop-color="#e3e9ff"/>
+    </linearGradient>
+    <radialGradient id="sidera-core" cx="40%" cy="35%" r="65%">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="100%" stop-color="#d2dbff"/>
+    </radialGradient>
+  </defs>
+  <rect width="512" height="512" fill="url(#sidera-bg)"/>
+  <circle cx="256" cy="256" r="142" fill="none" stroke="#39446e" stroke-width="10"/>
+  <g transform="rotate(-28 256 256)">
+    <ellipse cx="256" cy="256" rx="164" ry="70" fill="none" stroke="url(#sidera-ring)" stroke-width="20" stroke-linecap="round"/>
+    <circle cx="420" cy="256" r="21" fill="#8ce0aa" stroke="#16171b" stroke-width="8"/>
+  </g>
+  <circle cx="256" cy="256" r="52" fill="url(#sidera-core)"/>
+  <circle cx="154" cy="158" r="14" fill="#a7b7ff"/>
+</svg>
