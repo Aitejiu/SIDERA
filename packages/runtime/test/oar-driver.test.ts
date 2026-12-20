@@ -512,6 +512,50 @@ process.exit(0);
     ).rejects.toThrow('not available');
   });
 
+  it('authStatus(pi) falls back to isolated credential stores when subprocess providers refuse changed env', async () => {
+    const dir = makeTempDir('sdr-pi-auth-');
+    const fakeHome = makeTempDir('sdr-pi-auth-home-');
+    const agentDir = path.join(fakeHome, '.pi', 'agent');
+    const fakePi = path.join(dir, 'fake-pi.mjs');
+    fs.writeFileSync(
+      fakePi,
+      `#!/usr/bin/env node
+if (process.argv.includes('--version')) {
+  process.stdout.write('1.4.0\\n');
+  process.exit(0);
+}
+process.exit(0);
+`,
+      { encoding: 'utf8', mode: 0o755 }
+    );
+    fs.chmodSync(fakePi, 0o755);
+
+    const runtime = createRuntime({
+      driver: createOarDriver(),
+      hostHome: fakeHome,
+      hostEnv: {
+        PATH: process.env.PATH ?? '',
+        OAR_PI_BIN: fakePi,
+        OAR_PI_AGENT_DIR: agentDir,
+        PI_CODING_AGENT_DIR: agentDir,
+        HC_TERMINAL_ID: 't1'
+      }
+    });
+
+    const absent = await runtime.authStatus('pi');
+    expect(absent).toMatchObject({ runtimeId: 'pi', authenticated: false });
+
+    fs.mkdirSync(agentDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(agentDir, 'auth.json'),
+      JSON.stringify({ 'opencode-go': { type: 'api_key', key: 'test' } }),
+      'utf8'
+    );
+
+    const present = await runtime.authStatus('pi');
+    expect(present).toMatchObject({ runtimeId: 'pi', authenticated: true, method: 'store' });
+  });
+
   it('probes locally installed CLIs passively with zero model calls or tokens', async () => {
     const runtime = createRuntime();
     const results = await runtime.probeAll();

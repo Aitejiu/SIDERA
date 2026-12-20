@@ -640,26 +640,32 @@ export function createOarDriver(options: OarDriverOptions = {}): RuntimeDriverPo
         if (snapshot.kind !== 'available') {
           return { runtimeId, authenticated: false, detail: snapshot.kind };
         }
-        const providers = await runtime.providers(snapshot, {
-          ...(queryOptions?.env ? { env: queryOptions.env } : {}),
-          resolve: false,
-          ...(queryOptions?.timeoutMs !== undefined ? { timeoutMs: queryOptions.timeoutMs } : {})
-        });
-        const configured = providers.filter((p) => p.configured);
-        if (configured.length > 0) {
+        try {
+          const providers = await runtime.providers(snapshot, {
+            ...(queryOptions?.env ? { env: queryOptions.env } : {}),
+            resolve: false,
+            ...(queryOptions?.timeoutMs !== undefined ? { timeoutMs: queryOptions.timeoutMs } : {})
+          });
+          const configured = providers.filter((p) => p.configured);
+          if (configured.length > 0) {
+            return {
+              runtimeId,
+              authenticated: true,
+              method: configured[0]?.method ?? 'provider',
+              accountLabel: configured.map((p) => p.providerId).join(','),
+              detail: 'providers_configured'
+            };
+          }
           return {
             runtimeId,
-            authenticated: true,
-            method: configured[0]?.method ?? 'provider',
-            accountLabel: configured.map((p) => p.providerId).join(','),
-            detail: 'providers_configured'
+            authenticated: false,
+            detail: 'no_provider_configured'
           };
+        } catch (err) {
+          if (!(err instanceof UnsupportedOptionError)) {
+            throw err;
+          }
         }
-        return {
-          runtimeId,
-          authenticated: false,
-          detail: 'no_provider_configured'
-        };
       }
 
       const credentialFallback = checkCredentialsAuthStatus(runtime, queryOptions);

@@ -410,6 +410,12 @@ export interface ConfigSanitizationRule {
   readonly omitKeys?: readonly string[];
   readonly pickKeys?: readonly string[];
   readonly omitNestedKeys?: readonly (readonly string[])[];
+  /**
+   * Optional key inside a seeded config whose object map holds native
+   * environment variables. Explicit session/module env overrides delete
+   * matching keys from this map before the isolated config is serialized.
+   */
+  readonly embeddedEnvKey?: string;
 }
 
 export interface CredentialLinkSpec {
@@ -504,6 +510,11 @@ export interface MountCanvas {
   mergeJson(relPath: string, patch: Readonly<Record<string, unknown>>): void;
   mergeToml(relPath: string, patch: Readonly<Record<string, unknown>>): void;
   mergeEnvJson(envKey: string, patch: Readonly<Record<string, unknown>>): void;
+  /**
+   * Records baseline host environment forwarding without marking the key as
+   * an explicit session/module override.
+   */
+  seedHostEnv(key: string, value: string | null): void;
   setEnv(key: string, value: string | null): void;
   setRelativeProfileEnv(key: string, relPath: string): void;
   prependPath(dir: string): void;
