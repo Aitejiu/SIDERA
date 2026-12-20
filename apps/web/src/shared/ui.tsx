@@ -423,6 +423,9 @@ export interface AvatarProps {
 
 export function Avatar(props: AvatarProps): React.ReactElement {
   const [failed, setFailed] = React.useState(false);
+  React.useEffect(() => {
+    setFailed(false);
+  }, [props.avatar]);
   const size = props.size ?? 32;
   const key =
     typeof props.avatar === 'string' && props.avatar.startsWith('pixel:')

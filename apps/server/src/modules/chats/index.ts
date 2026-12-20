@@ -542,6 +542,7 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
           state: session.state,
           running: runningSessions.has(id),
           ledger,
+          latestEventSeq: ensureHub(id).nextSeq - 1,
           pendingAskUser: pending[0] ?? null,
           pendingAskUsers: pending,
           queuedInputs: session.state.queuedInputs

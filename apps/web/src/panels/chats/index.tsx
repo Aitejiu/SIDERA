@@ -298,6 +298,11 @@ export function ChatsPanel(props: ChatsPanelProps): React.ReactElement {
   const [mobileDetailOpen, setMobileDetailOpen] = React.useState(false);
   const [detail, setDetail] = React.useState<ChatDetailResponse | null>(null);
   const [detailLoading, setDetailLoading] = React.useState(false);
+  const [streamAfterSeq, setStreamAfterSeq] = React.useState<number | null>(null);
+  const [streamReadyChatId, setStreamReadyChatId] = React.useState<string | null>(null);
+  const selectedIdRef = React.useRef<string | null>(null);
+  const detailRefreshTimer = React.useRef<ReturnType<typeof setTimeout> | null>(null);
+  const listRefreshTimer = React.useRef<ReturnType<typeof setTimeout> | null>(null);
   const [titleDraft, setTitleDraft] = React.useState('');
   const [liveText, setLiveText] = React.useState('');
   const [streaming, setStreaming] = React.useState(false);
@@ -363,21 +368,69 @@ export function ChatsPanel(props: ChatsPanelProps): React.ReactElement {
     }
   }, []);
 
-  const loadDetail = React.useCallback(async (id: string): Promise<void> => {
-    setDetailLoading(true);
-    try {
-      const response = await apiFetch<ChatDetailResponse>(`/api/chats/${encodeURIComponent(id)}`);
-      setDetail(response);
-      setTitleDraft(response.chat.title);
-      setChats((previous) =>
-        previous.map((chat) => (chat.id === response.chat.id ? response.chat : chat))
-      );
-    } catch (error) {
-      notice(errorMessage(error), 'bad');
-    } finally {
-      setDetailLoading(false);
-    }
-  }, []);
+  const loadDetail = React.useCallback(
+    async (
+      id: string,
+      options?: { readonly establishStream?: boolean }
+    ): Promise<void> => {
+      setDetailLoading(true);
+      try {
+        const response = await apiFetch<ChatDetailResponse>(`/api/chats/${encodeURIComponent(id)}`);
+        if (selectedIdRef.current !== id) return;
+        setDetail(response);
+        setTitleDraft(response.chat.title);
+        if (options?.establishStream === true) {
+          setStreamAfterSeq(response.latestEventSeq ?? 0);
+          setStreamReadyChatId(id);
+        }
+        setChats((previous) =>
+          previous.map((chat) => (chat.id === response.chat.id ? response.chat : chat))
+        );
+      } catch (error) {
+        notice(errorMessage(error), 'bad');
+      } finally {
+        setDetailLoading(false);
+      }
+    },
+    []
+  );
+
+  const scheduleDetailRefresh = React.useCallback(
+    (id: string): void => {
+      if (detailRefreshTimer.current !== null) clearTimeout(detailRefreshTimer.current);
+      detailRefreshTimer.current = setTimeout(() => {
+        detailRefreshTimer.current = null;
+        void loadDetail(id);
+      }, 60);
+    },
+    [loadDetail]
+  );
+
+  const scheduleListRefresh = React.useCallback((): void => {
+    if (listRefreshTimer.current !== null) clearTimeout(listRefreshTimer.current);
+    listRefreshTimer.current = setTimeout(() => {
+      listRefreshTimer.current = null;
+      void loadChats();
+    }, 60);
+  }, [loadChats]);
+
+  React.useEffect(
+    () => () => {
+      if (detailRefreshTimer.current !== null) {
+        clearTimeout(detailRefreshTimer.current);
+        detailRefreshTimer.current = null;
+      }
+      if (listRefreshTimer.current !== null) {
+        clearTimeout(listRefreshTimer.current);
+        listRefreshTimer.current = null;
+      }
+    },
+    []
+  );
+
+  React.useEffect(() => {
+    selectedIdRef.current = selectedId;
+  }, [selectedId]);
 
   React.useEffect(() => {
     void loadChats();
@@ -398,9 +451,9 @@ export function ChatsPanel(props: ChatsPanelProps): React.ReactElement {
   }, [props.openCreateNonce]);
 
   React.useEffect(() => {
-    if (!selectedId) return;
+    if (!selectedId || streamReadyChatId !== selectedId || streamAfterSeq === null) return;
     const handle = openSse<ChatSseEvent>(
-      `/api/chats/${encodeURIComponent(selectedId)}/events`,
+      `/api/chats/${encodeURIComponent(selectedId)}/events?afterSeq=${streamAfterSeq}`,
       (event) => {
         if (event.kind === 'turn_started') {
           setStreaming(true);
@@ -418,8 +471,8 @@ export function ChatsPanel(props: ChatsPanelProps): React.ReactElement {
           if (event.kind === 'turn_failed') {
             notice(event.error ?? '回合执行失败', 'bad');
           }
-          void loadDetail(selectedId);
-          void loadChats();
+          scheduleDetailRefresh(selectedId);
+          scheduleListRefresh();
           return;
         }
         if (event.kind === 'chat_status') {
@@ -429,7 +482,7 @@ export function ChatsPanel(props: ChatsPanelProps): React.ReactElement {
           return;
         }
         if (event.kind === 'queue_updated') {
-          void loadDetail(selectedId);
+          scheduleDetailRefresh(selectedId);
           return;
         }
         if (
@@ -439,17 +492,38 @@ export function ChatsPanel(props: ChatsPanelProps): React.ReactElement {
           event.kind === 'handoff_applied' ||
           event.kind === 'ledger_appended'
         ) {
-          void loadDetail(selectedId);
+          scheduleDetailRefresh(selectedId);
         }
       }
     );
-    return () => handle.close();
-  }, [selectedId, loadDetail, loadChats]);
+    return () => {
+      handle.close();
+      if (detailRefreshTimer.current !== null) {
+        clearTimeout(detailRefreshTimer.current);
+        detailRefreshTimer.current = null;
+      }
+      if (listRefreshTimer.current !== null) {
+        clearTimeout(listRefreshTimer.current);
+        listRefreshTimer.current = null;
+      }
+    };
+  }, [selectedId, streamReadyChatId, streamAfterSeq, scheduleDetailRefresh, scheduleListRefresh]);
 
   const selectChat = (chat: ChatSummary): void => {
+    if (detailRefreshTimer.current !== null) {
+      clearTimeout(detailRefreshTimer.current);
+      detailRefreshTimer.current = null;
+    }
+    if (listRefreshTimer.current !== null) {
+      clearTimeout(listRefreshTimer.current);
+      listRefreshTimer.current = null;
+    }
+    selectedIdRef.current = chat.id;
     setSelectedId(chat.id);
     setMobileDetailOpen(true);
     setDetail(null);
+    setStreamAfterSeq(null);
+    setStreamReadyChatId(null);
     setLiveText('');
     setStreaming(false);
     setHandoffPill(null);
@@ -460,7 +534,7 @@ export function ChatsPanel(props: ChatsPanelProps): React.ReactElement {
     setGitDiff(null);
     setTreePath('');
     setTreeEntries([]);
-    void loadDetail(chat.id);
+    void loadDetail(chat.id, { establishStream: true });
   };
 
   const filteredChats = React.useMemo(() => {
@@ -532,8 +606,11 @@ export function ChatsPanel(props: ChatsPanelProps): React.ReactElement {
       await apiRequest('DELETE', `/api/chats/${encodeURIComponent(chat.id)}`);
       setChats((previous) => previous.filter((entry) => entry.id !== chat.id));
       if (selectedId === chat.id) {
+        selectedIdRef.current = null;
         setSelectedId(null);
         setDetail(null);
+        setStreamAfterSeq(null);
+        setStreamReadyChatId(null);
         setMobileDetailOpen(false);
       }
       notice('对话已删除', 'ok');

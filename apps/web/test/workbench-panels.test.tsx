@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import * as React from 'react';
 import '@testing-library/jest-dom/vitest';
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type {
   ChatDetailResponse,
@@ -305,6 +305,7 @@ describe('L4-B WorkbenchShell and panels', () => {
       chat: chatSummary(),
       state: state(),
       running: false,
+      latestEventSeq: currentRuntime === 'antigravity' ? 2 : 1,
       ledger: [
         {
           kind: 'turn_completed',
@@ -365,6 +366,10 @@ describe('L4-B WorkbenchShell and panels', () => {
     expect(screen.getByText('请解释这个模块')).toBeTruthy();
     expect(screen.getAllByText(/第 1 轮/).length).toBeGreaterThanOrEqual(1);
     expect(document.querySelector('[data-runtime="codex"]')).toBeTruthy();
+    const initialChatSource = MockEventSource.instances.find((instance) =>
+      instance.url.includes('/api/chats/s1/events')
+    );
+    expect(initialChatSource?.url).toContain('/api/chats/s1/events?afterSeq=1');
 
     fireEvent.click(screen.getByRole('button', { name: '切换运行时' }));
     const dialog = await screen.findByRole('dialog', { name: '切换运行时（保留历史与轮次）' });
@@ -392,6 +397,97 @@ describe('L4-B WorkbenchShell and panels', () => {
     expect(screen.getAllByText(/第 1 轮/).length).toBeGreaterThanOrEqual(1);
     expect(document.querySelector('[data-runtime="antigravity"]')).toBeTruthy();
     expect(screen.getByRole('textbox', { name: '对话标题' })).toHaveValue('跨 CLI 对话');
+  });
+
+  it('opens chat SSE with latestEventSeq afterSeq and debounces burst refreshes on re-selection', async () => {
+    let latestSeq = 7;
+    let detailCalls = 0;
+    const chat: ChatSummary = {
+      id: 's9',
+      sessionId: 's9',
+      title: '回放防护对话',
+      pinned: false,
+      archived: false,
+      createdAt: NOW,
+      updatedAt: NOW,
+      runtimeId: 'claude',
+      cwd: '/tmp/project',
+      profileId: 'assistant',
+      model: 'claude-sonnet',
+      effort: null,
+      turnCount: 0,
+      running: false,
+      status: 'idle'
+    };
+    const detail = (): ChatDetailResponse => ({
+      chat,
+      state: {
+        sessionId: 's9',
+        runtimeId: 'claude',
+        cwd: '/tmp/project',
+        profileId: 'assistant',
+        model: 'claude-sonnet',
+        effort: null,
+        turnCount: 0,
+        nativeCursors: {},
+        queuedInputs: [],
+        createdAt: NOW,
+        updatedAt: NOW
+      },
+      running: false,
+      latestEventSeq: latestSeq,
+      ledger: [],
+      pendingAskUser: null,
+      queuedInputs: []
+    });
+    installFetch(
+      baseRoutes({
+        'GET /api/chats': () => ({ chats: [chat] }),
+        'GET /api/chats/s9': () => {
+          detailCalls += 1;
+          return detail();
+        }
+      })
+    );
+
+    render(<WorkbenchShell />);
+    const item = await screen.findByRole('button', { name: /回放防护对话/ });
+    fireEvent.click(item);
+    await waitFor(() =>
+      expect(
+        MockEventSource.instances.some((instance) =>
+          instance.url.includes('/api/chats/s9/events?afterSeq=7')
+        )
+      ).toBe(true)
+    );
+    const firstSource = MockEventSource.instances.find((instance) =>
+      instance.url.includes('/api/chats/s9/events')
+    )!;
+    expect(firstSource.url).toContain('/api/chats/s9/events?afterSeq=7');
+    expect(detailCalls).toBe(1);
+
+    act(() => {
+      firstSource.emit({ seq: 8, kind: 'ledger_appended', sessionId: 's9' });
+      firstSource.emit({ seq: 9, kind: 'turn_settled', sessionId: 's9' });
+      firstSource.emit({ seq: 10, kind: 'queue_updated', sessionId: 's9' });
+    });
+    await waitFor(() => expect(detailCalls).toBe(2));
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    expect(detailCalls).toBe(2);
+
+    latestSeq = 12;
+    fireEvent.click(await screen.findByRole('button', { name: /回放防护对话/ }));
+    await waitFor(() => {
+      const sources = MockEventSource.instances.filter((instance) =>
+        instance.url.includes('/api/chats/s9/events')
+      );
+      expect(sources.length).toBeGreaterThanOrEqual(2);
+      expect(sources[sources.length - 1]?.url).toContain(
+        '/api/chats/s9/events?afterSeq=12'
+      );
+    });
+    expect(firstSource.closed).toBe(true);
+    expect(screen.queryByText(/回合执行失败/)).toBeNull();
   });
 
   it('calls POST /api/runtimes/check-updates only on button click and renders OAR + CLI versions', async () => {

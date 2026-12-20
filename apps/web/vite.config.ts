@@ -12,6 +12,15 @@ export default defineConfig({
   },
   build: {
     outDir: 'dist',
-    emptyOutDir: true
+    emptyOutDir: true,
+    rollupOptions: {
+      output: {
+        manualChunks: {
+          'react-vendor': ['react', 'react-dom', 'react-dom/client'],
+          'markdown-vendor': ['react-markdown', 'remark-gfm'],
+          'icons-vendor': ['lucide-react']
+        }
+      }
+    }
   }
 });

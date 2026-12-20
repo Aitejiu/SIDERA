@@ -190,4 +190,18 @@ describe('L4-B accessible UI primitives', () => {
     expect(onChange).toHaveBeenCalledWith('two');
     expect(screen.getByRole('tab', { name: '标签一' }).getAttribute('aria-selected')).toBe('true');
   });
+
+  it('resets Avatar failed state when the avatar prop changes', async () => {
+    const { rerender } = render(<Avatar avatar="pixel:coder" name="全栈开发" />);
+    const initialImage = screen.getByRole('img', { name: '全栈开发 头像' });
+    fireEvent.error(initialImage);
+    await waitFor(() => {
+      expect(screen.queryByRole('img', { name: '全栈开发 头像' })).toBeNull();
+    });
+    expect(screen.getByLabelText('全栈开发 头像').textContent).toBe('全');
+
+    rerender(<Avatar avatar="pixel:manager" name="项目总管" />);
+    const recoveredImage = await screen.findByRole('img', { name: '项目总管 头像' });
+    expect(recoveredImage.getAttribute('src')).toBe('/avatars/manager.png');
+  });
 });

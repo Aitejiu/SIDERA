@@ -81,8 +81,11 @@ export function openSse<T extends { readonly seq?: number }>(
 
   const buildUrl = (): string => {
     if (lastSeq === undefined) return path;
-    const separator = path.includes('?') ? '&' : '?';
-    return `${path}${separator}afterSeq=${lastSeq}`;
+    const [base, query = ''] = path.split('?');
+    const params = new URLSearchParams(query);
+    params.set('afterSeq', String(lastSeq));
+    const search = params.toString();
+    return search.length > 0 ? `${base ?? path}?${search}` : (base ?? path);
   };
 
   const connect = (): void => {

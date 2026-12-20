@@ -29,6 +29,7 @@ export interface RuntimesModuleOptions {
   readonly dataDir: string;
   readonly runtimeHostEnv: NodeJS.ProcessEnv;
   readonly oarVersionChecker: OarVersionCheckerPort;
+  readonly checkUpdateTimeoutMs?: number;
 }
 
 export interface RuntimesModule {
@@ -43,6 +44,7 @@ const ANTIGRAVITY_FALLBACK_MODEL: RuntimeModelEntry = {
 
 export function createRuntimesModule(options: RuntimesModuleOptions): RuntimesModule {
   const { runtimeEngine, runtimeHostEnv, oarVersionChecker } = options;
+  const checkUpdateTimeoutMs = options.checkUpdateTimeoutMs ?? 4_500;
   const dataDir = path.resolve(options.dataDir);
   const l4Dir = path.join(dataDir, 'l4');
   const settingsPath = path.join(l4Dir, 'runtime-settings.json');
@@ -214,6 +216,25 @@ export function createRuntimesModule(options: RuntimesModuleOptions): RuntimesMo
     await refreshAllProbes();
   };
 
+  const checkUpdateWithTimeout = async (
+    runtimeId: string
+  ): Promise<RuntimeUpdateInfo | null> => {
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    try {
+      const timeoutPromise = new Promise<null>((resolve) => {
+        timer = setTimeout(() => resolve(null), checkUpdateTimeoutMs);
+      });
+      const updatePromise = Promise.resolve()
+        .then(() => runtimeEngine.checkUpdate(runtimeId))
+        .catch(() => null);
+      return await Promise.race([updatePromise, timeoutPromise]);
+    } catch {
+      return null;
+    } finally {
+      if (timer !== null) clearTimeout(timer);
+    }
+  };
+
   const overviewEntry = (descriptor: RuntimeDescriptor): RuntimeOverviewEntry => ({
     id: descriptor.id,
     descriptor,
@@ -337,7 +358,7 @@ export function createRuntimesModule(options: RuntimesModuleOptions): RuntimesMo
           oarVersionChecker.check(),
           Promise.all(
             installed.map(async (descriptor) => {
-              const info = await runtimeEngine.checkUpdate(descriptor.id);
+              const info = await checkUpdateWithTimeout(descriptor.id);
               return [descriptor.id, info] as const;
             })
           )

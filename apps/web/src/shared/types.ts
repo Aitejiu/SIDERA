@@ -431,6 +431,7 @@ export interface ChatDetailResponse {
   readonly state: ChatState;
   readonly running: boolean;
   readonly ledger: readonly LedgerEntry[];
+  readonly latestEventSeq?: number;
   readonly pendingAskUser: PendingAskUser | null;
   readonly pendingAskUsers?: readonly PendingAskUser[];
   readonly queuedInputs: readonly QueuedInput[];
