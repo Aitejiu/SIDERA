@@ -1,0 +1,214 @@
+# SIDERA 四层（L1–L4）能力边界、包目录结构与变更路由手册
+
+> **用途**：本文档是后续功能迭代、架构扩展与代码审查（CR）的**第一速查地图**。任何需求进来，先查本文档第 3 节「变更路由速查表」，30 秒内锁定**只改哪一层、哪一个子目录**，确保修改波及面永远收敛在单点模块内。
+
+---
+
+## 1. 全局单仓多包依赖拓扑（`pi-mono` 模型）
+
+```text
+┌─────────────────────────────────────────────────────────────────────────┐
+│ L4: apps/server & apps/web  (SIDERA 模块化工作台宿主 + 非智能体周边工具)   │
+│     ├── panels/{chat,studio,task-space,terminal,peer-share,federation}  │
+│     └── sidecars/{pty-terminal,peer-transfer,remote-access,analytics}   │
+└───────────────────┬─────────────────────────────────┬───────────────────┘
+                    │ 公开 API                         │ 公开 API
+                    ▼                                 ▼
+┌─────────────────────────────────────┐   ┌───────────────────────────────┐
+│ L3: packages/orchestration          │   │                               │
+│     (@sidera/orchestration)         │   │                               │
+│     4 大协同积木 + 薄协作配方         ├──►│ L2: packages/agent            │
+│     (内核仅调 ActorPort，仅 adapters │   │     (@sidera/agent)           │
+│      单文件桥接 L2 Agent)            │   │     单智能体完整 Harness:      │
+└─────────────────────────────────────┘   │     共享装备仓 + 权威公共账本    │
+                                          │     + 跨 CLI 差集接力 + 插件槽  │
+                                          └───────────────┬───────────────┘
+                                                          │ 仅 adapters/sidera-runtime.ts
+                                                          ▼
+                                          ┌───────────────────────────────┐
+                                          │ L1: packages/runtime          │
+                                          │     (@sidera/runtime)         │
+                                          │     多厂商 CLI 物理挂载与执行   │
+                                          │     (仅 drivers/oar 接 OAR)   │
+                                          └───────────────────────────────┘
+```
+
+### 三条铁律
+1. **严格单向依赖**：`L1 <- L2 <- L3 <- L4`，下层包对上层包 **100% 零感知**，且每一层都能单独 `npm pack` 拿到外部项目独立运行。
+2. **跨包真接缝单点桥接**：L2 全包只允许 `packages/agent/src/adapters/sidera-runtime.ts` 这 **1 个文件** `import '@sidera/runtime'`；L3 全包只允许 `packages/orchestration/src/adapters/l2-actor.ts` 这 **1 个文件** `import '@sidera/agent'`。
+3. **下层冻结与申请制**：开发上层工单时，下层目录必须保持 **`0 diff`**；确需扩充下层能力，必须先提变更申请单独立项升版下层，严禁顺手夹带修改。
+
+---
+
+## 2. L1–L4 逐层能力清单与标准包结构
+
+---
+
+### 2.1 L1：`@sidera/runtime`（`packages/runtime`）—— 已验收封版
+
+- **核心能力清单**：
+  1. **被动发现与状态读取**：探测本机 14+ 种 CLI 安装路径与版本建议、检查登录态（`authStatus`）、拉取实时模型列表（`listModels`）、读取订阅剩余配额窗口（`accountUsage`）、检查 CLI 版本更新（`checkUpdate`）。
+  2. **6 项正交物理挂载**：隔离配置仓构建（`env-mount`）、登录态软链与 `os-sandbox` 原子 `0600` 凭据副本（`auth-mount`）、单源技能目录软链与宿主机 75+ 野生技能原生屏蔽（`skill-mount`）、含 `0600` Unix Socket 零凭据转发桥的 MCP 挂载（`mcp-mount`）、系统/追加指令与原厂 `autoMemory`/压缩参数透传（`instruction-mount`）、原生只读或 macOS `sandbox-exec` / Linux `bwrap` 内核级只读回退（`permission-mount`）。
+  3. **持续流式会话句柄**：`prompt`、`queue/withdraw`、`steer?`、`interrupt`、`compact?`（含明文/不透明压缩摘要帧捕获）、`fork?`、`stopTask?`、`injectHistory?`（如 Codex 原生 `.jsonl` 注入）、Token/上下文窗口/进程内存折叠。
+- **不做什么**：0 数据库、0 跨 CLI 公共账本、0 自动水位监控策略、0 技能/MCP 资产存储库。
+- **标准包目录结构**：
+  ```text
+  packages/runtime/
+  ├── package.json
+  ├── src/
+  │   ├── index.ts                          # 唯一公开入口
+  │   ├── contracts/                        # 纯 TS 接口与错误类型（0 OAR 泄漏）
+  │   ├── core/                             # 微内核：engine, mount-builder, codecs, session-handle, skill-scan, redaction
+  │   ├── drivers/
+  │   │   ├── driver-port.ts                # 内部驱动端口
+  │   │   ├── oar/                          # 【唯一 @botiverse/oar 接缝】+ codex-inject-history
+  │   │   └── scripted/                     # 零 Token 确定性脚本回放驱动
+  │   ├── modules/                          # 【横轴：6 个零厂商名挂载器】
+  │   │   ├── env-mount.ts
+  │   │   ├── auth-mount.ts
+  │   │   ├── skill-mount.ts
+  │   │   ├── instruction-mount.ts
+  │   │   ├── mcp-mount/                    # 含 0600 Unix Socket 零凭据转发桥
+  │   │   └── permission-mount/             # 含 @anthropic-ai/sandbox-runtime 单点适配器
+  │   └── harnesses/                        # 【纵轴：各厂商 CLI 方言声明包】
+  │       ├── claude/
+  │       ├── codex/
+  │       ├── antigravity/
+  │       ├── opencode/
+  │       ├── pi/
+  │       ├── dsh/
+  │       └── passthrough.ts
+  └── test/
+  ```
+
+---
+
+### 2.2 L2：`@sidera/agent`（`packages/agent`）—— Stage 2 目标
+
+- **核心能力清单**：
+  1. **共享装备与角色配置（只配一次，全 CLI 通用）**：
+     - `SkillRegistry`：管理 Sidera 统一单份物理技能目录（校验 `SKILL.md` YAML frontmatter、规范化 slug、零角色重复拷贝）+ 按需调用的宿主机技能扫描辅助函数 `discoverHostSkills()`；
+     - `McpRegistry`：管理 MCP 定义与密钥占位引用、提供 `probeMcpServer()`（stdio + Streamable HTTP 真实握手与工具预览）+ 按需调用的宿主机 MCP 发现辅助函数 `discoverHostMcpServers()`；
+     - `AgentProfileRegistry`：声明式角色配置单（含内置单智能体角色模板与对照 L1 `RuntimeStaticCapabilities` 的预检校验 `validateProfileForRuntime`）；
+     - `SecretStorePort`：默认 `EnvAndFileSecretStore`（环境变量 + 本地 `0600` `AES-256-GCM` 加密保险箱，0 C++ 原生编译依赖），可插拔替换 OS Keychain。
+  2. **单智能体会话微内核与权威公共账本**：
+     - 默认纯文件系统存储（每会话独立目录：`state.json` + `ledger.jsonl` + `blobs/<callId>.txt` + `profiles/`），0 SQLite 依赖；通过 `SessionStorePort` 支持上层替换或旁路索引；
+     - 完整支持单会话 `send`（空闲直发）、`enqueue / withdraw`（运行中排队与撤回）、`steer`（运行中插话）、`interrupt`、`switchRuntime(newRuntimeId, options)`、`compact()` 与持久重启恢复；
+     - `nativeCursors` 多引擎游标表：精确记录该会话在每个已用过的 CLI 上的 `{ nativeSessionId, syncedThroughTurn, cwd }`。
+  3. **跨 CLI 丝滑无损交接引擎（`A -> B -> A`）**：
+     - **同 CLI 续聊（`A -> A`）**：直通 L1 `resume`，零额外 Token 开销；
+     - **切入新 CLI（`A [#1..80] -> B [#81]`）**：按黄金字节/Token 预算抽取「首轮核心目标 + 最新明文压缩摘要检查点 + 最近完整对话原文」，自动挂载内置只读本地 MCP 服务（`ledger_read` / `ledger_search` / `ledger_read_blob`）；若 `B` 支持 `injectHistory`（如 `codex`）则原生写入 `.jsonl`，否则仅在切换后首轮幕后封装 `<sidera_conversation_handoff>`（**`ledger.jsonl` 与 UI 消息流只存干净用户原话，绝不刷屏或重置轮次号**）；
+     - **切回曾用 CLI（`A [#1..80] -> B [#81..90] -> A [#91]`）**：`resume` 停在第 80 轮的 `A` 原生会话，**只补喂 `#81..#90` 差集（Delta）**！
+  4. **`dsh` 式三阶段平权插件系统（`AgentPlugin`）**：
+     - 暴露黑盒 CLI 真实可落地的 3 个生命周期钩子：`onBeforeMount`（开局装备/追加静态提示词/内置 MCP 注入）、`onBeforePrompt`（单轮幕后输入信封转换）、`onAfterTurn`（回合后水位检查/自动压缩/异步记忆沉淀）；
+     - 首版内置插件：`compactionPlugin`（按角色水位如 `75%` 空闲自动触发 `compact` 并落盘明文 `CompactionCheckpoint`）、`askUserPlugin`（跨全 CLI 统一结构化单选/多选提问本地 MCP）、`attachmentsPlugin`（`@file#L10-L20` 防软链逃逸快照与非图片文本附件规范化）、`memoryPluginExample`（关原厂 `autoMemory` + 挂载 `memory_search/memory_save` MCP 的标准扩展样板）。
+- **不做什么**：不知多 Agent 协作/群聊/父子派单、不管 Git Worktree 锁、不开业务 Web HTTP API、不含 React/TUI 界面。
+- **标准包目录结构**：
+  ```text
+  packages/agent/
+  ├── package.json
+  ├── src/
+  │   ├── index.ts                          # 唯一公开入口（导出 contracts + createAgentWorkspace + 内置插件）
+  │   ├── contracts/                        # 纯 TS 接口：RuntimePort, SessionStorePort, SecretStorePort, AgentPlugin 等
+  │   ├── adapters/                         # 【向下真接缝适配层】
+  │   │   ├── sidera-runtime.ts             #   【全包唯一允许 import '@sidera/runtime' 处】
+  │   │   ├── fake-runtime.ts               #   零 L1 依赖纯内存确定性假驱动（供 L2/L3 极速单测）
+  │   │   ├── fs-session-store.ts           #   默认纯文件会话存储（state.json + ledger.jsonl + blobs/）
+  │   │   └── secret-store.ts               #   Env + 0600 AES-256-GCM 文件凭据库
+  │   ├── core/                             # 会话微内核：workspace.ts, agent-session.ts, input-queue.ts
+  │   ├── ledger/                           # 权威公共账本读写、blobs 归档与全文/分段检索器
+  │   ├── assets/                           # 装备资产管理
+  │   │   ├── skill-registry.ts             #   单份物理技能仓 + frontmatter 校验 + 按需 discoverHostSkills
+  │   │   ├── mcp-registry.ts               #   MCP 定义校验 + 按需 discoverHostMcpServers
+  │   │   ├── mcp-probe.ts                  #   stdio / Streamable HTTP 真实连通性与工具列表探针
+  │   │   └── profile-registry.ts           #   角色配置单 + 内置单 Agent 预设 + L1 能力兼容性预检
+  │   ├── handoff/                          # 跨 CLI 交接引擎
+  │   │   ├── handoff-planner.ts            #   同引擎 resume / 新引擎全量预算选轮 / 回切引擎 Delta 规划器
+  │   │   └── ledger-mcp-server.ts          #   内置本地只读查账 MCP（ledger_read / ledger_search / ledger_read_blob）
+  │   └── plugins/                          # 【dsh 式平权插件目录 —— 插件间严禁互相 import！】
+  │       ├── compaction/                   #   水位自动压缩 + CompactionCheckpoint 落盘插件
+  │       ├── ask-user/                     #   全 CLI 统一结构化提问本地 MCP 插件
+  │       ├── attachments/                  #   安全项目文件引用 (@file#L1-L20) 与非视觉附件转译插件
+  │       └── memory-basic/                 #   轻量文件记忆样板插件（演示关 autoMemory + memory MCP + 回合后沉淀）
+  └── test/
+  ```
+
+---
+
+### 2.3 L3：`@sidera/orchestration`（`packages/orchestration`）—— Stage 3 目标
+
+- **核心能力清单**：
+  1. **通讯与唤醒积木 (`messaging/`)**：1 对 1 私信收件箱与多对多频道；内置发言仲裁器（`@mention` 点名或主持人路由）、最大无人值守接力跳数熔断（`maxAutonomousHops`，防无限互聊烧穿额度）、静默窗口消息合并。
+  2. **代码工位隔离积木 (`workspaces/`)**：讨论空间与写权限解耦；提供独立 Git Worktree 创建/回收、目录排他写锁租约（`WorkspaceLease`）及基于隐藏 Git Ref 的回合文件快照与 `+additions/-deletions` Diff 统计。
+  3. **公共任务白板积木 (`task-board/`)**：带乐观锁版本号（`revision`）与前置依赖 DAG 的需求/子任务状态板及方案黑板（`blackboard`）。
+  4. **组织权限裁剪积木 (`authority/`)**：按会话动态注入编排工具权限（如允许总管派单/建临时角色、锁死审查官只读与零派单）。
+  5. **可插拔协作配方 (`recipes/`)**：调用上述 4 块积木拼出不同协作流——如 `supervisor-workers`（Orca 式主控 + 隔离分支执行 + 独立审查闭环）、`roundtable`（Raft 式多专家圆桌讨论）、`pair-review`（开发 × 审查双人乒乓收敛）。
+- **标准包目录结构**：
+  ```text
+  packages/orchestration/
+  ├── package.json
+  ├── src/
+  │   ├── index.ts
+  │   ├── contracts/                        # ActorPort, Channel, Lease, TaskCard, AuthorityPolicy
+  │   ├── adapters/
+  │   │   ├── l2-actor.ts                   # 【全包唯一允许 import '@sidera/agent' 处】
+  │   │   └── fake-actor.ts                 # 纯内存假 Actor（毫秒级压测百轮并发调度）
+  │   ├── messaging/                        # 收件箱、共享频道、发言仲裁与跳数熔断器
+  │   ├── workspaces/                       # Git Worktree 工位管理、排他写租约与回合 Git Diff 快照
+  │   ├── task-board/                       # 乐观锁任务 DAG 与需求黑板
+  │   ├── authority/                        # 组织级权限裁剪与审批门禁（plan_gate / merge_gate）
+  │   └── recipes/                          # 薄组合配方（supervisor-workers, roundtable, pair-review）
+  └── test/
+  ```
+
+---
+
+### 2.4 L4：`SIDERA`（`apps/server` & `apps/web`）—— Stage 4 目标
+
+- **核心能力清单**：
+  1. **模块化工作台外壳 (`apps/web/src/shell/`)**：`herdr-app / orca` 式分栏布局容器、命令面板、主题令牌与面板插件注册总线。
+  2. **互不耦合的功能面板 (`apps/web/src/panels/*`)**：`chat`（单聊与流式轨迹）、`studio`（角色/技能/MCP/CLI 配额管理）、`task-space`（需求看板与多 Agent 协同视图）、`terminal`（交互式 Web PTY 面板）、`peer-share`（跨机/手机文件空投面板）、`federation`（多机联邦切换）、`remote-access`（手机扫码远程配对）、`analytics`（30 天 Token/费用趋势）。**任意两个 `panels/*` 严禁互相 `import`**。
+  3. **薄宿主网关与非智能体周边服务 (`apps/server/src/`)**：将 L2/L3 能力暴露为 HTTP/SSE/WebSocket 接口，并托管与智能体推理无关的周边 Sidecar（`pty-terminal`、`peer-transfer`、`federation`、`remote-access`、OAR/CLI 版本检查按钮）。
+- **标准包目录结构**：
+  ```text
+  apps/
+  ├── server/src/
+  │   ├── index.ts                          # 装配根（组装 L1 + L2 + L3 + Sidecars）
+  │   ├── routes/                           # 薄 HTTP/SSE 路由（无重业务状态机）
+  │   └── sidecars/                         # 独立周边服务：pty-terminal/, peer-transfer/, federation/, remote-access/, usage-analytics/
+  └── web/src/
+      ├── shell/                            # 分栏工作台骨架、面板插槽注册表与全局设计令牌
+      └── panels/                           # 【独立可插拔 UI 面板 —— 兄弟面板间严禁互相 import！】
+          ├── chat/
+          ├── studio/
+          ├── task-space/
+          ├── terminal/
+          ├── peer-share/
+          ├── federation/
+          ├── remote-access/
+          └── analytics/
+  ```
+
+---
+
+## 3. 后续迭代「改功能 / 加能力」精准路由速查表
+
+> **使用准则**：每次迭代前先在本表找到对应场景——**只允许修改「唯一目标位置」列出的目录**，其余各层必须保持 **`0 diff`**！
+
+| 我想做什么改动 / 新增什么能力？ | 唯一所属层 | 唯一目标位置（精确到目录/文件） | 必须保持 `0 diff` 的无关层 |
+| :--- | :---: | :--- | :--- |
+| **1. 新增一家底层 CLI 支持**（例如以后接入 Meta 家的 CLI） | **L1** | `packages/runtime/src/harnesses/<new-cli>/`（+ `harnesses/index.ts` 注册 1 行） | `L1 modules/*`、`L2`、`L3`、`L4` |
+| **2. 某家 CLI 升级改了它的配置文件键名或启动参数** | **L1** | `packages/runtime/src/harnesses/<cli>/index.ts` **单文件** | 其余所有 CLI 方言、`L2`、`L3`、`L4` |
+| **3. `@botiverse/oar` 发新版有变动，或想换掉 OAR 换成自研/别的底层进程库** | **L1** | `packages/runtime/src/drivers/oar/`（或新建 `drivers/<new>/`） | `L1 contracts/modules/harnesses`、`L2`、`L3`、`L4` |
+| **4. 更换 TOML 解析库或更换 OS 只读沙箱底层库** | **L1** | `packages/runtime/src/core/codecs.ts` 或 `modules/permission-mount/os-sandbox-adapter.ts` **单文件** | 其余全部文件 |
+| **5. 新增或更换一套「记忆系统」**（如换成向量库记忆、Mem0、知识图谱记忆） | **L2** | 新建 `packages/agent/src/plugins/memory-<name>/` **单插件目录** | `L1`、`L2 core/ledger/handoff`、其他插件、`L3`、`L4` |
+| **6. 调整自动压缩水位逻辑，或换成自定义 LLM 摘要压缩引擎** | **L2** | `packages/agent/src/plugins/compaction/` **单插件目录** | `L1`、`L2 core/assets`、`L3`、`L4` |
+| **7. 优化跨 CLI 切换（如 Agy 切 Codex）时的历史选轮预算算法或交接信封措辞** | **L2** | `packages/agent/src/handoff/` | `L1`、`L2 plugins/assets`、`L3`、`L4` |
+| **8. 给所有 CLI 增加一种新的通用内置增强能力**（如统一待办检查器、统一浏览器截图工具） | **L2** | 新建 `packages/agent/src/plugins/<new-plugin>/`（通过 `onBeforeMount` 注入本地 MCP + 提示词） | `L1`、`L2 core/`、`L3`、`L4` |
+| **9. 修改 `SKILL.md` 校验规则，或增加新的本机技能/MCP 导入来源路径** | **L2** | `packages/agent/src/assets/skill-registry.ts` 或 `mcp-registry.ts` | `L1`、`L2 core/handoff/plugins`、`L3`、`L4` |
+| **10. 把会话账本默认存储从本地 `.jsonl` 换成远端对象存储或 SQLite** | **L2 / L4** | 新增 1 个实现 `SessionStorePort` 的 Adapter 文件并在装配处注入 | `L1`、`L2 core/handoff/plugins`、`L3` |
+| **11. 新增一种多智能体协作模式**（如从“总管派单制”增加“三方辩论评审团”或“DAG 流水线”） | **L3** | 新建 `packages/orchestration/src/recipes/<new-recipe>.ts`（组合既有 4 积木） | `L1`、`L2`、`L3` 四大基础积木内部 |
+| **12. 调整多 Agent 群聊的防死循环跳数上限或 `@mention` 抢答仲裁规则** | **L3** | `packages/orchestration/src/messaging/` | `L1`、`L2`、`L3 workspaces/task-board` |
+| **13. 调整多 Agent 并行改代码时的 Git Worktree 分支命名或写锁租约超时机制** | **L3** | `packages/orchestration/src/workspaces/` | `L1`、`L2`、`L3 messaging/task-board` |
+| **14. 在界面上新增一个功能面板**（如“Prompt 实验室”面板或“检查 OAR/CLI 版本更新”设置卡片） | **L4** | `apps/web/src/panels/<new-panel>/`（+ `shell` 注册 1 行插槽） | `L1`、`L2`、`L3`、其余所有兄弟 UI 面板 |
+| **15. 修改跨机文件空投（Peer Share）、Web PTY 终端或手机扫码配对逻辑** | **L4** | `apps/server/src/sidecars/<sidecar>/` + `apps/web/src/panels/<panel>/` | `L1`、`L2`、`L3` 及 `chat/task-space` 面板 |

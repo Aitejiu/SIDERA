@@ -16,12 +16,14 @@
 //    - `src/modules/**` never contains hardcoded vendor CLI names or vendor home env names
 //    - `src/harnesses/<hA>` never imports sibling `src/harnesses/<hB>`
 // 7. L4 UI panel isolation (when `apps/<app>/src/panels/<panel>` exists): sibling panels never import each other.
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '..');
+const LOCKED_L1_COMMIT = '5d559193dc4f8ebe5fadde42cb494f36d727b06e';
 
 const LAYER_RANK = new Map([
   ['packages/runtime', 1],
@@ -43,6 +45,16 @@ const FORBIDDEN_L1_DB_PACKAGES = new Set([
   'drizzle-orm',
   'kysely',
   '@prisma/client'
+]);
+
+const FORBIDDEN_L2_PACKAGES = new Set([
+  ...FORBIDDEN_L1_DB_PACKAGES,
+  'fastify',
+  'express',
+  'koa',
+  'hono',
+  'react',
+  'react-dom'
 ]);
 
 // Forbidden vendor string literals & vendor home env vars inside `packages/runtime/src/modules/**`
@@ -311,6 +323,55 @@ for (const ws of workspaces) {
         }
       }
 
+      // 7b. L2 (@sidera/agent) specific rules
+      if (ws.wsRel === 'packages/agent') {
+        if (FORBIDDEN_L2_PACKAGES.has(spec)) {
+          violations.push(
+            `${relRepo}: package "${spec}" is forbidden in L2 @sidera/agent (headless 0-DB / 0-HTTP / 0-UI rule).`
+          );
+        }
+        if (isSrcFile) {
+          if (
+            (spec === '@sidera/runtime' || spec.startsWith('@sidera/runtime/')) &&
+            relRepo !== 'packages/agent/src/adapters/sidera-runtime.ts'
+          ) {
+            violations.push(
+              `${relRepo}: "@sidera/runtime" inside L2 src is strictly isolated to single-file seam "packages/agent/src/adapters/sidera-runtime.ts" (use RuntimePort elsewhere).`
+            );
+          }
+
+          const agentSrcDir = path.join(ws.absDir, 'src');
+          const relAgentSrc = toPosix(path.relative(agentSrcDir, file));
+          if (spec.startsWith('.')) {
+            const resolved = resolveImportTarget(file, spec);
+            if (resolved && resolved.startsWith(`${agentSrcDir}${path.sep}`)) {
+              const targetRelSrc = toPosix(path.relative(agentSrcDir, resolved));
+
+              if (
+                relAgentSrc.startsWith('contracts/') &&
+                !targetRelSrc.startsWith('contracts/')
+              ) {
+                violations.push(
+                  `${relRepo}: L2 contracts file cannot import implementation file "src/${targetRelSrc}".`
+                );
+              }
+
+              if (relAgentSrc.startsWith('plugins/') && relAgentSrc !== 'plugins/index.ts') {
+                const fromPlugin = relAgentSrc.slice('plugins/'.length).split('/')[0]?.replace(/\.(?:ts|tsx|js|mjs)$/, '');
+                if (targetRelSrc.startsWith('plugins/') && targetRelSrc !== 'plugins/index.ts') {
+                  const toPlugin = targetRelSrc.slice('plugins/'.length).split('/')[0]?.replace(/\.(?:ts|tsx|js|mjs)$/, '');
+                  if (fromPlugin && toPlugin && fromPlugin !== toPlugin) {
+                    violations.push(
+                      `${relRepo}: L2 plugin "${fromPlugin}" cannot import sibling plugin "${toPlugin}" ("src/${targetRelSrc}").`
+                    );
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+
       // 8. L4 sibling panel isolation
       if (ws.rank === 4 && isSrcFile && spec.startsWith('.')) {
         const panelsDir = path.join(ws.absDir, 'src', 'panels');
@@ -344,6 +405,27 @@ for (const ws of workspaces) {
       }
     }
   }
+}
+
+// 10. Locked L1 Freeze Guard (packages/runtime must remain 0-diff relative to LOCKED_L1_COMMIT unless explicitly bumped after approved L1 RFC)
+try {
+  const l1CommittedDiff = execFileSync(
+    'git',
+    ['diff', LOCKED_L1_COMMIT, '--', 'packages/runtime'],
+    { cwd: repoRoot, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }
+  ).trim();
+  const l1WorkingStatus = execFileSync(
+    'git',
+    ['status', '--porcelain', '--', 'packages/runtime'],
+    { cwd: repoRoot, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }
+  ).trim();
+  if (l1CommittedDiff.length > 0 || l1WorkingStatus.length > 0) {
+    violations.push(
+      `packages/runtime: unauthorized modification detected relative to locked L1 commit ${LOCKED_L1_COMMIT}. Revert packages/runtime changes and submit an explicit L1 change request first.`
+    );
+  }
+} catch (err) {
+  violations.push(`packages/runtime: failed to verify L1 freeze diff (${err.message})`);
 }
 
 if (violations.length > 0) {
