@@ -1,0 +1,29 @@
+{
+  "name": "@sidera/agent",
+  "version": "0.2.0",
+  "type": "module",
+  "description": "L2 single-agent harness: shared assets, authoritative ledger, session microkernel, and cross-CLI handoff",
+  "engines": {
+    "node": ">=24.16.0"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "typecheck": "tsc -b",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@sidera/runtime": "0.2.0",
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "yaml": "^2.9.1"
+  }
+}

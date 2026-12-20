@@ -1,0 +1,88 @@
+import type { AgentProfile } from './assets.js';
+import type {
+  AgentCompactionResult,
+  TurnExecutionResult
+} from './agent.js';
+import type { LedgerEntry, SessionState, SessionStorePort } from './session-store.js';
+import type { SecretStorePort } from './secret-store.js';
+import type {
+  RuntimeCompactionMountConfig,
+  RuntimeId,
+  RuntimeMcpServerConfig,
+  RuntimePermissionMode,
+  RuntimePromptImage,
+  RuntimeSessionPort,
+  RuntimeSkillMountEntry,
+  RuntimeStaticCapabilities
+} from './runtime.js';
+
+export interface BeforeMountPluginContext {
+  readonly sessionId: string;
+  readonly runtimeId: RuntimeId;
+  readonly cwd: string;
+  readonly profile: AgentProfile;
+  readonly state: SessionState;
+  readonly secretStore: SecretStorePort;
+  readonly runtimeCapabilities?: RuntimeStaticCapabilities;
+  readonly appendSystemPrompts: string[];
+  readonly mcpServers: RuntimeMcpServerConfig[];
+  readonly skills: RuntimeSkillMountEntry[];
+  readonly permissions: {
+    mode?: RuntimePermissionMode;
+    readonly disallowedTools: string[];
+    readonly writablePaths: string[];
+  };
+  nativeAutoMemory?: 'inherit' | 'off';
+  compaction?: RuntimeCompactionMountConfig;
+  appendSystemPrompt(text: string): void;
+  addMcpServer(server: RuntimeMcpServerConfig): void;
+  addSkill(entry: RuntimeSkillMountEntry): void;
+  setNativeAutoMemory(value: 'off'): void;
+  setCompaction(compaction: RuntimeCompactionMountConfig): void;
+}
+
+export interface PromptEnvelope {
+  readonly text: string;
+  readonly images?: readonly RuntimePromptImage[];
+}
+
+export interface BeforePromptPluginContext {
+  readonly sessionId: string;
+  readonly runtimeId: RuntimeId;
+  readonly cwd: string;
+  readonly turnNumber: number;
+  readonly cleanUserText: string;
+  readonly outgoingText: string;
+  readonly images: readonly RuntimePromptImage[];
+  readonly state: SessionState;
+  readonly profile: AgentProfile;
+  readonly ledger: readonly LedgerEntry[];
+}
+
+export interface AfterTurnPluginContext {
+  readonly sessionId: string;
+  readonly runtimeId: RuntimeId;
+  readonly cwd: string;
+  readonly turn: TurnExecutionResult;
+  readonly state: SessionState;
+  readonly profile: AgentProfile;
+  readonly runtimeSession: RuntimeSessionPort;
+  readonly sessionStore: SessionStorePort;
+  readonly secretStore: SecretStorePort;
+  readonly ledger: readonly LedgerEntry[];
+  compact(options?: {
+    readonly customPrompt?: string;
+    readonly timeoutMs?: number;
+    readonly signal?: AbortSignal;
+  }): Promise<AgentCompactionResult>;
+}
+
+export interface AgentPlugin {
+  readonly id: string;
+  onBeforeMount?(ctx: BeforeMountPluginContext): void | Promise<void>;
+  onBeforePrompt?(
+    ctx: BeforePromptPluginContext
+  ): PromptEnvelope | void | Promise<PromptEnvelope | void>;
+  onAfterTurn?(ctx: AfterTurnPluginContext): void | Promise<void>;
+  onDispose?(): void | Promise<void>;
+}
