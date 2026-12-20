@@ -17,12 +17,14 @@ export {
 } from './adapters/l2-actor.js';
 
 export {
+  buildCleanGitEnv,
   createGateAndWakeManager,
   createMessagingBus,
   createSeatManager,
   createTaskBoard,
   createWorkspaceManager,
   narrowPermissions,
+  SAFE_GIT_CONFIG_ARGS,
   type BusPersistence,
   type BusSnapshot,
   type GateAndWakeManagerOptions,

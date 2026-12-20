@@ -121,7 +121,7 @@ describe('L3-A wake-and-gates primitive', () => {
       seatId: 's1',
       reason: 'mail,channel',
       sourceId: 'm1',
-      priority: 3,
+      priority: 1,
       count: 3,
       reasons: ['mail', 'channel'],
       sourceIds: ['m1', 'c1', 'm2']
@@ -130,7 +130,35 @@ describe('L3-A wake-and-gates primitive', () => {
     expect(await manager.listWakeItems('s2')).toHaveLength(1);
     const single = await manager.drainWakeBatch('s2');
     expect(single).toHaveLength(1);
-    expect(single[0]).toMatchObject({ seatId: 's2', reason: 'mail', count: 1 });
+    expect(single[0]).toMatchObject({ seatId: 's2', reason: 'mail', priority: 3, count: 1 });
+  });
+
+  it('orders coalesced wake items by ascending priority with FIFO tie-break and defaults priority to 3', async () => {
+    const manager = createGateAndWakeManager();
+    const defaultItem = await manager.enqueueWake({
+      seatId: 's-default',
+      reason: 'channel_wake',
+      sourceId: 'd1'
+    });
+    expect(defaultItem.priority).toBe(3);
+    await manager.enqueueWake({ seatId: 's1', reason: 'normal-first', sourceId: 'n1', priority: 3 });
+    await manager.enqueueWake({ seatId: 's1', reason: 'urgent', sourceId: 'u1', priority: 1 });
+    await manager.enqueueWake({ seatId: 's1', reason: 'high', sourceId: 'h1', priority: 2 });
+    await manager.enqueueWake({
+      seatId: 's1',
+      reason: 'normal-second',
+      sourceId: 'n2',
+      priority: 3
+    });
+    const batch = await manager.drainWakeBatch('s1');
+    expect(batch).toHaveLength(1);
+    expect(batch[0]).toMatchObject({
+      priority: 1,
+      sourceId: 'u1',
+      reasons: ['urgent', 'high', 'normal-first', 'normal-second'],
+      sourceIds: ['u1', 'h1', 'n1', 'n2'],
+      count: 4
+    });
   });
 });
 
@@ -270,5 +298,109 @@ describe('L3-A orchestration hub composition and persistence', () => {
     expect(fs.existsSync(runDir)).toBe(false);
     await expect(reopenedHub.openRun('run-a')).rejects.toThrow(OrchestrationNotFoundError);
     await reopenedHub.dispose();
+  });
+
+  it('keeps mid-dispatch gate tasks in_progress and resumes the owning dispatch without double-claim races', async () => {
+    const dataDir = makeTempDir('sdr-l3-hub-midgate-');
+    const hub = createOrchestrationHub({ dataDir });
+    const run = await hub.createRun({ objective: 'Mid-dispatch gate' });
+    await run.seats.registerSeat({ seatId: 'coder', name: 'Coder', runtimeId: 'codex' });
+    await run.tasks.createTask({
+      taskId: 'task-mid',
+      title: 'Mid dispatch',
+      spec: 'Gate while active',
+      assigneeSeatId: 'coder'
+    });
+    const dispatch = await run.tasks.claimTask({ taskId: 'task-mid', seatId: 'coder' });
+    await expect(
+      run.tasks.claimTask({ taskId: 'task-mid', seatId: 'coder-2' })
+    ).rejects.toThrow(OrchestrationConflictError);
+    const gate = await run.gates.openGate({
+      kind: 'approval',
+      question: 'Continue mid-flight?',
+      taskId: 'task-mid'
+    });
+    expect((await run.tasks.getTask('task-mid'))?.status).toBe('blocked');
+    expect((await run.tasks.getTask('task-mid'))?.activeDispatchId).toBe(dispatch.dispatchId);
+
+    await run.gates.resolveGate({
+      gateId: gate.gateId,
+      resolution: 'Continue',
+      resolvedBy: 'human'
+    });
+    const unblocked = await run.tasks.getTask('task-mid');
+    expect(unblocked?.status).toBe('in_progress');
+    expect(unblocked?.blockedByGateId).toBeUndefined();
+    const pendingWakes = await run.gates.listWakeItems('coder');
+    expect(pendingWakes).toHaveLength(1);
+    expect(pendingWakes[0]).toMatchObject({
+      reason: 'gate_resolved',
+      sourceId: gate.gateId,
+      priority: 1
+    });
+    await run.tasks.reportDispatch({
+      dispatchId: dispatch.dispatchId,
+      leaseEpoch: dispatch.leaseEpoch,
+      outcome: 'completed',
+      summary: 'completed after gate'
+    });
+    expect((await run.tasks.getTask('task-mid'))?.status).toBe('completed');
+    const wakes = await run.gates.drainWakeBatch('coder');
+    expect(wakes).toHaveLength(1);
+    expect(wakes[0]).toMatchObject({
+      reason: 'gate_resolved',
+      sourceId: gate.gateId,
+      priority: 1
+    });
+
+    await run.tasks.createTask({ taskId: 'task-cancel-gate', title: 'Cancel gate', spec: 'Spec' });
+    const dispatch2 = await run.tasks.claimTask({ taskId: 'task-cancel-gate', seatId: 'coder' });
+    const gate2 = await run.gates.openGate({
+      kind: 'clarification',
+      question: 'Optional?',
+      taskId: 'task-cancel-gate'
+    });
+    await run.gates.cancelGate(gate2.gateId, 'no longer needed');
+    expect((await run.tasks.getTask('task-cancel-gate'))?.status).toBe('in_progress');
+    await run.tasks.reportDispatch({
+      dispatchId: dispatch2.dispatchId,
+      leaseEpoch: dispatch2.leaseEpoch,
+      outcome: 'completed',
+      summary: 'done'
+    });
+    expect((await run.tasks.getTask('task-cancel-gate'))?.status).toBe('completed');
+    await hub.dispose();
+  });
+
+  it('skips onHold seats from hub channel wakes and emits skippedHeldSeatIds audit', async () => {
+    const dataDir = makeTempDir('sdr-l3-hub-hold-');
+    const hub = createOrchestrationHub({ dataDir });
+    const run = await hub.createRun({ objective: 'Hold audit' });
+    await run.seats.registerSeat({ seatId: 'a', name: 'A', runtimeId: 'codex' });
+    await run.seats.registerSeat({
+      seatId: 'b',
+      name: 'B',
+      runtimeId: 'codex',
+      onHold: true
+    });
+    const events: OrchestrationEvent[] = [];
+    run.events((event) => events.push(event));
+    await run.bus.createChannel({
+      channelId: 'hold-chan',
+      name: 'Hold channel',
+      participantSeatIds: ['a', 'b'],
+      speakerPolicy: { kind: 'mention_only' }
+    });
+    const message = await run.bus.postChannel({
+      channelId: 'hold-chan',
+      fromSeatId: 'a',
+      body: 'ping held seat',
+      mentions: ['b']
+    });
+    expect(message.wakeSeatIds).toEqual([]);
+    expect(message.skippedHeldSeatIds).toEqual(['b']);
+    const posted = events.find((event) => event.kind === 'channel_message_posted');
+    expect(posted?.payload?.skippedHeldSeatIds).toEqual(['b']);
+    await hub.dispose();
   });
 });

@@ -268,7 +268,7 @@ export function createGateAndWakeManager(
           seatId,
           reason,
           ...(input.sourceId !== undefined ? { sourceId: input.sourceId } : {}),
-          priority: input.priority ?? 0,
+          priority: input.priority ?? 3,
           createdAt: new Date().toISOString()
         };
         snapshot.wakeItems.push(item);
@@ -286,7 +286,9 @@ export function createGateAndWakeManager(
         const maxConcurrent = seat?.maxConcurrent ?? 1;
         if (activeCount >= maxConcurrent) return [];
         const snapshot = await loadSnapshot();
-        const matching = snapshot.wakeItems.filter((item) => item.seatId === seatId);
+        const matching = snapshot.wakeItems
+          .filter((item) => item.seatId === seatId)
+          .sort((a, b) => (a.priority ?? 3) - (b.priority ?? 3));
         if (matching.length === 0) return [];
         snapshot.wakeItems = snapshot.wakeItems.filter((item) => item.seatId !== seatId);
         const reasons = [...new Set(matching.map((item) => item.reason))];
@@ -297,11 +299,12 @@ export function createGateAndWakeManager(
               .filter((sourceId): sourceId is string => sourceId !== undefined)
           )
         ];
-        const priority = Math.max(...matching.map((item) => item.priority ?? 0));
+        const priority = Math.min(...matching.map((item) => item.priority ?? 3));
         const coalesced: WakeItem =
           matching.length === 1
             ? {
                 ...matching[0]!,
+                priority,
                 reasons: [matching[0]!.reason],
                 sourceIds: matching[0]!.sourceId !== undefined ? [matching[0]!.sourceId] : [],
                 count: 1

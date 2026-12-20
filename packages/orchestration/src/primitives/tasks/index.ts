@@ -1,5 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import {
+  MAX_BLACKBOARD_VALUE_BYTES,
+  MAX_DEPENDS_ON_COUNT,
+  MAX_TITLE_CHARS,
   OrchestrationConflictError,
   OrchestrationLeaseFencedError,
   OrchestrationNotFoundError,
@@ -64,6 +67,27 @@ function requireNonEmpty(value: unknown, field: string): string {
     throw new OrchestrationValidationError(`${field} must be a non-empty string`);
   }
   return value;
+}
+
+function validateTitle(value: unknown): string {
+  const title = requireNonEmpty(value, 'title');
+  if (Array.from(title).length > MAX_TITLE_CHARS) {
+    throw new OrchestrationValidationError(
+      `title exceeds maximum length of ${MAX_TITLE_CHARS} characters`
+    );
+  }
+  return title;
+}
+
+function measureBlackboardValueBytes(value: unknown): number {
+  if (typeof value === 'string') return Buffer.byteLength(value, 'utf8');
+  let serialized: string | undefined;
+  try {
+    serialized = JSON.stringify(value);
+  } catch {
+    serialized = String(value);
+  }
+  return Buffer.byteLength(serialized ?? '', 'utf8');
 }
 
 function cloneTask(task: TaskRecord): TaskRecord {
@@ -132,6 +156,11 @@ function validateDeps(
   deps: readonly string[],
   tasks: Record<string, TaskRecord>
 ): string[] {
+  if (deps.length > MAX_DEPENDS_ON_COUNT) {
+    throw new OrchestrationValidationError(
+      `Task ${taskId} exceeds maximum dependency count of ${MAX_DEPENDS_ON_COUNT}`
+    );
+  }
   const unique = [...new Set(deps)];
   for (const dep of unique) {
     requireNonEmpty(dep, 'deps[]');
@@ -273,7 +302,7 @@ export function createTaskBoard(options: TaskBoardOptions = {}): TaskBoard {
   return {
     async createTask(input: CreateTaskInput): Promise<TaskRecord> {
       return withLock(async () => {
-        const title = requireNonEmpty(input.title, 'title');
+        const title = validateTitle(input.title);
         const spec = requireNonEmpty(input.spec, 'spec');
         const taskId = input.taskId ?? `task-${randomUUID()}`;
         requireNonEmpty(taskId, 'taskId');
@@ -323,7 +352,7 @@ export function createTaskBoard(options: TaskBoardOptions = {}): TaskBoard {
             `Task ${taskId} revision conflict: expected ${updateOptions.expectedRevision}, actual ${existing.revision}`
           );
         }
-        if (patch.title !== undefined) requireNonEmpty(patch.title, 'title');
+        if (patch.title !== undefined) validateTitle(patch.title);
         if (patch.spec !== undefined) requireNonEmpty(patch.spec, 'spec');
         if (patch.status !== undefined && !TASK_STATUSES.has(patch.status)) {
           throw new OrchestrationValidationError(`Unsupported task status: ${String(patch.status)}`);
@@ -406,6 +435,14 @@ export function createTaskBoard(options: TaskBoardOptions = {}): TaskBoard {
         const snapshot = await loadSnapshot();
         const task = snapshot.tasks[taskId];
         if (!task) throw new OrchestrationNotFoundError(`Task not found: ${taskId}`);
+        if (task.activeDispatchId !== undefined) {
+          const activeDispatch = snapshot.dispatches[task.activeDispatchId];
+          if (activeDispatch?.status === 'active') {
+            throw new OrchestrationConflictError(
+              `Task ${taskId} already has an active dispatch: ${activeDispatch.dispatchId}`
+            );
+          }
+        }
         const priorDispatches = Object.values(snapshot.dispatches).filter(
           (dispatch) => dispatch.taskId === taskId
         );
@@ -521,6 +558,11 @@ export function createTaskBoard(options: TaskBoardOptions = {}): TaskBoard {
         }
         const task = snapshot.tasks[dispatch.taskId];
         if (!task) throw new OrchestrationNotFoundError(`Task not found: ${dispatch.taskId}`);
+        if (task.activeDispatchId !== dispatch.dispatchId) {
+          throw new OrchestrationLeaseFencedError(
+            `Dispatch ${input.dispatchId} is not the active dispatch for task ${task.taskId}`
+          );
+        }
         const now = new Date().toISOString();
         const finalDispatchStatus =
           input.outcome === 'failed' && dispatch.attemptNumber >= 3
@@ -701,8 +743,22 @@ export function createTaskBoard(options: TaskBoardOptions = {}): TaskBoard {
         const task = snapshot.tasks[taskId];
         if (!task) throw new OrchestrationNotFoundError(`Task not found: ${taskId}`);
         const now = new Date().toISOString();
+        let fencedDispatch: DispatchLease | undefined;
+        if (task.activeDispatchId !== undefined) {
+          const activeDispatch = snapshot.dispatches[task.activeDispatchId];
+          if (activeDispatch?.status === 'active') {
+            fencedDispatch = {
+              ...activeDispatch,
+              status: 'fenced',
+              liveness: 'fenced_unverified',
+              fenceReason: 'task_reopened',
+              updatedAt: now
+            };
+            snapshot.dispatches[activeDispatch.dispatchId] = fencedDispatch;
+          }
+        }
         const updated: TaskRecord = {
-          ...omitActiveDispatch(task),
+          ...omitBlockedByGate(omitActiveDispatch(task)),
           status: allDepsCompleted(task, snapshot.tasks) ? 'ready' : 'pending',
           reopenedAt: now,
           revision: task.revision + 1,
@@ -710,7 +766,10 @@ export function createTaskBoard(options: TaskBoardOptions = {}): TaskBoard {
         };
         snapshot.tasks[taskId] = updated;
         await saveSnapshot(snapshot);
-        await emit('task_reopened', { task: updated });
+        await emit('task_reopened', {
+          task: updated,
+          ...(fencedDispatch ? { fencedDispatch } : {})
+        });
         return cloneTask(updated);
       });
     },
@@ -720,7 +779,9 @@ export function createTaskBoard(options: TaskBoardOptions = {}): TaskBoard {
         const snapshot = await loadSnapshot();
         const tasks = Object.values(snapshot.tasks);
         if (tasks.length === 0) return 'empty';
-        if (tasks.every((task) => task.status === 'completed')) return 'all_done';
+        if (tasks.every((task) => task.status === 'completed' || task.status === 'cancelled')) {
+          return 'all_done';
+        }
         if (
           tasks.some(
             (task) =>
@@ -739,6 +800,11 @@ export function createTaskBoard(options: TaskBoardOptions = {}): TaskBoard {
       return withLock(async () => {
         const key = requireNonEmpty(input.key, 'key');
         const authorSeatId = requireNonEmpty(input.authorSeatId, 'authorSeatId');
+        if (measureBlackboardValueBytes(input.value) > MAX_BLACKBOARD_VALUE_BYTES) {
+          throw new OrchestrationValidationError(
+            `Blackboard value for "${key}" exceeds maximum size of ${MAX_BLACKBOARD_VALUE_BYTES} bytes`
+          );
+        }
         const snapshot = await loadSnapshot();
         const existing = snapshot.blackboard[key];
         const currentRevision = existing?.revision ?? 0;

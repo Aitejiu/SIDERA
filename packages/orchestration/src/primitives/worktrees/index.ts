@@ -1,5 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { isUtf8 } from 'node:buffer';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -34,6 +35,34 @@ export interface WorkspaceManagerOptions {
   ) => void | Promise<void>;
 }
 
+export const SAFE_GIT_CONFIG_ARGS = [
+  '-c',
+  'protocol.allow=never',
+  '-c',
+  'core.hooksPath=/dev/null',
+  '-c',
+  'core.fsmonitor=false',
+  '-c',
+  'diff.external='
+] as const;
+
+export function buildCleanGitEnv(): NodeJS.ProcessEnv {
+  return {
+    ...(process.env.PATH !== undefined ? { PATH: process.env.PATH } : {}),
+    HOME: process.env.HOME ?? os.homedir(),
+    ...(process.env.TMPDIR !== undefined ? { TMPDIR: process.env.TMPDIR } : {}),
+    ...(process.env.SYSTEMROOT !== undefined ? { SYSTEMROOT: process.env.SYSTEMROOT } : {}),
+    LC_ALL: 'C',
+    LANG: 'C',
+    GIT_TERMINAL_PROMPT: '0',
+    GIT_OPTIONAL_LOCKS: '0',
+    GIT_CONFIG_NOSYSTEM: '1',
+    GIT_CONFIG_GLOBAL: '/dev/null',
+    GIT_ATTR_NOSYSTEM: '1',
+    GIT_NO_LAZY_FETCH: '1'
+  };
+}
+
 function requireNonEmpty(value: unknown, field: string): string {
   if (typeof value !== 'string' || value.trim().length === 0) {
     throw new OrchestrationValidationError(`${field} must be a non-empty string`);
@@ -45,11 +74,20 @@ function cloneLease(lease: WorkspaceLease): WorkspaceLease {
   return { ...lease };
 }
 
+function safeRealpath(targetPath: string): string {
+  try {
+    return fs.realpathSync(targetPath);
+  } catch {
+    return path.resolve(targetPath);
+  }
+}
+
 function runGit(cwd: string, args: readonly string[]): string {
   try {
-    return execFileSync('git', ['-C', cwd, ...args], {
+    return execFileSync('git', [...SAFE_GIT_CONFIG_ARGS, '-C', cwd, ...args], {
       encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'pipe']
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: buildCleanGitEnv()
     });
   } catch (err) {
     const error = err as Error & { stderr?: string | Buffer; stdout?: string | Buffer };
@@ -98,6 +136,29 @@ function mapPorcelainStatus(code: string): string {
   return code.trim() || 'modified';
 }
 
+function countUntrackedTextLines(cwd: string, relativePath: string): number | null {
+  try {
+    const targetPath = path.resolve(cwd, relativePath);
+    const relative = path.relative(cwd, targetPath);
+    if (relative === '' || relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
+      return null;
+    }
+    const lstat = fs.lstatSync(targetPath);
+    if (!lstat.isFile() || lstat.isSymbolicLink()) return null;
+    if (lstat.size >= 1024 * 1024) return null;
+    const buffer = fs.readFileSync(targetPath);
+    if (buffer.length >= 1024 * 1024) return null;
+    if (buffer.includes(0)) return null;
+    if (!isUtf8(buffer)) return null;
+    const text = buffer.toString('utf8');
+    if (text.length === 0) return 0;
+    const lines = text.split('\n');
+    return lines.length - (text.endsWith('\n') ? 1 : 0);
+  } catch {
+    return null;
+  }
+}
+
 function parseDiffSummary(
   lease: WorkspaceLease,
   statusOutput: string,
@@ -139,10 +200,16 @@ function parseDiffSummary(
   const paths = [...new Set([...statusByPath.keys(), ...numstatByPath.keys()])].sort();
   const changedFiles: WorkspaceChangedFile[] = paths.map((filePath) => {
     const stats = numstatByPath.get(filePath);
+    const status = statusByPath.get(filePath) ?? 'modified';
+    let additions = stats?.additions ?? 0;
+    if (status === 'untracked' && stats === undefined) {
+      const counted = countUntrackedTextLines(lease.cwd, filePath);
+      if (counted !== null) additions = counted;
+    }
     return {
       path: filePath,
-      status: statusByPath.get(filePath) ?? 'modified',
-      additions: stats?.additions ?? 0,
+      status,
+      additions,
       deletions: stats?.deletions ?? 0
     };
   });
@@ -223,9 +290,23 @@ export function createWorkspaceManager(options: WorkspaceManagerOptions = {}): W
         if (input.access !== 'read-only' && input.access !== 'full-access') {
           throw new OrchestrationValidationError(`Unsupported access: ${String(input.access)}`);
         }
+        const resolvedBase = path.resolve(rawBaseDir);
+        let lstat: fs.Stats;
+        try {
+          lstat = fs.lstatSync(resolvedBase);
+        } catch (err) {
+          throw new OrchestrationValidationError(`baseDir does not exist: ${rawBaseDir}`, {
+            cause: err
+          });
+        }
+        if (lstat.isSymbolicLink()) {
+          throw new OrchestrationValidationError(
+            `baseDir must not be a symbolic link: ${rawBaseDir}`
+          );
+        }
         let stat: fs.Stats;
         try {
-          stat = fs.statSync(rawBaseDir);
+          stat = fs.statSync(resolvedBase);
         } catch (err) {
           throw new OrchestrationValidationError(`baseDir does not exist: ${rawBaseDir}`, {
             cause: err
@@ -236,11 +317,16 @@ export function createWorkspaceManager(options: WorkspaceManagerOptions = {}): W
         }
         let realBase: string;
         try {
-          realBase = fs.realpathSync(rawBaseDir);
+          realBase = fs.realpathSync(resolvedBase);
         } catch (err) {
           throw new OrchestrationValidationError(`baseDir cannot be resolved: ${rawBaseDir}`, {
             cause: err
           });
+        }
+        if (path.dirname(realBase) === realBase) {
+          throw new OrchestrationValidationError(
+            `baseDir must not be the filesystem root: ${realBase}`
+          );
         }
 
         const leases = await loadLeases();
@@ -248,9 +334,8 @@ export function createWorkspaceManager(options: WorkspaceManagerOptions = {}): W
           const conflict = Object.values(leases).find(
             (lease) =>
               lease.status === 'active' &&
-              lease.isolation === 'shared' &&
               lease.access === 'full-access' &&
-              lease.baseDir === realBase
+              safeRealpath(lease.cwd) === realBase
           );
           if (conflict) {
             throw new OrchestrationConflictError(
@@ -324,19 +409,35 @@ export function createWorkspaceManager(options: WorkspaceManagerOptions = {}): W
           throw new OrchestrationNotFoundError(`Workspace lease not found: ${leaseId}`);
         }
         if (lease.status === 'released') return cloneLease(lease);
-        if (lease.isolation === 'worktree' && releaseOptions?.removeWorktree !== false) {
+        let worktreeFate: WorkspaceLease['worktreeFate'];
+        if (lease.isolation === 'worktree') {
           const targetDir = lease.worktreeDir ?? lease.cwd;
-          const args = [
-            'worktree',
-            'remove',
-            ...(releaseOptions?.force ? ['--force'] : []),
-            targetDir
-          ];
-          runGit(lease.baseDir, args);
+          if (releaseOptions?.removeWorktree === false) {
+            worktreeFate = 'kept';
+          } else if (releaseOptions?.force === true) {
+            runGit(lease.baseDir, ['worktree', 'remove', '--force', targetDir]);
+            worktreeFate = 'removed';
+          } else {
+            let known = true;
+            let dirty = false;
+            try {
+              const status = runGit(targetDir, ['status', '--porcelain', '-uall']);
+              dirty = status.trim().length > 0;
+            } catch {
+              known = false;
+            }
+            if (!known || dirty) {
+              worktreeFate = 'kept_dirty';
+            } else {
+              runGit(lease.baseDir, ['worktree', 'remove', targetDir]);
+              worktreeFate = 'removed';
+            }
+          }
         }
         const released: WorkspaceLease = {
           ...lease,
           status: 'released',
+          ...(worktreeFate !== undefined ? { worktreeFate } : {}),
           releasedAt: new Date().toISOString()
         };
         leases[leaseId] = released;
@@ -353,7 +454,7 @@ export function createWorkspaceManager(options: WorkspaceManagerOptions = {}): W
         if (!lease) {
           throw new OrchestrationNotFoundError(`Workspace lease not found: ${leaseId}`);
         }
-        const statusOutput = runGit(lease.cwd, ['status', '--porcelain']);
+        const statusOutput = runGit(lease.cwd, ['status', '--porcelain', '-uall']);
         const numstatOutput = runGit(lease.cwd, ['diff', '--numstat', 'HEAD']);
         return parseDiffSummary(lease, statusOutput, numstatOutput);
       });

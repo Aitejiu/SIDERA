@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { createFakeRuntime } from '@sidera/agent';
+import { createAgentWorkspace, createFakeRuntime } from '@sidera/agent';
 import {
   OrchestrationValidationError,
   createFakeActorHost,
@@ -111,6 +111,7 @@ describe('L3-A fs orchestration store adapter', () => {
         mentions: [],
         isHumanOrigin: false,
         wakeSeatIds: [],
+        skippedHeldSeatIds: [],
         createdAt: now
       }
     ]);
@@ -267,7 +268,7 @@ describe('L3-A single-file L2 actor host adapter', () => {
     expect(opened.options.permissions?.disallowedTools).toEqual(
       expect.arrayContaining(['bash', 'write_file'])
     );
-    expect(opened.options.permissions?.writablePaths).toEqual([cwd]);
+    expect(opened.options.permissions?.writablePaths ?? []).toEqual([]);
     expect(streamed.some((event) => event.kind === 'text_delta')).toBe(true);
     expect(streamed.some((event) => event.kind === 'turn_ended')).toBe(true);
 
@@ -308,6 +309,210 @@ describe('L3-A single-file L2 actor host adapter', () => {
 
     await host.disposeSession('seat-a-session');
     expect(host.getSession('seat-a-session')).toBeUndefined();
+    await host.dispose();
+  });
+
+  it('narrows L2 profile permissions monotonically and remounts when overrides are cleared', async () => {
+    const dataDir = makeTempDir('sdr-l3-l2-actor-narrow-');
+    const cwd = makeTempDir('sdr-l3-l2-actor-narrow-cwd-');
+    const fakeRuntime = createFakeRuntime({
+      turns: [
+        { matchText: 'reviewer turn', replyText: 'reviewer reply' },
+        { matchText: 'writer turn', replyText: 'writer reply' },
+        { matchText: 'override turn', replyText: 'override reply' },
+        { matchText: 'cleared turn', replyText: 'cleared reply' }
+      ]
+    });
+    const host = createL2ActorHost({ dataDir, runtime: fakeRuntime, handoff: false });
+    host.workspace.profiles.upsertProfile({
+      id: 'writer-profile',
+      name: 'Writer',
+      description: 'Full access with restricted writable path',
+      skillSlugs: [],
+      mcpServerNames: [],
+      preferredRuntimeId: 'claude',
+      permissions: { mode: 'full-access', writablePaths: ['/allowed'] }
+    });
+
+    const reviewer = await host.runTurn(
+      makeRequest({
+        seatId: 'reviewer',
+        sessionKey: 'reviewer-session',
+        cwd,
+        runtimeId: 'claude',
+        profileId: 'reviewer',
+        prompt: 'reviewer turn',
+        effectivePermissions: { mode: 'full-access', writablePaths: ['/etc'] }
+      })
+    );
+    expect(reviewer.outcome).toBe('completed');
+    const reviewerOpen = fakeRuntime.getLastOpenedSession('claude')!;
+    expect(reviewerOpen.options.permissions?.mode).toBe('read-only');
+    expect(reviewerOpen.options.permissions?.writablePaths ?? []).toEqual([]);
+
+    const writer = await host.runTurn(
+      makeRequest({
+        seatId: 'writer',
+        sessionKey: 'writer-session',
+        cwd,
+        runtimeId: 'claude',
+        profileId: 'writer-profile',
+        prompt: 'writer turn',
+        effectivePermissions: {
+          mode: 'full-access',
+          disallowedTools: ['bash'],
+          writablePaths: ['/allowed/sub', '/outside']
+        }
+      })
+    );
+    expect(writer.outcome).toBe('completed');
+    const writerOpen = fakeRuntime.getLastOpenedSession('claude')!;
+    expect(writerOpen.options.permissions?.mode).toBe('full-access');
+    expect(writerOpen.options.permissions?.disallowedTools).toContain('bash');
+    expect(writerOpen.options.permissions?.writablePaths).toEqual(['/allowed/sub']);
+
+    const mcpServer = {
+      name: 'sidera_orchestration',
+      transport: 'http' as const,
+      url: 'http://127.0.0.1:4568/mcp'
+    };
+    const overrideTurn = await host.runTurn(
+      makeRequest({
+        seatId: 'override',
+        sessionKey: 'override-session',
+        cwd,
+        runtimeId: 'claude',
+        prompt: 'override turn',
+        appendSystemPrompt: 'Temporary seat briefing',
+        mcpServers: [mcpServer],
+        effectivePermissions: { mode: 'read-only' }
+      })
+    );
+    expect(overrideTurn.outcome).toBe('completed');
+    const overrideOpen = fakeRuntime.getLastOpenedSession('claude')!;
+    expect(overrideOpen.options.instructions?.appendSystemPrompt).toContain(
+      'Temporary seat briefing'
+    );
+    expect(overrideOpen.options.mcp?.servers).toContainEqual(mcpServer);
+    expect(overrideOpen.options.permissions?.mode).toBe('read-only');
+
+    const openedCountBeforeClear = fakeRuntime.getOpenedSessions().length;
+    const clearedTurn = await host.runTurn(
+      makeRequest({
+        seatId: 'override',
+        sessionKey: 'override-session',
+        cwd,
+        runtimeId: 'claude',
+        prompt: 'cleared turn'
+      })
+    );
+    expect(clearedTurn.outcome).toBe('completed');
+    expect(fakeRuntime.getOpenedSessions().length).toBe(openedCountBeforeClear + 1);
+    const clearedOpen = fakeRuntime.getLastOpenedSession('claude')!;
+    expect(clearedOpen.options.instructions?.appendSystemPrompt ?? '').not.toContain(
+      'Temporary seat briefing'
+    );
+    expect(clearedOpen.options.mcp?.servers ?? []).not.toContainEqual(mcpServer);
+    expect(clearedOpen.options.permissions?.mode).not.toBe('read-only');
+
+    await host.dispose();
+  });
+
+  it('switches L2 session when a reused sessionKey moves to a different cwd (worktree transition)', async () => {
+    const dataDir = makeTempDir('sdr-l3-l2-actor-cwd-');
+    const cwdA = makeTempDir('sdr-l3-l2-actor-cwd-a-');
+    const cwdB = makeTempDir('sdr-l3-l2-actor-cwd-b-');
+    const fakeRuntime = createFakeRuntime({
+      turns: [
+        { matchText: 'cwd one', replyText: 'reply cwd one' },
+        { matchText: 'cwd two', replyText: 'reply cwd two' }
+      ]
+    });
+    const host = createL2ActorHost({ dataDir, runtime: fakeRuntime, handoff: false });
+    const first = await host.runTurn(
+      makeRequest({
+        seatId: 'seat-cwd',
+        sessionKey: 'seat-cwd-session',
+        cwd: cwdA,
+        runtimeId: 'claude',
+        prompt: 'cwd one'
+      })
+    );
+    const second = await host.runTurn(
+      makeRequest({
+        seatId: 'seat-cwd',
+        sessionKey: 'seat-cwd-session',
+        cwd: cwdB,
+        runtimeId: 'claude',
+        prompt: 'cwd two'
+      })
+    );
+    expect(first.outcome).toBe('completed');
+    expect(second.outcome).toBe('completed');
+    expect(second.sessionId).not.toBe(first.sessionId);
+    const opened = fakeRuntime.getOpenedSessions().filter((entry) => entry.runtimeId === 'claude');
+    expect(opened).toHaveLength(2);
+    expect(opened[0]?.options.cwd).toBe(path.resolve(cwdA));
+    expect(opened[1]?.options.cwd).toBe(path.resolve(cwdB));
+    expect(fakeRuntime.getPrompts(opened[1]!.sessionId)).toEqual(['cwd two']);
+    await host.dispose();
+  });
+
+  it('fails closed with OrchestrationValidationError when the mount plugin cannot fire', async () => {
+    const cwd = makeTempDir('sdr-l3-l2-actor-fail-cwd-');
+    const externalDataDir = makeTempDir('sdr-l3-l2-actor-ext-');
+    const externalRuntime = createFakeRuntime({
+      turns: [{ matchText: 'should not run', replyText: 'never' }]
+    });
+    const externalWorkspace = createAgentWorkspace({
+      dataDir: externalDataDir,
+      runtime: externalRuntime,
+      handoff: false
+    });
+    const externalHost = createL2ActorHost({ workspace: externalWorkspace });
+    await expect(
+      externalHost.runTurn(
+        makeRequest({
+          seatId: 'seat-ext',
+          sessionKey: 'seat-ext-session',
+          cwd,
+          runtimeId: 'claude',
+          prompt: 'should not run',
+          appendSystemPrompt: 'L3 briefing'
+        })
+      )
+    ).rejects.toThrow(OrchestrationValidationError);
+    await externalHost.dispose();
+    await externalWorkspace.dispose();
+
+    const hostDataDir = makeTempDir('sdr-l3-l2-actor-profile-');
+    const profileRuntime = createFakeRuntime({
+      turns: [{ matchText: 'should not run either', replyText: 'never' }]
+    });
+    const host = createL2ActorHost({ dataDir: hostDataDir, runtime: profileRuntime, handoff: false });
+    host.workspace.profiles.upsertProfile({
+      id: 'no-mount-profile',
+      name: 'No Mount',
+      description: 'Excludes the L3 mount plugin',
+      skillSlugs: [],
+      mcpServerNames: [],
+      preferredRuntimeId: 'claude',
+      pluginIds: ['compaction']
+    });
+    await expect(
+      host.runTurn(
+        makeRequest({
+          seatId: 'seat-profile',
+          sessionKey: 'seat-profile-session',
+          cwd,
+          runtimeId: 'claude',
+          profileId: 'no-mount-profile',
+          prompt: 'should not run either',
+          appendSystemPrompt: 'L3 briefing'
+        })
+      )
+    ).rejects.toThrow(OrchestrationValidationError);
+    expect(profileRuntime.getOpenedSessions()).toHaveLength(0);
     await host.dispose();
   });
 });

@@ -326,4 +326,33 @@ describe('L3-A messaging bus primitive', () => {
       })
     ).rejects.toThrow(OrchestrationValidationError);
   });
+
+  it('skips onHold seats from channel wakes and records skippedHeldSeatIds in result and event', async () => {
+    const events: Array<{
+      readonly kind: string;
+      readonly payload: Readonly<Record<string, unknown>>;
+    }> = [];
+    const bus = createMessagingBus({
+      isSeatOnHold: (seatId) => seatId === 'b',
+      emitEvent: (kind, payload) => {
+        events.push({ kind, payload });
+      }
+    });
+    await bus.createChannel({
+      channelId: 'hold-channel',
+      name: 'Hold Channel',
+      participantSeatIds: ['a', 'b', 'c'],
+      speakerPolicy: { kind: 'mention_only' }
+    });
+    const message = await bus.postChannel({
+      channelId: 'hold-channel',
+      fromSeatId: 'a',
+      body: 'hello @b @c',
+      mentions: ['b', 'c']
+    });
+    expect(message.wakeSeatIds).toEqual(['c']);
+    expect(message.skippedHeldSeatIds).toEqual(['b']);
+    const posted = events.find((event) => event.kind === 'channel_message_posted');
+    expect(posted?.payload.skippedHeldSeatIds).toEqual(['b']);
+  });
 });

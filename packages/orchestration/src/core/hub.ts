@@ -16,7 +16,8 @@ import {
   type OrchestrationHubOptions,
   type OrchestrationRun,
   type OrchestrationRunState,
-  type OrchestrationStorePort
+  type OrchestrationStorePort,
+  type TaskStatus
 } from '../contracts/index.js';
 import {
   createGateAndWakeManager,
@@ -161,6 +162,7 @@ class OrchestrationRunImpl implements OrchestrationRun {
           }
         }
       },
+      isSeatOnHold: (seatId) => this.stateValue.seats[seatId]?.onHold === true,
       emitEvent
     });
 
@@ -256,18 +258,28 @@ class OrchestrationRunImpl implements OrchestrationRun {
     }
   }
 
-  private async unblockTaskForGate(gate: DecisionGate, wake: boolean): Promise<void> {
+  private async unblockTaskForGate(gate: DecisionGate, resolved: boolean): Promise<void> {
     let task = gate.taskId ? this.stateValue.tasks[gate.taskId] : undefined;
+    let activeDispatch = task?.activeDispatchId
+      ? this.stateValue.dispatches[task.activeDispatchId]
+      : undefined;
     if (gate.taskId && task) {
       if (task.status === 'completed' || task.status === 'cancelled') {
         task = undefined;
+        activeDispatch = undefined;
       } else {
+        const hasActiveDispatch = activeDispatch?.status === 'active';
         const depsDone = task.deps.every(
           (dep) => this.stateValue.tasks[dep]?.status === 'completed'
         );
+        const nextStatus: TaskStatus = hasActiveDispatch
+          ? 'in_progress'
+          : depsDone
+            ? 'ready'
+            : 'pending';
         try {
           await this.tasks.updateTask(gate.taskId, {
-            status: depsDone ? 'ready' : 'pending',
+            status: nextStatus,
             blockedByGateId: null
           });
           task = this.stateValue.tasks[gate.taskId] ?? task;
@@ -276,8 +288,9 @@ class OrchestrationRunImpl implements OrchestrationRun {
         }
       }
     }
-    if (wake) {
-      const targetSeatId = gate.requestedBySeatId ?? task?.assigneeSeatId;
+    if (resolved) {
+      const targetSeatId =
+        gate.requestedBySeatId ?? activeDispatch?.seatId ?? task?.assigneeSeatId;
       if (targetSeatId) {
         await this.gates.enqueueWake({
           seatId: targetSeatId,

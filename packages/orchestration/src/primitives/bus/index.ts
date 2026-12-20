@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import {
+  MAX_MAIL_BODY_BYTES,
   OrchestrationConflictError,
   OrchestrationNotFoundError,
   OrchestrationValidationError,
@@ -35,6 +36,7 @@ export interface MessagingBusOptions {
   readonly persistence?: BusPersistence;
   readonly store?: OrchestrationStorePort;
   readonly runId?: string;
+  readonly isSeatOnHold?: (seatId: string) => boolean | Promise<boolean>;
   readonly emitEvent?: (
     kind: string,
     payload: Readonly<Record<string, unknown>>
@@ -79,7 +81,8 @@ function cloneChannelMessage(message: ChannelMessage): ChannelMessage {
   return {
     ...message,
     mentions: [...message.mentions],
-    wakeSeatIds: [...message.wakeSeatIds]
+    wakeSeatIds: [...message.wakeSeatIds],
+    skippedHeldSeatIds: [...(message.skippedHeldSeatIds ?? [])]
   };
 }
 
@@ -306,6 +309,11 @@ export function createMessagingBus(options: MessagingBusOptions = {}): Messaging
         if (typeof input.body !== 'string') {
           throw new OrchestrationValidationError('body must be a string');
         }
+        if (Buffer.byteLength(input.body, 'utf8') > MAX_MAIL_BODY_BYTES) {
+          throw new OrchestrationValidationError(
+            `Mail body exceeds maximum size of ${MAX_MAIL_BODY_BYTES} bytes`
+          );
+        }
         const snapshot = await loadSnapshot();
 
         if (input.act !== 'note' && input.sendKey !== undefined) {
@@ -509,6 +517,11 @@ export function createMessagingBus(options: MessagingBusOptions = {}): Messaging
         if (typeof input.body !== 'string') {
           throw new OrchestrationValidationError('body must be a string');
         }
+        if (Buffer.byteLength(input.body, 'utf8') > MAX_MAIL_BODY_BYTES) {
+          throw new OrchestrationValidationError(
+            `Channel message body exceeds maximum size of ${MAX_MAIL_BODY_BYTES} bytes`
+          );
+        }
         const snapshot = await loadSnapshot();
         const channel = snapshot.channels[input.channelId];
         if (!channel) {
@@ -550,6 +563,13 @@ export function createMessagingBus(options: MessagingBusOptions = {}): Messaging
             if (candidate !== undefined) wakeSeatIds = [candidate];
           }
         }
+        const skippedHeldSeatIds: string[] = [];
+        const deliverableWakeSeatIds: string[] = [];
+        for (const seatId of wakeSeatIds) {
+          const held = options.isSeatOnHold ? await options.isSeatOnHold(seatId) : false;
+          if (held) skippedHeldSeatIds.push(seatId);
+          else deliverableWakeSeatIds.push(seatId);
+        }
         const message: ChannelMessage = {
           channelId: input.channelId,
           sequence: existing.length + 1,
@@ -558,12 +578,13 @@ export function createMessagingBus(options: MessagingBusOptions = {}): Messaging
           body: input.body,
           mentions,
           isHumanOrigin,
-          wakeSeatIds,
+          wakeSeatIds: deliverableWakeSeatIds,
+          skippedHeldSeatIds,
           createdAt: new Date().toISOString()
         };
         snapshot.channelMessages[input.channelId] = [...existing, message];
         await saveSnapshot(snapshot);
-        await emit('channel_message_posted', { message });
+        await emit('channel_message_posted', { message, skippedHeldSeatIds });
         return cloneChannelMessage(message);
       });
     },

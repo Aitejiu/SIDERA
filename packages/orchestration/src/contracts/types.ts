@@ -146,6 +146,7 @@ export interface ChannelMessage {
   readonly mentions: readonly string[];
   readonly isHumanOrigin: boolean;
   readonly wakeSeatIds: readonly string[];
+  readonly skippedHeldSeatIds: readonly string[];
   readonly createdAt: string;
 }
 
@@ -299,6 +300,7 @@ export interface WorkspaceLease {
   readonly branchName?: string;
   readonly worktreeDir?: string;
   readonly status: 'active' | 'released';
+  readonly worktreeFate?: 'removed' | 'kept' | 'kept_dirty';
   readonly createdAt: string;
   readonly releasedAt?: string;
 }

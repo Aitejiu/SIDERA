@@ -16,7 +16,9 @@ export {
   type TaskBoardSnapshot
 } from './tasks/index.js';
 export {
+  buildCleanGitEnv,
   createWorkspaceManager,
+  SAFE_GIT_CONFIG_ARGS,
   type WorkspaceManagerOptions,
   type WorkspaceManagerPersistence
 } from './worktrees/index.js';

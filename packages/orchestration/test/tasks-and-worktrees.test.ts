@@ -240,6 +240,61 @@ describe('L3-A task board primitive', () => {
     });
     expect((await board.listBlackboard()).map((entry) => entry.key)).toEqual(['plan']);
   });
+
+  it('enforces active-dispatch fencing on claim/reopen/report and treats cancelled tasks as terminal convergence', async () => {
+    const board = createTaskBoard();
+    await board.createTask({
+      taskId: 'fenced-task',
+      title: 'Fenced',
+      spec: 'Active dispatch fencing',
+      assigneeSeatId: 'coder'
+    });
+    const d1 = await board.claimTask({ taskId: 'fenced-task', seatId: 'coder' });
+    await expect(board.claimTask({ taskId: 'fenced-task', seatId: 'coder-2' })).rejects.toThrow(
+      OrchestrationConflictError
+    );
+    await board.updateTask('fenced-task', {
+      status: 'blocked',
+      blockedByGateId: 'gate-block'
+    });
+    const reopened = await board.reopenTask('fenced-task');
+    expect(reopened.status).toBe('ready');
+    expect(reopened.blockedByGateId).toBeUndefined();
+    expect(reopened.activeDispatchId).toBeUndefined();
+    const fenced = await board.getDispatch(d1.dispatchId);
+    expect(fenced).toMatchObject({
+      status: 'fenced',
+      liveness: 'fenced_unverified',
+      fenceReason: 'task_reopened'
+    });
+    const revisionAfterReopen = (await board.getTask('fenced-task'))!.revision;
+    await expect(
+      board.reportDispatch({
+        dispatchId: d1.dispatchId,
+        leaseEpoch: d1.leaseEpoch,
+        outcome: 'completed',
+        summary: 'late stale worker'
+      })
+    ).rejects.toThrow(OrchestrationLeaseFencedError);
+    expect((await board.getTask('fenced-task'))?.revision).toBe(revisionAfterReopen);
+    const d2 = await board.claimTask({ taskId: 'fenced-task', seatId: 'coder-2' });
+    expect(d2.leaseEpoch).toBe(2);
+    await board.reportDispatch({
+      dispatchId: d2.dispatchId,
+      leaseEpoch: d2.leaseEpoch,
+      outcome: 'completed',
+      summary: 'finished'
+    });
+    expect((await board.getTask('fenced-task'))?.status).toBe('completed');
+
+    const cancelledBoard = createTaskBoard();
+    await cancelledBoard.createTask({ taskId: 'a', title: 'A', spec: 'A' });
+    await cancelledBoard.createTask({ taskId: 'b', title: 'B', spec: 'B', deps: ['a'] });
+    await cancelledBoard.updateTask('a', { status: 'cancelled' });
+    expect(await cancelledBoard.evaluateConvergence()).toBe('blocked');
+    await cancelledBoard.updateTask('b', { status: 'cancelled' });
+    expect(await cancelledBoard.evaluateConvergence()).toBe('all_done');
+  });
 });
 
 describe('L3-A workspace leases and Git worktrees primitive', () => {
@@ -365,5 +420,102 @@ describe('L3-A workspace leases and Git worktrees primitive', () => {
     expect(fs.existsSync(detached.cwd)).toBe(true);
     await manager.releaseWorkspace(detached.leaseId, { force: true });
     await expect(manager.inspectWorkspaceDiff('missing-lease')).rejects.toThrow();
+  });
+
+  it('preserves dirty worktrees by default, reports worktreeFate, counts untracked lines, and refuses symlink/root/cwd collisions', async () => {
+    const repoDir = makeTempDir('sdr-l3-wt-fate-repo-');
+    const worktreesRoot = makeTempDir('sdr-l3-wt-fate-root-');
+    const manager = createWorkspaceManager({ worktreesRoot });
+    git(repoDir, ['init']);
+    fs.writeFileSync(path.join(repoDir, 'base.txt'), 'base\n');
+    git(repoDir, ['add', 'base.txt']);
+    git(repoDir, ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-m', 'init']);
+
+    const symlinkBase = path.join(worktreesRoot, 'repo-link');
+    fs.symlinkSync(repoDir, symlinkBase);
+    await expect(
+      manager.acquireWorkspace({
+        baseDir: symlinkBase,
+        ownerId: 'coder',
+        isolation: 'shared',
+        access: 'read-only'
+      })
+    ).rejects.toThrow(OrchestrationValidationError);
+    await expect(
+      manager.acquireWorkspace({
+        baseDir: '/',
+        ownerId: 'coder',
+        isolation: 'shared',
+        access: 'read-only'
+      })
+    ).rejects.toThrow(OrchestrationValidationError);
+
+    const dirtyLease = await manager.acquireWorkspace({
+      baseDir: repoDir,
+      ownerId: 'coder',
+      isolation: 'worktree',
+      access: 'full-access'
+    });
+    await expect(
+      manager.acquireWorkspace({
+        baseDir: dirtyLease.cwd,
+        ownerId: 'intruder',
+        isolation: 'shared',
+        access: 'full-access'
+      })
+    ).rejects.toThrow(OrchestrationConflictError);
+
+    fs.writeFileSync(path.join(dirtyLease.cwd, 'new-file.txt'), 'one\ntwo\nthree\n');
+    const untrackedDiff = await manager.inspectWorkspaceDiff(dirtyLease.leaseId);
+    expect(untrackedDiff.changedFiles).toEqual([
+      {
+        path: 'new-file.txt',
+        status: 'untracked',
+        additions: 3,
+        deletions: 0
+      }
+    ]);
+    expect(untrackedDiff.totalAdditions).toBe(3);
+    expect(untrackedDiff.clean).toBe(false);
+
+    const dirtyReleased = await manager.releaseWorkspace(dirtyLease.leaseId);
+    expect(dirtyReleased.status).toBe('released');
+    expect(dirtyReleased.worktreeFate).toBe('kept_dirty');
+    expect(fs.existsSync(dirtyLease.cwd)).toBe(true);
+
+    const cleanLease = await manager.acquireWorkspace({
+      baseDir: repoDir,
+      ownerId: 'coder-clean',
+      isolation: 'worktree',
+      access: 'read-only'
+    });
+    const cleanReleased = await manager.releaseWorkspace(cleanLease.leaseId);
+    expect(cleanReleased.worktreeFate).toBe('removed');
+    expect(fs.existsSync(cleanLease.cwd)).toBe(false);
+
+    const keptLease = await manager.acquireWorkspace({
+      baseDir: repoDir,
+      ownerId: 'coder-kept',
+      isolation: 'worktree',
+      access: 'read-only'
+    });
+    const keptReleased = await manager.releaseWorkspace(keptLease.leaseId, {
+      removeWorktree: false
+    });
+    expect(keptReleased.worktreeFate).toBe('kept');
+    expect(fs.existsSync(keptLease.cwd)).toBe(true);
+
+    const forcedLease = await manager.acquireWorkspace({
+      baseDir: repoDir,
+      ownerId: 'coder-force',
+      isolation: 'worktree',
+      access: 'full-access'
+    });
+    fs.writeFileSync(path.join(forcedLease.cwd, 'scratch.txt'), 'dirty\n');
+    const forcedReleased = await manager.releaseWorkspace(forcedLease.leaseId, {
+      force: true
+    });
+    expect(forcedReleased.worktreeFate).toBe('removed');
+    expect(fs.existsSync(forcedLease.cwd)).toBe(false);
   });
 });
