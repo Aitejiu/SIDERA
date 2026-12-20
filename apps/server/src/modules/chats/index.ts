@@ -16,6 +16,7 @@ import type { AskUserAnswers, AskUserBroker } from '../../shared/ask-user-broker
 import {
   asRecord,
   badRequest,
+  forbidden,
   notFound,
   optionalRecord
 } from '../../shared/http-errors.js';
@@ -347,6 +348,19 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
       } catch (err) {
         failure = err;
       }
+      const failureRecord =
+        typeof failure === 'object' && failure !== null
+          ? (failure as { readonly code?: unknown })
+          : null;
+      if (failureRecord?.code === 'turn_active') {
+        hub.append({
+          kind: 'turn_failed',
+          sessionId,
+          error: failure instanceof Error ? failure.message : String(failure),
+          timestamp: new Date().toISOString()
+        });
+        return;
+      }
       runningSessions.delete(sessionId);
       try {
         const latest = await workspace.sessionStore.loadSessionState(sessionId);
@@ -483,6 +497,15 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
             ? body.cwd.trim()
             : defaultWorkspaceCwd
         );
+        if (
+          request.accessContext?.authMode !== 'local_loopback' &&
+          !allowedRoots.isAllowedRoot(cwd)
+        ) {
+          throw forbidden(
+            'Remote callers may only open chats inside registered workspace roots',
+            'local_owner_required'
+          );
+        }
         const session = await workspace.createSession({
           cwd,
           ...(profileId !== undefined ? { profileId } : {}),
@@ -590,6 +613,13 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
         }
         const attachments = parseAttachments(body.attachments);
         const images = parseImages(body.images);
+
+        if (!runningSessions.has(id) && deliveryMode === 'steer') {
+          const outcome = await session.steer(body.text, {
+            ...(images !== undefined ? { images } : {})
+          });
+          return reply.code(200).send({ mode: 'steered', outcome });
+        }
 
         const now = new Date().toISOString();
         const entry = ensureIndexEntry(session.state);

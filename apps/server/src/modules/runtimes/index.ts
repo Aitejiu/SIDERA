@@ -106,12 +106,38 @@ export function createRuntimesModule(options: RuntimesModuleOptions): RuntimesMo
     }
   };
 
+  const safeShimNames = (descriptor: RuntimeDescriptor): readonly string[] => {
+    const names = new Set<string>();
+    const addName = (raw: unknown): void => {
+      if (typeof raw !== 'string') return;
+      const trimmed = raw.trim();
+      if (
+        trimmed.length === 0 ||
+        trimmed === '.' ||
+        trimmed === '..' ||
+        trimmed.includes('/') ||
+        trimmed.includes('\\') ||
+        trimmed.includes('\0')
+      ) {
+        return;
+      }
+      names.add(trimmed);
+    };
+    addName(descriptor.id);
+    for (const name of descriptor.binaryNames ?? []) addName(name);
+    return [...names];
+  };
+
   const applyOverride = (descriptor: RuntimeDescriptor, binaryPath: string | null): void => {
     ensureShimsDir();
-    const shimPath = path.join(shimsDir, descriptor.id);
-    removePathIfExists(shimPath);
+    const shimNames = safeShimNames(descriptor);
+    for (const name of shimNames) {
+      removePathIfExists(path.join(shimsDir, name));
+    }
     if (binaryPath !== null) {
-      fs.symlinkSync(binaryPath, shimPath);
+      for (const name of shimNames) {
+        fs.symlinkSync(binaryPath, path.join(shimsDir, name));
+      }
     }
     if (descriptor.binaryOverrideEnv) {
       if (binaryPath !== null) {
@@ -137,9 +163,11 @@ export function createRuntimesModule(options: RuntimesModuleOptions): RuntimesMo
 
   // Apply persisted binary path overrides on boot.
   prependShimsToPath();
+  const activeShimNames = new Set<string>();
   for (const [runtimeId, binaryPath] of Object.entries(settings.binaryPaths)) {
     const descriptor = runtimeEngine.getDescriptor(runtimeId);
     if (descriptor) {
+      for (const name of safeShimNames(descriptor)) activeShimNames.add(name);
       try {
         applyOverride(descriptor, binaryPath);
       } catch {
@@ -150,7 +178,7 @@ export function createRuntimesModule(options: RuntimesModuleOptions): RuntimesMo
   // Sweep stale shims for overrides that were removed outside the API.
   try {
     for (const entry of fs.readdirSync(shimsDir)) {
-      if (!Object.hasOwn(settings.binaryPaths, entry)) {
+      if (!activeShimNames.has(entry)) {
         removePathIfExists(path.join(shimsDir, entry));
       }
     }

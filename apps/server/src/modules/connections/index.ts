@@ -4,7 +4,7 @@ import type {
   McpServerRecord,
   SecretStorePort
 } from '@sidera/agent';
-import { asRecord, badRequest, optionalRecord } from '../../shared/http-errors.js';
+import { asRecord, badRequest, forbidden, optionalRecord } from '../../shared/http-errors.js';
 
 export interface ConnectionsModuleOptions {
   readonly mcps: McpRegistry;
@@ -82,6 +82,15 @@ export function createConnectionsModule(options: ConnectionsModuleOptions): Conn
 
       app.post('/api/connections/mcps/probe', async (request) => {
         const body = optionalRecord(request.body);
+        if (
+          request.accessContext?.authMode !== 'local_loopback' &&
+          body.server !== undefined
+        ) {
+          throw forbidden(
+            'Inline MCP server definitions require local loopback access',
+            'local_owner_required'
+          );
+        }
         if (body.timeoutMs !== undefined) {
           if (
             typeof body.timeoutMs !== 'number' ||

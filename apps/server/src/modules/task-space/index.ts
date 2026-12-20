@@ -6,6 +6,7 @@ import type { FastifyInstance } from 'fastify';
 import type { AgentProfileRegistry } from '@sidera/agent';
 import {
   buildCleanGitEnv,
+  narrowPermissions,
   type AuthorityPolicy,
   type OrchestrationEvent,
   type OrchestrationHub,
@@ -14,7 +15,9 @@ import {
   type RegisterSeatInput,
   type SeatDefinition,
   type UpdateSeatPatch,
-  type UpdateTaskPatch
+  type UpdateTaskPatch,
+  type WorkspaceChangedFile,
+  type WorkspaceDiffSummary
 } from '@sidera/orchestration';
 import { readJsonFile, writeJsonAtomic0600 } from '../../shared/atomic-json.js';
 import type { AllowedWorkspaceRootsPort } from '../../shared/allowed-roots.js';
@@ -22,10 +25,12 @@ import {
   asRecord,
   badRequest,
   conflict,
+  forbidden,
   notFound,
   optionalRecord
 } from '../../shared/http-errors.js';
 import { openSseStream, type SseStream } from '../../shared/sse.js';
+import { truncateUtf8Bytes } from '../../shared/utf8.js';
 
 export interface TaskSpaceModuleOptions {
   readonly hub: OrchestrationHub;
@@ -118,21 +123,43 @@ function runGit(
 }
 
 function capText(text: string, maxBytes: number): { readonly text: string; readonly truncated: boolean } {
-  const buffer = Buffer.from(text, 'utf8');
-  if (buffer.length <= maxBytes) return { text, truncated: false };
-  return { text: buffer.subarray(0, maxBytes).toString('utf8'), truncated: true };
+  return truncateUtf8Bytes(text, maxBytes);
+}
+
+async function resolveGitCommit(cwd: string, args: readonly string[]): Promise<string | null> {
+  const result = await runGit(cwd, args);
+  if (result.code !== 0) return null;
+  const trimmed = result.stdout.trim();
+  return trimmed.length > 0 ? trimmed : null;
 }
 
 async function buildWorktreePatch(
   cwd: string,
+  projectPath: string,
   maxBytes: number
-): Promise<{ readonly patch: string; readonly truncated: boolean }> {
+): Promise<{
+  readonly patch: string;
+  readonly truncated: boolean;
+  readonly baseCommit: string | null;
+  readonly headCommit: string | null;
+}> {
+  let exists = false;
   try {
-    if (!fs.existsSync(cwd)) return { patch: '', truncated: false };
+    exists = fs.existsSync(cwd);
   } catch {
-    return { patch: '', truncated: false };
+    exists = false;
   }
-  const diffResult = await runGit(cwd, ['diff', '--no-ext-diff', 'HEAD']);
+  const headCommit = exists ? await resolveGitCommit(cwd, ['rev-parse', 'HEAD']) : null;
+  const projectHead = await resolveGitCommit(projectPath, ['rev-parse', 'HEAD']);
+  let mergeBase: string | null = null;
+  if (exists && projectHead !== null) {
+    mergeBase = await resolveGitCommit(cwd, ['merge-base', 'HEAD', projectHead]);
+  }
+  if (!exists) {
+    return { patch: '', truncated: false, baseCommit: mergeBase, headCommit };
+  }
+  const diffBase = mergeBase ?? 'HEAD';
+  const diffResult = await runGit(cwd, ['diff', '--no-ext-diff', diffBase]);
   let combined = diffResult.code === 0 ? diffResult.stdout : '';
   let truncated = false;
   const untrackedResult = await runGit(cwd, ['ls-files', '--others', '--exclude-standard', '-z']);
@@ -165,7 +192,84 @@ async function buildWorktreePatch(
     }
   }
   const capped = capText(combined, maxBytes);
-  return { patch: capped.text, truncated: truncated || capped.truncated };
+  return {
+    patch: capped.text,
+    truncated: truncated || capped.truncated,
+    baseCommit: mergeBase,
+    headCommit
+  };
+}
+
+function mapGitNameStatus(code: string): string {
+  if (code.startsWith('R')) return 'renamed';
+  if (code.startsWith('C')) return 'copied';
+  if (code.startsWith('A')) return 'added';
+  if (code.startsWith('D')) return 'deleted';
+  if (code.startsWith('M')) return 'modified';
+  return 'modified';
+}
+
+async function enrichDiffWithMergeBase(
+  original: WorkspaceDiffSummary,
+  cwd: string,
+  mergeBase: string
+): Promise<WorkspaceDiffSummary> {
+  const numstatResult = await runGit(cwd, ['diff', '--numstat', mergeBase]);
+  if (numstatResult.code !== 0) return original;
+  const nameStatusResult = await runGit(cwd, ['diff', '--name-status', mergeBase]);
+  const statusByPath = new Map<string, string>();
+  if (nameStatusResult.code === 0) {
+    for (const rawLine of nameStatusResult.stdout.split(/\r?\n/)) {
+      if (rawLine.trim().length === 0) continue;
+      const parts = rawLine.split('\t');
+      if (parts.length < 2) continue;
+      const code = parts[0] ?? '';
+      const filePath = parts[parts.length - 1]!.trim();
+      if (filePath.length > 0) statusByPath.set(filePath, mapGitNameStatus(code));
+    }
+  }
+  const statsByPath = new Map<string, { readonly additions: number; readonly deletions: number }>();
+  for (const rawLine of numstatResult.stdout.split(/\r?\n/)) {
+    if (rawLine.trim().length === 0) continue;
+    const parts = rawLine.split('\t');
+    if (parts.length < 3) continue;
+    const additions = parts[0] === '-' ? 0 : Number.parseInt(parts[0]!, 10);
+    const deletions = parts[1] === '-' ? 0 : Number.parseInt(parts[1]!, 10);
+    let filePath = parts.slice(2).join('\t').trim();
+    if (filePath.includes(' => ')) {
+      filePath = filePath.split(' => ').at(-1)?.replace(/[{}]/g, '').trim() ?? filePath;
+    }
+    if (filePath.length > 0) {
+      statsByPath.set(filePath, {
+        additions: Number.isFinite(additions) ? additions : 0,
+        deletions: Number.isFinite(deletions) ? deletions : 0
+      });
+    }
+  }
+  const untrackedByPath = new Map<string, WorkspaceChangedFile>();
+  for (const file of original.changedFiles) {
+    if (file.status === 'untracked') untrackedByPath.set(file.path, file);
+  }
+  const trackedPaths = [...new Set([...statusByPath.keys(), ...statsByPath.keys()])];
+  const paths = [...new Set([...trackedPaths, ...untrackedByPath.keys()])].sort();
+  const changedFiles: WorkspaceChangedFile[] = paths.map((filePath) => {
+    const untracked = untrackedByPath.get(filePath);
+    if (untracked) return untracked;
+    const stats = statsByPath.get(filePath);
+    return {
+      path: filePath,
+      status: statusByPath.get(filePath) ?? 'modified',
+      additions: stats?.additions ?? 0,
+      deletions: stats?.deletions ?? 0
+    };
+  });
+  return {
+    ...original,
+    changedFiles,
+    totalAdditions: changedFiles.reduce((sum, file) => sum + file.additions, 0),
+    totalDeletions: changedFiles.reduce((sum, file) => sum + file.deletions, 0),
+    clean: changedFiles.length === 0
+  };
 }
 
 function requireParam(params: unknown, key: string): string {
@@ -489,6 +593,15 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
         if (!stat.isDirectory()) {
           throw badRequest('projectPath must be a directory', 'invalid_project_path');
         }
+        if (
+          request.accessContext?.authMode !== 'local_loopback' &&
+          !allowedRoots.isAllowedRoot(projectPath)
+        ) {
+          throw forbidden(
+            'Remote callers may only create task spaces inside registered workspace roots',
+            'local_owner_required'
+          );
+        }
         const initialSeatsRaw = body.initialSeats;
         if (initialSeatsRaw !== undefined && !Array.isArray(initialSeatsRaw)) {
           throw badRequest('initialSeats must be an array');
@@ -613,6 +726,14 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
         const space = getSpaceOrThrow(spaceId);
         const run = await ensureRun(space);
         const body = optionalRecord(request.body);
+        const existingSeat = await run.seats.getSeat(seatId);
+        if (!existingSeat) throw notFound(`Seat not found: ${seatId}`, 'seat_not_found');
+        const seatProfile = existingSeat.profileId
+          ? profiles.getProfile(existingSeat.profileId)
+          : null;
+        const forceReadOnly =
+          existingSeat.profileId === 'reviewer' ||
+          seatProfile?.permissions?.mode === 'read-only';
         const patch: Record<string, unknown> = {};
         if (body.name !== undefined) {
           if (typeof body.name !== 'string' || body.name.trim().length === 0) {
@@ -652,7 +773,15 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
           if (typeof body.permissions !== 'object' || body.permissions === null || Array.isArray(body.permissions)) {
             throw badRequest('permissions must be an object');
           }
-          patch.permissions = body.permissions;
+          const requested = body.permissions as PermissionPolicy;
+          const profileCeiling: PermissionPolicy = forceReadOnly
+            ? { mode: 'read-only' }
+            : (seatProfile?.permissions ?? {});
+          let narrowed = narrowPermissions(profileCeiling, requested);
+          if (forceReadOnly) {
+            narrowed = narrowPermissions(narrowed, { mode: 'read-only' });
+          }
+          patch.permissions = narrowed;
         }
         if (body.authority !== undefined) {
           if (typeof body.authority !== 'object' || body.authority === null || Array.isArray(body.authority)) {
@@ -883,14 +1012,24 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
           throw conflict('Task has no worktree lease to inspect', 'no_worktree_lease');
         }
         const lease = await run.worktrees.getWorkspaceLease(leaseId);
-        const diffStat = await run.worktrees.inspectWorkspaceDiff(leaseId);
+        let diffStat = await run.worktrees.inspectWorkspaceDiff(leaseId);
         const patchResult = lease?.cwd
-          ? await buildWorktreePatch(lease.cwd, MAX_PATCH_BYTES)
-          : { patch: '', truncated: false };
+          ? await buildWorktreePatch(lease.cwd, space.projectPath, MAX_PATCH_BYTES)
+          : { patch: '', truncated: false, baseCommit: null, headCommit: null };
+        if (
+          lease?.cwd &&
+          patchResult.baseCommit !== null &&
+          patchResult.headCommit !== null &&
+          patchResult.baseCommit !== patchResult.headCommit
+        ) {
+          diffStat = await enrichDiffWithMergeBase(diffStat, lease.cwd, patchResult.baseCommit);
+        }
         return {
           diffStat,
           patch: patchResult.patch,
           patchTruncated: patchResult.truncated,
+          baseCommit: patchResult.baseCommit,
+          headCommit: patchResult.headCommit,
           leaseId,
           cwd: lease?.cwd ?? null
         };
@@ -951,12 +1090,14 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
           typeof body.resolution === 'string' && body.resolution.trim().length > 0
             ? body.resolution.trim()
             : body.status;
+        const chosenOption =
+          typeof body.chosenOption === 'string' && body.chosenOption.trim().length > 0
+            ? body.chosenOption.trim()
+            : body.status;
         const gate = await run.gates.resolveGate({
           gateId,
           resolution,
-          ...(typeof body.chosenOption === 'string' && body.chosenOption.trim().length > 0
-            ? { chosenOption: body.chosenOption.trim() }
-            : {}),
+          chosenOption,
           resolvedBy:
             typeof body.resolvedBy === 'string' && body.resolvedBy.trim().length > 0
               ? body.resolvedBy.trim()

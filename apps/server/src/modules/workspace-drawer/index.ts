@@ -11,6 +11,7 @@ import {
   notFound,
   optionalRecord
 } from '../../shared/http-errors.js';
+import { trimIncompleteUtf8Tail, truncateUtf8Bytes } from '../../shared/utf8.js';
 
 export interface WorkspaceDrawerModuleOptions {
   readonly allowedRoots: AllowedWorkspaceRootsPort;
@@ -100,9 +101,7 @@ function isInside(child: string, parent: string): boolean {
 }
 
 function capText(text: string, maxBytes: number): { readonly text: string; readonly truncated: boolean } {
-  const buffer = Buffer.from(text, 'utf8');
-  if (buffer.length <= maxBytes) return { text, truncated: false };
-  return { text: buffer.subarray(0, maxBytes).toString('utf8'), truncated: true };
+  return truncateUtf8Bytes(text, maxBytes);
 }
 
 function readPrefix(
@@ -110,6 +109,7 @@ function readPrefix(
   maxBytes: number
 ): { readonly buffer: Buffer; readonly truncated: boolean } {
   const stat = fs.statSync(filePath);
+  const truncated = stat.size > maxBytes;
   const length = Math.min(stat.size, maxBytes);
   const buffer = Buffer.alloc(length);
   const fd = fs.openSync(filePath, 'r');
@@ -120,7 +120,11 @@ function readPrefix(
       if (read <= 0) break;
       offset += read;
     }
-    return { buffer: offset === length ? buffer : buffer.subarray(0, offset), truncated: stat.size > maxBytes };
+    const raw = offset === length ? buffer : buffer.subarray(0, offset);
+    return {
+      buffer: truncated ? trimIncompleteUtf8Tail(raw) : raw,
+      truncated
+    };
   } finally {
     fs.closeSync(fd);
   }

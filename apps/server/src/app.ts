@@ -48,6 +48,13 @@ function isHostMutatingAdminRoute(method: string, pathname: string): boolean {
   ) {
     return true;
   }
+  if (upperMethod === 'POST' && /^\/api\/connections\/mcps\/?$/.test(pathname)) return true;
+  if (
+    (upperMethod === 'PUT' || upperMethod === 'DELETE') &&
+    /^\/api\/connections\/mcps\/[^/]+\/?$/.test(pathname)
+  ) {
+    return true;
+  }
   if (upperMethod === 'POST' && /^\/api\/skills-host\/import\/?$/.test(pathname)) return true;
   return false;
 }
