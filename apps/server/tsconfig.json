@@ -1,0 +1,22 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "composite": true,
+    "rootDir": "./src",
+    "outDir": "./dist",
+    "declaration": true,
+    "declarationMap": true,
+    "sourceMap": true,
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "target": "ES2022",
+    "lib": ["ES2022"],
+    "strict": true
+  },
+  "references": [
+    { "path": "../../packages/runtime" },
+    { "path": "../../packages/agent" },
+    { "path": "../../packages/orchestration" }
+  ],
+  "include": ["src/**/*.ts"]
+}

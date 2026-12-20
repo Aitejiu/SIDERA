@@ -3,6 +3,7 @@
   "references": [
     { "path": "./packages/runtime" },
     { "path": "./packages/agent" },
-    { "path": "./packages/orchestration" }
+    { "path": "./packages/orchestration" },
+    { "path": "./apps/server" }
   ]
 }
