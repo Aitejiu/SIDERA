@@ -29,6 +29,7 @@ export interface BuildWakePromptInput {
   readonly inboxMessages: readonly MailMessage[];
   readonly unreadChannelPosts: readonly ChannelMessage[];
   readonly activeDispatch?: DispatchLease;
+  readonly latestDispatch?: DispatchLease;
   readonly activeTask?: TaskRecord;
   readonly resolvedGates?: readonly DecisionGate[];
   readonly cwd?: string;
@@ -128,7 +129,7 @@ export function buildWakePrompt(input: BuildWakePromptInput): WakePromptResult {
     }
   }
 
-  if (input.activeTask || input.activeDispatch) {
+  if (input.activeTask || input.activeDispatch || input.latestDispatch) {
     lines.push('', '## Active task');
     if (input.activeTask) {
       lines.push(
@@ -137,14 +138,34 @@ export function buildWakePrompt(input: BuildWakePromptInput): WakePromptResult {
       lines.push(`title: ${sanitizeAgentText(input.activeTask.title)}`);
       lines.push(`spec: ${sanitizeAgentText(input.activeTask.spec)}`);
     }
-    if (input.activeDispatch) {
+    const displayDispatch = input.activeDispatch ?? input.latestDispatch;
+    if (displayDispatch) {
       lines.push(
-        `dispatchId=${sanitizeAgentText(input.activeDispatch.dispatchId)} leaseEpoch=${input.activeDispatch.leaseEpoch} status=${input.activeDispatch.status}`
+        `dispatchId=${sanitizeAgentText(displayDispatch.dispatchId)} leaseEpoch=${displayDispatch.leaseEpoch} status=${displayDispatch.status}`
+      );
+    }
+    if (
+      input.latestDispatch &&
+      input.activeDispatch &&
+      input.latestDispatch.dispatchId !== input.activeDispatch.dispatchId
+    ) {
+      lines.push(
+        `latestDispatchId=${sanitizeAgentText(input.latestDispatch.dispatchId)} leaseEpoch=${input.latestDispatch.leaseEpoch} status=${input.latestDispatch.status}`
+      );
+    }
+    const summaryDispatch = input.latestDispatch ?? input.activeDispatch;
+    if (summaryDispatch?.summary !== undefined) {
+      lines.push(`summary: ${sanitizeAgentText(summaryDispatch.summary)}`);
+    }
+    if (summaryDispatch?.artifacts !== undefined && summaryDispatch.artifacts.length > 0) {
+      lines.push(
+        `artifacts: ${summaryDispatch.artifacts.map((artifact) => sanitizeAgentText(artifact)).join(', ')}`
       );
     }
     const activeCwd =
       input.cwd ??
-      (input.activeDispatch as { readonly cwd?: string } | undefined)?.cwd;
+      (input.activeDispatch as { readonly cwd?: string } | undefined)?.cwd ??
+      (input.latestDispatch as { readonly cwd?: string } | undefined)?.cwd;
     if (activeCwd !== undefined) {
       lines.push(`cwd: ${sanitizeAgentText(activeCwd)}`);
     }

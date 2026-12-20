@@ -408,30 +408,47 @@ export function createWorkspaceManager(options: WorkspaceManagerOptions = {}): W
         if (!lease) {
           throw new OrchestrationNotFoundError(`Workspace lease not found: ${leaseId}`);
         }
-        if (lease.status === 'released') return cloneLease(lease);
+        const performWorktreeRemoval = (
+          force: boolean
+        ): WorkspaceLease['worktreeFate'] => {
+          const targetDir = lease.worktreeDir ?? lease.cwd;
+          if (force) {
+            runGit(lease.baseDir, ['worktree', 'remove', '--force', targetDir]);
+            return 'removed';
+          }
+          let known = true;
+          let dirty = false;
+          try {
+            const status = runGit(targetDir, ['status', '--porcelain', '-uall']);
+            dirty = status.trim().length > 0;
+          } catch {
+            known = false;
+          }
+          if (!known || dirty) return 'kept_dirty';
+          runGit(lease.baseDir, ['worktree', 'remove', targetDir]);
+          return 'removed';
+        };
+        if (lease.status === 'released') {
+          if (
+            lease.isolation === 'worktree' &&
+            (lease.worktreeFate === 'kept' || lease.worktreeFate === 'kept_dirty') &&
+            releaseOptions?.removeWorktree === true
+          ) {
+            const worktreeFate = performWorktreeRemoval(releaseOptions.force === true);
+            const cleaned: WorkspaceLease = { ...lease, worktreeFate };
+            leases[leaseId] = cleaned;
+            await saveLeases(leases);
+            await emit('workspace_released', { lease: cleaned });
+            return cloneLease(cleaned);
+          }
+          return cloneLease(lease);
+        }
         let worktreeFate: WorkspaceLease['worktreeFate'];
         if (lease.isolation === 'worktree') {
-          const targetDir = lease.worktreeDir ?? lease.cwd;
           if (releaseOptions?.removeWorktree === false) {
             worktreeFate = 'kept';
-          } else if (releaseOptions?.force === true) {
-            runGit(lease.baseDir, ['worktree', 'remove', '--force', targetDir]);
-            worktreeFate = 'removed';
           } else {
-            let known = true;
-            let dirty = false;
-            try {
-              const status = runGit(targetDir, ['status', '--porcelain', '-uall']);
-              dirty = status.trim().length > 0;
-            } catch {
-              known = false;
-            }
-            if (!known || dirty) {
-              worktreeFate = 'kept_dirty';
-            } else {
-              runGit(lease.baseDir, ['worktree', 'remove', targetDir]);
-              worktreeFate = 'removed';
-            }
+            worktreeFate = performWorktreeRemoval(releaseOptions?.force === true);
           }
         }
         const released: WorkspaceLease = {

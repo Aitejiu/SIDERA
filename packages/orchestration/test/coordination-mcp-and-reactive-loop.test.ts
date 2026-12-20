@@ -382,6 +382,28 @@ describe('L3-B coordination MCP server security and authority', () => {
       messageId: directMail.message.messageId
     });
     expect(crossRead.isError).toBe(true);
+
+    await run.tasks.createTask({
+      taskId: 'task-assigned-b',
+      title: 'Assigned to Seat B',
+      spec: 'Only Seat B may claim',
+      assigneeSeatId: 'seatB'
+    });
+    const claimHijack = await mcpToolCallRun(run, 'seatA', 'orch_task_claim', {
+      taskId: 'task-assigned-b'
+    });
+    expect(claimHijack.isError).toBe(true);
+    expect(claimHijack.text).toContain('Authority denied');
+    expect((await run.tasks.getTask('task-assigned-b'))?.status).toBe('ready');
+    expect(await run.tasks.listDispatches('task-assigned-b')).toEqual([]);
+    expect(
+      events.some(
+        (event) =>
+          event.kind === 'authority_denied' &&
+          event.payload?.seatId === 'seatA' &&
+          event.payload?.toolName === 'orch_task_claim'
+      )
+    ).toBe(true);
     expect(tokenB).not.toBe(tokenA);
 
     await hub.dispose();
@@ -395,10 +417,12 @@ describe('L3-B reactive wake topologies', () => {
     let leadCalls = 0;
     let architectCalls = 0;
     let coderCalls = 0;
+    const leadPrompts: string[] = [];
     const actorHost = createFakeActorHost({
       handlers: {
         lead: async (request) => {
           leadCalls += 1;
+          leadPrompts.push(request.prompt);
           if (leadCalls === 1) {
             await mcpToolCallFromRequest(request, 'orch_post_channel', {
               channelId: 'design',
@@ -472,6 +496,9 @@ describe('L3-B reactive wake topologies', () => {
       'coder'
     ]);
     expect(messages.map((message) => message.sequence)).toEqual([1, 2, 3, 4]);
+    expect(leadPrompts).toHaveLength(2);
+    expect(leadPrompts[1]).toContain('Coder agrees');
+    expect(leadPrompts[1]).not.toContain('Coder, please weigh in');
     await hub.dispose();
   });
 
@@ -619,7 +646,8 @@ describe('L3-B worktree review, gates, hop breaker, recovery, and L2 integration
     expect(gate?.status).toBe('resolved');
     const lease = await run.worktrees.getWorkspaceLease(dispatch.worktreeLeaseId!);
     expect(lease?.isolation).toBe('worktree');
-    expect(lease?.status).toBe('active');
+    expect(lease?.status).toBe('released');
+    expect(lease?.worktreeFate).toBe('kept');
     expect(coderCwds).toEqual([lease!.cwd, lease!.cwd]);
     expect(fs.existsSync(path.join(lease!.cwd, 'work.txt'))).toBe(true);
     const diff = await run.worktrees.inspectWorkspaceDiff(lease!.leaseId);
@@ -640,7 +668,180 @@ describe('L3-B worktree review, gates, hop breaker, recovery, and L2 integration
     }
     const reviewerRequest = requests.find((request) => request.seatId === 'reviewer');
     expect(reviewerRequest?.effectivePermissions?.mode).toBe('read-only');
+    expect(reviewerRequest?.cwd).toBe(lease!.cwd);
+    expect(reviewerRequest?.prompt).toContain('Implemented in worktree');
+    const downstreamLease = await run.worktrees.acquireWorkspace({
+      baseDir: repoDir,
+      ownerId: 'downstream',
+      isolation: 'shared',
+      access: 'full-access'
+    });
+    expect(downstreamLease.status).toBe('active');
+    await run.worktrees.releaseWorkspace(downstreamLease.leaseId);
+    const cleaned = await run.worktrees.releaseWorkspace(lease!.leaseId, {
+      removeWorktree: true,
+      force: true
+    });
+    expect(cleaned.worktreeFate).toBe('removed');
+    expect(fs.existsSync(lease!.cwd)).toBe(false);
     await hub.dispose();
+  });
+
+  it('short-circuits an empty direct_mail wake after mail was already settled by an overlapping turn', async () => {
+    const dataDir = makeTempDir('sdr-l3b-empty-wake-');
+    const cwd = makeTempDir('sdr-l3b-empty-wake-cwd-');
+    let calls = 0;
+    const actorHost = createFakeActorHost({
+      handlers: {
+        worker: () => {
+          calls += 1;
+          return { assistantText: 'should not run', outcome: 'completed' };
+        }
+      }
+    });
+    const hub = createOrchestrationHub({ dataDir, actorHost });
+    const run = await hub.createRun({
+      runId: 'empty-wake-run',
+      objective: 'Empty wake',
+      defaultCwd: cwd
+    });
+    await run.seats.registerSeat({ seatId: 'worker', name: 'Worker', runtimeId: 'codex' });
+    const sent = await run.bus.sendMail({
+      fromSeatId: 'lead',
+      toSeatId: 'worker',
+      act: 'request',
+      subject: 'Already consumed',
+      body: 'Consumed before wake'
+    });
+    await run.bus.settleInbox('worker', {
+      onlyMessageIds: [sent.message.messageId]
+    });
+    await run.gates.enqueueWake({
+      seatId: 'worker',
+      reason: 'direct_mail',
+      sourceId: sent.message.messageId,
+      priority: 2
+    });
+    const events: OrchestrationEvent[] = [];
+    run.events((event) => events.push(event));
+    await run.start();
+    await run.waitForIdle({ timeoutMs: 5_000 });
+    expect(calls).toBe(0);
+    expect(events.some((event) => event.kind === 'seat_turn_started')).toBe(false);
+    await hub.dispose();
+  });
+
+  it('prefers explicit canReviewTasks seats and falls back to review/qa/audit names only when none exist', async () => {
+    const explicitDataDir = makeTempDir('sdr-l3b-review-explicit-');
+    const explicitCwd = makeTempDir('sdr-l3b-review-explicit-cwd-');
+    const explicitHub = createOrchestrationHub({ dataDir: explicitDataDir });
+    const explicitRun = await explicitHub.createRun({
+      runId: 'explicit-review-run',
+      objective: 'Explicit reviewer',
+      defaultCwd: explicitCwd
+    });
+    await explicitRun.seats.registerSeat({
+      seatId: 'coder',
+      name: 'Coder',
+      runtimeId: 'codex',
+      onHold: true
+    });
+    await explicitRun.seats.registerSeat({
+      seatId: 'rev',
+      name: 'Rev',
+      runtimeId: 'codex',
+      onHold: true,
+      authority: { canReviewTasks: true }
+    });
+    await explicitRun.seats.registerSeat({
+      seatId: 'qa',
+      name: 'QA',
+      runtimeId: 'codex',
+      onHold: true
+    });
+    await explicitRun.seats.registerSeat({
+      seatId: 'audit',
+      name: 'Audit',
+      runtimeId: 'codex',
+      onHold: true
+    });
+    await explicitRun.seats.registerSeat({
+      seatId: 'reviewer-name',
+      name: 'Reviewer Name',
+      roleTitle: 'Reviewer',
+      runtimeId: 'codex',
+      onHold: true
+    });
+    await explicitRun.start();
+    await explicitRun.tasks.createTask({
+      taskId: 'rev-task',
+      title: 'Review task',
+      spec: 'Spec',
+      requiresReview: true
+    });
+    const explicitDispatch = await explicitRun.tasks.claimTask({
+      taskId: 'rev-task',
+      seatId: 'coder'
+    });
+    await explicitRun.tasks.reportDispatch({
+      dispatchId: explicitDispatch.dispatchId,
+      leaseEpoch: explicitDispatch.leaseEpoch,
+      outcome: 'in_review',
+      summary: 'ready'
+    });
+    expect(await explicitRun.gates.listWakeItems('rev')).toHaveLength(1);
+    expect(await explicitRun.gates.listWakeItems('qa')).toEqual([]);
+    expect(await explicitRun.gates.listWakeItems('audit')).toEqual([]);
+    expect(await explicitRun.gates.listWakeItems('reviewer-name')).toEqual([]);
+    await explicitHub.dispose();
+
+    const fallbackDataDir = makeTempDir('sdr-l3b-review-fallback-');
+    const fallbackCwd = makeTempDir('sdr-l3b-review-fallback-cwd-');
+    const fallbackHub = createOrchestrationHub({ dataDir: fallbackDataDir });
+    const fallbackRun = await fallbackHub.createRun({
+      runId: 'fallback-review-run',
+      objective: 'Fallback reviewer',
+      defaultCwd: fallbackCwd
+    });
+    await fallbackRun.seats.registerSeat({
+      seatId: 'coder',
+      name: 'Coder',
+      runtimeId: 'codex',
+      onHold: true
+    });
+    await fallbackRun.seats.registerSeat({
+      seatId: 'qa',
+      name: 'QA',
+      runtimeId: 'codex',
+      onHold: true
+    });
+    await fallbackRun.seats.registerSeat({
+      seatId: 'audit',
+      name: 'Audit',
+      runtimeId: 'codex',
+      onHold: true
+    });
+    await fallbackRun.start();
+    await fallbackRun.tasks.createTask({
+      taskId: 'fb-task',
+      title: 'Fallback review',
+      spec: 'Spec',
+      requiresReview: true
+    });
+    const fallbackDispatch = await fallbackRun.tasks.claimTask({
+      taskId: 'fb-task',
+      seatId: 'coder'
+    });
+    await fallbackRun.tasks.reportDispatch({
+      dispatchId: fallbackDispatch.dispatchId,
+      leaseEpoch: fallbackDispatch.leaseEpoch,
+      outcome: 'in_review',
+      summary: 'ready'
+    });
+    expect(await fallbackRun.gates.listWakeItems('qa')).toHaveLength(1);
+    expect(await fallbackRun.gates.listWakeItems('audit')).toHaveLength(1);
+    expect(await fallbackRun.gates.listWakeItems('coder')).toEqual([]);
+    await fallbackHub.dispose();
   });
 
   it('auto-opens an escalation DecisionGate when autonomous mail hits maxAutonomousHops', async () => {

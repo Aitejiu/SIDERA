@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import fs from 'node:fs';
 import path from 'node:path';
 import { createFakeActorHost } from '../adapters/fake-actor.js';
 import { createFsOrchestrationStore } from '../adapters/fs-orchestration-store.js';
@@ -321,6 +322,11 @@ class OrchestrationRunImpl implements OrchestrationRun {
       listChannels: () => this.busPrimitive.listChannels(),
       postChannel: async (input) => {
         const message = await this.busPrimitive.postChannel(input);
+        await this.advanceChannelCursor(
+          message.fromSeatId,
+          message.channelId,
+          message.sequence
+        );
         if (this.running) await this.handleChannelReactive(message, true);
         return message;
       },
@@ -347,11 +353,13 @@ class OrchestrationRunImpl implements OrchestrationRun {
       claimTask: (input) => this.tasksPrimitive.claimTask(input),
       reportDispatch: async (input) => {
         const dispatch = await this.tasksPrimitive.reportDispatch(input);
+        await this.releaseWorkspaceLeaseForDispatch(dispatch);
         if (this.running) await this.handleAfterDispatchReactive(dispatch, true);
         return dispatch;
       },
       fenceDispatch: async (dispatchId, reason) => {
         const dispatch = await this.tasksPrimitive.fenceDispatch(dispatchId, reason);
+        await this.releaseWorkspaceLeaseForDispatch(dispatch);
         if (this.running) {
           const task = this.stateValue.tasks[dispatch.taskId];
           if (task) await this.handleTaskReactive(task, true);
@@ -597,13 +605,23 @@ class OrchestrationRunImpl implements OrchestrationRun {
     const latestDispatch = task.latestDispatchId
       ? this.stateValue.dispatches[task.latestDispatchId]
       : undefined;
-    for (const seat of Object.values(this.stateValue.seats)) {
-      const canReview =
-        seat.authority?.canReviewTasks === true ||
-        (seat.authority?.canReviewTasks !== false &&
-          /review/i.test(`${seat.roleTitle ?? ''} ${seat.name} ${seat.seatId}`));
-      if (!canReview) continue;
-      if (latestDispatch?.seatId === seat.seatId) continue;
+    const seats = Object.values(this.stateValue.seats).filter(
+      (seat) => latestDispatch?.seatId !== seat.seatId
+    );
+    const explicitReviewers = seats.filter(
+      (seat) => seat.authority?.canReviewTasks === true
+    );
+    const reviewerSeats =
+      explicitReviewers.length > 0
+        ? explicitReviewers
+        : seats.filter(
+            (seat) =>
+              seat.authority?.canReviewTasks !== false &&
+              /review|qa|audit/i.test(
+                `${seat.roleTitle ?? ''} ${seat.name} ${seat.seatId}`
+              )
+          );
+    for (const seat of reviewerSeats) {
       await this.enqueueWakeIfMissing(seat.seatId, 'task_review', task.taskId, 2);
     }
     if (this.running) this.scheduleReactive();
@@ -740,8 +758,31 @@ class OrchestrationRunImpl implements OrchestrationRun {
     readonly mentions?: readonly string[];
   }): Promise<ChannelMessage> {
     const message = await this.busPrimitive.postChannel(input);
+    await this.advanceChannelCursor(
+      message.fromSeatId,
+      message.channelId,
+      message.sequence
+    );
     await this.handleChannelReactive(message, true);
     return message;
+  }
+
+  private async advanceChannelCursor(
+    seatId: string,
+    channelId: string,
+    sequence: number
+  ): Promise<void> {
+    const seatCursors = this.stateValue.channelCursors?.[seatId] ?? {};
+    if ((seatCursors[channelId] ?? 0) >= sequence) return;
+    const nextCursors: Record<string, Record<string, number>> = {};
+    for (const [id, cursors] of Object.entries(this.stateValue.channelCursors ?? {})) {
+      nextCursors[id] = { ...cursors };
+    }
+    nextCursors[seatId] = {
+      ...(nextCursors[seatId] ?? {}),
+      [channelId]: sequence
+    };
+    await this.replaceState({ channelCursors: nextCursors });
   }
 
   private async createTaskViaMcp(input: CreateTaskInput): Promise<TaskRecord> {
@@ -794,6 +835,20 @@ class OrchestrationRunImpl implements OrchestrationRun {
     }
   }
 
+  private async releaseWorkspaceLeaseForDispatch(dispatch: DispatchLease): Promise<void> {
+    const leaseId = dispatch.worktreeLeaseId;
+    if (!leaseId) return;
+    const lease = this.stateValue.workspaceLeases[leaseId];
+    if (!lease || lease.status !== 'active') return;
+    try {
+      await this.worktreesPrimitive.releaseWorkspace(leaseId, {
+        removeWorktree: false
+      });
+    } catch {
+      // Best-effort lease release after dispatch settlement.
+    }
+  }
+
   private async reportDispatchViaMcp(input: {
     readonly dispatchId: string;
     readonly leaseEpoch: number;
@@ -802,6 +857,7 @@ class OrchestrationRunImpl implements OrchestrationRun {
     readonly artifacts?: readonly string[];
   }): Promise<DispatchLease> {
     const dispatch = await this.tasksPrimitive.reportDispatch(input);
+    await this.releaseWorkspaceLeaseForDispatch(dispatch);
     await this.handleAfterDispatchReactive(dispatch, true);
     return dispatch;
   }
@@ -982,9 +1038,6 @@ class OrchestrationRunImpl implements OrchestrationRun {
       : undefined;
     const activeWorkspaceLease =
       workspaceLease?.status === 'active' ? workspaceLease : undefined;
-    const cwd = path.resolve(
-      activeWorkspaceLease?.cwd ?? options?.cwd ?? this.stateValue.defaultCwd ?? process.cwd()
-    );
 
     const resolvedGates: DecisionGate[] = [];
     const seenGateIds = new Set<string>();
@@ -1043,7 +1096,25 @@ class OrchestrationRunImpl implements OrchestrationRun {
       activeTask = candidates[0];
     }
 
+    const latestDispatch = activeTask?.latestDispatchId
+      ? this.stateValue.dispatches[activeTask.latestDispatchId]
+      : undefined;
+    const taskLease = latestDispatch?.worktreeLeaseId
+      ? this.stateValue.workspaceLeases[latestDispatch.worktreeLeaseId]
+      : undefined;
+    const reviewerInspection =
+      activeTask?.status === 'in_review' &&
+      latestDispatch !== undefined &&
+      seat.seatId !== latestDispatch.seatId;
+    let cwdSource =
+      activeWorkspaceLease?.cwd ?? options?.cwd ?? this.stateValue.defaultCwd ?? process.cwd();
+    if (!activeWorkspaceLease && taskLease && fs.existsSync(taskLease.cwd)) {
+      cwdSource = taskLease.cwd;
+    }
+    const cwd = path.resolve(cwdSource);
+
     const unreadChannelPosts: ChannelMessage[] = [];
+    const ownPostCursorUpdates: Record<string, number> = {};
     const seatCursors = this.stateValue.channelCursors?.[seat.seatId] ?? {};
     for (const channel of Object.values(this.stateValue.channels)) {
       const isParticipant = channel.participantSeatIds.includes(seat.seatId);
@@ -1055,10 +1126,34 @@ class OrchestrationRunImpl implements OrchestrationRun {
       const posts = await this.busPrimitive.readChannel(channel.channelId, {
         afterSequence
       });
-      unreadChannelPosts.push(...posts);
+      for (const post of posts) {
+        if (post.fromSeatId === seat.seatId) {
+          ownPostCursorUpdates[channel.channelId] = Math.max(
+            ownPostCursorUpdates[channel.channelId] ?? 0,
+            post.sequence
+          );
+          continue;
+        }
+        unreadChannelPosts.push(post);
+      }
     }
 
     const inboxMessages = await this.busPrimitive.listInbox(seat.seatId);
+    const allDirectMailWake =
+      wakeBatch.length > 0 &&
+      wakeBatch.every((item) => {
+        const reasons = item.reasons ?? [item.reason];
+        return reasons.length > 0 && reasons.every((reason) => reason === 'direct_mail');
+      });
+    if (
+      options?.prompt === undefined &&
+      allDirectMailWake &&
+      inboxMessages.length === 0 &&
+      unreadChannelPosts.length === 0 &&
+      resolvedGates.length === 0
+    ) {
+      return null;
+    }
     const promptResult = buildWakePrompt({
       runId: this.runId,
       objective: this.stateValue.objective,
@@ -1067,6 +1162,7 @@ class OrchestrationRunImpl implements OrchestrationRun {
       inboxMessages,
       unreadChannelPosts,
       ...(activeDispatch ? { activeDispatch } : {}),
+      ...(latestDispatch ? { latestDispatch } : {}),
       ...(activeTask ? { activeTask } : {}),
       ...(resolvedGates.length > 0 ? { resolvedGates } : {}),
       cwd
@@ -1095,13 +1191,18 @@ class OrchestrationRunImpl implements OrchestrationRun {
         mode: 'read-only'
       });
     }
+    if (reviewerInspection) {
+      effectivePermissions = narrowPermissions(effectivePermissions, {
+        mode: 'read-only'
+      });
+    }
 
     const briefing = buildSeatSystemBriefing({
       runId: this.runId,
       objective: this.stateValue.objective,
       seat
     });
-    const cutoffTimestamp = Math.max(promptResult.wakeCutoffTimestamp, Date.now());
+    const cutoffTimestamp = promptResult.wakeCutoffTimestamp;
 
     await this.emitEvent('seat_turn_started', {
       seatId: seat.seatId,
@@ -1168,7 +1269,12 @@ class OrchestrationRunImpl implements OrchestrationRun {
           onlyMessageIds: promptResult.autoFiledMessageIds
         });
       }
-      const cursorUpdates = promptResult.channelCursorUpdates;
+      const cursorUpdates: Record<string, number> = {
+        ...promptResult.channelCursorUpdates
+      };
+      for (const [channelId, sequence] of Object.entries(ownPostCursorUpdates)) {
+        cursorUpdates[channelId] = Math.max(cursorUpdates[channelId] ?? 0, sequence);
+      }
       if (Object.keys(cursorUpdates).length > 0) {
         const nextCursors: Record<string, Record<string, number>> = {};
         for (const [seatId, cursors] of Object.entries(this.stateValue.channelCursors ?? {})) {

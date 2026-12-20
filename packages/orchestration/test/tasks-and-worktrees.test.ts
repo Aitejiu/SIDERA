@@ -482,6 +482,17 @@ describe('L3-A workspace leases and Git worktrees primitive', () => {
     expect(dirtyReleased.status).toBe('released');
     expect(dirtyReleased.worktreeFate).toBe('kept_dirty');
     expect(fs.existsSync(dirtyLease.cwd)).toBe(true);
+    const dirtyStillKept = await manager.releaseWorkspace(dirtyLease.leaseId, {
+      removeWorktree: true
+    });
+    expect(dirtyStillKept.worktreeFate).toBe('kept_dirty');
+    expect(fs.existsSync(dirtyLease.cwd)).toBe(true);
+    const dirtyRemoved = await manager.releaseWorkspace(dirtyLease.leaseId, {
+      removeWorktree: true,
+      force: true
+    });
+    expect(dirtyRemoved.worktreeFate).toBe('removed');
+    expect(fs.existsSync(dirtyLease.cwd)).toBe(false);
 
     const cleanLease = await manager.acquireWorkspace({
       baseDir: repoDir,

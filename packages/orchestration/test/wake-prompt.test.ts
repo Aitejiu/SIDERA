@@ -132,6 +132,8 @@ describe('L3-B Asset L3-R3 wake prompt builder', () => {
       attemptNumber: 1,
       status: 'active',
       liveness: 'active',
+      summary: 'Implemented\x1b[31m feature',
+      artifacts: ['src/a.ts', 'src/b.ts'],
       createdAt: new Date(0).toISOString(),
       updatedAt: new Date(0).toISOString()
     };
@@ -195,6 +197,9 @@ describe('L3-B Asset L3-R3 wake prompt builder', () => {
     expect(result.prompt).not.toContain('OVERSIZED-');
     expect(result.prompt).toContain('task-1');
     expect(result.prompt).toContain('dispatch-1');
+    expect(result.prompt).toContain('Implemented');
+    expect(result.prompt).toContain('src/a.ts');
+    expect(result.prompt).toContain('src/b.ts');
     expect(result.prompt).toContain('/tmp/work');
     expect(result.prompt).toContain('Build');
     expect(result.prompt).toContain('feature');

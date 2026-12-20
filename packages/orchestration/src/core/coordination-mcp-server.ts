@@ -596,6 +596,18 @@ export async function startCoordinationMcpServer(
         case 'orch_task_claim': {
           const taskId = stringArg(args, 'taskId');
           if (!taskId) return { text: 'orch_task_claim requires taskId', isError: true };
+          const task = await context.getTask(taskId);
+          if (
+            task &&
+            task.assigneeSeatId !== undefined &&
+            task.assigneeSeatId !== authSeatId
+          ) {
+            return deny(
+              authSeatId,
+              toolName,
+              `task ${taskId} is assigned to seat ${task.assigneeSeatId}`
+            );
+          }
           const isolation = stringArg(args, 'isolation');
           if (isolation !== undefined && isolation !== 'shared' && isolation !== 'worktree') {
             return { text: `Invalid isolation: ${isolation}`, isError: true };
