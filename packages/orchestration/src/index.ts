@@ -40,3 +40,21 @@ export {
 } from './primitives/index.js';
 
 export { createOrchestrationHub } from './core/hub.js';
+export {
+  WAKE_BODY_MAX,
+  WAKE_TOTAL_MAX,
+  buildSeatSystemBriefing,
+  buildWakePrompt,
+  sanitizeAgentText,
+  type BuildSeatSystemBriefingInput,
+  type BuildWakePromptInput,
+  type DeferredMessageMetadata,
+  type WakePromptResult
+} from './core/wake-prompt.js';
+export {
+  createCoordinationMcpServer,
+  startCoordinationMcpServer,
+  type CoordinationMcpContext,
+  type CoordinationMcpServer,
+  type CoordinationMcpServerOptions
+} from './core/coordination-mcp-server.js';

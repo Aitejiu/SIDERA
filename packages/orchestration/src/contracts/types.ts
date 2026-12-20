@@ -392,6 +392,7 @@ export interface OrchestrationEvent {
 export interface OrchestrationRunState {
   readonly runId: string;
   readonly objective: string;
+  readonly defaultCwd?: string;
   readonly createdAt: string;
   readonly updatedAt: string;
   readonly seats: Readonly<Record<string, SeatDefinition>>;
@@ -402,4 +403,5 @@ export interface OrchestrationRunState {
   readonly gates: Readonly<Record<string, DecisionGate>>;
   readonly channels: Readonly<Record<string, ChannelDefinition>>;
   readonly wakeItems: readonly WakeItem[];
+  readonly channelCursors?: Readonly<Record<string, Readonly<Record<string, number>>>>;
 }
