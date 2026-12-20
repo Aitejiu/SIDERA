@@ -29,7 +29,7 @@ export const codexHarness: HarnessDialect = {
       targetRelPath: 'config.toml',
       format: 'toml',
       optional: true,
-      omitKeys: ['mcp_servers', 'plugins', 'skills'],
+      omitKeys: ['mcp_servers', 'plugins', 'skills', 'hooks', 'notify', 'marketplaces'],
       omitNestedKeys: [
         ['features', 'plugins'],
         ['features', 'skills']

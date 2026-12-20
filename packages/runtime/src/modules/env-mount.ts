@@ -9,14 +9,14 @@ export const envMountModule: MountModule = {
     // 0. Forward positive entries from configured hostEnv so custom hostEnv injections take effect.
     for (const [key, value] of Object.entries(ctx.hostEnv)) {
       if (value !== undefined) {
-        builder.setEnv(key, value);
+        builder.seedHostEnv(key, value);
       }
     }
 
     // 1. Strip polluted parent terminal env vars and preserve loopback NO_PROXY when proxies are active.
     const hostOverlay = buildSanitizedHostEnvOverlay(ctx.hostEnv);
     for (const [key, value] of Object.entries(hostOverlay)) {
-      builder.setEnv(key, value);
+      builder.seedHostEnv(key, value);
     }
 
     // 2. Guarantee host Node bin directory is prepended to subprocess PATH.

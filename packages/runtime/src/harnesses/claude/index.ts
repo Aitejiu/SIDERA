@@ -35,8 +35,11 @@ export const claudeHarness: HarnessDialect = {
         'extraKnownMarketplaces',
         'enabledMcpjsonServers',
         'disabledMcpjsonServers',
-        'enableAllProjectMcpServers'
-      ]
+        'enableAllProjectMcpServers',
+        'hooks',
+        'statusLine'
+      ],
+      embeddedEnvKey: 'env'
     },
     {
       sourceRelPath: '.claude.json',

@@ -175,6 +175,7 @@ interface PendingSymlink {
 interface ConfigBuffer {
   readonly format: 'json' | 'toml';
   data: Record<string, unknown>;
+  embeddedEnvKey?: string;
 }
 
 export class MountBuilder implements MountCanvas {
@@ -199,6 +200,7 @@ export class MountBuilder implements MountCanvas {
   };
   private nativeMemoryDefault?: 'off';
   private resolvedInstructions: ResolvedInstructions = {};
+  private readonly explicitEnvKeys = new Set<string>();
   private disposed = false;
 
   constructor(params: {
@@ -286,9 +288,16 @@ export class MountBuilder implements MountCanvas {
     if (existing) {
       // Seed sits beneath any module patches already buffered for the same file
       existing.data = deepMergeRecords(sanitized, existing.data);
+      if (spec.embeddedEnvKey !== undefined) {
+        existing.embeddedEnvKey = spec.embeddedEnvKey;
+      }
     } else {
       resolveInside(this.profileDir, spec.targetRelPath);
-      this.configBuffers.set(spec.targetRelPath, { format: targetFormat, data: sanitized });
+      this.configBuffers.set(spec.targetRelPath, {
+        format: targetFormat,
+        data: sanitized,
+        ...(spec.embeddedEnvKey !== undefined ? { embeddedEnvKey: spec.embeddedEnvKey } : {})
+      });
     }
     return true;
   }
@@ -325,10 +334,16 @@ export class MountBuilder implements MountCanvas {
   }
 
   setEnv(key: string, value: string | null): void {
+    this.explicitEnvKeys.add(key);
+    this.envOverlay.set(key, value);
+  }
+
+  seedHostEnv(key: string, value: string | null): void {
     this.envOverlay.set(key, value);
   }
 
   setRelativeProfileEnv(key: string, relPath: string): void {
+    this.explicitEnvKeys.add(key);
     const absPath = relPath === '.' ? this.profileDir : resolveInside(this.profileDir, relPath);
     this.envOverlay.set(key, absPath);
   }
@@ -415,7 +430,24 @@ export class MountBuilder implements MountCanvas {
     // 3. Atomically write merged config files with 0600 mode
     for (const [relPath, buf] of this.configBuffers.entries()) {
       const absPath = resolveInside(this.profileDir, relPath);
-      const serialized = stringifyConfigObject(buf.data, buf.format);
+      let data = buf.data;
+      if (buf.embeddedEnvKey !== undefined && this.explicitEnvKeys.size > 0) {
+        const embedded = data[buf.embeddedEnvKey];
+        if (isPlainObject(embedded)) {
+          const filtered: Record<string, unknown> = { ...embedded };
+          let changed = false;
+          for (const key of this.explicitEnvKeys) {
+            if (Object.hasOwn(filtered, key)) {
+              delete filtered[key];
+              changed = true;
+            }
+          }
+          if (changed) {
+            data = { ...data, [buf.embeddedEnvKey]: filtered };
+          }
+        }
+      }
+      const serialized = stringifyConfigObject(data, buf.format);
       atomicWriteFile0600(absPath, serialized);
     }
 

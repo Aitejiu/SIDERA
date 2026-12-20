@@ -4,6 +4,7 @@ import path from 'node:path';
 import {
   UnsupportedOptionError,
   checkSuggestedVersion,
+  createPiRuntime,
   defaultRuntimes,
   eventsOf,
   installedSessionCapabilities,
@@ -471,6 +472,8 @@ function rememberToRuntimeAction(
 
 export function createOarDriver(options: OarDriverOptions = {}): RuntimeDriverPort {
   const getRuntime = (runtimeId: RuntimeId): OarRuntime | undefined => defaultRuntimes.get(runtimeId);
+  const piCommandRuntime = createPiRuntime({ execution: 'subprocess', command: 'pi' });
+  const piBundledSubprocessRuntime = createPiRuntime({ execution: 'subprocess' });
 
   const probeInstallation = async (
     runtime: OarRuntime,
@@ -478,6 +481,40 @@ export function createOarDriver(options: OarDriverOptions = {}): RuntimeDriverPo
   ) => {
     if (!runtime.installation) return { kind: 'not_found' as const };
     return runtime.installation(env ? { env } : undefined);
+  };
+
+  type InstallationSnapshot = Awaited<ReturnType<typeof probeInstallation>>;
+
+  const resolveRuntimeAndInstallation = async (
+    runtimeId: RuntimeId,
+    envOverlay?: Readonly<Record<string, string | null>>
+  ): Promise<{
+    readonly runtime: OarRuntime | undefined;
+    readonly installation: InstallationSnapshot;
+  }> => {
+    if (runtimeId !== 'pi') {
+      const runtime = getRuntime(runtimeId);
+      if (!runtime) {
+        return { runtime: undefined, installation: { kind: 'not_found' } };
+      }
+      return { runtime, installation: await probeInstallation(runtime, envOverlay) };
+    }
+
+    const effectiveEnv = buildEffectiveEnv(envOverlay);
+    const pinnedPiBin =
+      typeof effectiveEnv.OAR_PI_BIN === 'string' ? effectiveEnv.OAR_PI_BIN.trim() : '';
+    if (pinnedPiBin.length > 0) {
+      const runtime = createPiRuntime({ execution: 'subprocess', command: pinnedPiBin });
+      return { runtime, installation: await probeInstallation(runtime, envOverlay) };
+    }
+
+    const commandInstallation = await probeInstallation(piCommandRuntime, envOverlay);
+    if (commandInstallation.kind !== 'not_found') {
+      return { runtime: piCommandRuntime, installation: commandInstallation };
+    }
+
+    const bundledInstallation = await probeInstallation(piBundledSubprocessRuntime, envOverlay);
+    return { runtime: piBundledSubprocessRuntime, installation: bundledInstallation };
   };
 
   return {
@@ -509,12 +546,14 @@ export function createOarDriver(options: OarDriverOptions = {}): RuntimeDriverPo
       runtimeId: RuntimeId,
       probeOptions?: DriverProbeOptions
     ): Promise<RuntimeProbeResult> {
-      const runtime = getRuntime(runtimeId);
+      const { runtime, installation: snapshot } = await resolveRuntimeAndInstallation(
+        runtimeId,
+        probeOptions?.env
+      );
       if (!runtime) {
         return { runtimeId, installed: false, meetsMinVersion: false };
       }
 
-      const snapshot = await probeInstallation(runtime, probeOptions?.env);
       if (snapshot.kind === 'available') {
         const version = snapshot.via === 'executable' ? snapshot.version : undefined;
         const advice = checkSuggestedVersion(runtimeId, version);
@@ -563,13 +602,15 @@ export function createOarDriver(options: OarDriverOptions = {}): RuntimeDriverPo
       runtimeId: RuntimeId,
       queryOptions?: DriverQueryOptions
     ): Promise<RuntimeAuthStatus> {
-      const runtime = getRuntime(runtimeId);
+      const { runtime, installation: snapshot } = await resolveRuntimeAndInstallation(
+        runtimeId,
+        queryOptions?.env
+      );
       if (!runtime) {
         return { runtimeId, authenticated: false, detail: 'auth_status_unavailable' };
       }
 
       if (runtime.authStatus) {
-        const snapshot = await probeInstallation(runtime, queryOptions?.env);
         if (snapshot.kind !== 'available') {
           return { runtimeId, authenticated: false, detail: snapshot.kind };
         }
@@ -596,7 +637,6 @@ export function createOarDriver(options: OarDriverOptions = {}): RuntimeDriverPo
       }
 
       if (runtime.providers) {
-        const snapshot = await probeInstallation(runtime, queryOptions?.env);
         if (snapshot.kind !== 'available') {
           return { runtimeId, authenticated: false, detail: snapshot.kind };
         }
@@ -634,9 +674,11 @@ export function createOarDriver(options: OarDriverOptions = {}): RuntimeDriverPo
       runtimeId: RuntimeId,
       queryOptions?: DriverQueryOptions
     ): Promise<readonly RuntimeModelEntry[]> {
-      const runtime = getRuntime(runtimeId);
+      const { runtime, installation: snapshot } = await resolveRuntimeAndInstallation(
+        runtimeId,
+        queryOptions?.env
+      );
       if (!runtime || !runtime.listModels) return [];
-      const snapshot = await probeInstallation(runtime, queryOptions?.env);
       if (snapshot.kind !== 'available') return [];
       const result = await runtime.listModels(snapshot, {
         ...(queryOptions?.env ? { env: queryOptions.env } : {}),
@@ -657,9 +699,11 @@ export function createOarDriver(options: OarDriverOptions = {}): RuntimeDriverPo
       runtimeId: RuntimeId,
       queryOptions?: DriverQueryOptions
     ): Promise<RuntimeAccountUsage | null> {
-      const runtime = getRuntime(runtimeId);
+      const { runtime, installation: snapshot } = await resolveRuntimeAndInstallation(
+        runtimeId,
+        queryOptions?.env
+      );
       if (!runtime || !runtime.accountUsage) return null;
-      const snapshot = await probeInstallation(runtime, queryOptions?.env);
       if (snapshot.kind !== 'available') return null;
       const usage = await runtime.accountUsage(snapshot, {
         ...(queryOptions?.env ? { env: queryOptions.env } : {}),
@@ -691,9 +735,11 @@ export function createOarDriver(options: OarDriverOptions = {}): RuntimeDriverPo
       runtimeId: RuntimeId,
       queryOptions?: DriverQueryOptions
     ): Promise<RuntimeUpdateInfo | null> {
-      const runtime = getRuntime(runtimeId);
+      const { runtime, installation: snapshot } = await resolveRuntimeAndInstallation(
+        runtimeId,
+        queryOptions?.env
+      );
       if (!runtime || !runtime.checkUpdate) return null;
-      const snapshot = await probeInstallation(runtime, queryOptions?.env);
       if (
         snapshot.kind !== 'available' &&
         !(snapshot.kind === 'unsupported' && snapshot.code === 'version_unsupported')
@@ -714,16 +760,30 @@ export function createOarDriver(options: OarDriverOptions = {}): RuntimeDriverPo
 
     async openSession(input: DriverOpenSessionInput): Promise<DriverSession> {
       const { options: mountOpts } = input;
-      const runtime = getRuntime(mountOpts.runtimeId);
+      const { runtime, installation } = await resolveRuntimeAndInstallation(
+        mountOpts.runtimeId,
+        input.env
+      );
       if (!runtime) {
         throw new RuntimeError('runtime_not_found', `OAR runtime not found: ${mountOpts.runtimeId}`);
       }
 
-      const installation = await probeInstallation(runtime, input.env);
       if (installation.kind !== 'available') {
         throw new RuntimeError(
           'runtime_unavailable',
           `Runtime "${mountOpts.runtimeId}" is not available (${installation.kind})`
+        );
+      }
+
+      if (
+        mountOpts.runtimeId === 'pi' &&
+        mountOpts.permissions?.mode === 'read-only' &&
+        installation.via === 'bundled'
+      ) {
+        throw new RuntimeUnsupportedOptionError(
+          'permissions.mode',
+          'pi',
+          'Bundled Pi RPC without standalone pi binary cannot enforce OS read-only sandbox'
         );
       }
 

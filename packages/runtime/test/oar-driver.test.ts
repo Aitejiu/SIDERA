@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { injectCodexHistory } from '../src/drivers/oar/codex-inject-history.js';
 import {
   createClaudeCompactionProjector,
+  createOarDriver,
   extractClaudeCompactionCheckpoint,
   extractCompactBoundary
 } from '../src/drivers/oar/index.js';
@@ -431,6 +432,84 @@ describe('OAR driver helpers', () => {
         redact: (text) => text.replace('secret-token-abcdef', '[REDACTED]')
       })
     ).rejects.toThrow('[REDACTED]');
+  });
+
+  it('routes pi through subprocess RPC honoring OAR_PI_BIN and isolated OAR_PI_AGENT_DIR', async () => {
+    const dir = makeTempDir('sdr-pi-rpc-');
+    const fakeHome = makeTempDir('sdr-pi-home-');
+    const agentDir = path.join(dir, 'isolated-agent');
+    const logPath = path.join(dir, 'pi-probe.log');
+    const fakePi = path.join(dir, 'fake-pi.mjs');
+    const script = `#!/usr/bin/env node
+import fs from 'node:fs';
+const logPath = ${JSON.stringify(logPath)};
+fs.appendFileSync(
+  logPath,
+  JSON.stringify({
+    args: process.argv.slice(2),
+    oarPiAgentDir: process.env.OAR_PI_AGENT_DIR ?? null,
+    piCodingAgentDir: process.env.PI_CODING_AGENT_DIR ?? null,
+    home: process.env.HOME ?? null
+  }) + '\\n',
+  'utf8'
+);
+if (process.argv.includes('--version')) {
+  process.stdout.write('1.4.0\\n');
+  process.exit(0);
+}
+process.exit(0);
+`;
+    fs.writeFileSync(fakePi, script, { encoding: 'utf8', mode: 0o755 });
+    fs.chmodSync(fakePi, 0o755);
+
+    const runtime = createRuntime({
+      driver: createOarDriver(),
+      hostHome: fakeHome,
+      hostEnv: {
+        PATH: process.env.PATH ?? '',
+        OAR_PI_BIN: fakePi,
+        OAR_PI_AGENT_DIR: agentDir,
+        PI_CODING_AGENT_DIR: agentDir
+      }
+    });
+    const probed = await runtime.probe('pi');
+    expect(probed.installed).toBe(true);
+    expect(fs.realpathSync(probed.binaryPath!)).toBe(fs.realpathSync(fakePi));
+    expect(probed.version).toBe('1.4.0');
+    expect(probed.meetsMinVersion).toBe(true);
+
+    const logLines = fs
+      .readFileSync(logPath, 'utf8')
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line) as {
+        args: string[];
+        oarPiAgentDir: string | null;
+        piCodingAgentDir: string | null;
+        home: string | null;
+      });
+    expect(logLines.length).toBeGreaterThan(0);
+    expect(logLines.some((entry) => entry.args.includes('--version'))).toBe(true);
+    expect(logLines[0]!.oarPiAgentDir).toBe(agentDir);
+    expect(logLines[0]!.piCodingAgentDir).toBe(agentDir);
+
+    const missingRuntime = createRuntime({
+      driver: createOarDriver(),
+      hostHome: fakeHome,
+      hostEnv: {
+        PATH: process.env.PATH ?? '',
+        OAR_PI_BIN: path.join(dir, 'missing-pi')
+      }
+    });
+    const missingProbe = await missingRuntime.probe('pi');
+    expect(missingProbe.installed).toBe(false);
+    await expect(
+      missingRuntime.openSession({
+        runtimeId: 'pi',
+        cwd: dir,
+        profileRoot: path.join(dir, 'missing-pi-profiles')
+      })
+    ).rejects.toThrow('not available');
   });
 
   it('probes locally installed CLIs passively with zero model calls or tokens', async () => {

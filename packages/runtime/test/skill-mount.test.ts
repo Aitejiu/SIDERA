@@ -264,6 +264,35 @@ describe('skill-mount', () => {
     ).toBe(true);
   });
 
+  it('isolates pi ambient ~/.agents/skills via negative settings.json skills overrides', async () => {
+    const fakeHome = makeTempDir('sdr-pi-skill-home-');
+    const profileRoot = makeTempDir('sdr-pi-skill-prof-');
+    const selectedRoot = makeTempDir('sdr-pi-skill-src-');
+    const wildA = writeSkill(path.join(fakeHome, '.agents', 'skills'), 'wild-a');
+    writeSkill(path.join(fakeHome, '.agents', 'skills'), 'selected-b');
+    const selectedB = writeSkill(selectedRoot, 'selected-b');
+
+    const driver = createScriptedDriver();
+    const runtime = createRuntime({ driver, hostHome: fakeHome, hostEnv: {} });
+    const session = await runtime.openSession({
+      runtimeId: 'pi',
+      cwd: profileRoot,
+      profileRoot,
+      skills: { entries: [{ slug: 'selected-b', sourceDir: selectedB }] }
+    });
+    await session.dispose();
+
+    const input = driver.getLastOpenInput('pi')!;
+    expect(fs.lstatSync(path.join(input.profileDir, 'skills', 'selected-b')).isSymbolicLink()).toBe(
+      true
+    );
+    const settings = JSON.parse(
+      fs.readFileSync(path.join(input.profileDir, 'settings.json'), 'utf8')
+    ) as { skills?: string[] };
+    expect(settings.skills).toEqual([`-${path.join(wildA, 'SKILL.md')}`]);
+    expect(JSON.stringify(settings.skills)).not.toContain('selected-b');
+  });
+
   it('respects isolateAmbientSkills=false and keeps entries mounted', async () => {
     const fakeHome = makeTempDir('sdr-skill-noiso-home-');
     const profileRoot = makeTempDir('sdr-skill-noiso-prof-');

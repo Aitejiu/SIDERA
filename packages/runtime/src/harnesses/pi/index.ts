@@ -1,3 +1,8 @@
+import path from 'node:path';
+import {
+  isSelectedHostSkill,
+  scanHostSkillRoots
+} from '../../core/skill-scan.js';
 import type { HarnessDialect } from '../../contracts/index.js';
 
 export const piHarness: HarnessDialect = {
@@ -40,7 +45,17 @@ export const piHarness: HarnessDialect = {
     reSupplyAppendOnResume: true
   },
   skills: {
-    targetRelDir: 'skills'
+    targetRelDir: 'skills',
+    isolateAmbient(ctx, builder) {
+      const selected = new Set(ctx.selectedSlugs);
+      const entries = scanHostSkillRoots([
+        path.join(ctx.hostHome, '.agents', 'skills')
+      ]).filter((entry) => !isSelectedHostSkill(entry, selected));
+      if (entries.length === 0) return;
+      builder.mergeJson('settings.json', {
+        skills: entries.map((entry) => `-${entry.skillMdPath}`)
+      });
+    }
   },
   mcp: {
     requiresCredentialFreeBridge: false
