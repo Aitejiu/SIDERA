@@ -83,10 +83,13 @@ try {
     fs.readFileSync(path.join(runtimePkgDir, 'package.json'), 'utf8')
   );
   for (const depName of Object.keys(runtimePkgJson.dependencies ?? {})) {
-    const srcDep = path.join(repoRoot, 'node_modules', ...depName.split('/'));
-    const dstDep = path.join(consumerDir, 'node_modules', ...depName.split('/'));
+    const depSegs = depName.split('/');
+    const pkgScopedDep = path.join(runtimePkgDir, 'node_modules', ...depSegs);
+    const rootScopedDep = path.join(repoRoot, 'node_modules', ...depSegs);
+    const srcDep = fs.existsSync(pkgScopedDep) ? pkgScopedDep : rootScopedDep;
+    const dstDep = path.join(consumerDir, 'node_modules', ...depSegs);
     if (!fs.existsSync(srcDep)) {
-      throw new Error(`Missing installed dependency "${depName}" at ${srcDep}`);
+      throw new Error(`Missing installed dependency "${depName}" at ${pkgScopedDep} or ${rootScopedDep}`);
     }
     fs.mkdirSync(path.dirname(dstDep), { recursive: true });
     fs.symlinkSync(srcDep, dstDep, 'dir');

@@ -11,4 +11,5 @@ docs/private/
 *.sqlite-wal
 *.sqlite-shm
 *.tgz
+*.tsbuildinfo
 .DS_Store
