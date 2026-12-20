@@ -1,0 +1,1011 @@
+import {
+  UnsupportedOptionError,
+  checkSuggestedVersion,
+  defaultRuntimes,
+  eventsOf,
+  installedSessionCapabilities,
+  runtimeBrands,
+  suggestedVersions,
+  toolResultText,
+  userQuestionOf,
+  type AvailableInstallation,
+  type ControlAction,
+  type Event as OarEvent,
+  type FileChange as OarFileChange,
+  type RawEvent as OarRawEvent,
+  type Runtime as OarRuntime,
+  type SessionOptions as OarSessionOptions,
+  type SessionUsage as OarSessionUsage,
+  type TokenTotals as OarTokenTotals,
+  type UserQuestionPrompt
+} from '@botiverse/oar';
+import {
+  RuntimeError,
+  RuntimeUnsupportedOptionError,
+  type CompactionCheckpoint,
+  type HistoryInjectionItem,
+  type HistoryInjectionResult,
+  type QueryFold,
+  type RuntimeAccountUsage,
+  type RuntimeAuthStatus,
+  type RuntimeBrandInfo,
+  type RuntimeId,
+  type RuntimeMcpServerConfig,
+  type RuntimeModelEntry,
+  type RuntimeProbeResult,
+  type RuntimeQuotaWindow,
+  type RuntimeSessionEvent,
+  type RuntimeStaticCapabilities,
+  type RuntimeTokenTotals,
+  type RuntimeUpdateInfo,
+  type RuntimeUsageSummary,
+  type SessionCompactionOutcome,
+  type SessionControlOutcome,
+  type SessionDeliverOptions,
+  type SessionDeliverOutcome,
+  type SessionInputOptions
+} from '../../contracts/index.js';
+import type {
+  DriverEventsOptions,
+  DriverMetadata,
+  DriverOpenSessionInput,
+  DriverProbeOptions,
+  DriverQueryOptions,
+  DriverSession,
+  RuntimeDriverPort
+} from '../driver-port.js';
+import { injectCodexHistory } from './codex-inject-history.js';
+
+export interface OarDriverOptions {
+  readonly codexInjectHistoryTimeoutMs?: number;
+}
+
+export interface PendingCompactBoundary {
+  readonly preTokens?: number;
+  readonly postTokens?: number;
+  readonly nativeAnchor?: string;
+  readonly agentPath: readonly string[];
+}
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+function extractTextContent(message: Record<string, unknown> | null): string | null {
+  if (!message) return null;
+  const content = message.content;
+  if (typeof content === 'string') {
+    return content;
+  }
+  if (Array.isArray(content)) {
+    const parts: string[] = [];
+    for (const block of content) {
+      const rec = asRecord(block);
+      if (rec?.type === 'text' && typeof rec.text === 'string') {
+        parts.push(rec.text);
+      }
+    }
+    return parts.length > 0 ? parts.join('\n') : null;
+  }
+  return null;
+}
+
+export function extractCompactBoundary(
+  frameType: string,
+  native: unknown,
+  agentPath: readonly string[]
+): PendingCompactBoundary | null {
+  const rec = asRecord(native);
+  const isBoundary =
+    frameType === 'system/compact_boundary' ||
+    (rec?.type === 'system' && rec?.subtype === 'compact_boundary');
+  if (!isBoundary) return null;
+
+  const meta = asRecord(rec?.compact_metadata);
+  const preTokens = typeof meta?.pre_tokens === 'number' ? meta.pre_tokens : undefined;
+  const postTokens = typeof meta?.post_tokens === 'number' ? meta.post_tokens : undefined;
+  const nativeAnchor = typeof rec?.uuid === 'string' && rec.uuid.length > 0 ? rec.uuid : undefined;
+
+  return {
+    ...(preTokens !== undefined ? { preTokens } : {}),
+    ...(postTokens !== undefined ? { postTokens } : {}),
+    ...(nativeAnchor !== undefined ? { nativeAnchor } : {}),
+    agentPath
+  };
+}
+
+export function extractClaudeCompactionCheckpoint(
+  pending: PendingCompactBoundary | null,
+  native: unknown
+): CompactionCheckpoint | null {
+  if (!pending) return null;
+  const rec = asRecord(native);
+  if (!rec || rec.type !== 'user') return null;
+
+  const isCompactSummary = rec.isCompactSummary === true;
+  const isSynthetic = rec.isSynthetic === true;
+  if (!isCompactSummary && !isSynthetic) return null;
+
+  const text = extractTextContent(asRecord(rec.message));
+  if (!text) return null;
+  const trimmed = text.trim();
+  if (trimmed.length === 0) return null;
+
+  const looksLikeSummary =
+    isCompactSummary ||
+    trimmed.startsWith('Summary:') ||
+    trimmed.toLowerCase().startsWith('this session is being continued from a previous conversation');
+  if (!looksLikeSummary) return null;
+
+  return {
+    summaryText: trimmed,
+    visibility: 'plaintext',
+    ...(pending.preTokens !== undefined ? { preTokens: pending.preTokens } : {}),
+    ...(pending.postTokens !== undefined ? { postTokens: pending.postTokens } : {}),
+    ...(pending.nativeAnchor !== undefined ? { nativeAnchor: pending.nativeAnchor } : {})
+  };
+}
+
+function mapTokenTotals(tokens: OarTokenTotals): RuntimeTokenTotals {
+  return {
+    inputTokens: tokens.input,
+    outputTokens: tokens.output,
+    ...(tokens.cacheRead !== undefined ? { cacheReadTokens: tokens.cacheRead } : {}),
+    ...(tokens.cacheWrite !== undefined ? { cacheWriteTokens: tokens.cacheWrite } : {}),
+    ...(tokens.reasoning !== undefined ? { reasoningTokens: tokens.reasoning } : {})
+  };
+}
+
+function mapUsageSummary(usage: OarSessionUsage): RuntimeUsageSummary {
+  return {
+    total: usage.total ? mapTokenTotals(usage.total) : null,
+    ...(usage.byAgent
+      ? {
+          byAgent: usage.byAgent.map((entry) => ({
+            agentPath: entry.agentPath,
+            tokens: mapTokenTotals(entry.tokens)
+          }))
+        }
+      : {}),
+    ...(usage.unattributed ? { unattributed: mapTokenTotals(usage.unattributed) } : {})
+  };
+}
+
+function mapFileChanges(
+  changes: readonly OarFileChange[] | undefined
+): readonly { readonly path: string; readonly kind: 'add' | 'modify' | 'delete' }[] | undefined {
+  if (!changes || changes.length === 0) return undefined;
+  const mapped: Array<{ readonly path: string; readonly kind: 'add' | 'modify' | 'delete' }> = [];
+  for (const ch of changes) {
+    if (ch.kind === 'added') mapped.push({ path: ch.path, kind: 'add' });
+    else if (ch.kind === 'modified') mapped.push({ path: ch.path, kind: 'modify' });
+    else if (ch.kind === 'deleted') mapped.push({ path: ch.path, kind: 'delete' });
+  }
+  return mapped.length > 0 ? mapped : undefined;
+}
+
+function mapMcpServer(server: RuntimeMcpServerConfig): NonNullable<OarSessionOptions['mcpServers']>[number] {
+  if (server.transport === 'stdio') {
+    return {
+      name: server.name,
+      command: server.command,
+      ...(server.args ? { args: server.args } : {}),
+      ...(server.env ? { env: server.env } : {})
+    };
+  }
+  return {
+    name: server.name,
+    type: 'http',
+    url: server.url,
+    ...(server.headers ? { headers: server.headers } : {})
+  };
+}
+
+function deriveStaticCapabilities(
+  runtime: OarRuntime,
+  installation: AvailableInstallation
+): RuntimeStaticCapabilities {
+  const decl = installedSessionCapabilities(runtime, installation);
+  const refused = decl.refusedSessionOptions ?? {};
+  return {
+    ...(decl.steer !== undefined ? { steer: decl.steer } : {}),
+    ...(decl.images !== undefined ? { images: decl.images } : {}),
+    manualCompaction: decl.manualCompaction?.kind === 'supported',
+    ...(decl.stopTask !== undefined ? { stopTask: decl.stopTask } : {}),
+    ...(decl.fileChanges !== undefined ? { fileChanges: decl.fileChanges } : {}),
+    ...(decl.nativeSessionFile !== undefined ? { nativeSessionFile: decl.nativeSessionFile } : {}),
+    historyInjection: runtime.id === 'codex',
+    mcpTransports: decl.mcpTransports ?? [],
+    supportsMcpCredentials: !refused.mcpServerCredentials && !refused.mcpServers,
+    supportsSystemPromptReplace: !refused.systemPrompt,
+    supportsAppendSystemPrompt: !refused.appendSystemPrompt,
+    supportsNativeReadOnly: runtime.id === 'claude' || runtime.id === 'codex',
+    supportsSandboxReadOnlyFallback: true
+  };
+}
+
+function buildInputOptions(options?: SessionInputOptions) {
+  if (!options) return undefined;
+  return {
+    ...(options.inputId !== undefined ? { inputId: options.inputId } : {}),
+    ...(options.images
+      ? {
+          images: options.images.map((img) => ({
+            path: img.path,
+            ...(img.mediaType !== undefined ? { mediaType: img.mediaType } : {})
+          }))
+        }
+      : {})
+  };
+}
+
+function callKey(agentPath: readonly string[], callId: string): string {
+  return `${agentPath.join('/')}\0${callId}`;
+}
+
+function rememberToRuntimeAction(
+  actions: Map<string, ControlAction | { readonly kind: 'withdraw'; readonly inputId: string }>,
+  record: OarRawEvent
+): void {
+  if (record.kind !== 'request' || record.direction !== 'toRuntime') return;
+  const { body } = record;
+  if (body.kind === 'withdraw') {
+    actions.set(record.id, { kind: 'withdraw', inputId: body.inputId });
+  } else if (body.kind !== 'open') {
+    actions.set(record.id, body.kind as ControlAction);
+  }
+}
+
+export function createOarDriver(options: OarDriverOptions = {}): RuntimeDriverPort {
+  const getRuntime = (runtimeId: RuntimeId): OarRuntime | undefined => defaultRuntimes.get(runtimeId);
+
+  const probeInstallation = async (
+    runtime: OarRuntime,
+    env?: Readonly<Record<string, string | null>>
+  ) => {
+    if (!runtime.installation) return { kind: 'not_found' as const };
+    return runtime.installation(env ? { env } : undefined);
+  };
+
+  return {
+    getMetadata(runtimeId: RuntimeId): DriverMetadata | undefined {
+      const runtime = getRuntime(runtimeId);
+      const brandMap = runtimeBrands as Readonly<Record<string, RuntimeBrandInfo>>;
+      const rawBrand = runtime?.brand ?? brandMap[runtimeId];
+      const brand: RuntimeBrandInfo | undefined = rawBrand
+        ? {
+            name: rawBrand.name,
+            icon: rawBrand.icon ?? '',
+            ...(rawBrand.icons?.light && rawBrand.icons?.dark
+              ? { icons: { light: rawBrand.icons.light, dark: rawBrand.icons.dark } }
+              : {})
+          }
+        : undefined;
+      const suggested = suggestedVersions.runtimes[runtimeId]?.version;
+      if (!runtime && !brand) return undefined;
+      return {
+        id: runtimeId,
+        ...(brand ? { brand } : {}),
+        ...(runtime?.minVersion ? { minVersion: runtime.minVersion } : {}),
+        ...(suggested ? { suggestedMinVersion: suggested } : {}),
+        ...(runtime?.verifiedPlatforms ? { verifiedPlatforms: runtime.verifiedPlatforms } : {})
+      };
+    },
+
+    async probe(runtimeId: RuntimeId, probeOptions?: DriverProbeOptions): Promise<RuntimeProbeResult> {
+      const runtime = getRuntime(runtimeId);
+      if (!runtime) {
+        return { runtimeId, installed: false, meetsMinVersion: false };
+      }
+
+      const snapshot = await probeInstallation(runtime, probeOptions?.env);
+      if (snapshot.kind === 'available') {
+        const version = snapshot.via === 'executable' ? snapshot.version : undefined;
+        const advice = checkSuggestedVersion(runtimeId, version);
+        return {
+          runtimeId,
+          installed: true,
+          ...(snapshot.via === 'executable' ? { binaryPath: snapshot.command } : {}),
+          ...(version !== undefined ? { version } : {}),
+          meetsMinVersion: true,
+          upgradeAdvice: advice
+            ? {
+                installedVersion: advice.installedVersion,
+                suggestedMinVersion: advice.suggestedMinVersion,
+                reason: advice.reason
+              }
+            : null,
+          capabilities: deriveStaticCapabilities(runtime, snapshot)
+        };
+      }
+
+      if (snapshot.kind === 'unsupported') {
+        const version =
+          'installedVersion' in snapshot ? snapshot.installedVersion : undefined;
+        const hasExecutable = 'via' in snapshot && snapshot.via === 'executable';
+        const advice = checkSuggestedVersion(runtimeId, version);
+        return {
+          runtimeId,
+          installed: hasExecutable,
+          ...(hasExecutable ? { binaryPath: snapshot.command } : {}),
+          ...(version !== undefined ? { version } : {}),
+          meetsMinVersion: snapshot.code !== 'version_unsupported',
+          upgradeAdvice: advice
+            ? {
+                installedVersion: advice.installedVersion,
+                suggestedMinVersion: advice.suggestedMinVersion,
+                reason: advice.reason
+              }
+            : null
+        };
+      }
+
+      return { runtimeId, installed: false, meetsMinVersion: false };
+    },
+
+    async authStatus(runtimeId: RuntimeId, queryOptions?: DriverQueryOptions): Promise<RuntimeAuthStatus> {
+      const runtime = getRuntime(runtimeId);
+      if (!runtime || !runtime.authStatus) {
+        return { runtimeId, authenticated: false, detail: 'auth_status_unavailable' };
+      }
+      const snapshot = await probeInstallation(runtime, queryOptions?.env);
+      if (snapshot.kind !== 'available') {
+        return { runtimeId, authenticated: false, detail: snapshot.kind };
+      }
+      const status = await runtime.authStatus(snapshot, {
+        ...(queryOptions?.env ? { env: queryOptions.env } : {}),
+        ...(queryOptions?.timeoutMs !== undefined ? { timeoutMs: queryOptions.timeoutMs } : {})
+      });
+      if (status.kind === 'logged_in') {
+        return {
+          runtimeId,
+          authenticated: true,
+          ...(status.account?.method ? { method: status.account.method } : {}),
+          ...(status.account?.email ?? status.account?.plan
+            ? { accountLabel: status.account?.email ?? status.account?.plan }
+            : {}),
+          detail: status.source
+        };
+      }
+      return {
+        runtimeId,
+        authenticated: false,
+        detail: status.detail ?? status.source
+      };
+    },
+
+    async listModels(
+      runtimeId: RuntimeId,
+      queryOptions?: DriverQueryOptions
+    ): Promise<readonly RuntimeModelEntry[]> {
+      const runtime = getRuntime(runtimeId);
+      if (!runtime || !runtime.listModels) return [];
+      const snapshot = await probeInstallation(runtime, queryOptions?.env);
+      if (snapshot.kind !== 'available') return [];
+      const result = await runtime.listModels(snapshot, {
+        ...(queryOptions?.env ? { env: queryOptions.env } : {}),
+        ...(queryOptions?.cwd ? { cwd: queryOptions.cwd } : {}),
+        ...(queryOptions?.timeoutMs !== undefined ? { timeoutMs: queryOptions.timeoutMs } : {})
+      });
+      if (result.kind !== 'ok') return [];
+      return result.models.map((m) => ({
+        id: m.id,
+        label: m.displayName ?? m.id,
+        ...(m.effortLevels ? { effortLevels: m.effortLevels } : {}),
+        ...(m.defaultEffort ? { defaultEffort: m.defaultEffort } : {}),
+        ...(m.serviceTiers ? { serviceTiers: m.serviceTiers } : {})
+      }));
+    },
+
+    async accountUsage(
+      runtimeId: RuntimeId,
+      queryOptions?: DriverQueryOptions
+    ): Promise<RuntimeAccountUsage | null> {
+      const runtime = getRuntime(runtimeId);
+      if (!runtime || !runtime.accountUsage) return null;
+      const snapshot = await probeInstallation(runtime, queryOptions?.env);
+      if (snapshot.kind !== 'available') return null;
+      const usage = await runtime.accountUsage(snapshot, {
+        ...(queryOptions?.env ? { env: queryOptions.env } : {}),
+        ...(queryOptions?.timeoutMs !== undefined ? { timeoutMs: queryOptions.timeoutMs } : {})
+      });
+      if (usage.kind !== 'available') return null;
+      const windows: RuntimeQuotaWindow[] = usage.windows.map((w) => {
+        const usedPercent = Math.round(w.usedRatio * 10000) / 100;
+        const remainingPercent = Math.round((1 - w.usedRatio) * 10000) / 100;
+        return {
+          label: w.label,
+          usedPercent,
+          remainingPercent,
+          ...(w.resetsAt ? { resetsAt: w.resetsAt } : {})
+        };
+      });
+      return {
+        runtimeId,
+        ...(usage.plan ? { planName: usage.plan } : {}),
+        windows,
+        rawSummary: {
+          rateLimited: usage.rateLimited,
+          ...(usage.credits ? { credits: usage.credits } : {})
+        }
+      };
+    },
+
+    async checkUpdate(
+      runtimeId: RuntimeId,
+      queryOptions?: DriverQueryOptions
+    ): Promise<RuntimeUpdateInfo | null> {
+      const runtime = getRuntime(runtimeId);
+      if (!runtime || !runtime.checkUpdate) return null;
+      const snapshot = await probeInstallation(runtime, queryOptions?.env);
+      if (snapshot.kind !== 'available' && !(snapshot.kind === 'unsupported' && snapshot.code === 'version_unsupported')) {
+        return null;
+      }
+      const check = await runtime.checkUpdate(snapshot, {
+        ...(queryOptions?.timeoutMs !== undefined ? { timeoutMs: queryOptions.timeoutMs } : {})
+      });
+      if (check.kind !== 'ok') return null;
+      return {
+        runtimeId,
+        currentVersion: check.installed,
+        latestVersion: check.latest,
+        updateAvailable: check.updateAvailable
+      };
+    },
+
+    async openSession(input: DriverOpenSessionInput): Promise<DriverSession> {
+      const { options: mountOpts } = input;
+      const runtime = getRuntime(mountOpts.runtimeId);
+      if (!runtime) {
+        throw new RuntimeError('runtime_not_found', `OAR runtime not found: ${mountOpts.runtimeId}`);
+      }
+
+      const installation = await probeInstallation(runtime, input.env);
+      if (installation.kind !== 'available') {
+        throw new RuntimeError(
+          'runtime_unavailable',
+          `Runtime "${mountOpts.runtimeId}" is not available (${installation.kind})`
+        );
+      }
+
+      const oarOptions: OarSessionOptions = {
+        cwd: mountOpts.cwd,
+        env: input.env,
+        ...(mountOpts.additionalDirectories?.length
+          ? { additionalDirectories: mountOpts.additionalDirectories }
+          : {}),
+        ...(mountOpts.model !== undefined ? { model: mountOpts.model } : {}),
+        ...(mountOpts.effort !== undefined ? { effort: mountOpts.effort } : {}),
+        ...(mountOpts.effortFallback !== undefined
+          ? { effortFallback: mountOpts.effortFallback }
+          : {}),
+        ...(mountOpts.serviceTier !== undefined ? { serviceTier: mountOpts.serviceTier } : {}),
+        ...(mountOpts.resume !== undefined ? { resume: mountOpts.resume } : {}),
+        ...(mountOpts.fork !== undefined ? { fork: mountOpts.fork } : {}),
+        ...(mountOpts.name !== undefined ? { name: mountOpts.name } : {}),
+        ...(mountOpts.instructions?.systemPrompt !== undefined
+          ? { systemPrompt: mountOpts.instructions.systemPrompt }
+          : {}),
+        ...(mountOpts.instructions?.appendSystemPrompt !== undefined
+          ? { appendSystemPrompt: mountOpts.instructions.appendSystemPrompt }
+          : {}),
+        ...(input.mcpServers.length > 0 ? { mcpServers: input.mcpServers.map(mapMcpServer) } : {}),
+        ...(input.disallowedTools.length > 0 ? { disallowedTools: input.disallowedTools } : {}),
+        ...(input.launchArgs.length > 0 ? { launchArgs: input.launchArgs } : {}),
+        ...(input.nativeMemoryDefault !== undefined
+          ? { nativeMemoryDefault: input.nativeMemoryDefault }
+          : {}),
+        ...(mountOpts.permissions?.mode === 'inherit' ? { nativePermissions: 'inherit' as const } : {}),
+        ...(mountOpts.userQuestions !== undefined ? { userQuestions: mountOpts.userQuestions } : {}),
+        ...(mountOpts.outputSchema !== undefined ? { outputSchema: mountOpts.outputSchema } : {}),
+        ...(mountOpts.retainedBytes !== undefined ? { retainedBytes: mountOpts.retainedBytes } : {}),
+        ...(mountOpts.endTurnProcessesOnAbort !== undefined
+          ? { endTurnProcessesOnAbort: mountOpts.endTurnProcessesOnAbort }
+          : {})
+      };
+
+      let oarSession;
+      try {
+        oarSession = await runtime.session(installation, oarOptions);
+      } catch (err) {
+        if (err instanceof UnsupportedOptionError) {
+          throw new RuntimeUnsupportedOptionError(
+            err.option,
+            mountOpts.runtimeId,
+            input.redact(err.message)
+          );
+        }
+        throw new RuntimeError(
+          'open_session_failed',
+          input.redact(err instanceof Error ? err.message : String(err)),
+          { cause: err }
+        );
+      }
+
+      const toolCache = new Map<string, { toolName: string; input?: unknown }>();
+      const questionPrompts = new Map<string, UserQuestionPrompt>();
+      let pendingBoundary: PendingCompactBoundary | null = null;
+      let lastCheckpoint: CompactionCheckpoint | null = null;
+
+      const projectOarEvent = (
+        oarEvent: OarEvent,
+        rawRecord: OarRawEvent
+      ): RuntimeSessionEvent[] => {
+        const out: RuntimeSessionEvent[] = [];
+        const { seq, agentPath } = oarEvent;
+
+        switch (oarEvent.kind) {
+          case 'turn_started':
+            out.push({ seq, kind: 'turn_started', turnId: oarEvent.requestId, agentPath });
+            break;
+          case 'text_delta':
+            out.push({
+              seq,
+              kind: 'text_delta',
+              text: oarEvent.text,
+              ...(oarEvent.messageId !== undefined ? { messageId: oarEvent.messageId } : {}),
+              agentPath
+            });
+            break;
+          case 'reasoning':
+            if (oarEvent.content.kind === 'text') {
+              out.push({ seq, kind: 'reasoning_delta', text: oarEvent.content.text, agentPath });
+            }
+            break;
+          case 'tool_call_started': {
+            const toolName = oarEvent.toolName ?? oarEvent.tool;
+            toolCache.set(callKey(agentPath, oarEvent.callId), {
+              toolName,
+              ...(oarEvent.input !== undefined ? { input: oarEvent.input } : {})
+            });
+            out.push({
+              seq,
+              kind: 'tool_call',
+              callId: oarEvent.callId,
+              toolName,
+              ...(oarEvent.input !== undefined ? { input: oarEvent.input } : {}),
+              status: 'started',
+              agentPath
+            });
+            break;
+          }
+          case 'tool_call_input': {
+            const existing = toolCache.get(callKey(agentPath, oarEvent.callId));
+            if (existing) {
+              existing.input = oarEvent.input;
+            }
+            break;
+          }
+          case 'tool_call_ended': {
+            const key = callKey(agentPath, oarEvent.callId);
+            const cached = toolCache.get(key);
+            toolCache.delete(key);
+            const outputText = toolResultText(oarEvent.content);
+            const fileChanges = mapFileChanges(oarEvent.fileChanges);
+            out.push({
+              seq,
+              kind: 'tool_call',
+              callId: oarEvent.callId,
+              toolName: cached?.toolName ?? oarEvent.callId,
+              ...(cached?.input !== undefined ? { input: cached.input } : {}),
+              status: oarEvent.result === 'failed' ? 'failed' : 'completed',
+              ...(outputText !== undefined ? { outputText } : {}),
+              ...(fileChanges ? { fileChanges } : {}),
+              agentPath
+            });
+            break;
+          }
+          case 'task_started':
+            out.push({
+              seq,
+              kind: 'task_lifecycle',
+              taskId: oarEvent.taskId,
+              taskType: oarEvent.taskType,
+              status: 'started',
+              ...(oarEvent.description !== undefined ? { summary: oarEvent.description } : {}),
+              agentPath
+            });
+            break;
+          case 'task_updated':
+            if (
+              oarEvent.status === 'completed' ||
+              oarEvent.status === 'failed' ||
+              oarEvent.status === 'stopped'
+            ) {
+              out.push({
+                seq,
+                kind: 'task_lifecycle',
+                taskId: oarEvent.taskId,
+                status: oarEvent.status,
+                ...(oarEvent.error ?? oarEvent.description
+                  ? { summary: oarEvent.error ?? oarEvent.description }
+                  : {}),
+                agentPath
+              });
+            }
+            break;
+          case 'task_ended':
+            out.push({
+              seq,
+              kind: 'task_lifecycle',
+              taskId: oarEvent.taskId,
+              status: oarEvent.status,
+              ...(oarEvent.summary ?? oarEvent.output
+                ? { summary: oarEvent.summary ?? oarEvent.output }
+                : {}),
+              agentPath
+            });
+            break;
+          case 'app_request':
+            if (rawRecord.kind === 'request' && rawRecord.direction === 'toApp') {
+              const nativeBody =
+                rawRecord.body.kind === 'native' ? rawRecord.body.native : rawRecord.body;
+              const prompt = userQuestionOf(oarEvent.type, nativeBody);
+              if (prompt) {
+                questionPrompts.set(oarEvent.requestId, prompt);
+                out.push({
+                  seq,
+                  kind: 'user_question',
+                  requestId: oarEvent.requestId,
+                  questions: prompt.questions,
+                  agentPath
+                });
+              }
+            }
+            break;
+          case 'compaction_started':
+            lastCheckpoint = null;
+            out.push({ seq, kind: 'compaction', phase: 'started', agentPath });
+            break;
+          case 'compaction_ended':
+            if (oarEvent.outcome === 'completed') {
+              const checkpoint: CompactionCheckpoint = lastCheckpoint ?? {
+                summaryText: null,
+                visibility: 'encrypted_or_opaque',
+                ...(pendingBoundary?.preTokens !== undefined
+                  ? { preTokens: pendingBoundary.preTokens }
+                  : {}),
+                ...(pendingBoundary?.postTokens !== undefined
+                  ? { postTokens: pendingBoundary.postTokens }
+                  : {}),
+                ...(pendingBoundary?.nativeAnchor !== undefined
+                  ? { nativeAnchor: pendingBoundary.nativeAnchor }
+                  : {})
+              };
+              out.push({ seq, kind: 'compaction', phase: 'ended', checkpoint, agentPath });
+            } else {
+              out.push({ seq, kind: 'compaction', phase: 'ended', agentPath });
+            }
+            break;
+          case 'usage': {
+            const currentUsage = oarSession.usage();
+            const ctx = oarEvent.usage.context;
+            const contextUsage =
+              ctx !== undefined
+                ? ctx.tokens !== null && ctx.contextWindow !== null
+                  ? { tokens: ctx.tokens, contextWindow: ctx.contextWindow }
+                  : null
+                : undefined;
+            out.push({
+              seq,
+              kind: 'usage',
+              usage: mapUsageSummary(currentUsage.value),
+              ...(contextUsage !== undefined ? { contextUsage } : {}),
+              agentPath
+            });
+            break;
+          }
+          case 'turn_ended':
+            out.push({
+              seq,
+              kind: 'turn_ended',
+              outcome: oarEvent.outcome.kind,
+              ...(oarEvent.forkAnchor !== undefined ? { forkAnchor: oarEvent.forkAnchor } : {}),
+              ...(oarEvent.outcome.kind === 'failed'
+                ? {
+                    errorMessage: oarEvent.outcome.reason,
+                    failureClass: oarEvent.outcome.failure
+                  }
+                : {}),
+              agentPath
+            });
+            break;
+          case 'control_rejected':
+            out.push({
+              seq,
+              kind: 'warning',
+              code: oarEvent.code,
+              message: oarEvent.reason,
+              agentPath
+            });
+            break;
+          case 'exited':
+            if (oarEvent.code !== 0 && oarEvent.code !== null) {
+              out.push({
+                seq,
+                kind: 'warning',
+                code: 'runtime_exited',
+                message: oarEvent.reason ?? `Runtime exited with code ${oarEvent.code}`,
+                agentPath
+              });
+            }
+            break;
+          default:
+            break;
+        }
+
+        return out;
+      };
+
+      const projectRawRecord = (
+        record: OarRawEvent,
+        actions: Map<string, ControlAction | { readonly kind: 'withdraw'; readonly inputId: string }>
+      ): RuntimeSessionEvent[] => {
+        rememberToRuntimeAction(actions, record);
+        const projected: RuntimeSessionEvent[] = [];
+
+        if (record.kind === 'frame') {
+          const boundary = extractCompactBoundary(
+            record.body.type,
+            record.body.native,
+            record.agentPath
+          );
+          if (boundary) {
+            pendingBoundary = boundary;
+          } else {
+            const checkpoint = extractClaudeCompactionCheckpoint(pendingBoundary, record.body.native);
+            if (checkpoint) {
+              lastCheckpoint = checkpoint;
+              projected.push({
+                seq: record.seq,
+                kind: 'compaction',
+                phase: 'ended',
+                checkpoint,
+                agentPath: record.agentPath
+              });
+              pendingBoundary = null;
+            }
+          }
+        }
+
+        const oarEvents = eventsOf(record, actions);
+        for (const oarEvent of oarEvents) {
+          projected.push(...projectOarEvent(oarEvent, record));
+        }
+
+        if (record.kind === 'response') {
+          actions.delete(record.requestId);
+        }
+        return projected;
+      };
+
+      const driverSession: {
+        -readonly [K in keyof DriverSession]: DriverSession[K];
+      } = {
+        id: oarSession.id,
+        runtimeId: mountOpts.runtimeId,
+        capabilities: {
+          durableQueue: oarSession.capabilities.queue.durable,
+          attribution: oarSession.capabilities.attribution,
+          images: oarSession.capabilities.images,
+          ...(oarSession.capabilities.nativeMemory !== undefined
+            ? { nativeMemory: oarSession.capabilities.nativeMemory }
+            : {})
+        },
+
+        async prompt(text: string, promptOpts?: SessionInputOptions): Promise<SessionControlOutcome> {
+          const res = await oarSession.prompt(text, buildInputOptions(promptOpts));
+          return res.kind === 'accepted'
+            ? { accepted: true }
+            : { accepted: false, code: res.code, reason: input.redact(res.reason) };
+        },
+
+        async queue(text: string, queueOpts?: SessionInputOptions): Promise<SessionControlOutcome> {
+          const res = await oarSession.queue(text, buildInputOptions(queueOpts));
+          return res.kind === 'accepted'
+            ? { accepted: true }
+            : { accepted: false, code: res.code, reason: input.redact(res.reason) };
+        },
+
+        async deliver(
+          text: string,
+          deliverOpts?: SessionDeliverOptions
+        ): Promise<SessionDeliverOutcome> {
+          const base = buildInputOptions(deliverOpts) ?? {};
+          const when = deliverOpts?.when ?? 'now';
+          const res =
+            when === 'interrupt'
+              ? await oarSession.deliver(text, { ...base, when: 'interrupt', maxWaitMs: 5_000 })
+              : await oarSession.deliver(text, {
+                  ...base,
+                  when: when === 'next_turn' ? 'after_turn' : 'now'
+                });
+          if (res.landed === 'rejected') {
+            return {
+              accepted: false,
+              landed: 'rejected',
+              code: res.code,
+              reason: input.redact(res.reason)
+            };
+          }
+          return { accepted: true, landed: res.landed };
+        },
+
+        async abort(): Promise<SessionControlOutcome> {
+          const res = await oarSession.abort();
+          return res.kind === 'accepted'
+            ? { accepted: true }
+            : { accepted: false, code: res.code, reason: input.redact(res.reason) };
+        },
+
+        async dispose(): Promise<void> {
+          await oarSession.dispose();
+        },
+
+        events(observer: (event: RuntimeSessionEvent) => void, evOptions?: DriverEventsOptions) {
+          const actions = new Map<
+            string,
+            ControlAction | { readonly kind: 'withdraw'; readonly inputId: string }
+          >();
+          const afterSeq = evOptions?.afterSeq ?? -1;
+          return oarSession.rawEvents(
+            (record) => {
+              const projected = projectRawRecord(record, actions);
+              if (record.seq <= afterSeq) return;
+              for (const event of projected) {
+                observer(event);
+              }
+            },
+            { sessionId: oarSession.id, afterSeq }
+          );
+        },
+
+        status(): QueryFold<'idle' | 'running'> {
+          const fold = oarSession.status();
+          return { value: fold.value.kind, seq: fold.seq };
+        },
+
+        model(): QueryFold<string | null> {
+          return oarSession.model();
+        },
+
+        effort(): QueryFold<string | null> {
+          return oarSession.effort();
+        },
+
+        usage(): QueryFold<RuntimeUsageSummary> {
+          const fold = oarSession.usage();
+          return { value: mapUsageSummary(fold.value), seq: fold.seq };
+        },
+
+        contextUsage(): QueryFold<{ readonly tokens: number; readonly contextWindow: number } | null> {
+          const fold = oarSession.contextUsage();
+          const ctx = fold.value;
+          if (!ctx || ctx.tokens === null || ctx.contextWindow === null) {
+            return { value: null, seq: fold.seq };
+          }
+          return {
+            value: { tokens: ctx.tokens, contextWindow: ctx.contextWindow },
+            seq: fold.seq
+          };
+        }
+      };
+
+      // Presence-as-Capability bindings
+      if (typeof oarSession.steer === 'function') {
+        const steerFn = oarSession.steer.bind(oarSession);
+        driverSession.steer = async (text: string, steerOpts?: SessionInputOptions) => {
+          const res = await steerFn(text, buildInputOptions(steerOpts));
+          return res.kind === 'accepted'
+            ? { accepted: true }
+            : { accepted: false, code: res.code, reason: input.redact(res.reason) };
+        };
+      }
+
+      if (typeof oarSession.withdraw === 'function') {
+        const withdrawFn = oarSession.withdraw.bind(oarSession);
+        driverSession.withdraw = async (inputId: string) => {
+          const res = await withdrawFn(inputId);
+          return res.kind === 'accepted'
+            ? { accepted: true }
+            : { accepted: false, code: res.code, reason: input.redact(res.reason) };
+        };
+      }
+
+      if (typeof oarSession.stopTask === 'function') {
+        const stopTaskFn = oarSession.stopTask.bind(oarSession);
+        driverSession.stopTask = async (taskId: string) => {
+          const res = await stopTaskFn(taskId);
+          return res.kind === 'accepted'
+            ? { accepted: true }
+            : { accepted: false, code: res.code, reason: input.redact(res.reason) };
+        };
+      }
+
+      if (typeof oarSession.compact === 'function') {
+        const compactFn = oarSession.compact.bind(oarSession);
+        driverSession.compact = async (): Promise<SessionCompactionOutcome> => {
+          lastCheckpoint = null;
+          const res = await compactFn();
+          if (res.kind === 'completed') {
+            return {
+              accepted: true,
+              checkpoint: lastCheckpoint ?? {
+                summaryText: null,
+                visibility: 'encrypted_or_opaque'
+              }
+            };
+          }
+          if (res.kind === 'aborted') {
+            return { accepted: false, reason: 'Compaction aborted' };
+          }
+          return {
+            accepted: false,
+            reason: input.redact(res.reason)
+          };
+        };
+      }
+
+      if (mountOpts.runtimeId === 'codex' && installation.via === 'executable') {
+        const codexCommand = installation.command;
+        const nativeSessionFileFn = oarSession.nativeSessionFile?.bind(oarSession);
+        driverSession.injectHistory = async (
+          items: readonly HistoryInjectionItem[]
+        ): Promise<HistoryInjectionResult> => {
+          const nativeFile = nativeSessionFileFn
+            ? await nativeSessionFileFn().catch(() => null)
+            : null;
+          return injectCodexHistory({
+            codexCommand,
+            cwd: mountOpts.cwd,
+            env: input.env,
+            threadId: oarSession.id,
+            items,
+            nativeSessionFile: nativeFile,
+            timeoutMs: options.codexInjectHistoryTimeoutMs,
+            redact: input.redact
+          });
+        };
+      }
+
+      if (typeof oarSession.answerQuestion === 'function') {
+        const answerFn = oarSession.answerQuestion.bind(oarSession);
+        driverSession.answerQuestion = async (
+          requestId: string,
+          answers: Readonly<Record<string, string | readonly string[]>>
+        ) => {
+          const prompt = questionPrompts.get(requestId);
+          const mapped: Record<string, { readonly selected?: readonly string[]; readonly text?: string }> = {};
+          for (const [qId, value] of Object.entries(answers)) {
+            if (Array.isArray(value)) {
+              mapped[qId] = { selected: value };
+            } else if (typeof value === 'string') {
+              const item = prompt?.questions.find((q) => q.id === qId);
+              const matchesOption = item?.options?.some((opt) => opt.label === value) ?? false;
+              mapped[qId] = matchesOption ? { selected: [value] } : { text: value };
+            }
+          }
+          const outcome = await answerFn(requestId, { kind: 'answered', answers: mapped });
+          if (outcome.kind === 'rejected') {
+            throw new RuntimeError(outcome.code, input.redact(outcome.reason));
+          }
+          questionPrompts.delete(requestId);
+        };
+      }
+
+      if (typeof oarSession.nativeSessionFile === 'function') {
+        const nativeFileFn = oarSession.nativeSessionFile.bind(oarSession);
+        driverSession.nativeSessionFile = () => nativeFileFn();
+      }
+
+      if (typeof oarSession.resources === 'function') {
+        const resourcesFn = oarSession.resources.bind(oarSession);
+        driverSession.resources = () => resourcesFn();
+      }
+
+      return driverSession;
+    }
+  };
+}

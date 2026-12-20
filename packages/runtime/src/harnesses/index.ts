@@ -1,0 +1,82 @@
+import type { HarnessDialect } from '../contracts/index.js';
+import { antigravityHarness } from './antigravity/index.js';
+import { claudeHarness } from './claude/index.js';
+import { codexHarness } from './codex/index.js';
+import { dshHarness } from './dsh/index.js';
+import { opencodeHarness } from './opencode/index.js';
+import { createPassthroughHarness } from './passthrough.js';
+import { piHarness } from './pi/index.js';
+
+export {
+  claudeHarness,
+  codexHarness,
+  antigravityHarness,
+  opencodeHarness,
+  piHarness,
+  dshHarness
+};
+
+export const passthroughHarnesses: readonly HarnessDialect[] = [
+  createPassthroughHarness({
+    id: 'kimi',
+    binaryNames: ['kimi'],
+    binaryOverrideEnv: 'OAR_KIMI_BIN',
+    profileEnv: { KIMI_CODE_HOME: '.' }
+  }),
+  createPassthroughHarness({
+    id: 'grok',
+    binaryNames: ['grok'],
+    binaryOverrideEnv: 'OAR_GROK_BIN',
+    profileEnv: { GROK_HOME: '.' }
+  }),
+  createPassthroughHarness({
+    id: 'qwen',
+    binaryNames: ['qwen'],
+    binaryOverrideEnv: 'OAR_QWEN_BIN',
+    profileEnv: { QWEN_HOME: '.' }
+  }),
+  createPassthroughHarness({
+    id: 'factory',
+    binaryNames: ['droid'],
+    binaryOverrideEnv: 'OAR_FACTORY_BIN',
+    profileEnv: { FACTORY_HOME_OVERRIDE: '.' }
+  }),
+  createPassthroughHarness({
+    id: 'qoder',
+    binaryNames: ['qodercli'],
+    binaryOverrideEnv: 'OAR_QODER_BIN',
+    minVersion: '1.1.78',
+    profileEnv: { QODER_HOME: '.' }
+  }),
+  createPassthroughHarness({
+    id: 'codebuddy',
+    binaryNames: ['codebuddy'],
+    binaryOverrideEnv: 'OAR_CODEBUDDY_BIN',
+    profileEnv: { CODEBUDDY_CONFIG_DIR: '.' }
+  }),
+  createPassthroughHarness({
+    id: 'devin',
+    binaryNames: ['devin'],
+    binaryOverrideEnv: 'OAR_DEVIN_BIN',
+    profileEnv: { XDG_DATA_HOME: 'xdg-data' }
+  }),
+  createPassthroughHarness({
+    id: 'bottega',
+    binaryNames: ['bottega'],
+    binaryOverrideEnv: 'OAR_BOTTEGA_BIN',
+    minVersion: '0.3.0',
+    profileEnv: { BOTTEGA_HOME: '.' }
+  })
+];
+
+export function createBuiltinHarnesses(): readonly HarnessDialect[] {
+  return [
+    claudeHarness,
+    codexHarness,
+    antigravityHarness,
+    opencodeHarness,
+    piHarness,
+    dshHarness,
+    ...passthroughHarnesses
+  ];
+}

@@ -1,0 +1,273 @@
+import os from 'node:os';
+import {
+  RuntimeError,
+  RuntimeMountError,
+  RuntimeNotFoundError,
+  RuntimeUnsupportedOptionError,
+  type HarnessDialect,
+  type MountContext,
+  type MountModule,
+  type RuntimeAccountUsage,
+  type RuntimeAuthStatus,
+  type RuntimeDescriptor,
+  type RuntimeEngine,
+  type RuntimeId,
+  type RuntimeModelEntry,
+  type RuntimeProbeResult,
+  type RuntimeSession,
+  type RuntimeStaticCapabilities,
+  type RuntimeUpdateInfo,
+  type SessionMountOptions
+} from '../contracts/index.js';
+import type { RuntimeDriverPort } from '../drivers/driver-port.js';
+import { buildEffectivePath, buildSanitizedHostEnvOverlay } from './host-env.js';
+import { MountBuilder } from './mount-builder.js';
+import { createRedactor } from './redaction.js';
+import { createSessionHandle } from './session-handle.js';
+
+export interface CreateRuntimeEngineOptions {
+  readonly driver: RuntimeDriverPort;
+  readonly harnesses: readonly HarnessDialect[];
+  readonly modules: readonly MountModule[];
+  readonly hostHome?: string;
+  readonly hostEnv?: NodeJS.ProcessEnv;
+}
+
+function buildProbeEnvOverlay(hostEnv: NodeJS.ProcessEnv): Record<string, string | null> {
+  const overlay = buildSanitizedHostEnvOverlay(hostEnv);
+  overlay.PATH = buildEffectivePath(hostEnv.PATH, [], process.execPath);
+  return overlay;
+}
+
+function mergeDescriptor(
+  harness: HarnessDialect,
+  driver: RuntimeDriverPort
+): RuntimeDescriptor {
+  const meta = driver.getMetadata(harness.id);
+  return {
+    id: harness.id,
+    brand: harness.brand ?? meta?.brand ?? { name: harness.id, icon: '' },
+    binaryNames: harness.binaryNames,
+    ...(harness.binaryOverrideEnv ? { binaryOverrideEnv: harness.binaryOverrideEnv } : {}),
+    ...(harness.minVersion ?? meta?.minVersion
+      ? { minVersion: harness.minVersion ?? meta?.minVersion }
+      : {}),
+    ...(meta?.suggestedMinVersion ? { suggestedMinVersion: meta.suggestedMinVersion } : {}),
+    ...(harness.verifiedPlatforms ?? meta?.verifiedPlatforms
+      ? { verifiedPlatforms: harness.verifiedPlatforms ?? meta?.verifiedPlatforms }
+      : {}),
+    supportsCrossCwdResume: harness.supportsCrossCwdResume,
+    supportsHistoryInjection: harness.supportsHistoryInjection
+  };
+}
+
+function mergeStaticCapabilities(
+  harness: HarnessDialect,
+  driverCaps: RuntimeStaticCapabilities
+): RuntimeStaticCapabilities {
+  return {
+    ...driverCaps,
+    historyInjection: driverCaps.historyInjection || harness.supportsHistoryInjection,
+    supportsSystemPromptReplace: harness.instructions
+      ? harness.instructions.supportsSystemPromptReplace
+      : driverCaps.supportsSystemPromptReplace,
+    supportsAppendSystemPrompt: harness.instructions
+      ? harness.instructions.supportsAppendSystemPrompt
+      : driverCaps.supportsAppendSystemPrompt,
+    supportsNativeReadOnly: harness.permissions
+      ? harness.permissions.supportsNativeReadOnly
+      : driverCaps.supportsNativeReadOnly,
+    supportsSandboxReadOnlyFallback: harness.permissions
+      ? harness.permissions.supportsSandboxReadOnlyFallback
+      : driverCaps.supportsSandboxReadOnlyFallback
+  };
+}
+
+function sortModules(modules: MountModule[]): MountModule[] {
+  return modules
+    .map((mod, idx) => ({ mod, idx }))
+    .sort((a, b) => {
+      const orderDiff = (a.mod.order ?? 100) - (b.mod.order ?? 100);
+      return orderDiff !== 0 ? orderDiff : a.idx - b.idx;
+    })
+    .map((entry) => entry.mod);
+}
+
+export function createRuntimeEngine(options: CreateRuntimeEngineOptions): RuntimeEngine {
+  const { driver } = options;
+  const hostHome = options.hostHome ?? os.homedir();
+  const hostEnv = options.hostEnv ?? process.env;
+
+  const harnesses = new Map<RuntimeId, HarnessDialect>();
+  for (const harness of options.harnesses) {
+    harnesses.set(harness.id, harness);
+  }
+
+  let modules = sortModules([...options.modules]);
+
+  const requireHarness = (runtimeId: RuntimeId): HarnessDialect => {
+    const harness = harnesses.get(runtimeId);
+    if (!harness) {
+      throw new RuntimeNotFoundError(runtimeId);
+    }
+    return harness;
+  };
+
+  return {
+    listDescriptors(): readonly RuntimeDescriptor[] {
+      return [...harnesses.values()].map((h) => mergeDescriptor(h, driver));
+    },
+
+    getDescriptor(runtimeId: RuntimeId): RuntimeDescriptor | undefined {
+      const harness = harnesses.get(runtimeId);
+      return harness ? mergeDescriptor(harness, driver) : undefined;
+    },
+
+    async probe(runtimeId: RuntimeId): Promise<RuntimeProbeResult> {
+      const harness = requireHarness(runtimeId);
+      const result = await driver.probe(runtimeId, { env: buildProbeEnvOverlay(hostEnv) });
+      if (result.installed && result.capabilities) {
+        return {
+          ...result,
+          capabilities: mergeStaticCapabilities(harness, result.capabilities)
+        };
+      }
+      return result;
+    },
+
+    async probeAll(): Promise<readonly RuntimeProbeResult[]> {
+      const ids = [...harnesses.keys()];
+      return Promise.all(ids.map((id) => this.probe(id)));
+    },
+
+    async authStatus(runtimeId: RuntimeId): Promise<RuntimeAuthStatus> {
+      requireHarness(runtimeId);
+      return driver.authStatus(runtimeId, { env: buildProbeEnvOverlay(hostEnv) });
+    },
+
+    async listModels(runtimeId: RuntimeId): Promise<readonly RuntimeModelEntry[]> {
+      requireHarness(runtimeId);
+      return driver.listModels(runtimeId, { env: buildProbeEnvOverlay(hostEnv) });
+    },
+
+    async accountUsage(runtimeId: RuntimeId): Promise<RuntimeAccountUsage | null> {
+      requireHarness(runtimeId);
+      return driver.accountUsage(runtimeId, { env: buildProbeEnvOverlay(hostEnv) });
+    },
+
+    async checkUpdate(runtimeId: RuntimeId): Promise<RuntimeUpdateInfo | null> {
+      requireHarness(runtimeId);
+      return driver.checkUpdate(runtimeId, { env: buildProbeEnvOverlay(hostEnv) });
+    },
+
+    async openSession(sessionOptions: SessionMountOptions): Promise<RuntimeSession> {
+      const harness = requireHarness(sessionOptions.runtimeId);
+
+      if (!sessionOptions.cwd || sessionOptions.cwd.includes('\0')) {
+        throw new RuntimeMountError('Session "cwd" must be a non-empty path without NUL bytes');
+      }
+      if (!sessionOptions.profileRoot || sessionOptions.profileRoot.includes('\0')) {
+        throw new RuntimeMountError(
+          'Session "profileRoot" must be a non-empty path without NUL bytes'
+        );
+      }
+      if (
+        sessionOptions.instructions?.systemPrompt !== undefined &&
+        harness.instructions?.supportsSystemPromptReplace === false
+      ) {
+        throw new RuntimeUnsupportedOptionError(
+          'systemPrompt',
+          sessionOptions.runtimeId,
+          `Runtime "${sessionOptions.runtimeId}" does not support replacing systemPrompt`
+        );
+      }
+
+      const redactor = createRedactor();
+      if (sessionOptions.auth?.mode === 'env') {
+        for (const value of Object.values(sessionOptions.auth.credentials)) {
+          redactor.addSecret(value);
+        }
+      }
+
+      const builder = new MountBuilder({
+        profileRoot: sessionOptions.profileRoot,
+        runtimeId: sessionOptions.runtimeId,
+        hostHome,
+        hostEnv,
+        redactor,
+        requestedPermissionMode: sessionOptions.permissions?.mode
+      });
+
+      const ctx: MountContext = {
+        options: sessionOptions,
+        harness,
+        profileDir: builder.profileDir,
+        hostHome,
+        hostEnv,
+        isResume: sessionOptions.resume !== undefined,
+        isFork: sessionOptions.fork !== undefined
+      };
+
+      try {
+        for (const mod of modules) {
+          await mod.apply(ctx, builder);
+        }
+
+        const committed = builder.commit();
+        const mcpServers =
+          committed.mcpServers.length > 0
+            ? committed.mcpServers
+            : (sessionOptions.mcp?.servers ?? []);
+        const disallowedTools =
+          committed.disallowedTools.length > 0
+            ? committed.disallowedTools
+            : (sessionOptions.permissions?.disallowedTools ?? []);
+        const nativeMemoryDefault =
+          committed.nativeMemoryDefault ??
+          (sessionOptions.instructions?.nativeAutoMemory === 'off' ? 'off' : undefined);
+
+        const driverSession = await driver.openSession({
+          options: sessionOptions,
+          profileDir: committed.profileDir,
+          env: committed.env,
+          launchArgs: committed.launchArgs,
+          mcpServers,
+          disallowedTools,
+          effectivePermissions: committed.effectivePermissions,
+          nativeMemoryDefault,
+          redact: redactor.redact
+        });
+
+        return createSessionHandle({
+          driverSession,
+          profileDir: committed.profileDir,
+          effectivePermissions: committed.effectivePermissions,
+          redactor,
+          retainedBytes: sessionOptions.retainedBytes,
+          onDispose: () => builder.dispose()
+        });
+      } catch (err) {
+        try {
+          await builder.dispose();
+        } catch {
+          // Preserve the primary open error while still running cleanup disposers.
+        }
+        if (err instanceof RuntimeError) {
+          throw err;
+        }
+        const message = err instanceof Error ? redactor.redact(err.message) : redactor.redact(String(err));
+        throw new RuntimeError('open_session_failed', message, { cause: err });
+      }
+    },
+
+    registerHarness(harness: HarnessDialect): void {
+      harnesses.set(harness.id, harness);
+    },
+
+    registerModule(module: MountModule): void {
+      const filtered = modules.filter((m) => m.name !== module.name);
+      filtered.push(module);
+      modules = sortModules(filtered);
+    }
+  };
+}
