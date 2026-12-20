@@ -12,14 +12,15 @@
     "apps/*"
   ],
   "scripts": {
-    "build": "tsc -b",
-    "typecheck": "tsc -b",
+    "build": "tsc -b && npm run build -w @sidera/web",
+    "typecheck": "tsc -b && npm run typecheck -w @sidera/web",
+    "start": "node apps/server/dist/main.js",
     "check:boundaries": "node scripts/check-boundaries.mjs",
     "test": "vitest run",
     "verify:pack": "node scripts/verify-packed-runtime.mjs",
     "verify:pack:agent": "node scripts/verify-packed-agent.mjs",
     "verify:pack:orchestration": "node scripts/verify-packed-orchestration.mjs",
-    "check": "npm run build && npm run check:boundaries && npm run test"
+    "check": "npm run typecheck && npm run build && npm run check:boundaries && npm run test"
   },
   "devDependencies": {
     "@types/node": "24.19.2",

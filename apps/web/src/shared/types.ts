@@ -1,0 +1,743 @@
+export type AuthMode = 'local_loopback' | 'remote_device' | 'unauthenticated';
+
+export interface ApiErrorPayload {
+  readonly error: string;
+  readonly message: string;
+}
+
+export interface HealthPayload {
+  readonly ok: boolean;
+  readonly version: string;
+  readonly defaultWorkspaceCwd: string;
+}
+
+export interface RuntimeBrandInfo {
+  readonly name: string;
+  readonly icon: string;
+  readonly icons?: {
+    readonly light: string;
+    readonly dark: string;
+  };
+}
+
+export interface RuntimeStaticCapabilities {
+  readonly steer?: boolean;
+  readonly images?: boolean;
+  readonly manualCompaction?: boolean;
+  readonly stopTask?: boolean;
+  readonly fileChanges?: boolean;
+  readonly nativeSessionFile?: boolean;
+  readonly historyInjection?: boolean;
+  readonly mcpTransports?: readonly string[];
+  readonly supportsMcpCredentials?: boolean;
+  readonly supportsSystemPromptReplace?: boolean;
+  readonly supportsAppendSystemPrompt?: boolean;
+  readonly supportsNativeReadOnly?: boolean;
+  readonly supportsSandboxReadOnlyFallback?: boolean;
+}
+
+export interface RuntimeDescriptor {
+  readonly id: string;
+  readonly brand: RuntimeBrandInfo;
+  readonly binaryNames: readonly string[];
+  readonly binaryOverrideEnv?: string;
+  readonly minVersion?: string;
+  readonly suggestedMinVersion?: string;
+  readonly verifiedPlatforms?: readonly string[];
+  readonly supportsCrossCwdResume: boolean;
+  readonly supportsHistoryInjection: boolean;
+}
+
+export interface RuntimeProbeResult {
+  readonly runtimeId: string;
+  readonly installed: boolean;
+  readonly binaryPath?: string;
+  readonly version?: string;
+  readonly meetsMinVersion: boolean;
+  readonly upgradeAdvice?: {
+    readonly installedVersion: string;
+    readonly suggestedMinVersion: string;
+    readonly reason: string;
+  } | null;
+  readonly capabilities?: RuntimeStaticCapabilities;
+}
+
+export interface RuntimeModelEntry {
+  readonly id: string;
+  readonly label: string;
+  readonly effortLevels?: readonly string[];
+  readonly defaultEffort?: string;
+  readonly serviceTiers?: readonly string[];
+  readonly supportsImages?: boolean;
+  readonly contextWindow?: number;
+}
+
+export interface RuntimeQuotaWindow {
+  readonly label: string;
+  readonly remainingPercent?: number;
+  readonly usedPercent?: number;
+  readonly resetsAt?: string;
+}
+
+export interface RuntimeAccountUsage {
+  readonly runtimeId: string;
+  readonly planName?: string;
+  readonly windows: readonly RuntimeQuotaWindow[];
+  readonly rawSummary?: Readonly<Record<string, unknown>>;
+}
+
+export interface RuntimeUpdateInfo {
+  readonly runtimeId: string;
+  readonly currentVersion?: string;
+  readonly latestVersion?: string;
+  readonly updateAvailable: boolean;
+}
+
+export interface RuntimeAuthStatus {
+  readonly runtimeId: string;
+  readonly authenticated: boolean;
+  readonly method?: string;
+  readonly accountLabel?: string;
+  readonly detail?: string;
+}
+
+export interface RuntimeOverviewEntry {
+  readonly id: string;
+  readonly descriptor: RuntimeDescriptor;
+  readonly probe: RuntimeProbeResult | null;
+  readonly binaryPath: string | null;
+}
+
+export interface RuntimesListResponse {
+  readonly runtimes: RuntimeOverviewEntry[];
+}
+
+export interface RuntimeProbeResponse {
+  readonly probes: RuntimeProbeResult[];
+  readonly runtimes: RuntimeOverviewEntry[];
+}
+
+export interface OarVersionStatus {
+  readonly packageName: string;
+  readonly installedVersion: string | null;
+  readonly latestVersion: string | null;
+  readonly updateAvailable: boolean;
+  readonly error?: string;
+}
+
+export interface RuntimeCheckUpdatesResponse {
+  readonly checkedAt: string;
+  readonly oarDriver: OarVersionStatus;
+  readonly runtimes: Record<string, RuntimeUpdateInfo | null>;
+}
+
+export interface RolePermissions {
+  readonly mode?: 'full-access' | 'read-only' | 'inherit';
+  readonly disallowedTools?: readonly string[];
+  readonly writablePaths?: readonly string[];
+}
+
+export interface AgentProfile {
+  readonly id: string;
+  readonly name: string;
+  readonly description: string;
+  readonly avatar?: string;
+  readonly systemPrompt?: string;
+  readonly appendSystemPrompt?: string;
+  readonly skillSlugs: readonly string[];
+  readonly mcpServerNames: readonly string[];
+  readonly permissions?: RolePermissions;
+  readonly preferredRuntimeId?: string;
+  readonly preferredModel?: string;
+  readonly compaction?: {
+    readonly autoCompactTokenLimit?: number;
+    readonly autoCompactPercent?: number;
+    readonly customPrompt?: string;
+  };
+  readonly nativeAutoMemory?: 'inherit' | 'off';
+  readonly pluginIds?: readonly string[];
+}
+
+export interface ProfileIssue {
+  readonly code: string;
+  readonly message: string;
+  readonly field?: string;
+}
+
+export interface ProfileValidation {
+  readonly valid: boolean;
+  readonly issues: readonly ProfileIssue[];
+}
+
+export interface RolesResponse {
+  readonly roles: AgentProfile[];
+  readonly avatars: string[];
+}
+
+export interface RoleUpsertResponse {
+  readonly role: AgentProfile;
+  readonly compatibility: ProfileValidation | null;
+}
+
+export interface RoleValidateResponse {
+  readonly profile?: AgentProfile;
+  readonly runtimeId: string;
+  readonly capabilitiesAvailable?: boolean;
+  readonly valid: boolean;
+  readonly issues: readonly ProfileIssue[];
+}
+
+export interface SkillEntry {
+  readonly slug: string;
+  readonly name: string;
+  readonly description: string;
+  readonly sourceDir: string;
+  readonly source?: 'managed' | 'external' | 'host';
+  readonly registeredAt?: string;
+}
+
+export interface HostSkill extends SkillEntry {
+  readonly skillMdPath?: string;
+  readonly rootDir?: string;
+}
+
+export interface SkillListResponse {
+  readonly skills: SkillEntry[];
+}
+
+export interface SkillDetailResponse {
+  readonly skill: SkillEntry;
+  readonly content: string;
+}
+
+export interface SkillsHostDiscoverResponse {
+  readonly skills: HostSkill[];
+}
+
+export type McpValue =
+  | { readonly kind: 'literal'; readonly value: string }
+  | { readonly kind: 'secret'; readonly secretKey: string };
+
+export interface McpStdioServerRecord {
+  readonly name: string;
+  readonly description?: string;
+  readonly transport: 'stdio';
+  readonly command: string;
+  readonly args?: readonly string[];
+  readonly env?: Readonly<Record<string, McpValue>>;
+}
+
+export interface McpHttpServerRecord {
+  readonly name: string;
+  readonly description?: string;
+  readonly transport: 'http';
+  readonly url: string;
+  readonly headers?: Readonly<Record<string, McpValue>>;
+}
+
+export type McpServerRecord = McpStdioServerRecord | McpHttpServerRecord;
+
+export interface McpProbeTool {
+  readonly name: string;
+  readonly description?: string;
+  readonly inputSchema?: unknown;
+}
+
+export interface McpProbeResult {
+  readonly ok: boolean;
+  readonly transport: 'stdio' | 'http';
+  readonly serverInfo?: { readonly name?: string; readonly version?: string };
+  readonly protocolVersion?: string;
+  readonly tools: readonly McpProbeTool[];
+  readonly durationMs: number;
+  readonly error?: string;
+}
+
+export interface DiscoveredHostMcp {
+  readonly sourcePath: string;
+  readonly name: string;
+  readonly transport: 'stdio' | 'http';
+  readonly command?: string;
+  readonly args?: readonly string[];
+  readonly url?: string;
+  readonly envKeys?: readonly string[];
+  readonly headerNames?: readonly string[];
+  readonly sensitiveKeys: readonly string[];
+}
+
+export interface McpListResponse {
+  readonly mcps: McpServerRecord[];
+}
+
+export interface McpHostDiscoverResponse {
+  readonly mcps: DiscoveredHostMcp[];
+}
+
+export interface SecretKeysResponse {
+  readonly keys: string[];
+}
+
+export interface RemoteDeviceSummary {
+  readonly deviceId: string;
+  readonly label: string;
+  readonly userAgentSummary: string;
+  readonly createdAt: string;
+  readonly lastSeenAt: string;
+  readonly revokedAt?: string;
+}
+
+export interface RemoteAddress {
+  readonly host: string;
+  readonly kind: 'lan' | 'tailscale';
+  readonly label: string;
+}
+
+export interface RemoteStatus {
+  readonly authMode: AuthMode;
+  readonly remoteEnabled: boolean;
+  readonly machineLabel: string;
+  readonly addresses: readonly RemoteAddress[];
+  readonly currentDevice?: RemoteDeviceSummary;
+  readonly devices: readonly RemoteDeviceSummary[];
+}
+
+export interface PairingCreateResponse {
+  readonly pairingId: string;
+  readonly token: string;
+  readonly code: string;
+  readonly expiresAt: string;
+}
+
+export interface PairingClaimResponse {
+  readonly deviceId: string;
+  readonly label: string;
+  readonly expiresAt: string;
+}
+
+export interface AgentAttachment {
+  readonly path: string;
+  readonly mediaType?: string;
+  readonly kind?: 'image' | 'text' | 'file';
+  readonly lines?: string;
+}
+
+export interface QueuedInput {
+  readonly queueId: string;
+  readonly text: string;
+  readonly attachments?: readonly AgentAttachment[];
+  readonly images?: readonly { readonly path: string; readonly mediaType?: string }[];
+  readonly enqueuedAt: string;
+}
+
+export interface ChatSummary {
+  readonly id: string;
+  readonly sessionId: string;
+  readonly title: string;
+  readonly pinned: boolean;
+  readonly archived: boolean;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+  readonly runtimeId: string;
+  readonly cwd: string;
+  readonly profileId?: string;
+  readonly model: string | null;
+  readonly effort: string | null;
+  readonly turnCount: number;
+  readonly running: boolean;
+  readonly status: 'idle' | 'running';
+}
+
+export interface ChatState {
+  readonly sessionId: string;
+  readonly runtimeId: string;
+  readonly cwd: string;
+  readonly profileId?: string;
+  readonly model: string | null;
+  readonly effort: string | null;
+  readonly turnCount: number;
+  readonly nativeCursors: Readonly<Record<string, unknown>>;
+  readonly queuedInputs: readonly QueuedInput[];
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+export interface LedgerToolSummary {
+  readonly callId: string;
+  readonly toolName: string;
+  readonly status: 'started' | 'completed' | 'failed';
+  readonly preview: string;
+  readonly blobId?: string;
+}
+
+export interface LedgerTurnCompleted {
+  readonly kind: 'turn_completed';
+  readonly seq: number;
+  readonly turnNumber: number;
+  readonly turnId: string;
+  readonly runtimeId: string;
+  readonly model: string | null;
+  readonly userText: string;
+  readonly attachments?: readonly AgentAttachment[];
+  readonly assistantText: string;
+  readonly toolSummaries: readonly LedgerToolSummary[];
+  readonly fileChanges?: readonly { readonly path: string; readonly kind: 'add' | 'modify' | 'delete' }[];
+  readonly usage?: unknown;
+  readonly timestamp: string;
+}
+
+export interface LedgerCompactionCheckpoint {
+  readonly kind: 'compaction_checkpoint';
+  readonly seq: number;
+  readonly coveredThroughTurn: number;
+  readonly runtimeId: string;
+  readonly visibility: 'plaintext' | 'encrypted_or_opaque';
+  readonly summaryText: string | null;
+  readonly preTokens?: number;
+  readonly postTokens?: number;
+  readonly timestamp: string;
+}
+
+export interface LedgerRuntimeSwitched {
+  readonly kind: 'runtime_switched';
+  readonly seq: number;
+  readonly fromRuntimeId: string;
+  readonly toRuntimeId: string;
+  readonly atTurnNumber: number;
+  readonly reason?: string;
+  readonly timestamp: string;
+}
+
+export type LedgerEntry =
+  | LedgerTurnCompleted
+  | LedgerCompactionCheckpoint
+  | LedgerRuntimeSwitched;
+
+export interface PendingAskUserQuestion {
+  readonly id?: string;
+  readonly question: string;
+  readonly options?: readonly string[];
+  readonly multiSelect?: boolean;
+}
+
+export interface PendingAskUser {
+  readonly requestId: string;
+  readonly sessionId: string;
+  readonly questions: readonly PendingAskUserQuestion[];
+  readonly createdAt?: string;
+}
+
+export interface ChatDetailResponse {
+  readonly chat: ChatSummary;
+  readonly state: ChatState;
+  readonly running: boolean;
+  readonly ledger: readonly LedgerEntry[];
+  readonly pendingAskUser: PendingAskUser | null;
+  readonly pendingAskUsers?: readonly PendingAskUser[];
+  readonly queuedInputs: readonly QueuedInput[];
+}
+
+export interface ChatListResponse {
+  readonly chats: ChatSummary[];
+}
+
+export interface ChatCreateResponse {
+  readonly chat: ChatSummary;
+  readonly state: ChatState;
+  readonly id: string;
+  readonly sessionId: string;
+}
+
+export interface SwitchRuntimeResponse {
+  readonly state: ChatState;
+  readonly handoffStrategy: 'native_inject_or_delta' | 'budgeted_envelope';
+  readonly handoffNotice: {
+    readonly fromRuntimeId: string;
+    readonly toRuntimeId: string;
+    readonly handoffStrategy: 'native_inject_or_delta' | 'budgeted_envelope';
+    readonly strategy?: 'native_inject_or_delta' | 'budgeted_envelope';
+    readonly message: string;
+  };
+}
+
+export interface LedgerSearchResponse {
+  readonly query: string;
+  readonly hits: readonly {
+    readonly entry: LedgerEntry;
+    readonly snippet: string;
+    readonly turnNumber?: number;
+  }[];
+}
+
+export interface CompactionResponse {
+  readonly accepted: boolean;
+  readonly reason?: string;
+  readonly checkpoint?: {
+    readonly summaryText?: string | null;
+    readonly visibility?: string;
+  };
+  readonly ledgerEntry?: LedgerEntry;
+}
+
+export interface ChatSseEvent {
+  readonly seq: number;
+  readonly kind: string;
+  readonly sessionId?: string;
+  readonly text?: string;
+  readonly status?: string;
+  readonly running?: boolean;
+  readonly requestId?: string;
+  readonly questions?: readonly PendingAskUserQuestion[];
+  readonly queuedInputs?: readonly QueuedInput[];
+  readonly result?: unknown;
+  readonly error?: string;
+  readonly fromRuntimeId?: string;
+  readonly toRuntimeId?: string;
+  readonly atTurnNumber?: number;
+  readonly [key: string]: unknown;
+}
+
+export interface WorkspaceTreeEntry {
+  readonly name: string;
+  readonly path: string;
+  readonly kind: 'file' | 'dir';
+  readonly size: number;
+  readonly ignoredOrHeavy: boolean;
+}
+
+export interface WorkspaceTreeResponse {
+  readonly root: string;
+  readonly path: string;
+  readonly entries: readonly WorkspaceTreeEntry[];
+}
+
+export interface WorkspaceFileResponse {
+  readonly root: string;
+  readonly path: string;
+  readonly size: number;
+  readonly truncated: boolean;
+  readonly binary: boolean;
+  readonly content: string;
+}
+
+export interface WorkspaceGitStatus {
+  readonly isGitRepo: boolean;
+  readonly branch: string | null;
+  readonly files: readonly { readonly path: string; readonly status: string }[];
+}
+
+export interface WorkspaceGitDiff {
+  readonly isGitRepo: boolean;
+  readonly path: string | null;
+  readonly diff: string;
+  readonly truncated: boolean;
+  readonly untracked?: boolean;
+}
+
+export interface PermissionPolicy {
+  readonly mode?: 'read-only' | 'inherit' | 'full-access';
+  readonly disallowedTools?: readonly string[];
+  readonly writablePaths?: readonly string[];
+}
+
+export interface AuthorityPolicy {
+  readonly [key: string]: unknown;
+}
+
+export interface TaskSpaceSeat {
+  readonly seatId: string;
+  readonly name: string;
+  readonly roleTitle?: string;
+  readonly runtimeId: string;
+  readonly profileId?: string;
+  readonly model?: string;
+  readonly effort?: string;
+  readonly maxConcurrent: number;
+  readonly onHold: boolean;
+  readonly permissions?: PermissionPolicy;
+  readonly authority?: AuthorityPolicy;
+  readonly createdAt?: string;
+  readonly updatedAt?: string;
+  readonly avatar?: string;
+  readonly profile?: {
+    readonly id: string;
+    readonly name: string;
+    readonly avatar: string | null;
+    readonly permissions: RolePermissions | null;
+  } | null;
+}
+
+export interface DispatchLease {
+  readonly dispatchId: string;
+  readonly taskId: string;
+  readonly seatId: string;
+  readonly leaseEpoch: number;
+  readonly attemptNumber: number;
+  readonly status: string;
+  readonly retryOf?: string;
+  readonly worktreeLeaseId?: string;
+  readonly summary?: string;
+  readonly artifacts?: readonly string[];
+  readonly fenceReason?: string;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+  readonly reportedAt?: string;
+}
+
+export interface WorkspaceLease {
+  readonly leaseId: string;
+  readonly baseDir: string;
+  readonly cwd: string;
+  readonly ownerId: string;
+  readonly isolation: 'shared' | 'worktree';
+  readonly access: 'read-only' | 'full-access';
+  readonly branchName?: string;
+  readonly worktreeDir?: string;
+  readonly status: 'active' | 'released';
+  readonly worktreeFate?: 'removed' | 'kept' | 'kept_dirty';
+  readonly createdAt: string;
+  readonly releasedAt?: string;
+}
+
+export type TaskStatus =
+  | 'pending'
+  | 'ready'
+  | 'in_progress'
+  | 'in_review'
+  | 'completed'
+  | 'failed'
+  | 'blocked'
+  | 'cancelled';
+
+export interface TaskRecord {
+  readonly taskId: string;
+  readonly title: string;
+  readonly spec: string;
+  readonly deps: readonly string[];
+  readonly assigneeSeatId?: string;
+  readonly requiresReview: boolean;
+  readonly status: TaskStatus;
+  readonly revision: number;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+  readonly latestDispatchId?: string;
+  readonly activeDispatchId?: string;
+  readonly blockedByGateId?: string;
+  readonly summary?: string;
+  readonly artifacts?: readonly string[];
+  readonly reviewerSeatId?: string;
+  readonly reviewSummary?: string;
+  readonly completedAt?: string;
+  readonly reopenedAt?: string;
+  readonly latestDispatch?: DispatchLease | null;
+  readonly worktreeLease?: WorkspaceLease;
+  readonly worktreeCwd?: string;
+}
+
+export interface DecisionGate {
+  readonly gateId: string;
+  readonly kind: 'approval' | 'clarification' | 'review' | 'escalation';
+  readonly question: string;
+  readonly options?: readonly string[];
+  readonly requestedBySeatId?: string;
+  readonly taskId?: string;
+  readonly status: 'pending' | 'resolved' | 'cancelled';
+  readonly resolution?: string;
+  readonly chosenOption?: string;
+  readonly resolvedBy?: string;
+  readonly reason?: string;
+  readonly createdAt: string;
+  readonly resolvedAt?: string;
+  readonly cancelledAt?: string;
+}
+
+export interface BlackboardEntry {
+  readonly key: string;
+  readonly value: unknown;
+  readonly authorSeatId: string;
+  readonly revision: number;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+export interface TaskSpaceRecord {
+  readonly spaceId: string;
+  readonly title: string;
+  readonly projectPath: string;
+  readonly runId: string;
+  readonly archived: boolean;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+export interface TaskSpaceSummary extends TaskSpaceRecord {
+  readonly totalTasks: number;
+  readonly inProgress: number;
+  readonly inReview: number;
+  readonly openGates: number;
+  readonly completed: number;
+  readonly counts?: {
+    readonly totalTasks: number;
+    readonly inProgress: number;
+    readonly inReview: number;
+    readonly openGates: number;
+    readonly completed: number;
+  };
+  readonly running?: boolean;
+}
+
+export interface TaskSpaceSnapshot {
+  readonly space: TaskSpaceRecord;
+  readonly spaceId: string;
+  readonly runId: string;
+  readonly runState: {
+    readonly runId: string;
+    readonly objective: string;
+    readonly defaultCwd?: string;
+    readonly createdAt?: string;
+    readonly updatedAt?: string;
+    readonly [key: string]: unknown;
+  };
+  readonly isRunning: boolean;
+  readonly seats: readonly TaskSpaceSeat[];
+  readonly tasks: readonly TaskRecord[];
+  readonly convergence: 'empty' | 'all_done' | 'blocked' | 'active';
+  readonly dispatches: readonly DispatchLease[];
+  readonly worktreeLeases: readonly WorkspaceLease[];
+  readonly gates: readonly DecisionGate[];
+  readonly blackboard: readonly BlackboardEntry[];
+}
+
+export interface TaskSpaceListResponse {
+  readonly spaces: TaskSpaceSummary[];
+}
+
+export interface TaskSpaceDiffResponse {
+  readonly diffStat: {
+    readonly leaseId: string;
+    readonly cwd: string;
+    readonly changedFiles: readonly {
+      readonly path: string;
+      readonly status: string;
+      readonly additions: number;
+      readonly deletions: number;
+    }[];
+    readonly totalAdditions: number;
+    readonly totalDeletions: number;
+    readonly clean: boolean;
+  };
+  readonly patch: string;
+  readonly patchTruncated?: boolean;
+  readonly baseCommit: string | null;
+  readonly headCommit: string | null;
+  readonly leaseId: string;
+  readonly cwd: string | null;
+}
+
+export interface OrchestrationSseEvent {
+  readonly seq: number;
+  readonly runId?: string;
+  readonly kind: string;
+  readonly type?: string;
+  readonly payload?: Readonly<Record<string, unknown>>;
+  readonly timestamp?: string;
+}
