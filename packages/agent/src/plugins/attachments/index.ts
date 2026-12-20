@@ -200,6 +200,9 @@ export function createAttachmentsPlugin(
       }
       const budget = { total: 0 };
       const addedImages: Array<{ readonly path: string; readonly mediaType?: string }> = [];
+      const supportsNativeImages =
+        ctx.runtimeSession.capabilities?.images !== false &&
+        ctx.runtimeCapabilities?.images !== false;
       let outgoingText = ctx.outgoingText;
       let changed = false;
       const appendBlock = (block: string): void => {
@@ -224,7 +227,7 @@ export function createAttachmentsPlugin(
               `Invalid or unsupported image attachment: ${attachment.path}`
             );
           }
-          if (ctx.runtimeCapabilities?.images !== false) {
+          if (supportsNativeImages) {
             addedImages.push({ path: resolvedPath, mediaType });
           } else {
             appendBlock(

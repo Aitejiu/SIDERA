@@ -129,6 +129,7 @@ function wrapSession(l1: L1RuntimeSession): RuntimeSessionPort {
       readonly timeoutMs?: number;
       readonly signal?: AbortSignal;
     }): Promise<RuntimeCompactionOutcome> => {
+      lastCheckpoint = null;
       const result = await compactFn.call(l1, options);
       if (result.checkpoint) {
         lastCheckpoint = result.checkpoint;

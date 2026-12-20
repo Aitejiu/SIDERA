@@ -84,12 +84,12 @@ function formatAnswers(request: AskUserRequest, response: AskUserResponse): stri
 export function createAskUserPlugin(options: AskUserPluginOptions): AgentPlugin {
   const serverName = options.serverName ?? 'sidera_ask_user';
   const timeoutMs = options.timeoutMs ?? 300_000;
-  let server: LocalHttpMcpServer | null = null;
+  const servers = new Map<string, LocalHttpMcpServer>();
   let counter = 0;
 
-  const closeServer = async (): Promise<void> => {
-    const current = server;
-    server = null;
+  const closeSessionServer = async (sessionId: string): Promise<void> => {
+    const current = servers.get(sessionId);
+    servers.delete(sessionId);
     if (current) await current.close();
   };
 
@@ -97,8 +97,9 @@ export function createAskUserPlugin(options: AskUserPluginOptions): AgentPlugin 
     id: 'ask-user',
 
     async onBeforeMount(ctx) {
-      await closeServer();
-      server = await startLocalHttpMcpServer({
+      const sessionId = ctx.sessionId;
+      await closeSessionServer(sessionId);
+      const server = await startLocalHttpMcpServer({
         name: serverName,
         version: '0.2.0',
         tools: [
@@ -134,10 +135,10 @@ export function createAskUserPlugin(options: AskUserPluginOptions): AgentPlugin 
           if (questions.length === 0) {
             return { text: 'ask_user requires a non-empty questions array', isError: true };
           }
-          const requestId = `ask-${ctx.sessionId}-${++counter}-${randomUUID().slice(0, 8)}`;
+          const requestId = `ask-${sessionId}-${++counter}-${randomUUID().slice(0, 8)}`;
           const request: AskUserRequest = {
             requestId,
-            sessionId: ctx.sessionId,
+            sessionId,
             questions
           };
           const response = await withTimeout(
@@ -148,14 +149,15 @@ export function createAskUserPlugin(options: AskUserPluginOptions): AgentPlugin 
           return { text: formatAnswers(request, response) };
         }
       });
+      servers.set(sessionId, server);
       ctx.addMcpServer(server.toMcpServerConfig());
       ctx.appendSystemPrompt(
         'When you need clarification or a user choice, call the ask_user MCP tool with structured questions.'
       );
     },
 
-    async onDispose() {
-      await closeServer();
+    async onDispose(ctx) {
+      await closeSessionServer(ctx.sessionId);
     }
   };
 }

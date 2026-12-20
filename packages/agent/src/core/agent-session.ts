@@ -263,7 +263,7 @@ class AgentSessionImpl implements AgentSession {
     for (const plugin of plugins) {
       if (!plugin.onDispose) continue;
       try {
-        await plugin.onDispose();
+        await plugin.onDispose({ sessionId: this.id });
       } catch {
         // Continue disposing remaining plugins and runtime resources.
       }
@@ -947,6 +947,7 @@ class AgentSessionImpl implements AgentSession {
     if (typeof runtimeSession.compact !== 'function') {
       return { accepted: false, reason: 'Runtime does not support compaction' };
     }
+    this.lastRuntimeCheckpoint = null;
     const outcome = await runtimeSession.compact({
       ...(options?.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
       ...(options?.signal !== undefined ? { signal: options.signal } : {})

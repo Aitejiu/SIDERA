@@ -3,10 +3,13 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
+  buildHandoffInjectionItems,
   buildHandoffPromptEnvelope,
   computeHandoffByteBudget,
   createAgentWorkspace,
   createFakeRuntime,
+  createHandoffPlugin,
+  createSideraRuntimeAdapter,
   DEFAULT_HANDOFF_MAX_BYTES,
   planConversationHandoff,
   renderHandoffTurn,
@@ -14,6 +17,8 @@ import {
   type AgentSessionEvent,
   type LedgerEntry,
   type LedgerTurnCompletedEntry,
+  type RuntimeCompactionCheckpoint,
+  type RuntimePort,
   type SessionState
 } from '../src/index.js';
 
@@ -69,6 +74,15 @@ async function mcpPost(
     status: response.status,
     json: text.length > 0 ? (JSON.parse(text) as Record<string, any>) : null
   };
+}
+
+async function fetchFails(url: string): Promise<boolean> {
+  try {
+    await fetch(url, { method: 'POST', body: '{}' });
+    return false;
+  } catch {
+    return true;
+  }
 }
 
 describe('L2-B handoff planner, ledger MCP, and cross-CLI orchestration', () => {
@@ -142,6 +156,28 @@ describe('L2-B handoff planner, ledger MCP, and cross-CLI orchestration', () => 
     const authHeader = ledgerConfig.headers?.Authorization;
     expect(authHeader).toMatch(/^Bearer [0-9a-f]{48}$/);
     const token = authHeader!.slice('Bearer '.length);
+
+    const unauthGet = await fetch(ledgerConfig.url, { method: 'GET' });
+    expect(unauthGet.status).toBe(401);
+    const unauthDelete = await fetch(ledgerConfig.url, { method: 'DELETE' });
+    expect(unauthDelete.status).toBe(401);
+    const unauthPost = await fetch(ledgerConfig.url, { method: 'POST', body: '{}' });
+    expect(unauthPost.status).toBe(401);
+    const wrongBearerDelete = await fetch(ledgerConfig.url, {
+      method: 'DELETE',
+      headers: { Authorization: 'Bearer wrong-token' }
+    });
+    expect(wrongBearerDelete.status).toBe(401);
+    const authedGet = await fetch(ledgerConfig.url, {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${token}` }
+    });
+    expect(authedGet.status).toBe(405);
+    const authedDelete = await fetch(ledgerConfig.url, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${token}` }
+    });
+    expect(authedDelete.status).toBe(204);
 
     const injected = fake.getInjectedHistory(codexOpen.sessionId);
     expect(injected.length).toBeGreaterThanOrEqual(6);
@@ -328,6 +364,87 @@ describe('L2-B handoff planner, ledger MCP, and cross-CLI orchestration', () => 
     await workspace.dispose();
   });
 
+  it('isolates shared createHandoffPlugin ledger MCP servers across concurrent sessions', async () => {
+    const dataDir = makeTempDir('sdr-l2b-handoff-shared-');
+    const cwd = makeTempDir('sdr-l2b-handoff-shared-cwd-');
+    const fake = createFakeRuntime({
+      turns: [
+        { matchText: 's1 first', replyText: 'r1' },
+        { matchText: 's1 second', replyText: 'r2' },
+        { matchText: 's2 first', replyText: 'r3' },
+        { matchText: 's2 second', replyText: 'r4' }
+      ]
+    });
+    const workspace = createAgentWorkspace({
+      dataDir,
+      runtime: fake,
+      handoff: false,
+      plugins: [createHandoffPlugin()]
+    });
+    const s1 = await workspace.openSession({ cwd, runtimeId: 'claude' });
+    await s1.send('s1 first');
+    await s1.switchRuntime('codex');
+    await s1.send('s1 second');
+    const s1Open = fake.getLastOpenedSession('codex')!;
+    const ledger1Config = s1Open.options.mcp?.servers.find(
+      (server) => server.name === 'sidera_ledger'
+    );
+    if (!ledger1Config || ledger1Config.transport !== 'http') {
+      throw new Error('missing s1 ledger MCP');
+    }
+    const token1 = ledger1Config.headers?.Authorization?.slice('Bearer '.length);
+    expect(token1).toMatch(/^[0-9a-f]{48}$/);
+
+    const s2 = await workspace.openSession({ cwd, runtimeId: 'claude' });
+    await s2.send('s2 first');
+    await s2.switchRuntime('codex');
+    await s2.send('s2 second');
+    const s2Open = fake.getLastOpenedSession('codex')!;
+    const ledger2Config = s2Open.options.mcp?.servers.find(
+      (server) => server.name === 'sidera_ledger'
+    );
+    if (!ledger2Config || ledger2Config.transport !== 'http') {
+      throw new Error('missing s2 ledger MCP');
+    }
+    const token2 = ledger2Config.headers?.Authorization?.slice('Bearer '.length);
+    expect(token2).toMatch(/^[0-9a-f]{48}$/);
+    expect(ledger1Config.url).not.toBe(ledger2Config.url);
+
+    const [s1List, s2Read] = await Promise.all([
+      mcpPost(ledger1Config.url, token1!, {
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'tools/list',
+        params: {}
+      }),
+      mcpPost(ledger2Config.url, token2!, {
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'tools/call',
+        params: { name: 'ledger_read', arguments: { limit: 10 } }
+      })
+    ]);
+    expect(s1List.status).toBe(200);
+    expect(s1List.json?.result?.tools).toHaveLength(3);
+    expect(s2Read.status).toBe(200);
+    expect(s2Read.json?.result?.content?.[0]?.text).toContain('User: s2 first');
+
+    await s2.dispose();
+    expect(await fetchFails(ledger2Config.url)).toBe(true);
+    const s1ReadAfter = await mcpPost(ledger1Config.url, token1!, {
+      jsonrpc: '2.0',
+      id: 3,
+      method: 'tools/call',
+      params: { name: 'ledger_read', arguments: { limit: 10 } }
+    });
+    expect(s1ReadAfter.status).toBe(200);
+    expect(s1ReadAfter.json?.result?.content?.[0]?.text).toContain('User: s1 first');
+
+    await s1.dispose();
+    expect(await fetchFails(ledger1Config.url)).toBe(true);
+    await workspace.dispose();
+  });
+
   it('uses plaintext compaction checkpoints and falls back to plaintext ledger turns for opaque checkpoints', () => {
     const turns = [
       makeTurn(1, 'claude', 'user 1', 'assistant 1'),
@@ -389,6 +506,25 @@ describe('L2-B handoff planner, ledger MCP, and cross-CLI orchestration', () => 
     expect(fallbackPlan.compactionSummary).toBeUndefined();
     expect(fallbackPlan.selectedTurns.map((turn) => turn.turnNumber)).toEqual([1, 2, 3]);
 
+    const tightPlan = planConversationHandoff({
+      state: baseState,
+      runtimeId: 'codex',
+      ledger: turns,
+      maxBudgetBytes: Buffer.byteLength(renderHandoffTurn(turns[2]!), 'utf8')
+    });
+    expect(tightPlan.mode).toBe('new_runtime');
+    if (tightPlan.mode !== 'new_runtime') throw new Error('unexpected plan');
+    expect(tightPlan.omittedTurnCount).toBeGreaterThan(0);
+    const injectionItems = buildHandoffInjectionItems(tightPlan);
+    expect(injectionItems.length % 2).toBe(0);
+    expect(injectionItems.map((item) => item.role)).toEqual(
+      injectionItems.map((_, index) => (index % 2 === 0 ? 'user' : 'assistant'))
+    );
+    expect(injectionItems.at(-2)?.role).toBe('user');
+    expect(injectionItems.at(-2)?.text).toContain('omitted');
+    expect(injectionItems.at(-1)?.role).toBe('assistant');
+    expect(injectionItems.at(-1)?.text).toContain('Acknowledged omitted earlier turns');
+
     expect(
       planConversationHandoff({
         state: { ...baseState, turnCount: 0 },
@@ -414,5 +550,152 @@ describe('L2-B handoff planner, ledger MCP, and cross-CLI orchestration', () => 
         ledger: turns
       })
     ).toEqual({ mode: 'native_resume' });
+  });
+
+  it('clears stale plaintext checkpoints so a later opaque compact records encrypted_or_opaque/null', async () => {
+    const dataDir = makeTempDir('sdr-l2b-compact-stale-');
+    const cwd = makeTempDir('sdr-l2b-compact-stale-cwd-');
+    const fake = createFakeRuntime({
+      turns: [
+        { matchText: 'turn one', replyText: 'assistant one' },
+        { matchText: 'turn two', replyText: 'assistant two' },
+        { matchText: 'turn three', replyText: 'assistant three' },
+        { matchText: 'turn four', replyText: 'assistant four' }
+      ]
+    });
+    let compactCount = 0;
+    let currentCheckpoint: RuntimeCompactionCheckpoint | null = null;
+    const runtime: RuntimePort = {
+      ...fake,
+      async openSession(options) {
+        const session = await fake.openSession(options);
+        return {
+          ...session,
+          async compact() {
+            compactCount += 1;
+            if (compactCount === 1) {
+              currentCheckpoint = {
+                visibility: 'plaintext',
+                summaryText: 'SUMMARY-TURN-2'
+              };
+              return { accepted: true, checkpoint: currentCheckpoint };
+            }
+            currentCheckpoint = null;
+            return { accepted: true };
+          },
+          lastCompactionCheckpoint() {
+            return currentCheckpoint;
+          }
+        };
+      }
+    };
+    const workspace = createAgentWorkspace({ dataDir, runtime, handoff: false });
+    const session = await workspace.openSession({ cwd, runtimeId: 'claude' });
+    await session.send('turn one');
+    await session.send('turn two');
+    const firstCompact = await session.compact();
+    expect(firstCompact.accepted).toBe(true);
+    expect(firstCompact.checkpoint).toMatchObject({
+      visibility: 'plaintext',
+      summaryText: 'SUMMARY-TURN-2'
+    });
+
+    await session.send('turn three');
+    await session.send('turn four');
+    const secondCompact = await session.compact();
+    expect(secondCompact.accepted).toBe(true);
+    expect(secondCompact.checkpoint).toBeUndefined();
+
+    const checkpoints = (await session.readLedger()).filter(
+      (entry): entry is Extract<LedgerEntry, { readonly kind: 'compaction_checkpoint' }> =>
+        entry.kind === 'compaction_checkpoint'
+    );
+    expect(checkpoints).toHaveLength(2);
+    expect(checkpoints[0]).toMatchObject({
+      coveredThroughTurn: 2,
+      visibility: 'plaintext',
+      summaryText: 'SUMMARY-TURN-2'
+    });
+    expect(checkpoints[1]).toMatchObject({
+      coveredThroughTurn: 4,
+      visibility: 'encrypted_or_opaque',
+      summaryText: null
+    });
+
+    await session.dispose();
+    await workspace.dispose();
+  });
+
+  it('sidera-runtime adapter clears its cached compaction checkpoint before each compact call', async () => {
+    const listeners = new Set<(event: Record<string, unknown>) => void>();
+    let mode: 'plaintext' | 'opaque' = 'plaintext';
+    const emit = (event: Record<string, unknown>): void => {
+      for (const listener of [...listeners]) listener(event);
+    };
+    const l1Session = {
+      id: 'l1-session',
+      runtimeId: 'claude',
+      profileDir: '/tmp/profile',
+      effectivePermissions: { requestedMode: 'full-access', mechanism: 'bypass' },
+      capabilities: { durableQueue: true, attribution: 'attributed', images: true },
+      async prompt() {
+        return { accepted: true };
+      },
+      async queue() {
+        return { accepted: true };
+      },
+      async abort() {
+        return { accepted: true };
+      },
+      async dispose() {},
+      events(observer: (event: Record<string, unknown>) => void) {
+        listeners.add(observer);
+        return () => {
+          listeners.delete(observer);
+        };
+      },
+      usage: () => ({ value: { total: null }, seq: 0 }),
+      contextUsage: () => ({ value: null, seq: 0 }),
+      model: () => ({ value: null, seq: 0 }),
+      async compact() {
+        if (mode === 'plaintext') {
+          const checkpoint = { visibility: 'plaintext', summaryText: 'SUMMARY-TURN-2' };
+          emit({
+            seq: 1,
+            kind: 'compaction',
+            phase: 'ended',
+            checkpoint,
+            agentPath: []
+          });
+          return { accepted: true, checkpoint };
+        }
+        emit({ seq: 2, kind: 'compaction', phase: 'ended', agentPath: [] });
+        return { accepted: true };
+      }
+    };
+    const adapter = createSideraRuntimeAdapter(
+      { openSession: async () => l1Session } as unknown as Parameters<
+        typeof createSideraRuntimeAdapter
+      >[0]
+    );
+    const wrapped = await adapter.openSession({
+      runtimeId: 'claude',
+      cwd: '/tmp',
+      profileRoot: '/tmp/profile'
+    });
+    const first = await wrapped.compact!();
+    expect(first.checkpoint).toMatchObject({
+      visibility: 'plaintext',
+      summaryText: 'SUMMARY-TURN-2'
+    });
+    expect(wrapped.lastCompactionCheckpoint()).toMatchObject({
+      summaryText: 'SUMMARY-TURN-2'
+    });
+    mode = 'opaque';
+    const second = await wrapped.compact!();
+    expect(second.accepted).toBe(true);
+    expect(second.checkpoint).toBeUndefined();
+    expect(wrapped.lastCompactionCheckpoint()).toBeNull();
+    await wrapped.dispose();
   });
 });

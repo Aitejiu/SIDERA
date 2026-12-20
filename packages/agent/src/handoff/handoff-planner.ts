@@ -328,6 +328,10 @@ export function buildHandoffInjectionItems(
   const note = omittedTurnsNote(plan.omittedTurnCount);
   if (note) {
     items.push({ role: 'user', text: note });
+    items.push({
+      role: 'assistant',
+      text: 'Acknowledged omitted earlier turns; I can query sidera_ledger MCP tools if needed.'
+    });
   }
   return items;
 }

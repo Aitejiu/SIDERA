@@ -32,39 +32,40 @@ export interface CreateHandoffPluginOptions {
 
 export function createHandoffPlugin(options: CreateHandoffPluginOptions = {}): AgentPlugin {
   const serverName = options.serverName ?? 'sidera_ledger';
-  let server: LocalHttpMcpServer | null = null;
-  let handledRuntimeSessionId: string | null = null;
+  const servers = new Map<string, LocalHttpMcpServer>();
+  const handledRuntimeSessionBySession = new Map<string, string>();
 
-  const closeServer = async (): Promise<void> => {
-    const current = server;
-    server = null;
-    if (current) {
-      await current.close();
-    }
+  const closeSessionServer = async (sessionId: string): Promise<void> => {
+    const current = servers.get(sessionId);
+    servers.delete(sessionId);
+    if (current) await current.close();
   };
 
   return {
     id: 'sidera-handoff',
 
     async onBeforeMount(ctx: BeforeMountPluginContext): Promise<void> {
-      handledRuntimeSessionId = null;
-      await closeServer();
-      const entries = await ctx.sessionStore.readLedgerEntries(ctx.sessionId);
+      const sessionId = ctx.sessionId;
+      handledRuntimeSessionBySession.delete(sessionId);
+      await closeSessionServer(sessionId);
+      const entries = await ctx.sessionStore.readLedgerEntries(sessionId);
       const hasHistory =
         ctx.state.turnCount > 0 || entries.some((entry) => entry.kind === 'turn_completed');
       if (!hasHistory) return;
-      server = await startLedgerMcpServer({
-        sessionId: ctx.sessionId,
+      const server = await startLedgerMcpServer({
+        sessionId,
         sessionStore: ctx.sessionStore,
         serverName
       });
+      servers.set(sessionId, server);
       ctx.addMcpServer(server.toMcpServerConfig());
     },
 
     async onBeforePrompt(
       ctx: BeforePromptPluginContext
     ): Promise<PromptEnvelope | void> {
-      if (handledRuntimeSessionId === ctx.runtimeSession.id) {
+      const sessionId = ctx.sessionId;
+      if (handledRuntimeSessionBySession.get(sessionId) === ctx.runtimeSession.id) {
         return;
       }
       const plan = planConversationHandoff({
@@ -74,7 +75,7 @@ export function createHandoffPlugin(options: CreateHandoffPluginOptions = {}): A
       });
 
       if (plan.mode === 'none' || plan.mode === 'native_resume') {
-        handledRuntimeSessionId = ctx.runtimeSession.id;
+        handledRuntimeSessionBySession.set(sessionId, ctx.runtimeSession.id);
         return;
       }
 
@@ -85,7 +86,7 @@ export function createHandoffPlugin(options: CreateHandoffPluginOptions = {}): A
           const items = buildHandoffInjectionItems(plan);
           const result = await injectFn.call(ctx.runtimeSession, items);
           if (result.supported) {
-            handledRuntimeSessionId = ctx.runtimeSession.id;
+            handledRuntimeSessionBySession.set(sessionId, ctx.runtimeSession.id);
             ctx.emitHandoffApplied?.({
               mode: 'native_inject',
               ...(plan.fromRuntimeId !== undefined
@@ -99,7 +100,7 @@ export function createHandoffPlugin(options: CreateHandoffPluginOptions = {}): A
           }
         }
         const envelope = buildHandoffPromptEnvelope(plan);
-        handledRuntimeSessionId = ctx.runtimeSession.id;
+        handledRuntimeSessionBySession.set(sessionId, ctx.runtimeSession.id);
         ctx.emitHandoffApplied?.({
           mode: 'prompt_envelope',
           ...(plan.fromRuntimeId !== undefined ? { fromRuntimeId: plan.fromRuntimeId } : {}),
@@ -114,7 +115,7 @@ export function createHandoffPlugin(options: CreateHandoffPluginOptions = {}): A
       }
 
       const envelope = buildDeltaPromptEnvelope(plan, ctx.state.turnCount);
-      handledRuntimeSessionId = ctx.runtimeSession.id;
+      handledRuntimeSessionBySession.set(sessionId, ctx.runtimeSession.id);
       ctx.emitHandoffApplied?.({
         mode: 'delta_resume',
         ...(plan.fromRuntimeId !== undefined ? { fromRuntimeId: plan.fromRuntimeId } : {}),
@@ -129,9 +130,9 @@ export function createHandoffPlugin(options: CreateHandoffPluginOptions = {}): A
       };
     },
 
-    async onDispose(): Promise<void> {
-      handledRuntimeSessionId = null;
-      await closeServer();
+    async onDispose(ctx): Promise<void> {
+      handledRuntimeSessionBySession.delete(ctx.sessionId);
+      await closeSessionServer(ctx.sessionId);
     }
   };
 }

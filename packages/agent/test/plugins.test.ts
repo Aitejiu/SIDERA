@@ -12,6 +12,7 @@ import {
   createCompactionPlugin,
   createFakeRuntime,
   type AgentPlugin,
+  type AskUserRequest,
   type RuntimePort,
   type RuntimeStaticCapabilities
 } from '../src/index.js';
@@ -232,6 +233,95 @@ describe('L2-B dsh-style plugins and active plugin disposal', () => {
     expect(await fetchFails(newServer.url)).toBe(true);
   });
 
+  it('isolates shared askUserPlugin and basicMemoryPlugin MCP servers across concurrent sessions', async () => {
+    const dataDir = makeTempDir('sdr-l2b-shared-');
+    const cwd = makeTempDir('sdr-l2b-shared-cwd-');
+    const memoryFilePath = path.join(dataDir, 'memory.json');
+    const requests: AskUserRequest[] = [];
+    const fake = createFakeRuntime({
+      turns: [
+        { matchText: 's1 hello', replyText: 's1 reply' },
+        { matchText: 's2 hello', replyText: 's2 reply' }
+      ]
+    });
+    const workspace = createAgentWorkspace({
+      dataDir,
+      runtime: fake,
+      handoff: false,
+      plugins: [
+        createAskUserPlugin({
+          serverName: 'sidera_ask_user',
+          timeoutMs: 5_000,
+          handler: (request) => {
+            requests.push(request);
+            return { answers: { q1: `answer-${request.sessionId}` } };
+          }
+        }),
+        createBasicMemoryPlugin({ memoryFilePath, serverName: 'sidera_memory' })
+      ]
+    });
+    const s1 = await workspace.openSession({ cwd, runtimeId: 'claude' });
+    const s2 = await workspace.openSession({ cwd, runtimeId: 'codex' });
+    await s1.send('s1 hello');
+    await s2.send('s2 hello');
+    const open1 = fake.getLastOpenedSession('claude')!;
+    const open2 = fake.getLastOpenedSession('codex')!;
+    const ask1Config = open1.options.mcp?.servers.find((server) => server.name === 'sidera_ask_user');
+    const ask2Config = open2.options.mcp?.servers.find((server) => server.name === 'sidera_ask_user');
+    const mem1Config = open1.options.mcp?.servers.find((server) => server.name === 'sidera_memory');
+    const mem2Config = open2.options.mcp?.servers.find((server) => server.name === 'sidera_memory');
+    const ask1 = parseHttpServerConfig(ask1Config!);
+    const ask2 = parseHttpServerConfig(ask2Config!);
+    const mem1 = parseHttpServerConfig(mem1Config!);
+    const mem2 = parseHttpServerConfig(mem2Config!);
+    expect(ask1.url).not.toBe(ask2.url);
+    expect(mem1.url).not.toBe(mem2.url);
+
+    const [askCall1, askCall2] = await Promise.all([
+      mcpCall(ask1.url, ask1.token, 'ask_user', {
+        questions: [{ id: 'q1', question: 'Question for s1?' }]
+      }),
+      mcpCall(ask2.url, ask2.token, 'ask_user', {
+        questions: [{ id: 'q1', question: 'Question for s2?' }]
+      })
+    ]);
+    expect(askCall1.status).toBe(200);
+    expect(askCall2.status).toBe(200);
+    expect(askCall1.text).toContain(`answer-${s1.id}`);
+    expect(askCall2.text).toContain(`answer-${s2.id}`);
+    expect(requests.map((request) => request.sessionId).sort()).toEqual([s1.id, s2.id].sort());
+
+    const save = await mcpCall(mem1.url, mem1.token, 'memory_save', {
+      topic: 'shared',
+      fact: 'SHARED-CANARY-7'
+    });
+    expect(save.isError).toBe(false);
+    const [search1, search2] = await Promise.all([
+      mcpCall(mem1.url, mem1.token, 'memory_search', { query: 'SHARED-CANARY' }),
+      mcpCall(mem2.url, mem2.token, 'memory_search', { query: 'SHARED-CANARY' })
+    ]);
+    expect(search1.text).toContain('SHARED-CANARY-7');
+    expect(search2.text).toContain('SHARED-CANARY-7');
+
+    await s2.dispose();
+    expect(await fetchFails(ask2.url)).toBe(true);
+    expect(await fetchFails(mem2.url)).toBe(true);
+    const s1AskAfter = await mcpCall(ask1.url, ask1.token, 'ask_user', {
+      questions: [{ id: 'q1', question: 'Still alive?' }]
+    });
+    expect(s1AskAfter.status).toBe(200);
+    expect(s1AskAfter.text).toContain(`answer-${s1.id}`);
+    const s1MemAfter = await mcpCall(mem1.url, mem1.token, 'memory_search', {
+      query: 'SHARED-CANARY'
+    });
+    expect(s1MemAfter.text).toContain('SHARED-CANARY-7');
+
+    await s1.dispose();
+    expect(await fetchFails(ask1.url)).toBe(true);
+    expect(await fetchFails(mem1.url)).toBe(true);
+    await workspace.dispose();
+  });
+
   it('attachmentsPlugin attaches images natively or falls back to text, snapshots project files with SHA-256, and rejects symlink escapes', async () => {
     const dataDir = makeTempDir('sdr-l2b-attach-');
     const cwd = makeTempDir('sdr-l2b-attach-cwd-');
@@ -347,6 +437,69 @@ describe('L2-B dsh-style plugins and active plugin disposal', () => {
     ).toBe('inline @notes.txt#L2-L3');
     await inlineSession.dispose();
     await inlineWorkspace.dispose();
+  });
+
+  it('attachmentsPlugin honors live session images=false when static capability images is undefined', async () => {
+    const dataDir = makeTempDir('sdr-l2b-attach-live-');
+    const cwd = makeTempDir('sdr-l2b-attach-live-cwd-');
+    const imagePath = path.join(cwd, 'photo.png');
+    writeFile(
+      imagePath,
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x01])
+    );
+    const staticWithoutImages = { ...makeCapabilities(true), images: undefined };
+    const base = createFakeRuntime({
+      capabilities: { antigravity: staticWithoutImages },
+      turns: [{ matchText: 'inspect', replyText: 'inspected' }]
+    });
+    const liveFalseRuntime: RuntimePort = {
+      ...base,
+      async openSession(options) {
+        const session = await base.openSession(options);
+        return {
+          ...session,
+          capabilities: {
+            durableQueue: session.capabilities?.durableQueue ?? true,
+            attribution: session.capabilities?.attribution ?? 'attributed',
+            images: false,
+            ...(session.capabilities?.nativeMemory !== undefined
+              ? { nativeMemory: session.capabilities.nativeMemory }
+              : {})
+          }
+        };
+      }
+    };
+    const observed: Array<{
+      readonly images: readonly { readonly path: string; readonly mediaType?: string }[];
+      readonly outgoingText: string;
+    }> = [];
+    const workspace = createAgentWorkspace({
+      dataDir,
+      runtime: liveFalseRuntime,
+      handoff: false,
+      plugins: [
+        createAttachmentsPlugin(),
+        {
+          id: 'live-image-observer',
+          onBeforePrompt(ctx) {
+            observed.push({ images: ctx.images, outgoingText: ctx.outgoingText });
+          }
+        }
+      ]
+    });
+    const session = await workspace.openSession({ cwd, runtimeId: 'antigravity' });
+    const turn = await session.send('inspect', {
+      attachments: [{ path: 'photo.png', kind: 'image' }]
+    });
+    expect(turn.outcome).toBe('completed');
+    expect(observed.at(-1)?.images).toEqual([]);
+    expect(observed.at(-1)?.outgoingText).toContain('[attached-image path=');
+    expect(observed.at(-1)?.outgoingText).toContain('mediaType="image/png"');
+    expect(observed.at(-1)?.outgoingText).toContain(
+      'target runtime does not support native vision input'
+    );
+    await session.dispose();
+    await workspace.dispose();
   });
 
   it('basicMemoryPlugin disables native auto-memory, persists 0600 memory file, and recalls facts across sessions', async () => {

@@ -39,7 +39,7 @@ function atomicWrite0600(filePath: string, content: string): void {
 export function createBasicMemoryPlugin(options: BasicMemoryPluginOptions): AgentPlugin {
   const serverName = options.serverName ?? 'sidera_memory';
   const memoryFilePath = path.resolve(options.memoryFilePath);
-  let server: LocalHttpMcpServer | null = null;
+  const servers = new Map<string, LocalHttpMcpServer>();
 
   const loadMemories = (): MemoryRecord[] => {
     let raw: string;
@@ -70,9 +70,9 @@ export function createBasicMemoryPlugin(options: BasicMemoryPluginOptions): Agen
     atomicWrite0600(memoryFilePath, `${JSON.stringify(memories, null, 2)}\n`);
   };
 
-  const closeServer = async (): Promise<void> => {
-    const current = server;
-    server = null;
+  const closeSessionServer = async (sessionId: string): Promise<void> => {
+    const current = servers.get(sessionId);
+    servers.delete(sessionId);
     if (current) await current.close();
   };
 
@@ -80,9 +80,10 @@ export function createBasicMemoryPlugin(options: BasicMemoryPluginOptions): Agen
     id: 'memory-basic',
 
     async onBeforeMount(ctx) {
-      await closeServer();
+      const sessionId = ctx.sessionId;
+      await closeSessionServer(sessionId);
       ctx.setNativeAutoMemory('off');
-      server = await startLocalHttpMcpServer({
+      const server = await startLocalHttpMcpServer({
         name: serverName,
         version: '0.2.0',
         tools: [
@@ -148,14 +149,15 @@ export function createBasicMemoryPlugin(options: BasicMemoryPluginOptions): Agen
           return { text: `Unknown memory tool: ${name}`, isError: true };
         }
       });
+      servers.set(sessionId, server);
       ctx.addMcpServer(server.toMcpServerConfig());
       ctx.appendSystemPrompt(
         'Use the sidera_memory MCP tools memory_search and memory_save to recall and persist durable facts across sessions.'
       );
     },
 
-    async onDispose() {
-      await closeServer();
+    async onDispose(ctx) {
+      await closeSessionServer(ctx.sessionId);
     }
   };
 }

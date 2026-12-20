@@ -88,6 +88,10 @@ export interface AfterTurnPluginContext {
   }): Promise<AgentCompactionResult>;
 }
 
+export interface DisposePluginContext {
+  readonly sessionId: string;
+}
+
 export interface AgentPlugin {
   readonly id: string;
   onBeforeMount?(ctx: BeforeMountPluginContext): void | Promise<void>;
@@ -95,5 +99,5 @@ export interface AgentPlugin {
     ctx: BeforePromptPluginContext
   ): PromptEnvelope | void | Promise<PromptEnvelope | void>;
   onAfterTurn?(ctx: AfterTurnPluginContext): void | Promise<void>;
-  onDispose?(): void | Promise<void>;
+  onDispose?(ctx: DisposePluginContext): void | Promise<void>;
 }

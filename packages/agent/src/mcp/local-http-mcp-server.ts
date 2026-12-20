@@ -57,6 +57,10 @@ export async function startLocalHttpMcpServer(
   let closed = false;
 
   const server = http.createServer((req, res) => {
+    if (req.headers.authorization !== `Bearer ${token}`) {
+      jsonResponse(res, 401, { error: 'Unauthorized' });
+      return;
+    }
     if (req.method === 'GET') {
       jsonResponse(res, 405, { error: 'Method Not Allowed' });
       return;
@@ -68,10 +72,6 @@ export async function startLocalHttpMcpServer(
     }
     if (req.method !== 'POST') {
       jsonResponse(res, 405, { error: 'Method Not Allowed' });
-      return;
-    }
-    if (req.headers.authorization !== `Bearer ${token}`) {
-      jsonResponse(res, 401, { error: 'Unauthorized' });
       return;
     }
     const chunks: Buffer[] = [];
