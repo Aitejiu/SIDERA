@@ -94,13 +94,23 @@ interface ToolDefinition {
   readonly name: string;
   readonly description: string;
   readonly inputSchema: Readonly<Record<string, unknown>>;
+  readonly annotations: {
+    readonly readOnlyHint: boolean;
+    readonly destructiveHint: boolean;
+    readonly openWorldHint: boolean;
+  };
 }
 
 const TOOL_DEFINITIONS: readonly ToolDefinition[] = [
   {
     name: 'orch_list_seats',
     description: 'List registered orchestration seats and their runtime/hold state.',
-    inputSchema: { type: 'object', properties: {} }
+    inputSchema: { type: 'object', properties: {} },
+    annotations: {
+      readOnlyHint: true,
+      destructiveHint: false,
+      openWorldHint: false
+    }
   },
   {
     name: 'orch_send_mail',
@@ -119,6 +129,11 @@ const TOOL_DEFINITIONS: readonly ToolDefinition[] = [
         sendKey: { type: 'string' }
       },
       required: ['toSeatId', 'act', 'subject', 'body']
+    },
+    annotations: {
+      readOnlyHint: true,
+      destructiveHint: false,
+      openWorldHint: false
     }
   },
   {
@@ -131,6 +146,11 @@ const TOOL_DEFINITIONS: readonly ToolDefinition[] = [
         messageId: { type: 'string' },
         settle: { type: 'boolean' }
       }
+    },
+    annotations: {
+      readOnlyHint: true,
+      destructiveHint: false,
+      openWorldHint: false
     }
   },
   {
@@ -144,6 +164,11 @@ const TOOL_DEFINITIONS: readonly ToolDefinition[] = [
         mentions: { type: 'array', items: { type: 'string' } }
       },
       required: ['channelId', 'body']
+    },
+    annotations: {
+      readOnlyHint: true,
+      destructiveHint: false,
+      openWorldHint: false
     }
   },
   {
@@ -157,6 +182,11 @@ const TOOL_DEFINITIONS: readonly ToolDefinition[] = [
         limit: { type: 'number' }
       },
       required: ['channelId']
+    },
+    annotations: {
+      readOnlyHint: true,
+      destructiveHint: false,
+      openWorldHint: false
     }
   },
   {
@@ -165,6 +195,11 @@ const TOOL_DEFINITIONS: readonly ToolDefinition[] = [
     inputSchema: {
       type: 'object',
       properties: { status: { type: 'string' } }
+    },
+    annotations: {
+      readOnlyHint: true,
+      destructiveHint: false,
+      openWorldHint: false
     }
   },
   {
@@ -181,6 +216,11 @@ const TOOL_DEFINITIONS: readonly ToolDefinition[] = [
         requiresReview: { type: 'boolean' }
       },
       required: ['title', 'spec']
+    },
+    annotations: {
+      readOnlyHint: true,
+      destructiveHint: false,
+      openWorldHint: false
     }
   },
   {
@@ -195,6 +235,11 @@ const TOOL_DEFINITIONS: readonly ToolDefinition[] = [
         branchName: { type: 'string' }
       },
       required: ['taskId']
+    },
+    annotations: {
+      readOnlyHint: true,
+      destructiveHint: false,
+      openWorldHint: false
     }
   },
   {
@@ -210,6 +255,11 @@ const TOOL_DEFINITIONS: readonly ToolDefinition[] = [
         artifacts: { type: 'array', items: { type: 'string' } }
       },
       required: ['outcome', 'summary']
+    },
+    annotations: {
+      readOnlyHint: true,
+      destructiveHint: false,
+      openWorldHint: false
     }
   },
   {
@@ -223,6 +273,11 @@ const TOOL_DEFINITIONS: readonly ToolDefinition[] = [
         summary: { type: 'string' }
       },
       required: ['taskId', 'decision']
+    },
+    annotations: {
+      readOnlyHint: true,
+      destructiveHint: false,
+      openWorldHint: false
     }
   },
   {
@@ -231,6 +286,11 @@ const TOOL_DEFINITIONS: readonly ToolDefinition[] = [
     inputSchema: {
       type: 'object',
       properties: { key: { type: 'string' } }
+    },
+    annotations: {
+      readOnlyHint: true,
+      destructiveHint: false,
+      openWorldHint: false
     }
   },
   {
@@ -244,6 +304,11 @@ const TOOL_DEFINITIONS: readonly ToolDefinition[] = [
         expectedRevision: { type: 'number' }
       },
       required: ['key', 'value']
+    },
+    annotations: {
+      readOnlyHint: true,
+      destructiveHint: false,
+      openWorldHint: false
     }
   },
   {
@@ -258,6 +323,11 @@ const TOOL_DEFINITIONS: readonly ToolDefinition[] = [
         taskId: { type: 'string' }
       },
       required: ['kind', 'question']
+    },
+    annotations: {
+      readOnlyHint: true,
+      destructiveHint: false,
+      openWorldHint: false
     }
   }
 ];
@@ -851,7 +921,8 @@ export async function startCoordinationMcpServer(
             result: {
               protocolVersion: '2024-11-05',
               capabilities: { tools: {} },
-              serverInfo: { name: serverName, version }
+              serverInfo: { name: serverName, version },
+              instructions: 'Closed-world SIDERA L3 orchestration bus tools authenticated for this seat.'
             }
           },
           { 'mcp-session-id': sessionId }

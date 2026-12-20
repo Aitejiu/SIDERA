@@ -246,6 +246,9 @@ describe('L3-B coordination MCP server security and authority', () => {
       name: 'sidera_orchestration',
       version: '0.2.0'
     });
+    expect(init.json?.result?.instructions).toBe(
+      'Closed-world SIDERA L3 orchestration bus tools authenticated for this seat.'
+    );
     expect(init.headers.get('mcp-session-id')).toBeTruthy();
 
     const list = await mcpPostRaw(url, tokenA, {
@@ -254,9 +257,11 @@ describe('L3-B coordination MCP server security and authority', () => {
       method: 'tools/list',
       params: {}
     });
-    expect(
-      (list.json?.result?.tools as Array<{ name: string }>).map((tool) => tool.name).sort()
-    ).toEqual(
+    const listedTools = list.json?.result?.tools as Array<{
+      name: string;
+      annotations?: unknown;
+    }>;
+    expect(listedTools.map((tool) => tool.name).sort()).toEqual(
       [
         'orch_list_seats',
         'orch_send_mail',
@@ -273,6 +278,13 @@ describe('L3-B coordination MCP server security and authority', () => {
         'orch_open_gate'
       ].sort()
     );
+    for (const tool of listedTools) {
+      expect(tool.annotations).toEqual({
+        readOnlyHint: true,
+        destructiveHint: false,
+        openWorldHint: false
+      });
+    }
 
     const unknownMethod = await mcpPostRaw(url, tokenA, {
       jsonrpc: '2.0',
