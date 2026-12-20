@@ -59,6 +59,11 @@ type AgentEventPayload = AgentSessionEvent extends infer E
   : never;
 
 const MAX_RETAINED_EVENTS = 2000;
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu;
+
+function toRuntimeInputId(id: string | undefined): string {
+  return id !== undefined && UUID_RE.test(id) ? id : randomUUID();
+}
 
 interface ToolCallAccumulator {
   readonly callId: string;
@@ -516,7 +521,7 @@ class AgentSessionImpl implements AgentSession {
     const profile = this.resolveProfile();
     const runtimeId = this.stateValue.runtimeId;
     const turnNumber = this.stateValue.turnCount + 1;
-    const turnId = options?.inputId ?? `turn-${turnNumber}-${randomUUID()}`;
+    const turnId = options?.inputId ?? randomUUID();
     const ledgerBefore = await this.sessionStore.readLedgerEntries(this.id);
     let outgoingText = text;
     let images: readonly RuntimePromptImage[] = [...(options?.images ?? [])];
@@ -578,7 +583,7 @@ class AgentSessionImpl implements AgentSession {
 
     try {
       const promptOptions: RuntimePromptOptions = {
-        inputId: turnId,
+        inputId: toRuntimeInputId(turnId),
         ...(images.length > 0 ? { images } : {})
       };
       const outcome = await runtimeSession.prompt(outgoingText, promptOptions);
@@ -835,7 +840,7 @@ class AgentSessionImpl implements AgentSession {
       return { accepted: false, code: 'unsupported', reason: 'Runtime does not support steer' };
     }
     return this.runtimeSession.steer(text, {
-      ...(options?.inputId !== undefined ? { inputId: options.inputId } : {}),
+      inputId: toRuntimeInputId(options?.inputId),
       ...(options?.images !== undefined ? { images: options.images } : {})
     });
   }

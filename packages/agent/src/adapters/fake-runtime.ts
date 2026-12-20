@@ -100,6 +100,8 @@ export interface FakeRuntime extends RuntimePort {
   releaseAllBarriers(): void;
 }
 
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu;
+
 const DEFAULT_RUNTIME_IDS: readonly RuntimeId[] = [
   'claude',
   'codex',
@@ -580,6 +582,12 @@ export function createFakeRuntime(config: FakeRuntimeConfig = {}): FakeRuntime {
           text: string,
           promptOptions?: RuntimePromptOptions
         ): Promise<RuntimeSessionControlOutcome> {
+          if (
+            promptOptions?.inputId !== undefined &&
+            !UUID_RE.test(promptOptions.inputId)
+          ) {
+            throw new Error('inputId must be a UUID');
+          }
           if (disposed) {
             return { accepted: false, code: 'disposed', reason: 'Session is disposed' };
           }
@@ -597,6 +605,9 @@ export function createFakeRuntime(config: FakeRuntimeConfig = {}): FakeRuntime {
           text: string,
           queueOptions?: RuntimePromptOptions
         ): Promise<RuntimeSessionControlOutcome> {
+          if (queueOptions?.inputId !== undefined && !UUID_RE.test(queueOptions.inputId)) {
+            throw new Error('inputId must be a UUID');
+          }
           if (disposed) {
             return { accepted: false, code: 'disposed', reason: 'Session is disposed' };
           }
@@ -618,8 +629,11 @@ export function createFakeRuntime(config: FakeRuntimeConfig = {}): FakeRuntime {
 
         async steer(
           text: string,
-          _steerOptions?: RuntimePromptOptions
+          steerOptions?: RuntimePromptOptions
         ): Promise<RuntimeSessionControlOutcome> {
+          if (steerOptions?.inputId !== undefined && !UUID_RE.test(steerOptions.inputId)) {
+            throw new Error('inputId must be a UUID');
+          }
           if (disposed) {
             return { accepted: false, code: 'disposed', reason: 'Session is disposed' };
           }

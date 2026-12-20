@@ -14,6 +14,7 @@ import {
 } from '../src/index.js';
 
 const tempDirs: string[] = [];
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu;
 
 function makeTempDir(prefix: string): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -201,7 +202,7 @@ describe('L2-A session microkernel, ledger, queue, plugins, and crash recovery',
     expect(session.state.queuedInputs.map((item) => item.text)).toEqual(['queued-one', 'queued-two']);
     expect(await session.withdraw(q1.queueId)).toEqual({ withdrawn: true });
     expect(session.state.queuedInputs.map((item) => item.text)).toEqual(['queued-two']);
-    const steerOutcome = await session.steer('side note');
+    const steerOutcome = await session.steer('side note', { inputId: 'custom-steer-tag' });
     expect(steerOutcome.accepted).toBe(true);
     const nativeId = fake.getLastOpenedSession('claude')!.sessionId;
     expect(fake.getSteeredTexts(nativeId)).toContain('side note');
@@ -599,5 +600,63 @@ describe('L2-A session microkernel, ledger, queue, plugins, and crash recovery',
 
     await session.dispose();
     await workspace.dispose();
+  });
+
+  it('uses RFC 4122 UUID turnIds by default and normalizes runtime prompt inputIds while preserving custom correlation tags', async () => {
+    const dataDir = makeTempDir('sdr-l2-uuid-');
+    const cwd = makeTempDir('sdr-l2-uuid-cwd-');
+    const fake = createFakeRuntime({
+      turns: [
+        { matchText: 'default uuid turn', replyText: 'reply one' },
+        { matchText: 'custom tag turn', replyText: 'reply two' }
+      ]
+    });
+    const workspace = createAgentWorkspace({ dataDir, runtime: fake, handoff: false });
+    const session = await workspace.openSession({ cwd, runtimeId: 'claude' });
+    const runtimeTurnIds: string[] = [];
+    session.events((event) => {
+      if (event.kind === 'turn_started' && event.turnId !== undefined) {
+        runtimeTurnIds.push(event.turnId);
+      }
+    });
+
+    const first = await session.send('default uuid turn');
+    expect(first.turnId).toMatch(UUID_RE);
+    expect(runtimeTurnIds[0]).toBe(first.turnId);
+
+    const second = await session.send('custom tag turn', { inputId: 'custom-tag-1' });
+    expect(second.turnId).toBe('custom-tag-1');
+    expect(runtimeTurnIds).toHaveLength(2);
+    expect(runtimeTurnIds[1]).toMatch(UUID_RE);
+    expect(runtimeTurnIds[1]).not.toBe('custom-tag-1');
+
+    const turns = (await session.readLedger()).filter(
+      (entry) => entry.kind === 'turn_completed'
+    );
+    expect(turns).toHaveLength(2);
+    expect(turns[0]?.turnId).toBe(first.turnId);
+    expect(turns[1]?.turnId).toBe('custom-tag-1');
+
+    await session.dispose();
+    await workspace.dispose();
+  });
+
+  it('FakeRuntime rejects non-UUID inputId on prompt, steer, and queue', async () => {
+    const fake = createFakeRuntime({ turns: [{ matchText: 'hi', replyText: 'ok' }] });
+    const opened = await fake.openSession({
+      runtimeId: 'claude',
+      cwd: '/tmp',
+      profileRoot: '/tmp/fake-profile'
+    });
+    await expect(opened.prompt('hi', { inputId: 'not-a-uuid' })).rejects.toThrow(
+      'inputId must be a UUID'
+    );
+    await expect(opened.queue('hi', { inputId: 'not-a-uuid' })).rejects.toThrow(
+      'inputId must be a UUID'
+    );
+    await expect(opened.steer?.('hi', { inputId: 'not-a-uuid' })).rejects.toThrow(
+      'inputId must be a UUID'
+    );
+    await opened.dispose();
   });
 });
