@@ -279,6 +279,7 @@ export interface HistoryInjectionItem {
 export interface HistoryInjectionResult {
   readonly supported: boolean;
   readonly injectedCount: number;
+  readonly threadId?: string;
   readonly nativeSessionFile?: string | null;
   readonly reason?: string;
 }
@@ -343,7 +344,10 @@ export interface RuntimeSession {
   readonly steer?: (text: string, options?: SessionInputOptions) => Promise<SessionControlOutcome>;
   readonly withdraw?: (inputId: string) => Promise<SessionControlOutcome>;
   readonly stopTask?: (taskId: string) => Promise<SessionControlOutcome>;
-  readonly compact?: (options?: { readonly customPrompt?: string }) => Promise<SessionCompactionOutcome>;
+  readonly compact?: (options?: {
+    readonly timeoutMs?: number;
+    readonly signal?: AbortSignal;
+  }) => Promise<SessionCompactionOutcome>;
   readonly injectHistory?: (items: readonly HistoryInjectionItem[]) => Promise<HistoryInjectionResult>;
   readonly answerQuestion?: (requestId: string, answers: Readonly<Record<string, string | readonly string[]>>) => Promise<void>;
   readonly nativeSessionFile?: () => Promise<string | null>;
@@ -435,10 +439,10 @@ export interface RuntimeEngine {
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | **`claude`** | `claude`<br>`OAR_CLAUDE_BIN` | — | `true` | `CLAUDE_CONFIG_DIR: '.'` | • `.claude/.credentials.json` $\rightarrow$ `.credentials.json`（可选存在；macOS Keychain 自动共享）<br>• 持久保留 `profileDir/projects/` 会话目录 | • `.claude/settings.json` $\rightarrow$ `settings.json`（JSON）：剔除键 `['mcpServers', 'enabledPlugins', 'extraKnownMarketplaces', 'enabledMcpjsonServers', 'disabledMcpjsonServers', 'enableAllProjectMcpServers']`<br>• `.claude.json` $\rightarrow$ `.claude.json`（JSON）：仅提取保留键 `['oauthAccount', 'hasCompletedOnboarding', 'userID', 'numStartups', 'installMethod']` |
 | **`codex`** | `codex`<br>`OAR_CODEX_BIN` | — | `true` | `CODEX_HOME: '.'` | • `.codex/auth.json` $\rightarrow$ `auth.json`（**严禁静态复制**！）<br>• 持久保留 `profileDir/sessions/` 会话目录 | • `.codex/config.toml` $\rightarrow$ `config.toml`（TOML）：剔除顶层键 `['mcp_servers', 'plugins', 'skills']` 及嵌套键 `features.plugins`、`features.skills` |
-| **`antigravity`** | `agy`<br>`OAR_ANTIGRAVITY_BIN` | `1.5.0`（本机 `1.6.1`） | `false` | `HOME: 'home'`<br>`GEMINI_HOME: 'home/.gemini'`<br>*(用持久 `home/` 视图同时保住 `agy models/auth/usage`、会话库与 `$HOME/.agents/skills` 物理隔离！)* | • `.gemini/antigravity-cli/antigravity-oauth-token` $\rightarrow$ `home/.gemini/antigravity-cli/antigravity-oauth-token`<br>• `.gemini/antigravity-cli/conversations` $\rightarrow$ `home/.gemini/antigravity-cli/conversations`<br>• `.gemini/oauth_creds.json` $\rightarrow$ `home/.gemini/oauth_creds.json`<br>• `.gemini/google_accounts.json` $\rightarrow$ `home/.gemini/google_accounts.json`<br>• `.gemini/installation_id` $\rightarrow$ `home/.gemini/installation_id`<br>• `.gitconfig` $\rightarrow$ `home/.gitconfig`（均 `optional: true`） | • `.gemini/settings.json` $\rightarrow$ `home/.gemini/settings.json`（JSON，若存在）：剔除 `['mcpServers', 'skills', 'extensions']`<br>• `home/.agents/skills/` 与 `home/.gemini/config/skills/` 默认保持空白，仅软链本次显式勾选的技能！ |
+| **`antigravity`** | `agy`<br>`OAR_ANTIGRAVITY_BIN` | `1.5.0`（本机 `1.6.1`） | `false` | `HOME: 'home'`<br>`GEMINI_HOME: 'home/.gemini'`<br>*(用持久 `home/` 视图同时保住 `agy models/auth/usage`、隔离会话库与 `$HOME/.agents/skills` 物理隔离！)* | • `.gemini/antigravity-cli/antigravity-oauth-token` $\rightarrow$ `home/.gemini/antigravity-cli/antigravity-oauth-token`<br>• `.gemini/oauth_creds.json` $\rightarrow$ `home/.gemini/oauth_creds.json`<br>• `.gemini/google_accounts.json` $\rightarrow$ `home/.gemini/google_accounts.json`<br>• `.gemini/installation_id` $\rightarrow$ `home/.gemini/installation_id`<br>• `.gitconfig` $\rightarrow$ `home/.gitconfig`（均 `optional: true`）<br>• **持久保留独立目录 `home/.gemini/antigravity-cli/conversations/`（严禁软链回宿主机 `~/.gemini/antigravity-cli/conversations` 以免污染真实会话库！）** | • `.gemini/settings.json` $\rightarrow$ `home/.gemini/settings.json`（JSON，若存在）：剔除 `['mcpServers', 'skills', 'extensions']`<br>• `home/.agents/skills/` 与 `home/.gemini/config/skills/` 默认保持空白，仅软链本次显式勾选的技能！ |
 | **`opencode`** | `opencode`<br>`OAR_OPENCODE_BIN` | `1.18.30` | `false` | `XDG_CONFIG_HOME: 'xdg-config'`<br>`XDG_DATA_HOME: 'xdg-data'`<br>`OPENCODE_CONFIG: null`<br>`OPENCODE_CONFIG_DIR: null` | • `.local/share/opencode/auth.json` $\rightarrow$ `xdg-data/opencode/auth.json`<br>• 持久保留 `xdg-data/opencode/` 下会话库 | • `.config/opencode/opencode.json`（或 `.jsonc`）$\rightarrow$ `xdg-config/opencode/opencode.json`（JSONC）：剔除键 `['mcp', 'mcpServers', 'plugin', 'plugins', 'skills', 'instructions']` |
 | **`pi`** | `pi`<br>`OAR_PI_BIN` | `1.4.0` | `false` | `PI_CODING_AGENT_DIR: '.'`<br>`OAR_PI_AGENT_DIR: '.'` | • `.pi/agent/auth.json` $\rightarrow$ `auth.json`<br>• `.pi/agent/models.json` $\rightarrow$ `models.json` | • `.pi/agent/settings.json` $\rightarrow$ `settings.json`（JSON）：剔除键 `['skills', 'packages', 'extensions', 'mcpServers', 'mcp']` |
-| **`dsh`** | `dsh`<br>`OAR_DSH_BIN` | `0.2.1-rc.5` | `false` | `DSH_HOME: '.'` | • `.dsh/auth.json` $\rightarrow$ `auth.json`<br>• `.dsh/providers.json` $\rightarrow$ `providers.json` | • `.dsh/config.json` $\rightarrow$ `config.json`（JSON）：剔除键 `['mcpServers', 'skills', 'plugins']` |
+| **`dsh`** | `dsh`<br>`OAR_DSH_BIN` | `0.2.1-rc.5` | `false` | `DSH_HOME: '.'` | • `.dsh/.credentials.yaml` $\rightarrow$ `.credentials.yaml`<br>• `.dsh/.env` $\rightarrow$ `.env`<br>• `.dsh/auth.json` $\rightarrow$ `auth.json`<br>• `.dsh/providers.json` $\rightarrow$ `providers.json`（均 `optional: true`） | • `.dsh/config.json` $\rightarrow$ `config.json`（JSON）：剔除键 `['mcpServers', 'skills', 'plugins']` |
 
 > **补充扩展**：除上述 6 家内置深度方言外，`OAR` 默认注册表中的其余 8 家 CLI（`kimi` [`KIMI_CODE_HOME`]、`grok` [`GROK_HOME`]、`qwen` [`QWEN_HOME`]、`factory` [`FACTORY_HOME_OVERRIDE`]、`qoder` [`QODER_HOME`, `>=1.1.78`]、`codebuddy` [`CODEBUDDY_CONFIG_DIR`]、`devin` [`XDG_DATA_HOME`]、`bottega` [`BOTTEGA_HOME`, `>=0.3.0`]）可通过轻量通用 `passthrough` 方言自动出现在 `listDescriptors()` / `probeAll()` 中，确保 14 家 CLI 发现零遗漏。
 
