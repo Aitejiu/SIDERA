@@ -143,6 +143,10 @@ function wrapSession(l1: L1RuntimeSession): RuntimeSessionPort {
       items: readonly RuntimeHistoryInjectionItem[]
     ): Promise<RuntimeHistoryInjectionResult> => injectFn.call(l1, items);
   }
+  if (typeof l1.askSideQuestion === 'function') {
+    const sideQuestionFn = l1.askSideQuestion;
+    session.askSideQuestion = async (input) => sideQuestionFn.call(l1, input);
+  }
 
   return session;
 }
@@ -158,6 +162,11 @@ export function createSideraRuntimeAdapter(engine?: RuntimeEngine): RuntimePort 
     listModels: (runtimeId) => runtime.listModels(runtimeId),
     accountUsage: (runtimeId) => runtime.accountUsage(runtimeId),
     checkUpdate: (runtimeId) => runtime.checkUpdate(runtimeId),
+    upgrade: (runtimeId, options) =>
+      runtime.upgrade(
+        runtimeId,
+        options as Parameters<RuntimeEngine['upgrade']>[1]
+      ),
     async openSession(options): Promise<RuntimeSessionPort> {
       const session = await runtime.openSession(options as SessionMountOptions);
       return wrapSession(session);

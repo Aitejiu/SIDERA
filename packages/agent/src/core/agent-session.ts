@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import fs from 'node:fs';
 import path from 'node:path';
 import {
   AgentError,
@@ -13,6 +14,8 @@ import {
   type AgentSendOptions,
   type AgentSession,
   type AgentSessionEvent,
+  type AgentSideQuestionOptions,
+  type AgentSideQuestionResult,
   type BeforeMountPluginContext,
   type HandoffAppliedDetails,
   type LedgerCompactionCheckpointEntry,
@@ -40,6 +43,7 @@ import {
   type RuntimeSessionPort,
   type RuntimeSkillMountEntry,
   type RuntimeStaticCapabilities,
+  type RuntimeTokenTotals,
   type SecretStorePort,
   type SessionState,
   type SessionStorePort,
@@ -987,6 +991,176 @@ class AgentSessionImpl implements AgentSession {
       ...(checkpoint !== undefined ? { checkpoint } : {}),
       ledgerEntry
     };
+  }
+
+  private async buildSideQuestionContext(): Promise<string> {
+    const ledger = await this.sessionStore.readLedgerEntries(this.id);
+    const recentTurns = ledger
+      .filter((entry) => entry.kind === 'turn_completed')
+      .slice(-6);
+    const budget = 12_000;
+    const blocks: string[] = [];
+    let used = 0;
+    for (let index = recentTurns.length - 1; index >= 0; index -= 1) {
+      const entry = recentTurns[index]!;
+      if (entry.kind !== 'turn_completed') continue;
+      const remaining = budget - used;
+      if (remaining <= 0) break;
+      const block = `Turn ${entry.turnNumber}\nUser: ${entry.userText}\nAssistant: ${entry.assistantText}`;
+      const separator = blocks.length > 0 ? 2 : 0;
+      if (block.length + separator <= remaining) {
+        blocks.push(block);
+        used += block.length + separator;
+      } else {
+        const available = remaining - separator;
+        if (available > 0) {
+          blocks.push(block.slice(0, available));
+          used += available + separator;
+        }
+        break;
+      }
+    }
+    return blocks.reverse().join('\n\n');
+  }
+
+  async askSideQuestion(
+    question: string,
+    options?: AgentSideQuestionOptions
+  ): Promise<AgentSideQuestionResult> {
+    this.assertAlive();
+    if (typeof question !== 'string' || question.trim().length === 0) {
+      throw new AgentValidationError('Side question must be a non-empty string');
+    }
+    const runtimeId = this.stateValue.runtimeId;
+    const liveSession = await this.ensureRuntimeSession();
+    if (typeof liveSession.askSideQuestion === 'function') {
+      const nativeResult = await liveSession.askSideQuestion({
+        question,
+        ...(options?.model !== undefined ? { model: options.model } : {}),
+        ...(options?.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+        ...(options?.signal !== undefined ? { signal: options.signal } : {})
+      });
+      return {
+        ok: nativeResult.ok,
+        question,
+        answer: nativeResult.answer ?? null,
+        ...(nativeResult.reason !== undefined ? { errorMessage: nativeResult.reason } : {}),
+        ...(nativeResult.usage !== undefined ? { usage: nativeResult.usage } : {}),
+        mechanism: 'native_fork',
+        runtimeId,
+        answeredAt: new Date().toISOString()
+      };
+    }
+
+    // Universal zero-pollution fallback: a one-shot ephemeral read-only side session.
+    const recentContext = await this.buildSideQuestionContext();
+    const promptText = [
+      'Answer this side question only as a read-only aside.',
+      'Do not modify files, do not run destructive commands, and do not assume this response becomes part of the main conversation.',
+      recentContext.length > 0
+        ? `Recent conversation context (read-only, compressed):\n${recentContext}`
+        : 'Recent conversation context: (none)',
+      `Side question:\n${question}`
+    ].join('\n\n');
+    const tempProfileRoot = fs.mkdtempSync(path.join(this.dataDir, 'side-question-'));
+    let tempSession: RuntimeSessionPort | null = null;
+    try {
+      const model = options?.model ?? this.stateValue.model ?? undefined;
+      tempSession = await this.runtime.openSession({
+        runtimeId,
+        cwd: this.stateValue.cwd,
+        profileRoot: tempProfileRoot,
+        ephemeral: true,
+        permissions: { mode: 'read-only' },
+        ...(model !== undefined ? { model } : {})
+      });
+      let answerText = '';
+      let turnErrorMessage: string | undefined;
+      let turnOutcome: 'completed' | 'aborted' | 'failed' = 'completed';
+      let usageTotals: RuntimeTokenTotals | undefined;
+      let resolveEnd: (() => void) | null = null;
+      const turnEnd = new Promise<void>((resolve) => {
+        resolveEnd = resolve;
+      });
+      const unsubscribe = tempSession.events((event) => {
+        if (event.kind === 'text_delta' && event.agentPath.length === 0) {
+          answerText += event.text;
+        } else if (event.kind === 'usage' && event.usage.total !== null) {
+          usageTotals = event.usage.total;
+        } else if (event.kind === 'turn_ended') {
+          turnOutcome = event.outcome;
+          if (event.errorMessage !== undefined) turnErrorMessage = event.errorMessage;
+          resolveEnd?.();
+        }
+      });
+      try {
+        const promptOutcome = await tempSession.prompt(promptText);
+        if (!promptOutcome.accepted) {
+          return {
+            ok: false,
+            question,
+            answer: null,
+            errorMessage:
+              promptOutcome.reason ?? promptOutcome.code ?? 'Side question prompt rejected',
+            mechanism: 'ephemeral_readonly',
+            runtimeId,
+            answeredAt: new Date().toISOString()
+          };
+        }
+        await turnEnd;
+      } finally {
+        unsubscribe();
+      }
+      const effectiveUsage =
+        usageTotals ?? tempSession.usage().value.total ?? undefined;
+      const answeredAt = new Date().toISOString();
+      if (turnOutcome !== 'completed') {
+        return {
+          ok: false,
+          question,
+          answer: answerText.length > 0 ? answerText : null,
+          ...(turnErrorMessage !== undefined
+            ? { errorMessage: turnErrorMessage }
+            : { errorMessage: `Side question turn ${turnOutcome}` }),
+          ...(effectiveUsage !== undefined ? { usage: effectiveUsage } : {}),
+          mechanism: 'ephemeral_readonly',
+          runtimeId,
+          answeredAt
+        };
+      }
+      return {
+        ok: true,
+        question,
+        answer: answerText.length > 0 ? answerText : null,
+        ...(effectiveUsage !== undefined ? { usage: effectiveUsage } : {}),
+        mechanism: 'ephemeral_readonly',
+        runtimeId,
+        answeredAt
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        question,
+        answer: null,
+        errorMessage: err instanceof Error ? err.message : String(err),
+        mechanism: 'ephemeral_readonly',
+        runtimeId,
+        answeredAt: new Date().toISOString()
+      };
+    } finally {
+      if (tempSession !== null) {
+        try {
+          await tempSession.dispose();
+        } catch {
+          // Best-effort temporary side-session cleanup.
+        }
+      }
+      try {
+        fs.rmSync(tempProfileRoot, { recursive: true, force: true });
+      } catch {
+        // Best-effort temporary profile cleanup.
+      }
+    }
   }
 
   async readLedger(filter?: LedgerFilter): Promise<readonly LedgerEntry[]> {

@@ -20,6 +20,9 @@ export interface RuntimeStaticCapabilities {
   readonly stopTask?: boolean;
   readonly fileChanges?: boolean;
   readonly nativeSessionFile?: boolean;
+  readonly sideQuestion?: boolean;
+  readonly ephemeral?: boolean;
+  readonly upgrade?: boolean;
   readonly historyInjection: boolean;
   readonly mcpTransports: readonly McpTransportKind[];
   readonly supportsMcpCredentials: boolean;
@@ -61,14 +64,24 @@ export interface RuntimeAuthStatus {
   readonly method?: string;
   readonly accountLabel?: string;
   readonly detail?: string;
+  readonly trainingOptIn?: boolean;
+}
+
+export interface RuntimeModelOptionDetail {
+  readonly id: string;
+  readonly displayName?: string;
+  readonly description?: string;
 }
 
 export interface RuntimeModelEntry {
   readonly id: string;
   readonly label: string;
   readonly effortLevels?: readonly string[];
+  readonly effortDetails?: readonly RuntimeModelOptionDetail[];
   readonly defaultEffort?: string;
   readonly serviceTiers?: readonly string[];
+  readonly serviceTierDetails?: readonly RuntimeModelOptionDetail[];
+  readonly defaultServiceTier?: string;
   readonly supportsImages?: boolean;
   readonly contextWindow?: number;
 }
@@ -92,7 +105,70 @@ export interface RuntimeUpdateInfo {
   readonly currentVersion?: string;
   readonly latestVersion?: string;
   readonly updateAvailable: boolean;
+  readonly channel?: string;
+  readonly source?: string;
+  readonly managedExternally?: boolean;
+  readonly unavailableReason?: string;
 }
+
+export interface RuntimeUpgradeOptions {
+  readonly timeoutMs?: number;
+  readonly signal?: AbortSignal;
+  readonly env?: Readonly<Record<string, string | null>>;
+}
+
+export interface RuntimeUpgradeResult {
+  readonly runtimeId: RuntimeId;
+  readonly kind: 'upgraded' | 'up_to_date' | 'failed' | 'unsupported';
+  readonly previousVersion?: string;
+  readonly installedVersion?: string;
+  readonly reason?: string;
+  readonly output?: string;
+}
+
+export interface RuntimeOpenStep {
+  readonly seq: number;
+  readonly method:
+    | 'prepare'
+    | 'initialize'
+    | 'authenticate'
+    | 'session/list'
+    | 'session/new'
+    | 'session/load'
+    | 'session/resume'
+    | 'session/fork'
+    | 'session/set_model'
+    | 'session/set_config_option'
+    | 'session/set_mode'
+    | 'extension';
+  readonly durationMs: number;
+  readonly timeoutMs?: number;
+  readonly outcome: 'success' | 'refused' | 'cancelled' | 'error' | 'timed_out';
+  readonly errorClass?: 'process_exit' | 'native_rpc' | 'timeout' | 'validation' | 'unknown';
+  readonly page?: number;
+  readonly count?: number;
+  readonly hasNextCursor?: boolean;
+  readonly rpcMs?: number;
+  readonly confirmationMs?: number;
+}
+
+export interface RuntimeSideQuestionInput {
+  readonly question: string;
+  readonly model?: string;
+  readonly timeoutMs?: number;
+  readonly signal?: AbortSignal;
+}
+
+export interface RuntimeSideQuestionOutcome {
+  readonly ok: boolean;
+  readonly answer?: string;
+  readonly reason?: string;
+  readonly usage?: RuntimeTokenTotals;
+  readonly mechanism: 'native_fork';
+}
+
+export type SideQuestionInput = RuntimeSideQuestionInput;
+export type SideQuestionOutcome = RuntimeSideQuestionOutcome;
 
 export type RuntimeAuthMountInput =
   | { readonly mode: 'native' }
@@ -158,7 +234,7 @@ export interface RuntimeOpenSessionOptions {
   readonly additionalDirectories?: readonly string[];
   readonly model?: string;
   readonly effort?: string;
-  readonly effortFallback?: 'lower';
+  readonly effortFallback?: 'lower' | 'any';
   readonly serviceTier?: string;
   readonly resume?: string;
   readonly fork?: { readonly through?: string };
@@ -173,6 +249,9 @@ export interface RuntimeOpenSessionOptions {
   readonly outputSchema?: Readonly<Record<string, unknown>>;
   readonly retainedBytes?: number;
   readonly endTurnProcessesOnAbort?: boolean;
+  readonly ephemeral?: boolean;
+  readonly maxTokens?: number;
+  readonly onOpenStep?: (step: RuntimeOpenStep) => void;
 }
 
 export interface RuntimePromptImage {
@@ -357,6 +436,9 @@ export interface RuntimeSessionPort {
   injectHistory?(
     items: readonly RuntimeHistoryInjectionItem[]
   ): Promise<RuntimeHistoryInjectionResult>;
+  askSideQuestion?(
+    input: RuntimeSideQuestionInput
+  ): Promise<RuntimeSideQuestionOutcome>;
   events(
     observer: (event: RuntimeSessionEvent) => void,
     options?: {
@@ -384,5 +466,9 @@ export interface RuntimePort {
   listModels(runtimeId: RuntimeId): Promise<readonly RuntimeModelEntry[]>;
   accountUsage(runtimeId: RuntimeId): Promise<RuntimeAccountUsage | null>;
   checkUpdate(runtimeId: RuntimeId): Promise<RuntimeUpdateInfo | null>;
+  upgrade?(
+    runtimeId: RuntimeId,
+    options?: RuntimeUpgradeOptions
+  ): Promise<RuntimeUpgradeResult>;
   openSession(options: RuntimeOpenSessionOptions): Promise<RuntimeSessionPort>;
 }

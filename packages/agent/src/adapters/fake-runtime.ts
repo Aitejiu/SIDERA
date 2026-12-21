@@ -23,6 +23,7 @@ import type {
   RuntimeStaticCapabilities,
   RuntimeTokenTotals,
   RuntimeUpdateInfo,
+  RuntimeUpgradeResult,
   RuntimeUsageSummary
 } from '../contracts/index.js';
 
@@ -74,6 +75,7 @@ export interface FakeRuntimeConfig {
   readonly models?: Readonly<Record<string, readonly RuntimeModelEntry[]>>;
   readonly accountUsages?: Readonly<Record<string, RuntimeAccountUsage | null>>;
   readonly updates?: Readonly<Record<string, RuntimeUpdateInfo | null>>;
+  readonly upgrades?: Readonly<Record<string, RuntimeUpgradeResult | null>>;
   readonly turns?: readonly FakeTurnConfig[];
 }
 
@@ -119,6 +121,9 @@ function defaultCapabilities(runtimeId: RuntimeId): RuntimeStaticCapabilities {
     stopTask: false,
     fileChanges: true,
     nativeSessionFile: true,
+    sideQuestion: false,
+    ephemeral: true,
+    upgrade: false,
     historyInjection: runtimeId === 'codex',
     mcpTransports: ['stdio', 'http'],
     supportsMcpCredentials: true,
@@ -360,7 +365,10 @@ export function createFakeRuntime(config: FakeRuntimeConfig = {}): FakeRuntime {
         authenticated: custom?.authenticated ?? true,
         method: custom?.method ?? 'fake',
         ...(custom?.accountLabel !== undefined ? { accountLabel: custom.accountLabel } : {}),
-        ...(custom?.detail !== undefined ? { detail: custom.detail } : {})
+        ...(custom?.detail !== undefined ? { detail: custom.detail } : {}),
+        ...(typeof custom?.trainingOptIn === 'boolean'
+          ? { trainingOptIn: custom.trainingOptIn }
+          : {})
       };
     },
 
@@ -382,7 +390,26 @@ export function createFakeRuntime(config: FakeRuntimeConfig = {}): FakeRuntime {
       return null;
     },
 
+    async upgrade(runtimeId: RuntimeId): Promise<RuntimeUpgradeResult> {
+      if (config.upgrades && Object.hasOwn(config.upgrades, runtimeId)) {
+        return (
+          config.upgrades[runtimeId] ?? {
+            runtimeId,
+            kind: 'unsupported',
+            reason: 'upgrade_not_supported'
+          }
+        );
+      }
+      return { runtimeId, kind: 'unsupported', reason: 'upgrade_not_supported' };
+    },
+
     async openSession(options: RuntimeOpenSessionOptions): Promise<RuntimeSessionPort> {
+      options.onOpenStep?.({
+        seq: 1,
+        method: 'prepare',
+        durationMs: 1,
+        outcome: 'success'
+      });
       const runtimeId = options.runtimeId;
       const capabilities = capabilitiesFor(runtimeId);
       const sessionId = options.resume ?? `fake-${runtimeId}-${(sessionCounter += 1)}`;

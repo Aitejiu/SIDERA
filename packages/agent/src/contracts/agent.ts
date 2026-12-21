@@ -11,6 +11,7 @@ import type {
   RuntimePromptImage,
   RuntimeSessionControlOutcome,
   RuntimeSessionEvent,
+  RuntimeTokenTotals,
   RuntimeUsageSummary
 } from './runtime.js';
 import type { SecretStorePort } from './secret-store.js';
@@ -106,6 +107,23 @@ export interface AgentCompactionResult {
   readonly ledgerEntry?: LedgerCompactionCheckpointEntry;
 }
 
+export interface AgentSideQuestionOptions {
+  readonly model?: string;
+  readonly timeoutMs?: number;
+  readonly signal?: AbortSignal;
+}
+
+export interface AgentSideQuestionResult {
+  readonly ok: boolean;
+  readonly question: string;
+  readonly answer: string | null;
+  readonly errorMessage?: string;
+  readonly usage?: RuntimeTokenTotals;
+  readonly mechanism: 'native_fork' | 'ephemeral_readonly';
+  readonly runtimeId: RuntimeId;
+  readonly answeredAt: string;
+}
+
 export interface AgentOpenSessionOptions {
   readonly sessionId?: string;
   readonly cwd?: string;
@@ -136,6 +154,10 @@ export interface AgentSession {
     readonly timeoutMs?: number;
     readonly signal?: AbortSignal;
   }): Promise<AgentCompactionResult>;
+  askSideQuestion(
+    question: string,
+    options?: AgentSideQuestionOptions
+  ): Promise<AgentSideQuestionResult>;
   readLedger(filter?: LedgerFilter): Promise<readonly LedgerEntry[]>;
   searchLedger(query: string): Promise<readonly LedgerSearchHit[]>;
   readBlob(blobId: string): Promise<string | null>;
