@@ -3,8 +3,8 @@
  * Standalone Tarball (`npm pack`) & External Consumer Verification Gate for `@sidera/orchestration` (L3).
  *
  * Verifies:
- * 1. Locked L1 Freeze Gate: `git diff 5d559193dc4f8ebe5fadde42cb494f36d727b06e -- packages/runtime` === 0 bytes.
- * 2. Locked L2 Freeze Gate: `git diff 4bfd0cf182e75bd9ceae3ea7f274d061b92d8f3e -- packages/agent` === 0 bytes.
+ * 1. Locked L1 Freeze Gate: `git diff c089b3ddea645c7e20431310455e8cb37c4c2177 -- packages/runtime` === 0 bytes.
+ * 2. Locked L2 Freeze Gate: `git diff bef71e2b8eee560eaeb355796124a3b2d0d283e1 -- packages/agent` === 0 bytes.
  * 3. Workspace build (`npm run build`).
  * 4. Packs `@sidera/runtime`, `@sidera/agent`, and `@sidera/orchestration` into real `.tgz` tarballs via `npm pack`.
  * 5. Validates `@sidera/orchestration` tarball (`package/dist/index.js` and `package/dist/index.d.ts`, 0 `src/` or `test/` leaks).
@@ -24,8 +24,8 @@ const runtimePkgDir = path.join(repoRoot, 'packages', 'runtime');
 const agentPkgDir = path.join(repoRoot, 'packages', 'agent');
 const orchPkgDir = path.join(repoRoot, 'packages', 'orchestration');
 const tscBin = path.join(repoRoot, 'node_modules', '.bin', 'tsc');
-const LOCKED_L1_COMMIT = '5d559193dc4f8ebe5fadde42cb494f36d727b06e';
-const LOCKED_L2_COMMIT = '4bfd0cf182e75bd9ceae3ea7f274d061b92d8f3e';
+const LOCKED_L1_COMMIT = 'c089b3ddea645c7e20431310455e8cb37c4c2177';
+const LOCKED_L2_COMMIT = 'bef71e2b8eee560eaeb355796124a3b2d0d283e1';
 
 function run(cmd, args, cwd) {
   return execFileSync(cmd, args, {

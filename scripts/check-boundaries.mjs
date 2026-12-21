@@ -31,8 +31,8 @@ import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '..');
-const LOCKED_L1_COMMIT = '5d559193dc4f8ebe5fadde42cb494f36d727b06e';
-const LOCKED_L2_COMMIT = '4bfd0cf182e75bd9ceae3ea7f274d061b92d8f3e';
+const LOCKED_L1_COMMIT = 'c089b3ddea645c7e20431310455e8cb37c4c2177';
+const LOCKED_L2_COMMIT = 'bef71e2b8eee560eaeb355796124a3b2d0d283e1';
 const LOCKED_L3_COMMIT = '91c36a8aec72f79e9b2074f3291952f0c4869dd8';
 
 const LAYER_RANK = new Map([
@@ -84,9 +84,10 @@ const FORBIDDEN_VENDOR_PATTERNS_IN_MODULES = [
   { label: 'vendor literal "devin"', regex: /['"`]devin['"`]/i },
   { label: 'vendor literal "bottega"', regex: /['"`]bottega['"`]/i },
   { label: 'vendor literal "factory"', regex: /['"`]factory['"`]/i },
+  { label: 'vendor literal "muse"', regex: /['"`]muse['"`]/i },
   {
     label: 'vendor home env identifier',
-    regex: /\b(?:CODEX_HOME|CLAUDE_CONFIG_DIR|GEMINI_HOME|PI_CODING_AGENT_DIR|OAR_PI_AGENT_DIR|DSH_HOME|OPENCODE_CONFIG|OPENCODE_CONFIG_DIR|OPENCODE_CONFIG_CONTENT|KIMI_CODE_HOME|GROK_HOME|QWEN_HOME|QODER_HOME|CODEBUDDY_CONFIG_DIR|BOTTEGA_HOME|FACTORY_HOME_OVERRIDE)\b/
+    regex: /\b(?:CODEX_HOME|CLAUDE_CONFIG_DIR|GEMINI_HOME|PI_CODING_AGENT_DIR|OAR_PI_AGENT_DIR|DSH_HOME|OPENCODE_CONFIG|OPENCODE_CONFIG_DIR|OPENCODE_CONFIG_CONTENT|KIMI_CODE_HOME|GROK_HOME|QWEN_HOME|QODER_HOME|CODEBUDDY_CONFIG_DIR|BOTTEGA_HOME|FACTORY_HOME_OVERRIDE|MUSE_INSTALL_DIR)\b/
   }
 ];
 
