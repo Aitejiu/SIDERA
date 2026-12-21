@@ -56,6 +56,9 @@ function isHostMutatingAdminRoute(method: string, pathname: string): boolean {
     return true;
   }
   if (upperMethod === 'POST' && /^\/api\/skills-host\/import\/?$/.test(pathname)) return true;
+  if (upperMethod === 'POST' && /^\/api\/chats\/[^/]+\/shell\/?$/.test(pathname)) return true;
+  if (upperMethod === 'POST' && /^\/api\/system\/pick-path\/?$/.test(pathname)) return true;
+  if (upperMethod === 'POST' && /^\/api\/workspace\/open-local\/?$/.test(pathname)) return true;
   return false;
 }
 
@@ -139,6 +142,29 @@ export async function buildSideraApp(
     request.accessContext = context;
     const pathname = normalizeUrlPath(request.raw.url);
     if (!isApiPath(pathname)) return;
+    if (pathname === '/api/cli' || pathname.startsWith('/api/cli/')) {
+      if (context.authMode !== 'local_loopback') {
+        return reply.code(403).send({
+          error: 'local_owner_required',
+          message: 'The internal CLI API requires local loopback access'
+        });
+      }
+      const rawHeader = request.headers['x-sidera-cli-token'];
+      const headerToken = Array.isArray(rawHeader) ? rawHeader[0] : rawHeader;
+      if (typeof headerToken !== 'string' || headerToken.length === 0) {
+        return reply.code(401).send({
+          error: 'cli_token_required',
+          message: 'The x-sidera-cli-token header is required for /api/cli routes'
+        });
+      }
+      if (headerToken !== composition.cliToken) {
+        return reply.code(401).send({
+          error: 'cli_token_invalid',
+          message: 'The x-sidera-cli-token header is invalid'
+        });
+      }
+      return;
+    }
     if (context.authMode === 'local_loopback') return;
     const method = request.method.toUpperCase();
     if (context.authMode === 'unauthenticated') {
@@ -191,6 +217,7 @@ export async function buildSideraApp(
   composition.modules.connections.register(app);
   composition.modules.chats.register(app);
   composition.modules.taskSpace.register(app);
+  composition.modules.shares.register(app);
   composition.modules.workspaceDrawer.register(app);
 
   let staticEnabled = false;

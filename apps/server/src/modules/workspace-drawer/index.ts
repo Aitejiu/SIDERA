@@ -7,14 +7,29 @@ import type { AllowedWorkspaceRootsPort } from '../../shared/allowed-roots.js';
 import {
   HttpError,
   badRequest,
+  conflict,
   forbidden,
   notFound,
   optionalRecord
 } from '../../shared/http-errors.js';
+import type {
+  LocalAppDescriptor,
+  LocalAppLauncherPort,
+  LocalAppsProviderPort,
+  SystemPathPickerPort
+} from '../../shared/system-ports.js';
 import { trimIncompleteUtf8Tail, truncateUtf8Bytes } from '../../shared/utf8.js';
+import {
+  createLocalAppLauncher,
+  createLocalAppsProvider,
+  createSystemPathPicker
+} from './system-adapter.js';
 
 export interface WorkspaceDrawerModuleOptions {
   readonly allowedRoots: AllowedWorkspaceRootsPort;
+  readonly systemPathPicker?: SystemPathPickerPort;
+  readonly localAppLauncher?: LocalAppLauncherPort;
+  readonly localAppsProvider?: LocalAppsProviderPort;
 }
 
 export interface WorkspaceDrawerModule {
@@ -24,13 +39,29 @@ export interface WorkspaceDrawerModule {
 }
 
 const MAX_PREVIEW_BYTES = 256 * 1024;
+const MAX_FILE_INDEX_ENTRIES = 5000;
 const HEAVY_ENTRY_NAMES = new Set([
   '.git',
   'node_modules',
   'dist',
   '.next',
   'coverage',
-  '.turbo'
+  '.turbo',
+  'build',
+  '.cache',
+  '__pycache__',
+  '.venv',
+  'venv',
+  'target',
+  '.sidera-uploads'
+]);
+const SKIPPED_DIRECTORY_NAMES = new Set([
+  'node_modules',
+  '__MACOSX',
+  '$RECYCLE.BIN',
+  'System Volume Information',
+  'lost+found',
+  '.Trash'
 ]);
 
 const SAFE_GIT_ARGS = [
@@ -144,10 +175,91 @@ function parseBranchHeader(header: string): string | null {
   return beforeTracking.length > 0 ? beforeTracking : null;
 }
 
+function expandHomeDirectory(rawPath: string, homeDirectory = os.homedir()): string {
+  if (rawPath === '~') return homeDirectory;
+  if (rawPath.startsWith('~/')) return path.join(homeDirectory, rawPath.slice(2));
+  return rawPath;
+}
+
+function readGitMetadataSync(directory: string): {
+  readonly isGitRepo: boolean;
+  readonly gitBranch: string | null;
+} {
+  const dotGit = path.join(directory, '.git');
+  let gitDir: string | null = null;
+  try {
+    const stat = fs.statSync(dotGit);
+    if (stat.isDirectory()) {
+      gitDir = dotGit;
+    } else if (stat.isFile()) {
+      const raw = fs.readFileSync(dotGit, 'utf8').trim();
+      const match = /^gitdir:\s*(.+)$/m.exec(raw);
+      if (match?.[1]) {
+        gitDir = path.resolve(directory, match[1].trim());
+      }
+    }
+  } catch {
+    return { isGitRepo: false, gitBranch: null };
+  }
+  if (gitDir === null) return { isGitRepo: false, gitBranch: null };
+  let branch: string | null = null;
+  try {
+    const head = fs.readFileSync(path.join(gitDir, 'HEAD'), 'utf8').trim();
+    const refMatch = /^ref:\s*refs\/heads\/(.+)$/.exec(head);
+    if (refMatch?.[1]) branch = refMatch[1].trim();
+    else if (/^[0-9a-f]{7,64}$/i.test(head)) branch = 'HEAD';
+  } catch {
+    branch = null;
+  }
+  return { isGitRepo: true, gitBranch: branch };
+}
+
+function collectFileIndex(
+  realRoot: string
+): { readonly files: readonly string[]; readonly truncated: boolean } {
+  const files: string[] = [];
+  let truncated = false;
+  const walk = (currentDir: string): void => {
+    if (files.length >= MAX_FILE_INDEX_ENTRIES) {
+      truncated = true;
+      return;
+    }
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(currentDir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    entries.sort((a, b) => a.name.localeCompare(b.name));
+    for (const entry of entries) {
+      if (files.length >= MAX_FILE_INDEX_ENTRIES) {
+        truncated = true;
+        return;
+      }
+      if (entry.isSymbolicLink()) continue;
+      const fullPath = path.join(currentDir, entry.name);
+      if (entry.isDirectory()) {
+        if (entry.name.startsWith('.') || HEAVY_ENTRY_NAMES.has(entry.name)) continue;
+        walk(fullPath);
+        continue;
+      }
+      if (!entry.isFile()) continue;
+      if (entry.name === '.DS_Store') continue;
+      files.push(path.relative(realRoot, fullPath).split(path.sep).join('/'));
+    }
+  };
+  walk(realRoot);
+  files.sort((a, b) => a.localeCompare(b));
+  return { files, truncated };
+}
+
 export function createWorkspaceDrawerModule(
   options: WorkspaceDrawerModuleOptions
 ): WorkspaceDrawerModule {
   const { allowedRoots } = options;
+  const systemPathPicker = options.systemPathPicker ?? createSystemPathPicker();
+  const localAppLauncher = options.localAppLauncher ?? createLocalAppLauncher();
+  const localAppsProvider = options.localAppsProvider ?? createLocalAppsProvider();
 
   const resolveRoot = (rawRoot: unknown): { readonly rootAbs: string; readonly realRoot: string } => {
     if (typeof rawRoot !== 'string' || rawRoot.trim().length === 0) {
@@ -400,6 +512,265 @@ export function createWorkspaceDrawerModule(
           diff,
           truncated,
           ...(untracked ? { untracked: true } : {})
+        };
+      });
+
+      app.get('/api/workspace-directories', async (request) => {
+        const query = optionalRecord(request.query, 'Query parameters');
+        if (query.path !== undefined && typeof query.path !== 'string') {
+          throw badRequest('path must be a string');
+        }
+        const homeDirectory = os.homedir();
+        const rawPath =
+          typeof query.path === 'string' && query.path.trim().length > 0
+            ? query.path.trim()
+            : '~';
+        if (rawPath.includes('\0')) throw badRequest('path must not contain NUL bytes');
+        const currentPath = path.resolve(expandHomeDirectory(rawPath, homeDirectory));
+        let stat: fs.Stats;
+        try {
+          stat = fs.statSync(currentPath);
+        } catch {
+          throw notFound('Directory does not exist', 'directory_not_found');
+        }
+        if (!stat.isDirectory()) {
+          throw badRequest('path must point to a directory', 'not_a_directory');
+        }
+        let entries: fs.Dirent[];
+        try {
+          entries = fs.readdirSync(currentPath, { withFileTypes: true });
+        } catch {
+          throw forbidden('Directory is not readable', 'directory_not_readable');
+        }
+        const directories: Array<{
+          name: string;
+          path: string;
+          gitBranch: string | null;
+          isGitRepo: boolean;
+        }> = [];
+        for (const entry of entries) {
+          if (!entry.isDirectory()) continue;
+          if (entry.name.startsWith('.')) continue;
+          if (SKIPPED_DIRECTORY_NAMES.has(entry.name)) continue;
+          const fullPath = path.join(currentPath, entry.name);
+          const git = readGitMetadataSync(fullPath);
+          directories.push({
+            name: entry.name,
+            path: fullPath,
+            gitBranch: git.gitBranch,
+            isGitRepo: git.isGitRepo
+          });
+        }
+        directories.sort((a, b) => a.name.localeCompare(b.name));
+        const parentRaw = path.dirname(currentPath);
+        return {
+          homeDirectory,
+          currentPath,
+          parentPath: parentRaw === currentPath ? null : parentRaw,
+          directories
+        };
+      });
+
+      app.post('/api/system/pick-path', async (request) => {
+        if (request.accessContext?.authMode !== 'local_loopback') {
+          throw forbidden(
+            'Picking a local path requires local loopback access',
+            'local_owner_required'
+          );
+        }
+        const body = optionalRecord(request.body);
+        if (
+          body.mode !== undefined &&
+          body.mode !== 'directory' &&
+          body.mode !== 'file' &&
+          body.mode !== 'all'
+        ) {
+          throw badRequest('mode must be directory, file, or all');
+        }
+        if (body.title !== undefined && typeof body.title !== 'string') {
+          throw badRequest('title must be a string');
+        }
+        if (body.initialPath !== undefined && typeof body.initialPath !== 'string') {
+          throw badRequest('initialPath must be a string');
+        }
+        const selected = await systemPathPicker.pickPath({
+          ...(body.mode !== undefined ? { mode: body.mode } : {}),
+          ...(typeof body.title === 'string' ? { title: body.title } : {}),
+          ...(typeof body.initialPath === 'string' ? { initialPath: body.initialPath } : {})
+        });
+        if (selected.cancelled || !selected.path) {
+          return { cancelled: true, path: null, registeredRoot: null };
+        }
+        if (selected.path.includes('\0')) {
+          throw badRequest('picked path must not contain NUL bytes');
+        }
+        const resolvedPath = path.resolve(expandHomeDirectory(selected.path));
+        let stat: fs.Stats;
+        try {
+          stat = fs.statSync(resolvedPath);
+        } catch {
+          throw notFound('Picked path does not exist', 'picked_path_not_found');
+        }
+        const registeredRoot = stat.isDirectory() ? resolvedPath : path.dirname(resolvedPath);
+        allowedRoots.registerRoot(registeredRoot);
+        return {
+          cancelled: false,
+          path: resolvedPath,
+          registeredRoot,
+          isDirectory: stat.isDirectory()
+        };
+      });
+
+      app.get('/api/local-apps', async () => {
+        const rawApps = localAppsProvider.list();
+        const apps: LocalAppDescriptor[] = rawApps.map((app) => ({ ...app }));
+        return {
+          apps,
+          availableApps: apps.filter((app) => app.installed),
+          editors: apps.filter((app) => app.kind === 'editor'),
+          terminals: apps.filter((app) => app.kind === 'terminal'),
+          system: apps.filter((app) => app.kind === 'system'),
+          installedIds: apps.filter((app) => app.installed).map((app) => app.id),
+          platform: process.platform
+        };
+      });
+
+      app.post('/api/workspace/open-local', async (request) => {
+        if (request.accessContext?.authMode !== 'local_loopback') {
+          throw forbidden(
+            'Opening a local application requires local loopback access',
+            'local_owner_required'
+          );
+        }
+        const body = optionalRecord(request.body);
+        const rawAppId =
+          typeof body.appId === 'string'
+            ? body.appId.trim()
+            : typeof body.app === 'string'
+              ? body.app.trim()
+              : '';
+        if (rawAppId.length === 0) {
+          throw badRequest('app or appId must be a non-empty string');
+        }
+        const directories = localAppsProvider.list();
+        const app = directories.find((entry) => entry.id === rawAppId);
+        if (!app) {
+          throw notFound(`Unknown local application: ${rawAppId}`, 'local_app_not_found');
+        }
+        if (!app.installed) {
+          throw conflict(
+            `Local application is not installed: ${app.id}`,
+            'local_app_not_installed'
+          );
+        }
+        const rawDirectory = body.directory ?? body.cwd ?? body.path;
+        if (typeof rawDirectory !== 'string' || rawDirectory.trim().length === 0) {
+          throw badRequest('directory must be a non-empty string');
+        }
+        if (rawDirectory.includes('\0')) {
+          throw badRequest('directory must not contain NUL bytes');
+        }
+        const resolvedDirectory = path.resolve(expandHomeDirectory(rawDirectory.trim()));
+        if (!allowedRoots.isAllowedRoot(resolvedDirectory)) {
+          throw forbidden('Workspace directory is not allowed', 'root_not_allowed');
+        }
+        let dirStat: fs.Stats;
+        try {
+          dirStat = fs.statSync(resolvedDirectory);
+        } catch {
+          throw notFound('Workspace directory does not exist', 'root_not_found');
+        }
+        if (!dirStat.isDirectory()) {
+          throw badRequest('directory must point to a directory');
+        }
+        const realDirectory = fs.realpathSync(resolvedDirectory);
+        const dirAllowed = allowedRoots.listRoots().some((registered) => {
+          try {
+            return isInside(realDirectory, fs.realpathSync(registered));
+          } catch {
+            return isInside(realDirectory, path.resolve(registered));
+          }
+        });
+        if (!dirAllowed) {
+          throw forbidden('Workspace directory resolves outside allowed roots', 'root_not_allowed');
+        }
+
+        let fileRel: string | null = null;
+        let lineNumber: number | null = null;
+        if (body.file !== undefined && body.file !== null) {
+          if (typeof body.file !== 'string' || body.file.trim().length === 0) {
+            throw badRequest('file must be a non-empty string');
+          }
+          let rawFile = body.file.trim();
+          const colonMatch = /^(.*):(\d+)$/.exec(rawFile);
+          if (colonMatch?.[1] && body.line === undefined) {
+            rawFile = colonMatch[1];
+            const parsedLine = Number(colonMatch[2]);
+            if (Number.isInteger(parsedLine) && parsedLine > 0) lineNumber = parsedLine;
+          }
+          if (rawFile.includes('\0')) throw badRequest('file must not contain NUL bytes');
+          const candidate = path.isAbsolute(rawFile)
+            ? path.resolve(rawFile)
+            : path.resolve(realDirectory, rawFile);
+          if (!isInside(candidate, realDirectory)) {
+            throw forbidden('file escapes the workspace directory', 'path_outside_root');
+          }
+          let realFile: string;
+          try {
+            realFile = fs.realpathSync(candidate);
+          } catch {
+            throw notFound('File does not exist in the workspace directory', 'path_not_found');
+          }
+          if (!isInside(realFile, realDirectory)) {
+            throw forbidden('file resolves outside the workspace directory', 'path_outside_root');
+          }
+          let fileStat: fs.Stats;
+          try {
+            fileStat = fs.statSync(realFile);
+          } catch {
+            throw notFound('File does not exist in the workspace directory', 'path_not_found');
+          }
+          if (!fileStat.isFile()) throw badRequest('file must point to a regular file');
+          fileRel = relPosix(realDirectory, realFile);
+        }
+        if (body.line !== undefined && body.line !== null) {
+          if (
+            typeof body.line !== 'number' ||
+            !Number.isInteger(body.line) ||
+            body.line <= 0
+          ) {
+            throw badRequest('line must be a positive integer');
+          }
+          lineNumber = body.line;
+        }
+        await localAppLauncher.launch({
+          app,
+          directory: resolvedDirectory,
+          file: fileRel,
+          line: lineNumber
+        });
+        return {
+          opened: true,
+          appId: app.id,
+          app,
+          directory: resolvedDirectory,
+          file: fileRel,
+          line: lineNumber
+        };
+      });
+
+      app.get('/api/workspace/file-index', async (request) => {
+        const query = optionalRecord(request.query, 'Query parameters');
+        const { realRoot } = resolveRoot(query.root);
+        const snapshot = collectFileIndex(realRoot);
+        return {
+          root: realRoot,
+          files: snapshot.files,
+          paths: snapshot.files,
+          entries: snapshot.files,
+          total: snapshot.files.length,
+          limit: MAX_FILE_INDEX_ENTRIES,
+          truncated: snapshot.truncated
         };
       });
     },

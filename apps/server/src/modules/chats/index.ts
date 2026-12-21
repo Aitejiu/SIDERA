@@ -1,4 +1,7 @@
+import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import type { FastifyInstance } from 'fastify';
 import type {
@@ -10,17 +13,36 @@ import type {
   SessionState,
   TurnExecutionResult
 } from '@sidera/agent';
-import { readJsonFile, writeJsonAtomic0600 } from '../../shared/atomic-json.js';
 import type { AllowedWorkspaceRootsPort } from '../../shared/allowed-roots.js';
 import type { AskUserAnswers, AskUserBroker } from '../../shared/ask-user-broker.js';
 import {
+  createChatMetadataStore,
+  type AutonomyMode,
+  type ChatMetadata,
+  type ChatMetadataStore,
+  type ShellRecord
+} from '../../shared/chat-metadata-store.js';
+import type {
+  ChatCoordinationPort,
+  ChatSendResult,
+  ChatTranscriptSnapshot,
+  ChatTranscriptTurn
+} from '../../shared/chat-bridge.js';
+import {
+  createChatRuntimeStatusRegistry,
+  type ChatRuntimeStatusRegistry
+} from '../../shared/chat-runtime-status.js';
+import {
   asRecord,
   badRequest,
+  conflict,
   forbidden,
+  isHttpError,
   notFound,
   optionalRecord
 } from '../../shared/http-errors.js';
 import { openSseStream, type SseStream } from '../../shared/sse.js';
+import { truncateUtf8Bytes } from '../../shared/utf8.js';
 
 export interface ChatsModuleOptions {
   readonly workspace: AgentWorkspace;
@@ -28,10 +50,13 @@ export interface ChatsModuleOptions {
   readonly defaultWorkspaceCwd: string;
   readonly allowedRoots: AllowedWorkspaceRootsPort;
   readonly askUserBroker: AskUserBroker;
+  readonly chatMetadataStore?: ChatMetadataStore;
+  readonly runtimeStatus?: ChatRuntimeStatusRegistry;
 }
 
 export interface ChatsModule {
   readonly name: 'chats';
+  readonly coordination: ChatCoordinationPort;
   register(app: FastifyInstance): void;
   dispose(): void;
 }
@@ -41,39 +66,38 @@ export interface ChatSummary {
   readonly sessionId: string;
   readonly title: string;
   readonly pinned: boolean;
+  readonly pinnedAt: string | null;
   readonly archived: boolean;
+  readonly unbound: boolean;
   readonly createdAt: string;
   readonly updatedAt: string;
   readonly runtimeId: string;
-  readonly cwd: string;
+  readonly cwd: string | null;
+  readonly workspaceCwd: string | null;
   readonly profileId?: string;
   readonly model: string | null;
   readonly effort: string | null;
   readonly turnCount: number;
   readonly running: boolean;
   readonly status: 'idle' | 'running';
-}
-
-interface RuntimeSwitchNotice {
-  readonly fromRuntimeId: string;
-  readonly toRuntimeId: string;
-  readonly handoffStrategy: 'native_inject_or_delta' | 'budgeted_envelope';
-  readonly message: string;
-  readonly at: string;
-}
-
-interface ChatIndexEntry {
-  title: string;
-  pinned: boolean;
-  archived: boolean;
-  createdAt: string;
-  updatedAt: string;
-  lastRuntimeSwitchNotice?: RuntimeSwitchNotice;
-}
-
-interface ChatIndexFile {
-  version: 1;
-  chats: Record<string, ChatIndexEntry>;
+  readonly parentChatId: string | null;
+  readonly spaceId: string | null;
+  readonly demandId: string | null;
+  readonly subtopicId: string | null;
+  readonly subtopic: string | null;
+  readonly branch: string | null;
+  readonly worktreePath: string | null;
+  readonly repoRoot: string | null;
+  readonly isWorktree: boolean;
+  readonly roleKind: string | null;
+  readonly autonomyMode: AutonomyMode | null;
+  readonly lastReadAt: string | null;
+  readonly unreadCompletedAt: string | null;
+  readonly lastRuntimeSwitchNotice: ChatMetadata['lastRuntimeSwitchNotice'];
+  readonly shellRecords: readonly ShellRecord[];
+  readonly stagedShares: ChatMetadata['stagedShares'];
+  readonly deliveredShares: ChatMetadata['deliveredShares'];
+  readonly forkContext: string | null;
 }
 
 interface ChatSseEvent {
@@ -89,6 +113,15 @@ interface ChatEventHub {
   append(payload: Record<string, unknown>): ChatSseEvent;
   closeAll(): void;
 }
+
+const AUTONOMY_MODES: readonly AutonomyMode[] = [
+  'plan_then_merge_gate',
+  'auto_until_merge_gate',
+  'full_local_auto'
+];
+
+const MAX_SHELL_OUTPUT_BYTES = 64 * 1024;
+const MAX_SHELL_COLLECT_BYTES = 2 * 1024 * 1024;
 
 function requireParam(params: unknown, key: string): string {
   const value = (params as Record<string, unknown> | undefined)?.[key];
@@ -112,6 +145,15 @@ function parseAfterSeq(value: unknown): number | undefined {
     throw badRequest('afterSeq must be a non-negative number');
   }
   return parsed;
+}
+
+function parseAutonomyMode(value: unknown): AutonomyMode {
+  if (typeof value !== 'string' || !(AUTONOMY_MODES as readonly string[]).includes(value)) {
+    throw badRequest(
+      'autonomyMode must be plan_then_merge_gate, auto_until_merge_gate, or full_local_auto'
+    );
+  }
+  return value as AutonomyMode;
 }
 
 function parseAttachments(value: unknown): AgentAttachment[] | undefined {
@@ -175,63 +217,135 @@ function parseImages(value: unknown): RuntimePromptImage[] | undefined {
   });
 }
 
-function normalizeIndexEntry(raw: unknown, fallbackTime: string): ChatIndexEntry | null {
-  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return null;
-  const record = raw as Record<string, unknown>;
-  const noticeRaw = record.lastRuntimeSwitchNotice;
-  let notice: RuntimeSwitchNotice | undefined;
-  if (typeof noticeRaw === 'object' && noticeRaw !== null && !Array.isArray(noticeRaw)) {
-    const noticeRecord = noticeRaw as Record<string, unknown>;
-    if (
-      typeof noticeRecord.fromRuntimeId === 'string' &&
-      typeof noticeRecord.toRuntimeId === 'string' &&
-      (noticeRecord.handoffStrategy === 'native_inject_or_delta' ||
-        noticeRecord.handoffStrategy === 'budgeted_envelope') &&
-      typeof noticeRecord.message === 'string' &&
-      typeof noticeRecord.at === 'string'
-    ) {
-      notice = {
-        fromRuntimeId: noticeRecord.fromRuntimeId,
-        toRuntimeId: noticeRecord.toRuntimeId,
-        handoffStrategy: noticeRecord.handoffStrategy,
-        message: noticeRecord.message,
-        at: noticeRecord.at
-      };
-    }
-  }
+function buildShellEnv(): NodeJS.ProcessEnv {
   return {
-    title: typeof record.title === 'string' ? record.title : '',
-    pinned: record.pinned === true,
-    archived: record.archived === true,
-    createdAt: typeof record.createdAt === 'string' ? record.createdAt : fallbackTime,
-    updatedAt: typeof record.updatedAt === 'string' ? record.updatedAt : fallbackTime,
-    ...(notice ? { lastRuntimeSwitchNotice: notice } : {})
+    ...(process.env.PATH !== undefined ? { PATH: process.env.PATH } : {}),
+    HOME: process.env.HOME ?? os.homedir(),
+    ...(process.env.TMPDIR !== undefined ? { TMPDIR: process.env.TMPDIR } : {}),
+    ...(process.env.SYSTEMROOT !== undefined ? { SYSTEMROOT: process.env.SYSTEMROOT } : {}),
+    LANG: process.env.LANG ?? 'C.UTF-8',
+    LC_ALL: process.env.LC_ALL ?? 'C.UTF-8',
+    TERM: 'dumb'
   };
+}
+
+interface ShellCommandOutcome {
+  readonly exitCode: number | null;
+  readonly stdout: string;
+  readonly stderr: string;
+  readonly truncated: boolean;
+  readonly timedOut: boolean;
+  readonly durationMs: number;
+  readonly error?: string;
+}
+
+function runShellCommand(
+  command: string,
+  cwd: string,
+  timeoutMs: number
+): Promise<ShellCommandOutcome> {
+  return new Promise((resolve) => {
+    const startedAtMs = Date.now();
+    let stdoutChunks: Buffer[] = [];
+    let stderrChunks: Buffer[] = [];
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
+    let overflowed = false;
+    let timedOut = false;
+    let settled = false;
+    let spawnError: string | undefined;
+
+    const child = spawn('/bin/sh', ['-c', command], {
+      cwd,
+      env: buildShellEnv(),
+      shell: false,
+      stdio: ['ignore', 'pipe', 'pipe']
+    });
+
+    const appendChunk = (chunks: Buffer[], chunk: Buffer, stream: 'stdout' | 'stderr'): void => {
+      const current = stream === 'stdout' ? stdoutBytes : stderrBytes;
+      if (current >= MAX_SHELL_COLLECT_BYTES) {
+        overflowed = true;
+        return;
+      }
+      const remaining = MAX_SHELL_COLLECT_BYTES - current;
+      const slice = chunk.length <= remaining ? chunk : chunk.subarray(0, remaining);
+      if (slice.length < chunk.length) overflowed = true;
+      chunks.push(slice);
+      if (stream === 'stdout') stdoutBytes += slice.length;
+      else stderrBytes += slice.length;
+    };
+
+    child.stdout?.on('data', (chunk: Buffer) => appendChunk(stdoutChunks, chunk, 'stdout'));
+    child.stderr?.on('data', (chunk: Buffer) => appendChunk(stderrChunks, chunk, 'stderr'));
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      try {
+        child.kill('SIGTERM');
+      } catch {
+        // Best-effort timeout termination.
+      }
+      setTimeout(() => {
+        try {
+          child.kill('SIGKILL');
+        } catch {
+          // Process already gone.
+        }
+      }, 400).unref();
+    }, timeoutMs);
+
+    const finish = (exitCode: number | null): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      const rawStdout = Buffer.concat(stdoutChunks).toString('utf8');
+      const rawStderr = Buffer.concat(stderrChunks).toString('utf8');
+      const cappedStdout = truncateUtf8Bytes(rawStdout, MAX_SHELL_OUTPUT_BYTES);
+      const cappedStderr = truncateUtf8Bytes(rawStderr, MAX_SHELL_OUTPUT_BYTES);
+      stdoutChunks = [];
+      stderrChunks = [];
+      resolve({
+        exitCode,
+        stdout: cappedStdout.text,
+        stderr: cappedStderr.text,
+        truncated:
+          overflowed ||
+          cappedStdout.truncated ||
+          cappedStderr.truncated ||
+          stdoutBytes > MAX_SHELL_OUTPUT_BYTES ||
+          stderrBytes > MAX_SHELL_OUTPUT_BYTES,
+        timedOut,
+        durationMs: Math.max(0, Date.now() - startedAtMs),
+        ...(spawnError !== undefined ? { error: spawnError } : {})
+      });
+    };
+
+    child.on('error', (err) => {
+      spawnError = err.message;
+      finish(null);
+    });
+    child.on('close', (code) => {
+      finish(typeof code === 'number' ? code : null);
+    });
+  });
 }
 
 export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
   const { workspace, defaultWorkspaceCwd, allowedRoots, askUserBroker } = options;
-  const indexPath = path.join(path.resolve(options.dataDir), 'l4', 'chat-index.json');
-
-  const loadedIndex = readJsonFile<Partial<ChatIndexFile> | null>(indexPath, null);
-  const index: Record<string, ChatIndexEntry> = {};
-  if (loadedIndex?.chats && typeof loadedIndex.chats === 'object') {
-    for (const [sessionId, rawEntry] of Object.entries(loadedIndex.chats)) {
-      const normalized = normalizeIndexEntry(rawEntry, new Date().toISOString());
-      if (normalized) index[sessionId] = normalized;
-    }
-  }
-
-  const saveIndex = (): void => {
-    writeJsonAtomic0600(indexPath, { version: 1, chats: index });
-  };
+  const dataDir = path.resolve(options.dataDir);
+  const metadataStore =
+    options.chatMetadataStore ?? createChatMetadataStore(dataDir);
+  const runtimeStatus =
+    options.runtimeStatus ?? createChatRuntimeStatusRegistry();
 
   const sessions = new Map<string, AgentSession>();
   const unsubscribers = new Map<string, () => void>();
   const hubs = new Map<string, ChatEventHub>();
-  const runningSessions = new Set<string>();
   const activeStreams = new Set<SseStream>();
   let disposed = false;
+
+  const isRunning = (sessionId: string): boolean => runtimeStatus.isRunning(sessionId);
 
   const ensureHub = (sessionId: string): ChatEventHub => {
     const existing = hubs.get(sessionId);
@@ -267,47 +381,70 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
     return hub;
   };
 
-  const ensureIndexEntry = (state: SessionState): ChatIndexEntry => {
-    const existing = index[state.sessionId];
-    if (existing) return existing;
-    const created: ChatIndexEntry = {
-      title: '',
-      pinned: false,
-      archived: false,
+  const ensureMetadataForState = (state: SessionState): ChatMetadata => {
+    const existing = metadataStore.get(state.sessionId);
+    if (existing) {
+      if (!existing.unbound && existing.workspaceCwd === null) {
+        return metadataStore.upsert(state.sessionId, { workspaceCwd: state.cwd });
+      }
+      return existing;
+    }
+    return metadataStore.ensureDefault(state.sessionId, {
       createdAt: state.createdAt,
-      updatedAt: state.updatedAt
-    };
-    index[state.sessionId] = created;
-    return created;
+      updatedAt: state.updatedAt,
+      workspaceCwd: state.cwd
+    });
   };
 
   const buildSummary = (
     state: SessionState,
-    entry: ChatIndexEntry,
+    metadata: ChatMetadata,
     running: boolean
   ): ChatSummary => ({
     id: state.sessionId,
     sessionId: state.sessionId,
-    title: entry.title,
-    pinned: entry.pinned,
-    archived: entry.archived,
-    createdAt: entry.createdAt || state.createdAt,
-    updatedAt: entry.updatedAt || state.updatedAt,
+    title: metadata.title,
+    pinned: metadata.pinned,
+    pinnedAt: metadata.pinnedAt,
+    archived: metadata.archived,
+    unbound: metadata.unbound,
+    createdAt: metadata.createdAt || state.createdAt,
+    updatedAt: metadata.updatedAt || state.updatedAt,
     runtimeId: state.runtimeId,
-    cwd: state.cwd,
+    cwd: metadata.unbound ? null : (metadata.workspaceCwd ?? state.cwd),
+    workspaceCwd: metadata.unbound ? null : (metadata.workspaceCwd ?? state.cwd),
     ...(state.profileId !== undefined ? { profileId: state.profileId } : {}),
     model: state.model ?? null,
     effort: state.effort ?? null,
     turnCount: state.turnCount,
     running,
-    status: running ? 'running' : 'idle'
+    status: running ? 'running' : 'idle',
+    parentChatId: metadata.parentChatId,
+    spaceId: metadata.spaceId,
+    demandId: metadata.demandId,
+    subtopicId: metadata.subtopicId,
+    subtopic: metadata.subtopic,
+    branch: metadata.branch,
+    worktreePath: metadata.worktreePath,
+    repoRoot: metadata.repoRoot,
+    isWorktree: metadata.isWorktree,
+    roleKind: metadata.roleKind,
+    autonomyMode: metadata.autonomyMode,
+    lastReadAt: metadata.lastReadAt,
+    unreadCompletedAt: metadata.unreadCompletedAt,
+    lastRuntimeSwitchNotice: metadata.lastRuntimeSwitchNotice,
+    shellRecords: metadata.shellRecords,
+    stagedShares: metadata.stagedShares,
+    deliveredShares: metadata.deliveredShares,
+    forkContext: metadata.forkContext ?? null
   });
 
   const attachSession = (session: AgentSession): AgentSession => {
     const existing = sessions.get(session.id);
     if (existing) return existing;
+    const metadata = ensureMetadataForState(session.state);
     sessions.set(session.id, session);
-    if (session.state.cwd) allowedRoots.registerRoot(session.state.cwd);
+    if (!metadata.unbound && session.state.cwd) allowedRoots.registerRoot(session.state.cwd);
     const hub = ensureHub(session.id);
     const unsubscribe = session.events((event: AgentSessionEvent) => {
       hub.append(event as unknown as Record<string, unknown>);
@@ -332,7 +469,7 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
     sendOptions: { readonly inputId: string; readonly images?: readonly RuntimePromptImage[] }
   ): void => {
     const sessionId = session.id;
-    runningSessions.add(sessionId);
+    runtimeStatus.markRunning(sessionId, true);
     hub.append({
       kind: 'chat_status',
       sessionId,
@@ -361,13 +498,15 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
         });
         return;
       }
-      runningSessions.delete(sessionId);
+      runtimeStatus.markRunning(sessionId, false);
       try {
         const latest = await workspace.sessionStore.loadSessionState(sessionId);
         if (latest) {
-          const entry = ensureIndexEntry(latest);
-          entry.updatedAt = latest.updatedAt;
-          saveIndex();
+          metadataStore.upsert(sessionId, {
+            updatedAt: latest.updatedAt,
+            lastReadAt: null,
+            unreadCompletedAt: new Date().toISOString()
+          });
         }
       } catch {
         // Index persistence is best-effort after turn settlement.
@@ -415,25 +554,165 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
     });
   });
 
+  const sendMessage: ChatCoordinationPort['sendMessage'] = async (
+    chatId,
+    text,
+    sendOpts = {}
+  ): Promise<ChatSendResult> => {
+    const session = await ensureSession(chatId);
+    const deliveryMode = sendOpts.deliveryMode ?? 'send';
+    if (isRunning(chatId) && deliveryMode === 'queue') {
+      const queued = await session.enqueue({ text });
+      return { mode: 'queued', sessionId: chatId, queued };
+    }
+    if (isRunning(chatId) && deliveryMode === 'steer') {
+      const outcome = await session.steer(text);
+      return { mode: 'steered', sessionId: chatId, outcome };
+    }
+    const metadata = ensureMetadataForState(session.state);
+    if (!metadata.title || metadata.title.trim().length === 0) {
+      metadataStore.upsert(chatId, { title: deriveChatTitle(text) });
+    }
+    metadataStore.upsert(chatId, { updatedAt: new Date().toISOString() });
+    const hub = ensureHub(chatId);
+    if (!isRunning(chatId)) {
+      const inputId = randomUUID();
+      launchBackgroundSend(session, hub, { text }, { inputId });
+      return { mode: 'started', sessionId: chatId, inputId };
+    }
+    if (deliveryMode === 'steer') {
+      const outcome = await session.steer(text);
+      return { mode: 'steered', sessionId: chatId, outcome };
+    }
+    const queued = await session.enqueue({ text });
+    return { mode: 'queued', sessionId: chatId, queued };
+  };
+
+  const readTranscript = async (chatId: string): Promise<ChatTranscriptSnapshot | null> => {
+    try {
+      const session = await ensureSession(chatId);
+      const metadata = ensureMetadataForState(session.state);
+      const ledger = await session.readLedger();
+      const turns: ChatTranscriptTurn[] = [];
+      for (const entry of ledger) {
+        if (entry.kind !== 'turn_completed') continue;
+        turns.push({
+          turnNumber: entry.turnNumber,
+          turnId: entry.turnId,
+          runtimeId: entry.runtimeId,
+          model: entry.model,
+          userText: entry.userText,
+          assistantText: entry.assistantText,
+          toolSummaries: entry.toolSummaries,
+          timestamp: entry.timestamp
+        });
+      }
+      return {
+        chatId,
+        sessionId: chatId,
+        title: metadata.title || deriveChatTitle(turns[0]?.userText ?? ''),
+        cwd: metadata.unbound ? null : (metadata.workspaceCwd ?? session.state.cwd),
+        unbound: metadata.unbound,
+        runtimeId: session.state.runtimeId,
+        ...(session.state.profileId !== undefined ? { profileId: session.state.profileId } : {}),
+        metadata,
+        turns
+      };
+    } catch (err) {
+      if (isHttpError(err) && err.statusCode === 404) return null;
+      throw err;
+    }
+  };
+
+  const summaryForChat = async (chatId: string): Promise<Record<string, unknown> | null> => {
+    try {
+      const session = await ensureSession(chatId);
+      const metadata = ensureMetadataForState(session.state);
+      return buildSummary(session.state, metadata, isRunning(chatId)) as unknown as Record<
+        string,
+        unknown
+      >;
+    } catch (err) {
+      if (isHttpError(err) && err.statusCode === 404) return null;
+      throw err;
+    }
+  };
+
+  const coordination: ChatCoordinationPort = {
+    metadataStore,
+    publishEvent(sessionId: string, payload: Record<string, unknown>): void {
+      ensureHub(sessionId).append(payload);
+    },
+    readTranscript,
+    sendMessage,
+    getSummary: summaryForChat
+  };
+
+  const deleteChat = async (
+    id: string,
+    optionsForDelete: { readonly force: boolean }
+  ): Promise<Record<string, unknown>> => {
+    const session = await ensureSession(id);
+    if (isRunning(id)) {
+      throw conflict('Chat is currently running and cannot be deleted', 'chat_busy');
+    }
+    const metadata = ensureMetadataForState(session.state);
+    if (!metadata.archived && !optionsForDelete.force) {
+      throw conflict(
+        'Archive the chat before deleting it, or pass force=1',
+        'chat_not_archived'
+      );
+    }
+    const metadataSnapshot = metadata;
+    const unsubscribe = unsubscribers.get(id);
+    unsubscribe?.();
+    unsubscribers.delete(id);
+    sessions.delete(id);
+    runtimeStatus.markRunning(id, false);
+    const hub = hubs.get(id);
+    if (hub) hub.closeAll();
+    hubs.delete(id);
+    await workspace.deleteSession(id);
+    metadataStore.remove(id);
+    const clearedParentIds = metadataStore.clearParentReferences(id);
+    if (metadataSnapshot.unbound) {
+      const unboundDir = path.join(dataDir, 'l4', 'unbound', id);
+      try {
+        fs.rmSync(unboundDir, { recursive: true, force: true });
+      } catch {
+        // Best-effort cleanup of isolated unbound directory.
+      }
+    }
+    for (const childId of clearedParentIds) {
+      const childHub = hubs.get(childId);
+      childHub?.append({
+        kind: 'chat_updated',
+        sessionId: childId,
+        parentChatId: null,
+        timestamp: new Date().toISOString()
+      });
+    }
+    return { deleted: true, sessionId: id, clearedParentIds };
+  };
+
   return {
     name: 'chats',
+    coordination,
 
     register(app: FastifyInstance): void {
       app.get('/api/chats', async () => {
         const states = await workspace.listSessions();
-        let indexChanged = false;
         const chats: ChatSummary[] = [];
         for (const state of states) {
-          if (state.sessionId.startsWith('l2-') && !index[state.sessionId]) continue;
-          allowedRoots.registerRoot(state.cwd);
-          if (!index[state.sessionId]) {
-            ensureIndexEntry(state);
-            indexChanged = true;
+          const metadata = ensureMetadataForState(state);
+          const isPeerLineage =
+            metadata.parentChatId !== null || metadata.demandId !== null;
+          if (state.sessionId.startsWith('l2-') && !isPeerLineage) continue;
+          if (!metadata.unbound) {
+            allowedRoots.registerRoot(metadata.workspaceCwd ?? state.cwd);
           }
-          const entry = index[state.sessionId]!;
-          chats.push(buildSummary(state, entry, runningSessions.has(state.sessionId)));
+          chats.push(buildSummary(state, metadata, isRunning(state.sessionId)));
         }
-        if (indexChanged) saveIndex();
         chats.sort((a, b) => {
           if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
           const timeDiff = Date.parse(b.updatedAt) - Date.parse(a.updatedAt);
@@ -445,8 +724,11 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
 
       app.post('/api/chats', async (request) => {
         const body = asRecord(request.body);
-        if (body.cwd !== undefined && typeof body.cwd !== 'string') {
-          throw badRequest('cwd must be a string');
+        if (body.cwd !== undefined && body.cwd !== null && typeof body.cwd !== 'string') {
+          throw badRequest('cwd must be a string or null');
+        }
+        if (body.unbound !== undefined && typeof body.unbound !== 'boolean') {
+          throw badRequest('unbound must be a boolean');
         }
         if (body.profileId !== undefined && typeof body.profileId !== 'string') {
           throw badRequest('profileId must be a string');
@@ -466,6 +748,35 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
         if (body.name !== undefined && typeof body.name !== 'string') {
           throw badRequest('name must be a string');
         }
+        if (body.parentChatId !== undefined && body.parentChatId !== null && typeof body.parentChatId !== 'string') {
+          throw badRequest('parentChatId must be a string or null');
+        }
+        if (body.autonomyMode !== undefined && body.autonomyMode !== null) {
+          parseAutonomyMode(body.autonomyMode);
+        }
+        const optionalStringFields = [
+          'spaceId',
+          'demandId',
+          'subtopicId',
+          'subtopic',
+          'branch',
+          'worktreePath',
+          'repoRoot',
+          'roleKind'
+        ] as const;
+        for (const field of optionalStringFields) {
+          if (
+            body[field] !== undefined &&
+            body[field] !== null &&
+            typeof body[field] !== 'string'
+          ) {
+            throw badRequest(`${field} must be a string or null`);
+          }
+        }
+        if (body.isWorktree !== undefined && typeof body.isWorktree !== 'boolean') {
+          throw badRequest('isWorktree must be a boolean');
+        }
+
         const profileId =
           typeof body.profileId === 'string' && body.profileId.trim().length > 0
             ? body.profileId.trim()
@@ -493,21 +804,48 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
           typeof body.effort === 'string' && body.effort.trim().length > 0
             ? body.effort.trim()
             : undefined;
-        const cwd = path.resolve(
-          typeof body.cwd === 'string' && body.cwd.trim().length > 0
-            ? body.cwd.trim()
-            : defaultWorkspaceCwd
-        );
-        if (
-          request.accessContext?.authMode !== 'local_loopback' &&
-          !allowedRoots.isAllowedRoot(cwd)
-        ) {
-          throw forbidden(
-            'Remote callers may only open chats inside registered workspace roots',
-            'local_owner_required'
+
+        const unbound = body.unbound === true || body.cwd === null;
+        const sessionId = `sess-${randomUUID()}`;
+        let cwd: string;
+        if (unbound) {
+          const unboundDir = path.join(dataDir, 'l4', 'unbound', sessionId);
+          fs.mkdirSync(unboundDir, { recursive: true, mode: 0o700 });
+          try {
+            fs.chmodSync(unboundDir, 0o700);
+          } catch {
+            // Best-effort mode enforcement.
+          }
+          cwd = unboundDir;
+        } else {
+          cwd = path.resolve(
+            typeof body.cwd === 'string' && body.cwd.trim().length > 0
+              ? body.cwd.trim()
+              : defaultWorkspaceCwd
           );
+          if (
+            request.accessContext?.authMode !== 'local_loopback' &&
+            !allowedRoots.isAllowedRoot(cwd)
+          ) {
+            throw forbidden(
+              'Remote callers may only open chats inside registered workspace roots',
+              'local_owner_required'
+            );
+          }
+          if (
+            typeof body.parentChatId === 'string' &&
+            body.parentChatId.trim().length > 0
+          ) {
+            try {
+              allowedRoots.registerRoot(cwd);
+            } catch {
+              // Ignore registration errors; session attach will retry.
+            }
+          }
         }
+
         const session = await workspace.createSession({
+          sessionId,
           cwd,
           ...(profileId !== undefined ? { profileId } : {}),
           runtimeId,
@@ -519,13 +857,57 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
         });
         attachSession(session);
         const state = session.state;
-        const entry = ensureIndexEntry(state);
-        if (typeof body.title === 'string') entry.title = body.title.trim();
-        entry.createdAt = state.createdAt;
-        entry.updatedAt = state.updatedAt;
-        saveIndex();
+        const title = typeof body.title === 'string' ? body.title.trim() : '';
+        const metadata = metadataStore.upsert(sessionId, {
+          ...(title.length > 0 ? { title } : {}),
+          createdAt: state.createdAt,
+          updatedAt: state.updatedAt,
+          unbound,
+          workspaceCwd: unbound ? null : cwd,
+          parentChatId:
+            typeof body.parentChatId === 'string' && body.parentChatId.trim().length > 0
+              ? body.parentChatId.trim()
+              : null,
+          spaceId:
+            typeof body.spaceId === 'string' && body.spaceId.trim().length > 0
+              ? body.spaceId.trim()
+              : null,
+          demandId:
+            typeof body.demandId === 'string' && body.demandId.trim().length > 0
+              ? body.demandId.trim()
+              : null,
+          subtopicId:
+            typeof body.subtopicId === 'string' && body.subtopicId.trim().length > 0
+              ? body.subtopicId.trim()
+              : null,
+          subtopic:
+            typeof body.subtopic === 'string' && body.subtopic.trim().length > 0
+              ? body.subtopic.trim()
+              : null,
+          branch:
+            typeof body.branch === 'string' && body.branch.trim().length > 0
+              ? body.branch.trim()
+              : null,
+          worktreePath:
+            typeof body.worktreePath === 'string' && body.worktreePath.trim().length > 0
+              ? body.worktreePath.trim()
+              : null,
+          repoRoot:
+            typeof body.repoRoot === 'string' && body.repoRoot.trim().length > 0
+              ? body.repoRoot.trim()
+              : null,
+          isWorktree: body.isWorktree === true,
+          roleKind:
+            typeof body.roleKind === 'string' && body.roleKind.trim().length > 0
+              ? body.roleKind.trim()
+              : null,
+          autonomyMode:
+            body.autonomyMode !== undefined && body.autonomyMode !== null
+              ? parseAutonomyMode(body.autonomyMode)
+              : null
+        });
         return {
-          chat: buildSummary(state, entry, runningSessions.has(session.id)),
+          chat: buildSummary(state, metadata, isRunning(session.id)),
           state,
           id: session.id,
           sessionId: session.id
@@ -535,18 +917,20 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
       app.get('/api/chats/:id', async (request) => {
         const id = requireParam(request.params, 'id');
         const session = await ensureSession(id);
-        const entry = ensureIndexEntry(session.state);
+        const metadata = ensureMetadataForState(session.state);
         const ledger = await session.readLedger();
         const pending = askUserBroker.getPending(id);
         return {
-          chat: buildSummary(session.state, entry, runningSessions.has(id)),
+          chat: buildSummary(session.state, metadata, isRunning(id)),
           state: session.state,
-          running: runningSessions.has(id),
+          running: isRunning(id),
           ledger,
           latestEventSeq: ensureHub(id).nextSeq - 1,
           pendingAskUser: pending[0] ?? null,
           pendingAskUsers: pending,
-          queuedInputs: session.state.queuedInputs
+          queuedInputs: session.state.queuedInputs,
+          chatMetadata: metadata,
+          forkContext: metadata.forkContext ?? null
         };
       });
 
@@ -563,42 +947,247 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
         if (body.archived !== undefined && typeof body.archived !== 'boolean') {
           throw badRequest('archived must be a boolean');
         }
+        if (body.markRead !== undefined && typeof body.markRead !== 'boolean') {
+          throw badRequest('markRead must be a boolean');
+        }
+        if (body.autonomyMode !== undefined) {
+          parseAutonomyMode(body.autonomyMode);
+        }
         if (body.profileId !== undefined && typeof body.profileId !== 'string') {
           throw badRequest('profileId must be a string');
         }
         if (typeof body.profileId === 'string' && body.profileId.trim().length > 0) {
           const nextProfileId = body.profileId.trim();
           if (session.state.profileId !== nextProfileId) {
+            if (isRunning(id)) {
+              throw conflict(
+                'Cannot change the chat profile while a turn is running',
+                'chat_busy'
+              );
+            }
             await session.setProfile(nextProfileId);
           }
         }
-        const entry = ensureIndexEntry(session.state);
-        if (typeof body.title === 'string') entry.title = body.title.trim();
-        if (typeof body.pinned === 'boolean') entry.pinned = body.pinned;
-        if (typeof body.archived === 'boolean') entry.archived = body.archived;
-        entry.updatedAt = session.state.updatedAt;
-        saveIndex();
+        const now = new Date().toISOString();
+        const patch: Partial<ChatMetadata> = { updatedAt: now };
+        if (typeof body.title === 'string') patch.title = body.title.trim();
+        if (typeof body.pinned === 'boolean') patch.pinned = body.pinned;
+        if (typeof body.archived === 'boolean') patch.archived = body.archived;
+        if (body.autonomyMode !== undefined) patch.autonomyMode = parseAutonomyMode(body.autonomyMode);
+        if (body.markRead === true) {
+          patch.lastReadAt = now;
+          patch.unreadCompletedAt = null;
+        }
+        const metadata = metadataStore.upsert(id, patch);
+        const summary = buildSummary(session.state, metadata, isRunning(id));
+        ensureHub(id).append({
+          kind: 'chat_updated',
+          sessionId: id,
+          chat: summary,
+          timestamp: now
+        });
         return {
-          chat: buildSummary(session.state, entry, runningSessions.has(id)),
+          chat: summary,
           state: session.state
         };
       });
 
       app.delete('/api/chats/:id', async (request) => {
         const id = requireParam(request.params, 'id');
-        await ensureSession(id);
-        const unsubscribe = unsubscribers.get(id);
-        unsubscribe?.();
-        unsubscribers.delete(id);
-        sessions.delete(id);
-        runningSessions.delete(id);
-        const hub = hubs.get(id);
-        if (hub) hub.closeAll();
-        hubs.delete(id);
-        await workspace.deleteSession(id);
-        delete index[id];
-        saveIndex();
-        return { deleted: true, sessionId: id };
+        const query = optionalRecord(request.query, 'Query parameters');
+        const force = query.force === '1' || query.force === 'true';
+        return deleteChat(id, { force });
+      });
+
+      app.post('/api/chats/:id/delete-archived', async (request) => {
+        const id = requireParam(request.params, 'id');
+        return deleteChat(id, { force: false });
+      });
+
+      app.post('/api/chats/:id/fork', async (request) => {
+        const id = requireParam(request.params, 'id');
+        const source = await ensureSession(id);
+        const body = optionalRecord(request.body);
+        if (
+          body.upToTurn !== undefined &&
+          (typeof body.upToTurn !== 'number' ||
+            !Number.isInteger(body.upToTurn) ||
+            body.upToTurn < 0)
+        ) {
+          throw badRequest('upToTurn must be a non-negative integer');
+        }
+        if (body.prompt !== undefined && typeof body.prompt !== 'string') {
+          throw badRequest('prompt must be a string');
+        }
+        if (body.title !== undefined && typeof body.title !== 'string') {
+          throw badRequest('title must be a string');
+        }
+        const sourceMeta = ensureMetadataForState(source.state);
+        const sourceLedger = await source.readLedger();
+        const upToTurn = typeof body.upToTurn === 'number' ? body.upToTurn : undefined;
+        const completedTurns = sourceLedger.filter(
+          (entry) =>
+            entry.kind === 'turn_completed' &&
+            (upToTurn === undefined || entry.turnNumber <= upToTurn)
+        );
+        const contextLines: string[] = [];
+        if (completedTurns.length > 0) {
+          contextLines.push(
+            `Source conversation "${sourceMeta.title || id}" (${completedTurns.length} turns):`
+          );
+          for (const entry of completedTurns.slice(-6)) {
+            if (entry.kind !== 'turn_completed') continue;
+            const userSummary = entry.userText.replace(/\s+/g, ' ').trim().slice(0, 240);
+            const assistantSummary = entry.assistantText.replace(/\s+/g, ' ').trim().slice(0, 320);
+            contextLines.push(
+              `- Turn ${entry.turnNumber} user: ${userSummary}\n  assistant: ${assistantSummary}`
+            );
+          }
+        } else {
+          contextLines.push(`Forked from conversation "${sourceMeta.title || id}" with no completed turns yet.`);
+        }
+        const draftSeed = typeof body.prompt === 'string' ? body.prompt.trim() : '';
+        if (draftSeed.length > 0) {
+          contextLines.push(`Draft seed: ${draftSeed}`);
+        }
+        const forkContext = contextLines.join('\n');
+
+        const unbound = sourceMeta.unbound;
+        const newSessionId = `sess-${randomUUID()}`;
+        let cwd: string;
+        if (unbound) {
+          const unboundDir = path.join(dataDir, 'l4', 'unbound', newSessionId);
+          fs.mkdirSync(unboundDir, { recursive: true, mode: 0o700 });
+          cwd = unboundDir;
+        } else {
+          cwd = sourceMeta.workspaceCwd ?? source.state.cwd;
+        }
+        const newSession = await workspace.createSession({
+          sessionId: newSessionId,
+          cwd,
+          runtimeId: source.state.runtimeId,
+          ...(source.state.profileId !== undefined ? { profileId: source.state.profileId } : {}),
+          ...(source.state.model ? { model: source.state.model } : {}),
+          ...(source.state.effort ? { effort: source.state.effort } : {})
+        });
+        attachSession(newSession);
+        const state = newSession.state;
+        const title =
+          typeof body.title === 'string' && body.title.trim().length > 0
+            ? body.title.trim()
+            : `${sourceMeta.title || '对话'} · 分叉`;
+        const metadata = metadataStore.upsert(newSessionId, {
+          title,
+          createdAt: state.createdAt,
+          updatedAt: state.updatedAt,
+          unbound,
+          workspaceCwd: unbound ? null : cwd,
+          parentChatId: id,
+          autonomyMode: sourceMeta.autonomyMode,
+          forkContext
+        });
+        return {
+          chat: buildSummary(state, metadata, false),
+          state,
+          id: newSessionId,
+          sessionId: newSessionId,
+          parentChatId: id,
+          forkContext,
+          draftSeed: draftSeed.length > 0 ? draftSeed : null,
+          upToTurn: upToTurn ?? null
+        };
+      });
+
+      app.post('/api/chats/:id/shell', async (request) => {
+        const id = requireParam(request.params, 'id');
+        if (request.accessContext?.authMode !== 'local_loopback') {
+          throw forbidden(
+            'Shell execution requires local loopback access',
+            'local_owner_required'
+          );
+        }
+        if (request.headers['x-sidera-cli-token'] !== undefined) {
+          throw forbidden(
+            'Agent CLI requests are not allowed to execute rule-shell commands',
+            'local_owner_required'
+          );
+        }
+        const session = await ensureSession(id);
+        const body = optionalRecord(request.body);
+        const rawCommand = body.command ?? body.cmd;
+        if (typeof rawCommand !== 'string' || rawCommand.trim().length === 0) {
+          throw badRequest('command must be a non-empty string');
+        }
+        if (rawCommand.includes('\0')) {
+          throw badRequest('command must not contain NUL bytes');
+        }
+        let timeoutMs = 15_000;
+        if (body.timeoutMs !== undefined) {
+          if (
+            typeof body.timeoutMs !== 'number' ||
+            !Number.isFinite(body.timeoutMs) ||
+            body.timeoutMs <= 0
+          ) {
+            throw badRequest('timeoutMs must be a positive number');
+          }
+          timeoutMs = Math.min(Math.max(Math.round(body.timeoutMs), 50), 30_000);
+        }
+        const metadata = ensureMetadataForState(session.state);
+        const workspaceCwd = metadata.unbound
+          ? null
+          : (metadata.workspaceCwd ?? session.state.cwd);
+        if (!workspaceCwd) {
+          throw conflict(
+            'Chat has no bound workspace directory for shell commands',
+            'chat_directory_missing'
+          );
+        }
+        let isDir = false;
+        try {
+          isDir = fs.statSync(workspaceCwd).isDirectory();
+        } catch {
+          isDir = false;
+        }
+        if (!isDir) {
+          throw conflict(
+            'Chat workspace directory no longer exists',
+            'chat_directory_missing'
+          );
+        }
+        const startedAt = new Date().toISOString();
+        const outcome = await runShellCommand(rawCommand, workspaceCwd, timeoutMs);
+        const completedAt = new Date().toISOString();
+        const record: ShellRecord = {
+          id: `shl-${randomUUID()}`,
+          command: rawCommand,
+          cwd: workspaceCwd,
+          exitCode: outcome.exitCode,
+          stdout: outcome.stdout,
+          stderr: outcome.stderr,
+          truncated: outcome.truncated,
+          timedOut: outcome.timedOut,
+          startedAt,
+          completedAt,
+          durationMs: outcome.durationMs
+        };
+        metadataStore.appendShellRecord(id, record);
+        const updatedMeta = metadataStore.upsert(id, { updatedAt: completedAt });
+        ensureHub(id).append({
+          kind: 'shell_command_completed',
+          sessionId: id,
+          command: record.command,
+          record,
+          shellRecord: record,
+          timestamp: completedAt
+        });
+        const summary = buildSummary(session.state, updatedMeta, isRunning(id));
+        return {
+          ok: record.exitCode === 0 && !record.timedOut,
+          record,
+          shellRecord: record,
+          chat: summary,
+          ...record
+        };
       });
 
       app.post('/api/chats/:id/messages', async (request, reply) => {
@@ -616,7 +1205,7 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
         const attachments = parseAttachments(body.attachments);
         const images = parseImages(body.images);
 
-        if (!runningSessions.has(id) && deliveryMode === 'steer') {
+        if (!isRunning(id) && deliveryMode === 'steer') {
           const outcome = await session.steer(body.text, {
             ...(images !== undefined ? { images } : {})
           });
@@ -624,15 +1213,14 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
         }
 
         const now = new Date().toISOString();
-        const entry = ensureIndexEntry(session.state);
-        if (!entry.title || entry.title.trim().length === 0) {
-          entry.title = deriveChatTitle(body.text);
+        const existingMeta = ensureMetadataForState(session.state);
+        if (!existingMeta.title || existingMeta.title.trim().length === 0) {
+          metadataStore.upsert(id, { title: deriveChatTitle(body.text) });
         }
-        entry.updatedAt = now;
-        saveIndex();
+        metadataStore.upsert(id, { updatedAt: now });
 
         const hub = ensureHub(id);
-        if (!runningSessions.has(id)) {
+        if (!isRunning(id)) {
           const inputId = randomUUID();
           launchBackgroundSend(
             session,
@@ -723,16 +1311,16 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
             ? `Switched to ${runtimeId}; native history injection/delta resume is available.`
             : `Switched to ${runtimeId}; continuity uses the budgeted ledger handoff envelope.`
         };
-        const entry = ensureIndexEntry(session.state);
-        entry.updatedAt = session.state.updatedAt;
-        entry.lastRuntimeSwitchNotice = {
-          fromRuntimeId,
-          toRuntimeId: runtimeId,
-          handoffStrategy,
-          message: handoffNotice.message,
-          at: session.state.updatedAt
-        };
-        saveIndex();
+        metadataStore.upsert(id, {
+          updatedAt: session.state.updatedAt,
+          lastRuntimeSwitchNotice: {
+            fromRuntimeId,
+            toRuntimeId: runtimeId,
+            handoffStrategy,
+            message: handoffNotice.message,
+            at: session.state.updatedAt
+          }
+        });
         return {
           state: session.state,
           handoffStrategy,
@@ -750,9 +1338,7 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
         const result = await session.compact({
           ...(typeof body.customPrompt === 'string' ? { customPrompt: body.customPrompt } : {})
         });
-        const entry = ensureIndexEntry(session.state);
-        entry.updatedAt = session.state.updatedAt;
-        saveIndex();
+        metadataStore.upsert(id, { updatedAt: session.state.updatedAt });
         return result;
       });
 
@@ -838,7 +1424,9 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
       activeStreams.clear();
       for (const hub of hubs.values()) hub.closeAll();
       hubs.clear();
-      runningSessions.clear();
+      for (const id of [...runtimeStatus.listRunning()]) {
+        runtimeStatus.markRunning(id, false);
+      }
       sessions.clear();
     }
   };

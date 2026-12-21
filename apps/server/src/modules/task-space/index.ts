@@ -1,27 +1,38 @@
-import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { FastifyInstance } from 'fastify';
-import type { AgentProfileRegistry } from '@sidera/agent';
+import type {
+  AgentProfile,
+  AgentProfileRegistry,
+  AgentSession,
+  AgentWorkspace
+} from '@sidera/agent';
 import {
-  buildCleanGitEnv,
   narrowPermissions,
   type AuthorityPolicy,
   type OrchestrationEvent,
   type OrchestrationHub,
   type OrchestrationRun,
   type PermissionPolicy,
-  type RegisterSeatInput,
   type SeatDefinition,
-  type UpdateSeatPatch,
-  type UpdateTaskPatch,
-  type WorkspaceChangedFile,
   type WorkspaceDiffSummary
 } from '@sidera/orchestration';
 import { readJsonFile, writeJsonAtomic0600 } from '../../shared/atomic-json.js';
 import type { AllowedWorkspaceRootsPort } from '../../shared/allowed-roots.js';
+import type { ChatCoordinationPort } from '../../shared/chat-bridge.js';
 import {
+  createChatMetadataStore,
+  type AutonomyMode as ChatAutonomyMode,
+  type ChatMetadata,
+  type ChatMetadataStore
+} from '../../shared/chat-metadata-store.js';
+import {
+  createChatRuntimeStatusRegistry,
+  type ChatRuntimeStatusRegistry
+} from '../../shared/chat-runtime-status.js';
+import {
+  HttpError,
   asRecord,
   badRequest,
   conflict,
@@ -29,8 +40,73 @@ import {
   notFound,
   optionalRecord
 } from '../../shared/http-errors.js';
+import {
+  createRoleMetadataStore,
+  type RoleMetadataStore
+} from '../../shared/role-metadata-store.js';
+import type {
+  DemandBriefShareAttachment,
+  DemandBriefShareResult,
+  ShareCliPort
+} from '../../shared/share-ports.js';
 import { openSseStream, type SseStream } from '../../shared/sse.js';
 import { truncateUtf8Bytes } from '../../shared/utf8.js';
+import {
+  applyConventionsPatch,
+  createDefaultConventions,
+  normalizeConventions,
+  refreshDetectedDocuments
+} from './conventions.js';
+import {
+  collectDemandAsks,
+  collectDemandProposals,
+  collectDemandSubtopics,
+  enrichDemand,
+  enrichSubtopic,
+  listEnrichedDemands,
+  makeUniqueSlug,
+  slugifySubtopic
+} from './demands.js';
+import { registerTaskSpaceCliRoutes } from './cli-routes.js';
+import {
+  computeSubtopicDiff,
+  computeSubtopicDiffStats,
+  createWorktree,
+  isGitRepository,
+  isValidBranchName,
+  mergeBranchIntoBase,
+  reattachWorktree,
+  removeWorktree,
+  resolveGitCommit,
+  runGit
+} from './git-ops.js';
+import {
+  AUTONOMY_MODES,
+  BRANCH_POLICIES,
+  DEFAULT_ALLOWED_PROFILE_IDS,
+  DEMAND_DESTINATIONS,
+  DEMAND_STATUSES,
+  type AgentPool,
+  type AutonomyMode,
+  type BranchPolicy,
+  type DemandDestination,
+  type DemandRecord,
+  type DemandStatus,
+  type PeerDiffStats,
+  type PeerSessionRecord,
+  type PeerStatus,
+  type ProjectConventions,
+  type ProposalStatus,
+  type RoleKind,
+  type RoleProposal,
+  type StoredTaskSpace,
+  type SubtopicRecord,
+  type SubtopicStatus,
+  type TaskSpaceIndexFile,
+  type WakeupReceipt,
+  type WorkerAskRecord
+} from './types.js';
+import { createWakeupCoalescer } from './wakeup-coalescer.js';
 
 export interface TaskSpaceModuleOptions {
   readonly hub: OrchestrationHub;
@@ -38,27 +114,21 @@ export interface TaskSpaceModuleOptions {
   readonly dataDir: string;
   readonly worktreesRoot: string;
   readonly allowedRoots: AllowedWorkspaceRootsPort;
+  readonly workspace?: AgentWorkspace;
+  readonly chatMetadataStore?: ChatMetadataStore;
+  readonly roleMetadataStore?: RoleMetadataStore;
+  readonly chatPort?: ChatCoordinationPort;
+  readonly runtimeStatus?: ChatRuntimeStatusRegistry;
+  readonly wakeupQuietWindowMs?: number;
+  readonly presenceTtlMs?: number;
+  readonly sharePort?: ShareCliPort;
 }
 
 export interface TaskSpaceModule {
   readonly name: 'task-space';
   register(app: FastifyInstance): void;
+  appendShareToDemand(input: DemandBriefShareAttachment): Promise<DemandBriefShareResult>;
   dispose(): void;
-}
-
-interface StoredTaskSpace {
-  readonly spaceId: string;
-  title: string;
-  readonly projectPath: string;
-  readonly runId: string;
-  archived: boolean;
-  readonly createdAt: string;
-  updatedAt: string;
-}
-
-interface TaskSpaceIndexFile {
-  readonly version: 1;
-  readonly spaces: Record<string, StoredTaskSpace>;
 }
 
 interface SeatCreateInput {
@@ -75,202 +145,33 @@ interface SeatCreateInput {
   readonly authority?: AuthorityPolicy;
 }
 
+interface ManagerChatResult {
+  readonly chatId: string;
+  readonly session: AgentSession;
+  readonly created: boolean;
+  readonly summary: Record<string, unknown> | null;
+}
+
+interface CallerContext {
+  readonly chatId: string;
+  readonly state: AgentSession['state'];
+  readonly metadata: ChatMetadata;
+  readonly profileId: string;
+  readonly profile: AgentProfile | null;
+  readonly studioAuthority: boolean;
+  readonly isTopLevelManager: boolean;
+  readonly roleKind: string | null;
+}
+
+interface PeerTurnOutcome {
+  readonly status: PeerStatus;
+  readonly reportedStatus?: string;
+  readonly summary: string;
+  readonly error?: string;
+  readonly turnOutcome?: string;
+}
+
 const MAX_PATCH_BYTES = 256 * 1024;
-const SAFE_GIT_CONFIG_ARGS = [
-  '-c',
-  'protocol.allow=never',
-  '-c',
-  'core.hooksPath=/dev/null',
-  '-c',
-  'core.fsmonitor=false',
-  '-c',
-  'gc.auto=0'
-] as const;
-
-function runGit(
-  cwd: string,
-  args: readonly string[],
-  timeoutMs = 5000
-): Promise<{ readonly code: number; readonly stdout: string; readonly stderr: string }> {
-  return new Promise((resolve) => {
-    execFile(
-      'git',
-      [...SAFE_GIT_CONFIG_ARGS, '-C', cwd, ...args],
-      {
-        encoding: 'utf8',
-        timeout: timeoutMs,
-        maxBuffer: 4 * 1024 * 1024,
-        env: buildCleanGitEnv()
-      },
-      (error, stdout, stderr) => {
-        if (error) {
-          const rawCode = (error as NodeJS.ErrnoException & { code?: unknown }).code;
-          resolve({
-            code: typeof rawCode === 'number' ? rawCode : 1,
-            stdout: typeof stdout === 'string' ? stdout : '',
-            stderr: typeof stderr === 'string' ? stderr : ''
-          });
-        } else {
-          resolve({
-            code: 0,
-            stdout: typeof stdout === 'string' ? stdout : '',
-            stderr: typeof stderr === 'string' ? stderr : ''
-          });
-        }
-      }
-    );
-  });
-}
-
-function capText(text: string, maxBytes: number): { readonly text: string; readonly truncated: boolean } {
-  return truncateUtf8Bytes(text, maxBytes);
-}
-
-async function resolveGitCommit(cwd: string, args: readonly string[]): Promise<string | null> {
-  const result = await runGit(cwd, args);
-  if (result.code !== 0) return null;
-  const trimmed = result.stdout.trim();
-  return trimmed.length > 0 ? trimmed : null;
-}
-
-async function buildWorktreePatch(
-  cwd: string,
-  projectPath: string,
-  maxBytes: number
-): Promise<{
-  readonly patch: string;
-  readonly truncated: boolean;
-  readonly baseCommit: string | null;
-  readonly headCommit: string | null;
-}> {
-  let exists = false;
-  try {
-    exists = fs.existsSync(cwd);
-  } catch {
-    exists = false;
-  }
-  const headCommit = exists ? await resolveGitCommit(cwd, ['rev-parse', 'HEAD']) : null;
-  const projectHead = await resolveGitCommit(projectPath, ['rev-parse', 'HEAD']);
-  let mergeBase: string | null = null;
-  if (exists && projectHead !== null) {
-    mergeBase = await resolveGitCommit(cwd, ['merge-base', 'HEAD', projectHead]);
-  }
-  if (!exists) {
-    return { patch: '', truncated: false, baseCommit: mergeBase, headCommit };
-  }
-  const diffBase = mergeBase ?? 'HEAD';
-  const diffResult = await runGit(cwd, ['diff', '--no-ext-diff', diffBase]);
-  let combined = diffResult.code === 0 ? diffResult.stdout : '';
-  let truncated = false;
-  const untrackedResult = await runGit(cwd, ['ls-files', '--others', '--exclude-standard', '-z']);
-  if (untrackedResult.code === 0 && untrackedResult.stdout.length > 0) {
-    const untracked = untrackedResult.stdout.split('\0').filter((entry) => entry.length > 0);
-    for (const relativePath of untracked) {
-      const fullPath = path.join(cwd, relativePath);
-      let buffer: Buffer;
-      try {
-        const stat = fs.statSync(fullPath);
-        if (!stat.isFile()) continue;
-        if (stat.size > maxBytes) {
-          buffer = Buffer.alloc(0);
-          truncated = true;
-        } else {
-          buffer = fs.readFileSync(fullPath);
-        }
-      } catch {
-        continue;
-      }
-      if (buffer.includes(0)) {
-        combined += `diff --git a/${relativePath} b/${relativePath}\nBinary file not shown\n`;
-        continue;
-      }
-      const text = buffer.toString('utf8');
-      const lines = text.split(/\r?\n/);
-      if (lines.length > 1 && lines[lines.length - 1] === '') lines.pop();
-      const header = `diff --git a/${relativePath} b/${relativePath}\nnew file mode 100644\n--- /dev/null\n+++ b/${relativePath}\n@@ -0,0 +1,${lines.length} @@\n`;
-      combined += `${header}${lines.map((line) => `+${line}`).join('\n')}${lines.length > 0 ? '\n' : ''}`;
-    }
-  }
-  const capped = capText(combined, maxBytes);
-  return {
-    patch: capped.text,
-    truncated: truncated || capped.truncated,
-    baseCommit: mergeBase,
-    headCommit
-  };
-}
-
-function mapGitNameStatus(code: string): string {
-  if (code.startsWith('R')) return 'renamed';
-  if (code.startsWith('C')) return 'copied';
-  if (code.startsWith('A')) return 'added';
-  if (code.startsWith('D')) return 'deleted';
-  if (code.startsWith('M')) return 'modified';
-  return 'modified';
-}
-
-async function enrichDiffWithMergeBase(
-  original: WorkspaceDiffSummary,
-  cwd: string,
-  mergeBase: string
-): Promise<WorkspaceDiffSummary> {
-  const numstatResult = await runGit(cwd, ['diff', '--numstat', mergeBase]);
-  if (numstatResult.code !== 0) return original;
-  const nameStatusResult = await runGit(cwd, ['diff', '--name-status', mergeBase]);
-  const statusByPath = new Map<string, string>();
-  if (nameStatusResult.code === 0) {
-    for (const rawLine of nameStatusResult.stdout.split(/\r?\n/)) {
-      if (rawLine.trim().length === 0) continue;
-      const parts = rawLine.split('\t');
-      if (parts.length < 2) continue;
-      const code = parts[0] ?? '';
-      const filePath = parts[parts.length - 1]!.trim();
-      if (filePath.length > 0) statusByPath.set(filePath, mapGitNameStatus(code));
-    }
-  }
-  const statsByPath = new Map<string, { readonly additions: number; readonly deletions: number }>();
-  for (const rawLine of numstatResult.stdout.split(/\r?\n/)) {
-    if (rawLine.trim().length === 0) continue;
-    const parts = rawLine.split('\t');
-    if (parts.length < 3) continue;
-    const additions = parts[0] === '-' ? 0 : Number.parseInt(parts[0]!, 10);
-    const deletions = parts[1] === '-' ? 0 : Number.parseInt(parts[1]!, 10);
-    let filePath = parts.slice(2).join('\t').trim();
-    if (filePath.includes(' => ')) {
-      filePath = filePath.split(' => ').at(-1)?.replace(/[{}]/g, '').trim() ?? filePath;
-    }
-    if (filePath.length > 0) {
-      statsByPath.set(filePath, {
-        additions: Number.isFinite(additions) ? additions : 0,
-        deletions: Number.isFinite(deletions) ? deletions : 0
-      });
-    }
-  }
-  const untrackedByPath = new Map<string, WorkspaceChangedFile>();
-  for (const file of original.changedFiles) {
-    if (file.status === 'untracked') untrackedByPath.set(file.path, file);
-  }
-  const trackedPaths = [...new Set([...statusByPath.keys(), ...statsByPath.keys()])];
-  const paths = [...new Set([...trackedPaths, ...untrackedByPath.keys()])].sort();
-  const changedFiles: WorkspaceChangedFile[] = paths.map((filePath) => {
-    const untracked = untrackedByPath.get(filePath);
-    if (untracked) return untracked;
-    const stats = statsByPath.get(filePath);
-    return {
-      path: filePath,
-      status: statusByPath.get(filePath) ?? 'modified',
-      additions: stats?.additions ?? 0,
-      deletions: stats?.deletions ?? 0
-    };
-  });
-  return {
-    ...original,
-    changedFiles,
-    totalAdditions: changedFiles.reduce((sum, file) => sum + file.additions, 0),
-    totalDeletions: changedFiles.reduce((sum, file) => sum + file.deletions, 0),
-    clean: changedFiles.length === 0
-  };
-}
 
 function requireParam(params: unknown, key: string): string {
   const value = (params as Record<string, unknown> | undefined)?.[key];
@@ -339,13 +240,21 @@ function parseSeatCreateInput(raw: Record<string, unknown>, context: string): Se
     input.onHold = raw.onHold;
   }
   if (raw.permissions !== undefined) {
-    if (typeof raw.permissions !== 'object' || raw.permissions === null || Array.isArray(raw.permissions)) {
+    if (
+      typeof raw.permissions !== 'object' ||
+      raw.permissions === null ||
+      Array.isArray(raw.permissions)
+    ) {
       throw badRequest(`${context}.permissions must be an object`);
     }
     input.permissions = raw.permissions as PermissionPolicy;
   }
   if (raw.authority !== undefined) {
-    if (typeof raw.authority !== 'object' || raw.authority === null || Array.isArray(raw.authority)) {
+    if (
+      typeof raw.authority !== 'object' ||
+      raw.authority === null ||
+      Array.isArray(raw.authority)
+    ) {
       throw badRequest(`${context}.authority must be an object`);
     }
     input.authority = raw.authority as AuthorityPolicy;
@@ -353,50 +262,977 @@ function parseSeatCreateInput(raw: Record<string, unknown>, context: string): Se
   return input;
 }
 
+function parseAutonomyModeStrict(raw: unknown): AutonomyMode {
+  if (typeof raw !== 'string' || !(AUTONOMY_MODES as readonly string[]).includes(raw)) {
+    throw badRequest(
+      'autonomyMode must be plan_then_merge_gate, auto_until_merge_gate, or full_local_auto'
+    );
+  }
+  return raw as AutonomyMode;
+}
+
+function parseBranchPolicyStrict(raw: unknown): BranchPolicy {
+  if (typeof raw !== 'string' || !(BRANCH_POLICIES as readonly string[]).includes(raw)) {
+    throw badRequest(
+      'branchPolicy must be isolated_no_merge, verify_then_merge, or direct_branch'
+    );
+  }
+  return raw as BranchPolicy;
+}
+
+function parseDemandStatusStrict(raw: unknown): DemandStatus {
+  if (typeof raw !== 'string' || !(DEMAND_STATUSES as readonly string[]).includes(raw)) {
+    throw badRequest(
+      'status must be memo, awaiting_plan, in_progress, awaiting_merge, done, or archived'
+    );
+  }
+  return raw as DemandStatus;
+}
+
+function parseDestinationStrict(raw: unknown): DemandDestination {
+  if (typeof raw !== 'string' || !(DEMAND_DESTINATIONS as readonly string[]).includes(raw)) {
+    throw badRequest('destination must be manager, memo, or subtask');
+  }
+  return raw as DemandDestination;
+}
+
+function slugSafePart(raw: string): string {
+  return raw.replace(/[^A-Za-z0-9_-]/g, '_');
+}
+
+function canonicalPath(rawPath: string): string {
+  const resolved = path.resolve(rawPath);
+  try {
+    return fs.realpathSync(resolved);
+  } catch {
+    return resolved;
+  }
+}
+
+function buildWorktreePatch(
+  cwd: string,
+  projectPath: string,
+  maxBytes: number
+): Promise<{
+  readonly patch: string;
+  readonly truncated: boolean;
+  readonly baseCommit: string | null;
+  readonly headCommit: string | null;
+}> {
+  return (async () => {
+    let exists = false;
+    try {
+      exists = fs.existsSync(cwd);
+    } catch {
+      exists = false;
+    }
+    const headCommit = exists ? await resolveGitCommit(cwd, ['rev-parse', 'HEAD']) : null;
+    const projectHead = await resolveGitCommit(projectPath, ['rev-parse', 'HEAD']);
+    let mergeBase: string | null = null;
+    if (exists && projectHead !== null) {
+      mergeBase = await resolveGitCommit(cwd, ['merge-base', 'HEAD', projectHead]);
+    }
+    if (!exists) {
+      return { patch: '', truncated: false, baseCommit: mergeBase, headCommit };
+    }
+    const diffBase = mergeBase ?? 'HEAD';
+    const diffResult = await runGit(cwd, ['diff', '--no-ext-diff', diffBase]);
+    let combined = diffResult.code === 0 ? diffResult.stdout : '';
+    let truncated = false;
+    const untrackedResult = await runGit(cwd, ['ls-files', '--others', '--exclude-standard', '-z']);
+    if (untrackedResult.code === 0 && untrackedResult.stdout.length > 0) {
+      const untracked = untrackedResult.stdout.split('\0').filter((entry) => entry.length > 0);
+      for (const relativePath of untracked) {
+        const fullPath = path.join(cwd, relativePath);
+        let buffer: Buffer;
+        try {
+          const stat = fs.statSync(fullPath);
+          if (!stat.isFile()) continue;
+          if (stat.size > maxBytes) {
+            buffer = Buffer.alloc(0);
+            truncated = true;
+          } else {
+            buffer = fs.readFileSync(fullPath);
+          }
+        } catch {
+          continue;
+        }
+        if (buffer.includes(0)) {
+          combined += `diff --git a/${relativePath} b/${relativePath}\nBinary file not shown\n`;
+          continue;
+        }
+        const text = buffer.toString('utf8');
+        const lines = text.split(/\r?\n/);
+        if (lines.length > 1 && lines[lines.length - 1] === '') lines.pop();
+        const header = `diff --git a/${relativePath} b/${relativePath}\nnew file mode 100644\n--- /dev/null\n+++ b/${relativePath}\n@@ -0,0 +1,${lines.length} @@\n`;
+        combined += `${header}${lines.map((line) => `+${line}`).join('\n')}${lines.length > 0 ? '\n' : ''}`;
+      }
+    }
+    const capped = truncateUtf8Bytes(combined, maxBytes);
+    return {
+      patch: capped.text,
+      truncated: truncated || capped.truncated,
+      baseCommit: mergeBase,
+      headCommit
+    };
+  })();
+}
+
+function mapGitNameStatus(code: string): string {
+  if (code.startsWith('R')) return 'renamed';
+  if (code.startsWith('C')) return 'copied';
+  if (code.startsWith('A')) return 'added';
+  if (code.startsWith('D')) return 'deleted';
+  if (code.startsWith('M')) return 'modified';
+  return 'modified';
+}
+
+async function enrichDiffWithMergeBase(
+  original: WorkspaceDiffSummary,
+  cwd: string,
+  mergeBase: string
+): Promise<WorkspaceDiffSummary> {
+  const numstatResult = await runGit(cwd, ['diff', '--numstat', mergeBase]);
+  if (numstatResult.code !== 0) return original;
+  const nameStatusResult = await runGit(cwd, ['diff', '--name-status', mergeBase]);
+  const statusByPath = new Map<string, string>();
+  if (nameStatusResult.code === 0) {
+    for (const rawLine of nameStatusResult.stdout.split(/\r?\n/)) {
+      if (rawLine.trim().length === 0) continue;
+      const parts = rawLine.split('\t');
+      if (parts.length < 2) continue;
+      const code = parts[0] ?? '';
+      const filePath = parts[parts.length - 1]!.trim();
+      if (filePath.length > 0) statusByPath.set(filePath, mapGitNameStatus(code));
+    }
+  }
+  const statsByPath = new Map<string, { readonly additions: number; readonly deletions: number }>();
+  for (const rawLine of numstatResult.stdout.split(/\r?\n/)) {
+    if (rawLine.trim().length === 0) continue;
+    const parts = rawLine.split('\t');
+    if (parts.length < 3) continue;
+    const additions = parts[0] === '-' ? 0 : Number.parseInt(parts[0]!, 10);
+    const deletions = parts[1] === '-' ? 0 : Number.parseInt(parts[1]!, 10);
+    let filePath = parts.slice(2).join('\t').trim();
+    if (filePath.includes(' => ')) {
+      filePath = filePath.split(' => ').at(-1)?.replace(/[{}]/g, '').trim() ?? filePath;
+    }
+    if (filePath.length > 0) {
+      statsByPath.set(filePath, {
+        additions: Number.isFinite(additions) ? additions : 0,
+        deletions: Number.isFinite(deletions) ? deletions : 0
+      });
+    }
+  }
+  const untrackedByPath = new Map<string, WorkspaceDiffSummary['changedFiles'][number]>();
+  for (const file of original.changedFiles) {
+    if (file.status === 'untracked') untrackedByPath.set(file.path, file);
+  }
+  const trackedPaths = [...new Set([...statusByPath.keys(), ...statsByPath.keys()])];
+  const paths = [...new Set([...trackedPaths, ...untrackedByPath.keys()])].sort();
+  const changedFiles = paths.map((filePath) => {
+    const untracked = untrackedByPath.get(filePath);
+    if (untracked) return untracked;
+    const stats = statsByPath.get(filePath);
+    return {
+      path: filePath,
+      status: statusByPath.get(filePath) ?? 'modified',
+      additions: stats?.additions ?? 0,
+      deletions: stats?.deletions ?? 0
+    };
+  });
+  return {
+    ...original,
+    changedFiles,
+    totalAdditions: changedFiles.reduce((sum, file) => sum + file.additions, 0),
+    totalDeletions: changedFiles.reduce((sum, file) => sum + file.deletions, 0),
+    clean: changedFiles.length === 0
+  };
+}
+
+function normalizeStringArray(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.filter((entry): entry is string => typeof entry === 'string');
+}
+
+function normalizePeerRecord(
+  raw: unknown,
+  profileId: string,
+  fallbackTime: string
+): PeerSessionRecord | null {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return null;
+  const record = raw as Record<string, unknown>;
+  const chatId = typeof record.chatId === 'string' ? record.chatId : '';
+  if (chatId.length === 0) return null;
+  const roleKindRaw = record.roleKind;
+  const roleKind: RoleKind =
+    roleKindRaw === 'manager' ||
+    roleKindRaw === 'worker' ||
+    roleKindRaw === 'reviewer' ||
+    roleKindRaw === 'verifier'
+      ? roleKindRaw
+      : 'worker';
+  const statusRaw = record.status;
+  const status: PeerStatus =
+    statusRaw === 'idle' ||
+    statusRaw === 'running' ||
+    statusRaw === 'completed' ||
+    statusRaw === 'failed' ||
+    statusRaw === 'ask'
+      ? statusRaw
+      : 'idle';
+  return {
+    profileId: typeof record.profileId === 'string' ? record.profileId : profileId,
+    chatId,
+    runtimeId: typeof record.runtimeId === 'string' ? record.runtimeId : 'claude',
+    roleKind,
+    readOnly: record.readOnly === true,
+    status,
+    ...(typeof record.reportedStatus === 'string'
+      ? { reportedStatus: record.reportedStatus }
+      : {}),
+    ...(typeof record.summary === 'string' ? { summary: record.summary } : {}),
+    ...(typeof record.question === 'string' ? { question: record.question } : {}),
+    ...(Array.isArray(record.options)
+      ? { options: record.options.filter((entry): entry is string => typeof entry === 'string') }
+      : {}),
+    ...(typeof record.askId === 'string' ? { askId: record.askId } : {}),
+    ...(typeof record.lastPrompt === 'string' ? { lastPrompt: record.lastPrompt } : {}),
+    ...(typeof record.lastDispatchedAt === 'string'
+      ? { lastDispatchedAt: record.lastDispatchedAt }
+      : {}),
+    ...(typeof record.lastCompletedAt === 'string'
+      ? { lastCompletedAt: record.lastCompletedAt }
+      : {}),
+    dispatchSeq:
+      typeof record.dispatchSeq === 'number' && Number.isFinite(record.dispatchSeq)
+        ? record.dispatchSeq
+        : 0,
+    ...(typeof record.receiptQueuedSeq === 'number'
+      ? { receiptQueuedSeq: record.receiptQueuedSeq }
+      : {}),
+    ...(typeof record.commit === 'string' || record.commit === null
+      ? { commit: record.commit }
+      : {}),
+    ...(record.diff !== undefined && record.diff !== null && typeof record.diff === 'object'
+      ? {
+          diff: {
+            files: Number((record.diff as Record<string, unknown>).files ?? 0),
+            additions: Number((record.diff as Record<string, unknown>).additions ?? 0),
+            deletions: Number((record.diff as Record<string, unknown>).deletions ?? 0)
+          }
+        }
+      : {}),
+    createdAt: typeof record.createdAt === 'string' ? record.createdAt : fallbackTime,
+    updatedAt: typeof record.updatedAt === 'string' ? record.updatedAt : fallbackTime
+  };
+}
+
+function normalizeDemandRecord(
+  raw: unknown,
+  spaceId: string,
+  demandId: string,
+  fallbackTime: string
+): DemandRecord | null {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return null;
+  const record = raw as Record<string, unknown>;
+  if (typeof record.title !== 'string') return null;
+  const destinationRaw = record.destination;
+  const destination: DemandDestination =
+    destinationRaw === 'manager' || destinationRaw === 'memo' || destinationRaw === 'subtask'
+      ? destinationRaw
+      : 'manager';
+  const statusRaw = record.status;
+  const status: DemandStatus =
+    typeof statusRaw === 'string' && (DEMAND_STATUSES as readonly string[]).includes(statusRaw)
+      ? (statusRaw as DemandStatus)
+      : 'memo';
+  return {
+    demandId: typeof record.demandId === 'string' ? record.demandId : demandId,
+    spaceId: typeof record.spaceId === 'string' ? record.spaceId : spaceId,
+    title: record.title,
+    goal: typeof record.goal === 'string' ? record.goal : record.title,
+    briefMarkdown:
+      typeof record.briefMarkdown === 'string'
+        ? record.briefMarkdown
+        : typeof record.goal === 'string'
+          ? record.goal
+          : record.title,
+    destination,
+    parentDemandId:
+      typeof record.parentDemandId === 'string' ? record.parentDemandId : null,
+    status,
+    planMarkdown: typeof record.planMarkdown === 'string' ? record.planMarkdown : null,
+    planSummary: typeof record.planSummary === 'string' ? record.planSummary : null,
+    ephemeralProfileIds: normalizeStringArray(record.ephemeralProfileIds),
+    subtopicIds: normalizeStringArray(record.subtopicIds),
+    createdAt: typeof record.createdAt === 'string' ? record.createdAt : fallbackTime,
+    updatedAt: typeof record.updatedAt === 'string' ? record.updatedAt : fallbackTime,
+    archivedAt: typeof record.archivedAt === 'string' ? record.archivedAt : null,
+    completedAt: typeof record.completedAt === 'string' ? record.completedAt : null
+  };
+}
+
+function normalizeSubtopicRecord(
+  raw: unknown,
+  fallbackTime: string
+): SubtopicRecord | null {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return null;
+  const record = raw as Record<string, unknown>;
+  if (
+    typeof record.subtopicId !== 'string' ||
+    typeof record.demandId !== 'string' ||
+    typeof record.title !== 'string' ||
+    typeof record.branch !== 'string' ||
+    typeof record.worktreePath !== 'string'
+  ) {
+    return null;
+  }
+  const statusRaw = record.status;
+  const status: SubtopicStatus =
+    statusRaw === 'active' ||
+    statusRaw === 'awaiting_merge' ||
+    statusRaw === 'merged' ||
+    statusRaw === 'archived' ||
+    statusRaw === 'done'
+      ? statusRaw
+      : 'active';
+  const sessions: Record<string, PeerSessionRecord> = {};
+  if (typeof record.sessions === 'object' && record.sessions !== null && !Array.isArray(record.sessions)) {
+    for (const [profileId, rawPeer] of Object.entries(record.sessions as Record<string, unknown>)) {
+      const peer = normalizePeerRecord(rawPeer, profileId, fallbackTime);
+      if (peer) sessions[profileId] = peer;
+    }
+  }
+  return {
+    subtopicId: record.subtopicId,
+    demandId: record.demandId,
+    title: record.title,
+    slug: typeof record.slug === 'string' ? record.slug : slugifySubtopic(record.title),
+    branch: record.branch,
+    baseBranch: typeof record.baseBranch === 'string' ? record.baseBranch : 'main',
+    baseCommit: typeof record.baseCommit === 'string' ? record.baseCommit : null,
+    worktreePath: record.worktreePath,
+    status,
+    worktreeRemoved: record.worktreeRemoved === true,
+    description: typeof record.description === 'string' ? record.description : null,
+    sessions,
+    createdAt: typeof record.createdAt === 'string' ? record.createdAt : fallbackTime,
+    updatedAt: typeof record.updatedAt === 'string' ? record.updatedAt : fallbackTime,
+    mergedAt: typeof record.mergedAt === 'string' ? record.mergedAt : null,
+    mergeCommit: typeof record.mergeCommit === 'string' ? record.mergeCommit : null,
+    archivedAt: typeof record.archivedAt === 'string' ? record.archivedAt : null
+  };
+}
+
+function normalizeProposalRecord(
+  raw: unknown,
+  proposalId: string,
+  fallbackTime: string
+): RoleProposal | null {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return null;
+  const record = raw as Record<string, unknown>;
+  if (typeof record.profileId !== 'string' || typeof record.name !== 'string') return null;
+  const status: ProposalStatus =
+    record.status === 'approved' || record.status === 'rejected' ? record.status : 'pending';
+  return {
+    proposalId: typeof record.proposalId === 'string' ? record.proposalId : proposalId,
+    demandId: typeof record.demandId === 'string' ? record.demandId : null,
+    profileId: record.profileId,
+    name: record.name,
+    description:
+      typeof record.description === 'string' && record.description.trim().length > 0
+        ? record.description
+        : record.name,
+    ...(typeof record.avatar === 'string' ? { avatar: record.avatar } : {}),
+    ...(typeof record.permissions === 'object' && record.permissions !== null
+      ? { permissions: record.permissions as PermissionPolicy }
+      : {}),
+    ...(typeof record.appendSystemPrompt === 'string'
+      ? { appendSystemPrompt: record.appendSystemPrompt }
+      : {}),
+    ...(typeof record.systemPrompt === 'string' ? { systemPrompt: record.systemPrompt } : {}),
+    ...(typeof record.preferredRuntimeId === 'string'
+      ? { preferredRuntimeId: record.preferredRuntimeId }
+      : {}),
+    ...(Array.isArray(record.skillSlugs)
+      ? { skillSlugs: normalizeStringArray(record.skillSlugs) }
+      : {}),
+    ...(Array.isArray(record.mcpServerNames)
+      ? { mcpServerNames: normalizeStringArray(record.mcpServerNames) }
+      : {}),
+    status,
+    createdAt: typeof record.createdAt === 'string' ? record.createdAt : fallbackTime,
+    ...(typeof record.resolvedAt === 'string' ? { resolvedAt: record.resolvedAt } : {}),
+    ...(typeof record.resolvedBy === 'string' ? { resolvedBy: record.resolvedBy } : {})
+  };
+}
+
+function normalizeAskRecord(
+  raw: unknown,
+  askId: string,
+  fallbackTime: string
+): WorkerAskRecord | null {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return null;
+  const record = raw as Record<string, unknown>;
+  if (
+    typeof record.subtopicId !== 'string' ||
+    typeof record.chatId !== 'string' ||
+    typeof record.profileId !== 'string' ||
+    typeof record.question !== 'string'
+  ) {
+    return null;
+  }
+  return {
+    askId: typeof record.askId === 'string' ? record.askId : askId,
+    subtopicId: record.subtopicId,
+    chatId: record.chatId,
+    profileId: record.profileId,
+    question: record.question,
+    options: normalizeStringArray(record.options),
+    status: record.status === 'answered' ? 'answered' : 'pending',
+    reply: typeof record.reply === 'string' ? record.reply : null,
+    createdAt: typeof record.createdAt === 'string' ? record.createdAt : fallbackTime,
+    answeredAt: typeof record.answeredAt === 'string' ? record.answeredAt : null
+  };
+}
+
+function normalizeStoredSpace(
+  raw: Record<string, unknown>,
+  spaceId: string,
+  now: string
+): StoredTaskSpace | null {
+  if (
+    typeof raw.projectPath !== 'string' ||
+    typeof raw.runId !== 'string' ||
+    typeof raw.title !== 'string'
+  ) {
+    return null;
+  }
+  const projectPath = path.resolve(raw.projectPath);
+  const conventions = normalizeConventions(
+    typeof raw.conventions === 'object' && raw.conventions !== null
+      ? (raw.conventions as Partial<ProjectConventions>)
+      : undefined,
+    projectPath
+  );
+  const autonomyModeRaw = raw.autonomyMode;
+  const autonomyMode: AutonomyMode =
+    typeof autonomyModeRaw === 'string' && (AUTONOMY_MODES as readonly string[]).includes(autonomyModeRaw)
+      ? (autonomyModeRaw as AutonomyMode)
+      : 'plan_then_merge_gate';
+  const poolRaw =
+    typeof raw.agentPool === 'object' && raw.agentPool !== null && !Array.isArray(raw.agentPool)
+      ? (raw.agentPool as Record<string, unknown>)
+      : {};
+  const allowedProfileIds = normalizeStringArray(poolRaw.allowedProfileIds);
+  const agentPool: AgentPool = {
+    managerProfileId:
+      typeof poolRaw.managerProfileId === 'string' && poolRaw.managerProfileId.trim().length > 0
+        ? poolRaw.managerProfileId.trim()
+        : 'manager',
+    managerChatId:
+      typeof poolRaw.managerChatId === 'string' ? poolRaw.managerChatId : null,
+    mode: poolRaw.mode === 'selected' ? 'selected' : 'all',
+    allowedProfileIds:
+      allowedProfileIds.length > 0 ? allowedProfileIds : [...DEFAULT_ALLOWED_PROFILE_IDS],
+    updatedAt: typeof poolRaw.updatedAt === 'string' ? poolRaw.updatedAt : now
+  };
+  const demands: Record<string, DemandRecord> = {};
+  if (typeof raw.demands === 'object' && raw.demands !== null && !Array.isArray(raw.demands)) {
+    for (const [demandId, rawDemand] of Object.entries(raw.demands as Record<string, unknown>)) {
+      const normalized = normalizeDemandRecord(rawDemand, spaceId, demandId, now);
+      if (normalized) demands[demandId] = normalized;
+    }
+  } else if (Array.isArray(raw.demands)) {
+    for (const rawDemand of raw.demands) {
+      const candidate =
+        typeof rawDemand === 'object' && rawDemand !== null
+          ? (rawDemand as Record<string, unknown>)
+          : {};
+      const demandId = typeof candidate.demandId === 'string' ? candidate.demandId : `dmd_${randomUUID()}`;
+      const normalized = normalizeDemandRecord(rawDemand, spaceId, demandId, now);
+      if (normalized) demands[normalized.demandId] = normalized;
+    }
+  }
+  const subtopics: Record<string, SubtopicRecord> = {};
+  if (typeof raw.subtopics === 'object' && raw.subtopics !== null && !Array.isArray(raw.subtopics)) {
+    for (const [subtopicId, rawSubtopic] of Object.entries(raw.subtopics as Record<string, unknown>)) {
+      const normalized = normalizeSubtopicRecord(rawSubtopic, now);
+      if (normalized) subtopics[normalized.subtopicId || subtopicId] = normalized;
+    }
+  } else if (Array.isArray(raw.subtopics)) {
+    for (const rawSubtopic of raw.subtopics) {
+      const normalized = normalizeSubtopicRecord(rawSubtopic, now);
+      if (normalized) subtopics[normalized.subtopicId] = normalized;
+    }
+  }
+  const proposals: Record<string, RoleProposal> = {};
+  if (typeof raw.proposals === 'object' && raw.proposals !== null && !Array.isArray(raw.proposals)) {
+    for (const [proposalId, rawProposal] of Object.entries(raw.proposals as Record<string, unknown>)) {
+      const normalized = normalizeProposalRecord(rawProposal, proposalId, now);
+      if (normalized) proposals[proposalId] = normalized;
+    }
+  } else if (Array.isArray(raw.proposals)) {
+    for (const rawProposal of raw.proposals) {
+      const normalized = normalizeProposalRecord(rawProposal, `prp_${randomUUID()}`, now);
+      if (normalized) proposals[normalized.proposalId] = normalized;
+    }
+  }
+  const workerAsks: Record<string, WorkerAskRecord> = {};
+  if (
+    typeof raw.workerAsks === 'object' &&
+    raw.workerAsks !== null &&
+    !Array.isArray(raw.workerAsks)
+  ) {
+    for (const [askId, rawAsk] of Object.entries(raw.workerAsks as Record<string, unknown>)) {
+      const normalized = normalizeAskRecord(rawAsk, askId, now);
+      if (normalized) workerAsks[normalized.askId] = normalized;
+    }
+  }
+  return {
+    spaceId,
+    title: raw.title,
+    projectPath,
+    runId: raw.runId,
+    archived: raw.archived === true,
+    createdAt: typeof raw.createdAt === 'string' ? raw.createdAt : now,
+    updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : now,
+    autonomyMode,
+    conventions,
+    agentPool,
+    demands,
+    subtopics,
+    proposals,
+    workerAsks
+  };
+}
+
+function publicSpace(space: StoredTaskSpace): Record<string, unknown> {
+  return {
+    spaceId: space.spaceId,
+    title: space.title,
+    projectPath: space.projectPath,
+    runId: space.runId,
+    archived: space.archived,
+    createdAt: space.createdAt,
+    updatedAt: space.updatedAt,
+    autonomyMode: space.autonomyMode,
+    conventions: space.conventions,
+    agentPool: space.agentPool,
+    demandCount: Object.keys(space.demands).length,
+    subtopicCount: Object.keys(space.subtopics).length
+  };
+}
+
+function inferRoleKind(profileId: string, profile: AgentProfile | null, readOnly: boolean): RoleKind {
+  if (profileId === 'manager') return 'manager';
+  if (readOnly || profileId === 'reviewer' || profile?.permissions?.mode === 'read-only') {
+    return 'reviewer';
+  }
+  if (profileId === 'qa' || profileId.includes('verif')) return 'verifier';
+  return 'worker';
+}
+
+function isReadOnlyProfile(profileId: string, profile: AgentProfile | null): boolean {
+  return profileId === 'reviewer' || profile?.permissions?.mode === 'read-only';
+}
+
 export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpaceModule {
   const { hub, profiles, allowedRoots } = options;
   const dataDir = path.resolve(options.dataDir);
   const worktreesRoot = path.resolve(options.worktreesRoot);
   const indexPath = path.join(dataDir, 'l4', 'task-spaces.json');
+  const workspace = options.workspace;
+  const chatMetadataStore =
+    options.chatMetadataStore ??
+    options.chatPort?.metadataStore ??
+    createChatMetadataStore(dataDir);
+  const chatPort = options.chatPort;
+  const runtimeStatus = options.runtimeStatus ?? createChatRuntimeStatusRegistry();
+  const roleMetadataStore = options.roleMetadataStore ?? createRoleMetadataStore(dataDir);
+  const wakeupQuietWindowMs = options.wakeupQuietWindowMs ?? 2000;
+  const presenceTtlMs = options.presenceTtlMs;
 
   const loaded = readJsonFile<Partial<TaskSpaceIndexFile> | null>(indexPath, null);
   const spaces: Record<string, StoredTaskSpace> = {};
   if (loaded?.spaces && typeof loaded.spaces === 'object') {
     for (const [spaceId, raw] of Object.entries(loaded.spaces)) {
       if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) continue;
-      const record = raw as unknown as Record<string, unknown>;
-      if (
-        typeof record.projectPath !== 'string' ||
-        typeof record.runId !== 'string' ||
-        typeof record.title !== 'string'
-      ) {
-        continue;
-      }
-      const now = new Date().toISOString();
-      spaces[spaceId] = {
+      const normalized = normalizeStoredSpace(
+        raw as unknown as Record<string, unknown>,
         spaceId,
-        title: record.title,
-        projectPath: record.projectPath,
-        runId: record.runId,
-        archived: record.archived === true,
-        createdAt: typeof record.createdAt === 'string' ? record.createdAt : now,
-        updatedAt: typeof record.updatedAt === 'string' ? record.updatedAt : now
-      };
+        new Date().toISOString()
+      );
+      if (normalized) spaces[spaceId] = normalized;
     }
   }
 
   const saveIndex = (): void => {
-    writeJsonAtomic0600(indexPath, { version: 1, spaces });
+    writeJsonAtomic0600(indexPath, { version: 2, spaces });
   };
 
   allowedRoots.registerRoot(worktreesRoot);
   for (const space of Object.values(spaces)) {
     allowedRoots.registerRoot(space.projectPath);
+    for (const subtopic of Object.values(space.subtopics)) {
+      try {
+        allowedRoots.registerRoot(subtopic.worktreePath);
+      } catch {
+        // Ignore invalid persisted worktree paths.
+      }
+    }
   }
 
   const runs = new Map<string, OrchestrationRun>();
   const spaceStreams = new Map<string, Set<SseStream>>();
+  const managerEnsureLocks = new Map<string, Promise<ManagerChatResult>>();
   let disposed = false;
+
+  const requireWorkspace = (): AgentWorkspace => {
+    if (!workspace) {
+      throw conflict('Task space workspace is unavailable', 'workspace_unavailable');
+    }
+    return workspace;
+  };
+
+  const publishChatEvent = (chatId: string, payload: Record<string, unknown>): void => {
+    try {
+      chatPort?.publishEvent(chatId, payload);
+    } catch {
+      // Chat SSE notification is best-effort.
+    }
+  };
+
+  const getSpaceOrThrow = (spaceId: string): StoredTaskSpace => {
+    const space = spaces[spaceId];
+    if (!space) throw notFound(`Task space not found: ${spaceId}`, 'space_not_found');
+    return space;
+  };
+
+  const getDemandOrThrow = (space: StoredTaskSpace, demandId: string): DemandRecord => {
+    const demand = space.demands[demandId];
+    if (!demand) throw notFound(`Demand not found: ${demandId}`, 'demand_not_found');
+    return demand;
+  };
+
+  const getSubtopicOrThrow = (space: StoredTaskSpace, subtopicId: string): SubtopicRecord => {
+    const subtopic = space.subtopics[subtopicId];
+    if (!subtopic) {
+      throw notFound(`Subtopic not found: ${subtopicId}`, 'subtopic_not_found');
+    }
+    return subtopic;
+  };
+
+  const findSpaceByManagerChat = (chatId: string): StoredTaskSpace | null => {
+    for (const space of Object.values(spaces)) {
+      if (space.agentPool.managerChatId === chatId) return space;
+    }
+    return null;
+  };
+
+  const ensureSpaceDetected = (space: StoredTaskSpace, persist = false): void => {
+    const changed = refreshDetectedDocuments(space);
+    if (changed && persist) saveIndex();
+  };
+
+  const syncSpaceAutonomyFromManager = (space: StoredTaskSpace): void => {
+    const managerChatId = space.agentPool.managerChatId;
+    if (!managerChatId) return;
+    const metadata = chatMetadataStore.get(managerChatId);
+    if (
+      metadata?.autonomyMode &&
+      (AUTONOMY_MODES as readonly string[]).includes(metadata.autonomyMode) &&
+      metadata.autonomyMode !== space.autonomyMode
+    ) {
+      space.autonomyMode = metadata.autonomyMode as AutonomyMode;
+      space.updatedAt = new Date().toISOString();
+      saveIndex();
+    }
+  };
+
+  const publicAgentPool = (space: StoredTaskSpace): Record<string, unknown> => {
+    const managerChatId = space.agentPool.managerChatId;
+    const proposals = Object.values(space.proposals)
+      .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
+      .map((proposal) => ({ ...proposal }));
+    const availableProfiles = profiles.listProfiles().map((profile) => {
+      const metadata = roleMetadataStore.get(profile.id);
+      return {
+        ...profile,
+        studioAuthority: metadata.studioAuthority,
+        ...(metadata.ephemeral ? { ephemeral: metadata.ephemeral } : { ephemeral: null })
+      };
+    });
+    return {
+      ...space.agentPool,
+      allowedProfileIds: [...space.agentPool.allowedProfileIds],
+      proposedRoles: proposals.filter((proposal) => proposal.status === 'pending'),
+      allProposals: proposals,
+      availableProfiles,
+      managerChatRunning: managerChatId ? runtimeStatus.isRunning(managerChatId) : false,
+      managerChatUnread: managerChatId
+        ? (chatMetadataStore.get(managerChatId)?.unreadCompletedAt ?? null)
+        : null
+    };
+  };
+
+  const buildManagerChatView = (space: StoredTaskSpace): Record<string, unknown> | null => {
+    const chatId = space.agentPool.managerChatId;
+    if (!chatId) return null;
+    const metadata = chatMetadataStore.get(chatId);
+    return {
+      chatId,
+      id: chatId,
+      sessionId: chatId,
+      title: metadata?.title ?? `${space.title} · 项目总管`,
+      running: runtimeStatus.isRunning(chatId),
+      status: runtimeStatus.isRunning(chatId) ? 'running' : 'idle',
+      unreadCompletedAt: metadata?.unreadCompletedAt ?? null,
+      lastReadAt: metadata?.lastReadAt ?? null,
+      autonomyMode: metadata?.autonomyMode ?? space.autonomyMode,
+      parentChatId: metadata?.parentChatId ?? null,
+      spaceId: space.spaceId,
+      roleKind: 'manager'
+    };
+  };
+
+  const ensureManagerChat = async (space: StoredTaskSpace): Promise<ManagerChatResult> => {
+    const existingLock = managerEnsureLocks.get(space.spaceId);
+    if (existingLock) return existingLock;
+    const task = (async (): Promise<ManagerChatResult> => {
+      const ws = requireWorkspace();
+      const managerProfileId = space.agentPool.managerProfileId || 'manager';
+      const profile = profiles.getProfile(managerProfileId);
+      if (!profile) {
+        throw notFound(`Manager profile not found: ${managerProfileId}`, 'profile_not_found');
+      }
+      roleMetadataStore.setStudioAuthority(managerProfileId, true);
+      allowedRoots.registerRoot(space.projectPath);
+      let chatId = space.agentPool.managerChatId;
+      let session: AgentSession | null = null;
+      if (chatId) {
+        const state = await ws.sessionStore.loadSessionState(chatId);
+        if (state) {
+          session = await ws.openSession({ sessionId: chatId });
+          if (session.state.profileId !== managerProfileId) {
+            await session.setProfile(managerProfileId);
+          }
+        }
+      }
+      let created = false;
+      if (!session || !chatId) {
+        created = true;
+        chatId = `sess-${randomUUID()}`;
+        const runtimeId = profile.preferredRuntimeId ?? 'claude';
+        const model = profile.preferredModel;
+        session = await ws.createSession({
+          sessionId: chatId,
+          cwd: space.projectPath,
+          profileId: managerProfileId,
+          runtimeId,
+          ...(model ? { model } : {})
+        });
+        space.agentPool.managerChatId = chatId;
+        space.agentPool.updatedAt = new Date().toISOString();
+      }
+      if (space.agentPool.managerChatId !== chatId) {
+        space.agentPool.managerChatId = chatId;
+        space.agentPool.updatedAt = new Date().toISOString();
+      }
+      const now = new Date().toISOString();
+      const existingMetadata = chatMetadataStore.get(chatId);
+      const title =
+        existingMetadata && existingMetadata.title.trim().length > 0
+          ? existingMetadata.title
+          : `${space.title} · 项目总管`;
+      chatMetadataStore.upsert(chatId, {
+        title,
+        unbound: false,
+        workspaceCwd: space.projectPath,
+        parentChatId: null,
+        spaceId: space.spaceId,
+        demandId: null,
+        subtopicId: null,
+        subtopic: null,
+        branch: null,
+        worktreePath: null,
+        repoRoot: space.projectPath,
+        isWorktree: false,
+        roleKind: 'manager',
+        autonomyMode: space.autonomyMode,
+        updatedAt: now
+      });
+      space.updatedAt = now;
+      saveIndex();
+      let summary: Record<string, unknown> | null = null;
+      if (chatPort) {
+        try {
+          summary = await chatPort.getSummary(chatId);
+        } catch {
+          summary = buildManagerChatView(space);
+        }
+      } else {
+        summary = buildManagerChatView(space);
+      }
+      return { chatId, session, created, summary };
+    })();
+    managerEnsureLocks.set(space.spaceId, task);
+    try {
+      return await task;
+    } finally {
+      managerEnsureLocks.delete(space.spaceId);
+    }
+  };
+
+  const completeManagerSend = async (
+    space: StoredTaskSpace,
+    chatId: string,
+    session: AgentSession,
+    promptText: string
+  ): Promise<void> => {
+    publishChatEvent(chatId, {
+      kind: 'chat_status',
+      sessionId: chatId,
+      running: true,
+      status: 'running',
+      timestamp: new Date().toISOString()
+    });
+    try {
+      const result = await session.send(promptText);
+      const completedAt = new Date().toISOString();
+      chatMetadataStore.upsert(chatId, {
+        updatedAt: completedAt,
+        unreadCompletedAt: completedAt
+      });
+      publishChatEvent(chatId, {
+        kind: 'turn_settled',
+        sessionId: chatId,
+        result,
+        timestamp: completedAt
+      });
+    } catch (err) {
+      const completedAt = new Date().toISOString();
+      chatMetadataStore.upsert(chatId, { updatedAt: completedAt });
+      publishChatEvent(chatId, {
+        kind: 'turn_failed',
+        sessionId: chatId,
+        error: err instanceof Error ? err.message : String(err),
+        timestamp: completedAt
+      });
+    } finally {
+      runtimeStatus.markRunning(chatId, false);
+      publishChatEvent(chatId, {
+        kind: 'chat_status',
+        sessionId: chatId,
+        running: false,
+        status: 'idle',
+        timestamp: new Date().toISOString()
+      });
+      space.updatedAt = new Date().toISOString();
+    }
+  };
+
+  const sendManagerPrompt = async (
+    space: StoredTaskSpace,
+    text: string,
+    managerMode: { readonly queueIfBusy?: boolean } = {}
+  ): Promise<{ readonly chatId: string; readonly mode: 'started' | 'queued' } | null> => {
+    const manager = await ensureManagerChat(space);
+    const { chatId, session } = manager;
+    if (runtimeStatus.isRunning(chatId)) {
+      if (managerMode.queueIfBusy) {
+        await session.enqueue({ text });
+        return { chatId, mode: 'queued' };
+      }
+      return null;
+    }
+    runtimeStatus.markRunning(chatId, true);
+    chatMetadataStore.upsert(chatId, { updatedAt: new Date().toISOString() });
+    void completeManagerSend(space, chatId, session, text);
+    return { chatId, mode: 'started' };
+  };
+
+  const deliverManagerWakeup = async (
+    chatId: string,
+    wakeupText: string,
+    spaceId?: string
+  ): Promise<boolean> => {
+    const ws = requireWorkspace();
+    const space =
+      (spaceId ? spaces[spaceId] ?? null : null) ?? findSpaceByManagerChat(chatId);
+    if (!space) return false;
+    if (runtimeStatus.isRunning(chatId)) return false;
+    const state = await ws.sessionStore.loadSessionState(chatId);
+    if (!state) return false;
+    const session = await ws.openSession({ sessionId: chatId });
+    if (runtimeStatus.isRunning(chatId)) return false;
+    runtimeStatus.markRunning(chatId, true);
+    chatMetadataStore.upsert(chatId, { updatedAt: new Date().toISOString() });
+    void completeManagerSend(space, chatId, session, wakeupText);
+    return true;
+  };
+
+  const buildWakeupText = (chatId: string, receipts: readonly WakeupReceipt[]): string => {
+    const readableSummary = receipts
+      .map((receipt) => {
+        const commitPart = receipt.commit ? ` · commit ${receipt.commit.slice(0, 12)}` : '';
+        const diffPart = receipt.diff
+          ? ` · diff +${receipt.diff.additions} -${receipt.diff.deletions} (${receipt.diff.files} files)`
+          : '';
+        const questionPart = receipt.question ? ` · 提问：${receipt.question}` : '';
+        return `- [${receipt.status}] ${receipt.role} · ${receipt.subtaskId ?? receipt.subtopicId ?? receipt.demandId ?? '任务'} · ${receipt.branch ?? '无分支'} · ${receipt.summary}${questionPart}${commitPart}${diffPart}`;
+      })
+      .join('\n');
+    const payload = {
+      kind: 'sidera_dispatch_wakeup',
+      managerChatId: chatId,
+      spaceId: receipts[0]?.spaceId ?? null,
+      generatedAt: new Date().toISOString(),
+      count: receipts.length,
+      readableSummary,
+      receipts: receipts.map((receipt) => ({
+        ...receipt,
+        subtaskId: receipt.subtaskId ?? receipt.subtopicId,
+        subtopicId: receipt.subtopicId,
+        role: receipt.role,
+        profileId: receipt.profileId,
+        branch: receipt.branch,
+        status: receipt.status,
+        summary: receipt.summary,
+        ...(receipt.question !== undefined ? { question: receipt.question } : {}),
+        ...(receipt.options !== undefined ? { options: receipt.options } : {}),
+        commit: receipt.commit ?? null,
+        diff: receipt.diff ?? null,
+        occurredAt: receipt.occurredAt
+      }))
+    };
+    return `<sidera_dispatch_wakeup>\n${JSON.stringify(payload, null, 2)}\n</sidera_dispatch_wakeup>`;
+  };
+
+  const coalescer = createWakeupCoalescer({
+    quietWindowMs: wakeupQuietWindowMs,
+    ...(presenceTtlMs !== undefined ? { presenceTtlMs } : {}),
+    isChatRunning: (chatId) => runtimeStatus.isRunning(chatId),
+    buildWakeupText,
+    deliver: (chatId, receipts, wakeupText) =>
+      deliverManagerWakeup(chatId, wakeupText, receipts[0]?.spaceId),
+    onInboxChanged: (chatId, count) => {
+      publishChatEvent(chatId, {
+        kind: 'inbox_updated',
+        sessionId: chatId,
+        count,
+        timestamp: new Date().toISOString()
+      });
+    }
+  });
+
+  const unsubscribeRuntimeStatus = runtimeStatus.subscribe((chatId, running) => {
+    if (disposed || running) return;
+    if (findSpaceByManagerChat(chatId)) {
+      void coalescer.onChatIdle(chatId);
+    }
+  });
 
   const trackStream = (spaceId: string, stream: SseStream): (() => void) => {
     let set = spaceStreams.get(spaceId);
@@ -417,12 +1253,6 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
     if (!set) return;
     for (const stream of [...set]) stream.close();
     spaceStreams.delete(spaceId);
-  };
-
-  const getSpaceOrThrow = (spaceId: string): StoredTaskSpace => {
-    const space = spaces[spaceId];
-    if (!space) throw notFound(`Task space not found: ${spaceId}`, 'space_not_found');
-    return space;
   };
 
   const ensureRun = async (space: StoredTaskSpace): Promise<OrchestrationRun> => {
@@ -465,7 +1295,7 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
     const name = input.name?.trim() || profile?.name || seatId;
     const authority: AuthorityPolicy | undefined =
       input.authority ?? (profileId === 'reviewer' ? { canReviewTasks: true } : undefined);
-    const seatInput: RegisterSeatInput = {
+    return run.seats.registerSeat({
       seatId,
       name,
       ...(roleTitle !== undefined ? { roleTitle } : {}),
@@ -479,11 +1309,12 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
       ...(input.onHold !== undefined ? { onHold: input.onHold } : {}),
       ...(permissions !== undefined ? { permissions } : {}),
       ...(authority !== undefined ? { authority } : {})
-    };
-    return run.seats.registerSeat(seatInput);
+    });
   };
 
   const buildSnapshot = async (space: StoredTaskSpace, run: OrchestrationRun) => {
+    syncSpaceAutonomyFromManager(space);
+    ensureSpaceDetected(space, true);
     const runState = await run.getState();
     const [rawSeats, rawTasks, convergence, dispatches, worktreeLeases, gates, blackboard] =
       await Promise.all([
@@ -525,8 +1356,18 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
         ...(lease ? { worktreeLease: lease, worktreeCwd: lease.cwd } : {})
       };
     });
+    const demands = listEnrichedDemands(space, profiles);
+    const subtopics = Object.values(space.subtopics)
+      .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
+      .map((subtopic) => enrichSubtopic(subtopic));
+    const decisions = demands.flatMap((demand) =>
+      Array.isArray(demand.decisions) ? (demand.decisions as unknown[]) : []
+    );
+    const managerChatId = space.agentPool.managerChatId;
+    const agentPool = publicAgentPool(space);
+    const managerChat = buildManagerChatView(space);
     return {
-      space,
+      space: publicSpace(space),
       spaceId: space.spaceId,
       runId: run.runId,
       runState,
@@ -537,17 +1378,2426 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
       dispatches,
       worktreeLeases,
       gates,
-      blackboard
+      blackboard,
+      autonomyMode: space.autonomyMode,
+      conventions: space.conventions,
+      agentPool,
+      managerChatId,
+      managerChat,
+      managerRunning: managerChatId ? runtimeStatus.isRunning(managerChatId) : false,
+      inboxCount: managerChatId ? coalescer.getInboxCount(managerChatId) : 0,
+      demands,
+      subtopics,
+      proposals: Object.values(space.proposals)
+        .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
+        .map((proposal) => ({ ...proposal })),
+      decisions,
+      pendingDecisions: decisions
+    };
+  };
+
+  const buildManagerDemandPrompt = (
+    space: StoredTaskSpace,
+    demand: DemandRecord,
+    managerChatId: string,
+    context: 'created' | 'promoted' | 'subtask' | 'plan_approved' | 'plan_rejected' | 'rework'
+  ): string => {
+    const header =
+      context === 'created'
+        ? '新需求已立项，请作为项目总管拆解实施安排并按放权模式推进。'
+        : context === 'promoted'
+          ? '人类已把备忘立项交给项目总管，请拆解实施安排并推进。'
+          : context === 'subtask'
+            ? '人类已把本项加为在途需求子任务，请将其纳入当前需求推进。'
+            : context === 'plan_approved'
+              ? '人类已批准实施方案，请继续推进子话题开发、审查与验证闭环。'
+              : context === 'plan_rejected'
+                ? '人类退回了实施方案，请根据反馈调整计划后重新提交 awaiting_plan 门禁。'
+                : '人类退回了合入方案，请安排返工并在完成后重新提交。';
+    const lines = [
+      header,
+      `项目：${space.title}（${space.projectPath}）`,
+      `需求 ID：${demand.demandId}`,
+      `标题：${demand.title}`,
+      `目标：${demand.goal}`,
+      ...(demand.planMarkdown && context === 'plan_rejected'
+        ? [`原方案：\n${demand.planMarkdown}`]
+        : []),
+      `当前状态：${demand.status} · 放权模式：${space.autonomyMode} · 分支策略：${space.conventions.branchPolicy} · 基础分支：${space.conventions.baseBranch}`,
+      '请使用本机 `sidera` CLI 编排（默认已识别当前总管会话，也可显式加 `--as-chat ' + managerChatId + '`）：',
+      `- \`sidera agent-context --json\` 查看项目规约、智能体池与需求`,
+      `- \`sidera demand list --space ${space.spaceId} --json\``,
+      `- \`sidera worktree ensure --space ${space.spaceId} --demand ${demand.demandId} --title "<子话题>" --json\``,
+      `- \`sidera dispatch create --space ${space.spaceId} --subtopic <subtopicId> --profile coder --prompt "<任务>"\``,
+      `- \`sidera demand update --space ${space.spaceId} --demand ${demand.demandId} --status awaiting_plan --plan "<方案>"\``,
+      '派发完成后请立即结束当前回合进入 idle，子任务完成会通过 <sidera_dispatch_wakeup> 合并唤醒你。'
+    ];
+    return lines.join('\n');
+  };
+
+  const createDemandInternal = async (
+    space: StoredTaskSpace,
+    input: {
+      readonly title: string;
+      readonly goal?: string;
+      readonly briefMarkdown?: string;
+      readonly destination?: DemandDestination;
+      readonly parentDemandId?: string | null;
+    }
+  ): Promise<Record<string, unknown>> => {
+    const destination = input.destination ?? 'manager';
+    const title = input.title.trim();
+    if (title.length === 0) throw badRequest('title must be a non-empty string');
+    let parentDemandId: string | null = null;
+    if (destination === 'subtask') {
+      const rawParent = input.parentDemandId?.trim();
+      if (!rawParent) {
+        throw badRequest(
+          'parentDemandId is required for destination subtask',
+          'parent_demand_required'
+        );
+      }
+      const parent = getDemandOrThrow(space, rawParent);
+      if (parent.status === 'archived' || parent.status === 'done') {
+        throw conflict('Target demand is not active', 'demand_not_active');
+      }
+      if (parent.status === 'memo') {
+        throw conflict('Memo demands must be promoted before adding subtasks', 'demand_is_memo');
+      }
+      parentDemandId = parent.demandId;
+    }
+    const now = new Date().toISOString();
+    const demandId = `dmd_${randomUUID()}`;
+    const goal = input.goal?.trim() || title;
+    const briefMarkdown = input.briefMarkdown?.trim() || goal;
+    let status: DemandStatus;
+    if (destination === 'memo') {
+      status = 'memo';
+    } else if (destination === 'subtask') {
+      status = 'in_progress';
+    } else {
+      status = space.autonomyMode === 'plan_then_merge_gate' ? 'awaiting_plan' : 'in_progress';
+    }
+    const demand: DemandRecord = {
+      demandId,
+      spaceId: space.spaceId,
+      title,
+      goal,
+      briefMarkdown,
+      destination,
+      parentDemandId,
+      status,
+      planMarkdown: null,
+      planSummary: null,
+      ephemeralProfileIds: [],
+      subtopicIds: [],
+      createdAt: now,
+      updatedAt: now,
+      archivedAt: null,
+      completedAt: null
+    };
+    space.demands[demandId] = demand;
+    space.updatedAt = now;
+    saveIndex();
+    let managerChatId: string | null = null;
+    if (destination !== 'memo') {
+      const manager = await ensureManagerChat(space);
+      managerChatId = manager.chatId;
+      const prompt = buildManagerDemandPrompt(
+        space,
+        demand,
+        manager.chatId,
+        destination === 'subtask' ? 'subtask' : 'created'
+      );
+      await sendManagerPrompt(space, prompt, { queueIfBusy: true });
+    }
+    return {
+      demand: enrichDemand(space, demandId, profiles),
+      demandId,
+      spaceId: space.spaceId,
+      destination,
+      managerChatId
+    };
+  };
+
+  const patchDemandInternal = async (
+    space: StoredTaskSpace,
+    demandId: string,
+    body: Record<string, unknown>,
+    optionsForPatch: { readonly allowPromote?: boolean } = {}
+  ): Promise<Record<string, unknown>> => {
+    const demand = getDemandOrThrow(space, demandId);
+    if (demand.status === 'archived') {
+      throw conflict('Archived demand is read-only', 'demand_archived');
+    }
+    const now = new Date().toISOString();
+    if (body.title !== undefined) {
+      if (typeof body.title !== 'string' || body.title.trim().length === 0) {
+        throw badRequest('title must be a non-empty string');
+      }
+      demand.title = body.title.trim();
+    }
+    if (body.goal !== undefined) {
+      if (typeof body.goal !== 'string') throw badRequest('goal must be a string');
+      demand.goal = body.goal.trim();
+    }
+    if (body.briefMarkdown !== undefined || body.brief !== undefined) {
+      const rawBrief = body.briefMarkdown ?? body.brief;
+      if (typeof rawBrief !== 'string') throw badRequest('briefMarkdown must be a string');
+      demand.briefMarkdown = rawBrief;
+    }
+    if (body.planMarkdown !== undefined || body.plan !== undefined) {
+      const rawPlan = body.planMarkdown ?? body.plan;
+      if (typeof rawPlan !== 'string') throw badRequest('planMarkdown must be a string');
+      demand.planMarkdown = rawPlan;
+      if (body.planSummary === undefined) {
+        const firstLine = rawPlan.trim().split(/\r?\n/)[0] ?? rawPlan.trim();
+        demand.planSummary = firstLine.slice(0, 240);
+      }
+    }
+    if (body.planSummary !== undefined) {
+      if (typeof body.planSummary !== 'string') throw badRequest('planSummary must be a string');
+      demand.planSummary = body.planSummary;
+    }
+    let explicitNextStatus: DemandStatus | undefined;
+    if (body.status !== undefined) {
+      explicitNextStatus = parseDemandStatusStrict(body.status);
+      if (explicitNextStatus === 'memo' && demand.status !== 'memo') {
+        throw badRequest('Cannot move a demand back to memo');
+      }
+    }
+    const promoteRequested =
+      optionsForPatch.allowPromote !== false &&
+      demand.status === 'memo' &&
+      (body.promoteToManager === true ||
+        body.promote === true ||
+        body.action === 'promote' ||
+        body.action === 'promote_to_manager' ||
+        body.destination === 'manager' ||
+        explicitNextStatus === 'awaiting_plan' ||
+        explicitNextStatus === 'in_progress');
+    if (explicitNextStatus !== undefined) {
+      demand.status = explicitNextStatus;
+      if (explicitNextStatus === 'archived') demand.archivedAt = now;
+      else demand.archivedAt = null;
+      if (explicitNextStatus === 'done') demand.completedAt = now;
+    }
+    const shouldArchiveEphemeral =
+      explicitNextStatus === 'archived' || explicitNextStatus === 'done';
+    if (promoteRequested) {
+      demand.status =
+        explicitNextStatus ??
+        (space.autonomyMode === 'plan_then_merge_gate' ? 'awaiting_plan' : 'in_progress');
+      demand.destination = 'manager';
+      demand.archivedAt = null;
+      demand.completedAt = null;
+    }
+    demand.updatedAt = now;
+    space.updatedAt = now;
+    saveIndex();
+    if (shouldArchiveEphemeral) {
+      archiveEphemeralForDemand(space, demand);
+    }
+    let managerChatId: string | null = null;
+    if (promoteRequested) {
+      const manager = await ensureManagerChat(space);
+      managerChatId = manager.chatId;
+      await sendManagerPrompt(
+        space,
+        buildManagerDemandPrompt(space, demand, manager.chatId, 'promoted'),
+        { queueIfBusy: true }
+      );
+    }
+    return {
+      demand: enrichDemand(space, demandId, profiles),
+      demandId,
+      spaceId: space.spaceId,
+      promoted: promoteRequested,
+      managerChatId
+    };
+  };
+
+  const approveProposal = (space: StoredTaskSpace, proposal: RoleProposal): AgentProfile => {
+    const now = new Date().toISOString();
+    const existingProfile = profiles.getProfile(proposal.profileId);
+    const forceReadOnly =
+      proposal.profileId === 'reviewer' ||
+      existingProfile?.permissions?.mode === 'read-only';
+    const permissions = forceReadOnly
+      ? { ...(proposal.permissions ?? existingProfile?.permissions ?? {}), mode: 'read-only' as const }
+      : (proposal.permissions ?? existingProfile?.permissions);
+    const profile = profiles.upsertProfile({
+      id: proposal.profileId,
+      name: proposal.name,
+      description: proposal.description || proposal.name,
+      ...(proposal.avatar !== undefined
+        ? { avatar: proposal.avatar }
+        : existingProfile?.avatar !== undefined
+          ? { avatar: existingProfile.avatar }
+          : { avatar: 'pixel:researcher' }),
+      ...(proposal.systemPrompt !== undefined ? { systemPrompt: proposal.systemPrompt } : {}),
+      ...(proposal.appendSystemPrompt !== undefined
+        ? { appendSystemPrompt: proposal.appendSystemPrompt }
+        : {}),
+      skillSlugs: proposal.skillSlugs ?? existingProfile?.skillSlugs ?? [],
+      mcpServerNames: proposal.mcpServerNames ?? existingProfile?.mcpServerNames ?? [],
+      ...(permissions !== undefined ? { permissions } : {}),
+      ...(proposal.preferredRuntimeId !== undefined
+        ? { preferredRuntimeId: proposal.preferredRuntimeId }
+        : existingProfile?.preferredRuntimeId !== undefined
+          ? { preferredRuntimeId: existingProfile.preferredRuntimeId }
+          : {})
+    });
+    proposal.status = 'approved';
+    proposal.resolvedAt = now;
+    proposal.resolvedBy = 'human';
+    space.proposals[proposal.proposalId] = proposal;
+    if (!space.agentPool.allowedProfileIds.includes(proposal.profileId)) {
+      space.agentPool.allowedProfileIds.push(proposal.profileId);
+    }
+    space.agentPool.updatedAt = now;
+    return profile;
+  };
+
+  const rejectProposal = (space: StoredTaskSpace, proposal: RoleProposal): void => {
+    proposal.status = 'rejected';
+    proposal.resolvedAt = new Date().toISOString();
+    proposal.resolvedBy = 'human';
+    space.proposals[proposal.proposalId] = proposal;
+    space.updatedAt = new Date().toISOString();
+  };
+
+  const createProposalInternal = (
+    space: StoredTaskSpace,
+    input: {
+      readonly demandId?: string | null;
+      readonly profileId: string;
+      readonly name?: string;
+      readonly description?: string;
+      readonly avatar?: string;
+      readonly permissions?: PermissionPolicy;
+      readonly appendSystemPrompt?: string;
+      readonly systemPrompt?: string;
+      readonly preferredRuntimeId?: string;
+      readonly skillSlugs?: string[];
+      readonly mcpServerNames?: string[];
+    }
+  ): Record<string, unknown> => {
+    const profileId = input.profileId.trim();
+    if (profileId.length === 0) throw badRequest('profileId must be a non-empty string');
+    const demandId = input.demandId?.trim() || null;
+    if (demandId !== null) getDemandOrThrow(space, demandId);
+    const now = new Date().toISOString();
+    const proposalId = `prp_${randomUUID()}`;
+    const proposal: RoleProposal = {
+      proposalId,
+      demandId,
+      profileId,
+      name: input.name?.trim() || profileId,
+      description: input.description?.trim() || input.name?.trim() || profileId,
+      ...(input.avatar !== undefined ? { avatar: input.avatar } : {}),
+      ...(input.permissions !== undefined ? { permissions: input.permissions } : {}),
+      ...(input.appendSystemPrompt !== undefined
+        ? { appendSystemPrompt: input.appendSystemPrompt }
+        : {}),
+      ...(input.systemPrompt !== undefined ? { systemPrompt: input.systemPrompt } : {}),
+      ...(input.preferredRuntimeId !== undefined
+        ? { preferredRuntimeId: input.preferredRuntimeId }
+        : {}),
+      ...(input.skillSlugs !== undefined ? { skillSlugs: input.skillSlugs } : {}),
+      ...(input.mcpServerNames !== undefined ? { mcpServerNames: input.mcpServerNames } : {}),
+      status: 'pending',
+      createdAt: now
+    };
+    space.proposals[proposalId] = proposal;
+    space.updatedAt = now;
+    saveIndex();
+    return {
+      proposal: { ...proposal },
+      proposalId,
+      demandId,
+      spaceId: space.spaceId
+    };
+  };
+
+  const openDemandGateInternal = (
+    space: StoredTaskSpace,
+    demandId: string,
+    body: Record<string, unknown>
+  ): Record<string, unknown> => {
+    const demand = getDemandOrThrow(space, demandId);
+    if (demand.status === 'archived') {
+      throw conflict('Archived demand is read-only', 'demand_archived');
+    }
+    const rawKind =
+      typeof body.kind === 'string'
+        ? body.kind.trim()
+        : typeof body.gate === 'string'
+          ? body.gate.trim()
+          : '';
+    const normalizedKind =
+      rawKind === 'plan' || rawKind === 'awaiting_plan'
+        ? 'awaiting_plan'
+        : rawKind === 'merge' || rawKind === 'awaiting_merge'
+          ? 'awaiting_merge'
+          : null;
+    if (!normalizedKind) {
+      throw badRequest('kind must be awaiting_plan/plan or awaiting_merge/merge');
+    }
+    const now = new Date().toISOString();
+    if (body.planMarkdown !== undefined || body.plan !== undefined) {
+      const rawPlan = body.planMarkdown ?? body.plan;
+      if (typeof rawPlan !== 'string') throw badRequest('planMarkdown must be a string');
+      demand.planMarkdown = rawPlan;
+      demand.planSummary =
+        typeof body.planSummary === 'string'
+          ? body.planSummary
+          : (rawPlan.trim().split(/\r?\n/)[0] ?? rawPlan.trim()).slice(0, 240);
+    } else if (body.planSummary !== undefined) {
+      if (typeof body.planSummary !== 'string') throw badRequest('planSummary must be a string');
+      demand.planSummary = body.planSummary;
+    }
+    demand.status = normalizedKind;
+    demand.updatedAt = now;
+    if (normalizedKind === 'awaiting_merge') {
+      for (const subtopic of collectDemandSubtopics(space, demandId)) {
+        if (subtopic.status === 'active' || subtopic.status === 'done') {
+          subtopic.status = 'awaiting_merge';
+          subtopic.updatedAt = now;
+        }
+      }
+    }
+    space.updatedAt = now;
+    saveIndex();
+    return {
+      demand: enrichDemand(space, demandId, profiles),
+      demandId,
+      status: demand.status,
+      spaceId: space.spaceId
+    };
+  };
+
+  const ensureSubtopicInternal = async (
+    space: StoredTaskSpace,
+    input: {
+      readonly demandId: string;
+      readonly subtopicId?: string;
+      readonly title?: string;
+      readonly slug?: string;
+      readonly branch?: string;
+      readonly description?: string;
+    }
+  ): Promise<Record<string, unknown>> => {
+    const ws = requireWorkspace();
+    const demand = getDemandOrThrow(space, input.demandId);
+    if (input.subtopicId) {
+      const existing = getSubtopicOrThrow(space, input.subtopicId);
+      if (existing.worktreeRemoved || !fs.existsSync(path.join(existing.worktreePath, '.git'))) {
+        const reattached = await reattachWorktree(
+          space.projectPath,
+          existing.worktreePath,
+          existing.branch
+        );
+        if (!reattached.ok) {
+          throw conflict(reattached.error ?? 'Unable to reattach worktree', 'worktree_error');
+        }
+        existing.worktreeRemoved = false;
+        existing.updatedAt = new Date().toISOString();
+        saveIndex();
+      }
+      return {
+        subtopic: enrichSubtopic(existing),
+        subtopicId: existing.subtopicId,
+        demandId: existing.demandId,
+        branch: existing.branch,
+        worktreePath: existing.worktreePath,
+        worktreeCwd: existing.worktreePath,
+        baseBranch: existing.baseBranch,
+        baseCommit: existing.baseCommit,
+        created: false,
+        ensured: true
+      };
+    }
+    if (demand.status === 'archived') {
+      throw conflict('Archived demand is read-only', 'demand_archived');
+    }
+    const title = input.title?.trim() || demand.title;
+    const baseSlug = input.slug?.trim() ? slugifySubtopic(input.slug) : slugifySubtopic(title);
+    const prefix = space.conventions.branchPrefix || 'feat/';
+    const existingBranches = new Set(
+      Object.values(space.subtopics).map((subtopic) => subtopic.branch)
+    );
+    const existingMatch = collectDemandSubtopics(space, demand.demandId).find((subtopic) => {
+      if (subtopic.slug !== baseSlug) return false;
+      return subtopic.status === 'active' || subtopic.status === 'awaiting_merge';
+    });
+    if (existingMatch) {
+      return ensureSubtopicInternal(space, {
+        ...input,
+        subtopicId: existingMatch.subtopicId
+      });
+    }
+    let slug = baseSlug;
+    let branch: string;
+    if (input.branch && input.branch.trim().length > 0) {
+      branch = input.branch.trim();
+      if (!isValidBranchName(branch)) throw badRequest(`Invalid branch name: ${branch}`);
+      if (existingBranches.has(branch)) {
+        throw conflict(`Branch already belongs to another subtopic: ${branch}`, 'branch_already_in_use');
+      }
+      slug = branch.startsWith(prefix) ? slugifySubtopic(branch.slice(prefix.length)) : slugifySubtopic(branch);
+    } else {
+      slug = makeUniqueSlug(baseSlug, existingBranches, prefix);
+      branch = `${prefix}${slug}`;
+    }
+    const subtopicId = `sub_${randomUUID()}`;
+    const worktreePath = path.join(
+      worktreesRoot,
+      slugSafePart(space.spaceId),
+      subtopicId
+    );
+    const baseBranch = space.conventions.baseBranch;
+    const created = await createWorktree(space.projectPath, worktreePath, branch, baseBranch);
+    if (!created.ok) {
+      throw conflict(created.error ?? 'Unable to create worktree', 'worktree_error');
+    }
+    try {
+      allowedRoots.registerRoot(worktreePath);
+    } catch {
+      // Worktrees root is already registered.
+    }
+    const now = new Date().toISOString();
+    const subtopic: SubtopicRecord = {
+      subtopicId,
+      demandId: demand.demandId,
+      title,
+      slug,
+      branch,
+      baseBranch,
+      baseCommit: created.baseCommit,
+      worktreePath,
+      status: 'active',
+      worktreeRemoved: false,
+      description: input.description?.trim() || null,
+      sessions: {},
+      createdAt: now,
+      updatedAt: now,
+      mergedAt: null,
+      mergeCommit: null,
+      archivedAt: null
+    };
+    space.subtopics[subtopicId] = subtopic;
+    if (!demand.subtopicIds.includes(subtopicId)) demand.subtopicIds.push(subtopicId);
+    if (demand.status === 'memo' || demand.status === 'awaiting_merge') {
+      demand.status = 'in_progress';
+    }
+    demand.updatedAt = now;
+    space.updatedAt = now;
+    saveIndex();
+    return {
+      subtopic: enrichSubtopic(subtopic),
+      subtopicId,
+      demandId: demand.demandId,
+      branch,
+      worktreePath,
+      worktreeCwd: worktreePath,
+      baseBranch,
+      baseCommit: created.baseCommit,
+      created: true,
+      ensured: true
+    };
+  };
+
+  const computePeerGitStats = async (
+    space: StoredTaskSpace,
+    subtopic: SubtopicRecord
+  ): Promise<{ readonly commit: string | null; readonly diff: PeerDiffStats | null }> => {
+    try {
+      if (!(await isGitRepository(space.projectPath))) return { commit: null, diff: null };
+      const stats = await computeSubtopicDiffStats({
+        projectPath: space.projectPath,
+        baseBranch: subtopic.baseBranch || space.conventions.baseBranch,
+        baseCommit: subtopic.baseCommit,
+        branch: subtopic.branch,
+        worktreePath: subtopic.worktreePath
+      });
+      return { commit: stats.commit, diff: stats.diff };
+    } catch {
+      return { commit: null, diff: null };
+    }
+  };
+
+  const enqueueReceipt = (
+    space: StoredTaskSpace,
+    demand: DemandRecord | null,
+    subtopic: SubtopicRecord | null,
+    peer: PeerSessionRecord,
+    overrides: {
+      readonly status?: string;
+      readonly summary?: string;
+      readonly question?: string;
+      readonly options?: readonly string[];
+      readonly commit?: string | null;
+      readonly diff?: PeerDiffStats | null;
+    } = {}
+  ): WakeupReceipt | null => {
+    const managerChatId = space.agentPool.managerChatId;
+    if (!managerChatId) return null;
+    const occurredAt = new Date().toISOString();
+    const receipt: WakeupReceipt = {
+      receiptId: `rcp_${randomUUID()}`,
+      spaceId: space.spaceId,
+      demandId: demand?.demandId ?? null,
+      subtopicId: subtopic?.subtopicId ?? null,
+      subtaskId: subtopic?.subtopicId ?? null,
+      chatId: peer.chatId,
+      profileId: peer.profileId,
+      role: peer.profileId,
+      roleKind: peer.roleKind,
+      branch: subtopic?.branch ?? null,
+      status: overrides.status ?? peer.status,
+      summary: overrides.summary ?? peer.summary ?? '',
+      ...(overrides.question !== undefined
+        ? { question: overrides.question }
+        : peer.question !== undefined
+          ? { question: peer.question }
+          : {}),
+      ...(overrides.options !== undefined
+        ? { options: overrides.options }
+        : peer.options !== undefined
+          ? { options: peer.options }
+          : {}),
+      commit: overrides.commit ?? peer.commit ?? null,
+      diff: overrides.diff ?? peer.diff ?? null,
+      occurredAt
+    };
+    coalescer.enqueue(managerChatId, receipt);
+    return receipt;
+  };
+
+  const finalizeSubtopic = async (
+    space: StoredTaskSpace,
+    subtopic: SubtopicRecord,
+    mode: 'merge' | 'archive'
+  ): Promise<{ readonly ok: boolean; readonly error?: string; readonly merged: boolean }> => {
+    const now = new Date().toISOString();
+    const shouldMerge = mode === 'merge' && space.conventions.branchPolicy !== 'isolated_no_merge';
+    if (shouldMerge) {
+      if (fs.existsSync(path.join(subtopic.worktreePath, '.git'))) {
+        const status = await runGit(subtopic.worktreePath, ['status', '--porcelain']);
+        if (status.code === 0 && status.stdout.trim().length > 0) {
+          await runGit(subtopic.worktreePath, ['add', '-A']);
+          await runGit(subtopic.worktreePath, [
+            '-c',
+            'user.name=Sidera',
+            '-c',
+            'user.email=sidera@local',
+            'commit',
+            '-m',
+            `chore: checkpoint ${subtopic.branch} before merge`
+          ]);
+        }
+      }
+      await removeWorktree(space.projectPath, subtopic.worktreePath);
+      const mergeResult = await mergeBranchIntoBase({
+        projectPath: space.projectPath,
+        baseBranch: space.conventions.baseBranch || subtopic.baseBranch,
+        branch: subtopic.branch,
+        message: `Merge ${subtopic.branch} into ${space.conventions.baseBranch || subtopic.baseBranch}`
+      });
+      if (!mergeResult.ok) {
+        await reattachWorktree(space.projectPath, subtopic.worktreePath, subtopic.branch);
+        return { ok: false, error: mergeResult.error, merged: false };
+      }
+      subtopic.status = 'merged';
+      subtopic.mergedAt = now;
+      subtopic.mergeCommit = mergeResult.mergeCommit;
+      subtopic.archivedAt = null;
+      subtopic.worktreeRemoved = true;
+      subtopic.updatedAt = now;
+      return { ok: true, merged: true };
+    }
+    await removeWorktree(space.projectPath, subtopic.worktreePath);
+    subtopic.status = 'archived';
+    subtopic.archivedAt = now;
+    subtopic.worktreeRemoved = true;
+    subtopic.updatedAt = now;
+    return { ok: true, merged: false };
+  };
+
+  const archiveEphemeralForDemand = (space: StoredTaskSpace, demand: DemandRecord): void => {
+    const changed = roleMetadataStore.archiveEphemeralForDemand(demand.demandId);
+    if (changed.length > 0) {
+      space.updatedAt = new Date().toISOString();
+      saveIndex();
+    }
+  };
+
+  const applyVerifierCompletion = async (
+    space: StoredTaskSpace,
+    demand: DemandRecord,
+    subtopic: SubtopicRecord,
+    peer: PeerSessionRecord
+  ): Promise<void> => {
+    if (peer.roleKind !== 'verifier' || peer.status !== 'completed') return;
+    if (demand.status === 'archived' || demand.status === 'done') return;
+    const now = new Date().toISOString();
+    const allSubtopics = collectDemandSubtopics(space, demand.demandId);
+    const isVerified = (candidate: SubtopicRecord): boolean =>
+      Object.values(candidate.sessions).some(
+        (entry) => entry.roleKind === 'verifier' && entry.status === 'completed'
+      );
+    if (
+      space.autonomyMode === 'full_local_auto' &&
+      space.conventions.branchPolicy !== 'isolated_no_merge'
+    ) {
+      if (subtopic.status !== 'merged' && subtopic.status !== 'archived') {
+        const result = await finalizeSubtopic(space, subtopic, 'merge');
+        if (!result.ok) {
+          demand.status = 'awaiting_merge';
+          demand.updatedAt = now;
+          for (const candidate of allSubtopics) {
+            if (candidate.status === 'active') {
+              candidate.status = 'awaiting_merge';
+              candidate.updatedAt = now;
+            }
+          }
+          saveIndex();
+          return;
+        }
+      }
+      const remaining = collectDemandSubtopics(space, demand.demandId).filter(
+        (entry) => entry.status !== 'merged' && entry.status !== 'archived'
+      );
+      if (remaining.length === 0) {
+        demand.status = 'done';
+        demand.completedAt = now;
+        demand.updatedAt = now;
+        space.updatedAt = now;
+        archiveEphemeralForDemand(space, demand);
+      } else {
+        demand.updatedAt = now;
+        space.updatedAt = now;
+      }
+      saveIndex();
+      return;
+    }
+    const activeSubtopics = allSubtopics.filter(
+      (entry) => entry.status !== 'merged' && entry.status !== 'archived'
+    );
+    if (activeSubtopics.length === 0 || !activeSubtopics.every(isVerified)) {
+      demand.updatedAt = now;
+      space.updatedAt = now;
+      saveIndex();
+      return;
+    }
+    demand.status = 'awaiting_merge';
+    demand.updatedAt = now;
+    for (const candidate of activeSubtopics) {
+      candidate.status = 'awaiting_merge';
+      candidate.updatedAt = now;
+    }
+    space.updatedAt = now;
+    saveIndex();
+  };
+
+  const runPeerTurn = async (params: {
+    readonly spaceId: string;
+    readonly demandId: string;
+    readonly subtopicId: string;
+    readonly profileId: string;
+    readonly chatId: string;
+    readonly session: AgentSession;
+    readonly promptText: string;
+    readonly seq: number;
+  }): Promise<void> => {
+    const { spaceId, demandId, subtopicId, profileId, chatId, session, promptText, seq } = params;
+    runtimeStatus.markRunning(chatId, true);
+    chatMetadataStore.upsert(chatId, { updatedAt: new Date().toISOString() });
+    publishChatEvent(chatId, {
+      kind: 'chat_status',
+      sessionId: chatId,
+      running: true,
+      status: 'running',
+      timestamp: new Date().toISOString()
+    });
+    let result: Awaited<ReturnType<AgentSession['send']>> | null = null;
+    let failure: unknown = null;
+    try {
+      result = await session.send(promptText);
+    } catch (err) {
+      failure = err;
+    }
+    runtimeStatus.markRunning(chatId, false);
+    const space = spaces[spaceId];
+    if (!space) return;
+    const demand = space.demands[demandId] ?? null;
+    const subtopic = space.subtopics[subtopicId] ?? null;
+    if (!demand || !subtopic) return;
+    const peer = subtopic.sessions[profileId];
+    if (!peer || peer.chatId !== chatId) return;
+    const now = new Date().toISOString();
+    if (peer.receiptQueuedSeq === seq) {
+      peer.lastCompletedAt = now;
+      peer.updatedAt = now;
+      saveIndex();
+      await applyVerifierCompletion(space, demand, subtopic, peer);
+      publishChatEvent(chatId, {
+        kind: 'chat_status',
+        sessionId: chatId,
+        running: false,
+        status: 'idle',
+        timestamp: now
+      });
+      return;
+    }
+    const outcomeStatus: PeerStatus =
+      failure !== null
+        ? 'failed'
+        : result?.outcome === 'failed'
+          ? 'failed'
+          : 'completed';
+    const errorMessage =
+      failure !== null
+        ? failure instanceof Error
+          ? failure.message
+          : String(failure)
+        : result?.outcome === 'failed'
+          ? result.errorMessage ?? 'Turn failed'
+          : undefined;
+    const summaryText = (
+      outcomeStatus === 'failed'
+        ? errorMessage ?? '子任务执行失败'
+        : result?.assistantText?.trim() || '子任务回合已完成'
+    ).slice(0, 4000);
+    const gitStats = await computePeerGitStats(space, subtopic);
+    const updatedPeer: PeerSessionRecord = {
+      ...peer,
+      status: outcomeStatus,
+      summary: summaryText,
+      lastCompletedAt: now,
+      updatedAt: now,
+      commit: gitStats.commit,
+      diff: gitStats.diff
+    };
+    delete updatedPeer.question;
+    delete updatedPeer.options;
+    delete updatedPeer.askId;
+    delete updatedPeer.reportedStatus;
+    delete updatedPeer.receiptQueuedSeq;
+    subtopic.sessions[profileId] = updatedPeer;
+    subtopic.updatedAt = now;
+    demand.updatedAt = now;
+    space.updatedAt = now;
+    if (result?.outcome === 'failed' || failure !== null) {
+      publishChatEvent(chatId, {
+        kind: 'turn_failed',
+        sessionId: chatId,
+        error: errorMessage ?? 'Turn failed',
+        timestamp: now
+      });
+    } else if (result) {
+      publishChatEvent(chatId, {
+        kind: 'turn_settled',
+        sessionId: chatId,
+        result,
+        timestamp: now
+      });
+    }
+    await applyVerifierCompletion(space, demand, subtopic, updatedPeer);
+    saveIndex();
+    enqueueReceipt(space, demand, subtopic, updatedPeer, {
+      status: outcomeStatus,
+      summary: summaryText,
+      commit: gitStats.commit,
+      diff: gitStats.diff
+    });
+    chatMetadataStore.upsert(chatId, { updatedAt: now });
+    publishChatEvent(chatId, {
+      kind: 'chat_status',
+      sessionId: chatId,
+      running: false,
+      status: 'idle',
+      timestamp: now
+    });
+  };
+
+  const dispatchPeerToSubtopic = async (
+    space: StoredTaskSpace,
+    demand: DemandRecord,
+    subtopic: SubtopicRecord,
+    input: {
+      readonly profileId: string;
+      readonly prompt?: string;
+      readonly runtimeId?: string;
+      readonly model?: string;
+    }
+  ): Promise<Record<string, unknown>> => {
+    const ws = requireWorkspace();
+    if (demand.status === 'archived') {
+      throw conflict('Archived demand is read-only', 'demand_archived');
+    }
+    if (demand.status === 'done') {
+      throw conflict('Demand is already completed; recall a subtopic to rework', 'demand_completed');
+    }
+    if (subtopic.status === 'merged' || subtopic.status === 'archived') {
+      throw conflict('Subtopic is archived; recall it before dispatching', 'subtopic_archived');
+    }
+    const profileId = input.profileId.trim();
+    if (profileId.length === 0) throw badRequest('profileId must be a non-empty string');
+    const profile = profiles.getProfile(profileId);
+    if (!profile) throw notFound(`Profile not found: ${profileId}`, 'profile_not_found');
+    if (
+      space.agentPool.mode === 'selected' &&
+      !space.agentPool.allowedProfileIds.includes(profileId) &&
+      !demand.ephemeralProfileIds.includes(profileId)
+    ) {
+      throw forbidden(`Profile is not in the agent pool: ${profileId}`, 'profile_not_in_agent_pool');
+    }
+    const readOnly = isReadOnlyProfile(profileId, profile);
+    const roleKind = inferRoleKind(profileId, profile, readOnly);
+    const existingPeer = subtopic.sessions[profileId];
+    if (existingPeer?.status === 'running' && runtimeStatus.isRunning(existingPeer.chatId)) {
+      throw conflict('Role is already running in this subtopic', 'chat_busy');
+    }
+    if (!readOnly) {
+      const runningWriter = Object.values(subtopic.sessions).find(
+        (peer) =>
+          peer.profileId !== profileId &&
+          !peer.readOnly &&
+          (peer.status === 'running' || runtimeStatus.isRunning(peer.chatId))
+      );
+      if (runningWriter) {
+        throw conflict(
+          `Subtopic already has a running write role: ${runningWriter.profileId}`,
+          'subtopic_write_locked'
+        );
+      }
+    }
+    if (
+      subtopic.worktreeRemoved ||
+      !fs.existsSync(path.join(subtopic.worktreePath, '.git'))
+    ) {
+      const reattached = await reattachWorktree(
+        space.projectPath,
+        subtopic.worktreePath,
+        subtopic.branch
+      );
+      if (!reattached.ok) {
+        throw conflict(reattached.error ?? 'Unable to attach worktree', 'worktree_error');
+      }
+      subtopic.worktreeRemoved = false;
+      subtopic.updatedAt = new Date().toISOString();
+    }
+    const manager = await ensureManagerChat(space);
+    const now = new Date().toISOString();
+    let chatId: string;
+    let session: AgentSession;
+    let reusedSession = false;
+    if (existingPeer) {
+      reusedSession = true;
+      chatId = existingPeer.chatId;
+      const state = await ws.sessionStore.loadSessionState(chatId);
+      if (state) {
+        session = await ws.openSession({ sessionId: chatId });
+      } else {
+        const runtimeId =
+          input.runtimeId?.trim() || profile.preferredRuntimeId || existingPeer.runtimeId || 'claude';
+        session = await ws.createSession({
+          sessionId: chatId,
+          cwd: subtopic.worktreePath,
+          profileId,
+          runtimeId,
+          ...(input.model?.trim() || profile.preferredModel
+            ? { model: input.model?.trim() || profile.preferredModel }
+            : {})
+        });
+      }
+    } else {
+      chatId = `sess-${randomUUID()}`;
+      const runtimeId = input.runtimeId?.trim() || profile.preferredRuntimeId || 'claude';
+      const model = input.model?.trim() || profile.preferredModel;
+      session = await ws.createSession({
+        sessionId: chatId,
+        cwd: subtopic.worktreePath,
+        profileId,
+        runtimeId,
+        ...(model ? { model } : {})
+      });
+    }
+    try {
+      allowedRoots.registerRoot(subtopic.worktreePath);
+    } catch {
+      // Worktrees root is registered already.
+    }
+    const existingMetadata = chatMetadataStore.get(chatId);
+    const title =
+      existingMetadata && existingMetadata.title.trim().length > 0
+        ? existingMetadata.title
+        : `${profile.name} · ${subtopic.title}`;
+    chatMetadataStore.upsert(chatId, {
+      title,
+      createdAt: existingMetadata?.createdAt ?? session.state.createdAt,
+      updatedAt: now,
+      unbound: false,
+      workspaceCwd: subtopic.worktreePath,
+      parentChatId: manager.chatId,
+      spaceId: space.spaceId,
+      demandId: demand.demandId,
+      subtopicId: subtopic.subtopicId,
+      subtopic: subtopic.title,
+      branch: subtopic.branch,
+      worktreePath: subtopic.worktreePath,
+      repoRoot: space.projectPath,
+      isWorktree: true,
+      roleKind,
+      autonomyMode: space.autonomyMode
+    });
+    const seq = (existingPeer?.dispatchSeq ?? 0) + 1;
+    const defaultPrompt = [
+      `你是项目总管派发的角色「${profile.name} (${profileId})」，当前子话题「${subtopic.title}」。`,
+      `需求：${demand.title}（${demand.demandId}）`,
+      `分支：${subtopic.branch} · Worktree：${subtopic.worktreePath}`,
+      ...(demand.briefMarkdown ? [`需求简报：\n${demand.briefMarkdown}`] : []),
+      ...(readOnly
+        ? ['你当前为只读审查角色，请仅阅读与分析，不要修改文件。']
+        : []),
+      `可用 sidera CLI 汇报（--as-chat ${chatId}）：sidera dispatch report --status completed --summary "..."；如需人类拍板：sidera dispatch ask --question "..." --options "A,B"。`,
+      '',
+      input.prompt && input.prompt.trim().length > 0
+        ? `任务指令：\n${input.prompt.trim()}`
+        : '请直接推进并完成本子话题中的职责，随后汇报结果。'
+    ].join('\n');
+    const peer: PeerSessionRecord = {
+      profileId,
+      chatId,
+      runtimeId: session.state.runtimeId,
+      roleKind,
+      readOnly,
+      status: 'running',
+      dispatchSeq: seq,
+      lastPrompt: defaultPrompt,
+      lastDispatchedAt: now,
+      createdAt: existingPeer?.createdAt ?? now,
+      updatedAt: now
+    };
+    subtopic.sessions[profileId] = peer;
+    subtopic.updatedAt = now;
+    if (demand.status !== 'awaiting_plan') {
+      demand.status = 'in_progress';
+      demand.archivedAt = null;
+      demand.completedAt = null;
+    }
+    demand.updatedAt = now;
+    space.updatedAt = now;
+    saveIndex();
+    void runPeerTurn({
+      spaceId: space.spaceId,
+      demandId: demand.demandId,
+      subtopicId: subtopic.subtopicId,
+      profileId,
+      chatId,
+      session,
+      promptText: defaultPrompt,
+      seq
+    });
+    return {
+      dispatched: true,
+      spaceId: space.spaceId,
+      demandId: demand.demandId,
+      subtopicId: subtopic.subtopicId,
+      profileId,
+      chatId,
+      sessionId: chatId,
+      runtimeId: session.state.runtimeId,
+      roleKind,
+      readOnly,
+      reusedSession,
+      branch: subtopic.branch,
+      worktreePath: subtopic.worktreePath,
+      worktreeCwd: subtopic.worktreePath,
+      peer: { ...peer },
+      subtopic: enrichSubtopic(subtopic),
+      demand: enrichDemand(space, demand.demandId, profiles),
+      status: 'running'
+    };
+  };
+
+  const recordPeerAsk = (
+    space: StoredTaskSpace,
+    demand: DemandRecord,
+    subtopic: SubtopicRecord,
+    peer: PeerSessionRecord,
+    input: { readonly question: string; readonly options: readonly string[] }
+  ): Record<string, unknown> => {
+    const now = new Date().toISOString();
+    const askId = `ask_${randomUUID()}`;
+    const ask: WorkerAskRecord = {
+      askId,
+      subtopicId: subtopic.subtopicId,
+      chatId: peer.chatId,
+      profileId: peer.profileId,
+      question: input.question,
+      options: [...input.options],
+      status: 'pending',
+      reply: null,
+      createdAt: now,
+      answeredAt: null
+    };
+    space.workerAsks[askId] = ask;
+    const updatedPeer: PeerSessionRecord = {
+      ...peer,
+      status: 'ask',
+      question: input.question,
+      options: [...input.options],
+      askId,
+      summary: input.question,
+      receiptQueuedSeq: peer.dispatchSeq,
+      updatedAt: now
+    };
+    subtopic.sessions[peer.profileId] = updatedPeer;
+    subtopic.updatedAt = now;
+    demand.updatedAt = now;
+    space.updatedAt = now;
+    saveIndex();
+    const receipt = enqueueReceipt(space, demand, subtopic, updatedPeer, {
+      status: 'ask',
+      summary: input.question,
+      question: input.question,
+      options: input.options
+    });
+    return {
+      ok: true,
+      askId,
+      status: 'ask',
+      question: input.question,
+      options: [...input.options],
+      chatId: peer.chatId,
+      profileId: peer.profileId,
+      subtopicId: subtopic.subtopicId,
+      demandId: demand.demandId,
+      spaceId: space.spaceId,
+      receipt
+    };
+  };
+
+  const recordPeerReport = async (
+    space: StoredTaskSpace,
+    demand: DemandRecord,
+    subtopic: SubtopicRecord,
+    peer: PeerSessionRecord,
+    input: {
+      readonly rawStatus: string;
+      readonly summary: string;
+      readonly commit?: string | null;
+      readonly question?: string;
+      readonly options?: readonly string[];
+    }
+  ): Promise<Record<string, unknown>> => {
+    const now = new Date().toISOString();
+    const lower = input.rawStatus.trim().toLowerCase();
+    const normalizedStatus: PeerStatus =
+      lower === 'failed' || lower === 'error' || lower === 'fail'
+        ? 'failed'
+        : lower === 'ask' || lower === 'question' || lower === 'needs_input'
+          ? 'ask'
+          : 'completed';
+    const gitStats = await computePeerGitStats(space, subtopic);
+    const commit = input.commit?.trim() || gitStats.commit;
+    const summaryText = input.summary.trim().slice(0, 4000) || `已汇报状态：${input.rawStatus}`;
+    const updatedPeer: PeerSessionRecord = {
+      ...peer,
+      status: normalizedStatus,
+      reportedStatus: input.rawStatus.trim(),
+      summary: summaryText,
+      lastCompletedAt: now,
+      updatedAt: now,
+      commit,
+      diff: gitStats.diff,
+      receiptQueuedSeq: peer.dispatchSeq
+    };
+    if (normalizedStatus === 'ask' && input.question) {
+      updatedPeer.question = input.question;
+      updatedPeer.options = [...(input.options ?? [])];
+    }
+    subtopic.sessions[peer.profileId] = updatedPeer;
+    subtopic.updatedAt = now;
+    demand.updatedAt = now;
+    space.updatedAt = now;
+    await applyVerifierCompletion(space, demand, subtopic, updatedPeer);
+    saveIndex();
+    const receipt = enqueueReceipt(space, demand, subtopic, updatedPeer, {
+      status: normalizedStatus === 'completed' ? (input.rawStatus.trim() || 'completed') : normalizedStatus,
+      summary: summaryText,
+      ...(updatedPeer.question !== undefined ? { question: updatedPeer.question } : {}),
+      ...(updatedPeer.options !== undefined ? { options: updatedPeer.options } : {}),
+      commit,
+      diff: gitStats.diff
+    });
+    return {
+      ok: true,
+      reported: true,
+      status: normalizedStatus,
+      reportedStatus: input.rawStatus.trim(),
+      summary: summaryText,
+      commit,
+      diff: gitStats.diff,
+      chatId: peer.chatId,
+      profileId: peer.profileId,
+      subtopicId: subtopic.subtopicId,
+      demandId: demand.demandId,
+      spaceId: space.spaceId,
+      peer: { ...updatedPeer },
+      receipt
+    };
+  };
+
+  const dispatchToSubtopicInternal = async (
+    space: StoredTaskSpace,
+    subtopic: SubtopicRecord,
+    input: {
+      readonly profileId: string;
+      readonly prompt?: string;
+      readonly runtimeId?: string;
+      readonly model?: string;
+    }
+  ): Promise<Record<string, unknown>> => {
+    const demand = getDemandOrThrow(space, subtopic.demandId);
+    return dispatchPeerToSubtopic(space, demand, subtopic, input);
+  };
+
+  const resolveGateInternal = async (
+    space: StoredTaskSpace,
+    demandId: string,
+    body: Record<string, unknown>
+  ): Promise<Record<string, unknown>> => {
+    const demand = getDemandOrThrow(space, demandId);
+    if (demand.status === 'archived') {
+      throw conflict('Archived demand is read-only', 'demand_archived');
+    }
+    const rawDecisionSource =
+      body.decision ?? body.action ?? body.gateDecision ?? body.result;
+    const decisionRaw =
+      typeof rawDecisionSource === 'string' ? rawDecisionSource.trim().toLowerCase() : '';
+    const rawStatus = typeof body.status === 'string' ? body.status.trim().toLowerCase() : '';
+    const now = new Date().toISOString();
+
+    if (demand.status === 'awaiting_plan') {
+      const rejected =
+        rawStatus === 'rejected' ||
+        body.rejected === true ||
+        body.approved === false ||
+        decisionRaw === 'reject' ||
+        decisionRaw === 'rejected' ||
+        decisionRaw === 'rework' ||
+        decisionRaw === 'return';
+      if (rejected) {
+        demand.status = 'in_progress';
+        demand.updatedAt = now;
+        space.updatedAt = now;
+        saveIndex();
+        const manager = await ensureManagerChat(space);
+        const feedback =
+          typeof body.feedback === 'string'
+            ? body.feedback
+            : typeof body.resolution === 'string'
+              ? body.resolution
+              : typeof body.reason === 'string'
+                ? body.reason
+                : '人类退回了实施方案，请调整后重新提交。';
+        await sendManagerPrompt(
+          space,
+          `${buildManagerDemandPrompt(space, demand, manager.chatId, 'plan_rejected')}\n退回意见：${feedback}`,
+          { queueIfBusy: true }
+        );
+        return {
+          demand: enrichDemand(space, demandId, profiles),
+          demandId,
+          approved: false,
+          decision: 'rework',
+          status: demand.status,
+          spaceId: space.spaceId
+        };
+      }
+      const rawIds =
+        body.approvedProposalIds ??
+        body.approveProposalIds ??
+        body.selectedProposalIds ??
+        body.proposalIds ??
+        body.proposedRoleIds ??
+        body.approvedProposals;
+      let selectedIds: string[] | null = null;
+      if (Array.isArray(rawIds)) {
+        selectedIds = rawIds
+          .map((entry) =>
+            typeof entry === 'string'
+              ? entry
+              : typeof entry === 'object' && entry !== null
+                ? String((entry as Record<string, unknown>).proposalId ?? '')
+                : ''
+          )
+          .filter((entry) => entry.length > 0);
+      } else if (body.approveProposedRoles === true || body.approveAllProposedRoles === true) {
+        selectedIds = Object.values(space.proposals)
+          .filter((proposal) => proposal.demandId === demandId && proposal.status === 'pending')
+          .map((proposal) => proposal.proposalId);
+      }
+      const approvedProposals: RoleProposal[] = [];
+      if (selectedIds !== null) {
+        for (const proposalId of selectedIds) {
+          const proposal = space.proposals[proposalId];
+          if (!proposal || proposal.status !== 'pending') continue;
+          approveProposal(space, proposal);
+          approvedProposals.push({ ...proposal });
+        }
+      }
+      demand.status = 'in_progress';
+      demand.updatedAt = now;
+      space.updatedAt = now;
+      saveIndex();
+      const manager = await ensureManagerChat(space);
+      await sendManagerPrompt(
+        space,
+        buildManagerDemandPrompt(space, demand, manager.chatId, 'plan_approved'),
+        { queueIfBusy: true }
+      );
+      return {
+        demand: enrichDemand(space, demandId, profiles),
+        demandId,
+        approved: true,
+        decision: 'approve',
+        status: demand.status,
+        approvedProposals,
+        spaceId: space.spaceId
+      };
+    }
+
+    if (demand.status === 'awaiting_merge') {
+      const archiveOnly =
+        body.archiveOnly === true ||
+        body.archive === true ||
+        (body.merge === false &&
+          rawStatus !== 'rejected' &&
+          body.rejected !== true &&
+          decisionRaw !== 'reject' &&
+          decisionRaw !== 'rejected' &&
+          decisionRaw !== 'rework') ||
+        decisionRaw === 'archive' ||
+        decisionRaw === 'archive_only' ||
+        decisionRaw === 'archive_branch';
+      const rework =
+        !archiveOnly &&
+        (rawStatus === 'rejected' ||
+          body.rejected === true ||
+          body.approved === false ||
+          decisionRaw === 'reject' ||
+          decisionRaw === 'rejected' ||
+          decisionRaw === 'rework' ||
+          decisionRaw === 'return');
+      const targetSubtopicId =
+        typeof body.subtopicId === 'string' && body.subtopicId.trim().length > 0
+          ? body.subtopicId.trim()
+          : null;
+      const allSubtopics = collectDemandSubtopics(space, demandId);
+      const targets = targetSubtopicId
+        ? [getSubtopicOrThrow(space, targetSubtopicId)]
+        : allSubtopics.filter(
+            (subtopic) => subtopic.status !== 'merged' && subtopic.status !== 'archived'
+          );
+      if (rework) {
+        for (const subtopic of targets) {
+          if (
+            subtopic.worktreeRemoved ||
+            !fs.existsSync(path.join(subtopic.worktreePath, '.git'))
+          ) {
+            const reattached = await reattachWorktree(
+              space.projectPath,
+              subtopic.worktreePath,
+              subtopic.branch
+            );
+            if (!reattached.ok) {
+              throw conflict(reattached.error ?? 'Unable to reattach worktree', 'worktree_error');
+            }
+            subtopic.worktreeRemoved = false;
+          }
+          subtopic.status = 'active';
+          subtopic.updatedAt = now;
+        }
+        demand.status = 'in_progress';
+        demand.updatedAt = now;
+        space.updatedAt = now;
+        saveIndex();
+        const manager = await ensureManagerChat(space);
+        const feedback =
+          typeof body.feedback === 'string'
+            ? body.feedback
+            : typeof body.resolution === 'string'
+              ? body.resolution
+              : typeof body.reason === 'string'
+                ? body.reason
+                : '人类要求退回返工，请安排修复后重新验证。';
+        await sendManagerPrompt(
+          space,
+          `${buildManagerDemandPrompt(space, demand, manager.chatId, 'rework')}\n返工意见：${feedback}`,
+          { queueIfBusy: true }
+        );
+        return {
+          demand: enrichDemand(space, demandId, profiles),
+          demandId,
+          approved: false,
+          decision: 'rework',
+          status: demand.status,
+          reworkedSubtopicIds: targets.map((entry) => entry.subtopicId),
+          spaceId: space.spaceId
+        };
+      }
+      const mergedSubtopicIds: string[] = [];
+      const archivedSubtopicIds: string[] = [];
+      const mergeResults: Array<Record<string, unknown>> = [];
+      for (const subtopic of targets) {
+        const mode =
+          archiveOnly || space.conventions.branchPolicy === 'isolated_no_merge'
+            ? 'archive'
+            : 'merge';
+        const finalized = await finalizeSubtopic(space, subtopic, mode);
+        if (!finalized.ok) {
+          saveIndex();
+          throw conflict(finalized.error ?? 'Merge failed', 'merge_conflict');
+        }
+        if (finalized.merged) mergedSubtopicIds.push(subtopic.subtopicId);
+        else archivedSubtopicIds.push(subtopic.subtopicId);
+        mergeResults.push({
+          subtopicId: subtopic.subtopicId,
+          branch: subtopic.branch,
+          merged: finalized.merged,
+          mergeCommit: subtopic.mergeCommit
+        });
+      }
+      if (archiveOnly) {
+        demand.status = 'archived';
+        demand.archivedAt = now;
+      } else {
+        demand.status = 'done';
+        demand.completedAt = now;
+        demand.archivedAt = null;
+      }
+      demand.updatedAt = now;
+      space.updatedAt = now;
+      archiveEphemeralForDemand(space, demand);
+      saveIndex();
+      return {
+        demand: enrichDemand(space, demandId, profiles),
+        demandId,
+        approved: true,
+        decision: archiveOnly ? 'archive_only' : 'merge',
+        status: demand.status,
+        mergedSubtopicIds,
+        archivedSubtopicIds,
+        mergeResults,
+        spaceId: space.spaceId
+      };
+    }
+
+    const asks = collectDemandAsks(space, demandId).filter((ask) => ask.status === 'pending');
+    const askedId =
+      typeof body.askId === 'string' && body.askId.trim().length > 0
+        ? body.askId.trim()
+        : null;
+    const pendingAsk = askedId
+      ? asks.find((ask) => ask.askId === askedId) ?? null
+      : asks[0] ?? null;
+    if (!pendingAsk) {
+      throw conflict('Demand has no open gate or pending worker question', 'demand_gate_not_open');
+    }
+    const replyRaw = body.reply ?? body.answer ?? body.message ?? body.resolution;
+    if (typeof replyRaw !== 'string' || replyRaw.trim().length === 0) {
+      throw badRequest('reply must be a non-empty string');
+    }
+    const subtopic = getSubtopicOrThrow(space, pendingAsk.subtopicId);
+    const peer = subtopic.sessions[pendingAsk.profileId];
+    if (!peer) {
+      throw notFound('Worker session for question was not found', 'subtopic_session_not_found');
+    }
+    pendingAsk.status = 'answered';
+    pendingAsk.reply = replyRaw.trim();
+    pendingAsk.answeredAt = now;
+    space.workerAsks[pendingAsk.askId] = pendingAsk;
+    demand.updatedAt = now;
+    space.updatedAt = now;
+    saveIndex();
+    const dispatched = await dispatchPeerToSubtopic(space, demand, subtopic, {
+      profileId: pendingAsk.profileId,
+      prompt: `人类回复了你的提问（${pendingAsk.askId}）：${replyRaw.trim()}\n请基于此继续推进。`
+    });
+    return {
+      demand: enrichDemand(space, demandId, profiles),
+      demandId,
+      replied: true,
+      decision: 'reply',
+      status: demand.status,
+      askId: pendingAsk.askId,
+      reply: pendingAsk.reply,
+      dispatched,
+      spaceId: space.spaceId
+    };
+  };
+
+  const recallSubtopicInternal = async (
+    space: StoredTaskSpace,
+    subtopic: SubtopicRecord,
+    input: { readonly profileId: string; readonly prompt?: string }
+  ): Promise<Record<string, unknown>> => {
+    const demand = getDemandOrThrow(space, subtopic.demandId);
+    const profileId = input.profileId.trim();
+    if (profileId.length === 0) throw badRequest('profileId must be a non-empty string');
+    const peer = subtopic.sessions[profileId];
+    if (!peer) {
+      throw notFound(
+        `No original session recorded for role ${profileId} in subtopic ${subtopic.subtopicId}`,
+        'subtopic_session_not_found'
+      );
+    }
+    if (!profiles.getProfile(profileId)) {
+      throw notFound(`Profile not found: ${profileId}`, 'profile_not_found');
+    }
+    const now = new Date().toISOString();
+    if (
+      subtopic.worktreeRemoved ||
+      !fs.existsSync(path.join(subtopic.worktreePath, '.git'))
+    ) {
+      const reattached = await reattachWorktree(
+        space.projectPath,
+        subtopic.worktreePath,
+        subtopic.branch
+      );
+      if (!reattached.ok) {
+        throw conflict(reattached.error ?? 'Unable to reattach worktree', 'worktree_error');
+      }
+      subtopic.worktreeRemoved = false;
+    }
+    subtopic.status = 'active';
+    subtopic.archivedAt = null;
+    subtopic.mergedAt = null;
+    subtopic.mergeCommit = null;
+    subtopic.updatedAt = now;
+    demand.status = 'in_progress';
+    demand.archivedAt = null;
+    demand.completedAt = null;
+    demand.updatedAt = now;
+    space.updatedAt = now;
+    roleMetadataStore.unarchiveEphemeralForDemand(demand.demandId);
+    saveIndex();
+    const dispatchResult = await dispatchPeerToSubtopic(space, demand, subtopic, {
+      profileId,
+      ...(input.prompt !== undefined && input.prompt.trim().length > 0
+        ? {
+            prompt: `人类已通过一键捞回返工恢复分支 ${subtopic.branch} 与原会话，请继续处理。\n${input.prompt.trim()}`
+          }
+        : {
+            prompt: `人类已通过一键捞回返工恢复分支 ${subtopic.branch}，请继续返工并汇报结果。`
+          })
+    });
+    const updatedDemand = enrichDemand(space, demand.demandId, profiles);
+    return {
+      ...dispatchResult,
+      recalled: true,
+      chatId: peer.chatId,
+      sessionId: peer.chatId,
+      profileId,
+      branch: subtopic.branch,
+      worktreePath: subtopic.worktreePath,
+      demand: updatedDemand,
+      demandId: demand.demandId,
+      subtopicId: subtopic.subtopicId
+    };
+  };
+
+  const createRoleInternal = (
+    caller: CallerContext,
+    payload: Record<string, unknown>
+  ): Record<string, unknown> => {
+    requireTopLevelManager(caller, 'studio role-create');
+    const readStr = (...keys: string[]): string | undefined => {
+      for (const key of keys) {
+        const value = payload[key];
+        if (typeof value === 'string' && value.trim().length > 0) return value.trim();
+      }
+      return undefined;
+    };
+    const profileId = readStr('profileId', 'id', 'slug', 'roleId') ?? `role-${randomUUID().slice(0, 8)}`;
+    const name = readStr('name', 'title') ?? profileId;
+    const description = readStr('description', 'summary') ?? name;
+    const avatar = readStr('avatar') ?? 'pixel:researcher';
+    const appendSystemPrompt = readStr('appendSystemPrompt', 'prompt', 'instructions');
+    const systemPrompt = readStr('systemPrompt');
+    const preferredRuntimeId = readStr('preferredRuntimeId', 'runtimeId', 'runtime');
+    const permissionsRaw = payload.permissions ?? payload.permission;
+    let permissions: PermissionPolicy | undefined;
+    if (typeof permissionsRaw === 'string') {
+      if (permissionsRaw === 'read-only' || permissionsRaw === 'readonly') {
+        permissions = { mode: 'read-only' };
+      } else if (permissionsRaw === 'full-access' || permissionsRaw === 'full') {
+        permissions = { mode: 'full-access' };
+      } else if (permissionsRaw === 'inherit') {
+        permissions = { mode: 'inherit' };
+      } else {
+        throw badRequest('permission must be read-only, full-access, or inherit');
+      }
+    } else if (
+      typeof permissionsRaw === 'object' &&
+      permissionsRaw !== null &&
+      !Array.isArray(permissionsRaw)
+    ) {
+      permissions = permissionsRaw as PermissionPolicy;
+    }
+    const readStringList = (...keys: string[]): string[] | undefined => {
+      for (const key of keys) {
+        const value = payload[key];
+        if (Array.isArray(value)) {
+          return value.filter((entry): entry is string => typeof entry === 'string');
+        }
+        if (typeof value === 'string' && value.trim().length > 0) {
+          return value
+            .split(',')
+            .map((entry) => entry.trim())
+            .filter((entry) => entry.length > 0);
+        }
+      }
+      return undefined;
+    };
+    const skillSlugs = readStringList('skillSlugs', 'skills') ?? [];
+    const mcpServerNames = readStringList('mcpServerNames', 'mcps') ?? [];
+    const ephemeralDemandId = readStr('ephemeralDemandId', 'ephemeralDemand');
+    let space: StoredTaskSpace | null = null;
+    let demand: DemandRecord | null = null;
+    if (ephemeralDemandId) {
+      space = resolveSpaceForCli(caller, payload);
+      demand = getDemandOrThrow(space, ephemeralDemandId);
+      if (demand.status === 'archived' || demand.status === 'done') {
+        throw conflict('Cannot create an ephemeral role for a closed demand', 'demand_not_active');
+      }
+    }
+    const profile = profiles.upsertProfile({
+      id: profileId,
+      name,
+      description,
+      avatar,
+      ...(systemPrompt !== undefined ? { systemPrompt } : {}),
+      ...(appendSystemPrompt !== undefined ? { appendSystemPrompt } : {}),
+      skillSlugs,
+      mcpServerNames,
+      ...(permissions !== undefined ? { permissions } : {}),
+      ...(preferredRuntimeId !== undefined ? { preferredRuntimeId } : {})
+    });
+    let roleMetadata = roleMetadataStore.get(profileId);
+    if (space && demand) {
+      roleMetadataStore.setEphemeral(profileId, {
+        demandId: demand.demandId,
+        demandTitle: demand.title,
+        spaceId: space.spaceId,
+        archived: false
+      });
+      roleMetadata = roleMetadataStore.get(profileId);
+      if (!demand.ephemeralProfileIds.includes(profileId)) {
+        demand.ephemeralProfileIds.push(profileId);
+        demand.updatedAt = new Date().toISOString();
+        space.updatedAt = new Date().toISOString();
+        saveIndex();
+      }
+    } else {
+      roleMetadata = roleMetadataStore.get(profileId);
+    }
+    return {
+      role: profile,
+      profile,
+      profileId: profile.id,
+      ephemeral: Boolean(ephemeralDemandId),
+      roleMetadata,
+      demandId: demand?.demandId ?? null,
+      spaceId: space?.spaceId ?? null
+    };
+  };
+
+  const resolveSpaceForCli = (
+    caller: CallerContext,
+    payload: Record<string, unknown>
+  ): StoredTaskSpace => {
+    const readString = (...keys: string[]): string | undefined => {
+      for (const key of keys) {
+        const value = payload[key];
+        if (typeof value === 'string' && value.trim().length > 0) return value.trim();
+      }
+      return undefined;
+    };
+    const explicitSpaceId = readString('spaceId', 'space', 'space-id', 'space_id');
+    if (explicitSpaceId) return getSpaceOrThrow(explicitSpaceId);
+    if (caller.metadata.spaceId) return getSpaceOrThrow(caller.metadata.spaceId);
+    const cwdRaw = readString('cwd', 'worktreePath');
+    if (cwdRaw) {
+      const cwd = canonicalPath(cwdRaw);
+      const matches = Object.values(spaces).filter((space) => {
+        if (canonicalPath(space.projectPath) === cwd) return true;
+        return Object.values(space.subtopics).some(
+          (subtopic) => canonicalPath(subtopic.worktreePath) === cwd
+        );
+      });
+      if (matches.length === 1) return matches[0]!;
+      if (matches.length > 1) {
+        const byManager = matches.find((space) => space.agentPool.managerChatId === caller.chatId);
+        if (byManager) return byManager;
+        return matches[0]!;
+      }
+    }
+    if (caller.metadata.worktreePath) {
+      const cwd = canonicalPath(caller.metadata.worktreePath);
+      for (const space of Object.values(spaces)) {
+        if (
+          Object.values(space.subtopics).some(
+            (subtopic) => canonicalPath(subtopic.worktreePath) === cwd
+          )
+        ) {
+          return space;
+        }
+      }
+    }
+    if (caller.metadata.repoRoot) {
+      const repoRoot = canonicalPath(caller.metadata.repoRoot!);
+      const matches = Object.values(spaces).filter(
+        (space) => canonicalPath(space.projectPath) === repoRoot
+      );
+      if (matches.length > 0) return matches[0]!;
+    }
+    if (Object.keys(spaces).length === 1) {
+      return Object.values(spaces)[0]!;
+    }
+    throw badRequest('spaceId is required', 'space_id_required');
+  };
+
+  const resolveCaller = async (
+    payload: Record<string, unknown>,
+    optionsForCaller: { readonly required?: boolean } = {}
+  ): Promise<CallerContext | null> => {
+    const ws = requireWorkspace();
+    const readString = (...keys: string[]): string | undefined => {
+      for (const key of keys) {
+        const value = payload[key];
+        if (typeof value === 'string' && value.trim().length > 0) return value.trim();
+      }
+      return undefined;
+    };
+    let chatId = readString('asChatId', 'as_chat_id', 'asChat', 'as_chat', 'chatId', 'chat');
+    if (!chatId) {
+      const cwdRaw = readString('cwd', 'worktreePath', 'worktree_path') ?? process.cwd();
+      const cwd = canonicalPath(cwdRaw);
+      const metadataList = chatMetadataStore.list();
+      const worktreeMatches = metadataList.filter((metadata) => {
+        if (!metadata.worktreePath) return false;
+        const wt = canonicalPath(metadata.worktreePath);
+        return cwd === wt || cwd.startsWith(`${wt}${path.sep}`);
+      });
+      if (worktreeMatches.length > 0) {
+        worktreeMatches.sort((a, b) => {
+          const aRunning = runtimeStatus.isRunning(a.sessionId) ? 1 : 0;
+          const bRunning = runtimeStatus.isRunning(b.sessionId) ? 1 : 0;
+          if (aRunning !== bRunning) return bRunning - aRunning;
+          return b.updatedAt.localeCompare(a.updatedAt);
+        });
+        chatId = worktreeMatches[0]!.sessionId;
+      } else {
+        const managerCandidates = new Set<string>();
+        for (const space of Object.values(spaces)) {
+          if (canonicalPath(space.projectPath) !== cwd) continue;
+          if (space.agentPool.managerChatId) managerCandidates.add(space.agentPool.managerChatId);
+        }
+        if (managerCandidates.size === 1) {
+          chatId = [...managerCandidates][0]!;
+        } else if (managerCandidates.size === 0) {
+          // Fallback: a manager-profile chat already bound to this project directory
+          // via POST /api/chats before open-manager linked agentPool.managerChatId.
+          const sessions = await ws.listSessions();
+          const managerStates = sessions.filter(
+            (state) =>
+              canonicalPath(state.cwd) === cwd &&
+              state.profileId !== undefined &&
+              roleMetadataStore.get(state.profileId).studioAuthority === true
+          );
+          if (managerStates.length === 1) {
+            chatId = managerStates[0]!.sessionId;
+          }
+        }
+      }
+    }
+    if (!chatId) {
+      if (optionsForCaller.required !== false) {
+        throw new HttpError(
+          401,
+          'caller_not_identified',
+          'Unable to identify caller chat from --as-chat, SIDERA_CHAT_ID, or cwd'
+        );
+      }
+      return null;
+    }
+    const state = await ws.sessionStore.loadSessionState(chatId);
+    if (!state) {
+      throw notFound(`Caller chat session not found: ${chatId}`, 'caller_chat_not_found');
+    }
+    let metadata = chatMetadataStore.get(chatId);
+    if (!metadata) {
+      metadata = chatMetadataStore.ensureDefault(chatId, { workspaceCwd: state.cwd });
+    }
+    const profileId = state.profileId ?? 'assistant';
+    const profile = profiles.getProfile(profileId);
+    const studioAuthority = roleMetadataStore.get(profileId).studioAuthority === true;
+    const isTopLevelManager =
+      studioAuthority &&
+      !metadata.parentChatId &&
+      !metadata.subtopicId &&
+      metadata.roleKind !== 'worker' &&
+      metadata.roleKind !== 'reviewer' &&
+      metadata.roleKind !== 'verifier';
+    return {
+      chatId,
+      state,
+      metadata,
+      profileId,
+      profile,
+      studioAuthority,
+      isTopLevelManager,
+      roleKind: metadata.roleKind
+    };
+  };
+
+  const requireTopLevelManager = (caller: CallerContext, action: string): void => {
+    if (!caller.studioAuthority || !caller.isTopLevelManager) {
+      if (caller.metadata.parentChatId || caller.metadata.subtopicId) {
+        throw forbidden(
+          `Subtopic peer sessions cannot perform recursive orchestration: ${action}`,
+          'recursive_dispatch_forbidden'
+        );
+      }
+      throw forbidden(
+        `Top-level studio authority is required for ${action}`,
+        'authority_denied'
+      );
+    }
+  };
+
+  const resolveSubtopicForCli = (
+    space: StoredTaskSpace,
+    caller: CallerContext,
+    payload: Record<string, unknown>
+  ): SubtopicRecord => {
+    const readString = (...keys: string[]): string | undefined => {
+      for (const key of keys) {
+        const value = payload[key];
+        if (typeof value === 'string' && value.trim().length > 0) return value.trim();
+      }
+      return undefined;
+    };
+    const explicit = readString('subtopicId', 'subtopic', 'subtopic-id', 'subtopic_id');
+    if (explicit) {
+      const byId = space.subtopics[explicit];
+      if (byId) return byId;
+      const byBranch = Object.values(space.subtopics).find((subtopic) => subtopic.branch === explicit);
+      if (byBranch) return byBranch;
+      throw notFound(`Subtopic not found: ${explicit}`, 'subtopic_not_found');
+    }
+    if (caller.metadata.subtopicId) {
+      const byCaller = space.subtopics[caller.metadata.subtopicId];
+      if (byCaller) return byCaller;
+    }
+    const branch = readString('branch');
+    if (branch) {
+      const byBranch = Object.values(space.subtopics).find((subtopic) => subtopic.branch === branch);
+      if (byBranch) return byBranch;
+    }
+    const worktree = readString('worktreePath', 'worktree', 'cwd');
+    if (worktree) {
+      const byWorktree = Object.values(space.subtopics).find(
+        (subtopic) => path.resolve(subtopic.worktreePath) === path.resolve(worktree)
+      );
+      if (byWorktree) return byWorktree;
+    }
+    const demandId = readString('demandId', 'demand');
+    if (demandId) {
+      const subtopics = collectDemandSubtopics(space, demandId).filter(
+        (subtopic) => subtopic.status !== 'merged' && subtopic.status !== 'archived'
+      );
+      if (subtopics.length > 0) return subtopics[subtopics.length - 1]!;
+    }
+    throw badRequest('subtopicId is required', 'subtopic_id_required');
+  };
+
+  const resolvePeerForCli = (
+    space: StoredTaskSpace,
+    subtopic: SubtopicRecord,
+    caller: CallerContext,
+    payload: Record<string, unknown>,
+    optionsForPeer: { readonly allowManagerTarget?: boolean }
+  ): PeerSessionRecord => {
+    const direct = Object.values(subtopic.sessions).find(
+      (peer) => peer.chatId === caller.chatId
+    );
+    if (direct) return direct;
+    const profileTargetRaw =
+      payload.profileId ?? payload.profile ?? payload.role;
+    if (
+      optionsForPeer.allowManagerTarget !== false &&
+      caller.isTopLevelManager &&
+      typeof profileTargetRaw === 'string' &&
+      profileTargetRaw.trim().length > 0
+    ) {
+      const target = subtopic.sessions[profileTargetRaw.trim()];
+      if (target) return target;
+    }
+    if (caller.isTopLevelManager) {
+      const chatTarget = payload.chatId ?? payload.chat;
+      if (typeof chatTarget === 'string' && chatTarget.trim().length > 0) {
+        const target = Object.values(subtopic.sessions).find(
+          (peer) => peer.chatId === chatTarget.trim()
+        );
+        if (target) return target;
+      }
+    }
+    throw forbidden(
+      'Caller is not a peer session assigned to this subtopic',
+      'not_subtopic_peer'
+    );
+  };
+
+  const getAgentContext = async (
+    caller: CallerContext,
+    payload: Record<string, unknown>
+  ): Promise<Record<string, unknown>> => {
+    let space: StoredTaskSpace | null = null;
+    try {
+      space = resolveSpaceForCli(caller, payload);
+    } catch {
+      space = null;
+    }
+    if (space) {
+      ensureSpaceDetected(space, true);
+      syncSpaceAutonomyFromManager(space);
+    }
+    const demands = space ? listEnrichedDemands(space, profiles) : [];
+    const subtopics = space
+      ? Object.values(space.subtopics)
+          .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
+          .map(enrichSubtopic)
+      : [];
+    const agentPool = space ? publicAgentPool(space) : null;
+    return {
+      caller: {
+        chatId: caller.chatId,
+        profileId: caller.profileId,
+        roleKind: caller.roleKind,
+        studioAuthority: caller.studioAuthority,
+        isTopLevelManager: caller.isTopLevelManager,
+        parentChatId: caller.metadata.parentChatId,
+        spaceId: caller.metadata.spaceId,
+        demandId: caller.metadata.demandId,
+        subtopicId: caller.metadata.subtopicId,
+        branch: caller.metadata.branch,
+        worktreePath: caller.metadata.worktreePath,
+        cwd: caller.state.cwd
+      },
+      chatId: caller.chatId,
+      profileId: caller.profileId,
+      studioAuthority: caller.studioAuthority,
+      isTopLevelManager: caller.isTopLevelManager,
+      space: space ? publicSpace(space) : null,
+      spaceId: space?.spaceId ?? null,
+      projectPath: space?.projectPath ?? null,
+      conventions: space?.conventions ?? null,
+      autonomyMode: space?.autonomyMode ?? null,
+      agentPool,
+      managerChatId: space?.agentPool.managerChatId ?? null,
+      demands,
+      subtopics,
+      allowedProfileIds: space
+        ? space.agentPool.mode === 'all'
+          ? profiles.listProfiles().map((profile) => profile.id)
+          : [...space.agentPool.allowedProfileIds]
+        : [],
+      allowedProfiles: profiles.listProfiles().map((profile) => {
+        const metadata = roleMetadataStore.get(profile.id);
+        return {
+          ...profile,
+          studioAuthority: metadata.studioAuthority,
+          ...(metadata.ephemeral ? { ephemeral: metadata.ephemeral } : { ephemeral: null })
+        };
+      }),
+      cliTokenPresent: false,
+      generatedAt: new Date().toISOString()
+    };
+  };
+
+  const readCliString = (
+    payload: Record<string, unknown>,
+    ...keys: string[]
+  ): string | undefined => {
+    for (const key of keys) {
+      const value = payload[key];
+      if (typeof value === 'string' && value.trim().length > 0) return value.trim();
+    }
+    return undefined;
+  };
+
+  const readCliStringList = (
+    payload: Record<string, unknown>,
+    ...keys: string[]
+  ): string[] | undefined => {
+    for (const key of keys) {
+      const value = payload[key];
+      if (Array.isArray(value)) {
+        const strings = value.filter((entry): entry is string => typeof entry === 'string');
+        if (strings.length > 0) return strings;
+      } else if (typeof value === 'string' && value.trim().length > 0) {
+        return value
+          .split(',')
+          .map((entry) => entry.trim())
+          .filter((entry) => entry.length > 0);
+      }
+    }
+    return undefined;
+  };
+
+  const handleCli = async (
+    route: string,
+    payload: Record<string, unknown>
+  ): Promise<unknown> => {
+    if (route === 'skills/list') {
+      const ws = requireWorkspace();
+      return { skills: ws.skills.listSkills() };
+    }
+    if (route === 'skills/get') {
+      const ws = requireWorkspace();
+      const slug = readCliString(payload, 'slug', 'id', 'name');
+      if (!slug) throw badRequest('slug is required');
+      const skill = ws.skills.getSkill(slug);
+      if (!skill) throw notFound(`Skill not found: ${slug}`, 'skill_not_found');
+      let content = '';
+      try {
+        content = fs.readFileSync(path.join(skill.sourceDir, 'SKILL.md'), 'utf8');
+      } catch {
+        content = '';
+      }
+      return { skill, content };
+    }
+    if (route === 'share/create') {
+      if (!options.sharePort) {
+        throw conflict('Share service is unavailable', 'share_unavailable');
+      }
+      let chatId = readCliString(payload, 'chatId', 'sourceChatId', 'sourceChat', 'chat');
+      if (!chatId) {
+        const caller = await resolveCaller(payload, { required: false });
+        chatId = caller?.chatId;
+      }
+      if (!chatId) throw badRequest('chatId is required');
+      const modeRaw = readCliString(payload, 'mode') ?? 'selected_turns';
+      const mode = modeRaw === 'summary_and_index' ? 'summary_and_index' : 'selected_turns';
+      const targetKindRaw = readCliString(payload, 'targetKind', 'target_kind') ?? 'chat';
+      const targetKind = targetKindRaw === 'demand_brief' ? 'demand_brief' : 'chat';
+      const deliveryRaw = readCliString(payload, 'deliveryMode', 'delivery_mode') ?? 'stage_draft';
+      const deliveryMode = deliveryRaw === 'send_now' ? 'send_now' : 'stage_draft';
+      const turnNumbers = readCliStringList(payload, 'turnNumbers', 'turns', 'selectedTurns');
+      const parsedTurns = turnNumbers?.map((entry) => Number(entry)).filter((n) => Number.isInteger(n) && n > 0);
+      return await options.sharePort.createShare({
+        chatId,
+        mode,
+        ...(parsedTurns && parsedTurns.length > 0 ? { turnNumbers: parsedTurns } : {}),
+        targetKind,
+        ...(readCliString(payload, 'targetChatId', 'targetChat', 'target_chat') !== undefined
+          ? { targetChatId: readCliString(payload, 'targetChatId', 'targetChat', 'target_chat') }
+          : {}),
+        ...(readCliString(payload, 'targetId', 'target') !== undefined
+          ? { targetId: readCliString(payload, 'targetId', 'target') }
+          : {}),
+        ...(readCliString(payload, 'demandId', 'demand', 'targetDemandId') !== undefined
+          ? { demandId: readCliString(payload, 'demandId', 'demand', 'targetDemandId') }
+          : {}),
+        ...(readCliString(payload, 'spaceId', 'space') !== undefined
+          ? { spaceId: readCliString(payload, 'spaceId', 'space') }
+          : {}),
+        deliveryMode,
+        ...(readCliString(payload, 'title') !== undefined
+          ? { title: readCliString(payload, 'title') }
+          : {}),
+        ...(payload.generateSummary === true ? { generateSummary: true } : {})
+      });
+    }
+
+    const caller = await resolveCaller(payload);
+    if (!caller) {
+      throw new HttpError(401, 'caller_not_identified', 'Caller could not be identified');
+    }
+
+    switch (route) {
+      case 'agent-context':
+        return getAgentContext(caller, payload);
+
+      case 'demand/list': {
+        const space = resolveSpaceForCli(caller, payload);
+        ensureSpaceDetected(space, true);
+        const statusFilterRaw = readCliString(payload, 'status');
+        const demands = listEnrichedDemands(space, profiles).filter((demand) => {
+          if (!statusFilterRaw) return true;
+          return demand.status === statusFilterRaw;
+        });
+        return {
+          spaceId: space.spaceId,
+          space: publicSpace(space),
+          conventions: space.conventions,
+          autonomyMode: space.autonomyMode,
+          agentPool: publicAgentPool(space),
+          demands
+        };
+      }
+
+      case 'demand/create': {
+        requireTopLevelManager(caller, 'demand create');
+        const space = resolveSpaceForCli(caller, payload);
+        const destination = parseDestinationStrict(
+          readCliString(payload, 'destination', 'target') ?? 'manager'
+        );
+        const title = readCliString(payload, 'title', 'name');
+        if (!title) throw badRequest('title is required');
+        return createDemandInternal(space, {
+          title,
+          ...(readCliString(payload, 'goal', 'objective') !== undefined
+            ? { goal: readCliString(payload, 'goal', 'objective') }
+            : {}),
+          ...(readCliString(payload, 'briefMarkdown', 'brief', 'prompt') !== undefined
+            ? { briefMarkdown: readCliString(payload, 'briefMarkdown', 'brief', 'prompt') }
+            : {}),
+          destination,
+          ...(readCliString(payload, 'parentDemandId', 'parentDemand', 'demandId', 'demand') !== undefined
+            ? {
+                parentDemandId: readCliString(
+                  payload,
+                  'parentDemandId',
+                  'parentDemand',
+                  'demandId',
+                  'demand'
+                )
+              }
+            : {})
+        });
+      }
+
+      case 'demand/update': {
+        requireTopLevelManager(caller, 'demand update');
+        const space = resolveSpaceForCli(caller, payload);
+        const demandId = readCliString(payload, 'demandId', 'demand', 'id');
+        if (!demandId) throw badRequest('demandId is required');
+        const body: Record<string, unknown> = {};
+        const title = readCliString(payload, 'title', 'name');
+        if (title) body.title = title;
+        const goal = readCliString(payload, 'goal', 'objective');
+        if (goal !== undefined) body.goal = goal;
+        const brief = readCliString(payload, 'briefMarkdown', 'brief');
+        if (brief !== undefined) body.briefMarkdown = brief;
+        const plan = readCliString(payload, 'planMarkdown', 'plan');
+        if (plan !== undefined) {
+          body.planMarkdown = plan;
+          body.planSummary = readCliString(payload, 'planSummary', 'summary') ?? plan.trim().split(/\r?\n/)[0] ?? plan;
+        }
+        const planSummary = readCliString(payload, 'planSummary');
+        if (planSummary !== undefined && plan === undefined) body.planSummary = planSummary;
+        const statusRaw = readCliString(payload, 'status');
+        if (statusRaw !== undefined) body.status = statusRaw;
+        return patchDemandInternal(space, demandId, body, { allowPromote: true });
+      }
+
+      case 'demand/propose-role': {
+        requireTopLevelManager(caller, 'demand propose-role');
+        const space = resolveSpaceForCli(caller, payload);
+        const demandId = readCliString(payload, 'demandId', 'demand');
+        const profileId =
+          readCliString(payload, 'profileId', 'profile', 'id', 'slug') ??
+          `role-${randomUUID().slice(0, 8)}`;
+        const name = readCliString(payload, 'name', 'title') ?? profileId;
+        const description = readCliString(payload, 'description', 'summary') ?? name;
+        const skillSlugs = readCliStringList(payload, 'skillSlugs', 'skills');
+        const mcpServerNames = readCliStringList(payload, 'mcpServerNames', 'mcps');
+        return createProposalInternal(space, {
+          demandId: demandId ?? null,
+          profileId,
+          name,
+          description,
+          ...(readCliString(payload, 'avatar') !== undefined
+            ? { avatar: readCliString(payload, 'avatar') }
+            : {}),
+          ...(readCliString(payload, 'appendSystemPrompt', 'prompt', 'instructions') !== undefined
+            ? {
+                appendSystemPrompt: readCliString(
+                  payload,
+                  'appendSystemPrompt',
+                  'prompt',
+                  'instructions'
+                )
+              }
+            : {}),
+          ...(readCliString(payload, 'systemPrompt') !== undefined
+            ? { systemPrompt: readCliString(payload, 'systemPrompt') }
+            : {}),
+          ...(readCliString(payload, 'preferredRuntimeId', 'runtimeId') !== undefined
+            ? {
+                preferredRuntimeId: readCliString(
+                  payload,
+                  'preferredRuntimeId',
+                  'runtimeId'
+                )
+              }
+            : {}),
+          ...(skillSlugs !== undefined ? { skillSlugs } : {}),
+          ...(mcpServerNames !== undefined ? { mcpServerNames } : {})
+        });
+      }
+
+      case 'demand/open-gate': {
+        requireTopLevelManager(caller, 'demand open-gate');
+        const space = resolveSpaceForCli(caller, payload);
+        const demandId = readCliString(payload, 'demandId', 'demand');
+        if (!demandId) throw badRequest('demandId is required');
+        return openDemandGateInternal(space, demandId, payload);
+      }
+
+      case 'worktree/ensure': {
+        requireTopLevelManager(caller, 'worktree ensure');
+        const space = resolveSpaceForCli(caller, payload);
+        const demandId = readCliString(payload, 'demandId', 'demand');
+        const subtopicId = readCliString(payload, 'subtopicId', 'subtopic');
+        if (!demandId && !subtopicId) throw badRequest('demandId or subtopicId is required');
+        let resolvedDemandId = demandId;
+        if (!resolvedDemandId && subtopicId) {
+          const existing = getSubtopicOrThrow(space, subtopicId);
+          resolvedDemandId = existing.demandId;
+        }
+        return await ensureSubtopicInternal(space, {
+          demandId: resolvedDemandId!,
+          ...(subtopicId !== undefined ? { subtopicId } : {}),
+          ...(readCliString(payload, 'title', 'name', 'subtopicTitle') !== undefined
+            ? { title: readCliString(payload, 'title', 'name', 'subtopicTitle') }
+            : {}),
+          ...(readCliString(payload, 'slug') !== undefined
+            ? { slug: readCliString(payload, 'slug') }
+            : {}),
+          ...(readCliString(payload, 'branch', 'branchName') !== undefined
+            ? { branch: readCliString(payload, 'branch', 'branchName') }
+            : {}),
+          ...(readCliString(payload, 'description', 'spec', 'instructions') !== undefined
+            ? { description: readCliString(payload, 'description', 'spec', 'instructions') }
+            : {})
+        });
+      }
+
+      case 'dispatch/create': {
+        requireTopLevelManager(caller, 'dispatch create');
+        const space = resolveSpaceForCli(caller, payload);
+        const profileId = readCliString(payload, 'profileId', 'profile', 'role');
+        if (!profileId) throw badRequest('profileId is required');
+        let subtopic: SubtopicRecord;
+        const explicitSubtopic = readCliString(
+          payload,
+          'subtopicId',
+          'subtopic',
+          'subtopic-id',
+          'subtopic_id'
+        );
+        if (explicitSubtopic) {
+          subtopic = resolveSubtopicForCli(space, caller, payload);
+        } else {
+          const demandId = readCliString(payload, 'demandId', 'demand');
+          const branch = readCliString(payload, 'branch');
+          const worktree = readCliString(payload, 'worktreePath', 'worktree');
+          if (branch || worktree) {
+            subtopic = resolveSubtopicForCli(space, caller, payload);
+          } else if (demandId) {
+            const demand = getDemandOrThrow(space, demandId);
+            const active = collectDemandSubtopics(space, demandId).filter(
+              (entry) => entry.status !== 'merged' && entry.status !== 'archived'
+            );
+            if (active.length > 0 && !readCliString(payload, 'title', 'name')) {
+              subtopic = active[active.length - 1]!;
+            } else {
+              const ensured = await ensureSubtopicInternal(space, {
+                demandId: demand.demandId,
+                ...(readCliString(payload, 'title', 'name') !== undefined
+                  ? { title: readCliString(payload, 'title', 'name') }
+                  : {}),
+                ...(readCliString(payload, 'branch') !== undefined
+                  ? { branch: readCliString(payload, 'branch') }
+                  : {})
+              });
+              subtopic = getSubtopicOrThrow(space, String(ensured.subtopicId));
+            }
+          } else {
+            if (caller.metadata.subtopicId) {
+              subtopic = getSubtopicOrThrow(space, caller.metadata.subtopicId);
+            } else {
+              throw badRequest('subtopicId or demandId is required');
+            }
+          }
+        }
+        const demand = getDemandOrThrow(space, subtopic.demandId);
+        const prompt = readCliString(payload, 'prompt', 'instructions', 'message', 'task');
+        return await dispatchPeerToSubtopic(space, demand, subtopic, {
+          profileId,
+          ...(prompt !== undefined ? { prompt } : {}),
+          ...(readCliString(payload, 'runtimeId', 'runtime') !== undefined
+            ? { runtimeId: readCliString(payload, 'runtimeId', 'runtime') }
+            : {}),
+          ...(readCliString(payload, 'model') !== undefined
+            ? { model: readCliString(payload, 'model') }
+            : {})
+        });
+      }
+
+      case 'dispatch/status': {
+        const space = resolveSpaceForCli(caller, payload);
+        const explicitSubtopicId = readCliString(
+          payload,
+          'subtopicId',
+          'subtopic',
+          'subtopic-id',
+          'subtopic_id',
+          'branch',
+          'worktreePath'
+        );
+        if (explicitSubtopicId || caller.metadata.subtopicId) {
+          const subtopic = resolveSubtopicForCli(space, caller, payload);
+          const demand = getDemandOrThrow(space, subtopic.demandId);
+          const peers = Object.values(subtopic.sessions).map((peer) => ({ ...peer }));
+          const callerPeer = peers.find((peer) => peer.chatId === caller.chatId) ?? null;
+          return {
+            spaceId: space.spaceId,
+            demandId: demand.demandId,
+            subtopicId: subtopic.subtopicId,
+            branch: subtopic.branch,
+            worktreePath: subtopic.worktreePath,
+            worktreeRemoved: subtopic.worktreeRemoved,
+            status: callerPeer?.status ?? subtopic.status,
+            subtopicStatus: subtopic.status,
+            peer: callerPeer,
+            peers,
+            sessions: subtopic.sessions,
+            participants: Object.keys(subtopic.sessions),
+            subtopic: enrichSubtopic(subtopic),
+            demand: enrichDemand(space, demand.demandId, profiles)
+          };
+        }
+        const demandId = readCliString(payload, 'demandId', 'demand');
+        if (demandId) {
+          const demand = getDemandOrThrow(space, demandId);
+          const subtopics = collectDemandSubtopics(space, demandId).map(enrichSubtopic);
+          return {
+            spaceId: space.spaceId,
+            demandId,
+            status: demand.status,
+            subtopics,
+            demand: enrichDemand(space, demandId, profiles)
+          };
+        }
+        return {
+          spaceId: space.spaceId,
+          demands: listEnrichedDemands(space, profiles),
+          agentPool: publicAgentPool(space)
+        };
+      }
+
+      case 'dispatch/ask': {
+        const space = resolveSpaceForCli(caller, payload);
+        const subtopic = resolveSubtopicForCli(space, caller, payload);
+        const demand = getDemandOrThrow(space, subtopic.demandId);
+        const peer = resolvePeerForCli(space, subtopic, caller, payload, {
+          allowManagerTarget: true
+        });
+        const question = readCliString(payload, 'question', 'prompt', 'message');
+        if (!question) throw badRequest('question is required');
+        const options = readCliStringList(payload, 'options', 'choices') ?? [];
+        return recordPeerAsk(space, demand, subtopic, peer, { question, options });
+      }
+
+      case 'dispatch/report': {
+        const space = resolveSpaceForCli(caller, payload);
+        const subtopic = resolveSubtopicForCli(space, caller, payload);
+        const demand = getDemandOrThrow(space, subtopic.demandId);
+        const peer = resolvePeerForCli(space, subtopic, caller, payload, {
+          allowManagerTarget: true
+        });
+        const rawStatus =
+          readCliString(payload, 'status', 'outcome', 'result') ?? 'completed';
+        const summary =
+          readCliString(payload, 'summary', 'message', 'report', 'note') ?? '';
+        const question = readCliString(payload, 'question');
+        const options = readCliStringList(payload, 'options', 'choices');
+        return await recordPeerReport(space, demand, subtopic, peer, {
+          rawStatus,
+          summary,
+          ...(readCliString(payload, 'commit', 'commitSha') !== undefined
+            ? { commit: readCliString(payload, 'commit', 'commitSha') }
+            : {}),
+          ...(question !== undefined ? { question } : {}),
+          ...(options !== undefined ? { options } : {})
+        });
+      }
+
+      case 'studio/role-create':
+        return createRoleInternal(caller, payload);
+
+      default:
+        throw notFound(`Unknown CLI route: ${route}`, 'unknown_cli_route');
+    }
+  };
+
+  const appendShareToDemand = async (
+    input: DemandBriefShareAttachment
+  ): Promise<DemandBriefShareResult> => {
+    let space: StoredTaskSpace | null = null;
+    if (input.spaceId) {
+      space = getSpaceOrThrow(input.spaceId);
+    } else {
+      const matches = Object.values(spaces).filter(
+        (candidate) => candidate.demands[input.demandId] !== undefined
+      );
+      if (matches.length === 1) space = matches[0]!;
+      else if (matches.length > 1) {
+        throw badRequest(
+          'spaceId is required when demandId exists in multiple spaces',
+          'space_id_required'
+        );
+      }
+    }
+    if (!space) throw notFound(`Demand not found: ${input.demandId}`, 'demand_not_found');
+    const demand = getDemandOrThrow(space, input.demandId);
+    if (demand.status === 'archived') {
+      throw conflict('Archived demand is read-only', 'demand_archived');
+    }
+    const now = new Date().toISOString();
+    const header = `\n\n<!-- sidera_conversation_share id="${input.shareId}" -->\n`;
+    demand.briefMarkdown = `${demand.briefMarkdown.trim().length > 0 ? `${demand.briefMarkdown.trim()}\n\n` : ''}${header}${input.envelope}`;
+    demand.updatedAt = now;
+    space.updatedAt = now;
+    saveIndex();
+    return {
+      spaceId: space.spaceId,
+      demandId: demand.demandId,
+      title: demand.title,
+      briefMarkdown: demand.briefMarkdown
     };
   };
 
   return {
     name: 'task-space',
+    appendShareToDemand,
 
     register(app: FastifyInstance): void {
       app.get('/api/task-spaces', async () => {
         const list: Array<Record<string, unknown>> = [];
         for (const space of Object.values(spaces)) {
+          syncSpaceAutonomyFromManager(space);
+          ensureSpaceDetected(space, false);
           const cached = runs.get(space.spaceId);
           const state = cached ? cached.state : await hub.store.loadRunState(space.runId);
           const tasks = state ? Object.values(state.tasks) : [];
@@ -559,11 +3809,22 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
             openGates: gates.filter((gate) => gate.status === 'pending').length,
             completed: tasks.filter((task) => task.status === 'completed').length
           };
+          const demandCount = Object.keys(space.demands).length;
+          const awaitingDecisions = listEnrichedDemands(space, profiles).reduce(
+            (sum, demand) =>
+              sum + (Array.isArray(demand.decisions) ? (demand.decisions as unknown[]).length : 0),
+            0
+          );
           list.push({
-            ...space,
+            ...publicSpace(space),
             ...counts,
             counts,
-            running: cached?.isRunning() ?? false
+            running: cached?.isRunning() ?? false,
+            demandCount,
+            awaitingDecisions,
+            managerChatRunning: space.agentPool.managerChatId
+              ? runtimeStatus.isRunning(space.agentPool.managerChatId)
+              : false
           });
         }
         list.sort(
@@ -583,6 +3844,10 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
         if (body.objective !== undefined && typeof body.objective !== 'string') {
           throw badRequest('objective must be a string');
         }
+        const autonomyMode =
+          body.autonomyMode !== undefined
+            ? parseAutonomyModeStrict(body.autonomyMode)
+            : 'plan_then_merge_gate';
         const projectPath = path.resolve(body.projectPath.trim());
         let stat: fs.Stats;
         try {
@@ -609,10 +3874,14 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
         const initialSeats: SeatCreateInput[] = [];
         if (Array.isArray(initialSeatsRaw)) {
           initialSeatsRaw.forEach((entry, index) => {
-            initialSeats.push(parseSeatCreateInput(asRecord(entry, `initialSeats[${index}]`), `initialSeats[${index}]`));
+            initialSeats.push(
+              parseSeatCreateInput(
+                asRecord(entry, `initialSeats[${index}]`),
+                `initialSeats[${index}]`
+              )
+            );
           });
         }
-
         const objective =
           typeof body.objective === 'string' && body.objective.trim().length > 0
             ? body.objective.trim()
@@ -643,7 +3912,20 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
           runId: run.runId,
           archived: false,
           createdAt: now,
-          updatedAt: now
+          updatedAt: now,
+          autonomyMode,
+          conventions: createDefaultConventions(projectPath),
+          agentPool: {
+            managerProfileId: 'manager',
+            managerChatId: null,
+            mode: 'all',
+            allowedProfileIds: [...DEFAULT_ALLOWED_PROFILE_IDS],
+            updatedAt: now
+          },
+          demands: {},
+          subtopics: {},
+          proposals: {},
+          workerAsks: {}
         };
         allowedRoots.registerRoot(projectPath);
         spaces[spaceId] = space;
@@ -674,6 +3956,18 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
           if (typeof body.archived !== 'boolean') throw badRequest('archived must be a boolean');
           space.archived = body.archived;
         }
+        if (body.autonomyMode !== undefined) {
+          const mode = parseAutonomyModeStrict(body.autonomyMode);
+          space.autonomyMode = mode;
+          if (space.agentPool.managerChatId) {
+            chatMetadataStore.upsert(space.agentPool.managerChatId, { autonomyMode: mode });
+            publishChatEvent(space.agentPool.managerChatId, {
+              kind: 'chat_updated',
+              sessionId: space.agentPool.managerChatId,
+              timestamp: new Date().toISOString()
+            });
+          }
+        }
         if (body.start !== undefined && typeof body.start !== 'boolean') {
           throw badRequest('start must be a boolean');
         }
@@ -703,6 +3997,13 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
       app.delete('/api/task-spaces/:spaceId', async (request) => {
         const spaceId = requireParam(request.params, 'spaceId');
         const space = getSpaceOrThrow(spaceId);
+        for (const subtopic of Object.values(space.subtopics)) {
+          try {
+            await removeWorktree(space.projectPath, subtopic.worktreePath);
+          } catch {
+            // Best-effort worktree cleanup.
+          }
+        }
         closeSpaceStreams(spaceId);
         runs.delete(spaceId);
         await hub.deleteRun(space.runId);
@@ -710,6 +4011,428 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
         saveIndex();
         return { deleted: true, spaceId };
       });
+
+      app.patch('/api/task-spaces/:spaceId/conventions', async (request) => {
+        const spaceId = requireParam(request.params, 'spaceId');
+        const space = getSpaceOrThrow(spaceId);
+        const body = optionalRecord(request.body);
+        if (body.branchPolicy !== undefined) parseBranchPolicyStrict(body.branchPolicy);
+        try {
+          space.conventions = applyConventionsPatch(space.conventions, body);
+        } catch (err) {
+          throw badRequest(err instanceof Error ? err.message : String(err));
+        }
+        space.updatedAt = new Date().toISOString();
+        saveIndex();
+        const run = await ensureRun(space);
+        return buildSnapshot(space, run);
+      });
+
+      app.patch('/api/task-spaces/:spaceId/autonomy', async (request) => {
+        const spaceId = requireParam(request.params, 'spaceId');
+        const space = getSpaceOrThrow(spaceId);
+        const body = optionalRecord(request.body);
+        const mode = parseAutonomyModeStrict(body.autonomyMode);
+        space.autonomyMode = mode;
+        space.updatedAt = new Date().toISOString();
+        saveIndex();
+        if (space.agentPool.managerChatId) {
+          chatMetadataStore.upsert(space.agentPool.managerChatId, {
+            autonomyMode: mode,
+            updatedAt: new Date().toISOString()
+          });
+          publishChatEvent(space.agentPool.managerChatId, {
+            kind: 'chat_updated',
+            sessionId: space.agentPool.managerChatId,
+            timestamp: new Date().toISOString()
+          });
+        }
+        const run = await ensureRun(space);
+        const snapshot = await buildSnapshot(space, run);
+        return { ...snapshot, autonomyMode: mode };
+      });
+
+      app.patch('/api/task-spaces/:spaceId/agent-pool', async (request) => {
+        const spaceId = requireParam(request.params, 'spaceId');
+        const space = getSpaceOrThrow(spaceId);
+        const body = optionalRecord(request.body);
+        const now = new Date().toISOString();
+        if (body.managerProfileId !== undefined) {
+          if (typeof body.managerProfileId !== 'string' || body.managerProfileId.trim().length === 0) {
+            throw badRequest('managerProfileId must be a non-empty string');
+          }
+          const id = body.managerProfileId.trim();
+          if (!profiles.getProfile(id)) {
+            throw notFound(`Profile not found: ${id}`, 'profile_not_found');
+          }
+          space.agentPool.managerProfileId = id;
+          roleMetadataStore.setStudioAuthority(id, true);
+        }
+        if (body.managerChatId !== undefined) {
+          if (body.managerChatId !== null && typeof body.managerChatId !== 'string') {
+            throw badRequest('managerChatId must be a string or null');
+          }
+          space.agentPool.managerChatId =
+            typeof body.managerChatId === 'string' && body.managerChatId.trim().length > 0
+              ? body.managerChatId.trim()
+              : null;
+        }
+        if (body.mode !== undefined) {
+          if (body.mode !== 'all' && body.mode !== 'selected') {
+            throw badRequest('mode must be all or selected');
+          }
+          space.agentPool.mode = body.mode;
+        }
+        if (body.allowedProfileIds !== undefined) {
+          if (
+            !Array.isArray(body.allowedProfileIds) ||
+            body.allowedProfileIds.some((entry) => typeof entry !== 'string')
+          ) {
+            throw badRequest('allowedProfileIds must be an array of profile ids');
+          }
+          const ids = [...new Set((body.allowedProfileIds as string[]).map((entry) => entry.trim()).filter(Boolean))];
+          for (const id of ids) {
+            if (!profiles.getProfile(id)) {
+              throw notFound(`Profile not found: ${id}`, 'profile_not_found');
+            }
+          }
+          space.agentPool.allowedProfileIds = ids;
+        }
+        space.agentPool.updatedAt = now;
+        space.updatedAt = now;
+        saveIndex();
+        const run = await ensureRun(space);
+        const snapshot = await buildSnapshot(space, run);
+        return { ...snapshot, agentPool: publicAgentPool(space) };
+      });
+
+      app.post('/api/task-spaces/:spaceId/open-manager', async (request) => {
+        const spaceId = requireParam(request.params, 'spaceId');
+        const space = getSpaceOrThrow(spaceId);
+        const manager = await ensureManagerChat(space);
+        const metadata = chatMetadataStore.get(manager.chatId);
+        return {
+          opened: true,
+          created: manager.created,
+          spaceId: space.spaceId,
+          chatId: manager.chatId,
+          managerChatId: manager.chatId,
+          sessionId: manager.chatId,
+          chat: manager.summary,
+          state: manager.session.state,
+          chatMetadata: metadata,
+          agentPool: publicAgentPool(space)
+        };
+      });
+
+      app.post('/api/task-spaces/:spaceId/proposed-roles/:proposalId/resolve', async (request) => {
+        const spaceId = requireParam(request.params, 'spaceId');
+        const proposalId = requireParam(request.params, 'proposalId');
+        const space = getSpaceOrThrow(spaceId);
+        const proposal = space.proposals[proposalId];
+        if (!proposal) throw notFound(`Role proposal not found: ${proposalId}`, 'proposal_not_found');
+        const body = optionalRecord(request.body);
+        const decisionRaw =
+          typeof body.decision === 'string'
+            ? body.decision.trim().toLowerCase()
+            : typeof body.status === 'string'
+              ? body.status.trim().toLowerCase()
+              : typeof body.action === 'string'
+                ? body.action.trim().toLowerCase()
+                : typeof body.approved === 'boolean'
+                  ? body.approved
+                    ? 'approved'
+                    : 'rejected'
+                  : '';
+        if (proposal.status !== 'pending') {
+          return {
+            proposal: { ...proposal },
+            proposalId,
+            status: proposal.status,
+            approved: proposal.status === 'approved',
+            spaceId: space.spaceId
+          };
+        }
+        if (decisionRaw === 'approved' || decisionRaw === 'approve') {
+          const profile = approveProposal(space, proposal);
+          space.updatedAt = new Date().toISOString();
+          saveIndex();
+          return {
+            proposal: { ...proposal },
+            proposalId,
+            status: proposal.status,
+            approved: true,
+            role: profile,
+            profile,
+            agentPool: publicAgentPool(space),
+            spaceId: space.spaceId
+          };
+        }
+        if (decisionRaw === 'rejected' || decisionRaw === 'reject') {
+          rejectProposal(space, proposal);
+          saveIndex();
+          return {
+            proposal: { ...proposal },
+            proposalId,
+            status: proposal.status,
+            approved: false,
+            agentPool: publicAgentPool(space),
+            spaceId: space.spaceId
+          };
+        }
+        throw badRequest('decision must be approved or rejected');
+      });
+
+      app.post('/api/task-spaces/:spaceId/demands', async (request) => {
+        const spaceId = requireParam(request.params, 'spaceId');
+        const space = getSpaceOrThrow(spaceId);
+        const body = asRecord(request.body);
+        if (typeof body.title !== 'string' || body.title.trim().length === 0) {
+          throw badRequest('title must be a non-empty string');
+        }
+        if (body.goal !== undefined && typeof body.goal !== 'string') {
+          throw badRequest('goal must be a string');
+        }
+        if (body.briefMarkdown !== undefined && typeof body.briefMarkdown !== 'string') {
+          throw badRequest('briefMarkdown must be a string');
+        }
+        if (body.brief !== undefined && typeof body.brief !== 'string') {
+          throw badRequest('brief must be a string');
+        }
+        const destination =
+          body.destination !== undefined ? parseDestinationStrict(body.destination) : 'manager';
+        const parentCandidate =
+          body.parentDemandId ?? body.demandId ?? body.targetDemandId;
+        if (parentCandidate !== undefined && typeof parentCandidate !== 'string') {
+          throw badRequest('parentDemandId must be a string');
+        }
+        return createDemandInternal(space, {
+          title: body.title,
+          ...(typeof body.goal === 'string' ? { goal: body.goal } : {}),
+          ...(typeof body.briefMarkdown === 'string'
+            ? { briefMarkdown: body.briefMarkdown }
+            : typeof body.brief === 'string'
+              ? { briefMarkdown: body.brief }
+              : {}),
+          destination,
+          ...(typeof parentCandidate === 'string' ? { parentDemandId: parentCandidate } : {})
+        });
+      });
+
+      app.patch('/api/task-spaces/:spaceId/demands/:demandId', async (request) => {
+        const spaceId = requireParam(request.params, 'spaceId');
+        const demandId = requireParam(request.params, 'demandId');
+        const space = getSpaceOrThrow(spaceId);
+        const body = optionalRecord(request.body);
+        return patchDemandInternal(space, demandId, body, { allowPromote: true });
+      });
+
+      app.post('/api/task-spaces/:spaceId/demands/:demandId/resolve-gate', async (request) => {
+        const spaceId = requireParam(request.params, 'spaceId');
+        const demandId = requireParam(request.params, 'demandId');
+        const space = getSpaceOrThrow(spaceId);
+        const body = optionalRecord(request.body);
+        return resolveGateInternal(space, demandId, body);
+      });
+
+      app.post('/api/task-spaces/:spaceId/subtopics', async (request) => {
+        const spaceId = requireParam(request.params, 'spaceId');
+        const space = getSpaceOrThrow(spaceId);
+        const body = asRecord(request.body);
+        const demandIdRaw = body.demandId ?? body.demand;
+        if (typeof demandIdRaw !== 'string' || demandIdRaw.trim().length === 0) {
+          throw badRequest('demandId must be a non-empty string');
+        }
+        if (body.title !== undefined && typeof body.title !== 'string') {
+          throw badRequest('title must be a string');
+        }
+        if (body.slug !== undefined && typeof body.slug !== 'string') {
+          throw badRequest('slug must be a string');
+        }
+        if (body.branch !== undefined && typeof body.branch !== 'string') {
+          throw badRequest('branch must be a string');
+        }
+        const description =
+          typeof body.description === 'string'
+            ? body.description
+            : typeof body.spec === 'string'
+              ? body.spec
+              : typeof body.instructions === 'string'
+                ? body.instructions
+                : undefined;
+        return await ensureSubtopicInternal(space, {
+          demandId: demandIdRaw.trim(),
+          ...(typeof body.title === 'string' ? { title: body.title } : {}),
+          ...(typeof body.slug === 'string' ? { slug: body.slug } : {}),
+          ...(typeof body.branch === 'string' ? { branch: body.branch } : {}),
+          ...(description !== undefined ? { description } : {})
+        });
+      });
+
+      app.post('/api/task-spaces/:spaceId/subtopics/:subtopicId/dispatch', async (request, reply) => {
+        const spaceId = requireParam(request.params, 'spaceId');
+        const subtopicId = requireParam(request.params, 'subtopicId');
+        const space = getSpaceOrThrow(spaceId);
+        const subtopic = getSubtopicOrThrow(space, subtopicId);
+        const body = asRecord(request.body);
+        const profileRaw = body.profileId ?? body.profile ?? body.role;
+        if (typeof profileRaw !== 'string' || profileRaw.trim().length === 0) {
+          throw badRequest('profileId must be a non-empty string');
+        }
+        if (body.prompt !== undefined && typeof body.prompt !== 'string') {
+          throw badRequest('prompt must be a string');
+        }
+        if (body.instructions !== undefined && typeof body.instructions !== 'string') {
+          throw badRequest('instructions must be a string');
+        }
+        if (body.runtimeId !== undefined && typeof body.runtimeId !== 'string') {
+          throw badRequest('runtimeId must be a string');
+        }
+        if (body.model !== undefined && typeof body.model !== 'string') {
+          throw badRequest('model must be a string');
+        }
+        const demand = getDemandOrThrow(space, subtopic.demandId);
+        const prompt =
+          typeof body.prompt === 'string'
+            ? body.prompt
+            : typeof body.instructions === 'string'
+              ? body.instructions
+              : undefined;
+        const result = await dispatchPeerToSubtopic(space, demand, subtopic, {
+          profileId: profileRaw.trim(),
+          ...(prompt !== undefined ? { prompt } : {}),
+          ...(typeof body.runtimeId === 'string' ? { runtimeId: body.runtimeId } : {}),
+          ...(typeof body.model === 'string' ? { model: body.model } : {})
+        });
+        return reply.code(202).send(result);
+      });
+
+      app.get('/api/task-spaces/:spaceId/subtopics/:subtopicId/diff', async (request) => {
+        const spaceId = requireParam(request.params, 'spaceId');
+        const subtopicId = requireParam(request.params, 'subtopicId');
+        const space = getSpaceOrThrow(spaceId);
+        const subtopic = getSubtopicOrThrow(space, subtopicId);
+        const diff = await computeSubtopicDiff({
+          projectPath: space.projectPath,
+          baseBranch: subtopic.baseBranch || space.conventions.baseBranch,
+          baseCommit: subtopic.baseCommit,
+          branch: subtopic.branch,
+          worktreePath: subtopic.worktreePath,
+          subtopicId: subtopic.subtopicId,
+          maxBytes: MAX_PATCH_BYTES
+        });
+        return {
+          ...diff,
+          subtopicId,
+          demandId: subtopic.demandId
+        };
+      });
+
+      app.post('/api/task-spaces/:spaceId/subtopics/:subtopicId/recall', async (request) => {
+        const spaceId = requireParam(request.params, 'spaceId');
+        const subtopicId = requireParam(request.params, 'subtopicId');
+        const space = getSpaceOrThrow(spaceId);
+        const subtopic = getSubtopicOrThrow(space, subtopicId);
+        const body = asRecord(request.body);
+        if (typeof body.profileId !== 'string' || body.profileId.trim().length === 0) {
+          throw badRequest('profileId must be a non-empty string');
+        }
+        if (body.prompt !== undefined && typeof body.prompt !== 'string') {
+          throw badRequest('prompt must be a string');
+        }
+        return await recallSubtopicInternal(space, subtopic, {
+          profileId: body.profileId.trim(),
+          ...(typeof body.prompt === 'string' ? { prompt: body.prompt } : {})
+        });
+      });
+
+      app.post('/api/task-spaces/presence', async (request) => {
+        const body = asRecord(request.body);
+        if (typeof body.chatId !== 'string' || body.chatId.trim().length === 0) {
+          throw badRequest('chatId must be a non-empty string');
+        }
+        if (typeof body.active !== 'boolean') {
+          throw badRequest('active must be a boolean');
+        }
+        if (
+          body.reason !== undefined &&
+          body.reason !== null &&
+          typeof body.reason !== 'string'
+        ) {
+          throw badRequest('reason must be a string');
+        }
+        const chatId = body.chatId.trim();
+        const flushResult = await coalescer.setPresence(
+          chatId,
+          body.active,
+          typeof body.reason === 'string' ? body.reason : null
+        );
+        return {
+          ok: true,
+          chatId,
+          active: body.active,
+          presence: coalescer.getPresence(chatId),
+          inboxCount: coalescer.getInboxCount(chatId),
+          ...(flushResult !== null
+            ? {
+                flushed: flushResult.delivered,
+                delivered: flushResult.delivered,
+                held: flushResult.held,
+                count: flushResult.count,
+                result: flushResult
+              }
+            : {})
+        };
+      });
+
+      app.get('/api/task-spaces/inbox', async (request) => {
+        const query = optionalRecord(request.query, 'Query parameters');
+        if (typeof query.chatId !== 'string' || query.chatId.trim().length === 0) {
+          throw badRequest('chatId query parameter is required');
+        }
+        const chatId = query.chatId.trim();
+        const inbox = coalescer.getInbox(chatId);
+        const presence = coalescer.getPresence(chatId);
+        return {
+          chatId,
+          inbox,
+          items: inbox,
+          receipts: inbox,
+          count: inbox.length,
+          pendingCount: inbox.length,
+          pendingCoalesceCount: coalescer.getPendingCount(chatId),
+          held: coalescer.isHeld(chatId),
+          presence,
+          presenceActive: presence.active,
+          managerRunning: runtimeStatus.isRunning(chatId)
+        };
+      });
+
+      app.post('/api/task-spaces/inbox/flush', async (request) => {
+        const body = asRecord(request.body);
+        if (typeof body.chatId !== 'string' || body.chatId.trim().length === 0) {
+          throw badRequest('chatId must be a non-empty string');
+        }
+        const chatId = body.chatId.trim();
+        const result = await coalescer.flush(chatId, 'manual', true);
+        const inbox = coalescer.getInbox(chatId);
+        return {
+          chatId,
+          flushed: result.delivered,
+          delivered: result.delivered,
+          held: result.held,
+          count: result.count,
+          message: result.message ?? null,
+          inbox,
+          inboxCount: inbox.length,
+          presence: coalescer.getPresence(chatId),
+          result
+        };
+      });
+
+      registerTaskSpaceCliRoutes(app, { handleCli });
+
+      // ---- Legacy L4 v1 task-space routes (kept 100% compatible) ----
 
       app.post('/api/task-spaces/:spaceId/seats', async (request) => {
         const spaceId = requireParam(request.params, 'spaceId');
@@ -770,7 +4493,11 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
           patch.maxConcurrent = body.maxConcurrent;
         }
         if (body.permissions !== undefined) {
-          if (typeof body.permissions !== 'object' || body.permissions === null || Array.isArray(body.permissions)) {
+          if (
+            typeof body.permissions !== 'object' ||
+            body.permissions === null ||
+            Array.isArray(body.permissions)
+          ) {
             throw badRequest('permissions must be an object');
           }
           const requested = body.permissions as PermissionPolicy;
@@ -784,7 +4511,11 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
           patch.permissions = narrowed;
         }
         if (body.authority !== undefined) {
-          if (typeof body.authority !== 'object' || body.authority === null || Array.isArray(body.authority)) {
+          if (
+            typeof body.authority !== 'object' ||
+            body.authority === null ||
+            Array.isArray(body.authority)
+          ) {
             throw badRequest('authority must be an object');
           }
           patch.authority = body.authority;
@@ -793,7 +4524,7 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
           throw badRequest('onHold must be a boolean');
         }
         if (Object.keys(patch).length > 0) {
-          await run.seats.updateSeat(seatId, patch as UpdateSeatPatch);
+          await run.seats.updateSeat(seatId, patch as never);
         }
         if (typeof body.onHold === 'boolean') {
           await run.seats.setHold(seatId, body.onHold);
@@ -890,7 +4621,7 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
               throw badRequest('expectedRevision must be a number');
             }
           }
-          task = await run.tasks.updateTask(taskId, patch as UpdateTaskPatch, {
+          task = await run.tasks.updateTask(taskId, patch as never, {
             ...(typeof body.expectedRevision === 'number'
               ? { expectedRevision: body.expectedRevision }
               : {})
@@ -955,9 +4686,6 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
           typeof body.instructions === 'string' && body.instructions.trim().length > 0
             ? body.instructions.trim()
             : `Review task "${task.title}" (${taskId}) in its isolated worktree and submit your verdict via orch_task_review.`;
-
-        // Pause the reviewer seat briefly so the request mail and task_review wake
-        // are both persisted before the reactive scheduler can start a turn.
         const wasOnHold = reviewerSeat.onHold;
         if (!wasOnHold) {
           await run.seats.setHold(reviewerSeatId, true);
@@ -1172,6 +4900,12 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
     dispose(): void {
       if (disposed) return;
       disposed = true;
+      try {
+        unsubscribeRuntimeStatus();
+      } catch {
+        // Best-effort unsubscribe.
+      }
+      coalescer.dispose();
       for (const spaceId of [...spaceStreams.keys()]) {
         closeSpaceStreams(spaceId);
       }

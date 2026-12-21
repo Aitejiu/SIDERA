@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -18,7 +19,21 @@ import {
 import { createRuntime, type RuntimeEngine } from '@sidera/runtime';
 import { createAllowedWorkspaceRoots, type AllowedWorkspaceRootsPort } from './shared/allowed-roots.js';
 import { createAskUserBroker, type AskUserBroker } from './shared/ask-user-broker.js';
+import { createChatMetadataStore, type ChatMetadataStore } from './shared/chat-metadata-store.js';
+import {
+  createChatRuntimeStatusRegistry,
+  type ChatRuntimeStatusRegistry
+} from './shared/chat-runtime-status.js';
+import { installCliShim, writeDaemonInfo } from './shared/cli-daemon.js';
+import { HttpError } from './shared/http-errors.js';
 import { createOarVersionChecker, type OarVersionCheckerPort } from './shared/oar-version-checker.js';
+import { createRoleMetadataStore, type RoleMetadataStore } from './shared/role-metadata-store.js';
+import type { ShareCliPort } from './shared/share-ports.js';
+import type {
+  LocalAppLauncherPort,
+  LocalAppsProviderPort,
+  SystemPathPickerPort
+} from './shared/system-ports.js';
 import {
   createChatsModule,
   type ChatsModule
@@ -33,6 +48,7 @@ import {
 } from './modules/remote-access/index.js';
 import { createRolesModule, type RolesModule } from './modules/roles/index.js';
 import { createRuntimesModule, type RuntimesModule } from './modules/runtimes/index.js';
+import { createSharesModule, type SharesModule } from './modules/shares/index.js';
 import { createSkillsModule, type SkillsModule } from './modules/skills/index.js';
 import {
   createTaskSpaceModule,
@@ -53,6 +69,12 @@ export interface SideraServerOptions {
   readonly oarVersionChecker?: OarVersionCheckerPort;
   readonly networkInterfacesProvider?: () => NodeJS.Dict<os.NetworkInterfaceInfo[]>;
   readonly hostEnv?: NodeJS.ProcessEnv;
+  readonly wakeupQuietWindowMs?: number;
+  readonly presenceTtlMs?: number;
+  readonly systemPathPicker?: SystemPathPickerPort;
+  readonly localAppLauncher?: LocalAppLauncherPort;
+  readonly localAppsProvider?: LocalAppsProviderPort;
+  readonly cliToken?: string;
 }
 
 export interface SideraCompositionModules {
@@ -63,6 +85,7 @@ export interface SideraCompositionModules {
   readonly connections: ConnectionsModule;
   readonly chats: ChatsModule;
   readonly taskSpace: TaskSpaceModule;
+  readonly shares: SharesModule;
   readonly workspaceDrawer: WorkspaceDrawerModule;
 }
 
@@ -76,6 +99,10 @@ export interface SideraComposition {
   readonly hub: OrchestrationHub;
   readonly allowedRoots: AllowedWorkspaceRootsPort;
   readonly askUserBroker: AskUserBroker;
+  readonly chatMetadataStore: ChatMetadataStore;
+  readonly roleMetadataStore: RoleMetadataStore;
+  readonly runtimeStatus: ChatRuntimeStatusRegistry;
+  readonly cliToken: string;
   readonly modules: SideraCompositionModules;
   dispose(): Promise<void>;
 }
@@ -118,9 +145,16 @@ export async function createSideraComposition(
   const dirs = ensureDataDirs(dataDir);
   const defaultWorkspaceCwd = path.resolve(options.defaultWorkspaceCwd ?? process.cwd());
 
+  const cliToken =
+    typeof options.cliToken === 'string' && options.cliToken.trim().length > 0
+      ? options.cliToken.trim()
+      : randomBytes(24).toString('hex');
+
   const runtimeHostEnv: NodeJS.ProcessEnv = {
     ...process.env,
-    ...(options.hostEnv ?? {})
+    ...(options.hostEnv ?? {}),
+    SIDERA_DATA_DIR: dataDir,
+    SIDERA_API_URL: options.hostEnv?.SIDERA_API_URL ?? 'http://127.0.0.1:4520'
   };
   const runtimeEngine = options.runtimeEngine ?? createRuntime({ hostEnv: runtimeHostEnv });
   const runtimePort = options.runtimePort ?? createSideraRuntimeAdapter(runtimeEngine);
@@ -152,6 +186,9 @@ export async function createSideraComposition(
 
   const oarVersionChecker =
     options.oarVersionChecker ?? createOarVersionChecker({ cwd: process.cwd() });
+  const chatMetadataStore = createChatMetadataStore(dataDir);
+  const roleMetadataStore = createRoleMetadataStore(dataDir);
+  const runtimeStatus = createChatRuntimeStatusRegistry();
 
   const resolveRuntimeCapabilities = async (runtimeId: string) => {
     if (!runtimePort.getDescriptor(runtimeId)) return { exists: false };
@@ -165,47 +202,109 @@ export async function createSideraComposition(
     }
   };
 
+  let sharesModuleRef: SharesModule | null = null;
+  const sharePort: ShareCliPort = {
+    async previewShare(input) {
+      if (!sharesModuleRef) {
+        throw new HttpError(503, 'share_unavailable', 'Shares module is not initialized');
+      }
+      return sharesModuleRef.previewShare(input);
+    },
+    async createShare(input) {
+      if (!sharesModuleRef) {
+        throw new HttpError(503, 'share_unavailable', 'Shares module is not initialized');
+      }
+      return sharesModuleRef.createShare(input);
+    }
+  };
+
+  const remoteAccessModule = createRemoteAccessModule({
+    dataDir,
+    ...(options.networkInterfacesProvider !== undefined
+      ? { networkInterfacesProvider: options.networkInterfacesProvider }
+      : {})
+  });
+  const runtimesModule = createRuntimesModule({
+    runtimeEngine,
+    dataDir,
+    runtimeHostEnv,
+    oarVersionChecker
+  });
+  const rolesModule = createRolesModule({
+    profiles: workspace.profiles,
+    resolveRuntimeCapabilities
+  });
+  const skillsModule = createSkillsModule({
+    skills: workspace.skills
+  });
+  const connectionsModule = createConnectionsModule({
+    mcps: workspace.mcps,
+    secretStore: workspace.secretStore
+  });
+  const chatsModule = createChatsModule({
+    workspace,
+    dataDir,
+    defaultWorkspaceCwd,
+    allowedRoots,
+    askUserBroker,
+    chatMetadataStore,
+    runtimeStatus
+  });
+  const taskSpaceModule = createTaskSpaceModule({
+    hub,
+    profiles: workspace.profiles,
+    dataDir,
+    worktreesRoot: dirs.worktrees,
+    allowedRoots,
+    workspace,
+    chatMetadataStore,
+    roleMetadataStore,
+    chatPort: chatsModule.coordination,
+    runtimeStatus,
+    ...(options.wakeupQuietWindowMs !== undefined
+      ? { wakeupQuietWindowMs: options.wakeupQuietWindowMs }
+      : {}),
+    ...(options.presenceTtlMs !== undefined ? { presenceTtlMs: options.presenceTtlMs } : {}),
+    sharePort
+  });
+  const sharesModule = createSharesModule({
+    dataDir,
+    chatMetadataStore,
+    chatPort: chatsModule.coordination,
+    demandBriefPort: {
+      appendShareToDemand: (input) => taskSpaceModule.appendShareToDemand(input)
+    }
+  });
+  sharesModuleRef = sharesModule;
+  const workspaceDrawerModule = createWorkspaceDrawerModule({
+    allowedRoots,
+    ...(options.systemPathPicker !== undefined
+      ? { systemPathPicker: options.systemPathPicker }
+      : {}),
+    ...(options.localAppLauncher !== undefined
+      ? { localAppLauncher: options.localAppLauncher }
+      : {}),
+    ...(options.localAppsProvider !== undefined
+      ? { localAppsProvider: options.localAppsProvider }
+      : {})
+  });
+
+  installCliShim(dataDir);
+  writeDaemonInfo(dataDir, {
+    baseUrl: runtimeHostEnv.SIDERA_API_URL ?? 'http://127.0.0.1:4520',
+    cliToken
+  });
+
   const modules: SideraCompositionModules = {
-    remoteAccess: createRemoteAccessModule({
-      dataDir,
-      ...(options.networkInterfacesProvider !== undefined
-        ? { networkInterfacesProvider: options.networkInterfacesProvider }
-        : {})
-    }),
-    runtimes: createRuntimesModule({
-      runtimeEngine,
-      dataDir,
-      runtimeHostEnv,
-      oarVersionChecker
-    }),
-    roles: createRolesModule({
-      profiles: workspace.profiles,
-      resolveRuntimeCapabilities
-    }),
-    skills: createSkillsModule({
-      skills: workspace.skills
-    }),
-    connections: createConnectionsModule({
-      mcps: workspace.mcps,
-      secretStore: workspace.secretStore
-    }),
-    chats: createChatsModule({
-      workspace,
-      dataDir,
-      defaultWorkspaceCwd,
-      allowedRoots,
-      askUserBroker
-    }),
-    taskSpace: createTaskSpaceModule({
-      hub,
-      profiles: workspace.profiles,
-      dataDir,
-      worktreesRoot: dirs.worktrees,
-      allowedRoots
-    }),
-    workspaceDrawer: createWorkspaceDrawerModule({
-      allowedRoots
-    })
+    remoteAccess: remoteAccessModule,
+    runtimes: runtimesModule,
+    roles: rolesModule,
+    skills: skillsModule,
+    connections: connectionsModule,
+    chats: chatsModule,
+    taskSpace: taskSpaceModule,
+    shares: sharesModule,
+    workspaceDrawer: workspaceDrawerModule
   };
 
   let disposePromise: Promise<void> | null = null;
@@ -220,18 +319,27 @@ export async function createSideraComposition(
     hub,
     allowedRoots,
     askUserBroker,
+    chatMetadataStore,
+    roleMetadataStore,
+    runtimeStatus,
+    cliToken,
     modules,
 
     dispose(): Promise<void> {
       if (disposePromise !== null) return disposePromise;
       disposePromise = (async () => {
         try {
+          modules.taskSpace.dispose();
+        } catch {
+          // Best-effort module dispose.
+        }
+        try {
           modules.chats.dispose();
         } catch {
           // Best-effort module dispose.
         }
         try {
-          modules.taskSpace.dispose();
+          modules.shares.dispose();
         } catch {
           // Best-effort module dispose.
         }

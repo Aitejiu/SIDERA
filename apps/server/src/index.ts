@@ -5,6 +5,7 @@ import {
   type SideraComposition,
   type SideraServerOptions
 } from './composition.js';
+import { writeDaemonInfo } from './shared/cli-daemon.js';
 
 export type { SideraComposition, SideraServerOptions } from './composition.js';
 
@@ -56,10 +57,17 @@ export async function createSideraServer(
       const actualPort =
         typeof address === 'object' && address !== null ? address.port : port;
       const urlHost = host.includes(':') && !host.startsWith('[') ? `[${host}]` : host;
+      const url = `http://${urlHost}:${actualPort}`;
+      composition.runtimeHostEnv.SIDERA_API_URL = url;
+      composition.runtimeHostEnv.SIDERA_DATA_DIR = composition.dataDir;
+      writeDaemonInfo(composition.dataDir, {
+        baseUrl: url,
+        cliToken: composition.cliToken
+      });
       return {
         host,
         port: actualPort,
-        url: `http://${urlHost}:${actualPort}`
+        url
       };
     },
 

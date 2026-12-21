@@ -1,0 +1,51 @@
+import type { ChatMetadata, ChatMetadataStore } from './chat-metadata-store.js';
+
+export interface ChatTranscriptTurn {
+  readonly turnNumber: number;
+  readonly turnId?: string;
+  readonly runtimeId?: string;
+  readonly model?: string | null;
+  readonly userText: string;
+  readonly assistantText: string;
+  readonly toolSummaries?: readonly unknown[];
+  readonly timestamp?: string;
+}
+
+export interface ChatTranscriptSnapshot {
+  readonly chatId: string;
+  readonly sessionId: string;
+  readonly title: string;
+  readonly cwd: string | null;
+  readonly unbound: boolean;
+  readonly runtimeId?: string;
+  readonly profileId?: string;
+  readonly metadata: ChatMetadata | null;
+  readonly turns: readonly ChatTranscriptTurn[];
+}
+
+export interface ChatSendResult {
+  readonly mode: 'started' | 'queued' | 'steered';
+  readonly sessionId: string;
+  readonly inputId?: string;
+  readonly queued?: unknown;
+  readonly outcome?: unknown;
+}
+
+/**
+ * Narrow cross-module bridge implemented by the chats module in the composition
+ * root. Task-space, shares and CLI consumers depend only on this port.
+ */
+export interface ChatCoordinationPort {
+  readonly metadataStore: ChatMetadataStore;
+  publishEvent(sessionId: string, payload: Record<string, unknown>): void;
+  readTranscript(chatId: string): Promise<ChatTranscriptSnapshot | null>;
+  sendMessage(
+    chatId: string,
+    text: string,
+    options?: {
+      readonly deliveryMode?: 'send' | 'queue' | 'steer';
+      readonly attachments?: readonly unknown[];
+    }
+  ): Promise<ChatSendResult>;
+  getSummary(chatId: string): Promise<Record<string, unknown> | null>;
+}

@@ -668,6 +668,11 @@ export interface TaskSpaceRecord {
   readonly archived: boolean;
   readonly createdAt: string;
   readonly updatedAt: string;
+  readonly autonomyMode?: AutonomyMode;
+  readonly conventions?: ProjectConventions;
+  readonly agentPool?: AgentPoolInfo;
+  readonly demandCount?: number;
+  readonly subtopicCount?: number;
 }
 
 export interface TaskSpaceSummary extends TaskSpaceRecord {
@@ -684,6 +689,211 @@ export interface TaskSpaceSummary extends TaskSpaceRecord {
     readonly completed: number;
   };
   readonly running?: boolean;
+  readonly demandCount?: number;
+  readonly awaitingDecisions?: number;
+  readonly managerChatRunning?: boolean;
+}
+
+export type AutonomyMode =
+  | 'plan_then_merge_gate'
+  | 'auto_until_merge_gate'
+  | 'full_local_auto';
+
+export type BranchPolicy = 'isolated_no_merge' | 'verify_then_merge' | 'direct_branch';
+
+export type DemandStatus =
+  | 'memo'
+  | 'awaiting_plan'
+  | 'in_progress'
+  | 'awaiting_merge'
+  | 'done'
+  | 'archived';
+
+export type DemandDestination = 'manager' | 'memo' | 'subtask';
+
+export interface ProjectConventions {
+  readonly branchPolicy: BranchPolicy;
+  readonly baseBranch: string;
+  readonly branchPrefix: string;
+  readonly protectedPaths: readonly string[];
+  readonly verificationCommands: readonly string[];
+  readonly reviewPolicy: string;
+  readonly documents?: readonly string[];
+  readonly detectedDocuments?: readonly string[];
+  readonly updatedAt?: string;
+}
+
+export interface RoleProposal {
+  readonly proposalId: string;
+  readonly demandId: string | null;
+  readonly profileId: string;
+  readonly name: string;
+  readonly description: string;
+  readonly avatar?: string;
+  readonly permissions?: RolePermissions | PermissionPolicy;
+  readonly appendSystemPrompt?: string;
+  readonly systemPrompt?: string;
+  readonly preferredRuntimeId?: string;
+  readonly skillSlugs?: readonly string[];
+  readonly mcpServerNames?: readonly string[];
+  readonly status: 'pending' | 'approved' | 'rejected';
+  readonly createdAt: string;
+  readonly resolvedAt?: string;
+  readonly resolvedBy?: string;
+}
+
+export interface EphemeralRoleTag {
+  readonly demandId: string;
+  readonly demandTitle: string;
+  readonly spaceId: string;
+  readonly archived: boolean;
+  readonly createdAt: string;
+  readonly archivedAt?: string;
+}
+
+export interface AgentPoolProfile extends AgentProfile {
+  readonly studioAuthority?: boolean;
+  readonly ephemeral?: EphemeralRoleTag | null;
+}
+
+export interface AgentPoolInfo {
+  readonly managerProfileId: string;
+  readonly managerChatId: string | null;
+  readonly mode: 'all' | 'selected';
+  readonly allowedProfileIds: readonly string[];
+  readonly updatedAt?: string;
+  readonly managerChatRunning?: boolean;
+  readonly managerChatUnread?: string | null;
+  readonly proposedRoles?: readonly RoleProposal[];
+  readonly allProposals?: readonly RoleProposal[];
+  readonly availableProfiles?: readonly AgentPoolProfile[];
+}
+
+export interface PeerDiffStats {
+  readonly files: number;
+  readonly additions: number;
+  readonly deletions: number;
+}
+
+export interface PeerSessionInfo {
+  readonly profileId: string;
+  readonly chatId: string;
+  readonly runtimeId: string;
+  readonly roleKind: string;
+  readonly readOnly: boolean;
+  readonly status: string;
+  readonly reportedStatus?: string;
+  readonly summary?: string;
+  readonly question?: string;
+  readonly options?: readonly string[];
+  readonly askId?: string;
+  readonly lastPrompt?: string;
+  readonly lastDispatchedAt?: string;
+  readonly lastCompletedAt?: string;
+  readonly dispatchSeq?: number;
+  readonly commit?: string | null;
+  readonly diff?: PeerDiffStats | null;
+  readonly createdAt?: string;
+  readonly updatedAt?: string;
+}
+
+export interface TaskSpaceSubtopic {
+  readonly subtopicId: string;
+  readonly demandId: string;
+  readonly title: string;
+  readonly slug: string;
+  readonly branch: string;
+  readonly baseBranch: string;
+  readonly baseCommit?: string | null;
+  readonly worktreePath: string;
+  readonly status: string;
+  readonly worktreeRemoved: boolean;
+  readonly description?: string | null;
+  readonly sessions?: Readonly<Record<string, PeerSessionInfo>>;
+  readonly peers?: readonly PeerSessionInfo[];
+  readonly participants?: readonly string[];
+  readonly createdAt: string;
+  readonly updatedAt: string;
+  readonly mergedAt?: string | null;
+  readonly mergeCommit?: string | null;
+  readonly archivedAt?: string | null;
+}
+
+export interface DemandDecisionItem {
+  readonly kind: 'awaiting_plan' | 'awaiting_merge' | 'worker_ask';
+  readonly demandId: string;
+  readonly title: string;
+  readonly summary?: string;
+  readonly planMarkdown?: string | null;
+  readonly proposedRoles?: readonly RoleProposal[];
+  readonly subtopicId?: string | null;
+  readonly branch?: string | null;
+  readonly baseBranch?: string | null;
+  readonly worktreePath?: string | null;
+  readonly askId?: string;
+  readonly chatId?: string;
+  readonly profileId?: string;
+  readonly question?: string;
+  readonly options?: readonly string[];
+}
+
+export interface TaskSpaceDemand {
+  readonly demandId: string;
+  readonly spaceId: string;
+  readonly title: string;
+  readonly goal: string;
+  readonly briefMarkdown: string;
+  readonly destination?: DemandDestination;
+  readonly parentDemandId?: string | null;
+  readonly status: DemandStatus;
+  readonly planMarkdown?: string | null;
+  readonly planSummary?: string | null;
+  readonly ephemeralProfileIds?: readonly string[];
+  readonly subtopicIds?: readonly string[];
+  readonly createdAt: string;
+  readonly updatedAt: string;
+  readonly archivedAt?: string | null;
+  readonly completedAt?: string | null;
+  readonly proposedRoles?: readonly RoleProposal[];
+  readonly pendingProposals?: readonly RoleProposal[];
+  readonly subtopics?: readonly TaskSpaceSubtopic[];
+  readonly participants?: readonly string[];
+  readonly participantDetails?: readonly {
+    readonly profileId: string;
+    readonly chatId: string;
+    readonly roleKind: string;
+    readonly readOnly: boolean;
+    readonly status: string;
+    readonly subtopicId: string;
+    readonly avatar?: string;
+  }[];
+  readonly subtaskDemandIds?: readonly string[];
+  readonly childDemandIds?: readonly string[];
+  readonly subtasks?: readonly {
+    readonly demandId: string;
+    readonly title: string;
+    readonly status: DemandStatus;
+  }[];
+  readonly nextStepSummary?: string;
+  readonly decisions?: readonly DemandDecisionItem[];
+  readonly decision?: DemandDecisionItem | null;
+  readonly pendingDecision?: DemandDecisionItem | null;
+  readonly pendingAsk?: Readonly<Record<string, unknown>> | null;
+}
+
+export interface ManagerChatView {
+  readonly chatId?: string;
+  readonly id?: string;
+  readonly sessionId?: string;
+  readonly title?: string;
+  readonly running?: boolean;
+  readonly status?: string;
+  readonly unreadCompletedAt?: string | null;
+  readonly lastReadAt?: string | null;
+  readonly autonomyMode?: AutonomyMode | null;
+  readonly parentChatId?: string | null;
+  readonly spaceId?: string;
+  readonly roleKind?: string;
 }
 
 export interface TaskSpaceSnapshot {
@@ -706,6 +916,58 @@ export interface TaskSpaceSnapshot {
   readonly worktreeLeases: readonly WorkspaceLease[];
   readonly gates: readonly DecisionGate[];
   readonly blackboard: readonly BlackboardEntry[];
+  readonly autonomyMode?: AutonomyMode;
+  readonly conventions?: ProjectConventions;
+  readonly agentPool?: AgentPoolInfo;
+  readonly managerChatId?: string | null;
+  readonly managerChat?: ManagerChatView | null;
+  readonly managerRunning?: boolean;
+  readonly inboxCount?: number;
+  readonly demands?: readonly TaskSpaceDemand[];
+  readonly subtopics?: readonly TaskSpaceSubtopic[];
+  readonly proposals?: readonly RoleProposal[];
+  readonly decisions?: readonly DemandDecisionItem[];
+  readonly pendingDecisions?: readonly DemandDecisionItem[];
+}
+
+export interface TaskSpaceInboxResponse {
+  readonly chatId: string;
+  readonly inbox: readonly Readonly<Record<string, unknown>>[];
+  readonly items?: readonly Readonly<Record<string, unknown>>[];
+  readonly receipts?: readonly Readonly<Record<string, unknown>>[];
+  readonly count: number;
+  readonly held: boolean;
+  readonly presenceActive?: boolean;
+  readonly managerRunning?: boolean;
+  readonly presence?: {
+    readonly active: boolean;
+    readonly reason: string | null;
+    readonly expiresAt: string | null;
+  };
+}
+
+export interface LocalAppDescriptor {
+  readonly id: string;
+  readonly name: string;
+  readonly kind: 'editor' | 'system' | 'terminal';
+  readonly installed: boolean;
+  readonly appPath?: string;
+  readonly command?: string;
+  readonly bundleId?: string;
+}
+
+export interface WorkspaceDirectoryEntry {
+  readonly name: string;
+  readonly path: string;
+  readonly gitBranch: string | null;
+  readonly isGitRepo: boolean;
+}
+
+export interface WorkspaceDirectoriesResponse {
+  readonly homeDirectory: string;
+  readonly currentPath: string;
+  readonly parentPath: string | null;
+  readonly directories: readonly WorkspaceDirectoryEntry[];
 }
 
 export interface TaskSpaceListResponse {
