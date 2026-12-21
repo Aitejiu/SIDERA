@@ -141,6 +141,7 @@ export interface SideraServerOptions {
   readonly sshRunner?: SshRunnerPort;
   readonly sshRunnerPort?: SshRunnerPort;
   readonly machineLabel?: string;
+  readonly remoteEnabled?: boolean;
 }
 
 export interface SideraCompositionModules {
@@ -437,6 +438,9 @@ export async function createSideraComposition(
       ? { networkInterfacesProvider: options.networkInterfacesProvider }
       : {})
   });
+  if (options.remoteEnabled !== undefined) {
+    remoteAccessModule.setRemoteEnabled(options.remoteEnabled === true);
+  }
   const runtimesModule = createRuntimesModule({
     runtimeEngine,
     dataDir,
@@ -770,6 +774,7 @@ export async function createSideraComposition(
     dataDir,
     federation: federationModule,
     chatLookup: transferChatLookup,
+    allowedRoots,
     ...(options.sshRunner !== undefined || options.sshRunnerPort !== undefined
       ? { sshRunner: options.sshRunner ?? options.sshRunnerPort }
       : {})

@@ -473,6 +473,76 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
 
   const isRunning = (sessionId: string): boolean => runtimeStatus.isRunning(sessionId);
 
+  const realDataDir = (() => {
+    try {
+      return fs.realpathSync(dataDir);
+    } catch {
+      return path.resolve(dataDir);
+    }
+  })();
+  const protectedUploadRoots = [
+    path.resolve(dataDir, 'l4'),
+    path.resolve(dataDir, 'agent'),
+    path.resolve(realDataDir, 'l4'),
+    path.resolve(realDataDir, 'agent')
+  ];
+  const pathInsideDir = (child: string, parent: string): boolean =>
+    child === parent || child.startsWith(`${parent}${path.sep}`);
+  const isProtectedUploadPath = (targetPath: string): boolean => {
+    const resolved = path.resolve(targetPath);
+    return protectedUploadRoots.some((root) => pathInsideDir(resolved, root));
+  };
+  const assertSafeUploadedFilePath = (session: AgentSession, absolutePath: string): string => {
+    const reject = () =>
+      forbidden('Uploaded file path is outside allowed upload roots', 'upload_path_forbidden');
+    if (
+      typeof absolutePath !== 'string' ||
+      absolutePath.trim().length === 0 ||
+      absolutePath.includes('\0')
+    ) {
+      throw reject();
+    }
+    let real: string;
+    try {
+      const stat = fs.lstatSync(absolutePath);
+      if (!stat.isFile() || stat.isSymbolicLink()) throw reject();
+      real = fs.realpathSync(absolutePath);
+    } catch (error) {
+      if (isHttpError(error)) throw error;
+      throw reject();
+    }
+    if (isProtectedUploadPath(absolutePath) || isProtectedUploadPath(real)) {
+      throw reject();
+    }
+    const chatUploadsDir = path.join(realDataDir, 'chat-uploads', session.id);
+    let permitted = pathInsideDir(real, chatUploadsDir);
+    if (!permitted) {
+      const metadata = metadataStore.get(session.id);
+      const unbound = metadata?.unbound === true;
+      if (!unbound) {
+        try {
+          const realCwd = fs.realpathSync(path.resolve(session.state.cwd));
+          const workspaceUploadsDir = path.join(realCwd, '.sidera-uploads');
+          if (pathInsideDir(real, workspaceUploadsDir)) permitted = true;
+        } catch {
+          // Missing workspace cwd cannot authorize upload paths.
+        }
+      }
+    }
+    if (!permitted) {
+      try {
+        permitted =
+          typeof allowedRoots.isPathAllowed === 'function'
+            ? allowedRoots.isPathAllowed(real)
+            : allowedRoots.isAllowedRoot(real);
+      } catch {
+        permitted = false;
+      }
+    }
+    if (!permitted) throw reject();
+    return real;
+  };
+
   const supportsNativeVision = async (
     runtimeId: string,
     model: string | null
@@ -535,16 +605,12 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
     const computedAttachments: AgentAttachment[] = [];
     const promptLines: string[] = [];
     for (const file of uploaded) {
+      const safeAbsolutePath = assertSafeUploadedFilePath(params.session, file.absolutePath);
       const image = isUploadedImage(file);
       const pathRef = file.relativePath && file.relativePath.length > 0 ? file.relativePath : file.absolutePath;
-      if (
-        image &&
-        nativeVision &&
-        file.sizeBytes <= 8 * 1024 * 1024 &&
-        fs.existsSync(file.absolutePath)
-      ) {
+      if (image && nativeVision && file.sizeBytes <= 8 * 1024 * 1024) {
         computedAttachments.push({
-          path: file.absolutePath,
+          path: safeAbsolutePath,
           mediaType: file.mimeType,
           kind: 'image'
         });
@@ -575,9 +641,10 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
       }
       const fileName = path.basename(attachment.path) || attachment.path;
       if (image && nativeVision && sizeBytes > 0 && sizeBytes <= 8 * 1024 * 1024) {
+        const safeAbsolutePath = assertSafeUploadedFilePath(params.session, absolutePath);
         computedAttachments.push({
           ...attachment,
-          path: absolutePath,
+          path: safeAbsolutePath,
           kind: 'image'
         });
         promptLines.push(

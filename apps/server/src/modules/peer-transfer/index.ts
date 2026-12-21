@@ -5,6 +5,7 @@ import zlib from 'node:zlib';
 import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
+import type { AllowedWorkspaceRootsPort } from '../../shared/allowed-roots.js';
 import { asRecord, badRequest, conflict, forbidden, notFound, HttpError } from '../../shared/http-errors.js';
 import type {
   FederationBridgePort,
@@ -35,6 +36,7 @@ export interface PeerTransferModuleOptions {
   readonly dataDir: string;
   readonly federation: FederationBridgePort;
   readonly chatLookup: TransferChatLookupPort;
+  readonly allowedRoots: AllowedWorkspaceRootsPort;
   readonly sshRunner?: SshRunnerPort;
 }
 
@@ -550,31 +552,88 @@ export function createPeerTransferModule(options: PeerTransferModuleOptions): Pe
     };
   };
 
+  const dataDirReal = (() => {
+    try {
+      return fs.realpathSync(dataDir);
+    } catch {
+      return dataDir;
+    }
+  })();
+  const protectedInternalRoots = [
+    path.resolve(dataDir, 'l4'),
+    path.resolve(dataDir, 'agent'),
+    path.resolve(dataDirReal, 'l4'),
+    path.resolve(dataDirReal, 'agent')
+  ];
+  const pathInside = (child: string, parent: string): boolean =>
+    child === parent || child.startsWith(`${parent}${path.sep}`);
+  const isProtectedInternalPath = (targetPath: string): boolean => {
+    const resolved = path.resolve(targetPath);
+    return protectedInternalRoots.some((root) => pathInside(resolved, root));
+  };
+
+  const rejectProtectedSource = (): never => {
+    throw forbidden('Source path points to protected internal data', 'forbidden_path');
+  };
+
   const resolveSourcePath = async (input: {
     readonly sourceChatId?: string;
     readonly sourcePath: string;
+    readonly authMode?: string;
   }): Promise<{ readonly absolutePath: string; readonly stat: fs.Stats; readonly chatId?: string }> => {
+    if (path.isAbsolute(input.sourcePath) && isProtectedInternalPath(input.sourcePath)) {
+      rejectProtectedSource();
+    }
     if (input.sourceChatId) {
       const chat = await options.chatLookup.lookupChat(input.sourceChatId);
       if (!chat.exists) throw notFound(`Chat not found: ${input.sourceChatId}`, 'chat_not_found');
       if (chat.unbound || !chat.cwd) {
         throw badRequest('Source chat has no bound workspace cwd', 'workspace_unavailable');
       }
+      if (isProtectedInternalPath(path.resolve(chat.cwd, input.sourcePath))) {
+        rejectProtectedSource();
+      }
       const resolved = path.isAbsolute(input.sourcePath)
         ? path.resolve(input.sourcePath)
         : safeRelativeInside(chat.cwd, input.sourcePath, false);
+      if (isProtectedInternalPath(resolved)) rejectProtectedSource();
       const relative = path.relative(path.resolve(chat.cwd), resolved);
       if (relative.startsWith('..') || path.isAbsolute(relative)) {
         throw badRequest('sourcePath escapes chat workspace', 'invalid_path');
       }
       const stat = fs.lstatSync(resolved);
       if (stat.isSymbolicLink()) throw forbidden('Symlink transfer is forbidden', 'symlink_forbidden');
-      return { absolutePath: resolved, stat, chatId: input.sourceChatId };
+      const real = fs.realpathSync(resolved);
+      if (isProtectedInternalPath(real)) rejectProtectedSource();
+      const realCwd = fs.realpathSync(path.resolve(chat.cwd));
+      if (!real.startsWith(`${realCwd}${path.sep}`)) {
+        throw forbidden('sourcePath escapes chat workspace', 'path_outside_chat_workspace');
+      }
+      return { absolutePath: real, stat: fs.lstatSync(real), chatId: input.sourceChatId };
     }
     const resolved = path.resolve(input.sourcePath);
+    if (isProtectedInternalPath(resolved)) rejectProtectedSource();
+    if (input.authMode !== 'local_loopback') {
+      throw forbidden(
+        'Only local loopback callers may transfer arbitrary host source paths',
+        'local_owner_required'
+      );
+    }
     const stat = fs.lstatSync(resolved);
     if (stat.isSymbolicLink()) throw forbidden('Symlink transfer is forbidden', 'symlink_forbidden');
-    return { absolutePath: resolved, stat };
+    const real = fs.realpathSync(resolved);
+    if (isProtectedInternalPath(real)) rejectProtectedSource();
+    const allowed =
+      typeof options.allowedRoots.isPathAllowed === 'function'
+        ? options.allowedRoots.isPathAllowed(real)
+        : options.allowedRoots.isAllowedRoot(real);
+    if (!allowed) {
+      throw forbidden(
+        'Source path is outside allowed workspace roots',
+        'path_outside_allowed_roots'
+      );
+    }
+    return { absolutePath: real, stat: fs.lstatSync(real) };
   };
 
   const probeDirect = async (machineId: string): Promise<DirectProbeCache> => {
@@ -760,7 +819,8 @@ export function createPeerTransferModule(options: PeerTransferModuleOptions): Pe
     try {
       source = await resolveSourcePath({
         ...(sourceChatId ? { sourceChatId } : {}),
-        sourcePath: body.sourcePath.trim()
+        sourcePath: body.sourcePath.trim(),
+        authMode: request.accessContext?.authMode
       });
     } catch (error) {
       if (error instanceof HttpError) throw error;

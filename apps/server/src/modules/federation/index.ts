@@ -425,6 +425,7 @@ export function createFederationModule(options: FederationModuleOptions): Federa
   const upgradeListeners: Array<{ readonly server: import('node:http').Server; readonly listener: (request: import('node:http').IncomingMessage, socket: Duplex, head: Buffer) => void }> = [];
   let disposed = false;
   let lastPersistAt = 0;
+  let startupTunnelTimer: ReturnType<typeof setTimeout> | null = null;
 
   const saveState = (force = false): void => {
     if (disposed) return;
@@ -550,7 +551,8 @@ export function createFederationModule(options: FederationModuleOptions): Federa
   };
 
   const fetchPeerSummary = async (
-    peer: RuntimePeer
+    peer: RuntimePeer,
+    forceTunnel = false
   ): Promise<{ readonly snapshot: FederationMachineSnapshot; readonly latencyMs: number; readonly viaTunnel: boolean }> => {
     const headers: Record<string, string> = {
       accept: 'application/json',
@@ -566,25 +568,27 @@ export function createFederationModule(options: FederationModuleOptions): Federa
         if (entry) endpoints.unshift(entry);
       }
     }
-    const directAttempts = endpoints.map(async (endpoint) => {
-      const start = Date.now();
-      const response = await requestBaseUrl(endpoint.url, '/api/federation/peer/summary', {
-        method: 'GET',
-        headers,
-        timeoutMs: PEER_SUMMARY_TIMEOUT_MS
-      });
-      if (response.statusCode !== 200) {
-        response.body.resume();
-        throw new Error(`Peer summary HTTP ${response.statusCode}`);
-      }
-      const text = await readStreamText(response.body, MAX_SUMMARY_BYTES);
-      const parsed = JSON.parse(text) as unknown;
-      return {
-        snapshot: normalizeSnapshot(parsed),
-        latencyMs: Date.now() - start,
-        endpointUrl: endpoint.url
-      };
-    });
+    const directAttempts = forceTunnel
+      ? []
+      : endpoints.map(async (endpoint) => {
+          const start = Date.now();
+          const response = await requestBaseUrl(endpoint.url, '/api/federation/peer/summary', {
+            method: 'GET',
+            headers,
+            timeoutMs: PEER_SUMMARY_TIMEOUT_MS
+          });
+          if (response.statusCode !== 200) {
+            response.body.resume();
+            throw new Error(`Peer summary HTTP ${response.statusCode}`);
+          }
+          const text = await readStreamText(response.body, MAX_SUMMARY_BYTES);
+          const parsed = JSON.parse(text) as unknown;
+          return {
+            snapshot: normalizeSnapshot(parsed),
+            latencyMs: Date.now() - start,
+            endpointUrl: endpoint.url
+          };
+        });
     if (directAttempts.length > 0) {
       try {
         const winner = await Promise.any(directAttempts);
@@ -627,7 +631,27 @@ export function createFederationModule(options: FederationModuleOptions): Federa
       updatePeerOnline(peer, summary.viaTunnel ? 'tunnel' : 'direct', summary.latencyMs);
       saveState(true);
     } catch {
-      const tunnel = tunnels.get(peer.machineId);
+      let tunnel = tunnels.get(peer.machineId);
+      if ((!tunnel || tunnel.isClosed) && !disposed) {
+        try {
+          const opened = await openTunnel(peer);
+          if (opened) {
+            tunnel = opened;
+            try {
+              const summary = await fetchPeerSummary(peer, true);
+              peer.lastSnapshot = summary.snapshot;
+              updatePeerOnline(peer, 'tunnel', summary.latencyMs);
+              saveState(true);
+              return;
+            } catch {
+              // Tunnel stays registered; mark online below with the last snapshot.
+            }
+          }
+        } catch {
+          // Reconnect attempt is best-effort.
+        }
+      }
+      tunnel = tunnels.get(peer.machineId);
       if (tunnel && !tunnel.isClosed) {
         peer.online = true;
         peer.connectionKind = 'tunnel';
@@ -887,7 +911,7 @@ export function createFederationModule(options: FederationModuleOptions): Federa
     };
     headers['x-sidera-peer-token'] = remotePeerToken;
     headers['x-sidera-peer-machine'] = remoteMachineId;
-    if (isFederationHostActionPath(incoming.path)) {
+    if (isFederationHostActionPath(incoming.path, incoming.method)) {
       return {
         statusCode: 403,
         headers: { 'content-type': 'application/json' },
@@ -1031,6 +1055,10 @@ export function createFederationModule(options: FederationModuleOptions): Federa
       if (!headerResponse.ok) {
         socket.destroy();
         continue;
+      }
+      if (disposed) {
+        socket.destroy();
+        return null;
       }
       const connection = new TunnelConnection({
         socket,
@@ -1509,7 +1537,7 @@ export function createFederationModule(options: FederationModuleOptions): Federa
       throw badRequest('Cannot proxy a machine to itself', 'federation_self_proxy_forbidden');
     }
     const targetPath = parseProxySuffix(request, machineId);
-    if (isFederationProxyForbiddenPath(targetPath)) {
+    if (isFederationProxyForbiddenPath(targetPath, request.method)) {
       throw forbidden(
         `Cross-machine host-management path is forbidden: ${targetPath.split('?')[0]}`,
         'federation_host_action_forbidden'
@@ -1551,6 +1579,14 @@ export function createFederationModule(options: FederationModuleOptions): Federa
     reply.raw.once('close', () => {
       if (!reply.raw.writableEnded) controller.abort();
     });
+    const acceptHeader = String(firstHeader(request.headers.accept) ?? '').toLowerCase();
+    const requestContentType = String(firstHeader(request.headers['content-type']) ?? '').toLowerCase();
+    const targetPathname = targetPath.split('?')[0] ?? targetPath;
+    const streamingRequest =
+      acceptHeader.includes('text/event-stream') ||
+      requestContentType.includes('application/x-sidera-stream') ||
+      targetPathname.endsWith('/events') ||
+      targetPathname.startsWith('/api/peer-transfer/');
     let response: FederationProxyResponse;
     try {
       response = await requestPeer(machineId, {
@@ -1559,7 +1595,7 @@ export function createFederationModule(options: FederationModuleOptions): Federa
         headers,
         body,
         signal: controller.signal,
-        timeoutMs: 1800
+        timeoutMs: streamingRequest ? 0 : 30_000
       });
     } catch (error) {
       if (error instanceof HttpError) throw error;
@@ -1570,6 +1606,7 @@ export function createFederationModule(options: FederationModuleOptions): Federa
       );
     }
     reply.code(response.statusCode);
+    const proxyHeaders: Record<string, string | string[]> = {};
     for (const [key, value] of Object.entries(response.headers)) {
       if (value === undefined) continue;
       const lower = key.toLowerCase();
@@ -1581,11 +1618,27 @@ export function createFederationModule(options: FederationModuleOptions): Federa
       ) {
         continue;
       }
+      proxyHeaders[key] = value;
       reply.header(key, value);
     }
     if (method === 'HEAD') {
       response.body.resume();
       return reply.send();
+    }
+    const responseContentType = String(firstHeader(response.headers['content-type']) ?? '').toLowerCase();
+    if (responseContentType.includes('text/event-stream')) {
+      reply.hijack();
+      reply.raw.writeHead(response.statusCode, proxyHeaders);
+      if (typeof reply.raw.flushHeaders === 'function') reply.raw.flushHeaders();
+      const upstream = response.body;
+      reply.raw.once('close', () => {
+        if (!upstream.destroyed) upstream.destroy();
+      });
+      upstream.once('error', () => {
+        if (!reply.raw.destroyed) reply.raw.destroy();
+      });
+      upstream.pipe(reply.raw);
+      return reply;
     }
     return reply.send(response.body);
   };
@@ -1646,6 +1699,31 @@ export function createFederationModule(options: FederationModuleOptions): Federa
     server.on('upgrade', listener);
     upgradeListeners.push({ server, listener });
   };
+
+  startupTunnelTimer = setTimeout(() => {
+    startupTunnelTimer = null;
+    if (disposed) return;
+    for (const peer of peers.values()) {
+      void (async () => {
+        try {
+          const existing = tunnels.get(peer.machineId);
+          if (existing && !existing.isClosed) return;
+          const opened = await openTunnel(peer);
+          if (!opened) return;
+          try {
+            const summary = await fetchPeerSummary(peer, true);
+            peer.lastSnapshot = summary.snapshot;
+            updatePeerOnline(peer, 'tunnel', summary.latencyMs);
+          } catch {
+            updatePeerOnline(peer, 'tunnel', peer.latencyMs ?? 0);
+          }
+          saveState(true);
+        } catch {
+          // Startup reconnect is best-effort for persisted peers.
+        }
+      })();
+    }
+  }, 50);
 
   const api: FederationModule = {
     name: 'federation',
@@ -1842,6 +1920,10 @@ export function createFederationModule(options: FederationModuleOptions): Federa
     dispose(): void {
       if (disposed) return;
       disposed = true;
+      if (startupTunnelTimer !== null) {
+        clearTimeout(startupTunnelTimer);
+        startupTunnelTimer = null;
+      }
       for (const { server, listener } of upgradeListeners.splice(0)) {
         try {
           server.off('upgrade', listener);

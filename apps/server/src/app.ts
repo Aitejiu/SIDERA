@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import zlib from 'node:zlib';
 import Fastify, { type FastifyInstance } from 'fastify';
 import fastifyStatic from '@fastify/static';
 import type { SideraComposition } from './composition.js';
@@ -32,6 +33,101 @@ function normalizeUrlPath(rawUrl: string | undefined): string {
 
 function isApiPath(pathname: string): boolean {
   return pathname === '/api' || pathname.startsWith('/api/');
+}
+
+const COMPRESSIBLE_MIME_TYPES = new Set([
+  'application/json',
+  'text/html',
+  'text/css',
+  'text/javascript',
+  'application/javascript',
+  'image/svg+xml'
+]);
+
+function encodingAllowed(header: string | string[] | undefined, encoding: string): boolean {
+  if (header === undefined) return false;
+  const raw = Array.isArray(header) ? header.join(',') : header;
+  if (raw.trim().length === 0) return false;
+  let seenExact = false;
+  let exactAllowed = false;
+  let wildcardAllowed = false;
+  for (const part of raw.split(',')) {
+    const segments = part.trim().split(';');
+    const name = (segments[0] ?? '').trim().toLowerCase();
+    if (name.length === 0) continue;
+    let quality = 1;
+    for (const param of segments.slice(1)) {
+      const trimmed = param.trim();
+      if (!trimmed.toLowerCase().startsWith('q=')) continue;
+      const parsed = Number(trimmed.slice(2));
+      if (Number.isFinite(parsed)) quality = parsed;
+    }
+    if (name === encoding) {
+      seenExact = true;
+      exactAllowed = quality > 0;
+    } else if (name === '*') {
+      wildcardAllowed = quality > 0;
+    }
+  }
+  return seenExact ? exactAllowed : wildcardAllowed;
+}
+
+const STATIC_ASSET_CONTENT_TYPES: Readonly<Record<string, string>> = {
+  '.html': 'text/html; charset=utf-8',
+  '.htm': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.mjs': 'text/javascript; charset=utf-8',
+  '.cjs': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.map': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.gif': 'image/gif',
+  '.webp': 'image/webp',
+  '.avif': 'image/avif',
+  '.ico': 'image/x-icon',
+  '.woff': 'font/woff',
+  '.woff2': 'font/woff2',
+  '.ttf': 'font/ttf',
+  '.otf': 'font/otf',
+  '.wasm': 'application/wasm',
+  '.txt': 'text/plain; charset=utf-8',
+  '.xml': 'application/xml; charset=utf-8',
+  '.webmanifest': 'application/manifest+json; charset=utf-8'
+};
+
+function staticAssetContentType(filePath: string): string {
+  return (
+    STATIC_ASSET_CONTENT_TYPES[path.extname(filePath).toLowerCase()] ??
+    'application/octet-stream'
+  );
+}
+
+function compressBuffer(buffer: Buffer, encoding: 'br' | 'gzip'): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    if (encoding === 'br') {
+      zlib.brotliCompress(
+        buffer,
+        {
+          params: {
+            [zlib.constants.BROTLI_PARAM_QUALITY]: 4
+          }
+        },
+        (error, result) => {
+          if (error) reject(error);
+          else resolve(result);
+        }
+      );
+      return;
+    }
+    zlib.gzip(buffer, { level: 6 }, (error, result) => {
+      if (error) reject(error);
+      else resolve(result);
+    });
+  });
 }
 
 function isHostMutatingAdminRoute(method: string, pathname: string): boolean {
@@ -193,7 +289,7 @@ export async function buildSideraApp(
       });
     }
     if (federationPeer) {
-      if (isFederationHostActionPath(pathname)) {
+      if (isFederationHostActionPath(request.raw.url ?? pathname, request.method)) {
         return reply.code(403).send({
           error: 'federation_host_action_forbidden',
           message: 'Host-management actions cannot be invoked across machines'
@@ -258,13 +354,66 @@ export async function buildSideraApp(
     }
   });
 
-  app.addHook('onSend', async (_request, reply, payload) => {
-    const contentType = reply.getHeader('content-type');
-    if (
-      typeof contentType === 'string' &&
-      contentType.toLowerCase().includes('application/json')
+  app.addHook('onSend', async (request, reply, payload) => {
+    const rawContentType = reply.getHeader('content-type');
+    const contentType =
+      typeof rawContentType === 'string' ? rawContentType.toLowerCase() : '';
+    const mimeBase = contentType.split(';')[0]?.trim() ?? '';
+    const pathname = normalizeUrlPath(request.raw.url);
+
+    if (pathname.startsWith('/assets/') && reply.statusCode < 400) {
+      reply.header('cache-control', 'public, max-age=31536000, immutable');
+    } else if (
+      mimeBase === 'text/html' &&
+      (pathname === '/' || pathname === '/index.html' || !isApiPath(pathname))
     ) {
+      reply.header('cache-control', 'no-cache');
+    }
+    if (mimeBase === 'application/json' && isApiPath(pathname)) {
       reply.header('cache-control', 'no-store');
+    }
+
+    const compressiblePayload = typeof payload === 'string' || Buffer.isBuffer(payload);
+    if (
+      compressiblePayload &&
+      request.method !== 'HEAD' &&
+      COMPRESSIBLE_MIME_TYPES.has(mimeBase) &&
+      !contentType.includes('text/event-stream') &&
+      !contentType.includes('application/x-sidera-stream') &&
+      reply.getHeader('content-encoding') === undefined
+    ) {
+      const rawBuffer = Buffer.isBuffer(payload) ? payload : Buffer.from(payload, 'utf8');
+      if (rawBuffer.length >= 1024) {
+        const acceptEncoding = request.headers['accept-encoding'];
+        const encoding = encodingAllowed(acceptEncoding, 'br')
+          ? 'br'
+          : encodingAllowed(acceptEncoding, 'gzip')
+            ? 'gzip'
+            : null;
+        if (encoding) {
+          const compressed = await compressBuffer(rawBuffer, encoding);
+          reply.header('content-encoding', encoding);
+          const existingVary = reply.getHeader('vary');
+          const existingVaryText = Array.isArray(existingVary)
+            ? existingVary.join(', ')
+            : typeof existingVary === 'string'
+              ? existingVary
+              : '';
+          const vary =
+            existingVaryText.trim().length > 0
+              ? existingVaryText.includes('Accept-Encoding')
+                ? existingVaryText
+                : `${existingVaryText}, Accept-Encoding`
+              : 'Accept-Encoding';
+          reply.header('vary', vary);
+          try {
+            reply.removeHeader('content-length');
+          } catch {
+            // Header may not be present before serialization.
+          }
+          return compressed;
+        }
+      }
     }
     return payload;
   });
@@ -307,6 +456,39 @@ export async function buildSideraApp(
       staticEnabled = false;
     }
     if (staticEnabled) {
+      const assetsRoot = path.resolve(webDist, 'assets');
+      app.get('/assets/*', async (request, reply) => {
+        const params = request.params as { readonly '*'?: string };
+        let relative = (params['*'] ?? '').replace(/^\/+/, '');
+        try {
+          relative = decodeURIComponent(relative);
+        } catch {
+          // Keep the already-decoded Fastify param when it contains a literal percent sign.
+        }
+        if (relative.length === 0 || relative.includes('\0')) {
+          return reply.callNotFound();
+        }
+        const absolute = path.resolve(assetsRoot, relative);
+        if (absolute !== assetsRoot && !absolute.startsWith(`${assetsRoot}${path.sep}`)) {
+          return reply.callNotFound();
+        }
+        let stat: fs.Stats;
+        try {
+          stat = await fs.promises.stat(absolute);
+        } catch {
+          return reply.callNotFound();
+        }
+        if (!stat.isFile()) return reply.callNotFound();
+        let data: Buffer;
+        try {
+          data = await fs.promises.readFile(absolute);
+        } catch {
+          return reply.callNotFound();
+        }
+        reply.type(staticAssetContentType(absolute));
+        reply.header('content-length', String(data.length));
+        return data;
+      });
       await app.register(fastifyStatic, {
         root: webDist,
         prefix: '/',

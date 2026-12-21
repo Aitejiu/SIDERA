@@ -3,7 +3,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createSideraServer } from './index.js';
 
-interface CliArgs {
+export interface CliArgs {
   readonly host: string;
   readonly port: number;
   readonly dataDir: string;
@@ -12,8 +12,9 @@ interface CliArgs {
   readonly expose: boolean;
 }
 
-function parseArgs(argv: readonly string[]): CliArgs {
+export function parseArgs(argv: readonly string[]): CliArgs {
   let expose = false;
+  let serveSeen = false;
   let hostArg: string | undefined;
   let portArg: string | undefined;
   let dataDirArg: string | undefined;
@@ -30,7 +31,9 @@ function parseArgs(argv: readonly string[]): CliArgs {
       index += 1;
       return value;
     };
-    if (arg === '--expose') {
+    if (arg === 'serve' && !serveSeen) {
+      serveSeen = true;
+    } else if (arg === '--expose' || arg === '--remote') {
       expose = true;
     } else if (arg === '--host') {
       hostArg = takeValue();
@@ -54,7 +57,7 @@ function parseArgs(argv: readonly string[]): CliArgs {
       webDistArg = arg.slice('--web-dist='.length);
     } else if (arg === '--help' || arg === '-h') {
       console.log(
-        'Usage: sidera-server [--host <host>] [--port <port>] [--data-dir <dir>] [--cwd <dir>] [--web-dist <dir>] [--expose]'
+        'Usage: sidera-server [serve] [--host <host>] [--port <port>] [--data-dir <dir>] [--cwd <dir>] [--web-dist <dir>] [--expose|--remote] (env: SIDERA_DATA_DIR)'
       );
       process.exit(0);
     } else {
@@ -68,7 +71,12 @@ function parseArgs(argv: readonly string[]): CliArgs {
     throw new Error(`Invalid port: ${rawPort}`);
   }
   const host = hostArg ?? (expose ? '0.0.0.0' : '127.0.0.1');
-  const dataDir = path.resolve(dataDirArg ?? path.join(os.homedir(), '.sidera-v2'));
+  const envDataDir =
+    typeof process.env.SIDERA_DATA_DIR === 'string' &&
+    process.env.SIDERA_DATA_DIR.trim().length > 0
+      ? process.env.SIDERA_DATA_DIR.trim()
+      : undefined;
+  const dataDir = path.resolve(dataDirArg ?? envDataDir ?? path.join(os.homedir(), '.sidera-v2'));
   const cwd = path.resolve(cwdArg ?? process.cwd());
   const defaultWebDist = path.resolve(
     path.dirname(fileURLToPath(import.meta.url)),
@@ -87,7 +95,8 @@ async function main(): Promise<void> {
   const server = await createSideraServer({
     dataDir: args.dataDir,
     defaultWorkspaceCwd: args.cwd,
-    webDistDir: args.webDistDir
+    webDistDir: args.webDistDir,
+    ...(args.expose ? { remoteEnabled: true } : {})
   });
   const address = await server.listen({ host: args.host, port: args.port });
   console.log(`[sidera] server listening on ${address.url}`);

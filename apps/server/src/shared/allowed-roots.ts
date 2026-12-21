@@ -1,9 +1,11 @@
+import fs from 'node:fs';
 import path from 'node:path';
 
 export interface AllowedWorkspaceRootsPort {
   registerRoot(rootPath: string): string;
   listRoots(): readonly string[];
   isAllowedRoot(rootAbs: string): boolean;
+  isPathAllowed(pathAbs: string): boolean;
 }
 
 function isInside(child: string, parent: string): boolean {
@@ -12,6 +14,15 @@ function isInside(child: string, parent: string): boolean {
 
 export function createAllowedWorkspaceRoots(): AllowedWorkspaceRootsPort {
   const roots = new Set<string>();
+  const realRoots = new Set<string>();
+
+  const realOrResolved = (value: string): string => {
+    try {
+      return fs.realpathSync(value);
+    } catch {
+      return path.resolve(value);
+    }
+  };
 
   return {
     registerRoot(rootPath: string): string {
@@ -24,6 +35,7 @@ export function createAllowedWorkspaceRoots(): AllowedWorkspaceRootsPort {
       }
       const resolved = path.resolve(rootPath);
       roots.add(resolved);
+      realRoots.add(realOrResolved(resolved));
       return resolved;
     },
 
@@ -42,6 +54,25 @@ export function createAllowedWorkspaceRoots(): AllowedWorkspaceRootsPort {
       const resolved = path.resolve(rootAbs);
       for (const root of roots) {
         if (isInside(resolved, root)) return true;
+      }
+      return false;
+    },
+
+    isPathAllowed(pathAbs: string): boolean {
+      if (
+        typeof pathAbs !== 'string' ||
+        pathAbs.trim().length === 0 ||
+        pathAbs.includes('\0')
+      ) {
+        return false;
+      }
+      const resolved = path.resolve(pathAbs);
+      const real = realOrResolved(pathAbs);
+      for (const root of roots) {
+        if (isInside(resolved, root) || isInside(real, root)) return true;
+      }
+      for (const root of realRoots) {
+        if (isInside(resolved, root) || isInside(real, root)) return true;
       }
       return false;
     }

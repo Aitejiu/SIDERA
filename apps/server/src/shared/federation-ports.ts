@@ -354,9 +354,22 @@ export function normalizeFederationEndpoints(
   return result;
 }
 
-export function isFederationHostActionPath(apiPath: string): boolean {
+function hasNonEmptyQueryParam(apiPath: string, keys: readonly string[]): boolean {
+  const queryIndex = apiPath.indexOf('?');
+  if (queryIndex === -1) return false;
+  const params = new URLSearchParams(apiPath.slice(queryIndex + 1));
+  for (const key of keys) {
+    if (params.getAll(key).some((value) => value.trim().length > 0)) return true;
+  }
+  return false;
+}
+
+export function isFederationHostActionPath(apiPath: string, method?: string): boolean {
   const pathname = apiPath.split('?')[0] ?? apiPath;
   if (!pathname.startsWith('/api/') && pathname !== '/api') return true;
+  const upper = (method ?? '').trim().toUpperCase();
+  const matches = (...methods: readonly string[]): boolean =>
+    upper.length === 0 || methods.includes(upper);
   if (/^\/api\/remote(?:\/|$)/.test(pathname)) return true;
   if (/^\/api\/cli(?:\/|$)/.test(pathname)) return true;
   if (/^\/api\/workspace-terminals(?:\/|$)/.test(pathname)) return true;
@@ -366,11 +379,51 @@ export function isFederationHostActionPath(apiPath: string): boolean {
   if (/^\/api\/federation\/machines(?:\/|$)/.test(pathname)) return true;
   if (/^\/api\/federation\/catalog\/distribute(?:\/|$)/.test(pathname)) return true;
   if (/^\/api\/peer-transfer\/join(?:\/|$)/.test(pathname)) return true;
+  if (
+    /^\/api\/runtimes\/[^/]+\/binary-path\/?$/.test(pathname) &&
+    matches('PUT')
+  ) {
+    return true;
+  }
+  if (/^\/api\/runtimes\/update-jobs\/?$/.test(pathname) && matches('POST')) {
+    return true;
+  }
+  if (
+    /^\/api\/connections\/secrets\/[^/]+\/?$/.test(pathname) &&
+    matches('PUT', 'DELETE')
+  ) {
+    return true;
+  }
+  if (
+    /^\/api\/connections\/mcps(?:\/[^/]+)?\/?$/.test(pathname) &&
+    matches('POST', 'PUT', 'DELETE')
+  ) {
+    return true;
+  }
+  if (pathname.startsWith('/api/connections/mcps/probe') && matches('POST')) {
+    return true;
+  }
+  if (/^\/api\/skills-host\/import\/?$/.test(pathname) && matches('POST')) {
+    return true;
+  }
+  if (/^\/api\/skills\/[^/]+\/update\/?$/.test(pathname) && matches('POST')) {
+    return true;
+  }
+  if (/^\/api\/skills\/updates\/batch\/?$/.test(pathname) && matches('POST')) {
+    return true;
+  }
+  if (
+    (/^\/api\/skills-host\/discover\/?$/.test(pathname) ||
+      /^\/api\/connections\/mcps-host\/discover\/?$/.test(pathname)) &&
+    hasNonEmptyQueryParam(apiPath, ['directories', 'sources', 'homeDir'])
+  ) {
+    return true;
+  }
   return false;
 }
 
-export function isFederationProxyForbiddenPath(apiPath: string): boolean {
-  if (isFederationHostActionPath(apiPath)) return true;
+export function isFederationProxyForbiddenPath(apiPath: string, method?: string): boolean {
+  if (isFederationHostActionPath(apiPath, method)) return true;
   const pathname = apiPath.split('?')[0] ?? apiPath;
   if (/^\/api\/federation\/(?:peer|catalog\/distribute)(?:\/|$)/.test(pathname)) return true;
   if (/^\/api\/peer-transfer\/peer(?:\/|$)/.test(pathname)) return true;

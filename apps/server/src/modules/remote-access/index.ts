@@ -48,6 +48,7 @@ export interface RemoteAccessModule {
   readonly name: 'remote-access';
   classifyRequest(request: FastifyRequest): RequestAccessContext;
   getRemoteEnabled(): boolean;
+  setRemoteEnabled(enabled: boolean): void;
   register(app: FastifyInstance): void;
   dispose(): void;
 }
@@ -411,6 +412,14 @@ export function createRemoteAccessModule(options: RemoteAccessModuleOptions): Re
 
     getRemoteEnabled(): boolean {
       return state.settings.remoteEnabled;
+    },
+
+    setRemoteEnabled(enabled: boolean): void {
+      state.settings = {
+        ...state.settings,
+        remoteEnabled: enabled
+      };
+      persist();
     },
 
     register(app: FastifyInstance): void {

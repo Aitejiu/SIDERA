@@ -4,6 +4,7 @@ import { PassThrough, Readable } from 'node:stream';
 import type { FederationProxyRequest, FederationProxyResponse } from '../../shared/federation-ports.js';
 
 const MAX_FRAME_LINE_BYTES = 1024 * 1024;
+const MAX_BODY_CHUNK = 64 * 1024;
 
 type TunnelHandler = (
   request: FederationProxyRequest
@@ -141,6 +142,7 @@ export class TunnelConnection {
   private readonly handler: TunnelHandler;
   private readonly pending = new Map<number, PendingOutgoing>();
   private readonly incomingBodies = new Map<number, PassThrough>();
+  private readonly activeResponses = new Map<number, Readable>();
   private nextId = 1;
   private lineBuffer = '';
   private closed = false;
@@ -164,14 +166,15 @@ export class TunnelConnection {
   handleChunk(chunk: Buffer | string): void {
     if (this.closed) return;
     this.lineBuffer += typeof chunk === 'string' ? chunk : chunk.toString('utf8');
-    if (this.lineBuffer.length > MAX_FRAME_LINE_BYTES) {
-      this.close();
-      return;
-    }
     let newline = this.lineBuffer.indexOf('\n');
     while (newline !== -1) {
-      const line = this.lineBuffer.slice(0, newline).trim();
+      const rawLine = this.lineBuffer.slice(0, newline);
       this.lineBuffer = this.lineBuffer.slice(newline + 1);
+      if (rawLine.length > MAX_FRAME_LINE_BYTES) {
+        this.close();
+        return;
+      }
+      const line = rawLine.trim();
       if (line.length > 0) {
         try {
           const frame = JSON.parse(line) as Record<string, unknown>;
@@ -181,6 +184,9 @@ export class TunnelConnection {
         }
       }
       newline = this.lineBuffer.indexOf('\n');
+    }
+    if (this.lineBuffer.length > MAX_FRAME_LINE_BYTES) {
+      this.close();
     }
   }
 
@@ -205,22 +211,32 @@ export class TunnelConnection {
             body,
             timeoutMs: 30_000
           });
+          const responseBody = response.body;
+          this.activeResponses.set(id, responseBody);
+          const cleanupResponse = (): void => {
+            if (this.activeResponses.get(id) === responseBody) {
+              this.activeResponses.delete(id);
+            }
+          };
           this.writeFrame({
             type: 'res',
             id,
             status: response.statusCode,
             headers: response.headers
           });
-          response.body.on('data', (chunk: Buffer | string) => {
+          responseBody.on('data', (chunk: Buffer | string) => {
             const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-            this.writeFrame({ type: 'res_body', id, data: buffer.toString('base64') });
+            this.writeBodyChunks('res_body', id, buffer);
           });
-          response.body.on('end', () => {
+          responseBody.once('end', () => {
+            cleanupResponse();
             this.writeFrame({ type: 'res_end', id });
           });
-          response.body.on('error', (error: Error) => {
+          responseBody.once('error', (error: Error) => {
+            cleanupResponse();
             this.writeFrame({ type: 'res_error', id, message: error.message });
           });
+          responseBody.once('close', cleanupResponse);
         } catch (error) {
           this.writeFrame({
             type: 'res_error',
@@ -250,6 +266,11 @@ export class TunnelConnection {
       if (body) {
         body.destroy(new Error('Peer cancelled tunnel request'));
         this.incomingBodies.delete(id);
+      }
+      const responseBody = this.activeResponses.get(id);
+      if (responseBody) {
+        responseBody.destroy(new Error('Peer cancelled tunnel request'));
+        this.activeResponses.delete(id);
       }
       return;
     }
@@ -301,6 +322,13 @@ export class TunnelConnection {
   private writeFrame(frame: Record<string, unknown>): void {
     if (this.closed) return;
     writeSocket(this.socket, encodeFrame(frame));
+  }
+
+  private writeBodyChunks(type: 'req_body' | 'res_body', id: number, buffer: Buffer): void {
+    for (let offset = 0; offset < buffer.length; offset += MAX_BODY_CHUNK) {
+      const chunk = buffer.subarray(offset, Math.min(offset + MAX_BODY_CHUNK, buffer.length));
+      this.writeFrame({ type, id, data: chunk.toString('base64') });
+    }
   }
 
   sendRequest(request: {
@@ -369,14 +397,14 @@ export class TunnelConnection {
         this.writeFrame({ type: 'req_end', id });
       } else if (typeof body === 'string' || Buffer.isBuffer(body)) {
         const buffer = Buffer.isBuffer(body) ? body : Buffer.from(body, 'utf8');
-        this.writeFrame({ type: 'req_body', id, data: buffer.toString('base64') });
+        this.writeBodyChunks('req_body', id, buffer);
         this.writeFrame({ type: 'req_end', id });
       } else {
         void (async () => {
           try {
             for await (const chunk of body) {
               const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array);
-              this.writeFrame({ type: 'req_body', id, data: buffer.toString('base64') });
+              this.writeBodyChunks('req_body', id, buffer);
             }
             this.writeFrame({ type: 'req_end', id });
           } catch {
@@ -409,6 +437,10 @@ export class TunnelConnection {
     this.pending.clear();
     for (const body of this.incomingBodies.values()) body.destroy();
     this.incomingBodies.clear();
+    for (const responseBody of this.activeResponses.values()) {
+      responseBody.destroy(new Error('Federation tunnel closed'));
+    }
+    this.activeResponses.clear();
     try {
       this.socket.destroy?.();
     } catch {

@@ -8,6 +8,8 @@ import { Readable } from 'node:stream';
 import { afterEach, describe, expect, it } from 'vitest';
 import { createFakeRuntime } from '@sidera/agent';
 import { createSideraServer, type SideraServerInstance } from '../src/index.js';
+import { TunnelConnection } from '../src/modules/federation/tunnel.js';
+import { parseArgs } from '../src/main.js';
 import type { SshRunnerPort } from '../src/shared/peer-transfer-ports.js';
 import { extractTarStream } from '../src/shared/tar-stream.js';
 import {
@@ -63,6 +65,40 @@ async function jsonFetch<T>(
     body = text;
   }
   return { status: response.status, body: body as T, text };
+}
+
+function rawRequest(
+  baseUrl: string,
+  requestPath: string,
+  headers: Readonly<Record<string, string>> = {}
+): Promise<{ readonly status: number; readonly headers: http.IncomingHttpHeaders; readonly body: Buffer }> {
+  const url = new URL(requestPath, baseUrl);
+  return new Promise((resolve, reject) => {
+    const req = http.request(
+      {
+        hostname: url.hostname,
+        port: url.port,
+        path: `${url.pathname}${url.search}`,
+        method: 'GET',
+        headers
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (chunk: Buffer | string) => {
+          chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+        });
+        res.on('end', () => {
+          resolve({
+            status: res.statusCode ?? 0,
+            headers: res.headers,
+            body: Buffer.concat(chunks)
+          });
+        });
+      }
+    );
+    req.on('error', reject);
+    req.end();
+  });
 }
 
 const TINY_PNG = Buffer.from(
@@ -1030,5 +1066,582 @@ describe('L4-V2-D federation', () => {
     expect(afterClose.body.chatsByMachine[peerId]).toEqual(
       expect.arrayContaining([expect.objectContaining({ id: chat.body.chat.id })])
     );
+  }, 20_000);
+
+  it('blocks CR-01 arbitrary host transfer sources, remote unbound paths, forged uploadedFiles and symlink escapes', async () => {
+    const dataDir = makeTempDir('sdr-v2d-r2-cr01-data-');
+    const cwd = makeTempDir('sdr-v2d-r2-cr01-cwd-');
+    const { server, baseUrl } = await startServer({
+      dataDir,
+      defaultWorkspaceCwd: cwd,
+      runtimeEngine: createStubRuntimeEngine(),
+      hostHomeDir: makeTempDir('sdr-v2d-r2-cr01-home-'),
+      networkInterfacesProvider: () => ({})
+    });
+    await server.composition.modules.federation.registerPeer({
+      machineId: 'mch_r2_fake_peer',
+      label: 'Fake peer',
+      endpoints: [{ kind: 'lan', url: 'http://127.0.0.1:1' }],
+      peerToken: 'r2-fake-peer-token-1234567890'
+    });
+    const federationFile = path.join(dataDir, 'l4', 'federation.json');
+    expect(fs.existsSync(federationFile)).toBe(true);
+    const internalTransfer = await jsonFetch<Record<string, any>>(
+      `${baseUrl}/api/peer-transfer/transfers`,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          targetMachineId: 'mch_r2_fake_peer',
+          sourcePath: federationFile,
+          targetScope: 'downloads'
+        })
+      }
+    );
+    expect(internalTransfer.status).toBe(403);
+    expect(internalTransfer.body.error).toBe('forbidden_path');
+    const agentTransfer = await jsonFetch<Record<string, any>>(
+      `${baseUrl}/api/peer-transfer/transfers`,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          targetMachineId: 'mch_r2_fake_peer',
+          sourcePath: path.join(dataDir, 'agent', 'missing-secret.json'),
+          targetScope: 'downloads'
+        })
+      }
+    );
+    expect(agentTransfer.status).toBe(403);
+    expect(agentTransfer.body.error).toBe('forbidden_path');
+
+    const hostsTransfer = await jsonFetch<Record<string, any>>(
+      `${baseUrl}/api/peer-transfer/transfers`,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          targetMachineId: 'mch_r2_fake_peer',
+          sourcePath: '/etc/hosts',
+          targetScope: 'downloads'
+        })
+      }
+    );
+    expect(hostsTransfer.status).toBe(403);
+    expect(hostsTransfer.body.error).toBe('path_outside_allowed_roots');
+
+    // Remote paired-device callers cannot read arbitrary host paths without sourceChatId.
+    const settings = await server.app.inject({
+      method: 'PATCH',
+      url: '/api/remote/settings',
+      payload: { remoteEnabled: true, machineLabel: 'R2 VPS' }
+    });
+    expect(settings.statusCode).toBe(200);
+    const pairing = await server.app.inject({
+      method: 'POST',
+      url: '/api/remote/pairings',
+      payload: { label: 'Phone' }
+    });
+    expect(pairing.statusCode).toBe(201);
+    const remoteAddress = '192.168.77.66';
+    const claim = await server.app.inject({
+      method: 'POST',
+      url: '/api/remote/pairings/claim',
+      remoteAddress,
+      payload: { code: pairing.json().code, deviceLabel: 'Phone' }
+    });
+    expect(claim.statusCode).toBe(200);
+    const setCookie = claim.headers['set-cookie'];
+    const cookieHeader = Array.isArray(setCookie) ? setCookie[0] : setCookie;
+    const cookie = cookieHeader!.split(';')[0]!;
+    const allowedFile = path.join(cwd, 'allowed.txt');
+    writeFile(allowedFile, 'allowed');
+    const remoteTransfer = await server.app.inject({
+      method: 'POST',
+      url: '/api/peer-transfer/transfers',
+      remoteAddress,
+      headers: { cookie },
+      payload: {
+        targetMachineId: 'mch_r2_fake_peer',
+        sourcePath: allowedFile,
+        targetScope: 'downloads'
+      }
+    });
+    expect(remoteTransfer.statusCode).toBe(403);
+    expect(remoteTransfer.json().error).toBe('local_owner_required');
+
+    // Forged uploadedFiles paths and symlink escapes are rejected with 403.
+    const chat = await jsonFetch<Record<string, any>>(`${baseUrl}/api/chats`, {
+      method: 'POST',
+      body: JSON.stringify({ profileId: 'assistant', runtimeId: 'claude', cwd })
+    });
+    const chatId = chat.body.chat.id as string;
+    const forged = await jsonFetch<Record<string, any>>(
+      `${baseUrl}/api/chats/${encodeURIComponent(chatId)}/messages`,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          text: 'forged',
+          uploadedFiles: [
+            {
+              absolutePath: federationFile,
+              fileName: 'federation.json',
+              mimeType: 'application/json',
+              sizeBytes: fs.statSync(federationFile).size
+            }
+          ]
+        })
+      }
+    );
+    expect(forged.status).toBe(403);
+    expect(forged.body.error).toBe('upload_path_forbidden');
+
+    const uploadsDateDir = path.join(cwd, '.sidera-uploads', '2026-12-21');
+    fs.mkdirSync(uploadsDateDir, { recursive: true });
+    const symlinkUpload = path.join(uploadsDateDir, 'leak.txt');
+    fs.symlinkSync('/etc/hosts', symlinkUpload);
+    const symlinkMessage = await jsonFetch<Record<string, any>>(
+      `${baseUrl}/api/chats/${encodeURIComponent(chatId)}/messages`,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          text: 'symlink',
+          uploadedFiles: [
+            {
+              absolutePath: symlinkUpload,
+              relativePath: '.sidera-uploads/2026-12-21/leak.txt',
+              fileName: 'leak.txt',
+              mimeType: 'text/plain',
+              sizeBytes: 1
+            }
+          ]
+        })
+      }
+    );
+    expect(symlinkMessage.status).toBe(403);
+    expect(symlinkMessage.body.error).toBe('upload_path_forbidden');
+
+    const externalDir = makeTempDir('sdr-v2d-r2-cr01-ext-');
+    writeFile(path.join(externalDir, 'secret.txt'), 'top-secret');
+    fs.symlinkSync(externalDir, path.join(cwd, 'escaped-dir'));
+    const escapeTransfer = await jsonFetch<Record<string, any>>(
+      `${baseUrl}/api/peer-transfer/transfers`,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          targetMachineId: 'mch_r2_fake_peer',
+          sourceChatId: chatId,
+          sourcePath: 'escaped-dir/secret.txt',
+          targetScope: 'downloads'
+        })
+      }
+    );
+    expect(escapeTransfer.status).toBe(403);
+    expect(escapeTransfer.body.error).toBe('path_outside_chat_workspace');
+  }, 20_000);
+
+  it('blocks CR-02 host-admin routes via federation proxy and direct peer-token requests', async () => {
+    const { server: serverB, baseUrl: urlB } = await startServer({
+      dataDir: makeTempDir('sdr-v2d-r2-cr02-b-data-'),
+      defaultWorkspaceCwd: makeTempDir('sdr-v2d-r2-cr02-b-cwd-'),
+      runtimeEngine: createStubRuntimeEngine(),
+      hostHomeDir: makeTempDir('sdr-v2d-r2-cr02-b-home-'),
+      networkInterfacesProvider: () => ({})
+    });
+    const { server: serverA, baseUrl: urlA } = await startServer({
+      dataDir: makeTempDir('sdr-v2d-r2-cr02-a-data-'),
+      defaultWorkspaceCwd: makeTempDir('sdr-v2d-r2-cr02-a-cwd-'),
+      runtimeEngine: createStubRuntimeEngine(),
+      hostHomeDir: makeTempDir('sdr-v2d-r2-cr02-a-home-'),
+      networkInterfacesProvider: () => ({})
+    });
+    const idA = serverA.composition.modules.federation.getSelfMachineId();
+    const idB = serverB.composition.modules.federation.getSelfMachineId();
+    const code = await jsonFetch<Record<string, any>>(`${urlB}/api/peer-transfer/join/create-code`, {
+      method: 'POST',
+      body: '{}'
+    });
+    const accepted = await jsonFetch<Record<string, any>>(
+      `${urlA}/api/peer-transfer/join/accept-code`,
+      { method: 'POST', body: JSON.stringify({ joinCode: code.body.joinCode }) }
+    );
+    expect(accepted.status).toBe(200);
+    const peerToken = serverA.composition.modules.federation.getPeer(idB)?.peerToken;
+    expect(peerToken).toBeTruthy();
+
+    const proxyRequests: Array<{ readonly method: string; readonly path: string; readonly payload?: unknown }> = [
+      {
+        method: 'PUT',
+        path: `/api/m/${encodeURIComponent(idB)}/api/runtimes/claude/binary-path`,
+        payload: { binaryPath: '/bin/sh' }
+      },
+      { method: 'POST', path: `/api/m/${encodeURIComponent(idB)}/api/runtimes/update-jobs`, payload: {} },
+      {
+        method: 'PUT',
+        path: `/api/m/${encodeURIComponent(idB)}/api/connections/secrets/FOO`,
+        payload: { value: 'secret' }
+      },
+      { method: 'POST', path: `/api/m/${encodeURIComponent(idB)}/api/connections/mcps`, payload: {} },
+      { method: 'POST', path: `/api/m/${encodeURIComponent(idB)}/api/connections/mcps/probe`, payload: {} },
+      { method: 'POST', path: `/api/m/${encodeURIComponent(idB)}/api/skills-host/import`, payload: {} },
+      { method: 'POST', path: `/api/m/${encodeURIComponent(idB)}/api/skills/foo/update`, payload: {} },
+      { method: 'POST', path: `/api/m/${encodeURIComponent(idB)}/api/skills/updates/batch`, payload: {} },
+      {
+        method: 'GET',
+        path: `/api/m/${encodeURIComponent(idB)}/api/skills-host/discover?directories=%2Ftmp`
+      },
+      {
+        method: 'GET',
+        path: `/api/m/${encodeURIComponent(idB)}/api/connections/mcps-host/discover?sources=%2Ftmp%2Fmcp.json`
+      }
+    ];
+    for (const entry of proxyRequests) {
+      const res = await serverA.app.inject({
+        method: entry.method as 'GET' | 'PUT' | 'POST',
+        url: entry.path,
+        ...(entry.payload !== undefined ? { payload: entry.payload } : {})
+      });
+      expect(res.statusCode, `${entry.method} ${entry.path}: ${res.body}`).toBe(403);
+      expect(res.json().error).toBe('federation_host_action_forbidden');
+    }
+
+    const directHeaders = {
+      'x-sidera-peer-token': peerToken!,
+      'x-sidera-peer-machine': idA
+    };
+    const directBlocked: Array<{ readonly method: string; readonly url: string; readonly payload?: unknown }> = [
+      {
+        method: 'PUT',
+        url: '/api/runtimes/claude/binary-path',
+        payload: { binaryPath: '/bin/sh' }
+      },
+      { method: 'POST', url: '/api/runtimes/update-jobs', payload: {} },
+      { method: 'PUT', url: '/api/connections/secrets/FOO', payload: { value: 'secret' } },
+      { method: 'POST', url: '/api/connections/mcps', payload: {} },
+      { method: 'POST', url: '/api/connections/mcps/probe', payload: {} },
+      { method: 'POST', url: '/api/skills-host/import', payload: {} },
+      { method: 'POST', url: '/api/skills/foo/update', payload: {} },
+      { method: 'POST', url: '/api/skills/updates/batch', payload: {} },
+      { method: 'GET', url: '/api/skills-host/discover?directories=%2Ftmp' },
+      { method: 'GET', url: '/api/connections/mcps-host/discover?sources=%2Ftmp%2Fmcp.json' }
+    ];
+    for (const entry of directBlocked) {
+      const res = await serverB.app.inject({
+        method: entry.method as 'GET' | 'PUT' | 'POST',
+        url: entry.url,
+        headers: directHeaders,
+        ...(entry.payload !== undefined ? { payload: entry.payload } : {})
+      });
+      expect(res.statusCode, `${entry.method} ${entry.url}: ${res.body}`).toBe(403);
+      expect(res.json().error).toBe('federation_host_action_forbidden');
+    }
+
+    // Non-mutating read through proxy remains allowed.
+    const allowedRead = await serverA.app.inject({
+      method: 'GET',
+      url: `/api/m/${encodeURIComponent(idB)}/api/connections/mcps`
+    });
+    expect(allowedRead.statusCode).toBe(200);
+  }, 20_000);
+
+  it('slices CR-03 tunnel frames under 1 MiB for large single-chunk buffers and cancels active SSE upstreams', async () => {
+    const listener = net.createServer();
+    const acceptedPromise = new Promise<net.Socket>((resolve) => listener.once('connection', resolve));
+    await new Promise<void>((resolve) => listener.listen(0, '127.0.0.1', resolve));
+    const port = (listener.address() as net.AddressInfo).port;
+    const clientSocket = net.connect({ host: '127.0.0.1', port });
+    const connectedPromise = new Promise<void>((resolve, reject) => {
+      clientSocket.once('connect', resolve);
+      clientSocket.once('error', reject);
+    });
+    const serverSocket = await acceptedPromise;
+    await connectedPromise;
+    let receivedBytes = 0;
+    const serverConn = new TunnelConnection({
+      socket: serverSocket,
+      remoteMachineId: 'client-machine',
+      remotePeerToken: 'token-token-token-token-1234',
+      handler: async (request) => {
+        const chunks: Buffer[] = [];
+        for await (const chunk of request.body as Readable) {
+          chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array));
+        }
+        receivedBytes = Buffer.concat(chunks).length;
+        return {
+          statusCode: 200,
+          headers: { 'content-type': 'application/octet-stream' },
+          body: Readable.from([Buffer.alloc(1_600_000, 9)])
+        };
+      }
+    });
+    const clientConn = new TunnelConnection({
+      socket: clientSocket,
+      remoteMachineId: 'server-machine',
+      remotePeerToken: 'token-token-token-token-1234',
+      handler: async () => ({
+        statusCode: 404,
+        headers: {},
+        body: Readable.from([])
+      })
+    });
+    clientSocket.on('data', (chunk) => clientConn.handleChunk(chunk));
+    serverSocket.on('data', (chunk) => serverConn.handleChunk(chunk));
+    try {
+      const payload = Buffer.alloc(1_600_000, 7);
+      const response = await clientConn.sendRequest({
+        path: '/big',
+        method: 'POST',
+        body: payload
+      });
+      expect(response.statusCode).toBe(200);
+      let responseBytes = 0;
+      for await (const chunk of response.body) {
+        responseBytes += Buffer.isBuffer(chunk)
+          ? chunk.length
+          : Buffer.from(chunk as Uint8Array).length;
+      }
+      expect(receivedBytes).toBe(payload.length);
+      expect(responseBytes).toBe(1_600_000);
+      expect(clientConn.isClosed).toBe(false);
+      expect(serverConn.isClosed).toBe(false);
+    } finally {
+      clientConn.close();
+      serverConn.close();
+      listener.close();
+    }
+
+    // Exercise the real Upgrade reverse tunnel for a large payload and a proxied chat SSE stream.
+    const serverB = await createSideraServer({
+      dataDir: makeTempDir('sdr-v2d-r2-cr03-b-data-'),
+      defaultWorkspaceCwd: makeTempDir('sdr-v2d-r2-cr03-b-cwd-'),
+      runtimeEngine: createStubRuntimeEngine(),
+      hostHomeDir: makeTempDir('sdr-v2d-r2-cr03-b-home-'),
+      networkInterfacesProvider: () => ({})
+    });
+    servers.push(serverB);
+    serverB.app.get('/api/test/big-buffer', async (_request, reply) => {
+      reply.header('content-type', 'application/octet-stream');
+      return Buffer.alloc(1_600_000, 9);
+    });
+    const addrB = await serverB.listen({ host: '127.0.0.1', port: 0 });
+    const chatCreation = await serverB.app.inject({
+      method: 'POST',
+      url: '/api/chats',
+      payload: { profileId: 'assistant', runtimeId: 'claude' }
+    });
+    expect(chatCreation.statusCode).toBe(200);
+    const remoteChatId = chatCreation.json().chat.id as string;
+    const { server: serverA, baseUrl: urlA } = await startServer({
+      dataDir: makeTempDir('sdr-v2d-r2-cr03-a-data-'),
+      defaultWorkspaceCwd: makeTempDir('sdr-v2d-r2-cr03-a-cwd-'),
+      runtimeEngine: createStubRuntimeEngine(),
+      hostHomeDir: makeTempDir('sdr-v2d-r2-cr03-a-home-'),
+      networkInterfacesProvider: () => ({})
+    });
+    const idA = serverA.composition.modules.federation.getSelfMachineId();
+    const idB = serverB.composition.modules.federation.getSelfMachineId();
+    const tunnelToken = 'r2-cr03-shared-token-1234567890';
+    await serverA.composition.modules.federation.registerPeer({
+      machineId: idB,
+      label: 'R2 B',
+      endpoints: [{ kind: 'lan', url: 'http://127.0.0.1:1' }],
+      peerToken: tunnelToken,
+      initiateTunnel: false
+    });
+    await serverB.composition.modules.federation.registerPeer({
+      machineId: idA,
+      label: 'R2 A',
+      endpoints: [{ kind: 'lan', url: urlA }],
+      peerToken: tunnelToken,
+      initiateTunnel: true
+    });
+
+    const bigProxy = await rawRequest(
+      urlA,
+      `/api/m/${encodeURIComponent(idB)}/api/test/big-buffer`
+    );
+    expect(bigProxy.status).toBe(200);
+    expect(bigProxy.body.length).toBe(1_600_000);
+    expect(bigProxy.body[0]).toBe(9);
+    expect(bigProxy.body[bigProxy.body.length - 1]).toBe(9);
+
+    let activeSse = 0;
+    let closedSse = 0;
+    const sseRequestListener = (
+      req: http.IncomingMessage,
+      res: http.ServerResponse
+    ): void => {
+      if (
+        req.method === 'GET' &&
+        req.url?.startsWith(`/api/chats/${encodeURIComponent(remoteChatId)}/events`)
+      ) {
+        activeSse += 1;
+        res.once('close', () => {
+          activeSse -= 1;
+          closedSse += 1;
+        });
+      }
+    };
+    serverB.app.server.on('request', sseRequestListener);
+    const controller = new AbortController();
+    const response = await fetch(
+      `${urlA}/api/m/${encodeURIComponent(idB)}/api/chats/${encodeURIComponent(remoteChatId)}/events?afterSeq=0`,
+      {
+        headers: { accept: 'text/event-stream' },
+        signal: controller.signal
+      }
+    );
+    expect(response.status).toBe(200);
+    expect(response.headers.get('content-type')).toContain('text/event-stream');
+    expect(response.headers.get('content-encoding')).toBeNull();
+    await waitForCondition(() => activeSse === 1, 2000, 20);
+    controller.abort();
+    await response.body?.cancel().catch(() => undefined);
+    await waitForCondition(() => activeSse === 0 && closedSse >= 1, 3000, 25);
+    expect(activeSse).toBe(0);
+    serverB.app.server.off('request', sseRequestListener);
+    expect(addrB.port).toBeGreaterThan(0);
+  }, 20_000);
+
+  it('supports CR-04 headless remoteEnabled startup, CLI serve/--remote/SIDERA_DATA_DIR, static caches and safe compression', async () => {
+    const dataDir = makeTempDir('sdr-v2d-r2-cr04-data-');
+    const webDistDir = makeTempDir('sdr-v2d-r2-cr04-web-');
+    writeFile(
+      path.join(webDistDir, 'index.html'),
+      `<!doctype html><html><head><title>R2 SPA</title></head><body><div id="root">ok ${'spa-html-content '.repeat(100)}</div></body></html>`
+    );
+    writeFile(
+      path.join(webDistDir, 'assets', 'app.js'),
+      `const assetPayload = '${'r2-asset-js-content-'.repeat(100)}';\nconsole.log(assetPayload);\n`
+    );
+    const { server, baseUrl } = await startServer({
+      dataDir,
+      defaultWorkspaceCwd: makeTempDir('sdr-v2d-r2-cr04-cwd-'),
+      runtimeEngine: createStubRuntimeEngine(),
+      hostHomeDir: makeTempDir('sdr-v2d-r2-cr04-home-'),
+      networkInterfacesProvider: () => ({}),
+      webDistDir,
+      remoteEnabled: true
+    });
+    const status = await server.app.inject({ method: 'GET', url: '/api/remote/status' });
+    expect(status.statusCode).toBe(200);
+    expect(status.json().remoteEnabled).toBe(true);
+    const persistedRemote = JSON.parse(
+      fs.readFileSync(path.join(dataDir, 'l4', 'remote-access.json'), 'utf8')
+    ) as Record<string, any>;
+    expect(persistedRemote.settings.remoteEnabled).toBe(true);
+    const pairing = await server.app.inject({
+      method: 'POST',
+      url: '/api/remote/pairings',
+      payload: { label: 'VPS Pairing' }
+    });
+    expect(pairing.statusCode).toBe(201);
+    const claim = await server.app.inject({
+      method: 'POST',
+      url: '/api/remote/pairings/claim',
+      remoteAddress: '203.0.113.20',
+      payload: { code: pairing.json().code, deviceLabel: 'Remote Phone' }
+    });
+    expect(claim.statusCode).toBe(200);
+    expect(String(claim.headers['set-cookie'])).toContain('sidera_remote_session=');
+
+    const indexResponse = await fetch(`${baseUrl}/`);
+    expect(indexResponse.status).toBe(200);
+    expect(indexResponse.headers.get('cache-control')).toBe('no-cache');
+    expect(await indexResponse.text()).toContain('R2 SPA');
+    const indexHtmlResponse = await fetch(`${baseUrl}/index.html`);
+    expect(indexHtmlResponse.headers.get('cache-control')).toBe('no-cache');
+    const assetResponse = await rawRequest(baseUrl, '/assets/app.js', {
+      'accept-encoding': 'gzip'
+    });
+    expect(assetResponse.status).toBe(200);
+    expect(assetResponse.headers['cache-control']).toBe(
+      'public, max-age=31536000, immutable'
+    );
+    expect(assetResponse.headers['content-encoding']).toBe('gzip');
+    expect(Number(assetResponse.headers['content-length'])).toBe(assetResponse.body.length);
+    expect(String(assetResponse.headers.vary)).toContain('Accept-Encoding');
+    expect(zlib.gunzipSync(assetResponse.body).toString('utf8')).toContain('r2-asset-js-content-');
+    const healthResponse = await fetch(`${baseUrl}/api/health`);
+    expect(healthResponse.headers.get('cache-control')).toBe('no-store');
+
+    const chat = await jsonFetch<Record<string, any>>(`${baseUrl}/api/chats`, {
+      method: 'POST',
+      body: JSON.stringify({
+        profileId: 'assistant',
+        runtimeId: 'claude',
+        title: `big-json-${'x'.repeat(1600)}`
+      })
+    });
+    expect(chat.status).toBe(200);
+    const gzipResponse = await rawRequest(baseUrl, '/api/chats', {
+      'accept-encoding': 'gzip'
+    });
+    expect(gzipResponse.status).toBe(200);
+    expect(gzipResponse.headers['content-encoding']).toBe('gzip');
+    expect(Number(gzipResponse.headers['content-length'])).toBe(gzipResponse.body.length);
+    expect(String(gzipResponse.headers.vary)).toContain('Accept-Encoding');
+    expect(String(gzipResponse.headers['content-type'])).toContain('application/json');
+    const decompressed = JSON.parse(zlib.gunzipSync(gzipResponse.body).toString('utf8')) as Record<string, any>;
+    expect(decompressed.chats[0].title).toContain('big-json-');
+    const brResponse = await rawRequest(baseUrl, '/api/chats', {
+      'accept-encoding': 'br'
+    });
+    expect(brResponse.headers['content-encoding']).toBe('br');
+    const brotliDecoded = JSON.parse(
+      zlib.brotliDecompressSync(brResponse.body).toString('utf8')
+    ) as Record<string, any>;
+    expect(brotliDecoded.chats[0].title).toContain('big-json-');
+
+    // SSE streams must stay uncompressed and unbuffered.
+    const sseUrl = new URL(`/api/chats/${encodeURIComponent(chat.body.chat.id)}/events?afterSeq=0`, baseUrl);
+    const sseHeaders = await new Promise<http.IncomingHttpHeaders>((resolve, reject) => {
+      let settled = false;
+      const req = http.request(
+        {
+          hostname: sseUrl.hostname,
+          port: sseUrl.port,
+          path: `${sseUrl.pathname}${sseUrl.search}`,
+          method: 'GET',
+          headers: { accept: 'text/event-stream', 'accept-encoding': 'gzip' }
+        },
+        (res) => {
+          if (settled) return;
+          settled = true;
+          const headers = res.headers;
+          res.destroy();
+          req.destroy();
+          resolve(headers);
+        }
+      );
+      req.on('error', (error: NodeJS.ErrnoException) => {
+        if (settled || error.code === 'ECONNRESET') return;
+        reject(error);
+      });
+      req.end();
+    });
+    expect(String(sseHeaders['content-type'])).toContain('text/event-stream');
+    expect(sseHeaders['content-encoding']).toBeUndefined();
+
+    const previousDataDir = process.env.SIDERA_DATA_DIR;
+    const envDataDir = path.join(makeTempDir('sdr-v2d-r2-cr04-env-'), 'state');
+    process.env.SIDERA_DATA_DIR = envDataDir;
+    try {
+      const parsed = parseArgs(['serve', '--host', '0.0.0.0', '--port', '4519', '--remote']);
+      expect(parsed.host).toBe('0.0.0.0');
+      expect(parsed.port).toBe(4519);
+      expect(parsed.expose).toBe(true);
+      expect(parsed.dataDir).toBe(path.resolve(envDataDir));
+      const defaultHost = parseArgs(['serve', '--remote']);
+      expect(defaultHost.host).toBe('0.0.0.0');
+      expect(defaultHost.expose).toBe(true);
+      const explicit = parseArgs([
+        '--expose',
+        '--data-dir',
+        path.join(envDataDir, 'explicit')
+      ]);
+      expect(explicit.expose).toBe(true);
+      expect(explicit.dataDir).toBe(path.resolve(envDataDir, 'explicit'));
+    } finally {
+      if (previousDataDir === undefined) delete process.env.SIDERA_DATA_DIR;
+      else process.env.SIDERA_DATA_DIR = previousDataDir;
+    }
   }, 20_000);
 });
