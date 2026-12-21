@@ -29,6 +29,7 @@ import { HttpError } from './shared/http-errors.js';
 import { createOarVersionChecker, type OarVersionCheckerPort } from './shared/oar-version-checker.js';
 import { createRoleMetadataStore, type RoleMetadataStore } from './shared/role-metadata-store.js';
 import type { ShareCliPort } from './shared/share-ports.js';
+import type { TerminalChatLookupPort } from './shared/terminal-ports.js';
 import type {
   LocalAppLauncherPort,
   LocalAppsProviderPort,
@@ -58,6 +59,11 @@ import {
   createWorkspaceDrawerModule,
   type WorkspaceDrawerModule
 } from './modules/workspace-drawer/index.js';
+import {
+  createWorkspaceTerminalModule,
+  type PtySpawner as WorkspaceTerminalPtySpawner,
+  type WorkspaceTerminalModule
+} from './modules/workspace-terminal/index.js';
 
 export interface SideraServerOptions {
   readonly dataDir: string;
@@ -75,6 +81,9 @@ export interface SideraServerOptions {
   readonly localAppLauncher?: LocalAppLauncherPort;
   readonly localAppsProvider?: LocalAppsProviderPort;
   readonly cliToken?: string;
+  readonly workspaceTerminalPtySpawner?: WorkspaceTerminalPtySpawner;
+  readonly workspaceTerminalRingBufferBytes?: number;
+  readonly workspaceTerminalExitKillDelayMs?: number;
 }
 
 export interface SideraCompositionModules {
@@ -87,6 +96,7 @@ export interface SideraCompositionModules {
   readonly taskSpace: TaskSpaceModule;
   readonly shares: SharesModule;
   readonly workspaceDrawer: WorkspaceDrawerModule;
+  readonly workspaceTerminal: WorkspaceTerminalModule;
 }
 
 export interface SideraComposition {
@@ -288,6 +298,30 @@ export async function createSideraComposition(
       ? { localAppsProvider: options.localAppsProvider }
       : {})
   });
+  const terminalChatLookup: TerminalChatLookupPort = {
+    async lookupChat(chatId: string) {
+      const state = await workspace.sessionStore.loadSessionState(chatId);
+      if (!state) return { exists: false, unbound: false, cwd: null };
+      const metadata = chatMetadataStore.get(chatId);
+      const unbound = metadata?.unbound === true;
+      const cwd = unbound ? null : (metadata?.workspaceCwd ?? state.cwd);
+      return { exists: true, unbound, cwd };
+    }
+  };
+  const workspaceTerminalModule = createWorkspaceTerminalModule({
+    chatLookup: terminalChatLookup,
+    allowedRoots,
+    env: runtimeHostEnv,
+    ...(options.workspaceTerminalPtySpawner !== undefined
+      ? { ptySpawner: options.workspaceTerminalPtySpawner }
+      : {}),
+    ...(options.workspaceTerminalRingBufferBytes !== undefined
+      ? { ringBufferBytes: options.workspaceTerminalRingBufferBytes }
+      : {}),
+    ...(options.workspaceTerminalExitKillDelayMs !== undefined
+      ? { exitKillDelayMs: options.workspaceTerminalExitKillDelayMs }
+      : {})
+  });
 
   installCliShim(dataDir);
   writeDaemonInfo(dataDir, {
@@ -304,7 +338,8 @@ export async function createSideraComposition(
     chats: chatsModule,
     taskSpace: taskSpaceModule,
     shares: sharesModule,
-    workspaceDrawer: workspaceDrawerModule
+    workspaceDrawer: workspaceDrawerModule,
+    workspaceTerminal: workspaceTerminalModule
   };
 
   let disposePromise: Promise<void> | null = null;
@@ -328,6 +363,11 @@ export async function createSideraComposition(
     dispose(): Promise<void> {
       if (disposePromise !== null) return disposePromise;
       disposePromise = (async () => {
+        try {
+          await modules.workspaceTerminal.dispose();
+        } catch {
+          // Best-effort terminal process-group cleanup.
+        }
         try {
           modules.taskSpace.dispose();
         } catch {

@@ -59,6 +59,12 @@ function isHostMutatingAdminRoute(method: string, pathname: string): boolean {
   if (upperMethod === 'POST' && /^\/api\/chats\/[^/]+\/shell\/?$/.test(pathname)) return true;
   if (upperMethod === 'POST' && /^\/api\/system\/pick-path\/?$/.test(pathname)) return true;
   if (upperMethod === 'POST' && /^\/api\/workspace\/open-local\/?$/.test(pathname)) return true;
+  if (
+    /^\/api\/chats\/[^/]+\/terminals(?:\/|$)/.test(pathname) ||
+    /^\/api\/workspace-terminals(?:\/|$)/.test(pathname)
+  ) {
+    return true;
+  }
   return false;
 }
 
@@ -142,6 +148,18 @@ export async function buildSideraApp(
     request.accessContext = context;
     const pathname = normalizeUrlPath(request.raw.url);
     if (!isApiPath(pathname)) return;
+    if (
+      /^\/api\/chats\/[^/]+\/terminals(?:\/|$)/.test(pathname) ||
+      /^\/api\/workspace-terminals(?:\/|$)/.test(pathname)
+    ) {
+      if (context.authMode !== 'local_loopback') {
+        return reply.code(403).send({
+          error: 'local_owner_required',
+          message: 'Interactive workspace terminals require local loopback human access'
+        });
+      }
+      return;
+    }
     if (pathname === '/api/cli' || pathname.startsWith('/api/cli/')) {
       if (context.authMode !== 'local_loopback') {
         return reply.code(403).send({
@@ -219,6 +237,7 @@ export async function buildSideraApp(
   composition.modules.taskSpace.register(app);
   composition.modules.shares.register(app);
   composition.modules.workspaceDrawer.register(app);
+  composition.modules.workspaceTerminal.register(app);
 
   let staticEnabled = false;
   if (options.webDistDir !== undefined) {

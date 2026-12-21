@@ -456,7 +456,13 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
     if (existing) return existing;
     const metadata = ensureMetadataForState(session.state);
     sessions.set(session.id, session);
-    if (!metadata.unbound && session.state.cwd) allowedRoots.registerRoot(session.state.cwd);
+    if (
+      !metadata.unbound &&
+      session.state.cwd &&
+      !allowedRoots.isAllowedRoot(session.state.cwd)
+    ) {
+      allowedRoots.registerRoot(session.state.cwd);
+    }
     const hub = ensureHub(session.id);
     const unsubscribe = session.events((event: AgentSessionEvent) => {
       hub.append({ ...(event as unknown as Record<string, unknown>), sessionId: session.id });
@@ -598,6 +604,16 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
     }
     const queued = await session.enqueue({ text });
     return { mode: 'queued', sessionId: chatId, queued };
+  };
+
+  const waitForRuntimeIdle = async (
+    sessionId: string,
+    timeoutMs: number
+  ): Promise<void> => {
+    const startedAt = Date.now();
+    while (runtimeStatus.isRunning(sessionId) && Date.now() - startedAt < timeoutMs) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
   };
 
   const readTranscript = async (chatId: string): Promise<ChatTranscriptSnapshot | null> => {
@@ -992,6 +1008,9 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
         if (body.markRead === true) {
           patch.lastReadAt = now;
           patch.unreadCompletedAt = null;
+        } else if (body.markRead === false) {
+          patch.lastReadAt = null;
+          patch.unreadCompletedAt = now;
         }
         const metadata = metadataStore.upsert(id, patch);
         const summary = buildSummary(session.state, metadata, isRunning(id));
@@ -1256,6 +1275,181 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
           { ...(images !== undefined ? { images } : {}) }
         );
         return reply.code(202).send({ mode: 'queued', queued });
+      });
+
+      app.post('/api/chats/:id/side-question', async (request) => {
+        const id = requireParam(request.params, 'id');
+        const session = await ensureSession(id);
+        const body = asRecord(request.body);
+        if (typeof body.question !== 'string' || body.question.trim().length === 0) {
+          throw badRequest('question must be a non-empty string');
+        }
+        if (body.question.includes('\0')) {
+          throw badRequest('question must not contain NUL bytes');
+        }
+        let timeoutMs = 60_000;
+        if (body.timeoutMs !== undefined) {
+          if (
+            typeof body.timeoutMs !== 'number' ||
+            !Number.isFinite(body.timeoutMs) ||
+            body.timeoutMs <= 0
+          ) {
+            throw badRequest('timeoutMs must be a positive number');
+          }
+          timeoutMs = Math.round(body.timeoutMs);
+        }
+        if (body.model !== undefined && typeof body.model !== 'string') {
+          throw badRequest('model must be a string');
+        }
+        const model =
+          typeof body.model === 'string' && body.model.trim().length > 0
+            ? body.model.trim()
+            : undefined;
+        return session.askSideQuestion(body.question, {
+          ...(model !== undefined ? { model } : {}),
+          timeoutMs
+        });
+      });
+
+      app.patch('/api/chats/:id/queue/:queueId', async (request) => {
+        const id = requireParam(request.params, 'id');
+        const queueId = requireParam(request.params, 'queueId');
+        const session = await ensureSession(id);
+        const body = asRecord(request.body);
+        if (typeof body.text !== 'string' || body.text.trim().length === 0) {
+          throw badRequest('text must be a non-empty string');
+        }
+        const existing = session.state.queuedInputs.find(
+          (item) => item.queueId === queueId
+        );
+        if (!existing) {
+          throw notFound(
+            `Queued message not found: ${queueId}`,
+            'queue_item_not_found'
+          );
+        }
+        const withdrawResult = await session.withdraw(queueId);
+        if (!withdrawResult.withdrawn) {
+          throw notFound(
+            `Queued message not found: ${queueId}`,
+            'queue_item_not_found'
+          );
+        }
+        const queued = await session.enqueue(
+          {
+            text: body.text,
+            ...(existing.attachments ? { attachments: existing.attachments } : {})
+          },
+          existing.images ? { images: existing.images } : undefined
+        );
+        return {
+          updated: true,
+          queueId,
+          newQueueId: queued.queueId,
+          queued,
+          queuedInputs: session.state.queuedInputs
+        };
+      });
+
+      app.post('/api/chats/:id/queue/:queueId/steer', async (request) => {
+        const id = requireParam(request.params, 'id');
+        const queueId = requireParam(request.params, 'queueId');
+        const session = await ensureSession(id);
+        const existing = session.state.queuedInputs.find(
+          (item) => item.queueId === queueId
+        );
+        if (!existing) {
+          throw notFound(
+            `Queued message not found: ${queueId}`,
+            'queue_item_not_found'
+          );
+        }
+        const withdrawResult = await session.withdraw(queueId);
+        if (!withdrawResult.withdrawn) {
+          throw notFound(
+            `Queued message not found: ${queueId}`,
+            'queue_item_not_found'
+          );
+        }
+        const outcome = await session.steer(
+          existing.text,
+          existing.images ? { images: existing.images } : undefined
+        );
+        if (outcome.accepted) {
+          return {
+            mode: 'steered',
+            steered: true,
+            fallback: false,
+            queueId,
+            outcome,
+            queuedInputs: session.state.queuedInputs
+          };
+        }
+        const hub = ensureHub(id);
+        if (outcome.code === 'unsupported') {
+          const interruptOutcome = await session.interrupt();
+          await waitForRuntimeIdle(id, 4000);
+          await new Promise((resolve) => setTimeout(resolve, 25));
+          const inputId = randomUUID();
+          launchBackgroundSend(
+            session,
+            hub,
+            {
+              text: existing.text,
+              ...(existing.attachments ? { attachments: existing.attachments } : {})
+            },
+            {
+              inputId,
+              ...(existing.images ? { images: existing.images } : {})
+            }
+          );
+          return {
+            mode: 'interrupted_resend',
+            steered: false,
+            fallback: true,
+            fallbackReason: 'interrupt_send',
+            queueId,
+            interruptOutcome,
+            outcome,
+            inputId,
+            queuedInputs: session.state.queuedInputs
+          };
+        }
+        if (outcome.code === 'no_active_turn') {
+          const inputId = randomUUID();
+          launchBackgroundSend(
+            session,
+            hub,
+            {
+              text: existing.text,
+              ...(existing.attachments ? { attachments: existing.attachments } : {})
+            },
+            {
+              inputId,
+              ...(existing.images ? { images: existing.images } : {})
+            }
+          );
+          return {
+            mode: 'started',
+            steered: false,
+            fallback: false,
+            queueId,
+            outcome,
+            inputId,
+            queuedInputs: session.state.queuedInputs
+          };
+        }
+        await session.enqueue(
+          {
+            text: existing.text,
+            ...(existing.attachments ? { attachments: existing.attachments } : {})
+          },
+          existing.images ? { images: existing.images } : undefined
+        );
+        throw conflict(
+          outcome.reason ?? 'Unable to steer queued message',
+          outcome.code ?? 'steer_failed'
+        );
       });
 
       app.delete('/api/chats/:id/queue/:queueId', async (request) => {

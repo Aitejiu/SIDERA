@@ -16,8 +16,19 @@ import {
   X
 } from 'lucide-react';
 import { apiFetch, apiRequest, errorMessage } from '../shared/api';
+import { ContextMenuHost } from '../shared/context-menu';
+import {
+  clampPaneSize,
+  readStoredPaneSize,
+  storePaneSize
+} from '../shared/pane-resizer';
+import { matchPinyin } from '../shared/pinyin-match';
 import type {
+  AgentProfile,
+  ChatListResponse,
+  ChatSummary,
   RemoteStatus,
+  RolesResponse,
   TaskSpaceListResponse
 } from '../shared/types';
 import {
@@ -118,6 +129,18 @@ export function WorkbenchShell(): React.ReactElement {
   const [taskBadgeCount, setTaskBadgeCount] = React.useState(0);
   const [chatCreateNonce, setChatCreateNonce] = React.useState(0);
   const [taskCreateNonce, setTaskCreateNonce] = React.useState(0);
+  const [sidebarCollapsed, setSidebarCollapsed] = React.useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem('sidera.sidebarCollapsed') === '1';
+    } catch {
+      return false;
+    }
+  });
+  const [sidebarWidth, setSidebarWidthState] = React.useState<number>(() =>
+    readStoredPaneSize('sidera.sidebarWidth', 276, 220, 440)
+  );
+  const [paletteChats, setPaletteChats] = React.useState<readonly ChatSummary[]>([]);
+  const [paletteRoles, setPaletteRoles] = React.useState<readonly AgentProfile[]>([]);
   const [pairToken] = React.useState<string | null>(() => {
     if (typeof window === 'undefined') return null;
     try {
@@ -204,16 +227,60 @@ export function WorkbenchShell(): React.ReactElement {
     };
   }, [status?.authMode, activeSectionState, remoteModalOpen]);
 
+  const toggleSidebar = React.useCallback((): void => {
+    setSidebarCollapsed((previous) => {
+      const next = !previous;
+      try {
+        window.localStorage.setItem('sidera.sidebarCollapsed', next ? '1' : '0');
+      } catch {
+        // Best-effort persistence.
+      }
+      return next;
+    });
+  }, []);
+
+  const setSidebarWidth = React.useCallback((next: number): void => {
+    const clamped = clampPaneSize(next, 220, 440);
+    setSidebarWidthState(clamped);
+    storePaneSize('sidera.sidebarWidth', clamped);
+  }, []);
+
   React.useEffect(() => {
     const onKeyDown = (event: KeyboardEvent): void => {
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
         event.preventDefault();
         setCommandOpen((previous) => !previous);
+        return;
+      }
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'b') {
+        event.preventDefault();
+        toggleSidebar();
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, []);
+  }, [toggleSidebar]);
+
+  React.useEffect(() => {
+    if (!commandOpen) return;
+    let cancelled = false;
+    void (async () => {
+      const [chatsRes, rolesRes] = await Promise.allSettled([
+        apiFetch<ChatListResponse>('/api/chats'),
+        apiFetch<RolesResponse>('/api/roles')
+      ]);
+      if (cancelled) return;
+      if (chatsRes.status === 'fulfilled' && Array.isArray(chatsRes.value?.chats)) {
+        setPaletteChats(chatsRes.value.chats);
+      }
+      if (rolesRes.status === 'fulfilled' && Array.isArray(rolesRes.value?.roles)) {
+        setPaletteRoles(rolesRes.value.roles);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [commandOpen]);
 
   React.useEffect(() => {
     if (!commandOpen) return;
@@ -331,10 +398,37 @@ export function WorkbenchShell(): React.ReactElement {
     );
   }
 
+  const openChatFromShell = (chatId: string): void => {
+    try {
+      window.localStorage.setItem('sidera.pendingChatId', chatId);
+      window.dispatchEvent(new CustomEvent('sidera:open-chat', { detail: { chatId } }));
+    } catch {
+      // Best-effort event dispatch.
+    }
+    setActiveSection('chats');
+  };
+
+  const projectMap = new Map<string, { readonly label: string; readonly path: string; readonly chatId: string }>();
+  const branchMap = new Map<string, { readonly label: string; readonly branch: string; readonly chatId: string }>();
+  for (const chat of paletteChats) {
+    if (chat.archived) continue;
+    const projectPath = chat.repoRoot ?? chat.worktreePath ?? chat.cwd ?? '';
+    if (typeof projectPath === 'string' && projectPath.length > 0) {
+      const label = projectPath.replace(/\/+$/, '').split('/').pop() || projectPath;
+      if (!projectMap.has(projectPath)) {
+        projectMap.set(projectPath, { label, path: projectPath, chatId: chat.id });
+      }
+    }
+    if (chat.branch && !branchMap.has(chat.branch)) {
+      branchMap.set(chat.branch, { label: chat.branch, branch: chat.branch, chatId: chat.id });
+    }
+  }
+
   const commandItems: readonly {
     readonly id: string;
     readonly label: string;
     readonly hint: string;
+    readonly category?: string;
     readonly icon: React.ReactElement;
     readonly run: () => void;
   }[] = [
@@ -342,8 +436,60 @@ export function WorkbenchShell(): React.ReactElement {
       id: `sec-${item.id}`,
       label: `切换到${item.label}`,
       hint: item.hint,
+      category: '快捷动作',
       icon: sectionIcon(item.id, 16),
       run: () => setActiveSection(item.id)
+    })),
+    {
+      id: 'toggle-sidebar',
+      label: sidebarCollapsed ? '展开侧栏' : '折叠侧栏',
+      hint: '侧栏宽度拖拽 & 全局 ⌘/Ctrl+B 折叠',
+      category: '快捷动作',
+      icon: <Columns3 size={16} aria-hidden="true" />,
+      run: toggleSidebar
+    },
+    ...paletteChats
+      .filter((chat) => !chat.archived)
+      .map((chat) => ({
+        id: `chat-${chat.id}`,
+        label: `会话：${chat.title || '未命名对话'}`,
+        hint: `${chat.runtimeId}${chat.branch ? ` · 🌿 ${chat.branch}` : ''}${
+          typeof chat.cwd === 'string' && chat.cwd.length > 0 ? ` · ${chat.cwd}` : ' · 日常对话'
+        }`,
+        category: '会话',
+        icon: <MessagesSquare size={16} aria-hidden="true" />,
+        run: () => openChatFromShell(chat.id)
+      })),
+    ...[...projectMap.values()].map((project) => ({
+      id: `project-${project.path}`,
+      label: `项目：${project.label}`,
+      hint: project.path,
+      category: '项目',
+      icon: <Columns3 size={16} aria-hidden="true" />,
+      run: () => openChatFromShell(project.chatId)
+    })),
+    ...[...branchMap.values()].map((branch) => ({
+      id: `branch-${branch.branch}`,
+      label: `分支：🌿 ${branch.branch}`,
+      hint: 'Worktree 分支会话直达',
+      category: '分支',
+      icon: <Columns3 size={16} aria-hidden="true" />,
+      run: () => openChatFromShell(branch.chatId)
+    })),
+    ...paletteRoles.map((role) => ({
+      id: `role-${role.id}`,
+      label: `智能体：${role.name}`,
+      hint: `${role.id}${role.description ? ` · ${role.description}` : ''}`,
+      category: '智能体',
+      icon: <Bot size={16} aria-hidden="true" />,
+      run: () => {
+        try {
+          window.localStorage.setItem('sidera.pendingRoleId', role.id);
+        } catch {
+          // Best-effort handoff.
+        }
+        setActiveSection('roles');
+      }
     })),
     {
       id: 'new-chat',
@@ -375,11 +521,9 @@ export function WorkbenchShell(): React.ReactElement {
     }
   ];
   const filteredCommands = commandItems.filter((item) => {
-    const keyword = commandQuery.trim().toLowerCase();
+    const keyword = commandQuery.trim();
     if (!keyword) return true;
-    return (
-      item.label.toLowerCase().includes(keyword) || item.hint.toLowerCase().includes(keyword)
-    );
+    return matchPinyin(`${item.label} ${item.hint}`, keyword);
   });
   const activeCommand =
     filteredCommands[Math.min(commandIndex, Math.max(0, filteredCommands.length - 1))];
@@ -397,12 +541,22 @@ export function WorkbenchShell(): React.ReactElement {
     taskBadgeCount,
     refreshStatus,
     openNewChat,
-    openNewTaskSpace
+    openNewTaskSpace,
+    sidebarCollapsed,
+    toggleSidebar,
+    sidebarWidth,
+    setSidebarWidth
   };
 
   return (
     <WorkbenchContext.Provider value={contextValue}>
-      <div className={`workbench width-${readingWidth}`} data-section={activeSectionState}>
+      <div
+        className={`workbench width-${readingWidth} ${
+          sidebarCollapsed ? 'sidebar-collapsed' : ''
+        }`}
+        data-section={activeSectionState}
+        style={{ ['--shelf-width' as string]: `${sidebarWidth}px` }}
+      >
         <nav className="rail" aria-label="主导航">
           <div className="rail-brand" title="SIDERA 工作台">
             <img src="/icons/sidera-icon.svg" alt="SIDERA" />
@@ -639,6 +793,7 @@ export function WorkbenchShell(): React.ReactElement {
 
         <NoticeHost />
         <ConfirmHost />
+        <ContextMenuHost />
       </div>
     </WorkbenchContext.Provider>
   );

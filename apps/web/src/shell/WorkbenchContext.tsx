@@ -26,6 +26,10 @@ export interface WorkbenchContextValue {
   readonly refreshStatus: () => Promise<void>;
   readonly openNewChat: () => void;
   readonly openNewTaskSpace: () => void;
+  readonly sidebarCollapsed: boolean;
+  readonly toggleSidebar: () => void;
+  readonly sidebarWidth: number;
+  readonly setSidebarWidth: (width: number) => void;
 }
 
 export const WorkbenchContext = React.createContext<WorkbenchContextValue | null>(null);

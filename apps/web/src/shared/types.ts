@@ -27,6 +27,9 @@ export interface RuntimeStaticCapabilities {
   readonly stopTask?: boolean;
   readonly fileChanges?: boolean;
   readonly nativeSessionFile?: boolean;
+  readonly sideQuestion?: boolean;
+  readonly ephemeral?: boolean;
+  readonly upgrade?: boolean;
   readonly historyInjection?: boolean;
   readonly mcpTransports?: readonly string[];
   readonly supportsMcpCredentials?: boolean;
@@ -62,14 +65,28 @@ export interface RuntimeProbeResult {
   readonly capabilities?: RuntimeStaticCapabilities;
 }
 
+export interface RuntimeModelOptionDetail {
+  readonly id: string;
+  readonly displayName?: string;
+  readonly description?: string;
+}
+
 export interface RuntimeModelEntry {
   readonly id: string;
   readonly label: string;
   readonly effortLevels?: readonly string[];
+  readonly effortDetails?: readonly RuntimeModelOptionDetail[];
   readonly defaultEffort?: string;
   readonly serviceTiers?: readonly string[];
+  readonly serviceTierDetails?: readonly RuntimeModelOptionDetail[];
+  readonly defaultServiceTier?: string;
   readonly supportsImages?: boolean;
   readonly contextWindow?: number;
+}
+
+export interface RuntimeModelsResponse {
+  readonly runtimeId: string;
+  readonly models: readonly RuntimeModelEntry[];
 }
 
 export interface RuntimeQuotaWindow {
@@ -91,6 +108,10 @@ export interface RuntimeUpdateInfo {
   readonly currentVersion?: string;
   readonly latestVersion?: string;
   readonly updateAvailable: boolean;
+  readonly channel?: string;
+  readonly source?: string;
+  readonly managedExternally?: boolean;
+  readonly unavailableReason?: string;
 }
 
 export interface RuntimeAuthStatus {
@@ -99,6 +120,7 @@ export interface RuntimeAuthStatus {
   readonly method?: string;
   readonly accountLabel?: string;
   readonly detail?: string;
+  readonly trainingOptIn?: boolean;
 }
 
 export interface RuntimeOverviewEntry {
@@ -329,6 +351,20 @@ export interface QueuedInput {
   readonly enqueuedAt: string;
 }
 
+export interface ShellRecordDto {
+  readonly id: string;
+  readonly command: string;
+  readonly cwd: string;
+  readonly exitCode: number | null;
+  readonly stdout: string;
+  readonly stderr: string;
+  readonly truncated: boolean;
+  readonly timedOut: boolean;
+  readonly startedAt: string;
+  readonly completedAt: string;
+  readonly durationMs: number;
+}
+
 export interface ChatSummary {
   readonly id: string;
   readonly sessionId: string;
@@ -338,13 +374,34 @@ export interface ChatSummary {
   readonly createdAt: string;
   readonly updatedAt: string;
   readonly runtimeId: string;
-  readonly cwd: string;
+  readonly cwd: string | null;
   readonly profileId?: string;
   readonly model: string | null;
   readonly effort: string | null;
   readonly turnCount: number;
   readonly running: boolean;
   readonly status: 'idle' | 'running';
+  readonly pinnedAt?: string | null;
+  readonly unbound?: boolean;
+  readonly workspaceCwd?: string | null;
+  readonly parentChatId?: string | null;
+  readonly spaceId?: string | null;
+  readonly demandId?: string | null;
+  readonly subtopicId?: string | null;
+  readonly subtopic?: string | null;
+  readonly branch?: string | null;
+  readonly worktreePath?: string | null;
+  readonly repoRoot?: string | null;
+  readonly isWorktree?: boolean;
+  readonly roleKind?: string | null;
+  readonly autonomyMode?: AutonomyMode | null;
+  readonly lastReadAt?: string | null;
+  readonly unreadCompletedAt?: string | null;
+  readonly lastRuntimeSwitchNotice?: Record<string, unknown> | null;
+  readonly shellRecords?: readonly ShellRecordDto[];
+  readonly stagedShares?: readonly unknown[];
+  readonly deliveredShares?: readonly unknown[];
+  readonly forkContext?: string | null;
 }
 
 export interface ChatState {
@@ -532,6 +589,85 @@ export interface WorkspaceGitDiff {
   readonly diff: string;
   readonly truncated: boolean;
   readonly untracked?: boolean;
+}
+
+export interface PickPathResponse {
+  readonly cancelled: boolean;
+  readonly path: string | null;
+  readonly registeredRoot?: string | null;
+  readonly isDirectory?: boolean;
+}
+
+export interface LocalAppsResponse {
+  readonly apps: readonly LocalAppDescriptor[];
+  readonly availableApps?: readonly LocalAppDescriptor[];
+  readonly editors?: readonly LocalAppDescriptor[];
+  readonly terminals?: readonly LocalAppDescriptor[];
+  readonly system?: readonly LocalAppDescriptor[];
+  readonly installedIds?: readonly string[];
+  readonly platform?: string;
+}
+
+export interface WorkspaceFileIndexResponse {
+  readonly root: string;
+  readonly files: readonly string[];
+  readonly paths?: readonly string[];
+  readonly entries?: readonly string[];
+  readonly total: number;
+  readonly limit: number;
+  readonly truncated: boolean;
+}
+
+export interface ChatSideQuestionResponse {
+  readonly ok: boolean;
+  readonly question: string;
+  readonly answer: string | null;
+  readonly errorMessage?: string;
+  readonly usage?: {
+    readonly inputTokens: number;
+    readonly outputTokens: number;
+    readonly cacheReadTokens?: number;
+    readonly cacheWriteTokens?: number;
+    readonly reasoningTokens?: number;
+  };
+  readonly mechanism: 'native_fork' | 'ephemeral_readonly';
+  readonly runtimeId: string;
+  readonly answeredAt: string;
+}
+
+export interface WorkspaceTerminalSummary {
+  readonly terminalId: string;
+  readonly id?: string;
+  readonly chatId: string;
+  readonly title: string;
+  readonly cwd: string;
+  readonly shell: string;
+  readonly cols: number;
+  readonly rows: number;
+  readonly status: 'running' | 'exited';
+  readonly running?: boolean;
+  readonly exited?: boolean;
+  readonly exitCode?: number | null;
+  readonly signal?: string | null;
+  readonly pid?: number | null;
+  readonly createdAt: string;
+  readonly exitedAt?: string | null;
+  readonly earliestSeq?: number;
+  readonly latestSeq?: number;
+}
+
+export interface WorkspaceTerminalEvent {
+  readonly seq: number;
+  readonly kind: 'snapshot' | 'output' | 'resync' | 'exit' | string;
+  readonly terminalId?: string;
+  readonly data?: string;
+  readonly snapshot?: string;
+  readonly terminal?: WorkspaceTerminalSummary;
+  readonly earliestSeq?: number;
+  readonly latestSeq?: number;
+  readonly exitCode?: number | null;
+  readonly signal?: string | null;
+  readonly timestamp?: string;
 }
 
 export interface PermissionPolicy {
@@ -936,6 +1072,8 @@ export interface TaskSpaceInboxResponse {
   readonly items?: readonly Readonly<Record<string, unknown>>[];
   readonly receipts?: readonly Readonly<Record<string, unknown>>[];
   readonly count: number;
+  readonly pendingCount?: number;
+  readonly parkedCount?: number;
   readonly held: boolean;
   readonly presenceActive?: boolean;
   readonly managerRunning?: boolean;
@@ -964,8 +1102,8 @@ export interface WorkspaceDirectoryEntry {
 }
 
 export interface WorkspaceDirectoriesResponse {
-  readonly homeDirectory: string;
-  readonly currentPath: string;
+  readonly homeDirectory: string | null;
+  readonly currentPath: string | null;
   readonly parentPath: string | null;
   readonly directories: readonly WorkspaceDirectoryEntry[];
 }

@@ -2,6 +2,9 @@ import * as React from 'react';
 import { ChevronDown, Search, X } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
+import { highlightCode } from './code-highlight';
+import { resolveWorkspaceFile } from './file-links';
+import { MermaidBlock } from './mermaid-block';
 
 export type NoticeTone = 'info' | 'ok' | 'warn' | 'bad';
 
@@ -471,7 +474,8 @@ const RUNTIME_LABELS: Readonly<Record<string, string>> = {
   qoder: 'Qoder',
   codebuddy: 'CodeBuddy',
   devin: 'Devin',
-  bottega: 'Bottega'
+  bottega: 'Bottega',
+  muse: 'Muse'
 };
 
 export function runtimeDisplayName(runtimeId: string | null | undefined): string {
@@ -554,10 +558,112 @@ export function SearchBox(props: {
 export function MarkdownView(props: {
   readonly content: string;
   readonly className?: string;
+  readonly workspaceFiles?: readonly string[];
+  readonly cwd?: string;
+  readonly onOpenFile?: (path: string, lineStart?: number, lineEnd?: number) => void;
 }): React.ReactElement {
+  const fileResolver = (
+    raw: string
+  ): { readonly path: string; readonly lineStart?: number; readonly lineEnd?: number } | null => {
+    if (!props.workspaceFiles || props.workspaceFiles.length === 0 || !props.onOpenFile) {
+      return null;
+    }
+    return resolveWorkspaceFile(raw, props.workspaceFiles, props.cwd);
+  };
+  const linkifiedContent =
+    props.onOpenFile && props.workspaceFiles && props.workspaceFiles.length > 0
+      ? props.content.replace(
+          /(?<!\()(file:\/\/\/[^\s<>)"']+#L\d+(?:-L?\d+)?)/g,
+          '[$1](<$1>)'
+        )
+      : props.content;
   return (
     <div className={`markdown ${props.className ?? ''}`}>
-      <ReactMarkdown remarkPlugins={[remarkGfm]}>{props.content}</ReactMarkdown>
+      <ReactMarkdown
+        remarkPlugins={[remarkGfm]}
+        components={{
+          pre({ children }) {
+            if (React.isValidElement(children)) {
+              const childProps = children.props as {
+                readonly className?: string;
+                readonly children?: React.ReactNode;
+              };
+              const className = childProps.className ?? '';
+              const languageMatch = /language-([A-Za-z0-9_-]+)/.exec(className);
+              const raw = String(childProps.children ?? '').replace(/\n$/, '');
+              if (languageMatch?.[1]?.toLowerCase() === 'mermaid') {
+                return <MermaidBlock code={raw} />;
+              }
+              if (languageMatch?.[1]) {
+                return (
+                  <pre className="md-code-block" data-language={languageMatch[1]}>
+                    <code
+                      dangerouslySetInnerHTML={{
+                        __html: highlightCode(raw, languageMatch[1])
+                      }}
+                    />
+                  </pre>
+                );
+              }
+            }
+            return <pre>{children}</pre>;
+          },
+          code({ className, children }) {
+            const raw = String(children ?? '');
+            if (!className && raw.trim().length > 0) {
+              const resolved = fileResolver(raw.replace(/\n$/, ''));
+              if (resolved && props.onOpenFile) {
+                return (
+                  <button
+                    type="button"
+                    className="smart-file-chip"
+                    data-file-chip={resolved.path}
+                    title={`打开 ${resolved.path}`}
+                    onClick={() =>
+                      props.onOpenFile?.(
+                        resolved.path,
+                        resolved.lineStart,
+                        resolved.lineEnd
+                      )
+                    }
+                  >
+                    {raw.replace(/\n$/, '')}
+                  </button>
+                );
+              }
+            }
+            return <code className={className}>{children}</code>;
+          },
+          a({ href, children }) {
+            const rawHref = typeof href === 'string' ? href : '';
+            if (rawHref.startsWith('file://')) {
+              const resolved = fileResolver(rawHref);
+              if (resolved && props.onOpenFile) {
+                return (
+                  <button
+                    type="button"
+                    className="smart-file-chip"
+                    data-file-chip={resolved.path}
+                    title={`打开 ${resolved.path}`}
+                    onClick={() =>
+                      props.onOpenFile?.(
+                        resolved.path,
+                        resolved.lineStart,
+                        resolved.lineEnd
+                      )
+                    }
+                  >
+                    {children}
+                  </button>
+                );
+              }
+            }
+            return <a href={href}>{children}</a>;
+          }
+        }}
+      >
+        {linkifiedContent}
+      </ReactMarkdown>
     </div>
   );
 }
