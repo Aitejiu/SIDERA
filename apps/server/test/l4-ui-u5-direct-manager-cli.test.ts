@@ -755,6 +755,96 @@ describe('L4-UI-U5 direct Manager chat CLI workflow', () => {
     );
   }, 30_000);
 
+  it('auto-transitions an awaiting_plan demand to in_progress when Manager dispatches a peer via CLI', async () => {
+    const { repoDir } = createTempGitRepo('sdr-u5-plan-repo-');
+    const fakeRuntime = createFakeRuntime({
+      turns: [{ matchText: '[u5-plan]', replyText: 'plan work done' }]
+    });
+    const { server } = await startServer({
+      dataDir: makeTempDir('sdr-u5-plan-data-'),
+      defaultWorkspaceCwd: repoDir,
+      runtimeEngine: createStubRuntimeEngine(),
+      runtimePort: fakeRuntime,
+      actorHost: createFakeActorHost(),
+      hostHomeDir: makeTempDir('sdr-u5-plan-home-'),
+      wakeupQuietWindowMs: 60_000
+    });
+    const app = server.app;
+    const chatRes = await app.inject({
+      method: 'POST',
+      url: '/api/chats',
+      headers: UI,
+      payload: { roleId: 'manager', directory: repoDir, title: 'Plan Manager Chat' }
+    });
+    expect(chatRes.statusCode).toBe(200);
+    const managerChatId = chatRes.json().data.chatId as string;
+    const cliHeaders = { 'x-sidera-cli-token': server.composition.cliToken } as const;
+
+    const demandRes = await app.inject({
+      method: 'POST',
+      url: '/api/cli/demand/create',
+      headers: cliHeaders,
+      payload: {
+        asChatId: managerChatId,
+        cwd: repoDir,
+        title: 'Awaiting Plan Demand',
+        goal: 'Plan first then implement'
+      }
+    });
+    expect(demandRes.statusCode, demandRes.body).toBe(200);
+    expect(demandRes.json().demand.status).toBe('awaiting_plan');
+    const spaceId = demandRes.json().spaceId as string;
+    const demandId = demandRes.json().demandId as string;
+
+    const dispatchRes = await app.inject({
+      method: 'POST',
+      url: '/api/cli/dispatch/create',
+      headers: cliHeaders,
+      payload: {
+        asChatId: managerChatId,
+        cwd: repoDir,
+        demandId,
+        profile: '全栈开发',
+        prompt: '[u5-plan] implement after chat approval'
+      }
+    });
+    expect(dispatchRes.statusCode, dispatchRes.body).toBe(200);
+    expect(dispatchRes.json()).toMatchObject({
+      dispatched: true,
+      profileId: 'coder',
+      demandId
+    });
+    const subtopicId = dispatchRes.json().subtopicId as string;
+
+    const snapshot = await app.inject({ method: 'GET', url: `/api/task-spaces/${spaceId}` });
+    expect(snapshot.statusCode).toBe(200);
+    const demand = (snapshot.json().demands as Array<Record<string, any>>).find(
+      (entry) => entry.demandId === demandId
+    );
+    expect(demand?.status).toBe('in_progress');
+    expect(demand?.archivedAt).toBeNull();
+    expect(demand?.completedAt).toBeNull();
+
+    const board = await app.inject({
+      method: 'GET',
+      url: `/api/task-space/board?project=${encodeURIComponent(repoDir)}`,
+      headers: UI
+    });
+    expect(
+      (board.json().data.demands as Array<Record<string, any>>).find(
+        (entry) => entry.demandId === demandId
+      )
+    ).toMatchObject({ status: 'active', effectiveStatus: 'active' });
+
+    await waitForCondition(async () => {
+      const latest = await app.inject({ method: 'GET', url: `/api/task-spaces/${spaceId}` });
+      const subtopic = (latest.json().subtopics as Array<Record<string, any>>).find(
+        (entry) => entry.subtopicId === subtopicId
+      );
+      return subtopic?.sessions?.coder?.status === 'completed';
+    }, 8000, 25);
+  });
+
   it('lazily initializes TaskSpace and binds managerChatId from the very first agent-context CLI call', async () => {
     const { repoDir } = createTempGitRepo('sdr-u5-context-repo-');
     const dataDir = makeTempDir('sdr-u5-context-data-');

@@ -2764,7 +2764,11 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
     };
     subtopic.sessions[profileId] = peer;
     subtopic.updatedAt = now;
-    if (demand.status !== 'awaiting_plan') {
+    if (
+      demand.status === 'awaiting_plan' ||
+      demand.status === 'memo' ||
+      demand.status === 'awaiting_merge'
+    ) {
       demand.status = 'in_progress';
       demand.archivedAt = null;
       demand.completedAt = null;

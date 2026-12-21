@@ -242,6 +242,86 @@ describe('B3 DispatchWakeupCard & Stream rejected visibility', () => {
     expect(parseDispatchWakeup('普通消息')).toBeNull();
   });
 
+  it('parses and renders V2 JSON <sidera_dispatch_wakeup> receipts and jumps directly to the exact child chatId', () => {
+    const v2WakeupXml = [
+      '<sidera_dispatch_wakeup>',
+      JSON.stringify({
+        kind: 'sidera_dispatch_wakeup',
+        managerChatId: 'manager-chat-v2',
+        count: 1,
+        receipts: [
+          {
+            receiptId: 'rcp_v2_1',
+            chatId: 'sess-peer-v2',
+            profileId: 'sol-3',
+            role: 'sol-3',
+            roleKind: 'worker',
+            branch: 'feat/v2-lane',
+            status: 'completed',
+            summary: '实现了 V2 解析与直达跳转',
+            commit: 'abcdef1234567890',
+            diff: { files: 3, additions: 120, deletions: 0 }
+          }
+        ]
+      }),
+      '</sidera_dispatch_wakeup>'
+    ].join('\n');
+
+    const parsed = parseDispatchWakeup(v2WakeupXml)!;
+    expect(parsed).not.toBeNull();
+    expect(parsed.parentChatId).toBe('manager-chat-v2');
+    expect(parsed.eventCount).toBe(1);
+    expect(parsed.items).toHaveLength(1);
+    expect(parsed.items[0]).toMatchObject({
+      index: 1,
+      status: 'done',
+      autoReadonly: false,
+      dispatchId: 'sess-peer-v2',
+      title: 'sol-3',
+      branch: 'feat/v2-lane'
+    });
+    expect(parsed.items[0]!.summary).toContain('实现了 V2 解析与直达跳转');
+    expect(parsed.items[0]!.summary).toContain('commit abcdef12');
+    expect(parsed.items[0]!.summary).toContain('+120 -0');
+    expect(parsed.plain).toContain('子任务回调 · 1 项更新');
+    expect(parsed.plain).toContain('sol-3');
+
+    const go = vi.fn();
+    flushSync(() => {
+      root.render(
+        <ctx.Provider
+          value={{
+            go,
+            chats: [
+              {
+                chatId: 'sess-peer-v2',
+                parentChatId: 'manager-chat-v2',
+                directory: '/tmp/archived-v2-worktree',
+                title: '全栈开发 · V2 子会话'
+              }
+            ],
+            work: {}
+          }}
+        >
+          <DispatchWakeupCard wakeup={parsed} />
+        </ctx.Provider>
+      );
+    });
+    const text = container.textContent ?? '';
+    expect(text).toContain('子任务回调 · 1 项更新');
+    expect(text).toContain('已完成');
+    expect(text).toContain('全栈开发 · V2 子会话');
+    expect(text).toContain('feat/v2-lane');
+    expect(text).toContain('实现了 V2 解析与直达跳转');
+    expect(text).not.toContain('<sidera_dispatch_wakeup');
+    const jumpBtn = [...container.querySelectorAll('button')].find((b) =>
+      b.textContent?.includes('查看子对话')
+    )!;
+    expect(jumpBtn).toBeDefined();
+    flushSync(() => jumpBtn.click());
+    expect(go).toHaveBeenCalledWith('chats/sess-peer-v2');
+  });
+
   it('renders DispatchWakeupCard without raw XML/UUID noise, expands summary, and jumps to matching child chat', () => {
     const go = vi.fn();
     const wakeup = parseDispatchWakeup(sampleWakeupXml)!;

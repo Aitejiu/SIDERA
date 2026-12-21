@@ -219,9 +219,104 @@ export function parseDispatchWakeup(raw = ''): ParsedDispatchWakeup | null {
   }
   flush();
 
-  const eventCount = parseNonNegativeInt(attrs.event_count, items.length);
+  let jsonParentChatId: string | undefined;
+  let jsonEventCount: number | undefined;
+  if (items.length === 0 && body.trim().startsWith('{')) {
+    try {
+      const parsedJson = JSON.parse(body.trim()) as unknown;
+      if (parsedJson && typeof parsedJson === 'object' && !Array.isArray(parsedJson)) {
+        const record = parsedJson as Record<string, unknown>;
+        if (Array.isArray(record.receipts)) {
+          record.receipts.forEach((rawReceipt, idx) => {
+            if (!rawReceipt || typeof rawReceipt !== 'object' || Array.isArray(rawReceipt)) return;
+            const receipt = rawReceipt as Record<string, unknown>;
+            const rawStatus =
+              typeof receipt.status === 'string' ? receipt.status.trim().toLowerCase() : '';
+            const status: DispatchWakeupItemStatus =
+              rawStatus === 'completed' || rawStatus === 'done'
+                ? 'done'
+                : rawStatus === 'ask' || rawStatus === 'waiting_answer'
+                  ? 'ask'
+                  : 'escalated';
+            const dispatchId =
+              typeof receipt.chatId === 'string' && receipt.chatId.trim().length > 0
+                ? receipt.chatId.trim()
+                : typeof receipt.receiptId === 'string' && receipt.receiptId.trim().length > 0
+                  ? receipt.receiptId.trim()
+                  : String(idx + 1);
+            const title =
+              typeof receipt.title === 'string' && receipt.title.trim().length > 0
+                ? receipt.title.trim()
+                : typeof receipt.role === 'string' && receipt.role.trim().length > 0
+                  ? receipt.role.trim()
+                  : typeof receipt.profileId === 'string' && receipt.profileId.trim().length > 0
+                    ? receipt.profileId.trim()
+                    : '子任务';
+            const branch =
+              typeof receipt.branch === 'string' && receipt.branch.trim().length > 0
+                ? receipt.branch.trim()
+                : undefined;
+            const summaryBase = typeof receipt.summary === 'string' ? receipt.summary.trim() : '';
+            const suffixParts: string[] = [];
+            if (typeof receipt.commit === 'string' && receipt.commit.trim().length > 0) {
+              suffixParts.push(`commit ${receipt.commit.trim().slice(0, 8)}`);
+            }
+            const rawDiff = receipt.diff;
+            if (rawDiff && typeof rawDiff === 'object' && !Array.isArray(rawDiff)) {
+              const diff = rawDiff as Record<string, unknown>;
+              const files = typeof diff.files === 'number' ? diff.files : undefined;
+              const additions = typeof diff.additions === 'number' ? diff.additions : undefined;
+              const deletions = typeof diff.deletions === 'number' ? diff.deletions : undefined;
+              if (files !== undefined || additions !== undefined || deletions !== undefined) {
+                suffixParts.push(
+                  `+${additions ?? 0} -${deletions ?? 0}${files !== undefined ? `, ${files} files` : ''}`
+                );
+              }
+            }
+            const summary =
+              summaryBase.length > 0 || suffixParts.length > 0
+                ? `${summaryBase}${summaryBase.length > 0 && suffixParts.length > 0 ? ' ' : ''}${suffixParts.length > 0 ? `(${suffixParts.join('; ')})` : ''}`.trim()
+                : undefined;
+            const question = typeof receipt.question === 'string' ? receipt.question : undefined;
+            const escalation =
+              rawStatus === 'failed'
+                ? typeof receipt.summary === 'string' && receipt.summary.trim().length > 0
+                  ? receipt.summary.trim()
+                  : 'worker_turn_failed'
+                : undefined;
+            items.push({
+              index: idx + 1,
+              status,
+              autoReadonly: receipt.roleKind === 'reviewer',
+              dispatchId,
+              title,
+              ...(branch ? { branch } : {}),
+              ...(summary !== undefined ? { summary } : {}),
+              ...(question !== undefined ? { question } : {}),
+              ...(escalation !== undefined ? { escalation } : {})
+            });
+          });
+          jsonParentChatId =
+            typeof record.managerChatId === 'string' && record.managerChatId.trim().length > 0
+              ? record.managerChatId.trim()
+              : undefined;
+          jsonEventCount =
+            typeof record.count === 'number' && Number.isFinite(record.count) && record.count >= 0
+              ? Math.floor(record.count)
+              : items.length;
+        }
+      }
+    } catch {
+      // Malformed JSON keeps the legacy empty-item fallback.
+    }
+  }
+
+  const eventCount =
+    jsonEventCount !== undefined
+      ? jsonEventCount
+      : parseNonNegativeInt(attrs.event_count, items.length);
   const stillRunning = parseNonNegativeInt(attrs.still_running, 0);
-  const parentChatId = attrs.parent_chat_id?.trim() || undefined;
+  const parentChatId = attrs.parent_chat_id?.trim() || jsonParentChatId || undefined;
 
   const plainLines = [
     `子任务回调 · ${eventCount} 项更新${stillRunning > 0 ? `（仍在并行运行 ${stillRunning} 项）` : ''}`,
@@ -256,6 +351,10 @@ function findMatchingChildChat(
   parentChatId: string | undefined,
   item: ParsedDispatchWakeupItem
 ): any | undefined {
+  if (item.dispatchId) {
+    const byId = chats.find((chat) => chat.chatId === item.dispatchId);
+    if (byId) return byId;
+  }
   const isChild = (chat: any) => !parentChatId || chat.parentChatId === parentChatId;
   if (item.worktree) {
     const exactChild = chats.find((c) => isChild(c) && c.directory === item.worktree);
@@ -323,7 +422,7 @@ function WakeupItemRow({
         </small>
         {item.autoReadonly && <small className="chip">只读自动收口</small>}
         <b className="grow cut" style={{ fontSize: 13, fontWeight: 600, color: 'var(--ink)' }}>
-          {stripUuidNoise(item.title) || '子任务'}
+          {matchedChat?.title || stripUuidNoise(item.title) || item.title}
         </b>
         {item.branch && (
           <small className="chip cut" title={item.branch} style={{ maxWidth: 180 }}>
