@@ -43,7 +43,10 @@ import {
   type RuntimeStaticCapabilities,
   type RuntimeTokenTotals,
   type RuntimeUpdateInfo,
+  type RuntimeUpgradeResult,
   type RuntimeUsageSummary,
+  type SideQuestionInput,
+  type SideQuestionOutcome,
   type SessionCompactionOutcome,
   type SessionControlOutcome,
   type SessionDeliverOptions,
@@ -63,6 +66,10 @@ import { injectCodexHistory } from './codex-inject-history.js';
 
 export interface OarDriverOptions {
   readonly codexInjectHistoryTimeoutMs?: number;
+  /** Optional runtime overrides; primarily useful for deterministic host tests. */
+  readonly runtimes?:
+    | ReadonlyMap<string, OarRuntime>
+    | Readonly<Record<string, OarRuntime>>;
 }
 
 export interface PendingCompactBoundary {
@@ -368,6 +375,17 @@ function mapTokenTotals(tokens: OarTokenTotals): RuntimeTokenTotals {
   };
 }
 
+function mapModelOptionDetails(
+  details: readonly { readonly id: string; readonly displayName?: string; readonly description?: string }[] | undefined
+): readonly { readonly id: string; readonly displayName?: string; readonly description?: string }[] | undefined {
+  if (!details) return undefined;
+  return details.map((detail) => ({
+    id: detail.id,
+    ...(detail.displayName !== undefined ? { displayName: detail.displayName } : {}),
+    ...(detail.description !== undefined ? { description: detail.description } : {})
+  }));
+}
+
 function mapUsageSummary(usage: OarSessionUsage): RuntimeUsageSummary {
   return {
     total: usage.total ? mapTokenTotals(usage.total) : null,
@@ -428,6 +446,9 @@ function deriveStaticCapabilities(
     ...(decl.stopTask !== undefined ? { stopTask: decl.stopTask } : {}),
     ...(decl.fileChanges !== undefined ? { fileChanges: decl.fileChanges } : {}),
     ...(decl.nativeSessionFile !== undefined ? { nativeSessionFile: decl.nativeSessionFile } : {}),
+    sideQuestion: typeof runtime.sideQuestion === 'function',
+    ephemeral: !refused.ephemeral,
+    upgrade: typeof runtime.upgrade === 'function',
     historyInjection: runtime.id === 'codex',
     mcpTransports: decl.mcpTransports ?? [],
     supportsMcpCredentials: !refused.mcpServerCredentials && !refused.mcpServers,
@@ -471,7 +492,15 @@ function rememberToRuntimeAction(
 }
 
 export function createOarDriver(options: OarDriverOptions = {}): RuntimeDriverPort {
-  const getRuntime = (runtimeId: RuntimeId): OarRuntime | undefined => defaultRuntimes.get(runtimeId);
+  const getRuntime = (runtimeId: RuntimeId): OarRuntime | undefined => {
+    if (options.runtimes instanceof Map) {
+      return options.runtimes.get(runtimeId);
+    }
+    if (options.runtimes && Object.hasOwn(options.runtimes, runtimeId)) {
+      return (options.runtimes as Readonly<Record<string, OarRuntime>>)[runtimeId];
+    }
+    return defaultRuntimes.get(runtimeId);
+  };
   const piCommandRuntime = createPiRuntime({ execution: 'subprocess', command: 'pi' });
   const piBundledSubprocessRuntime = createPiRuntime({ execution: 'subprocess' });
 
@@ -626,6 +655,9 @@ export function createOarDriver(options: OarDriverOptions = {}): RuntimeDriverPo
             ...(status.account?.email ?? status.account?.plan
               ? { accountLabel: status.account?.email ?? status.account?.plan }
               : {}),
+            ...(typeof status.account?.trainingOptIn === 'boolean'
+              ? { trainingOptIn: status.account.trainingOptIn }
+              : {}),
             detail: status.source
           };
         }
@@ -696,8 +728,15 @@ export function createOarDriver(options: OarDriverOptions = {}): RuntimeDriverPo
         id: m.id,
         label: m.displayName ?? m.id,
         ...(m.effortLevels ? { effortLevels: m.effortLevels } : {}),
+        ...(mapModelOptionDetails(m.effortDetails) !== undefined
+          ? { effortDetails: mapModelOptionDetails(m.effortDetails)! }
+          : {}),
         ...(m.defaultEffort ? { defaultEffort: m.defaultEffort } : {}),
-        ...(m.serviceTiers ? { serviceTiers: m.serviceTiers } : {})
+        ...(m.serviceTiers ? { serviceTiers: m.serviceTiers } : {}),
+        ...(mapModelOptionDetails(m.serviceTierDetails) !== undefined
+          ? { serviceTierDetails: mapModelOptionDetails(m.serviceTierDetails)! }
+          : {}),
+        ...(m.defaultServiceTier ? { defaultServiceTier: m.defaultServiceTier } : {})
       }));
     },
 
@@ -755,12 +794,107 @@ export function createOarDriver(options: OarDriverOptions = {}): RuntimeDriverPo
       const check = await runtime.checkUpdate(snapshot, {
         ...(queryOptions?.timeoutMs !== undefined ? { timeoutMs: queryOptions.timeoutMs } : {})
       });
-      if (check.kind !== 'ok') return null;
+      if (check.kind === 'ok') {
+        return {
+          runtimeId,
+          currentVersion: check.installed,
+          latestVersion: check.latest,
+          updateAvailable: check.updateAvailable,
+          ...(check.channel !== undefined ? { channel: check.channel } : {}),
+          source: check.source
+        };
+      }
+      if (
+        check.kind === 'unavailable' &&
+        typeof check.installed === 'string' &&
+        typeof check.latest === 'string'
+      ) {
+        return {
+          runtimeId,
+          currentVersion: check.installed,
+          latestVersion: check.latest,
+          updateAvailable: check.latest !== check.installed,
+          managedExternally: true,
+          unavailableReason: check.reason,
+          ...(check.source !== undefined ? { source: check.source } : {})
+        };
+      }
+      return null;
+    },
+
+    async upgrade(
+      runtimeId: RuntimeId,
+      upgradeOptions?: import('../driver-port.js').DriverQueryOptions & {
+        readonly timeoutMs?: number;
+        readonly signal?: AbortSignal;
+      }
+    ): Promise<RuntimeUpgradeResult | null> {
+      const { runtime, installation: snapshot } = await resolveRuntimeAndInstallation(
+        runtimeId,
+        upgradeOptions?.env
+      );
+      if (!runtime || typeof runtime.upgrade !== 'function') {
+        return { runtimeId, kind: 'unsupported', reason: 'upgrade_not_supported' };
+      }
+      if (upgradeOptions?.signal?.aborted) {
+        return { runtimeId, kind: 'failed', reason: 'aborted' };
+      }
+      if (
+        snapshot.kind !== 'available' &&
+        !(snapshot.kind === 'unsupported' && snapshot.code === 'version_unsupported')
+      ) {
+        return {
+          runtimeId,
+          kind: 'unsupported',
+          reason:
+            snapshot.kind === 'not_found'
+              ? 'installation_not_found'
+              : snapshot.code
+        };
+      }
+      const upgradeResult = await runtime.upgrade(snapshot, {
+        ...(upgradeOptions?.timeoutMs !== undefined
+          ? { timeoutMs: upgradeOptions.timeoutMs }
+          : {})
+      });
+      if (upgradeResult.kind === 'upgraded') {
+        return {
+          runtimeId,
+          kind: 'upgraded',
+          previousVersion: upgradeResult.from,
+          installedVersion: upgradeResult.to,
+          output: upgradeResult.output
+        };
+      }
+      if (upgradeResult.kind === 'current') {
+        return {
+          runtimeId,
+          kind: 'up_to_date',
+          installedVersion: upgradeResult.version
+        };
+      }
+      if (upgradeResult.kind === 'unchanged') {
+        return {
+          runtimeId,
+          kind: 'failed',
+          installedVersion: upgradeResult.version,
+          reason: 'version_unchanged',
+          output: upgradeResult.output
+        };
+      }
+      if (upgradeResult.kind === 'unsupported') {
+        return {
+          runtimeId,
+          kind: 'unsupported',
+          reason: upgradeResult.reason,
+          ...(upgradeResult.detail !== undefined ? { output: upgradeResult.detail } : {})
+        };
+      }
       return {
         runtimeId,
-        currentVersion: check.installed,
-        latestVersion: check.latest,
-        updateAvailable: check.updateAvailable
+        kind: 'failed',
+        ...(upgradeResult.reason !== undefined ? { reason: upgradeResult.reason } : {}),
+        output: upgradeResult.output
       };
     },
 
@@ -830,6 +964,17 @@ export function createOarDriver(options: OarDriverOptions = {}): RuntimeDriverPo
         ...(mountOpts.retainedBytes !== undefined ? { retainedBytes: mountOpts.retainedBytes } : {}),
         ...(mountOpts.endTurnProcessesOnAbort !== undefined
           ? { endTurnProcessesOnAbort: mountOpts.endTurnProcessesOnAbort }
+          : {}),
+        ...(mountOpts.ephemeral !== undefined &&
+        !installedDeclaration.refusedSessionOptions?.ephemeral
+          ? { ephemeral: mountOpts.ephemeral }
+          : {}),
+        ...(mountOpts.maxTokens !== undefined &&
+        !installedDeclaration.refusedSessionOptions?.maxTokens
+          ? { maxTokens: mountOpts.maxTokens }
+          : {}),
+        ...(mountOpts.onOpenStep !== undefined
+          ? { telemetry: { onOpenStep: mountOpts.onOpenStep } }
           : {})
       };
 
@@ -1466,6 +1611,50 @@ export function createOarDriver(options: OarDriverOptions = {}): RuntimeDriverPo
 
       if (typeof currentOarSession.resources === 'function') {
         driverSession.resources = async () => (await currentOarSession.resources?.()) ?? null;
+      }
+
+      const nativeSideQuestion =
+        typeof runtime.sideQuestion === 'function' ? runtime.sideQuestion : undefined;
+      if (nativeSideQuestion) {
+        driverSession.askSideQuestion = async (
+          sideInput: SideQuestionInput
+        ): Promise<SideQuestionOutcome> => {
+          try {
+            const result = await nativeSideQuestion.call(runtime, installation, {
+              sessionId: currentOarSession.id,
+              cwd: mountOpts.cwd,
+              question: sideInput.question,
+              env: input.env,
+              ...(sideInput.model ?? mountOpts.model
+                ? { model: sideInput.model ?? mountOpts.model }
+                : {}),
+              ...(sideInput.timeoutMs !== undefined
+                ? { timeoutMs: sideInput.timeoutMs }
+                : {}),
+              ...(sideInput.signal ? { signal: sideInput.signal } : {})
+            });
+            if (result.kind === 'ok') {
+              return {
+                ok: true,
+                answer: input.redact(result.answer),
+                ...(result.usage ? { usage: mapTokenTotals(result.usage) } : {}),
+                mechanism: 'native_fork'
+              };
+            }
+            return {
+              ok: false,
+              ...(result.reason !== undefined ? { reason: input.redact(result.reason) } : {}),
+              ...(result.usage ? { usage: mapTokenTotals(result.usage) } : {}),
+              mechanism: 'native_fork'
+            };
+          } catch (err) {
+            throw new RuntimeError(
+              'side_question_failed',
+              input.redact(err instanceof Error ? err.message : String(err)),
+              { cause: err }
+            );
+          }
+        };
       }
 
       return driverSession;

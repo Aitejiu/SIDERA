@@ -14,8 +14,12 @@ import type {
   RuntimeSessionEvent,
   RuntimeTokenTotals,
   RuntimeUpdateInfo,
+  RuntimeUpgradeOptions,
+  RuntimeUpgradeResult,
   RuntimeUsageSummary,
   ResolvedInstructions,
+  SideQuestionInput,
+  SideQuestionOutcome,
   SessionCompactionOutcome,
   SessionControlOutcome,
   SessionDeliverOptions,
@@ -94,6 +98,7 @@ export interface DriverSession {
     readonly processes: number;
     readonly scope?: 'shared_process';
   } | null>;
+  readonly askSideQuestion?: (input: SideQuestionInput) => Promise<SideQuestionOutcome>;
 
   events(observer: (event: RuntimeSessionEvent) => void, options?: DriverEventsOptions): () => void;
 
@@ -111,6 +116,10 @@ export interface RuntimeDriverPort {
   listModels(runtimeId: RuntimeId, options?: DriverQueryOptions): Promise<readonly RuntimeModelEntry[]>;
   accountUsage(runtimeId: RuntimeId, options?: DriverQueryOptions): Promise<RuntimeAccountUsage | null>;
   checkUpdate(runtimeId: RuntimeId, options?: DriverQueryOptions): Promise<RuntimeUpdateInfo | null>;
+  upgrade?(
+    runtimeId: RuntimeId,
+    options?: DriverQueryOptions & RuntimeUpgradeOptions
+  ): Promise<RuntimeUpgradeResult | null>;
   openSession(input: DriverOpenSessionInput): Promise<DriverSession>;
 }
 

@@ -24,7 +24,7 @@
   },
   "dependencies": {
     "@anthropic-ai/sandbox-runtime": "0.0.84",
-    "@botiverse/oar": "0.143.0",
+    "@botiverse/oar": "0.155.4",
     "@modelcontextprotocol/sdk": "1.32.2",
     "smol-toml": "1.9.1",
     "yaml": "2.9.1"

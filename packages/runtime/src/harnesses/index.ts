@@ -81,6 +81,15 @@ export const passthroughHarnesses: readonly HarnessDialect[] = [
     profileEnv: { BOTTEGA_HOME: '.' },
     supportsSystemPromptReplace: false,
     supportsDisallowedTools: false
+  }),
+  createPassthroughHarness({
+    id: 'muse',
+    binaryNames: ['muse'],
+    binaryOverrideEnv: 'OAR_MUSE_BIN',
+    profileEnv: { XDG_CONFIG_HOME: 'xdg-config' },
+    supportsSystemPromptReplace: false,
+    supportsAppendSystemPrompt: true,
+    supportsDisallowedTools: false
   })
 ];
 

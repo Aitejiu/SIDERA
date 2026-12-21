@@ -560,7 +560,7 @@ process.exit(0);
     const runtime = createRuntime();
     const results = await runtime.probeAll();
 
-    expect(results).toHaveLength(14);
+    expect(results).toHaveLength(15);
     const byId = new Map(results.map((r) => [r.runtimeId, r]));
     const installed = results.filter((r) => r.installed);
     expect(installed.length).toBeGreaterThan(0);

@@ -17,6 +17,8 @@ import {
   type RuntimeSession,
   type RuntimeStaticCapabilities,
   type RuntimeUpdateInfo,
+  type RuntimeUpgradeOptions,
+  type RuntimeUpgradeResult,
   type SessionMountOptions
 } from '../contracts/index.js';
 import type { RuntimeDriverPort } from '../drivers/driver-port.js';
@@ -182,6 +184,25 @@ export function createRuntimeEngine(options: CreateRuntimeEngineOptions): Runtim
     async checkUpdate(runtimeId: RuntimeId): Promise<RuntimeUpdateInfo | null> {
       requireHarness(runtimeId);
       return driver.checkUpdate(runtimeId, { env: probeEnv() });
+    },
+
+    async upgrade(
+      runtimeId: RuntimeId,
+      upgradeOptions: RuntimeUpgradeOptions = {}
+    ): Promise<RuntimeUpgradeResult> {
+      requireHarness(runtimeId);
+      if (typeof driver.upgrade !== 'function') {
+        return { runtimeId, kind: 'unsupported', reason: 'upgrade_not_supported' };
+      }
+      const env = {
+        ...probeEnv(),
+        ...(upgradeOptions.env ?? {})
+      };
+      const result = await driver.upgrade(runtimeId, {
+        ...upgradeOptions,
+        env
+      });
+      return result ?? { runtimeId, kind: 'unsupported', reason: 'upgrade_not_supported' };
     },
 
     async openSession(sessionOptions: SessionMountOptions): Promise<RuntimeSession> {

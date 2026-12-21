@@ -13,6 +13,7 @@ import type {
   RuntimeStaticCapabilities,
   RuntimeTokenTotals,
   RuntimeUpdateInfo,
+  RuntimeUpgradeResult,
   RuntimeUsageSummary,
   SessionCompactionOutcome,
   SessionControlOutcome,
@@ -70,6 +71,7 @@ export interface ScriptedSessionCapabilities {
   readonly compact?: boolean;
   readonly injectHistory?: boolean;
   readonly answerQuestion?: boolean;
+  readonly sideQuestion?: boolean;
   readonly nativeSessionFile?: string | null;
   readonly resources?: {
     readonly rss: number;
@@ -84,6 +86,13 @@ export interface ScriptedSessionScript {
   readonly effort?: string;
   readonly capabilities?: ScriptedSessionCapabilities;
   readonly turns?: readonly ScriptedTurn[];
+  readonly sideQuestion?: {
+    readonly answer?: string;
+    readonly reason?: string;
+    readonly usage?: RuntimeTokenTotals;
+    readonly delayMs?: number;
+    readonly throwMessage?: string;
+  };
   readonly onOpen?: (input: DriverOpenSessionInput) => void;
 }
 
@@ -94,6 +103,7 @@ export interface ScriptedDriverConfig {
   readonly models?: Readonly<Record<string, readonly RuntimeModelEntry[]>>;
   readonly accountUsages?: Readonly<Record<string, RuntimeAccountUsage | null>>;
   readonly updates?: Readonly<Record<string, RuntimeUpdateInfo | null>>;
+  readonly upgrades?: Readonly<Record<string, RuntimeUpgradeResult | null>>;
   readonly scripts?: Readonly<Record<string, readonly ScriptedSessionScript[]>>;
 }
 
@@ -218,7 +228,10 @@ export function createScriptedDriver(config: ScriptedDriverConfig = {}): Scripte
         authenticated: custom?.authenticated ?? true,
         method: custom?.method ?? 'scripted',
         ...(custom?.accountLabel ? { accountLabel: custom.accountLabel } : {}),
-        ...(custom?.detail ? { detail: custom.detail } : {})
+        ...(custom?.detail ? { detail: custom.detail } : {}),
+        ...(typeof custom?.trainingOptIn === 'boolean'
+          ? { trainingOptIn: custom.trainingOptIn }
+          : {})
       };
     },
 
@@ -240,6 +253,13 @@ export function createScriptedDriver(config: ScriptedDriverConfig = {}): Scripte
       return null;
     },
 
+    async upgrade(runtimeId: RuntimeId): Promise<RuntimeUpgradeResult | null> {
+      if (config.upgrades && Object.hasOwn(config.upgrades, runtimeId)) {
+        return config.upgrades[runtimeId] ?? null;
+      }
+      return null;
+    },
+
     async openSession(input: DriverOpenSessionInput): Promise<DriverSession> {
       const { runtimeId } = input.options;
       lastOpenByRuntime.set(runtimeId, input);
@@ -248,6 +268,12 @@ export function createScriptedDriver(config: ScriptedDriverConfig = {}): Scripte
       const cursor = openCursors.get(runtimeId) ?? 0;
       const script = list[cursor] ?? list[list.length - 1] ?? {};
       openCursors.set(runtimeId, cursor + 1);
+      input.options.onOpenStep?.({
+        seq: 1,
+        method: 'prepare',
+        durationMs: 1,
+        outcome: 'success'
+      });
       script.onOpen?.(input);
 
       const sessionId = script.sessionId ?? `scripted-${runtimeId}-${randomUUID()}`;
@@ -585,6 +611,32 @@ export function createScriptedDriver(config: ScriptedDriverConfig = {}): Scripte
           answers: Readonly<Record<string, string | readonly string[]>>
         ) => {
           answeredQuestions.push({ requestId, answers });
+        };
+      }
+
+      if (caps.sideQuestion === true || script.sideQuestion !== undefined) {
+        const sideConfig = script.sideQuestion;
+        session.askSideQuestion = async (sideInput) => {
+          if (sideConfig?.delayMs && sideConfig.delayMs > 0) {
+            await new Promise((resolve) => setTimeout(resolve, sideConfig.delayMs));
+          }
+          if (sideConfig?.throwMessage !== undefined) {
+            throw new Error(sideConfig.throwMessage);
+          }
+          if (sideConfig?.reason !== undefined) {
+            return {
+              ok: false,
+              reason: sideConfig.reason,
+              ...(sideConfig.usage ? { usage: sideConfig.usage } : {}),
+              mechanism: 'native_fork'
+            };
+          }
+          return {
+            ok: true,
+            answer: sideConfig?.answer ?? `Side answer: ${sideInput.question}`,
+            ...(sideConfig?.usage ? { usage: sideConfig.usage } : {}),
+            mechanism: 'native_fork'
+          };
         };
       }
 

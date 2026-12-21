@@ -12,7 +12,8 @@ import {
   type SessionDeliverOptions,
   type SessionDeliverOutcome,
   type SessionEffectivePermissions,
-  type SessionInputOptions
+  type SessionInputOptions,
+  type SideQuestionOutcome
 } from '../contracts/index.js';
 import type { DriverSession } from '../drivers/driver-port.js';
 import type { Redactor } from './redaction.js';
@@ -85,6 +86,20 @@ function redactEvent(event: RuntimeSessionEvent, redactor: Redactor): RuntimeSes
 
 function estimateEventBytes(event: RuntimeSessionEvent): number {
   return Buffer.byteLength(JSON.stringify(event), 'utf8');
+}
+
+function redactSideQuestionOutcome(
+  outcome: SideQuestionOutcome,
+  redactor: Redactor
+): SideQuestionOutcome {
+  const answer = outcome.answer !== undefined ? redactor.redact(outcome.answer) : undefined;
+  const reason = outcome.reason !== undefined ? redactor.redact(outcome.reason) : undefined;
+  if (answer === outcome.answer && reason === outcome.reason) return outcome;
+  return {
+    ...outcome,
+    ...(answer !== undefined ? { answer } : {}),
+    ...(reason !== undefined ? { reason } : {})
+  };
 }
 
 interface Subscriber {
@@ -480,6 +495,14 @@ export function createSessionHandle(params: SessionHandleParams): RuntimeSession
   if (typeof driverSession.resources === 'function') {
     const resourcesFn = driverSession.resources;
     session.resources = async () => resourcesFn();
+  }
+
+  if (typeof driverSession.askSideQuestion === 'function') {
+    const askSideQuestionFn = driverSession.askSideQuestion;
+    session.askSideQuestion = async (input) => {
+      assertAlive();
+      return redactSideQuestionOutcome(await askSideQuestionFn.call(driverSession, input), redactor);
+    };
   }
 
   return session;

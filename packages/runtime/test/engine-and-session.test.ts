@@ -26,7 +26,7 @@ afterEach(() => {
 });
 
 describe('engine + session-handle (scripted driver)', () => {
-  it('registers all 14 built-in CLI descriptors and supports open harness/module registration', () => {
+  it('registers all 15 built-in CLI descriptors and supports open harness/module registration', () => {
     const runtime = createRuntime({ driver: createScriptedDriver() });
     const ids = runtime.listDescriptors().map((d) => d.id);
     expect(ids).toEqual([
@@ -43,7 +43,8 @@ describe('engine + session-handle (scripted driver)', () => {
       'qoder',
       'codebuddy',
       'devin',
-      'bottega'
+      'bottega',
+      'muse'
     ]);
 
     runtime.registerHarness({
