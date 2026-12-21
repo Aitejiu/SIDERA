@@ -1,5 +1,7 @@
 import { spawn } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
+import { Transform, type Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -16,6 +18,30 @@ import type {
 } from '@sidera/agent';
 import type { AllowedWorkspaceRootsPort } from '../../shared/allowed-roots.js';
 import type { AskUserAnswers, AskUserBroker } from '../../shared/ask-user-broker.js';
+import type { RoleMetadataStore } from '../../shared/role-metadata-store.js';
+import type { RuntimeConfigStore } from '../../shared/runtime-config-store.js';
+import { createUiEventBus, isUiClientRequest, wrapUiData, type UiEventBus } from '../../shared/ui-events.js';
+import { createTarGzipStream } from '../../shared/tar-stream.js';
+import type { OpenLocalAppPort } from '../../shared/system-ports.js';
+import {
+  createUiRecordStore,
+  type UiChatRecord,
+  type UiChatRecordKind,
+  type UiInputKind,
+  type UiInputRecord,
+  type UiInputStatus
+} from './ui-record-store.js';
+import {
+  captureGitBaseline,
+  diffTurnChanges,
+  getGitWorkspaceSummary,
+  imageMimeTypeForPath,
+  listWorkspaceTreeEntries,
+  mimeTypeForPath,
+  resolveWorkspaceRelativePath,
+  type GitWorkspaceSummary,
+  type TurnChangesSummary
+} from './ui-workspace.js';
 import {
   createChatMetadataStore,
   type AutonomyMode,
@@ -26,6 +52,7 @@ import {
 } from '../../shared/chat-metadata-store.js';
 import type {
   ChatCoordinationPort,
+  ChatCreateBridgeInput,
   ChatSendResult,
   ChatTranscriptSnapshot,
   ChatTranscriptTurn
@@ -54,6 +81,10 @@ export interface ChatsModuleOptions {
   readonly askUserBroker: AskUserBroker;
   readonly chatMetadataStore?: ChatMetadataStore;
   readonly runtimeStatus?: ChatRuntimeStatusRegistry;
+  readonly roleMetadataStore?: RoleMetadataStore;
+  readonly runtimeConfigStore?: RuntimeConfigStore;
+  readonly uiEvents?: UiEventBus;
+  readonly openLocalAppPort?: OpenLocalAppPort;
 }
 
 export interface ChatsModule {
@@ -464,6 +495,22 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
     options.chatMetadataStore ?? createChatMetadataStore(dataDir);
   const runtimeStatus =
     options.runtimeStatus ?? createChatRuntimeStatusRegistry();
+  const roleMetadataStore = options.roleMetadataStore;
+  const runtimeConfigStore = options.runtimeConfigStore;
+  const uiEvents = options.uiEvents ?? createUiEventBus();
+  const recordStore = createUiRecordStore(dataDir);
+  const activeExecutions = new Map<
+    string,
+    {
+      readonly inputId: string;
+      readonly executionId: string;
+      beforeGit: GitWorkspaceSummary | null;
+      assistantText: string;
+      settled: boolean;
+      toolStarted: Set<string>;
+    }
+  >();
+  const uiManagedQueuedInputs = new Set<string>();
 
   const sessions = new Map<string, AgentSession>();
   const unsubscribers = new Map<string, () => void>();
@@ -570,6 +617,666 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
     return true;
   };
 
+  const resolveRoleDefaults = (
+    profileId: string | undefined
+  ): {
+    readonly runtimeId: string | undefined;
+    readonly model: string | undefined;
+    readonly effort: string | undefined;
+  } => {
+    if (!profileId) return { runtimeId: undefined, model: undefined, effort: undefined };
+    const profile = workspace.profiles.getProfile(profileId);
+    const roleMeta = roleMetadataStore?.get(profileId);
+    const cfg = roleMeta?.runtimeConfigId
+      ? runtimeConfigStore?.get(roleMeta.runtimeConfigId) ?? null
+      : null;
+    return {
+      runtimeId: cfg?.runtimeId ?? profile?.preferredRuntimeId,
+      model:
+        roleMeta?.model?.modelId ??
+        cfg?.model?.modelId ??
+        profile?.preferredModel,
+      effort:
+        roleMeta?.thinking?.variant ??
+        cfg?.thinking?.variant
+    };
+  };
+
+  const buildUiChat = (
+    state: SessionState,
+    metadata: ChatMetadata,
+    running: boolean
+  ): Record<string, unknown> => {
+    const baseProfileId =
+      metadata.baseProfileId ??
+      (state.profileId && !isShadowProfileId(state.profileId) ? state.profileId : 'assistant');
+    const directory = metadata.unbound ? null : (metadata.workspaceCwd ?? state.cwd ?? null);
+    const status = metadata.archived ? 'archived' : 'active';
+    const runState = running ? 'running' : metadata.queuePaused ? 'paused' : 'idle';
+    const settings: Record<string, unknown> = {};
+    if (metadata.modelOverride) settings.model = { ...metadata.modelOverride };
+    if (metadata.thinkingOverride) settings.thinking = { ...metadata.thinkingOverride };
+    if (metadata.permissionMode) {
+      settings.permissionMode =
+        metadata.permissionMode === 'read-only' ? 'plan' : metadata.permissionMode;
+    }
+    return {
+      chatId: state.sessionId,
+      id: state.sessionId,
+      sessionId: state.sessionId,
+      title: metadata.title || '新对话',
+      roleId: baseProfileId,
+      profileId: baseProfileId,
+      baseProfileId,
+      runtimeId: state.runtimeId,
+      directory,
+      cwd: directory,
+      status,
+      archived: metadata.archived,
+      runState,
+      running,
+      queuePaused: metadata.queuePaused,
+      revision: metadata.revision,
+      pinned: metadata.pinned,
+      pinnedAt: metadata.pinnedAt,
+      topic: metadata.topic,
+      subtopic: metadata.subtopic,
+      subtopicId: metadata.subtopicId,
+      branch: metadata.branch,
+      repoRoot: metadata.repoRoot,
+      worktreePath: metadata.worktreePath,
+      isWorktree: metadata.isWorktree,
+      parentChatId: metadata.parentChatId,
+      todoSummary: metadata.todoSummary,
+      settings,
+      model: state.model ?? null,
+      effort: state.effort ?? null,
+      turnCount: state.turnCount,
+      unbound: metadata.unbound,
+      permissionMode: metadata.permissionMode,
+      createdAt: metadata.createdAt || state.createdAt,
+      updatedAt: metadata.updatedAt || state.updatedAt
+    };
+  };
+
+  const assertExpectedRevision = (
+    metadata: ChatMetadata,
+    rawExpected: unknown,
+    label = 'chat'
+  ): void => {
+    if (rawExpected === undefined || rawExpected === null) return;
+    if (
+      typeof rawExpected !== 'number' ||
+      !Number.isInteger(rawExpected) ||
+      rawExpected < 1
+    ) {
+      throw badRequest('expectedRevision must be a positive integer');
+    }
+    if (rawExpected !== metadata.revision) {
+      throw conflict(
+        `${label} revision conflict: expected ${rawExpected}, current ${metadata.revision}`,
+        'revision_conflict'
+      );
+    }
+  };
+
+  const publishUi = (type: Parameters<UiEventBus['publish']>[0], payload: Record<string, unknown>): void => {
+    try {
+      uiEvents.publish(type, payload);
+    } catch {
+      // UI event publishing is best effort.
+    }
+  };
+
+  const appendUiRecord = (
+    chatId: string,
+    kind: UiChatRecordKind,
+    data: Record<string, unknown>,
+    options: { readonly executionId?: string; readonly createdAt?: string } = {}
+  ): UiChatRecord => recordStore.appendRecord(chatId, kind, data, options);
+
+  const extractTodoItemsFromInput = (input: unknown): ChatMetadata['todoSummary'] | null => {
+    let value = input;
+    if (typeof value === 'string') {
+      const trimmed = value.trim();
+      if (trimmed.length === 0) return null;
+      try {
+        value = JSON.parse(trimmed) as unknown;
+      } catch {
+        return null;
+      }
+    }
+    if (typeof value !== 'object' || value === null || Array.isArray(value)) return null;
+    const record = value as Record<string, unknown>;
+    const candidate =
+      record.todos ??
+      record.steps ??
+      record.plan ??
+      record.items ??
+      (typeof record.input === 'object' && record.input !== null
+        ? ((record.input as Record<string, unknown>).todos ??
+          (record.input as Record<string, unknown>).steps ??
+          (record.input as Record<string, unknown>).plan ??
+          (record.input as Record<string, unknown>).items)
+        : undefined);
+    if (!Array.isArray(candidate)) return null;
+    const items = candidate
+      .map((entry) => {
+        if (typeof entry === 'string') {
+          return { content: entry, status: 'pending' };
+        }
+        if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) return null;
+        const item = entry as Record<string, unknown>;
+        const content =
+          typeof item.content === 'string'
+            ? item.content
+            : typeof item.title === 'string'
+              ? item.title
+              : typeof item.text === 'string'
+                ? item.text
+                : typeof item.step === 'string'
+                  ? item.step
+                  : typeof item.description === 'string'
+                    ? item.description
+                    : '';
+        const rawStatus = typeof item.status === 'string' ? item.status.toLowerCase() : 'pending';
+        const status =
+          rawStatus === 'completed' || rawStatus === 'done' || rawStatus === 'complete'
+            ? 'completed'
+            : rawStatus === 'in_progress' || rawStatus === 'running' || rawStatus === 'active'
+              ? 'in_progress'
+              : rawStatus === 'cancelled' || rawStatus === 'failed'
+                ? rawStatus
+                : 'pending';
+        return { content, status };
+      })
+      .filter((entry): entry is { readonly content: string; readonly status: string } => entry !== null && entry.content.length > 0);
+    if (items.length === 0) return null;
+    const completed = items.filter((item) => item.status === 'completed').length;
+    const active = items.find((item) => item.status !== 'completed');
+    return {
+      total: items.length,
+      completed,
+      ...(active?.content ? { activeText: active.content } : {}),
+      items
+    };
+  };
+
+  const maybeUpdateTodoSummary = (chatId: string, toolName: string, input: unknown): void => {
+    if (
+      !/todo_?write|update_(plan|steps)|todo/i.test(toolName) &&
+      !extractTodoItemsFromInput(input)
+    ) {
+      return;
+    }
+    const summary = extractTodoItemsFromInput(input);
+    if (!summary) return;
+    metadataStore.upsert(chatId, { todoSummary: summary });
+    publishUi('chats.changed', { chatId });
+  };
+
+  const parseExitCodeFromToolOutput = (output: unknown): number | undefined => {
+    if (typeof output !== 'string') return undefined;
+    try {
+      const parsed = JSON.parse(output) as unknown;
+      if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) {
+        const record = parsed as Record<string, unknown>;
+        const value = record.exitCode ?? record.exit_code;
+        if (typeof value === 'number' && Number.isFinite(value)) return value;
+      }
+    } catch {
+      // Non-JSON tool output.
+    }
+    return undefined;
+  };
+
+  const mapSessionEventToUi = (chatId: string, event: AgentSessionEvent): void => {
+    const active = activeExecutions.get(chatId);
+    if (!active) return;
+    const execOptions = { executionId: active.executionId };
+    const rawEvent = event as unknown as Record<string, unknown>;
+    const kind = typeof rawEvent.kind === 'string' ? rawEvent.kind : '';
+    if (kind === 'text_delta') {
+      const delta = typeof rawEvent.text === 'string' ? rawEvent.text : '';
+      if (delta.length > 0) {
+        active.assistantText += delta;
+        appendUiRecord(chatId, 'reply.delta', { delta }, execOptions);
+      }
+      return;
+    }
+    if (kind === 'reasoning_delta' || kind === 'thinking_delta') {
+      const delta = typeof rawEvent.text === 'string' ? rawEvent.text : '';
+      if (delta.length > 0) appendUiRecord(chatId, 'reasoning.delta', { delta }, execOptions);
+      return;
+    }
+    if (kind === 'tool_call') {
+      const callId = typeof rawEvent.callId === 'string' ? rawEvent.callId : '';
+      const toolName =
+        typeof rawEvent.toolName === 'string'
+          ? rawEvent.toolName
+          : typeof rawEvent.name === 'string'
+            ? rawEvent.name
+            : '';
+      if (!callId && !toolName) return;
+      const status = typeof rawEvent.status === 'string' ? rawEvent.status : 'started';
+      const input = rawEvent.input;
+      if (status === 'started') {
+        if (callId) active.toolStarted.add(callId);
+        appendUiRecord(
+          chatId,
+          'tool.start',
+          {
+            toolCallId: callId,
+            name: toolName,
+            ...(input !== undefined ? { input } : {})
+          },
+          execOptions
+        );
+        maybeUpdateTodoSummary(chatId, toolName, input);
+        return;
+      }
+      if (!active.toolStarted.has(callId)) {
+        active.toolStarted.add(callId);
+        appendUiRecord(
+          chatId,
+          'tool.start',
+          { toolCallId: callId, name: toolName, ...(input !== undefined ? { input } : {}) },
+          execOptions
+        );
+      }
+      const output = rawEvent.outputText ?? rawEvent.output ?? '';
+      const exitCode = parseExitCodeFromToolOutput(output);
+      appendUiRecord(
+        chatId,
+        'tool.result',
+        {
+          toolCallId: callId,
+          name: toolName,
+          output,
+          ok: status !== 'failed',
+          ...(exitCode !== undefined ? { exitCode } : {})
+        },
+        execOptions
+      );
+      maybeUpdateTodoSummary(chatId, toolName, input);
+      return;
+    }
+    if (kind === 'tool_update' || kind === 'tool_update_delta') {
+      const callId = typeof rawEvent.callId === 'string' ? rawEvent.callId : typeof rawEvent.toolCallId === 'string' ? rawEvent.toolCallId : '';
+      appendUiRecord(
+        chatId,
+        'tool.update',
+        {
+          toolCallId: callId,
+          name: typeof rawEvent.toolName === 'string' ? rawEvent.toolName : typeof rawEvent.name === 'string' ? rawEvent.name : '',
+          ...(rawEvent.inputDelta !== undefined ? { inputDelta: rawEvent.inputDelta } : {}),
+          ...(rawEvent.outputDelta !== undefined ? { outputDelta: rawEvent.outputDelta } : {}),
+          ...(rawEvent.input !== undefined ? { input: rawEvent.input } : {}),
+          ...(rawEvent.output !== undefined ? { output: rawEvent.output } : {})
+        },
+        execOptions
+      );
+      return;
+    }
+    if (kind === 'usage') {
+      const contextUsage = rawEvent.contextUsage;
+      if (typeof contextUsage === 'object' && contextUsage !== null && !Array.isArray(contextUsage)) {
+        const usage = contextUsage as Record<string, unknown>;
+        const tokens = typeof usage.tokens === 'number' ? usage.tokens : undefined;
+        const contextWindow =
+          typeof usage.contextWindow === 'number' ? usage.contextWindow : undefined;
+        if (tokens !== undefined || contextWindow !== undefined) {
+          appendUiRecord(
+            chatId,
+            'status',
+            {
+              ...(tokens !== undefined ? { contextTokens: tokens } : {}),
+              ...(contextWindow !== undefined ? { contextWindow } : {})
+            },
+            execOptions
+          );
+        }
+      }
+    }
+  };
+
+  const writeTurnSnapshot = (
+    chatId: string,
+    executionId: string,
+    changes: TurnChangesSummary | null
+  ): void => {
+    try {
+      const dir = path.join(dataDir, 'l4', 'turn-snapshots', chatId);
+      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+      writeSnapshotFile(path.join(dir, `${executionId}.json`), {
+        executionId,
+        files: changes?.files ?? [],
+        ...(changes ? { turnChangesSummary: changes } : {}),
+        createdAt: new Date().toISOString()
+      });
+    } catch {
+      // Turn snapshots are best-effort.
+    }
+  };
+
+  const writeSnapshotFile = (filePath: string, value: unknown): void => {
+    const temp = `${filePath}.${randomUUID()}.tmp`;
+    fs.writeFileSync(temp, JSON.stringify(value, null, 2), { mode: 0o600 });
+    fs.renameSync(temp, filePath);
+  };
+
+  const backfillUiRecords = async (
+    chatId: string,
+    session: AgentSession,
+    metadata: ChatMetadata
+  ): Promise<void> => {
+    if (recordStore.hasPersisted(chatId)) return;
+    try {
+      const ledger = await session.readLedger();
+      const items: Array<
+        | { readonly at: string; readonly kind: 'turn'; readonly entry: Extract<typeof ledger[number], { kind: 'turn_completed' }> }
+        | { readonly at: string; readonly kind: 'shell'; readonly record: ShellRecord }
+      > = [];
+      for (const entry of ledger) {
+        if (entry.kind !== 'turn_completed') continue;
+        items.push({
+          at: entry.timestamp || metadata.createdAt,
+          kind: 'turn',
+          entry
+        });
+      }
+      for (const shell of metadata.shellRecords ?? []) {
+        items.push({
+          at: shell.completedAt || shell.startedAt || metadata.createdAt,
+          kind: 'shell',
+          record: shell
+        });
+      }
+      items.sort((left, right) => left.at.localeCompare(right.at));
+      for (const item of items) {
+        if (item.kind === 'shell') {
+          appendUiRecord(chatId, 'chat.shell_command', { ...item.record }, {
+            createdAt: item.at
+          });
+          continue;
+        }
+        const entry = item.entry;
+        const turnKey = entry.turnId || String(entry.turnNumber);
+        const inputId = `legacy_${turnKey}`;
+        const executionId = `exec_legacy_${turnKey}`;
+        const createdAt = entry.timestamp || metadata.createdAt;
+        const record = recordStore.createInput(chatId, {
+          inputId,
+          kind: 'message',
+          text: entry.userText,
+          status: 'succeeded',
+          executionId,
+          createdAt
+        });
+        appendUiRecord(
+          chatId,
+          'input.submitted',
+          {
+            inputId,
+            kind: 'message',
+            text: entry.userText,
+            queueOrder: record.queueOrder
+          },
+          { executionId, createdAt }
+        );
+        appendUiRecord(
+          chatId,
+          'input.accepted',
+          { inputId, executionId },
+          { executionId, createdAt }
+        );
+        for (const tool of entry.toolSummaries ?? []) {
+          appendUiRecord(
+            chatId,
+            'tool.start',
+            {
+              toolCallId: tool.callId,
+              name: tool.toolName,
+              input: tool.preview
+            },
+            { executionId, createdAt }
+          );
+          appendUiRecord(
+            chatId,
+            'tool.result',
+            {
+              toolCallId: tool.callId,
+              name: tool.toolName,
+              output: tool.preview,
+              ok: tool.status !== 'failed'
+            },
+            { executionId, createdAt }
+          );
+        }
+        appendUiRecord(
+          chatId,
+          'terminal',
+          { outcome: 'succeeded', text: entry.assistantText },
+          { executionId, createdAt }
+        );
+        appendUiRecord(
+          chatId,
+          'input.finished',
+          { inputId, executionId, state: 'succeeded' },
+          { executionId, createdAt }
+        );
+      }
+    } finally {
+      recordStore.markInitialized(chatId);
+    }
+  };
+
+  const ensureUiRecords = async (session: AgentSession): Promise<ChatMetadata> => {
+    const metadata = ensureMetadataForState(session.state);
+    await backfillUiRecords(session.id, session, metadata);
+    return metadata;
+  };
+
+  const nextQueuedUiInput = (chatId: string): UiInputRecord | null => {
+    const queued = recordStore
+      .listInputs(chatId, 0, 1000)
+      .filter((input) => input.status === 'queued' && uiManagedQueuedInputs.has(input.inputId));
+    return queued[0] ?? null;
+  };
+
+  const finishUiExecution = async (params: {
+    readonly session: AgentSession;
+    readonly hub: ChatEventHub;
+    readonly active: {
+      readonly inputId: string;
+      readonly executionId: string;
+      beforeGit: GitWorkspaceSummary | null;
+      assistantText: string;
+      settled: boolean;
+      readonly toolStarted: Set<string>;
+    };
+    readonly outcome: 'succeeded' | 'failed' | 'interrupted';
+    readonly finalText: string;
+    readonly reasonCode?: string;
+    readonly errorMessage?: string;
+  }): Promise<void> => {
+    const { session, hub, active, outcome, finalText, reasonCode, errorMessage } = params;
+    const chatId = session.id;
+    const metadata = ensureMetadataForState(session.state);
+    const workspaceCwd = metadata.unbound ? null : (metadata.workspaceCwd ?? session.state.cwd);
+    let changes: TurnChangesSummary | null = null;
+    if (workspaceCwd && active.beforeGit) {
+      try {
+        const afterGit = await getGitWorkspaceSummary(workspaceCwd);
+        changes = diffTurnChanges(active.beforeGit, afterGit);
+      } catch {
+        changes = null;
+      }
+    }
+    writeTurnSnapshot(chatId, active.executionId, changes);
+    appendUiRecord(
+      chatId,
+      'terminal',
+      {
+        outcome,
+        text: finalText,
+        ...(reasonCode ? { reasonCode } : {}),
+        ...(changes && changes.fileCount > 0 ? { turnChangesSummary: changes } : {})
+      },
+      { executionId: active.executionId }
+    );
+    appendUiRecord(
+      chatId,
+      'input.finished',
+      {
+        inputId: active.inputId,
+        executionId: active.executionId,
+        state: outcome,
+        ...(reasonCode ? { reasonCode } : {})
+      },
+      { executionId: active.executionId }
+    );
+    recordStore.updateInput(chatId, active.inputId, {
+      status: outcome,
+      ...(reasonCode ? { reasonCode } : {}),
+      ...(errorMessage ? { errorMessage } : {})
+    });
+    active.settled = true;
+    activeExecutions.delete(chatId);
+    runtimeStatus.markRunning(chatId, false);
+    try {
+      const latest = await workspace.sessionStore.loadSessionState(chatId);
+      if (latest) {
+        metadataStore.upsert(chatId, {
+          updatedAt: latest.updatedAt,
+          lastReadAt: null,
+          unreadCompletedAt: new Date().toISOString()
+        });
+      }
+    } catch {
+      // Index persistence is best-effort after turn settlement.
+    }
+    publishUi('chats.changed', { chatId });
+    publishUi('chat.unread', { chatId });
+  };
+
+  const maybeStartNextQueuedUiInput = (session: AgentSession): void => {
+    const chatId = session.id;
+    const latestMetadata = metadataStore.get(chatId);
+    if (!latestMetadata || latestMetadata.queuePaused || isRunning(chatId)) return;
+    const next = nextQueuedUiInput(chatId);
+    if (!next) return;
+    uiManagedQueuedInputs.delete(next.inputId);
+    void startUiInputRecord(session, next);
+  };
+
+  const startCompactUiInput = async (
+    session: AgentSession,
+    inputRecord: UiInputRecord
+  ): Promise<void> => {
+    const chatId = session.id;
+    const executionId = `exec_${randomUUID()}`;
+    const hub = ensureHub(chatId);
+    runtimeStatus.markRunning(chatId, true);
+    const active = {
+      inputId: inputRecord.inputId,
+      executionId,
+      beforeGit: null as GitWorkspaceSummary | null,
+      assistantText: '',
+      settled: false,
+      toolStarted: new Set<string>()
+    };
+    activeExecutions.set(chatId, active);
+    recordStore.updateInput(chatId, inputRecord.inputId, {
+      status: 'running',
+      executionId
+    });
+    appendUiRecord(
+      chatId,
+      'input.accepted',
+      { inputId: inputRecord.inputId, executionId },
+      { executionId }
+    );
+    hub.append({
+      kind: 'chat_status',
+      sessionId: chatId,
+      running: true,
+      status: 'running',
+      timestamp: new Date().toISOString()
+    });
+    let outcome: 'succeeded' | 'failed' = 'succeeded';
+    let reasonCode: string | undefined;
+    let errorMessage: string | undefined;
+    try {
+      const customPrompt =
+        inputRecord.text.trim().length > 0 && inputRecord.text.trim() !== '/compact'
+          ? inputRecord.text.trim()
+          : undefined;
+      const result = await session.compact(
+        customPrompt !== undefined ? { customPrompt } : undefined
+      );
+      if (!result.accepted) {
+        outcome = 'failed';
+        reasonCode = result.reason ?? 'compact_rejected';
+        errorMessage = result.reason;
+      }
+    } catch (error) {
+      outcome = 'failed';
+      reasonCode = 'compact_failed';
+      errorMessage = error instanceof Error ? error.message : String(error);
+    }
+    await finishUiExecution({
+      session,
+      hub,
+      active,
+      outcome,
+      finalText: outcome === 'succeeded' ? '上下文已压缩' : (errorMessage ?? '压缩失败'),
+      ...(reasonCode ? { reasonCode } : {}),
+      ...(errorMessage ? { errorMessage } : {})
+    });
+    hub.append({
+      kind: outcome === 'succeeded' ? 'turn_settled' : 'turn_failed',
+      sessionId: chatId,
+      ...(outcome === 'succeeded' ? { result: { outcome: 'completed' } } : { error: errorMessage }),
+      timestamp: new Date().toISOString()
+    });
+    hub.append({
+      kind: 'chat_status',
+      sessionId: chatId,
+      running: false,
+      status: 'idle',
+      timestamp: new Date().toISOString()
+    });
+    maybeStartNextQueuedUiInput(session);
+  };
+
+  const startUiInputRecord = async (
+    session: AgentSession,
+    inputRecord: UiInputRecord,
+    preparedOverride?: {
+      readonly text: string;
+      readonly attachments?: readonly AgentAttachment[];
+      readonly images?: readonly RuntimePromptImage[];
+    }
+  ): Promise<void> => {
+    if (inputRecord.kind === 'compact') {
+      await startCompactUiInput(session, inputRecord);
+      return;
+    }
+    const hub = ensureHub(session.id);
+    const sendInput = {
+      text: preparedOverride?.text ?? inputRecord.text,
+      ...(preparedOverride?.attachments !== undefined
+        ? { attachments: preparedOverride.attachments }
+        : {})
+    };
+    launchBackgroundSend(session, hub, sendInput, {
+      inputId: inputRecord.inputId,
+      rawText: inputRecord.text,
+      ...(preparedOverride?.images !== undefined ? { images: preparedOverride.images } : {})
+    });
+  };
+
   const prepareUploadedInput = async (params: {
     readonly session: AgentSession;
     readonly text: string;
@@ -663,6 +1370,254 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
       ...(computedAttachments.length > 0 ? { attachments: computedAttachments } : {}),
       ...(params.images !== undefined ? { images: params.images } : {})
     };
+  };
+
+  const resolveProjectRefsForInput = (
+    session: AgentSession,
+    metadata: ChatMetadata,
+    rawRefs: unknown
+  ): {
+    readonly attachments: AgentAttachment[];
+    readonly promptLines: string[];
+  } => {
+    if (rawRefs === undefined) return { attachments: [], promptLines: [] };
+    if (!Array.isArray(rawRefs)) {
+      throw badRequest('projectRefs must be an array', 'project_ref_invalid');
+    }
+    const workspaceCwd = metadata.unbound ? null : (metadata.workspaceCwd ?? session.state.cwd);
+    if (!workspaceCwd) {
+      throw badRequest('projectRefs require a bound workspace directory', 'project_ref_invalid');
+    }
+    let realRoot: string;
+    try {
+      realRoot = fs.realpathSync(workspaceCwd);
+    } catch {
+      throw badRequest('Bound workspace directory does not exist', 'project_ref_invalid');
+    }
+    const attachments: AgentAttachment[] = [];
+    const promptLines: string[] = [];
+    for (const [index, rawRef] of rawRefs.entries()) {
+      if (typeof rawRef !== 'object' || rawRef === null || Array.isArray(rawRef)) {
+        throw badRequest(`projectRefs[${index}] must be an object`, 'project_ref_invalid');
+      }
+      const ref = rawRef as Record<string, unknown>;
+      if (typeof ref.relativePath !== 'string' || ref.relativePath.trim().length === 0) {
+        throw badRequest(`projectRefs[${index}].relativePath is required`, 'project_ref_invalid');
+      }
+      let lineStart: number | undefined;
+      let lineEnd: number | undefined;
+      for (const key of ['lineStart', 'lineEnd'] as const) {
+        const value = ref[key];
+        if (value === undefined || value === null) continue;
+        if (typeof value !== 'number' || !Number.isInteger(value) || value < 1) {
+          throw badRequest(`projectRefs[${index}].${key} must be a positive integer`, 'project_ref_invalid');
+        }
+        if (key === 'lineStart') lineStart = value;
+        else lineEnd = value;
+      }
+      if (lineEnd !== undefined && lineStart !== undefined && lineEnd < lineStart) {
+        throw badRequest('projectRefs lineEnd must be >= lineStart', 'project_ref_invalid');
+      }
+      if (lineEnd !== undefined && lineStart === undefined) lineStart = lineEnd;
+      let resolved: { readonly absolute: string; readonly relative: string };
+      try {
+        resolved = resolveWorkspaceRelativePath(realRoot, ref.relativePath.trim());
+      } catch {
+        throw badRequest(`Invalid project reference: ${ref.relativePath}`, 'project_ref_invalid');
+      }
+      let stat: fs.Stats;
+      try {
+        stat = fs.statSync(resolved.absolute);
+      } catch {
+        throw badRequest(`Project reference not found: ${ref.relativePath}`, 'project_ref_invalid');
+      }
+      if (!stat.isFile()) {
+        throw badRequest(`Project reference is not a file: ${ref.relativePath}`, 'project_ref_invalid');
+      }
+      const rangeLabel =
+        lineStart !== undefined
+          ? lineEnd !== undefined && lineEnd !== lineStart
+            ? `${lineStart}-${lineEnd}`
+            : String(lineStart)
+          : undefined;
+      let isSmallText = false;
+      if (stat.size <= 2 * 1024 * 1024) {
+        try {
+          const buffer = fs.readFileSync(resolved.absolute);
+          if (!buffer.includes(0)) isSmallText = true;
+        } catch {
+          isSmallText = false;
+        }
+      }
+      if (isSmallText) {
+        attachments.push({
+          path: resolved.relative,
+          mediaType: 'text/plain',
+          kind: 'text',
+          ...(rangeLabel !== undefined ? { lines: rangeLabel } : {})
+        });
+      } else {
+        promptLines.push(
+          `[项目引用: ${resolved.relative}${rangeLabel ? `#L${rangeLabel}` : ''}]`
+        );
+      }
+    }
+    return { attachments, promptLines };
+  };
+
+  const resolveStagedAttachmentsForInput = async (
+    session: AgentSession,
+    rawAttachmentIds: unknown
+  ): Promise<AgentAttachment[]> => {
+    if (rawAttachmentIds === undefined) return [];
+    if (!Array.isArray(rawAttachmentIds)) {
+      throw badRequest('attachmentIds must be an array', 'attachment_invalid');
+    }
+    if (rawAttachmentIds.length === 0) return [];
+    if (rawAttachmentIds.length > 8) {
+      throw badRequest('Too many image attachments', 'attachment_too_many');
+    }
+    const dir = path.join(dataDir, 'chat-uploads', session.id, 'attachments');
+    const attachments: AgentAttachment[] = [];
+    for (const rawId of rawAttachmentIds) {
+      if (typeof rawId !== 'string' || rawId.trim().length === 0) {
+        throw badRequest('attachmentIds must contain non-empty strings', 'attachment_invalid');
+      }
+      const attachmentId = rawId.trim().replace(/[^A-Za-z0-9._-]/g, '');
+      if (attachmentId.length === 0) {
+        throw badRequest('attachmentId is invalid', 'attachment_invalid');
+      }
+      let candidate: string | null = null;
+      const directPng = path.join(dir, `${attachmentId}.png`);
+      if (fs.existsSync(directPng)) candidate = directPng;
+      else {
+        try {
+          const entries = fs.readdirSync(dir);
+          const match = entries.find(
+            (name) => name.startsWith(`${attachmentId}.`) && !name.endsWith('.json')
+          );
+          if (match) candidate = path.join(dir, match);
+        } catch {
+          candidate = null;
+        }
+      }
+      if (!candidate) {
+        throw badRequest(`Attachment not found: ${attachmentId}`, 'attachment_not_found');
+      }
+      let stat: fs.Stats;
+      try {
+        stat = fs.lstatSync(candidate);
+      } catch {
+        throw badRequest(`Attachment not found: ${attachmentId}`, 'attachment_not_found');
+      }
+      if (!stat.isFile() || stat.isSymbolicLink()) {
+        throw badRequest(`Attachment is not a regular file: ${attachmentId}`, 'attachment_invalid');
+      }
+      if (stat.size > 8 * 1024 * 1024) {
+        throw badRequest('Image attachment exceeds 8 MiB', 'attachment_image_too_large');
+      }
+      const mediaType = imageMimeTypeForPath(candidate) ?? 'image/png';
+      const nativeVision = await supportsNativeVision(
+        session.state.runtimeId,
+        session.state.model ?? null
+      );
+      if (!nativeVision) {
+        throw badRequest(
+          'The current runtime or model does not support image attachments',
+          'attachment_image_unsupported'
+        );
+      }
+      attachments.push({ path: candidate, mediaType, kind: 'image' });
+    }
+    return attachments;
+  };
+
+  const writeUploadStreamToFile = async (
+    source: Readable | Buffer | string,
+    destinationPath: string,
+    maxBytes: number
+  ): Promise<{ readonly bytes: number; readonly sha256: string }> => {
+    fs.mkdirSync(path.dirname(destinationPath), { recursive: true, mode: 0o700 });
+    const hash = createHash('sha256');
+    if (Buffer.isBuffer(source) || typeof source === 'string') {
+      const buffer = Buffer.isBuffer(source) ? source : Buffer.from(source);
+      if (buffer.length > maxBytes) {
+        throw badRequest('Upload exceeds maximum size', 'upload_too_large');
+      }
+      hash.update(buffer);
+      fs.writeFileSync(destinationPath, buffer, { mode: 0o600 });
+      return { bytes: buffer.length, sha256: hash.digest('hex') };
+    }
+    const partPath = `${destinationPath}.${randomUUID()}.part`;
+    let bytes = 0;
+    const limiter = new Transform({
+      transform(chunk: Buffer | string, _encoding, callback) {
+        const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        bytes += buffer.length;
+        if (bytes > maxBytes) {
+          callback(badRequest('Upload exceeds maximum size', 'upload_too_large'));
+          return;
+        }
+        hash.update(buffer);
+        callback(null, buffer);
+      }
+    });
+    try {
+      await pipeline(source, limiter, fs.createWriteStream(partPath, { mode: 0o600 }));
+      if (fs.existsSync(destinationPath)) fs.rmSync(destinationPath, { force: true });
+      fs.renameSync(partPath, destinationPath);
+      return { bytes, sha256: hash.digest('hex') };
+    } catch (error) {
+      try {
+        fs.rmSync(partPath, { force: true });
+      } catch {
+        // Ignore cleanup errors.
+      }
+      throw error;
+    }
+  };
+
+  const decodeHeaderFilename = (raw: string | undefined): string | null => {
+    if (typeof raw !== 'string' || raw.trim().length === 0) return null;
+    let decoded = raw.trim();
+    try {
+      if (/%[0-9a-f]{2}/i.test(decoded)) decoded = decodeURIComponent(decoded);
+    } catch {
+      // Keep raw filename when percent decoding fails.
+    }
+    const base = path.basename(decoded.replace(/\\/g, '/')).replace(/[\x00-\x1f\x7f]/g, '').trim();
+    if (base.length === 0 || base === '.' || base === '..') return null;
+    return base.length > 180 ? base.slice(0, 180) : base;
+  };
+
+  const uniqueUploadDestination = (dir: string, fileName: string, overwrite: boolean): string => {
+    const direct = path.join(dir, fileName);
+    if (overwrite || !fs.existsSync(direct)) return direct;
+    const parsed = path.parse(fileName);
+    for (let index = 1; index < 1000; index += 1) {
+      const candidate = path.join(dir, `${parsed.name}-${index}${parsed.ext}`);
+      if (!fs.existsSync(candidate)) return candidate;
+    }
+    return path.join(dir, `${parsed.name}-${randomUUID().slice(0, 6)}${parsed.ext}`);
+  };
+
+  const contentDisposition = (fileName: string, inline: boolean): string => {
+    const ascii = fileName.replace(/[^A-Za-z0-9._-]+/g, '_') || 'download';
+    return `${inline ? 'inline' : 'attachment'}; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(fileName)}`;
+  };
+
+  const parseNonNegativeQueryNumber = (value: unknown, label: string, fallback: number): number => {
+    if (value === undefined || value === null || value === '') return fallback;
+    if (typeof value === 'number') {
+      if (Number.isFinite(value) && value >= 0) return Math.floor(value);
+      throw badRequest(`${label} must be a non-negative number`);
+    }
+    if (typeof value !== 'string') throw badRequest(`${label} must be a non-negative number`);
+    const parsed = Number(value);
+    if (!Number.isFinite(parsed) || parsed < 0) {
+      throw badRequest(`${label} must be a non-negative number`);
+    }
+    return Math.floor(parsed);
   };
 
   const ensureHub = (sessionId: string): ChatEventHub => {
@@ -834,6 +1789,11 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
     }
     const hub = ensureHub(session.id);
     const unsubscribe = session.events((event: AgentSessionEvent) => {
+      try {
+        mapSessionEventToUi(session.id, event);
+      } catch {
+        // UI record projection is best effort; hub events remain authoritative.
+      }
       hub.append({ ...(event as unknown as Record<string, unknown>), sessionId: session.id });
     });
     unsubscribers.set(session.id, unsubscribe);
@@ -873,9 +1833,51 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
     session: AgentSession,
     hub: ChatEventHub,
     sendInput: { readonly text: string; readonly attachments?: readonly AgentAttachment[] },
-    sendOptions: { readonly inputId: string; readonly images?: readonly RuntimePromptImage[] }
+    sendOptions: {
+      readonly inputId: string;
+      readonly images?: readonly RuntimePromptImage[];
+      readonly rawText?: string;
+    }
   ): void => {
     const sessionId = session.id;
+    let inputRecord = recordStore.getInput(sessionId, sendOptions.inputId);
+    if (!inputRecord) {
+      const rawText = sendOptions.rawText ?? sendInput.text;
+      inputRecord = recordStore.createInput(sessionId, {
+        inputId: sendOptions.inputId,
+        kind: 'message',
+        text: rawText,
+        status: 'queued'
+      });
+      appendUiRecord(sessionId, 'input.submitted', {
+        inputId: inputRecord.inputId,
+        kind: 'message',
+        text: rawText,
+        queueOrder: inputRecord.queueOrder
+      });
+    }
+    const executionId = `exec_${randomUUID()}`;
+    recordStore.updateInput(sessionId, inputRecord.inputId, {
+      status: 'running',
+      executionId
+    });
+    appendUiRecord(
+      sessionId,
+      'input.accepted',
+      { inputId: inputRecord.inputId, executionId },
+      { executionId }
+    );
+    const metadata = ensureMetadataForState(session.state);
+    const workspaceCwd = metadata.unbound ? null : (metadata.workspaceCwd ?? session.state.cwd);
+    const active = {
+      inputId: inputRecord.inputId,
+      executionId,
+      beforeGit: null as GitWorkspaceSummary | null,
+      assistantText: '',
+      settled: false,
+      toolStarted: new Set<string>()
+    };
+    activeExecutions.set(sessionId, active);
     runtimeStatus.markRunning(sessionId, true);
     hub.append({
       kind: 'chat_status',
@@ -888,15 +1890,28 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
       let settled: TurnExecutionResult | null = null;
       let failure: unknown = null;
       try {
-        settled = await session.send(sendInput, sendOptions);
+        if (workspaceCwd) active.beforeGit = await captureGitBaseline(workspaceCwd);
+        settled = await session.send(sendInput, {
+          inputId: sendOptions.inputId,
+          ...(sendOptions.images !== undefined ? { images: sendOptions.images } : {})
+        });
       } catch (err) {
         failure = err;
       }
       const failureRecord =
         typeof failure === 'object' && failure !== null
-          ? (failure as { readonly code?: unknown })
+          ? (failure as { readonly code?: unknown; readonly message?: unknown })
           : null;
       if (failureRecord?.code === 'turn_active') {
+        recordStore.updateInput(sessionId, inputRecord!.inputId, {
+          status: 'failed',
+          reasonCode: 'turn_active',
+          errorMessage:
+            typeof failureRecord.message === 'string'
+              ? failureRecord.message
+              : String(failure)
+        });
+        activeExecutions.delete(sessionId);
         hub.append({
           kind: 'turn_failed',
           sessionId,
@@ -905,19 +1920,38 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
         });
         return;
       }
-      runtimeStatus.markRunning(sessionId, false);
-      try {
-        const latest = await workspace.sessionStore.loadSessionState(sessionId);
-        if (latest) {
-          metadataStore.upsert(sessionId, {
-            updatedAt: latest.updatedAt,
-            lastReadAt: null,
-            unreadCompletedAt: new Date().toISOString()
-          });
-        }
-      } catch {
-        // Index persistence is best-effort after turn settlement.
-      }
+      const outcome: 'succeeded' | 'failed' | 'interrupted' =
+        failure !== null
+          ? 'failed'
+          : settled?.outcome === 'completed'
+            ? 'succeeded'
+            : settled?.outcome === 'aborted'
+              ? 'interrupted'
+              : 'failed';
+      const reasonCode =
+        failure !== null
+          ? (failureRecord?.code !== undefined ? String(failureRecord.code) : 'turn_failed')
+          : outcome === 'failed'
+            ? (settled?.failureClass ?? 'turn_failed')
+            : outcome === 'interrupted'
+              ? 'interrupted'
+              : undefined;
+      const errorMessage =
+        failure !== null
+          ? failure instanceof Error
+            ? failure.message
+            : String(failure)
+          : settled?.errorMessage;
+      const finalText = settled?.assistantText ?? active.assistantText;
+      await finishUiExecution({
+        session,
+        hub,
+        active,
+        outcome,
+        finalText,
+        ...(reasonCode ? { reasonCode } : {}),
+        ...(errorMessage ? { errorMessage } : {})
+      });
       if (failure !== null) {
         hub.append({
           kind: 'turn_failed',
@@ -940,6 +1974,7 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
         status: 'idle',
         timestamp: new Date().toISOString()
       });
+      maybeStartNextQueuedUiInput(session);
     })();
   };
 
@@ -984,7 +2019,7 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
     const hub = ensureHub(chatId);
     if (!isRunning(chatId)) {
       const inputId = randomUUID();
-      launchBackgroundSend(session, hub, { text }, { inputId });
+      launchBackgroundSend(session, hub, { text }, { inputId, rawText: text });
       return { mode: 'started', sessionId: chatId, inputId };
     }
     if (deliveryMode === 'steer') {
@@ -1068,6 +2103,62 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
     async ensureAttached(chatId: string): Promise<void> {
       await ensureSession(chatId);
     },
+    async createChat(input: ChatCreateBridgeInput): Promise<{ readonly chatId: string; readonly sessionId: string }> {
+      const profile = input.profileId ? workspace.profiles.getProfile(input.profileId) : null;
+      if (input.profileId && !profile) {
+        throw notFound(`Profile not found: ${input.profileId}`, 'profile_not_found');
+      }
+      const runtimeId = input.runtimeId ?? profile?.preferredRuntimeId ?? 'claude';
+      const model = input.model ?? profile?.preferredModel;
+      const unbound =
+        input.unbound === true ||
+        input.cwd === undefined ||
+        input.cwd === null ||
+        input.cwd.trim().length === 0;
+      const sessionId = `sess-${randomUUID()}`;
+      let cwd: string;
+      if (unbound) {
+        cwd = path.join(dataDir, 'l4', 'unbound', sessionId);
+        fs.mkdirSync(cwd, { recursive: true, mode: 0o700 });
+      } else {
+        cwd = path.resolve(input.cwd!);
+      }
+      const session = await workspace.createSession({
+        sessionId,
+        cwd,
+        ...(profile ? { profileId: profile.id } : {}),
+        runtimeId,
+        ...(model ? { model } : {}),
+        ...(input.title ? { name: input.title } : {})
+      });
+      attachSession(session);
+      if (!unbound) {
+        try {
+          allowedRoots.registerRoot(cwd);
+        } catch {
+          // Ignore registration errors.
+        }
+      }
+      const now = new Date().toISOString();
+      metadataStore.upsert(sessionId, {
+        title: input.title ?? (profile?.name ? `${profile.name} · 对话` : '新对话'),
+        createdAt: session.state.createdAt,
+        updatedAt: session.state.updatedAt,
+        unbound,
+        workspaceCwd: unbound ? null : cwd,
+        parentChatId: input.parentChatId ?? null,
+        spaceId: input.spaceId ?? null,
+        demandId: input.demandId ?? null,
+        subtopic: input.subtopic ?? null,
+        branch: input.branch ?? null,
+        worktreePath: input.worktreePath ?? null,
+        repoRoot: input.repoRoot ?? null,
+        isWorktree: input.isWorktree === true,
+        roleKind: input.roleKind ?? null,
+        baseProfileId: profile?.id ?? 'assistant'
+      });
+      return { chatId: sessionId, sessionId };
+    },
     readTranscript,
     sendMessage,
     getSummary: summaryForChat
@@ -1100,6 +2191,16 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
     await workspace.deleteSession(id);
     removeShadowProfile(id);
     metadataStore.remove(id);
+    activeExecutions.delete(id);
+    recordStore.deleteChat(id);
+    try {
+      fs.rmSync(path.join(dataDir, 'l4', 'turn-snapshots', id), {
+        recursive: true,
+        force: true
+      });
+    } catch {
+      // Best-effort snapshot cleanup.
+    }
     const clearedParentIds = metadataStore.clearParentReferences(id);
     if (metadataSnapshot.unbound) {
       const unboundDir = path.join(dataDir, 'l4', 'unbound', id);
@@ -1126,9 +2227,11 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
     coordination,
 
     register(app: FastifyInstance): void {
-      app.get('/api/chats', async () => {
+      app.get('/api/chats', async (request) => {
+        const ui = isUiClientRequest(request);
         const states = await workspace.listSessions();
         const chats: ChatSummary[] = [];
+        const uiChats: Array<Record<string, unknown>> = [];
         for (const state of states) {
           const metadata = ensureMetadataForState(state);
           const isPeerLineage =
@@ -1137,21 +2240,45 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
           if (!metadata.unbound) {
             allowedRoots.registerRoot(metadata.workspaceCwd ?? state.cwd);
           }
-          chats.push(buildSummary(state, metadata, isRunning(state.sessionId)));
+          const running = isRunning(state.sessionId);
+          chats.push(buildSummary(state, metadata, running));
+          if (ui) uiChats.push(buildUiChat(state, metadata, running));
         }
-        chats.sort((a, b) => {
-          if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
-          const timeDiff = Date.parse(b.updatedAt) - Date.parse(a.updatedAt);
-          if (timeDiff !== 0) return timeDiff;
-          return a.sessionId.localeCompare(b.sessionId);
-        });
+        const sortRows = (rows: Array<Record<string, any>>): void => {
+          rows.sort((a, b) => {
+            const aPinned = a.pinned === true;
+            const bPinned = b.pinned === true;
+            if (aPinned !== bPinned) return aPinned ? -1 : 1;
+            const timeDiff = Date.parse(String(b.updatedAt ?? '')) - Date.parse(String(a.updatedAt ?? ''));
+            if (timeDiff !== 0) return timeDiff;
+            return String(a.sessionId ?? a.chatId ?? '').localeCompare(String(b.sessionId ?? b.chatId ?? ''));
+          });
+        };
+        if (ui) {
+          sortRows(uiChats);
+          return wrapUiData(uiChats);
+        }
+        sortRows(chats as unknown as Array<Record<string, any>>);
         return { chats };
       });
 
       app.post('/api/chats', async (request) => {
+        const uiRequest = isUiClientRequest(request);
         const body = asRecord(request.body);
         if (body.cwd !== undefined && body.cwd !== null && typeof body.cwd !== 'string') {
           throw badRequest('cwd must be a string or null');
+        }
+        if (body.directory !== undefined && body.directory !== null && typeof body.directory !== 'string') {
+          throw badRequest('directory must be a string or null');
+        }
+        if (body.roleId !== undefined && typeof body.roleId !== 'string') {
+          throw badRequest('roleId must be a string');
+        }
+        if (body.topic !== undefined && body.topic !== null && typeof body.topic !== 'string') {
+          throw badRequest('topic must be a string or null');
+        }
+        if (body.subtopic !== undefined && body.subtopic !== null && typeof body.subtopic !== 'string') {
+          throw badRequest('subtopic must be a string or null');
         }
         if (body.unbound !== undefined && typeof body.unbound !== 'boolean') {
           throw badRequest('unbound must be a boolean');
@@ -1180,8 +2307,10 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
         if (body.autonomyMode !== undefined && body.autonomyMode !== null) {
           parseAutonomyMode(body.autonomyMode);
         }
-        if (body.permissionMode !== undefined) {
-          parsePermissionMode(body.permissionMode);
+        const rawPermissionMode =
+          body.permissionMode === 'plan' ? 'read-only' : body.permissionMode;
+        if (rawPermissionMode !== undefined) {
+          parsePermissionMode(rawPermissionMode);
         }
         const optionalStringFields = [
           'spaceId',
@@ -1228,21 +2357,25 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
           throw badRequest('text must be a non-empty string');
         }
 
-        const profileId =
+        const requestedProfileId =
           typeof body.profileId === 'string' && body.profileId.trim().length > 0
             ? body.profileId.trim()
-            : undefined;
+            : typeof body.roleId === 'string' && body.roleId.trim().length > 0
+              ? body.roleId.trim()
+              : undefined;
+        const profileId = requestedProfileId;
         const profile = profileId ? workspace.profiles.getProfile(profileId) : null;
         if (profileId && !profile) {
           throw notFound(`Profile not found: ${profileId}`, 'profile_not_found');
         }
         const baseProfileId = profile?.id ?? 'assistant';
         const permissionMode =
-          body.permissionMode === undefined ? null : parsePermissionMode(body.permissionMode);
+          rawPermissionMode === undefined ? null : parsePermissionMode(rawPermissionMode);
+        const roleDefaults = resolveRoleDefaults(profile?.id ?? baseProfileId);
         const runtimeId =
           typeof body.runtimeId === 'string' && body.runtimeId.trim().length > 0
             ? body.runtimeId.trim()
-            : (profile?.preferredRuntimeId ?? 'claude');
+            : (roleDefaults.runtimeId ?? profile?.preferredRuntimeId ?? 'claude');
         let model =
           typeof body.model === 'string' && body.model.trim().length > 0
             ? body.model.trim()
@@ -1250,16 +2383,27 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
         if (!model) {
           if (runtimeId === 'antigravity') {
             model = 'gemini-4-neon';
-          } else if (profile?.preferredModel) {
-            model = profile.preferredModel;
+          } else if (roleDefaults.model ?? profile?.preferredModel) {
+            model = roleDefaults.model ?? profile?.preferredModel;
           }
         }
         const effort =
           typeof body.effort === 'string' && body.effort.trim().length > 0
             ? body.effort.trim()
-            : undefined;
+            : roleDefaults.effort;
 
-        const unbound = body.unbound === true || body.cwd === null;
+        const rawDirectory =
+          typeof body.directory === 'string' && body.directory.trim().length > 0
+            ? body.directory.trim()
+            : typeof body.cwd === 'string' && body.cwd.trim().length > 0
+              ? body.cwd.trim()
+              : undefined;
+        const explicitUnbound = body.unbound;
+        const unbound =
+          explicitUnbound === true ||
+          body.cwd === null ||
+          body.directory === null ||
+          (uiRequest && explicitUnbound === undefined && rawDirectory === undefined);
         const sessionId = `sess-${randomUUID()}`;
         let cwd: string;
         if (unbound) {
@@ -1272,11 +2416,7 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
           }
           cwd = unboundDir;
         } else {
-          cwd = path.resolve(
-            typeof body.cwd === 'string' && body.cwd.trim().length > 0
-              ? body.cwd.trim()
-              : defaultWorkspaceCwd
-          );
+          cwd = path.resolve(rawDirectory ?? defaultWorkspaceCwd);
           if (
             request.accessContext?.authMode !== 'local_loopback' &&
             !allowedRoots.isAllowedRoot(cwd)
@@ -1379,6 +2519,17 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
               : null,
           baseProfileId,
           permissionMode,
+          ...(body.topic !== undefined
+            ? {
+                topic:
+                  typeof body.topic === 'string' && body.topic.trim().length > 0
+                    ? body.topic.trim()
+                    : null
+              }
+            : {}),
+          ...(typeof body.subtopic === 'string'
+            ? { subtopic: body.subtopic.trim() || null }
+            : {}),
           autonomyMode:
             body.autonomyMode !== undefined && body.autonomyMode !== null
               ? parseAutonomyMode(body.autonomyMode)
@@ -1405,9 +2556,13 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
             },
             {
               inputId: initialInputId,
+              rawText: initialText,
               ...(prepared.images !== undefined ? { images: prepared.images } : {})
             }
           );
+        }
+        if (uiRequest) {
+          return wrapUiData(buildUiChat(state, metadata, isRunning(session.id)));
         }
         return {
           chat: buildSummary(state, metadata, isRunning(session.id)),
@@ -1424,6 +2579,9 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
         const id = requireParam(request.params, 'id');
         const session = await ensureSession(id);
         const metadata = ensureMetadataForState(session.state);
+        if (isUiClientRequest(request)) {
+          return wrapUiData(buildUiChat(session.state, metadata, isRunning(id)));
+        }
         const ledger = await session.readLedger();
         const pending = askUserBroker.getPending(id);
         return {
@@ -1441,11 +2599,18 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
       });
 
       app.patch('/api/chats/:id', async (request) => {
+        const ui = isUiClientRequest(request);
         const id = requireParam(request.params, 'id');
         const session = await ensureSession(id);
         const body = optionalRecord(request.body);
         if (body.title !== undefined && typeof body.title !== 'string') {
           throw badRequest('title must be a string');
+        }
+        if (body.topic !== undefined && body.topic !== null && typeof body.topic !== 'string') {
+          throw badRequest('topic must be a string or null');
+        }
+        if (body.subtopic !== undefined && body.subtopic !== null && typeof body.subtopic !== 'string') {
+          throw badRequest('subtopic must be a string or null');
         }
         if (body.pinned !== undefined && typeof body.pinned !== 'boolean') {
           throw badRequest('pinned must be a boolean');
@@ -1462,16 +2627,26 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
         if (body.profileId !== undefined && typeof body.profileId !== 'string') {
           throw badRequest('profileId must be a string');
         }
+        if (body.roleId !== undefined && typeof body.roleId !== 'string') {
+          throw badRequest('roleId must be a string');
+        }
         const hasPermissionPatch = Object.hasOwn(body, 'permissionMode');
         if (hasPermissionPatch) {
-          parsePermissionMode(body.permissionMode);
+          parsePermissionMode(body.permissionMode === 'plan' ? 'read-only' : body.permissionMode);
         }
         const existingMetadata = ensureMetadataForState(session.state);
+        assertExpectedRevision(existingMetadata, body.expectedRevision);
         const currentBaseProfileId = resolveBaseProfileId(existingMetadata, session.state);
         let targetBaseProfileId = currentBaseProfileId;
         let baseProfileChanged = false;
-        if (typeof body.profileId === 'string' && body.profileId.trim().length > 0) {
-          const nextProfileId = body.profileId.trim();
+        const requestedProfileIdRaw =
+          typeof body.profileId === 'string' && body.profileId.trim().length > 0
+            ? body.profileId.trim()
+            : typeof body.roleId === 'string' && body.roleId.trim().length > 0
+              ? body.roleId.trim()
+              : undefined;
+        if (requestedProfileIdRaw !== undefined) {
+          const nextProfileId = requestedProfileIdRaw;
           if (isShadowProfileId(nextProfileId)) {
             throw badRequest('profileId cannot reference an internal shadow role');
           }
@@ -1485,11 +2660,12 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
         let targetPermissionMode = existingMetadata.permissionMode;
         let permissionChanged = false;
         if (hasPermissionPatch) {
-          targetPermissionMode = parsePermissionMode(body.permissionMode);
+          targetPermissionMode = parsePermissionMode(
+            body.permissionMode === 'plan' ? 'read-only' : body.permissionMode
+          );
           permissionChanged = targetPermissionMode !== existingMetadata.permissionMode;
         }
-        const hasExplicitProfilePatch =
-          typeof body.profileId === 'string' && body.profileId.trim().length > 0;
+        const hasExplicitProfilePatch = requestedProfileIdRaw !== undefined;
         const desiredSessionProfileId =
           targetPermissionMode !== null
             ? shadowProfileId(id)
@@ -1522,8 +2698,23 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
           ensureShadowProfile(id, targetBaseProfileId, targetPermissionMode);
         }
         const now = new Date().toISOString();
-        const patch: Partial<ChatMetadata> = { updatedAt: now };
+        const patch: Partial<ChatMetadata> = {
+          updatedAt: now,
+          revision: existingMetadata.revision + 1
+        };
         if (typeof body.title === 'string') patch.title = body.title.trim();
+        if (body.topic !== undefined) {
+          patch.topic =
+            typeof body.topic === 'string' && body.topic.trim().length > 0
+              ? body.topic.trim()
+              : null;
+        }
+        if (body.subtopic !== undefined) {
+          patch.subtopic =
+            typeof body.subtopic === 'string' && body.subtopic.trim().length > 0
+              ? body.subtopic.trim()
+              : null;
+        }
         if (typeof body.pinned === 'boolean') patch.pinned = body.pinned;
         if (typeof body.archived === 'boolean') patch.archived = body.archived;
         if (body.autonomyMode !== undefined) patch.autonomyMode = parseAutonomyMode(body.autonomyMode);
@@ -1553,6 +2744,9 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
           chat: summary,
           timestamp: now
         });
+        publishUi('chat.metadata_updated', { chatId: id });
+        publishUi('chats.changed', { chatId: id });
+        if (ui) return wrapUiData(buildUiChat(session.state, metadata, isRunning(id)));
         return {
           chat: summary,
           state: publicSessionState(session.state, metadata)
@@ -1560,10 +2754,24 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
       });
 
       app.delete('/api/chats/:id', async (request) => {
+        const ui = isUiClientRequest(request);
         const id = requireParam(request.params, 'id');
         const query = optionalRecord(request.query, 'Query parameters');
-        const force = query.force === '1' || query.force === 'true';
-        return deleteChat(id, { force });
+        const body = optionalRecord(request.body);
+        const session = await ensureSession(id);
+        const metadata = ensureMetadataForState(session.state);
+        const hasExpected = Object.hasOwn(body, 'expectedRevision') || query.expectedRevision !== undefined;
+        if (hasExpected) {
+          assertExpectedRevision(metadata, body.expectedRevision ?? query.expectedRevision);
+        }
+        const force =
+          query.force === '1' ||
+          query.force === 'true' ||
+          body.force === true ||
+          (ui && hasExpected);
+        const result = await deleteChat(id, { force });
+        publishUi('chats.changed', { chatId: id });
+        return ui ? wrapUiData(result) : result;
       });
 
       app.post('/api/chats/:id/delete-archived', async (request) => {
@@ -1840,6 +3048,7 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
             },
             {
               inputId,
+              rawText: body.text,
               ...(prepared.images !== undefined ? { images: prepared.images } : {})
             }
           );
@@ -1891,10 +3100,11 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
           typeof body.model === 'string' && body.model.trim().length > 0
             ? body.model.trim()
             : undefined;
-        return session.askSideQuestion(body.question, {
+        const result = await session.askSideQuestion(body.question, {
           ...(model !== undefined ? { model } : {}),
           timeoutMs
         });
+        return isUiClientRequest(request) ? wrapUiData(result) : result;
       });
 
       app.patch('/api/chats/:id/queue/:queueId', async (request) => {
@@ -2170,10 +3380,59 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
         if (body.customPrompt !== undefined && typeof body.customPrompt !== 'string') {
           throw badRequest('customPrompt must be a string');
         }
+        const ui = isUiClientRequest(request);
+        const inputId = randomUUID();
+        const executionId = `exec_${randomUUID()}`;
+        if (ui) {
+          recordStore.createInput(id, {
+            inputId,
+            kind: 'compact',
+            text:
+              typeof body.customPrompt === 'string' && body.customPrompt.trim().length > 0
+                ? body.customPrompt.trim()
+                : '/compact',
+            status: 'running',
+            executionId
+          });
+          appendUiRecord(id, 'input.submitted', {
+            inputId,
+            kind: 'compact',
+            text: '/compact',
+            queueOrder: recordStore.getInput(id, inputId)?.queueOrder ?? 1
+          });
+          appendUiRecord(
+            id,
+            'input.accepted',
+            { inputId, executionId },
+            { executionId }
+          );
+        }
         const result = await session.compact({
           ...(typeof body.customPrompt === 'string' ? { customPrompt: body.customPrompt } : {})
         });
         metadataStore.upsert(id, { updatedAt: session.state.updatedAt });
+        if (ui) {
+          const outcome: UiInputStatus = result.accepted ? 'succeeded' : 'failed';
+          appendUiRecord(
+            id,
+            'terminal',
+            {
+              outcome: outcome === 'succeeded' ? 'succeeded' : 'failed',
+              text: result.accepted ? '上下文已压缩' : (result.reason ?? '压缩失败'),
+              ...(result.accepted ? {} : { reasonCode: result.reason ?? 'compact_rejected' })
+            },
+            { executionId }
+          );
+          appendUiRecord(
+            id,
+            'input.finished',
+            { inputId, executionId, state: outcome === 'succeeded' ? 'succeeded' : 'failed' },
+            { executionId }
+          );
+          recordStore.updateInput(id, inputId, { status: outcome });
+          publishUi('chats.changed', { chatId: id });
+          return wrapUiData(result);
+        }
         return result;
       });
 
@@ -2216,11 +3475,1073 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
         return { ok: true, sessionId: id, requestId };
       });
 
-      app.get('/api/chats/:id/events', async (request, reply) => {
+      app.post('/api/chats/:id/archive', async (request) => {
+        const id = requireParam(request.params, 'id');
+        const session = await ensureSession(id);
+        const body = optionalRecord(request.body);
+        const existing = ensureMetadataForState(session.state);
+        assertExpectedRevision(existing, body.expectedRevision);
+        const now = new Date().toISOString();
+        const metadata = metadataStore.upsert(id, {
+          archived: true,
+          revision: existing.revision + 1,
+          updatedAt: now
+        });
+        const summary = buildSummary(session.state, metadata, isRunning(id));
+        ensureHub(id).append({ kind: 'chat_updated', sessionId: id, chat: summary, timestamp: now });
+        publishUi('chats.changed', { chatId: id });
+        return wrapUiData(buildUiChat(session.state, metadata, isRunning(id)));
+      });
+
+      app.post('/api/chats/:id/unarchive', async (request) => {
+        const id = requireParam(request.params, 'id');
+        const session = await ensureSession(id);
+        const body = optionalRecord(request.body);
+        const existing = ensureMetadataForState(session.state);
+        assertExpectedRevision(existing, body.expectedRevision);
+        const now = new Date().toISOString();
+        const metadata = metadataStore.upsert(id, {
+          archived: false,
+          revision: existing.revision + 1,
+          updatedAt: now
+        });
+        const summary = buildSummary(session.state, metadata, isRunning(id));
+        ensureHub(id).append({ kind: 'chat_updated', sessionId: id, chat: summary, timestamp: now });
+        publishUi('chats.changed', { chatId: id });
+        return wrapUiData(buildUiChat(session.state, metadata, isRunning(id)));
+      });
+
+      app.post('/api/chats/:id/pin', async (request) => {
+        const id = requireParam(request.params, 'id');
+        const session = await ensureSession(id);
+        const body = optionalRecord(request.body);
+        if (typeof body.pinned !== 'boolean') {
+          throw badRequest('pinned must be a boolean');
+        }
+        const existing = ensureMetadataForState(session.state);
+        assertExpectedRevision(existing, body.expectedRevision);
+        const now = new Date().toISOString();
+        const metadata = metadataStore.upsert(id, {
+          pinned: body.pinned,
+          pinnedAt: body.pinned ? now : null,
+          revision: existing.revision + 1,
+          updatedAt: now
+        });
+        const summary = buildSummary(session.state, metadata, isRunning(id));
+        ensureHub(id).append({ kind: 'chat_updated', sessionId: id, chat: summary, timestamp: now });
+        publishUi('chat.metadata_updated', { chatId: id });
+        publishUi('chats.changed', { chatId: id });
+        return wrapUiData(buildUiChat(session.state, metadata, isRunning(id)));
+      });
+
+      app.post('/api/chats/:id/summarize-title', async (request) => {
+        const id = requireParam(request.params, 'id');
+        const session = await ensureSession(id);
+        const metadata = await ensureUiRecords(session);
+        const ledger = await session.readLedger();
+        const turns = ledger.filter((entry) => entry.kind === 'turn_completed');
+        const lastTurn = turns.at(-1);
+        let source = '';
+        if (lastTurn && lastTurn.kind === 'turn_completed') {
+          source = `${lastTurn.userText}\n${lastTurn.assistantText}`;
+        }
+        if (source.trim().length === 0) {
+          const inputs = recordStore.listInputs(id, 0, 1000).filter((entry) => entry.kind === 'message');
+          source = inputs.at(-1)?.text ?? '';
+        }
+        if (source.trim().length === 0) {
+          const records = recordStore.listRecords(id, 0, 1000).records;
+          source =
+            records
+              .filter((record) => record.kind === 'reply.delta' || record.kind === 'terminal')
+              .map((record) => String(record.data.delta ?? record.data.text ?? ''))
+              .join(' ') ?? '';
+        }
+        const cleaned = source
+          .replace(/```[\s\S]*?```/g, ' ')
+          .replace(/<sidera_[^>]*>[\s\S]*?<\/sidera_[^>]*>/gi, ' ')
+          .replace(/<[^>]+>/g, ' ')
+          .replace(/`[^`]*`/g, ' ')
+          .replace(/(?:[A-Za-z]:)?(?:\/[\w.@+-]+){2,}/g, ' ')
+          .replace(/\s+/g, ' ')
+          .trim();
+        const nextTitle = cleaned.length > 0 ? cleaned.slice(0, 36) : '新对话';
+        const changed = nextTitle !== metadata.title;
+        let finalMetadata = metadata;
+        if (changed) {
+          const now = new Date().toISOString();
+          finalMetadata = metadataStore.upsert(id, {
+            title: nextTitle,
+            revision: metadata.revision + 1,
+            updatedAt: now
+          });
+          publishUi('chat.metadata_updated', { chatId: id });
+          publishUi('chats.changed', { chatId: id });
+        }
+        return wrapUiData({ title: finalMetadata.title, changed });
+      });
+
+      app.post('/api/chats/:id/role', async (request) => {
+        const id = requireParam(request.params, 'id');
+        let session = await ensureSession(id);
+        const body = optionalRecord(request.body);
+        if (typeof body.roleId !== 'string' || body.roleId.trim().length === 0) {
+          throw badRequest('roleId must be a non-empty string');
+        }
+        const roleId = body.roleId.trim();
+        const profile = workspace.profiles.getProfile(roleId);
+        if (!profile) throw notFound(`Profile not found: ${roleId}`, 'profile_not_found');
+        if (isRunning(id)) throw conflict('Cannot switch role while a turn is running', 'chat_busy');
+        const existing = ensureMetadataForState(session.state);
+        assertExpectedRevision(existing, body.expectedRevision);
+        const defaults = resolveRoleDefaults(roleId);
+        const targetRuntimeId = defaults.runtimeId ?? profile.preferredRuntimeId ?? session.state.runtimeId;
+        const targetModel = defaults.model ?? profile.preferredModel;
+        const targetEffort = defaults.effort;
+        const permissionMode = existing.permissionMode;
+        if (permissionMode !== null) {
+          ensureShadowProfile(id, roleId, permissionMode);
+        } else {
+          removeShadowProfile(id);
+        }
+        const desiredProfileId = permissionMode !== null ? shadowProfileId(id) : roleId;
+        await session.setProfile(desiredProfileId);
+        if (targetRuntimeId && targetRuntimeId !== session.state.runtimeId) {
+          await session.switchRuntime(targetRuntimeId, {
+            ...(targetModel ? { model: targetModel } : {}),
+            ...(targetEffort ? { effort: targetEffort } : {})
+          });
+        } else if (
+          (targetModel ?? null) !== (session.state.model ?? null) ||
+          (targetEffort ?? null) !== (session.state.effort ?? null)
+        ) {
+          session = await replaceSessionWithState(session, {
+            model: targetModel ?? null,
+            effort: targetEffort ?? null
+          });
+        }
+        const now = new Date().toISOString();
+        const metadata = metadataStore.upsert(id, {
+          baseProfileId: roleId,
+          modelOverride: null,
+          thinkingOverride: null,
+          revision: existing.revision + 1,
+          updatedAt: now
+        });
+        const summary = buildSummary(session.state, metadata, false);
+        ensureHub(id).append({ kind: 'chat_updated', sessionId: id, chat: summary, timestamp: now });
+        publishUi('chats.changed', { chatId: id });
+        publishUi('chat.metadata_updated', { chatId: id });
+        return wrapUiData(buildUiChat(session.state, metadata, false));
+      });
+
+      app.put('/api/chats/:id/settings', async (request) => {
+        const id = requireParam(request.params, 'id');
+        let session = await ensureSession(id);
+        const body = optionalRecord(request.body);
+        const existing = ensureMetadataForState(session.state);
+        assertExpectedRevision(existing, body.expectedRevision);
+        let nextModelOverride = existing.modelOverride;
+        if (Object.hasOwn(body, 'model')) {
+          if (body.model === null) nextModelOverride = null;
+          else if (typeof body.model === 'string' && body.model.trim().length > 0) {
+            nextModelOverride = { modelId: body.model.trim() };
+          } else if (typeof body.model === 'object' && body.model !== null && !Array.isArray(body.model)) {
+            const record = body.model as Record<string, unknown>;
+            if (typeof record.modelId !== 'string' || record.modelId.trim().length === 0) {
+              throw badRequest('model.modelId must be a non-empty string');
+            }
+            nextModelOverride = {
+              ...(typeof record.providerId === 'string' && record.providerId.trim().length > 0
+                ? { providerId: record.providerId.trim() }
+                : {}),
+              modelId: record.modelId.trim()
+            };
+          } else {
+            throw badRequest('model must be an object, string, or null');
+          }
+        }
+        let nextThinkingOverride = existing.thinkingOverride;
+        if (Object.hasOwn(body, 'thinking')) {
+          if (body.thinking === null) nextThinkingOverride = null;
+          else if (typeof body.thinking === 'string' && body.thinking.trim().length > 0) {
+            nextThinkingOverride = { variant: body.thinking.trim() };
+          } else if (typeof body.thinking === 'object' && body.thinking !== null && !Array.isArray(body.thinking)) {
+            const record = body.thinking as Record<string, unknown>;
+            nextThinkingOverride = {
+              ...(typeof record.variant === 'string' && record.variant.trim().length > 0
+                ? { variant: record.variant.trim() }
+                : {})
+            };
+          } else {
+            throw badRequest('thinking must be an object, string, or null');
+          }
+        }
+        const hasPermissionPatch = Object.hasOwn(body, 'permissionMode');
+        let nextPermissionMode = existing.permissionMode;
+        if (hasPermissionPatch) {
+          const raw = body.permissionMode === 'plan' ? 'read-only' : body.permissionMode;
+          nextPermissionMode = parsePermissionMode(raw);
+        }
+        const baseProfileId = resolveBaseProfileId(existing, session.state);
+        if (!isRunning(id)) {
+          const roleDefaults = resolveRoleDefaults(baseProfileId);
+          const desiredModel = nextModelOverride?.modelId ?? roleDefaults.model ?? null;
+          const desiredEffort = nextThinkingOverride?.variant ?? roleDefaults.effort ?? null;
+          if (nextPermissionMode !== null) {
+            ensureShadowProfile(id, baseProfileId, nextPermissionMode);
+          }
+          const desiredProfileId =
+            nextPermissionMode !== null ? shadowProfileId(id) : baseProfileId;
+          const needsReplace =
+            (session.state.model ?? null) !== desiredModel ||
+            (session.state.effort ?? null) !== desiredEffort ||
+            (session.state.profileId ?? null) !== desiredProfileId;
+          if (needsReplace) {
+            session = await replaceSessionWithState(session, {
+              model: desiredModel,
+              effort: desiredEffort,
+              profileId: desiredProfileId
+            });
+          }
+          if (nextPermissionMode === null) removeShadowProfile(id);
+        } else if (nextPermissionMode !== null) {
+          ensureShadowProfile(id, baseProfileId, nextPermissionMode);
+        }
+        const now = new Date().toISOString();
+        const metadata = metadataStore.upsert(id, {
+          modelOverride: nextModelOverride,
+          thinkingOverride: nextThinkingOverride,
+          ...(hasPermissionPatch ? { permissionMode: nextPermissionMode } : {}),
+          revision: existing.revision + 1,
+          updatedAt: now
+        });
+        const summary = buildSummary(session.state, metadata, isRunning(id));
+        ensureHub(id).append({ kind: 'chat_updated', sessionId: id, chat: summary, timestamp: now });
+        publishUi('chat.metadata_updated', { chatId: id });
+        publishUi('chats.changed', { chatId: id });
+        return wrapUiData(buildUiChat(session.state, metadata, isRunning(id)));
+      });
+
+      app.post('/api/chats/:id/directory', async (request) => {
+        const id = requireParam(request.params, 'id');
+        let session = await ensureSession(id);
+        if (isRunning(id)) throw conflict('Cannot change directory while a turn is running', 'chat_busy');
+        const body = optionalRecord(request.body);
+        if (body.directory !== null && typeof body.directory !== 'string') {
+          throw badRequest('directory must be a string or null');
+        }
+        const existing = ensureMetadataForState(session.state);
+        assertExpectedRevision(existing, body.expectedRevision);
+        const rawDir =
+          typeof body.directory === 'string' && body.directory.trim().length > 0
+            ? body.directory.trim()
+            : null;
+        const fromDirectory = existing.unbound
+          ? null
+          : (existing.workspaceCwd ?? session.state.cwd ?? null);
+        let nextCwd: string;
+        let nextUnbound: boolean;
+        let nextWorkspaceCwd: string | null;
+        if (rawDir === null) {
+          nextUnbound = true;
+          nextWorkspaceCwd = null;
+          const unboundDir = path.join(dataDir, 'l4', 'unbound', id);
+          fs.mkdirSync(unboundDir, { recursive: true, mode: 0o700 });
+          try {
+            fs.chmodSync(unboundDir, 0o700);
+          } catch {
+            // Best-effort mode enforcement.
+          }
+          nextCwd = unboundDir;
+        } else {
+          const resolved = path.resolve(rawDir);
+          let stat: fs.Stats;
+          try {
+            stat = fs.statSync(resolved);
+          } catch {
+            throw notFound(`Directory does not exist: ${resolved}`, 'directory_not_found');
+          }
+          if (!stat.isDirectory()) throw badRequest('directory must be a directory', 'not_a_directory');
+          const realDir = fs.realpathSync(resolved);
+          if (request.accessContext?.authMode === 'local_loopback') {
+            try {
+              allowedRoots.registerRoot(realDir);
+            } catch {
+              // Ignore registration errors.
+            }
+          } else if (!allowedRoots.isAllowedRoot(realDir)) {
+            throw forbidden(
+              'Remote callers may only switch to registered workspace roots',
+              'local_owner_required'
+            );
+          }
+          nextUnbound = false;
+          nextWorkspaceCwd = realDir;
+          nextCwd = realDir;
+        }
+        session = await replaceSessionWithState(session, { cwd: nextCwd });
+        const now = new Date().toISOString();
+        const metadata = metadataStore.upsert(id, {
+          unbound: nextUnbound,
+          workspaceCwd: nextWorkspaceCwd,
+          revision: existing.revision + 1,
+          updatedAt: now
+        });
+        appendUiRecord(id, 'directory.changed', {
+          fromDirectory,
+          toDirectory: nextWorkspaceCwd
+        });
+        publishUi('chats.changed', { chatId: id });
+        return wrapUiData(buildUiChat(session.state, metadata, false));
+      });
+
+      app.post('/api/chats/topics/rename', async (request) => {
+        const body = asRecord(request.body);
+        if (body.scope !== 'topic' && body.scope !== 'subtopic') {
+          throw badRequest('scope must be topic or subtopic');
+        }
+        if (body.toValue !== null && typeof body.toValue !== 'string') {
+          throw badRequest('toValue must be a string or null');
+        }
+        if (body.fromValue !== undefined && body.fromValue !== null && typeof body.fromValue !== 'string') {
+          throw badRequest('fromValue must be a string or null');
+        }
+        if (
+          body.chatIds !== undefined &&
+          (!Array.isArray(body.chatIds) || body.chatIds.some((id) => typeof id !== 'string'))
+        ) {
+          throw badRequest('chatIds must be an array of strings');
+        }
+        if (
+          body.projectDirectory !== undefined &&
+          body.projectDirectory !== null &&
+          typeof body.projectDirectory !== 'string'
+        ) {
+          throw badRequest('projectDirectory must be a string or null');
+        }
+        const scope = body.scope;
+        const toValue =
+          typeof body.toValue === 'string' && body.toValue.trim().length > 0
+            ? body.toValue.trim()
+            : null;
+        const chatIds = Array.isArray(body.chatIds)
+          ? new Set((body.chatIds as string[]).map((entry) => entry.trim()).filter(Boolean))
+          : null;
+        const includeArchived = body.includeArchived === true;
+        const hasFrom = Object.hasOwn(body, 'fromValue');
+        const fromValue =
+          typeof body.fromValue === 'string' && body.fromValue.trim().length > 0
+            ? body.fromValue.trim()
+            : null;
+        const projectDirectory =
+          typeof body.projectDirectory === 'string' && body.projectDirectory.trim().length > 0
+            ? path.resolve(body.projectDirectory.trim())
+            : body.projectDirectory === null
+              ? null
+              : undefined;
+        let updatedCount = 0;
+        const now = new Date().toISOString();
+        for (const entry of metadataStore.list()) {
+          if (chatIds !== null && !chatIds.has(entry.sessionId)) continue;
+          if (!includeArchived && entry.archived) continue;
+          if (projectDirectory !== undefined) {
+            if (projectDirectory === null) {
+              if (!entry.unbound) continue;
+            } else {
+              if (entry.unbound || !entry.workspaceCwd) continue;
+              let cwdNorm = path.resolve(entry.workspaceCwd);
+              try {
+                cwdNorm = fs.realpathSync(cwdNorm);
+              } catch {
+                // Keep resolved path.
+              }
+              if (cwdNorm !== projectDirectory) continue;
+            }
+          }
+          const currentValue = entry[scope] ?? null;
+          if (hasFrom && currentValue !== fromValue) continue;
+          if (currentValue === toValue) continue;
+          metadataStore.upsert(entry.sessionId, {
+            [scope]: toValue,
+            revision: entry.revision + 1,
+            updatedAt: now
+          } as Partial<ChatMetadata>);
+          updatedCount += 1;
+          publishUi('chats.changed', { chatId: entry.sessionId });
+        }
+        return wrapUiData({ updatedCount });
+      });
+
+      app.get('/api/chats/:id/inputs', async (request) => {
+        const id = requireParam(request.params, 'id');
+        const session = await ensureSession(id);
+        await ensureUiRecords(session);
+        const query = optionalRecord(request.query, 'Query parameters');
+        const afterOrder = parseNonNegativeQueryNumber(query.afterOrder, 'afterOrder', 0);
+        const limit = Math.min(1000, Math.max(1, parseNonNegativeQueryNumber(query.limit, 'limit', 200)));
+        const rows = recordStore.listInputs(id, afterOrder, limit);
+        return wrapUiData(rows);
+      });
+
+      app.post('/api/chats/:id/inputs', async (request) => {
+        const id = requireParam(request.params, 'id');
+        const session = await ensureSession(id);
+        const metadata = await ensureUiRecords(session);
+        const body = asRecord(request.body);
+        if (body.inputId !== undefined && (typeof body.inputId !== 'string' || body.inputId.trim().length === 0)) {
+          throw badRequest('inputId must be a non-empty string');
+        }
+        const inputId =
+          typeof body.inputId === 'string' && body.inputId.trim().length > 0
+            ? body.inputId.trim()
+            : randomUUID();
+        const existingInput = recordStore.getInput(id, inputId);
+        if (existingInput) return wrapUiData(existingInput);
+        if (body.kind !== undefined && body.kind !== 'message' && body.kind !== 'compact') {
+          throw badRequest('kind must be message or compact');
+        }
+        if (body.text !== undefined && typeof body.text !== 'string') {
+          throw badRequest('text must be a string');
+        }
+        const rawText = typeof body.text === 'string' ? body.text : '';
+        const requestedKind: UiInputKind = body.kind === 'compact' ? 'compact' : 'message';
+        const isCompact = requestedKind === 'compact' || rawText.trim() === '/compact';
+        if (
+          !isCompact &&
+          rawText.trim().length === 0 &&
+          (!Array.isArray(body.attachmentIds) || body.attachmentIds.length === 0) &&
+          (!Array.isArray(body.projectRefs) || body.projectRefs.length === 0)
+        ) {
+          throw badRequest('text must be a non-empty string');
+        }
+        const refResult = resolveProjectRefsForInput(session, metadata, body.projectRefs);
+        const stagedAttachments = await resolveStagedAttachmentsForInput(session, body.attachmentIds);
+        const combinedAttachments = [...refResult.attachments, ...stagedAttachments];
+        const preparedText = [rawText, ...refResult.promptLines]
+          .filter((line) => line.trim().length > 0)
+          .join('\n');
+        const inputKind: UiInputKind = isCompact ? 'compact' : 'message';
+        const inputText = isCompact && rawText.trim().length === 0 ? '/compact' : rawText;
+        const record = recordStore.createInput(id, {
+          inputId,
+          kind: inputKind,
+          text: inputText,
+          status: 'queued'
+        });
+        appendUiRecord(id, 'input.submitted', {
+          inputId,
+          kind: inputKind,
+          text: inputText,
+          queueOrder: record.queueOrder
+        });
+        if (!isRunning(id) && !metadata.queuePaused) {
+          await startUiInputRecord(session, record, {
+            text: isCompact ? inputText : preparedText,
+            ...(combinedAttachments.length > 0 ? { attachments: combinedAttachments } : {})
+          });
+        } else {
+          uiManagedQueuedInputs.add(inputId);
+        }
+        const latest = recordStore.getInput(id, inputId) ?? record;
+        return wrapUiData(latest);
+      });
+
+      app.patch('/api/chats/:id/inputs/:inputId', async (request) => {
+        const id = requireParam(request.params, 'id');
+        const inputId = requireParam(request.params, 'inputId');
+        await ensureSession(id);
+        const body = optionalRecord(request.body);
+        if (typeof body.text !== 'string' || body.text.trim().length === 0) {
+          throw badRequest('text must be a non-empty string');
+        }
+        const existing = recordStore.getInput(id, inputId);
+        if (!existing) throw notFound(`Input not found: ${inputId}`, 'input_not_found');
+        if (existing.status !== 'queued') {
+          throw conflict('Only queued inputs can be edited', 'input_not_queued');
+        }
+        if (body.expectedRevision !== undefined) assertExpectedRevision(
+          { ...ensureMetadataForState((await ensureSession(id)).state), revision: existing.revision },
+          body.expectedRevision,
+          'input'
+        );
+        const updated = recordStore.updateInput(id, inputId, { text: body.text });
+        return wrapUiData(updated ?? existing);
+      });
+
+      app.post('/api/chats/:id/inputs/:inputId/withdraw', async (request) => {
+        const id = requireParam(request.params, 'id');
+        const inputId = requireParam(request.params, 'inputId');
+        await ensureSession(id);
+        const existing = recordStore.getInput(id, inputId);
+        if (!existing) throw notFound(`Input not found: ${inputId}`, 'input_not_found');
+        if (existing.status !== 'queued') {
+          throw conflict('Only queued inputs can be withdrawn', 'input_not_queued');
+        }
+        uiManagedQueuedInputs.delete(inputId);
+        const updated = recordStore.updateInput(id, inputId, { status: 'withdrawn' });
+        return wrapUiData(updated ?? existing);
+      });
+
+      app.post('/api/chats/:id/inputs/:inputId/interrupt-and-send', async (request) => {
+        const id = requireParam(request.params, 'id');
+        const inputId = requireParam(request.params, 'inputId');
+        const session = await ensureSession(id);
+        const existing = recordStore.getInput(id, inputId);
+        if (!existing) throw notFound(`Input not found: ${inputId}`, 'input_not_found');
+        if (existing.status !== 'queued') {
+          throw conflict('Only queued inputs can be sent immediately', 'input_not_queued');
+        }
+        uiManagedQueuedInputs.delete(inputId);
+        if (isRunning(id)) {
+          const metadata = ensureMetadataForState(session.state);
+          if (!metadata.queuePaused) {
+            metadataStore.upsert(id, { queuePaused: true });
+          }
+          await session.interrupt();
+          await waitForRuntimeIdle(id, 5000);
+          await new Promise((resolve) => setTimeout(resolve, 10));
+          const latestMeta = metadataStore.get(id);
+          if (latestMeta?.queuePaused) {
+            metadataStore.upsert(id, { queuePaused: false });
+          }
+        }
+        await startUiInputRecord(session, existing);
+        const latest = recordStore.getInput(id, inputId) ?? existing;
+        return wrapUiData(latest);
+      });
+
+      app.post('/api/chats/:id/stop', async (request) => {
+        const id = requireParam(request.params, 'id');
+        const session = await ensureSession(id);
+        await session.interrupt();
+        const metadata = ensureMetadataForState(session.state);
+        const queued = recordStore
+          .listInputs(id, 0, 1000)
+          .filter((input) => input.status === 'queued');
+        const queuePaused = queued.length > 0 ? true : metadata.queuePaused;
+        const now = new Date().toISOString();
+        const next = metadataStore.upsert(id, {
+          queuePaused,
+          revision: metadata.revision + 1,
+          updatedAt: now
+        });
+        if (queuePaused) appendUiRecord(id, 'queue.paused', { queuedCount: queued.length });
+        publishUi('chats.changed', { chatId: id });
+        return wrapUiData({ stopped: true, queuePaused: next.queuePaused });
+      });
+
+      app.post('/api/chats/:id/resume', async (request) => {
+        const id = requireParam(request.params, 'id');
+        const session = await ensureSession(id);
+        const metadata = ensureMetadataForState(session.state);
+        const now = new Date().toISOString();
+        const next = metadataStore.upsert(id, {
+          queuePaused: false,
+          revision: metadata.revision + 1,
+          updatedAt: now
+        });
+        appendUiRecord(id, 'queue.resumed', {});
+        publishUi('chats.changed', { chatId: id });
+        if (!isRunning(id)) {
+          const queued = recordStore.listInputs(id, 0, 1000).filter((input) => input.status === 'queued');
+          const nextInput =
+            queued.find((input) => uiManagedQueuedInputs.has(input.inputId)) ?? queued[0];
+          if (nextInput) {
+            uiManagedQueuedInputs.delete(nextInput.inputId);
+            await startUiInputRecord(session, nextInput);
+          }
+        }
+        return wrapUiData({ resumed: true, queuePaused: next.queuePaused });
+      });
+
+      app.post('/api/chats/:id/shell-commands', async (request) => {
+        const id = requireParam(request.params, 'id');
+        if (request.accessContext?.authMode !== 'local_loopback') {
+          throw forbidden('Shell execution requires local loopback access', 'local_owner_required');
+        }
+        if (request.headers['x-sidera-cli-token'] !== undefined) {
+          throw forbidden(
+            'Agent CLI requests are not allowed to execute shell commands',
+            'local_owner_required'
+          );
+        }
+        const session = await ensureSession(id);
+        const body = optionalRecord(request.body);
+        const rawCommand = body.command ?? body.cmd;
+        if (typeof rawCommand !== 'string' || rawCommand.trim().length === 0) {
+          throw badRequest('command must be a non-empty string');
+        }
+        if (rawCommand.includes('\0')) throw badRequest('command must not contain NUL bytes');
+        let timeoutMs = 15_000;
+        if (body.timeoutMs !== undefined) {
+          if (typeof body.timeoutMs !== 'number' || !Number.isFinite(body.timeoutMs) || body.timeoutMs <= 0) {
+            throw badRequest('timeoutMs must be a positive number');
+          }
+          timeoutMs = Math.min(Math.max(Math.round(body.timeoutMs), 50), 30_000);
+        }
+        const metadata = ensureMetadataForState(session.state);
+        const workspaceCwd = metadata.unbound ? null : (metadata.workspaceCwd ?? session.state.cwd);
+        if (!workspaceCwd) {
+          throw conflict('Chat has no bound workspace directory for shell commands', 'chat_directory_missing');
+        }
+        try {
+          if (!fs.statSync(workspaceCwd).isDirectory()) throw new Error('not dir');
+        } catch {
+          throw conflict('Chat workspace directory no longer exists', 'chat_directory_missing');
+        }
+        const startedAt = new Date().toISOString();
+        const outcome = await runShellCommand(rawCommand, workspaceCwd, timeoutMs);
+        const completedAt = new Date().toISOString();
+        const record: ShellRecord = {
+          id: `shl-${randomUUID()}`,
+          command: rawCommand,
+          cwd: workspaceCwd,
+          exitCode: outcome.exitCode,
+          stdout: outcome.stdout,
+          stderr: outcome.stderr,
+          truncated: outcome.truncated,
+          timedOut: outcome.timedOut,
+          startedAt,
+          completedAt,
+          durationMs: outcome.durationMs
+        };
+        metadataStore.appendShellRecord(id, record);
+        metadataStore.upsert(id, { updatedAt: completedAt });
+        appendUiRecord(id, 'chat.shell_command', { ...record }, { createdAt: completedAt });
+        publishUi('chats.changed', { chatId: id });
+        return wrapUiData(record);
+      });
+
+      app.get('/api/chats/:id/records', async (request) => {
+        const id = requireParam(request.params, 'id');
+        const session = await ensureSession(id);
+        await ensureUiRecords(session);
+        const query = optionalRecord(request.query, 'Query parameters');
+        const after = parseNonNegativeQueryNumber(query.after, 'after', 0);
+        const limit = Math.min(1000, Math.max(1, parseNonNegativeQueryNumber(query.limit, 'limit', 200)));
+        const page = recordStore.listRecords(id, after, limit);
+        return wrapUiData(page);
+      });
+
+      app.get('/api/chats/:id/executions/:execId/turn-snapshot', async (request) => {
+        const id = requireParam(request.params, 'id');
+        const execId = requireParam(request.params, 'execId');
+        await ensureSession(id);
+        const safeExec = execId.replace(/[^A-Za-z0-9._-]/g, '');
+        const filePath = path.join(dataDir, 'l4', 'turn-snapshots', id, `${safeExec}.json`);
+        let files: unknown[] = [];
+        try {
+          const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8')) as Record<string, unknown>;
+          if (Array.isArray(parsed.files)) files = parsed.files;
+          else if (
+            parsed.turnChangesSummary &&
+            typeof parsed.turnChangesSummary === 'object' &&
+            Array.isArray((parsed.turnChangesSummary as Record<string, unknown>).files)
+          ) {
+            files = (parsed.turnChangesSummary as Record<string, unknown>).files as unknown[];
+          }
+        } catch {
+          files = [];
+        }
+        return wrapUiData({ executionId: execId, files });
+      });
+
+      app.get('/api/chats/:id/workspace', async (request) => {
+        const id = requireParam(request.params, 'id');
+        const session = await ensureSession(id);
+        const metadata = ensureMetadataForState(session.state);
+        const directory = metadata.unbound ? null : (metadata.workspaceCwd ?? session.state.cwd ?? null);
+        let git: GitWorkspaceSummary | null = null;
+        if (directory) {
+          try {
+            git = await getGitWorkspaceSummary(directory);
+          } catch {
+            git = null;
+          }
+        }
+        return wrapUiData({ chatId: id, workspaceDirectory: directory, git });
+      });
+
+      app.get('/api/chats/:id/workspace/tree', async (request) => {
+        const id = requireParam(request.params, 'id');
+        const session = await ensureSession(id);
+        const metadata = ensureMetadataForState(session.state);
+        const directory = metadata.unbound ? null : (metadata.workspaceCwd ?? session.state.cwd ?? null);
+        if (!directory) throw badRequest('Chat has no bound workspace directory', 'workspace_unavailable');
+        let realRoot: string;
+        try {
+          realRoot = fs.realpathSync(directory);
+        } catch {
+          throw notFound('Workspace directory does not exist', 'directory_not_found');
+        }
+        const query = optionalRecord(request.query, 'Query parameters');
+        const rawPath = typeof query.path === 'string' ? query.path : '';
+        const resolved = resolveWorkspaceRelativePath(realRoot, rawPath, {
+          allowEmpty: true,
+          allowRoot: true
+        });
+        const entries = listWorkspaceTreeEntries(realRoot, resolved.relative);
+        return wrapUiData({ entries });
+      });
+
+      app.get('/api/chats/:id/workspace/file-preview', async (request, reply) => {
+        const id = requireParam(request.params, 'id');
+        const session = await ensureSession(id);
+        const metadata = ensureMetadataForState(session.state);
+        const directory = metadata.unbound ? null : (metadata.workspaceCwd ?? session.state.cwd ?? null);
+        if (!directory) throw badRequest('Chat has no bound workspace directory', 'workspace_unavailable');
+        let realRoot: string;
+        try {
+          realRoot = fs.realpathSync(directory);
+        } catch {
+          throw notFound('Workspace directory does not exist', 'directory_not_found');
+        }
+        const query = optionalRecord(request.query, 'Query parameters');
+        if (typeof query.path !== 'string' || query.path.trim().length === 0) {
+          throw badRequest('path query parameter is required');
+        }
+        const resolved = resolveWorkspaceRelativePath(realRoot, query.path);
+        const stat = fs.statSync(resolved.absolute);
+        if (!stat.isFile()) throw badRequest('path must point to a file', 'not_a_file');
+        const imageMime = imageMimeTypeForPath(resolved.absolute);
+        if (imageMime && !isUiClientRequest(request)) {
+          reply.type(imageMime);
+          return reply.send(fs.readFileSync(resolved.absolute));
+        }
+        const maxBytes = 512 * 1024;
+        const truncated = stat.size > maxBytes;
+        const buffer = fs.readFileSync(resolved.absolute).subarray(0, maxBytes);
+        return wrapUiData({
+          path: resolved.relative,
+          content: buffer.toString('utf8'),
+          sizeBytes: stat.size,
+          truncated
+        });
+      });
+
+      app.post('/api/chats/:id/workspace/open-local', async (request) => {
+        const id = requireParam(request.params, 'id');
+        if (request.accessContext?.authMode !== 'local_loopback') {
+          throw forbidden(
+            'Opening a local application requires local loopback access',
+            'local_owner_required'
+          );
+        }
+        const session = await ensureSession(id);
+        const metadata = ensureMetadataForState(session.state);
+        const directory = metadata.unbound ? null : (metadata.workspaceCwd ?? session.state.cwd ?? null);
+        if (!directory) throw badRequest('Chat has no bound workspace directory', 'workspace_unavailable');
+        const body = optionalRecord(request.body);
+        const appId =
+          typeof body.appId === 'string'
+            ? body.appId.trim()
+            : typeof body.app === 'string'
+              ? body.app.trim()
+              : '';
+        if (appId.length === 0) throw badRequest('appId must be a non-empty string');
+        let relativePath: string | undefined;
+        if (body.relativePath !== undefined && body.relativePath !== null) {
+          if (typeof body.relativePath !== 'string') throw badRequest('relativePath must be a string');
+          const realRoot = fs.realpathSync(directory);
+          const resolved = resolveWorkspaceRelativePath(realRoot, body.relativePath);
+          relativePath = resolved.relative;
+        }
+        let line: number | undefined;
+        if (body.line !== undefined && body.line !== null) {
+          if (typeof body.line !== 'number' || !Number.isInteger(body.line) || body.line < 1) {
+            throw badRequest('line must be a positive integer');
+          }
+          line = body.line;
+        }
+        if (!options.openLocalAppPort) {
+          throw conflict('Local application launcher is unavailable', 'local_app_unavailable');
+        }
+        await options.openLocalAppPort.open({
+          appId,
+          directory: fs.realpathSync(directory),
+          ...(relativePath !== undefined ? { relativePath } : {}),
+          ...(line !== undefined ? { line } : {})
+        });
+        return wrapUiData({ opened: true });
+      });
+
+      app.post('/api/chats/:id/attachments', async (request) => {
         const id = requireParam(request.params, 'id');
         await ensureSession(id);
-        const hub = ensureHub(id);
+        const body = request.body;
+        let buffer: Buffer;
+        if (Buffer.isBuffer(body)) buffer = body;
+        else if (typeof body === 'string') buffer = Buffer.from(body);
+        else throw badRequest('Binary attachment body is required', 'binary_body_required');
+        if (buffer.length === 0) throw badRequest('Attachment body is empty');
+        if (buffer.length > 8 * 1024 * 1024) {
+          throw badRequest('Image attachment exceeds 8 MiB', 'attachment_image_too_large');
+        }
+        const headerName = request.headers['x-filename'];
+        const rawName = Array.isArray(headerName) ? headerName[0] : headerName;
         const query = optionalRecord(request.query, 'Query parameters');
+        const filename =
+          decodeHeaderFilename(rawName) ??
+          (typeof query.filename === 'string' ? decodeHeaderFilename(query.filename) : null) ??
+          'attachment.png';
+        const rawContentType = request.headers['content-type'];
+        const contentTypeHeader = Array.isArray(rawContentType) ? rawContentType[0] : rawContentType;
+        let contentType =
+          typeof contentTypeHeader === 'string' && contentTypeHeader.split(';')[0]?.trim()
+            ? contentTypeHeader.split(';')[0]!.trim().toLowerCase()
+            : 'image/png';
+        if (contentType === 'application/octet-stream') {
+          contentType = imageMimeTypeForPath(filename) ?? 'image/png';
+        }
+        const ext =
+          contentType === 'image/jpeg'
+            ? 'jpg'
+            : contentType === 'image/webp'
+              ? 'webp'
+              : contentType === 'image/gif'
+                ? 'gif'
+                : contentType === 'image/png'
+                  ? 'png'
+                  : (path.extname(filename).replace(/^\./, '') || 'png');
+        const attachmentId = `att_${randomUUID()}`;
+        const dir = path.join(dataDir, 'chat-uploads', id, 'attachments');
+        fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+        fs.writeFileSync(path.join(dir, `${attachmentId}.${ext}`), buffer, { mode: 0o600 });
+        return wrapUiData({
+          attachmentId,
+          filename,
+          sizeBytes: buffer.length,
+          contentType
+        });
+      });
+
+      app.post(
+        '/api/chats/:id/workspace-uploads',
+        { bodyLimit: 512 * 1024 * 1024 },
+        async (request) => {
+        const id = requireParam(request.params, 'id');
+        const session = await ensureSession(id);
+        const metadata = ensureMetadataForState(session.state);
+        const query = optionalRecord(request.query, 'Query parameters');
+        const headerName = request.headers['x-filename'];
+        const rawName = Array.isArray(headerName) ? headerName[0] : headerName;
+        const filename =
+          decodeHeaderFilename(rawName) ??
+          (typeof query.filename === 'string' ? decodeHeaderFilename(query.filename) : null) ??
+          'upload.bin';
+        const overwrite = query.overwrite === '1' || query.overwrite === 'true' || query.overwrite === true;
+        const date = new Date().toISOString().slice(0, 10);
+        const body = request.body;
+        let savedPath: string;
+        let relativePath: string | null;
+        let inWorkspace: boolean;
+        if (!metadata.unbound) {
+          const directory = metadata.workspaceCwd ?? session.state.cwd;
+          let realRoot: string;
+          try {
+            realRoot = fs.realpathSync(directory);
+          } catch {
+            throw notFound('Workspace directory does not exist', 'directory_not_found');
+          }
+          let targetDir: string;
+          const targetSubdirRaw = query.targetSubdir;
+          if (typeof targetSubdirRaw === 'string' && targetSubdirRaw.trim().length > 0) {
+            const rawSub = targetSubdirRaw.trim();
+            if (rawSub.includes('\0') || path.isAbsolute(rawSub)) {
+              throw badRequest('targetSubdir must be a safe relative path', 'invalid_path');
+            }
+            const normalized = rawSub.replace(/\\/g, '/').replace(/^\.\/+/, '');
+            if (normalized.split('/').some((segment) => segment === '..')) {
+              throw badRequest('targetSubdir escapes workspace', 'invalid_path');
+            }
+            targetDir = path.resolve(realRoot, normalized);
+            if (targetDir !== realRoot && !targetDir.startsWith(`${realRoot}${path.sep}`)) {
+              throw badRequest('targetSubdir escapes workspace', 'invalid_path');
+            }
+          } else {
+            targetDir = path.join(realRoot, '.sidera-uploads', date);
+          }
+          fs.mkdirSync(targetDir, { recursive: true, mode: 0o700 });
+          const destination = uniqueUploadDestination(targetDir, filename, overwrite);
+          const uploaded = await writeUploadStreamToFile(
+            body as Readable | Buffer | string,
+            destination,
+            512 * 1024 * 1024
+          );
+          savedPath = destination;
+          relativePath = path.relative(realRoot, destination).split(path.sep).join('/');
+          inWorkspace = true;
+          const finalName = path.basename(destination);
+          const mimeType = mimeTypeForPath(destination).split(';')[0]!.trim();
+          const kind = mimeType.startsWith('image/')
+            ? 'image'
+            : mimeType.startsWith('text/') || mimeType === 'application/json'
+              ? 'text'
+              : 'document';
+          return wrapUiData({
+            uploadId: `up_${randomUUID()}`,
+            chatId: id,
+            filename: finalName,
+            savedPath,
+            relativePath,
+            inWorkspace,
+            sizeBytes: uploaded.bytes,
+            sha256: uploaded.sha256,
+            mimeType,
+            kind,
+            downloadPath: `chats/${id}/workspace-download?path=${encodeURIComponent(relativePath)}`
+          });
+        }
+        const targetDir = path.join(dataDir, 'chat-uploads', id, date);
+        fs.mkdirSync(targetDir, { recursive: true, mode: 0o700 });
+        const destination = uniqueUploadDestination(targetDir, filename, overwrite);
+        const uploaded = await writeUploadStreamToFile(
+          body as Readable | Buffer | string,
+          destination,
+          512 * 1024 * 1024
+        );
+        savedPath = destination;
+        relativePath = null;
+        inWorkspace = false;
+        const finalName = path.basename(destination);
+        const mimeType = mimeTypeForPath(destination).split(';')[0]!.trim();
+        const kind = mimeType.startsWith('image/')
+          ? 'image'
+          : mimeType.startsWith('text/') || mimeType === 'application/json'
+            ? 'text'
+            : 'document';
+        return wrapUiData({
+          uploadId: `up_${randomUUID()}`,
+          chatId: id,
+          filename: finalName,
+          savedPath,
+          relativePath,
+          inWorkspace,
+          sizeBytes: uploaded.bytes,
+          sha256: uploaded.sha256,
+          mimeType,
+          kind
+        });
+        }
+      );
+
+      app.get('/api/chats/:id/workspace-download', async (request, reply) => {
+        const id = requireParam(request.params, 'id');
+        const session = await ensureSession(id);
+        const metadata = ensureMetadataForState(session.state);
+        const directory = metadata.unbound ? null : (metadata.workspaceCwd ?? session.state.cwd ?? null);
+        if (!directory) throw badRequest('Chat has no bound workspace directory', 'workspace_unavailable');
+        let realRoot: string;
+        try {
+          realRoot = fs.realpathSync(directory);
+        } catch {
+          throw notFound('Workspace directory does not exist', 'directory_not_found');
+        }
+        const query = optionalRecord(request.query, 'Query parameters');
+        if (typeof query.path !== 'string' || query.path.trim().length === 0) {
+          throw badRequest('path query parameter is required');
+        }
+        const rawPath = query.path.trim();
+        if (rawPath.includes('\0') || path.isAbsolute(rawPath)) {
+          throw forbidden('Path escapes workspace', 'path_outside_root');
+        }
+        const candidate = path.resolve(realRoot, rawPath);
+        if (candidate !== realRoot && !candidate.startsWith(`${realRoot}${path.sep}`)) {
+          throw forbidden('Path escapes workspace', 'path_outside_root');
+        }
+        let lstat: fs.Stats;
+        try {
+          lstat = fs.lstatSync(candidate);
+        } catch {
+          throw notFound('Workspace path not found', 'path_not_found');
+        }
+        if (lstat.isSymbolicLink()) {
+          throw forbidden('Symlinks cannot be downloaded', 'symlink_forbidden');
+        }
+        const resolved = resolveWorkspaceRelativePath(realRoot, rawPath);
+        const stat = fs.statSync(resolved.absolute);
+        const inline = query.inline === '1' || query.inline === 'true';
+        if (stat.isFile()) {
+          const fileName = path.basename(resolved.absolute);
+          reply
+            .code(200)
+            .header('content-type', mimeTypeForPath(resolved.absolute))
+            .header('content-length', String(stat.size))
+            .header('content-disposition', contentDisposition(fileName, inline));
+          return reply.send(fs.createReadStream(resolved.absolute));
+        }
+        if (stat.isDirectory()) {
+          const folderName = path.basename(resolved.absolute);
+          reply
+            .code(200)
+            .header('content-type', 'application/gzip')
+            .header('content-disposition', contentDisposition(`${folderName}.tar.gz`, false));
+          return reply.send(createTarGzipStream(resolved.absolute, folderName));
+        }
+        throw badRequest('Unsupported workspace path type', 'invalid_source');
+      });
+
+      app.get('/api/chats/:id/events', async (request, reply) => {
+        const id = requireParam(request.params, 'id');
+        const session = await ensureSession(id);
+        const query = optionalRecord(request.query, 'Query parameters');
+        if (Object.hasOwn(query, 'after')) {
+          await ensureUiRecords(session);
+          let cursor = parseNonNegativeQueryNumber(query.after, 'after', 0);
+          const rawLastEventId = request.headers['last-event-id'];
+          const lastEventIdRaw = Array.isArray(rawLastEventId)
+            ? rawLastEventId[0]
+            : rawLastEventId;
+          if (typeof lastEventIdRaw === 'string' && /^\d+$/.test(lastEventIdRaw.trim())) {
+            cursor = Math.max(cursor, Number(lastEventIdRaw.trim()));
+          }
+          const stream = openSseStream(reply);
+          activeStreams.add(stream);
+          const pending: UiChatRecord[] = [];
+          let replaying = true;
+          const unsubscribe = recordStore.subscribeRecords(id, (record) => {
+            if (stream.closed) return;
+            if (replaying) {
+              pending.push(record);
+              return;
+            }
+            if (record.sequence <= cursor) return;
+            cursor = record.sequence;
+            stream.send(record, { id: record.sequence });
+          });
+          const cleanup = (): void => {
+            unsubscribe();
+            activeStreams.delete(stream);
+          };
+          let pageCursor = cursor;
+          for (;;) {
+            const page = recordStore.listRecords(id, pageCursor, 1000);
+            for (const record of page.records) {
+              if (record.sequence > cursor && !stream.closed) {
+                cursor = record.sequence;
+                stream.send(record, { id: record.sequence });
+              }
+              if (record.sequence > pageCursor) pageCursor = record.sequence;
+            }
+            if (!page.hasMore || stream.closed || page.records.length === 0) break;
+          }
+          replaying = false;
+          for (const record of pending) {
+            if (record.sequence > cursor && !stream.closed) {
+              cursor = record.sequence;
+              stream.send(record, { id: record.sequence });
+            }
+          }
+          if (stream.closed) {
+            cleanup();
+            return;
+          }
+          reply.raw.once('close', cleanup);
+          if (stream.closed) cleanup();
+          return;
+        }
+        const hub = ensureHub(id);
         const afterSeq = parseAfterSeq(query.afterSeq);
         const stream = openSseStream(reply);
         activeStreams.add(stream);

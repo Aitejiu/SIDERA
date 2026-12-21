@@ -24,6 +24,8 @@ import {
   extractTarStream,
   TarSecurityError
 } from '../../shared/tar-stream.js';
+import { isUiClientRequest, wrapUiData } from '../../shared/ui-events.js';
+import { openSseStream, type SseStream } from '../../shared/sse.js';
 
 export const MAX_STREAM_BYTES = 10 * 1024 * 1024 * 1024;
 const RELAY_GUARD_BYTES = 20 * 1024 * 1024;
@@ -77,6 +79,8 @@ interface TransferJobInternal {
   targetDir: string;
   fileName: string;
   direction: 'send' | 'receive';
+  uiDirection?: 'send' | 'upload_to_machine';
+  routeUsed?: string;
   isDirectory: boolean;
   relay: boolean;
   bytesTotal: number;
@@ -435,6 +439,31 @@ function requestBodyStream(request: FastifyRequest): Readable {
   return body as Readable;
 }
 
+async function readBodyBuffer(
+  body: unknown,
+  maxBytes: number
+): Promise<Buffer> {
+  if (Buffer.isBuffer(body)) return body;
+  if (typeof body === 'string') return Buffer.from(body);
+  if (!body || typeof (body as Readable).pipe !== 'function') {
+    throw badRequest(
+      'Content-Type application/x-sidera-stream with a raw stream body is required',
+      'stream_required'
+    );
+  }
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for await (const chunk of body as Readable) {
+    const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array);
+    total += buffer.length;
+    if (total > maxBytes) {
+      throw new HttpError(413, 'stream_too_large', `Upload exceeds ${maxBytes} bytes`);
+    }
+    chunks.push(buffer);
+  }
+  return Buffer.concat(chunks);
+}
+
 function queryStringValue(value: unknown): string | undefined {
   if (typeof value === 'string') return value;
   if (Array.isArray(value) && typeof value[0] === 'string') return value[0];
@@ -488,6 +517,8 @@ export function createPeerTransferModule(options: PeerTransferModuleOptions): Pe
   const transferTickets = new Map<string, DirectTransferTicket>();
   const jobs = new Map<string, TransferJobInternal>();
   const activeControllers = new Map<string, AbortController>();
+  const jobStreams = new Set<SseStream>();
+  let jobEventSeq = 0;
   let disposed = false;
 
   const issueJoinTicket = (): JoinTicket => {
@@ -550,6 +581,48 @@ export function createPeerTransferModule(options: PeerTransferModuleOptions): Pe
       ...(job.finishedAt ? { finishedAt: job.finishedAt } : {}),
       ...(job.error ? { error: job.error } : {})
     };
+  };
+
+  const toUiJob = (job: TransferJobInternal): Record<string, unknown> => {
+    const elapsedMs = job.startedAt ? Math.max(1, Date.now() - Date.parse(job.startedAt)) : 0;
+    const speedBps =
+      job.status === 'running' && elapsedMs > 0
+        ? Math.round((job.bytesTransferred / elapsedMs) * 1000)
+        : job.speedBps;
+    const status =
+      job.status === 'queued'
+        ? 'preparing'
+        : job.status === 'succeeded'
+          ? 'completed'
+          : job.status;
+    return {
+      jobId: job.id,
+      direction: job.uiDirection ?? (job.direction === 'send' ? 'send' : 'upload_to_machine'),
+      status,
+      filename: job.fileName,
+      targetMachineId: job.targetMachineId,
+      targetLabel: job.targetLabel ?? null,
+      sourceChatId: job.sourceChatId ?? null,
+      sourcePath: job.sourcePath,
+      sizeBytes: job.bytesTotal,
+      transferredBytes: job.bytesTransferred,
+      bytesPerSecond: speedBps,
+      routeUsed: job.routeUsed ?? (job.relay ? 'hub_relay' : 'lan_p2p'),
+      createdAt: job.queuedAt,
+      error: job.error ?? null
+    };
+  };
+
+  const emitJobUpdate = (job: TransferJobInternal): void => {
+    const payload = { job: toUiJob(job) };
+    for (const stream of [...jobStreams]) {
+      if (stream.closed) {
+        jobStreams.delete(stream);
+        continue;
+      }
+      jobEventSeq += 1;
+      stream.send(payload, { event: 'job.updated', id: jobEventSeq });
+    }
   };
 
   const dataDirReal = (() => {
@@ -700,6 +773,7 @@ export function createPeerTransferModule(options: PeerTransferModuleOptions): Pe
     activeControllers.set(job.id, controller);
     job.status = 'running';
     job.startedAt = new Date().toISOString();
+    emitJobUpdate(job);
     const startMs = Date.now();
     try {
       const transport = job.relay ? 'tunnel' : 'auto';
@@ -725,6 +799,7 @@ export function createPeerTransferModule(options: PeerTransferModuleOptions): Pe
           if (elapsed > 0) job.speedBps = Math.round((job.bytesTransferred / elapsed) * 1000);
           job.progress =
             job.bytesTotal > 0 ? Math.min(1, job.bytesTransferred / job.bytesTotal) : 0;
+          emitJobUpdate(job);
           callback(null, buffer);
         }
       });
@@ -767,6 +842,7 @@ export function createPeerTransferModule(options: PeerTransferModuleOptions): Pe
       job.progress = 1;
       job.status = 'succeeded';
       job.finishedAt = new Date().toISOString();
+      emitJobUpdate(job);
     } catch (error) {
       if (controller.signal.aborted) {
         job.status = 'cancelled';
@@ -776,6 +852,7 @@ export function createPeerTransferModule(options: PeerTransferModuleOptions): Pe
         job.error = error instanceof Error ? error.message : String(error);
       }
       job.finishedAt = new Date().toISOString();
+      emitJobUpdate(job);
     } finally {
       activeControllers.delete(job.id);
       job.abortController = undefined;
@@ -900,6 +977,47 @@ export function createPeerTransferModule(options: PeerTransferModuleOptions): Pe
           label: identity.label,
           endpoints: identity.endpoints
         };
+      });
+
+      app.post('/api/peer-transfer/join/mint-code', async (request) => {
+        const body = (request.body !== undefined && request.body !== null
+          ? asRecord(request.body)
+          : {}) as Record<string, unknown>;
+        const identity = federation.getSelfIdentity();
+        const ticket = issueJoinTicket();
+        const isLoopbackUrl = (url: string): boolean => {
+          try {
+            const host = new URL(url).hostname.toLowerCase();
+            return host === '127.0.0.1' || host === 'localhost' || host === '::1' || host === '[::1]';
+          } catch {
+            return false;
+          }
+        };
+        const externalEndpoints = identity.endpoints.filter(
+          (endpoint) => endpoint.kind !== 'loopback' && !isLoopbackUrl(endpoint.url)
+        );
+        const usableEndpoints = externalEndpoints.length > 0 ? externalEndpoints : identity.endpoints;
+        const urls = [...new Set(usableEndpoints.map((endpoint) => endpoint.url))];
+        if (urls.length === 0) urls.push('http://127.0.0.1:4520');
+        const selfLabel =
+          typeof body.labelHint === 'string' && body.labelHint.trim().length > 0
+            ? body.labelHint.trim()
+            : identity.label;
+        const payload = {
+          v: 1,
+          u: urls,
+          ep: usableEndpoints,
+          l: selfLabel,
+          exp: ticket.expiresAt,
+          t: ticket.token
+        };
+        const joinCode = `sidera-join://${Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url')}`;
+        return wrapUiData({
+          joinCode,
+          urls,
+          selfLabel,
+          expiresAt: new Date(ticket.expiresAt).toISOString()
+        });
       });
 
       app.post('/api/peer-transfer/join/accept-code', async (request) => {
@@ -1038,6 +1156,13 @@ export function createPeerTransferModule(options: PeerTransferModuleOptions): Pe
           endpointUrl: winner.url,
           expiresAt: Date.now() + DIRECT_PROBE_CACHE_MS
         });
+        if (isUiClientRequest(request)) {
+          return wrapUiData({
+            connectedUrl: winner.url,
+            peerLabel: decoded.label || peerIdentity.label,
+            machine: peerIdentity
+          });
+        }
         return {
           ok: true,
           machine: peerIdentity,
@@ -1156,10 +1281,16 @@ export function createPeerTransferModule(options: PeerTransferModuleOptions): Pe
 
       app.post('/api/peer-transfer/join/ssh', async (request) => {
         const body = asRecord(request.body);
-        const sshTarget = validateSshTarget(body.sshTarget);
+        const sshTarget = validateSshTarget(body.sshTarget ?? body.sshHost);
         if (!sshTarget) {
-          throw badRequest('sshTarget is invalid', 'invalid_ssh_target');
+          throw badRequest('sshTarget or sshHost is invalid', 'invalid_ssh_target');
         }
+        const requestedMachineLabel =
+          typeof body.machineLabel === 'string' && body.machineLabel.trim().length > 0
+            ? body.machineLabel.trim()
+            : typeof body.labelHint === 'string' && body.labelHint.trim().length > 0
+              ? body.labelHint.trim()
+              : undefined;
         let remotePort = 4519;
         if (body.remotePort !== undefined && body.remotePort !== null) {
           if (
@@ -1177,10 +1308,7 @@ export function createPeerTransferModule(options: PeerTransferModuleOptions): Pe
         const remotePayload = JSON.stringify({
           machine: {
             machineId: localIdentity.machineId,
-            label:
-              typeof body.machineLabel === 'string' && body.machineLabel.trim().length > 0
-                ? body.machineLabel.trim()
-                : localIdentity.label,
+            label: requestedMachineLabel ?? localIdentity.label,
             hostname: localIdentity.hostname,
             platform: localIdentity.platform,
             endpoints: localIdentity.endpoints
@@ -1291,6 +1419,17 @@ export function createPeerTransferModule(options: PeerTransferModuleOptions): Pe
           source: 'ssh',
           initiateTunnel: true
         });
+        if (isUiClientRequest(request)) {
+          const endpointUsed =
+            remoteEndpoints[0]?.url ?? `http://${sshTarget.includes('@') ? sshTarget.slice(sshTarget.lastIndexOf('@') + 1) : sshTarget}:${remotePort}`;
+          return wrapUiData({
+            sshHost: sshTarget,
+            direction: 'local_to_remote',
+            peerMachineId: identity.machineId,
+            peerLabel: identity.label,
+            endpointUsed
+          });
+        }
         return {
           ok: true,
           machine: identity,
@@ -1502,8 +1641,268 @@ export function createPeerTransferModule(options: PeerTransferModuleOptions): Pe
           job.error = 'Transfer cancelled';
           job.finishedAt = new Date().toISOString();
           activeControllers.delete(job.id);
+          emitJobUpdate(job);
         }
         return { cancelled: true, transfer: publicJob(job) };
+      });
+
+      app.post('/api/peer-transfer/send', async (request, reply) => {
+        const body = asRecord(request.body);
+        const targetMachineId =
+          typeof body.targetMachineId === 'string' ? body.targetMachineId.trim() : '';
+        if (!targetMachineId) throw badRequest('targetMachineId is required');
+        const peer = federation.getPeer(targetMachineId);
+        if (!peer) throw notFound(`Unknown peer machine: ${targetMachineId}`, 'machine_not_found');
+        if (typeof body.sourcePath !== 'string' || body.sourcePath.trim().length === 0) {
+          throw badRequest('sourcePath is required');
+        }
+        const sourceChatId =
+          typeof body.sourceChatId === 'string' && body.sourceChatId.trim().length > 0
+            ? body.sourceChatId.trim()
+            : undefined;
+        const placement = body.placement === 'workspace_relative' ? 'workspace_relative' : body.placement === 'inbox' || body.placement === undefined ? 'inbox' : null;
+        if (!placement) {
+          throw badRequest('placement must be inbox or workspace_relative');
+        }
+        let source: { readonly absolutePath: string; readonly stat: fs.Stats };
+        try {
+          source = await resolveSourcePath({
+            ...(sourceChatId ? { sourceChatId } : {}),
+            sourcePath: body.sourcePath.trim(),
+            authMode: request.accessContext?.authMode
+          });
+        } catch (error) {
+          if (error instanceof HttpError) throw error;
+          throw notFound('sourcePath was not found', 'source_not_found');
+        }
+        const isDirectory = source.stat.isDirectory();
+        if (!isDirectory && !source.stat.isFile()) {
+          throw badRequest('sourcePath must be a regular file or directory', 'invalid_source');
+        }
+        let fileName = path.basename(source.absolutePath);
+        const validateRel = (raw: string): string => {
+          const normalized = raw.replace(/\\/g, '/').replace(/^\.\/+/, '');
+          if (
+            normalized.includes('\0') ||
+            path.isAbsolute(raw) ||
+            /^[A-Za-z]:/.test(raw) ||
+            normalized.split('/').some((segment) => segment === '..')
+          ) {
+            throw badRequest('Target path must be a safe relative path', 'invalid_path');
+          }
+          return normalized;
+        };
+        let targetDir = '';
+        if (placement === 'workspace_relative') {
+          if (typeof body.targetRelativePath === 'string' && body.targetRelativePath.trim().length > 0) {
+            const rel = validateRel(body.targetRelativePath.trim());
+            const slash = rel.lastIndexOf('/');
+            if (slash >= 0) {
+              targetDir = rel.slice(0, slash);
+              const base = rel.slice(slash + 1);
+              if (base) fileName = base;
+            } else if (rel.length > 0) {
+              fileName = rel;
+            }
+          } else if (typeof body.targetDirectory === 'string' && body.targetDirectory.trim().length > 0) {
+            targetDir = validateRel(body.targetDirectory.trim());
+          }
+        }
+        const bytesTotal = isDirectory ? directorySizeBytes(source.absolutePath) : source.stat.size;
+        const direct = await probeDirect(targetMachineId);
+        const relay = !direct.direct;
+        const matchedEndpoint = peer.endpoints.find((endpoint) => endpoint.url === direct.endpointUrl);
+        const routeUsed = relay
+          ? 'hub_relay'
+          : matchedEndpoint?.kind === 'overlay_ip'
+            ? 'overlay_p2p'
+            : 'lan_p2p';
+        const policy = federation.getTrafficPolicy?.();
+        const softSingleLimitBytes = policy?.softSingleLimitBytes ?? RELAY_GUARD_BYTES;
+        const confirmRelay = body.confirmRelay === true;
+        if (relay && bytesTotal > softSingleLimitBytes && !confirmRelay) {
+          return reply.code(409).send({
+            error: 'relay_confirmation_required',
+            message: '当前未走通直连，经中转将消耗公网流量',
+            sizeBytes: bytesTotal,
+            softSingleLimitBytes
+          });
+        }
+        const job: TransferJobInternal = {
+          id: `job_${randomUUID()}`,
+          kind: 'p2p-transfer',
+          status: 'queued',
+          targetMachineId,
+          targetLabel: peer.label,
+          ...(sourceChatId ? { sourceChatId } : {}),
+          sourcePath: body.sourcePath.trim(),
+          targetScope: placement === 'workspace_relative' ? 'workspace_relative' : 'downloads',
+          targetDir,
+          fileName,
+          direction: 'send',
+          uiDirection: 'send',
+          routeUsed,
+          isDirectory,
+          relay,
+          bytesTotal,
+          bytesTransferred: 0,
+          speedBps: 0,
+          progress: 0,
+          confirmRelayOver20Mb: confirmRelay,
+          queuedAt: new Date().toISOString()
+        };
+        jobs.set(job.id, job);
+        emitJobUpdate(job);
+        void runTransferJob(job, source);
+        return wrapUiData({ job: toUiJob(job) });
+      });
+
+      app.post(
+        '/api/peer-transfer/upload-to-machine',
+        { bodyLimit: MAX_STREAM_BYTES },
+        async (request, reply) => {
+          const query = (request.query ?? {}) as Record<string, unknown>;
+          const targetMachineId = (queryStringValue(query.targetMachineId) ?? '').trim();
+          if (!targetMachineId) throw badRequest('targetMachineId is required');
+          const peer = federation.getPeer(targetMachineId);
+          if (!peer) throw notFound(`Unknown peer machine: ${targetMachineId}`, 'machine_not_found');
+          const fileName = safeFileName(
+            headerString(request, 'x-filename') ??
+              headerString(request, 'x-sidera-filename') ??
+              queryStringValue(query.filename)
+          );
+          const buffer = await readBodyBuffer(request.body, MAX_STREAM_BYTES);
+          const sizeBytes = buffer.length;
+          const direct = await probeDirect(targetMachineId);
+          const relay = !direct.direct;
+          const matchedEndpoint = peer.endpoints.find((endpoint) => endpoint.url === direct.endpointUrl);
+          const routeUsed = relay
+            ? 'hub_relay'
+            : matchedEndpoint?.kind === 'overlay_ip'
+              ? 'overlay_p2p'
+              : 'lan_p2p';
+          const policy = federation.getTrafficPolicy?.();
+          const softSingleLimitBytes = policy?.softSingleLimitBytes ?? RELAY_GUARD_BYTES;
+          const confirmRelay =
+            queryStringValue(query.confirmRelay) === '1' ||
+            queryStringValue(query.confirmRelay) === 'true' ||
+            headerString(request, 'x-confirm-relay') === '1';
+          if (relay && sizeBytes > softSingleLimitBytes && !confirmRelay) {
+            return reply.code(409).send({
+              error: 'relay_confirmation_required',
+              message: '当前未走通直连，经中转将消耗公网流量',
+              sizeBytes,
+              softSingleLimitBytes
+            });
+          }
+          const job: TransferJobInternal = {
+            id: `job_${randomUUID()}`,
+            kind: 'p2p-transfer',
+            status: 'running',
+            targetMachineId,
+            targetLabel: peer.label,
+            sourcePath: fileName,
+            targetScope: 'downloads',
+            targetDir: '',
+            fileName,
+            direction: 'receive',
+            uiDirection: 'upload_to_machine',
+            routeUsed,
+            isDirectory: false,
+            relay,
+            bytesTotal: sizeBytes,
+            bytesTransferred: 0,
+            speedBps: 0,
+            progress: 0,
+            confirmRelayOver20Mb: confirmRelay,
+            queuedAt: new Date().toISOString(),
+            startedAt: new Date().toISOString()
+          };
+          jobs.set(job.id, job);
+          emitJobUpdate(job);
+          try {
+            const transport = relay ? 'tunnel' : 'auto';
+            const ticket = await issueTransferTicket(
+              targetMachineId,
+              { targetScope: 'downloads', targetDir: '', fileName },
+              transport
+            );
+            if (!ticket) {
+              throw new HttpError(502, 'peer_unreachable', 'Target machine could not issue a transfer ticket');
+            }
+            const response = await federation.requestPeer(targetMachineId, {
+              method: 'POST',
+              path: ticket.receiverPath,
+              headers: {
+                'content-type': 'application/x-sidera-stream',
+                'x-sidera-filename': encodeURIComponent(fileName)
+              },
+              body: buffer,
+              timeoutMs: 60_000,
+              transport
+            });
+            const text = await readResponseText(response).catch(() => '');
+            if (response.statusCode < 200 || response.statusCode >= 300) {
+              throw new HttpError(
+                response.statusCode >= 400 ? response.statusCode : 502,
+                'airdrop_failed',
+                text || `Target rejected airdrop (${response.statusCode})`
+              );
+            }
+            job.bytesTransferred = sizeBytes;
+            job.progress = 1;
+            job.status = 'succeeded';
+            job.finishedAt = new Date().toISOString();
+            emitJobUpdate(job);
+            return wrapUiData({
+              ok: true,
+              machineId: targetMachineId,
+              filename: fileName,
+              routeUsed
+            });
+          } catch (error) {
+            job.status = 'failed';
+            job.error = error instanceof Error ? error.message : String(error);
+            job.finishedAt = new Date().toISOString();
+            emitJobUpdate(job);
+            throw error;
+          }
+        }
+      );
+
+      app.get('/api/peer-transfer/jobs', async () => {
+        const list = [...jobs.values()]
+          .sort((a, b) => b.queuedAt.localeCompare(a.queuedAt))
+          .map((job) => toUiJob(job));
+        return wrapUiData({ jobs: list });
+      });
+
+      app.post('/api/peer-transfer/jobs/:jobId/cancel', async (request) => {
+        const params = (request.params ?? {}) as { readonly jobId?: string };
+        const jobId = typeof params.jobId === 'string' ? params.jobId.trim() : '';
+        if (!jobId) throw badRequest('jobId is required');
+        const job = jobs.get(jobId);
+        if (!job) throw notFound(`Transfer job not found: ${jobId}`, 'job_not_found');
+        if (job.status === 'queued' || job.status === 'running') {
+          const controller = activeControllers.get(job.id);
+          controller?.abort();
+          job.status = 'cancelled';
+          job.error = 'Transfer cancelled';
+          job.finishedAt = new Date().toISOString();
+          activeControllers.delete(job.id);
+          emitJobUpdate(job);
+        }
+        return wrapUiData({ cancelled: true, job: toUiJob(job) });
+      });
+
+      app.get('/api/peer-transfer/events', async (_request, reply) => {
+        const stream = openSseStream(reply);
+        jobStreams.add(stream);
+        const cleanup = (): void => {
+          jobStreams.delete(stream);
+        };
+        reply.raw.once('close', cleanup);
+        if (stream.closed) cleanup();
       });
 
       app.post('/api/peer-transfer/peer/ticket', async (request) => {
@@ -1672,6 +2071,8 @@ export function createPeerTransferModule(options: PeerTransferModuleOptions): Pe
       joinTickets.length = 0;
       transferTickets.clear();
       directProbeCache.clear();
+      for (const stream of [...jobStreams]) stream.close();
+      jobStreams.clear();
       for (const controller of activeControllers.values()) {
         try {
           controller.abort();

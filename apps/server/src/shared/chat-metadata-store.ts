@@ -36,6 +36,22 @@ export interface ChatShareDeliveryRecord {
   readonly title?: string;
 }
 
+export interface ChatModelOverride {
+  readonly providerId?: string;
+  readonly modelId: string;
+}
+
+export interface ChatThinkingOverride {
+  readonly variant?: string;
+}
+
+export interface ChatTodoSummary {
+  readonly total: number;
+  readonly completed: number;
+  readonly activeText?: string;
+  readonly items: ReadonlyArray<{ readonly content: string; readonly status: string }>;
+}
+
 export interface ChatMetadata {
   readonly sessionId: string;
   title: string;
@@ -64,6 +80,12 @@ export interface ChatMetadata {
   stagedShares: ChatShareDeliveryRecord[];
   deliveredShares: ChatShareDeliveryRecord[];
   forkContext?: string | null;
+  revision: number;
+  topic: string | null;
+  queuePaused: boolean;
+  modelOverride: ChatModelOverride | null;
+  thinkingOverride: ChatThinkingOverride | null;
+  todoSummary: ChatTodoSummary | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -150,6 +172,53 @@ function normalizeDelivery(raw: unknown): ChatShareDeliveryRecord | null {
   };
 }
 
+function normalizeModelOverride(raw: unknown): ChatModelOverride | null {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return null;
+  const record = raw as Record<string, unknown>;
+  if (typeof record.modelId !== 'string' || record.modelId.trim().length === 0) return null;
+  return {
+    ...(typeof record.providerId === 'string' && record.providerId.trim().length > 0
+      ? { providerId: record.providerId.trim() }
+      : {}),
+    modelId: record.modelId.trim()
+  };
+}
+
+function normalizeThinkingOverride(raw: unknown): ChatThinkingOverride | null {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return null;
+  const record = raw as Record<string, unknown>;
+  return {
+    ...(typeof record.variant === 'string' && record.variant.trim().length > 0
+      ? { variant: record.variant.trim() }
+      : {})
+  };
+}
+
+function normalizeTodoSummary(raw: unknown): ChatTodoSummary | null {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return null;
+  const record = raw as Record<string, unknown>;
+  const items = Array.isArray(record.items)
+    ? record.items
+        .map((entry) => {
+          if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) return null;
+          const item = entry as Record<string, unknown>;
+          const content = typeof item.content === 'string' ? item.content : '';
+          const status = typeof item.status === 'string' ? item.status : 'pending';
+          return { content, status };
+        })
+        .filter((entry): entry is { readonly content: string; readonly status: string } => entry !== null)
+    : [];
+  const total = items.length;
+  const completed = items.filter((item) => item.status === 'completed').length;
+  const active = items.find((item) => item.status !== 'completed');
+  return {
+    total,
+    completed,
+    ...(active?.content ? { activeText: active.content } : {}),
+    items
+  };
+}
+
 function normalizeEntry(
   sessionId: string,
   raw: unknown,
@@ -216,6 +285,17 @@ function normalizeEntry(
     stagedShares,
     deliveredShares,
     ...(typeof record.forkContext === 'string' ? { forkContext: record.forkContext } : {}),
+    revision:
+      typeof record.revision === 'number' &&
+      Number.isInteger(record.revision) &&
+      record.revision >= 1
+        ? record.revision
+        : 1,
+    topic: stringOrNull(record.topic),
+    queuePaused: record.queuePaused === true,
+    modelOverride: normalizeModelOverride(record.modelOverride),
+    thinkingOverride: normalizeThinkingOverride(record.thinkingOverride),
+    todoSummary: normalizeTodoSummary(record.todoSummary),
     createdAt: typeof record.createdAt === 'string' ? record.createdAt : fallbackTime,
     updatedAt: typeof record.updatedAt === 'string' ? record.updatedAt : fallbackTime
   };

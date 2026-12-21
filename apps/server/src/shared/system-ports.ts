@@ -39,3 +39,12 @@ export interface LocalAppLauncherPort {
 export interface LocalAppsProviderPort {
   list(): readonly LocalAppDescriptor[];
 }
+
+export interface OpenLocalAppPort {
+  open(input: {
+    readonly appId: string;
+    readonly directory: string;
+    readonly relativePath?: string;
+    readonly line?: number;
+  }): Promise<void>;
+}

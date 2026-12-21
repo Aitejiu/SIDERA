@@ -19,7 +19,8 @@ import type {
   DemandBriefSharePort,
   ShareCreateInput,
   ShareCreateResult,
-  SharePreviewInput
+  SharePreviewInput,
+  TaskSharePort
 } from '../../shared/share-ports.js';
 
 export interface SharesModuleOptions {
@@ -27,6 +28,7 @@ export interface SharesModuleOptions {
   readonly chatMetadataStore: ChatMetadataStore;
   readonly chatPort: ChatCoordinationPort;
   readonly demandBriefPort?: DemandBriefSharePort;
+  readonly taskSharePort?: TaskSharePort;
 }
 
 export interface SharesModule {
@@ -52,8 +54,9 @@ interface StoredShare {
   readonly id: string;
   readonly chatId: string;
   readonly sourceChatId: string;
+  readonly sourceTitle: string;
   readonly mode: 'selected_turns' | 'summary_and_index';
-  readonly targetKind: 'chat' | 'demand_brief';
+  readonly targetKind: 'chat' | 'demand_brief' | 'task' | 'blackboard';
   readonly targetId: string;
   readonly targetChatId: string | null;
   readonly demandId: string | null;
@@ -64,6 +67,9 @@ interface StoredShare {
   readonly turnNumbers: readonly number[];
   readonly summaryMarkdown: string | null;
   readonly turns: readonly SanitizedShareTurn[];
+  readonly searchable: boolean;
+  readonly snapshotTurnCount: number;
+  readonly note?: string;
   readonly delivered: boolean;
   readonly staged: boolean;
   readonly revoked: boolean;
@@ -219,12 +225,26 @@ function parseCreateInput(raw: unknown): ShareCreateInput {
   if (modeRaw !== 'selected_turns' && modeRaw !== 'summary_and_index') {
     throw badRequest('mode must be selected_turns or summary_and_index');
   }
-  const turnNumbers =
+  let turnNumbers =
     parseTurnNumberList(record.turnNumbers ?? record.turns, 'turnNumbers') ??
     parseTurnNumberList(record.selectedTurns ?? record.selected_turns, 'selectedTurns');
+  if (turnNumbers === undefined) {
+    const indices = parseTurnNumberList(
+      record.selectedTurnIndices ?? record.selected_turn_indices,
+      'selectedTurnIndices'
+    );
+    if (indices !== undefined) {
+      turnNumbers = indices.map((entry) => (entry === 0 ? 1 : entry));
+    }
+  }
   const targetKindRaw = record.targetKind ?? record.target_kind ?? 'chat';
-  if (targetKindRaw !== 'chat' && targetKindRaw !== 'demand_brief') {
-    throw badRequest('targetKind must be chat or demand_brief');
+  if (
+    targetKindRaw !== 'chat' &&
+    targetKindRaw !== 'demand_brief' &&
+    targetKindRaw !== 'task' &&
+    targetKindRaw !== 'blackboard'
+  ) {
+    throw badRequest('targetKind must be chat, demand_brief, task, or blackboard');
   }
   const deliveryModeRaw = record.deliveryMode ?? record.delivery_mode ?? 'stage_draft';
   if (deliveryModeRaw !== 'stage_draft' && deliveryModeRaw !== 'send_now') {
@@ -260,7 +280,24 @@ function parseCreateInput(raw: unknown): ShareCreateInput {
     readTargetString('demandId');
   const spaceId =
     readOptionalString('spaceId', 'space_id') ?? readTargetString('spaceId');
+  const project = readOptionalString('project', 'projectKey') ?? readTargetString('project');
+  const taskId = readOptionalString('taskId', 'task_id') ?? readTargetString('taskId');
   const title = readOptionalString('title');
+  const note = readOptionalString('note');
+  const summaryMarkdown =
+    typeof record.summaryMarkdown === 'string' ? record.summaryMarkdown : undefined;
+  const createTargetChatRaw =
+    typeof record.createTargetChat === 'object' &&
+    record.createTargetChat !== null &&
+    !Array.isArray(record.createTargetChat)
+      ? (record.createTargetChat as Record<string, unknown>)
+      : null;
+  const createTaskRaw =
+    typeof record.createTask === 'object' &&
+    record.createTask !== null &&
+    !Array.isArray(record.createTask)
+      ? (record.createTask as Record<string, unknown>)
+      : null;
   return {
     chatId: chatIdRaw.trim(),
     mode: modeRaw,
@@ -270,11 +307,44 @@ function parseCreateInput(raw: unknown): ShareCreateInput {
     ...(targetId !== undefined ? { targetId } : {}),
     ...(demandId !== undefined ? { demandId } : {}),
     ...(spaceId !== undefined ? { spaceId } : {}),
+    ...(project !== undefined ? { project } : {}),
+    ...(taskId !== undefined ? { taskId } : {}),
     deliveryMode: deliveryModeRaw,
     ...(title !== undefined ? { title } : {}),
+    ...(note !== undefined ? { note } : {}),
+    ...(summaryMarkdown !== undefined ? { summaryMarkdown } : {}),
     ...(typeof record.generateSummary === 'boolean'
       ? { generateSummary: record.generateSummary }
-      : {})
+      : {}),
+    ...(typeof record.searchable === 'boolean' ? { searchable: record.searchable } : {}),
+    ...(createTargetChatRaw
+      ? {
+          createTargetChat: {
+            ...(typeof createTargetChatRaw.roleId === 'string'
+              ? { roleId: createTargetChatRaw.roleId.trim() }
+              : {}),
+            ...(createTargetChatRaw.directory === null
+              ? { directory: null }
+              : typeof createTargetChatRaw.directory === 'string'
+                ? { directory: createTargetChatRaw.directory.trim() }
+                : {})
+          }
+        }
+      : {}),
+    ...(createTaskRaw
+      ? {
+          createTask: {
+            ...(typeof createTaskRaw.title === 'string' ? { title: createTaskRaw.title.trim() } : {}),
+            ...(typeof createTaskRaw.category === 'string'
+              ? { category: createTaskRaw.category.trim() }
+              : {}),
+            ...(typeof createTaskRaw.goalSummary === 'string'
+              ? { goalSummary: createTaskRaw.goalSummary }
+              : {})
+          }
+        }
+      : {}),
+    ...(typeof record.operationId === 'string' ? { operationId: record.operationId } : {})
   };
 }
 
@@ -304,7 +374,17 @@ export function createSharesModule(options: SharesModuleOptions): SharesModule {
       if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) continue;
       const record = raw as unknown as StoredShare;
       if (typeof record.shareId === 'string' && typeof record.envelope === 'string') {
-        shares[shareId] = record;
+        shares[shareId] = {
+          ...record,
+          sourceTitle: record.sourceTitle ?? record.title ?? '对话',
+          searchable: record.searchable === true,
+          snapshotTurnCount:
+            typeof record.snapshotTurnCount === 'number'
+              ? record.snapshotTurnCount
+              : Array.isArray(record.turns)
+                ? record.turns.length
+                : 0
+        };
       }
     }
   }
@@ -337,7 +417,10 @@ export function createSharesModule(options: SharesModuleOptions): SharesModule {
   ): Promise<Record<string, unknown>> => {
     const chatId = rawInput.chatId.trim();
     const transcript = await loadTranscriptOrThrow(chatId);
-    const turns = sanitizeTurns(transcript.turns);
+    const turns = sanitizeTurns(transcript.turns).map((turn) => ({
+      ...turn,
+      turnIndex: turn.turnNumber
+    }));
     const title = transcript.title || '对话';
     const summaryDraft = rawInput.generateSummary
       ? buildSummaryMarkdown(title, turns)
@@ -356,7 +439,8 @@ export function createSharesModule(options: SharesModuleOptions): SharesModule {
   const createShare = async (rawInput: ShareCreateInput): Promise<ShareCreateResult> => {
     const input = parseCreateInput(rawInput);
     const transcript = await loadTranscriptOrThrow(input.chatId);
-    const title = input.title ?? `${transcript.title || '对话'} · 分享`;
+    const sourceTitle = transcript.title || '对话';
+    const title = input.title ?? `${sourceTitle} · 分享`;
     const mode = input.mode ?? 'selected_turns';
     const selectedTurns = sanitizeTurns(transcript.turns, input.turnNumbers);
     if (transcript.turns.length === 0) {
@@ -367,9 +451,11 @@ export function createSharesModule(options: SharesModuleOptions): SharesModule {
     }
     const turnsForShare = selectedTurns.length > 0 ? selectedTurns : sanitizeTurns(transcript.turns);
     const summaryMarkdown =
-      mode === 'summary_and_index' || input.generateSummary === true
-        ? buildSummaryMarkdown(title, turnsForShare)
-        : null;
+      input.summaryMarkdown !== undefined
+        ? input.summaryMarkdown
+        : mode === 'summary_and_index' || input.generateSummary === true
+          ? buildSummaryMarkdown(title, turnsForShare)
+          : null;
     const shareId = `shr_${randomUUID()}`;
     const createdAt = new Date().toISOString();
     const envelope = buildEnvelope({
@@ -383,7 +469,7 @@ export function createSharesModule(options: SharesModuleOptions): SharesModule {
     });
     const targetKind = input.targetKind ?? 'chat';
     const deliveryMode = input.deliveryMode ?? 'stage_draft';
-    const targetChatId =
+    let targetChatId: string | null =
       targetKind === 'chat'
         ? (input.targetChatId ?? input.targetId ?? null)
         : null;
@@ -391,11 +477,60 @@ export function createSharesModule(options: SharesModuleOptions): SharesModule {
       targetKind === 'demand_brief'
         ? (input.demandId ?? input.targetId ?? null)
         : null;
+    let taskId = input.taskId ?? null;
+    const project = input.project ?? null;
+    if (targetKind === 'chat' && input.createTargetChat) {
+      if (typeof options.chatPort.createChat !== 'function') {
+        throw badRequest('Target chat creation is unavailable', 'target_chat_unavailable');
+      }
+      const directory = input.createTargetChat.directory;
+      const created = await options.chatPort.createChat({
+        ...(input.createTargetChat.roleId
+          ? { profileId: input.createTargetChat.roleId }
+          : {}),
+        ...(typeof directory === 'string' && directory.trim().length > 0
+          ? { cwd: directory.trim(), unbound: false }
+          : { unbound: true }),
+        title
+      });
+      targetChatId = created.chatId;
+    }
     if (targetKind === 'chat' && (!targetChatId || targetChatId.length === 0)) {
       throw badRequest('targetChatId is required for targetKind chat');
     }
     if (targetKind === 'demand_brief' && (!demandId || demandId.length === 0)) {
       throw badRequest('demandId is required for targetKind demand_brief');
+    }
+    if (targetKind === 'task' && !taskId) {
+      if (!input.createTask || !project) {
+        throw badRequest('taskId or createTask with project is required for targetKind task');
+      }
+      if (!options.taskSharePort) {
+        throw badRequest('Task share delivery is not configured', 'task_share_unavailable');
+      }
+      const createdTask = await options.taskSharePort.createTaskFromShare({
+        project,
+        title: input.createTask.title || title,
+        ...(input.createTask.category ? { category: input.createTask.category } : {}),
+        ...(input.createTask.goalSummary !== undefined
+          ? { goalSummary: input.createTask.goalSummary }
+          : {}),
+        sourceChatId: input.chatId,
+        shareId,
+        envelope
+      });
+      taskId =
+        typeof createdTask.taskId === 'string'
+          ? createdTask.taskId
+          : typeof (createdTask.task as Record<string, unknown> | undefined)?.taskId === 'string'
+            ? String((createdTask.task as Record<string, unknown>).taskId)
+            : null;
+      if (!taskId) {
+        throw badRequest('Task creation did not return a taskId', 'task_share_unavailable');
+      }
+    }
+    if (targetKind === 'blackboard' && !project) {
+      throw badRequest('project is required for targetKind blackboard');
     }
     if (targetKind === 'chat') {
       const targetTranscript = await options.chatPort.readTranscript(targetChatId!);
@@ -407,6 +542,8 @@ export function createSharesModule(options: SharesModuleOptions): SharesModule {
     let delivered = false;
     let staged = false;
     let target: Record<string, unknown> | null = null;
+    let deliveredChatId: string | null = null;
+    let taskResult: Record<string, unknown> | undefined;
 
     if (targetKind === 'chat') {
       const deliveryRecord = {
@@ -434,13 +571,14 @@ export function createSharesModule(options: SharesModuleOptions): SharesModule {
         });
         delivered = true;
         staged = false;
+        deliveredChatId = targetChatId;
         target = { chatId: targetChatId, result: sendResult };
       } else {
         delivered = false;
         staged = true;
         target = { chatId: targetChatId, staged: true };
       }
-    } else {
+    } else if (targetKind === 'demand_brief') {
       if (!options.demandBriefPort) {
         throw badRequest(
           'Demand brief delivery is not configured',
@@ -458,6 +596,31 @@ export function createSharesModule(options: SharesModuleOptions): SharesModule {
       delivered = true;
       staged = false;
       target = result as unknown as Record<string, unknown>;
+    } else if (targetKind === 'task') {
+      delivered = true;
+      staged = false;
+      target = {
+        taskId,
+        ...(project ? { project } : {}),
+        ...(input.createTask ? { created: true } : {})
+      };
+      taskResult = {
+        taskId,
+        ...(project ? { project } : {}),
+        ...(input.createTask
+          ? {
+              title: input.createTask.title ?? title,
+              ...(input.createTask.category ? { category: input.createTask.category } : {}),
+              ...(input.createTask.goalSummary !== undefined
+                ? { goalSummary: input.createTask.goalSummary }
+                : {})
+            }
+          : {})
+      };
+    } else {
+      delivered = true;
+      staged = false;
+      target = { project, blackboard: true };
     }
 
     const shareRecord: StoredShare = {
@@ -465,9 +628,17 @@ export function createSharesModule(options: SharesModuleOptions): SharesModule {
       id: shareId,
       chatId: input.chatId,
       sourceChatId: input.chatId,
+      sourceTitle,
       mode,
       targetKind,
-      targetId: (targetKind === 'chat' ? targetChatId! : demandId!),
+      targetId:
+        targetKind === 'chat'
+          ? targetChatId!
+          : targetKind === 'demand_brief'
+            ? demandId!
+            : targetKind === 'task'
+              ? taskId!
+              : project!,
       targetChatId,
       demandId,
       spaceId: input.spaceId ?? null,
@@ -477,6 +648,9 @@ export function createSharesModule(options: SharesModuleOptions): SharesModule {
       turnNumbers,
       summaryMarkdown,
       turns: turnsForShare,
+      searchable: input.searchable === true,
+      snapshotTurnCount: turnsForShare.length,
+      ...(input.note !== undefined ? { note: input.note } : {}),
       delivered,
       staged,
       revoked: false,
@@ -502,7 +676,11 @@ export function createSharesModule(options: SharesModuleOptions): SharesModule {
       staged,
       createdAt,
       share: shareRecord as unknown as Record<string, unknown>,
-      ...(target !== null ? { target } : {})
+      ...(target !== null ? { target } : {}),
+      ...(targetChatId !== null ? { targetChatId } : {}),
+      ...(deliveredChatId !== null ? { deliveredChatId } : {}),
+      ...(staged ? { stagedEnvelopeMarkdown: envelope } : {}),
+      ...(taskResult ? { task: taskResult } : {})
     };
   };
 
@@ -513,6 +691,8 @@ export function createSharesModule(options: SharesModuleOptions): SharesModule {
       shareId: share.shareId,
       id: share.shareId,
       chatId: share.chatId,
+      sourceChatId: share.sourceChatId,
+      sourceTitle: share.sourceTitle,
       mode: share.mode,
       targetKind: share.targetKind,
       targetId: share.targetId,
@@ -521,10 +701,64 @@ export function createSharesModule(options: SharesModuleOptions): SharesModule {
       envelope: share.envelope,
       turnNumbers: share.turnNumbers,
       turns: share.turns,
+      selectedTurns: share.turns.map((turn) => ({
+        ...turn,
+        turnIndex: turn.turnNumber
+      })),
       summaryMarkdown: share.summaryMarkdown,
+      searchable: share.searchable,
+      snapshotTurnCount: share.snapshotTurnCount,
       revoked: share.revoked,
+      revokedAt: share.revokedAt,
       createdAt: share.createdAt
     };
+  };
+
+  const getTaskShareDetails = (shareId: string): Record<string, unknown> => {
+    const share = shares[shareId];
+    if (!share) throw notFound(`Share not found: ${shareId}`, 'share_not_found');
+    return {
+      shareId: share.shareId,
+      id: share.shareId,
+      sourceChatId: share.sourceChatId,
+      sourceTitle: share.sourceTitle,
+      title: share.title,
+      mode: share.mode,
+      targetKind: share.targetKind,
+      targetId: share.targetId,
+      targetChatId: share.targetChatId,
+      demandId: share.demandId,
+      deliveryMode: share.deliveryMode,
+      searchable: share.searchable,
+      snapshotTurnCount: share.snapshotTurnCount,
+      revoked: share.revoked,
+      revokedAt: share.revokedAt,
+      createdAt: share.createdAt,
+      summaryMarkdown: share.summaryMarkdown,
+      envelope: share.envelope,
+      selectedTurns: share.turns.map((turn) => ({
+        ...turn,
+        turnIndex: turn.turnNumber
+      })),
+      turns: share.turns
+    };
+  };
+
+  const getShareTurns = (
+    shareId: string,
+    turnNumber: number,
+    windowSize: number
+  ): Record<string, unknown> => {
+    const share = requireShare(shareId);
+    const turns = share.turns.map((turn) => ({
+      ...turn,
+      turnIndex: turn.turnNumber
+    }));
+    const index = turns.findIndex((turn) => turn.turnNumber === turnNumber);
+    if (index === -1) return { shareId, turns: [] };
+    const start = Math.max(0, index - windowSize);
+    const end = Math.min(turns.length - 1, index + windowSize);
+    return { shareId, turns: turns.slice(start, end + 1) };
   };
 
   const searchShare = (
@@ -534,7 +768,7 @@ export function createSharesModule(options: SharesModuleOptions): SharesModule {
     const share = requireShare(shareId);
     const query = rawQuery.trim();
     if (query.length === 0) {
-      return { shareId, query, hits: [], total: 0 };
+      return { shareId, query, hits: [], total: 0, totalHits: 0 };
     }
     const needle = query.toLowerCase();
     const hits: Array<Record<string, unknown>> = [];
@@ -543,16 +777,22 @@ export function createSharesModule(options: SharesModuleOptions): SharesModule {
       if (userIndex >= 0) {
         hits.push({
           turnNumber: turn.turnNumber,
+          turnIndex: turn.turnNumber,
           field: 'user',
-          snippet: makeSnippet(turn.userText, userIndex, query.length)
+          snippet: makeSnippet(turn.userText, userIndex, query.length),
+          userText: turn.userText,
+          assistantText: turn.assistantText
         });
       }
       const assistantIndex = turn.assistantText.toLowerCase().indexOf(needle);
       if (assistantIndex >= 0) {
         hits.push({
           turnNumber: turn.turnNumber,
+          turnIndex: turn.turnNumber,
           field: 'assistant',
-          snippet: makeSnippet(turn.assistantText, assistantIndex, query.length)
+          snippet: makeSnippet(turn.assistantText, assistantIndex, query.length),
+          userText: turn.userText,
+          assistantText: turn.assistantText
         });
       }
     }
@@ -561,12 +801,13 @@ export function createSharesModule(options: SharesModuleOptions): SharesModule {
       if (summaryIndex >= 0) {
         hits.push({
           turnNumber: null,
+          turnIndex: null,
           field: 'summary',
           snippet: makeSnippet(share.summaryMarkdown, summaryIndex, query.length)
         });
       }
     }
-    return { shareId, query, hits, total: hits.length };
+    return { shareId, query, hits, total: hits.length, totalHits: hits.length };
   };
 
   const revokeShare = (shareId: string): Record<string, unknown> => {
@@ -577,12 +818,84 @@ export function createSharesModule(options: SharesModuleOptions): SharesModule {
     return { revoked: true, shareId, revokedAt };
   };
 
+  const revokeTaskShare = (shareId: string): Record<string, unknown> => {
+    const share = shares[shareId];
+    if (!share) throw notFound(`Share not found: ${shareId}`, 'share_not_found');
+    const revokedAt = share.revokedAt ?? new Date().toISOString();
+    if (!share.revoked) {
+      shares[shareId] = { ...share, revoked: true, revokedAt };
+      save();
+    }
+    return { revoked: true, shareId, revokedAt };
+  };
+
   return {
     name: 'shares',
     previewShare,
     createShare,
 
     register(app: FastifyInstance): void {
+      // ---- L4 UI U2 task-space share bridge ----
+      app.post('/api/task-space/shares/preview', async (request) => {
+        const body = asRecord(request.body);
+        if (typeof body.chatId !== 'string' || body.chatId.trim().length === 0) {
+          throw badRequest('chatId must be a non-empty string');
+        }
+        if (body.generateSummary !== undefined && typeof body.generateSummary !== 'boolean') {
+          throw badRequest('generateSummary must be a boolean');
+        }
+        const result = await previewShare({
+          chatId: body.chatId.trim(),
+          ...(typeof body.generateSummary === 'boolean'
+            ? { generateSummary: body.generateSummary }
+            : {})
+        });
+        return { ok: true, data: result };
+      });
+
+      app.post('/api/task-space/shares', async (request) => {
+        const result = await createShare(parseCreateInput(request.body));
+        return { ok: true, data: result };
+      });
+
+      app.get('/api/task-space/shares/:shareId', async (request) => {
+        const shareId = requireParam(request.params, 'shareId');
+        return { ok: true, data: getTaskShareDetails(shareId) };
+      });
+
+      app.get('/api/task-space/shares/:shareId/search', async (request) => {
+        const shareId = requireParam(request.params, 'shareId');
+        const query = optionalRecord(request.query, 'Query parameters');
+        const q = typeof query.q === 'string' ? query.q : '';
+        const result = searchShare(shareId, q);
+        return {
+          ok: true,
+          data: {
+            ...result,
+            totalHits: typeof result.totalHits === 'number' ? result.totalHits : result.total
+          }
+        };
+      });
+
+      app.get('/api/task-space/shares/:shareId/turns', async (request) => {
+        const shareId = requireParam(request.params, 'shareId');
+        const query = optionalRecord(request.query, 'Query parameters');
+        const turnRaw = Number(query.turn);
+        if (!Number.isInteger(turnRaw) || turnRaw < 1) {
+          throw badRequest('turn must be a positive integer');
+        }
+        const windowRaw = query.window === undefined ? 1 : Number(query.window);
+        if (!Number.isInteger(windowRaw) || windowRaw < 0 || windowRaw > 10) {
+          throw badRequest('window must be an integer between 0 and 10');
+        }
+        return { ok: true, data: getShareTurns(shareId, turnRaw, windowRaw) };
+      });
+
+      app.post('/api/task-space/shares/:shareId/revoke', async (request) => {
+        const shareId = requireParam(request.params, 'shareId');
+        return { ok: true, data: revokeTaskShare(shareId) };
+      });
+
       app.post('/api/shares/preview', async (request) => {
         const body = asRecord(request.body);
         if (typeof body.chatId !== 'string' || body.chatId.trim().length === 0) {

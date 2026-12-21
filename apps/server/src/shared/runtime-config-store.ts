@@ -39,10 +39,22 @@ export interface CreateRuntimeConfigInput {
   readonly revision?: number;
 }
 
+export interface UpdateRuntimeConfigInput {
+  readonly name?: string;
+  readonly description?: string;
+  readonly runtimeId?: string;
+  readonly authSource?: 'native_current' | 'workbench_credential';
+  readonly credentialIds?: readonly string[];
+  readonly model?: RuntimeModelRef | null;
+  readonly thinking?: RuntimeThinkingRef | null;
+  readonly archived?: boolean;
+}
+
 export interface RuntimeConfigStore {
   get(runtimeConfigId: string): RuntimeConfig | null;
   list(includeArchived?: boolean): readonly RuntimeConfig[];
   create(input: CreateRuntimeConfigInput): RuntimeConfig;
+  update(runtimeConfigId: string, patch: UpdateRuntimeConfigInput): RuntimeConfig | null;
   ensureDefault(input: {
     readonly runtimeConfigId: string;
     readonly profileId: string;
@@ -193,6 +205,45 @@ export function createRuntimeConfigStore(dataDir: string): RuntimeConfigStore {
           ? input.runtimeId.trim()
           : 'claude';
       return insert({ ...input, runtimeId });
+    },
+
+    update(runtimeConfigId: string, patch: UpdateRuntimeConfigInput): RuntimeConfig | null {
+      const existing = configs.get(runtimeConfigId);
+      if (!existing) return null;
+      const next: RuntimeConfig = {
+        ...existing,
+        ...(patch.name !== undefined ? { name: patch.name.trim() || existing.name } : {}),
+        ...(patch.description !== undefined ? { description: patch.description } : {}),
+        ...(patch.runtimeId !== undefined
+          ? { runtimeId: patch.runtimeId.trim() || existing.runtimeId }
+          : {}),
+        ...(patch.authSource !== undefined ? { authSource: patch.authSource } : {}),
+        ...(patch.credentialIds !== undefined
+          ? { credentialIds: [...patch.credentialIds] }
+          : {}),
+        ...(Object.hasOwn(patch, 'model')
+          ? patch.model
+            ? { model: { ...patch.model } }
+            : {}
+          : {}),
+        ...(Object.hasOwn(patch, 'thinking')
+          ? patch.thinking
+            ? { thinking: { ...patch.thinking } }
+            : {}
+          : {}),
+        ...(patch.archived !== undefined ? { archived: patch.archived } : {}),
+        revision: existing.revision + 1,
+        updatedAt: new Date().toISOString()
+      };
+      if (Object.hasOwn(patch, 'model') && !patch.model) {
+        delete (next as { model?: RuntimeModelRef }).model;
+      }
+      if (Object.hasOwn(patch, 'thinking') && !patch.thinking) {
+        delete (next as { thinking?: RuntimeThinkingRef }).thinking;
+      }
+      configs.set(runtimeConfigId, next);
+      save();
+      return cloneConfig(next);
     },
 
     ensureDefault(input): RuntimeConfig {

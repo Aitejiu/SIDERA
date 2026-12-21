@@ -128,9 +128,20 @@ export function createWorkspaceTerminalModule(
         const terminalId = requireParam(request.params, 'terminalId');
         const query = optionalRecord(request.query, 'Query parameters');
         const afterSeq = parseAfterSeq(query.afterSeq);
+        const rawLastEventId = request.headers['last-event-id'];
+        const lastEventIdHeader = Array.isArray(rawLastEventId)
+          ? rawLastEventId[0]
+          : rawLastEventId;
+        let lastEventId: number | null = null;
+        if (typeof lastEventIdHeader === 'string' && /^\d+$/.test(lastEventIdHeader.trim())) {
+          const parsed = Number(lastEventIdHeader.trim());
+          if (Number.isSafeInteger(parsed) && parsed >= 0) lastEventId = parsed;
+        }
+        const cursor =
+          lastEventId !== null ? Math.max(afterSeq ?? 0, lastEventId) : afterSeq;
         manager.assertTerminalExists(terminalId);
         const stream = openSseStream(reply);
-        const cleanup = manager.attachClient(terminalId, afterSeq, stream);
+        const cleanup = manager.attachClient(terminalId, cursor, stream);
         reply.raw.once('close', cleanup);
         if (stream.closed) cleanup();
       });

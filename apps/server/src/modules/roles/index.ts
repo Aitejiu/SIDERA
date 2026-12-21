@@ -806,6 +806,39 @@ export function createRolesModule(options: RolesModuleOptions): RolesModule {
           : typeof rawBody.systemPrompt === 'string'
             ? rawBody.systemPrompt
             : existing?.appendSystemPrompt;
+    const existingMetadata = metadataStore.get(roleId);
+    const requestedRuntimeConfigId =
+      typeof rawBody.runtimeConfigId === 'string' && rawBody.runtimeConfigId.trim().length > 0
+        ? rawBody.runtimeConfigId.trim()
+        : existingMetadata.runtimeConfigId;
+    const cfg = requestedRuntimeConfigId
+      ? runtimeConfigStore?.get(requestedRuntimeConfigId) ?? null
+      : null;
+    let normalizedModel: { readonly providerId?: string; readonly modelId: string } | null | undefined;
+    if (Object.hasOwn(rawBody, 'model')) {
+      normalizedModel = normalizeUiModel(rawBody.model);
+      if (normalizedModel === undefined) {
+        throw badRequest('model must be an object with modelId or null');
+      }
+    }
+    const explicitPreferredRuntime =
+      typeof rawBody.preferredRuntimeId === 'string' &&
+      rawBody.preferredRuntimeId.trim().length > 0
+        ? rawBody.preferredRuntimeId.trim()
+        : undefined;
+    const preferredRuntimeId =
+      explicitPreferredRuntime ??
+      cfg?.runtimeId ??
+      existing?.preferredRuntimeId;
+    const explicitPreferredModel =
+      typeof rawBody.preferredModel === 'string' && rawBody.preferredModel.trim().length > 0
+        ? rawBody.preferredModel.trim()
+        : undefined;
+    const preferredModel =
+      explicitPreferredModel ??
+      (Object.hasOwn(rawBody, 'model')
+        ? (normalizedModel?.modelId ?? cfg?.model?.modelId)
+        : (cfg?.model?.modelId ?? existing?.preferredModel));
     const profile: AgentProfile = {
       id: roleId,
       name,
@@ -815,18 +848,10 @@ export function createRolesModule(options: RolesModuleOptions): RolesModule {
       skillSlugs,
       mcpServerNames,
       ...(permissions !== undefined ? { permissions } : {}),
-      ...(typeof rawBody.preferredRuntimeId === 'string' &&
-      rawBody.preferredRuntimeId.trim().length > 0
-        ? { preferredRuntimeId: rawBody.preferredRuntimeId.trim() as AgentProfile['preferredRuntimeId'] }
-        : existing?.preferredRuntimeId
-          ? { preferredRuntimeId: existing.preferredRuntimeId }
-          : {}),
-      ...(typeof rawBody.preferredModel === 'string' &&
-      rawBody.preferredModel.trim().length > 0
-        ? { preferredModel: rawBody.preferredModel.trim() }
-        : existing?.preferredModel
-          ? { preferredModel: existing.preferredModel }
-          : {}),
+      ...(preferredRuntimeId
+        ? { preferredRuntimeId: preferredRuntimeId as AgentProfile['preferredRuntimeId'] }
+        : {}),
+      ...(preferredModel ? { preferredModel } : {}),
       ...(existing?.compaction ? { compaction: existing.compaction } : {}),
       ...(rawBody.nativeAutoMemory === 'inherit' || rawBody.nativeAutoMemory === 'off'
         ? { nativeAutoMemory: rawBody.nativeAutoMemory }
@@ -846,12 +871,8 @@ export function createRolesModule(options: RolesModuleOptions): RolesModule {
         ? { runtimeConfigId: rawBody.runtimeConfigId.trim() }
         : {})
     };
-    if (Object.hasOwn(rawBody, 'model')) {
-      const model = normalizeUiModel(rawBody.model);
-      if (model === undefined) {
-        throw badRequest('model must be an object with modelId or null');
-      }
-      metadataPatch = { ...metadataPatch, model };
+    if (normalizedModel !== undefined) {
+      metadataPatch = { ...metadataPatch, model: normalizedModel };
     }
     if (Object.hasOwn(rawBody, 'thinking')) {
       const thinking = normalizeUiThinking(rawBody.thinking);
@@ -997,6 +1018,97 @@ export function createRolesModule(options: RolesModuleOptions): RolesModule {
         });
         options.uiEvents?.publish('catalog.changed', { resource: 'roles' });
         return wrapUiData(config);
+      });
+
+      app.patch('/api/runtime-configs/:runtimeConfigId', async (request) => {
+        if (!runtimeConfigStore) {
+          throw badRequest('Runtime config store is unavailable', 'runtime_configs_unavailable');
+        }
+        const params = (request.params ?? {}) as { runtimeConfigId?: string };
+        const runtimeConfigId =
+          typeof params.runtimeConfigId === 'string' ? params.runtimeConfigId.trim() : '';
+        if (runtimeConfigId.length === 0) throw badRequest('runtimeConfigId is required');
+        const existing = runtimeConfigStore.get(runtimeConfigId);
+        if (!existing) {
+          throw notFound(`Runtime config not found: ${runtimeConfigId}`, 'runtime_config_not_found');
+        }
+        const body = asRecord(request.body);
+        if (body.expectedRevision !== undefined) {
+          if (
+            typeof body.expectedRevision !== 'number' ||
+            !Number.isInteger(body.expectedRevision) ||
+            body.expectedRevision < 1
+          ) {
+            throw badRequest('expectedRevision must be a positive integer');
+          }
+          if (body.expectedRevision !== existing.revision) {
+            throw conflict(
+              `Runtime config revision conflict: expected ${body.expectedRevision}, current ${existing.revision}`,
+              'revision_conflict'
+            );
+          }
+        }
+        if (
+          body.runtimeId !== undefined &&
+          (typeof body.runtimeId !== 'string' || body.runtimeId.trim().length === 0)
+        ) {
+          throw badRequest('runtimeId must be a non-empty string');
+        }
+        if (
+          body.authSource !== undefined &&
+          body.authSource !== 'native_current' &&
+          body.authSource !== 'workbench_credential'
+        ) {
+          throw badRequest('authSource must be native_current or workbench_credential');
+        }
+        if (body.credentialIds !== undefined && !Array.isArray(body.credentialIds)) {
+          throw badRequest('credentialIds must be an array of strings');
+        }
+        const model = Object.hasOwn(body, 'model') ? normalizeUiModel(body.model) : undefined;
+        if (Object.hasOwn(body, 'model') && model === undefined) {
+          throw badRequest('model must be an object with modelId or null');
+        }
+        const thinking = Object.hasOwn(body, 'thinking')
+          ? normalizeUiThinking(body.thinking)
+          : undefined;
+        if (Object.hasOwn(body, 'thinking') && thinking === undefined) {
+          throw badRequest('thinking must be an object or null');
+        }
+        const updated = runtimeConfigStore.update(runtimeConfigId, {
+          ...(typeof body.name === 'string' ? { name: body.name } : {}),
+          ...(typeof body.description === 'string' ? { description: body.description } : {}),
+          ...(typeof body.runtimeId === 'string' ? { runtimeId: body.runtimeId.trim() } : {}),
+          ...(body.authSource === 'native_current' || body.authSource === 'workbench_credential'
+            ? { authSource: body.authSource }
+            : {}),
+          ...(Array.isArray(body.credentialIds)
+            ? {
+                credentialIds: body.credentialIds.filter(
+                  (entry): entry is string => typeof entry === 'string'
+                )
+              }
+            : {}),
+          ...(Object.hasOwn(body, 'model') ? { model: model ?? null } : {}),
+          ...(Object.hasOwn(body, 'thinking') ? { thinking: thinking ?? null } : {})
+        });
+        if (!updated) {
+          throw notFound(`Runtime config not found: ${runtimeConfigId}`, 'runtime_config_not_found');
+        }
+        for (const profile of profiles.listProfiles()) {
+          if (profile.id.startsWith(SHADOW_PROFILE_PREFIX)) continue;
+          if (metadataStore.get(profile.id).runtimeConfigId !== runtimeConfigId) continue;
+          const nextProfile = {
+            ...profile,
+            preferredRuntimeId: updated.runtimeId as AgentProfile['preferredRuntimeId'],
+            ...(updated.model?.modelId ? { preferredModel: updated.model.modelId } : {})
+          };
+          if (!updated.model?.modelId) {
+            delete (nextProfile as { preferredModel?: string }).preferredModel;
+          }
+          profiles.upsertProfile(nextProfile);
+        }
+        options.uiEvents?.publish('catalog.changed', { resource: 'roles' });
+        return wrapUiData(updated);
       });
 
       app.get('/api/roles', async (request) => {

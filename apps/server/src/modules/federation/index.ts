@@ -1,4 +1,4 @@
-import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -46,6 +46,8 @@ import {
   type FederationStatusResponse
 } from '../../shared/federation-ports.js';
 import { requestBaseUrl, TunnelConnection } from './tunnel.js';
+import { isUiClientRequest, wrapUiData } from '../../shared/ui-events.js';
+import type { TransferChatLookupPort } from '../../shared/peer-transfer-ports.js';
 
 export interface FederationModuleOptions {
   readonly dataDir: string;
@@ -53,6 +55,7 @@ export interface FederationModuleOptions {
   readonly getBaseUrl: () => string;
   readonly networkInterfacesProvider?: () => NodeJS.Dict<os.NetworkInterfaceInfo[]>;
   readonly machineLabel?: string;
+  readonly chatLookup?: TransferChatLookupPort;
 }
 
 export interface FederationModule extends FederationBridgePort {
@@ -78,6 +81,50 @@ interface PersistedPeer {
   source?: string;
 }
 
+interface FederationUplinkState {
+  readonly configured: boolean;
+  readonly enabled: boolean;
+  readonly connected: boolean;
+  readonly hubUrl: string | null;
+  readonly hubMachineId: string | null;
+  readonly hubMachineLabel: string | null;
+  readonly lastConnectedAt: string | null;
+  readonly lastError: string | null;
+}
+
+interface FederationOutboxItem {
+  readonly itemId: string;
+  readonly machineId: string;
+  readonly kind: 'chat_message' | 'demand_create';
+  readonly payload: Record<string, unknown>;
+  readonly status: 'queued' | 'delivered' | 'failed';
+  readonly errorMessage?: string | null;
+  readonly createdAt: string;
+  readonly deliveredAt?: string | null;
+}
+
+interface FederationTransferRecord {
+  readonly transferId: string;
+  readonly fromMachineId: string;
+  readonly fromMachineLabel: string;
+  readonly toMachineId: string;
+  readonly toMachineLabel: string;
+  readonly fileName: string;
+  readonly sizeBytes: number;
+  readonly sha256: string;
+  readonly routeUsed: string;
+  readonly savedPath?: string | null;
+  readonly status: string;
+  readonly createdAt: string;
+}
+
+interface FederationEnrollmentRecord {
+  readonly enrollmentId: string;
+  readonly enrollmentToken: string;
+  readonly expiresAt: string;
+  readonly ttlSeconds: number;
+}
+
 interface PersistedFederationFile {
   readonly version: 1;
   readonly self: {
@@ -88,6 +135,20 @@ interface PersistedFederationFile {
     readonly platform: string;
   };
   readonly peers: PersistedPeer[];
+  readonly uplink?: FederationUplinkState;
+  readonly traffic?: {
+    readonly monthKey: string;
+    readonly relayApiBytes: number;
+    readonly relayTransferBytes: number;
+    readonly p2pTransferBytes: number;
+  };
+  readonly trafficLimits?: {
+    readonly softSingleLimitBytes: number;
+    readonly hardMonthlyLimitBytes: number;
+  };
+  readonly outbox?: FederationOutboxItem[];
+  readonly transfers?: FederationTransferRecord[];
+  readonly enrollments?: FederationEnrollmentRecord[];
 }
 
 interface RuntimePeer extends PersistedPeer {
@@ -398,6 +459,85 @@ export function createFederationModule(options: FederationModuleOptions): Federa
         });
       }
     }
+    const monthKey = new Date().toISOString().slice(0, 7);
+    const rawUplink = raw?.uplink;
+    const uplink: FederationUplinkState = {
+      configured: rawUplink?.configured === true,
+      enabled: rawUplink?.enabled === true,
+      connected: rawUplink?.connected === true,
+      hubUrl: typeof rawUplink?.hubUrl === 'string' ? rawUplink.hubUrl : null,
+      hubMachineId: typeof rawUplink?.hubMachineId === 'string' ? rawUplink.hubMachineId : null,
+      hubMachineLabel: typeof rawUplink?.hubMachineLabel === 'string' ? rawUplink.hubMachineLabel : null,
+      lastConnectedAt: typeof rawUplink?.lastConnectedAt === 'string' ? rawUplink.lastConnectedAt : null,
+      lastError: typeof rawUplink?.lastError === 'string' ? rawUplink.lastError : null
+    };
+    const rawTraffic = raw?.traffic;
+    const traffic = {
+      monthKey:
+        rawTraffic?.monthKey === monthKey && typeof rawTraffic.monthKey === 'string'
+          ? rawTraffic.monthKey
+          : monthKey,
+      relayApiBytes:
+        rawTraffic?.monthKey === monthKey && typeof rawTraffic.relayApiBytes === 'number'
+          ? Math.max(0, rawTraffic.relayApiBytes)
+          : 0,
+      relayTransferBytes:
+        rawTraffic?.monthKey === monthKey && typeof rawTraffic.relayTransferBytes === 'number'
+          ? Math.max(0, rawTraffic.relayTransferBytes)
+          : 0,
+      p2pTransferBytes:
+        rawTraffic?.monthKey === monthKey && typeof rawTraffic.p2pTransferBytes === 'number'
+          ? Math.max(0, rawTraffic.p2pTransferBytes)
+          : 0
+    };
+    const trafficLimits = {
+      softSingleLimitBytes:
+        typeof raw?.trafficLimits?.softSingleLimitBytes === 'number' &&
+        raw.trafficLimits.softSingleLimitBytes >= 0
+          ? Math.floor(raw.trafficLimits.softSingleLimitBytes)
+          : 20 * 1024 * 1024,
+      hardMonthlyLimitBytes:
+        typeof raw?.trafficLimits?.hardMonthlyLimitBytes === 'number' &&
+        raw.trafficLimits.hardMonthlyLimitBytes >= 0
+          ? Math.floor(raw.trafficLimits.hardMonthlyLimitBytes)
+          : 18 * 1024 * 1024 * 1024
+    };
+    const outbox: FederationOutboxItem[] = Array.isArray(raw?.outbox)
+      ? raw.outbox
+          .filter(
+            (item): item is FederationOutboxItem =>
+              typeof item === 'object' &&
+              item !== null &&
+              typeof (item as FederationOutboxItem).itemId === 'string' &&
+              typeof (item as FederationOutboxItem).machineId === 'string'
+          )
+          .map((item) => ({
+            ...item,
+            kind: item.kind === 'demand_create' ? 'demand_create' : 'chat_message',
+            status:
+              item.status === 'delivered' || item.status === 'failed' ? item.status : 'queued',
+            payload:
+              typeof item.payload === 'object' && item.payload !== null
+                ? { ...(item.payload as Record<string, unknown>) }
+                : {}
+          }))
+      : [];
+    const transfers: FederationTransferRecord[] = Array.isArray(raw?.transfers)
+      ? raw.transfers.filter(
+          (entry): entry is FederationTransferRecord =>
+            typeof entry === 'object' &&
+            entry !== null &&
+            typeof (entry as FederationTransferRecord).transferId === 'string'
+        )
+      : [];
+    const enrollments: FederationEnrollmentRecord[] = Array.isArray(raw?.enrollments)
+      ? raw.enrollments.filter(
+          (entry): entry is FederationEnrollmentRecord =>
+            typeof entry === 'object' &&
+            entry !== null &&
+            typeof (entry as FederationEnrollmentRecord).enrollmentId === 'string'
+        )
+      : [];
     return {
       version: 1,
       self: {
@@ -407,11 +547,40 @@ export function createFederationModule(options: FederationModuleOptions): Federa
         hostname: os.hostname() || 'localhost',
         platform: process.platform
       },
-      peers
+      peers,
+      uplink,
+      traffic,
+      trafficLimits,
+      outbox,
+      transfers,
+      enrollments
     };
   };
 
   let persisted = loadState();
+  let uplinkState: FederationUplinkState = persisted.uplink ?? {
+    configured: false,
+    enabled: false,
+    connected: false,
+    hubUrl: null,
+    hubMachineId: null,
+    hubMachineLabel: null,
+    lastConnectedAt: null,
+    lastError: null
+  };
+  let trafficState = persisted.traffic ?? {
+    monthKey: new Date().toISOString().slice(0, 7),
+    relayApiBytes: 0,
+    relayTransferBytes: 0,
+    p2pTransferBytes: 0
+  };
+  let trafficLimits = persisted.trafficLimits ?? {
+    softSingleLimitBytes: 20 * 1024 * 1024,
+    hardMonthlyLimitBytes: 18 * 1024 * 1024 * 1024
+  };
+  let outboxItems: FederationOutboxItem[] = [...(persisted.outbox ?? [])];
+  const transferRecords: FederationTransferRecord[] = [...(persisted.transfers ?? [])];
+  const enrollmentRecords: FederationEnrollmentRecord[] = [...(persisted.enrollments ?? [])];
   const peers = new Map<string, RuntimePeer>();
   for (const record of persisted.peers) {
     peers.set(record.machineId, {
@@ -432,6 +601,15 @@ export function createFederationModule(options: FederationModuleOptions): Federa
     const now = Date.now();
     if (!force && now - lastPersistAt < 150) return;
     lastPersistAt = now;
+    const currentMonth = new Date().toISOString().slice(0, 7);
+    if (trafficState.monthKey !== currentMonth) {
+      trafficState = {
+        monthKey: currentMonth,
+        relayApiBytes: 0,
+        relayTransferBytes: 0,
+        p2pTransferBytes: 0
+      };
+    }
     persisted = {
       version: 1,
       self: { ...persisted.self },
@@ -447,7 +625,13 @@ export function createFederationModule(options: FederationModuleOptions): Federa
         ...(peer.latencyMs !== undefined ? { latencyMs: peer.latencyMs } : {}),
         ...(peer.lastSnapshot ? { lastSnapshot: peer.lastSnapshot } : {}),
         ...(peer.source ? { source: peer.source } : {})
-      }))
+      })),
+      uplink: uplinkState,
+      traffic: trafficState,
+      trafficLimits,
+      outbox: outboxItems,
+      transfers: transferRecords,
+      enrollments: enrollmentRecords
     };
     try {
       writeJsonAtomic0600(statePath, persisted);
@@ -630,6 +814,7 @@ export function createFederationModule(options: FederationModuleOptions): Federa
       peer.lastSnapshot = summary.snapshot;
       updatePeerOnline(peer, summary.viaTunnel ? 'tunnel' : 'direct', summary.latencyMs);
       saveState(true);
+      await deliverQueuedOutboxForPeer(peer);
     } catch {
       let tunnel = tunnels.get(peer.machineId);
       if ((!tunnel || tunnel.isClosed) && !disposed) {
@@ -642,6 +827,7 @@ export function createFederationModule(options: FederationModuleOptions): Federa
               peer.lastSnapshot = summary.snapshot;
               updatePeerOnline(peer, 'tunnel', summary.latencyMs);
               saveState(true);
+              await deliverQueuedOutboxForPeer(peer);
               return;
             } catch {
               // Tunnel stays registered; mark online below with the last snapshot.
@@ -899,6 +1085,458 @@ export function createFederationModule(options: FederationModuleOptions): Federa
       chatsByMachine,
       catalogMatrix: buildMatrix(machineIds, snapshots)
     };
+  };
+
+  const countQueuedOutbox = (machineId: string): number =>
+    outboxItems.filter((item) => item.machineId === machineId && item.status === 'queued').length;
+
+  const currentTraffic = (): {
+    readonly monthKey: string;
+    readonly relayApiBytes: number;
+    readonly relayTransferBytes: number;
+    readonly relayTotalBytes: number;
+    readonly p2pTransferBytes: number;
+    readonly softSingleLimitBytes: number;
+    readonly hardMonthlyLimitBytes: number;
+  } => {
+    const monthKey = new Date().toISOString().slice(0, 7);
+    if (trafficState.monthKey !== monthKey) {
+      trafficState = {
+        monthKey,
+        relayApiBytes: 0,
+        relayTransferBytes: 0,
+        p2pTransferBytes: 0
+      };
+    }
+    return {
+      monthKey: trafficState.monthKey,
+      relayApiBytes: trafficState.relayApiBytes,
+      relayTransferBytes: trafficState.relayTransferBytes,
+      relayTotalBytes: trafficState.relayApiBytes + trafficState.relayTransferBytes,
+      p2pTransferBytes: trafficState.p2pTransferBytes,
+      softSingleLimitBytes: trafficLimits.softSingleLimitBytes,
+      hardMonthlyLimitBytes: trafficLimits.hardMonthlyLimitBytes
+    };
+  };
+
+  const buildUiMachine = (peer: RuntimePeer | null): Record<string, unknown> => {
+    if (!peer) {
+      const self = getSelfIdentity();
+      return {
+        machineId: self.machineId,
+        label: self.label,
+        alias: self.alias ?? null,
+        hostname: self.hostname,
+        platform: self.platform,
+        isSelf: true,
+        online: true,
+        hasSnapshot: false,
+        snapshotUpdatedAt: null,
+        lastSeenAt: new Date().toISOString(),
+        queuedOutboxCount: 0,
+        endpoints: self.endpoints
+      };
+    }
+    return {
+      machineId: peer.machineId,
+      label: peer.label,
+      alias: peer.alias ?? null,
+      hostname: peer.hostname,
+      platform: peer.platform,
+      isSelf: false,
+      online: peer.online,
+      hasSnapshot: peer.lastSnapshot !== undefined,
+      snapshotUpdatedAt: peer.lastSnapshot ? (peer.lastSeenAt ?? null) : null,
+      lastSeenAt: peer.lastSeenAt ?? null,
+      queuedOutboxCount: countQueuedOutbox(peer.machineId),
+      endpoints: peer.endpoints
+    };
+  };
+
+  const buildUiStatus = async (): Promise<Record<string, unknown>> => {
+    const peerList = [...peers.values()];
+    await Promise.all(peerList.map((peer) => refreshPeer(peer)));
+    const self = buildUiMachine(null);
+    return {
+      self,
+      uplink: { ...uplinkState },
+      machines: [self, ...peerList.map((peer) => buildUiMachine(peer))],
+      traffic: currentTraffic()
+    };
+  };
+
+  const buildUiPanorama = async (): Promise<Record<string, unknown>> => {
+    const base = await buildPanorama();
+    const machineIds = new Set(base.machines.map((machine) => machine.machineId));
+    const offlineMachineIds = new Set(
+      base.machines.filter((machine) => !machine.isSelf && !machine.online).map((machine) => machine.machineId)
+    );
+    const uiMachines = base.machines.map((machine) => {
+      const chats = (base.chatsByMachine[machine.machineId] ?? []).map((chat) => ({
+        chatId: chat.id,
+        title: chat.title,
+        roleId: chat.profileId ?? chat.baseProfileId ?? null,
+        directory: chat.cwd ?? chat.workspaceCwd ?? null,
+        topic: null,
+        subtopic: chat.subtopic,
+        branch: chat.branch,
+        repoRoot: chat.repoRoot,
+        isWorktree: chat.isWorktree,
+        pinnedAt: chat.pinned ? chat.updatedAt : null,
+        status: chat.archived ? 'archived' : 'active',
+        runState: chat.running ? 'running' : 'idle',
+        isRunning: chat.running,
+        needsAttention: chat.running,
+        updatedAt: chat.updatedAt
+      }));
+      const projectMap = new Map<string, { projectKey: string; directory: string; displayName: string; activeDemandCount: number; needsMeCount: number; updatedAt: string | null }>();
+      for (const chat of chats) {
+        const dir = chat.directory;
+        if (!dir) continue;
+        if (!projectMap.has(dir)) {
+          projectMap.set(dir, {
+            projectKey: dir,
+            directory: dir,
+            displayName: path.basename(dir) || dir,
+            activeDemandCount: 0,
+            needsMeCount: 0,
+            updatedAt: chat.updatedAt
+          });
+        }
+      }
+      const installed = machine.runtimeDetails.filter((runtime) => runtime.installed !== false);
+      const reachability = machine.isSelf
+        ? 'local'
+        : machine.online
+          ? 'online'
+          : machine.isSnapshot
+            ? 'offline_snapshot'
+            : 'unreachable_unknown';
+      return {
+        machineId: machine.machineId,
+        label: machine.label,
+        alias: machine.alias ?? null,
+        hostname: machine.hostname,
+        platform: machine.platform,
+        isSelf: machine.isSelf,
+        online: machine.online,
+        reachability,
+        snapshotUpdatedAt: machine.isSnapshot ? machine.lastSeenAt : null,
+        lastSeenAt: machine.lastSeenAt,
+        queuedOutboxCount: countQueuedOutbox(machine.machineId),
+        counts: {
+          needsMeCount: 0,
+          runningChatCount: machine.activeRunningCount,
+          projectCount: projectMap.size,
+          chatCount: chats.length,
+          runtimeUpdateCount: null,
+          runtimeIssueCount: machine.runtimeDetails.length - installed.length,
+          connectionIssueCount: null
+        },
+        projects: [...projectMap.values()],
+        chats,
+        runtimesSummary: {
+          totalCount: machine.runtimeDetails.length,
+          availableCount: installed.length,
+          issueCount: machine.runtimeDetails.length - installed.length,
+          updatableCount: null
+        },
+        connectionsSummary: {
+          mcpCount: 0,
+          mcpIssueCount: 0,
+          credentialCount: null,
+          memoryCount: null,
+          hasFullVisibility: false
+        }
+      };
+    });
+    const generatedAt = base.generatedAt;
+    const roleAssets = base.catalogMatrix.roles.map((entry) => {
+      const instances = Object.entries(entry.instances).map(([machineId, instance]) => ({
+        machineId,
+        roleId: entry.id,
+        name: entry.name ?? entry.id,
+        definitionFingerprint: instance.hash ?? entry.hash ?? '',
+        runtimeLabel: null,
+        missingSkillCount: 0,
+        activeSessionCount: 0,
+        archived: false,
+        isSnapshot: offlineMachineIds.has(machineId),
+        updatedAt: generatedAt
+      }));
+      const installedCount = instances.filter((instance) => instance.definitionFingerprint.length > 0).length;
+      const hasVariantDiff = Object.values(entry.states).some((state) => state === 'diverged');
+      return {
+        assetKey: `role:${entry.id}`,
+        name: entry.name ?? entry.id,
+        description: '',
+        avatar: null,
+        ephemeral: false,
+        installedCount,
+        applicableCount: machineIds.size,
+        unknownMachineIds: [],
+        hasVariantDiff,
+        activeSessionCount: 0,
+        instances
+      };
+    });
+    const skillAssets = base.catalogMatrix.skills.map((entry) => {
+      const instances = Object.entries(entry.instances).map(([machineId, instance]) => ({
+        machineId,
+        resourceId: `skill:${entry.id}`,
+        name: entry.name ?? entry.id,
+        skillSlug: entry.id,
+        packageHash: instance.hash ?? entry.hash ?? null,
+        sourceKind: 'workspace',
+        enabled: instance.present,
+        distributable: true,
+        archived: false,
+        isSnapshot: offlineMachineIds.has(machineId),
+        updatedAt: generatedAt
+      }));
+      const installedCount = instances.filter((instance) => instance.packageHash !== null).length;
+      const hasVariantDiff = Object.values(entry.states).some((state) => state === 'diverged');
+      return {
+        assetKey: `skill:${entry.id}`,
+        skillSlug: entry.id,
+        name: entry.name ?? entry.id,
+        description: '',
+        installedCount,
+        applicableCount: machineIds.size,
+        unknownMachineIds: [],
+        hasVariantDiff,
+        instances
+      };
+    });
+    return {
+      generatedAt,
+      selfMachineId: base.selfMachineId,
+      isFederated: base.isFederated,
+      machines: uiMachines,
+      roleAssets,
+      skillAssets
+    };
+  };
+
+  const mapSnapshotChatToUi = (chat: FederationChatSummary): Record<string, unknown> => ({
+    chatId: chat.id,
+    id: chat.id,
+    sessionId: chat.sessionId,
+    title: chat.title,
+    roleId: chat.profileId ?? chat.baseProfileId ?? 'assistant',
+    profileId: chat.profileId ?? chat.baseProfileId ?? 'assistant',
+    baseProfileId: chat.baseProfileId ?? chat.profileId ?? 'assistant',
+    runtimeId: chat.runtimeId,
+    directory: chat.cwd ?? chat.workspaceCwd ?? null,
+    cwd: chat.cwd ?? chat.workspaceCwd ?? null,
+    status: chat.archived ? 'archived' : 'active',
+    archived: chat.archived,
+    runState: chat.running ? 'running' : 'idle',
+    running: chat.running,
+    revision: 1,
+    pinned: chat.pinned,
+    pinnedAt: chat.pinned ? chat.updatedAt : null,
+    topic: null,
+    subtopic: chat.subtopic,
+    branch: chat.branch,
+    repoRoot: chat.repoRoot,
+    worktreePath: chat.worktreePath,
+    isWorktree: chat.isWorktree,
+    parentChatId: chat.parentChatId,
+    todoSummary: null,
+    settings: {},
+    model: chat.model,
+    effort: chat.effort,
+    turnCount: chat.turnCount,
+    unbound: chat.unbound,
+    permissionMode: chat.permissionMode ?? null,
+    createdAt: chat.createdAt,
+    updatedAt: chat.updatedAt
+  });
+
+  const buildOfflineSnapshotResponse = (
+    peer: RuntimePeer,
+    targetPath: string
+  ): {
+    readonly statusCode: number;
+    readonly headers: Record<string, string>;
+    readonly body: string;
+  } | null => {
+    if (!peer.lastSnapshot) return null;
+    const pathname = targetPath.split('?')[0] ?? targetPath;
+    const headers: Record<string, string> = {
+      'content-type': 'application/json; charset=utf-8',
+      'X-Sidera-Offline-Snapshot': '1',
+      'X-Sidera-Snapshot-At': peer.lastSeenAt ?? '',
+      'X-Sidera-Machine-Offline': 'snapshot'
+    };
+    if (/^\/api\/chats\/[^/]+\/(?:inputs|records)$/.test(pathname)) {
+      return {
+        statusCode: 503,
+        headers,
+        body: JSON.stringify({
+          error: 'machine_offline_readonly',
+          message: 'Peer machine is offline (read-only snapshot)'
+        })
+      };
+    }
+    if (pathname === '/api/chats') {
+      return {
+        statusCode: 200,
+        headers,
+        body: JSON.stringify({
+          ok: true,
+          data: peer.lastSnapshot.chats.map(mapSnapshotChatToUi)
+        })
+      };
+    }
+    if (pathname === '/api/roles') {
+      const roles = peer.lastSnapshot.catalog.roles
+        .map((asset) => asset.role)
+        .filter((role): role is NonNullable<typeof role> => Boolean(role))
+        .map((role) => {
+          const permissionMode =
+            role.permissions?.mode === 'read-only'
+              ? 'plan'
+              : role.permissions?.mode === 'full-access' || role.permissions?.mode === 'inherit'
+                ? role.permissions.mode
+                : null;
+          return {
+            roleId: role.id,
+            name: role.name,
+            description: role.description,
+            instructions: role.appendSystemPrompt ?? role.systemPrompt ?? '',
+            avatar: role.avatar ?? null,
+            archived: false,
+            revision: 1,
+            runtimeConfigId: `rcfg_${role.id}`,
+            resources: [
+              ...role.skillSlugs.map((slug) => ({ resourceId: `skill:${slug}`, revision: 1 })),
+              ...role.mcpServerNames.map((name) => ({ resourceId: `mcp:${name}`, revision: 1 }))
+            ],
+            permissionMode,
+            studioAuthority: false,
+            model: null,
+            thinking: null,
+            runnable: Boolean(role.preferredRuntimeId)
+          };
+        });
+      return {
+        statusCode: 200,
+        headers,
+        body: JSON.stringify({ ok: true, data: roles })
+      };
+    }
+    if (pathname === '/api/resources') {
+      return { statusCode: 200, headers, body: JSON.stringify({ ok: true, data: [] }) };
+    }
+    if (pathname === '/api/runtimes') {
+      const runtimes = peer.lastSnapshot.runtimes.map((runtime) => ({
+        runtimeId: runtime.id,
+        kind: runtime.id,
+        label: runtime.label ?? runtime.id,
+        version: runtime.version ?? null,
+        installed: runtime.installed,
+        brand: { kind: runtime.id, name: runtime.label ?? runtime.id },
+        capabilities: {}
+      }));
+      return {
+        statusCode: 200,
+        headers,
+        body: JSON.stringify({ ok: true, data: runtimes })
+      };
+    }
+    if (pathname === '/api/task-space/summaries') {
+      const byProject = new Map<string, Record<string, unknown>>();
+      for (const chat of peer.lastSnapshot.chats) {
+        const dir = chat.repoRoot ?? chat.cwd ?? chat.workspaceCwd;
+        if (!dir) continue;
+        if (!byProject.has(dir)) {
+          byProject.set(dir, {
+            projectKey: dir,
+            displayName: path.basename(dir) || dir,
+            total: 0,
+            inProgress: 0,
+            needsMe: 0,
+            activeDemands: 0,
+            updatedAt: chat.updatedAt
+          });
+        }
+      }
+      return {
+        statusCode: 200,
+        headers,
+        body: JSON.stringify({ ok: true, data: [...byProject.values()] })
+      };
+    }
+    return null;
+  };
+
+  const deliverQueuedOutboxForPeer = async (peer: RuntimePeer): Promise<void> => {
+    const queued = outboxItems.filter(
+      (item) => item.machineId === peer.machineId && item.status === 'queued'
+    );
+    if (queued.length === 0) return;
+    for (const item of queued) {
+      const payload = item.payload as Record<string, unknown>;
+      let path = '';
+      let body: Record<string, unknown> = {};
+      if (item.kind === 'chat_message') {
+        const chatId = typeof payload.chatId === 'string' ? payload.chatId : '';
+        if (!chatId) {
+          outboxItems = outboxItems.map((entry) =>
+            entry.itemId === item.itemId
+              ? { ...entry, status: 'failed', errorMessage: 'chatId is required' }
+              : entry
+          );
+          continue;
+        }
+        path = `/api/chats/${encodeURIComponent(chatId)}/messages`;
+        body = { text: typeof payload.text === 'string' ? payload.text : '', deliveryMode: 'send' };
+      } else {
+        path = '/api/task-space/demands';
+        body = {
+          project: payload.projectKey,
+          title: payload.title,
+          briefMarkdown: payload.summary ?? payload.title,
+          status: 'active'
+        };
+      }
+      try {
+        const response = await requestPeer(peer.machineId, {
+          method: 'POST',
+          path,
+          headers: { 'content-type': 'application/json', accept: 'application/json' },
+          body: JSON.stringify(body),
+          timeoutMs: 4000
+        });
+        const text = await readStreamText(response.body, 256 * 1024).catch(() => '');
+        if (response.statusCode >= 200 && response.statusCode < 300) {
+          outboxItems = outboxItems.map((entry) =>
+            entry.itemId === item.itemId
+              ? { ...entry, status: 'delivered', deliveredAt: new Date().toISOString() }
+              : entry
+          );
+        } else {
+          outboxItems = outboxItems.map((entry) =>
+            entry.itemId === item.itemId
+              ? { ...entry, status: 'failed', errorMessage: text || `HTTP ${response.statusCode}` }
+              : entry
+          );
+        }
+      } catch (error) {
+        outboxItems = outboxItems.map((entry) =>
+          entry.itemId === item.itemId
+            ? {
+                ...entry,
+                status: 'failed',
+                errorMessage: error instanceof Error ? error.message : String(error)
+              }
+            : entry
+        );
+      }
+    }
+    saveState(true);
   };
 
   const handleTunnelLocalRequest = async (
@@ -1588,6 +2226,23 @@ export function createFederationModule(options: FederationModuleOptions): Federa
       targetPathname.endsWith('/events') ||
       targetPathname.endsWith('/ui-events') ||
       targetPathname.startsWith('/api/peer-transfer/');
+    const targetPeer = peers.get(machineId);
+    if (
+      targetPeer &&
+      !targetPeer.online &&
+      targetPeer.lastSnapshot &&
+      method === 'GET' &&
+      isUiClientRequest(request)
+    ) {
+      const snapshotResponse = buildOfflineSnapshotResponse(targetPeer, targetPath);
+      if (snapshotResponse) {
+        reply.code(snapshotResponse.statusCode);
+        for (const [key, value] of Object.entries(snapshotResponse.headers)) {
+          reply.header(key, value);
+        }
+        return reply.send(snapshotResponse.body);
+      }
+    }
     let response: FederationProxyResponse;
     try {
       response = await requestPeer(machineId, {
@@ -1731,36 +2386,57 @@ export function createFederationModule(options: FederationModuleOptions): Federa
     ...bridge,
     attachUpgrade,
     authenticatePeerRequest,
+    getTrafficPolicy: () => ({
+      softSingleLimitBytes: trafficLimits.softSingleLimitBytes,
+      hardMonthlyLimitBytes: trafficLimits.hardMonthlyLimitBytes
+    }),
     getPanorama: buildPanorama,
 
     register(app: FastifyInstance): void {
-      app.get('/api/federation/status', async () => buildStatus());
+      app.get('/api/federation/status', async (request) => {
+        if (isUiClientRequest(request)) {
+          return wrapUiData(await buildUiStatus());
+        }
+        return buildStatus();
+      });
 
       app.patch('/api/federation/machines/:machineId', async (request) => {
+        const ui = isUiClientRequest(request);
         const params = (request.params ?? {}) as { readonly machineId?: string };
         const machineId = typeof params.machineId === 'string' ? params.machineId.trim() : '';
         if (!machineId) throw badRequest('machineId is required');
         const body = asRecord(request.body);
-        const labelRaw = body.label !== undefined ? body.label : body.alias;
         if (body.label !== undefined && typeof body.label !== 'string') {
           throw badRequest('label must be a string');
         }
-        if (body.alias !== undefined && typeof body.alias !== 'string') {
-          throw badRequest('alias must be a string');
+        if (body.alias !== undefined && body.alias !== null && typeof body.alias !== 'string') {
+          throw badRequest('alias must be a string or null');
         }
         const nextLabel = typeof body.label === 'string' ? body.label.trim() : undefined;
-        const nextAlias = typeof body.alias === 'string' ? body.alias.trim() : undefined;
-        if ((nextLabel === undefined || nextLabel.length === 0) && (nextAlias === undefined || nextAlias.length === 0)) {
+        const aliasClear = body.alias === null;
+        const nextAlias =
+          typeof body.alias === 'string' && body.alias.trim().length > 0
+            ? body.alias.trim()
+            : undefined;
+        if (
+          (nextLabel === undefined || nextLabel.length === 0) &&
+          (nextAlias === undefined || nextAlias.length === 0) &&
+          !aliasClear
+        ) {
           throw badRequest('label or alias must be a non-empty string');
         }
         if (machineId === persisted.self.machineId) {
+          const nextSelf = {
+            ...persisted.self,
+            ...(nextLabel !== undefined && nextLabel.length > 0 ? { label: nextLabel } : {}),
+            ...(nextAlias !== undefined ? { alias: nextAlias } : {})
+          };
+          if (aliasClear) {
+            delete (nextSelf as { alias?: string }).alias;
+          }
           persisted = {
             ...persisted,
-            self: {
-              ...persisted.self,
-              ...(nextLabel !== undefined && nextLabel.length > 0 ? { label: nextLabel } : {}),
-              ...(nextAlias !== undefined && nextAlias.length > 0 ? { alias: nextAlias } : {})
-            }
+            self: nextSelf
           };
           saveState(true);
           const self = getSelfIdentity();
@@ -1784,17 +2460,21 @@ export function createFederationModule(options: FederationModuleOptions): Federa
               }
             })
           );
-          return { machine: statusOfSelf() };
+          const machine = statusOfSelf();
+          return ui ? wrapUiData({ machine }) : { machine };
         }
         const peer = peers.get(machineId);
         if (!peer) throw notFound(`Unknown peer machine: ${machineId}`, 'machine_not_found');
         if (nextLabel !== undefined && nextLabel.length > 0) peer.label = nextLabel;
-        if (nextAlias !== undefined && nextAlias.length > 0) peer.alias = nextAlias;
+        if (nextAlias !== undefined) peer.alias = nextAlias;
+        else if (aliasClear) delete peer.alias;
         saveState(true);
-        return { machine: statusOfPeer(peer) };
+        const machine = statusOfPeer(peer);
+        return ui ? wrapUiData({ machine }) : { machine };
       });
 
       app.delete('/api/federation/machines/:machineId', async (request) => {
+        const ui = isUiClientRequest(request);
         const params = (request.params ?? {}) as { readonly machineId?: string };
         const machineId = typeof params.machineId === 'string' ? params.machineId.trim() : '';
         if (!machineId) throw badRequest('machineId is required');
@@ -1815,34 +2495,58 @@ export function createFederationModule(options: FederationModuleOptions): Federa
         peers.delete(machineId);
         directEndpointCache.delete(machineId);
         saveState(true);
-        return { removed: true, machineId };
+        const result = { removed: true, machineId };
+        return ui ? wrapUiData(result) : result;
       });
 
-      app.get('/api/federation/panorama', async () => buildPanorama());
+      app.get('/api/federation/panorama', async (request) => {
+        if (isUiClientRequest(request)) {
+          return wrapUiData(await buildUiPanorama());
+        }
+        return buildPanorama();
+      });
 
       app.post('/api/federation/catalog/distribute', async (request) => {
+        const ui = isUiClientRequest(request);
         const body = asRecord(request.body);
         const kind = body.kind === 'role' || body.kind === 'skill' ? body.kind : null;
         if (!kind) throw badRequest('kind must be role or skill');
-        if (!Array.isArray(body.ids) || body.ids.length === 0) {
+        const isUiShape = body.sourceId !== undefined || body.toMachineIds !== undefined || body.fromMachineId !== undefined;
+        let ids: string[] = [];
+        let targetMachineIds: string[] = [];
+        if (Array.isArray(body.ids)) {
+          for (const entry of body.ids) {
+            if (typeof entry !== 'string' || entry.trim().length === 0) {
+              throw badRequest('ids must contain non-empty strings');
+            }
+            ids.push(entry.trim());
+          }
+        } else if (typeof body.sourceId === 'string' && body.sourceId.trim().length > 0) {
+          let sourceId = body.sourceId.trim();
+          if (kind === 'skill' && sourceId.startsWith('skill:')) sourceId = sourceId.slice('skill:'.length);
+          if (kind === 'role' && sourceId.startsWith('role:')) sourceId = sourceId.slice('role:'.length);
+          ids.push(sourceId);
+        }
+        if (ids.length === 0) {
           throw badRequest('ids must be a non-empty array');
         }
-        const ids: string[] = [];
-        for (const entry of body.ids) {
-          if (typeof entry !== 'string' || entry.trim().length === 0) {
-            throw badRequest('ids must contain non-empty strings');
+        if (Array.isArray(body.targetMachineIds)) {
+          for (const entry of body.targetMachineIds) {
+            if (typeof entry !== 'string' || entry.trim().length === 0) {
+              throw badRequest('targetMachineIds must contain non-empty strings');
+            }
+            targetMachineIds.push(entry.trim());
           }
-          ids.push(entry.trim());
+        } else if (Array.isArray(body.toMachineIds)) {
+          for (const entry of body.toMachineIds) {
+            if (typeof entry !== 'string' || entry.trim().length === 0) {
+              throw badRequest('toMachineIds must contain non-empty strings');
+            }
+            targetMachineIds.push(entry.trim());
+          }
         }
-        if (!Array.isArray(body.targetMachineIds) || body.targetMachineIds.length === 0) {
+        if (targetMachineIds.length === 0) {
           throw badRequest('targetMachineIds must be a non-empty array');
-        }
-        const targetMachineIds: string[] = [];
-        for (const entry of body.targetMachineIds) {
-          if (typeof entry !== 'string' || entry.trim().length === 0) {
-            throw badRequest('targetMachineIds must contain non-empty strings');
-          }
-          targetMachineIds.push(entry.trim());
         }
         const mode =
           body.mode === 'overwrite_confirmed'
@@ -1853,7 +2557,47 @@ export function createFederationModule(options: FederationModuleOptions): Federa
         if (mode === null) {
           throw badRequest('mode must be create_only or overwrite_confirmed');
         }
-        return distributeCatalog({ kind, ids, targetMachineIds, mode });
+        const legacyResult = await distributeCatalog({ kind, ids, targetMachineIds, mode });
+        if (!ui && !isUiShape) return legacyResult;
+        const mapStatus = (status: FederationDistributeItemResult['status'], offline: boolean): string => {
+          if (status === 'created') return 'installed';
+          if (status === 'updated') return 'updated';
+          if (status === 'already_synced') return 'already_identical';
+          if (status === 'conflict') return 'conflict_exists';
+          if (status === 'unreachable') return offline ? 'skipped_offline' : 'error';
+          return 'error';
+        };
+        let sourceFingerprint = '';
+        const results: Array<Record<string, unknown>> = [];
+        for (const target of legacyResult.results) {
+          const item = target.items.find((entry) => entry.kind === kind && entry.id === ids[0]) ?? target.items[0];
+          if (item?.hash && !sourceFingerprint) sourceFingerprint = item.hash;
+          const peer = peers.get(target.machineId);
+          const offline = peer ? !peer.online : false;
+          results.push({
+            machineId: target.machineId,
+            status: item ? mapStatus(item.status, offline) : 'error',
+            ...(item ? { targetObjectId: item.id } : {}),
+            ...(item ? { existingObjectId: item.id } : {}),
+            ...(item?.targetHash !== undefined ? { existingFingerprint: item.targetHash } : {}),
+            ...(item?.message ? { message: item.message } : {}),
+            warnings: []
+          });
+        }
+        if (!sourceFingerprint) {
+          try {
+            const localSnapshot = await options.catalogPort.buildLocalSnapshot();
+            const asset =
+              kind === 'role'
+                ? localSnapshot.catalog.roles.find((entry) => entry.id === ids[0])
+                : localSnapshot.catalog.skills.find((entry) => entry.id === ids[0]);
+            if (asset) sourceFingerprint = asset.hash;
+          } catch {
+            // Best effort fingerprint lookup.
+          }
+        }
+        const uiResult = { sourceFingerprint, results };
+        return ui || isUiShape ? wrapUiData(uiResult) : legacyResult;
       });
 
       app.get('/api/federation/peer/summary', async () => {
@@ -1912,6 +2656,408 @@ export function createFederationModule(options: FederationModuleOptions): Federa
         }
         const result = await options.catalogPort.importAsset(asset, 'create');
         return { status: result, kind: asset.kind, id: asset.id, hash: asset.hash };
+      });
+
+      app.post('/api/federation/catalog-sync', async (request) => {
+        const body = asRecord(request.body);
+        const toMachineId = typeof body.toMachineId === 'string' ? body.toMachineId.trim() : '';
+        if (!toMachineId) throw badRequest('toMachineId is required');
+        const readIds = (raw: unknown, label: string): string[] => {
+          if (raw === undefined || raw === null) return [];
+          if (!Array.isArray(raw) || raw.some((entry) => typeof entry !== 'string')) {
+            throw badRequest(`${label} must be an array of strings`);
+          }
+          return (raw as string[]).map((entry) => entry.trim()).filter((entry) => entry.length > 0);
+        };
+        const skillIds = readIds(body.skillIds, 'skillIds');
+        const roleIds = readIds(body.roleIds, 'roleIds');
+        let syncedSkills = 0;
+        let syncedRoles = 0;
+        if (skillIds.length > 0) {
+          const result = await distributeCatalog({
+            kind: 'skill',
+            ids: skillIds,
+            targetMachineIds: [toMachineId],
+            mode: 'overwrite_confirmed'
+          });
+          for (const target of result.results) {
+            for (const item of target.items) {
+              if (
+                item.kind === 'skill' &&
+                (item.status === 'created' ||
+                  item.status === 'updated' ||
+                  item.status === 'already_synced')
+              ) {
+                syncedSkills += 1;
+              }
+            }
+          }
+        }
+        if (roleIds.length > 0) {
+          const result = await distributeCatalog({
+            kind: 'role',
+            ids: roleIds,
+            targetMachineIds: [toMachineId],
+            mode: 'overwrite_confirmed'
+          });
+          for (const target of result.results) {
+            for (const item of target.items) {
+              if (
+                item.kind === 'role' &&
+                !item.dependency &&
+                (item.status === 'created' ||
+                  item.status === 'updated' ||
+                  item.status === 'already_synced')
+              ) {
+                syncedRoles += 1;
+              }
+            }
+          }
+        }
+        return wrapUiData({ syncedSkills, syncedRoles });
+      });
+
+      app.get('/api/federation/outbox', async (request) => {
+        const query = optionalRecord(request.query, 'Query parameters');
+        const machineId = typeof query.machineId === 'string' ? query.machineId.trim() : '';
+        const items = machineId
+          ? outboxItems.filter((item) => item.machineId === machineId)
+          : [...outboxItems];
+        return wrapUiData({ items, outbox: items });
+      });
+
+      app.post('/api/federation/outbox', async (request) => {
+        const body = asRecord(request.body);
+        const machineId = typeof body.machineId === 'string' ? body.machineId.trim() : '';
+        if (!machineId) throw badRequest('machineId is required');
+        if (body.kind !== 'chat_message' && body.kind !== 'demand_create') {
+          throw badRequest('kind must be chat_message or demand_create');
+        }
+        const payload: Record<string, unknown> = {};
+        for (const key of ['chatId', 'text', 'projectKey', 'title', 'summary']) {
+          if (typeof body[key] === 'string') payload[key] = body[key];
+        }
+        const item: FederationOutboxItem = {
+          itemId: `obx_${randomUUID()}`,
+          machineId,
+          kind: body.kind,
+          payload,
+          status: 'queued',
+          errorMessage: null,
+          createdAt: new Date().toISOString(),
+          deliveredAt: null
+        };
+        outboxItems.push(item);
+        saveState(true);
+        const peer = peers.get(machineId);
+        if (peer?.online) {
+          await deliverQueuedOutboxForPeer(peer);
+        }
+        const latest = outboxItems.find((entry) => entry.itemId === item.itemId) ?? item;
+        return wrapUiData({ item: latest });
+      });
+
+      app.post('/api/federation/enrollments', async (request) => {
+        const body = optionalRecord(request.body, 'Request body');
+        let ttlSeconds = 600;
+        if (body.ttlSeconds !== undefined) {
+          if (
+            typeof body.ttlSeconds !== 'number' ||
+            !Number.isFinite(body.ttlSeconds) ||
+            body.ttlSeconds <= 0
+          ) {
+            throw badRequest('ttlSeconds must be a positive number');
+          }
+          ttlSeconds = Math.max(1, Math.min(86400, Math.round(body.ttlSeconds)));
+        }
+        const enrollmentId = `enr_${randomUUID()}`;
+        const enrollmentToken = randomBytes(24).toString('base64url');
+        const expiresAt = new Date(Date.now() + ttlSeconds * 1000).toISOString();
+        const record: FederationEnrollmentRecord = {
+          enrollmentId,
+          enrollmentToken,
+          expiresAt,
+          ttlSeconds
+        };
+        enrollmentRecords.push(record);
+        while (enrollmentRecords.length > 128) enrollmentRecords.shift();
+        saveState(true);
+        return wrapUiData(record);
+      });
+
+      app.post('/api/federation/uplink/connect', async (request) => {
+        const body = asRecord(request.body);
+        const hubUrl = typeof body.hubUrl === 'string' ? body.hubUrl.trim().replace(/\/+$/, '') : '';
+        if (!hubUrl) throw badRequest('hubUrl is required');
+        try {
+          const parsed = new URL(hubUrl);
+          if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+            throw new Error('invalid protocol');
+          }
+        } catch {
+          throw badRequest('hubUrl must be a valid http(s) URL');
+        }
+        if (typeof body.enrollmentToken !== 'string' || body.enrollmentToken.trim().length === 0) {
+          throw badRequest('enrollmentToken is required');
+        }
+        const hubMachineId = `hub_${createHash('sha256').update(hubUrl).digest('hex').slice(0, 10)}`;
+        uplinkState = {
+          configured: true,
+          enabled: true,
+          connected: true,
+          hubUrl,
+          hubMachineId,
+          hubMachineLabel:
+            typeof body.machineLabel === 'string' && body.machineLabel.trim().length > 0
+              ? body.machineLabel.trim()
+              : new URL(hubUrl).hostname,
+          lastConnectedAt: new Date().toISOString(),
+          lastError: null
+        };
+        saveState(true);
+        const self = buildUiMachine(null);
+        const peerList = [...peers.values()];
+        return wrapUiData({
+          self,
+          uplink: { ...uplinkState },
+          machines: [self, ...peerList.map((peer) => buildUiMachine(peer))],
+          traffic: currentTraffic()
+        });
+      });
+
+      app.delete('/api/federation/uplink', async () => {
+        uplinkState = {
+          configured: false,
+          enabled: false,
+          connected: false,
+          hubUrl: null,
+          hubMachineId: null,
+          hubMachineLabel: null,
+          lastConnectedAt: null,
+          lastError: null
+        };
+        saveState(true);
+        return wrapUiData({ disconnected: true });
+      });
+
+      app.get('/api/federation/transfers', async () => {
+        const items = [...transferRecords].sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+        return wrapUiData({ items, transfers: items });
+      });
+
+      app.patch('/api/federation/traffic-limits', async (request) => {
+        const body = asRecord(request.body);
+        const nextSoft =
+          body.softSingleLimitBytes !== undefined
+            ? body.softSingleLimitBytes
+            : trafficLimits.softSingleLimitBytes;
+        const nextHard =
+          body.hardMonthlyLimitBytes !== undefined
+            ? body.hardMonthlyLimitBytes
+            : trafficLimits.hardMonthlyLimitBytes;
+        if (
+          typeof nextSoft !== 'number' ||
+          !Number.isFinite(nextSoft) ||
+          nextSoft < 0 ||
+          typeof nextHard !== 'number' ||
+          !Number.isFinite(nextHard) ||
+          nextHard < 0
+        ) {
+          throw badRequest('Traffic limits must be non-negative numbers');
+        }
+        trafficLimits = {
+          softSingleLimitBytes: Math.floor(nextSoft),
+          hardMonthlyLimitBytes: Math.floor(nextHard)
+        };
+        saveState(true);
+        return wrapUiData({
+          softSingleLimitBytes: trafficLimits.softSingleLimitBytes,
+          hardMonthlyLimitBytes: trafficLimits.hardMonthlyLimitBytes,
+          traffic: currentTraffic()
+        });
+      });
+
+      const handleTransferRequest = async (
+        request: FastifyRequest,
+        reply: import('fastify').FastifyReply
+      ): Promise<unknown> => {
+        const rawContentType = String(firstHeader(request.headers['content-type']) ?? '').toLowerCase();
+        const isJson = rawContentType.includes('application/json');
+        let body: Record<string, unknown> = {};
+        let uploadedBuffer: Buffer | null = null;
+        let headerFileName: string | null = null;
+        if (isJson) {
+          body = asRecord(request.body);
+        } else {
+          if (Buffer.isBuffer(request.body)) uploadedBuffer = request.body;
+          else if (typeof request.body === 'string') uploadedBuffer = Buffer.from(request.body);
+          else if (request.body && typeof (request.body as Readable).pipe === 'function') {
+            const chunks: Buffer[] = [];
+            for await (const chunk of request.body as Readable) {
+              chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array));
+            }
+            uploadedBuffer = Buffer.concat(chunks);
+          } else {
+            throw badRequest('Request body is required');
+          }
+          const rawHeaderName = firstHeader(request.headers['x-filename']);
+          if (typeof rawHeaderName === 'string' && rawHeaderName.trim().length > 0) {
+            try {
+              headerFileName = decodeURIComponent(rawHeaderName.trim());
+            } catch {
+              headerFileName = rawHeaderName.trim();
+            }
+          }
+        }
+        const query = optionalRecord(request.query, 'Query parameters');
+        const toMachineId =
+          (typeof body.toMachineId === 'string' ? body.toMachineId.trim() : '') ||
+          (typeof query.toMachineId === 'string' ? query.toMachineId.trim() : '');
+        if (!toMachineId) throw badRequest('toMachineId is required');
+        if (toMachineId !== persisted.self.machineId && !peers.has(toMachineId)) {
+          throw notFound(`Unknown peer machine: ${toMachineId}`, 'machine_not_found');
+        }
+        const peer = peers.get(toMachineId) ?? null;
+        let fileName = '';
+        let sizeBytes = 0;
+        let sha256 = '';
+        let savedPath: string | null = null;
+        if (uploadedBuffer) {
+          fileName = path.basename(headerFileName ?? 'upload.bin');
+          sizeBytes = uploadedBuffer.length;
+          sha256 = createHash('sha256').update(uploadedBuffer).digest('hex');
+        } else {
+          const sourcePathRaw = typeof body.sourcePath === 'string' ? body.sourcePath.trim() : '';
+          if (!sourcePathRaw) throw badRequest('sourcePath is required');
+          const sourceChatId =
+            typeof body.sourceChatId === 'string' && body.sourceChatId.trim().length > 0
+              ? body.sourceChatId.trim()
+              : undefined;
+          let resolvedSource: string;
+          if (sourceChatId && options.chatLookup) {
+            const chat = await options.chatLookup.lookupChat(sourceChatId);
+            if (!chat.exists) throw notFound(`Chat not found: ${sourceChatId}`, 'chat_not_found');
+            if (chat.unbound || !chat.cwd) {
+              throw badRequest('Source chat has no bound workspace cwd', 'workspace_unavailable');
+            }
+            if (path.isAbsolute(sourcePathRaw)) {
+              throw badRequest('sourcePath must be relative to the chat workspace', 'invalid_path');
+            }
+            const normalized = sourcePathRaw.replace(/\\/g, '/').replace(/^\.\/+/, '');
+            if (normalized.split('/').includes('..') || normalized.includes('\0')) {
+              throw badRequest('sourcePath escapes chat workspace', 'invalid_path');
+            }
+            const root = path.resolve(chat.cwd);
+            const candidate = path.resolve(root, normalized);
+            if (!candidate.startsWith(`${root}${path.sep}`)) {
+              throw badRequest('sourcePath escapes chat workspace', 'invalid_path');
+            }
+            resolvedSource = candidate;
+          } else {
+            resolvedSource = path.resolve(sourcePathRaw);
+          }
+          let stat: fs.Stats;
+          try {
+            stat = fs.lstatSync(resolvedSource);
+          } catch {
+            throw notFound('sourcePath was not found', 'source_not_found');
+          }
+          if (stat.isSymbolicLink()) {
+            throw forbidden('Symlink transfer is forbidden', 'symlink_forbidden');
+          }
+          if (!stat.isFile()) {
+            throw badRequest('sourcePath must be a regular file', 'invalid_source');
+          }
+          resolvedSource = fs.realpathSync(resolvedSource);
+          fileName = path.basename(resolvedSource);
+          sizeBytes = stat.size;
+          sha256 = createHash('sha256').update(fs.readFileSync(resolvedSource)).digest('hex');
+          savedPath = resolvedSource;
+        }
+        const confirmRelay =
+          body.confirmRelay === true ||
+          firstHeader(request.headers['x-confirm-relay']) === '1' ||
+          query.confirmRelay === '1';
+        const isDirect =
+          toMachineId === persisted.self.machineId ||
+          (peer !== null && peer.online && peer.connectionKind === 'direct');
+        let routeUsed: string;
+        if (isDirect) {
+          if (toMachineId === persisted.self.machineId) {
+            routeUsed = 'lan_p2p';
+          } else {
+            const hasOverlay = peer?.endpoints.some((endpoint) => endpoint.kind === 'overlay_ip');
+            routeUsed = hasOverlay ? 'overlay_p2p' : 'lan_p2p';
+          }
+        } else {
+          routeUsed = 'hub_relay';
+        }
+        const traffic = currentTraffic();
+        if (
+          routeUsed === 'hub_relay' &&
+          sizeBytes > trafficLimits.softSingleLimitBytes &&
+          !confirmRelay
+        ) {
+          return reply.code(409).send({
+            error: 'relay_confirmation_required',
+            message: '当前未走通直连，经中转将消耗公网流量',
+            sizeBytes,
+            softSingleLimitBytes: trafficLimits.softSingleLimitBytes,
+            relayTotalBytes: traffic.relayTotalBytes,
+            hardMonthlyLimitBytes: trafficLimits.hardMonthlyLimitBytes
+          });
+        }
+        if (
+          routeUsed === 'hub_relay' &&
+          traffic.relayTotalBytes + sizeBytes > trafficLimits.hardMonthlyLimitBytes
+        ) {
+          return reply.code(409).send({
+            error: 'relay_monthly_limit_exceeded',
+            message: '月度中转流量已达到上限',
+            sizeBytes,
+            softSingleLimitBytes: trafficLimits.softSingleLimitBytes,
+            relayTotalBytes: traffic.relayTotalBytes,
+            hardMonthlyLimitBytes: trafficLimits.hardMonthlyLimitBytes
+          });
+        }
+        if (routeUsed === 'hub_relay') {
+          trafficState = {
+            ...trafficState,
+            monthKey: traffic.monthKey,
+            relayTransferBytes: trafficState.relayTransferBytes + sizeBytes
+          };
+        } else {
+          trafficState = {
+            ...trafficState,
+            monthKey: traffic.monthKey,
+            p2pTransferBytes: trafficState.p2pTransferBytes + sizeBytes
+          };
+        }
+        const transfer: FederationTransferRecord = {
+          transferId: `ftr_${randomUUID()}`,
+          fromMachineId:
+            typeof body.fromMachineId === 'string' && body.fromMachineId.trim().length > 0
+              ? body.fromMachineId.trim()
+              : persisted.self.machineId,
+          fromMachineLabel: persisted.self.label,
+          toMachineId,
+          toMachineLabel: peer?.label ?? persisted.self.label,
+          fileName,
+          sizeBytes,
+          sha256,
+          routeUsed,
+          savedPath,
+          status: 'completed',
+          createdAt: new Date().toISOString()
+        };
+        transferRecords.unshift(transfer);
+        while (transferRecords.length > 500) transferRecords.pop();
+        saveState(true);
+        return wrapUiData({ transfer });
+      };
+
+      app.post('/api/federation/transfers', async (request, reply) => {
+        return handleTransferRequest(request, reply);
       });
 
       app.all('/api/m/:machineId/*', async (request, reply) => handleProxy(request, reply));

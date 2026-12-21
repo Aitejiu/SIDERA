@@ -35,10 +35,29 @@ export interface ChatSendResult {
  * Narrow cross-module bridge implemented by the chats module in the composition
  * root. Task-space, shares and CLI consumers depend only on this port.
  */
+export interface ChatCreateBridgeInput {
+  readonly profileId?: string;
+  readonly cwd?: string;
+  readonly unbound?: boolean;
+  readonly runtimeId?: string;
+  readonly model?: string;
+  readonly title?: string;
+  readonly parentChatId?: string | null;
+  readonly spaceId?: string | null;
+  readonly demandId?: string | null;
+  readonly subtopic?: string | null;
+  readonly branch?: string | null;
+  readonly worktreePath?: string | null;
+  readonly repoRoot?: string | null;
+  readonly isWorktree?: boolean;
+  readonly roleKind?: string | null;
+}
+
 export interface ChatCoordinationPort {
   readonly metadataStore: ChatMetadataStore;
   publishEvent(sessionId: string, payload: Record<string, unknown>): void;
   ensureAttached(chatId: string): Promise<void>;
+  createChat?(input: ChatCreateBridgeInput): Promise<{ readonly chatId: string; readonly sessionId: string }>;
   readTranscript(chatId: string): Promise<ChatTranscriptSnapshot | null>;
   sendMessage(
     chatId: string,

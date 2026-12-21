@@ -113,6 +113,10 @@ import {
   type WorkspaceDrawerModule
 } from './modules/workspace-drawer/index.js';
 import {
+  createLocalAppLauncher,
+  createLocalAppsProvider
+} from './modules/workspace-drawer/system-adapter.js';
+import {
   createWorkspaceTerminalModule,
   type PtySpawner as WorkspaceTerminalPtySpawner,
   type WorkspaceTerminalModule
@@ -548,6 +552,30 @@ export async function createSideraComposition(
     resourceMetaStore,
     uiEvents
   });
+  const localAppsProvider = options.localAppsProvider ?? createLocalAppsProvider();
+  const localAppLauncher = options.localAppLauncher ?? createLocalAppLauncher();
+  const openLocalAppPort = {
+    async open(input: {
+      readonly appId: string;
+      readonly directory: string;
+      readonly relativePath?: string;
+      readonly line?: number;
+    }): Promise<void> {
+      const app = localAppsProvider.list().find((entry) => entry.id === input.appId);
+      if (!app) {
+        throw new HttpError(404, 'local_app_not_found', `Unknown local application: ${input.appId}`);
+      }
+      if (!app.installed) {
+        throw new HttpError(409, 'local_app_not_installed', `Local application is not installed: ${app.id}`);
+      }
+      await localAppLauncher.launch({
+        app,
+        directory: input.directory,
+        file: input.relativePath ?? null,
+        line: input.line ?? null
+      });
+    }
+  };
   const chatsModule = createChatsModule({
     workspace,
     dataDir,
@@ -555,7 +583,11 @@ export async function createSideraComposition(
     allowedRoots,
     askUserBroker,
     chatMetadataStore,
-    runtimeStatus
+    runtimeStatus,
+    roleMetadataStore,
+    runtimeConfigStore,
+    uiEvents,
+    openLocalAppPort
   });
   const taskSpaceModule = createTaskSpaceModule({
     hub,
@@ -572,7 +604,9 @@ export async function createSideraComposition(
       ? { wakeupQuietWindowMs: options.wakeupQuietWindowMs }
       : {}),
     ...(options.presenceTtlMs !== undefined ? { presenceTtlMs: options.presenceTtlMs } : {}),
-    sharePort
+    sharePort,
+    runtimeConfigStore,
+    uiEvents
   });
   const sharesModule = createSharesModule({
     dataDir,
@@ -580,6 +614,9 @@ export async function createSideraComposition(
     chatPort: chatsModule.coordination,
     demandBriefPort: {
       appendShareToDemand: (input) => taskSpaceModule.appendShareToDemand(input)
+    },
+    taskSharePort: {
+      createTaskFromShare: (input) => taskSpaceModule.createTaskFromShare(input)
     }
   });
   sharesModuleRef = sharesModule;
@@ -588,12 +625,8 @@ export async function createSideraComposition(
     ...(options.systemPathPicker !== undefined
       ? { systemPathPicker: options.systemPathPicker }
       : {}),
-    ...(options.localAppLauncher !== undefined
-      ? { localAppLauncher: options.localAppLauncher }
-      : {}),
-    ...(options.localAppsProvider !== undefined
-      ? { localAppsProvider: options.localAppsProvider }
-      : {})
+    localAppLauncher,
+    localAppsProvider
   });
   const terminalChatLookup: TerminalChatLookupPort = {
     async lookupChat(chatId: string) {
@@ -804,16 +837,6 @@ export async function createSideraComposition(
     }
   };
 
-  const federationModule = createFederationModule({
-    dataDir,
-    catalogPort: federationCatalogPort,
-    getBaseUrl: () => runtimeHostEnv.SIDERA_API_URL ?? 'http://127.0.0.1:4520',
-    ...(options.networkInterfacesProvider !== undefined
-      ? { networkInterfacesProvider: options.networkInterfacesProvider }
-      : {}),
-    ...(options.machineLabel !== undefined ? { machineLabel: options.machineLabel } : {})
-  });
-  federationModuleRef = federationModule;
   const transferChatLookup: TransferChatLookupPort = {
     async lookupChat(chatId: string) {
       const state = await workspace.sessionStore.loadSessionState(chatId);
@@ -825,6 +848,17 @@ export async function createSideraComposition(
     },
     getDefaultWorkspaceCwd: () => defaultWorkspaceCwd
   };
+  const federationModule = createFederationModule({
+    dataDir,
+    catalogPort: federationCatalogPort,
+    getBaseUrl: () => runtimeHostEnv.SIDERA_API_URL ?? 'http://127.0.0.1:4520',
+    ...(options.networkInterfacesProvider !== undefined
+      ? { networkInterfacesProvider: options.networkInterfacesProvider }
+      : {}),
+    ...(options.machineLabel !== undefined ? { machineLabel: options.machineLabel } : {}),
+    chatLookup: transferChatLookup
+  });
+  federationModuleRef = federationModule;
   const peerTransferModule = createPeerTransferModule({
     dataDir,
     federation: federationModule,

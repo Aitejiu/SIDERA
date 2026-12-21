@@ -4,7 +4,7 @@ import zlib from 'node:zlib';
 import Fastify, { type FastifyInstance } from 'fastify';
 import fastifyStatic from '@fastify/static';
 import type { SideraComposition } from './composition.js';
-import { isFederationHostActionPath } from './shared/federation-ports.js';
+import { isBrowserSafeCliRoute, isFederationHostActionPath } from './shared/federation-ports.js';
 import { HttpError } from './shared/http-errors.js';
 
 export interface BuildSideraAppOptions {
@@ -166,6 +166,13 @@ function isHostMutatingAdminRoute(method: string, pathname: string): boolean {
   if (upperMethod === 'POST' && /^\/api\/mcp\/import-host\/?$/.test(pathname)) {
     return true;
   }
+  if (upperMethod === 'POST' && /^\/api\/mcp\/probe\/?$/.test(pathname)) return true;
+  if (
+    (upperMethod === 'PUT' || upperMethod === 'POST') &&
+    /^\/api\/resources\/mcp(?::|%3A)/i.test(pathname)
+  ) {
+    return true;
+  }
   if (upperMethod === 'POST' && /^\/api\/credentials\/?$/.test(pathname)) return true;
   if (
     upperMethod === 'PUT' &&
@@ -197,8 +204,10 @@ function isHostMutatingAdminRoute(method: string, pathname: string): boolean {
   if (upperMethod === 'POST' && /^\/api\/skills\/updates\/batch\/?$/.test(pathname)) return true;
   if (upperMethod === 'POST' && /^\/api\/runtimes\/update-jobs\/?$/.test(pathname)) return true;
   if (upperMethod === 'POST' && /^\/api\/chats\/[^/]+\/shell\/?$/.test(pathname)) return true;
+  if (upperMethod === 'POST' && /^\/api\/chats\/[^/]+\/shell-commands\/?$/.test(pathname)) return true;
   if (upperMethod === 'POST' && /^\/api\/system\/pick-path\/?$/.test(pathname)) return true;
   if (upperMethod === 'POST' && /^\/api\/workspace\/open-local\/?$/.test(pathname)) return true;
+  if (upperMethod === 'POST' && /^\/api\/chats\/[^/]+\/workspace\/open-local\/?$/.test(pathname)) return true;
   if (
     /^\/api\/chats\/[^/]+\/terminals(?:\/|$)/.test(pathname) ||
     /^\/api\/workspace-terminals(?:\/|$)/.test(pathname)
@@ -225,7 +234,7 @@ function isHostMutatingAdminRoute(method: string, pathname: string): boolean {
   }
   if (
     upperMethod === 'POST' &&
-    /^\/api\/peer-transfer\/join\/(?:create-code|accept-code|ssh|ssh-offer)\/?$/.test(pathname)
+    /^\/api\/peer-transfer\/join\/(?:create-code|mint-code|accept-code|ssh|ssh-offer)\/?$/.test(pathname)
   ) {
     return true;
   }
@@ -309,6 +318,18 @@ export async function buildSideraApp(
   app.addContentTypeParser('application/x-sidera-stream', (_request, payload, done) => {
     done(null, payload);
   });
+  const bufferContentTypes = [
+    'application/octet-stream',
+    'image/png',
+    'image/jpeg',
+    'image/webp',
+    'image/gif'
+  ] as const;
+  for (const contentType of bufferContentTypes) {
+    app.addContentTypeParser(contentType, { parseAs: 'buffer' }, (_request, body, done) => {
+      done(null, body);
+    });
+  }
 
   app.addHook('onRequest', async (request, reply) => {
     const context = composition.modules.remoteAccess.classifyRequest(request);
@@ -347,7 +368,10 @@ export async function buildSideraApp(
       }
       return;
     }
-    if (pathname === '/api/cli' || pathname.startsWith('/api/cli/')) {
+    if (
+      (pathname === '/api/cli' || pathname.startsWith('/api/cli/')) &&
+      !isBrowserSafeCliRoute(request.method, pathname)
+    ) {
       if (context.authMode !== 'local_loopback') {
         return reply.code(403).send({
           error: 'local_owner_required',

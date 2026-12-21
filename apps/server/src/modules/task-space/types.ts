@@ -145,6 +145,33 @@ export interface SubtopicRecord {
   archivedAt: string | null;
 }
 
+export interface ProjectOverview {
+  summary: string;
+  milestones: any[];
+  notes: any[];
+  workstreams: any[];
+}
+
+export interface UiAgentPoolExtras {
+  recruitingPolicy: 'confirm_permanent_allow_ephemeral' | 'pool_only' | 'allow_permanent';
+  defaultReviewerRoleId: string | null;
+  defaultVerifierRoleId: string | null;
+}
+
+export interface UiHandoffRecord {
+  readonly handoffId: string;
+  readonly taskId: string;
+  readonly kind: string;
+  readonly fromActor: string;
+  readonly toRoleId?: string | null;
+  readonly note?: string;
+  readonly branch?: string | null;
+  readonly worktreePath?: string | null;
+  readonly shareId?: string | null;
+  readonly createdAt: string;
+  readonly [key: string]: unknown;
+}
+
 export interface StoredTaskSpace {
   spaceId: string;
   title: string;
@@ -160,6 +187,12 @@ export interface StoredTaskSpace {
   subtopics: Record<string, SubtopicRecord>;
   proposals: Record<string, RoleProposal>;
   workerAsks: Record<string, WorkerAskRecord>;
+  revision: number;
+  projectOverview: ProjectOverview;
+  uiDemandExtras: Record<string, Record<string, unknown>>;
+  uiTaskExtras: Record<string, Record<string, unknown>>;
+  uiHandoffs: Record<string, UiHandoffRecord[]>;
+  uiAgentPool: UiAgentPoolExtras;
 }
 
 export interface TaskSpaceIndexFile {

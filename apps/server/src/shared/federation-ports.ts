@@ -268,6 +268,10 @@ export interface FederationBridgePort {
   getPeer(machineId: string): FederationPeerAccess | null;
   authenticatePeerToken(token: string | undefined): string | null;
   requestPeer(machineId: string, request: FederationProxyRequest): Promise<FederationProxyResponse>;
+  getTrafficPolicy?(): {
+    readonly softSingleLimitBytes: number;
+    readonly hardMonthlyLimitBytes: number;
+  };
 }
 
 export interface FederationCatalogPort {
@@ -364,6 +368,25 @@ function hasNonEmptyQueryParam(apiPath: string, keys: readonly string[]): boolea
   return false;
 }
 
+export function isBrowserSafeCliRoute(method: string, pathname: string): boolean {
+  const upper = method.trim().toUpperCase();
+  const path = pathname.split('?')[0] ?? pathname;
+  if (upper === 'GET' && (path === '/api/cli/worktrees/peer-bindings' || path === '/api/cli/worktrees/peers')) {
+    return true;
+  }
+  if (
+    upper === 'POST' &&
+    (path === '/api/cli/worktrees/archive-branch' ||
+      path === '/api/cli/worktrees/recall-branch' ||
+      path === '/api/cli/orchestration/presence' ||
+      path === '/api/cli/orchestration/inbox/flush')
+  ) {
+    return true;
+  }
+  if (upper === 'GET' && path === '/api/cli/orchestration/inbox') return true;
+  return false;
+}
+
 export function isFederationHostActionPath(apiPath: string, method?: string): boolean {
   const pathname = apiPath.split('?')[0] ?? apiPath;
   if (!pathname.startsWith('/api/') && pathname !== '/api') return true;
@@ -371,9 +394,12 @@ export function isFederationHostActionPath(apiPath: string, method?: string): bo
   const matches = (...methods: readonly string[]): boolean =>
     upper.length === 0 || methods.includes(upper);
   if (/^\/api\/remote(?:\/|$)/.test(pathname)) return true;
-  if (/^\/api\/cli(?:\/|$)/.test(pathname)) return true;
+  if (/^\/api\/cli(?:\/|$)/.test(pathname)) {
+    return !isBrowserSafeCliRoute(upper, pathname);
+  }
   if (/^\/api\/workspace-terminals(?:\/|$)/.test(pathname)) return true;
-  if (/^\/api\/chats\/[^/]+\/(?:shell|terminals)(?:\/|$)/.test(pathname)) return true;
+  if (/^\/api\/chats\/[^/]+\/(?:shell|shell-commands|terminals)(?:\/|$)/.test(pathname)) return true;
+  if (/^\/api\/chats\/[^/]+\/workspace\/open-local(?:\/|$)/.test(pathname)) return true;
   if (/^\/api\/system\/pick-path(?:\/|$)/.test(pathname)) return true;
   if (/^\/api\/workspace\/open-local(?:\/|$)/.test(pathname)) return true;
   if (/^\/api\/federation\/machines(?:\/|$)/.test(pathname)) return true;
@@ -399,6 +425,13 @@ export function isFederationHostActionPath(apiPath: string, method?: string): bo
     return true;
   }
   if (/^\/api\/mcp\/import-host\/?$/.test(pathname) && matches('POST')) {
+    return true;
+  }
+  if (/^\/api\/mcp\/probe\/?$/.test(pathname) && matches('POST')) return true;
+  if (
+    /^\/api\/resources\/mcp(?::|%3A)/i.test(pathname) &&
+    matches('PUT', 'POST')
+  ) {
     return true;
   }
   if (/^\/api\/credentials\/?$/.test(pathname) && matches('POST')) return true;

@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import type { FastifyInstance } from 'fastify';
+import type { FastifyInstance, FastifyRequest } from 'fastify';
 import type {
   McpRegistry,
   McpServerRecord,
@@ -12,6 +12,7 @@ import {
   asRecord,
   badRequest,
   conflict,
+  forbidden,
   notFound,
   optionalRecord
 } from '../../shared/http-errors.js';
@@ -278,6 +279,23 @@ export function createResourcesModule(options: ResourcesModuleOptions): Resource
     options.uiEvents?.publish('catalog.changed', { resource: 'resources' });
   };
 
+  const assertMcpHostActionAllowed = (request: FastifyRequest): void => {
+    const rawPeerToken = request.headers['x-sidera-peer-token'];
+    const peerToken = Array.isArray(rawPeerToken) ? rawPeerToken[0] : rawPeerToken;
+    if (typeof peerToken === 'string' && peerToken.trim().length > 0) {
+      throw forbidden(
+        'Host-management actions cannot be invoked across machines',
+        'federation_host_action_forbidden'
+      );
+    }
+    if (request.accessContext?.authMode !== 'local_loopback') {
+      throw forbidden(
+        'MCP host-management actions require local loopback access',
+        'local_owner_required'
+      );
+    }
+  };
+
   return {
     name: 'resources',
 
@@ -354,6 +372,7 @@ export function createResourcesModule(options: ResourcesModuleOptions): Resource
           return wrapUiData(skillResource(skill));
         }
         if (kind === 'mcp') {
+          assertMcpHostActionAllowed(request);
           const configInitial =
             typeof configuration.definition === 'object' && configuration.definition !== null
               ? configuration.definition
@@ -467,6 +486,7 @@ export function createResourcesModule(options: ResourcesModuleOptions): Resource
           publishResources();
           return wrapUiData(skillResource(updated));
         }
+        assertMcpHostActionAllowed(request);
         const existing = await mcps.getServer(parsed.id);
         const resourceId = `mcp:${parsed.id}`;
         const current = metaFor(
@@ -526,6 +546,7 @@ export function createResourcesModule(options: ResourcesModuleOptions): Resource
           publishResources();
           return wrapUiData(skillResource(skill));
         }
+        assertMcpHostActionAllowed(request);
         const server = await mcps.getServer(parsed.id);
         if (!server) throw notFound(`MCP server not found: ${parsed.id}`, 'resource_not_found');
         const resourceId = `mcp:${server.name}`;

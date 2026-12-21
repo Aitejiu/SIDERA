@@ -55,6 +55,7 @@ import {
   applyConventionsPatch,
   createDefaultConventions,
   normalizeConventions,
+  readGitHeadBranchSync,
   refreshDetectedDocuments
 } from './conventions.js';
 import {
@@ -103,6 +104,7 @@ import {
   type SubtopicRecord,
   type SubtopicStatus,
   type TaskSpaceIndexFile,
+  type UiHandoffRecord,
   type WakeupReceipt,
   type WorkerAskRecord
 } from './types.js';
@@ -122,12 +124,23 @@ export interface TaskSpaceModuleOptions {
   readonly wakeupQuietWindowMs?: number;
   readonly presenceTtlMs?: number;
   readonly sharePort?: ShareCliPort;
+  readonly runtimeConfigStore?: import('../../shared/runtime-config-store.js').RuntimeConfigStore;
+  readonly uiEvents?: import('../../shared/ui-events.js').UiEventBus;
 }
 
 export interface TaskSpaceModule {
   readonly name: 'task-space';
   register(app: FastifyInstance): void;
   appendShareToDemand(input: DemandBriefShareAttachment): Promise<DemandBriefShareResult>;
+  createTaskFromShare(input: {
+    readonly project: string;
+    readonly title: string;
+    readonly category?: string;
+    readonly goalSummary?: string;
+    readonly sourceChatId?: string;
+    readonly shareId?: string;
+    readonly envelope?: string;
+  }): Promise<Record<string, unknown>>;
   dispose(): void;
 }
 
@@ -790,6 +803,44 @@ function normalizeStoredSpace(
       if (normalized) workerAsks[normalized.askId] = normalized;
     }
   }
+  const normalizeRecordMap = (value: unknown): Record<string, Record<string, unknown>> => {
+    const out: Record<string, Record<string, unknown>> = {};
+    if (typeof value !== 'object' || value === null || Array.isArray(value)) return out;
+    for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+      if (typeof entry === 'object' && entry !== null && !Array.isArray(entry)) {
+        out[key] = { ...(entry as Record<string, unknown>) };
+      }
+    }
+    return out;
+  };
+  const overviewRaw =
+    typeof raw.projectOverview === 'object' && raw.projectOverview !== null && !Array.isArray(raw.projectOverview)
+      ? (raw.projectOverview as Record<string, unknown>)
+      : {};
+  const projectOverview = {
+    summary: typeof overviewRaw.summary === 'string' ? overviewRaw.summary : '',
+    milestones: Array.isArray(overviewRaw.milestones) ? [...overviewRaw.milestones] : [],
+    notes: Array.isArray(overviewRaw.notes) ? [...overviewRaw.notes] : [],
+    workstreams: Array.isArray(overviewRaw.workstreams) ? [...overviewRaw.workstreams] : []
+  };
+  const uiHandoffs: Record<string, UiHandoffRecord[]> = {};
+  if (typeof raw.uiHandoffs === 'object' && raw.uiHandoffs !== null && !Array.isArray(raw.uiHandoffs)) {
+    for (const [taskId, entries] of Object.entries(raw.uiHandoffs as Record<string, unknown>)) {
+      if (!Array.isArray(entries)) continue;
+      uiHandoffs[taskId] = entries.filter(
+        (entry): entry is UiHandoffRecord =>
+          typeof entry === 'object' && entry !== null && !Array.isArray(entry)
+      );
+    }
+  }
+  const poolUiRaw =
+    typeof raw.uiAgentPool === 'object' && raw.uiAgentPool !== null && !Array.isArray(raw.uiAgentPool)
+      ? (raw.uiAgentPool as Record<string, unknown>)
+      : {};
+  const recruitingPolicy =
+    poolUiRaw.recruitingPolicy === 'pool_only' || poolUiRaw.recruitingPolicy === 'allow_permanent'
+      ? poolUiRaw.recruitingPolicy
+      : 'confirm_permanent_allow_ephemeral';
   return {
     spaceId,
     title: raw.title,
@@ -804,7 +855,26 @@ function normalizeStoredSpace(
     demands,
     subtopics,
     proposals,
-    workerAsks
+    workerAsks,
+    revision:
+      typeof raw.revision === 'number' && Number.isInteger(raw.revision) && raw.revision >= 1
+        ? raw.revision
+        : 1,
+    projectOverview,
+    uiDemandExtras: normalizeRecordMap(raw.uiDemandExtras),
+    uiTaskExtras: normalizeRecordMap(raw.uiTaskExtras),
+    uiHandoffs,
+    uiAgentPool: {
+      recruitingPolicy,
+      defaultReviewerRoleId:
+        typeof poolUiRaw.defaultReviewerRoleId === 'string' && poolUiRaw.defaultReviewerRoleId.trim().length > 0
+          ? poolUiRaw.defaultReviewerRoleId.trim()
+          : null,
+      defaultVerifierRoleId:
+        typeof poolUiRaw.defaultVerifierRoleId === 'string' && poolUiRaw.defaultVerifierRoleId.trim().length > 0
+          ? poolUiRaw.defaultVerifierRoleId.trim()
+          : null
+    }
   };
 }
 
@@ -3858,9 +3928,802 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
     };
   };
 
+  const publishUiEvent = (
+    type: 'task_space.updated' | 'catalog.changed' | 'chats.changed',
+    payload: Record<string, unknown>
+  ): void => {
+    try {
+      options.uiEvents?.publish(type, payload);
+    } catch {
+      // UI event publishing is best effort.
+    }
+  };
+
+  const canonicalProjectKey = (projectPath: string): string => canonicalPath(projectPath);
+
+  const resolveUiSpace = async (
+    rawProject: unknown,
+    request?: import('fastify').FastifyRequest
+  ): Promise<StoredTaskSpace> => {
+    if (typeof rawProject !== 'string' || rawProject.trim().length === 0) {
+      throw badRequest('project is required');
+    }
+    const projectPath = canonicalProjectKey(rawProject.trim());
+    const existing = Object.values(spaces).find(
+      (space) => canonicalProjectKey(space.projectPath) === projectPath
+    );
+    if (existing) return existing;
+    if (
+      request?.accessContext?.authMode !== undefined &&
+      request.accessContext.authMode !== 'local_loopback' &&
+      !allowedRoots.isAllowedRoot(projectPath)
+    ) {
+      throw forbidden(
+        'Remote callers may only open task spaces inside registered workspace roots',
+        'local_owner_required'
+      );
+    }
+    const now = new Date().toISOString();
+    const title = path.basename(projectPath) || projectPath;
+    const run = await hub.createRun({
+      objective: title,
+      defaultCwd: projectPath,
+      autoStart: true
+    });
+    const spaceId = `space-${randomUUID()}`;
+    const space: StoredTaskSpace = {
+      spaceId,
+      title,
+      projectPath,
+      runId: run.runId,
+      archived: false,
+      createdAt: now,
+      updatedAt: now,
+      autonomyMode: 'plan_then_merge_gate',
+      conventions: createDefaultConventions(projectPath),
+      agentPool: {
+        managerProfileId: 'manager',
+        managerChatId: null,
+        mode: 'all',
+        allowedProfileIds: [...DEFAULT_ALLOWED_PROFILE_IDS],
+        updatedAt: now
+      },
+      demands: {},
+      subtopics: {},
+      proposals: {},
+      workerAsks: {},
+      revision: 1,
+      projectOverview: { summary: '', milestones: [], notes: [], workstreams: [] },
+      uiDemandExtras: {},
+      uiTaskExtras: {},
+      uiHandoffs: {},
+      uiAgentPool: {
+        recruitingPolicy: 'confirm_permanent_allow_ephemeral',
+        defaultReviewerRoleId: null,
+        defaultVerifierRoleId: null
+      }
+    };
+    try {
+      allowedRoots.registerRoot(projectPath);
+    } catch {
+      // Ignore registration errors.
+    }
+    spaces[spaceId] = space;
+    runs.set(spaceId, run);
+    saveIndex();
+    return space;
+  };
+
+  const findUiSpaceByProject = (rawProject: unknown): StoredTaskSpace | null => {
+    if (typeof rawProject !== 'string' || rawProject.trim().length === 0) return null;
+    const key = canonicalProjectKey(rawProject.trim());
+    return (
+      Object.values(spaces).find((space) => canonicalProjectKey(space.projectPath) === key) ??
+      null
+    );
+  };
+
+  const findUiSpaceForDemand = (
+    demandId: string,
+    project?: unknown
+  ): { readonly space: StoredTaskSpace; readonly demand: DemandRecord } => {
+    if (typeof project === 'string' && project.trim().length > 0) {
+      const space = findUiSpaceByProject(project);
+      if (space?.demands[demandId]) return { space, demand: space.demands[demandId]! };
+    }
+    for (const space of Object.values(spaces)) {
+      if (space.demands[demandId]) return { space, demand: space.demands[demandId]! };
+    }
+    throw notFound(`Demand not found: ${demandId}`, 'demand_not_found');
+  };
+
+  const findUiSpaceForTask = (
+    taskId: string,
+    project?: unknown
+  ): { readonly space: StoredTaskSpace; readonly extras: Record<string, unknown> | null } => {
+    if (typeof project === 'string' && project.trim().length > 0) {
+      const space = findUiSpaceByProject(project);
+      if (space) {
+        const extras = space.uiTaskExtras[taskId] ?? null;
+        if (extras) return { space, extras };
+      }
+    }
+    for (const space of Object.values(spaces)) {
+      const extras = space.uiTaskExtras[taskId] ?? null;
+      if (extras) return { space, extras };
+    }
+    throw notFound(`Task not found: ${taskId}`, 'task_not_found');
+  };
+
+  const mapDemandStatusToUi = (status: DemandStatus): string => {
+    if (status === 'memo') return 'inbox';
+    if (status === 'in_progress') return 'active';
+    if (status === 'done' || status === 'archived') return 'archived';
+    if (status === 'awaiting_plan') return 'awaiting_plan';
+    if (status === 'awaiting_merge') return 'awaiting_merge';
+    return 'active';
+  };
+
+  const mapUiDemandStatusToInternal = (raw: unknown): DemandStatus | null => {
+    if (raw === 'inbox' || raw === 'memo') return 'memo';
+    if (raw === 'active' || raw === 'in_progress') return 'in_progress';
+    if (raw === 'awaiting_plan') return 'awaiting_plan';
+    if (raw === 'awaiting_merge') return 'awaiting_merge';
+    if (raw === 'archived' || raw === 'done') return 'archived';
+    if (raw === 'blocked') return 'in_progress';
+    return null;
+  };
+
+  const mapPermissionMode = (profile: AgentProfile | null): string | null => {
+    const mode = profile?.permissions?.mode;
+    if (mode === 'read-only') return 'plan';
+    if (mode === 'full-access' || mode === 'inherit') return mode;
+    return null;
+  };
+
+  const buildUiAgentPool = (space: StoredTaskSpace): Record<string, unknown> => {
+    const demandList = Object.values(space.demands);
+    const activeDemandIds = new Set(
+      demandList
+        .filter((demand) => demand.status !== 'archived' && demand.status !== 'done')
+        .map((demand) => demand.demandId)
+    );
+    const ephemeralEntries = roleMetadataStore
+      .list()
+      .filter((entry) => entry.ephemeral !== undefined);
+    const ephemeralMap = new Map<string, Record<string, unknown>>();
+    for (const entry of ephemeralEntries) {
+      const ephemeral = entry.ephemeral!;
+      const profile = profiles.getProfile(entry.profileId);
+      ephemeralMap.set(entry.profileId, {
+        roleId: entry.profileId,
+        name: profile?.name ?? entry.profileId,
+        avatar: profile?.avatar ?? null,
+        demandId: ephemeral.demandId,
+        demandTitle: ephemeral.demandTitle,
+        archived: ephemeral.archived === true
+      });
+    }
+    const activeLoad = new Map<string, number>();
+    for (const demand of demandList) {
+      if (!activeDemandIds.has(demand.demandId)) continue;
+      const roleIds = new Set<string>(demand.ephemeralProfileIds);
+      for (const subtopic of collectDemandSubtopics(space, demand.demandId)) {
+        for (const peer of Object.values(subtopic.sessions)) roleIds.add(peer.profileId);
+      }
+      for (const roleId of roleIds) activeLoad.set(roleId, (activeLoad.get(roleId) ?? 0) + 1);
+    }
+    const members = profiles
+      .listProfiles()
+      .filter((profile) => !profile.id.startsWith('__chat_perm__'))
+      .map((profile) => {
+        const metadata = roleMetadataStore.get(profile.id);
+        const ephemeral = ephemeralMap.get(profile.id) as
+          | { readonly demandId?: string; readonly archived?: boolean }
+          | undefined;
+        return {
+          roleId: profile.id,
+          name: profile.name,
+          avatar: profile.avatar ?? null,
+          permissionMode: mapPermissionMode(profile),
+          studioAuthority: metadata.studioAuthority === true,
+          archived: metadata.archived === true || metadata.ephemeral?.archived === true,
+          isEphemeral: metadata.ephemeral !== undefined,
+          ephemeralDemandId: metadata.ephemeral?.demandId ?? ephemeral?.demandId ?? null,
+          activeDemandCount: activeLoad.get(profile.id) ?? 0
+        };
+      });
+    const config = {
+      mode: space.agentPool.mode === 'selected' ? 'selected' : 'all_active',
+      allowedRoleIds: [...space.agentPool.allowedProfileIds],
+      recruitingPolicy: space.uiAgentPool.recruitingPolicy,
+      defaultReviewerRoleId: space.uiAgentPool.defaultReviewerRoleId,
+      defaultVerifierRoleId: space.uiAgentPool.defaultVerifierRoleId
+    };
+    return {
+      config,
+      members,
+      ephemeralRoles: [...ephemeralMap.values()]
+    };
+  };
+
+  const buildManagerChatPulse = (space: StoredTaskSpace): Record<string, unknown> | null => {
+    const chatId = space.agentPool.managerChatId;
+    if (!chatId) return null;
+    const metadata = chatMetadataStore.get(chatId);
+    if (!metadata) {
+      return {
+        chatId,
+        exists: false,
+        archived: false,
+        title: '',
+        runState: 'idle',
+        sessionDetached: true
+      };
+    }
+    const archived = metadata.archived === true;
+    return {
+      chatId,
+      exists: true,
+      archived,
+      title: metadata.title || 'Manager',
+      runState: archived
+        ? 'idle'
+        : runtimeStatus.isRunning(chatId)
+          ? 'running'
+          : metadata.queuePaused
+            ? 'queued'
+            : 'idle',
+      sessionDetached: archived
+    };
+  };
+
+  const buildUiTasks = async (space: StoredTaskSpace): Promise<Record<string, unknown>[]> => {
+    let rawRunTasks: readonly Record<string, unknown>[] = [];
+    try {
+      const run = await ensureRun(space);
+      rawRunTasks = (await run.tasks.listTasks()) as unknown as Record<string, unknown>[];
+    } catch {
+      rawRunTasks = [];
+    }
+    const mapRunStatus = (status: unknown): string => {
+      if (status === 'completed') return 'done';
+      if (status === 'in_progress' || status === 'in_review' || status === 'ready') return 'in_progress';
+      if (status === 'failed' || status === 'blocked') return 'needs_me';
+      if (status === 'cancelled') return 'done';
+      return 'backlog';
+    };
+    const merged = new Map<string, Record<string, unknown>>();
+    for (const rawTask of rawRunTasks) {
+      const taskId = typeof rawTask.taskId === 'string' ? rawTask.taskId : '';
+      if (!taskId) continue;
+      const extras = space.uiTaskExtras[taskId] ?? {};
+      const baseStatus = mapRunStatus(rawTask.status);
+      merged.set(taskId, {
+        taskId,
+        projectKey: canonicalProjectKey(space.projectPath),
+        title: extras.title ?? rawTask.title ?? '未命名任务',
+        category: extras.category ?? 'feature',
+        status: extras.status ?? baseStatus,
+        effectiveStatus: extras.effectiveStatus ?? extras.status ?? baseStatus,
+        needsMeReason: extras.needsMeReason ?? null,
+        effectiveNeedsMeReason: extras.effectiveNeedsMeReason ?? extras.needsMeReason ?? null,
+        goalSummary: extras.goalSummary ?? rawTask.spec ?? '',
+        progressSummary: extras.progressSummary ?? rawTask.summary ?? '',
+        ownerRoleId: extras.ownerRoleId ?? null,
+        activeChatId: extras.activeChatId ?? null,
+        activeDispatchId: extras.activeDispatchId ?? rawTask.activeDispatchId ?? null,
+        worktreePath: extras.worktreePath ?? null,
+        branch: extras.branch ?? null,
+        subtopic: extras.subtopic ?? null,
+        demandId: extras.demandId ?? null,
+        dependsOnTaskIds: extras.dependsOnTaskIds ?? rawTask.deps ?? [],
+        commitSha: extras.commitSha ?? null,
+        verificationStatus: extras.verificationStatus ?? 'unverified',
+        verificationSummary: extras.verificationSummary ?? '',
+        sortOrder: extras.sortOrder ?? 1000,
+        revision: extras.revision ?? rawTask.revision ?? 1,
+        archivedAt: extras.archivedAt ?? null,
+        createdAt: extras.createdAt ?? rawTask.createdAt ?? new Date().toISOString(),
+        updatedAt: extras.updatedAt ?? rawTask.updatedAt ?? new Date().toISOString(),
+        ...extras
+      });
+    }
+    for (const [taskId, extras] of Object.entries(space.uiTaskExtras)) {
+      if (merged.has(taskId)) continue;
+      const now = new Date().toISOString();
+      merged.set(taskId, {
+        taskId,
+        projectKey: canonicalProjectKey(space.projectPath),
+        title: '未命名任务',
+        category: 'feature',
+        status: 'backlog',
+        effectiveStatus: 'backlog',
+        needsMeReason: null,
+        effectiveNeedsMeReason: null,
+        goalSummary: '',
+        progressSummary: '',
+        ownerRoleId: null,
+        activeChatId: null,
+        activeDispatchId: null,
+        worktreePath: null,
+        branch: null,
+        subtopic: null,
+        demandId: null,
+        dependsOnTaskIds: [],
+        commitSha: null,
+        verificationStatus: 'unverified',
+        verificationSummary: '',
+        sortOrder: 1000,
+        revision: 1,
+        archivedAt: null,
+        createdAt: now,
+        updatedAt: now,
+        ...extras
+      });
+    }
+    const list = [...merged.values()];
+    const byId = new Map(list.map((task) => [String(task.taskId), task]));
+    return list.map((task) => {
+      const taskId = String(task.taskId);
+      const statusRaw = typeof task.status === 'string' ? task.status : 'backlog';
+      const status =
+        statusRaw === 'backlog' ||
+        statusRaw === 'in_progress' ||
+        statusRaw === 'done' ||
+        statusRaw === 'needs_me'
+          ? statusRaw
+          : 'backlog';
+      const reason =
+        status === 'needs_me'
+          ? typeof task.needsMeReason === 'string' && task.needsMeReason.length > 0
+            ? task.needsMeReason
+            : 'manual'
+          : null;
+      const effectiveStatus =
+        typeof task.effectiveStatus === 'string' && task.effectiveStatus.length > 0
+          ? task.effectiveStatus
+          : status;
+      const depIds = Array.isArray(task.dependsOnTaskIds)
+        ? task.dependsOnTaskIds.filter((entry): entry is string => typeof entry === 'string')
+        : [];
+      const blockingTitles: string[] = [];
+      let completedDeps = 0;
+      for (const depId of depIds) {
+        const dep = byId.get(depId);
+        const depEff = dep ? String(dep.effectiveStatus ?? dep.status ?? '') : '';
+        if (depEff === 'done') completedDeps += 1;
+        else blockingTitles.push(dep ? String(dep.title ?? depId) : depId);
+      }
+      const activeChatId =
+        typeof task.activeChatId === 'string' && task.activeChatId.length > 0
+          ? task.activeChatId
+          : null;
+      let pulse: Record<string, unknown> | null = null;
+      let sessionDetached = false;
+      if (activeChatId) {
+        const metadata = chatMetadataStore.get(activeChatId);
+        if (metadata && !metadata.archived) {
+          pulse = {
+            chatId: activeChatId,
+            exists: true,
+            archived: false,
+            title: metadata.title || '对话',
+            runState: runtimeStatus.isRunning(activeChatId)
+              ? 'running'
+              : metadata.queuePaused
+                ? 'queued'
+                : 'idle',
+            sessionDetached: false
+          };
+        } else {
+          sessionDetached = true;
+        }
+      }
+      return {
+        taskId,
+        projectKey: canonicalProjectKey(space.projectPath),
+        title: typeof task.title === 'string' ? task.title : '未命名任务',
+        category: typeof task.category === 'string' ? task.category : 'feature',
+        status,
+        effectiveStatus,
+        needsMeReason: reason,
+        effectiveNeedsMeReason: reason,
+        goalSummary: typeof task.goalSummary === 'string' ? task.goalSummary : '',
+        progressSummary: typeof task.progressSummary === 'string' ? task.progressSummary : '',
+        ownerRoleId: typeof task.ownerRoleId === 'string' ? task.ownerRoleId : null,
+        activeChatId,
+        activeDispatchId:
+          typeof task.activeDispatchId === 'string' ? task.activeDispatchId : null,
+        worktreePath: typeof task.worktreePath === 'string' ? task.worktreePath : null,
+        branch: typeof task.branch === 'string' ? task.branch : null,
+        subtopic: typeof task.subtopic === 'string' ? task.subtopic : null,
+        demandId: typeof task.demandId === 'string' ? task.demandId : null,
+        dependsOnTaskIds: depIds,
+        commitSha: typeof task.commitSha === 'string' ? task.commitSha : null,
+        verificationStatus:
+          typeof task.verificationStatus === 'string' ? task.verificationStatus : 'unverified',
+        verificationSummary:
+          typeof task.verificationSummary === 'string' ? task.verificationSummary : '',
+        sortOrder: typeof task.sortOrder === 'number' ? task.sortOrder : 1000,
+        revision:
+          typeof task.revision === 'number' && Number.isInteger(task.revision) && task.revision >= 1
+            ? task.revision
+            : 1,
+        archivedAt: typeof task.archivedAt === 'string' ? task.archivedAt : null,
+        createdAt: typeof task.createdAt === 'string' ? task.createdAt : new Date().toISOString(),
+        updatedAt: typeof task.updatedAt === 'string' ? task.updatedAt : new Date().toISOString(),
+        pulse,
+        sessionDetached,
+        dependencyState: {
+          total: depIds.length,
+          completed: completedDeps,
+          ready: blockingTitles.length === 0,
+          blockingTitles
+        }
+      };
+    });
+  };
+
+  const buildUiDemand = (
+    space: StoredTaskSpace,
+    demand: DemandRecord,
+    allTasks: readonly Record<string, unknown>[]
+  ): Record<string, unknown> => {
+    const extras = space.uiDemandExtras[demand.demandId] ?? {};
+    const subtopics = collectDemandSubtopics(space, demand.demandId);
+    const proposals = collectDemandProposals(space, demand.demandId).filter(
+      (proposal) => proposal.status === 'pending'
+    );
+    const pendingAsks = collectDemandAsks(space, demand.demandId).filter(
+      (ask) => ask.status === 'pending'
+    );
+    const boundTasks = allTasks.filter((task) => task.demandId === demand.demandId);
+    const uiStatus = mapDemandStatusToUi(demand.status);
+    let effectiveStatus = uiStatus;
+    if (uiStatus !== 'archived') {
+      if (pendingAsks.length > 0) effectiveStatus = 'blocked';
+      else if (
+        boundTasks.some(
+          (task) =>
+            task.effectiveStatus === 'needs_me' &&
+            (task.effectiveNeedsMeReason === 'question' ||
+              task.effectiveNeedsMeReason === 'blocked')
+        )
+      ) {
+        effectiveStatus = 'blocked';
+      }
+    }
+    const branches = [
+      ...new Set([
+        ...subtopics.map((subtopic) => subtopic.branch),
+        ...(Array.isArray(extras.branches)
+          ? extras.branches.filter((entry): entry is string => typeof entry === 'string')
+          : [])
+      ])
+    ];
+    const worktreePaths = subtopics.map((subtopic) => subtopic.worktreePath);
+    const leadRoleId =
+      typeof extras.leadRoleId === 'string' && extras.leadRoleId.length > 0
+        ? extras.leadRoleId
+        : demand.destination === 'manager'
+          ? space.agentPool.managerProfileId || null
+          : null;
+    const leadProfile = leadRoleId ? profiles.getProfile(leadRoleId) : null;
+    const participantMap = new Map<
+      string,
+      {
+        readonly roleId: string;
+        readonly roleName: string;
+        readonly roleAvatar: string | null;
+        readonly permissionMode: string | null;
+        readonly isLead: boolean;
+        readonly isEphemeral: boolean;
+        readonly duties: Set<string>;
+        readonly sessions: Array<Record<string, unknown>>;
+      }
+    >();
+    const ensureParticipant = (roleId: string) => {
+      let entry = participantMap.get(roleId);
+      if (!entry) {
+        const profile = profiles.getProfile(roleId);
+        const metadata = roleMetadataStore.get(roleId);
+        const assigned = boundTasks.filter((task) => task.ownerRoleId === roleId);
+        const duties = new Set<string>();
+        if (assigned.length > 0) duties.add(`执行子任务 (${assigned.length})`);
+        else duties.add('参与协作');
+        entry = {
+          roleId,
+          roleName: profile?.name ?? roleId,
+          roleAvatar: profile?.avatar ?? null,
+          permissionMode: mapPermissionMode(profile),
+          isLead: roleId === leadRoleId,
+          isEphemeral:
+            demand.ephemeralProfileIds.includes(roleId) ||
+            metadata.ephemeral?.demandId === demand.demandId,
+          duties,
+          sessions: []
+        };
+        participantMap.set(roleId, entry);
+      }
+      return entry;
+    };
+    for (const roleId of demand.ephemeralProfileIds) ensureParticipant(roleId);
+    for (const subtopic of subtopics) {
+      for (const peer of Object.values(subtopic.sessions)) {
+        const entry = ensureParticipant(peer.profileId);
+        const metadata = chatMetadataStore.get(peer.chatId);
+        const archived = metadata?.archived === true;
+        const runState = archived
+          ? 'idle'
+          : runtimeStatus.isRunning(peer.chatId)
+            ? 'running'
+            : peer.status === 'ask'
+              ? 'waiting_answer'
+              : metadata?.queuePaused
+                ? 'queued'
+                : 'idle';
+        if (!entry.sessions.some((session) => session.chatId === peer.chatId)) {
+          entry.sessions.push({
+            chatId: peer.chatId,
+            title: metadata?.title || `${entry.roleName} · ${subtopic.title}`,
+            branch: subtopic.branch,
+            archived,
+            runState,
+            updatedAt: metadata?.updatedAt ?? peer.updatedAt
+          });
+        }
+      }
+    }
+    const participants = [...participantMap.values()]
+      .map((entry) => {
+        const assigned = boundTasks.filter((task) => task.ownerRoleId === entry.roleId);
+        const completed = assigned.filter((task) => task.effectiveStatus === 'done').length;
+        const liveSessions = entry.sessions.filter((session) => session.archived !== true);
+        const activeState =
+          uiStatus === 'archived'
+            ? 'archived'
+            : liveSessions.some((session) => session.runState === 'waiting_answer')
+              ? 'waiting_answer'
+              : liveSessions.some(
+                    (session) => session.runState === 'running' || session.runState === 'queued'
+                  )
+                ? 'running'
+                : liveSessions.length > 0
+                  ? 'idle'
+                  : entry.sessions.length > 0
+                    ? 'archived'
+                    : 'idle';
+        return {
+          roleId: entry.roleId,
+          roleName: entry.roleName,
+          roleAvatar: entry.roleAvatar,
+          permissionMode: entry.permissionMode,
+          isLead: entry.isLead,
+          isEphemeral: entry.isEphemeral,
+          duties: [...entry.duties],
+          activeState,
+          assignedTaskCount: assigned.length,
+          completedTaskCount: completed,
+          sessions: entry.sessions
+        };
+      })
+      .sort((a, b) => {
+        if (a.isLead !== b.isLead) return a.isLead ? -1 : 1;
+        return a.roleName.localeCompare(b.roleName);
+      });
+    const taskStats = {
+      total: boundTasks.length,
+      completed: boundTasks.filter((task) => task.effectiveStatus === 'done').length,
+      inProgress: boundTasks.filter((task) => task.effectiveStatus === 'in_progress').length,
+      needsMe: boundTasks.filter((task) => task.effectiveStatus === 'needs_me').length,
+      verified: boundTasks.filter((task) => task.verificationStatus === 'passed').length
+    };
+    const latestMergeCommit =
+      subtopics
+        .map((subtopic) => subtopic.mergeCommit)
+        .filter((value): value is string => typeof value === 'string' && value.length > 0)
+        .at(-1) ?? null;
+    const nextStepOwner =
+      typeof extras.nextStepOwner === 'string'
+        ? extras.nextStepOwner
+        : effectiveStatus === 'awaiting_plan' ||
+            effectiveStatus === 'awaiting_merge' ||
+            effectiveStatus === 'blocked'
+          ? 'human'
+          : uiStatus === 'archived' || uiStatus === 'inbox'
+            ? 'none'
+            : 'manager';
+    const nextStepText =
+      typeof extras.nextStepText === 'string'
+        ? extras.nextStepText
+        : effectiveStatus === 'awaiting_plan'
+          ? '等待确认安排'
+          : effectiveStatus === 'awaiting_merge'
+            ? '等待确认合入'
+            : effectiveStatus === 'blocked'
+              ? '存在待答复子任务'
+              : uiStatus === 'inbox'
+                ? '待整理'
+                : '';
+    return {
+      demandId: demand.demandId,
+      projectKey: canonicalProjectKey(space.projectPath),
+      title: demand.title,
+      status: uiStatus,
+      effectiveStatus,
+      nextStepText,
+      nextStepOwner,
+      nextStepUpdatedAt:
+        typeof extras.nextStepUpdatedAt === 'string'
+          ? extras.nextStepUpdatedAt
+          : demand.updatedAt,
+      briefMarkdown: demand.briefMarkdown,
+      planSummary: demand.planSummary ?? '',
+      mergeSummary:
+        typeof extras.mergeSummary === 'string'
+          ? extras.mergeSummary
+          : demand.planSummary ?? '',
+      leadRoleId,
+      leadRoleName: leadProfile?.name ?? null,
+      branches,
+      worktreePaths,
+      allowPaths: Array.isArray(extras.allowPaths)
+        ? extras.allowPaths.filter((entry): entry is string => typeof entry === 'string')
+        : [],
+      isolatedExperiment: extras.isolatedExperiment === true,
+      autonomyModeOverride:
+        typeof extras.autonomyModeOverride === 'string' ? extras.autonomyModeOverride : null,
+      proposedRoles: proposals.map((proposal) => ({
+        draftId: proposal.proposalId,
+        name: proposal.name,
+        description: proposal.description,
+        avatar: proposal.avatar,
+        instructions: proposal.appendSystemPrompt ?? proposal.systemPrompt,
+        runtimeKind: proposal.preferredRuntimeId,
+        permissionMode:
+          proposal.permissions?.mode === 'read-only'
+            ? 'plan'
+            : proposal.permissions?.mode ?? null
+      })),
+      ephemeralRoleIds: [...demand.ephemeralProfileIds],
+      mergeCommitSha: latestMergeCommit ?? (typeof extras.mergeCommitSha === 'string' ? extras.mergeCommitSha : null),
+      latestCommitSha:
+        latestMergeCommit ?? (typeof extras.latestCommitSha === 'string' ? extras.latestCommitSha : null),
+      participants,
+      taskStats,
+      taskIds: boundTasks.map((task) => task.taskId),
+      revision:
+        typeof extras.revision === 'number' && Number.isInteger(extras.revision) && extras.revision >= 1
+          ? extras.revision
+          : 1,
+      archivedAt: demand.archivedAt,
+      createdAt: demand.createdAt,
+      updatedAt: demand.updatedAt
+    };
+  };
+
+  const buildUiBoard = async (space: StoredTaskSpace): Promise<Record<string, unknown>> => {
+    ensureSpaceDetected(space, true);
+    const tasks = await buildUiTasks(space);
+    const demands = Object.values(space.demands)
+      .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
+      .map((demand) => buildUiDemand(space, demand, tasks));
+    const agentPool = buildUiAgentPool(space);
+    const managerChatPulse = buildManagerChatPulse(space);
+    const conventions = {
+      ...space.conventions,
+      docPaths: [...space.conventions.documents],
+      autonomyMode: space.autonomyMode
+    };
+    const currentBranch =
+      readGitHeadBranchSync(space.projectPath) ?? space.conventions.baseBranch ?? 'main';
+    const stats = {
+      total: tasks.length,
+      backlog: tasks.filter((task) => (task.effectiveStatus ?? task.status) === 'backlog').length,
+      inProgress: tasks.filter((task) => (task.effectiveStatus ?? task.status) === 'in_progress').length,
+      needsMe: tasks.filter((task) => (task.effectiveStatus ?? task.status) === 'needs_me').length,
+      done: tasks.filter((task) => (task.effectiveStatus ?? task.status) === 'done').length
+    };
+    return {
+      space: {
+        spaceId: space.spaceId,
+        projectKey: canonicalProjectKey(space.projectPath),
+        displayName: space.title,
+        revision: space.revision,
+        managerRoleId: space.agentPool.managerProfileId || null,
+        managerChatId: space.agentPool.managerChatId || null,
+        conventions,
+        projectOverview: space.projectOverview,
+        agentPool: {
+          ...space.agentPool,
+          mode: space.agentPool.mode === 'selected' ? 'selected' : 'all_active',
+          allowedRoleIds: [...space.agentPool.allowedProfileIds],
+          recruitingPolicy: space.uiAgentPool.recruitingPolicy,
+          defaultReviewerRoleId: space.uiAgentPool.defaultReviewerRoleId,
+          defaultVerifierRoleId: space.uiAgentPool.defaultVerifierRoleId
+        },
+        roster: {
+          executorRoleId: null,
+          designerRoleId: null,
+          reviewerRoleId: space.uiAgentPool.defaultReviewerRoleId,
+          verifierRoleId: space.uiAgentPool.defaultVerifierRoleId
+        },
+        createdAt: space.createdAt,
+        updatedAt: space.updatedAt
+      },
+      currentBranch,
+      isWorktree: false,
+      stats,
+      detectedDocPaths: [...space.conventions.detectedDocuments],
+      projectOverview: space.projectOverview,
+      agentPool,
+      managerChatPulse,
+      demands,
+      tasks
+    };
+  };
+
+  const bumpSpaceRevision = (space: StoredTaskSpace): void => {
+    space.revision += 1;
+    space.updatedAt = new Date().toISOString();
+  };
+
+  const createTaskFromShare = async (input: {
+    readonly project: string;
+    readonly title: string;
+    readonly category?: string;
+    readonly goalSummary?: string;
+    readonly sourceChatId?: string;
+    readonly shareId?: string;
+    readonly envelope?: string;
+  }): Promise<Record<string, unknown>> => {
+    const space = await resolveUiSpace(input.project);
+    const now = new Date().toISOString();
+    const taskId = `tsk_${randomUUID()}`;
+    const extras: Record<string, unknown> = {
+      taskId,
+      projectKey: canonicalProjectKey(space.projectPath),
+      title: input.title.trim() || '分享任务',
+      category: input.category ?? 'feature',
+      status: 'backlog',
+      effectiveStatus: 'backlog',
+      needsMeReason: null,
+      effectiveNeedsMeReason: null,
+      goalSummary: input.goalSummary ?? input.envelope ?? input.title,
+      progressSummary: '',
+      ownerRoleId: null,
+      activeChatId: null,
+      activeDispatchId: null,
+      worktreePath: null,
+      branch: null,
+      subtopic: null,
+      demandId: null,
+      dependsOnTaskIds: [],
+      commitSha: null,
+      verificationStatus: 'unverified',
+      verificationSummary: '',
+      sortOrder: Date.now(),
+      revision: 1,
+      archivedAt: null,
+      createdAt: now,
+      updatedAt: now,
+      ...(input.shareId ? { shareIds: [input.shareId] } : {}),
+      ...(input.sourceChatId ? { sourceChatId: input.sourceChatId } : {})
+    };
+    space.uiTaskExtras[taskId] = extras;
+    bumpSpaceRevision(space);
+    saveIndex();
+    publishUiEvent('task_space.updated', { projectKey: canonicalProjectKey(space.projectPath) });
+    const tasks = await buildUiTasks(space);
+    const task = tasks.find((entry) => entry.taskId === taskId) ?? extras;
+    return { task, taskId, spaceId: space.spaceId };
+  };
+
   return {
     name: 'task-space',
     appendShareToDemand,
+    createTaskFromShare,
 
     register(app: FastifyInstance): void {
       app.get('/api/task-spaces', async () => {
@@ -3995,7 +4858,17 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
           demands: {},
           subtopics: {},
           proposals: {},
-          workerAsks: {}
+          workerAsks: {},
+          revision: 1,
+          projectOverview: { summary: '', milestones: [], notes: [], workstreams: [] },
+          uiDemandExtras: {},
+          uiTaskExtras: {},
+          uiHandoffs: {},
+          uiAgentPool: {
+            recruitingPolicy: 'confirm_permanent_allow_ephemeral',
+            defaultReviewerRoleId: null,
+            defaultVerifierRoleId: null
+          }
         };
         allowedRoots.registerRoot(projectPath);
         spaces[spaceId] = space;
@@ -4498,6 +5371,1448 @@ export function createTaskSpaceModule(options: TaskSpaceModuleOptions): TaskSpac
           presence: coalescer.getPresence(chatId),
           result
         };
+      });
+
+      // ---- L4 UI U2 project-keyed task-space bridge routes ----
+
+      app.get('/api/task-space/summaries', async () => {
+        const summaries: Array<Record<string, unknown>> = [];
+        for (const space of Object.values(spaces)) {
+          const tasks = await buildUiTasks(space);
+          const demands = Object.values(space.demands).map((demand) =>
+            buildUiDemand(space, demand, tasks)
+          );
+          const taskNeedsMe = tasks.filter(
+            (task) => (task.effectiveStatus ?? task.status) === 'needs_me'
+          ).length;
+          const demandNeedsMe = demands.filter(
+            (demand) =>
+              demand.effectiveStatus === 'awaiting_plan' ||
+              demand.effectiveStatus === 'awaiting_merge' ||
+              demand.effectiveStatus === 'blocked'
+          ).length;
+          summaries.push({
+            projectKey: canonicalProjectKey(space.projectPath),
+            displayName: space.title,
+            total: tasks.length,
+            inProgress: tasks.filter((task) => (task.effectiveStatus ?? task.status) === 'in_progress').length,
+            needsMe: taskNeedsMe + demandNeedsMe,
+            activeDemands: demands.filter(
+              (demand) => demand.status !== 'inbox' && demand.status !== 'archived'
+            ).length,
+            updatedAt: space.updatedAt
+          });
+        }
+        summaries.sort((a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt)));
+        return { ok: true, data: summaries };
+      });
+
+      app.get('/api/task-space/board', async (request) => {
+        const query = optionalRecord(request.query, 'Query parameters');
+        const space = await resolveUiSpace(query.project, request);
+        return { ok: true, data: await buildUiBoard(space) };
+      });
+
+      app.patch('/api/task-space/board', async (request) => {
+        const body = asRecord(request.body);
+        const space = await resolveUiSpace(body.project, request);
+        if (body.expectedRevision !== undefined) {
+          if (
+            typeof body.expectedRevision !== 'number' ||
+            !Number.isInteger(body.expectedRevision) ||
+            body.expectedRevision < 1
+          ) {
+            throw badRequest('expectedRevision must be a positive integer');
+          }
+          if (body.expectedRevision !== space.revision) {
+            throw conflict(
+              `Board revision conflict: expected ${body.expectedRevision}, current ${space.revision}`,
+              'revision_conflict'
+            );
+          }
+        }
+        const now = new Date().toISOString();
+        if (body.conventions !== undefined) {
+          if (typeof body.conventions !== 'object' || body.conventions === null || Array.isArray(body.conventions)) {
+            throw badRequest('conventions must be an object');
+          }
+          const rawConv = body.conventions as Record<string, unknown>;
+          if (rawConv.autonomyMode !== undefined) {
+            const mode = parseAutonomyModeStrict(rawConv.autonomyMode);
+            space.autonomyMode = mode;
+            if (space.agentPool.managerChatId) {
+              chatMetadataStore.upsert(space.agentPool.managerChatId, { autonomyMode: mode });
+            }
+          }
+          const convPatch: Record<string, unknown> = { ...rawConv };
+          delete convPatch.autonomyMode;
+          if (Array.isArray(rawConv.docPaths)) {
+            convPatch.documents = rawConv.docPaths;
+          }
+          delete convPatch.docPaths;
+          try {
+            space.conventions = applyConventionsPatch(space.conventions, convPatch);
+          } catch (err) {
+            throw badRequest(err instanceof Error ? err.message : String(err));
+          }
+          if (Array.isArray(rawConv.docPaths)) {
+            space.conventions.documents = (rawConv.docPaths as unknown[])
+              .filter((entry): entry is string => typeof entry === 'string')
+              .map((entry) => entry.trim())
+              .filter((entry) => entry.length > 0);
+            space.conventions.detectedDocuments = [...space.conventions.documents];
+          }
+        }
+        if (body.projectOverview !== undefined) {
+          if (
+            typeof body.projectOverview !== 'object' ||
+            body.projectOverview === null ||
+            Array.isArray(body.projectOverview)
+          ) {
+            throw badRequest('projectOverview must be an object');
+          }
+          const patch = body.projectOverview as Record<string, unknown>;
+          if (patch.summary !== undefined) {
+            if (typeof patch.summary !== 'string') throw badRequest('projectOverview.summary must be a string');
+            space.projectOverview.summary = patch.summary;
+          }
+          for (const key of ['milestones', 'notes', 'workstreams'] as const) {
+            if (patch[key] !== undefined) {
+              if (!Array.isArray(patch[key])) {
+                throw badRequest(`projectOverview.${key} must be an array`);
+              }
+              space.projectOverview[key] = [...(patch[key] as unknown[])];
+            }
+          }
+        }
+        if (body.managerRoleId !== undefined) {
+          if (body.managerRoleId !== null && typeof body.managerRoleId !== 'string') {
+            throw badRequest('managerRoleId must be a string or null');
+          }
+          if (typeof body.managerRoleId === 'string' && body.managerRoleId.trim().length > 0) {
+            const id = body.managerRoleId.trim();
+            if (!profiles.getProfile(id)) throw notFound(`Profile not found: ${id}`, 'profile_not_found');
+            space.agentPool.managerProfileId = id;
+            roleMetadataStore.setStudioAuthority(id, true);
+          } else {
+            space.agentPool.managerProfileId = '';
+          }
+        }
+        if (body.managerChatId !== undefined) {
+          if (body.managerChatId !== null && typeof body.managerChatId !== 'string') {
+            throw badRequest('managerChatId must be a string or null');
+          }
+          space.agentPool.managerChatId =
+            typeof body.managerChatId === 'string' && body.managerChatId.trim().length > 0
+              ? body.managerChatId.trim()
+              : null;
+        }
+        if (body.agentPool !== undefined) {
+          if (typeof body.agentPool !== 'object' || body.agentPool === null || Array.isArray(body.agentPool)) {
+            throw badRequest('agentPool must be an object');
+          }
+          const poolPatch = body.agentPool as Record<string, unknown>;
+          if (poolPatch.mode !== undefined) {
+            if (poolPatch.mode === 'selected') space.agentPool.mode = 'selected';
+            else if (poolPatch.mode === 'all_active' || poolPatch.mode === 'all') space.agentPool.mode = 'all';
+            else throw badRequest('agentPool.mode must be all_active or selected');
+          }
+          const allowedRaw = poolPatch.allowedRoleIds ?? poolPatch.allowedProfileIds;
+          if (allowedRaw !== undefined) {
+            if (!Array.isArray(allowedRaw) || allowedRaw.some((entry) => typeof entry !== 'string')) {
+              throw badRequest('agentPool.allowedRoleIds must be an array of strings');
+            }
+            space.agentPool.allowedProfileIds = [
+              ...new Set((allowedRaw as string[]).map((entry) => entry.trim()).filter(Boolean))
+            ];
+          }
+          if (poolPatch.recruitingPolicy !== undefined) {
+            if (
+              poolPatch.recruitingPolicy !== 'confirm_permanent_allow_ephemeral' &&
+              poolPatch.recruitingPolicy !== 'pool_only' &&
+              poolPatch.recruitingPolicy !== 'allow_permanent'
+            ) {
+              throw badRequest('agentPool.recruitingPolicy is invalid');
+            }
+            space.uiAgentPool.recruitingPolicy = poolPatch.recruitingPolicy;
+          }
+          for (const key of ['defaultReviewerRoleId', 'defaultVerifierRoleId'] as const) {
+            if (poolPatch[key] !== undefined) {
+              if (poolPatch[key] !== null && typeof poolPatch[key] !== 'string') {
+                throw badRequest(`agentPool.${key} must be a string or null`);
+              }
+              space.uiAgentPool[key] =
+                typeof poolPatch[key] === 'string' && (poolPatch[key] as string).trim().length > 0
+                  ? (poolPatch[key] as string).trim()
+                  : null;
+            }
+          }
+          space.agentPool.updatedAt = now;
+        }
+        bumpSpaceRevision(space);
+        saveIndex();
+        publishUiEvent('task_space.updated', { projectKey: canonicalProjectKey(space.projectPath) });
+        return { ok: true, data: await buildUiBoard(space) };
+      });
+
+      app.post('/api/task-space/demands', async (request) => {
+        const body = asRecord(request.body);
+        const space = await resolveUiSpace(body.project, request);
+        if (typeof body.title !== 'string' || body.title.trim().length === 0) {
+          throw badRequest('title must be a non-empty string');
+        }
+        if (body.briefMarkdown !== undefined && typeof body.briefMarkdown !== 'string') {
+          throw badRequest('briefMarkdown must be a string');
+        }
+        const statusRaw = typeof body.status === 'string' ? body.status : 'active';
+        const isInbox = statusRaw === 'inbox' || statusRaw === 'memo' || body.destination === 'memo';
+        const now = new Date().toISOString();
+        const demandId = `dmd_${randomUUID()}`;
+        const title = body.title.trim();
+        const goal = typeof body.goal === 'string' && body.goal.trim().length > 0 ? body.goal.trim() : title;
+        const briefMarkdown =
+          typeof body.briefMarkdown === 'string' && body.briefMarkdown.trim().length > 0
+            ? body.briefMarkdown
+            : goal;
+        let internalStatus: DemandStatus;
+        if (isInbox) internalStatus = 'memo';
+        else if (statusRaw === 'awaiting_plan') internalStatus = 'awaiting_plan';
+        else if (statusRaw === 'awaiting_merge') internalStatus = 'awaiting_merge';
+        else if (statusRaw === 'archived') internalStatus = 'archived';
+        else internalStatus = 'in_progress';
+        const demand: DemandRecord = {
+          demandId,
+          spaceId: space.spaceId,
+          title,
+          goal,
+          briefMarkdown,
+          destination: isInbox ? 'memo' : 'manager',
+          parentDemandId: null,
+          status: internalStatus,
+          planMarkdown: null,
+          planSummary: null,
+          ephemeralProfileIds: [],
+          subtopicIds: [],
+          createdAt: now,
+          updatedAt: now,
+          archivedAt: internalStatus === 'archived' ? now : null,
+          completedAt: null
+        };
+        space.demands[demandId] = demand;
+        space.uiDemandExtras[demandId] = {
+          revision: 1,
+          leadRoleId: typeof body.leadRoleId === 'string' && body.leadRoleId.trim().length > 0 ? body.leadRoleId.trim() : null,
+          isolatedExperiment: body.isolatedExperiment === true,
+          nextStepOwner: isInbox ? 'none' : 'manager',
+          nextStepText: isInbox ? '待整理' : '',
+          nextStepUpdatedAt: now,
+          ...(typeof body.planSummary === 'string' ? { planSummary: body.planSummary } : {})
+        };
+        bumpSpaceRevision(space);
+        saveIndex();
+        if (
+          !isInbox &&
+          body.dispatchToManager === true &&
+          space.agentPool.managerProfileId &&
+          profiles.getProfile(space.agentPool.managerProfileId)
+        ) {
+          try {
+            const manager = await ensureManagerChat(space);
+            await sendManagerPrompt(
+              space,
+              buildManagerDemandPrompt(space, demand, manager.chatId, 'created'),
+              { queueIfBusy: true }
+            );
+          } catch {
+            // Manager wakeup is best effort.
+          }
+        }
+        publishUiEvent('task_space.updated', { projectKey: canonicalProjectKey(space.projectPath) });
+        const tasks = await buildUiTasks(space);
+        return {
+          ok: true,
+          data: {
+            demand: buildUiDemand(space, demand, tasks),
+            demandId,
+            spaceId: space.spaceId
+          }
+        };
+      });
+
+      app.get('/api/task-space/demands/:demandId', async (request) => {
+        const demandId = requireParam(request.params, 'demandId');
+        const query = optionalRecord(request.query, 'Query parameters');
+        const { space, demand } = findUiSpaceForDemand(demandId, query.project);
+        const tasks = await buildUiTasks(space);
+        const bound = tasks.filter((task) => task.demandId === demandId);
+        return {
+          ok: true,
+          data: {
+            demand: buildUiDemand(space, demand, tasks),
+            tasks: bound,
+            shares: []
+          }
+        };
+      });
+
+      app.patch('/api/task-space/demands/:demandId', async (request) => {
+        const demandId = requireParam(request.params, 'demandId');
+        const body = asRecord(request.body);
+        const { space, demand } = findUiSpaceForDemand(demandId, body.project);
+        const extras = space.uiDemandExtras[demandId] ?? { revision: 1 };
+        if (body.expectedRevision !== undefined) {
+          if (
+            typeof body.expectedRevision !== 'number' ||
+            !Number.isInteger(body.expectedRevision) ||
+            body.expectedRevision < 1
+          ) {
+            throw badRequest('expectedRevision must be a positive integer');
+          }
+          const currentRevision =
+            typeof extras.revision === 'number' && extras.revision >= 1 ? extras.revision : 1;
+          if (body.expectedRevision !== currentRevision) {
+            throw conflict(
+              `Demand revision conflict: expected ${body.expectedRevision}, current ${currentRevision}`,
+              'revision_conflict'
+            );
+          }
+        }
+        const now = new Date().toISOString();
+        if (body.title !== undefined) {
+          if (typeof body.title !== 'string' || body.title.trim().length === 0) {
+            throw badRequest('title must be a non-empty string');
+          }
+          demand.title = body.title.trim();
+        }
+        if (body.goal !== undefined) {
+          if (typeof body.goal !== 'string') throw badRequest('goal must be a string');
+          demand.goal = body.goal.trim();
+        }
+        if (body.briefMarkdown !== undefined || body.brief !== undefined) {
+          const raw = body.briefMarkdown ?? body.brief;
+          if (typeof raw !== 'string') throw badRequest('briefMarkdown must be a string');
+          demand.briefMarkdown = raw;
+        }
+        if (body.planMarkdown !== undefined || body.plan !== undefined) {
+          const raw = body.planMarkdown ?? body.plan;
+          if (typeof raw !== 'string') throw badRequest('planMarkdown must be a string');
+          demand.planMarkdown = raw;
+        }
+        if (body.planSummary !== undefined) {
+          if (typeof body.planSummary !== 'string') throw badRequest('planSummary must be a string');
+          demand.planSummary = body.planSummary;
+        }
+        if (body.status !== undefined) {
+          const nextStatus = mapUiDemandStatusToInternal(body.status);
+          if (!nextStatus) throw badRequest('status is invalid');
+          if (nextStatus === 'memo' && demand.status !== 'memo') {
+            throw badRequest('Cannot move a demand back to inbox');
+          }
+          if (demand.status === 'memo' && nextStatus !== 'memo') {
+            demand.destination = 'manager';
+            if (nextStatus === 'in_progress') {
+              demand.status = 'in_progress';
+              demand.archivedAt = null;
+              demand.completedAt = null;
+            } else {
+              demand.status = nextStatus;
+            }
+          } else {
+            demand.status = nextStatus;
+            if (nextStatus === 'archived') {
+              demand.archivedAt = now;
+              archiveEphemeralForDemand(space, demand);
+            } else if (nextStatus === 'done') {
+              demand.completedAt = now;
+              demand.archivedAt = null;
+            } else if (nextStatus === 'in_progress') {
+              demand.archivedAt = null;
+              demand.completedAt = null;
+              roleMetadataStore.unarchiveEphemeralForDemand(demand.demandId);
+            }
+          }
+        }
+        for (const key of ['nextStepText', 'nextStepOwner', 'mergeSummary', 'autonomyModeOverride'] as const) {
+          if (body[key] !== undefined) {
+            if (body[key] !== null && typeof body[key] !== 'string') {
+              throw badRequest(`${key} must be a string or null`);
+            }
+            if (body[key] === null) delete extras[key];
+            else extras[key] = body[key];
+          }
+        }
+        if (body.nextStepText !== undefined || body.nextStepOwner !== undefined) {
+          extras.nextStepUpdatedAt = now;
+        }
+        if (body.branches !== undefined) {
+          if (!Array.isArray(body.branches) || body.branches.some((entry) => typeof entry !== 'string')) {
+            throw badRequest('branches must be an array of strings');
+          }
+          extras.branches = [...(body.branches as string[])];
+        }
+        if (body.allowPaths !== undefined) {
+          if (!Array.isArray(body.allowPaths) || body.allowPaths.some((entry) => typeof entry !== 'string')) {
+            throw badRequest('allowPaths must be an array of strings');
+          }
+          extras.allowPaths = [...(body.allowPaths as string[])];
+        }
+        if (body.isolatedExperiment !== undefined) {
+          if (typeof body.isolatedExperiment !== 'boolean') {
+            throw badRequest('isolatedExperiment must be a boolean');
+          }
+          extras.isolatedExperiment = body.isolatedExperiment;
+        }
+        if (body.leadRoleId !== undefined) {
+          if (body.leadRoleId !== null && typeof body.leadRoleId !== 'string') {
+            throw badRequest('leadRoleId must be a string or null');
+          }
+          extras.leadRoleId = body.leadRoleId;
+        }
+        extras.revision = (typeof extras.revision === 'number' ? extras.revision : 1) + 1;
+        space.uiDemandExtras[demandId] = extras;
+        demand.updatedAt = now;
+        bumpSpaceRevision(space);
+        saveIndex();
+        publishUiEvent('task_space.updated', { projectKey: canonicalProjectKey(space.projectPath) });
+        const tasks = await buildUiTasks(space);
+        return {
+          ok: true,
+          data: {
+            demand: buildUiDemand(space, demand, tasks),
+            demandId,
+            spaceId: space.spaceId
+          }
+        };
+      });
+
+      app.post('/api/task-space/demands/:demandId/gate', async (request) => {
+        const demandId = requireParam(request.params, 'demandId');
+        const body = asRecord(request.body);
+        const { space, demand } = findUiSpaceForDemand(demandId, body.project);
+        const extras = space.uiDemandExtras[demandId] ?? { revision: 1 };
+        if (body.expectedRevision !== undefined) {
+          if (
+            typeof body.expectedRevision !== 'number' ||
+            !Number.isInteger(body.expectedRevision) ||
+            body.expectedRevision < 1
+          ) {
+            throw badRequest('expectedRevision must be a positive integer');
+          }
+          const currentRevision =
+            typeof extras.revision === 'number' && extras.revision >= 1 ? extras.revision : 1;
+          if (body.expectedRevision !== currentRevision) {
+            throw conflict(
+              `Demand revision conflict: expected ${body.expectedRevision}, current ${currentRevision}`,
+              'revision_conflict'
+            );
+          }
+        }
+        const action = typeof body.action === 'string' ? body.action.trim() : '';
+        const allowedActions = [
+          'approve_plan',
+          'approve_merge',
+          'set_isolated',
+          'archive',
+          'rework',
+          'reopen'
+        ];
+        if (!allowedActions.includes(action)) {
+          throw badRequest(
+            'action must be approve_plan, approve_merge, set_isolated, archive, rework, or reopen'
+          );
+        }
+        const now = new Date().toISOString();
+        let result: Record<string, unknown> = {};
+        if (action === 'set_isolated') {
+          if (body.isolatedExperiment !== undefined && typeof body.isolatedExperiment !== 'boolean') {
+            throw badRequest('isolatedExperiment must be a boolean');
+          }
+          extras.isolatedExperiment =
+            typeof body.isolatedExperiment === 'boolean'
+              ? body.isolatedExperiment
+              : extras.isolatedExperiment !== true;
+        } else if (action === 'archive') {
+          if (demand.status === 'archived') {
+            throw conflict('Demand is already archived', 'demand_archived');
+          }
+          demand.status = 'archived';
+          demand.archivedAt = now;
+          demand.updatedAt = now;
+          archiveEphemeralForDemand(space, demand);
+        } else if (action === 'reopen') {
+          demand.status = 'in_progress';
+          demand.archivedAt = null;
+          demand.completedAt = null;
+          demand.destination = 'manager';
+          demand.updatedAt = now;
+          roleMetadataStore.unarchiveEphemeralForDemand(demand.demandId);
+          for (const subtopic of collectDemandSubtopics(space, demand.demandId)) {
+            if (subtopic.status === 'archived') {
+              subtopic.status = 'active';
+              subtopic.archivedAt = null;
+              subtopic.updatedAt = now;
+            }
+          }
+        } else if (action === 'approve_plan') {
+          const rawDraftIds = Array.isArray(body.approvedRoleDraftIds)
+            ? (body.approvedRoleDraftIds as unknown[]).filter((entry): entry is string => typeof entry === 'string')
+            : [];
+          const proposalIds = rawDraftIds.length > 0
+            ? rawDraftIds
+            : Object.values(space.proposals)
+                .filter((proposal) => proposal.demandId === demandId && proposal.status === 'pending')
+                .map((proposal) => proposal.proposalId);
+          for (const proposalId of proposalIds) {
+            const proposal = space.proposals[proposalId];
+            if (proposal && proposal.status === 'pending') approveProposal(space, proposal);
+          }
+          if (demand.status === 'awaiting_plan') {
+            result = await resolveGateInternal(space, demandId, {
+              decision: 'approve',
+              approvedProposalIds: proposalIds
+            });
+          } else {
+            demand.status = 'in_progress';
+            demand.updatedAt = now;
+            result = {
+              approved: true,
+              decision: 'approve',
+              status: demand.status,
+              approvedProposals: proposalIds
+            };
+          }
+        } else if (action === 'approve_merge') {
+          if (demand.status === 'awaiting_merge') {
+            result = await resolveGateInternal(space, demandId, {
+              decision: 'approve',
+              ...(body.archiveOnly !== undefined ? { archiveOnly: body.archiveOnly } : {}),
+              ...(typeof body.subtopicId === 'string' ? { subtopicId: body.subtopicId } : {})
+            });
+          } else {
+            demand.status = 'done';
+            demand.completedAt = now;
+            demand.archivedAt = null;
+            demand.updatedAt = now;
+            archiveEphemeralForDemand(space, demand);
+            result = { approved: true, decision: 'merge', status: demand.status };
+          }
+        } else if (action === 'rework') {
+          const feedback =
+            typeof body.summary === 'string'
+              ? body.summary
+              : typeof body.note === 'string'
+                ? body.note
+                : typeof body.feedback === 'string'
+                  ? body.feedback
+                  : '';
+          if (demand.status === 'awaiting_merge') {
+            result = await resolveGateInternal(space, demandId, {
+              decision: 'rework',
+              ...(feedback.trim().length > 0 ? { feedback } : {})
+            });
+          } else {
+            demand.status = 'in_progress';
+            demand.updatedAt = now;
+            for (const subtopic of collectDemandSubtopics(space, demand.demandId)) {
+              if (subtopic.status === 'awaiting_merge') {
+                subtopic.status = 'active';
+                subtopic.updatedAt = now;
+              }
+            }
+            result = { approved: false, decision: 'rework', status: demand.status };
+          }
+        }
+        extras.revision = (typeof extras.revision === 'number' ? extras.revision : 1) + 1;
+        space.uiDemandExtras[demandId] = extras;
+        demand.updatedAt = demand.updatedAt || now;
+        bumpSpaceRevision(space);
+        saveIndex();
+        publishUiEvent('task_space.updated', { projectKey: canonicalProjectKey(space.projectPath) });
+        const tasks = await buildUiTasks(space);
+        return {
+          ok: true,
+          data: {
+            ...result,
+            demand: buildUiDemand(space, demand, tasks),
+            demandId,
+            spaceId: space.spaceId
+          }
+        };
+      });
+
+      app.post('/api/task-space/tasks', async (request) => {
+        const body = asRecord(request.body);
+        const space = await resolveUiSpace(body.project, request);
+        if (typeof body.title !== 'string' || body.title.trim().length === 0) {
+          throw badRequest('title must be a non-empty string');
+        }
+        const demandId =
+          typeof body.demandId === 'string' && body.demandId.trim().length > 0
+            ? body.demandId.trim()
+            : null;
+        if (demandId && !space.demands[demandId]) {
+          throw notFound(`Demand not found: ${demandId}`, 'demand_not_found');
+        }
+        const now = new Date().toISOString();
+        const taskId = `tsk_${randomUUID()}`;
+        const statusRaw = typeof body.status === 'string' ? body.status : 'backlog';
+        const status =
+          statusRaw === 'backlog' ||
+          statusRaw === 'in_progress' ||
+          statusRaw === 'done' ||
+          statusRaw === 'needs_me'
+            ? statusRaw
+            : 'backlog';
+        const extras: Record<string, unknown> = {
+          taskId,
+          projectKey: canonicalProjectKey(space.projectPath),
+          title: body.title.trim(),
+          category: typeof body.category === 'string' ? body.category : 'feature',
+          status,
+          effectiveStatus: status,
+          needsMeReason: status === 'needs_me' ? (typeof body.needsMeReason === 'string' ? body.needsMeReason : 'manual') : null,
+          effectiveNeedsMeReason: status === 'needs_me' ? (typeof body.needsMeReason === 'string' ? body.needsMeReason : 'manual') : null,
+          goalSummary: typeof body.goalSummary === 'string' ? body.goalSummary : '',
+          progressSummary: typeof body.progressSummary === 'string' ? body.progressSummary : '',
+          ownerRoleId: typeof body.ownerRoleId === 'string' ? body.ownerRoleId : null,
+          activeChatId: typeof body.activeChatId === 'string' ? body.activeChatId : null,
+          activeDispatchId: null,
+          worktreePath: typeof body.worktreePath === 'string' ? body.worktreePath : null,
+          branch: typeof body.branch === 'string' ? body.branch : null,
+          subtopic: typeof body.subtopic === 'string' ? body.subtopic : null,
+          demandId,
+          dependsOnTaskIds: Array.isArray(body.dependsOnTaskIds)
+            ? body.dependsOnTaskIds.filter((entry): entry is string => typeof entry === 'string')
+            : [],
+          commitSha: typeof body.commitSha === 'string' ? body.commitSha : null,
+          verificationStatus:
+            typeof body.verificationStatus === 'string' ? body.verificationStatus : 'unverified',
+          verificationSummary:
+            typeof body.verificationSummary === 'string' ? body.verificationSummary : '',
+          sortOrder: typeof body.sortOrder === 'number' ? body.sortOrder : Date.now(),
+          revision: 1,
+          archivedAt: null,
+          createdAt: now,
+          updatedAt: now
+        };
+        space.uiTaskExtras[taskId] = extras;
+        bumpSpaceRevision(space);
+        saveIndex();
+        publishUiEvent('task_space.updated', { projectKey: canonicalProjectKey(space.projectPath) });
+        const tasks = await buildUiTasks(space);
+        const task = tasks.find((entry) => entry.taskId === taskId) ?? extras;
+        return { ok: true, data: { task, taskId, spaceId: space.spaceId } };
+      });
+
+      app.get('/api/task-space/tasks/:taskId', async (request) => {
+        const taskId = requireParam(request.params, 'taskId');
+        const query = optionalRecord(request.query, 'Query parameters');
+        const { space } = findUiSpaceForTask(taskId, query.project);
+        const tasks = await buildUiTasks(space);
+        const task = tasks.find((entry) => entry.taskId === taskId);
+        if (!task) throw notFound(`Task not found: ${taskId}`, 'task_not_found');
+        const board = await buildUiBoard(space);
+        return {
+          ok: true,
+          data: {
+            task,
+            space: board.space,
+            handoffs: space.uiHandoffs[taskId] ?? [],
+            shares: []
+          }
+        };
+      });
+
+      app.patch('/api/task-space/tasks/:taskId', async (request) => {
+        const taskId = requireParam(request.params, 'taskId');
+        const body = asRecord(request.body);
+        const { space, extras: foundExtras } = findUiSpaceForTask(taskId, body.project);
+        const extras = foundExtras ?? {};
+        if (body.expectedRevision !== undefined) {
+          if (
+            typeof body.expectedRevision !== 'number' ||
+            !Number.isInteger(body.expectedRevision) ||
+            body.expectedRevision < 1
+          ) {
+            throw badRequest('expectedRevision must be a positive integer');
+          }
+          const currentRevision =
+            typeof extras.revision === 'number' && extras.revision >= 1 ? extras.revision : 1;
+          if (body.expectedRevision !== currentRevision) {
+            throw conflict(
+              `Task revision conflict: expected ${body.expectedRevision}, current ${currentRevision}`,
+              'revision_conflict'
+            );
+          }
+        }
+        const now = new Date().toISOString();
+        const stringFields = [
+          'title',
+          'category',
+          'goalSummary',
+          'progressSummary',
+          'subtopic',
+          'commitSha',
+          'verificationStatus',
+          'verificationSummary',
+          'ownerRoleId',
+          'activeChatId',
+          'worktreePath',
+          'branch'
+        ] as const;
+        for (const key of stringFields) {
+          if (body[key] !== undefined) {
+            if (body[key] !== null && typeof body[key] !== 'string') {
+              throw badRequest(`${key} must be a string or null`);
+            }
+            extras[key] = body[key];
+          }
+        }
+        if (body.demandId !== undefined) {
+          if (body.demandId !== null && typeof body.demandId !== 'string') {
+            throw badRequest('demandId must be a string or null');
+          }
+          if (typeof body.demandId === 'string' && body.demandId.length > 0 && !space.demands[body.demandId]) {
+            throw notFound(`Demand not found: ${body.demandId}`, 'demand_not_found');
+          }
+          extras.demandId = body.demandId;
+        }
+        if (body.status !== undefined) {
+          if (
+            body.status !== 'backlog' &&
+            body.status !== 'in_progress' &&
+            body.status !== 'done' &&
+            body.status !== 'needs_me'
+          ) {
+            throw badRequest('status must be backlog, in_progress, done, or needs_me');
+          }
+          extras.status = body.status;
+          extras.effectiveStatus = body.status;
+          if (body.status !== 'needs_me' && body.needsMeReason === undefined) {
+            extras.needsMeReason = null;
+            extras.effectiveNeedsMeReason = null;
+          }
+        }
+        if (body.needsMeReason !== undefined) {
+          if (body.needsMeReason !== null && typeof body.needsMeReason !== 'string') {
+            throw badRequest('needsMeReason must be a string or null');
+          }
+          extras.needsMeReason = body.needsMeReason;
+          extras.effectiveNeedsMeReason = body.needsMeReason;
+        }
+        if (body.dependsOnTaskIds !== undefined) {
+          if (
+            !Array.isArray(body.dependsOnTaskIds) ||
+            body.dependsOnTaskIds.some((entry) => typeof entry !== 'string')
+          ) {
+            throw badRequest('dependsOnTaskIds must be an array of strings');
+          }
+          extras.dependsOnTaskIds = [...(body.dependsOnTaskIds as string[])];
+        }
+        if (body.archived === true) {
+          extras.archivedAt = now;
+        } else if (body.archived === false) {
+          extras.archivedAt = null;
+        }
+        if (body.archivedAt !== undefined) {
+          if (body.archivedAt !== null && typeof body.archivedAt !== 'string') {
+            throw badRequest('archivedAt must be a string or null');
+          }
+          extras.archivedAt = body.archivedAt;
+        }
+        extras.revision = (typeof extras.revision === 'number' ? extras.revision : 1) + 1;
+        extras.updatedAt = now;
+        space.uiTaskExtras[taskId] = extras;
+        bumpSpaceRevision(space);
+        saveIndex();
+        publishUiEvent('task_space.updated', { projectKey: canonicalProjectKey(space.projectPath) });
+        const tasks = await buildUiTasks(space);
+        const task = tasks.find((entry) => entry.taskId === taskId) ?? extras;
+        return { ok: true, data: { task, taskId, spaceId: space.spaceId } };
+      });
+
+      app.post('/api/task-space/tasks/:taskId/handoff', async (request) => {
+        const taskId = requireParam(request.params, 'taskId');
+        const body = asRecord(request.body);
+        const { space, extras: foundExtras } = findUiSpaceForTask(taskId, body.project);
+        const extras = foundExtras ?? {};
+        if (body.expectedRevision !== undefined) {
+          if (
+            typeof body.expectedRevision !== 'number' ||
+            !Number.isInteger(body.expectedRevision) ||
+            body.expectedRevision < 1
+          ) {
+            throw badRequest('expectedRevision must be a positive integer');
+          }
+          const currentRevision =
+            typeof extras.revision === 'number' && extras.revision >= 1 ? extras.revision : 1;
+          if (body.expectedRevision !== currentRevision) {
+            throw conflict(
+              `Task revision conflict: expected ${body.expectedRevision}, current ${currentRevision}`,
+              'revision_conflict'
+            );
+          }
+        }
+        const kind = typeof body.kind === 'string' ? body.kind.trim() : '';
+        const allowedKinds = [
+          'assign_manager',
+          'assign_role',
+          'role_relay',
+          'human_reply',
+          'human_takeover',
+          'review_verdict'
+        ];
+        if (!allowedKinds.includes(kind)) {
+          throw badRequest(`kind must be one of ${allowedKinds.join(', ')}`);
+        }
+        const now = new Date().toISOString();
+        const previousActiveChatId =
+          typeof extras.activeChatId === 'string' && extras.activeChatId.length > 0
+            ? extras.activeChatId
+            : null;
+        const toRoleId =
+          typeof body.toRoleId === 'string' && body.toRoleId.trim().length > 0
+            ? body.toRoleId.trim()
+            : kind === 'assign_manager'
+              ? space.agentPool.managerProfileId || 'manager'
+              : typeof extras.ownerRoleId === 'string'
+                ? extras.ownerRoleId
+                : null;
+        const toChatId =
+          typeof body.toChatId === 'string' && body.toChatId.trim().length > 0
+            ? body.toChatId.trim()
+            : null;
+        let branch = typeof extras.branch === 'string' ? extras.branch : null;
+        let worktreePath = typeof extras.worktreePath === 'string' ? extras.worktreePath : null;
+        let activeChatId = toChatId ?? (typeof extras.activeChatId === 'string' ? extras.activeChatId : null);
+        if (kind === 'assign_manager' && !activeChatId && space.agentPool.managerProfileId && profiles.getProfile(space.agentPool.managerProfileId)) {
+          try {
+            const manager = await ensureManagerChat(space);
+            activeChatId = manager.chatId;
+          } catch {
+            // Manager chat creation is best effort.
+          }
+        }
+        if (body.createWorktree === true && kind !== 'human_takeover') {
+          const baseBranch =
+            typeof body.baseBranch === 'string' && body.baseBranch.trim().length > 0
+              ? body.baseBranch.trim()
+              : space.conventions.baseBranch;
+          const branchName =
+            typeof body.branch === 'string' && body.branch.trim().length > 0
+              ? body.branch.trim()
+              : `${space.conventions.branchPrefix || 'feat/'}${slugifySubtopic(
+                  typeof extras.title === 'string' ? extras.title : taskId
+                )}-${taskId.slice(-6)}`;
+          const targetPath = path.join(worktreesRoot, slugSafePart(space.spaceId), taskId);
+          const created = await createWorktree(space.projectPath, targetPath, branchName, baseBranch);
+          if (!created.ok) {
+            throw conflict(created.error ?? 'Unable to create worktree', 'worktree_error');
+          }
+          branch = branchName;
+          worktreePath = targetPath;
+          try {
+            allowedRoots.registerRoot(targetPath);
+          } catch {
+            // Ignore registration failure.
+          }
+          if (!activeChatId && typeof chatPort?.createChat === 'function') {
+            try {
+              const createdChat = await chatPort.createChat({
+                ...(toRoleId ? { profileId: toRoleId } : {}),
+                cwd: targetPath,
+                title:
+                  typeof extras.title === 'string' && extras.title.length > 0
+                    ? `${extras.title} · ${toRoleId ?? 'worker'}`
+                    : undefined,
+                spaceId: space.spaceId,
+                demandId: typeof extras.demandId === 'string' ? extras.demandId : null,
+                subtopic: typeof extras.subtopic === 'string' ? extras.subtopic : null,
+                branch: branchName,
+                worktreePath: targetPath,
+                repoRoot: canonicalProjectKey(space.projectPath),
+                isWorktree: true,
+                roleKind: toRoleId === 'manager' ? 'manager' : 'worker'
+              });
+              activeChatId = createdChat.chatId;
+            } catch {
+              // Chat creation is best effort.
+            }
+          }
+        } else if (typeof body.worktreePath === 'string' && body.worktreePath.trim().length > 0) {
+          worktreePath = body.worktreePath.trim();
+        }
+        if (toRoleId) extras.ownerRoleId = toRoleId;
+        if (activeChatId) extras.activeChatId = activeChatId;
+        if (branch) extras.branch = branch;
+        if (worktreePath) extras.worktreePath = worktreePath;
+        if (typeof body.subtopic === 'string' && body.subtopic.trim().length > 0) {
+          extras.subtopic = body.subtopic.trim();
+        }
+        if (kind === 'human_reply') {
+          extras.status = 'in_progress';
+          extras.effectiveStatus = 'in_progress';
+          extras.needsMeReason = null;
+          extras.effectiveNeedsMeReason = null;
+          if (typeof body.note === 'string' && body.note.trim().length > 0) {
+            extras.progressSummary = body.note.trim();
+          }
+        } else if (kind === 'human_takeover') {
+          extras.status = 'in_progress';
+          extras.effectiveStatus = 'in_progress';
+          extras.needsMeReason = null;
+          extras.effectiveNeedsMeReason = null;
+          if (typeof body.note === 'string' && body.note.trim().length > 0) {
+            extras.progressSummary = body.note.trim();
+          }
+        } else if (kind === 'review_verdict') {
+          const verdict = typeof body.verdict === 'string' ? body.verdict.trim().toLowerCase() : 'approve';
+          if (verdict === 'rework' || verdict === 'reject') {
+            extras.status = 'in_progress';
+            extras.effectiveStatus = 'in_progress';
+            extras.verificationStatus = 'failed';
+            extras.needsMeReason = null;
+            extras.effectiveNeedsMeReason = null;
+          } else {
+            extras.status = 'done';
+            extras.effectiveStatus = 'done';
+            extras.verificationStatus = 'passed';
+            extras.needsMeReason = null;
+            extras.effectiveNeedsMeReason = null;
+          }
+        } else if (
+          extras.status === 'backlog' ||
+          extras.status === 'needs_me' ||
+          extras.status === undefined
+        ) {
+          extras.status = 'in_progress';
+          extras.effectiveStatus = 'in_progress';
+          extras.needsMeReason = null;
+          extras.effectiveNeedsMeReason = null;
+        }
+        let shareId: string | null = null;
+        if (body.shareSourceChat === true && options.sharePort && previousActiveChatId && activeChatId) {
+          try {
+            const share = await options.sharePort.createShare({
+              chatId: previousActiveChatId,
+              mode: 'summary_and_index',
+              targetKind: 'chat',
+              targetChatId: activeChatId,
+              deliveryMode: 'stage_draft',
+              title: `任务交接 · ${typeof extras.title === 'string' ? extras.title : taskId}`
+            });
+            shareId = share.shareId;
+          } catch {
+            shareId = null;
+          }
+        }
+        const handoff: UiHandoffRecord = {
+          handoffId: `hof_${randomUUID()}`,
+          taskId,
+          kind,
+          fromActor: typeof body.fromActor === 'string' ? body.fromActor : 'human',
+          ...(toRoleId ? { toRoleId } : {}),
+          ...(typeof body.note === 'string' ? { note: body.note } : {}),
+          ...(branch ? { branch } : {}),
+          ...(worktreePath ? { worktreePath } : {}),
+          ...(shareId ? { shareId } : {}),
+          createdAt: now
+        };
+        const existingHandoffs = space.uiHandoffs[taskId] ?? [];
+        space.uiHandoffs[taskId] = [...existingHandoffs, handoff];
+        extras.revision = (typeof extras.revision === 'number' ? extras.revision : 1) + 1;
+        extras.updatedAt = now;
+        space.uiTaskExtras[taskId] = extras;
+        bumpSpaceRevision(space);
+        saveIndex();
+        publishUiEvent('task_space.updated', { projectKey: canonicalProjectKey(space.projectPath) });
+        if (activeChatId) {
+          publishChatEvent(activeChatId, {
+            kind: 'chat_updated',
+            sessionId: activeChatId,
+            timestamp: now
+          });
+          publishUiEvent('chats.changed', { chatId: activeChatId });
+        }
+        const tasks = await buildUiTasks(space);
+        const task = tasks.find((entry) => entry.taskId === taskId) ?? extras;
+        return {
+          ok: true,
+          data: {
+            task,
+            handoff,
+            handoffs: space.uiHandoffs[taskId],
+            shareId,
+            taskId,
+            spaceId: space.spaceId
+          }
+        };
+      });
+
+      app.get('/api/task-space/ephemeral-roles', async (request) => {
+        const query = optionalRecord(request.query, 'Query parameters');
+        const projectSpace =
+          typeof query.project === 'string' && query.project.trim().length > 0
+            ? findUiSpaceByProject(query.project)
+            : null;
+        const items: Array<Record<string, unknown>> = [];
+        for (const entry of roleMetadataStore.list()) {
+          if (!entry.ephemeral) continue;
+          const profile = profiles.getProfile(entry.profileId);
+          let demandStatus: string | null = null;
+          let spaceId: string | null = entry.ephemeral.spaceId;
+          let projectKey: string | null = null;
+          if (projectSpace) {
+            if (entry.ephemeral.spaceId !== projectSpace.spaceId) continue;
+            spaceId = projectSpace.spaceId;
+            projectKey = canonicalProjectKey(projectSpace.projectPath);
+            const demand = projectSpace.demands[entry.ephemeral.demandId];
+            demandStatus = demand ? mapDemandStatusToUi(demand.status) : null;
+          } else {
+            const owning = spaces[entry.ephemeral.spaceId];
+            if (owning) {
+              projectKey = canonicalProjectKey(owning.projectPath);
+              const demand = owning.demands[entry.ephemeral.demandId];
+              demandStatus = demand ? mapDemandStatusToUi(demand.status) : null;
+            }
+          }
+          items.push({
+            roleId: entry.profileId,
+            name: profile?.name ?? entry.profileId,
+            avatar: profile?.avatar ?? null,
+            projectKey,
+            spaceId,
+            demandId: entry.ephemeral.demandId,
+            demandTitle: entry.ephemeral.demandTitle,
+            demandStatus,
+            archived: entry.ephemeral.archived === true || entry.archived === true
+          });
+        }
+        return { ok: true, data: { items } };
+      });
+
+      app.post('/api/task-space/agent-pool/promote-role', async (request) => {
+        const body = asRecord(request.body);
+        const roleId = typeof body.roleId === 'string' ? body.roleId.trim() : '';
+        if (!roleId) throw badRequest('roleId is required');
+        const space = body.project !== undefined ? await resolveUiSpace(body.project, request) : null;
+        const profile = profiles.getProfile(roleId);
+        if (!profile) throw notFound(`Profile not found: ${roleId}`, 'profile_not_found');
+        roleMetadataStore.clearEphemeral(roleId);
+        roleMetadataStore.update(roleId, { archived: false });
+        if (space && !space.agentPool.allowedProfileIds.includes(roleId)) {
+          space.agentPool.allowedProfileIds.push(roleId);
+          space.agentPool.updatedAt = new Date().toISOString();
+          bumpSpaceRevision(space);
+          saveIndex();
+        }
+        publishUiEvent('catalog.changed', { resource: 'roles' });
+        if (space) {
+          publishUiEvent('task_space.updated', {
+            projectKey: canonicalProjectKey(space.projectPath)
+          });
+        }
+        return {
+          ok: true,
+          data: {
+            promoted: true,
+            roleId,
+            profile,
+            ...(space ? { projectKey: canonicalProjectKey(space.projectPath) } : {})
+          }
+        };
+      });
+
+      // ---- 7 browser-safe /api/cli/* orchestration routes ----
+
+      app.get('/api/cli/worktrees/peer-bindings', async () => {
+        const bindings: Record<string, Record<string, unknown>> = {};
+        for (const metadata of chatMetadataStore.list()) {
+          if (
+            !metadata.branch &&
+            !metadata.repoRoot &&
+            !metadata.subtopic &&
+            !metadata.worktreePath
+          ) {
+            continue;
+          }
+          bindings[metadata.sessionId] = {
+            branch: metadata.branch,
+            repoRoot: metadata.repoRoot,
+            subtopic: metadata.subtopic,
+            worktreePath: metadata.worktreePath,
+            isWorktree: metadata.isWorktree
+          };
+        }
+        return { ok: true, data: { bindings } };
+      });
+
+      app.get('/api/cli/worktrees/peers', async (request) => {
+        const query = optionalRecord(request.query, 'Query parameters');
+        const projectRaw = typeof query.project === 'string' ? query.project.trim() : '';
+        const branch = typeof query.branch === 'string' ? query.branch.trim() : '';
+        const subtopicName =
+          typeof query.subtopic === 'string' && query.subtopic.trim().length > 0
+            ? query.subtopic.trim()
+            : null;
+        if (!branch) throw badRequest('branch query parameter is required');
+        const projectKey = projectRaw ? canonicalProjectKey(projectRaw) : null;
+        let worktreePath: string | null = null;
+        let worktreeExists = false;
+        for (const space of Object.values(spaces)) {
+          if (projectKey && canonicalProjectKey(space.projectPath) !== projectKey) continue;
+          for (const subtopic of Object.values(space.subtopics)) {
+            if (subtopic.branch !== branch) continue;
+            if (subtopicName && subtopic.title !== subtopicName) continue;
+            worktreePath = subtopic.worktreePath;
+            worktreeExists = !subtopic.worktreeRemoved && fs.existsSync(path.join(subtopic.worktreePath, '.git'));
+            break;
+          }
+          if (worktreePath) break;
+        }
+        const peers: Array<Record<string, unknown>> = [];
+        const ws = workspace;
+        const states = ws ? await ws.sessionStore.listSessions() : [];
+        const seen = new Set<string>();
+        for (const state of states) {
+          const metadata = chatMetadataStore.get(state.sessionId);
+          if (!metadata) continue;
+          if (metadata.branch !== branch) continue;
+          if (subtopicName && metadata.subtopic !== subtopicName) continue;
+          if (projectKey) {
+            const repo = metadata.repoRoot ? canonicalProjectKey(metadata.repoRoot) : null;
+            const cwd = metadata.workspaceCwd ? canonicalProjectKey(metadata.workspaceCwd) : null;
+            if (repo !== projectKey && cwd !== projectKey && !metadata.worktreePath) continue;
+            if (metadata.worktreePath && !worktreePath) worktreePath = metadata.worktreePath;
+          }
+          if (seen.has(state.sessionId)) continue;
+          seen.add(state.sessionId);
+          const profileId =
+            metadata.baseProfileId ??
+            (state.profileId && !state.profileId.startsWith('__chat_perm__') ? state.profileId : 'assistant');
+          const profile = profiles.getProfile(profileId);
+          peers.push({
+            chatId: state.sessionId,
+            roleId: profileId,
+            roleName: profile?.name ?? profileId,
+            roleAvatar: profile?.avatar ?? null,
+            permissionMode: mapPermissionMode(profile),
+            title: metadata.title || '未命名对话',
+            subtopic: metadata.subtopic,
+            branch: metadata.branch,
+            directory: metadata.unbound ? null : (metadata.workspaceCwd ?? state.cwd),
+            status: metadata.archived ? 'archived' : runtimeStatus.isRunning(state.sessionId) ? 'running' : 'active',
+            turnCount: state.turnCount ?? 0,
+            updatedAt: metadata.updatedAt || state.updatedAt
+          });
+        }
+        if (worktreePath && !worktreeExists) {
+          worktreeExists = fs.existsSync(path.join(worktreePath, '.git'));
+        }
+        return {
+          ok: true,
+          data: {
+            project: projectKey ?? projectRaw,
+            branch,
+            worktreeExists,
+            worktreePath,
+            peers
+          }
+        };
+      });
+
+      const collectBranchChats = async (input: {
+        readonly project?: unknown;
+        readonly branch: string;
+        readonly subtopic?: string | null;
+        readonly chatIds?: unknown;
+      }): Promise<{
+        readonly space: StoredTaskSpace | null;
+        readonly subtopic: SubtopicRecord | null;
+        readonly chatIds: string[];
+        readonly worktreePath: string | null;
+      }> => {
+        const projectKey =
+          typeof input.project === 'string' && input.project.trim().length > 0
+            ? canonicalProjectKey(input.project.trim())
+            : null;
+        let space: StoredTaskSpace | null = null;
+        let subtopic: SubtopicRecord | null = null;
+        for (const candidate of Object.values(spaces)) {
+          if (projectKey && canonicalProjectKey(candidate.projectPath) !== projectKey) continue;
+          for (const entry of Object.values(candidate.subtopics)) {
+            if (entry.branch !== input.branch) continue;
+            if (input.subtopic && entry.title !== input.subtopic) continue;
+            space = candidate;
+            subtopic = entry;
+            break;
+          }
+          if (subtopic) break;
+        }
+        const explicitIds = Array.isArray(input.chatIds)
+          ? (input.chatIds as unknown[]).filter((entry): entry is string => typeof entry === 'string' && entry.length > 0)
+          : null;
+        const ids = new Set<string>();
+        if (explicitIds && explicitIds.length > 0) {
+          for (const id of explicitIds) ids.add(id);
+        } else {
+          for (const metadata of chatMetadataStore.list()) {
+            if (metadata.branch !== input.branch) continue;
+            if (input.subtopic && metadata.subtopic !== input.subtopic) continue;
+            if (projectKey) {
+              const repo = metadata.repoRoot ? canonicalProjectKey(metadata.repoRoot) : null;
+              const cwd = metadata.workspaceCwd ? canonicalProjectKey(metadata.workspaceCwd) : null;
+              if (repo !== projectKey && cwd !== projectKey) continue;
+            }
+            ids.add(metadata.sessionId);
+          }
+          if (subtopic) {
+            for (const peer of Object.values(subtopic.sessions)) ids.add(peer.chatId);
+          }
+        }
+        return {
+          space,
+          subtopic,
+          chatIds: [...ids],
+          worktreePath: subtopic?.worktreePath ?? null
+        };
+      };
+
+      app.post('/api/cli/worktrees/archive-branch', async (request) => {
+        const body = asRecord(request.body);
+        const branch = typeof body.branch === 'string' ? body.branch.trim() : '';
+        if (!branch) throw badRequest('branch is required');
+        const target = await collectBranchChats({
+          project: body.project,
+          branch,
+          subtopic: typeof body.subtopic === 'string' ? body.subtopic : null,
+          chatIds: body.chatIds
+        });
+        const now = new Date().toISOString();
+        const archivedChatIds: string[] = [];
+        for (const chatId of target.chatIds) {
+          const metadata = chatMetadataStore.get(chatId);
+          if (!metadata) continue;
+          if (!metadata.archived) {
+            chatMetadataStore.upsert(chatId, {
+              archived: true,
+              revision: metadata.revision + 1,
+              updatedAt: now
+            });
+          }
+          publishChatEvent(chatId, {
+            kind: 'chat_updated',
+            sessionId: chatId,
+            timestamp: now
+          });
+          publishUiEvent('chats.changed', { chatId });
+          archivedChatIds.push(chatId);
+        }
+        let worktreeReleased = false;
+        let releaseSkipReason: string | undefined;
+        if (body.releaseWorktree === true) {
+          const subtopic = target.subtopic;
+          const worktreePath = target.worktreePath;
+          if (subtopic && target.space && worktreePath) {
+            const busy =
+              Object.values(subtopic.sessions).some((peer) => runtimeStatus.isRunning(peer.chatId)) ||
+              [...target.chatIds].some((chatId) => runtimeStatus.isRunning(chatId));
+            if (busy) {
+              releaseSkipReason = 'worktree_busy';
+            } else if (fs.existsSync(path.join(worktreePath, '.git'))) {
+              const status = await runGit(worktreePath, ['status', '--porcelain']);
+              if (status.code === 0 && status.stdout.trim().length > 0) {
+                releaseSkipReason = 'worktree_dirty';
+              } else {
+                await removeWorktree(target.space.projectPath, worktreePath);
+                subtopic.worktreeRemoved = true;
+                subtopic.updatedAt = now;
+                worktreeReleased = true;
+              }
+            } else {
+              await removeWorktree(target.space.projectPath, worktreePath);
+              subtopic.worktreeRemoved = true;
+              subtopic.updatedAt = now;
+              worktreeReleased = true;
+            }
+            if (worktreeReleased || releaseSkipReason) {
+              bumpSpaceRevision(target.space);
+              saveIndex();
+            }
+          }
+        }
+        publishUiEvent('task_space.updated', {
+          ...(target.space ? { projectKey: canonicalProjectKey(target.space.projectPath) } : {})
+        });
+        return {
+          ok: true,
+          data: {
+            archivedChatIds,
+            worktreeReleased,
+            ...(releaseSkipReason ? { releaseSkipReason } : {})
+          }
+        };
+      });
+
+      app.post('/api/cli/worktrees/recall-branch', async (request) => {
+        const body = asRecord(request.body);
+        const branch = typeof body.branch === 'string' ? body.branch.trim() : '';
+        if (!branch) throw badRequest('branch is required');
+        const target = await collectBranchChats({
+          project: body.project,
+          branch,
+          subtopic: typeof body.subtopic === 'string' ? body.subtopic : null,
+          chatIds: body.chatIds
+        });
+        const now = new Date().toISOString();
+        let rehydrated = false;
+        if (target.subtopic && target.space) {
+          const subtopic = target.subtopic;
+          if (subtopic.worktreeRemoved || !fs.existsSync(path.join(subtopic.worktreePath, '.git'))) {
+            const reattached = await reattachWorktree(
+              target.space.projectPath,
+              subtopic.worktreePath,
+              subtopic.branch
+            );
+            if (reattached.ok) {
+              rehydrated = reattached.recreated || subtopic.worktreeRemoved;
+              subtopic.worktreeRemoved = false;
+              subtopic.status = 'active';
+              subtopic.archivedAt = null;
+              subtopic.updatedAt = now;
+            }
+          }
+          if (target.space.demands[subtopic.demandId]) {
+            const demand = target.space.demands[subtopic.demandId]!;
+            if (demand.status === 'archived' || demand.status === 'done') {
+              demand.status = 'in_progress';
+              demand.archivedAt = null;
+              demand.completedAt = null;
+              demand.updatedAt = now;
+              roleMetadataStore.unarchiveEphemeralForDemand(demand.demandId);
+            }
+          }
+          bumpSpaceRevision(target.space);
+          saveIndex();
+        }
+        const recalledChatIds: string[] = [];
+        for (const chatId of target.chatIds) {
+          const metadata = chatMetadataStore.get(chatId);
+          if (!metadata) continue;
+          const nextWorktreePath =
+            metadata.worktreePath ?? target.worktreePath ?? null;
+          chatMetadataStore.upsert(chatId, {
+            archived: false,
+            revision: metadata.revision + 1,
+            updatedAt: now,
+            ...(nextWorktreePath
+              ? {
+                  unbound: false,
+                  workspaceCwd: nextWorktreePath,
+                  worktreePath: nextWorktreePath,
+                  branch: metadata.branch ?? branch,
+                  repoRoot: metadata.repoRoot ?? (target.space ? canonicalProjectKey(target.space.projectPath) : metadata.repoRoot),
+                  isWorktree: metadata.isWorktree || target.subtopic !== null
+                }
+              : {})
+          });
+          if (nextWorktreePath && workspace) {
+            try {
+              const state = await workspace.sessionStore.loadSessionState(chatId);
+              if (state) {
+                await workspace.sessionStore.saveSessionState(chatId, {
+                  ...state,
+                  cwd: nextWorktreePath,
+                  updatedAt: now
+                });
+              }
+            } catch {
+              // Best-effort session cwd sync.
+            }
+          }
+          publishChatEvent(chatId, {
+            kind: 'chat_updated',
+            sessionId: chatId,
+            timestamp: now
+          });
+          publishUiEvent('chats.changed', { chatId });
+          recalledChatIds.push(chatId);
+        }
+        const primaryChatId = recalledChatIds[0] ?? null;
+        if (recalledChatIds.length === 1 && typeof body.prompt === 'string' && body.prompt.trim().length > 0) {
+          try {
+            await chatPort?.ensureAttached?.(recalledChatIds[0]!);
+            await chatPort?.sendMessage(recalledChatIds[0]!, body.prompt.trim(), {
+              deliveryMode: 'send'
+            });
+          } catch {
+            // Prompt wakeup is best effort.
+          }
+        }
+        publishUiEvent('task_space.updated', {
+          ...(target.space ? { projectKey: canonicalProjectKey(target.space.projectPath) } : {})
+        });
+        return {
+          ok: true,
+          data: {
+            recalledChatIds,
+            primaryChatId,
+            worktreePath: target.worktreePath,
+            rehydrated
+          }
+        };
+      });
+
+      app.post('/api/cli/orchestration/presence', async (request) => {
+        const body = asRecord(request.body);
+        if (typeof body.chatId !== 'string' || body.chatId.trim().length === 0) {
+          throw badRequest('chatId is required');
+        }
+        if (typeof body.active !== 'boolean') throw badRequest('active must be a boolean');
+        const chatId = body.chatId.trim();
+        await coalescer.setPresence(
+          chatId,
+          body.active,
+          typeof body.reason === 'string' ? body.reason : null
+        );
+        return {
+          ok: true,
+          data: { ok: true, parkedCount: coalescer.getInboxCount(chatId) }
+        };
+      });
+
+      app.get('/api/cli/orchestration/inbox', async (request) => {
+        const query = optionalRecord(request.query, 'Query parameters');
+        const chatId = typeof query.chatId === 'string' ? query.chatId.trim() : '';
+        if (!chatId) throw badRequest('chatId query parameter is required');
+        let runningDispatchesCount = 0;
+        for (const space of Object.values(spaces)) {
+          for (const subtopic of Object.values(space.subtopics)) {
+            for (const peer of Object.values(subtopic.sessions)) {
+              if (peer.status === 'running' || runtimeStatus.isRunning(peer.chatId)) {
+                runningDispatchesCount += 1;
+              }
+            }
+          }
+        }
+        return {
+          ok: true,
+          data: {
+            parkedCount: coalescer.getInboxCount(chatId),
+            runningDispatchesCount
+          }
+        };
+      });
+
+      app.post('/api/cli/orchestration/inbox/flush', async (request) => {
+        const body = asRecord(request.body);
+        if (typeof body.chatId !== 'string' || body.chatId.trim().length === 0) {
+          throw badRequest('chatId is required');
+        }
+        const chatId = body.chatId.trim();
+        const result = await coalescer.flush(chatId, 'manual', true);
+        publishUiEvent('chats.changed', { chatId });
+        return { ok: true, data: result };
       });
 
       registerTaskSpaceCliRoutes(app, { handleCli });

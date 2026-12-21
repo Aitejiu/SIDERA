@@ -747,6 +747,20 @@ export function createConnectionsModule(options: ConnectionsModuleOptions): Conn
       });
 
       app.post('/api/mcp/probe', async (request) => {
+        const rawPeerToken = request.headers['x-sidera-peer-token'];
+        const peerToken = Array.isArray(rawPeerToken) ? rawPeerToken[0] : rawPeerToken;
+        if (typeof peerToken === 'string' && peerToken.trim().length > 0) {
+          throw forbidden(
+            'Host-management actions cannot be invoked across machines',
+            'federation_host_action_forbidden'
+          );
+        }
+        if (request.accessContext?.authMode !== 'local_loopback') {
+          throw forbidden(
+            'MCP probing requires local loopback access',
+            'local_owner_required'
+          );
+        }
         const body = optionalRecord(request.body);
         let target: string | McpServerRecord;
         if (typeof body.resourceId === 'string' && body.resourceId.trim().length > 0) {
