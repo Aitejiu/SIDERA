@@ -468,4 +468,72 @@ describe('L4-V2-B workspace-terminal module', () => {
     expect(exit).not.toBeNull();
     expect(output.join('')).toContain('SIDERA_PTY_OK');
   }, 12_000);
+  it('forwards SIGHUP to the detached login shell process group and kills background children after close', async () => {
+    const cwd = makeTempDir('sdr-real-pty-bg-');
+    const spawner = createDefaultPtySpawner();
+    const output: string[] = [];
+    let exit: PtyExitEvent | null = null;
+    const handle = spawner.spawn({
+      shell: '/bin/sh',
+      args: ['-l'],
+      cwd,
+      env: {
+        PATH: process.env.PATH ?? '/usr/bin:/bin',
+        HOME: cwd,
+        LANG: process.env.LANG ?? 'C.UTF-8',
+        TERM: 'xterm-256color',
+        COLORTERM: 'truecolor'
+      },
+      cols: 80,
+      rows: 24
+    });
+    let backgroundPid: number | null = null;
+    handle.onData((chunk) => output.push(String(chunk)));
+    handle.onExit((event) => {
+      exit = event;
+    });
+    handle.writeInput('sleep 30 >/dev/null 2>&1 & echo SIDERA_BG_PID:$!\n');
+    const started = Date.now();
+    while (backgroundPid === null && Date.now() - started < 6000) {
+      const match = /SIDERA_BG_PID:(\d+)/.exec(output.join('').replace(/\u001b\[[0-9;?]*[A-Za-z]/g, ''));
+      if (match?.[1]) backgroundPid = Number(match[1]);
+      else await new Promise((resolve) => setTimeout(resolve, 30));
+    }
+    expect(backgroundPid).not.toBeNull();
+    const pid = backgroundPid!;
+    let alive = true;
+    try {
+      process.kill(pid, 0);
+    } catch {
+      alive = false;
+    }
+    expect(alive).toBe(true);
+    handle.terminateGroup('SIGHUP');
+    try {
+      const exitStarted = Date.now();
+      while (exit === null && Date.now() - exitStarted < 3000) {
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+      expect(exit).not.toBeNull();
+      const killStarted = Date.now();
+      let stillAlive = true;
+      while (stillAlive && Date.now() - killStarted < 4000) {
+        try {
+          process.kill(pid, 0);
+          await new Promise((resolve) => setTimeout(resolve, 25));
+        } catch {
+          stillAlive = false;
+        }
+      }
+      expect(stillAlive).toBe(false);
+    } finally {
+      try {
+        process.kill(pid, 'SIGKILL');
+      } catch {
+        // Already terminated by the SIGHUP forwarding path.
+      }
+      handle.terminateGroup('SIGKILL');
+    }
+  }, 15_000);
+
 });

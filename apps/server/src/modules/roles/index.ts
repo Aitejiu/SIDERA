@@ -171,7 +171,9 @@ export function createRolesModule(options: RolesModuleOptions): RolesModule {
 
     register(app: FastifyInstance): void {
       app.get('/api/roles', async () => ({
-        roles: profiles.listProfiles(),
+        roles: profiles
+          .listProfiles()
+          .filter((profile) => !profile.id.startsWith('__chat_perm__')),
         avatars: PIXEL_AVATARS
       }));
 

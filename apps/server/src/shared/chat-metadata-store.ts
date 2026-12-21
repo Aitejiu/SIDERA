@@ -2,6 +2,7 @@ import path from 'node:path';
 import { readJsonFile, writeJsonAtomic0600 } from './atomic-json.js';
 
 export type AutonomyMode = 'plan_then_merge_gate' | 'auto_until_merge_gate' | 'full_local_auto';
+export type ChatPermissionMode = 'full-access' | 'read-only' | 'inherit';
 
 export interface RuntimeSwitchNotice {
   readonly fromRuntimeId: string;
@@ -53,6 +54,8 @@ export interface ChatMetadata {
   repoRoot: string | null;
   isWorktree: boolean;
   roleKind: string | null;
+  baseProfileId: string | null;
+  permissionMode: ChatPermissionMode | null;
   autonomyMode: AutonomyMode | null;
   lastReadAt: string | null;
   unreadCompletedAt: string | null;
@@ -164,6 +167,12 @@ function normalizeEntry(
     record.autonomyMode === 'full_local_auto'
       ? record.autonomyMode
       : null;
+  const permissionMode: ChatPermissionMode | null =
+    record.permissionMode === 'full-access' ||
+    record.permissionMode === 'read-only' ||
+    record.permissionMode === 'inherit'
+      ? record.permissionMode
+      : null;
   const shellRecords = Array.isArray(record.shellRecords)
     ? record.shellRecords
         .map(normalizeShellRecord)
@@ -197,6 +206,8 @@ function normalizeEntry(
     repoRoot: stringOrNull(record.repoRoot),
     isWorktree: record.isWorktree === true,
     roleKind: stringOrNull(record.roleKind),
+    baseProfileId: stringOrNull(record.baseProfileId),
+    permissionMode,
     autonomyMode: autonomy,
     lastReadAt: stringOrNull(record.lastReadAt),
     unreadCompletedAt: stringOrNull(record.unreadCompletedAt),

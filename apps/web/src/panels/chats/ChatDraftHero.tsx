@@ -8,6 +8,8 @@ import type {
   RuntimeOverviewEntry
 } from '../../shared/types';
 import { Modal, Pick, type PickOption } from '../../shared/ui';
+import type { ComposerPermissionMode } from './ComposerBanners';
+import { PERMISSION_OPTIONS } from './useComposerBackend';
 
 export interface ChatDraftHeroProps {
   readonly authMode: AuthMode;
@@ -26,6 +28,8 @@ export interface ChatDraftHeroProps {
   readonly onDirectoryChange: (next: { readonly unbound: boolean; readonly cwd: string }) => void;
   readonly busy: boolean;
   readonly onSend: () => Promise<void> | void;
+  readonly permissionMode: ComposerPermissionMode;
+  readonly onPermissionModeChange: (mode: ComposerPermissionMode) => void;
 }
 
 function deriveDraftRuntimeOptions(
@@ -144,6 +148,12 @@ export function ChatDraftHero(props: ChatDraftHeroProps): React.ReactElement {
             placeholder="模型（可选）"
             value={props.model}
             onChange={(event) => props.onModelChange(event.target.value)}
+          />
+          <Pick
+            ariaLabel="权限模式"
+            value={props.permissionMode}
+            options={PERMISSION_OPTIONS}
+            onChange={props.onPermissionModeChange}
           />
         </div>
 

@@ -65,37 +65,64 @@ rows = int(sys.argv[4]) if len(sys.argv) > 4 else 30
 
 master, slave = pty.openpty()
 fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack('HHHH', rows, cols, 0, 0))
-try:
-    os.setsid()
-except OSError:
-    pass
-try:
-    fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
-except OSError:
-    pass
 
-pid = os.fork()
-if pid == 0:
+child_pid = None
+
+def forward_term_signal(signum, frame):
+    target = child_pid
+    if target is not None:
+        try:
+            os.killpg(target, signum)
+        except Exception:
+            try:
+                os.kill(target, signum)
+            except Exception:
+                pass
     try:
         os.close(master)
     except Exception:
         pass
-    os.dup2(slave, 0)
-    os.dup2(slave, 1)
-    os.dup2(slave, 2)
-    if slave > 2:
-        os.close(slave)
+    os._exit(128 + signum)
+
+signal.signal(signal.SIGHUP, forward_term_signal)
+signal.signal(signal.SIGTERM, forward_term_signal)
+
+pid = os.fork()
+if pid == 0:
     try:
+        signal.signal(signal.SIGHUP, signal.SIG_DFL)
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    except Exception:
+        pass
+    try:
+        os.close(master)
+    except Exception:
+        pass
+    try:
+        os.setsid()
+    except OSError:
+        pass
+    try:
+        fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+    except OSError:
+        pass
+    try:
+        os.tcsetpgrp(slave, os.getpgrp())
+    except Exception:
+        pass
+    try:
+        os.dup2(slave, 0)
+        os.dup2(slave, 1)
+        os.dup2(slave, 2)
+        if slave > 2:
+            os.close(slave)
         os.execvpe(shell, [shell] + [str(a) for a in shell_args], os.environ)
     except Exception:
         pass
     os._exit(127)
 
+child_pid = pid
 os.close(slave)
-try:
-    os.tcsetpgrp(master, os.getpgrp())
-except Exception:
-    pass
 
 ctrl_buf = b''
 stdin_open = True
@@ -193,7 +220,13 @@ while True:
                         c = int(msg.get('cols'))
                         r = int(msg.get('rows'))
                         fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack('HHHH', r, c, 0, 0))
-                        os.killpg(os.getpgrp(), signal.SIGWINCH)
+                        try:
+                            os.killpg(pid, signal.SIGWINCH)
+                        except Exception:
+                            try:
+                                os.kill(pid, signal.SIGWINCH)
+                            except Exception:
+                                pass
                     except Exception:
                         pass
 `;
@@ -369,7 +402,7 @@ export function createDefaultPtySpawner(): PtySpawner {
           cwd: options.cwd,
           env: options.env,
           stdio: ['pipe', 'pipe', 'pipe', 'pipe'],
-          detached: false,
+          detached: process.platform !== 'win32',
           shell: false
         }
       );

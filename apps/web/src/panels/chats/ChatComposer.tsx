@@ -65,6 +65,8 @@ export interface ChatComposerProps {
   readonly showAutonomy?: boolean;
   readonly autonomyMode?: AutonomyMode | null;
   readonly historyTexts: readonly string[];
+  readonly permissionMode?: ComposerPermissionMode | null;
+  readonly onChangePermissionMode?: (mode: ComposerPermissionMode) => Promise<void> | void;
 }
 
 function stashStorageKey(chatId: string | null): string {
@@ -89,7 +91,10 @@ export function ChatComposer(props: ChatComposerProps): React.ReactElement {
     readStash(stashStorageKey(props.chatId))
   );
   const [largePaste, setLargePaste] = React.useState<LargePasteState | null>(null);
+  const controlledPermission =
+    props.permissionMode === undefined ? null : props.permissionMode ?? 'inherit';
   const [permissionMode, setPermissionMode] = React.useState<ComposerPermissionMode>(() => {
+    if (controlledPermission !== null) return controlledPermission;
     try {
       const raw = window.localStorage.getItem(
         `sidera.chat.permission.${props.chatId ?? '__new__'}`
@@ -101,6 +106,10 @@ export function ChatComposer(props: ChatComposerProps): React.ReactElement {
     return 'full-access';
   });
   const [historyIndex, setHistoryIndex] = React.useState<number | null>(null);
+
+  React.useEffect(() => {
+    if (controlledPermission !== null) setPermissionMode(controlledPermission);
+  }, [controlledPermission]);
   const textareaRef = React.useRef<HTMLTextAreaElement | null>(null);
   const isManager = props.profileId === 'manager';
   const hasText = props.text.trim().length > 0;
@@ -142,6 +151,11 @@ export function ChatComposer(props: ChatComposerProps): React.ReactElement {
       );
     } catch {
       // Best-effort persistence.
+    }
+    if (props.onChangePermissionMode) {
+      Promise.resolve(props.onChangePermissionMode(next)).catch(() => {
+        if (controlledPermission !== null) setPermissionMode(controlledPermission);
+      });
     }
   };
 

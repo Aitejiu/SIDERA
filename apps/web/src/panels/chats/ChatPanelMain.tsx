@@ -55,6 +55,8 @@ export function ChatPanelMain(props: { readonly authMode: AuthMode }): React.Rea
           }}
           busy={c.draftSending}
           onSend={c.createDraftChat}
+          permissionMode={c.draftPermissionMode}
+          onPermissionModeChange={c.setDraftPermissionMode}
         />
       </div>
     );
@@ -259,14 +261,7 @@ export function ChatPanelMain(props: { readonly authMode: AuthMode }): React.Rea
         onSwitchRuntime={(runtimeId, model, effort) =>
           c.performSwitchRuntime(runtimeId, model, effort, false)
         }
-        onResetDefaults={() => {
-          c.setDetail((previous) =>
-            previous
-              ? { ...previous, state: { ...previous.state, model: null, effort: null } }
-              : previous
-          );
-          notice('已恢复运行时默认模型与思考档位', 'info');
-        }}
+        onResetDefaults={() => void c.resetRuntimeDefaults()}
         onChangeProfile={(nextProfileId) => {
           if (!c.detailRunning) void c.patchChat(selectedId, { profileId: nextProfileId });
         }}
@@ -274,6 +269,8 @@ export function ChatPanelMain(props: { readonly authMode: AuthMode }): React.Rea
         showAutonomy={c.selectedProfileId === 'manager'}
         autonomyMode={selectedChat.autonomyMode ?? null}
         historyTexts={c.historyTexts}
+        permissionMode={selectedChat.permissionMode ?? null}
+        onChangePermissionMode={(mode) => c.patchChat(selectedId, { permissionMode: mode })}
       />
 
       {c.terminalEnabled ? (

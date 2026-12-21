@@ -87,6 +87,8 @@ export function useChatPanelActions(
         payload.cwd = ui.draftCwd.trim();
       }
       if (ui.draftModel.trim().length > 0) payload.model = ui.draftModel.trim();
+      payload.permissionMode =
+        ui.draftPermissionMode === 'inherit' ? null : ui.draftPermissionMode;
       const created = await apiRequest<ChatCreateResponse>('POST', '/api/chats', payload);
       const chatId = created.chat.id;
       await apiRequest('POST', `/api/chats/${encodeURIComponent(chatId)}/messages`, {
@@ -158,6 +160,36 @@ export function useChatPanelActions(
       notice(errorMessage(error), 'bad');
     } finally {
       if (fromModal) ui.setSwitchBusy(false);
+    }
+  };
+
+  const resetRuntimeDefaults = async (): Promise<void> => {
+    if (!selection.selectedId) return;
+    const runtimeId = selection.selectedRuntimeId;
+    try {
+      const response = await apiRequest<SwitchRuntimeResponse>(
+        'POST',
+        `/api/chats/${encodeURIComponent(selection.selectedId)}/switch-runtime`,
+        { runtimeId, resetDefaults: true }
+      );
+      selection.setDetail((previous) =>
+        previous
+          ? {
+              ...previous,
+              state: response.state,
+              chat: {
+                ...previous.chat,
+                runtimeId: response.state.runtimeId,
+                model: response.state.model,
+                effort: response.state.effort
+              }
+            }
+          : previous
+      );
+      notice('已恢复运行时默认模型与思考档位', 'info');
+      await selection.loadDetail(selection.selectedId);
+    } catch (error) {
+      notice(errorMessage(error), 'bad');
     }
   };
 
@@ -376,6 +408,7 @@ export function useChatPanelActions(
     createDraftChat,
     openSwitchRuntime,
     performSwitchRuntime,
+    resetRuntimeDefaults,
     compactChat,
     sendMessage,
     editQueue,

@@ -21,6 +21,9 @@ export function useChatPanelUi() {
   const [draftModel, setDraftModel] = React.useState('');
   const [draftUnbound, setDraftUnbound] = React.useState(true);
   const [draftCwd, setDraftCwd] = React.useState('');
+  const [draftPermissionMode, setDraftPermissionMode] = React.useState<
+    'inherit' | 'full-access' | 'read-only'
+  >('inherit');
   const [draftSending, setDraftSending] = React.useState(false);
 
   const [switchOpen, setSwitchOpen] = React.useState(false);
@@ -104,6 +107,8 @@ export function useChatPanelUi() {
     setDraftUnbound,
     draftCwd,
     setDraftCwd,
+    draftPermissionMode,
+    setDraftPermissionMode,
     draftSending,
     setDraftSending,
     switchOpen,

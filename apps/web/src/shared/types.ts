@@ -384,6 +384,8 @@ export interface ChatSummary {
   readonly pinnedAt?: string | null;
   readonly unbound?: boolean;
   readonly workspaceCwd?: string | null;
+  readonly baseProfileId?: string | null;
+  readonly permissionMode?: 'full-access' | 'read-only' | 'inherit' | null;
   readonly parentChatId?: string | null;
   readonly spaceId?: string | null;
   readonly demandId?: string | null;

@@ -6,9 +6,11 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type {
   AgentProfile,
   ChatDetailResponse,
+  ChatSummary,
   QueuedInput,
   RuntimeOverviewEntry
 } from '../src/shared/types';
+import { ChatsPanel } from '../src/panels/chats';
 import { ChatComposer } from '../src/panels/chats/ChatComposer';
 import { ChatStream } from '../src/panels/chats/ChatStream';
 
@@ -595,5 +597,186 @@ describe('L4-V2-B ChatComposer slash/@/shell, queue edit/steer, stash, paste, mo
     await waitFor(() =>
       expect(calls.some((call) => call.path === '/api/task-spaces/inbox/flush')).toBe(true)
     );
+  });
+});
+
+
+describe('L4-V2-B R2 controlled permission mode and backend reset-default integration', () => {
+  it('calls onChangePermissionMode for read-only selection and the one-click switch-back banner', () => {
+    const onChangePermissionMode = vi.fn();
+    render(
+      <ComposerHarness
+        overrides={{
+          permissionMode: null,
+          onChangePermissionMode
+        }}
+      />
+    );
+    fireEvent.click(screen.getByRole('combobox', { name: '权限模式' }));
+    fireEvent.click(screen.getByRole('option', { name: /只读规划/ }));
+    expect(onChangePermissionMode).toHaveBeenCalledWith('read-only');
+    expect(screen.getByText(/只读规划模式/)).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: '一键切回执行' }));
+    expect(onChangePermissionMode).toHaveBeenCalledWith('full-access');
+    expect(screen.queryByText(/只读规划模式/)).toBeNull();
+  });
+
+  it('triggers POST switch-runtime resetDefaults from 恢复默认 and PATCH permissionMode from the permission picker', async () => {
+    vi.stubGlobal(
+      'EventSource',
+      class {
+        onopen: ((event: Event) => void) | null = null;
+        onmessage: ((event: MessageEvent) => void) | null = null;
+        onerror: ((event: Event) => void) | null = null;
+        close(): void {}
+      } as unknown as typeof EventSource
+    );
+    const NOW = '2026-12-21T08:00:00.000Z';
+    let model = 'override-model';
+    let effort: string | null = 'high';
+    let permissionMode: 'full-access' | 'read-only' | 'inherit' | null = null;
+    const chat = (): ChatSummary => ({
+      id: 's1',
+      sessionId: 's1',
+      title: '模型恢复测试',
+      pinned: false,
+      archived: false,
+      createdAt: NOW,
+      updatedAt: NOW,
+      runtimeId: 'claude',
+      cwd: '/tmp/project',
+      profileId: 'assistant',
+      baseProfileId: 'assistant',
+      permissionMode,
+      model,
+      effort,
+      turnCount: 0,
+      running: false,
+      status: 'idle'
+    });
+    const state = () => ({
+      sessionId: 's1',
+      runtimeId: 'claude',
+      cwd: '/tmp/project',
+      profileId: 'assistant',
+      model,
+      effort,
+      turnCount: 0,
+      nativeCursors: {},
+      queuedInputs: [],
+      createdAt: NOW,
+      updatedAt: NOW
+    });
+    const detail = (): ChatDetailResponse => ({
+      chat: chat(),
+      state: state(),
+      running: false,
+      latestEventSeq: 0,
+      ledger: [],
+      pendingAskUser: null,
+      queuedInputs: []
+    });
+    const { calls } = installFetch({
+      'GET /api/chats': () => ({ chats: [chat()] }),
+      'GET /api/chats/s1': () => detail(),
+      'GET /api/roles': () => ({
+        roles: [
+          {
+            id: 'assistant',
+            name: '日常助手',
+            description: '通用助手',
+            skillSlugs: [],
+            mcpServerNames: []
+          }
+        ],
+        avatars: []
+      }),
+      'GET /api/runtimes': () => ({ runtimes: [] }),
+      'GET /api/workspace/file-index': () => ({
+        root: '/tmp/project',
+        files: [],
+        total: 0,
+        limit: 5000,
+        truncated: false
+      }),
+      'GET /api/workspace/git-status': () => ({
+        isGitRepo: false,
+        branch: null,
+        files: []
+      }),
+      'POST /api/chats/s1/switch-runtime': (call) => {
+        const body = call.body as Record<string, unknown>;
+        expect(body.runtimeId).toBe('claude');
+        expect(body.resetDefaults).toBe(true);
+        model = 'default-model';
+        effort = null;
+        return {
+          state: state(),
+          handoffStrategy: 'budgeted_envelope',
+          handoffNotice: {
+            fromRuntimeId: 'claude',
+            toRuntimeId: 'claude',
+            handoffStrategy: 'budgeted_envelope',
+            strategy: 'budgeted_envelope',
+            message: '已恢复默认模型'
+          }
+        };
+      },
+      'PATCH /api/chats/s1': (call) => {
+        const body = call.body as Record<string, unknown>;
+        if (body.permissionMode === 'read-only') permissionMode = 'read-only';
+        else if (body.permissionMode === 'full-access') permissionMode = 'full-access';
+        else if (body.permissionMode === null) permissionMode = null;
+        return { chat: chat(), state: state() };
+      }
+    });
+    render(<ChatsPanel authMode="local_loopback" />);
+    fireEvent.click(await screen.findByRole('button', { name: /模型恢复测试/ }));
+    const trigger = await screen.findByRole('button', { name: '当前运行时与模型' });
+    expect(trigger.textContent).toContain('override-model');
+    expect(trigger.textContent).toContain('思考：high');
+    fireEvent.click(trigger);
+    fireEvent.click(await screen.findByRole('button', { name: '恢复默认' }));
+    await waitFor(() =>
+      expect(
+        calls.some(
+          (call) =>
+            call.method === 'POST' &&
+            call.path === '/api/chats/s1/switch-runtime' &&
+            (call.body as Record<string, unknown> | undefined)?.resetDefaults === true
+        )
+      ).toBe(true)
+    );
+    await waitFor(() => {
+      const nextTrigger = screen.getByRole('button', { name: '当前运行时与模型' });
+      expect(nextTrigger.textContent).toContain('default-model');
+      expect(nextTrigger.textContent).toContain('思考：默认');
+    });
+
+    fireEvent.click(screen.getByRole('combobox', { name: '权限模式' }));
+    fireEvent.click(screen.getByRole('option', { name: /只读规划/ }));
+    await waitFor(() =>
+      expect(
+        calls.some(
+          (call) =>
+            call.method === 'PATCH' &&
+            call.path === '/api/chats/s1' &&
+            (call.body as Record<string, unknown> | undefined)?.permissionMode === 'read-only'
+        )
+      ).toBe(true)
+    );
+    expect(await screen.findByText(/只读规划模式/)).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: '一键切回执行' }));
+    await waitFor(() =>
+      expect(
+        calls.some(
+          (call) =>
+            call.method === 'PATCH' &&
+            call.path === '/api/chats/s1' &&
+            (call.body as Record<string, unknown> | undefined)?.permissionMode === 'full-access'
+        )
+      ).toBe(true)
+    );
+    await waitFor(() => expect(screen.queryByText(/只读规划模式/)).toBeNull());
   });
 });

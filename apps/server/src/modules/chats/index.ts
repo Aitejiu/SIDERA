@@ -6,6 +6,7 @@ import path from 'node:path';
 import type { FastifyInstance } from 'fastify';
 import type {
   AgentAttachment,
+  AgentProfile,
   AgentSession,
   AgentSessionEvent,
   AgentWorkspace,
@@ -20,6 +21,7 @@ import {
   type AutonomyMode,
   type ChatMetadata,
   type ChatMetadataStore,
+  type ChatPermissionMode,
   type ShellRecord
 } from '../../shared/chat-metadata-store.js';
 import type {
@@ -75,6 +77,8 @@ export interface ChatSummary {
   readonly cwd: string | null;
   readonly workspaceCwd: string | null;
   readonly profileId?: string;
+  readonly baseProfileId: string | null;
+  readonly permissionMode: ChatPermissionMode | null;
   readonly model: string | null;
   readonly effort: string | null;
   readonly turnCount: number;
@@ -120,8 +124,48 @@ const AUTONOMY_MODES: readonly AutonomyMode[] = [
   'full_local_auto'
 ];
 
+const SHADOW_PROFILE_PREFIX = '__chat_perm__';
 const MAX_SHELL_OUTPUT_BYTES = 64 * 1024;
 const MAX_SHELL_COLLECT_BYTES = 2 * 1024 * 1024;
+
+function isShadowProfileId(id: string | null | undefined): boolean {
+  return typeof id === 'string' && id.startsWith(SHADOW_PROFILE_PREFIX);
+}
+
+function shadowProfileId(sessionId: string): string {
+  return `${SHADOW_PROFILE_PREFIX}${sessionId}`;
+}
+
+function parsePermissionMode(value: unknown): ChatPermissionMode | null {
+  if (value === null) return null;
+  if (value === 'full-access' || value === 'read-only' || value === 'inherit') {
+    return value;
+  }
+  throw badRequest('permissionMode must be full-access, read-only, inherit, or null');
+}
+
+function metadataBaseNeedsWrite(
+  existing: ChatMetadata,
+  targetBaseProfileId: string,
+  body: Record<string, unknown>,
+  hasPermissionPatch: boolean
+): boolean {
+  if (existing.baseProfileId === targetBaseProfileId) return false;
+  return (
+    existing.baseProfileId === null ||
+    body.profileId !== undefined ||
+    hasPermissionPatch
+  );
+}
+
+function publicSessionState(state: SessionState, metadata: ChatMetadata): SessionState {
+  if (!state.profileId || !isShadowProfileId(state.profileId)) return state;
+  if (metadata.baseProfileId) {
+    return { ...state, profileId: metadata.baseProfileId };
+  }
+  const { profileId: _hiddenProfileId, ...rest } = state;
+  return rest;
+}
 
 function requireParam(params: unknown, key: string): string {
   const value = (params as Record<string, unknown> | undefined)?.[key];
@@ -396,15 +440,29 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
   const ensureMetadataForState = (state: SessionState): ChatMetadata => {
     const existing = metadataStore.get(state.sessionId);
     if (existing) {
-      if (!existing.unbound && existing.workspaceCwd === null) {
-        return metadataStore.upsert(state.sessionId, { workspaceCwd: state.cwd });
+      const needsWorkspace = !existing.unbound && existing.workspaceCwd === null;
+      const needsBaseProfile = existing.baseProfileId === null;
+      if (needsWorkspace || needsBaseProfile) {
+        const inferredBaseProfileId =
+          existing.baseProfileId ??
+          (state.profileId && !isShadowProfileId(state.profileId)
+            ? state.profileId
+            : 'assistant');
+        return metadataStore.upsert(state.sessionId, {
+          ...(needsWorkspace ? { workspaceCwd: state.cwd } : {}),
+          ...(needsBaseProfile ? { baseProfileId: inferredBaseProfileId } : {})
+        });
       }
       return existing;
     }
     return metadataStore.ensureDefault(state.sessionId, {
       createdAt: state.createdAt,
       updatedAt: state.updatedAt,
-      workspaceCwd: state.cwd
+      workspaceCwd: state.cwd,
+      baseProfileId:
+        state.profileId && !isShadowProfileId(state.profileId)
+          ? state.profileId
+          : 'assistant'
     });
   };
 
@@ -412,7 +470,13 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
     state: SessionState,
     metadata: ChatMetadata,
     running: boolean
-  ): ChatSummary => ({
+  ): ChatSummary => {
+    const displayProfileId =
+      metadata.baseProfileId ??
+      (state.profileId && !isShadowProfileId(state.profileId)
+        ? state.profileId
+        : undefined);
+    return {
     id: state.sessionId,
     sessionId: state.sessionId,
     title: metadata.title,
@@ -425,7 +489,9 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
     runtimeId: state.runtimeId,
     cwd: metadata.unbound ? null : (metadata.workspaceCwd ?? state.cwd),
     workspaceCwd: metadata.unbound ? null : (metadata.workspaceCwd ?? state.cwd),
-    ...(state.profileId !== undefined ? { profileId: state.profileId } : {}),
+    ...(displayProfileId !== undefined ? { profileId: displayProfileId } : {}),
+    baseProfileId: metadata.baseProfileId,
+    permissionMode: metadata.permissionMode,
     model: state.model ?? null,
     effort: state.effort ?? null,
     turnCount: state.turnCount,
@@ -449,7 +515,48 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
     stagedShares: metadata.stagedShares,
     deliveredShares: metadata.deliveredShares,
     forkContext: metadata.forkContext ?? null
-  });
+  };
+  };
+
+  const resolveBaseProfileId = (
+    metadata: ChatMetadata,
+    state: SessionState
+  ): string =>
+    metadata.baseProfileId ??
+    (state.profileId && !isShadowProfileId(state.profileId)
+      ? state.profileId
+      : 'assistant');
+
+  const ensureShadowProfile = (
+    sessionId: string,
+    baseProfileId: string,
+    permissionMode: ChatPermissionMode
+  ): AgentProfile => {
+    const base = workspace.profiles.getProfile(baseProfileId);
+    if (!base) {
+      throw notFound(`Profile not found: ${baseProfileId}`, 'profile_not_found');
+    }
+    return workspace.profiles.upsertProfile({
+      ...base,
+      id: shadowProfileId(sessionId),
+      name: base.name || baseProfileId,
+      description: base.description || `Session permissions for ${baseProfileId}`,
+      skillSlugs: [...base.skillSlugs],
+      mcpServerNames: [...base.mcpServerNames],
+      permissions: {
+        ...(base.permissions ?? {}),
+        mode: permissionMode
+      }
+    });
+  };
+
+  const removeShadowProfile = (sessionId: string): void => {
+    try {
+      workspace.profiles.removeProfile(shadowProfileId(sessionId));
+    } catch {
+      // Shadow profile cleanup is best-effort.
+    }
+  };
 
   const attachSession = (session: AgentSession): AgentSession => {
     const existing = sessions.get(session.id);
@@ -478,6 +585,26 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
     if (!state) throw notFound(`Chat session not found: ${sessionId}`, 'chat_not_found');
     const session = await workspace.openSession({ sessionId });
     return attachSession(session);
+  };
+
+  const replaceSessionWithState = async (
+    session: AgentSession,
+    patch: Partial<SessionState>
+  ): Promise<AgentSession> => {
+    const sessionId = session.id;
+    const nextState: SessionState = {
+      ...session.state,
+      ...patch,
+      updatedAt: new Date().toISOString()
+    };
+    const unsubscribe = unsubscribers.get(sessionId);
+    unsubscribe?.();
+    unsubscribers.delete(sessionId);
+    sessions.delete(sessionId);
+    await session.dispose();
+    await workspace.sessionStore.saveSessionState(sessionId, nextState);
+    const reopened = await workspace.openSession({ sessionId });
+    return attachSession(reopened);
   };
 
   const launchBackgroundSend = (
@@ -635,6 +762,11 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
           timestamp: entry.timestamp
         });
       }
+      const displayProfileId =
+        metadata.baseProfileId ??
+        (session.state.profileId && !isShadowProfileId(session.state.profileId)
+          ? session.state.profileId
+          : undefined);
       return {
         chatId,
         sessionId: chatId,
@@ -642,7 +774,7 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
         cwd: metadata.unbound ? null : (metadata.workspaceCwd ?? session.state.cwd),
         unbound: metadata.unbound,
         runtimeId: session.state.runtimeId,
-        ...(session.state.profileId !== undefined ? { profileId: session.state.profileId } : {}),
+        ...(displayProfileId !== undefined ? { profileId: displayProfileId } : {}),
         metadata,
         turns
       };
@@ -704,6 +836,7 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
     if (hub) hub.closeAll();
     hubs.delete(id);
     await workspace.deleteSession(id);
+    removeShadowProfile(id);
     metadataStore.remove(id);
     const clearedParentIds = metadataStore.clearParentReferences(id);
     if (metadataSnapshot.unbound) {
@@ -785,6 +918,9 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
         if (body.autonomyMode !== undefined && body.autonomyMode !== null) {
           parseAutonomyMode(body.autonomyMode);
         }
+        if (body.permissionMode !== undefined) {
+          parsePermissionMode(body.permissionMode);
+        }
         const optionalStringFields = [
           'spaceId',
           'demandId',
@@ -816,6 +952,9 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
         if (profileId && !profile) {
           throw notFound(`Profile not found: ${profileId}`, 'profile_not_found');
         }
+        const baseProfileId = profile?.id ?? 'assistant';
+        const permissionMode =
+          body.permissionMode === undefined ? null : parsePermissionMode(body.permissionMode);
         const runtimeId =
           typeof body.runtimeId === 'string' && body.runtimeId.trim().length > 0
             ? body.runtimeId.trim()
@@ -875,17 +1014,28 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
           }
         }
 
-        const session = await workspace.createSession({
-          sessionId,
-          cwd,
-          ...(profileId !== undefined ? { profileId } : {}),
-          runtimeId,
-          ...(model !== undefined ? { model } : {}),
-          ...(effort !== undefined ? { effort } : {}),
-          ...(typeof body.name === 'string' && body.name.trim().length > 0
-            ? { name: body.name.trim() }
-            : {})
-        });
+        if (permissionMode !== null) {
+          ensureShadowProfile(sessionId, baseProfileId, permissionMode);
+        }
+        const sessionProfileId =
+          permissionMode !== null ? shadowProfileId(sessionId) : profileId;
+        let session: AgentSession;
+        try {
+          session = await workspace.createSession({
+            sessionId,
+            cwd,
+            ...(sessionProfileId !== undefined ? { profileId: sessionProfileId } : {}),
+            runtimeId,
+            ...(model !== undefined ? { model } : {}),
+            ...(effort !== undefined ? { effort } : {}),
+            ...(typeof body.name === 'string' && body.name.trim().length > 0
+              ? { name: body.name.trim() }
+              : {})
+          });
+        } catch (error) {
+          if (permissionMode !== null) removeShadowProfile(sessionId);
+          throw error;
+        }
         attachSession(session);
         const state = session.state;
         const title = typeof body.title === 'string' ? body.title.trim() : '';
@@ -932,6 +1082,8 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
             typeof body.roleKind === 'string' && body.roleKind.trim().length > 0
               ? body.roleKind.trim()
               : null,
+          baseProfileId,
+          permissionMode,
           autonomyMode:
             body.autonomyMode !== undefined && body.autonomyMode !== null
               ? parseAutonomyMode(body.autonomyMode)
@@ -939,7 +1091,7 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
         });
         return {
           chat: buildSummary(state, metadata, isRunning(session.id)),
-          state,
+          state: publicSessionState(state, metadata),
           id: session.id,
           sessionId: session.id
         };
@@ -953,7 +1105,7 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
         const pending = askUserBroker.getPending(id);
         return {
           chat: buildSummary(session.state, metadata, isRunning(id)),
-          state: session.state,
+          state: publicSessionState(session.state, metadata),
           running: isRunning(id),
           ledger,
           latestEventSeq: ensureHub(id).nextSeq - 1,
@@ -987,17 +1139,64 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
         if (body.profileId !== undefined && typeof body.profileId !== 'string') {
           throw badRequest('profileId must be a string');
         }
+        const hasPermissionPatch = Object.hasOwn(body, 'permissionMode');
+        if (hasPermissionPatch) {
+          parsePermissionMode(body.permissionMode);
+        }
+        const existingMetadata = ensureMetadataForState(session.state);
+        const currentBaseProfileId = resolveBaseProfileId(existingMetadata, session.state);
+        let targetBaseProfileId = currentBaseProfileId;
+        let baseProfileChanged = false;
         if (typeof body.profileId === 'string' && body.profileId.trim().length > 0) {
           const nextProfileId = body.profileId.trim();
-          if (session.state.profileId !== nextProfileId) {
-            if (isRunning(id)) {
-              throw conflict(
-                'Cannot change the chat profile while a turn is running',
-                'chat_busy'
-              );
-            }
-            await session.setProfile(nextProfileId);
+          if (isShadowProfileId(nextProfileId)) {
+            throw badRequest('profileId cannot reference an internal shadow role');
           }
+          const nextProfile = workspace.profiles.getProfile(nextProfileId);
+          if (!nextProfile) {
+            throw notFound(`Profile not found: ${nextProfileId}`, 'profile_not_found');
+          }
+          targetBaseProfileId = nextProfile.id;
+          baseProfileChanged = targetBaseProfileId !== currentBaseProfileId;
+        }
+        let targetPermissionMode = existingMetadata.permissionMode;
+        let permissionChanged = false;
+        if (hasPermissionPatch) {
+          targetPermissionMode = parsePermissionMode(body.permissionMode);
+          permissionChanged = targetPermissionMode !== existingMetadata.permissionMode;
+        }
+        const hasExplicitProfilePatch =
+          typeof body.profileId === 'string' && body.profileId.trim().length > 0;
+        const desiredSessionProfileId =
+          targetPermissionMode !== null
+            ? shadowProfileId(id)
+            : targetBaseProfileId;
+        const needsSessionProfileSync =
+          baseProfileChanged ||
+          permissionChanged ||
+          ((hasExplicitProfilePatch || hasPermissionPatch) &&
+            session.state.profileId !== desiredSessionProfileId);
+        if (needsSessionProfileSync) {
+          if (isRunning(id)) {
+            throw conflict(
+              'Cannot change the chat profile or permissions while a turn is running',
+              'chat_busy'
+            );
+          }
+          if (targetPermissionMode !== null) {
+            ensureShadowProfile(id, targetBaseProfileId, targetPermissionMode);
+          }
+          await session.setProfile(desiredSessionProfileId);
+          if (targetPermissionMode === null) {
+            removeShadowProfile(id);
+          }
+        } else if (
+          targetPermissionMode !== null &&
+          (permissionChanged ||
+            baseProfileChanged ||
+            workspace.profiles.getProfile(shadowProfileId(id)) === null)
+        ) {
+          ensureShadowProfile(id, targetBaseProfileId, targetPermissionMode);
         }
         const now = new Date().toISOString();
         const patch: Partial<ChatMetadata> = { updatedAt: now };
@@ -1005,6 +1204,17 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
         if (typeof body.pinned === 'boolean') patch.pinned = body.pinned;
         if (typeof body.archived === 'boolean') patch.archived = body.archived;
         if (body.autonomyMode !== undefined) patch.autonomyMode = parseAutonomyMode(body.autonomyMode);
+        if (
+          metadataBaseNeedsWrite(
+            existingMetadata,
+            targetBaseProfileId,
+            body,
+            hasPermissionPatch
+          )
+        ) {
+          patch.baseProfileId = targetBaseProfileId;
+        }
+        if (hasPermissionPatch) patch.permissionMode = targetPermissionMode;
         if (body.markRead === true) {
           patch.lastReadAt = now;
           patch.unreadCompletedAt = null;
@@ -1022,7 +1232,7 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
         });
         return {
           chat: summary,
-          state: session.state
+          state: publicSessionState(session.state, metadata)
         };
       });
 
@@ -1088,6 +1298,8 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
 
         const unbound = sourceMeta.unbound;
         const newSessionId = `sess-${randomUUID()}`;
+        const sourceBaseProfileId = resolveBaseProfileId(sourceMeta, source.state);
+        const sourcePermissionMode = sourceMeta.permissionMode;
         let cwd: string;
         if (unbound) {
           const unboundDir = path.join(dataDir, 'l4', 'unbound', newSessionId);
@@ -1096,14 +1308,27 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
         } else {
           cwd = sourceMeta.workspaceCwd ?? source.state.cwd;
         }
-        const newSession = await workspace.createSession({
-          sessionId: newSessionId,
-          cwd,
-          runtimeId: source.state.runtimeId,
-          ...(source.state.profileId !== undefined ? { profileId: source.state.profileId } : {}),
-          ...(source.state.model ? { model: source.state.model } : {}),
-          ...(source.state.effort ? { effort: source.state.effort } : {})
-        });
+        if (sourcePermissionMode !== null) {
+          ensureShadowProfile(newSessionId, sourceBaseProfileId, sourcePermissionMode);
+        }
+        const forkProfileId =
+          sourcePermissionMode !== null
+            ? shadowProfileId(newSessionId)
+            : sourceBaseProfileId;
+        let newSession: AgentSession;
+        try {
+          newSession = await workspace.createSession({
+            sessionId: newSessionId,
+            cwd,
+            runtimeId: source.state.runtimeId,
+            profileId: forkProfileId,
+            ...(source.state.model ? { model: source.state.model } : {}),
+            ...(source.state.effort ? { effort: source.state.effort } : {})
+          });
+        } catch (error) {
+          if (sourcePermissionMode !== null) removeShadowProfile(newSessionId);
+          throw error;
+        }
         attachSession(newSession);
         const state = newSession.state;
         const title =
@@ -1117,12 +1342,14 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
           unbound,
           workspaceCwd: unbound ? null : cwd,
           parentChatId: id,
+          baseProfileId: sourceBaseProfileId,
+          permissionMode: sourcePermissionMode,
           autonomyMode: sourceMeta.autonomyMode,
           forkContext
         });
         return {
           chat: buildSummary(state, metadata, false),
-          state,
+          state: publicSessionState(state, metadata),
           id: newSessionId,
           sessionId: newSessionId,
           parentChatId: id,
@@ -1468,7 +1695,7 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
 
       app.post('/api/chats/:id/switch-runtime', async (request) => {
         const id = requireParam(request.params, 'id');
-        const session = await ensureSession(id);
+        let session = await ensureSession(id);
         const body = asRecord(request.body);
         if (typeof body.runtimeId !== 'string' || body.runtimeId.trim().length === 0) {
           throw badRequest('runtimeId must be a non-empty string');
@@ -1479,27 +1706,67 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
         if (body.effort !== undefined && body.effort !== null && typeof body.effort !== 'string') {
           throw badRequest('effort must be a string');
         }
+        if (body.resetDefaults !== undefined && typeof body.resetDefaults !== 'boolean') {
+          throw badRequest('resetDefaults must be a boolean');
+        }
         const runtimeId = body.runtimeId.trim();
         const descriptor = workspace.runtime.getDescriptor(runtimeId);
         if (!descriptor) {
           throw notFound(`Runtime not found: ${runtimeId}`, 'runtime_not_found');
         }
-        let model =
+        const explicitModel =
           typeof body.model === 'string' && body.model.trim().length > 0
             ? body.model.trim()
             : undefined;
-        if (!model && runtimeId === 'antigravity') {
-          model = 'gemini-4-neon';
-        }
-        const effort =
+        const explicitEffort =
           typeof body.effort === 'string' && body.effort.trim().length > 0
             ? body.effort.trim()
             : undefined;
+        const resetDefaults =
+          body.resetDefaults === true ||
+          body.model === null ||
+          body.effort === null ||
+          (explicitModel === undefined && explicitEffort === undefined);
+        const metadataBefore = ensureMetadataForState(session.state);
+        const baseProfileId = resolveBaseProfileId(metadataBefore, session.state);
+        const baseProfile = workspace.profiles.getProfile(baseProfileId);
+        let model: string | undefined;
+        let effort: string | undefined;
+        if (resetDefaults) {
+          model =
+            baseProfile?.preferredModel ??
+            (runtimeId === 'antigravity' ? 'gemini-4-neon' : undefined);
+          effort = undefined;
+        } else {
+          model = explicitModel;
+          effort = explicitEffort;
+          if (!model && runtimeId === 'antigravity') {
+            model = 'gemini-4-neon';
+          }
+        }
         const fromRuntimeId = session.state.runtimeId;
-        await session.switchRuntime(runtimeId, {
-          ...(model !== undefined ? { model } : {}),
-          ...(effort !== undefined ? { effort } : {})
-        });
+        if (resetDefaults && fromRuntimeId === runtimeId) {
+          const desiredModel = model ?? null;
+          const desiredEffort = null;
+          if (
+            (session.state.model ?? null) !== desiredModel ||
+            (session.state.effort ?? null) !== desiredEffort
+          ) {
+            session = await replaceSessionWithState(session, {
+              model: desiredModel,
+              effort: desiredEffort
+            });
+          }
+        } else if (resetDefaults) {
+          await session.switchRuntime(runtimeId, {
+            ...(model !== undefined ? { model } : {})
+          });
+        } else {
+          await session.switchRuntime(runtimeId, {
+            ...(model !== undefined ? { model } : {}),
+            ...(effort !== undefined ? { effort } : {})
+          });
+        }
         let supportsHistoryInjection = descriptor.supportsHistoryInjection;
         try {
           const probe = await workspace.runtime.probe(runtimeId);
@@ -1520,7 +1787,7 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
             ? `Switched to ${runtimeId}; native history injection/delta resume is available.`
             : `Switched to ${runtimeId}; continuity uses the budgeted ledger handoff envelope.`
         };
-        metadataStore.upsert(id, {
+        const metadataAfter = metadataStore.upsert(id, {
           updatedAt: session.state.updatedAt,
           lastRuntimeSwitchNotice: {
             fromRuntimeId,
@@ -1531,7 +1798,7 @@ export function createChatsModule(options: ChatsModuleOptions): ChatsModule {
           }
         });
         return {
-          state: session.state,
+          state: publicSessionState(session.state, metadataAfter),
           handoffStrategy,
           handoffNotice
         };

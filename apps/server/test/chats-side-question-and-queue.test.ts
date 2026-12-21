@@ -333,4 +333,263 @@ describe('L4-V2-B chats /btw side-question and queue edit/steer', () => {
         .some((prompt) => prompt.includes('fallback immediate'))
     ).toBe(true);
   });
+
+  it('persists session permissionMode via a hidden shadow profile, enforces real L2 mount permissions, filters /api/roles and cleans up on delete', async () => {
+    const fakeRuntime = createFakeRuntime({
+      turns: [
+        { matchText: 'readonly check', replyText: 'readonly ok' },
+        { matchText: 'write check', replyText: 'write ok' }
+      ]
+    });
+    const { app, cwd, server } = await makeServer(fakeRuntime);
+    const created = await app.inject({
+      method: 'POST',
+      url: '/api/chats',
+      payload: { profileId: 'coder', runtimeId: 'claude', cwd }
+    });
+    expect(created.statusCode).toBe(200);
+    const chatId = created.json().chat.id as string;
+    expect(created.json().chat).toMatchObject({
+      profileId: 'coder',
+      baseProfileId: 'coder',
+      permissionMode: null
+    });
+
+    const shadowId = `__chat_perm__${chatId}`;
+    const readOnly = await app.inject({
+      method: 'PATCH',
+      url: `/api/chats/${chatId}`,
+      payload: { permissionMode: 'read-only' }
+    });
+    expect(readOnly.statusCode).toBe(200);
+    expect(readOnly.json().chat).toMatchObject({
+      profileId: 'coder',
+      baseProfileId: 'coder',
+      permissionMode: 'read-only'
+    });
+    expect(readOnly.json().state.profileId).toBe('coder');
+    const persistedReadOnly = await server.composition.workspace.sessionStore.loadSessionState(
+      chatId
+    );
+    expect(persistedReadOnly?.profileId).toBe(shadowId);
+    const shadowProfile = server.composition.workspace.profiles.getProfile(shadowId);
+    expect(shadowProfile).not.toBeNull();
+    expect(shadowProfile).toMatchObject({
+      id: shadowId,
+      name: '全栈开发',
+      permissions: { mode: 'read-only' }
+    });
+    const rolesWhileReadOnly = await app.inject({ method: 'GET', url: '/api/roles' });
+    expect(rolesWhileReadOnly.statusCode).toBe(200);
+    expect(
+      (rolesWhileReadOnly.json().roles as Array<{ id: string }>).some((role) =>
+        role.id.startsWith('__chat_perm__')
+      )
+    ).toBe(false);
+
+    const sendReadOnly = await app.inject({
+      method: 'POST',
+      url: `/api/chats/${chatId}/messages`,
+      payload: { text: 'readonly check' }
+    });
+    expect(sendReadOnly.statusCode).toBe(202);
+    await waitForChatDone(app, chatId, 1);
+    const readOnlyOpen = fakeRuntime.getLastOpenedSession('claude');
+    expect(readOnlyOpen?.options.permissions?.mode).toBe('read-only');
+
+    const fullAccess = await app.inject({
+      method: 'PATCH',
+      url: `/api/chats/${chatId}`,
+      payload: { permissionMode: 'full-access' }
+    });
+    expect(fullAccess.statusCode).toBe(200);
+    expect(fullAccess.json().chat).toMatchObject({
+      profileId: 'coder',
+      permissionMode: 'full-access'
+    });
+    const sendWrite = await app.inject({
+      method: 'POST',
+      url: `/api/chats/${chatId}/messages`,
+      payload: { text: 'write check' }
+    });
+    expect(sendWrite.statusCode).toBe(202);
+    await waitForChatDone(app, chatId, 2);
+    const writeOpen = fakeRuntime.getLastOpenedSession('claude');
+    expect(writeOpen?.options.permissions?.mode).toBe('full-access');
+
+    const cleared = await app.inject({
+      method: 'PATCH',
+      url: `/api/chats/${chatId}`,
+      payload: { permissionMode: null }
+    });
+    expect(cleared.statusCode).toBe(200);
+    expect(cleared.json().chat).toMatchObject({
+      profileId: 'coder',
+      baseProfileId: 'coder',
+      permissionMode: null
+    });
+    expect(server.composition.workspace.profiles.getProfile(shadowId)).toBeNull();
+    const persistedCleared = await server.composition.workspace.sessionStore.loadSessionState(
+      chatId
+    );
+    expect(persistedCleared?.profileId).toBe('coder');
+
+    const createdReadOnly = await app.inject({
+      method: 'POST',
+      url: '/api/chats',
+      payload: {
+        profileId: 'coder',
+        runtimeId: 'claude',
+        cwd,
+        permissionMode: 'read-only'
+      }
+    });
+    expect(createdReadOnly.statusCode).toBe(200);
+    const secondChatId = createdReadOnly.json().chat.id as string;
+    const secondShadowId = `__chat_perm__${secondChatId}`;
+    expect(createdReadOnly.json().chat).toMatchObject({
+      profileId: 'coder',
+      baseProfileId: 'coder',
+      permissionMode: 'read-only'
+    });
+    expect(server.composition.workspace.profiles.getProfile(secondShadowId)).not.toBeNull();
+    const archiveSecond = await app.inject({
+      method: 'PATCH',
+      url: `/api/chats/${secondChatId}`,
+      payload: { archived: true }
+    });
+    expect(archiveSecond.statusCode).toBe(200);
+    const deleteSecond = await app.inject({
+      method: 'DELETE',
+      url: `/api/chats/${secondChatId}`
+    });
+    expect(deleteSecond.statusCode).toBe(200);
+    expect(server.composition.workspace.profiles.getProfile(secondShadowId)).toBeNull();
+    const rolesAfterDelete = await app.inject({ method: 'GET', url: '/api/roles' });
+    expect(
+      (rolesAfterDelete.json().roles as Array<{ id: string }>).some((role) =>
+        role.id.startsWith('__chat_perm__')
+      )
+    ).toBe(false);
+  });
+
+  it('resets default model/effort on switch-runtime without a runtime ledger switch, using base profile preferredModel and antigravity fallback', async () => {
+    const fakeRuntime = createFakeRuntime();
+    const { app, cwd } = await makeServer(fakeRuntime);
+    const roleRes = await app.inject({
+      method: 'POST',
+      url: '/api/roles',
+      payload: {
+        id: 'reset-role',
+        name: 'Reset Role',
+        description: 'Reset defaults regression role',
+        preferredModel: 'default-model',
+        skillSlugs: [],
+        mcpServerNames: [],
+        permissions: { mode: 'full-access' }
+      }
+    });
+    expect(roleRes.statusCode).toBe(200);
+
+    const created = await app.inject({
+      method: 'POST',
+      url: '/api/chats',
+      payload: {
+        profileId: 'reset-role',
+        runtimeId: 'claude',
+        cwd,
+        model: 'override-model',
+        effort: 'high'
+      }
+    });
+    expect(created.statusCode).toBe(200);
+    const chatId = created.json().chat.id as string;
+    expect(created.json().state).toMatchObject({
+      model: 'override-model',
+      effort: 'high'
+    });
+
+    const reset = await app.inject({
+      method: 'POST',
+      url: `/api/chats/${chatId}/switch-runtime`,
+      payload: { runtimeId: 'claude', resetDefaults: true }
+    });
+    expect(reset.statusCode).toBe(200);
+    expect(reset.json().state).toMatchObject({
+      runtimeId: 'claude',
+      model: 'default-model',
+      effort: null
+    });
+    const afterReset = await app.inject({
+      method: 'GET',
+      url: `/api/chats/${chatId}`
+    });
+    expect(afterReset.json().state).toMatchObject({
+      model: 'default-model',
+      effort: null
+    });
+    expect(
+      (afterReset.json().ledger as Array<{ kind: string }>).some(
+        (entry) => entry.kind === 'runtime_switched'
+      )
+    ).toBe(false);
+
+    const explicitSwitch = await app.inject({
+      method: 'POST',
+      url: `/api/chats/${chatId}/switch-runtime`,
+      payload: { runtimeId: 'claude', model: 'other-model', effort: 'low' }
+    });
+    expect(explicitSwitch.statusCode).toBe(200);
+    expect(explicitSwitch.json().state).toMatchObject({
+      model: 'other-model',
+      effort: 'low'
+    });
+    const implicitReset = await app.inject({
+      method: 'POST',
+      url: `/api/chats/${chatId}/switch-runtime`,
+      payload: { runtimeId: 'claude' }
+    });
+    expect(implicitReset.statusCode).toBe(200);
+    expect(implicitReset.json().state).toMatchObject({
+      model: 'default-model',
+      effort: null
+    });
+
+    fakeRuntime.pushTurn({ matchText: 'reset check', replyText: 'reset ok' });
+    const send = await app.inject({
+      method: 'POST',
+      url: `/api/chats/${chatId}/messages`,
+      payload: { text: 'reset check' }
+    });
+    expect(send.statusCode).toBe(202);
+    await waitForChatDone(app, chatId, 1);
+    const opened = fakeRuntime.getLastOpenedSession('claude');
+    expect(opened?.options.model).toBe('default-model');
+    expect(opened?.options.effort).toBeUndefined();
+
+    const agCreate = await app.inject({
+      method: 'POST',
+      url: '/api/chats',
+      payload: {
+        profileId: 'assistant',
+        runtimeId: 'antigravity',
+        cwd,
+        model: 'custom-ag-model',
+        effort: 'high'
+      }
+    });
+    expect(agCreate.statusCode).toBe(200);
+    const agChatId = agCreate.json().chat.id as string;
+    const agReset = await app.inject({
+      method: 'POST',
+      url: `/api/chats/${agChatId}/switch-runtime`,
+      payload: { runtimeId: 'antigravity', resetDefaults: true }
+    });
+    expect(agReset.statusCode).toBe(200);
+    expect(agReset.json().state).toMatchObject({
+      runtimeId: 'antigravity',
+      model: 'gemini-4-neon',
+      effort: null
+    });
+  });
 });
