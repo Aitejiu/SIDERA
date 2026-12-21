@@ -1,410 +1,891 @@
+import { randomBytes } from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import {
-  createCatalogModule,
-  LinuxSecretServiceSecretStore,
-  LocalOwnerResourceAuthorizer,
-  LocalOwnerSecretAuthorizer,
-  MacOSKeychainSecretStore,
-  type CatalogDatabase,
-  type CatalogModule,
-  type CatalogService,
-  type LocalCredentialSource,
-  type ResourceAuthorizer,
-  type SecretAuthorizer,
-  type SecretStore
-} from '@sidera/catalog';
+  createAskUserPlugin,
+  createAttachmentsPlugin,
+  createCompactionPlugin,
+  createSideraRuntimeAdapter,
+  type AgentProfile,
+  type AgentWorkspace,
+  type RuntimePort
+} from '@sidera/agent';
 import {
-  createChatModule,
-  type ChatCallerEnvironmentProvider,
-  type ChatDatabase,
-  type ChatImageCapability,
-  type ChatModule,
-  type ChatService,
-  type ChatSummary,
-  type ChatTitleSummarizer
-} from '@sidera/chat';
+  createL2ActorHost,
+  createOrchestrationHub,
+  type ActorPort,
+  type OrchestrationHub
+} from '@sidera/orchestration';
+import { createRuntime, type RuntimeEngine } from '@sidera/runtime';
+import { createAllowedWorkspaceRoots, type AllowedWorkspaceRootsPort } from './shared/allowed-roots.js';
+import { createAskUserBroker, type AskUserBroker } from './shared/ask-user-broker.js';
+import { createChatMetadataStore, type ChatMetadataStore } from './shared/chat-metadata-store.js';
 import {
-  createRuntimeModule,
-  LocalOwnerRuntimeAuthorizer,
-  type HerdrCoreTransport,
-  type OarRuntimeAdapter,
-  type RuntimeAdapter,
-  type RuntimeAuthorizer,
-  type RuntimeDatabase,
-  type RuntimeDiscoveryService,
-  type RuntimeExecutionGateway,
-  type RuntimeModule,
-  type RuntimeNativeHistoricalUsageOptions,
-  type RuntimeResourceReader,
-  type RuntimeSecretReader
-} from '@sidera/runtime';
+  computeFederationAssetHash,
+  type FederationCatalogAsset,
+  type FederationCatalogPort,
+  type FederationCatalogSnapshot,
+  type FederationChatSummary,
+  type FederationMachineSnapshot,
+  type FederationRoleAsset,
+  type FederationRuntimeInfo,
+  type FederationSkillAsset
+} from './shared/federation-ports.js';
+import type { SshRunnerPort, TransferChatLookupPort } from './shared/peer-transfer-ports.js';
+import {
+  createChatRuntimeStatusRegistry,
+  type ChatRuntimeStatusRegistry
+} from './shared/chat-runtime-status.js';
+import { installCliShim, writeDaemonInfo } from './shared/cli-daemon.js';
+import { HttpError } from './shared/http-errors.js';
+import { createOarVersionChecker, type OarVersionCheckerPort } from './shared/oar-version-checker.js';
+import { createRoleMetadataStore, type RoleMetadataStore } from './shared/role-metadata-store.js';
+import type {
+  RoleAiDraft,
+  RoleAiDraftGeneratorPort,
+  RoleAiDraftRequest,
+  RoleRecentChatsPort,
+  RoleRecentChatSummary
+} from './shared/role-ports.js';
+import type { MemoryStore } from './shared/memory-store.js';
+import {
+  createHttpRemoteSkillFetcher,
+  type RemoteSkillFetcherPort,
+  type SkillSourceStore,
+  type SkillUpdateJobStore
+} from './shared/skill-update-ports.js';
+import type { HostUsageScannerPort, SideraUsageReaderPort, SideraUsageRecord } from './shared/usage-ports.js';
+import type { ShareCliPort } from './shared/share-ports.js';
+import type { TerminalChatLookupPort } from './shared/terminal-ports.js';
+import type {
+  LocalAppLauncherPort,
+  LocalAppsProviderPort,
+  SystemPathPickerPort
+} from './shared/system-ports.js';
+import {
+  createChatsModule,
+  type ChatsModule
+} from './modules/chats/index.js';
+import {
+  createConnectionsModule,
+  type ConnectionsModule
+} from './modules/connections/index.js';
+import {
+  createFederationModule,
+  type FederationModule
+} from './modules/federation/index.js';
+import {
+  createPeerTransferModule,
+  type PeerTransferModule
+} from './modules/peer-transfer/index.js';
+import {
+  createRemoteAccessModule,
+  type RemoteAccessModule
+} from './modules/remote-access/index.js';
+import {
+  createEphemeralRoleAiDraftGenerator,
+  createRolesModule,
+  type RolesModule
+} from './modules/roles/index.js';
+import { createRuntimesModule, type RuntimesModule } from './modules/runtimes/index.js';
+import { createSharesModule, type SharesModule } from './modules/shares/index.js';
+import { createSkillsModule, type SkillsModule } from './modules/skills/index.js';
+import {
+  createTaskSpaceModule,
+  type TaskSpaceModule
+} from './modules/task-space/index.js';
+import {
+  createWorkspaceDrawerModule,
+  type WorkspaceDrawerModule
+} from './modules/workspace-drawer/index.js';
+import {
+  createWorkspaceTerminalModule,
+  type PtySpawner as WorkspaceTerminalPtySpawner,
+  type WorkspaceTerminalModule
+} from './modules/workspace-terminal/index.js';
 
-import { MemoryConnectionService, isManagedMemorySummary } from './memory/connections.js';
-import { MemoryConnectionError } from './memory/errors.js';
-import type { MemoryEngine } from './memory/engine.js';
-import { createRuntimeChatTitleSummarizer } from './title-summarizer.js';
-
-export interface SideraModules {
-  readonly runtime: RuntimeModule;
-  readonly catalog: CatalogModule;
-  readonly chat: ChatModule;
-  readonly memoryConnections?: MemoryConnectionService;
-  readonly titleSummarizer?: ChatTitleSummarizer;
+export interface SideraServerOptions {
+  readonly dataDir: string;
+  readonly defaultWorkspaceCwd?: string;
+  readonly webDistDir?: string;
+  readonly runtimeEngine?: RuntimeEngine;
+  readonly runtimePort?: RuntimePort;
+  readonly actorHost?: ActorPort;
+  readonly oarVersionChecker?: OarVersionCheckerPort;
+  readonly networkInterfacesProvider?: () => NodeJS.Dict<os.NetworkInterfaceInfo[]>;
+  readonly hostEnv?: NodeJS.ProcessEnv;
+  readonly wakeupQuietWindowMs?: number;
+  readonly presenceTtlMs?: number;
+  readonly systemPathPicker?: SystemPathPickerPort;
+  readonly localAppLauncher?: LocalAppLauncherPort;
+  readonly localAppsProvider?: LocalAppsProviderPort;
+  readonly cliToken?: string;
+  readonly workspaceTerminalPtySpawner?: WorkspaceTerminalPtySpawner;
+  readonly workspaceTerminalRingBufferBytes?: number;
+  readonly workspaceTerminalExitKillDelayMs?: number;
+  readonly hostHomeDir?: string;
+  readonly roleMetadataStore?: RoleMetadataStore;
+  readonly roleRecentChatsPort?: RoleRecentChatsPort;
+  readonly recentChatsPort?: RoleRecentChatsPort;
+  readonly aiDraftGenerator?:
+    | RoleAiDraftGeneratorPort
+    | ((request: RoleAiDraftRequest) => Promise<RoleAiDraft> | RoleAiDraft);
+  readonly remoteSkillFetcher?: RemoteSkillFetcherPort;
+  readonly skillSourceStore?: SkillSourceStore;
+  readonly skillJobStore?: SkillUpdateJobStore;
+  readonly memoryStore?: MemoryStore;
+  readonly sideraUsageReader?: SideraUsageReaderPort;
+  readonly hostUsageScanner?: HostUsageScannerPort;
+  readonly usageCacheTtlMs?: number;
+  readonly sshRunner?: SshRunnerPort;
+  readonly sshRunnerPort?: SshRunnerPort;
+  readonly machineLabel?: string;
+  readonly remoteEnabled?: boolean;
 }
 
-export interface CreateSideraModulesOptions {
-  readonly runtimeAdapters?: readonly RuntimeAdapter[];
-  readonly runtimeDiscovery?: RuntimeDiscoveryService;
-  readonly runtimeExecutionGateway?: RuntimeExecutionGateway;
-  readonly runtimeDatabase?: RuntimeDatabase;
-  readonly runtimeDataRoot?: string;
-  readonly runtimeSecretReader?: RuntimeSecretReader;
-  readonly runtimeResourceReader?: RuntimeResourceReader;
-  readonly runtimeAuthorizer?: RuntimeAuthorizer;
-  readonly runtimeProbeVersion?: (executablePath: string, kind?: string) => Promise<string>;
-  readonly runtimeNativeHistoricalUsage?: RuntimeNativeHistoricalUsageOptions;
-  readonly runtimeNativeDataDirectory?: string;
-  readonly runtimeNativeProviderDefinitions?: Readonly<Record<string, unknown>>;
-  readonly runtimeCodexHomeDirectory?: string;
-  readonly runtimeCodexEnvironment?: Readonly<Record<string, string>>;
-  readonly runtimeClaudeConfigDirectory?: string;
-  readonly runtimeClaudeEnvironment?: Readonly<Record<string, string>>;
-  readonly runtimePiAgentDirectory?: string;
-  readonly runtimePiEnvironment?: Readonly<Record<string, string>>;
-  readonly runtimeEnvironmentOverrides?: Readonly<Record<string, Readonly<Record<string, string>>>>;
-  readonly runtimeOarAdapter?: OarRuntimeAdapter;
-  readonly runtimeHerdrCoreExecutablePath?: string | null;
-  readonly runtimeInteractiveTerminalTransport?: HerdrCoreTransport;
-  readonly runtimeInteractiveTerminalLeaseGraceMs?: number;
-  readonly catalogService?: CatalogService;
-  readonly catalogDatabase?: CatalogDatabase;
-  readonly catalogSecretStore?: SecretStore;
-  /** Explicit local source; omitted keeps legacy macos for injected stores. */
-  readonly catalogLocalCredentialSource?: LocalCredentialSource;
-  readonly catalogAuthorizer?: SecretAuthorizer;
-  readonly catalogResourceRoot?: string;
-  readonly catalogResourceAuthorizer?: ResourceAuthorizer;
-  readonly chatService?: ChatService;
-  readonly chatDatabase?: ChatDatabase;
-  readonly chatDefaultWorkspaceDirectory?: string;
-  readonly chatProjectRoots?: readonly string[];
-  readonly chatAdditionalProjectRoots?: () => readonly string[];
-  readonly showProjectRootsInComposer?: boolean;
-  readonly chatAttachmentsDirectory?: string;
-  readonly chatImageCapability?: (
-    request: import('@sidera/chat').ChatImageCapabilityRequest
-  ) => Promise<ChatImageCapability>;
-  readonly chatPollIntervalMs?: number;
-  readonly chatCallerEnvironmentProvider?: ChatCallerEnvironmentProvider;
-  /** Optional override for background Codex-style chat title summarization (`null` disables, `'runtime'` forces the built-in runtime summarizer even with test runtime seams). */
-  readonly chatTitleSummarizer?: ChatTitleSummarizer | 'runtime' | null;
-  /** Optional observer invoked when chat metadata/title changes (e.g. background auto-summary). */
-  readonly chatOnSummaryChanged?: (chat: ChatSummary, reason: string) => void;
-  /** Product-owned mutable memory root; omitted leaves managed memory unavailable. */
-  readonly memoryConnectionsRoot?: string;
-  readonly memoryEngine?: () => MemoryEngine;
+export interface SideraCompositionModules {
+  readonly remoteAccess: RemoteAccessModule;
+  readonly runtimes: RuntimesModule;
+  readonly roles: RolesModule;
+  readonly skills: SkillsModule;
+  readonly connections: ConnectionsModule;
+  readonly chats: ChatsModule;
+  readonly taskSpace: TaskSpaceModule;
+  readonly shares: SharesModule;
+  readonly workspaceDrawer: WorkspaceDrawerModule;
+  readonly workspaceTerminal: WorkspaceTerminalModule;
+  readonly federation: FederationModule;
+  readonly peerTransfer: PeerTransferModule;
 }
 
-/**
- * Product composition seam. A headless host may instead import the Catalog and
- * Runtime packages directly; nothing here is required for those modules to work.
- */
-export function createSideraModules(
-  options: CreateSideraModulesOptions = {}
-): SideraModules {
-  let catalogModule: CatalogModule | undefined;
-  let memoryConnections: MemoryConnectionService | undefined;
-  const secretReader: RuntimeSecretReader =
-    options.runtimeSecretReader ??
-    ({
-      async read(context, credentialId) {
-        if (!catalogModule) {
-          throw new Error('Catalog secret reader is not composed yet.');
-        }
-        const result = await catalogModule.secrets.readWithVersion(
-          {
-            actor: 'local-owner',
-            purpose:
-              context.purpose === 'mcp'
-                ? 'mcp'
-                : context.purpose === 'credential-check'
-                  ? 'credential-check'
-                  : 'execution',
-            ...(context.scopeId === undefined ? {} : { scopeId: context.scopeId }),
-            ...(context.roleRevision === undefined ? {} : { roleRevision: context.roleRevision }),
-            ...(context.resourceRef === undefined ? {} : { resourceRef: context.resourceRef })
-          },
-          { credentialId }
-        );
-        return {
-          credentialId: result.credentialId,
-          version: result.version,
-          value: result.value
-        };
-      }
-    } satisfies RuntimeSecretReader);
+export interface SideraComposition {
+  readonly dataDir: string;
+  readonly defaultWorkspaceCwd: string;
+  readonly runtimeEngine: RuntimeEngine;
+  readonly runtimeHostEnv: NodeJS.ProcessEnv;
+  readonly runtimePort: RuntimePort;
+  readonly workspace: AgentWorkspace;
+  readonly hub: OrchestrationHub;
+  readonly allowedRoots: AllowedWorkspaceRootsPort;
+  readonly askUserBroker: AskUserBroker;
+  readonly chatMetadataStore: ChatMetadataStore;
+  readonly roleMetadataStore: RoleMetadataStore;
+  readonly runtimeStatus: ChatRuntimeStatusRegistry;
+  readonly cliToken: string;
+  readonly modules: SideraCompositionModules;
+  dispose(): Promise<void>;
+}
 
-  const resourceReader: RuntimeResourceReader =
-    options.runtimeResourceReader ??
-    ({
-      async read(context, selection) {
-        if (!catalogModule) {
-          throw new Error('Catalog resource reader is not composed yet.');
-        }
-        const skills = [];
-        for (const pin of selection.skills) {
-          const resourceRef = { resourceId: pin.resourceId!, revision: pin.revision! };
-          const body = await catalogModule.service.readResourcePackage(resourceRef, {
-            actor: 'local-owner',
-            action: 'execute',
-            runtimeId: context.runtimeId,
-            scopeId: context.scopeId,
-            roleId: context.scopeId,
-            roleRevision: context.roleRevision,
-            resourceRef
-          });
-          if (!('files' in body)) {
-            throw new Error('Catalog returned a non-Skill body for a Skill pin.');
-          }
-          skills.push({ pin, package: body });
-        }
-        const mcp = [];
-        for (const pin of selection.mcp) {
-          const resourceRef = { resourceId: pin.resourceId!, revision: pin.revision! };
-          const body = await catalogModule.service.readResourcePackage(resourceRef, {
-            actor: 'local-owner',
-            action: 'execute',
-            runtimeId: context.runtimeId,
-            scopeId: context.scopeId,
-            roleId: context.scopeId,
-            roleRevision: context.roleRevision,
-            resourceRef
-          });
-          if (!('definition' in body)) {
-            throw new Error('Catalog returned a non-MCP body for an MCP pin.');
-          }
-          if (catalogModule === undefined) {
-            throw new MemoryConnectionError('memory_host_unavailable', 'Catalog is unavailable for a managed memory pin.');
-          }
-          const summary = await catalogModule.service.getResource({
-            resourceId: pin.resourceId!,
-            revision: pin.revision!
-          });
-          if (isManagedMemorySummary(summary)) {
-            if (memoryConnections === undefined) {
-              throw new MemoryConnectionError('memory_host_unavailable', 'Managed memory is unavailable on this host.');
-            }
-            await memoryConnections.assertRuntimeDefinition({ summary, definition: body });
-          }
-          mcp.push({ pin, definition: body });
-        }
-        return { skills, mcp };
-      }
-    } satisfies RuntimeResourceReader);
+function ensureDataDirs(dataDir: string): {
+  readonly agent: string;
+  readonly orchestration: string;
+  readonly worktrees: string;
+  readonly l4: string;
+} {
+  fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+  const dirs = {
+    agent: path.join(dataDir, 'agent'),
+    orchestration: path.join(dataDir, 'orchestration'),
+    worktrees: path.join(dataDir, 'worktrees'),
+    l4: path.join(dataDir, 'l4')
+  };
+  for (const dir of Object.values(dirs)) {
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    try {
+      fs.chmodSync(dir, 0o700);
+    } catch {
+      // Best-effort mode enforcement.
+    }
+  }
+  return dirs;
+}
 
-  const runtime = createRuntimeModule({
-    adapters: options.runtimeAdapters,
-    ...(options.runtimeDiscovery === undefined ? {} : { discovery: options.runtimeDiscovery }),
-    executionGateway: options.runtimeExecutionGateway,
-    ...(options.runtimeDatabase === undefined
-      ? {}
-      : { database: options.runtimeDatabase }),
-    ...(options.runtimeDataRoot === undefined ? {} : { dataRoot: options.runtimeDataRoot }),
-    ...(options.runtimeProbeVersion === undefined
-      ? {}
-      : { probeVersion: options.runtimeProbeVersion }),
-    ...(options.runtimeNativeHistoricalUsage === undefined
-      ? {}
-      : { nativeHistoricalUsage: options.runtimeNativeHistoricalUsage }),
-    ...(options.runtimeNativeDataDirectory === undefined
-      ? {}
-      : { nativeDataDirectory: options.runtimeNativeDataDirectory }),
-    ...(options.runtimeNativeProviderDefinitions === undefined
-      ? {}
-      : { nativeProviderDefinitions: options.runtimeNativeProviderDefinitions }),
-    ...(options.runtimeCodexHomeDirectory === undefined
-      ? {}
-      : { codexHomeDirectory: options.runtimeCodexHomeDirectory }),
-    ...(options.runtimeCodexEnvironment === undefined
-      ? {}
-      : { codexEnvironment: options.runtimeCodexEnvironment }),
-    ...(options.runtimeClaudeConfigDirectory === undefined
-      ? {}
-      : { claudeConfigDirectory: options.runtimeClaudeConfigDirectory }),
-    ...(options.runtimeClaudeEnvironment === undefined
-      ? {}
-      : { claudeEnvironment: options.runtimeClaudeEnvironment }),
-    ...(options.runtimePiAgentDirectory === undefined
-      ? {}
-      : { piAgentDirectory: options.runtimePiAgentDirectory }),
-    ...(options.runtimePiEnvironment === undefined
-      ? {}
-      : { piEnvironment: options.runtimePiEnvironment }),
-    ...(options.runtimeEnvironmentOverrides === undefined
-      ? {}
-      : { runtimeEnvironmentOverrides: options.runtimeEnvironmentOverrides }),
-    ...(options.runtimeOarAdapter === undefined
-      ? {}
-      : { oarAdapter: options.runtimeOarAdapter }),
-    ...(options.runtimeHerdrCoreExecutablePath === undefined
-      ? {}
-      : { herdrCoreExecutablePath: options.runtimeHerdrCoreExecutablePath }),
-    ...(options.runtimeInteractiveTerminalTransport === undefined
-      ? {}
-      : { interactiveTerminalTransport: options.runtimeInteractiveTerminalTransport }),
-    ...(options.runtimeInteractiveTerminalLeaseGraceMs === undefined
-      ? {}
-      : { interactiveTerminalLeaseGraceMs: options.runtimeInteractiveTerminalLeaseGraceMs }),
-    secretReader,
-    resourceReader,
-    authorizer: options.runtimeAuthorizer ?? new LocalOwnerRuntimeAuthorizer()
+export async function createSideraComposition(
+  options: SideraServerOptions
+): Promise<SideraComposition> {
+  if (
+    typeof options?.dataDir !== 'string' ||
+    options.dataDir.trim().length === 0 ||
+    options.dataDir.includes('\0')
+  ) {
+    throw new Error('dataDir must be a non-empty path without NUL bytes');
+  }
+  const dataDir = path.resolve(options.dataDir);
+  const dirs = ensureDataDirs(dataDir);
+  const defaultWorkspaceCwd = path.resolve(options.defaultWorkspaceCwd ?? process.cwd());
+
+  const cliToken =
+    typeof options.cliToken === 'string' && options.cliToken.trim().length > 0
+      ? options.cliToken.trim()
+      : randomBytes(24).toString('hex');
+
+  const runtimeHostEnv: NodeJS.ProcessEnv = {
+    ...process.env,
+    ...(options.hostEnv ?? {}),
+    SIDERA_DATA_DIR: dataDir,
+    SIDERA_API_URL: options.hostEnv?.SIDERA_API_URL ?? 'http://127.0.0.1:4520'
+  };
+  const runtimeEngine = options.runtimeEngine ?? createRuntime({ hostEnv: runtimeHostEnv });
+  const runtimePort = options.runtimePort ?? createSideraRuntimeAdapter(runtimeEngine);
+
+  const allowedRoots = createAllowedWorkspaceRoots();
+  allowedRoots.registerRoot(defaultWorkspaceCwd);
+  allowedRoots.registerRoot(dirs.worktrees);
+
+  const askUserBroker = createAskUserBroker();
+  const l2ActorHost = createL2ActorHost({
+    dataDir: dirs.agent,
+    runtime: runtimePort,
+    handoff: true,
+    plugins: [
+      createCompactionPlugin(),
+      createAskUserPlugin({
+        handler: (request) => askUserBroker.waitForAnswer(request)
+      }),
+      createAttachmentsPlugin()
+    ]
+  });
+  const workspace = l2ActorHost.workspace;
+  const actorHost = options.actorHost ?? l2ActorHost;
+  const hub = createOrchestrationHub({
+    dataDir: dirs.orchestration,
+    worktreesRoot: dirs.worktrees,
+    actorHost
   });
 
-  const platformLocalSource: LocalCredentialSource =
-    process.platform === 'linux' ? 'linux_secret_service' : 'macos_keychain';
-  const localCredentialSource =
-    options.catalogLocalCredentialSource ??
-    (options.catalogSecretStore === undefined ? platformLocalSource : 'macos_keychain');
-  const catalogSecretStore =
-    options.catalogSecretStore ??
-    (localCredentialSource === 'linux_secret_service'
-      ? new LinuxSecretServiceSecretStore()
-      : new MacOSKeychainSecretStore());
+  const oarVersionChecker =
+    options.oarVersionChecker ?? createOarVersionChecker({ cwd: process.cwd() });
+  const chatMetadataStore = createChatMetadataStore(dataDir);
+  const roleMetadataStore = options.roleMetadataStore ?? createRoleMetadataStore(dataDir);
+  const runtimeStatus = createChatRuntimeStatusRegistry();
 
-  const catalog = options.catalogService
-    ? createCatalogModule({ service: options.catalogService })
-    : options.catalogDatabase
-      ? createCatalogModule({
-          database: options.catalogDatabase,
-          secretStore: catalogSecretStore,
-          localCredentialSource,
-          authorizer: options.catalogAuthorizer ?? new LocalOwnerSecretAuthorizer(),
-          resourceAuthorizer:
-            options.catalogResourceAuthorizer ?? new LocalOwnerResourceAuthorizer(),
-          ...(options.catalogResourceRoot === undefined
-            ? {}
-            : { resourceRoot: options.catalogResourceRoot }),
-          runtimeDescriptions: () => runtime.registry.list()
-        })
-      : createCatalogModule();
-  catalogModule = catalog;
-  if (options.memoryConnectionsRoot !== undefined) {
-    memoryConnections = new MemoryConnectionService({
-      catalog,
-      root: options.memoryConnectionsRoot,
-      ...(options.memoryEngine === undefined ? {} : { resolveEngine: options.memoryEngine })
-    });
-  }
-
-  const titleSummarizer: ChatTitleSummarizer | undefined =
-    options.chatTitleSummarizer === null
-      ? undefined
-      : options.chatTitleSummarizer === 'runtime'
-        ? options.chatDatabase !== undefined
-          ? createRuntimeChatTitleSummarizer({
-              catalog: catalog.service,
-              runtime
-            })
-          : undefined
-        : options.chatTitleSummarizer ??
-          (options.chatDatabase !== undefined &&
-          options.runtimeExecutionGateway === undefined &&
-          options.runtimeOarAdapter === undefined
-            ? createRuntimeChatTitleSummarizer({
-                catalog: catalog.service,
-                runtime
-              })
-            : undefined);
-
-  return {
-    runtime,
-    catalog,
-    ...(memoryConnections === undefined ? {} : { memoryConnections }),
-    ...(titleSummarizer === undefined ? {} : { titleSummarizer }),
-    chat: createChatModule({
-      ...(options.chatImageCapability === undefined
-        ? {
-            imageCapability: async (request: import('@sidera/chat').ChatImageCapabilityRequest) => {
-              try {
-                const installation = await runtime.installations.describe(
-                  request.runtimeId
-                );
-                if (installation.capabilities.execution?.status !== 'supported') {
-                  return 'unsupported' as const;
-                }
-                const imagesCap = installation.capabilities.execution?.constraints?.images;
-                if (imagesCap !== true) {
-                  return 'unsupported' as const;
-                }
-                if (installation.kind === 'pi') {
-                  const status = await runtime.nativeStatus.inspect({
-                    runtimeId: request.runtimeId,
-                    providerId: request.providerId
-                  });
-                  const model = status.models.find(
-                    (candidate) =>
-                      candidate.providerId === request.providerId &&
-                      candidate.modelId === request.modelId
-                  );
-                  if (model?.input === undefined) return 'unknown' as const;
-                  return model.input.includes('image')
-                    ? ('supported' as const)
-                    : ('unsupported' as const);
-                }
-                try {
-                  const status = await runtime.nativeStatus.inspect({
-                    runtimeId: request.runtimeId,
-                    providerId: request.providerId
-                  });
-                  const model = status.models.find(
-                    (candidate) =>
-                      candidate.providerId === request.providerId &&
-                      candidate.modelId === request.modelId
-                  );
-                  if (model?.input !== undefined) {
-                    return model.input.includes('image')
-                      ? ('supported' as const)
-                      : ('unsupported' as const);
-                  }
-                } catch {
-                  // Fall back to runtime-level capability when model-level input metadata is unavailable.
-                }
-                return 'supported' as const;
-              } catch {
-                return 'unknown' as const;
-              }
-            }
-          }
-        : { imageCapability: options.chatImageCapability }),
-      ...(options.chatService === undefined ? {} : { service: options.chatService }),
-      ...(options.chatDatabase === undefined ? {} : { database: options.chatDatabase }),
-      ...(options.chatDatabase === undefined
-        ? {}
-        : { catalog: catalog.service, runtime: runtime.executions }),
-      ...(options.chatDefaultWorkspaceDirectory === undefined
-        ? {}
-        : { defaultWorkspaceDirectory: options.chatDefaultWorkspaceDirectory }),
-      ...(options.chatProjectRoots === undefined
-        ? {}
-        : { projectRoots: options.chatProjectRoots }),
-      ...(options.chatAdditionalProjectRoots === undefined
-        ? {}
-        : { additionalProjectRoots: options.chatAdditionalProjectRoots }),
-      ...(options.showProjectRootsInComposer === undefined
-        ? {}
-        : { showProjectRootsInComposer: options.showProjectRootsInComposer }),
-      ...(options.chatAttachmentsDirectory === undefined
-        ? {}
-        : { attachmentsDirectory: options.chatAttachmentsDirectory }),
-      ...(options.chatPollIntervalMs === undefined
-        ? {}
-        : { pollIntervalMs: options.chatPollIntervalMs }),
-      ...(options.chatCallerEnvironmentProvider === undefined
-        ? {}
-        : { callerEnvironmentProvider: options.chatCallerEnvironmentProvider }),
-      ...(titleSummarizer === undefined ? {} : { titleSummarizer }),
-      ...(options.chatOnSummaryChanged === undefined
-        ? {}
-        : { onChatSummaryChanged: options.chatOnSummaryChanged })
-    })
+  const defaultRecentChatsPort: RoleRecentChatsPort = {
+    async listRecentChats(
+      profileId: string,
+      limit = 5
+    ): Promise<readonly RoleRecentChatSummary[]> {
+      const sessions = await workspace.sessionStore.listSessions();
+      const summaries: RoleRecentChatSummary[] = [];
+      for (const state of sessions) {
+        const metadata = chatMetadataStore.get(state.sessionId);
+        if (metadata?.archived === true) continue;
+        const stateProfileId = state.profileId ?? metadata?.baseProfileId ?? 'assistant';
+        const baseProfileId =
+          metadata?.baseProfileId ??
+          (stateProfileId.startsWith('__chat_perm__') ? null : stateProfileId);
+        if (baseProfileId !== profileId) continue;
+        const unbound = metadata?.unbound === true;
+        summaries.push({
+          chatId: state.sessionId,
+          sessionId: state.sessionId,
+          title:
+            metadata?.title && metadata.title.trim().length > 0
+              ? metadata.title
+              : '未命名对话',
+          updatedAt: metadata?.updatedAt ?? state.updatedAt ?? state.createdAt,
+          runtimeId: state.runtimeId,
+          cwd: unbound ? null : (metadata?.workspaceCwd ?? state.cwd ?? null),
+          running: runtimeStatus.isRunning(state.sessionId)
+        });
+      }
+      summaries.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+      return summaries.slice(0, Math.max(0, limit));
+    }
   };
+
+  const defaultSideraUsageReader: SideraUsageReaderPort = {
+    async readKnownSessionIds(): Promise<readonly string[]> {
+      const sessions = await workspace.sessionStore.listSessions();
+      const known = new Set<string>();
+      for (const state of sessions) {
+        if (typeof state.sessionId === 'string' && state.sessionId.length > 0) {
+          known.add(state.sessionId);
+        }
+        for (const cursor of Object.values(state.nativeCursors ?? {})) {
+          if (
+            cursor &&
+            typeof cursor.nativeSessionId === 'string' &&
+            cursor.nativeSessionId.length > 0
+          ) {
+            known.add(cursor.nativeSessionId);
+          }
+        }
+      }
+      return [...known];
+    },
+
+    async readUsage(): Promise<readonly SideraUsageRecord[]> {
+      const sessions = await workspace.sessionStore.listSessions();
+      const records: SideraUsageRecord[] = [];
+      for (const state of sessions) {
+        let entries: readonly import('@sidera/agent').LedgerEntry[];
+        try {
+          entries = await workspace.sessionStore.readLedgerEntries(state.sessionId, {
+            kinds: ['turn_completed']
+          });
+        } catch {
+          continue;
+        }
+        const metadata = chatMetadataStore.get(state.sessionId);
+        const rawProfileId = state.profileId ?? metadata?.baseProfileId;
+        const profileId =
+          metadata?.baseProfileId ??
+          (rawProfileId && !rawProfileId.startsWith('__chat_perm__') ? rawProfileId : undefined);
+        const profile = profileId ? workspace.profiles.getProfile(profileId) : null;
+        const cumulativeByRuntime = new Map<
+          string,
+          {
+            readonly input: number;
+            readonly output: number;
+            readonly cacheRead: number;
+            readonly cacheWrite: number;
+          }
+        >();
+        for (const entry of entries) {
+          if (entry.kind !== 'turn_completed') continue;
+          const usage = entry.usage;
+          let totals = usage?.total ?? null;
+          if (!totals && usage?.byAgent && usage.byAgent.length > 0) {
+            totals = usage.byAgent.reduce(
+              (acc, item) => ({
+                inputTokens: acc.inputTokens + item.tokens.inputTokens,
+                outputTokens: acc.outputTokens + item.tokens.outputTokens,
+                cacheReadTokens:
+                  (acc.cacheReadTokens ?? 0) + (item.tokens.cacheReadTokens ?? 0),
+                cacheWriteTokens:
+                  (acc.cacheWriteTokens ?? 0) + (item.tokens.cacheWriteTokens ?? 0)
+              }),
+              { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 }
+            );
+          }
+          if (!totals) continue;
+          const runtimeId = entry.runtimeId ?? state.runtimeId;
+          const cumInput = totals.inputTokens;
+          const cumOutput = totals.outputTokens;
+          const cumCacheRead = totals.cacheReadTokens ?? 0;
+          const cumCacheWrite = totals.cacheWriteTokens ?? 0;
+          const previous = cumulativeByRuntime.get(runtimeId);
+          const deltaInput =
+            previous && cumInput >= previous.input ? cumInput - previous.input : cumInput;
+          const deltaOutput =
+            previous && cumOutput >= previous.output ? cumOutput - previous.output : cumOutput;
+          const deltaCacheRead =
+            previous && cumCacheRead >= previous.cacheRead
+              ? cumCacheRead - previous.cacheRead
+              : cumCacheRead;
+          const deltaCacheWrite =
+            previous && cumCacheWrite >= previous.cacheWrite
+              ? cumCacheWrite - previous.cacheWrite
+              : cumCacheWrite;
+          cumulativeByRuntime.set(runtimeId, {
+            input: cumInput,
+            output: cumOutput,
+            cacheRead: cumCacheRead,
+            cacheWrite: cumCacheWrite
+          });
+          records.push({
+            sessionId: state.sessionId,
+            requestId: entry.turnId,
+            runtimeId,
+            model: entry.model ?? state.model ?? 'unknown',
+            ...(profileId ? { profileId } : {}),
+            ...(profile?.name ? { roleName: profile.name } : {}),
+            timestamp: entry.timestamp,
+            inputTokens: deltaInput,
+            outputTokens: deltaOutput,
+            cacheReadTokens: deltaCacheRead,
+            cacheWriteTokens: deltaCacheWrite,
+            outcome: 'completed'
+          });
+        }
+      }
+      return records;
+    }
+  };
+
+  const resolveRuntimeCapabilities = async (runtimeId: string) => {
+    if (!runtimePort.getDescriptor(runtimeId)) return { exists: false };
+    try {
+      const probe = await runtimePort.probe(runtimeId);
+      return probe.capabilities
+        ? { exists: true, capabilities: probe.capabilities }
+        : { exists: true };
+    } catch {
+      return { exists: true };
+    }
+  };
+
+  let sharesModuleRef: SharesModule | null = null;
+  const sharePort: ShareCliPort = {
+    async previewShare(input) {
+      if (!sharesModuleRef) {
+        throw new HttpError(503, 'share_unavailable', 'Shares module is not initialized');
+      }
+      return sharesModuleRef.previewShare(input);
+    },
+    async createShare(input) {
+      if (!sharesModuleRef) {
+        throw new HttpError(503, 'share_unavailable', 'Shares module is not initialized');
+      }
+      return sharesModuleRef.createShare(input);
+    }
+  };
+
+  const remoteAccessModule = createRemoteAccessModule({
+    dataDir,
+    ...(options.networkInterfacesProvider !== undefined
+      ? { networkInterfacesProvider: options.networkInterfacesProvider }
+      : {})
+  });
+  if (options.remoteEnabled !== undefined) {
+    remoteAccessModule.setRemoteEnabled(options.remoteEnabled === true);
+  }
+  const runtimesModule = createRuntimesModule({
+    runtimeEngine,
+    dataDir,
+    runtimeHostEnv,
+    oarVersionChecker,
+    ...(options.hostHomeDir !== undefined ? { hostHomeDir: options.hostHomeDir } : {}),
+    ...(options.sideraUsageReader !== undefined
+      ? { sideraUsageReader: options.sideraUsageReader }
+      : { sideraUsageReader: defaultSideraUsageReader }),
+    ...(options.hostUsageScanner !== undefined
+      ? { hostUsageScanner: options.hostUsageScanner }
+      : {}),
+    ...(options.usageCacheTtlMs !== undefined
+      ? { usageCacheTtlMs: options.usageCacheTtlMs }
+      : {})
+  });
+  const recentChatsPort =
+    options.roleRecentChatsPort ?? options.recentChatsPort ?? defaultRecentChatsPort;
+  const aiDraftGenerator =
+    options.aiDraftGenerator ??
+    createEphemeralRoleAiDraftGenerator({
+      runtimePort,
+      profileRoot: path.join(dataDir, 'l4', 'role-drafts'),
+      cwd: defaultWorkspaceCwd,
+      defaultRuntimeId: 'claude'
+    });
+  const rolesModule = createRolesModule({
+    profiles: workspace.profiles,
+    resolveRuntimeCapabilities,
+    roleMetadataStore,
+    recentChatsPort,
+    aiDraftGenerator
+  });
+  const remoteSkillFetcher =
+    options.remoteSkillFetcher ?? createHttpRemoteSkillFetcher();
+  const skillsModule = createSkillsModule({
+    skills: workspace.skills,
+    profiles: workspace.profiles,
+    dataDir,
+    ...(options.hostHomeDir !== undefined ? { hostHomeDir: options.hostHomeDir } : {}),
+    remoteSkillFetcher,
+    ...(options.skillSourceStore !== undefined
+      ? { sourceStore: options.skillSourceStore }
+      : {}),
+    ...(options.skillJobStore !== undefined ? { jobStore: options.skillJobStore } : {})
+  });
+  const connectionsModule = createConnectionsModule({
+    mcps: workspace.mcps,
+    secretStore: workspace.secretStore,
+    profiles: workspace.profiles,
+    dataDir,
+    ...(options.memoryStore !== undefined ? { memoryStore: options.memoryStore } : {})
+  });
+  const chatsModule = createChatsModule({
+    workspace,
+    dataDir,
+    defaultWorkspaceCwd,
+    allowedRoots,
+    askUserBroker,
+    chatMetadataStore,
+    runtimeStatus
+  });
+  const taskSpaceModule = createTaskSpaceModule({
+    hub,
+    profiles: workspace.profiles,
+    dataDir,
+    worktreesRoot: dirs.worktrees,
+    allowedRoots,
+    workspace,
+    chatMetadataStore,
+    roleMetadataStore,
+    chatPort: chatsModule.coordination,
+    runtimeStatus,
+    ...(options.wakeupQuietWindowMs !== undefined
+      ? { wakeupQuietWindowMs: options.wakeupQuietWindowMs }
+      : {}),
+    ...(options.presenceTtlMs !== undefined ? { presenceTtlMs: options.presenceTtlMs } : {}),
+    sharePort
+  });
+  const sharesModule = createSharesModule({
+    dataDir,
+    chatMetadataStore,
+    chatPort: chatsModule.coordination,
+    demandBriefPort: {
+      appendShareToDemand: (input) => taskSpaceModule.appendShareToDemand(input)
+    }
+  });
+  sharesModuleRef = sharesModule;
+  const workspaceDrawerModule = createWorkspaceDrawerModule({
+    allowedRoots,
+    ...(options.systemPathPicker !== undefined
+      ? { systemPathPicker: options.systemPathPicker }
+      : {}),
+    ...(options.localAppLauncher !== undefined
+      ? { localAppLauncher: options.localAppLauncher }
+      : {}),
+    ...(options.localAppsProvider !== undefined
+      ? { localAppsProvider: options.localAppsProvider }
+      : {})
+  });
+  const terminalChatLookup: TerminalChatLookupPort = {
+    async lookupChat(chatId: string) {
+      const state = await workspace.sessionStore.loadSessionState(chatId);
+      if (!state) return { exists: false, unbound: false, cwd: null };
+      const metadata = chatMetadataStore.get(chatId);
+      const unbound = metadata?.unbound === true;
+      const cwd = unbound ? null : (metadata?.workspaceCwd ?? state.cwd);
+      return { exists: true, unbound, cwd };
+    }
+  };
+  const workspaceTerminalModule = createWorkspaceTerminalModule({
+    chatLookup: terminalChatLookup,
+    allowedRoots,
+    env: runtimeHostEnv,
+    ...(options.workspaceTerminalPtySpawner !== undefined
+      ? { ptySpawner: options.workspaceTerminalPtySpawner }
+      : {}),
+    ...(options.workspaceTerminalRingBufferBytes !== undefined
+      ? { ringBufferBytes: options.workspaceTerminalRingBufferBytes }
+      : {}),
+    ...(options.workspaceTerminalExitKillDelayMs !== undefined
+      ? { exitKillDelayMs: options.workspaceTerminalExitKillDelayMs }
+      : {})
+  });
+
+  const buildRoleCatalogAsset = (profile: AgentProfile): FederationCatalogAsset => {
+    const role: FederationRoleAsset = {
+      id: profile.id,
+      name: profile.name,
+      description: profile.description,
+      skillSlugs: Array.isArray(profile.skillSlugs) ? [...profile.skillSlugs] : [],
+      mcpServerNames: Array.isArray(profile.mcpServerNames) ? [...profile.mcpServerNames] : [],
+      ...(profile.avatar !== undefined ? { avatar: profile.avatar } : {}),
+      ...(profile.systemPrompt !== undefined ? { systemPrompt: profile.systemPrompt } : {}),
+      ...(profile.appendSystemPrompt !== undefined
+        ? { appendSystemPrompt: profile.appendSystemPrompt }
+        : {}),
+      ...(profile.permissions !== undefined
+        ? { permissions: { ...profile.permissions } as unknown as Readonly<Record<string, unknown>> }
+        : {}),
+      ...(profile.preferredRuntimeId !== undefined
+        ? { preferredRuntimeId: profile.preferredRuntimeId }
+        : {}),
+      ...(profile.preferredModel !== undefined ? { preferredModel: profile.preferredModel } : {}),
+      ...(profile.compaction !== undefined
+        ? { compaction: { ...profile.compaction } as unknown as Readonly<Record<string, unknown>> }
+        : {}),
+      ...(profile.nativeAutoMemory !== undefined
+        ? { nativeAutoMemory: profile.nativeAutoMemory }
+        : {}),
+      ...(profile.pluginIds !== undefined ? { pluginIds: [...profile.pluginIds] } : {})
+    };
+    const hash = computeFederationAssetHash('role', role);
+    return { kind: 'role', id: role.id, hash, role };
+  };
+
+  const buildSkillCatalogAsset = (skill: {
+    readonly slug: string;
+    readonly name: string;
+    readonly description: string;
+    readonly sourceDir: string;
+  }): FederationCatalogAsset => {
+    let content = '';
+    try {
+      content = fs.readFileSync(path.join(skill.sourceDir, 'SKILL.md'), 'utf8');
+    } catch {
+      content = '';
+    }
+    const skillAsset: FederationSkillAsset = {
+      slug: skill.slug,
+      ...(skill.name ? { name: skill.name } : {}),
+      ...(skill.description ? { description: skill.description } : {}),
+      content
+    };
+    const hash = computeFederationAssetHash('skill', skillAsset);
+    return { kind: 'skill', id: skill.slug, hash, skill: skillAsset };
+  };
+
+  const buildFederationLocalSnapshot = async (): Promise<FederationMachineSnapshot> => {
+    const sessions = await workspace.sessionStore.listSessions();
+    const chats: FederationChatSummary[] = [];
+    for (const state of sessions) {
+      const metadata = chatMetadataStore.get(state.sessionId);
+      const hasLineage = Boolean(metadata?.parentChatId || metadata?.demandId);
+      if (state.sessionId.startsWith('l2-') && !hasLineage) continue;
+      const unbound = metadata?.unbound === true;
+      const running = runtimeStatus.isRunning(state.sessionId);
+      const profileId =
+        metadata?.baseProfileId ??
+        (state.profileId && !state.profileId.startsWith('__chat_perm__')
+          ? state.profileId
+          : undefined);
+      chats.push({
+        id: state.sessionId,
+        sessionId: state.sessionId,
+        title: metadata?.title?.trim() ? metadata.title : '未命名对话',
+        pinned: metadata?.pinned === true,
+        archived: metadata?.archived === true,
+        createdAt: metadata?.createdAt ?? state.createdAt,
+        updatedAt: metadata?.updatedAt ?? state.updatedAt,
+        runtimeId: state.runtimeId,
+        cwd: unbound ? null : (metadata?.workspaceCwd ?? state.cwd ?? null),
+        workspaceCwd: unbound ? null : (metadata?.workspaceCwd ?? state.cwd ?? null),
+        ...(profileId ? { profileId } : {}),
+        baseProfileId: metadata?.baseProfileId ?? null,
+        permissionMode: metadata?.permissionMode ?? null,
+        model: state.model ?? null,
+        effort: state.effort ?? null,
+        turnCount: state.turnCount ?? 0,
+        running,
+        status: running ? 'running' : 'idle',
+        parentChatId: metadata?.parentChatId ?? null,
+        spaceId: metadata?.spaceId ?? null,
+        demandId: metadata?.demandId ?? null,
+        subtopicId: metadata?.subtopicId ?? null,
+        subtopic: metadata?.subtopic ?? null,
+        branch: metadata?.branch ?? null,
+        worktreePath: metadata?.worktreePath ?? null,
+        repoRoot: metadata?.repoRoot ?? null,
+        isWorktree: metadata?.isWorktree === true,
+        roleKind: metadata?.roleKind ?? null,
+        unbound
+      });
+    }
+    chats.sort((left, right) => right.updatedAt.localeCompare(left.updatedAt));
+    const descriptors = workspace.runtime.listDescriptors();
+    const runtimes: FederationRuntimeInfo[] = await Promise.all(
+      descriptors.map(async (descriptor) => {
+        try {
+          const probe = await workspace.runtime.probe(descriptor.id);
+          return {
+            id: descriptor.id,
+            label: descriptor.brand?.name ?? descriptor.id,
+            installed: probe.installed === true,
+            ...(probe.version ? { version: probe.version } : {})
+          };
+        } catch {
+          return {
+            id: descriptor.id,
+            label: descriptor.brand?.name ?? descriptor.id,
+            installed: false
+          };
+        }
+      })
+    );
+    const catalog: FederationCatalogSnapshot = {
+      roles: workspace.profiles.listProfiles().map(buildRoleCatalogAsset),
+      skills: workspace.skills.listSkills().map(buildSkillCatalogAsset)
+    };
+    return { chats, runtimes, catalog };
+  };
+
+  const federationCatalogPort: FederationCatalogPort = {
+    buildLocalSnapshot: buildFederationLocalSnapshot,
+    async getAsset(kind, id) {
+      if (kind === 'role') {
+        const profile = workspace.profiles.getProfile(id);
+        return profile ? buildRoleCatalogAsset(profile) : null;
+      }
+      const skill = workspace.skills.getSkill(id);
+      return skill ? buildSkillCatalogAsset(skill) : null;
+    },
+    async importAsset(asset, mode) {
+      if (asset.kind === 'role' && asset.role) {
+        const existing = workspace.profiles.getProfile(asset.role.id);
+        const role = asset.role;
+        const profile: AgentProfile = {
+          id: role.id,
+          name: role.name,
+          description: role.description,
+          skillSlugs: [...role.skillSlugs],
+          mcpServerNames: [...role.mcpServerNames],
+          ...(role.avatar !== undefined ? { avatar: role.avatar } : {}),
+          ...(role.systemPrompt !== undefined ? { systemPrompt: role.systemPrompt } : {}),
+          ...(role.appendSystemPrompt !== undefined
+            ? { appendSystemPrompt: role.appendSystemPrompt }
+            : {}),
+          ...(role.permissions !== undefined
+            ? { permissions: { ...role.permissions } as AgentProfile['permissions'] }
+            : {}),
+          ...(role.preferredRuntimeId !== undefined
+            ? { preferredRuntimeId: role.preferredRuntimeId }
+            : {}),
+          ...(role.preferredModel !== undefined ? { preferredModel: role.preferredModel } : {}),
+          ...(role.compaction !== undefined
+            ? { compaction: { ...role.compaction } as AgentProfile['compaction'] }
+            : {}),
+          ...(role.nativeAutoMemory === 'inherit' || role.nativeAutoMemory === 'off'
+            ? { nativeAutoMemory: role.nativeAutoMemory }
+            : {}),
+          ...(role.pluginIds !== undefined ? { pluginIds: [...role.pluginIds] } : {})
+        };
+        workspace.profiles.upsertProfile(profile);
+        return existing ? 'updated' : 'created';
+      }
+      if (asset.kind === 'skill' && asset.skill) {
+        const slug = asset.skill.slug || asset.id;
+        const existing = workspace.skills.getSkill(slug);
+        const files: Record<string, string> = {
+          'SKILL.md': asset.skill.content,
+          ...(asset.skill.extraFiles ?? {})
+        };
+        workspace.skills.upsertSkill({ slug, files });
+        return existing ? 'updated' : 'created';
+      }
+      throw new HttpError(400, 'invalid_catalog_asset', 'Catalog asset is invalid');
+    }
+  };
+
+  const federationModule = createFederationModule({
+    dataDir,
+    catalogPort: federationCatalogPort,
+    getBaseUrl: () => runtimeHostEnv.SIDERA_API_URL ?? 'http://127.0.0.1:4520',
+    ...(options.networkInterfacesProvider !== undefined
+      ? { networkInterfacesProvider: options.networkInterfacesProvider }
+      : {}),
+    ...(options.machineLabel !== undefined ? { machineLabel: options.machineLabel } : {})
+  });
+  const transferChatLookup: TransferChatLookupPort = {
+    async lookupChat(chatId: string) {
+      const state = await workspace.sessionStore.loadSessionState(chatId);
+      if (!state) return { exists: false, unbound: false, cwd: null };
+      const metadata = chatMetadataStore.get(chatId);
+      const unbound = metadata?.unbound === true;
+      const cwd = unbound ? null : (metadata?.workspaceCwd ?? state.cwd);
+      return { exists: true, unbound, cwd };
+    },
+    getDefaultWorkspaceCwd: () => defaultWorkspaceCwd
+  };
+  const peerTransferModule = createPeerTransferModule({
+    dataDir,
+    federation: federationModule,
+    chatLookup: transferChatLookup,
+    allowedRoots,
+    ...(options.sshRunner !== undefined || options.sshRunnerPort !== undefined
+      ? { sshRunner: options.sshRunner ?? options.sshRunnerPort }
+      : {})
+  });
+
+  installCliShim(dataDir);
+  writeDaemonInfo(dataDir, {
+    baseUrl: runtimeHostEnv.SIDERA_API_URL ?? 'http://127.0.0.1:4520',
+    cliToken
+  });
+
+  const modules: SideraCompositionModules = {
+    remoteAccess: remoteAccessModule,
+    runtimes: runtimesModule,
+    roles: rolesModule,
+    skills: skillsModule,
+    connections: connectionsModule,
+    chats: chatsModule,
+    taskSpace: taskSpaceModule,
+    shares: sharesModule,
+    workspaceDrawer: workspaceDrawerModule,
+    workspaceTerminal: workspaceTerminalModule,
+    federation: federationModule,
+    peerTransfer: peerTransferModule
+  };
+
+  let disposePromise: Promise<void> | null = null;
+
+  const composition: SideraComposition = {
+    dataDir,
+    defaultWorkspaceCwd,
+    runtimeEngine,
+    runtimeHostEnv,
+    runtimePort,
+    workspace,
+    hub,
+    allowedRoots,
+    askUserBroker,
+    chatMetadataStore,
+    roleMetadataStore,
+    runtimeStatus,
+    cliToken,
+    modules,
+
+    dispose(): Promise<void> {
+      if (disposePromise !== null) return disposePromise;
+      disposePromise = (async () => {
+        try {
+          modules.peerTransfer.dispose();
+        } catch {
+          // Best-effort transfer job cleanup.
+        }
+        try {
+          modules.federation.dispose();
+        } catch {
+          // Best-effort federation tunnel cleanup.
+        }
+        try {
+          modules.runtimes.dispose();
+        } catch {
+          // Best-effort pending update-job timer cleanup.
+        }
+        try {
+          modules.skills.dispose();
+        } catch {
+          // Best-effort pending skill update timer cleanup.
+        }
+        try {
+          await modules.workspaceTerminal.dispose();
+        } catch {
+          // Best-effort terminal process-group cleanup.
+        }
+        try {
+          modules.taskSpace.dispose();
+        } catch {
+          // Best-effort module dispose.
+        }
+        try {
+          modules.chats.dispose();
+        } catch {
+          // Best-effort module dispose.
+        }
+        try {
+          modules.shares.dispose();
+        } catch {
+          // Best-effort module dispose.
+        }
+        try {
+          modules.remoteAccess.dispose();
+        } catch {
+          // Best-effort module dispose.
+        }
+        try {
+          askUserBroker.dispose();
+        } catch {
+          // Best-effort broker dispose.
+        }
+        try {
+          await hub.dispose();
+        } catch {
+          // Best-effort hub dispose.
+        }
+        try {
+          await workspace.dispose();
+        } catch {
+          // Best-effort workspace dispose.
+        }
+      })();
+      return disposePromise;
+    }
+  };
+
+  return composition;
 }

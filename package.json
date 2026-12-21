@@ -1,15 +1,9 @@
 {
-  "name": "sidera",
-  "version": "0.1.0",
+  "name": "sidera-cleanroom",
+  "version": "0.2.0",
   "private": true,
-  "allowScripts": {
-    "better-sqlite3@13.0.3": false
-  },
   "type": "module",
-  "description": "SIDERA: local AI agent studio, runtime adapters, multi-session chats and desktop/web workspace.",
-  "bin": {
-    "sidera": "./apps/server/dist/main.js"
-  },
+  "description": "SIDERA Cleanroom Four-Layer Composable AI Agent Platform",
   "engines": {
     "node": ">=24.16.0"
   },
@@ -18,30 +12,20 @@
     "apps/*"
   ],
   "scripts": {
-    "build": "npm run build:backend && npm run build -w @sidera/web && vite build ui-redesign",
-    "build:backend": "node packages/runtime/scripts/build-macos-process-observer.mjs --clean && tsc -b && node packages/runtime/scripts/build-macos-process-observer.mjs",
-    "typecheck": "tsc -b && tsc -p apps/web/tsconfig.json --noEmit && tsc -p ui-redesign/tsconfig.json --noEmit",
-    "test": "vitest run",
-    "test:watch": "vitest",
+    "build": "tsc -b && npm run build -w @sidera/web",
+    "typecheck": "tsc -b && npm run typecheck -w @sidera/web",
+    "start": "node apps/server/dist/main.js",
     "check:boundaries": "node scripts/check-boundaries.mjs",
-    "check": "npm run typecheck && npm run check:boundaries && npm run test",
-    "dev": "npm run build:backend && concurrently -k -n build,server,web -c yellow,blue,magenta \"tsc -b --watch --preserveWatchOutput\" \"node --watch apps/server/dist/main.js\" \"npm run dev -w @sidera/web\"",
-    "start": "node apps/server/dist/main.js"
+    "test": "vitest run",
+    "verify:pack": "node scripts/verify-packed-runtime.mjs",
+    "verify:pack:agent": "node scripts/verify-packed-agent.mjs",
+    "verify:pack:orchestration": "node scripts/verify-packed-orchestration.mjs",
+    "check": "npm run typecheck && npm run build && npm run check:boundaries && npm run test"
   },
   "devDependencies": {
-    "@testing-library/jest-dom": "^7.0.1",
-    "@testing-library/react": "^16.3.3",
-    "@testing-library/user-event": "^14.6.12",
-    "@types/better-sqlite3": "9.6.0",
     "@types/node": "24.19.2",
-    "@types/react": "19.3.0",
-    "@types/react-dom": "19.3.0",
-    "@vitejs/plugin-react": "5.2.0",
-    "concurrently": "10.0.7",
-    "jsdom": "^31.0.1",
     "tsx": "4.23.15",
     "typescript": "5.9.3",
-    "vite": "7.3.8",
     "vitest": "3.2.7"
   }
 }

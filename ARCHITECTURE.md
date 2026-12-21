@@ -1,68 +1,52 @@
-# SIDERA 架构入口
+# SIDERA 净室（Cleanroom）四层正交架构总纲
 
-更新：2026-12-07。SIDERA 是新一代模块化本机内核与桌面/Web 工作台：它把用户本机已有的 Agent CLI 配置成可复用角色。下文称这些执行后端为 Runtime；“工作区”仅指用户本机项目目录。基础包 `@sidera/{runtime,catalog}` 保持无头可组合，不依赖 Chat 或 Web。
+- **状态**：唯一权威架构规范（Cleanroom Greenfield V2，`pi-mono` 同款单仓独立子包架构）
+- **核心目标**：以严格单向依赖与双向可替换（向上可抛、向下可换）的四层架构，在单一仓库内维护可各自独立 `npm pack` 拆包使用、亦可无缝组装为全功能研发工作台的下一代 AI Agent 平台。
+- **全层能力与目录速查手册**：任何新功能开发、Bug 修复或插件扩展前，**必读 [docs/layers-capability-and-structure.md](docs/layers-capability-and-structure.md)**，按路由表精准锁定唯一改动层与目录。
 
-任何需求、设计、诊断、实现、测试、审查或验收前先读本文，再读受影响模块说明。初次创建模块按下表补充就近文档并保持索引可达。
+---
 
-## 目标与职责
+## 1. 全栈通用开发铁律
 
-Mac / Linux 用户从角色页或运行时页开始：工作台通过统一底层适配层 `@botiverse/oar@0.143.0` 被动发现本机的 14 类主流 Agent CLI 安装（`opencode`、`codex`、`claude`、`pi`、`antigravity`、`kimi`、`grok`、`qwen`、`dsh`、`factory`、`qoder`、`codebuddy`、`devin`、`bottega`），并在产品服务启动后后台自动收敛登记可用安装（`syncDiscovered`），同时保留每个规范路径的独立安装记录与显式品牌默认版本偏好（`runtime_kind_preferences`）。多份安装不因同名而静默覆盖；被动发现接口仍保持零执行。发现或登记安装不等于检查账号，更不等于启动登录或创建聊天。用户项目仍在原目录工作；SIDERA 的任务控制面和数据库不是依赖。
+> **⚠️ 原则适用域声明**：全栈只有 **L1 (`@sidera/runtime`)** 是多厂商 CLI 抹平层，而 **L2 / L3 / L4** 均是构建在统一契约之上的**能力层与应用层**。本节为四层通用底线；凡涉及「多 CLI 横纵正交分解（能力轴 × 厂商方言轴）」「借力原厂最小创口」等抹平层专属法则，**仅限 L1 内部使用（见第 3 节）**，绝不套用到 L2~L4。
 
-选定安装后，工作台通过该适配器支持的接口检查账号状态。使用原生账号（`native_current`）时，已可用就沿用，无需再录一份 Key。状态未知不等于未登录；只有确实适用且用户主动选择时，才打开原生登录向导或给出对应配置目录的命令。登录后重新检查，不以向导启动作为登录成功。工作台管理的凭据是单独的可选路径，仅适用于支持它的适配器。见[本机发现](docs/api/runtime.md#local-runtime-discovery)与[原生账号状态](docs/api/runtime.md#native-account-metadata)。
+### 1.1 净室全新构建准则（Cleanroom Greenfield Standard）
+1. 本工作树（`cleanroom/v2`）为彻底剔除历史业务包袱的净室分支。
+2. **执行者严禁读取、搜索、复制或引用主工作树 `/Users/aitejiu/sidera/{packages,apps,ui-redesign}` 下的任何旧源码或旧测试**。所有经主控架构师（`Main`）精筛可复用的客观环境事实、算法规则与配置数据资产，均已脱敏提炼至本仓 `docs/` 规格文档中。
 
-角色决定用哪份运行配置、指令和资源；原生账号不是角色，角色也不是会话。两个角色可复用同一安装和登录，各聊天仍有各自的原生会话。能对话不代表能交付 Skill/MCP、迁移会话或处理审批，每项操作以所选适配器的能力为准。
+### 1.2 层间双向解耦试金石（向上可抛、向下可换）
+每一层（$L_k$）的设计与验收必须同时通过两道硬测试：
+- **向上可抛（Upward Independence）**：删掉 $L_k$ 之上的所有层（$L_{k+1..4}$），$L_k$ 必须能通过 `npm pack` 打成独立 `.tgz` 在仓外作为功能完整、逻辑自洽的无头 SDK / 工具包闭环运行；
+- **向下可换（Downward Substitutability）**：将 $L_k$ 底下的具体实现整层换掉（如换掉底层驱动、换掉存储引擎），$L_k$ 自身的业务代码**零行修改**（仅更换 `adapters/` 下单文件适配器）即可继续工作。
 
-原生上下文组织、历史、压缩和模型/工具循环归 Runtime。工作台按真实能力交付配置，不建立统一上下文引擎。记忆通过 MCP 引擎提供；正文、组织与检索归引擎，不预设个人/角色/项目三层。
+### 1.3 下层封版保护与跨层变更申请铁律（CR 硬门禁）
+1. **单仓独立子包拓扑**：本仓采用 `pi-mono` 式结构，各层位于独立 workspace（`packages/runtime`、`packages/agent`、`packages/orchestration`、`apps/*`），跨包仅允许通过公开包根名（如 `import ... from '@sidera/runtime'`）单向调用，严禁跨包相对路径或 `/src/` 深层私有导入。
+2. **下层零改动红线**：在开发上层（如 L2 `@sidera/agent`）期间，所有已验收封版的下层包（如 `packages/runtime`）默认处于**只读冻结态（`0 diff`）**。
+3. **跨层变更必须先申请后动刀**：CR 审查时若发现上层工单未经事先批准擅自修改了下层包代码，**一律无条件打回**。执行者若确认为下层缺失必要的物理原子能力或存在底层缺陷，必须先停下向 `Main` 提交书面变更申请（说明为何不能在本层解决、为何符合下层职责边界），经审定单独立项更新下层并回归通过后，上层方可消费新能力。
 
-## 模块索引与允许依赖
+### 1.4 真接缝隔离第三方库 & 重度借力开源、克制 YAGNI
+1. **只在「真接缝（Real Seam）」设适配器，拒绝无脑套娃**：
+   - 凡背后对接**外部第三方开源库、下层跨包 SDK、操作系统底层命令、多并存存储后端**之处，采用**零逻辑纯 TypeScript `interface`/函数类型（Port）+ 单文件可替换 `Adapter`**，确保换库或换方案**只改 1 个实现文件**；
+   - 凡不依赖外部库的纯内部逻辑，直接写成**窄接口、深实现的单文件模块**，拒绝无意义的 `IService + ServiceImpl` 双文件二传手套娃。
+2. **优先调成熟开源库 + 克制 YAGNI**：有成熟开源库解决的问题绝不重复造轮子；不为尚未发生的假设性需求提前加重负担。
 
-| 模块与就近说明 | 所有权 |
-| --- | --- |
-| [配置目录](packages/catalog/ARCHITECTURE.md) | 角色、运行配置、资源包及其修订、绑定、凭据引用与有效设置解析 |
-| [Runtime 接入](packages/runtime/ARCHITECTURE.md) | 安装发现与能力、原生适配、执行、Session、进程和事件；资源正文读取合同 |
-| [聊天管理](packages/chat/ARCHITECTURE.md) | 聊天、输入与引用、队列、控制、记录和原生会话关联 |
-| [产品入口](apps/server/ARCHITECTURE.md) | 启动时装配、本机连接管理（含[托管记忆](docs/api/memory-connections.md)）、HTTP/SSE |
-| [产品界面](ui-redesign/) | 角色配置、页面与标签导航、聊天交互和客户端草稿 |
+---
 
-`ui-redesign/` 是默认生产 Web UI 构建源。根目录 `npm run build` 同时构建[原版 Web](apps/web/ARCHITECTURE.md) 与新版界面，服务端 `resolveWebDistDir()` 优先读取 `ui-redesign/dist`。
+## 2. 四层全局职责边界与负面清单
 
-产品入口消费各模块公开接口；chat 可调用 catalog/runtime；catalog 可读取 runtime 的公开能力描述；runtime 不依赖 catalog/chat 的内部对象或存储。Web 只消费公开 API，不导入后端或厂商协议。server/web 属于同一产品层，不是新增两块业务内核。
+| 层级与包名 | 核心定位（一句话边界） | 向下唯一依赖端口（Port） | 严禁越界塞入本层的负面清单（防腐红线） |
+| :--- | :--- | :--- | :--- |
+| **L1 `@sidera/runtime`**<br>`packages/runtime` | **“给我现成物理原料，我按目标 CLI 的原生规矩无冲突挂上去，并驱动进程跑通单轮/多轮对话流。”** | `RuntimeDriverPort`（封入 `@botiverse/oar`）、`SandboxPort`、`McpBridgePort` | ❌ **0 数据库**（不引 SQLite/ORM）<br>❌ **0 策略大脑**（不监控水位自动触发压缩、不自动重开会话）<br>❌ **0 资产管理**（不扫本机野生技能导入、不管技能库、不做外部 MCP 探针测试、不存多账号凭据库）<br>❌ **0 上层业务概念**（无跨 CLI 公共账本、无起标题、无 PTY 终端、无用量报表） |
+| **L2 `@sidera/agent`**<br>`packages/agent` | **“管理单智能体的共享装备库与三阶段策略插件，维护权威单会话公共账本，实现跨 CLI 丝滑无损切换。”** | `RuntimePort`（仅 `adapters/sidera-runtime.ts` 接 L1）<br>`SessionStorePort`（默认纯本地 `.jsonl`/JSON，0 SQLite）<br>`SecretStorePort` | ❌ **不直接 `import @botiverse/oar`** 或感知各 CLI 私有配置文件路径<br>❌ **0 数据库强依赖**（默认纯文件系统 `.jsonl` + `blobs/`）<br>❌ **不含多 Agent 派单、群聊房间或 Git Worktree 调度**（归 L3）<br>❌ **不含 HTTP 服务路由或前端界面逻辑**（归 L4） |
+| **L3 `@sidera/orchestration`**<br>`packages/orchestration` | **“只提供 2 个以上 Agent 协同干活通用的 5 块正交底层零件（席位权限、消息与频道、任务与租约锁、Git Worktree 隔离、事件唤醒与人工卡点），零绑定固定业务流。”** | `ActorPort`（唤醒/执行单轮/中断；全包仅 `adapters/l2-actor.ts` 单文件桥接 L2 `@sidera/agent`）<br>`OrchestrationStorePort`（默认纯文件 JSON + `events.jsonl`） | ❌ **绝不在 L3 内核写死固定协作业务流**（父子拆任务、多人圆桌讨论、开发×独立审查互审均是上层或调用方对 5 个零件的自由拼装）<br>❌ **不直接 `import '@sidera/runtime'` 或 `@botiverse/oar`**<br>❌ **不关心单个 Agent 内部如何挂技能、压缩或跨 CLI 切换**（归 L2）<br>❌ **0 数据库 / 0 Web HTTP 框架 / 0 UI 依赖** |
+| **L4 `SIDERA` (Host & UI)**<br>`apps/server` & `apps/web` | **“作为唯一装配根（Composition Root）与分栏工作台，将 L1/L2/L3 按业务归属域精准组装，并承载非智能体周边工具。”** | `composition.ts` 统一装配共享 `L1 -> L2 -> L3`；`modules/runtimes` 直连 `L1` 运维面（禁 `openSession`）；`chats/roles/skills/connections` 直连 `L2`；`task-space` 直连 `L3`；`remote-access/workspace-drawer` 0 下层依赖 | ❌ **各服务端模块（`modules/*`）与前端面板（`panels/*`）之间严禁兄弟网状 `import`**<br>❌ **严禁绕过 `L2` 直接调 `L1.openSession` 跑对话**<br>❌ **附属工具（手机扫码配对、工作区文件/Git 抽屉等）严禁反向污染 L1~L3** |
 
-一个事实一个所有者。共用 SQLite 连接不授权跨模块表查询/修改，存储工厂在启动处注入。禁止把原生 SDK、内部 ORM 或流程判断塞入通用 common 包规避依赖。
+---
 
-## 复用与后续拼装（用户 2026-11-11 再次明确）
+## 3. 各层详细规范索引
 
-独立交付同时必须可组合。先检查现有 SIDERA 代码和公开接口，能直接复用的带来源迁入，需抽离的保留通用逻辑与回归案例，不为独立仓库而全部重写。运行时不得依赖兄弟仓库路径或原 SIDERA 数据库。
-
-catalog/runtime 提供不依赖 chat/Web/浏览器身份的公开能力和显式宿主工厂。外部调用可使用稳定角色与指定修订，传入工作目录、输入和授权端口，启动/观察/停止执行；聊天是消费者，不是全部运行能力的必经入口。宿主注入权限，基础包不反向导入 Task、WorkerItem 或 SIDERA 内部数据模型。
-
-未来 SIDERA 在宿主装配/集成边界消费这些能力，沿用或明确映射既有 Profile/Resource/操作/事件合同。旧 Run、新单轮 execution、原生 Session 不机械视为同一对象。控制面管理任务排序与流控，工作台 runtime 管实际运行与容量；不为 Worker 另建原生执行内核。
-
-未来若支持角色 A 委托 B，宿主负责投递和验收，B 按自己的角色修订、项目范围和权限执行。收件、实际执行、结果被接受是三件事；重投同一委托不应生成第二个输入。这个设计不表示当前已有多角色调度器，也不要求共用原生会话。
-
-本轮保留迁入来源清单、合同映射和无聊天的 headless 宿主验证。后续接回时角色/Runtime真源只保留一套；历史与数据迁移另写计划，不现在双写或删除旧数据。公开契约见 [公开模块 API](docs/api/README.md)。
-
-## 核心不变量
-
-1. 角色是共享可更新配置。每轮真正开始时读取当前值；运行中的配置保持。聊天显式模型/思考覆盖仅影响对应字段。
-2. chatId、inputId、executionId、原生 Session/Thread 引用、进程身份各自独立。新建/打开聊天不启动模型；完成一轮不删除聊天。
-3. 同角色同项目可以多开独立聊天，上下文/草稿独立、实际项目文件共享。同聊天仅一轮执行，产品队列只派发当前输入。
-4. 普通停止中断当前轮并暂停队列；用户主动继续。关页不停止、不重发。结果不明先核对原操作。
-5. 已有聊天换项目通过 `/cd` 有序控制输入，和消息按提交顺序执行；成功才更新目录，失败暂停后续。中断优先不越过目录命令。
-6. 角色选中的 Skill/MCP 原生交付且不串角色；配置与项目/全局 CLI 分开。完整 Skill 通过 `serveMcpTools` 本地受控 HTTP MCP 按需加载（仅在附加提示词注入 `{ name, description }` 索引），不把全部文本拼到提示词；带凭据的 Claude/Qoder MCP 交付强制走零普通文件回退的 POSIX FIFO 通道。
-7. 工具执行权限、跨目录核验权限和真实沙箱分别表达。正常编码会话统一遵循已确认的 OAR 无人值守工具执行模型（不伪造可拦截审批流）；跨目录迁移/只读核验打开则强制收紧为最小只读/plan 权限。图片输入、跨目录迁移与资源交付等能力均按所选适配器的真实能力矩阵动态判定，能力不足明确提示，权限不静默放宽；`cwd` 不是 OS 沙箱。
-8. 实际 provider/model/variant 明确，不隐式换 Key、换 Provider 或 fallback。凭据不进入普通 DTO、日志、URL或进程参数。
-9. 只有真实原生事件支撑运行/停止/恢复/工具结果。产品记录不是第二套模型历史；恢复失败需明确新上下文分界。
-10. 一条配置解析→Runtime 原生执行链；接新 Runtime 主要改 Adapter/注册/能力说明。新增公共能力先改合同，不在界面铺厂商分支。
-
-## 交付与变更
-
-单仓库、模块化本机服务，TypeScript/Node24、React/Vite、Fastify、SQLite。无 Docker/额外数据库服务要求；不按模块数量拆服务，也不每聊天一套常驻产品网关。
-
-每个实现/修复任务写清归属、公开入口、写路径、保留行为及验证。模块新增补就近说明；合同变化同步说明与边界检查。职责、依赖方向或已确认产品行为有实质变化时，交 Main 带具体事实请用户决定；普通局部修复按已有授权继续。
-
-内部设计稿、顺序计划与本地验证证据维护在非导出的本地私有目录，不随发行归档发布；外部消费者可直接从本架构文档与 [公开模块 API](docs/api/README.md) 理解全部模块边界。
-
-已实现接口说明见 [公开模块 API](docs/api/README.md)。文档只描述已接受的接口，不把配置记录或接口预留当成真实模型/页面验收。
-
-首版尚在建立阶段，设计不是完成声明。独立审查、真实使用与用户人工体验分别记录。
+1. **全栈四层能力清单、完整包目录结构与「改功能 / 加能力」精准路由手册**：[docs/layers-capability-and-structure.md](docs/layers-capability-and-structure.md)
+2. **Stage 1 / L1 `@sidera/runtime` 详细规格与资产表（已验收封版）**：[docs/l1-runtime-cleanroom-spec-and-assets.md](docs/l1-runtime-cleanroom-spec-and-assets.md)
+3. **Stage 2 / L2 `@sidera/agent` 详细规格、复用资产与独立验证 GUI 方案（已验收封版）**：[docs/l2-agent-cleanroom-spec-and-assets.md](docs/l2-agent-cleanroom-spec-and-assets.md)
+4. **Stage 3 / L3 `@sidera/orchestration` 五大通用正交原语规格与独立 GUI 验收方案（已验收封版）**：[docs/l3-orchestration-cleanroom-spec-and-assets.md](docs/l3-orchestration-cleanroom-spec-and-assets.md)
+5. **Stage 4 / L4 `@sidera/server` & `@sidera/web` 按域装配根、模块化面板与手机远程配对规格**：[docs/l4-app-cleanroom-spec-and-assets.md](docs/l4-app-cleanroom-spec-and-assets.md)

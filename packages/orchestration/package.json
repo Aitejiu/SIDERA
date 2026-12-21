@@ -1,0 +1,27 @@
+{
+  "name": "@sidera/orchestration",
+  "version": "0.2.0",
+  "type": "module",
+  "description": "L3 multi-agent orchestration primitives: seats, messaging bus, task board, worktrees, wake and gates",
+  "engines": {
+    "node": ">=24.16.0"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "typecheck": "tsc -b",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@sidera/agent": "0.2.0"
+  }
+}

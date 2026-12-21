@@ -1,8 +1,8 @@
 {
   "name": "@sidera/runtime",
-  "version": "0.1.0",
-  "private": true,
+  "version": "0.2.0",
   "type": "module",
+  "description": "L1 physical runtime mounting and cross-CLI session execution engine",
   "engines": {
     "node": ">=24.16.0"
   },
@@ -18,12 +18,15 @@
     "dist"
   ],
   "scripts": {
-    "build": "node --input-type=module -e \"import { rmSync } from 'node:fs'; rmSync('dist', { recursive: true, force: true });\" && tsc -b && node scripts/build-macos-process-observer.mjs",
-    "build:macos-process-observer": "node scripts/build-macos-process-observer.mjs",
-    "typecheck": "tsc -b"
+    "build": "node --input-type=module -e \"import { rmSync } from 'node:fs'; rmSync('dist', { recursive: true, force: true });\" && tsc -b",
+    "typecheck": "tsc -b",
+    "test": "vitest run"
   },
   "dependencies": {
-    "@botiverse/oar": "0.143.0",
+    "@anthropic-ai/sandbox-runtime": "0.0.84",
+    "@botiverse/oar": "0.155.4",
+    "@modelcontextprotocol/sdk": "1.32.2",
+    "smol-toml": "1.9.1",
     "yaml": "2.9.1"
   }
 }

@@ -1,273 +1,100 @@
-:root,
-[data-theme="light"] {
+:root {
   color-scheme: light;
-  --font-ui: "Inter", -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI",
-    "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", system-ui, sans-serif;
-  --font-mono: ui-monospace, "SF Mono", "SFMono-Regular", Menlo, Consolas, "Liberation Mono",
-    monospace;
-
-  /* Multica-aligned four-layer surface ladder · Light */
-  --app-shell: #f3f4f6;
-  --canvas: #fafafa;
-  --surface: #ffffff;
-  --surface-subtle: #f4f5f7;
-  --surface-raised: #ffffff;
-  --inset: #f4f5f7;
-  --hover: #eff1f5;
-  --selected: #e7eaf0;
-  --surface-border: #e5e7eb;
-
-  --ink: #18181b;
-  --secondary: #3f3f46;
-  --muted: #52525b;
-  --faint: #71717a;
-
-  --line: #eceef2;
-  --control-border: #d8dce3;
-
-  --primary: #18181b;
-  --primary-hover: #27272a;
-  --primary-foreground: #fafafa;
-  --primary-soft: #f4f4f5;
-  --primary-line: #d4d4d8;
-
-  --focus: #2563eb;
-  --focus-ring: rgba(37, 99, 235, 0.18);
-  --dispatch: #2563eb;
-
-  --complete: #15803d;
-  --complete-bg: #f0fdf4;
-  --complete-line: #bbf7d0;
-  --attention: #b45309;
-  --attention-bg: #fffbeb;
-  --attention-line: #fde68a;
-  --blocked: #b91c1c;
-  --blocked-bg: #fef2f2;
-  --blocked-line: #fecaca;
-  --danger-solid: #dc2626;
-  --danger-solid-fg: #ffffff;
-
-  --selection-bg: rgba(37, 99, 235, 0.16);
-  --backdrop: rgba(9, 9, 11, 0.28);
-  --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.04);
-  --shadow-menu: 0 10px 30px -6px rgba(15, 23, 42, 0.12),
-    0 2px 8px -2px rgba(15, 23, 42, 0.06);
-  --shadow-dialog: 0 24px 56px -12px rgba(15, 23, 42, 0.18),
-    0 4px 16px -4px rgba(15, 23, 42, 0.06);
-  --scrollbar-thumb: rgba(9, 9, 11, 0.18);
-  --scrollbar-thumb-hover: rgba(9, 9, 11, 0.30);
-  --scrollbar-track: transparent;
-  --chart-secondary: #52525b;
-  --brand-icon-bg: #ffffff;
-  --brand-icon-border: #e4e4e7;
-
-  --radius-sm: 4px;
-  --radius-md: 6px;
-  --radius-lg: 8px;
-  --radius-xl: 12px;
-
-  /* Semantic type scale (size and line-height stay paired). */
-  --text-micro: 11px;
-  --text-micro-line: 15px;
-  --text-caption: 12px;
-  --text-caption-line: 16px;
-  --text-label: 13px;
-  --text-label-line: 18px;
-  --text-body: 14px;
-  --text-body-line: 20px;
-  --text-body-lg: 15px;
-  --text-body-lg-line: 22px;
-  --text-title-sm: 16px;
-  --text-title-sm-line: 24px;
-  --text-title: 18px;
-  --text-title-line: 26px;
-  --text-title-lg: 20px;
-  --text-title-lg-line: 28px;
-  --text-display-sm: 24px;
-  --text-display-sm-line: 32px;
-  --text-display: 28px;
-  --text-display-line: 36px;
-
-  /* Shared control heights: xs 24 / sm 28 / md 32 / lg 36. */
-  --control-h-xs: 24px;
-  --control-h-sm: 28px;
-  --control-h-md: 32px;
-  --control-h-lg: 36px;
-
-  /* Customizable Three-Column SIDERA Tokens */
-  --left-sidebar-width: 264px;
-  --right-panel-width: 324px;
-  --chat-measure-max: 800px;
-  --sidebar-width: var(--left-sidebar-width);
-  --rail-width: clamp(244px, 19vw, 280px);
-  --stage-pad-x: clamp(18px, 2.2vw, 32px);
-  --stage-pad-y: clamp(14px, 1.6vw, 20px);
-  --stage-max-width: 1280px;
-  --island-gap: 6px;
-  --island-radius: 10px;
-
-  font-family: var(--font-ui);
-  font-synthesis: none;
-  text-rendering: optimizeLegibility;
+  --paper: #fdfcfb;
+  --panel: #ffffff;
+  --nav: #f2f2f3;
+  --soft: #f5f5f6;
+  --hover: #eaeaec;
+  --text: #242427;
+  --sub: #5c5c66;
+  --edge: #e5e4e4;
+  --ink: #26262a;
+  --accent: #465bb3;
+  --accent-ink: #ffffff;
+  --wash: #e9edfa;
+  --ok: #287549;
+  --ok-wash: #e7f4ec;
+  --bad: #be4049;
+  --bad-wash: #fbeaec;
+  --warn: #9a5b13;
+  --warn-wash: #fbf0df;
+  --lift: 0 12px 45px #25232817, 0 2px 8px #2523280d;
+  --rail-w: 58px;
+  --shelf-w: 276px;
+  --radius-sm: 8px;
+  --radius: 12px;
+  --radius-lg: 16px;
+  --font-sans: "Inter", "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", "SFMono-Regular", ui-monospace, Menlo, Consolas, monospace;
 }
 
-[data-theme="dark"] {
+html.dark,
+.dark {
   color-scheme: dark;
-
-  /* Multica-aligned four-layer surface ladder · Dark */
-  --app-shell: #121316;
-  --canvas: #16171b;
-  --surface: #1d1f24;
-  --surface-subtle: #191b20;
-  --surface-raised: #23262d;
-  --inset: #22242a;
-  --hover: #252830;
-  --selected: #2d313b;
-  --surface-border: #2c2f37;
-
-  --ink: #f4f4f5;
-  --secondary: #d4d4d8;
-  --muted: #a1a1aa;
-  --faint: #7c7c86;
-
-  --line: #262930;
-  --control-border: #363a44;
-
-  --primary: #f4f4f5;
-  --primary-hover: #e4e4e7;
-  --primary-foreground: #09090b;
-  --primary-soft: #24242b;
-  --primary-line: #3f3f49;
-
-  --focus: #60a5fa;
-  --focus-ring: rgba(96, 165, 250, 0.24);
-  --dispatch: #60a5fa;
-
-  --complete: #4ade80;
-  --complete-bg: rgba(34, 197, 94, 0.12);
-  --complete-line: rgba(34, 197, 94, 0.28);
-  --attention: #fbbf24;
-  --attention-bg: rgba(245, 158, 11, 0.12);
-  --attention-line: rgba(245, 158, 11, 0.28);
-  --blocked: #f87171;
-  --blocked-bg: rgba(239, 68, 68, 0.12);
-  --blocked-line: rgba(239, 68, 68, 0.28);
-  --danger-solid: #dc2626;
-  --danger-solid-fg: #ffffff;
-
-  --selection-bg: rgba(96, 165, 250, 0.26);
-  --backdrop: rgba(0, 0, 0, 0.58);
-  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.3);
-  --shadow-menu: 0 10px 30px -6px rgba(0, 0, 0, 0.52),
-    0 2px 8px -2px rgba(0, 0, 0, 0.32);
-  --shadow-dialog: 0 24px 56px -12px rgba(0, 0, 0, 0.68),
-    0 4px 16px -4px rgba(0, 0, 0, 0.32);
-  --scrollbar-thumb: rgba(244, 244, 245, 0.20);
-  --scrollbar-thumb-hover: rgba(244, 244, 245, 0.34);
-  --scrollbar-track: transparent;
-  --chart-secondary: #71717a;
-  --brand-icon-bg: #222226;
-  --brand-icon-border: rgba(255, 255, 255, 0.1);
+  --paper: #16171b;
+  --panel: #1e2025;
+  --nav: #121316;
+  --soft: #212328;
+  --hover: #2c2e35;
+  --text: #eeeef0;
+  --sub: #aaaab4;
+  --edge: #303137;
+  --ink: #efeff2;
+  --accent: #a7b7ff;
+  --accent-ink: #10121a;
+  --wash: #2b324a;
+  --ok: #83d6a1;
+  --ok-wash: #1d3328;
+  --bad: #fe999c;
+  --bad-wash: #3b2024;
+  --warn: #f4c174;
+  --warn-wash: #3a2c18;
+  --lift: 0 10px 38px #00000055;
 }
 
-* {
+*,
+*::before,
+*::after {
   box-sizing: border-box;
-  scrollbar-width: thin;
-  scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
-}
-
-*::-webkit-scrollbar {
-  width: 6px;
-  height: 6px;
-}
-
-*::-webkit-scrollbar-track {
-  background: var(--scrollbar-track);
-}
-
-*::-webkit-scrollbar-thumb {
-  border-radius: 999px;
-  background: var(--scrollbar-thumb);
-}
-
-*::-webkit-scrollbar-thumb:hover {
-  background: var(--scrollbar-thumb-hover);
 }
 
 html,
 body,
 #root {
-  height: 100%;
+  width: 100%;
+  min-height: 100%;
+  margin: 0;
+  padding: 0;
 }
 
+html,
 body {
-  margin: 0;
-  overflow: hidden;
-  background: var(--app-shell);
-  color: var(--ink);
-  caret-color: var(--ink);
-  font-family: var(--font-ui);
-  font-size: var(--text-body);
-  line-height: var(--text-body-line);
-  letter-spacing: 0;
+  overflow-x: hidden;
+  background: var(--paper);
+  color: var(--text);
+  font-family: var(--font-sans);
+  font-size: 14px;
+  line-height: 1.55;
+  -webkit-font-smoothing: antialiased;
 }
 
 button,
 input,
-textarea,
-select {
+textarea {
   font: inherit;
-  letter-spacing: inherit;
-}
-
-button {
   color: inherit;
 }
 
-button:focus-visible,
-summary:focus-visible,
-[role="combobox"]:focus-visible,
-[role="option"]:focus-visible,
-[role="tab"]:focus-visible,
-[tabindex]:focus-visible {
-  outline: none;
-  box-shadow: 0 0 0 3px var(--focus-ring);
+button {
+  cursor: pointer;
 }
 
-input:focus-visible,
-textarea:focus-visible,
-select:focus-visible,
-[contenteditable="true"]:focus-visible {
-  outline: none;
-  border-color: var(--focus);
-  box-shadow: 0 0 0 3px var(--focus-ring);
-}
-
-button:disabled {
-  cursor: not-allowed;
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
 }
 
 ::selection {
-  background: var(--selection-bg);
-  color: var(--ink);
-}
-
-.tabular-nums {
-  font-variant-numeric: tabular-nums;
-}
-
-.spin {
-  animation: spin 1s linear infinite;
-}
-
-@keyframes spin {
-  to {
-    transform: rotate(360deg);
-  }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .spin {
-    animation: none;
-  }
+  background: var(--wash);
+  color: var(--text);
 }

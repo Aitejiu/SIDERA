@@ -2,44 +2,11 @@
 <html lang="zh-CN">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta name="color-scheme" content="light dark" />
-    <link
-      rel="icon"
-      type="image/svg+xml"
-      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%2318181b'/%3E%3Cpath d='M9 11l5 5-5 5' stroke='%23fafafa' stroke-width='2.4' fill='none' stroke-linecap='round' stroke-linejoin='round'/%3E%3Cpath d='M17 21h6' stroke='%23fafafa' stroke-width='2.4' stroke-linecap='round'/%3E%3C/svg%3E"
-    />
-    <script>
-      (() => {
-        try {
-          const raw =
-            window.localStorage.getItem('sidera.layout-prefs.v1') ??
-            window.localStorage.getItem('workbench.layout-prefs.v1');
-          let theme = 'light';
-          if (raw) {
-            const parsed = JSON.parse(raw);
-            if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && typeof parsed.theme === 'string') {
-              theme = parsed.theme;
-            }
-          }
-          const dark =
-            theme === 'dark' ||
-            (theme === 'system' &&
-              typeof window.matchMedia === 'function' &&
-              window.matchMedia('(prefers-color-scheme: dark)').matches);
-          const resolved = dark ? 'dark' : 'light';
-          const root = document.documentElement;
-          root.dataset.theme = resolved;
-          root.style.colorScheme = resolved;
-          root.style.backgroundColor = resolved === 'dark' ? '#0d0d10' : '#f4f4f5';
-          const meta = document.querySelector('meta[name="color-scheme"]');
-          if (meta) meta.setAttribute('content', resolved);
-        } catch {
-          document.documentElement.dataset.theme = 'light';
-        }
-      })();
-    </script>
-    <title>SIDERA</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="theme-color" content="#16171b" />
+    <link rel="icon" type="image/svg+xml" href="/icons/sidera-icon.svg" />
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <title>SIDERA 工作台</title>
   </head>
   <body>
     <div id="root"></div>

@@ -1,25 +1,22 @@
 {
   "extends": "../../tsconfig.base.json",
   "compilerOptions": {
-    "rootDir": "src",
-    "outDir": "dist",
-    "tsBuildInfoFile": "dist/.tsbuildinfo",
-    "types": [
-      "node"
-    ]
+    "composite": true,
+    "rootDir": "./src",
+    "outDir": "./dist",
+    "declaration": true,
+    "declarationMap": true,
+    "sourceMap": true,
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "target": "ES2022",
+    "lib": ["ES2022"],
+    "strict": true
   },
-  "include": [
-    "src/**/*.ts"
-  ],
   "references": [
-    {
-      "path": "../../packages/runtime"
-    },
-    {
-      "path": "../../packages/catalog"
-    },
-    {
-      "path": "../../packages/chat"
-    }
-  ]
+    { "path": "../../packages/runtime" },
+    { "path": "../../packages/agent" },
+    { "path": "../../packages/orchestration" }
+  ],
+  "include": ["src/**/*.ts"]
 }
